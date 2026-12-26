@@ -326,7 +326,7 @@
            (has-spills-p (and fsl-o2-p (not has-fp-get-p) (not (xa-be-x64-fr-frameless-p fr)) (fx>= tot-b 24) (fx<= fsl-min -16)))
            (p2 (xa-be-x64-liveness-opt-r3-ex (if has-spills-p (xa-be-x64-fwd-slot-loads (car rot) fsl-min (vec-ref cfg-m 5) nil nil) (car rot))
                  ref2 cold-first call-arity-m safe-slot-min mv-ret-p (vec-ref cfg-m 6) (if nostk-p 'nostk (nth 4 li))))
-           (p2o (if (fx= (fxand opm 2) 0) p2 (xa-be-x64-ovf-undo p2 call-arity-m mv-ret-p)))
+           (p2o (if (fx= (fxand opm 2) 0) p2 (xa-be-x64-ovf-undo p2 call-arity-m (xa-be-x64-p3-mv-bool mv-ret-p))))
            (p3 (xa-be-x64-post-lv-br-clean p2o ref0 cold-first (xa-be-x64-fr-counted-p fr)))
            (p3h (xa-be-x64-steady-peep p3 fr has-fp-get-p call-arity-m safe-slot-min cmod-out))
            (p4a (if (fx= (fxand opm 1) 0) p3h (xa-be-x64-mv-fwd-elim p3h ref0 sv-m)))
@@ -338,7 +338,7 @@
            (p4n0 (if (fx= mode 2) (xa-be-x64-drop-noop-tmpsave p4x fr safe-slot-min nil) p4x))
            (p4n (if (and has-spills-p (fx>= tot-b 48)) (xa-be-x64-p3-post-fsl p4n0 (xa-be-x64-fwd-slot-loads p4n0 fsl-min (vec-ref cfg-m 5) nil t) ref0 cold-first call-arity-m safe-slot-min mv-ret-p (xa-be-x64-fr-counted-p fr) (vec-ref cfg-m 6) (vec-ref cfg-m 5)) p4n0))
            (p5 (if (fx= mode 0) p4n (xa-be-x64-dead-slot-stores p4n fr safe-slot-min nil))))
-      (if (and fsl-o2-p (not has-jtbl-p)) (xa-be-x64-hoist-simd-loops p5 ref0 fr safe-slot-min has-fp-get-p mv-ret-p (if (and (pairp no-stk11-p) (numberp (cdr no-stk11-p))) (cdr no-stk11-p) 8) (not (and (pairp no-stk11-p) (eq (car no-stk11-p) 'o2-jit)))) p5))))
+      (if (and fsl-o2-p (not has-jtbl-p)) (xa-be-x64-hoist-simd-loops p5 ref0 fr safe-slot-min has-fp-get-p (xa-be-x64-p3-mv-bool mv-ret-p) (if (and (pairp no-stk11-p) (numberp (cdr no-stk11-p))) (cdr no-stk11-p) 8) (not (and (pairp no-stk11-p) (eq (car no-stk11-p) 'o2-jit)))) p5))))
 ;; Parse emitted x86-64 prologue after `(1 5 4)` (`mov rbp, rsp`), returning `(frame-off . body-tail)` or nil.
 ;; Pre-prologue branches (`5`/`6`) must target external non-local labels (e.g. `rt_sb_stack_err`), never local body labels.
 (def- xa-be-x64-r2s-prologue (xs (seen-fp bool) (off i64))

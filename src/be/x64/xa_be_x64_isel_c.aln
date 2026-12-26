@@ -2136,9 +2136,8 @@
         (xa-r5x-vsplat32 acc (car p) 0 (if (null r2) (car r) (xa-r5x-p16 (car r) (car r2))))
         (cdr ps)))))
 
-;; Emit 64 px/iter AVX-512F+VNNI (`mode==3`) and 32 px/iter AVX2 (`mode>=2`) fast paths for packed RGBA/BGRA (`st==4`)
-;; narrow non-negative blends (`0<=c0,c1,c2<=255`, `c0+c1<=255`, `0<=bias<=65535`, `(c0+c1+c2)*255+bias<=65535`, `1<=shift<=15`).
-;; Preserves `ymm6,7,9,xmm10` for the 16-px fallback at `label 48`.
+;; Emit 64 px/iter AVX-512F+VNNI (`mode==3`) and 32 px/iter AVX2 (`mode>=2`) fast paths for packed RGBA/BGRA
+;; narrow non-negative blends (`st==4`, `1<=shift<=15`), preserving `ymm6,7,9,xmm10` for the 16-px fallback.
 (def- xa-r4x-macc-avx-rgba32 (acc)
   (let* ((a0 (xa-asm acc (label 44)
                (cmp-ri 1 32) (jcc "b" 48)
@@ -2156,14 +2155,10 @@
          ;; AVX-512F+VNNI 64 px/iter path when mode==3 ([rsp+120]) and cnt>=64: vpxord + vpdpbusd + vpsrld + vpmovusdb.
          (az (xa-asm a0b
                (cmp-ri 1 64) (jcc "b" 43) (mov-rm 0 4 120) (cmp-ri 0 3) (jcc "ne" 43)
-               (ascii (xa-md-bytes-loop '(98 82 125 72 88 255 98 82 125 72 88 237 98 82 125 72 88 246) nil))
+               (ascii (xa-md-bytes-loop "62527d4858ff62527d4858ed62527d4858f6" nil))
                (label 46)
                (ascii (xa-md-bytes-loop
-                 '(98 209 13 72 239 0 98 209 13 72 239 72 1 98 209 13 72 239 80 2 98 209 13 72 239 88 3
-                   98 209 125 72 111 231 98 209 125 72 111 239 98 81 125 72 111 223 98 81 125 72 111 231
-                   98 242 21 72 80 224 98 242 21 72 80 233 98 114 21 72 80 218 98 114 21 72 80 227
-                   98 209 93 72 210 226 98 209 85 72 210 234 98 81 37 72 210 218 98 81 29 72 210 226
-                   98 242 126 72 17 39 98 242 126 72 17 111 1 98 114 126 72 17 95 2 98 114 126 72 17 103 3) nil))
+                 "62d10d48ef0062d10d48ef480162d10d48ef500262d10d48ef580362d17d486fe762d17d486fef62517d486fdf62517d486fe762f2154850e062f2154850e96272154850da6272154850e362d15d48d2e262d15548d2ea62512548d2da62511d48d2e262f27e48112762f27e48116f0162727e48115f0262727e48116703" nil))
                (add-ri 8 256) (add-ri 7 64) (sub-ri 1 64) (cmp-ri 1 64) (jcc "ae" 46)
                (cmp-ri 1 0) (jcc "e" 50) (cmp-ri 1 32) (jcc "b" 48) (label 43)))
          ;; AVX2 32 px/iter path (also handles 32..48 px tail): broadcast ymm15(u16), ymm13(u32), ymm14(u32), ymm8=perm.
@@ -2316,11 +2311,7 @@
   (xa-asm acc
     (ascii (xa-md-bytes-loop ld nil))
     (ascii (xa-md-bytes-loop
-      '(98 241 69 72 113 246 8 98 241 77 72 235 247 98 209 77 72 228 240 98 209 77 72 249 241
-        98 209 77 72 253 223 98 241 77 72 249 225 98 241 77 72 237 232 98 241 101 72 113 227 6
-        98 241 93 72 113 228 6 98 241 85 72 113 229 6 98 241 101 72 103 219 98 241 93 72 103 228
-        98 241 85 72 103 237 98 241 101 72 96 220 98 242 245 64 54 219 98 209 85 72 96 238
-        98 242 245 64 54 237 98 241 101 72 97 245 98 241 101 72 105 253) nil))
+      "62f1454871f60862f14d48ebf762d14d48e4f062d14d48f9f162d14d48fddf62f14d48f9e162f14d48ede862f1654871e30662f15d4871e40662f1554871e50662f1654867db62f15d4867e462f1554867ed62f1654860dc62f2f54036db62d1554860ee62f2f54036ed62f1654861f562f1654869fd" nil))
     (ascii (xa-md-bytes-loop st nil))))
 
 ;; Emit AVX-512BW 32-px x 2-row-shared `YuvLibyuvBt601` fast path (`Lr4nv_z512`) for `mode==3`, `nrows>=2`, `w%32==0`.
@@ -2336,19 +2327,16 @@
                (add-ri 10 16) (add-ri 0 1) (cmp-ri 0 4) (jcc "b" "Lr4nv_zi2")))
          (z1 (xa-asm z0
                (ascii (xa-md-bytes-loop
-                 '(98 82 125 72 88 192 98 82 125 72 88 201 98 82 125 72 88 210 98 82 125 72 88 219
-                   98 82 125 72 88 228 98 82 125 72 88 237 98 83 13 72 37 246 255
-                   98 225 254 72 111 4 36 98 225 254 72 111 76 36 1) nil))
+                 "62527d4858c062527d4858c962527d4858d262527d4858db62527d4858e462527d4858ed62530d4825f6ff62e1fe486f042462e1fe486f4c2401" nil))
                (add-ri 4 128)
                (mov-rr 11 2) (add-rr 11 8) (mov-rr 0 8) (shl-ri 0 2) (mov-rr 10 6) (add-rr 10 0)
                (label "Lr4nv_zrow") (mov-rr 9 8) (label "Lr4nv_zlp")
                (ascii (xa-md-bytes-loop
-                 '(197 254 111 1 98 242 253 64 141 192 98 209 125 72 239 194
-                   98 114 37 72 4 248 98 242 29 72 4 200 98 242 21 72 4 192) nil))))
+                 "c5fe6f0162f2fd408dc062d17d48efc26272254804f862f21d4804c862f2154804c0" nil))))
          (z2 (xa-r4x-nv12-z512-row
                (xa-r4x-nv12-z512-row z1
-                 '(98 242 125 72 48 50) '(98 241 254 72 127 54 98 241 254 72 127 126 1))
-               '(98 210 125 72 48 51) '(98 209 254 72 127 50 98 209 254 72 127 122 1))))
+                 "62f27d483032" "62f1fe487f3662f1fe487f7e01")
+               "62d27d483033" "62d1fe487f3262d1fe487f7a01")))
     (xa-asm (xa-r5x-vsplat32
               (xa-asm z2
                 (add-ri 2 32) (add-ri 11 32) (add-ri 1 32) (add-ri 6 128) (add-ri 10 128)

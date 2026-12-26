@@ -2896,7 +2896,8 @@
                                 (r2 (xa-be-x64-pp-r2-loop-ex3 ir1 (nth 0 sc2) (nth 1 sc2) (nth 2 sc2) (cons (nth 3 sc2) bk2) 0 no-mv-ret-p ir1 nil nil)))
                            (if (cdr r2) (list (car r2) nil nil) (list ir1 sc2 bk2)))))
                (ir-mid (nth 0 mid-st)) (sc-mid (nth 1 mid-st)) (bk-mid (nth 2 mid-st))
-               (ir-hb (xa-be-x64-pp-r2-hdr-bounce-loop ir-mid no-mv-ret-p hb-lbl-ok-p (map) 4 sc-mid))
+               (hb-ok (if (and (pairp hb-lbl-ok-p) (eq (car hb-lbl-ok-p) 'no-cz)) (cdr hb-lbl-ok-p) hb-lbl-ok-p))
+               (ir-hb (xa-be-x64-pp-r2-hdr-bounce-loop ir-mid no-mv-ret-p hb-ok (map) 4 sc-mid))
                (sc-hb (if (eq ir-hb ir-mid) sc-mid nil))
                (ir-hc (if (and (not (null sc-hb)) (fx= (fxand (nth 4 sc-hb) 2) 0))
                         ir-hb

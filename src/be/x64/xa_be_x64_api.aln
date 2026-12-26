@@ -1427,10 +1427,11 @@
          (fsl-opt (let ((o2p (and (not sz-p) loop-opt-p))
                         (jit-p (and (mapp fn-lbl-map) (has fn-lbl-map 'xa-jit-mode))))
                     (cond ((and o2p no-stk11-p) 'o2-nostk11) (o2p (cons (if jit-p 'o2-jit 'o2) fp-ret-n)) (no-stk11-p t) (t nil))))
+         (lv-mv-arg (xa-be-x64-p3-lv-mv-arg mv-ret-p td data-map fattrs))
          (ir-peep (cond
-                    (fast-peep-p (xa-be-x64-peephole-fast ir-vzu fr has-sw has-fp-get cmod1 (nth 2 st3) mv-ret-p))
+                    (fast-peep-p (xa-be-x64-peephole-fast ir-vzu fr has-sw has-fp-get cmod1 (nth 2 st3) lv-mv-arg))
                     (isr-p ir-vzu)
-                    (t (xa-be-x64-peephole-sv-ex2 ir-vzu fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m mv-ret-p fsl-opt))))
+                    (t (xa-be-x64-peephole-sv-ex2 ir-vzu fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m lv-mv-arg fsl-opt))))
          (ir-rcs (if (or skip-o1-p leaf-cabi-p) ir-peep (xa-be-x64-remap-callee-saved-ex ir-peep fr clo-self-vids has-fp-get call-ar-m mv-ret-p)))
          (dt-unsafe (if (null fscan-fl) (xa-air-dt-unsafe-p blks 0 nb) (not (fx= (fxand fscan-fl 128) 0))))
          (has-eh (if (null fscan-fl) (xa-air-ra-blocks-have-handler-p blks 0 nb) (not (fx= (fxand fscan-fl 256) 0))))
@@ -1466,7 +1467,7 @@
                           'sr1 sr0))
                     (ir-pp0a (xa-be-x64-pp-r2-pass-ex5 ir-clean0 sr
                                (and (not has-sw) no-eh)
-                               o2-reloc
+                               (if (or (eq lv-mv-arg 'no-cz) (eq lv-mv-arg 'mv-no-cz)) (cons 'no-cz o2-reloc) o2-reloc)
                                (and noguard-p (xa-be-x64-fn-has-vol-p blks 0 nb))))
                     (sysv-o2-p (and no-eh (xa-cmod-o2-p cmod1) (not leaf-cabi-p) (not (xa-tgt-win64-abi-p target))))
                     (fp-cnt (if sysv-o2-p (xa-be-x64-cnt-fp-params (xa-air-fn-params air-l-fn) 0) 99))
@@ -1966,8 +1967,10 @@
 ;; Cached fast-path entry of `xa-be-x64-pp-hoist-bt-mask-ex` reusing R2 scan metadata `sc0` and `bk0`.
 ;; Precondition: caller already verified `(not (xa-be-x64-lv-has-lcall-p ir nil nil))` (no local-label `op 9` calls).
 (def xa-be-x64-pp-hoist-bt-mask-cached (ir no-mv-ret-p rl-tok sc0 bk0)
-  (let* ((fl0 (if (null sc0) -1 (nth 4 sc0))) (reloc-ok-p (if (eq rl-tok 'o2-strict) 'o2 rl-tok))
-         (ir0 (if (and (not (null sc0)) (fx= (fxand fl0 8) 0)) ir (xa-be-x64-pp-inv-br-rw ir (eq rl-tok 'o2-strict))))
+  (let* ((no-cz-p (and (pairp rl-tok) (eq (car rl-tok) 'no-cz)))
+         (rl0 (if no-cz-p (cdr rl-tok) rl-tok))
+         (fl0 (if (null sc0) -1 (nth 4 sc0))) (reloc-ok-p (if (eq rl0 'o2-strict) 'o2 rl0))
+         (ir0 (if (and (not (null sc0)) (fx= (fxand fl0 8) 0)) ir (xa-be-x64-pp-inv-br-rw ir (eq rl0 'o2-strict))))
          (sc1 (if (eq ir0 ir) sc0 nil))
          (fl1 (if (null sc1) -1 (nth 4 sc1)))
          (hbm (if (if (not (null sc1)) (fx= (fxand fl1 4) 0) (not (xa-be-x64-pp-hbm-has-bt-p ir0))) (cons ir0 nil)
@@ -1999,7 +2002,7 @@
                                         (xa-be-x64-pp-hbm-rw rest kreg kv cval lbl-to-bid live-in-m ret-mask nil))
                                       (list lbl-to-bid live-in-m ret-mask kreg))))))))))))
          (sc2 (if (eq (car hbm) ir0) sc1 nil))
-         (ir-dm0 (xa-be-x64-pp-demote-movsxd-rx32-cached (car hbm) no-mv-ret-p (cdr hbm) sc2))
+         (ir-dm0 (xa-be-x64-pp-demote-movsxd-rx32-cached (car hbm) no-mv-ret-p (cdr hbm) sc2 no-cz-p))
          (o2-p (eq reloc-ok-p 'o2))
          (pm (if o2-p (xa-be-x64-pp-o2-prescan ir-dm0 0) 63))
          (es32-r (if (and o2-p (not (fx= (fxand pm 32) 0)))
@@ -2344,14 +2347,18 @@
         (xa-be-x64-pp-pick-dead-cs (cdr cands) forb-m xs lt-m no-mv-ret-p lv-ctx)))))
 
 ;; Replace `(10|22 cmp) (140 cc d) (141 d)` with zero-latency `(163 d d) (10|22 cmp) (140 cc d)` (dropping `movzbl`).
-;; When `d` aliases a `cmp` operand and is immediately stored by `(43|136 ... d)` then dead, uses a dead caller-saved reg `t`.
-(def- xa-be-x64-pp-setcc-z-try (xs lt-m no-mv-ret-p lv-ctx)
+;; When `no-cz-p` is true (freestanding), keeps `(141 d)` and prepends `(163 d d)` only for callee-saved `d` (clearing CS taint).
+(def- xa-be-x64-pp-setcc-z-try (xs lt-m no-mv-ret-p lv-ctx (no-cz-p bool))
   (if (or (null xs) (null (cdr xs)) (null (cddr xs))) nil
     (let* ((i0 (car xs)) (i1 (cadr xs)) (i2 (nth 2 xs)) (r3 (cdr (cddr xs))) (o0 (car i0)))
       (if (and (or (fx= o0 10) (fx= o0 22)) (fx= (car i1) 140) (fx= (car i2) 141)
                (let ((d (nth 2 i1))) (and (fx= (nth 1 i2) d) (not (fx= d 4)) (not (fx= d 5)))))
         (let* ((d (nth 2 i1)) (a (nth 1 i0)) (b (if (fx= o0 22) (nth 2 i0) -1)))
           (cond
+            (no-cz-p
+             (if (and (or (fx= d 3) (fx>= d 12)) (not (fx= d a)) (not (fx= d b)))
+               (cons (list (list 163 d d) i0 i1 i2) r3)
+               nil))
             ((and (not (fx= d a)) (not (fx= d b))) (cons (list (list 163 d d) i0 i1) r3))
             ((pairp r3)
              (let* ((i3 (car r3)) (r4 (cdr r3)) (o3 (car i3))
@@ -2407,10 +2414,10 @@
           (cons (cons i2 (cons i3 tail)) r5))
         nil))))
 
-;; Pending-slice single-pass worker for `xa-be-x64-pp-demote-movsxd-rx32` (O(1) `case` dispatch, zero cons allocs when unchanged).
-(def- xa-be-x64-pp-dm120-rw (orig xs lt-m ref-m (has-ind bool) no-mv-ret-p lv-ctx pending acc chg)
+;; Pending-slice single-pass worker for `xa-be-x64-pp-demote-movsxd-rx32` (`fl` bit 1 = `has-ind`, bit 2 = `no-cz`).
+(def- xa-be-x64-pp-dm120-rw (orig xs lt-m ref-m (fl i64) no-mv-ret-p lv-ctx pending acc chg)
   (if (null xs) (if chg (xa-rev-prepend acc pending) orig)
-    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)) (has-ind (not (fx= (fxand fl 1) 0))))
       (case op
         ((135 261)
          (let* ((h0 (xa-be-x64-pp-i32-inc-try xs lt-m ref-m has-ind no-mv-ret-p))
@@ -2420,7 +2427,7 @@
                            (xa-be-x64-pp-i32-straddle-try d (list 135 d (nth 2 ins) (nth 3 ins)) r1 6 nil lt-m ref-m has-ind no-mv-ret-p lv-ctx))))))
            (cond
              ((not (null hit))
-              (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m has-ind no-mv-ret-p lv-ctx
+              (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m fl no-mv-ret-p lv-ctx
                 (cdr hit) (xa-rev-prepend (car hit) (xa-be-x64-br-flush pending xs acc)) t))
              ((and (fx= op 135) (pairp r1) (pairp (cdr r1)) (pairp (cddr r1))
                    (let* ((d (nth 1 ins)) (i1 (car r1)) (i2 (cadr r1)) (i3 (nth 2 r1)) (r3 (cdr (cddr r1)))
@@ -2429,9 +2436,9 @@
                           (fx= (car i3) 5) (or (equal (nth 1 i3) "e") (equal (nth 1 i3) "ne")) (not (null tl))
                           (xa-be-x64-pp-r2-dead-sr-p d (cons i3 r3) lt-m no-mv-ret-p 96)
                           (xa-be-x64-pp-r2-flags-dead-lt-p r3 lt-m 16) (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m 16))))
-              (xa-be-x64-pp-dm120-rw orig (cdr r1) lt-m ref-m has-ind no-mv-ret-p lv-ctx
+              (xa-be-x64-pp-dm120-rw orig (cdr r1) lt-m ref-m fl no-mv-ret-p lv-ctx
                 (cdr r1) (cons ins (xa-be-x64-br-flush pending xs acc)) t))
-             (t (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx pending acc chg)))))
+             (t (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m fl no-mv-ret-p lv-ctx pending acc chg)))))
         (120
          (let* ((d0 (xa-be-x64-pp-i32-dec-try xs lt-m no-mv-ret-p))
                 (d1 (if (not (null d0)) d0 (xa-be-x64-pp-i32-inc-idx-try xs lt-m ref-m has-ind no-mv-ret-p lv-ctx)))
@@ -2441,34 +2448,35 @@
                            (xa-be-x64-pp-i32-straddle-try d (list 42 d (nth 2 ins) (nth 3 ins) (xa-idx-disp ins)) r1 6 nil lt-m ref-m has-ind no-mv-ret-p lv-ctx))))))
            (cond
              ((not (null hit))
-              (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m has-ind no-mv-ret-p lv-ctx
+              (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m fl no-mv-ret-p lv-ctx
                 (cdr hit) (xa-rev-prepend (car hit) (xa-be-x64-br-flush pending xs acc)) t))
              ((xa-be-x64-pp-dm120-ok-p (nth 1 ins) r1 lt-m no-mv-ret-p)
-              (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx
+              (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m fl no-mv-ret-p lv-ctx
                 r1 (cons (list 42 (nth 1 ins) (nth 2 ins) (nth 3 ins) (xa-idx-disp ins)) (xa-be-x64-br-flush pending xs acc)) t))
-             (t (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx pending acc chg)))))
+             (t (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m fl no-mv-ret-p lv-ctx pending acc chg)))))
         ((10 22)
-         (let ((hit (if (and (pairp r1) (fx= (car (car r1)) 140)) (xa-be-x64-pp-setcc-z-try xs lt-m no-mv-ret-p lv-ctx) nil)))
+         (let ((hit (if (and (pairp r1) (fx= (car (car r1)) 140))
+                      (xa-be-x64-pp-setcc-z-try xs lt-m no-mv-ret-p lv-ctx (not (fx= (fxand fl 2) 0))) nil)))
            (if (not (null hit))
-             (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m has-ind no-mv-ret-p lv-ctx
+             (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m fl no-mv-ret-p lv-ctx
                (cdr hit) (xa-rev-prepend (car hit) (xa-be-x64-br-flush pending xs acc)) t)
-             (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx pending acc chg))))
+             (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m fl no-mv-ret-p lv-ctx pending acc chg))))
         (145
          (cond
            ((and (fx= (nth 1 ins) 32) (fx= (nth 2 ins) (nth 3 ins)) (pairp r1) (pairp (cdr r1))
                  (or (fx= (car (car r1)) 43) (fx= (car (car r1)) 136)) (equal (cadr r1) ins))
-            (xa-be-x64-pp-dm120-rw orig (cddr r1) lt-m ref-m has-ind no-mv-ret-p lv-ctx
+            (xa-be-x64-pp-dm120-rw orig (cddr r1) lt-m ref-m fl no-mv-ret-p lv-ctx
               (cddr r1) (cons (car r1) (cons ins (xa-be-x64-br-flush pending xs acc))) t))
            ((and (fx= (nth 1 ins) 32) (fx= (nth 2 ins) (nth 3 ins)) (not (fx= (nth 2 ins) 4))
                  (not (fx= (nth 2 ins) 5)) (xa-be-x64-pp-dm120-low32-win-p (nth 2 ins) r1 4 lt-m no-mv-ret-p nil))
-            (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx r1 (xa-be-x64-br-flush pending xs acc) t))
-           (t (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx pending acc chg))))
+            (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m fl no-mv-ret-p lv-ctx r1 (xa-be-x64-br-flush pending xs acc) t))
+           (t (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m fl no-mv-ret-p lv-ctx pending acc chg))))
         (1
          (let ((hit (if (and (pairp r1) (fx= (car (car r1)) 34))
                       (xa-be-x64-pp-sink-shl-try xs lt-m ref-m has-ind no-mv-ret-p lv-ctx) nil)))
            (cond
              ((not (null hit))
-              (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m has-ind no-mv-ret-p lv-ctx
+              (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m fl no-mv-ret-p lv-ctx
                 (cdr hit) (xa-rev-prepend (car hit) (xa-be-x64-br-flush pending xs acc)) t))
              ((and (pairp r1) (not (fx= (nth 1 ins) (nth 2 ins))) (not (fx= (nth 1 ins) 4))
                    (not (fx= (nth 2 ins) 4)) (not (fx= (nth 1 ins) 5)) (not (fx= (nth 2 ins) 5)))
@@ -2483,10 +2491,10 @@
                                       (and (null lv-ctx) (xa-be-x64-pp-r2-dead-sr-p b nr1 lt-m no-mv-ret-p 12))))))
                 (if (or (car cw) dead-b)
                   (let ((a1 (xa-be-x64-br-flush pending xs acc)))
-                    (xa-be-x64-pp-dm120-rw orig nr1 lt-m ref-m has-ind no-mv-ret-p lv-ctx nr1 (if dead-b a1 (cons ins a1)) t))
-                  (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx pending acc chg))))
-             (t (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx pending acc chg)))))
-        (else (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx pending acc chg))))))
+                    (xa-be-x64-pp-dm120-rw orig nr1 lt-m ref-m fl no-mv-ret-p lv-ctx nr1 (if dead-b a1 (cons ins a1)) t))
+                  (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m fl no-mv-ret-p lv-ctx pending acc chg))))
+             (t (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m fl no-mv-ret-p lv-ctx pending acc chg)))))
+        (else (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m fl no-mv-ret-p lv-ctx pending acc chg))))))
 
 ;; R24-1: Zero-duplication tiny fallthrough-bridge block relocation (`xa-be-x64-pp-reloc-bridge`).
 ;; Relocates a short local block `(0 H1)..(0 Hk) B... (7 F)` (`1 <= |B| <= 10`) into a `(7 Hi) (0 Lx)* (0 F)` site
@@ -2836,16 +2844,18 @@
 
 ;; Fast cached entry for `xa-be-x64-pp-demote-movsxd-rx32-ex` reusing R2 scan `sc` (local-label map + feature bits).
 ;; Precondition: when `sc` is non-nil, `ir0` matches the IR scanned for `sc` and contains no local-label `op 9` calls.
-(def- xa-be-x64-pp-demote-movsxd-rx32-cached (ir0 no-mv-ret-p lv-ctx sc)
+(def- xa-be-x64-pp-demote-movsxd-rx32-cached (ir0 no-mv-ret-p lv-ctx sc (no-cz-p bool))
   (if (and (not (null sc)) (fx= (fxand (nth 4 sc) 48) 0))
     ir0
     (let* ((lt-m (if (null sc) (xa-be-x64-pp-dm120-lbl-map ir0 (map)) (nth 0 sc)))
            (ref-m (if (and (not (null sc)) (not (null (nth 1 sc)))) (nth 1 sc) (xa-be-x64-collect-ref-lbls ir0 (map))))
-           (has-ind (if (null sc) (xa-be-x64-pp-has-ind-or-60-p ir0) (or (nth 5 sc) (not (fx= (fxand (nth 4 sc) 128) 0))))))
-      (xa-be-x64-pp-dm120-rw ir0 ir0 lt-m ref-m has-ind no-mv-ret-p lv-ctx ir0 nil nil))))
+           (has-ind (if (null sc) (xa-be-x64-pp-has-ind-or-60-p ir0) (or (nth 5 sc) (not (fx= (fxand (nth 4 sc) 128) 0)))))
+           (fl (fxor (if has-ind 1 0) (if no-cz-p 2 0))))
+      (xa-be-x64-pp-dm120-rw ir0 ir0 lt-m ref-m fl no-mv-ret-p lv-ctx ir0 nil nil))))
 
+;; Uncached entry for `xa-be-x64-pp-demote-movsxd-rx32-cached` with `no-cz-p = nil`.
 (def- xa-be-x64-pp-demote-movsxd-rx32-ex (ir0 no-mv-ret-p lv-ctx)
-  (xa-be-x64-pp-demote-movsxd-rx32-cached ir0 no-mv-ret-p lv-ctx nil))
+  (xa-be-x64-pp-demote-movsxd-rx32-cached ir0 no-mv-ret-p lv-ctx nil nil))
 (def xa-be-x64-pp-demote-movsxd-rx32 (ir no-mv-ret-p)
   (xa-be-x64-pp-demote-movsxd-rx32-ex (xa-be-x64-pp-inv-br-rw ir nil) no-mv-ret-p nil))
 
