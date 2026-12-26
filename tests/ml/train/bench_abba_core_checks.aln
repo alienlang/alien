@@ -1,6 +1,6 @@
 ;;; tests/ml/train/bench_abba_core_checks.aln -- Pure checks of bench/ml/train/bench_abba_core.aln: settings, GPU tables,
 ;;; child arguments, hostile child output, statistics and file size limits. Expected numbers come from the former Python
-;;; benchmark, gpu_specs.py, Python's statistics module and an independent SplitMix64.
+;;; benchmark and GPU spec lookup, Python's statistics module and an independent SplitMix64.
 (module bench_abba_core_checks
   (export core-checks)
   (import bench_abba_core :as core)
@@ -106,7 +106,7 @@
                       (cat "peaks of " (car gpus)))
              (check-peak bf16 fp8 (cdr gpus)))))
 
-  ;; The lookup table and the fallbacks of gpu_specs.py.
+  ;; The shared GPU lookup and its fallbacks.
   (def- check-gpus () -> bool
     (let ((arch (lambda ((capability str) (expected str)) -> bool (require (equal (core/sm-arch capability) expected) (cat "capability " capability)))))
       (check-peak 312.0 nil (list "NVIDIA A100-SXM4-80GB" "NVIDIA PG509-210" "a100"))
@@ -118,6 +118,8 @@
       (check-peak nil nil (list "" "unknown" "NVIDIA V100" "A30" "A100 MIG 1g.10gb" "NVIDIA H100 mig"))
       (require (and (equal (core/fp8-peak "x" "sm_90a" 500.25) 1000.5) (null (core/fp8-peak "x" "sm_80" 500.25))
                     (null (core/fp8-peak "H100 MIG" "sm_91" 500.0)) (null (core/fp8-peak "H100" "sm_90a" nil))) "FP8 peak by architecture")
+      (require (and (equal (core/fp8-peak "H100" "unknown" 0.125) 0.2)
+                    (equal (core/fp8-peak "H100" "unknown" 300000000000000.0) 600000000000000.0)) "FP8 override rounding")
       (arch "9.0" "sm_90a") (arch "10.0" "sm_100a") (arch "8.0" "sm_80") (arch "12.1" "sm_121")
       (arch "" "unknown") (arch "9" "unknown") (arch "x.0" "unknown") (arch "9.0.1" "unknown") (arch "9." "unknown") (arch "-1.0" "unknown")))
 

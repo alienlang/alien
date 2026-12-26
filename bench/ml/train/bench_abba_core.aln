@@ -7,7 +7,8 @@
           Plan plan-alien plan-python plan-script plan-workloads plan-blocks plan-warmup plan-steps plan-mode plan-fp8
           plan-peak plan-out Workload workload-name workload-named useful-flops mfu-pct
           bf16-peak fp8-peak sm-arch Selector NoGpu OnlyGpu Uuid selector-of only-uuid uuid-query telemetry-query
-          Smi parse-smi Gpu gpu-of gpu-bf16 gpu-fp8 gpu-json live-gpu
+          Smi parse-smi smi-name smi-uuid smi-capability smi-vram
+          Gpu gpu-of describe-gpu gpu-bf16 gpu-fp8 gpu-json gpu-spec-json live-gpu
           alien-argv pytorch-argv monotonic-text block-order warmup-retry-p
           Run run-signature run-json parse-alien parse-pytorch recipe-error
           select median quartile bootstrap-ci fixed round-to
@@ -270,8 +271,7 @@
   (def- any-in-p ((text str) (parts StrList)) -> bool
     (and (not (null parts)) (or (holds-p text (car parts)) (any-in-p text (cdr parts)))))
 
-  ;; Dense BF16 peak TFLOPS of a full GPU by name, or nil. The table is that of gpu_specs.py, which the PyTorch
-  ;; reference scripts still use. Change both together.
+  ;; Shared dense BF16 peak TFLOPS of a full GPU by name, or nil.
   (def bf16-peak ((gpu str)) -> (? f64)
     (let ((name (string-downcase gpu)))
       (cond ((holds-p name "mig") nil)
@@ -289,7 +289,9 @@
       (if (and (not (null bf16))
                (or (member-p arch (list "sm_90a" "sm_90" "sm_100a" "sm_100"))
                    (and (any-in-p name (list "h100" "h200" "h800" "b200")) (not (holds-p name "mig")))))
-        (round-to (f64* 2.0 bf16) 1)
+        (let ((peak (f64* 2.0 bf16)))
+          ;; At 2^49 the binary64 spacing is already greater than 0.1, so decimal rounding cannot change it.
+          (if (f64< peak 562949953421312.0) (round-to peak 1) peak))
         nil)))
 
   ;; SM architecture of a compute capability such as "9.0", or "unknown".
@@ -334,11 +336,13 @@
   ;; Telemetry of one GPU.
   (struct Smi (uuid str) (name str) (capability str) (driver str) (limit f64) (draw f64) (temp f64) (sm f64) (mem f64) (vram f64))
 
-  ;; Numbers of all fields, or nil when one is unavailable.
+  ;; Signed telemetry readings, or nil when one is unavailable.
   (def- numbers ((fields StrList) (acc F64List)) -> (? F64List)
     (if (null fields)
       (reverse acc)
-      (let ((v (number-in (car fields) 0.0 (largest)))) (if (null v) nil (numbers (cdr fields) (cons v acc))))))
+      (let* ((text (car fields)) (neg (string-eq-at text 0 "-"))
+             (v (number-in (if neg (sub text 1 (len text)) text) 0.0 (largest))))
+        (if (null v) nil (numbers (cdr fields) (cons (if neg (f64- 0.0 v) v) acc))))))
 
   ;; Telemetry in the first line of a CSV answer, or nil when it is incomplete.
   (def parse-smi ((csv str)) -> (? Smi)
@@ -349,19 +353,24 @@
         (let ((values (numbers (list (nth 4 fields) (nth 5 fields) (nth 6 fields) (nth 7 fields) (nth 8 fields) (nth 9 fields)) nil)))
           (if (null values)
             nil
-            (make-smi (nth 0 fields) (nth 1 fields) (nth 2 fields) (nth 3 fields) (nth 0 values) (nth 1 values) (nth 2 values)
-                      (nth 3 values) (nth 4 values) (round-to (f64/ (nth 5 values) 1024.0) 2)))))))
+            (let* ((gib (f64/ (nth 5 values) 1024.0)) (neg (f64< gib 0.0))
+                   (rounded (round-to (if neg (f64- 0.0 gib) gib) 2)))
+              (make-smi (nth 0 fields) (nth 1 fields) (nth 2 fields) (nth 3 fields) (nth 0 values) (nth 1 values) (nth 2 values)
+                        (nth 3 values) (nth 4 values) (if neg (f64- 0.0 rounded) rounded))))))))
 
   ;; Identity and peaks of the GPU with its telemetry, if any.
   (struct Gpu (name str) (uuid str) (capability str) (vram (? f64)) (bf16 (? f64)) (fp8 (? f64)) (smi (? Smi)))
 
+  ;; Describe an identified GPU, with optional BF16 override and telemetry.
+  (def describe-gpu ((name str) (uuid str) (capability str) (vram (? f64)) (peak (? f64)) (smi (? Smi))) -> Gpu
+    (let ((bf16 (if (null peak) (bf16-peak name) peak)))
+      (make-gpu name uuid capability vram bf16 (fp8-peak name (sm-arch capability) bf16) smi)))
+
   ;; Describe a GPU by telemetry and a given BF16 peak, either of which may be missing.
   (def gpu-of ((smi (? Smi)) (peak (? f64))) -> Gpu
-    (let* ((name (if (null smi) "unknown" (smi-name smi)))
-           (capability (if (null smi) "unknown" (smi-capability smi)))
-           (bf16 (if (null peak) (bf16-peak name) peak)))
-      (make-gpu name (if (null smi) "unknown" (smi-uuid smi)) capability (if (null smi) nil (smi-vram smi)) bf16
-                (fp8-peak name (sm-arch capability) bf16) smi)))
+    (if (null smi)
+      (describe-gpu "unknown" "unknown" "unknown" nil peak nil)
+      (describe-gpu (smi-name smi) (smi-uuid smi) (smi-capability smi) (smi-vram smi) peak smi)))
 
   ;; Same GPU with later telemetry.
   (def live-gpu ((gpu Gpu) (smi (? Smi))) -> Gpu
@@ -379,15 +388,25 @@
   (def- maybe-number ((x (? f64))) -> str
     (if (null x) "null" (j/encode x)))
 
+  ;; Identity and peaks common to both benchmark paths. A finite override can overflow when doubled for FP8;
+  ;; the reference's JSON reader maps the out-of-range number back to positive infinity.
+  (def- gpu-spec-fields ((gpu Gpu)) -> Fields
+    (let ((fp8 (gpu-fp8 gpu)))
+      (list (cons "gpu_name" (j/encode (gpu-name gpu))) (cons "gpu_uuid" (j/encode (gpu-uuid gpu)))
+            (cons "sm_arch" (j/encode (sm-arch (gpu-capability gpu)))) (cons "compute_cap" (j/encode (gpu-capability gpu)))
+            (cons "total_vram_gib" (maybe-number (gpu-vram gpu))) (cons "peak_bf16_tflops" (maybe-number (gpu-bf16 gpu)))
+            (cons "peak_fp8_tflops" (if (and (not (null fp8)) (f64= fp8 (f64 "inf"))) "1e999" (maybe-number fp8))))))
+
+  ;; Only the identity and peaks, for the PyTorch reference scripts.
+  (def gpu-spec-json ((gpu Gpu)) -> str
+    (members (gpu-spec-fields gpu) nil))
+
   ;; Telemetry of the GPU, or its identity alone when nvidia-smi gives none.
   (def gpu-json ((gpu Gpu)) -> str
     (let ((smi (gpu-smi gpu)))
       (members
         (append
-          (list (cons "gpu_name" (j/encode (gpu-name gpu))) (cons "gpu_uuid" (j/encode (gpu-uuid gpu)))
-                (cons "sm_arch" (j/encode (sm-arch (gpu-capability gpu)))) (cons "compute_cap" (j/encode (gpu-capability gpu)))
-                (cons "total_vram_gib" (maybe-number (gpu-vram gpu))) (cons "peak_bf16_tflops" (maybe-number (gpu-bf16 gpu)))
-                (cons "peak_fp8_tflops" (maybe-number (gpu-fp8 gpu))))
+          (gpu-spec-fields gpu)
           (if (null smi)
             (list (cons "telemetry_status" "\"nvidia_smi_unavailable_or_unmapped\""))
             (list (cons "driver" (j/encode (smi-driver smi))) (cons "power_limit_w" (j/encode (smi-limit smi)))
