@@ -1,0 +1,512 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_isel_abi_opt_test.aln -- End-to-end multi-target regression test for
+;;; AArch64 ISel & ABI optimizations:
+;;; - Single-instruction narrow constant shifts (i8/i16/i32 l.shl/l.shr/l.sar -> sbfiz/ubfx/sbfx/movz)
+;;; - Direct-source l.sext/l.zext/l.trunc/l.addr/l.tag/l.fix.word/l.popcnt/l.bswap & wider-dst l.zext wrap elision
+;;; - Shifted-operand multiply strength reduction (+/-2^60..63, +/-(2^k-1)*2^s -> sub-r-lsl/ubfm, zero mul)
+;;; - Narrow-int l.and/l.or/l.mul immediate wrap elision
+;;; - 4096*k +/- 1 immediate-adjusted compares (32767, 65535, 4097, -32769, signed & unsigned) -> 1-insn cmp/cmn lsl #12
+;;; - Zero-spill narrow-int & direct-slot l.sdiv/l.udiv/l.srem/l.urem
+;;; - Zero-offset ldar/stlr, b1 strb wzr / direct cmp+cset, FP register-offset str d/s
+;;; - Proven-b1 l.select lowering, large-constant csinc/csneg/csinv pairs, subs+d0-vs-0 csel (mi/pl/eq/ne),
+;;;   shifted compare vs 0 (cmp xzr, xM, lsl/lsr/asr #k), cmp+eq/ne 1 -> cset, and frameless l.memset leaf
+;;; Verifies host x86-64 (-O1/-O2/-Os) == AArch64 (-O1/-O2/-Os/GC64K), live-executed raw AIR-L probes under
+;;; qemu-aarch64, GNU + LLVM objdump-compatible per-probe & user <xfn_*> disasm checks, and alien-ir-verify.
+;;; Usage: [ALIEN=...] [COMPILER=...] [SELFTEST=...] [IRV=...] [OBJDUMP=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_isel_abi_opt_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (build-run env-or find-a64-objdump join-path no-skip-strict-mode-p))
+
+;; Fail-closed assertion helper: prints PASS or raises an error.
+(def- must ((ok bool) (name str) (detail str)) -> bool (!io !try)
+  (if ok
+    (progn (print (cat "[PASS] " name)) t)
+    (error (cat "FAIL: " name " :: " detail))))
+
+;; Validate an executable path so invalid explicit overrides fail closed.
+(def- exec-file-p ((p str)) -> bool (!io !exec)
+  (and (fx> (len p) 0)
+       (fx= (vec-ref (sh/exec-cmd (list "/bin/sh" "-c" "command -v \"$1\" >/dev/null 2>&1" "_" p) "") 0) 0)))
+
+;; Locate qemu-aarch64 honoring QEMU_AARCH64 override; fails closed on invalid override or strict mode.
+(def- find-qemu ((strict bool)) -> str (!io !exec !try)
+  (let* ((ov (env-or "QEMU_AARCH64" ""))
+         (_ (if (and (fx> (len ov) 0) (not (exec-file-p ov)))
+              (error (cat "FAIL: QEMU_AARCH64 is not executable: " ov))
+              t))
+         (q (if (fx> (len ov) 0) ov (let ((f (sh/find-qemu-aarch64))) (if (null f) "" f)))))
+    (cond
+      ((fx> (len q) 0) q)
+      (strict (error "FAIL: qemu-aarch64 not found (set QEMU_AARCH64 or put qemu-aarch64 in PATH)"))
+      (t ""))))
+
+;; Locate AArch64 objdump honoring OBJDUMP override; fails closed on invalid override or strict mode.
+(def- find-objdump ((strict bool)) -> str (!io !exec !try)
+  (let* ((ov (env-or "OBJDUMP" ""))
+         (_ (if (and (fx> (len ov) 0) (not (exec-file-p ov)))
+              (error (cat "FAIL: OBJDUMP is not executable: " ov))
+              t))
+         (od (if (fx> (len ov) 0) ov (find-a64-objdump))))
+    (cond
+      ((fx> (len od) 0) od)
+      (strict (error "FAIL: aarch64 objdump not found (set OBJDUMP or put objdump/llvm-objdump in PATH)"))
+      (t ""))))
+
+;; Detect LLVM objdump via --version output containing "LLVM".
+(def- llvm-objdump-p ((od str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list od "--version") "")))
+    (s/contains (cat (vec-ref r 1) (vec-ref r 2)) "LLVM")))
+
+;; Assert an ERE matches disassembly text `d`.
+(def- must-match ((d str) (ere str) (label str)) -> bool (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "grep" "-qE" ere) d)))
+    (must (fx= (vec-ref r 0) 0) (cat "disasm: " label) (cat ere "\n" d))))
+
+;; Assert an ERE does NOT match disassembly text `d` (fail-closed: grep exit 1 only).
+(def- must-absent ((d str) (ere str) (label str)) -> bool (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "grep" "-E" ere) d)))
+    (must (fx= (vec-ref r 0) 1) (cat "disasm absent: " label) (cat "rc=" (str (vec-ref r 0)) " " (vec-ref r 1)))))
+
+;; Isolated raw AIR-L probe specs: `(name fn-ir want-ere absent-ere label)`.
+(def- air-probe-specs () -> (list (list str))
+  (list
+    (list "p_i32_shr4"
+      (cat "  (func p_i32_shr4 ((x i32)) -> (i32)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((x i32)) (= (r i32) (l.shr x (i 4))) (ret r)))\n")
+      "ubfx[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+#(0x)?4,[[:space:]]+#(0x1c|28)\\b"
+      "sxtw[[:space:]]+"
+      "AIR probe <p_i32_shr4>: i32 shr 4 -> single ubfx (zero sxtw)")
+    (list "p_i32_sar4"
+      (cat "  (func p_i32_sar4 ((x i32)) -> (i32)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((x i32)) (= (r i32) (l.sar x (i 4))) (ret r)))\n")
+      "sbfx[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+#(0x)?4,[[:space:]]+#(0x1c|28)\\b"
+      "sxtw[[:space:]]+"
+      "AIR probe <p_i32_sar4>: i32 sar 4 -> single sbfx (zero sxtw)")
+    (list "p_i16_shl3"
+      (cat "  (func p_i16_shl3 ((x i16)) -> (i16)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((x i16)) (= (r i16) (l.shl x (i 3))) (ret r)))\n")
+      "sbfiz[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+#(0x)?3,[[:space:]]+#(0x0?d|13)\\b"
+      "sxth[[:space:]]+"
+      "AIR probe <p_i16_shl3>: i16 shl 3 -> single sbfiz (zero sxth)")
+    (list "p_i8_sar10"
+      (cat "  (func p_i8_sar10 ((x i8)) -> (i8)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((x i8)) (= (r i8) (l.sar x (i 10))) (ret r)))\n")
+      "sbfx[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+#(0x)?7,[[:space:]]+#(0x)?1\\b"
+      "sxtb[[:space:]]+"
+      "AIR probe <p_i8_sar10>: i8 sar >= 8 -> single sign-bit sbfx #7, #1")
+    (list "p_zext_i8_i32"
+      (cat "  (func p_zext_i8_i32 ((a i64) (x i8)) -> (i32)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((a i64) (x i8)) (= (r i32) (l.zext (type i32) x)) (ret r)))\n")
+      "(ubfx|uxtb|and)[[:space:]]+[xw][0-9]+,[[:space:]]+[xw][0-9]+"
+      "(sxtw[[:space:]]+|mov[[:space:]]+x0,[[:space:]]+x1\\b)"
+      "AIR probe <p_zext_i8_i32>: zext i8->i32 emits single ubfx x0, x1 (zero mov, zero sxtw)")
+    (list "p_and_i32_mask"
+      (cat "  (func p_and_i32_mask ((x i32)) -> (i32)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((x i32)) (= (r i32) (l.and x (i 255))) (ret r)))\n")
+      "and[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+#(0xff|255)\\b"
+      "sxtw[[:space:]]+"
+      "AIR probe <p_and_i32_mask>: i32 and 255 skips redundant sxtw")
+    (list "p_cmp_65535"
+      (cat "  (func p_cmp_65535 ((x i64)) -> (i64)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((x i64)) (= (c b1) (l.le x (i 65535))) (= (r i64) (l.zext (type i64) c)) (ret r)))\n")
+      "cmp[[:space:]]+x[0-9]+,[[:space:]]+#(0x10|16),[[:space:]]+lsl[[:space:]]+#(0x0?c|12)\\b"
+      "mov[[:space:]]+x16,"
+      "AIR probe <p_cmp_65535>: x <= 65535 -> 1-insn cmp #16 lsl #12 (zero mov x16)")
+    (list "p_cmp_4097"
+      (cat "  (func p_cmp_4097 ((x i64)) -> (i64)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((x i64)) (= (c b1) (l.ult x (i 4097))) (= (r i64) (l.zext (type i64) c)) (ret r)))\n")
+      "cmp[[:space:]]+x[0-9]+,[[:space:]]+#(0x)?1,[[:space:]]+lsl[[:space:]]+#(0x0?c|12)\\b"
+      "mov[[:space:]]+x16,"
+      "AIR probe <p_cmp_4097>: x <u 4097 -> 1-insn cmp #1 lsl #12")
+    (list "p_mul_14"
+      (cat "  (func p_mul_14 ((x i64)) -> (i64)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((x i64)) (= (r i64) (l.mul x (i 14))) (ret r)))\n")
+      "sub[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+lsl[[:space:]]+#(0x)?1\\b"
+      "mul[[:space:]]+x[0-9]+,"
+      "AIR probe <p_mul_14>: mul 14 -> ubfm+sub-r-lsl (zero mul)")
+    (list "p_mul_m14"
+      (cat "  (func p_mul_m14 ((x i64)) -> (i64)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((x i64)) (= (r i64) (l.mul x (i -14))) (ret r)))\n")
+      "sub[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+lsl[[:space:]]+#(0x)?3\\b"
+      "mul[[:space:]]+x[0-9]+,"
+      "AIR probe <p_mul_m14>: mul -14 -> sub-r-lsl+lsl (zero mul)")
+    (list "p_i32_sdiv"
+      (cat "  (func p_i32_sdiv ((a i32) (b i32)) -> (i32)\n"
+           "    (attrs (effects trap div) (caps) no-tc noguard)\n"
+           "    (block e ((a i32) (b i32)) (= (r i32) (l.sdiv a b)) (ret r)))\n")
+      "sdiv[[:space:]]+x[0-9]+,[[:space:]]+x16,[[:space:]]+x17\\b"
+      "stur[[:space:]]+x[0-9]+,[[:space:]]+\\[x29,"
+      "AIR probe <p_i32_sdiv>: narrow i32 sdiv stages via x16/x17 with zero spill")
+    (list "p_atom_ldst"
+      (cat "  (func p_atom_ldst ((p ptr) (v i64)) -> (i64)\n"
+           "    (attrs (effects read write sync) (caps) no-tc noguard)\n"
+           "    (block e ((p ptr) (v i64))\n"
+           "      (l.store.rel (type i64) p (i 0) v)\n"
+           "      (= (r i64) (l.load.acq (type i64) p (i 0))) (ret r)))\n")
+      "stlr[[:space:]]+x[0-9]+,[[:space:]]+\\[x0\\]"
+      "mov[[:space:]]+x16,[[:space:]]+x0\\b"
+      "AIR probe <p_atom_ldst>: zero-offset ldar/stlr direct on [x0] (zero mov x16)")
+    (list "p_b1_store"
+      (cat "  (func p_b1_store ((p ptr) (v b1)) -> (i64)\n"
+           "    (attrs (effects write) (caps) no-tc noguard)\n"
+           "    (block e ((p ptr) (v b1)) (l.store (type b1) p (i 0) v) (ret (i 1))))\n")
+      "cmp[[:space:]]+x1,[[:space:]]+#(0x)?0\\b"
+      "mov[[:space:]]+x16,[[:space:]]+x1\\b"
+      "AIR probe <p_b1_store>: b1 reg store compares x1 directly (zero mov x16, x1)")
+    (list "p_f64_str_rx"
+      (cat "  (func p_f64_str_rx ((p ptr) (off i64) (v f64)) -> (i64)\n"
+           "    (attrs (effects write) (caps) no-tc noguard)\n"
+           "    (block e ((p ptr) (off i64) (v f64)) (l.store (type f64) p off v) (ret (i 0))))\n")
+      "str[[:space:]]+d0,[[:space:]]+\\[x0,[[:space:]]+x1\\]"
+      "add[[:space:]]+x16,[[:space:]]+x0,[[:space:]]+x1\\b"
+      "AIR probe <p_f64_str_rx>: f64 reg-offset store -> single str d0, [x0, x1]")
+    (list "p_memset_leaf"
+      (cat "  (func p_memset_leaf ((p ptr) (n i64)) -> (i64)\n"
+           "    (attrs (effects write) (caps) no-tc noguard)\n"
+           "    (block e ((p ptr) (n i64)) (l.memset p (i 65) n) (ret (i 0))))\n")
+      "strb[[:space:]]+w1,[[:space:]]+\\[x0\\]"
+      "stp[[:space:]]+x29,[[:space:]]+x30,"
+      "AIR probe <p_memset_leaf>: l.memset leaf stays frameless (zero stp x29, x30)")
+    (list "p_b1_sel_pow2"
+      (cat "  (func p_b1_sel_pow2 ((a i64) (b i64)) -> (i64)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((a i64) (b i64))\n"
+           "      (= (c b1) (l.lt a b))\n"
+           "      (= (k i64) (l.add a (i 1)))\n"
+           "      (= (s i64) (l.select c (i 15) (i 7)))\n"
+           "      (= (r i64) (l.add s k)) (ret r)))\n")
+      "lsl[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+#(0x)?3\\b"
+      "csel[[:space:]]+"
+      "AIR probe <p_b1_sel_pow2>: proven-b1 select 15/7 -> lsl #3 + add #7 (zero csel)")
+    (list "p_subs_d0_mi"
+      (cat "  (func p_subs_d0_mi ((a i64) (b i64)) -> (i64)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((a i64) (b i64))\n"
+           "      (= (d i64) (l.sub a b))\n"
+           "      (= (c b1) (l.lt d (i 0)))\n"
+           "      (= (r i64) (l.select c (i 0) d)) (ret r)))\n")
+      "subs[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+"
+      "cmp[[:space:]]+x[0-9]+,[[:space:]]+#(0x)?0\\b"
+      "AIR probe <p_subs_d0_mi>: d=sub a b; lt d 0; select -> subs + csel mi (zero cmp #0)")
+    (list "p_sh_cmp0"
+      (cat "  (func p_sh_cmp0 ((x i64)) -> (i64)\n"
+           "    (attrs (effects) (caps) no-tc noguard)\n"
+           "    (block e ((x i64))\n"
+           "      (= (s i64) (l.shl x (i 4)))\n"
+           "      (= (c b1) (l.eq s (i 0)))\n"
+           "      (= (r i64) (l.zext (type i64) c)) (ret r)))\n")
+      "(cmp|negs)[[:space:]]+(xzr,[[:space:]]+)?x[0-9]+,[[:space:]]+lsl[[:space:]]+#(0x)?4\\b"
+      "lsl[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+#(0x)?4\\b"
+      "AIR probe <p_sh_cmp0>: shl 4 + eq 0 -> cmp xzr/negs lsl #4 (zero standalone lsl)")))
+
+;; Concatenate probe IR function bodies from `specs`.
+(def- join-probe-ir ((specs (list (list str))) (acc str)) -> str
+  (if (null specs) acc
+    (join-probe-ir (cdr specs) (cat acc (nth 1 (car specs))))))
+
+;; Extra raw AIR-L probes for narrow srem, i8/i16 shift edge counts, proven-b1 select ops, and csinc/csinv on l.sub +/-1.
+(def- air-extra-probes () -> str
+  (cat "  (func p_i32_srem ((a i32) (b i32)) -> (i32)\n"
+       "    (attrs (effects trap div) (caps) no-tc noguard)\n"
+       "    (block e ((a i32) (b i32)) (= (r i32) (l.srem a b)) (ret r)))\n"
+       "  (func p_i8_shl8 ((x i8)) -> (i8)\n"
+       "    (attrs (effects) (caps) no-tc noguard)\n"
+       "    (block e ((x i8)) (= (r i8) (l.shl x (i 8))) (ret r)))\n"
+       "  (func p_i16_shr16 ((x i16)) -> (i16)\n"
+       "    (attrs (effects) (caps) no-tc noguard)\n"
+       "    (block e ((x i16)) (= (r i16) (l.shr x (i 16))) (ret r)))\n"
+       "  (func p_b1_sel_ops ((a i64) (b i64)) -> (i64)\n"
+       "    (attrs (effects) (caps) no-tc noguard)\n"
+       "    (block e ((a i64) (b i64))\n"
+       "      (= (c b1) (l.lt a b))\n"
+       "      (= (k i64) (l.add a (i 1)))\n"
+       "      (= (s0 i64) (l.select c (i 0) (i 1)))\n"
+       "      (= (s1 i64) (l.select c (i -1) (i 0)))\n"
+       "      (= (s2 i64) (l.select c (i 8) (i 0)))\n"
+       "      (= (t0 i64) (l.add s0 s1))\n"
+       "      (= (t1 i64) (l.add t0 s2))\n"
+       "      (= (r i64) (l.add t1 k)) (ret r)))\n"
+       "  (func p_sub_m1_csop ((c i64) (x i64) (y i64)) -> (i64)\n"
+       "    (attrs (effects) (caps) no-tc noguard)\n"
+       "    (block e ((c i64) (x i64) (y i64))\n"
+       "      (= (p1 i64) (l.sub x (i -1)))\n"
+       "      (= (q b1) (l.eq c (i 0)))\n"
+       "      (= (r1 i64) (l.select q p1 y))\n"
+       "      (= (n1 i64) (l.sub (i -1) x))\n"
+       "      (= (q2 b1) (l.gt c (i 0)))\n"
+       "      (= (r2 i64) (l.select q2 n1 y))\n"
+       "      (= (r i64) (l.add r1 r2)) (ret r)))\n"))
+
+;; Live AIR-L checker calling every probe (incl. edge/overflow values) and returning 0 iff all match.
+(def- air-probe-runner () -> str
+  (cat "  (func p_check () -> (i64)\n"
+       "    (attrs (effects read write trap div sync) (caps) no-tc noguard)\n"
+       "    (block e ()\n"
+       "      (= (buf ptr) (l.alloca (i 32)))\n"
+       "      (= (w_m16 i32) (l.trunc (type i32) (i -16)))\n"
+       "      (= (w_m1 i32) (l.trunc (type i32) (i -1)))\n"
+       "      (= (w_m100 i32) (l.trunc (type i32) (i -100)))\n"
+       "      (= (w_7 i32) (l.trunc (type i32) (i 7)))\n"
+       "      (= (h_4096 i16) (l.trunc (type i16) (i 4096)))\n"
+       "      (= (h_m1 i16) (l.trunc (type i16) (i -1)))\n"
+       "      (= (b_m5 i8) (l.trunc (type i8) (i -5)))\n"
+       "      (= (b_127 i8) (l.trunc (type i8) (i 127)))\n"
+       "      (= (b_m1 i8) (l.trunc (type i8) (i -1)))\n"
+       "      (= (bf b1) (l.eq (i 1) (i 2)))\n"
+       "      (= (r0 i32) (call p_i32_shr4 w_m16))\n"
+       "      (= (r1 i32) (call p_i32_sar4 w_m16))\n"
+       "      (= (r2 i16) (call p_i16_shl3 h_4096))\n"
+       "      (= (r3 i8) (call p_i8_sar10 b_m5))\n"
+       "      (= (r4 i8) (call p_i8_sar10 b_127))\n"
+       "      (= (r5 i32) (call p_zext_i8_i32 (i 9) b_m1))\n"
+       "      (= (r6 i32) (call p_and_i32_mask w_m1))\n"
+       "      (= (r7 i64) (call p_cmp_65535 (i 65535)))\n"
+       "      (= (r8 i64) (call p_cmp_65535 (i 65536)))\n"
+       "      (= (r9 i64) (call p_cmp_4097 (i 4096)))\n"
+       "      (= (r10 i64) (call p_cmp_4097 (i 4097)))\n"
+       "      (= (r11 i64) (call p_mul_14 (i 1000)))\n"
+       "      (= (r12 i64) (call p_mul_m14 (i 1000)))\n"
+       "      (= (r13 i32) (call p_i32_sdiv w_m100 w_7))\n"
+       "      (= (r14 i32) (call p_i32_srem w_m100 w_7))\n"
+       "      (= (r15 i64) (call p_atom_ldst buf (i 1234567)))\n"
+       "      (= (u0 i64) (call p_b1_store buf bf))\n"
+       "      (= (b0 i8) (l.load (type i8) buf (i 0)))\n"
+       "      (= (u1 i64) (call p_f64_str_rx buf (i 8) (f 3.5)))\n"
+       "      (= (fv f64) (l.load (type f64) buf (i 8)))\n"
+       "      (= (fb i64) (l.bitcast (type i64) fv))\n"
+       "      (= (u2 i64) (call p_memset_leaf buf (i 16)))\n"
+       "      (= (m0 i8) (l.load (type i8) buf (i 0)))\n"
+       "      (= (m1 i8) (l.load (type i8) buf (i 15)))\n"
+       "      (= (r16 i64) (call p_b1_sel_pow2 (i 3) (i 5)))\n"
+       "      (= (r17 i64) (call p_b1_sel_pow2 (i 5) (i 3)))\n"
+       "      (= (r18 i64) (call p_subs_d0_mi (i 10) (i 3)))\n"
+       "      (= (r19 i64) (call p_subs_d0_mi (i 3) (i 10)))\n"
+       "      (= (r20 i64) (call p_subs_d0_mi (i -9223372036854775808) (i 1)))\n"
+       "      (= (r21 i64) (call p_subs_d0_mi (i 9223372036854775807) (i -1)))\n"
+       "      (= (r22 i64) (call p_sh_cmp0 (i 1152921504606846976)))\n"
+       "      (= (r23 i64) (call p_sh_cmp0 (i 1)))\n"
+       "      (= (r24 i8) (call p_i8_shl8 b_127))\n"
+       "      (= (r25 i16) (call p_i16_shr16 h_m1))\n"
+       "      (= (r26 i64) (call p_b1_sel_ops (i 3) (i 5)))\n"
+       "      (= (r27 i64) (call p_b1_sel_ops (i 5) (i 3)))\n"
+       "      (= (r28 i64) (call p_sub_m1_csop (i 0) (i 41) (i 10)))\n"
+       "      (= (e0 b1) (l.ne r0 (i 268435455))) (= (a0 i64) (l.select e0 (i 1) (i 0)))\n"
+       "      (= (e1 b1) (l.ne r1 (i -1))) (= (a1 i64) (l.select e1 (i 2) a0))\n"
+       "      (= (e2 b1) (l.ne r2 (i -32768))) (= (a2 i64) (l.select e2 (i 3) a1))\n"
+       "      (= (e3 b1) (l.ne r3 (i -1))) (= (a3 i64) (l.select e3 (i 4) a2))\n"
+       "      (= (e4 b1) (l.ne r4 (i 0))) (= (a4 i64) (l.select e4 (i 5) a3))\n"
+       "      (= (e5 b1) (l.ne r5 (i 255))) (= (a5 i64) (l.select e5 (i 6) a4))\n"
+       "      (= (e6 b1) (l.ne r6 (i 255))) (= (a6 i64) (l.select e6 (i 7) a5))\n"
+       "      (= (e7 b1) (l.ne r7 (i 1))) (= (a7 i64) (l.select e7 (i 8) a6))\n"
+       "      (= (e8 b1) (l.ne r8 (i 0))) (= (a8 i64) (l.select e8 (i 9) a7))\n"
+       "      (= (e9 b1) (l.ne r9 (i 1))) (= (a9 i64) (l.select e9 (i 10) a8))\n"
+       "      (= (e10 b1) (l.ne r10 (i 0))) (= (a10 i64) (l.select e10 (i 11) a9))\n"
+       "      (= (e11 b1) (l.ne r11 (i 14000))) (= (a11 i64) (l.select e11 (i 12) a10))\n"
+       "      (= (e12 b1) (l.ne r12 (i -14000))) (= (a12 i64) (l.select e12 (i 13) a11))\n"
+       "      (= (e13 b1) (l.ne r13 (i -14))) (= (a13 i64) (l.select e13 (i 14) a12))\n"
+       "      (= (e14 b1) (l.ne r14 (i -2))) (= (a14 i64) (l.select e14 (i 15) a13))\n"
+       "      (= (e15 b1) (l.ne r15 (i 1234567))) (= (a15 i64) (l.select e15 (i 16) a14))\n"
+       "      (= (e16 b1) (l.ne b0 (i 0))) (= (a16 i64) (l.select e16 (i 17) a15))\n"
+       "      (= (e17 b1) (l.ne fb (i 4615063718147915776))) (= (a17 i64) (l.select e17 (i 18) a16))\n"
+       "      (= (e18 b1) (l.ne m0 (i 65))) (= (a18 i64) (l.select e18 (i 19) a17))\n"
+       "      (= (e19 b1) (l.ne m1 (i 65))) (= (a19 i64) (l.select e19 (i 20) a18))\n"
+       "      (= (e20 b1) (l.ne r16 (i 19))) (= (a20 i64) (l.select e20 (i 21) a19))\n"
+       "      (= (e21 b1) (l.ne r17 (i 13))) (= (a21 i64) (l.select e21 (i 22) a20))\n"
+       "      (= (e22 b1) (l.ne r18 (i 7))) (= (a22 i64) (l.select e22 (i 23) a21))\n"
+       "      (= (e23 b1) (l.ne r19 (i 0))) (= (a23 i64) (l.select e23 (i 24) a22))\n"
+       "      (= (e24 b1) (l.ne r20 (i 9223372036854775807))) (= (a24 i64) (l.select e24 (i 25) a23))\n"
+       "      (= (e25 b1) (l.ne r21 (i 0))) (= (a25 i64) (l.select e25 (i 26) a24))\n"
+       "      (= (e26 b1) (l.ne r22 (i 1))) (= (a26 i64) (l.select e26 (i 27) a25))\n"
+       "      (= (e27 b1) (l.ne r23 (i 0))) (= (a27 i64) (l.select e27 (i 28) a26))\n"
+       "      (= (e28 b1) (l.ne r24 (i 0))) (= (a28 i64) (l.select e28 (i 29) a27))\n"
+       "      (= (e29 b1) (l.ne r25 (i 0))) (= (a29 i64) (l.select e29 (i 30) a28))\n"
+       "      (= (e30 b1) (l.ne r26 (i 11))) (= (a30 i64) (l.select e30 (i 31) a29))\n"
+       "      (= (e31 b1) (l.ne r27 (i 7))) (= (a31 i64) (l.select e31 (i 32) a30))\n"
+       "      (= (e32 b1) (l.ne r28 (i 52))) (= (a32 i64) (l.select e32 (i 33) a31))\n"
+       "      (ret a32))))\n"
+       "(lbl \"_start\")\n(bl \"xfn_p_check\")\n(movz 8 94 0)\n(svc 0)\n(lbl \"rt_div_zero\")\n(brk 0)\n"))
+
+;; Compile and disassemble one standalone 1-function raw AIR-L probe, checking both positive and absent patterns.
+(def- check-single-air-probe ((selftest str) (od str) (is-llvm bool) (work str) (spec (list str))) -> bool (!io !exec !fs !try)
+  (let* ((nm (nth 0 spec))
+         (body (nth 1 spec))
+         (want-ere (nth 2 spec))
+         (abs-ere (nth 3 spec))
+         (lbl (nth 4 spec))
+         (air (join-path work (cat nm ".air")))
+         (elf (join-path work (cat nm ".elf")))
+         (_w (write-file air (cat "(air-module \"" nm "\" (attrs privileged)\n" body ")\n(lbl \"_start\")\n(movz 8 94 0)\n(svc 0)\n(lbl \"rt_div_zero\")\n(brk 0)\n")))
+         (rb (sh/exec-cmd (list selftest "--call" "xa-be-a64-emit-air-raw-elf" "--aln-file-arg" air "--out-elf" elf) ""))
+         (_ (must (fx= (vec-ref rb 0) 0) (cat "isolated AIR-L probe build: " nm) (cat (vec-ref rb 1) (vec-ref rb 2))))
+         (od-cmd (if is-llvm
+                   (list od "-d" "--triple=aarch64-unknown-linux-gnu" elf)
+                   (list od "-D" "-b" "binary" "-m" "aarch64" elf)))
+         (rd (sh/exec-cmd od-cmd ""))
+         (_d (must (fx= (vec-ref rd 0) 0) (cat "isolated AIR-L probe objdump: " nm) (vec-ref rd 2))))
+    (must-match (vec-ref rd 1) want-ere lbl)
+    (if (fx> (len abs-ere) 0)
+      (must-absent (vec-ref rd 1) abs-ere (cat lbl " (absent: " abs-ere ")"))
+      t)))
+
+;; Verify isolated per-probe disassembly for every raw AIR-L probe spec.
+(def- check-air-probe-disasm-loop ((selftest str) (od str) (is-llvm bool) (work str) (specs (list (list str)))) -> bool (!io !exec !fs !try)
+  (if (null specs) t
+    (progn
+      (check-single-air-probe selftest od is-llvm work (car specs))
+      (check-air-probe-disasm-loop selftest od is-llvm work (cdr specs)))))
+
+;; Compile, live-execute (when qemu present), and disassemble (when objdump present) all raw AIR-L probes.
+(def- check-air-probes ((selftest str) (od str) (qemu str) (work str)) -> i64 (!io !exec !fs !try)
+  (let* ((air (join-path work "a64_isel_abi_probes.air"))
+         (elf (join-path work "a64_isel_abi_probes.elf"))
+         (_w (write-file air (cat "(air-module \"a64_isel_abi_probes\" (attrs privileged)\n"
+                                  (join-probe-ir (air-probe-specs) "") (air-extra-probes)
+                                  (air-probe-runner))))
+         (rb (sh/exec-cmd (list selftest "--call" "xa-be-a64-emit-air-raw-elf" "--aln-file-arg" air "--out-elf" elf) ""))
+         (_ (must (fx= (vec-ref rb 0) 0) "raw AIR-L AArch64 probe ELF build" (cat (vec-ref rb 1) (vec-ref rb 2))))
+         (rcm (sh/exec-cmd (list "chmod" "+x" elf) ""))
+         (_cm (must (fx= (vec-ref rcm 0) 0) "chmod +x raw AIR-L probe ELF" (vec-ref rcm 2)))
+         (sk1 (if (fx> (len qemu) 0)
+                (let ((rq (sh/exec-cmd (list qemu elf) "")))
+                  (must (fx= (vec-ref rq 0) 0) "qemu-aarch64 live execution of all 33 raw AIR-L probe checks"
+                    (cat "rc=" (str (vec-ref rq 0)) " " (vec-ref rq 2)))
+                  0)
+                (progn (print "[SKIP] qemu-aarch64 missing: skipped live execution of raw AIR-L probes") 1)))
+         (sk2 (if (fx> (len od) 0)
+                (progn (check-air-probe-disasm-loop selftest od (llvm-objdump-p od) work (air-probe-specs)) 0)
+                (progn (print "[SKIP] aarch64 objdump missing: skipped isolated raw AIR-L probe disassembly") 1))))
+    (fx+ sk1 sk2)))
+
+;; End-to-end pure Alien corpus covering multiply strength reduction, 4096*k +/- 1 compares,
+;; large-constant select pairs, narrow-int/bool arithmetic, and shifted compares.
+(def- corpus-src () -> str
+  (cat "(def mul-ext-suite ((x i64)) -> int\n"
+       "  (let* ((ux (u64 x))\n"
+       "         (m0 (u64* ux (u64 14))) (m1 (u64* ux (u64 28))) (m2 (u64* ux (u64 30)))\n"
+       "         (m3 (u64* ux (u64 56))) (m4 (u64* ux (u64 60))) (m5 (u64* ux (u64 62)))\n"
+       "         (m6 (u64* ux (u64 -6))) (m7 (u64* ux (u64 -12))) (m8 (u64* ux (u64 -14)))\n"
+       "         (m9 (u64* ux (u64 -28))) (m10 (u64* ux (u64 -30)))\n"
+       "         (m11 (u64* ux (u64 4611686018427387904))))\n"
+       "    (u64->i64 (u64+ (u64-xor m0 m1) (u64+ (u64-xor m2 m3)\n"
+       "      (u64+ (u64-xor m4 m5) (u64+ (u64-xor m6 m7)\n"
+       "        (u64+ (u64-xor m8 m9) (u64-xor m10 m11)))))))))\n"
+       "(def cmp-adj-suite ((x i64)) -> i64\n"
+       "  (let ((c0 (if (fx<= x 32767) 1 0)) (c1 (if (fx> x 32767) 2 0))\n"
+       "        (c2 (if (fx<= x 65535) 4 0)) (c3 (if (fx> x 65535) 8 0))\n"
+       "        (c4 (if (fx< x 4097) 16 0)) (c5 (if (fx>= x 4097) 32 0))\n"
+       "        (c6 (if (fx<= x -32769) 64 0)) (c7 (if (fx> x -32769) 128 0))\n"
+       "        (c8 (if (u64< x 4097) 256 0)) (c9 (if (u64<= x 12287) 512 0))\n"
+       "        (c10 (if (fx>= 65535 x) 1024 0)))\n"
+       "    (fx+ c0 (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 c10))))))))))))\n"
+       "(def big-sel-pairs ((c i64)) -> int\n"
+       "  (let ((s0 (if (fx< c 0) (u64 100000) (u64 100001)))\n"
+       "        (s1 (if (fx= c 0) (u64 200001) (u64 200000)))\n"
+       "        (s2 (if (fx> c 5) (u64 123456) (u64 -123456)))\n"
+       "        (s3 (if (fx<= c 7) (u64 77777) (u64 -77778)))\n"
+       "        (s4 (if (fx> c 9) 123456 -123456)))\n"
+       "    (u64->i64 (u64+ (u64+ s0 s1) (u64+ (u64+ s2 s3) (u64 s4))))))\n"
+       "(def sh-cmp0-suite ((x i64)) -> i64\n"
+       "  (let ((c0 (if (u64= (u64-shl (u64 x) 3) (u64 0)) 1 0))\n"
+       "        (c1 (if (u64= (u64-shr (u64 x) 4) (u64 0)) 2 0))\n"
+       "        (c2 (if (fx< (fxshr x 2) 0) 4 0))\n"
+       "        (c3 (if (u64= (u64-shl (u64 x) 5) (u64 100000)) 8 0)))\n"
+       "    (fx+ c0 (fx+ c1 (fx+ c2 c3)))))\n"
+       "(def run-all ((xs (list i64)) (acc int)) -> int\n"
+       "  (if (null xs) (u64->i64 acc)\n"
+       "    (let* ((x (car xs))\n"
+       "           (v (u64+ (u64 (mul-ext-suite x))\n"
+       "                (u64+ (u64 (cmp-adj-suite x)) (u64+ (u64 (big-sel-pairs x)) (u64 (sh-cmp0-suite x)))))))\n"
+       "      (run-all (cdr xs) (u64-xor (u64+ (u64* acc (u64 31)) v) (u64-shr acc 7))))))\n"
+       "(def main () -> i64 !io\n"
+       "  (let ((vals (list 0 1 -1 5 7 8 15 16 127 -128 4095 4096 4097 12287 12288\n"
+       "                    32767 32768 -32768 -32769 65535 65536 -65536 -65537 100000 -100000)))\n"
+       "    (print (cat \"A64_ISEL_ABI_OPT=\" (str (run-all vals (u64 17))))) 0))\n"
+       "(main)\n"))
+
+;; Extract disassembly lines for a named function symbol `<sym>` (compatible with GNU and LLVM objdump).
+(def- fn-disasm ((all-d str) (sym str)) -> str (!io !exec !try)
+  (let* ((aw (sh/exec-cmd (list "awk" (cat "/^[0-9a-f]+ <" sym ">:/{p=1;next} /^[0-9a-f]+ </{p=0} p")) all-d))
+         (txt (vec-ref aw 1))
+         (ri (sh/exec-cmd (list "grep" "-qE" "^[[:space:]]*[0-9a-f]+:[[:space:]]+([0-9a-f]{8}|([0-9a-f]{2} ){3}[0-9a-f]{2})[[:space:]]+") txt)))
+    (must (and (fx= (vec-ref aw 0) 0) (fx= (vec-ref ri 0) 0)) (cat "decoded <" sym "> present") (cat (vec-ref aw 2) (vec-ref ri 2)))
+    txt))
+
+;; Verify user-code disassembly on the compiled -O2 -g AArch64 object.
+(def- check-user-disasm ((od str) (obj str)) -> bool (!io !exec !try)
+  (let* ((rd (sh/exec-cmd (list od "-d" obj) ""))
+         (_ (must (fx= (vec-ref rd 0) 0) "objdump -d (-O2 -g)" (vec-ref rd 2)))
+         (all-d (vec-ref rd 1))
+         (d-mul (fn-disasm all-d "mul-ext-suite"))
+         (d-cmp (fn-disasm all-d "cmp-adj-suite"))
+         (d-sel (fn-disasm all-d "big-sel-pairs")))
+    (must-match d-mul "sub[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+x[0-9]+,[[:space:]]+lsl" "<mul-ext-suite>: shifted-operand sub-r-lsl")
+    (must-absent d-mul "mul[[:space:]]+x[0-9]+," "<mul-ext-suite>: zero mul instructions")
+    (must-match d-cmp "cmp[[:space:]]+x[0-9]+,[[:space:]]+#(0x8|8|0x10|16|0x1|1),[[:space:]]+lsl[[:space:]]+#(0x0?c|12)\\b" "<cmp-adj-suite>: 1-insn cmp lsl #12")
+    (must-match d-sel "(cinc|csinc)[[:space:]]+x[0-9]+," "<big-sel-pairs>: large-const cinc/csinc")
+    (must-match d-sel "(cneg|csneg)[[:space:]]+x[0-9]+," "<big-sel-pairs>: large-const csneg")
+    (must-match d-sel "(cinv|csinv)[[:space:]]+x[0-9]+," "<big-sel-pairs>: large-const csinv")))
+
+;; Main test suite driver.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((_mk (sh/mkdir-p work))
+         (strict (no-skip-strict-mode-p))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (selftest (env-or "SELFTEST" "build/alien-compiler-selftest"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (find-qemu strict))
+         (od (find-objdump strict))
+         (sk-probes (check-air-probes selftest od qemu work))
+         (src (join-path work "a64_isel_abi_corpus.aln"))
+         (_w (write-file src (corpus-src)))
+         (rx1 (build-run alien src (join-path work "x64_o1") (list "-O1") nil))
+         (base (cdr rx1))
+         (_ (must (and (car rx1) (s/starts-with base "A64_ISEL_ABI_OPT=")) "x86-64 -O1 baseline" base))
+         (rx2 (build-run alien src (join-path work "x64_o2") (list "-O2") nil))
+         (rxs (build-run alien src (join-path work "x64_os") (list "-Os") nil))
+         (_ (must (and (car rx2) (equal (cdr rx2) base)) "x86-64 -O2 == x86-64 -O1" (cdr rx2)))
+         (_ (must (and (car rxs) (equal (cdr rxs) base)) "x86-64 -Os == x86-64 -O1" (cdr rxs)))
+         (sk-q (if (fx> (len qemu) 0)
+                 (let* ((a2-bin (join-path work "a64_o2"))
+                        (a1 (build-run alien src (join-path work "a64_o1") (list "--target" "aarch64-linux" "-O1") (list qemu)))
+                        (a2 (build-run alien src a2-bin (list "--target" "aarch64-linux" "-O2" "-g") (list qemu)))
+                        (as (build-run alien src (join-path work "a64_os") (list "--target" "aarch64-linux" "-Os") (list qemu)))
+                        (ag (sh/exec-cmd (list qemu a2-bin "--gc-size" "65536") "")))
+                   (must (and (car a1) (equal (cdr a1) base)) "aarch64 -O1 == x86-64 -O1" (cdr a1))
+                   (must (and (car a2) (equal (cdr a2) base)) "aarch64 -O2 -g == x86-64 -O1" (cdr a2))
+                   (must (and (car as) (equal (cdr as) base)) "aarch64 -Os == x86-64 -O1" (cdr as))
+                   (must (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) base))
+                     "aarch64 -O2 --gc-size 65536 == x86-64 -O1" (vec-ref ag 1))
+                   0)
+                 (progn (print "[SKIP] qemu-aarch64 missing: skipped corpus parity execution") 1)))
+         (obj2 (join-path work "a64_o2_g.o"))
+         (bo2 (sh/exec-cmd (list alien "--file" src "--target" "aarch64-linux" "-O2" "-g" "--out-obj" obj2) ""))
+         (_ (must (fx= (vec-ref bo2 0) 0) "aarch64 -O2 -g .o build" (cat (vec-ref bo2 1) (vec-ref bo2 2))))
+         (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--strict-binding" "--file" src "--compiler" comp) ""))
+         (_ (must (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64 --strict-binding" (cat (vec-ref iv 1) (vec-ref iv 2))))
+         (sk-d (if (fx> (len od) 0)
+                 (progn (check-user-disasm od obj2) 0)
+                 (progn (print "[SKIP] aarch64 objdump missing: skipped user <fn> disasm checks") 1)))
+         (skips (fx+ sk-probes (fx+ sk-q sk-d))))
+    (print (if (fx> skips 0)
+             (cat "a64_isel_abi_opt_test: PASSED-WITH-SKIPS (" (str skips) " skip(s))")
+             "a64_isel_abi_opt_test: PASS"))
+    0))
+
+;; Entry point: runs the suite in a user-provided or temporary scratch directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (not (equal (car (reverse args)) "--no-skip")))
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64-isel-abi-opt" (lambda ((wd str)) (run-suite wd))))))

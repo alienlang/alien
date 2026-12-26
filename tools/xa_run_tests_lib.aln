@@ -147,6 +147,7 @@
       "tests/multi_target/aarch64/a64_media_leaf_opt_test.aln"
       "tests/multi_target/aarch64/a64_p3_media_opt_test.aln"
       "tests/multi_target/aarch64/a64_api_elf_opt_test.aln"
+      "tests/multi_target/aarch64/a64_isel_abi_opt_test.aln"
       "tests/multi_target/aarch64/a64_scalar_codegen_test.aln"
       "tests/multi_target/aarch64/a64_w2a_bugfix_test.aln"
       "tests/multi_target/aarch64/a64_neon_runtime_test.aln"
@@ -460,6 +461,7 @@
       (vec "a64-media-leaf-opt" "tests/multi_target/aarch64/a64_media_leaf_opt_test.aln" nil)
       (vec "a64-p3-media-opt" "tests/multi_target/aarch64/a64_p3_media_opt_test.aln" nil)
       (vec "a64-api-elf-opt" "tests/multi_target/aarch64/a64_api_elf_opt_test.aln" nil)
+      (vec "a64-isel-abi-opt" "tests/multi_target/aarch64/a64_isel_abi_opt_test.aln" nil)
       (vec "a64-scalar-codegen" "tests/multi_target/aarch64/a64_scalar_codegen_test.aln" nil)
       (vec "a64-neon-runtime" "tests/multi_target/aarch64/a64_neon_runtime_test.aln" nil)
       (vec "a64-rt-core-hamt" "tests/multi_target/aarch64/a64_rt_core_hamt_test.aln" nil)

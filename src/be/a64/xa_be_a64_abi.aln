@@ -325,7 +325,7 @@
              ((and (fx= c2 97) (equal op "l.alloc")) (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx t hfp))
              ((and (fx= c2 97) (equal op "l.alloc.fill"))
               (xa-be-a64-scan-blk-frame insts (fx+ i 1) n (xa-be-a64-max2 mx 1) t hfp))
-             ((or (and (fx= c2 115) (equal op "l.store.wb")) (and (fx= c2 109) (equal op "l.memset")))
+             ((and (fx= c2 115) (equal op "l.store.wb"))
               (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx t hfp))
              ((and (fx= c2 102) (equal op "l.fp.get")) (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx hc t))
              (t (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx hc hfp)))))
@@ -1046,11 +1046,15 @@
 (def xa-be-a64-load-op-fpr (op freg loc-map vmap fr data-map st)
   (xa-be-a64-load-op-fpr-with-tmp op freg 16 loc-map vmap fr data-map st))
 
-;; Materialize a constant AIR operand into a GPR or memory destination (routing mem stores through `x16`).
+;; Materialize a constant AIR operand into a GPR or memory destination (using `XZR` directly for 0 to memory).
 (def xa-be-a64-store-const-xloc (dst-xloc op box-int-p data-map st)
-  (if (eq (car dst-xloc) 'gpr)
-    (xa-be-a64-load-const-reg op (cdr dst-xloc) box-int-p data-map st)
-    (->> st (xa-be-a64-load-const-reg op 16 box-int-p data-map) (xa-be-a64-store-gpr dst-xloc 16))))
+  (let ((dt (car dst-xloc)))
+    (cond
+      ((eq dt 'gpr) (xa-be-a64-load-const-reg op (cdr dst-xloc) box-int-p data-map st))
+      ((and (or (eq dt 'mem) (eq dt 'mem-sp) (eq dt 'mem-simd) (eq dt 'mem-16tmp))
+            (eq (xa-air-v-op-tag op) 'imm-i) (equal (xa-air-v-op-arg1 op) 0))
+       (xa-be-a64-store-gpr dst-xloc 31 st))
+      (t (->> st (xa-be-a64-load-const-reg op 16 box-int-p data-map) (xa-be-a64-store-gpr dst-xloc 16))))))
 
 ;; Move any AIR operand (vreg or constant) into any resolved AArch64 destination.
 (def xa-be-a64-move-op-to-xloc (dst-xloc op loc-map vmap fr box-int-p data-map st)
@@ -1473,7 +1477,6 @@
             (xa-be-a64-call-use-put (xa-be-a64-call-use-put (nth 3 sc) "rt_alloc" 1) "rt_rem_slot" 3)))
          ((and (fx= c2 115) (equal op "l.store.wb"))
           (list (nth 0 sc) t (nth 2 sc) (xa-be-a64-call-use-put (nth 3 sc) "rt_rem_slot" 3)))
-         ((and (fx= c2 109) (equal op "l.memset")) (if (nth 1 sc) sc (list (nth 0 sc) t (nth 2 sc) (nth 3 sc))))
          ((and (fx= c2 102) (equal op "l.fp.get")) (if (nth 2 sc) sc (list (nth 0 sc) (nth 1 sc) t (nth 3 sc))))
          (t sc))))
     ((fx= c0 99)

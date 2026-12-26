@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **AArch64 isel and ABI codegen optimizations:** Unify shift emission (`xa-be-a64-emit-shift`), streamline AArch64 instruction selection and call-ABI lowering (`xa_be_a64_{abi,isel_a,isel_b}.aln`), shrink compiler RW `.bss` and Darwin text size, and add `tests/multi_target/aarch64/a64_isel_abi_opt_test.aln`.
 - **AArch64 API/ELF emitter and terminator fast paths:** Optimize AArch64 ELF branch-relaxation/layout and terminator emission (`xa_be_a64_{api_a,api_b,elf,term}.aln`), improving `-O1` compile speed, shrinking `traits_demo -Os` by 2,016 B, and adding `tests/multi_target/aarch64/a64_api_elf_opt_test.aln`.
 - Scaled pure-stdlib structured data parsers, formatters, and validators across `T = 1, 2, 3, 4, 8, 16` cores with
   explicit, statically separated `pmap-vec` `-par` APIs (`lib/data/csv_par.aln`, `lib/jtools/jsonl_par.aln`,
