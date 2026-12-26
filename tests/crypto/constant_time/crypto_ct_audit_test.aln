@@ -431,12 +431,13 @@
        "(def xa-cli-main () -> i64 !io\n"
        "  (let ((k \"0123456789abcdef\"))\n"
        "    (progn (print (c/hex-encode k)) (print (c/hex-decode k)) (print (c/neg-hex-digit (len k)))\n"
-       "           (print (b/base64-encode-ct k)) (print (b/base64-decode-ct k)) (print (b/base64-encode k)) 0)))\n"))
+       "           (print (b/base64-encode-ct k)) (print (b/base64-decode-ct k)) (print (b/base64-encode k)) (print (b/base64-ct-blank (len k))) 0)))\n"))
 
 ;; Positive specs for fixture 3: both directions of both codecs, and their digit arithmetic.
 (def- f3-pass-specs () -> (list str)
   (list "crypto/hex-encode:0s" "crypto/hex-decode:0s" "crypto/hex-enc4:0x" "crypto/hex-dec4:0x"
-        "base64/base64-encode-ct:0s" "base64/base64-decode-ct:0s" "base64/ct-val:0x" "base64/ct-ch:0x"))
+        "base64/base64-encode-ct:0s" "base64/base64-decode-ct:0s" "base64/ct-val:0x" "base64/ct-ch:0x"
+        "base64/base64-ct-blank:0x"))
 
 ;; Negative controls for fixture 3: a digit from a table, and the table codec for public data.
 (def- f3-findings () -> (list (list str))

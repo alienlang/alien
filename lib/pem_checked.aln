@@ -19,17 +19,21 @@
 ;;; Meta `!i64-vec` layout (length 10): [0]=rc/next_pos, [1]=label_id, [2]=label_start,
 ;;; [3]=label_end, [4]=body_start, [5]=body_end, [6]=der_len, [7]=b64_lines,
 ;;; [8]=block_start, [9]=end_line_end.
+;;; Private keys: use `pem-decode-secret-checked` and `pem-encode-secret-checked`, which are written for secret input.
+;;; The other functions are for public data.
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (module pem_checked
   (import result :as res)
+  (import base64 :only (base64-ct-blank base64-decode-ct base64-encode-pem-ct-into!))
   (export pem-flags-valid? pem-label-mask pem-label-allowed?
           pem-label-valid? pem-classify-label
           b64-std-val b64-std-char b64-pad-bits-ok? b64-decoded-len
           pem-meta-new pem-meta-rc
           pem-validate-into pem-validate pem-valid? pem-validate-checked
           pem-decode-check pem-decode-into pem-decode-checked
-          pem-encode-size pem-encode-check pem-encode-into pem-encode-checked)
+          pem-encode-size pem-encode-check pem-encode-into pem-encode-checked
+          pem-decode-secret-checked pem-encode-secret-checked)
 
   ;; 1. Overflow-Free Bounds, Buffer Access, Flags, Labels & Metadata Helpers
   (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
@@ -994,4 +998,73 @@
       (cond
         ((< total 0) (res/Err (pem-err-msg total)))
         ((> total 16777216) (res/Err "pem: encoded PEM exceeds 16 MiB cap"))
-        (t (res/Ok (pem-encode-into label der der-pos der-len (u8-vec-make total 0) 0)))))))
+        (t (res/Ok (pem-encode-into label der der-pos der-len (u8-vec-make total 0) 0))))))
+
+  ;; 7. Private Keys: the same format, for secret input
+  ;; The validator above runs on a copy of the block whose data characters are all replaced by 'A'. It then sees the
+  ;; labels, line breaks, padding and invalid bytes. The real body goes through the codec for secrets in
+  ;; lib/algorithms_mods/base64.aln, which also checks the unused bits. Written so that branches and memory addresses do
+  ;; not depend on the key. The trace test in ct_trace_test.aln runs both functions as AArch64 code under qemu-aarch64
+  ;; at -O2 and -Os on five keys, and compares the executed blocks. The static check in crypto_ct_audit_test.aln covers
+  ;; the Base64 codec and base64-ct-blank only: it reads compiler dumps at -O1 and -O2 for x86-64 and AArch64, which are
+  ;; close to but not the same as the shipped code. This is no guarantee about timing.
+
+  ;; Copy buf[i..end) to out from position o on.
+  (def- copy-span ((buf &u8-vec) (i i64) (end i64) (out !u8-vec) (o i64)) -> !u8-vec
+    (if (fx>= i end) out (copy-span buf (fx+ i 1) end (u8-vec-set out o (u8-vec-ref buf i)) (fx+ o 1))))
+
+  ;; Position of the first '-' in buf[i..end), or end. No data character is '-'.
+  (def- find-hyphen ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (cond ((fx>= i end) end) ((fx= (u8-vec-ref buf i) 45) i) (t (find-hyphen buf (fx+ i 1) end))))
+
+  ;; Replace every Base64 data character of v[i..end) by 'A'.
+  (def- blank-span ((v !u8-vec) (i i64) (end i64)) -> !u8-vec
+    (if (fx>= i end) v (let ((c (base64-ct-blank (u8-vec-ref v i)))) (blank-span (u8-vec-set v i c) (fx+ i 1) end))))
+
+  ;; Characters of buf[i..end) without line breaks. blank is the blanked copy that holds buf[pos..), and the test for a
+  ;; line break reads that copy.
+  (def- body-text ((buf &u8-vec) (blank &u8-vec) (pos i64) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end) (strbuf-to-str sb)
+      (let ((k (u8-vec-ref blank (fx- i pos))))
+        (body-text buf blank pos (fx+ i 1) end
+                   (if (or (fx= k 10) (fx= k 13)) sb (strbuf-push-byte! sb (u8-vec-ref buf i)))))))
+
+  ;; Like `pem-decode-checked`, for private keys. Treated as public: the labels, line structure, padding and the
+  ;; outcome. Where a block has several faults, the message may name another one of them.
+  (def pem-decode-secret-checked ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                                  (allowed-label-mask i64) (max-pem i64) (max-der i64)) -> (res/Result u8-vec str)
+    (let ((bs (pem-find-begin buf pos end flags max-pem max-der)))
+      (if (< bs 0) (res/Err (pem-err-msg bs))
+        (let* ((cap-end (if (> (- end pos) max-pem) (+ pos max-pem) end))
+               (ble (validate-begin-line buf bs end cap-end flags allowed-label-mask)))
+          (if (< ble 0) (res/Err (pem-err-msg ble))
+            (let* ((n (fx- end pos)) (b0 (line-next buf ble end)) (b1 (find-hyphen buf b0 end))
+                   ((c0 !u8-vec) (copy-span buf pos end (u8-vec-make n 0) 0))
+                   (blank (blank-span c0 (fx- b0 pos) (fx- b1 pos)))
+                   (meta (pem-validate-into blank 0 n flags allowed-label-mask max-pem max-der (pem-meta-new)))
+                   (rc (pem-meta-rc meta)))
+              (cond
+                ((< rc 0) (res/Err (pem-err-msg rc)))
+                ((> (get-i64 meta 6) 16777216) (res/Err "pem: decoded DER exceeds 16 MiB cap"))
+                (t
+                 (let ((der (base64-decode-ct (body-text buf blank pos (fx+ pos (get-i64 meta 4)) (fx+ pos (get-i64 meta 5))
+                                                         (strbuf-new (fx+ 4 (fx* 2 (get-i64 meta 6))))))))
+                   (if (null der) (res/Err (pem-err-msg -10))
+                     (res/Ok (u8-vec-copy-str (u8-vec-make (len der) 0) 0 der))))))))))))
+
+  ;; Bytes i..end of v as a string.
+  (def- span-text ((v &u8-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb (span-text v (fx+ i 1) end (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+  ;; Like `pem-encode-checked`, for private keys: the same text. Treated as public: the sizes and the label.
+  (def pem-encode-secret-checked ((label &u8-vec) (der &u8-vec) (der-pos i64) (der-len i64)) -> (res/Result u8-vec str)
+    (let ((total (pem-encode-check label der der-pos der-len (max-fixnum) 0)))
+      (cond
+        ((< total 0) (res/Err (pem-err-msg total)))
+        ((> total 16777216) (res/Err "pem: encoded PEM exceeds 16 MiB cap"))
+        (t
+         (let* ((ll (u8-vec-len label)) (key (strbuf-to-str (span-text der der-pos (fx+ der-pos der-len) (strbuf-new der-len))))
+                ((s0 !strbuf) (span-text label 0 ll (strbuf-push-str! (strbuf-new total) "-----BEGIN ")))
+                ((s1 !strbuf) (base64-encode-pem-ct-into! key (strbuf-push-str! s0 "-----\n")))
+                ((s2 !strbuf) (span-text label 0 ll (strbuf-push-str! s1 "-----END "))))
+           (res/Ok (u8-vec-copy-str (u8-vec-make total 0) 0 (strbuf-to-str (strbuf-push-str! s2 "-----\n"))))))))))

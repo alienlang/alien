@@ -238,9 +238,59 @@
       (fx= (pem/pem-encode-size 0 10) -1) (fx= (pem/pem-encode-size 65 10) -1)
       (fx= (pem/pem-encode-size 11 0) -1))))
 
+;; The private-key decoder and the public one give the same bytes or the same message on b (label mask 511). One case
+;; may differ: padding in the middle of the data can also leave unused bits, and only the public decoder names those.
+(def- secret-same? ((b u8-vec) (flags i64) (max-pem i64) (max-der i64)) -> bool
+  (let ((n (u8-vec-len b)))
+    (match (pem/pem-decode-secret-checked b 0 n flags 511 max-pem max-der)
+      ((res/Ok x) (match (pem/pem-decode-checked b 0 n flags 511 max-pem max-der) ((res/Ok y) (u8-eq? x y)) ((res/Err _) nil)))
+      ((res/Err e) (match (pem/pem-decode-checked b 0 n flags 511 max-pem max-der) ((res/Ok _) nil)
+                       ((res/Err f) (or (equal e f)
+                                        (and (equal f "pem: non-zero Base64 trailing pad bits") (equal e "pem: invalid Base64 syntax or padding")))))))))
+
+;; secret-same? on s with each byte value i..255 at every position p...
+(def- secret-byte-sweep ((s str) (p i64) (i i64) (flags i64)) -> bool
+  (cond ((fx>= p (len s)) t)
+        ((fx>= i 256) (secret-byte-sweep s (fx+ p 1) 0 flags))
+        (t (and (secret-same? (u8-vec-set (u8-str s) p i) flags 4096 4096) (secret-byte-sweep s p (fx+ i 1) flags)))))
+
+;; secret-same? on every prefix of s, and with every size cap below 200.
+(def- secret-cut-sweep ((s str) (n i64)) -> bool
+  (or (fx> n (len s))
+      (and (secret-same? (u8-str (sub s 0 n)) 0 4096 4096) (secret-same? (u8-str s) 0 n 4096) (secret-same? (u8-str s) 0 4096 n)
+           (secret-cut-sweep s (fx+ n 1)))))
+
+;; Encoders agree on n..hi bytes, and the private-key decoder reverses them.
+(def- secret-size-sweep ((n i64) (hi i64)) -> bool
+  (or (fx> n hi)
+      (let ((label (u8-str "EC PRIVATE KEY")) (der (u8-seq-loop (u8-vec-make (fx+ n 2) 0) 0 (fx+ n 2))))
+        (match (pem/pem-encode-secret-checked label der 1 n)
+          ((res/Err e) (match (pem/pem-encode-checked label der 1 n) ((res/Err f) (and (equal e f) (secret-size-sweep (fx+ n 1) hi))) ((res/Ok _) nil)))
+          ((res/Ok x)
+           (match (pem/pem-encode-checked label der 1 n)
+             ((res/Err _) nil)
+             ((res/Ok y) (and (u8-eq? x y) (secret-same? x 12 65536 65536)
+                              (res/ok-p (pem/pem-decode-secret-checked x 0 (u8-vec-len x) 12 128 65536 65536))
+                              (secret-size-sweep (fx+ n 1) hi)))))))))
+
+;; Private-key entry points against the public ones: byte changes anywhere in a block, cut-off input, size caps, text
+;; before and after the block, CRLF, a second block, and sizes around the line boundaries.
+(def- test-secret () -> bool
+  (let ((one "-----BEGIN PRIVATE KEY-----\nTWFuUGx1cw==\n-----END PRIVATE KEY-----\n")
+        (crlf "text\r\n-----BEGIN PRIVATE KEY-----\r\nTWFuUGx1\r\nc3g=\r\n-----END PRIVATE KEY-----\r\nmore\r\n"))
+    (and (secret-byte-sweep one 0 0 0) (secret-byte-sweep crlf 0 0 3)
+         (secret-cut-sweep (cat one one) 0) (secret-same? (u8-str (cat one one)) 2 4096 4096) (secret-same? (u8-str crlf) 4 4096 4096)
+         (secret-size-sweep 0 150)
+         (res/err-p (pem/pem-encode-secret-checked (u8-str "bad label") (u8-str "abc") 0 3))
+         (match (pem/pem-decode-secret-checked (u8-str (cat "xx" one)) 2 (fx+ 2 (len one)) 12 2 4096 4096)
+           ((res/Ok x) (u8-eq? x (u8-str "ManPlus"))) ((res/Err _) nil))
+         (match (pem/pem-decode-secret-checked (u8-str one) 0 (len one) 12 1 4096 4096)
+           ((res/Err e) (equal e "pem: label disallowed by mask")) ((res/Ok _) nil)))))
+
 (def main () -> str
   (cond
     ((not (test-b64-and-labels)) (error "pem_checked_test: b64/labels failed"))
     ((not (test-all-13-errors)) (error "pem_checked_test: all 13 errors failed"))
     ((not (test-chain-decode-encode-overflow)) (error "pem_checked_test: chain/decode/encode/overflow failed"))
+    ((not (test-secret)) (error "pem_checked_test: private-key entry points failed"))
     (t "PEM_CHECKED_OK ALL_TESTS_PASSED")))

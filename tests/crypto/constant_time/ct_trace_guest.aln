@@ -23,6 +23,7 @@
 (import x509 :as x509)
 (import asn1 :as asn1)
 (import base64 :as b64)
+(import pem_checked :as pc)
 
 ;; n bytes derived from a 4-byte label and the variant (no variant-dependent branch, index or string length).
 (def- bytes-of ((label str) (v i64) (n i64)) -> str
@@ -108,6 +109,15 @@
     (let* ((d (fx- i p)) (hit (fxshr (fx- (fx* d d) 1) 60)) (c (byte s i)))
       (bad-loop s p (fx+ i 1) (strbuf-push-byte! sb (fxxor c (fxand hit (fxxor c 33))))))))
 
+;; Length of a private-key payload after encoding and decoding with lib/pem_checked.aln, or a negative number.
+(def- checked-pem ((der str)) -> i64
+  (let ((n (len der)) (label "PRIVATE KEY"))
+    (match (pc/pem-encode-secret-checked (u8-vec-copy-str (u8-vec-make 11 0) 0 label) (u8-vec-copy-str (u8-vec-make n 0) 0 der) 0 n)
+      ((r/Err _) -1)
+      ((r/Ok text) (match (pc/pem-decode-secret-checked text 0 (u8-vec-len text) 12 2 4096 4096)
+                     ((r/Err _) -2)
+                     ((r/Ok b) (u8-vec-len b)))))))
+
 ;; Symmetric, hash and KDF operations.
 (def- symmetric ((op i64) (v i64) (k32 str) (m str)) -> i64
   (let ((n12 "0123456789ab"))
@@ -154,6 +164,7 @@
                      ((r/Err _) -1)))
       ((fx= op 33) (pem-key k32))
       ((fx= op 34) (asn1-pem (bytes-of "derk" v 121)))
+      ((fx= op 35) (checked-pem (bytes-of "derk" v 121)))
       ((fx= op 36) (n-of (c/hex-decode (with-bad "00112233445566778899aabbccddeeffABCDEF0123" v))))
       ((fx= op 37) (if (null (b64/base64-decode-ct (with-bad "TWFuUGx1c01hblBsdXNNYW5QbHVzTWFuUGx1c01hbA==" v))) -1 0))
       ((fx= op 38) (n-of (kem-dec-seed v)))
