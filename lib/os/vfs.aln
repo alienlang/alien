@@ -299,12 +299,6 @@
               ((fx< sh 0) -1)
               (t (scan-pk7 p (fx+ i 1) n (fx- sh 8) (fxor acc (fxshl b sh))))))))
 
-  ;; Cold short-path (`n < 5`) LE key extractor (1-value return, zero `_rmv` wrapper) matching `n >= 5` fast path.
-  (def- scan-lk-short ((p str) (i i64) (n i64) (sh i64) (acc i64)) -> i64
-    (if (or (fx>= i n) (fx= (byte p i) 47))
-      acc
-      (scan-lk-short p (fx+ i 1) n (fx+ sh 8) (fxor acc (fxshl (byte p i) sh)))))
-
   ;; Convert a 1..3B LE key or 4..7B BE 56-bit key `lk` into its strictly monotonic 56-bit big-endian sort key.
   (def- lk->spk ((lk i64)) -> i64
     (cond
@@ -327,71 +321,95 @@
     (if (fx< sh 0) (strbuf-to-str sb)
       (let ((b (fxand (fxshr spk sh) 255))) (if (fx= b 0) (strbuf-to-str sb) (spk->str-go (strbuf-push-byte! sb b) spk (fx- sh 8))))))
 
-  ;; Pack non-zero slots of typed `res[0..32)` into unboxed `spks[0..cnt)` with `cnt` in `spks[32]` (`spks` arg 0 -> `__pwf`).
-  (def- collect-spks32! ((spks !i64-vec) (res (vec any)) (i i64) (cnt i64)) -> !i64-vec
+  ;; Pack non-zero slots of unboxed `res[0..32)` into `spks[0..cnt)` with `cnt` in `spks[32]` (`spks` arg 0 -> `__pwf`).
+  (def- collect-spks32! ((spks !i64-vec) (res &i64-vec) (i i64) (cnt i64)) -> !i64-vec
     (if (fx>= i 32) (i64-vec-set spks 32 cnt)
-      (let ((lk (vec-ref res i)))
-        (if (eq lk 0) (collect-spks32! spks res (fx+ i 1) cnt) (collect-spks32! (i64-vec-set spks cnt (lk->spk lk)) res (fx+ i 1) (fx+ cnt 1))))))
+      (let ((lk (i64-vec-ref res i)))
+        (if (fx= lk 0) (collect-spks32! spks res (fx+ i 1) cnt)
+          (collect-spks32! (i64-vec-set spks cnt (lk->spk lk)) res (fx+ i 1) (fx+ cnt 1))))))
 
-  ;; Cold miss / 2-probe insert / overflow updater for flat 33-slot `acc = #(s0..s31 lg-or-0)` (non-acyclic: 1 copy).
-  (def- dir-acc-miss ((acc (vec any)) (p str) (lk i64) (slot i64)) -> (vec any)
+  ;; Convert non-zero `lk` slots of `v[i..32)` into an affine dedup map (cold overflow bridge).
+  (def- lks32->map ((m (!map str bool)) (v &i64-vec) (i i64)) -> (!map str bool)
+    (if (fx>= i 32) m
+      (let ((lk (i64-vec-ref v i)))
+        (lks32->map (if (fx= lk 0) m (put m (spk->str (lk->spk lk)) t)) v (fx+ i 1)))))
+
+  ;; Insert one root child path `p` into overflow dedup map `m` (cold, non-acyclic: keeps 1 compact copy).
+  (def- dir-acc-map-add ((m (map str bool)) (p str)) -> (map str bool)
+    (if (fx< (string-length p) 0) (dir-acc-map-add m p)
+      (let* ((sl (bytes-find-byte p 1 47)) (seg (sub p 1 (if (fx< sl 0) (string-length p) sl))))
+        (if (get m seg) m (put m seg t)))))
+
+  ;; Cold miss / 2-probe insert / overflow transition for 32-slot unboxed `i64-vec` (`0` = empty, else `lk`).
+  (def- dir-acc-miss ((acc i64-vec) (p str) (lk i64) (slot i64)) -> any
     (cond
       ((fx< slot 0) (dir-acc-miss acc p lk 0))
-      ((and (fx>= lk 0) (eq (vec-ref acc slot) 0)) (vec-set acc slot lk))
-      ((and (fx>= lk 0) (eq (vec-ref acc (fxand (fx+ slot 1) 31)) 0)) (vec-set acc (fxand (fx+ slot 1) 31) lk))
-      (t (let* ((raw-lg (vec-ref acc 32)) ((lg (map str bool)) (if (eq raw-lg 0) (map) raw-lg))
-                (sl (bytes-find-byte p 1 47)) (seg (sub p 1 (if (fx< sl 0) (string-length p) sl))))
-           (if (get lg seg) acc (vec-set acc 32 (put lg seg t)))))))
+      ((and (fx> lk 0) (fx= (i64-vec-ref acc slot) 0)) (i64-vec-set acc slot lk))
+      ((and (fx> lk 0) (fx= (i64-vec-ref acc (fxand (fx+ slot 1) 31)) 0)) (i64-vec-set acc (fxand (fx+ slot 1) 31) lk))
+      (t (dir-acc-map-add (lks32->map (map) acc 0) p))))
 
-  ;; Merge `res[i..32)` non-zero keys into overflow map `lg` when 2-probe collisions or >=8B segments occurred.
-  (def- dir-acc-merge-lg ((res (vec any)) (i i64) (lg (map str bool))) -> (list str)
-    (if (fx>= i 32) (map-keys lg)
-      (let ((lk (vec-ref res i))) (dir-acc-merge-lg res (fx+ i 1) (if (eq lk 0) lg (put lg (spk->str (lk->spk lk)) t))))))
-
-  ;; Zero-temp-alloc 2-at-a-time selection sort of `spks[0..cnt)` (<=32 unique 56-bit BE keys) into ascending `(list str)`.
+  ;; Zero-temp-alloc 2-at-a-time selection sort of `spks[0..cnt)` (unique positive 56-bit BE keys) into ascending `(list str)`.
   (def- spks->sorted2 ((spks &i64-vec) (cnt i64) (i i64) (hi i64) (b1 i64) (b2 i64) (acc (list str))) -> (list str)
     (if (fx>= i cnt)
-      (cond ((fx< b1 0) acc) ((fx< b2 0) (cons (spk->str b1) acc))
-            (t (spks->sorted2 spks cnt 0 b2 -1 -1 (cons (spk->str b2) (cons (spk->str b1) acc)))))
+      (cond ((fx<= b1 0) acc) ((fx<= b2 0) (cons (spk->str b1) acc))
+            (t (spks->sorted2 spks cnt 0 b2 0 0 (cons (spk->str b2) (cons (spk->str b1) acc)))))
       (let ((pk (i64-vec-ref spks i)))
         (cond ((or (fx>= pk hi) (fx<= pk b2)) (spks->sorted2 spks cnt (fx+ i 1) hi b1 b2 acc))
               ((fx> pk b1) (spks->sorted2 spks cnt (fx+ i 1) hi pk b1 acc))
               (t (spks->sorted2 spks cnt (fx+ i 1) hi b1 pk acc))))))
 
-  ;; Convert flat 33-slot root `res` into a lexicographically sorted list of child names (non-acyclic: 1 copy).
-  (def- dir-acc-finish ((res (vec any))) -> (list str)
-    (let ((raw-lg (vec-ref res 32)))
-      (cond ((eq raw-lg 0)
-             (let* ((spks (collect-spks32! (i64-vec-make 33 0) res 0 0)))
-               (spks->sorted2 spks (i64-vec-ref spks 32) 0 72057594037927936 -1 -1 nil)))
-            ((fx< (map-len raw-lg) 0) (dir-acc-finish res))
-            (t (dir-acc-merge-lg res 0 raw-lg)))))
+  ;; Convert root `res` (32-slot unboxed `i64-vec` or overflow `(map str bool)`) into ascending `(list str)`.
+  (def- dir-acc-finish ((res any)) -> (list str)
+    (if (i64-vecp res)
+      (let ((spks (collect-spks32! (i64-vec-make 33 0) res 0 0)))
+        (spks->sorted2 spks (i64-vec-ref spks 32) 0 72057594037927936 0 0 nil))
+      (map-keys res)))
 
-  ;; Deduplicate root `/` children in one fold using flat `(vec-make 33 0)` (zero 60-slot frame, typed `acc`).
+  ;; Cold `n < 5` (1..3B LE `lk`, matching hot path) or `>= 4B` (56-bit BE `pk`) handler for `child-names-root` (0-frame leaf hot lambda).
+  (def- child-names-root-slow ((acc i64-vec) (p str) (n i64)) -> any
+    (if (fx< n 0) (child-names-root-slow acc p 0)
+      (bind ((lk i64) (slot i64))
+            (if (fx< n 5)
+              (let* ((b0 (byte p 1))
+                     (b1 (if (fx> n 2) (let ((c (byte p 2))) (if (fx= c 47) 0 c)) 0))
+                     (b2 (if (and (not (fx= b1 0)) (fx> n 3)) (let ((c (byte p 3))) (if (fx= c 47) 0 c)) 0)))
+                (values (fxor b0 (fxor (fxshl b1 8) (fxshl b2 16)))
+                        (fxand (fxxor (fxshl b0 2) (fxxor b1 b2)) 31)))
+              (let ((pk (scan-pk7 p 1 n 48 0)))
+                (values pk (if (fx> pk 0) (fxand (fxshr (fx* (fxxor pk (fxshr pk 32)) 2654435761) 26) 31) 0))))
+        (if (fx<= lk 0) (dir-acc-miss acc p -1 0)
+          (let ((e0 (i64-vec-ref acc slot)))
+            (if (or (fx= e0 lk) (and (not (fx= e0 0)) (fx= (i64-vec-ref acc (fxand (fx+ slot 1) 31)) lk)))
+              acc (dir-acc-miss acc p lk slot)))))))
+
+  ;; Deduplicate root `/` children in one fold using 32-slot unboxed `i64-vec` (tail-calls slow path for `n < 5` or `>= 4B`).
   (def- child-names-root ((files (map str any))) -> (list str)
     (dir-acc-finish
       (map-fold
-        (lambda ((acc (vec any)) (p any) (_v any)) -> (vec any)
-          (if (not (stringp p)) acc
-            (let ((n (string-length p)))
-              (bind ((lk i64) (slot i64))
-                    (if (fx>= n 5)
-                      (let* ((w (bytes-u32-at p 1)) (b0 (fxand w 255)))
-                        (cond
-                          ((fx= (fxand w 16711680) 3080192)
-                           (values (fxand w 65535) (fxand (fxxor (fxshl b0 2) (fxand (fxshr w 8) 255)) 31)))
-                          ((fx= (fxand w 65280) 12032) (values b0 (fxand (fxshl b0 2) 31)))
-                          ((fx= (fxshr w 24) 47)
-                           (values (fxand w 16777215)
-                                   (fxand (fxxor (fxshl b0 2) (fxxor (fxand (fxshr w 8) 255) (fxand (fxshr w 16) 255))) 31)))
-                          (t (let ((pk (scan-pk7 p 4 n 24 (fxor (fxor (fxshl b0 48) (fxshl (fxand (fxshr w 8) 255) 40)) (fxshl (fxand (fxshr w 16) 255) 32)))))
-                               (values pk (if (fx>= pk 0) (fxand (fxshr (fx* (fxxor pk (fxshr pk 32)) 2654435761) 26) 31) 0))))))
-                      (let* ((b0 (byte p 1)) (lk0 (scan-lk-short p 2 n 8 b0)))
-                        (values lk0 (fxand (fxxor (fxshl b0 2) (fxxor (fxand (fxshr lk0 8) 255) (fxshr lk0 16))) 31))))
-                (let ((e0 (vec-ref acc slot)))
-                  (if (or (eq e0 lk) (and (not (eq e0 0)) (eq (vec-ref acc (fxand (fx+ slot 1) 31)) lk)))
-                    acc (dir-acc-miss acc p lk slot)))))))
-        (vec-make 33 0) files)))
+        (lambda ((acc any) (p any) (_v any)) -> any
+          (cond
+            ((not (stringp p)) acc)
+            ((not (i64-vecp acc)) (dir-acc-map-add acc p))
+            (t
+             (let ((n (string-length p)))
+               (if (fx< n 5)
+                 (child-names-root-slow acc p n)
+                 (let* ((w (bytes-u32-at p 1)) (b0 (fxand w 255)))
+                   (bind ((lk i64) (slot i64))
+                         (cond
+                           ((fx= (fxand w 16711680) 3080192)
+                            (values (fxand w 65535) (fxand (fxxor (fxshl b0 2) (fxand (fxshr w 8) 255)) 31)))
+                           ((fx= (fxand w 65280) 12032) (values b0 (fxand (fxshl b0 2) 31)))
+                           ((fx= (fxshr w 24) 47)
+                            (values (fxand w 16777215)
+                                    (fxand (fxxor (fxshl b0 2) (fxxor (fxand (fxshr w 8) 255) (fxand (fxshr w 16) 255))) 31)))
+                           (t (values -1 0)))
+                     (if (fx< lk 0)
+                       (child-names-root-slow acc p n)
+                       (let ((e0 (i64-vec-ref acc slot)))
+                         (if (or (fx= e0 lk) (and (not (fx= e0 0)) (fx= (i64-vec-ref acc (fxand (fx+ slot 1) 31)) lk)))
+                           acc (dir-acc-miss acc p lk slot)))))))))))
+        (i64-vec-make 32 0) files)))
 
   ;; Pack leaf segment `p[i..n)` (1..7 bytes, NO '/') into 56-bit BE i64, or -1 if '/' found.
   (def- scan-pk7-leaf ((p str) (i i64) (n i64) (sh i64) (acc i64)) -> i64
@@ -437,7 +455,7 @@
         ((mapp res) (map-keys res))
         (t (let ((cnt (length res)))
              (if (fx<= cnt 32)
-               (spks->sorted2 (list->spks! (i64-vec-make cnt 0) res 0) cnt 0 72057594037927936 -1 -1 nil)
+               (spks->sorted2 (list->spks! (i64-vec-make cnt 0) res 0) cnt 0 72057594037927936 0 0 nil)
                (map-keys (pks-list->map (map) res))))))))
 
   ;; A manifest quota is a non-negative fixnum; reject malformed runtime values before arithmetic.

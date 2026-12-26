@@ -295,22 +295,27 @@
       ((fx<= k 40) (strbuf-push-slice! sb "                                        " 0 k))
       (t (push-spaces-sb! (strbuf-push-str! sb "                                        ") (fx- k 40)))))
 
+  ;; Inline macro pushing optional leading space + 0..4B atom directly into affine !strbuf (`emit-flat-list-sb` stays 0-call).
+  (defmacro push-atom-inline! (sb-e p-e pn-e add-sp-e)
+    `(let* (((pa--sb !strbuf) ,sb-e) ((pa--p str) ,p-e) (pa--n ,pn-e))
+       (cond
+         ((not ,add-sp-e)
+          (cond ((fx= pa--n 1) (strbuf-push-byte! pa--sb (byte pa--p 0)))
+                ((fx= pa--n 2) (strbuf-push-u16! pa--sb (bytes-u16-at pa--p 0)))
+                ((fx= pa--n 3) (strbuf-push-byte! (strbuf-push-u16! pa--sb (bytes-u16-at pa--p 0)) (byte pa--p 2)))
+                ((fx= pa--n 4) (strbuf-push-u32! pa--sb (bytes-u32-at pa--p 0)))
+                ((fx= pa--n 0) pa--sb)
+                (t (strbuf-push-str! pa--sb pa--p))))
+         ((fx= pa--n 1) (strbuf-push-u16! pa--sb (fxor 32 (fxshl (byte pa--p 0) 8))))
+         ((fx= pa--n 3) (strbuf-push-u32! pa--sb (fxor 32 (fxor (fxshl (bytes-u16-at pa--p 0) 8) (fxshl (byte pa--p 2) 24)))))
+         ((fx= pa--n 2) (strbuf-push-u16! (strbuf-push-byte! pa--sb 32) (bytes-u16-at pa--p 0)))
+         ((fx= pa--n 4) (strbuf-push-u32! (strbuf-push-byte! pa--sb 32) (bytes-u32-at pa--p 0)))
+         ((fx= pa--n 0) (strbuf-push-byte! pa--sb 32))
+         (t (strbuf-push-str! (strbuf-push-byte! pa--sb 32) pa--p)))))
+
   ;; Pushes optional leading space + short/general atom string directly into affine !strbuf (`sb` arg 0 -> `__pwf`).
   (def- push-atom-sb! ((sb !strbuf) (p str) (pn i64) (add-sp bool)) -> !strbuf
-    (cond
-      ((not add-sp)
-       (cond ((fx= pn 1) (strbuf-push-byte! sb (byte p 0)))
-             ((fx= pn 2) (strbuf-push-u16! sb (bytes-u16-at p 0)))
-             ((fx= pn 3) (strbuf-push-byte! (strbuf-push-u16! sb (bytes-u16-at p 0)) (byte p 2)))
-             ((fx= pn 4) (strbuf-push-u32! sb (bytes-u32-at p 0)))
-             ((fx= pn 0) sb)
-             (t (strbuf-push-str! sb p))))
-      ((fx= pn 1) (strbuf-push-u16! sb (fxor 32 (fxshl (byte p 0) 8))))
-      ((fx= pn 3) (strbuf-push-u32! sb (fxor 32 (fxor (fxshl (bytes-u16-at p 0) 8) (fxshl (byte p 2) 24)))))
-      ((fx= pn 2) (strbuf-push-u16! (strbuf-push-byte! sb 32) (bytes-u16-at p 0)))
-      ((fx= pn 4) (strbuf-push-u32! (strbuf-push-byte! sb 32) (bytes-u32-at p 0)))
-      ((fx= pn 0) (strbuf-push-byte! sb 32))
-      (t (strbuf-push-str! (strbuf-push-byte! sb 32) p))))
+    (push-atom-inline! sb p pn add-sp))
 
   ;; ---- Span validity & bounded flat-width estimation ----
 
@@ -436,23 +441,23 @@
                 (and (fx> (len s) 1) (fx= (byte s 0) 33)))))
         (t nil))))
 
-  ;; Emits a proven flat comment-free EmitNode directly into affine !strbuf (`sb` first, typed `node`).
+  ;; Emits a proven flat comment-free EmitNode directly into affine !strbuf (`sb` first, typed `node`, inline 0..1B fast path).
   (def- emit-flat-node-sb ((sb !strbuf) (node (vec any))) -> !strbuf
     (let ((k (vec-ref node 0)))
       (cond
         ((eq k 'atom)
-         (let* (((p str) (vec-ref node 1))
-                (pn (string-length p)))
-           (cond
-             ((fx= pn 1) (strbuf-push-byte! sb (byte p 0)))
-             ((fx= pn 0) sb)
-             (t (strbuf-push-str! sb p)))))
-        ((eq k 'list)
-         (strbuf-push-byte! (emit-flat-list-sb (strbuf-push-byte! sb 40) (vec-ref node 1) t) 41))
-        ((eq k 'quote)
-         (emit-flat-node-sb (strbuf-push-byte! sb 39) (vec-ref node 1)))
-        ((eq k 'vec)
-         (strbuf-push-byte! (emit-flat-list-sb (strbuf-push-u16! sb 10275) (vec-ref node 1) t) 41))
+         (let ((p (vec-ref node 1)))
+           (if (stringp p)
+             (let ((pn (string-length p)))
+               (cond ((fx= pn 1) (strbuf-push-byte! sb (byte p 0)))
+                     ((fx= pn 2) (strbuf-push-u16! sb (bytes-u16-at p 0)))
+                     ((fx= pn 4) (strbuf-push-u32! sb (bytes-u32-at p 0)))
+                     ((fx= pn 0) sb)
+                     (t (strbuf-push-str! sb p))))
+             (push-atom-sb! sb p (len p) nil))))
+        ((eq k 'list) (strbuf-push-byte! (emit-flat-list-sb (strbuf-push-byte! sb 40) (vec-ref node 1) t) 41))
+        ((eq k 'quote) (emit-flat-node-sb (strbuf-push-byte! sb 39) (vec-ref node 1)))
+        ((eq k 'vec) (strbuf-push-byte! (emit-flat-list-sb (strbuf-push-u16! sb 10275) (vec-ref node 1) t) 41))
         ((eq k 'dotted)
          (let* ((p (vec-ref node 1))
                 ((s1 !strbuf) (emit-flat-list-sb (strbuf-push-byte! sb 40) (car p) t))
@@ -465,41 +470,25 @@
            (strbuf-push-str! sb safe-str)))
         (t sb))))
 
-  ;; Emits a proven flat comment-free list of EmitNodes directly into !strbuf (`sb` first -> `__pwf`; inlines 0..4B atoms + space fusion).
+  ;; Emits a proven flat comment-free list of EmitNodes directly into !strbuf (`sb` first -> `__pwf`; `stringp` unlocks inline u16/u32 loads).
   (def- emit-flat-list-sb ((sb !strbuf) (items (list any)) (first bool)) -> !strbuf
-    (if (null items)
-      sb
+    (if (null items) sb
       (let (((nd (vec any)) (car items)))
         (if (eq (vec-ref nd 0) 'atom)
-          (let* (((p str) (vec-ref nd 1))
-                 (pn (string-length p))
-                 ((s2 !strbuf)
-                   (cond
-                     (first
-                      (cond
-                        ((fx= pn 1) (strbuf-push-byte! sb (byte p 0)))
-                        ((fx= pn 2) (strbuf-push-u16! sb (bytes-u16-at p 0)))
-                        ((fx= pn 3) (strbuf-push-byte! (strbuf-push-u16! sb (bytes-u16-at p 0)) (byte p 2)))
-                        ((fx= pn 4) (strbuf-push-u32! sb (bytes-u32-at p 0)))
-                        ((fx= pn 0) sb)
-                        (t (strbuf-push-str! sb p))))
-                     ((fx= pn 1) (strbuf-push-u16! sb (fxor 32 (fxshl (byte p 0) 8))))
-                     ((fx= pn 3) (strbuf-push-u32! sb (fxor 32 (fxor (fxshl (bytes-u16-at p 0) 8) (fxshl (byte p 2) 24)))))
-                     ((fx= pn 2) (strbuf-push-u16! (strbuf-push-byte! sb 32) (bytes-u16-at p 0)))
-                     ((fx= pn 4) (strbuf-push-u32! (strbuf-push-byte! sb 32) (bytes-u32-at p 0)))
-                     ((fx= pn 0) (strbuf-push-byte! sb 32))
-                     (t (strbuf-push-str! (strbuf-push-byte! sb 32) p)))))
-            (emit-flat-list-sb s2 (cdr items) nil))
+          (let ((p (vec-ref nd 1)))
+            (if (stringp p)
+              (emit-flat-list-sb (push-atom-inline! sb p (string-length p) (not first)) (cdr items) nil)
+              (emit-flat-list-sb (push-atom-sb! sb p (len p) (not first)) (cdr items) nil)))
           (emit-flat-list-sb (emit-flat-node-sb (if first sb (strbuf-push-byte! sb 32)) nd) (cdr items) nil)))))
 
-  ;; Appends one ALMAP1 MapRow for `nd` on single line `(sl, sc..ec)` into `(ip, rows)` in 6 GPRs (single `vec-ref` per span field).
+  ;; Appends one ALMAP1 MapRow for `nd` on single line `(sl, sc..ec)` into `(ip, rows)` in 6 GPRs (inline 11-slot vec, 0 TLS spills).
   (def- push-flat-row ((nd (vec any)) (sl i64) (sc-ec i64) (sidx (vec any)) (ip i64) (rows list)) -> (values i64 list)
     (let (((mk str) (vec-ref nd 6)))
       (if (valid-kind-p mk)
         (let ((l0 (vec-ref nd 2)) (c0 (vec-ref nd 3)) (l1 (vec-ref nd 4)) (c1 (vec-ref nd 5)))
           (if (valid-span-p sidx l0 c0 l1 c1)
-            (let ((row (smap/mk-map-row (fx- (fxand ip 268435455) 1) sl (fxand sc-ec 268435455) sl (fxshr sc-ec 28)
-                                        l0 c0 l1 c1 mk (vec-ref nd 7))))
+            (let ((row (vec (fx- (fxand ip 268435455) 1) sl (fxand sc-ec 268435455) sl (fxshr sc-ec 28)
+                            l0 c0 l1 c1 mk (vec-ref nd 7))))
               (values (fx+ ip 268435456) (cons (cons (fxshr ip 28) row) rows)))
             (values ip rows)))
         (values ip rows))))
@@ -529,7 +518,7 @@
                      (bind ((c2x i64) (ip3 i64) (r3 list)) (record-flat-node-rows (cdr p) sl (fx+ c1x 3) sidx ip2 r2) (values (fx+ c2x 1) ip3 r3))))
                   (t (values sc ip-in rows)))
             (if want
-              (let ((row (smap/mk-map-row saved-par sl sc sl ec l0 c0 l1 c1 mk (vec-ref node 7))))
+              (let ((row (vec saved-par sl sc sl ec l0 c0 l1 c1 mk (vec-ref node 7))))
                 (values ec (pk-pair (fx+ saved-par 1) (fxshr ip1 28)) (cons (cons my-idx row) rows1)))
               (values ec ip1 rows1)))))))
 
@@ -760,8 +749,8 @@
        (let* (((nd (vec any)) a) (saved-par (fx- (fxand b 268435455) 1)) (my-idx (fxshr b 28))
               (sl (fxand c 268435455)) (sc (fxshr c 28)) (cl (pos-line pos)) (cc (pos-col pos))
               (at-nl (and (fx= cc 1) (fx> cl sl)))
-              (row (smap/mk-map-row saved-par sl sc (if at-nl (fxand prev 268435455) cl) (if at-nl (fxshr prev 28) cc)
-                                    (vec-ref nd 2) (vec-ref nd 3) (vec-ref nd 4) (vec-ref nd 5) (vec-ref nd 6) (vec-ref nd 7))))
+              (row (vec saved-par sl sc (if at-nl (fxand prev 268435455) cl) (if at-nl (fxshr prev 28) cc)
+                        (vec-ref nd 2) (vec-ref nd 3) (vec-ref nd 4) (vec-ref nd 5) (vec-ref nd 6) (vec-ref nd 7))))
          (wk-next sb wk pos prev (pk-pair (fx+ saved-par 1) (fxshr ip 28)) (cons (cons my-idx row) rows) sidx)))
       ((7 10)
        (if (null a) (wk-next sb wk pos prev ip rows sidx)
