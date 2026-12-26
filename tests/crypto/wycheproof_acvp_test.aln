@@ -12,6 +12,7 @@
 (import crypto_slhdsa_hash :as sh)
 (import crypto_slhdsa_internal :as score)
 (import acr_tls :as tls)
+(import crypto_p256 :as p256)
 (import result :as r)
 
 ;; Abort with the name of the first failed assertion.
@@ -79,7 +80,59 @@
     (ed-points (list p (flip p 0 3) (flip one 31 128) (flip mone 31 128)) 'invalid pk sig 9)
     (check "Ed25519 S=0 negative fixture" (not (c/ed25519-verify pk "" (cat rr z))))
     (check "Ed25519 S=L" (not (c/ed25519-verify pk "" (cat rr (hx "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")))))
-    (check "Ed25519 S+L" (not (c/ed25519-verify pk "" (cat rr (hx "4c8c7872aa064e049dbb3013fbf29380d25bf5f0595bbe24655141438e7a101b")))))))
+    (check "Ed25519 S+L" (not (c/ed25519-verify pk "" (cat rr (hx "4c8c7872aa064e049dbb3013fbf29380d25bf5f0595bbe24655141438e7a101b")))))
+    (ed-strict-edge-tests pk rr sig (list one mone z (flip z 31 128) t8 (flip t8 31 128) t8n (flip t8n 31 128)))))
+
+;; Check all 8 small-order A with (R=B, S=1): satisfies cofactored 8*S*B = 8*R + 8*k*A, must fail strict verify.
+(def- ed-cofactor-loop ((pts (list str)) (base str) (one str) (i i64)) -> bool
+  (if (null pts) t
+    (let ((a (car pts)))
+      (check (cat "Ed25519 strict rejects cofactored small-order A #" (str i))
+        (not (c/ed25519-verify a "cofactor-check" (cat base one))))
+      (ed-cofactor-loop (cdr pts) base one (fx+ i 1)))))
+
+;; Check RFC 8032 test 3, non-canonical S (L+1, 2^256-1), non-canonical R (y>=p), length bounds, and strict cofactor policy.
+(def- ed-strict-edge-tests ((pk str) (rr str) (sig str) (small (list str))) -> bool
+  (let* ((base (hx "5866666666666666666666666666666666666666666666666666666666666666"))
+         (one (hx "0100000000000000000000000000000000000000000000000000000000000000"))
+         (s-ok (sub sig 32 64))
+         (s-l1 (hx "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (s-max (rep-byte 32 255))
+         (r-p (hx "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (r-p1 (hx "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (r-max (hx "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (r-pmsb (hx "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")))
+    (check "RFC 8032 test 3"
+      (c/ed25519-verify (hx "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025") (hx "af82")
+        (hx (cat "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+                 "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"))))
+    (check "Ed25519 S=L+1 rejected" (not (c/ed25519-verify pk "" (cat rr s-l1))))
+    (check "Ed25519 S=2^256-1 rejected" (not (c/ed25519-verify pk "" (cat rr s-max))))
+    (check "Ed25519 non-canonical R=p rejected" (not (c/ed25519-verify pk "" (cat r-p s-ok))))
+    (check "Ed25519 non-canonical R=p+1 rejected" (not (c/ed25519-verify pk "" (cat r-p1 s-ok))))
+    (check "Ed25519 non-canonical R=p+1 (mod-p equation valid) rejected"
+      (not (c/ed25519-verify base "torsion regression"
+             (cat r-p1 (hx "ebf1303951a3a737ee75d2885392c8fcab6ac89be01279e95a67dd244b362e07")))))
+    (check "Ed25519 full-order y=3 canonical point valid"
+      (eq (c/ed25519-point-status (hx "0300000000000000000000000000000000000000000000000000000000000000")) 'valid))
+    (check "Ed25519 full-order non-canonical y=p+3 isolated"
+      (eq (c/ed25519-point-status (hx "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")) 'invalid))
+    (check "Ed25519 non-canonical R=2^255-1 rejected" (not (c/ed25519-verify pk "" (cat r-max s-ok))))
+    (check "Ed25519 non-canonical R=p|2^255 rejected" (not (c/ed25519-verify pk "" (cat r-pmsb s-ok))))
+    (check "Ed25519 flipped R bit rejected" (not (c/ed25519-verify pk "" (flip sig 0 1))))
+    (check "Ed25519 flipped R sign bit rejected" (not (c/ed25519-verify pk "" (flip sig 31 128))))
+    (check "Ed25519 flipped S bit rejected" (not (c/ed25519-verify pk "" (flip sig 32 1))))
+    (check "Ed25519 flipped pk bit rejected" (not (c/ed25519-verify (flip pk 0 1) "" sig)))
+    (check "Ed25519 wrong msg rejected" (not (c/ed25519-verify pk "x" sig)))
+    (check "Ed25519 bad pk lengths rejected"
+      (and (not (c/ed25519-verify "" "" sig))
+           (not (c/ed25519-verify (sub pk 0 31) "" sig))
+           (not (c/ed25519-verify (cat pk "x") "" sig))))
+    (check "Ed25519 bad sig lengths rejected"
+      (and (not (c/ed25519-verify pk "" ""))
+           (not (c/ed25519-verify pk "" (sub sig 0 63)))
+           (not (c/ed25519-verify pk "" (cat sig "x")))))
+    (ed-cofactor-loop small base one 1)))
 
 ;; Check actual all-zero rejection, not just an arbitrary error status.
 (def- x-low ((sk str) (u str)) -> bool
@@ -115,12 +168,34 @@
       (equal (x-iter base base 1000) (hx "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51")))
     (check "X25519 accepts p+9 with MSB set"
       (equal (need (c/x25519 sk base)) (need (c/x25519 sk (hx "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")))))
-    (x-low-list sk
-      (list z (flip z 0 1) (hx "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
-        (hx "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
-        (hx "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
-        (hx "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
-        (hx "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157")))))
+    (let ((lows (list z (flip z 0 1) (hx "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+                  (hx "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+                  (hx "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+                  (hx "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
+                  (hx "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157")))
+          (ff32 (rep-byte 32 255))
+          (clamp-z (put-byte z 31 64))
+          (clamp-z-dirty (put-byte (put-byte z 0 7) 31 192))
+          (clamp-ff (put-byte (put-byte (rep-byte 32 255) 0 248) 31 127))
+          (u18 (put-byte z 0 18))
+          (u-p18 (put-byte (rep-byte 32 255) 31 127)))
+      (x-low-list sk lows)
+      (x-low-list z lows)
+      (x-low-list ff32 lows)
+      (check "X25519 scalar clamp 0^32 == 2^254 == dirty"
+        (and (equal (need (c/x25519 z base)) (need (c/x25519 clamp-z base)))
+             (equal (need (c/x25519 z base)) (need (c/x25519 clamp-z-dirty base)))
+             (equal (need (c/x25519 z base)) (need (c/x25519-base z)))))
+      (check "X25519 scalar clamp ff^32 == clamped ff"
+        (and (equal (need (c/x25519 ff32 base)) (need (c/x25519 clamp-ff base)))
+             (equal (need (c/x25519 ff32 base)) (need (c/x25519-base ff32)))))
+      (check "X25519 non-canonical u=p+18 (2^255-1) and 2^256-1 == u=18"
+        (and (equal (need (c/x25519 sk u18)) (need (c/x25519 sk u-p18)))
+             (equal (need (c/x25519 sk u18)) (need (c/x25519 sk ff32)))))
+      (check "X25519 bad lengths rejected"
+        (and (rejected (c/x25519 "" base)) (rejected (c/x25519 (sub sk 0 31) base))
+             (rejected (c/x25519 (cat sk "x") base)) (rejected (c/x25519 sk ""))
+             (rejected (c/x25519 sk (sub base 0 31))) (rejected (c/x25519 sk (cat base "x"))))))))
 
 ;; Check the RFC 8439 counter boundary without allocating a multi-gigabyte message.
 (def- counter-tests ((key str) (nonce str) (block str)) -> bool
@@ -141,67 +216,209 @@
     (check "Poly1305 clamp all discarded bits"
       (equal (need (c/poly1305-mac (cat ff ff) msg)) (need (c/poly1305-mac (cat clamped ff) msg))))))
 
-;; Verify known AES-GCM results and authentication failures for equal-size bit mutations.
+;; Assert that flipping bit 1 and bit 128 in every one of the 16 tag bytes causes open-fn to return nil.
+(def- check-all-tag-bytes ((label str) (ct str) (i i64) (open-ok (fn (str) bool))) -> bool
+  (if (fx>= i 16) t
+    (let ((off (fx+ (fx- (len ct) 16) i)))
+      (check (cat label " tag byte " (str i) " bit 0") (not (funcall open-ok (flip ct off 1))))
+      (check (cat label " tag byte " (str i) " bit 7") (not (funcall open-ok (flip ct off 128))))
+      (check-all-tag-bytes label ct (fx+ i 1) open-ok))))
+
+;; Verify known AES-GCM results and authentication failures across AES-128-GCM and AES-256-GCM.
 (def- aes-tests () -> bool
   (let* ((z (cat (bytes-u64 0) (bytes-u64 0)))
+         (k256 (cat z z))
          (iv (sub z 0 12))
          (empty (hx "58e2fccefa7e3061367f1d57a4e7455a"))
-         (aad "aad")
+         (aad "authenticated-aad")
          (pt "exactly 16 bytes")
-         (ct (tls/aes128-gcm-encrypt z iv aad pt)))
+         (ct (tls/aes128-gcm-encrypt z iv aad pt))
+         (empty-aad-ct (tls/aes128-gcm-encrypt z iv aad ""))
+         (gk128 (match (c/aes128-gcm-key-new z) ((r/Ok k) k) ((r/Err e) (error e))))
+         (gk256 (match (c/aes256-gcm-key-new k256) ((r/Ok k) k) ((r/Err e) (error e))))
+         (ct256 (need (c/aes256-gcm-key-seal gk256 iv aad pt)))
+         (ct256-ea (need (c/aes256-gcm-key-seal gk256 iv aad ""))))
     (check "AES-GCM empty KAT" (equal empty (tls/aes128-gcm-encrypt z iv "" "")))
     (check "AES-GCM empty open" (equal "" (tls/aes128-gcm-decrypt z iv "" empty)))
+    (check "AES-GCM empty PT + non-empty AAD"
+      (and (fx= (len empty-aad-ct) 16)
+           (equal "" (tls/aes128-gcm-decrypt z iv aad empty-aad-ct))
+           (null (tls/aes128-gcm-decrypt z iv "" empty-aad-ct))))
     (check "AES-GCM one block KAT" (equal (hx "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
                                          (tls/aes128-gcm-encrypt z iv "" z)))
     (check "AES-GCM AAD control" (equal pt (tls/aes128-gcm-decrypt z iv aad ct)))
-    (check "AES-GCM missing tag" (null (tls/aes128-gcm-decrypt z iv aad (sub ct 0 (len pt)))))
-    (check "AES-GCM AAD bit" (null (tls/aes128-gcm-decrypt z iv (flip aad 0 1) ct)))
+    (check "AES-GCM missing/truncated tag"
+      (and (null (tls/aes128-gcm-decrypt z iv aad ""))
+           (null (tls/aes128-gcm-decrypt z iv aad (sub empty 0 15)))
+           (null (tls/aes128-gcm-decrypt z iv aad (sub ct 0 (len pt))))))
+    (check "AES-GCM AAD bits (first/mid/last)"
+      (and (null (tls/aes128-gcm-decrypt z iv (flip aad 0 1) ct))
+           (null (tls/aes128-gcm-decrypt z iv (flip aad 8 16) ct))
+           (null (tls/aes128-gcm-decrypt z iv (flip aad (fx- (len aad) 1) 128) ct))))
     (check "AES-GCM nonce bit" (null (tls/aes128-gcm-decrypt z (flip iv 11 1) aad ct)))
-    (check "AES-GCM ciphertext bit" (null (tls/aes128-gcm-decrypt z iv aad (flip ct 0 1))))
-    (check "AES-GCM tag bit" (null (tls/aes128-gcm-decrypt z iv aad (flip ct (fx- (len ct) 1) 1))))
-    (check "AES-GCM nonce length" (and (null (tls/aes128-gcm-decrypt z (cat iv "x") aad ct))
-                                       (null (tls/aes128-gcm-decrypt z (sub iv 0 11) aad ct))))))
+    (check "AES-GCM ciphertext bits (first/mid/last)"
+      (and (null (tls/aes128-gcm-decrypt z iv aad (flip ct 0 1)))
+           (null (tls/aes128-gcm-decrypt z iv aad (flip ct 8 16)))
+           (null (tls/aes128-gcm-decrypt z iv aad (flip ct 15 128)))))
+    (check-all-tag-bytes "AES-128-GCM" ct 0 (lambda ((x str)) (not (null (tls/aes128-gcm-decrypt z iv aad x)))))
+    (check "AES-128-GCM-key positive control" (equal pt (need (c/aes128-gcm-key-open gk128 iv aad ct))))
+    (check-all-tag-bytes "AES-128-GCM-key" ct 0 (lambda ((x str)) (r/ok-p (c/aes128-gcm-key-open gk128 iv aad x))))
+    (check "AES-256-GCM control + empty PT/non-empty AAD"
+      (and (equal pt (need (c/aes256-gcm-key-open gk256 iv aad ct256)))
+           (fx= (len ct256-ea) 16)
+           (equal "" (need (c/aes256-gcm-key-open gk256 iv aad ct256-ea)))
+           (rejected (c/aes256-gcm-key-open gk256 iv (flip aad 0 1) ct256-ea))
+           (rejected (c/aes256-gcm-key-open gk256 iv aad (flip ct256 0 1)))
+           (rejected (c/aes256-gcm-key-open gk256 iv aad (flip ct256 8 16)))
+           (rejected (c/aes256-gcm-key-open gk256 iv aad (flip ct256 15 128)))))
+    (check-all-tag-bytes "AES-256-GCM" ct256 0 (lambda ((x str)) (r/ok-p (c/aes256-gcm-key-open gk256 iv aad x))))
+    (check "AES-GCM key/nonce lengths"
+      (and (null (tls/aes128-gcm-decrypt z (cat iv "x") aad ct))
+           (null (tls/aes128-gcm-decrypt z (sub iv 0 11) aad ct))
+           (r/err-p (c/aes128-gcm-key-new "")) (r/err-p (c/aes128-gcm-key-new (sub z 0 15)))
+           (r/err-p (c/aes128-gcm-key-new (cat z "x")))
+           (r/err-p (c/aes256-gcm-key-new "")) (r/err-p (c/aes256-gcm-key-new (sub k256 0 31)))
+           (r/err-p (c/aes256-gcm-key-new (cat k256 "x")))
+           (rejected (c/aes256-gcm-key-seal gk256 "" aad pt))
+           (rejected (c/aes256-gcm-key-seal gk256 (sub iv 0 11) aad pt))
+           (rejected (c/aes256-gcm-key-seal gk256 (cat iv "x") aad pt))
+           (rejected (c/aes256-gcm-key-open gk256 (cat iv "xxxx") aad ct256))))
+    (c/aes128-gcm-key-wipe! gk128)
+    (c/aes256-gcm-key-wipe! gk256)))
 
-;; Check ChaCha20-Poly1305's empty-message tag and all four authenticated fields.
+;; Check ChaCha20-Poly1305's empty-message tag, every tag byte, empty PT + AAD, and all length boundaries.
 (def- chacha-tests () -> bool
   (let* ((z (cat (bytes-u64 0) (bytes-u64 0))) (key (cat z z)) (iv (sub z 0 12))
-         (aad "aad") (pt "seventeen bytes!!")
+         (aad "authenticated-aad") (pt "seventeen bytes!!")
          (empty (need (c/chacha20-poly1305-seal key iv "" "")))
+         (empty-aad (need (c/chacha20-poly1305-seal key iv aad "")))
          (ct (need (c/chacha20-poly1305-seal key iv aad pt))))
     (check "ChaCha20-Poly1305 empty KAT" (equal empty (hx "4eb972c9a8fb3a1b382bb4d36f5ffad1")))
     (check "ChaCha20-Poly1305 empty open" (equal "" (need (c/chacha20-poly1305-open key iv "" empty))))
+    (check "ChaCha20-Poly1305 empty PT + non-empty AAD"
+      (and (fx= (len empty-aad) 16)
+           (equal "" (need (c/chacha20-poly1305-open key iv aad empty-aad)))
+           (rejected (c/chacha20-poly1305-open key iv "" empty-aad))))
     (check "ChaCha20-Poly1305 AAD control" (equal pt (need (c/chacha20-poly1305-open key iv aad ct))))
-    (check "ChaCha20-Poly1305 empty tag" (rejected (c/chacha20-poly1305-open key iv "" "")))
-    (check "ChaCha20-Poly1305 AAD bit" (rejected (c/chacha20-poly1305-open key iv (flip aad 0 1) ct)))
+    (check "ChaCha20-Poly1305 truncated tags"
+      (and (rejected (c/chacha20-poly1305-open key iv "" ""))
+           (rejected (c/chacha20-poly1305-open key iv "" "x"))
+           (rejected (c/chacha20-poly1305-open key iv "" (sub empty 0 15)))))
+    (check "ChaCha20-Poly1305 AAD bits (first/mid/last)"
+      (and (rejected (c/chacha20-poly1305-open key iv (flip aad 0 1) ct))
+           (rejected (c/chacha20-poly1305-open key iv (flip aad 8 16) ct))
+           (rejected (c/chacha20-poly1305-open key iv (flip aad (fx- (len aad) 1) 128) ct))))
     (check "ChaCha20-Poly1305 nonce bit" (rejected (c/chacha20-poly1305-open key (flip iv 11 1) aad ct)))
-    (check "ChaCha20-Poly1305 ciphertext bit" (rejected (c/chacha20-poly1305-open key iv aad (flip ct 0 1))))
-    (check "ChaCha20-Poly1305 tag bit" (rejected (c/chacha20-poly1305-open key iv aad (flip ct (fx- (len ct) 1) 1))))
-    (check "ChaCha20-Poly1305 nonce length" (and (rejected (c/chacha20-poly1305-open key (sub iv 0 11) aad ct))
-                                                 (rejected (c/chacha20-poly1305-seal key (cat iv "x") aad pt))))
+    (check "ChaCha20-Poly1305 ciphertext bits (first/mid/last)"
+      (and (rejected (c/chacha20-poly1305-open key iv aad (flip ct 0 1)))
+           (rejected (c/chacha20-poly1305-open key iv aad (flip ct 8 16)))
+           (rejected (c/chacha20-poly1305-open key iv aad (flip ct 16 128)))))
+    (check-all-tag-bytes "ChaCha20-Poly1305" ct 0 (lambda ((x str)) (r/ok-p (c/chacha20-poly1305-open key iv aad x))))
+    (check "ChaCha20-Poly1305 key/nonce lengths"
+      (and (rejected (c/chacha20-poly1305-open key (sub iv 0 11) aad ct))
+           (rejected (c/chacha20-poly1305-seal key (cat iv "x") aad pt))
+           (rejected (c/chacha20-poly1305-seal key "" aad pt))
+           (rejected (c/chacha20-poly1305-seal "" iv aad pt))
+           (rejected (c/chacha20-poly1305-seal (sub key 0 31) iv aad pt))
+           (rejected (c/chacha20-poly1305-seal (cat key "x") iv aad pt))
+           (rejected (c/chacha20-poly1305-open (sub key 0 31) iv aad ct))
+           (rejected (c/chacha20-poly1305-open (cat key "x") iv aad ct))))
     (counter-tests key iv (cat key key))))
 
 ;; Encode a short SEQUENCE for scalar and INTEGER canonicality controls.
 (def- seq-der ((a str) (b str)) -> str
   (cat (bytes-byte 48) (bytes-byte (fx+ (len a) (len b))) a b))
 
-;; Exercise malformed lengths against valid ECDSA payloads, not just arbitrary malformed two-tuples.
+;; Exercise malformed DER, scalar bounds, high/low-S, and hostile SEC1 public keys on both P-256 verifiers.
 (def- ecdsa-tests () -> bool
   (let* ((pk (hx (cat "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"
                      "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")))
+         (vk (match (p256/p256-verify-key pk) ((r/Ok v) v) ((r/Err e) (error e))))
          (rr (hx "022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"))
          (ss (hx "022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"))
+         (ss-low (hx "02200834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9"))
          (n (hx "022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"))
+         (n1 (hx "022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552"))
          (z (hx "020100"))
-         (sig (seq-der rr ss)))
-    (check "RFC 6979 P-256/SHA-256 sample" (tls/ecdsa-p256-verify pk "sample" sig))
-    (check "ECDSA r=0" (not (tls/ecdsa-p256-verify pk "sample" (seq-der z ss))))
-    (check "ECDSA s=0" (not (tls/ecdsa-p256-verify pk "sample" (seq-der rr z))))
-    (check "ECDSA r=n" (not (tls/ecdsa-p256-verify pk "sample" (seq-der n ss))))
-    (check "ECDSA s=n" (not (tls/ecdsa-p256-verify pk "sample" (seq-der rr n))))
-    (check "ECDSA long form for short length" (not (tls/ecdsa-p256-verify pk "sample" (cat (hx "308146") rr ss))))
-    (check "ECDSA redundant zero length octet" (not (tls/ecdsa-p256-verify pk "sample" (cat (hx "30820046") rr ss))))
-    (check "ECDSA indefinite length" (not (tls/ecdsa-p256-verify pk "sample" (cat (hx "3080") rr ss (hx "0000")))))
-    (check "ECDSA redundant INTEGER sign" (not (tls/ecdsa-p256-verify pk "sample" (seq-der (cat (hx "022200") (sub rr 2 35)) ss))))))
+         (neg-r (cat (hx "0220") (sub rr 3 35)))
+         (neg-s (cat (hx "0220") (sub ss 3 35)))
+         (sig (seq-der rr ss))
+         (sig-low (seq-der rr ss-low))
+         (sk (match (p256/p256-sign-key (hx "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
+               ((r/Ok v) v) ((r/Err e) (error e)))))
+    (check "RFC 6979 P-256/SHA-256 sample (tls & p256)"
+      (and (tls/ecdsa-p256-verify pk "sample" sig) (p256/verify-p256-der vk "sample" sig)))
+    (check "ECDSA low-S counterpart verifies (tls)" (tls/ecdsa-p256-verify pk "sample" sig-low))
+    (check "ECDSA low-S counterpart verifies (p256)" (p256/verify-p256-der vk "sample" sig-low))
+    (check "ECDSA sign-p256-der normalizes RFC 6979 high-S to canonical low-S"
+      (equal (need (p256/sign-p256-der sk "sample")) sig-low))
+    (check "ECDSA r=0" (and (not (tls/ecdsa-p256-verify pk "sample" (seq-der z ss)))
+                            (not (p256/verify-p256-der vk "sample" (seq-der z ss)))))
+    (check "ECDSA s=0" (and (not (tls/ecdsa-p256-verify pk "sample" (seq-der rr z)))
+                            (not (p256/verify-p256-der vk "sample" (seq-der rr z)))))
+    (check "ECDSA r=n / r=n+1" (and (not (tls/ecdsa-p256-verify pk "sample" (seq-der n ss)))
+                                    (not (p256/verify-p256-der vk "sample" (seq-der n ss)))
+                                    (not (tls/ecdsa-p256-verify pk "sample" (seq-der n1 ss)))
+                                    (not (p256/verify-p256-der vk "sample" (seq-der n1 ss)))))
+    (check "ECDSA s=n / s=n+1" (and (not (tls/ecdsa-p256-verify pk "sample" (seq-der rr n)))
+                                    (not (p256/verify-p256-der vk "sample" (seq-der rr n)))
+                                    (not (tls/ecdsa-p256-verify pk "sample" (seq-der rr n1)))
+                                    (not (p256/verify-p256-der vk "sample" (seq-der rr n1)))))
+    (check "ECDSA long form for short length"
+      (and (not (tls/ecdsa-p256-verify pk "sample" (cat (hx "308146") rr ss)))
+           (not (p256/verify-p256-der vk "sample" (cat (hx "308146") rr ss)))))
+    (check "ECDSA redundant zero length octet"
+      (and (not (tls/ecdsa-p256-verify pk "sample" (cat (hx "30820046") rr ss)))
+           (not (p256/verify-p256-der vk "sample" (cat (hx "30820046") rr ss)))))
+    (check "ECDSA indefinite length"
+      (and (not (tls/ecdsa-p256-verify pk "sample" (cat (hx "3080") rr ss (hx "0000"))))
+           (not (p256/verify-p256-der vk "sample" (cat (hx "3080") rr ss (hx "0000"))))))
+    (check "ECDSA redundant INTEGER sign"
+      (and (not (tls/ecdsa-p256-verify pk "sample" (seq-der (cat (hx "022200") (sub rr 2 35)) ss)))
+           (not (p256/verify-p256-der vk "sample" (seq-der (cat (hx "022200") (sub rr 2 35)) ss)))))
+    (check "ECDSA negative r/s without 0x00 prefix"
+      (and (not (tls/ecdsa-p256-verify pk "sample" (seq-der neg-r ss)))
+           (not (p256/verify-p256-der vk "sample" (seq-der neg-r ss)))
+           (not (tls/ecdsa-p256-verify pk "sample" (seq-der rr neg-s)))
+           (not (p256/verify-p256-der vk "sample" (seq-der rr neg-s)))))
+    (check "ECDSA trailing bytes and truncation"
+      (and (not (tls/ecdsa-p256-verify pk "sample" (cat sig (hx "00"))))
+           (not (p256/verify-p256-der vk "sample" (cat sig (hx "00"))))
+           (not (tls/ecdsa-p256-verify pk "sample" (cat sig (hx "020101"))))
+           (not (p256/verify-p256-der vk "sample" (cat sig (hx "020101"))))
+           (not (tls/ecdsa-p256-verify pk "sample" ""))
+           (not (p256/verify-p256-der vk "sample" ""))
+           (not (tls/ecdsa-p256-verify pk "sample" (sub sig 0 (fx- (len sig) 1))))
+           (not (p256/verify-p256-der vk "sample" (sub sig 0 (fx- (len sig) 1))))))
+    (ecdsa-pubkey-tests pk sig)))
+
+;; Check hostile SEC1 P-256 public keys: infinity, off-curve, x/y>=p, bad prefixes (00/01/05), and compressed parity.
+(def- ecdsa-pubkey-tests ((pk str) (sig str)) -> bool
+  (let* ((p-bytes (hx "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"))
+         (x-bytes (sub pk 1 33))
+         (y-bytes (sub pk 33 65))
+         (comp-ok (cat (hx "03") x-bytes))
+         (comp-neg (cat (hx "02") x-bytes))
+         (vk-comp (match (p256/p256-verify-key comp-ok) ((r/Ok v) v) ((r/Err e) (error e))))
+         (vk-neg (match (p256/p256-verify-key comp-neg) ((r/Ok v) v) ((r/Err e) (error e))))
+         (bad-keys (list "" (hx "00") (rep-byte 65 0) (cat (hx "04") (rep-byte 64 0))
+                         (flip pk 64 1) (flip pk 32 1)
+                         (cat (hx "04") p-bytes y-bytes) (cat (hx "04") x-bytes p-bytes)
+                         (put-byte pk 0 0) (put-byte pk 0 1) (put-byte pk 0 5)
+                         (cat (hx "00") x-bytes) (cat (hx "01") x-bytes) (cat (hx "05") x-bytes)
+                         (cat (hx "02") p-bytes) (sub pk 0 64) (cat pk "x") (sub comp-ok 0 32) (cat comp-ok "x"))))
+    (check "P-256 compressed valid key verifies" (p256/verify-p256-der vk-comp "sample" sig))
+    (check "P-256 compressed negated parity rejects sig" (not (p256/verify-p256-der vk-neg "sample" sig)))
+    (ecdsa-bad-pubkeys bad-keys sig 1)))
+
+;; Verify every hostile SEC1 P-256 public key is rejected by both tls/ecdsa-p256-verify and p256/p256-verify-key.
+(def- ecdsa-bad-pubkeys ((ks (list str)) (sig str) (i i64)) -> bool
+  (if (null ks) t
+    (let ((k (car ks)))
+      (check (cat "P-256 hostile pubkey #" (str i))
+        (and (not (tls/ecdsa-p256-verify k "sample" sig))
+             (r/err-p (p256/p256-verify-key k))))
+      (ecdsa-bad-pubkeys (cdr ks) sig (fx+ i 1)))))
 
 ;; Check the general DER parser separately from the TLS ECDSA parser.
 (def- der-rejects ((label str) (raw str)) -> bool

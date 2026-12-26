@@ -21,6 +21,10 @@
     (make-tally (fx+ (tally-pass tl) 1) (tally-fail tl))
     (error (cat "noise_pq_test FAIL: " label))))
 
+;; Return true iff r is (Err msg) matching the exact expected error string.
+(def- (err-eq a) ((r (res/Result a str)) (msg str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e msg))))
+
 ;; Unwrap a NoiseKeypair Result or abort with label + error.
 (def- ok-kp ((r (res/Result ns/NoiseKeypair str)) (label str)) -> ns/NoiseKeypair
   (match r ((res/Ok v) v) ((res/Err e) (error (cat "noise_pq_test " label ": " e)))))
@@ -506,6 +510,222 @@
       (ckb "downgrade SHA256 vs BLAKE2b" (res/err-p (pq/noise-pq-read-message hr-ik-b2 ik-m0)))
       (ckb "downgrade MLKEM512 vs MLKEM768" (res/err-p (pq/noise-pq-read-message hr-ik-768 ik-m0))))))
 
+;; Prepend each point and its MSB-flipped alias into acc.
+(def- add-msb-aliases ((pts (list str)) (acc (list str))) -> (list str)
+  (if (null pts) acc
+    (let ((p (car pts)))
+      (add-msb-aliases (cdr pts) (cons p (cons (flip p 31 128) acc))))))
+
+;; Return the 14 Wycheproof low-order X25519 u-coordinates:
+;; 5 canonical low-order coordinates + 2 non-canonical representatives (p and p+1) + 7 MSB-set aliases = 14 encodings.
+(def- x25519-low-order-pts () -> (list str)
+  (let* ((z (pat 32 0))
+         (base-pts (list z (flip z 0 1)
+                         (unhex! "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+                         (unhex! "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+                         (unhex! "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+                         (unhex! "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
+                         (unhex! "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"))))
+    (add-msb-aliases base-pts nil)))
+
+;; Check every low-order X25519 point is rejected in IK/NK pre-shared rs and in wire ephemeral e (m0 & m1).
+(def- t-neg-low-order-loop ((pts (list str)) (si ns/NoiseKeypair) (ek512 str)
+                            (hr-ik pq/PqHandshakeState) (ik-m0 str)
+                            (hi-xx-m1 pq/PqHandshakeState) (xx-m1 str) (i i64) (tl Tally)) -> Tally
+  (if (null pts) tl
+    (let* ((p (car pts))
+           (ik512 "Noise_IK_25519+MLKEM512_AESGCM_SHA256")
+           (nk512 "Noise_NK_25519+MLKEM512_ChaChaPoly_SHA256")
+           (tl1 (->> tl
+                  (ckb (cat "IK rs low-order #" (str i))
+                       (err-eq (pq/noise-pq-handshake-init ik512 t "" si p nil ek512)
+                               "noise_pq: initiator requires valid non-low-order 32-byte remote X25519 static key"))
+                  (ckb (cat "NK rs low-order #" (str i))
+                       (err-eq (pq/noise-pq-handshake-init nk512 t "" nil p nil ek512)
+                               "noise_pq: initiator requires valid non-low-order 32-byte remote X25519 static key"))
+                  (ckb (cat "IK m0 wire e low-order #" (str i))
+                       (err-eq (pq/noise-pq-read-message hr-ik (cat p (sub ik-m0 32 (len ik-m0))))
+                               "noise_pq: crypto: low-order point"))
+                  (ckb (cat "XX m1 wire e low-order #" (str i))
+                       (err-eq (pq/noise-pq-read-message hi-xx-m1 (cat p (sub xx-m1 32 (len xx-m1))))
+                               "noise_pq: crypto: low-order point")))))
+      (t-neg-low-order-loop (cdr pts) si ek512 hr-ik ik-m0 hi-xx-m1 xx-m1 (fx+ i 1) tl1))))
+
+;; Verify truncated flights across XX m2, IK m1, NK m0/m1, empty-payload handshakes, and all out-of-order turns.
+(def- t-neg-framing-and-empty ((tl Tally)) -> Tally
+  (let* ((si (xkp 31)) (sr (xkp 32)) (p512 (pqkp 512 33))
+         (ei (pat-seq 32 34 3)) (er (pat-seq 32 35 5)) (pqe (pat-seq 64 36 7))
+         (c1 (pat-seq 32 37 11)) (c2 (pat-seq 32 38 13))
+         (xx512 "Noise_XX_25519+MLKEM512_AESGCM_SHA256")
+         (ik512 "Noise_IK_25519+MLKEM512_ChaChaPoly_SHA256")
+         (nk512 "Noise_NK_25519+MLKEM512_AESGCM_BLAKE2b")
+         (xx-empty (run-xx xx512 si sr "" ei er pqe c2 "" "" ""))
+         (ik-empty (run-ik-nk ik512 t si sr p512 "" ei er pqe c1 c2 "" ""))
+         (nk-empty (run-ik-nk nk512 nil nil sr p512 "" ei er pqe c1 c2 "" ""))
+         (hi-xx (ok-hs (pq/noise-pq-handshake-init xx512 t "" si nil nil nil) "f xx i"))
+         (hr-xx (ok-hs (pq/noise-pq-handshake-init xx512 nil "" sr nil nil nil) "f xx r"))
+         (w0 (ok-w (pq/noise-pq-write-message hi-xx "" ei pqe nil) "f xx w0"))
+         (r0 (ok-r (pq/noise-pq-read-message hr-xx (pq/pqwriteresult-message w0)) "f xx r0"))
+         (w1 (ok-w (pq/noise-pq-write-message (pq/pqreadresult-state r0) "" er nil c1) "f xx w1"))
+         (r1 (ok-r (pq/noise-pq-read-message (pq/pqwriteresult-state w0) (pq/pqwriteresult-message w1)) "f xx r1"))
+         (w2 (ok-w (pq/noise-pq-write-message (pq/pqreadresult-state r1) "" nil nil nil) "f xx w2"))
+         (m2 (pq/pqwriteresult-message w2))
+         (hi-ik (ok-hs (pq/noise-pq-handshake-init ik512 t "" si (ns/noisekeypair-pub sr) nil
+                         (pq/noisepqkemkeypair-ek p512)) "f ik i"))
+         (hr-ik (ok-hs (pq/noise-pq-handshake-init ik512 nil "" sr nil p512 nil) "f ik r"))
+         (ik-w0 (ok-w (pq/noise-pq-write-message hi-ik "" ei pqe c1) "f ik w0"))
+         (ik-r0 (ok-r (pq/noise-pq-read-message hr-ik (pq/pqwriteresult-message ik-w0)) "f ik r0"))
+         (ik-w1 (ok-w (pq/noise-pq-write-message (pq/pqreadresult-state ik-r0) "" er nil c2) "f ik w1"))
+         (ik-m1 (pq/pqwriteresult-message ik-w1))
+         (hi-nk (ok-hs (pq/noise-pq-handshake-init nk512 t "" nil (ns/noisekeypair-pub sr) nil
+                         (pq/noisepqkemkeypair-ek p512)) "f nk i"))
+         (hr-nk (ok-hs (pq/noise-pq-handshake-init nk512 nil "" sr nil p512 nil) "f nk r"))
+         (nk-w0 (ok-w (pq/noise-pq-write-message hi-nk "" ei pqe c1) "f nk w0"))
+         (nk-m0 (pq/pqwriteresult-message nk-w0))
+         (nk-r0 (ok-r (pq/noise-pq-read-message hr-nk nk-m0) "f nk r0"))
+         (nk-w1 (ok-w (pq/noise-pq-write-message (pq/pqreadresult-state nk-r0) "" er nil c2) "f nk w1"))
+         (nk-m1 (pq/pqwriteresult-message nk-w1))
+         (tl1 (->> tl
+                (ckb "XX empty-payload handshake" (equal (ns/transportstate-handshake-hash (car (car xx-empty)))
+                                                         (ns/transportstate-handshake-hash (cdr (car xx-empty)))))
+                (ckb "IK empty-payload handshake" (equal (ns/transportstate-handshake-hash (car (car ik-empty)))
+                                                         (ns/transportstate-handshake-hash (cdr (car ik-empty)))))
+                (ckb "NK empty-payload handshake" (equal (ns/transportstate-handshake-hash (car (car nk-empty)))
+                                                         (ns/transportstate-handshake-hash (cdr (car nk-empty)))))
+                (ckb "XX m2 truncated s" (res/err-p (pq/noise-pq-read-message (pq/pqwriteresult-state w1) (sub m2 0 47))))
+                (ckb "XX m2 missing payload tag" (res/err-p (pq/noise-pq-read-message (pq/pqwriteresult-state w1) (sub m2 0 48))))
+                (ckb "XX m2 1B short payload tag" (res/err-p (pq/noise-pq-read-message (pq/pqwriteresult-state w1) (sub m2 0 63))))
+                (ckb "IK m1 truncated e" (res/err-p (pq/noise-pq-read-message (pq/pqwriteresult-state ik-w0) (sub ik-m1 0 31))))
+                (ckb "IK m1 truncated ekem" (res/err-p (pq/noise-pq-read-message (pq/pqwriteresult-state ik-w0) (sub ik-m1 0 815))))
+                (ckb "IK m1 1B short payload tag" (res/err-p (pq/noise-pq-read-message (pq/pqwriteresult-state ik-w0) (sub ik-m1 0 831))))
+                (ckb "NK m0 truncated e" (res/err-p (pq/noise-pq-read-message hr-nk (sub nk-m0 0 31))))
+                (ckb "NK m0 truncated skem" (res/err-p (pq/noise-pq-read-message hr-nk (sub nk-m0 0 815))))
+                (ckb "NK m0 truncated pqe" (res/err-p (pq/noise-pq-read-message hr-nk (sub nk-m0 0 1631))))
+                (ckb "NK m0 1B short payload tag" (res/err-p (pq/noise-pq-read-message hr-nk (sub nk-m0 0 1647))))
+                (ckb "NK m1 truncated ekem" (res/err-p (pq/noise-pq-read-message (pq/pqwriteresult-state nk-w0) (sub nk-m1 0 815))))
+                (ckb "NK m1 1B short payload tag" (res/err-p (pq/noise-pq-read-message (pq/pqwriteresult-state nk-w0) (sub nk-m1 0 831))))
+                (ckb "XX init double-write at idx 1"
+                     (err-eq (pq/noise-pq-write-message (pq/pqwriteresult-state w0) "" er pqe c1)
+                             "noise_pq: out-of-turn write-message"))
+                (ckb "XX resp double-read at idx 1"
+                     (err-eq (pq/noise-pq-read-message (pq/pqreadresult-state r0) (pq/pqwriteresult-message w1))
+                             "noise_pq: out-of-turn read-message"))
+                (ckb "XX init out-of-turn read at idx 2"
+                     (err-eq (pq/noise-pq-read-message (pq/pqreadresult-state r1) m2)
+                             "noise_pq: out-of-turn read-message"))
+                (ckb "XX resp out-of-turn write at idx 2"
+                     (err-eq (pq/noise-pq-write-message (pq/pqwriteresult-state w1) "" er pqe c2)
+                             "noise_pq: out-of-turn write-message"))
+                (ckb "IK init double-write at idx 1"
+                     (err-eq (pq/noise-pq-write-message (pq/pqwriteresult-state ik-w0) "" er pqe c2)
+                             "noise_pq: out-of-turn write-message"))
+                (ckb "IK resp double-read at idx 1"
+                     (err-eq (pq/noise-pq-read-message (pq/pqreadresult-state ik-r0) ik-m1)
+                             "noise_pq: out-of-turn read-message"))
+                (ckb "IK m0 intact positive control"
+                     (res/ok-p (pq/noise-pq-read-message hr-ik (pq/pqwriteresult-message ik-w0))))
+                (ckb "XX m1 intact positive control"
+                     (res/ok-p (pq/noise-pq-read-message (pq/pqwriteresult-state w0) (pq/pqwriteresult-message w1)))))))
+    (t-neg-low-order-loop (x25519-low-order-pts) si (pq/noisepqkemkeypair-ek p512) hr-ik
+                          (pq/pqwriteresult-message ik-w0) (pq/pqwriteresult-state w0) (pq/pqwriteresult-message w1) 1 tl1)))
+
+;; Verify flipping bit 0 and bit 7 of every one of the 16 AEAD tag bytes rejects on TransportState and NoiseSlotTransport.
+(def- check-transport-tag-bytes ((label str) (tr ns/TransportState) (sr ns/NoiseSlotTransport)
+                                 (ct str) (sct str) (i i64) (tl Tally)) -> Tally
+  (if (fx>= i 16) tl
+    (let* ((off (fx+ (fx- (len ct) 16) i))
+           (soff (fx+ (fx- (len sct) 16) i))
+           (tl1 (->> tl
+                  (ckb (cat label " ts tag " (str i) " b0") (res/err-p (ns/noise-decrypt-transport tr (flip ct off 1))))
+                  (ckb (cat label " ts tag " (str i) " b7") (res/err-p (ns/noise-decrypt-transport tr (flip ct off 128))))
+                  (ckb (cat label " slot tag " (str i) " b0") (res/err-p (ns/noise-slot-decrypt sr (flip sct soff 1))))
+                  (ckb (cat label " slot tag " (str i) " b7") (res/err-p (ns/noise-slot-decrypt sr (flip sct soff 128)))))))
+      (check-transport-tag-bytes label tr sr ct sct (fx+ i 1) tl1))))
+
+;; Verify post-split transport tag tampering, replay, out-of-order, cross-direction, rekey desync, empty PT, and nonce exhaustion.
+(def- t-neg-post-split-one ((cip-s str) (tl Tally)) -> Tally
+  (let* ((name (proto-name "IK" 768 cip-s "SHA256"))
+         (si (xkp 41)) (sr (xkp 42)) (sr-pq (pqkp 768 43))
+         (r (run-ik-nk name t si sr sr-pq "post-split" (pat-seq 32 44 3) (pat-seq 32 45 5)
+                       (pat-seq 64 46 7) (pat-seq 32 47 11) (pat-seq 32 48 13) "m0" "m1"))
+         (ti (car (car r))) (tr (cdr (car r)))
+         (e1 (ok-tstep (ns/noise-encrypt-transport ti "first-msg") "ps e1"))
+         (e2 (ok-tstep (ns/noise-encrypt-transport (ns/transportstepresult-state e1) "second-msg") "ps e2"))
+         (ct1 (ns/transportstepresult-data e1)) (ct2 (ns/transportstepresult-data e2))
+         (d1 (ok-tstep (ns/noise-decrypt-transport tr ct1) "ps d1"))
+         (d2 (ok-tstep (ns/noise-decrypt-transport (ns/transportstepresult-state d1) ct2) "ps d2"))
+         (e-empty (ok-tstep (ns/noise-encrypt-transport (ns/transportstepresult-state e2) "") "ps empty"))
+         (ct-empty (ns/transportstepresult-data e-empty))
+         (d-empty (ok-tstep (ns/noise-decrypt-transport (ns/transportstepresult-state d2) ct-empty) "ps d-empty"))
+         (ti-rk (ok-ts (ns/noise-rekey-send (ns/transportstepresult-state e-empty)) "ps rk ti"))
+         (e-rk (ok-tstep (ns/noise-encrypt-transport ti-rk "post-rekey") "ps e-rk"))
+         (tr-rk (ok-ts (ns/noise-rekey-recv (ns/transportstepresult-state d-empty)) "ps rk tr"))
+         (d-rk (ok-tstep (ns/noise-decrypt-transport tr-rk (ns/transportstepresult-data e-rk)) "ps d-rk"))
+         (u32m 4294967295)
+         (scs-near (match (ns/cipher-set-nonce (ns/transportstate-send-cs ti) u32m (fx- u32m 1))
+                     ((res/Ok v) v) ((res/Err e) (error e))))
+         (rcs-near (match (ns/cipher-set-nonce (ns/transportstate-recv-cs tr) u32m (fx- u32m 1))
+                     ((res/Ok v) v) ((res/Err e) (error e))))
+         (ti-near (ns/make-transportstate scs-near (ns/transportstate-recv-cs ti) (ns/transportstate-handshake-hash ti)
+                                          (ns/transportstate-remote-static ti) t))
+         (tr-near (ns/make-transportstate (ns/transportstate-send-cs tr) rcs-near (ns/transportstate-handshake-hash tr)
+                                          (ns/transportstate-remote-static tr) nil))
+         (e-last (ok-tstep (ns/noise-encrypt-transport ti-near "last-valid-nonce") "ps last"))
+         (d-last (ok-tstep (ns/noise-decrypt-transport tr-near (ns/transportstepresult-data e-last)) "ps dlast"))
+         (si-near (ok-slot (ns/noise-transport-into-slots ti-near) "ps si-near"))
+         (sr-near (ok-slot (ns/noise-transport-into-slots tr-near) "ps sr-near"))
+         (se-last (ok-sstep (ns/noise-slot-encrypt si-near "slot-last-valid") "ps se-last"))
+         (sd-last (ok-sstep (ns/noise-slot-decrypt sr-near (ns/noiseslotstepresult-data se-last)) "ps sd-last"))
+         (si0 (ok-slot (ns/noise-transport-into-slots ti) "ps si0"))
+         (sr0 (ok-slot (ns/noise-transport-into-slots tr) "ps sr0"))
+         (se1 (ok-sstep (ns/noise-slot-encrypt si0 "slot-hostile-payload") "ps se1"))
+         (sct1 (ns/noiseslotstepresult-data se1))
+         (tl1 (check-transport-tag-bytes cip-s tr sr0 ct1 sct1 0 tl))
+         (sd1 (ok-sstep (ns/noise-slot-decrypt sr0 sct1) "ps sd1"))
+         (si-rk (ok-slot (ns/noise-slot-rekey-send! (ns/noiseslotstepresult-state se1)) "ps srk i"))
+         (se-rk (ok-sstep (ns/noise-slot-encrypt si-rk "slot-rk") "ps se-rk"))
+         (tl2 (->> tl1
+                (ckb (cat cip-s " replay e1 rejected") (res/err-p (ns/noise-decrypt-transport (ns/transportstepresult-state d1) ct1)))
+                (ckb (cat cip-s " out-of-order e2 before e1 rejected") (res/err-p (ns/noise-decrypt-transport tr ct2)))
+                (ckb (cat cip-s " cross-direction e1 on init recv rejected") (res/err-p (ns/noise-decrypt-transport ti ct1)))
+                (ckb (cat cip-s " ct flip rejected") (res/err-p (ns/noise-decrypt-transport tr (flip ct1 0 1))))
+                (ckb (cat cip-s " truncated 15B ct rejected") (res/err-p (ns/noise-decrypt-transport tr (sub ct1 0 15))))
+                (ckb (cat cip-s " oversized 65520B pt rejected") (res/err-p (ns/noise-encrypt-transport ti (pat 65520 0))))
+                (ckb (cat cip-s " oversized 65536B ct rejected")
+                     (err-eq (ns/noise-decrypt-transport tr (pat 65536 0))
+                             "noise: transport ciphertext exceeds 65535 bytes"))
+                (ckb (cat cip-s " empty transport PT roundtrip") (and (fx= (len ct-empty) 16) (equal (ns/transportstepresult-data d-empty) "")))
+                (ckb (cat cip-s " empty transport tag flip rejected") (res/err-p (ns/noise-decrypt-transport (ns/transportstepresult-state d2) (flip ct-empty 0 1))))
+                (ckb (cat cip-s " rekey desync rejected") (res/err-p (ns/noise-decrypt-transport (ns/transportstepresult-state d-empty) (ns/transportstepresult-data e-rk))))
+                (ckb (cat cip-s " rekey sync decrypts") (equal (ns/transportstepresult-data d-rk) "post-rekey"))
+                (ckb (cat cip-s " pre-rekey replay rejected") (res/err-p (ns/noise-decrypt-transport tr-rk ct1)))
+                (ckb (cat cip-s " nonce 2^64-2 works, 2^64-1 send exhausted")
+                     (and (equal (ns/transportstepresult-data d-last) "last-valid-nonce")
+                          (err-eq (ns/noise-encrypt-transport (ns/transportstepresult-state e-last) "boom")
+                                  "noise: cipher nonce exhausted")))
+                (ckb (cat cip-s " nonce 2^64-1 recv exhausted")
+                     (err-eq (ns/noise-decrypt-transport (ns/transportstepresult-state d-last) (ns/transportstepresult-data e-last))
+                             "noise: cipher nonce exhausted"))
+                (ckb (cat cip-s " slot nonce 2^64-2 works, 2^64-1 send exhausted")
+                     (and (equal (ns/noiseslotstepresult-data sd-last) "slot-last-valid")
+                          (err-eq (ns/noise-slot-encrypt (ns/noiseslotstepresult-state se-last) "boom")
+                                  "noise: cipher nonce exhausted")))
+                (ckb (cat cip-s " slot nonce 2^64-1 recv exhausted")
+                     (err-eq (ns/noise-slot-decrypt (ns/noiseslotstepresult-state sd-last) (ns/noiseslotstepresult-data se-last))
+                             "noise: cipher nonce exhausted"))
+                (ckb (cat cip-s " slot replay rejected") (res/err-p (ns/noise-slot-decrypt (ns/noiseslotstepresult-state sd1) sct1)))
+                (ckb (cat cip-s " slot rekey desync rejected")
+                     (res/err-p (ns/noise-slot-decrypt (ns/noiseslotstepresult-state sd1) (ns/noiseslotstepresult-data se-rk))))))
+         (_c1 (ns/noise-slot-close! (ns/noiseslotstepresult-state se-rk)))
+         (_c2 (ns/noise-slot-close! (ns/noiseslotstepresult-state sd1)))
+         (_c3 (ns/noise-slot-close! (ns/noiseslotstepresult-state se-last)))
+         (_c4 (ns/noise-slot-close! (ns/noiseslotstepresult-state sd-last))))
+    tl2))
+
+;; Run post-split hostile transport checks for both AESGCM and ChaChaPoly.
+(def- t-neg-post-split ((tl Tally)) -> Tally
+  (->> tl (t-neg-post-split-one "AESGCM") (t-neg-post-split-one "ChaChaPoly")))
+
 ;; ---------------------------------------------------------------------------
 ;; 4. Independent OpenSSL 3.5.9 pinned transcript KATs (XX/IK/NK x 512/768/1024)
 ;; ---------------------------------------------------------------------------
@@ -629,7 +849,8 @@
 
 ;; Run all PQ Noise checks and return the summary marker.
 (def main () -> str
-  (let ((tl (->> (make-tally 0 0) t-proto t-all-36 t-kats t-neg-init t-neg-turns-and-bounds t-neg-wire-and-downgrade)))
+  (let ((tl (->> (make-tally 0 0) t-proto t-all-36 t-kats t-neg-init t-neg-turns-and-bounds
+                 t-neg-wire-and-downgrade t-neg-framing-and-empty t-neg-post-split)))
     (if (fx= (tally-fail tl) 0)
       (cat "ALL_TESTS_PASSED " (str (tally-pass tl)) " checks")
       (error (cat "FAILED " (str (tally-fail tl)))))))
