@@ -26,6 +26,40 @@ Maintainers control tags and workflow write access. Accept only canonical numeri
 - Allow only the two pre-toolchain installers and one npm launcher through the script freeze. Retain text, symlink, size and three-reviewer gates. Use HTTPS from `https://github.com/alienlang/alien/releases/`. Require a unique exact filename and SHA-256 match before extraction; a latest redirect race must fail closed. This detects corruption, not a compromised repository or publisher. Trust only maintainer-built archives.
 - Stage privately on the destination filesystem, smoke before switching, serialize upgrades, preserve unrelated data and recover on failure. Make profile updates optional, quoted and idempotent. Mirror only the newest stable reviewed `install.sh` to `https://alienlang.github.io/alien/install.sh` by a path-scoped fast-forward commit preserving the existing Pages tree. Mirror and advertise `install.ps1` only after Windows promotion.
 
+## Windows Promotion Checklist
+
+Windows is not a release target yet. The `windows-x64-stock` job of [multi-target CI](../../../.github/workflows/multi-target.yml) links and runs stock COFF programs and tests an enabled copy of [`install.ps1`](../../../install.ps1) against a local mirror. [`test_release_install.aln`](../../../tools/scripts/release/test_release_install.aln) runs in the same workflow and fails if the installer, `release.yml` and the npm stager do not publish `alien-windows-x86_64.zip` together. Promote in this order.
+
+### Green Actors
+
+Do this in the change that opens the public `--acr --target x86-64-pc-windows-msvc` route, not after it. The [design](alien-acr-win64-design.md) requires the native suite in CI first.
+
+1. Move the two jobs of [`windows-acr.yml`](../../../.github/workflows/windows-acr.yml) into both copies of `multi-target.yml` and delete the draft. The concurrency group and manual dispatch of that workflow then apply. The provenance check in `bench/verify/rv_provenance.aln` sets limits:
+   - Leave `bootstrap-and-crossbuild` as it is. Its text is pinned.
+   - Do not call a reusable workflow. Only known actions may run.
+   - Give artifacts literal names and drop `overwrite:`. The matrix legs cannot share one name, so print child output to the log after a failure instead of uploading it.
+2. Replace the cold bootstrap in the Linux job with the `linux-x64-build` artifact, as `win64-stock-crossbuild` does. This needs no cache and tests the compiler that every other job tests.
+3. Add both jobs to the `needs` list and the result loop of `ci-summary`. Point the workflow path in `check-test-hygiene.aln` and its fault tests at the new location, and keep the `sources=(...)` list and the live runner's build line that it reads.
+4. Use `windows-2025` instead of `windows-latest`, so that a new Windows version arrives in a reviewed commit. The label selects only the Windows version. GitHub still updates the tools on that image, so log the resolved SDK, MSVC and LLVM versions, as `windows-x64-stock` does.
+5. Do not hard-code the number of passing cases in the workflow. Let the runner print its registered total and compare against that, or every new case breaks the job. Allow only the exact `fiber-abi/strict-cet` skip.
+6. Report that skip as a `::warning` annotation as well as in the summary. A green hosted run without shadow stacks is not CET evidence. Before enablement and every release, record a passing `--require-cet` run on hardware with strict shadow stacks, with OS, CPU, SDK and linker versions.
+
+### Release Archive
+
+Start only when the native Windows `alien.exe`, `alien-compiler.exe`, `alien-run.exe` and `alien-fmt.exe` build from the assembled compiler.
+
+A dispatch from `main` runs the current workflow on an older tag. After promotion, such a retry of an earlier tag would demand a zip that its source cannot build and its published release does not have. Either let `resolve` read the promotion state from the tag's own `install.ps1` and derive the asset list from it, or refuse that case and retry earlier tags from their exact tag ref. Test a tag from each side of the change.
+
+1. **`bootstrap`:** Cross-build the four hosts as COFF objects into `seeds/win/`.
+2. **New `native-windows` job on `windows-2025`:** Do not add a matrix row, because the Unix steps rely on `tar`, symlinks and execute bits. Set `core.autocrlf` to `false` before checkout so that `lib/` matches the other archives byte for byte. Link with the SDK, write `VERSION` with one LF and use the layout of the package contract with `.exe` tools.
+3. **Zip format:** Create it with `[IO.Compression.ZipFile]` in PowerShell 7. `Compress-Archive` in Windows PowerShell 5.1 can write backslashes, which `install.ps1` refuses.
+4. **Relocation:** Unpack into a path with a space and a non-ASCII letter, outside the checkout. Repeat the version, import, decoy library, `--bin`, `alien-run` and `alien-fmt` checks of the Unix job. Upload `archive-windows-x86_64`.
+5. **`verify`:** Add the new job to `needs` and the zip to the exact inventory. The `alien-*.tar.gz` glob that writes `SHA256SUMS.txt` would omit it. Then run the enabled `install.ps1` on Windows under both PowerShell versions against the verified files, and make `publish` depend on that job.
+6. **`publish`:** Add the zip to the asset name list, both `sha256sum | cmp` lists and the release notes. Keep the order identical to `SHA256SUMS.txt`. Write literal names or flat brace lists, because the release state check refuses operands it cannot evaluate, such as variables.
+7. **`stage_release_packages.aln`:** It requires exactly three archives and three checksums, so an unexpected zip stops both npm and Homebrew. Accept and verify the zip without adding a formula branch. Keep the npm `win32-x64` package a separate decision.
+8. **`install.ps1`:** Replace the last line with `Install-Alien (-not $NoModifyPath)` and update the header. In `windows-x64-stock`, remove the refusal check and expect the call instead of the `throw`.
+9. **After the first release:** Install it from the public URL under both PowerShell versions, which also tests TLS and redirects. Only then mirror `install.ps1` to Pages and document it in the [install guide](../../install.md).
+
 ## Validation Plan
 
 1. In wave 1, test moved tools from outside the checkout. Check exact version and run a fresh program importing a library module with both `alien --file ... --bin ...` and `alien-run`. Exercise direct, bare PATH, absolute and relative symlink invocations, an unrelated working directory with decoys, and explicit roots. Test spoofed `argv[0]` on Linux and trusted PATH lookup on macOS.

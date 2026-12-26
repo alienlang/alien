@@ -22,7 +22,7 @@
 #                             (Stage-0 -> Stage-1 == Stage-2 == Stage-3) + clean `alien`/`alien-run` build,
 #                             publishes the exact-hash docs-fast cache, and uploads `cold-toolchain.sha256`.
 #   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, air-m5a, examples,
-#                             test-hygiene, ci-coverage, `check_pre_push --self-test`, plus post-push
+#                             test-hygiene, ci-coverage, `check_pre_push --self-test`, offline installer tests, plus post-push
 #                             `check_pre_push` audit on pushes to `main`), every executable
 #                             `tests/multi_target/**/*_test.aln` in parallel via
 #                             `tools/scripts/run-mt-ci.aln --jobs $(nproc) --no-skip`, and NEON/SDOT.
@@ -44,6 +44,11 @@
 #                             Darwin PAL/kqueue & iOS-simulator link, full native Darwin gate, Vulkan adapter,
 #                             cache hit, SwiftPM XCFramework, NEON/SDOT + Metal MSL, `make test-mt`, and
 #                             `make test-multicore` (explicit [SKIP] lines: macOS has no /proc/self/task).
+#   win64-stock-crossbuild    downloads `linux-x64-build`: compiles the stock Win64 COFF objects and uploads
+#                             `win64-stock-objs` for `windows-x64-stock`.
+#   windows-x64-stock         `windows-2025`: links the stock Win64 COFF programs with `link.exe` (no CRT) and `lld-link`
+#                             (static CRT) and the `--lib` object into a C host, runs them, and tests `install.ps1`
+#                             under Windows PowerShell 5.1 and PowerShell 7. Green actors: `windows-acr.yml`.
 #   ci-summary                single rollup gate confirming all required jobs passed AND independently extracting
 #                             `build/{alien-compiler,alien,alien-run}` from `linux-x64-build.tar.zst` to assert
 #                             bit-for-bit SHA-256 identity against `cold-bootstrap-x64`.
@@ -582,6 +587,7 @@ jobs:
           make check-ci-coverage
           make check-lean-extraction
           PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
+          build/alien-run --lib-dir lib tools/scripts/release/test_release_install.aln
 
       - name: Pure-Alien pre-push policy audit (push to main)
         if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
@@ -1692,6 +1698,376 @@ jobs:
           set -euo pipefail
           make test-multicore
 
+  win64-stock-crossbuild:
+    name: Windows x64 stock COFF objects (cross-built on Linux)
+    runs-on: ubuntu-24.04
+    needs: [bootstrap-and-crossbuild]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+
+      - name: Download Linux x86-64 toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+
+      - name: Unpack & validate build directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar --zstd -m -xf linux-x64-build.tar.zst
+          rm -f linux-x64-build.tar.zst
+          for req in build/alien-compiler build/alien; do
+            test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
+          done
+
+      - name: Compile stock programs, a --lib object and stand-in installer tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          W=ci-artifacts/win64
+          mkdir -p "$W"
+          cat > "$W/lib.aln" <<'EOF'
+          (def fib ((n i64) (a i64) (b i64)) -> i64
+            (if (<= n 0) a (fib (- n 1) b (+ a b))))
+          (def entry ((n i64)) -> i64 (fib n 0 1))
+          (export-c "alien_fib" entry ((n i64)) -> i64)
+          EOF
+          cat > "$W/stock.aln" <<'EOF'
+          (def churn ((n i64) (acc i64)) -> i64
+            (if (<= n 0) acc (churn (- n 1) (+ acc (len (list n n n))))))
+          (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+            (let* ((path (cat "win64 " (bytes-byte 195) (bytes-byte 165) ".txt"))
+                   (sum (churn 2000000 0))
+                   (caught (xa-try (lambda () (error "expected")))))
+              (write-file path "hello")
+              (append-file path " windows")
+              (let ((text (read-file path)) (size (nth 0 (sys-stat path))))
+                (sys-unlink path)
+                (print (cat "WIN64_STOCK:" (str sum) ":" (str (eq (at caught 0) 'err)) ":" text ":" (str size) ":"
+                            (str (null (sys-stat path))) ":" (str (f64+ 1.5 2.25))))
+                7)))
+          EOF
+          # Prints the VERSION of the package it runs from, whatever its arguments are.
+          cat > "$W/tool.aln" <<'EOF'
+          (import str :as s)
+          (def xa-cli-main () -> i64 (!io !fs-ro)
+            (print (cat "alien " (s/trim (read-file (cat (car (sys-argv)) "\\..\\..\\VERSION")))))
+            0)
+          EOF
+          # The same tool, but it fails once it runs through the installer's current junction.
+          cat > "$W/late.aln" <<'EOF'
+          (import str :as s)
+          (def xa-cli-main () -> i64 (!io !fs-ro)
+            (let ((exe (car (sys-argv))))
+              (print (cat "alien " (s/trim (read-file (cat exe "\\..\\..\\VERSION")))))
+              (if (s/contains exe "\\current\\") 1 0)))
+          EOF
+          cat > "$W/host.c" <<'EOF'
+          #include <stdio.h>
+          #include "lib.h"
+          int main(void) {
+            if (alien_lib_init() != 0 || alien_fib(10) != 55 || alien_fib(20) != 6765) return 1;
+            if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 2;
+            return puts("WIN64_C_OK") < 0;
+          }
+          EOF
+          for opt in 1 2 s; do
+            build/alien --target win64 --lib-dir lib "-O$opt" --file "$W/stock.aln" --out-obj "$W/stock_O$opt.obj"
+            build/alien --target win64 --lib-dir lib "-O$opt" --out-obj "$W/argv_O$opt.obj" \
+              --file tests/multi_target/fixtures/leaf_cabi/pc_win64_pal.aln
+          done
+          for tool in tool late; do
+            build/alien --target win64 --lib-dir lib --file "$W/$tool.aln" --out-obj "$W/$tool.obj"
+          done
+          build/alien --target win64 --lib --file "$W/lib.aln" --out-obj "$W/lib.obj" --emit-header "$W/lib.h"
+
+      - name: Upload Windows x64 objects
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win64-stock-objs
+          path: ci-artifacts/win64/
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-x64-stock:
+    name: Windows x64 stock COFF (link.exe & lld-link, live run, C host) & install.ps1
+    runs-on: windows-2025
+    needs: [win64-stock-crossbuild]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download Windows x64 objects
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win64-stock-objs
+          path: ci-artifacts/win64/
+
+      - name: Link with the x64 Windows SDK
+        shell: cmd
+        working-directory: ci-artifacts/win64
+        run: |
+          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > vsroot.txt || exit /b 1
+          set "VSROOT="
+          set /p VSROOT=<vsroot.txt
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          rem The image label selects only the Windows version, so log the tools it resolved to.
+          echo Windows SDK %WindowsSDKVersion%, MSVC %VCToolsVersion%
+          where cl.exe link.exe lld-link.exe || exit /b 1
+          cl.exe 2>&1 | findstr /c:"Version"
+          link.exe | findstr /c:"Version"
+          lld-link.exe --version || exit /b 1
+          rem Stock programs need no synchronization.lib and must not claim shadow-stack compatibility.
+          set "SYSLIBS=kernel32.lib ws2_32.lib bcrypt.lib"
+          mkdir msvc || exit /b 1
+          mkdir lld || exit /b 1
+          for %%f in (stock_O1 stock_O2 stock_Os argv_O1 argv_O2 argv_Os tool late) do (
+            link.exe /nologo /subsystem:console /entry:main /nodefaultlib /out:msvc\%%f.exe %%f.obj %SYSLIBS% || exit /b 1
+            lld-link.exe /nologo /subsystem:console /out:lld\%%f.exe %%f.obj %SYSLIBS% libcmt.lib || exit /b 1
+          )
+          cl.exe /nologo /std:c11 /O2 /W4 /WX /MT host.c lib.obj %SYSLIBS% /Fe:host.exe || exit /b 1
+
+      - name: Run the linked programs
+        shell: pwsh
+        working-directory: ci-artifacts/win64
+        run: |
+          # Exit codes are checked here, so a nonzero one must not stop the script.
+          $PSNativeCommandUseErrorActionPreference = $false
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          $name = "$([char]0xE5) $([char]::ConvertFromUtf32(0x1F600))"
+          $script:bad = 0
+          function Test-Program([string]$Exe, [string[]]$Arguments, [int]$Status, [string[]]$Want, [int]$Skip = 0) {
+            $got = @(& "$PWD\$Exe" @Arguments | Select-Object -Skip $Skip)
+            $code = $LASTEXITCODE
+            if ($code -eq $Status -and ($got -join "`n") -ceq ($Want -join "`n")) { Write-Host "[PASS] $Exe"; return }
+            Write-Host "[FAIL] $Exe exited with $code (expected $Status) and printed:"
+            $got | Write-Host
+            $script:bad++
+          }
+          foreach ($linker in 'msvc', 'lld') {
+            foreach ($opt in 'O1', 'O2', 'Os') {
+              Test-Program "$linker\stock_$opt.exe" @() 7 @('WIN64_STOCK:6000000:t:hello windows:13:t:3.75')
+              # The first line is the program path.
+              Test-Program "$linker\argv_$opt.exe" @('a b', 'x"y', 'end\', '', $name, '--', 'z') 0 @(
+                'argv[1]=<a b>', 'argv[2]=<x"y>', 'argv[3]=<end\>', 'argv[4]=<>', "argv[5]=<$name>",
+                'argv[6]=<-->', 'argv[7]=<z>', 'cli[0]=<z>') 1
+            }
+          }
+          Test-Program 'host.exe' @() 0 @('WIN64_C_OK')
+          if ($script:bad) { throw "$script:bad program(s) failed" }
+
+      - name: Test install.ps1 under Windows PowerShell 5.1 and PowerShell 7
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $asset = 'alien-windows-x86_64.zip'
+          $tools = "$PWD\ci-artifacts\win64\msvc"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $root = "$env:RUNNER_TEMP\alien $([char]0xE5)"
+          $env:MIRROR = "$env:RUNNER_TEMP\mirror"
+          $env:ALIEN_INSTALL = $root
+
+          # The raw user PATH and its registry type, which -NoModifyPath must leave alone.
+          $environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+          $had = $environment.GetValueNames() -contains 'Path'
+          if ($had) { $path = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); $pathKind = $environment.GetValueKind('Path') }
+          function Get-UserPath {
+            if ($environment.GetValueNames() -notcontains 'Path') { return 'none' }
+            "$($environment.GetValueKind('Path')) $($environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))"
+          }
+          $userPath = Get-UserPath
+
+          # Windows packages are not published: the shipped script must refuse before it changes anything.
+          foreach ($shell in 'powershell', 'pwsh') {
+            $log = & $shell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -NoModifyPath 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $log -notmatch 'not available' -or (Test-Path -LiteralPath $root)) { throw "$shell guard: $log" }
+          }
+
+          # Test a copy that enables the installer as promotion will, but copies downloads from a local mirror.
+          $errors = $null
+          $source = [IO.File]::ReadAllText("$PWD\install.ps1")
+          $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$errors)
+          $save = $ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -ceq 'Save-Url' }, $true)
+          $guard = $ast.EndBlock.Statements | Select-Object -Last 1
+          if ($errors -or -not $save -or $guard -isnot [Management.Automation.Language.ThrowStatementAst]) { throw "install.ps1 has changed shape: $errors" }
+          $from = $save.Extent.EndOffset
+          $copy = $source.Substring(0, $save.Extent.StartOffset) +
+            'function Save-Url([string]$Url, [string]$Path) { Copy-Item -LiteralPath ($Url.Replace("https://github.com/alienlang/alien/releases", $env:MIRROR)) -Destination $Path }
+              # Fail once at the place that FAULT names.
+              function Test-Fault([string]$Place) { if ($env:FAULT -eq $Place) { $env:FAULT = ""; throw "alien-install: injected fault at $Place" } }
+              # Creates the junction, then may fail before the caller learns of it.
+              function New-TestLink([string]$Path, [string]$Target) { New-Item -ItemType Junction -Path $Path -Target $Target; Test-Fault link }
+              # Runs right after the lock opens. Offers the ID in COLLIDE once, then random ones.
+              function New-TestGuid { Test-Fault lock; $id = $env:COLLIDE; $env:COLLIDE = ""; if ($id) { [Guid]$id.PadRight(32, "0") } else { [Guid]::NewGuid() } }' +
+            $source.Substring($from, $guard.Extent.StartOffset - $from) +
+            'try { Install-Alien (-not $NoModifyPath) } catch { "REFUSED: $($_.Exception.Message)"; exit 1 }'
+          $copy = $copy.Replace("[Guid]::NewGuid().ToString('N')", "(New-TestGuid).ToString('N')")
+          $copy = $copy.Replace('New-Item -ItemType Junction -Path $new -Target $Target', 'New-TestLink $new $Target')
+          if (-not $copy.Contains("(New-TestGuid).ToString('N')") -or -not $copy.Contains('New-TestLink $new $Target')) { throw 'install.ps1 no longer has the expected fault points' }
+          $enabled = "$env:RUNNER_TEMP\install-enabled.ps1"
+          [IO.File]::WriteAllText($enabled, $copy)
+          $env:ENABLED = $enabled
+
+          function Publish-Package([string]$Route, [string]$Tag, [string]$Fault = '') {
+            $tree = "$env:RUNNER_TEMP\tree"
+            if (Test-Path $tree) { Remove-Item $tree -Recurse -Force }
+            $null = New-Item -ItemType Directory -Force "$tree\alien\bin", "$tree\alien\lib", "$env:MIRROR\$Route"
+            foreach ($tool in 'alien', 'alien-run', 'alien-compiler', 'alien-fmt') { Copy-Item "$tools\tool.exe" "$tree\alien\bin\$tool.exe" }
+            foreach ($file in 'README.md', 'LICENSE-APACHE', 'LICENSE-MIT', 'lib\a.aln') { Set-Content "$tree\alien\$file" x }
+            [IO.File]::WriteAllText("$tree\alien\VERSION", "$(if ($Fault -eq 'version') { 'v9.9.9' } else { $Tag })`n")
+            if ($Fault -eq 'smoke') { Copy-Item "$tools\stock_O2.exe" "$tree\alien\bin\alien.exe" -Force }
+            if ($Fault -eq 'late') { Copy-Item "$tools\late.exe" "$tree\alien\bin\alien.exe" -Force }
+            $zip = "$env:MIRROR\$Route\$asset"
+            [IO.Compression.ZipFile]::CreateFromDirectory($tree, $zip)
+            if ($Fault -eq 'escape') {
+              $archive = [IO.Compression.ZipFile]::Open($zip, 'Update')
+              $null = $archive.CreateEntry('alien/../escape')
+              $archive.Dispose()
+            }
+            $sum = "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant())  $asset"
+            if ($Fault -eq 'twice') { $sum = $sum, $sum }
+            Set-Content "$env:MIRROR\$Route\SHA256SUMS.txt" $sum
+            if ($Fault -eq 'tamper') { Add-Content $zip x }
+          }
+          Publish-Package 'latest/download' 'v1.0.0'
+          Publish-Package 'download/v1.1.0-rc.1' 'v1.1.0-rc.1'
+          $faults = [ordered]@{ tamper = 'checksum mismatch'; twice = 'exactly once'; escape = 'unsafe archive entry'; version = 'but got v9.9.9'; smoke = 'failed its smoke test in *\toolchains\.stage.*\alien\bin'; late = 'failed its smoke test in *\current\bin' }
+          $i = 0
+          foreach ($fault in $faults.Keys) { $i++; Publish-Package "download/v2.0.$i" "v2.0.$i" $fault }
+
+          # Record a failure with the installer's own output and go on, so that one run shows every problem.
+          $script:bad = 0
+          function Add-Failure([string]$What) { $script:bad++; Write-Host "[FAIL] $What" }
+
+          # Run the copy, then require its outcome, the active version, an unchanged user PATH and no leftovers besides whole
+          # toolchains. Refusal is a wildcard pattern.
+          function Test-Install([string]$Shell, [string]$Version, [string]$Refusal, [string]$Active, [int]$Kept) {
+            $env:ALIEN_VERSION = $Version
+            $log = & $Shell -NoProfile -ExecutionPolicy Bypass -File $enabled -NoModifyPath 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            $exe = "$root\current\bin\alien.exe"
+            $now = if (Test-Path -LiteralPath $exe) { & $exe --version } else { 'nothing' }
+            $names = @(Get-ChildItem -LiteralPath $root, "$root\toolchains" -Force -ErrorAction SilentlyContinue | ForEach-Object Name | Where-Object { $_ -notin 'current', 'toolchains', '.install.lock' })
+            $ok = if ($Refusal) { $code -eq 1 -and ($log -replace '[\r\n]') -clike "*REFUSED: alien-install: *$Refusal*" } else { $code -eq 0 }
+            if (-not $ok -or $now -cne "alien $Active" -or $names.Count -ne $Kept -or $names -notmatch '^v[0-9]' -or $names -match '^v2' -or (Get-UserPath) -cne $userPath) {
+              Add-Failure "$Shell $Version exited with $code (expected refusal '$Refusal', active '$Active', $Kept toolchains), active '$now', toolchains '$names', user PATH $(Get-UserPath): $log"
+            } else { Write-Host "[PASS] $Shell $Version $Refusal" }
+          }
+          try {
+            foreach ($shell in 'powershell', 'pwsh') {
+              & $shell -NoProfile -Command '"$($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion), CLR $([Environment]::Version)"'
+              try {
+                if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+                Test-Install $shell 'latest' '' 'v1.0.0' 1
+                $held = [IO.File]::Open("$root\.install.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+                Test-Install $shell 'v1.1.0-rc.1' 'another install' 'v1.0.0' 1
+                # Closing the handle keeps the file, as a power cut would. It must not block the next install.
+                $held.Dispose()
+                Test-Install $shell 'v1.1.0-rc.1' '' 'v1.1.0-rc.1' 2
+                $i = 0
+                foreach ($fault in $faults.Keys) { $i++; Test-Install $shell "v2.0.$i" $faults[$fault] 'v1.1.0-rc.1' 2 }
+                $env:FAULT = 'link'
+                Test-Install $shell 'latest' 'injected fault at link' 'v1.1.0-rc.1' 2
+                $env:FAULT = ''
+
+                # Check the checks: a failure while staged must not pass for one after the switch, and must be counted.
+                $count = $script:bad
+                $said = Test-Install $shell 'v2.0.5' $faults['late'] 'v1.1.0-rc.1' 2 6>&1 | Out-String
+                if ($script:bad -ne $count + 1 -or $said -notmatch '\[FAIL\]') { throw "a wrong outcome was not recorded: $said" }
+                $script:bad = $count
+                Write-Host "[PASS] $shell a wrong outcome is recorded"
+
+                # A killed run can leave current.old beside no current, or beside one that no longer works. A refused
+                # install must first bring the old version back. Beside a working current, it only removes current.old.
+                foreach ($state in 'missing', 'dangling', 'broken', 'working') {
+                  if ($state -eq 'working') {
+                    $first = Get-ChildItem -LiteralPath "$root\toolchains" -Filter 'v1.0.0.*'
+                    $null = New-Item -ItemType Junction "$root\current.old" -Target $first.FullName
+                  } else { [IO.Directory]::Move("$root\current", "$root\current.old") }
+                  if ($state -in 'dangling', 'broken') {
+                    $gone = New-Item -ItemType Directory "$root\toolchains\v3.0.0.0123abcd"
+                    $null = New-Item -ItemType Junction "$root\current" -Target $gone.FullName
+                    if ($state -eq 'dangling') { [IO.Directory]::Delete($gone.FullName) }
+                  }
+                  Test-Install $shell 'v2.0.1' $faults['tamper'] 'v1.1.0-rc.1' $(if ($state -eq 'broken') { 3 } else { 2 })
+                  if ($state -eq 'broken') { [IO.Directory]::Delete($gone.FullName) }
+                }
+
+                # An ID that a kept toolchain of the same version already has must be drawn again, not reused or removed.
+                $first = Get-ChildItem -LiteralPath "$root\toolchains" -Filter 'v1.0.0.*'
+                $env:COLLIDE = $first.Name.Substring('v1.0.0.'.Length)
+                Test-Install $shell 'latest' '' 'v1.0.0' 3
+                $env:COLLIDE = ''
+                if (-not (Test-Path -LiteralPath "$($first.FullName)\bin\alien.exe")) { Add-Failure "$shell removed $($first.Name)" }
+
+                # An install that fails just after it took the lock must release it for the next one in the same session.
+                $env:FAULT = 'lock'
+                $env:ALIEN_VERSION = 'latest'
+                $log = & $shell -NoProfile -ExecutionPolicy Bypass -Command '& $env:ENABLED -NoModifyPath; & $env:ENABLED -NoModifyPath; exit $LASTEXITCODE' 2>&1 | Out-String
+                if ($LASTEXITCODE -or $log -notmatch 'injected fault at lock' -or $log -notmatch 'installed alien v1\.0\.0') { Add-Failure "$shell retry after a fault at the lock: $log" }
+                else { Write-Host "[PASS] $shell retry after a fault at the lock" }
+                $env:FAULT = ''
+
+                # A real directory named current belongs to the user.
+                Remove-Item -LiteralPath $root -Recurse -Force
+                $null = New-Item -ItemType Directory "$root\current\bin"
+                [IO.File]::WriteAllText("$root\current\VERSION", 'v0.0.1')
+                Copy-Item "$tools\tool.exe" "$root\current\bin\alien.exe"
+                Test-Install $shell 'latest' 'refusing to replace' 'v0.0.1' 0
+              } catch { Add-Failure "$shell stopped at line $($_.InvocationInfo.ScriptLineNumber): $_" }
+            }
+
+            # User PATH: repeated installs add at most one entry, keep the others unexpanded and keep the value type.
+            # Only ExpandString expands %ALIEN_INSTALL%, so the same text in a String value is not our entry.
+            $mine = '%ALIEN_INSTALL%\current\bin;%USERPROFILE%\keep'
+            $cases = @(
+              @('ExpandString', '%USERPROFILE%\keep', "$root\current\bin;%USERPROFILE%\keep"),
+              @('ExpandString', $mine, $mine),
+              @('String', $mine, "$root\current\bin;$mine"))
+            $env:ALIEN_VERSION = 'latest'
+            # Install three times in one session. Undo the first PATH edit, so that the second repeats it there.
+            $session = "$env:RUNNER_TEMP\install-session.ps1"
+            Set-Content -LiteralPath $session @(
+              '& $env:ENABLED; if ($LASTEXITCODE) { exit 1 }'
+              '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true).SetValue("Path", $env:BEFORE, $env:KIND)'
+              '& $env:ENABLED; if ($LASTEXITCODE) { exit 1 }'
+              '& $env:ENABLED; if ($LASTEXITCODE) { exit 1 }')
+            foreach ($shell in 'powershell', 'pwsh') {
+              foreach ($case in $cases) {
+                $kind, $before, $want = $case
+                if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+                $env:BEFORE = $before
+                $env:KIND = $kind
+                $environment.SetValue('Path', $before, $kind)
+                $log = & $shell -NoProfile -ExecutionPolicy Bypass -File $session 2>&1 | Out-String
+                # A PATH problem is only a warning for users, but a failure here.
+                $ok = $LASTEXITCODE -eq 0 -and $log -notmatch 'check that the user PATH'
+                $after = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+                $now = $environment.GetValueKind('Path')
+                if ($ok -and $after -ceq $want -and "$now" -ceq $kind) { Write-Host "[PASS] $shell user PATH $kind $before" }
+                else { Add-Failure "$shell user PATH from $kind '$before' became $now '$after' (expected '$want'): $log" }
+              }
+            }
+          } finally {
+            if ($had) { $environment.SetValue('Path', $path, $pathKind) } else { $environment.DeleteValue('Path', $false) }
+            $environment.Dispose()
+          }
+          if ($script:bad) { throw "$script:bad installer check(s) failed" }
+
   lean-verify:
     name: Linux x86-64 Lean 4.36.0 verification (shard ${{ matrix.shard }}/30)
     runs-on: ubuntu-24.04
@@ -1948,6 +2324,8 @@ jobs:
       - arm-host-crossbuild
       - linux-aarch64
       - macos-arm64
+      - win64-stock-crossbuild
+      - windows-x64-stock
     if: always()
     timeout-minutes: 5
     steps:
@@ -1998,7 +2376,9 @@ jobs:
             "linux-acr-a64:${{ needs.linux-acr-a64.result }}" \
             "arm-host-crossbuild:${{ needs.arm-host-crossbuild.result }}" \
             "linux-aarch64:${{ needs.linux-aarch64.result }}" \
-            "macos-arm64:${{ needs.macos-arm64.result }}"; do
+            "macos-arm64:${{ needs.macos-arm64.result }}" \
+            "win64-stock-crossbuild:${{ needs.win64-stock-crossbuild.result }}" \
+            "windows-x64-stock:${{ needs.windows-x64-stock.result }}"; do
             echo "$pair"
             res="${pair##*:}"
             if [ "$res" != "success" ]; then
