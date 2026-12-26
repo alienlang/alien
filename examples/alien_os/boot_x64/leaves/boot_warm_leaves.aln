@@ -382,7 +382,7 @@
           (return 0))))
 
     ;; Check non-anchored ELF64 phdr rules (PT_INTERP/DYNAMIC/TLS, exec PT_GNU_STACK, filesz>memsz,
-    ;; unsupported p_flags); skips phdrs with OOB file spans so boot_elf_s.aln reports them first.
+    ;; unsupported p_flags); skips phdrs with OOB file spans so boot_elf_s.als reports them first.
     ;; Returns 0 ok, or -7..-10 on rejection.
     (def bw_elf_check_phdrs ((phdrs (slice u8 mut)) (nph i64) (fsz i64)) -> i64
       (if (or (u> nph 64) (u< (len phdrs) (* nph 56))) (return -7))

@@ -607,7 +607,7 @@
       (let ((d (car ds)))
         (push-bss-syms (cdr ds) (cons (vec (at d 0) 1 1 3 (at d 1) (at d 2)) acc)))))
 
-  ;; Emit smp-kcore.o: full Ring-0 SMP kernel runtime and .bss buffers linked with smp_guest_entry.aln.
+  ;; Emit smp-kcore.o: full Ring-0 SMP kernel runtime and .bss buffers linked with smp_guest_entry.als.
   (def emit-smp-kcore-obj ((out-path str)) -> bool !fs
     (let* ((ext (sk-ext-names))
            (bds (sk-bss-defs))

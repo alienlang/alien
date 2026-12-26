@@ -1,6 +1,6 @@
 ;;; x86-64 Linux host side of the VirtIO-Net device: Vnet lock, wire socket and one leaf per device event.
 ;;; build_smp_net.aln compiles it in one module with the leaves of vmm_vnet_leaves.aln, which make every
-;;; admission decision, and with the storage of kvm_smp_net_policy.aln.
+;;; admission decision, and with the storage of kvm_smp_net_policy.als.
 ;;; A Vnet is 1968 bytes: futex word 0, own address 8, device 40..400, private TX snapshot 400..1968. The
 ;;; lock is held from the first device access through TX send or RX completion.
 

@@ -419,7 +419,7 @@
        "movl $56, %r9d\ncall ksn_vnet_mmio\ndecl %r12d\njnz 1b\nxorl %eax, %eax\npopq %r13\npopq %r12\npopq %rbx\nret\n"
        ".section .note.GNU-stack,\"\",@progbits\n"))
 
-;; Compiles and runs vnet_unit_test.aln against the production host module (kvm_smp_net_device.aln, policy
+;; Compiles and runs vnet_unit_test.aln against the production host module (kvm_smp_net_device.als, policy
 ;; and leaves) to verify VirtIO 1.2 status, ring disjointness, and descriptor checks.
 (def- check-vnet-unit ((work str)) -> sym (!fs-ro !fs !exec !io)
   (let ((cc (sh/which "cc")) (name "VirtIO 1.2 device unit tests")

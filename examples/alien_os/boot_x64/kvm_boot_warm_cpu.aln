@@ -19,7 +19,7 @@
   ;; Read CLOCK_MONOTONIC_RAW timestamp in nanoseconds via kvm_boot_virtio.
   (def- c-now-ns () -> int !ffi (vblk/monotonic-ns))
 
-  ;; True in the test launcher, which links a kb_warm_faults_on that returns 1 (see kvm_boot_faults.aln).
+  ;; True in the test launcher, which links a kb_warm_faults_on that returns 1 (see kvm_boot_faults.als).
   (def warm-faults-on-p () -> bool !ffi (not (fx= (c-warm-faults-on) 0)))
 
   ;; Captured architectural state for one warm checkpoint slot.

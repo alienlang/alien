@@ -612,12 +612,12 @@
 
 ;; Pin T23's nonempty file/RAM spans, permission checks, page rounding, and layout policies.
 (def- elf-load-anchors () -> (list (vec str))
-  (let ((boot "examples/alien_os/boot_x64/boot_elf_s.aln")
+  (let ((boot "examples/alien_os/boot_x64/boot_elf_s.als")
         (boot-sys "examples/alien_os/boot_x64/kvm_boot_sys.aln")
         (boot-vmm "examples/alien_os/boot_x64/kvm_boot_vmm.aln")
         (boot-ld "examples/alien_os/boot_x64/kvm_boot_elf.aln")
         (boot-warm "examples/alien_os/boot_x64/kvm_boot_warm.aln")
-        (smp "examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln")
+        (smp "examples/alien_os/smp_net_x64/kvm_smp_net_policy.als")
         (smp-vmm "examples/alien_os/smp_net_x64/kvm_smp_net_vmm.aln")
         (smp-k0 "examples/alien_os/smp_net_x64/smp_ring0_emit.aln")
         (k1 "bench/alien_os/kvm/kvm_vmm_load.aln")
@@ -875,8 +875,8 @@
         (k4-c "bench/alien_os/density/kvm_guest.c")
         (k4-g "bench/alien_os/density/kvm_guest_main.aln")
         (k4-h "bench/alien_os/density/kvm_abi.h")
-        (boot "examples/alien_os/boot_x64/user_domain.aln")
-        (isa "examples/alien_os/boot_x64/user_domain_isa.aln"))
+        (boot "examples/alien_os/boot_x64/user_domain.als")
+        (isa "examples/alien_os/boot_x64/user_domain_isa.als"))
     (list (vec k3 "lea -U_CODE(%rcx), %r9 cmp $8192, %r9 jae kmd_badret\\c")
           (vec k3 "mov T_ERSP(%r10), %r9 sub %r8, %r9 cmp $4096, %r9 ja kmd_badret\\c")
           (vec k3 "test $~\\flags, %r11 jnz kmd_badret\\c test $2, %r11b jz kmd_badret\\c")
@@ -1056,7 +1056,7 @@
 
 ;; Pin T28's aperture, single fetches, fault tests, packet gates, and sticky status transition.
 (def- vnet-safety-anchors () -> (list (vec str))
-  (let ((dev "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln")
+  (let ((dev "examples/alien_os/smp_net_x64/kvm_smp_net_device.als")
         (vn "examples/alien_os/smp_net_x64/vmm_vnet_leaves.aln")
         (kvm "examples/alien_os/smp_net_x64/kvm_smp_net_kvm.aln")
         (threads "examples/alien_os/smp_net_x64/kvm_smp_net_threads.aln"))
@@ -1146,12 +1146,12 @@
 
 ;; Pin T29's boot/SMP port rules, unsigned run-buffer guards, and registered half-open slots.
 (def- kvm-policy-anchors () -> (list (vec str))
-  (let ((h "examples/alien_os/boot_x64/kvm_boot_policy.aln")
-        (slots "examples/alien_os/boot_x64/boot_slots.aln")
+  (let ((h "examples/alien_os/boot_x64/kvm_boot_policy.als")
+        (slots "examples/alien_os/boot_x64/boot_slots.als")
         (vmm "examples/alien_os/boot_x64/kvm_boot_vmm.aln")
         (loader "examples/alien_os/boot_x64/kvm_boot_elf.aln")
         (warm "examples/alien_os/boot_x64/kvm_boot_warm.aln")
-        (smp "examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln")
+        (smp "examples/alien_os/smp_net_x64/kvm_smp_net_policy.als")
         (hal "examples/alien_os/smp_net_x64/smp_hal_isa.aln")
         (threads "examples/alien_os/smp_net_x64/kvm_smp_net_threads.aln"))
     (list (vec warm "(and (fx> start 28672) (fx<= end 8380416) (fx< start end) (fx= (fxand (fxor start end) 4095) 0))")
@@ -1269,7 +1269,7 @@
 (def- pre-kvm-elf-anchors () -> (list (vec str))
   (let ((k4 "bench/alien_os/density/kvm_host_leaves.aln") (main "bench/alien_os/density/kvm_host_main.aln")
         (sys "bench/alien_os/density/kvm_host_sys.aln") (abi "bench/alien_os/density/kvm_abi.h")
-        (boot "examples/alien_os/boot_x64/boot_elf_s.aln") (loader "examples/alien_os/boot_x64/kvm_boot_elf.aln"))
+        (boot "examples/alien_os/boot_x64/boot_elf_s.als") (loader "examples/alien_os/boot_x64/kvm_boot_elf.aln"))
     (list (vec main "(let ((id i64 (call-leaf k4h_elf_validate img layout embedded image))) (if (!= id 0) (call-leaf k4h_bad_kernel io id)) (return (call-leaf k4h_session io ram run img)))")
           (vec main "(let ((mode i64 (field-get K4Host mode io 0)) (n i64 0)) (call-leaf k4h_open io ram run img)")
           (vec sys "(let* ((kvm i64 (linux-syscall 257 -100 addr 0x80902 0))")
@@ -1568,23 +1568,23 @@
     (and (fx= (len as) 451)
          (null (anchor-errs as texts nil))
          (fx= (length (anchor-errs as (map) nil)) (length as))
-         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_policy.aln"
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_policy.als"
            "(u> total (- extent off))" "(u> total extent)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/vmm_vnet_leaves.aln"
            "(fence-acq)" "(fence-rel)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/vmm_vnet_leaves.aln"
            "(dsz i64 (load-u64 v 56))" "(dsz i64 (load-u64 v 48))")
-         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln"
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.als"
            "(- 0x43000 0x1000)" "0x43000")
-         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln"
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.als"
            "(u>= off 512)" "(u>= off 4096)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_threads.aln"
            "(ffi-read-u64 vnet-p 40)" "(ffi-read-u64 vnet-p 48)")
-         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln"
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.als"
            "(put-u64! v 8 self)" "(put-u64! v 8 dma)")
-         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln"
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.als"
            "(set! rc 0))))) (call-leaf vnet_unlock v)" "(set! rc 0)))))")
-         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.aln"
+         (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_device.als"
            "(atomic-xchg-u32! v 0 2)" "(atomic-xchg-u32! v 0 1)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/smp_net_x64/kvm_smp_net_threads.aln"
            "(vm-finish-str 1 (cond ((= action -1)" "(vm-finish-str 0 (cond ((= action -1)")
@@ -1598,9 +1598,9 @@
            "(last (get svc \"last_req_id\"))" "(last -1)")
          (rejects-anchor-mutation-p as texts "lib/os/service.aln"
            "(id (at d 1))" "(id 0)")
-         (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/boot_elf_s.aln"
+         (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/boot_elf_s.als"
            "(u< align 4096)" "(= align 0)")
-         (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/user_domain.aln"
+         (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/user_domain.als"
            "(bit-and pte 0x8000000000000002)" "(bit-and pte 2)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/kvm_boot_elf.aln"
            "(or (fx= hybrid 0) (hybrid-image-p img))" "t")
@@ -1612,7 +1612,7 @@
            "(ok (validate-stage path img h fd))" "(ok t)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/kvm_boot_elf.aln"
            "(ffi-read-i32 vm 4) ram hybrid" "(ffi-read-i32 vm 4) ram 0")
-         (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/kvm_boot_policy.aln"
+         (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/kvm_boot_policy.als"
            "(u<= bytes (- map_size off))" "(u<= bytes map_size)")
          (rejects-anchor-mutation-p as texts "bench/alien_os/kvm/kvm_vmm_load.aln"
            "(off i64 (load-u64 src (+ o 8)))" "(off i64 0)")

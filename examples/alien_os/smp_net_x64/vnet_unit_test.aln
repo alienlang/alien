@@ -1,4 +1,4 @@
-;;; Pure-Alien host unit tests for the production VirtIO-MMIO v2 device (kvm_smp_net_device.aln
+;;; Pure-Alien host unit tests for the production VirtIO-MMIO v2 device (kvm_smp_net_device.als
 ;;; with vmm_vnet_leaves.aln): protocol, ring placement, DMA aperture isolation, backpressure recovery,
 ;;; and descriptor validation.
 

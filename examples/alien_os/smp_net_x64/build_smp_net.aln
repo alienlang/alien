@@ -45,7 +45,7 @@
         "vmm-vnet-leaves.elf" "vmm-vnet-leaves.elf.aln" "vmm-vnet-leaves.elf.map" "vmm-vnet-leaves.S"
         "vmm-vnet-leaves.x64.airdump" "vmm-vnet-leaves.a64.airdump" "vmm-vnet-leaves.o"
         "smp_kernel.airdump" "smp_guest_abi_all.aln" "smp_guest_abi.o" "smp_guest_abi"
-        "ksn_host.aln" "ksn_host.o" "ksn_host.airdump" "ksn_layout"
+        "ksn_host.aln" "ksn_host.als" "ksn_host.o" "ksn_host.airdump" "ksn_layout"
         "smp_kernel.o" "smp-kcore.o" "net_c.o" "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf"
         "kvm_smp_net_aln.o" "ksn_host_shim.o"
         "kvm_smp_net" "net_linux" "leaf_bench_aln.o" "leaf_bench_shim.o" "leaf_bench_aln"))
@@ -361,10 +361,10 @@
 
 ;; One host object: VirtIO leaves as emitted for the MIR gate, admission policy with its storage, and the device.
 (def- build-host-module ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
-  (let ((all (cat work "/ksn_host.aln")) (probe (cat work "/ksn_layout")))
+  (let ((all (cat work "/ksn_host.als")) (probe (cat work "/ksn_layout")))
     (write-file all (cat (read-file (cat work "/vmm-vnet-leaves.elf.aln")) "\n"
-                         (read-file (src "kvm_smp_net_policy.aln")) "\n"
-                         (read-file (src "kvm_smp_net_device.aln"))))
+                         (read-file (src "kvm_smp_net_policy.als")) "\n"
+                         (read-file (src "kvm_smp_net_device.als"))))
     (and (build-static work all "ksn_host" nil)
          (run-ok (list cc "-Wl,--defsym=main=ksn_layout_check" (cat work "/ksn_host.o") "-o" probe) 30)
          (run-ok (list probe) 10))))
@@ -398,7 +398,7 @@
     (if (fx> (len hal-err) 0)
       (progn (print-err (cat "FAIL: sk/hal MIR gate: " hal-err)) nil)
       (and (check-guest-abi work cc)
-           (build-static work (src "smp_guest_entry.aln") "smp_kernel" t)
+           (build-static work (src "smp_guest_entry.als") "smp_kernel" t)
            (sr0/emit-smp-kcore-obj (cat work "/smp-kcore.o"))
            (run-ok (append (list cc "-O3") (kflags) (list "-c" (src "net_c.c") "-o" (cat work "/net_c.o"))) 120)
            (run-ok (list cc "-m64" "-c" (src "smp_entry.S") "-o" (cat work "/smp_entry.o")) 120)

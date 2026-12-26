@@ -36,7 +36,7 @@
   ;; Convert int to fixnum i64 safely.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
 
-  ;; Pure-Alien warm reset policy checks matching anchored kvm_boot_policy.aln invariants.
+  ;; Pure-Alien warm reset policy checks matching anchored kvm_boot_policy.als invariants.
   (def- hybrid-span-valid-p ((start i64) (end i64)) -> bool
     (and (fx> start 28672) (fx<= end 8380416) (fx< start end)
          (fx= (fxand (fxor start end) 4095) 0)))

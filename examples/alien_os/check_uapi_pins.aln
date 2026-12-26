@@ -79,8 +79,8 @@
           "offsetof(struct stat,st_size)==48" "S_IFMT==61440" "S_IFREG==32768" "S_IFDIR==16384"
           "sizeof(pthread_t)==8" "sizeof(pthread_mutex_t)==40" "sizeof(pthread_cond_t)==48")))
 
-;; KVM vCPU state, ELF, VirtIO, stat, signal, clone, poll, termios, and errno values used by boot_x64/kvm_boot*.aln,
-;; boot_host_emit.aln, boot_warm_emit.aln, boot_slots.aln, and boot_elf_s.aln.
+;; KVM vCPU state, ELF, VirtIO, stat, signal, clone, poll, termios, and errno values used by boot_x64/kvm_boot*.{aln,als},
+;; boot_host_emit.aln, boot_warm_emit.aln, boot_slots.als, and boot_elf_s.als.
 (def- boot-pins () -> (list str)
   (append (kvm-pins)
     (list "KVM_GET_API_VERSION==44544ul" "KVM_CHECK_EXTENSION==44547ul" "KVM_SET_TSS_ADDR==44615ul"
@@ -124,8 +124,8 @@
           "offsetof(struct stat,st_size)==48" "S_IFMT==61440" "S_IFCHR==8192" "S_IFREG==32768" "EPERM==1" "ENXIO==6"
           "E2BIG==7" "EACCES==13" "ENODEV==19" "ENOTDIR==20" "EISDIR==21" "ENOTTY==25" "ENOSYS==38" "EUSERS==87")))
 
-;; Extra literals of smp_net_x64/{kvm_smp_net_*,kvm_vmm_leaves,leaf_bench_main,leaf_security_abi}.aln. The pthread
-;; sizes fix the mutex and barrier extents inside the vm and com1 storage of kvm_smp_net_policy.aln.
+;; Extra literals of smp_net_x64/{kvm_smp_net_*.{aln,als},kvm_vmm_leaves.aln,leaf_bench_main.aln,leaf_security_abi.aln}.
+;; The pthread sizes fix the mutex and barrier extents inside the vm and com1 storage of kvm_smp_net_policy.als.
 (def- smp-net-host-pins () -> (list str)
   (list "sizeof(pthread_barrier_t)==32" "sizeof(cpu_set_t)==128" "CPU_SETSIZE==1024" "sizeof(Elf64_Ehdr)==64"
         "sizeof(Elf64_Phdr)==56" "PT_LOAD==1" "PT_DYNAMIC==2" "PT_INTERP==3" "PT_NOTE==4" "PT_TLS==7"
