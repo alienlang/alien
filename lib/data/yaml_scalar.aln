@@ -949,7 +949,9 @@
               (scan-fast-sq-sb
                 (strbuf-push-slice! (strbuf-push-slice! (strbuf-new (fx+ (fx- j2 start) 48)) s start (fx+ j 1)) s p2 (fx+ j2 1))
                 s (fx+ j2 2) n))
-             (t (values (strbuf-to-str (strbuf-push-slice! (strbuf-push-slice! (strbuf-new (fx- j2 start)) s start (fx+ j 1)) s p2 j2)) (fx+ j2 1))))))
+             (t (let* ((pl (fx- (fx+ j 1) start)) ((s0 !strbuf) (strbuf-new (fx- j2 start)))
+                       ((s1 !strbuf) (cond ((fx= pl 4) (strbuf-push-u32! s0 (bytes-u32-at s start))) ((fx= pl 8) (strbuf-push-u64! s0 (bytes-u64-at s start))) (t (strbuf-push-slice! s0 s start (fx+ j 1))))))
+                  (values (strbuf-to-str (strbuf-push-slice! s1 s p2 j2)) (fx+ j2 1)))))))
         (t (values (sub s start j) (fx+ j 1))))))
   ;; Static 64-LF string for O(1) inline blank-line pushes without touching !strbuf in a user helper (keeps rt_fbip_strbuf_to_str!).
   (def- nls64 () -> str "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n")
