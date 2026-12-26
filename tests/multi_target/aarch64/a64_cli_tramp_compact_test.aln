@@ -239,7 +239,7 @@
 ;; Scan the Darwin `_main` body `[off, off + 960)` for:
 ;;   0: `sxtw x19, w0` (`0x93407c13`) in prologue (`< 64` B, before `rt_init_main_tc`),
 ;;   1: `add x29, sp, #32` (`0x910083fd`) before exit-path C calls,
-;;   2: `sigaction(SIGXFSZ=25, &{SIG_IGN=1, 0, 0}, &old_sa=[sp+#448])` + `sxtw x23, w0` (8-insn sequence),
+;;   2: `sigaction(SIGXFSZ=25, &{SIG_IGN=1, 0, 0}, &old_sa=[sp+#448])` + `sxtw x23, w0` (7-insn sequence via `stp x1, xzr, [sp]`),
 ;;   3: `sigaction(SIGXFSZ=25, &old_sa=[sp+#448], NULL)` restore (4-insn sequence).
 (def- scan-darwin-main-seq
   ((b str) (base i64) (i i64) (lim i64) (nsxtw i64) (nfp i64) (nsig i64) (nrst i64)) -> (list i64)
@@ -247,19 +247,18 @@
     (list nsxtw nfp nsig nrst)
     (let* ((p (fx+ base i))
            (w0 (u32-le b p))
-           (has8 (fx<= (fx+ i 32) lim))
+           (has7 (fx<= (fx+ i 28) lim))
            (has4 (fx<= (fx+ i 16) lim))
            (is-sxtw (and (fx< i 64) (fx= w0 2470476819)))
            (is-fp (fx= w0 2432730109))
-           (is-sig (and has8
+           (is-sig (and has7
                         (fx= w0 3531604768)
                         (fx= (u32-le b (fx+ p 4)) 3531604001)
-                        (fx= (u32-le b (fx+ p 8)) 4177527777)
-                        (fx= (u32-le b (fx+ p 12)) 4177528831)
-                        (fx= (u32-le b (fx+ p 16)) 2432697313)
-                        (fx= (u32-le b (fx+ p 20)) 2433156066)
-                        (fx= (fxand (u32-le b (fx+ p 24)) 4227858432) 2483027968)
-                        (fx= (u32-le b (fx+ p 28)) 2470476823)))
+                        (fx= (u32-le b (fx+ p 8)) 2835382241)
+                        (fx= (u32-le b (fx+ p 12)) 2432697313)
+                        (fx= (u32-le b (fx+ p 16)) 2433156066)
+                        (fx= (fxand (u32-le b (fx+ p 20)) 4227858432) 2483027968)
+                        (fx= (u32-le b (fx+ p 24)) 2470476823)))
            (is-rst (and has4
                         (fx= w0 3531604768)
                         (fx= (u32-le b (fx+ p 4)) 2433156065)
