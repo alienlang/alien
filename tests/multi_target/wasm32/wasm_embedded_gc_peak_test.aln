@@ -9,7 +9,44 @@
 (import result :as r)
 (import testkit :as tk)
 
-;; Build and execute a `--wasm-embedded` workload under Node/V8 and enforce its linear-memory page ceiling.
+;; Try candidate `bun` executable paths in order and return the first that responds to `--version`.
+(def- find-bun-loop ((cs (list str))) -> str (!exec !try)
+  (if (null cs) ""
+    (let ((b (car cs)))
+      (if (fx= (at (sh/exec-cmd (list b "--version") "") 0) 0) b
+        (find-bun-loop (cdr cs))))))
+
+;; Discover `bun` on PATH or common user bin directories so permanent gates run on both Node and Bun.
+(def- find-bun-bin () -> str (!exec !try)
+  (let ((home (sh/getenv-or "HOME" "")))
+    (find-bun-loop
+      (if (fx> (len home) 0)
+        (list "bun" (cat home "/bin/bun") (cat home "/.bun/bin/bun") (cat home "/.local/bin/bun"))
+        (list "bun")))))
+
+;; Run a compiled Wasm JS harness across all available engines (Node and, when installed, Bun).
+(def- run-js-engines ((name str) (args (list str)) (has-node bool) (bun-bin str) (suffix str)) -> i64 (!io !exec !try)
+  (let ((has-bun (fx> (len bun-bin) 0)))
+    (if (and (not has-node) (not has-bun))
+      (progn (print (cat "[SKIP] " name ": node/bun not found (--verify-ir compile PASS)")) 0)
+      (let* ((rn (if has-node (sh/exec-cmd (cons "node" args) "") (vec 0 "" "")))
+             (en (at rn 0)))
+        (if (not (fx= en 0))
+          (progn (print-err (cat "[FAIL] run(node) " name ":\n" (at rn 1) (at rn 2))) 1)
+          (let* ((rb (if has-bun (sh/exec-cmd (cons bun-bin args) "") (vec 0 "" "")))
+                 (eb (at rb 0)))
+            (if (not (fx= eb 0))
+              (progn (print-err (cat "[FAIL] run(bun) " name ":\n" (at rb 1) (at rb 2))) 1)
+              (let* ((eng
+                       (cond
+                         ((and has-node has-bun) "node+bun")
+                         (has-node "node")
+                         (t "bun")))
+                     (out (s/trim (if has-node (at rn 1) (at rb 1)))))
+                (print (cat "[PASS] " name " [" eng "]: " out suffix))
+                0))))))))
+
+;; Build and execute a `--wasm-embedded` workload under Node (and Bun when installed) and enforce its page ceiling.
 (def- run-peak-case ((name str) (src str) (max-pages i64) (has-node bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
   (sh/with-temp-dir "alien-wasm-emb-peak."
     (lambda (td)
@@ -44,12 +81,7 @@
                                      "--wasm-embedded" "--verify-ir" "--file" aln "--out-obj" wasm) "")))
           (if (not (fx= (at cr 0) 0))
             (progn (print-err (cat "[FAIL] compile " name ":\n" (at cr 1) (at cr 2))) 1)
-            (if (not has-node)
-              (progn (print (cat "[SKIP] " name ": node not found (--verify-ir compile PASS)")) 0)
-              (let ((rr (sh/exec-cmd (list "node" js wasm (str max-pages)) "")))
-                (if (not (fx= (at rr 0) 0))
-                  (progn (print-err (cat "[FAIL] run " name ":\n" (at rr 1) (at rr 2))) 1)
-                  (progn (print (cat "[PASS] " name ": " (s/trim (at rr 1)) " (<= " (str max-pages) ")")) 0))))))))))
+            (run-js-engines name (list js wasm (str max-pages)) has-node (find-bun-bin) (cat " (<= " (str max-pages) ")"))))))))
 
 ;; Workload 1: repeated 1 MiB dead-buffer turnover (DeltaBlue pattern) must stay <= 64 pages (4 MiB).
 (def- dead-churn-src () -> str
@@ -126,12 +158,7 @@
         (let ((cr (sh/exec-cmd cmd "")))
           (if (not (fx= (at cr 0) 0))
             (progn (print-err (cat "[FAIL] compile " name ":\n" (at cr 1) (at cr 2))) 1)
-            (if (not has-node)
-              (progn (print (cat "[SKIP] " name ": node not found (--verify-ir compile PASS)")) 0)
-              (let ((rr (sh/exec-cmd (list "node" js wasm) "")))
-                (if (not (fx= (at rr 0) 0))
-                  (progn (print-err (cat "[FAIL] run " name ":\n" (at rr 1) (at rr 2))) 1)
-                  (progn (print (cat "[PASS] " name ": " (s/trim (at rr 1)))) 0))))))))))
+            (run-js-engines name (list js wasm) has-node (find-bun-bin) "")))))))
 
 ;; Audit regressions: rskip+vec3 cold-spill, --lib P=32 OOM rollback with live persistent ffi-state root,
 ;; P=55 best-effort headroom with observable churn, gc_stress, and -O1/-O2 fixret soundness traps.
@@ -1967,6 +1994,650 @@
          (e2 (run-audit-case "ffi_splay_boundary_o1" "-O1" src fl js-o1 has-node)))
     (if (and (fx= e1 0) (fx= e2 0)) 0 1)))
 
+;; Wave 13 audit: barrier-gated contiguous low-pocket escape (uncapped + tight caps with original-instance OOM &
+;; negative controls), strict one-shot pure-minor probe (`mnc=128`, `ob-os>=1024`, latch `0->1->2`, late host alloc
+;; floor at cap 15), and 23 MiB mid-alloc idiomatic sanity guard (`hi_a >= 16 MiB` preserved).
+(def- run-wave13-audit (has-node) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((lp-src
+           (string-join
+             (list "(def- mk-l ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-l (fx- n 1) (fx+ s 1) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3)) a))))"
+                   "(def- mk-s ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-s (fx- n 1) (fx+ s 7) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3) (fx+ s 4) (fx+ s 5)) a))))"
+                   "(def- sum-s ((xs any) (a i64)) -> i64 (if (null xs) a (let ((v (car xs))) (sum-s (cdr xs) (fx+ a (fx+ (vec-ref v 0) (vec-ref v 5)))))))"
+                   "(def- stp ((st any) (fb i64) (f i64)) -> any (!ffi) (let ((t1 (mk-l 220 f nil))) (ffi-write-u8 fb (fx+ 1 (fxand f 4095)) (fxand (fx+ f (length t1)) 255)) (cons (vec f (fx+ f 1) (fx+ f 2) (fx+ f 3) (fx+ f 4) (fx+ f 5)) (cdr st))))"
+                   "(def- rf ((st any) (fb i64) (f i64) (n i64)) -> any (!ffi) (if (fx= f n) st (rf (stp st fb f) fb (fx+ f 1) n)))"
+                   "(def- g-init () -> i64 (!ffi) (let* ((st (mk-s 50 1 nil)) (fb (ffi-alloc-buf 262144))) (ffi-write-u8 fb 0 165) (ffi-write-u8 fb 262143 90) (ffi-state-set (vec fb st)) fb))"
+                   "(def- g-run ((n i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (fb (vec-ref s 0)) (st1 (rf (vec-ref s 1) fb 0 n))) (ffi-state-set (vec fb st1)) (if (and (fx= (ffi-read-u8 fb 0) 165) (fx= (ffi-read-u8 fb 262143) 90)) (sum-s st1 0) -1)))"
+                   "(export-c \"g_init\" g-init () -> i64) (export-c \"g_run\" g-run ((n i64)) -> i64)") "\n"))
+         (lp-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "function isOom(e,ex,mem){if(!(e instanceof WebAssembly.RuntimeError&&/unreachable/i.test(String(e))))return false;const p=Number(ex.alien_last_error());if(!p)return false;const u=new Uint8Array(mem.buffer);let s='';for(let i=p;i<u.length&&u[i];i++)s+=String.fromCharCode(u[i]);return /Out of memory/.test(s);}\n"
+                "function tryCap(c){const mem=new WebAssembly.Memory({initial:Math.min(6,c),maximum:c});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "try{e.alien_lib_init();}catch(err){return{ok:false,oom:isOom(err,e,mem),err};}\n"
+                "if(e.alien_wasm_alloc(4096)<=0||e.alien_wasm_alloc(512)<=0)return{ok:false,oom:false,err:new Error('ALLOC')};\n"
+                "try{const fb=Number(e.g_init()),r=e.g_run(600n);const dv=new DataView(mem.buffer),g=o=>Number(dv.getBigInt64(4096+o,true));\n"
+                "return{ok:true,r,fb,pg:mem.buffer.byteLength>>16,os:g(40),nsz:g(32),min:g(144),maj:g(152),e,mem};}catch(err){return{ok:false,oom:isOom(err,e,mem),err};}}\n"
+                "const ref=tryCap(64);if(!ref.ok||ref.r!==18010n||ref.os<ref.fb+262144||ref.min+ref.maj>430||ref.pg>16){console.error('LP_UNCAP_FAIL',ref);process.exit(1);}\n"
+                "if(isOom(new WebAssembly.RuntimeError('unreachable'),ref.e,ref.mem)||isOom(new Error('ALLOC'),ref.e,ref.mem)){console.error('LP_NEG_CTRL');process.exit(1);}\n"
+                "let fp=null;for(let c=10;c<=18;c++){const res=tryCap(c);if(res.ok){if(res.r!==18010n){console.error('LP_VAL',{c,r:res.r});process.exit(1);}\n"
+                "if(fp===null)fp=c;if(c<=13&&(res.pg>11||res.maj>163)){console.error('LP_C11_FAIL',{c,res});process.exit(1);}\n"
+                "if(c>=14&&(res.os<res.fb+262144||res.min+res.maj>430)){console.error('LP_C14_FAIL',{c,res});process.exit(1);}}\n"
+                "else{if(!res.oom){console.error('LP_NON_OOM',{c,err:String(res.err)});process.exit(1);}if(fp!==null){console.error('LP_NONMONO',{c,fp});process.exit(1);}}}\n"
+                "if(fp===null||fp>11){console.error('LP_FP',{fp});process.exit(1);}\n"
+                "{const mem=new WebAssembly.Memory({initial:6,maximum:64}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();if(e.alien_wasm_alloc(4096)<=0||e.alien_wasm_alloc(512)<=0){console.error('LP_H1_PRE');process.exit(1);}e.g_init();e.g_run(600n);\n"
+                "const m0=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));let r=0n;for(let i=0;i<900;i++){const p=e.alien_wasm_alloc(131072);if(p<=0){console.error('LP_H1_A',{i});process.exit(1);}e.alien_wasm_free(p,131072);r=e.g_run(1n);}\n"
+                "const dm=Number(new DataView(mem.buffer).getBigInt64(4096+152,true))-m0;if(r!==16812n||dm>260){console.error('LP_H1_STORM',{r,dm});process.exit(1);}}\n"
+                "console.log('LP_CONTIG_OK fp='+fp+' uncap='+ref.pg+'p/'+(ref.min+ref.maj)+'gc nsz='+ref.nsz);\n"))
+         (pm-src
+           (string-join
+             (list "(def- mk-t ((n i64) (f i64) (a any)) -> any (if (fx= n 0) a (mk-t (fx- n 1) f (cons (vec f n) a))))"
+                   "(def- sum-t ((xs any) (a i64)) -> i64 (if (null xs) a (sum-t (cdr xs) (fx+ a (vec-ref (car xs) 0)))))"
+                   "(def- slp ((k i64) (f i64) (a i64)) -> i64 (if (fx= k 0) a (slp (fx- k 1) f (fx+ a (sum-t (mk-t 2 (fx+ f k) nil) 0)))))"
+                   "(def- mk-s ((n i64) (a any)) -> any (if (fx= n 0) a (mk-s (fx- n 1) (cons (vec n (fx+ n 1) (fx+ n 2) (fx+ n 3) (fx+ n 4) (fx+ n 5)) a))))"
+                   "(def- rf ((st any) (fb i64) (f i64) (n i64) (a i64)) -> i64 (!ffi) (if (fx= f n) (fx+ a (sum-t st 0)) (let ((s (slp 160 f 0))) (ffi-write-i64 fb 8 s) (rf st fb (fx+ f 1) n (fx+ a (fxand s 255))))))"
+                   "(def- pm-init () -> i64 (!ffi) (let* ((st (mk-s 50 nil)) (fb (ffi-alloc-buf 262144))) (ffi-write-u8 fb 0 165) (ffi-write-u8 fb 262143 90) (ffi-state-set (vec fb st)) fb))"
+                   "(def- pm-run ((n i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (fb (vec-ref s 0)) (r (rf (vec-ref s 1) fb 0 n 0))) (if (and (fx= (ffi-read-u8 fb 0) 165) (fx= (ffi-read-u8 fb 262143) 90)) r -1)))"
+                   "(export-c \"pm_init\" pm-init () -> i64) (export-c \"pm_run\" pm-run ((n i64)) -> i64)") "\n"))
+         (pm-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "function isOom(e,ex,mem){if(!(e instanceof WebAssembly.RuntimeError&&/unreachable/i.test(String(e))))return false;const p=Number(ex.alien_last_error());if(!p)return false;const u=new Uint8Array(mem.buffer);let s='';for(let i=p;i<u.length&&u[i];i++)s+=String.fromCharCode(u[i]);return /Out of memory/.test(s);}\n"
+                "function tryCap(c){const mem=new WebAssembly.Memory({initial:Math.min(6,c),maximum:c});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "try{e.alien_lib_init();}catch(err){return{ok:false,oom:isOom(err,e,mem),err};}\n"
+                "if(e.alien_wasm_alloc(4096)<=0||e.alien_wasm_alloc(512)<=0)return{ok:false,oom:false,err:new Error('ALLOC')};\n"
+                "try{const fb=Number(e.pm_init()),r=e.pm_run(600n);const dv=new DataView(mem.buffer),g=o=>Number(dv.getBigInt64(4096+o,true));\n"
+                "const pb=Number(dv.getBigInt64(Number(e.alien_out_ptr())+8192+224,true))&3;\n"
+                "return{ok:true,r,fb,pg:mem.buffer.byteLength>>16,os:g(40),nsz:g(32),min:g(144),maj:g(152),pb,e,mem};}catch(err){return{ok:false,oom:isOom(err,e,mem),err};}}\n"
+                "const u=tryCap(64);if(!u.ok||u.r!==78075n||u.os<u.fb+262144||u.min>300||u.maj>4||u.pb!==2||u.pg>15){console.error('PM_UNCAP_FAIL',u);process.exit(1);}\n"
+                "if(isOom(new WebAssembly.RuntimeError('unreachable'),u.e,u.mem)||isOom(new Error('ALLOC'),u.e,u.mem)){console.error('PM_NEG_CTRL');process.exit(1);}\n"
+                "let fp=null;for(let c=10;c<=16;c++){const res=tryCap(c);if(res.ok){if(res.r!==78075n){console.error('PM_VAL',{c,r:res.r});process.exit(1);}\n"
+                "if(fp===null)fp=c;if(c===11&&(res.pg>11||res.maj>5||res.pb!==2)){console.error('PM_C11_FAIL',{c,res});process.exit(1);}\n"
+                "if((c===12||c===13)&&(res.pg>c||res.maj>5||res.pb!==2)){console.error('PM_C12_FAIL',{c,res});process.exit(1);}\n"
+                "if(c>=14&&(res.os<res.fb+262144||res.min>300||res.maj>4||res.pb!==2)){console.error('PM_C14_FAIL',{c,res});process.exit(1);}}\n"
+                "else{if(!res.oom){console.error('PM_NON_OOM',{c,err:String(res.err)});process.exit(1);}if(fp!==null){console.error('PM_NONMONO',{c,fp});process.exit(1);}}}\n"
+                "if(fp===null||fp>11){console.error('PM_FP',{fp});process.exit(1);}\n"
+                "function allDisj(sp){for(let i=0;i<sp.length;i++)for(let j=i+1;j<sp.length;j++)if(!(sp[i][0]+sp[i][1]<=sp[j][0]||sp[j][0]+sp[j][1]<=sp[i][0]))return false;return true;}\n"
+                "{const mem=new WebAssembly.Memory({initial:6,maximum:15});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const a1=e.alien_wasm_alloc(4096),a2=e.alien_wasm_alloc(512),fb=Number(e.pm_init());\n"
+                "if(a1<=0||a2<=0||e.pm_run(72n)!==10491n){console.error('PM_H3_PRE');process.exit(1);}\n"
+                "const b1=e.alien_wasm_alloc(114688),b2=e.alien_wasm_alloc(86016);\n"
+                "if(b1<=0||b2<=0||!allDisj([[a1,4096],[a2,512],[fb,262144],[b1,114688],[b2,86016]])){console.error('PM_H3_ALLOC',{a1,a2,fb,b1,b2});process.exit(1);}\n"
+                "let u8=new Uint8Array(mem.buffer);u8[b1]=19;u8[b1+114687]=20;u8[b2]=21;u8[b2+86015]=22;\n"
+                "const r=e.pm_run(600n),dv=new DataView(mem.buffer),pb=Number(dv.getBigInt64(Number(e.alien_out_ptr())+8192+224,true))&3;\n"
+                "u8=new Uint8Array(mem.buffer);if(r!==78075n||pb!==2||u8[fb]!==165||u8[fb+262143]!==90||u8[b1]!==19||u8[b1+114687]!==20||u8[b2]!==21||u8[b2+86015]!==22){console.error('PM_H3_RUN',{r,pb});process.exit(1);}}\n"
+                "for(let c=13;c<=14;c++){const mem=new WebAssembly.Memory({initial:6,maximum:c});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const a1=e.alien_wasm_alloc(45056),a2=e.alien_wasm_alloc(512);if(a1<=0||a2<=0){console.error('PM_C13_PRE',{c});process.exit(1);}\n"
+                "const fb=Number(e.pm_init());if(e.pm_run(100n)!==14075n){console.error('PM_C13_R1',{c});process.exit(1);}\n"
+                "const p2=e.alien_wasm_alloc(32768);if(p2<=0||!allDisj([[a1,45056],[a2,512],[fb,262144],[p2,32768]])){console.error('PM_C13_P2',{c,a1,a2,fb,p2});process.exit(1);}\n"
+                "let u8=new Uint8Array(mem.buffer);u8[p2]=33;u8[p2+32767]=44;\n"
+                "const r=e.pm_run(600n),dv=new DataView(mem.buffer),maj=Number(dv.getBigInt64(4096+152,true)),nsz=Number(dv.getBigInt64(4096+32,true));\n"
+                "u8=new Uint8Array(mem.buffer);if(r!==78075n||maj>10||nsz<12288||u8[fb]!==165||u8[fb+262143]!==90||u8[p2]!==33||u8[p2+32767]!==44){console.error('PM_C13_STORM',{c,r,maj,nsz});process.exit(1);}}\n"
+                "for(let c=16;c<=20;c++){const mem=new WebAssembly.Memory({initial:6,maximum:c});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const a1=e.alien_wasm_alloc(45056),a2=e.alien_wasm_alloc(512);if(a1<=0||a2<=0){console.error('PM_H4_PRE',{c});process.exit(1);}\n"
+                "const fb=Number(e.pm_init());if(e.pm_run(100n)!==14075n){console.error('PM_H4_R1',{c});process.exit(1);}\n"
+                "const p2=e.alien_wasm_alloc(94208);const sp=[[a1,45056],[a2,512],[fb,262144],[p2,94208]];\n"
+                "if(p2<=0||!allDisj(sp)){console.error('PM_H4_P2',{c,a1,a2,fb,p2});process.exit(1);}\n"
+                "let u8=new Uint8Array(mem.buffer);u8[p2]=51;u8[p2+94207]=68;\n"
+                "let p3=0;if(c>=18){p3=e.alien_wasm_alloc(147456);sp.push([p3,147456]);if(p3<=0||!allDisj(sp)){console.error('PM_H4_P3',{c,a1,a2,fb,p2,p3});process.exit(1);}\n"
+                "u8=new Uint8Array(mem.buffer);u8[p3]=85;u8[p3+147455]=102;}\n"
+                "const r=e.pm_run(600n),dv=new DataView(mem.buffer),maj=Number(dv.getBigInt64(4096+152,true)),nsz=Number(dv.getBigInt64(4096+32,true));\n"
+                "if(r!==78075n||maj>12||nsz<12288||(c===20&&nsz<16384)){console.error('PM_H4_RUN',{c,r,maj,nsz});process.exit(1);}\n"
+                "u8=new Uint8Array(mem.buffer);if(u8[fb]!==165||u8[fb+262143]!==90||u8[p2]!==51||u8[p2+94207]!==68||(p3>0&&(u8[p3]!==85||u8[p3+147455]!==102))){console.error('PM_H4_CAN',{c});process.exit(1);}}\n"
+                "for(const [tag,a,b,d,n,cap,maxMaj] of [['M1',81920,20480,69632,80,15,20],['M1b',12288,28672,65536,203,14,20],['H3_86K',86016,45056,159744,142,16,20],['H3_1025',12288,49152,163840,115,15,20],['H3_859',86016,32768,36864,162,13,30],['Grid26',12288,4096,188416,115,14,20],['H4_969',86016,24576,77824,154,14,20]]){\n"
+                "const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const a1=e.alien_wasm_alloc(a),a2=e.alien_wasm_alloc(512),fb=Number(e.pm_init());\n"
+                "e.pm_run(BigInt(n));const b1=e.alien_wasm_alloc(b),b2=e.alien_wasm_alloc(d);\n"
+                "if(a1<=0||a2<=0||b1<=0||b2<=0||!allDisj([[a1,a],[a2,512],[fb,262144],[b1,b],[b2,d]])){console.error('PM_R3B_ALLOC',{tag,cap,a1,a2,fb,b1,b2});process.exit(1);}\n"
+                "const r=e.pm_run(600n),dv=new DataView(mem.buffer),maj=Number(dv.getBigInt64(4096+152,true));\n"
+                "if(r!==78075n||maj>maxMaj){console.error('PM_R3B_RUN',{tag,cap,r,maj,maxMaj});process.exit(1);}}\n"
+                "for(const sz of [4065,45056]){const mem=new WebAssembly.Memory({initial:6,maximum:64}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();if(e.alien_wasm_alloc(12288)<=0||e.alien_wasm_alloc(512)<=0){console.error('M1_LOOP_PRE',{sz});process.exit(1);}e.pm_init();e.pm_run(115n);for(let i=0;i<10;i++)if(e.alien_wasm_alloc(4064)<=0){console.error('M1_LOOP_P10',{sz,i});process.exit(1);}\n"
+                "const m0=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));for(let i=0;i<1000;i++){const p=e.alien_wasm_alloc(sz);if(p<=0){console.error('M1_LOOP_A',{sz,i});process.exit(1);}e.alien_wasm_free(p,sz);}\n"
+                "const dm=Number(new DataView(mem.buffer).getBigInt64(4096+152,true))-m0;if(dm>2){console.error('M1_LOOP_STORM',{sz,dm});process.exit(1);}}\n"
+                "console.log('LP_PURE_MINOR_OK fp='+fp+' uncap='+u.pg+'p/'+u.min+'/'+u.maj);\n"))
+         (mi-src
+           (string-join
+             (list "(def- mk-l ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-l (fx- n 1) (fx+ s 1) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3)) a))))"
+                   "(def- mk-s ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-s (fx- n 1) (fx+ s 7) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3) (fx+ s 4) (fx+ s 5)) a))))"
+                   "(def- sum-s ((xs any) (a i64)) -> i64 (if (null xs) a (let ((v (car xs))) (sum-s (cdr xs) (fx+ a (fx+ (vec-ref v 0) (vec-ref v 5)))))))"
+                   "(def- stp ((st any) (fb i64) (f i64)) -> any (!ffi) (let ((t1 (mk-l 320 f nil))) (ffi-write-i64 fb 0 (fx+ f (length t1))) (cons (vec f (fx+ f 1) (fx+ f 2) (fx+ f 3) (fx+ f 4) (fx+ f 5)) (cdr st))))"
+                   "(def- rf ((st any) (fb i64) (f i64) (n i64)) -> any (!ffi) (if (fx= f n) st (rf (stp st fb f) fb (fx+ f 1) n)))"
+                   "(def- run-mid () -> i64 (!ffi) (let* ((fb (ffi-alloc-buf 262144)) (st0 (mk-s 300 1 nil))) (sum-s (rf st0 fb 0 1000) 0)))"
+                   "(export-c \"run_mid\" run-mid () -> i64)") "\n"))
+         (mi-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "const e=new WebAssembly.Instance(mod,{env:{alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const r=e.run_mid(),dv=new DataView(e.memory.buffer),pg=e.memory.buffer.byteLength>>16;\n"
+                "const nsz=Number(dv.getBigInt64(4096+32,true)),al=Number(dv.getBigInt64(4096+160,true));\n"
+                "if(r!==627810n||al<20000000||pg>16||nsz<65536){console.error('MID_IDIOM_FAIL',{r,al,pg,nsz});process.exit(1);}\n"
+                "console.log('MID_IDIOM_OK pg='+pg+' nsz='+nsz+' al='+al);\n"))
+         (e1 (run-audit-case "low_pocket_contig_o2" "-O2" lp-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") lp-js has-node))
+         (e2 (run-audit-case "low_pocket_pure_minor_o2" "-O2" pm-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") pm-js has-node))
+         (e3 (run-audit-case "mid_alloc_idiom_peak_o2" "-O2" mi-src (list "--lib" "--wasm-embedded") mi-js has-node)))
+    (if (and (fx= e1 0) (fx= e2 0) (fx= e3 0)) 0 1)))
+
+;; Wave 13 adversarial guards: zero-live pinned non-escape parity, `ch_d == 0` big-hole non-ping-pong escape +
+;; late-FFI cap floor, 30 multi-FFI monotonicity witnesses (incl. R8/Sol/Astra H1-H2), and split-gen `nl>0, en>0`.
+(def- run-wave13-guards-audit (has-node) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((zl-src
+           (string-join
+             (list "(def- mk-l ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-l (fx- n 1) (fx+ s 1) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3)) a))))"
+                   "(def- sum-l ((xs any) (a i64)) -> i64 (if (null xs) a (sum-l (cdr xs) (fx+ a (vec-ref (car xs) 0)))))"
+                   "(def- lp ((k i64) (a i64)) -> i64 (if (fx= k 0) a (lp (fx- k 1) (fx+ a (fxand (sum-l (mk-l 8 k nil) 0) 255)))))"
+                   "(def- zl-run ((k1 i64) (k2 i64)) -> i64 (!ffi) (let* ((a (lp k1 0)) (fb (ffi-alloc-buf 4096))) (ffi-write-i64 fb 0 a) (lp k2 a)))"
+                   "(export-c \"zl_run\" zl-run ((k1 i64) (k2 i64)) -> i64)") "\n"))
+         (zl-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "function run(init,k1,k2){const mem=new WebAssembly.Memory({initial:init,maximum:64});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const r=e.zl_run(k1,k2),dv=new DataView(mem.buffer),g=o=>Number(dv.getBigInt64(4096+o,true));\n"
+                "return{r,pg:mem.buffer.byteLength>>16,nsz:g(32),min:g(144),maj:g(152),al:g(160)};}\n"
+                "const sz=fs.statSync(process.argv[2]).size;\n"
+                "if(sz>20252){console.error('ZL_PIN_SIZE',{sz,max:20252});process.exit(1);}\n"
+                "const b=run(2,128n,4096n),a=run(2,2048n,2176n);\n"
+                "if(b.r!==a.r||b.nsz!==a.nsz||b.maj!==a.maj||b.min!==a.min||b.min<130||b.pg!==2||a.pg!==2){console.error('ZL_PIN_FAIL',{b,a});process.exit(1);}\n"
+                "console.log('ZL_PIN_OK trig='+b.min+'/'+b.maj+' ctrl='+a.min+'/'+a.maj+' nsz='+b.nsz+' sz='+sz);\n"))
+         (hm-src
+           (string-join
+             (list "(def- mk-l ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-l (fx- n 1) (fx+ s 1) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3)) a))))"
+                   "(def- mk-s ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-s (fx- n 1) (fx+ s 7) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3) (fx+ s 4) (fx+ s 5)) a))))"
+                   "(def- sum-s ((xs any) (a i64)) -> i64 (if (null xs) a (let ((v (car xs))) (sum-s (cdr xs) (fx+ a (fx+ (vec-ref v 0) (vec-ref v 5)))))))"
+                   "(def- stp ((st any) (fb i64) (f i64) (k i64)) -> any (!ffi) (let ((t1 (mk-l k f nil))) (ffi-write-u8 fb (fx+ 1 (fxand f 4095)) (fxand (fx+ f (length t1)) 255)) (cons (vec f (fx+ f 1) (fx+ f 2) (fx+ f 3) (fx+ f 4) (fx+ f 5)) (cdr st))))"
+                   "(def- rf ((st any) (fb i64) (f i64) (n i64) (k i64)) -> any (!ffi) (if (fx= f n) st (rf (stp st fb f k) fb (fx+ f 1) n k)))"
+                   "(def- h1-init ((ssz i64) (fbsz i64)) -> i64 (!ffi) (let* ((st (mk-s ssz 1 nil)) (fb (ffi-alloc-buf fbsz))) (ffi-write-u8 fb 0 165) (ffi-state-set (vec fb st)) fb))"
+                   "(def- h1-run ((n i64) (k i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (fb (vec-ref s 0)) (st1 (rf (vec-ref s 1) fb 0 n k))) (ffi-state-set (vec fb st1)) (if (fx= (ffi-read-u8 fb 0) 165) (sum-s st1 0) -1)))"
+                   "(def- h1-big ((sz i64)) -> i64 (!ffi) (let* ((b (ffi-alloc-buf sz)) (_ (ffi-write-u8 b (fx- sz 1) 9)) (r (h1-run 50 220))) (if (and (fx>= r 0) (fx= (ffi-read-u8 b (fx- sz 1)) 9)) (fx+ 9 r) -2)))"
+                   "(export-c \"h1_init\" h1-init ((ssz i64) (fbsz i64)) -> i64) (export-c \"h1_run\" h1-run ((n i64) (k i64)) -> i64) (export-c \"h1_big\" h1-big ((sz i64)) -> i64)") "\n"))
+         (hm-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "function isOom(e,ex,mem){if(!(e instanceof WebAssembly.RuntimeError&&/unreachable/i.test(String(e))))return false;const p=Number(ex.alien_last_error());if(!p)return false;const u=new Uint8Array(mem.buffer);let s='';for(let i=p;i<u.length&&u[i];i++)s+=String.fromCharCode(u[i]);return /Out of memory/.test(s);}\n"
+                "{const mem=new WebAssembly.Memory({initial:8,maximum:64});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const hole=e.alien_wasm_alloc(393216),pin=e.alien_wasm_alloc(4096);if(hole<=0||pin<=0){console.error('H1_HOLE');process.exit(1);}const fb=Number(e.h1_init(1200n,65536n));e.alien_wasm_free(hole,393216);\n"
+                "const r=e.h1_run(400n,300n),dv=new DataView(mem.buffer),g=o=>Number(dv.getBigInt64(4096+o,true));\n"
+                "if(r!==10064010n||g(40)!==hole-32||g(24)>fb||g(32)<98304||g(152)>12){console.error('H1_PINGPONG_FAIL',{r,hole,fb,os:g(40),ne:g(24),nsz:g(32),maj:g(152)});process.exit(1);}}\n"
+                "let fp=null;for(let c=10;c<=18;c++){const mem=new WebAssembly.Memory({initial:Math.min(6,c),maximum:c});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "try{e.alien_lib_init();if(e.alien_wasm_alloc(4096)<=0)throw new Error('ALLOC');e.h1_init(600n,65536n);const r1=e.h1_run(400n,220n),r2=e.h1_big(196608n);\n"
+                "if(r1!==2512410n||r2!==2511719n){console.error('LPF_VAL',{c,r1,r2});process.exit(1);}if(fp===null)fp=c;}\n"
+                "catch(err){if(!isOom(err,e,mem)){console.error('LPF_NON_OOM',{c,err:String(err)});process.exit(1);}if(fp!==null){console.error('LPF_NONMONO',{c,fp});process.exit(1);}}}\n"
+                "if(fp===null||fp>12){console.error('LPF_FP',{fp});process.exit(1);}\n"
+                "console.log('CHD0_LPF_OK fp='+fp);\n"))
+         (dt-src
+           (string-join
+             (list "(def- mk-l ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-l (fx- n 1) (fx+ s 1) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3)) a))))"
+                   "(def- mk-s ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-s (fx- n 1) (fx+ s 7) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3) (fx+ s 4) (fx+ s 5)) a))))"
+                   "(def- sum-s ((xs any) (a i64)) -> i64 (if (null xs) a (let ((v (car xs))) (sum-s (cdr xs) (fx+ a (fx+ (vec-ref v 0) (vec-ref v 5)))))))"
+                   "(def- stp ((st any) (f i64) (k i64)) -> any (let ((t1 (mk-l k f nil))) (cons (vec f (fx+ f 1) (fx+ f 2) (fx+ f 3) (fx+ f 4) (fx+ (length t1) 5)) (cdr st))))"
+                   "(def- rf ((st any) (f i64) (n i64) (k i64)) -> any (if (fx= f n) st (rf (stp st f k) (fx+ f 1) n k)))"
+                   "(def- d-init ((ns i64)) -> i64 (!ffi) (let* ((st (mk-s ns 1 nil)) (fb (ffi-alloc-buf 262144))) (ffi-write-u8 fb 0 165) (ffi-write-u8 fb 262143 90) (ffi-state-set (vec fb st 0)) fb))"
+                   "(def- d-run ((n i64) (k i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (st1 (rf (vec-ref s 1) 0 n k))) (ffi-state-set (vec (vec-ref s 0) st1 (vec-ref s 2))) (sum-s st1 0)))"
+                   "(def- d-fb2 ((sz i64) (c0 i64) (c1 i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (fb2 (ffi-alloc-buf sz))) (ffi-write-u8 fb2 0 c0) (ffi-write-u8 fb2 (fx- sz 1) c1) (ffi-state-set (vec (vec-ref s 0) (vec-ref s 1) fb2)) fb2))"
+                   "(def- d-chk ((sz i64) (c0 i64) (c1 i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (fb (vec-ref s 0)) (fb2 (vec-ref s 2))) (if (and (fx= (ffi-read-u8 fb 0) 165) (fx= (ffi-read-u8 fb 262143) 90) (fx= (ffi-read-u8 fb2 0) c0) (fx= (ffi-read-u8 fb2 (fx- sz 1)) c1)) 1 0)))"
+                   "(export-c \"d_init\" d-init ((ns i64)) -> i64) (export-c \"d_run\" d-run ((n i64) (k i64)) -> i64) (export-c \"d_fb2\" d-fb2 ((sz i64) (c0 i64) (c1 i64)) -> i64) (export-c \"d_chk\" d-chk ((sz i64) (c0 i64) (c1 i64)) -> i64)") "\n"))
+         (dt-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "function isOom(e,ex,mem){if(!(e instanceof WebAssembly.RuntimeError&&/unreachable/i.test(String(e))))return false;const p=Number(ex.alien_last_error());if(!p)return false;const u=new Uint8Array(mem.buffer);let s='';for(let i=p;i<u.length&&u[i];i++)s+=String.fromCharCode(u[i]);return /Out of memory/.test(s);}\n"
+                "function allDisj(sp){for(let i=0;i<sp.length;i++)for(let j=i+1;j<sp.length;j++)if(!(sp[i][0]+sp[i][1]<=sp[j][0]||sp[j][0]+sp[j][1]<=sp[i][0]))return false;return true;}\n"
+                "function sweep(tag,init,lo,hi,maxFp,wantQ,fn){let fp=null;for(let c=lo;c<=hi;c++){const mem=new WebAssembly.Memory({initial:init,maximum:c});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "try{const res=fn(e,mem);if(res.q!==wantQ||res.chk!==1n||!allDisj(res.sp)||!res.midOk){console.error(tag+'_VAL',{c,res});process.exit(1);}if(fp===null)fp=c;}\n"
+                "catch(err){if(!isOom(err,e,mem)){console.error(tag+'_NON_OOM',{c,err:String(err)});process.exit(1);}if(fp!==null){console.error(tag+'_NONMONO',{c,fp});process.exit(1);}}}\n"
+                "if(fp===null||fp>maxFp){console.error(tag+'_FP',{fp,maxFp});process.exit(1);}return fp;}\n"
+                "const fp1=sweep('DT1',6,12,16,13,5658413n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(512);if(a<=0)throw new Error('A');const fb=Number(e.d_init(900n));e.d_run(10n,180n);const p1=Number(e.d_fb2(32768n,77n,88n));return{q:e.d_run(2n,1000n),chk:e.d_chk(32768n,77n,88n),sp:[[a,512],[fb,262144],[p1,32768]],midOk:true};});\n"
+                "{const mem=new WebAssembly.Memory({initial:6,maximum:14});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();if(e.alien_wasm_alloc(512)<=0)process.exit(1);e.d_init(900n);e.d_run(600n,180n);const dv=new DataView(mem.buffer),tot=Number(dv.getBigInt64(4096+144,true)+dv.getBigInt64(4096+152,true));\n"
+                "if(tot>160){console.error('DT1_GC_REGR',{tot});process.exit(1);}}\n"
+                "const fp2=sweep('DT2',6,14,18,15,626875n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(24576);if(a<=0)throw new Error('A');const fb=Number(e.d_init(300n));e.d_run(40n,429n);const p1=Number(e.d_fb2(118784n,41n,42n));e.d_run(2n,623n);const p2=Number(e.d_fb2(69632n,77n,88n));const q=e.d_run(2n,1062n),chk=e.d_chk(69632n,77n,88n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[a,24576],[fb,262144],[p1,118784],[p2,69632]],midOk:u[p1]===41&&u[p1+118783]===42};});\n"
+                "const fp3=sweep('DT3',6,15,18,16,47693n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(45056);if(a<=0)throw new Error('A');const fb=Number(e.d_init(80n));e.d_run(80n,80n);const p1=Number(e.d_fb2(24576n,77n,88n));return{q:e.d_run(2n,4000n),chk:e.d_chk(24576n,77n,88n),sp:[[a,45056],[fb,262144],[p1,24576]],midOk:true};});\n"
+                "const fp4=sweep('DT4',6,16,19,17,5659414n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(61440);if(a<=0)throw new Error('A');const fb=Number(e.d_init(900n));e.d_run(7n,150n);const p1=Number(e.d_fb2(61440n,77n,88n));return{q:e.d_run(3n,2000n),chk:e.d_chk(61440n,77n,88n),sp:[[a,61440],[fb,262144],[p1,61440]],midOk:true};});\n"
+                "const fp5=sweep('DT5',8,16,20,17,626313n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(16384);if(a<=0)throw new Error('A');const fb=Number(e.d_init(300n));e.d_run(80n,258n);const p1=Number(e.d_fb2(131072n,51n,52n)),p2=Number(e.d_fb2(147456n,77n,88n));const q=e.d_run(2n,500n),chk=e.d_chk(147456n,77n,88n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[a,16384],[fb,262144],[p1,131072],[p2,147456]],midOk:u[p1]===51&&u[p1+131071]===52};});\n"
+                "const fp6=sweep('R4H1',7,15,21,19,1118613n,(e)=>{e.alien_lib_init();const h=e.alien_wasm_alloc(204800);if(h<=0)throw new Error('A');const fb=Number(e.d_init(400n));e.d_run(16n,318n);const p1=Number(e.d_fb2(12288n,77n,88n));e.alien_wasm_free(h,204800);return{q:e.d_run(2n,4200n),chk:e.d_chk(12288n,77n,88n),sp:[[fb,262144],[p1,12288]],midOk:true};});\n"
+                "const fp7=sweep('R4H2',8,15,18,16,5659412n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(57344);if(a<=0)throw new Error('A');const fb=Number(e.d_init(900n));e.d_run(1n,229n);const p1=Number(e.d_fb2(24576n,77n,88n));return{q:e.d_run(1n,2000n),chk:e.d_chk(24576n,77n,88n),sp:[[a,57344],[fb,262144],[p1,24576]],midOk:true};});\n"
+                "const fp8=sweep('R4H3a',8,12,16,13,6986613n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(28672);if(a<=0)throw new Error('A');const fb=Number(e.d_init(1000n));e.d_run(6n,255n);const p1=Number(e.d_fb2(24576n,77n,88n));return{q:e.d_run(2n,600n),chk:e.d_chk(24576n,77n,88n),sp:[[a,28672],[fb,262144],[p1,24576]],midOk:true};});\n"
+                "const fp9=sweep('R4H3b',6,14,17,15,626875n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(24576);if(a<=0)throw new Error('A');const fb=Number(e.d_init(300n));e.d_run(40n,429n);const p1=Number(e.d_fb2(86016n,61n,62n));e.d_run(2n,623n);const p2=Number(e.d_fb2(69632n,77n,88n));const q=e.d_run(2n,1062n),chk=e.d_chk(69632n,77n,88n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[a,24576],[fb,262144],[p1,86016],[p2,69632]],midOk:u[p1]===61&&u[p1+86015]===62};});\n"
+                "const fp10=sweep('R4H5',8,15,19,16,626313n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(16384);if(a<=0)throw new Error('A');const fb=Number(e.d_init(300n));e.d_run(80n,258n);const p1=Number(e.d_fb2(98304n,71n,72n)),p2=Number(e.d_fb2(163840n,77n,88n));const q=e.d_run(2n,500n),chk=e.d_chk(163840n,77n,88n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[a,16384],[fb,262144],[p1,98304],[p2,163840]],midOk:u[p1]===71&&u[p1+98303]===72};});\n"
+                "const fp11=sweep('R6H1',7,16,23,17,102132n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(40960),b=e.alien_wasm_alloc(512);if(a<=0||b<=0)throw new Error('A');const fb=Number(e.d_init(120n));e.d_run(70n,410n);const p1=Number(e.d_fb2(159744n,77n,88n));return{q:e.d_run(1n,3000n),chk:e.d_chk(159744n,77n,88n),sp:[[a,40960],[b,512],[fb,262144],[p1,159744]],midOk:true};});\n"
+                "const fp12=sweep('R6M1',8,21,28,26,5663412n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(4096);if(a<=0)throw new Error('A');const fb=Number(e.d_init(900n));e.d_run(6n,309n);const p1=Number(e.d_fb2(155648n,41n,42n));e.d_run(2n,773n);const p2=Number(e.d_fb2(106496n,71n,72n));const q=e.d_run(1n,6000n),chk=e.d_chk(106496n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[a,4096],[fb,262144],[p1,155648],[p2,106496]],midOk:u[p1]===41&&u[p1+155647]===42};});\n"
+                "const fp13=sweep('R7H1a',7,16,20,17,102133n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(512);if(a<=0)throw new Error('A');const fb=Number(e.d_init(120n));e.d_run(130n,295n);const p1=Number(e.d_fb2(143360n,41n,42n));e.alien_wasm_free(a,512);e.d_run(2n,865n);const p2=Number(e.d_fb2(61440n,71n,72n));const q=e.d_run(2n,3000n),chk=e.d_chk(61440n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[fb,262144],[p1,143360],[p2,61440]],midOk:u[p1]===41&&u[p1+143359]===42};});\n"
+                "const fp14=sweep('R7H1b',7,15,19,16,5532n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(196608),b=e.alien_wasm_alloc(512);if(a<=0||b<=0)throw new Error('A');const fb=Number(e.d_init(20n));e.d_run(100n,173n);e.alien_wasm_free(a,196608);const p1=Number(e.d_fb2(36864n,41n,42n));e.d_run(2n,300n);return{q:e.d_run(1n,3000n),chk:e.d_chk(36864n,41n,42n),sp:[[b,512],[fb,262144],[p1,36864]],midOk:true};});\n"
+                "const fp15=sweep('R7H1c',7,13,17,14,18813n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(147456);if(a<=0)throw new Error('A');const fb=Number(e.d_init(50n));e.d_run(70n,127n);const p1=Number(e.d_fb2(40960n,41n,42n));e.alien_wasm_free(a,147456);const p2=Number(e.d_fb2(45056n,71n,72n));const q=e.d_run(2n,2000n),chk=e.d_chk(45056n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[fb,262144],[p1,40960],[p2,45056]],midOk:u[p1]===41&&u[p1+40959]===42};});\n"
+                "const fp16=sweep('R8H1a',7,16,20,17,102133n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(512);if(a<=0)throw new Error('A');const fb=Number(e.d_init(120n));e.d_run(130n,296n);const p1=Number(e.d_fb2(143360n,41n,42n));e.alien_wasm_free(a,512);e.d_run(2n,865n);const p2=Number(e.d_fb2(61440n,71n,72n));const q=e.d_run(2n,3000n),chk=e.d_chk(61440n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[fb,262144],[p1,143360],[p2,61440]],midOk:u[p1]===41&&u[p1+143359]===42};});\n"
+                "const fp17=sweep('R8H1b',7,15,19,16,5532n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(196608),b=e.alien_wasm_alloc(512);if(a<=0||b<=0)throw new Error('A');const fb=Number(e.d_init(20n));e.d_run(100n,338n);e.alien_wasm_free(a,196608);const p1=Number(e.d_fb2(36864n,41n,42n));e.d_run(2n,300n);return{q:e.d_run(1n,3000n),chk:e.d_chk(36864n,41n,42n),sp:[[b,512],[fb,262144],[p1,36864]],midOk:true};});\n"
+                "const fp18=sweep('R8H2',7,13,17,14,18813n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(147456);if(a<=0)throw new Error('A');const fb=Number(e.d_init(50n));e.d_run(70n,342n);const p1=Number(e.d_fb2(40960n,41n,42n));e.alien_wasm_free(a,147456);const p2=Number(e.d_fb2(45056n,71n,72n));const q=e.d_run(2n,2000n),chk=e.d_chk(45056n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[fb,262144],[p1,40960],[p2,45056]],midOk:u[p1]===41&&u[p1+40959]===42};});\n"
+                "{const mem=new WebAssembly.Memory({initial:6,maximum:14});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const a1=e.alien_wasm_alloc(57344),a2=e.alien_wasm_alloc(512),fb=Number(e.d_init(160n)),p=e.alien_wasm_alloc(57344),u=new Uint8Array(mem.buffer);\n"
+                "if(a1<=0||a2<=0||p<=0||!allDisj([[a1,57344],[a2,512],[fb,262144],[p,57344]])||u[fb]!==165||u[fb+262143]!==90){console.error('R4H4_FAIL',{a1,a2,fb,p});process.exit(1);}}\n"
+                "const fp19=sweep('SOLH1',8,13,20,16,47085n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(57344);if(a<=0)throw new Error('A');const fb=Number(e.d_init(80n));e.d_run(121n,352n);const p1=Number(e.d_fb2(106496n,41n,42n));e.alien_wasm_free(a,57344);e.d_run(4n,202n);return{q:e.d_run(2n,3392n),chk:e.d_chk(106496n,41n,42n),sp:[[fb,262144],[p1,106496]],midOk:true};});\n"
+                "const fp20=sweep('SOLH2',7,12,18,16,5125n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(147456),b=e.alien_wasm_alloc(512);if(a<=0||b<=0)throw new Error('A');const fb=Number(e.d_init(20n));e.d_run(170n,192n);const p1=Number(e.d_fb2(12288n,41n,42n));e.d_run(2n,899n);e.alien_wasm_free(a,147456);return{q:e.d_run(2n,2592n),chk:e.d_chk(12288n,41n,42n),sp:[[b,512],[fb,262144],[p1,12288]],midOk:true};});\n"
+                "const fp21=sweep('ASTH1a',7,14,20,17,16979n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(4096);if(a<=0)throw new Error('A');const fb=Number(e.d_init(44n));e.d_run(240n,352n);e.alien_wasm_free(a,4096);const p1=Number(e.d_fb2(106496n,41n,42n));e.d_run(4n,379n);return{q:e.d_run(2n,4030n),chk:e.d_chk(106496n,41n,42n),sp:[[fb,262144],[p1,106496]],midOk:true};});\n"
+                "const fp22=sweep('ASTH1b',7,13,19,15,7090n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(69632),b=e.alien_wasm_alloc(512);if(a<=0||b<=0)throw new Error('A');const fb=Number(e.d_init(27n));e.d_run(714n,126n);const p1=Number(e.d_fb2(73728n,41n,42n));e.d_run(3n,299n);e.alien_wasm_free(a,69632);const p2=Number(e.d_fb2(28672n,71n,72n));const q=e.d_run(2n,2352n),chk=e.d_chk(28672n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[b,512],[fb,262144],[p1,73728],[p2,28672]],midOk:u[p1]===41&&u[p1+73727]===42};});\n"
+                "const fp23=sweep('AST3_P281',7,14,20,16,95178n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(4096);if(a<=0)throw new Error('A');const fb=Number(e.d_init(116n));e.d_run(312n,255n);const p1=Number(e.d_fb2(49152n,41n,42n)),p2=Number(e.d_fb2(73728n,71n,72n));const q=e.d_run(2n,2597n),chk=e.d_chk(73728n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[a,4096],[fb,262144],[p1,49152],[p2,73728]],midOk:u[p1]===41&&u[p1+49151]===42};});\n"
+                "const fp24=sweep('AST3_DT113',7,13,17,14,13332n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(4096);if(a<=0)throw new Error('A');const fb=Number(e.d_init(42n));e.d_run(470n,254n);const p1=Number(e.d_fb2(86016n,41n,42n));e.d_run(3n,766n);const p2=Number(e.d_fb2(28672n,71n,72n));const q=e.d_run(2n,1559n),chk=e.d_chk(28672n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[a,4096],[fb,262144],[p1,86016],[p2,28672]],midOk:u[p1]===41&&u[p1+86015]===42};});\n"
+                "const fp25=sweep('AST4_DT421',6,14,19,17,3981n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(69632),b=e.alien_wasm_alloc(512);if(a<=0||b<=0)throw new Error('A');const fb=Number(e.d_init(13n));e.d_run(723n,127n);const p1=Number(e.d_fb2(94208n,41n,42n));e.alien_wasm_free(a,69632);e.d_run(6n,678n);const p2=Number(e.d_fb2(86016n,71n,72n));const q=e.d_run(2n,2967n),chk=e.d_chk(86016n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[b,512],[fb,262144],[p1,94208],[p2,86016]],midOk:u[p1]===41&&u[p1+94207]===42};});\n"
+                "const fp26=sweep('AST4_DT473',6,14,18,16,95573n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(69632),b=e.alien_wasm_alloc(512);if(a<=0||b<=0)throw new Error('A');const fb=Number(e.d_init(116n));e.d_run(417n,227n);e.alien_wasm_free(a,69632);const p1=Number(e.d_fb2(102400n,41n,42n));e.d_run(2n,419n);return{q:e.d_run(2n,2992n),chk:e.d_chk(102400n,41n,42n),sp:[[b,512],[fb,262144],[p1,102400]],midOk:true};});\n"
+                "const fp27=sweep('AST4_DT1116',7,12,16,14,1785n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(4096),b=e.alien_wasm_alloc(512);if(a<=0||b<=0)throw new Error('A');const fb=Number(e.d_init(12n));e.d_run(598n,178n);const p1=Number(e.d_fb2(122880n,41n,42n));e.alien_wasm_free(a,4096);e.d_run(3n,615n);const p2=Number(e.d_fb2(16384n,71n,72n));const q=e.d_run(2n,932n),chk=e.d_chk(16384n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[b,512],[fb,262144],[p1,122880],[p2,16384]],midOk:u[p1]===41&&u[p1+122879]===42};});\n"
+                "const fp28=sweep('AST4_DT1703',7,13,17,15,9960n,(e)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(69632),b=e.alien_wasm_alloc(512);if(a<=0||b<=0)throw new Error('A');const fb=Number(e.d_init(31n));e.d_run(379n,194n);const p1=Number(e.d_fb2(36864n,41n,42n));e.alien_wasm_free(a,69632);e.d_run(3n,388n);return{q:e.d_run(2n,3654n),chk:e.d_chk(36864n,41n,42n),sp:[[b,512],[fb,262144],[p1,36864]],midOk:true};});\n"
+                "const fp29=sweep('AST5_DT1285',8,15,21,17,52715n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(69632);if(a<=0)throw new Error('A');const fb=Number(e.d_init(85n));e.d_run(328n,273n);const p1=Number(e.d_fb2(40960n,41n,42n));e.d_run(2n,680n);const p2=Number(e.d_fb2(32768n,71n,72n));const q=e.d_run(2n,3317n),chk=e.d_chk(32768n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[a,69632],[fb,262144],[p1,40960],[p2,32768]],midOk:u[p1]===41&&u[p1+40959]===42};});\n"
+                "const fp30=sweep('AST5_DT1285b',8,15,21,16,52715n,(e,mem)=>{e.alien_lib_init();const a=e.alien_wasm_alloc(69632);if(a<=0)throw new Error('A');const fb=Number(e.d_init(85n));e.d_run(328n,273n);const p1=Number(e.d_fb2(45056n,41n,42n));e.d_run(2n,680n);const p2=Number(e.d_fb2(24576n,71n,72n));const q=e.d_run(2n,3317n),chk=e.d_chk(24576n,71n,72n),u=new Uint8Array(mem.buffer);return{q,chk,sp:[[a,69632],[fb,262144],[p1,45056],[p2,24576]],midOk:u[p1]===41&&u[p1+45055]===42};});\n"
+                "console.log('DT_MONO_OK fps='+[fp1,fp2,fp3,fp4,fp5,fp6,fp7,fp8,fp9,fp10,fp11,fp12,fp13,fp14,fp15,fp16,fp17,fp18,fp19,fp20,fp21,fp22,fp23,fp24,fp25,fp26,fp27,fp28,fp29,fp30].join('/'));\n"))
+         (e1 (run-audit-case "zero_live_pinned_o2" "-O2" zl-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") zl-js has-node))
+         (e2 (run-audit-case "chd0_hole_multi_ffi_o2" "-O2" hm-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") hm-js has-node))
+         (sp-src
+           (string-join
+             (list "(def- mk-s ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-s (fx- n 1) (fx+ s 7) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3) (fx+ s 4) (fx+ s 5)) a))))"
+                   "(def- sum-s ((xs any) (a i64)) -> i64 (if (null xs) a (let ((v (car xs))) (sum-s (cdr xs) (fx+ a (fx+ (vec-ref v 0) (vec-ref v 5)))))))"
+                   "(def- g-init ((n i64)) -> i64 (!ffi) (progn (ffi-state-set (vec (mk-s n 1 nil) nil)) 1))"
+                   "(def- g-step ((ln i64) (bs i64)) -> i64 (!ffi) (let* ((st (ffi-state-get)) (ol (vec-ref st 0)) (nl (mk-s ln 3 nil))) (ffi-state-set (vec ol nl)) (let ((bg (vec-make bs 7))) (fx+ (fx+ (vec-ref bg 0) (vec-ref bg (fx- bs 1))) (fx+ (sum-s ol 0) (sum-s nl 0))))))"
+                   "(export-c \"g_init\" g-init ((n i64)) -> i64) (export-c \"g_step\" g-step ((ln i64) (bs i64)) -> i64)") "\n"))
+         (sp-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "function runSp(cap,initP){const mem=new WebAssembly.Memory({initial:Math.min(initP,cap),maximum:cap});\n"
+                "const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const pTop=e.alien_wasm_alloc(4064),pHole=e.alien_wasm_alloc(262112),pPinHi=e.alien_wasm_alloc(4064),pOld=e.alien_wasm_alloc(49120),pPinMid=e.alien_wasm_alloc(4064);\n"
+                "const dv=new DataView(mem.buffer),ne=Number(dv.getBigInt64(4096+24,true)),gap=(pPinMid-32)-ne;if(gap>32&&e.alien_wasm_alloc(gap-32)<=0)throw new Error('ALLOC');\n"
+                "if(pTop<=0||pHole<=0||pPinHi<=0||pOld<=0||pPinMid<=0)throw new Error('ALLOC');\n"
+                "e.alien_wasm_free(pOld,49120);e.g_init(240n);e.alien_wasm_free(pHole,262112);const r=e.g_step(120n,27500n);\n"
+                "return{r,pg:mem.buffer.byteLength>>16};}\n"
+                "for(let c=13;c<=17;c++){const x=runSp(c,c);if(x.r<=0n||x.pg!==c){console.error('NEON_H1_FIX',{c,x});process.exit(1);}}\n"
+                "for(let c=14;c<=18;c++){const x=runSp(c,14);if(x.r<=0n||x.pg!==14){console.error('NEON_H1_GROW',{c,x});process.exit(1);}}\n"
+                "console.log('SPLIT_EN_NL_OK fixed=13..17 grow=14p');\n"))
+         (e3 (run-audit-case "dt_mono_reversal_o2" "-O2" dt-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") dt-js has-node))
+         (e4 (run-audit-case "split_en_nl_pos_o2" "-O2" sp-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") sp-js has-node)))
+    (if (and (fx= e1 0) (fx= e2 0) (fx= e3 0) (fx= e4 0)) 0 1)))
+
+;; Shared Wave 13 embedded FFI/GC fuzz harness source (`f_init`, `f_churn`, `f_grow`, `f_drop`, `f_alloc`, `f_free`, `f_mix`, `f_check`).
+(def- wave13-r5-fuzz-src () -> str
+  (string-join
+    (list "(def- mk-l ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-l (fx- n 1) (fx+ s 1) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3)) a))))"
+          "(def- mk-s ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-s (fx- n 1) (fx+ s 7) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3) (fx+ s 4) (fx+ s 5)) a))))"
+          "(def- sum-s ((xs any) (a i64)) -> i64 (if (null xs) a (let ((v (car xs))) (sum-s (cdr xs) (fx+ a (fx+ (vec-ref v 0) (vec-ref v 5)))))))"
+          "(def- stp ((st any) (f i64) (k i64)) -> any (let ((t1 (mk-l k f nil))) (if (null st) st (cons (vec f (fx+ f 1) (fx+ f 2) (fx+ f 3) (fx+ f 4) (fx+ (length t1) 5)) (cdr st)))))"
+          "(def- rf ((st any) (f i64) (n i64) (k i64)) -> any (if (fx= f n) st (rf (stp st f k) (fx+ f 1) n k)))"
+          "(def- app ((a any) (b any)) -> any (if (null a) b (cons (car a) (app (cdr a) b))))"
+          "(def- take ((xs any) (n i64)) -> any (if (or (null xs) (fx= n 0)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))"
+          "(def- f-init ((ssz i64)) -> i64 (!ffi) (progn (ffi-state-set (vec (mk-s ssz 1 nil) nil)) 1))"
+          "(def- f-churn ((n i64) (k i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (st1 (rf (vec-ref s 0) 0 n k))) (ffi-state-set (vec st1 (vec-ref s 1))) (sum-s st1 0)))"
+          "(def- f-grow ((m i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (st1 (app (mk-s m 3 nil) (vec-ref s 0)))) (ffi-state-set (vec st1 (vec-ref s 1))) (length st1)))"
+          "(def- f-drop () -> i64 (!ffi) (let* ((s (ffi-state-get)) (st (vec-ref s 0)) (st1 (take st (fx+ 1 (fxshr (length st) 1))))) (ffi-state-set (vec st1 (vec-ref s 1))) (length st1)))"
+          "(def- f-alloc ((sz i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (b (ffi-alloc-buf sz))) (ffi-write-u8 b 0 (fxand sz 255)) (ffi-write-u8 b (fx- sz 1) 77) (ffi-state-set (vec (vec-ref s 0) (cons (vec b sz) (vec-ref s 1)))) b))"
+          "(def- drop-nth ((xs any) (i i64) (acc any)) -> any (if (null xs) acc (if (fx= i 0) (app acc (cdr xs)) (drop-nth (cdr xs) (fx- i 1) (cons (car xs) acc)))))"
+          "(def- nth-or ((xs any) (i i64)) -> any (if (null xs) nil (if (fx= i 0) (car xs) (nth-or (cdr xs) (fx- i 1)))))"
+          "(def- f-free ((i i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (bs (vec-ref s 1)) (n (length bs))) (if (fx= n 0) 0 (let* ((j (fxmod i n)) (e (nth-or bs j))) (ffi-free-buf (vec-ref e 0) (vec-ref e 1)) (ffi-state-set (vec (vec-ref s 0) (drop-nth bs j nil))) 1))))"
+          "(def- mix ((n i64) (k i64) (sz i64) (acc i64)) -> i64 (!ffi) (if (fx= n 0) acc (let* ((s (ffi-state-get)) (st1 (rf (vec-ref s 0) n (fx+ n 1) k)) (b (ffi-alloc-buf sz))) (ffi-write-u8 b 0 9) (ffi-write-u8 b (fx- sz 1) 9) (let ((ok (fx+ (ffi-read-u8 b 0) (ffi-read-u8 b (fx- sz 1))))) (ffi-free-buf b sz) (ffi-state-set (vec st1 (vec-ref s 1))) (mix (fx- n 1) k sz (fx+ acc ok))))))"
+          "(def- f-mix ((n i64) (k i64) (sz i64)) -> i64 (!ffi) (mix n k sz 0))"
+          "(def- chk ((bs any)) -> i64 (!ffi) (if (null bs) 1 (let* ((e (car bs)) (b (vec-ref e 0)) (sz (vec-ref e 1))) (if (and (fx= (ffi-read-u8 b 0) (fxand sz 255)) (fx= (ffi-read-u8 b (fx- sz 1)) 77)) (chk (cdr bs)) 0))))"
+          "(def- f-check () -> i64 (!ffi) (let ((s (ffi-state-get))) (fx+ (chk (vec-ref s 1)) (fxshl (fxand (sum-s (vec-ref s 0) 0) 1048575) 1))))"
+          "(export-c \"f_init\" f-init ((ssz i64)) -> i64) (export-c \"f_churn\" f-churn ((n i64) (k i64)) -> i64) (export-c \"f_grow\" f-grow ((m i64)) -> i64) (export-c \"f_drop\" f-drop () -> i64)"
+          "(export-c \"f_alloc\" f-alloc ((sz i64)) -> i64) (export-c \"f_free\" f-free ((i i64)) -> i64) (export-c \"f_mix\" f-mix ((n i64) (k i64) (sz i64)) -> i64) (export-c \"f_check\" f-check () -> i64)") "\n"))
+
+;; Wave 13 corpus audits: full-pocket + freed-hole `en > 0` large-object relocation (`initial=maximum=14`),
+;; 18 fixed-seed fz1 + 6-op two-buffer cap-floor witnesses, fz2 cap/GC gates (`107`/`292`/`431`/`464`/`674`/`1195`),
+;; and sustained-mix + mid-run-pin major-GC gates (`60` at `2K..256K`, `200`/`205`/`240`, `i6`, and `hold` cases).
+(def- run-wave13-r5-audit (has-node) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((gh-src
+           (string-join
+             (list "(def- mk-s ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-s (fx- n 1) (fx+ s 7) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3) (fx+ s 4) (fx+ s 5)) a))))"
+                   "(def- sum-s ((xs any) (a i64)) -> i64 (if (null xs) a (let ((v (car xs))) (sum-s (cdr xs) (fx+ a (fx+ (vec-ref v 0) (vec-ref v 5)))))))"
+                   "(def- g-init ((n i64)) -> i64 (!ffi) (progn (ffi-state-set (mk-s n 1 nil)) 1))"
+                   "(def- g-big ((sz i64)) -> i64 (!ffi) (let* ((v (vec-make sz 42)) (st (ffi-state-get))) (fx+ (fx+ (vec-ref v 0) (vec-ref v (fx- sz 1))) (sum-s st 0))))"
+                   "(export-c \"g_init\" g-init ((n i64)) -> i64) (export-c \"g_big\" g-big ((sz i64)) -> i64)") "\n"))
+         (gh-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "for(const sz of [8000n,11000n,14000n,17000n,20000n]){const mem=new WebAssembly.Memory({initial:14,maximum:14});\n"
+                "const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const pTop=e.alien_wasm_alloc(131040),pHole=e.alien_wasm_alloc(262112),pPin=e.alien_wasm_alloc(49120);\n"
+                "if(pTop<=0||pHole<=0||pPin<=0){console.error('GH1_ALLOC',{sz,pTop,pHole,pPin});process.exit(1);}\n"
+                "e.g_init(886n);e.alien_wasm_free(pHole,262112);\n"
+                "const r=e.g_big(sz);if(r!==5495056n){console.error('GH1_VAL',{sz,r});process.exit(1);}}\n"
+                "console.log('GEM_H1_OK sizes=5');\n"))
+         (fz-src (wave13-r5-fuzz-src))
+         (fz-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "function isOom(e,ex,mem){if(!(e instanceof WebAssembly.RuntimeError&&/unreachable/i.test(String(e))))return false;const p=Number(ex.alien_last_error());if(!p)return false;const u=new Uint8Array(mem.buffer);let s='';for(let i=p;i<u.length&&u[i];i++)s+=String.fromCharCode(u[i]);return /Out of memory/.test(s);}\n"
+                "function rng(seed){let x=seed>>>0||1;return()=>{x^=x<<13;x>>>=0;x^=x>>>17;x^=x<<5;x>>>=0;return x;};}\n"
+                "function genOps(seed){const r=rng(seed*2654435761),ops=[['init',20+r()%400]],n=8+r()%20;for(let i=0;i<n;i++){const t=r()%10;if(t<4)ops.push(['churn',10+r()%150,20+r()%300]);else if(t<6)ops.push(['alloc',[4096,8192,16384,32768,65536,98304,131072,196608,262144][r()%9]-(r()%2)*16]);else if(t<8)ops.push(['free',r()%8]);else ops.push(['grow',10+r()%200]);}ops.push(['churn',50,200]);return ops;}\n"
+                "const cases=[[9,23,1579817n],[11,8,1265275n],[17,15,64433n],[27,14,1275567n],[100,12,649145n],[143,15,1165283n],[219,9,425249n],[247,14,943301n],[252,14,1975413n],[274,14,2021609n],[275,20,52603n],[294,20,1674627n],[302,18,1580183n],[319,14,136213n],[322,9,961123n],[331,16,1539053n],[382,13,78539n],[1517,13,325447n]];\n"
+                "let fpSum=0;\n"
+                "for(const [seed,maxFp,wantChk] of cases){const ops=genOps(seed);let fp=null;for(let c=Math.max(7,maxFp-4);c<=maxFp+2;c++){const mem=new WebAssembly.Memory({initial:Math.min(6,c),maximum:c});const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "try{e.alien_lib_init();for(const o of ops){if(o[0]==='init')e.f_init(BigInt(o[1]));else if(o[0]==='churn')e.f_churn(BigInt(o[1]),BigInt(o[2]));else if(o[0]==='alloc')e.f_alloc(BigInt(o[1]));else if(o[0]==='free')e.f_free(BigInt(o[1]));else e.f_grow(BigInt(o[1]));}\n"
+                "const chk=e.f_check();if(chk!==wantChk){console.error('FZ_CHK',{seed,c,chk,wantChk});process.exit(1);}if(fp===null)fp=c;}catch(err){if(!isOom(err,e,mem)){console.error('FZ_NON_OOM',{seed,c,err:String(err)});process.exit(1);}if(fp!==null){console.error('FZ_NONMONO',{seed,c,fp});process.exit(1);}}}\n"
+                "if(fp===null||fp>maxFp){console.error('FZ_FP',{seed,fp,maxFp});process.exit(1);}fpSum+=fp;}\n"
+                "{const ops6=[['init',255],['churn',1390,306],['alloc',86000],['churn',64,144],['alloc',212976],['churn',50,200]];let fp6=null;\n"
+                "for(let c=10;c<=15;c++){const mem=new WebAssembly.Memory({initial:6,maximum:c}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "try{e.alien_lib_init();for(const o of ops6){if(o[0]==='init')e.f_init(BigInt(o[1]));else if(o[0]==='churn')e.f_churn(BigInt(o[1]),BigInt(o[2]));else e.f_alloc(BigInt(o[1]));}\n"
+                "const chk=e.f_check();if(chk!==903733n){console.error('FZ6_CHK',{c,chk});process.exit(1);}if(fp6===null)fp6=c;}catch(err){if(!isOom(err,e,mem)){console.error('FZ6_ERR',{c,err:String(err)});process.exit(1);}if(fp6!==null){console.error('FZ6_NM',{c,fp6});process.exit(1);}}}\n"
+                "if(fp6===null||fp6>12){console.error('AST_H2_6OP',{fp6});process.exit(1);}}\n"
+                "const SZ2=[64,300,1000,1024,1500,2048,3000,4096,6000,8192,20000,32768,50000,65536,100000,131072,200000,262144,300000];\n"
+                "function gen2(seed){const r=rng((seed*2246822519+374761393)>>>0),ops=[['init',10+r()%600]],n=6+r()%26;for(let i=0;i<n;i++){const t=r()%16;if(t<4)ops.push(['churn',5+r()%200,10+r()%400]);else if(t<7)ops.push(['alloc',SZ2[r()%SZ2.length]]);else if(t<9)ops.push(['free',r()%10]);else if(t<11)ops.push(['grow',5+r()%300]);else if(t<12)ops.push(['drop']);else if(t<14)ops.push(['mix',5+r()%60,20+r()%250,SZ2[r()%10]]);else ops.push(['halloc',SZ2[r()%SZ2.length]]);}ops.push(['churn',40,200]);return ops;}\n"
+                "let fp1195=null,fp292=null,fp431=null;for(const [sd,lo,hi,maxFp,tag] of [[1195,16,23,18,'SOL_H3_1195'],[292,13,20,15,'AST3_FZ292'],[431,14,20,16,'AST4_FZ431']]){let fp=null;for(let c=lo;c<=hi;c++){const mem=new WebAssembly.Memory({initial:6,maximum:c}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;const hs=[];let ok=true;try{e.alien_lib_init();for(const o of gen2(sd)){if(o[0]==='init')e.f_init(BigInt(o[1]));else if(o[0]==='churn')e.f_churn(BigInt(o[1]),BigInt(o[2]));else if(o[0]==='alloc')e.f_alloc(BigInt(o[1]));else if(o[0]==='free')e.f_free(BigInt(o[1]));else if(o[0]==='grow')e.f_grow(BigInt(o[1]));else if(o[0]==='drop')e.f_drop();else if(o[0]==='mix')e.f_mix(BigInt(o[1]),BigInt(o[2]),BigInt(o[3]));else{const p=e.alien_wasm_alloc(o[1]);if(p<=0){ok=false;break;}if(hs.length>2){const q=hs.shift();e.alien_wasm_free(q[0],q[1]);}hs.push([p,o[1]]);}}}catch(err){if(!isOom(err,e,mem)){console.error(tag+'_ERR',{c,err:String(err)});process.exit(1);}ok=false;}if(ok){if(fp===null)fp=c;}else if(fp!==null){console.error(tag+'_NM',{c,fp});process.exit(1);}}if(fp===null||fp>maxFp){console.error(tag,{fp,maxFp});process.exit(1);}if(sd===1195)fp1195=fp;else if(sd===292)fp292=fp;else fp431=fp;}\n"
+                "const reqA=(e,n,t)=>{const p=e.alien_wasm_alloc(n);if(p<=0){console.error(t+'_ALLOC',{n,p});process.exit(1);}return p;};\n"
+                "for(const [sz,lim] of [[2048n,45],[45056n,45],[65535n,350],[65536n,350],[131072n,350],[262144n,350]]){const mem=new WebAssembly.Memory({initial:6,maximum:64}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();reqA(e,4096,'OPUS_H1');reqA(e,512,'OPUS_H1');e.f_init(60n);e.f_alloc(262144n);e.f_churn(600n,200n);\n"
+                "const m0=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));e.f_mix(300n,200n,sz);e.f_mix(300n,200n,sz);e.f_mix(300n,200n,sz);\n"
+                "const dm=Number(new DataView(mem.buffer).getBigInt64(4096+152,true))-m0;if(dm>lim){console.error('OPUS_H1_STORM',{sz:Number(sz),dm,lim});process.exit(1);}}\n"
+                "for(const [ss,k,sz,cap,fa,ch,gr,bs,maxTot,maxLate,wantChk,tag] of [[240n,240n,65536n,64,262144n,600n,0n,12,1200,100,800187n,'AST6_H1_240'],[205n,200n,65535n,64,262144n,600n,0n,12,900,80,583037n,'AST6_H1_205'],[200n,200n,61440n,64,262144n,600n,0n,12,950,80,554827n,'AST6_H1_200'],[240n,240n,65536n,18,262144n,600n,0n,5,1350,315,800187n,'AST6_C18_240'],[240n,240n,65536n,20,262144n,600n,0n,5,600,100,800187n,'AST6_C20_240'],[205n,200n,65535n,18,262144n,600n,0n,5,900,205,583037n,'AST6_C18_205'],[205n,200n,65535n,20,262144n,600n,0n,5,450,80,583037n,'AST6_C20_205'],[230n,200n,262144n,16,229376n,595n,50n,6,3400,610,769005n,'AST6_I6']]){\n"
+                "const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();reqA(e,4096,tag);reqA(e,512,tag);e.f_init(ss);e.f_alloc(fa);e.f_churn(ch,200n);\n"
+                "let prev=Number(new DataView(mem.buffer).getBigInt64(4096+152,true)),tot=0,late=0;\n"
+                "for(let b=0;b<bs;b++){if(b===2&&gr>0n)e.f_grow(gr);if(e.f_mix(300n,k,sz)!==5400n){console.error(tag+'_MIX',{b});process.exit(1);}const cur=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));const d=cur-prev;tot+=d;if(b>=bs-3&&d>late)late=d;prev=cur;}\n"
+                "const chk=e.f_check();if((wantChk!==null&&chk!==wantChk)||tot>maxTot||late>maxLate){console.error(tag,{tot,maxTot,late,maxLate,chk,wantChk});process.exit(1);}}\n"
+                "for(const [ss,k,sz,alt,cap,fa,pre,gch,gr,hch,hold,bs,mn,maxTot,maxLate,wantChk,tag] of [[192n,200n,98304n,0n,32,262144n,840n,2,0n,2,65536,12,300n,420,10,511147n,'AST7_HOLD_192'],[192n,200n,98304n,0n,32,262144n,840n,2,0n,2,28672,12,300n,420,10,511147n,'AST8_H1_192_28K'],[60n,180n,45056n,0n,21,258048n,600n,3,140n,3,28672,12,300n,320,10,321085n,'AST8_H1_60_28K'],[135n,240n,4096n,0n,22,229376n,1200n,0,210n,0,81920,6,300n,35,8,867891n,'AST8_H2_135_22P'],[230n,240n,45056n,0n,23,258048n,840n,3,0n,3,65536,6,300n,35,8,734667n,'AST8_H2_230_23P'],[80n,240n,65536n,0n,64,262144n,600n,0,0n,0,28672,5,300n,290,36,87867n,'AST8_M1_80_28K'],[80n,240n,65536n,0n,64,262144n,600n,0,0n,0,30720,5,300n,290,36,87867n,'AST9_M1_80_30K'],[80n,240n,65536n,0n,64,262144n,600n,0,0n,0,32736,5,300n,290,36,87867n,'AST9_M1_80_32736'],[79n,240n,65536n,0n,64,262144n,600n,0,0n,0,32736,5,300n,290,36,85669n,'AST10_M1_79_32736'],[80n,240n,65536n,0n,64,262144n,600n,0,0n,0,32737,5,300n,720,145,87867n,'AST9_M1_80_32737'],[80n,240n,262144n,0n,16,262144n,575n,0,100n,0,28672,6,300n,1700,260,227431n,'AST7_HOLD_80'],[247n,240n,81920n,0n,23,262144n,1150n,1,140n,1,65536,12,300n,420,15,1119815n,'AST7_HOLD_247'],[60n,200n,131072n,0n,64,262144n,600n,0,0n,0,32768,5,300n,620,125,49147n,'AST7_HOLD_60'],[206n,240n,73728n,0n,32,258048n,1200n,1,27n,1,81920,6,300n,150,10,599007n,'AST9_H1_PH1_463'],[243n,200n,65536n,0n,23,245760n,840n,1,50n,1,65535,6,300n,200,10,854727n,'AST9_H2_PH1_493'],[192n,220n,262144n,28673n,21,229376n,1200n,1,180n,1,0,6,300n,450,35,961645n,'AST9_H2_PH2_405'],[247n,240n,32768n,0n,20,262144n,600n,2,140n,4,65536,12,300n,60,10,1119815n,'OPUS8_247_32K'],[60n,200n,98304n,0n,64,262144n,600n,2,140n,4,28672,12,300n,500,10,321165n,'OPUS8_60_96K'],[80n,240n,32768n,0n,20,262144n,600n,2,100n,1,32768,12,300n,120,10,226365n,'OPUS8_80_32K'],[60n,240n,81920n,0n,20,262144n,600n,2,140n,1,32768,12,300n,400,10,321325n,'OPUS9_60_80K_C20'],[80n,240n,32768n,0n,20,262144n,600n,2,140n,1,65536,12,300n,400,10,359965n,'OPUS9_80_32K_C20'],[247n,240n,81920n,0n,20,262144n,600n,2,140n,4,65536,12,300n,1500,20,1119815n,'OPUS9_247_80K_C20'],[251n,240n,81920n,0n,20,262144n,600n,2,140n,4,65536,12,300n,400,15,1147591n,'AST10_251_80K_C20'],[40n,180n,49152n,0n,40,131072n,300n,2,200n,2,16384,24,150n,120,5,578045n,'OPUS10_A_C40'],[100n,180n,49152n,0n,18,262144n,450n,2,0n,6,16384,24,150n,160,5,137587n,'OPUS10_B_C18'],[40n,260n,24576n,0n,18,262144n,450n,2,200n,6,16384,24,150n,120,5,578365n,'OPUS10_C_C18']]){\n"
+                "const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "const pins=[],stamp=(p,s,k)=>{if(p<=0){console.error(tag+'_PIN0',{p,s});process.exit(1);}const u=new Uint8Array(mem.buffer);for(let i=0;i<s;i+=251)u[p+i]=(k+i)&255;u[p+s-1]=(k+97)&255;pins.push([p,s,k]);};\n"
+                "const vfy=()=>{const u=new Uint8Array(mem.buffer);for(const [p,s,k] of pins){for(let i=0;i<s;i+=251)if(u[p+i]!==((k+i)&255))return false;if(u[p+s-1]!==((k+97)&255))return false;}return true;};\n"
+                "e.alien_lib_init();const p1=reqA(e,4096,tag),p2=reqA(e,512,tag);stamp(p1,4096,37);stamp(p2,512,53);e.f_init(ss);if(Number(e.f_alloc(fa))<=0){console.error(tag+'_FA');process.exit(1);}e.f_churn(pre,200n);\n"
+                "let prev=Number(new DataView(mem.buffer).getBigInt64(4096+152,true)),tot=0,late=0;\n"
+                "for(let b=0;b<bs;b++){if(b===gch&&gr>0n)e.f_grow(gr);if(b===hch&&hold>0){const ph=e.alien_wasm_alloc(hold);if(ph<=0){console.error(tag+'_PIN',{b});process.exit(1);}stamp(ph,hold,113);}const bsz=(alt>0n&&(b&1))?alt:sz;if(e.f_mix(mn,k,bsz)!==18n*mn||!vfy()){console.error(tag+'_MIX',{b});process.exit(1);}const cur=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));const d=cur-prev;tot+=d;if(b>=bs-3&&d>late)late=d;prev=cur;}\n"
+                "const chk=e.f_check();if(chk!==wantChk||tot>maxTot||late>maxLate||!vfy()){console.error(tag,{tot,maxTot,late,maxLate,chk,wantChk});process.exit(1);}}\n"
+                "for(const [seed,kOv,maxGc,maxPost,wantChk] of [[674,null,100,65,501489n],[107,null,280,165,1917479n],[107,236,410,165,1917705n],[107,237,415,165,1917707n],[107,296,480,165,1917825n],[107,303,485,165,1917839n],[464,null,275,200,1466919n],[464,304,420,200,1466919n],[464,426,280,200,1466919n],[464,429,530,195,1466919n]]){\n"
+                "const ops=gen2(seed);if(kOv!==null)ops.find(o=>o[0]==='churn')[2]=kOv;\n"
+                "const mem=new WebAssembly.Memory({initial:6,maximum:64}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const hs=[];let afterC1=null;\n"
+                "for(const o of ops){if(o[0]==='init')e.f_init(BigInt(o[1]));else if(o[0]==='churn'){e.f_churn(BigInt(o[1]),BigInt(o[2]));if(afterC1===null){const dv=new DataView(mem.buffer);afterC1=Number(dv.getBigInt64(4096+144,true)+dv.getBigInt64(4096+152,true));}}\n"
+                "else if(o[0]==='alloc')e.f_alloc(BigInt(o[1]));else if(o[0]==='free')e.f_free(BigInt(o[1]));else if(o[0]==='grow')e.f_grow(BigInt(o[1]));else if(o[0]==='drop')e.f_drop();else if(o[0]==='mix')e.f_mix(BigInt(o[1]),BigInt(o[2]),BigInt(o[3]));\n"
+                "else{const p=e.alien_wasm_alloc(o[1]);if(p<=0){console.error('FZ2_HA',{seed,kOv});process.exit(1);}if(hs.length>2){const q=hs.shift();e.alien_wasm_free(q[0],q[1]);}hs.push([p,o[1]]);}}\n"
+                "const chk=e.f_check(),dv=new DataView(mem.buffer),gc=Number(dv.getBigInt64(4096+144,true)+dv.getBigInt64(4096+152,true)),post=gc-afterC1;\n"
+                "if(chk!==wantChk||gc>maxGc||post>maxPost){console.error('FZ2_STORM',{seed,kOv,chk,wantChk,gc,maxGc,post,maxPost});process.exit(1);}}\n"
+                "for(const [cap,bigSz,maxPg,tag] of [[64,104857600,20,'R11_H1_FAIL_64'],[256,104857600,20,'R11_H1_FAIL_256'],[1024,104857600,20,'R11_H1_FAIL_1024'],[4096,314572800,20,'R11_H1_FAIL_4096']]){\n"
+                "const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const p1=reqA(e,4096,tag),p2=reqA(e,512,tag);new Uint8Array(mem.buffer)[p1]=91;new Uint8Array(mem.buffer)[p2]=73;\n"
+                "e.f_init(79n);if(Number(e.f_alloc(262144n))<=0){console.error(tag+'_FA');process.exit(1);}e.f_churn(600n,200n);const p3=reqA(e,32736,tag);new Uint8Array(mem.buffer)[p3]=59;e.f_mix(30n,240n,65536n);\n"
+                "if(e.alien_wasm_alloc(bigSz)!==0){console.error(tag+'_NONZERO');process.exit(1);}e.f_churn(100n,200n);\n"
+                "const pg=mem.buffer.byteLength>>16,chk=e.f_check(),u=new Uint8Array(mem.buffer);\n"
+                "if(pg>maxPg||chk!==85785n||u[p1]!==91||u[p2]!==73||u[p3]!==59){console.error(tag,{pg,maxPg,chk});process.exit(1);}}\n"
+                "{for(const g of [false,true]){const mem=new WebAssembly.Memory({initial:6,maximum:136}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();reqA(e,4096,'R13_8M');reqA(e,512,'R13_8M');e.f_init(60n);e.f_alloc(262144n);e.f_churn(600n,200n);e.f_mix(300n,200n,131072n);e.f_mix(300n,200n,131072n);e.f_free(0n);e.f_grow(200n);e.f_churn(50n,200n);\n"
+                "const m0=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));\n"
+                "if(g){if(Number(e.f_alloc(8388608n))<=0){console.error('R13_8M_G');process.exit(1);}}else{const b8=reqA(e,8388608,'R13_8M_H');e.alien_wasm_free(b8,8388608);}\n"
+                "const m1=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));if(m1<=m0){console.error('R13_8M_NORETRY',{g,m0,m1});process.exit(1);}\n"
+                "if(g)e.f_free(0n);e.f_churn(100n,200n);const dm=Number(new DataView(mem.buffer).getBigInt64(4096+152,true))-m1;if(dm>15){console.error('R13_8M_STORM',{g,dm});process.exit(1);}}}\n"
+                "{for(const g of [false,true]){const mem=new WebAssembly.Memory({initial:6,maximum:16}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const p1=reqA(e,4096,'R13_512K'),p2=reqA(e,512,'R13_512K');new Uint8Array(mem.buffer)[p1]=83;new Uint8Array(mem.buffer)[p2]=41;\n"
+                "e.f_init(60n);e.f_alloc(262144n);e.f_churn(600n,200n);e.f_mix(300n,200n,131072n);e.f_mix(300n,200n,131072n);e.f_free(0n);e.f_grow(200n);e.f_churn(50n,200n);\n"
+                "const m0=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));\n"
+                "if(g){if(Number(e.f_alloc(524288n))<=0){console.error('R13_512K_G');process.exit(1);}e.f_free(0n);}else{const p=reqA(e,524288,'R13_512K_H');e.alien_wasm_free(p,524288);}\n"
+                "const m1=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));if(m1<=m0){console.error('R13_512K_NORETRY',{g,m0,m1});process.exit(1);}\n"
+                "for(let i=0;i<5;i++)e.f_churn(1000n,200n);const dm=Number(new DataView(mem.buffer).getBigInt64(4096+152,true))-m1,chk=e.f_check(),u=new Uint8Array(mem.buffer);\n"
+                "if(dm>35||chk!==607561n||u[p1]!==83||u[p2]!==41){console.error('R13_512K_STORM',{g,dm,chk});process.exit(1);}}}\n"
+                "{for(const [seq,preS,gap,wantChk,tag] of [[[[false,524288]],0,16,1303593n,'h16'],[[[true,524288]],0,16,1303593n,'g16'],[[[false,524288],[true,458752]],0,16,1303593n,'alt16'],[[[false,524288]],4096,16,1303593n,'int_h'],[[[true,524288]],4096,16,1303593n,'int_g'],[[[false,524288]],0,6,1303573n,'sh_h6'],[[[true,524288]],0,6,1303573n,'sh_g6'],[[[false,524288]],0,5,1303571n,'sh_h5'],[[[false,524288]],0,7,1303575n,'sh_h7'],[[[false,524288],[true,458752]],-1,16,1303593n,'pair16'],[[[false,524288],[false,147456],[false,147456],[false,147456]],-1,4,1303569n,'b_144'],[[[false,524288],[false,524288],[false,524288],[false,524288]],-1,4,1303569n,'b_512']]){const mem=new WebAssembly.Memory({initial:6,maximum:16}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const p1=reqA(e,4096,tag),p2=reqA(e,512,tag);new Uint8Array(mem.buffer)[p1]=83;new Uint8Array(mem.buffer)[p2]=41;\n"
+                "e.f_init(60n);e.f_alloc(262144n);e.f_churn(600n,200n);e.f_mix(300n,200n,131072n);e.f_mix(300n,200n,131072n);e.f_free(0n);e.f_grow(300n);e.f_churn(50n,200n);\n"
+                "const m0=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));let prev=m0,retries=0;\n"
+                "for(let i=0;i<128;i++){if(preS>0){const q=reqA(e,preS,'R16_PRE_'+tag);e.alien_wasm_free(q,preS);}\n"
+                "const run=preS<0?seq:[seq[i%seq.length]];for(const [g,n] of run){if(g){if(Number(e.f_alloc(BigInt(n)))<=0){console.error('R16_REARM_G',tag,i);process.exit(1);}e.f_free(0n);}else{const p=reqA(e,n,'R16_REARM_H_'+tag);e.alien_wasm_free(p,n);}}\n"
+                "const m1=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));if(m1>prev)retries++;e.f_churn(BigInt(gap),200n);prev=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));}\n"
+                "const dm=prev-m0,chk=e.f_check(),u=new Uint8Array(mem.buffer);if(retries<120||dm>275||chk!==wantChk||u[p1]!==83||u[p2]!==41){console.error('R16_REARM_STORM',{tag,retries,dm,chk,wantChk});process.exit(1);}}}\n"
+                "{const mem=new WebAssembly.Memory({initial:6,maximum:15}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();const p1=reqA(e,4096,'R16_H3'),p2=reqA(e,512,'R16_H3');new Uint8Array(mem.buffer)[p1]=83;new Uint8Array(mem.buffer)[p2]=41;\n"
+                "e.f_init(60n);e.f_alloc(262144n);e.f_churn(600n,200n);e.f_mix(300n,200n,131072n);e.f_mix(300n,200n,131072n);e.f_free(0n);e.f_grow(200n);e.f_churn(50n,200n);\n"
+                "const m0=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));let prev=m0,retries=0;\n"
+                "for(let i=0;i<128;i++){if(Number(e.f_alloc(524288n))<=0){console.error('R16_H3_G',i);process.exit(1);}e.f_free(0n);const m1=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));if(m1>prev)retries++;e.f_churn(2n,200n);prev=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));}\n"
+                "const dm=prev-m0,chk=e.f_check(),u=new Uint8Array(mem.buffer);if(dm>400||chk!==605565n||u[p1]!==83||u[p2]!==41){console.error('R16_H3_CAP15',{retries,dm,chk});process.exit(1);}}\n"
+                "{const mk=(cap,gr)=>{const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;e.alien_lib_init();reqA(e,4096,'MK');reqA(e,512,'MK');e.f_init(60n);e.f_alloc(262144n);e.f_churn(600n,200n);e.f_mix(300n,200n,131072n);e.f_mix(300n,200n,131072n);e.f_free(0n);e.f_grow(BigInt(gr));e.f_churn(50n,200n);return [e,()=>Number(new DataView(mem.buffer).getBigInt64(4096+152,true))];};\n"
+                "{const [e,mj]=mk(15,300),m0=mj();for(let i=0;i<64;i++){e.f_alloc(524288n);e.f_free(0n);e.f_churn(2n,400n);}const dm=mj()-m0,chk=e.f_check();if(dm>140||chk!==1303965n){console.error('R17_H1_OOM',{dm,chk});process.exit(1);}}\n"
+                "{const [e,mj]=mk(15,300),m0=mj();for(let i=0;i<384;i++){e.f_alloc(524288n);e.f_free(0n);e.f_churn(1n,400n);}const dm=mj()-m0,chk=e.f_check();if(dm>790||chk!==1303963n){console.error('R17_H2_REFILL',{dm,chk});process.exit(1);}}\n"
+                "{const [e,mj]=mk(15,300),m0=mj();for(let i=0;i<128;i++){e.f_alloc(i%2===0?524288n:520192n);e.f_free(0n);e.f_churn(1n,400n);}const dm=mj()-m0,chk=e.f_check();if(dm>275||chk!==1303963n){console.error('R17_H2_ALT',{dm,chk});process.exit(1);}}\n"
+                "{const [e,mj]=mk(16,360);for(let i=0;i<9;i++){const sz=i%2===0?524288:278528,p=e.alien_wasm_alloc(sz);if(p<=0){console.error('R17_H3_A',i);process.exit(1);}e.alien_wasm_free(p,sz);e.f_churn(BigInt([1,1,8][i%3]),226n);}const m0=mj();for(let k=0;k<5;k++)e.f_churn(1000n,226n);const dm=mj()-m0,chk=e.f_check();if(dm>35||chk!==1858813n){console.error('R17_H3_IDLE',{dm,chk});process.exit(1);}}\n"
+                "{for(const [gaps,want] of [[[4,2],1303565n],[[10,2],1303565n],[[6,1],1303563n]]){const [e,mj]=mk(15,300),m0=mj();for(let i=0;i<256;i++){e.f_alloc(524288n);e.f_free(0n);e.f_churn(BigInt(gaps[i%2]),200n);}const dm=mj()-m0,chk=e.f_check();if(dm>530||chk!==want){console.error('R18_H4_ALT_GAP',{gaps,dm,chk});process.exit(1);}}}\n"
+                "{for(const [gaps,want] of [[[1,2],778333n],[[1,3],778335n]]){const [e,mj]=mk(15,450),m0=mj();for(let i=0;i<256;i++){const p=e.alien_wasm_alloc(475136);if(p<=0){console.error('R18_H5_A',i);process.exit(1);}e.alien_wasm_free(p,475136);e.f_churn(BigInt(gaps[i%2]),160n);}const dm=mj()-m0,chk=e.f_check();if(dm>530||chk!==want){console.error('R18_H5_RELOC',{gaps,dm,chk});process.exit(1);}}}\n"
+                "{const [e,mj]=mk(20,475),m0=mj();for(let i=0;i<10;i++){if(Number(e.f_alloc(851968n))<=0){console.error('R19_H2_A',i);process.exit(1);}e.f_free(0n);e.f_churn(2n,220n);}const dm=mj()-m0,chk=e.f_check();if(dm>45||chk!==1101703n){console.error('R19_H2_832K',{dm,chk});process.exit(1);}}\n"
+                "{const [e,mj]=mk(15,300),m0=mj();for(let i=0;i<256;i++){if(i%2===0){e.f_alloc(524288n);e.f_free(0n);}else{const p=e.alien_wasm_alloc(147456);if(p<=0){console.error('R19_H4_A',i);process.exit(1);}e.alien_wasm_free(p,147456);}e.f_churn(BigInt([4,2][i%2]),200n);}const dm=mj()-m0,chk=e.f_check();if(dm>530||chk!==1303565n){console.error('R19_H4_512_144',{dm,chk});process.exit(1);}}\n"
+                "{const [e,mj]=mk(16,400),m0=mj();for(let i=0;i<256;i++){const p=e.alien_wasm_alloc(524288);if(p<=0){console.error('R19_H5_A',i);process.exit(1);}e.alien_wasm_free(p,524288);e.f_churn(6n,200n);}const dm=mj()-m0,chk=e.f_check();if(dm>530||chk!==184421n){console.error('R19_H5_16_400',{dm,chk});process.exit(1);}}\n"
+                "{for(const [tag,cap,gr,g,sz,k,gaps,n,mx,want] of [['R20_475_220',16,475,true,524288,220n,[1],256,80,1101701n],['R20_475_104',16,475,true,524288,104n,[1,2],256,95,1101471n],['R20_400_400',16,400,false,524288,400n,[10],256,530,184829n]]){const [e,mj]=mk(cap,gr),m0=mj();for(let i=0;i<n;i++){if(g){if(Number(e.f_alloc(BigInt(sz)))<=0){console.error(tag+'_A',i);process.exit(1);}e.f_free(0n);}else{const p=e.alien_wasm_alloc(sz);if(p<=0){console.error(tag+'_A',i);process.exit(1);}e.alien_wasm_free(p,sz);}e.f_churn(BigInt(gaps[i%gaps.length]),k);}const dm=mj()-m0,chk=e.f_check();if(dm>mx||chk!==want){console.error(tag,{dm,mx,chk,want});process.exit(1);}}}\n"
+                "{for(const [tag,cap,ss,fa,ch,ops,tail,maxLate,want] of [['R20_OPUS_13239',25,377n,65536n,450n,[['hold',30000],['mix',276,169,16384],['mix',72,94,2048],['hold',150000],['mix',149,349,12000],['drop'],['mix',285,193,1025],['mix',202,126,65536],['alloc',196608],['mix',243,271,8192],['mix',68,347,16384],['alloc',1025],['mix',285,90,16384],['hold',49152],['mix',256,61,30000],['alloc',4097],['mix',266,298,8192],['mix',92,61,65536],['drop'],['mix',138,338,8192],['grow',177],['mix',297,144,30000],['mix',218,186,70000],['mix',266,157,98304],['drop'],['mix',190,111,8192],['hfree'],['mix',291,280,4097]],[291n,280n,4097n],4,412925n],['R20_OPUS_15641',20,244n,262144n,328n,[['mix',254,156,57344],['alloc',65536],['mix',298,62,40000],['hfree'],['mix',136,164,4097],['mix',163,322,98304],['hold',196608],['mix',140,91,131072],['mix',163,159,49152],['drop'],['mix',174,133,70000],['hfree'],['mix',200,69,2048],['hold',30000],['mix',158,352,30000],['grow',126],['mix',234,134,4097],['mix',150,128,131072],['drop'],['mix',152,184,24576],['hold',70000],['mix',90,329,150000],['mix',85,177,196608],['hold',1025],['mix',175,352,196608]],[175n,352n,196608n],45,220445n]]){const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;e.alien_lib_init();reqA(e,4096,tag);reqA(e,512,tag);e.f_init(ss);e.f_alloc(fa);e.f_churn(ch,200n);const hs=[];for(const [op,...q] of ops){if(op==='hold')hs.push([reqA(e,q[0],tag),q[0]]);else if(op==='hfree'){if(hs.length){const x=hs.shift();e.alien_wasm_free(x[0],x[1]);}}else e['f_'+op](...q.map(BigInt));}const mj=()=>Number(new DataView(mem.buffer).getBigInt64(4096+152,true));let lt=0;for(let k=0;k<20;k++){const b=mj();e.f_mix(tail[0],tail[1],tail[2]);const d=mj()-b;if(k>=16&&d>lt)lt=d;}const chk=e.f_check();if(lt>maxLate||chk!==want){console.error(tag,{lt,maxLate,chk,want});process.exit(1);}}}\n"
+                "{for(const [cap,n,r,mx,ml] of [[30,20,56n,10,2],[42,24,300n,50,4],[64,20,56n,10,2],[128,20,56n,10,2]]){const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;e.alien_lib_init();const hs=[[reqA(e,4096,'R19_4969'),4096],[reqA(e,512,'R19_4969'),512]];e.f_init(185n);e.f_alloc(262144n);e.f_churn(505n,200n);for(const [op,...q] of [['alloc',4097],['mix',74,268,98304],['mix',177,183,8192],['hold',12000],['mix',241,322,4097],['mix',261,137,196608],['grow',155],['mix',209,219,70000],['hold',150000],['mix',157,302,131072],['hfree'],['mix',247,348,40000],['hold',12000],['mix',123,331,30000],['alloc',8192],['mix',229,306,30000],['hold',1025],['mix',203,234,40000],['hold',2048],['mix',56,264,70000]]){if(op==='hold')hs.push([reqA(e,q[0],'R19_4969'),q[0]]);else if(op==='hfree'){const [p,s]=hs.splice(2,1)[0];e.alien_wasm_free(p,s);}else e['f_'+op](...q.map(BigInt));}const mj=()=>Number(new DataView(mem.buffer).getBigInt64(4096+152,true)),m0=mj();let lt=0;for(let k=0;k<n;k++){const b=mj();e.f_mix(r,264n,70000n);lt=mj()-b;}const dm=mj()-m0,chk=e.f_check();if(dm>mx||lt>ml||chk!==808067n){console.error('R19_H3_4969',{cap,dm,lt,chk});process.exit(1);}}}\n"
+                "{for(const [tag,cap,ss,fa,ch,ops,maxIdle,want] of [['R18_H1_9385',14,301n,65536n,632n,[['mix',212,96,30000],['hold',150000],['mix',103,134,8192],['mix',198,99,65536],['hfree'],['mix',251,224,30000],['hold',131072],['mix',57,151,196608]],5100,1262409n],['R19_H1_32737',14,301n,65536n,632n,[['mix',212,96,30000],['hold',150000],['mix',103,134,8192],['mix',198,99,65536],['hfree'],['mix',251,224,32737],['hold',131072],['mix',57,151,196608]],5100,1262409n],['R19_H1_32768',14,301n,65536n,632n,[['mix',212,96,30000],['hold',150000],['mix',103,134,8192],['mix',198,99,65536],['hfree'],['mix',251,224,32768],['hold',131072],['mix',57,151,196608]],5100,1262409n],['R18_H2_4226',64,273n,393216n,291n,[['drop'],['mix',198,146,57344],['hold',131072],['mix',271,86,49152],['hold',30000],['hold',57344],['grow',192],['hold',131072],['mix',196,325,1025]],40,1291687n],['R18_H3_5281',64,246n,393216n,159n,[['hold',49152],['hold',12000],['drop'],['hold',196608],['mix',162,95,24576],['hfree'],['mix',180,147,57344],['mix',169,252,30000]],40,634383n]]){const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;e.alien_lib_init();const hs=[[reqA(e,4096,tag),4096],[reqA(e,512,tag),512]];e.f_init(ss);if(Number(e.f_alloc(fa))<=0){console.error(tag+'_FA');process.exit(1);}e.f_churn(ch,200n);for(const [op,...q] of ops){if(op==='hold'){hs.push([reqA(e,q[0],tag),q[0]]);}else if(op==='hfree'){const [p,n]=hs.splice(2,1)[0];e.alien_wasm_free(p,n);}else e['f_'+op](...q.map(BigInt));}const mj=()=>Number(new DataView(mem.buffer).getBigInt64(4096+152,true)),m0=mj();for(let k=0;k<5;k++)e.f_churn(1000n,200n);const dm=mj()-m0,chk=e.f_check();if(dm>maxIdle||chk!==want){console.error(tag,{dm,maxIdle,chk,want});process.exit(1);}}}}\n"
+                "{const mem=new WebAssembly.Memory({initial:6,maximum:24}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();reqA(e,4096,'R13_L4');reqA(e,512,'R13_L4');e.f_init(100n);e.f_alloc(262144n);e.f_churn(450n,200n);for(let b=0;b<6;b++)e.f_mix(150n,180n,49152n);reqA(e,16384,'R13_L4');for(let b=0;b<4;b++)e.f_mix(150n,180n,49152n);\n"
+                "if(Number(e.f_alloc(307200n))<=0){console.error('R13_L4_FA');process.exit(1);}let prev=Number(new DataView(mem.buffer).getBigInt64(4096+152,true)),tot=0,late=0;\n"
+                "for(let b=0;b<20;b++){e.f_mix(150n,180n,49152n);const cur=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));tot+=cur-prev;if(b>=15&&cur-prev>late)late=cur-prev;prev=cur;}\n"
+                "if(tot>100||late>10){console.error('R13_L4_300K_C24',{tot,late});process.exit(1);}}\n"
+                "{const mem=new WebAssembly.Memory({initial:6,maximum:1024}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "e.alien_lib_init();reqA(e,4096,'R11_ESC');reqA(e,512,'R11_ESC');e.f_init(60n);e.f_alloc(262144n);e.f_churn(600n,200n);e.f_mix(300n,200n,131072n);e.f_mix(300n,200n,131072n);e.f_free(0n);e.f_grow(400n);e.f_churn(50n,200n);\n"
+                "const pHi=e.alien_wasm_alloc(4096);if(pHi<=0||e.alien_wasm_alloc(104857600)!==0){console.error('R11_H1_ESC');process.exit(1);}\n"
+                "const m0=Number(new DataView(mem.buffer).getBigInt64(4096+152,true));e.f_churn(200n,200n);const dm=Number(new DataView(mem.buffer).getBigInt64(4096+152,true))-m0;\n"
+                "if(dm>40||(mem.buffer.byteLength>>16)>30){console.error('R11_H1_ESC_JAM',{dm,pg:mem.buffer.byteLength>>16});process.exit(1);}}\n"
+                "console.log('FZ_CORPUS_OK seeds='+cases.length+'+20 sum='+fpSum+' fp1195='+fp1195+' fp292='+fp292+' fp431='+fp431);\n"))
+         (e1 (run-audit-case "gemini_h1_full_pocket_en_o2" "-O2" gh-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") gh-js has-node))
+         (e2 (run-audit-case "claude_fz_corpus_o2" "-O2" fz-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") fz-js has-node)))
+    (if (and (fx= e1 0) (fx= e2 0)) 0 1)))
+
+;; Build a depth-`n` nested conditional join expression with a non-tail call in the deepest arm.
+(def- build-nested-join-expr ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc
+    (build-nested-join-expr (fx- n 1)
+      (cat "(fxxor " (str n) " (if (fx= (fxand x " (str (fxshl 1 (fxmod n 44))) ") 0) (fx+ x " (str n) ") " acc "))"))))
+
+;; Wave 13 post-coloring native-reserve soundness gate: 220 nested joins (`exact_nat = 2368 > 2048`)
+;; must retain its prologue reserve in Wasm `-O2`, while 160 nested joins (`1760 <= 2048`) executes identically.
+(def- run-wave13-nat-audit ((has-node bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((pfx "(def- aux ((x i64) (n i64)) -> i64 (if (fx<= n 0) x (aux (fx+ (fx* x 3) n) (fx- n 1))))\n")
+         (s220 (cat pfx "(def calc ((x i64)) -> i64 " (build-nested-join-expr 220 "(aux x 3)") ")\n(export-c \"calc\" calc ((x i64)) -> i64)\n"))
+         (s160 (cat pfx "(def calc ((x i64)) -> i64 " (build-nested-join-expr 160 "(aux x 3)") ")\n(export-c \"calc\" calc ((x i64)) -> i64)\n"))
+         (j220 (cat
+                 "const fs=require('fs'),b=fs.readFileSync(process.argv[2]);let p=8;\n"
+                 "const u=()=>{let r=0,s=0,x;do{x=b[p++];r+=(x&127)*2**s;s+=7;}while(x&128);return r;};\n"
+                 "const sl=()=>{let r=0,s=0,x;do{x=b[p++];r+=(x&127)*2**s;s+=7;}while(x&128);if(x&64)r-=2**s;return r;};\n"
+                 "let maxLoc=0,maxNat=0;while(p<b.length){const id=b[p++],sz=u(),st=p;if(id===10){const n=u();for(let i=0;i<n;i++){const fsz=u(),fs0=p,ng=u();let nl=0;for(let j=0;j<ng;j++){nl+=u();p++;}const body=p;if(nl>=200){maxLoc=nl;for(let q=body;q<Math.min(body+24,fs0+fsz);q++){if(b[q]===0x41||b[q]===0x42){p=q+1;const v=sl();if((b[q]===0x41&&b[p]===0x10)||(b[q]===0x42&&b[p]===0x7d)){maxNat=v;break;}}}}p=fs0+fsz;}}p=st+sz;}\n"
+                 "const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{env:{alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                 "inst.alien_lib_init();const r0=inst.calc(0n),r1=inst.calc(-1n);\n"
+                 "if(maxLoc<200||maxNat<2368||r0!==0n||r1!==219n){console.error('JOIN220_NAT_FAIL',{maxLoc,maxNat,r0,r1});process.exit(1);}\n"
+                 "console.log('JOIN220_NAT_OK loc='+maxLoc+' nat='+maxNat);\n"))
+         (j160 (cat
+                 "const fs=require('fs'),b=fs.readFileSync(process.argv[2]);let p=8;\n"
+                 "const u=()=>{let r=0,s=0,x;do{x=b[p++];r+=(x&127)*2**s;s+=7;}while(x&128);return r;};\n"
+                 "const sl=()=>{let r=0,s=0,x;do{x=b[p++];r+=(x&127)*2**s;s+=7;}while(x&128);if(x&64)r-=2**s;return r;};\n"
+                 "let maxLoc=0,maxNat=0;while(p<b.length){const id=b[p++],sz=u(),st=p;if(id===10){const n=u();for(let i=0;i<n;i++){const fsz=u(),fs0=p,ng=u();let nl=0;for(let j=0;j<ng;j++){nl+=u();p++;}const body=p;if(nl>=150){maxLoc=nl;for(let q=body;q<Math.min(body+24,fs0+fsz);q++){if(b[q]===0x41||b[q]===0x42){p=q+1;const v=sl();if((b[q]===0x41&&b[p]===0x10)||(b[q]===0x42&&b[p]===0x7d)){maxNat=v;break;}}}}p=fs0+fsz;}}p=st+sz;}\n"
+                 "const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{env:{alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                 "inst.alien_lib_init();const r0=inst.calc(0n),r1=inst.calc(-1n);\n"
+                 "if(maxLoc<150||maxNat!==0||r0!==0n||r1!==167n){console.error('JOIN160_FAIL',{maxLoc,maxNat,r0,r1});process.exit(1);}\n"
+                 "console.log('JOIN160_NAT_OK loc='+maxLoc+' nat='+maxNat+' r0='+r0);\n"))
+         (e1 (run-audit-case "join220_nat_reserve_o2" "-O2" s220 (list "--lib" "--wasm-embedded") j220 has-node))
+         (e2 (run-audit-case "join160_nat_drop_o2" "-O2" s160 (list "--lib" "--wasm-embedded") j160 has-node)))
+    (if (and (fx= e1 0) (fx= e2 0)) 0 1)))
+
+;; Compile one AWFY benchmark `nm` for target `tgt` at `-O2` (with extra flags `ex`) into `tmp`, returning 0 on success.
+(def- compile-awfy-o2-one ((tmp str) (nm str) (tgt str) (ex (list str))) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((src (cat "bench/awfy/aln/" nm ".aln"))
+         (out (cat tmp "/awfy_" nm "_" tgt ".wasm"))
+         (cmd (append (list "build/alien" "--file" src "--out-obj" out "--target" tgt "-O2" "--lib-dir" "lib") ex))
+         (r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0) 0
+      (progn (print (cat "[FAIL] awfy " nm " " tgt ": " (at r 2))) 1))))
+
+;; Compile a list of AWFY benchmark names across `tgts` at `-O2`.
+(def- compile-awfy-o2-loop ((tmp str) (nms (list str)) (tgts (list str))) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (cond
+    ((null nms) 0)
+    ((null tgts)
+     (compile-awfy-o2-loop tmp (cdr nms) (list "wasm32-wasi" "wasm32-unknown-unknown" "wasm32-web")))
+    (t
+     (let ((e (compile-awfy-o2-one tmp (car nms) (car tgts) nil)))
+       (if (not (fx= e 0)) e (compile-awfy-o2-loop tmp nms (cdr tgts)))))))
+
+;; Wave 13 Opus C1 regression gate: all 14 AWFY benchmarks must compile cleanly at `-O2` on
+;; `wasm32-wasi`, `wasm32-unknown-unknown`, and `wasm32-web`, plus `Richards` with `--wasm-no-eh`.
+(def- run-wave13-awfy-targets-audit () -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (sh/with-temp-dir "alien-w13-awfy."
+    (lambda (tmp)
+      (let* ((nms (list "Bounce" "CD" "DeltaBlue" "Havlak" "Json" "List" "Mandelbrot"
+                        "NBody" "Permute" "Queens" "Richards" "Sieve" "Storage" "Towers"))
+             (e1 (compile-awfy-o2-loop tmp nms (list "wasm32-wasi" "wasm32-unknown-unknown" "wasm32-web")))
+             (e2 (if (fx= e1 0) (compile-awfy-o2-one tmp "Richards" "wasm32-wasi" (list "--wasm-no-eh")) e1)))
+        (if (fx= e2 0) (progn (print "[PASS] awfy_14x3_o2_targets: 43/43 OK") 0) 1)))))
+
+;; Wave 13 Round 21 permanent regression gates: Gemini H1 cap 22..35 `pk_fb` monotonicity (`extra_need > 0`)
+;; and Astra H1..H4 post-`PIN_OFF` periodic witnesses (576K, 512/508K, 425/512K, 475/96, 450/464).
+(def- run-wave13-r21-audit ((has-node bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((src-h1
+           (string-join
+             (list "(def- mk-l ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-l (fx- n 1) (fx+ s 1) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3)) a))))"
+                   "(def- mk-s ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-s (fx- n 1) (fx+ s 7) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3) (fx+ s 4) (fx+ s 5)) a))))"
+                   "(def- sum-s ((xs any) (a i64)) -> i64 (if (null xs) a (let ((v (car xs))) (sum-s (cdr xs) (fx+ a (fx+ (vec-ref v 0) (vec-ref v 5)))))))"
+                   "(def- stp ((st any) (f i64) (k i64)) -> any (let ((t1 (mk-l k f nil))) (if (null st) st (cons (vec f (fx+ f 1) (fx+ f 2) (fx+ f 3) (fx+ f 4) (fx+ (length t1) 5)) (cdr st)))))"
+                   "(def- rf ((st any) (f i64) (n i64) (k i64)) -> any (if (fx= f n) st (rf (stp st f k) (fx+ f 1) n k)))"
+                   "(def- f-init ((ssz i64)) -> i64 (!ffi) (progn (ffi-state-set (vec (mk-s ssz 1 nil) nil)) 1))"
+                   "(def- f-churn ((n i64) (k i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (st1 (rf (vec-ref s 0) 0 n k))) (ffi-state-set (vec st1 (vec-ref s 1))) (sum-s st1 0)))"
+                   "(def- f-alloc ((sz i64)) -> i64 (!ffi) (let* ((s (ffi-state-get)) (b (ffi-alloc-buf sz))) (ffi-write-u8 b 0 7) (ffi-state-set (vec (vec-ref s 0) (cons (vec b sz) (vec-ref s 1)))) b))"
+                   "(def- f-mix ((n i64) (k i64) (sz i64)) -> i64 (!ffi) (if (fx= n 0) 0 (let* ((s (ffi-state-get)) (st1 (rf (vec-ref s 0) n (fx+ n 1) k)) (b (ffi-alloc-buf sz))) (ffi-write-u8 b 0 9) (ffi-free-buf b sz) (ffi-state-set (vec st1 (vec-ref s 1))) (fx+ 1 (f-mix (fx- n 1) k sz)))))"
+                   "(def- f-big ((sz i64)) -> i64 (!ffi) (let* ((v (vec-make sz 42)) (st (vec-ref (ffi-state-get) 0))) (fx+ (fx+ (vec-ref v 0) (vec-ref v (fx- sz 1))) (sum-s st 0))))"
+                   "(export-c \"f_init\" f-init ((ssz i64)) -> i64) (export-c \"f_churn\" f-churn ((n i64) (k i64)) -> i64) (export-c \"f_alloc\" f-alloc ((sz i64)) -> i64) (export-c \"f_mix\" f-mix ((n i64) (k i64) (sz i64)) -> i64) (export-c \"f_big\" f-big ((sz i64)) -> i64)") "\n"))
+         (js-h1
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "for(let cap=22;cap<=35;cap++){\n"
+                "  const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "  e.alien_lib_init();const p1=e.alien_wasm_alloc(4096),p2=e.alien_wasm_alloc(512);\n"
+                "  if(p1<=0||p2<=0){console.error('R21_GEM_H1_INIT',cap);process.exit(1);}\n"
+                "  const u0=new Uint8Array(mem.buffer);u0[p1]=71;u0[p1+4095]=184;u0[p2]=83;u0[p2+511]=172;\n"
+                "  e.f_init(60n);if(e.f_alloc(262144n)<=0n){console.error('R21_GEM_H1_A',cap);process.exit(1);}\n"
+                "  e.f_churn(600n,200n);e.f_mix(300n,200n,131072n);e.f_mix(300n,200n,131072n);\n"
+                "  e.f_big(28000n);const p3=e.alien_wasm_alloc(65536);if(p3<=0){console.error('R21_GEM_H1_H',cap);process.exit(1);}\n"
+                "  const u1=new Uint8Array(mem.buffer);u1[p3]=91;u1[p3+65535]=164;\n"
+                "  if(e.f_big(78000n)<=0n){console.error('R21_GEM_H1_B',cap);process.exit(1);}\n"
+                "  const u=new Uint8Array(mem.buffer);if(u[p1]!==71||u[p1+4095]!==184||u[p2]!==83||u[p2+511]!==172||u[p3]!==91||u[p3+65535]!==164){console.error('R21_GEM_H1_CANARY',cap);process.exit(1);}\n"
+                "}\n"
+                "console.log('R21_GEM_H1_OK 22..35');\n"))
+         (src-a
+           (cat (wave13-r5-fuzz-src) "\n"
+                "(def- f-big ((sz i64)) -> i64 (let ((v (vec-make sz 42))) (fx+ (vec-ref v 0) (vec-ref v (fx- sz 1)))))\n"
+                "(export-c \"f_big\" f-big ((sz i64)) -> i64)\n"))
+         (js-a
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "const putH=(e,mem,hs,s,c)=>{const p=e.alien_wasm_alloc(s);if(p<=0){console.error('R27_H0',{s,c});process.exit(1);}const u=new Uint8Array(mem.buffer);u[p]=c;u[p+s-1]=c^255;hs.push([p,s,c]);return p;};\n"
+                "const chkH=(mem,hs,tag)=>{const u=new Uint8Array(mem.buffer);for(const [p,s,c] of hs)if(u[p]!==c||u[p+s-1]!==(c^255)){console.error('R27_CANARY',{tag,p,s});process.exit(1);}};\n"
+                "const mk=(cap,gr)=>{const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports,hs=[];\n"
+                "e.alien_lib_init();putH(e,mem,hs,4096,71);putH(e,mem,hs,512,83);e.f_init(60n);if(e.f_alloc(262144n)<=0n){console.error('R27_MK_FA',cap);process.exit(1);}e.f_churn(600n,200n);for(let j=0;j<2;j++)e.f_mix(300n,200n,131072n);e.f_free(0n);e.f_grow(BigInt(gr));e.f_churn(50n,200n);\n"
+                "return [e,()=>Number(new DataView(mem.buffer).getBigInt64(4248,true)),mem,hs];};\n"
+                "for(const [tag,cap,gr,seq,gaps,k,mx,wchk] of [\n"
+                "  ['R21_ASTRA_H1_576',17,475,[-576],[1],140,145,1101541n],\n"
+                "  ['R21_ASTRA_H2_512_508',15,300,[-512,-508],[10],450,1600,1304081n],\n"
+                "  ['R21_ASTRA_H3_425_512',16,425,[512],[10],400,1600,473079n],\n"
+                "  ['R21_ASTRA_H4_475_96',16,475,[-512],[1,2],96,610,1101455n],\n"
+                "  ['R21_ASTRA_H4_450_464',15,450,[464,144],[1,2],128,800,778269n]\n"
+                "]){\n"
+                "  const [e,mj,mem,hs]=mk(cap,gr),m0=mj();\n"
+                "  for(let i=0;i<768;i++){\n"
+                "    const z=seq[i%seq.length],sz=Math.abs(z)*1024;\n"
+                "    if(z<0){if(Number(e.f_alloc(BigInt(sz)))<=0){console.error(tag+'_A',i);process.exit(1);}e.f_free(0n);}\n"
+                "    else{const p=e.alien_wasm_alloc(sz);if(p<=0){console.error(tag+'_A',i);process.exit(1);}e.alien_wasm_free(p,sz);}\n"
+                "    e.f_churn(BigInt(gaps[i%gaps.length]),BigInt(k));\n"
+                "  }\n"
+                "  chkH(mem,hs,tag);const dm=mj()-m0,chk=e.f_check();\n"
+                "  if(dm>mx||chk!==wchk){console.error(tag,{dm,mx,chk,wchk});process.exit(1);}\n"
+                "}\n"
+                "const SZ=[1025,2048,4097,8192,12000,16384,24576,30000,40000,49152,57344,65536,70000,98304,131072,150000,196608];\n"
+                "const rng=s=>{let x=(s*2654435761+12345)>>>0||1;return()=>{x^=x<<13;x>>>=0;x^=x>>>17;x^=x<<5;x>>>=0;return x;};};\n"
+                "const runPrefix=(seed,cap)=>{const r=rng(seed),_c=14+r()%35,ss=BigInt(20+r()%400),fa=BigInt([65536,131072,262144,393216][r()%4]),ch=BigInt(100+r()%700),nb=10+r()%10,ops=[];\n"
+                "  for(let b=0;b<nb;b++){const t=r()%10;if(t<2)ops.push(['h',SZ[r()%SZ.length]]);else if(t<3)ops.push(['f']);else if(t<4)ops.push(['g',BigInt(20+r()%200)]);else if(t<5)ops.push(['d']);else if(t<6)ops.push(['a',BigInt(SZ[r()%SZ.length])]);ops.push(['m',BigInt(50+r()%250),BigInt(60+r()%300),BigInt(SZ[r()%SZ.length])]);}\n"
+                "  const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports,initHs=[],hs=[];\n"
+                "  e.alien_lib_init();putH(e,mem,initHs,4096,71);putH(e,mem,initHs,512,83);e.f_init(ss);if(e.f_alloc(fa)<=0n){console.error('R27_PRE_FA',seed);process.exit(1);}e.f_churn(ch,200n);\n"
+                "  let hi=0;for(const o of ops){if(o[0]==='h')putH(e,mem,hs,o[1],(++hi*37+11)&255);else if(o[0]==='f'){if(hs.length){const q=hs.shift();e.alien_wasm_free(q[0],q[1]);}}else if(o[0]==='g')e.f_grow(o[1]);else if(o[0]==='d')e.f_drop();else if(o[0]==='a'){if(e.f_alloc(o[1])<=0n){console.error('R27_PRE_A0',seed);process.exit(1);}}else e.f_mix(o[1],o[2],o[3]);}\n"
+                "  return [e,mem,initHs.concat(hs)];};\n"
+                "for(const [seed,cap,tick,sz,K,mx,tmx,wchk] of [\n"
+                "  [6699,64,'0',0,200,950,600,1364069n],[4353,64,'0',0,200,1200,700,653095n],[8202,64,'0',0,200,1000,600,561927n],[25976,64,'0',0,200,500,300,1366067n],\n"
+                "  [26600,64,'0',0,200,950,600,725225n],[19846,64,'0',0,200,950,600,837411n],[7507,64,'0',0,200,1150,700,1127703n],[339,64,'0',0,200,900,550,925513n],\n"
+                "  [25976,64,'h',64,200,500,300,1366067n],[25976,64,'g',64,200,500,300,1366067n],[6699,64,'h',64,200,950,600,1364069n],[8202,64,'h',64,200,1000,600,561927n],\n"
+                "  [4353,64,'h',64,200,1250,750,653095n],[23506,64,'0',0,200,1000,600,526353n],[23506,64,'h',64,200,1000,600,526353n],[23506,64,'g',64,200,1000,600,526353n],\n"
+                "  [3255,64,'0',0,100,300,200,951573n],[3255,64,'h',64,100,300,200,951573n],[399,64,'0',0,30,80,50,748893n],[399,64,'0',0,60,150,90,748953n],\n"
+                "  [3255,64,'b',8000,100,300,150,951573n],[399,64,'b',8000,60,150,80,748953n],[7381,64,'0',0,200,500,250,1481677n],\n"
+                "  [19267,64,'h',98304,100,1200,120,351705n],[13903,64,'h',196608,100,250,120,879405n],[13903,64,'h',196608,30,40,16,879265n],[537,64,'h',196608,200,800,300,979043n],\n"
+                "  [19204,64,'h1',196608,300,900,450,1092709n],[19204,64,'h1',131072,200,450,220,1092509n],[10009,38,'h1',1048576,100,200,100,800985n],[2209,64,'h1',1048576,100,180,90,1038203n],\n"
+                "  [9917,19,'0',0,100,10000,5000,1000699n],[31259,19,'0',0,200,2500,1250,1335273n],[5971,15,'0',0,100,15000,7500,680051n]\n"
+                "]){\n"
+                "  const [e,mem,hs]=runPrefix(seed,cap),dv=()=>new DataView(mem.buffer),mj=()=>Number(dv().getBigInt64(4248,true)),m0=mj();let mid=0;\n"
+                "  for(let k=0;k<256;k++){e.f_churn(1000n,BigInt(K));if(tick==='h'||(tick==='h1'&&k===0)){const p=e.alien_wasm_alloc(sz);if(p<=0){console.error('R28_IDLE_TH',seed,k);process.exit(1);}e.alien_wasm_free(p,sz);}else if(tick==='g'){if(e.f_alloc(BigInt(sz))<=0n){console.error('R28_IDLE_TG',seed,k);process.exit(1);}e.f_free(0n);}else if(tick==='b'){if(e.f_big(BigInt(sz))!==84n){console.error('R28_IDLE_TB',seed,k);process.exit(1);}}if(k===127)mid=mj();}\n"
+                "  chkH(mem,hs,'IDLE_'+seed);const dm=mj()-m0,tail=mj()-mid,chk=e.f_check(),scr=Number(e.alien_out_ptr())+8192,fl=Number(dv().getBigUint64(scr+224,true)),eb=Number(dv().getBigUint64(scr+232,true));\n"
+                "  if(dm>mx||tail>tmx||chk!==wchk||((fl&4)&&eb!==0)){console.error('R28_IDLE',{seed,cap,tick,sz,K,dm,mx,tail,tmx,chk,wchk,fl,eb});process.exit(1);}\n"
+                "}\n"
+                "for(const [gr,c0,c1,sz,n,wchk] of [[100,13,17,32768,12,187961n],[200,19,24,65536,12,605961n]])for(let cap=c0;cap<=c1;cap++){\n"
+                "  const [e,,mem,hs]=mk(cap,gr);for(let i=0;i<n;i++){if(e.f_alloc(BigInt(sz))<=0n){console.error('R28_MONO',{gr,cap,sz,i});process.exit(1);}e.f_churn(200n,200n);}\n"
+                "  chkH(mem,hs,'MONO_'+gr+'_'+cap);const chk=e.f_check();if(chk!==wchk){console.error('R28_MONO_CHK',{gr,cap,chk,wchk});process.exit(1);}\n"
+                "}\n"
+                "for(const [fa,ch,K,mx,tmx,wchk] of [[262144n,450n,160n,4200,2000,1403895n],[131072n,300n,160n,5500,2200,1403895n],[131072n,300n,170n,5500,2200,1403935n]]){\n"
+                "  const mem=new WebAssembly.Memory({initial:6,maximum:18}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports,hs=[];\n"
+                "  e.alien_lib_init();putH(e,mem,hs,4096,71);putH(e,mem,hs,512,83);e.f_init(247n);if(e.f_alloc(fa)<=0n){console.error('R27_H2_FA',fa);process.exit(1);}e.f_churn(ch,200n);\n"
+                "  const mj=()=>Number(new DataView(mem.buffer).getBigInt64(4248,true)),m0=mj();let mid=0;\n"
+                "  for(let b=0;b<256;b++){if(b===2)e.f_grow(200n);if(b===0)putH(e,mem,hs,131072,99);if(e.f_mix(150n,K,196608n)!==2700n){console.error('R27_H2_MIX',b);process.exit(1);}if(b===127)mid=mj();}\n"
+                "  chkH(mem,hs,'H2_'+fa+'_'+K);const dm=mj()-m0,tail=mj()-mid,pg=mem.buffer.byteLength>>16,chk=e.f_check();\n"
+                "  if(dm>mx||tail>tmx||pg>18||chk!==wchk){console.error('R27_H2_247',{fa,ch,K,dm,mx,tail,tmx,pg,chk,wchk});process.exit(1);}\n"
+                "}\n"
+                "for(const [seed,cap,wchk] of [[235,47,785291n],[1149,47,639695n],[3694,44,669151n],[3264,50,1116987n]]){\n"
+                "  const [e,mem,hs]=runPrefix(seed,cap);putH(e,mem,hs,1048576,123);chkH(mem,hs,'ADM_'+seed);\n"
+                "  const chk=e.f_check();if(chk!==wchk){console.error('R27_ADM1M',{seed,cap,chk,wchk});process.exit(1);}\n"
+                "}\n"
+                "for(const [seed,K,sz,mx,tmx,wchk] of [[6119,4,196608,120,20,644081n],[4972,4,98304,80,20,894641n],[1323,4,131072,60,20,1425517n]]){\n"
+                "  const [e,mem,hs]=runPrefix(seed,64),dv=()=>new DataView(mem.buffer),mj=()=>Number(dv().getBigInt64(4248,true)),m0=mj();let mid=0;\n"
+                "  for(let k=0;k<4096;k++){e.f_churn(1000n,BigInt(K));const p=e.alien_wasm_alloc(sz);if(p<=0){console.error('R29_LK_H0',seed,k);process.exit(1);}e.alien_wasm_free(p,sz);if(k===2047)mid=mj();}\n"
+                "  chkH(mem,hs,'LK_'+seed);const dm=mj()-m0,tail=mj()-mid,chk=e.f_check(),scr=Number(e.alien_out_ptr())+8192,fl=Number(dv().getBigUint64(scr+224,true)),eb=Number(dv().getBigUint64(scr+232,true));\n"
+                "  if(dm>mx||tail>tmx||chk!==wchk||((fl&4)&&eb!==0)){console.error('R29_LK',{seed,K,sz,dm,mx,tail,tmx,chk,wchk,fl,eb});process.exit(1);}\n"
+                "}\n"
+                "for(const [seed,cap,mn,mk,msz,mx,tmx,wchk] of [[16762,18,193n,119n,196608n,3200,1600,766545n],[14921,23,104n,336n,57344n,2400,1100,1390501n]]){\n"
+                "  const [e,mem,hs]=runPrefix(seed,cap),dv=()=>new DataView(mem.buffer),mj=()=>Number(dv().getBigInt64(4248,true)),m0=mj();let mid=0;\n"
+                "  for(let b=0;b<256;b++){if(e.f_mix(mn,mk,msz)!==mn*18n){console.error('R29_MIX_R',seed,b);process.exit(1);}if(b===127)mid=mj();}\n"
+                "  chkH(mem,hs,'MIX_'+seed);const dm=mj()-m0,tail=mj()-mid,chk=e.f_check(),scr=Number(e.alien_out_ptr())+8192,fl=Number(dv().getBigUint64(scr+224,true)),eb=Number(dv().getBigUint64(scr+232,true));\n"
+                "  if(dm>mx||tail>tmx||chk!==wchk||((fl&4)&&eb!==0)){console.error('R29_MIX',{seed,cap,dm,mx,tail,tmx,chk,wchk,fl,eb});process.exit(1);}\n"
+                "}\n"
+                "console.log('R21_ASTRA_H1_H4_AND_R29_IDLE_MONO_H2_ADM_LK_MIX_OK');\n"))
+         (e1 (run-audit-case "w13_r21_gem_h1" "-O2" src-h1 (list "--lib" "--wasm-embedded" "--wasm-import-memory") js-h1 has-node))
+         (e2 (run-audit-case "w13_r21_astra_h1_h4" "-O2" src-a (list "--lib" "--wasm-embedded" "--wasm-import-memory") js-a has-node)))
+    (if (and (fx= e1 0) (fx= e2 0)) 0 1)))
+
+;; Wave 13 Round 26 gate: verify adv seed 16769 (orig op22=143 at 21p, plus w=337 at 143 and long-churn
+;; op22=3600 at widths 194, 337, and 338) preserves all admission floors (+256 KiB g=25/h=26, +576 KiB g=30/h=31,
+;; chk 3335891) with fail-closed prefix allocation and retained-buffer canary checks.
+(def- run-wave13-r23-audit ((has-node bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((src-adv
+           (cat
+         "(def- mk-l ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-l (fx- n 1) (fx+ s 1) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3)) a))))\n"
+         "(def- mk-s ((n i64) (s i64) (a any)) -> any (if (fx= n 0) a (mk-s (fx- n 1) (fx+ s 7) (cons (vec s (fx+ s 1) (fx+ s 2) (fx+ s 3) (fx+ s 4) (fx+ s 5)) a))))\n"
+         "(def- sum-s ((xs any) (a i64)) -> i64 (if (null xs) a (let ((v (car xs))) (sum-s (cdr xs) (fx+ a (fx+ (vec-ref v 0) (vec-ref v 5)))))))\n"
+         "(def- stp ((st any) (f i64) (k i64)) -> any (let ((t1 (mk-l k f nil))) (if (null st) st (cons (vec f (fx+ f 1) (fx+ f 2) (fx+ f 3) (fx+ f 4) (fx+ (length t1) 5)) (cdr st)))))\n"
+         "(def- rf ((st any) (f i64) (n i64) (k i64)) -> any (if (fx= f n) st (rf (stp st f k) (fx+ f 1) n k)))\n"
+         "(def- app ((a any) (b any)) -> any (if (null a) b (cons (car a) (app (cdr a) b))))\n"
+         "(def- take ((xs any) (n i64)) -> any (if (or (null xs) (fx= n 0)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))\n"
+         "(def- st-get ((i i64)) -> any (!ffi) (vec-ref (ffi-state-get) i))\n"
+         "(def- st-set ((i i64) (v any)) -> i64 (!ffi) (let ((s (ffi-state-get))) (ffi-state-set (vec (if (fx= i 0) v (vec-ref s 0)) (if (fx= i 1) v (vec-ref s 1)) (if (fx= i 2) v (vec-ref s 2)) (if (fx= i 3) v (vec-ref s 3)))) 1))\n"
+         "(def- f-init ((ssz i64)) -> i64 (!ffi) (progn (ffi-state-set (vec (mk-s ssz 1 nil) nil nil (map))) 1))\n"
+         "(def- f-churn ((n i64) (k i64)) -> i64 (!ffi) (let ((st1 (rf (st-get 0) 0 n k))) (st-set 0 st1) (sum-s st1 0)))\n"
+         "(def- f-grow ((m i64)) -> i64 (!ffi) (let ((st1 (app (mk-s m 3 nil) (st-get 0)))) (st-set 0 st1) (length st1)))\n"
+         "(def- f-drop () -> i64 (!ffi) (let* ((st (st-get 0)) (st1 (take st (fx+ 1 (fxshr (length st) 1))))) (st-set 0 st1) (length st1)))\n"
+         "(def- f-alloc ((sz i64)) -> i64 (!ffi) (let ((b (ffi-alloc-buf sz))) (ffi-write-u8 b 0 (fxand sz 255)) (ffi-write-u8 b (fx- sz 1) 77) (st-set 1 (cons (vec b sz) (st-get 1))) b))\n"
+         "(def- drop-nth ((xs any) (i i64) (acc any)) -> any (if (null xs) acc (if (fx= i 0) (app acc (cdr xs)) (drop-nth (cdr xs) (fx- i 1) (cons (car xs) acc)))))\n"
+         "(def- nth-or ((xs any) (i i64)) -> any (if (null xs) nil (if (fx= i 0) (car xs) (nth-or (cdr xs) (fx- i 1)))))\n"
+         "(def- f-free ((i i64)) -> i64 (!ffi) (let* ((bs (st-get 1)) (n (length bs))) (if (fx= n 0) 0 (let* ((j (fxmod i n)) (e (nth-or bs j))) (ffi-free-buf (vec-ref e 0) (vec-ref e 1)) (st-set 1 (drop-nth bs j nil)) 1))))\n"
+         "(def- syms ((n i64) (b i64) (acc any)) -> any (if (fx= n 0) acc (let* ((nm (cat \"adv_\" (str (fx+ b n)))) (sy (string-to-symbol nm))) (syms (fx- n 1) b (if (fx= (fxand n 3) 0) (cons (vec sy nm) acc) acc)))))\n"
+         "(def- f-sym ((n i64) (b i64)) -> i64 (!ffi) (let ((ys (syms n b (st-get 2)))) (st-set 2 (take ys 400)) (length ys)))\n"
+         "(def- chk-sym ((ys any)) -> i64 (if (null ys) 1 (let ((e (car ys))) (if (eq (vec-ref e 0) (string-to-symbol (vec-ref e 1))) (chk-sym (cdr ys)) 0))))\n"
+         "(def- mput ((m any) (n i64) (b i64)) -> any (if (fx= n 0) m (mput (put m (fxmod (fx+ b n) 997) (cat \"v\" (str (fx+ b n)))) (fx- n 1) b)))\n"
+         "(def- f-map ((n i64) (b i64)) -> i64 (!ffi) (let ((m (mput (st-get 3) n b))) (st-set 3 m) (len (map-keys m))))\n"
+         "(def- msum ((m any) (ks any) (a i64)) -> i64 (if (null ks) a (msum m (cdr ks) (fx+ a (fx+ (car ks) (len (get m (car ks))))))))\n"
+         "(def- chk ((bs any)) -> i64 (!ffi) (if (null bs) 1 (let* ((e (car bs)) (b (vec-ref e 0)) (sz (vec-ref e 1))) (if (and (fx= (ffi-read-u8 b 0) (fxand sz 255)) (fx= (ffi-read-u8 b (fx- sz 1)) 77)) (chk (cdr bs)) 0))))\n"
+         "(def- f-check () -> i64 (!ffi) (let* ((m (st-get 3)) (ms (msum m (map-keys m) 0))) (fx+ (fx+ (chk (st-get 1)) (fxshl (chk-sym (st-get 2)) 1)) (fxshl (fxand (fx+ (sum-s (st-get 0) 0) ms) 1048575) 2))))\n"
+         "(export-c \"f_init\" f-init ((ssz i64)) -> i64) (export-c \"f_churn\" f-churn ((n i64) (k i64)) -> i64) (export-c \"f_grow\" f-grow ((m i64)) -> i64) (export-c \"f_drop\" f-drop () -> i64)\n"
+         "(export-c \"f_alloc\" f-alloc ((sz i64)) -> i64) (export-c \"f_free\" f-free ((i i64)) -> i64) (export-c \"f_check\" f-check () -> i64)\n"
+         "(export-c \"f_sym\" f-sym ((n i64) (b i64)) -> i64) (export-c \"f_map\" f-map ((n i64) (b i64)) -> i64)\n"))
+         (js-adv
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "const SZ=[64,300,1000,1024,1500,2048,3000,4096,6000,8192,12288,16384,20000,32768,45056,50000,65536,98304,100000,131072,147456,196608,200000,262144];\n"
+                "const rng=s=>{let x=s>>>0||1;return()=>{x^=x<<13;x>>>=0;x^=x>>>17;x^=x<<5;x>>>=0;return x;};};\n"
+                "const r=rng((16769*2246822519+374761393)>>>0),ops=[['init',10+r()%700]],n=6+r()%30;\n"
+                "if(r()%2)ops.unshift(['hpre',SZ[r()%SZ.length]]);\n"
+                "for(let i=0;i<n;i++){const t=r()%20;if(t<5)ops.push(['churn',5+r()%200,10+r()%420]);else if(t<8)ops.push(['alloc',SZ[r()%SZ.length]]);else if(t<10)ops.push(['free',r()%10]);else if(t<12)ops.push(['grow',5+r()%300]);else if(t<13)ops.push(['drop']);else if(t<15)ops.push(['halloc',SZ[r()%SZ.length]]);else if(t<16)ops.push(['hfree',r()%8]);else if(t<18)ops.push(['sym',20+r()%400,r()%100000]);else ops.push(['map',10+r()%300,r()%100000]);}\n"
+                "ops.push(['churn',40,200]);\n"
+                "function runCase(seq,cap,extra,sz){const mem=new WebAssembly.Memory({initial:6,maximum:cap}),e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports,hs=[],fb=[];\n"
+                "let hi=0;const addH=s=>{const p=e.alien_wasm_alloc(s);if(p<=0){console.error('R26_16769_H0',{cap,s,hi});process.exit(1);}const c=(++hi*37+11)&255,u=new Uint8Array(mem.buffer);u[p]=c;u[p+s-1]=c^255;hs.push([p,s,c]);};\n"
+                "e.alien_lib_init();for(const o of seq){if(o[0]==='hpre'||o[0]==='halloc')addH(o[1]);else if(o[0]==='init')e.f_init(BigInt(o[1]));else if(o[0]==='churn')e.f_churn(BigInt(o[1]),BigInt(o[2]));else if(o[0]==='alloc'){const p=Number(e.f_alloc(BigInt(o[1])));if(p<=0){console.error('R26_16769_A0',{cap,s:o[1]});process.exit(1);}fb.unshift([p,o[1]]);}else if(o[0]==='free'){if(fb.length){const j=o[1]%fb.length;e.f_free(BigInt(j));fb.splice(j,1);}}else if(o[0]==='grow')e.f_grow(BigInt(o[1]));else if(o[0]==='drop')e.f_drop();else if(o[0]==='hfree'){if(hs.length){const j=o[1]%hs.length;const [p,s]=hs.splice(j,1)[0];e.alien_wasm_free(p,s);}}else if(o[0]==='sym')e.f_sym(BigInt(o[1]),BigInt(o[2]));else e.f_map(BigInt(o[1]),BigInt(o[2]));}\n"
+                "if(extra==='g'){if(Number(e.f_alloc(BigInt(sz)))<=0){console.error('R26_16769_G',cap,sz);process.exit(1);}}else if(extra==='h')addH(sz);\n"
+                "const u=new Uint8Array(mem.buffer);for(const [p,s,c] of hs)if(u[p]!==c||u[p+s-1]!==(c^255)){console.error('R26_16769_CANARY',{cap,p,s});process.exit(1);}\n"
+                "return [mem.buffer.byteLength>>16,Number(new DataView(mem.buffer).getBigInt64(4248,true)),e.f_check()];}\n"
+                "const ops194=ops.map((o,i)=>i===22?['churn',3600,194]:o),ops337s=ops.map((o,i)=>i===22?['churn',143,337]:o),ops337=ops.map((o,i)=>i===22?['churn',3600,337]:o),ops338=ops.map((o,i)=>i===22?['churn',3600,338]:o);\n"
+                "const [pg0,m0,ck0]=runCase(ops,256,null,0),[, ,ck1]=runCase(ops,25,'g',262144),[, ,ck2]=runCase(ops,26,'h',262144);\n"
+                "const cks=[ck0,ck1,ck2];const mjs=[m0];\n"
+                "for(const [seq,mx] of [[ops194,180],[ops337s,180],[ops337,200],[ops338,200]]){\n"
+                "  const [,m,cu]=runCase(seq,256,null,0);mjs.push(m);cks.push(cu);\n"
+                "  if(m>mx){console.error('R26_16769_MAJ',{m,mx});process.exit(1);}\n"
+                "  for(const [c,k,z] of [[25,'g',262144],[26,'h',262144],[30,'g',589824],[31,'h',589824]])cks.push(runCase(seq,c,k,z)[2]);\n"
+                "}\n"
+                "if(pg0>21||cks.some(c=>c!==3335891n)){console.error('R26_16769',{pg0,mjs,bad:cks.filter(c=>c!==3335891n)});process.exit(1);}\n"
+                "console.log('R26_ADV_16769_OK pg0='+pg0+' maj='+mjs.join('/')+' w=194/337s/337/338 g=25/30 h=26/31');\n")))
+    (run-audit-case "w13_r23_adv_16769" "-O2" src-adv (list "--lib" "--wasm-embedded" "--wasm-import-memory") js-adv has-node)))
+
 ;; Run all embedded Wasm32 peak-memory, audit, and monotone heap-cap regression gates.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((has-node (fx= (at (sh/exec-cmd (list "node" "-v") "") 0) 0))
@@ -1989,10 +2660,17 @@
          (r17 (run-ffi-splay-audit has-node))
          (r18 (run-ffi-splay-hardening-audit has-node))
          (r19 (run-ffi-splay-policy-audit has-node))
-         (r20 (run-ffi-splay-boundary-audit has-node)))
+         (r20 (run-ffi-splay-boundary-audit has-node))
+         (r21 (run-wave13-audit has-node))
+         (r22 (run-wave13-guards-audit has-node))
+         (r23 (run-wave13-r5-audit has-node))
+         (r24 (run-wave13-nat-audit has-node))
+         (r25 (run-wave13-awfy-targets-audit))
+         (r26 (run-wave13-r21-audit has-node))
+         (r27 (run-wave13-r23-audit has-node)))
     (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0)
              (fx= r7 0) (fx= r8 0) (fx= r9 0) (fx= r10 0) (fx= r11 0) (fx= r12 0)
              (fx= r13 0) (fx= r14 0) (fx= r15 0) (fx= r16 0) (fx= r17 0) (fx= r18 0)
-             (fx= r19 0) (fx= r20 0))
+             (fx= r19 0) (fx= r20 0) (fx= r21 0) (fx= r22 0) (fx= r23 0) (fx= r24 0) (fx= r25 0) (fx= r26 0) (fx= r27 0))
       (progn (print "PASS: wasm_embedded_gc_peak_test") 0)
       1)))

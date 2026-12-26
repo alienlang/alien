@@ -2795,6 +2795,13 @@
       (let ((f (cond ((null c) nil) ((fx< c np) c) (t (get lmap c)))))
         (if (null f) acc (put acc k f))))
     lmap cmap))
+;; Remove stripped `'ssp` prologue/epilogue targets `pf`/`ef` from call-target list `cs` so shaking drops dead stubs.
+(def- xa-be-wasm-drop-call-targs (cs pf ef acc)
+  (if (null cs) acc
+    (let ((x (car cs)))
+      (xa-be-wasm-drop-call-targs (cdr cs) pf ef
+        (if (or (equal x pf) (equal x ef)) acc (cons x acc))))))
+
 ;; Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
 (def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn stub-m promo-m compact-p fast-fns o2-p)
   (let* ((np (xa-obj-wasm-len (nth 1 r)))
@@ -2813,9 +2820,14 @@
          (cmap (cdr cp))
          (lr (xa-be-wasm-relocal-freq crev np (nth 3 r)))
          (nspec (if (pairp (cdr (cdr (cdr (cdr (cdr r)))))) (nth 5 r) nil))
-         (crev2 (if (null nspec) crev (xa-be-wasm-patch-nat crev np (xa-obj-wasm-len (car lr)) nspec)))
+         (nloc (if (null nspec) 0 (xa-obj-wasm-len (car lr))))
+         (crev2 (if (null nspec) crev (xa-be-wasm-patch-nat crev np nloc nspec)))
+         (drop-ssp (and (not (null nspec)) (eq (nth 0 nspec) 'ssp) (not (null (nth 4 nspec)))
+                        (numberp (nth 6 nspec)) (fx> (nth 6 nspec) 0) (not (eq crev2 crev))
+                        (fx<= (xa-be-wasm-native-reserve (fx+ (fx* 3 np) nloc)) (nth 6 nspec))))
+         (cs (if drop-ssp (xa-be-wasm-drop-call-targs (cdr rw) (nth 4 nspec) (nth 5 nspec) nil) (cdr rw)))
          (lmap (if (mapp cmap) (xa-be-wasm-clr-compose-lmap cmap (cdr lr) np) (cdr lr))))
-    (list tidx (car lr) crev2 (cdr rw) lmap)))
+    (list tidx (car lr) crev2 cs lmap)))
 ;; Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.
 (def- xa-be-wasm-finish-prep (recs idx thunk-base live-seen mc pos witems live-cnt (tot-w i64) names)
   (if (null recs)
