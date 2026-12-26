@@ -1107,7 +1107,8 @@
                     (slot (fx+ base b8))
                     ((disp1 !i32-vec) (i32-vec-set disp slot val))
                     (rrev1 (if (and has-rt (not direct?)) (cons rv rrev) rrev))
-                    (pslot (if (and direct? (not is-v6) (fx= k 8) (fx< (fxand hinfo 128) 128)) slot -1))
+                    (pslot (if (and direct? (fx= k 8) (fx< (fxand hinfo 128) 128)
+                                    (or (not is-v6) (fx<= (fx+ hp 16) 64))) slot -1))
                     (fstk1 (if leaf fstk (cons (make-flatjob foff c pr pslot) fstk))))
                (compile-fam-work fstk1 hrest hinfo (if leaf foff (fx+ foff stride)) bnext bcap
                  (if (and has-rt (not direct?)) (fx+ rnext 1) rnext) rrev1 flags defv dst disp1))
@@ -1197,7 +1198,7 @@
             (make-lpmflat (famcompiled-nodes c4) (famcompiled-disp c4) (famcompiled-routes c4)
               (famcompiled-nodes c6) (famcompiled-disp c6) (famcompiled-routes c6) default-val))))))
 
-  ;; Direct-route 4-register IPv4 multi-bit Patricia LPM loop (stored as v+1; zero routes vector, zero idx*6 multiply).
+  ;; Direct-route 4-register self-tail-recursive IPv4 multi-bit Patricia LPM loop (2-level chained disp!).
   (def- flat-v4-dir ((tab i32-vec) (disp i32-vec) (off i64) (w0 i64)) -> i64
     (let ((nw0 (i32-vec-ref tab off))
           (sh (i32-vec-ref tab (fx+ off 1))))
@@ -1234,7 +1235,7 @@
                (if (fx= nxt 2147483647) (i64-vec-ref routes (i32-vec-ref tab (fx+ off 5)))
                  (flat-v4-loop tab disp routes nxt w0)))))))))
 
-  ;; 5-GP-arg zero-TLS-spill IPv6 LPM loop for direct tries with max prefix <= 64 (zero %gs:0x200, zero 5-reg frame!).
+  ;; 5-GP-arg zero-TLS-spill self-tail-recursive IPv6 LPM loop for direct tries with max prefix <= 64 (2-level chained disp!).
   (def- flat-v6-dir ((tab i32-vec) (disp i32-vec) (off i64) (w0 i64) (w1 i64)) -> i64
     (let* ((p (i32-vec-ref tab (fx+ off 4)))
            (t0 (i32-vec-ref tab off))
@@ -1249,7 +1250,13 @@
             ((fx< lo 0)
              (let* ((wd (if (fx< p 32) w0 w1))
                     (e (i32-vec-ref disp (fx+ (fxxor lo -1) (fxand (fxshr wd (fx- 24 (fxand p 31))) 255)))))
-               (if (fx>= e 0) (fx- e 1) (flat-v6-dir tab disp (fxxor e -1) w0 w1))))
+               (cond
+                 ((fx>= e 0) (fx- e 1))
+                 ((fx< e -1073741824)
+                  (let* ((p2 (fx+ p 8)) (wd2 (if (fx< p2 32) w0 w1))
+                         (e2 (i32-vec-ref disp (fx+ (fx- -1073741825 e) (fxand (fxshr wd2 (fx- 24 (fxand p2 31))) 255)))))
+                    (if (fx>= e2 0) (fx- e2 1) (flat-v6-dir tab disp (fxxor e2 -1) w0 w1))))
+                 (t (flat-v6-dir tab disp (fxxor e -1) w0 w1)))))
             ((fx= p 64) (fx- (i32-vec-ref tab (fx+ off 8)) 1))
             (t (let* ((wd (if (fx< p 32) w0 w1))
                       (nxt (if (fx= (fxand (fxshr wd (fx- 31 (fxand p 31))) 1) 0) lo (i32-vec-ref tab (fx+ off 6)))))
