@@ -67,7 +67,7 @@
   - 4-GPU A100-80GB sharded HSTU + giant TBE (`AllToAllV` overlap): **1.21x+** HSTU ranking inference and sharded training ([`results_4gpu_hstu_tbe_oss.json`](../bench/ml/results/results_4gpu_hstu_tbe_oss.json)).
 - **Hardware Certification Scope:**
   - All single-GPU and 4-GPU live parity, sanitizer (`memcheck`, `synccheck`, `racecheck` `0/0/0`), and benchmark numbers above are certified on NVIDIA A100 (`sm_80`).
-  - Hopper (`sm_90a`, e.g. [`cuda_recsys_sm90a_pipe.aln`](../lib/ml/cuda_recsys_sm90a_pipe.aln), `cuda_hstu_sm90a.aln`) and Blackwell (`sm_100`) PTX emitters are statically verified via `ptxas -v` (`0` stack / `0` spill / `0` warnings) and semantic PTX interpreters.
+  - Hopper (`sm_90a`, e.g. [`cuda_recsys_sm90a_pipe.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_sm90a_pipe.aln), `cuda_hstu_sm90a.aln`) and Blackwell (`sm_100`) PTX emitters are statically verified via `ptxas -v` (`0` stack / `0` spill / `0` warnings) and semantic PTX interpreters.
 
 ---
 
@@ -108,46 +108,46 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 
 - **DLRM & DLRM-V2 CTR ranking:**
   - Pure reference & trainers: [`lib/ml/recsys.aln`](../lib/ml/recsys.aln), [`lib/ml/recsys_layers.aln`](../lib/ml/recsys_layers.aln), [`lib/ml/recsys_trainer.aln`](../lib/ml/recsys_trainer.aln), [`lib/ml/init.aln`](../lib/ml/init.aln).
-  - Fused GPU kernels: [`lib/ml/cuda_dlrm_fused.aln`](../lib/ml/cuda_dlrm_fused.aln), [`lib/ml/cuda_fuse_recsys.aln`](../lib/ml/cuda_fuse_recsys.aln), [`lib/ml/cuda_recsys_v2.aln`](../lib/ml/cuda_recsys_v2.aln).
+  - Fused GPU kernels: [`lib/ml/cuda_rank_mods/cuda_dlrm_fused.aln`](../lib/ml/cuda_rank_mods/cuda_dlrm_fused.aln), [`lib/ml/cuda_recsys_mods/cuda_fuse_recsys.aln`](../lib/ml/cuda_recsys_mods/cuda_fuse_recsys.aln), [`lib/ml/cuda_recsys_mods/cuda_recsys_v2.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_v2.aln).
 - **Low-Rank DCN-V2 Cross & TensorCore Bilinear-FM:**
-  - Low-rank cross networks (`L=1..4`, optional SiLU, fused `LT_GEMM_ACC` backward accumulation, 4 KB SMEM vectorized `rc_colsum_s2`, 216-split backward planner): [`lib/ml/cuda_recsys_cross.aln`](../lib/ml/cuda_recsys_cross.aln), [`lib/ml/cuda_dcn_tc_gemm.aln`](../lib/ml/cuda_dcn_tc_gemm.aln), [`lib/ml/cuda_dcn_tc_dw.aln`](../lib/ml/cuda_dcn_tc_dw.aln), [`lib/ml/cuda_dcn_quant.aln`](../lib/ml/cuda_dcn_quant.aln).
-  - TensorCore `mma.sync` Bilinear-FM (`BM=64, BN=64, BK=64` 2-stage `cp.async.cg.L2::256B` into 32 KiB XOR-swizzled SMEM): [`lib/ml/cuda_bfm_tc.aln`](../lib/ml/cuda_bfm_tc.aln).
+  - Low-rank cross networks (`L=1..4`, optional SiLU, fused `LT_GEMM_ACC` backward accumulation, 4 KB SMEM vectorized `rc_colsum_s2`, 216-split backward planner): [`lib/ml/cuda_recsys_mods/cuda_recsys_cross.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_cross.aln), [`lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln`](../lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln), [`lib/ml/cuda_rank_mods/cuda_dcn_tc_dw.aln`](../lib/ml/cuda_rank_mods/cuda_dcn_tc_dw.aln), [`lib/ml/cuda_rank_mods/cuda_dcn_quant.aln`](../lib/ml/cuda_rank_mods/cuda_dcn_quant.aln).
+  - TensorCore `mma.sync` Bilinear-FM (`BM=64, BN=64, BK=64` 2-stage `cp.async.cg.L2::256B` into 32 KiB XOR-swizzled SMEM): [`lib/ml/cuda_ops_mods/cuda_bfm_tc.aln`](../lib/ml/cuda_ops_mods/cuda_bfm_tc.aln).
 - **Multi-Task MMoE, PLE & SENet:**
   - Pure CPU & model definitions: [`lib/ml/recsys_models.aln`](../lib/ml/recsys_models.aln), [`lib/ml/ple_cpu.aln`](../lib/ml/ple_cpu.aln).
-  - Fused GPU gate/combine, packed multi-level PLE (`L=1..4`), and single-pass tower backward: [`lib/ml/cuda_recsys_mmoe.aln`](../lib/ml/cuda_recsys_mmoe.aln), [`lib/ml/cuda_mmoe_fused.aln`](../lib/ml/cuda_mmoe_fused.aln), [`lib/ml/cuda_mmoe_ple_fused.aln`](../lib/ml/cuda_mmoe_ple_fused.aln), [`lib/ml/cuda_mmoe_tower_fused.aln`](../lib/ml/cuda_mmoe_tower_fused.aln), [`lib/ml/cuda_ple_multilevel.aln`](../lib/ml/cuda_ple_multilevel.aln).
+  - Fused GPU gate/combine, packed multi-level PLE (`L=1..4`), and single-pass tower backward: [`lib/ml/cuda_recsys_mods/cuda_recsys_mmoe.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_mmoe.aln), [`lib/ml/cuda_rank_mods/cuda_mmoe_fused.aln`](../lib/ml/cuda_rank_mods/cuda_mmoe_fused.aln), [`lib/ml/cuda_rank_mods/cuda_mmoe_ple_fused.aln`](../lib/ml/cuda_rank_mods/cuda_mmoe_ple_fused.aln), [`lib/ml/cuda_rank_mods/cuda_mmoe_tower_fused.aln`](../lib/ml/cuda_rank_mods/cuda_mmoe_tower_fused.aln), [`lib/ml/cuda_rank_mods/cuda_ple_multilevel.aln`](../lib/ml/cuda_rank_mods/cuda_ple_multilevel.aln).
 - **Jagged Sequential Ranking (HSTU):**
   - Pure jagged Flash-HSTU reference & GPU kernels: [`lib/ml/flash_hstu.aln`](../lib/ml/flash_hstu.aln),
-    [`lib/ml/cuda_recsys_hstu.aln`](../lib/ml/cuda_recsys_hstu.aln),
-    [`lib/ml/cuda_jagged_hstu_attn.aln`](../lib/ml/cuda_jagged_hstu_attn.aln),
-    [`lib/ml/cuda_jagged_hstu_gate.aln`](../lib/ml/cuda_jagged_hstu_gate.aln),
-    [`lib/ml/cuda_hstu_small_fused.aln`](../lib/ml/cuda_hstu_small_fused.aln),
-    [`lib/ml/cuda_hstu_prefix_cache.aln`](../lib/ml/cuda_hstu_prefix_cache.aln),
-    [`lib/ml/cuda_hstu_sm90a.aln`](../lib/ml/cuda_hstu_sm90a.aln).
+    [`lib/ml/cuda_recsys_mods/cuda_recsys_hstu.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_hstu.aln),
+    [`lib/ml/cuda_recsys_mods/cuda_jagged_hstu_attn.aln`](../lib/ml/cuda_recsys_mods/cuda_jagged_hstu_attn.aln),
+    [`lib/ml/cuda_recsys_mods/cuda_jagged_hstu_gate.aln`](../lib/ml/cuda_recsys_mods/cuda_jagged_hstu_gate.aln),
+    [`lib/ml/cuda_recsys_mods/cuda_hstu_small_fused.aln`](../lib/ml/cuda_recsys_mods/cuda_hstu_small_fused.aln),
+    [`lib/ml/cuda_recsys_mods/cuda_hstu_prefix_cache.aln`](../lib/ml/cuda_recsys_mods/cuda_hstu_prefix_cache.aln),
+    [`lib/ml/cuda_recsys_mods/cuda_hstu_sm90a.aln`](../lib/ml/cuda_recsys_mods/cuda_hstu_sm90a.aln).
 - **Two-Tower Retrieval, Ranking Losses & Optimizers:**
   - CPU ANN retrieval (`flat`, `ivf_flat`, `ivf_pq`, `hnsw`): [`lib/ml/ann.aln`](../lib/ml/ann.aln), [`lib/ml/ann_rt.aln`](../lib/ml/ann_rt.aln), [CPU ANN Guide](designs/ml/ml-ann.md).
   - Fused multi-task BCE/Focal, InfoNCE/Log-Q, chunked CE/sampled-softmax, ListNet/LambdaRank,
     LayerNorm/RMSNorm, and multi-tensor AdamW:
-    [`lib/ml/cuda_recsys_loss.aln`](../lib/ml/cuda_recsys_loss.aln),
-    [`lib/ml/cuda_retrieval_infonce.aln`](../lib/ml/cuda_retrieval_infonce.aln),
-    [`lib/ml/cuda_fused_ce_retrieval.aln`](../lib/ml/cuda_fused_ce_retrieval.aln),
-    [`lib/ml/cuda_listwise_rank_loss.aln`](../lib/ml/cuda_listwise_rank_loss.aln),
-    [`lib/ml/cuda_recsys_fused_ln.aln`](../lib/ml/cuda_recsys_fused_ln.aln),
-    [`lib/ml/cuda_recsys_adamw_fused.aln`](../lib/ml/cuda_recsys_adamw_fused.aln).
+    [`lib/ml/cuda_recsys_mods/cuda_recsys_loss.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_loss.aln),
+    [`lib/ml/cuda_recsys_mods/cuda_retrieval_infonce.aln`](../lib/ml/cuda_recsys_mods/cuda_retrieval_infonce.aln),
+    [`lib/ml/cuda_attn_mods/cuda_fused_ce_retrieval.aln`](../lib/ml/cuda_attn_mods/cuda_fused_ce_retrieval.aln),
+    [`lib/ml/cuda_recsys_mods/cuda_listwise_rank_loss.aln`](../lib/ml/cuda_recsys_mods/cuda_listwise_rank_loss.aln),
+    [`lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln),
+    [`lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln).
 - **Tabular Feature Embeddings & GPU GBDT:**
   - Piecewise-Linear Quantile Embeddings (`PLE`), Flash-NODE, and oblivious, leaf-wise, and multi-task
     vector-leaf GPU GBDT: [`lib/ml/tabular_layers.aln`](../lib/ml/tabular_layers.aln),
-    [`lib/ml/cuda_ple.aln`](../lib/ml/cuda_ple.aln),
-    [`lib/ml/cuda_node_flash.aln`](../lib/ml/cuda_node_flash.aln),
-    [`lib/ml/cuda_gbdt_oblivious.aln`](../lib/ml/cuda_gbdt_oblivious.aln),
-    [`lib/ml/cuda_gbdt_hist_leafwise.aln`](../lib/ml/cuda_gbdt_hist_leafwise.aln),
-    [`lib/ml/cuda_gbdt_multitask.aln`](../lib/ml/cuda_gbdt_multitask.aln).
+    [`lib/ml/cuda_rank_mods/cuda_ple.aln`](../lib/ml/cuda_rank_mods/cuda_ple.aln),
+    [`lib/ml/cuda_recsys_mods/cuda_node_flash.aln`](../lib/ml/cuda_recsys_mods/cuda_node_flash.aln),
+    [`lib/ml/cuda_rank_mods/cuda_gbdt_oblivious.aln`](../lib/ml/cuda_rank_mods/cuda_gbdt_oblivious.aln),
+    [`lib/ml/cuda_rank_mods/cuda_gbdt_hist_leafwise.aln`](../lib/ml/cuda_rank_mods/cuda_gbdt_hist_leafwise.aln),
+    [`lib/ml/cuda_rank_mods/cuda_gbdt_multitask.aln`](../lib/ml/cuda_rank_mods/cuda_gbdt_multitask.aln).
 
 ---
 
 ## Training, Checkpointing, Sparse Embeddings & 4-GPU Sharding
 
 - **Table-Batched Embeddings (TBE) & Sparse Updates:**
-  - Deterministic forward and backward with fused rowwise Adagrad (`SET_DETERMINISTIC`): [`lib/ml/tbe.aln`](../lib/ml/tbe.aln), [`lib/ml/tbe_rt.aln`](../lib/ml/tbe_rt.aln), [`lib/ml/cuda_recsys_sparse_emb.aln`](../lib/ml/cuda_recsys_sparse_emb.aln).
+  - Deterministic forward and backward with fused rowwise Adagrad (`SET_DETERMINISTIC`): [`lib/ml/tbe.aln`](../lib/ml/tbe.aln), [`lib/ml/tbe_rt.aln`](../lib/ml/tbe_rt.aln), [`lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln).
   - Hybrid CPU+GPU hot-cache TBE and dynamic open-addressed embedding tables: [`lib/ml/hybrid_tbe.aln`](../lib/ml/hybrid_tbe.aln), [`lib/ml/dyn_emb.aln`](../lib/ml/dyn_emb.aln), [`lib/ml/recsys_emb_cache.aln`](../lib/ml/recsys_emb_cache.aln).
 - **Exact Mid-Epoch Checkpointing & Dataloading:**
   - Bounded streaming dataloader with pure configuration validation: [`lib/ml/recsys_dataloader.aln`](../lib/ml/recsys_dataloader.aln), [`lib/ml/recsys_metrics.aln`](../lib/ml/recsys_metrics.aln).
@@ -167,7 +167,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
   - `POST /v1/shutdown`: bounded graceful teardown verifying zero residual handles/blobs.
 - **Multi-Worker Pool & Fault Tolerance ([`lib/ml/recsys_serve_pool.aln`](../lib/ml/recsys_serve_pool.aln)):**
   - Multi-worker daemon pool over POSIX SHM SPSC rings (`~0.9-1.7 us/rpc`) or `AF_UNIX`, automatic crashed-worker restart, fail-closed stalled-daemon detection (`503`), and queue backpressure (`429`).
-- **Calibrated Quantized Serving ([`lib/ml/recsys_quant_serve.aln`](../lib/ml/recsys_quant_serve.aln), [`lib/ml/cuda_tbe_quant.aln`](../lib/ml/cuda_tbe_quant.aln)):**
+- **Calibrated Quantized Serving ([`lib/ml/recsys_quant_serve.aln`](../lib/ml/recsys_quant_serve.aln), [`lib/ml/cuda_rank_mods/cuda_tbe_quant.aln`](../lib/ml/cuda_rank_mods/cuda_tbe_quant.aln)):**
   - Precompiled `PLAN_RUN` graphs for `--quant bf16`, `--quant int8` (`2.83x` embedding compression, `4.5e-5` AUC delta), and `--quant int4` (`3.78x` embedding compression, `8.1e-6` AUC delta).
 - **Standalone Load Generator ([`examples/ml/loadgen_recsys.aln`](../examples/ml/loadgen_recsys.aln)):**
   - Closed-loop and open-loop JSON/binary load generator built on a bounded RFC 9112 HTTP/1.1 keep-alive client (no TLS stack pulled into local serving benchmarks).

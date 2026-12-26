@@ -526,7 +526,7 @@
                               "  fma.rn.f32 %ka0, %ka0, %ft6, 0f3F800000;"
                               "  fma.rn.f32 %ka1, %ka1, %ft7, 0f3F800000;")
                         "\n"))
-         (ops-src (read-file "lib/ml/cuda_pr1_ops.aln")))
+         (ops-src (read-file "lib/ml/cuda_ops_mods/cuda_pr1_ops.aln")))
     (check-ptx "pr1_sdpa_causal_f32_d64" sc t)
     (assert-true (and (equal sc (pf32/pr1-sdpa-causal-f32-d64-ptx))
                       (s/contains sc "0fFF800000")

@@ -112,10 +112,10 @@
 
 ;; Gate 1a: verifies --caps none, 0 !dyn, and 0 bra.uni on packed + tower_fused + bmm_tc + fused modules.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec)
-  (let* ((src1 (read-file "lib/ml/cuda_mmoe_ple_packed.aln"))
-         (src2 (read-file "lib/ml/cuda_mmoe_ple_fused.aln"))
-         (src3 (read-file "lib/ml/cuda_mmoe_tower_fused.aln"))
-         (src4 (read-file "lib/ml/cuda_mmoe_bmm_tc.aln"))
+  (let* ((src1 (read-file "lib/ml/cuda_rank_mods/cuda_mmoe_ple_packed.aln"))
+         (src2 (read-file "lib/ml/cuda_rank_mods/cuda_mmoe_ple_fused.aln"))
+         (src3 (read-file "lib/ml/cuda_rank_mods/cuda_mmoe_tower_fused.aln"))
+         (src4 (read-file "lib/ml/cuda_rank_mods/cuda_mmoe_bmm_tc.aln"))
          (_d1 (check "0 !dyn in cuda_mmoe_ple_packed" (not (s/contains src1 "(!dyn"))))
          (_d2 (check "0 !dyn in cuda_mmoe_ple_fused" (not (s/contains src2 "(!dyn"))))
          (_d3 (check "0 !dyn in cuda_mmoe_tower_fused" (not (s/contains src3 "(!dyn"))))
@@ -127,13 +127,13 @@
          (_p80 (check-launch-contract-pins (ple/mmoe-ple-all-kernels-for "sm_80") "sm_80"))
          (_p90 (check-launch-contract-pins (ple/mmoe-ple-all-kernels-for "sm_90") "sm_90"))
          (alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
-         (r1 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_mmoe_ple_packed.aln"
+         (r1 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_rank_mods/cuda_mmoe_ple_packed.aln"
                                            "--caps" "none" "--lib-dir" "lib" "--check-only") ""))
-         (r2 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_mmoe_ple_fused.aln"
+         (r2 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_rank_mods/cuda_mmoe_ple_fused.aln"
                                            "--caps" "none" "--lib-dir" "lib" "--check-only") ""))
-         (r3 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_mmoe_tower_fused.aln"
+         (r3 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_rank_mods/cuda_mmoe_tower_fused.aln"
                                            "--caps" "none" "--lib-dir" "lib" "--check-only") ""))
-         (r4 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_mmoe_bmm_tc.aln"
+         (r4 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_rank_mods/cuda_mmoe_bmm_tc.aln"
                                            "--caps" "none" "--lib-dir" "lib" "--check-only") "")))
     (check (cat "packed --caps none: " (at r1 2)) (fx= (at r1 0) 0))
     (check (cat "fused --caps none: " (at r2 2)) (fx= (at r2 0) 0))

@@ -329,8 +329,8 @@
       (chk-kernel-hygiene! (cdr ks)))))
 
 (def- run-gate-1a! () -> bool (!io !fs !exec)
-  (let* ((src (read-file "lib/ml/cuda_fused_qkv_rope.aln"))
-         (r (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "lib/ml/cuda_fused_qkv_rope.aln"
+  (let* ((src (read-file "lib/ml/cuda_attn_mods/cuda_fused_qkv_rope.aln"))
+         (r (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "lib/ml/cuda_attn_mods/cuda_fused_qkv_rope.aln"
                                "--caps" "none" "--check-only") ""))
          (k80 (fqr/fqr-all-kernels-for "sm_80"))
          (k90 (fqr/fqr-all-kernels-for "sm_90")))

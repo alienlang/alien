@@ -14,7 +14,7 @@ from FDLIBM (SunPro / Sun Microsystems, Inc.), including `exp`, `log`, `sin`,
 - `lib/num/dsp_core.aln`
 - `lib/f32_math.aln`
 - `lib/math_tabs.aln`
-- `lib/ml/cuda_ops.aln`
+- `lib/ml/cuda_ops_mods/cuda_ops.aln`
 - `lib/ml/math_pure.aln`
 - `lib/ml_mobile/ref_sample.aln`
 - `lib/num/ode_core.aln`

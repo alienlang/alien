@@ -1,5 +1,5 @@
 ;;; tests/ml/ffi/m19_lt_acc_and_ffi_safetensors_test.aln -- Verifies LT_GEMM_ACC / LT_GEMM_ACC_PREPARE
-;;; (beta=1.0 accumulating cuBLASLt GEMM via both in-process FFI and lib/ml/cuda_cublaslt.aln daemon
+;;; (beta=1.0 accumulating cuBLASLt GEMM via both in-process FFI and lib/ml/cuda_ops_mods/cuda_cublaslt.aln daemon
 ;;; RPC wrappers, out-of-place & in-place, epilogues, and >4 simultaneous live multi-shape CUDA Graphs)
 ;;; and in-process FFI SAFETENSORS_OPEN / SAFETENSORS_LOAD / SAFETENSORS_CLOSE with per-owner cleanup.
 ;;;
@@ -228,7 +228,7 @@
     (print "  [PASS] relative same-leaf SAVE/OPEN per-owner PathGuard isolation (2 -> 1 -> 0)")
     t))
 
-;; Tests lib/ml/cuda_cublaslt.aln lt-gemm-acc* daemon RPC wrappers on CPU (fail-closed) and GPU (parity).
+;; Tests lib/ml/cuda_ops_mods/cuda_cublaslt.aln lt-gemm-acc* daemon RPC wrappers on CPU (fail-closed) and GPU (parity).
 (def- test-daemon-lt-acc! () -> bool (!ffi !io !fs !fs-ro !net !exec !try)
   (sh/with-temp-dir
     "m19_daemon_lt_acc"
@@ -247,7 +247,7 @@
                      (lt/lt-gemm-acc! cpu ca cb cc cd 2 2 2 nil t) "ERR_UNSUPPORTED")
         (rt-free-all! cpu (list ca cb cc cd))
         (ok! "stop cpu daemon" (rt/rt-stop cpu))
-        (print "  [PASS] lib/ml/cuda_cublaslt.aln lt-gemm-acc* CPU fail-closed checks")
+        (print "  [PASS] lib/ml/cuda_ops_mods/cuda_cublaslt.aln lt-gemm-acc* CPU fail-closed checks")
         ;; 2. Live CUDA daemon when GPU present (or ALIEN_ML_REQUIRE_CUDA=1).
         (if (and (not (cuda-device-present-p)) (not (require-cuda-p)))
           (progn
@@ -281,7 +281,7 @@
                                     (gelu-tanh-ref -5.0) (gelu-tanh-ref 95.0)) 0 1.0e-2)
             (rt-free-all! gpu (list ha hb hc hd hbias))
             (ok! "stop cuda daemon" (rt/rt-stop gpu))
-            (print "  [PASS] lib/ml/cuda_cublaslt.aln lt-gemm-acc* live CUDA daemon parity")
+            (print "  [PASS] lib/ml/cuda_ops_mods/cuda_cublaslt.aln lt-gemm-acc* live CUDA daemon parity")
             t))))))
 
 ;; Captures one CUDA Graph for an [sz, sz] @ [sz, sz] + C LT_GEMM_ACC shape, returning (gid sz ha hb hc hd).

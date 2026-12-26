@@ -64,7 +64,7 @@
 ;; ---------------------------------------------------------------------------
 
 (def- gate1a-pure! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/cuda_node_tree.aln"))
+  (let* ((src (read-file "lib/ml/cuda_recsys_mods/cuda_node_tree.aln"))
          (_1 (check "0 dynamic-effect tokens in cuda_node_tree.aln" (fx= (count-sub src (cat "!" "dyn") 0 0) 0)))
          (_2 (check "0 bra.uni in cuda_node_tree.aln" (fx= (count-sub src (cat "bra." "uni") 0 0) 0)))
          (p (sh/path-join dir "pure_node_tree_chk.aln"))

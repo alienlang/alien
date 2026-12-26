@@ -28,7 +28,7 @@ B2_SAN ?= h100_batch2_sanity
 all: $(B1_SO) $(B2_SO)
 
 $(B1_SO): $(B1_ALN_SRCS) h100_cu_driver.c h100_b1_exports.map alien_h100_batch1.h \
-    ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/ml/cuda_hopper_sm90a_isa.aln
+    ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(ALIEN) --lib -O2 --strict-c-abi --lib-prefix h100b1_ --lib-dir ../../../lib \
 	  --out-obj $(HOST_BUILD_DIR)/h100_b1_host.o --file h100_b1_host.aln
@@ -48,7 +48,7 @@ $(B1_SAN): $(B1_SO) h100_b1_sanity.aln alien_h100_batch1.h
 	  -Wl,-rpath,'$$ORIGIN' $(EXTRA_LDFLAGS) -lcuda -ldl -lpthread -lm -o $@
 
 $(B2_SO): $(B2_ALN_SRCS) h100_cu_driver.c h100_b2_exports.map alien_h100_batch2.h \
-    ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/ml/cuda_hopper_sm90a_isa.aln
+    ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(ALIEN) --lib -O2 --strict-c-abi --lib-prefix h100b2_ --lib-dir ../../../lib \
 	  --out-obj $(HOST_BUILD_DIR)/h100_b2_host.o --file h100_b2_host.aln
@@ -70,7 +70,7 @@ clean:
 	rm -f $(B1_SO) $(B1_SAN) $(B2_SO) $(B2_SAN)
 	rm -rf $(HOST_BUILD_DIR)
 
-ptx-gen: ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/sh.aln ../../../lib/ml/cuda_hopper_sm90a_isa.aln hopper_rmsnorm.aln hopper_ggemm.aln hopper_fa3_ops.aln hopper_fa3.aln hopper_soc.aln emit_hopper_soc_ptx.aln $(B1_ALN_SRCS) emit_h100_b1_ptx.aln $(B2_ALN_SRCS) emit_h100_b2_ptx.aln
+ptx-gen: ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/sh.aln ../../../lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln hopper_rmsnorm.aln hopper_ggemm.aln hopper_fa3_ops.aln hopper_fa3.aln hopper_soc.aln emit_hopper_soc_ptx.aln $(B1_ALN_SRCS) emit_h100_b1_ptx.aln $(B2_ALN_SRCS) emit_h100_b2_ptx.aln
 	@set -eu; d=$$(mktemp -d); trap "rm -rf -- \"$$d\"" EXIT; \
 	$(ALIEN_RUN) --lib-dir ../../../lib emit_hopper_soc_ptx.aln --emit-ptx "$$d"; \
 	$(ALIEN_RUN) --lib-dir ../../../lib emit_h100_b1_ptx.aln --emit-ptx "$$d"; \

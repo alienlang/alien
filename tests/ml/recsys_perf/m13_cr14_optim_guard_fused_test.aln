@@ -81,7 +81,7 @@
 
 ;; Verifies the --caps none build and zero !dyn.
 (def- gate1-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (check "0 !dyn in cuda_optim_guard_fused" (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/cuda_optim_guard_fused.aln")) "!dyn" 0 0)))
+  (check "0 !dyn in cuda_optim_guard_fused" (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/cuda_ops_mods/cuda_optim_guard_fused.aln")) "!dyn" 0 0)))
   (check "0 !dyn in optim_guard" (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/optim_guard.aln")) "!dyn" 0 0)))
   (if (not (sh/exec-p "build/alien"))
     (progn (print "[SKIP] Gate 1a --caps none probe: build/alien not found") t)

@@ -121,8 +121,8 @@
 
 ;; Verifies both ml.cuda_listwise_attn and ml.cuda_listwise_attn_tc directly under --caps none.
 (def- gate1a-pure! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((s1 (read-file "lib/ml/cuda_listwise_attn.aln"))
-         (s2 (read-file "lib/ml/cuda_listwise_attn_tc.aln"))
+  (let* ((s1 (read-file "lib/ml/cuda_recsys_mods/cuda_listwise_attn.aln"))
+         (s2 (read-file "lib/ml/cuda_recsys_mods/cuda_listwise_attn_tc.aln"))
          (_1 (check "0 dynamic-effect tokens in cuda_listwise_attn" (fx= (count-sub s1 (cat "!" "dyn") 0 0) 0)))
          (_2 (check "0 dynamic-effect tokens in cuda_listwise_attn_tc" (fx= (count-sub s2 (cat "!" "dyn") 0 0) 0)))
          (_3 (check "0 bra-dot-uni in cuda_listwise_attn" (fx= (count-sub s1 (cat "bra." "uni") 0 0) 0)))

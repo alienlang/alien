@@ -54,11 +54,11 @@
 
 ;; Verifies ml.cuda_moe_route_fused compiles under --caps none with 0 !dyn and 0 bra.uni.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
-  (let* ((code (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_moe_route_fused.aln")) nil))
+  (let* ((code (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_ops_mods/cuda_moe_route_fused.aln")) nil))
          (_nd (check "zero !dyn in cuda_moe_route_fused.aln" (fx= 0 (mh/count-sub code "!dyn" 0 0))))
          (_nb (check "zero bra.uni in cuda_moe_route_fused.aln" (fx= 0 (mh/count-sub code "bra.uni" 0 0))))
          (alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
-         (r (sh/exec-cmd (list alien "--file" "lib/ml/cuda_moe_route_fused.aln"
+         (r (sh/exec-cmd (list alien "--file" "lib/ml/cuda_ops_mods/cuda_moe_route_fused.aln"
                                "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
     (check (cat "--caps none check-only failed: " (at r 2)) (fx= (at r 0) 0))
     (print "[PASS] Gate 1a: ml.cuda_moe_route_fused --caps none, 0 !dyn, 0 bra.uni")

@@ -67,9 +67,9 @@
 ;; Runs Gate 1a across all three DLRM training/inference kernel modules.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
   (let ((alien (if (sh/exec-p "build/alien") "build/alien" "alien")))
-    (check-pure-mod! alien "lib/ml/cuda_dlrm_train_kernels.aln")
-    (check-pure-mod! alien "lib/ml/cuda_dlrm_train_fused.aln")
-    (check-pure-mod! alien "lib/ml/cuda_dlrm_fused.aln")
+    (check-pure-mod! alien "lib/ml/cuda_rank_mods/cuda_dlrm_train_kernels.aln")
+    (check-pure-mod! alien "lib/ml/cuda_rank_mods/cuda_dlrm_train_fused.aln")
+    (check-pure-mod! alien "lib/ml/cuda_rank_mods/cuda_dlrm_fused.aln")
     (print "[PASS] Gate 1a: all 3 DLRM kernel modules --caps none, 0 !dyn, 0 bra.uni")
     t))
 

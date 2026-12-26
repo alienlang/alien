@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/gpu
 ;;; tests/ml/gpu/hopper/m30_hopper_sm90a_pure_aln_test.aln -- Pure-Alien Hopper sm_90a PTX emitter & ISA suite.
 ;;;
-;;; Covers lib/ml/cuda_hopper_sm90a_isa.aln and ext/ml/hopper/{hopper_*,emit_hopper_soc_ptx}.aln:
+;;; Covers lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln and ext/ml/hopper/{hopper_*,emit_hopper_soc_ptx}.aln:
 ;;;   1. Direct unit tests of ml.cuda_hopper_sm90a_isa PTX 8.5 primitives (4D TMA, WGMMA, mbar, pack).
 ;;;   2. Deterministic emission of all 6 sm_90a entries + C11 build overlay via emit_hopper_soc_ptx.aln.
 ;;;   3. Structural PTX invariants: 14 cvta.param.u64, 4D TMA coords, NaN-safe min/max (0 plain min/max),

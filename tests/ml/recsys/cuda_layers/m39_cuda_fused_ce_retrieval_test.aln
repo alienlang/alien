@@ -233,7 +233,7 @@
       (chk-ptx-list! (cdr ks)))))
 
 (def- run-gate-1a! () -> bool (!io !fs)
-  (let* ((src (read-file "lib/ml/cuda_fused_ce_retrieval.aln"))
+  (let* ((src (read-file "lib/ml/cuda_attn_mods/cuda_fused_ce_retrieval.aln"))
          (k80 (fcer/fcer-all-kernels-for "sm_80"))
          (k90 (fcer/fcer-all-kernels-for "sm_90"))
          (allk (append k80 k90)))

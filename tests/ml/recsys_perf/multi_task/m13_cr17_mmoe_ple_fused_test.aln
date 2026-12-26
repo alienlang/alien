@@ -67,12 +67,12 @@
 
 ;; Gate 1a: verifies ml.cuda_mmoe_ple_fused compiles under --caps none with 0 !dyn and 0 bra.uni.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec)
-  (let* ((src (read-file "lib/ml/cuda_mmoe_ple_fused.aln"))
+  (let* ((src (read-file "lib/ml/cuda_rank_mods/cuda_mmoe_ple_fused.aln"))
          (_d (check "0 !dyn in code" (not (s/contains src "(!dyn"))))
          (_b80 (check-no-bra-uni (ple/mmoe-ple-all-kernels-for "sm_80") "sm_80"))
          (_b90 (check-no-bra-uni (ple/mmoe-ple-all-kernels-for "sm_90") "sm_90"))
          (alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
-         (r (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_mmoe_ple_fused.aln"
+         (r (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_rank_mods/cuda_mmoe_ple_fused.aln"
                                           "--caps" "none" "--lib-dir" "lib" "--check-only") "")))
     (check (cat "--caps none check-only: " (at r 1) " " (at r 2)) (fx= (at r 0) 0))
     (print "[PASS] Gate 1a: ml.cuda_mmoe_ple_fused --caps none clean (0 !dyn, 0 bra.uni across all 25 kernels)")

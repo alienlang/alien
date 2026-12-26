@@ -4,12 +4,12 @@
 
 Pure-Alien (`.aln -> PTX`, zero non-`.aln` LOC growth) dual-architecture GPU closure for Tier P1-B Batch 1 across all 5 suites (54 benchmark cells) on both Ampere A100 (`sm_80`) and Hopper H100 (`sm_90a`):
 
-- **PR1 Ops (24 cells):** [`lib/ml/cuda_pr1_ops.aln`](../../../lib/ml/cuda_pr1_ops.aln), [`lib/ml/cuda_pr1_ptx_elem.aln`](../../../lib/ml/cuda_pr1_ptx_elem.aln), [`lib/ml/cuda_pr1_ptx_f32.aln`](../../../lib/ml/cuda_pr1_ptx_f32.aln), [`lib/ml/cuda_pr1_ptx_tc.aln`](../../../lib/ml/cuda_pr1_ptx_tc.aln), and new [`lib/ml/cuda_pr1_ptx_sm90a.aln`](../../../lib/ml/cuda_pr1_ptx_sm90a.aln).
-  Custom kernels are emitted directly as `.aln -> PTX`, while non-eligible PR1 GEMM and Conv GEMM stages dispatch through [`lib/ml/cuda_cublaslt.aln`](../../../lib/ml/cuda_cublaslt.aln) (cuBLASLt) and are tagged per row in `kernel_backend`.
-- **RecSys HSTU (8 cells):** [`lib/ml/cuda_recsys_hstu.aln`](../../../lib/ml/cuda_recsys_hstu.aln) (`sm_80` / `sm_90`) and [`lib/ml/cuda_hstu_sm90a.aln`](../../../lib/ml/cuda_hstu_sm90a.aln) (Hopper `sm_90a` WGMMA 4-stage SW128 + Warp-Specialized `cp.async.bulk` + `mbarrier` on packed `[T, H, D]` buffers).
-- **RecSys FusedLN (7 cells):** [`lib/ml/cuda_recsys_fused_ln.aln`](../../../lib/ml/cuda_recsys_fused_ln.aln) (`sm_80` / `sm_90`).
-- **RecSys AdamW Fused (8 cells):** [`lib/ml/cuda_recsys_adamw_fused.aln`](../../../lib/ml/cuda_recsys_adamw_fused.aln) (`sm_80` / `sm_90`).
-- **RecSys SparseEmb (7 cells):** [`lib/ml/cuda_recsys_sparse_emb.aln`](../../../lib/ml/cuda_recsys_sparse_emb.aln) (`sm_80` / `sm_90` / `sm_90a` with Hopper 128-bit `red.global.add.v4.f32`).
+- **PR1 Ops (24 cells):** [`lib/ml/cuda_ops_mods/cuda_pr1_ops.aln`](../../../lib/ml/cuda_ops_mods/cuda_pr1_ops.aln), [`lib/ml/cuda_ops_mods/cuda_pr1_ptx_elem.aln`](../../../lib/ml/cuda_ops_mods/cuda_pr1_ptx_elem.aln), [`lib/ml/cuda_ops_mods/cuda_pr1_ptx_f32.aln`](../../../lib/ml/cuda_ops_mods/cuda_pr1_ptx_f32.aln), [`lib/ml/cuda_ops_mods/cuda_pr1_ptx_tc.aln`](../../../lib/ml/cuda_ops_mods/cuda_pr1_ptx_tc.aln), and new [`lib/ml/cuda_ops_mods/cuda_pr1_ptx_sm90a.aln`](../../../lib/ml/cuda_ops_mods/cuda_pr1_ptx_sm90a.aln).
+  Custom kernels are emitted directly as `.aln -> PTX`, while non-eligible PR1 GEMM and Conv GEMM stages dispatch through [`lib/ml/cuda_ops_mods/cuda_cublaslt.aln`](../../../lib/ml/cuda_ops_mods/cuda_cublaslt.aln) (cuBLASLt) and are tagged per row in `kernel_backend`.
+- **RecSys HSTU (8 cells):** [`lib/ml/cuda_recsys_mods/cuda_recsys_hstu.aln`](../../../lib/ml/cuda_recsys_mods/cuda_recsys_hstu.aln) (`sm_80` / `sm_90`) and [`lib/ml/cuda_recsys_mods/cuda_hstu_sm90a.aln`](../../../lib/ml/cuda_recsys_mods/cuda_hstu_sm90a.aln) (Hopper `sm_90a` WGMMA 4-stage SW128 + Warp-Specialized `cp.async.bulk` + `mbarrier` on packed `[T, H, D]` buffers).
+- **RecSys FusedLN (7 cells):** [`lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln`](../../../lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln) (`sm_80` / `sm_90`).
+- **RecSys AdamW Fused (8 cells):** [`lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln`](../../../lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln) (`sm_80` / `sm_90`).
+- **RecSys SparseEmb (7 cells):** [`lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln`](../../../lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln) (`sm_80` / `sm_90` / `sm_90a` with Hopper 128-bit `red.global.add.v4.f32`).
 
 All new kernels, dispatchers, unit tests ([`tests/ml/m42_pr1_cuda_ops_test.aln`](../../../tests/ml/m42_pr1_cuda_ops_test.aln)), and certification tests ([`bench/ml/test_p1b_pure_aln_cert.aln`](../../../bench/ml/test_p1b_pure_aln_cert.aln)) are written in Pure Alien (`.aln`).
 So are the RecSys/PR1 benchmark drivers ([`bench/ml/bench_p1b_recsys_pure_aln.aln`](../../../bench/ml/bench_p1b_recsys_pure_aln.aln), [`bench/ml/bench_a100_pr1_ops.aln`](../../../bench/ml/bench_a100_pr1_ops.aln)).
@@ -17,9 +17,9 @@ Together they add **0 lines** of non-`.aln` code under [`ext/ml/`](../../../ext/
 
 ## 2. Hopper `sm_90a` Pure-Alien PTX Upgrades
 
-### 2.1 `lib/ml/cuda_pr1_ptx_sm90a.aln`
+### 2.1 `lib/ml/cuda_ops_mods/cuda_pr1_ptx_sm90a.aln`
 
-Two new pure (`--caps none`, `.version 8.4`, `.target sm_90a`) Hopper WGMMA kernels are emitted directly from Alien and auto-dispatched by `lib/ml/cuda_pr1_ops.aln` when `rt/rt-info` reports `sm_90` or `sm_90a` (failing closed on `INFO` errors, missing `sm_arch`, or Hopper load failure, while keeping the existing `sm_80` kernels untouched on Ampere):
+Two new pure (`--caps none`, `.version 8.4`, `.target sm_90a`) Hopper WGMMA kernels are emitted directly from Alien and auto-dispatched by `lib/ml/cuda_ops_mods/cuda_pr1_ops.aln` when `rt/rt-info` reports `sm_90` or `sm_90a` (failing closed on `INFO` errors, missing `sm_arch`, or Hopper load failure, while keeping the existing `sm_80` kernels untouched on Ampere):
 
 - **`pr1_sdpa_full_bf16_d128_sm90a`:** 1-warpgroup (`128` threads, `Br=Bc=64, D=128`, `80 KiB` dynamic SMEM, `0` spills) non-causal BF16 FlashAttention-2 kernel.
   It uses SW128 `cp.async.cg` double-buffered `sK[2]` and `sV[2]`, with `fence.proxy.async.shared::cta` before CTA `bar.sync 0` at every generic-to-async proxy handoff (verified as `FENCE.VIEW.ASYNC.S` in Hopper SASS).
@@ -30,7 +30,7 @@ Two new pure (`--caps none`, `.version 8.4`, `.target sm_90a`) Hopper WGMMA kern
   It overlaps `C` `cp.async.cg` loads directly with 16 WGMMA instructions (ordered by `fence.proxy.async.shared::cta` + `bar.sync 0`) into a 272-byte-strided zero-bank-conflict SMEM epilogue buffer and emits coalesced 128-bit `st.global.cs.v4.b32` streaming stores.
 - Both kernels enforce fail-closed PTX prologue traps on `%ntid.{x,y,z}`, `%nctaid.{x,y,z}`, 16-byte pointer alignment, tile divisibility, 31-bit dimension bounds, and 64-bit element length bounds (`p_*_len`).
 
-### 2.2 Hopper `sm_90`/`sm_90a` 128-Bit Vector Atomics in `lib/ml/cuda_recsys_sparse_emb.aln`
+### 2.2 Hopper `sm_90`/`sm_90a` 128-Bit Vector Atomics in `lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln`
 
 - Upgrades `ptx-hdr` to emit `.version 8.1` when targeting `sm_90` or `sm_90a`, and switches `bwd-scatter-adds` on Hopper+ (`sm_90`, `sm_90a`, `sm_100`, `sm_120`) from 4/8 scalar `red.global.add.f32` instructions to 1/2 128-bit `red.global.add.v4.f32` instructions (`REDG.E.ADD.F32x4` in SASS) guarded by a fail-closed 16-byte alignment trap on `d_weights`.
 - Exports `rse-fwd-plan-compile-for!` and `rse-bwd-scatter-plan-compile-for!` for explicit architecture dispatch while preserving the existing `sm_80` wrappers.
@@ -64,4 +64,4 @@ Two new pure (`--caps none`, `.version 8.4`, `.target sm_90a`) Hopper WGMMA kern
 - **A100 `sdpa_full_bf16` (`0.937x`) and `dlrm_t26_b4096_d64_bf16_train` (`0.868x`):** Tracked as Active WIP on Ampere `sm_80` (both win on Hopper `sm_90a`: `1.084x` and `2.746x`).
 - **Pinned Public PyTorch Rerun:** All 6 verified JSONs are marked `"benchmark_status": "provisional_offline_host_pytorch"` until re-run against a pinned public PyPI PyTorch wheel on an internet-connected GPU host.
 - **Fused Open-Source HSTU Comparator:** Comparing against fused external HSTU implementations remains tracked as Active WIP alongside the PyTorch eager CUDA-Graph reference.
-- **Root `README.md:318` Module Count Sync:** Adding `lib/ml/cuda_pr1_ptx_sm90a.aln` increments live [`lib/ml/`](../../../lib/ml/) modules from `325` to `326`; root `README.md` stays untouched per PR scope and should be synced upstream when landing.
+- **Root `README.md:318` Module Count Sync:** Adding `lib/ml/cuda_ops_mods/cuda_pr1_ptx_sm90a.aln` increments live [`lib/ml/`](../../../lib/ml/) modules from `325` to `326`; root `README.md` stays untouched per PR scope and should be synced upstream when landing.

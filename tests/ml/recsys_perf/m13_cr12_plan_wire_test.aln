@@ -112,7 +112,7 @@
          (_w (check "write probe" (sh/write-atomic src (caps-probe-src) 384)))
          (r (sh/exec-cmd (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" src "--run" "main") "")))
     (check (cat "--caps none probe: " (at r 1) (at r 2)) (and (fx= 0 (at r 0)) (s/contains (at r 1) "CR12_CAPS_NONE_OK")))
-    (check-no-dyn! (list "lib/ml/cuda_fuse_vec.aln" "lib/ml/plan_recsys_wire.aln" "lib/ml/plan_lt_fuse.aln"))
+    (check-no-dyn! (list "lib/ml/cuda_ops_mods/cuda_fuse_vec.aln" "lib/ml/plan_recsys_wire.aln" "lib/ml/plan_lt_fuse.aln"))
     (print "[PASS] Gate 1a: cuda_fuse_vec + plan_recsys_wire + plan_lt_fuse build and run under --caps none, 0 !dyn")
     t))
 

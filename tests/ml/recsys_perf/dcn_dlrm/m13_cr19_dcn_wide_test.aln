@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W2: Pure-.aln 64x128x32 3-Stage cp.async TensorCore DCN-V2 Cross Engine
-;;; Verification Suite (lib/ml/cuda_dcn_tc_wide.aln & ml.cuda_dcn_tc_dyn auto-dispatch).
+;;; Verification Suite (lib/ml/cuda_rank_mods/cuda_dcn_tc_wide.aln & ml.cuda_dcn_tc_dyn auto-dispatch).
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/dcn_dlrm/m13_cr19_dcn_wide_test.aln
@@ -33,10 +33,10 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, Auto-Dispatch, PTX Guards & 64x ptxas
 ;; ---------------------------------------------------------------------------
 
-;; Verifies lib/ml/cuda_dcn_tc_wide.aln and lib/ml/cuda_dcn_tc_dw.aln pass --caps none with 0 !dyn.
+;; Verifies lib/ml/cuda_rank_mods/cuda_dcn_tc_wide.aln and lib/ml/cuda_rank_mods/cuda_dcn_tc_dw.aln pass --caps none with 0 !dyn.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/cuda_dcn_tc_wide.aln"))
-         (src-dw (read-file "lib/ml/cuda_dcn_tc_dw.aln"))
+  (let* ((src (read-file "lib/ml/cuda_rank_mods/cuda_dcn_tc_wide.aln"))
+         (src-dw (read-file "lib/ml/cuda_rank_mods/cuda_dcn_tc_dw.aln"))
          (_nd (check "0 !dyn in cuda_dcn_tc_wide.aln" (fx= (mh/count-code-lines (s/split-lines src) "!dyn" 0) 0)))
          (_nd2 (check "0 !dyn in cuda_dcn_tc_dw.aln" (fx= (mh/count-code-lines (s/split-lines src-dw) "!dyn" 0) 0)))
          (probe (cat dir "/caps_probe.aln"))

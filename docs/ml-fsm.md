@@ -1,6 +1,6 @@
 # AlienFSM: Zero-Stall Verified Constrained Decoding and Speculative Draft-Tree Verification
 
-AlienFSM is a 100% pure-Alien (`.aln`) structured and constrained decoding engine, adaptive bitmask generator, and speculative draft-tree verifier ([`ext/ml/fsm/`](../ext/ml/fsm/)), paired with Pure-Alien `.aln -> PTX 7.0 sm_80` warp-vectorized CUDA logit-mask & argmax kernels ([`lib/ml/cuda_fsm_mask.aln`](../lib/ml/cuda_fsm_mask.aln), [`ext/ml/fsm/fsm_cuda.aln`](../ext/ml/fsm/fsm_cuda.aln)) and 15 machine-checked Lean 4.36.0 proofs ([`bench/verify/fsm/`](../bench/verify/fsm/)).
+AlienFSM is a 100% pure-Alien (`.aln`) structured and constrained decoding engine, adaptive bitmask generator, and speculative draft-tree verifier ([`ext/ml/fsm/`](../ext/ml/fsm/)), paired with Pure-Alien `.aln -> PTX 7.0 sm_80` warp-vectorized CUDA logit-mask & argmax kernels ([`lib/ml/cuda_attn_mods/cuda_fsm_mask.aln`](../lib/ml/cuda_attn_mods/cuda_fsm_mask.aln), [`ext/ml/fsm/fsm_cuda.aln`](../ext/ml/fsm/fsm_cuda.aln)) and 15 machine-checked Lean 4.36.0 proofs ([`bench/verify/fsm/`](../bench/verify/fsm/)).
 
 ## 1. Architecture Overview
 
@@ -24,7 +24,7 @@ Core components:
   - Exact `low_water_sp` staging UndoJournal with zero observable mutation on failed token accepts, post-success ring eviction (`MAX_UNDO = 4,096`), and dedicated `256 * max_stack_depth` scratch undo for `verify_draft_tree`.
   - Iterative CSR speculative draft-tree verifier supporting up to 256 Medusa/Eagle draft nodes with `O(1)` illegal-subtree pruning, optional per-surviving-node post-token bitmask emission, and atomic dry-run `commit_tree_path`.
   - Mandated load-time grammar validator (`alien_fsm_validate_grammar`) invoked inside `alien_fsm_matcher_init`.
-- **Pure-Alien `.aln -> PTX 7.0` Warp-Vectorized Logit-Mask Kernels ([`lib/ml/cuda_fsm_mask.aln`](../lib/ml/cuda_fsm_mask.aln), [`ext/ml/fsm/fsm_cuda.aln`](../ext/ml/fsm/fsm_cuda.aln)):**
+- **Pure-Alien `.aln -> PTX 7.0` Warp-Vectorized Logit-Mask Kernels ([`lib/ml/cuda_attn_mods/cuda_fsm_mask.aln`](../lib/ml/cuda_attn_mods/cuda_fsm_mask.aln), [`ext/ml/fsm/fsm_cuda.aln`](../ext/ml/fsm/fsm_cuda.aln)):**
   - Supports `fp32`, `fp16`, and `bf16` batched logits `(B, V)` using alias-free 128-bit `ld.global.v4.u32` / `st.global.v4.u32` PTX, exact IEEE negative infinity (`-INFINITY`, `0xFC00`, `0xFF80`), per-row 16-byte alignment checks, and scalar bounds-checked tails for arbitrary vocabulary sizes.
 
 ## 2. Formal Verification (Lean 4.36.0)

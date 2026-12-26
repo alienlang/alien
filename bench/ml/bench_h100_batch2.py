@@ -1920,7 +1920,7 @@ def main():
         "selected_suites": sorted(sel),
         "torch_compile_enabled": bool(compile_ok),
         "rng_policy": "per-suite deterministic seed (42 + suite_id), invariant to --suites split",
-        "source_tree_hash_recipe": "sha256 over sorted(ext/ml/hopper/* + lib/common_util.aln + lib/ml/cuda_ptx_util.aln + lib/ml/cuda_hopper_sm90a_isa.aln) encoded as path\\0bytes\\0",
+        "source_tree_hash_recipe": "sha256 over sorted(ext/ml/hopper/* + lib/common_util.aln + lib/ml/cuda_ptx_util.aln + lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln) encoded as path\\0bytes\\0",
         "classification_statistic": "median_ms",
         "tie_band": [TIE_LO, TIE_HI],
         "timing_protocol": "interleaved counterbalanced A-B-B-A CUDA Graph with 256 MiB L2 eviction once per inner-replay sample group (per-suite inner_replays_per_evict recorded in each entry)",

@@ -39,7 +39,7 @@ Modular C build rule: new C runtime code compiles as separate `.c`/`.o` translat
 
 ### 3.2 Single `RtCompiledPlan` Capture Transaction, Unique Boundary Storage, `REUSE_OUTS` Firewall & Closed Op Table
 
-Compiles graphs into one immutable `RtCompiledPlan` (`RT_FFI_PLAN_FAST_INFER`) with private non-reused internal boundary buffers (`is_plan_internal`), `O(V log V)` 256B-aligned static liveness workspace (`lib/ml/cuda_mem_{slots,plan}.aln`), and fail-closed `RT_FFI_E_ALIAS` overlap checks before launch.
+Compiles graphs into one immutable `RtCompiledPlan` (`RT_FFI_PLAN_FAST_INFER`) with private non-reused internal boundary buffers (`is_plan_internal`), `O(V log V)` 256B-aligned static liveness workspace (`lib/ml/cuda_ops_mods/cuda_mem_{slots,plan}.aln`), and fail-closed `RT_FFI_E_ALIAS` overlap checks before launch.
 
 ### 3.3 Non-Draining `FastDmaRing` & GPU-Resident DSP (`lib/ml/gpu_dsp.aln` & `ext/ml/rt_gpu_dsp.c`)
 

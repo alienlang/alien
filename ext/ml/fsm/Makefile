@@ -26,7 +26,7 @@ $(BUILD_ABS)/alien_fsm.o $(BUILD_ABS)/alien_fsm.h: $(ALN_SRCS) | $(BUILD_ABS)
 $(BUILD_ABS)/libalien_fsm.so: $(BUILD_ABS)/alien_fsm.o | $(BUILD_ABS)
 	$(CC) -shared -Wl,-soname,libalien_fsm.so $(BUILD_ABS)/alien_fsm.o -lpthread -ldl -lm -o $@
 
-$(BUILD_ABS)/libalien_fsm_cuda.so: fsm_cuda.aln fsm_cuda_exports.map ../hopper/h100_cu_driver.c $(ALIEN_LIB)/ml/cuda_fsm_mask.aln $(ALIEN_LIB)/ml/cuda_ptx_util.aln | $(BUILD_ABS)
+$(BUILD_ABS)/libalien_fsm_cuda.so: fsm_cuda.aln fsm_cuda_exports.map ../hopper/h100_cu_driver.c $(ALIEN_LIB)/ml/cuda_attn_mods/cuda_fsm_mask.aln $(ALIEN_LIB)/ml/cuda_ptx_util.aln | $(BUILD_ABS)
 	$(ALIEN) --lib -O2 --strict-c-abi --lib-prefix fsmcu_ --lib-dir $(ALIEN_LIB) \
 	  --out-obj $(BUILD_ABS)/fsm_cuda.o --file fsm_cuda.aln
 	$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
@@ -62,7 +62,7 @@ fuzz: $(BUILD_ABS)/fuzz_100k
 
 cuda: $(BUILD_ABS)/libalien_fsm_cuda.so $(BUILD_ABS)/bench_gpu_a100
 
-ptx-gen: emit_fsm_ptx.aln ../../../lib/ml/cuda_fsm_mask.aln ../../../lib/ml/cuda_ptx_util.aln
+ptx-gen: emit_fsm_ptx.aln ../../../lib/ml/cuda_attn_mods/cuda_fsm_mask.aln ../../../lib/ml/cuda_ptx_util.aln
 	@set -eu; d=$$(mktemp -d); trap "rm -rf -- \"$$d\"" EXIT; \
 	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) emit_fsm_ptx.aln --emit-ptx "$$d"; \
 	out=$$($(PTXAS) -O3 -arch=sm_80 -v "$$d/alien_fsm_mask.ptx" -o "$$d/alien_fsm_mask.cubin" 2>&1); \

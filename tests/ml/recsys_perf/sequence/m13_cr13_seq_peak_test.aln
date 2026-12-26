@@ -63,7 +63,7 @@
 
 ;; Compiles and runs the --caps none probe and checks the modules for !dyn.
 (def- caps-none! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((srcs (list "lib/ml/cuda_split_row_vec8.aln" "lib/ml/cuda_ln_warp.aln" "lib/ml/plan_lt_fuse.aln")))
+  (let ((srcs (list "lib/ml/cuda_recsys_mods/cuda_split_row_vec8.aln" "lib/ml/cuda_recsys_mods/cuda_ln_warp.aln" "lib/ml/plan_lt_fuse.aln")))
     (check "0 !dyn" (fx= 0 (count-dyn srcs 0)))
     (if (not (sh/exec-p "build/alien"))
       (print "[SKIP] Gate 1a: --caps none probe: build/alien not found")

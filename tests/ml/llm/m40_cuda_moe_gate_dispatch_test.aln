@@ -85,7 +85,7 @@
     (t (all-distinct-lp (cdr xs)))))
 
 (def- run-gate-1a! () -> bool (!io !fs)
-  (let* ((src (read-file "lib/ml/cuda_moe_gate_dispatch.aln"))
+  (let* ((src (read-file "lib/ml/cuda_ops_mods/cuda_moe_gate_dispatch.aln"))
          (allk (append (mgd/mgd-all-kernels-for "sm_80") (mgd/mgd-all-kernels-for "sm_90"))))
     (assert-true "0 !dyn in lib" (fx= (count-sub src "!dyn") 0))
     (assert-true "24 PTX modules" (fx= (len allk) 24))

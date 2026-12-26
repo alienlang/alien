@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/m14_shampoo_ffi_test.aln -- End-to-end Pure-Alien C-ABI FFI tests for
-;;; ext/ml/rt_ffi_shampoo.h and lib/ml/cuda_optim_ffi.aln (bit-exact AdamClippy V1/V3,
+;;; ext/ml/rt_ffi_shampoo.h and lib/ml/cuda_ops_mods/cuda_optim_ffi.aln (bit-exact AdamClippy V1/V3,
 ;;; sharded Shampoo across all 35 elements + RMSProp graft, bit-exact RowwiseAdagrad across
 ;;; F32/BF16/F16 + U32/I32, mmap rejection, 4-thread concurrent stress, multi-chunk session
 ;;; auto-cleanup + empty/freed registry verification, and CUDA mock sync / exact +2/+3 launch counts).

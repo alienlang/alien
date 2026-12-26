@@ -2,7 +2,7 @@
 ;;;
 ;;; Retires ext/ml/fsm/cuda/alien_fsm_mask.cu with +0 C/H LOC by reusing the shared zero-header
 ;;; CUlibrary driver shim (ext/ml/hopper/h100_cu_driver.c, -DALIEN_H100_DRV_ONLY) and pure
-;;; --caps none PTX 7.0 sm_80 emitter lib/ml/cuda_fsm_mask.aln.
+;;; --caps none PTX 7.0 sm_80 emitter lib/ml/cuda_attn_mods/cuda_fsm_mask.aln.
 ;;; Exports:
 ;;;   * alien_fsm_cuda_apply_mask_fp32
 ;;;   * alien_fsm_cuda_apply_mask_fp16

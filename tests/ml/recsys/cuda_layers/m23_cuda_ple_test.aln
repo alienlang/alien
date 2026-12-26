@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys/cuda_layers/m23_cuda_ple_test.aln -- Pure-Alien GPU PLE PTX & CUDA-Graph test suite.
 ;;;
 ;;; Gate 1 (pure, no GPU):
-;;;   * lib/ml/cuda_ple.aln has 0 !dyn and 0 bra.uni and compiles cleanly under --caps none.
+;;;   * lib/ml/cuda_rank_mods/cuda_ple.aln has 0 !dyn and 0 bra.uni and compiles cleanly under --caps none.
 ;;;   * Fail-closed PleCudaCfg / ple-spec-col-offsets / missing-kid / missing-ref / arch checks.
 ;;;   * ptxas -v (when installed): all 12 kernels x 4 arches (sm_80/sm_86/sm_90/sm_100) have
 ;;;     0 bytes stack frame, 0 bytes spill stores/loads, and 0 warnings.
@@ -180,7 +180,7 @@
       (strip-comments (cdr lines) (cons clean acc)))))
 
 (def- test-gate1-pure! () -> bool (!fs !try)
-  (let* ((src (read-file "lib/ml/cuda_ple.aln"))
+  (let* ((src (read-file "lib/ml/cuda_rank_mods/cuda_ple.aln"))
          (code (strip-comments (s/split-lines src) nil))
          (c-ok (cp/make-plecudacfg 'bf16 2048 64 512 t (cp/ple-default-eps-bits)))
          (c-bad-dt (cp/make-plecudacfg 'i8 16 4 8 nil (cp/ple-default-eps-bits)))

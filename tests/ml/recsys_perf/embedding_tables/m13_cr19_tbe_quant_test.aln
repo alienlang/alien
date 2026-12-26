@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W7: Pure-.aln Fused INT4 & INT8 Rowwise-Dequantizing TBE Lookup Engine
-;;; Verification Suite (lib/ml/cuda_tbe_quant.aln).
+;;; Verification Suite (lib/ml/cuda_rank_mods/cuda_tbe_quant.aln).
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/embedding_tables/m13_cr19_tbe_quant_test.aln
@@ -31,9 +31,9 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, Quantization Round-Trip, 96x ptxas -v
 ;; ---------------------------------------------------------------------------
 
-;; Verifies lib/ml/cuda_tbe_quant.aln passes --caps none with 0 !dyn.
+;; Verifies lib/ml/cuda_rank_mods/cuda_tbe_quant.aln passes --caps none with 0 !dyn.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/cuda_tbe_quant.aln"))
+  (let* ((src (read-file "lib/ml/cuda_rank_mods/cuda_tbe_quant.aln"))
          (_nd (check "0 !dyn in cuda_tbe_quant.aln" (fx= (mh/count-code-lines (s/split-lines src) "!dyn" 0) 0)))
          (probe (cat dir "/caps_probe.aln"))
          (_w (write-file probe

@@ -64,10 +64,10 @@
           ((sh/exec-p "build/alien") "build/alien")
           (t (sh/which "alien")))))
 
-;; Verifies --caps none build and zero !dyn in lib/ml/cuda_dcn_tc_gemm.aln.
+;; Verifies --caps none build and zero !dyn in lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln.
 (def- gate1-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (check "0 !dyn in cuda_dcn_tc_gemm"
-         (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/cuda_dcn_tc_gemm.aln")) "!dyn" 0 0)))
+         (fx= 0 (mh/count-sub (code-of (read-file "lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln")) "!dyn" 0 0)))
   (let ((abin (find-alien-bin)))
     (if (null abin)
       (progn (print "[SKIP] --caps none probe: build/alien not found") t)

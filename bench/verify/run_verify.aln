@@ -3677,12 +3677,12 @@
     (vec "RecSysServingKernelExtracted" 'extracted-typed "bench/verify/ml/RecSysServingKernelExtracted.lean"
          "lib/ml/recsys_serving_contracts.aln" nil)
     (vec "DcnLaunchExtracted" 'extracted-typed "bench/verify/ml/DcnLaunchExtracted.lean"
-         "lib/ml/cuda_dcn_tc_gemm.aln,lib/ml/cuda_dcn_tc_dyn.aln"
+         "lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln,lib/ml/cuda_rank_mods/cuda_dcn_tc_dyn.aln"
          "@manifest-slice-modules:bench/verify/ml/dcn_launch_roots.txt")
     (vec "DcnWideExtracted" 'extracted-typed "bench/verify/ml/DcnWideExtracted.lean"
-         "lib/ml/cuda_dcn_tc_dyn.aln" "@manifest-slice-modules:bench/verify/ml/dcn_wide_roots.txt")
+         "lib/ml/cuda_rank_mods/cuda_dcn_tc_dyn.aln" "@manifest-slice-modules:bench/verify/ml/dcn_wide_roots.txt")
     (vec "DlrmLaunchExtracted" 'extracted-typed "bench/verify/ml/DlrmLaunchExtracted.lean"
-         "lib/ml/cuda_dlrm_train_fused.aln" "@manifest-slice-modules:bench/verify/ml/dlrm_launch_roots.txt")
+         "lib/ml/cuda_rank_mods/cuda_dlrm_train_fused.aln" "@manifest-slice-modules:bench/verify/ml/dlrm_launch_roots.txt")
     (vec "FlashAttnLaunchExtracted" 'extracted-typed "bench/verify/ml/FlashAttnLaunchExtracted.lean"
          "lib/ml/plan_pattern_fuse.aln" "@manifest-slice-modules:bench/verify/ml/flash_attn_launch_roots.txt")
     (vec "OcpMxfpCdna4Extracted" 'extracted-typed "bench/verify/ml/OcpMxfpCdna4Extracted.lean"

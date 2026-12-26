@@ -1,4 +1,4 @@
-;;; tests/ml/gpu/m36_cuda_fused_swiglu_test.aln -- Certification test for lib/ml/cuda_fused_swiglu.aln.
+;;; tests/ml/gpu/m36_cuda_fused_swiglu_test.aln -- Certification test for lib/ml/cuda_attn_mods/cuda_fused_swiglu.aln.
 ;;;
 ;;; CPU gates (always run; Gate 1c fails closed when ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   Gate 1a: pure --caps none check, zero !dyn, zero bra.uni & 1 .entry/module across all 24 PTX modules.
@@ -188,10 +188,10 @@
 
 ;; Gate 1a: pure --caps none, zero !dyn, zero bra.uni & 1 .entry/module across all 24 PTX modules.
 (def- gate-1a! () -> bool (!io !fs !exec)
-  (let* ((src (read-file "lib/ml/cuda_fused_swiglu.aln"))
+  (let* ((src (read-file "lib/ml/cuda_attn_mods/cuda_fused_swiglu.aln"))
          (_nd (assert-true "0 !dyn" (fx< (string-find src "!dyn" 0) 0)))
          (_al (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file"
-                                 "lib/ml/cuda_fused_swiglu.aln" "--caps" "none" "--check-only") ""))
+                                 "lib/ml/cuda_attn_mods/cuda_fused_swiglu.aln" "--caps" "none" "--check-only") ""))
          (_ok (assert-true (cat "caps none check: " (at _al 2)) (fx= (at _al 0) 0))))
     (chk-kernel-hygiene! (fsg/fsg-all-kernels "sm_80"))
     (chk-kernel-hygiene! (fsg/fsg-all-kernels "sm_90"))

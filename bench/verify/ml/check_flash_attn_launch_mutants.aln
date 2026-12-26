@@ -4,6 +4,7 @@
 ;;; native code, so representation faults are tested apart from arithmetic faults.
 (import sh :as sh)
 (import str :as s)
+(import devtools.mod_path :as mp)
 
 ;; Source of the native sample. Five roots are private, so it runs on scratch modules that only add them to
 ;; the export lists. Boxed roots see every dtype name, including two unsupported ones. Limits sit one below, on
@@ -30,12 +31,13 @@
 
 ;; Run the sampler on the real definitions with wider exports.
 (def- sample! ((dir str)) -> str (!io !fs !exec !try)
-  (let* ((plan (read-file "lib/ml/plan_pattern_fuse.aln")) (attn (read-file "lib/ml/cuda_flash_attn_plan.aln")) (src (cat dir "/Sample.aln"))
-         (_p (write-file (cat dir "/lib/ml/plan_pattern_fuse.aln") (change plan "(export SessCfg " "(export grid-of SessCfg ")))
-         (_a (write-file (cat dir "/lib/ml/cuda_flash_attn_plan.aln") (change attn "(export fa-dt-ok-p " "(export dc16 fa16-bwd-maxreg fa32-bwd-maxreg fa-dt-ok-p ")))
+  (let* ((psrc (mp/locate "." "lib/ml/plan_pattern_fuse.aln")) (asrc (mp/locate "." "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln"))
+         (plan (read-file psrc)) (attn (read-file asrc)) (src (cat dir "/Sample.aln"))
+         (_p (write-file (cat dir "/" psrc) (change plan "(export SessCfg " "(export grid-of SessCfg ")))
+         (_a (write-file (cat dir "/" asrc) (change attn "(export fa-dt-ok-p " "(export dc16 fa16-bwd-maxreg fa32-bwd-maxreg fa-dt-ok-p ")))
          (_s (write-file src (sampler))) (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" (cat dir "/lib") src) "")))
-    (write-file (cat dir "/lib/ml/plan_pattern_fuse.aln") plan)
-    (write-file (cat dir "/lib/ml/cuda_flash_attn_plan.aln") attn)
+    (write-file (cat dir "/" psrc) plan)
+    (write-file (cat dir "/" asrc) attn)
     (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (s/trim (at r 1)) (error (cat "sampler: " (at r 1) (at r 2))))))
 
 ;; No oracle arithmetic here: evaluate the exact definitions just built. The dtype roots only exist over boxed
@@ -459,7 +461,7 @@
 ;; Recompile the caller with one fault and restore its clean bytes before the next.
 (def- wiring! ((dir str) (rows (list (tuple str str str str (list str))))) -> bool (!io !fs !exec !try)
   (if (null rows) (clean! dir)
-    (let* ((row (car rows)) (src (cat "lib/ml/" (at row 1) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+    (let* ((row (car rows)) (src (mp/locate "." (cat "lib/ml/" (at row 1) ".aln"))) (path (cat dir "/" src)) (original (read-file src))
            (all (fixtures)) (sets (at row 4))
            (_k (if (known-p (s/split-ws (string-join (map-tail sets) " ")) all) t (error (cat "unknown fixture in " (at row 0)))))
            (_w (write-file path (change original (at row 2) (at row 3)))) (msg (probe! dir 1)))
@@ -573,7 +575,7 @@
 (def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
                (ms (list (tuple str str str str str (list str))))) -> bool (!io !fs !exec !try)
   (if (null ms) (and (clean! dir) (replay! runner dir lean proof clean))
-    (let* ((m (car ms)) (src (cat "lib/ml/" (at m 0) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+    (let* ((m (car ms)) (src (mp/locate "." (cat "lib/ml/" (at m 0) ".aln"))) (path (cat dir "/" src)) (original (read-file src))
            (_w (write-file path (change original (at m 1) (at m 2)))) (_live (scalar! dir (at m 3)))
            (ext (extract runner dir)) (_r (write-file path original)) (tag "namespace AlienNative")
            (mixed (cat (car (s/split-str clean tag)) tag (nth 1 (s/split-str ext tag))))
@@ -586,9 +588,9 @@
         (error (cat "not killed in " target))))))
 
 ;; Seed regular files only, never links back into the checkout.
-(def- copy-files! ((dir str) (files (list str))) -> bool (!fs !try)
+(def- copy-files! ((dir str) (files (list str))) -> bool (!fs !exec !try)
   (if (null files) t
-    (progn (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
+    (progn (sh/mkdir-p (sh/dirname (cat dir "/" (car files)))) (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
 
 ;; Build one fresh registry runner, audit the proof census and seed the scratch tree.
 (def- run! ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
@@ -603,8 +605,8 @@
                   (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "FlashAttention claim coverage mismatch")
       (progn
         (sh/mkdir-p (cat dir "/lib/ml")) (sh/mkdir-p (cat dir "/bench/verify/ml"))
-        (copy-files! dir (list "lib/common_util.aln" "lib/str.aln" "lib/ml/bin_codec.aln" "lib/ml/num.aln"
-                               "lib/ml/cuda_flash_attn_plan.aln" "lib/ml/plan_pattern_fuse.aln"
+        (copy-files! dir (list "lib/TOPIC-FOLDERS" "lib/common_util.aln" "lib/str.aln" "lib/ml/bin_codec.aln" "lib/ml/num.aln"
+                               "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln" "lib/ml/plan_pattern_fuse.aln"
                                "bench/verify/ml/check_flash_attn_launch_plans.aln" "bench/verify/verif_targets.aln"
                                "bench/verify/ml/flash_attn_launch_roots.txt" "bench/verify/ml/FlashAttnLaunchExtracted.lean"))
         (check-wiring! dir)

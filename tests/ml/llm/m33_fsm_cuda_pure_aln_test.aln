@@ -2,7 +2,7 @@
 ;;; tests/ml/llm/m33_fsm_cuda_pure_aln_test.aln -- Wave 3A (P2-W5) Pure-Alien AlienFSM CUDA test suite.
 ;;;
 ;;; Verifies:
-;;;   1. --caps none purity on lib/ml/cuda_fsm_mask.aln.
+;;;   1. --caps none purity on lib/ml/cuda_attn_mods/cuda_fsm_mask.aln.
 ;;;   2. All 4 emitted sm_80 PTX 7.0 kernels structurally (zero .local, zero bra.uni, 128-bit
 ;;;      v4.u32 vectorized loads/stores, ld.global.nc.u64, exact IEEE -Inf bit patterns
 ;;;      0xFF800000 / 0xFC00 / 0xFF80, bounds guards, strict > argmax tie-breaking).
@@ -336,9 +336,9 @@
 (def- run-m33-in ((alien-bin str) (alien-run str) (ptxas str) (d str)) -> i64 (!io !fs !fs-ro !exec !try)
   (if (fx> (len alien-bin) 0)
     (let ((r (sh/exec-cmd (list alien-bin "--check-only" "--caps" "none" "--lib-dir" "lib"
-                                "--file" "lib/ml/cuda_fsm_mask.aln") nil)))
-      (check! (cat "--caps none failed on lib/ml/cuda_fsm_mask.aln: " (at r 2)) (fx= (at r 0) 0))
-      (print "[PASS] m33 --caps none verified on lib/ml/cuda_fsm_mask.aln"))
+                                "--file" "lib/ml/cuda_attn_mods/cuda_fsm_mask.aln") nil)))
+      (check! (cat "--caps none failed on lib/ml/cuda_attn_mods/cuda_fsm_mask.aln: " (at r 2)) (fx= (at r 0) 0))
+      (print "[PASS] m33 --caps none verified on lib/ml/cuda_attn_mods/cuda_fsm_mask.aln"))
     (print "[SKIP] m33 alien binary not found; skipping --caps none check"))
   (let ((re (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/fsm/emit_fsm_ptx.aln" "--emit-ptx" d) nil)))
     (check! (cat "emit_fsm_ptx failed: " (at re 2)) (fx= (at re 0) 0)))
