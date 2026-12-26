@@ -1355,7 +1355,7 @@ ret pick))))"))
 ;; Match the names in an independent signature list instead of deriving arities from the bodies.
 (def- xa-acr-win-shared-sigs (sigs wanted acc)
   (if (null sigs) (reverse acc)
-    (xa-acr-win-shared-sigs (cdr sigs) wanted (if (has wanted (caar sigs)) (cons (car sigs) acc) acc))))
+    (xa-acr-win-shared-sigs (cdr sigs) wanted (if (xa-acr-has wanted (caar sigs)) (cons (car sigs) acc) acc))))
 
 ;; Shared bodies plus the Windows mailbox, pools and entry. A remote identity is never reachable here.
 (def- xa-acr-win-actor-forms ()

@@ -51,6 +51,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   in place; parallel graph transfers charge the resulting strings by logical size. Tradeoff: sparse zero vectors
   of `12 MiB` and up keep only touched pages resident, but writing one densely now takes its page faults at first
   touch instead of in one batch. Buffers the compiler proves are overwritten first still populate up front.
+- Native Windows x64 ACR (`build/alien --acr --target x86-64-pc-windows-msvc --out-obj|--link-exe`) is now wired into the
+  public CLI with `/cetcompat` and `synchronization.lib` link args, fail-closed flag validation, string-packed Windows
+  runtime IR, and Section 6 documentation in [docs/acr.md](acr.md).
+- Windows executables linked by `--link-exe` reserve an 8 MiB main stack, as on Linux (was 1 MiB). ACR threads reserve
+  exactly their own stack sizes instead of the executable default.
+- `--json` now includes `--warn` results for `--acr` object and `--link-exe` builds on every target. They were dropped on
+  Linux, Android and Apple object builds as well as on Windows.
 - **Context-parallel training:** Reduce modeled peak VRAM with phase-scoped BF16/F32 ring
   buffers, O(L) backward/optimizer wiring, and fail-closed session invalidation when an SHM CP
   phase or lean-step rollback cannot confirm quiescence. The CPU certificate exercises static and

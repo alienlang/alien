@@ -510,6 +510,125 @@
     ((equal base "xa-acr-compile-a64-elf-coop-packed") "xa-acr-compile-a64-elf-coop-rt-qos-packed")
     (t (error (cat "--acr-rt-qos: no rt-qos variant of " base)))))
 
+;; Name of the single-value option that `a` sets, the same for every spelling, or nil for any other token.
+(def- xac-win-acr-single-opt ((a str)) -> any
+  (cond
+    ((member a (list "--out-obj" "--link-exe" "--file" "--gc-size" "--target")) a)
+    ((or (equal a "--compiler") (equal a "--native-compiler")) "--compiler / --native-compiler")
+    ((or (equal a "--opt-notes-out") (xac-starts-with-p a "--opt-notes-out=")) "--opt-notes-out")
+    ((or (equal a "--diag-format") (xac-starts-with-p a "--diag-format=")) "--diag-format")
+    ((or (equal a "--error-format") (xac-starts-with-p a "--error-format=")) "--error-format")
+    (t nil)))
+
+;; Raw-argv scan exclusively for Windows x64 `--acr`, rejecting forbidden flags that a later flag
+;; would overwrite in `opts`, plus conflicting runtime/optimization/singleton flags, without touching
+;; `opts` for stock modes.
+(def- xac-win-acr-raw-argv-loop ((args xac-StrList) (seen any)) -> any
+  (if (null args)
+    nil
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((equal a "--") nil)
+        ((or (equal a "-O0") (equal a "--O0") (equal a "-Os") (equal a "--Os"))
+         (cons "compile" "--acr on x86-64-pc-windows-msvc supports -O1 and -O2 only (not -O0 or -Os)"))
+        ((or (equal a "-O1") (equal a "--O1") (equal a "-O2") (equal a "--O2"))
+         (if (not (null (get seen "opt")))
+           (cons "compile" "duplicate optimization flag for --acr on x86-64-pc-windows-msvc")
+           (xac-win-acr-raw-argv-loop rest (put seen "opt" t))))
+        ((or (equal a "--acr") (equal a "--runtime=acr"))
+         (cond
+           ((not (null (get seen "rt-stock")))
+            (cons "compile" "conflicting --acr and --runtime=stock on x86-64-pc-windows-msvc"))
+           ((not (null (get seen "rt-acr")))
+            (cons "compile" "duplicate --acr / --runtime=acr on x86-64-pc-windows-msvc"))
+           (t (xac-win-acr-raw-argv-loop rest (put seen "rt-acr" t)))))
+        ((equal a "--runtime=stock")
+         (if (not (null (get seen "rt-acr")))
+           (cons "compile" "conflicting --acr and --runtime=stock on x86-64-pc-windows-msvc")
+           (xac-win-acr-raw-argv-loop rest (put seen "rt-stock" t))))
+        ((equal a "--runtime")
+         (let ((v (if (pairp rest) (car rest) "")) (r2 (if (pairp rest) (cdr rest) nil)))
+           (cond
+             ((and (equal v "stock") (not (null (get seen "rt-acr"))))
+              (cons "compile" "conflicting --acr and --runtime=stock on x86-64-pc-windows-msvc"))
+             ((and (equal v "acr") (not (null (get seen "rt-stock"))))
+              (cons "compile" "conflicting --acr and --runtime=stock on x86-64-pc-windows-msvc"))
+             ((and (equal v "acr") (not (null (get seen "rt-acr"))))
+              (cons "compile" "duplicate --acr / --runtime=acr on x86-64-pc-windows-msvc"))
+             ((equal v "acr") (xac-win-acr-raw-argv-loop r2 (put seen "rt-acr" t)))
+             ((equal v "stock") (xac-win-acr-raw-argv-loop r2 (put seen "rt-stock" t)))
+             (t (xac-win-acr-raw-argv-loop r2 seen)))))
+        ((or (equal a "--no-shake") (equal a "--verify-ir-tv-dir") (equal a "--gc-stats"))
+         (cons "compile" (cat "--acr on x86-64-pc-windows-msvc does not support " a)))
+        ((equal a "--otel")
+         (cons "compile" "--acr on x86-64-pc-windows-msvc supports --file, --out-obj, --link-exe, --gc-size, --strict-types, --fp-contract and -O2"))
+        ((equal a "--caps")
+         (cond
+           ((or (null rest) (not (equal (string-downcase (car rest)) "all")))
+            (cons "compile" "--acr on x86-64-pc-windows-msvc does not support --caps (other than all)"))
+           ((not (null (get seen "caps")))
+            (cons "compile" "duplicate --caps for --acr on x86-64-pc-windows-msvc"))
+           (t (xac-win-acr-raw-argv-loop (cdr rest) (put seen "caps" t)))))
+        ((xac-starts-with-p a "--fp-contract=")
+         (if (not (null (get seen "fpc")))
+           (cons "compile" "duplicate --fp-contract for --acr on x86-64-pc-windows-msvc")
+           (xac-win-acr-raw-argv-loop rest (put seen "fpc" t))))
+        ((not (null (xac-win-acr-single-opt a)))
+         (let ((k (xac-win-acr-single-opt a)))
+           (if (not (null (get seen k)))
+             (cons "compile" (cat "duplicate " k " for --acr on x86-64-pc-windows-msvc"))
+             (xac-win-acr-raw-argv-loop (if (and (pairp rest) (fx< (string-find a "=" 0) 0)) (cdr rest) rest) (put seen k t)))))
+        ((or (equal a "--mod-cache") (equal a "--assemble"))
+         (let ((skip (and (pairp rest) (not (xac-starts-with-dash (car rest))))))
+           (xac-win-acr-raw-argv-loop (if skip (cdr rest) rest) seen)))
+        ((or (xac-opt-takes-val-p a) (equal a "--opt-notes-out") (equal a "--opt-notes-fn") (equal a "--opt-notes-pass"))
+         (xac-win-acr-raw-argv-loop (if (pairp rest) (cdr rest) nil) seen))
+        (t (xac-win-acr-raw-argv-loop rest seen))))))
+
+;; Return t iff raw `args` requests ACR (`--acr`, `--runtime=acr`, or `--runtime acr`), respecting value args.
+(def- xac-win-args-saw-acr-p ((args xac-StrList)) -> bool
+  (if (null args)
+    nil
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((equal a "--") nil)
+        ((or (equal a "--acr") (equal a "--runtime=acr")) t)
+        ((equal a "--runtime")
+         (if (and (pairp rest) (equal (car rest) "acr")) t
+           (xac-win-args-saw-acr-p (if (pairp rest) (cdr rest) nil))))
+        ((or (equal a "--mod-cache") (equal a "--assemble"))
+         (let ((skip (and (pairp rest) (not (xac-starts-with-dash (car rest))))))
+           (xac-win-args-saw-acr-p (if skip (cdr rest) rest))))
+        ((or (xac-opt-takes-val-p a) (equal a "--opt-notes-out") (equal a "--opt-notes-fn") (equal a "--opt-notes-pass"))
+         (xac-win-args-saw-acr-p (if (pairp rest) (cdr rest) nil)))
+        (t (xac-win-args-saw-acr-p rest))))))
+
+(def- xac-win-acr-raw-argv-err ((args xac-StrList) (opts xac-Opts)) -> any
+  (if (and (xac-windows-target-p opts) (or (get opts "acr") (xac-win-args-saw-acr-p args)))
+    (xac-win-acr-raw-argv-loop args (map))
+    nil))
+
+;; Options that a Windows x64 --acr build honors, or whose request (no OTel, no stdlib cache, shaking) always holds.
+(def- xac-win-acr-honored-flag-p ((a str)) -> bool
+  (or (member a (list "--acr" "--runtime" "--target" "--file" "--out-obj" "--link-exe" "--link-lib" "--link-dir" "--lib-dir"
+                      "--compiler" "--native-compiler" "--gc-size" "--caps" "--strict-types" "-O1" "--O1" "-O2" "--O2"
+                      "--shake" "--no-otel" "--no-macro-cache" "--no-stdlib-cache" "--json" "--diag-format" "--error-format"
+                      "--warn" "--warn-error" "-Werror" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-out"
+                      "--opt-notes-fn" "--opt-notes-pass"))
+      (xac-starts-with-p a "--runtime=") (xac-starts-with-p a "--fp-contract=") (xac-starts-with-p a "--lib-dir=")
+      (xac-starts-with-p a "--diag-format=") (xac-starts-with-p a "--error-format=") (xac-starts-with-p a "--warn=")
+      (xac-starts-with-p a "--opt-notes-")))
+
+;; First option in args that a Windows x64 --acr build would silently ignore, or nil. Runs after every other check, so
+;; an option with its own diagnostic keeps it.
+(def- xac-win-acr-ignored-flag ((args xac-StrList)) -> any
+  (cond
+    ((or (null args) (equal (car args) "--")) nil)
+    ((not (xac-win-acr-honored-flag-p (car args))) (car args))
+    ((or (xac-opt-takes-val-p (car args)) (member (car args) (list "--opt-notes-out" "--opt-notes-fn" "--opt-notes-pass")))
+     (xac-win-acr-ignored-flag (if (pairp (cdr args)) (cdr (cdr args)) nil)))
+    (t (xac-win-acr-ignored-flag (cdr args)))))
+
 ;; Reject invalid --acr option combinations and ACR-only flags used without --acr.
 (def xac-acr-conflict-err ((opts xac-Opts)) -> any
   (cond
@@ -531,6 +650,23 @@
     ((not (null (get opts "lib-tc")))
      (cons "compile" (cat "--acr cannot be combined with --lib-tc=" (get opts "lib-tc"))))
     ((get opts "win64-leaf-tier2") (cons "compile" "--acr cannot be combined with --win64-leaf-tier2"))
+    ((and (xac-windows-target-p opts) (not (xac-obj-mode-p opts)))
+     (cons "compile" "--acr on x86-64-pc-windows-msvc builds a COFF object: use --out-obj or --link-exe"))
+    ((and (xac-windows-target-p opts) (or (get opts "opt-size") (get opts "o0")))
+     (cons "compile" "--acr on x86-64-pc-windows-msvc supports -O1 and -O2 only (not -O0 or -Os)"))
+    ((and (xac-windows-target-p opts)
+          (or (get opts "no-shake") (not (null (get opts "verify-ir-tv-dir")))))
+     (cons "compile" "--acr on x86-64-pc-windows-msvc does not support --no-shake or --verify-ir-tv-dir"))
+    ((and (xac-windows-target-p opts)
+          (or (not (null (get opts "link-shared"))) (not (null (get opts "link-staticlib")))))
+     (cons "compile" "--acr on x86-64-pc-windows-msvc supports --out-obj and --link-exe only (not --link-shared or --link-staticlib)"))
+    ((and (xac-windows-target-p opts)
+          (or (get opts "lib") (get opts "hidden") (get opts "freestanding") (get opts "otel")
+              (not (null (get opts "lib-prefix"))) (not (null (get opts "emit-header")))
+              (not (null (get opts "emit-modulemap"))) (get opts "strict-c-abi")
+              (not (null (get opts "manifest"))) (not (null (get opts "minos")))
+              (not (null (get opts "sdk-version")))))
+     (cons "compile" "--acr on x86-64-pc-windows-msvc supports --file, --out-obj, --link-exe, --gc-size, --strict-types, --fp-contract and -O2"))
     ((and (xac-acr-obj-target-p opts) (not (xac-obj-mode-p opts)))
      (cons "compile" (cat "--acr on " (get opts "target") " builds " (xac-acr-obj-kind opts)
                           " object: use --out-obj (or --link-*)")))
@@ -554,7 +690,7 @@
                           " does not support --caps (other than all), --check-contracts or -g")))
     ((and (not (xac-acr-obj-target-p opts)) (not (xac-elf-exe-target-p opts)))
      (cons "compile" (cat "--acr is not supported on " (get opts "target")
-                          " (ACR targets: x86-64-linux, aarch64-linux, and Apple / Android --out-obj objects)")))
+                          " (ACR targets: x86-64-linux, aarch64-linux, x86-64-pc-windows-msvc, and Apple / Android --out-obj objects)")))
     ((and (not (xac-acr-obj-target-p opts)) (or (xac-obj-mode-p opts) (get opts "lib")))
      (cons "compile" "--acr can only be used with ELF compilation (--file or --aln-manifest)"))
     ((and (get opts "acr-coop") (get opts "o2"))
@@ -1132,6 +1268,8 @@
                    (xac-strict-types-conflict-err opts0))
                   ((not (null (xac-acr-conflict-err opts0)))
                    (xac-acr-conflict-err opts0))
+                  ((not (null (xac-win-acr-raw-argv-err args opts0)))
+                   (xac-win-acr-raw-argv-err args opts0))
                   ((not (null (xac-debug-info-mode-err opts0)))
                    (xac-debug-info-mode-err opts0))
                   ((not (null (xac-o0-mode-err opts0)))
@@ -1157,6 +1295,8 @@
                      (if (null ce) nil (cons (if (get opts0 "emit-air-l") "emit-air-l" "emit-air") ce))))
                   ((not (null (xac-mt-conflict-err opts0)))
                    (xac-mt-conflict-err opts0))
+                  ((and (get opts0 "acr") (xac-windows-target-p opts0) (not (null (xac-win-acr-ignored-flag args))))
+                   (cons "compile" (cat (xac-win-acr-ignored-flag args) " has no effect with --acr on x86-64-pc-windows-msvc")))
                   (t nil))))
           (if (not (null pre-err))
             (xac-err-opts opts0 (car pre-err) (cdr pre-err) (if (equal (car pre-err) "tv-cli") 2 1) t0)
