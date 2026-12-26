@@ -972,9 +972,10 @@
       (case op
         (lbl (xa-be-a64-p3-fn-encode-short (cdr forms) pos fenv acc rels widx))
         ((align8 align16 align16-pad align32)
-         (let* ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((or (eq op 'align16) (eq op 'align16-pad)) 16) (t 8))))
-                (nw (fxshr pad 2)))
-           (xa-be-a64-p3-fn-encode-short (cdr forms) (fx+ pos pad) fenv (xa-be-a64-push-nops-enc nw acc) rels (fx+ widx nw))))
+         (let* ((al (cond ((eq op 'align32) 32) ((or (eq op 'align16) (eq op 'align16-pad)) 16) (t 8)))
+                (pad (xa-be-a64-align-pad pos al)) (nw (fxshr pad 2)))
+           (xa-be-a64-p3-fn-encode-short (cdr forms) (fx+ pos pad) fenv
+             (xa-be-a64-push-nops-enc nw acc) (cons (list 'align-mark widx nw (fxshr al 2)) rels) (fx+ widx nw))))
         (zeros
          (let* ((cnt (cadr form)) (nw (if (fx> cnt 0) (fxshr (xa-be-a64-align-up cnt 4) 2) 0)))
            (xa-be-a64-p3-fn-encode-short (cdr forms) (fx+ pos (fxshl nw 2)) fenv (xa-be-a64-push-nops-enc nw acc) rels (fx+ widx nw))))
