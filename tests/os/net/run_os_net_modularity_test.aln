@@ -228,7 +228,7 @@
 (def- net-pure-modules () -> (list str)
   (list "os.net_access" "os.net_tcp_access" "os.net_tcp" "os.net_tcp_srv_access" "os.net_tcp_srv"
         "os.net_tls_access" "os.net_tls_native" "os.net_tls_native_stub" "os.net_timed" "os.net_url"
-        "os.net_abi" "os.net_profiles" "os.net_profiles_v5" "os.net_profiles_v6" "os.net_profiles_v7" "os.net_dns" "os.net_dns_sec"
+        "os.net_abi" "os.net_policy" "os.net_profiles" "os.net_profiles_v5" "os.net_profiles_v6" "os.net_profiles_v7" "os.net_dns" "os.net_dns_sec"
         "os.net_ipv6_access" "os.net_ipv6_route" "os.net_ipv6"
         "os.net_wl_access" "os.net_wl_v4_access" "os.net_wl_abi" "os.net_wl_abi_v4"
         "os.net_wl_profiles" "os.net_wl_profiles_v2" "os.net_wl_failover" "os.net_wl_sim_bus" "os.net_wpa3" "os.net_wpa3_v4"
@@ -246,6 +246,7 @@
     ("os.net_wl_v4_access" ())
     ("os.net_wl_abi" ("os.net_abi" "result"))
     ("os.net_wl_abi_v4" ())
+    ("os.net_policy" ("crypto" "os.net_access" "os.net_wl_access" "browser.sec_url" "os.power_thermal"))
     ("os.net_profiles_v7" ("os.net_abi" "os.net_profiles_v6" "os.net_profiles" "result"))
     ("os.net_wl_profiles" ("os.net_wl_abi" "os.net_wl_access" "os.net_abi" "os.net_profiles" "os.dev_profiles" "crypto" "result"))
     ("os.net_wl_profiles_v2" ("os.net_wl_abi_v4" "os.net_wl_v4_access" "os.net_wl_profiles" "os.net_profiles" "os.net_profiles_v6" "os.net_profiles_v7" "result"))
