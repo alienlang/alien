@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 P3 post-RA scheduling, spill/reload pairing, and C-ABI thunk lowering across `src/be/a64/`
+  (`xa_be_a64_p3.aln`, `xa_be_a64_abi.aln`): added fail-closed `x29` escape-guarded private-frame pairing,
+  opposite-bank `ldp`/`v-dup-gpr` hazard checks, `-O0`/`-Os` scheduling isolation, and compact ABI register moves;
+  verified by `tests/multi_target/aarch64/a64_p3_sched_abi_test.aln`, `a64_neon_opt_test.aln`,
+  `a64_cli_tramp_compact_test.aln`, `alien-ir-verify --arch aarch64`, and AArch64 TV binding (68/68 tamper kills).
 - Scaled pure `lib/stats/` multi-core `pmap-vec` workloads across T=1, T=4, T=8, and T=16 (`sample.aln`,
   `hypothesis.aln`, `regression.aln`, `core.aln`, `trees_kmeans.aln`, `trees_kdtree.aln`, `trees_bins.aln`,
   `trees_hist.aln`, `trees_gbdt.aln`, `trees.aln`) with strict bit-exact determinism across `-O1`, `-O2`, `GC64K`,

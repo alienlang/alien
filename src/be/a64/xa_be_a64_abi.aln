@@ -265,17 +265,20 @@
            0))
         (t 0)))))
 
-;; Check whether a resolved parallel-copy move list references frame-relative scratch slots.
-(def- xa-be-a64-movs-need-tmp-p (movs)
+;; Check whether a resolved parallel-copy move list references frame-relative scratch slots
+;; (`fp-tmp`/`fp-tmp2`/`simd-tmp`/`simd-tmp2` lower to `d31`/`d30` unless paired with a GPR).
+(def- xa-be-a64-movs-need-tmp-loop (movs mix-fp-p)
   (cond
     ((null movs) nil)
     ((let ((d (nth 1 (car movs))) (s (nth 2 (car movs))))
-       (or (and (pairp d) (or (eq (car d) 'scratch-slot) (eq (car d) 'fp-tmp) (eq (car d) 'fp-tmp2)
-                              (eq (car d) 'simd-tmp) (eq (car d) 'simd-tmp2)))
-           (and (pairp s) (or (eq (car s) 'scratch-slot) (eq (car s) 'fp-tmp) (eq (car s) 'fp-tmp2)
-                              (eq (car s) 'simd-tmp) (eq (car s) 'simd-tmp2)))))
+       (or (and (pairp d) (or (eq (car d) 'scratch-slot) (and mix-fp-p (xa-be-a64-fp-tmp-loc-p d))))
+           (and (pairp s) (or (eq (car s) 'scratch-slot) (and mix-fp-p (xa-be-a64-fp-tmp-loc-p s))))))
      t)
-    (t (xa-be-a64-movs-need-tmp-p (cdr movs)))))
+    (t (xa-be-a64-movs-need-tmp-loop (cdr movs) mix-fp-p))))
+
+;; Check whether a resolved parallel-copy move list requires frame scratch slots.
+(def- xa-be-a64-movs-need-tmp-p (movs)
+  (xa-be-a64-movs-need-tmp-loop movs (xa-be-a64-movs-gpr-fptmp-p movs)))
 
 ;; Check whether any RA parallel copy in the function requires frame scratch slots.
 (def- xa-be-a64-parcopies-need-tmp-p (pcs)
@@ -284,7 +287,7 @@
     ((xa-be-a64-movs-need-tmp-p (nth 2 (car pcs))) t)
     (t (xa-be-a64-parcopies-need-tmp-p (cdr pcs)))))
 
-;; Detect terminators (>8 GPR / >=2 FP tailcalls, jump-table switches, MV ret) that may need `x29` scratch slots.
+;; Detect terminators (>8 GPR / >8 FP tailcalls, jump-table switches, MV ret) that may need `x29` scratch slots.
 (def- xa-be-a64-term-may-use-tmp-p (tm valtbl nojt)
   (if (null tm)
     nil
@@ -292,7 +295,7 @@
       (or (and (or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
                (pairp args)
                (let ((kc (xa-be-a64-count-args-kinds (cdr args) 0 0 valtbl)))
-                 (or (fx> (car kc) 8) (fx>= (cdr kc) 2))))
+                 (or (fx> (car kc) 8) (fx> (cdr kc) 8))))
           (and (equal op "switch")
                (pairp args)
                (or (not (eq (xa-air-v-op-tag (car args)) 'var))
@@ -460,9 +463,10 @@
          (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr"))
          (t2-out (xa-be-a64-tier2-out-bytes air-fn))
          (can-frameless-base (and (not force-frame-p) (fx= t2-out 0) (not (xa-be-a64-tier2-in-p air-fn))
-                                  (not eff-counted) (not isr-p) (not has-call) (not has-simd) (null saved-roots)
-                                  (null saved-rawsave) (null saved-fpsave) (not has-raw) (null prof-fid)
-                                  (not has-alloca)))
+                                  (not eff-counted) (not isr-p) (not has-call)
+                                  (or (not has-simd) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "no-tc"))
+                                  (null saved-roots) (null saved-rawsave) (null saved-fpsave) (not has-raw)
+                                  (null prof-fid) (not has-alloca)))
          (frameless-p (and can-frameless-base
                            (not (xa-be-a64-parcopies-need-tmp-p (xa-air-ra-res-parcopies ra-res)))
                            (not (xa-be-a64-fn-uses-tmp-p blks 0 nb (xa-air-fn-valtbl air-fn) (xa-be-leaf-nojt-p air-fn)))))
@@ -793,10 +797,11 @@
     ((null (cdr pairs)) (let ((p (car pairs))) (if (equal (car p) (cdr p)) nil (list (list 'mov (car p) (cdr p))))))
     (t (xa-air-ra-resolve-parcopy pairs "x16"))))
 
-;; True when RA location `loc` is an FP parcopy scratch marker (`fp-tmp` or `fp-tmp2`).
-(def- xa-be-a64-fp-tmp-loc-p (loc) (and (pairp loc) (or (eq (car loc) 'fp-tmp) (eq (car loc) 'fp-tmp2))))
+;; True when RA location `loc` is an FP/SIMD parcopy scratch marker (`fp-tmp`/`fp-tmp2`/`simd-tmp`/`simd-tmp2`).
+(def- xa-be-a64-fp-tmp-loc-p (loc)
+  (and (pairp loc) (or (eq (car loc) 'fp-tmp) (eq (car loc) 'fp-tmp2) (eq (car loc) 'simd-tmp) (eq (car loc) 'simd-tmp2))))
 
-;; True when any move in `movs` pairs a GPR with `fp-tmp`/`fp-tmp2` (mixed GPR/FP cycle that must use memory temps).
+;; True when any move in `movs` pairs a GPR with `fp-tmp`/`fp-tmp2`/`simd-tmp`/`simd-tmp2` (mixed cycle needing memory temps).
 (def- xa-be-a64-movs-gpr-fptmp-p (movs)
   (cond
     ((null movs) nil)
@@ -806,12 +811,12 @@
      t)
     (t (xa-be-a64-movs-gpr-fptmp-p (cdr movs)))))
 
-;; Resolve one parcopy endpoint; when `reg-fp-p`, lower `fp-tmp`/`fp-tmp2` to reserved scratch FPRs `d31`/`d30`
-;; so FPR cycles and scalar FP slot swaps preserve full 128-bit lanes and 64-bit scalar A-CSP tokens without `stur-q`/`ldur-q`.
+;; Resolve one parcopy endpoint; when `reg-fp-p`, lower `fp-tmp`/`simd-tmp` to `d31`/`q31` and `fp-tmp2`/`simd-tmp2` to `d30`/`q30`
+;; so FP/SIMD cycles and slot swaps preserve full 128-bit lanes and 64-bit scalar A-CSP tokens without `stur-q`/`ldur-q`.
 (def- xa-be-a64-resolve-parcopy-loc (loc reg-fp-p fr)
   (cond
-    ((and reg-fp-p (pairp loc) (eq (car loc) 'fp-tmp)) (cons 'fpr 31))
-    ((and reg-fp-p (pairp loc) (eq (car loc) 'fp-tmp2)) (cons 'fpr 30))
+    ((and reg-fp-p (pairp loc) (or (eq (car loc) 'fp-tmp) (eq (car loc) 'simd-tmp))) (cons 'fpr 31))
+    ((and reg-fp-p (pairp loc) (or (eq (car loc) 'fp-tmp2) (eq (car loc) 'simd-tmp2))) (cons 'fpr 30))
     (t (xa-be-a64-resolve-loc loc fr))))
 
 ;; Tail loop lowering resolved parcopy `movs` with `reg-fp-p` (`d31`/`d30` vs memory temps) and exact `x16-live-p` tracking.
