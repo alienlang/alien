@@ -607,6 +607,35 @@
          ((res/Err _e) (bad "JWT signing failed"))
          ((res/Ok sig) (res/Ok (cat input "." (crypto/base64url-nopad-encode sig))))))))
 
+  ;; True iff s[i..n) consists solely of printable ASCII bytes including space (0x20..0x7E).
+  (def- jose-printable-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (and (fx>= b 32) (fx<= b 126) (jose-printable-p s (fx+ i 1) n)))))
+
+  ;; True iff s[pos..pos+n) matches lowercase ASCII literal lit[0..n) case-insensitively.
+  (def- ascii-ci-eq-at ((s str) (pos i64) (lit str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((b (byte s (fx+ pos i)))
+             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (and (fx= lb (byte lit i)) (ascii-ci-eq-at s pos lit (fx+ i 1) n)))))
+
+  ;; True iff a JOSE typ header value is printable ASCII (0x20..0x7E, 1..256 bytes) with non-space endpoints.
+  (def- jose-typ-ok-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n 256)
+           (not (fx= (byte s 0) 32)) (not (fx= (byte s (fx- n 1)) 32))
+           (jose-printable-p s 0 n))))
+
+  ;; True iff a JOSE cty header value is printable ASCII and not nested-JWT "JWT" or "application/jwt" (RFC 7515/7519).
+  (def- jose-cty-ok-p ((s str)) -> bool
+    (and (jose-typ-ok-p s)
+         (let ((n (len s)))
+           (not (or (and (fx>= n 3) (ascii-ci-eq-at s 0 "jwt" 0 3)
+                         (or (fx= n 3) (fx= (byte s 3) 59) (fx= (byte s 3) 32)))
+                    (and (fx>= n 15) (ascii-ci-eq-at s 0 "application/jwt" 0 15)
+                         (or (fx= n 15) (fx= (byte s 15) 59) (fx= (byte s 15) 32))))))))
+
   ;; Require strict JOSE header JSON and reject unsupported critical extensions and untrusted RFC 8725 key headers (jku/jwk/x5u/x5c). The header this module signs is accepted by in-place prefix comparison without allocating a header slice.
   (def- jwt-header-slice-p ((token str) (d1 i64) (algorithm str)) -> bool
     (let ((expected (jwt-header-b64 algorithm)))
@@ -619,8 +648,12 @@
                     (not (has hdr "crit")) (not (has hdr "b64"))
                     (not (has hdr "jku")) (not (has hdr "jwk"))
                     (not (has hdr "x5u")) (not (has hdr "x5c"))
-                    (let ((rk (get hdr "kid"))) (or (null rk) (stringp rk)))
-                    (let ((rt (get hdr "typ"))) (or (null rt) (stringp rt))))))))))
+                    (let ((rk (get hdr "kid")))
+                      (or (null rk) (and (stringp rk) (jwks/jwks-kid-valid-p (wa-narrow rk)))))
+                    (let ((rt (get hdr "typ")))
+                      (or (null rt) (and (stringp rt) (jose-typ-ok-p (wa-narrow rt)))))
+                    (let ((rc (get hdr "cty")))
+                      (or (null rc) (and (stringp rc) (jose-cty-ok-p (wa-narrow rc))))))))))))
 
   ;; Decode claims only after authentication, then apply caller policy.
   (def- jwt-claims ((encoded str) (opts JwtVerifyOpts)) -> (res/Result str str)
@@ -753,7 +786,7 @@
   (def- alg-in-list-p ((xs (list str)) (x str)) -> bool
     (cond ((null xs) nil) ((equal (car xs) x) t) (t (alg-in-list-p (cdr xs) x))))
 
-  ;; Decode and police an asymmetric JOSE header: requires alg in allowed-algs, valid optional kid/typ, and forbids crit, b64, jku, jwk, x5u, x5c. Returns (alg . kid).
+  ;; Decode and police an asymmetric JOSE header: requires alg in allowed-algs, valid optional kid/typ/cty, and forbids crit, b64, jku, jwk, x5u, x5c. Returns (alg . kid).
   (def- jwt-asym-header ((encoded str) (allowed-algs (list str))) -> (res/Result (pair str (? str)) str)
     (match (crypto/base64url-nopad-decode encoded)
       ((res/Err _) (bad "invalid JOSE header encoding"))
@@ -763,13 +796,17 @@
            (bad "invalid JOSE header JSON")
            (let ((raw-alg (get hdr "alg"))
                  (raw-kid (get hdr "kid"))
-                 (raw-typ (get hdr "typ")))
+                 (raw-typ (get hdr "typ"))
+                 (raw-cty (get hdr "cty")))
              (cond
                ((or (null raw-alg) (not (stringp raw-alg))) (bad "missing or invalid JOSE alg"))
                ((or (has hdr "crit") (has hdr "b64") (has hdr "jku") (has hdr "jwk") (has hdr "x5u") (has hdr "x5c"))
                 (bad "unsupported or untrusted JOSE header parameter"))
                ((and (not (null raw-kid)) (not (stringp raw-kid))) (bad "invalid JOSE kid"))
-               ((and (not (null raw-typ)) (not (stringp raw-typ))) (bad "invalid JOSE typ"))
+               ((and (not (null raw-typ)) (or (not (stringp raw-typ)) (not (jose-typ-ok-p (wa-narrow raw-typ)))))
+                (bad "invalid JOSE typ"))
+               ((and (not (null raw-cty)) (or (not (stringp raw-cty)) (not (jose-cty-ok-p (wa-narrow raw-cty)))))
+                (bad "invalid JOSE cty"))
                (t
                 (let ((alg (wa-narrow raw-alg))
                       (kid (if (not (null raw-kid)) (wa-narrow raw-kid) nil)))

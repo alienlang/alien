@@ -176,10 +176,25 @@
          (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":[]}") p s) 4 8191) -15)
          (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":\"HS256\",\"alg\":\"RS256\"}") p s) 4 8191) -16)
          (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":\"HS256\",\"\\u0061lg\":\"HS256\"}") p s) 4 8191) -16)
+         (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":\"HS256\",\"alg\":\"none\"}") p s) 4 8191) -16)
+         (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":\"none\",\"alg\":\"HS256\"}") p s) 4 8191) -13)
          (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":\"MD5\"}") p s) 4 8191) -17)
          (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":\"HS256\",\"x\":{\"alg\":\"none\"}}") p s) 4 8191) 1)
          (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}") p s) 8 8191) -12)
-         (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}") p s) 0 8191) 1))))
+         (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":\"HS256\",\"\\u0063rit\":[\"exp\"]}") p s) 8 8191) -12)
+         (fx= (val-tok (mk-raw-jwt (u8-str "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}") p s) 0 8191) 1)
+         ;; Trailing dot, leading dot, whitespace, standard base64 + / =, non-canonical trailing bits in payload/sig
+         (fx= (val-tok (u8-str "eyJhbGciOiJIUzI1NiJ9.e30.AQ.") 4 8191) -7)
+         (fx= (val-tok (u8-str "eyJhbGciOiJIUzI1NiJ9.e30.AQ ") 4 8191) -2)
+         (fx= (val-tok (u8-str "eyJhbGciOiJIUzI1NiJ9.e30.AQ\n") 4 8191) -2)
+         (fx= (val-tok (u8-str "eyJhbGciOiJIUzI1NiJ9.e30.A+B0") 4 8191) -2)
+         (fx= (val-tok (u8-str "eyJhbGciOiJIUzI1NiJ9.e30.A/B0") 4 8191) -2)
+         (fx= (val-tok (u8-str "eyJhbGciOiJIUzI1NiJ9.e30.AQ==") 4 8191) -2)
+         (fx= (val-tok (u8-str "eyJhbGciOiJIUzI1NiJ9.e30.AB") 4 8191) -4)
+         (fx= (val-tok (u8-str "eyJhbGciOiJIUzI1NiJ9.AB.AQ") 4 8191) -4)
+         ;; Unescaped NUL / control byte in JSON string & >U+10FFFF UTF-8 in payload
+         (fx= (jwt/jwt-validate-json-object (u8-of (list 123 34 97 34 58 34 0 34 125)) 0 9 8 nil nil 0) -12)
+         (fx= (jwt/jwt-validate-json-object (u8-of (list 123 34 97 34 58 34 244 144 128 128 34 125)) 0 12 8 nil nil 0) -12))))
 
 (def- spin-validate-into ((i i64) (tok u8-vec) (sc !u8-vec)) -> !u8-vec
   (if (fx>= i 1000)

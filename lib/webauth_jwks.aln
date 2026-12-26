@@ -56,13 +56,13 @@
   (def jwks-key-count ((jwks Jwks)) -> i64
     (length (jwks-keys jwks)))
 
-  ;; True iff s consists solely of printable ASCII bytes (0x21..0x7E) within [1, max-len].
+  ;; True iff s consists solely of printable non-whitespace ASCII bytes (0x21..0x7E).
   (def- kid-bytes-ok-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte s i)))
         (and (fx>= b 33) (fx<= b 126) (kid-bytes-ok-p s (fx+ i 1) n)))))
 
-  ;; True iff kid is a non-empty printable ASCII key identifier up to 256 bytes.
+  ;; True iff kid is a non-empty opaque printable ASCII key identifier up to 256 bytes (RFC 7515/7517).
   (def jwks-kid-valid-p ((kid str)) -> bool
     (let ((n (len kid)))
       (and (fx> n 0) (fx<= n 256) (kid-bytes-ok-p kid 0 n))))
@@ -201,20 +201,24 @@
     (or (has obj "d") (has obj "p") (has obj "q") (has obj "dp")
         (has obj "dq") (has obj "qi") (has obj "oth") (has obj "k")))
 
-  ;; Decode a canonical RFC 7518 §6.3.1.1 Base64urlUInt (no padding, no leading 0x00 octet).
+  ;; Decode a canonical RFC 7518 Section 6.3.1.1 Base64urlUInt (no padding, no leading 0x00 octet, pre-decode cap).
   (def- decode-b64url-uint ((encoded str) (what str)) -> (res/Result int str)
-    (match (crypto/base64url-nopad-decode encoded)
-      ((res/Err _) (bad (cat "invalid base64url in JWK " what)))
-      ((res/Ok raw)
-       (cond
-         ((fx= (len raw) 0) (bad (cat "empty JWK " what)))
-         ((fx= (byte raw 0) 0) (bad (cat "non-canonical leading zero in JWK " what)))
-         ((fx> (len raw) 2048) (bad (cat "JWK " what " exceeds size limit")))
-         (t (res/Ok (xc/bytes->uint raw)))))))
+    (if (fx> (len encoded) 2732)
+      (bad (cat "JWK " what " exceeds size limit"))
+      (match (crypto/base64url-nopad-decode encoded)
+        ((res/Err _) (bad (cat "invalid base64url in JWK " what)))
+        ((res/Ok raw)
+         (cond
+           ((fx= (len raw) 0) (bad (cat "empty JWK " what)))
+           ((fx= (byte raw 0) 0) (bad (cat "non-canonical leading zero in JWK " what)))
+           ((fx> (len raw) 2048) (bad (cat "JWK " what " exceeds size limit")))
+           (t (res/Ok (xc/bytes->uint raw))))))))
 
-  ;; Parse and validate a public RSA JWK (n >= 2048 bits, <= 16384 bits, odd 3 <= e < 2^32, e < n).
+  ;; Parse and validate a public RSA JWK (odd n >= 2048 bits, <= 16384 bits, odd 3 <= e < 2^32, e < n).
   (def- (parse-rsa-jwk v) ((obj (map str v)) (kid (? str)) (alg (? str))) -> (res/Result (? Jwk) str)
     (cond
+      ((or (has obj "crv") (has obj "x") (has obj "y"))
+       (bad "RSA JWK contains incompatible EC/OKP parameter"))
       ((and (not (null alg)) (not (jwk-compat-alg-p "RSA" nil nil alg)))
        (bad "RSA JWK alg incompatible with kty=RSA"))
       (t
@@ -234,6 +238,7 @@
                      (cond
                        ((fx< bits 2048) (bad "RSA JWK modulus below 2048-bit minimum"))
                        ((fx> bits (xc/rsa-max-modulus-bits)) (bad "RSA JWK modulus exceeds 16384-bit limit"))
+                       ((not (= (mod n-val 2) 1)) (bad "RSA JWK modulus must be odd"))
                        ((not (xc/rsa-public-exponent-ok? e-val)) (bad "RSA JWK public exponent invalid or out of range"))
                        ((>= e-val n-val) (bad "RSA JWK public exponent >= modulus"))
                        (t (res/Ok (make-jwk kid "RSA" alg nil n-val e-val ""))))))))))))))))
@@ -281,6 +286,8 @@
          (cond
            ((fx= clen 0)
             (if (null alg) (res/Ok nil) (bad "EC JWK unsupported curve for signing alg")))
+           ((or (has obj "n") (has obj "e"))
+            (bad "EC JWK contains incompatible RSA parameter"))
            ((and (not (null alg)) (not (jwk-compat-alg-p "EC" crv nil alg)))
             (bad "EC JWK alg incompatible with curve"))
            (t
@@ -311,6 +318,8 @@
        (cond
          ((not (equal crv "Ed25519"))
           (if (null alg) (res/Ok nil) (bad "OKP JWK unsupported curve for signing alg")))
+         ((or (has obj "y") (has obj "n") (has obj "e"))
+          (bad "OKP JWK contains incompatible EC/RSA parameter"))
          ((and (not (null alg)) (not (equal alg "EdDSA")))
           (bad "OKP Ed25519 JWK alg must be EdDSA"))
          (t
@@ -326,10 +335,11 @@
                    (bad "OKP Ed25519 JWK x is invalid or small-order"))
                   (t (res/Ok (make-jwk kid "OKP" alg crv 0 0 xb)))))))))))))
 
-  ;; True iff RSA public key (n, e) meets RFC 7518 2048-bit minimum and DoS exponent/modulus bounds.
+  ;; True iff RSA public key (n, e) meets RFC 7518 odd 2048-bit minimum and DoS exponent/modulus bounds.
   (def jwks-rsa-key-valid-p ((n int) (e int)) -> bool
     (let ((bits (xc/int-bit-len n)))
       (and (fx>= bits 2048) (fx<= bits (xc/rsa-max-modulus-bits))
+           (= (mod n 2) 1)
            (xc/rsa-public-exponent-ok? e) (< e n))))
 
   ;; True iff pub-sec1 is a valid 65-byte uncompressed SEC1 P-256 point on curve.

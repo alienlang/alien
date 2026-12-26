@@ -184,7 +184,7 @@
 
   ;; Parse recipient stanzas until the "--- <mac>\n" footer line under strict AgeLimits.
   (def- parse-stanzas-loop ((data str) (pos i64) (hdr-lim i64) (lim AgeLimits)
-                            (cnt i64) (acc (list AgeStanza))) -> (res/Result AgeHeader str)
+                            (cnt i64) (has-scrypt bool) (acc (list AgeStanza))) -> (res/Result AgeHeader str)
     (let ((lf (find-lf data pos hdr-lim)))
       (if (fx< lf 0)
         (res/Err "age: unterminated header or header exceeds max-header-bytes")
@@ -209,11 +209,15 @@
                (match (parse-args-loop data (fx+ pos 3) lf (fx+ pos 3) (fx+ 1 (agelimits-max-stanza-args lim)) 0 nil)
                  ((res/Err e) (res/Err e))
                  ((res/Ok arg-list)
-                  (match (parse-body-loop data (fx+ lf 1) hdr-lim (agelimits-max-stanza-body-bytes lim) 0 (strbuf-new 64))
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok pr)
-                     (let ((st (make-agestanza (car arg-list) (cdr arg-list) (car pr))))
-                       (parse-stanzas-loop data (cdr pr) hdr-lim lim (fx+ cnt 1) (cons st acc)))))))))
+                  (let* ((kind (car arg-list))
+                         (scrypt-now (or has-scrypt (equal kind "scrypt"))))
+                    (if (and scrypt-now (fx> cnt 0))
+                      (res/Err "age: scrypt stanza cannot be combined with other stanzas")
+                      (match (parse-body-loop data (fx+ lf 1) hdr-lim (agelimits-max-stanza-body-bytes lim) 0 (strbuf-new 64))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok pr)
+                         (let ((st (make-agestanza kind (cdr arg-list) (car pr))))
+                           (parse-stanzas-loop data (cdr pr) hdr-lim lim (fx+ cnt 1) scrypt-now (cons st acc)))))))))))
             (t (res/Err "age: unexpected line in header")))))))
 
   ;; Parse and strictly validate an age-encryption.org/v1 header under explicit limits.
@@ -226,7 +230,7 @@
       (cond
         ((or (fx< n 22) (not (string-eq-at data 0 "age-encryption.org/v1\n")))
          (res/Err "age: missing or invalid version header"))
-        (t (parse-stanzas-loop data 22 hdr-lim lim 0 nil)))))
+        (t (parse-stanzas-loop data 22 hdr-lim lim 0 nil nil)))))
 
   ;; Parse and strictly validate an age-encryption.org/v1 header under default safe limits.
   (def age-parse-header ((data str)) -> (res/Result AgeHeader str)
@@ -363,14 +367,19 @@
                        ((fx= (len fk) 16) (res/Ok fk))
                        (t (res/Err "age: unwrapped file key is not 16 bytes"))))))))))))))
 
-  ;; Scan all stanzas with one identity, rejecting any structurally invalid X25519 stanza even after a match.
+  ;; Scan all stanzas with one identity, rejecting any structurally invalid X25519 stanza or conflicting file keys for that identity.
   (def- unwrap-with-id ((id AgeIdentity) (stanzas (list AgeStanza)) (found (? str))) -> (res/Result (? str) str)
     (if (null stanzas)
       (res/Ok found)
       (match (try-unwrap-x25519 id (car stanzas))
         ((res/Err e) (res/Err e))
         ((res/Ok fk)
-         (unwrap-with-id id (cdr stanzas) (if (null found) fk found))))))
+         (cond
+           ((null fk) (unwrap-with-id id (cdr stanzas) found))
+           ((null found) (unwrap-with-id id (cdr stanzas) fk))
+           ((not (c/ct-eq found fk))
+            (res/Err "age: conflicting file keys across recipient stanzas for same identity"))
+           (t (unwrap-with-id id (cdr stanzas) found)))))))
 
   ;; Try a list of parsed identities across header stanzas to recover the 16-byte file key.
   (def- unwrap-with-ids ((ids (list AgeIdentity)) (stanzas (list AgeStanza))) -> (res/Result str str)
@@ -446,8 +455,6 @@
            (if (null pt)
              (res/Err "age: payload chunk authentication failed")
              (stream-decrypt-loop key data (fx+ pos 65552) end (fx+ ctr 1) (strbuf-push-str! sb pt)))))
-        ((fx< rem 16) (res/Err "age: truncated final payload chunk"))
-        ((and (fx> ctr 0) (fx= rem 16)) (res/Err "age: empty non-first final chunk"))
         (t
          (let ((pt (bytes-chacha20-poly1305-open key (stream-nonce ctr t) "" (ct-span data pos end))))
            (if (null pt)
@@ -514,6 +521,7 @@
            (cond
              ((fx< ct-len 16) (res/Err "age: truncated payload"))
              ((and (fx> tail 0) (fx< tail 16)) (res/Err "age: truncated final payload chunk"))
+             ((and (fx> ct-len 65552) (fx= tail 16)) (res/Err "age: empty non-first final chunk"))
              ((fx> est-pt max-payload) (res/Err "age: payload exceeds max-payload-bytes limit"))
              (t
               (match (c/hkdf-sha256 (sub ciphertext poff ct-start) file-key "payload" 32)
