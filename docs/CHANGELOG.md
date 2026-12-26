@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Accelerated AArch64 byte-scan, hash, and vector runtime kernels across `src/air/rt/`
+  (`xa_air_rt_w1_data_bytes.aln`, `xa_air_rt_w1_data_str.aln`): added AArch64 NEON 64B Harley-Seal Carry-Save Adder
+  Hamming (`u8-vec-hamming-rows`), 4-row simultaneous `f32` dot (`vfma`), single-`vmask` sparse `f64` range mask
+  filtering, NEON ASCII case-folding / non-ASCII / JSON-special scanning, overlapping 16..64B byte patch fills, 2x
+  unrolled XXH32 stripes, 32-bit packed ADC loads, and unfused NEON `f64` RNG diversity filtering, gated strictly off
+  `-Os` (`<= 0 B` `-Os` `.text` delta and `+0 B` on `hello_darwin_a64` Gate 1/2), with full x86-64/AArch64 parity
+  coverage in `tests/multi_target/aarch64/a64_rt_num_vec_test.aln`.
 - Improved AArch64 NEON/FP code generation and media/checksum leaf kernels across `src/be/a64/` (`xa_be_a64_prog_a.aln`,
   `xa_be_a64_prog_b.aln`, `xa_be_a64_r5_leaf.aln`, `xa_be_a64_media_leaf.aln`, `xa_be_a64_api_b.aln`): added
   `v-dup-elt` CSE/hoisting, indexed `FMUL`/`FMLA` lane folding, Q-register `LDP`/`STP` pairing, `FADDP`/`FCVTL2`
