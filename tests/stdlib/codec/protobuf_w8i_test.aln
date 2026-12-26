@@ -1,0 +1,470 @@
+;;; tests/stdlib/codec/protobuf_w8i_test.aln -- Wave-8I carry-free 8B SWAR, wide-read varint, bounds,
+;;; acyclic O(1)-stack, linear block-comment, PbTape >= 256B, and 1,344-case SHA-256 differential parity
+;;; suite for data.protobuf_wire and data.protobuf_grammar (--strict-types --caps none).
+(import data.protobuf :as pb)
+(import data.protobuf_wire :as pw)
+(import data.protobuf_fast :as pf)
+(import data.protobuf_grammar :as pg)
+(import result :as res)
+
+;; Converts a 4-bit nibble into lowercase ASCII hex.
+(def- hex-dig ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Hex-encodes b[i..n) into sb.
+(def- hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((v (byte b i)))
+      (hex-loop b (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb (hex-dig (fxshr v 4))) (hex-dig (fxand v 15)))))))
+
+;; Lowercase hex string of bytes b.
+(def- to-hex ((b str)) -> str
+  (hex-loop b 0 (len b) (strbuf-new (fxshl (len b) 1))))
+
+;; Deterministic 31-bit LCG step.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Builds an n-byte string filled with byte b.
+(def- rep-b ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-b b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Repeats string s n times into sb.
+(def- rep-s ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-s s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Builds a byte string of length n with deterministic LCG bytes.
+(def- rand-bytes ((n i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (rand-bytes (fx- n 1) (lcg seed) (strbuf-push-byte! sb (fxand (fxshr seed 8) 255)))))
+
+;; Appends line tag + payload + newline onto sb.
+(def- emit-line! ((sb !strbuf) (tag str) (val str)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb tag) val) 10))
+
+;; Group 1 (256 cases): C-escape SWAR lane coverage across all 256 bytes and exact cap el+8 / el+7 sentinel.
+(def- g1-bytes ((b i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= b 256) sb
+    (let* ((lane (fxand b 7))
+           (s (cat (rep-b 97 lane (strbuf-new lane)) (bytes-byte b) (rep-b 122 (fx- 15 lane) (strbuf-new 16))))
+           (el (pw/esc-len s 0 (len s) 0))
+           (q (pw/quoted s))
+           (t1 (strbuf-to-str (pw/tx-quoted-slice (fx+ el 8) (strbuf-new 32) "  " "k" s 0 (len s))))
+           (t2 (strbuf-to-str (pw/tx-quoted-slice (fx+ el 7) (strbuf-new 32) "  " "k" s 0 (len s))))
+           (ok (and (fx= (len t1) (fx+ el 8)) (fx= (len t2) 1) (fx= (byte t2 0) 1)))
+           ((s1 !strbuf) (emit-line! sb "Q:" (cat (if ok "1" "0") "|" (str el) "|" q "|" t1 "|" (str (len t2))))))
+      (g1-bytes (fx+ b 1) s1))))
+
+;; Group 1b (64 cases): random mixed ASCII/escape/high-bit strings of lengths 0..63.
+(def- g1-rand ((i i64) (seed i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i 64) sb
+    (let* ((s (rand-bytes i seed (strbuf-new i)))
+           (el (pw/esc-len s 0 i 0))
+           (q (pw/quoted s))
+           (sub-off (if (fx> i 2) 1 0))
+           (sub-end (if (fx> i 3) (fx- i 1) i))
+           (ts (strbuf-to-str (pw/tx-quoted-slice 4096 (strbuf-new 64) "" "f" s sub-off sub-end)))
+           ((s1 !strbuf) (emit-line! sb "R:" (cat (str el) "|" q "|" ts))))
+      (g1-rand (fx+ i 1) (lcg (fx+ seed i)) s1))))
+
+;; Encodes a varint (hi, lo) via put-varint and put-v64 and decodes with rd-varint at boundary padding.
+(def- g2-varint-case ((sb !strbuf) (hi i64) (lo i64) (pad i64)) -> !strbuf
+  (let* ((w1 (strbuf-to-str (pw/put-varint (strbuf-new 16) hi lo)))
+         (w2 (strbuf-to-str (pw/put-v64 (strbuf-new 16) hi lo)))
+         (buf (cat w1 (rep-b 85 pad (strbuf-new pad))))
+         (end (len buf)))
+    (bind ((rh i64) (rl i64) (rq i64)) (pw/rd-varint buf 0 end)
+      (let ((sw (pw/skip-wire buf 0 end 0)))
+        (emit-line! sb "V:" (cat (to-hex w1) "=" (to-hex w2) "|" (str rh) ":" (str rl) ":" (str rq) ":" (str sw)))))))
+
+;; Group 2 (160 cases): varints 1B..10B and wide-read padding 0..5.
+(def- g2-varints ((i i64) (seed i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i 160) sb
+    (let* ((shift (fxmod i 64))
+           (val (fxand (fxor (lcg seed) (fxshl (lcg (fx+ seed 7)) 17)) 4294967295))
+           (hi (if (fx< shift 32) 0 (fxand (fxshr val (fx- 63 shift)) 4294967295)))
+           (lo (if (fx< shift 32) (fxand (fxshr val (fx- 31 shift)) 4294967295) val))
+           (pad (fxmod i 6))
+           ((s1 !strbuf) (g2-varint-case sb hi lo pad)))
+      (g2-varints (fx+ i 1) (lcg seed) s1))))
+
+;; Group 2b (96 cases): malformed/truncated/boundary varints, tags, lengths, hex-pad, small-set.
+(def- g2-hostile ((i i64) (seed i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i 96) sb
+    (let* ((n (fxmod i 12))
+           (s (cond
+                ((fx< i 16) (rep-b (fxor 128 (fxand i 15)) n (strbuf-new n)))
+                ((fx< i 32) (cat (rep-b 255 9 (strbuf-new 9)) (bytes-byte (fxand i 15))))
+                ((fx< i 48) (cat (rep-b 128 (fxmod i 6) (strbuf-new 6)) (bytes-byte (fxand i 7))))
+                (t (rand-bytes n seed (strbuf-new n)))))
+           (slen (len s))
+           (hp (pw/hex-pad seed (fxmod i 9) ""))
+           (sm (pw/small-set (list 10 20 30 40 50 60 70 80) (fxmod i 10) i)))
+      (bind ((vh i64) (vl i64) (vq i64)) (pw/rd-varint s 0 slen)
+        (bind ((tn i64) (tw i64) (tq i64)) (pw/rd-tag s 0 slen)
+          (bind ((la i64) (le i64)) (pw/rd-len s 0 slen)
+            (let* ((sw (pw/skip-wire s 0 slen (fxmod i 6)))
+                   ((s1 !strbuf) (emit-line! sb "H:"
+                                   (cat (str vh) ":" (str vl) ":" (str vq) "|"
+                                        (str tn) ":" (str tw) ":" (str tq) "|"
+                                        (str la) ":" (str le) "|" (str sw) "|" hp "|" (str (pw/small-nth sm (fxmod i 10) -1))))))
+              (g2-hostile (fx+ i 1) (lcg seed) s1))))))))
+
+;; Group 3 (128 cases): proto-validate-wire on slices at offsets 0..15 with valid and hostile payloads.
+(def- g3-validate ((i i64) (seed i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i 128) sb
+    (let* ((pfx (rep-b 255 (fxand i 15) (strbuf-new 16)))
+           (pay (if (fx= (fxand i 1) 0)
+                  (cat (bytes-byte 8) (bytes-byte (fxand i 127))
+                       (bytes-byte 18) (bytes-byte 5) "hello"
+                       (bytes-byte 29) (rep-b (fxand i 255) 4 (strbuf-new 4)))
+                  (rand-bytes (fx+ 1 (fxmod i 24)) seed (strbuf-new 24))))
+           (buf (cat pfx pay "ZZZ"))
+           (off (len pfx))
+           (n (len pay))
+           (r1 (pw/proto-validate-wire buf off n 100 1024 8 t t nil))
+           (r2 (pw/proto-validate-wire buf off n 100 1024 8 nil nil t))
+           (s1 (match r1 ((res/Ok e) (cat "O:" (str e))) ((res/Err m) (cat "E:" m))))
+           (s2 (match r2 ((res/Ok e) (cat "O:" (str e))) ((res/Err m) (cat "E:" m))))
+           ((sb1 !strbuf) (emit-line! sb "W:" (cat s1 "|" s2))))
+      (g3-validate (fx+ i 1) (lcg seed) sb1))))
+
+;; Canonical summary of a parsed PbSchema or error string.
+(def- schema-sig ((src str)) -> str
+  (match (pb/pb-schema-parse src)
+    ((res/Err e) (cat "SE:" e))
+    ((res/Ok sc) (cat "SO:" (string-join (pb/pb-schema-message-names sc) ",")))))
+
+;; Group 4 (320 cases): .proto grammar lexer/parser alignment, UTF-8 string/comment, and hostile cases.
+(def- g4-schemas ((i i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i 320) sb
+    (let* ((pad (fxmod i 17))
+           (sp (rep-b 32 pad (strbuf-new pad)))
+           (id-suf (rep-b (fx+ 97 (fxmod i 26)) (fx+ 1 (fxmod i 19)) (strbuf-new 20)))
+           (src
+             (cond
+               ((fx< i 80)
+                (cat "syntax = \"proto3\";\n" sp "package p" (str i) ".sub;\n"
+                     "/* block\n * comment " (rep-b 42 (fxmod i 5) (strbuf-new 5)) "\n" (rep-b 10 (fxmod i 4) (strbuf-new 4)) " */\n"
+                     "// line comment " id-suf "\n"
+                     "message M_" id-suf " {\n" sp
+                     "  int32 f_" id-suf " = 1;\n"
+                     "  repeated uint32 r_" id-suf " = 2 [packed = true];\n"
+                     "  map<string, int64> mp = 3;\n"
+                     "  oneof choice { string s = 4; bytes b = 5; }\n"
+                     "  enum E { ZERO = 0; ONE = 1; }\n"
+                     "  E ev = 6;\n"
+                     "  reserved 100 to 105, \"old_" id-suf "\";\n"
+                     "  option (ext) = \"hello " (bytes-byte (fxor 128 (fxand i 63))) " world\" \"_tail\";\n"
+                     "}\n"))
+               ((fx< i 160)
+                (let ((b (fx+ 128 (fxand i 127))))
+                  (cat "syntax = \"proto3\"; option x = \"" (rep-b 97 (fxmod i 11) (strbuf-new 11))
+                       (bytes-byte b) "\\\"\\\\" (rep-b 98 (fxmod i 9) (strbuf-new 9)) "\"; message A" (str i) " { string s = 1; }")))
+               ((fx< i 240)
+                (case (fxmod i 10)
+                  (0 (cat "syntax = \"proto3\";\n" (rep-b 59 (fx+ 1 (fxmod i 40)) (strbuf-new 40)) " message X { int32 a = 1; }"))
+                  (1 (cat "syntax = \"proto3\";\n/* unterminated " (rep-b 10 (fxmod i 5) (strbuf-new 5)) " comment"))
+                  (2 (cat "syntax = \"proto3\";\noption a = \"unterminated\n\";"))
+                  (3 (cat "syntax = \"proto3\";\noption a = \"bad\\\n\";"))
+                  (4 (cat "syntax = \"proto3\";\nmessage A { " (bytes-byte (fx+ 128 (fxand i 127))) " }"))
+                  (5 (cat "syntax = \"proto3\";\nmessage A { required int32 x = 1; }"))
+                  (6 (cat "syntax = \"proto3\";\nmessage A { int32 x = 19000; }"))
+                  (7 (cat "syntax = \"proto3\";\nenum E { A = 1; }"))
+                  (8 (cat "syntax = \"proto3\";\nmessage A { reserved 1 to 5; int32 x = 3; }"))
+                  (else (cat "syntax = \"proto3\";\nmessage A { int32 a = 1; message B { int32 b = 1; } B sub = 2; }"))))
+               (t
+                (cat "syntax = \"proto3\"; message A { "
+                     "option (a.b) = -123; "
+                     "int32 d = 1; uint32 u = 2; sint32 s3 = 3; sint64 s6 = 4; fixed32 f3 = 5; fixed64 f6 = 6; "
+                     "sfixed32 sf3 = 7; sfixed64 sf6 = 8; float fl = 9; double db = 10; bool bo = 11; "
+                     "string st = 12; bytes by = 13; repeated uint32 pu = 14 [packed = true]; A child = 15; }"))))
+           ((s1 !strbuf) (emit-line! sb "G:" (schema-sig src))))
+      (g4-schemas (fx+ i 1) s1))))
+
+;; Builds a length-delimited record for field num.
+(def- lrec ((num i64) (pay str)) -> str
+  (strbuf-to-str (pw/put-len-fast (pw/put-tag-fast (strbuf-new (fx+ (len pay) 8)) num 2) pay)))
+
+;; Builds a varint record for field num.
+(def- vrec ((num i64) (hi i64) (lo i64)) -> str
+  (strbuf-to-str (pw/put-v64 (pw/put-tag-fast (strbuf-new 16) num 0) hi lo)))
+
+;; Builds a fixed32 record for field num.
+(def- f32rec ((num i64) (v i64)) -> str
+  (strbuf-to-str (pw/put-u32 (pw/put-tag-fast (strbuf-new 12) num 5) v)))
+
+;; Builds a fixed64 record for field num.
+(def- f64rec ((num i64) (hi i64) (lo i64)) -> str
+  (strbuf-to-str (pw/put-u32 (pw/put-u32 (pw/put-tag-fast (strbuf-new 16) num 1) lo) hi)))
+
+;; Selects sfixed64 (hi, lo) limbs exercising 61-bit signed fixnum boundaries (0xEFFFFFFF, 0xF0000000, 0xFFFFFFFF).
+(def- sf64-limbs ((i i64) (v1 i64)) -> (values i64 i64)
+  (case (fxmod i 10)
+    (0 (values 4026531839 4294967295))
+    (1 (values 4026531839 0))
+    (2 (values 4026531840 0))
+    (3 (values 4026531840 1))
+    (4 (values 4294967295 4294967295))
+    (5 (values 4294967295 0))
+    (6 (values 268435455 4294967295))
+    (7 (values 268435456 0))
+    (else (values (fxor 2147483648 (fxand i 63)) (fx+ 1 v1)))))
+
+;; Group 5 (320 cases): >= 260B PbTape streaming text formatting, direct pb-tape-to-text, sfixed64 boundaries, and exact L / L-1 caps.
+(def- g5-tape ((sc pb/PbSchema) (md pg/PbMsgDef) (i i64) (seed i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i 320) sb
+    (let* ((v1 (fxand seed 65535))
+           (v2 (fxand (fxshr seed 7) 4294967295))
+           (sbytes (cond
+                     ((fx< i 80) (rep-b (fx+ 65 (fxmod i 26)) (fx+ 1 (fxmod i 31)) (strbuf-new 32)))
+                     ((fx< i 160) (cat "hi\"" (bytes-byte (fxmod i 32)) "\\'" (rep-b 97 (fxmod i 17) (strbuf-new 17))))
+                     (t (rand-bytes (fx+ 1 (fxmod i 25)) seed (strbuf-new 25)))))
+           (pad-bytes (rep-b (fx+ 65 (fxmod i 26)) 200 (strbuf-new 200)))
+           (packed (strbuf-to-str
+                     (pw/put-v32 (pw/put-v32 (pw/put-v32 (pw/put-v32 (strbuf-new 24) (fxand i 127))
+                                                         (fx+ 128 v1))
+                                             (fx+ 16384 v1))
+                                 v2)))
+           (child-wire (if (fx= (fxand i 3) 0) ""
+                         (cat (vrec 1 0 (fx+ 1 (fxmod i 50))) (lrec 13 sbytes)))))
+      (bind ((sf-hi i64) (sf-lo i64)) (sf64-limbs i v1)
+        (let* ((wire (cat (vrec 1 0 (fx+ 1 v1))
+                          (vrec 2 0 (fx+ 1 (fxand v2 16777215)))
+                          (vrec 3 0 (fx+ 1 (fxand v1 1023)))
+                          (vrec 4 (fxand i 31) (fx+ 1 (fxand v2 16777215)))
+                          (f32rec 5 (fx+ 1 v2))
+                          (f64rec 6 (fxand i 127) (fx+ 1 v2))
+                          (f32rec 7 (fxor 2147483648 v1))
+                          (f64rec 8 sf-hi sf-lo)
+                          (f32rec 9 1065353216)
+                          (f64rec 10 1072693248 0)
+                          (if (fx= (fxand i 1) 1) (vrec 11 0 1) "")
+                          (if (fx< i 160) (lrec 12 sbytes) "")
+                          (lrec 13 (cat pad-bytes sbytes))
+                          (lrec 14 packed)
+                          (lrec 15 child-wire)
+                          (lrec 15 "")))
+               (len-ok (fx>= (len wire) 260))
+               (m (match (pb/pb-decode-msg sc "A" wire) ((res/Ok x) x) ((res/Err e) (error e))))
+               (txt (match (pb/pb-to-text sc m) ((res/Ok t1) t1) ((res/Err e) (error e))))
+               (n (len txt))
+               (lim-ok (pb/pb-to-text-opts sc m (pb/pbopts-with-max-bytes (pb/pb-default-opts) n)))
+               (lim-err (pb/pb-to-text-opts sc m (pb/pbopts-with-max-bytes (pb/pb-default-opts) (if (fx> n 0) (fx- n 1) 0))))
+               (ok1 (match lim-ok ((res/Ok t2) (equal t2 txt)) ((res/Err _) nil)))
+               (ok2 (match lim-err ((res/Ok _) nil) ((res/Err _) t))))
+          (bind ((tp (? pf/PbTape)) (rc i64)) (pf/pb-tape-decode (pg/pbschema-fast sc) "A" wire 32 100000)
+            (let* ((dir-ok (if (or (null tp) (fx< rc 0)) nil
+                             (let ((r-ok (pg/pb-tape-to-text sc md tp n))
+                                   (r-err (pg/pb-tape-to-text sc md tp (if (fx> n 0) (fx- n 1) 0))))
+                               (and (not (null r-ok))
+                                    (match r-ok ((res/Ok t3) (equal t3 txt)) ((res/Err _) nil))
+                                    (not (null r-err))
+                                    (match r-err ((res/Ok _) nil) ((res/Err e) (equal e "protobuf: text output exceeds max-bytes")))))))
+                   ((sb1 !strbuf) (emit-line! sb "T:" (cat (if (and len-ok ok1 ok2 dir-ok) "1" "0") "|" txt))))
+              (g5-tape sc md (fx+ i 1) (lcg seed) sb1))))))))
+
+;; Computes the 1,344-case parity transcript against unmodified bad627e20849.
+(def- compute-parity-dump () -> str
+  (let* ((sc-src "syntax = \"proto3\"; message A { int32 d = 1; uint32 u = 2; sint32 s3 = 3; sint64 s6 = 4; fixed32 f3 = 5; fixed64 f6 = 6; sfixed32 sf3 = 7; sfixed64 sf6 = 8; float fl = 9; double db = 10; bool bo = 11; string st = 12; bytes by = 13; repeated uint32 pu = 14 [packed = true]; repeated A child = 15; }")
+         (sc (match (pb/pb-schema-parse sc-src) ((res/Ok s) s) ((res/Err e) (error e))))
+         (md (get (pg/pbschema-msgs sc) "A"))
+         ((s0 !strbuf) (strbuf-new 65536))
+         ((s1 !strbuf) (g1-bytes 0 s0))
+         ((s2 !strbuf) (g1-rand 0 1337 s1))
+         ((s3 !strbuf) (g2-varints 0 4242 s2))
+         ((s4 !strbuf) (g2-hostile 0 9999 s3))
+         ((s5 !strbuf) (g3-validate 0 7777 s4))
+         ((s6 !strbuf) (g4-schemas 0 s5))
+         ((s7 !strbuf) (g5-tape sc md 0 55555 s6)))
+    (strbuf-to-str s7)))
+
+;; Verifies the 1,344-case SHA-256 parity digest against unmodified bad627e20849 and asserts zero cap/tape failures.
+(def- check-parity-sha256 () -> bool
+  (let ((dump (compute-parity-dump)))
+    (and (fx< (string-find dump "Q:0|" 0) 0)
+         (fx< (string-find dump "T:0|" 0) 0)
+         (equal (to-hex (sha256 dump)) "baf2689aad53e530e60ea605209c15d375f3f564f88c5ee1389449f915a3a1e5"))))
+
+;; Scalar reference C-escape length for one byte b.
+(def- ref-esc-byte ((b i64)) -> i64
+  (cond
+    ((or (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 34) (fx= b 39) (fx= b 92)) 2)
+    ((or (fx< b 32) (fx>= b 127)) 4)
+    (t 1)))
+
+;; Exhaustive 8-lane x 256-value carry-free SWAR check for esc-len and quoted (zero cross-lane carry).
+(def- check-cesc-swar-lanes ((lane i64) (b i64)) -> bool
+  (cond
+    ((fx>= lane 8) t)
+    ((fx>= b 256) (check-cesc-swar-lanes (fx+ lane 1) 0))
+    (t (let* ((s (cat (rep-b 126 lane (strbuf-new lane)) (bytes-byte b) (rep-b 33 (fx- 15 lane) (strbuf-new 16))))
+              (want (fx+ 15 (ref-esc-byte b)))
+              (got (pw/esc-len s 0 16 0))
+              (q (pw/quoted s)))
+         (if (and (fx= got want) (fx= (len q) (fx+ want 2)))
+           (check-cesc-swar-lanes lane (fx+ b 1))
+           nil)))))
+
+;; Exhaustive cross-lane carry pair tests on adjacent bytes (0x7f, 0x00, 0x80, 0xff, 0x22, 0x27, 0x5c, 0x20).
+(def- check-cesc-carry-pairs ((i i64) (j i64) (vals (vec i64))) -> bool
+  (cond
+    ((fx>= i (len vals)) t)
+    ((fx>= j (len vals)) (check-cesc-carry-pairs (fx+ i 1) 0 vals))
+    (t (let* ((a (vec-ref vals i)) (b (vec-ref vals j))
+              (s (cat "AAA" (bytes-byte a) (bytes-byte b) "ZZZ01234567"))
+              (want (fx+ 14 (fx+ (ref-esc-byte a) (ref-esc-byte b))))
+              (got (pw/esc-len s 0 (len s) 0))
+              (q (pw/quoted s)))
+         (if (and (fx= got want) (fx= (len q) (fx+ want 2)))
+           (check-cesc-carry-pairs i (fx+ j 1) vals)
+           nil)))))
+
+;; True iff byte b is a legal proto3 identifier continuation byte [a-zA-Z0-9_].
+(def- ref-ident? ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+;; Exhaustive 8-lane x 256-value carry-free SWAR check for ident-end and str-end in .proto schemas.
+(def- check-lexer-swar ((lane i64) (b i64)) -> bool
+  (cond
+    ((fx>= lane 8) t)
+    ((fx>= b 256) (check-lexer-swar (fx+ lane 1) 0))
+    (t
+     (let* ((id-src (cat "syntax = \"proto3\"; message " (rep-b 97 (fx+ lane 1) (strbuf-new 9))
+                         (bytes-byte b) (rep-b 122 8 (strbuf-new 8)) " {}"))
+            (id-ok (match (pb/pb-schema-parse id-src) ((res/Ok _) t) ((res/Err _) nil)))
+            (str-src (cat "syntax = \"proto3\"; option x = \"" (rep-b 97 lane (strbuf-new 8))
+                          (bytes-byte b) (rep-b 98 9 (strbuf-new 9)) "\"; message M {}"))
+            (str-ok (match (pb/pb-schema-parse str-src) ((res/Ok _) t) ((res/Err _) nil)))
+            (str-expect (and (not (fx= b 10)) (not (fx= b 34)))))
+       (if (and (eq id-ok (ref-ident? b)) (eq str-ok str-expect))
+         (check-lexer-swar lane (fx+ b 1))
+         nil)))))
+
+;; Verifies wrap-free bounds clamping, skip-wire wrap-around, and signed hex-pad parity.
+(def- check-wire-bounds () -> bool
+  (let* ((s "abcdef")
+         (b1 (bind ((_h i64) (_l i64) (q i64)) (pw/rd-varint s -1 6) (fx= q -1)))
+         (b2 (bind ((_h i64) (_l i64) (q i64)) (pw/rd-varint s 0 99) (fx= q -1)))
+         (b3 (bind ((_h i64) (_l i64) (q i64)) (pw/rd-varint s 5 3) (fx= q -1)))
+         (b4 (bind ((_a i64) (q i64)) (pw/rd-len s -2 6) (fx= q -1)))
+         (b5 (bind ((_a i64) (q i64)) (pw/rd-len s 0 99) (fx= q -1)))
+         (b6 (bind ((_n i64) (_w i64) (q i64)) (pw/rd-tag s -1 6) (fx= q -1)))
+         (b7 (bind ((_n i64) (_w i64) (q i64)) (pw/rd-tag s 0 99) (fx= q -1)))
+         (b8 (and (fx= (pw/skip-wire s -1 6 0) -1) (fx= (pw/skip-wire s 0 99 1) -1)
+                  (fx= (pw/skip-wire s 4 6 5) -1) (fx= (pw/skip-wire s 0 6 1) -1)
+                  (fx= (pw/skip-wire s 600000000000000000 -600000000000000000 1) -1)
+                  (fx= (pw/skip-wire s 600000000000000000 -600000000000000000 5) -1)
+                  (fx= (pw/skip-wire s 1152921504606846959 -1152921504606846976 1) -1)
+                  (fx= (pw/skip-wire s 1152921504606846959 -1152921504606846976 5) -1)))
+         (b9 (bind ((q i64) (_b i64)) (pw/skip-group s -1 6 1 0 10 10) (fx= q -1)))
+         (b10 (and (not (pw/utf8-ok? s -1 6)) (not (pw/utf8-ok? s 0 99)) (not (pw/utf8-ok? s 4 2)) (pw/utf8-ok? s 0 6)))
+         (b11 (and (fx= (pw/esc-len s -5 99 0) 6) (fx= (pw/esc-len s 5 2 7) 7)
+                   (equal (strbuf-to-str (pw/cesc-loop s -5 99 (strbuf-new 8))) "abcdef")
+                   (equal (strbuf-to-str (pw/tx-quoted-slice 100 (strbuf-new 16) "" "k" s -5 99)) "k: \"abcdef\"\n")))
+         (b12 (and (equal (strbuf-to-str (pw/tx-room -1 (strbuf-new 8) 1)) (bytes-byte 1))
+                   (equal (strbuf-to-str (pw/tx-empty-repeat -1 (strbuf-new 8) "" "a" 1)) (bytes-byte 1))
+                   (equal (pw/hex-pad 255 20 "") "000000000000000000ff")
+                   (equal (pw/hex-pad 305419896 8 "!") "12345678!")
+                   (equal (pw/hex-pad -1 16 "") "ffffffffffffffff")
+                   (equal (pw/hex-pad -1 17 "") "fffffffffffffffff")
+                   (equal (pw/hex-pad -256 16 "") "ffffffffffffff00")
+                   (equal (pw/hex-pad -1152921504606846976 16 "") "f000000000000000"))))
+    (and b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12)))
+
+;; Verifies linear-time block-comment scanning on 16,384 adjacent single-line /**/ comments (with and without trailing \n).
+(def- check-block-comments-linear () -> bool
+  (let* ((cmts (rep-s "/**/" 16384 (strbuf-new 65536)))
+         (s1 (cat "syntax = \"proto3\"; " cmts " message A { int32 x = 1; }"))
+         (s2 (cat "syntax = \"proto3\"; " cmts " message B { int32 x = 1; }\n"))
+         (s3 (cat "syntax = \"proto3\"; " cmts "\nmessage C { required int32 x = 1; }"))
+         (ok1 (match (pb/pb-schema-parse s1) ((res/Ok sc) (equal (pb/pb-schema-message-names sc) (list "A"))) ((res/Err _) nil)))
+         (ok2 (match (pb/pb-schema-parse s2) ((res/Ok sc) (equal (pb/pb-schema-message-names sc) (list "B"))) ((res/Err _) nil)))
+         (ok3 (match (pb/pb-schema-parse s3) ((res/Ok _) nil) ((res/Err e) (string-eq-at e 0 "protobuf: schema line 2:")))))
+    (and ok1 ok2 ok3)))
+
+;; Checks exact max-bytes and max-bytes - 1 cap enforcement on tx-line-i64 for one integer wire payload.
+(def- check-i64-cap-one ((sc pb/PbSchema) (md pg/PbMsgDef) (wire str) (want str)) -> bool
+  (bind ((tp (? pf/PbTape)) (rc i64)) (pf/pb-tape-decode (pg/pbschema-fast sc) "N" wire 8 1000)
+    (if (or (null tp) (fx< rc 0)) nil
+      (let* ((n (len want))
+             (r-ok (pg/pb-tape-to-text sc md tp n))
+             (r-err (pg/pb-tape-to-text sc md tp (fx- n 1))))
+        (and (not (null r-ok))
+             (match r-ok ((res/Ok s) (equal s want)) ((res/Err _) nil))
+             (not (null r-err))
+             (match r-err ((res/Ok _) nil) ((res/Err e) (equal e "protobuf: text output exceeds max-bytes"))))))))
+
+;; Verifies exact max-bytes / max-bytes - 1 preflight on tx-line-i64 across sign, digit, and 61-bit boundaries.
+(def- check-tx-line-i64-caps () -> bool
+  (let* ((sc-src "syntax = \"proto3\"; message N { sfixed32 a = 1; uint32 b = 2; sfixed64 c = 3; repeated uint32 p = 4 [packed = true]; sint32 z = 5; }")
+         (sc (match (pb/pb-schema-parse sc-src) ((res/Ok s) s) ((res/Err e) (error e))))
+         (md (get (pg/pbschema-msgs sc) "N")))
+    (and (check-i64-cap-one sc md (lrec 4 (bytes-byte 0)) "p: 0\n")
+         (check-i64-cap-one sc md (vrec 2 0 9) "b: 9\n")
+         (check-i64-cap-one sc md (vrec 2 0 10) "b: 10\n")
+         (check-i64-cap-one sc md (vrec 2 0 9999) "b: 9999\n")
+         (check-i64-cap-one sc md (vrec 2 0 10000) "b: 10000\n")
+         (check-i64-cap-one sc md (lrec 4 (strbuf-to-str (pw/put-v32 (strbuf-new 8) 4294967295))) "p: 4294967295\n")
+         (check-i64-cap-one sc md (cat (vrec 2 0 4294967295) (f64rec 3 0 1)) "b: 4294967295\nc: 1\n")
+         (check-i64-cap-one sc md (f32rec 1 4294967295) "a: -1\n")
+         (check-i64-cap-one sc md (f32rec 1 4294967287) "a: -9\n")
+         (check-i64-cap-one sc md (f32rec 1 4294967286) "a: -10\n")
+         (check-i64-cap-one sc md (f32rec 1 4294967197) "a: -99\n")
+         (check-i64-cap-one sc md (f32rec 1 4294967196) "a: -100\n")
+         (check-i64-cap-one sc md (f32rec 1 2147483648) "a: -2147483648\n")
+         (check-i64-cap-one sc md (vrec 5 0 1) "z: -1\n")
+         (check-i64-cap-one sc md (vrec 5 0 19) "z: -10\n")
+         (check-i64-cap-one sc md (f64rec 3 4294967295 4294967295) "c: -1\n")
+         (check-i64-cap-one sc md (f64rec 3 4026531840 0) "c: -1152921504606846976\n")
+         (check-i64-cap-one sc md (f64rec 3 4026531839 4294967295) "c: -1152921504606846977\n")
+         (check-i64-cap-one sc md (f64rec 3 268435455 4294967295) "c: 1152921504606846975\n")
+         (check-i64-cap-one sc md (f64rec 3 268435456 0) "c: 1152921504606846976\n"))))
+
+;; Builds a d-level nested .proto message declaration to test O(1)-stack acyclic p-body on Wasm32.
+(def- mk-nested-proto ((d i64) (open !strbuf) (close !strbuf)) -> str
+  (if (fx<= d 0)
+    (cat "syntax = \"proto3\"; " (strbuf-to-str open) "int32 x = 1;" (strbuf-to-str close))
+    (mk-nested-proto (fx- d 1)
+                     (strbuf-push-str! open (cat "message M" (str d) " { "))
+                     (strbuf-push-str! close " }"))))
+
+;; Builds a length-n integer list (0..n-1) to test tail-recursive O(1)-stack small-set.
+(def- mk-list ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons (fx- n 1) acc))))
+
+;; Verifies O(1)-stack behavior on deep message nesting (depth 100 ok, 101 err) and long small-set (2,000 cells).
+(def- check-o1-stack () -> bool
+  (let* ((ok100 (match (pb/pb-schema-parse (mk-nested-proto 100 (strbuf-new 2048) (strbuf-new 512)))
+                  ((res/Ok sc) (fx= (length (pb/pb-schema-message-names sc)) 100))
+                  ((res/Err _) nil)))
+         (err101 (match (pb/pb-schema-parse (mk-nested-proto 101 (strbuf-new 2048) (strbuf-new 512)))
+                   ((res/Ok _) nil)
+                   ((res/Err _) t)))
+         (xs (pw/small-set (mk-list 2000 nil) 1999 77777))
+         (sm-ok (and (fx= (pw/small-nth xs 0 -1) 0)
+                     (fx= (pw/small-nth xs 1998 -1) 1998)
+                     (fx= (pw/small-nth xs 1999 -1) 77777))))
+    (and ok100 err101 sm-ok)))
+
+;; Runs all Wave-8I protobuf_wire and protobuf_grammar verification suites.
+(def main () -> str
+  (let* ((c1 (check-parity-sha256))
+         (c2 (check-cesc-swar-lanes 0 0))
+         (c3 (check-cesc-carry-pairs 0 0 (vec 0 31 32 34 39 92 126 127 128 191 255)))
+         (c4 (check-lexer-swar 0 0))
+         (c5 (check-wire-bounds))
+         (c6 (check-block-comments-linear))
+         (c7 (check-tx-line-i64-caps))
+         (c8 (check-o1-stack)))
+    (cond
+      ((not c1) "FAIL: parity-sha256")
+      ((not c2) "FAIL: cesc-swar-lanes")
+      ((not c3) "FAIL: cesc-carry-pairs")
+      ((not c4) "FAIL: lexer-swar")
+      ((not c5) "FAIL: wire-bounds")
+      ((not c6) "FAIL: block-comments-linear")
+      ((not c7) "FAIL: tx-line-i64-caps")
+      ((not c8) "FAIL: o1-stack")
+      (t "ALL_TESTS_PASSED"))))

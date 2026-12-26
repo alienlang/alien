@@ -4228,12 +4228,17 @@
       (ra run-opt-fallback-check "msgpack_checked -O2 --fail-on-opt-fallback" "tests/stdlib/codec/msgpack_checked_test.aln" nil)
       (rat run-pure-a64 "msgpack_checked" "tests/stdlib/codec/msgpack_checked_test.aln")
       (rat run-pure-wasm32-compact "msgpack_checked" "tests/stdlib/codec/msgpack_checked_test.aln")))
-    ;; Section protobuf: zero-caps compile check of protobuf, its pure and conformance suites in every mode and on
-    ;; AArch64, the depth, length-prefix, packed-element and exact 64 MiB cap bomb timings, the length-delimited encode DoS
-    ;; timings and the per-case peak live heap bound.
+    ;; Section protobuf: zero-caps compile check of protobuf, its pure, Wave-8I SWAR/parity, and conformance suites
+    ;; in every mode, AArch64, and Wasm32 compact/no-tail-call, plus bomb/DoS/memory/checked gates.
     (sec "protobuf" '((rat run-pdf-compiles ("data.protobuf"))
       (ra run-modes "protobuf --strict-types --caps none" "tests/stdlib/codec/protobuf_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "protobuf" "tests/stdlib/codec/protobuf_test.aln")
+      (ra run-modes "protobuf_w8i --strict-types --caps none" "tests/stdlib/codec/protobuf_w8i_test.aln" strict "ALL_TESTS_PASSED" all)
+      (r run-marker-check "protobuf_w8i -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+          "--file" "tests/stdlib/codec/protobuf_w8i_test.aln") nil nil)
+      (rat run-pure-a64 "protobuf_w8i" "tests/stdlib/codec/protobuf_w8i_test.aln")
+      (rat run-pure-wasm32-compact "protobuf_w8i" "tests/stdlib/codec/protobuf_w8i_test.aln")
       (ra run-modes "protobuf_bomb depth/length/size bombs --strict-types --caps io" "tests/stdlib/codec/protobuf_bomb_time.aln"
         ("--strict-types" "--caps" "io") "PB_BOMB_OK" (o1 o2))
       (ra run-modes "protobuf_conformance --strict-types --caps none" "tests/stdlib/codec/protobuf_conformance_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4280,7 +4285,11 @@
       (ra run-modes "asn1_mem EKU budget boundary and oid-decode cap" "tests/asn1_mem_test.aln" strict "ASN1_MEM_OK" all)
       (rat run-peak-live-cases "asn1_mem" "tests/asn1_mem_test.aln" strict ("eku-wide" "eku-many") "ASN1_MEM_OK" (mem 100663296 1073741824 0) (o1 o2))
       (rat run-checked-codec "asn1_checked" "tests/asn1_checked_test.aln" "ASN1_CHECKED_OK ALL_TESTS_PASSED")))
-    (sec "quic" '((rat run-checked-codec "quic_checked" "tests/stdlib/net/quic_checked_test.aln" "QUIC_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "quic" '((rat run-checked-codec "quic_checked" "tests/stdlib/net/quic_checked_test.aln" "QUIC_CHECKED_OK ALL_TESTS_PASSED")))))
+
+;; Section rows, part 5 of 12, in `all` execution order (see section-table).
+(def- section-rows-5 () (!io !fs !exec !dyn)
+  (list
     ;; Section sketch: standalone strict compilation, functional laws on both targets, and native scale limits.
     (sec "sketch" '((rat run-pdf-compiles ("query.sketch"))
       (ra run-modes "sketch --strict-types --caps none" "tests/stdlib/data/sketch_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4292,11 +4301,7 @@
         "SIMD_BATCH_NEG_OK" (o2))
       (rat run-pure-a64 "simd_batch" "tests/core/simd_batch_test.aln")
       (ra run-modes "sketch >= 5M adds/s and < 1 ms size rejections" "tests/stdlib/data/sketch_scale_test.aln" ("--strict-types" "--caps" "io")
-        "SKETCH_SCALE_OK" (o2))))))
-
-;; Section rows, part 5 of 12, in `all` execution order (see section-table).
-(def- section-rows-5 () (!io !fs !exec !dyn)
-  (list
+        "SKETCH_SCALE_OK" (o2))))
     ;; Section mime: strict zero-capability conformance on both backends and native throughput and bomb gates.
     (sec "mime" '((rat run-pdf-compiles ("http.mime"))
       (ra run-modes "mime --strict-types --caps none" "tests/stdlib/net/mime_test.aln" strict "ALL_TESTS_PASSED" all)
