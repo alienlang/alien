@@ -36,14 +36,14 @@
         "user-extra-leaves.x64.airdump" "user-extra-leaves.a64.mir" "user-extra-leaves.o"
         "boot-warm-leaves.elf" "boot-warm-leaves.elf.map" "boot-warm-leaves.S"
         "boot-warm-leaves.x64.airdump" "boot-warm-leaves.a64.mir" "boot-warm-leaves.o"
-        "boot-warm-entry.o" "boot-warm-vmm.bin" "boot-host.o" "boot-probe.o" "boot-probe.mir"
+        "boot-warm-entry.o" "boot-warm-vmm.bin" "boot-host.o" "boot-probe.o" "boot-probe-start.o" "boot-probe.mir"
         "boot-policy.aln" "boot-policy.als" "boot-policy.h" "boot-policy.o" "boot-policy.mir" "boot-elf.o" "boot-elf.mir"
         "boot-entry-s.o" "boot-entry-s.mir" "user-domain.h" "user-domain.mir" "user-domain-isa.o" "user-domain-isa.mir"
         "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
         "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
         "rogue-fault.o" "rogue-fault.elf" "guest.o" "guest-core.o" "user-domain.o" "ud-core.o" "alienfs.o" "boot_entry.o"
-        "user-entry.o" "user-images.o" "kernel-leaves.o" "alienos-x64.elf" "kvm_boot_aln_raw.o" "kb_host_shim.o" "kvm_boot_aln.o"
-        "kvm-boot-faults.o" "kvm-boot-faults.mir" "kvm_boot" "boot_probe"))
+        "user-entry.o" "user-images.o" "user-probes.o" "kernel-leaves.o" "alienos-x64.elf" "kvm_boot_aln_raw.o" "kb_host_shim.o"
+        "kvm_boot_aln.o" "kvm-boot-faults.o" "kvm-boot-faults.mir" "kvm_boot" "boot_probe"))
 
 ;; Unlink symlinks as well as regular files and attempt every cleanup even if one is blocked.
 ;; sys-unlink returns t on success and nil on failure (rt_b_sys_unlink).
@@ -361,10 +361,10 @@
                        120))))
 
 ;; Build all three real freestanding ELF images before the kernel embeds them verbatim.
-(def- build-users ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !fs !io !exec)
+(def- build-users ((work str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !fs !io !exec)
   (and (verify-dump verifier (cat work "/user-extra-leaves.x64.airdump") 8 "user-extra x86-64")
        (verify-dump verifier (cat work "/user-extra-leaves.a64.mir") 8 "user-extra AArch64")
-       (boot-command (list cc "-m64" "-c" (cat (boot-src) "ring3/user_start.S") "-o" (cat work "/user-start.o")) 120)
+       (el0/emit-user-start-obj (cat work "/user-start.o"))
        (boot-command (list as "--64" "-I" work "-o" (cat work "/user-leaves.o") (cat work "/user-leaves.S")) 120)
        (boot-command (list as "--64" "-I" work "-o" (cat work "/user-extra-leaves.o") (cat work "/user-extra-leaves.S")) 120)
        (build-user-elf work ld 0 "kv-svc")
@@ -398,12 +398,13 @@
          (boot-command (append (list cc "-m64" "-c" (cat src "ring3/user_entry.S") "-o" (cat work "/user-entry.o"))
                                (abi/asm-defines (read-file (cat work "/user-domain.h")))) 120)
          (ud0/emit-user-images-obj work)
+         (ud0/emit-user-probes-obj (cat work "/user-probes.o"))
          (boot-command (list as "--64" "-I" work "-o" leaves (cat work "/kernel-leaves.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" isa (cat work "/boot-isa.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" hal (cat work "/boot-hal-isa.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" extra (cat work "/boot-extra-leaves.S")) 120)
          (boot-command (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
-                             "-T" (cat src "kernel.ld") "-o" out entry (cat work "/guest-core.o")
+                             "-T" (cat src "kernel.ld") "-o" out entry (cat work "/user-probes.o") (cat work "/guest-core.o")
                              leaves isa hal extra (cat work "/user-entry.o")
                              (cat work "/user-images.o") (cat work "/user-domain.o")
                              (cat work "/user-domain-isa.o") (cat work "/boot-entry-s.o")
@@ -454,8 +455,9 @@
          (boot-s verifier work (cat (boot-src) "kvm_boot_faults.als") "kvm-boot-faults" "x86-64-linux" nil nil)
          (boot-command (list cc aln-o (cat work "/kvm-boot-faults.o") "-lm" "-o" (cat work "/kvm_boot")) 120)
          (boot-s verifier work (cat (boot-src) "boot_probe.als") "boot-probe" "x86-64-linux" (list "--allow-syscall") nil)
+         (hb0/emit-boot-probe-start-obj (cat work "/boot-probe-start.o"))
          (boot-command (list cc "-m64" "-nostdlib" "-static" "-no-pie" "-Wl,--build-id=none"
-                             (cat (boot-src) "boot_probe.S") (cat work "/boot-probe.o") "-o" (cat work "/boot_probe"))
+                             (cat work "/boot-probe-start.o") (cat work "/boot-probe.o") "-o" (cat work "/boot_probe"))
                        120))))
 
 ;; Compile only after every stale output has been cleared, including on missing prerequisites (exit 77 skips).
@@ -473,7 +475,7 @@
       ((not as) (print "[SKIP] boot build: as not found") 77)
       ((not ld) (print "[SKIP] boot build: ld not found") 77)
       ((not (sh/sys-which "timeout")) (print "[SKIP] boot build: timeout not found") 77)
-      ((and (build-emitter work) (mir-gate work verifier) (build-users work cc as ld verifier)
+      ((and (build-emitter work) (mir-gate work verifier) (build-users work as ld verifier)
             (build-guest work cc as ld verifier) (build-host work cc as ld verifier runner)) 0)
       (t (rm-stale work (boot-outputs) t) 1))))
 

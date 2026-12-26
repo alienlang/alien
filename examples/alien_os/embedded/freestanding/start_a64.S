@@ -15,5 +15,3 @@ _start:
 afs_complete:
     b afs_complete
 .size _start, .-_start
-
-.include "result.inc"

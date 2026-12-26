@@ -54,17 +54,19 @@
   ;; Select the ELF assembler, linker and optional system emulator for this architecture.
   (def tools-for ((target str)) -> (map str any) (!fs-ro !exec)
     (let* ((x64 (equal target "x86_64-none"))
-           (asm (if x64 (discover "as") (or (override "AARCH64_CLANG") (discover "clang"))))
+           (clang (if x64 nil (or (override "AARCH64_CLANG") (discover "clang"))))
+           (asm (if x64 (discover "as") (or clang (discover "aarch64-linux-gnu-as"))))
            (lld (if x64 nil (override "LLD")))
            (cross (if (or x64 (not (null lld))) nil (discover "aarch64-linux-gnu-ld")))
            (link (if x64 (discover "ld") (or lld cross (discover "ld.lld"))))
            (emulation (cond (x64 "elf_x86_64") ((not (null cross)) "aarch64linux") (t "aarch64elf")))
            (qemu-name (if x64 "qemu-system-x86_64" "qemu-system-aarch64"))
            (qemu (discover qemu-name))
-           (reason (cond ((null asm) (if x64 "as not found" "clang not found"))
+           (reason (cond ((null asm) (if x64 "as not found" "clang and aarch64-linux-gnu-as not found"))
                          ((null link) (if x64 "ld not found" "aarch64-linux-gnu-ld and ld.lld not found"))
                          (t ""))))
-      (map "assembler" asm "linker" link "emulation" emulation "qemu" qemu "qemu_name" qemu-name "reason" reason)))
+      (map "assembler" asm "clang_assembler" (not (null clang)) "linker" link "emulation" emulation
+           "qemu" qemu "qemu_name" qemu-name "reason" reason)))
 
   ;; Hash a retained file without copying it into the Alien heap.
   (def sha256-file ((path str)) -> str (!fs-ro !exec)

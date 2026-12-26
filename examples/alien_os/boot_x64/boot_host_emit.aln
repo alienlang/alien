@@ -1,10 +1,18 @@
 ;;; examples/alien_os/boot_x64/boot_host_emit.aln -- Pure-Alien EM_X86_64 relocatable object
 ;;; emitter for host VMM boundary shims (kb_open3, kb_ioctl_u64, kb_fcntl, kb_host_tsc,
-;;; kb_stop_ctl + on_stop_signal, and async-signal-safe kb_fork_exec_child).
+;;; kb_stop_ctl + on_stop_signal, and async-signal-safe kb_fork_exec_child) and the static boot_probe entry.
 
 (module boot_host_emit
   (import boot_x64_asm :as a)
-  (export emit-kb-host-shim-obj)
+  (export emit-kb-host-shim-obj emit-boot-probe-start-obj)
+
+  ;; Emit boot-probe-start.o. Linux process entry is not a SysV function call, so _start passes the message
+  ;; (sym 1 = .rodata) to boot_probe (sym 2) itself and traps if it returns.
+  (def emit-boot-probe-start-obj ((out-path str)) -> bool !fs
+    (let ((lnk (a/asm-link (list (a/x-lea-rip-sym 72 61 1) (a/x-call-sym 2) (a/bs (list 15 11))))))
+      (a/write-elf-obj out-path (str (at lnk 0)) "ready\n" 0 1 ".bss.cold" 0 1 (str (at lnk 1))
+                       (list (vec "" 0 0 0 0 0) (vec "" 0 3 2 0 0) (vec "boot_probe" 1 0 0 0 0) (vec "_start" 1 2 1 0 14))
+                       2)))
 
   ;; Emit lea rodata+off(%rip), reg (sym 2 = .rodata).
   (def- lea-ro ((rex i64) (modrm i64) (rm (map str i64)) (s str)) -> any

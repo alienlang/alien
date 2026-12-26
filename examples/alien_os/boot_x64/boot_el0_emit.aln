@@ -1,10 +1,17 @@
 ;;; examples/alien_os/boot_x64/boot_el0_emit.aln -- Pure-Alien EM_X86_64 relocatable object
-;;; emitter for Ring-3 user programs (kv-svc.o, mover-worker.o, rogue-fault.o) and the
+;;; emitter for Ring-3 user programs (user-start.o, kv-svc.o, mover-worker.o, rogue-fault.o) and the
 ;;; Ring-0 AlienFS volume wrapper (alienfs.o), with 0 SIMD/x87/SSE instructions.
 
 (module boot_el0_emit
   (import boot_x64_asm :as a)
-  (export emit-kv-svc-obj emit-mover-obj emit-rogue-obj emit-alienfs-obj)
+  (export emit-user-start-obj emit-kv-svc-obj emit-mover-obj emit-rogue-obj emit-alienfs-obj)
+
+  ;; Emit user-start.o, the ELF entry of all three programs. The kernel-assigned role stays in RDI, CALL supplies
+  ;; the SysV return slot, and a return from user_main traps.
+  (def emit-user-start-obj ((out-path str)) -> bool !fs
+    (let ((lnk (a/asm-link (list (a/x-call-sym 2) (a/bs (list 15 11))))))
+      (a/write-elf-obj out-path (str (at lnk 0)) "" 0 1 ".bss.cold" 0 1 (str (at lnk 1))
+                       (list (vec "" 0 0 0 0 0) (vec "user_entry" 1 0 1 0 0) (vec "user_main" 1 0 0 0 0)) 1)))
 
   ;; Emit exit_user((unsigned)out[1]) via SYS_EXIT(11) + ud2.
   (def- emit-exit-out1 () -> (list any)

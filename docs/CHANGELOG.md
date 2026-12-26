@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- AlienOS retired four assembly files. The embedded audit's result record is now Typed Alien-S static data
+  (`examples/alien_os/embedded/freestanding/result.als`), checked by strict MIR and object verification on x86-64 and
+  AArch64, and `.aln` emitters build the `boot_x64` user entry, fault probes and `boot_probe` entry. Program headers
+  and loaded segment bytes are unchanged (ELF file header section offsets differ on `boot_probe`). The AArch64 embedded
+  audit also runs with GNU `as` when clang is missing.
+- The compiler now generates the private C header of the audio media-gate leaves (`adsp_os_media_gate_s.h`) with
+  `--emit-header`, replacing the checked-in copy.
 - Fixed deadlocks and crashes in nested [`par-let`](api-reference.md#zero-capability-pure-concurrency) and `future`.
   `catch-return` frames now survive a `par-let`, `pmap` or `force` whose tasks use `catch-return` themselves. A blocked
   `force` or join no longer runs unrelated work, and a future that runs `par-let` on its forcer no longer hangs when a

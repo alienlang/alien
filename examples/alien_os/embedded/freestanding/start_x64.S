@@ -14,5 +14,3 @@ _start:
 afs_complete:
     jmp afs_complete
 .size _start, .-_start
-
-.include "result.inc"

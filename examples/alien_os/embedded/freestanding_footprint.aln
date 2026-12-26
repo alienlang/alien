@@ -142,12 +142,24 @@
            ".size xfn_footprint_probe, .-xfn_footprint_probe\n.section .note.GNU-stack,\"\",%progbits\n"))
     wrapper))
 
+;; Compile the shared result record and verify the retained object against its MIR.
+(def- emit-result ((root str) (dir str) (alien str) (x64 bool)) -> str (!fs-ro !exec)
+  (let* ((target (if x64 "x86-64-none" "aarch64-none"))
+         (obj (sh/path-join dir "result.o")) (mir (sh/path-join dir "result.mir"))
+         (verify (sh/path-join root "build/alien-ir-verify")))
+    (tools/exec-ok (list alien "--target" target "--allow-static-mut" "--file" (source-path root "result.als")
+                         "--out-obj" obj "--emit-mir" mir "--verify-ir" "--ir-verify-bin" verify))
+    (tools/exec-ok (list verify "--target" target "--strict-unpriv" "--allow-static-mut" "--air-file" mir
+                         "--obj-file" obj))
+    obj))
+
 ;; Assemble directly for the carrier, with no compiler-generated startup or libraries.
-(def- assemble ((root str) (as-path str) (x64 bool) (probe bool) (src str) (dst str)) -> str !exec
-  (let ((arch (if x64 (list "--64") (list "--target=aarch64-none-elf" "-c")))
-        (defsym (cond ((not probe) nil) (x64 (list "--defsym" ".Laudit_probe=1"))
-                      (else (list "-Wa,-defsym,.Laudit_probe=1")))))
-    (tools/exec-ok (cons as-path (append arch defsym (list "-I" (source-path root "") src "-o" dst))))
+(def- assemble ((cfg (map str any)) (x64 bool) (probe bool) (src str) (dst str)) -> str !exec
+  (let* ((clang (get cfg "clang_assembler"))
+         (arch (cond (x64 (list "--64")) (clang (list "--target=aarch64-none-elf" "-c")) (else nil)))
+         (defsym (cond ((not probe) nil) (clang (list "-Wa,-defsym,.Laudit_probe=1"))
+                       (else (list "--defsym" ".Laudit_probe=1")))))
+    (tools/exec-ok (cons (get cfg "assembler") (append arch defsym (list src "-o" dst))))
     dst))
 
 ;; Link static load segments using the same flags for the fixtures and link negatives.
@@ -160,10 +172,12 @@
 ;; Keep identity, section and static-stack evidence for the exact ELF, without claiming execution.
 (def- build-image ((root str) (dir str) (cfg (map str any)) (target str) (wrapper (? str))) -> (map str any) (!fs-ro !exec)
   (let* ((x64 (target-x64 target)) (probe (not (null wrapper))) (name (if probe "probe" "baseline"))
-         (dst (sh/path-join dir (cat name ".elf"))) (asm (get cfg "assembler"))
-         (start (assemble root asm x64 probe (source-path root (if x64 "start_x64.S" "start_a64.S"))
+         (dst (sh/path-join dir (cat name ".elf")))
+         (start (assemble cfg x64 probe (source-path root (if x64 "start_x64.S" "start_a64.S"))
                           (sh/path-join dir (cat name "-start.o"))))
-         (objs (if (null wrapper) (list start) (list start (assemble root asm x64 nil wrapper (sh/path-join dir "probe.o"))))))
+         (result (sh/path-join dir "result.o"))
+         (objs (if (null wrapper) (list start result)
+                 (list start result (assemble cfg x64 nil wrapper (sh/path-join dir "probe.o"))))))
     (tools/exec-ok (link-args (source-path root "image.ld") cfg x64 dst objs))
     (let* ((raw (read-file dst)) (layout (elf/audit-image raw target)) (metrics (audit-code raw layout x64 probe 4096)))
       (if probe
@@ -177,9 +191,9 @@
 (def- negative-host-call ((root str) (dir str) (cfg (map str any)) (x64 bool)) -> bool (!fs !exec)
   (let* ((src (sh/path-join dir "negative-host.S")) (obj (sh/path-join dir "negative-host.o")))
     (write-file src (cat ".section .text.afs_leaves,\"ax\",%progbits\n" (if x64 "call puts\n" "bl puts\n")))
-    (assemble root (get cfg "assembler") x64 nil src obj)
+    (assemble cfg x64 nil src obj)
     (let ((r (sh/exec-cmd (link-args (source-path root "image.ld") cfg x64 (sh/path-join dir "negative-host.elf")
-                                    (list (sh/path-join dir "baseline-start.o") obj)) "")))
+                                    (list (sh/path-join dir "baseline-start.o") (sh/path-join dir "result.o") obj)) "")))
       (require (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "undefined") (s/contains (at r 2) "puts"))
                "link did not reject the expected undefined host call"))))
 
@@ -190,7 +204,7 @@
          (bad (s/replace-all orig "ALIGN(4096) + 4096" "ALIGN(4096)")))
     (require (not (equal orig bad)) "negative guard fixture did not remove the reserved gap")
     (write-file script bad)
-    (tools/exec-ok (link-args script cfg x64 dst (list (sh/path-join dir "baseline-start.o"))))
+    (tools/exec-ok (link-args script cfg x64 dst (list (sh/path-join dir "baseline-start.o") (sh/path-join dir "result.o"))))
     dst))
 
 ;; Link an extra object injecting unpinned .rodata.afs and .bss.afs bytes to test exact-bytes rejection.
@@ -200,10 +214,10 @@
          (dst (sh/path-join dir "negative-rodata-bss.elf"))
          (leaf-obj (sh/path-join dir "probe-leaf.o")))
     (write-file src ".section .rodata.afs,\"a\",%progbits\n.byte 0xcc,0xcc,0xcc,0xcc\n.section .bss.afs,\"aw\",%nobits\n.space 64\n")
-    (assemble root (get cfg "assembler") x64 nil src obj)
-    (assemble root (get cfg "assembler") x64 nil wrapper leaf-obj)
+    (assemble cfg x64 nil src obj)
+    (assemble cfg x64 nil wrapper leaf-obj)
     (tools/exec-ok (link-args (source-path root "image.ld") cfg x64 dst
-                              (list (sh/path-join dir "probe-start.o") leaf-obj obj)))
+                              (list (sh/path-join dir "probe-start.o") (sh/path-join dir "result.o") leaf-obj obj)))
     dst))
 
 ;; Build both distinct audit fixtures or give a concrete tool skip for this carrier.
@@ -211,6 +225,7 @@
   (if (not (equal (get cfg "reason") ""))
     (map "status" "skipped" "target" target "reason" (get cfg "reason"))
     (let* ((dir (new-directory (sh/path-join out target))) (x64 (target-x64 target))
+           (_ (emit-result root dir alien x64))
            (baseline (build-image root dir cfg target nil))
            (wrapper (emit-leaf root dir alien x64))
            (probe (build-image root dir cfg target wrapper))
@@ -244,7 +259,7 @@
     (if (equal alien "") t
       (write-file (sh/path-join out "inputs.json")
         (cat (json/stringify
-               (map "fixture_sources" (source-digests root (list "audit_probe.als" "result.inc"
+               (map "fixture_sources" (source-digests root (list "audit_probe.als" "result.als"
                                                                 "start_x64.S" "start_a64.S" "image.ld") (map))
                     "alien_cli" (tools/tool-manifest alien nil)
                     "compiler" (tools/tool-manifest (sh/path-join root "build/alien-compiler") nil))) "\n")))
@@ -285,8 +300,7 @@
            (sym-path (sh/path-join dir "t0.symmap.json"))
            (wrap (sh/path-join dir "t0.S"))
            (dst (sh/path-join dir "t0.elf"))
-           (asm (get cfg "assembler"))
-           (start-o (assemble root asm x64 nil (source-path root (if x64 "start_x64.S" "start_a64.S"))
+           (start-o (assemble cfg x64 nil (source-path root (if x64 "start_x64.S" "start_a64.S"))
                               (sh/path-join dir "t0-start.o")))
            (sm (compile-fs-leaves root alien src x64 raw-bin sym-path mir))
            (leaves (get sm "leaves")))
@@ -300,8 +314,9 @@
         (require (and (s/starts-with verified "IR-VERIFY PASS (") (s/contains verified "mir_fns=4"))
                  (cat "unexpected strict MIR result for T0 4-root inventory: " verified))
         (write-file (sh/path-join dir "t0.verify") verified))
-      (let* ((t0-o (assemble root asm x64 nil wrap (sh/path-join dir "t0.o")))
-             (_ (tools/exec-ok (link-args (source-path root "image.ld") cfg x64 dst (list start-o t0-o))))
+      (let* ((t0-o (assemble cfg x64 nil wrap (sh/path-join dir "t0.o")))
+             (result (emit-result root dir alien x64))
+             (_ (tools/exec-ok (link-args (source-path root "image.ld") cfg x64 dst (list start-o result t0-o))))
              (raw (read-file dst))
              (layout (elf/audit-image raw target))
              (_ (check-no-libc-edges dst raw))
