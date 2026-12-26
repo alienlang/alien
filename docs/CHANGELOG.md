@@ -66,6 +66,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   seals, so an overflow or a failed prepare cannot leave a decoder without the table a later block names.
   The package tests decode 113 generated frames across the native modes, and they also hand every frame to
   a live `zstd -dc` when that tool is installed.
+- The Zstandard package tests now put Huffman literals and FSE sequences in the same blocks, which
+  neither encoder suite did on its own. Ten frames cross the stream and header thresholds, carry entropy
+  state past raw, RLE and empty blocks, and reach the regenerated block limit exactly, and the reference
+  decoder checks them beside Alien's own.
 - AlienOS host baselines now run in Alien: the Linux loopback and socketpair arms make the same libc socket calls a C
   program would make, with replies from a verified zero-GC leaf, and the syscall baseline times raw `getppid` and
   `sched_yield` in a leaf. The layout header for the C twin is rendered at build time and checked against the leaf
