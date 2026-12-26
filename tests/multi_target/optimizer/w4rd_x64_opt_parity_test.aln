@@ -70,10 +70,15 @@
         0))))
 ")
 
-;; Freestanding 7-arg stack compare fixture (verifies [rbp+16] stays op 2, never op 390, under --strict-unpriv).
+;; Freestanding 7-arg stack compare + 128B `local-buf` zero-init loop fixture (verifies `[rbp+16]` stays op 2,
+;; and two-block `l.alloca` zero-init loop header stays unthreaded for `xav-amir-zinit-match-blk`, under `--strict-unpriv`).
 (def- fs-stack-i32-src () -> str
   "(def cmp7_i64 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= g 0) (return (+ a b)) (return (+ c (+ d (+ e f))))))
+(def zinit_local_buf_128 ((idx i64)) -> i64
+  (local-buf bo 128)
+  (let ((off i64 (bit-and idx 120)))
+    (return (+ (load-u64 bo 32) (load-u64 bo off)))))
 ")
 
 ;; Tier-2 C-ABI 7-arg narrow incoming i32 stack param fixture (verifies [rbp+16] stays movl/movsxd, never op 390).
@@ -220,6 +225,54 @@
            "x86-64 Tier-2 [rbp+16] narrow i32 stack param preserves narrow 32-bit load (no mem cmp)"
            (cat "df_len=" (str (len df)) " has_ld=" (str has-ld) " no_cmp=" (str no-cmp)))))))
 
+;; True when string `x` equals an element of `xs`.
+(def- str-in-list-p ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-list-p x (cdr xs)))))
+
+;; Split one parenthesized MIR instruction line `(op a b ...)` into whitespace-separated tokens, or nil.
+(def- mir-line-toks ((line str)) -> (list str)
+  (let* ((t0 (s/trim line)) (n (len t0)))
+    (if (and (fx>= n 2) (fx= (byte t0 0) 40) (fx= (byte t0 (fx- n 1)) 41))
+      (s/split-ws (sub t0 1 (fx- n 1)))
+      nil)))
+
+;; Scan `zinit_local_buf_128` MIR lines for a 2-block zero-init loop: unthreaded preheader `jmp L_hdr`,
+;; earlier `(0 L_body)`, and header `(0 L_hdr) ... (10 r 128) (5|6 "b" L_body)`.
+(def- scan-zinit-mir-lines ((lines (list str)) (seen (list str)) (jmps (list str)) (cur str) (saw-cmp bool)) -> bool
+  (if (null lines)
+    nil
+    (let ((toks (mir-line-toks (car lines))) (rest (cdr lines)))
+      (if (null toks)
+        (scan-zinit-mir-lines rest seen jmps "" nil)
+        (let ((op (car toks)) (nt (len toks)))
+          (cond
+            ((and (equal op "0") (fx>= nt 2))
+             (let ((lbl (nth 1 toks)))
+               (scan-zinit-mir-lines rest (cons lbl seen) jmps lbl nil)))
+            ((and (or (equal op "7") (equal op "8")) (fx>= nt 2))
+             (scan-zinit-mir-lines rest seen (cons (nth 1 toks) jmps) "" nil))
+            ((and (equal op "10") (fx>= nt 3) (equal (nth 2 toks) "128") (fx> (len cur) 0))
+             (scan-zinit-mir-lines rest seen jmps cur t))
+            ((and saw-cmp (or (equal op "5") (equal op "6")) (fx>= nt 3) (equal (nth 1 toks) "\"b\""))
+             (let ((tgt (nth 2 toks)))
+               (if (and (not (equal tgt cur)) (str-in-list-p tgt seen) (str-in-list-p cur jmps))
+                 t
+                 (scan-zinit-mir-lines rest seen jmps "" nil))))
+            ((or (equal op "50") (equal op "51") (equal op "191") (equal op "267"))
+             (scan-zinit-mir-lines rest seen jmps cur nil))
+            (t (scan-zinit-mir-lines rest seen jmps "" nil))))))))
+
+;; Inspect emitted MIR at `mir-path` to verify `zinit_local_buf_128` still contains its 2-block zero-init loop.
+(def- check-zinit-mir ((mir-path str)) -> bool (!fs-ro)
+  (let* ((raw (read-file mir-path))
+         (hdr "(0 \"xfn:zinit_local_buf_128\")")
+         (p0 (string-find raw hdr 0)))
+    (if (fx< p0 0)
+      nil
+      (let* ((p1 (string-find raw "\n) nil" p0))
+             (body (if (fx< p1 0) "" (sub raw p0 p1))))
+        (scan-zinit-mir-lines (s/split-lines body) nil nil "" nil)))))
+
 ;; Run Wave-4R-D golden-output parity, ALIEN_FORCE_NO_FMA3=1, -O2 -g, -Os, IR-verify, Tier-2 [rbp+16], and freestanding checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cwd0 (sh/cwd)) (cwd (if (stringp cwd0) cwd0 "."))
@@ -246,6 +299,7 @@
                  (fs7o (join-path wd "fs7.o")) (fs7m (join-path wd "fs7.mir"))
                  (cfs7 (run-cmd (list alien "--target" "x86-64-none" "-O2" "--file" fs7 "--out-obj" fs7o "--emit-mir" fs7m "--verify-ir")))
                  (iv7 (if (car cfs7) (run-cmd (list irv "--air-file" fs7m "--strict-unpriv" "--arch" "x86-64")) (cons nil (cdr cfs7))))
+                 (zm7 (if (car cfs7) (check-zinit-mir fs7m) nil))
                  (t2o (join-path wd "t2.o"))
                  (ct2 (run-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "w4rd_" "--file" t2s "--out-obj" t2o "--verify-ir")))
                  (dt2 (if (car ct2) (check-t2-x64-disasm objdump is-x64 arch t2o) 0))
@@ -287,7 +341,8 @@
                  (tot (fx+ dt2
                            (fx+ hosted-fails
                                 (fx+ (ck (car iv) "alien-ir-verify x86-64" (cdr iv))
-                                     (fx+ (ck (car iv7) "alien-ir-verify --target x86-64-none --strict-unpriv fs-stack cmp7_i64" (cdr iv7))
-                                          (ck (car ct2) "x86-64 --lib -O2 --verify-ir Tier-2 [rbp+16] i32 stack param" (cdr ct2))))))))
+                                     (fx+ (ck (car iv7) "alien-ir-verify --target x86-64-none --strict-unpriv fs-stack cmp7_i64 + zinit_local_buf_128" (cdr iv7))
+                                          (fx+ (ck zm7 "x86-64-none -O2 MIR preserves 2-block zinit_local_buf_128 zero-init loop" fs7m)
+                                               (ck (car ct2) "x86-64 --lib -O2 --verify-ir Tier-2 [rbp+16] i32 stack param" (cdr ct2)))))))))
             (print (cat "w4rd_x64_opt_parity_test: fails=" (str tot)))
             (if (fx= tot 0) 0 1)))))))
