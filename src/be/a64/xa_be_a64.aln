@@ -1336,6 +1336,9 @@
     ((and (not (null bss-lbls)) (has bss-lbls name)) 'bss)
     ((and (not (null ext-set)) (has ext-set name)) 'ext)
     (t (error (cat "xa-be-a64-emit-obj-bundle: unresolved symbol: " (str name))))))
+;; Add external symbol `lbl` to the encoder state `(vec ext-set exts-acc)` unless already present.
+(def- xa-be-a64-obj-ext-add (ext-st lbl)
+  (if (has (vec-ref ext-st 0) lbl) ext-st (vec (put (vec-ref ext-st 0) lbl t) (cons lbl (vec-ref ext-st 1)))))
 ;; Select the AArch64 scaled LDR/STR base opcode and relocation kind for a bit width (8, 16, 32, or 64).
 (def xa-be-a64-obj-ldst-info (is-store width)
   (case width
@@ -1488,14 +1491,9 @@
                      (xa-be-a64-obj-push-u32 w bytes-acc) trels-acc ext-st)))
                (let* ((w (if (eq op 'bl) 2483027968 335544320))
                       (rk (if (eq op 'bl) 'a64-call26 'a64-jump26))
-                      (tr (xa-obj-mk-treloc pos rk 'ext lbl 0 (fx+ pos 4)))
-                      (ext-set (vec-ref ext-st 0))
-                      (exts-acc (vec-ref ext-st 1))
-                      (ext-st1 (if (has ext-set lbl)
-                                 ext-st
-                                 (vec (put ext-set lbl t) (cons lbl exts-acc)))))
+                      (tr (xa-obj-mk-treloc pos rk 'ext lbl 0 (fx+ pos 4))))
                  (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos 4) oenv
-                   (xa-be-a64-obj-push-u32 w bytes-acc) (cons tr trels-acc) ext-st1)))))
+                   (xa-be-a64-obj-push-u32 w bytes-acc) (cons tr trels-acc) (xa-be-a64-obj-ext-add ext-st lbl))))))
           ((adr-lbl adrp-lbl adr-lbl-add adrp-add-lbl)
            (let* ((rd (xa-be-a64-chk-reg31 (cadr form) "adrp rd"))
                   (lbl (nth 2 form))
@@ -1520,6 +1518,7 @@
                            (t 64)))
                   (addend (if (and (eq op 'adrp-ldr-lbl) (fx>= (xa-list-len form) 5)) (nth 4 form) 0))
                   (li (xa-be-a64-obj-ldst-info nil width))
+                  (ext-st (if (or (equal lbl "__environ@GOT") (equal lbl "environ@GOT")) (xa-be-a64-obj-ext-add ext-st lbl) ext-st)) ;; GOT import
                   (sk (xa-be-a64-obj-sym-kind lbl text-lbls (vec-ref oenv 1) (vec-ref oenv 2) (vec-ref ext-st 0)))
                   (w0 (xa-be-a64-u32 (fxor 2415919104 rt)))
                   (w1 (xa-be-a64-ldst-scaled-word (car li) rt rt 0 (fxshr width 3)))

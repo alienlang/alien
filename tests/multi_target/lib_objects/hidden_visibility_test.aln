@@ -71,7 +71,8 @@
     ((fx= (rd-u32 b (fx+ (fx+ shoff (fx* i shent)) 4)) want-ty) i)
     (t (elf-find-sh-by-type b shoff shent (fx+ i 1) n want-ty))))
 
-;; Scan ELF64 `.symtab` entries into `#(locals globals-hid globals-def undefs bad-vis)`.
+;; Scan ELF64 `.symtab` entries into `#(locals globals-hid globals-def undefs bad-vis)`. Imports must bind GLOBAL, except
+;; the weak libc `__environ` (Linux) or `environ` (Android).
 (def- elf-scan-syms-loop ((b str) (so i64) (n i64) (i i64) (stro i64) (strend i64)
                           (locs map) (ghid map) (gdef map) (unds map) (bad list)) -> vec
   (if (fx>= i n)
@@ -91,7 +92,7 @@
            (elf-scan-syms-loop b so n (fx+ i 1) stro strend
              (if (fx> (len nm) 0) (put locs nm t) locs) ghid gdef unds bad1)))
         ((fx= shndx 0)
-         (let ((bad1 (if (and (fx= bind 1) (fx= vis 0)) bad (cons (cat "undef-vis:" nm ":" (str bind) ":" (str vis)) bad))))
+         (let ((bad1 (if (and (fx= bind (if (or (equal nm "__environ") (equal nm "environ")) 2 1)) (fx= vis 0)) bad (cons (cat "undef-vis:" nm ":" (str bind) ":" (str vis)) bad))))
            (elf-scan-syms-loop b so n (fx+ i 1) stro strend locs ghid gdef (put unds nm t) bad1)))
         ((fx= bind 1)
          (cond

@@ -139,9 +139,9 @@
 (def xa-obj-rt-roots-for-opts (cmod lib-p has-ffi-p exact-ffi-p f64-p ir-refs bclo-flbls)
   (xa-obj-rt-roots-for-opts-qs cmod lib-p has-ffi-p exact-ffi-p f64-p nil ir-refs bclo-flbls))
 ;; Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
-;; imports (PAL call-ext targets) plus the user's extern-c C symbols.
+;; imports (PAL call-ext targets and the `__environ@GOT` / `environ@GOT` data imports) plus the user's extern-c C symbols.
 (def- xa-obj-allowed-exts (exts)
-  (let ((m0 (xa-obj-x64-str-set (xa-air-rt-pal-import-names) (map))))
+  (let ((m0 (xa-obj-x64-str-set (xa-air-rt-pal-import-names) (map "__environ@GOT" t "environ@GOT" t))))
     (xa-obj-x64-str-set (xa-obj-extern-c-syms exts nil) m0)))
 ;; Target-aware xa-obj-allowed-exts: Windows objects also import the Win32 PAL symbols (kernel32 and friends) and the
 ;; GetLastError/SetLastError pair the Win64 entry wrappers call to preserve the caller's last-error value.
@@ -1569,7 +1569,7 @@
          (pre-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls udata code-refs)))
          (shani-p (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" pre-refs)))
          (crc32c-p (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" pre-refs)))
-         (cpu-det-p (or uses-jit-p (and (not apple-p) (not lib-p) (xa-sb-has-p "a64_detect_cpu_features" pre-refs))))
+         (cpu-det-p uses-jit-p)
          (tramp-base (xa-append-fast
                        (xa-obj-a64-rt-tramps-shaken (or apple-p (xa-tgt-android-p tgt-desc) (xa-tgt-alienos-p tgt-desc)) (or lib-p has-ffi) uses-jit-p
                          (xa-sb-has-p "rt_gc_run" rt-names-m) pre-refs shani-p crc32c-p cpu-det-p)

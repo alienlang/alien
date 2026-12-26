@@ -2281,6 +2281,8 @@
       (if (fx< n 3)
         nil
         (case (at lbl 0)
+          (95 (equal lbl "__environ@GOT")) ;; Linux libc import: only the fused load has a GOT relocation
+          (101 (equal lbl "environ@GOT")) ;; Android Bionic import: only the fused load has a GOT relocation
           (120 ;; 'x': 8B-aligned cmod/static .data objects
            (case (at lbl 1)
              (115 (or (xa-be-a64-str-pfx-p lbl "xsym_") (xa-be-a64-str-pfx-p lbl "xstr_")))
