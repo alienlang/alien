@@ -52,13 +52,16 @@
       "           (got2 (adler32-update 4293984240 v 3 n))"
       "           (want2 (ref-adler 4293984240 v 3 n)))"
       "      (check-edges v (fx+ n 1) (and (fx= got want) (fx= got2 want2))))))"
-      ";; Verify worst-case all-0xFF overflow (a=b=65520) across chunk and NMAX sizes."
+      ";; Verify worst-case all-0xFF overflow (a=b=65520) across chunk and NMAX boundaries at offset 0 and unaligned offset 3."
       "(def- check-ff ((ff &u8-vec) (xs (list i64)) (ok bool)) -> bool"
       "  (if (or (not ok) (null xs)) ok"
       "    (let* ((n (car xs))"
       "           (got (adler32-update 4293984240 ff 0 n))"
-      "           (want (ref-adler 4293984240 ff 0 n)))"
-      "      (check-ff ff (cdr xs) (fx= got want)))))")))
+      "           (want (ref-adler 4293984240 ff 0 n))"
+      "           (uok (if (fx<= n 65533)"
+      "                  (fx= (adler32-update 4293984240 ff 3 n) (ref-adler 4293984240 ff 3 n))"
+      "                  t)))"
+      "      (check-ff ff (cdr xs) (and (fx= got want) uok)))))")))
 
 ;; Part 2 of test probe: `u8-vec-set-u64` 0-BCE loop, COW/BigInt/error checks, and main entrypoint.
 (def- probe-src-u64 () -> str
@@ -113,7 +116,9 @@
       "  (let* (((pr !u8-vec) (fill-prng (u8-vec-make 4200 0) 0 4200 42))"
       "         (e-ok (check-edges pr 0 t))"
       "         ((ff !u8-vec) (u8-vec-make 65536 255))"
-      "         (ff-ok (check-ff ff '(64 128 192 3071 3072 3073 4095 4096 4097 5551 5552 5553 6144 65536) t))"
+      "         (ff-ok (check-ff ff '(0 1 15 16 31 32 63 64 127 128 192 2048 3071 3072 3073 4095 4096 4097"
+      "                               5440 5503 5504 5505 5535 5536 5537 5551 5552 5553 5568 6144"
+      "                               11007 11008 11009 11072 11103 11104 11105 16512 33024 65535 65536) t))"
       "         (m4 (u8-vec-make 4194304 171))"
       "         (a4 (adler32-update 1 m4 0 4194304))"
       "         (u64s (test-set-u64)))"
@@ -143,7 +148,10 @@
              (ad-blk (sym-disasm dis "rt_adler32_hw"))
              (lp-blk (find-0bce-movq-blk dis 0))
              (has-vnni (and (fx> (count-sub ad-blk "vpdpbusd" 0 0) 0)
-                            (fx> (count-sub ad-blk "vextracti64x4" 0 0) 0)))
+                            (fx> (count-sub ad-blk "vextracti64x4" 0 0) 0)
+                            (fx> (count-sub ad-blk "$0x56,%r11d" 0 0) 0)
+                            (fx> (count-sub ad-blk "$0xad,%r11d" 0 0) 0)
+                            (fx> (count-sub ad-blk "$0x15b,%r11d" 0 0) 0)))
              (has-movq (and (fx> (len lp-blk) 0)
                             (fx> (count-sub lp-blk "mov    %r" 0 0) 0)
                             (fx= (count-sub lp-blk "js " 0 0) 0)))
