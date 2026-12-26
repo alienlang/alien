@@ -850,8 +850,8 @@
                    (,res-mac v# l# ,a ,cd dist# cd1#
                      (let ((lp1# (fx+ ,lp l#)) (onext# (fx+ dst# m#)) (lend# ,lend-ex))
                        (cond
-                         ((fx> lp1# lend#) (seq-u8-exit ,out 3 0 0 ,lp 0 0 0 ,o))
-                         ((or (fx<= dist# 0) ,oob-ex (fx> dist# (fxshr ,fw 30))) (seq-u8-exit ,out 9 (fx+ onext# (fx- lend# lp1#)) 0 0 0 0 0 0))
+                         ((fx> lp1# lend#) (seq-u8-exit ,out 3 (if ,use-cmov? m# 0) (if ,use-cmov? sll1# 0) ,lp (if ,use-cmov? sof1# 0) (if ,use-cmov? sml1# 0) 0 ,o))
+                         ((or (fx<= dist# 0) ,oob-ex (fx> dist# (fxshr ,fw 30))) (seq-u8-exit ,out 9 (fx+ onext# (fx- lend# lp1#)) (if ,use-cmov? sll1# 0) 0 (if ,use-cmov? sof1# 0) (if ,use-cmov? sml1# 0) 0 0))
                          ((fx> onext# ,ocap) (exit-seq-5-fast ,out l# m# q# (fx+ ,rem 1) ,lp (fxor sll1# (fxor (fxshl sof1# 9) (fxshl sml1# 18))) dist# cd1# ,o))
                          (t
                           (let (((o1# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 16)))

@@ -623,6 +623,22 @@
       (let* ((slot (fxand kss 63)) (nb (fx- (fxshr slot 1) 5)))
         (dec-dist-far-go! s (bytes-u32-at s p) p range code nb 0 kss v))))
 
+  ;; @opt-hot Fast-path 6-param rep1/2/3 decoder (called from dec-fast-302! after inline rep0/short-rep, tail-calls decode-len-f!).
+  (def- dec-rep123-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
+    (if (fx< (i32-vec-len v) 2048)
+      (save-rc v -1 range code 1)
+      (let ((st (fxand (fxshr sp 4) 15)) (ps (fxand sp 15)))
+        (dec-bit-if-f s p range code v (fx+ 232 st) p2 r2 c2 v2
+          (let* ((d (i32-vec-ref v2 6)) (r5 (i32-vec-ref v2 5))
+                 ((v3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v2 6 r5) 5 d) 4 (rep-st st)) 10 d)))
+            (decode-len-f s p2 r2 c2 (fxor 21568 ps) v3))
+          (dec-bit-f s p2 r2 c2 v2 (fx+ 244 st) 2047 p3 r3 c3 is-g2 v3
+            (let* ((d (i32-vec-ref v3 (if (fx= is-g2 0) 7 8)))
+                   (r7 (i32-vec-ref v3 7)) (r6 (i32-vec-ref v3 6)) (r5 (i32-vec-ref v3 5))
+                   ((v4 !i32-vec) (if (fx= is-g2 0) v3 (i32-vec-set v3 8 r7)))
+                   ((v5 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v4 7 r6) 6 r5) 5 d) 4 (rep-st st)) 10 d)))
+              (decode-len-f s p3 r3 c3 (fxor 21568 ps) v5)))))))
+
   ;; @opt-hot Fast-path 6-param repeat match decoder (0 TLS spills, 100% nogc __pwf, 0 v-BCE, tail-calls decode-len-f!).
   (def- dec-rep-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
@@ -634,16 +650,7 @@
               (i32-vec-set (i32-vec-set v3 4 (short-st st)) 10 d0))
             (let ((d0 (i32-vec-ref v2 5)))
               (decode-len-f s p2 r2 c2 (fxor 21568 ps) (i32-vec-set (i32-vec-set v2 4 (rep-st st)) 10 d0))))
-          (dec-bit-if-f s p1 r1 c1 v1 (fx+ 232 st) p2 r2 c2 v2
-            (let* ((d (i32-vec-ref v2 6)) (r5 (i32-vec-ref v2 5))
-                   ((v3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v2 6 r5) 5 d) 4 (rep-st st)) 10 d)))
-              (decode-len-f s p2 r2 c2 (fxor 21568 ps) v3))
-            (dec-bit-f s p2 r2 c2 v2 (fx+ 244 st) 2047 p3 r3 c3 is-g2 v3
-              (let* ((d (i32-vec-ref v3 (if (fx= is-g2 0) 7 8)))
-                     (r7 (i32-vec-ref v3 7)) (r6 (i32-vec-ref v3 6)) (r5 (i32-vec-ref v3 5))
-                     ((v4 !i32-vec) (if (fx= is-g2 0) v3 (i32-vec-set v3 8 r7)))
-                     ((v5 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v4 7 r6) 6 r5) 5 d) 4 (rep-st st)) 10 d)))
-                (decode-len-f s p3 r3 c3 (fxor 21568 ps) v5))))))))
+          (dec-rep123-f s p1 r1 c1 sp v1)))))
 
   ;; Inline fast-path distance recorder into v[0..8, 10] when v len >= 2048 is already proven (zero call overhead, 0 range traps!).
   (defmacro record-new-dist-f (v p range code k nstate dval)
@@ -672,24 +679,28 @@
             (t
              (dec-dist-far-f s p1 r1 c1 (fxor (fxshl ks 6) slot) v1)))))))
 
+  ;; @opt-hot Fast-path 6-param mid/high match-length (k >= 10) + distance decoder (shared by dec-match-f and dec-fast-302!).
+  (def- dec-match-hi-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
+    (if (fx< (i32-vec-len v) 2048)
+      (save-rc v -1 range code 10)
+      (let ((nst (mat-st (fxand (fxshr sp 4) 15))) (ps (fxand sp 15)))
+        (dec-bit-if-f s p range code v 835 p2 r2 c2 v2
+          (dec-tree3-f s p2 r2 c2 v2 (fx+ 964 (fxshl ps 3)) p5 r5 c5 res v5
+            (dec-dist-f s p5 r5 c5 (fxor (fxshl (fx+ 10 res) 4) nst) v5))
+          (dec-tree4-from-f s p2 r2 c2 v2 1092 1 2047 p6 r6 c6 q4 v6
+            (dec-tree4-from-f s p6 r6 c6 v6 1092 q4 2047 p7 r7 c7 q8 v7
+              (dec-dist-f s p7 r7 c7 (fxor (fxshl (fx+ 18 (fx- q8 256)) 4) nst) v7)))))))
+
   ;; @opt-hot Fast-path 6-param nogc __pwf unified match decoder (0 TLS spills!, 0 v-BCE): sp packs (state << 4) | ps.
   (def- dec-match-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
       (save-rc v -1 range code 2)
       (let ((st (fxand (fxshr sp 4) 15)) (ps (fxand sp 15)))
         (dec-bit-if-f s p range code v (fx+ 208 st) p0 r0 c0 v0
-          (let ((nst (mat-st st)))
-            (dec-bit-if-f s p0 r0 c0 v0 834 p1 r1 c1 v1
-              (let ((tb (fx+ 836 (fxshl ps 3))))
-                (dec-tree3-f s p1 r1 c1 v1 tb p4 r4 c4 res v4
-                  (dec-dist-f s p4 r4 c4 (fxor (fxshl (fx+ 2 res) 4) nst) v4)))
-              (dec-bit-if-f s p1 r1 c1 v1 835 p2 r2 c2 v2
-                (let ((tb (fx+ 964 (fxshl ps 3))))
-                  (dec-tree3-f s p2 r2 c2 v2 tb p5 r5 c5 res v5
-                    (dec-dist-f s p5 r5 c5 (fxor (fxshl (fx+ 10 res) 4) nst) v5)))
-                (dec-tree4-from-f s p2 r2 c2 v2 1092 1 2047 p6 r6 c6 q4 v6
-                  (dec-tree4-from-f s p6 r6 c6 v6 1092 q4 2047 p7 r7 c7 q8 v7
-                    (dec-dist-f s p7 r7 c7 (fxor (fxshl (fx+ 18 (fx- q8 256)) 4) nst) v7))))))
+          (dec-bit-if-f s p0 r0 c0 v0 834 p1 r1 c1 v1
+            (dec-tree3-f s p1 r1 c1 v1 (fx+ 836 (fxshl ps 3)) p4 r4 c4 res v4
+              (dec-dist-f s p4 r4 c4 (fxor (fxshl (fx+ 2 res) 4) (mat-st st)) v4))
+            (dec-match-hi-f s p1 r1 c1 sp v1))
           (dec-rep-f s p0 r0 c0 sp v0)))))
 
   ;; @opt-hot Fast-path 6-param straight-line plain literal decoder (1 u56 load for bits 0..6 + 1 byte for bit 7, 0 range traps, nogc __pwf!).
@@ -761,12 +772,13 @@
       (load-v-from-ring! ring tb (fx+ i 1) (i32-vec-set v i (as-s32 (u8-vec-u32-at ring (fx+ tb (fxshl i 2))))))))
 
   ;; @opt-hot Dedicated dual-vector __pwf fast loop for flat (3,0,2) LZMA2 chunks (0 mutual recursion, O(1) Wasm32 stack!).
-  ;; st-lb packs (lbase << 4) | state so literals skip ring[rpos-1] load/BCE/STLF and imul $768 completely!
+  ;; st-lb packs (lbase << 4) | state; inline short-rep + 0-BCE ring/s bounds + 8B-first match copy eliminate dec-match-f & BCEs!
   (def- dec-fast-302! ((s str) (end40 i64) (rlim i64)
                        (p i64) (range i64) (code i64) (rpos i64) (st-lb i64)
                        (v !i32-vec) (ring !u8-vec)) -> !u8-vec
-    (let ((state (fxand st-lb 15)) (lbase (fxshr st-lb 4)))
-      (if (or (fx< (i32-vec-len v) 8192) (fx< rpos 0) (fx>= rpos rlim) (fx< p 0) (fx> p end40))
+    (let ((state (fxand st-lb 15)) (lbase (fxshr st-lb 4))
+          (rl (fx- (u8-vec-len ring) 33041)) (el (fx- (len s) 40)))
+      (if (or (fx< (i32-vec-len v) 8192) (fx< rpos 0) (fx>= rpos rlim) (fx>= rpos rl) (fx< p 0) (fx> p end40) (fx> p el))
         (let (((v1 !i32-vec) (i32-vec-set (i32-vec-set (save-rc v p range code rpos) 4 state) 11 0)))
           (save-v-to-ring! v1 0 (fx- (u8-vec-len ring) 32768) ring))
         (let* ((ps (fxand rpos 3)) (sp (fx+ (fxshl state 4) ps)))
@@ -789,7 +801,19 @@
                                      p8 r8 c8 b7 v8
                             (dec-fast-302! s end40 rlim p8 r8 c8 (fx+ rpos 1) (fxor nstate (fxshl nlb 4)) v8
                                            (u8-vec-set ring rpos (fxand (fxor (fxshl q7 1) b7) 255)))))))))))
-            (let* (((v2 !i32-vec) (dec-match-f s p1 r1 c1 sp v1))
+            (let* (((v2 !i32-vec)
+                    (dec-bit-if-f s p1 r1 c1 v1 (fx+ 208 state) pm rm cm vm
+                      (dec-bit-if-f s pm rm cm vm 834 pl rl1 cl vl
+                        (dec-tree3-f s pl rl1 cl vl (fx+ 836 (fxshl ps 3)) p4 r4 c4 res v4
+                          (dec-dist-f s p4 r4 c4 (fxor (fxshl (fx+ 2 res) 4) (mat-st state)) v4))
+                        (dec-match-hi-f s pl rl1 cl sp vl))
+                      (dec-bit-if-f s pm rm cm vm (fx+ 220 state) pr0 rr0 cr0 vr0
+                        (dec-bit-if-f s pr0 rr0 cr0 vr0 (fx+ 256 (fxand sp 255)) psr rsr csr vsr
+                          (let* ((d0 (i32-vec-ref vsr 5)) ((v3 !i32-vec) (save-rc-f vsr psr rsr csr 1)))
+                            (i32-vec-set (i32-vec-set v3 4 (short-st state)) 10 d0))
+                          (let ((d0 (i32-vec-ref vsr 5)))
+                            (decode-len-f s psr rsr csr (fxor 21568 ps) (i32-vec-set (i32-vec-set vsr 4 (rep-st state)) 10 d0))))
+                        (dec-rep123-f s pr0 rr0 cr0 sp vr0))))
                    (p2 (i32-vec-ref v2 0)) (r2 (as-u32 (i32-vec-ref v2 1))) (c2 (as-u32 (i32-vec-ref v2 2)))
                    (k (i32-vec-ref v2 3)) (nstate (i32-vec-ref v2 4)) (dist0 (as-u32 (i32-vec-ref v2 10)))
                    (win (fxshr (i32-vec-ref v2 15) 1)))
@@ -797,15 +821,15 @@
                 ((fx< p2 0) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 3))
                 ((fx= dist0 4294967295) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 1))
                 ((fx> (fx+ dist0 1) (if (fx< rpos win) rpos win)) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 32724) 2))
-                (t (let* ((d (fx+ dist0 1)) (from (fx- rpos d)) (rlen (u8-vec-len ring))
-                          (nrpos (fx+ rpos k))
+                (t (let* ((d (fx+ dist0 1)) (from (fx- rpos d)) (rlen (u8-vec-len ring)) (nrpos (fx+ rpos k))
                           ((rg1 !u8-vec)
                            (cond
+                             ((fx= k 1) (u8-vec-set ring rpos (u8-vec-ref ring from)))
+                             ((and (fx>= d 8) (fx<= k 8)) (u8-vec-copy ring rpos ring from 8))
                              ((and (fx>= d 16) (fx<= k 16)) (u8-vec-copy ring rpos ring from 16))
                              ((and (fx>= d 16) (fx<= k 32))
                               (let (((r0 !u8-vec) (u8-vec-copy ring rpos ring from 16)))
                                 (u8-vec-copy r0 (fx+ rpos 16) r0 (fx+ from 16) 16)))
-                             ((and (fx>= d 8) (fx<= k 8)) (u8-vec-copy ring rpos ring from 8))
                              ((fx>= d k) (u8-vec-copy ring rpos ring from k))
                              ((and (fx= d 1) (fx<= k 16))
                               (let ((r8 (u64* (u8-vec-ref ring from) 72340172838076673)))
