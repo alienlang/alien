@@ -213,159 +213,153 @@
                      (values -1 (fxshl di-r0 8) (fxshl di-r0 8))))
              ,body1)))))
 
-  ;; Zero-load, zero-bounds-check, zero-CFG adaptive bit decoder consuming normalize byte from preloaded LE word w (0 if-blocks!).
-  (defmacro dec-bit-w (w p range code v idx mask kp kr kc kb kw kv body)
-    `(let* ((db-w ,w) (db-idx (fxand ,idx ,mask))
-            (db-pr (i32-vec-ref ,v db-idx))
-            (db-sp (fx* (fxshr ,range 11) db-pr))
-            (db-df (fx- ,code db-sp))
-            (db-m (fxshr db-df 40))
-            (db-np (fxand (fx+ db-pr (fxshr (fx- (fx+ 31 (fxand 2017 db-m)) db-pr) 5)) 2047))
-            ((,kv !i32-vec) (i32-vec-set ,v db-idx db-np))
-            (,kb (fx+ db-m 1))
-            (db-c0 (fx+ db-df (fxand db-sp db-m)))
-            (db-r1 (fx- ,range db-sp))
-            (db-r0 (fxxor db-r1 (fxand (fxxor db-sp db-r1) db-m)))
-            (db-rm (fxshr (fx- db-r0 16777216) 40))
-            (db-sh (fxand db-rm 8))
-            (,kp (fx- ,p db-rm))
-            (,kr (fxshl db-r0 db-sh))
-            (,kc (fxor (fxshl db-c0 db-sh) (fxand db-w (fxand db-rm 255))))
-            (,kw (fxshr db-w db-sh)))
+  ;; Zero-cost bounded u64 -> fixnum conversion (`0 <= m < 2^59` proves fixnum without bignum path).
+  (defmacro lz-u64-fx (x m) `(let ((u# (u64-and ,x ,m))) (if (fixnump u#) u# 0)))
+
+  ;; Zero-load, zero-BCE, pure-u64 cmovb + BMI2 (shlx/shrx/bzhi) adaptive bit decoder (0 shl$3, 1-cycle cmovb r0/c0!).
+  (defmacro dec-bit-u64 (w p range code v idx mask kp kr kc kb kw kv body)
+    `(let* ((db-w ,w) (db-idx (fxand ,idx ,mask)) (db-pr (u64-or (i32-vec-ref ,v db-idx) 0))
+            (db-sp (u64* (u64-shr ,range 11) db-pr)) (db-df (u64- ,code db-sp)) (db-b0 (u64-shr db-df 63))
+            (db-np (if (u64< ,code db-sp) (u64+ db-pr (u64-shr (u64- 2048 db-pr) 5)) (u64- db-pr (u64-shr db-pr 5))))
+            ((,kv !i32-vec) (i32-vec-set ,v db-idx (lz-u64-fx db-np 2047))) (,kb (u64-xor db-b0 1))
+            (db-r0 (if (u64< ,code db-sp) db-sp (u64- ,range db-sp))) (db-c0 (if (u64< ,code db-sp) ,code db-df))
+            (db-rm (u64-shr (u64- db-r0 16777216) 63)) (db-sh (u64-shl db-rm 3))
+            (,kp (u64+ ,p db-rm)) (,kr (u64-shl db-r0 db-sh))
+            (,kc (u64-or (u64-shl db-c0 db-sh) (u64-and db-w (u64- (u64-shl 1 db-sh) 1)))) (,kw (u64-shr db-w db-sh)))
        ,body))
 
-  ;; Zero-load, zero-BCE control-bit decoder consuming normalize byte from preloaded LE word w (0 s loads!).
+  ;; Fixnum-interface wrapper over `dec-bit-u64` for single-bit callers.
+  (defmacro dec-bit-w (w p range code v idx mask kp kr kc kb kw kv body)
+    `(dec-bit-u64 (u64-or ,w 0) (u64-or ,p 0) (u64-or ,range 0) (u64-or ,code 0) ,v ,idx ,mask dbu-p# dbu-r# dbu-c# dbu-b# dbu-w# ,kv
+       (let ((,kp (lz-u64-fx dbu-p# 2147483647)) (,kr (lz-u64-fx dbu-r# 4294967295))
+             (,kc (lz-u64-fx dbu-c# 4294967295)) (,kb (lz-u64-fx dbu-b# 1)) (,kw (lz-u64-fx dbu-w# 72057594037927935))) ,body)))
+
+  ;; Zero-load, zero-BCE control-bit decoder with pure-u64 BMI2 shlx/shrx/bzhi normalize (fixnum boundaries keep PWF+BMI2!).
   (defmacro dec-bit-if-w (w p range code v idx kp kr kc kw kv body0 body1)
-    `(let* ((di-w ,w) (di-idx (fxand ,idx 2047))
-            (di-pr (i32-vec-ref ,v di-idx))
-            (di-sp (fx* (fxshr ,range 11) di-pr)))
-       (if (fx< ,code di-sp)
-         (let* (((,kv !i32-vec) (i32-vec-set ,v di-idx (fxand (fx+ di-pr (fxshr (fx- 2048 di-pr) 5)) 2047)))
-                (di-rm (fxshr (fx- di-sp 16777216) 40))
-                (di-sh (fxand di-rm 8))
-                (,kp (fx- ,p di-rm))
-                (,kr (fxshl di-sp di-sh))
-                (,kc (fxor (fxshl ,code di-sh) (fxand di-w (fxand di-rm 255))))
-                (,kw (fxshr di-w di-sh)))
-           ,body0)
-         (let* ((di-r0 (fx- ,range di-sp))
-                (di-c0 (fx- ,code di-sp))
-                ((,kv !i32-vec) (i32-vec-set ,v di-idx (fxand (fx- di-pr (fxshr di-pr 5)) 2047)))
-                (di-rm (fxshr (fx- di-r0 16777216) 40))
-                (di-sh (fxand di-rm 8))
-                (,kp (fx- ,p di-rm))
-                (,kr (fxshl di-r0 di-sh))
-                (,kc (fxor (fxshl di-c0 di-sh) (fxand di-w (fxand di-rm 255))))
-                (,kw (fxshr di-w di-sh)))
-           ,body1))))
+    `(let* ((di-w (u64-or ,w 0)) (di-p (u64-or ,p 0)) (di-r (u64-or ,range 0)) (di-c (u64-or ,code 0))
+            (di-idx (fxand ,idx 2047)) (di-pr (u64-or (i32-vec-ref ,v di-idx) 0)) (di-sp (u64* (u64-shr di-r 11) di-pr)))
+       (if (u64< di-c di-sp)
+         (let* (((,kv !i32-vec) (i32-vec-set ,v di-idx (lz-u64-fx (u64+ di-pr (u64-shr (u64- 2048 di-pr) 5)) 2047)))
+                (di-rm (u64-shr (u64- di-sp 16777216) 63)) (di-sh (u64-shl di-rm 3))
+                (,kp (lz-u64-fx (u64+ di-p di-rm) 2147483647)) (,kr (lz-u64-fx (u64-shl di-sp di-sh) 4294967295))
+                (,kc (lz-u64-fx (u64-or (u64-shl di-c di-sh) (u64-and di-w (u64- (u64-shl 1 di-sh) 1))) 4294967295))
+                (,kw (lz-u64-fx (u64-shr di-w di-sh) 72057594037927935))) ,body0)
+         (let* ((di-r0 (u64- di-r di-sp)) (di-c0 (u64- di-c di-sp))
+                ((,kv !i32-vec) (i32-vec-set ,v di-idx (lz-u64-fx (u64- di-pr (u64-shr di-pr 5)) 2047)))
+                (di-rm (u64-shr (u64- di-r0 16777216) 63)) (di-sh (u64-shl di-rm 3))
+                (,kp (lz-u64-fx (u64+ di-p di-rm) 2147483647)) (,kr (lz-u64-fx (u64-shl di-r0 di-sh) 4294967295))
+                (,kc (lz-u64-fx (u64-or (u64-shl di-c0 di-sh) (u64-and di-w (u64- (u64-shl 1 di-sh) 1))) 4294967295))
+                (,kw (lz-u64-fx (u64-shr di-w di-sh) 72057594037927935))) ,body1))))
 
-  ;; Fast-path 3-bit forward adaptive tree over preloaded LE word w (0 s loads, 0 BCEs!).
+  ;; Fast-path 3-bit forward adaptive tree over preloaded LE word w (pure u64 chain across all 3 bits -> 0 shl$3!).
   (defmacro dec-tree3-w (w p range code v tb kp kr kc kres kv body)
-    `(dec-bit-w ,w ,p ,range ,code ,v (fx+ ,tb 1) 2047 dt3-p1 dt3-r1 dt3-c1 dt3-b0 dt3-w1 dt3-v1
-       (let ((dt3-q1 (fxor 2 dt3-b0)))
-         (dec-bit-w dt3-w1 dt3-p1 dt3-r1 dt3-c1 dt3-v1 (fx+ ,tb dt3-q1) 2047 dt3-p2 dt3-r2 dt3-c2 dt3-b1 dt3-w2 dt3-v2
-           (let ((dt3-q2 (fxor (fxshl dt3-q1 1) dt3-b1)))
-             (dec-bit-w dt3-w2 dt3-p2 dt3-r2 dt3-c2 dt3-v2 (fx+ ,tb dt3-q2) 2047 ,kp ,kr ,kc dt3-b2 dt3-w3 ,kv
-               (let ((,kres (fx- (fxor (fxshl dt3-q2 1) dt3-b2) 8)))
-                 ,body)))))))
+    `(dec-bit-u64 (u64-or ,w 0) (u64-or ,p 0) (u64-or ,range 0) (u64-or ,code 0) ,v (fx+ ,tb 1) 2047 dt3-p1 dt3-r1 dt3-c1 dt3-b0 dt3-w1 dt3-v1
+       (let ((dt3-q1 (u64-or 2 dt3-b0)))
+         (dec-bit-u64 dt3-w1 dt3-p1 dt3-r1 dt3-c1 dt3-v1 (fx+ ,tb (lz-u64-fx dt3-q1 3)) 2047 dt3-p2 dt3-r2 dt3-c2 dt3-b1 dt3-w2 dt3-v2
+           (let ((dt3-q2 (u64-or (u64-shl dt3-q1 1) dt3-b1)))
+             (dec-bit-u64 dt3-w2 dt3-p2 dt3-r2 dt3-c2 dt3-v2 (fx+ ,tb (lz-u64-fx dt3-q2 7)) 2047 dt3-p3 dt3-r3 dt3-c3 dt3-b2 dt3-w3 ,kv
+               (let ((,kp (lz-u64-fx dt3-p3 2147483647)) (,kr (lz-u64-fx dt3-r3 4294967295)) (,kc (lz-u64-fx dt3-c3 4294967295))
+                     (,kres (fx- (lz-u64-fx (u64-or (u64-shl dt3-q2 1) dt3-b2) 15) 8))) ,body)))))))
 
-  ;; Branchless 7-bit matched-literal step (offs=768 while matching, 0 once mismatched; zero mb==got branch misses!).
-  (defmacro dec-mlit-step (w p range code v lbase q mb-bit offs kp kr kc kq ko kw kv body)
-    `(dec-bit-w ,w ,p ,range ,code ,v (fx+ (fx+ ,lbase ,q) (fxand ,offs (fxshl (fx+ 1 ,mb-bit) 8))) 8191
-                ,kp ,kr ,kc dm-b# ,kw ,kv
-       (let ((,kq (fxor (fxshl ,q 1) dm-b#))
-             (,ko (fxand ,offs (fx- (fxxor ,mb-bit dm-b#) 1))))
-         ,body)))
+  ;; Branchless 7-bit matched-literal step over pure u64 (q & offs kept u64 -> 0 extra fixnum conversions!).
+  (defmacro dec-mlit-step-u64 (w p range code v lbase q mb-bit offs kp kr kc kq ko kw kv body)
+    `(dec-bit-u64 ,w ,p ,range ,code ,v (fx+ ,lbase (lz-u64-fx (u64+ ,q (u64-and ,offs (u64-shl (u64+ 1 ,mb-bit) 8))) 1023)) 8191
+                  ,kp ,kr ,kc dm-b# ,kw ,kv
+       (let ((,kq (u64-or (u64-shl ,q 1) dm-b#)) (,ko (u64-and ,offs (u64- (u64-xor ,mb-bit dm-b#) 1)))) ,body)))
 
-  ;; Straight-line branchless 6-bit matched-literal prefix over preloaded word w (6 bytes max -> fits in u56 after is-match!).
+  ;; Straight-line branchless 6-bit matched-literal prefix (pure u64 inside, fixnum at boundary -> preserves nogc PWF+BMI2!).
   (defmacro dec-lit-match6-w (w p range code v lbase mb kp kr kc kq ko kv body)
-    `(dec-mlit-step ,w ,p ,range ,code ,v ,lbase 1 (fxand (fxshr ,mb 7) 1) 768 dm-p1 dm-r1 dm-c1 dm-q1 dm-o1 dm-w1 dm-v1
-       (dec-mlit-step dm-w1 dm-p1 dm-r1 dm-c1 dm-v1 ,lbase dm-q1 (fxand (fxshr ,mb 6) 1) dm-o1 dm-p2 dm-r2 dm-c2 dm-q2 dm-o2 dm-w2 dm-v2
-         (dec-mlit-step dm-w2 dm-p2 dm-r2 dm-c2 dm-v2 ,lbase dm-q2 (fxand (fxshr ,mb 5) 1) dm-o2 dm-p3 dm-r3 dm-c3 dm-q3 dm-o3 dm-w3 dm-v3
-           (dec-mlit-step dm-w3 dm-p3 dm-r3 dm-c3 dm-v3 ,lbase dm-q3 (fxand (fxshr ,mb 4) 1) dm-o3 dm-p4 dm-r4 dm-c4 dm-q4 dm-o4 dm-w4 dm-v4
-             (dec-mlit-step dm-w4 dm-p4 dm-r4 dm-c4 dm-v4 ,lbase dm-q4 (fxand (fxshr ,mb 3) 1) dm-o4 dm-p5 dm-r5 dm-c5 dm-q5 dm-o5 dm-w5 dm-v5
-               (dec-mlit-step dm-w5 dm-p5 dm-r5 dm-c5 dm-v5 ,lbase dm-q5 (fxand (fxshr ,mb 2) 1) dm-o5 ,kp ,kr ,kc ,kq ,ko dm-w6 ,kv
-                 ,body)))))))
+    `(let ((mb# (u64-or ,mb 0)))
+       (dec-mlit-step-u64 (u64-or ,w 0) (u64-or ,p 0) (u64-or ,range 0) (u64-or ,code 0) ,v ,lbase 1 (u64-and (u64-shr mb# 7) 1) 768 dm-p1 dm-r1 dm-c1 dm-q1 dm-o1 dm-w1 dm-v1
+         (dec-mlit-step-u64 dm-w1 dm-p1 dm-r1 dm-c1 dm-v1 ,lbase dm-q1 (u64-and (u64-shr mb# 6) 1) dm-o1 dm-p2 dm-r2 dm-c2 dm-q2 dm-o2 dm-w2 dm-v2
+           (dec-mlit-step-u64 dm-w2 dm-p2 dm-r2 dm-c2 dm-v2 ,lbase dm-q2 (u64-and (u64-shr mb# 5) 1) dm-o2 dm-p3 dm-r3 dm-c3 dm-q3 dm-o3 dm-w3 dm-v3
+             (dec-mlit-step-u64 dm-w3 dm-p3 dm-r3 dm-c3 dm-v3 ,lbase dm-q3 (u64-and (u64-shr mb# 4) 1) dm-o3 dm-p4 dm-r4 dm-c4 dm-q4 dm-o4 dm-w4 dm-v4
+               (dec-mlit-step-u64 dm-w4 dm-p4 dm-r4 dm-c4 dm-v4 ,lbase dm-q4 (u64-and (u64-shr mb# 3) 1) dm-o4 dm-p5 dm-r5 dm-c5 dm-q5 dm-o5 dm-w5 dm-v5
+                 (dec-mlit-step-u64 dm-w5 dm-p5 dm-r5 dm-c5 dm-v5 ,lbase dm-q5 (u64-and (u64-shr mb# 2) 1) dm-o5 dm-p6 dm-r6 dm-c6 dm-q6 dm-o6 dm-w6 ,kv
+                   (let ((,kp (lz-u64-fx dm-p6 2147483647)) (,kr (lz-u64-fx dm-r6 4294967295)) (,kc (lz-u64-fx dm-c6 4294967295))
+                         (,kq (lz-u64-fx dm-q6 127)) (,ko (lz-u64-fx dm-o6 768))) ,body)))))))))
 
-  ;; Fast-path 6-bit plain literal prefix over preloaded word w (6 bytes max -> fits in u56 after is-match!).
+  ;; Fixnum-interface wrapper for matched-literal step (pure u64 inside -> preserves nogc PWF+BMI2!).
+  (defmacro dec-mlit-step (w p range code v lbase q mb-bit offs kp kr kc kq ko kw kv body)
+    `(dec-mlit-step-u64 (u64-or ,w 0) (u64-or ,p 0) (u64-or ,range 0) (u64-or ,code 0) ,v ,lbase (u64-or ,q 0) (u64-or ,mb-bit 0) (u64-or ,offs 0)
+                        dmu-p# dmu-r# dmu-c# dmu-q# dmu-o# dmu-w# ,kv
+       (let ((,kp (lz-u64-fx dmu-p# 2147483647)) (,kr (lz-u64-fx dmu-r# 4294967295)) (,kc (lz-u64-fx dmu-c# 4294967295))
+             (,kq (lz-u64-fx dmu-q# 255)) (,ko (lz-u64-fx dmu-o# 768)) (,kw (lz-u64-fx dmu-w# 72057594037927935))) ,body)))
+
+  ;; Fast-path 6-bit plain literal prefix (pure u64 inside, fixnum at boundary -> preserves nogc PWF+BMI2!).
   (defmacro dec-lit6-w (w p range code v lbase kp kr kc kq kv body)
-    `(dec-bit-w ,w ,p ,range ,code ,v (fx+ ,lbase 1) 8191 dl-p1 dl-r1 dl-c1 dl-b0 dl-w1 dl-v1
-       (let ((dl-q1 (fxor 2 dl-b0)))
-         (dec-bit-w dl-w1 dl-p1 dl-r1 dl-c1 dl-v1 (fx+ ,lbase dl-q1) 8191 dl-p2 dl-r2 dl-c2 dl-b1 dl-w2 dl-v2
-           (let ((dl-q2 (fxor (fxshl dl-q1 1) dl-b1)))
-             (dec-bit-w dl-w2 dl-p2 dl-r2 dl-c2 dl-v2 (fx+ ,lbase dl-q2) 8191 dl-p3 dl-r3 dl-c3 dl-b2 dl-w3 dl-v3
-               (let ((dl-q3 (fxor (fxshl dl-q2 1) dl-b2)))
-                 (dec-bit-w dl-w3 dl-p3 dl-r3 dl-c3 dl-v3 (fx+ ,lbase dl-q3) 8191 dl-p4 dl-r4 dl-c4 dl-b3 dl-w4 dl-v4
-                   (let ((dl-q4 (fxor (fxshl dl-q3 1) dl-b3)))
-                     (dec-bit-w dl-w4 dl-p4 dl-r4 dl-c4 dl-v4 (fx+ ,lbase dl-q4) 8191 dl-p5 dl-r5 dl-c5 dl-b4 dl-w5 dl-v5
-                       (let ((dl-q5 (fxor (fxshl dl-q4 1) dl-b4)))
-                         (dec-bit-w dl-w5 dl-p5 dl-r5 dl-c5 dl-v5 (fx+ ,lbase dl-q5) 8191 ,kp ,kr ,kc dl-b5 dl-w6 ,kv
-                           (let ((,kq (fxor (fxshl dl-q5 1) dl-b5)))
-                             ,body)))))))))))))
+    `(dec-bit-u64 (u64-or ,w 0) (u64-or ,p 0) (u64-or ,range 0) (u64-or ,code 0) ,v (fx+ ,lbase 1) 8191 dl-p1 dl-r1 dl-c1 dl-b0 dl-w1 dl-v1
+       (let ((dl-q1 (u64-or 2 dl-b0)))
+         (dec-bit-u64 dl-w1 dl-p1 dl-r1 dl-c1 dl-v1 (fx+ ,lbase (lz-u64-fx dl-q1 3)) 8191 dl-p2 dl-r2 dl-c2 dl-b1 dl-w2 dl-v2
+           (let ((dl-q2 (u64-or (u64-shl dl-q1 1) dl-b1)))
+             (dec-bit-u64 dl-w2 dl-p2 dl-r2 dl-c2 dl-v2 (fx+ ,lbase (lz-u64-fx dl-q2 7)) 8191 dl-p3 dl-r3 dl-c3 dl-b2 dl-w3 dl-v3
+               (let ((dl-q3 (u64-or (u64-shl dl-q2 1) dl-b2)))
+                 (dec-bit-u64 dl-w3 dl-p3 dl-r3 dl-c3 dl-v3 (fx+ ,lbase (lz-u64-fx dl-q3 15)) 8191 dl-p4 dl-r4 dl-c4 dl-b3 dl-w4 dl-v4
+                   (let ((dl-q4 (u64-or (u64-shl dl-q3 1) dl-b3)))
+                     (dec-bit-u64 dl-w4 dl-p4 dl-r4 dl-c4 dl-v4 (fx+ ,lbase (lz-u64-fx dl-q4 31)) 8191 dl-p5 dl-r5 dl-c5 dl-b4 dl-w5 dl-v5
+                       (let ((dl-q5 (u64-or (u64-shl dl-q4 1) dl-b4)))
+                         (dec-bit-u64 dl-w5 dl-p5 dl-r5 dl-c5 dl-v5 (fx+ ,lbase (lz-u64-fx dl-q5 63)) 8191 dl-p6 dl-r6 dl-c6 dl-b5 dl-w6 ,kv
+                           (let ((,kp (lz-u64-fx dl-p6 2147483647)) (,kr (lz-u64-fx dl-r6 4294967295)) (,kc (lz-u64-fx dl-c6 4294967295))
+                                 (,kq (lz-u64-fx (u64-or (u64-shl dl-q5 1) dl-b5) 127))) ,body)))))))))))))
 
-  ;; Fast-path 4-bit forward adaptive tree step over preloaded LE word w (0 s loads, 0 BCEs!).
+  ;; Fast-path 4-bit forward adaptive tree step (pure u64 inside, fixnum at boundary -> preserves nogc PWF+BMI2!).
   (defmacro dec-tree4-from-w (w p range code v tb q0 mask kp kr kc kq kv body)
-    `(dec-bit-w ,w ,p ,range ,code ,v (fx+ ,tb ,q0) ,mask dt4-p1 dt4-r1 dt4-c1 dt4-b0 dt4-w1 dt4-v1
-       (let ((dt4-q1 (fxor (fxshl ,q0 1) dt4-b0)))
-         (dec-bit-w dt4-w1 dt4-p1 dt4-r1 dt4-c1 dt4-v1 (fx+ ,tb dt4-q1) ,mask dt4-p2 dt4-r2 dt4-c2 dt4-b1 dt4-w2 dt4-v2
-           (let ((dt4-q2 (fxor (fxshl dt4-q1 1) dt4-b1)))
-             (dec-bit-w dt4-w2 dt4-p2 dt4-r2 dt4-c2 dt4-v2 (fx+ ,tb dt4-q2) ,mask dt4-p3 dt4-r3 dt4-c3 dt4-b2 dt4-w3 dt4-v3
-               (let ((dt4-q3 (fxor (fxshl dt4-q2 1) dt4-b2)))
-                 (dec-bit-w dt4-w3 dt4-p3 dt4-r3 dt4-c3 dt4-v3 (fx+ ,tb dt4-q3) ,mask ,kp ,kr ,kc dt4-b3 dt4-w4 ,kv
-                   (let ((,kq (fxor (fxshl dt4-q3 1) dt4-b3)))
-                     ,body)))))))))
+    `(dec-bit-u64 (u64-or ,w 0) (u64-or ,p 0) (u64-or ,range 0) (u64-or ,code 0) ,v (fx+ ,tb ,q0) ,mask dt4-p1 dt4-r1 dt4-c1 dt4-b0 dt4-w1 dt4-v1
+       (let ((dt4-q1 (u64-or (u64-shl (u64-or ,q0 0) 1) dt4-b0)))
+         (dec-bit-u64 dt4-w1 dt4-p1 dt4-r1 dt4-c1 dt4-v1 (fx+ ,tb (lz-u64-fx dt4-q1 255)) ,mask dt4-p2 dt4-r2 dt4-c2 dt4-b1 dt4-w2 dt4-v2
+           (let ((dt4-q2 (u64-or (u64-shl dt4-q1 1) dt4-b1)))
+             (dec-bit-u64 dt4-w2 dt4-p2 dt4-r2 dt4-c2 dt4-v2 (fx+ ,tb (lz-u64-fx dt4-q2 255)) ,mask dt4-p3 dt4-r3 dt4-c3 dt4-b2 dt4-w3 dt4-v3
+               (let ((dt4-q3 (u64-or (u64-shl dt4-q2 1) dt4-b2)))
+                 (dec-bit-u64 dt4-w3 dt4-p3 dt4-r3 dt4-c3 dt4-v3 (fx+ ,tb (lz-u64-fx dt4-q3 255)) ,mask dt4-p4 dt4-r4 dt4-c4 dt4-b3 dt4-w4 ,kv
+                   (let ((,kp (lz-u64-fx dt4-p4 2147483647)) (,kr (lz-u64-fx dt4-r4 4294967295)) (,kc (lz-u64-fx dt4-c4 4294967295))
+                         (,kq (lz-u64-fx (u64-or (u64-shl dt4-q3 1) dt4-b3) 511))) ,body)))))))))
 
-  ;; Fast-path 4-bit forward adaptive tree step with single preloaded u32 word (1 load + 1 BCE instead of 4!).
-  (defmacro dec-tree4-from-f (s p range code v tb q0 mask kp kr kc kq kv body)
-    `(dec-tree4-from-w (bytes-u32-at ,s ,p) ,p ,range ,code ,v ,tb ,q0 ,mask ,kp ,kr ,kc ,kq ,kv ,body))
-
-  ;; Fast-path 6-bit forward adaptive tree with single preloaded u56 word (1 load + 1 BCE instead of 6!).
+  ;; Fast-path 6-bit forward adaptive tree with single preloaded u56 word (pure u64 across all 6 bits -> 0 shl$3!).
   (defmacro dec-tree6-f (s p range code v tb kp kr kc kres kv body)
-    `(let ((dt6-w0 (bytes-u56-at ,s ,p)))
-       (dec-bit-w dt6-w0 ,p ,range ,code ,v (fx+ ,tb 1) 2047 dt6-p1 dt6-r1 dt6-c1 dt6-b0 dt6-w1 dt6-v1
-         (let ((dt6-q1 (fxor 2 dt6-b0)))
-           (dec-bit-w dt6-w1 dt6-p1 dt6-r1 dt6-c1 dt6-v1 (fx+ ,tb dt6-q1) 2047 dt6-p2 dt6-r2 dt6-c2 dt6-b1 dt6-w2 dt6-v2
-             (let ((dt6-q2 (fxor (fxshl dt6-q1 1) dt6-b1)))
-               (dec-bit-w dt6-w2 dt6-p2 dt6-r2 dt6-c2 dt6-v2 (fx+ ,tb dt6-q2) 2047 dt6-p3 dt6-r3 dt6-c3 dt6-b2 dt6-w3 dt6-v3
-                 (let ((dt6-q3 (fxor (fxshl dt6-q2 1) dt6-b2)))
-                   (dec-bit-w dt6-w3 dt6-p3 dt6-r3 dt6-c3 dt6-v3 (fx+ ,tb dt6-q3) 2047 dt6-p4 dt6-r4 dt6-c4 dt6-b3 dt6-w4 dt6-v4
-                     (let ((dt6-q4 (fxor (fxshl dt6-q3 1) dt6-b3)))
-                       (dec-bit-w dt6-w4 dt6-p4 dt6-r4 dt6-c4 dt6-v4 (fx+ ,tb dt6-q4) 2047 dt6-p5 dt6-r5 dt6-c5 dt6-b4 dt6-w5 dt6-v5
-                         (let ((dt6-q5 (fxor (fxshl dt6-q4 1) dt6-b4)))
-                           (dec-bit-w dt6-w5 dt6-p5 dt6-r5 dt6-c5 dt6-v5 (fx+ ,tb dt6-q5) 2047 ,kp ,kr ,kc dt6-b5 dt6-w6 ,kv
-                             (let ((,kres (fx- (fxor (fxshl dt6-q5 1) dt6-b5) 64)))
-                               ,body))))))))))))))
+    `(dec-bit-u64 (u64-or (bytes-u56-at ,s ,p) 0) (u64-or ,p 0) (u64-or ,range 0) (u64-or ,code 0) ,v (fx+ ,tb 1) 2047 dt6-p1 dt6-r1 dt6-c1 dt6-b0 dt6-w1 dt6-v1
+       (let ((dt6-q1 (u64-or 2 dt6-b0)))
+         (dec-bit-u64 dt6-w1 dt6-p1 dt6-r1 dt6-c1 dt6-v1 (fx+ ,tb (lz-u64-fx dt6-q1 3)) 2047 dt6-p2 dt6-r2 dt6-c2 dt6-b1 dt6-w2 dt6-v2
+           (let ((dt6-q2 (u64-or (u64-shl dt6-q1 1) dt6-b1)))
+             (dec-bit-u64 dt6-w2 dt6-p2 dt6-r2 dt6-c2 dt6-v2 (fx+ ,tb (lz-u64-fx dt6-q2 7)) 2047 dt6-p3 dt6-r3 dt6-c3 dt6-b2 dt6-w3 dt6-v3
+               (let ((dt6-q3 (u64-or (u64-shl dt6-q2 1) dt6-b2)))
+                 (dec-bit-u64 dt6-w3 dt6-p3 dt6-r3 dt6-c3 dt6-v3 (fx+ ,tb (lz-u64-fx dt6-q3 15)) 2047 dt6-p4 dt6-r4 dt6-c4 dt6-b3 dt6-w4 dt6-v4
+                   (let ((dt6-q4 (u64-or (u64-shl dt6-q3 1) dt6-b3)))
+                     (dec-bit-u64 dt6-w4 dt6-p4 dt6-r4 dt6-c4 dt6-v4 (fx+ ,tb (lz-u64-fx dt6-q4 31)) 2047 dt6-p5 dt6-r5 dt6-c5 dt6-b4 dt6-w5 dt6-v5
+                       (let ((dt6-q5 (u64-or (u64-shl dt6-q4 1) dt6-b4)))
+                         (dec-bit-u64 dt6-w5 dt6-p5 dt6-r5 dt6-c5 dt6-v5 (fx+ ,tb (lz-u64-fx dt6-q5 63)) 2047 dt6-p6 dt6-r6 dt6-c6 dt6-b5 dt6-w6 ,kv
+                           (let ((,kp (lz-u64-fx dt6-p6 2147483647)) (,kr (lz-u64-fx dt6-r6 4294967295)) (,kc (lz-u64-fx dt6-c6 4294967295))
+                                 (,kres (fx- (lz-u64-fx (u64-or (u64-shl dt6-q5 1) dt6-b5) 127) 64))) ,body)))))))))))))
 
-  ;; Fast-path 4-bit reverse alignment tree with single preloaded u32 word (1 load + 1 BCE instead of 4!).
+  ;; Fast-path 4-bit reverse alignment tree with single preloaded u32 word (pure u64 across all 4 bits -> 0 shl$3!).
   (defmacro dec-rev4-f (s p range code v tb kp kr kc kres kv body)
-    `(let ((dr4-w0 (bytes-u32-at ,s ,p)))
-       (dec-bit-w dr4-w0 ,p ,range ,code ,v (fx+ ,tb 1) 2047 dr4-p1 dr4-r1 dr4-c1 dr4-b0 dr4-w1 dr4-v1
-         (let ((dr4-q1 (fxor 2 dr4-b0)))
-           (dec-bit-w dr4-w1 dr4-p1 dr4-r1 dr4-c1 dr4-v1 (fx+ ,tb dr4-q1) 2047 dr4-p2 dr4-r2 dr4-c2 dr4-b1 dr4-w2 dr4-v2
-             (let ((dr4-q2 (fxor (fxshl dr4-q1 1) dr4-b1)))
-               (dec-bit-w dr4-w2 dr4-p2 dr4-r2 dr4-c2 dr4-v2 (fx+ ,tb dr4-q2) 2047 dr4-p3 dr4-r3 dr4-c3 dr4-b2 dr4-w3 dr4-v3
-                 (let ((dr4-q3 (fxor (fxshl dr4-q2 1) dr4-b2)))
-                   (dec-bit-w dr4-w3 dr4-p3 dr4-r3 dr4-c3 dr4-v3 (fx+ ,tb dr4-q3) 2047 ,kp ,kr ,kc dr4-b3 dr4-w4 ,kv
-                     (let ((,kres (fxor (fxor dr4-b0 (fxshl dr4-b1 1)) (fxor (fxshl dr4-b2 2) (fxshl dr4-b3 3)))))
-                       ,body))))))))))
+    `(dec-bit-u64 (u64-or (bytes-u32-at ,s ,p) 0) (u64-or ,p 0) (u64-or ,range 0) (u64-or ,code 0) ,v (fx+ ,tb 1) 2047 dr4-p1 dr4-r1 dr4-c1 dr4-b0 dr4-w1 dr4-v1
+       (let ((dr4-q1 (u64-or 2 dr4-b0)))
+         (dec-bit-u64 dr4-w1 dr4-p1 dr4-r1 dr4-c1 dr4-v1 (fx+ ,tb (lz-u64-fx dr4-q1 3)) 2047 dr4-p2 dr4-r2 dr4-c2 dr4-b1 dr4-w2 dr4-v2
+           (let ((dr4-q2 (u64-or (u64-shl dr4-q1 1) dr4-b1)))
+             (dec-bit-u64 dr4-w2 dr4-p2 dr4-r2 dr4-c2 dr4-v2 (fx+ ,tb (lz-u64-fx dr4-q2 7)) 2047 dr4-p3 dr4-r3 dr4-c3 dr4-b2 dr4-w3 dr4-v3
+               (let ((dr4-q3 (u64-or (u64-shl dr4-q2 1) dr4-b2)))
+                 (dec-bit-u64 dr4-w3 dr4-p3 dr4-r3 dr4-c3 dr4-v3 (fx+ ,tb (lz-u64-fx dr4-q3 15)) 2047 dr4-p4 dr4-r4 dr4-c4 dr4-b3 dr4-w4 ,kv
+                   (let ((,kp (lz-u64-fx dr4-p4 2147483647)) (,kr (lz-u64-fx dr4-r4 4294967295)) (,kc (lz-u64-fx dr4-c4 4294967295))
+                         (,kres (lz-u64-fx (u64-or (u64-or dr4-b0 (u64-shl dr4-b1 1)) (u64-or (u64-shl dr4-b2 2) (u64-shl dr4-b3 3))) 15))) ,body)))))))))
 
-  ;; Fast-path 1..5 bit reverse adaptive tree with single preloaded u56 word (1 load + 1 BCE instead of 5!).
+  ;; Fast-path 1..5 bit reverse adaptive tree with single preloaded u56 word (pure u64 across all bits -> 0 shl$3!).
   (defmacro dec-rev-short-f (s p range code v tb n dbase kp kr kc kres kv body)
-    `(let ((drs-w0 (bytes-u56-at ,s ,p)))
-       (dec-bit-w drs-w0 ,p ,range ,code ,v (fx+ ,tb 1) 2047 drs-p1 drs-r1 drs-c1 drs-b0 drs-w1 drs-v1
-         (let ((drs-q1 (fxor 2 drs-b0)) (drs-a1 (fxor ,dbase drs-b0)))
-           (if (fx= ,n 1) (let ((,kp drs-p1) (,kr drs-r1) (,kc drs-c1) (,kres drs-a1) ((,kv !i32-vec) drs-v1)) ,body)
-             (dec-bit-w drs-w1 drs-p1 drs-r1 drs-c1 drs-v1 (fx+ ,tb drs-q1) 2047 drs-p2 drs-r2 drs-c2 drs-b1 drs-w2 drs-v2
-               (let ((drs-q2 (fxor (fxshl drs-q1 1) drs-b1)) (drs-a2 (fxor drs-a1 (fxshl drs-b1 1))))
-                 (if (fx= ,n 2) (let ((,kp drs-p2) (,kr drs-r2) (,kc drs-c2) (,kres drs-a2) ((,kv !i32-vec) drs-v2)) ,body)
-                   (dec-bit-w drs-w2 drs-p2 drs-r2 drs-c2 drs-v2 (fx+ ,tb drs-q2) 2047 drs-p3 drs-r3 drs-c3 drs-b2 drs-w3 drs-v3
-                     (let ((drs-q3 (fxor (fxshl drs-q2 1) drs-b2)) (drs-a3 (fxor drs-a2 (fxshl drs-b2 2))))
-                       (if (fx= ,n 3) (let ((,kp drs-p3) (,kr drs-r3) (,kc drs-c3) (,kres drs-a3) ((,kv !i32-vec) drs-v3)) ,body)
-                         (dec-bit-w drs-w3 drs-p3 drs-r3 drs-c3 drs-v3 (fx+ ,tb drs-q3) 2047 drs-p4 drs-r4 drs-c4 drs-b3 drs-w4 drs-v4
-                           (let ((drs-q4 (fxor (fxshl drs-q3 1) drs-b3)) (drs-a4 (fxor drs-a3 (fxshl drs-b3 3))))
-                             (if (fx= ,n 4) (let ((,kp drs-p4) (,kr drs-r4) (,kc drs-c4) (,kres drs-a4) ((,kv !i32-vec) drs-v4)) ,body)
-                               (dec-bit-w drs-w4 drs-p4 drs-r4 drs-c4 drs-v4 (fx+ ,tb drs-q4) 2047 ,kp ,kr ,kc drs-b4 drs-w5 ,kv
-                                 (let ((,kres (fxor drs-a4 (fxshl drs-b4 4)))) ,body))))))))))))))))
+    `(let ((drs-db (u64-or ,dbase 0)))
+       (dec-bit-u64 (u64-or (bytes-u56-at ,s ,p) 0) (u64-or ,p 0) (u64-or ,range 0) (u64-or ,code 0) ,v (fx+ ,tb 1) 2047 drs-p1 drs-r1 drs-c1 drs-b0 drs-w1 drs-v1
+         (let ((drs-q1 (u64-or 2 drs-b0)) (drs-a1 (u64-or drs-db drs-b0)))
+           (if (fx= ,n 1) (let ((,kp (lz-u64-fx drs-p1 2147483647)) (,kr (lz-u64-fx drs-r1 4294967295)) (,kc (lz-u64-fx drs-c1 4294967295)) (,kres (lz-u64-fx drs-a1 4294967295)) ((,kv !i32-vec) drs-v1)) ,body)
+             (dec-bit-u64 drs-w1 drs-p1 drs-r1 drs-c1 drs-v1 (fx+ ,tb (lz-u64-fx drs-q1 3)) 2047 drs-p2 drs-r2 drs-c2 drs-b1 drs-w2 drs-v2
+               (let ((drs-q2 (u64-or (u64-shl drs-q1 1) drs-b1)) (drs-a2 (u64-or drs-a1 (u64-shl drs-b1 1))))
+                 (if (fx= ,n 2) (let ((,kp (lz-u64-fx drs-p2 2147483647)) (,kr (lz-u64-fx drs-r2 4294967295)) (,kc (lz-u64-fx drs-c2 4294967295)) (,kres (lz-u64-fx drs-a2 4294967295)) ((,kv !i32-vec) drs-v2)) ,body)
+                   (dec-bit-u64 drs-w2 drs-p2 drs-r2 drs-c2 drs-v2 (fx+ ,tb (lz-u64-fx drs-q2 7)) 2047 drs-p3 drs-r3 drs-c3 drs-b2 drs-w3 drs-v3
+                     (let ((drs-q3 (u64-or (u64-shl drs-q2 1) drs-b2)) (drs-a3 (u64-or drs-a2 (u64-shl drs-b2 2))))
+                       (if (fx= ,n 3) (let ((,kp (lz-u64-fx drs-p3 2147483647)) (,kr (lz-u64-fx drs-r3 4294967295)) (,kc (lz-u64-fx drs-c3 4294967295)) (,kres (lz-u64-fx drs-a3 4294967295)) ((,kv !i32-vec) drs-v3)) ,body)
+                         (dec-bit-u64 drs-w3 drs-p3 drs-r3 drs-c3 drs-v3 (fx+ ,tb (lz-u64-fx drs-q3 15)) 2047 drs-p4 drs-r4 drs-c4 drs-b3 drs-w4 drs-v4
+                           (let ((drs-q4 (u64-or (u64-shl drs-q3 1) drs-b3)) (drs-a4 (u64-or drs-a3 (u64-shl drs-b3 3))))
+                             (if (fx= ,n 4) (let ((,kp (lz-u64-fx drs-p4 2147483647)) (,kr (lz-u64-fx drs-r4 4294967295)) (,kc (lz-u64-fx drs-c4 4294967295)) (,kres (lz-u64-fx drs-a4 4294967295)) ((,kv !i32-vec) drs-v4)) ,body)
+                               (dec-bit-u64 drs-w4 drs-p4 drs-r4 drs-c4 drs-v4 (fx+ ,tb (lz-u64-fx drs-q4 31)) 2047 drs-p5 drs-r5 drs-c5 drs-b4 drs-w5 ,kv
+                                 (let ((,kp (lz-u64-fx drs-p5 2147483647)) (,kr (lz-u64-fx drs-r5 4294967295)) (,kc (lz-u64-fx drs-c5 4294967295))
+                                       (,kres (lz-u64-fx (u64-or drs-a4 (u64-shl drs-b4 4)) 4294967295))) ,body))))))))))))))))
 
   ;; Converts a signed i32-vec lane into an unsigned 32-bit fixnum.
   (defmacro as-u32 (w) `(fxand ,w 4294967295))
@@ -544,7 +538,7 @@
              (copy-match-nowrap (fx+ rpos first) (fx- k first) d rlen (u8-vec-copy ring rpos ring f1 first)))
             (t (copy-match-wrap rpos f1 k rlen ring)))))))
 
-  ;; @opt-hot Fast-path 6-param length decoder (1 preloaded u56 word -> 1 load & 1 BCE instead of 3!): lp packs lbase(4..) | ps(0..3).
+  ;; @opt-hot Fast-path 6-param length decoder (1 preloaded u56 word, pure u64 trees, fixnum boundaries!): lp packs lbase(4..) | ps(0..3).
   (def- decode-len-f ((s str) (p i64) (range i64) (code i64) (lp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
       (save-rc v -1 range code 2)
@@ -559,37 +553,36 @@
                 (save-rc-f v5 p5 r5 c5 (fx+ 10 res))))
             (let ((tb (fx+ lbase 258)))
               (dec-tree4-from-w w2 p2 r2 c2 v2 tb 1 2047 p6 r6 c6 q4 v6
-                (dec-tree4-from-f s p6 r6 c6 v6 tb q4 2047 p7 r7 c7 q8 v7
+                (dec-tree4-from-w (bytes-u32-at s p6) p6 r6 c6 v6 tb q4 2047 p7 r7 c7 q8 v7
                   (save-rc-f v7 p7 r7 c7 (fx+ 18 (fx- q8 256)))))))))))
 
-  ;; One zero-CFG branchless BMI2-shlx direct-bit step over preloaded LE u32 word w (0 if-blocks, 0 memory loads!).
-  (defmacro direct-step-w (w p range code acc kw kp kr kc kacc body)
-    `(let* ((ds-r0 (fxshr ,range 1))
-            (ds-c1 (fx- ,code ds-r0))
-            (ds-m (fxshr ds-c1 40))
-            (ds-c0 (fx+ ds-c1 (fxand ds-r0 ds-m)))
-            (,kacc (fx+ (fx+ (fxshl ,acc 1) 1) ds-m))
-            (ds-rm (fxshr (fx- ds-r0 16777216) 40))
-            (ds-sh (fxand ds-rm 8))
-            (,kw (fxshr ,w ds-sh))
-            (,kp (fx- ,p ds-rm))
-            (,kr (fxshl ds-r0 ds-sh))
-            (,kc (fxor (fxshl ds-c0 ds-sh) (fxand ,w (fxand ds-rm 255)))))
-       ,body))
+  ;; One pure-u64 branchless cmovb + BMI2 (shlx/shrx/bzhi) direct-bit step over preloaded LE u32 word w (0 shl$3!).
+  (defmacro direct-step-u64 (w p range code acc kw kp kr kc kacc body)
+    `(let* ((ds-r0 (u64-shr ,range 1)) (ds-c1 (u64- ,code ds-r0)) (ds-b0 (u64-shr ds-c1 63))
+            (ds-c0 (if (u64< ,code ds-r0) ,code ds-c1)) (,kacc (u64-or (u64-shl ,acc 1) (u64-xor ds-b0 1)))
+            (ds-rm (u64-shr (u64- ds-r0 16777216) 63)) (ds-sh (u64-shl ds-rm 3))
+            (,kw (u64-shr ,w ds-sh)) (,kp (u64+ ,p ds-rm)) (,kr (u64-shl ds-r0 ds-sh))
+            (,kc (u64-or (u64-shl ds-c0 ds-sh) (u64-and ,w (u64- (u64-shl 1 ds-sh) 1))))) ,body))
 
-  ;; Fast-path 4x/2x-unrolled 100% branchless direct-bit + rev4 tail-loop (0 range-threshold branch misses, spliced into dec-dist-far-f!).
+  ;; Fast-path 4x/2x-unrolled 100% branchless direct-bit + rev4 tail-loop (fixnum i64 params keep nogc __pwf + BMI2!).
   (def- dec-dist-far-go! ((s str) (w i64) (p i64) (range i64) (code i64) (n i64) (acc i64) (kss i64) (v !i32-vec)) -> !i32-vec
     (cond
       ((fx>= n 4)
-       (direct-step-w w p range code acc w1 p1 r1 c1 a1
-         (direct-step-w w1 p1 r1 c1 a1 w2 p2 r2 c2 a2
-           (direct-step-w w2 p2 r2 c2 a2 w3 p3 r3 c3 a3
-             (direct-step-w w3 p3 r3 c3 a3 w4 p4 r4 c4 a4 (dec-dist-far-go! s w4 p4 r4 c4 (fx- n 4) a4 kss v))))))
+       (direct-step-u64 (u64-or w 0) (u64-or p 0) (u64-or range 0) (u64-or code 0) (u64-or acc 0) w1 p1 r1 c1 a1
+         (direct-step-u64 w1 p1 r1 c1 a1 w2 p2 r2 c2 a2
+           (direct-step-u64 w2 p2 r2 c2 a2 w3 p3 r3 c3 a3
+             (direct-step-u64 w3 p3 r3 c3 a3 w4 p4 r4 c4 a4
+               (dec-dist-far-go! s (lz-u64-fx w4 4294967295) (lz-u64-fx p4 2147483647) (lz-u64-fx r4 4294967295)
+                                 (lz-u64-fx c4 72057594037927935) (fx- n 4) (lz-u64-fx a4 268435455) kss v))))))
       ((fx>= n 2)
-       (direct-step-w w p range code acc w1 p1 r1 c1 a1
-         (direct-step-w w1 p1 r1 c1 a1 w2 p2 r2 c2 a2 (dec-dist-far-go! s w2 p2 r2 c2 (fx- n 2) a2 kss v))))
+       (direct-step-u64 (u64-or w 0) (u64-or p 0) (u64-or range 0) (u64-or code 0) (u64-or acc 0) w1 p1 r1 c1 a1
+         (direct-step-u64 w1 p1 r1 c1 a1 w2 p2 r2 c2 a2
+           (dec-dist-far-go! s (lz-u64-fx w2 4294967295) (lz-u64-fx p2 2147483647) (lz-u64-fx r2 4294967295)
+                             (lz-u64-fx c2 72057594037927935) (fx- n 2) (lz-u64-fx a2 268435455) kss v))))
       ((fx> n 0)
-       (direct-step-w w p range code acc w1 p1 r1 c1 a1 (dec-dist-far-go! s w1 p1 r1 c1 (fx- n 1) a1 kss v)))
+       (direct-step-u64 (u64-or w 0) (u64-or p 0) (u64-or range 0) (u64-or code 0) (u64-or acc 0) w1 p1 r1 c1 a1
+         (dec-dist-far-go! s (lz-u64-fx w1 4294967295) (lz-u64-fx p1 2147483647) (lz-u64-fx r1 4294967295)
+                           (lz-u64-fx c1 72057594037927935) (fx- n 1) (lz-u64-fx a1 268435455) kss v)))
       ((fx>= code range) (save-rc v -1 range code (fxshr kss 10)))
       (t
        (let* ((slot (fxand kss 63)) (k (fxshr kss 10)) (nstate (fxand (fxshr kss 6) 15))
@@ -660,7 +653,7 @@
             (t
              (dec-dist-far-f s p1 r1 c1 (fxor (fxshl ks 6) slot) v1)))))))
 
-  ;; @opt-hot Fast-path 6-param mid/high match-length (k >= 10) + distance decoder (1 u56 preload -> 0 extra BCEs!).
+  ;; @opt-hot Fast-path 6-param mid/high match-length (k >= 10) + distance decoder (pure u64 trees, fixnum boundaries!).
   (def- dec-match-hi-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
       (save-rc v -1 range code 10)
@@ -669,10 +662,10 @@
           (dec-tree3-w w2 p2 r2 c2 v2 (fx+ 964 (fxshl ps 3)) p5 r5 c5 res v5
             (dec-dist-f s p5 r5 c5 (fxor (fxshl (fx+ 10 res) 4) nst) v5))
           (dec-tree4-from-w w2 p2 r2 c2 v2 1092 1 2047 p6 r6 c6 q4 v6
-            (dec-tree4-from-f s p6 r6 c6 v6 1092 q4 2047 p7 r7 c7 q8 v7
+            (dec-tree4-from-w (bytes-u32-at s p6) p6 r6 c6 v6 1092 q4 2047 p7 r7 c7 q8 v7
               (dec-dist-f s p7 r7 c7 (fxor (fxshl (fx+ 18 (fx- q8 256)) 4) nst) v7)))))))
 
-  ;; @opt-hot Fast-path 6-param nogc __pwf unified match decoder (1 u56 preload -> 0 extra BCEs!): sp packs (state << 4) | ps.
+  ;; @opt-hot Fast-path 6-param nogc __pwf unified match decoder (pure u64 trees, fixnum boundaries!): sp packs (state << 4) | ps.
   (def- dec-match-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 2048)
       (save-rc v -1 range code 2)
@@ -684,7 +677,7 @@
             (dec-match-hi-f s p1 r1 c1 sp v1))
           (dec-rep-f s p0 r0 c0 sp v0)))))
 
-  ;; @opt-hot Fast-path 6-param straight-line plain literal decoder (1 u56 + 1 u16 preload, 0 range traps, nogc __pwf!).
+  ;; @opt-hot Fast-path 6-param straight-line plain literal decoder (pure u64 trees, fixnum boundaries, 0 range traps!).
   (def- lit-plain-4x2-f ((s str) (p i64) (range i64) (code i64) (lbase i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 8192)
       (save-rc v -1 range code 0)
