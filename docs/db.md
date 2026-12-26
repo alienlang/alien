@@ -37,7 +37,7 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 **AlienDB Pay-For-What-You-Use Architecture:**
 
-- `lib/db/` has 64 modules (41,747 lines). All compile with `--strict-types -O2`.
+- `lib/db/` has 64 modules (41,810 lines). All compile with `--strict-types -O2`.
   - 27 core and lite modules.
   - 37 opt-in modules.
 - `lib/db_mobile/` has 61 mobile storage modules (46,567 lines).
@@ -45,7 +45,7 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 <blockquote>
 
-**`CORE / LITE` · 27 modules**
+**`CORE / LITE`: 27 modules**
 
 - **Engine:** `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`
 - **Storage:** `wal`, `wal_fast`, `storage`, `pitr`, `pager*`
@@ -75,14 +75,14 @@ Linked only when imported (opt-in modules import core, never the reverse):
 **`VERIFIED & CHAOS-TESTED`**
 
 - **Formal proofs:** `434` public proofs (`356` Lean 4.36.0 model theorems + `68` theorems over `alien-lean` extractions of `11` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
-- **Chaos & fuzzing:** `12,100` chaos-swarm trials (`0` lingering processes) and `4,000+` fuzz seeds
-- **CI coverage:** `65` suites (`make test-db`)
+- **Chaos & fuzzing:** `12,100+` chaos-swarm trials (`0` lingering processes) and `4,000+` fuzz seeds
+- **CI coverage:** `66` suites (`make test-db`)
 
 </blockquote>
 
 <blockquote>
 
-**`DOGFOODED APPS` · `examples/db/`**
+**`DOGFOODED APPS`: `examples/db/`**
 
 - **`notes_web_app`:** AlienWeb service over `pager_schema`, `embed_reactive_core`, and encrypted backups (verified in CI)
 - **`offline_wasm_app`:** `embed_wasm_wal` ledger with torn-tail recovery on Node & Bun (verified in CI)
@@ -180,13 +180,13 @@ build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w12_chaos_c8_
 #     with rolling membership, live HTAP into AlienDW DwDeltaTable, and 3,000-trial swarm
 build/alien -O2 --strict-types --lib-dir lib --file tests/db/storage/w13_pager_ceilings_test.aln --run main
 build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/db/storage/w13_wasm_wal_test.aln --run main
-node tests/db/fixtures/w13_wasm_wal_host.cjs   # real wasm32 --lib checks on Node and Bun; needs node
+node tests/db/fixtures/w13_wasm_wal_host.cjs   # real wasm32 --lib checks on Node 24 and Bun 1.3.11; needs node
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/distributed/w13_dist_aql_membership_test.aln --run main
 build/alien --strict-types -O2 --lib-dir lib --file tests/db/w13_htap_dw_delta_test.aln --run main
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w13_chaos_c9_test.aln --run main
 
 # 14. Online vacuum, distributed joins + secondary-index scatter-gather + change streams,
-#     multi-shard HTAP + encrypted backups, and 3,500-trial swarm (strace and node optional)
+#     multi-shard HTAP + encrypted backups, and 3,501-trial swarm (strace and node optional)
 build/alien -O2 --strict-types --lib-dir lib --file tests/db/storage/w14_pager_vacuum_test.aln --run main
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/distributed/w14_dist_join_stream_test.aln --run main
 build/alien --strict-types -O2 --lib-dir lib --file tests/db/w14_dist_htap_backup_enc_test.aln --run main
@@ -194,7 +194,7 @@ build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w14_chaos_c10
 
 # 15. Self-tested examples/db apps (AlienWeb notes service + offline Wasm ledger on Node / Bun) and full suite
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w15_dogfood_apps_test.aln --run main
-make test-db   # all 65 suites in tests/db/, in parallel
+make test-db   # all 66 suites under tests/db/, in parallel (the Lean mutant suite prints [SKIP] without Lean 4.36.0)
 ```
 
 ---
@@ -563,7 +563,7 @@ Every shard replica is an independent OS process (the same binary started with `
 
 - **Shard group commit**:
   - Connection workers forward every buffered frame as one batch; the owner plans queued writes against a virtual snapshot and appends them in one WAL write.
-  - On the `fsync` tier without followers, a syncer actor runs `fdatasync` while the owner keeps appending, pure reads serve from the last durable snapshot, and write replies wait for a covering `fdatasync` (fail-stop status `4` on error). Replicating primaries batch with a 100 µs window and ship one `REPL` burst.
+  - On the `fsync` tier without followers, a syncer actor runs `fdatasync` while the owner keeps appending, pure reads serve from the last durable snapshot, and write replies wait for a covering `fdatasync` (fail-stop status `4` on error). Replicating primaries batch with a 100 us window and ship one `REPL` burst.
 - **Last-agent 2PC**: `COMMIT_LA` certifies, applies and records the decision at the primary participant in one durable transaction; delta writes need no read round, and abort tombstones fence a late `PREPARE` or `COMMIT_LA` against recovery and the reaper.
 - **Online moves and rejoin**:
   - `da/dist-alnr-move-paged` copies a range in 256 KiB cursor pages with dirty-key tracking and delta sync, verified by `(rows, KV sum)` checksums.
@@ -845,7 +845,7 @@ Two self-tested applications exercise AlienDB end to end ([`examples/db/README.m
   - `--self-test` drives live HTTP on an ephemeral port and checks recompute parity, escaping, tamper/key/rollback rejection, fresh-directory restore, and restart durability.
 - **[`offline_wasm_app.aln`](../examples/db/offline_wasm_app.aln)** with **[`offline_wasm_demo.mjs`](../examples/db/offline_wasm_demo.mjs)**: an offline-first task ledger built as `wasm32 --lib --caps none --wasm-strip --wasm-min-pages 16` over `db.embed_wasm_wal`.
   - The zero-dependency ESM host only persists bytes (portable to IndexedDB, OPFS, or `localStorage`), tearing tails, recovering committed prefixes, rejecting corruption, checkpointing to new generations, and rejecting stale ones on Node and Bun.
-- **CI**: [`tests/db/w15_dogfood_apps_test.aln`](../tests/db/w15_dogfood_apps_test.aln) builds and runs both apps (plus a non-ACR [`db.embed_reactive`](../lib/db/embed_reactive.aln) driver via `--link-exe`, `[SKIP]` without `cc`; Bun `[SKIP]` when absent) requiring exit `0` and `lingering=0`, wired into `make test-db` (65 suites).
+- **CI**: [`tests/db/w15_dogfood_apps_test.aln`](../tests/db/w15_dogfood_apps_test.aln) builds and runs both apps (plus a non-ACR [`db.embed_reactive`](../lib/db/embed_reactive.aln) driver via `--link-exe`, `[SKIP]` without `cc`; Bun `[SKIP]` when absent) requiring exit `0` and `lingering=0`, wired into `make test-db` (66 suites).
 
 ```bash
 build/alien --acr --strict-types -O2 --lib-dir lib --file examples/db/notes_web_app.aln --out-elf /tmp/notes-app

@@ -58,8 +58,8 @@ The runner checks that both paths produce identical drawing commands and `1280x7
   - Applying a `30 B` `AMLP1` heading patch and updating layout takes `1 us`.
   - Repainting one dirty tile after a click takes `6 us`.
 - **Reactive handlers (unpaired):**
-  - `AMLV1`: `60 ns` vs `94 ns` for `JBC`.
-  - The AST interpreter takes `92 us` on the same loop.
+  - `AMLV1`: `58 ns` vs `86 ns` for `JBC`.
+  - The AST interpreter takes `45 us` on the same loop.
 - **Tab recycling ([earlier five-engine scorecard](benchmarks.md#8-alienbrowser-benchmarks-aml-vs-legacy--5-engine-scorecard)):** The `os.ref` model took `9 us` to recycle an idle slot and `15 us` to drain and recycle a slot with two queued frames. The other engines measure process or VM teardown, not slot recycling.
 
 ---
@@ -158,7 +158,7 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
   export).
 - **Slim AML+Paint ([`examples/alien_browser/browser_wasm_slim.aln`](../examples/alien_browser/browser_wasm_slim.aln)):** **`322.9 KiB` (`330,659 B`) raw (`134.3 KiB` / `137,571 B` gz9)** shipping strictly pure AML + `.amlb` v2 + `AMLP1` + incremental layout + RGBA paint + A11y + Find + CSP3.
 - **Ultra-Slim Binary AML & Security Core ([`examples/alien_browser/browser_wasm_core.aln`](../examples/alien_browser/browser_wasm_core.aln)):** **`161.0 KiB` (`164,847 B`) raw (`68.5 KiB` / `70,151 B` gz9, `15.6x` gz / `16.8x` raw smaller than Full)** shipping SSRF URL audit + fused `.amlb` v2 + `AMLP1` + CORS/CORP + W3C SRI `sha256` with zero raster/legacy bloat (stripped via `--wasm-strip --wasm-compact`). See [`examples/alien_browser/README.md`](../examples/alien_browser/README.md).
-- **Lean Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`, 0 VM/reload/tape symbols):** Direct native iOS `arm64` Mach-O **`37,454 B`** (`14,390 B` gz9, `-19.4%` raw / `-21.9%` gz9 smaller than `46,464 B` / `18,417 B` gz9 Apple Clang `-O2` (iPhoneOS/iPhoneSimulator SDK)), Android `AArch64` ELF64 **`43,320 B`** (`14,913 B` gz9), Wasm32 AOT **`16,714 B`** (`7,168 B` gz9), `app.c` **`179,571 B`** (`17,750 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **`11,659 B`** (`5,740 B` gz9).
+- **Lean Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`, 0 VM/reload/tape symbols):** Direct native iOS `arm64` Mach-O **`37,454 B`** (`14,390 B` gz9, `-19.4%` raw / `-21.9%` gz9 smaller than `46,464 B` / `18,417 B` gz9 Apple Clang `-O2` (iPhoneOS/iPhoneSimulator SDK)), Android `AArch64` ELF64 **`43,320 B`** (`14,913 B` gz9), Wasm32 AOT **`14,386 B`** (`6,306 B` gz9), `app.c` **`179,571 B`** (`17,750 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **`11,659 B`** (`5,740 B` gz9).
 
 ### 2. Native CLI, Multi-Tab Shell, `AMLP1` Streaming, Pinned TLS 1.3 Pool & AlienTouch Bridge
 
