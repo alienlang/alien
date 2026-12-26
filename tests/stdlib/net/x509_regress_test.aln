@@ -711,6 +711,117 @@
       (chk (has-sub? (pkcs8-attrs-verdict (cat name-attr eoc-attr)) "BER end-of-contents")
         "pkcs8-attrs: BER end-of-contents after unsorted attribute rejected"))))
 
+;; Attribute of type 2.5.4.<type> whose value is text under string tag.
+(def- dn-attr ((type i64) (tag i64) (text str)) -> str
+  (tlv1 48 (cat (tlv1 6 (cat (h2b "5504") (bytes-byte type))) (tlv1 tag text))))
+
+;; Name DER with one common name, as a string of the given tag.
+(def- dn-cn ((tag i64) (cn str)) -> str (tlv1 48 (tlv1 49 (dn-attr 3 tag cn))))
+
+;; Build an Ed25519-signed certificate by hand so that version, names, declared signature algorithm and extensions are free:
+;; version 1..3, iss and subj are Name DER, sig-alg is an AlgorithmIdentifier, exts is raw Extension TLVs.
+(def- raw-cert ((version i64) (iss str) (subj str) (sig-alg str) (pub str) (exts str) (seed str)) -> str
+  (let* ((alg (h2b "300506032b6570"))
+         (tbs (tlv1 48 (cat (if (fx= version 1) "" (tlv1 160 (tlv1 2 (bytes-byte (fx- version 1)))))
+                            (tlv1 2 (bytes-byte 9)) sig-alg iss
+                            (tlv1 48 (cat (tlv1 23 "231114000000Z") (tlv1 23 "330518000000Z"))) subj
+                            (tlv1 48 (cat alg (tlv1 3 (cat (bytes-byte 0) pub))))
+                            (if (equal exts "") "" (tlv1 163 (tlv1 48 exts)))))))
+    (match (crypto/ed25519-sign seed tbs)
+      ((r/Err _) "")
+      ((r/Ok sig) (tlv1 48 (cat tbs sig-alg (tlv1 3 (cat (bytes-byte 0) sig))))))))
+
+;; Issuing decision for a pinned root: "ok", or the chain error for a leaf it signed directly. The same root must also give
+;; that answer through a proper intermediate, and must always verify as itself, except when self-want names another error.
+(def- issuer-verdict ((version i64) (iss str) (exts str) (self-want str)) -> str
+  (named-verdict version iss (dn-cn 12 "Issuer Root") (h2b "300506032b6570") exts self-want))
+
+;; issuer-verdict with the root's subject and declared signature algorithm also free.
+(def- named-verdict ((version i64) (iss str) (subj str) (sig-alg str) (exts str) (self-want str)) -> str
+  (let* ((ed (h2b "300506032b6570"))
+         (mid (dn-cn 12 "Issuer Mid"))
+         (end (dn-cn 12 "leaf.issuer.example"))
+         (seed "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0")
+         (seed2 "e1e2e3e4e5e6e7e8e9eaebecedeeeff0")
+         (pub (match (crypto/ed25519-public-key seed) ((r/Ok k) k) ((r/Err _) "")))
+         (pub2 (match (crypto/ed25519-public-key seed2) ((r/Ok k) k) ((r/Err _) "")))
+         (ca-exts (h2b "300f0603551d130101ff040530030101ff"))
+         (root (parse-list (raw-cert version iss subj sig-alg pub exts seed)))
+         (inter (parse-list (raw-cert 3 subj mid ed pub2 ca-exts seed)))
+         (leaf (parse-list (raw-cert 3 subj end ed pub2 "" seed)))
+         (leaf2 (parse-list (raw-cert 3 mid end ed pub2 "" seed2)))
+         (opts (xverify/x509-verify-opts 1750000000))
+         (verdict (lambda ((c (list xext/X509Cert)) (mids (list xext/X509Cert))) -> str
+                    (match (xverify/x509-verify-chain (car c) mids root opts) ((r/Ok _) "ok") ((r/Err e) e)))))
+    (if (or (null root) (null inter) (null leaf) (null leaf2))
+      "fixture parse failed"
+      (let ((direct (funcall verdict leaf nil)))
+        (cond
+          ((not (equal (funcall verdict root nil) self-want)) (cat "as itself: " (funcall verdict root nil)))
+          ((not (equal (funcall verdict leaf2 inter) direct)) (cat "through intermediate: " (funcall verdict leaf2 inter)))
+          (t direct))))))
+
+;; A pinned root may issue only with cA = true, an asserted keyCertSign, or as a self-issued v1 root, matching OpenSSL.
+(def- test-pinned-root-may-issue ((fails (list str))) -> (list str)
+  (let* ((no-ca "x509: root certificate is not a CA; recreate it with basicConstraints=critical,CA:TRUE")
+         (ca-false "x509: root certificate has BasicConstraints.cA = false")
+         (no-kcs "x509: root KeyUsage missing keyCertSign")
+         (leaf-kcs "x509: leaf KeyUsage asserts keyCertSign without BasicConstraints.cA = true")
+         (me (dn-cn 12 "Issuer Root"))
+         (bc-true (h2b "300f0603551d130101ff040530030101ff"))
+         (bc-false (h2b "300c0603551d130101ff04023000"))
+         (ku-kcs (h2b "300e0603551d0f0101ff040403020204"))
+         (ku-digsig (h2b "300e0603551d0f0101ff040403020780"))
+         (ku-crlsign (h2b "300e0603551d0f0101ff040403020102"))
+         (san (h2b "30140603551d11040d300b8209726f6f742e74657374"))
+         (old-aki (h2b "30140603551d01040d300b800900010203040506070a"))
+         ;; What "openssl x509 -req -signkey" writes without an extension file: only the two key identifiers.
+         (no-extfile (h2b (cat "300b0603551d0e040404020102" "300d0603551d23040630048002" "0102"))))
+    (->> fails
+      (chk (equal (issuer-verdict 3 me bc-true "ok") "ok") "issuer: v3 root with cA = true issues")
+      (chk (equal (issuer-verdict 3 me (cat ku-kcs bc-true) "ok") "ok") "issuer: v3 root with cA = true and keyCertSign issues")
+      (chk (equal (issuer-verdict 3 me ku-kcs leaf-kcs) "ok") "issuer: v3 root with keyCertSign and no BasicConstraints issues")
+      (chk (equal (issuer-verdict 1 me "" "ok") "ok") "issuer: self-issued v1 root issues")
+      (chk (equal (issuer-verdict 3 me "" "ok") no-ca) "issuer: v3 root without extensions cannot issue")
+      (chk (equal (issuer-verdict 3 me no-extfile "ok") no-ca) "issuer: private CA made without an extension file cannot issue")
+      (chk (equal (issuer-verdict 3 me (cat bc-true no-extfile) "ok") "ok") "issuer: the same CA recreated with cA = true issues")
+      (chk (equal (issuer-verdict 3 me san "ok") no-ca) "issuer: self-signed v3 server cert cannot issue")
+      (chk (equal (issuer-verdict 3 me old-aki "ok") no-ca) "issuer: v3 root with only the obsolete 2.5.29.1 extension cannot issue")
+      (chk (equal (issuer-verdict 2 me "" "ok") no-ca) "issuer: v2 root cannot issue")
+      (chk (equal (issuer-verdict 1 (dn-cn 12 "Someone Else") "" "ok") no-ca) "issuer: pinned v1 cert that is not self-issued cannot issue")
+      (chk (equal (issuer-verdict 3 me bc-false "ok") ca-false) "issuer: v3 root with cA = false cannot issue")
+      (chk (equal (issuer-verdict 3 me (cat ku-kcs bc-false) leaf-kcs) ca-false) "issuer: keyCertSign does not override cA = false")
+      (chk (equal (issuer-verdict 3 me (cat ku-digsig bc-true) "ok") no-kcs) "issuer: cA = true with KeyUsage lacking keyCertSign cannot issue")
+      (chk (equal (issuer-verdict 3 me ku-digsig "ok") no-kcs) "issuer: digitalSignature-only root cannot issue")
+      (chk (equal (issuer-verdict 3 me ku-crlsign "ok") no-kcs) "issuer: cRLSign-only root cannot issue"))))
+
+;; A v1 root is self-issued when its two names match as in OpenSSL's X509_NAME_cmp, and its signature algorithm must fit its key.
+(def- test-v1-root-names ((fails (list str))) -> (list str)
+  (let* ((no-ca "x509: root certificate is not a CA; recreate it with basicConstraints=critical,CA:TRUE")
+         (ed (h2b "300506032b6570"))
+         (subj (dn-cn 12 "Issuer Root"))
+         (named (lambda ((iss str)) -> str (named-verdict 1 iss subj ed "" "ok")))
+         (two (lambda ((a str) (b str)) -> str (tlv1 48 (tlv1 49 (cat a b)))))
+         (cn (dn-attr 3 12 "Issuer Root"))
+         (org (dn-attr 10 19 "Org"))
+         (signed-as (lambda ((alg str)) -> str (named-verdict 1 subj subj alg "" "ok"))))
+    (->> fails
+      (chk (equal (funcall named (dn-cn 19 "Issuer Root")) "ok") "v1-names: PrintableString issuer matches UTF8String subject")
+      (chk (equal (funcall named (dn-cn 30 (h2b "00490073007300750065007200200052006f006f0074"))) "ok")
+        "v1-names: BMPString issuer matches")
+      (chk (equal (funcall named (dn-cn 19 " ISSUER   root ")) "ok") "v1-names: case and spacing are folded")
+      (chk (equal (named-verdict 1 (funcall two org cn) (funcall two cn org) ed "" "ok") "ok") "v1-names: order inside one RDN is ignored")
+      (chk (equal (named-verdict 1 (tlv1 48 (cat (tlv1 49 org) (tlv1 49 cn))) (tlv1 48 (cat (tlv1 49 cn) (tlv1 49 org))) ed "" "ok") no-ca)
+        "v1-names: RDNs in another order do not match")
+      (chk (equal (named-verdict 1 (funcall two org cn) (tlv1 48 (cat (tlv1 49 org) (tlv1 49 cn))) ed "" "ok") no-ca)
+        "v1-names: one RDN of two attributes does not match two RDNs")
+      (chk (equal (funcall named (dn-cn 12 "IssuerRoot")) no-ca) "v1-names: an inner space is significant")
+      (chk (equal (funcall named (tlv1 48 (tlv1 49 (dn-attr 10 12 "Issuer Root")))) no-ca) "v1-names: another attribute type does not match")
+      (chk (equal (funcall named (dn-cn 18 "Issuer Root")) no-ca) "v1-names: NumericString is not folded")
+      (chk (equal (funcall named (tlv1 48 (cat (tlv1 49 cn) (tlv1 49 cn)))) no-ca) "v1-names: a longer name does not match")
+      (chk (equal (funcall signed-as (h2b "300d06092a864886f70d01010b0500")) no-ca) "v1-names: Ed25519 key declared as RSA-signed cannot issue")
+      (chk (equal (funcall signed-as (h2b "300a06082a8648ce3d040302")) no-ca) "v1-names: Ed25519 key declared as ECDSA-signed cannot issue"))))
+
 ;; Run every regression check and print a structured verdict.
 (def- run-regress ((slack f64) (check-timing bool)) -> i64 (!io !try)
   (let ((fails (->> nil
@@ -731,7 +842,9 @@
                  (test-ku-untrimmed-issuer)
                  (test-aki-serial-width)
                  (test-pkcs8-attr-order)
-                 (test-aki-issuer-only))))
+                 (test-aki-issuer-only)
+                 (test-pinned-root-may-issue)
+                 (test-v1-root-names))))
     (if (null fails)
       (progn (print "X509_REGRESS_OK") 0)
       (progn (print (cat "X509_REGRESS_FAIL " (str (reverse fails)))) 1))))

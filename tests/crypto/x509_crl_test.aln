@@ -282,6 +282,36 @@
        ((r/Err e) e)
        ((r/Ok st) (match st ((crl/CrlGood) "good") ((crl/CrlRevoked _) "revoked")))))))
 
+;; RFC 5280 lets a CA sign CRLs with a separate certificate under its own name that asserts only cRLSign and has no cA. Such a
+;; signer must keep working for CRLs, as in OpenSSL, although as a pinned root it cannot issue certificates.
+(def- run-dedicated-crl-signer-tests ((pki TestPki) (n0 i64)) -> i64 !io
+  (let* ((alg (dwrap 48 (dwrap 6 (hx "2b6570"))))
+         (dn (xext/x509name-raw-der (xext/x509cert-subject (testpki-ca pki))))
+         (seed (crypto/sha256 "x509-crl-dedicated-signer"))
+         (pub (must (crypto/ed25519-public-key seed)))
+         (t0 (dwrap 23 "250601000000Z"))
+         (t1 (dwrap 23 "251015000000Z"))
+         (ku (hx "300e0603551d0f0101ff040403020102"))
+         ;; build-custom-crl signs any TBS, so it also builds this certificate.
+         (signer (must (x509/x509-parse-der
+                         (build-custom-crl (testpki-seed pki)
+                           (dwrap 48 (cat (hx "a003020102") (hx "02014d") alg dn (dwrap 48 (cat t0 t1)) dn
+                                          (dwrap 48 (cat alg (dwrap 3 (cat (bytes-byte 0) pub)))) (dwrap 163 (dwrap 48 ku))))
+                           alg))))
+         (c (must (crl/x509-crl-parse-der
+                    (build-custom-crl seed
+                      (dwrap 48 (cat (hx "020101") alg dn t0 t1 (dwrap 48 (dwrap 48 (cat (hx "020203e9") t0))))) alg))))
+         (status (lambda ((cert xext/X509Cert)) -> str
+                   (match (crl/x509-crl-check-cert c cert signer (crl/x509-crl-verify-opts 1755000000))
+                     ((r/Err e) e)
+                     ((r/Ok st) (match st ((crl/CrlGood) "good") ((crl/CrlRevoked _) "revoked"))))))
+         (n (chk (equal (funcall status (testpki-l1 pki)) "revoked") "cRLSign-only signer without cA: revoked cert reported" n0))
+         (n (chk (equal (funcall status (testpki-l2 pki)) "good") "cRLSign-only signer without cA: other cert good" n))
+         (n (chk (err-has? (x509/x509-verify-chain (testpki-l2 pki) nil (list signer) (x509/x509-verify-opts 1755000000))
+                   "root KeyUsage missing keyCertSign")
+                 "cRLSign-only signer pinned as a root cannot issue" n)))
+    n))
+
 ;; A non-critical issuingDistributionPoint violates RFC 5280 Section 5.2.5 but is accepted, as in OpenSSL. Its scope must be
 ;; enforced exactly as for a critical one: a certificate outside the scope gets an error, never "good".
 (def- run-noncritical-idp-tests ((pki TestPki) (mk-idp (fn (bool str) str)) (n0 i64)) -> i64 !io
@@ -342,6 +372,7 @@
          (n (chk (r/ok-p (parse-ext-crl pki (mk-idp t (hx "8303078080"))))
                  "wave5 M1: canonical 2-byte 9-bit IDP onlySomeReasons 07 80 80 accepted" n))
          (n (run-noncritical-idp-tests pki mk-idp n))
+         (n (run-dedicated-crl-signer-tests pki n))
          (n (chk (err-has? (parse-ext-crl pki (mk-idp t "")) "empty issuingDistributionPoint")
                  "wave5 M3: empty issuingDistributionPoint SEQUENCE rejected" n))
          ;; 2. AKI [1]/[2] pairing, x509_ext parity, and 20-octet [2] serial bound
