@@ -115,14 +115,36 @@
         (seen acc)
         (t -1)))))
 
+;; True for lowercased ASCII bytes that extend a word or filesystem path segment on the left.
+(def- oom-left-char? ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
+      (fx= c 46) (fx= c 95) (fx= c 45) (fx= c 47)))
+
+;; True for lowercased ASCII bytes that extend a word or filesystem path segment on the right (drops `.`).
+(def- oom-right-char? ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95) (fx= c 45) (fx= c 47)))
+
+;; Match standalone ASCII `oom` when left byte is not in `[a-z0-9._-/]` and right byte is not in `[a-z0-9_-/]`.
+(def- standalone-oom? ((lc str) (i i64)) -> bool
+  (let* ((p (string-find lc "oom" i)) (q (fx+ p 3)))
+    (and (fx>= p 0)
+         (or (and (or (fx= p 0) (not (oom-left-char? (byte lc (fx- p 1)))))
+                  (or (fx>= q (len lc)) (not (oom-right-char? (byte lc q)))))
+             (standalone-oom? lc q)))))
+
 ;; True when a diagnostic block reports Lean resource/heartbeat exhaustion rather than a semantic proof refutation.
 (def- diag-is-resource-err? ((txt str)) -> bool
   (let ((lc (string-downcase txt)))
-    (or (s/contains lc "heartbeat") (s/contains lc "timeout") (s/contains lc "time limit exceeded")
+    (or (standalone-oom? lc 0)
+        (s/contains lc "heartbeat") (s/contains lc "timeout") (s/contains lc "time limit exceeded")
         (s/contains lc "stack overflow") (s/contains lc "deep recursion") (s/contains lc "maxrecdepth")
         (s/contains lc "maximum recursion") (s/contains lc "excessive memory") (s/contains lc "out of memory")
+        (s/contains lc "out-of-memory") (s/contains lc "oom-kill") (s/contains lc "oomkill")
+        (s/contains lc "oom_kill") (s/contains lc "oom killer") (s/contains lc "oom_reaper")
+        (s/contains lc "fatal error: oom") (s/contains lc "killed")
         (s/contains lc "not enough memory") (s/contains lc "memory exhausted") (s/contains lc "memory limit")
-        (s/contains lc "oom") (s/contains lc "bad_alloc") (s/contains lc "interrupted") (s/contains lc "abort")
+        (s/contains lc "bad_alloc") (s/contains lc "interrupted") (s/contains lc "abort")
         (s/contains lc "unknown module") (s/contains lc "no such file"))))
 
 ;; True when line starts a new Lean diagnostic header for proof-file (`pfx`).
@@ -184,12 +206,38 @@
     ((blocks-hit-target-substantive? (collect-diag-blocks (s/split-lines diag) pfx) lo hi) 0)
     (t 3)))
 
+;; Reject every OOM marker whether on stdout (before) or stderr (after) an in-span proof error.
+(def- oom-rejects? ((xs (list str)) (hit str) (pfx str)) -> bool
+  (or (null xs)
+      (let ((m (car xs)))
+        (and (fx= (classify-proof 1 (cat hit m) pfx 10 15) 2)
+             (fx= (classify-proof 1 (cat m "\n" hit) pfx 10 15) 2)
+             (oom-rejects? (cdr xs) hit pfx)))))
+
+;; Compiled positive and negative self-controls for path/word-bounded OOM detection.
+(def- oom-self-check? () -> bool
+  (let* ((mk "Built /tmp/xa_cli_bin.ihkOOM/out_bin (213160 B, backend=x86-64) in 83.0 ms\n")
+         (mk-dot "Built /tmp/xa_cli_bin.OOM.bin (213160 B, backend=x86-64) in 83.0 ms\n")
+         (pfx "/tmp/brotli-batch.OOM123/B001/BrotliCheckedProof.lean:")
+         (hit (cat pfx "12:1: error: unsolved goals\n"))
+         (oom-bad (list "OOM" "OOM." "OOM\n" "(oom)" ": oom" "oom: killed" "oom!"
+                        "oom-kill:constraint=x" "oom-killed" "OOMKilled" "oom-killer" "oom_kill"
+                        "oom killer" "oom_reaper: reaped process 123 (lean)" "out of memory"
+                        "out-of-memory" "fatal error: oom" "Killed" (cat mk "OOM"))))
+    (and (fx= (classify-proof 1 (cat mk hit) pfx 10 15) 0)
+         (fx= (classify-proof 1 (cat hit mk) pfx 10 15) 0)
+         (fx= (classify-proof 1 (cat mk-dot hit) pfx 10 15) 0)
+         (fx= (classify-proof 1 (cat "OOM123\n" hit) pfx 10 15) 0)
+         (fx= (classify-proof 1 (cat hit "  hroom zoom\n") pfx 10 15) 0)
+         (oom-rejects? oom-bad hit pfx))))
+
 ;; An otherwise credible in-span error cannot rescue an abnormal exit or an unrelated resource failure.
 (def- classifier-self-check? () -> bool
   (let* ((p "Proof.lean:")
          (hdr (cat p "12:1: error: "))
          (hit (cat hdr "unsolved goals\n")))
-    (and (fx= (classify-proof 1 hit p 10 15) 0)
+    (and (oom-self-check?)
+         (fx= (classify-proof 1 hit p 10 15) 0)
          (fx= (classify-proof 1 hit p 13 15) 3)
          (fx= (classify-proof 0 hit p 10 15) 1)
          (fx= (classify-proof 2 hit p 10 15) 1)
