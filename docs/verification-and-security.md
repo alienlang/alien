@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**456** Lean 4 proof files prove **17,392 public / 24,764 total deduplicated theorems** with
+**458** Lean 4 proof files prove **17,433 public / 24,806 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -849,7 +849,7 @@ the approved recovery process.
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-mysql-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-mysql-checked`, `make verify-arrow-ipc-checked`, `make verify-amqp-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4307,6 +4307,42 @@ the approved recovery process.
     inherited proof holes, promoted warnings and resource exhaustion do not count. The property fuzzer
     exercises 21 scenario buckets in 500,000 iterations. Clean-room pattern inspired by
     [anthropics/rattle](https://github.com/anthropics/rattle).
+- **Checked AMQP 0-9-1 binary wire protocol streams (checked codec 59):**
+  - **Directory / Files:** [`bench/verify/amqp_checked/`](../bench/verify/amqp_checked/) (`AmqpCheckedExtracted`, `AmqpCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 41
+  - **Total Theorems:** 42
+  - **Make Target / Notes:** `make verify-amqp-checked AMQP_MUTANT_JOBS=2` checks all 68 typed
+    roots of [`lib/checked_mods/amqp_checked.aln`](../lib/checked_mods/amqp_checked.aln),
+    6 generated `*_spec` fuel bounds, 5 generated representation bridges and 30 public companion
+    theorems (31 including the private `status_rc` helper). These cover preflight bounds,
+    strict `max-frame-size >= 4096`, protocol header `"AMQP\x00\x00\x09\x01"` (rejecting AMQP 1.0),
+    valid frame types (`1, 2, 3, 8`), trailing `0xCE` frame-end markers, channel-0 and heartbeat
+    invariants (AMQP 0-9-1 section 4.2.7), all 7 core AMQP 0-9-1 METHOD classes (`10, 20, 40, 50,
+    60, 85, 90`) plus RabbitMQ 0-9-1 extensions (`Connection.Blocked`/`Unblocked`/`Update-Secret`/
+    `Update-Secret-Ok` and `Exchange.Bind`/`Bind-Ok`/`Unbind`/`Unbind-Ok`), exact packed-bit upper
+    bounds (`1`/`3`/`7`/`15`/`31`) under `FLAG-STRICT` across all 13 core + 2 RabbitMQ packed-bit
+    methods, Basic-only CONTENT HEADER (`class == 60` in both validator and encoder, `weight == 0`,
+    safe 60-bit `body_size`, bounded `property_flags` continuation chains rejecting non-zero
+    extension words and bit `0x0002`, strict rejection of continuation bit `0x0001` and deprecated
+    Basic reserved/`cluster-id` bit `0x0004`, and all 13 active Basic properties `0x8000`..`0x0008`
+    plus legacy `0x0004` shortstr), bounded recursive `'F'`/`'A'` field-tables and field-arrays
+    following RabbitMQ 0-9-1 field-table errata (`'s'` signed i16 2 B, `'u'` unsigned u16 2 B,
+    `'x'` byte-array, `'U'` rejected as `-8`), atomic prefix rollback, single-entry non-smuggling
+    enforcement in `amqp-encode-table-kv` and fail-closed encoders. This is not a proof of broker
+    or session behavior.
+  - Reuse `amqp-meta-new` with `amqp-validate-into` for zero steady-state GC allocation at `-O1`
+    and `-O2`. Error codes: `-1` arguments/strict frame-max, `-2` span or size budget,
+    `-3` protocol header, `-4` framing/0xCE/channel-0/heartbeat, `-5` METHOD frame,
+    `-6` CONTENT HEADER, `-7` string/UTF-8, `-8` field-table/array, `-9` policy,
+    `-10` resource cap, `-11` dangling stream tail.
+  - The [mutation gate](../bench/verify/amqp_checked/test-amqp-mutants.aln) requires a runtime
+    test failure (full 61-marker veto screen across stdout/stderr), a direct Lean 4.36.0 `rc == 1`
+    kill in the pinned theorem, and a standalone axiom-allowlisted (`propext`, `Classical.choice`,
+    `Quot.sound`) `Not(theorem)` refutation for each of 83 production mutations spanning all 30/30
+    public companion theorems, plus 500,000 structured property cases and 10,000 random byte sweeps
+    in [fuzz-amqp.aln](../bench/verify/amqp_checked/fuzz-amqp.aln). Clean-room verification
+    methodology inspired by [Rattle](https://github.com/anthropics/rattle).
 - **Checked Apache Arrow IPC streams and files (checked codec 53):**
   - **Directory / Files:** [`bench/verify/arrow_ipc_checked/`](../bench/verify/arrow_ipc_checked/) (`ArrowIpcCheckedExtracted`, `ArrowIpcCheckedProof`)
   - **Files:** 2
@@ -4424,9 +4460,9 @@ the approved recovery process.
     `mul_div_go_spec` V-06 termination-measure non-negativity).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **456**
-  - **Public Theorems:** **17,392**
-  - **Total Theorems:** **24,764**
+  - **Files:** **458**
+  - **Public Theorems:** **17,433**
+  - **Total Theorems:** **24,806**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

@@ -1,0 +1,142 @@
+#!/usr/bin/env alien-run
+;;; Deterministic AMQP 0-9-1 structured property fuzzer (500K) and raw sweep (10K).
+(import amqp_checked :as a)
+
+;; Nonzero xorshift32 PRNG step for reproducible fuzz scenarios.
+(def- draw ((s i64)) -> i64
+  (let* ((x (fxxor s (fxand (fxshl s 13) 4294967295))) (y (fxxor x (fxshr x 17))))
+    (fxxor y (fxand (fxshl y 5) 4294967295))))
+
+;; Fill a byte vector with pseudo-random octets.
+(def- rand-bytes ((b !u8-vec) (n i64) (s i64)) -> !u8-vec
+  (if (<= n 0) b (rand-bytes (u8-vec-set b (- n 1) (fxshr s 24)) (- n 1) (draw s))))
+
+;; Fill a printable ASCII byte vector (A..Z) for valid strict shortstr fields.
+(def- ascii-bytes ((b !u8-vec) (n i64) (s i64)) -> !u8-vec
+  (if (<= n 0) b (ascii-bytes (u8-vec-set b (- n 1) (+ 65 (mod (fxshr s 24) 26))) (- n 1) (draw s))))
+
+;; Verify single-frame acceptance, exact metadata and one-byte truncation rejection.
+(def- accept-frame ((b &u8-vec) (f i64) (ft i64) (ch i64) (cls i64) (mid i64) (ent i64)) -> bool
+  (let* ((n (u8-vec-len b))
+         ((m !i64-vec) (a/amqp-validate-into b 0 n f 131072 n 1 8 (+ ent 1) 8 (a/amqp-meta-new))))
+    (and (>= n 8) (= (a/amqp-meta-rc m) 0) (= (i64-vec-ref m 1) 1) (= (i64-vec-ref m 2) n)
+         (= (i64-vec-ref m 3) ft) (= (i64-vec-ref m 4) ch) (= (i64-vec-ref m 5) cls)
+         (= (i64-vec-ref m 6) mid) (= (i64-vec-ref m 7) ent)
+         (= (a/amqp-validate b 0 n f 131072 n 1 8 (+ ent 1) 8) 0)
+         (< (a/amqp-validate b 0 (- n 1) f 131072 n 1 8 (+ ent 1) 8) 0))))
+
+;; Assert exact error code on a malformed buffer.
+(def- reject ((b &u8-vec) (f i64) (want i64)) -> bool
+  (= (a/amqp-validate b 0 (u8-vec-len b) f 4096 4096 4 4 8 4) want))
+
+;; Inject targeted faults into a valid Basic.Publish frame and check exact error codes.
+(def- corrupt-publish ((bucket i64) (x i64) (y i64) (ch i64) (ex &u8-vec) (rk &u8-vec)) -> bool
+  (let* (((b !u8-vec) (a/amqp-encode-basic-publish ch ex rk (= (fxand x 1) 1) (= (fxand x 2) 2)))
+         (n (u8-vec-len b)))
+    (case bucket
+      (16 (reject b (+ 16 (mod y 64)) -1))
+      (17 (= (a/amqp-validate b 0 n 2 4096 (- n 1) 1 4 8 4) -2))
+      (18 (reject (u8-vec-set b (- n 1) (mod x 206)) 2 -4))
+      (19 (reject (u8-vec-set b 0 (+ 9 (mod y 240))) 2 -4))
+      (20 (reject (u8-vec-set (u8-vec-set b 1 0) 2 0) 2 -5))
+      (21 (reject (u8-vec-set (u8-vec-set b 9 0) 10 99) 2 -5))
+      (22 (reject (u8-vec-set b 14 0) 2 -7))
+      (23 (reject (u8-vec-set b 14 (+ 128 (mod y 128))) 2 -7))
+      (else (= (a/amqp-validate b 0 n 2 4096 n 0 4 8 4) -10)))))
+
+;; Inject targeted faults into a valid Basic CONTENT HEADER with a headers field-table.
+(def- corrupt-header ((bucket i64) (x i64) (ch i64) (key &u8-vec)) -> bool
+  (let* (((tbl !u8-vec) (a/amqp-encode-table-kv key 116 (u8-vec-make 1 (fxand x 1))))
+         ((b !u8-vec) (a/amqp-encode-content-header ch 60 (mod x 1000000) 8192 tbl))
+         (n (u8-vec-len b)))
+    (case bucket
+      (25 (reject (u8-vec-set b 10 (+ 1 (mod x 255))) 2 -6))
+      (26 (reject (u8-vec-set b 11 (+ 16 (mod x 240))) 2 -6))
+      (27 (reject (u8-vec-set b 20 2) 2 -6))
+      (28 (reject (u8-vec-set b (- n 2) 2) 2 -8))
+      (else (= (a/amqp-validate b 0 n 2 4096 n 1 4 0 4) -10)))))
+
+;; Concatenate two byte vectors for multi-frame stream scenarios.
+(def- concat2 ((a &u8-vec) (b &u8-vec)) -> !u8-vec
+  (let* ((na (u8-vec-len a)) (nb (u8-vec-len b))
+         ((d !u8-vec) (u8-vec-make (+ na nb) 0)))
+    (concat-fill (concat-fill d 0 a na) na b nb)))
+
+;; Copy n bytes from src into d at offset p.
+(def- concat-fill ((d !u8-vec) (p i64) (src &u8-vec) (n i64)) -> !u8-vec
+  (if (<= n 0) d (let ((i (- n 1))) (concat-fill (u8-vec-set d (+ p i) (u8-vec-ref src i)) p src i))))
+
+;; Disjoint AMQP 0-9-1 structured scenarios (30 buckets).
+(def- scenario ((bucket i64) (x i64) (y i64) (z i64)) -> bool
+  (let* ((ch (+ 1 (mod z 65535)))
+         (kn (+ 1 (mod y 12)))
+         ((k1 !u8-vec) (ascii-bytes (u8-vec-make kn 65) kn (draw x)))
+         ((k2 !u8-vec) (ascii-bytes (u8-vec-make (+ 1 (mod x 10)) 66) (+ 1 (mod x 10)) (draw y)))
+         ((z0 !u8-vec) (u8-vec-make 0 0)))
+    (cond
+      ((= bucket 0) (= (a/amqp-validate (a/amqp-encode-protocol-header) 0 8 3 4096 8 0 0 0 1) 0))
+      ((= bucket 1) (let (((h !u8-vec) (u8-vec-set (a/amqp-encode-protocol-header) 4 (+ 1 (mod x 255)))))
+                      (reject h 3 -3)))
+      ((= bucket 2) (accept-frame (a/amqp-encode-heartbeat) 2 8 0 0 0 0))
+      ((= bucket 3) (reject (a/amqp-encode-heartbeat) 6 -9))
+      ((= bucket 4) (let* ((n (mod x 96)) ((pay !u8-vec) (rand-bytes (u8-vec-make n 0) n (draw z))))
+                      (accept-frame (a/amqp-encode-content-body ch pay) 2 3 ch 0 0 0)))
+      ((= bucket 5) (accept-frame (a/amqp-encode-method 0 10 51 z0) 2 1 0 10 51 0))
+      ((= bucket 6) (accept-frame (a/amqp-encode-method ch 20 41 z0) 2 1 ch 20 41 0))
+      ((= bucket 7) (accept-frame (a/amqp-encode-method ch 90 10 z0) 2 1 ch 90 10 0))
+      ((= bucket 8) (reject (a/amqp-encode-method ch 90 20 z0) 10 -9))
+      ((= bucket 9) (accept-frame (a/amqp-encode-basic-publish ch k1 k2 (= (fxand x 1) 1) (= (fxand y 1) 1)) 2 1 ch 60 40 0))
+      ((= bucket 10) (accept-frame (a/amqp-encode-basic-ack ch (mod (+ x (* y 65536)) 1000000000) (= (fxand z 1) 1)) 2 1 ch 60 80 0))
+      ((= bucket 11) (let (((tbl !u8-vec) (a/amqp-encode-table-kv k1 116 (u8-vec-make 1 (fxand x 1)))))
+                       (accept-frame (a/amqp-encode-content-header ch 60 (mod y 100000000) 8192 tbl) 2 2 ch 60 0 1)))
+      ((= bucket 12) (let (((ss !u8-vec) (a/amqp-encode-shortstr k1)))
+                       (accept-frame (a/amqp-encode-content-header ch 60 0 32768 ss) 2 2 ch 60 0 0)))
+      ((= bucket 13) (let* (((s !u8-vec) (a/amqp-encode-shortstr k1))
+                            ((l !u8-vec) (a/amqp-encode-longstr k2))
+                            ((t0 !u8-vec) (a/amqp-encode-table-kv k1 73 (rand-bytes (u8-vec-make 4 0) 4 (draw z))))
+                            ((smug !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 3 98) 0 1) 2 86)))
+                       (and (= (a/amqp-validate-shortstr s 0 (u8-vec-len s) t) (u8-vec-len s))
+                            (= (a/amqp-validate-longstr l 0 (u8-vec-len l)) (u8-vec-len l))
+                            (= (a/amqp-validate-field-table t0 0 (u8-vec-len t0) t 2 4) (u8-vec-len t0))
+                            (= (u8-vec-len (a/amqp-encode-table-kv k1 86 smug)) 0))))
+      ((= bucket 14) (let* (((st !u8-vec) (concat2 (a/amqp-encode-protocol-header)
+                                                   (concat2 (a/amqp-encode-basic-publish ch k1 k2 nil nil)
+                                                            (a/amqp-encode-heartbeat))))
+                            ((m !i64-vec) (a/amqp-validate-into st 0 (u8-vec-len st) 3 4096 4096 4 4 8 4 (a/amqp-meta-new))))
+                       (and (= (a/amqp-meta-rc m) 0) (= (i64-vec-ref m 1) 2) (= (i64-vec-ref m 2) (u8-vec-len st)))))
+      ((= bucket 15) (let* (((f1 !u8-vec) (a/amqp-encode-content-header ch 60 0 8192 (a/amqp-encode-table-kv k1 86 z0)))
+                            ((f2 !u8-vec) (u8-vec-set (a/amqp-encode-heartbeat) 7 0))
+                            ((st !u8-vec) (concat2 f1 f2))
+                            ((m !i64-vec) (a/amqp-validate-into st 0 (u8-vec-len st) 2 4096 4096 4 4 8 4 (a/amqp-meta-new))))
+                       (and (= (a/amqp-meta-rc m) -4) (= (i64-vec-ref m 1) 1)
+                            (= (i64-vec-ref m 2) (u8-vec-len f1)) (= (i64-vec-ref m 7) 1))))
+      ((< bucket 25) (corrupt-publish bucket x y ch k1 k2))
+      (t (corrupt-header bucket x ch k1)))))
+
+;; Run 500,000 structured property iterations tracking exact bucket bitmask.
+(def- properties ((left i64) (s i64) (mask i64)) -> i64
+  (if (= left 0) mask
+    (let* ((bucket (mod s 30)) (x (draw s)) (y (draw x)) (z (draw y)))
+      (if (scenario bucket x y z)
+        (properties (- left 1) (draw z) (fxor mask (fxshl 1 bucket)))
+        (error (cat "AMQP property violation: bucket=" (str bucket) " state=" (str s)))))))
+
+;; Arbitrary byte robustness sweep: random offsets, flags, budgets and tail canary.
+(def- raw ((left i64) (s i64)) -> bool
+  (if (= left 0) t
+    (let* ((x (draw s)) (y (draw x)) (z (draw y)) (n (mod x 257)) (p (mod y 5)) (end (+ p n))
+           (f (mod z 16)) (cap (mod s 9)) (mpw (+ 1 (mod y 4)))
+           ((b !u8-vec) (rand-bytes (u8-vec-make (+ end 1) 0) (+ end 1) (draw z)))
+           ((m !i64-vec) (a/amqp-validate-into b p end f 4096 n cap cap cap mpw (i64-vec-make 9 321)))
+           (rc (a/amqp-meta-rc m)) (used (i64-vec-ref m 2)))
+      (if (and (>= rc -11) (<= rc 0) (= rc (a/amqp-validate b p end f 4096 n cap cap cap mpw))
+               (>= used 0) (<= used n) (or (< rc 0) (and (= used n) (> n 0)))
+               (<= (i64-vec-ref m 1) cap) (<= (i64-vec-ref m 7) cap) (= (i64-vec-ref m 8) 321))
+        (raw (- left 1) (draw (fxxor z 1431655765)))
+        (error (cat "AMQP raw violation: state=" (str s)))))))
+
+;; Production fuzz gate: 500,000 structured + 10,000 raw, 30/30 buckets, 0 violations.
+(def xa-cli-main () -> i64 !io
+  (if (and (= (properties 500000 3141592653 0) 1073741823) (raw 10000 271828182))
+    (progn (print "[PASS] AMQP: 500000 property iterations, 30/30 buckets, 10000 raw sweeps, 0 violations") 0)
+    (progn (print-err "[FAIL] AMQP coverage or invariant") 1)))

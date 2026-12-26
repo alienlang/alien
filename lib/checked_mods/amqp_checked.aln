@@ -1,0 +1,547 @@
+;;; AMQP 0-9-1 binary wire protocol checked validator and canonical encoders.
+;;; Clean-room methodology inspired by https://github.com/anthropics/rattle.
+;;; No broker state, connection lifecycle, authentication or body decoding.
+;;; Method coverage: all 7 core AMQP 0-9-1 classes (10, 20, 40, 50, 60, 85, 90)
+;;; plus RabbitMQ 0-9-1 extensions: Connection.Blocked/Unblocked/Update-Secret/
+;;; Update-Secret-Ok (10.60/61/70/71) and Exchange.Bind/Bind-Ok/Unbind/Unbind-Ok
+;;; (40.30/31/40/41). CONTENT HEADER accepts Basic class 60 only; under
+;;; FLAG-STRICT packed bit-bytes reject spare high bits, continuation bit 0x0001
+;;; and deprecated Basic reserved/cluster-id bit 0x0004 are rejected, and bit
+;;; 0x0002 plus any non-zero continuation-word property bits are always rejected.
+;;; Field-table tags follow the RabbitMQ 0-9-1 errata: 's' (115) is signed i16
+;;; (2 B, not shortstr), 'u' (117) is unsigned u16 (2 B), 'x' (120) is byte-array
+;;; (u32be len + bytes), and 'U' (85) is rejected (-8).
+;;; All spans use exclusive ends. Count caps apply across the entire stream.
+;;; The reusable validator only mutates the first eight caller-owned slots:
+;;; [rc, frames, bytes, last type, last channel, last class, last method, entries].
+;;; On failure counters and last-frame fields describe the accepted prefix only.
+;;; -1 arguments, -2 span/size bound, -3 protocol header, -4 frame framing,
+;;; -5 METHOD frame, -6 CONTENT HEADER frame, -7 string/UTF-8,
+;;; -8 field-table/array, -9 policy, -10 resource cap, -11 dangling tail.
+(module amqp_checked
+  (export FLAG-EXPECT-HEADER FLAG-STRICT FLAG-FORBID-HEARTBEAT FLAG-FORBID-TX
+          amqp-meta-new amqp-meta-rc amqp-validate-protocol-header amqp-validate-shortstr
+          amqp-validate-longstr amqp-validate-field-table amqp-validate-into amqp-validate
+          amqp-encode-protocol-header amqp-encode-heartbeat amqp-encode-frame
+          amqp-encode-method amqp-encode-content-header amqp-encode-content-body
+          amqp-encode-shortstr amqp-encode-longstr amqp-encode-table-empty
+          amqp-encode-table-kv amqp-encode-basic-publish amqp-encode-basic-ack)
+
+  ;; Require the 8-byte AMQP 0-9-1 protocol header prefix at stream start.
+  (def FLAG-EXPECT-HEADER () -> i64 1)
+
+  ;; Enforce strict AMQP 0-9-1 rules: frame-max>=4096, channel!=0, UTF-8, ranges.
+  (def FLAG-STRICT () -> i64 2)
+
+  ;; Reject HEARTBEAT frames (type 8) as a policy violation.
+  (def FLAG-FORBID-HEARTBEAT () -> i64 4)
+
+  ;; Reject Tx class (class 90) METHOD frames as a policy violation.
+  (def FLAG-FORBID-TX () -> i64 8)
+
+  ;; Test whether any bit of mask is set in v.
+  (def- bit? ((v i64) (mask i64)) -> bool (not (= (fxand v mask) 0)))
+
+  ;; Total octet reader for extracted Lean soundness outside frame preconditions.
+  (def- oct ((b &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len b))) (u8-vec-ref b i) 0))
+
+  ;; Total metadata register reader; undersized buffers yield -1.
+  (def- slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounded metadata register update.
+  (def- store ((m !i64-vec) (i i64) (x i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i x) m))
+
+  ;; Total bounded output octet write without silent truncation.
+  (def- emit ((d !u8-vec) (i i64) (x i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len d)) (>= x 0) (<= x 255)) (u8-vec-set d i x) d))
+
+  ;; Allocate one reusable eight-slot metadata vector outside the hot loop.
+  (def amqp-meta-new () -> !i64-vec (i64-vec-make 8 0))
+
+  ;; An undersized metadata buffer can never report success.
+  (def amqp-meta-rc ((m &i64-vec)) -> i64
+    (if (< (i64-vec-len m) 8) -1 (slot m 0)))
+
+  ;; Slot 0 doubles as the next byte offset or negative error code.
+  (def- status ((m !i64-vec) (rc i64)) -> !i64-vec (store m 0 rc))
+
+  ;; Overwrite all eight metadata slots while preserving any caller tail slots.
+  (def- reset-meta ((m !i64-vec) (rc i64)) -> !i64-vec
+    (let* (((a !i64-vec) (store (store (status m rc) 1 0) 2 0))
+           ((b !i64-vec) (store (store (store a 3 0) 4 0) 5 0)))
+      (store (store b 6 0) 7 0)))
+
+  ;; Network-order unsigned 16-bit integer (0..65535).
+  (def- be16 ((b &u8-vec) (p i64)) -> i64 (+ (* 256 (oct b p)) (oct b (+ p 1))))
+
+  ;; Network-order unsigned 32-bit integer (0..4294967295), safe in 61-bit i64.
+  (def- be32 ((b &u8-vec) (p i64)) -> i64 (+ (* 65536 (be16 b p)) (be16 b (+ p 2))))
+
+  ;; Validate exact 8-byte AMQP 0-9-1 protocol header "AMQP\0\0\x09\x01".
+  (def amqp-validate-protocol-header ((b &u8-vec) (p i64) (end i64)) -> i64
+    (cond
+      ((or (< p 0) (> end (u8-vec-len b)) (< (- end p) 8)) -3)
+      ((and (= (be32 b p) 1095586128) (= (be32 b (+ p 4)) 2305)) (+ p 8))
+      (t -3)))
+
+  ;; UTF-8 continuation byte predicate (0x80..0xBF).
+  (def- tail? ((x i64)) -> bool (and (>= x 128) (<= x 191)))
+
+  ;; UTF-8 lead-pair width, excluding overlongs, surrogates and > U+10FFFF.
+  (def- pair-width ((x i64) (y i64)) -> i64
+    (cond ((or (< x 194) (> x 244) (not (tail? y))) -7) ((< x 224) 2)
+          ((or (and (= x 224) (< y 160)) (and (= x 237) (>= y 160))) -7) ((< x 240) 3)
+          ((or (and (= x 240) (< y 144)) (and (= x 244) (>= y 144))) -7) (t 4)))
+
+  ;; Check one UTF-8 scalar rejecting NUL (0x00) without reading past end.
+  (def- scalar-width ((b &u8-vec) (p i64) (end i64)) -> i64
+    (let ((x (oct b p)))
+      (cond ((= x 0) -7) ((< x 128) 1) ((>= (+ p 1) end) -7)
+            (t (let ((w (pair-width x (oct b (+ p 1)))))
+                 (if (or (< w 0) (> w (- end p))
+                         (and (>= w 3) (not (tail? (oct b (+ p 2)))))
+                         (and (= w 4) (not (tail? (oct b (+ p 3)))))) -7 w))))))
+
+  ;; Walk UTF-8 scalars in b[p,end), rejecting NUL and malformed sequences.
+  (def- utf8-end ((b &u8-vec) (p i64) (end i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((= p end) end) ((<= fuel 0) -7)
+          (t (let ((w (scalar-width b p end)))
+               (if (< w 0) -7 (utf8-end b (+ p w) end (- fuel 1)))))))
+
+  ;; Validate one shortstr (u8 len + bytes); strict checks UTF-8 and non-NUL.
+  (def- shortstr-end ((b &u8-vec) (p i64) (end i64) (strict bool)) -> i64
+    (cond ((< p 0) p) ((>= p end) -7)
+          (t (let* ((n (oct b p)) (start (+ p 1)))
+               (cond ((> n (- end start)) -7) ((not strict) (+ start n))
+                     (t (utf8-end b start (+ start n) n)))))))
+
+  ;; Public shortstr validator returning exclusive end offset or -7.
+  (def amqp-validate-shortstr ((b &u8-vec) (p i64) (end i64) (strict bool)) -> i64
+    (if (or (< p 0) (> end (u8-vec-len b)) (< end p)) -7 (shortstr-end b p end strict)))
+
+  ;; Validate one longstr (u32be len + opaque bytes) without i64 overflow.
+  (def- longstr-end ((b &u8-vec) (p i64) (end i64)) -> i64
+    (cond ((< p 0) p) ((< (- end p) 4) -7)
+          (t (let* ((n (be32 b p)) (start (+ p 4)))
+               (if (> n (- end start)) -7 (+ start n))))))
+
+  ;; Public longstr validator returning exclusive end offset or -7.
+  (def amqp-validate-longstr ((b &u8-vec) (p i64) (end i64)) -> i64
+    (if (or (< p 0) (> end (u8-vec-len b)) (< end p)) -7 (longstr-end b p end)))
+
+  ;; Fixed byte width for scalar AMQP 0-9-1 / RabbitMQ field value tags, or -8.
+  (def- fixed-tag-width ((tag i64)) -> i64
+    (cond ((= tag 86) 0) ((or (= tag 116) (= tag 98) (= tag 66)) 1)
+          ((or (= tag 115) (= tag 117)) 2) ((or (= tag 73) (= tag 105) (= tag 102)) 4)
+          ((= tag 68) 5) ((or (= tag 108) (= tag 76) (= tag 100) (= tag 84)) 8) (t -8)))
+
+  ;; Validate a scalar field value and return its exclusive end offset or -8.
+  (def- scalar-val-end ((b &u8-vec) (p i64) (stop i64) (tag i64) (strict bool)) -> i64
+    (let ((w (fixed-tag-width tag)))
+      (cond ((or (< w 0) (< (- stop p) w)) -8)
+            ((and (= tag 116) strict (> (oct b p) 1)) -8) (t (+ p w)))))
+
+  ;; Decode one table/array entry: >=0 next offset, -10..-1 error, <=-100 nested tag pos.
+  (def- entry-decode ((b &u8-vec) (p i64) (stop i64) (table? bool) (strict bool)
+                      (depth i64) (md i64)) -> i64
+    (if (or (< p 0) (> p stop)) -8
+      (let ((tp (if table? (shortstr-end b p stop strict) p)))
+        (cond ((< tp 0) tp) ((>= tp stop) -8)
+              (t (let ((tag (oct b tp)) (vp (+ tp 1)))
+                   (cond ((or (= tag 70) (= tag 65))
+                          (cond ((>= depth md) -10) ((< (- stop vp) 4) -8)
+                                (t (let* ((n (be32 b vp)) (ss (+ vp 4)))
+                                     (if (or (< n 0) (> n (- stop ss))) -8 (- -100 tp))))))
+                         ((or (= tag 83) (= tag 120))
+                          (let ((nx (longstr-end b vp stop))) (if (< nx 0) -8 nx)))
+                         (t (scalar-val-end b vp stop tag strict)))))))))
+
+  ;; Bounded recursive walker for both field-table ('F') and field-array ('A').
+  (def- container-loop ((b &u8-vec) (p i64) (stop i64) (table? bool) (strict bool)
+                        (depth i64) (md i64) (me i64) (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< (amqp-meta-rc m) 0) m) ((= p stop) (status m stop)) ((<= fuel 0) (status m -8))
+          ((>= (slot m 7) me) (status m -10))
+          (t (let* ((e (slot m 7)) ((m1 !i64-vec) (store m 7 (+ e 1)))
+                    (r (entry-decode b p stop table? strict depth md)))
+               (cond ((>= r 0) (container-loop b r stop table? strict depth md me m1 (- fuel 1)))
+                     ((> r -100) (status m1 r))
+                     (t (let* ((tp (- -100 r)) (ss (+ tp 5)) (se (+ ss (be32 b (+ tp 1)))))
+                          (container-loop b se stop table? strict depth md me
+                            (container-loop b ss se (= (oct b tp) 70) strict (+ depth 1) md me m1 (- fuel 1))
+                            (- fuel 1)))))))))
+
+  ;; Validate one length-prefixed field-table starting at p within b[p,end).
+  (def- table-into ((b &u8-vec) (p i64) (end i64) (strict bool) (md i64) (me i64) (m !i64-vec)) -> !i64-vec
+    (if (or (< p 0) (< (- end p) 4)) (status m -8)
+      (let* ((n (be32 b p)) (start (+ p 4)))
+        (if (or (< n 0) (> n (- end start))) (status m -8)
+          (container-loop b start (+ start n) t strict 0 md me (status m 0) n)))))
+
+  ;; Return exclusive end of one top-level field-table entry at p, or negative error.
+  (def- single-entry-end ((b &u8-vec) (p i64) (stop i64) (strict bool) (md i64)) -> i64
+    (let ((r (entry-decode b p stop t strict 0 md)))
+      (cond ((>= r 0) r)
+            ((<= r -100) (let ((tp (- -100 r))) (+ (+ tp 5) (be32 b (+ tp 1)))))
+            (t r))))
+
+  ;; Public field-table validator returning exclusive end offset or negative error.
+  (def amqp-validate-field-table ((b &u8-vec) (p i64) (end i64) (strict bool)
+                                  (max-depth i64) (max-entries i64)) -> i64
+    (if (or (< p 0) (> end (u8-vec-len b)) (< end p) (< max-depth 0) (< max-entries 0)) -1
+      (amqp-meta-rc (table-into b p end strict max-depth max-entries (amqp-meta-new)))))
+
+  ;; Advance past n fixed bytes in a METHOD frame, preserving earlier errors.
+  (def- skip-fixed ((p i64) (stop i64) (n i64)) -> i64
+    (cond ((< p 0) p) ((< (- stop p) n) -5) (t (+ p n))))
+
+  ;; Require exact cursor == stop, propagating negative error codes.
+  (def- exact-end ((p i64) (stop i64) (err i64)) -> i64
+    (cond ((< p 0) p) ((= p stop) 0) (t err)))
+
+  ;; Advance past one packed-bit octet, enforcing <= max-bits under FLAG-STRICT.
+  (def- skip-bits ((b &u8-vec) (p i64) (stop i64) (strict bool) (max-bits i64)) -> i64
+    (cond ((< p 0) p) ((>= p stop) -5)
+          ((and strict (> (oct b p) max-bits)) -5) (t (+ p 1))))
+
+  ;; Validate one trailing packed-bit octet consuming through stop.
+  (def- end-bits ((b &u8-vec) (p i64) (stop i64) (strict bool) (max-bits i64)) -> i64
+    (exact-end (skip-bits b p stop strict max-bits) stop -5))
+
+  ;; Validate a trailing field-table at p that must consume through stop.
+  (def- end-table ((b &u8-vec) (p i64) (stop i64) (strict bool) (md i64) (me i64) (m !i64-vec)) -> !i64-vec
+    (if (< p 0) (status m p)
+      (let* (((a !i64-vec) (table-into b p stop strict md me m)) (r (amqp-meta-rc a)))
+        (status a (exact-end r stop -5)))))
+
+  ;; Validate Connection (class 10) canonical and RabbitMQ extension method arguments.
+  (def- method-conn ((b &u8-vec) (p i64) (stop i64) (mid i64) (strict bool)
+                     (md i64) (me i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((= mid 10)
+       (if (< (- stop p) 2) (status m -5)
+         (let* (((a !i64-vec) (table-into b (+ p 2) stop strict md me m)) (q (amqp-meta-rc a)))
+           (status a (if (< q 0) q (exact-end (longstr-end b (longstr-end b q stop) stop) stop -5))))))
+      ((= mid 11)
+       (let* (((a !i64-vec) (table-into b p stop strict md me m)) (q (amqp-meta-rc a)))
+         (status a (if (< q 0) q
+                     (exact-end (shortstr-end b (longstr-end b (shortstr-end b q stop strict) stop) stop strict) stop -5)))))
+      ((or (= mid 20) (= mid 21)) (status m (exact-end (longstr-end b p stop) stop -5)))
+      ((or (= mid 30) (= mid 31)) (status m (if (= (- stop p) 8) 0 -5)))
+      ((= mid 40) (status m (end-bits b (shortstr-end b (shortstr-end b p stop strict) stop strict) stop strict 1)))
+      ((or (= mid 41) (= mid 60)) (status m (exact-end (shortstr-end b p stop strict) stop -5)))
+      ((= mid 50)
+       (let ((q (shortstr-end b (skip-fixed p stop 2) stop strict)))
+         (status m (cond ((< q 0) q) ((= (- stop q) 4) 0) (t -5)))))
+      ((= mid 70) (status m (exact-end (shortstr-end b (longstr-end b p stop) stop strict) stop -5)))
+      ((or (= mid 51) (= mid 61) (= mid 71)) (status m (if (= p stop) 0 -5)))
+      (t (status m -5))))
+
+  ;; Validate Channel (20), Exchange (40, incl. Bind/Unbind), Confirm (85) and Tx (90) methods.
+  (def- method-ctl ((b &u8-vec) (p i64) (stop i64) (cls i64) (mid i64) (strict bool)
+                    (md i64) (me i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((= cls 20)
+       (cond
+         ((= mid 10) (status m (exact-end (shortstr-end b p stop strict) stop -5)))
+         ((= mid 11) (status m (exact-end (longstr-end b p stop) stop -5)))
+         ((or (= mid 20) (= mid 21)) (status m (end-bits b p stop strict 1)))
+         ((= mid 40)
+          (let ((q (shortstr-end b (skip-fixed p stop 2) stop strict)))
+            (status m (cond ((< q 0) q) ((= (- stop q) 4) 0) (t -5)))))
+         ((= mid 41) (status m (if (= p stop) 0 -5)))
+         (t (status m -5))))
+      ((= cls 40)
+       (cond ((= mid 10)
+              (end-table b (skip-bits b (shortstr-end b (shortstr-end b (skip-fixed p stop 2) stop strict) stop strict) stop strict 31)
+                         stop strict md me m))
+             ((or (= mid 30) (= mid 40))
+              (let ((q1 (shortstr-end b (shortstr-end b (shortstr-end b (skip-fixed p stop 2) stop strict) stop strict) stop strict)))
+                (end-table b (skip-bits b q1 stop strict 1) stop strict md me m)))
+             ((or (= mid 11) (= mid 21) (= mid 31) (= mid 41)) (status m (if (= p stop) 0 -5)))
+             ((= mid 20) (status m (end-bits b (shortstr-end b (skip-fixed p stop 2) stop strict) stop strict 3)))
+             (t (status m -5))))
+      ((= cls 85)
+       (cond ((= mid 10) (status m (end-bits b p stop strict 1)))
+             ((= mid 11) (status m (if (= p stop) 0 -5))) (t (status m -5))))
+      (t (status m (if (and (= p stop)
+                            (or (= mid 10) (= mid 11) (= mid 20) (= mid 21) (= mid 30) (= mid 31))) 0 -5)))))
+
+  ;; Validate Queue (class 50) canonical method arguments.
+  (def- method-queue ((b &u8-vec) (p i64) (stop i64) (mid i64) (strict bool)
+                      (md i64) (me i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((= mid 10) (end-table b (skip-bits b (shortstr-end b (skip-fixed p stop 2) stop strict) stop strict 31) stop strict md me m))
+      ((= mid 11)
+       (let ((q (shortstr-end b p stop strict)))
+         (status m (cond ((< q 0) q) ((= (- stop q) 8) 0) (t -5)))))
+      ((or (= mid 20) (= mid 50))
+       (let ((q1 (shortstr-end b (shortstr-end b (shortstr-end b (skip-fixed p stop 2) stop strict) stop strict) stop strict)))
+         (end-table b (if (= mid 20) (skip-bits b q1 stop strict 1) q1) stop strict md me m)))
+      ((or (= mid 21) (= mid 51)) (status m (if (= p stop) 0 -5)))
+      ((or (= mid 30) (= mid 40))
+       (status m (end-bits b (shortstr-end b (skip-fixed p stop 2) stop strict) stop strict (if (= mid 30) 1 7))))
+      ((or (= mid 31) (= mid 41)) (status m (if (= (- stop p) 4) 0 -5)))
+      (t (status m -5))))
+
+  ;; Validate Basic (class 60) canonical method arguments.
+  (def- method-basic ((b &u8-vec) (p i64) (stop i64) (mid i64) (strict bool)
+                      (md i64) (me i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((= mid 10) (status m (end-bits b (skip-fixed p stop 6) stop strict 1)))
+      ((or (= mid 11) (= mid 111)) (status m (if (= p stop) 0 -5)))
+      ((= mid 20) (end-table b (skip-bits b (shortstr-end b (shortstr-end b (skip-fixed p stop 2) stop strict) stop strict) stop strict 15)
+                             stop strict md me m))
+      ((or (= mid 21) (= mid 31) (= mid 72)) (status m (exact-end (shortstr-end b p stop strict) stop -5)))
+      ((= mid 30) (status m (end-bits b (shortstr-end b p stop strict) stop strict 1)))
+      ((= mid 40) (status m (end-bits b (shortstr-end b (shortstr-end b (skip-fixed p stop 2) stop strict) stop strict) stop strict 3)))
+      ((= mid 50) (status m (exact-end (shortstr-end b (shortstr-end b (shortstr-end b (skip-fixed p stop 2) stop strict) stop strict) stop strict) stop -5)))
+      ((= mid 60)
+       (status m (exact-end (shortstr-end b (shortstr-end b (skip-bits b (skip-fixed (shortstr-end b p stop strict) stop 8) stop strict 1) stop strict) stop strict) stop -5)))
+      ((= mid 70) (status m (end-bits b (shortstr-end b (skip-fixed p stop 2) stop strict) stop strict 1)))
+      ((= mid 71)
+       (let ((q (shortstr-end b (shortstr-end b (skip-bits b (skip-fixed p stop 8) stop strict 1) stop strict) stop strict)))
+         (status m (cond ((< q 0) q) ((= (- stop q) 4) 0) (t -5)))))
+      ((or (= mid 80) (= mid 90) (= mid 120))
+       (status m (end-bits b (skip-fixed p stop 8) stop strict (if (= mid 120) 3 1))))
+      ((or (= mid 100) (= mid 110)) (status m (end-bits b p stop strict 1)))
+      (t (status m -5))))
+
+  ;; Check METHOD class, channel-0 invariant, policy and canonical argument layout.
+  (def- method-frame ((b &u8-vec) (s i64) (stop i64) (ch i64) (f i64)
+                      (md i64) (me i64) (m !i64-vec)) -> !i64-vec
+    (if (< (- stop s) 4) (status m -5)
+      (let ((cls (be16 b s)) (mid (be16 b (+ s 2))) (strict (bit? f (FLAG-STRICT))) (p (+ s 4)))
+        (cond ((and (= cls 10) (not (= ch 0))) (status m -5))
+              ((and (not (= cls 10)) strict (= ch 0)) (status m -5))
+              ((and (= cls 90) (bit? f (FLAG-FORBID-TX))) (status m -9))
+              ((= cls 10) (method-conn b p stop mid strict md me m))
+              ((or (= cls 20) (= cls 40) (= cls 85) (= cls 90)) (method-ctl b p stop cls mid strict md me m))
+              ((= cls 50) (method-queue b p stop mid strict md me m))
+              ((= cls 60) (method-basic b p stop mid strict md me m))
+              (t (status m -5))))))
+
+  ;; Walk property-flags u16be continuation chain bounded by max-prop-words; reject extension bits.
+  (def- prop-words ((b &u8-vec) (p i64) (stop i64) (rem i64) (cont? bool)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (if (< (- stop p) 2) -6
+      (let ((w (be16 b p)))
+        (cond ((and cont? (not (= w 0)) (not (= w 1))) -6)
+              ((not (bit? w 1)) (+ p 2))
+              ((< (- stop (+ p 2)) 2) -6)
+              ((<= rem 1) -10)
+              (t (prop-words b (+ p 2) stop (- rem 1) t))))))
+
+  ;; Validate Basic content header property fields in MSB-first bit order.
+  (def- basic-props ((b &u8-vec) (p i64) (stop i64) (pf i64) (strict bool)
+                     (md i64) (me i64) (mask i64) (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< mask 4) (status m (if (= p stop) 0 -6))) ((<= fuel 0) (status m -6))
+          ((not (bit? pf mask)) (basic-props b p stop pf strict md me (fxshr mask 1) m (- fuel 1)))
+          ((= mask 8192)
+           (let* (((a !i64-vec) (table-into b p stop strict md me m)) (q (amqp-meta-rc a)))
+             (if (< q 0) a (basic-props b q stop pf strict md me (fxshr mask 1) a (- fuel 1)))))
+          ((= mask 4096)
+           (if (or (>= p stop) (and strict (or (< (oct b p) 1) (> (oct b p) 2)))) (status m -6)
+             (basic-props b (+ p 1) stop pf strict md me (fxshr mask 1) m (- fuel 1))))
+          ((= mask 2048)
+           (if (or (>= p stop) (and strict (> (oct b p) 9))) (status m -6)
+             (basic-props b (+ p 1) stop pf strict md me (fxshr mask 1) m (- fuel 1))))
+          ((= mask 64)
+           (if (< (- stop p) 8) (status m -6)
+             (basic-props b (+ p 8) stop pf strict md me (fxshr mask 1) m (- fuel 1))))
+          (t (let ((q (shortstr-end b p stop strict)))
+               (if (< q 0) (status m q) (basic-props b q stop pf strict md me (fxshr mask 1) m (- fuel 1)))))))
+
+  ;; Validate CONTENT HEADER: Basic class==60, weight==0, safe body_size<2^60, flags and properties.
+  (def- header-frame ((b &u8-vec) (s i64) (stop i64) (f i64) (md i64) (me i64)
+                      (mpw i64) (m !i64-vec)) -> !i64-vec
+    (cond ((< mpw 1) (status m -1)) ((< (- stop s) 14) (status m -6))
+          (t (let ((cls (be16 b s)) (wt (be16 b (+ s 2))) (bhi (be32 b (+ s 4)))
+                   (pf (be16 b (+ s 12))) (strict (bit? f (FLAG-STRICT))))
+               (if (or (not (= cls 60)) (not (= wt 0)) (>= bhi 268435456)) (status m -6)
+                 (let ((bp (prop-words b (+ s 12) stop mpw nil)))
+                   (cond ((< bp 0) (status m bp))
+                         ((or (bit? pf 2) (and strict (bit? pf 5))) (status m -6))
+                         (t (basic-props b bp stop pf strict md me 32768 m 14)))))))))
+
+  ;; Check AMQP 0-9-1 frame type, channel-0/heartbeat rules and policy before body.
+  (def- frame-check ((ftype i64) (ch i64) (sz i64) (f i64)) -> i64
+    (cond ((= ftype 1) 0) ((or (= ftype 2) (= ftype 3)) (if (= ch 0) -4 0))
+          ((= ftype 8) (cond ((or (not (= ch 0)) (not (= sz 0))) -4)
+                             ((bit? f (FLAG-FORBID-HEARTBEAT)) -9) (t 0)))
+          (t -4)))
+
+  ;; Validate one frame body and atomically roll back entries on any failure.
+  (def- step-frame ((b &u8-vec) (start i64) (p i64) (end i64) (f i64) (mfs i64)
+                    (md i64) (me i64) (mpw i64) (m !i64-vec)) -> !i64-vec
+    (let* ((ftype (oct b p)) (ch (be16 b (+ p 1))) (sz (be32 b (+ p 3)))
+           (s (+ p 7)) (stop (+ s sz)) (next (+ stop 1)))
+      (cond ((or (> sz (- mfs 8)) (> sz (- (- end p) 8))) (status m -2))
+            ((not (= (oct b stop) 206)) (status m -4))
+            (t (let ((frc (frame-check ftype ch sz f)))
+                 (if (< frc 0) (status m frc)
+                   (let* ((e0 (slot m 7))
+                          ((a !i64-vec)
+                           (cond ((= ftype 1) (method-frame b s stop ch f md me m))
+                                 ((= ftype 2) (header-frame b s stop f md me mpw m))
+                                 (t (status m 0))))
+                          (rc (amqp-meta-rc a)))
+                     (if (< rc 0) (store a 7 e0)
+                       (let* ((cls (if (or (= ftype 1) (= ftype 2)) (be16 b s) 0))
+                              (mid (if (= ftype 1) (be16 b (+ s 2)) 0))
+                              (k (slot a 1))
+                              ((c !i64-vec) (store (store a 1 (+ k 1)) 2 (- next start)))
+                              ((d !i64-vec) (store (store c 3 ftype) 4 ch)))
+                         (status (store (store d 5 cls) 6 mid) next))))))))))
+
+  ;; Walk zero or more frames; every accepted frame advances by at least 8 bytes.
+  (def- stream ((b &u8-vec) (start i64) (p i64) (end i64) (f i64) (mfs i64)
+                (max-frames i64) (md i64) (me i64) (mpw i64) (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((= p end) (status m 0)) ((>= (slot m 1) max-frames) (status m -10))
+          ((<= fuel 0) (status m -11)) ((< (- end p) 8) (status m (if (= p start) -2 -11)))
+          (t (let* (((a !i64-vec) (step-frame b start p end f mfs md me mpw m)) (q (amqp-meta-rc a)))
+               (if (< q 0) a (stream b start q end f mfs max-frames md me mpw a (- fuel 1)))))))
+
+  ;; Reject invalid ranges, caps, strict frame-max<4096 and reserved flags upfront.
+  (def- preflight ((size i64) (p i64) (end i64) (f i64) (mfs i64) (mbytes i64)
+                   (mframes i64) (md i64) (me i64) (mpw i64)) -> i64
+    (cond ((or (< p 0) (< end p) (< f 0) (> f 15) (< mfs 8)
+               (and (bit? f (FLAG-STRICT)) (< mfs 4096))
+               (< mbytes 0) (< mframes 0) (< md 0) (< me 0) (< mpw 1)) -1)
+          ((or (> end size) (= p end) (> (- end p) mbytes)) -2)
+          ((and (not (bit? f (FLAG-EXPECT-HEADER))) (= mframes 0)) -10) (t 0)))
+
+  ;; Reusable, zero-allocation validator for b[p,end) into caller metadata vector m.
+  (def amqp-validate-into ((b &u8-vec) (p i64) (end i64) (flags i64) (max-frame i64)
+                           (max-bytes i64) (max-frames i64) (max-depth i64)
+                           (max-entries i64) (max-prop-words i64) (m !i64-vec)) -> !i64-vec
+    (if (< (i64-vec-len m) 8) (if (> (i64-vec-len m) 0) (status m -1) m)
+      (let* ((rc (preflight (u8-vec-len b) p end flags max-frame max-bytes max-frames max-depth max-entries max-prop-words))
+             (expect-hdr (bit? flags (FLAG-EXPECT-HEADER)))
+             (hp (if (and (>= rc 0) expect-hdr) (amqp-validate-protocol-header b p end) p))
+             ((a !i64-vec) (reset-meta m rc)))
+        (cond ((< rc 0) a) ((< end p) a)
+              ((not expect-hdr)
+               (stream b p p end flags max-frame max-frames max-depth max-entries max-prop-words a (- end p)))
+              ((< hp 0) (status a -3)) ((< end hp) (status a -3))
+              (t (stream b p hp end flags max-frame max-frames max-depth max-entries max-prop-words
+                         (store a 2 8) (- end hp)))))))
+
+  ;; Convenience wrapper returning only the exact status code.
+  (def amqp-validate ((b &u8-vec) (p i64) (end i64) (flags i64) (max-frame i64)
+                      (max-bytes i64) (max-frames i64) (max-depth i64)
+                      (max-entries i64) (max-prop-words i64)) -> i64
+    (amqp-meta-rc
+      (amqp-validate-into b p end flags max-frame max-bytes max-frames max-depth max-entries max-prop-words (amqp-meta-new))))
+
+  ;; Write one network-order unsigned 16-bit integer.
+  (def- put16 ((d !u8-vec) (p i64) (x i64)) -> !u8-vec
+    (emit (emit d p (fxand (fxshr x 8) 255)) (+ p 1) (fxand x 255)))
+
+  ;; Write one network-order unsigned 32-bit integer.
+  (def- put32 ((d !u8-vec) (p i64) (x i64)) -> !u8-vec
+    (put16 (put16 d p (fxand (fxshr x 16) 65535)) (+ p 2) (fxand x 65535)))
+
+  ;; Write one non-negative 60-bit integer as network-order u64be.
+  (def- put64 ((d !u8-vec) (p i64) (x i64)) -> !u8-vec
+    (put32 (put32 d p (fxshr x 32)) (+ p 4) (fxand x 4294967295)))
+
+  ;; Reverse-indexed bounded copy from source vector b into d at offset p.
+  (def- copy-loop ((d !u8-vec) (p i64) (b &u8-vec) (n i64)) -> !u8-vec
+    (requires (>= n 0)) (decreases n)
+    (if (<= n 0) d (let ((i (- n 1))) (copy-loop (emit d (+ p i) (oct b i)) p b i))))
+
+  ;; Copy all bytes of b into d at offset p.
+  (def- copy ((d !u8-vec) (p i64) (b &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len b))) (if (<= n 0) d (copy-loop d p b n))))
+
+  ;; Fail-closed single-frame encoder check under strict AMQP 0-9-1 semantics.
+  (def- checked-frame ((d !u8-vec)) -> !u8-vec
+    (if (= (amqp-validate d 0 (u8-vec-len d) 2 268435456 268435456 1 64 65535 16) 0) d (u8-vec-make 0 0)))
+
+  ;; Encode the canonical 8-byte AMQP 0-9-1 protocol header "AMQP\0\0\x09\x01".
+  (def amqp-encode-protocol-header () -> !u8-vec
+    (put32 (put32 (u8-vec-make 8 0) 0 1095586128) 4 2305))
+
+  ;; Encode the canonical 8-byte AMQP 0-9-1 HEARTBEAT frame.
+  (def amqp-encode-heartbeat () -> !u8-vec
+    (emit (emit (u8-vec-make 8 0) 0 8) 7 206))
+
+  ;; Encode a single AMQP 0-9-1 binary frame, failing closed on invalid inputs.
+  (def amqp-encode-frame ((ftype i64) (ch i64) (payload &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len payload)))
+      (if (or (< ftype 1) (> ftype 8) (< ch 0) (> ch 65535) (< n 0) (> n 268435448)) (u8-vec-make 0 0)
+        (let* (((a !u8-vec) (put32 (put16 (emit (u8-vec-make (+ n 8) 0) 0 ftype) 1 ch) 3 n))
+               ((b !u8-vec) (emit (copy a 7 payload) (+ n 7) 206)))
+          (checked-frame b)))))
+
+  ;; Encode a single METHOD frame (type 1), failing closed on invalid arguments.
+  (def amqp-encode-method ((ch i64) (class-id i64) (method-id i64) (args &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len args)))
+      (if (or (< ch 0) (> ch 65535) (< class-id 0) (> class-id 65535)
+              (< method-id 0) (> method-id 65535) (< n 0) (> n 268435444)) (u8-vec-make 0 0)
+        (let* (((a !u8-vec) (put32 (put16 (emit (u8-vec-make (+ n 12) 0) 0 1) 1 ch) 3 (+ n 4)))
+               ((b !u8-vec) (put16 (put16 a 7 class-id) 9 method-id)))
+          (checked-frame (emit (copy b 11 args) (+ n 11) 206))))))
+
+  ;; Encode a single Basic CONTENT HEADER frame (type 2, class 60, weight 0), failing closed.
+  (def amqp-encode-content-header ((ch i64) (class-id i64) (body-size i64)
+                                   (pflags i64) (props &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len props)))
+      (if (or (< ch 1) (> ch 65535) (not (= class-id 60)) (< body-size 0)
+              (< pflags 0) (> pflags 65535) (< n 0) (> n 268435434)) (u8-vec-make 0 0)
+        (let* (((a !u8-vec) (put32 (put16 (emit (u8-vec-make (+ n 22) 0) 0 2) 1 ch) 3 (+ n 14)))
+               ((b !u8-vec) (put16 (put64 (put16 a 7 class-id) 11 body-size) 19 pflags)))
+          (checked-frame (emit (copy b 21 props) (+ n 21) 206))))))
+
+  ;; Encode a single CONTENT BODY frame (type 3), failing closed on channel 0.
+  (def amqp-encode-content-body ((ch i64) (body &u8-vec)) -> !u8-vec
+    (if (or (< ch 1) (> ch 65535)) (u8-vec-make 0 0) (amqp-encode-frame 3 ch body)))
+
+  ;; Encode one strict UTF-8 non-NUL shortstr, returning empty vector on error.
+  (def amqp-encode-shortstr ((s &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len s)))
+      (if (or (< n 0) (> n 255)) (u8-vec-make 0 0)
+        (let (((d !u8-vec) (copy (emit (u8-vec-make (+ n 1) 0) 0 n) 1 s)))
+          (if (= (amqp-validate-shortstr d 0 (+ n 1) t) (+ n 1)) d (u8-vec-make 0 0))))))
+
+  ;; Encode one length-prefixed longstr, returning empty vector on overflow.
+  (def amqp-encode-longstr ((s &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len s)))
+      (if (or (< n 0) (> n 268435444)) (u8-vec-make 0 0)
+        (copy (put32 (u8-vec-make (+ n 4) 0) 0 n) 4 s))))
+
+  ;; Encode an empty AMQP field-table (4 zero bytes).
+  (def amqp-encode-table-empty () -> !u8-vec (u8-vec-make 4 0))
+
+  ;; Encode a single-entry field-table, rejecting multi-entry smuggling, bad keys, tags or values.
+  (def amqp-encode-table-kv ((key &u8-vec) (tag i64) (raw-val &u8-vec)) -> !u8-vec
+    (let ((kn (u8-vec-len key)) (vn (u8-vec-len raw-val)))
+      (if (or (< kn 0) (> kn 255) (< tag 0) (> tag 255) (< vn 0) (> vn 268435180)) (u8-vec-make 0 0)
+        (let* ((tlen (+ (+ kn vn) 2)) (total (+ tlen 4))
+               ((a !u8-vec) (copy (emit (put32 (u8-vec-make total 0) 0 tlen) 4 kn) 5 key))
+               ((d !u8-vec) (copy (emit a (+ kn 5) tag) (+ kn 6) raw-val)))
+          (if (and (= (single-entry-end d 4 total t 64) total)
+                   (= (amqp-validate-field-table d 0 total t 64 65535) total))
+            d (u8-vec-make 0 0))))))
+
+  ;; Encode a canonical Basic.Publish METHOD frame (class 60, method 40).
+  (def amqp-encode-basic-publish ((ch i64) (exchange &u8-vec) (routing-key &u8-vec)
+                                  (mandatory bool) (immediate bool)) -> !u8-vec
+    (let ((en (u8-vec-len exchange)) (rn (u8-vec-len routing-key)))
+      (if (or (< ch 1) (> ch 65535) (< en 0) (> en 255) (< rn 0) (> rn 255)) (u8-vec-make 0 0)
+        (let* ((alen (+ (+ en rn) 5)) (bits (+ (if mandatory 1 0) (if immediate 2 0)))
+               ((a !u8-vec) (copy (emit (u8-vec-make alen 0) 2 en) 3 exchange))
+               ((b !u8-vec) (emit (copy (emit a (+ en 3) rn) (+ en 4) routing-key) (- alen 1) bits)))
+          (amqp-encode-method ch 60 40 b)))))
+
+  ;; Encode a canonical Basic.Ack METHOD frame (class 60, method 80).
+  (def amqp-encode-basic-ack ((ch i64) (delivery-tag i64) (multiple bool)) -> !u8-vec
+    (if (or (< ch 1) (> ch 65535) (< delivery-tag 0)) (u8-vec-make 0 0)
+      (amqp-encode-method ch 60 80 (emit (put64 (u8-vec-make 9 0) 0 delivery-tag) 8 (if multiple 1 0))))))
