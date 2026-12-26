@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed AArch64 GC-safety Rule P1 violation in `rt_b_equal` (`src/air/rt/xa_air_rt_core.aln`): replaced the
+  AArch64 `(tailcall "rt_w1x_eq_bytes_avx_val" (i64->ptr (+ wa 14)) (i64->ptr (+ wb 14)) la)` call (which passed
+  live interior `ptr` values to a cross-group callee during standalone core-module AIR verification) with
+  `(tailcall "rt_w1d_eq_bytes_val" (+ wa 14) la (+ wb 14) la)` (preserving the AArch64 NEON 32B/128B fast paths
+  while passing `i64` offsets); `./build/alien-compiler-selftest --call xa-air-rt-selftest` now passes (206 core routines).
 - Optimized AArch64 P3 post-RA scheduling, spill/reload pairing, and C-ABI thunk lowering across `src/be/a64/`
   (`xa_be_a64_p3.aln`, `xa_be_a64_abi.aln`): added fail-closed `x29` escape-guarded private-frame pairing,
   opposite-bank `ldp`/`v-dup-gpr` hazard checks, `-O0`/`-Os` scheduling isolation, and compact ABI register moves;

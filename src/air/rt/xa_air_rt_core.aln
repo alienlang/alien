@@ -987,7 +987,7 @@
   $x14(!=($x6(+ wa k)14)($x6(+ wb k)14))(nil))($x23 k 8))(ret(if(==($x6(+ wa lim)14)($x6(+ wb lim)14))(true)(
   nil)))))(aarch64($x14(u<= la 32)(if(==(or(or(xor($x6 wa 14)($x6 wb 14))(xor($x6 wa 22)($x6 wb 22)))(or(xor(
   $x6(+ wa la)-2)($x6(+ wb la)-2))(xor($x6(+ wa la)6)($x6(+ wb la)6))))0)(true)(nil)))(tailcall
-  \"rt_w1x_eq_bytes_avx_val\"(i64->ptr(+ wa 14))(i64->ptr(+ wb 14))la))(portable($x14(u<= la 32)(if(and(==(
+  \"rt_w1d_eq_bytes_val\"(+ wa 14)la(+ wb 14)la))(portable($x14(u<= la 32)(if(and(==(
   $x6 wa 14)($x6 wb 14))(==($x6 wa 22)($x6 wb 22))(==($x6(+ wa la)-2)($x6(+ wb la)-2))(==($x6(+ wa la)6)($x6(
   + wb la)6)))(true)(nil)))($x9(k 0 lim(- la 8))(while(u< k lim)($x14(!=($x6(+ wa k)14)($x6(+ wb k)14))(nil))
   ($x23 k 8))(ret(if(==($x6(+ wa lim)14)($x6(+ wb lim)14))(true)(nil))))))))(if(and(== ta 5)(!=(tc-load sandbox)2))(let((sub i64(
