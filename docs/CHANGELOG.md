@@ -102,6 +102,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `Float64Array` rival kernels, warmup, arm order and timing loop, tested by
   [`tests/game/bench_w4_test.aln`](../tests/game/bench_w4_test.aln) under `make test-game`. The AlienGames benchmarks now
   give every child an absolute `TMPDIR`, so `run_all_benchmarks.aln` also works with a relative one.
+- The Win64 leaf unwind gate's `plan`, `check`, `receipt` and `mutate` commands are now pure Alien
+  (`bench/leaf_cabi/win64_unwind_live.aln`), and Python remains only for the live Windows `run` worker. The commands
+  keep the original command lines, outputs, exit codes and in-place output writes for those subcommands. Malformed
+  specs and results get a clean error, including some that the Python accepted, such as numbers that aren't integers
+  in a list of addresses, `NaN` and duplicate keys. Some malformed COFF that the Python never checked is now rejected,
+  an output file that the kernel refuses to write is an error, and `--help` exits 0. `plan` looks for objdump in the
+  caller's `PATH` with `execvp`, which gives up at some errors where Python went on. `check` keeps the original's
+  limit too: it tests that a result is consistent with the plan, not that it came from a real Windows run, so a
+  receipt is only as trustworthy as whoever ran `run`.
 
 - AlienOS retired four assembly files. The embedded audit's result record is now Typed Alien-S static data
   (`examples/alien_os/embedded/freestanding/result.als`), checked by strict MIR and object verification on x86-64 and

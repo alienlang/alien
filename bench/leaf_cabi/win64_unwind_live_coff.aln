@@ -1,0 +1,420 @@
+;;; bench/leaf_cabi/win64_unwind_live_coff.aln -- AMD64 COFF, `.alienlf` and UNWIND_INFO reader and mutator
+;;; for win64_unwind_live.aln. Pure: builds with --caps none --strict-types.
+;;; The tables it walks must lie inside the object and hold whole records, so a damaged object gives an Err
+;;; instead of a crash or a wrong plan.
+
+(module win64_unwind_live_coff
+  (import result :as res)
+  (export
+    LeafRec make-leafrec leafrec-name leafrec-tier leafrec-c-off leafrec-c-len
+    leafrec-fast-off leafrec-fast-len leafrec-slow-off leafrec-slow-len
+    utf8-seq-len valid-utf8-p
+    parse-alienlf leaf-records mutate-coff)
+
+  (struct CoffSec (name str) (vsize i64) (rawsz i64) (rawptr i64) (relptr i64) (nrel i64) (ch i64))
+  (struct CoffInfo (secs (list CoffSec)) (symptr i64) (nsym i64))
+  (struct LeafRec (name str) (tier i64) (c-off i64) (c-len i64)
+                  (fast-off i64) (fast-len i64) (slow-off i64) (slow-len i64))
+  (struct PdataHit (off i64) (end i64) (unw i64))
+
+  ;; ---- UTF-8 and little-endian helpers ----
+
+  (def- utf8-cont-p ((b i64)) -> bool
+    (fx= (fxand b 192) 128))
+
+  ;; Length of the well-formed UTF-8 sequence (RFC 3629) at i, or 0.
+  (def utf8-seq-len ((s str) (i i64) (n i64)) -> i64
+    (let ((b0 (byte s i)))
+      (cond
+        ((fx< b0 128) 1)
+        ((or (fx< b0 194) (fx> b0 244)) 0)
+        ((fx< b0 224)
+         (if (and (fx< (fx+ i 1) n) (utf8-cont-p (byte s (fx+ i 1)))) 2 0))
+        ((fx< b0 240)
+         (if (fx< (fx+ i 2) n)
+           (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+             (if (and (fx>= b1 (if (fx= b0 224) 160 128))
+                      (fx<= b1 (if (fx= b0 237) 159 191))
+                      (utf8-cont-p b2))
+               3
+               0))
+           0))
+        (t
+         (if (fx< (fx+ i 3) n)
+           (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+             (if (and (fx>= b1 (if (fx= b0 240) 144 128))
+                      (fx<= b1 (if (fx= b0 244) 143 191))
+                      (utf8-cont-p b2)
+                      (utf8-cont-p b3))
+               4
+               0))
+           0)))))
+
+  (def- valid-utf8-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((k (utf8-seq-len s i n)))
+        (and (fx> k 0) (valid-utf8-loop s (fx+ i k) n)))))
+
+  (def valid-utf8-p ((s str)) -> bool
+    (valid-utf8-loop s 0 (len s)))
+
+  (def- u16-le ((b str) (off i64)) -> i64
+    (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+  (def- u32-le ((b str) (off i64)) -> i64
+    (fxor (byte b off)
+          (fxor (fxshl (byte b (fx+ off 1)) 8)
+                (fxor (fxshl (byte b (fx+ off 2)) 16)
+                      (fxshl (byte b (fx+ off 3)) 24)))))
+
+  (def- pack-u16-le ((v i64)) -> str
+    (let* (((s0 !strbuf) (strbuf-new 2))
+           ((s1 !strbuf) (strbuf-push-byte! s0 (fxand v 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255))))
+      (strbuf-to-str s2)))
+
+  (def- pack-u32-le ((v i64)) -> str
+    (let* (((s0 !strbuf) (strbuf-new 4))
+           ((s1 !strbuf) (strbuf-push-byte! s0 (fxand v 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+      (strbuf-to-str s4)))
+
+  (def- rstrip-nul-end ((b str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (fx= (byte b (fx- hi 1)) 0))
+      (rstrip-nul-end b lo (fx- hi 1))
+      hi))
+
+  ;; ---- COFF tables ----
+
+  ;; True when the section has bytes in the file (`.bss` has none).
+  (def- coff-sec-file-backed-p ((s CoffSec) (nb i64)) -> bool
+    (let ((rp (coffsec-rawptr s))
+          (rs (coffsec-rawsz s))
+          (ch (coffsec-ch s)))
+      (and (fx> rp 0)
+           (fx> rs 0)
+           (fx= (fxand ch 128) 0)
+           (fx<= rp nb)
+           (fx<= rs (fx- nb rp)))))
+
+  ;; File offset and count of a section's relocations. A section with more than 65534 of them sets
+  ;; IMAGE_SCN_LNK_NRELOC_OVFL, puts 65535 in the header, and keeps the count, the marker entry itself included, in
+  ;; that entry, so the count is at least 65536. The count is -1 when the header and the marker disagree or when the
+  ;; table does not fit. The marker's other fields carry nothing, so nothing here reads them.
+  (def- reloc-table ((b str) (relptr i64) (nrel i64) (ch i64)) -> (pair i64 i64)
+    (let ((room (if (fx= relptr 0) 0 (fx/ (fx- (len b) relptr) 10))))
+      (cond
+        ((fx> relptr (len b)) (cons relptr -1))
+        ((fx= (fxand ch 16777216) 0) (cons relptr (if (fx> nrel room) -1 nrel)))
+        ((or (not (fx= nrel 65535)) (fx< room 1)) (cons relptr -1))
+        (t
+         (let ((all (u32-le b relptr)))
+           (cons (fx+ relptr 10) (if (or (fx< all 65536) (fx> all room)) -1 (fx- all 1))))))))
+
+  (def- parse-coff-secs-loop ((b str) (n i64) (base i64) (i i64) (nsec i64)
+                              (acc (list CoffSec))) -> (res/Result (list CoffSec) str)
+    (if (fx>= i nsec)
+      (res/Ok (reverse acc))
+      (let* ((o (fx+ base (fx* 40 i)))
+             (name-end (rstrip-nul-end b o (fx+ o 8)))
+             (name (sub b o name-end)))
+        (if (not (valid-utf8-p name))
+          (res/Err "COFF section name is not valid UTF-8")
+          (let* ((vsize (u32-le b (fx+ o 8)))
+                 (rawsz (u32-le b (fx+ o 16)))
+                 (rawptr (u32-le b (fx+ o 20)))
+                 (ch (u32-le b (fx+ o 36)))
+                 (rel (reloc-table b (u32-le b (fx+ o 24)) (u16-le b (fx+ o 32)) ch))
+                 (is-uninit (and (fx= rawptr 0) (not (fx= (fxand ch 128) 0))))
+                 (raw-bad
+                   (cond
+                     ((fx= rawsz 0) (fx> rawptr n))
+                     (is-uninit nil)
+                     ((fx= rawptr 0) t)
+                     (t (or (fx> rawptr n) (fx> rawsz (fx- n rawptr)))))))
+            (if (or raw-bad (fx< (cdr rel) 0))
+              (res/Err (cat "COFF section out of bounds: " name))
+              (parse-coff-secs-loop b n base (fx+ i 1) nsec
+                (cons (make-coffsec name vsize rawsz rawptr (car rel) (cdr rel) ch) acc))))))))
+
+  (def- coff-sections ((b str)) -> (res/Result CoffInfo str)
+    (let ((n (len b)))
+      (if (fx< n 20)
+        (res/Err "truncated COFF header")
+        (let ((mach (u16-le b 0))
+              (nsec (u16-le b 2))
+              (symptr (u32-le b 8))
+              (nsym (u32-le b 12))
+              (optsz (u16-le b 16)))
+          (cond
+            ((not (fx= mach 34404)) (res/Err "not an AMD64 COFF object"))
+            ((or (fx> optsz (fx- n 20))
+                 (fx> (fx* 40 nsec) (fx- (fx- n 20) optsz)))
+             (res/Err "truncated COFF section table"))
+            ((and (fx> nsym 0) (or (fx= symptr 0) (fx> symptr n) (fx> nsym (fx/ (fx- n symptr) 18))))
+             (res/Err "COFF symbol table out of bounds"))
+            (t
+             (match (parse-coff-secs-loop b n (fx+ 20 optsz) 0 nsec nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok secs) (res/Ok (make-coffinfo secs symptr nsym))))))))))
+
+  ;; Name error of the symbol record at o: a short name, or an offset into the string table (0 for an empty name).
+  (def- symbol-name-error ((b str) (o i64) (strtab i64) (st-len i64)) -> (? str)
+    (if (not (fx= (u32-le b o) 0))
+      (if (valid-utf8-p (sub b o (rstrip-nul-end b o (fx+ o 8)))) nil "COFF symbol name is not valid UTF-8")
+      (let ((so (u32-le b (fx+ o 4))))
+        (if (and (not (fx= so 0)) (or (fx< so 4) (fx>= so st-len)))
+          "COFF symbol string-table offset out of bounds"
+          (let ((e (bytes-find-byte b (fx+ strtab so) 0)))
+            (cond
+              ((fx= so 0) nil)
+              ((or (fx< e 0) (fx>= e (fx+ strtab st-len))) "unterminated COFF symbol name in string table")
+              ((valid-utf8-p (sub b (fx+ strtab so) e)) nil)
+              (t "COFF symbol name is not valid UTF-8")))))))
+
+  ;; Walk the symbol table from record k, collecting the indices a relocation may name (not the aux records).
+  (def- scan-symbols ((b str) (info CoffInfo) (nsec i64) (strtab i64) (st-len i64) (k i64) (seen (map i64 bool)))
+      -> (res/Result (map i64 bool) str)
+    (if (fx>= k (coffinfo-nsym info))
+      (res/Ok seen)
+      (let* ((o (fx+ (coffinfo-symptr info) (fx* 18 k)))
+             (bad-name (symbol-name-error b o strtab st-len))
+             (sec (u16-le b (fx+ o 12)))
+             (naux (byte b (fx+ o 17))))
+        (cond
+          ((not (null bad-name)) (res/Err bad-name))
+          ((and (fx> sec nsec) (fx< sec 65534)) (res/Err "COFF symbol section index out of range"))
+          ((fx> naux (fx- (fx- (coffinfo-nsym info) 1) k)) (res/Err "COFF symbol aux count exceeds symbol table"))
+          (t (scan-symbols b info nsec strtab st-len (fx+ k (fx+ 1 naux)) (put seen k t)))))))
+
+  ;; Indices of the primary symbol records, after checking the symbol and string tables. A stripped object can keep
+  ;; a pointer to its (empty) string table with no symbols left, or no pointer, or one at the end of the file; a
+  ;; pointer that is there still has to name a whole string table.
+  (def- coff-symbol-set ((b str) (info CoffInfo)) -> (res/Result (map i64 bool) str)
+    (if (and (fx= (coffinfo-nsym info) 0)
+             (or (fx= (coffinfo-symptr info) 0) (fx= (coffinfo-symptr info) (len b))))
+      (res/Ok (map))
+      (let* ((strtab (fx+ (coffinfo-symptr info) (fx* 18 (coffinfo-nsym info))))
+             (room (fx- (len b) strtab))
+             (st-len (if (fx< room 4) 0 (u32-le b strtab))))
+        (if (or (fx< st-len 4) (fx> st-len room))
+          (res/Err "COFF string table out of bounds")
+          (scan-symbols b info (len (coffinfo-secs info)) strtab st-len 0 (map))))))
+
+  ;; Bytes patched by an IMAGE_REL_AMD64_* relocation type, or -1 when the type is unknown.
+  (def- reloc-width ((typ i64)) -> i64
+    (cond
+      ((fx= typ 0) 0)
+      ((fx= typ 1) 8)
+      ((fx= typ 10) 2)
+      ((fx= typ 12) 1)
+      ((and (fx>= typ 2) (fx<= typ 16) (not (fx= typ 15))) 4)
+      (t -1)))
+
+  ;; First defect of the section's relocations i..nrel: each must name a primary symbol and patch bytes of the section.
+  ;; IMAGE_REL_AMD64_PAIR (15) only carries a value for the relocation before it, so it cannot come first.
+  (def- relocs-error ((b str) (sec CoffSec) (i i64) (syms (map i64 bool))) -> (? str)
+    (if (fx>= i (coffsec-nrel sec))
+      nil
+      (let* ((o (fx+ (coffsec-relptr sec) (fx* 10 i)))
+             (width (reloc-width (u16-le b (fx+ o 8))))
+             (size (if (coff-sec-file-backed-p sec (len b)) (coffsec-rawsz sec) 0)))
+        (cond
+          ((fx= (u16-le b (fx+ o 8)) 15)
+           (if (fx= i 0) "COFF relocation pair value with no relocation before it" (relocs-error b sec (fx+ i 1) syms)))
+          ((not (has syms (u32-le b (fx+ o 4)))) "COFF relocation does not name a symbol record")
+          ((fx< width 0) "unknown COFF relocation type")
+          ((fx> (fx+ (u32-le b o) width) size) (cat "COFF relocation exceeds section " (coffsec-name sec)))
+          (t (relocs-error b sec (fx+ i 1) syms))))))
+
+  (def- sections-error ((b str) (secs (list CoffSec)) (syms (map i64 bool))) -> (? str)
+    (if (null secs)
+      nil
+      (let ((sec (car secs)))
+        (if (and (equal (coffsec-name sec) ".pdata") (not (fx= (fxmod (coffsec-rawsz sec) 12) 0)))
+          ".pdata size is not a whole number of 12-byte entries"
+          (or (relocs-error b sec 0 syms) (sections-error b (cdr secs) syms))))))
+
+  ;; ---- `.alienlf` leaf records (version 1, src/xa_be_leaf_meta.aln) ----
+
+  (def- parse-alienlf-loop ((d str) (nd i64) (sb i64) (i i64) (n i64)
+                            (acc (list LeafRec))) -> (res/Result (list LeafRec) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (let* ((o (fx+ 16 (fx* 40 i)))
+             (f0 (u32-le d o))
+             (tier (u32-le d (fx+ o 4)))
+             (c-off (u32-le d (fx+ o 16)))
+             (c-len (u32-le d (fx+ o 20)))
+             (fast-off (u32-le d (fx+ o 24)))
+             (fast-len (u32-le d (fx+ o 28)))
+             (slow-off (u32-le d (fx+ o 32)))
+             (slow-len (u32-le d (fx+ o 36))))
+        (if (fx> f0 (fx- nd sb))
+          (res/Err "bad .alienlf name offset")
+          (let* ((start (fx+ sb f0))
+                 (e (bytes-find-byte d start 0)))
+            (if (fx< e 0)
+              (res/Err "unterminated .alienlf record name")
+              (let ((nm (sub d start e)))
+                (if (not (valid-utf8-p nm))
+                  (res/Err ".alienlf record name is not valid UTF-8")
+                  (parse-alienlf-loop d nd sb (fx+ i 1) n
+                    (cons (make-leafrec nm tier c-off c-len fast-off fast-len slow-off slow-len) acc))))))))))
+
+  (def parse-alienlf ((d str)) -> (res/Result (list LeafRec) str)
+    (let ((nd (len d)))
+      (cond
+        ((or (fx< nd 16) (not (string-eq-at d 0 "ALNLEAF1")))
+         (res/Err "bad .alienlf magic"))
+        ((not (fx= (u32-le d 8) 1))
+         (res/Err (cat "unsupported .alienlf version: " (str (u32-le d 8)))))
+        (t
+         (let ((n (u32-le d 12)))
+           (if (fx> n (fx/ (fx- nd 16) 40))
+             (res/Err "truncated .alienlf record table")
+             (parse-alienlf-loop d nd (fx+ 16 (fx* 40 n)) 0 n nil)))))))
+
+  (def- find-sec-by-name ((secs (list CoffSec)) (name str)) -> (? CoffSec)
+    (cond
+      ((null secs) nil)
+      ((equal (coffsec-name (car secs)) name) (car secs))
+      (t (find-sec-by-name (cdr secs) name))))
+
+  ;; Sections and leaf records of an object whose tables are all valid.
+  (def- read-object ((b str)) -> (res/Result (pair CoffInfo (list LeafRec)) str)
+    (match (coff-sections b)
+      ((res/Err e) (res/Err e))
+      ((res/Ok info)
+       (match (coff-symbol-set b info)
+         ((res/Err e) (res/Err e))
+         ((res/Ok syms)
+          (let ((bad (sections-error b (coffinfo-secs info) syms))
+                (s (find-sec-by-name (coffinfo-secs info) ".alienlf")))
+            (cond
+              ((not (null bad)) (res/Err bad))
+              ((null s) (res/Ok (cons info nil)))
+              ((not (coff-sec-file-backed-p s (len b))) (res/Err ".alienlf section is not file-backed"))
+              (t
+               (match (parse-alienlf (sub b (coffsec-rawptr s) (fx+ (coffsec-rawptr s) (coffsec-rawsz s))))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok recs) (res/Ok (cons info recs))))))))))))
+
+  (def leaf-records ((b str)) -> (res/Result (list LeafRec) str)
+    (match (read-object b)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p) (res/Ok (cdr p)))))
+
+  ;; ---- UNWIND_INFO and the `mutate` negative controls ----
+
+  (def- find-leaf-rec ((recs (list LeafRec)) (name str)) -> (? LeafRec)
+    (cond
+      ((null recs) nil)
+      ((equal (leafrec-name (car recs)) name) (car recs))
+      (t (find-leaf-rec (cdr recs) name))))
+
+  (def- scan-pdata-hit ((b str) (rawptr i64) (i i64) (cnt i64) (fast-off i64)
+                        (hit (? PdataHit))) -> (? PdataHit)
+    (if (fx>= i cnt)
+      hit
+      (let* ((o (fx+ rawptr (fx* 12 i)))
+             (beg (u32-le b o))
+             (end (u32-le b (fx+ o 4)))
+             (unw (u32-le b (fx+ o 8))))
+        (scan-pdata-hit b rawptr (fx+ i 1) cnt fast-off
+          (if (fx= beg fast-off) (make-pdatahit o end unw) hit)))))
+
+  (def- patch-bytes ((b str) (off i64) (rep str)) -> str
+    (let* ((nr (len rep))
+           ((s0 !strbuf) (strbuf-new (len b)))
+           ((s1 !strbuf) (strbuf-push-slice! s0 b 0 off))
+           ((s2 !strbuf) (strbuf-push-str! s1 rep))
+           ((s3 !strbuf) (strbuf-push-slice! s2 b (fx+ off nr) (len b))))
+      (strbuf-to-str s3)))
+
+  ;; Slots used by an unwind operation, or 0 when the UNWIND_INFO version reserves its opcode or operation info.
+  ;; Version 2 adds UWOP_EPILOG (6).
+  (def- uwop-slots ((ver i64) (code i64) (info i64)) -> i64
+    (cond
+      ((and (fx= ver 2) (fx= code 6)) 1)
+      ((fx= code 1) (cond ((fx= info 0) 2) ((fx= info 1) 3) (t 0)))
+      ((or (fx= code 0) (fx= code 2) (fx= code 3)) 1)
+      ((or (fx= code 4) (fx= code 8)) 2)
+      ((or (fx= code 5) (fx= code 9)) 3)
+      ((and (fx= code 10) (fx<= info 1)) 1)
+      (t 0)))
+
+  ;; True when the operations from slot k at u end exactly at slot n.
+  (def- uwops-whole-p ((b str) (u i64) (k i64) (n i64)) -> bool
+    (if (fx>= k n)
+      (fx= k n)
+      (let* ((op (byte b (fx+ u (fx+ 5 (fx* 2 k)))))
+             (w (uwop-slots (fxand (byte b u) 7) (fxand op 15) (fxshr op 4))))
+        (and (fx> w 0) (uwops-whole-p b u (fx+ k w) n)))))
+
+  ;; Defect of the UNWIND_INFO at u with `room` bytes left in .xdata: header, flags, codes padded to an even count,
+  ;; and the handler address (flags 1..3) or chained entry (flag 4) after them.
+  (def- unwind-info-error ((b str) (u i64) (room i64)) -> (? str)
+    (if (fx< room 4)
+      "UNWIND_INFO offset out of .xdata bounds"
+      (let* ((ver (fxand (byte b u) 7))
+             (flags (fxshr (byte b u) 3))
+             (cnt (byte b (fx+ u 2)))
+             (tail (cond ((fx= flags 0) 0) ((fx= flags 4) 12) (t 4))))
+        (cond
+          ((not (or (fx= ver 1) (fx= ver 2))) (cat "unsupported UNWIND_INFO version: " (str ver)))
+          ((fx> flags 4) (cat "reserved UNWIND_INFO flags: " (str flags)))
+          ((fx> (fx+ 4 (fx+ tail (fx* 2 (fx+ cnt (fxand cnt 1))))) room) "UNWIND_INFO record exceeds .xdata")
+          ((not (uwops-whole-p b u 0 cnt)) "UNWIND_INFO has a reserved or partial unwind operation")
+          (t nil)))))
+
+  ;; Add 8 bytes to the first growable stack allocation of a valid UNWIND_INFO.
+  (def- grow-alloc ((b str) (u i64) (k i64) (n i64)) -> (res/Result str str)
+    (if (fx>= k n)
+      (res/Err "no growable UWOP_ALLOC_SMALL / UWOP_ALLOC_LARGE in the fast UNWIND_INFO")
+      (let* ((op-off (fx+ u (fx+ 5 (fx* 2 k))))
+             (op (byte b op-off))
+             (code (fxand op 15))
+             (info (fxshr op 4)))
+        (cond
+          ((and (fx= code 2) (fx< info 15))
+           (res/Ok (patch-bytes b op-off (bytes-byte (fxor 2 (fxshl (fx+ info 1) 4))))))
+          ((and (fx= code 1) (fx= info 0))
+           (let ((v (u16-le b (fx+ op-off 1))))
+             (if (fx= v 65535)
+               (res/Err "UWOP_ALLOC_LARGE slot would overflow uint16")
+               (res/Ok (patch-bytes b (fx+ op-off 1) (pack-u16-le (fx+ v 1)))))))
+          (t (grow-alloc b u (fx+ k (uwop-slots (fxand (byte b u) 7) code info)) n))))))
+
+  ;; Copy of the object with one fast body's unwind data broken: `end+1` moves the .pdata EndAddress past the bailout
+  ;; jump target, `alloc+8` grows its stack allocation.
+  (def mutate-coff ((b str) (name str) (mode str)) -> (res/Result str str)
+    (match (read-object b)
+      ((res/Err e) (res/Err e))
+      ((res/Ok obj)
+       (let ((rec (find-leaf-rec (cdr obj) name))
+             (pd (find-sec-by-name (coffinfo-secs (car obj)) ".pdata"))
+             (xd (find-sec-by-name (coffinfo-secs (car obj)) ".xdata")))
+         (cond
+           ((null rec) (res/Err (cat "no .alienlf record for " name)))
+           ((or (null pd) (not (coff-sec-file-backed-p pd (len b)))) (res/Err "no .pdata data in COFF object"))
+           ((or (null xd) (not (coff-sec-file-backed-p xd (len b)))) (res/Err "no .xdata data in COFF object"))
+           (t
+            (let ((hit (scan-pdata-hit b (coffsec-rawptr pd) 0 (fx/ (coffsec-rawsz pd) 12) (leafrec-fast-off rec) nil)))
+              (if (null hit)
+                (res/Err (cat "no .pdata entry for the fast body of " name))
+                (let* ((end (pdatahit-end hit))
+                       (unw (pdatahit-unw hit))
+                       (u (fx+ (coffsec-rawptr xd) unw))
+                       (bad (unwind-info-error b u (fx- (coffsec-rawsz xd) unw))))
+                  (cond
+                    ((not (null bad)) (res/Err bad))
+                    ((not (fx= (fxand unw 3) 0)) (res/Err "UNWIND_INFO is not 4-byte aligned"))
+                    ((fx<= end (leafrec-fast-off rec)) (res/Err ".pdata entry of the fast body is empty"))
+                    ((equal mode "alloc+8") (grow-alloc b u 0 (byte b (fx+ u 2))))
+                    ((not (equal mode "end+1")) (res/Err (cat "unknown mutation " mode)))
+                    ((fx= end 4294967295) (res/Err ".pdata EndAddress would overflow uint32"))
+                    (t (res/Ok (patch-bytes b (fx+ (pdatahit-off hit) 4) (pack-u32-le (fx+ end 1))))))))))))))))
