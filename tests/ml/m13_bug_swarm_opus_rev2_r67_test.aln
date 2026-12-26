@@ -25,30 +25,24 @@
 ;;;   7. Typed downloads from (and alien_ml_ffi_write into) an mmap table whose backing file was truncated
 ;;;      (R68 LOW-1) copied without the SIGBUS guard and killed the host with SIGBUS instead of returning ERR_IO.
 ;;;
-;;; The lifecycle checks live in the Pure-Alien harness tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.aln over
-;;; the thin C boundary tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.c (dlsym table calls, signal handlers, the
-;;; fork-busy / fork-storm / PING-burst pthread bodies), linked against the shared library (dlopen), with a
-;;; sanitizer-capable compiler with the runtime compiled in under ASan+UBSan, and run under Valgrind Memcheck (the
-;;; -O2 Alien object's foreign-memory accesses are not ASan-instrumented). The boundary compiles under both gcc and
-;;; clang -Werror. Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang and gcc are
+;;; The lifecycle checks live in the Pure-Alien harness tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.aln, with
+;;; its fork() children and pthread bodies in m13_r67_runtime.aln and its signal handlers in the Typed Alien-S module
+;;; m13_r67_signals.als. It is linked three ways: against the shared library (dlopen), with the runtime linked in under
+;;; ASan+UBSan by a sanitizer-capable compiler, and the dlopen build again under Valgrind Memcheck (the -O2 Alien object's
+;;; own foreign-memory accesses are not ASan-instrumented). The dlopen build then runs again with planted faults, which its
+;;; guard words and alignment checks must catch without any tool. tests/ml/fixtures/rt_ffi_abi_check.aln compiles the public
+;;; header, and the signatures, offsets and constants that the harness uses against it, under gcc and clang -Werror. Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang and gcc are
 ;;; probed). Missing tools print "[SKIP] <check>: <tool> not found" and are listed in the summary.
 
 (import sh :as sh)
 (import ml.runtime_build :as rb)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import ml_root_pure_helpers :only (present strict-flags))
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
   (if condition t (error (cat "m13_bug_swarm_opus_rev2_r67_test: " label))))
-
-;; -c jobs compiling the C boundary (dlopen variant) under every given compiler with -O2 -Werror.
-(def- boundary-jobs ((ccs (list str)) (src str) (tmp str)) -> (list any) (!fs !fs-ro !exec)
-  (if (null ccs)
-    nil
-    (cons (job (cat "boundary -O2 -Werror -c (" (car ccs) ")") (car ccs) (list "-O2" "-Iext/ml" "-c") src
-               (sh/path-join tmp (cat "r67_boundary_" (str (len ccs)) ".o")) nil)
-          (boundary-jobs (cdr ccs) src tmp))))
 
 ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
 (def- job ((id str) (cc str) (opt (list str)) (src str) (out str) (libs (list str))) -> any (!fs !fs-ro !exec)
@@ -91,6 +85,23 @@
 (def- all-cases ((with-dlclose bool)) -> (list str)
   (append (list "shm" "fork" "fork-busy" "fork-storm")
           (append (if with-dlclose (list "dlclose") nil) (list "dlpack" "mmap-trunc"))))
+
+;; Planted faults of the harness as (fault case message): the harness must fail and print the message.
+(def- faults () -> (list (list str))
+  '(("reply" "shm" "the runtime wrote outside the reply buffer") ("length" "shm" "the runtime wrote outside the reply length")
+    ("length2" "shm" "the runtime wrote outside the reply length")
+    ("shape" "dlpack" "[FAIL] dlpack: an exported descriptor, its shape and its data are aligned")
+    ("descriptor" "dlpack" "[FAIL] dlpack: an exported descriptor, its shape and its data are aligned")))
+
+;; Runs the harness with each planted fault; returns the number that it does not catch.
+(def- run-faults ((exe str) (xs (list (list str))) (lib str) (tmp str) (bad i64)) -> i64 (!io !fs-ro !exec)
+  (if (null xs)
+    bad
+    (let* ((x (car xs)) (r (sh/exec-timeout 600 nil (list exe (nth 1 x) lib tmp (nth 0 x)) ""))
+           (good (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) (nth 2 x)))))
+      (if good nil (relay "  " (cat (at r 1) (at r 2))))
+      (print (cat (if good "[PASS] " "[FAIL] ") "planted fault " (nth 0 x) " is caught without a sanitizer (rc " (str (at r 0)) ")"))
+      (run-faults exe (cdr xs) lib tmp (if good bad (fx+ bad 1))))))
 
 ;; Runs one harness case; it passes iff the harness exits 0 and reports no failed check.
 (def- run-case ((label str) (exe str) (case-name str) (lib str) (tmp str) (env (list (pair str str)))) -> i64 (!io !fs-ro !exec)
@@ -195,11 +206,43 @@
         (print (cat (if good "[PASS] " "[FAIL] ") "runtime_ffi wrappers return (err . msg) instead of raising"))
         (if good 0 1)))))
 
-;; Compiles the Pure-Alien harness to an -O2 object (shared by the dlopen and ASan+UBSan links).
-(def- harness-obj! ((out str)) -> bool (!io !fs-ro !exec)
-  (let ((r (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "lib" "--file" "tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.aln"
-                              "--out-obj" out) "")))
-    (if (fx= (at r 0) 0) t (progn (relay "  [harness.aln] " (cat (at r 1) (at r 2))) nil))))
+;; Runs a build command, relaying its output on failure.
+(def- step! ((label str) (argv (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 600 nil argv "")))
+    (if (fx= (at r 0) 0) t (progn (relay (cat "  [" label "] ") (cat (at r 1) (at r 2))) nil))))
+
+;; Compiles the harness (a --lib object, so that its thread bodies run on plain pthreads) and its signal handlers;
+;; returns the two objects. On x86-64 the thread context lives in r15, so the harness never changes %gs.
+(def- harness-objs! ((tmp str)) -> (list str) (!io !fs-ro !exec)
+  (let* ((target (ch/host-target)) (h (sh/path-join tmp "r67_harness_aln.o")) (sg (sh/path-join tmp "r67_signals.o"))
+         (tc (if (equal target "x86-64-linux") (list "--lib-tc=r15") nil)))
+    (check "compile the Pure-Alien R67 harness"
+      (step! "harness.aln" (append (list "build/alien" "--target" target "--lib" "--lib-prefix" "h_" "-O2" "--verify-ir" "--lib-dir" "lib")
+                                   (append tc (list "--file" "tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.aln" "--out-obj" h)))))
+    (check "compile the R67 signal handlers"
+      (step! "signals.als" (list "build/alien" "--target" target "-O2" "--allow-static-mut" "--allow-syscall" "--trap-mode" "inline"
+                                 "--verify-ir" "--file" "tests/ml/fixtures/m13_r67_signals.als" "--out-obj" sg)))
+    (list h sg)))
+
+;; Links the harness objects and more into exe. The harness finds its handlers and a linked runtime with dlsym, so the
+;; executable exports its symbols.
+(def- link-harness! ((cc str) (flags (list str)) (exe str) (objs (list str))) -> bool (!io !fs-ro !exec)
+  (step! "link harness" (append (cons cc flags) (append (list "-rdynamic" "-Wl,--defsym=main=r67_harness_main" "-o" exe)
+                                                        (append objs (list "-pthread" "-ldl" "-lm"))))))
+
+;; Links the ASan+UBSan harness with the sanitized runtime object. objcopy (oc) makes the two static symbols that the
+;; entry-point mutex probe reads visible to dlsym; without it ("") the object is linked as it is, and the harness skips the probe.
+(def- link-san! ((san-cc str) (oc str) (tmp str) (exe str) (objs (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((o (sh/path-join tmp "r67_runtime_asan.o")) (g (if (equal oc "") o (sh/path-join tmp "r67_runtime_asan_g.o"))))
+    (and (or (equal oc "")
+             (step! "objcopy" (list oc "--globalize-symbol=g_ffi_mu" "--globalize-symbol=g_ffi_fork_state" o g)))
+         (link-harness! san-cc (list "-fsanitize=address,undefined") exe (append objs (list g))))))
+
+;; Environment of the ASan+UBSan runs.
+(def- san-env ((oc str)) -> (list (pair str str))
+  (append (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1") (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")
+                (cons "FFI_EXACT_BLOCKS" "1"))
+          (if (equal oc "") (list (cons "R67_NO_MUTEX_PROBE" "1")) nil)))
 
 ;; Runs the dlopen harness cases under Valgrind Memcheck; returns the number that failed (0 when skipped).
 (def- run-valgrind ((exe str) (cases (list str)) (lib str) (tmp str) (bad i64)) -> i64 (!io !fs-ro !exec)
@@ -208,7 +251,7 @@
       ((null vg) (print "[SKIP] Valgrind Memcheck harness: valgrind not found") 0)
       ((null cases) bad)
       (t (let* ((c (car cases))
-                (r (sh/exec-timeout 1800 nil (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
+                (r (sh/exec-timeout 1800 (list (cons "FFI_EXACT_BLOCKS" "1")) (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
                                                    "--errors-for-leak-kinds=definite" "--child-silent-after-fork=yes"
                                                    exe c lib tmp) ""))
                 (good (and (fx= (at r 0) 0) (not (s/contains (at r 1) "[FAIL]")) (s/contains (at r 1) (cat "[DONE] " c ": 0 failed")))))
@@ -225,19 +268,22 @@
          (_cc (check "a C11 compiler (gcc, cc or clang) is required" (fx> (len cc1) 0)))
          (tmp (sh/mktemp-dir "alien-m13-r67"))
          (env-san (sh/getenv "ALIEN_ML_SAN_CC"))
+         (oc (or (sh/which "objcopy") (sh/which "llvm-objcopy") ""))
          (san-cc (first-san-cc (present (list env-san (sh/which "clang") (sh/which "gcc")) nil) tmp))
-         (_san (if (equal san-cc "")
-                 (print "[SKIP] ASan+UBSan harness: sanitizer-capable compiler not found (set ALIEN_ML_SAN_CC)")
-                 nil))
+         (_san (cond
+                 ((equal san-cc "") (print "[SKIP] ASan+UBSan harness: sanitizer-capable compiler not found (set ALIEN_ML_SAN_CC)"))
+                 ((equal oc "") (print "[SKIP] entry-point mutex probe of the ASan+UBSan harness: objcopy not found"))
+                 (t nil)))
          (lib (sh/path-join tmp "libalien_ml_rt.so"))
          (h-dl (sh/path-join tmp "r67_harness"))
          (h-san (sh/path-join tmp "r67_harness_asan"))
-         (harness "tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.c")
-         (h-obj (sh/path-join tmp "r67_harness_aln.o"))
-         (_ho (check "compile the Pure-Alien R67 harness" (harness-obj! h-obj)))
-         (clang (sh/which "clang"))
-         (gcc (sh/which "gcc"))
+         (h-objs (harness-objs! tmp))
          (ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (_abi (check "the harness ABI table matches the C headers"
+                 (let ((r (sh/exec-timeout 300 nil (append (list ar "--lib-dir" "lib" "tests/ml/fixtures/rt_ffi_abi_check.aln")
+                                                           (let ((xs (present (list (sh/which "gcc") (sh/which "clang")) nil))) (if (null xs) (list cc1) xs))) "")))
+                   (relay "" (cat (at r 1) (at r 2)))
+                   (fx= (at r 0) 0))))
          (pdir (sh/realpath tmp))
          (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
          (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
@@ -247,29 +293,26 @@
          (leaves (append (list (sh/path-join pdir "rt_dlpack_leaves.o") (sh/path-join pdir "rt_dw_stream_leaves.o")) ov-flags))
          (jobs (append (list (job "libalien_ml_rt.so -O2" cc1
                                   (append (list "-O2" "-fPIC" "-shared" "-fvisibility=hidden") leaves)
-                                  "ext/ml/alien_ml_rt_lib.c" lib (list "-pthread" "-ldl" "-lm"))
-                             (job "harness (dlopen)" cc1 (list "-O2" "-Iext/ml") harness h-dl (list h-obj "-pthread" "-ldl")))
-                       (append (boundary-jobs (present (list gcc clang) nil) harness tmp)
-                               (if (equal san-cc "")
-                                 nil
-                                 (list (job "harness (runtime compiled in, ASan+UBSan)" san-cc
-                                            (append (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                                          "-DR67_INPROC" "-Iext/ml")
-                                                    leaves)
-                                            harness h-san (list h-obj "-pthread" "-ldl" "-lm")))))))
+                                  "ext/ml/alien_ml_rt_lib.c" lib (list "-pthread" "-ldl" "-lm")))
+                       (if (equal san-cc "")
+                         nil
+                         (list (job "runtime object (ASan+UBSan)" san-cc
+                                    (append (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-r" "-nostdlib")
+                                            leaves)
+                                    "ext/ml/alien_ml_rt_lib.c" (sh/path-join tmp "r67_runtime_asan.o") nil)))))
          (build-bad (check-builds (sh/run-parallel 3 jobs) 0))
          (_b (check (cat (str build-bad) " C build(s) failed; artifacts kept in " tmp) (fx= build-bad 0)))
-         (dl-bad (run-cases "harness (dlopen)" h-dl (all-cases t) lib tmp nil 0))
+         (_l1 (check "link the dlopen harness" (link-harness! cc1 nil h-dl h-objs)))
+         (_l2 (check "link the ASan+UBSan harness" (or (equal san-cc "") (link-san! san-cc oc tmp h-san h-objs))))
+         (dl-bad (run-cases "harness (dlopen)" h-dl (append (all-cases t) (list "regs")) lib tmp nil 0))
+         (fault-bad (run-faults h-dl (faults) lib tmp 0))
          (san-bad (if (equal san-cc "")
                     0
-                    (run-cases "harness (ASan+UBSan)" h-san (all-cases nil) lib tmp
-                               (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
-                                     (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))
-                               0)))
+                    (run-cases "harness (ASan+UBSan)" h-san (all-cases nil) "-" tmp (san-env oc) 0)))
          (vg-bad (run-valgrind h-dl (all-cases t) lib tmp 0))
          (drv-bad (run-driver tmp))
-         (total (fx+ dl-bad (fx+ san-bad (fx+ vg-bad drv-bad)))))
-    (print (cat "[SUMMARY] dlopen cases failed=" (str dl-bad) ", ASan+UBSan cases failed=" (str san-bad)
+         (total (fx+ (fx+ dl-bad fault-bad) (fx+ san-bad (fx+ vg-bad drv-bad)))))
+    (print (cat "[SUMMARY] dlopen cases failed=" (str dl-bad) ", planted faults missed=" (str fault-bad) ", ASan+UBSan cases failed=" (str san-bad)
                 ", Valgrind cases failed=" (str vg-bad) ", runtime_ffi driver failed=" (str drv-bad)
                 (if (equal san-cc "") ", SKIP sanitizers" "")))
     (check (cat (str total) " check group(s) failed; artifacts kept in " tmp) (fx= total 0))

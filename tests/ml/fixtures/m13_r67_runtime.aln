@@ -1,0 +1,601 @@
+;;; tests/ml/fixtures/m13_r67_runtime.aln -- Runtime binding, fork() children, pthread bodies and signal set-up of the R67
+;;; lifecycle harness (m13_bug_swarm_opus_rev2_r67_harness.aln), against the C ABI of ext/ml/rt_ffi_api.h.
+;;;
+;;; The harness is a `--lib` object, so its thread bodies run on plain pthreads and may fork(). Handlers live in
+;;; m13_r67_signals.als, because an Alien function may not run in a signal handler. Every fork() child ends in _exit with
+;;; the result of its body, and a body that raises counts as a failed child. Linux only (signal numbers, glibc layouts).
+
+(module m13_r67_runtime
+  (export
+    load release close dl-error linked? mutate! create destroy upload free active last-error dlpack write download download-f32
+    download-f32-as-f64 dl-ok? dl-ndim dl-shape dl-delete enoent? upload-matrix gemm-once reply-handle send fork-child
+    busy-start busy-stop fork-storm ping-burst mutex-state report! fatal-sigbus! watchdog! host-sigbus! host-sigbus? fork-sigbus-child
+    register-probe)
+
+  (import ffi_blocks :as b)
+  (import rt_ffi_abi :only (call-abi call-field abi-off abi-field abi-const))
+
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (mode i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+  (extern-c c-dlerror "dlerror" () -> c-ptr)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-access "access" ((path c-str) (mode i32)) -> i32)
+  (extern-c c-fork "fork" () -> i32)
+  (extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+  (extern-c c-exit "_exit" ((code i32)) -> void)
+  (extern-c c-alarm "alarm" ((secs u32)) -> u32)
+  (extern-c c-raise "raise" ((sig i32)) -> i32)
+  (extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> void)
+  (extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+  (extern-c c-uname "uname" ((out c-ptr)) -> i32)
+  (extern-c c-getcontext "getcontext" ((ctx c-ptr)) -> i32)
+  (extern-c c-swapcontext "swapcontext" ((save c-ptr) (ctx c-ptr)) -> i32)
+  (extern-c c-usleep "usleep" ((us u32)) -> i32)
+  (extern-c c-yield "sched_yield" () -> i32)
+  (extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn (c-fn ((a c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+  (extern-c c-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+  (extern-c c-trylock "pthread_mutex_trylock" ((mu c-ptr)) -> i32)
+  (extern-c c-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+  (extern-c c-sig-init "r67_sig_init" ((write-nr i64) (exit-nr i64)) -> i64)
+  (extern-c c-report-last "r67_report_last" () -> c-ptr)
+  (extern-c c-sig-report "r67_sig_report" ((block c-ptr) (word i64)) -> i64)
+  (extern-c c-host-hits "r67_host_hits" () -> i64)
+  (extern-c c-ret-arm "r67_ret_arm" ((words i64) (watch i64) (base i64) (at-addr i64) (resume c-ptr) (ctx c-ptr)) -> i64)
+  (extern-c c-ret-damage "r67_ret_damage" () -> i64)
+  (extern-c c-ret-value "r67_ret_value" () -> u64)
+  (extern-c c-real-set "r67_real_set" ((p c-ptr)) -> i64)
+  (extern-c c-real "r67_real" () -> c-ptr)
+
+  ;; Memory that is live across a fork(): a child must not see it as leaked (Memcheck checks children too, and cannot see
+  ;; an address held only in an Alien integer) nor find its allocator locked. So such blocks come from ffi-alloc-buf, hold
+  ;; raw pointers to any malloc block, and exist before a second thread starts: ffi-alloc-buf has a process-wide lock.
+
+  ;; dlerror(), or "".
+  (def dl-error () -> str !ffi (b/c-string (c-dlerror)))
+
+  ;; ---- API table (14 words): word 0 is the dlopen() handle, words 1.. the entry points in this order. The signatures, struct
+  ;; offsets and constants below come from rt_ffi_abi.aln, which rt_ffi_abi_check.aln compiles against the C headers. ----
+  (def- api-names () -> (list str)
+    (list "create" "destroy" "rpc" "upload" "free" "stats" "session_id" "last_error" "dlpack_export" "write" "download"
+          "download_f32" "download_f32_as_f64"))
+
+  ;; Resolves names into words i.. of table a; returns nil at the first missing symbol.
+  (def- resolve ((a int) (dl int) (i i64) (names (list str))) -> bool !ffi
+    (if (null names)
+      t
+      (let ((p (c-dlsym dl (cat "alien_ml_ffi_" (car names)))))
+        (if (= p 0) nil (progn (ffi-write-ptr a (fx* 8 i) p) (resolve a dl (fx+ i 1) (cdr names)))))))
+
+  ;; True for the library name "-", which selects the runtime linked into this executable.
+  (def linked? ((so str)) -> bool (equal so "-"))
+
+  ;; Binds the API of library so with RTLD_NOW | RTLD_LOCAL ("-": this executable's own runtime).
+  ;; Returns (table . "") or (0 . error).
+  (def load ((so str)) -> (pair int str) (!io !ffi)
+    (let* ((path (if (linked? so) 0 (b/blk-cstr so))) (dl (c-dlopen path (abi-const "RTLD_NOW | RTLD_LOCAL" "__linux__"))))
+      (if (= path 0) nil (b/blk-free path "the library name"))
+      (if (= dl 0)
+        (cons 0 (cat "dlopen libalien_ml_rt.so: " (dl-error)))
+        (let ((a (ffi-alloc-buf 112)))
+          (ffi-write-ptr a 0 dl)
+          (if (resolve a dl 1 (api-names))
+            (cons a "")
+            (let ((e (dl-error))) (close a) (cons 0 (cat "resolve alien_ml_ffi_* symbols: " e))))))))
+
+  ;; Releases the table without unloading the library.
+  (def release ((a int)) -> bool !ffi (ffi-free-buf a 112) t)
+
+  ;; dlclose() of the API's library and the table's release; returns the dlclose status.
+  (def close ((a int)) -> i64 !ffi (let ((rc (c-dlclose (ffi-read-ptr a 0)))) (release a) rc))
+
+  ;; Calls through the bound table. Every buffer and out-slot passed in is a block of ffi_blocks.aln.
+  (def create ((a int) (backend str) (threads i64)) -> int (!io !ffi)
+    (let* ((be (b/blk-cstr backend)) (rt (create-in a be threads))) (b/blk-free-cstr be backend "the backend name") rt))
+  (def- create-in ((a int) (backend int) (threads i64)) -> int !ffi (call-abi "create" (ffi-read-ptr a 8) backend threads))
+  (def destroy ((a int) (rt int)) -> i64 !ffi (call-abi "destroy" (ffi-read-ptr a 16) rt))
+  (def- rpc ((a int) (rt int) (line int) (n int) (out int) (cap int) (got int)) -> i64 !ffi
+    (call-abi "rpc" (ffi-read-ptr a 24) rt line n out cap got))
+  (def upload ((a int) (rt int) (dt i64) (p int) (n i64) (h int)) -> i64 !ffi (call-abi "upload" (ffi-read-ptr a 32) rt dt p n h))
+  (def free ((a int) (rt int) (h int)) -> i64 !ffi (call-abi "free" (ffi-read-ptr a 40) rt h))
+  (def- session-id ((a int) (rt int)) -> int !ffi (call-abi "session_id" (ffi-read-ptr a 56) rt))
+  (def last-error ((a int)) -> str !ffi (b/c-string (call-abi "last_error" (ffi-read-ptr a 64))))
+  (def dlpack ((a int) (rt int) (h int) (nd i64) (shape int) (out int)) -> i64 !ffi
+    (call-abi "dlpack_export" (ffi-read-ptr a 72) rt h nd shape out))
+  (def write ((a int) (rt int) (h int) (p int) (n i64)) -> i64 !ffi (call-abi "write" (ffi-read-ptr a 80) rt h p n))
+  (def download ((a int) (rt int) (h int) (p int) (n i64) (got int)) -> i64 !ffi (call-abi "download" (ffi-read-ptr a 88) rt h p n got))
+  (def download-f32 ((a int) (rt int) (h int) (p int) (n i64) (got int)) -> i64 !ffi
+    (call-abi "download_f32" (ffi-read-ptr a 96) rt h p n got))
+  (def download-f32-as-f64 ((a int) (rt int) (h int) (p int) (n i64) (got int)) -> i64 !ffi
+    (call-abi "download_f32_as_f64" (ffi-read-ptr a 104) rt h p n got))
+
+  ;; Active-handle count of alien_ml_ffi_stats, or -1 on error.
+  (def active ((a int) (rt int)) -> int (!io !ffi)
+    (let* ((p (b/blk 8)) (_w (ffi-write-i64 p 0 -1)) (rc (call-abi "stats" (ffi-read-ptr a 48) rt p 0 0)) (v (ffi-read-i64 p 0)))
+      (b/blk-free p "the active-handle count")
+      (if (fx= rc (abi-const "RT_FFI_OK")) v -1)))
+
+  ;; True iff the exported descriptor m of an f32 tensor and its shape of nd dimensions can be read. C aligns the two to 8 bytes
+  ;; and the data to 4, but the loads of Alien code work at any address, so this is checked before every typed read.
+  (def dl-ok? ((m int) (nd i64)) -> bool !ffi
+    (and (b/readable? m (abi-const "sizeof(RtDLManagedTensor)") 8) (b/readable? (abi-field "dl_tensor.shape" m) (fx* 8 nd) 8)
+         (= (mod (abi-field "dl_tensor.data" m) 4) 0)))
+
+  ;; Fields of descriptor m and its deleter.
+  (def dl-ndim ((m int)) -> i64 !ffi (abi-field "dl_tensor.ndim" m))
+  (def dl-shape ((m int) (i i64)) -> int !ffi (ffi-read-i64 (abi-field "dl_tensor.shape" m) (fx* 8 i)))
+  (def dl-delete ((m int)) -> any !ffi (call-field "deleter" m m))
+
+  ;; True iff path does not exist (ENOENT, not some other failure).
+  (def enoent? ((path str)) -> bool !ffi
+    (and (not (fx= (c-access path 0) 0)) (fx= (ffi-read-i32 (c-errno) 0) (abi-const "ENOENT"))))
+
+  ;; A request (48 bytes): 0 line, 8 line length, 16 reply buffer, 24 its size, 32 reply length, 40 copy of the line. The line
+  ;; and the reply buffer are blocks without room for a NUL; cap counts the NUL that a C caller would keep room for.
+  (def- new-req ((line str) (cap i64)) -> int !ffi
+    (let ((q (ffi-alloc-buf 48)))
+      (ffi-write-ptr q 0 (b/blk-bytes line)) (ffi-write-ptr q 40 (b/blk-bytes line)) (ffi-write-i64 q 8 (len line))
+      (ffi-write-ptr q 16 (b/blk (fx- cap 1))) (ffi-write-i64 q 24 (fx- cap 1)) (ffi-write-ptr q 32 (b/blk-zero 8))
+      q))
+  (def- free-req ((q int)) -> bool (!io !ffi)
+    (check-req q)
+    (b/blk-free (ffi-read-ptr q 0) "the request line")
+    (b/blk-free (ffi-read-ptr q 16) "the reply buffer")
+    (b/blk-free (ffi-read-ptr q 32) "the reply length")
+    (b/blk-free (ffi-read-ptr q 40) "the copy of the request line")
+    (ffi-free-buf q 48)
+    t)
+  ;; The runtime may write only the reply and its length. This takes no lock, so a fork() child may use it.
+  (def- check-req ((q int)) -> bool (!io !ffi)
+    (b/blk-check (ffi-read-ptr q 0) "the request line")
+    (b/blk-same (ffi-read-ptr q 0) (ffi-read-ptr q 40) (ffi-read-i64 q 8) "the request line")
+    (b/blk-check (ffi-read-ptr q 16) "the reply buffer")
+    (b/blk-check (ffi-read-ptr q 32) "the reply length"))
+
+  ;; Sends request q and returns the status.
+  (def- post-req ((a int) (rt int) (q int)) -> i64 !ffi
+    (rpc a rt (ffi-read-ptr q 0) (ffi-read-i64 q 8) (ffi-read-ptr q 16) (ffi-read-i64 q 24) (ffi-read-ptr q 32)))
+
+  ;; Sends request q; returns #(rc reply length).
+  (def- run-req ((a int) (rt int) (q int)) -> (vec any) !ffi
+    (ffi-write-i64 (ffi-read-ptr q 32) 0 0)
+    (let* ((rc (post-req a rt q)) (room (ffi-read-i64 q 24)) (got (ffi-read-u64 (ffi-read-ptr q 32) 0)))
+      (vec rc (ffi-read-str (ffi-read-ptr q 16) (if (< got room) got room)) got)))
+
+  ;; Sends one line with a reply buffer of cap bytes (including the NUL); returns #(rc reply length).
+  (def send ((a int) (rt int) (line str) (cap i64)) -> (vec any) (!io !ffi)
+    (let* ((q (new-req line cap)) (r (run-req a rt q))) (free-req q) r))
+
+  ;; Value of s[i..] up to a newline or the end, or 0 unless it is all decimal digits.
+  (def- digits ((s str) (i i64) (acc int)) -> int
+    (cond
+      ((or (fx>= i (len s)) (fx= (byte s i) 10)) acc)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits s (fx+ i 1) (+ (* acc 10) (fx- (byte s i) 48))))
+      (t 0)))
+
+  ;; Handle of an "OK <id> <h>" reply, or 0.
+  (def reply-handle ((out str)) -> int
+    (let ((sp (if (fx= (string-find out "OK " 0) 0) (string-find out " " 3) -1))) (if (fx< sp 0) 0 (digits out (fx+ sp 1) 0))))
+
+  ;; Writes ((7 i) mod 13) / 8 - 3/4 into f32 slots i.. of p.
+  (def- fill-matrix ((p int) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (progn (ffi-write-f32 p (fx* 4 i) (f64- (f64* (f64 (fxmod (fx* i 7) 13)) 0.125) 0.75)) (fill-matrix p (fx+ i 1) n))))
+
+  ;; Uploads an n x n f32 matrix of small deterministic values; returns the handle or 0.
+  (def upload-matrix ((a int) (rt int) (n i64)) -> int (!io !ffi)
+    (let* ((cells (fx* n n)) (p (b/blk (fx* 4 cells))) (hp (b/blk-zero 8)))
+      (fill-matrix p 0 cells)
+      (let* ((rc (upload a rt (abi-const "RT_FFI_F32") p cells hp)) (h (ffi-read-u64 hp 0)))
+        (b/blk-free p "the uploaded matrix") (b/blk-free hp "the uploaded handle")
+        (if (fx= rc 0) h 0))))
+
+  ;; Request for one pooled GEMM h x h of size n.
+  (def- gemm-req ((h int) (n i64)) -> int !ffi
+    (let ((d (cat " " (str n)))) (new-req (cat "V1 5 GEMM " (str h) " " (str h) d d d " 0 0") 256)))
+
+  ;; Runs GEMM request q and frees the result; returns the status (-100 on a bad reply).
+  (def- gemm-run ((a int) (rt int) (q int)) -> i64 !ffi
+    (let* ((r (run-req a rt q)) (g (if (fx= (at r 0) 0) (reply-handle (at r 1)) 0)))
+      (cond ((not (fx= (at r 0) 0)) (at r 0)) ((= g 0) -100) (t (free a rt g)))))
+  (def gemm-once ((a int) (rt int) (h int) (n i64)) -> i64 (!io !ffi)
+    (let* ((q (gemm-req h n)) (rc (gemm-run a rt q))) (free-req q) rc))
+
+  ;; ---- fork() children ----
+
+  ;; Only the forking thread exists in the child, so a lock that another thread held at the fork stays locked, in any
+  ;; allocator that has no fork handlers. Hence a child takes everything it needs from a kit that its parent made. Its
+  ;; first two calls are signal() and alarm(), before any allocation. Up to create() it calls no allocator either, so a child
+  ;; that is refused a runtime never needs a lock of the parent. Whatever hangs later is ended and reported by the alarm.
+
+  ;; A fork kit (32 bytes): 0 PING request, 8 GEMM request on the parent's matrix h, 16 backend name, 24 its copy.
+  (def- new-kit ((h int)) -> int !ffi
+    (let ((k (ffi-alloc-buf 32)))
+      (ffi-write-ptr k 0 (new-req "V1 2 PING" 256)) (ffi-write-ptr k 8 (gemm-req h 64)) (ffi-write-ptr k 16 (b/blk-cstr "cpu"))
+      (ffi-write-ptr k 24 (b/blk-cstr "cpu"))
+      k))
+  (def- free-kit ((k int)) -> bool (!io !ffi)
+    (free-req (ffi-read-ptr k 0)) (free-req (ffi-read-ptr k 8)) (b/blk-free (ffi-read-ptr k 16) "the backend name")
+    (b/blk-free (ffi-read-ptr k 24) "the copy of the backend name")
+    (ffi-free-buf k 32)
+    t)
+
+  ;; In a fork() child: every call on the inherited runtime must return RT_FFI_E_CLOSED, and session_id 0.
+  (def- inherited-closed? ((a int) (old int) (kit int)) -> bool !ffi
+    (let ((closed (abi-const "RT_FFI_E_CLOSED")))
+      (and (fx= (post-req a old (ffi-read-ptr kit 0)) closed) (fx= (post-req a old (ffi-read-ptr kit 8)) closed)
+           (= (session-id a old) 0) (fx= (destroy a old) closed))))
+
+  ;; In a fork() child: a fresh runtime runs a pooled GEMM, leaks no handle and can be destroyed.
+  (def- fresh-works? ((a int) (rt int)) -> bool (!io !ffi)
+    (let* ((h (upload-matrix a rt 64)) (ran (and (not (= h 0)) (fx= (gemm-once a rt h 64) 0) (fx= (free a rt h) 0)))
+           (clean (= (active a rt) 0)) (gone (fx= (destroy a rt) 0)))
+      (and ran clean gone)))
+
+  ;; Child exit code: 0 when the inherited runtime is closed and a fresh one works; 2 when create was refused because the
+  ;; parent forked during a call (only with allow-unusable); else 1.
+  (def- child-body ((a int) (old int) (kit int) (allow-unusable bool)) -> i64 (!io !ffi)
+    (let* ((closed (inherited-closed? a old kit)) (rt (create-in a (ffi-read-ptr kit 16) 2)))
+      (check-req (ffi-read-ptr kit 0)) (check-req (ffi-read-ptr kit 8)) (b/blk-check (ffi-read-ptr kit 16) "the backend name")
+      (b/blk-same (ffi-read-ptr kit 16) (ffi-read-ptr kit 24) 4 "the backend name")
+      (cond
+        ((not (= rt 0)) (if (and (fresh-works? a rt) closed) 0 1))
+        ((and closed allow-unusable (fx>= (string-find (last-error a) "forked while another thread" 0) 0)) 2)
+        (t 1))))
+
+  ;; Waits for a child, using the 8 bytes at sp; returns its exit code, or 128 + signal (142 = SIGALRM: it hung), or 255
+  ;; when it was never started or cannot be waited for.
+  (def- wait-child ((pid i64) (sp int)) -> i64 !ffi
+    (if (fx< pid 0)
+      255
+      (let* ((rc (c-waitpid pid sp 0)) (err (if (fx< rc 0) (ffi-read-i32 (c-errno) 0) 0))
+             (status (ffi-read-i32 sp 0)) (sig (fxand status 127)))
+        (cond ((fx= err (abi-const "EINTR")) (wait-child pid sp)) ((fx< rc 0) 255) ((fx= sig 0) (fxand (fxshr status 8) 255)) (t (fx+ 128 sig))))))
+  (def- wait-main ((pid i64)) -> i64 !ffi
+    (let* ((sp (ffi-alloc-buf 8)) (code (wait-child pid sp))) (ffi-free-buf sp 8) code))
+
+  ;; Installs handler address h (0 = default action) for sig, with no flags and an empty mask.
+  (def- on-signal ((sig i64) (h int)) -> bool !ffi
+    (let* ((sa (c-calloc 1 (abi-const "sizeof(struct sigaction)"))) (_h (ffi-write-ptr sa (abi-off "sa_handler") h)) (rc (c-sigaction sig sa 0))) (c-free sa) (fx= rc 0)))
+
+  ;; Forks a child that runs child-body with kit under a hang alarm of secs seconds; returns its pid, or -1.
+  (def- start-child ((a int) (rt int) (kit int) (allow-unusable bool) (secs i64)) -> i64 (!io !ffi !try)
+    (let ((pid (c-fork)))
+      (if (fx= pid 0)
+        (progn
+         (c-signal (abi-const "SIGALRM") 0)
+         (c-alarm secs)
+         (let ((r (xa-try (lambda () (child-body a rt kit allow-unusable))))) (c-exit (if (eq (at r 0) 'ok) (at r 1) 1)) -1))
+        pid)))
+
+  ;; Status of such a child for the parent's matrix h (255 when fork() failed).
+  (def fork-child ((a int) (rt int) (h int) (allow-unusable bool) (secs i64)) -> i64 (!io !ffi !try)
+    (let* ((kit (new-kit h)) (code (wait-main (start-child a rt kit allow-unusable secs)))) (free-kit kit) code))
+
+  ;; ---- Threads. Argument block (96 bytes): 0 api, 8 runtime, 16 request or fork kit, 24 thread id, 32 pthread_t, 40 shared
+  ;; words (0 ready or stop, 8 abort or calls), 48..79 results, 80 child status. Results start at -1 and are stored last, so a body that raises
+  ;; cannot look like a clean run. ----
+
+  ;; Allocates n argument blocks.
+  (def- blocks ((n i64) (a int) (rt int) (h int) (shared int)) -> int !ffi
+    (let ((p (ffi-alloc-buf (fx* n 96)))) (init-blocks p 0 n a rt h shared) p))
+  (def- init-blocks ((p int) (i i64) (n i64) (a int) (rt int) (h int) (shared int)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (let ((b (+ p (fx* 96 i))))
+        (ffi-write-ptr b 0 a) (ffi-write-ptr b 8 rt) (ffi-write-u64 b 16 h) (ffi-write-i64 b 24 i)
+        (ffi-write-ptr b 40 shared) (ffi-write-i64 b 48 -1)
+        (init-blocks p (fx+ i 1) n a rt h shared))))
+
+  ;; Joins the threads of blocks 0 .. n-1. A failed join may leave a worker alive on freed memory, so it ends the process.
+  (def- join-all ((p int) (i i64) (n i64) (what str)) -> bool (!io !ffi)
+    (if (fx>= i n)
+      t
+      (let ((rc (c-join (ffi-read-u64 (+ p (fx* 96 i)) 32) 0)))
+        (if (fx= rc 0)
+          (join-all p (fx+ i 1) n what)
+          (progn (print-err (cat "[FATAL] " what ": pthread_join failed (" (str rc) "); a worker may still be alive")) (c-exit 1) nil)))))
+
+  ;; Busy thread: keeps a call in flight almost all the time (each GEMM holds the entry-point mutex).
+  (def- busy-loop ((b int) (w int)) -> i64 !ffi
+    (if (and (= (ffi-atomic-load-acq-i64 w 0) 0)
+             (fx= (gemm-run (ffi-read-ptr b 0) (ffi-read-ptr b 8) (ffi-read-ptr b 16)) 0))
+      (progn (ffi-atomic-xadd-i64! w 8 1) (busy-loop b w))
+      0))
+  (def- busy-main ((b int)) -> int !ffi (busy-loop b (ffi-read-ptr b 40)) 0)
+
+  ;; Waits (at most ms milliseconds) until the busy thread completed 2 calls; returns the call count.
+  (def- await-calls ((w int) (ms i64)) -> int !ffi
+    (let ((n (ffi-atomic-load-acq-i64 w 8))) (if (or (>= n 2) (fx<= ms 0)) n (progn (c-usleep 1000) (await-calls w (fx- ms 1))))))
+
+  ;; Starts the busy GEMM thread; returns (block . calls), with -1 calls when pthread_create failed.
+  (def busy-start ((a int) (rt int) (h int)) -> (pair int int) !ffi
+    (let* ((w (ffi-alloc-buf 16)) (b (blocks 1 a rt (gemm-req h 384) w)))
+      (cons b (if (fx= (c-create (+ b 32) 0 (ffi-callback busy-main ((b c-ptr)) -> c-ptr) b) 0) (await-calls w 30000) -1))))
+
+  ;; Stops and joins the busy thread of a (block . calls) pair.
+  (def busy-stop ((busy (pair int int))) -> bool (!io !ffi)
+    (let* ((b (car busy)) (w (ffi-read-ptr b 40)))
+      (ffi-atomic-store-rel-i64! w 0 1)
+      (if (< (cdr busy) 0) t (join-all b 0 1 "busy thread"))
+      (free-req (ffi-read-ptr b 16)) (ffi-free-buf w 16) (ffi-free-buf b 96)
+      t))
+
+  (def- storm-threads () -> i64 4)
+  (def- storm-forks () -> i64 40)
+
+  ;; Spins until every storm thread is ready; nil when a sibling could not be created.
+  (def- storm-gate ((w int)) -> bool !ffi
+    (cond
+      ((not (= (ffi-atomic-load-acq-i64 w 8) 0)) nil)
+      ((>= (ffi-atomic-load-acq-i64 w 0) (storm-threads)) t)
+      (t (c-yield) (storm-gate w))))
+
+  ;; Forks k more children back to back, counting fresh / unusable / hung / failed exits.
+  (def- storm-loop ((b int) (k i64) (fresh i64) (unusable i64) (hung i64) (failed i64)) -> bool (!io !ffi !try)
+    (if (fx= k 0)
+      (progn (ffi-write-i64 b 56 unusable) (ffi-write-i64 b 64 hung) (ffi-write-i64 b 72 failed) (ffi-write-i64 b 48 fresh) t)
+      (let ((code (wait-child (start-child (ffi-read-ptr b 0) (ffi-read-ptr b 8) (ffi-read-ptr b 16) t 20) (+ b 80))) (r (fx- k 1)))
+        (cond
+          ((fx= code 0) (storm-loop b r (fx+ fresh 1) unusable hung failed))
+          ((fx= code 2) (storm-loop b r fresh (fx+ unusable 1) hung failed))
+          ((fx= code 142) (storm-loop b r fresh unusable (fx+ hung 1) failed))
+          (t (storm-loop b r fresh unusable hung (fx+ failed 1)))))))
+  (def- storm-main ((b int)) -> int (!io !ffi !try)
+    (let ((w (ffi-read-ptr b 40)))
+      (ffi-atomic-xadd-i64! w 0 1)
+      (if (storm-gate w) (storm-loop b (storm-forks) 0 0 0 0) nil)
+      0))
+  (def- start-storm ((p int) (w int) (i i64)) -> i64 !ffi
+    (let ((b (+ p (fx* 96 i))))
+      (cond
+        ((fx>= i (storm-threads)) i)
+        ((fx= (c-create (+ b 32) 0 (ffi-callback storm-main ((b c-ptr)) -> c-ptr) b) 0) (start-storm p w (fx+ i 1)))
+        (t (ffi-atomic-store-rel-i64! w 8 1) i))))
+
+  ;; Sum of result word off over n blocks, or -1 when a thread left it unset.
+  (def- sum-results ((p int) (off i64) (i i64) (n i64) (acc int)) -> int !ffi
+    (if (fx>= i n)
+      acc
+      (let ((v (ffi-read-i64 (+ p (fx* 96 i)) off))) (if (< v 0) -1 (sum-results p off (fx+ i 1) n (+ acc v))))))
+
+  ;; 4 threads x 40 concurrent forks. Returns #(ok fresh unusable hung failed); ok means that every thread started,
+  ;; joined and counted all of its children.
+  (def fork-storm ((a int) (rt int) (h int)) -> (vec any) (!io !ffi)
+    (let* ((w (ffi-alloc-buf 16)) (n (storm-threads)) (kit (new-kit h)) (p (blocks n a rt kit w)) (started (start-storm p w 0)))
+      (join-all p 0 started "fork-storm worker")
+      (let* ((fresh (sum-results p 48 0 n 0)) (un (sum-results p 56 0 n 0)) (hung (sum-results p 64 0 n 0))
+             (failed (sum-results p 72 0 n 0)))
+        (free-kit kit) (ffi-free-buf p (fx* 96 n)) (ffi-free-buf w 16)
+        (vec (and (fx= started n) (>= fresh 0) (= (+ (+ fresh un) (+ hung failed)) (fx* n (storm-forks)))) fresh un hung failed))))
+
+  ;; PING thread: 200 PINGs with distinct req_ids; a reply meant for another thread means calls were not excluded.
+  (def- burst-loop ((b int) (i i64) (bad i64)) -> i64 (!io !ffi)
+    (if (fx>= i 200)
+      bad
+      (let* ((id (str (fx+ (fx* 1000 (fx+ (ffi-read-i64 b 24) 1)) (fx+ i 1))))
+             (r (send (ffi-read-ptr b 0) (ffi-read-ptr b 8) (cat "V1 " id " PING") 128)))
+        (burst-loop b (fx+ i 1) (if (and (fx= (at r 0) 0) (equal (at r 1) (cat "OK " id " PONG\n"))) bad (fx+ bad 1))))))
+  (def- burst-main ((b int)) -> int (!io !ffi) (ffi-write-i64 b 48 (burst-loop b 0 0)) 0)
+  (def- start-burst ((p int) (i i64)) -> i64 !ffi
+    (let ((b (+ p (fx* 96 i))))
+      (if (and (fx< i (storm-threads)) (fx= (c-create (+ b 32) 0 (ffi-callback burst-main ((b c-ptr)) -> c-ptr) b) 0))
+        (start-burst p (fx+ i 1))
+        i)))
+
+  ;; 4 threads x 200 PINGs; returns the number of wrong replies, or -1 when a thread did not start or finish.
+  (def ping-burst ((a int) (rt int)) -> int (!io !ffi)
+    (let* ((n (storm-threads)) (p (blocks n a rt 0 0)) (started (start-burst p 0)))
+      (join-all p 0 started "PING burst worker")
+      (let ((bad (sum-results p 48 0 n 0))) (ffi-free-buf p (fx* 96 n)) bad)))
+
+  ;; State of the linked runtime's entry-point mutex (the link globalizes the two static symbols): #(unlocked idle parent),
+  ;; where idle means no owner and a zero user count (glibc's __owner at 8 and __nusers at 12; t elsewhere) and parent
+  ;; means the process never marked itself a fork() child. nil when a symbol is missing.
+  (def mutex-state () -> any !ffi
+    (let ((mu (c-dlsym 0 "g_ffi_mu")) (st (c-dlsym 0 "g_ffi_fork_state")))
+      (if (or (= mu 0) (= st 0))
+        nil
+        (let ((free (fx= (c-trylock mu) 0)))
+          (if free (c-unlock mu) nil)
+          (vec free
+               (or (= (c-dlsym 0 "gnu_get_libc_version") 0) (and (fx= (abi-field "__data.__owner" mu) 0) (fx= (abi-field "__data.__nusers" mu) 0)))
+               (fx= (ffi-read-i32 st 0) 0))))))
+
+  ;; ---- Signals ----
+
+  ;; True on AArch64.
+  (def- a64? () -> bool !ffi
+    (let* ((u (c-calloc 1 (abi-const "sizeof(struct utsname)"))) (_r (c-uname u)) (m (b/c-string (+ u (abi-off "machine")))))
+      (c-free u)
+      (equal m "aarch64")))
+
+  ;; Sets what the reporting handler prints (at most 511 bytes) and the status (at most 7) that it ends the process with, in one
+  ;; word (m13_r67_signals.als). The block of the text links to the previous one, so that no handler can read freed memory.
+  (def report! ((text str) (code i64)) -> bool !ffi
+    (let* ((n (if (fx< (len text) 511) (len text) 511)) (p (c-malloc (fx+ 8 n))))
+      (ffi-write-ptr p 0 (c-report-last))
+      (ffi-write-bytes (+ p 8) n (sub text 0 n))
+      (c-sig-report p (+ (+ p 8) (fx+ (fxshl n 48) (fxshl code 57))))
+      t))
+
+  ;; Address of handler name in this executable. NULL would mean SIG_DFL, so a missing symbol (no -rdynamic) is an error.
+  (def- handler ((name str)) -> int !ffi
+    (let ((p (c-dlsym 0 name))) (if (= p 0) (error (cat "dlsym " name ": " (dl-error))) p)))
+
+  ;; Installs the reporting handler for sig.
+  (def- on-fatal! ((sig i64)) -> bool !ffi
+    (init-handlers!)
+    (on-signal sig (handler "r67_on_fatal")))
+  (def- init-handlers! () -> i64 !ffi
+    (if (a64?)
+      (c-sig-init (abi-const "__NR_write" "__linux__ && __aarch64__") (abi-const "__NR_exit_group" "__linux__ && __aarch64__"))
+      (c-sig-init (abi-const "__NR_write" "__linux__ && __x86_64__") (abi-const "__NR_exit_group" "__linux__ && __x86_64__"))))
+
+  ;; Installs the reporting handler as the host's own SIGBUS handler.
+  (def fatal-sigbus! () -> bool !ffi (on-fatal! (abi-const "SIGBUS")))
+
+  ;; Arms the parent watchdog (secs > 0) or disarms it: a call that never returns means the entry-point mutex was left locked.
+  (def watchdog! ((case-name str) (what str) (secs i64)) -> bool !ffi
+    (if (fx> secs 0)
+      (progn (report! (cat "[FAIL] " case-name ": " what " (hung: the entry-point mutex was left locked)\n") 4) (on-fatal! (abi-const "SIGALRM")))
+      nil)
+    (c-alarm secs)
+    t)
+
+  ;; Installs the host application's SIGBUS handler.
+  (def host-sigbus! () -> bool !ffi (on-signal (abi-const "SIGBUS") (handler "r67_on_host_bus")))
+
+  ;; True iff the current SIGBUS disposition is the host application's handler.
+  (def host-sigbus? () -> bool !ffi
+    (let* ((sa (c-calloc 1 (abi-const "sizeof(struct sigaction)"))) (rc (c-sigaction (abi-const "SIGBUS") 0 sa)) (h (abi-field "sa_handler" sa)))
+      (c-free sa)
+      (and (fx= rc 0) (= h (handler "r67_on_host_bus")))))
+
+  ;; Forks a child that raises SIGBUS (status 0 iff the host handler ran) or, without raise-bus, exits at once.
+  (def fork-sigbus-child ((raise-bus bool)) -> i64 !ffi
+    (let ((pid (c-fork)))
+      (if (fx= pid 0)
+        (progn (if raise-bus (c-raise (abi-const "SIGBUS")) 0) (c-exit (if (or (not raise-bus) (> (c-host-hits) 0)) 0 7)) 1)
+        (wait-main pid))))
+
+  ;; ---- Planted faults: the reviewed failures that a C harness under a sanitizer catches. Each stands in for one entry point of
+  ;; the bound table, calls the real one and then misbehaves; m13_bug_swarm_opus_rev2_r67_test.aln requires the harness to fail. ----
+
+  ;; Writes one word after the reply length, one after that, and one byte after the reply buffer.
+  (def- bad-rpc ((st int) (line int) (n int) (out int) (cap int) (got int) (where i64)) -> i64 !ffi
+    (let ((rc (call-abi "rpc" (c-real) st line n out cap got)))
+      (if (fx= where 0) (ffi-write-u8 (+ out cap) 0 0) (ffi-write-u64 got (fx* 8 where) 0))
+      rc))
+  (def- bad-rpc-reply ((st int) (line int) (n int) (out int) (cap int) (got int)) -> i64 !ffi (bad-rpc st line n out cap got 0))
+  (def- bad-rpc-len1 ((st int) (line int) (n int) (out int) (cap int) (got int)) -> i64 !ffi (bad-rpc st line n out cap got 1))
+  (def- bad-rpc-len2 ((st int) (line int) (n int) (out int) (cap int) (got int)) -> i64 !ffi (bad-rpc st line n out cap got 2))
+
+  ;; Moves the exported shape, or the returned descriptor, to an address that is not aligned to 8 bytes.
+  (def- bad-dlpack ((st int) (h int) (nd i64) (shape int) (out int) (whole bool)) -> i64 !ffi
+    (let ((rc (call-abi "dlpack_export" (c-real) st h nd shape out)))
+      (if (fx= rc 0)
+        (let* ((m (ffi-read-ptr out 0)) (n (if whole (abi-const "sizeof(RtDLManagedTensor)") (fx* 8 nd)))
+               (to (+ (ffi-alloc-buf 128) (if whole 4 1))))
+          (ffi-memcpy to (if whole m (abi-field "dl_tensor.shape" m)) n)
+          (if whole (ffi-write-ptr out 0 to) (ffi-write-ptr m (abi-off "dl_tensor.shape") to)))
+        nil)
+      rc))
+  (def- bad-dlpack-shape ((st int) (h int) (nd i64) (shape int) (out int)) -> i64 !ffi (bad-dlpack st h nd shape out nil))
+  (def- bad-dlpack-block ((st int) (h int) (nd i64) (shape int) (out int)) -> i64 !ffi (bad-dlpack st h nd shape out t))
+
+  ;; Puts the fault called name into table a; nil when there is no such fault.
+  (def mutate! ((a int) (name str)) -> bool !ffi
+    (cond
+      ((equal name "reply") (plant a 24 (ffi-callback bad-rpc-reply ((st c-ptr) (line c-ptr) (n u64) (out c-ptr) (cap u64) (got c-ptr)) -> i32)))
+      ((equal name "length") (plant a 24 (ffi-callback bad-rpc-len1 ((st c-ptr) (line c-ptr) (n u64) (out c-ptr) (cap u64) (got c-ptr)) -> i32)))
+      ((equal name "length2") (plant a 24 (ffi-callback bad-rpc-len2 ((st c-ptr) (line c-ptr) (n u64) (out c-ptr) (cap u64) (got c-ptr)) -> i32)))
+      ((equal name "shape") (plant a 72 (ffi-callback bad-dlpack-shape ((st c-ptr) (h u64) (nd i32) (shape c-ptr) (out c-ptr)) -> i32)))
+      ((equal name "descriptor") (plant a 72 (ffi-callback bad-dlpack-block ((st c-ptr) (h u64) (nd i32) (shape c-ptr) (out c-ptr)) -> i32)))
+      (t nil)))
+  (def- plant ((a int) (slot i64) (f int)) -> bool !ffi (c-real-set (ffi-read-ptr a slot)) (ffi-write-ptr a slot f) t)
+
+  ;; ---- Callee-saved registers (x86-64). A C function must return with rbx, rbp and r12-r15 as it found them. Compiled callers
+  ;; notice a violation only when they happen to keep a value there, so the probe checks all six (see m13_r67_signals.als). ----
+
+  ;; Offsets in ucontext_t of the callee-saved registers and of the six argument registers.
+  (def- saved-regs () -> (list i64)
+    (list (abi-off "uc_mcontext.gregs[REG_RBX]") (abi-off "uc_mcontext.gregs[REG_RBP]") (abi-off "uc_mcontext.gregs[REG_R12]") (abi-off "uc_mcontext.gregs[REG_R13]") (abi-off "uc_mcontext.gregs[REG_R14]") (abi-off "uc_mcontext.gregs[REG_R15]")))
+  (def- arg-regs () -> (list i64)
+    (list (abi-off "uc_mcontext.gregs[REG_RDI]") (abi-off "uc_mcontext.gregs[REG_RSI]") (abi-off "uc_mcontext.gregs[REG_RDX]") (abi-off "uc_mcontext.gregs[REG_RCX]") (abi-off "uc_mcontext.gregs[REG_R8]") (abi-off "uc_mcontext.gregs[REG_R9]")))
+
+  ;; Bit set of the word indexes of registers xs.
+  (def- reg-bits ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (reg-bits (cdr xs) (fxor acc (fxshl 1 (fx/ (car xs) 8))))))
+  ;; Known value of the register at offset off. Both halves are non-zero, so a cleared upper half shows.
+  (def- known ((off i64)) -> i64 (fx+ 190740688837171712 (fx/ off 8)))
+  (def- put-known ((ctx int) (xs (list i64))) -> bool !ffi
+    (if (null xs) t (progn (ffi-write-i64 ctx (car xs) (known (car xs))) (put-known ctx (cdr xs)))))
+  (def- put-args ((ctx int) (regs (list i64)) (xs (list int))) -> bool !ffi
+    (if (null xs) t (progn (ffi-write-u64 ctx (car regs) (car xs)) (put-args ctx (cdr regs) (cdr xs)))))
+
+  ;; Probe memory: three 1 KiB contexts (the caller's, the call's, the control's) and an 8 MiB stack. The last word of the first
+  ;; KiB collects the damaged table words. No code is ever mapped at address 16.
+  (def- stack-size () -> i64 8388608)
+  (def- return-addr () -> i64 16)
+
+  ;; Prepares context ctx to run the function at fn with args, returning to return-addr.
+  (def- call-ctx ((ctx int) (stack int) (fn int) (args (list int))) -> bool !ffi
+    (c-getcontext ctx)
+    (put-known ctx (saved-regs))
+    (put-args ctx (arg-regs) args)
+    (let ((sp (- (* 16 (/ (+ stack (stack-size)) 16)) 8)))
+      (ffi-write-i64 sp 0 (return-addr))
+      (ffi-write-u64 ctx (abi-off "uc_mcontext.gregs[REG_RSP]") sp)
+      (ffi-write-u64 ctx (abi-off "uc_mcontext.gregs[REG_RIP]") fn))
+    t)
+
+  ;; Calls fn with args in the probe; returns #(damaged-registers return-value).
+  (def- probe ((mem int) (fn int) (args (list int))) -> (vec int) !ffi
+    (let ((ctx (+ mem 1024)))
+      (call-ctx ctx (+ mem 3072) fn args)
+      (c-ret-arm (fxor (fxor (fx/ (abi-off "uc_mcontext.gregs[REG_RIP]") 8) (fxshl (fx/ (abi-off "uc_mcontext.gregs[REG_RSP]") 8) 8))
+                        (fxor (fxshl (fx/ (abi-off "uc_mcontext.gregs[REG_RAX]") 8) 16) (fxshl (fx/ (abi-off "uc_mcontext.gregs[REG_RDI]") 8) 24)))
+                 (reg-bits (saved-regs) 0) (known 0) (return-addr) (handler "setcontext") mem)
+      (c-swapcontext mem ctx)
+      (vec (c-ret-damage) (c-ret-value))))
+
+  ;; Calls table word slot of a in the probe and returns its value; damage sets bit slot in the collecting word.
+  (def- probed ((mem int) (a int) (slot i64) (args (list int))) -> int !ffi
+    (let ((r (probe mem (ffi-read-ptr a (fx* 8 slot)) args)))
+      (if (= (at r 0) 0) nil (ffi-write-i64 mem 1016 (fxor (ffi-read-i64 mem 1016) (fxshl 1 slot))))
+      (at r 1)))
+
+  ;; Number of callee-saved registers xs whose change the probe does not report exactly: setcontext() plays a C function that
+  ;; returns with one register changed.
+  (def- blind ((mem int) (xs (list i64)) (n i64)) -> i64 !ffi
+    (if (null xs)
+      n
+      (let ((ctx (+ mem 2048)))
+        (call-ctx ctx (+ mem 3072) (return-addr) nil)
+        (ffi-write-i64 ctx (car xs) 7)
+        (let ((r (probe mem (handler "setcontext") (list ctx))))
+          (blind mem (cdr xs) (if (= (at r 0) (reg-bits (list (car xs)) 0)) n (fx+ n 1)))))))
+
+  ;; One call of every bound entry point in the probe: a session with a six-element tensor. True iff the calls succeeded.
+  (def- probe-session ((mem int) (a int)) -> bool (!io !ffi)
+    (let* ((be (b/blk-cstr "cpu")) (q (new-req "V1 1 PING" 128)) (six (b/blk-zero 24)) (slot (b/blk-zero 8)) (wide (b/blk-zero 48))
+           (rt (probed mem a 1 (list be 2)))
+           (up (probed mem a 4 (list rt (abi-const "RT_FFI_F32") six 6 slot))) (h (ffi-read-u64 slot 0))
+           (ping (probed mem a 3 (list rt (ffi-read-ptr q 0) (ffi-read-i64 q 8) (ffi-read-ptr q 16) (ffi-read-i64 q 24) (ffi-read-ptr q 32))))
+           (rest (list (probed mem a 6 (list rt slot 0 0)) (probed mem a 10 (list rt h six 24)) (probed mem a 11 (list rt h six 24 slot))
+                       (probed mem a 12 (list rt h six 6 slot)) (probed mem a 13 (list rt h wide 6 slot))
+                       (probed mem a 9 (list rt h 1 0 slot))))
+           (m (ffi-read-ptr slot 0)) (ok (dl-ok? m 1)))
+      (probed mem a 7 (list rt)) (probed mem a 8 nil)
+      (if ok (dl-delete m) nil)
+      (let ((last (list (probed mem a 5 (list rt h)) (probed mem a 2 (list rt)))))
+        (b/blk-free-cstr be "cpu" "the backend name") (free-req q) (b/blk-free six "a tensor") (b/blk-free slot "an out-parameter")
+        (b/blk-free wide "a tensor")
+        (and (not (= rt 0)) ok (all-zero? (cons up (cons ping (append rest last))))))))
+
+  ;; True iff every 32-bit status in xs is 0; C leaves the upper half of the return register undefined.
+  (def- all-zero? ((xs (list int))) -> bool (or (null xs) (and (= (mod (car xs) 4294967296) 0) (all-zero? (cdr xs)))))
+
+  ;; Names of the entry points whose table word (counted from i) has its bit in bits, from names.
+  (def- damaged ((bits i64) (i i64) (names (list str))) -> str
+    (if (null names)
+      ""
+      (cat (if (fx= (fxand (fxshr bits i) 1) 1) (cat " alien_ml_ffi_" (car names)) "") (damaged bits (fx+ i 1) (cdr names)))))
+
+  ;; Checks all entry points of table a: #(supported blind-registers session-ok damaged-entry-points).
+  (def register-probe ((a int)) -> (vec any) (!io !ffi)
+    (if (a64?)
+      (vec nil 0 t "")
+      (let ((mem (c-malloc (fx+ 3072 (stack-size)))))
+        (init-handlers!)
+        (on-signal (abi-const "SIGSEGV") (handler "r67_on_return"))
+        (let ((n (blind mem (saved-regs) 0)))
+          (ffi-write-i64 mem 1016 0)
+          (let* ((ok (probe-session mem a)) (bits (ffi-read-i64 mem 1016)))
+            (on-signal (abi-const "SIGSEGV") 0)
+            (c-free mem)
+            (vec t n ok (damaged bits 1 (api-names)))))))))

@@ -1,0 +1,39 @@
+;;; tests/ml/cpu_fuzz_host.aln -- Host program of the CPU fuzz suite (built by tests/ml/cpu/run_cpu_fuzz.aln).
+;;;
+;;; Drives the C-ABI library cpu_fuzz_cabi_test.aln the way a C program does: it initializes the library, runs the suite,
+;;; runs each multi-thread GEMM worker on its own pthread, detaches every thread and shuts the library down, and exits with
+;;; 2 when any lifecycle call fails. It is a second --lib object with its own runtime (--lib-tc=r15 --lib-prefix h_), so
+;;; these calls can be made from outside the library; the link names cpu_fuzz_host_main main.
+;;;
+;;;   harness_<mode> <lib> [threads]      threads: 1..1024, default 4
+
+(extern-c lib-init "alien_lib_init" () -> i32)
+(extern-c lib-detach "alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "alien_lib_shutdown" () -> i32)
+(extern-c gemm-worker "al_mt_gemm_worker" ((arg c-ptr)) -> i32)
+(extern-c fuzz-main "al_cpu_fuzz_main" ((threads i32) (worker (c-fn ((arg c-ptr)) -> c-ptr))) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; Thread body: one library worker call, then this thread's detach from the library, which must succeed.
+(def worker-main ((arg int)) -> int !ffi
+  (gemm-worker arg)
+  (if (fx= (lib-detach) 0) nil (c-exit 2))
+  0)
+
+;; Value of the decimal string s, or -1 when it is empty, longer than 4 digits or has another character.
+(def- parse-count ((s str) (i i64) (acc i64)) -> i64
+  (cond
+    ((or (fx= (len s) 0) (fx> (len s) 4)) -1)
+    ((fx= i (len s)) acc)
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (parse-count s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+    (t -1)))
+
+;; The C entry point: the suite's status, or 2 on a bad thread count or a failed lifecycle call.
+(def host-main ((argc i64) (argv int)) -> i64 !ffi
+  (let ((threads (if (fx< argc 3) 4 (parse-count (or (ffi-read-cstr (ffi-read-ptr argv 16) 16) "") 0 0))))
+    (if (or (fx< threads 1) (fx> threads 1024) (not (fx= (lib-init) 0)))
+      2
+      (let ((rc (fuzz-main threads (ffi-callback worker-main ((arg c-ptr)) -> c-ptr))))
+        (if (and (fx= (lib-detach) 0) (fx= (lib-shutdown) 0)) rc 2)))))
+
+(export-c "cpu_fuzz_host_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 2)

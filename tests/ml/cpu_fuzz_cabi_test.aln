@@ -8,6 +8,9 @@
 ;;;   4. Zero active_handles leak check
 ;;;   5. Deterministic 64-bit FNV-1a output digest via Typed Alien-S for cross-ISA parity checking
 
+(import ffi_blocks :only (blk-cstr blk-free-cstr))
+(import rt_ffi_abi :only (extern-abi abi-const))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-sqrt "sqrt" ((x f64)) -> f64)
@@ -21,10 +24,11 @@
 (extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
 (extern-c c-exit "_exit" ((code i32)) -> void)
 
-(extern-c cf-sys-info "cf_sys_info" ((out c-ptr)) -> void)
-(extern-c cf-errno "cf_errno" () -> i32)
-(extern-c cf-wait-sigsegv "cf_wait_sigsegv" ((st i32)) -> i32)
-(extern-c cf-mt-spawn-join "cf_mt_spawn_join" ((nt i32) (args c-ptr) (stride u64)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
 
 (extern-c s-fnv1a-init "cf_s_fnv1a_init" ((st c-ptr) (slen i64)) -> i64)
 (extern-c s-fnv1a-feed "cf_s_fnv1a_feed" ((st c-ptr) (slen i64) (buf c-ptr) (n i64)) -> i64)
@@ -35,21 +39,23 @@
 (extern-c s-fmt-mt-cmd "cf_s_fmt_mt_gemm_cmd" ((dst c-ptr) (dlen i64) (params c-ptr) (plen i64)) -> i64)
 (extern-c s-parse-ok-h "cf_s_parse_ok_handle" ((resp c-ptr) (rlen i64) (oh c-ptr) (olen i64)) -> i64)
 
-(extern-c ffi-create "alien_ml_ffi_create" ((be c-str) (thr i32)) -> c-ptr)
-(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
-(extern-c ffi-rpc "alien_ml_ffi_rpc" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
-(extern-c ffi-upload-f32 "alien_ml_ffi_upload_f32" ((st c-ptr) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
-(extern-c ffi-upload "alien_ml_ffi_upload" ((st c-ptr) (dt i32) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
-(extern-c ffi-download-f32 "alien_ml_ffi_download_f32" ((st c-ptr) (h u64) (dst c-ptr) (n i64) (og c-ptr)) -> i32)
-(extern-c ffi-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (onb c-ptr)) -> i32)
-(extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
-(extern-c ffi-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
-(extern-c ffi-last-err "alien_ml_ffi_last_error" () -> c-ptr)
+;; The C ABI of ext/ml/rt_ffi_api.h, from the table that rt_ffi_abi_check.aln compiles against it.
+(extern-abi ffi-create "create")
+(extern-abi ffi-destroy "destroy")
+(extern-abi ffi-rpc "rpc")
+(extern-abi ffi-upload-f32 "upload_f32")
+(extern-abi ffi-upload "upload")
+(extern-abi ffi-download-f32 "download_f32")
+(extern-abi ffi-download "download")
+(extern-abi ffi-free "free")
+(extern-abi ffi-stats "stats")
+(extern-abi ffi-last-err "last_error")
 
 ;; State layout inside ctx (16 x i64 = 128 bytes):
 ;;   0: pass        8: fail       16: total      24: req_id
 ;;  32: digest(u64) 40: mt_rid    48..64: rng(16B)
 ;;  64: rpc_buf(1M) 72: scratch   80: sys_info   88: cmd_buf(8K)
+;;  96: C function that runs one MT-GEMM worker on a new pthread
 
 ;; Checked calloc wrapper failing closed on OOM.
 (def- alloc! ((n i64) (sz i64) (what str)) -> int (!io !ffi)
@@ -64,6 +70,17 @@
 ;; Rounds f64 value x to exact IEEE-754 binary32 and widens back to f64.
 (def- to-f32 ((x f64)) -> f64
   (f32-bits->f64 (f64->f32-bits x)))
+
+;; Fills the 7 i64 words of sys_info: page size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, MAP_FAILED, whether
+;; an ASan or TSan runtime is linked in, PROT_NONE and EINTR (Linux values; the suite runs only there).
+(def- sys-info! ((si int)) -> any !ffi
+  (ffi-write-i64 si 0 (c-sysconf (abi-const "_SC_PAGESIZE")))
+  (ffi-write-i64 si 8 (abi-const "PROT_READ | PROT_WRITE"))
+  (ffi-write-i64 si 16 (abi-const "MAP_PRIVATE | MAP_ANONYMOUS"))
+  (ffi-write-i64 si 24 (abi-const "(int64_t)MAP_FAILED"))
+  (ffi-write-i64 si 32 (if (and (= (c-dlsym 0 "__asan_init") 0) (= (c-dlsym 0 "__tsan_init") 0)) 0 1))
+  (ffi-write-i64 si 40 (abi-const "PROT_NONE"))
+  (ffi-write-i64 si 48 (abi-const "EINTR")))
 
 ;; Allocates and initializes harness context (PRNG, counters, FNV-1a digest, sys_info, RPC buffers).
 (def- ctx-new! () -> int (!io !ffi)
@@ -81,7 +98,7 @@
     (ffi-write-ptr ctx 72 sc)
     (ffi-write-ptr ctx 80 si)
     (ffi-write-ptr ctx 88 cbuf)
-    (cf-sys-info si)
+    (sys-info! si)
     (if (not (fx= (s-fnv1a-init (+ ctx 32) 8) 0)) (error "fnv1a init failed") nil)
     (if (not (fx= (s-rng-init (+ ctx 48) 16) 0)) (error "rng init failed") nil)
     ctx))
@@ -184,7 +201,7 @@
 ;; Loops waitpid on pid while interrupted by EINTR.
 (def- waitpid-eintr! ((pid i64) (st-p int) (eintr i64)) -> i64 !ffi
   (let ((wr (c-waitpid pid st-p 0)))
-    (if (and (fx< wr 0) (fx= (cf-errno) eintr))
+    (if (and (fx< wr 0) (fx= (ffi-read-i32 (c-errno) 0) eintr))
       (waitpid-eintr! pid st-p eintr)
       wr)))
 
@@ -207,7 +224,7 @@
                   (_z (ffi-write-i32 st-p 0 0))
                   (wr (waitpid-eintr! pid st-p eintr))
                   (st (ffi-read-i32 st-p 0))
-                  (ok (and (fx= wr pid) (fx= (cf-wait-sigsegv st) 1))))
+                  (ok (and (fx= wr pid) (fx= (fxand st 127) (abi-const "SIGSEGV")))))
              (guard-free! g)
              (check! ctx "guard_alloc OOB triggers SIGSEGV" ok)
              nil)))))))
@@ -226,7 +243,7 @@
              (sc (ffi-read-ptr ctx 72))
              (_zl (ffi-write-u64 sc 16 0))
              (rc (ffi-rpc st cbuf n rbuf 1048576 (+ sc 16))))
-        (if (and (fx< rc 0) (not (fx= rc -5)))
+        (if (and (fx< rc 0) (not (fx= rc (abi-const "RT_FFI_E_RPC"))))
           (progn (print-err (cat "  RPC FAIL rc=" (str rc) " cmd='" cmd "' err='" (last-err) "'")) 0)
           (let* ((olen (ffi-read-i64-fx sc 16))
                  (cap (if (fx< olen 1048576) olen 1048576))
@@ -394,8 +411,8 @@
          (ap (nth 0 ga)) (bp (nth 0 gb))
          (_fa (fill-rand-f64! ctx ap 0 (fx* m k)))
          (_fb (fill-rand-f64! ctx bp 0 (fx* k n)))
-         (ha (upload-raw! ctx st 1 ap (fx* m k)))
-         (hb (upload-raw! ctx st 1 bp (fx* k n))))
+         (ha (upload-raw! ctx st (abi-const "RT_FFI_F64") ap (fx* m k)))
+         (hb (upload-raw! ctx st (abi-const "RT_FFI_F64") bp (fx* k n))))
     (if (or (= ha 0) (= hb 0))
       (progn (free-h! st ha) (free-h! st hb) (guard-free! ga) (guard-free! gb) (check! ctx label nil) nil)
       (let ((hc (rpc-ok-handle! ctx st (cat "GEMM " (str ha) " " (str hb) " "
@@ -863,7 +880,28 @@
     (free-h! st hb)
     0))
 
-;; C-ABI export for OS pthread worker trampoline.
+;; Starts one pthread per 96-byte slot i .. nt-1, storing its pthread_t in th; returns how many started.
+(def- spawn-mt! ((worker int) (args int) (th int) (i i64) (nt i64)) -> i64 !ffi
+  (if (and (fx< i nt) (fx= (c-create (+ th (fx* i 8)) 0 worker (+ args (fx* i 96))) 0))
+    (spawn-mt! worker args th (fx+ i 1) nt)
+    i))
+
+;; Joins threads i .. n-1. A failed join may leave a worker running on freed memory, so it ends the process.
+(def- join-mt! ((th int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (c-join (ffi-read-u64 th (fx* i 8)) 0) 0) (join-mt! th (fx+ i 1) n))
+    (t (c-exit 2) nil)))
+
+;; Runs the worker on nt concurrent pthreads; returns t iff all of them started.
+(def- spawn-join-mt! ((ctx int) (nt i64) (args int)) -> bool (!io !ffi)
+  (let* ((th (alloc! nt 8 "pthread_t"))
+         (n (spawn-mt! (ffi-read-ptr ctx 96) args th 0 nt)))
+    (join-mt! th 0 n)
+    (c-free th)
+    (fx= n nt)))
+
+;; C-ABI export called on each worker pthread.
 (export-c "al_mt_gemm_worker" mt-gemm-worker ((arg c-ptr)) -> i32)
 
 ;; Fills deterministic MT-GEMM inputs A[i]=i*0.001+tid*0.1, B[i]=i*0.0007-tid*0.05.
@@ -933,7 +971,7 @@
   (let ((label (cat "MT-GEMM " (str nt) "T M=" (str m) " N=" (str n) " K=" (str k)))
         (args (alloc! nt 96 "mtArgs")))
     (prep-mt-args! ctx st args 0 nt m n k)
-    (let* ((disp-ok (fx= (cf-mt-spawn-join nt args 96) 0))
+    (let* ((disp-ok (spawn-join-mt! ctx nt args))
            (all-ok (verify-mt-args! args 0 nt m n k label disp-ok)))
       (c-free args)
       (check! ctx label all-ok)
@@ -1045,15 +1083,18 @@
     (print "\n--- Multi-thread stress (f64 parity) ---")
     (sweep-mt! ctx st (list 1 2 4 8 16))))
 
-;; Main C-ABI entrypoint: runs all CPU fuzz suites and returns 0 iff 0 failed.
-(def cpu-fuzz-main ((threads-in i64)) -> i64 (!io !ffi)
+;; Main C-ABI entrypoint: runs all CPU fuzz suites, with worker as the pthread body of the multi-thread stress, and
+;; returns 0 iff 0 failed.
+(def cpu-fuzz-main ((threads-in i64) (worker int)) -> i64 (!io !ffi)
   (let ((threads (if (fx>= threads-in 1) threads-in 4))
         (ctx (ctx-new!)))
+    (ffi-write-ptr ctx 96 worker)
     (print "=== W11-L6 CPU Fuzz Harness ===")
     (print (cat "Threads: " (str threads)))
     (print "\n--- Guard-page SIGSEGV self-test ---")
     (run-guard-sigsegv-test! ctx)
-    (let ((st (ffi-create "cpu" threads)))
+    (let* ((be (blk-cstr "cpu")) (st (ffi-create be threads)))
+      (blk-free-cstr be "cpu" "the backend name")
       (if (= st 0)
         (progn (print-err (cat "alien_ml_ffi_create failed: " (last-err))) (ctx-free! ctx) 1)
         (let ((h0 (active-handles! ctx st)))
@@ -1075,5 +1116,5 @@
             (ctx-free! ctx)
             (if (fx> fail 0) 1 0)))))))
 
-;; C-ABI export invoked by the thin C11 launcher shim.
-(export-c "al_cpu_fuzz_main" cpu-fuzz-main ((threads i32)) -> i32)
+;; C-ABI export invoked by cpu_fuzz_host.aln.
+(export-c "al_cpu_fuzz_main" cpu-fuzz-main ((threads i32) (worker c-ptr)) -> i32 :on-error 2)

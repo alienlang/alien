@@ -1,0 +1,183 @@
+;;; tests/ml/fixtures/p8_vulkan_ffi_driver.aln -- Loads the real runtime library with dlopen() and tests Vulkan's
+;;; host-owned tensor contract (run by tests/ml/cpu/p8_vulkan_rt_test.aln and the macOS CI smoke step).
+;;;
+;;;   p8_vulkan_ffi_driver <libalien_ml_rt> auto-without-vulkan|require-unavailable|allow-live
+;;;
+;;; Prints P8_FFI_AUTO_PASSED, P8_FFI_UNAVAILABLE or P8_FFI_LIVE_PASSED and exits 0; the first failed check names itself on
+;;; stderr and exits 1. Status codes, signatures and struct offsets come from rt_ffi_abi.aln, which rt_ffi_abi_check.aln compiles
+;;; against ext/ml/rt_ffi_api.h. Every buffer and out-parameter is a guarded block of ffi_blocks.aln (exit 5 on a write past it).
+
+(import ffi_blocks :as b)
+(import rt_ffi_abi :only (call-abi call-field abi-field abi-const))
+
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+(extern-c c-uname "uname" ((out c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-alarm "alarm" ((secs u32)) -> u32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; Response capacity handed to every rpc call.
+(def- reply-cap () -> i64 16383)
+
+;; Ends the process with status 1, naming the failed check, unless ok.
+(def- check ((ok bool) (what str)) -> bool (!io !ffi)
+  (if ok t (progn (print-err (cat "FAIL: " what)) (c-exit 1) nil)))
+
+;; True when s contains sub.
+(def- has? ((s str) (sub str)) -> bool (fx>= (string-find s sub 0) 0))
+
+;; Address of alien_ml_ffi_<name>, which must resolve.
+(def- entry ((lib int) (name str)) -> int (!io !ffi)
+  (let ((p (c-dlsym lib (cat "alien_ml_ffi_" name)))) (check (not (= p 0)) (cat "dlsym alien_ml_ffi_" name)) p))
+
+;; Every entry point in names must resolve.
+(def- check-entries ((lib int) (names (list str))) -> bool (!io !ffi)
+  (if (null names) t (progn (entry lib (car names)) (check-entries lib (cdr names)))))
+
+;; RTLD_NOW | RTLD_LOCAL: RTLD_LOCAL is 0 on Linux and 4 on macOS (where 4 is not RTLD_NOLOAD).
+(def- dlopen-mode () -> i64 (!io !ffi)
+  (let ((u (ffi-alloc-buf (abi-const "sizeof(struct utsname)"))))
+    (check (fx= (c-uname u) 0) "uname")
+    (let ((name (b/c-string u)))
+      (ffi-free-buf u (abi-const "sizeof(struct utsname)"))
+      (if (equal name "Darwin") (abi-const "RTLD_NOW | RTLD_LOCAL" "__APPLE__") (abi-const "RTLD_NOW | RTLD_LOCAL" "__linux__")))))
+
+;; alien_ml_ffi_create(backend, 1), or 0.
+(def- create ((lib int) (backend str)) -> int (!io !ffi)
+  (let* ((be (b/blk-cstr backend)) (st (call-abi "create" (entry lib "create") be 1))) (b/blk-free-cstr be backend "the backend name") st))
+
+;; alien_ml_ffi_last_error().
+(def- last-error ((lib int)) -> str (!io !ffi) (b/c-string (call-abi "last_error" (entry lib "last_error"))))
+
+;; status must be RT_FFI_OK.
+(def- check-ok ((status i64) (what str)) -> bool (!io !ffi) (check (fx= status (abi-const "RT_FFI_OK")) (cat what ": status " (str status))))
+
+;; Sends one line, which must return RT_FFI_OK, and reads the reply as a C string (it ends at the first NUL).
+(def- rpc ((lib int) (st int) (line str)) -> str (!io !ffi)
+  (let* ((req (b/blk-bytes line)) (buf (b/blk (reply-cap))) (np (b/blk-zero 8))
+         (rc (call-abi "rpc" (entry lib "rpc") st req (len line) buf (reply-cap) np)) (n (ffi-read-u64 np 0)))
+    (check-ok rc (cat "rpc " line))
+    (check (<= n (reply-cap)) (cat "rpc " line ": reply length " (str n)))
+    (let* ((out (ffi-read-str buf n)) (nul (string-find out (bytes-byte 0) 0)))
+      (b/blk-free-input req line "the request line") (b/blk-free buf "the reply buffer") (b/blk-free np "the reply length")
+      (if (fx< nul 0) out (sub out 0 nul)))))
+
+;; Writes the f32 values xs from element i of p.
+(def- put-f32s ((p int) (i i64) (xs (list f64))) -> bool !ffi
+  (if (null xs) t (progn (ffi-write-f32 p (fx* 4 i) (car xs)) (put-f32s p (fx+ i 1) (cdr xs)))))
+
+;; Uploads three f32 values.
+(def- upload3 ((lib int) (st int) (xs (list f64))) -> int (!io !ffi)
+  (let ((src (b/blk 12)) (hp (b/blk-zero 8)))
+    (put-f32s src 0 xs)
+    (check-ok (call-abi "upload_f32" (entry lib "upload_f32") st src 3 hp) "upload_f32")
+    (let ((h (ffi-read-u64 hp 0))) (b/blk-free src "the uploaded values") (b/blk-free hp "the uploaded handle") h)))
+
+;; Tensor h must hold exactly the three values xs.
+(def- expect3 ((lib int) (st int) (h int) (xs (list f64))) -> bool (!io !ffi)
+  (let ((out (b/blk 12)) (np (b/blk-zero 8)))
+    (check-ok (call-abi "download_f32" (entry lib "download_f32") st h out 3 np) "download_f32")
+    (check (= (ffi-read-i64 np 0) 3) "download_f32 element count")
+    (check (and (f64= (ffi-read-f32 out 0) (nth 0 xs)) (f64= (ffi-read-f32 out 4) (nth 1 xs)) (f64= (ffi-read-f32 out 8) (nth 2 xs)))
+           (cat "GPU result " (str (ffi-read-f32 out 0)) " " (str (ffi-read-f32 out 4)) " " (str (ffi-read-f32 out 8))))
+    (b/blk-free out "the downloaded values") (b/blk-free np "the downloaded count")
+    t))
+
+;; A fork() child must be refused a Vulkan runtime: it has to exec rather than touch driver state copied at fork. The child's
+;; first step is the alarm that ends it if it hangs; the entry points, the backend name and its reference copy are ready before
+;; the fork, because driver threads that do not exist in the child may have held the locks of dlsym() and malloc(). The child
+;; checks the name itself, since the parent cannot see what was written to the child's copy.
+(def- check-fork ((lib int)) -> bool (!io !ffi)
+  (let* ((create-fn (entry lib "create")) (error-fn (entry lib "last_error")) (be (b/blk-cstr "vulkan")) (ref (b/blk-cstr "vulkan"))
+         (status (ffi-alloc-buf 8)) (pid (c-fork)))
+    (check (fx>= pid 0) "fork")
+    (if (fx= pid 0)
+      (progn (c-alarm 20)
+             (let ((refused (= (call-abi "create" create-fn be 1) 0)))
+               (b/blk-check be "the backend name")
+               (b/blk-same be ref 7 "the backend name")
+               (c-exit (if (and refused (has? (b/c-string (call-abi "last_error" error-fn)) "inherited across fork")) 0 1)))
+             nil)
+      (progn (check (fx= (c-waitpid pid status 0) pid) "waitpid")
+             (check (fx= (ffi-read-i32 status 0) 0) "fork child is refused with \"inherited across fork\"")
+             (b/blk-free-cstr be "vulkan" "the backend name") (b/blk-free ref "the reference name") (ffi-free-buf status 8)
+             t))))
+
+;; Exports x through DLPack: a CPU view, whose descriptor and three values are aligned as C requires.
+(def- export-pin ((lib int) (st int) (x int)) -> int (!io !ffi)
+  (let ((op (b/blk-zero 8)))
+    (check-ok (call-abi "dlpack_export" (entry lib "dlpack_export") st x 1 0 op) "dlpack_export")
+    (let ((pin (ffi-read-ptr op 0)))
+      (check (b/readable? pin (abi-const "sizeof(RtDLManagedTensor)") 8) "the DLPack descriptor is aligned to 8 bytes")
+      (check (fx= (abi-field "dl_tensor.device.device_type" pin) (abi-const "RT_FFI_DEVICE_CPU")) "DLPack device_type is CPU")
+      (check (b/readable? (abi-field "dl_tensor.data" pin) 12 4) "the DLPack data is aligned to 4 bytes")
+      (b/blk-free op "the exported descriptor pointer")
+      pin)))
+
+;; No DLPack export or detached buffer may remain. Each count has a block of its own.
+(def- check-no-exports ((lib int)) -> bool (!io !ffi)
+  (let ((p (b/blk 8)) (q (b/blk 8)) (r (b/blk 8)))
+    (ffi-write-i64 p 0 -1) (ffi-write-i64 q 0 -1) (ffi-write-i64 r 0 -1)
+    (check-ok (call-abi "dlpack_stats" (entry lib "dlpack_stats") p q r) "dlpack_stats")
+    (check (and (= (ffi-read-i64 p 0) 0) (= (ffi-read-i64 q 0) 0) (= (ffi-read-i64 r 0) 0)) "live DLPack exports or buffers remain")
+    (b/blk-free p "live_exports") (b/blk-free q "detached_buffers") (b/blk-free r "detached_bytes")
+    t))
+
+;; alien_ml_ffi_free and alien_ml_ffi_destroy must succeed.
+(def- free ((lib int) (st int) (h int)) -> bool (!io !ffi) (check-ok (call-abi "free" (entry lib "free") st h) "free"))
+(def- destroy ((lib int) (st int)) -> bool (!io !ffi) (check-ok (call-abi "destroy" (entry lib "destroy") st) "destroy"))
+
+;; Live device: a host write through the DLPack view must reach the GPU, and the view must outlive the runtime.
+(def- live ((lib int) (st int)) -> bool (!io !ffi)
+  (check-entries lib (list "upload_f32" "download_f32" "free" "dlpack_export" "dlpack_stats"))
+  (check-fork lib)
+  (let* ((x (upload3 lib st (list 1.0 2.0 3.0)))
+         (y (upload3 lib st (list 9.0 9.0 9.0)))
+         (pin (export-pin lib st x)))
+    (ffi-write-f32 (abi-field "dl_tensor.data" pin) 0 -2.0)
+    (check (fx= (string-find (rpc lib st (cat "V1 1 MTL_ADD " (str x) " " (str x) " " (str y) " 2")) "OK " 0) 0) "MTL_ADD reply")
+    (expect3 lib st y (list -4.0 4.0 9.0))
+    (free lib st y) (free lib st x)
+    (let ((info (rpc lib st "V1 2 INFO")))
+      (check (and (has? info "backend=vulkan ") (has? info " active_handles=0 ")
+                  (has? info " vulkan_active_handles=0 ") (has? info " vulkan_dispatches=1 ")) (cat "INFO: " info)))
+    (destroy lib st)
+    (check (f64= (ffi-read-f32 (abi-field "dl_tensor.data" pin) 0) -2.0) "the DLPack view outlives destroy")
+    (call-field "deleter" pin pin)
+    (check-no-exports lib)))
+
+;; "auto" without a Vulkan device falls back to another backend.
+(def- auto-backend ((lib int)) -> bool (!io !ffi)
+  (let ((st (create lib "auto")))
+    (check (not (= st 0)) "create auto")
+    (let ((info (rpc lib st "V1 1 INFO")))
+      (check (or (has? info "backend=cpu ") (has? info "backend=cuda ")) (cat "INFO: " info)))
+    (destroy lib st)))
+
+;; Runs the arm chosen by mode and returns its result marker.
+(def- run ((lib int) (mode str)) -> str (!io !ffi)
+  (check-entries lib (list "create" "last_error" "destroy" "rpc"))
+  (if (equal mode "auto-without-vulkan")
+    (progn (auto-backend lib) "P8_FFI_AUTO_PASSED")
+    (let ((st (create lib "vulkan")))
+      (if (= st 0)
+        (let ((e (last-error lib)))
+          (check (has? e "ERR_NO_VULKAN UNAVAILABLE:") (cat "create vulkan: " e))
+          (print-err e)
+          "P8_FFI_UNAVAILABLE")
+        (progn (check (equal mode "allow-live") "a Vulkan device is available") (live lib st) "P8_FFI_LIVE_PASSED")))))
+
+;; Entry: loads the library, runs one arm, unloads it.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (check (fx= (len args) 2) "usage: p8_vulkan_ffi_driver <libalien_ml_rt> auto-without-vulkan|require-unavailable|allow-live")
+    (let ((lib (c-dlopen (car args) (dlopen-mode))))
+      (check (not (= lib 0)) (if (= lib 0) (cat "dlopen: " (b/c-string (c-dlerror))) ""))
+      (let ((marker (run lib (nth 1 args))))
+        (check (fx= (c-dlclose lib) 0) "dlclose")
+        (print marker)
+        0))))

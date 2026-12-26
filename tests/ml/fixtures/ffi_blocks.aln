@@ -1,0 +1,87 @@
+;;; tests/ml/fixtures/ffi_blocks.aln -- Memory that the Alien hosts of the in-process ML runtime lend to C, and checked reads of
+;;; the memory that C lends to them.
+;;;
+;;; Every request line, reply buffer, tensor and out-parameter is a block of its own, so that a write past it is caught:
+;;;   - with FFI_EXACT_BLOCKS set (the ASan and Memcheck runs), a block is a malloc() of exactly its size, and the tool reports
+;;;     any access past it;
+;;;   - without it, a block has two guard words and 16 guard bytes in front and 64 guard bytes behind, checked when it is freed,
+;;;     on every host. The bytes behind also make a read past a request line or a shape change what the runtime sees.
+;;; A damaged guard ends the process with status 5, as a sanitizer would.
+
+(module ffi_blocks (export blk blk-zero blk-bytes blk-cstr blk-check blk-same blk-free blk-free-input blk-free-cstr readable? c-string env?)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
+  (extern-c c-exit "_exit" ((code i32)) -> void)
+
+  ;; Bytes in front of and behind a guarded block, and the value of the bytes next to it and of an uninitialized block.
+  (def- front () -> i64 32)
+  (def- behind () -> i64 64)
+  (def- filler () -> i64 165)
+  ;; The size n of a block as its first front word keeps it, with no zero bytes in front, and back; and the second front word.
+  (def- masked ((n i64)) -> i64 (fxxor n 190740690347121317))
+  (def- seal ((n i64)) -> i64 (fxxor n 81985529216486895))
+
+  ;; True iff environment variable name is set, without allocating.
+  (def env? ((name str)) -> bool !ffi (not (= (c-getenv name) 0)))
+
+  ;; True when blocks have exact malloc() sizes and no guards.
+  (def- exact? () -> bool !ffi (env? "FFI_EXACT_BLOCKS"))
+
+  ;; An uninitialized block of n bytes.
+  (def blk ((n i64)) -> int !ffi
+    (let* ((exact (exact?)) (m (c-malloc (if exact n (fx+ n (fx+ (front) (behind)))))))
+      (cond
+        ((and (= m 0) (fx> n 0)) (error "ffi_blocks: malloc failed"))
+        (exact m)
+        (t (ffi-memset m (filler) (fx+ n (fx+ (front) (behind))))
+           (ffi-write-i64 m 0 (masked n)) (ffi-write-i64 m 8 (seal n))
+           (+ m (front))))))
+
+  ;; A block of n zero bytes.
+  (def blk-zero ((n i64)) -> int !ffi (let ((p (blk n))) (ffi-memset p 0 n) p))
+
+  ;; A block holding the bytes of s, and one holding s and a NUL.
+  (def blk-bytes ((s str)) -> int !ffi (let ((p (blk (len s)))) (ffi-write-bytes p (len s) s) p))
+  (def blk-cstr ((s str)) -> int !ffi (blk-bytes (cat s (bytes-byte 0))))
+
+  ;; True iff bytes i .. n-1 of p still hold the filler.
+  (def- filler? ((p int) (i i64) (n i64)) -> bool !ffi
+    (cond ((fx>= i n) t) ((fx= (ffi-read-u8 p i) (filler)) (filler? p (fx+ i 1) n)) (t nil)))
+
+  ;; Ends the process unless the guards around block p, called what, are intact.
+  (def blk-check ((p int) (what str)) -> bool (!io !ffi)
+    (if (exact?)
+      t
+      (let* ((m (- p (front))) (w (ffi-read-i64 m 0)) (n (if (fixnump w) (masked w) nil)))
+        (if (and n (= (ffi-read-i64 m 8) (seal n)) (filler? m 16 (front)) (filler? (+ p n) 0 (behind)))
+          t
+          (progn (print-err (cat "[FATAL] the runtime wrote outside " what)) (c-exit 5) nil)))))
+
+  ;; Ends the process unless the n bytes at p, an input that C takes as const, still equal those at copy. Takes no lock.
+  (def blk-same ((p int) (copy int) (n i64) (what str)) -> bool (!io !ffi)
+    (if (fx= (c-memcmp p copy n) 0) t (progn (print-err (cat "[FATAL] the runtime changed " what)) (c-exit 5) nil)))
+
+  ;; Checks and frees block p.
+  (def blk-free ((p int) (what str)) -> bool (!io !ffi)
+    (blk-check p what)
+    (c-free (if (exact?) p (- p (front))))
+    t)
+
+  ;; Checks and frees block p, an input that held the bytes of s in front and must still hold them.
+  (def blk-free-input ((p int) (s str) (what str)) -> bool (!io !ffi)
+    (let ((c (blk-bytes s))) (blk-same p c (len s) what) (blk-free c what) (blk-free p what)))
+
+  ;; The same for a block made by blk-cstr, whose NUL must still be there too.
+  (def blk-free-cstr ((p int) (s str) (what str)) -> bool (!io !ffi) (blk-free-input p (cat s (bytes-byte 0)) what))
+
+  ;; True iff p, a pointer that C returned, is non-NULL and aligned to align bytes, so that n bytes there can be read with
+  ;; typed loads. The memcmp() is for ASan, which cannot see the loads of Alien code: its interceptor checks the n bytes.
+  (def readable? ((p int) (n i64) (align i64)) -> bool !ffi
+    (and (not (= p 0)) (= (mod p align) 0) (fx= (c-memcmp p p n) 0)))
+
+  ;; The C string at p ("" for NULL), at most 64 KiB; strlen() makes ASan check it.
+  (def c-string ((p int)) -> str !ffi
+    (if (or (= p 0) (= (c-strlen p) 0)) "" (or (ffi-read-cstr p 65536) ""))))

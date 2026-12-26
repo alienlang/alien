@@ -1,12 +1,14 @@
 ;;; tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.aln -- Pure-Alien lifecycle regressions of the in-process
 ;;; Alien-ML runtime (libalien_ml_rt.so, ext/ml/rt_ffi_api.h) for tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln.
 ;;;
-;;;   harness <case> <libalien_ml_rt.so> <scratch-dir>
+;;;   harness <case> <libalien_ml_rt.so | -> <scratch-dir> [planted-fault]
 ;;;
-;;; Linked with the thin C boundary tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.c, built against the shared library
-;;; through dlopen() and with -DR67_INPROC (the library source compiled in, so ASan+UBSan instrument the runtime).
+;;; "-" selects the runtime linked into the executable (the ASan+UBSan build), any other library is opened with dlopen().
+;;; m13_r67_runtime.aln holds the runtime binding, the fork() children and the pthread bodies; m13_r67_signals.als holds the
+;;; signal handlers. The harness is a --lib object whose r67_harness_main the link names main.
 ;;; Every check prints "[PASS] <case>: <what>" or "[FAIL] <case>: <what> (...)"; the exit status is 0 iff none failed.
-;;; Buffers handed to the runtime come from libc malloc so ASan and Valgrind see every runtime write.
+;;; Everything handed to the runtime is a block of ffi_blocks.aln: exact malloc() sizes for ASan and Memcheck, guard words
+;;; elsewhere. A planted fault (m13_r67_runtime.aln) misbehaves like a broken runtime, and the harness must fail.
 ;;;
 ;;; Cases:
 ;;;   shm        SHM_INIT / SHM_ENTER / SHM_DETACH with a zero-padded req_id longer than 31 digits are refused like the
@@ -22,101 +24,48 @@
 ;;;              stay safe to delete after destroy.
 ;;;   fork-storm 4 threads fork() 40 children each at the same time (R68 HIGH-1): no child hangs or fails, and the
 ;;;              parent's entry-point mutex is released after every fork: a PING answers at once, a later fork's child
-;;;              creates a fresh runtime, 4 threads x 200 PINGs each get their own reply, and in -DR67_INPROC builds
+;;;              creates a fresh runtime, 4 threads x 200 PINGs each get their own reply, and with a linked runtime
 ;;;              g_ffi_mu is unlocked with no owner and a zero user count.
 ;;;   mmap-trunc Typed downloads from, and alien_ml_ffi_write into, mmap-backed tables whose backing files were
 ;;;              truncated (R68 LOW-1) fail with RT_FFI_E_RPC "ERR_IO ... SIGBUS ..." like the wire DOWNLOAD, instead of
 ;;;              killing the host with SIGBUS; the host's own SIGBUS handler is never reached and the session keeps
 ;;;              working.
+;;;   regs       Every entry point returns with the callee-saved registers as it found them (x86-64).
 
 (import str :as s)
+(import m13_r67_runtime :as r)
+(import ffi_blocks :as b)
+(import rt_ffi_abi :only (abi-const))
 
-(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-truncate "truncate" ((p c-str) (len i64)) -> i32)
 (extern-c c-unlink "unlink" ((p c-str)) -> i32)
 (extern-c c-getpid "getpid" () -> i32)
-(extern-c r-load "r67_api_load" ((so c-str)) -> c-ptr)
-(extern-c r-load-err "r67_load_error" () -> c-ptr)
-(extern-c r-inproc "r67_inproc" () -> i32)
-(extern-c r-release "r67_api_release" ((a c-ptr)) -> void)
-(extern-c r-close "r67_api_close" ((a c-ptr)) -> i32)
-(extern-c r-create "r67_create" ((a c-ptr) (b c-str) (t i32)) -> c-ptr)
-(extern-c r-destroy "r67_destroy" ((a c-ptr) (st c-ptr)) -> i32)
-(extern-c r-rpc "r67_rpc" ((a c-ptr) (st c-ptr) (l c-str) (n u64) (o c-ptr) (cap u64) (got c-ptr)) -> i32)
-(extern-c r-upload "r67_upload" ((a c-ptr) (st c-ptr) (dt i32) (p c-ptr) (n i64) (h c-ptr)) -> i32)
-(extern-c r-free "r67_free" ((a c-ptr) (st c-ptr) (h u64)) -> i32)
-(extern-c r-stats "r67_stats" ((a c-ptr) (st c-ptr) (ah c-ptr)) -> i32)
-(extern-c r-last-error "r67_last_error" ((a c-ptr)) -> c-ptr)
-(extern-c r-dlpack "r67_dlpack" ((a c-ptr) (st c-ptr) (h u64) (nd i32) (sh c-ptr) (o c-ptr)) -> i32)
-(extern-c r-write "r67_write" ((a c-ptr) (st c-ptr) (h u64) (p c-ptr) (n u64)) -> i32)
-(extern-c r-download "r67_download" ((a c-ptr) (st c-ptr) (h u64) (p c-ptr) (n u64) (got c-ptr)) -> i32)
-(extern-c r-dl-f32 "r67_download_f32" ((a c-ptr) (st c-ptr) (h u64) (p c-ptr) (n i64) (got c-ptr)) -> i32)
-(extern-c r-dl-f64 "r67_download_f32_as_f64" ((a c-ptr) (st c-ptr) (h u64) (p c-ptr) (n i64) (got c-ptr)) -> i32)
-(extern-c r-dl-ndim "r67_dl_ndim" ((m c-ptr)) -> i32)
-(extern-c r-dl-shape "r67_dl_shape" ((m c-ptr) (i i32)) -> i64)
-(extern-c r-dl-delete "r67_dl_delete" ((m c-ptr)) -> void)
-(extern-c r-enoent "r67_stat_enoent" ((p c-str)) -> i32)
-(extern-c r-upload-matrix "r67_upload_matrix" ((a c-ptr) (st c-ptr) (n i32)) -> u64)
-(extern-c r-gemm-once "r67_gemm_once" ((a c-ptr) (st c-ptr) (h u64) (n i32)) -> i32)
-(extern-c r-fork-child "r67_fork_child" ((a c-ptr) (st c-ptr) (h u64) (allow i32) (secs u32)) -> i32)
-(extern-c r-busy-start "r67_busy_start" ((a c-ptr) (st c-ptr) (h u64)) -> i64)
-(extern-c r-busy-stop "r67_busy_stop" () -> i32)
-(extern-c r-storm "r67_fork_storm" ((a c-ptr) (st c-ptr) (h u64) (out c-ptr)) -> i32)
-(extern-c r-burst "r67_ping_burst" ((a c-ptr) (st c-ptr)) -> i32)
-(extern-c r-mutex "r67_inproc_mutex_state" () -> i32)
-(extern-c r-set-case "r67_set_case" ((c c-str)) -> void)
-(extern-c r-set-step "r67_set_bus_step" ((step c-str)) -> void)
-(extern-c r-watchdog "r67_watchdog" ((what c-str) (secs u32)) -> void)
-(extern-c r-sigbus "r67_install_sigbus" ((mode i32)) -> void)
-(extern-c r-sigbus-host "r67_sigbus_is_host" () -> i32)
-(extern-c r-fork-bus "r67_fork_sigbus_child" ((raise-bus i32)) -> i32)
 
-;; Harness context: case name, foreign counters (u64 slots: 0 failed checks) and the bound API table.
-(struct R67 (name str) (st int) (api int))
+;; Harness context: case name, foreign counters (u64 slots: 0 failed checks), the bound API table and whether the runtime
+;; is linked into this executable.
+(struct R67 (name str) (st int) (api int) (linked bool))
 
 ;; Records one expectation as [PASS] / [FAIL] case: what (detail shown only on failure when non-empty).
 (def- check ((h R67) (ok bool) (what str) (detail str)) -> bool (!io !ffi)
   (print (cat (if ok "[PASS] " "[FAIL] ") (R67-name h) ": " what (if (or ok (fx= (len detail) 0)) "" (cat " (" detail ")"))))
   (if ok t (progn (ffi-write-i64 (R67-st h) 0 (fx+ (ffi-read-i64 (R67-st h) 0) 1)) nil)))
 
-;; The C string at p ("" for NULL), at most 64 KiB.
-(def- cstr ((p int)) -> str !ffi (if (= p 0) "" (str (ffi-read-cstr p 65536))))
-
 ;; alien_ml_ffi_last_error().
-(def- last-err ((h R67)) -> str !ffi (cstr (r-last-error (R67-api h))))
+(def- last-err ((h R67)) -> str !ffi (r/last-error (R67-api h)))
 
-;; Sends one line with a reply buffer of cap bytes (including the NUL); returns #(rc reply).
-(def- send ((h R67) (rt int) (line str) (cap i64)) -> any !ffi
-  (let* ((out (c-malloc cap)) (np (c-calloc 1 8))
-         (rc (r-rpc (R67-api h) rt line (len line) out (fx- cap 1) np))
-         (n (ffi-read-u64 np 0)) (r (vec rc (ffi-read-str out (if (< n cap) n (fx- cap 1))))))
-    (c-free out) (c-free np)
-    r))
+;; Sends one line with a reply buffer of cap bytes (including the NUL); returns #(rc reply length).
+(def- send ((h R67) (rt int) (line str) (cap i64)) -> (vec any) (!io !ffi) (r/send (R67-api h) rt line cap))
 
-;; Handle of an "OK <id> <h>" reply, or 0.
-(def- reply-handle ((out str)) -> int
-  (if (not (s/starts-with out "OK "))
-    0
-    (let* ((sp (string-find out " " 3)) (rest (if (fx< sp 0) "" (sub out (fx+ sp 1) (len out))))
-           (nl (string-find rest "\n" 0)) (num (s/parse-uint (if (fx< nl 0) rest (sub rest 0 nl)))))
-      (if (null num) 0 num))))
-
-;; alien_ml_ffi_stats active-handle count (-1 on error).
-(def- active ((h R67) (rt int)) -> int !ffi
-  (let* ((p (c-calloc 1 8)) (_w (ffi-write-i64 p 0 -1)) (rc (r-stats (R67-api h) rt p)) (v (ffi-read-i64 p 0)))
-    (c-free p)
-    (if (fx= rc 0) v -1)))
+(def- active ((h R67) (rt int)) -> int (!io !ffi) (r/active (R67-api h) rt))
 
 ;; Creates a runtime ("cpu", threads) and checks it; returns the state pointer or 0.
 (def- create! ((h R67) (threads i64)) -> int (!io !ffi)
-  (let ((rt (r-create (R67-api h) "cpu" threads)))
+  (let ((rt (r/create (R67-api h) "cpu" threads)))
     (check h (not (= rt 0)) "create cpu runtime" (if (= rt 0) (last-err h) ""))
     rt))
 
 ;; " session_dir=" field of INFO (empty when absent).
-(def- session-dir ((h R67) (rt int)) -> str !ffi
+(def- session-dir ((h R67) (rt int)) -> str (!io !ffi)
   (let* ((r (send h rt "V1 4 INFO" 65536)) (out (at r 1)) (p (string-find out " session_dir=" 0)))
     (if (or (not (fx= (at r 0) 0)) (fx< p 0))
       ""
@@ -134,10 +83,8 @@
   (let ((line (cat "V1 00000000000000000000000000000000000000007 " verb))
         (want "ERR 7 0 ERR_UNSUPPORTED SHM transport verbs are not available in-process\n"))
     (if (fx= pass 0)
-      (let* ((tiny (c-malloc 24)) (np (c-calloc 1 8)) (rc (r-rpc (R67-api h) rt line (len line) tiny 24 np))
-             (n (ffi-read-u64 np 0)))
-        (c-free tiny) (c-free np)
-        (check h (and (fx= rc -4) (<= n 24)) (cat verb " zero-padded with a 24-byte buffer only reports overflow") ""))
+      (let ((r (send h rt line 25)))
+        (check h (and (fx= (at r 0) (abi-const "RT_FFI_E_OVERFLOW")) (<= (at r 2) 24)) (cat verb " zero-padded with a 24-byte buffer only reports overflow") ""))
       (let ((r (send h rt line 1024)))
         (check h (and (fx= (at r 0) 0) (equal (at r 1) want))
                (cat verb " with a 41-digit zero-padded req_id is refused as ERR_UNSUPPORTED") (at r 1))))
@@ -152,7 +99,7 @@
       (let ((dir (session-dir h rt)))
         (check h (and (fx> (len dir) 0) (fx= (byte dir 0) 47)) "INFO reports the session directory" dir)
         (each-i 0 6 (lambda ((i i64)) -> any (shm-verb h rt (fx/ i 3) (nth (fxmod i 3) (list "SHM_INIT" "SHM_ENTER" "SHM_DETACH")))))
-        (check h (fx= (r-enoent (cat dir "/rpc.shm")) 1) "no rpc.shm ring was created in the session directory"
+        (check h (r/enoent? (cat dir "/rpc.shm")) "no rpc.shm ring was created in the session directory"
                (cat dir "/rpc.shm"))
         (let ((ref (at (send h rt "V1 99999999999999999999999 PING" 1024) 1))
               (r (send h rt "V1 99999999999999999999999 SHM_ENTER" 1024)))
@@ -162,7 +109,7 @@
           (check h (and (fx= (at r 0) 0) (s/starts-with (at r 1) "ERR 9 0 ERR_UNSUPPORTED")) "plain SHM_ENTER is still refused"
                  (at r 1)))
         (check h (= (active h rt) 0) "no tensor handle leaked" "")
-        (check h (fx= (r-destroy (R67-api h) rt) 0) "destroy" (last-err h))))))
+        (check h (fx= (r/destroy (R67-api h) rt) 0) "destroy" (last-err h))))))
 
 ;; Calls f on i = lo .. hi-1.
 (def- each-i ((lo i64) (hi i64) (f (fn (i64) any (!io !ffi)))) -> bool (!io !ffi)
@@ -178,25 +125,25 @@
 
 ;; Frees the parent's matrix and destroys the runtime.
 (def- parent-destroy ((h R67) (rt int) (mh int)) -> bool (!io !ffi)
-  (check h (and (fx= (r-free (R67-api h) rt mh) 0) (fx= (r-destroy (R67-api h) rt) 0)) "parent destroy" (last-err h)))
+  (check h (and (fx= (r/free (R67-api h) rt mh) 0) (fx= (r/destroy (R67-api h) rt) 0)) "parent destroy" (last-err h)))
 
 ;; fork() with no call in flight.
-(def- case-fork ((h R67)) -> bool (!io !ffi)
+(def- case-fork ((h R67)) -> bool (!io !ffi !try)
   (let ((rt (create! h 4)) (a (R67-api h)))
     (if (= rt 0)
       nil
-      (let ((mh (r-upload-matrix a rt 256)))
-        (check h (and (not (= mh 0)) (fx= (r-gemm-once a rt mh 256) 0)) "parent GEMM starts the worker pool" (last-err h))
-        (let ((code (r-fork-child a rt mh 0 15)))
+      (let ((mh (r/upload-matrix a rt 256)))
+        (check h (and (not (= mh 0)) (fx= (r/gemm-once a rt mh 256) 0)) "parent GEMM starts the worker pool" (last-err h))
+        (let ((code (r/fork-child a rt mh nil 15)))
           (check h (fx= code 0) "fork child sees RT_FFI_E_CLOSED and creates a fresh runtime" (child-detail code)))
-        (check h (fx= (r-gemm-once a rt mh 256) 0) "parent runtime still works after fork" (last-err h))
+        (check h (fx= (r/gemm-once a rt mh 256) 0) "parent runtime still works after fork" (last-err h))
         (parent-destroy h rt mh)))))
 
 ;; Classifies 8 children forked during a call: #(hung other unusable fresh).
-(def- busy-forks ((h R67) (rt int) (mh int) (k i64) (c any)) -> any (!io !ffi)
+(def- busy-forks ((h R67) (rt int) (mh int) (k i64) (c any)) -> any (!io !ffi !try)
   (if (fx>= k 8)
     c
-    (let ((code (r-fork-child (R67-api h) rt mh 1 10)))
+    (let ((code (r/fork-child (R67-api h) rt mh t 10)))
       (busy-forks h rt mh (fx+ k 1)
                   (cond ((fx= code 142) (put c 0 (fx+ (at c 0) 1)))
                         ((fx= code 2) (put c 2 (fx+ (at c 2) 1)))
@@ -204,67 +151,68 @@
                         (t (put c 1 (fx+ (at c 1) 1))))))))
 
 ;; fork() while another thread is inside a call.
-(def- case-fork-busy ((h R67)) -> bool (!io !ffi)
+(def- case-fork-busy ((h R67)) -> bool (!io !ffi !try)
   (let ((rt (create! h 2)) (a (R67-api h)))
     (if (= rt 0)
       nil
-      (let ((mh (r-upload-matrix a rt 384)))
+      (let ((mh (r/upload-matrix a rt 384)))
         (check h (not (= mh 0)) "upload the busy thread's matrix" (last-err h))
         (if (= mh 0)
           nil
-          (let* ((calls (r-busy-start a rt mh))
-                 (_c (check h (>= calls 2) "the busy thread keeps a call in flight" (last-err h)))
+          (let* ((busy (r/busy-start a rt mh))
+                 (_c (check h (>= (cdr busy) 2) "the busy thread keeps a call in flight" (last-err h)))
                  (c (busy-forks h rt mh 0 (vec 0 0 0 0)))
-                 (_s (check h (fx= (r-busy-stop) 0) "the busy thread joins cleanly" ""))
+                 (_s (check h (r/busy-stop busy) "the busy thread joins cleanly" ""))
                  (detail (cat (str (at c 0)) " hung, " (str (at c 1)) " failed, " (str (at c 2))
                               " refused create (call in flight), " (str (at c 3)) " created afresh")))
             (check h (and (fx= (at c 0) 0) (fx= (at c 1) 0)) "no fork child blocks on the inherited mutex" detail)
             (check h (fx> (at c 2) 0) "a child forked during a call refuses alien_ml_ffi_create" detail)
-            (check h (fx= (r-gemm-once a rt mh 64) 0) "parent runtime still works" (last-err h))
+            (check h (fx= (r/gemm-once a rt mh 64) 0) "parent runtime still works" (last-err h))
             (parent-destroy h rt mh)))))))
 
+;; The linked runtime's entry-point mutex after the last call. The link sets R67_NO_MUTEX_PROBE when it had no objcopy to make
+;; the two static symbols visible; otherwise a missing symbol fails.
+(def- mutex-checks ((h R67)) -> bool (!io !ffi)
+  (if (b/env? "R67_NO_MUTEX_PROBE")
+    (print (cat "[SKIP] " (R67-name h) ": state of g_ffi_mu and g_ffi_fork_state: objcopy not found"))
+    (let ((ms (or (r/mutex-state) (vec nil nil nil))))
+      (check h (at ms 0) "g_ffi_mu is unlocked once every call returned" "")
+      (check h (at ms 1) "g_ffi_mu has no owner and a zero user count (no lost or unbalanced unlock)" "")
+      (check h (at ms 2) "the parent never marked itself as a fork() child" "")))
+  t)
+
 ;; After the storm the parent's entry-point mutex must be free and intact; then the parent is destroyed.
-(def- storm-parent-checks ((h R67) (rt int) (mh int)) -> bool (!io !ffi)
+(def- storm-parent-checks ((h R67) (rt int) (mh int)) -> bool (!io !ffi !try)
   (let ((a (R67-api h)))
-    (r-watchdog "parent PING after the concurrent forks" 30)
+    (r/watchdog! (R67-name h) "parent PING after the concurrent forks" 30)
     (let ((r (send h rt "V1 1 PING" 128)))
-      (r-watchdog "" 0)
+      (r/watchdog! "" "" 0)
       (check h (and (fx= (at r 0) 0) (equal (at r 1) "OK 1 PONG\n")) "the parent answers PING after the concurrent forks" (at r 1)))
-    (let ((code (r-fork-child a rt mh 0 20)))
+    (let ((code (r/fork-child a rt mh nil 20)))
       (check h (fx= code 0) "a later lone fork() finds the mutex free: its child creates a fresh runtime"
              (cat "child status " (str code))))
-    (r-watchdog "4 threads x 200 PINGs after the concurrent forks" 60)
-    (let ((bad (r-burst a rt)))
-      (r-watchdog "" 0)
-      (check h (fx= bad 0) "4 threads x 200 PINGs each get their own reply (calls are still excluded)"
-             (if (fx< bad 0) "a pthread_create failed" (cat (str bad) " wrong replies"))))
-    (let ((ms (r-mutex)))
-      (if (fx< ms 0)
-        nil
-        (progn
-          (check h (fx= (fxand ms 1) 1) "g_ffi_mu is unlocked once every call returned" "")
-          (if (fx= (fxand ms 8) 8)
-            (check h (fx= (fxand ms 2) 2) "g_ffi_mu has no owner and a zero user count (no lost or unbalanced unlock)" "")
-            nil)
-          (check h (fx= (fxand ms 4) 4) "the parent never marked itself as a fork() child" ""))))
+    (r/watchdog! (R67-name h) "4 threads x 200 PINGs after the concurrent forks" 60)
+    (let ((bad (r/ping-burst a rt)))
+      (r/watchdog! "" "" 0)
+      (check h (= bad 0) "4 threads x 200 PINGs each get their own reply (calls are still excluded)"
+             (if (< bad 0) "a thread did not start or finish" (cat (str bad) " wrong replies"))))
+    (if (R67-linked h) (mutex-checks h) nil)
     (parent-destroy h rt mh)))
 
 ;; fork() from several threads at once with a live runtime: each thread must release what its own prepare took.
-(def- case-fork-storm ((h R67)) -> bool (!io !ffi)
+(def- case-fork-storm ((h R67)) -> bool (!io !ffi !try)
   (let ((rt (create! h 2)) (a (R67-api h)))
     (if (= rt 0)
       nil
-      (let ((mh (r-upload-matrix a rt 64)) (out (c-calloc 4 8)))
-        (check h (and (not (= mh 0)) (fx= (r-gemm-once a rt mh 64) 0)) "parent GEMM starts the worker pool" (last-err h))
-        (check h (fx= (r-storm a rt mh out) 0) "all 4 storm threads start (pthread_create) and join cleanly" "")
-        (let* ((fresh (ffi-read-i64 out 0)) (unusable (ffi-read-i64 out 8)) (hung (ffi-read-i64 out 16))
-               (failed (ffi-read-i64 out 24))
+      (let ((mh (r/upload-matrix a rt 64)))
+        (check h (and (not (= mh 0)) (fx= (r/gemm-once a rt mh 64) 0)) "parent GEMM starts the worker pool" (last-err h))
+        (let* ((c (r/fork-storm a rt mh)) (fresh (at c 1)) (unusable (at c 2)) (hung (at c 3)) (failed (at c 4))
                (detail (cat "4 x 40 forks: " (str fresh) " created afresh, " (str unusable)
                             " refused create (prepare found the mutex taken), " (str hung) " hung, " (str failed) " failed")))
-          (c-free out)
+          (check h (at c 0) "all 4 storm threads start (pthread_create), fork 40 children each and join cleanly" detail)
           (print (cat "[INFO] " (R67-name h) ": " detail))
-          (check h (and (fx= hung 0) (fx= failed 0)) "no child of a concurrent fork() hangs or fails" detail)
-          (check h (fx> fresh 0) "children of concurrent forks can create a fresh runtime" detail)
+          (check h (and (= hung 0) (= failed 0)) "no child of a concurrent fork() hangs or fails" detail)
+          (check h (> fresh 0) "children of concurrent forks can create a fresh runtime" detail)
           (storm-parent-checks h rt mh))))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -273,10 +221,10 @@
 
 ;; Writes n little-endian f32 values i * step to path; returns t on success.
 (def- write-f32-file ((path str) (n i64) (step f64)) -> bool (!fs !ffi)
-  (let ((b (c-calloc n 4)))
-    (each-f32 b 0 n step)
-    (write-file path (ffi-read-str b (fx* 4 n)))
-    (c-free b)
+  (let ((p (ffi-alloc-buf (fx* 4 n))))
+    (each-f32 p 0 n step)
+    (write-file path (ffi-read-str p (fx* 4 n)))
+    (ffi-free-buf p (fx* 4 n))
     t))
 
 ;; Fills f32 slots i = k .. n-1 of b with i * step.
@@ -285,14 +233,14 @@
 
 ;; Loads the API or records the failure; returns the table or 0.
 (def- load! ((h R67) (so str)) -> int (!io !ffi)
-  (let ((a (r-load so)))
-    (if (= a 0) (check h nil (cstr (r-load-err)) "") t)
-    a))
+  (let ((r (r/load so)))
+    (if (= (car r) 0) (check h nil (cdr r) "") t)
+    (car r)))
 
 ;; The first library instance: mmap guard installed by TBE_QUANT_PACK, then destroy + dlclose restore the host's
 ;; SIGBUS disposition and a raised SIGBUS reaches the host handler.
 (def- dlclose-first ((h0 R67) (so str) (scratch str)) -> bool (!io !fs !ffi)
-  (let* ((a (load! h0 so)) (h (make-r67 (R67-name h0) (R67-st h0) a)))
+  (let* ((a (load! h0 so)) (h (make-r67 (R67-name h0) (R67-st h0) a nil)))
     (if (= a 0)
       nil
       (let ((rt (create! h 2)))
@@ -300,78 +248,82 @@
           nil
           (let ((path (cat scratch "/r67_table_" (str (c-getpid)) ".f32")))
             (check h (write-f32-file path 64 0.5) "write the mmap table fixture" path)
-            (let* ((hm (reply-handle (at (send h rt (cat "V1 1 TBE_MMAP_OPEN " path " f32 64") 512) 1)))
+            (let* ((hm (r/reply-handle (at (send h rt (cat "V1 1 TBE_MMAP_OPEN " path " f32 64") 512) 1)))
                    (r (send h rt (cat "V1 2 TBE_QUANT_PACK " (str hm) " 8 8 8") 512)))
               (check h (and (not (= hm 0)) (fx= (at r 0) 0) (s/starts-with (at r 1) "OK 2 ")) "TBE_QUANT_PACK on an mmap table"
                      (at r 1)))
-            (check h (fx= (r-sigbus-host) 0) "the mmap guard installed the library SIGBUS handler" "")
-            (check h (fx= (r-destroy a rt) 0) "destroy" (last-err h))
+            (check h (not (r/host-sigbus?)) "the mmap guard installed the library SIGBUS handler" "")
+            (check h (fx= (r/destroy a rt) 0) "destroy" (last-err h))
             (c-unlink path)
-            (check h (fx= (r-close a) 0) "dlclose" (cstr (r-load-err)))
-            (check h (fx= (r-sigbus-host) 1) "after dlclose the SIGBUS disposition is the host's again" "")
-            (let ((code (r-fork-bus 1)))
+            (check h (fx= (r/close a) 0) "dlclose" (r/dl-error))
+            (check h (r/host-sigbus?) "after dlclose the SIGBUS disposition is the host's again" "")
+            (let ((code (r/fork-sigbus-child t)))
               (check h (fx= code 0) "a SIGBUS after dlclose reaches the host handler"
                      (cat "child status " (str code) (if (fx= code 139) " = SIGSEGV in unmapped code" ""))))))))))
 
 ;; The SIGBUS guard must not outlive the library; reload and fork after dlclose still work.
 (def- case-dlclose ((h R67) (so str) (scratch str)) -> bool (!io !fs !ffi)
-  (if (fx= (r-inproc) 1)
+  (if (R67-linked h)
     (check h t "dlclose checks need the shared library build (skipped in-process)" "")
     (progn
-      (r-sigbus 1)
+      (r/host-sigbus!)
       (dlclose-first h so scratch)
       (let ((b (load! h so)))
         (if (= b 0)
           nil
-          (let* ((hb (make-r67 (R67-name h) (R67-st h) b)) (rt (r-create b "cpu" 2))
-                 (ok (and (not (= rt 0)) (fx= (at (send hb rt "V1 3 PING" 512) 0) 0) (fx= (r-destroy b rt) 0))))
+          (let* ((hb (make-r67 (R67-name h) (R67-st h) b nil)) (rt (r/create b "cpu" 2))
+                 (ok (and (not (= rt 0)) (fx= (at (send hb rt "V1 3 PING" 512) 0) 0) (fx= (r/destroy b rt) 0))))
             (check hb ok "dlopen again, create, PING, destroy" (last-err hb))
-            (check hb (fx= (r-close b) 0) "second dlclose" (cstr (r-load-err)))
-            (check hb (fx= (r-fork-bus 0) 0) "fork after dlclose (the library's fork handlers were dropped with it)" "")))))))
+            (check hb (fx= (r/close b) 0) "second dlclose" (r/dl-error))
+            (check hb (fx= (r/fork-sigbus-child nil) 0) "fork after dlclose (the library's fork handlers were dropped with it)" "")))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; dlpack
 ;; ---------------------------------------------------------------------------------------------
 
-;; Exports handle th with the given shape into a fresh out slot; returns #(rc tensor-ptr).
-(def- export ((h R67) (rt int) (th int) (shape (list int))) -> any !ffi
-  (let* ((n (len shape)) (sh (c-calloc n 8)) (out (c-calloc 1 8)))
+;; Exports handle th with the given shape into a fresh out slot; returns #(rc descriptor), with descriptor 0 when it, its
+;; shape or its data is not aligned as C requires.
+(def- export ((h R67) (rt int) (th int) (shape (list int))) -> any (!io !ffi)
+  (let* ((n (len shape)) (sh (b/blk (fx* 8 n))) (out (b/blk-zero 8)))
     (each-i64 sh 0 shape)
-    (let ((r (vec (r-dlpack (R67-api h) rt th n sh out) (ffi-read-u64 out 0))))
-      (c-free sh) (c-free out)
-      r)))
+    (let* ((rc (r/dlpack (R67-api h) rt th n sh out)) (m (ffi-read-u64 out 0)) (ok (or (= m 0) (r/dl-ok? m n))))
+      (if ok nil (check h nil "an exported descriptor, its shape and its data are aligned" (cat "descriptor at " (str m))))
+      (b/blk-free sh "the export shape") (b/blk-free out "the exported descriptor pointer")
+      (vec rc (if ok m 0)))))
 
 ;; Writes the int64 list xs into slots k.. of p.
 (def- each-i64 ((p int) (k i64) (xs (list int))) -> bool !ffi
   (if (null xs) t (progn (ffi-write-i64 p (fx* 8 k) (car xs)) (each-i64 p (fx+ k 1) (cdr xs)))))
 
 ;; Uploads n f32 values from p (NULL when n = 0); returns #(rc handle).
-(def- upload ((h R67) (rt int) (p int) (n i64)) -> any !ffi
-  (let* ((hp (c-calloc 1 8)) (rc (r-upload (R67-api h) rt 0 p n hp)) (r (vec rc (ffi-read-u64 hp 0)))) (c-free hp) r))
+(def- upload ((h R67) (rt int) (p int) (n i64)) -> any (!io !ffi)
+  (let* ((hp (b/blk-zero 8)) (rc (r/upload (R67-api h) rt (abi-const "RT_FFI_F32") p n hp)) (r (vec rc (ffi-read-u64 hp 0))))
+    (b/blk-free hp "the uploaded handle")
+    r))
 
 ;; DLPack export of zero-size shapes, and descriptors deleted after destroy.
 (def- case-dlpack ((h R67)) -> bool (!io !ffi)
   (let ((rt (create! h 2)))
     (if (= rt 0)
       nil
-      (let* ((six (c-calloc 6 4)) (_t (each-six six 0)) (uz (upload h rt 0 0))
+      (let* ((six (b/blk 24)) (_t (each-six six 0)) (uz (upload h rt 0 0))
              (u6 (if (fx= (at uz 0) 0) (upload h rt six 6) (vec -1 0))) (hz (at uz 1)) (h6 (at u6 1)))
         (check h (and (fx= (at uz 0) 0) (fx= (at u6 0) 0)) "upload a zero-element and a 6-element f32 tensor" (last-err h))
         (let ((r (export h rt hz (list 0 4611686018427387904 4611686018427387904))))
-          (check h (and (fx= (at r 0) -1) (= (at r 1) 0)) "shape [0, 2^62, 2^62] (compact strides overflow int64) is refused"
+          (check h (and (fx= (at r 0) (abi-const "RT_FFI_E_INVAL")) (= (at r 1) 0)) "shape [0, 2^62, 2^62] (compact strides overflow int64) is refused"
                  (last-err h)))
         (let ((r (export h rt hz (list 0 9223372036854775807))))
-          (check h (and (fx= (at r 0) -1) (= (at r 1) 0)) "shape [0, INT64_MAX] (byte stride overflows) is refused" (last-err h)))
+          (check h (and (fx= (at r 0) (abi-const "RT_FFI_E_INVAL")) (= (at r 1) 0)) "shape [0, INT64_MAX] (byte stride overflows) is refused" (last-err h)))
         (let* ((r (export h rt hz (list 7 0 3))) (mt (at r 1)) (ok (and (fx= (at r 0) 0) (not (= mt 0)))))
-          (check h (and ok (fx= (r-dl-ndim mt) 3) (= (r-dl-shape mt 0) 7) (= (r-dl-shape mt 1) 0))
+          (check h (and ok (fx= (r/dl-ndim mt) 3) (= (r/dl-shape mt 0) 7) (= (r/dl-shape mt 1) 0))
                  "shape [7, 0, 3] (zero dimension, small strides) is still exported" (last-err h))
-          (if ok (r-dl-delete mt) nil))
+          (if ok (r/dl-delete mt) nil))
         (let ((k0 (export h rt hz (list 0 5))) (k6 (export h rt h6 (list 2 3))))
           (check h (and (fx= (at k0 0) 0) (fx= (at k6 0) 0)) "export [0, 5] and [2, 3]" (last-err h))
-          (check h (fx= (r-destroy (R67-api h) rt) 0) "destroy with two live descriptors" (last-err h))
-          (if (= (at k0 1) 0) nil (r-dl-delete (at k0 1)))
-          (if (= (at k6 1) 0) nil (r-dl-delete (at k6 1))))
-        (c-free six)
+          (check h (fx= (r/destroy (R67-api h) rt) 0) "destroy with two live descriptors" (last-err h))
+          (if (= (at k0 1) 0) nil (r/dl-delete (at k0 1)))
+          (if (= (at k6 1) 0) nil (r/dl-delete (at k6 1))))
+        (b/blk-free six "the uploaded tensor")
         (check h t "descriptors deleted after destroy (ASan checks the frees)" "")))))
 
 ;; The six f32 values 1..6.
@@ -383,49 +335,53 @@
 ;; ---------------------------------------------------------------------------------------------
 
 ;; Opens path as an n-element f32 TBE_MMAP_OPEN table; returns its handle, or 0.
-(def- mmap-open ((h R67) (rt int) (path str) (n i64) (writable bool)) -> int !ffi
+(def- mmap-open ((h R67) (rt int) (path str) (n i64) (writable bool)) -> int (!io !ffi)
   (let ((r (send h rt (cat "V1 3 TBE_MMAP_OPEN " path " f32 " (str n) " " (if writable "1" "0")) 512)))
-    (if (fx= (at r 0) 0) (reply-handle (at r 1)) 0)))
+    (if (fx= (at r 0) 0) (r/reply-handle (at r 1)) 0)))
 
-;; Names the copy about to run (for messages and the host SIGBUS handler).
-(def- step! ((step str)) -> str !ffi (r-set-step step) step)
+;; Names the copy about to run, for messages and for the host's SIGBUS handler: reaching that handler means a runtime
+;; copy faulted outside the library's guard.
+(def- step! ((h R67) (step str)) -> str !ffi
+  (r/report! (cat "[FAIL] " (R67-name h) ": SIGBUS escaped the runtime (a host without a handler dies) during " step "\n") 3)
+  step)
 
 ;; The named copy must have failed cleanly: RT_FFI_E_RPC with "ERR_IO ... SIGBUS ...".
 (def- expect-io ((h R67) (step str) (rc i64)) -> bool (!io !ffi)
   (let ((e (last-err h)))
-    (check h (and (fx= rc -5) (s/starts-with e "ERR_IO ") (s/contains e "SIGBUS")) (cat step " fails with ERR_IO (SIGBUS caught)") e)))
+    (check h (and (fx= rc (abi-const "RT_FFI_E_RPC")) (s/starts-with e "ERR_IO ") (s/contains e "SIGBUS")) (cat step " fails with ERR_IO (SIGBUS caught)") e)))
 
 ;; The typed copies after the backing files shrank (read-only table to one page, writable table to empty).
 (def- trunc-copies ((h R67) (rt int) (hro int) (hrw int) (f int) (d int) (n i64)) -> bool (!io !ffi)
-  (let ((a (R67-api h)) (nb (c-calloc 1 8)) (got (c-calloc 1 8)) (bytes (fx* 4 n)))
-    (let ((s (step! "alien_ml_ffi_download of the read-only table (faults on its second page)")))
-      (expect-io h s (r-download a rt hro f bytes nb)))
-    (let ((s (step! "alien_ml_ffi_download_f32 of the read-only table"))) (expect-io h s (r-dl-f32 a rt hro f n got)))
-    (let ((s (step! "alien_ml_ffi_download_f32_as_f64 of the read-only table"))) (expect-io h s (r-dl-f64 a rt hro d n got)))
-    (let ((s (step! "alien_ml_ffi_download of the emptied writable table (faults on its first byte)")))
-      (expect-io h s (r-download a rt hrw f bytes nb)))
-    (let ((s (step! "alien_ml_ffi_download_f32_as_f64 of the emptied writable table")))
-      (expect-io h s (r-dl-f64 a rt hrw d n got)))
-    (let ((s (step! "alien_ml_ffi_write into the emptied writable table"))) (expect-io h s (r-write a rt hrw f bytes)))
-    (step! "the wire DOWNLOAD of the read-only table")
+  (let ((a (R67-api h)) (nb (b/blk-zero 8)) (got (b/blk-zero 8)) (bytes (fx* 4 n)))
+    (let ((s (step! h "alien_ml_ffi_download of the read-only table (faults on its second page)")))
+      (expect-io h s (r/download a rt hro f bytes nb)))
+    (let ((s (step! h "alien_ml_ffi_download_f32 of the read-only table"))) (expect-io h s (r/download-f32 a rt hro f n got)))
+    (let ((s (step! h "alien_ml_ffi_download_f32_as_f64 of the read-only table"))) (expect-io h s (r/download-f32-as-f64 a rt hro d n got)))
+    (let ((s (step! h "alien_ml_ffi_download of the emptied writable table (faults on its first byte)")))
+      (expect-io h s (r/download a rt hrw f bytes nb)))
+    (let ((s (step! h "alien_ml_ffi_download_f32_as_f64 of the emptied writable table")))
+      (expect-io h s (r/download-f32-as-f64 a rt hrw d n got)))
+    (let ((s (step! h "alien_ml_ffi_write into the emptied writable table"))) (expect-io h s (r/write a rt hrw f bytes)))
+    (step! h "the wire DOWNLOAD of the read-only table")
     (let ((r (send h rt (cat "V1 9 DOWNLOAD " (str hro)) 512)))
       (check h (and (fx= (at r 0) 0) (s/starts-with (at r 1) "ERR 9 ") (s/contains (at r 1) " ERR_IO ") (s/contains (at r 1) "SIGBUS"))
              "the wire DOWNLOAD reports the same ERR_IO" (at r 1)))
-    (c-free nb) (c-free got)))
+    (b/blk-free nb "the download size") (b/blk-free got "the download count")))
 
 ;; Downloads, widens and writes through both tables before truncation.
-(def- trunc-pre ((h R67) (rt int) (hro int) (hrw int) (f int) (d int) (n i64)) -> bool !ffi
-  (let* ((a (R67-api h)) (got (c-calloc 1 8)) (last (f64* (f64 (fx- n 1)) 0.25))
-         (ok (and (fx= (r-dl-f32 a rt hro f n got) 0) (= (ffi-read-i64 got 0) n)
+(def- trunc-pre ((h R67) (rt int) (hro int) (hrw int) (f int) (d int) (n i64)) -> bool (!io !ffi)
+  (let* ((a (R67-api h)) (got (b/blk-zero 8)) (last (f64* (f64 (fx- n 1)) 0.25))
+         (ok (and (fx= (r/download-f32 a rt hro f n got) 0) (= (ffi-read-i64 got 0) n)
                   (f64= (ffi-read-f32 f (fx* 4 (fx- n 1))) last)
-                  (fx= (r-dl-f64 a rt hro d n got) 0) (f64= (ffi-read-f64 d (fx* 8 (fx- n 1))) last)
-                  (fx= (r-write a rt hrw f (fx* 4 n)) 0))))
-    (c-free got)
+                  (fx= (r/download-f32-as-f64 a rt hro d n got) 0) (f64= (ffi-read-f64 d (fx* 8 (fx- n 1))) last)
+                  (fx= (r/write a rt hrw f (fx* 4 n)) 0))))
+    (b/blk-free got "the download count")
     ok))
 
 ;; Typed copies from and into mmap tables whose backing files were truncated must fail with ERR_IO.
 (def- case-mmap-trunc ((h R67) (scratch str)) -> bool (!io !fs !ffi)
-  (r-sigbus 0)
+  (step! h "the runtime start")
+  (r/fatal-sigbus!)
   (let ((rt (create! h 2)) (n 4096) (a (R67-api h)))
     (if (= rt 0)
       nil
@@ -433,28 +389,43 @@
              (_w (check h (and (write-f32-file ro n 0.25) (write-f32-file rw n 0.25)) "write the table fixtures" ro))
              (hro (mmap-open h rt ro n nil)) (hrw (mmap-open h rt rw n t))
              (_o (check h (and (not (= hro 0)) (not (= hrw 0))) "TBE_MMAP_OPEN a read-only and a writable f32 table" (last-err h)))
-             (f (c-calloc n 4)) (d (c-calloc n 8)))
-        (step! "the copies before truncation")
-        (check h (and (not (= f 0)) (not (= d 0)) (trunc-pre h rt hro hrw f d n)) "download, widen and write work before truncation"
+             (f (b/blk-zero (fx* 4 n))) (d (b/blk-zero (fx* 8 n))))
+        (step! h "the copies before truncation")
+        (check h (trunc-pre h rt hro hrw f d n) "download, widen and write work before truncation"
                (last-err h))
         (check h (and (fx= (c-truncate ro 4096) 0) (fx= (c-truncate rw 0) 0))
                "truncate the read-only file to one page, the writable to 0" "")
-        (if (and (not (= f 0)) (not (= d 0)) (not (= hro 0)) (not (= hrw 0))) (trunc-copies h rt hro hrw f d n) nil)
-        (step! "the calls after the faults")
+        (if (and (not (= hro 0)) (not (= hrw 0))) (trunc-copies h rt hro hrw f d n) nil)
+        (step! h "the calls after the faults")
         (let ((r (send h rt "V1 10 PING" 128)))
           (check h (and (fx= (at r 0) 0) (equal (at r 1) "OK 10 PONG\n")) "the session keeps working (PING)" (at r 1)))
         (check h (= (active h rt) 2) "both tables are still live" "")
-        (check h (and (fx= (r-free a rt hro) 0) (fx= (r-free a rt hrw) 0) (= (active h rt) 0)) "free both tables" (last-err h))
-        (check h (fx= (r-destroy a rt) 0) "destroy" (last-err h))
+        (check h (and (fx= (r/free a rt hro) 0) (fx= (r/free a rt hrw) 0) (= (active h rt) 0)) "free both tables" (last-err h))
+        (check h (fx= (r/destroy a rt) 0) "destroy" (last-err h))
         (c-unlink ro) (c-unlink rw)
-        (c-free f) (c-free d)))))
+        (b/blk-free f "the f32 download") (b/blk-free d "the f64 download")))))
+
+;; ---------------------------------------------------------------------------------------------
+;; regs
+;; ---------------------------------------------------------------------------------------------
+
+;; Runs every entry point under the callee-saved register probe, after proving that the probe sees each register.
+(def- case-regs ((h R67)) -> bool (!io !ffi)
+  (let ((r (r/register-probe (R67-api h))))
+    (if (at r 0)
+      (progn
+        (check h (= (at r 1) 0) "the probe reports a change of each callee-saved register" (cat (str (at r 1)) " missed"))
+        (check h (at r 2) "all 13 entry points succeed under the probe" (last-err h))
+        (check h (equal (at r 3) "") "every entry point preserves rbx, rbp and r12-r15" (cat "changed by" (at r 3))))
+      (print "[SKIP] regs: the callee-saved register probe needs x86-64"))
+    t))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------------------------
 
 ;; Runs one case against the bound table; returns nil for an unknown case.
-(def- run-case ((h R67) (c str) (scratch str)) -> bool (!io !fs !ffi)
+(def- run-case ((h R67) (c str) (scratch str)) -> bool (!io !fs !ffi !try)
   (cond
     ((equal c "shm") (case-shm h) t)
     ((equal c "fork") (case-fork h) t)
@@ -462,25 +433,35 @@
     ((equal c "fork-storm") (case-fork-storm h) t)
     ((equal c "dlpack") (case-dlpack h) t)
     ((equal c "mmap-trunc") (case-mmap-trunc h scratch) t)
+    ((equal c "regs") (case-regs h) t)
     (t nil)))
 
-;; Prints the verdict line; returns the exit code.
+;; Prints the verdict line and frees the counters; returns the exit code.
 (def- verdict ((h R67)) -> i64 (!io !ffi)
   (let ((bad (ffi-read-i64 (R67-st h) 0)))
     (print (cat (if (fx= bad 0) "[DONE] " "[FAILED] ") (R67-name h) ": " (str bad) " failed check(s)"))
+    (ffi-free-buf (R67-st h) 8)
     (if (fx= bad 0) 0 1)))
 
-;; Entry: harness <case> <libalien_ml_rt.so> <scratch-dir>.
-(def main () -> i64 (!io !fs !ffi)
-  (let ((args (cdr (sys-argv))))
-    (if (fx< (len args) 3)
-      (progn (print-err "usage: harness shm|fork|fork-busy|fork-storm|dlclose|dlpack|mmap-trunc <libalien_ml_rt.so> <scratch-dir>") 2)
-      (let* ((c (nth 0 args)) (so (nth 1 args)) (scratch (nth 2 args)) (st (ffi-alloc-buf 16)) (h0 (make-r67 c st 0)))
-        (r-set-case c)
-        (if (equal c "dlclose")
-          (progn (case-dlclose h0 so scratch) (verdict h0))
-          (let ((a (load! h0 so)))
-            (cond
-              ((= a 0) 1)
-              ((run-case (make-r67 c st a) c scratch) (r-release a) (verdict h0))
-              (t (print-err (cat "unknown case " c)) 2))))))))
+;; Entry: harness <case> <libalien_ml_rt.so> <scratch-dir> [planted-fault].
+(def- run ((c str) (so str) (scratch str) (fault str)) -> i64 (!io !fs !ffi !try)
+  (let* ((st (ffi-alloc-buf 8)) (linked (r/linked? so)) (h0 (make-r67 c st 0 linked)))
+    (if (equal c "dlclose")
+      (progn (case-dlclose h0 so scratch) (verdict h0))
+      (let ((a (load! h0 so)))
+        (cond
+          ((= a 0) 1)
+          ((not (or (equal fault "") (r/mutate! a fault))) (print-err (cat "unknown planted fault " fault)) 2)
+          ((run-case (make-r67 c st a linked) c scratch) (r/release a) (verdict h0))
+          (t (print-err (cat "unknown case " c)) 2))))))
+
+;; The C entry point. An uncaught error is reported and fails the run.
+(def harness-main ((argc i64) (argv int)) -> i64 (!io !fs !ffi !try)
+  (if (fx< argc 4)
+    (progn (print-err "usage: harness shm|fork|fork-busy|fork-storm|dlclose|dlpack|mmap-trunc|regs <libalien_ml_rt.so | -> <scratch-dir> [planted-fault]") 2)
+    (let ((r (xa-try (lambda ()
+                       (run (b/c-string (ffi-read-ptr argv 8)) (b/c-string (ffi-read-ptr argv 16)) (b/c-string (ffi-read-ptr argv 24))
+                            (b/c-string (ffi-read-ptr argv 32)))))))
+      (if (eq (at r 0) 'ok) (at r 1) (progn (print-err (cat "harness error: " (str (at r 1)))) 1)))))
+
+(export-c "r67_harness_main" harness-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
