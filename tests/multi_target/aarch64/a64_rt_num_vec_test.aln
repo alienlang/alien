@@ -1,0 +1,470 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_rt_num_vec_test.aln -- Exhaustive parity and fuzz gate for AArch64 bignum,
+;;; SIMD bytes/string, and vector runtime kernels.
+;;; Verifies exact known-good checksums and x86-64 -O2 == AArch64 -O1 == -O2 == -Os == -O2 GC64K parity across:
+;;;   1) Bignum add/sub/cmp/neg/mul/div/mod/fmt/parse (carry chains, skewed copy tails, schoolbook & Karatsuba,
+;;;      Knuth D shifts s=0..31, SWAR 18-digit parse, D&C parse/fmt & zero-padding, lengths 1..4050 digits);
+;;;   2) bytes-find-non-ascii, bytes-ascii-upcase/downcase (incl. >256 KiB slow path), bytes-find-json-special,
+;;;      bytes-patch-u32 (4..70B), bytes-xxh32 (0..257B + 4 KiB exact reference digest);
+;;;   3) f32-vec-dot-rows (0..13 rows x 0..129 dims), f32-vec-dot-batch (idp!=0, non-monotonic & duplicate IDs,
+;;;      non-exact floats 1/3, -0.1, cancellation, NaN, +Inf, -Inf, -0.0 via f64-to-bits),
+;;;      f64-vec-mask-filter (dense/sparse/zero-skip/NaN/Inf), u8-vec-swizzle16 (256 mask bytes, self-overlap);
+;;;   4) u8-vec-hamming-rows (0..257B Harley-Seal CSA + tails), u8-vec-adc-rows (0..67 sub-quantizers),
+;;;      f32-vec-rng-select (exact selected IDs for L2/cosine/IP + NaN/+Inf/-Inf/-0.0 edge cases);
+;;;   5) Pure-Alien ELF64 .symtab -Os size pin (rt_w1n_u64_addsub <= 232 B) + negative-control fail-closed check.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_rt_num_vec_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck400 cstr elf-find-sec env-or find-qemu join-path no-skip-strict-mode-p rd-u16 rd-u32 rd-u64))
+
+;; Corpus part 1: pure builders and bignum add/sub/cmp/neg/mul/div/fmt/parse edge-case tests.
+(def- corpus-part-1 () -> str
+  (cat
+    "(def mk-str-lp ((sb strbuf) (i i64) (n i64) (ch i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-str-lp (strbuf-push-byte! sb ch) (fx+ i 1) n ch)))\n"
+    "(def mk-str ((n i64) (ch i64)) -> str (mk-str-lp (strbuf-new (if (fx> n 0) n 1)) 0 n ch))\n"
+    "(def mk-str-at-lp ((sb strbuf) (i i64) (n i64) (fill i64) (pos i64) (ch i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-str-at-lp (strbuf-push-byte! sb (if (fx= i pos) ch fill)) (fx+ i 1) n fill pos ch)))\n"
+    "(def mk-str-at ((n i64) (fill i64) (pos i64) (ch i64)) -> str\n"
+    "  (mk-str-at-lp (strbuf-new (if (fx> n 0) n 1)) 0 n fill pos ch))\n"
+    "(def mk-all256-lp ((sb strbuf) (i i64)) -> str\n"
+    "  (if (fx>= i 256) (strbuf-to-str sb) (mk-all256-lp (strbuf-push-byte! sb i) (fx+ i 1))))\n"
+    "(def pow2-lp ((k i64) (acc any)) -> any\n"
+    "  (if (fx<= k 0) acc (pow2-lp (fx- k 1) (+ acc acc))))\n"
+    "(def big-pow2 ((k i64)) -> any\n"
+    "  (if (fx< k 60) (pow2-lp k 1)\n"
+    "    (let* ((h (fxshr k 1)) (p (big-pow2 h)) (sq (* p p)))\n"
+    "      (if (fx= (fxand k 1) 1) (+ sq sq) sq))))\n"
+    "(def big-pow10 ((k i64)) -> any (int (cat \"1\" (mk-str k 48))))\n"
+    "(def big-carry-lp ((ks list) (acc i64)) -> i64\n"
+    "  (if (or (null ks) (fx< acc 0)) acc\n"
+    "    (let* ((k (car ks)) (p (big-pow2 k)) (m1 (- p 1)) (p1 (+ m1 1))\n"
+    "           (d1 (- p1 1)) (negp (- 0 p)) (neg2 (- 0 negp))\n"
+    "           (skew-a (+ p 1234567890123456789012345))\n"
+    "           (skew-s (- skew-a 1234567890123456789012345))\n"
+    "           (c-eq (if (and (= p p1) (< m1 p) (> p m1) (= d1 m1) (= neg2 p) (= skew-s p)) 1 0)))\n"
+    "      (if (fx= c-eq 1) (big-carry-lp (cdr ks) (fx+ acc k)) -999))))\n"
+    "(def big-cmp-lp ((bs list) (base any) (acc i64)) -> i64\n"
+    "  (if (or (null bs) (fx< acc 0)) acc\n"
+    "    (let* ((bit (car bs)) (d (big-pow2 bit)) (hi (+ base d)) (lo (- base d)))\n"
+    "      (if (and (= base base) (< base hi) (> hi base) (> base lo) (< lo base)\n"
+    "               (= (- hi base) d) (= (- base lo) d))\n"
+    "        (big-cmp-lp (cdr bs) base (fx+ acc bit)) -999))))\n"
+    "(def big-mul-lp ((pairs list) (acc i64)) -> i64\n"
+    "  (if (or (null pairs) (fx< acc 0)) acc\n"
+    "    (let* ((pr (car pairs)) (ka (car pr)) (kb (cdr pr))\n"
+    "           (a (- (big-pow2 ka) 1)) (b (- (big-pow2 kb) 1))\n"
+    "           (ab (* a b)) (q (/ ab b)) (r (mod ab b))\n"
+    "           (a1 (+ a 1)) (ab1 (* a1 b)) (diff (- ab1 ab))\n"
+    "           (fx-m (* a 1152921504606846975)) (fx-n (* a -1152921504606846975))\n"
+    "           (ok (and (= q a) (= r 0) (= diff b) (= (+ fx-m fx-n) 0)\n"
+    "                    (= (/ fx-m 1152921504606846975) a))))\n"
+    "      (if ok (big-mul-lp (cdr pairs) (fx+ acc (fx+ ka kb))) -999))))\n"
+    "(def big-div-sh-lp ((s i64) (acc i64)) -> i64\n"
+    "  (if (or (fx>= s 32) (fx< acc 0)) acc\n"
+    "    (let* ((v (+ (big-pow2 (fx+ 96 s)) 12345678901234567))\n"
+    "           (u (+ (* v (big-pow2 (fx+ 160 s))) (big-pow2 (fx+ 32 s))))\n"
+    "           (q (/ u v)) (r (mod u v))\n"
+    "           (nu (- 0 u)) (nq (/ nu v)) (nr (mod nu v)))\n"
+    "      (if (and (= (+ (* q v) r) u) (>= r 0) (< r v)\n"
+    "               (= (+ (* nq v) nr) nu) (>= nr 0) (< nr v))\n"
+    "        (big-div-sh-lp (fx+ s 1) (fx+ acc 1)) -999))))\n"
+    "(def big-str-lp ((ks list) (acc i64)) -> i64\n"
+    "  (if (or (null ks) (fx< acc 0)) acc\n"
+    "    (let* ((k (car ks)) (p (big-pow10 k)) (m1 (- p 1)) (p1 (+ p 1)) (nm (- 0 p1))\n"
+    "           (sp (str p)) (sm (str m1)) (s1 (str p1)) (sn (str nm))\n"
+    "           (trail (cat \"00000000000000000000\" s1 \"xyz999\"))\n"
+    "           (ok (and (= (int sp) p) (= (int sm) m1) (= (int s1) p1) (= (int sn) nm)\n"
+    "                    (= (int trail) p1) (fx= (len sp) (fx+ k 1)) (fx= (len sm) k))))\n"
+    "      (if ok (big-str-lp (cdr ks) (fx+ acc k)) -999))))\n"
+    "(def test-bignum () -> i64\n"
+    "  (let* ((r0 (big-carry-lp (list 63 64 65 96 128 192 256 512 1024 2048) 0))\n"
+    "         (base (big-pow2 2100))\n"
+    "         (r1 (if (fx< r0 0) r0 (big-cmp-lp (list 0 1 31 32 63 64 224 255 256 257 512 1023 1024 2048) base r0)))\n"
+    "         (r2 (if (fx< r1 0) r1 (big-mul-lp (list (cons 64 64) (cons 96 96) (cons 128 160) (cons 192 224)\n"
+    "                                                 (cons 320 352) (cons 544 512) (cons 1024 1024)\n"
+    "                                                 (cons 3200 3200) (cons 3500 200)) r1)))\n"
+    "         (r3 (if (fx< r2 0) r2 (big-div-sh-lp 0 r2)))\n"
+    "         (r4 (if (fx< r3 0) r3 (big-str-lp (list 18 19 20 21 36 37 100 320 1200 4000 4050) r3))))\n"
+    "    r4))\n"))
+
+;; Corpus part 2: non-ascii, ascii case-folding (incl. slow path >256 KiB), json-special, patch-u32, xxh32.
+(def- corpus-part-2 () -> str
+  (cat
+    "(def exp-json-sp ((b i64)) -> bool (or (fx< b 32) (fx>= b 128) (fx= b 34) (fx= b 92)))\n"
+    "(def bytes-256-chk ((all str) (up str) (dn str) (i i64)) -> i64\n"
+    "  (if (fx>= i 256) 1\n"
+    "    (let* ((eu (if (and (fx>= i 97) (fx<= i 122)) (fx- i 32) i))\n"
+    "           (ed (if (and (fx>= i 65) (fx<= i 90)) (fx+ i 32) i))\n"
+    "           (s1 (mk-str 1 i))\n"
+    "           (na-ok (fx= (bytes-find-non-ascii s1 0) (if (fx>= i 128) 0 1)))\n"
+    "           (js-ok (fx= (bytes-find-json-special s1 0 1) (if (exp-json-sp i) 0 1))))\n"
+    "      (if (and (fx= (byte up i) eu) (fx= (byte dn i) ed) na-ok js-ok)\n"
+    "        (bytes-256-chk all up dn (fx+ i 1)) 0))))\n"
+    "(def scan-len-lp ((n i64) (acc i64)) -> i64\n"
+    "  (if (or (fx> n 257) (fx< acc 0)) acc\n"
+    "    (let* ((up (mk-str n 65)) (lo (mk-str n 97))\n"
+    "           (u-id (bytes-ascii-upcase up)) (d-id (bytes-ascii-downcase lo))\n"
+    "           (u-tr (bytes-ascii-upcase lo)) (d-tr (bytes-ascii-downcase up))\n"
+    "           (mid (fxshr n 1))\n"
+    "           (s-na (if (fx> n 0) (mk-str-at n 65 mid 245) \"\"))\n"
+    "           (s-js (if (fx> n 0) (mk-str-at n 65 (fx- n 1) 92) \"\"))\n"
+    "           (s-fl (if (fx> n 0) (mk-str-at n 65 (fx- n 1) 122) \"\"))\n"
+    "           (st (if (fx> n 17) 13 0))\n"
+    "           (ok (and (eq u-id up) (eq d-id lo) (equal u-tr up) (equal d-tr lo)\n"
+    "                    (fx= (bytes-find-non-ascii up 0) n) (fx= (bytes-find-non-ascii up st) n)\n"
+    "                    (fx= (bytes-find-json-special up 0 n) n) (fx= (bytes-find-json-special up st n) n)\n"
+    "                    (or (fx= n 0)\n"
+    "                        (and (fx= (bytes-find-non-ascii s-na 0) mid)\n"
+    "                             (fx= (bytes-find-non-ascii s-na (fx+ mid 1)) n)\n"
+    "                             (fx= (bytes-find-json-special s-js 0 n) (fx- n 1))\n"
+    "                             (fx= (bytes-find-json-special s-js 0 (fx- n 1)) (fx- n 1))\n"
+    "                             (equal (bytes-ascii-upcase s-fl) (mk-str-at n 65 (fx- n 1) 90)))))))\n"
+    "      (if ok (scan-len-lp (fx+ n 1) (fx+ acc (fxand (bytes-xxh32 up 0 n 17) 1023))) -999))))\n"
+    "(def patch-len-lp ((n i64) (acc i64)) -> i64\n"
+    "  (if (or (fx> n 70) (fx< acc 0)) acc\n"
+    "    (let* ((base (mk-str n 65)) (off (fxshr (fx- n 4) 1))\n"
+    "           (p (bytes-patch-u32 base off 1145258561))\n"
+    "           (ok (and (fx= (len p) n) (fx= (bytes-u32-at p off) 1145258561)\n"
+    "                    (or (fx= off 0) (fx= (byte p 0) 65))\n"
+    "                    (or (fx>= (fx+ off 4) n) (fx= (byte p (fx- n 1)) 65)))))\n"
+    "      (if ok (patch-len-lp (fx+ n 1) (fx+ acc n)) -999))))\n"
+    "(def test-bytes-scans () -> i64\n"
+    "  (let* ((all (mk-all256-lp (strbuf-new 256) 0))\n"
+    "         (up (bytes-ascii-upcase all)) (dn (bytes-ascii-downcase all))\n"
+    "         (ok256 (bytes-256-chk all up dn 0))\n"
+    "         (big-lo (mk-str 262200 97)) (big-up (bytes-ascii-upcase big-lo))\n"
+    "         (big-ok (and (fx= (len big-up) 262200) (fx= (byte big-up 0) 65)\n"
+    "                      (fx= (byte big-up 131072) 65) (fx= (byte big-up 262199) 65)))\n"
+    "         (s4k (mk-str-at 4096 65 4091 195)) (j4k (mk-str-at 4096 65 4093 34))\n"
+    "         (h4k (bytes-xxh32 s4k 0 4096 99))\n"
+    "         (ok4k (and (fx= (bytes-find-non-ascii s4k 0) 4091)\n"
+    "                    (fx= (bytes-find-non-ascii s4k 11) 4091)\n"
+    "                    (fx= (bytes-find-json-special j4k 0 4096) 4093)\n"
+    "                    (fx= (bytes-find-json-special j4k 13 4096) 4093))))\n"
+    "    (if (and (fx= ok256 1) big-ok ok4k (fx= h4k 285698037))\n"
+    "      (let* ((r1 (scan-len-lp 0 0))\n"
+    "             (_1 (if (fx< r1 0) (error \"scan-len-lp failed\") 0))\n"
+    "             (r2 (patch-len-lp 4 r1))\n"
+    "             (_2 (if (fx< r2 0) (error \"patch-len-lp failed\") 0)))\n"
+    "        (fx+ r2 (fxand h4k 268435455)))\n"
+    "      (error \"test-bytes-scans failed\"))))\n"))
+
+;; Corpus part 3a: f32-vec-dot-rows and f32-vec-dot-batch (idp!=0, non-exact floats, NaN/Inf/-0.0 via f64-to-bits).
+(def- corpus-part-3a () -> str
+  (cat
+    "(def fill-f32 ((v !f32-vec) (i i64) (n i64) (sd i64)) -> f32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (fill-f32 (f32-vec-set v i (f64* (f64 (fx- (fxmod (fx+ (fx* i 13) sd) 15) 7)) 0.25)) (fx+ i 1) n sd)))\n"
+    "(def ref-dot ((q f32-vec) (fl f32-vec) (rb i64) (k i64) (dim i64) (acc f64)) -> f64\n"
+    "  (if (fx>= k dim) acc\n"
+    "    (ref-dot q fl rb (fx+ k 1) dim (f64+ acc (f64* (f32-vec-ref q k) (f32-vec-ref fl (fx+ rb k)))))))\n"
+    "(def chk-dot-rows ((q f32-vec) (fl f32-vec) (out f64-vec) (dim i64) (rs i64) (st i64) (i i64) (cnt i64)) -> bool\n"
+    "  (if (fx>= i cnt) t\n"
+    "    (let ((got (f64-vec-ref out i)) (exp (ref-dot q fl (fx* (fx+ st i) rs) 0 dim 0.0)))\n"
+    "      (if (f64= got exp) (chk-dot-rows q fl out dim rs st (fx+ i 1) cnt) nil))))\n"
+    "(def dot-dim-lp ((dims list) (q f32-vec) (fl f32-vec) (acc i64)) -> i64\n"
+    "  (if (or (null dims) (fx< acc 0)) acc\n"
+    "    (let* ((d (car dims)) (rs (fx+ d 3))\n"
+    "           (o0 (f32-vec-dot-rows q fl d rs 0 0 (f64-vec-make 17 0.0)))\n"
+    "           (o1 (f32-vec-dot-rows q fl d rs 1 1 (f64-vec-make 17 0.0)))\n"
+    "           (o3 (f32-vec-dot-rows q fl d rs 2 3 (f64-vec-make 17 0.0)))\n"
+    "           (o4 (f32-vec-dot-rows q fl d rs 0 4 (f64-vec-make 17 0.0)))\n"
+    "           (o9 (f32-vec-dot-rows q fl d rs 3 9 (f64-vec-make 17 0.0)))\n"
+    "           (o13 (f32-vec-dot-rows q fl d rs 1 13 (f64-vec-make 17 0.0)))\n"
+    "           (ok (and (chk-dot-rows q fl o0 d rs 0 0 0) (chk-dot-rows q fl o1 d rs 1 0 1)\n"
+    "                    (chk-dot-rows q fl o3 d rs 2 0 3) (chk-dot-rows q fl o4 d rs 0 0 4)\n"
+    "                    (chk-dot-rows q fl o9 d rs 3 0 9) (chk-dot-rows q fl o13 d rs 1 0 13))))\n"
+    "      (if ok (dot-dim-lp (cdr dims) q fl (fx+ acc d)) -999))))\n"
+    "(def fill-f32-nonex ((v !f32-vec) (i i64) (n i64) (sd i64)) -> f32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* ((m (fxmod (fx+ i sd) 7))\n"
+    "           (x (if (fx= m 0) (f64/ 1.0 3.0) (if (fx= m 1) -0.1 (if (fx= m 2) 1000000.0\n"
+    "                (if (fx= m 3) -1000000.0 (if (fx= m 4) 0.125 (if (fx= m 5) -0.0 0.3))))))))\n"
+    "      (fill-f32-nonex (f32-vec-set v i x) (fx+ i 1) n sd))))\n"
+    "(def bits-eq-p ((a f64) (b f64)) -> bool\n"
+    "  (equal (f64->bits a) (f64->bits b)))\n"
+    "(def chk-batch-1r ((q f32-vec) (fl f32-vec) (dim i64) (rs i64) (ids i32-vec) (off i64) (out f64-vec) (i i64) (n i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (let* ((s1 (f32-vec-dot-batch q fl dim rs ids (fx+ off i) 1 (f64-vec-make 1 0.0))))\n"
+    "      (if (bits-eq-p (f64-vec-ref out i) (f64-vec-ref s1 0))\n"
+    "        (chk-batch-1r q fl dim rs ids off out (fx+ i 1) n) nil))))\n"
+    "(def chk-vec-slice ((a f64-vec) (ao i64) (b f64-vec) (bo i64) (i i64) (n i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (if (bits-eq-p (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i)))\n"
+    "      (chk-vec-slice a ao b bo (fx+ i 1) n) nil)))\n"
+    "(def hash-bits-lp ((out f64-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (let* ((x (f64-vec-ref out i))\n"
+    "           (b (if (not (f64= x x)) 77777 (to-fx (mod (f64->bits x) 1152921504606846975)))))\n"
+    "      (hash-bits-lp out (fx+ i 1) n (fxand (fx+ (fx* h 131) (fxand b 1073741823)) 268435455)))))\n"
+    "(def to-fx ((x any)) -> i64 (if (fixnump x) x 0))\n"
+    "(def fill-i32-list ((v !i32-vec) (xs list) (i i64)) -> i32-vec\n"
+    "  (if (null xs) v (fill-i32-list (i32-vec-set v i (car xs)) (cdr xs) (fx+ i 1))))\n"
+    "(def test-dot-batch () -> i64\n"
+    "  (let* ((q (fill-f32-nonex (f32-vec-make 64 0.0) 0 64 0))\n"
+    "         (fl (fill-f32-nonex (f32-vec-make 400 0.0) 0 400 2))\n"
+    "         (fl (f32-vec-set fl 240 (f64/ 0.0 0.0)))\n"
+    "         (fl (f32-vec-set fl 280 (f64/ 1.0 0.0)))\n"
+    "         (fl (f32-vec-set fl 320 (f64/ -1.0 0.0)))\n"
+    "         (fl (f32-vec-set fl 360 -0.0))\n"
+    "         (ids (fill-i32-list (i32-vec-make 12 0) (list 4 0 5 2 1 6 7 8 9 3 0 5) 0))\n"
+    "         (o5 (f32-vec-dot-batch q fl 37 40 ids 0 12 (f64-vec-make 12 0.0)))\n"
+    "         (o-off (f32-vec-dot-batch q fl 37 40 ids 2 9 (f64-vec-make 9 0.0)))\n"
+    "         (o-sm (f32-vec-dot-batch q fl 7 40 ids 0 9 (f64-vec-make 9 0.0)))\n"
+    "         (dup-ok (and (bits-eq-p (f64-vec-ref o5 2) (f64-vec-ref o5 11))\n"
+    "                      (bits-eq-p (f64-vec-ref o5 1) (f64-vec-ref o5 10))\n"
+    "                      (not (bits-eq-p (f64-vec-ref o5 0) (f64-vec-ref o-off 0)))\n"
+    "                      (chk-vec-slice o5 2 o-off 0 0 9)\n"
+    "                      (chk-batch-1r q fl 37 40 ids 0 o5 0 12)\n"
+    "                      (chk-batch-1r q fl 37 40 ids 2 o-off 0 9)\n"
+    "                      (chk-batch-1r q fl 7 40 ids 0 o-sm 0 9)\n"
+    "                      (not (f64= (f64-vec-ref o5 5) (f64-vec-ref o5 5)))\n"
+    "                      (f64= (f64-vec-ref o5 6) (f64/ 1.0 0.0))\n"
+    "                      (f64= (f64-vec-ref o5 7) (f64/ -1.0 0.0)))))\n"
+    "    (if dup-ok (fx+ (hash-bits-lp o-sm 0 9 1) (fxand (hash-bits-lp o5 0 12 7) 1023))\n"
+    "      (error \"test-dot-batch failed\"))))\n"))
+
+;; Corpus part 3b: f64-vec-mask-filter and u8-vec-swizzle16.
+(def- corpus-part-3b () -> str
+  (cat
+    "(def fill-f64-edge ((v !f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* ((m (fxmod i 11))\n"
+    "           (x (if (fx= m 0) (f64/ 0.0 0.0) (if (fx= m 1) -0.0\n"
+    "                (if (fx= m 2) (f64/ 1.0 0.0) (if (fx= m 3) (f64/ -1.0 0.0)\n"
+    "                  (f64* (f64 (fx- m 5)) 1.5)))))))\n"
+    "      (fill-f64-edge (f64-vec-set v i x) (fx+ i 1) n))))\n"
+    "(def fill-sparse-m ((v !u8-vec) (i i64) (n i64)) -> u8-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((b (if (or (fx= i 0) (fx= i 11) (fx= i 25) (fx= i 26)) 170 0)))\n"
+    "      (fill-sparse-m (u8-vec-set v i b) (fx+ i 1) n))))\n"
+    "(def mask-ref-bit ((x f64) (op i64) (mn f64) (mx f64)) -> bool\n"
+    "  (if (fx= op 0) (and (or (f64> x mn) (f64= x mn)) (or (f64< x mx) (f64= x mx)))\n"
+    "    (if (fx= op 1) (f64< x mx) (f64> x mn))))\n"
+    "(def chk-mask-bits ((fv f64-vec) (mb i64) (ob i64) (base i64) (op i64) (mn f64) (mx f64) (b i64)) -> bool\n"
+    "  (if (fx>= b 8) t\n"
+    "    (let* ((in1 (not (fx= (fxand (fxshr mb b) 1) 0)))\n"
+    "           (got (not (fx= (fxand (fxshr ob b) 1) 0)))\n"
+    "           (exp (and in1 (mask-ref-bit (f64-vec-ref fv (fx+ base b)) op mn mx))))\n"
+    "      (if (eq got exp) (chk-mask-bits fv mb ob base op mn mx (fx+ b 1)) nil))))\n"
+    "(def chk-mask-lp ((fv f64-vec) (m u8-vec) (out u8-vec) (lo i64) (op i64) (mn f64) (mx f64) (bi i64) (nb i64)) -> bool\n"
+    "  (if (fx>= bi nb) t\n"
+    "    (let* ((mb (u8-vec-ref m bi)) (ob (u8-vec-ref out bi)))\n"
+    "      (if (chk-mask-bits fv mb ob (fx+ lo (fxshl bi 3)) op mn mx 0)\n"
+    "        (chk-mask-lp fv m out lo op mn mx (fx+ bi 1) nb) nil))))\n"
+    "(def fill-u8-ramp ((v !u8-vec) (i i64) (n i64) (sd i64)) -> u8-vec\n"
+    "  (if (fx>= i n) v (fill-u8-ramp (u8-vec-set v i (fxand (fx+ (fx* i 37) sd) 255)) (fx+ i 1) n sd)))\n"
+    "(def chk-swz-lp ((dst u8-vec) (doff i64) (src u8-vec) (soff i64) (msk u8-vec) (moff i64) (k i64)) -> bool\n"
+    "  (if (fx>= k 16) t\n"
+    "    (let* ((idx (u8-vec-ref msk (fx+ moff k)))\n"
+    "           (exp (if (fx< idx 16) (u8-vec-ref src (fx+ soff idx)) 0)))\n"
+    "      (if (fx= (u8-vec-ref dst (fx+ doff k)) exp)\n"
+    "        (chk-swz-lp dst doff src soff msk moff (fx+ k 1)) nil))))\n"
+    "(def swz-256-lp ((src u8-vec) (m256 u8-vec) (off i64)) -> bool\n"
+    "  (if (fx>= off 256) t\n"
+    "    (let ((out (u8-vec-swizzle16 (u8-vec-make 24 77) 3 src 2 m256 off)))\n"
+    "      (if (and (chk-swz-lp out 3 src 2 m256 off 0) (fx= (u8-vec-ref out 2) 77) (fx= (u8-vec-ref out 19) 77))\n"
+    "        (swz-256-lp src m256 (fx+ off 16)) nil))))\n"
+    "(def mk-id256 ((v !u8-vec) (i i64)) -> u8-vec\n"
+    "  (if (fx>= i 256) v (mk-id256 (u8-vec-set v i i) (fx+ i 1))))\n"
+    "(def test-dot-mask-swz () -> i64\n"
+    "  (let* ((q (fill-f32 (f32-vec-make 160 0.0) 0 160 3))\n"
+    "         (fl (fill-f32 (f32-vec-make 3200 0.0) 0 3200 7))\n"
+    "         (rd (dot-dim-lp (list 0 1 3 4 7 8 9 15 16 17 23 24 25 31 32 33 64 129) q fl 0))\n"
+    "         (rb (test-dot-batch))\n"
+    "         (fv (fill-f64-edge (f64-vec-make 256 0.0) 0 256))\n"
+    "         (md (u8-vec-make 32 255)) (ms (fill-sparse-m (u8-vec-make 32 0) 0 32)) (mz (u8-vec-make 32 0))\n"
+    "         (r0 (f64-vec-mask-filter fv md 0 0 -1.5 3.0)) (r1 (f64-vec-mask-filter fv md 0 1 -1.5 3.0))\n"
+    "         (r2 (f64-vec-mask-filter fv md 0 2 -1.5 3.0)) (rs (f64-vec-mask-filter fv ms 0 0 -1.5 3.0))\n"
+    "         (rz (f64-vec-mask-filter fv mz 0 0 -1.5 3.0))\n"
+    "         (mok (and (chk-mask-lp fv md r0 0 0 -1.5 3.0 0 32) (chk-mask-lp fv md r1 0 1 -1.5 3.0 0 32)\n"
+    "                   (chk-mask-lp fv md r2 0 2 -1.5 3.0 0 32) (chk-mask-lp fv ms rs 0 0 -1.5 3.0 0 32)\n"
+    "                   (chk-mask-lp fv mz rz 0 0 -1.5 3.0 0 32)))\n"
+    "         (src (fill-u8-ramp (u8-vec-make 32 0) 0 32 5)) (m256 (mk-id256 (u8-vec-make 256 0) 0))\n"
+    "         (rev (fill-u8-ramp (u8-vec-make 16 0) 0 16 1))\n"
+    "         (s1 (fill-u8-ramp (u8-vec-make 32 0) 0 32 11)) (s1-orig (fill-u8-ramp (u8-vec-make 32 0) 0 32 11))\n"
+    "         (s1 (u8-vec-swizzle16 s1 6 s1 0 rev 0))\n"
+    "         (s2 (fill-u8-ramp (u8-vec-make 32 0) 0 32 11)) (s2 (u8-vec-swizzle16 s2 0 s2 6 rev 0))\n"
+    "         ((u1 !u8-vec) (u8-vec-swizzle16 (u8-vec-make 32 0) 4 src 2 rev 0))\n"
+    "         (sok (and (swz-256-lp src m256 0) (chk-swz-lp s1 6 s1-orig 0 rev 0 0)\n"
+    "                   (chk-swz-lp s2 0 s1-orig 6 rev 0 0) (chk-swz-lp u1 4 src 2 rev 0 0))))\n"
+    "    (if (and (fx>= rd 0) (fx>= rb 0) mok sok) (fx+ rd rb) (error \"test-dot-mask-swz failed\"))))\n"))
+
+;; Corpus part 4: hamming-rows (0..257B), adc-rows (0..67), exact rng-select IDs + NaN/Inf/-0.0, fail-closed main.
+(def- corpus-part-4 () -> str
+  (cat
+    "(def pop8 ((x i64) (acc i64)) -> i64\n"
+    "  (if (fx= x 0) acc (pop8 (fxand x (fx- x 1)) (fx+ acc 1))))\n"
+    "(def ref-ham ((q u8-vec) (c u8-vec) (rb i64) (j i64) (nb i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j nb) acc\n"
+    "    (ref-ham q c rb (fx+ j 1) nb (fx+ acc (pop8 (fxxor (u8-vec-ref q j) (u8-vec-ref c (fx+ rb j))) 0)))))\n"
+    "(def ham-nb-lp ((nb i64) (q u8-vec) (c u8-vec) (acc i64)) -> i64\n"
+    "  (if (or (fx> nb 257) (fx< acc 0)) acc\n"
+    "    (let* ((out (u8-vec-hamming-rows q c nb 1 3 (f64-vec-make 3 0.0)))\n"
+    "           (e0 (f64 (ref-ham q c nb 0 nb 0))) (e1 (f64 (ref-ham q c (fx* 2 nb) 0 nb 0)))\n"
+    "           (e2 (f64 (ref-ham q c (fx* 3 nb) 0 nb 0))))\n"
+    "      (if (and (f64= (f64-vec-ref out 0) e0) (f64= (f64-vec-ref out 1) e1) (f64= (f64-vec-ref out 2) e2))\n"
+    "        (ham-nb-lp (fx+ nb 1) q c (fx+ acc (fxand (fx+ nb (to-fx (int e0))) 255))) -999))))\n"
+    "(def fill-lut ((v !f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx>= i n) v (fill-lut (f64-vec-set v i (f64* (f64 (fxmod (fx* i 19) 97)) 0.25)) (fx+ i 1) n)))\n"
+    "(def ref-adc ((c u8-vec) (lut f64-vec) (rb i64) (j i64) (m i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64\n"
+    "  (if (fx>= j m) (f64+ (f64+ s0 s1) (f64+ s2 s3))\n"
+    "    (let* ((v (f64-vec-ref lut (fx+ (fxshl j 8) (u8-vec-ref c (fx+ rb j))))) (rm (fxand j 3)))\n"
+    "      (if (fx= rm 0) (ref-adc c lut rb (fx+ j 1) m (f64+ s0 v) s1 s2 s3)\n"
+    "        (if (fx= rm 1) (ref-adc c lut rb (fx+ j 1) m s0 (f64+ s1 v) s2 s3)\n"
+    "          (if (fx= rm 2) (ref-adc c lut rb (fx+ j 1) m s0 s1 (f64+ s2 v) s3)\n"
+    "            (ref-adc c lut rb (fx+ j 1) m s0 s1 s2 (f64+ s3 v))))))))\n"
+    "(def adc-m-lp ((m i64) (c u8-vec) (lut f64-vec) (acc i64)) -> i64\n"
+    "  (if (or (fx> m 67) (fx< acc 0)) acc\n"
+    "    (let* ((out (u8-vec-adc-rows c m lut 1 3 (f64-vec-make 3 0.0)))\n"
+    "           (e0 (ref-adc c lut m 0 m 0.0 0.0 0.0 0.0)) (e1 (ref-adc c lut (fx* 2 m) 0 m 0.0 0.0 0.0 0.0))\n"
+    "           (e2 (ref-adc c lut (fx* 3 m) 0 m 0.0 0.0 0.0 0.0)))\n"
+    "      (if (and (f64= (f64-vec-ref out 0) e0) (f64= (f64-vec-ref out 1) e1) (f64= (f64-vec-ref out 2) e2))\n"
+    "        (adc-m-lp (fx+ m 1) c lut (fx+ acc m)) -999))))\n"
+    "(def fill-rng-slab ((fl !f32-vec) (r i64) (nr i64)) -> f32-vec\n"
+    "  (if (fx>= r nr) fl\n"
+    "    (let* ((b (fx* r 5)) (x (f64* (f64 (fx+ r 1)) 0.5)) (y (f64* (f64 (fxmod (fx* r 3) 7)) 0.25))\n"
+    "           (z (f64* (f64 (fxmod r 5)) 0.25)) (w 0.25)\n"
+    "           (n2 (if (fx= r 5) (f64/ 0.0 0.0) (if (fx= r 6) (f64/ 1.0 0.0)\n"
+    "                 (if (fx= r 7) -0.0 (if (fx= r 8) (f64/ -1.0 0.0)\n"
+    "                   (f64+ (f64+ (f64* x x) (f64* y y)) (f64+ (f64* z z) (f64* w w))))))))\n"
+    "           ((f1 !f32-vec) (f32-vec-set fl b x)) ((f2 !f32-vec) (f32-vec-set f1 (fx+ b 1) y))\n"
+    "           ((f3 !f32-vec) (f32-vec-set f2 (fx+ b 2) z)) ((f4 !f32-vec) (f32-vec-set f3 (fx+ b 3) w)))\n"
+    "      (fill-rng-slab (f32-vec-set f4 (fx+ b 4) n2) (fx+ r 1) nr))))\n"
+    "(def fill-beam-res ((s !f64-vec) (i i64) (k i64)) -> f64-vec\n"
+    "  (if (fx>= i k) s\n"
+    "    (let* ((off (fx+ 14 (fxshl i 1)))\n"
+    "           ((s1 !f64-vec) (f64-vec-set s off (f64* (f64 (fx+ i 1)) 0.5))))\n"
+    "      (fill-beam-res (f64-vec-set s1 (fx+ off 1) (f64 i)) (fx+ i 1) k))))\n"
+    "(def chk-i32-seq ((g i32-vec) (xs list) (i i64)) -> bool\n"
+    "  (if (null xs) t\n"
+    "    (if (fx= (i32-vec-ref g i) (car xs)) (chk-i32-seq g (cdr xs) (fx+ i 1)) nil)))\n"
+    "(def dump-i32-lp ((g i32-vec) (i i64) (n i64) (acc str)) -> str\n"
+    "  (if (fx>= i n) acc (dump-i32-lp g (fx+ i 1) n (cat acc (cat (if (fx= i 0) \"\" \",\") (str (i32-vec-ref g i)))))))\n"
+    "(def hash-i32-lp ((g i32-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h (hash-i32-lp g (fx+ i 1) n (fxand (fx+ (fx* h 31) (fx+ (i32-vec-ref g i) 1)) 268435455))))\n"
+    "(def test-code-rng () -> i64\n"
+    "  (let* ((q (fill-u8-ramp (u8-vec-make 260 0) 0 260 7)) (c (fill-u8-ramp (u8-vec-make 1200 0) 0 1200 13))\n"
+    "         (rh (ham-nb-lp 0 q c 0)) (lut (fill-lut (f64-vec-make 17408 0.0) 0 17408))\n"
+    "         (ra (if (fx< rh 0) (error \"ham-nb-lp failed\") (adc-m-lp 0 c lut 0)))\n"
+    "         (_a (if (fx< ra 0) (error \"adc-m-lp failed\") 0))\n"
+    "         (fl (fill-rng-slab (f32-vec-make 100 0.0) 0 20))\n"
+    "         ((s0 !f64-vec) (f64-beam-reset (f64-vec-make 100 0.0) 10 18 18))\n"
+    "         (s1 (fill-beam-res s0 0 18))\n"
+    "         (g0 (f32-vec-rng-select (i32-vec-make 24 0) 0 16 s1 10 0.0 fl 4 5 0))\n"
+    "         (g1 (f32-vec-rng-select (i32-vec-make 24 0) 0 16 s1 10 0.0 fl 4 5 1))\n"
+    "         (g2 (f32-vec-rng-select (i32-vec-make 24 0) 0 16 s1 10 0.0 fl 4 5 2))\n"
+    "         (seq-ok (and (chk-i32-seq g0 (list 6 0 2 5 6 9 14) 0)\n"
+    "                      (chk-i32-seq g1 (list 1 0) 0) (chk-i32-seq g2 (list 1 0) 0)))\n"
+    "         (_s (if seq-ok 0 (error \"test-code-rng failed\")))\n"
+    "         (h0 (hash-i32-lp g0 0 (fx+ (i32-vec-ref g0 0) 1) 1))\n"
+    "         (h1 (hash-i32-lp g1 0 (fx+ (i32-vec-ref g1 0) 1) h0))\n"
+    "         (h2 (hash-i32-lp g2 0 (fx+ (i32-vec-ref g2 0) 1) h1)))\n"
+    "    (fxand (fx+ (fx+ rh ra) h2) 268435455)))\n"
+    "(def has-arg-p ((xs list) (want str)) -> bool\n"
+    "  (if (null xs) nil (if (equal (car xs) want) t (has-arg-p (cdr xs) want))))\n"
+    "(def main () -> i64 (!io)\n"
+    "  (if (has-arg-p (sys-argv) \"neg-control\") (error \"negative control triggered\") 0)\n"
+    "  (let* ((r1 (test-bignum)) (r2 (test-bytes-scans))\n"
+    "         (r3 (test-dot-mask-swz)) (r4 (test-code-rng)))\n"
+    "    (print (cat \"big=\" (str r1) \" bs=\" (str r2) \" dms=\" (str r3) \" cr=\" (str r4)))\n"
+    "    (if (and (fx> r1 0) (fx> r2 0) (fx> r3 0) (fx> r4 0)) 0 (error \"corpus assertion failed\"))))\n"
+    "(main)\n"))
+
+;; Walk ELF64 .symtab entries `off..end` for symbol `want`, returning its st_size or -1.
+(def- elf-sym-size-lp ((b str) (off i64) (end i64) (so i64) (se i64) (want str)) -> i64
+  (if (fx> (fx+ off 24) end) -1
+    (let ((nm (cstr b (fx+ so (rd-u32 b off)) se)))
+      (if (equal nm want) (rd-u64 b (fx+ off 16))
+        (elf-sym-size-lp b (fx+ off 24) end so se want)))))
+
+;; Read ELF64 object `path` and return st_size of symbol `want`, or -1 if missing/malformed.
+(def- elf-sym-size ((path str) (want str)) -> i64 !fs-ro
+  (let ((b (read-file path)))
+    (if (fx< (len b) 64) -1
+      (let* ((shoff (rd-u64 b 40)) (shnum (rd-u16 b 60)) (shstr (rd-u16 b 62))
+             (shs-h (fx+ shoff (fx* shstr 64)))
+             (sto (rd-u64 b (fx+ shs-h 24))) (ste (fx+ sto (rd-u64 b (fx+ shs-h 32))))
+             (si (elf-find-sec b shoff shnum sto ste 2 ".symtab" 0)))
+        (if (fx< si 0) -1
+          (let* ((sh (fx+ shoff (fx* si 64)))
+                 (sym-o (rd-u64 b (fx+ sh 24))) (sym-e (fx+ sym-o (rd-u64 b (fx+ sh 32))))
+                 (li (rd-u32 b (fx+ sh 40))) (lh (fx+ shoff (fx* li 64)))
+                 (str-o (rd-u64 b (fx+ lh 24))) (str-e (fx+ str-o (rd-u64 b (fx+ lh 32)))))
+            (elf-sym-size-lp b sym-o sym-e str-o str-e want)))))))
+
+;; Compile `src` to `bin` with `flags`, then run with optional `runner` prefix and `rargs`.
+(def- build-run ((alien str) (src str) (bin str) (flags (list str)) (runner (list str)) (rargs (list str))) -> (pair bool str) !exec
+  (let* ((cmd (append (list alien "--file" src "--bin" bin) flags))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (vec-ref cr 0) 0))
+      (cons nil (cat "compile failed: " (cat (vec-ref cr 1) (vec-ref cr 2))))
+      (let* ((rcmd (append (if (null runner) (list bin) (append runner (list bin))) rargs))
+             (rr (sh/exec-cmd rcmd "")))
+        (if (fx= (vec-ref rr 0) 0)
+          (cons t (s/trim (vec-ref rr 1)))
+          (cons nil (cat "run failed rc=" (cat (str (vec-ref rr 0)) (cat ": " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))))
+
+;; Check AArch64 -Os runtime object symbol size cap for rt_w1n_u64_addsub (<= 232 B).
+(def- check-os-addsub-size ((alien str) (work str)) -> i64 (!io !exec !fs-ro)
+  (let* ((obj (join-path work "a64_rt_os.o"))
+         (cr (sh/exec-cmd (list alien "--lib" "--emit-lib-rt" "--target" "aarch64-linux" "-Os" "--out-obj" obj) "")))
+    (if (not (fx= (vec-ref cr 0) 0))
+      (ck400 nil "aarch64 -Os --emit-lib-rt compile" (cat (vec-ref cr 1) (vec-ref cr 2)))
+      (let ((sz (elf-sym-size obj "rt_w1n_u64_addsub")))
+        (ck400 (and (fx> sz 0) (fx<= sz 232)) "aarch64 -Os rt_w1n_u64_addsub <= 232 B" (cat (str sz) " B"))))))
+
+;; Main test suite driver: exact known-good checksums across x86-64 -O2 & AArch64 -O1/-O2/-Os/GC64K + -Os size pin.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((_mk (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (find-qemu))
+         (strict (no-skip-strict-mode-p))
+         (src (join-path work "a64_rt_num_vec_corpus.aln"))
+         (_w (write-file src (cat (corpus-part-1) (cat (corpus-part-2) (cat (corpus-part-3a) (cat (corpus-part-3b) (corpus-part-4)))))))
+         (x64-bin (join-path work "x64_o2"))
+         (rx (build-run alien src x64-bin (list "-O2") nil nil))
+         (base (cdr rx))
+         (exp "big=34991 bs=17394512 dms=32033147 cr=243352035")
+         (nc (sh/exec-cmd (list x64-bin "--" "neg-control") ""))
+         (nc-ok (and (car rx) (not (fx= (vec-ref nc 0) 0))
+                     (fx>= (string-find (cat (vec-ref nc 1) (vec-ref nc 2)) "negative control triggered" 0) 0)))
+         (f0 (fx+ (ck400 (and (car rx) (equal base exp)) "x86-64 -O2 exact known-good baseline" base)
+                  (ck400 nc-ok "negative control exits non-zero" (cat "rc=" (cat (str (vec-ref nc 0)) (cat " " (vec-ref nc 2)))))))
+         (qres (if (null qemu)
+                 (if strict
+                   (cons (ck400 nil "qemu-aarch64 required under strict no-skip mode" "qemu-aarch64 not found") 0)
+                   (progn (print "[SKIP] qemu-aarch64 parity: qemu-aarch64 not found") (cons 0 1)))
+                 (let* ((a1 (build-run alien src (join-path work "a64_o1") (list "--target" "aarch64-linux" "-O1") (list qemu) nil))
+                        (a2 (build-run alien src (join-path work "a64_o2") (list "--target" "aarch64-linux" "-O2") (list qemu) nil))
+                        (as (build-run alien src (join-path work "a64_os") (list "--target" "aarch64-linux" "-Os") (list qemu) nil))
+                        (ag (sh/exec-cmd (list qemu (join-path work "a64_o2") "--gc-size" "65536") "")))
+                   (cons (fx+ (ck400 (and (car a1) (equal (cdr a1) exp)) "aarch64 -O1 == exact known-good" (cdr a1))
+                           (fx+ (ck400 (and (car a2) (equal (cdr a2) exp)) "aarch64 -O2 == exact known-good" (cdr a2))
+                             (fx+ (ck400 (and (car as) (equal (cdr as) exp)) "aarch64 -Os == exact known-good" (cdr as))
+                                  (ck400 (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) exp))
+                                    "aarch64 -O2 --gc-size 65536 == exact known-good" (vec-ref ag 1)))))
+                         0))))
+         (f1 (car qres))
+         (skips (cdr qres))
+         (f2 (check-os-addsub-size alien work))
+         (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
+         (f3 (ck400 (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64" (cat (vec-ref iv 1) (vec-ref iv 2))))
+         (tot (fx+ (fx+ f0 f1) (fx+ f2 f3))))
+    (cond
+      ((fx> tot 0) (print (cat "a64_rt_num_vec_test: FAIL (" (str tot) " check(s))")) 1)
+      ((fx> skips 0) (print (cat "a64_rt_num_vec_test: PASSED-WITH-SKIPS (" (str skips) " skipped)")) 0)
+      (t (print (cat "a64_rt_num_vec_test: PASS (" base ")")) 0))))
+
+;; Entry point: runs the suite in a user-provided or temporary scratch directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (not (equal (car (reverse args)) "--no-skip")))
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64-rt-num-vec" (lambda ((wd str)) (run-suite wd))))))
