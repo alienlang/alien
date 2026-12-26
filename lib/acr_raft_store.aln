@@ -276,12 +276,12 @@
            (s1 (crc32c-u8-vec 1034322322 h 0 8)))
       (crc32c-str s1 data bstart (fx- bend bstart))))
 
-  ;; Seal an exact-sized !u8-vec (body already in [8..tot)) with [u32 blen][u32 chained-crc] (0 u64-boxing, 1 CRC pass, 0-copy!).
+  ;; Seal an exact-sized !u8-vec (body already in [8..tot)) with [u32 blen][u32 chained-crc] (1 u64 write/pass, 0-copy!).
   (def- frame-wal-u8! ((u !u8-vec) (prev-crc i64) (blen i64)) -> (pair str i64)
-    (let* ((tot (fx+ blen 8)) (blen-be (u32-be-word blen))
-           ((u1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 u 4 blen-be) 0 (u32-be-word prev-crc)))
+    (let* ((tot (fx+ blen 8))
+           ((u1 !u8-vec) (u8-vec-set-u64 u 0 (u64-bswap (u64-or (u64-shl prev-crc 32) blen))))
            (crc (crc32c-u8-vec 1034322322 u1 0 tot))
-           ((u2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 u1 4 (u32-be-word crc)) 0 blen-be)))
+           ((u2 !u8-vec) (u8-vec-set-u64 u1 0 (u64-bswap (u64-or (u64-shl blen 32) crc)))))
       (cons (bytes-from-tvec u2 0 tot) crc)))
 
   ;; Decode hard-state body at [off, end), returning #(term voted-for voters next-off) or nil.
@@ -606,7 +606,49 @@
           (values rem off last-idx mlog))
         (values -1 off last-idx mlog))))
 
-  ;; Replay WAL frames from off with zero-HAMT monotonic fast path + 6-param zero-TLS-spill batch streaming:
+  ;; 6-param zero-TLS-spill monotonic typ=2 WAL frame streamer (checks typ=2 & cnt>=1 before CRC to avoid double-CRC).
+  (def- replay-wal-fast ((hdr !u8-vec) (data str) (off i64) (prev-crc i64) (last-idx i64) (mlog (list WalEntry))) -> (values i64 i64 i64 (list WalEntry))
+    (let ((n (len data)))
+      (if (fx< (fx- n off) 8)
+        (values off prev-crc last-idx mlog)
+        (let* ((w (u64-bswap (bytes-u64-at data off)))
+               (rl0 (u64->i64 (u64-shr w 32)))
+               (rc0 (u64->i64 (u64-and w 4294967295)))
+               (rlen (if (fixnump rl0) rl0 -1))
+               (rcrc (if (fixnump rc0) rc0 -1))
+               (b0 (fx+ off 8))
+               (b1 (fx+ b0 rlen)))
+          (if (or (fx< rlen 5) (fx> rlen 33554432) (fx> b1 n) (fx>= b1 549755813888) (not (fx= (byte data b0) 2)))
+            (values off prev-crc last-idx mlog)
+            (let ((cnt (bytes-u32be-at data (fx+ b0 1))))
+              (if (or (fx< cnt 1) (fx> cnt 1048576))
+                (values off prev-crc last-idx mlog)
+                (let* (((hdr1 !u8-vec) (u8-vec-set-u64 hdr 0 (u64-bswap (u64-or (u64-shl prev-crc 32) rlen))))
+                       (actual (crc32c-str (crc32c-u8-vec 1034322322 hdr1 0 8) data b0 rlen)))
+                  (cond
+                    ((not (fx= actual rcrc))
+                     (values off prev-crc last-idx mlog))
+                    ((fx= cnt 1)
+                     (dec-wal-entry! data (fx+ b0 5) b1 t noff idx ent
+                       (if (fx= idx (fx+ last-idx 1)) (replay-wal-fast hdr1 data b1 rcrc idx (cons ent mlog))
+                         (values off prev-crc last-idx mlog))
+                       (values off prev-crc last-idx mlog)))
+                    ((or (fx< b1 n) (fx>= (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx) 0))
+                     (bind ((rrem i64) (roff i64) (rlast i64) (rmlog (list WalEntry)))
+                           (replay-mlog-batch data (fx+ b0 5) b1 cnt last-idx mlog)
+                       (if (fx= rrem 0) (replay-wal-fast hdr1 data b1 rcrc rlast rmlog) (values off prev-crc last-idx mlog))))
+                    (t (values off prev-crc last-idx mlog)))))))))))
+  ;; Stream monotonic typ=2 frames via replay-wal-fast only when next frame is typ=2; always resumes via direct self-tail-call (O(1) Wasm32 stack!).
+  (defmacro replay-wal-next! (hdr data off n crc acc last snap mlog log)
+    `(let ((off# ,off) (n# ,n) (crc# ,crc) (acc# ,acc) (last# ,last))
+       (if (and (fx>= (fx- n# off#) 9) (fx= (byte ,data (fx+ off# 8)) 2))
+         (bind ((foff# i64) (fcrc# i64) (flast# i64) (fmlog# (list WalEntry)))
+               (replay-wal-fast ,hdr ,data off# crc# last# ,mlog)
+           (if (fx= foff# n#) (Ok (vec (acc-with-idx acc# flast#) (reverse fmlog#) foff# nil fcrc#))
+             (replay-wal-loop ,data foff# n# fcrc# acc# flast# ,snap 0 nil fmlog# (u8-vec-make 8 0) ,log)))
+         (replay-wal-loop ,data off# n# crc# acc# last# ,snap 0 nil ,mlog ,hdr ,log))))
+
+  ;; Replay WAL frames from off with zero-HAMT monotonic fast path + 6-param zero-TLS-spill frame/batch streaming:
   ;; fstate == 0 decodes frame headers; fstate == rem | (bend << 21) handles use-map or non-monotonic spillover (O(1) stack!).
   (def- replay-wal-loop ((data str) (off i64) (n i64) (prev-crc i64) (acc ReplayAcc) (last-idx i64)
                          (snap-idx i64) (fstate i64) (use-map bool) (mlog (list WalEntry))
@@ -640,8 +682,8 @@
              (replay-finish-entries use-map mlog log snap-idx last-idx)
              (cat "corrupted mid-wal frame length at offset " (str off)))
            (let* ((b1 (fx+ b0 rlen))
-                  ((hdr1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 hdr 4 (u32-be-word rlen)) 0 (u32-be-word prev-crc)))
-                  (actual (crc32c-str (crc32c-u8-vec 1034322322 hdr1 0 8) data b0 (fx- b1 b0))))
+                  ((hdr1 !u8-vec) (u8-vec-set-u64 hdr 0 (u64-bswap (u64-or (u64-shl prev-crc 32) rlen))))
+                  (actual (crc32c-str (crc32c-u8-vec 1034322322 hdr1 0 8) data b0 rlen)))
              (if (not (fx= actual rcrc))
                (let ((msg (cat "corrupted wal frame crc at offset " (str off))))
                  (if (fx= b1 n)
@@ -654,37 +696,23 @@
                     (let ((cnt (if (fx>= rlen 5) (dec-u32 data (fx+ b0 1)) -1)))
                       (cond
                         ((and (fx= cnt 0) (fx= rlen 5))
-                         (replay-wal-loop data b1 n rcrc acc last-idx snap-idx 0 use-map mlog hdr1 log))
+                         (if use-map (replay-wal-loop data b1 n rcrc acc last-idx snap-idx 0 t mlog hdr1 log)
+                           (replay-wal-next! hdr1 data b1 n rcrc acc last-idx snap-idx mlog log)))
                         ((and (fx>= cnt 1) (fx<= cnt 1048576))
                          (cond
                            ((fx>= b1 549755813888) (Err (cat "wal frame offset exceeds 512 GiB at offset " (str off))))
-                           ((and (not use-map) (fx= cnt 1))
-                            (dec-wal-entry! data (fx+ b0 5) b1 t noff idx ent
-                              (cond
-                                ((fx= idx (fx+ last-idx 1))
-                                 (replay-wal-loop data b1 n rcrc acc idx snap-idx 0 nil (cons ent mlog) hdr1 log))
-                                ((and (null mlog) (fx<= idx snap-idx))
-                                 (replay-wal-loop data b1 n rcrc acc last-idx snap-idx 0 nil nil hdr1 log))
-                                (t (let (((log1 (!map i64 WalEntry)) (put (spill-mlog mlog log) idx ent)))
-                                     (replay-wal-loop data b1 n rcrc acc (if (fx> idx last-idx) idx last-idx) snap-idx 0 t nil hdr1 log1))))
-                              (if (fx< b1 n) (Err (cat "corrupted wal record body at entry offset " (str (fx+ b0 5))))
-                                (bad-body-res data off b1 n rcrc prev-crc acc nil mlog log snap-idx last-idx))))
-                           ((and (not use-map) (or (fx< b1 n) (fx>= (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx) 0)))
-                            (bind ((rrem i64) (roff i64) (rlast i64) (rmlog (list WalEntry)))
-                                  (replay-mlog-batch data (fx+ b0 5) b1 cnt last-idx mlog)
-                              (cond
-                                ((fx= rrem 0) (replay-wal-loop data b1 n rcrc acc rlast snap-idx 0 nil rmlog hdr1 log))
-                                ((fx< rrem 0) (Err (cat "corrupted wal record body at entry offset " (str roff))))
-                                (t (replay-wal-loop data roff n rcrc acc rlast snap-idx (fxor rrem (fxshl b1 21)) nil rmlog hdr1 log)))))
                            ((or (fx< b1 n) (fx>= (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx) 0))
                             (replay-wal-loop data (fx+ b0 5) n rcrc acc last-idx snap-idx (fxor cnt (fxshl b1 21)) use-map mlog hdr1 log))
                            (t (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx))))
                         (t (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx)))))
                    ((fx= typ 1)
                     (let ((acc1 (apply-wal-meta (acc-with-idx acc last-idx) data b0 b1)))
-                      (if (null acc1)
-                        (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx)
-                        (replay-wal-loop data b1 n rcrc acc1 last-idx snap-idx 0 use-map mlog hdr1 log))))
+                      (cond
+                        ((null acc1)
+                         (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx))
+                        (use-map
+                         (replay-wal-loop data b1 n rcrc acc1 last-idx snap-idx 0 t mlog hdr1 log))
+                        (t (replay-wal-next! hdr1 data b1 n rcrc acc1 last-idx snap-idx mlog log)))))
                    ((and (fx= typ 3) (fx= rlen 9))
                     (let ((keep (dec-u60 data (fx+ b0 1))))
                       (if (fx< keep 0)
@@ -816,8 +844,7 @@
            ((or (not (fx= (bytes-u32-at wblob 0) 843863890)) (not (fx= (dec-u32 wblob 4) 2)))
             (Err "corrupted wal.bin magic header"))
            (t
-            (match (replay-wal-loop wblob 8 (len wblob) icrc acc0 (at sp 0) (at sp 0) 0 nil nil
-                     (u8-vec-make 8 0) (make-map))
+            (match (replay-wal-next! (u8-vec-make 8 0) wblob 8 (len wblob) icrc acc0 (at sp 0) (at sp 0) nil (make-map))
               ((Err e) (Err e))
               ((Ok res)
                (let* ((acc1 (at res 0)) (es (at res 1)) (valid-end (at res 2)) (trunc-p (at res 3)) (last-crc (at res 4))
@@ -1026,47 +1053,37 @@
          nil)
        'stopped)))
 
-  ;; Affine FBIP helper: copy contiguous keys [from, to] from src into unique (!map i64 v) acc in place (1 lookup/hit!).
+  ;; Affine FBIP helper copying contiguous keys [from, to] from src into unique (!map i64 v) acc.
   (def- (map-copy-range-fbip v) ((src (map i64 v)) (from i64) (to i64) (acc (!map i64 v))) -> (map i64 v)
-    (let* ((val (get src from))
-           ((acc1 (!map i64 v)) (if (or (not (null val)) (has src from)) (put acc from val) acc)))
+    (let* ((val (get src from)) ((acc1 (!map i64 v)) (if (or (not (null val)) (has src from)) (put acc from val) acc)))
       (if (fx= from to) acc1 (map-copy-range-fbip src (fx+ from 1) to acc1))))
-
-  ;; Tight dense-copy loop for non-empty persistent acc (avoids re-checking bounds/len on every key).
+  ;; Persistent range-copy loop for narrow slices into a non-empty accumulator map.
   (def- (map-copy-range-loop v) ((src (map i64 v)) (from i64) (to i64) (acc (map i64 v))) -> (map i64 v)
-    (let* ((val (get src from))
-           (acc1 (if (or (not (null val)) (has src from)) (put acc from val) acc)))
+    (let* ((val (get src from)) (acc1 (if (or (not (null val)) (has src from)) (put acc from val) acc)))
       (if (fx= from to) acc1 (map-copy-range-loop src (fx+ from 1) to acc1))))
-
-  ;; Copy entries with key in [from, to] into acc (affine FBIP in-place on empty acc for both dense and sparse!).
+  ;; Copy entries with key in [from, to] into acc using overflow-safe sparse threshold (span >= ceil(|src|/2)).
   (def (map-copy-range v) ((src (map i64 v)) (from i64) (to i64) (acc (map i64 v))) -> (map i64 v)
-    (cond
-      ((or (fx> from to) (fx= (len src) 0)) acc)
-      ((or (fx< from 0) (fx< to 0) (fx> (fx- to from) (len src)))
-       (if (fx= (len acc) 0)
-         (put-pairs-into
-           (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v))
-                       (if (and (fx>= k from) (fx<= k to)) (cons (cons k val) ps) ps))
-             nil src)
-           (make-map))
-         (map-fold (lambda ((a (map i64 v)) (k i64) (val v)) -> (map i64 v)
-                     (if (and (fx>= k from) (fx<= k to)) (put a k val) a))
-           acc src)))
-      ((fx= (len acc) 0) (map-copy-range-fbip src from to (make-map)))
-      (t (map-copy-range-loop src from to acc))))
+    (let ((sn (len src)) (an (len acc)))
+      (cond
+        ((or (fx> from to) (fx= sn 0)) acc)
+        ((or (fx< from 0) (fx< to 0) (fx>= (fx- to from) (fxshr (fx+ sn 1) 1)))
+         (if (fx= an 0)
+           (map-from-pairs (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v)) (if (and (fx>= k from) (fx<= k to)) (cons (cons k val) ps) ps)) nil src))
+           (map-fold (lambda ((a (map i64 v)) (k i64) (val v)) -> (map i64 v) (if (and (fx>= k from) (fx<= k to)) (put a k val) a)) acc src)))
+        ((fx= an 0) (map-copy-range-fbip src from to (make-map)))
+        ((fx> (fx- to from) an)
+         (map-copy-range-fbip src from to (put-pairs-into (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v)) (cons (cons k val) ps)) nil acc) (make-map))))
+        (t (map-copy-range-loop src from to acc)))))
 
-  ;; Remove every entry with key in [from, to] (FBIP survivor rebuild when span > len/2 or sparse; direct del when narrow).
+  ;; Tight persistent deletion loop for narrow key slices [from, to].
   (def- (map-drop-loop v) ((m (map i64 v)) (from i64) (to i64)) -> (map i64 v)
     (let ((m1 (del m from))) (if (fx= from to) m1 (map-drop-loop m1 (fx+ from 1) to))))
+  ;; Remove every entry with key in [from, to] (FBIP map-from-pairs survivor rebuild when span > len/4 or sparse).
   (def (map-drop-range v) ((m (map i64 v)) (from i64) (to i64)) -> (map i64 v)
     (cond
       ((or (fx> from to) (fx= (len m) 0)) m)
-      ((or (fx< from 0) (fx< to 0) (fx> (fx- to from) (fxshr (len m) 1)))
-       (put-pairs-into
-         (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v))
-                     (if (and (fx>= k from) (fx<= k to)) ps (cons (cons k val) ps)))
-           nil m)
-         (make-map)))
+      ((or (fx< from 0) (fx< to 0) (fx> (fx- to from) (fxshr (len m) 2)))
+       (map-from-pairs (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v)) (if (and (fx>= k from) (fx<= k to)) ps (cons (cons k val) ps))) nil m)))
       (t (map-drop-loop m from to))))
 
   ;; Spawn the per-cluster durable storage actor rooted at data-dir.

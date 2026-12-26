@@ -882,10 +882,11 @@
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st0# !i32-vec) ,st)
             ((st1# !i32-vec) (run-hot-bridge st0# ,(sym "px") code pc# sp# fp mem# msz fl# depth)))
        (run st1# ,(sym "px") code -1 sp# fp mem# msz fl# depth)))
-  ;; Continues after a scalar/bulk store in store-active mode (hot-mem-step!/hot-mem-hi!), exiting directly on ops 240, 246..249, 251, 253..254.
+  ;; Continues after a scalar/bulk store in store-active mode (hot-mem-step!/hot-mem-hi!), exiting directly on non-mem ops.
   (defmacro store-at (pc sp mem fuel)
     `(let* ((pc0# ,pc) (nx# (cref code pc0#))
-            (pc# (if (or (fx= nx# 240) (and (fx>= nx# 246) (fx<= nx# 249)) (fx= nx# 251) (fx= nx# 253) (fx= nx# 254)) pc0# (fx- -2 pc0#)))
+            (pc# (if (or (fx= nx# 11) (fx= nx# 16) (fx= nx# 203) (fx= nx# 240)
+                         (and (fx>= nx# 246) (fx<= nx# 249)) (fx= nx# 251) (fx= nx# 253) (fx= nx# 254)) pc0# (fx- -2 pc0#)))
             (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem))
        (run st1 ,(sym "px") code pc# sp# fp1 mem# msz fl# depth1)))
 
@@ -900,20 +901,15 @@
   ;; Stops the interpreter with status (0 returned, 1 trapped), message and the results' base and slot count.
   (def- halt ((st !i32-vec) (mem !i32-vec) (msz i64) (fuel i64) (status i64) (msg str) (base i64) (nres i64)) -> RunOut
     (make-runout status msg st base nres mem msz fuel))
-
   ;; Traps with msg.
-  (def- trap ((st !i32-vec) (mem !i32-vec) (msz i64) (fuel i64) (msg str)) -> RunOut
-    (halt st mem msz fuel 1 msg 0 0))
-
+  (def- trap ((st !i32-vec) (mem !i32-vec) (msz i64) (fuel i64) (msg str)) -> RunOut (halt st mem msz fuel 1 msg 0 0))
   ;; Resumes an ordinary local.get inside run-hot (s32 -> s32 copy, zero masking or sign conversion).
   (defmacro push-local (fuel)
     `(hot-at (fx+ pc 2) (sput-s st sp (sref-s st (fx+ fp (cref code (fx+ pc 1))))) (fx+ sp 1) ,fuel))
-
   ;; Reads a lane-aligned word directly or merges two adjacent lanes after the shared bounds check.
   (defmacro read-word (addr)
     `(let* ((wi (fxshr ,addr 2)) (sh (fxand ,addr 3)) (lo (i32-vec-ref mem wi)))
        (if (fx= sh 0) (fxand lo 4294967295) (rd-lanes lo (i32-vec-ref mem (fx+ wi 1)) sh 4))))
-
   ;; Thin run-hot wrappers delegating call/call_indirect/return/tail-call macros to wasm_exec (keeps wasm.aln <= 2000 LOC).
   (defmacro hot-call! (f-expr ret-expr sp-in fl-expr cold-expr)
     `(hot-call-gen! run-hot st code frames tab0 mem fp dmem ,f-expr ,ret-expr ,sp-in ,fl-expr ,cold-expr))
@@ -925,10 +921,21 @@
     `(hot-ret-gen! run-hot st code frames tab0 mem fp dmem ,nres-expr ,nls-expr ,sp-expr ,fl-expr ,cold-expr))
   (defmacro hot-tail! ()
     `(hot-tail-gen! hot-at st code frames pc sp fp f1 (hot-bounce!)))
-
   ;; Writes cold-step control metadata (8 slots, 61-bit fuel split lo/hi) into trailing slots of !i32-vec st.
   (def- st-meta! ((st !i32-vec) (status i64) (pc i64) (sp i64) (fp i64) (fuel i64) (depth i64) (code i64)) -> !i32-vec
     (st-exit! st status pc sp fp fuel depth code))
+
+  ;; Dispatches fused local.get + i32/i64.load (229/31) inside run-hot with exact low-fuel & OOB/unaligned fallbacks.
+  (defmacro hot-load-fused! (is64?)
+    `(if (fx= f1 0) (push-local f1)
+       (let* ((off# (cu32 code (fx+ pc 3))) (la# (cref code (fx+ pc 1)))
+              (as# (sref-s st (fx+ fp la#))) (ea# (fx+ (fxand as# 4294967295) off#)))
+         (if (and (fx= (fxand ea# 3) 0) (fx< (fx+ ea# ,(if is64? 8 4)) (fxand dmem 1073741823)))
+           ,(if is64?
+              `(let* ((w# (fxshr ea# 2)) (hi# (i32-vec-ref mem (fx+ w# 1))) (lo# (i32-vec-ref mem w#)))
+                 (hot-at (fx+ pc 4) (sput-s (sput-s st (fx+ sp 1) hi#) sp lo#) (fx+ sp 2) (fx- f1 1)))
+              `(hot-at (fx+ pc 4) (sput-s st sp (i32-vec-ref mem (fxshr ea# 2))) (fx+ sp 1) (fx- f1 1)))
+           (st-exit! (sput-s st sp as#) 2 (fx+ pc 2) (fx+ sp 1) fp f1 (fxshr dmem 30) 0)))))
 
   ;; Dispatches fused i64 opcodes 23..30 inside run-hot with exact low-fuel fallback (keeps run-hot <= 150 LOC!).
   (defmacro hot-i64-fb! (is-c?)
@@ -943,14 +950,11 @@
 
   ;; Reads host-call arguments of types ts from slot pos without consuming st.
   (def- read-host-args ((st &i32-vec) (ts (list i64)) (pos i64) (acc (list WasmVal))) -> (list WasmVal)
-    (if (null ts)
-      (reverse acc)
-      (let* ((t (car ts)) (n (tslots t))
-             (w0 (sref st pos))
-             (w1 (if (fx>= n 2) (sref st (fx+ pos 1)) 0))
-             (w2 (if (fx>= n 4) (sref st (fx+ pos 2)) 0))
-             (w3 (if (fx>= n 4) (sref st (fx+ pos 3)) 0)))
-        (read-host-args st (cdr ts) (fx+ pos n) (cons (slot-val t w0 w1 w2 w3) acc)))))
+    (if (null ts) (reverse acc)
+      (let* ((t (car ts)) (n (tslots t)))
+        (read-host-args st (cdr ts) (fx+ pos n)
+          (cons (slot-val t (sref st pos) (if (fx>= n 2) (sref st (fx+ pos 1)) 0)
+                  (if (fx>= n 4) (sref st (fx+ pos 2)) 0) (if (fx>= n 4) (sref st (fx+ pos 3)) 0)) acc)))))
 
   ;; Invokes host import ec2 borrowing st2 (out-of-line from run to keep run GC slots & Wasm32 size minimal).
   (def- call-host-fn ((st2 &i32-vec) (px Px) (sp2 i64) (ec2 i64)) -> (r/Result (list WasmVal) str)
@@ -1052,6 +1056,7 @@
       (let ((f1 (fx- fuel 1)) (op (cref code pc)))
         (case op
           (32 (push-local f1))
+          (19 (hot-i64-arm! 19 code st pc sp fp f1 hot-at nil (hot-i64-fb! t)))
           (20 (hot-kstep! (run-arx-dec-loop! st code pc fp (fx+ f1 1)) sp (hot-op20! code st pc sp fp f1 hot-at (push-local f1))))
           (21 (hot-kstep! (run-tail2-loop! st code frames pc fp (fx+ f1 1)) (fx+ fp 4) (hot-op21! code st pc sp fp f1 hot-at (push-local f1))))
           (22 (hot-op22! code st pc sp fp f1 hot-at (push-local f1)))
@@ -1061,6 +1066,7 @@
           (27 (hot-i64-arm! 27 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
           (28 (hot-i64-arm! 28 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
           (30 (hot-i64-arm! 30 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
+          (31 (hot-load-fused! t))
           (199 (hot-kstep! (run-mem-load-loop! st code mem (fx- (fxand dmem 1073741823) 1) pc fp (fx+ f1 1)) sp
                  (hot-op199! code st mem (fxand dmem 1073741823) pc sp fp f1 hot-at (push-local f1))))
           ((226 227 228 230)
@@ -1126,12 +1132,7 @@
                 (if (and (fx= (fxand ea 3) 0) (fx< (fx+ ea 4) (fxand dmem 1073741823)))
                   (hot-at (fx+ pc 2) (sput-s st (fx- sp 1) (i32-vec-ref mem (fxshr ea 2))) sp f1) (hot-bounce!))))
           ((41 44 45 46 47 48 49 50 51 52 53) (hot-load-op! code st mem (fxand dmem 1073741823) pc sp op f1 hot-at (hot-bounce!)))
-          (229 (if (fx= f1 0) (push-local f1)
-                 (let* ((off (cu32 code (fx+ pc 3))) (la (cref code (fx+ pc 1)))
-                        (as (sref-s st (fx+ fp la))) (ea (fx+ (fxand as 4294967295) off)))
-                   (if (and (fx= (fxand ea 3) 0) (fx< (fx+ ea 4) (fxand dmem 1073741823)))
-                     (hot-at (fx+ pc 4) (sput-s st sp (i32-vec-ref mem (fxshr ea 2))) (fx+ sp 1) (fx- f1 1))
-                     (st-exit! (sput-s st sp as) 2 (fx+ pc 2) (fx+ sp 1) fp f1 (fxshr dmem 30) 0)))))
+          (229 (hot-load-fused! nil))
           (37 (let* ((o (fx+ fp (cref code (fx+ pc 1)))) (hi (sref-s st (fx+ o 1))) (lo (sref-s st o)))
                 (hot-at (fx+ pc 2) (sput-s (sput-s st (fx+ sp 1) hi) sp lo) (fx+ sp 2) f1)))
           (33 (hot-at (fx+ pc 2) (sput-s st (fx+ fp (cref code (fx+ pc 1))) (sref-s st (fx- sp 1))) (fx- sp 1) f1))
@@ -1175,7 +1176,7 @@
            (with-top (a b) (hot-at (fx+ pc 1) (sput st (fx- sp 2) (i32-alu! op a b)) (fx- sp 1) f1)))
           ((103 104 105 110 112) (hot-i32-ext! st sp op f1 pc hot-at (hot-bounce!)))
           ((91 92 93 94 95 96 97 98 99 100 101 102) (hot-flt-cmp! st sp op f1 pc hot-at))
-          ((139 140 145 153 154 159 182 187) (hot-flt-unop! st sp op f1 pc hot-at (hot-bounce!)))
+          ((139 140 153 154) (hot-flt-unop! st sp op f1 pc hot-at (hot-bounce!)))
           ((146 147 148 149) (f32-binop-hot! st sp op f1 pc hot-at (hot-bounce!)))
           ((160 161 162 163) (f64-binop-hot! st sp op f1 pc hot-at (hot-bounce!)))
           (183 (let* ((u (f64->bits (f64 (sref-s st (fx- sp 1))))) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
@@ -1191,7 +1192,7 @@
           ((81 82 83 84 85 86 87 88 89 90 128 130 131 132 135 137 138) (hot-i64-op! st sp op f1 pc hot-at (hot-bounce!)))
           (167 (hot-at (fx+ pc 1) st (fx- sp 1) f1))
           ((172 173) (hot-at (fx+ pc 1) (sput-s st sp (if (and (fx= op 172) (fx< (sref-s st (fx- sp 1)) 0)) -1 0)) (fx+ sp 1) f1))
-          ((109 111 121 122 123 127 129 141 142 143 144 150 151 152 155 156 157 158 164 165 166 168 169 170 171 174 175 176 177 179 180 181 184 185 186 192 193 194 195 196 208 209 210 211 212 213 214 215)
+          ((109 111 184)
            (hot-ext-ro! st sp op f1 pc hot-at (hot-bounce!)))
           (else (hot-bounce!))))))
 
