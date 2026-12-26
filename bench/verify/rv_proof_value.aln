@@ -845,11 +845,13 @@
   (def- all-toks ((code str) (c any)) -> (list str)
     (append (ls/prefix-toks code c) (cons (ls/cmd-kind c) (ls/cmd-toks code c))))
 
-  ;; Words that can admit something, trust compiled code, lift a limit or set an option, since `debug` options turn proofs
-  ;; into `sorry`. `grind +trace` closes a goal that it cannot prove. The last one is the end-of-proof sign U+220E, another spelling of `try?`.
+  ;; Words that can admit something, trust compiled code, run tactic/term metaprogramming (`run_tac`, `by_elab`),
+  ;; lift a limit or set an option, since `debug` options turn proofs into `sorry`. `grind +trace` closes a goal that
+  ;; it cannot prove. The last one is the end-of-proof sign U+220E, another spelling of `try?`.
   (def- unproved-words () -> (map str bool)
     (put (str-set '("sorry" "sorryAx" "admit" "stop" "impossible" "axiom" "opaque" "unsafe" "native" "native_decide" "bv_decide" "bv_decide_push" "bv_check"
-                    "config" "DecideConfig" "trace" "unlock_limits" "set_option" "debug" "byAsSorry" "proofAsSorry" "terminalTacticsAsSorry" "skipKernelTC")
+                    "config" "DecideConfig" "trace" "unlock_limits" "set_option" "debug" "byAsSorry" "proofAsSorry" "terminalTacticsAsSorry" "skipKernelTC"
+                    "run_tac" "by_elab")
            (map))
          (s/hex-to-bytes "e2888e") t))
 
@@ -1783,6 +1785,12 @@
             (cons "prune that brings byAsSorry" (not (ok (cat h "set_option debug.byAsSorry true in\n" a pa z))))
             (cons "prune that brings any option" (not (ok (cat h "theorem a : m = 3 := by\n  set_option autoImplicit true in rfl\n" pa z))))
             (cons "prune that brings terminalTacticsAsSorry" (not (ok (cat h "theorem a : m = 3 := by\n  set_option debug.terminalTacticsAsSorry true in omega\n" pa z))))
+            (cons "prune that brings run_tac" (not (ok (cat h "theorem a : m = 3 := by run_tac pure ()\n" pa z))))
+            (cons "prune that brings by_elab" (not (ok (cat h "theorem a : m = 3 := by_elab pure ()\n" pa z))))
+            (cons "prune that brings qualified run_tac" (not (ok (cat h "theorem a : m = 3 := by Lean.Elab.Tactic.run_tac pure ()\n" pa z))))
+            (cons "prune that brings qualified by_elab" (not (ok (cat h "theorem a : m = 3 := Lean.Elab.Term.by_elab pure ()\n" pa z))))
+            (cons "prune with substring my_run_tac_helper" (ok (cat h "theorem a : m = 3 := my_run_tac_helper\n" pa z)))
+            (cons "prune with substring my_by_elab_helper" (ok (cat h "theorem a : m = 3 := my_by_elab_helper\n" pa z)))
             (cons "moved namespace" (not (ok (cat "namespace E\ndef m : Nat := 3\nvariable (k : Nat)\n" a pa "end E\n")))))))
 
   ;; One case per text in xs: old with that text added to its tail is no refresh.
@@ -1798,6 +1806,9 @@
   ;; Tail texts that admit something, change context, or start any command but the few allowed ones.
   (def- bad-tails () -> (list str)
     (list "axiom ax : v = 2" "opaque w : Nat" "def w : Fin 0 := sorry" "def w : Fin 0 := _root_.sorryAx _" "theorem t : v < 2 := by admit" "theorem t : v < 2 := by stop rfl"
+          "theorem t : v < 2 := by run_tac pure ()" "theorem t : v < 2 := by_elab pure ()"
+          "theorem t : v < 2 := by Lean.Elab.Tactic.run_tac pure ()" "theorem t : v < 2 := Lean.Elab.Term.by_elab pure ()"
+          "def w : Nat := by_elab pure ()"
           "theorem t : v < 2 := by impossible by rfl" "theorem t : v < 2 := by native_decide" "theorem t : v < 2 := by decide +native" "theorem t : v < 2 := by decide (config := { kernel := true })"
           "def w : Lean.Meta.DecideConfig := x" "theorem t : v < 2 := by bv_decide" "theorem t : v < 2 := by apply?" "theorem t : v < 2 := by exact?" "theorem t : v < 2 := by grind?" "theorem t : v < 2 := by bv_decide?"
           "theorem t : v < 2 := by simp?" "theorem t : v < 2 := by grind +trace" "theorem t : v < 2 := by lia +trace" "theorem t : v < 2 := by grind => finish +trace"
@@ -1831,7 +1842,10 @@
               (bad "namespace switched above a theorem" (swap "protected theorem" "with_weak_namespace Other protected theorem")) (bad "text before the first command" (ok (cat "module\n" old))))
         (append
           (list (cons "refresh: last command is a theorem" (grows (cat one z) (cat one w z))) (bad "last proof continued" (grows (cat one z) (cat one "    x\n" z))) (bad "tail on the line of the last theorem" (grows (cat one z) (s/replace-all (cat one w z) "id\ndef" "id def")))
-                (cons "refresh: placeholder in a new proof" (more "theorem t : v < 2 := by refine ?_; decide\n")) (bad "nothing below its own end" (ok (cat old "section\nend\n"))) (bad "audit below its own end" (ok (cat old "#print axioms a\n")))
+                (cons "refresh: placeholder in a new proof" (more "theorem t : v < 2 := by refine ?_; decide\n"))
+                (cons "refresh: substring my_run_tac_helper" (more "theorem t : v < 2 := by exact my_run_tac_helper\n"))
+                (cons "refresh: substring my_by_elab_helper" (more "theorem t : v < 2 := my_by_elab_helper\n"))
+                (bad "nothing below its own end" (ok (cat old "section\nend\n"))) (bad "audit below its own end" (ok (cat old "#print axioms a\n")))
                 (bad "another module" (refresh-safe-p (cat one z) (cat one w z) "Other")) (bad "a module of longer name" (refresh-safe-p (cat one z) (cat one w z) "G2")) (bad "no module" (refresh-safe-p "theorem a : v = 1 := id\n" "theorem a : v = 1 := id\nsection\nend\n" ""))
                 (cons "refresh: long run of spaces" (ok (s/replace-all old "by  \n" (cat "by" (s/repeat " " 200000) "\n"))))
                 (bad "no theorem at all" (grows (cat h z) (cat h w z))) (bad "weak theorem already there" (grows (cat h "theorem a : True := x\n" z) (cat h "theorem a : True := x\n" w z)))
@@ -2396,13 +2410,38 @@
 
   ;; Exercise every structural rule and report each failing case by name.
   (def self-test () -> i64 !io
-    (let* ((groups (list (cases-surface) (cases-lexer) (cases-sites) (cases-weak) (cases-wrapped) (cases-reduced) (cases-preserved) (cases-unreal) (cases-hash) (cases-obligations) (cases-prune) (cases-prune-scope) (cases-refresh) (cases-links) (cases-foreign) (cases-parts) (cases-dropped) (cases-assumed) (cases-local) (cases-context) (cases-credit) (cases-trivial) (cases-instances) (cases-simplified) (cases-collections) (cases-hollow) (cases-fields) (cases-witness) (cases-choice) (cases-closed) (cases-regrouped) (cases-chains)))
+    (let* ((groups (list (cases-surface) (cases-lexer) (cases-sites) (cases-weak) (cases-wrapped) (cases-reduced) (cases-preserved) (cases-unreal) (cases-hash) (cases-obligations) (cases-prune) (cases-prune-scope) (cases-refresh) (cases-unproved-meta) (cases-links) (cases-foreign) (cases-parts) (cases-dropped) (cases-assumed) (cases-local) (cases-context) (cases-credit) (cases-trivial) (cases-instances) (cases-simplified) (cases-collections) (cases-hollow) (cases-fields) (cases-witness) (cases-choice) (cases-closed) (cases-regrouped) (cases-chains)))
            (all (append-all groups nil))
            (bad (failing all 0)))
       (if (fx= bad 0)
         (progn (print (cat "[PASS] proof-value self-test: " (str (len all)) "/" (str (len all))
                            " lexer, limit, statement, identity, pruning and coupling cases")) 0)
         (progn (print-err (cat "[FAIL] proof-value self-test: " (str bad) " of " (str (len all)) " case(s)")) 1))))
+
+  ;; Metaprogramming tactic/term elaborators (`run_tac`, `by_elab`) are rejected as unproved without matching substrings.
+  (def- cases-unproved-meta () -> (list any)
+    (let* ((u (unproved-words))
+           (tb (tail-bans))
+           (toks-of (lambda ((src str))
+                      (let ((c (ls/strip src)))
+                        (if (null c) nil (let ((cs (ls/commands c))) (if (null cs) nil (all-toks c (car cs))))))))
+           (rt "theorem t : True := by run_tac pure ()\n")
+           (be "theorem t : True := by_elab pure ()\n")
+           (qrt "theorem t : True := by Lean.Elab.Tactic.run_tac pure ()\n")
+           (qbe "theorem t : True := Lean.Elab.Term.by_elab pure ()\n")
+           (ok-rt "theorem t : True := by exact my_run_tac_helper\n")
+           (ok-be "theorem t : True := my_by_elab_helper\n")
+           (ok-q "theorem t : True := Foo.my_run_tac_helper Foo.my_by_elab_helper\n"))
+      (list (cons "unproved: by run_tac" (and (banned-p (toks-of rt) u) (banned-p (toks-of rt) tb)))
+            (cons "unproved: by_elab" (and (banned-p (toks-of be) u) (banned-p (toks-of be) tb)))
+            (cons "unproved: qualified run_tac" (and (banned-p (toks-of qrt) u) (banned-p (toks-of qrt) tb)))
+            (cons "unproved: qualified by_elab" (and (banned-p (toks-of qbe) u) (banned-p (toks-of qbe) tb)))
+            (cons "unproved: substring my_run_tac_helper allowed" (and (not (banned-p (toks-of ok-rt) u)) (not (banned-p (toks-of ok-rt) tb))))
+            (cons "unproved: substring my_by_elab_helper allowed" (and (not (banned-p (toks-of ok-be) u)) (not (banned-p (toks-of ok-be) tb))))
+            (cons "unproved: qualified substring helpers allowed" (and (not (banned-p (toks-of ok-q) u)) (not (banned-p (toks-of ok-q) tb))))
+            (cons "unproved: debt-gain flags run_tac" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by run_tac pure ()")))))
+            (cons "unproved: debt-gain flags by_elab" (not (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by_elab pure ()")))))
+            (cons "unproved: debt-gain allows normal proof edit" (null (debt-gain (st-body) (s/replace-all (st-body) "rfl" "by exact rfl")))))))
 
   ;; Fields of constructors whose type is not a core product, components applied as functions, and composition.
   (def- cases-fields () -> (list any)
