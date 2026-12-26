@@ -2973,17 +2973,17 @@
       ((xa-cmod-compiler-host-p cmod1) 'o1-host)
       (t 'o1))))
 
-;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination, nil-run packing, and post-emit MIR diet
-;; (`'o1` runs plain nil-run packing; `'o1-host` adds linear scrub-drop/tag-shrink/reload-fwd on >= 512-inst fns).
+;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination, nil-run packing, and post-emit MIR diet.
+;; Ordinary `'o1` keeps plain nil-run packing, while `'o1-host` runs the deep diet on every compiler-host function
+;; (bounded scrub-drop first, then tag-shrink/reload-fwd/imm-CSE/imm-hoist/tail-merge/cold-stub dedup). Most host
+;; functions sit far below the old 512-instruction gate, so that gate left their cold stubs and duplicated tails in place.
 (def xa-be-x64-pack-nil-runs-ex-impl (ir mode)
   (cond
     ((eq mode 'o1) (car (xa-be-x64-pack-nil-runs-st ir nil)))
     ((eq mode 'o1-host)
-     (if (not (xa-be-x64-dtl-len-ge-p ir 512))
-       (car (xa-be-x64-pack-nil-runs-st ir nil))
-       (let* ((ir0 (xa-be-x64-drop-dead-csp-scrubs-host ir)) (pk (xa-be-x64-pack-nil-runs-st ir0 nil))
-              (r11s1 (if (eq (car pk) ir0) (cdr pk) nil)))
-         (xa-be-x64-fwd-stack-reload (car (xa-be-x64-shrink-tag-test-st (car pk) nil r11s1))))))
+     (let* ((ir0 (xa-be-x64-drop-dead-csp-scrubs-host ir)) (pk (xa-be-x64-pack-nil-runs-st ir0 nil))
+            (r11s1 (if (eq (car pk) ir0) (cdr pk) nil)))
+       (xa-be-x64-diet-post (car pk) t nil r11s1)))
     (t
      (let* ((rto2-p (eq mode 'rt-o2))
             (deep-p
