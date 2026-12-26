@@ -27,7 +27,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   that did not end in time.
 
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
-- Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp*.aln` (VP8/VP8L still + animation) codecs
+- Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp_mods/webp*.aln` (VP8/VP8L still + animation) codecs
   across T=1, 2, 3, 4, 8, and 16 via statically separated `pmap-vec` `-par` APIs with 100% bit-exact parity
   (`T1 == T2 == T3 == T4 == T8 == T16 == scalar`), exact sequential first-error order, wave-bounded per-worker
   `with-arena` reclamation and per-worker slice handoff (no full-batch vector capture in `pmap-vec` closures;
@@ -50,7 +50,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     with MD5 disabled), and single-stream `flac-decode-par` (with MD5) scales ~1.7x vs ~3.6x without MD5, whereas
     batch APIs (`flac-encode-batch-par`, `flac-decode-batch-par` on known-length streams) parallelize independent MD5
     streams across cores (8.1x-10.4x at T=16).
-  - WebP (`lib/webp.aln`, `lib/webp_encode.aln`, `lib/webp_anim_enc.aln`, `lib/webp_vp8_enc.aln`): added wave-bounded
+  - WebP (`lib/webp_mods/webp.aln`, `lib/webp_mods/webp_encode.aln`, `lib/webp_mods/webp_anim_enc.aln`, `lib/webp_mods/webp_vp8_enc.aln`): added wave-bounded
     `webp-decode-anim-par` (`<= 16 MiB` RGBA sub-frames/wave, `2 MiB + 24 B/px` worker model under a `120 MiB` peak
     cap), `webp-decode-anim-fold-par` (`<= 4 MiB` RGBA sub-frames/wave with direct scalar step when `k <= 1` so large
     1024x1024 streaming folds stay at `+0.0 MiB` extra RSS), `webp-encode-anim-par` (lossy/lossless and sticky
@@ -283,9 +283,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `.bss` by `-124,176 B` with `0` x86-64 template drift; verified by
   `tests/multi_target/aarch64/a64_rt_sys_gc_test.aln`, `xa-air-rt-selftest`, `alien-ir-verify`, and AArch64
   TV binding (68/68 tamper kills).
-- Scaled pure-stdlib image codecs and 2D vector rasterizer (`lib/png.aln`, `lib/png_enc.aln`, `lib/png_decode.aln`,
-  `lib/jpeg.aln`, `lib/jpeg_enc.aln`, `lib/jpeg_fdct.aln`, `lib/jpeg_color.aln`, `lib/raster.aln`,
-  `lib/raster_scan.aln`) across `T = 1, 2, 3, 4, 8, 16` cores with explicit statically-separated `pmap-vec` `-par`
+- Scaled pure-stdlib image codecs and 2D vector rasterizer (`lib/image_mods/png.aln`, `lib/image_mods/png_enc.aln`, `lib/image_mods/png_decode.aln`,
+  `lib/image_mods/jpeg.aln`, `lib/image_mods/jpeg_enc.aln`, `lib/image_mods/jpeg_fdct.aln`, `lib/image_mods/jpeg_color.aln`, `lib/graphics_mods/raster.aln`,
+  `lib/graphics_mods/raster_scan.aln`) across `T = 1, 2, 3, 4, 8, 16` cores with explicit statically-separated `pmap-vec` `-par`
   entry points, 100% bit-exact pixel/wire parity, exact sequential first-error order, `T=2`/`T=3` sentinel padding,
   strict `<= +64 MiB` extra parallel RSS even on high-entropy pseudo-random noise 4K images and 16x 1024x1024 batches
   (5-run fresh-process medians at T=16 vs T=1: uncapped `-10.5 MiB` on 4096x4096 q90 noise JPEG `DRI=0` opt Huffman

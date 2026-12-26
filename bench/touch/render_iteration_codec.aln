@@ -1,6 +1,6 @@
 ;;; bench/touch/render_iteration_codec.aln -- Pure GIF89a palette quantization
 ;;; (fixed 256-color platform LUT + unified 255-color median-cut & Lloyd palette),
-;;; dirty-rect transparent-delta GIF89a framing via lib/gif_lzw, and compact
+;;; dirty-rect transparent-delta GIF89a framing via lib/image_mods/gif_lzw, and compact
 ;;; delta-RLE panel compression for streaming dual-GIF compositing.
 
 (module render_iteration_codec
@@ -617,7 +617,7 @@
                     (make-palquant pal spal nb))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; GIF89a framing (reusing lib/gif_lzw for LZW compression)
+  ;; GIF89a framing (reusing lib/image_mods/gif_lzw for LZW compression)
   ;; ---------------------------------------------------------------------------
 
   ;; Serialize 256 packed 0xRRGGBB palette entries into 768 RGB bytes (0-padding short pals).

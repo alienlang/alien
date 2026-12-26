@@ -1,5 +1,5 @@
 ;;; tests/stdlib/media/bmp_checked_test.aln -- Windows/OS2 BMP + RLE4/RLE8 Anti-CVE Validator,
-;;; Checked Canonical 24-Bit BI_RGB Encoder, Bidirectional lib/bmp.aln Interop,
+;;; Checked Canonical 24-Bit BI_RGB Encoder, Bidirectional lib/image_mods/bmp.aln Interop,
 ;;; 61-Bit Overflow, Zero-Alloc Reuse & Multi-Target Test Suite
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
@@ -422,10 +422,10 @@
       (not (bmp/bmp-valid? trail 0 107 0 16 256 1024)))))
 
 ;; ==========================================================================
-;; 3. Bidirectional lib/bmp.aln Interop, 0xAA Encoder & Zero-Alloc Meta Reuse
+;; 3. Bidirectional lib/image_mods/bmp.aln Interop, 0xAA Encoder & Zero-Alloc Meta Reuse
 ;; ==========================================================================
 
-;; Compare every pixel of decoded lib/bmp.aln Image (RGB or RGBA) against original RGB24 u8-vec.
+;; Compare every pixel of decoded lib/image_mods/bmp.aln Image (RGB or RGBA) against original RGB24 u8-vec.
 (def- check-decoded-pixels ((dec u8-vec) (ch i64) (rgb u8-vec) (i i64) (npix i64)) -> bool
   (if (fx>= i npix)
     t
@@ -438,7 +438,7 @@
            (check-decoded-pixels dec ch rgb (fx+ i 1) npix)))))
 
 ;; Encode (w x h) RGB24 into 0xAA-filled buffer at non-zero wp, validate with bmp_checked,
-;; AND decode bit-exact pixel-for-pixel with lib/bmp.aln!
+;; AND decode bit-exact pixel-for-pixel with lib/image_mods/bmp.aln!
 (def- roundtrip-one ((w i64) (h i64) (wp i64)) -> bool
   (let* ((rgb (make-rgb-pattern w h))
          (sz (bmp/bmp-encode-rgb24-size w h))
@@ -458,7 +458,7 @@
          (or (fx= wp 0) (and (fx= (u8-vec-ref enc 0) 170) (fx= (u8-vec-ref enc (fx- wp 1)) 170)))
          (fx= (u8-vec-ref enc (fx+ wp sz)) 170)
          (fx= (u8-vec-ref enc (fx- buf-len 1)) 170)
-         ;; Bit-exact pixel-for-pixel decode via lib/bmp.aln
+         ;; Bit-exact pixel-for-pixel decode via lib/image_mods/bmp.aln
          (match dec-r
            ((res/Err _) nil)
            ((res/Ok im)
@@ -475,7 +475,7 @@
       (spin-zero-alloc (fx+ i 1) n rgb b1 m1))))
 
 (def- test-interop-and-zero-alloc () -> bool
-  (let* (;; Direction A: lib/bmp.aln encodes BMP24 (V3) & BMP32 (V4 BI_BITFIELDS) -> validated by bmp_checked!
+  (let* (;; Direction A: lib/image_mods/bmp.aln encodes BMP24 (V3) & BMP32 (V4 BI_BITFIELDS) -> validated by bmp_checked!
          (rgb-a (make-rgb-pattern 5 3))
          (im-r (img/image-make 5 3 3 8 rgb-a))
          (b24-ok

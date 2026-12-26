@@ -506,7 +506,7 @@
 ;; 4. i64-vec-jpeg-fdct8x8 tests
 ;; ---------------------------------------------------------------------------
 
-;; Build natural-order raw quantizer i64-vec (1..255) and matching qpack for lib/jpeg_fdct.aln.
+;; Build natural-order raw quantizer i64-vec (1..255) and matching qpack for lib/image_mods/jpeg_fdct.aln.
 (def- fill-q-loop ((dst !i64-vec) (i i64) (seed i64)) -> i64-vec
   (if (fx>= i 64) dst
     (let ((q (fx+ 1 (fxmod (fxand (simd/rng-next (fx+ seed i)) 255) 255))))

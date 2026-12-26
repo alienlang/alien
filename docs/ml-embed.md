@@ -21,7 +21,7 @@
   - Multi-listener `SO_REUSEPORT` ACR HTTP/1.1 server ([`embed_serve.aln`](../ext/ml/embed/embed_serve.aln)) exposing `POST /v1/embeddings` (OpenAI-compatible JSON with `float` or `base64` encoding), `POST /v1/embed/bin` (strict checked `AE01` compact binary wire protocol), `GET /health`, and `GET /metrics`.
   - Decoupled Submitter and Completer actors with non-blocking `ae-query-slot` polling, unique request-ID correlation (`rid`), adaptive coalescing (`0 ms` when GPU is idle for low interactive latency, `2 ms` under load for high throughput), and ordered actor quiescence on shutdown.
   - Pure-`.aln` parallel Qwen3 ByteLevel BPE tokenizer ([`embed_tok.aln`](../ext/ml/embed/embed_tok.aln)) achieving `45M+ tok/s` with zero Python GIL and zero `i32-vec` repack overhead.
-  - Pure-`.aln` JPEG/WebP decode and bilinear resize pipeline ([`embed_img.aln`](../ext/ml/embed/embed_img.aln) built on [`lib/jpeg.aln`](../lib/jpeg.aln), [`lib/jpeg_thumb.aln`](../lib/jpeg_thumb.aln), [`lib/webp.aln`](../lib/webp.aln), [`lib/image_ops.aln`](../lib/image_ops.aln)) and `O(B)` 64-bin length-sorted ragged batch packer ([`embed_packer.aln`](../ext/ml/embed/embed_packer.aln)).
+  - Pure-`.aln` JPEG/WebP decode and bilinear resize pipeline ([`embed_img.aln`](../ext/ml/embed/embed_img.aln) built on [`lib/image_mods/jpeg.aln`](../lib/image_mods/jpeg.aln), [`lib/image_mods/jpeg_thumb.aln`](../lib/image_mods/jpeg_thumb.aln), [`lib/webp_mods/webp.aln`](../lib/webp_mods/webp.aln), [`lib/image_mods/image_ops.aln`](../lib/image_mods/image_ops.aln)) and `O(B)` 64-bin length-sorted ragged batch packer ([`embed_packer.aln`](../ext/ml/embed/embed_packer.aln)).
 
 ## 2. Repository Layout
 
