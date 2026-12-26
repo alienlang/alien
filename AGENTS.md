@@ -22,7 +22,7 @@ Read the relevant role briefs and [domain playbooks](docs/agents/README.md) befo
 - The compiler and compiled programs need only the Linux kernel. All 17 native tools in `Makefile` `tools:` build, run and test without gcc, as, ld, libc or Python. Developer tools assume POSIX shell and coreutils/findutils. Only cold `make bootstrap` needs C11 plus libm. `make verify` needs only Lean and fails closed without it.
 - Other tools (including make) are optional. On fresh hosts run `./tools/scripts/setup-deps.sh --check` first (`--check --strict` requires every tool), then the pinned, idempotent installer or `make setup-deps`. Preflight every gate and `sys-exec`. Print `[SKIP] <check>: <tool> not found` for missing optional tools, never PASS. Cap stress, fuzz, sanitizer and parallel job RAM (`systemd-run --user --scope -p MemoryMax=...`).
 - All 271 compiler modules (251 core + 20 opt-in ACR) must cold-boot via `tools/bootstrap/stage0_vm.c`. Use Stage-0 `def`, `let`/`let*`, `->>`, `cond`, unique `xa-` names and no non-tail direct self-recursion. After any `src/` edit run `make assemble` or its ordered concatenation and verify byte-identical Stage-2 == Stage-3.
-- Preserve `-O1 == -O2 == GC64K` values and errors, immutable defaults and static `--caps` isolation. All readers, scanners and printers must agree with `parse-lisp` on quoted symbols, bare dot, `f64` and `->>`. Preserve semantics through every transformation. Require `0 sorry` (zero skipped proof steps inside Lean) and `0 sorryAx`. Never shadow production logic. Prefer fast pure tests unless a coupled proof adds a guarantee.
+- Preserve `-O1 == -O2 == GC64K` values and errors, immutable defaults and static `--caps` isolation. All readers, scanners and printers must agree with `parse-lisp` on quoted symbols, bare dot, `f64` and `->>`. Preserve semantics through every transformation. Require `0 sorry` (zero skipped proof steps inside Lean) and `0 sorryAx`. Never shadow production logic. Prefer fast pure tests.
 
 ## Write Alien First
 
@@ -56,6 +56,13 @@ For branches predating the layout move, use `git -c merge.directoryRenames=true 
 - `verify/acr/` -> `bench/verify/acr/`
 
 ## Tests and Verification
+
+**Lean and tests.** A proof adds to tests; it does not replace them. Keep compiled tests for callers, error text, interop, floats, constant tables and each supported target, where they apply.
+
+- **Proved source or its dependencies, a spec, a proof, shared Lean definitions, the extractor or the Lean version changed:** run `make check-lean-extraction` and every `verify-*` target that covers it. New proofs also need `make verify-provenance` and the per-claim fault checks in the proof-authoring rules.
+- **A caller listed in `bench/verify/bound/live_callers.sexp` or `bench/verify/app_bind/live_callers.sexp` changed, code that its caller check depends on changed, or a caller of a proved media function changed:** run the `verify-*` target that covers it. For example, `verify-dw` and `verify-media` include their caller checks.
+- **The compiler, its build flags, or the source of a function TV covers changed:** run `make test-tv`, and recertify any artifact that relies on a TV certificate.
+- **Removing a test:** name the tests that stay. Replay every fault and regression the removed test is known to catch. Then inject faults by hand into each thing it covers (callers, unproved branches, error text, constant tables, build modes, targets). The remaining tests must catch every one that it catches. Leave out faults that change nothing. If all inputs can be tested, keep an exhaustive test against an independent reference.
 
 - Wire every test into an execution runner, not just `tools/xa_run_tests_lib.aln` (formatter list). Cover every new library module. Extend family suites, not per-round micro-files. Standalone `tests/multi_target/**/*_test.aln` must be executable or run by an executable wrapper. Wire every proof into `verify-*` and `make verify`.
 - Run independent suites via `sh/run-parallel --jobs N` in isolated temp dirs (`sh/with-temp-dir`, `ALIEN_MVC_TEST_DIR`). Surface every child skip (`PASSED-WITH-SKIPS`). Check both exit status and exact printed result of `alien --run main`.
