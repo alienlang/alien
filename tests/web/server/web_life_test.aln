@@ -312,9 +312,8 @@
 
 ;; An idle connection, one whose request goes on, and one without time. The second case only records what happens today:
 ;; the stop cuts the request and still calls itself clean, while the same request over HTTP/1.1 makes a stop unclean (see
-;; test-tls). Whether that is right is an open question, so change the case when it is answered. Two more are open and not
-;; covered: a stop within 250 ms leaves the listener and the client open, and so does a coordinator of HTTP/2 that dies.
-;; To the last case: A stop keeps its last 250 ms for connections
+;; test-tls). Whether that is right is an open question, so change the case when it is answered. Stops with less time, and
+;; a coordinator of HTTP/2 that dies, are covered by acr_web_test.aln. To the last case: A stop keeps its last 250 ms for connections
 ;; whose actors it has to kill, and the acceptor just began to wait 250 ms for the next connection. So within 440 ms it
 ;; finds the time of the connection over.
 (def- test-h2 ((cert str) (key str)) -> bool (!io !fs-ro !actors !try)
