@@ -6,6 +6,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 assembler/peephole passes (`src/be/a64/xa_be_a64_asm_a.aln`,
+  `src/be/a64/xa_be_a64_asm_b.aln`, `src/be/a64/xa_be_a64_r5_leaf_b.aln`): constant/delta `movk` &
+  `+-4095` `add-i`/`sub-i` reuse (preserving `rt_alloc`/`rt_alloc_clo` verifier fences), intra-block
+  `[sp]`/`[x29]` store-to-load forwarding, `x16`/`x17` adjacent frame load, TC->frame copy, and
+  `[x28, #>=512]` store pairing, multi-store `movz 0 -> xzr`, `orr-bm`, and `(add-i|sub-i)`+mem folding
+  with zero-alloc fast-path prescans (`-0.35%..-0.89%` faster AArch64 `-O1` compile speed, `-2,752 B` on
+  `pathfind -O2`, `-576 B` on `pathfind -Os`, `-112 B` on `hello_darwin_a64 -O2`, `0` `.bss` growth,
+  `0` `f64-fma`, `0` x86-64 drift); verified by `tests/multi_target/aarch64/a64_asm_leaf_opt_test.aln`,
+  `a64_peep_opt_test.aln` (`5200/5200` fuzz), `xa-air-rt-selftest`, `alien-ir-verify`, and AArch64 TV
+  binding (68/68 tamper kills).
 - Optimized AArch64 PAL/FFI, lock, and TCP runtime kernels (`src/air/rt/xa_air_rt_pal_ffi.aln`,
   `src/air/rt/xa_air_rt_w2_par_lock.aln`, `src/air/rt/xa_air_rt_w2_par_tcp.aln`): 16B-aligned ARMv8.5-A
   MTE-safe NEON `rt_ffi_read_cstr` & `rt_ffi_cstr_to_val` (zero cross-granule loads across 28,464
