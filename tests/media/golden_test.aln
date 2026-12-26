@@ -6,7 +6,7 @@
 ;;; the non-interlaced files), not from the manifest labels, which must agree with the files; the VP8L transform,
 ;;; color-cache, and longest-code labels are re-derived from libwebp's own header decode by the bench oracle job. The
 ;;; Huffman-limit vectors (15-bit DEFLATE and VP8L codes, HLIT 286 and HDIST 30) must be present.
-;;; Regenerate the files with bench/media/c/golden_gen.c (never by hand).
+;;; Regenerate the files with bench/media/golden_gen.aln through bench/media/run.aln --golden (never by hand).
 ;;; Run: build/alien --strict-types --caps io,fs --lib-dir lib --file tests/media/golden_test.aln --run main
 
 (import result :as res)

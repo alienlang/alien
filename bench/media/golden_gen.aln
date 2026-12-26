@@ -1,0 +1,1238 @@
+;;; bench/media/golden_gen.aln -- writes the offline golden vectors of tests/data/media/ with the pinned libpng and
+;;; libwebp writers, and records each file's oracle decode (libpng or libwebp) in a manifest. bench/media/run.aln builds
+;;; it through golden_build.aln, which checks golden_abi.aln and every C declaration below against the pinned headers.
+;;;
+;;; Usage: golden_gen <out-dir>              the golden vectors and golden.manifest
+;;;        golden_gen acceptance <out-dir>   the Section 9.2 acceptance set (zlib stream structures, not timed)
+;;;        golden_gen groups <out-dir>       the prefix-group vectors of the oracle job (built against the normal cap)
+;;;
+;;; Every file is small and synthetic (deterministic patterns, no repository images), so the whole set stays well under
+;;; the 1 MiB golden budget. The PNG half covers every color type and bit depth with and without Adam7, every forced
+;;; filter, tRNS keys and palette alpha, edge sizes, and many small IDAT chunks. The VP8L half asks libwebp for
+;;; different contents and methods and records, from libwebp's own header decode, which transforms and which color-cache
+;;; size each file uses; the run fails unless the set covers all four transforms and both cache cases.
+;;;
+;;; Oracle layout (what Alien's decoders return): PNG palette to RGB or RGBA, gray below 8 bits scaled to 8 bits, tRNS
+;;; to alpha, 16-bit samples big-endian; VP8L to straight-alpha RGBA8. Nothing here is timed. Patterns and buffers live
+;;; in foreign memory because the pinned libraries read and write them there, and bench/media/c/golden_gen.c keeps only
+;;; libpng's setjmp sequences, the macro and inline wrappers, and libwebp's private header decode.
+
+(import golden_abi :as a)
+
+;; libc and the public zlib and libwebp functions. The name of a pointer parameter stands for its C type in
+;; golden_build.aln, which compiles a prototype for each declaration below against the headers.
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c c-malloc "malloc" ((bytes u64)) -> c-ptr)
+(extern-c c-realloc "realloc" ((block c-ptr) (bytes u64)) -> c-ptr)
+(extern-c c-free "free" ((block c-ptr)) -> void)
+(extern-c c-zlib-version "zlibVersion" () -> c-ptr)
+(extern-c c-crc32 "crc32" ((crc u64) (zbuf c-ptr) (zlen u32)) -> u64)
+(extern-c c-adler32 "adler32" ((adler u64) (zbuf c-ptr) (zlen u32)) -> u64)
+(extern-c c-deflate "deflate" ((st c-ptr) (flush i32)) -> i32)
+(extern-c c-deflate-end "deflateEnd" ((st c-ptr)) -> i32)
+(extern-c c-deflate-bound "deflateBound" ((st c-ptr) (source-len u64)) -> u64)
+(extern-c c-webp-version "WebPGetDecoderVersion" () -> i32)
+(extern-c c-webp-decode "WebPDecodeRGBA" ((webp-data c-ptr) (webp-size u64) (out-w c-ptr) (out-h c-ptr)) -> c-ptr)
+(extern-c c-webp-free "WebPFree" ((webp-block c-ptr)) -> void)
+(extern-c c-webp-validate "WebPValidateConfig" ((cfg c-ptr)) -> i32)
+(extern-c c-webp-import "WebPPictureImportRGBA" ((pic c-ptr) (rgba c-ptr) (stride i32)) -> i32)
+(extern-c c-webp-writer-init "WebPMemoryWriterInit" ((wr c-ptr)) -> void)
+(extern-c c-webp-encode "WebPEncode" ((cfg c-ptr) (pic c-ptr)) -> i32)
+(extern-c c-webp-picture-free "WebPPictureFree" ((pic c-ptr)) -> void)
+
+;; bench/media/c/golden_gen.c. Its PNG and VP8L functions return 0, 1 when the library refused, and 2 when an
+;; allocation failed; the libpng functions also return 3 when libpng warned.
+(extern-c g-png-version "media_png_version" () -> c-ptr)
+(extern-c g-deflate-init "media_deflate_init" ((st c-ptr) (level i32)) -> i32)
+(extern-c g-deflate-init2 "media_deflate_init2"
+          ((st c-ptr) (level i32) (method i32) (window-bits i32) (mem-level i32) (strategy i32)) -> i32)
+(extern-c g-webp-config-init "media_webp_config_init" ((cfg-mut c-ptr)) -> i32)
+(extern-c g-webp-picture-init "media_webp_picture_init" ((pic c-ptr)) -> i32)
+(extern-c g-webp-memory-write "media_webp_memory_write" () -> c-ptr)
+(extern-c g-png-write "media_png_write"
+          ((w i32) (h i32) (bd i32) (ct i32) (interlace i32) (filter i32) (idat-buf i64) (pal c-ptr) (npal i32)
+           (pal-a c-ptr) (pal-a-n i32) (key c-ptr) (rows c-ptr) (rb i64) (out-png c-ptr) (out-n c-ptr) (warning c-ptr))
+          -> i32)
+(extern-c g-png-read "media_png_read"
+          ((png-data c-ptr) (png-n i64) (out-w64 c-ptr) (out-h64 c-ptr) (out-ch c-ptr) (out-depth c-ptr)
+           (out-pix c-ptr) (out-len c-ptr) (warning c-ptr))
+          -> i32)
+(extern-c g-vp8l-inspect "media_vp8l_inspect"
+          ((vp8l-data c-ptr) (vp8l-n i64) (out-transforms c-ptr) (out-cache c-ptr) (out-maxlen c-ptr)) -> i32)
+
+;; End the process the way the C generator did: a message on stderr and exit code 2.
+(def- die ((m str)) -> i64 (!io !ffi)
+  (print-err (cat "golden_gen: " m))
+  (c-exit 2)
+  0)
+
+;; Die with msg unless ok. msg is evaluated only then.
+(defmacro need (ok msg)
+  `(if ,ok 0 (die ,msg)))
+
+;; An i64 word of foreign memory.
+(def- word ((p int) (off i64)) -> i64 !ffi (int (ffi-read-i64 p off)))
+;; Stores an i64 word and returns it.
+(def- word! ((p int) (off i64) (v i64)) -> i64 !ffi (ffi-write-i64 p off v) v)
+
+;; A byte of foreign memory. Stores keep the low byte, the way a cast to unsigned char did.
+(def- ub ((p int) (i i64)) -> i64 !ffi (ffi-read-u8 p i))
+;; Stores a byte and returns the value it came from.
+(def- ub! ((p int) (i i64) (v i64)) -> i64 !ffi (ffi-write-u8 p i (fxand v 255)) v)
+
+;; n bytes of foreign memory, or the process ends; zero bytes still get a block, as in the C generator.
+(def- mem ((n i64)) -> int (!io !ffi)
+  (let ((p (c-malloc (if (fx= n 0) 1 n))))
+    (need (not (= p 0)) "out of memory")
+    p))
+
+;; n zeroed bytes of foreign memory.
+(def- mem-zero ((n i64)) -> int (!io !ffi)
+  (let ((p (mem n))) (ffi-memset p 0 (if (fx= n 0) 1 n)) p))
+
+;; A C string the libraries own.
+(def- cstr ((p int)) -> str !ffi (or (ffi-read-cstr p 65536) ""))
+
+;; The SHA-256 of n foreign bytes, and an integer in hexadecimal with no leading zeros, as %x printed it.
+(def- sha-hex ((p int) (n i64)) -> str !ffi (hex-bytes (sha256 (ffi-read-str p n)) 0 ""))
+;; Hexadecimal digits of the bytes from i on.
+(def- hex-bytes ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s)) acc (hex-bytes s (fx+ i 1) (cat acc (hex-pair (byte s i))))))
+;; The two hexadecimal digits of a byte.
+(def- hex-pair ((b i64)) -> str
+  (cat (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1))
+       (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1))))
+;; An integer in hexadecimal, with no leading zeros.
+(def- hex-n ((x i64)) -> str (if (fx= x 0) "0" (hex-go x "")))
+;; Hexadecimal digits of x, in front of acc.
+(def- hex-go ((x i64) (acc str)) -> str
+  (if (fx= x 0) acc (hex-go (fxshr x 4) (cat (sub "0123456789abcdef" (fxand x 15) (fx+ (fxand x 15) 1)) acc))))
+
+;; True when n foreign bytes at p and q agree.
+(def- mem-eq ((p int) (q int) (n i64)) -> bool !ffi (equal (ffi-read-str p n) (ffi-read-str q n)))
+
+;; Bytes a library or a buffer produced, with their length.
+(struct Blob (d int) (n i64))
+
+;; ------------------------------------------------------------------------------------------------ buffers and files
+;; A growable buffer: the block, its length and its capacity, in 24 bytes.
+(def- buf-new () -> int (!io !ffi) (mem-zero 24))
+;; The block a buffer owns.
+(def- buf-d ((b int)) -> int !ffi (ffi-read-ptr b 0))
+;; The length of a buffer.
+(def- buf-n ((b int)) -> i64 !ffi (word b 8))
+;; Empties a buffer and keeps its block.
+(def- buf-reset ((b int)) -> i64 !ffi (word! b 8 0))
+
+;; Makes room for n more bytes, doubling the block when it has to grow, and returns where they belong.
+(def- buf-room ((b int) (n i64)) -> i64 (!io !ffi)
+  (let ((at (buf-n b)))
+    (if (fx> (fx+ at n) (word b 16))
+      (let* ((cap (fx+ (fx* (fx+ at n) 2) 64)) (grown (c-realloc (buf-d b) cap)))
+        (need (not (= grown 0)) "out of memory")
+        (ffi-write-ptr b 0 grown)
+        (word! b 16 cap))
+      0)
+    at))
+
+;; Append n bytes from p.
+(def- buf-put ((b int) (p int) (n i64)) -> i64 (!io !ffi)
+  (if (fx= n 0) 0 (let ((at (buf-room b n))) (ffi-memcpy (+ (buf-d b) at) p n) (word! b 8 (fx+ at n)))))
+
+;; Append one byte without allocating for it, which the megabyte of empty stored blocks depends on.
+(def- buf-put-byte ((b int) (v i64)) -> i64 (!io !ffi)
+  (let ((at (buf-room b 1))) (ub! (buf-d b) at v) (word! b 8 (fx+ at 1))))
+;; Frees a buffer and its block.
+(def- buf-free ((b int)) -> i64 !ffi (c-free (buf-d b)) (c-free b) 0)
+
+;; dir/name. A path past the 1023 bytes the C generator's buffers held ends the run, because truncating it would
+;; collapse every output onto one file and still exit 0.
+(def- path-of ((dir str) (name str)) -> str (!io !ffi)
+  (let ((p (cat dir "/" name)))
+    (need (fx<= (len p) 1023) "output path is too long")
+    p))
+
+;; Write n foreign bytes to path, replacing it. Returns whether opening, writing and closing all worked, so a caller
+;; that owns buffers can free them before the run ends.
+(def- write-file-ok ((path str) (p int) (n i64)) -> bool (!io !fs !ffi)
+  (let ((fd (fd-open path 21 438)))
+    (if (fx< fd 0) nil (let ((ok (fx= (sys-fd-write-ptr fd p n) n))) (and ok (fx= (fd-close fd) 0))))))
+
+;; write-file-ok for callers with nothing to free first.
+(def- write-file-bytes ((path str) (p int) (n i64) (msg str)) -> i64 (!io !fs !ffi)
+  (need (write-file-ok path p n) msg))
+
+;; ------------------------------------------------------------------------------------------------ patterns
+;; The pattern generator's state in one word, wrapped to 32 bits as a uint32_t assignment did.
+(def- u32 ((x int)) -> i64 (int (mod x 4294967296)))
+;; A pattern generator state holding seed.
+(def- seed-cell ((seed int)) -> int (!io !ffi) (let ((p (mem 8))) (word! p 0 (u32 seed)) p))
+
+;; One step of the linear congruential generator: the state advances and its high 24 bits come back.
+(def- lcg ((state int)) -> i64 !ffi
+  (let ((next (u32 (+ (* (word state 0) 1664525) 1013904223))))
+    (word! state 0 next)
+    (fxshr next 8)))
+
+;; Samples i.. of a picture: smooth gradients with noise, so every filter type has work to do, with saturated runs.
+(def- fill-samples-go ((v int) (w i64) (h i64) (ch i64) (maxv i64) (state int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((c (fxmod i ch)) (x (fxmod (fx/ i ch) w)) (y (fx/ i (fx* ch w)))
+           (base (fx/ (fx* (fx+ (fx* x (fx+ 3 c)) (fx* y (fx+ 5 (fx* 2 c)))) (fx+ maxv 1)) (fx+ (fx+ w h) 1)))
+           (noise (fxmod (lcg state) (fx+ (fx/ maxv 8) 2)))
+           (val (if (fx= (fxand (fx+ (fx+ x y) c) 15) 0) maxv (fxmod (fx+ base noise) (fx+ maxv 1)))))
+      (ffi-write-u16 v (fx* i 2) val)
+      (fill-samples-go v w h ch maxv state (fx+ i 1) n))))
+
+;; Fills w*h*ch samples of maxv-limited values, each a 16-bit word.
+(def- fill-samples ((v int) (w i64) (h i64) (ch i64) (maxv i64) (seed i64)) -> i64 (!io !ffi)
+  (let ((state (seed-cell (+ (* seed 2654435761) 7))))
+    (fill-samples-go v w h ch maxv state 0 (fx* (fx* w h) ch))
+    (c-free state)
+    0))
+
+;; ------------------------------------------------------------------------------------------------ PNG I/O
+;; One PNG to write. filter is -1 for adaptive filtering, else 0..4; trns asks for a key or palette alpha; idat-buf is
+;; zlib's output buffer size when it is not 0, which forces many small IDAT chunks.
+(struct Pngspec (ct i64) (bd i64) (il i64) (filter i64) (trns i64) (idat-buf i64))
+
+;; Channels of a color type before libpng expands anything.
+(def- png-channels ((ct i64)) -> i64
+  (cond
+    ((fx= ct (a/const-of "PNG_COLOR_TYPE_GRAY")) 1)
+    ((fx= ct (a/const-of "PNG_COLOR_TYPE_GRAY_ALPHA")) 2)
+    ((fx= ct (a/const-of "PNG_COLOR_TYPE_RGB")) 3)
+    ((fx= ct (a/const-of "PNG_COLOR_TYPE_RGBA")) 4)
+    (t 1)))
+
+;; Palette entries i..n-1, each one png_color, with an alpha byte beside them.
+(def- fill-palette-go ((pal int) (alpha int) (state int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((at (fx* i (a/size-of "png_color"))))
+      (ub! pal (fx+ at (a/off-of "png_color" "red")) (lcg state))
+      (ub! pal (fx+ at (a/off-of "png_color" "green")) (lcg state))
+      (ub! pal (fx+ at (a/off-of "png_color" "blue")) (lcg state))
+      (ub! alpha i (if (fx= (fxmod i 3) 0) 0 (fxand (fx* i 37) 255)))
+      (fill-palette-go pal alpha state (fx+ i 1) n))))
+
+;; Samples i.. packed into libpng rows: sub-byte depths most significant bit first, 16-bit samples big-endian. Row y
+;; starts at y*rb, and i counts samples across the whole picture.
+(def- pack-rows-go ((rows int) (v int) (w i64) (ch i64) (bd i64) (rb i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((per-row (fx* w ch)) (y (fx/ i per-row)) (k (fxmod i per-row)) (at (fx* y rb))
+           (sample (ffi-read-u16 v (fx* i 2))))
+      (cond
+        ((fx= bd 16) (ub! rows (fx+ at (fx* 2 k)) (fxshr sample 8)) (ub! rows (fx+ (fx+ at (fx* 2 k)) 1) sample))
+        ((fx= bd 8) (ub! rows (fx+ at k) sample))
+        (t (let* ((per (fx/ 8 bd)) (shift (fx- 8 (fx* bd (fx+ 1 (fxmod k per))))) (byte-at (fx+ at (fx/ k per))))
+             (ub! rows byte-at (fxor (ub rows byte-at) (fxshl sample shift))))))
+      (pack-rows-go rows v w ch bd rb (fx+ i 1) n))))
+
+;; The tRNS key of the first pixel, as one png_color_16, or 0 when the picture has none.
+(def- trns-key ((sp Pngspec) (v int) (ch i64)) -> int (!io !ffi)
+  (if (or (fx= (pngspec-trns sp) 0) (fx= (pngspec-ct sp) (a/const-of "PNG_COLOR_TYPE_PALETTE")))
+    0
+    (let ((key (mem-zero (a/size-of "png_color_16"))))
+      (ffi-write-u16 key (a/off-of "png_color_16" "gray") (ffi-read-u16 v 0))
+      (if (fx>= ch 3)
+        (progn (ffi-write-u16 key (a/off-of "png_color_16" "red") (ffi-read-u16 v 0))
+               (ffi-write-u16 key (a/off-of "png_color_16" "green") (ffi-read-u16 v 2))
+               (ffi-write-u16 key (a/off-of "png_color_16" "blue") (ffi-read-u16 v 4)))
+        nil)
+      key)))
+
+;; libpng's filter mask for a spec: every filter when the choice is adaptive.
+(def- filter-mask ((filter i64)) -> i64
+  (if (fx< filter 0)
+    (a/const-of "PNG_ALL_FILTERS")
+    (nth filter (list (a/const-of "PNG_FILTER_NONE") (a/const-of "PNG_FILTER_SUB") (a/const-of "PNG_FILTER_UP")
+                      (a/const-of "PNG_FILTER_AVG") (a/const-of "PNG_FILTER_PAETH")))))
+
+;; One libpng result: its bytes on success, or why the run must end. Failures travel up as values so the caller that
+;; owns the buffers and the manifest can free and close them before exiting.
+(struct Pngresult (d int) (n i64) (error str))
+
+;; Encodes one PNG and returns its bytes, which the caller decodes again before writing any file. The palette is
+;; partial at 8 bits, full below that, and one entry short at each depth above 1 bit; palette alpha covers half of a
+;; long palette.
+(def- png-encode ((w i64) (h i64) (sp Pngspec) (seed i64)) -> Pngresult (!io !ffi)
+  (let* ((ct (pngspec-ct sp)) (bd (pngspec-bd sp)) (ch (png-channels ct))
+         (palette (fx= ct (a/const-of "PNG_COLOR_TYPE_PALETTE")))
+         (full (fx- (fxshl 1 bd) 1))
+         (npal (if (not palette) 0 (fx- (if (fx= bd 8) 200 (fx+ full 1)) (if (and (fx> bd 1) (fx< bd 8)) 1 0))))
+         (maxv (if palette (fx- npal 1) full))
+         (pal (if palette (mem (fx* 256 (a/size-of "png_color"))) 0))
+         (alpha (if palette (mem 256) 0))
+         (_ (if palette
+              (let ((state (seed-cell (fx+ seed 99)))) (fill-palette-go pal alpha state 0 npal) (c-free state) 0)
+              0))
+         (v (mem (fx* (fx* (fx* w h) ch) 2)))
+         (_2 (fill-samples v w h ch maxv seed))
+         (rb (fx/ (fx+ (fx* (fx* w ch) bd) 7) 8))
+         (rows (mem-zero (fx* h (if (fx= rb 0) 1 rb))))
+         (_3 (pack-rows-go rows v w ch bd rb 0 (fx* (fx* w h) ch)))
+         (key (trns-key sp v ch))
+         (alpha-n (if (and palette (not (fx= (pngspec-trns sp) 0))) (if (fx> npal 8) (fx/ npal 2) npal) 0))
+         (out (mem-zero 16)) (warning (mem-zero 256))
+         (status (g-png-write w h bd ct (if (fx= (pngspec-il sp) 0) (a/const-of "PNG_INTERLACE_NONE") (a/const-of "PNG_INTERLACE_ADAM7"))
+                              (filter-mask (pngspec-filter sp)) (pngspec-idat-buf sp) pal npal
+                              (if (fx= alpha-n 0) 0 alpha) alpha-n key rows rb out (+ out 8) warning))
+         (heard (cstr warning)))
+    (c-free rows)
+    (c-free v)
+    (c-free pal)
+    (c-free alpha)
+    (c-free key)
+    (c-free warning)
+    (let ((result (if (fx= status 0)
+                    (make-pngresult (ffi-read-ptr out 0) (word out 8) "")
+                    (make-pngresult 0 0 (cond ((fx= status 2) "out of memory")
+                                              ((fx= status 3) (cat "libpng warning while writing: " heard))
+                                              (t "libpng write failed"))))))
+      (c-free out)
+      result)))
+
+;; A decode libpng made: its geometry and its bytes, with no bytes when libpng wouldn't decode the file cleanly. The
+;; error is empty for a plain refusal, which each caller names in its own words.
+(struct Pngimage (pix int) (n i64) (w i64) (h i64) (ch i64) (depth i64) (error str))
+
+;; Decodes with libpng into Alien's layout.
+(def- png-oracle ((d int) (n i64)) -> Pngimage (!io !ffi)
+  (let* ((out (mem-zero 48)) (warning (mem-zero 256))
+         (status (g-png-read d n out (+ out 8) (+ out 16) (+ out 24) (+ out 32) (+ out 40) warning))
+         (heard (cstr warning))
+         (image (if (fx= status 0)
+                  (make-pngimage (ffi-read-ptr out 32) (word out 40) (word out 0) (word out 8) (word out 16) (word out 24) "")
+                  (make-pngimage 0 0 0 0 0 0 (cond ((fx= status 2) "out of memory")
+                                                   ((fx= status 3) (cat "libpng warning while reading: " heard))
+                                                   (t ""))))))
+    (c-free out)
+    (c-free warning)
+    image))
+
+;; ------------------------------------------------------------------------------------------------ VP8L
+;; What libwebp's header decode says about a VP8L file.
+(struct Vp8lfacts (transforms i64) (cache i64) (maxlen i64))
+
+;; Checks the RIFF wrapper here, then asks the C file for the facts its private headers hold.
+(def- vp8l-inspect ((d int) (n i64)) -> Vp8lfacts (!io !ffi)
+  (need (and (fx>= n 21) (equal (ffi-read-str (+ d 12) 4) "VP8L")) "not a simple VP8L file")
+  (let ((size (fxor (ub d 16) (fxor (fxshl (ub d 17) 8) (fxor (fxshl (ub d 18) 16) (fxshl (ub d 19) 24))))))
+    (need (fx<= (fx+ 20 size) n) "truncated VP8L chunk")
+    (let* ((out (mem-zero 24)) (status (g-vp8l-inspect (+ d 20) size out (+ out 8) (+ out 16)))
+           (facts (make-vp8lfacts (word out 0) (word out 8) (word out 16))))
+      (need (fx= status 0) "VP8LDecodeHeader failed")
+      (c-free out)
+      facts)))
+
+;; One VP8L picture to encode. kind is 0 smooth photo-like, 1 few colors, 2 alpha with transparent pixels, 3 repeated
+;; tiles, and 4 Fibonacci green.
+(struct Webpspec (kind i64) (ncolors i64) (method i64) (quality i64))
+
+;; Shuffles bytes i and below, counting down the way Fisher-Yates does.
+(def- shuffle-go ((pool int) (state int) (i i64)) -> i64 !ffi
+  (if (fx<= i 0)
+    0
+    (let* ((j (fxmod (lcg state) (fx+ i 1))) (held (ub pool i)))
+      (ub! pool i (ub pool j))
+      (ub! pool j held)
+      (shuffle-go pool state (fx- i 1)))))
+
+;; Shuffles n bytes with the pattern generator.
+(def- shuffle ((pool int) (n i64) (seed i64)) -> i64 (!io !ffi)
+  (let ((state (seed-cell seed))) (shuffle-go pool state (fx- n 1)) (c-free state) 0))
+
+;; Bytes at..n-1 all set to v.
+(def- fill-run ((p int) (at i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= at n) at (progn (ub! p at v) (fill-run p (fx+ at 1) n v))))
+
+;; Symbols sym..k-1 written Fibonacci(1..) times each, stopping at n bytes; returns where the writing stopped.
+(def- fib-go ((pool int) (n i64) (k i64) (sym i64) (fa i64) (fb i64) (at i64)) -> i64 !ffi
+  (if (fx>= sym k)
+    at
+    (fib-go pool n k (fx+ sym 1) fb (fx+ fa fb) (fill-run pool at (if (fx< (fx+ at fa) n) (fx+ at fa) n) sym))))
+
+;; Fills n bytes with symbols 0..k-1 occurring Fibonacci(1..k) times (the rest the last symbol), shuffled: the skew
+;; forces a Huffman code deeper than 15 bits before length limiting.
+(def- fib-pool ((pool int) (n i64) (k i64) (seed i64)) -> i64 (!io !ffi)
+  (fill-run pool (fib-go pool n k 0 1 1 0) n (fx- k 1))
+  (shuffle pool n seed))
+
+;; Palette entries i..255, each an opaque color in one word.
+(def- webp-palette-go ((pal int) (state int) (i i64)) -> i64 !ffi
+  (if (fx>= i 256)
+    0
+    (progn (word! pal (fx* i 8) (fxor (lcg state) 4278190080)) (webp-palette-go pal state (fx+ i 1)))))
+
+;; Pixels i..n-1 of the Fibonacci kind: Fibonacci-frequency green under 2-bit random red and blue, so few matches help.
+(def- webp-fib-pixels ((px int) (pool int) (state int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((at (fx* i 4)))
+      (ub! px at (fx* (fxand (lcg state) 3) 85))
+      (ub! px (fx+ at 1) (fx+ (fx* (ub pool i) 7) 3))
+      (ub! px (fx+ at 2) (fx* (fxand (lcg state) 3) 85))
+      (ub! px (fx+ at 3) 255)
+      (webp-fib-pixels px pool state (fx+ i 1) n))))
+
+;; One pixel of the other kinds, at its place in the picture.
+(def- webp-pixel ((px int) (pal int) (state int) (sp Webpspec) (w i64) (i i64)) -> i64 !ffi
+  (let* ((x (fxmod i w)) (y (fx/ i w)) (at (fx* i 4)) (kind (webpspec-kind sp)))
+    (cond
+      ((fx= kind 0)
+       (ub! px at (fx+ (fx* x 4) (fxand (lcg state) 3)))
+       (ub! px (fx+ at 1) (fx+ (fx* y 5) x))
+       (ub! px (fx+ at 2) (fx- 255 (fx* y 3)))
+       (ub! px (fx+ at 3) 255))
+      ((fx= kind 2)
+       (ub! px at (fx* x 7))
+       (ub! px (fx+ at 1) (fx* y 11))
+       (ub! px (fx+ at 2) (lcg state))
+       (ub! px (fx+ at 3) (if (fx= (fxmod (fx+ x y) 4) 0) 0 (fx+ 128 (fxmod (fx* x y) 128)))))
+      (t (let* ((pick (if (fx= kind 1)
+                        (fxmod (fx+ (fx+ (fx/ x 3) (fx/ y 2)) (fxmod (lcg state) 2)) (webpspec-ncolors sp))
+                        (fx+ (fxmod x 8) (fx* 8 (fxmod y 4)))))
+                (c (word pal (fx* pick 8))))
+           (ub! px at c)
+           (ub! px (fx+ at 1) (fxshr c 8))
+           (ub! px (fx+ at 2) (fxshr c 16))
+           (ub! px (fx+ at 3) 255))))))
+
+;; Pixels i..n-1 of a picture that is not the Fibonacci kind.
+(def- webp-pixels-go ((px int) (pal int) (state int) (sp Webpspec) (w i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (webp-pixel px pal state sp w i) (webp-pixels-go px pal state sp w (fx+ i 1) n))))
+
+;; Fills the w*h RGBA pixels a spec asks for. The palette comes first even for the Fibonacci kind, which does not use
+;; it, because the pattern generator's state carries into the pixels either way.
+(def- webp-pixels ((px int) (w i64) (h i64) (sp Webpspec) (seed i64)) -> i64 (!io !ffi)
+  (let ((state (seed-cell (+ (* seed 2246822519) 3))) (pal (mem (fx* 256 8))))
+    (webp-palette-go pal state 0)
+    (if (fx= (webpspec-kind sp) 4)
+      (let ((pool (mem (fx* w h))))
+        (fib-pool pool (fx* w h) (webpspec-ncolors sp) seed)
+        (webp-fib-pixels px pool state 0 (fx* w h))
+        (c-free pool)
+        0)
+      (webp-pixels-go px pal state sp w 0 (fx* w h)))
+    (c-free pal)
+    (c-free state)
+    0))
+
+;; Encodes RGBA pixels with libwebp's lossless encoder, exactly the settings the spec names, and returns the file.
+(def- webp-encode ((px int) (w i64) (h i64) (sp Webpspec)) -> Blob (!io !ffi)
+  (let ((cfg (mem-zero (a/size-of "WebPConfig"))) (pic (mem-zero (a/size-of "WebPPicture")))
+        (wr (mem-zero (a/size-of "WebPMemoryWriter"))))
+    (need (and (not (fx= (g-webp-config-init cfg) 0)) (not (fx= (g-webp-picture-init pic) 0))) "libwebp init failed")
+    (ffi-write-i32 cfg (a/off32 "WebPConfig" "lossless") 1)
+    (ffi-write-i32 cfg (a/off32 "WebPConfig" "exact") 1)
+    (ffi-write-i32 cfg (a/off32 "WebPConfig" "method") (webpspec-method sp))
+    (ffi-write-f32 cfg (a/off32 "WebPConfig" "quality") (f64 (webpspec-quality sp)))
+    (need (not (fx= (c-webp-validate cfg) 0)) "invalid libwebp config")
+    (ffi-write-i32 pic (a/off32 "WebPPicture" "use_argb") 1)
+    (ffi-write-i32 pic (a/off32 "WebPPicture" "width") w)
+    (ffi-write-i32 pic (a/off32 "WebPPicture" "height") h)
+    (need (not (fx= (c-webp-import pic px (fx* w 4)) 0)) "WebPPictureImportRGBA failed")
+    (c-webp-writer-init wr)
+    (ffi-write-ptr pic (a/off64 "WebPPicture" "writer") (g-webp-memory-write))
+    (ffi-write-ptr pic (a/off64 "WebPPicture" "custom_ptr") wr)
+    (need (not (fx= (c-webp-encode cfg pic) 0)) "WebPEncode failed")
+    (c-webp-picture-free pic)
+    (let ((blob (make-blob (ffi-read-ptr wr (a/off64 "WebPMemoryWriter" "mem"))
+                           (word wr (a/off64 "WebPMemoryWriter" "size")))))
+      (c-free cfg)
+      (c-free pic)
+      (c-free wr)
+      blob)))
+
+;; Decodes a WebP file with libwebp; the geometry it reports lands in the two i32 words at out.
+(def- webp-decode ((d int) (n i64) (out int)) -> int !ffi (c-webp-decode d n out (+ out 4)))
+
+;; ------------------------------------------------------------------------------------------------ driver state
+;; The run's state in 56 bytes: the manifest descriptor, the fixture total, the VP8L transforms seen so far, how many
+;; files had a color cache and how many did not, the longest VP8L code, and whether a manifest write failed.
+(def- run-new ((fd i64)) -> int (!io !ffi) (let ((g (mem-zero 56))) (word! g 0 fd) g))
+;; Fixture bytes written so far.
+(def- run-total ((g int)) -> i64 !ffi (word g 8))
+;; Adds one fixture to the total.
+(def- run-add-total ((g int) (n i64)) -> i64 !ffi (word! g 8 (fx+ (word g 8) n)))
+;; VP8L transforms seen so far.
+(def- run-seen ((g int)) -> i64 !ffi (word g 16))
+;; VP8L files with a color cache.
+(def- run-cache-on ((g int)) -> i64 !ffi (word g 24))
+;; VP8L files without a color cache.
+(def- run-cache-off ((g int)) -> i64 !ffi (word g 32))
+;; Longest VP8L code seen so far.
+(def- run-maxlen ((g int)) -> i64 !ffi (word g 40))
+
+;; One manifest line, written as it is known so a run that fails later leaves the lines it had. A failed write is
+;; remembered and reported when the manifest closes, where the C generator's fclose caught it.
+(def- mani ((g int) (line str)) -> i64 (!io !fs !ffi)
+  (let* ((text (cat line "\n")) (bytes (mem (len text))) (_ (ffi-write-bytes bytes (len text) text))
+         (ok (fx= (sys-fd-write-ptr (word g 0) bytes (len text)) (len text))))
+    (c-free bytes)
+    (if ok 0 (word! g 48 1))))
+
+;; Records what one VP8L file used, for the coverage checks at the end of the run.
+(def- run-note-webp ((g int) (facts Vp8lfacts)) -> i64 !ffi
+  (word! g 16 (fxor (word g 16) (vp8lfacts-transforms facts)))
+  (if (fx> (vp8lfacts-maxlen facts) (word g 40)) (word! g 40 (vp8lfacts-maxlen facts)) 0)
+  (if (fx> (vp8lfacts-cache facts) 0) (word! g 24 (fx+ (word g 24) 1)) (word! g 32 (fx+ (word g 32) 1))))
+
+;; Ends a golden run after its caller has freed what it owned: the manifest closes first, so a library failure
+;; doesn't lose the run state or leave the descriptor open.
+(def- fatal-run ((g int) (msg str)) -> i64 (!io !fs !ffi)
+  (fd-close (word g 0))
+  (c-free g)
+  (die msg))
+
+;; Encodes one PNG vector, decodes it again with libpng, and records that decode. The file is written only after both
+;; libpng passes come back clean, so a warning in either one can't leave a fixture the manifest claims.
+(def- emit-png ((g int) (dir str) (name str) (w i64) (h i64) (sp Pngspec) (seed i64)) -> i64 (!io !fs !ffi)
+  (let* ((path (path-of dir name)) (blob (png-encode w h sp seed)))
+    (if (fx> (len (pngresult-error blob)) 0)
+      (fatal-run g (pngresult-error blob))
+      (let ((image (png-oracle (pngresult-d blob) (pngresult-n blob))))
+        (cond
+          ((= (pngimage-pix image) 0)
+           (c-free (pngresult-d blob))
+           (fatal-run g (if (fx> (len (pngimage-error image)) 0) (pngimage-error image) "libpng rejected its own output")))
+          ((not (write-file-ok path (pngresult-d blob) (pngresult-n blob)))
+           (c-free (pngimage-pix image))
+           (c-free (pngresult-d blob))
+           (fatal-run g "cannot write PNG file"))
+          (t (mani g (cat "png " name " " (str (pngimage-w image)) " " (str (pngimage-h image)) " " (str (pngimage-ch image)) " "
+                          (str (pngimage-depth image)) " " (sha-hex (pngimage-pix image) (pngimage-n image))
+                          " ct=" (str (pngspec-ct sp)) " bd=" (str (pngspec-bd sp)) " il=" (str (pngspec-il sp))
+                          " filter=" (str (pngspec-filter sp)) " trns=" (str (pngspec-trns sp))
+                          " idat_buf=" (str (pngspec-idat-buf sp))))
+             (run-add-total g (pngresult-n blob))
+             (c-free (pngimage-pix image))
+             (c-free (pngresult-d blob))
+             0))))))
+
+;; Encodes one VP8L vector, checks libwebp's own decode against the pixels it was given, and records both.
+(def- emit-webp ((g int) (dir str) (name str) (w i64) (h i64) (sp Webpspec) (seed i64)) -> i64 (!io !fs !ffi)
+  (let* ((px (mem (fx* (fx* w h) 4))) (_ (webp-pixels px w h sp seed)) (enc (webp-encode px w h sp))
+         (facts (vp8l-inspect (blob-d enc) (blob-n enc))) (out (mem-zero 8))
+         (dec (webp-decode (blob-d enc) (blob-n enc) out)))
+    (need (and (not (= dec 0)) (fx= (ffi-read-i32 out 0) w) (fx= (ffi-read-i32 out 4) h)
+               (mem-eq dec px (fx* (fx* w h) 4)))
+          "libwebp lossless round trip failed")
+    (write-file-bytes (path-of dir name) (blob-d enc) (blob-n enc) "cannot write WebP file")
+    (mani g (cat "webp " name " " (str w) " " (str h) " 4 8 " (sha-hex dec (fx* (fx* w h) 4))
+                 " transforms=" (str (vp8lfacts-transforms facts)) " cache=" (str (vp8lfacts-cache facts))
+                 " maxlen=" (str (vp8lfacts-maxlen facts)) " method=" (str (webpspec-method sp))
+                 " quality=" (str (webpspec-quality sp))))
+    (run-note-webp g facts)
+    (run-add-total g (blob-n enc))
+    (c-webp-free dec)
+    (c-webp-free (blob-d enc))
+    (c-free px)
+    (c-free out)
+    0))
+
+;; ------------------------------------------------------------------------------------------------ VP8L bit writer
+;; A least-significant-bit-first bit writer (VP8L, RFC 9649): the bit position in one word, then 64 KiB of stream.
+(def- bitw-new () -> int (!io !ffi) (mem-zero 65544))
+;; The bit position of a writer.
+(def- bitw-bit ((b int)) -> i64 !ffi (word b 0))
+;; Clears a writer for another stream.
+(def- bitw-clear ((b int)) -> i64 !ffi (ffi-memset b 0 65544) 0)
+
+;; Bits i..n-1 of v, least significant first.
+(def- bw-put-go ((b int) (v i64) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (let ((at (bitw-bit b)))
+      (need (fx< (fx/ at 8) 65536) "VP8L writer overflow")
+      (if (not (fx= (fxand (fxshr v i) 1) 0))
+        (ub! (+ b 8) (fx/ at 8) (fxor (ub (+ b 8) (fx/ at 8)) (fxshl 1 (fxmod at 8))))
+        0)
+      (word! b 0 (fx+ at 1))
+      (bw-put-go b v (fx+ i 1) n))))
+
+;; Writes n bits of v.
+(def- bw-put ((b int) (v i64) (n i64)) -> i64 (!io !ffi) (bw-put-go b v 0 n))
+
+;; A Huffman code of length n, most significant bit first (the order VP8L reads code bits), counting down from bit i.
+(def- bw-code-go ((b int) (code i64) (i i64)) -> i64 (!io !ffi)
+  (if (fx< i 0) 0 (progn (bw-put b (fxand (fxshr code i) 1) 1) (bw-code-go b code (fx- i 1)))))
+;; Writes a whole Huffman code.
+(def- bw-code ((b int) (code i64) (n i64)) -> i64 (!io !ffi) (bw-code-go b code (fx- n 1)))
+
+;; A simple one-symbol prefix code (no bits per symbol).
+(def- bw-simple1 ((b int) (symbol i64)) -> i64 (!io !ffi)
+  (bw-put b 1 1) (bw-put b 0 1) (bw-put b 1 1) (bw-put b symbol 8))
+
+;; The order VP8L writes code-length code lengths in.
+(def- cl-order () -> (list i64) (list 17 18 0 1 2 3 4 5 16 6 7 8 9 10 11 12 13 14 15))
+
+;; Code-length lengths k..18: the 16 literal lengths get 4-bit codes, the repeat symbols none.
+(def- bw-cl-lengths ((b int) (order (list i64))) -> i64 (!io !ffi)
+  (if (null order)
+    0
+    (progn (bw-put b (if (fx<= (car order) 15) 4 0) 3) (bw-cl-lengths b (cdr order)))))
+
+;; The heading of a normal prefix code whose lengths are each the 4-bit code of that code-length code.
+(def- bw-normal-heading ((b int)) -> i64 (!io !ffi)
+  (bw-put b 0 1)
+  (bw-put b 15 4)
+  (bw-cl-lengths b (cl-order))
+  (bw-put b 0 1))
+
+;; Lengths i..n-1 of a normal prefix code, each written as its 4-bit code.
+(def- bw-lengths ((b int) (lens int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0 (progn (bw-code b (ub lens i) 4) (bw-lengths b lens (fx+ i 1) n))))
+
+;; A normal prefix code of n symbols whose code lengths are the bytes at lens.
+(def- bw-normal ((b int) (lens int) (n i64)) -> i64 (!io !ffi)
+  (bw-normal-heading b)
+  (bw-lengths b lens 0 n))
+
+;; Four little-endian bytes of v at at.
+(def- put-le32 ((p int) (at i64) (v i64)) -> i64 !ffi
+  (ub! p at v) (ub! p (fx+ at 1) (fxshr v 8)) (ub! p (fx+ at 2) (fxshr v 16)) (ub! p (fx+ at 3) (fxshr v 24)) 0)
+
+;; Wraps a VP8L bitstream in a RIFF container, with its pad byte, appending both to f.
+(def- vp8l-file ((b int) (f int)) -> i64 (!io !ffi)
+  (let* ((n (fx/ (fx+ (bitw-bit b) 7) 8)) (hdr (mem-zero 20)))
+    (ffi-write-bytes hdr 4 "RIFF")
+    (ffi-write-bytes (+ hdr 8) 8 "WEBPVP8L")
+    (put-le32 hdr 4 (fx+ 12 (fx+ n (fxand n 1))))
+    (put-le32 hdr 16 n)
+    (buf-put f hdr 20)
+    (buf-put f (+ b 8) n)
+    (if (not (fx= (fxand n 1) 0)) (buf-put-byte f 0) 0)
+    (c-free hdr)
+    0))
+
+;; Green code lengths s..2327 of the table-limit vector: 1, 2, ..., 14, 15, 15, then nothing.
+(def- table-limit-lengths ((b int) (symbol i64)) -> i64 (!io !ffi)
+  (if (fx>= symbol 2328)
+    0
+    (progn (bw-code b (cond ((fx< symbol 14) (fx+ symbol 1)) ((fx< symbol 16) 15) (t 0)) 4)
+           (table-limit-lengths b (fx+ symbol 1)))))
+
+;; The valid boundary vector of the VP8L table limits: a 1x1 image with no transforms, a color cache of 11 bits (the
+;; largest allowed, so the green alphabet has 256 + 24 + 2048 = 2,328 symbols), one Huffman group, and a green code of
+;; lengths 1, 2, ..., 14, 15, 15 (complete, the 15-bit maximum). Every field is written at a known bit offset, which
+;; the manifest records so the presubmit mutator can edit the cache size and a 15-bit code length in place.
+(def- emit-vp8l-table-limits ((g int) (dir str)) -> i64 (!io !fs !ffi)
+  (let ((b (bitw-new)))
+    (bw-put b 47 8)
+    (bw-put b 0 14)
+    (bw-put b 0 14)
+    (bw-put b 1 1)
+    (bw-put b 0 3)
+    (bw-put b 0 1)
+    (bw-put b 1 1)
+    (let ((cache-at (fx+ (bitw-bit b) 160)))
+      (bw-put b 11 4)
+      (bw-put b 0 1)
+      (bw-normal-heading b)
+      (let ((lens-at (fx+ (bitw-bit b) 160)))
+        (table-limit-lengths b 0)
+        (bw-simple1 b 64)
+        (bw-simple1 b 128)
+        (bw-simple1 b 255)
+        (bw-simple1 b 0)
+        (bw-code b 0 1)
+        (let* ((f (buf-new)) (_ (vp8l-file b f)) (facts (vp8l-inspect (buf-d f) (buf-n f)))
+               (out (mem-zero 8)) (dec (webp-decode (buf-d f) (buf-n f) out)) (want (mem 4)))
+          (ub! want 0 64) (ub! want 1 0) (ub! want 2 128) (ub! want 3 255)
+          (need (and (not (= dec 0)) (fx= (ffi-read-i32 out 0) 1) (fx= (ffi-read-i32 out 4) 1) (mem-eq dec want 4)
+                     (fx= (vp8lfacts-transforms facts) 0) (fx= (vp8lfacts-cache facts) 2048)
+                     (fx= (vp8lfacts-maxlen facts) 15))
+                "the VP8L table-limit vector does not decode as designed")
+          (write-file-bytes (path-of dir "vp8l_cache11_len15.webp") (buf-d f) (buf-n f)
+                            "cannot write vp8l_cache11_len15.webp")
+          (mani g (cat "webp vp8l_cache11_len15.webp 1 1 4 8 " (sha-hex dec 4)
+                       " transforms=" (str (vp8lfacts-transforms facts)) " cache=" (str (vp8lfacts-cache facts))
+                       " maxlen=" (str (vp8lfacts-maxlen facts)) " method=-1 quality=-1"
+                       " cache_at=" (str cache-at) " len15_at=" (str (fx+ lens-at (fx* 4 15)))))
+          (if (fx> (vp8lfacts-maxlen facts) (word g 40)) (word! g 40 (vp8lfacts-maxlen facts)) 0)
+          (word! g 24 (fx+ (word g 24) 1))
+          (run-add-total g (buf-n f))
+          (c-webp-free dec)
+          (c-free want)
+          (c-free out)
+          (buf-free f)
+          (c-free b)
+          0)))))
+
+;; Group indices k..n-1 of an entropy image: tile k selects group min(k, groups - 1).
+(def- group-indices ((b int) (groups i64) (k i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= k n)
+    0
+    (let ((group (if (fx< k (fx- groups 1)) k (fx- groups 1))))
+      (bw-code b (fxand group 255) 8)
+      (bw-code b (fxshr group 8) 5)
+      (group-indices b groups (fx+ k 1) n))))
+
+;; Groups k..n-1, each five simple one-symbol codes, so every pixel of the picture costs no bits.
+(def- group-codes ((b int) (k i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= k n)
+    0
+    (progn (bw-simple1 b 128) (bw-simple1 b 64) (bw-simple1 b 32) (bw-simple1 b 255) (bw-simple1 b 0)
+           (group-codes b (fx+ k 1) n))))
+
+;; A w x h VP8L image with no transforms, a color cache of cache-bits (0 for none), and an entropy image (prefix bits
+;; 2, so one group per 4x4 tile) whose tile k selects group min(k, groups - 1). libwebp allocates the Huffman tables
+;; of all groups in one block, the largest single allocation of a VP8L decode.
+(def- vp8l-groups ((b int) (w i64) (h i64) (groups i64) (cache-bits i64)) -> i64 (!io !ffi)
+  (bitw-clear b)
+  (bw-put b 47 8)
+  (bw-put b (fx- w 1) 14)
+  (bw-put b (fx- h 1) 14)
+  (bw-put b 1 1)
+  (bw-put b 0 3)
+  (bw-put b 0 1)
+  (if (not (fx= cache-bits 0)) (progn (bw-put b 1 1) (bw-put b cache-bits 4)) (bw-put b 0 1))
+  (bw-put b 1 1)
+  (bw-put b 0 3)
+  (bw-put b 0 1)
+  (let ((green (mem-zero 280)) (red (mem-zero 256)))
+    (fill-run green 0 256 8)
+    (fill-run red 0 32 5)
+    (bw-normal b green 280)
+    (bw-normal b red 256)
+    (bw-simple1 b 0)
+    (bw-simple1 b 0)
+    (bw-simple1 b 0)
+    (c-free green)
+    (c-free red))
+  (group-indices b groups 0 (fx* (fx/ (fx+ w 3) 4) (fx/ (fx+ h 3) 4)))
+  (group-codes b 0 groups))
+
+;; One prefix-group vector: its name, size, group count, cache bits, and whether libwebp must decode it.
+(struct Groupcase (name str) (w i64) (h i64) (groups i64) (cache i64) (expect-ok i64))
+
+;; Writes one prefix-group vector after checking what libwebp makes of it under this cap.
+(def- groups-one ((b int) (dir str) (v Groupcase)) -> i64 (!io !fs !ffi)
+  (let* ((name (groupcase-name v)) (w (groupcase-w v)) (h (groupcase-h v))
+         (_ (vp8l-groups b w h (groupcase-groups v) (groupcase-cache v))) (f (buf-new))
+         (_2 (vp8l-file b f)) (out (mem-zero 8)) (dec (webp-decode (buf-d f) (buf-n f) out)))
+    (need (equal (not (= dec 0)) (not (fx= (groupcase-expect-ok v) 0)))
+          "a prefix-group vector does not decode as designed under this libwebp cap")
+    (if (= dec 0)
+      0
+      (need (and (fx= (ffi-read-i32 out 0) w) (fx= (ffi-read-i32 out 4) h) (fx= (ub dec 0) 64) (fx= (ub dec 1) 128)
+                 (fx= (ub dec 2) 32) (fx= (ub dec 3) 255))
+            "a prefix-group vector decodes to the wrong pixels"))
+    (write-file-bytes (path-of dir name) (buf-d f) (buf-n f) "cannot write a prefix-group vector")
+    (print (cat "groups " name " " (str (buf-n f)) " bytes " (if (= dec 0) "refused" "decodes")))
+    (c-webp-free dec)
+    (c-free out)
+    (buf-free f)
+    0))
+
+;; The prefix-group vectors of the oracle job (written into bench/media/divergences): 4,096 groups with an 11-bit cache
+;; (Alien's group limit), and 4,097 groups without a cache and with an 11-bit cache (over Alien's limit). libwebp
+;; decodes all three, because the normal cap covers the Huffman tables of any image within the raster limits.
+(def- groups-mode ((dir str)) -> i64 (!io !fs !ffi)
+  (let ((b (bitw-new)))
+    (groups-one b dir (make-groupcase "vp8l_groups4096_cache11.webp" 256 256 4096 11 1))
+    (groups-one b dir (make-groupcase "vp8l_groups4097.webp" 260 256 4097 0 1))
+    (groups-one b dir (make-groupcase "vp8l_groups4097_cache11.webp" 260 256 4097 11 1))
+    (c-free b)
+    0))
+
+;; ------------------------------------------------------------------------------------------------ zlib streams
+;; Four big-endian bytes of v at at.
+(def- put-be32 ((p int) (at i64) (v i64)) -> i64 !ffi
+  (ub! p at (fxshr v 24)) (ub! p (fx+ at 1) (fxshr v 16)) (ub! p (fx+ at 2) (fxshr v 8)) (ub! p (fx+ at 3) v) 0)
+
+;; Appends a PNG chunk with its CRC. An empty chunk may have no data block.
+(def- put-chunk ((out int) (kind str) (data int) (n i64)) -> i64 (!io !ffi)
+  (let ((hdr (mem 8)))
+    (put-be32 hdr 0 n)
+    (ffi-write-bytes (+ hdr 4) 4 kind)
+    (buf-put out hdr 8)
+    (if (fx> n 0) (buf-put out data n) 0)
+    (let ((trailer (mem 4)))
+      (put-be32 trailer 0 (int (c-crc32 (c-crc32 0 (+ hdr 4) 4) (if (= data 0) hdr data) n)))
+      (buf-put out trailer 4)
+      (c-free trailer))
+    (c-free hdr)
+    0))
+
+;; Builds an RGB8 PNG whose single IDAT carries the given zlib stream.
+(def- rgb8-png ((out int) (w i64) (h i64) (z int)) -> i64 (!io !ffi)
+  (let ((sig (mem 8)) (ihdr (mem-zero 13)))
+    (ub! sig 0 137) (ub! sig 1 80) (ub! sig 2 78) (ub! sig 3 71)
+    (ub! sig 4 13) (ub! sig 5 10) (ub! sig 6 26) (ub! sig 7 10)
+    (put-be32 ihdr 0 w)
+    (put-be32 ihdr 4 h)
+    (ub! ihdr 8 8)
+    (ub! ihdr 9 2)
+    (buf-put out sig 8)
+    (put-chunk out "IHDR" ihdr 13)
+    (put-chunk out "IDAT" (buf-d z) (buf-n z))
+    (put-chunk out "IEND" 0 0)
+    (c-free sig)
+    (c-free ihdr)
+    0))
+
+;; Writes an RGB8 PNG whose single IDAT carries the given zlib stream.
+(def- write-rgb8-png ((dir str) (name str) (w i64) (h i64) (z int)) -> i64 (!io !fs !ffi)
+  (let ((out (buf-new)))
+    (rgb8-png out w h z)
+    (write-file-bytes (path-of dir name) (buf-d out) (buf-n out) "cannot write acceptance file")
+    (print (cat "acceptance " name " " (str (buf-n out))))
+    (buf-free out)))
+
+;; One stored block (final or not) of n bytes, where n is at most 65535. Its fixed header goes straight into the
+;; buffer, so a megabyte of empty blocks doesn't allocate a header for each one.
+(def- stored ((z int) (d int) (n i64) (final i64)) -> i64 (!io !ffi)
+  (buf-put-byte z (if (fx= final 0) 0 1))
+  (buf-put-byte z n)
+  (buf-put-byte z (fxshr n 8))
+  (buf-put-byte z (fxxor n 255))
+  (buf-put-byte z (fxshr (fxxor n 65535) 8))
+  (if (fx> n 0) (buf-put z d n) 0))
+
+;; The Adler-32 trailer of a zlib stream over the raw bytes it carries.
+(def- zlib-trailer ((z int) (raw int) (n i64)) -> i64 (!io !ffi)
+  (let ((trailer (mem 4)))
+    (put-be32 trailer 0 (int (c-adler32 1 raw n)))
+    (buf-put z trailer 4)
+    (c-free trailer)
+    0))
+
+;; The two header bytes of a zlib stream built by hand.
+(def- zlib-header ((z int)) -> i64 (!io !ffi) (buf-put-byte z 120) (buf-put-byte z 1))
+
+;; ------------------------------------------------------------------------------------------------ Huffman limits
+;; A bit reader over a DEFLATE stream: the block, its length and the bit position, in 24 bytes.
+(def- bits-new ((d int) (n i64)) -> int (!io !ffi)
+  (let ((b (mem-zero 24))) (ffi-write-ptr b 0 d) (word! b 8 n) b))
+
+;; Bits i..k-1 of the next field, least significant first (RFC 1951 3.1.1).
+(def- bits-get-go ((b int) (i i64) (k i64) (v i64)) -> i64 (!io !ffi)
+  (if (fx>= i k)
+    v
+    (let ((at (word b 16)))
+      (need (fx< (fx/ at 8) (word b 8)) "truncated DEFLATE header")
+      (word! b 16 (fx+ at 1))
+      (bits-get-go b (fx+ i 1) k (fxor v (fxshl (fxand (fxshr (ub (ffi-read-ptr b 0) (fx/ at 8)) (fxmod at 8)) 1) i))))))
+;; Reads a field of k bits.
+(def- bits-get ((b int) (k i64)) -> i64 (!io !ffi) (bits-get-go b 0 k 0))
+
+;; Decodes one symbol of a canonical Huffman code, walking code lengths from len on.
+(def- huff-sym-go ((b int) (count int) (symbol int) (len i64) (code i64) (first i64) (index i64)) -> i64 (!io !ffi)
+  (if (fx> len 15)
+    (die "invalid code-length code")
+    (let* ((grown (fxor code (bits-get b 1))) (here (word count (fx* len 8))))
+      (if (fx< (fx- grown here) first)
+        (word symbol (fx* (fx+ index (fx- grown first)) 8))
+        (huff-sym-go b count symbol (fx+ len 1) (fxshl grown 1) (fxshl (fx+ first here) 1) (fx+ index here))))))
+;; Decodes one Huffman symbol.
+(def- huff-sym ((b int) (count int) (symbol int)) -> i64 (!io !ffi) (huff-sym-go b count symbol 1 0 0 0))
+
+;; The first DEFLATE block of a zlib stream: its type and, for a dynamic block, its alphabet sizes and longest code.
+(struct Deflatehead (btype i64) (hlit i64) (hdist i64) (maxlen i64))
+
+;; Code-length lengths i..hclen-1, read in the order the stream gives them.
+(def- deflate-cl ((b int) (cl int) (order (list i64)) (i i64) (hclen i64)) -> i64 (!io !ffi)
+  (if (fx>= i hclen)
+    0
+    (progn (word! cl (fx* (nth i order) 8) (bits-get b 3)) (deflate-cl b cl order (fx+ i 1) hclen))))
+
+;; Counts of lengths i..18, offsets for lengths 2..15, and symbols placed in code order.
+(def- deflate-counts ((cl int) (count int) (i i64)) -> i64 !ffi
+  (if (fx>= i 19)
+    0
+    (let ((len (word cl (fx* i 8))))
+      (word! count (fx* len 8) (fx+ (word count (fx* len 8)) 1))
+      (deflate-counts cl count (fx+ i 1)))))
+;; Starting offsets of each code length.
+(def- deflate-offsets ((count int) (offs int) (len i64)) -> i64 !ffi
+  (if (fx>= len 15)
+    0
+    (progn (word! offs (fx* (fx+ len 1) 8) (fx+ (word offs (fx* len 8)) (word count (fx* len 8))))
+           (deflate-offsets count offs (fx+ len 1)))))
+;; Places the code-length symbols in code order.
+(def- deflate-symbols ((cl int) (offs int) (symbol int) (i i64)) -> i64 !ffi
+  (if (fx>= i 19)
+    0
+    (let ((len (word cl (fx* i 8))))
+      (if (fx= len 0)
+        0
+        (progn (word! symbol (fx* (word offs (fx* len 8)) 8) i) (word! offs (fx* len 8) (fx+ (word offs (fx* len 8)) 1))))
+      (deflate-symbols cl offs symbol (fx+ i 1)))))
+
+;; Words i..n-1 all set to v, and the largest of words i..n-1.
+(def- fill-words ((p int) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) i (progn (word! p (fx* i 8) v) (fill-words p (fx+ i 1) n v))))
+;; The largest word from i on.
+(def- largest-word ((p int) (i i64) (n i64) (best i64)) -> i64 !ffi
+  (if (fx>= i n)
+    best
+    (largest-word p (fx+ i 1) n (if (fx> (word p (fx* i 8)) best) (word p (fx* i 8)) best))))
+
+;; Code lengths from i to the end of both alphabets, expanding the repeat symbols.
+(def- deflate-lengths ((b int) (count int) (symbol int) (lens int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (let ((sym (huff-sym b count symbol)))
+      (if (fx< sym 16)
+        (progn (word! lens (fx* i 8) sym) (deflate-lengths b count symbol lens (fx+ i 1) n))
+        (let* ((_ (need (not (and (fx= sym 16) (fx= i 0))) "repeat with no previous length"))
+               (v (if (fx= sym 16) (word lens (fx* (fx- i 1) 8)) 0))
+               (rep (cond ((fx= sym 16) (fx+ 3 (bits-get b 2)))
+                          ((fx= sym 17) (fx+ 3 (bits-get b 3)))
+                          (t (fx+ 11 (bits-get b 7))))))
+          (need (fx<= (fx+ i rep) n) "code lengths overrun")
+          (deflate-lengths b count symbol lens (fill-words lens i (fx+ i rep) v) n))))))
+
+;; Reads the first block of the zlib stream at z.
+(def- deflate-head ((z int) (n i64)) -> Deflatehead (!io !ffi)
+  (let* ((b (bits-new (+ z 2) (fx- n 2))) (_ (bits-get b 1)) (btype (bits-get b 2)))
+    (if (not (fx= btype 2))
+      (progn (c-free b) (make-deflatehead btype 0 0 0))
+      (let* ((hlit (fx+ (bits-get b 5) 257)) (hdist (fx+ (bits-get b 5) 1)) (hclen (fx+ (bits-get b 4) 4))
+             (cl (mem-zero (fx* 19 8))) (count (mem-zero (fx* 16 8))) (offs (mem-zero (fx* 16 8)))
+             (symbol (mem-zero (fx* 19 8))) (lens (mem-zero (fx* 320 8))))
+        (deflate-cl b cl (list 16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15) 0 hclen)
+        (deflate-counts cl count 0)
+        (word! count 0 0)
+        (word! offs 8 0)
+        (deflate-offsets count offs 1)
+        (deflate-symbols cl offs symbol 0)
+        (deflate-lengths b count symbol lens 0 (fx+ hlit hdist))
+        (let ((head (make-deflatehead btype hlit hdist (largest-word lens 0 (fx+ hlit hdist) 0))))
+          (c-free b) (c-free cl) (c-free count) (c-free offs) (c-free symbol) (c-free lens)
+          head)))))
+
+;; One Huffman-limit result: the stream's header facts on success, or why the run must end once its caller has freed
+;; the rows it prepared.
+(struct Zlibresult (head Deflatehead) (error str))
+
+;; Compresses filtered RGB8 rows into one zlib stream (level 9, memLevel 9, the given strategy), decodes the PNG with
+;; libpng, and only then writes it and records the decode and first-block header facts in the manifest.
+(def- emit-zlib-png ((g int) (dir str) (name str) (w i64) (h i64) (rows int) (strategy i64)) -> Zlibresult (!io !fs !ffi)
+  (let* ((path (path-of dir name)) (n (fx* h (fx+ 1 (fx* w 3)))) (st (mem-zero (a/size-of "z_stream"))))
+    (need (fx= (g-deflate-init2 st 9 (a/const-of "Z_DEFLATED") 15 9 strategy) (a/const-of "Z_OK")) "deflateInit2 failed")
+    (let* ((cap (int (c-deflate-bound st n))) (z (buf-new)) (out (buf-new)))
+      (ffi-write-ptr z 0 (mem cap))
+      (word! z 16 cap)
+      (ffi-write-ptr st (a/off64 "z_stream" "next_in") rows)
+      (ffi-write-i32 st (a/off32 "z_stream" "avail_in") n)
+      (ffi-write-ptr st (a/off64 "z_stream" "next_out") (buf-d z))
+      (ffi-write-i32 st (a/off32 "z_stream" "avail_out") cap)
+      (need (fx= (c-deflate st (a/const-of "Z_FINISH")) (a/const-of "Z_STREAM_END")) "deflate failed")
+      (word! z 8 (word st (a/off64 "z_stream" "total_out")))
+      (c-deflate-end st)
+      (let* ((head (deflate-head (buf-d z) (buf-n z))) (_ (rgb8-png out w h z))
+             (image (png-oracle (buf-d out) (buf-n out)))
+             (error (cond ((= (pngimage-pix image) 0)
+                           (if (fx> (len (pngimage-error image)) 0) (pngimage-error image)
+                             "libpng rejected a Huffman-limit vector"))
+                          ((not (write-file-ok path (buf-d out) (buf-n out))) "cannot write PNG file")
+                          (t ""))))
+        (if (fx= (len error) 0)
+          (progn (mani g (cat "png " name " " (str (pngimage-w image)) " " (str (pngimage-h image)) " "
+                              (str (pngimage-ch image)) " " (str (pngimage-depth image)) " "
+                              (sha-hex (pngimage-pix image) (pngimage-n image))
+                              " ct=2 bd=8 il=0 filter=0 trns=0 idat_buf=0 deflate=btype" (str (deflatehead-btype head))
+                              ",hlit" (str (deflatehead-hlit head)) ",hdist" (str (deflatehead-hdist head))
+                              ",maxlen" (str (deflatehead-maxlen head))))
+                 (run-add-total g (buf-n out)))
+          0)
+        (c-free (pngimage-pix image))
+        (buf-free out)
+        (buf-free z)
+        (c-free st)
+        (make-zlibresult head error)))))
+
+;; Fibonacci byte counts k..20 of the 15-bit vector. The end-of-block code occurs once (Fibonacci 1), data bytes take
+;; Fibonacci 2..20, and the zero byte, which every filter byte also is, takes Fibonacci 11 in total.
+(def- huff-fib-go ((pool int) (h i64) (k i64) (fa i64) (fb i64) (at i64)) -> i64 !ffi
+  (if (fx> k 20)
+    at
+    (huff-fib-go pool h (fx+ k 1) fb (fx+ fa fb)
+                 (fill-run pool at (fx+ at (if (fx= k 11) (fx- fa h) fa)) (if (fx= k 11) 0 (fx+ (fx* k 7) 3))))))
+
+;; Rows y..h-1 of w*3 pool bytes each, every row under a zero filter byte.
+(def- pool-rows ((rows int) (pool int) (w i64) (row i64) (y i64) (h i64)) -> i64 !ffi
+  (if (fx>= y h)
+    0
+    (progn (ub! rows (fx* y row) 0)
+           (ffi-memcpy (+ rows (fx+ (fx* y row) 1)) (+ pool (fx* (fx* y w) 3)) (fx* w 3))
+           (pool-rows rows pool w row (fx+ y 1) h))))
+
+;; The literal-only stream whose Fibonacci byte frequencies force the 15-bit maximum code length: an unlimited Huffman
+;; code for these frequencies is 19 deep.
+(def- emit-huff-len15 ((g int) (dir str) (seed i64)) -> i64 (!io !fs !ffi)
+  (let* ((w 100)
+         (h 60)
+         (row (fx+ 1 (fx* w 3)))
+         (data (fx* (fx* w 3) h))
+         (pool (mem data))
+         (rows (mem (fx* row h))))
+    (fill-run pool (huff-fib-go pool h 2 1 2 0) data (fx+ (fx* 20 7) 3))
+    (shuffle pool data seed)
+    (pool-rows rows pool w row 0 h)
+    (let* ((result (emit-zlib-png g dir "png_huff_len15_ct2_bd8.png" w h rows (a/const-of "Z_HUFFMAN_ONLY")))
+           (head (zlibresult-head result))
+           (error
+             (cond
+               ((fx> (len (zlibresult-error result)) 0)
+                (zlibresult-error result))
+               ((and (fx= (deflatehead-btype head) 2) (fx= (deflatehead-maxlen head) 15))
+                "")
+               (t
+                "the Fibonacci vector does not reach the 15-bit code length"))))
+      (c-free pool)
+      (c-free rows)
+      (if (fx= (len error) 0) 0 (fatal-run g error)))))
+
+;; Noisy rows y..h-1 under zero filter bytes, then the 64 bytes a match 30,000 bytes back will repeat.
+(def- noise-row ((rows int) (state int) (at i64) (i i64) (row i64)) -> i64 !ffi
+  (if (fx>= i row)
+    0
+    (progn (ub! rows (fx+ at i) (fx* (fxand (lcg state) 15) 17)) (noise-row rows state at (fx+ i 1) row))))
+;; Noisy rows from y on.
+(def- noise-rows ((rows int) (state int) (row i64) (y i64) (h i64)) -> i64 !ffi
+  (if (fx>= y h)
+    0
+    (progn (ub! rows (fx* y row) 0) (noise-row rows state (fx* y row) 1 row) (noise-rows rows state row (fx+ y 1) h))))
+;; Random bytes from i on.
+(def- noise-bytes ((rows int) (state int) (at i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ub! rows (fx+ at i) (lcg state)) (noise-bytes rows state at (fx+ i 1) n))))
+
+;; One dynamic block whose alphabets reach HLIT 286 and HDIST 30, from a 258-byte match and a match 30,000 bytes back.
+(def- emit-huff-alphabets ((g int) (dir str) (seed i64)) -> i64 (!io !fs !ffi)
+  (let* ((w 400)
+         (h 30)
+         (row (fx+ 1 (fx* w 3)))
+         (rows (mem (fx* row h)))
+         (state (seed-cell (fx+ seed 1))))
+    (noise-rows rows state row 0 h)
+    (ffi-memset (+ rows (fx+ (fx* 2 row) 101)) 0 600)
+    (let* ((src (fx+ row 301))
+           (dst (fx+ src 30000)))
+      (need (and (fx= (fx/ dst row) (fx/ (fx+ dst 64) row)) (not (fx= (fxmod dst row) 0))) "misplaced far match")
+      (noise-bytes rows state src 0 64)
+      (ffi-memcpy (+ rows dst) (+ rows src) 64)
+      (let* ((result (emit-zlib-png g dir "png_huff_alphabets_ct2_bd8.png" w h rows (a/const-of "Z_DEFAULT_STRATEGY")))
+             (head (zlibresult-head result))
+             (error
+               (cond
+                 ((fx> (len (zlibresult-error result)) 0)
+                  (zlibresult-error result))
+                 ((and (fx= (deflatehead-btype head) 2) (fx= (deflatehead-hlit head) 286) (fx= (deflatehead-hdist head) 30))
+                  "")
+                 (t
+                  "the alphabet vector does not reach HLIT 286 and HDIST 30"))))
+        (c-free state)
+        (c-free rows)
+        (if (fx= (len error) 0) 0 (fatal-run g error))))))
+
+;; Two PNG vectors at the DEFLATE Huffman limits, each checked from the written stream.
+(def- emit-huffman-limits ((g int) (dir str) (seed i64)) -> i64 (!io !fs !ffi)
+  (emit-huff-len15 g dir seed)
+  (emit-huff-alphabets g dir seed))
+
+;; ------------------------------------------------------------------------------------------------ acceptance set
+;; Raw rows y..h-1 of the acceptance set, each under the filter byte y mod 5.
+(def- acceptance-row ((raw int) (state int) (at i64) (i i64) (row i64)) -> i64 !ffi
+  (if (fx>= i row)
+    0
+    (progn (ub! raw (fx+ at i) (fxand (lcg state) 63)) (acceptance-row raw state at (fx+ i 1) row))))
+;; Acceptance rows from y on.
+(def- acceptance-rows ((raw int) (state int) (row i64) (y i64) (h i64)) -> i64 !ffi
+  (if (fx>= y h)
+    0
+    (progn (ub! raw (fx* y row) (fxmod y 5)) (acceptance-row raw state (fx* y row) 1 row)
+           (acceptance-rows raw state row (fx+ y 1) h))))
+
+;; Stored blocks for rows y..h-1, with two empty stored blocks before each row when empties says so.
+(def- stored-rows ((z int) (raw int) (row i64) (y i64) (h i64) (empties i64)) -> i64 (!io !ffi)
+  (if (fx>= y h)
+    0
+    (progn (if (fx= empties 0) 0 (progn (stored z 0 0 0) (stored z 0 0 0)))
+           (stored z (+ raw (fx* y row)) row (if (fx= y (fx- h 1)) 1 0))
+           (stored-rows z raw row (fx+ y 1) h empties))))
+
+;; Rows y..h-1 deflated with a sync flush after each one and a finish on the last.
+(def- sync-flush-rows ((st int) (raw int) (row i64) (y i64) (h i64)) -> i64 (!io !ffi)
+  (if (fx>= y h)
+    0
+    (progn (ffi-write-ptr st (a/off64 "z_stream" "next_in") (+ raw (fx* y row)))
+           (ffi-write-i32 st (a/off32 "z_stream" "avail_in") row)
+           (need (not (fx= (c-deflate st (if (fx= y (fx- h 1)) (a/const-of "Z_FINISH") (a/const-of "Z_SYNC_FLUSH")))
+                           (a/const-of "Z_STREAM_ERROR")))
+                 "deflate failed")
+           (sync-flush-rows st raw row (fx+ y 1) h))))
+
+;; Empty stored blocks until the stream holds at least 1 MiB.
+(def- stored-megabyte ((z int)) -> i64 (!io !ffi)
+  (if (fx>= (buf-n z) 1048576) 0 (progn (stored z 0 0 0) (stored-megabyte z))))
+
+;; The Section 9.2 acceptance set: one stored block per row, a sync flush per row, empty stored blocks between rows,
+;; and a 1x1 image with 1 MiB of valid extra DEFLATE blocks (empty stored blocks) inside the stream.
+(def- acceptance ((dir str)) -> i64 (!io !fs !ffi)
+  (let* ((w 64) (h 48) (row (fx+ 1 (fx* w 3))) (raw (mem (fx* row h))) (state (seed-cell 77)) (z (buf-new)))
+    (acceptance-rows raw state row 0 h)
+    (c-free state)
+    (zlib-header z)
+    (stored-rows z raw row 0 h 0)
+    (zlib-trailer z raw (fx* row h))
+    (write-rgb8-png dir "acc_stored_per_row.png" w h z)
+    (buf-reset z)
+    (zlib-header z)
+    (stored-rows z raw row 0 h 1)
+    (zlib-trailer z raw (fx* row h))
+    (write-rgb8-png dir "acc_empty_stored_blocks.png" w h z)
+    (let* ((st (mem-zero (a/size-of "z_stream"))) (cap (fx+ (fx* (fx* row h) 2) 1024)) (out (mem cap)))
+      (need (fx= (g-deflate-init st 6) (a/const-of "Z_OK")) "deflateInit failed")
+      (ffi-write-ptr st (a/off64 "z_stream" "next_out") out)
+      (ffi-write-i32 st (a/off32 "z_stream" "avail_out") cap)
+      (sync-flush-rows st raw row 0 h)
+      (buf-reset z)
+      (buf-put z out (word st (a/off64 "z_stream" "total_out")))
+      (c-deflate-end st)
+      (c-free st)
+      (write-rgb8-png dir "acc_sync_flush_per_row.png" w h z)
+      (let ((one (mem 4)))
+        (ub! one 0 0) (ub! one 1 200) (ub! one 2 100) (ub! one 3 50)
+        (buf-reset z)
+        (zlib-header z)
+        (stored-megabyte z)
+        (stored z one 4 1)
+        (zlib-trailer z one 4)
+        (write-rgb8-png dir "acc_1x1_1mib_idat.png" 1 1 z)
+        (c-free one))
+      (buf-free z)
+      (c-free out)
+      (c-free raw)
+      0)))
+
+;; ------------------------------------------------------------------------------------------------ the golden set
+;; Every color type and bit depth, plain and Adam7. Seeds run through the whole set in the order files are written.
+(def- emit-formats ((g int) (dir str) (combos (list (list i64))) (seed i64)) -> i64 (!io !fs !ffi)
+  (if (null combos)
+    seed
+    (let ((ct (nth 0 (car combos))) (bd (nth 1 (car combos))))
+      (emit-png g dir (cat "png_ct" (str ct) "_bd" (str bd) "_plain.png") 37 19 (make-pngspec ct bd 0 -1 0 0) seed)
+      (emit-png g dir (cat "png_ct" (str ct) "_bd" (str bd) "_adam7.png") 33 29 (make-pngspec ct bd 1 -1 0 0)
+                (fx+ seed 1))
+      (emit-formats g dir (cdr combos) (fx+ seed 2)))))
+
+;; The four shapes one forced filter is written in, counted from k.
+(def- emit-filter-shapes ((g int) (dir str) (filter i64) (name str) (combos (list (list i64))) (k i64) (seed i64))
+    -> i64 (!io !fs !ffi)
+  (if (null combos)
+    seed
+    (let ((ct (nth 0 (car combos))) (bd (nth 1 (car combos))))
+      (emit-png g dir (cat "png_filter_" name "_ct" (str ct) "_bd" (str bd) ".png") (fx+ 13 (fx* 4 k)) (fx- 11 k)
+                (make-pngspec ct bd 0 filter 0 0) seed)
+      (emit-filter-shapes g dir filter name (cdr combos) (fx+ k 1) (fx+ seed 1)))))
+
+;; Every forced filter, in filter order.
+(def- emit-filters ((g int) (dir str) (names (list str)) (filter i64) (seed i64)) -> i64 (!io !fs !ffi)
+  (if (null names)
+    seed
+    (emit-filters g dir (cdr names) (fx+ filter 1)
+                  (emit-filter-shapes g dir filter (car names) (list (list 6 8) (list 0 1) (list 3 4) (list 2 16)) 0 seed))))
+
+;; tRNS keys and palette alpha, plain and Adam7.
+(def- emit-trns ((g int) (dir str) (combos (list (list i64))) (seed i64)) -> i64 (!io !fs !ffi)
+  (if (null combos)
+    seed
+    (let ((ct (nth 0 (car combos))) (bd (nth 1 (car combos))) (il (nth 2 (car combos))))
+      (emit-png g dir (cat "png_trns_ct" (str ct) "_bd" (str bd) "_" (if (fx= il 0) "plain" "adam7") ".png") 21 17
+                (make-pngspec ct bd il -1 1 0) seed)
+      (emit-trns g dir (cdr combos) (fx+ seed 1)))))
+
+;; Edge sizes: one pixel, one row, one column, and Adam7 over pictures smaller than its passes.
+(def- emit-edges ((g int) (dir str) (combos (list (list i64))) (seed i64)) -> i64 (!io !fs !ffi)
+  (if (null combos)
+    seed
+    (let* ((v (car combos)) (il (nth 2 v)))
+      (emit-png g dir (cat "png_edge_ct" (str (nth 0 v)) "_bd" (str (nth 1 v)) "_" (str (nth 3 v)) "x" (str (nth 4 v))
+                           "_" (if (fx= il 0) "plain" "adam7") ".png")
+                (nth 3 v) (nth 4 v) (make-pngspec (nth 0 v) (nth 1 v) il -1 0 0) seed)
+      (emit-edges g dir (cdr combos) (fx+ seed 1)))))
+
+;; One VP8L vector libwebp encodes: its name, its spec and its size.
+(struct Webpcase (name str) (sp Webpspec) (w i64) (h i64))
+
+;; The VP8L vectors, in manifest order.
+(def- emit-webp-cases ((g int) (dir str) (cases (list Webpcase)) (seed i64)) -> i64 (!io !fs !ffi)
+  (if (null cases)
+    seed
+    (let ((v (car cases)))
+      (emit-webp g dir (webpcase-name v) (webpcase-w v) (webpcase-h v) (webpcase-sp v) seed)
+      (emit-webp-cases g dir (cdr cases) (fx+ seed 1)))))
+
+;; What libwebp is asked for, across contents, methods and qualities. The last file's Fibonacci green reaches a
+;; 15-bit code, and the set as a whole has to cover all four transforms with and without a color cache.
+(def- webp-cases () -> (list Webpcase)
+  (list (make-webpcase "vp8l_photo_m0.webp" (make-webpspec 0 0 0 0) 64 48)
+        (make-webpcase "vp8l_photo_m4.webp" (make-webpspec 0 0 4 75) 64 48)
+        (make-webpcase "vp8l_photo_m6.webp" (make-webpspec 0 0 6 100) 61 47)
+        (make-webpcase "vp8l_colors2.webp" (make-webpspec 1 2 4 75) 45 30)
+        (make-webpcase "vp8l_colors4.webp" (make-webpspec 1 4 4 75) 46 31)
+        (make-webpcase "vp8l_colors16.webp" (make-webpspec 1 16 4 75) 47 32)
+        (make-webpcase "vp8l_colors200.webp" (make-webpspec 1 200 4 75) 48 33)
+        (make-webpcase "vp8l_alpha_m2.webp" (make-webpspec 2 0 2 50) 50 40)
+        (make-webpcase "vp8l_alpha_m6.webp" (make-webpspec 2 0 6 100) 49 41)
+        (make-webpcase "vp8l_tiles_m4.webp" (make-webpspec 3 0 4 75) 64 32)
+        (make-webpcase "vp8l_tiles_m6.webp" (make-webpspec 3 0 6 100) 64 32)
+        (make-webpcase "vp8l_1x1.webp" (make-webpspec 0 0 4 75) 1 1)
+        (make-webpcase "vp8l_1x29.webp" (make-webpspec 2 0 4 75) 1 29)
+        (make-webpcase "vp8l_29x1.webp" (make-webpspec 1 16 4 75) 29 1)
+        (make-webpcase "vp8l_huff_len15.webp" (make-webpspec 4 21 0 0) 170 170)))
+
+;; The golden vectors and their manifest. Exit code 3 means the VP8L set does not cover all four transforms, and 4
+;; means the set outgrew its budget; the manifest keeps the lines written before either check.
+(def- golden ((dir str)) -> i64 (!io !fs !ffi)
+  (let ((fd (fd-open (path-of dir "golden.manifest") 21 438)))
+    (need (fx>= fd 0) "cannot write manifest")
+    (let ((g (run-new fd)))
+      ;; This line keeps its old wording, boundary file and all, so a regenerated manifest stays byte-identical
+      ;; to the one the C generator wrote.
+      (mani g "# Generated by bench/media/c/golden_gen.c; do not edit.")
+      (let ((version (c-webp-version)))
+        (mani g (cat "# oracle libpng " (cstr (g-png-version)) " zlib " (cstr (c-zlib-version)) " libwebp "
+                     (str (fxshr version 16)) "." (str (fxand (fxshr version 8) 255)) "." (str (fxand version 255)))))
+      (mani g "# kind file width height channels depth sha256(decoded bytes) details")
+      (let* ((seed (emit-formats g dir (list (list 0 1) (list 0 2) (list 0 4) (list 0 8) (list 0 16) (list 2 8) (list 2 16)
+                                             (list 3 1) (list 3 2) (list 3 4) (list 3 8) (list 4 8) (list 4 16) (list 6 8)
+                                             (list 6 16)) 1))
+             (seed2 (emit-filters g dir (list "none" "sub" "up" "avg" "paeth") 0 seed))
+             (seed3 (emit-trns g dir (list (list 0 8 0) (list 0 16 0) (list 2 8 0) (list 2 16 0) (list 3 8 0) (list 3 2 0)
+                                           (list 2 8 1) (list 3 4 1) (list 0 2 0)) seed2))
+             (seed4 (emit-edges g dir (list (list 6 8 1 1 1) (list 0 1 0 1 1) (list 0 2 0 1 37) (list 2 8 1 37 1)
+                                            (list 3 1 1 3 3) (list 4 16 1 2 5)) seed3)))
+        (emit-png g dir "png_small_idat_ct2_bd8.png" 40 30 (make-pngspec 2 8 0 -1 0 64) seed4)
+        (emit-png g dir "png_small_idat_ct6_bd16_adam7.png" 19 23 (make-pngspec 6 16 1 -1 0 97) (fx+ seed4 1))
+        (emit-huffman-limits g dir 4242)  ;; a fixed seed keeps the earlier vectors byte-identical
+        (emit-webp-cases g dir (webp-cases) (fx+ seed4 2))
+        (emit-vp8l-table-limits g dir)
+        (if (not (fx= (run-seen g) 15))
+          (progn (print-err (cat "golden_gen: VP8L transforms seen 0x" (hex-n (run-seen g)) ", need all four (0xf)")) (c-free g) 3)
+          (progn
+            (need (and (fx> (run-cache-on g) 0) (fx> (run-cache-off g) 0))
+                  "VP8L set must contain files with and without a color cache")
+            (need (fx= (run-maxlen g) 15) "VP8L set must contain a 15-bit Huffman code")
+            (mani g (cat "# total " (str (run-total g)) " bytes"))
+            (need (and (fx= (word g 48) 0) (fx= (fd-close fd) 0)) "cannot close manifest")
+            (print (cat "golden_gen: wrote " (str (run-total g)) " bytes of fixtures (VP8L transforms 0x"
+                        (hex-n (run-seen g)) ", cache on " (str (run-cache-on g)) ", off " (str (run-cache-off g)) ")"))
+            (let ((total (run-total g))) (c-free g) (if (fx<= total (fx* 900 1024)) 0 4))))))))
+
+;; Entry: one mode, chosen the way the C generator chose it.
+(def main () -> i64 (!io !fs !ffi)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx= (len args) 2) (equal (car args) "acceptance")) (acceptance (nth 1 args)))
+      ((and (fx= (len args) 2) (equal (car args) "groups")) (groups-mode (nth 1 args)))
+      ((not (fx= (len args) 1))
+       (die "usage: golden_gen <out-dir> | golden_gen acceptance <out-dir> | golden_gen groups <out-dir>"))
+      (t (golden (car args))))))

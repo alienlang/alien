@@ -55,6 +55,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   buffers and no warm per-block allocation. It emits RAW, RLE, and single- or four-stream
   compressed sections with direct or FSE-compressed weights, and it reuses a tree treelessly
   only after a genuinely compressed section commits that tree.
+- The media golden generator now runs in Alien, with a C boundary 3.6x smaller than the old program (231 lines
+  instead of 843) because it keeps only libpng's setjmp sequences, the macro and inline wrappers, and libwebp's
+  private header decode. All three modes write byte-identical files and manifest, libpng warnings now fail the run
+  instead of leaving a fixture the manifest misdescribes, and the build checks every struct layout, field type,
+  constant, and lowered C declaration against the pinned headers.
 - The pure-Alien Zstandard encoder gained its FSE sequence writer, covering all four RFC 8878 modes in
   every combination at about 105 million sequences per second for packed blocks, with 0 bytes allocated
   per warm block and no size change for decompress-only programs. Repeat tables commit only after a block

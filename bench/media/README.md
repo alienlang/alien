@@ -229,6 +229,6 @@ bench/media/run.aln --self-test                           # offline parser check
 - [`alien_arm.aln`](alien_arm.aln), [`c/media_arms.c`](c/media_arms.c), [`c/wuffs_arm.c`](c/wuffs_arm.c): the timed arms.
 - [`c/oracle.c`](c/oracle.c), [`classify.aln`](classify.aln), [`divergences.manifest`](divergences.manifest), [`gen_divergences.aln`](gen_divergences.aln), [`divergences/`](divergences/): the oracle job.
 - [`c/alloc_hooks.c`](c/alloc_hooks.c), [`c/fault_tests.c`](c/fault_tests.c), [`c/fault_asan.c`](c/fault_asan.c): allocation signals and fault tests.
-- [`c/golden_gen.c`](c/golden_gen.c): the golden vectors of `tests/data/media/` and the acceptance set.
+- [`golden_gen.aln`](golden_gen.aln), built by [`golden_build.aln`](golden_build.aln) with [`c/golden_gen.c`](c/golden_gen.c): the golden vectors of `tests/data/media/`, the acceptance set, and the prefix-group vectors.
 - [`gen_fixtures.aln`](gen_fixtures.aln), [`fixtures.manifest`](fixtures.manifest): the scored fixtures.
 - [`gen_charts.aln`](gen_charts.aln): the cards under `docs/assets/bench/media/` and the `BENCH:MEDIA` block; `--check` runs in the media test runner.
