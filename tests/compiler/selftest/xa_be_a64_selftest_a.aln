@@ -1720,8 +1720,9 @@
         '((-80 . (str-x 2 0 0)) (-24 . (bl "rt_gc_run")) (-24 . (movk 1 4660 16)) (-24 . (str-rx 2 29 3 0))))
       (not (null (xa-be-a64-pp-try-cset-gap '(cset 2 "lt") '((movz 3 5 0) (cmp-i 2 0) (csel 0 4 3 "ne") (ret))
                    (map) (map) (map) nil t nil)))
-      (null (xa-be-a64-pp-try-cset-gap '(cset 2 "lt") '((movz 3 5 0) (cmp-i 2 0) (csel 0 2 3 "ne") (ret))
-              (map) (map) (map) nil t nil))
+      (equal (xa-be-a64-pp-try-cset-gap '(cset 2 "lt") '((movz 3 5 0) (cmp-i 2 0) (csel 0 2 3 "ne") (ret))
+               (map) (map) (map) nil t nil)
+             '(((cset 2 "lt") (movz 3 5 0) (csel 0 2 3 "lt")) (ret)))
       (null (xa-be-a64-pp-dead-after-p 3 '((br 16) (lbl 1) (movz 3 0 0) (ret)) (map) (map) nil t t nil 16))
       (null (xa-be-a64-lh-selftest-run
               '((lbl "f") (ldur-x 5 0 3) (cmp-r 1 2) (bcond "ge" 92) (lbl 91) (cmp-r 1 5) (bcond "cs" 96)

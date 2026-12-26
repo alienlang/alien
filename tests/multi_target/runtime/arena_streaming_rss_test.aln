@@ -791,9 +791,16 @@
     (cons lds sts)
     (let* ((w (rd-u32 b pos))
            (m (fxand w 4292873216))
-           (is-ld (or (fx= m 1021315072) (fx= m 1019215872)))
-           (is-st (or (fx= m 1017120768) (fx= m 1015021568))))
-      (count-a64-neon-q b (fx+ pos 4) end (if is-ld (fx+ lds 1) lds) (if is-st (fx+ sts 1) sts)))))
+           (mp (fxand w 4265607168))
+           (dld (cond
+                  ((fx= mp 2889875456) 2)
+                  ((or (fx= m 1021315072) (fx= m 1019215872)) 1)
+                  (t 0)))
+           (dst (cond
+                  ((fx= mp 2885681152) 2)
+                  ((or (fx= m 1017120768) (fx= m 1015021568)) 1)
+                  (t 0))))
+      (count-a64-neon-q b (fx+ pos 4) end (fx+ lds dld) (fx+ sts dst)))))
 
 ;; Verify that rt_w1s_evac_copy_mem in an AArch64 -O2 -g ELF emits >= 6 128-bit NEON loads and >= 6 stores.
 (def- verify-a64-neon-evac ((path str)) -> (pair i64 i64) !fs
