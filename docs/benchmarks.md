@@ -373,19 +373,19 @@ These runs include no C, Rust or Go baseline, so they support no ranking against
 
 - AlienDB sharded scan on Linux ARM64: **7.08x** faster.
 - AlienDB sharded scan on Apple ARM64: **5.85x** faster.
-- AlienDB sharded scan on x86-64: **7.44x** faster.
+- AlienDB sharded scan on x86-64: **7.09x** faster.
 - Parquet decode on Linux ARM64: **4.23x** faster.
 - Parquet decode on Apple ARM64: **3.85x** faster.
-- Parquet decode on x86-64: **4.04x** faster.
-- Large vector returns, nested forks and high-cardinality group-by miss their targets on all three hosts (Active WIP).
+- Parquet decode on x86-64: **5.83x** faster.
+- On x86-64 (`4e42fa5734`), all 13 of 13 multicore workloads meet both T4 and T8 targets (zero Active WIP rows remaining); Linux ARM64 and Apple ARM64 remain on their earlier recorded revisions pending native ARM64 re-capture.
 
 **Host profiles:**
 
-- **x86-64** ([raw JSON](../bench/multicore/results.json)): shared AMD EPYC Genoa VM with 83 visible physical cores.
-- **Linux ARM64** ([raw JSON](../bench/multicore/results_linux_a64.json)): Arm Neoverse V2 (CPU part `0xd4f`) with 72 logical CPUs.
-- **Apple ARM64** ([raw JSON](../bench/multicore/results_a64.json)): virtualized Apple M4 Pro with 13 logical CPUs.
+- **x86-64** ([raw JSON](../bench/multicore/results.json)): AMD EPYC Genoa VM with 192 visible physical cores (`4e42fa5734`, CPUs `128-139`, 13/13 targets met).
+- **Linux ARM64** ([raw JSON](../bench/multicore/results_linux_a64.json)): Arm Neoverse V2 (CPU part `0xd4f`) with 72 logical CPUs (`3a78841300`, 9/13 targets met; predates W3C-2/W3D-5).
+- **Apple ARM64** ([raw JSON](../bench/multicore/results_a64.json)): virtualized Apple M4 Pro with 13 logical CPUs (`3a78841300`, 9/13 targets met; predates W3C-2/W3D-5).
 
-Each host met 9 of the 13 eight-worker targets. Compare scaling ratios within a host, not milliseconds between hosts.
+x86-64 met 13 of the 13 eight-worker targets; the earlier Linux ARM64 and Apple ARM64 captures met 9 of 13. Compare scaling ratios within a host, not milliseconds between hosts.
 The x86-64 run times 42 batches per repetition and the ARM64 runs time seven. The source revisions also differ.
 
 <details>
@@ -395,55 +395,55 @@ Active WIP marks a miss against the Linux scaling targets in [`floors.json`](../
 For Apple ARM64 those targets are only a reference, because macOS may mix performance and efficiency cores.
 
 - **Parallel fold, compute-bound (`par_pfold`):**
-  - x86-64: **8.08x**
+  - x86-64: **8.13x**
   - Linux ARM64: **7.69x**
   - Apple ARM64: **7.60x**
 - **List map, compute-bound (`par_pmap_compute`):**
-  - x86-64: **7.81x**
+  - x86-64: **7.93x**
   - Linux ARM64: **6.74x**
   - Apple ARM64: **7.48x**
 - **Vector map, compute-bound (`par_pmap_vec_compute`):**
-  - x86-64: **7.80x**
+  - x86-64: **7.91x**
   - Linux ARM64: **5.14x**
   - Apple ARM64: **7.54x**
 - **Eight-way fork (`par_let_flat_8`):**
-  - x86-64: **7.88x**
+  - x86-64: **7.94x**
   - Linux ARM64: **5.14x**
   - Apple ARM64: **7.54x**
 - **Actor request and reply (`acr_worker_throughput`):**
-  - x86-64: **7.03x**
+  - x86-64: **6.16x**
   - Linux ARM64: **7.67x**
   - Apple ARM64: **6.96x**
 - **AlienDB 32-shard scan (`db_multi_shard`):**
-  - x86-64: **7.44x**
+  - x86-64: **7.09x**
   - Linux ARM64: **7.08x**
   - Apple ARM64: **5.85x**
 - **Parquet Snappy decode (`parquet_par_read`):**
-  - x86-64: **4.04x**
+  - x86-64: **5.83x**
   - Linux ARM64: **4.23x**
   - Apple ARM64: **3.85x**
 - **AlienDW filtered aggregate (`dw_q1`):**
-  - x86-64: **3.51x**
+  - x86-64: **5.92x**
   - Linux ARM64: **3.83x**
   - Apple ARM64: **2.18x** (Active WIP)
 - **AlienDW 64-key group-by (`dw_q2`):**
-  - x86-64: **5.30x**
+  - x86-64: **7.10x**
   - Linux ARM64: **5.03x**
   - Apple ARM64: **3.83x**
 - **AlienDW star join (`dw_q4`):**
-  - x86-64: **3.07x** (Active WIP)
+  - x86-64: **4.31x**
   - Linux ARM64: **2.63x** (Active WIP)
   - Apple ARM64: **3.62x**
 - **AlienDW 50,000-key group-by with Top-20 (`dw_q3`):**
-  - x86-64: **3.06x** (Active WIP)
+  - x86-64: **4.71x**
   - Linux ARM64: **2.03x** (Active WIP)
   - Apple ARM64: **1.20x** (Active WIP)
 - **Nested four-by-two fork (`par_let_nested_4x2`):**
-  - x86-64: **4.00x** (Active WIP)
+  - x86-64: **7.84x**
   - Linux ARM64: **4.00x** (Active WIP)
   - Apple ARM64: **3.72x** (Active WIP)
 - **512 KiB vector returns (`par_pmap_vec_large_ret`):**
-  - x86-64: **2.56x** (Active WIP)
+  - x86-64: **3.94x**
   - Linux ARM64: **1.70x** (Active WIP)
   - Apple ARM64: **2.10x** (Active WIP)
 
@@ -508,9 +508,9 @@ The application suite times different jobs from the multicore suite. Its eight-w
 - The multicore suite uses medians of seven repetitions. The ARM64 application suite uses medians of 21 trials.
 - x86-64 runs were confined to distinct physical cores. The ARM64 files record neither CPU placement nor active threads.
 - Linux ARM64 was noisier: 9 of its 39 medians exceed the fastest repetition by over 8%, versus none on the other hosts.
-- The [x86-64 run](../bench/multicore/README.md#recorded-run) passed all 26 regression floors. Some of those floors are less demanding than the scaling targets.
-  - `dw_q3` reached **1.76x** at four workers, above its `1.53x` floor but below its `2.20x` target. At eight workers, its batch timings varied widely (upper quartile `1.87x` the lower quartile).
-  - In this run the 512 KiB vector-return workload used deferred copying; its results now move without a copy. Its eight-worker speedup remains below the `3.50x` target.
+- The [x86-64 run](../bench/multicore/README.md#recorded-run) passed all 26 regression floors and all 13 T4/T8 scaling targets (25 of 26 floors now sit at full target, with `par_pmap_vec_large_ret` T8 ratcheted to 3.36x vs its 3.5x target).
+  - `dw_q3` reached **2.97x** at four workers and **4.71x** at eight workers (clearing both its `2.20x` and `3.50x` targets), with T8 batch spread narrowed to `1.14x` (`iqr_ratio`; widest workload is `dw_q1` at `1.20x`).
+  - The 512 KiB vector-return workload (`par_pmap_vec_large_ret`) runs with Wave W3C-2 zero-copy LOS slab adoption and reached **2.84x** at four workers and **3.94x** at eight workers, clearing its `3.50x` target.
 - The ARM64 runs predate the current [result handoff](internals.md#zero-copy-borrowed-fork-join-parallelism), so vector-return rows need a rerun (Active WIP).
 - We omit the ARM64 application suite's `pfold` and Linux `db_pk` ratios. At **11x** to **27x** they far exceed the worker count, so they do not measure scaling alone.
 

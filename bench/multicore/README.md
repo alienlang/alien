@@ -2,77 +2,89 @@
 
 ## At a glance
 
-- At T8, `par_pfold` reached 8.079x, flat eight-way `par-let` reached
-  7.879x (versus 3.999x for four pairs), the database scan reached
-  7.437x, ACR reached 7.028x and Parquet reached 4.037x.
-- `par_pmap_vec_large_ret` cut T8 wall time by 7.6% after Wave W3A
-  (737.68 to 681.93 ms, 2.383x to 2.560x).
-- DW Q3 cut T8 wall time by 8.5% (1,043.07 to 954.93 ms, 2.823x to
-  3.057x), reflecting different CPU placement and lower host load
-  across runs rather than Wave W3A.
-- Nine of thirteen workloads met both T4 and T8 targets. Large vector
-  returns, nested forks, DW Q3 and DW Q4 missed targets and remain
-  **Active WIP (optimization in progress)**.
+- **All 13 of 13 workloads met both T4 and T8 scaling targets on x86-64**
+  (up from 9 of 13 on `d7abdc1cfa`, zero Active WIP rows remaining).
+- At T8, `par_pfold` reached 8.126x, flat eight-way `par-let` reached
+  7.940x, `par_pmap_compute` reached 7.925x, `par_pmap_vec_compute`
+  reached 7.908x, nested four-by-two `par-let` reached 7.845x (up from
+  3.999x after Wave W3D-5), DW Q2 reached 7.097x, the database scan
+  reached 7.088x, ACR reached 6.162x, DW Q1 reached 5.920x, and
+  Parquet reached 5.826x.
+- `par_pmap_vec_large_ret` cut T4 wall time by 62.7% (1,364.14 to
+  509.15 ms) and T8 wall time by 46.1% (681.93 to 367.35 ms) after
+  Wave W3C-2 zero-copy 64 KiB..1 MiB leaf adoption, lifting scaling
+  from 1.280x/2.560x to 2.842x/3.938x (`target_met`).
+- DW Q3 cut T4/T8 wall time by 70.4%/67.6% (1,657.35 to 490.28 ms and
+  954.93 to 309.16 ms, lifting scaling from 1.762x/3.057x to
+  2.972x/4.713x) and DW Q4 cut T4/T8 wall time by 52.5%/58.3% (lifting
+  scaling from 2.374x/3.074x to 2.930x/4.313x); both now clear their
+  2.2x/3.5x targets.
 
 ## Recorded run
 
 [results.json](results.json) holds the complete seven-round capture on
-measured base [d7abdc1cfabe7f49eec2f66ef2b9d3d1f9ca66aa][base]. It
-includes Wave W3A worker handoff ([56d6b2598e][w3a]), the core codec
-updates ([59ee04d9b5][codecs]) and the fixed-lane DW reductions. All
-three measured worker binaries match `commit_sha` byte-for-byte, and
-the witness records include the corrected helper-excluded ACR thread
-IDs. Only this single committed run's raw samples are stored in Git.
-No retries were run and no rows were replaced.
+measured base [4e42fa57342df1f5ec376f7eedd54fdea2aa49d8][base]. It
+includes Wave W3C-2 zero-copy 64 KiB..1 MiB leaf adoption
+([7171f0e3c5][w3c2]), Wave W3D-5 nested L1 scaling and deadlock fixes
+([4e42fa5734][base]), and all Pillar 3 data/codec/DW runtime updates.
+All three measured worker binaries were built directly from clean
+`commit_sha` `4e42fa57342df1f5ec376f7eedd54fdea2aa49d8`, and the
+witness records include helper-excluded ACR thread IDs. Only this
+single committed run's raw samples are stored in Git, with no rows
+replaced.
 
 **`--check-floors` exited 0.** All 26 scaling ratchets, all six
 compute instruction gates, all 39 round median/minimum checks and all
-11,466 timed batch checksums passed on the first run. The highest
-round `med_min` was 1.05051 (DW Q3 at T4). Individual batches still
-varied: T8 `iqr_ratio` ranged from 1.004 (`par_pfold`) to 1.867
-(`dw_q3`). The runner auto-selected twelve even physical CPUs
-(`136` through `158`); load averages moved from `12.22/12.35/12.07` to
-`13.72/11.67/11.81` on a shared AMD EPYC Genoa VM with 83 visible
-physical cores. `input_parquet_sha256` matches the prior run.
+11,466 timed batch checksums passed in a single exit-0 capture. The
+highest round `med_min` was 1.04192 (DW Q1 at T8). Worst-case T8
+batch spread narrowed sharply from 1.867 (`dw_q3`) to 1.205
+(`dw_q1`); T8 `iqr_ratio` ranged from 1.008 (`par_pfold`) to 1.205
+(`dw_q1`). The run pinned twelve contiguous physical CPUs
+(`128` through `139`) on an AMD EPYC Genoa VM with 192 visible
+physical cores; load averages moved from `4.01/4.64/4.40` to
+`4.29/4.41/4.35`. `input_parquet_sha256` matches the prior run.
 
-[base]: https://github.com/alienlang/alien/commit/d7abdc1cfabe7f49eec2f66ef2b9d3d1f9ca66aa
-[w3a]: https://github.com/alienlang/alien/commit/56d6b2598e4a2d6201dc2fc753ccc6c10e99fcac
-[codecs]: https://github.com/alienlang/alien/commit/59ee04d9b585010369c6f74123c812b0691b5295
-[prev]: https://github.com/alienlang/alien/commit/e6ab2129341498a05e6e125d9f2e3c72ac3bd0f6
+[base]: https://github.com/alienlang/alien/commit/4e42fa57342df1f5ec376f7eedd54fdea2aa49d8
+[w3c2]: https://github.com/alienlang/alien/commit/7171f0e3c5c8053af320522c6fd8a5834ebd341b
+[prev]: https://github.com/alienlang/alien/commit/d7abdc1cfabe7f49eec2f66ef2b9d3d1f9ca66aa
 
 DW queries are short. Dividing each median round by 42 batches and
 then by queries per batch gives the following **amortized milliseconds
 per query at T1 / T4 / T8**, not single-query latency percentiles:
 
-- Q1: 0.519 / 0.219 / 0.148.
-- Q2: 1.325 / 0.380 / 0.250.
-- Q3: 2.172 / 1.233 / 0.711.
-- Q4: 1.482 / 0.624 / 0.482.
+- Q1: 0.306 / 0.085 / 0.052.
+- Q2: 0.885 / 0.232 / 0.125.
+- Q3: 1.084 / 0.365 / 0.230.
+- Q4: 0.868 / 0.296 / 0.201.
 
-### Comparison against [e6ab212934][prev]
+### Comparison against [d7abdc1cfa][prev]
 
-Both runs used the same AMD EPYC Genoa host but different CPU masks
-(`8-30` then, `136-158` now), lower load (`12.2-13.7` vs `16.4-16.9`)
-and newer runtime/library sources, so single-run deltas do not isolate
-one commit:
+Both runs used AMD EPYC Genoa VMs but different host capacities and
+loads (`4.0-4.6` on 192 cores vs `12.2-13.7` on 83 cores) plus
+runtime, compiler and library changes across Waves W3B-W3F, so
+single-run wall deltas combine algorithmic wins and host differences:
 
-- `par_pmap_vec_large_ret`: T1 1,758.26 -> 1,745.91 ms (-0.7%), T4
-  1,361.07 -> 1,364.14 ms (+0.2%), T8 737.68 -> 681.93 ms (-7.6%),
-  scaling 1.292x/2.383x -> 1.280x/2.560x. Each returned tile is a
-  512 KiB `i64-vec`, which uses the Wave W3A deferred direct-copy
-  handoff (16 KiB to under 1 MiB) rather than the 1 MiB+ zero-copy
-  worker LOS adoption path, so targets (2.2x/3.5x) remain Active WIP.
-- Other wall-time gains (reflecting CPU placement, lower load and
-  source changes across runs, not Wave W3A): `db_multi_shard` T1/T4/T8
-  -8.9%/-7.5%/-7.5% (scaling 3.955x/7.555x -> 3.895x/7.437x), `dw_q2`
-  T1 -10.6% and T4/T8 -1.9%/-1.3% (scaling 3.828x/5.853x ->
-  3.490x/5.301x), `dw_q1` T1 -9.3% (scaling 2.678x/3.859x ->
-  2.374x/3.507x), `dw_q3` T8 -8.5% (1.752x/2.823x -> 1.762x/3.057x),
-  and `parquet_par_read` T8 -4.0% (2.538x/3.769x -> 2.617x/4.037x).
-- Slower cells vs `e6ab212934`: `dw_q4` T4 +2.4% and T8 +2.3% (scaling
-  2.485x/3.214x -> 2.374x/3.074x), `dw_q1` T4 +2.3%, `parquet_par_read`
-  T1 +2.8%, `par_pmap_vec_compute` T8 +1.4% and `par_pmap_compute` T4
-  +1.3%. All 13 workloads cleared every prior and updated ratchet.
+- `par_pmap_vec_large_ret` (Wave W3C-2): T1 1,745.91 -> 1,446.78 ms
+  (-17.1%), T4 1,364.14 -> 509.15 ms (-62.7%), T8 681.93 -> 367.35 ms
+  (-46.1%), scaling 1.280x/2.560x -> 2.842x/3.938x (`target_met`).
+  Each returned 512 KiB `i64-vec` tile now moves via zero-copy worker
+  LOS slab adoption (reducing main-thread `alloc_ratio_8` to 0.0045).
+- `par_let_nested_4x2` (Wave W3D-5): T8 1,228.65 -> 552.95 ms (-55.0%),
+  scaling 3.999x/3.999x -> 3.986x/7.845x (`target_met`), as 16
+  CAS-allocated L1 slots with slot-owned scratch and propagated
+  fan-out engage all eight threads.
+- DW, Parquet and DB gains: `dw_q1` T8 497.01 -> 173.45 ms (-65.1%,
+  scaling 2.374x/3.507x -> 3.599x/5.920x), `dw_q2` T8 503.77 ->
+  251.26 ms (-50.1%, 3.490x/5.301x -> 3.812x/7.097x), `dw_q3` T4/T8
+  -70.4%/-67.6% (1.762x/3.057x -> 2.972x/4.713x, `target_met`),
+  `dw_q4` T4/T8 -52.5%/-58.3% (2.374x/3.074x -> 2.930x/4.313x,
+  `target_met`), `parquet_par_read` T8 438.21 -> 258.18 ms (-41.1%,
+  2.617x/4.037x -> 3.514x/5.826x), and `db_multi_shard` T1/T4/T8
+  -52.3%/-50.7%/-49.9% (scaling 3.895x/7.437x -> 3.771x/7.088x).
+- Slower cells vs `d7abdc1cfa`: `acr_worker_throughput` T4 851.59 ->
+  931.84 ms (+9.4%) and T8 441.57 -> 503.35 ms (+14.0%, scaling
+  3.644x/7.028x -> 3.328x/6.162x, still well above its 2.8x/5.0x
+  targets). All 13 workloads cleared every prior and updated ratchet.
 
 ## Reproduce
 
@@ -153,10 +165,10 @@ threads at T1, 4 of 7 at T4 and 8 of 11 at T8.
     vector. Both return scalar hit counts.
   - `par_let_flat_8` exposes eight bindings to one outer job.
   - `par_let_nested_4x2` exposes four bindings, each with two leaves.
-    `rt_b_par_run` requests helpers based on the outer arity. Nested
-    L1 jobs publish into per-worker slots under the `rt_pool_hot+640` L1
-    active-slot bitmask (up to 16 concurrent slots; `rt_pool_l1_scratch`
-    serializes slot-0 scratch reuse under `rt_pool_l0_lock`).
+    `rt_b_par_run` propagates fan-out through `j1+24` and allocates
+    from 16 concurrent L1 slots by CAS on `rt_pool_hot+768` with
+    slot-owned scratch at `j1+456` under the `rt_pool_hot+640` L1
+    active-slot bitmask.
 - `par_pmap_vec_large_ret` returns eight 512 KiB packed vectors per
   map, 32 times. It hashes every lane after each timed transfer. This
   exercises the copy and promotion path in
@@ -271,24 +283,31 @@ An edit to any of them needs a `Perf-Workload-Update:` trailer.
 
 ## Calibration and repeatability
 
-Following the clean exit-0 capture on `d7abdc1cfabe`, we tightened
-three T8 ratchets upward using `min(target, round(0.875 * scale, 2))`
-on workloads with clear T8 gains, and lowered zero floors:
+Following the clean exit-0 capture on `4e42fa57342d` (13/13
+`target_met`), we tightened eight remaining sub-target ratchets upward
+across five workloads in `bench/multicore/floors.json` (zero floors
+lowered, zero targets changed; seven rose to full `target_floor_*`,
+bringing 25 of 26 ratchets to full target, while
+`par_pmap_vec_large_ret` T8 was raised conservatively to `3.36`,
+giving 14.7% headroom below the recorded 3.938x vs the 3.45 that
+`round(0.875 * 3.938, 2)` yields):
 
-- `par_pmap_vec_large_ret`: T8 `2.13 -> 2.24` (measured `2.560x`,
-  T8 wall -7.6%).
-- `dw_q3`: T8 `2.47 -> 2.68` (measured `3.057x`, T8 wall -8.5%).
-- `parquet_par_read`: T8 `3.30 -> 3.5` (measured `4.037x`, T8 wall
-  -4.0%, capped at `target_floor_8`).
+- `par_pmap_vec_large_ret`: T4 `1.20 -> 2.2` (measured `2.842x`),
+  T8 `2.24 -> 3.36` (measured `3.938x`).
+- `par_let_nested_4x2`: T8 `3.46 -> 5.0` (measured `7.845x`).
+- `dw_q1`: T8 `3.08 -> 3.5` (measured `5.920x`).
+- `dw_q3`: T4 `1.53 -> 2.2` (measured `2.972x`), T8 `2.68 -> 3.5`
+  (measured `4.713x`).
+- `dw_q4`: T4 `2.17 -> 2.2` (measured `2.930x`), T8 `2.81 -> 3.5`
+  (measured `4.313x`).
 
-All other ratchets and all targets remain unchanged. The recorded
-ratios clear every updated ratchet on replay; that is not a second
-timing run. Earlier calibration after [cfcd89c865][exact] had lowered
-`dw_q3` T4 from `2.00` to `1.53` when strict parallel float group-by
-slowed T4; versus pre-`cfcd89c865`, `dw_q3` T4 remains ~56% slower
-(`0.791 -> 1.233 ms/query`, `1.762x`, unresolved `stall_active_wip`).
-
-[exact]: https://github.com/alienlang/alien/commit/cfcd89c865be131d26e51e564fd353c9976c75af
+All other ratchets and all targets remain unchanged, and
+`bench/perf_guard/budgets.json` updates the pinned SHA-256 of
+`bench/multicore/floors.json`. The recorded ratios clear every updated
+ratchet on replay; that is not a second timing run. Earlier calibration
+on `d7abdc1cfabe` had raised `par_pmap_vec_large_ret` T8 (`2.13 ->
+2.24`), `dw_q3` T8 (`2.47 -> 2.68`), and `parquet_par_read` T8
+(`3.30 -> 3.5`).
 
 ### Earlier calibration, before the fixed-lane DW changes
 
