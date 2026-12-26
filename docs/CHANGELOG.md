@@ -14,6 +14,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   HTTP/2 connection window, the QUIC congestion window, and requests on even or finished HTTP/2 streams. The HTTP pool
   tests now also cover a name that moves to another address, a second CA beside the same pin, client certificates, and
   the pool's leases with callers that are killed at any point.
+- Added [OpenTelemetry](otel.md) tests over whole input domains: all sampling ratios and configurations, every byte of a
+  `traceparent`, and UTF-8 repair. The span ring runs against a queue with exact limits, a batch ends before
+  2 MiB, and a drain capability is now tested to work for its owner only.
 
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp*.aln` (VP8/VP8L still + animation) codecs

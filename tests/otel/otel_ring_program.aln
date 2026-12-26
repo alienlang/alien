@@ -1,0 +1,259 @@
+;;; tests/otel/otel_ring_program.aln -- The span ring of the --otel runtime against a queue
+;;; Built with --otel by otel_ring_test.aln. One thread ends spans in seeded bursts and drains them in seeded
+;; amounts, for
+;;; several ring sizes. The queue in this file says what must come out: a finished span is lost exactly when the
+;; ring already
+;;; holds its number of records or its payload does not fit in the free bytes, and everything else comes out once, in
+;;; order and with every byte, also where a record goes around the end of the ring. The counters of the runtime must
+;;; agree after every step. Then records are left in the ring over a shutdown, and a new start must drop and count
+;; them, but
+;;; not when it is refused.
+
+(import otel.proto_wire :as pw)
+(import result :as res)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "otel_ring_program FAIL: " label))))
+
+;; Next state of the generator, 31 bits, and a number in [0, n) from it.
+(def- next-seed ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+(def- pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 9) n))
+
+;; 5200 bytes in which every 64-byte stretch is different.
+(def- fill ((i i64) (sb !strbuf)) -> str
+  (if (fx= i 5200) (strbuf-to-str sb)
+    (fill (fx+ i 1) (strbuf-push-byte! sb (fx+ 97 (fxmod (fx+ (fx* i 7) (fx/ i 64)) 26))))))
+
+;; Lengths of the padding of the name, of the values of attributes a and b, and of the status text of span id. Most are
+;; small and some are large, so that both limits of a ring are reached.
+(def- sizes ((id i64)) -> (tuple i64 i64 i64 i64)
+  (let* ((a (next-seed (fx+ (fx* id 7919) 17))) (b (next-seed a)) (c (next-seed b)) (d (next-seed c)))
+    (vec (pick a 40) (if (fx< (pick b 8) 6) (pick c 60) (pick c 4000)) (if (fx< (pick c 8) 7) -1 (pick d 4000))
+         (if (fx< (pick d 4) 3) 0 (fx+ 1 (pick a 300))))))
+
+;; Text of n bytes for span id.
+(def- text ((pad str) (id i64) (n i64)) -> str
+  (let ((o (fxmod (fx* id 13) 1000))) (sub pad o (fx+ o n))))
+
+;; Name of span id.
+(def- name-of ((pad str) (id i64) (n i64)) -> str
+  (cat "s" (str id) "." (text pad id n)))
+
+;; Payload of span id: name, 13 bytes and the value for each attribute, 5 bytes and the text of a status.
+(def- payload ((id i64)) -> i64
+  (let ((z (sizes id)))
+    (fx+ (fx+ (fx+ 2 (len (str id))) (at z 0))
+         (fx+ (fx+ (fx+ 13 (at z 1)) (if (fx< (at z 2) 0) 0 (fx+ 13 (at z 2))))
+             (if (fx= (at z 3) 0) 0 (fx+ 5 (at z 3)))))))
+
+;; Start and end span id.
+(def- emit ((pad str) (id i64)) -> i64 !trace
+  (let* ((z (sizes id)) (a (otel-kv-str "a" (text pad id (at z 1)))))
+    (with-span (name-of pad id (at z 0))
+        (if (fx< (at z 2) 0) (list a) (list a (otel-kv-str "b" (text pad (fx+ id 1) (at z 2)))))
+      (if (fx= (at z 3) 0) nil (otel-span-set-status 2 (text pad id (at z 3)))))
+    0))
+
+;; True when attribute i of attrs is k with text v.
+(def- attr-is ((attrs (vec pw/OtelAttr)) (i i64) (k str) (v str)) -> bool
+  (let ((a (at attrs i)))
+    (and (equal (pw/otelattr-key a) k) (match (pw/otelattr-val a) ((pw/OVStr s) (equal s v)) (_ nil)))))
+
+;; Require record r to be span id, whole.
+(def- check-record ((pad str) (r str) (id i64)) -> bool
+  (let ((z (sizes id)))
+    (check (cat "record of span " (str id) " has the size of its parts") (fx= (len r) (fx+ 80 (payload id))))
+    (match (pw/otel-raw-v1-decode r)
+      ((res/Err e) (check (cat "record of span " (str id) ": " e) nil))
+      ((res/Ok sp)
+       (check (cat "record of span " (str id))
+         (and (equal (pw/otelrawspan-name sp) (name-of pad id (at z 0)))
+              (equal (pw/otelrawspan-status-msg sp) (text pad id (at z 3)))
+              (fx= (len (pw/otelrawspan-attrs sp)) (if (fx< (at z 2) 0) 1 2))
+              (attr-is (pw/otelrawspan-attrs sp) 0 "a" (text pad id (at z 1)))
+              (or (fx< (at z 2) 0) (attr-is (pw/otelrawspan-attrs sp) 1 "b" (text pad (fx+ id 1) (at z 2))))))))))
+
+;; The queue: ids by place, first and next place, bytes held, spans lost and drained so far, and the next id.
+(struct Q (ids (map i64 i64)) (h i64) (t i64) (bytes i64) (lost i64) (out i64) (id i64))
+
+;; End k spans on a ring of slots records and cap bytes, and note in q which ones must be in it.
+(def- burst ((pad str) (q Q) (slots i64) (cap i64) (k i64)) -> Q !trace
+  (if (fx= k 0) q
+    (let* ((id (q-id q)) (n (payload id)) (_e (emit pad id)))
+      (burst pad
+        (if (or (fx>= (fx- (q-t q) (q-h q)) slots) (fx> (fx+ (q-bytes q) n) cap))
+          (make-q (q-ids q) (q-h q) (q-t q) (q-bytes q) (fx+ (q-lost q) 1) (q-out q) (fx+ id 1))
+          (make-q (put (q-ids q) (q-t q) id) (q-h q) (fx+ (q-t q) 1) (fx+ (q-bytes q) n) (q-lost q) (q-out q)
+              (fx+ id 1)))
+        slots cap (fx- k 1)))))
+
+;; Require records i.. of v to be the first ones of the queue, and take them out of it.
+(def- take ((pad str) (q Q) (v (vec str)) (i i64)) -> Q
+  (if (fx= i (len v)) q
+    (let ((id (or (get (q-ids q) (q-h q)) -1)))
+      (check-record pad (at v i) id)
+      (take pad
+        (make-q (del (q-ids q) (q-h q)) (fx+ (q-h q) 1) (q-t q) (fx- (q-bytes q) (payload id)) (q-lost q)
+            (fx+ (q-out q) 1) (q-id q))
+        v (fx+ i 1)))))
+
+;; Drain with quota m: the answer has as many records as the quota, the 128 of a batch and the queue allow.
+(def- drain ((cap any) (pad str) (q Q) (m i64)) -> Q (!trace !io)
+  (let* ((r (otel-ring-drain cap m)) (v (cdr r)) (held (fx- (q-t q) (q-h q)))
+      (most (cond ((fx< m 0) 0) ((fx> m 128) 128) (t m))))
+    (check (cat "a drain of " (str m) " with " (str held) " records in the ring")
+        (and (car r) (fx= (len v) (if (fx< held most) held most))))
+    (take pad q v 0)))
+
+;; Counter i of the runtime.
+(def- counter ((cap any) (i i64)) -> i64 (!trace !io)
+  (at (cdr (otel-stats-snapshot cap)) i))
+
+;; k steps of a burst of up to most spans or a drain. base has the counters before the first step.
+(def- steps ((cap any) (pad str) (q Q) (slots i64) (bytes i64) (most i64) (base (pair i64 i64)) (s i64) (k i64)) -> Q
+    (!trace !io)
+  (check "the counters of drained and lost spans"
+    (and (fx= (counter cap 0) (fx+ (car base) (q-out q))) (fx= (counter cap 1) (fx+ (cdr base) (q-lost q)))))
+  (if (fx= k 0) q
+    (let* ((s1 (next-seed s)) (s2 (next-seed s1)))
+      (steps cap pad (if (fx< (pick s1 5) 2) (burst pad q slots bytes (pick s2 most))
+          (drain cap pad q (fx- (pick s2 140) 3)))
+        slots bytes most base s2 (fx- k 1)))))
+
+;; A block that drains three records and confirms one ends with two records that nobody confirmed, and they are counted.
+(def- test-unconfirmed ((cap any) (pad str)) -> bool (!trace !io)
+  (let ((before (counter cap 6)))
+    (emit pad 1) (emit pad 2) (emit pad 3)
+    (check "a block confirms one of three records"
+      (otel-with-sync-op (tok cap)
+        (let* ((d (otel-ring-drain-op tok 3)) (a (otel-ack-export-op tok 1))) (and (fx= (len (cdr d)) 3) (car a)))))
+    (check "the two others are counted" (fx= (counter cap 6) (fx+ before 2)))
+    (check "and the block is over" (car (otel-ring-drain cap 1)))))
+
+;; Fill the free bytes of an empty ring to the last one, with payloads of 4014 bytes and a last one of the rest. After
+;; that not even a record of one byte fits.
+(def- fill-up ((cap any) (pad str) (free i64)) -> bool (!trace !io)
+  (let ((n (if (fx> free 4028) 4000 (fx- free 14))) (lost (counter cap 1)))
+    (with-span "x" (list (otel-kv-str "a" (sub pad 0 n))) nil)
+    (check "a payload that fits exactly" (fx= (counter cap 1) lost))
+    (if (fx> free 4028) (fill-up cap pad (fx- free 4014))
+      (progn (with-span "y" nil nil) (check "one byte more is lost" (fx= (counter cap 1) (fx+ lost 1)))))))
+
+;; Fill a ring twice. The writer remembers how far the reader was and looks again only when that seems too little. One
+;; byte drained in between lets it look for the very last record.
+(def- test-full ((cap any) (pad str) (bytes i64)) -> bool (!trace !io)
+  (let ((all (if (fx= bytes 65536) 17 33)) (take (lambda () -> i64 (len (cdr (otel-ring-drain cap 128))))))
+    (fill-up cap pad bytes)
+    (check "a full ring drains" (fx= (take) all))
+    (with-span "y" nil nil)
+    (check "a record of one byte" (fx= (take) 1))
+    (fill-up cap pad bytes)
+    (check "a ring that is full again drains" (fx= (take) all))))
+
+;; Shutdown of start inc with an open span and two records in the ring, and a new start, which is refused and takes
+;; nothing.
+(def- test-refused ((cap any) (pad str) (max i64) (inc i64)) -> bool (!trace !io)
+  (emit pad 1)
+  (emit pad 2)
+  (with-span "open" nil
+    (progn
+      (otel-provider-begin-shutdown cap)
+      (check "only the running start can be ended" (not (car (otel-provider-finish-shutdown cap nil (fx- inc 1)))))
+      (check "shutdown with an open span" (car (otel-provider-finish-shutdown cap nil inc)))
+      (check "a start with an open span is refused" (not (car (otel-provider-activate cap max 16777216))))))
+  (let ((v (cdr (otel-ring-drain cap 128))))
+    (check "a refused start leaves the records" (fx>= (len v) 2))
+    (check-record pad (at v 0) 1)
+    (check-record pad (at v 1) 2)))
+
+;; Another actor cannot use the capability of the one that claimed it.
+(def- stranger ((parent any) (cap any)) -> i64 (!trace !io !actors)
+  (let ((r (list (car (otel-ring-drain cap 1)) (car (otel-stats-snapshot cap)) (car (otel-provider-begin-shutdown cap))
+                 (car (otel-set-sampler-cfg cap 0 0)) (car (otel-release-drain-cap cap)))))
+    (send parent r) 0))
+
+;; Entry point of the build with --acr: 0 when a capability works for its owner only.
+(def owner-main () -> i64 (!trace !io !actors)
+  (let* ((cap (cdr (otel-claim-drain-cap))) (_s (spawn stranger (list (self) cap))) (r (recv)))
+    (check "another actor is refused" (equal r (list nil nil nil nil nil)))
+    (check "the owner is not" (car (otel-ring-drain cap 1)))
+    0))
+
+;; End n spans of the largest size, about 16,450 bytes: attributes and name fill their 14,838 bytes, and the status text
+;; and the trace state have 1,024 and 512. A pause after each lets several workers take part. Then tell parent.
+(def- heavy ((pad str) (n i64) (parent any)) -> i64 (!trace !actors)
+  (if (fx= n 0) (progn (send parent 'done) 0)
+    (let ((v (sub pad 0 4000)) (d (sub pad 0 1770)) (state (cat "a=" (sub pad 0 252) ",b=" (sub pad 0 255)))
+          (ctx (cat "0123456789abcdef12345678" (bytes-byte 1) (bytes-byte 1))) (name (sub pad 0 1000)) (text (sub pad 0 1024)))
+      (otel-with-ctx ctx state ""
+        (with-span name (list (otel-kv-str "a" v) (otel-kv-str "b" v) (otel-kv-str "c" v) (otel-kv-str "d" d))
+          (otel-span-set-status 2 text)))
+      (recv-match ((:after 1) nil))
+      (heavy pad (fx- n 1) parent))))
+
+;; Run 8 such actors with 40 spans each, and wait for all of them.
+(def- heavies ((pad str) (k i64) (me any)) -> i64 (!trace !actors)
+  (if (fx= k 0) 0
+    (progn (spawn heavy (list pad 40 me)) (heavies pad (fx- k 1) me) (recv-match ('done 0)))))
+
+;; Records that are left, taken out.
+(def- rest-of ((cap any) (n i64)) -> i64 (!trace !io)
+  (let ((k (len (cdr (otel-ring-drain cap 128))))) (if (fx= k 0) n (rest-of cap (fx+ n k)))))
+
+;; One drain ends before 2 MiB, although more records wait and the quota allows them. One ring holds 1 MiB, so the spans
+;; must come from three workers or more. Try again when too few took part.
+(def- one-batch ((cap any) (pad str) (tries i64)) -> bool (!trace !io !actors)
+  (check "spans of three workers" (fx> tries 0))
+  (heavies pad 8 (self))
+  (let* ((v (cdr (otel-ring-drain cap 128))) (n (len v)) (left (rest-of cap 0)) (size (if (fx> n 0) (len (at v 0)) 1)))
+    (if (fx< (fx+ n left) 128) (one-batch cap pad (fx- tries 1))
+      (check (cat "a batch of " (str n) " records of " (str size) " bytes") (fx= n (fx/ 2097152 size))))))
+
+;; Entry point of the build with --acr: 0 when a batch ends in time.
+(def batch-main () -> i64 (!trace !io !actors)
+  (let* ((cap (cdr (otel-claim-drain-cap))) (pad (fill 0 (strbuf-new 5200))))
+    (otel-set-sampler-cfg cap 1 0)
+    (check "the provider starts" (car (otel-provider-activate cap 65536 67108864)))
+    (one-batch cap pad 40)
+    0))
+
+;; A ring made for max spans, which has slots records and bytes bytes. After the steps, some records stay in it.
+(def- run ((cap any) (pad str) (max i64) (slots i64) (bytes i64) (seed i64)) -> i64 (!trace !io)
+  (let* ((inc (otel-provider-activate cap max 16777216)) (_c (check "the provider starts" (car inc)))
+      (base (cons (counter cap 0) (counter cap 1))) (gone (counter cap 4))
+         (q (steps cap pad (make-q (map) 0 0 0 0 0 (fx* seed 100000)) slots bytes
+             (fx+ slots (fx/ slots 4)) base seed 400))
+         (q1 (burst pad q slots bytes 5)) (held (fx- (q-t q1) (q-h q1))))
+    (check "both limits and an empty ring were met" (and (fx> (q-lost q1) 100) (fx> (q-out q1) 1000)))
+    (check "shutdown begins" (car (otel-provider-begin-shutdown cap)))
+    (emit pad 1)
+    (check "a shutdown with records in the ring is not complete"
+        (and (fx> held 0) (not (car (otel-provider-finish-shutdown cap t (cdr inc))))))
+    (check "shutdown ends as incomplete" (car (otel-provider-finish-shutdown cap nil (cdr inc))))
+    (let ((again (otel-provider-activate cap max 16777216)))
+      (check "a new start counts the records that it drops" (and (car again) (fx= (counter cap 4) (fx+ gone held))))
+      (check "and leaves none behind" (fx= (len (cdr (otel-ring-drain cap 128))) 0))
+      (test-full cap pad bytes)
+      (test-unconfirmed cap pad)
+      (test-refused cap pad max (cdr again)))
+    (let ((again (otel-provider-activate cap max 16777216)))
+      (check "a start after the span has ended" (car again))
+      (otel-provider-begin-shutdown cap)
+      (check "an empty ring shuts down completely" (car (otel-provider-finish-shutdown cap t (cdr again)))))
+    (q-out q1)))
+
+;; Entry point: 0 when everything holds for ring size kind. A thread keeps the ring that it got first. A later start can
+;; use less of it, and all of it again, but it does not make it larger, and it is refused when it allows fewer
+;; records in
+;; all than the ring has.
+(def main ((kind i64)) -> i64 (!trace !io)
+  (let* ((cap (cdr (otel-claim-drain-cap))) (pad (fill 0 (strbuf-new 5200))))
+    (otel-set-sampler-cfg cap 1 0)
+    (case kind
+      (0 (run cap pad 8192 2048 131072 1) (run cap pad 2048 512 131072 2) (run cap pad 32768 2048 131072 3)
+         (check "a start below the size of the ring" (not (car (otel-provider-activate cap 2047 16777216)))))
+      (1 (run cap pad 1024 256 65536 4) (run cap pad 256 64 65536 5) (run cap pad 4096 256 65536 6))
+      (t (run cap pad 256 64 65536 7) (run cap pad 256 64 65536 8) (run cap pad 8192 64 65536 9)))
+    (otel-release-drain-cap cap)
+    0))

@@ -1,6 +1,6 @@
 # Theorems of the handwritten models that may go
 
-This lists every public theorem of the one handwritten model that [the remediation
+This lists every public theorem of the four handwritten models that [the remediation
 design](lean-coupling-remediation-design.md) calls ready to delete, with what checks the same thing on the shipped
 code. For each group a fault was planted in the shipped source, and the named test failed.
 A theorem that says something about the model only, or that is a step of a proof, is dropped with the model, and the
@@ -42,3 +42,94 @@ inputs in `bench/verify/acr/AcrRaftProof.lean`.
   the test checks these after each action.
 - `upd_same`, `upd_ne`, `getElem?_lt`, `eq_of_take`, `prefix_getElem?`, `take_getElem?`, `append_one_getElem?`,
   `getElem?_some_of_lt`, `updVote_keep`, `updVote_cases`: dropped. They are facts about Lean lists and functions.
+
+## `otel/OtelContextProofs.lean`
+
+Test: `tests/otel/otel_domain_test.aln`.
+
+- `lowerHexVal_hexNibbleByte`, `hexNibbleByte_lowerHexVal`, `lowerHexVal_rejects_uppercase`, `hex2_roundtrip`,
+  `hex2ToByte_lt_256`: every byte at each of the 55 places of a header. Faults: capitals or `g` accepted.
+- `decodeU32BE_encodeU32BE`, `ctxEncode_length`, `ctxDecode_ctxEncode_roundtrip`: headers and contexts with ids of
+  one digit come back, local and remote. Each of the seven numbers of a context is tried on both sides of its range,
+  and flags from -300 to 600 beside ids in digits: what does not fit, and an id of zeros, gives no context. Faults:
+  two parts of an id exchanged, every context marked remote, each limit removed or one higher, flags of 256 cut to 0.
+- `ctxDecode_rejects_bad_remote`: every last byte. Fault: any byte accepted.
+- `parseTraceparent_rejects_short`, `parseTraceparent_rejects_version_ff`, `parseTraceparent_rejects_all_zero_tid`,
+  `parseTraceparent_rejects_all_zero_sid`, `parseTraceparent_rejects_v00_trailing`: every prefix, all versions, ids
+  of zeros and tails, for the plain parser and the table. Faults: each of the checks removed.
+- `parseTraceparent_formatTraceparent_roundtrip`, `parseTraceparent_preserves_8bit_flags`: all versions and flags.
+  Fault: only the lowest flag kept.
+- `headerNoCtl_rejects_cr`, `headerNoCtl_rejects_lf`, `headerNoCtl_rejects_nul`, `parseTracestateBytes_rejects_ctl`:
+  every byte in a key and a value of both lists. Faults: a control byte in the tail of a header, any byte in a key
+  or a value.
+- `noDupKeys_rejects_dup`: equal keys of every length at every pair of places, and keys that differ in one byte.
+  Faults: each comparison that looks at a part of the key, and no comparison.
+- `tsTruncate_member_bound`, `tsTruncate_byte_bound`: 1 to 140 members, 512 and 513 bytes. Faults: 33 members, 513
+  bytes.
+- `parseBaggageBytes_bounds`, `parseBaggageBytes_rejects_trailing_comma`: 64 and 65 members, 8,192 and 8,193 bytes,
+  empty members. Eleven kinds of a last member behind up to four others, with seven ways to go wrong after it, for
+  the list parser and for the fast path of the bundle, whose text is compared, with four kinds of blanks at the
+  commas. Faults: each limit one higher, a comma at the end accepted, also behind a property, and a fourth member
+  read by the fast path, which has room for three.
+- `bundle_normalized_roundtrip`, `bundle_empty_tp_drops_tracestate`, `bundle_malformed_ts_keeps_valid_tp`: all three
+  headers together, with blanks, repeated keys and a list that is no list. Faults: a malformed list passed on by
+  each of the three ways through the parser, and a list kept without a trace.
+
+## `otel/OtelProtoProofs.lean`
+
+Tests: `tests/otel/otel_domain_test.aln` and `otel_core_test.aln`. The checks of the flag word and of the length are
+also proved over the code in `bench/verify/otel/OtelRawGuardProofs.lean`.
+
+- `flagsValid_rejects_remote_without_has`, `flagsValid_rejects_reserved_mid`, `flagsValid_rejects_reserved_hi1`,
+  `flagsValid_rejects_reserved_hi2`, `flagsValid_rejects_bad_span_kind`, `flagsValid_rejects_bad_status_code`,
+  `flagsValid_rejects_bad_inline_cnt`: every bit and every value of the flag word. Faults: each check removed.
+- `headerValid_rejects_zero_tid`, `headerValid_rejects_zero_sid`, `headerValidBytes_accepts_concrete_root_span`,
+  `headerValid_accepts_zero_parent_span_id`: ids of zeros, also in one half. Faults: a check removed or cut in half,
+  a root span refused.
+- `headerValid_rejects_length_mismatch`, `headerValid_total_size_bound`: every prefix, a record with bytes behind
+  it, a byte too many inside a record of an attribute, and both sides of the limits of 1,024, 2,048 and 16,384 bytes.
+  Faults: each limit removed, a longer or shorter record accepted, in-line and dynamic.
+- `inlineTlvsValid_rejects_non04`, `stepDynTlv_preserves_caps`, `foldDynTlvs_enforces_caps`,
+  `stepDynTlv_rejects_dup_status_msg`, `stepDynTlv_rejects_dup_tracestate`, `stepDynTlv_rejects_unknown_tag`,
+  `decodeRecordTlvs_parity_and_combined_cap`: every tag in both parts, 128 and 129 of each kind, repeated tags and
+  wrong counts. Faults: each limit one higher, a repeated tag taken.
+- `bareAttrsValid_enforces_cap_and_exact_end`: 128 and 129 attributes of an event and of a link, and a byte behind
+  them, also when there are none. Faults: the limit one higher, an early end accepted.
+- `valTreeValid_enforces_bounds`, `valTreeValid_rejects_depth_gt_8`: depth 8 and 9, trees that branch with 256 and
+  257 nodes, 4,096 bytes. Faults: a deeper array, nodes counted for one branch only.
+- `encodeVarint_nonempty`, `decodeVarint_encodeVarint`, `decodeTag_encodeTag`, `frameSubmsg_length`,
+  `unframeSubmsg_frameSubmsg`: a reader in the test finds integers around every power of two, strings of 1 to 16,400
+  bytes and values of all seven kinds inside each other again, byte by byte and with exact lengths. Faults: the
+  limits between lengths of integers and of frames, bytes in another order or repaired like text, a wrong field.
+- `decodeVarint_rejects_11_bytes`: the reader of `lib/data/protobuf_wire.aln`, which reads the collector's answers,
+  with varints of 1 to 12 bytes, every last byte and a cut before it, alone and as the number of refused spans. More
+  than ten bytes or 64 bits are refused. `tests/stdlib/codec/protobuf_test.aln` checks it too. Faults: the tenth
+  byte not looked at, or allowed to be 2, and a bit lost.
+- `sanitizeUtf8_always_valid`, `sanitizeUtf8_idempotent`: all strings of one and two bytes, three and four bytes
+  from both sides of every boundary, and a bad byte at every place of up to 40 bytes. Faults: each word that a fast
+  path reads left out.
+
+## `otel/OtelSamplerProofs.lean`
+
+Tests: `tests/otel/otel_domain_test.aln` and `otel_core_test.aln`, which has ids at the exact threshold of the
+smallest and of the largest ratio.
+
+- `validateSamplerCfg_rejects_reserved_bits`, `validateSamplerCfg_rejects_ppm_gt_max`,
+  `validateSamplerCfg_rejects_bad_kind`, `validateSamplerCfg_rejects_bad_arm0`: every word from -3 to 8,300. Faults:
+  each limit one higher.
+- `ratioThresholdU50_exact`, `ratioThresholdU50_overflow_free`, `ratioThresholdU50_endpoints`,
+  `ratioThresholdU50_mono`: all 1,000,001 ratios against exact division. Faults: a shift by one less in either half.
+- `evalRatio_zero_always_drops`, `evalRatio_max_always_samples`, `evalRatio_mono`: ids at and beside the threshold
+  for every ratio tried. Faults: less or equal for less, one bit more of the id, the wrong part of the id.
+- `packSamplerWord64_roundtrip`, `packSamplerWord64_injective`, `packSamplerSplit_eq_word64`,
+  `packSamplerWord_fits_u64`: every valid word comes back, and the short ways to a word (none, all, a ratio, the
+  answers of a parent) give the word of their parts. Faults: one bit less of the upper half, a ratio that takes all,
+  all that takes none, two answers exchanged.
+- `applyFlags_lt_256`, `applyFlags_preserves_upper_bits`, `applyFlags_sampled_bit`: numbers from -1,024 to 1,300 and
+  far beyond 32 bits for every decision, and ten values of the flags, two of them no byte, for every valid word.
+  Faults: an upper bit lost, the sampled bit kept, bits above the byte let through.
+- `evalSamplerWord_valid_output`, `evalParentBased_all_five_arms`: all 1,620 valid words with every situation of the
+  parent. Faults: two arms exchanged, the flags of a parent that is not there.
+- `tailBufEmpty_inv`, `tailAdmitNew_preserves_inv`, `tailAdmitExisting_preserves_inv`, `tailEvictKey_preserves_inv`,
+  `tailBuf_global_caps`: 100 seeded sequences against a list with all four limits, for policies with every
+  combination of what they keep. Faults: each limit one higher or removed, bytes not given back.

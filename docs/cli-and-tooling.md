@@ -1000,6 +1000,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make test-otel` / `make verify-otel`:** Runs the pure `--caps none --strict-types` OpenTelemetry core
   unit suite ([`tests/otel/otel_core_test.aln`](../tests/otel/otel_core_test.aln) at `-O1` and `-O2`), the
   `OTEL_RAW_V1` header boundary suite ([`raw_guard_boundary_test.aln`](../tests/otel/raw_guard_boundary_test.aln)), the
+  whole-domain tests of the sampler, trace context, raw spans and protobuf
+  ([`tests/otel/otel_domain_test.aln`](../tests/otel/otel_domain_test.aln)), the
   Layer B OTLP SDK, HTTP/Unix exporter, env config, and pillar-adapter suite
   ([`tests/otel/otel_wave3_sdk_test.aln`](../tests/otel/otel_wave3_sdk_test.aln)), and the OTLP/gRPC over
   HTTP/2 E2E suite ([`tests/otel/otlp_grpc_test.aln`](../tests/otel/otlp_grpc_test.aln)), and verifies the 5
@@ -1008,7 +1010,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   theorems, `0 sorry`, `#print axioms` audited; see
   [OpenTelemetry Design](designs/web/alien-otel-design.md)).
 - **`make verify-train`:** Verifies the 3 Init-only Lean 4 proof suites under [`bench/verify/train/`](../bench/verify/train/) (`TrainArenaProofs`, `TrainLoraGrpoProofs`, `diff_planner_check`, 77 public / 77 total theorems, `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienTrain-GPU Design](designs/ml/alien-train-gpu-design.md)).
-- **`make test-otel-runtime`:** Runs the Layer A OpenTelemetry `--otel` runtime E2E suite across x86-64 (`-O1`/`-O2`/GC64K), `--acr --otel`, AArch64 (`qemu-aarch64`), and Wasm32 (`node`), plus checked OS clock PAL and `--lib` C-host lifecycle/Valgrind suites ([`tests/otel/otel_wave2_runtime_test.aln`](../tests/otel/otel_wave2_runtime_test.aln), [`tests/otel/clock_pal_test.aln`](../tests/otel/clock_pal_test.aln), [`tests/otel/lib_lifecycle_test.aln`](../tests/otel/lib_lifecycle_test.aln)).
+- **`make test-otel-runtime`:** Runs the Layer A OpenTelemetry `--otel` runtime E2E suite across x86-64 (`-O1`/`-O2`/GC64K), `--acr --otel`, AArch64 (`qemu-aarch64`), and Wasm32 (`node`), plus the span ring against a queue ([`tests/otel/otel_ring_test.aln`](../tests/otel/otel_ring_test.aln)), checked OS clock PAL and `--lib` C-host lifecycle/Valgrind suites ([`tests/otel/otel_wave2_runtime_test.aln`](../tests/otel/otel_wave2_runtime_test.aln), [`tests/otel/clock_pal_test.aln`](../tests/otel/clock_pal_test.aln), [`tests/otel/lib_lifecycle_test.aln`](../tests/otel/lib_lifecycle_test.aln)).
 - **`make test-os-vault` / `make verify-alienvault`:** Verifies the AlienKey Credential Vault & Blind Agent
   Auth v1 decision kernel ([`lib/os/vault_access.aln`](../lib/os/vault_access.aln), 18 extracted roots),
   stateful v1 kernel ([`lib/os/vault_sm.aln`](../lib/os/vault_sm.aln)), v2 decision kernel
