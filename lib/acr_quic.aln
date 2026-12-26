@@ -362,7 +362,7 @@
   (struct QSpace
     (next-pn i64) (largest-rx i64) (rx-ranges (list (pair i64 i64))) (rx-floor i64) (ack-pending bool)
     (largest-acked i64) (sent (SentTree QFrame)) (pending (qcc/PendQ QFrame))
-    (crypto-tx i64) (crypto-rx ChunkTree) (crypto-rx-off i64) (crypto-buf str)
+    (crypto-tx i64) (crypto-rx ChunkTree) (crypto-rx-off i64) (crypto-buf qcc/HsBuf)
     (tx QKeys) (rx QKeys))
 
   ;; A blocked API call waiting for data (rpc t sends QRRpc with sid), a peer stream or handshake completion.
@@ -391,7 +391,7 @@
 
   ;; Fresh packet number space with the given keys.
   (def- new-space ((tx QKeys) (rx QKeys)) -> QSpace
-    (make-qspace 0 -1 nil 0 nil -1 (SnTip) (qcc/pendq-empty) 0 (CkTip) 0 "" tx rx))
+    (make-qspace 0 -1 nil 0 nil -1 (SnTip) (qcc/pendq-empty) 0 (CkTip) 0 (qcc/hsbuf-empty) tx rx))
 
   ;; Build connection state; RFC 9001 Initial keys (AES-128-GCM) come from the client's original DCID.
   (def- new-conn ((client bool) (fd i64) (ip str) (port i64) (dcid str) (scid str) (odcid str)
@@ -527,10 +527,11 @@
       (queue-new-cids (qconn-with-cids c1 (car r)) (cdr r))))
 
   ;; Dispatch one complete handshake message via lib/acr_quic_tx.aln and apply its keys/crypto output.
-  (def- hs-msg ((c QConn) (i i64) (mt i64) (body str) (raw str)) -> QConn
-    (let* ((cfg (qconn-cfg c))
-           (r (qtx/hs-step-msg (qconn-client c) i mt (qconn-hs c) (qconn-flow c) (quicconfig-alpn cfg)
-                (quicconfig-seed cfg) (quicconfig-pub cfg) (qconn-dcid c) (qconn-odcid c) (encode-tp c) body raw)))
+  ;; Only the reply to a ClientHello (server step 10) needs our transport parameters.
+  (def- hs-msg ((c QConn) (i i64) (raw str)) -> QConn
+    (let* ((cfg (qconn-cfg c)) (tp (if (fx= (qhs-step (qconn-hs c)) 10) (encode-tp c) ""))
+           (r (qtx/hs-step-msg (qconn-client c) i (byte raw 0) (qconn-hs c) (qconn-flow c) (quicconfig-alpn cfg)
+                (quicconfig-seed cfg) (quicconfig-pub cfg) (qconn-dcid c) (qconn-odcid c) tp (sub raw 4 (len raw)) raw)))
       (if (fx>= (qtx/hsstepres-err r) 0)
         (fail c (qtx/hsstepres-err r) (qtx/hsstepres-reason r))
         (let* ((hs2 (qtx/hsstepres-hs r))
@@ -552,20 +553,18 @@
             (qconn-with-discard c7 (fxor (qconn-discard c7) (qtx/hsstepres-discard r)))
             c7)))))
 
-  ;; Parse and dispatch every complete handshake message buffered in space i. Once the handshake moved on to the keys of
-  ;; a higher space, data left over in space i, parsed or not, is PROTOCOL_VIOLATION (RFC 9001 Section 4.1.3).
-  (def- hs-drive ((c QConn) (i i64)) -> QConn
-    (let* ((sp (cspace c i)) (buf (qspace-crypto-buf sp)) (n (len buf)) (mlen (rd24 buf 1)))
+  ;; Dispatch the complete handshake messages ms of space i. Once the handshake moved on to the keys of a higher space, more
+  ;; messages or any other data left over in space i are PROTOCOL_VIOLATION (RFC 9001 Section 4.1.3).
+  (def- hs-drive ((c QConn) (i i64) (ms (list str))) -> QConn
+    (let* ((sp (cspace c i)) (buf (qspace-crypto-buf sp)))
       (cond
         ((conn-done c) c)
-        ((and (fx< i (qcc/hs-level (qconn-client c) (qhs-step (qconn-hs c)))) (or (fx> n 0) (fx> (ck-count (qspace-crypto-rx sp)) 0)))
+        ((and (fx< i (qcc/hs-level (qconn-client c) (qhs-step (qconn-hs c))))
+              (or (not (null ms)) (fx> (qcc/hsbuf-n buf) 0) (fx> (ck-count (qspace-crypto-rx sp)) 0)))
          (fail c 10 "CRYPTO data left over at a key change"))
-        ((fx< n 4) c)
-        ((fx> mlen 16384) (fail c 306 "handshake message too large"))
-        ((fx> (fx+ 4 mlen) n) c)
-        (t
-         (let* ((raw (sub buf 0 (fx+ 4 mlen))) (c1 (cset c i (qspace-with-crypto-buf sp (sub buf (fx+ 4 mlen) n)))))
-           (hs-drive (hs-msg c1 i (byte raw 0) (sub raw 4 (len raw)) raw) i))))))
+        ((not (null ms)) (hs-drive (hs-msg c i (car ms)) i (cdr ms)))
+        ((fx> (qcc/hsbuf-need buf) 16388) (fail c 306 "handshake message too large"))
+        (t c))))
 
   ;; Reassemble CRYPTO data in space i and run the handshake on any newly contiguous bytes.
   (def- on-crypto ((c QConn) (i i64) (off i64) (d str)) -> QConn
@@ -578,10 +577,11 @@
         (t
          (let ((ins (reasm-insert (qspace-crypto-rx sp) rxo off d (crypto-chunk-cap))))
            (if (not (rxins-ok ins)) (fail c 13 "too many CRYPTO fragments")
-             (let ((sp2 (qspace-with-crypto-buf (qspace-with-crypto-rx-off (qspace-with-crypto-rx sp (rxins-chunks ins))
-                                                  (rxins-off ins))
-                          (bytes-concat (cons (qspace-crypto-buf sp) (rxins-data ins))))))
-               (hs-drive (cset c i sp2) i))))))))
+             (let* ((r (qcc/hsbuf-split (qcc/hsbuf-add (qspace-crypto-buf sp) (rxins-data ins))))
+                    (sp2 (qspace-with-crypto-buf (qspace-with-crypto-rx-off (qspace-with-crypto-rx sp (rxins-chunks ins))
+                                                   (rxins-off ins)) (cdr r))))
+               (if (and (fx= i 2) (qcc/tickets-over-p (cdr r) (rxins-off ins))) (fail (cset c i sp2) 13 "too many session tickets")
+                 (hs-drive (cset c i sp2) i (car r))))))))))
 
   ;; 10. Loss detection and congestion control (RFC 9002)
 
@@ -701,12 +701,9 @@
   ;; Garbage collect a finished stream; peer streams return MAX_STREAMS credit.
   (def- maybe-gc ((c QConn) (sid i64)) -> QConn
     (let ((sm (qconn-streams c)))
-      (if (not (has sm sid))
-        c
-        (let ((local (local-sid c sid))
-              (uni (uni-sid sid)))
-          (if (not (qtx/stream-gc-ready (get sm sid) local uni))
-            c
+      (if (not (has sm sid)) c
+        (let ((local (local-sid c sid)) (uni (uni-sid sid)))
+          (if (not (qtx/stream-gc-ready (get sm sid) local uni)) c
             (let* ((d (qcc/stream-del-delta sm sid))
                    (c0 (qconn-with-new-streams (qconn-with-streams c (del sm sid))
                          (drop-sid (qconn-new-streams c) sid nil)))
@@ -1036,11 +1033,12 @@
 
   ;; Test hook: process frames as one packet in space i of a fresh connection (2 starts established, 3 also sends what is
   ;; queued, 4 also sends one packet with an ACK due and the congestion window full);
-  ;; report (err-code close-space streams rx-data bytes chunks contiguous-offset accept-queue app-pending rx-max-data max-bidi).
+  ;; report (err-code close-space streams rx-data bytes chunks contiguous-offset accept-queue app-pending rx-max-data max-bidi
+  ;; handshake-bytes-copied).
   (def quic-debug-frames ((cfg QuicConfig) (client bool) (i0 i64) (fs (list QFrame))) -> (list i64)
-    (let* ((c0 (debug-conn client "" 0 cfg (sha256 "acr_quic debug")))
-           (i (imin i0 2))
-           (cf (frames-loop (if (fx= i 2) (qconn-with-state c0 1) c0) i fs 0))
+    (let* ((i (imin i0 2)) (c0 (debug-conn client "" 0 cfg (sha256 "acr_quic debug")))
+           (est (qconn-with-hs (qconn-with-state c0 1) (qhs-with-step (qconn-hs c0) (if client 5 12))))
+           (cf (frames-loop (if (fx= i 2) est c0) i fs 0))
            (c (cond ((fx= i0 3) (debug-drain cf))
                     ((fx= i0 4) (car (next-packet (qconn-with-cc (cset cf 2 (qspace-with-ack-pending (qconn-sp2 cf) t))
                                                     (qcong-with-bif (qconn-cc cf) (qcong-cwnd (qconn-cc cf)))) 2)))
@@ -1052,7 +1050,7 @@
             (fx+ (nth 0 tot) (ck-bytes cr)) (fx+ (nth 1 tot) (ck-count cr))
             (fx+ (nth 2 tot) (qspace-crypto-rx-off sp)) (len (qconn-new-streams c))
             (fx+ (qcc/pendq-n (qspace-pending (qconn-sp2 c))) (len (raised-frames c)))
-            (qflow-rx-max-data (qconn-flow c)) (qflow-our-max-bidi (qconn-flow c)))))
+            (qflow-rx-max-data (qconn-flow c)) (qflow-our-max-bidi (qconn-flow c)) (qcc/hsbuf-copied (qspace-crypto-buf sp)))))
 
   ;; Test hook: abort (twice when abort, taking in-order then out-of-order STREAM data in between) bidi stream 0 of a fresh
   ;; client, its "GET" request buffered or sent with FIN (sent), then consume n bytes; return the frames queued for 1-RTT.

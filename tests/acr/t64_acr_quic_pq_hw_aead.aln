@@ -402,12 +402,100 @@
     (funcall bad "data after a gap in a later frame" (list whole (q/FCrypto (fx+ n 9) "x")))
     (funcall bad "data after a gap that came first" (list (q/FCrypto (fx+ n 9) "x") whole))))
 
+;; A NewSessionTicket message whose ticket has n bytes: lifetime, age_add, nonce, ticket and an early_data extension.
+(def- session-ticket ((n i64)) -> str
+  (qw/hs-wrap 4 (cat (qw/be32 7200) (qw/be32 12345) (bytes-byte 1) "n" (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255)) (qw/zeros n)
+                     (bytes-byte 0) (bytes-byte 8) (bytes-byte 0) (bytes-byte 42) (bytes-byte 0) (bytes-byte 4) (qw/be32 4294967295))))
+
+;; RFC 8446 Section 4.6.1: a server may send session tickets at any time after its handshake. A client that does not resume
+;; ignores them. Any other handshake message in 1-RTT, and a ticket sent to a server, stays unexpected_message (0x010a).
+(def- test-session-ticket () -> i64
+  (let* ((cfg (q/make-quicconfig "" "" "h3" 0 30000 1048576 262144 100))
+         (a (session-ticket 200)) (b (session-ticket 900)) (n (len a)) (ab (cat a b)) (h (fx+ n 7))
+         (r (q/quic-debug-frames cfg t 2 (list (q/FCrypto 0 a) (q/FCrypto n b) (q/FStream 3 0 "after" nil)))))
+    (check "a ticket is accepted" (fx= (app-err cfg t (list (q/FCrypto 0 a))) -1))
+    (check "two tickets, then stream data" (and (fx= (nth 0 r) -1) (fx= (nth 2 r) 1) (fx= (nth 3 r) 5)))
+    (check "tickets split at any point and reordered"
+      (and (fx= (app-err cfg t (list (q/FCrypto 0 (sub ab 0 h)) (q/FCrypto h (sub ab h (len ab))))) -1)
+           (fx= (app-err cfg t (list (q/FCrypto h (sub ab h (len ab))) (q/FCrypto 0 (sub ab 0 h)))) -1)))
+    (check "a message after a ticket is still judged by its type"
+      (fx= (app-err cfg t (list (q/FCrypto 0 (cat a (qw/hs-wrap 24 (bytes-byte 0)))))) 266))
+    (check "TLS KeyUpdate stays refused" (fx= (app-err cfg t (list (q/FCrypto 0 (qw/hs-wrap 24 (bytes-byte 0))))) 266))
+    (check "a server refuses a ticket" (fx= (app-err cfg nil (list (q/FCrypto 0 a))) 266))
+    (check "a ticket in Initial packets stays refused" (fx= (initial-err cfg t (list (q/FCrypto 0 a))) 266))
+    (check "a ticket with trailing bytes or a wrong length is a decode error"
+      (and (bad-ticket cfg (cat (sub a 4 n) "x")) (bad-ticket cfg (sub a 4 (fx- n 1))) (bad-ticket cfg (sub a 4 (fx- n 9)))))
+    (check "so is every body too short for a ticket" (short-bodies-refused cfg 0))
+    (check "the smallest ticket is accepted" (fx= (app-err cfg t (list (q/FCrypto 0 (tiny-ticket)))) -1))
+    11))
+
+;; The smallest well-formed NewSessionTicket: no nonce, a ticket of 1 byte, no extensions (18 bytes with its header).
+(def- tiny-ticket () -> str (qw/hs-wrap 4 (cat (qw/zeros 9) (bytes-byte 0) (bytes-byte 1) "t" (qw/zeros 2))))
+
+;; True when a NewSessionTicket with this body is refused with decode_error (0x0132).
+(def- bad-ticket ((cfg q/QuicConfig) (body str)) -> bool (fx= (app-err cfg t (list (q/FCrypto 0 (qw/hs-wrap 4 body)))) 306))
+
+;; True when every body of n..13 zero bytes is refused.
+(def- short-bodies-refused ((cfg q/QuicConfig) (n i64)) -> bool
+  (or (fx> n 13) (and (bad-ticket cfg (qw/zeros n)) (short-bodies-refused cfg (fx+ n 1)))))
+
+;; k copies of x.
+(def- times ((k i64) (x str) (acc (list str))) -> str (if (fx<= k 0) (bytes-concat acc) (times (fx- k 1) x (cons x acc))))
+
+;; s as CRYPTO frames of m bytes each from offset i on.
+(def- pieces ((s str) (i i64) (m i64) (acc (list q/QFrame))) -> (list q/QFrame)
+  (if (fx>= i (len s)) (reverse acc)
+    (let ((e (if (fx> (fx+ i m) (len s)) (len s) (fx+ i m)))) (pieces s e m (cons (q/FCrypto i (sub s i e)) acc)))))
+
+;; Report of the 1-RTT space of a client after s: with the first byte last (m 0), or in frames of m bytes.
+(def- after-crypto ((cfg q/QuicConfig) (i i64) (client bool) (s str) (m i64)) -> (list i64)
+  (q/quic-debug-frames cfg client i (if (fx= m 0) (list (q/FCrypto 1 (sub s 1 (len s))) (q/FCrypto 0 (sub s 0 1))) (pieces s 0 m nil))))
+
+;; Tickets cost work in proportion to their bytes, however they are cut and ordered, and only 128 of them and 64 KiB in all
+;; are taken. Work is the count of bytes copied to join and split handshake data, so the bounds do not depend on the host.
+(def- test-ticket-cost () -> i64
+  (let* ((cfg (q/make-quicconfig (sha256 "t64-srv-seed") "" "h3" 0 30000 1048576 262144 100))
+         (few (times 128 (tiny-ticket) nil)) (many (times 3600 (tiny-ticket) nil)) (big (session-ticket 16000)) (n (len big))
+         (bulk (cat big big big big (sub big 0 (fx- 65536 (fx* 4 n)))))
+         (ch (qc/tls-build-ch (sha256 "t64-crnd") (tls/x25519-base (sha256 "t64-cpriv")) "h3" (qw/tp-bytes 15 "peerscid") 0))
+         (rows (list (after-crypto cfg 2 t few 0) (after-crypto cfg 2 t few 1) (after-crypto cfg 2 t few 1000) (after-crypto cfg 2 t bulk 0)
+                     (after-crypto cfg 2 t big 1) (after-crypto cfg 2 t bulk 1) (after-crypto cfg 0 nil ch 1))))
+    (check "128 tickets and 64 KiB are taken, in any pieces" (all-open rows))
+    (check-cost "128 tickets, first byte last" (nth 0 rows) (len few))
+    (check-cost "128 tickets, a byte at a time" (nth 1 rows) (len few))
+    (check-cost "128 tickets, 1000 bytes at a time" (nth 2 rows) (len few))
+    (check-cost "64 KiB, first byte last" (nth 3 rows) (len bulk))
+    (check-cost "a 16 KB ticket, a byte at a time" (nth 4 rows) n)
+    (check-cost "64 KiB, a byte at a time" (nth 5 rows) (len bulk))
+    (check-cost "a ClientHello, a byte at a time" (nth 6 rows) (len ch))
+    (check-cost "3600 tickets, first byte last" (after-crypto cfg 2 t many 0) (len many))
+    (check "129 tickets are CRYPTO_BUFFER_EXCEEDED (13)"
+      (and (fx= (nth 0 (after-crypto cfg 2 t (cat few (tiny-ticket)) 1)) 13) (fx= (nth 0 (after-crypto cfg 2 t many 0)) 13)))
+    (check "the 64 KiB are exact" (fx= (len bulk) 65536))
+    (check "a message of 16384 bytes is taken, a longer one is refused by its header"
+      (and (fx= (nth 0 (after-crypto cfg 2 t (session-ticket 16362) 1000)) -1) (fx= (len (session-ticket 16362)) 16388)
+           (fx= (nth 0 (after-crypto cfg 2 t (sub (session-ticket 16363) 0 4) 1)) 306)
+           (fx= (nth 0 (after-crypto cfg 0 nil (sub (qw/hs-wrap 1 (qw/zeros 16385)) 0 4) 1)) 306)))
+    (check "so are 64 KiB and 1 byte" (fx= (nth 0 (after-crypto cfg 2 t (cat bulk "x") 1000)) 13))
+    13))
+
+;; True when no report in rows has an error.
+(def- all-open ((rows (list (list i64)))) -> bool (or (null rows) (and (fx= (nth 0 (car rows)) -1) (all-open (cdr rows)))))
+
+;; Check that at most 3 bytes were copied for each of the n bytes behind a report.
+(def- check-cost ((label str) (row (list i64)) (n i64)) -> bool
+  (check (cat label ": " (str (nth 11 row)) " bytes copied for " (str n)) (and (fx> (nth 11 row) 0) (fx<= (nth 11 row) (fx* 3 n)))))
+
+;; Error code after the frames fs in the 1-RTT space of an established connection.
+(def- app-err ((cfg q/QuicConfig) (client bool) (fs (list q/QFrame))) -> i64
+  (nth 0 (q/quic-debug-frames cfg client 2 fs)))
+
 ;; Offline checks (vectors, packets, key update, codecs, fragmentation); returns the SHA-256 hex digest of every
 ;; deterministic wire output for HW / ALIEN_NO_HW_AEAD=1 parity.
 (def- run-offline () -> (pair i64 str)
   (let* ((n (fx+ (test-block-vectors) (fx+ (test-rfc9001-vectors) (fx+ (test-legacy-parity)
                (fx+ (test-ch-codec) (fx+ (test-unprotect-fail-closed)
-                 (fx+ (test-fragmentation) (test-crypto-leftover-rejected))))))))
+                 (fx+ (test-fragmentation) (fx+ (test-crypto-leftover-rejected) (fx+ (test-session-ticket) (test-ticket-cost))))))))))
          (n6 (fx+ (test-sha384-schedule) (fx+ (test-aes256-codec)
                 (fx+ (test-mldsa-codec 44) (fx+ (test-mldsa-codec 65) (test-mldsa-codec 87))))))
          (w (cat (test-suite-packets (qc/cipher-aes-128-gcm) "AES-128-GCM")
