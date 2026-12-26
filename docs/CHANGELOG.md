@@ -6,6 +6,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed two AArch64 CI regressions across `tools/tv/` and `src/obj/xa_obj_elf.aln`:
+  - Extended `tools/tv/tv_elf_obj_arch.aln` and `tools/tv/tv_elf_obj_a64_abi.aln` with bit-exact ARMv8-A encodings,
+    fail-closed operand checks (including distinct destinations `Rt != Rt2` on `ldp-q-off`), and symbolic leaf rules
+    for newly emitted AArch64 NEON/ALU/memory ops (`v-movi0`, `v-movi-b16`, `v-dup-gpr`, `stp-q-off`, `ldp-q-off`,
+    `ldur-d`/`stur-d`, `ldr-d`/`str-d`, `ldr-q`/`str-q`, `ldr-rw`/`str-rw`, `ldrsw-rx`, `ldr-rd`/`str-rd`, `fmov-dd`,
+    `eor-r-lsr`, `cmp-r-asr`, `add-ext`/`sub-ext`, `ubfm` UBFX, `cmn-i`/`cmn-i12`, `add-r-lsl`/`sub-r-lsl`, `mvn-r`,
+    `csneg`, `cset`), and updated `tests/tv/tv_a64_abi_exploit_driver.aln` (`E19g`, `E19h`) to match `-O2` `ubfm` and
+    `add-r-lsl` codegen (68/68 tamper kills passing including `ldp-q-off` duplicate-destination rejection).
+  - Replaced `xa-macho-u32-at` calls in `src/obj/xa_obj_elf.aln` with a self-contained `xa-obj-elf-u32-at` helper so
+    standalone `xa_obj_elf` loads (such as `tests/multi_target/lib_objects/elf_stream_and_acr_android_r16_test.aln`)
+    no longer require `xa-macho-u32-at`.
 - Scaled `lib/query/graph*.aln` (`graph_comm.aln`, `graph_cent.aln`, `graph_cent_par.aln`, `graph_spectral.aln`)
   multi-core `pmap-vec` pipelines across T=1, T=4, T=8, and T=16 (and `w > 16` up to 64) with 100% bit-exact
   `f64->bits` parity across `-O1`, `-O2`, `GC64K`, AArch64, Wasm32, and all worker counts under both default and
