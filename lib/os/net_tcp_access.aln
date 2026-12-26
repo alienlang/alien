@@ -1,7 +1,7 @@
 ;;; lib/os/net_tcp_access.aln -- Zero-import AlienNet v2 scalar TCP decision kernel.
 ;;;
 ;;; Pure (--caps none --strict-types), zero imports, fx* scalar arithmetic only, so build/alien-lean
-;;; extracts every function into bench/verify/os/OsNetTcpExtracted.lean for Lean 4 proofs NT1..NT8.
+;;; extracts every function into bench/verify/os/net/OsNetTcpExtracted.lean for Lean 4 proofs NT1..NT8.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 2.1..2.5, Appendix A.1, A.2.
 
 (module os.net_tcp_access

@@ -56,11 +56,11 @@
         t
         (progn (print-err (cat "[FAIL] alien-lean extraction failed: " (at r2 1) (at r2 2))) nil))))
 
-  ;; Gate 2: re-extract `lib-rel` into tdir/drift and assert byte parity with bench/verify/os/<ext-mod>.lean.
+  ;; Gate 2: re-extract `lib-rel` into tdir/drift and assert byte parity with bench/verify/os/ui/<ext-mod>.lean.
   (def lean-zero-drift ((root str) (tdir str) (lib-rel str) (base str) (roots str) (ext-mod str)) -> bool
     (!io !fs !exec !try)
     (let* ((src (read-file (sh/path-join root lib-rel)))
-           (checked (read-file (sh/path-join root (cat "bench/verify/os/" ext-mod ".lean"))))
+           (checked (read-file (sh/path-join root (cat "bench/verify/os/ui/" ext-mod ".lean"))))
            (ed (sh/path-join tdir "drift"))
            (_ (sh/mkdir-p ed))
            (ok-ext (lean-extract-into root src base roots ext-mod ed)))
@@ -97,7 +97,7 @@
                       (vec 1 "" "extract failed")))
              (r-saf (if (fx= (at r-ext 0) 0)
                       (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin
-                                         (sh/path-join root (cat "bench/verify/os/" saf-mod ".lean"))) "")
+                                         (sh/path-join root (cat "bench/verify/os/ui/" saf-mod ".lean"))) "")
                       (vec 0 "" "")))
              (out (cat (at r-saf 1) (at r-saf 2)))
              (rejected (and matched ext-ok (fx= (at r-ext 0) 0)

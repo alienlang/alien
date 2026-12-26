@@ -457,9 +457,9 @@
       0
       1)))
 
-;; Verify that every .lean file in bench/verify/os/ is listed in os-lean-modules (no unaudited files).
+;; Verify that every .lean file in bench/verify/os/, os/net/ and os/ui/ is listed in os-lean-modules (no unaudited files).
 (def- check-all-lean-covered () -> bool (!io !fs-ro !exec)
-  (let* ((res (sh/exec-cmd (list "find" "bench/verify/os" "-maxdepth" "1" "-name" "*.lean") ""))
+  (let* ((res (sh/exec-cmd (list "find" "bench/verify/os" "bench/verify/os/net" "bench/verify/os/ui" "-maxdepth" "1" "-name" "*.lean") ""))
          (lines (s/split-lines (at res 1))))
     (if (not (fx= (at res 0) 0))
       (progn (print-err "[FAIL] cannot enumerate bench/verify/os/*.lean") nil)

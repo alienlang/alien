@@ -8,8 +8,8 @@
 (import sh :as sh)
 (import crypto :as crypto)
 (import rv_mk_wiring :as mkw)
-(import verify_ml_anchors :as anchors)
-(import verify_ml_anchor_cases :as cases)
+(import ml_anchors.verify_ml_anchors :as anchors)
+(import ml_anchors.verify_ml_anchor_cases :as cases)
 
 ;; Canonical pinned Lean 4 toolchain specification.
 (def- canonical-lean-toolchain () -> str

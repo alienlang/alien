@@ -72,9 +72,9 @@
     (direct-entry "alien-extracted" "bench/verify/verif_targets.aln" "AlienExtracted"
       "bench/verify/alien_extracted.lean" t nil (list "bench/verify/alien_proofs.lean")
       "./build/alien-lean --file bench/verify/verif_targets.aln --module AlienExtracted --import-prelude --typed --out bench/verify/alien_extracted.lean" "typed")
-    (direct-entry "contracts-demo" "bench/verify/contracts_demo.aln" "ContractsDemo"
-      "bench/verify/contracts_demo.lean" nil nil (list "bench/verify/contracts_demo.lean")
-      "./build/alien-lean --file bench/verify/contracts_demo.aln --module ContractsDemo --out bench/verify/contracts_demo.lean")
+    (direct-entry "contracts-demo" "bench/verify/contracts/contracts_demo.aln" "ContractsDemo"
+      "bench/verify/contracts/contracts_demo.lean" nil nil (list "bench/verify/contracts/contracts_demo.lean")
+      "./build/alien-lean --file bench/verify/contracts/contracts_demo.aln --module ContractsDemo --out bench/verify/contracts/contracts_demo.lean")
     (direct-prefix-entry "u64-alu" "bench/u64/u64_alu_proofs.aln" "end AlienExtracted\n"
       "bench/u64/U64AluProofs.lean" (list "bench/u64/U64AluProofs.lean")
       "./build/alien-lean --file bench/u64/u64_alu_proofs.aln --out <tmp> (refresh prefix of bench/u64/U64AluProofs.lean)")
@@ -624,7 +624,7 @@
       (list "lib/os/net_freestanding.aln" "lib/os_net_freestanding.aln"
             "tools/os_unified_extract.aln" "tools/scripts/os_lean_extract_core.aln"
             "examples/alien_os/unified_x64/capstone_net_leaves.aln")
-      (list "bench/verify/os/OsNetFreestandingBridge.lean")
+      (list "bench/verify/os/net/OsNetFreestandingBridge.lean")
       "build/alien-run --lib-dir lib tools/os_unified_extract.aln --os-net-freestanding")
     (script-entry "os-whole-cert" "tools/os_whole_audit.aln"
       (list "--canonical" "--check" "bench/verify/os/AlienOsWholeSystemCert.lean")
@@ -642,7 +642,7 @@
     (rv-entry "os-access" "OsAccessExtracted" "bench/verify/os/OsAccessExtracted.lean"
       (list "lib/os/access.aln")
       (list "bench/verify/os/OsAccessSafety.lean" "bench/verify/os/OsAccessObligations.lean"
-            "bench/verify/os/AlienOsAccessCert.lean" "bench/verify/os/OsNetAccessBridge.lean"
+            "bench/verify/os/AlienOsAccessCert.lean" "bench/verify/os/net/OsNetAccessBridge.lean"
             "bench/verify/os/AlienOsWholeSystemCert.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-boot-access" "OsBootAccessExtracted" "bench/verify/os/OsBootAccessExtracted.lean"
@@ -663,33 +663,33 @@
       (list "bench/verify/os/OsDevAccessSafety.lean" "bench/verify/os/OsDevAccessObligations.lean"
             "bench/verify/os/AlienOsDevCert.lean" "bench/verify/os/AlienOsWholeSystemCert.lean")
       "./bench/verify/run_verify.aln --alienhal-extract")
-    (rv-entry "os-ui-access" "OsUiAccessExtracted" "bench/verify/os/OsUiAccessExtracted.lean"
+    (rv-entry "os-ui-access" "OsUiAccessExtracted" "bench/verify/os/ui/OsUiAccessExtracted.lean"
       (list "lib/os/ui_access.aln")
-      (list "bench/verify/os/OsUiAccessSafety.lean" "bench/verify/os/AlienOsDesktopEndToEnd.lean"
+      (list "bench/verify/os/ui/OsUiAccessSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean"
             "bench/verify/os/AlienOsWholeSystemCert.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-ui-hw-sm" "OsUiHwSmExtracted" "bench/verify/os/OsUiHwSmExtracted.lean"
+    (rv-entry "os-ui-hw-sm" "OsUiHwSmExtracted" "bench/verify/os/ui/OsUiHwSmExtracted.lean"
       (list "lib/os/ui_hw_sm.aln")
-      (list "bench/verify/os/OsUiHwSmSafety.lean" "bench/verify/os/AlienOsDesktopEndToEnd.lean")
+      (list "bench/verify/os/ui/OsUiHwSmSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-ui-proto-sm" "OsUiProtoSmExtracted" "bench/verify/os/OsUiProtoSmExtracted.lean"
+    (rv-entry "os-ui-proto-sm" "OsUiProtoSmExtracted" "bench/verify/os/ui/OsUiProtoSmExtracted.lean"
       (list "lib/os/ui_proto_sm.aln")
-      (list "bench/verify/os/OsUiProtoSmSafety.lean" "bench/verify/os/AlienOsDesktopEndToEnd.lean")
+      (list "bench/verify/os/ui/OsUiProtoSmSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-ui-media-sm" "OsUiMediaSmExtracted" "bench/verify/os/OsUiMediaSmExtracted.lean"
+    (rv-entry "os-ui-media-sm" "OsUiMediaSmExtracted" "bench/verify/os/ui/OsUiMediaSmExtracted.lean"
       (list "lib/os/media_sm.aln")
-      (list "bench/verify/os/OsUiMediaSmSafety.lean" "bench/verify/os/AlienOsDesktopEndToEnd.lean")
+      (list "bench/verify/os/ui/OsUiMediaSmSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-ui-compositor" "OsUiCompositorExtracted" "bench/verify/os/OsUiCompositorExtracted.lean"
+    (rv-entry "os-ui-compositor" "OsUiCompositorExtracted" "bench/verify/os/ui/OsUiCompositorExtracted.lean"
       (list "lib/os/ui_comp_sm.aln")
-      (list "bench/verify/os/OsUiCompositorSafety.lean" "bench/verify/os/AlienOsDesktopEndToEnd.lean")
+      (list "bench/verify/os/ui/OsUiCompositorSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-ui-session-sm" "OsUiSessionSmExtracted" "bench/verify/os/OsUiSessionSmExtracted.lean"
+    (rv-entry "os-ui-session-sm" "OsUiSessionSmExtracted" "bench/verify/os/ui/OsUiSessionSmExtracted.lean"
       (list "lib/os/ui_session_sm.aln")
-      (list "bench/verify/os/OsUiSessionSmSafety.lean" "bench/verify/os/AlienOsDesktopEndToEnd.lean")
+      (list "bench/verify/os/ui/OsUiSessionSmSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-ui-v2-sm" "OsUiV2SmExtracted" "bench/verify/os/OsUiV2SmExtracted.lean"
-      (list "lib/os/ui_v2_sm.aln") (list "bench/verify/os/OsUiV2SmSafety.lean")
+    (rv-entry "os-ui-v2-sm" "OsUiV2SmExtracted" "bench/verify/os/ui/OsUiV2SmExtracted.lean"
+      (list "lib/os/ui_v2_sm.aln") (list "bench/verify/os/ui/OsUiV2SmSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-whole-system" "OsWholeSystemExtracted" "bench/verify/os/OsWholeSystemExtracted.lean"
       (list "lib/os/whole_access.aln")
@@ -740,55 +740,55 @@
 ;; AlienNet, AlienOS Wireless, and AlienKey Vault extraction checks.
 (def- manifest-os-net-and-vault () -> (list CheckEntry)
   (list
-    (rv-entry "os-net-access" "OsNetAccessExtracted" "bench/verify/os/OsNetAccessExtracted.lean"
+    (rv-entry "os-net-access" "OsNetAccessExtracted" "bench/verify/os/net/OsNetAccessExtracted.lean"
       (list "lib/os/net_access.aln" "lib/os/net_url.aln")
-      (list "bench/verify/os/OsNetAccessSafety.lean" "bench/verify/os/OsNetAccessObligations.lean"
-            "bench/verify/os/AlienOsNetCert.lean" "bench/verify/os/OsNetAccessBridge.lean"
-            "bench/verify/os/OsNetFreestandingBridge.lean" "bench/verify/os/AlienOsWholeSystemCert.lean")
+      (list "bench/verify/os/net/OsNetAccessSafety.lean" "bench/verify/os/net/OsNetAccessObligations.lean"
+            "bench/verify/os/net/AlienOsNetCert.lean" "bench/verify/os/net/OsNetAccessBridge.lean"
+            "bench/verify/os/net/OsNetFreestandingBridge.lean" "bench/verify/os/AlienOsWholeSystemCert.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-net-tcp" "OsNetTcpExtracted" "bench/verify/os/OsNetTcpExtracted.lean"
-      (list "lib/os/net_tcp_access.aln") (list "bench/verify/os/OsNetTcpSafety.lean")
+    (rv-entry "os-net-tcp" "OsNetTcpExtracted" "bench/verify/os/net/OsNetTcpExtracted.lean"
+      (list "lib/os/net_tcp_access.aln") (list "bench/verify/os/net/OsNetTcpSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-net-ipv6" "OsNetIpv6Extracted" "bench/verify/os/OsNetIpv6Extracted.lean"
-      (list "lib/os/net_ipv6_access.aln") (list "bench/verify/os/OsNetIpv6Safety.lean")
+    (rv-entry "os-net-ipv6" "OsNetIpv6Extracted" "bench/verify/os/net/OsNetIpv6Extracted.lean"
+      (list "lib/os/net_ipv6_access.aln") (list "bench/verify/os/net/OsNetIpv6Safety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-net-tcp-srv" "OsNetTcpSrvExtracted" "bench/verify/os/OsNetTcpSrvExtracted.lean"
-      (list "lib/os/net_tcp_srv_access.aln") (list "bench/verify/os/OsNetTcpSrvSafety.lean")
+    (rv-entry "os-net-tcp-srv" "OsNetTcpSrvExtracted" "bench/verify/os/net/OsNetTcpSrvExtracted.lean"
+      (list "lib/os/net_tcp_srv_access.aln") (list "bench/verify/os/net/OsNetTcpSrvSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-net-tls-native" "OsNetTlsNativeExtracted" "bench/verify/os/OsNetTlsNativeExtracted.lean"
-      (list "lib/os/net_tls_access.aln") (list "bench/verify/os/OsNetTlsNativeSafety.lean")
+    (rv-entry "os-net-tls-native" "OsNetTlsNativeExtracted" "bench/verify/os/net/OsNetTlsNativeExtracted.lean"
+      (list "lib/os/net_tls_access.aln") (list "bench/verify/os/net/OsNetTlsNativeSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-net-quic" "OsNetQuicExtracted" "bench/verify/os/OsNetQuicExtracted.lean"
-      (list "lib/os/net_quic_access.aln") (list "bench/verify/os/OsNetQuicSafety.lean")
+    (rv-entry "os-net-quic" "OsNetQuicExtracted" "bench/verify/os/net/OsNetQuicExtracted.lean"
+      (list "lib/os/net_quic_access.aln") (list "bench/verify/os/net/OsNetQuicSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-net-h3" "OsNetH3Extracted" "bench/verify/os/OsNetH3Extracted.lean"
-      (list "lib/os/net_h3_access.aln") (list "bench/verify/os/OsNetH3Safety.lean")
+    (rv-entry "os-net-h3" "OsNetH3Extracted" "bench/verify/os/net/OsNetH3Extracted.lean"
+      (list "lib/os/net_h3_access.aln") (list "bench/verify/os/net/OsNetH3Safety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-net-browser-tab" "OsNetBrowserTabExtracted" "bench/verify/os/OsNetBrowserTabExtracted.lean"
-      (list "lib/browser/net_tab_access.aln") (list "bench/verify/os/OsNetBrowserTabSafety.lean")
+    (rv-entry "os-net-browser-tab" "OsNetBrowserTabExtracted" "bench/verify/os/net/OsNetBrowserTabExtracted.lean"
+      (list "lib/browser/net_tab_access.aln") (list "bench/verify/os/net/OsNetBrowserTabSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-hardening" "OsNetHardeningExtracted" "bench/verify/os_net_extract/OsNetHardeningExtracted.lean"
       (list "lib/os/net_quic_reasm.aln" "lib/os/net_h2.aln" "lib/os/net_tcp_srv.aln"
             "lib/os/net_tcp_srv_access.aln")
       (list "bench/verify/os_net_extract/OsNetHardeningExtractionProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-net-wl" "OsNetWlExtracted" "bench/verify/os/OsNetWlExtracted.lean"
+    (rv-entry "os-net-wl" "OsNetWlExtracted" "bench/verify/os/net/OsNetWlExtracted.lean"
       (list "lib/os/net_wl_access.aln")
-      (list "bench/verify/os/OsNetWlSafety.lean" "bench/verify/os/AlienOsWlCert.lean")
+      (list "bench/verify/os/net/OsNetWlSafety.lean" "bench/verify/os/net/AlienOsWlCert.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl-sm" "OsNetWlSmExtracted" "bench/verify/os_net_extract/OsNetWlSmExtracted.lean"
       (list "lib/os/net_wl_abi.aln" "lib/os/net_wpan.aln")
       (list "bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-net-wl-v4" "OsNetWlV4Extracted" "bench/verify/os/OsNetWlV4Extracted.lean"
-      (list "lib/os/net_wl_v4_access.aln") (list "bench/verify/os/OsNetWlV4Safety.lean")
+    (rv-entry "os-net-wl-v4" "OsNetWlV4Extracted" "bench/verify/os/net/OsNetWlV4Extracted.lean"
+      (list "lib/os/net_wl_v4_access.aln") (list "bench/verify/os/net/OsNetWlV4Safety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl-v4-sm" "OsNetWlV4SmExtracted" "bench/verify/os_net_extract/OsNetWlV4SmExtracted.lean"
       (list "lib/os/net_wl_abi_v4.aln" "lib/os/net_ble_v4.aln" "lib/os/net_wl_failover.aln")
       (list "bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
-    (rv-entry "os-net-wl-v4-comp" "OsNetWlV4CompExtracted" "bench/verify/os/OsNetWlV4CompExtracted.lean"
-      (list "lib/os/whole_wl_v4_access.aln") (list "bench/verify/os/OsNetWlV4CompSafety.lean")
+    (rv-entry "os-net-wl-v4-comp" "OsNetWlV4CompExtracted" "bench/verify/os/net/OsNetWlV4CompExtracted.lean"
+      (list "lib/os/whole_wl_v4_access.aln") (list "bench/verify/os/net/OsNetWlV4CompSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-vault" "OsVaultExtracted" "bench/verify/vault/OsVaultExtracted.lean"
       (list "lib/os/vault_access.aln")

@@ -4352,12 +4352,12 @@ verify-game: build/alien-compiler build/alien build/alien-lean build/alien-run
 	done; \
 	./bench/verify/game/check-game-extraction.aln
 
-# Fail unless bench/verify/contracts_demo.lean equals a fresh `alien-lean` extraction of contracts_demo.aln (shared by
+# Fail unless bench/verify/contracts/contracts_demo.lean equals a fresh `alien-lean` extraction of contracts_demo.aln (shared by
 # verify-contracts and verify-domains).
 CONTRACTS_FRESH_SH = CD_TMP=$$(mktemp -d); trap 'rm -rf "$$CD_TMP"' EXIT; trap 'exit 1' HUP INT TERM; \
-	./build/alien-lean --file bench/verify/contracts_demo.aln --module ContractsDemo --out "$$CD_TMP/contracts_demo.lean" >/dev/null; \
-	cmp -s "$$CD_TMP/contracts_demo.lean" bench/verify/contracts_demo.lean || { echo "ERROR: bench/verify/contracts_demo.lean is stale (run build/alien-lean --file bench/verify/contracts_demo.aln --module ContractsDemo --out bench/verify/contracts_demo.lean)" >&2; exit 1; }; \
-	echo "[OK] bench/verify/contracts_demo.lean matches a fresh extraction of contracts_demo.aln"
+	./build/alien-lean --file bench/verify/contracts/contracts_demo.aln --module ContractsDemo --out "$$CD_TMP/contracts_demo.lean" >/dev/null; \
+	cmp -s "$$CD_TMP/contracts_demo.lean" bench/verify/contracts/contracts_demo.lean || { echo "ERROR: bench/verify/contracts/contracts_demo.lean is stale (run build/alien-lean --file bench/verify/contracts/contracts_demo.aln --module ContractsDemo --out bench/verify/contracts/contracts_demo.lean)" >&2; exit 1; }; \
+	echo "[OK] bench/verify/contracts/contracts_demo.lean matches a fresh extraction of contracts_demo.aln"
 
 # Verify the auto-extracted contract proofs: contracts_demo.lean must be a fresh extraction of contracts_demo.aln,
 # then the canonical proof gate audits every public theorem. FAILS, exit 1, if lean is missing.
@@ -4365,7 +4365,7 @@ verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	$(CONTRACTS_FRESH_SH); \
-	./bench/verify/run_verify.aln --verify-acr-file bench/verify/contracts_demo.lean
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/contracts/contracts_demo.lean
 
 # Single-file domain proof gates that verify-domains runs in parallel (each also has its own standalone target:
 # verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-db-mobile, verify-media, verify-dw, verify-playground, verify-browser, verify-touch, verify-touch-kit, verify-contracts).
@@ -4377,7 +4377,7 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 	bench/verify/dw/DwOptProofs.lean bench/verify/playground/PlaygroundGuardProofs.lean \
 	bench/verify/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean \
 	bench/verify/touch/TouchExtractedProof.lean bench/verify/touch_kit/TouchKitExtractedProof.lean \
-	bench/verify/contracts_demo.lean
+	bench/verify/contracts/contracts_demo.lean
 
 # Run every single-file domain proof gate concurrently (VERIFY_JOBS workers) after one run_verify pre-build and the
 # contracts_demo.lean freshness check. FAILS, exit 1, if lean is missing or any gate rejects its file.
@@ -4733,9 +4733,9 @@ test-os-wasm: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib examples/alien_os/build_os_wasm.aln --out-dir "$$d"; \
 	if command -v node >/dev/null 2>&1; then ALIEN_OS_DIST="$$d" build/alien-run --lib-dir lib tests/web/os_wasm_e2e_test.aln; else echo "[SKIP] tests/web/os_wasm_e2e_test.aln: node not found"; fi
 
-# Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
-# OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean, bench/verify/os/OsNetWlV4CompExtracted.lean,
-# bench/verify/os/OsNetWlV4CompSafety.lean: 0-drift re-extraction from lib/os/net_access.aln and lib/os/whole_wl_v4_access.aln,
+# Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/net/{OsNetAccessExtracted,OsNetAccessSafety,
+# OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean, bench/verify/os/net/OsNetWlV4CompExtracted.lean,
+# bench/verify/os/net/OsNetWlV4CompSafety.lean: 0-drift re-extraction from lib/os/net_access.aln and lib/os/whole_wl_v4_access.aln,
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
 # mutation tests, constant-time lib/crypto_wl.aln --ct-check-all, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP,
 # DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
@@ -4746,7 +4746,7 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-ir-verify --lib-dir lib --arch aarch64 --file lib/crypto_wl.aln --ct-check-all; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetHardeningExtracted.lean; \
-	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os/OsNetHardeningSafety.lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os/net/OsNetHardeningSafety.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetHardeningExtractionProofs.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlSmExtracted.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean; \

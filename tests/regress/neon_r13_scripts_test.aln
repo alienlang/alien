@@ -2019,12 +2019,12 @@
 
 ;; Verify [LEAN-INVENTORY] catches stale Mobile Media, AlienOS Desktop, and Whole-OS V1 counts across pillar docs.
 (def- test-sync-lean-pillar-drift ((root str) (work str)) -> bool (!io !fs !exec)
-  (r13-with-repo! work repo "lean_pillar_repo" ("docs/designs/os" "bench/verify/media" "bench/verify/os")
+  (r13-with-repo! work repo "lean_pillar_repo" ("docs/designs/os" "bench/verify/media" "bench/verify/os/ui")
     (r13-sync-suite! root repo
       (:write
         ("bench/verify/media/MediaProofs.lean" "theorem m1 : True := trivial" "theorem m2 : True := trivial" "private theorem m3 : True := trivial")
         ("bench/verify/os/OsUiSafety.lean" "theorem u1 : True := trivial" "private theorem u2 : True := trivial")
-        ("bench/verify/os/AlienOsDesktopCert.lean" "theorem u3 : True := trivial\n")
+        ("bench/verify/os/ui/AlienOsDesktopCert.lean" "theorem u3 : True := trivial\n")
         ("bench/verify/os/OsWholeSystemSafety.lean" "theorem w1 : True := trivial" "theorem w2 : True := trivial")
         ("docs/verification-and-security.md"
          (r13-lean-inv-doc "Verify"

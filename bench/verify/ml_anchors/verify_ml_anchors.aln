@@ -1,5 +1,5 @@
 ;;; Shared Lean model pins for the provenance gate and the mobile differential harness.
-(module verify_ml_anchors
+(module ml_anchors.verify_ml_anchors
   (import crypto :as crypto)
   (import str :as s)
   (import verify_mutants :as vm)

@@ -2489,7 +2489,7 @@ This benchmark measures how much friction each language adds when proving real c
 Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` blocks, no signed-overflow UB, plus managed GC) let [`build/alien-lean`](../tools/xa_lean.aln) mechanically extract unmodified Alien source directly into kernel-checked **Lean 4** with `0 sorry` (zero skipped proof steps inside Lean):
 
 - Eliminates the manual heap, aliasing, framing, and `int64_t` overflow hypotheses required to verify C11, and avoids static mutation/pointer/unsafe/FFI hazards found in Erlang, Node.js, Python, Rust, Go, and C11.
-- Concrete proofs: [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean) (13 auto-proved "freebie" theorems) and [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) (8 universal theorems over [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean)).
+- Concrete proofs: [`bench/verify/contracts/contracts_demo.lean`](../bench/verify/contracts/contracts_demo.lean) (13 auto-proved "freebie" theorems) and [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) (8 universal theorems over [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean)).
 - Guide: [Why Formal Verification & Example Workflows](verification-and-security.md#why-formal-verification-and-why-lean-4).
 
 <p align="center">

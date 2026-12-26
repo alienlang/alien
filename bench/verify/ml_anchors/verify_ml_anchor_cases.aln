@@ -1,5 +1,5 @@
 ;;; Shared mutations for the on-disk provenance checker and the in-memory differential checker.
-(module verify_ml_anchor_cases
+(module ml_anchors.verify_ml_anchor_cases
   (export layout plan quant vision control)
 
   ;; Replace the real definition, never append a second one. With masking or scoping disabled

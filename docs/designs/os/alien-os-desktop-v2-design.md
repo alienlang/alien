@@ -68,7 +68,7 @@ Runs on canonical `dom=4` (`<= 64` Wasm pages / 4 MiB, `TC1` ABI, zero JS `eval`
 
 ## 3. Formal Verification & Proof Plan (Init-Only Lean 4.36.0)
 
-Extracts 13 pure zero-import scalar guards from `lib/os/ui_v2_sm.aln` into `bench/verify/os/OsUiV2SmExtracted.lean` and proves **93 public theorems** in `bench/verify/os/OsUiV2SmSafety.lean` (`V2-T1..V2-T6` composing with `OsBootAccessExtracted` and `OsUiAccessExtracted`, `0 sorry`, wired into `make verify-os-ui` and `make verify`), backed by wrapper trace suite `V2-T7` and `>= 14` semantic mutation kills in `tests/os/desktop/run_os_ui_v2_sm_test.aln`.
+Extracts 13 pure zero-import scalar guards from `lib/os/ui_v2_sm.aln` into `bench/verify/os/ui/OsUiV2SmExtracted.lean` and proves **93 public theorems** in `bench/verify/os/ui/OsUiV2SmSafety.lean` (`V2-T1..V2-T6` composing with `OsBootAccessExtracted` and `OsUiAccessExtracted`, `0 sorry`, wired into `make verify-os-ui` and `make verify`), backed by wrapper trace suite `V2-T7` and `>= 14` semantic mutation kills in `tests/os/desktop/run_os_ui_v2_sm_test.aln`.
 
 ---
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/net/run_os_net_freestanding_test.aln -- Verification & differential parity suite for
-;;; lib/os/net_freestanding.aln (F1..F6) and bench/verify/os/OsNetFreestandingBridge.lean.
+;;; lib/os/net_freestanding.aln (F1..F6) and bench/verify/os/net/OsNetFreestandingBridge.lean.
 ;;;
 ;;; Covers every Wave 4 freestanding bullet in docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 9.2:
 ;;;   1. Pure zero-import check of lib/os/net_freestanding.aln (--caps none --check-only).
@@ -447,7 +447,7 @@
                                        "--verify-acr-file" "bench/verify/os/extract/ExtractedOsNetFreestanding.lean") ""))
                            (v2 (sh/exec-timeout 180 nil
                                  (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
-                                       "--verify-acr-file" "bench/verify/os/OsNetFreestandingBridge.lean") "")))
+                                       "--verify-acr-file" "bench/verify/os/net/OsNetFreestandingBridge.lean") "")))
                       (and (chk (fx= (at v1 0) 0) "Lean verify ExtractedOsNetFreestanding.lean" ok)
                            (chk (fx= (at v2 0) 0) "Lean verify OsNetFreestandingBridge.lean (F1..F6, 0 sorry)" ok)))
                     ok)))

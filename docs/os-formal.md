@@ -350,10 +350,10 @@ Alongside the core Layer-0 microkernel suite in `bench/verify/os/*.lean` (`make 
   - Modules: `bench/verify/os/OsBootAccess*.lean`, `bench/verify/os/AlienOsBootCert.lean`
 - **Desktop Shell (`AOSD1`)** (`make verify-os-ui`):
   - Design: [`docs/designs/os/alien-os-desktop-shell-design.md`](designs/os/alien-os-desktop-shell-design.md)
-  - Modules: `bench/verify/os/OsUiAccess*.lean`, `bench/verify/os/AlienOsDesktopCert.lean`
+  - Modules: `bench/verify/os/ui/OsUiAccess*.lean`, `bench/verify/os/ui/AlienOsDesktopCert.lean`
 - **AlienNet Proven Egress (`AOSN1`)** (`make verify-aliennet`):
   - Design: [`docs/designs/os/alien-os-networking-design.md`](designs/os/alien-os-networking-design.md)
-  - Modules: `bench/verify/os/OsNetAccess*.lean`, `bench/verify/os/AlienOsNetCert.lean`
+  - Modules: `bench/verify/os/net/OsNetAccess*.lean`, `bench/verify/os/net/AlienOsNetCert.lean`
 
 ## Direct Mechanized Typed Alien-S Extraction (`alien-lean --alien-s`)
 

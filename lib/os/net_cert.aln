@@ -1,7 +1,7 @@
 ;;; lib/os/net_cert.aln -- AOSN1 policy digests, key-pin / CA-bundle digests & Lean 4 cert emitter.
 ;;;
 ;;; Computes canonical SHA-256 digests for AOSN1 policies, AOSN1-PK-V1 key pins, and AOSCA1 CA
-;;; bundles, and deterministically emits bench/verify/os/AlienOsNetCert.lean from decoded demo rows.
+;;; bundles, and deterministically emits bench/verify/os/net/AlienOsNetCert.lean from decoded demo rows.
 ;;; Imports ONLY os.net_profiles, os.net_access, crypto_hash, result (Section 2.3 exact imports).
 ;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md sections 2.3, 3.5, 6.1, 9.1, 9.3, Appendix A.2-A.3.
 
@@ -615,7 +615,7 @@
             (res/Err (res/err-err dr))
             (res/Ok (cons (res/ok-val dr) (os-net-cert-bytes-to-hex (ch/digest wire)))))))))
 
-  ;; Deterministically emit bench/verify/os/AlienOsNetCert.lean text from decoded demo rows.
+  ;; Deterministically emit bench/verify/os/net/AlienOsNetCert.lean text from decoded demo rows.
   (def os-net-cert-emit-lean () -> (res/Result str str)
     (let* ((r-t1 (roundtrip-demo (prof/os-net-demo-policy-t1)))
            (r-t3w (roundtrip-demo (prof/os-net-demo-policy-t3w)))

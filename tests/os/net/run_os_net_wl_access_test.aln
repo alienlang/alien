@@ -182,7 +182,7 @@
 ;; Test all 5 canonical AOSWL1 demo policies encode, match checked-in AlienOsWlCert.lean verbatim, decode, and validate.
 (def- test-aoswl1-demos ((root str)) -> bool (!io !fs-ro)
   (let* ((a1e (wlp/make-aosh1summary nil nil nil nil t))
-         (cert-src (read-file (sh/path-join root "bench/verify/os/AlienOsWlCert.lean")))
+         (cert-src (read-file (sh/path-join root "bench/verify/os/net/AlienOsWlCert.lean")))
          (w0 (res/ok-val (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-wired-empty))))
          (w1 (res/ok-val (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t3-wlan))))
          (w2 (res/ok-val (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t3-ble))))
@@ -426,7 +426,7 @@
 (def- verify-wl-lean-mods ((root str) (lean-bin str) (mods (list str)) (ok bool)) -> bool (!io !fs !exec)
   (if (null mods)
     ok
-    (let* ((rel (cat "bench/verify/os/" (car mods)))
+    (let* ((rel (cat "bench/verify/os/net/" (car mods)))
            (full (sh/path-join root rel)))
       (if (not (sh/file-p full))
         (progn (print-err (cat "[FAIL] verify-wl-lean: missing " rel))
@@ -580,7 +580,7 @@
              (_ (write-file (sh/path-join ldir "AlienPrelude.lean")
                             (read-file (sh/path-join root "bench/verify/AlienPrelude.lean"))))
              (_ (write-file (sh/path-join ldir "OsNetWlExtracted.lean")
-                            (read-file (sh/path-join root "bench/verify/os/OsNetWlExtracted.lean"))))
+                            (read-file (sh/path-join root "bench/verify/os/net/OsNetWlExtracted.lean"))))
              (src (read-file (sh/path-join root "lib/os/net_wl_access.aln")))
              (ms (wl-kill-mutants))
              (nk (length ms))

@@ -149,7 +149,7 @@
   (let* ((ed (sh/path-join tdir "drift"))
          (_ (sh/mkdir-p ed))
          (src (read-file (sh/path-join root "lib/os/ui_v2_sm.aln")))
-         (chk-txt (read-file (sh/path-join root "bench/verify/os/OsUiV2SmExtracted.lean")))
+         (chk-txt (read-file (sh/path-join root "bench/verify/os/ui/OsUiV2SmExtracted.lean")))
          (eok (lean-extract-into root src "os_ui_v2_sm" (v2-sm-roots) "OsUiV2SmExtracted" ed)))
     (if (not eok)
       nil
@@ -359,7 +359,7 @@
                    (list "sh" "-c" cmd "--"
                          (sh/path-join root "build/alien") mdir (sh/path-join root "lib")
                          (sh/path-join root "build/alien-lean") (v2-sm-roots) lp lean-bin
-                         (sh/path-join root "bench/verify/os/OsUiV2SmSafety.lean"))
+                         (sh/path-join root "bench/verify/os/ui/OsUiV2SmSafety.lean"))
                    (list "sh" "-c" "echo __MATCH_FAIL; exit 1")))
            (meta (vec idx name target-thm lo hi))
            (spec (vec meta argv nil nil 120)))
@@ -407,12 +407,12 @@
                                         (sh/path-join root "lib")
                                         (sh/path-join root "bench/verify/run_verify.aln")
                                         "--verify-acr-file"
-                                        (sh/path-join root "bench/verify/os/OsUiV2SmExtracted.lean")) ""))
+                                        (sh/path-join root "bench/verify/os/ui/OsUiV2SmExtracted.lean")) ""))
              (rv-saf (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir"
                                         (sh/path-join root "lib")
                                         (sh/path-join root "bench/verify/run_verify.aln")
                                         "--verify-acr-file"
-                                        (sh/path-join root "bench/verify/os/OsUiV2SmSafety.lean")) ""))
+                                        (sh/path-join root "bench/verify/os/ui/OsUiV2SmSafety.lean")) ""))
              (ok (chk (and (fx= (at rv-ext 0) 0) (fx= (at rv-saf 0) 0))
                       (cat "run_verify.aln audit failed: " (at rv-ext 1) (at rv-ext 2)
                            (at rv-saf 1) (at rv-saf 2)) t)))
@@ -424,13 +424,13 @@
                  (_ (sh/mkdir-p odir))
                  (b1 (build-olean root lean-bin odir "bench/verify" "AlienPrelude"))
                  (b2 (and b1 (build-olean root lean-bin odir "bench/verify/os" "OsAccessExtracted")))
-                 (b3 (and b2 (build-olean root lean-bin odir "bench/verify/os" "OsUiAccessExtracted")))
+                 (b3 (and b2 (build-olean root lean-bin odir "bench/verify/os/ui" "OsUiAccessExtracted")))
                  (b4 (and b3 (build-olean root lean-bin odir "bench/verify/os" "OsBootAccessExtracted")))
-                 (b5 (and b4 (build-olean root lean-bin odir "bench/verify/os" "OsUiV2SmExtracted")))
+                 (b5 (and b4 (build-olean root lean-bin odir "bench/verify/os/ui" "OsUiV2SmExtracted")))
                  (muts (append (v2-mutations-part1) (v2-mutations-part2)))
                  (bw (and b5 (verify-base-witnesses lean-bin odir tdir muts)))
                  (src (read-file (sh/path-join root "lib/os/ui_v2_sm.aln")))
-                 (saf-lines (s/split-lines (read-file (sh/path-join root "bench/verify/os/OsUiV2SmSafety.lean"))))
+                 (saf-lines (s/split-lines (read-file (sh/path-join root "bench/verify/os/ui/OsUiV2SmSafety.lean"))))
                  (specs (if bw (prep-mutation-specs root src saf-lines muts 1 odir lean-bin tdir nil) nil))
                  (results (if bw (sh/run-parallel 8 specs) nil))
                  (mok (if bw (check-mutation-results results t) nil)))

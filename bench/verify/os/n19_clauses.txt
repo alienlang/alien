@@ -1,6 +1,6 @@
 # N19 relational clauses of the AlienNet decision kernel (docs/ALIEN-OS-NETWORKING-DESIGN.md Appendix A.7).
 # Format: <stable id> TAB <root> TAB <formula>; the root returning true implies the formula, and each id is a
-# lemma of bench/verify/os/OsNetAccessObligations.lean over the _typed companion of the root.
+# lemma of bench/verify/os/net/OsNetAccessObligations.lean over the _typed companion of the root.
 N19_chain_alive_h0	os-net-chain-alive	(h0 = 31 <-> 0 < depth)
 N19_chain_alive_h1	os-net-chain-alive	(h1 = 31 <-> 1 < depth)
 N19_chain_alive_h2	os-net-chain-alive	(h2 = 31 <-> 2 < depth)

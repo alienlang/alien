@@ -5,7 +5,7 @@
 ;;; 100% pure (--caps none --strict-types), zero imports, zero strings, zero heap containers.
 ;;; Every function maps scalar i64 values to scalar i64 values using fx* arithmetic and
 ;;; comparisons so build/alien-lean extracts them verbatim into
-;;; bench/verify/os/OsUiCompositorExtracted.lean, where OsUiCompositorSafety.lean proves
+;;; bench/verify/os/ui/OsUiCompositorExtracted.lean, where OsUiCompositorSafety.lean proves
 ;;; universal strip immunity, clip monotonicity/bounds safety, and hit-test/paint-order
 ;;; agreement in Init-only Lean 4.
 

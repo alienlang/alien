@@ -679,7 +679,7 @@
   (if (or (not ok) (null mods))
     ok
     (let* ((m (car mods))
-           (path (sh/path-join root (cat "bench/verify/os/" m)))
+           (path (sh/path-join root (cat "bench/verify/os/ui/" m)))
            (r (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" path "--lean" lean-bin) "")))
       (if (fx= (at r 0) 0)
         (progn (print (s/trim (at r 1))) (verify-lean-mods ar ld rv root lean-bin (cdr mods) ok))
@@ -687,18 +687,18 @@
 
 ;; Negative mutations: extraction drift, a deleted obligation and a forbidden Std import all fail the gate.
 (def- test-lean-negatives ((ar str) (ld str) (rv str) (root str) (lean-bin str) (tdir str)) -> bool (!io !fs !exec !try)
-  (let* ((ext-raw (read-file (sh/path-join root "bench/verify/os/OsUiAccessExtracted.lean")))
+  (let* ((ext-raw (read-file (sh/path-join root "bench/verify/os/ui/OsUiAccessExtracted.lean")))
          (ext-tamp (sh/path-join tdir "OsUiAccessExtracted.lean"))
          (_ (write-file ext-tamp (cat ext-raw "\n-- tampered\n")))
          (r-drift (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" ext-tamp "--lean" lean-bin) ""))
-         (obl-raw (read-file (sh/path-join root "bench/verify/os/OsUiAccessObligations.lean")))
+         (obl-raw (read-file (sh/path-join root "bench/verify/os/ui/OsUiAccessObligations.lean")))
          (obl-del (s/replace-all obl-raw "theorem Obl_UW11b_system_args_mismatch" "theorem Obl_UW11b_renamed"))
          (obl-del (s/replace-all obl-del "#print axioms OsUiAccessObligations.Obl_UW11b_system_args_mismatch"
                                          "#print axioms OsUiAccessObligations.Obl_UW11b_renamed"))
          (obl-tamp (sh/path-join tdir "OsUiAccessObligations.lean"))
          (_ (write-file obl-tamp obl-del))
          (r-del (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" obl-tamp "--lean" lean-bin) ""))
-         (saf-raw (read-file (sh/path-join root "bench/verify/os/OsUiAccessSafety.lean")))
+         (saf-raw (read-file (sh/path-join root "bench/verify/os/ui/OsUiAccessSafety.lean")))
          (saf-tamp (sh/path-join tdir "OsUiAccessSafety.lean"))
          (_ (write-file saf-tamp (s/replace-all saf-raw "import OsUiAccessExtracted" "import Std\nimport OsUiAccessExtracted")))
          (r-std (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" saf-tamp "--lean" lean-bin) ""))
@@ -947,7 +947,7 @@
          (c2 (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base) lean-bin "-o" (sh/path-join base "OsAccessExtracted.olean")
                                 (sh/path-join vb "os/OsAccessExtracted.lean")) ""))
          (src (read-file (sh/path-join root "lib/os/ui_access.aln")))
-         (saf (read-file (sh/path-join vb "os/OsUiAccessSafety.lean")))
+         (saf (read-file (sh/path-join vb "os/ui/OsUiAccessSafety.lean")))
          (ctl (sh/path-join tdir "control"))
          (_ (sh/mkdir-p ctl))
          (base-ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0)))
@@ -1060,7 +1060,7 @@
 ;; 2b. Byte-exact freshness of the checked-in AlienOsDesktopCert.lean against the live emitter.
 (def- test-cert-fresh ((root str)) -> bool (!io !fs-ro)
   (let* ((r (cert/os-ui-cert-emit-lean))
-         (checked (read-file (sh/path-join root "bench/verify/os/AlienOsDesktopCert.lean"))))
+         (checked (read-file (sh/path-join root "bench/verify/os/ui/AlienOsDesktopCert.lean"))))
     (chk (and (res/ok-p r) (equal (res/ok-val r) checked))
          "AlienOsDesktopCert.lean matches the live os-ui-cert-emit-lean byte for byte" t)))
 
@@ -1079,7 +1079,7 @@
 ;; regenerated (which the freshness check accepts) fails here until it is re-reviewed; the negative weakens one
 ;; theorem to True while keeping its name and axiom report.
 (def- test-cert-pin ((root str)) -> bool (!io !fs-ro)
-  (let* ((txt (read-file (sh/path-join root "bench/verify/os/AlienOsDesktopCert.lean")))
+  (let* ((txt (read-file (sh/path-join root "bench/verify/os/ui/AlienOsDesktopCert.lean")))
          (weak (s/replace-all txt "theorem manifest_permanent_confinement :"
                               "theorem manifest_permanent_confinement : True := by decide\n\ntheorem manifest_unused :"))
          (ok (chk (cert-pin-ok-p txt)

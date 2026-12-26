@@ -1,6 +1,6 @@
 ;;; lib/os/net_wl_v4_access.aln -- AlienOS Wireless v4 additive 13-root decision kernel.
 ;;; Pure (--caps none --strict-types), zero imports, fx* scalar arithmetic only, so build/alien-lean
-;;; extracts all 13 exported roots byte-for-byte into bench/verify/os/OsNetWlV4Extracted.lean.
+;;; extracts all 13 exported roots byte-for-byte into bench/verify/os/net/OsNetWlV4Extracted.lean.
 ;;; Specification: docs/ALIEN-OS-WIRELESS-V4-DESIGN.md Section 6.
 
 (module os.net_wl_v4_access

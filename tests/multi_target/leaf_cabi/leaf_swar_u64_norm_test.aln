@@ -692,9 +692,9 @@
                    (equal out disk)))
          (st1 (tally3-check st "alien-lean --emit-prelude exposes public aFxWrap_of_bounds & companions matching AlienPrelude.lean" ok1))
          (cd-out (cat td "/contracts_demo_fresh.lean"))
-         (rcd (run-cmd (list "build/alien-lean" "--file" "bench/verify/contracts_demo.aln" "--module" "ContractsDemo" "--out" cd-out)))
-         (ok2 (and (ok-p rcd) (equal (read-file cd-out) (read-file "bench/verify/contracts_demo.lean"))))
-         (st2 (tally3-check st1 "bench/verify/contracts_demo.lean matches fresh alien-lean extraction" ok2))
+         (rcd (run-cmd (list "build/alien-lean" "--file" "bench/verify/contracts/contracts_demo.aln" "--module" "ContractsDemo" "--out" cd-out)))
+         (ok2 (and (ok-p rcd) (equal (read-file cd-out) (read-file "bench/verify/contracts/contracts_demo.lean"))))
+         (st2 (tally3-check st1 "bench/verify/contracts/contracts_demo.lean matches fresh alien-lean extraction" ok2))
          ;; Verify alien --verify --json excludes all 6 newly public prelude helpers (0 user theorems on 0-contract file).
          (zt (cat td "/zero_thms.aln"))
          (_wz (write-file zt "(def id ((x i64)) -> i64 x)\n"))

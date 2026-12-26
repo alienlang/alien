@@ -2,7 +2,7 @@
 # AlienOS Networking & Proven Egress Specification (`os.net_access` + `os.net_*`)
 
 - **Status:** Shipped / Archived Historical Design Record (v31.0 landed on `main`; extended and superseded for newer transports by [AlienOS Networking v2](alien-os-networking-v2-design.md) and [v3](alien-os-networking-v3-design.md); live docs: [`docs/os-networking.md`](../../os-networking.md)).
-- **Scope:** capability-addressed, non-POSIX AlienOS networking: (1) zero-import decision kernel [`lib/os/net_access.aln`](../../../lib/os/net_access.aln) (44 functions) extracted via `build/alien-lean` into `bench/verify/os/OsNetAccessExtracted.lean` (**510 public / 532 total** theorems across `OsNetAccessSafety`, `OsNetAccessObligations`, `OsNetAccessBridge`, `AlienOsNetCert`).
+- **Scope:** capability-addressed, non-POSIX AlienOS networking: (1) zero-import decision kernel [`lib/os/net_access.aln`](../../../lib/os/net_access.aln) (44 functions) extracted via `build/alien-lean` into `bench/verify/os/net/OsNetAccessExtracted.lean` (**510 public / 532 total** theorems across `OsNetAccessSafety`, `OsNetAccessObligations`, `OsNetAccessBridge`, `AlienOsNetCert`).
   - (2) `NetBroker` (`lib/os/net_core*.aln`) enforcing `K1..K18`; (3) backends `native`, `native-vmm`, `host`, `browser-live`, `mock`; (4) certified per-boot policy `AOSN1` v3.
 - **Companion specifications:** [AlienFS & Proven Access](alien-fs-proven-access-design.md) (shared spine), [AlienOS App API & SDK](../../os.md), Networking v2 and v3 (above).
 - **Shared spine & hard boundaries:** `ACC_MAX_ID = 4503599627370495` (`2^52 - 1`), saturating counters (never wrap), closed 6-bit sink ABI (`SINK-LOCAL=1`, `SINK-UI-RENDER=2`, `SINK-IPC-LOCAL=4`, `SINK-NET-LOOPBACK=8`, `SINK-NET-EXTERNAL=16`, `SINK-AI-AGENT=32`; v1 grants use `16`), `DomainState` + `DomainProvLock[dom_id]`, canonical domain registry (`1..13`, `33=timed`, `46=nic_drv`), `CRYPTO_HITS = 0`, Wave R0 caps (`<= 2,000` LOC/file, `<= 150` LOC/fn, 0 waivers).
@@ -38,8 +38,8 @@ Archived: review rounds 1-29 (final `v31.0`, incl. the FLOW rank-3 guard locator
 
 - **3.1 Encodings:** all decision roots take scalar fixnum-domain inputs (`inFix61`, `[0, ACC_MAX_ID]` for counters/epochs/timestamps, bitmasks for zones/schemes/sinks/ops/flags, 8-hop ancestor words `h0..h7` for `os-net-chain-alive`).
 - **3.2 Kernel State:** pure stateless predicates evaluated by `NetBroker` over live snapshots of `NetCapRecord`, `DomainState`, `ConnRecord`, and `IfcState`.
-- **3.3 Normative Reference Source:** the 44-function zero-import kernel is checked in verbatim at `lib/os/net_access.aln` and extracted without edits into `bench/verify/os/OsNetAccessExtracted.lean`.
-- **3.4 Lean 4 Theorems & Witnesses:** `bench/verify/os/OsNetAccessSafety.lean`, `OsNetAccessObligations.lean`, `OsNetAccessBridge.lean`, `AlienOsNetCert.lean` (**510 public / 532 total**, `0 sorry`):
+- **3.3 Normative Reference Source:** the 44-function zero-import kernel is checked in verbatim at `lib/os/net_access.aln` and extracted without edits into `bench/verify/os/net/OsNetAccessExtracted.lean`.
+- **3.4 Lean 4 Theorems & Witnesses:** `bench/verify/os/net/OsNetAccessSafety.lean`, `OsNetAccessObligations.lean`, `OsNetAccessBridge.lean`, `AlienOsNetCert.lean` (**510 public / 532 total**, `0 sorry`):
   - `N1_lifecycle_and_quarantine`, `N2_zone_classification` (against independent literal `ZoneSpec`), `N3_zone_sink_confinement`, `N4_provenance_egress`, `N5_tls_session_gate`, `N6_scheme_port_host`, `N7_untrusted_confinement`, `N8_derive_attenuation`, `N9_redirect_policy`, `N10_stream_liveness_and_quota`.
   - `N11_flow_pairing`, `N12_quota_no_overflow`, `N13_chain_alive_canonical`, `N14_listen_accept`, `N15_admin_supervisor_only`, `N16_deny_by_default_bounds`, `N17_prov_rule_matches_os_access`, `N18_revoke_authority`, `N19_relational_clauses`, plus witnesses `NW1..NW19`.
 
@@ -146,12 +146,12 @@ Interfaces are suspended/quiesced through the ordered fence before platform powe
 
 - **A.1 Core Structs:** `NetCapRecord`, `ConnRecord`, `OpRecord`, `ResolveRecord`, `IfcState`, `FsOwnerLookup`, `NetResponseHead`, `NetOutcome` live in `lib/os/net_abi.aln` and `lib/os/net_core_state.aln`.
 - **A.2 Encodings:** fixed little-endian binary encodings for `AOSN1` v3 records, bitmasks, and canonical 8-hop ancestor words.
-- **A.3 Verified Golden Vectors:** pinned policy SHA-256 digests and wire golden vectors live in `bench/verify/os/AlienOsNetCert.lean` and `tests/run_os_net_access_test.aln`.
-- **A.4 Address Classification Matrix (70 Normative Vectors):** all 70 IPv4/IPv6 zone-classification vectors (`NW11`) are kernel-verified in `bench/verify/os/OsNetAccessSafety.lean` and tested in `tests/run_os_net_access_test.aln`.
+- **A.3 Verified Golden Vectors:** pinned policy SHA-256 digests and wire golden vectors live in `bench/verify/os/net/AlienOsNetCert.lean` and `tests/run_os_net_access_test.aln`.
+- **A.4 Address Classification Matrix (70 Normative Vectors):** all 70 IPv4/IPv6 zone-classification vectors (`NW11`) are kernel-verified in `bench/verify/os/net/OsNetAccessSafety.lean` and tested in `tests/run_os_net_access_test.aln`.
 - **A.4a Normative Zone Prefix Table (the source of `ZoneSpec`):** independent hand-transcribed table verified in `OsNetAccessSafety.lean`:
   - IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, multicast/reserved.
   - IPv6: `::/128`, `::1/128`, `::ffff:0:0/96`, `64:ff9b::/96`, `fc00::/7`, `fd00:ec2::254`, `fd20:ce::254`, `fe80::/10`, `ff00::/8`, `2000::/3` minus documentation/special prefixes.
 - **A.5 Redirect Truth Table (`os-net-redirect-step`):** exact RFC 9110 handling of `301`/`302`/`303`/`307`/`308`, `max_redirects <= 5`, HTTPS-only scheme preservation, chain-sticky cross-origin safe-method/empty-body stripping (`N9`).
 - **A.6 `T1` Static Network Data Layout (Page-Mapped, Allocated at Init):** fixed `<= 16,384 B` static layout for `T1` IPv4/ARP/UDP pools, a single interface record, the `next_open_not_before` pacing word, and RX/TX frame buffers.
-- **A.7 Per-Root Input Domains (`N16`):** complete scalar outer-bound domains checked by `N16_deny_by_default_bounds` in `bench/verify/os/OsNetAccessSafety.lean`.
-- **A.8 Witness Argument Tuples (`NW1..NW10`, `NW12..NW19`):** executable `by decide` positive and negative witness tuples verified in `bench/verify/os/OsNetAccessSafety.lean` and `OsNetAccessObligations.lean`.
+- **A.7 Per-Root Input Domains (`N16`):** complete scalar outer-bound domains checked by `N16_deny_by_default_bounds` in `bench/verify/os/net/OsNetAccessSafety.lean`.
+- **A.8 Witness Argument Tuples (`NW1..NW10`, `NW12..NW19`):** executable `by decide` positive and negative witness tuples verified in `bench/verify/os/net/OsNetAccessSafety.lean` and `OsNetAccessObligations.lean`.

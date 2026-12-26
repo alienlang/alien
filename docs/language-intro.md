@@ -271,7 +271,7 @@ pub fn debit_safe(
 
 If a refactor drops the guard, unit tests with `spend <= balance` still pass, but both `alien --verify-native` and `alien --verify` reject the changed implementation.
 
-- **Extracted examples**: 13 auto-extracted theorems in [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean) and 8 compiler/evaluator theorems in [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean).
+- **Extracted examples**: 13 auto-extracted theorems in [`bench/verify/contracts/contracts_demo.lean`](../bench/verify/contracts/contracts_demo.lean) and 8 compiler/evaluator theorems in [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean).
 - **Further reading**: [Empirical Proof: Real Bugs Caught by Verification](verification-and-security.md#empirical-proof-real-bugs-caught-by-verification) and [Why Formal Verification & Workflows](verification-and-security.md#why-formal-verification-and-why-lean-4).
 
 ### 2. Parameterized Containers, Polymorphic Functions & Typed `Result`
