@@ -1,0 +1,213 @@
+;;; tests/os/ui/test_os_widget_host.aln -- Headless unit suite for lib/os/ui_mods/widget_host.aln.
+;;; Verifies bounded Z-order windows & system overlays, split-screen clipping & hit-test routing,
+;;; lock dominance, fail-closed widget registration, HostPolicy capability isolation, plaintext
+;;; redaction, per-app tombstone budget enforcement, and monotonic recycle floor against backdating.
+
+(import os.widget_host :as wh)
+
+;; Abort test suite on assertion failure with descriptive message.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_widget_host FAIL: " msg))))
+
+;; Test Z-order window lifecycle, system overlay dominance, split-screen, and hit-test routing.
+(def- test-windows-split-and-overlays () -> i64
+  (let* ((s0 (wh/wm-init 800 600))
+         (r1 (wh/wm-open-app s0 "org.a" "Editor" 1 1))
+         (w1 (wh/wmresult-win-id r1))
+         (r2 (wh/wm-open-app (wh/wmresult-state r1) "org.b" "Terminal" 2 2))
+         (w2 (wh/wmresult-win-id r2))
+         (_ (need (and (= (wh/wmresult-code r2) (wh/WM-OK))
+                       (= (wh/wm-app-window-count (wh/wmresult-state r2)) 2)
+                       (= (wh/teardownnotice-win-id (wh/wmresult-teardown r2)) w1))
+                  "opening second app emits app-switch teardown for first"))
+         ;; Enter vertical split-screen with ratio clamped [25..75]
+         (rs (wh/wm-enter-split (wh/wmresult-state r2) w1 w2 90))
+         (ss (wh/wmresult-state rs))
+         (_ (need (and (= (wh/wmresult-code rs) (wh/WM-OK))
+                       (= (wh/wmstate-split-ratio ss) 75))
+                  "split ratio clamped to 75"))
+         ;; Hit-test status bar, top pane, divider, bottom pane, nav bar
+         (h-st (wh/wm-hit-test ss 10 10))
+         (tr (wh/wm-split-top-rect 800 600 75))
+         (dr (wh/wm-split-divider-rect 800 600 75))
+         (br (wh/wm-split-bot-rect 800 600 75))
+         (h-top (wh/wm-hit-test ss 20 (fx+ (wh/rect-y tr) 5)))
+         (h-div (wh/wm-hit-test ss 20 (fx+ (wh/rect-y dr) 2)))
+         (h-bot (wh/wm-hit-test ss 20 (fx+ (wh/rect-y br) 5)))
+         (_ (need (and (= (wh/hitresult-kind h-st) (wh/HIT-STATUS-BAR))
+                       (= (wh/hitresult-kind h-top) (wh/HIT-APP-WINDOW))
+                       (= (wh/hitresult-win-id h-top) w1)
+                       (= (wh/hitresult-kind h-div) (wh/HIT-SPLIT-DIVIDER))
+                       (= (wh/hitresult-kind h-bot) (wh/HIT-APP-WINDOW))
+                       (= (wh/hitresult-win-id h-bot) w2))
+                  "split-screen hit-test routes accurately"))
+         ;; Open system modal overlay: blocks app focus and traps backdrop hits to HIT-NONE
+         (ov (wh/wm-open-system-overlay ss "sys.consent" "Confirm" t (wh/make-Rect 200 150 400 200) 9))
+         (so (wh/wmresult-state ov))
+         (ov-id (wh/wmresult-win-id ov))
+         (_ (need (= (wh/wmresult-code (wh/wm-focus-window so w1)) (wh/WM-ERR-SYSTEM-BLOCKED))
+                  "app focus blocked under system overlay"))
+         (_ (need (and (= (wh/hitresult-kind (wh/wm-hit-test so 10 100)) (wh/HIT-NONE))
+                       (= (wh/hitresult-kind (wh/wm-hit-test so 250 200)) (wh/HIT-SYSTEM-OVERLAY))
+                       (= (wh/hitresult-win-id (wh/wm-hit-test so 250 200)) ov-id))
+                  "system overlay traps backdrop and accepts modal hits"))
+         ;; sys.lock evicts non-lock overlays and cannot be closed via wm-close-window
+         (lk (wh/wm-open-system-overlay so "sys.lock" "Lock" nil (wh/make-Rect 0 0 0 0) 0))
+         (slk (wh/wmresult-state lk))
+         (lk-id (wh/wmresult-win-id lk))
+         (_ (need (and (wh/wm-is-locked? slk)
+                       (= (wh/wm-system-window-count slk) 1)
+                       (= (wh/wmresult-code (wh/wm-close-window slk lk-id)) (wh/WM-ERR-SYSTEM-BLOCKED)))
+                  "sys.lock evicts non-lock overlays and refuses direct close"))
+         ;; Unlock only via wm-sync-policy
+         (unlk (wh/wm-sync-policy slk (wh/wm-policy-make nil nil nil)))
+         (_ (need (and (not (wh/wm-is-locked? unlk))
+                       (= (wh/wm-system-window-count unlk) 0))
+                  "wm-sync-policy unlocks and removes lock overlay")))
+    7))
+
+;; Register and remove n distinct apps after refreshing each once, filling the 32-slot budget table.
+(def- fill-tombstones ((st wh/WmState) (i i64) (n i64) (base-ms i64)) -> wh/WmState
+  (if (fx>= i n)
+    st
+    (let* ((aid (cat "tomb.app." (str i)))
+           (pol (wh/wm-policy-make nil nil (list (wh/make-AppCapGrant aid (wh/WCAP-CLOCK)))))
+           (rg (wh/wm-register-widget st aid "W" "B" "S" 0 (wh/WCAP-CLOCK) 2 10000 1))
+           (wid (wh/wmresult-win-id rg))
+           (rf (wh/wm-refresh-widget-with-policy (wh/wmresult-state rg) pol wid "B1" "S1" (fx+ base-ms i)))
+           (rm (wh/wm-remove-widget (wh/wmresult-state rf) wid)))
+      (fill-tombstones (wh/wmresult-state rm) (fx+ i 1) n base-ms))))
+
+;; Test fail-closed widget registration, HostPolicy redaction, tombstone persistence, and recycle floor.
+(def- test-widgets-policy-and-budgets () -> i64
+  (let* ((s0 (wh/wm-init 800 600))
+         ;; Register widget: starts fail-closed with cap-granted=0 even if caller passes WCAP-CLOCK
+         (r1 (wh/wm-register-widget s0 "com.clock" "Clock" "12:00" "UTC"
+                                    (wh/WCAP-CLOCK) (wh/WCAP-CLOCK) 2 60000 1))
+         (wid (wh/wmresult-win-id r1))
+         (s1 (wh/wmresult-state r1))
+         (w0 (car (wh/wm-find-widget s1 wid)))
+         (_ (need (and (= (wh/wmresult-code r1) (wh/WM-OK))
+                       (= (wh/widgetentry-cap-granted w0) 0)
+                       (equal (wh/wm-widget-display-body s1 w0) "[REDACTED]")
+                       (equal (wh/wm-widget-display-subtitle s1 w0) "NO CAP"))
+                  "widget registers fail-closed and redacts plaintext"))
+         ;; Refresh without policy grant fails with WM-ERR-WIDGET-NO-CAP
+         (_ (need (= (wh/wmresult-code (wh/wm-refresh-widget s1 wid "12:01" "UTC" 1000))
+                     (wh/WM-ERR-WIDGET-NO-CAP))
+                  "ungranted widget refresh rejected"))
+         ;; Duplicate app-id in HostPolicy fails closed to 0
+         (dup-pol (wh/wm-policy-make nil nil
+                                     (list (wh/make-AppCapGrant "com.clock" (wh/WCAP-CLOCK))
+                                           (wh/make-AppCapGrant "com.clock" (wh/WCAP-CLOCK)))))
+         (_ (need (= (wh/wm-live-cap-mask dup-pol "com.clock") 0) "duplicate HostPolicy grant fails closed"))
+         ;; Grant WCAP-CLOCK via HostPolicy and use both refreshes in the 60s window
+         (pol (wh/wm-policy-make nil nil (list (wh/make-AppCapGrant "com.clock" (wh/WCAP-CLOCK)))))
+         (rf1 (wh/wm-refresh-widget-with-policy s1 pol wid "12:01" "UTC" 1000))
+         (rf2 (wh/wm-refresh-widget-with-policy (wh/wmresult-state rf1) pol wid "12:02" "UTC" 2000))
+         (s2 (wh/wmresult-state rf2))
+         (_ (need (and (= (wh/wmresult-code rf2) (wh/WM-OK))
+                       (equal (wh/wm-widget-display-body s2 (car (wh/wm-find-widget s2 wid))) "12:02"))
+                  "authorized widget refreshes within budget and displays plaintext"))
+         ;; 3rd refresh in same window rejected; removing and re-registering preserves tombstone budget!
+         (_ (need (= (wh/wmresult-code (wh/wm-refresh-widget-with-policy s2 pol wid "12:03" "UTC" 3000))
+                     (wh/WM-ERR-WIDGET-BUDGET))
+                  "3rd refresh in same window blocked"))
+         (rm1 (wh/wm-remove-widget s2 wid))
+         (rg2 (wh/wm-register-widget (wh/wmresult-state rm1) "com.clock" "Clock2" "X" "Y"
+                                     0 (wh/WCAP-CLOCK) 60 1000 1))
+         (wid2 (wh/wmresult-win-id rg2))
+         (_ (need (= (wh/wmresult-code
+                       (wh/wm-refresh-widget-with-policy (wh/wmresult-state rg2) pol wid2 "12:04" "UTC" 4000))
+                     (wh/WM-ERR-WIDGET-BUDGET))
+                  "remove+reregister cannot bypass per-app budget tombstone"))
+         ;; Locking redacts widget plaintext and state hash hides secret body
+         (lk-pol (wh/wm-policy-make t nil (list (wh/make-AppCapGrant "com.clock" (wh/WCAP-CLOCK)))))
+         (slk (wh/wm-sync-policy (wh/wmresult-state rg2) lk-pol))
+         (_ (need (and (equal (wh/wm-widget-display-body slk (car (wh/wm-find-widget slk wid2))) "[REDACTED]")
+                       (equal (wh/wm-widget-display-subtitle slk (car (wh/wm-find-widget slk wid2))) "LOCKED")
+                       (= (len (wh/wm-state-sha256 slk)) 64))
+                  "lock policy redacts widget display and hashes canonically"))
+         ;; Monotonic recycle floor: fill all 32 budget slots with unexpired tombstones -> 33rd rejected;
+         ;; once a newer refresh expires older tombstones, recycling advances budget-floor-ms so backdated refresh fails!
+         (tf0 (fill-tombstones (wh/wm-init 800 600) 0 32 1000))
+         (tf-full (wh/wm-register-widget tf0 "new.app" "N" "B" "S" 0 (wh/WCAP-CLOCK) 2 10000 1))
+         (_ (need (= (wh/wmresult-code tf-full) (wh/WM-ERR-FULL))
+                  "32 active unexpired tombstones block 33rd app fail-closed"))
+         ;; Advance one existing tombstone to t=50000 (> 1000 + 10000) so older tombstones become evictable
+         (pol0 (wh/wm-policy-make nil nil (list (wh/make-AppCapGrant "tomb.app.0" (wh/WCAP-CLOCK)))))
+         (ra0 (wh/wm-register-widget tf0 "tomb.app.0" "W" "B" "S" 0 (wh/WCAP-CLOCK) 2 10000 1))
+         (rf0 (wh/wm-refresh-widget-with-policy (wh/wmresult-state ra0) pol0 (wh/wmresult-win-id ra0) "B2" "S2" 50000))
+         (tf1 (wh/wmresult-state (wh/wm-remove-widget (wh/wmresult-state rf0) (wh/wmresult-win-id ra0))))
+         ;; Now new.app recycles an expired tombstone and advances budget-floor-ms to 50000
+         (rn (wh/wm-register-widget tf1 "new.app" "N" "B" "S" 0 (wh/WCAP-CLOCK) 2 10000 1))
+         (sn (wh/wmresult-state rn))
+         (poln (wh/wm-policy-make nil nil (list (wh/make-AppCapGrant "new.app" (wh/WCAP-CLOCK)))))
+         (_ (need (and (= (wh/wmresult-code rn) (wh/WM-OK))
+                       (= (wh/wmstate-budget-floor-ms sn) 50000)
+                       (= (wh/wmresult-code
+                            (wh/wm-refresh-widget-with-policy sn poln (wh/wmresult-win-id rn) "Old" "S" 49999))
+                          (wh/WM-ERR-WIDGET-BUDGET))
+                       (= (wh/wmresult-code
+                            (wh/wm-refresh-widget-with-policy sn poln (wh/wmresult-win-id rn) "New" "S" 50000))
+                          (wh/WM-OK)))
+                  "monotonic recycle floor blocks backdated refresh and accepts >= floor")))
+    10))
+
+;; Regression test for GPT M3: active sys.consent overlay stays strictly above ordinary sys.alert
+;; until trusted dismissal or lock; refocusing sys.alert is blocked and backdrop hits never route to sys.alert.
+(def- test-consent-above-alert-regression () -> i64
+  (let* ((s0 (wh/wm-init 800 600))
+         ;; Open an ordinary system alert covering a wide rect (40, 60, 720, 480)
+         (ra (wh/wm-open-system-overlay s0 "sys.alert" "Battery Low" t (wh/make-Rect 40 60 720 480) 3))
+         (sa (wh/wmresult-state ra))
+         (alert-id (wh/wmresult-win-id ra))
+         (_ (need (and (= (wh/wmresult-code ra) (wh/WM-OK))
+                       (= (wh/hitresult-win-id (wh/wm-hit-test sa 80 100)) alert-id))
+                  "sys.alert opens and receives hits before consent"))
+         ;; Open sys.consent modal in center (220, 180, 360, 200)
+         (rc (wh/wm-open-system-overlay sa "sys.consent" "Grant Camera" t (wh/make-Rect 220 180 360 200) 9))
+         (sc (wh/wmresult-state rc))
+         (consent-id (wh/wmresult-win-id rc))
+         (_ (need (and (= (wh/wmresult-code rc) (wh/WM-OK))
+                       (= (wh/window-win-id (car (wh/wm-top-system-window sc))) consent-id)
+                       (= (wh/wmstate-focused-win-id sc) consent-id))
+                  "sys.consent takes top Z-order and focus over sys.alert"))
+         ;; Attempting to refocus or raise sys.alert above active sys.consent MUST fail closed
+         (rf (wh/wm-focus-window sc alert-id))
+         (rr (wh/wm-raise-window sc alert-id))
+         (_ (need (and (= (wh/wmresult-code rf) (wh/WM-ERR-SYSTEM-BLOCKED))
+                       (= (wh/wmresult-code rr) (wh/WM-ERR-SYSTEM-BLOCKED))
+                       (= (wh/window-win-id (car (wh/wm-top-system-window (wh/wmresult-state rf)))) consent-id)
+                       (= (wh/wmstate-focused-win-id (wh/wmresult-state rf)) consent-id))
+                  "refocusing/raising sys.alert above active sys.consent blocked"))
+         ;; Opening a new ordinary sys.alert while sys.consent is active MUST also fail closed
+         (ra2 (wh/wm-open-system-overlay sc "sys.alert" "Second Alert" t (wh/make-Rect 40 60 720 480) 4))
+         (_ (need (= (wh/wmresult-code ra2) (wh/WM-ERR-SYSTEM-BLOCKED))
+                  "opening new sys.alert while sys.consent is active blocked"))
+         ;; Consent backdrop hit at (80, 100) lies INSIDE sys.alert rect but MUST return HIT-NONE!
+         (hb (wh/wm-hit-test sc 80 100))
+         (hc (wh/wm-hit-test sc 300 250))
+         (_ (need (and (= (wh/hitresult-kind hb) (wh/HIT-NONE))
+                       (= (wh/hitresult-win-id hb) 0)
+                       (= (wh/hitresult-kind hc) (wh/HIT-SYSTEM-OVERLAY))
+                       (= (wh/hitresult-win-id hc) consent-id))
+                  "consent backdrop hit returns HIT-NONE instead of routing to underlying sys.alert"))
+         ;; After trusted dismissal of sys.consent, sys.alert cleanly regains focus and hit routing
+         (rd (wh/wm-close-window sc consent-id))
+         (sd (wh/wmresult-state rd))
+         (_ (need (and (= (wh/wmresult-code rd) (wh/WM-OK))
+                       (= (wh/wmstate-focused-win-id sd) alert-id)
+                       (= (wh/hitresult-kind (wh/wm-hit-test sd 80 100)) (wh/HIT-SYSTEM-OVERLAY))
+                       (= (wh/hitresult-win-id (wh/wm-hit-test sd 80 100)) alert-id))
+                  "trusted consent dismissal restores focus and hits to underlying sys.alert")))
+    6))
+
+;; Entrypoint running all os.widget_host headless tests.
+(def main () -> i64 !io
+  (let ((n (fx+ (fx+ (test-windows-split-and-overlays) (test-widgets-policy-and-budgets))
+                (test-consent-above-alert-regression))))
+    (progn
+      (print (cat "test_os_widget_host: " (str n) " checks ok"))
+      (print "ALL_TESTS_PASSED")
+      0)))

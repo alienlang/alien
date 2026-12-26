@@ -1,0 +1,336 @@
+#!/usr/bin/env alien-run
+;;; tests/os/ui/run_os_ui_wasm_test.aln -- Zero-import Wasm32 (-O2) live execution, native-vs-Wasm32
+;;; hash parity, and --caps none verification for all 5 Wave U3 headless OS UI/HAL libraries:
+;;;   lib/os/ui_mods/raster_2d.aln         (os.raster_2d)
+;;;   lib/os/ui_mods/gestures.aln          (os.gestures)
+;;;   lib/os/ui_mods/ime.aln               (os.ime)
+;;;   lib/os/ui_mods/widget_host.aln       (os.widget_host)
+;;;   lib/os/virtio_mods/hal_virtio_media.aln (os.hal_virtio_media)
+;;;
+;;; Verifies for every module:
+;;;   1. Native x86-64 `--caps none --check-only` succeeds.
+;;;   2. Wasm32 `--caps none --target wasm32-unknown-unknown --lib --check-only` succeeds.
+;;;   3. Live `-O2 --caps none --target wasm32-unknown-unknown --lib --out-obj` compiles both the
+;;;      standalone library and an `export-c` parity driver with valid Wasm 1.0 header & 0 imports.
+;;;   4. Executes the compiled driver natively (x86-64 -O2) AND instantiates + executes the zero-import
+;;;      Wasm32 -O2 binary live in Node.js, verifying exact runtime return values and native-vs-Wasm32
+;;;      state-hash / SHA-256 parity.
+
+(import sh :as sh)
+
+;; Abort test immediately with diagnostic when ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "run_os_ui_wasm_test FAIL: " msg))))
+
+;; Locate a usable `node` executable on PATH, or return nil when absent.
+(def- find-node () -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v node 2>/dev/null || true") "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (at r 1)) 0))
+      (let* ((s (at r 1))
+             (n (len s)))
+        (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s))
+      nil)))
+
+;; Trim trailing CR/LF whitespace from command stdout.
+(def- trim-line ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (trim-line (sub s 0 (fx- n 1)))
+      s)))
+
+;; Decode unsigned LEB128 u32 at byte i in b[0..end); returns (vec val next).
+(def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
+  (if (or (fx>= i end) (fx> shift 28))
+    (vec -1 i)
+    (let* ((x (byte b i))
+           (v (fxor acc (fxshl (fxand x 127) shift))))
+      (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))
+
+;; Scan Wasm 1.0 sections starting at pos=8 and return the number of import sections (id=2).
+(def- count-import-secs ((b str) (pos i64) (imp-c i64)) -> i64
+  (if (fx>= pos (len b))
+    imp-c
+    (let* ((id (byte b pos))
+           (sz (leb-u32 b (fx+ pos 1) (len b) 0 0))
+           (n (at sz 0))
+           (body (at sz 1))
+           (_ (need (and (fx>= n 0) (fx<= (fx+ body n) (len b))) "truncated wasm section")))
+      (count-import-secs b (fx+ body n) (if (fx= id 2) (fx+ imp-c 1) imp-c)))))
+
+;; Verify Wasm 1.0 magic/version header and assert zero import sections (imports == 0).
+(def- verify-zero-import-wasm ((wasm-path str) (label str)) -> i64 (!fs-ro)
+  (let* ((b (read-file wasm-path))
+         (sz (len b))
+         (_ (need (and (fx>= sz 8)
+                       (fx= (byte b 0) 0) (fx= (byte b 1) 97)
+                       (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+                       (fx= (byte b 4) 1) (fx= (byte b 5) 0)
+                       (fx= (byte b 6) 0) (fx= (byte b 7) 0))
+                  (cat label ": invalid wasm magic/version")))
+         (_ (need (fx= (count-import-secs b 8 0) 0)
+                  (cat label ": expected imports=0 (zero Wasm import section)"))))
+    sz))
+
+;; Run one command with ALIEN_POOL_MAX_WORKERS=1 ALIEN_PAR_WORKERS=1 and return stdout on exit 0.
+(def- exec-capture ((argv (list str)) (label str)) -> str (!io !exec)
+  (let* ((env (list (cons "ALIEN_POOL_MAX_WORKERS" "1") (cons "ALIEN_PAR_WORKERS" "1")))
+         (r (sh/exec-in-dir "." env argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "run_os_ui_wasm_test FAIL (" label "): rc=" (str (at r 0))
+                  " out=" (at r 1) " err=" (at r 2))))))
+
+;; Run one command with ALIEN_POOL_MAX_WORKERS=1 ALIEN_PAR_WORKERS=1 and assert exit 0.
+(def- exec-ok ((argv (list str)) (label str)) -> bool (!io !exec)
+  (progn (exec-capture argv label) t))
+
+;; Map Wave U3 module short name to its repository source path under lib/TOPIC-FOLDERS.
+(def- mod-src-path ((name str)) -> str
+  (if (equal name "hal_virtio_media")
+    "lib/os/virtio_mods/hal_virtio_media.aln"
+    (cat "lib/os/ui_mods/" name ".aln")))
+
+;; Pure 56-bit FNV-1a helper snippet embedded into drivers to fold full 64-char SHA-256 digests into i64.
+(def- digest-mix-src () -> str
+  (cat "(def- mix56-loop ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    (fxor (fxshl (fxand h2 16777215) 32) (fxand h1 4294967295))\n"
+       "    (let* ((b (byte s i))\n"
+       "           (x1 (fxand (fx* (fxxor h1 b) 16777619) 4294967295))\n"
+       "           (x2 (fxand (fx* (fxxor h2 (fx+ b 17)) 16777619) 4294967295)))\n"
+       "      (mix56-loop s (fx+ i 1) n x1 x2))))\n"
+       "(def- mix56 ((s str)) -> i64 (mix56-loop s 0 (len s) 2166136261 2463534242))\n"))
+
+;; Shared pure driver core source for each Wave U3 module (exposes u3-smoke, u3-hash, u3-sha56).
+(def- driver-core-src ((name str)) -> str
+  (cond
+    ((equal name "raster_2d")
+     (cat "(import os.raster_2d :as r)\n"
+          (digest-mix-src)
+          "(def- run-buf () -> u8-vec\n"
+          "  (let* ((ops0 (r/dl-clear nil (r/rgba 15 23 42 255)))\n"
+          "         (ops1 (r/dl-fill-rrect ops0 2 2 28 20 5 (r/rgba 37 99 235 255)))\n"
+          "         (ops2 (r/dl-fill-circle ops1 16 12 6 (r/rgba 56 189 248 160)))\n"
+          "         (ops3 (r/dl-draw-text ops2 4 4 \"OK\" (r/rgba 248 250 252 255) 1))\n"
+          "         (ops4 (r/dl-mask-canvas-rect ops3 24 16 6 6)))\n"
+          "    (r/dl-exec-u8! (u8-vec-make 3072 0) 32 24 (reverse ops4))))\n"
+          "(def u3-smoke () -> i64 (let ((b (run-buf))) (fx+ (u8-vec-len b) (len (r/rgba-sha256-hex b)))))\n"
+          "(def u3-hash () -> i64 (r/rgba-fnv1a-56 (run-buf)))\n"
+          "(def u3-sha56 () -> i64 (mix56 (r/rgba-sha256-hex (run-buf))))\n"))
+    ((equal name "gestures")
+     (cat "(import os.gestures :as g)\n"
+          (digest-mix-src)
+          "(def- run-step () -> g/GestureStep\n"
+          "  (let* ((s0 (g/gesture-init-with-policy 1 (g/gesture-policy-desktop)))\n"
+          "         (r1 (g/gesture-step-touch s0 (g/make-TouchFrame 1 1 25600 102400 (g/TOUCH-DOWN) 100 1)))\n"
+          "         (r2 (g/gesture-step-touch (g/gesturestep-state r1) (g/make-TouchFrame 2 1 25600 97280 (g/TOUCH-MOVE) 110 1)))\n"
+          "         (r3 (g/gesture-step-touch (g/gesturestep-state r2) (g/make-TouchFrame 3 1 25600 87040 (g/TOUCH-UP) 120 1))))\n"
+          "    (g/gesture-momentum-tick (g/gesturestep-state r3) 16 136)))\n"
+          "(def u3-smoke () -> i64\n"
+          "  (let ((st (run-step)))\n"
+          "    (fx+ (g/gestureevent-kind (g/gesturestep-event st)) (len (g/gesture-state-sha256 (g/gesturestep-state st))))))\n"
+          "(def u3-hash () -> i64 (g/gesture-state-hash (g/gesturestep-state (run-step))))\n"
+          "(def u3-sha56 () -> i64 (mix56 (g/gesture-state-sha256 (g/gesturestep-state (run-step)))))\n"))
+    ((equal name "ime")
+     (cat "(import os.ime :as ime)\n"
+          (digest-mix-src)
+          "(def- tap ((st ime/ImeState) (lbl str) (cid i64) (t0 i64) (s0 i64)) -> ime/ImeStep\n"
+          "  (let* ((idx (ime/ime-find-key-idx 360 800 (ime/imestate-layer st) lbl))\n"
+          "         (c (ime/ime-key-center-fp256 360 800 (ime/imestate-layer st) idx))\n"
+          "         (r1 (ime/ime-step-touch st (ime/make-ImeTouch s0 cid (at c 0) (at c 1) (ime/TOUCH-DOWN) t0 1))))\n"
+          "    (ime/ime-step-touch (ime/imestep-state r1)\n"
+          "                        (ime/make-ImeTouch (fx+ s0 1) cid (at c 0) (at c 1) (ime/TOUCH-UP) (fx+ t0 20) 1))))\n"
+          "(def- run-step () -> ime/ImeStep\n"
+          "  (let* ((s0 (ime/ime-open-at (ime/ime-init 360 800 1) 7 nil 100 1))\n"
+          "         (r1 (tap s0 \"SHF\" 1 200 2)))\n"
+          "    (tap (ime/imestep-state r1) \"A\" 2 300 4)))\n"
+          "(def u3-smoke () -> i64\n"
+          "  (let ((r (run-step)))\n"
+          "    (fx+ (ime/imeaction-char-code (ime/imestep-action r)) (len (ime/ime-state-sha256 (ime/imestep-state r))))))\n"
+          "(def u3-hash () -> i64 (ime/ime-state-hash (ime/imestep-state (run-step))))\n"
+          "(def u3-sha56 () -> i64 (mix56 (ime/ime-state-sha256 (ime/imestep-state (run-step)))))\n"))
+    ((equal name "widget_host")
+     (cat "(import os.widget_host :as wh)\n"
+          (digest-mix-src)
+          "(def- run-state () -> wh/WmState\n"
+          "  (let* ((s0 (wh/wm-init 800 600))\n"
+          "         (r1 (wh/wm-open-app s0 \"org.a\" \"Ed\" 1 1))\n"
+          "         (r2 (wh/wm-open-app (wh/wmresult-state r1) \"org.b\" \"Term\" 2 2))\n"
+          "         (rs (wh/wm-enter-split (wh/wmresult-state r2) (wh/wmresult-win-id r1) (wh/wmresult-win-id r2) 50))\n"
+          "         (rg (wh/wm-register-widget (wh/wmresult-state rs) \"com.clk\" \"Clk\" \"00:00\" \"UTC\" 0 (wh/WCAP-CLOCK) 4 60000 1))\n"
+          "         (pol (wh/wm-policy-make nil nil (list (wh/make-AppCapGrant \"com.clk\" (wh/WCAP-CLOCK)))))\n"
+          "         (rf (wh/wm-refresh-widget-with-policy (wh/wmresult-state rg) pol (wh/wmresult-win-id rg) \"12:34\" \"UTC\" 5000)))\n"
+          "    (wh/wmresult-state rf)))\n"
+          "(def u3-smoke () -> i64\n"
+          "  (let ((st (run-state))) (fx+ (wh/wm-app-window-count st) (len (wh/wm-state-sha256 st)))))\n"
+          "(def u3-hash () -> i64 (wh/wm-state-hash (run-state)))\n"
+          "(def u3-sha56 () -> i64 (mix56 (wh/wm-state-sha256 (run-state))))\n"))
+    (t
+     (cat "(import os.hal_virtio_media :as vm)\n"
+          (digest-mix-src)
+          "(def- run-all () -> (vec i64)\n"
+          "  (let* ((dig \"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\")\n"
+          "         (src (u8-vec-make 64 17))\n"
+          "         (sub (vm/vgpu-submit-damage (vm/vgpu-scanout-init 0 1 4 4 1) src 0 0 4 4 1 1 1 dig))\n"
+          "         (f1 (vm/vgpu-on-fence-resp (vm/vgpusubmitresult-state sub)\n"
+          "               (vm/vgpu-encode-ctrl-hdr (vm/VIRTIO-GPU-RESP-OK-NODATA) 1 (vm/vgpusubmitresult-transfer-fence-id sub) 0) 10 1))\n"
+          "         (f2 (vm/vgpu-on-fence-resp (vm/vgpufenceresult-state f1)\n"
+          "               (vm/vgpu-encode-ctrl-hdr (vm/VIRTIO-GPU-RESP-OK-NODATA) 1 (vm/vgpusubmitresult-scanout-fence-id sub) 0) 11 1))\n"
+          "         (f3 (vm/vgpu-on-fence-resp (vm/vgpufenceresult-state f2)\n"
+          "               (vm/vgpu-encode-ctrl-hdr (vm/VIRTIO-GPU-RESP-OK-NODATA) 1 (vm/vgpusubmitresult-flush-fence-id sub) 0) 12 2))\n"
+          "         (st (cat (vm/vinp-encode-raw-event (vm/EV-ABS) (vm/ABS-X) 16384)\n"
+          "                  (vm/vinp-encode-raw-event (vm/EV-KEY) (vm/BTN-TOUCH) 1)\n"
+          "                  (vm/vinp-encode-raw-event (vm/EV-KEY) 30 1)\n"
+          "                  (vm/vinp-encode-raw-event (vm/EV-SYN) (vm/SYN-REPORT) 0)))\n"
+          "         (ir (vm/vinp-feed-stream (vm/vinp-init 800 600 1) st 100 1))\n"
+          "         (s1 (vm/vsnd-set-params (vm/vsnd-init 0 1) t 4096 1024 0 2 (vm/VIRTIO-SND-PCM-FMT-S16) (vm/VIRTIO-SND-PCM-RATE-48000)))\n"
+          "         (s2 (vm/vsnd-prepare (vm/virtiosndctrlresult-state s1) t))\n"
+          "         (s3 (vm/vsnd-start (vm/virtiosndctrlresult-state s2) t))\n"
+          "         (rv1 (vm/vsnd-revoke-request (vm/virtiosndctrlresult-state s3) 10 8))\n"
+          "         (ok4 (vm/vsnd-encode-ctrl-status (vm/VIRTIO-SND-S-OK)))\n"
+          "         (rv2 (vm/vsnd-on-stop-resp (vm/virtiosndrevokereqresult-state rv1) ok4))\n"
+          "         (rv3 (vm/vsnd-on-release-resp (vm/virtiosndctrlresult-state rv2) ok4))\n"
+          "         (bd (vm/vgpufenceresult-binding-digest f3))\n"
+          "         (sm (fx+ (len bd) (fx+ (len (vm/virtioinputstep-events ir)) (vm/virtiosndrevokecompleteresult-completed-barrier-gen rv3))))\n"
+          "         (hs (fxxor (fxxor (vm/vgpu-state-hash (vm/vgpufenceresult-state f3)) (vm/vinp-state-hash (vm/virtioinputstep-state ir)))\n"
+          "                    (vm/vsnd-state-hash (vm/virtiosndrevokecompleteresult-state rv3))))\n"
+          "         (sh (mix56 (vm/virtio-media-sha256 (cat bd \":\" (str hs))))))\n"
+          "    (vec sm hs sh)))\n"
+          "(def u3-smoke () -> i64 (at (run-all) 0))\n"
+          "(def u3-hash () -> i64 (at (run-all) 1))\n"
+          "(def u3-sha56 () -> i64 (at (run-all) 2))\n"))))
+
+;; Expected deterministic smoke value for each Wave U3 module's live Wasm32 + native driver.
+(def- expected-smoke ((name str)) -> i64
+  (cond
+    ((equal name "raster_2d") 3136)
+    ((equal name "gestures") 67)
+    ((equal name "ime") 129)
+    ((equal name "widget_host") 66)
+    (t 76)))
+
+;; Pure --caps none Wasm32 export-c driver source for module name.
+(def- wasm-driver-src ((name str)) -> str
+  (cat (driver-core-src name)
+       "(export-c \"u3_smoke\" u3-smoke () -> i64)\n"
+       "(export-c \"u3_hash\" u3-hash () -> i64)\n"
+       "(export-c \"u3_sha56\" u3-sha56 () -> i64)\n"))
+
+;; Native x86-64 parity driver printing "PARITY:<smoke>:<hash>:<sha56>" for bit-exact comparison.
+(def- native-driver-src ((name str)) -> str
+  (cat (driver-core-src name)
+       "(def main () -> i64 !io\n"
+       "  (progn\n"
+       "    (print (cat \"PARITY:\" (str (u3-smoke)) \":\" (str (u3-hash)) \":\" (str (u3-sha56))))\n"
+       "    0))\n"))
+
+;; Node.js script instantiating a zero-import Wasm32 binary, asserting 0 imports, calling alien_lib_init
+;; if present, and printing "PARITY:<smoke>:<hash>:<sha56>".
+(def- node-runner-js () -> str
+  (cat "const fs = require('fs');\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "if (!WebAssembly.validate(bytes)) { console.error('invalid wasm'); process.exit(2); }\n"
+       "(async () => {\n"
+       "  const mod = await WebAssembly.compile(bytes);\n"
+       "  const imps = WebAssembly.Module.imports(mod);\n"
+       "  if (imps.length !== 0) { console.error('imports=' + imps.length); process.exit(3); }\n"
+       "  const inst = await WebAssembly.instantiate(mod, {});\n"
+       "  const e = inst.exports;\n"
+       "  if (typeof e.alien_lib_init === 'function') {\n"
+       "    const rc = Number(e.alien_lib_init());\n"
+       "    if (rc !== 0) { console.error('alien_lib_init rc=' + rc); process.exit(4); }\n"
+       "  }\n"
+       "  const sm = e.u3_smoke();\n"
+       "  const hs = e.u3_hash();\n"
+       "  const sh = e.u3_sha56();\n"
+       "  console.log('PARITY:' + sm.toString() + ':' + hs.toString() + ':' + sh.toString());\n"
+       "})().catch((err) => { console.error(err); process.exit(1); });\n"))
+
+;; Find next LF byte index at or after i in s[0..n).
+(def- find-eol ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte s i) 10) i)
+    (t (find-eol s (fx+ i 1) n))))
+
+;; Extract the PARITY:... line from stdout output.
+(def- find-parity-line-loop ((s str) (i i64) (n i64)) -> str
+  (cond
+    ((fx>= i n) "")
+    ((and (fx<= (fx+ i 7) n) (equal (sub s i (fx+ i 7)) "PARITY:"))
+     (let ((eol (find-eol s i n)))
+       (trim-line (sub s i eol))))
+    (t (find-parity-line-loop s (fx+ i 1) n))))
+
+;; Verify native check-only, wasm32 check-only, standalone lib wasm, live export-c wasm,
+;; and native-vs-Wasm32 Node.js execution + bit-exact hash/SHA-256 parity for one module.
+(def- check-one-module ((alien str) (node-bin (? str)) (runner-js str)
+                        (td str) (name str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (mod-src-path name))
+         (lib-wasm (cat td "/" name "_lib.wasm"))
+         (drv-src (cat td "/" name "_drv.aln"))
+         (nat-src (cat td "/" name "_nat.aln"))
+         (nat-bin (cat td "/" name "_nat_bin"))
+         (drv-wasm (cat td "/" name "_drv.wasm"))
+         (_1 (exec-ok (list alien "--lib-dir" "lib" "--caps" "none" "--check-only" "--file" src)
+                      (cat name " native --caps none")))
+         (_2 (exec-ok (list alien "--lib-dir" "lib" "--caps" "none" "--target" "wasm32-unknown-unknown"
+                            "--lib" "--check-only" "--file" src)
+                      (cat name " wasm32 --caps none")))
+         (_3 (exec-ok (list alien "-O2" "--lib-dir" "lib" "--caps" "none" "--target" "wasm32-unknown-unknown"
+                            "--lib" "--file" src "--out-obj" lib-wasm)
+                      (cat name " wasm32 --lib -O2")))
+         (lib-sz (verify-zero-import-wasm lib-wasm (cat name " lib")))
+         (_4 (need (sh/write-atomic drv-src (wasm-driver-src name) nil) (cat name ": write wasm driver")))
+         (_5 (exec-ok (list alien "-O2" "--lib-dir" "lib" "--caps" "none" "--target" "wasm32-unknown-unknown"
+                            "--lib" "--file" drv-src "--out-obj" drv-wasm)
+                      (cat name " wasm32 driver -O2")))
+         (drv-sz (verify-zero-import-wasm drv-wasm (cat name " driver")))
+         (_6 (need (sh/write-atomic nat-src (native-driver-src name) nil) (cat name ": write native driver")))
+         (_7 (exec-ok (list alien "-O2" "--lib-dir" "lib" "--file" nat-src "--bin" nat-bin)
+                      (cat name " native driver -O2")))
+         (nat-out (exec-capture (list nat-bin "--call" "main") (cat name " native run")))
+         (nat-par (find-parity-line-loop nat-out 0 (len nat-out)))
+         (exp-pfx (cat "PARITY:" (str (expected-smoke name)) ":"))
+         (_8 (need (and (fx>= (len nat-par) (len exp-pfx))
+                        (equal (sub nat-par 0 (len exp-pfx)) exp-pfx))
+                   (cat name ": unexpected native parity line: " nat-par))))
+    (if (null node-bin)
+      (progn
+        (print (cat "[SKIP] os." name " live wasm32 execution: node not found"))
+        t)
+      (let* ((wasm-out (exec-capture (list node-bin runner-js drv-wasm) (cat name " node wasm32 run")))
+             (wasm-par (find-parity-line-loop wasm-out 0 (len wasm-out)))
+             (_9 (need (equal nat-par wasm-par)
+                       (cat name ": native-vs-wasm32 parity mismatch: native=" nat-par
+                            " wasm32=" wasm-par))))
+        (progn
+          (print (cat "[PASS] os." name ": native+wasm32 --caps none ok; lib="
+                      (str lib-sz) " B, live=" (str drv-sz) " B (imports=0); Node.js " wasm-par))
+          t)))))
+
+;; Run all 5 Wave U3 module checks inside an isolated temporary directory.
+(def- run-all ((alien str) (node-bin (? str)) (runner-js str) (td str)
+               (mods (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null mods)
+    0
+    (progn
+      (check-one-module alien node-bin runner-js td (car mods))
+      (run-all alien node-bin runner-js td (cdr mods)))))
+
+;; CLI entrypoint for zero-import Wasm32 compilation + live Node.js parity verification of all 5 Wave U3 modules.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+         (node-bin (find-node))
+         (td (sh/mktemp-dir "os-ui-wasm-"))
+         (_ (need (stringp td) "mktemp-dir failed"))
+         (runner-js (cat td "/run_wasm.js"))
+         (_js (need (sh/write-atomic runner-js (node-runner-js) nil) "write runner js failed"))
+         (mods (list "raster_2d" "gestures" "ime" "widget_host" "hal_virtio_media"))
+         (r (xa-try (lambda () (run-all alien node-bin runner-js td mods))))
+         (_rm (sh/rm-rf td)))
+    (if (eq (at r 0) 'ok)
+      (if (null node-bin)
+        (progn (print "[SKIP] run_os_ui_wasm_test: node not found") 0)
+        (progn (print "OS_UI_WASM_TESTS_PASSED") (print "ALL_TESTS_PASSED") 0))
+      (error (cat "run_os_ui_wasm_test: " (str (at r 1)))))))

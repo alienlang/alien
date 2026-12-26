@@ -1,0 +1,143 @@
+;;; tests/os/ui/test_os_gestures.aln -- Headless unit suite for lib/os/ui_mods/gestures.aln.
+;;; Verifies tap, long-press, vertical scroll, fling & tick-rate-invariant momentum, two-finger
+;;; pinch zoom, mobile vs desktop EdgeZonePolicy disambiguation, lifecycle fences, and fail-closed guards.
+
+(import os.gestures :as g)
+
+;; Abort test suite on assertion failure with descriptive message.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_gestures FAIL: " msg))))
+
+;; Convenience helper constructing a TouchFrame from integer pixel coordinates.
+(def- tf ((seq i64) (cid i64) (px i64) (py i64) (phase i64) (tms i64) (mep i64)) -> g/TouchFrame
+  (g/make-TouchFrame seq cid (fxshl px 8) (fxshl py 8) phase tms mep))
+
+;; Test tap, long-press via clock tick, and two-finger pinch scale ratio.
+(def- test-tap-longpress-pinch () -> i64
+  (let* ((s0 (g/gesture-init 1))
+         ;; Tap within slop and <= 300ms
+         (r1 (g/gesture-step-touch s0 (tf 1 1 100 200 (g/TOUCH-DOWN) 1000 1)))
+         (r2 (g/gesture-step-touch (g/gesturestep-state r1) (tf 2 1 104 202 (g/TOUCH-UP) 1120 1)))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event r2)) (g/GEST-TAP)) "tap recognized"))
+         ;; Long-press triggered via gesture-step-tick at >= 500ms
+         (r3 (g/gesture-step-touch (g/gesturestep-state r2) (tf 3 2 150 250 (g/TOUCH-DOWN) 2000 1)))
+         (r4 (g/gesture-step-tick (g/gesturestep-state r3) 2520))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event r4)) (g/GEST-LONG-PRESS)) "long-press via tick"))
+         (r5 (g/gesture-step-touch (g/gesturestep-state r4) (tf 4 2 150 250 (g/TOUCH-UP) 2600 1)))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event r5)) (g/GEST-NONE)) "up after long-press is none"))
+         ;; Two-finger pinch: span doubles from 100 px to 200 px -> scale = 512 (2.0x)
+         (p1 (g/gesture-step-touch (g/gesturestep-state r5) (tf 5 10 100 300 (g/TOUCH-DOWN) 3000 1)))
+         (p2 (g/gesture-step-touch (g/gesturestep-state p1) (tf 6 11 200 300 (g/TOUCH-DOWN) 3010 1)))
+         (p3 (g/gesture-step-touch (g/gesturestep-state p2) (tf 7 11 300 300 (g/TOUCH-MOVE) 3030 1)))
+         (evp (g/gesturestep-event p3))
+         (_ (need (and (= (g/gestureevent-kind evp) (g/GEST-PINCH))
+                       (= (g/gestureevent-scale-fp256 evp) 512)
+                       (= (g/gestureevent-x-fp256 evp) (fxshl 200 8)))
+                  "two-finger pinch 2.0x scale and centroid")))
+    5))
+
+;; Test vertical scroll, fling, and exact tick-rate-invariant momentum draining.
+(def- test-scroll-fling-momentum () -> i64
+  (let* ((s0 (g/gesture-init 1))
+         (r1 (g/gesture-step-touch s0 (tf 1 1 180 400 (g/TOUCH-DOWN) 100 1)))
+         (r2 (g/gesture-step-touch (g/gesturestep-state r1) (tf 2 1 180 380 (g/TOUCH-MOVE) 110 1)))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event r2)) (g/GEST-SCROLL)) "scroll entered"))
+         (r3 (g/gesture-step-touch (g/gesturestep-state r2) (tf 3 1 180 340 (g/TOUCH-UP) 120 1)))
+         (evf (g/gesturestep-event r3))
+         (_ (need (and (= (g/gestureevent-kind evf) (g/GEST-FLING))
+                       (< (g/gestureevent-vy-fp256-ms evf) 0)
+                       (< (g/gestureevent-momentum-fp256 evf) 0))
+                  "upward fling recognized with negative vy and momentum"))
+         ;; Tick-rate invariance: one 16 ms tick == two 8 ms ticks
+         (fl-st (g/gesturestep-state r3))
+         (m16 (g/gesture-momentum-tick fl-st 16 136))
+         (m8a (g/gesture-momentum-tick fl-st 8 128))
+         (m8b (g/gesture-momentum-tick (g/gesturestep-state m8a) 8 136))
+         (dy16 (g/gestureevent-dy-fp256 (g/gesturestep-event m16)))
+         (dy8 (fx+ (g/gestureevent-dy-fp256 (g/gesturestep-event m8a))
+                   (g/gestureevent-dy-fp256 (g/gesturestep-event m8b))))
+         (_ (need (and (= dy16 dy8)
+                       (= (g/gesture-state-hash (g/gesturestep-state m16))
+                          (g/gesture-state-hash (g/gesturestep-state m8b)))
+                       (equal (g/gesture-state-sha256 (g/gesturestep-state m16))
+                              (g/gesture-state-sha256 (g/gesturestep-state m8b))))
+                  "momentum is exactly tick-rate-invariant across 16ms vs 2x8ms")))
+    4))
+
+;; Test configurable EdgeZonePolicy: mobile edges trigger swipe-back/shade, desktop policy scrolls cleanly.
+(def- test-edge-zone-policies-and-guards () -> i64
+  (let* (;; Mobile policy: left-edge swipe triggers GEST-SWIPE-BACK, top-edge triggers GEST-PULL-SHADE
+         (sm0 (g/gesture-init-with-policy 1 (g/gesture-policy-mobile)))
+         (sm1 (g/gesture-step-touch sm0 (tf 1 1 10 200 (g/TOUCH-DOWN) 100 1)))
+         (sm2 (g/gesture-step-touch (g/gesturestep-state sm1) (tf 2 1 90 200 (g/TOUCH-MOVE) 140 1)))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event sm2)) (g/GEST-SWIPE-BACK))
+                  "mobile policy triggers left-edge swipe-back"))
+         (sm3 (g/gesture-step-touch (g/gesturestep-state sm2) (tf 3 1 90 200 (g/TOUCH-UP) 160 1)))
+         (sm4 (g/gesture-step-touch (g/gesturestep-state sm3) (tf 4 2 100 10 (g/TOUCH-DOWN) 200 1)))
+         (sm5 (g/gesture-step-touch (g/gesturestep-state sm4) (tf 5 2 100 90 (g/TOUCH-MOVE) 240 1)))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event sm5)) (g/GEST-PULL-SHADE))
+                  "mobile policy triggers top-edge pull-shade"))
+         ;; Desktop policy: same top-edge drag does NOT hijack into shade; becomes normal scroll!
+         (sd0 (g/gesture-init-with-policy 1 (g/gesture-policy-desktop)))
+         (sd1 (g/gesture-step-touch sd0 (tf 1 1 100 10 (g/TOUCH-DOWN) 100 1)))
+         (sd2 (g/gesture-step-touch (g/gesturestep-state sd1) (tf 2 1 100 90 (g/TOUCH-MOVE) 140 1)))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event sd2)) (g/GEST-SCROLL))
+                  "desktop policy treats top-edge drag as normal scroll"))
+         ;; Lock fence blocks pre-fence replay even after unlock
+         (lk1 (g/gesture-set-locked-at (g/gesturestep-state sd2) t 200 10))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event lk1)) (g/GEST-CANCELLED))
+                  "locking cancels active desktop scroll"))
+         (lk2 (g/gesture-set-locked-at (g/gesturestep-state lk1) nil 300 20))
+         (rep (g/gesture-step-touch (g/gesturestep-state lk2) (tf 15 1 100 100 (g/TOUCH-DOWN) 250 1)))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event rep)) (g/GEST-CANCELLED))
+                  "pre-fence touch rejected after unlock"))
+         ;; Post-fence touch succeeds cleanly
+         (ok1 (g/gesture-step-touch (g/gesturestep-state rep) (tf 21 1 100 100 (g/TOUCH-DOWN) 310 1)))
+         (ok2 (g/gesture-step-touch (g/gesturestep-state ok1) (tf 22 1 100 100 (g/TOUCH-UP) 350 1)))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event ok2)) (g/GEST-TAP))
+                  "post-fence touch accepted after unlock")))
+    6))
+
+;; Regression test for GPT M2: gesture-resync / gesture-resync-at advance time and seq fences so
+;; queued pre-resync DOWN/UP frames at t=200/201 after resync at t=300 never emit a tap.
+(def- test-resync-fence-regression () -> i64
+  (let* ((s0 (g/gesture-init 1))
+         ;; Latch ambiguous-stream via duplicate DOWN on contact 1 at t=100/110
+         (d1 (g/gesture-step-touch s0 (tf 1 1 100 100 (g/TOUCH-DOWN) 100 1)))
+         (d2 (g/gesture-step-touch (g/gesturestep-state d1) (tf 2 1 100 100 (g/TOUCH-DOWN) 110 1)))
+         (_ (need (and (= (g/gestureevent-kind (g/gesturestep-event d2)) (g/GEST-CANCELLED))
+                       (g/gesturestate-ambiguous-stream (g/gesturestep-state d2)))
+                  "duplicate down latches ambiguous-stream"))
+         ;; Resync at t=300 advances time fence to 300 and seq fence to >= 2
+         (rs (g/gesture-resync (g/gesturestep-state d2) 300))
+         (_ (need (and (= (g/gestureevent-kind (g/gesturestep-event rs)) (g/GEST-CANCELLED))
+                       (not (g/gesturestate-ambiguous-stream (g/gesturestep-state rs)))
+                       (= (g/gesturestate-fence-time-ms (g/gesturestep-state rs)) 300)
+                       (= (g/gesturestate-fence-seq (g/gesturestep-state rs)) 2))
+                  "gesture-resync clears ambiguity and advances fences"))
+         ;; Queued pre-resync DOWN/UP at t=200/201 MUST be rejected and NEVER emit GEST-TAP
+         (q1 (g/gesture-step-touch (g/gesturestep-state rs) (tf 3 5 120 120 (g/TOUCH-DOWN) 200 1)))
+         (q2 (g/gesture-step-touch (g/gesturestep-state q1) (tf 4 5 120 120 (g/TOUCH-UP) 201 1)))
+         (_ (need (and (= (g/gestureevent-kind (g/gesturestep-event q1)) (g/GEST-CANCELLED))
+                       (= (g/gestureevent-kind (g/gesturestep-event q2)) (g/GEST-CANCELLED)))
+                  "queued pre-resync DOWN/UP at t=200/201 rejected"))
+         ;; Fenced gesture-resync-at also blocks pre-fence sequence even with post-fence time
+         (rs2 (g/gesture-resync-at (g/gesturestep-state q2) 300 50))
+         (q3 (g/gesture-step-touch (g/gesturestep-state rs2) (tf 49 6 120 120 (g/TOUCH-DOWN) 310 1)))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event q3)) (g/GEST-CANCELLED))
+                  "pre-fence seq after gesture-resync-at rejected"))
+         ;; Post-resync DOWN/UP after both fences succeeds cleanly
+         (ok1 (g/gesture-step-touch (g/gesturestep-state q3) (tf 51 6 120 120 (g/TOUCH-DOWN) 310 1)))
+         (ok2 (g/gesture-step-touch (g/gesturestep-state ok1) (tf 52 6 120 120 (g/TOUCH-UP) 350 1)))
+         (_ (need (= (g/gestureevent-kind (g/gesturestep-event ok2)) (g/GEST-TAP))
+                  "post-resync DOWN/UP emits tap cleanly")))
+    5))
+
+;; Entrypoint running all os.gestures headless tests.
+(def main () -> i64 !io
+  (let ((n (fx+ (fx+ (test-tap-longpress-pinch) (test-scroll-fling-momentum))
+                (fx+ (test-edge-zone-policies-and-guards) (test-resync-fence-regression)))))
+    (progn
+      (print (cat "test_os_gestures: " (str n) " checks ok"))
+      (print "ALL_TESTS_PASSED")
+      0)))

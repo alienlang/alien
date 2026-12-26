@@ -5225,7 +5225,7 @@
     (sec "bmp_checked" '((rat run-checked-codec "bmp_checked" "tests/stdlib/media/bmp_checked_test.aln" "BMP_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "media" run-media)))
 
-;; Section rows, part 13 of 13: Wave U1 headless OS service libraries (lib/os/svc_mods/).
+;; Section rows, part 13 of 13: Wave U1 & U3 headless OS libraries (lib/os/svc_mods/, ui_mods/, virtio_mods/).
 (def- section-rows-11 () (!io !fs !exec !dyn)
   (list
     (sec "os_svc" '((ra run-modes "os.calendar headless suite" "tests/os/svc/test_os_calendar.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
@@ -5234,7 +5234,14 @@
       (ra run-modes "os.power_thermal headless suite" "tests/os/svc/test_os_power_thermal.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
       (ra run-modes "os.vt100 headless suite" "tests/os/svc/test_os_vt100.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
       (r run-marker-check "os.svc zero-import wasm32 -O2 + --caps none gate"
-        ("build/alien-run" "--lib-dir" "lib" "tests/os/svc/run_os_svc_wasm_test.aln") nil "OS_SVC_WASM_TESTS_PASSED")))))
+        ("build/alien-run" "--lib-dir" "lib" "tests/os/svc/run_os_svc_wasm_test.aln") nil "OS_SVC_WASM_TESTS_PASSED")))
+    (sec "os_ui" '((ra run-modes "os.raster_2d headless suite" "tests/os/ui/test_os_raster_2d.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
+      (ra run-modes "os.gestures headless suite" "tests/os/ui/test_os_gestures.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
+      (ra run-modes "os.ime headless suite" "tests/os/ui/test_os_ime.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
+      (ra run-modes "os.widget_host headless suite" "tests/os/ui/test_os_widget_host.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
+      (ra run-modes "os.hal_virtio_media headless suite" "tests/os/ui/test_os_hal_virtio_media.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
+      (r run-marker-check "os.ui zero-import wasm32 -O2 + --caps none gate"
+        ("build/alien-run" "--lib-dir" "lib" "tests/os/ui/run_os_ui_wasm_test.aln") nil "OS_UI_WASM_TESTS_PASSED")))))
 
 ;; Runs tests/stdlib/net/x509_<name>_test.aln for AArch64 -O2 under qemu-aarch64 using its main-a64 entrypoint.
 (def run-x509-a64-call ((repo-dir str) (alien str) (tmp-dir str) (name str) (marker str) (tally (pair i64 i64)))
@@ -5498,7 +5505,7 @@
     "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
-    "snappy_checked" "sqlite_checked" "stack_depth" "os_svc"))
+    "snappy_checked" "sqlite_checked" "stack_depth" "os_svc" "os_ui"))
 
 ;; True iff every section argument in xs is a recognized section name (O(S + A)).
 (def all-valid-sections-p (xs) (!io !fs !exec !dyn)
@@ -5549,7 +5556,7 @@
     "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
     "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
-    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "os_svc"))
+    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "os_svc" "os_ui"))
 
 ;; Expand umbrella aliases ("all", "dw") into individual section names, deduplicating in deterministic order.
 (def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)

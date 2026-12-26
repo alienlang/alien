@@ -4798,6 +4798,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib --lib-dir examples/alien_os/desktop tests/os/desktop/run_os_desktop_ui_model_test.aln
 	build/alien-run --lib-dir lib tests/os/desktop/run_os_pkg_verify_wasm_test.aln
 	build/alien-run --lib-dir lib tests/os/svc/run_os_svc_wasm_test.aln
+	build/alien-run --lib-dir lib tests/os/ui/run_os_ui_wasm_test.aln
 	build/alien-run --lib-dir lib tests/os/fs/run_alienfs_desktop_sync_test.aln
 
 # Run the AlienOS /os/ Wasm32 interactive demo suite (pure properties, compiled wasm32-web E2E, Capstone V2/V2.1
