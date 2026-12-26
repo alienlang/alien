@@ -4022,20 +4022,28 @@
       (rat run-wasm32-compact-strict "archive_wasm32" "tests/stdlib/codec/archive_wasm32_test.aln" ("--strict-types" "--caps" "io") "ARCHIVE_WASM32_OK")
       (ra run-modes "archive 100 MiB tar.gz & zip bombs rejected in < 5 ms" "tests/stdlib/codec/archive_bomb_time.aln" ("--strict-types" "--caps" "io")
         "ARCHIVE_BOMB_OK" (o1 o2))))
-    ;; Section sql: zero-caps compile check of sql, its pure suite in every mode and on AArch64, and the DoS guard.
-    (sec "sql" '((rat run-pdf-compiles ("store.sql"))
-      (ra run-modes "sql --strict-types --caps none" "tests/stdlib/data/sql_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-a64-file nil "[SKIP] sql --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found" "sql_a64" "sql build aarch64-linux -O2"
-        ("-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux") "tests/stdlib/data/sql_test.aln"
-        "sql --strict-types --caps none aarch64-linux -O2 (qemu)" "main" "ALL_TESTS_PASSED")
-      (ra run-modes "sql 500-term UNION, UNION ALL/UNION and UNION ALL/EXCEPT each in < 2.5 s, 16k aggregate calls rejected in < 1 s"
-        "tests/stdlib/data/sql_dos_time.aln" ("--strict-types" "--caps" "io") "SQL_DOS_OK" (o1 o2))))
+    (section-row-sql)
     ;; Compile webauth & webauth_jwks with no capabilities, then run the RFC, JWKS, and rejection vectors.
     (sec "webauth" '((rat run-pdf-compiles ("webauth_jwks" "webauth"))
       (ra run-modes "webauth --strict-types --caps none" "tests/webauth_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "webauth" "tests/webauth_test.aln")
       (ra run-modes "webauth_jwks --strict-types --caps none" "tests/crypto/webauth_jwks_test.aln" strict "WEBAUTH_JWKS_ALL_PASSED" all)
       (rat run-crypto-suite-a64 "webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))))
+
+;; Section sql: zero-caps compile + opt-fallback checks, pure sql & Wave-8S sql_text suites (native/AArch64/Wasm32 compact), and DoS guard.
+(def- section-row-sql () (!io !fs !exec !dyn)
+  (sec "sql" '((rat run-pdf-compiles ("store.sql" "store.sql_text"))
+    (ra run-opt-fallback-dual "store.sql_text" "lib/store/sql_text.aln")
+    (ra run-modes "sql --strict-types --caps none" "tests/stdlib/data/sql_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-a64-file nil "[SKIP] sql --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found" "sql_a64" "sql build aarch64-linux -O2"
+      ("-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux") "tests/stdlib/data/sql_test.aln"
+      "sql --strict-types --caps none aarch64-linux -O2 (qemu)" "main" "ALL_TESTS_PASSED")
+    (ra run-modes "sql_text_w8s Wave-8S SWAR/UTF-8/LIKE/REPLACE/O(1)-stack parity --strict-types --caps none"
+      "tests/stdlib/data/sql_text_w8s_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "sql_text_w8s" "tests/stdlib/data/sql_text_w8s_test.aln")
+    (rat run-pure-wasm32-compact "sql_text_w8s" "tests/stdlib/data/sql_text_w8s_test.aln")
+    (ra run-modes "sql 500-term UNION, UNION ALL/UNION and UNION ALL/EXCEPT each in < 2.5 s, 16k aggregate calls rejected in < 1 s"
+      "tests/stdlib/data/sql_dos_time.aln" ("--strict-types" "--caps" "io") "SQL_DOS_OK" (o1 o2)))))
 
 ;; Section http1: zero-caps compile check of http1, pure RFC 9110/9112 + Wave-8C suites, heap bounds, and http1_checked.
 (def- http1-section-row () (!io !fs !exec !dyn)

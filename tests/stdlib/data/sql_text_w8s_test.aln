@@ -1,0 +1,424 @@
+;;; Wave-8S differential, carry-free 8B SWAR, UTF-8, LIKE/REPLACE boundary, and O(1)-stack Wasm32 parity test for store.sql_text.
+
+(import store.sql_text :as st)
+
+;; Raises on failed assertion so every backend exits non-zero on mismatch.
+(def- assert-eq ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "sql_text_w8s_test FAIL: " msg))))
+
+;; Converts a binary byte string to lowercase hex.
+(def- hex-str ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex-str s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Repeats string s k times into out.
+(def- rep-str ((s str) (k i64) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (rep-str s (fx- k 1) (strbuf-push-str! out s))))
+
+;; Appends a length-prefixed string "<len>:<bytes>;" to out for unambiguous digest serialization.
+(def- push-lstr ((out !strbuf) (s str)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! out (str (len s))) 58) s) 59))
+
+;; Appends an integer followed by ';' to out.
+(def- push-int ((out !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! out (str v)) 59))
+
+;; Tail-recursively appends list elements followed by ']' to out.
+(def- push-slist-go ((out !strbuf) (xs (list str))) -> !strbuf
+  (if (null xs) (strbuf-push-byte! out 93) (push-slist-go (push-lstr out (car xs)) (cdr xs))))
+
+;; Appends a tagged list of strings "[<len>:<s0>;...]" to out.
+(def- push-slist ((out !strbuf) (xs (list str))) -> !strbuf
+  (push-slist-go (strbuf-push-byte! out 91) xs))
+
+;; Reference scalar ASCII case conversion for direct differential verification.
+(def- ref-case ((s str) (i i64) (n i64) (down bool) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (let* ((c (byte s i))
+           (c2 (cond
+                 ((and down (fx>= c 65) (fx<= c 90)) (fx+ c 32))
+                 ((and (not down) (fx>= c 97) (fx<= c 122)) (fx- c 32))
+                 (t c))))
+      (ref-case s (fx+ i 1) n down (strbuf-push-byte! out c2)))))
+
+;; Reference scalar SQLITE_SKIP_UTF8 character length at byte i.
+(def- ref-clen ((s str) (i i64) (n i64)) -> i64
+  (if (fx< (byte s i) 192) 1 (ref-scont s (fx+ i 1) n i)))
+
+;; Reference scalar continuation-byte skipper returning length from base i0.
+(def- ref-scont ((s str) (i i64) (n i64) (i0 i64)) -> i64
+  (if (and (fx< i n) (fx= (fxand (byte s i) 192) 128)) (ref-scont s (fx+ i 1) n i0) (fx- i i0)))
+
+;; Reference scalar character counter (stop0=t stops at NUL, stop0=nil includes NUL).
+(def- ref-ccnt ((s str) (i i64) (n i64) (k i64) (stop0 bool)) -> i64
+  (if (or (fx>= i n) (and stop0 (fx= (byte s i) 0))) k
+    (ref-ccnt s (fx+ i (ref-clen s i n)) n (fx+ k 1) stop0)))
+
+;; Reference scalar skip-chars (stops at NUL or k <= 0).
+(def- ref-skip ((s str) (i i64) (n i64) (k i64)) -> i64
+  (if (or (fx<= k 0) (fx>= i n) (fx= (byte s i) 0)) i
+    (ref-skip s (fx+ i (ref-clen s i n)) n (fx- k 1))))
+
+;; Reference scalar single-byte occurrence counter.
+(def- ref-count-byte ((s str) (b i64) (i i64) (n i64) (k i64)) -> i64
+  (if (fx>= i n) k (ref-count-byte s b (fx+ i 1) n (if (fx= (byte s i) b) (fx+ k 1) k))))
+
+;; Sweeps byte b (0..255) across 8B SWAR lanes 0..7 and word boundary 7/8 (lane 8) with neutral "0" pad and 8B trim core.
+(def- sweep-lane ((b i64) (lane i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (fx>= lane 9)
+    (values (strbuf-to-str out) cnt)
+    (let* ((pref (rep-str "0" lane (strbuf-new 10)))
+           (suff (rep-str "0" (fx- 16 lane) (strbuf-new 18)))
+           (s (cat pref (bytes-byte b) suff))
+           (n (len s))
+           (u-got (st/ascii-case s nil))
+           (u-ref (ref-case s 0 n nil (strbuf-new n)))
+           (d-got (st/ascii-case s t))
+           (d-ref (ref-case s 0 n t (strbuf-new n)))
+           (_ (assert-eq (equal u-got u-ref) (cat "upcase b=" (str b) " lane=" (str lane))))
+           (_ (assert-eq (equal d-got d-ref) (cat "downcase b=" (str b) " lane=" (str lane))))
+           (c0 (st/char-count s 0 n 0))
+           (c0r (ref-ccnt s 0 n 0 t))
+           (ca (st/char-count-all s 0 n 0))
+           (car0 (ref-ccnt s 0 n 0 nil))
+           (sk (st/skip-chars s 0 n 12))
+           (skr (ref-skip s 0 n 12))
+           (_ (assert-eq (and (fx= c0 c0r) (fx= ca car0) (fx= sk skr)) (cat "utf8 b=" (str b) " lane=" (str lane))))
+           (kb (bytes-byte b))
+           (oc (st/count-occ s kb 0 0))
+           (ocr (ref-count-byte s b 0 n 0))
+           (_ (assert-eq (fx= oc ocr) (cat "count-occ b=" (str b) " lane=" (str lane))))
+           (core (if (fx= b 90) "WWWWWWWW" "ZZZZZZZZ"))
+           (pad (rep-str kb lane (strbuf-new 10)))
+           (tr (st/trim-span (cat pad core pad) kb 1))
+           (_ (assert-eq (equal tr core) (cat "trim b=" (str b) " lane=" (str lane))))
+           (s-flip (cat pref (bytes-byte (fxxor b 32)) suff))
+           (lk (if (or (fx= b 37) (fx= b 95) (fx= (fxxor b 32) 37) (fx= (fxxor b 32) 95))
+                 0
+                 (st/like-match-eval s s-flip "")))
+           (want-lk
+             (cond
+               ((or (fx= b 37) (fx= b 95) (fx= (fxxor b 32) 37) (fx= (fxxor b 32) 95)) 0)
+               ((or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))) 1)
+               (t 0)))
+           (_ (assert-eq (fx= lk want-lk) (cat "like-flip b=" (str b) " lane=" (str lane))))
+           ((o1 !strbuf) (push-int (push-int (push-int (push-int (push-lstr (push-lstr (push-lstr out u-got) d-got) tr) c0) ca) sk) (fx+ (fxshl oc 2) lk))))
+      (sweep-lane b (fx+ lane 1) o1 (fx+ cnt 1)))))
+
+;; Runs exhaustive 256-byte x 9-lane SWAR sweep (2,304 lane-byte vectors).
+(def- sweep-all-bytes ((b i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (fx>= b 256) (values (strbuf-to-str out) cnt)
+    (bind (chunk c2) (sweep-lane b 0 (strbuf-new 512) cnt)
+      (sweep-all-bytes (fx+ b 1) (strbuf-push-str! out chunk) c2))))
+
+;; Explicit scalar-tail sweep across lengths 0..15 for ascii-case, utf8, skip-chars, count-occ, trim-span, and ci-eq-at.
+(def- check-scalar-tail-len ((ln i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (fx>= ln 16)
+    (values (strbuf-to-str out) cnt)
+    (let* ((s-lo (if (fx= ln 0) "" (cat (rep-str "0" (fx- ln 1) (strbuf-new 16)) "a")))
+           (s-up (if (fx= ln 0) "" (cat (rep-str "0" (fx- ln 1) (strbuf-new 16)) "A")))
+           (u (st/ascii-case s-lo nil))
+           (d (st/ascii-case s-up t))
+           (u0 (st/ascii-case s-up nil))
+           (d0 (st/ascii-case s-lo t))
+           (_ (assert-eq (and (equal u s-up) (equal d s-lo) (equal u0 s-up) (equal d0 s-lo)) (cat "tail case ln=" (str ln))))
+           (c0 (st/char-count s-lo 0 ln 0))
+           (ca (st/char-count-all s-lo 0 ln 0))
+           (sk (st/skip-chars s-lo 0 ln (if (fx> ln 3) (fx- ln 2) ln)))
+           (oc (st/count-occ s-lo "a" 0 0))
+           (tr-l (st/trim-span s-lo "0" 2))
+           (tr-r (st/trim-span (if (fx= ln 0) "" (cat "a" (rep-str "0" (fx- ln 1) (strbuf-new 16)))) "0" 3))
+           (tr-all (st/trim-span (rep-str "0" ln (strbuf-new 16)) "0" 1))
+           (lk1 (st/like-match-eval s-lo s-up ""))
+           (lk0 (if (fx= ln 0) 0 (st/like-match-eval s-lo (cat (rep-str "0" (fx- ln 1) (strbuf-new 16)) "b") "")))
+           (_ (assert-eq (and (fx= c0 ln) (fx= ca ln) (fx= oc (if (fx= ln 0) 0 1)) (fx= lk1 1) (fx= lk0 0) (equal tr-all ""))
+                         (cat "tail ops ln=" (str ln))))
+           ((o1 !strbuf) (push-int (push-int (push-int (push-int (push-int
+                           (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr out u) d) tr-l) tr-r) tr-all)
+                           c0) ca) sk) oc) (fx+ (fxshl lk1 1) lk0))))
+      (check-scalar-tail-len (fx+ ln 1) o1 (fx+ cnt 1)))))
+
+;; 20 adjacent byte pairs engineered to trap intra-word SWAR carries across offsets 0/1..6/7, 7/8, and 8/9.
+(def- carry-pairs () -> (list (pair i64 i64))
+  (list (cons 0 0) (cons 0 127) (cons 127 0) (cons 127 128) (cons 128 127)
+        (cons 128 128) (cons 255 0) (cons 0 255) (cons 255 255) (cons 254 1)
+        (cons 64 65) (cons 90 91) (cons 96 97) (cons 122 123) (cons 192 128)
+        (cons 195 169) (cons 191 192) (cons 97 128) (cons 128 97) (cons 37 95)))
+
+;; Exercises one carry-trap pair (a, b) at every offset 0..8 (18B total) across case, UTF-8, count, trim, and LIKE.
+(def- check-carry-at ((a i64) (b i64) (off i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (fx>= off 9) (values (strbuf-to-str out) cnt)
+    (let* ((pref (rep-str "0" off (strbuf-new 10)))
+           (suff (rep-str "0" (fx- 16 off) (strbuf-new 18)))
+           (pair-ab (cat (bytes-byte a) (bytes-byte b)))
+           (s (cat pref pair-ab suff))
+           (n (len s))
+           (u (st/ascii-case s nil))
+           (d (st/ascii-case s t))
+           (c0 (st/char-count s 0 n 0))
+           (ca (st/char-count-all s 0 n 0))
+           (sk (st/skip-chars s 0 n (fx+ off 9)))
+           (oc (st/count-occ s (bytes-byte a) 0 0))
+           (tr0 (st/trim-span s "0" 1))
+           (tr-ab (st/trim-span (cat pair-ab "00000000" pair-ab) pair-ab 1))
+           (s-flip (cat pref (bytes-byte (fxxor a 32)) (bytes-byte (fxxor b 32)) suff))
+           (lk-ev (st/like-match-eval s s-flip ""))
+           (lk-ref (if (st/like-match s n s-flip n "" 0 0 -1 0) 1 0))
+           (_ (assert-eq (and (equal u (ref-case s 0 n nil (strbuf-new n)))
+                              (equal d (ref-case s 0 n t (strbuf-new n)))
+                              (fx= c0 (ref-ccnt s 0 n 0 t))
+                              (fx= ca (ref-ccnt s 0 n 0 nil))
+                              (fx= sk (ref-skip s 0 n (fx+ off 9)))
+                              (fx= oc (ref-count-byte s a 0 n 0))
+                              (equal tr0 pair-ab)
+                              (fx= lk-ev lk-ref))
+                         (cat "carry trap a=" (str a) " b=" (str b) " off=" (str off))))
+           ((o1 !strbuf) (push-int (push-int (push-int (push-int (push-int
+                           (push-lstr (push-lstr (push-lstr (push-lstr out u) d) tr0) tr-ab)
+                           c0) ca) sk) oc) lk-ev)))
+      (check-carry-at a b (fx+ off 1) o1 (fx+ cnt 1)))))
+
+;; Sweeps all 20 carry-trap pairs across offsets 0..8 (180 vectors).
+(def- check-carries ((ps (list (pair i64 i64))) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (null ps) (values (strbuf-to-str out) cnt)
+    (bind (chunk c2) (check-carry-at (car (car ps)) (cdr (car ps)) 0 (strbuf-new 512) cnt)
+      (check-carries (cdr ps) (strbuf-push-str! out chunk) c2))))
+
+;; Records one LIKE evaluation case into out.
+(def- rec-like ((s str) (p str) (esc str) (out !strbuf)) -> !strbuf
+  (let ((ev (st/like-match-eval s p esc))
+        (lm (if (st/like-match s (len s) p (len p) esc 0 0 -1 0) 1 0)))
+    (push-int (push-int (strbuf-push-byte! out 76) ev) lm)))
+
+;; Exercises LIKE edge cases: empty, wildcards, escapes, UTF-8, dangling escape, overlap, and high bytes.
+(def- check-like-cases ((xs (list (vec str))) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (null xs) (values (strbuf-to-str out) cnt)
+    (let ((v (car xs)))
+      (check-like-cases (cdr xs) (rec-like (at v 0) (at v 1) (at v 2) out) (fx+ cnt 1)))))
+
+;; Constructs a 2-byte string from raw byte values (ASCII-only test source).
+(def- b2 ((a i64) (b i64)) -> str (cat (bytes-byte a) (bytes-byte b)))
+
+;; Constructs a 3-byte string from raw byte values.
+(def- b3 ((a i64) (b i64) (c i64)) -> str (cat (bytes-byte a) (bytes-byte b) (bytes-byte c)))
+
+;; Constructs a 4-byte string from raw byte values.
+(def- b4 ((a i64) (b i64) (c i64) (d i64)) -> str (cat (bytes-byte a) (bytes-byte b) (bytes-byte c) (bytes-byte d)))
+
+;; Comprehensive LIKE test matrix (exact, prefix, suffix, prefix+suffix, multi-seg, escape, _, UTF-8, high-byte traps).
+(def- like-matrix () -> (list (vec str))
+  (let ((ea (b2 195 169)) (tok (b3 230 157 177)) (rck (b4 240 159 154 128))
+        (c1s (rep-str (bytes-byte 193) 8 (strbuf-new 8)))
+        (e1s (rep-str (bytes-byte 225) 8 (strbuf-new 8))))
+    (list
+      (vec "" "" "") (vec "a" "" "") (vec "" "%" "") (vec "abc" "%" "") (vec "abc" "%%%" "")
+      (vec "" "" "!") (vec "a" "" "!") (vec "HelloWorld" "%" "!") (vec "HelloWorld" "%%" "!") (vec "%" "%" "%")
+      (vec "" "_" "") (vec "a" "_" "") (vec ea "_" "") (vec rck "_" "")
+      (vec "HelloWorld" "helloworld" "") (vec "HelloWorld" "HELLO%" "") (vec "HelloWorld" "%WORLD" "")
+      (vec "HelloWorld" "hello%world" "") (vec "HelloWorld" "hello%x%world" "") (vec "HelloWorld" "%oWo%" "")
+      (vec "a" "a%a" "") (vec "aa" "a%a" "") (vec "aba" "a%a" "") (vec "a" "%a%a%" "") (vec "aa" "%a%a%" "")
+      (vec "0123456789ABCDEF" "0123456789abcdef" "") (vec "0123456789ABCDEF" "01234567%" "")
+      (vec "0123456789ABCDEF" "%89abcdef" "") (vec "0123456789ABCDEF" "01234567%89abcdef" "")
+      (vec c1s e1s "") (vec "@@@@@@@@" "````````" "") (vec "[[[[[[[[" "{{{{{{{{" "")
+      (vec ea (cat (bytes-byte 195) "%") "") (vec "100%done" "100!%done" "!") (vec "100_done" "100!_done" "!")
+      (vec "abc" "abc!" "!") (vec "abc" "%!" "!") (vec "abc" "a_!" "!")
+      (vec "%" "%%" "%") (vec "%xyz" "%%%" "%") (vec "a%b" "a%%b" "%") (vec "_" "__" "_")
+      (vec (cat "a" ea "%b") (cat "a" ea ea "%b") ea) (vec "a%b%c%d" "%A%b%C%d" "")
+      (vec "a_b_c_d" "A_B_C_D" "") (vec "aXbYcZd" "a_b_c_d" "") (vec (cat "a" ea "b" tok "c") "a_b_c" "")
+      (vec "HelloWorld" "helloworld" "!") (vec "HelloWorld" "HELLO%" "!")
+      (vec "HelloWorld" "%WORLD" "!") (vec "HelloWorld" "hello%world" "!")
+      (vec "a_b_cz" "%a%b%!z" "!") (vec "abaz" "%a%a%!z" "!")
+      (vec (cat ea "a%") (cat ea "a" (bytes-byte 169) "%") (bytes-byte 169)))))
+
+;; Records one replace-eval case into out.
+(def- rec-rep ((xs str) (ys str) (zs str) (lim i64) (out !strbuf)) -> !strbuf
+  (bind (ok r) (st/replace-eval xs ys zs lim)
+    (push-lstr (push-int (strbuf-push-byte! out 82) (if ok 1 0)) r)))
+
+;; Exercises replace-eval, substr-eval, instr-eval, trim-span, trim-left/right, char-list, and split-on edge cases.
+(def- check-ops-matrix ((out !strbuf) (cnt i64)) -> (values str i64)
+  (let* ((ea (b2 195 169)) (nbsp (b2 194 160)) (tok (b3 230 157 177))
+         (rck (b4 240 159 154 128)) (nul (bytes-byte 0)) (cont (bytes-byte 128))
+         ((o1 !strbuf) (rec-rep "abcdef" "" "X" 6 out))
+         ((o2 !strbuf) (rec-rep "abcdef" "" "X" 5 o1))
+         ((o3 !strbuf) (rec-rep "abcdef" "z" "XXX" 6 o2))
+         ((o4 !strbuf) (rec-rep "abcdef" "z" "XXX" 5 o3))
+         ((o5 !strbuf) (rec-rep "aaa" "a" "" 0 o4))
+         ((o6 !strbuf) (rec-rep "aaa" "a" "" -1 o5))
+         ((o7 !strbuf) (rec-rep "a'b'c'" "'" "''" 9 o6))
+         ((o8 !strbuf) (rec-rep "a'b'c'" "'" "''" 8 o7))
+         ((o9 !strbuf) (rec-rep "http://a http://b" "http://" "https://" 19 o8))
+         ((o10 !strbuf) (rec-rep "http://a http://b" "http://" "https://" 18 o9))
+         (t1 (st/trim-span ea (bytes-byte 195) 1))
+         (t2 (st/trim-span "        hello        " " " 1))
+         (t3 (st/trim-span "        hello        " " " 2))
+         (t4 (st/trim-span "        hello        " " " 3))
+         (t5 (st/trim-span "        " " " 1))
+         (t6 (st/trim-span "clean_str" " " 1))
+         (t7 (st/trim-span (cat nbsp " " ea "hello" ea " " nbsp) (cat " " nbsp ea) 1))
+         (s1 (st/substr-eval "abcdefghijklmno" 3 8))
+         (s2 (st/substr-eval "abcdefghijklmno" -5 4))
+         (s3 (st/substr-eval "abcdefghijklmno" 10 -4))
+         (s4 (st/substr-eval (cat "a" ea tok rck "z") 2 3))
+         (s5 (st/substr-eval (cat "abc" nul "def") 1 10))
+         (i1 (st/instr-eval (cat "0123456789" ea tok "TARGET") "TARGET"))
+         (i2 (st/instr-eval (cat "abc" nul "defX") "X"))
+         (i3 (st/instr-eval "abcdef" ""))
+         (sp1 (st/split-on "a,b,,c," "," 0 nil))
+         (sp2 (st/split-on "a::b::c" "::" 0 nil))
+         (sp3 (st/split-on "abc" "" 0 nil))
+         (cl (st/char-list (cat "a" ea tok) 0 6 nil))
+         (tl (st/trim-left (cat "  " ea "x") 0 5 (list " " ea)))
+         (tr (st/trim-right (cat "x" ea "  ") 0 5 (list " " ea)))
+         (n-over (st/char-count (cat "abc" nul "def") 0 100 0))
+         (sk-over (st/skip-chars (cat "abc" nul "def") 0 100 2))
+         (c-lead7 (st/char-count-all (cat "abcdefg" ea "0123456789") 0 19 0))
+         (c-lone0 (st/char-count-all (cat cont cont "0123456789abcdef") 0 18 0))
+         (c-lone3 (st/char-count-all (cat "abc" cont "0123456789abcdef") 0 20 0))
+         ((o11 !strbuf)
+          (push-int (push-int (push-int (push-int (push-int (push-int (push-int (push-int (push-int (push-int
+            (push-slist (push-slist (push-slist (push-slist
+              (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr
+                (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr o10 t1) t2) t3) t4) t5) t6) t7)
+                s1) s2) s3) s4) s5)
+              sp1) sp2) sp3) cl)
+            i1) i2) i3) tl) tr) n-over) sk-over) c-lead7) c-lone0) c-lone3)))
+    (values (strbuf-to-str o11) (fx+ cnt 36))))
+
+;; Builds cs for GPT M1 witness: [128, 195] ++ concat([195] ++ [129]^k for k = lo..hi).
+(def- build-m1-cs ((k i64) (hi i64) (c195 str) (c129 str) (sb !strbuf)) -> str
+  (if (fx> k hi) (strbuf-to-str sb)
+    (build-m1-cs (fx+ k 1) hi c195 c129 (strbuf-push-str! (strbuf-push-str! sb c195) (rep-str c129 k (strbuf-new k))))))
+
+;; Repeats a <= 4096 B chunk k times via string-join (zero large strbuf; safe under --gc-size 65536).
+(def- rep-chunks ((chunk str) (k i64) (acc (list str))) -> str
+  (if (fx<= k 0) (string-join acc "") (rep-chunks chunk (fx- k 1) (cons chunk acc))))
+
+;; O(1)-stack, multi-chunk strbuf, and hostile trim-right-set stress tests (safe under Wasm32 compact 192 KiB stack).
+(def- check-wasm-stack ((out !strbuf) (cnt i64)) -> (values str i64)
+  (let* ((ea (b2 195 169)) (tok (b3 230 157 177)) (rck (b4 240 159 154 128)) (cont (bytes-byte 128))
+         (big-lo (rep-str "abcdefgh01234567" 1024 (strbuf-new 16384)))
+         (big-up (st/ascii-case big-lo nil))
+         (big-dn (st/ascii-case big-up t))
+         (_ (assert-eq (and (fx= (len big-up) 16384) (equal big-dn big-lo)) "16K case roundtrip"))
+         (big-sp (cat (rep-str "        " 512 (strbuf-new 4096)) "CORE" (rep-str "        " 512 (strbuf-new 4096))))
+         (tr (st/trim-span big-sp " " 1))
+         (_ (assert-eq (equal tr "CORE") "8K trim"))
+         (t-dos1 (st/trim-span (cat "KEEP" (bytes-byte 195) (rep-str cont 2000 (strbuf-new 2000))) (cat cont ea) 3))
+         (_ (assert-eq (equal t-dos1 (cat "KEEP" (bytes-byte 195))) "hostile cont-run trim mismatch"))
+         (t-dos2 (st/trim-span (cat "KEEP" ea (rep-str cont 2000 (strbuf-new 2000))) (cat cont ea) 3))
+         (_ (assert-eq (equal t-dos2 "KEEP") "hostile cont-run trim match"))
+         (c1k (rep-str cont 1000 (strbuf-new 1000)))
+         (c998 (rep-str cont 998 (strbuf-new 998)))
+         (t-dos3 (st/trim-span (cat (bytes-byte 195) c1k) (cat cont (bytes-byte 194) c1k) 3))
+         (_ (assert-eq (equal t-dos3 (bytes-byte 195)) "hostile general mb-lead mismatch"))
+         (t-dos4 (st/trim-span (cat (bytes-byte 195) c1k) (cat cont (bytes-byte 195) (bytes-byte 129) c998) 3))
+         (_ (assert-eq (equal t-dos4 (bytes-byte 195)) "hostile same-lead single-len mismatch"))
+         (t-dos5 (st/trim-span (cat (bytes-byte 195) c1k) (cat cont (b2 195 129) (b2 195 129) c998) 3))
+         (_ (assert-eq (equal t-dos5 (bytes-byte 195)) "hostile same-lead multi-len mismatch"))
+         (t-dos6 (st/trim-span (rep-str (cat (bytes-byte 195) (rep-str cont 64 (strbuf-new 64))) 32 (strbuf-new 2080))
+                               (build-m1-cs 32 64 (bytes-byte 195) (bytes-byte 129) (strbuf-push-str! (strbuf-new 2048) (cat cont (bytes-byte 195))))
+                               3))
+         (_ (assert-eq (equal t-dos6 "") "hostile multi-len same-lead trie trim"))
+         (c81 (bytes-byte 129)) (c195 (bytes-byte 195))
+         (tr-cs1 (cat cont c195 cont c195 cont cont c195 cont cont cont cont))
+         (t-tr1 (st/trim-span (cat "X" c195 cont cont c81 cont) tr-cs1 3))
+         (_ (assert-eq (equal t-tr1 (cat "X" c195 cont cont c81)) "trie partial-bm stop (best < low)"))
+         (t-tr2 (st/trim-span (cat "X" c195 cont cont cont cont) tr-cs1 3))
+         (_ (assert-eq (equal t-tr2 "X") "trie longest match (best == e)"))
+         (t-tr3 (st/trim-span (cat "X" c195 cont cont cont) tr-cs1 3))
+         (_ (assert-eq (equal t-tr3 "X") "trie middle match (low <= best < e)"))
+         (t-tr4 (st/trim-span (cat "X" c195 cont) (cat cont c195 c195 c81 c195 c81 c81) 3))
+         (_ (assert-eq (equal t-tr4 "X") "trie miss + low==c0 + lead in bm"))
+         (t-tr5 (st/trim-span (cat "X" c195 cont) (cat cont c195 c81 c195 c81 c81) 3))
+         (_ (assert-eq (equal t-tr5 (cat "X" c195)) "trie miss + low==c0 + lead not in bm"))
+         (t-tr6 (st/trim-span (cat "X" c195 cont cont) (cat c195 cont c195 cont cont cont) 3))
+         (_ (assert-eq (equal t-tr6 (cat "X" c195 cont cont)) "trie prefix match unreachable when cont not in bm"))
+         (c82 (bytes-byte 130))
+         (c4k (rep-str cont 4096 (strbuf-new 4096)))
+         (c4k1 (rep-str c81 4096 (strbuf-new 4096)))
+         (c4k2 (rep-str c82 4096 (strbuf-new 4096)))
+         (c32k-m1 (cat (rep-str cont 4095 (strbuf-new 4095)) (rep-chunks c4k 7 nil)))
+         (c32k (rep-chunks c4k 8 nil))
+         (long-tok (cat c195 c32k-m1 c32k))
+         (short-tok (cat c195 c32k-m1))
+         (tok-a (cat c195 c32k-m1 (rep-chunks c4k1 8 nil)))
+         (tok-b (cat c195 c32k-m1 (rep-chunks c4k2 8 nil)))
+         (t-long-l (st/trim-span (cat long-tok "KEEP") long-tok 2))
+         (_ (assert-eq (equal t-long-l "KEEP") "64K long-token left trim"))
+         (t-long-r (st/trim-span (cat "KEEP" long-tok) long-tok 3))
+         (_ (assert-eq (equal t-long-r "KEEP") "64K long-token right trim"))
+         (sp-cs (cat cont tok-a tok-b))
+         (t-long-sp1 (st/trim-span (cat "KEEP" tok-a) sp-cs 3))
+         (_ (assert-eq (equal t-long-sp1 "KEEP") "64K split-prefix full match"))
+         (t-long-sp2 (st/trim-span (cat "KEEP" c195 c32k-m1 c81 (rep-str cont 100 (strbuf-new 100))) sp-cs 3))
+         (_ (assert-eq (and (fx= (len t-long-sp2) 32773) (fx= (byte t-long-sp2 32772) 129)) "64K split-prefix partial-bm stop"))
+         (pfx-cs (cat long-tok short-tok))
+         (t-long-pfx1 (st/trim-span (cat "KEEP" short-tok) pfx-cs 3))
+         (_ (assert-eq (equal t-long-pfx1 "KEEP") "64K strict-prefix split short match"))
+         (t-long-pfx2 (st/trim-span (cat "KEEP" long-tok) pfx-cs 3))
+         (_ (assert-eq (equal t-long-pfx2 "KEEP") "64K strict-prefix split long match"))
+         (big-u (rep-str (cat "a" ea tok rck) 1000 (strbuf-new 10000)))
+         (cu (st/char-count big-u 0 (len big-u) 0))
+         (sk (st/skip-chars big-u 0 (len big-u) 3500))
+         (_ (assert-eq (and (fx= cu 4000) (fx= sk 8750)) "10K utf8 count/skip"))
+         (big-c (rep-str "a,b,c,d," 2000 (strbuf-new 16000)))
+         (oc (st/count-occ big-c "," 0 0))
+         (_ (assert-eq (fx= oc 8000) "16K count-occ"))
+         (lk (st/like-match-eval big-lo (cat "abcdefgh%" "01234567") ""))
+         (_ (assert-eq (fx= lk 1) "16K like prefix+suffix"))
+         (big-pat (cat (rep-str "%a" 1500 (strbuf-new 3000)) "%"))
+         (ab2k (rep-str "ab" 2000 (strbuf-new 4000)))
+         (lk2 (st/like-match-eval ab2k big-pat ""))
+         (_ (assert-eq (fx= lk2 1) "1500-seg like"))
+         (lk3 (st/like-match-eval (rep-str "a%b_c" 1200 (strbuf-new 6000)) (cat (rep-str "A!%B!_C" 1200 (strbuf-new 8400)) "%") "!"))
+         (_ (assert-eq (fx= lk3 1) "6K escaped like multi-chunk"))
+         (lk4 (st/like-match-eval ab2k big-pat "!"))
+         (_ (assert-eq (fx= lk4 1) "1500-seg no-esc with ESCAPE"))
+         (lk5 (st/like-match-eval (cat ab2k "z") (cat big-pat "!z") "!"))
+         (_ (assert-eq (fx= lk5 1) "1500-seg sparse-esc LIKE"))
+         (lk6 (st/like-match-eval (rep-str "a" 1200 (strbuf-new 1200)) (cat "%" (rep-str "a" 599 (strbuf-new 599)) "b%!z") "!"))
+         (_ (assert-eq (fx= lk6 0) "escaped LIKE suffix-first rejection"))
+         ((o1 !strbuf)
+          (push-int (push-int (push-int (push-int (push-int
+            (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr
+              (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr
+                (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr out tr) t-dos1) t-dos2) t-dos3) t-dos4) t-dos5) t-dos6)
+                t-tr1) t-tr2) t-tr3) t-tr4) t-tr5) t-tr6)
+              t-long-l) t-long-r) t-long-sp1) t-long-pfx1) t-long-pfx2) (len t-long-sp2))
+            cu) sk) oc) (fx+ (fx+ (fx+ lk lk2) (fx+ lk3 lk4)) (fx+ lk5 lk6)))))
+    (bind (ok r) (st/replace-eval big-c "," ";" 20000)
+      (bind (ok2 r2) (st/replace-eval (cat (rep-str "x" 5000 (strbuf-new 5000)) "!" (rep-str "y" 5000 (strbuf-new 5000))) "!" "???" 20000)
+        (bind (ok3 r3) (st/replace-eval "A!B!C" "!" (rep-str "Z" 5000 (strbuf-new 5000)) 20000)
+          (bind (ok4 r4) (st/replace-eval (cat (rep-str "x" 4500 (strbuf-new 4500)) "!" (rep-str "y" 4500 (strbuf-new 4500)) "!" (rep-str "w" 4500 (strbuf-new 4500))) "!" (rep-str "Z" 4500 (strbuf-new 4500)) 30000)
+            (bind (ok5 r5) (st/replace-eval (rep-str (cat (rep-str "a" 3000 (strbuf-new 3000)) "!") 3 (strbuf-new 9003)) "!" (rep-str "b" 500 (strbuf-new 500)) 20000)
+              (let* ((_ (assert-eq (and ok (fx= (len r) 16000) (fx= (st/count-occ r ";" 0 0) 8000)) "16K replace"))
+                     (_ (assert-eq (and ok2 (fx= (len r2) 10003) (fx= (st/count-occ r2 "?" 0 0) 3)) "10K large-gap replace"))
+                     (_ (assert-eq (and ok3 (fx= (len r3) 10003) (fx= (st/count-occ r3 "Z" 0 0) 10000)) "wide-zs replace"))
+                     (_ (assert-eq (and ok4 (fx= (len r4) 22500) (fx= (st/count-occ r4 "Z" 0 0) 9000)) "wide-gap+zs+tail replace"))
+                     (_ (assert-eq (and ok5 (fx= (len r5) 10500) (fx= (st/count-occ r5 "b" 0 0) 1500)) "chunk-boundary replace"))
+                     ((o2 !strbuf) (push-int (push-int (push-int (push-int (push-int o1 (len r)) (len r2)) (len r3)) (len r4)) (len r5))))
+                (values (strbuf-to-str o2) (fx+ cnt 33))))))))))
+
+;; Expected SHA-256 hex digest pinned against unmodified baseline 5efc72128b10.
+(def- expected-sha256 () -> str
+  "b0502fb992557b654e5cf6eb19c90b30f52ea4d731ce506e3d7d6388642e0f30")
+
+;; Main entry point: runs all differential, carry-trap, scalar-tail, boundary, and Wasm32 checks and verifies golden SHA-256.
+(def main () -> str
+  (bind (s1 c1) (sweep-all-bytes 0 (strbuf-new 65536) 0)
+    (bind (s2 c2) (check-scalar-tail-len 0 (strbuf-new 2048) c1)
+      (bind (s3 c3) (check-carries (carry-pairs) (strbuf-new 16384) c2)
+        (bind (s4 c4) (check-like-cases (like-matrix) (strbuf-new 1024) c3)
+          (bind (s5 c5) (check-ops-matrix (strbuf-new 1024) c4)
+            (bind (s6 c6) (check-wasm-stack (strbuf-new 256) c5)
+              (let* ((_ (assert-eq (fx= c6 2623) (cat "case count mismatch got=" (str c6))))
+                     ((all !strbuf) (strbuf-new 131072))
+                     ((all1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! all s1) s2) s3) s4) s5) s6))
+                     ((all2 !strbuf) (push-int all1 c6))
+                     (got (hex-str (sha256 (strbuf-to-str all2)) 0 (strbuf-new 64)))
+                     (want (expected-sha256))
+                     (_ (assert-eq (equal got want) (cat "digest mismatch got=" got " want=" want))))
+                (cat "ALL_TESTS_PASSED " (str c6) " cases sha256=" got)))))))))

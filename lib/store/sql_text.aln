@@ -1,19 +1,54 @@
 ;;; lib/store/sql_text.aln -- UTF-8 character, trim, split and LIKE matching helpers on raw strings for sql
-;;; Macro-free internal helper sub-module imported by lib/store/sql.aln (not a public API).
+;;; Internal helper sub-module imported by lib/store/sql.aln (pure --strict-types --caps none).
 
 (module store.sql_text
   (export split-on char-count skip-chars ascii-case substr-adjust char-list trim-left trim-right trim-span count-occ
           like-match like-match-eval char-count-all substr-eval instr-eval replace-eval)
 
+  ;; Broadcasts byte literal c (0..255) across all 8 lanes of an untagged u64 at compile time.
+  (defmacro swar8-u64 (c)
+    (cond
+      ((= c 128) '(u64-shl 72340172838076673 7))
+      ((> c 128) `(u64-or (u64-shl 72340172838076673 7) ,(* 72340172838076673 (- c 128))))
+      (t (* 72340172838076673 c))))
+
+  ;; Carry-free 8-byte inclusive range mask on pre-masked lo7 lanes (0..127): bit 7 is 1 iff lo <= lo7[k] <= hi.
+  (defmacro swar8-range7 (lo7 lo hi)
+    `(let ((lo7# ,lo7))
+       (u64-and (u64+ lo7# (swar8-u64 ,(- 128 lo))) (u64-not (u64+ lo7# (swar8-u64 ,(- 127 hi)))))))
+
+  ;; Carry-free 8-byte ASCII lowercase mask: bit 7 of lane k is 1 iff w[k] is in a..z (97..122).
+  (defmacro swar8-lower (w)
+    `(let ((w# ,w))
+       (u64-and (swar8-range7 (u64-and w# (swar8-u64 127)) 97 122) (u64-and (u64-not w#) (swar8-u64 128)))))
+
+  ;; Carry-free 8-byte ASCII case-flip mask: bit 7 of lane k is 1 iff w[k] is A..Z (when down) or a..z (else).
+  (defmacro swar8-case-mask (w down)
+    `(let* ((w# ,w) (t7# (u64-xor (u64-and w# (swar8-u64 127)) (if ,down 0 (swar8-u64 32)))))
+       (u64-and (swar8-range7 t7# 65 90) (u64-and (u64-not w#) (swar8-u64 128)))))
+
+  ;; Carry-free 8-byte zero-lane detector: bit 7 of lane k is 1 iff lane k of x is 0x00.
+  (defmacro swar8-zero (x)
+    `(let ((x# ,x))
+       (u64-and (u64-not (u64-or x# (u64+ (u64-and x# (swar8-u64 127)) (swar8-u64 127)))) (swar8-u64 128))))
+
+  ;; Fast single-byte ASCII case-insensitive equality (exact for all bytes 0..255).
+  (defmacro ci-byte-eq? (a b)
+    `(let ((a# ,a) (b# ,b))
+       (or (fx= a# b#)
+           (and (fx= (fxxor a# b#) 32) (let ((u# (fxor a# 32))) (and (fx>= u# 97) (fx<= u# 122)))))))
+
+  ;; Zero-copy when [st, en) is the full string, "" when empty, else a single-copy partial slice via (sub s st en).
+  (defmacro slice-sub (s st en n)
+    `(let* ((s# ,s) (st# ,st) (en# ,en) (n# ,n))
+       (cond ((and (fx= st# 0) (fx= en# n#)) s#) ((fx>= st# en#) "") (t (sub s# st# en#)))))
+
   ;; Pieces of s between occurrences of non-empty sep (returns tail as a single piece if sep is empty).
   (def split-on ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
-    (let ((sl (len sep)))
-      (if (fx<= sl 0)
+    (let* ((sl (len sep)) (j (if (fx<= sl 0) -1 (string-find s sep i))))
+      (if (fx< j 0)
         (reverse (cons (sub s i (len s)) acc))
-        (let ((j (string-find s sep i)))
-          (if (fx< j 0)
-            (reverse (cons (sub s i (len s)) acc))
-            (split-on s sep (fx+ j sl) (cons (sub s i j) acc)))))))
+        (split-on s sep (fx+ j sl) (cons (sub s i j) acc)))))
 
   ;; Byte length of the UTF-8 character starting at i (SQLite's SQLITE_SKIP_UTF8 rule).
   (def- char-len ((s str) (i i64) (n i64)) -> i64
@@ -23,320 +58,454 @@
   (def- skip-cont ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx= (fxand (byte s i) 192) 128)) (skip-cont s (fx+ i 1) n) i))
 
+  ;; Joins tail with reversed chunks via string-join, or returns tail directly when chunks is nil.
+  (def- join-rev ((tail str) (chunks (list str))) -> str
+    (if (null chunks) tail (string-join (reverse (cons tail chunks)) "")))
+
+  ;; Unified carry-free 8B SWAR UTF-8 scanner: mode 0 count-all, 1 count-to-NUL, 2 skip (negative k -> 0).
+  (def- utf8-scan ((s str) (i i64) (n i64) (lim i64) (k i64) (mode i64)) -> i64
+    (if (or (and (fx= mode 2) (fx>= k 0)) (fx>= i n) (and (fx> mode 0) (fx= (byte s i) 0)))
+      (if (fx= mode 2) i k)
+      (let ((step (if (and (or (not (fx= mode 2)) (fx<= k -8)) (fx>= i 0) (fx<= i lim) (fx<= 8 (fx- lim i)))
+                    (let* ((w (bytes-u64-at s i))
+                           (hi (u64-and w (swar8-u64 128)))
+                           (nul (if (fx> mode 0) (swar8-zero w) 0)))
+                      (if (and (u64= hi 0) (u64= nul 0))
+                        8
+                        (let* ((cont (u64-and (u64-and w (u64-not (u64-shl w 1))) (swar8-u64 128)))
+                               (bad (u64-or nul (u64-or (u64-and cont 128)
+                                                        (u64-and cont (u64-shl (u64-and (u64-not w) (swar8-u64 128)) 8))))))
+                          (if (u64= bad 0) (fx- 0 (fx- 8 (i64-popcnt cont))) 0))))
+                    0)))
+        (utf8-scan s
+                   (cond
+                     ((fx= step 8) (fx+ i 8))
+                     ((fx< step 0) (if (fx< (byte s (fx+ i 7)) 128) (fx+ i 8) (skip-cont s (fx+ i 8) n)))
+                     (t (fx+ i (char-len s i n))))
+                   n lim
+                   (cond ((fx= step 8) (fx+ k 8)) ((fx< step 0) (fx- k step)) (t (fx+ k 1)))
+                   mode))))
+
   ;; Number of characters in s[i .. n), stopping at a NUL byte.
   (def char-count ((s str) (i i64) (n i64) (k i64)) -> i64
-    (if (or (fx>= i n) (fx= (byte s i) 0)) k (char-count s (fx+ i (char-len s i n)) n (fx+ k 1))))
+    (let ((sn (len s))) (utf8-scan s i n (if (fx< n sn) n sn) k 1)))
+
+  ;; Number of UTF-8 characters in s[i, n), NUL bytes included.
+  (def char-count-all ((s str) (i i64) (n i64) (k i64)) -> i64
+    (let ((sn (len s))) (utf8-scan s i n (if (fx< n sn) n sn) k 0)))
 
   ;; Byte offset after skipping k characters from i (stopping at the end or a NUL byte).
   (def skip-chars ((s str) (i i64) (n i64) (k i64)) -> i64
-    (if (or (fx<= k 0) (fx>= i n) (fx= (byte s i) 0)) i (skip-chars s (fx+ i (char-len s i n)) n (fx- k 1))))
+    (if (fx<= k 0) i (let ((sn (len s))) (utf8-scan s i n (if (fx< n sn) n sn) (fx- 0 k) 2))))
 
-  ;; ASCII case mapping of every byte from i: lower when down, else upper.
+  ;; Find first differing byte index or 8B block start <= first difference in s[i .. n), or n if none.
+  (def- first-case-diff ((s str) (i i64) (n i64) (down bool)) -> i64
+    (cond
+      ((fx<= 8 (fx- n i))
+       (if (u64= (swar8-case-mask (bytes-u64-at s i) down) 0) (first-case-diff s (fx+ i 8) n down) i))
+      ((fx>= i n) n)
+      (t (let* ((c (byte s i)) (u (fxxor c (if down 0 32))))
+           (if (and (fx< c 128) (fx>= u 65) (fx<= u 90)) i (first-case-diff s (fx+ i 1) n down))))))
+
+  ;; Carry-free 8B SWAR ASCII upcase of s[i .. n) in <= 4096 B strbuf chunks (zero-overhead fast path when chunks=nil).
+  (def- upcase-copy ((s str) (i i64) (n i64) (e i64) (chunks (list str)) (sb !strbuf)) -> str
+    (cond
+      ((fx<= 8 (fx- e i))
+       (let ((w (bytes-u64-at s i)))
+         (upcase-copy s (fx+ i 8) n e chunks (strbuf-push-u64! sb (u64-xor w (u64-shr (swar8-lower w) 2))))))
+      ((fx< i e)
+       (let ((c (byte s i)))
+         (upcase-copy s (fx+ i 1) n e chunks (strbuf-push-byte! sb (if (and (fx>= c 97) (fx<= c 122)) (fx- c 32) c)))))
+      ((fx>= i n) (join-rev (strbuf-to-str sb) chunks))
+      (t
+       (let* ((rem (fx- n i)) (step (if (fx> rem 4096) 4096 rem)))
+         (upcase-copy s i n (fx+ i step) (cons (strbuf-to-str sb) chunks) (strbuf-new step))))))
+
+  ;; ASCII case mapping of every byte: lower when down, else upper (zero-copy when already in target case; 64 MiB parity).
   (def ascii-case ((s str) (down bool)) -> str
-    (if down (string-downcase s) (string-join (upper-loop s 0 (len s) nil) "")))
-
-  ;; Uppercased byte strings of s from i.
-  (def- upper-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (reverse acc)
-      (let ((c (byte s i)))
-        (upper-loop s (fx+ i 1) n (cons (if (and (fx>= c 97) (fx<= c 122)) (bytes-byte (fx- c 32)) (sub s i (fx+ i 1))) acc)))))
+    (let* ((n (len s)) (p (first-case-diff s 0 n down)))
+      (cond
+        ((fx>= p n) (if (and (not down) (fx> n 67108864)) (string-join (list s "") "") s))
+        (down (string-downcase s))
+        ((fx<= n 4096) (upcase-copy s p n n nil (strbuf-push-slice! (strbuf-new n) s 0 p)))
+        (t (let ((e (let ((e0 (fx+ p 4096))) (if (fx< e0 n) e0 n))))
+             (upcase-copy s p n e (if (fx> p 0) (list (sub s 0 p)) nil) (strbuf-new (fx- e p))))))))
 
   ;; Start offset and length after SQLite's p1 adjustment (negative counts from the end, 0 shortens by one).
   (def substr-adjust ((p1 i64) (p2 i64) (slen i64)) -> (values i64 i64)
-    (cond
-      ((fx< p1 0)
-       (let ((q (fx+ p1 slen)))
-         (if (fx< q 0)
-           (let ((r (fx+ p2 q))) (values 0 (if (fx< r 0) 0 r)))
-           (values q p2))))
-      ((fx> p1 0) (values (fx- p1 1) p2))
-      ((fx> p2 0) (values 0 (fx- p2 1)))
-      (t (values 0 p2))))
+    (let ((q (fx+ p1 slen)))
+      (values (cond ((fx> p1 0) (fx- p1 1)) ((and (fx< p1 0) (fx>= q 0)) q) (t 0))
+              (cond
+                ((and (fx< p1 0) (fx< q 0)) (let ((r (fx+ p2 q))) (if (fx< r 0) 0 r)))
+                ((and (fx= p1 0) (fx> p2 0)) (fx- p2 1))
+                (t p2)))))
 
   ;; Characters of a trim set as byte strings.
   (def char-list ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (reverse acc)
-      (let ((l (char-len s i n)))
-        (char-list s (fx+ i l) n (cons (sub s i (fx+ i l)) acc)))))
+    (if (fx>= i n) (reverse acc)
+      (let ((l (char-len s i n))) (char-list s (fx+ i l) n (cons (sub s i (fx+ i l)) acc)))))
 
   ;; Offset of the first character from i not in the set.
   (def trim-left ((s str) (i i64) (n i64) (set (list str))) -> i64
-    (if (fx>= i n)
-      i
+    (if (fx>= i n) i
       (let ((l (char-len s i n)))
         (if (member (sub s i (fx+ i l)) set) (trim-left s (fx+ i l) n set) i))))
 
   ;; End offset after removing set characters from the end (no earlier than lo).
   (def trim-right ((s str) (lo i64) (e i64) (set (list str))) -> i64
-    (if (fx<= e lo)
-      e
+    (if (fx<= e lo) e
       (let ((m (trim-right-match s lo e set)))
         (if (fx< m 0) e (trim-right s lo m set)))))
 
   ;; Start offset of a set character that ends exactly at e, or -1.
   (def- trim-right-match ((s str) (lo i64) (e i64) (set (list str))) -> i64
+    (if (null set) -1
+      (let* ((c (car set)) (p (fx- e (len c))))
+        (if (and (fx>= p lo) (string-eq-at s p c)) p (trim-right-match s lo e (cdr set))))))
+
+  ;; 8B SWAR left-skip of all bytes equal to b in s[i .. n) (valid for b < 192, i <= n).
+  (def- skip-eq-left ((s str) (i i64) (n i64) (b i64)) -> i64
     (cond
-      ((null set) -1)
-      ((let ((c (car set))) (and (fx<= (fx+ lo (len c)) e) (string-eq-at s (fx- e (len c)) c))) (fx- e (len (car set))))
-      (t (trim-right-match s lo e (cdr set)))))
+      ((fx<= 8 (fx- n i))
+       (let ((diff (u64-xor (bytes-u64-at s i) (u64* (u64-or b 0) 72340172838076673))))
+         (if (u64= diff 0) (skip-eq-left s (fx+ i 8) n b) (fx+ i (fxshr (i64-ctz diff) 3)))))
+      ((and (fx< i n) (fx= (byte s i) b)) (skip-eq-left s (fx+ i 1) n b))
+      (t i)))
 
-  ;; O(1)-lookup character set for SQL trim/ltrim/rtrim: 256-bit single-byte table + HAMT map for multi-byte UTF-8.
-  (struct TrimSet (bmask i32-vec) (multi (map str bool)) (has-multi bool))
+  ;; 8B SWAR right-skip of all bytes equal to b in s[lo .. e) (valid for b < 192, lo <= e).
+  (def- skip-eq-right ((s str) (lo i64) (e i64) (b i64)) -> i64
+    (cond
+      ((fx<= 8 (fx- e lo))
+       (let ((diff (u64-xor (bytes-u64-at s (fx- e 8)) (u64* (u64-or b 0) 72340172838076673))))
+         (if (u64= diff 0) (skip-eq-right s lo (fx- e 8) b) (fx- e (fxshr (i64-clz diff) 3)))))
+      ((and (fx> e lo) (fx= (byte s (fx- e 1)) b)) (skip-eq-right s lo (fx- e 1) b))
+      (t e)))
 
-  ;; Sets bit b (0..255) in an 8-word i32-vec bitmap in place.
-  (def- tset-put-byte ((bm !i32-vec) (b i64)) -> !i32-vec
-    (let* ((w (fxshr b 5))
-           (bit (fxand b 31))
-           (mask (if (fx= bit 31) -2147483648 (fxshl 1 bit))))
-      (i32-vec-set bm w (fxor (i32-vec-ref bm w) mask))))
+  ;; Immutable trie node for multi-byte UTF-8 trim tokens (alphabet <= 64 per level -> deterministic O(1) child lookup).
+  ;; Path-compressed radix trie node over byte ranges cs[lo .. hi) (invariant 0 <= lo < hi <= len(cs), <= 64 sibs/level).
+  (struct TNode (lo i64) (hi i64) (tm bool) (ch (list TNode)))
 
-  ;; True when bit b (0..255) is set in an 8-word i32-vec bitmap.
-  (def- tset-has-byte ((bm i32-vec) (b i64)) -> bool
-    (not (fx= (fxand (i32-vec-ref bm (fxshr b 5)) (fxshl 1 (fxand b 31))) 0)))
+  ;; Tail-recursive list reverse-append (O(len xs), O(1) stack).
+  (def- append-rev ((xs (list TNode)) (tail (list TNode))) -> (list TNode)
+    (if (null xs) tail (append-rev (cdr xs) (cons (car xs) tail))))
 
-  ;; Populates a TrimSet from SQL trim character string cs in O(len cs).
-  (def- trim-set-build ((cs str) (i i64) (n i64) (bm !i32-vec) (mm (!map str bool)) (hm bool)) -> TrimSet
-    (if (fx>= i n)
-      (make-trimset bm mm hm)
-      (let ((l (char-len cs i n)))
+  ;; Longest common prefix length in [k .. lim] between a[ai+k .. ai+lim) and b[bi+k .. bi+lim).
+  (def- edge-lcp ((a str) (ai i64) (b str) (bi i64) (lim i64) (k i64)) -> i64
+    (if (and (fx< k lim) (fx= (byte a (fx+ ai k)) (byte b (fx+ bi k))))
+      (edge-lcp a ai b bi lim (fx+ k 1))
+      k))
+
+  ;; Finds sibling in ch whose edge starts with b; returns (cons nd other-sibs) or nil (<= 64 sibs -> O(1), O(1) stack).
+  (def- trie-pick ((cs str) (ch (list TNode)) (b i64) (acc (list TNode))) -> (list TNode)
+    (cond
+      ((null ch) nil)
+      ((fx= (byte cs (tnode-lo (car ch))) b) (cons (car ch) (append-rev acc (cdr ch))))
+      (t (trie-pick cs (cdr ch) b (cons (car ch) acc)))))
+
+  ;; Rebuilds radix path bottom-up from zipper frames (each TNode frame holds lo, hi, tm, and other siblings); O(1) stack.
+  (def- trie-zip-up ((zip (list TNode)) (ch (list TNode))) -> (list TNode)
+    (if (null zip) ch
+      (let ((f (car zip)))
+        (trie-zip-up (cdr zip)
+                     (cons (make-tnode (tnode-lo f) (tnode-hi f) (tnode-tm f) ch) (tnode-ch f))))))
+
+  ;; Handles terminal radix edge split or exact-match completion and zips back up to root (O(1) stack).
+  (def- trie-finish ((nd TNode) (rest (list TNode)) (k1 i64) (end i64) (lcp i64) (zip (list TNode))) -> (list TNode)
+    (let ((nlo (tnode-lo nd)) (nhi (tnode-hi nd)))
+      (if (fx< lcp (fx- nhi nlo))
+        (let* ((mid (fx+ nlo lcp))
+               (old (make-tnode mid nhi (tnode-tm nd) (tnode-ch nd)))
+               (chs (if (fx= k1 end) (cons old nil) (cons (make-tnode k1 end t nil) (cons old nil)))))
+          (trie-zip-up zip (cons (make-tnode nlo mid (fx= k1 end) chs) rest)))
+        (trie-zip-up zip (cons (make-tnode nlo nhi t (tnode-ch nd)) rest)))))
+
+  ;; Tail-recursively inserts cs[k .. end) into path-compressed radix trie ch; <= 2*#tokens nodes, O(end-k) time, O(1) stack.
+  (def- trie-ins-down ((cs str) (k i64) (end i64) (ch (list TNode)) (zip (list TNode))) -> (list TNode)
+    (let ((hit (trie-pick cs ch (byte cs k) nil)))
+      (if (null hit)
+        (trie-zip-up zip (cons (make-tnode k end t nil) ch))
+        (let* ((nd (car hit)) (nlo (tnode-lo nd)) (nhi (tnode-hi nd))
+               (elen (fx- nhi nlo)) (rem (fx- end k))
+               (lcp (edge-lcp cs k cs nlo (if (fx< rem elen) rem elen) 1))
+               (k1 (fx+ k lcp)))
+          (if (and (fx= lcp elen) (fx< k1 end))
+            (trie-ins-down cs k1 end (tnode-ch nd) (cons (make-tnode nlo nhi (tnode-tm nd) (cdr hit)) zip))
+            (trie-finish nd (cdr hit) k1 end lcp zip))))))
+
+  ;; Builds immutable path-compressed radix trie over multi-byte tokens of cs in deterministic O(|cs|) time & O(1) stack.
+  (def- trim-trie-build ((cs str) (i i64) (cn i64) (tr (list TNode))) -> (list TNode)
+    (if (fx>= i cn) tr
+      (let ((l (char-len cs i cn)))
+        (trim-trie-build cs (fx+ i l) cn (if (fx> l 1) (trie-ins-down cs i (fx+ i l) tr nil) tr)))))
+
+  ;; Finds child in ch whose full edge cs[lo..hi) matches s[k..e), or nil (<= 64 sibs -> O(1) + O(edge-len), 0 alloc).
+  (def- trie-step ((s str) (k i64) (e i64) (cs str) (ch (list TNode))) -> (list TNode)
+    (cond
+      ((null ch) nil)
+      ((fx= (byte cs (tnode-lo (car ch))) (byte s k))
+       (let* ((nd (car ch)) (nlo (tnode-lo nd)) (elen (fx- (tnode-hi nd) nlo)))
+         (if (and (fx>= (fx- e k) elen) (fx= (edge-lcp s k cs nlo elen 1) elen)) ch nil)))
+      (t (trie-step s k e cs (cdr ch)))))
+
+  ;; Walks radix trie ch along s[k .. e); returns largest match end in [k+1 .. e], or best (deterministic O(|e-k|), 0 alloc).
+  (def- trim-trie-best ((s str) (k i64) (e i64) (cs str) (ch (list TNode)) (best i64)) -> i64
+    (if (fx>= k e) best
+      (let ((hit (trie-step s k e cs ch)))
+        (if (null hit) best
+          (let* ((nd (car hit)) (k1 (fx+ k (fx- (tnode-hi nd) (tnode-lo nd)))))
+            (trim-trie-best s k1 e cs (tnode-ch nd) (if (tnode-tm nd) k1 best)))))))
+
+  ;; Scans backward from e down to stop while byte(s, e - 1) is in single-byte table bm.
+  (def- trim-bm-back ((s str) (stop i64) (e i64) (bm i32-vec)) -> i64
+    (if (and (fx> e stop) (not (fx= (i32-vec-ref bm (byte s (fx- e 1))) 0)))
+      (trim-bm-back s stop (fx- e 1) bm)
+      e))
+
+  ;; Populates 256-slot single-byte table bm (and radix TNode trie tr when multi-byte entries exist), then trims in O(|s|+|cs|).
+  (def- trim-set-run ((s str) (mode i64) (cs str) (i i64) (cn i64) (bm !i32-vec) (has-mb bool)) -> str
+    (if (fx>= i cn)
+      (let* ((n (len s)) ((bm0 i32-vec) bm)
+             (tr (if has-mb (trim-trie-build cs 0 cn nil) nil))
+             (st (if (fx= mode 3) 0 (trim-left-set s 0 n bm0 cs tr)))
+             (en (if (fx= mode 2) n (trim-right-set s st n bm0 cs tr))))
+        (slice-sub s st en n))
+      (let ((l (char-len cs i cn)))
         (if (fx= l 1)
-          (trim-set-build cs (fx+ i 1) n (tset-put-byte bm (byte cs i)) mm hm)
-          (trim-set-build cs (fx+ i l) n bm (put mm (sub cs i (fx+ i l)) t) t)))))
+          (trim-set-run s mode cs (fx+ i 1) cn (i32-vec-set bm (byte cs i) 1) has-mb)
+          (trim-set-run s mode cs (fx+ i l) cn bm t)))))
 
-  ;; O(N) left trim using TrimSet.
-  (def- trim-left-set ((s str) (i i64) (n i64) (ts TrimSet)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (if (fx< b 192)
-          (if (tset-has-byte (trimset-bmask ts) b) (trim-left-set s (fx+ i 1) n ts) i)
-          (let ((l (char-len s i n)))
-            (if (if (fx= l 1)
-                  (tset-has-byte (trimset-bmask ts) b)
-                  (and (trimset-has-multi ts) (has (trimset-multi ts) (sub s i (fx+ i l)))))
-              (trim-left-set s (fx+ i l) n ts)
-              i))))))
+  ;; Deterministic worst-case O(|s|) zero-alloc left trim using single-byte table bm[0..255] and radix TNode trie tr.
+  (def- trim-left-set ((s str) (i i64) (n i64) (bm i32-vec) (cs str) (tr (list TNode))) -> i64
+    (if (fx>= i n) i
+      (let ((l (char-len s i n)))
+        (if (if (fx= l 1)
+              (not (fx= (i32-vec-ref bm (byte s i)) 0))
+              (and (not (null tr)) (fx= (trim-trie-best s i (fx+ i l) cs tr -1) (fx+ i l))))
+          (trim-left-set s (fx+ i l) n bm cs tr)
+          i))))
 
   ;; Steps back from i >= lo past continuation bytes (128..191) to find the start of the run.
   (def- back-cont ((s str) (lo i64) (i i64)) -> i64
-    (if (and (fx> i lo) (fx= (fxand (byte s (fx- i 1)) 192) 128))
-      (back-cont s lo (fx- i 1))
-      i))
+    (if (and (fx> i lo) (fx= (fxand (byte s (fx- i 1)) 192) 128)) (back-cont s lo (fx- i 1)) i))
 
-  ;; O(N) right trim using TrimSet, caching continuation-run start rlo so every byte is visited O(1) times.
-  (def- trim-right-set ((s str) (lo i64) (e i64) (ts TrimSet) (rlo i64)) -> i64
-    (if (fx<= e lo)
-      e
-      (let ((b (byte s (fx- e 1)))
-            (bm (trimset-bmask ts)))
-        (if (or (not (trimset-has-multi ts)) (not (fx= (fxand b 192) 128)))
-          (if (tset-has-byte bm b) (trim-right-set s lo (fx- e 1) ts (fx- e 1)) e)
-          (let* ((c0 (if (fx< rlo e) rlo (back-cont s lo (fx- e 1))))
-                 (p (fx- c0 1)))
+  ;; Deterministic worst-case O(|s|) zero-alloc right trim resolving each continuation run once via bm and radix TNode trie tr.
+  (def- trim-right-set ((s str) (lo i64) (e i64) (bm i32-vec) (cs str) (tr (list TNode))) -> i64
+    (if (fx<= e lo) e
+      (let* ((e1 (fx- e 1)) (b (byte s e1)))
+        (if (or (null tr) (not (fx= (fxand b 192) 128)))
+          (if (not (fx= (i32-vec-ref bm b) 0)) (trim-right-set s lo e1 bm cs tr) e)
+          (let* ((c0 (back-cont s lo e1)) (p (fx- c0 1)) (low (trim-bm-back s c0 e bm)))
             (cond
-              ((and (fx>= p lo) (fx>= (byte s p) 192) (has (trimset-multi ts) (sub s p e)))
-               (trim-right-set s lo p ts p))
-              ((tset-has-byte bm b) (trim-right-set s lo (fx- e 1) ts c0))
-              (t e)))))))
+              ((and (fx>= p lo) (fx>= (byte s p) 192) (fx>= (trim-trie-best s p e cs tr -1) low))
+               (trim-right-set s lo p bm cs tr))
+              ((fx> low c0) low)
+              (t (trim-right-set s lo c0 bm cs tr))))))))
 
-  ;; Trims s according to mode (1 both, 2 left, 3 right) using character string cs in O(|s| + |cs|) time.
+  ;; Trims s by mode (1 both, 2 left, 3 right) using cs (8B SWAR for 1B b < 192; deterministic worst-case O(|s|+|cs|)).
   (def trim-span ((s str) (cs str) (mode i64)) -> str
-    (let* ((n (len s))
-           (cn (len cs)))
-      (if (or (fx= n 0) (fx= cn 0))
-        s
-        (let* ((ts (trim-set-build cs 0 cn (i32-vec-make 8 0) (map) nil))
-               (st (if (fx= mode 3) 0 (trim-left-set s 0 n ts)))
-               (en (if (fx= mode 2) n (trim-right-set s st n ts n))))
-          (sub s st en)))))
+    (let ((n (len s)) (cn (len cs)))
+      (cond
+        ((or (fx= n 0) (fx= cn 0)) s)
+        ((and (fx= cn 1) (fx< (byte cs 0) 192))
+         (let* ((cb (byte cs 0))
+                (st (if (fx= mode 3) 0 (skip-eq-left s 0 n cb)))
+                (en (if (fx= mode 2) n (skip-eq-right s st n cb))))
+           (slice-sub s st en n)))
+        (t (trim-set-run s mode cs 0 cn (i32-vec-make 256 0) nil)))))
+
+  ;; Branchless carry-free 8B SWAR + popcnt occurrence counter for a single byte b0 in s[i .. n).
+  (def- count-byte-swar ((s str) (b0 i64) (i i64) (n i64) (k i64)) -> i64
+    (cond
+      ((and (fx>= i 0) (fx<= i n) (fx<= 8 (fx- n i)))
+       (let ((m (swar8-zero (u64-xor (bytes-u64-at s i) (u64* (u64-or b0 0) 72340172838076673)))))
+         (count-byte-swar s b0 (fx+ i 8) n (fx+ k (i64-popcnt m)))))
+      ((fx>= i n) k)
+      (t (count-byte-swar s b0 (fx+ i 1) n (if (fx= (byte s i) b0) (fx+ k 1) k)))))
 
   ;; Number of non-overlapping occurrences of a non-empty sep in s from i (returns k if sep is empty).
   (def count-occ ((s str) (sep str) (i i64) (k i64)) -> i64
     (let ((sl (len sep)))
-      (if (fx<= sl 0)
-        k
-        (let ((j (string-find s sep i)))
-          (if (fx< j 0) k (count-occ s sep (fx+ j sl) (fx+ k 1)))))))
+      (cond
+        ((fx<= sl 0) k)
+        ((fx= sl 1) (count-byte-swar s (byte sep 0) (if (fx< i 0) 0 i) (len s) k))
+        (t (let ((j (string-find s sep i)))
+             (if (fx< j 0) k (count-occ s sep (fx+ j sl) (fx+ k 1))))))))
 
-  ;; True when byte c is an ASCII uppercase letter.
-  (def- upper-p ((c i64)) -> bool
-    (and (fx>= c 65) (fx<= c 90)))
+  ;; Carry-free 8B SWAR ASCII case-insensitive equality of s[si .. si+rem) and p[pi .. pi+rem).
+  (def- ci-eq-at ((s str) (si i64) (p str) (pi i64) (rem i64)) -> bool
+    (cond
+      ((fx>= rem 8)
+       (let* ((ws (bytes-u64-at s si)) (d (u64-xor ws (bytes-u64-at p pi))))
+         (cond
+           ((u64= d 0) (ci-eq-at s (fx+ si 8) p (fx+ pi 8) (fx- rem 8)))
+           ((not (u64= (u64-and d (u64-not (swar8-u64 32))) 0)) nil)
+           (t (let* ((wl (u64-or (u64-and ws (swar8-u64 127)) (swar8-u64 32)))
+                     (al (u64-and (swar8-range7 wl 97 122) (u64-and (u64-not ws) (swar8-u64 128)))))
+                (if (u64= (u64-and (u64-shl d 2) (u64-not al)) 0)
+                  (ci-eq-at s (fx+ si 8) p (fx+ pi 8) (fx- rem 8))
+                  nil))))))
+      ((fx<= rem 0) t)
+      ((ci-byte-eq? (byte s si) (byte p pi)) (ci-eq-at s (fx+ si 1) p (fx+ pi 1) (fx- rem 1)))
+      (t nil)))
 
-  ;; ASCII case-insensitive equality of the characters at s[i] and p[j] (non-ASCII bytes compare exactly).
-  (def- like-char-eq ((s str) (i i64) (li i64) (p str) (j i64) (lj i64)) -> bool
-    (if (and (fx= li 1) (fx= lj 1))
-      (let ((a (byte s i))
-            (b (byte p j)))
-        (fx= (if (upper-p a) (fx+ a 32) a) (if (upper-p b) (fx+ b 32) b)))
-      (and (fx= li lj) (equal (sub s i (fx+ i li)) (sub p j (fx+ j lj))))))
-
-  ;; Inline LIKE retry expansion: the last % absorbs one more character via self-tail-call, or returns fail.
-  (defmacro like-retry-m (self s ns p np esc sp ss fail . extra)
-    `(if (and (fx>= ,sp 0) (fx< ,ss ,ns))
-       (let ((ss2# (fx+ ,ss (char-len ,s ,ss ,ns))))
-         (,self ,s ,ns ,p ,np ,esc ss2# ,sp ,sp ss2# ,@extra))
-       ,fail))
+  ;; Unified step-capped LIKE matcher (single retry site, inline ASCII path): 1 match, 0 mismatch, -1 budget.
+  (def- like-match-core ((s str) (ns i64) (p str) (np i64) (esc str)
+                         (si i64) (pj i64) (sp i64) (ss i64) (rem i64)) -> i64
+    (if (fx<= rem 0) -1
+      (let* ((nrem (fx- rem 1)) (el (len esc)) (in-p (fx< pj np))
+             (is-esc (and in-p (fx> el 0) (string-eq-at p pj esc))))
+        (cond
+          ((and (not in-p) (fx>= si ns)) 1)
+          ((and is-esc (fx>= (fx+ pj el) np)) 0)
+          ((and in-p (not is-esc) (fx= (byte p pj) 37))
+           (if (fx= (fx+ pj 1) np) 1 (like-match-core s ns p np esc si (fx+ pj 1) (fx+ pj 1) si nrem)))
+          (t
+           (let* ((j (if is-esc (fx+ pj el) pj))
+                  (is-us (and in-p (not is-esc) (fx= (byte p pj) 95)))
+                  (ml (cond
+                        ((or (not in-p) (fx>= si ns)) -1)
+                        ((and (not is-us) (fx< (byte p j) 192))
+                         (if (ci-byte-eq? (byte p j) (byte s si)) 1 -1))
+                        (t (let ((ls (char-len s si ns)))
+                             (cond
+                               (is-us ls)
+                               ((and (fx= (char-len p j np) ls) (ci-eq-at s si p j ls)) ls)
+                               (t -1)))))))
+             (cond
+               ((fx>= ml 0) (like-match-core s ns p np esc (fx+ si ml) (if is-us (fx+ pj 1) (fx+ j ml)) sp ss nrem))
+               ((and (fx>= sp 0) (fx< ss ns))
+                (let ((ss2 (fx+ ss (char-len s ss ns))))
+                  (like-match-core s ns p np esc ss2 sp sp ss2 nrem)))
+               (t 0))))))))
 
   ;; LIKE matcher with % / _ wildcards and an optional escape character (backtracking to the last %).
   (def like-match ((s str) (ns i64) (p str) (np i64) (esc str) (si i64) (pj i64) (sp i64) (ss i64)) -> bool
-    (cond
-      ((fx>= pj np) (if (fx>= si ns) t (like-retry-m like-match s ns p np esc sp ss nil)))
-      ((and (fx> (len esc) 0) (string-eq-at p pj esc))
-       (let ((j2 (fx+ pj (len esc))))
-         (cond
-           ((fx>= j2 np) nil)
-           ((fx>= si ns) (like-retry-m like-match s ns p np esc sp ss nil))
-           (t (let ((lj (char-len p j2 np))
-                    (li (char-len s si ns)))
-                (if (like-char-eq s si li p j2 lj)
-                  (like-match s ns p np esc (fx+ si li) (fx+ j2 lj) sp ss)
-                  (like-retry-m like-match s ns p np esc sp ss nil)))))))
-      ((fx= (byte p pj) 37) (like-match s ns p np esc si (fx+ pj 1) (fx+ pj 1) si))
-      ((fx= (byte p pj) 95)
-       (if (fx< si ns)
-         (like-match s ns p np esc (fx+ si (char-len s si ns)) (fx+ pj 1) sp ss)
-         (like-retry-m like-match s ns p np esc sp ss nil)))
-      ((fx>= si ns) (like-retry-m like-match s ns p np esc sp ss nil))
-      (t (let ((lj (char-len p pj np))
-               (li (char-len s si ns)))
-           (if (like-char-eq s si li p pj lj)
-             (like-match s ns p np esc (fx+ si li) (fx+ pj lj) sp ss)
-             (like-retry-m like-match s ns p np esc sp ss nil))))))
+    (fx= (like-match-core s ns p np esc si pj sp ss 1152921504606846975) 1))
 
-  ;; Scans LIKE pattern for unescaped '_' and validates no trailing dangling escape; returns (values has-us valid).
-  (def- like-scan-pat ((p str) (i i64) (np i64) (esc str) (elen i64) (has-us bool)) -> (values bool bool)
-    (cond
-      ((fx>= i np) (values has-us t))
-      ((and (fx> elen 0) (string-eq-at p i esc))
-       (let ((j2 (fx+ i elen)))
-         (if (fx>= j2 np)
-           (values has-us nil)
-           (like-scan-pat p (fx+ j2 (char-len p j2 np)) np esc elen has-us))))
-      ((fx= (byte p i) 95) (like-scan-pat p (fx+ i 1) np esc elen t))
-      (t (like-scan-pat p (fx+ i (char-len p i np)) np esc elen has-us))))
+  ;; Unified escaped LIKE scanner: fl < 0 returns next unescaped '%' offset (or np); else -1 or ((last_pct+1)<<4)|bits.
+  (def- like-scan-pat ((p str) (i i64) (np i64) (esc str) (eb i64) (fl i64) (lp i64)) -> i64
+    (if (fx>= i np) (if (fx< fl 0) i (fxor (fxshl (fx+ lp 1) 4) fl))
+      (let* ((b (byte p i)) (ie (if (fx>= eb 0) (fx= b eb) (string-eq-at p i esc))))
+        (cond
+          ((and ie (fx>= (fx+ i (len esc)) np)) -1)
+          ((and (not ie) (fx= b 37))
+           (if (fx< fl 0) i (like-scan-pat p (fx+ i 1) np esc eb (fxor fl 4) i)))
+          ((and (not ie) (fx>= fl 0) (fx= b 95))
+           (like-scan-pat p (fx+ i 1) np esc eb (fxor fl 1) lp))
+          (t (let ((j (if ie (fx+ i (len esc)) i)))
+               (like-scan-pat p (fx+ j (char-len p j np)) np esc eb (if (fx< fl 0) fl (fxor fl (if ie 10 2))) lp)))))))
 
-  ;; Skips consecutive unescaped '%' bytes starting at i.
-  (def- like-skip-pct ((p str) (i i64) (np i64) (esc str) (elen i64)) -> i64
-    (if (and (fx< i np) (not (and (fx> elen 0) (string-eq-at p i esc))) (fx= (byte p i) 37))
-      (like-skip-pct p (fx+ i 1) np esc elen)
-      i))
+  ;; Appends chunk list into a presized strbuf (for > 64 MiB like-esc-str parity with baseline strbuf).
+  (def- push-chunks! ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (push-chunks! (cdr xs) (strbuf-push-str! sb (car xs)))))
 
-  ;; Extracts one ASCII-lowercased literal segment from p[i .. np) up to the next unescaped '%' or end.
-  (def- like-next-seg ((p str) (i i64) (np i64) (esc str) (elen i64) (sb !strbuf)) -> (values str i64)
-    (cond
-      ((fx>= i np) (values (strbuf-to-str sb) i))
-      ((and (fx> elen 0) (string-eq-at p i esc))
-       (let* ((j2 (fx+ i elen))
-              (lj (char-len p j2 np)))
-         (if (fx= lj 1)
-           (let ((c (byte p j2)))
-             (like-next-seg p (fx+ j2 1) np esc elen (strbuf-push-byte! sb (if (upper-p c) (fx+ c 32) c))))
-           (like-next-seg p (fx+ j2 lj) np esc elen (strbuf-push-slice! sb p j2 (fx+ j2 lj))))))
-      ((fx= (byte p i) 37) (values (strbuf-to-str sb) i))
-      (t (let ((lj (char-len p i np)))
-           (if (fx= lj 1)
-             (let ((c (byte p i)))
-               (like-next-seg p (fx+ i 1) np esc elen (strbuf-push-byte! sb (if (upper-p c) (fx+ c 32) c))))
-             (like-next-seg p (fx+ i lj) np esc elen (strbuf-push-slice! sb p i (fx+ i lj))))))))
+  ;; Decodes bounded escaped literal segment p[i .. len(p)) into an ASCII-lowercased string (preserves > 64 MiB parity).
+  (def- like-esc-str ((p str) (i i64) (esc str) (chunks (list str)) (tot i64)) -> str
+    (let ((end (len p)) (f (string-find p esc i)))
+      (if (fx< f 0)
+        (let* ((tail (if (fx= i 0) p (sub p i end))) (all (fx+ tot (len tail))))
+          (string-downcase
+            (if (or (null chunks) (fx<= all 67108864))
+              (join-rev tail chunks)
+              (push-chunks! (reverse (cons tail chunks)) (strbuf-new all)))))
+        (let* ((mid (and (fx= (fxand (byte esc 0) 192) 128)
+                         (let ((c0 (back-cont p i f))) (and (fx> c0 i) (fx>= (byte p (fx- c0 1)) 192)))))
+               (st (if mid i (fx+ f (len esc))))
+               (nx (if mid (skip-cont p (fx+ f 1) end) (fx+ st (char-len p st end))))
+               (c1 (if (or mid (fx<= f i)) chunks (cons (sub p i f) chunks)))
+               (dt (if mid (fx- nx i) (fx+ (fx- f i) (fx- nx st)))))
+          (like-esc-str p nx esc (cons (sub p st nx) c1) (fx+ tot dt))))))
 
-  ;; Splits a '_'-free LIKE pattern into unescaped ASCII-lowercased segments plus leading/trailing '%' flags.
-  (def- like-split-segs ((p str) (i i64) (np i64) (esc str) (elen i64) (acc (list str)) (ended-pct bool))
-    -> (values (list str) bool)
-    (let ((j (like-skip-pct p i np esc elen)))
-      (if (fx>= j np)
-        (values (reverse acc) (or ended-pct (fx> j i)))
-        (bind (seg k) (like-next-seg p j np esc elen (strbuf-new 32))
-          (like-split-segs p k np esc elen (cons seg acc) nil)))))
+  ;; Streaming matcher for '_'-free LIKE prefix/middle segments p[i .. pend) on lo[pos .. end) (eb = -2 for escape-free SIMD).
+  (def- like-pct-esc ((lo str) (pos i64) (end i64) (p str) (i i64) (pend i64) (esc str) (eb i64) (anc bool)) -> bool
+    (let ((i0 (if (fx= eb -2) (skip-eq-left p i pend 37) i)))
+      (if (fx>= i0 pend) t
+        (let ((k (if (fx= eb -2)
+                   (let ((f (string-find p "%" i0))) (if (or (fx< f 0) (fx> f pend)) pend f))
+                   (like-scan-pat p i0 pend esc eb -1 -1))))
+          (if (fx= k i0)
+            (like-pct-esc lo pos end p (fx+ i0 1) pend esc eb nil)
+            (let* ((raw (sub p i0 k))
+                   (seg (if (fx= eb -2) (string-downcase raw) (like-esc-str raw 0 esc nil 0)))
+                   (sl (len seg))
+                   (m (if anc (if (and (fx<= (fx+ pos sl) end) (string-eq-at lo pos seg)) pos -1) (string-find lo seg pos))))
+              (and (fx>= m 0) (fx<= (fx+ m sl) end)
+                   (like-pct-esc lo (fx+ m sl) end p k pend esc eb nil))))))))
 
-  ;; Splits a non-empty list into (values init-list last-element).
-  (def- like-split-last ((xs (list str)) (acc (list str))) -> (values (list str) str)
-    (if (null (cdr xs)) (values (reverse acc) (car xs)) (like-split-last (cdr xs) (cons (car xs) acc))))
+  ;; Index of the last '%' in p[lo .. hi), given p[lo] == '%' (hi > lo).
+  (def- last-pct ((p str) (lo i64) (hi i64)) -> i64
+    (let ((h1 (fx- hi 1))) (if (fx= (byte p h1) 37) h1 (last-pct p lo h1))))
 
-  ;; Finds middle literal segments sequentially in lo[pos .. end) in O(N + M) time via SIMD string-find.
-  (def- like-find-mids ((lo str) (pos i64) (end i64) (segs (list str))) -> bool
-    (if (null segs)
-      t
-      (let* ((seg (car segs)) (sl (len seg)) (k (string-find lo seg pos)))
-        (if (or (fx< k 0) (fx> (fx+ k sl) end)) nil (like-find-mids lo (fx+ k sl) end (cdr segs))))))
-
-  ;; Linear-time O(N + M) LIKE matcher for patterns without unescaped '_' wildcards.
-  (def- like-match-pct-only ((s str) (p str) (esc str)) -> bool
-    (let* ((np (len p))
-           (ns (len s))
-           (elen (len esc))
-           (lead-pct (and (fx> np 0) (not (and (fx> elen 0) (string-eq-at p 0 esc))) (fx= (byte p 0) 37))))
-      (bind (segs trail-pct) (like-split-segs p 0 np esc elen nil nil)
-        (if (null segs)
-          (or lead-pct (fx= ns 0))
-          (let ((lo (string-downcase s)))
-            (if (and (not lead-pct) (not trail-pct) (null (cdr segs)))
-              (equal lo (car segs))
-              (let* ((p0 (if lead-pct 0 (len (car segs))))
-                     (ok-head (or lead-pct (and (fx<= p0 ns) (string-eq-at lo 0 (car segs)))))
-                     (rem1 (if lead-pct segs (cdr segs))))
-                (cond
-                  ((not ok-head) nil)
-                  ((or trail-pct (null rem1)) (like-find-mids lo p0 ns rem1))
-                  (t
-                   (bind (mids last-seg) (like-split-last rem1 nil)
-                     (let ((ll (len last-seg)))
-                       (if (or (fx> (fx+ p0 ll) ns) (not (string-eq-at lo (fx- ns ll) last-seg)))
-                         nil
-                         (like-find-mids lo p0 (fx- ns ll) mids)))))))))))))
-
-  ;; Step-budgeted LIKE matcher for '_' patterns: returns 1 match, 0 mismatch, or -1 if step budget exhausted.
-  (def- like-match-lim ((s str) (ns i64) (p str) (np i64) (esc str) (si i64) (pj i64) (sp i64) (ss i64) (rem i64)) -> i64
-    (cond
-      ((fx<= rem 0) -1)
-      ((fx>= pj np) (if (fx>= si ns) 1 (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1))))
-      ((and (fx> (len esc) 0) (string-eq-at p pj esc))
-       (let ((j2 (fx+ pj (len esc))))
-         (cond
-           ((fx>= j2 np) 0)
-           ((fx>= si ns) (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1)))
-           (t (let ((lj (char-len p j2 np)) (li (char-len s si ns)))
-                (if (like-char-eq s si li p j2 lj)
-                  (like-match-lim s ns p np esc (fx+ si li) (fx+ j2 lj) sp ss (fx- rem 1))
-                  (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1))))))))
-      ((fx= (byte p pj) 37) (like-match-lim s ns p np esc si (fx+ pj 1) (fx+ pj 1) si (fx- rem 1)))
-      ((fx= (byte p pj) 95)
-       (if (fx< si ns)
-         (like-match-lim s ns p np esc (fx+ si (char-len s si ns)) (fx+ pj 1) sp ss (fx- rem 1))
-         (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1))))
-      ((fx>= si ns) (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1)))
-      (t (let ((lj (char-len p pj np)) (li (char-len s si ns)))
-           (if (like-char-eq s si li p pj lj)
-             (like-match-lim s ns p np esc (fx+ si li) (fx+ pj lj) sp ss (fx- rem 1))
-             (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1)))))))
-
-  ;; Evaluates SQL LIKE with O(N + M) linear matching for '%'-only patterns and a 32M-step cap for '_' patterns.
+  ;; Evaluates SQL LIKE: escape-free zero-alloc SWAR exact/prefix/suffix/prefix+suffix, suffix-first escaped streaming, 32M '_' cap.
   (def like-match-eval ((s str) (p str) (esc str)) -> i64
-    (bind (has-us valid) (like-scan-pat p 0 (len p) esc (len esc) nil)
+    (let* ((ns (len s))
+           (np (len p))
+           (el (len esc))
+           (eb (if (fx= el 1) (byte esc 0) -1))
+           (st (if (fx= el 0) (if (fx>= (string-find p "_" 0) 0) 1 0) (like-scan-pat p 0 np esc eb 0 -1))))
       (cond
-        ((not valid) 0)
-        ((not has-us) (if (like-match-pct-only s p esc) 1 0))
-        (t (like-match-lim s (len s) p (len p) esc 0 0 -1 0 33554432)))))
-
-  ;; Number of UTF-8 characters in s[i, n), NUL bytes included.
-  (def char-count-all ((s str) (i i64) (n i64) (k i64)) -> i64
-    (if (fx>= i n) k (char-count-all s (fx+ i (char-len s i n)) n (fx+ k 1))))
+        ((fx< st 0) 0)
+        ((not (fx= (fxand st 1) 0)) (like-match-core s ns p np esc 0 0 -1 0 33554432))
+        (t
+         (let* ((he (not (fx= (fxand st 8) 0)))
+                (p0 (if he 0 (string-find p "%" 0)))
+                (lp
+                  (cond
+                    (he (fx- (fxshr st 4) 1))
+                    ((fx< p0 0) -1)
+                    (t (last-pct p p0 np))))
+                (so (if (or he (fx< lp 0)) 0 (fx+ lp 1)))
+                (suf (if he (if (fx< (fx+ lp 1) np) (like-esc-str (if (fx< lp 0) p (sub p (fx+ lp 1) np)) 0 esc nil 0) "") p))
+                (sl (fx- (len suf) so)))
+           (if (and (if (fx< lp 0) (fx= ns sl) (fx<= (fx+ p0 sl) ns))
+                    (or (fx<= p0 0) (ci-eq-at s 0 p 0 p0))
+                    (or (fx= sl 0) (ci-eq-at s (fx- ns sl) suf so sl))
+                    (or (fx<= lp 0)
+                        (and (not he) (fx>= (skip-eq-left p p0 lp 37) lp))
+                        (like-pct-esc (string-downcase s) p0 (fx- ns sl)
+                                      p (if he 0 (fx+ p0 1)) lp esc (if he eb -2) he)))
+             1 0))))))
 
   ;; Evaluates SQLite substr(s, p1a, p2a) using UTF-8 character offsets.
   (def substr-eval ((s str) (p1a i64) (p2a i64)) -> str
     (let* ((n (len s)) (slen (if (fx< p1a 0) (char-count s 0 n 0) 0)) (neg2 (fx< p2a 0)) (p2b (if neg2 (fx- 0 p2a) p2a)))
       (bind (p1 p2) (substr-adjust p1a p2b slen)
         (bind (q1 q2) (if neg2 (let ((r1 (fx- p1 p2))) (if (fx< r1 0) (values 0 (fx+ p2 r1)) (values r1 p2))) (values p1 p2))
-          (let* ((st (skip-chars s 0 n q1)) (en (skip-chars s st n q2))) (sub s st en))))))
+          (let* ((st (skip-chars s 0 n q1)) (en (skip-chars s st n q2)))
+            (slice-sub s st en n))))))
 
   ;; Evaluates SQLite instr(s, f): 1-based UTF-8 character position (counting NUL), or 0.
   (def instr-eval ((s str) (f str)) -> i64
-    (let ((k (string-find s f 0))) (if (fx< k 0) 0 (fx+ 1 (char-count-all (sub s 0 k) 0 k 0)))))
+    (let ((k (string-find s f 0)))
+      (if (fx< k 0) 0 (fx+ 1 (utf8-scan s 0 k k 0 0)))))
 
-  ;; Evaluates SQLite replace(xs, ys, zs) under max-len, returning (values ok result).
+  ;; Single-pass replacement loop with <= 4096 B strbuf chunks (O(output) assembly; search bound from string-find; 64 MiB parity).
+  (def- replace-loop ((xs str) (ys str) (zs str) (i i64) (j i64) (chunks (list str)) (sb !strbuf)) -> str
+    (let ((cur (strbuf-len sb)))
+      (if (fx< j 0)
+        (let ((n (len xs)))
+          (if (and (null chunks) (fx<= (fx+ cur (fx- n i)) 4096))
+            (strbuf-to-str (strbuf-push-slice! sb xs i n))
+            (join-rev (sub xs i n) (if (fx> cur 0) (cons (strbuf-to-str sb) chunks) chunks))))
+        (let ((fits (fx<= (fx+ (fx+ cur (fx- j i)) (len zs)) 4096)))
+          (cond
+            ((and (not fits) (not (fx= cur 0)))
+             (replace-loop xs ys zs i j (cons (strbuf-to-str sb) chunks) (strbuf-new 4096)))
+            ((and (not fits) (fx> j i))
+             (replace-loop xs ys zs j j (cons (sub xs i j) chunks) sb))
+            (t
+             (let ((ni (fx+ j (len ys))))
+               (replace-loop xs ys zs ni (string-find xs ys ni)
+                             (if fits chunks (cons zs chunks))
+                             (if fits (strbuf-push-str! (strbuf-push-slice! sb xs i j) zs) sb)))))))))
+
+  ;; Evaluates SQLite replace(xs, ys, zs) under max-len (O(output) chunked assembly; search bound from string-find).
   (def replace-eval ((xs str) (ys str) (zs str) (max-len i64)) -> (values bool str)
-    (let ((k (count-occ xs ys 0 0)))
-      (if (> (+ (- (len xs) (* k (len ys))) (* k (len zs))) max-len)
-        (values nil "")
-        (values t (string-join (split-on xs ys 0 nil) zs))))))
+    (let* ((n (len xs)) (sl (len ys)) (d (fx- (len zs) sl))
+           (j0 (if (fx<= sl 0) -1 (string-find xs ys 0))))
+      (if (or (fx<= (if (or (fx< j0 0) (fx<= d 0)) n (fx+ n (fx* n d))) max-len)
+              (and (fx>= j0 0) (fx<= (fx+ n (fx* (count-occ xs ys (fx+ j0 sl) 1) d)) max-len)))
+        (values t (if (fx< j0 0) xs
+                    (let ((cap0 (if (fx> n 2048) 4096 (fxshl 1 (fx- 64 (i64-clz (if (fx<= n 32) 31 (fx- n 1))))))))
+                      (replace-loop xs ys zs 0 j0 nil (strbuf-new cap0)))))
+        (values nil "")))))

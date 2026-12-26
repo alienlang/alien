@@ -246,7 +246,7 @@
       "tests/stdlib/codec/wasm_e2e_test.aln"
       "tests/stdlib/codec/wasm_scale_test.aln"
       "tests/stdlib/codec/archive_test.aln" "tests/stdlib/codec/archive_bomb_time.aln"
-      "tests/stdlib/data/sql_test.aln" "tests/stdlib/data/sql_dos_time.aln"
+      "tests/stdlib/data/sql_test.aln" "tests/stdlib/data/sql_text_w8s_test.aln" "tests/stdlib/data/sql_dos_time.aln"
       "tests/stdlib/formats/toml/toml_test.aln" "tests/stdlib/formats/toml/toml_dos_time.aln"
       "tests/stdlib/formats/toml/toml_mem_test.aln"
       "tests/stdlib/codec/cbor_scale_test.aln"
