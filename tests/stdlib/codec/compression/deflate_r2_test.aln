@@ -1,0 +1,274 @@
+;;; Pure-Alien (--strict-types --caps none) R2 deflate regression & adversarial test suite.
+;;; Covers Mode 1 db=25 (dist 25..32, ln 3..25) in both fused-loop-lm! and tail-step!, Mode 1 fill-lit10! across
+;;; code lengths 1..15, copy-i32! 8x 0-BCE, Mode 0/2 cold small-dist & rle1-run! paths, and L1 scan-direct-leaf /
+;;; init-l1-luts! / build-emit-luts! / tally-train! 0-BCE parity & error handling.
+
+(import deflate :as z)
+(import result :as res)
+
+;; Accumulates failed check labels and total check count.
+(struct Tally (fails (list str)) (count i64))
+
+;; Records one boolean check into tally t0.
+(def- check ((lbl str) (ok bool) (t0 Tally)) -> Tally
+  (make-tally (if ok (tally-fails t0) (cons lbl (tally-fails t0))) (fx+ (tally-count t0) 1)))
+
+;; Repeats string s k times into strbuf sb.
+(def- rep-go ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-go s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Repeats string s k times using a pre-sized strbuf.
+(def- rep ((s str) (k i64)) -> str
+  (rep-go s k (strbuf-new (fx* (len s) k))))
+
+;; Deterministic ASCII text generator exercising L1 scan-direct-leaf and Mode 0 dynamic Huffman blocks.
+(def- gen-text ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (pick (fxand (fxshr nx 16) 7))
+           (chunk (cond
+                    ((fx= pick 0) "the quick brown fox jumps over the lazy dog; ")
+                    ((fx= pick 1) "deflate rfc1951 huffman lz77 sliding window! ")
+                    ((fx= pick 2) "alpha beta gamma delta epsilon zeta eta theta ")
+                    ((fx= pick 3) "0123456789 abcdefghijklmnopqrstuvwxyz\n")
+                    ((fx= pick 4) "function scan_direct_leaf(src, out, lim) { } ")
+                    ((fx= pick 5) "compressed block dynamic tree length code 25 ")
+                    ((fx= pick 6) "lorem ipsum dolor sit amet consectetur elit. ")
+                    (t (cat "var_" (str (fxand nx 255)) " = " (str (fxand (fxshr nx 8) 99)) "; ")))))
+      (gen-text (fx+ i (len chunk)) n nx (strbuf-push-str! sb chunk)))))
+
+;; Generates structured JSON-like records with long matches (>= 64 B) AND dist=25..32 short matches (Mode 1 + db=25).
+(def- gen-m1-db25 ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((tag (str (fx+ 1000 (fxand i 999))))
+           ;; Repeating 28-byte motif at distance 28 (dsym=9, db=25, extra=3) interleaved with 96-byte long matches.
+           (m28 "abcdefghijklmnop_0123456789_")
+           (long96 "{\"kind\":\"record\",\"payload\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"id\":")
+           (rec (cat long96 tag ",\"m\":\"" m28 m28 "\",\"end\":" (str (fxand i 63)) "}\n")))
+      (gen-m1-db25 (fx+ i 1) n (strbuf-push-str! sb rec)))))
+
+;; Generates mixed binary + short-dist (dist 4..16, overlap ln 5..32) data exercising Mode 2 dup-w! & unfused arms.
+(def- gen-m2-short ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((a (cat "ABCDABCD" "1234567812345678" "0123456789abcdef0123456789abcdef"))
+           (b (cat (bytes-u32 (fx* (fx+ i 1) 2654435761)) (bytes-u32 (fx* (fx+ i 17) 2246822519)))))
+      (gen-m2-short (fx+ i 1) n (strbuf-push-str! (strbuf-push-str! sb a) b)))))
+
+;; Generates data with long RLE-1 runs (dist=1) + varied small-dist matches (dist=4/8/16) in Mode 0 blocks.
+(def- gen-rle-small ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((c (bytes-byte (fx+ 65 (fxand i 15))))
+           (seg (cat "hdr_" (str i) ":" (rep c 40) "WXYZ" "WXYZ" "12345678" "12345678"
+                     "0123456789ABCDEF" "0123456789ABCDEF" "\n")))
+      (gen-rle-small (fx+ i 1) n (strbuf-push-str! sb seg)))))
+
+;; Packs little-endian LSB bits into a byte string via (out, bb, bc) accumulator.
+(struct BitW (out str) (bb i64) (bc i64))
+
+;; Flushes complete bytes from BitW into its byte string.
+(def- bw-flush ((out str) (bb i64) (bc i64)) -> BitW
+  (if (fx< bc 8)
+    (make-bitw out bb bc)
+    (bw-flush (cat out (bytes-byte (fxand bb 255))) (fxshr bb 8) (fx- bc 8))))
+
+;; Appends n LSB-first bits of val to BitW.
+(def- bw-put ((bw BitW) (val i64) (n i64)) -> BitW
+  (let* ((bb (fxor (bitw-bb bw) (fxshl (fxand val (fx- (fxshl 1 n) 1)) (bitw-bc bw))))
+         (bc (fx+ (bitw-bc bw) n)))
+    (bw-flush (bitw-out bw) bb bc)))
+
+;; Finishes BitW, flushing any final partial byte with zero padding.
+(def- bw-done ((bw BitW)) -> str
+  (if (fx> (bitw-bc bw) 0) (cat (bitw-out bw) (bytes-byte (fxand (bitw-bb bw) 255))) (bitw-out bw)))
+
+;; Reverses the low k bits of x (MSB-first Huffman code -> LSB-first DEFLATE wire bits).
+(def- rev-bits ((x i64) (k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (rev-bits (fxshr x 1) (fx- k 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+;; Emits k copies of code-length symbol cl-sym (3-bit fixed CL code in our custom header).
+(def- emit-cl-rep ((bw BitW) (sym i64) (k i64)) -> BitW
+  (if (fx<= k 0) bw (emit-cl-rep (bw-put bw (rev-bits sym 3 0) 3) sym (fx- k 1))))
+
+;; Emits k repeats of a Mode 1 db=25 token group (literal + two fused db=25 matches + one 38B long match).
+;; Uses our custom canonical 274-sym litlen tree (sym 273 len=3 triggers Mode 1) and 14-sym dist tree (dsym 9 db=25).
+(def- emit-m1-db25-tokens ((bw BitW) (k i64)) -> BitW
+  (if (fx<= k 0) bw
+    ;; Custom complete canonical litlen tree (274 syms, all active syms len=3):
+    ;;   'A'(65):000, 'B'(66):001, 'C'(67):010, 'D'(68):011, EOB(256):100,
+    ;;   sym 265(ln 11..12, eb=1):101, sym 270(ln 23..26, eb=2):110, sym 273(ln 35..42, eb=3):111.
+    ;; Custom complete canonical dist tree (14 syms, len=1):
+    ;;   dsym 9 (db=25, eb=3 -> dist 25..32): 0; dsym 13 (db=97, eb=5 -> dist 97..128): 1.
+    ;; Each repeat is 32 bits (4 B) emitting 76 B: 'B', ln=12 d=28 (db=25), ln=25 d=25 (db=25), ln=38 d=100.
+    (let* ((b1 (bw-put bw (rev-bits 1 3 0) 3))
+           (b2 (bw-put (bw-put (bw-put (bw-put b1 (rev-bits 5 3 0) 3) 1 1) 0 1) 3 3))
+           (b3 (bw-put (bw-put (bw-put (bw-put b2 (rev-bits 6 3 0) 3) 2 2) 0 1) 0 3))
+           (b4 (bw-put (bw-put (bw-put (bw-put b3 (rev-bits 7 3 0) 3) 3 3) 1 1) 3 5)))
+      (emit-m1-db25-tokens b4 (fx- k 1)))))
+
+;; Emits the 128-byte ABCD seed literals for the custom Mode 1 db=25 block.
+(def- emit-m1-seed ((bw BitW) (k i64)) -> BitW
+  (if (fx<= k 0) bw
+    (let* ((b1 (bw-put bw (rev-bits 0 3 0) 3))
+           (b2 (bw-put b1 (rev-bits 1 3 0) 3))
+           (b3 (bw-put b2 (rev-bits 2 3 0) 3))
+           (b4 (bw-put b3 (rev-bits 3 3 0) 3)))
+      (emit-m1-seed b4 (fx- k 1)))))
+
+;; Appends k bytes copied from distance dist inside string cur (reference LZ77 replay for custom stream).
+(def- replay-copy ((cur str) (dist i64) (k i64)) -> str
+  (if (fx<= k 0) cur
+    (replay-copy (cat cur (bytes-byte (byte cur (fx- (len cur) dist)))) dist (fx- k 1))))
+
+;; Reference plaintext replay matching emit-m1-db25-tokens for reps iterations + tail db=25 match.
+(def- replay-m1-db25 ((cur str) (k i64)) -> str
+  (if (fx<= k 0)
+    (let* ((s1 (cat cur "C"))
+           (s2 (replay-copy s1 29 11))
+           (s3 (replay-copy s2 25 25)))
+      (cat s3 "D"))
+    (let* ((s1 (cat cur "B"))
+           (s2 (replay-copy s1 28 12))
+           (s3 (replay-copy s2 25 25))
+           (s4 (replay-copy s3 100 38)))
+      (replay-m1-db25 s4 (fx- k 1)))))
+
+;; Builds a handcrafted Mode 1 BTYPE=2 bitstream + expected plaintext (128 + reps*76 + 38 B, plus 4 B stored tail if !fin).
+;; With reps=140 fin=t (rem-in >= 512) or fin=nil (BFINAL=0, prev-bout=-1), dyn-small? is false so Mode 1 fused-run-block! runs.
+(def- make-m1-db25-stream ((reps i64) (fin bool)) -> (pair str str)
+  (let* (;; Header: BFINAL=fin, BTYPE=2 (10b), HLIT=274-257=17, HDIST=14-1=13, HCLEN=19-4=15.
+         (b0 (bw-put (bw-put (bw-put (bw-put (bw-put (make-bitw "" 0 0) (if fin 1 0) 1) 2 2) 17 5) 13 5) 15 4))
+         ;; CL order: 16,17,18, 0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 (8 active CL syms with len=3: 8 * 1/8 = 1).
+         ;; Canonical 3-bit codes for {0,1,2,3,4,16,17,18}: 0->000, 1->001, 2->010, 3->011, 4->100, 16->101, 17->110, 18->111.
+         (b1 (bw-put (bw-put (bw-put (bw-put b0 3 3) 3 3) 3 3) 3 3))
+         (b2 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-put (bw-put b1 0 3) 0 3) 0 3) 0 3) 0 3) 0 3) 0 3))
+         (b3 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-put (bw-put (bw-put b2 3 3) 0 3) 3 3) 0 3) 3 3) 0 3) 3 3) 0 3))
+         ;; Litlen lengths (274 total):
+         ;;   0..64 (65 zeros): sym 18(111) + 54(7b) = 65 zeros
+         ;;   65..68: four 3s (sym 3 = 011)
+         ;;   69..255 (187 zeros): 138 zeros (sym 18 + 127) + 49 zeros (sym 18 + 38)
+         ;;   256: 3 (EOB)
+         ;;   257..264 (8 zeros): sym 17(110) + 5(3b)
+         ;;   265: 3
+         ;;   266..269 (4 zeros): sym 17(110) + 1(3b)
+         ;;   270: 3
+         ;;   271..272 (2 zeros): sym 0, sym 0
+         ;;   273: 3
+         (b4 (bw-put (bw-put b3 (rev-bits 7 3 0) 3) 54 7))
+         (b5 (emit-cl-rep b4 3 4))
+         (b6 (bw-put (bw-put (bw-put (bw-put b5 (rev-bits 7 3 0) 3) 127 7) (rev-bits 7 3 0) 3) 38 7))
+         (b7 (bw-put (bw-put (bw-put b6 (rev-bits 3 3 0) 3) (rev-bits 6 3 0) 3) 5 3))
+         (b8 (bw-put (bw-put (bw-put b7 (rev-bits 3 3 0) 3) (rev-bits 6 3 0) 3) 1 3))
+         (b9 (bw-put (bw-put (bw-put (bw-put b8 (rev-bits 3 3 0) 3) (rev-bits 0 3 0) 3) (rev-bits 0 3 0) 3) (rev-bits 3 3 0) 3))
+         ;; Dist lengths (14 total): 0..8 (9 zeros: sym 17 + 6), 9: 1, 10..12 (3 zeros: sym 17 + 0), 13: 1.
+         (b10 (bw-put (bw-put (bw-put b9 (rev-bits 6 3 0) 3) 6 3) (rev-bits 1 3 0) 3))
+         (b11 (bw-put (bw-put (bw-put b10 (rev-bits 6 3 0) 3) 0 3) (rev-bits 1 3 0) 3))
+         ;; Payload: 32*4 = 128B ABCD seed + reps iterations (each 76B) + tail db=25 matches (38B) + EOB.
+         (b12 (emit-m1-seed b11 32))
+         (b13 (emit-m1-db25-tokens b12 reps))
+         ;; Final tail tokens (decoded by tail-step! in the final <= 8 B of bitstream or when lim - 264 <= olen):
+         ;;   'C'(010), match ln=11 dist=29 (sym 265: 101 + eb 0 + dsym 9: 0 + deb 4),
+         ;;   match ln=25 dist=25 (sym 270: 110 + eb 2 + dsym 9: 0 + deb 0), 'D'(011), EOB(100).
+         (b14 (bw-put b13 (rev-bits 2 3 0) 3))
+         (b15 (bw-put (bw-put (bw-put (bw-put b14 (rev-bits 5 3 0) 3) 0 1) 0 1) 4 3))
+         (b16 (bw-put (bw-put (bw-put (bw-put b15 (rev-bits 6 3 0) 3) 2 2) 0 1) 0 3))
+         (b17 (bw-put (bw-put b16 (rev-bits 3 3 0) 3) (rev-bits 4 3 0) 3))
+         ;; When fin=nil, append a BFINAL=1 stored block ("TAIL") so BFINAL=0 block 0 bypasses dyn-small? (rem-in < 512).
+         (b18 (if fin b17
+                (let* ((bh (bw-put b17 1 3))
+                       (pad (fxand (fx- 8 (bitw-bc bh)) 7))
+                       (ba (if (fx> pad 0) (bw-put bh 0 pad) bh)))
+                  (bw-put (bw-put ba 4 16) 65531 16))))
+         (wire (if fin (bw-done b18) (cat (bw-done b18) "TAIL")))
+         (plain0 (replay-m1-db25 (rep "ABCD" 32) reps))
+         (plain (if fin plain0 (cat plain0 "TAIL"))))
+    (cons wire plain)))
+
+;; Verifies raw inflate across all 3 public APIs (string, -into! with slack & exact lim, -into-ctx!).
+(def- raw-inf3-ok? ((wire str) (plain str) (cx z/DeflateCtx)) -> bool
+  (let* ((n (len plain))
+         (s-ok (match (z/deflate-decompress wire) ((res/Ok v) (equal v plain)) ((res/Err _) nil)))
+         ((o1 !u8-vec) (z/deflate-decompress-into! wire (u8-vec-make (fx+ n 64) 0) (fx+ n 1024)))
+         (n1 (z/deflate-into-len o1))
+         (i1-ok (and (fx= n1 n) (equal (bytes-from-tvec o1 0 n1) plain)))
+         ((o1e !u8-vec) (z/deflate-decompress-into! wire (u8-vec-make (fx+ n 64) 0) n))
+         (n1e (z/deflate-into-len o1e))
+         (i1e-ok (and (fx= n1e n) (equal (bytes-from-tvec o1e 0 n1e) plain)))
+         ((o2 !u8-vec) (z/deflate-decompress-into-ctx! wire 0 (len wire) (u8-vec-make (fx+ n 64) 0) (fx+ n 1024) cx))
+         (n2 (z/deflate-into-len o2))
+         (i2-ok (and (fx= n2 n) (equal (bytes-from-tvec o2 0 n2) plain))))
+    (and s-ok i1-ok i1e-ok i2-ok)))
+
+;; Verifies zlib + raw round-trip across string and -into! compress APIs (plus exact bit-identity when <= 256 KiB).
+(def- level-roundtrip-ok? ((plain str) (lv i64) (cx z/DeflateCtx)) -> bool
+  (let* ((cr (z/deflate-compress-level plain lv))
+         ((ur !u8-vec) (z/deflate-compress-into! plain lv (u8-vec-make 0 0)))
+         (nr (z/deflate-into-len ur))
+         (ur-s (bytes-from-tvec ur 0 nr))
+         (cz (z/zlib-compress-level plain lv))
+         ((uz !u8-vec) (z/zlib-compress-into! plain lv (u8-vec-make 0 0)))
+         (nz (z/deflate-into-len uz))
+         (uz-s (bytes-from-tvec uz 0 nz))
+         (z-ok (match (z/zlib-decompress cz) ((res/Ok v) (equal v plain)) ((res/Err _) nil)))
+         (zu-ok (match (z/zlib-decompress uz-s) ((res/Ok v) (equal v plain)) ((res/Err _) nil)))
+         ((oz !u8-vec) (z/zlib-decompress-into-ctx! cz (u8-vec-make (fx+ (len plain) 64) 0) (fx+ (len plain) 1024) cx))
+         (no (z/deflate-into-len oz))
+         (bit-id (if (fx<= (len plain) 262144) (and (equal ur-s cr) (equal uz-s cz)) t)))
+    (and bit-id (raw-inf3-ok? cr plain cx) (raw-inf3-ok? ur-s plain cx)
+         z-ok zu-ok (fx= no (len plain)) (equal (bytes-from-tvec oz 0 no) plain))))
+
+;; Sweeps edge lengths lo..hi of src at level 1 to cover L1 0-BCE boundaries and tiny tails.
+(def- l1-edge-sweep? ((src str) (lo i64) (hi i64) (cx z/DeflateCtx)) -> bool
+  (cond
+    ((fx> lo hi) t)
+    ((level-roundtrip-ok? (sub src 0 lo) 1 cx)
+     (l1-edge-sweep? src (fx+ lo 1) hi cx))
+    (t nil)))
+
+;; Checks that truncated Mode 1 db=25 stream fails cleanly across all 3 inflate APIs.
+(def- corrupt-m1-rejected? ((wire str) (cx z/DeflateCtx)) -> bool
+  (let* ((trunc (sub wire 0 (fx- (len wire) 3)))
+         (s-err (match (z/deflate-decompress trunc) ((res/Ok _) nil) ((res/Err _) t)))
+         ((o1 !u8-vec) (z/deflate-decompress-into! trunc (u8-vec-make 4096 0) 65536))
+         ((o2 !u8-vec) (z/deflate-decompress-into-ctx! trunc 0 (len trunc) (u8-vec-make 4096 0) 65536 cx)))
+    (and s-err (fx< (z/deflate-into-len o1) 0) (fx< (z/deflate-into-len o2) 0))))
+
+;; Runs all R2 regression and adversarial checks.
+(def- run-all () -> Tally
+  (let* ((cx (z/deflate-fixed-ctx))
+         (t0 (make-tally nil 0))
+         (m1-hot (make-m1-db25-stream 140 t))
+         (m1-tail (make-m1-db25-stream 1 nil))
+         (txt64 (gen-text 0 65536 42 (strbuf-new 66000)))
+         (txt1m (cat (rep txt64 16) (sub txt64 0 4096)))
+         (m1-json (gen-m1-db25 0 600 (strbuf-new 120000)))
+         (m2-bin (gen-m2-short 0 900 (strbuf-new 64000)))
+         (rle-mix (gen-rle-small 0 600 (strbuf-new 60000)))
+         (t1 (check "r2-m1-db25-hot-and-tail-step"
+                    (and (fx>= (len (car m1-hot)) 560) (raw-inf3-ok? (car m1-hot) (cdr m1-hot) cx)) t0))
+         (t2 (check "r2-m1-db25-tail-only-small" (raw-inf3-ok? (car m1-tail) (cdr m1-tail) cx) t1))
+         (t3 (check "r2-m1-db25-corrupt-truncated"
+                    (and (fx>= (len (car m1-hot)) 560) (corrupt-m1-rejected? (car m1-hot) cx)) t2))
+         (t4 (check "r2-m1-json-l1-l6-fill-lit10"
+                    (and (level-roundtrip-ok? m1-json 1 cx) (level-roundtrip-ok? m1-json 6 cx)) t3))
+         (t5 (check "r2-m0-text-l1-l6-copy-i32"
+                    (and (level-roundtrip-ok? txt64 1 cx) (level-roundtrip-ok? txt64 6 cx)) t4))
+         (t6 (check "r2-l1-multi-superblock-1mib" (level-roundtrip-ok? txt1m 1 cx) t5))
+         (t7 (check "r2-m2-short-dist-dup-w"
+                    (and (level-roundtrip-ok? m2-bin 1 cx) (level-roundtrip-ok? m2-bin 6 cx)) t6))
+         (t8 (check "r2-m0-rle1-run-and-small-dist"
+                    (and (level-roundtrip-ok? rle-mix 1 cx) (level-roundtrip-ok? rle-mix 6 cx)) t7))
+         (t9 (check "r2-l1-edge-lengths-0..64" (l1-edge-sweep? txt64 0 64 cx) t8))
+         (t10 (check "r2-l1-edge-lengths-256..270" (l1-edge-sweep? txt64 256 270 cx) t9)))
+    t10))
+
+;; Formats failed check labels into a single space-separated string.
+(def- fmt-fails ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (fmt-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc " " (car xs))))))
+
+;; Entrypoint returning ALL_TESTS_PASSED on success (100% pure, --caps none).
+(def main () -> str
+  (let* ((res (run-all))
+         (fs (tally-fails res)))
+    (if (null fs)
+      (cat "ALL_TESTS_PASSED " (str (tally-count res)))
+      (cat "FAIL: " (fmt-fails (reverse fs) "")))))
