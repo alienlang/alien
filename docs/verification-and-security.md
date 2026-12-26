@@ -1173,9 +1173,9 @@ the approved recovery process.
   - **Total Theorems:** 632
   - **Make Target / Notes:** `make verify-alienboot` (also run by `make verify`; `B0..B22`, 161 Appendix D
     witnesses and 10 supplementary witnesses, Appendix C pin certificate, stateful v1
-    [`lib/os/boot_sm.aln`](../lib/os/boot_sm.aln) extraction with 68 public theorems across
+    [`lib/os/boot_mods/boot_sm.aln`](../lib/os/boot_mods/boot_sm.aln) extraction with 68 public theorems across
     `OsBootCtlSafety` (19), `OsBootCommitSafety` (17), `OsKeystoreSafety` (17), and `OsInitSafety` (15),
-    plus post-v1 [`lib/os/boot_m5_sm.aln`](../lib/os/boot_m5_sm.aln) extraction with 47 public
+    plus post-v1 [`lib/os/boot_mods/boot_m5_sm.aln`](../lib/os/boot_mods/boot_m5_sm.aln) extraction with 47 public
     universal/multi-step inductive & boxed-agreement theorems in `OsBootM5Safety` covering `AOSHF-AGG1`,
     Display Lock Fence, `T-RESERVE`/`AOSPR1`/2-phase uninstall, and `AOSPV2` rollover; see
     [AlienOS Boot, Packages & Keystore](designs/os/alien-os-boot-pkg-keystore-design.md) and
@@ -1260,7 +1260,7 @@ the approved recovery process.
   - **Public Theorems:** 50
   - **Total Theorems:** 62
   - **Make Target / Notes:** `make verify-os-whole-access` and `make test-os-capstone-aosw4` check 0-drift
-    extraction of Roots `45..56` from [`lib/os/whole_v4_access.aln`](../lib/os/whole_v4_access.aln), 28
+    extraction of Roots `45..56` from [`lib/os/whole_mods/whole_v4_access.aln`](../lib/os/whole_mods/whole_v4_access.aln), 28
     `W5-V4` `rfl` peer bridges across 11 frozen peer extracts, 40-bit pairwise bit disjointness & 7-role
     mutual exclusion `W13a`, Display Lock Fence & Media Capture non-leakage `W13`, native TCP/TLS/QUIC/H3 &
     Wireless v4 IFC `W14`, Wave M5 super-root / PQ quorum / physical flash `SiliconQualAuth` command

@@ -378,7 +378,7 @@
   (g/make-Suite "vault Lean mutants" "bench/verify/vault" (list "bench/verify/AlienPrelude.lean") (list "_typed" "_int")
     ;; `vault_sm.aln` also feeds the boot keystore extraction, which the checker selects with it.
     (list "bench/verify/vault" "bench/verify/AlienPrelude.lean" "bench/verify/verif_targets.aln" "lib/os/keystore.aln"
-          "lib/os/boot_commit.aln" "bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean")
+          "lib/os/boot_mods/boot_commit.aln" "bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean")
     (vault-family) (list (v1) (v2) (pq) (ext) (sm) (v2sm))
     (append (g/cases (v1) "lib/os/vault_access.aln" (append (v1-scalar-rows) (append (v1-owner-rows) (v1-use-rows))))
     (append (g/cases (v2) "lib/os/vault_v2_access.aln" (append (v2-custody-rows) (v2-sync-rows)))

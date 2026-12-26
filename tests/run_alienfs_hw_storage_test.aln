@@ -1170,7 +1170,7 @@
 (def- compile-adapter () -> i64 (!fs-ro !fs-rw !exec !io !try)
   (if (not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-run")))
     (progn (print-err "[FAIL] build/alien and build/alien-run are required for the strict-type gate") 1)
-    (let* ((p "lib/os/fs_flash_hal.aln") (b (sh/read-file-or p "")) (n (len b)) (lines (line-count b 0 0))
+    (let* ((p "lib/os/fs_mods/fs_flash_hal.aln") (b (sh/read-file-or p "")) (n (len b)) (lines (line-count b 0 0))
            (smoke (sh/with-temp-dir "afs-hw-smoke"
                     (lambda ((dir str)) -> (tuple i64 str str)
                       (let* ((f (sh/path-join dir "smoke.aln")) (_w (write-file f (smoke-src))))
@@ -1180,7 +1180,7 @@
         (checks "adapter gate" (list
           (cons "physical LOC and trailing newline" (and (fx> n 0) (fx<= lines 1200) (fx= (byte b (fx- n 1)) 10)))
           (cons "companion compiles (not just checks) with --caps none --strict-types" (compiles-p p))
-          (cons "executor compiles (not just checks) with --caps none --strict-types" (compiles-p "lib/os/hal_flash_ej.aln"))
+          (cons "executor compiles (not just checks) with --caps none --strict-types" (compiles-p "lib/os/hal_mods/hal_flash_ej.aln"))
           (cons "caps-free strict NOR lifecycle smoke runs to completion" (fx= (at smoke 0) 0))) 0)))))
 
 ;; R3 regressions: full-bad-list NAND erase-verify-fail -> ERR_FLASH_WEAR (M1) and zero-len write on halted executor -> ERR_FLASH_RO (L1).
@@ -1209,7 +1209,7 @@
 ;; Externally pinned canonical SHA-256 of bench/verify/os/flash_journal_d2_manifest.json
 ;; (derived mechanically from complete transitive import closure + docs normative body + Lean + tools).
 (def- D2-MANIFEST-PINNED-SHA256 () -> str
-  "6a0ea07d4ec1f36a4e2d94458521d5fa3025c5fa9c71f6559e060a92cbae5343")
+  "2957d4c315cbd3970372ee0a575475d50b6d6e07784ca14adc9ca28342d4fdb5")
 
 ;; Exercise all Approved v4.13 runtime guards: disjoint SiliconQualAuth vs SimFlashAuth, floor-scoped
 ;; two-phase revocation_update_fence + single nv_revocation_owner + registration inheritance + doorbell
@@ -1322,7 +1322,7 @@
 (def- mark-dev-fails ((e ej/EjExec) (xs (list i64))) -> ej/EjExec
   (if (null xs) e (mark-dev-fails (ej/ej-exec-record-dev-fail e (car xs) t) (cdr xs))))
 
-;; End-to-end live executor tests for inline v4.13 guards in lib/os/fs_flash_hal.aln & lib/os/hal_flash_ej.aln.
+;; End-to-end live executor tests for inline v4.13 guards in lib/os/fs_mods/fs_flash_hal.aln & lib/os/hal_mods/hal_flash_ej.aln.
 (def- live-v413-executor-tests ((nand bool)) -> i64 !io
   (let* ((d0 (rw-dev nand))
          (eb (ej/ej-block-bytes (ej/ejexec-geometry (raw/flashdevice-exec d0))))
@@ -1518,10 +1518,10 @@
 
 (def- build-d2-manifest-json () -> str !fs-ro
   (let* ((trans-mods (closure-bfs
-                       (list "lib/os/fs_flash_hal.aln" "lib/os/hal_flash_ej.aln" "lib/os/keystore.aln"
-                             "lib/os/hal_core.aln" "lib/os/hal_spinor.aln" "lib/os/hal_spinand.aln"
-                             "lib/os/hal_sim_flash.aln" "lib/os/fs_wire.aln" "lib/os/fs_log.aln"
-                             "lib/os/fs_store.aln" "lib/os/fs_crypto.aln" "lib/os/fs_crypto_aosk.aln"
+                       (list "lib/os/fs_mods/fs_flash_hal.aln" "lib/os/hal_mods/hal_flash_ej.aln" "lib/os/keystore.aln"
+                             "lib/os/hal_mods/hal_core.aln" "lib/os/hal_mods/hal_spinor.aln" "lib/os/hal_mods/hal_spinand.aln"
+                             "lib/os/hal_mods/hal_sim_flash.aln" "lib/os/fs_mods/fs_wire.aln" "lib/os/fs_mods/fs_log.aln"
+                             "lib/os/fs_mods/fs_store.aln" "lib/os/fs_mods/fs_crypto.aln" "lib/os/fs_mods/fs_crypto_aosk.aln"
                              "lib/os/access_profiles.aln") (map)))
          (extra (list "docs/designs/os/alien-os-hw-hal-flash-journal-design.md"
                       "docs/designs/os/alien-os-boot-pkg-keystore-design.md"

@@ -85,7 +85,7 @@
          (p3 (at sr 3)))
     (if (null p3) m3 (put m3 3 p3))))
 
-;; Construct a sparse 4 KiB page-mapped RAM FsBackend of `usable` bytes reusing lib/os/fs_sim.aln.
+;; Construct a sparse 4 KiB page-mapped RAM FsBackend of `usable` bytes reusing lib/os/fs_mods/fs_sim.aln.
 (def- make-sparse-ram-backend ((usable i64)) -> FsBackend
   (let ((blank (os-fs-blank-4k)) (ok-t (res/Ok t)) (ok-nil (res/Ok nil)))
     (make-fsbackend

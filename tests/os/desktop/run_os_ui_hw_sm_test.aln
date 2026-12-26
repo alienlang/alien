@@ -4,7 +4,7 @@
 ;;;
 ;;; Verifies all 4 R1+R2 stateful security families (P3 scanout & vblank custody, P7 EV-L input
 ;;; activation & truncation floor, P6 sensor power-epoch & speaker flush, and Lock-Fence handle
-;;; disjointness & permanent dom=17 confinement) against live lib/os/ui_hw.aln, lib/os/hal_sensor.aln,
+;;; disjointness & permanent dom=17 confinement) against live lib/os/ui_hw.aln, lib/os/hal_mods/hal_sensor.aln,
 ;;; lib/os/media.aln, lib/os/ui_svc.aln, and desktop_wasm MAC handle encoding, plus strict Lean 4.36.0
 ;;; checking with 8 targeted negative semantic mutations.
 

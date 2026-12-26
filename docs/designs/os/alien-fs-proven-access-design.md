@@ -79,34 +79,34 @@ AlienOS defines **4 architectural tiers** mapped to **6 deployable profiles**. L
 - **`lib/os/access_cert.aln` (host/tooling canonical `AOSP1` fingerprint + Lean 4 cert emitter):**
   - **Allowed Imports:** `result`, `str`, `os.access`, `os.access_profiles`
   - **Hard LOC Cap:** `<= 800`
-- **`lib/os/fs_wire.aln` (`AOSLOG1` framing, CRC32C, 100B A/B superblock & wire codecs):**
+- **`lib/os/fs_mods/fs_wire.aln` (`AOSLOG1` framing, CRC32C, 100B A/B superblock & wire codecs):**
   - **Allowed Imports:** `result`, `str`, `os.sys`, `os.access`
   - **Hard LOC Cap:** `<= 2,000`
-- **`lib/os/fs_log.aln` (two-phase replay, HAL D1/D2 flash/NOR rollover & ring log helpers):**
+- **`lib/os/fs_mods/fs_log.aln` (two-phase replay, HAL D1/D2 flash/NOR rollover & ring log helpers):**
   - **Allowed Imports:** `result`, `str`, `os.sys`, `os.access`, `os.fs_wire`
   - **Hard LOC Cap:** `<= 2,000`
-- **`lib/os/fs_store.aln` (ring compaction, GC, checkpoint publication & boot-profile provisioning):**
+- **`lib/os/fs_mods/fs_store.aln` (ring compaction, GC, checkpoint publication & boot-profile provisioning):**
   - **Allowed Imports:** `result`, `str`, `os.sys`, `os.access`, `os.access_profiles`, `os.fs_wire`, `os.fs_log`
   - **Hard LOC Cap:** `<= 2,000`
-- **`lib/os/fs_core.aln` (blobs, Merkle tree, CoW Spaces, CAS tx, snapshots, forks, logs, policy floors):**
+- **`lib/os/fs_mods/fs_core.aln` (blobs, Merkle tree, CoW Spaces, CAS tx, snapshots, forks, logs, policy floors):**
   - **Allowed Imports:** `result`, `str`, `os.sys`, `os.access`, `os.access_profiles`, `os.fs_wire`, `os.fs_log`, `os.fs_store`
   - **Hard LOC Cap:** `<= 2,000`
-- **`lib/os/fs_service.aln` (opt-in actor coordinator + sink-16 broker handoffs):**
+- **`lib/os/fs_mods/fs_service.aln` (opt-in actor coordinator + sink-16 broker handoffs):**
   - **Allowed Imports:** `result`, `str`, `ct`, `os.sys`, `os.access`, `os.access_profiles`, `os.fs_wire`, `os.fs_log`, `os.fs_store`, `os.fs_core`
   - **Hard LOC Cap:** `<= 2,000`
-- **`lib/os/fs_query.aln` (opt-in inverted index + AQL-subset filtered via `os-acc-filter-object-entries`):**
+- **`lib/os/fs_mods/fs_query.aln` (opt-in inverted index + AQL-subset filtered via `os-acc-filter-object-entries`):**
   - **Allowed Imports:** `result`, `str`, `os.access`, `os.fs_wire`, `os.fs_log`, `os.fs_store`, `os.fs_core`
   - **Hard LOC Cap:** `<= 1,200`
-- **`lib/os/fs_sync.aln` (opt-in peer-bound `SyncCap`, filtered Merkle diff + inline commit sync state):**
+- **`lib/os/fs_mods/fs_sync.aln` (opt-in peer-bound `SyncCap`, filtered Merkle diff + inline commit sync state):**
   - **Allowed Imports:** `result`, `str`, `ct`, `os.access`, `os.fs_wire`, `os.fs_log`, `os.fs_store`, `os.fs_core`
   - **Hard LOC Cap:** `<= 1,400`
-- **`lib/os/fs_crypto_aosk.aln` (opt-in `AOSK` A/B key-table wire codec, compaction & media readback helpers):**
+- **`lib/os/fs_mods/fs_crypto_aosk.aln` (opt-in `AOSK` A/B key-table wire codec, compaction & media readback helpers):**
   - **Allowed Imports:** `result`, `str`, `crypto_safe` (read-only), `os.access`, `os.fs_wire`, `os.fs_log`, `os.fs_store`
   - **Hard LOC Cap:** `<= 2,000`
-- **`lib/os/fs_crypto.aln` (opt-in encrypted Space lifecycle, streaming Phase-2 replay & RFC 8452 AEAD):**
+- **`lib/os/fs_mods/fs_crypto.aln` (opt-in encrypted Space lifecycle, streaming Phase-2 replay & RFC 8452 AEAD):**
   - **Allowed Imports:** `result`, `str`, `crypto_safe` (read-only), `os.access`, `os.access_profiles`, `os.fs_wire`, `os.fs_log`, `os.fs_store`, `os.fs_core`, `os.fs_crypto_aosk`
   - **Hard LOC Cap:** `<= 2,000`
-- **`lib/os/fs_compat.aln` (thin volatile/read-only `OsDriver` trap adapter over `os.sys` + `os.fs_core`):**
+- **`lib/os/fs_mods/fs_compat.aln` (thin volatile/read-only `OsDriver` trap adapter over `os.sys` + `os.fs_core`):**
   - **Allowed Imports:** `result`, `str`, `os.sys`, `os.access`, `os.fs_wire`, `os.fs_log`, `os.fs_store`, `os.fs_core`
   - **Hard LOC Cap:** `<= 400`
 
@@ -263,7 +263,7 @@ Callers invoke typed wrappers in `lib/os/access.aln` (`os-acc-check-fs`, `os-acc
 - **Transaction Commit Revalidation**: At `fs-tx-commit` linearization, the kernel revalidates **every op** against live `SpaceState`, live `CapRecord`, live `anc_alive`, live `lease`, live `obj.policy_epoch`, and the **complete live provenance tuple** `(dom_hwm_cls, dom_foreign_hwm, dom_sinks_ceil)` compared against `tx_prov_at_begin` (if any component tightened mid-transaction, callers receive `ERR_CAS` and perform one clean retry under the live provenance tuple). On `T1 embedded-io`, each serialized `ObjectMeta` is bounded to `<= 4,096 B` (`label <= 256 B`, `<= 16` tags `<= 32 B`, `<= 16` attrs `<= 128 B`), and transactions are bounded by `<= 16` ops AND total encoded `2:COMMIT` payload `<= sb.max_rec_payload` (`16,384 B` plaintext; **`<= 4,224 B` for encrypted `2:COMMIT` on `T1-Enc`**, returning `ERR_LIMIT` if exceeded).
 - **Direct Persistent API (`FsOutcome`) vs. `os.fs_compat` (`OsDriver`)**:
   - Persistent writes MUST execute through the authoritative `FsOutcome`-returning host broker (`FsOk`, `FsErrClean`, `FsCommittedRepairPending`, `FsErrIndeterminate`), which retains burned `ONESHOT` slots, sets `store.repair_pending = true` on post-commit repair failures, and invokes `enter-quarantine` on indeterminate flush failures (for BOTH durable and `ONESHOT` caps) until recovery establishes `sb.durable_seq`.
-  - Because `os-trap` in [`lib/os/sys.aln`](../../../lib/os/sys.aln) unconditionally restores original `kst` on any failed trap (`ok == nil`), `lib/os/fs_compat.aln` is strictly a **volatile in-memory or read-only** `OsDriver` adapter (rejecting `CAP-FLAG-ONESHOT` and any persistent backend flush path fail-closed with `ERR_KIND`/`ERR_ONESHOT`), so quarantine and burned slots are never lost by `os-trap`.
+  - Because `os-trap` in [`lib/os/sys.aln`](../../../lib/os/sys.aln) unconditionally restores original `kst` on any failed trap (`ok == nil`), `lib/os/fs_mods/fs_compat.aln` is strictly a **volatile in-memory or read-only** `OsDriver` adapter (rejecting `CAP-FLAG-ONESHOT` and any persistent backend flush path fail-closed with `ERR_KIND`/`ERR_ONESHOT`), so quarantine and burned slots are never lost by `os-trap`.
 
 <a id="33-mechanically-extracted-alien-lean-roots-17-roots-in-libos_accessaln"></a>
 ### 3.3 Mechanically Extracted `alien-lean` Roots (17 Roots in `lib/os/access.aln`)
@@ -524,8 +524,8 @@ Payloads use Alien's zero-import built-in `(sha256 s)` (32 raw bytes). Wire form
 
 ### 4.3 Strictly Opt-In Extensions
 
-1. **Typed Query Index (`lib/os/fs_query.aln`)**: Inverted index returns candidate `obj_id`s ONLY; query re-fetches authoritative `ObjectMeta`, filters through `os-acc-filter-object-entries(req_ops_mask = 33)`, updates `(dom_hwm_cls, dom_foreign_hwm, dom_sinks_ceil)` across all retained rows via `os-acc-hwm-next`, and ONLY THEN sorts, counts, and applies `limit`.
-2. **Per-Space AEAD Encryption at Rest (`lib/os/fs_crypto.aln`, read-only `crypto_safe`)**:
+1. **Typed Query Index (`lib/os/fs_mods/fs_query.aln`)**: Inverted index returns candidate `obj_id`s ONLY; query re-fetches authoritative `ObjectMeta`, filters through `os-acc-filter-object-entries(req_ops_mask = 33)`, updates `(dom_hwm_cls, dom_foreign_hwm, dom_sinks_ceil)` across all retained rows via `os-acc-hwm-next`, and ONLY THEN sorts, counts, and applies `limit`.
+2. **Per-Space AEAD Encryption at Rest (`lib/os/fs_mods/fs_crypto.aln`, read-only `crypto_safe`)**:
    - **Store-Level MAC (`KEK_tbl`), Per-Space Wrapping Subkey (`KEK_space`) & Authenticated `AOSK` A/B Key-Slot Blocks**:
      - Derives `KEK_store = derive-subkey(KEK_root, "AOSKEK1" || store_uuid[16])`, **`KEK_tbl = derive-subkey(KEK_store, "AOSKTBL1")`** (authenticates the whole catalogue and survives individual Space DEK wipes!), and per-Space **`KEK_space = derive-subkey(KEK_store, "AOSWKEY1" || u64_le(space_id))`** (all via [`lib/crypto_safe.aln`](../../../lib/crypto_safe.aln)). `KEK_root` (`GcmSiv256Key`, 32 raw bytes) comes from platform KEK derivation (hardware OTP/TPM sealed key or passphrase KDF -- never stored plaintext on the same media); 32-byte `dek_rnd` is injected by the trusted platform CSPRNG trap.
      - **Authenticated Dual-Mirrored `AOSK` Key-Slot Table & Store-Wide Coordinator** occupies **Erase Block 2 (Mirror A)** and **Erase Block 3 (Mirror B)** strictly outside `AOSLOG1` (`log_start >= 4 * erase_blk`, `log_start % erase_blk == 0`; max 31 active + pending-wipe slots plus at most 1 staged slot = 32 slots total, and explicit v1 fixed-block lifetime bound of `128` `retired_ids` -- once `retired_count == 128`, future encrypted Space creates fail closed with `ERR_LIMIT` until `fs-migrate-store-identity` resets the store ID space; tested explicitly!). All transitions touching `AOSK`, `AOSB`, `next_space_id` allocation, compaction, rekey, wipe, or recovery serialize under `StoreCoordinator` following the canonical Section 3.2 lock hierarchy (`StoreCoordinator -> DeliveryGate -> SpaceCommitBarrier -> DomainProvLock[dom_id] -> AOSK -> Log/AOSB`, skipping locks not needed by the path), holding the single staged-slot reservation across multi-step transitions and asserting expected `table_gen` before every publication. Wrapped DEKs never enter `AOSLOG1` or `CKPT`:
@@ -573,12 +573,12 @@ Payloads use Alien's zero-import built-in `(sha256 s)` (32 raw bytes). Wire form
      - **Encrypted `6:SNAP_OP` (`flags bit0 = 1`)**: payload `space_gen[8] || snap_id[8] || snap_op_seq[8] || u32_le(enc_key_epoch) || u64_le(enc_counter) || ct_and_tag` sealing the unencrypted `6:SNAP_OP` payload (including monotonic per-Space `snap_op_seq`) with dedicated AAD = `"AOSSNP1" || store_uuid[16] || u64_le(space_id) || u64_le(space_gen) || u64_le(snap_id) || u64_le(snap_op_seq) || u32_le(enc_key_epoch) || u64_le(enc_counter)` (67 B, detecting interior snapshot drop/reorder covered by any subsequent authenticated commit or checkpoint).
      - **Encrypted `3:FENCE` (`flags bit0 = 1`, for `REVOKE_SPACE=2` only; `WIPE_DEK=3` is always cleartext)**: payload `space_gen[8] || u32_le(enc_key_epoch) || u64_le(enc_counter) || ct_and_tag` sealing the 161-byte `3:FENCE` payload with AAD = `"AOSFNC1" || store_uuid[16] || u64_le(space_id) || u64_le(space_gen) || u32_le(enc_key_epoch) || u64_le(enc_counter)` (51 B).
      - **Encrypted `CKPT` Space Slice**: Inside `canon_Checkpoint`, for `encrypted == 1`, `plain_space_body` carries the authoritative `SpaceState_hdr` (including `space_key_gen`, `snap_op_seq`, `op_revoked`, `obj_epoch`, `min_cls`, `prev_root_cid`, `root_cid`, quotas) AND all entries/floors/snaps/fences INSIDE the seal, authenticated with AAD = `"AOSCKP1" || store_uuid[16] || u64_le(space_id) || u64_le(space_gen) || u32_le(enc_key_epoch) || u64_le(enc_counter)` (51 B; independent of `ckpt_id`). Clear outer header fields on encrypted Spaces are indexing hints verified against the decrypted authoritative header on Phase 2 unlock (`ERR_CORRUPT` on mismatch).
-3. **Authenticated Merkle Diff Sync (`lib/os/fs_sync.aln`)**:
+3. **Authenticated Merkle Diff Sync (`lib/os/fs_mods/fs_sync.aln`)**:
    - Peer-bound `SyncCap(peer-id, space-id, allow-export, allow-import, op-mask, sink-bit, cap-slot-id)` over `loopback://service` or authenticated remote transport.
    - **v1 Sync Scope**: Unencrypted Spaces (`encrypted == false`, `sync-enabled == true`, permitted by boot `SpacePolicy.sync_enabled` ceiling) and `conf_cls <= 1` objects ONLY (encrypted Spaces return `ERR_KIND`; `conf_cls >= 2` excluded from v1 sync).
    - **Live Export Revalidation & Policy Transfer**: Both manifest generation AND every subsequent Merkle-node/blob fetch revalidate `SyncCap` + `os-acc-flow-allowed-core` live and serve ONLY nodes reachable from the session's authorized filtered manifest. Exported object envelopes carry source `(conf_cls, allowed_sinks, remote_obj_id)` so inbound import merges `final_cls = max(src_cls, local_space.min_cls, existing_floor_cls, dom_hwm_cls)` (failing closed `ERR_RIGHTS` if `final_cls > 1`) and `final_sinks = src_sinks & local_cap.sink_mask & dom_sinks_ceil & existing_floor_sinks`.
    - **Atomic Inline Sync Deltas & Deterministic Precedence**: Sync peer state is keyed by composite `cat(str(peer_id), "\x00", str(remote_space_id))` and persisted as a canonical delta list (`sync_delta_cnt || deltas...`, supporting multi-peer updates atomically) inline inside `2:COMMIT` and in `canon_Checkpoint`. All `erased_at_seq` / `deleted_at_seq` counters are strictly remote peer sequence numbers (unaffected by local compaction). Exact deterministic commit application order: (1) apply `PUT`/`DEL` ops + inline `ERASE_OBJ` fences (which deterministically remove matching `(remote_id -> local_id)` from `id_map` and insert `erased_remote_ids[remote_id] = last_remote_seq` across ALL `sync-peers`); (2) apply explicit `sync_deltas` (`map_removes`, `erased_adds`, then `map_adds` -- **tombstones unconditionally take precedence over `map_adds` for the same `remote_id` within a commit**, and `erased_remote_ids` + `SpaceState.fences` [`erased_cid`, permanently retained whenever `ever-synced == true`!] are checked BEFORE allocating any local ID). Inbound delete distinguishes an explicit authenticated delete tombstone `(remote_obj_id, deleted_at_seq)` from mere absence in a filtered manifest. Inbound sync allocates fresh local `obj_id`s, re-authorizes every create/update/delete via `os-acc-fs-allowed-core`, enforces `final_cls <= 1` and `sealed = 0`, and commits via monotonic `(peer_id, remote_space_id, remote_seq)` CAS.
-4. **Thin Compatibility Adapter (`lib/os/fs_compat.aln`)**:
+4. **Thin Compatibility Adapter (`lib/os/fs_mods/fs_compat.aln`)**:
    - Imports `os.sys` + `os.fs_core` (volatile in-memory or read-only `OsDriver` traps only; rejects `CAP-FLAG-ONESHOT` and persistent flush writes fail-closed so `os-trap`'s rollback never drops quarantine or burned slots).
 
 ---
@@ -720,7 +720,7 @@ Header (28 B) + Payload (N B) + Trailer (4 B) = 32 + N bytes:
 ### 6.1 Error Registry, Return Convention & `FsBackend` Trait
 
 - Track `afs-1` adds `"ERR_CORRUPT"` to `err-codes` in [`lib/os/sys.aln`](../../../lib/os/sys.aln) and updates [`docs/os.md`](../../os.md) Section 3.2.
-- Pure functions in `lib/os/fs_*.aln` return `(res/Result T str)` (or 4-variant `(FsOutcome kst' res)` for state-mutating persistent calls: `FsOk`, `FsErrClean`, `FsCommittedRepairPending` [setting `store.repair_pending = true`], and `FsErrIndeterminate` [carrying burned `ONESHOT` state + triggering `enter-quarantine`]) prefixed with canonical `os.sys` codes.
+- Pure functions in `lib/os/fs_mods/fs_*.aln` return `(res/Result T str)` (or 4-variant `(FsOutcome kst' res)` for state-mutating persistent calls: `FsOk`, `FsErrClean`, `FsCommittedRepairPending` [setting `store.repair_pending = true`], and `FsErrIndeterminate` [carrying burned `ONESHOT` state + triggering `enter-quarantine`]) prefixed with canonical `os.sys` codes.
 - **`FsBackend` Interface** (frozen at `afs-2`): `(read-slice off len) -> Result bytes ErrCode` (supports typed `ErrEccFault`), `(write-slice off bytes)`, `(erase-block blk-idx)` (MUST uphold the Section 1.2 erase-evidence invariant across EVERY writable backend: interrupted erase NEVER leaves an older slot durably `VALID` with a newer slot durably `BLANK`; overwritable backends implement crash-atomic erase OR explicit two-phase `flush`-fenced erase [Phase 1: overwrite whole block with `0x00` -> `flush`; Phase 2: write `0xFF` -> `flush`], and NOR backends require controller/silicon interrupted-erase guarantee OR a separately qualified non-ECC NOR backend-internal invalidate-before-erase primitive -- never ordinary writes; non-conforming backends rejected `ERR_INVAL` for writable mount), `(is-range-blank off len) -> Result bool ErrCode` (certifies the entire physical byte range is genuinely erased/safe to program), `(erase-block-size) -> u32`, `(prog-unit) -> u32`, `(usable-bytes) -> u64`, `(read-key-block slot-ab)`, `(write-key-block slot-ab bytes)`, `(flush)`.
 
 ### 6.2 Design Targets: Performance, Footprint & Wear (Validated Once Measured in `afs-5`)
@@ -797,13 +797,13 @@ All numbers below are **initial design targets** until measured and committed in
   - **Owned Files (Strictly Disjoint):** `lib/os/sys.aln` (`ERR_CORRUPT`), `docs/os.md` (Section 3.2), `lib/os/access.aln`, `lib/os/access_profiles.aln`, `lib/os/access_cert.aln`, `bench/verify/os/{OsAccessExtracted,OsAccessSafety,OsAccessObligations,AlienOsAccessCert}.lean`, `bench/verify/run_verify.aln`, `Makefile` (`verify-alienfs` + `verify:` + `.PHONY`), `docs/cli-and-tooling.md`, `tests/os/fs/run_os_access_test.aln`
 - **`afs-2-core-cow-log`** *(API & Golden-Vector Freeze)*:
   - **Deps:** `afs-1`
-  - **Owned Files (Strictly Disjoint):** `lib/os/fs_{wire,log,store,core,service}.aln`, `tests/os/fs/run_alienfs_test.aln`
+  - **Owned Files (Strictly Disjoint):** `lib/os/fs_mods/fs_{wire,log,store,core,service}.aln`, `tests/os/fs/run_alienfs_test.aln`
 - **`afs-3-embedded-modularity`:**
   - **Deps:** `afs-2`
   - **Owned Files (Strictly Disjoint):** `examples/alien_os/embedded/{embedded_min,embedded_io,build_embedded}.aln`, `examples/alien_os/embedded/README.md`, `tests/os/fs/run_os_fs_modularity_test.aln`
 - **`afs-4-optin-extensions`:**
   - **Deps:** `afs-2`
-  - **Owned Files (Strictly Disjoint):** `lib/os/fs_{query,crypto,crypto_aosk,sync,compat}.aln`, `examples/alien_os/embedded/embedded_io_enc.aln`, `tests/os/fs/run_alienfs_extensions_test.aln` (zero edits to `lib/crypto*`)
+  - **Owned Files (Strictly Disjoint):** `lib/os/fs_mods/fs_{query,crypto,crypto_aosk,sync,compat}.aln`, `examples/alien_os/embedded/embedded_io_enc.aln`, `tests/os/fs/run_alienfs_extensions_test.aln` (zero edits to `lib/crypto*`)
 - **`afs-5-wasm-persist-bench`:**
   - **Deps:** `afs-2`, `afs-4`
   - **Owned Files (Strictly Disjoint):** `examples/alien_os/fs_wasm.aln`, `examples/alien_os/web_fs_persist.mjs`, `examples/alien_os/smp_net_x64/server_fs.aln`, `examples/alien_os/unified_x64/desktop_fs.aln`, `bench/alien_os/alienfs_bench.aln`, `bench/alien_os/alienfs_results.json`, responsive mobile-friendly benchmark SVGs

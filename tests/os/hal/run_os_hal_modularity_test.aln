@@ -991,7 +991,7 @@
         (print (cat "CRYPTO_HITS=" (str (length hits))))
         (append (list (ck (cat "CRYPTO_HITS = 0" (if (null hits) "" (cat ": " (s/join-nonempty hits " ")))) (null hits))
                       (ck "crypto path classifier" (and (crypto-owned-p "lib/crypto_hash.aln") (crypto-owned-p "lib/acr_tls_msg.aln")
-                                                        (crypto-owned-p "bench/verify/crypto/X.lean") (not (crypto-owned-p "lib/os/hal_core.aln")))))
+                                                        (crypto-owned-p "bench/verify/crypto/X.lean") (not (crypto-owned-p "lib/os/hal_mods/hal_core.aln")))))
                 (test-crypto-renames git))))))
 
 ;; Octal printf escapes of a truncated ELF64 (section headers past EOF).

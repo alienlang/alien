@@ -1346,8 +1346,8 @@ clients import the smaller foundation and all original live obligations still pa
 
 **COUPLE-EXTRACT** (1,040 lines). Anchor: `EJ6_two_phase_promotion_unaffected_equiv_and_genesis_disjoint` at line 849.
 
-- Target: `lib/os/hal_flash_ej.aln:728`. Exclude `ej-rev-floor-commit-update`: export and definition only.
-- Production caller: `publish-match-p` at `lib/os/fs_flash_hal.aln:924` calls `ej/ej-map-step-ok-p`.
+- Target: `lib/os/hal_mods/hal_flash_ej.aln:728`. Exclude `ej-rev-floor-commit-update`: export and definition only.
+- Production caller: `publish-match-p` at `lib/os/fs_mods/fs_flash_hal.aln:924` calls `ej/ej-map-step-ok-p`.
   `flash-publish-authority` rejects a mismatch at line 944 on the mount path (line 1076).
 - Existing check: `tests/run_alienfs_hw_storage_test.aln` exercises publication. The typed geometry and fence
   proofs do not check the four map entries. The old model assumes `logMapEq`.

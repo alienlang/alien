@@ -910,7 +910,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - Override the comparison base via `ALIENFS_MODULARITY_BASE_REF=<ref>` (defaults to `origin/main`; requires a usable merge base in Git checkouts; source archives without `.git` skip only the Git audit unless an explicit base ref is set).
 - **`make test-alienfs-extensions`:** Runs [`tests/os/fs/run_alienfs_extensions_test.aln`](../tests/os/fs/run_alienfs_extensions_test.aln): verifies the opt-in AlienFS extensions (`os.fs_crypto`, `os.fs_crypto_aosk`, `os.fs_query`, `os.fs_sync`, `os.fs_compat`).
 - **`make test-alienfs-desktop-sync`:** Runs [`tests/os/fs/run_alienfs_desktop_sync_test.aln`](../tests/os/fs/run_alienfs_desktop_sync_test.aln) (runs Node >= 24 Wasm32 E2E automatically when supported Node is present, printing `[SKIP]` when Node is absent or `< 24`; pass `ALIEN_REQUIRE_NODE=1 ... --require-node` to fail closed):
-  - A source-level strict-typing gate on [`lib/os/fs_desktop.aln`](../lib/os/fs_desktop.aln) and [`lib/os/fs_net_sync.aln`](../lib/os/fs_net_sync.aln) (zero explicit `any`, fully typed `def`/`def-`/`lambda`/`struct` forms, self-tested against a planted violation) plus `--caps none --check-only`. The compiler's own `--strict-types` pass stops at legacy `any` fields in imported dependencies, so it cannot certify these modules by itself.
+  - A source-level strict-typing gate on [`lib/os/fs_mods/fs_desktop.aln`](../lib/os/fs_mods/fs_desktop.aln) and [`lib/os/fs_mods/fs_net_sync.aln`](../lib/os/fs_mods/fs_net_sync.aln) (zero explicit `any`, fully typed `def`/`def-`/`lambda`/`struct` forms, self-tested against a planted violation) plus `--caps none --check-only`. The compiler's own `--strict-types` pass stops at legacy `any` fields in imported dependencies, so it cannot certify these modules by itself.
   - Pure Desktop AlienFS lifecycle, revocation, quarantine, and media mount fixtures.
   - `AOSYNC1` codecs and the independent receiver state machines (unsolicited, pipelined, and partial-EOF frames, FINAL placement, multi-fragment manifest continuity).
   - The in-process `AOSYNC1` session over paired AlienNet brokers on `T2` and `T3` stores: supervisor-paired
@@ -1011,38 +1011,38 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [`tests/os/boot/run_os_boot_sm_test.aln`](../tests/os/boot/run_os_boot_sm_test.aln) `--require-lean`, and
     [`tests/os/boot/run_os_boot_m5_sm_test.aln`](../tests/os/boot/run_os_boot_m5_sm_test.aln) `--require-lean`: checks
     all Appendix D witnesses against the 24 decision roots of
-    [`lib/os/boot_access.aln`](../lib/os/boot_access.aln), stateful extraction of
-    [`lib/os/boot_sm.aln`](../lib/os/boot_sm.aln) (`OsBootSmExtracted.lean`) backing 68 theorems across
+    [`lib/os/boot_mods/boot_access.aln`](../lib/os/boot_mods/boot_access.aln), stateful extraction of
+    [`lib/os/boot_mods/boot_sm.aln`](../lib/os/boot_mods/boot_sm.aln) (`OsBootSmExtracted.lean`) backing 68 theorems across
     `OsBootCtlSafety.lean` (19), `OsBootCommitSafety.lean` (17), `OsKeystoreSafety.lean` (17), and
-    `OsInitSafety.lean` (15), plus post-v1 extraction of [`lib/os/boot_m5_sm.aln`](../lib/os/boot_m5_sm.aln)
+    `OsInitSafety.lean` (15), plus post-v1 extraction of [`lib/os/boot_mods/boot_m5_sm.aln`](../lib/os/boot_mods/boot_m5_sm.aln)
     (`OsBootM5SmExtracted.lean`) backing `OsBootM5Safety.lean` (47) (0 `sorry`, audited via
     `run_verify.aln --verify-acr-file`, column-0 targeted mutant gates, and live production caller links
     across `os.boot_ctl`, `os.boot_commit`, `os.keystore`, `os.init`, `os.keystore_user`, `os.pkg_install`,
     and `os.boot_ops_v2`).
-  - Verifies `AlienOsBootCert.lean` freshness against [`lib/os/boot_cert.aln`](../lib/os/boot_cert.aln) and all 4 Init-only Lean modules (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`; `--alienfs-extract` regenerates extracted AlienOS modules in place).
-  - Runs [`tests/os/boot/run_os_bpk_codec_test.aln`](../tests/os/boot/run_os_bpk_codec_test.aln): Appendix C boot-pkg codec vectors ([`os.boot_codec`](../lib/os/boot_codec.aln), [`os.boot_blob`](../lib/os/boot_blob.aln), [`os.boot_sig`](../lib/os/boot_sig.aln), [`os.boot_kdf`](../lib/os/boot_kdf.aln), [`os.boot_policy`](../lib/os/boot_policy.aln)), BlobRef parity, hybrid signature/framing negatives, KDF parity, v1 fixture, and [`tools/scripts/alien-pkg.aln`](../tools/scripts/alien-pkg.aln) end to end.
+  - Verifies `AlienOsBootCert.lean` freshness against [`lib/os/boot_mods/boot_cert.aln`](../lib/os/boot_mods/boot_cert.aln) and all 4 Init-only Lean modules (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`; `--alienfs-extract` regenerates extracted AlienOS modules in place).
+  - Runs [`tests/os/boot/run_os_bpk_codec_test.aln`](../tests/os/boot/run_os_bpk_codec_test.aln): Appendix C boot-pkg codec vectors ([`os.boot_codec`](../lib/os/boot_mods/boot_codec.aln), [`os.boot_blob`](../lib/os/boot_mods/boot_blob.aln), [`os.boot_sig`](../lib/os/boot_mods/boot_sig.aln), [`os.boot_kdf`](../lib/os/boot_mods/boot_kdf.aln), [`os.boot_policy`](../lib/os/boot_mods/boot_policy.aln)), BlobRef parity, hybrid signature/framing negatives, KDF parity, v1 fixture, and [`tools/scripts/alien-pkg.aln`](../tools/scripts/alien-pkg.aln) end to end.
   - Runs [`tests/os/boot/run_os_vboot_test.aln`](../tests/os/boot/run_os_vboot_test.aln):
-    [`lib/os/boot_ctl.aln`](../lib/os/boot_ctl.aln) (Appendix C/B.7 checks, ledgers, selection table, Stage
+    [`lib/os/boot_mods/boot_ctl.aln`](../lib/os/boot_mods/boot_ctl.aln) (Appendix C/B.7 checks, ledgers, selection table, Stage
     1 and kernel transitions, dual-mirror crash cuts, `BootBackend` over `SimMedia` NOR fault injection,
-    `FloorPort`, and anchor-copy planner) plus [`lib/os/keystore_be.aln`](../lib/os/keystore_be.aln) and
-    [`lib/os/keystore_sim.aln`](../lib/os/keystore_sim.aln) (Section 6.6 writer table, checked 64-bit
+    `FloorPort`, and anchor-copy planner) plus [`lib/os/keystore_mods/keystore_be.aln`](../lib/os/keystore_mods/keystore_be.aln) and
+    [`lib/os/keystore_mods/keystore_sim.aln`](../lib/os/keystore_mods/keystore_sim.aln) (Section 6.6 writer table, checked 64-bit
     unsigned counter math, freshness prepare/commit, and indeterminate freeze reconciliation).
   - Runs [`tests/os/boot/run_os_keystore_tpm_s1_test.aln`](../tests/os/boot/run_os_keystore_tpm_s1_test.aln):
-    [`lib/os/keystore_tpm_wire.aln`](../lib/os/keystore_tpm_wire.aln) and
-    [`lib/os/keystore_tpm_s1.aln`](../lib/os/keystore_tpm_s1.aln) (Appendix B.12 pinned NV Names for
+    [`lib/os/keystore_mods/keystore_tpm_wire.aln`](../lib/os/keystore_mods/keystore_tpm_wire.aln) and
+    [`lib/os/keystore_mods/keystore_tpm_s1.aln`](../lib/os/keystore_mods/keystore_tpm_s1.aln) (Appendix B.12 pinned NV Names for
     163/179/195-byte profiles, CS-7 `KDFa` and `ct-eq` HMAC verify, Section 6.2 (i)-(v), 10-step `PROVISION`
     crash cuts, and `Unseal` + PCR 12 close over an in-process TPM 2.0 emulator; live external `libtpms`
     certification runs in `run_os_keystore_tpm_sim_test.aln` and `run_os_bpk_m5_tpm_sim_test.aln` below).
-  - Runs [`tests/os/boot/run_os_stage1_commit_test.aln`](../tests/os/boot/run_os_stage1_commit_test.aln): Appendix B.13 `BootHandoff`/secret-page codecs, Section 6.5 static `ET_EXEC` ELF64 admission, [`lib/os/boot_commit.aln`](../lib/os/boot_commit.aln) (`StoreStatusWord`, `HealthToken`, `C2..C6`/`R0`, phase-2 formatter), and [`examples/alien_os/boot_stage1/stage1.aln`](../examples/alien_os/boot_stage1/stage1.aln) end-to-end Steps 0..10.
+  - Runs [`tests/os/boot/run_os_stage1_commit_test.aln`](../tests/os/boot/run_os_stage1_commit_test.aln): Appendix B.13 `BootHandoff`/secret-page codecs, Section 6.5 static `ET_EXEC` ELF64 admission, [`lib/os/boot_mods/boot_commit.aln`](../lib/os/boot_mods/boot_commit.aln) (`StoreStatusWord`, `HealthToken`, `C2..C6`/`R0`, phase-2 formatter), and [`examples/alien_os/boot_stage1/stage1.aln`](../examples/alien_os/boot_stage1/stage1.aln) end-to-end Steps 0..10.
   - Runs [`tests/os/boot/run_os_keystore_tpm_test.aln`](../tests/os/boot/run_os_keystore_tpm_test.aln) and
     [`tests/os/boot/run_os_keystore_test.aln`](../tests/os/boot/run_os_keystore_test.aln):
-    [`lib/os/keystore_tpm.aln`](../lib/os/keystore_tpm.aln) runtime TPM 2.0 `MODE-VENDOR` sessions, pacing,
+    [`lib/os/keystore_mods/keystore_tpm.aln`](../lib/os/keystore_mods/keystore_tpm.aln) runtime TPM 2.0 `MODE-VENDOR` sessions, pacing,
     hostile-transport freeze, and `os.hal_rot_drv` bridge, plus
     [`lib/os/keystore.aln`](../lib/os/keystore.aln) `KeystoreCap` broker, opaque `crypto_safe` key
     hierarchy, Root 21/`ONESHOT`, `BootOutcome`, and Section 8.6 `AoskAnchor`/genesis.
   - Runs [`tests/os/boot/run_os_init_test.aln`](../tests/os/boot/run_os_init_test.aln):
-    [`lib/os/boot_policy.aln`](../lib/os/boot_policy.aln) +
-    [`lib/os/boot_policy_wire.aln`](../lib/os/boot_policy_wire.aln) authoritative
+    [`lib/os/boot_mods/boot_policy.aln`](../lib/os/boot_mods/boot_policy.aln) +
+    [`lib/os/boot_mods/boot_policy_wire.aln`](../lib/os/boot_mods/boot_policy_wire.aln) authoritative
     `AOSP1`/`AOSN1`/`AOSH1`/`AOSD1` companion decoders and cross-policy validators,
     [`lib/os/init.aln`](../lib/os/init.aln) declarative `os.init` supervisor core (Roots 8 and 16..20, Kahn
     order, health set, quarantine claims, runtime `AOSV1` chain),
@@ -1066,7 +1066,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     and shared `AOSHF-AGG1` super-root (`LM1..LM6`) certification, bare-metal `/dev/kvm` Stage-1 fixture +
     `libtpms` CRB MMIO (incl. `K8` `MODE-RECOVERY=3`, `K9` `AOSPV2`, and `K10` zero-libc
     `x86_64-none`/`aarch64-none` ELFs), live cross-subsystem spine wiring
-    ([`lib/os/keystore_fs_bridge.aln`](../lib/os/keystore_fs_bridge.aln),
+    ([`lib/os/keystore_mods/keystore_fs_bridge.aln`](../lib/os/keystore_mods/keystore_fs_bridge.aln),
     [`lib/os/init_ui_bridge.aln`](../lib/os/init_ui_bridge.aln), 2-module Wasm32 handoff, compiled native
     `build/alien-pkg` v1 + post-v1 `inspect`/`install-verify`/`rotate-pub`/`ota-stage`/`board-qual` CLI),
     and post-v1 unit/integration suites.
@@ -1136,18 +1136,18 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     parity, and 9 negative self-tests; see
     [AlienOS Hardware HAL & Universal Device Brokers](designs/os/alien-os-hw-hal-design.md)).
 - **`make test-os-hal`:**
-  - Builds [`lib/os/hal_types.aln`](../lib/os/hal_types.aln) (`--caps none --strict-types`),
-    [`lib/os/hal_leaf.aln`](../lib/os/hal_leaf.aln), [`lib/os/hal_core.aln`](../lib/os/hal_core.aln),
-    `lib/os/hal_{uart,gpio,spi,i2c,dma,spinor,spinand,sim_bus,fdt,acpi}.aln`,
-    `lib/os/hal_{pci,iommu,sim_plat,gic,psci}.aln`, `lib/os/hal_{tpm,otp,stage1,rot_drv}.aln`,
+  - Builds [`lib/os/hal_mods/hal_types.aln`](../lib/os/hal_mods/hal_types.aln) (`--caps none --strict-types`),
+    [`lib/os/hal_mods/hal_leaf.aln`](../lib/os/hal_mods/hal_leaf.aln), [`lib/os/hal_mods/hal_core.aln`](../lib/os/hal_mods/hal_core.aln),
+    `lib/os/hal_mods/hal_{uart,gpio,spi,i2c,dma,spinor,spinand,sim_bus,fdt,acpi}.aln`,
+    `lib/os/hal_mods/hal_{pci,iommu,sim_plat,gic,psci}.aln`, `lib/os/hal_mods/hal_{tpm,otp,stage1,rot_drv}.aln`,
     [`lib/os/time.aln`](../lib/os/time.aln), [`lib/os/time_auth.aln`](../lib/os/time_auth.aln),
     [`lib/os/rng.aln`](../lib/os/rng.aln), [`lib/os/power.aln`](../lib/os/power.aln),
     [`lib/os/power_xn.aln`](../lib/os/power_xn.aln),
-    [`lib/os/hal_flash_ro.aln`](../lib/os/hal_flash_ro.aln),
-    [`lib/os/hal_flash.aln`](../lib/os/hal_flash.aln),
-    [`lib/os/hal_sim_flash.aln`](../lib/os/hal_sim_flash.aln),
-    [`lib/os/hal_nvme.aln`](../lib/os/hal_nvme.aln), [`lib/os/hal_sim_dev.aln`](../lib/os/hal_sim_dev.aln),
-    and `lib/os/hal_{xhci,hid,inputd,sensor}.aln` (`--caps none`), and runs
+    [`lib/os/hal_mods/hal_flash_ro.aln`](../lib/os/hal_mods/hal_flash_ro.aln),
+    [`lib/os/hal_mods/hal_flash.aln`](../lib/os/hal_mods/hal_flash.aln),
+    [`lib/os/hal_mods/hal_sim_flash.aln`](../lib/os/hal_mods/hal_sim_flash.aln),
+    [`lib/os/hal_mods/hal_nvme.aln`](../lib/os/hal_mods/hal_nvme.aln), [`lib/os/hal_mods/hal_sim_dev.aln`](../lib/os/hal_mods/hal_sim_dev.aln),
+    and `lib/os/hal_mods/hal_{xhci,hid,inputd,sensor}.aln` (`--caps none`), and runs
     [`tests/os/hal/run_os_hal_core_test.aln`](../tests/os/hal/run_os_hal_core_test.aln),
     [`tests/os/hal/run_alienhal_platform_test.aln`](../tests/os/hal/run_alienhal_platform_test.aln),
     [`tests/os/hal/run_alienhal_rot_test.aln`](../tests/os/hal/run_alienhal_rot_test.aln),
@@ -2994,7 +2994,7 @@ the kernel's companion-policy bindings (`AOSP1`, `AOSN1`, `AOSD1`, `AOSH1`):
   - Optional companion and board keys: `aosp1_profile`/`aosp1_file`, `aosn1_file`, `aosh1_file`, `aosd1_file`, `ui_tier` (`0|1`), `ui_refresh_hz` (`1..1000`), `ui_takeover_credits` (`0..2`), `ui_resident_max` (`1..2^52-1`), `net_prereqs_ok` (`0|1`), `arch_abi` (`1|2`), `ram_base`, and `ram_len`.
   - `--strict-runtime` additionally enforces native ELF64 admission on `kernel` and `init` (plus exact ELF/MIR parity) and requires real companion inputs for non-zero policy digests (`aosp1_file` or `aosp1_profile` for `aosp1`, anchor-pin verification for `aosbs1`, and `aosn1_file`/`aosh1_file`/`aosd1_file` for non-zero `aosn1`/`aosh1`/`aosd1`).
   - **Post-v1 subcommands** ([Post-v1 Spec](designs/os/alien-os-boot-pkg-postv1-design.md), Sections 2-3):
-    - `install-verify` verifies a dynamic `.aosa` (`--aosa`, `--store-sig`, `--anchors`, manifest-driven `--pub-sig`/`--pub-key`/`--pub-thr` required iff `sig_policy=3`, and either `--entry`/`--resource` for full payload CID+size verification or explicit `--manifest-only`) auth-before-parse through `lib/os/boot_sig.aln` and [`lib/os/pkg_install.aln`](../lib/os/pkg_install.aln) across full up-to-32-anchor `AOST1` sets (including >16 STORE anchors), refusing `ipc`/`ks`/`ui` requests.
+    - `install-verify` verifies a dynamic `.aosa` (`--aosa`, `--store-sig`, `--anchors`, manifest-driven `--pub-sig`/`--pub-key`/`--pub-thr` required iff `sig_policy=3`, and either `--entry`/`--resource` for full payload CID+size verification or explicit `--manifest-only`) auth-before-parse through `lib/os/boot_mods/boot_sig.aln` and [`lib/os/pkg_install.aln`](../lib/os/pkg_install.aln) across full up-to-32-anchor `AOST1` sets (including >16 STORE anchors), refusing `ipc`/`ks`/`ui` requests.
     - `rotate-pub` emits and self-verifies a tri-signed `AOSPR1` publisher key-rotation bundle
       (`<out>.aospr1` + `.{old,new,store}.sig`) from `--app-id`, `--rot-seq`, `--device-class`, `--lineage`
       (non-zero), `--old-key`/`--old-thr`, `--new-key`/`--new-thr`, `--store-key`, and `--out`, refusing
@@ -3004,8 +3004,8 @@ the kernel's companion-policy bindings (`AOSP1`, `AOSN1`, `AOSD1`, `AOSH1`):
       and symlinks to directories with `EEXIST`) with `(st_dev, st_ino)`-checked best-effort non-recursive
       rollback (callers sharing an output directory with uncooperative concurrent writers should publish
       into a dedicated private directory, since POSIX provides no atomic compare-and-unlink syscall).
-    - `ota-stage` is an offline host preflight validator for `AOSUPD1` containers (`--ota`, `--anchors`, `--device-class` bound to `AOST1`, `--tier`, `--stage1-version`, `--svn-floor`, `--rec-floor`, `--max-svn`, `--run-seq`, `--run-svn`, `--run-schema`, `--aosh1`, optional `--retained-rec-svn`) via [`lib/os/boot_ops_v2.aln`](../lib/os/boot_ops_v2.aln) (sets `net_prereqs_ok=true`; on-device AlienNet certification and retained-recovery provenance are enforced at runtime).
-    - `board-qual` evaluates all 25 fields of a Section 11.1 `BoardQualReport` from `--spec <file>` (`qual_mode fixture|physical`, watchdog/memory/TPM-NV/reset/MOR/CRB/NOR/VB gates) via `lib/os/boot_ops_v2.aln` with zero aliased or hardcoded fields.
+    - `ota-stage` is an offline host preflight validator for `AOSUPD1` containers (`--ota`, `--anchors`, `--device-class` bound to `AOST1`, `--tier`, `--stage1-version`, `--svn-floor`, `--rec-floor`, `--max-svn`, `--run-seq`, `--run-svn`, `--run-schema`, `--aosh1`, optional `--retained-rec-svn`) via [`lib/os/boot_mods/boot_ops_v2.aln`](../lib/os/boot_mods/boot_ops_v2.aln) (sets `net_prereqs_ok=true`; on-device AlienNet certification and retained-recovery provenance are enforced at runtime).
+    - `board-qual` evaluates all 25 fields of a Section 11.1 `BoardQualReport` from `--spec <file>` (`qual_mode fixture|physical`, watchdog/memory/TPM-NV/reset/MOR/CRB/NOR/VB gates) via `lib/os/boot_mods/boot_ops_v2.aln` with zero aliased or hardcoded fields.
     - `sign` also accepts post-v1 signature kinds `4` (`APP-STORE`), `5` (`APP-PUB`), and `10` (`PUB-ROT`).
   - Unknown/repeated options (other than repeatable `--key`, `--pub-key`, `--entry`, `--resource`, `--old-key`, `--new-key`, and `--store-key`), unknown/unsupported spec keys (`net`, `ui`, `ks` in `build`), or out-of-range fields (including optional board keys) fail before reading payload files. Exit status: `0` ok, `1` refused, `2` usage.
 - **Keys**: `demo:1..8` are public test seeds (never for devices): `1..4` are the Appendix C anchors and `5..8` a second set for rotations to distinct keys; otherwise a key file holds two hex lines, the Ed25519 seed and the ML-DSA-65 seed. Signatures are deterministic.

@@ -3960,18 +3960,18 @@
     (vec "OsAccessSafety" 'proof "bench/verify/os/OsAccessSafety.lean" nil nil)
     (vec "OsAccessObligations" 'proof "bench/verify/os/OsAccessObligations.lean" nil nil)
     (vec "AlienOsAccessCert" 'proof "bench/verify/os/AlienOsAccessCert.lean" nil nil)
-    (vec "OsBootAccessExtracted" 'extracted "bench/verify/os/OsBootAccessExtracted.lean" "lib/os/boot_access.aln"
+    (vec "OsBootAccessExtracted" 'extracted "bench/verify/os/OsBootAccessExtracted.lean" "lib/os/boot_mods/boot_access.aln"
          (rv-os-boot-access-roots))
     (vec "OsBootAccessSafety" 'proof "bench/verify/os/OsBootAccessSafety.lean" nil nil)
     (vec "OsBootAccessObligations" 'proof "bench/verify/os/OsBootAccessObligations.lean" nil nil)
     (vec "AlienOsBootCert" 'proof "bench/verify/os/AlienOsBootCert.lean" nil nil)
-    (vec "OsBootSmExtracted" 'extracted "bench/verify/os/OsBootSmExtracted.lean" "lib/os/boot_sm.aln"
+    (vec "OsBootSmExtracted" 'extracted "bench/verify/os/OsBootSmExtracted.lean" "lib/os/boot_mods/boot_sm.aln"
          (rv-os-boot-sm-roots))
     (vec "OsBootCtlSafety" 'proof "bench/verify/os/OsBootCtlSafety.lean" nil nil)
     (vec "OsBootCommitSafety" 'proof "bench/verify/os/OsBootCommitSafety.lean" nil nil)
     (vec "OsKeystoreSafety" 'proof "bench/verify/os/OsKeystoreSafety.lean" nil nil)
     (vec "OsInitSafety" 'proof "bench/verify/os/OsInitSafety.lean" nil nil)
-    (vec "OsBootM5SmExtracted" 'extracted "bench/verify/os/OsBootM5SmExtracted.lean" "lib/os/boot_m5_sm.aln"
+    (vec "OsBootM5SmExtracted" 'extracted "bench/verify/os/OsBootM5SmExtracted.lean" "lib/os/boot_mods/boot_m5_sm.aln"
          (rv-os-boot-m5-sm-roots))
     (vec "OsBootM5Safety" 'proof "bench/verify/os/OsBootM5Safety.lean" nil nil)
     (vec "OsDevAccessExtracted" 'extracted "bench/verify/os/OsDevAccessExtracted.lean" "lib/os/dev_access.aln"
@@ -4091,7 +4091,7 @@
                "  (def- valid-transition-p " "  (def- compute-active-id " "  (def- ctx-is-unauth-p "))
     (vec "OsNetWlV4SmSafety" 'proof "bench/verify/os/net/OsNetWlV4SmSafety.lean" nil nil)
     (vec "OsNetWlV4SmExtractionProofs" 'proof "bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean" nil nil)
-    (vec "OsNetWlV4CompExtracted" 'extracted "bench/verify/os/net/OsNetWlV4CompExtracted.lean" "lib/os/whole_wl_v4_access.aln"
+    (vec "OsNetWlV4CompExtracted" 'extracted "bench/verify/os/net/OsNetWlV4CompExtracted.lean" "lib/os/whole_mods/whole_wl_v4_access.aln"
          (rv-os-net-wl-v4-comp-roots))
     (vec "OsNetWlV4CompSafety" 'proof "bench/verify/os/net/OsNetWlV4CompSafety.lean" nil nil)
     (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
@@ -4101,9 +4101,9 @@
          (rv-os-vault-access-roots))
     (vec "OsVaultV2Extracted" 'extracted "bench/verify/vault/OsVaultV2Extracted.lean" "lib/os/vault_v2_access.aln" nil)
     (vec "OsVaultPqExtracted" 'extracted "bench/verify/vault/OsVaultPqExtracted.lean" "lib/os/vault_pq_access.aln" nil)
-    (vec "OsWholeSystemExtracted" 'extracted "bench/verify/os/OsWholeSystemExtracted.lean" "lib/os/whole_access.aln"
+    (vec "OsWholeSystemExtracted" 'extracted "bench/verify/os/OsWholeSystemExtracted.lean" "lib/os/whole_mods/whole_access.aln"
          (rv-os-whole-access-roots))
-    (vec "OsWholeSystemV4Extracted" 'extracted "bench/verify/whole_v4/OsWholeSystemV4Extracted.lean" "lib/os/whole_v4_access.aln"
+    (vec "OsWholeSystemV4Extracted" 'extracted "bench/verify/whole_v4/OsWholeSystemV4Extracted.lean" "lib/os/whole_mods/whole_v4_access.aln"
          (rv-os-whole-v4-access-roots))
     (vec "OsWholeSystemSafety" 'proof "bench/verify/os/OsWholeSystemSafety.lean" nil nil)
     (vec "OsWholeSystemSafetyV2" 'proof "bench/verify/whole_v2/OsWholeSystemSafetyV2.lean" nil nil)
@@ -4134,12 +4134,12 @@
          "bench/verify/os/os_spec_extract.aln" nil)
     (vec "OsSpecTypedProofs" 'proof "bench/verify/os/typed_extract/OsSpecTypedProofs.lean" nil nil)
     (vec "OsFsFlashJournalTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsFsFlashJournalTypedExtracted.lean"
-         "lib/os/hal_flash_ej.aln"
+         "lib/os/hal_mods/hal_flash_ej.aln"
          (cat "ej-nat-p,ej-block-bytes,ej-geometry-ok-p,record-shape-p,snapshot-limit,stride-span,"
               "ej-round-up,ej-used-len,ej-rev-floor-new,"
               "range-end-blk,ej-key-op4-ok-p,ej-step4-below-floor-code,ej-quiesce-fence-latch,ej-quiesce-can-attach-p")
          (cons 'parsed
-               (list (list "lib/os/hal_flash_ej.aln" "os.hal_flash_ej"
+               (list (list "lib/os/hal_mods/hal_flash_ej.aln" "os.hal_flash_ej"
                            (list "ejgeometry" "revocationfloor" "quiescefence"
                                  "ej-nat-p" "ej-geometry-ok-p" "record-shape-p"
                                  "ej-block-bytes" "snapshot-limit" "stride-span"
@@ -4148,7 +4148,7 @@
                                  "ej-step4-below-floor-code" "ej-quiesce-fence-latch" "ej-quiesce-can-attach-p")))))
     (vec "OsFsFlashJournalTypedProofs" 'proof "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean" nil nil)
     (vec "OsFsWireTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsFsWireTypedExtracted.lean"
-         "lib/os/fs_wire.aln"
+         "lib/os/fs_mods/fs_wire.aln"
          (cat "fs-tier-t1,fs-tier-t2,fs-tier-t3,"
               "fs-outcome-ok,fs-outcome-err-clean,fs-outcome-committed-repair,fs-outcome-indeterminate,"
               "fs-sb-blank,fs-sb-invalid-header,fs-sb-valid,fs-sb-torn,"
@@ -4159,7 +4159,7 @@
               "split-pad-loop,os-fs-plan-pad-sizes,os-fs-planned-aligned-size,"
               "os-fs-emergency-sec-reserve,os-fs-plan-wrap-pad-sizes")
          (cons 'parsed
-               (list (list "lib/os/fs_wire.aln" "os.fs_wire"
+               (list (list "lib/os/fs_mods/fs_wire.aln" "os.fs_wire"
                            (list "fs-tier-t1" "fs-tier-t2" "fs-tier-t3"
                                  "fs-outcome-ok" "fs-outcome-err-clean" "fs-outcome-committed-repair"
                                  "fs-outcome-indeterminate" "fs-sb-blank" "fs-sb-invalid-header"
@@ -4174,7 +4174,7 @@
                                  "os-fs-plan-wrap-pad-sizes")))))
     (vec "OsFsWireTypedProofs" 'proof "bench/verify/os/typed_extract/OsFsWireTypedProofs.lean" nil nil)
     (vec "OsBootKeystoreTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean"
-         "lib/os/keystore.aln,lib/os/boot_commit.aln,lib/os/vault_sm.aln"
+         "lib/os/keystore.aln,lib/os/boot_mods/boot_commit.aln,lib/os/vault_sm.aln"
          (cat "ks-class-device,ks-class-afu,ks-class-unlocked,"
               "ks-op-seal,ks-op-unseal,ks-op-aead,ks-op-counter,ks-op-admin-pkg,ks-op-admin-reset,"
               "ks-cap-flag-oneshot,"
@@ -4200,7 +4200,7 @@
                                  "ks-gen-verdict-unmatched" "ks-gen-verdict-io-unknown"
                                  "boot-ok" "boot-err-clean" "boot-err-indet" "boot-committed-repair"
                                  "outcomeflags" "ks-empty-flags" "ks-classify-outcome" "ks-combine-flags"))
-                     (list "lib/os/boot_commit.aln" "os.boot_commit"
+                     (list "lib/os/boot_mods/boot_commit.aln" "os.boot_commit"
                            (list "bpk-store-ver-max" "bpk-mount-gen-max" "bpk-claim-ring-size"
                                  "fmt-img-blank" "fmt-img-verified" "fmt-img-unmatched" "fmt-img-ioerr"
                                  "fmt-act-keep" "fmt-act-commit-pend" "fmt-act-new-genesis"
@@ -4380,9 +4380,9 @@
         "  (def os-acc-derive-allowed-core " "  (def os-acc-filter-object-entries"))
 
 ;; alien-lean roots of OsBootAccessExtracted: the 24 pure boot, package and keystore decision roots in
-;; lib/os/boot_access.aln (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Section 3.2), extracted from the parsed module
+;; lib/os/boot_mods/boot_access.aln (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Section 3.2), extracted from the parsed module
 ;; itself (no declaration slicing), so the extracted bodies are exactly the ones Alien compiles.
-;; The 21 stateful Boot/Commit/Keystore/Init state-machine roots in lib/os/boot_sm.aln.
+;; The 21 stateful Boot/Commit/Keystore/Init state-machine roots in lib/os/boot_mods/boot_sm.aln.
 (def rv-os-boot-sm-roots ()
   (cat "os.boot_sm/sm-ctl-mirror-winner,os.boot_sm/sm-ctl-trial-next-state,"
        "os.boot_sm/sm-ctl-trial-next-tries,os.boot_sm/sm-ctl-seq-next,os.boot_sm/sm-ctl-anchor-copy-safe,"
@@ -4393,7 +4393,7 @@
        "os.boot_sm/sm-init-svc-next,os.boot_sm/sm-init-health-ok,os.boot_sm/sm-init-launch-cut-ok,"
        "os.boot_sm/sm-init-kahn-step-ok,os.boot_sm/sm-init-kahn-next-rem"))
 
-;; The 16 stateful Wave M5 post-v1 state-machine roots in lib/os/boot_m5_sm.aln.
+;; The 16 stateful Wave M5 post-v1 state-machine roots in lib/os/boot_mods/boot_m5_sm.aln.
 (def rv-os-boot-m5-sm-roots ()
   (cat "os.boot_m5_sm/m5-agg-begin-ok,os.boot_m5_sm/m5-agg-finish-ok,"
        "os.boot_m5_sm/m5-agg-persist-next-frozen,os.boot_m5_sm/m5-agg-persist-next-rec,"
@@ -4404,7 +4404,7 @@
        "os.boot_m5_sm/m5-pkg-uninstall-next,os.boot_m5_sm/m5-roll-begin-ok,"
        "os.boot_m5_sm/m5-roll-step-mask,os.boot_m5_sm/m5-roll-complete-next-gen"))
 
-;; The 24 boot-pkg decision roots in lib/os/boot_access.aln.
+;; The 24 boot-pkg decision roots in lib/os/boot_mods/boot_access.aln.
 (def rv-os-boot-access-roots ()
   (cat "os.boot_access/os-ba-valid-id-p,os.boot_access/os-ba-valid-ctr-p,"
        "os.boot_access/os-ba-release-admit-core,os.boot_access/os-ba-update-admit-core,"
@@ -4442,7 +4442,7 @@
        "os.vault_access/os-vlt-unlock-install-ok"))
 
 ;; alien-lean roots of OsWholeSystemExtracted: the 44 composed Whole-OS roots (Roots 1..20 V1 + Roots 21..33 V2
-;; + Roots 34..44 V3 + os-wc-v2-path-sink + os-vlt-v2-sync-merge-pick) of lib/os/whole_access.aln.
+;; + Roots 34..44 V3 + os-wc-v2-path-sink + os-vlt-v2-sync-merge-pick) of lib/os/whole_mods/whole_access.aln.
 (def rv-os-whole-access-roots ()
   (cat "os.whole_access/os-wc-path-sink,os.whole_access/os-wc-flow-transfer-ok,"
        "os.whole_access/os-wc-render-ok,os.whole_access/os-wc-consent-mint-ok,"
@@ -4650,7 +4650,7 @@
        "os-wl-v4-policy-v2-ok,os-wl-v4-ble-bond-pair-ok,os-wl-v4-key-install-ok,"
        "os-wl-v4-eapol-rx-ok"))
 
-;; alien-lean roots of OsNetWlV4CompExtracted: all 6 AOSW3 whole-OS v4 roots of lib/os/whole_wl_v4_access.aln.
+;; alien-lean roots of OsNetWlV4CompExtracted: all 6 AOSW3 whole-OS v4 roots of lib/os/whole_mods/whole_wl_v4_access.aln.
 (def rv-os-net-wl-v4-comp-roots ()
   (cat "os.whole_wl_v4_access/os-wc-wl4-ble-slot-ok,os.whole_wl_v4_access/os-wc-wl4-ble-bond-ok,"
        "os.whole_wl_v4_access/os-wc-wl4-ble-revoke-ok,os.whole_wl_v4_access/os-wc-wl4-ft-roam-ok,"
@@ -15549,7 +15549,7 @@
     (list "alienfs-extract" 'flag nil nil
           (cat "Regenerate the checked-in extracted AlienOS modules under bench/verify/os/ "
                "(OsAccessExtracted.lean from lib/os/access.aln, OsBootAccessExtracted.lean from "
-               "lib/os/boot_access.aln, OsDevAccessExtracted.lean from lib/os/dev_access.aln, "
+               "lib/os/boot_mods/boot_access.aln, OsDevAccessExtracted.lean from lib/os/dev_access.aln, "
                "OsUiAccessExtracted.lean from lib/os/ui_access.aln, OsNetAccessExtracted.lean from "
                "lib/os/net_mods/net_access.aln)"))
     (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os/dev_access.aln")

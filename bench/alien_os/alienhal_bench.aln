@@ -549,7 +549,7 @@
                       (len (acpi/acpidmarrmrr-scopes r)))))
       (mix-dmar-rmrrs rs (fx+ i 1) h1))))
 
-;; Walk all 8 server ACPI tables using lib/os/hal_acpi and return (item-count . decoded-fields-digest).
+;; Walk all 8 server ACPI tables using lib/os/hal_mods/hal_acpi and return (item-count . decoded-fields-digest).
 (def- acpi-walk-once ((tbls (map str str))) -> (pair i64 i64)
   (let* ((rsdp (res/ok-val (acpi/acpi-parse-rsdp (get tbls "rsdp"))))
          (xsdt (res/ok-val (acpi/acpi-parse-xsdt (get tbls "xsdt"))))

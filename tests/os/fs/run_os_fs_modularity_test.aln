@@ -829,12 +829,12 @@
 ;; and one negative forbidden-import fixture per root; absent roots are skipped.
 (def- audit-desktop-sync-profiles ((root str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((dw (sh/path-join root "examples/alien_os/desktop/desktop_wasm.aln"))
-         (rd (probe-optional-root (sh/path-join root "lib/os/fs_desktop.aln")))
-         (rn (probe-optional-root (sh/path-join root "lib/os/fs_net_sync.aln")))
+         (rd (probe-optional-root (sh/path-join root "lib/os/fs_mods/fs_desktop.aln")))
+         (rn (probe-optional-root (sh/path-join root "lib/os/fs_mods/fs_net_sync.aln")))
          (have (and (res/ok-p rd) (res/ok-val rd) (res/ok-p rn) (res/ok-val rn))))
     (cond
       ((or (res/err-p rd) (res/err-p rn)) (progn (print-err "[FAIL] os_fs_modularity: Desktop FS / sync optional root invalid") nil))
-      ((not have) (progn (print "[SKIP] T3-Wasm-Desktop / T2-Sync / T3-HW-Sync: lib/os/fs_desktop.aln or lib/os/fs_net_sync.aln not present") t))
+      ((not have) (progn (print "[SKIP] T3-Wasm-Desktop / T2-Sync / T3-HW-Sync: lib/os/fs_mods/fs_desktop.aln or lib/os/fs_mods/fs_net_sync.aln not present") t))
       (t
        (sh/with-temp-dir "alien-modularity-ds"
          (lambda ((tmp str)) -> bool
@@ -1045,18 +1045,18 @@
                        (vec t 0 0 1)))))
          (r2 (audit-optional-root-profile root "T2(server-hw)" (sh/path-join root "examples/alien_os/smp_net_x64/server_fs.aln")
                "[SKIP] T2(server-hw) deployment root: examples/alien_os/smp_net_x64/server_fs.aln not yet landed"
-               (forbidden-t2) (required-t2) (list "lib/os/fs_query.aln" "lib/os/fs_sync.aln" "lib/os/fs_crypto.aln")
-               (root-paths root (list "lib/os/fs_core.aln" "lib/os/access_profiles.aln" "lib/os/net_mods/net_access.aln"
-                                      "lib/os/dev_access.aln" "lib/os/fs_service.aln"))
+               (forbidden-t2) (required-t2) (list "lib/os/fs_mods/fs_query.aln" "lib/os/fs_mods/fs_sync.aln" "lib/os/fs_mods/fs_crypto.aln")
+               (root-paths root (list "lib/os/fs_mods/fs_core.aln" "lib/os/access_profiles.aln" "lib/os/net_mods/net_access.aln"
+                                      "lib/os/dev_access.aln" "lib/os/fs_mods/fs_service.aln"))
                (list "os.fs_core" "os.access_profiles" "os.net_access" "os.dev_access")))
          (r3w (audit-optional-root-profile root "T3-Wasm(desktop-wasm)" (sh/path-join root "examples/alien_os/fs_wasm.aln")
                 "[SKIP] T3-Wasm(desktop-wasm) deployment root: examples/alien_os/fs_wasm.aln not yet landed (pending afs-5)"
-                (forbidden-t3-wasm) (required-t3-wasm) (list "lib/os/fs_query.aln" "lib/os/fs_compat.aln")
+                (forbidden-t3-wasm) (required-t3-wasm) (list "lib/os/fs_mods/fs_query.aln" "lib/os/fs_mods/fs_compat.aln")
                 (root-paths root (list "examples/alien_os/os_wasm.aln" "examples/alien_os/os_shell.aln"))
                 (list "os_kernel" "os_shell")))
          (r3h (audit-optional-root-profile root "T3-HW(desktop-hw)" (sh/path-join root "examples/alien_os/unified_x64/desktop_fs.aln")
                 "[SKIP] T3-HW(desktop-hw) deployment root: examples/alien_os/unified_x64/desktop_fs.aln not yet landed"
-                (forbidden-t3) (required-t3-hw) (list "lib/os/fs_query.aln" "lib/os/fs_compat.aln")
+                (forbidden-t3) (required-t3-hw) (list "lib/os/fs_mods/fs_query.aln" "lib/os/fs_mods/fs_compat.aln")
                 (root-paths root (list "examples/alien_os/os_kernel.aln" "lib/os/ui_access.aln" "lib/os/dev.aln"))
                 (list "os.vfs" "os.ui_access")))
          (ok-ds (audit-desktop-sync-profiles root))
@@ -1345,7 +1345,7 @@
          (ok6 (chk-closure-err root p-dep-sh "ERR_DEPTH"
                 "shared-dep source-order (dp_0 then dp_64) MUST hit ERR_DEPTH, got: " ok5))
          (ev-ireq (eval-profile root (list p-inl-req) (forbidden-t1) (allowed-t1) (required-t1)))
-         (ok7 (chk-ev-lists ev-ireq 2 "os.fs_core" "inline (module os.fs_core ...) stub MUST NOT satisfy required lib/os/fs_core.aln, got missing: " ok6))
+         (ok7 (chk-ev-lists ev-ireq 2 "os.fs_core" "inline (module os.fs_core ...) stub MUST NOT satisfy required lib/os/fs_mods/fs_core.aln, got missing: " ok6))
          ;; Verify BOTH inline stub AND entry-dir sibling under `<tmp-repo>/examples/alien_os/embedded/` are rejected!
          (fake-root (sh/path-join tmp "fake_repo"))
          (fake-emb (sh/path-join fake-root "examples/alien_os/embedded"))
@@ -1364,8 +1364,8 @@
          (ok8 (chk-ev-lists ev-fi 2 "os.fs_core" "inline os_fs_core inside examples/alien_os/embedded/ MUST fail, got missing: " ok7b))
          (ev-fs (eval-profile fake-root (list (sh/path-join fake-emb "fake_shadow_io.aln")) (forbidden-t1) (allowed-t1) (required-t1)))
          (ok9 (chk-ev-lists ev-fs 2 "os.fs_core" "entry-dir shadowing os_fs_core.aln inside examples/alien_os/embedded/ MUST fail, got missing: " ok8))
-         ;; Negative T1-Enc deployment-graph edge fixture: canonical lib/os/fs_crypto.aln reaches crypto_safe
-         ;; ONLY through lib/os/fs_crypto_aosk.aln, while entry-dir shadows os/fs_crypto_aosk.aln WITHOUT
+         ;; Negative T1-Enc deployment-graph edge fixture: canonical lib/os/fs_mods/fs_crypto.aln reaches crypto_safe
+         ;; ONLY through lib/os/fs_mods/fs_crypto_aosk.aln, while entry-dir shadows os/fs_crypto_aosk.aln WITHOUT
          ;; crypto_safe and the entrypoint separately imports crypto_safe. Base `eval-profile` passes, yet
          ;; `check-t1-enc-crypto-edge` MUST reject the shadowed deployment and accept the unshadowed one!
          (fake-clean-dir (sh/path-join fake-root "examples/alien_os/embedded_clean"))
@@ -1395,7 +1395,7 @@
                          (not (check-t1-enc-crypto-edge fake-root p-shad-ent))
                          (check-t1-enc-crypto-edge fake-root p-cln-ent))
                     "T1-Enc edge check MUST reject shadowed os_fs_crypto_aosk even when base eval-profile passes, and accept unshadowed" ok9))
-         ;; Same-file sibling negative regression: lib/os/fs_crypto.aln declares os.fs_crypto WITHOUT importing
+         ;; Same-file sibling negative regression: lib/os/fs_mods/fs_crypto.aln declares os.fs_crypto WITHOUT importing
          ;; sibling os.fs_crypto_aosk or crypto_safe, while sibling module in same file imports crypto_safe!
          (fake-sib-root (sh/path-join tmp "fake_sib_repo"))
          (fake-sib-lib (sh/path-join fake-sib-root "lib"))
@@ -1683,7 +1683,7 @@
       (s/starts-with p "lib/x509")
       (and (s/starts-with p "lib/")
            (or (s/contains p "crypto") (s/contains p "tls"))
-           (not (s/starts-with p "lib/os/fs_crypto")))
+           (not (s/starts-with p "lib/os/fs_mods/fs_crypto")))
       (equal p "lib/age.aln")
       (equal p "lib/argon2.aln")
       (equal p "lib/asn1.aln")
@@ -2937,14 +2937,14 @@ R=1
 (def- test-nul-git-parser ((root str)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
   (let* ((r-rvp (test-rv-crypto-diff-probes root))
          ((b1 !strbuf) (strbuf-new 64))
-         ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-str! b1 "lib/os/fs_core.aln") 0))
+         ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-str! b1 "lib/os/fs_mods/fs_core.aln") 0))
          ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-str! b1 "lib/crypto.aln") 0))
          (diff-paths (parse-nul-paths (strbuf-to-str b1)))
          (diff-hits (filter-owned-paths diff-paths crypto-owned-path-p nil))
          ((b2 !strbuf) (strbuf-new 96))
          ((b2 !strbuf) (strbuf-push-byte! (strbuf-push-str! b2 "R  lib/moved.aln") 0))
          ((b2 !strbuf) (strbuf-push-byte! (strbuf-push-str! b2 "lib/crypto_safe.aln") 0))
-         ((b2 !strbuf) (strbuf-push-byte! (strbuf-push-str! b2 "?? lib/os/fs_wire.aln") 0))
+         ((b2 !strbuf) (strbuf-push-byte! (strbuf-push-str! b2 "?? lib/os/fs_mods/fs_wire.aln") 0))
          (stat-paths (parse-porcelain-z-paths (strbuf-to-str b2)))
          (stat-hits (filter-owned-paths stat-paths crypto-owned-path-p nil))
          (mixed-verdict (classify-zero-crypto-git-paths
@@ -2996,7 +2996,7 @@ R=1
                                 "tools/xa_ir_verify.aln" "src/xa_air_lower_expr.aln" "src/xa_comp_caps_check.aln"
                                 "bench/verify/AlienPrelude.lean"))
                         (car r-rvp)
-                        (not (crypto-owned-path-p "lib/os/fs_crypto.aln"))
+                        (not (crypto-owned-path-p "lib/os/fs_mods/fs_crypto.aln"))
                         (crypto-owned-path-p "tests/crypto/test_aes.aln"))
                    "path classifier unit checks failed for Section 7.2 AlienFS/crypto paths" ok2))
          (ok4 (chk (and (equal mixed-verdict "fail-crypto")

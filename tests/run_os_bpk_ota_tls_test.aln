@@ -7,7 +7,7 @@
 ;;;   2. Positive E2E: client connects via lib/os/net_proto_mods/net_tls_host.aln (mode-3 SPKI pin + hybrid KEX), verifies TlsSessionFacts
 ;;;      (key-ok=1, pin-ok=1, kex-hybrid=1, alpn-ok=1, exact ALPN="http/1.1", exact leaf-pin=pin), strictly parses HTTP/1.1
 ;;;      headers (rejecting duplicate Content-Length / Transfer-Encoding / header > 4 KiB / Content-Length > 64 MiB F1 cap),
-;;;      stages via lib/os/boot_ops_v2.aln (ops-ota-stage-aosupd1), writes & reads back Slot B verifying SHA-256 before
+;;;      stages via lib/os/boot_mods/boot_ops_v2.aln (ops-ota-stage-aosupd1), writes & reads back Slot B verifying SHA-256 before
 ;;;      publishing dual-mirror BootControl transitions (W1 clear -> W3 arm PENDING tries=3 -> Root 6 picks Slot B -> C2 GOOD).
 ;;;   3. 7 live loopback TLS/OTA negative tests asserting exact error codes & server-side outcomes:
 ;;;      N1: Wrong SPKI pin -> post-handshake pin verification fails (`ERR_TLS: ERR_RIGHTS`, server accepted TLS then saw

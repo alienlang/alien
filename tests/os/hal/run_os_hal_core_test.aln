@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/hal/run_os_hal_core_test.aln -- HW-HAL core API unit and adversarial suite (track ahal-2a)
 ;;;
-;;; Checks lib/os/hal_types.aln and lib/os/hal_core.aln (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.3, 4.2,
+;;; Checks lib/os/hal_mods/hal_types.aln and lib/os/hal_mods/hal_core.aln (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.3, 4.2,
 ;;; 4.3, 5.4, 6.5, 7.3, 7.7, 7.8, 13.1):
 ;;;   1. Types: every BusOp and DevEvent field at and past its frozen width, DevOutcome parts, the transducer
 ;;;      step helpers and the LinkBackend qualification ("unqualified means down").

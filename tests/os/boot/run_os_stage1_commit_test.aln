@@ -5,7 +5,7 @@
 ;;; 7.4, 8.6, 8.7, 8.8, 9.6 and Appendix A/B.13):
 ;;;   1. Appendix B.13 BootHandoff (byte-exact round-trip of all 64 fields + semantic decode negatives) & secret page.
 ;;;   2. Section 6.5 static ET_EXEC ELF64 admission (kernel identity-linked & user-domain init + 18 negative classes).
-;;;   3. lib/os/boot_commit.aln: 128-bit StoreStatusWord saturation & exact-sequence 64-slot ring, profile-bound
+;;;   3. lib/os/boot_mods/boot_commit.aln: 128-bit StoreStatusWord saturation & exact-sequence 64-slot ring, profile-bound
 ;;;      HealthToken + Root 8 + wdt-trial-confirm, BootCommitSvc (manifest-enforced targets, per-step claimed C4/C4r
 ;;;      with mid-advance invalidation, full R0 table, C5 cross-check, sticky C3 reboot fence, non-TPM C6 pre-C2 gate),
 ;;;      and Section 8.6/8.7 phase-2 formatter (genesis table at BA-MAX-ID, pin-first AOSFB1 + exact object CID checks).
@@ -247,7 +247,7 @@
     ok))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Kernel Boot Commit Service (lib/os/boot_commit.aln) & Formatter Tests
+;; 3. Kernel Boot Commit Service (lib/os/boot_mods/boot_commit.aln) & Formatter Tests
 ;; ---------------------------------------------------------------------------
 
 ;; Minimal 2-block NOR BCB memory for BootCommitSvc tests.

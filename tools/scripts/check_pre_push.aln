@@ -2333,7 +2333,7 @@
                  (three-llm-path-p "lib/os/vault/store.aln") (three-llm-path-p "lib/devtools/mod_path.aln") (three-llm-path-p "lib/TOPIC-FOLDERS") (three-llm-path-p "lib/noise_pq.aln") (three-llm-path-p "lib/util_mods/crypto_hash.aln") (not (three-llm-path-p "lib/util_mods/str.aln")) (three-llm-path-p "lib/os/net_tls.aln")
                  (three-llm-path-p "lib/os/net/dns/sec.aln") (three-llm-path-p "lib/os/net/TLS/host.aln")
                  (three-llm-path-p "lib/os/boot/sig.aln") (three-llm-path-p "lib/os/hal/tpm.aln")
-                 (not (three-llm-path-p "lib/os/fs_core.aln")) (not (three-llm-path-p "lib/os/fs/core.aln"))
+                 (not (three-llm-path-p "lib/os/fs_mods/fs_core.aln")) (not (three-llm-path-p "lib/os/fs/core.aln"))
                  (eq (git-batch-entry-kind "HEAD:src/air missing") 'missing)
                  (eq (git-batch-entry-kind "6a3e7fbe48493c3f4d86c1075ef26d14cf988a12 tree 64") 'tree-nonempty)
                  (eq (git-batch-entry-kind "4b825dc642cb6eb9a060e54bf8d69288fbee4904 tree 0") 'tree-empty)

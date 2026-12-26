@@ -2,12 +2,12 @@
 ;;; tests/run_os_whole_kernel_test.aln -- Track wos-1: the Whole-OS composed decision kernel
 ;;;
 ;;; Verifies docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 7 items 1, 2 and 6 and Appendix C at runtime:
-;;;   1. Module discipline of lib/os/whole_access.aln: <= 900 LOC, every definition <= 150 LOC with an adjacent
+;;;   1. Module discipline of lib/os/whole_mods/whole_access.aln: <= 900 LOC, every definition <= 150 LOC with an adjacent
 ;;;      `;;` docblock, imports exactly result plus the five kernels, the binding-aware operator allowlist over all
 ;;;      20 roots, every WC-* constant and every def- helper (lexical resolution: no variable in call position and no
 ;;;      binding shadowing a callable head; parallel let, sequential let*; scalar signatures; only the exact scalar
 ;;;      kernel roots of Section 3.2; the typed adapters are never callable), scanner probes, WC-ROOT-COUNT = 20,
-;;;      lib/os/whole_ceilings.aln imports only result, and the advisory adapters (ONESHOT refusal, one timestamp,
+;;;      lib/os/whole_mods/whole_ceilings.aln imports only result, and the advisory adapters (ONESHOT refusal, one timestamp,
 ;;;      lease boundary, FsStore sink-16 refusal).
 ;;;   2. The zero-edit set (Section 2.2: the explicit set plus the landed crypto-owned-path-p and alienfs-owned-path-p
 ;;;      predicates of tests/os/fs/run_os_fs_modularity_test.aln, evaluated from their parsed source) over separate
@@ -205,7 +205,7 @@
 (def- kernel-heads ((root str)) -> (list str) (!io !fs-ro !try)
   (let* ((ks (list (list "acc" "lib/os/access.aln" "os.access") (list "net" "lib/os/net_mods/net_access.aln" "os.net_access")
                    (list "ui" "lib/os/ui_access.aln" "os.ui_access") (list "dev" "lib/os/dev_access.aln" "os.dev_access")
-                   (list "ba" "lib/os/boot_access.aln" "os.boot_access")
+                   (list "ba" "lib/os/boot_mods/boot_access.aln" "os.boot_access")
                    (list "wl" "lib/os/net_wl_mods/net_wl_access.aln" "os.net_wl_access")
                    (list "vlt" "lib/os/vault_access.aln" "os.vault_access")
                    (list "v6" "lib/os/net_proto_mods/net_ipv6_access.aln" "os.net_ipv6_access")
@@ -322,11 +322,11 @@
 
 ;; Item 1: LOC caps, docblocks, imports, operator scan, root inventory and the ceilings import boundary.
 (def- test-discipline ((root str)) -> bool (!io !fs-ro !try)
-  (let* ((src (read-file (sh/path-join root "lib/os/whole_access.aln")))
+  (let* ((src (read-file (sh/path-join root "lib/os/whole_mods/whole_access.aln")))
          (lines (s/split-lines src))
          (n (len lines))
-         (items (read-module root "lib/os/whole_access.aln" "os.whole_access"))
-         (ok (chk (fx<= n 1800) (cat "lib/os/whole_access.aln is <= 1800 LOC (" (str n) ")") t))
+         (items (read-module root "lib/os/whole_mods/whole_access.aln" "os.whole_access"))
+         (ok (chk (fx<= n 1800) (cat "lib/os/whole_mods/whole_access.aln is <= 1800 LOC (" (str n) ")") t))
          (dl (defs-loop lines 0 n 0 ok))
          (ok (cdr dl))
          (ok (chk (equal (body-imports items nil)
@@ -351,11 +351,11 @@
                   "WC-ROOT-COUNT = 20, WC-ROOT-COUNT-V2 = 33, WC-ROOT-COUNT-V3 = 44 and all 44 roots are defined and exported" ok))
          (ok (chk (fx= (count-prefix "os-wc-" ex 0) 55)
                   "exports carry the 44 roots, 8 V2+V3 pure helpers and 3 adapters" ok))
-         (cp (sh/path-join root "lib/os/whole_ceilings.aln"))
+         (cp (sh/path-join root "lib/os/whole_mods/whole_ceilings.aln"))
          (ok (chk (and (sh/file-p cp)
-                       (equal (body-imports (read-module root "lib/os/whole_ceilings.aln" "os.whole_ceilings") nil)
+                       (equal (body-imports (read-module root "lib/os/whole_mods/whole_ceilings.aln" "os.whole_ceilings") nil)
                               (list "result")))
-                  "lib/os/whole_ceilings.aln imports only result" ok)))
+                  "lib/os/whole_mods/whole_ceilings.aln imports only result" ok)))
     ok))
 
 ;; 1b. Advisory adapters (Section 4.9, Section 7 item 1)
@@ -699,7 +699,7 @@
   (or (s/starts-with p "src/") (s/starts-with p ".github/workflows/")
       (s/starts-with p "lib/crypto") (s/starts-with p "lib/os/access") (s/starts-with p "lib/os/fs_")
       (s/starts-with p "lib/os/net_wl_") (s/starts-with p "lib/os/vault_") (s/starts-with p "bench/verify/vault/")
-      (member-p p (list "lib/os/net_mods/net_access.aln" "lib/os/ui_access.aln" "lib/os/dev_access.aln" "lib/os/boot_access.aln"
+      (member-p p (list "lib/os/net_mods/net_access.aln" "lib/os/ui_access.aln" "lib/os/dev_access.aln" "lib/os/boot_mods/boot_access.aln"
                         "lib/os/net_proto_mods/net_ipv6_access.aln" "lib/os/net_proto_mods/net_tcp_srv_access.aln" "lib/os/ui_v2_sm.aln"
                         "lib/os/sys.aln"))
       (s/starts-with p "examples/alien_os/embedded/")
@@ -832,11 +832,11 @@
 (def- preds-self-check ((preds (list any))) -> bool !io
   (chk (and (not (null (at preds 0))) (not (null (at preds 1))) (fx= (pred-eval (at preds 0) "lib/acr_tls.aln") 1)
             (fx= (pred-eval (at preds 0) "lib/x509.aln") 1) (fx= (pred-eval (at preds 1) "tests/os/fs/run_os_fs_modularity_test.aln") 1)
-            (fx= (protected-path "lib/os/whole_access.aln" preds) 0) (fx= (protected-path "tools/os_whole_audit.aln" preds) 0)
+            (fx= (protected-path "lib/os/whole_mods/whole_access.aln" preds) 0) (fx= (protected-path "tools/os_whole_audit.aln" preds) 0)
             (fx= (protected-path "tests/run_os_whole_kernel_test.aln" preds) 0)
             (fx= (protected-path "bench/verify/os/OsWholeSystemSafety.lean" preds) 0)
             (fx= (protected-path "bench/verify/os/OsAccessSafety.lean" preds) 1)
-            (fx= (protected-path "lib/os/boot_access.aln" preds) 1))
+            (fx= (protected-path "lib/os/boot_mods/boot_access.aln" preds) 1))
        "the landed crypto-owned-path-p and alienfs-owned-path-p classify their reference paths" t))
 
 ;; Item 2: no path of the zero-edit set (explicit set plus the landed crypto and AlienFS ownership predicates)
@@ -986,7 +986,7 @@
     (let ((w (air-walk (cdr (car ps)) (list "r") (map) nil)))
       (air-neg-loop (cdr ps) (chk (not (null (cdr w))) (cat "AIR-L negative probe rejected: " (car (car ps))) ok)))))
 
-;; lib/os/whole_access.aln compiles under --caps none --strict-types, and the optimized AIR-L call graph of the 44
+;; lib/os/whole_mods/whole_access.aln compiles under --caps none --strict-types, and the optimized AIR-L call graph of the 44
 ;; roots (parsed with parse-lisp, traversing call/tailcall/call.u/tailcall.u) contains no allocation or non-direct
 ;; call opcode, traverses at least one callee edge, and every callee resolves.
 (def- test-no-alloc ((root str)) -> bool (!io !fs !exec !try)
@@ -994,7 +994,7 @@
     (if (null tdir)
       (chk nil "temporary directory for the AIR-L check" t)
       (let* ((cmd (list (sh/path-join root "build/alien") "--caps" "none" "--strict-types" "-O2" "--no-macro-cache" "--lib-dir"
-                        (sh/path-join root "lib") "--file" (sh/path-join root "lib/os/whole_access.aln")))
+                        (sh/path-join root "lib") "--file" (sh/path-join root "lib/os/whole_mods/whole_access.aln")))
              (c1 (sh/exec-cmd (append cmd (list "--check-only")) ""))
              (out (sh/path-join tdir "k.airl"))
              (c2 (sh/exec-cmd (append cmd (list "--emit-air-l" "--out" out)) ""))
@@ -1003,7 +1003,7 @@
              (roots (prefix-all "os.whole_access/" (append (root-names) (append (v2-root-names) (v3-root-names))) nil))
              (w (air-walk fm roots (map) nil))
              (_ (sh/rm-rf tdir))
-             (ok (chk (fx= (at c1 0) 0) (cat "lib/os/whole_access.aln compiles under --caps none --strict-types: " (at c1 2)) t))
+             (ok (chk (fx= (at c1 0) 0) (cat "lib/os/whole_mods/whole_access.aln compiles under --caps none --strict-types: " (at c1 2)) t))
              (ok (and (air-probes-ok) ok)))
         ;; -O2 AIR-H inter-pass folding inlines pure helpers across the 44 roots (72 -> 54 functions); strict > (len roots) proves at least one callee edge is traversed.
         (if (chk (and (fx= (at c2 0) 0) (fx> (car w) (len roots)) (null (cdr w)))

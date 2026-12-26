@@ -731,9 +731,9 @@ PKG_CLI_SRCS := tools/scripts/alien-pkg.aln tools/scripts/alien_pkg_m5.aln lib/s
 	lib/crypto_field25519.aln lib/crypto_scalar25519.aln lib/crypto_sha3.aln lib/crypto_ecc_vm.aln \
 	lib/crypto_hpke.aln lib/crypto_mldsa.aln lib/crypto_mldsa_ntt.aln lib/crypto_mlkem.aln lib/crypto_mlkem_ntt.aln \
 	lib/os/sys.aln lib/os/access.aln lib/os/access_profiles.aln lib/os/access_cert.aln \
-	lib/os/boot_access.aln lib/os/boot_sm.aln lib/os/boot_m5_sm.aln lib/os/boot_codec.aln lib/os/boot_blob.aln \
-	lib/os/boot_sig.aln lib/os/boot_kdf.aln lib/os/boot_ctl.aln lib/os/boot_policy.aln lib/os/boot_policy_wire.aln \
-	lib/os/keystore_be.aln lib/os/keystore.aln lib/os/keystore_user.aln lib/os/pkg_install.aln lib/os/boot_ops_v2.aln
+	lib/os/boot_mods/boot_access.aln lib/os/boot_mods/boot_sm.aln lib/os/boot_mods/boot_m5_sm.aln lib/os/boot_mods/boot_codec.aln lib/os/boot_mods/boot_blob.aln \
+	lib/os/boot_mods/boot_sig.aln lib/os/boot_mods/boot_kdf.aln lib/os/boot_mods/boot_ctl.aln lib/os/boot_mods/boot_policy.aln lib/os/boot_mods/boot_policy_wire.aln \
+	lib/os/keystore_mods/keystore_be.aln lib/os/keystore.aln lib/os/keystore_mods/keystore_user.aln lib/os/pkg_install.aln lib/os/boot_mods/boot_ops_v2.aln
 build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-pkg,$(PKG_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --shake --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
@@ -4580,7 +4580,7 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 
 # Verify the AlienOS whole-OS composed Proven Access layer (bench/verify/os/{OsWholeSystemExtracted,
 # OsWholeSystemSafety,OsWholeSystemObligations,AlienOsWholeSystemCert}.lean: 0-drift re-extraction from
-# lib/os/whole_access.aln, byte-exact cert freshness, static gate, exact Lean 4.36.0, -DwarningAsError=true,
+# lib/os/whole_mods/whole_access.aln, byte-exact cert freshness, static gate, exact Lean 4.36.0, -DwarningAsError=true,
 # 100% #print axioms, mutation tests, scalar parity, AOSW1 negative manifests, T0/T1/T1-Enc 0 B modularity).
 # FAILS, exit 1, if lean is missing.
 # AlienKey Vault Lean 4 files (bench/verify/vault/*; zero edits in bench/verify/os/).
@@ -4634,23 +4634,23 @@ test-os-whole-access: build/alien-compiler build/alien build/alien-run
 
 # Verify the AlienOS boot, package and keystore Lean 4 proofs (bench/verify/os/{OsBootAccessExtracted,
 # OsBootAccessSafety,OsBootAccessObligations,AlienOsBootCert}.lean: frozen companion inventory and 0-drift
-# re-extraction from lib/os/boot_access.aln, byte-exact cert emission from lib/os/boot_cert.aln, static gate,
+# re-extraction from lib/os/boot_mods/boot_access.aln, byte-exact cert emission from lib/os/boot_mods/boot_cert.aln, static gate,
 # lean -DwarningAsError=true, 100% #print axioms, byte-exact Appendix D witnesses, runtime mutation gate, B0
 # bounds and B4/B15/B16/B22 sequences, negative tests), then tests/os/boot/run_os_bpk_codec_test.aln (the boot-pkg codecs,
 # BlobRef streaming, SIG-HYBRID-1, the boot KDF, the os_init policy checks and tools/scripts/alien-pkg.aln against
-# every Appendix C vector they own), then tests/os/boot/run_os_vboot_test.aln (lib/os/boot_ctl.aln AOSC codec, selection,
+# every Appendix C vector they own), then tests/os/boot/run_os_vboot_test.aln (lib/os/boot_mods/boot_ctl.aln AOSC codec, selection,
 # transitions, BootBackend execution over the shared AlienFS NOR SimMedia fixture, FloorPort sequencing, anchor-copy
-# planner, and lib/os/keystore_be.aln + lib/os/keystore_sim.aln), then tests/os/boot/run_os_keystore_tpm_s1_test.aln
-# (lib/os/keystore_tpm_wire.aln and lib/os/keystore_tpm_s1.aln Appendix B.12 conformance vectors, CS-7 ct-eq,
+# planner, and lib/os/keystore_mods/keystore_be.aln + lib/os/keystore_mods/keystore_sim.aln), then tests/os/boot/run_os_keystore_tpm_s1_test.aln
+# (lib/os/keystore_mods/keystore_tpm_wire.aln and lib/os/keystore_mods/keystore_tpm_s1.aln Appendix B.12 conformance vectors, CS-7 ct-eq,
 # creation checks, Section 6.2 (i)-(v) verification, 10-step PROVISION and crash cuts over an in-process TCG TPM 2.0
 # emulator; external reference TPM simulator hostile-transport validation remains pending), then
 # tests/os/boot/run_os_stage1_commit_test.aln (Appendix B.13 BootHandoff and secret-page wire codecs, Section 6.5 static
-# ET_EXEC ELF64 admission across 13 negative classes, lib/os/boot_commit.aln StoreStatusWord/HealthToken/C2..C6/R0/
+# ET_EXEC ELF64 admission across 13 negative classes, lib/os/boot_mods/boot_commit.aln StoreStatusWord/HealthToken/C2..C6/R0/
 # phase-2 formatter, and examples/alien_os/boot_stage1/{stage1.aln,stage1_test.aln} Steps 0..10 end to end), then
-# tests/os/boot/run_os_keystore_tpm_test.aln and tests/os/boot/run_os_keystore_test.aln (lib/os/keystore_tpm.aln runtime TPM 2.0
+# tests/os/boot/run_os_keystore_tpm_test.aln and tests/os/boot/run_os_keystore_test.aln (lib/os/keystore_mods/keystore_tpm.aln runtime TPM 2.0
 # MODE-VENDOR sessions/pacing/hostile-transport/os_hal_rot_drv bridge and lib/os/keystore.aln KeystoreCap broker,
 # opaque crypto_safe key hierarchy, Root 21/ONESHOT, BootOutcome & Section 8.6 AoskAnchor/genesis), then
-# tests/os/boot/run_os_init_test.aln (lib/os/boot_policy.aln + lib/os/boot_policy_wire.aln companion decoders, lib/os/init.aln
+# tests/os/boot/run_os_init_test.aln (lib/os/boot_mods/boot_policy.aln + lib/os/boot_mods/boot_policy_wire.aln companion decoders, lib/os/init.aln
 # supervisor core, lib/os/init_pkg.aln verified launch gate/X19-M13/X19-M7/resource broker, and alien-pkg companion/
 # strict-runtime CLI), then tests/os/boot/run_os_bpk_modularity_test.aln (Section 2.1/2.2/2.3 module LOC caps, One-Reader AST
 # closure rules across all 9 profiles & 17 negative probes, recursive dotted shadow scan, 10 ELF64 -g .symtab extent
@@ -4775,7 +4775,7 @@ test-os-wasm: build/alien-compiler build/alien build/alien-run
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/net/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean, bench/verify/os/net/OsNetWlV4CompExtracted.lean,
-# bench/verify/os/net/OsNetWlV4CompSafety.lean: 0-drift re-extraction from lib/os/net_mods/net_access.aln and lib/os/whole_wl_v4_access.aln,
+# bench/verify/os/net/OsNetWlV4CompSafety.lean: 0-drift re-extraction from lib/os/net_mods/net_access.aln and lib/os/whole_mods/whole_wl_v4_access.aln,
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
 # mutation tests, constant-time lib/crypto_wl.aln --ct-check-all, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP,
 # DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
@@ -4882,48 +4882,48 @@ bench-aliennet: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib bench/os_net/run_bench.aln --check
 
 # Run the HW-HAL core API suites (docs/designs/os/alien-os-hw-hal-design.md Sections 3 and 11): the strict pure build of
-# lib/os/hal_types.aln, the pure builds of lib/os/hal_leaf.aln and lib/os/hal_core.aln, the os.hal_types/
+# lib/os/hal_mods/hal_types.aln, the pure builds of lib/os/hal_mods/hal_leaf.aln and lib/os/hal_mods/hal_core.aln, the os.hal_types/
 # os_hal_core unit and adversarial suite, the layer-1 Typed Alien-S leaf verification and execution suite, the
 # modularity suite (profile manifests, import closures, forbidden-import probes, build_hal.aln linked deltas,
 # zero-crypto-edit), and the firmware-table parser suite.
 test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	build/alien --caps none --strict-types --lib-dir lib --file lib/os/hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_uart.aln --bin "$$tmp/os_hal_uart.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_gpio.aln --bin "$$tmp/os_hal_gpio.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_spi.aln --bin "$$tmp/os_hal_spi.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_i2c.aln --bin "$$tmp/os_hal_i2c.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_dma.aln --bin "$$tmp/os_hal_dma.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_spinor.aln --bin "$$tmp/os_hal_spinor.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_spinand.aln --bin "$$tmp/os_hal_spinand.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_sim_bus.aln --bin "$$tmp/os_hal_sim_bus.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_fdt.aln --bin "$$tmp/os_hal_fdt.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_acpi.aln --bin "$$tmp/os_hal_acpi.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_tpm.aln --bin "$$tmp/os_hal_tpm.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_otp.aln --bin "$$tmp/os_hal_otp.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_stage1.aln --bin "$$tmp/os_hal_stage1.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_rot_drv.aln --bin "$$tmp/os_hal_rot_drv.bin"; \
+	build/alien --caps none --strict-types --lib-dir lib --file lib/os/hal_mods/hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_uart.aln --bin "$$tmp/os_hal_uart.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_gpio.aln --bin "$$tmp/os_hal_gpio.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_spi.aln --bin "$$tmp/os_hal_spi.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_i2c.aln --bin "$$tmp/os_hal_i2c.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_dma.aln --bin "$$tmp/os_hal_dma.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_spinor.aln --bin "$$tmp/os_hal_spinor.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_spinand.aln --bin "$$tmp/os_hal_spinand.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_sim_bus.aln --bin "$$tmp/os_hal_sim_bus.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_fdt.aln --bin "$$tmp/os_hal_fdt.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_acpi.aln --bin "$$tmp/os_hal_acpi.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_tpm.aln --bin "$$tmp/os_hal_tpm.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_otp.aln --bin "$$tmp/os_hal_otp.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_stage1.aln --bin "$$tmp/os_hal_stage1.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_rot_drv.aln --bin "$$tmp/os_hal_rot_drv.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os/time.aln --bin "$$tmp/os_time.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os/time_auth.aln --bin "$$tmp/os_time_auth.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os/rng.aln --bin "$$tmp/os_rng.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os/power.aln --bin "$$tmp/os_power.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os/power_xn.aln --bin "$$tmp/os_power_xn.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_nvme.aln --bin "$$tmp/os_hal_nvme.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_sim_dev.aln --bin "$$tmp/os_hal_sim_dev.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_xhci.aln --bin "$$tmp/os_hal_xhci.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_hid.aln --bin "$$tmp/os_hal_hid.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_inputd.aln --bin "$$tmp/os_hal_inputd.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_sensor.aln --bin "$$tmp/os_hal_sensor.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_nvme.aln --bin "$$tmp/os_hal_nvme.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_sim_dev.aln --bin "$$tmp/os_hal_sim_dev.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_xhci.aln --bin "$$tmp/os_hal_xhci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_hid.aln --bin "$$tmp/os_hal_hid.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_inputd.aln --bin "$$tmp/os_hal_inputd.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_sensor.aln --bin "$$tmp/os_hal_sensor.bin"; \
 	build/alien-run --lib-dir lib tests/os/hal/run_os_hal_core_test.aln; \
 	build/alien-run --lib-dir lib tests/os/hal/run_os_hal_leaf_test.aln; \
 	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_os_hal_modularity_test.aln; \

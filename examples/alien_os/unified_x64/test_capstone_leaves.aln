@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;; Builds, dual-arch MIR-verifies (--strict-unpriv on x86-64 and AArch64), and differentially tests
 ;; examples/alien_os/unified_x64/capstone_leaves.aln against Alien's live lib/crypto.aln,
-;; lib/os/boot_ctl.aln, lib/os/boot_blob.aln, lib/os/boot_access.aln, and lib/os/access.aln.
+;; lib/os/boot_mods/boot_ctl.aln, lib/os/boot_mods/boot_blob.aln, lib/os/boot_mods/boot_access.aln, and lib/os/access.aln.
 
 (import sh :as sh)
 (import str :as s)
@@ -64,7 +64,7 @@
       (cat "  { const uint8_t m[" (str (len msg)) "] = " (c-bytes msg)
            "; const uint8_t w[32] = " (c-bytes want) "; check_sha256(" (str idx) ", m, " (str (len msg)) ", w); }\n"))))
 
-;; Formats a single CRC32C C test call against lib/os/boot_ctl.aln bpk-crc32c.
+;; Formats a single CRC32C C test call against lib/os/boot_mods/boot_ctl.aln bpk-crc32c.
 (def- emit-crc-case ((idx i64) (buf str)) -> str
   (let ((want (ctl/bpk-crc32c buf)))
     (if (fx= (len buf) 0)
@@ -273,7 +273,7 @@
 ;; Join C integer literals with commas in linear time.
 (def- join-i64 ((xs (list i64))) -> str (s/join-nonempty (i64-literals xs nil) ","))
 
-;; Formats an AOSB1 leaf test case against lib/os/boot_blob.aln bpk-blob-leaf.
+;; Formats an AOSB1 leaf test case against lib/os/boot_mods/boot_blob.aln bpk-blob-leaf.
 (def- emit-leaf-case ((idx i64) (chunk str)) -> str
   (let ((want (blob/bpk-blob-leaf chunk)))
     (if (fx= (len chunk) 0)
@@ -281,7 +281,7 @@
       (cat "  { const uint8_t c[" (str (len chunk)) "] = " (c-bytes chunk)
            "; const uint8_t w[32] = " (c-bytes want) "; check_leaf(" (str idx) ", c, " (str (len chunk)) ", w); }\n"))))
 
-;; Formats an AOSB1 internal node test case against lib/os/boot_blob.aln bpk-blob-node.
+;; Formats an AOSB1 internal node test case against lib/os/boot_mods/boot_blob.aln bpk-blob-node.
 (def- emit-node-case ((idx i64) (cids (list str))) -> str
   (let* ((want (blob/bpk-blob-node cids))
          (flat (bytes-concat cids)))
@@ -358,7 +358,7 @@
 (def- aosc-want ((active i64) (st i64) (tr i64)) -> i64
   (if (and (fx= st 2) (ba/os-ba-slot-bootable st tr 1)) active -2))
 
-;; Generates AOSC differential test cases using lib/os/boot_ctl.aln and Root 5 os-ba-slot-bootable.
+;; Generates AOSC differential test cases using lib/os/boot_mods/boot_ctl.aln and Root 5 os-ba-slot-bootable.
 (def- gen-aosc-cases () -> str
   (let* ((rel-a (sha256 "release-a"))
          (rel-b (sha256 "release-b"))

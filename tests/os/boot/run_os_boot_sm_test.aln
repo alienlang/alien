@@ -2,13 +2,13 @@
 ;;; tests/os/boot/run_os_boot_sm_test.aln -- Stateful AlienOS Boot/Commit/Keystore/Init Lean 4.36.0 Gate
 ;;;
 ;;; Verifies all 5 extracted & stateful safety Lean 4.36.0 modules:
-;;;   1. Gate 1 (Runtime Witness Parity): checks all 21 roots in lib/os/boot_sm.aln (Families 1..4),
+;;;   1. Gate 1 (Runtime Witness Parity): checks all 21 roots in lib/os/boot_mods/boot_sm.aln (Families 1..4),
 ;;;      including final-try PENDING(0) C2 confirmation, Section 7.4 FREE/MATCH/RESERVED anchor copy,
 ;;;      Root-8 nc=nr=1025..4096 boundary, live os.init state IDs (3=BACKOFF, 6=STOPPING, ev=6 RELEASE),
 ;;;      and X19-M13 hydration cut.
-;;;   2. Gate 2 (Production Caller Link): verifies lib/os/boot_ctl.aln, lib/os/boot_commit.aln, lib/os/keystore.aln,
+;;;   2. Gate 2 (Production Caller Link): verifies lib/os/boot_mods/boot_ctl.aln, lib/os/boot_mods/boot_commit.aln, lib/os/keystore.aln,
 ;;;      and lib/os/init.aln import os.boot_sm and invoke its extracted transition/guard functions directly.
-;;;   3. Gate 3 (Zero-Drift Mechanical Extraction): re-extracts OsBootSmExtracted.lean from lib/os/boot_sm.aln via
+;;;   3. Gate 3 (Zero-Drift Mechanical Extraction): re-extracts OsBootSmExtracted.lean from lib/os/boot_mods/boot_sm.aln via
 ;;;      build/alien --expand-macros + build/alien-lean and requires byte-for-byte identity with
 ;;;      bench/verify/os/OsBootSmExtracted.lean.
 ;;;   4. Gate 4 (Official Repo Verifier run_verify.aln --verify-acr-file): verifies exact Lean 4.36.0, 100% public
@@ -31,7 +31,7 @@
 (def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
   (if ok prev (progn (print-err (cat "[FAIL] boot_sm: " msg)) nil)))
 
-;; Comma-separated list of all 21 extracted state-machine roots in lib/os/boot_sm.aln.
+;; Comma-separated list of all 21 extracted state-machine roots in lib/os/boot_mods/boot_sm.aln.
 (def- sm-roots () -> str
   (cat "os.boot_sm/sm-ctl-mirror-winner,"
        "os.boot_sm/sm-ctl-trial-next-state,"
@@ -182,8 +182,8 @@
 
 ;; Gate 2: audits that lib/os boot_ctl, boot_commit, keystore and init import os.boot_sm and call its transitions.
 (def- test-caller-links ((root str)) -> bool (!io !fs-ro)
-  (let* ((ctl-src (read-file (sh/path-join root "lib/os/boot_ctl.aln")))
-         (com-src (read-file (sh/path-join root "lib/os/boot_commit.aln")))
+  (let* ((ctl-src (read-file (sh/path-join root "lib/os/boot_mods/boot_ctl.aln")))
+         (com-src (read-file (sh/path-join root "lib/os/boot_mods/boot_commit.aln")))
          (ks-src (read-file (sh/path-join root "lib/os/keystore.aln")))
          (ini-src (read-file (sh/path-join root "lib/os/init.aln")))
          (ok t)
@@ -191,11 +191,11 @@
                        (all-subs-p ctl-src '("sm/sm-ctl-mirror-winner" "sm/sm-ctl-trial-next-state"
                                              "sm/sm-ctl-trial-next-tries" "sm/sm-ctl-seq-next"
                                              "sm/sm-ctl-anchor-copy-safe")))
-                  "Gate 2a: lib/os/boot_ctl.aln invokes all 5 Family-1 os_boot_sm functions" ok))
+                  "Gate 2a: lib/os/boot_mods/boot_ctl.aln invokes all 5 Family-1 os_boot_sm functions" ok))
          (ok (chk (and (s/contains com-src "(import os.boot_sm :as sm)")
                        (all-subs-p com-src '("sm/sm-com-claim-admit" "sm/sm-com-c3-next-latch"
                                              "sm/sm-com-c6-ram-ok" "sm/sm-ctl-anchor-copy-safe")))
-                  "Gate 2b: lib/os/boot_commit.aln invokes claim-admit, c3-next-latch, c6-ram-ok & anchor-copy-safe" ok))
+                  "Gate 2b: lib/os/boot_mods/boot_commit.aln invokes claim-admit, c3-next-latch, c6-ram-ok & anchor-copy-safe" ok))
          (ok (chk (and (s/contains ks-src "(import os.boot_sm :as sm)")
                        (all-subs-p ks-src '("sm/sm-ks-freeze-next" "sm/sm-ks-prepare-ok" "sm/sm-ks-commit-ok"
                                             "sm/sm-ks-abort-next-reconciled" "sm/sm-ks-oneshot-next-active"
@@ -224,7 +224,7 @@
         (fx= (at r2 0) 0)))))
 
 (def- test-zero-drift-extract ((root str) (td str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((src (read-file (sh/path-join root "lib/os/boot_sm.aln")))
+  (let* ((src (read-file (sh/path-join root "lib/os/boot_mods/boot_sm.aln")))
          (gen (sh/path-join td "OsBootSmExtracted.gen.lean"))
          (chk-in (read-file (sh/path-join root "bench/verify/os/OsBootSmExtracted.lean")))
          (ex-ok (extract-into root src td gen))
@@ -249,12 +249,12 @@
           (progn (print (s/trim (at r 1))) (verify-lean-mods ar ld rv root lean-bin (cdr mods)))
         (progn (print-err (cat "[FAIL] verify-alienboot: " (car mods) " failed:\n" (at r 1) (at r 2))) nil)))))
 
-;; Negative semantic mutation test: mutate lib/os/boot_sm.aln, re-extract, compile mutated olean, verify safety module FAILS with error inside mod-name.
+;; Negative semantic mutation test: mutate lib/os/boot_mods/boot_sm.aln, re-extract, compile mutated olean, verify safety module FAILS with error inside mod-name.
 (def- neg-mutant-rejected-p ((root str) (lean-bin str) (td str) (tag str) (old-s str) (new-s str) (mod-file str))
     -> bool (!io !fs !fs-ro !exec)
   (let* ((mtd (sh/path-join td (cat "mut_" tag)))
          (_mk (sh/mkdir-p mtd))
-         (src (read-file (sh/path-join root "lib/os/boot_sm.aln")))
+         (src (read-file (sh/path-join root "lib/os/boot_mods/boot_sm.aln")))
          (hit-once (once-p src old-s))
          (mut-src (s/replace-all src old-s new-s))
          (changed (and hit-once (not (equal src mut-src))))

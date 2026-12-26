@@ -692,9 +692,9 @@
     (script-entry "os-whole-cert" "tools/os_whole_audit.aln"
       (list "--canonical" "--check" "bench/verify/os/AlienOsWholeSystemCert.lean")
       (list "bench/verify/os/AlienOsWholeSystemCert.lean")
-      (list "lib/os/whole_access.aln" "lib/os/whole_ceilings.aln"
-            "lib/os/whole_audit_v2.aln" "lib/os/whole_audit_v3.aln" "lib/os/whole_audit_v4.aln"
-            "lib/os/access_cert.aln" "lib/os/boot_cert.aln"
+      (list "lib/os/whole_mods/whole_access.aln" "lib/os/whole_mods/whole_ceilings.aln"
+            "lib/os/whole_mods/whole_audit_v2.aln" "lib/os/whole_mods/whole_audit_v3.aln" "lib/os/whole_mods/whole_audit_v4.aln"
+            "lib/os/access_cert.aln" "lib/os/boot_mods/boot_cert.aln"
             "lib/os/dev_cert.aln" "lib/os/net_mods/net_cert.aln" "lib/os/ui_cert.aln")
       (list "bench/verify/os/AlienOsWholeSystemCert.lean")
       "build/alien-run --lib-dir lib tools/os_whole_audit.aln --canonical --emit-lean bench/verify/os/AlienOsWholeSystemCert.lean")))
@@ -709,17 +709,17 @@
             "bench/verify/os/AlienOsWholeSystemCert.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-boot-access" "OsBootAccessExtracted" "bench/verify/os/OsBootAccessExtracted.lean"
-      (list "lib/os/boot_access.aln")
+      (list "lib/os/boot_mods/boot_access.aln")
       (list "bench/verify/os/OsBootAccessSafety.lean" "bench/verify/os/OsBootAccessObligations.lean"
             "bench/verify/os/AlienOsBootCert.lean" "bench/verify/os/AlienOsWholeSystemCert.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-boot-sm" "OsBootSmExtracted" "bench/verify/os/OsBootSmExtracted.lean"
-      (list "lib/os/boot_sm.aln")
+      (list "lib/os/boot_mods/boot_sm.aln")
       (list "bench/verify/os/OsBootCtlSafety.lean" "bench/verify/os/OsBootCommitSafety.lean"
             "bench/verify/os/OsKeystoreSafety.lean" "bench/verify/os/OsInitSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-boot-m5-sm" "OsBootM5SmExtracted" "bench/verify/os/OsBootM5SmExtracted.lean"
-      (list "lib/os/boot_m5_sm.aln") (list "bench/verify/os/OsBootM5Safety.lean")
+      (list "lib/os/boot_mods/boot_m5_sm.aln") (list "bench/verify/os/OsBootM5Safety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-dev-access" "OsDevAccessExtracted" "bench/verify/os/OsDevAccessExtracted.lean"
       (list "lib/os/dev_access.aln")
@@ -755,7 +755,7 @@
       (list "lib/os/ui_v2_sm.aln") (list "bench/verify/os/ui/OsUiV2SmSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-whole-system" "OsWholeSystemExtracted" "bench/verify/os/OsWholeSystemExtracted.lean"
-      (list "lib/os/whole_access.aln")
+      (list "lib/os/whole_mods/whole_access.aln")
       (list "bench/verify/os/OsWholeSystemSafety.lean" "bench/verify/os/AlienOsWholeSystemCert.lean"
             "bench/verify/whole_v2/OsWholeSystemSafetyV2.lean"
             "bench/verify/whole_v3/OsWholeSystemSafetyV3.lean")
@@ -772,12 +772,12 @@
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-fs-flash-journal-typed" "OsFsFlashJournalTypedExtracted"
       "bench/verify/os/typed_extract/OsFsFlashJournalTypedExtracted.lean"
-      (list "lib/os/hal_flash_ej.aln")
+      (list "lib/os/hal_mods/hal_flash_ej.aln")
       (list "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-fs-wire-typed" "OsFsWireTypedExtracted"
       "bench/verify/os/typed_extract/OsFsWireTypedExtracted.lean"
-      (list "lib/os/fs_wire.aln")
+      (list "lib/os/fs_mods/fs_wire.aln")
       (list "bench/verify/os/typed_extract/OsFsWireTypedProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-ipc-cap-typed" "OsIpcCapTypedExtracted"
@@ -787,7 +787,7 @@
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-boot-keystore-typed" "OsBootKeystoreTypedExtracted"
       "bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean"
-      (list "lib/os/keystore.aln" "lib/os/boot_commit.aln" "lib/os/vault_sm.aln")
+      (list "lib/os/keystore.aln" "lib/os/boot_mods/boot_commit.aln" "lib/os/vault_sm.aln")
       (list "bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-hardening-typed" "OsNetHardeningTypedExtracted"
@@ -797,7 +797,7 @@
       (list "bench/verify/os/typed_extract/OsNetHardeningTypedProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-whole-system-v4" "OsWholeSystemV4Extracted" "bench/verify/whole_v4/OsWholeSystemV4Extracted.lean"
-      (list "lib/os/whole_v4_access.aln") (list "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean")
+      (list "lib/os/whole_mods/whole_v4_access.aln") (list "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean")
       "make crypto-extract")))
 
 ;; AlienNet, AlienOS Wireless, and AlienKey Vault extraction checks.
@@ -851,7 +851,7 @@
       (list "bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl-v4-comp" "OsNetWlV4CompExtracted" "bench/verify/os/net/OsNetWlV4CompExtracted.lean"
-      (list "lib/os/whole_wl_v4_access.aln") (list "bench/verify/os/net/OsNetWlV4CompSafety.lean")
+      (list "lib/os/whole_mods/whole_wl_v4_access.aln") (list "bench/verify/os/net/OsNetWlV4CompSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-vault" "OsVaultExtracted" "bench/verify/vault/OsVaultExtracted.lean"
       (list "lib/os/vault_access.aln")
