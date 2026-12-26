@@ -136,22 +136,6 @@
     (let ((w (u64->i64 (u64-shr (u64-bswap v) 32))))
       (if (fixnump w) w 0)))
 
-  ;; Push a big-endian unsigned 32-bit integer directly into !strbuf (1 bswap + 1 store, 0 alloc).
-  (def- sb-u32-be! ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u32! sb (u32-be-word v)))
-
-  ;; Push a big-endian 64-bit integer directly into !strbuf (1 bswap + 1 store, replaces 11 allocs!).
-  (def- sb-i64-be! ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u64! sb (u64-bswap v)))
-
-  ;; Push a u32-length-prefixed byte string directly into !strbuf (0 intermediate string allocs).
-  (def- sb-str! ((sb !strbuf) (s str)) -> !strbuf (strbuf-push-str! (sb-u32-be! sb (len s)) s))
-
-  ;; Push a list of 64-bit big-endian voter IDs directly into !strbuf.
-  (def- sb-i64-list! ((sb !strbuf) (xs (list i64))) -> !strbuf
-    (if (null xs) sb (sb-i64-list! (sb-i64-be! sb (car xs)) (cdr xs))))
-
-  ;; Push a u32-count-prefixed voter list directly into !strbuf.
-  (def- sb-voters! ((sb !strbuf) (vs (list i64))) -> !strbuf (sb-i64-list! (sb-u32-be! sb (len vs)) vs))
-
   ;; Map a canonical Raft command tag symbol to its static ASCII name (zero alloc!).
   (def- tag-to-str ((tag sym)) -> str
     (cond ((eq tag 'put) "put") ((eq tag 'del) "del") ((eq tag 'cas) "cas")
@@ -162,15 +146,29 @@
     (let* ((n (len s)) ((u1 !u8-vec) (u8-vec-set-u32 u off (u32-be-word n))))
       (if (fx= n 0) u1 (u8-vec-copy-str u1 (fx+ off 4) s))))
 
-  ;; Append WalEntry list es into !strbuf (zero-prepass single-pass encoder for multi-entry WAL batches).
-  (def- sb-wal-entries! ((sb !strbuf) (es (list WalEntry))) -> !strbuf
-    (if (null es) sb
-      (let* ((e (car es)) (ts (tag-to-str (walentry-tag e))) (tl (len ts))
-             ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-u16! (sb-i64-be! (sb-i64-be! sb (walentry-term e)) (walentry-index e))
-                              (fxor (fxshl (fxand tl 255) 8) (fxand (fxshr tl 8) 255))) ts)))
-        (sb-wal-entries! (sb-str! (sb-str! (sb-str! sb1 (walentry-key e)) (walentry-v1 e)) (walentry-v2 e)) (cdr es)))))
+  ;; Write big-endian i64 list xs directly into !u8-vec u starting at off.
+  (def- u8-put-i64-list! ((u !u8-vec) (off i64) (xs (list i64))) -> !u8-vec
+    (if (null xs) u (u8-put-i64-list! (u8-vec-set-u64 u off (u64-bswap (car xs))) (fx+ off 8) (cdr xs))))
 
-  ;; Write one WalEntry directly into exact-sized !u8-vec u at off (single-alloc 1-entry WAL-APPEND fast path).
+  ;; Write u32-count-prefixed voter list directly into !u8-vec u starting at off.
+  (def- u8-put-voters! ((u !u8-vec) (off i64) (vs (list i64))) -> !u8-vec
+    (u8-put-i64-list! (u8-vec-set-u32 u off (u32-be-word (len vs))) (fx+ off 4) vs))
+
+  ;; Write hard-state body shared by meta.bin and WAL-META records directly into !u8-vec u at off.
+  (def- u8-put-meta-body! ((u !u8-vec) (off i64) (term i64) (voted-for (? i64)) (voters (list i64))) -> !u8-vec
+    (let* (((u1 !u8-vec) (u8-vec-set (u8-vec-set-u64 u off (u64-bswap term)) (fx+ off 8) (if (null voted-for) 0 1)))
+           ((u2 !u8-vec) (u8-vec-set-u64 u1 (fx+ off 9) (u64-bswap (if (null voted-for) 0 voted-for)))))
+      (u8-put-voters! u2 (fx+ off 17) voters)))
+
+  ;; Exact serialized byte length of a WalEntry list (pure register loop, zero allocation).
+  (def- wal-entries-bytes ((es (list WalEntry)) (acc i64)) -> i64
+    (if (null es) acc
+      (let ((e (car es)))
+        (wal-entries-bytes (cdr es)
+          (fx+ acc (fx+ 30 (fx+ (len (tag-to-str (walentry-tag e)))
+                             (fx+ (len (walentry-key e)) (fx+ (len (walentry-v1 e)) (len (walentry-v2 e)))))))))))
+
+  ;; Write one WalEntry directly into exact-sized !u8-vec u at off (single-alloc WAL-APPEND fast path).
   (def- u8-put-entry! ((u !u8-vec) (off i64) (e WalEntry) (ts str) (tl i64)) -> !u8-vec
     (let* ((k (walentry-key e)) (v1 (walentry-v1 e)) (v2 (walentry-v2 e))
            (o1 (fx+ off 18)) (o2 (fx+ o1 tl)) (o3 (fx+ (fx+ o2 4) (len k))) (o4 (fx+ (fx+ o3 4) (len v1)))
@@ -178,33 +176,26 @@
            ((u2 !u8-vec) (u8-vec-copy-str (u8-vec-set-u16 u1 (fx+ off 16) (fxor (fxshl (fxand tl 255) 8) (fxand (fxshr tl 8) 255))) o1 ts)))
       (u8-put-str! (u8-put-str! (u8-put-str! u2 o2 k) o3 v1) o4 v2)))
 
-  ;; Push hard-state body shared by meta.bin and WAL-META records directly into !strbuf.
-  (def- sb-meta-body! ((sb !strbuf) (term i64) (voted-for (? i64)) (voters (list i64))) -> !strbuf
-    (let (((sb1 !strbuf) (strbuf-push-byte! (sb-i64-be! sb term) (if (null voted-for) 0 1))))
-      (sb-voters! (sb-i64-be! sb1 (if (null voted-for) 0 voted-for)) voters)))
+  ;; Write WalEntry list es directly into exact-sized !u8-vec u starting at off (single-alloc multi-entry batch encoder).
+  (def- u8-put-entries! ((u !u8-vec) (off i64) (es (list WalEntry))) -> !u8-vec
+    (if (null es) u
+      (let* ((e (car es)) (ts (tag-to-str (walentry-tag e))) (tl (len ts))
+             (eb (fx+ 30 (fx+ tl (fx+ (len (walentry-key e)) (fx+ (len (walentry-v1 e)) (len (walentry-v2 e))))))))
+        (u8-put-entries! (u8-put-entry! u off e ts tl) (fx+ off eb) (cdr es)))))
 
-  ;; Push KV map entries directly into !strbuf.
-  (def- sb-kv-loop! ((sb !strbuf) (kv (map str str)) (ks (list str))) -> !strbuf
-    (if (null ks) sb
-      (let ((k (car ks)))
-        (sb-kv-loop! (sb-str! (sb-str! sb k) (get kv k)) kv (cdr ks)))))
+  ;; Write KV map entries in canonical sorted map-keys order directly into exact-sized !u8-vec u starting at off.
+  (def- u8-put-kv! ((u !u8-vec) (off i64) (kv (map str str)) (ks (list str))) -> !u8-vec
+    (if (null ks) u
+      (let* ((k (car ks)) (v (get kv k)) (o1 (fx+ (fx+ off 4) (len k))))
+        (u8-put-kv! (u8-put-str! (u8-put-str! u off k) o1 v) (fx+ (fx+ o1 4) (len v)) kv (cdr ks)))))
 
-  ;; Decode an unsigned 16-bit big-endian integer at off via single inline big-endian load.
-  (def- dec-u16 ((s str) (off i64)) -> i64 (bytes-u16be-at s off))
   ;; Decode an unsigned 32-bit big-endian integer at off via single inline big-endian load.
   (def- dec-u32 ((s str) (off i64)) -> i64 (bytes-u32be-at s off))
 
   ;; Decode an unsigned 60-bit big-endian integer at off via single unaligned u64 load + bswap, returning -1 if >= 2^60.
   (def- dec-u60 ((s str) (off i64)) -> i64
     (let ((w (u64-bswap (bytes-u64-at s off))))
-      (if (u64>= w 1152921504606846976) -1
-        (let ((v (u64->i64 w))) (if (fixnump v) v -1)))))
-
-  ;; Decode a length-prefixed (u32) byte string at off into (values next-off str) (-1 on error, zero cons/empty-sub alloc!).
-  (def- dec-str-mv ((s str) (off i64) (end i64)) -> (values i64 str)
-    (if (fx> (fx+ off 4) end) (values -1 "")
-      (let* ((n (dec-u32 s off)) (s0 (fx+ off 4)) (s1 (fx+ s0 n)))
-        (cond ((or (fx< n 0) (fx> s1 end)) (values -1 "")) ((fx= n 0) (values s0 "")) (t (values s1 (sub s s0 s1)))))))
+      (if (u64>= w 1152921504606846976) -1 (let ((v (u64->i64 w))) (if (fixnump v) v -1)))))
 
   ;; Decode count non-negative 60-bit voter IDs starting at off.
   (def- dec-voters-loop ((s str) (off i64) (end i64) (rem i64) (acc (list i64))) -> (? (pair (list i64) i64))
@@ -238,54 +229,43 @@
                 (wt# (u64-bswap (bytes-u64-at s# off#))) (t-end# (fx+ (fx+ off# 18) tlen#)))
            (if (or (u64>= wt# 1152921504606846976) (u64>= wi# 1152921504606846976) (fx> (fx+ t-end# 4) end#)) ,on-err
              (let* ((tm0# (u64->i64 wt#)) (idx0# (u64->i64 wi#)) (tm# (if (fixnump tm0#) tm0# -1))
-                    (,idx (if (fixnump idx0#) idx0# -1)) (tag# (tag-at s# (fx+ off# 18) tlen#)))
+                    (,idx (if (fixnump idx0#) idx0# -1))
+                    (tag# (if (and (fx= tlen# 3) (fx= (fxand (bytes-u32-at s# (fx+ off# 18)) 16777215) 7632240))
+                            'put (tag-at s# (fx+ off# 18) tlen#))))
                (if (or (fx< ,idx 1) (null tag#)) ,on-err
                  (let* ((kl# (bytes-u32be-at s# t-end#)) (k0# (fx+ t-end# 4)) (k1# (fx+ k0# kl#)))
-                   (if (or (fx< kl# 0) (fx> (fx+ k1# 4) end#)) ,on-err
+                   (if (fx> (fx+ k1# 4) end#) ,on-err
                      (let* ((v1l# (bytes-u32be-at s# k1#)) (v10# (fx+ k1# 4)) (v11# (fx+ v10# v1l#)))
-                       (if (or (fx< v1l# 0) (fx> (fx+ v11# 4) end#)) ,on-err
+                       (if (fx> (fx+ v11# 4) end#) ,on-err
                          (let* ((v2l# (bytes-u32be-at s# v11#)) (v20# (fx+ v11# 4)) (,noff (fx+ v20# v2l#)))
-                           (if (or (fx< v2l# 0) (if ,exact? (not (fx= ,noff end#)) (fx> ,noff end#))) ,on-err
+                           (if (if ,exact? (not (fx= ,noff end#)) (fx> ,noff end#)) ,on-err
                              (let ((,ent (make-walentry tm# ,idx tag# (if (fx= kl# 0) "" (sub s# k0# k1#))
                                            (if (fx= v1l# 0) "" (sub s# v10# v11#)) (if (fx= v2l# 0) "" (sub s# v20# ,noff)))))
                                ,on-ok))))))))))))))
-
-  ;; Advance off past a u32 length-prefixed string within [off, end), returning next-off or -1 (zero allocation!).
-  (def- skip-str ((s str) (off i64) (end i64)) -> i64
-    (if (fx> (fx+ off 4) end)
-      -1
-      (let* ((n (dec-u32 s off)) (s1 (fx+ (fx+ off 4) n)))
-        (if (or (fx< n 0) (fx> s1 end)) -1 s1))))
 
   ;; Validate rem WalEntry records starting at off end cleanly at exact end with zero heap allocation; returns max-idx or -1.
   (def- valid-entries-loop ((s str) (off i64) (end i64) (rem i64) (hi i64)) -> i64
     (cond
       ((fx= rem 0) (if (fx= off end) hi -1))
       ((fx> (fx+ off 18) end) -1)
-      (t
-       (let* ((tm (dec-u60 s off))
-              (idx (dec-u60 s (fx+ off 8)))
-              (tlen (dec-u16 s (fx+ off 16)))
-              (t-end (fx+ (fx+ off 18) tlen)))
-         (if (or (fx< tm 0) (fx< idx 1) (fx> t-end end) (null (tag-at s (fx+ off 18) tlen)))
-           -1
-           (let ((koff (skip-str s t-end end)))
-             (if (fx< koff 0) -1
-               (let ((v1off (skip-str s koff end)))
-                 (if (fx< v1off 0) -1
-                   (let ((v2off (skip-str s v1off end)))
-                     (if (fx< v2off 0) -1
-                       (valid-entries-loop s v2off end (fx- rem 1) (if (fx> idx hi) idx hi)))))))))))))
+      (t (let* ((tm (dec-u60 s off)) (idx (dec-u60 s (fx+ off 8)))
+                (tlen (bytes-u16be-at s (fx+ off 16))) (t-end (fx+ (fx+ off 18) tlen)))
+           (if (or (fx< tm 0) (fx< idx 1) (fx> (fx+ t-end 4) end) (null (tag-at s (fx+ off 18) tlen))) -1
+             (let ((k1 (fx+ (fx+ t-end 4) (bytes-u32be-at s t-end))))
+               (if (fx> (fx+ k1 4) end) -1
+                 (let ((v1 (fx+ (fx+ k1 4) (bytes-u32be-at s k1))))
+                   (if (fx> (fx+ v1 4) end) -1
+                     (let ((v2 (fx+ (fx+ v1 4) (bytes-u32be-at s v1))))
+                       (if (fx> v2 end) -1 (valid-entries-loop s v2 end (fx- rem 1) (if (fx> idx hi) idx hi)))))))))))))
 
-  ;; Append a 4-byte big-endian CRC32C checksum over payload (single 4-byte bytes-u32 alloc).
-  (def- seal-crc ((payload str)) -> str
-    (cat payload (bytes-u32 (u32-be-word (bytes-crc32c payload 0 (len payload))))))
+  ;; Seal payload in !u8-vec u[0..tot) with trailing big-endian CRC32C at [tot..tot+4) and freeze once (zero cat copy!).
+  (def- seal-crc-u8! ((u !u8-vec) (tot i64)) -> str
+    (let ((crc (crc32c-u8-vec 0 u 0 tot)))
+      (bytes-from-tvec (u8-vec-set-u32 u tot (u32-be-word crc)) 0 (fx+ tot 4))))
 
   ;; Verify trailing 4-byte big-endian CRC32C checksum of blob.
   (def- verify-crc ((blob str)) -> bool
-    (let ((n (len blob)))
-      (and (fx>= n 4)
-           (fx= (bytes-crc32c blob 0 (fx- n 4)) (dec-u32 blob (fx- n 4))))))
+    (let ((n (len blob))) (and (fx>= n 4) (fx= (bytes-crc32c blob 0 (fx- n 4)) (dec-u32 blob (fx- n 4))))))
 
   ;; Initial previous-frame CRC seed for a fresh RWL2 WAL header ("RWL2" as u32).
   (def- wal-init-crc () -> i64 1381452850)
@@ -304,13 +284,6 @@
            ((u2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 u1 4 (u32-be-word crc)) 0 blen-be)))
       (cons (bytes-from-tvec u2 0 tot) crc)))
 
-  ;; Wrap a WAL record body string with [u32 len][u32 chained-crc][body] in one uninitialized !strbuf (0 u64-boxing!).
-  (def- frame-wal-rec ((prev-crc i64) (body str)) -> (pair str i64)
-    (let* ((blen (len body))
-           (crc (wal-body-crc-slice prev-crc blen body 0 blen))
-           ((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx+ blen 8)) (u32-be-word blen)) (u32-be-word crc))))
-      (cons (strbuf-to-str (strbuf-push-str! sb0 body)) crc)))
-
   ;; Decode hard-state body at [off, end), returning #(term voted-for voters next-off) or nil.
   (def- dec-meta-body ((s str) (off i64) (end i64)) -> (? (tuple i64 (? i64) (list i64) i64))
     (if (fx> (fx+ off 17) end)
@@ -322,42 +295,47 @@
         (if (or (null vr) (fx< tm 0) (fx> hv 1) (and (fx= hv 1) (fx< vf 0))) nil
           (vec tm (if (fx= hv 1) vf nil) (car vr) (cdr vr))))))
 
-  ;; Encode meta.bin v2 bytes with magic, version 2, hard state, immutable base-voters, and CRC32C trailer in one !strbuf.
+  ;; Encode meta.bin v2 bytes directly into one exact-sized !u8-vec with in-place CRC32C trailer (zero cat copy!).
   (def- encode-meta-file ((term i64) (voted-for (? i64)) (voters (list i64)) (base-voters (list i64))) -> str
-    (let* (((sb0 !strbuf) (sb-u32-be! (strbuf-push-u32! (strbuf-new 128) 827608402) 2))
-           ((sb1 !strbuf) (sb-voters! (sb-meta-body! sb0 term voted-for voters) base-voters)))
-      (seal-crc (strbuf-to-str sb1))))
+    (let* ((nv (len voters)) (nbv (len base-voters)) (o-bv (fx+ 29 (fxshl nv 3))) (tot (fx+ (fx+ o-bv 4) (fxshl nbv 3)))
+           ((u0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make (fx+ tot 4) 0) 0 827608402) 4 (u32-be-word 2)))
+           ((u1 !u8-vec) (u8-put-voters! (u8-put-meta-body! u0 8 term voted-for voters) o-bv base-voters)))
+      (seal-crc-u8! u1 tot)))
 
-  ;; Decode rem KV pairs starting at off into affine !map acc (FBIP in-place updates, zero dec-str cons alloc!).
+  ;; Decode rem KV pairs starting at off into affine !map acc (FBIP in-place updates, zero dec-str-mv call/closure!).
   (def- dec-kv-loop ((s str) (off i64) (end i64) (rem i64) (acc (!map str str)))
       -> (? (pair (map str str) i64))
-    (if (fx= rem 0)
-      (cons acc off)
-      (bind ((koff i64) (ks str)) (dec-str-mv s off end)
-        (if (fx< koff 0) nil
-          (bind ((voff i64) (vs str)) (dec-str-mv s koff end)
-            (if (fx< voff 0) nil
-              (dec-kv-loop s voff end (fx- rem 1) (put acc ks vs))))))))
+    (cond
+      ((fx= rem 0) (cons acc off))
+      ((fx> (fx+ off 4) end) nil)
+      (t (let* ((kl (bytes-u32be-at s off)) (k0 (fx+ off 4)) (k1 (fx+ k0 kl)))
+           (if (fx> (fx+ k1 4) end) nil
+             (let* ((vl (bytes-u32be-at s k1)) (v0 (fx+ k1 4)) (v1 (fx+ v0 vl)))
+               (if (fx> v1 end) nil
+                 (dec-kv-loop s v1 end (fx- rem 1)
+                   (put acc (if (fx= kl 0) "" (sub s k0 k1)) (if (fx= vl 0) "" (sub s v0 v1)))))))))))
 
-  ;; Encode snap.bin file bytes with magic, snapshot metadata, voters, KV map, and CRC32C trailer in one !strbuf.
+  ;; Encode snap.bin file bytes with magic, snapshot metadata, voters, canonical sorted KV map, and CRC32C trailer.
   (def- encode-snap-file ((snap-idx i64) (snap-term i64) (snap-voters (list i64))
                           (kv (map str str))) -> str
-    (let* ((ks (map-keys kv))
-           (nks (len ks))
-           ((sb0 !strbuf) (strbuf-push-u32! (strbuf-new (fx+ (fxshl nks 5) 128)) 827216722))
-           ((sb1 !strbuf) (sb-voters! (sb-i64-be! (sb-i64-be! sb0 snap-idx) snap-term) snap-voters))
-           ((sb2 !strbuf) (sb-kv-loop! (sb-u32-be! sb1 nks) kv ks)))
-      (seal-crc (strbuf-to-str sb2))))
+    (let* ((nv (len snap-voters)) (ks (map-keys kv)) (nks (len ks)) (o-kv (fx+ 24 (fxshl nv 3)))
+           (kv-bytes (map-fold (lambda ((a i64) (k str) (v str)) -> i64 (fx+ a (fx+ 8 (fx+ (len k) (len v))))) 0 kv))
+           (tot (fx+ (fx+ o-kv 4) kv-bytes))
+           ((u0 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u32 (u8-vec-make (fx+ tot 4) 0) 0 827216722)
+                                           4 (u64-bswap snap-idx)) 12 (u64-bswap snap-term)))
+           ((u1 !u8-vec) (u8-vec-set-u32 (u8-put-voters! u0 20 snap-voters) o-kv (u32-be-word nks))))
+      (seal-crc-u8! (u8-put-kv! u1 (fx+ o-kv 4) kv ks) tot)))
 
   ;; Encode WAL header bytes ("RWL2" + u32 version 2) for chained header-covered CRC32C framing.
   (def- wal-header () -> str (cat "RWL2" (bytes-u32 (u32-be-word 2))))
 
-  ;; Encode a WAL-META (type 1) frame chained from prev-crc, returning (cons bytes frame-crc).
+  ;; Encode a WAL-META (type 1) frame directly into one exact-sized !u8-vec (1 alloc, 1 CRC pass, 0 copy!).
   (def- encode-wal-meta ((prev-crc i64) (term i64) (voted-for (? i64)) (voters (list i64))) -> (pair str i64)
-    (let (((sb !strbuf) (sb-meta-body! (strbuf-push-byte! (strbuf-new 64) 1) term voted-for voters)))
-      (frame-wal-rec prev-crc (strbuf-to-str sb))))
+    (let* ((blen (fx+ 22 (fxshl (len voters) 3)))
+           ((u0 !u8-vec) (u8-vec-set (u8-vec-make (fx+ blen 8) 0) 8 1)))
+      (frame-wal-u8! (u8-put-meta-body! u0 9 term voted-for voters) prev-crc blen)))
 
-  ;; Encode a WAL-APPEND (type 2) frame: single-alloc !u8-vec for 0/1 entry, zero-prepass !strbuf for multi-entry batches.
+  ;; Encode a WAL-APPEND (type 2) frame directly into one exact-sized !u8-vec for 0, 1, or N entries (1 alloc, 1 CRC pass!).
   (def- encode-wal-append ((prev-crc i64) (entries (list WalEntry))) -> (pair str i64)
     (cond
       ((null entries) (frame-wal-u8! (u8-vec-set (u8-vec-make 13 0) 8 2) prev-crc 5))
@@ -367,9 +345,9 @@
               ((u0 !u8-vec) (u8-vec-set-u32 (u8-vec-set (u8-vec-make (fx+ blen 8) 0) 8 2) 9 (u32-be-word 1))))
          (frame-wal-u8! (u8-put-entry! u0 13 e ts tl) prev-crc blen)))
       (t
-       (let* ((ne (len entries))
-              ((sb !strbuf) (sb-wal-entries! (sb-u32-be! (strbuf-push-byte! (strbuf-new (fx+ (fxshl ne 6) 32)) 2) ne) entries)))
-         (frame-wal-rec prev-crc (strbuf-to-str sb))))))
+       (let* ((ne (len entries)) (blen (fx+ 5 (wal-entries-bytes entries 0)))
+              ((u0 !u8-vec) (u8-vec-set-u32 (u8-vec-set (u8-vec-make (fx+ blen 8) 0) 8 2) 9 (u32-be-word ne))))
+         (frame-wal-u8! (u8-put-entries! u0 13 entries) prev-crc blen)))))
 
   ;; Encode a WAL-TRUNCATE (type 3) frame directly into one 17-byte !u8-vec (1 alloc, 1 CRC pass, 0-copy freeze!).
   (def- encode-wal-truncate ((prev-crc i64) (keep-index i64)) -> (pair str i64)
@@ -430,7 +408,7 @@
                   (Err (cat "fsync-dir failed: " dir)))
                 (Err (cat "rename failed: " tmp " -> " path)))))))))
 
-  ;; Read entire regular file if it exists: only ENOENT (-2) yields (Ok nil); EACCES/EIO/etc fail loudly.
+  ;; Read entire regular file if it exists: only ENOENT (-2) yields (Ok nil); EACCES/ELOOP/EIO/etc fail loudly (uses ACR dirty-I/O read-file).
   (def- read-optional-file ((path str)) -> (Result (? str) str) (!fs !try)
     (let ((fd (fd-open path 64 0)))
       (cond
@@ -466,16 +444,16 @@
     (voters (list i64))
     (last-idx i64))
 
-  ;; Insert pre-collected (key . entry) pairs into fresh affine !map dst in O(|ps|) time.
-  (def- put-pairs-into ((ps (list (pair i64 WalEntry))) (dst (!map i64 WalEntry))) -> (!map i64 WalEntry)
+  ;; Insert pre-collected (key . val) pairs into fresh affine !map dst in O(|ps|) time via in-place FBIP put.
+  (def- (put-pairs-into v) ((ps (list (pair i64 v))) (dst (!map i64 v))) -> (!map i64 v)
     (if (null ps) dst
       (let ((p (car ps))) (put-pairs-into (cdr ps) (put dst (car p) (cdr p))))))
 
-  ;; Drop entries in [idx, hi] from affine !map m in place when the span is small relative to |m|.
+  ;; Drop entries in [idx, hi] from affine !map m in place when the span is small relative to |m| (direct del skips has).
   ;; Guard idx == hi before incrementing so hi = 2^60 - 1 cannot wrap idx to -2^60.
   (def- drop-after-dense ((m (!map i64 WalEntry)) (idx i64) (hi i64)) -> (!map i64 WalEntry)
     (if (fx> idx hi) m
-      (let (((m1 (!map i64 WalEntry)) (if (has m idx) (del m idx) m)))
+      (let (((m1 (!map i64 WalEntry)) (del m idx)))
         (if (fx= idx hi) m1 (drop-after-dense m1 (fx+ idx 1) hi)))))
 
   ;; Drop entries with index > keep from affine !map m in true O(min(hi - keep, |m|)) time (zero sorting!).
@@ -680,30 +658,26 @@
                         ((and (fx>= cnt 1) (fx<= cnt 1048576))
                          (cond
                            ((fx>= b1 549755813888) (Err (cat "wal frame offset exceeds 512 GiB at offset " (str off))))
-                           ((not use-map)
-                            (cond
-                              ((fx= cnt 1)
-                               (dec-wal-entry! data (fx+ b0 5) b1 t noff idx ent
-                                 (cond
-                                   ((fx= idx (fx+ last-idx 1))
-                                    (replay-wal-loop data b1 n rcrc acc idx snap-idx 0 nil (cons ent mlog) hdr1 log))
-                                   ((and (null mlog) (fx<= idx snap-idx))
-                                    (replay-wal-loop data b1 n rcrc acc last-idx snap-idx 0 nil nil hdr1 log))
-                                   (t (let (((log1 (!map i64 WalEntry)) (put (spill-mlog mlog log) idx ent)))
-                                        (replay-wal-loop data b1 n rcrc acc (if (fx> idx last-idx) idx last-idx) snap-idx 0 t nil hdr1 log1))))
-                                 (if (fx< b1 n) (Err (cat "corrupted wal record body at entry offset " (str (fx+ b0 5))))
-                                   (bad-body-res data off b1 n rcrc prev-crc acc nil mlog log snap-idx last-idx))))
-                              ((and (fx= b1 n) (fx< (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx) 0))
-                               (bad-body-res data off b1 n rcrc prev-crc acc nil mlog log snap-idx last-idx))
-                              (t
-                               (bind ((rrem i64) (roff i64) (rlast i64) (rmlog (list WalEntry)))
-                                     (replay-mlog-batch data (fx+ b0 5) b1 cnt last-idx mlog)
-                                 (cond
-                                   ((fx= rrem 0) (replay-wal-loop data b1 n rcrc acc rlast snap-idx 0 nil rmlog hdr1 log))
-                                   ((fx< rrem 0) (Err (cat "corrupted wal record body at entry offset " (str roff))))
-                                   (t (replay-wal-loop data roff n rcrc acc rlast snap-idx (fxor rrem (fxshl b1 21)) nil rmlog hdr1 log)))))))
+                           ((and (not use-map) (fx= cnt 1))
+                            (dec-wal-entry! data (fx+ b0 5) b1 t noff idx ent
+                              (cond
+                                ((fx= idx (fx+ last-idx 1))
+                                 (replay-wal-loop data b1 n rcrc acc idx snap-idx 0 nil (cons ent mlog) hdr1 log))
+                                ((and (null mlog) (fx<= idx snap-idx))
+                                 (replay-wal-loop data b1 n rcrc acc last-idx snap-idx 0 nil nil hdr1 log))
+                                (t (let (((log1 (!map i64 WalEntry)) (put (spill-mlog mlog log) idx ent)))
+                                     (replay-wal-loop data b1 n rcrc acc (if (fx> idx last-idx) idx last-idx) snap-idx 0 t nil hdr1 log1))))
+                              (if (fx< b1 n) (Err (cat "corrupted wal record body at entry offset " (str (fx+ b0 5))))
+                                (bad-body-res data off b1 n rcrc prev-crc acc nil mlog log snap-idx last-idx))))
+                           ((and (not use-map) (or (fx< b1 n) (fx>= (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx) 0)))
+                            (bind ((rrem i64) (roff i64) (rlast i64) (rmlog (list WalEntry)))
+                                  (replay-mlog-batch data (fx+ b0 5) b1 cnt last-idx mlog)
+                              (cond
+                                ((fx= rrem 0) (replay-wal-loop data b1 n rcrc acc rlast snap-idx 0 nil rmlog hdr1 log))
+                                ((fx< rrem 0) (Err (cat "corrupted wal record body at entry offset " (str roff))))
+                                (t (replay-wal-loop data roff n rcrc acc rlast snap-idx (fxor rrem (fxshl b1 21)) nil rmlog hdr1 log)))))
                            ((or (fx< b1 n) (fx>= (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx) 0))
-                            (replay-wal-loop data (fx+ b0 5) n rcrc acc last-idx snap-idx (fxor cnt (fxshl b1 21)) t nil hdr1 log))
+                            (replay-wal-loop data (fx+ b0 5) n rcrc acc last-idx snap-idx (fxor cnt (fxshl b1 21)) use-map mlog hdr1 log))
                            (t (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx))))
                         (t (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx)))))
                    ((fx= typ 1)
@@ -846,11 +820,7 @@
                      (u8-vec-make 8 0) (make-map))
               ((Err e) (Err e))
               ((Ok res)
-               (let* ((acc1 (at res 0))
-                      (es (at res 1))
-                      (valid-end (at res 2))
-                      (trunc-p (at res 3))
-                      (last-crc (at res 4))
+               (let* ((acc1 (at res 0)) (es (at res 1)) (valid-end (at res 2)) (trunc-p (at res 3)) (last-crc (at res 4))
                       (tr-ok (if trunc-p (truncate-wal-file wal-path valid-end) (Ok t))))
                  (match tr-ok
                    ((Err e) (Err e))
@@ -1062,24 +1032,41 @@
            ((acc1 (!map i64 v)) (if (or (not (null val)) (has src from)) (put acc from val) acc)))
       (if (fx= from to) acc1 (map-copy-range-fbip src (fx+ from 1) to acc1))))
 
-  ;; Copy entries with key in [from, to] into acc (affine FBIP in-place path when acc is empty, map-fold if sparse).
+  ;; Tight dense-copy loop for non-empty persistent acc (avoids re-checking bounds/len on every key).
+  (def- (map-copy-range-loop v) ((src (map i64 v)) (from i64) (to i64) (acc (map i64 v))) -> (map i64 v)
+    (let* ((val (get src from))
+           (acc1 (if (or (not (null val)) (has src from)) (put acc from val) acc)))
+      (if (fx= from to) acc1 (map-copy-range-loop src (fx+ from 1) to acc1))))
+
+  ;; Copy entries with key in [from, to] into acc (affine FBIP in-place on empty acc for both dense and sparse!).
   (def (map-copy-range v) ((src (map i64 v)) (from i64) (to i64) (acc (map i64 v))) -> (map i64 v)
     (cond
-      ((fx> from to) acc)
+      ((or (fx> from to) (fx= (len src) 0)) acc)
       ((or (fx< from 0) (fx< to 0) (fx> (fx- to from) (len src)))
-       (map-fold (lambda ((a (map i64 v)) (k i64) (val v)) -> (map i64 v) (if (and (fx>= k from) (fx<= k to)) (put a k val) a)) acc src))
+       (if (fx= (len acc) 0)
+         (put-pairs-into
+           (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v))
+                       (if (and (fx>= k from) (fx<= k to)) (cons (cons k val) ps) ps))
+             nil src)
+           (make-map))
+         (map-fold (lambda ((a (map i64 v)) (k i64) (val v)) -> (map i64 v)
+                     (if (and (fx>= k from) (fx<= k to)) (put a k val) a))
+           acc src)))
       ((fx= (len acc) 0) (map-copy-range-fbip src from to (make-map)))
-      (t (let* ((val (get src from)) (acc1 (if (or (not (null val)) (has src from)) (put acc from val) acc)))
-           (if (fx= from to) acc1 (map-copy-range src (fx+ from 1) to acc1))))))
+      (t (map-copy-range-loop src from to acc))))
 
-  ;; Remove every entry with key in [from, to] (direct del skips redundant has; falls back to map-fold if span > len).
+  ;; Remove every entry with key in [from, to] (FBIP survivor rebuild when span > len/2 or sparse; direct del when narrow).
   (def- (map-drop-loop v) ((m (map i64 v)) (from i64) (to i64)) -> (map i64 v)
     (let ((m1 (del m from))) (if (fx= from to) m1 (map-drop-loop m1 (fx+ from 1) to))))
   (def (map-drop-range v) ((m (map i64 v)) (from i64) (to i64)) -> (map i64 v)
     (cond
-      ((fx> from to) m)
-      ((or (fx< from 0) (fx< to 0) (fx> (fx- to from) (len m)))
-       (map-fold (lambda ((a (map i64 v)) (k i64) (val v)) -> (map i64 v) (if (and (fx>= k from) (fx<= k to)) a (put a k val))) (make-map) m))
+      ((or (fx> from to) (fx= (len m) 0)) m)
+      ((or (fx< from 0) (fx< to 0) (fx> (fx- to from) (fxshr (len m) 1)))
+       (put-pairs-into
+         (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v))
+                     (if (and (fx>= k from) (fx<= k to)) ps (cons (cons k val) ps)))
+           nil m)
+         (make-map)))
       (t (map-drop-loop m from to))))
 
   ;; Spawn the per-cluster durable storage actor rooted at data-dir.
