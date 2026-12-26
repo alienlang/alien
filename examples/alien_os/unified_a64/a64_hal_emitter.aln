@@ -36,10 +36,21 @@
            (lbl (nth 1 (car insts))))
       (xa-hal-x64-mir-fns (cdr irs) names (cons (list lbl 0 0 t insts nil) acc)))))
 
-;; Serializes x86-64 freestanding Typed Alien-S MIR dump for alien-ir-verify.
-(def xa-hal-x64-aux-mir-dump (irs routines)
-  (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil\n"
-       (str (xa-hal-x64-mir-fns irs (xa-hal-name-set routines (map)) nil)) ")\n"))
+;; Converts per-function x86-64 IR lists into alien-ir-verify MIR dump-v2 entries with tier2-v1 evidence.
+(def xa-hal-x64-mir-fns-v2 (irs lfuncs names acc)
+  (if (null irs) (bytes-concat (reverse acc))
+    (let* ((insts (xa-hal-relabel-list (xa-hal-skip-pad (xa-norm-insts (car irs))) names nil))
+           (lbl (nth 1 (car insts)))
+           (fb (xa-fs-x64-frame-bytes insts nil 0 0))
+           (ev (xa-be-x64-tier2-dump-ev-data (car lfuncs) insts nil))
+           (ent (bytes-concat (list "(" (xa-ir-sexp-esc lbl) " 0 " (str fb) " t\n"
+                                    (xa-ir-sexp-list insts) " nil" ev ")\n"))))
+      (xa-hal-x64-mir-fns-v2 (cdr irs) (cdr lfuncs) names (cons ent acc)))))
+
+;; Serializes x86-64 freestanding Typed Alien-S MIR dump-v2 for alien-ir-verify (supports fs-stack).
+(def xa-hal-x64-aux-mir-dump (irs lfuncs routines)
+  (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
+       (xa-hal-x64-mir-fns-v2 irs lfuncs (xa-hal-name-set routines (map)) nil) "))\n"))
 
 ;; Converts raw bytes to lowercase hex string (Stage-0 compliant).
 (def xa-hal-to-hex (b)
@@ -272,7 +283,8 @@
                  (read-file (cat p "a64_os_s1_orch_leaves.aln")) "\n"
                  (read-file (cat p "a64_os_kernel2_leaves.aln")) "\n"
                  (read-file (cat p "a64_os_virtio2_leaves.aln")) "\n"
-                 (read-file (cat p "a64_os_mmu_leaves.aln")) "\n")))
+                 (read-file (cat p "a64_os_mmu_leaves.aln")) "\n"
+                 (read-file (cat p "a64_os_media_leaves.aln")) "\n")))
     (parse-lisp s)))
 
 ;; Runs build/alien-ir-verify --strict-unpriv on dump-path; fails closed with error on non-zero exit.
@@ -393,7 +405,7 @@
          (a-dump (cat work "/os_aux.a64.airdump"))
          (x-dump (cat work "/os_aux.x64.airdump")))
     (write-file a-dump a-mir-text)
-    (write-file x-dump (xa-hal-x64-aux-mir-dump x-irs rt))
+    (write-file x-dump (xa-hal-x64-aux-mir-dump x-irs (xa-air-mod-funcs x-lm) rt))
     (xa-hal-verify-strict-unpriv a-dump "aarch64")
     (xa-hal-verify-strict-unpriv x-dump "x86-64")
     (xa-write-elf-raw (cat work "/a64_os_aux_leaves.elf") (cons t2-sz (nth 0 t2-elf)))

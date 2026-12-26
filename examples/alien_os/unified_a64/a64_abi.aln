@@ -102,6 +102,18 @@
                       (and (pairp (car xs)) (contains-form (car xs) wanted))
                       (contains-form (cdr xs) wanted))))
 
+;; Walk S-expression tree in left-to-right pre-order, consuming targets from `want` strictly in order.
+(def- walk-order (x want)
+  (cond
+    ((null want) nil)
+    ((equal x (car want)) (cdr want))
+    ((pairp x) (walk-order (cdr x) (walk-order (car x) want)))
+    (t want)))
+
+;; Require a list of subexpressions to appear in strict left-to-right evaluation order within `body`.
+(def- check-order (body name wants) -> bool
+  (need (null (walk-order body wants)) (cat (str name) " ordering violation: " (str wants))))
+
 ;; Require all accesses, including the width and addressing expression, at their use site.
 (def- check-uses (body name uses) -> bool
   (if (null uses) t
@@ -211,7 +223,72 @@
       (aos_a64_vio_orch_step (< (len io) :vio-io) (< (len vio) :vio) (load-u64 io :vio-io.op)
         (put-u32! vio :blk-owner :none) (put-u32! vio :net-owner :none) (put-u32! vio :floor-owner :kernel)
         (put-u64! vio :blk-dma :blk-pa) (put-u64! vio :net-dma :net-pa) (put-u64! vio :floor-dma :floor-pa)
-        (put-u64! vio :first-ring-dma :stage-pa) (put-u64! vio :last-ring-dma :floor-pa)))))
+        (put-u64! vio :first-ring-dma :stage-pa) (put-u64! vio :last-ring-dma :floor-pa))))
+  (check-defs (index-forms (source "boot_a64") 'def- (map)) e
+    '((boot_build_tables (put-u64! g_boot_pt 0x3110 0x0060000044400609))))
+  (check-defs (index-forms (source "boot_a64") 'def (map)) e
+    '((a64_uart_log_event ((= tag 5) 0x003d6b6f20555047) ((= tag 6) 0x003d6b6f20504e49)
+        ((= tag 7) 0x003d6b6f20444e53) ((= tag 8) 0x3d6b6f204e414353))))
+  (let ((media (index-forms (source "a64_os_media_leaves") 'def (map))))
+    (check-defs media e
+      '((aos_a64_media_check_features_ok (= (bit-and (mmio-load-u32 mmio 112) 8) 0))
+        (aos_a64_media_dev_fail_reset (mmio-put-u32! mmio 112 (bit-or cur 128))
+          (mmio-put-u32! mmio 112 0) (call-leaf aos_a64_media_wait_reset mmio 1000000))
+        (aos_a64_vgpu_cmd_hdr (put-u32! dma 1028 1) (put-u64! dma 1032 nfid))
+        (aos_a64_vgpu_cmd_check (= (bit-and (load-u32 dma 2052) 1) 0) (!= (load-u64 dma 2056) sent_fid))
+        (aos_a64_vgpu_init_body (put-u32! dma 1052 2) (call-leaf aos_a64_vgpu_cmd_check dma 4353 0 -10)
+          (!= (load-u16 state 14) 408))
+        (aos_a64_vinp_init_body (mmio-put-u8! mmio 256 1) (mmio-put-u8! mmio 257 0)
+          (mmio-load-u8 mmio 258) (put! state 13 255))
+        (aos_a64_vsnd_check_pcm_info (!= (at dma (+ off 28)) 0)
+          (= (bit-and (load-u32 dma (+ off 12)) 32) 0)
+          (= (bit-and (load-u32 dma (+ off 20)) 128) 0))
+        (aos_a64_vsnd_post_eventq (= dma_pa 0) (!= (bit-and dma_pa 15) 0) (u> (len dma) (- -1 dma_pa)))
+        (aos_a64_vsnd_run_pcm (load-u16 state 14) (!= (bit-and (at state 12) 2) 0)
+          (= (mmio-load-u32 mmio 12) 1431127377))
+        (aos_a64_vsnd_init_and_tx (bit-and (at state 12) 2) (put! state 12 quirk) (put! state 12 1))
+        (aos_a64_vsnd_tx_frame (!= (load-u32 dma 5136) 32768))
+        (aos_a64_media_probe_all (< (len mmio_win) :mmio-bytes) (< (len rings_dma) 262144)
+          (< (len fb_dma) 262144) (< (len out_counts) 208) (< (len out_evt) 8)
+          (slice-sub mmio mmio_win (* slot :stride) :stride)
+          (call-leaf aos_a64_vgpu_flush_rect mmio gpu_dma 1145044992 gpu_st 0 0 16 16 256 256)
+          (call-leaf aos_a64_vinp_poll_event mmio inp_dma ipa inp_st out_evt))))
+    (need (not (contains-form (get-or media 'aos_a64_media_probe_all nil) '(put! snd_st 12 2)))
+          "aos_a64_media_probe_all must stay in strict 36-byte PCM_INFO mode by default")
+    (check-order (get-or media 'aos_a64_media_probe_slot nil) 'aos_a64_media_probe_slot
+      '((!= (mmio-load-u32 mmio 0) 1953655158) (!= (mmio-load-u32 mmio 4) 2) (mmio-load-u32 mmio 8)))
+    (check-order (get-or media 'aos_a64_media_dev_fail_reset nil) 'aos_a64_media_dev_fail_reset
+      '((mmio-load-u32 mmio 112) (mmio-put-u32! mmio 112 (bit-or cur 128)) (fence-seq)
+        (mmio-put-u32! mmio 112 0) (fence-seq) (call-leaf aos_a64_media_wait_reset mmio 1000000)))
+    (check-order (get-or media 'aos_a64_media_dev_begin nil) 'aos_a64_media_dev_begin
+      '((mmio-put-u32! mmio 112 0) (mmio-put-u32! mmio 112 1) (mmio-put-u32! mmio 112 3)
+        (mmio-put-u32! mmio 112 11) (call-leaf aos_a64_media_check_features_ok mmio)))
+    (check-order (get-or media 'aos_a64_media_vq_setup nil) 'aos_a64_media_vq_setup
+      '((mmio-put-u32! mmio 48 q_idx) (!= (mmio-load-u32 mmio 68) 0) (< (mmio-load-u32 mmio 52) 8)))
+    (check-order (get-or media 'aos_a64_media_vq_xfer_step nil) 'aos_a64_media_vq_xfer_step
+      '((load-u16 dma (+ q_off 514)) (fence-acq) (load-u32 dma used_off)
+        (load-u32 dma (+ used_off 4)) (bit-and (mmio-load-u32 mmio 96) 1)))
+    (check-order (get-or media 'aos_a64_vgpu_cmd_check nil) 'aos_a64_vgpu_cmd_check
+      '((= (bit-and (load-u32 dma 2052) 1) 0) (!= (load-u64 dma 2056) sent_fid)
+        (!= (load-u32 dma 2048) want_type)))
+    (check-order (get-or media 'aos_a64_vinp_poll_event nil) 'aos_a64_vinp_poll_event
+      '((load-u16 dma 514) (fence-acq) (load-u32 dma used_off)
+        (load-u32 dma (+ used_off 4)) (put-u64! dma ev_off 0) (bit-and (mmio-load-u32 mmio 96) 1)))
+    (check-order (get-or media 'aos_a64_vsnd_pcm_cmd nil) 'aos_a64_vsnd_pcm_cmd
+      '((!= (bit-and (at state 12) 1) 0) (put-u32! dma 2048 code)))
+    (check-order (get-or media 'aos_a64_vsnd_tx_frame nil) 'aos_a64_vsnd_tx_frame
+      '((!= (bit-and (at state 12) 1) 0) (put-u64! dma (+ 4096 i) 0)))
+    (check-order (get-or media 'aos_a64_vsnd_init_body nil) 'aos_a64_vsnd_init_body
+      '((call-leaf aos_a64_media_vq_setup mmio dma dma_pa 1 3072)
+        (call-leaf aos_a64_vsnd_post_eventq dma dma_pa state)
+        (call-leaf aos_a64_media_dev_ready mmio)
+        (call-leaf aos_a64_vsnd_run_pcm mmio dma dma_pa state)))
+    (check-order (get-or media 'aos_a64_vsnd_run_pcm nil) 'aos_a64_vsnd_run_pcm
+      '((!= (bit-and (at state 12) 1) 0) (put-u32! dma 2048 256)
+        (!= (load-u32 dma 2560) 32768) (load-u16 state 14)
+        (= (mmio-load-u32 mmio 12) 1431127377)
+        (call-leaf aos_a64_vsnd_check_pcm_info dma 2560)
+        (call-leaf aos_a64_vsnd_tx_frame mmio dma dma_pa state)))))
 
 ;; Match adjacent directives or instructions, not individual constants elsewhere in the file.
 (def- prefix-p (xs ys) -> bool
@@ -280,9 +357,22 @@
                (sequence-p (get a64 "a64_uart_log")
                            '("movz x0, #0x0900, lsl #16" "movk x0, #0xffff, lsl #48" "mov x1, #4096"
                              "b a64_uart_log_event"))
+               (sequence-p (get a64 "a64_media_probe_boot")
+                           '("movz x20, #0xf000" "movk x20, #0x445f, lsl #16" "movk x20, #0xffff, lsl #48"
+                             "movz x0, #0x0a00, lsl #16" "movk x0, #0xffff, lsl #48" "mov x1, #16384"
+                             "movz x2, #0x4440, lsl #16" "movk x2, #0xffff, lsl #48"
+                             "movz x3, #0x0004, lsl #16" "movz x4, #0x4444, lsl #16"
+                             "movk x4, #0xffff, lsl #48" "movz x5, #0x0004, lsl #16"
+                             "mov x6, x20" "mov x7, #208" "add x9, x20, #256" "mov x10, #8"
+                             "stp x9, x10, [sp]" "bl aos_a64_media_probe_all" "mov x19, x0"))
+               (sequence-p (get a64 "a64_media_probe_boot")
+                           '("3: mov x0, #8" "mov x1, x19" "bl a64_uart_log"))
+               (sequence-p (get a64 "a64_kernel_main")
+                           '("bl a64_boot_start_secondaries" "mov x1, x0" "mov x0, #1"
+                             "bl a64_uart_log" "bl a64_media_probe_boot"))
                (sequence-p (get a64 "a64_virtio_mmio_ptr")
                            '("mov x9, #0xffff000000000000" "orr x0, x0, x9")))
-          "GICD/GICR/UART high-half addresses or VLPIS window")))
+          "GICD/GICR/UART/Media high-half addresses or VLPIS window")))
 
 ;; Bind the physical boot page, trap return slots and stack slice lengths to the emitted calls.
 (def- check-wrappers (e a64) -> bool

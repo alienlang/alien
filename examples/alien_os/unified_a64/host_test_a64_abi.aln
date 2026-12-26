@@ -20,7 +20,12 @@
           ht-cut1-end ht-el0-fault-redirect ht-fatal-fault-reentrant ht-get-snapshot ht-poison-snaps
           ht-pq-scratch-ptr ht-pq-scratch-sz ht-ml-pk-ptr ht-plat-key-id-ptr
           ht-sigblk-next-ordinal ht-pa-to-kva ht-boot-info-gpa ht-ram-pa-base ht-dma-pa-base
-          host-psci-off host-wfe-halt host-blk-xfer host-event)
+          host-psci-off host-wfe-halt host-blk-xfer host-event
+          media-probe-slot media-wait-reset media-check-features-ok media-dev-fail-reset
+          media-dev-begin media-vq-setup media-dev-ready media-vq-xfer
+          vgpu-cmd-check vgpu-paint-pattern vgpu-flush-rect vgpu-init-and-scanout
+          vinp-init vinp-poll-event vsnd-check-pcm-info vsnd-post-eventq
+          vsnd-pcm-cmd vsnd-tx-frame vsnd-run-pcm vsnd-init-and-tx media-probe-all)
 
   (extern-c c-k-gic-init "a64_gicv3_init" () -> i32)
   (extern-c c-k-vio-run "a64_vio_run"
@@ -74,6 +79,46 @@
     ((mc c-ptr) (ml u64) (slot-op i64) (sec i64) (blen i64)) -> i64)
   (extern-c c-mock-blk-xfer "aos_a64_mock_blk_xfer"
     ((mc c-ptr) (ml u64) (disk c-ptr) (dl u64) (buf c-ptr) (bl u64)) -> i64)
+
+  (extern-c c-media-probe "aos_a64_media_probe_slot" ((mmio c-ptr) (ml u64)) -> i64)
+  (extern-c c-media-wait-reset "aos_a64_media_wait_reset" ((mmio c-ptr) (ml u64) (ms i64)) -> i64)
+  (extern-c c-media-chk-fok "aos_a64_media_check_features_ok" ((mmio c-ptr) (ml u64)) -> i64)
+  (extern-c c-media-fail-rst "aos_a64_media_dev_fail_reset" ((mmio c-ptr) (ml u64)) -> i64)
+  (extern-c c-media-begin "aos_a64_media_dev_begin" ((mmio c-ptr) (ml u64) (f0 i64) (f1 i64)) -> i64)
+  (extern-c c-media-vq-setup "aos_a64_media_vq_setup"
+    ((mmio c-ptr) (ml u64) (dma c-ptr) (dl u64) (pa u64) (qi i64) (qo i64)) -> i64)
+  (extern-c c-media-ready "aos_a64_media_dev_ready" ((mmio c-ptr) (ml u64)) -> i64)
+  (extern-c c-media-vq-xfer "aos_a64_media_vq_xfer"
+    ((mmio c-ptr) (ml u64) (dma c-ptr) (dl u64) (pa u64) (st c-ptr) (sl u64)
+     (qi i64) (qo i64) (ro i64) (rl i64) (so i64) (sn i64) (mn i64)) -> i64)
+  (extern-c c-vgpu-chk "aos_a64_vgpu_cmd_check"
+    ((dma c-ptr) (dl u64) (wt i64) (fid i64) (erc i64)) -> i64)
+  (extern-c c-vgpu-paint "aos_a64_vgpu_paint_pattern" ((fb c-ptr) (fl u64) (w i64) (h i64)) -> i64)
+  (extern-c c-vgpu-flush "aos_a64_vgpu_flush_rect"
+    ((mmio c-ptr) (ml u64) (dma c-ptr) (dl u64) (pa u64) (st c-ptr) (sl u64)
+     (x i64) (y i64) (w i64) (h i64) (mw i64) (mh i64)) -> i64)
+  (extern-c c-vgpu-init "aos_a64_vgpu_init_and_scanout"
+    ((mmio c-ptr) (ml u64) (dma c-ptr) (dl u64) (dpa u64) (fb c-ptr) (fl u64) (fpa u64)
+     (st c-ptr) (sl u64) (w i64) (h i64)) -> i64)
+  (extern-c c-vinp-init "aos_a64_vinp_init"
+    ((mmio c-ptr) (ml u64) (dma c-ptr) (dl u64) (dpa u64) (st c-ptr) (sl u64)) -> i64)
+  (extern-c c-vinp-poll "aos_a64_vinp_poll_event"
+    ((mmio c-ptr) (ml u64) (dma c-ptr) (dl u64) (dpa u64) (st c-ptr) (sl u64)
+     (out c-ptr) (ol u64)) -> i64)
+  (extern-c c-vsnd-chk-info "aos_a64_vsnd_check_pcm_info" ((dma c-ptr) (dl u64) (off i64)) -> i64)
+  (extern-c c-vsnd-post-ev "aos_a64_vsnd_post_eventq"
+    ((dma c-ptr) (dl u64) (dpa u64) (st c-ptr) (sl u64)) -> i64)
+  (extern-c c-vsnd-cmd "aos_a64_vsnd_pcm_cmd"
+    ((mmio c-ptr) (ml u64) (dma c-ptr) (dl u64) (dpa u64) (st c-ptr) (sl u64) (code i64)) -> i64)
+  (extern-c c-vsnd-tx "aos_a64_vsnd_tx_frame"
+    ((mmio c-ptr) (ml u64) (dma c-ptr) (dl u64) (dpa u64) (st c-ptr) (sl u64)) -> i64)
+  (extern-c c-vsnd-run-pcm "aos_a64_vsnd_run_pcm"
+    ((mmio c-ptr) (ml u64) (dma c-ptr) (dl u64) (dpa u64) (st c-ptr) (sl u64)) -> i64)
+  (extern-c c-vsnd-init "aos_a64_vsnd_init_and_tx"
+    ((mmio c-ptr) (ml u64) (dma c-ptr) (dl u64) (dpa u64) (st c-ptr) (sl u64)) -> i64)
+  (extern-c c-media-probe-all "aos_a64_media_probe_all"
+    ((mw c-ptr) (ml u64) (rd c-ptr) (rl u64) (fb c-ptr) (fl u64) (oc c-ptr) (ol u64)
+     (oe c-ptr) (el u64)) -> i64)
 
   ;; Narrow an exact integer known to fit in a 61-bit fixnum to i64.
   (def as-i64 ((x int)) -> i64 (if (fixnump x) x (error "expected fixnum")))
@@ -773,4 +818,49 @@
            (ks (c-ht-addr 7))
            (rsv (as-i64 (rd64 ks 200))))
       (if (and (fx= ev 1) (not (fx= (fxand rsv 1) 0))) (hook-cut1-during-advancing mc) nil)
-      (rd64 mc 200))))
+      (rd64 mc 200)))
+
+  ;; FFI wrappers for K1 VirtIO-GPU/Input/Sound media leaves.
+  (def media-probe-slot ((mmio int) (ml i64)) -> i64 !ffi (c-media-probe mmio ml))
+  (def media-wait-reset ((mmio int) (ml i64) (ms i64)) -> i64 !ffi (c-media-wait-reset mmio ml ms))
+  (def media-check-features-ok ((mmio int) (ml i64)) -> i64 !ffi (c-media-chk-fok mmio ml))
+  (def media-dev-fail-reset ((mmio int) (ml i64)) -> i64 !ffi (c-media-fail-rst mmio ml))
+  (def media-dev-begin ((mmio int) (ml i64) (f0 i64) (f1 i64)) -> i64 !ffi
+    (c-media-begin mmio ml f0 f1))
+  (def media-vq-setup ((mmio int) (ml i64) (dma int) (dl i64) (pa int) (qi i64) (qo i64)) -> i64 !ffi
+    (c-media-vq-setup mmio ml dma dl pa qi qo))
+  (def media-dev-ready ((mmio int) (ml i64)) -> i64 !ffi (c-media-ready mmio ml))
+  (def media-vq-xfer ((mmio int) (ml i64) (dma int) (dl i64) (pa int) (st int) (sl i64)
+                      (qi i64) (qo i64) (ro i64) (rl i64) (so i64) (sn i64) (mn i64)) -> i64 !ffi
+    (c-media-vq-xfer mmio ml dma dl pa st sl qi qo ro rl so sn mn))
+  (def vgpu-cmd-check ((dma int) (dl i64) (wt i64) (fid i64) (erc i64)) -> i64 !ffi
+    (c-vgpu-chk dma dl wt fid erc))
+  (def vgpu-paint-pattern ((fb int) (fl i64) (w i64) (h i64)) -> i64 !ffi
+    (c-vgpu-paint fb fl w h))
+  (def vgpu-flush-rect ((mmio int) (ml i64) (dma int) (dl i64) (pa int) (st int) (sl i64)
+                        (x int) (y int) (w int) (h int) (mw i64) (mh i64)) -> i64 !ffi
+    (c-vgpu-flush mmio ml dma dl pa st sl x y w h mw mh))
+  (def vgpu-init-and-scanout ((mmio int) (ml i64) (dma int) (dl i64) (dpa int)
+                              (fb int) (fl i64) (fpa int) (st int) (sl i64)
+                              (w i64) (h i64)) -> i64 !ffi
+    (c-vgpu-init mmio ml dma dl dpa fb fl fpa st sl w h))
+  (def vinp-init ((mmio int) (ml i64) (dma int) (dl i64) (dpa int) (st int) (sl i64)) -> i64 !ffi
+    (c-vinp-init mmio ml dma dl dpa st sl))
+  (def vinp-poll-event ((mmio int) (ml i64) (dma int) (dl i64) (dpa int) (st int) (sl i64)
+                        (out int) (ol i64)) -> i64 !ffi
+    (c-vinp-poll mmio ml dma dl dpa st sl out ol))
+  (def vsnd-check-pcm-info ((dma int) (dl i64) (off i64)) -> i64 !ffi
+    (c-vsnd-chk-info dma dl off))
+  (def vsnd-post-eventq ((dma int) (dl i64) (dpa int) (st int) (sl i64)) -> i64 !ffi
+    (c-vsnd-post-ev dma dl dpa st sl))
+  (def vsnd-pcm-cmd ((mmio int) (ml i64) (dma int) (dl i64) (dpa int) (st int) (sl i64) (code i64)) -> i64 !ffi
+    (c-vsnd-cmd mmio ml dma dl dpa st sl code))
+  (def vsnd-tx-frame ((mmio int) (ml i64) (dma int) (dl i64) (dpa int) (st int) (sl i64)) -> i64 !ffi
+    (c-vsnd-tx mmio ml dma dl dpa st sl))
+  (def vsnd-run-pcm ((mmio int) (ml i64) (dma int) (dl i64) (dpa int) (st int) (sl i64)) -> i64 !ffi
+    (c-vsnd-run-pcm mmio ml dma dl dpa st sl))
+  (def vsnd-init-and-tx ((mmio int) (ml i64) (dma int) (dl i64) (dpa int) (st int) (sl i64)) -> i64 !ffi
+    (c-vsnd-init mmio ml dma dl dpa st sl))
+  (def media-probe-all ((mw int) (ml i64) (rd int) (rl i64) (fb int) (fl i64)
+                        (oc int) (ol i64) (oe int) (el i64)) -> i64 !ffi
+    (c-media-probe-all mw ml rd rl fb fl oc ol oe el)))

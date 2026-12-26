@@ -439,7 +439,7 @@
     (t (parse-cli-args (cdr args) dp kp))))
 
 ;; Run all 21 CAPSTONE-A64-V1 Tier-2 host unit tests against disk-path and kelf-path.
-(def- run-all-tests ((disk-path str) (kelf-path str)) -> i64 (!io !fs-ro !ffi)
+(def- run-all-tests ((disk-path str) (kelf-path str)) -> i64 (!io !fs-ro !ffi !actors)
   (let* ((disk-s (read-file disk-path))
          (kelf-s (read-file kelf-path))
          (disk-sz (len disk-s))
@@ -491,7 +491,7 @@
     0))
 
 ;; CLI entry point parsing --disk and --kernel paths and running all 21 host tests.
-(def main () -> i64 (!io !fs-ro !ffi)
+(def main () -> i64 (!io !fs-ro !ffi !actors)
   (let* ((parsed (parse-cli-args (cdr (sys-argv)) "" ""))
          (dp (at parsed 0))
          (kp (at parsed 1)))
