@@ -12,9 +12,13 @@
 (import str :as s)
 (import git_changes :as gc)
 
-;; Count the deleted .aln files per blob id, leaving out the paths in `generated`.
+;; Count the deleted .aln/.als files per blob id, leaving out the paths in `generated`.
+(def- alien-ext-p ((p str)) -> bool
+  (let ((n (len p)))
+    (and (fx>= n 4) (fx= (at p (fx- n 4)) 46) (fx= (fxor (at p (fx- n 3)) 32) 97) (fx= (fxor (at p (fx- n 2)) 32) 108)
+         (let ((c (fxor (at p (fx- n 1)) 32))) (or (fx= c 110) (fx= c 115))))))
 (def- source-p ((c (vec any)) (generated (map str bool))) -> bool
-  (and (equal (at c 0) "D") (s/starts-with (at c 1) "100") (s/ends-with (at c 5) ".aln") (not (has generated (at c 5)))))
+  (and (equal (at c 0) "D") (s/starts-with (at c 1) "100") (alien-ext-p (at c 5)) (not (has generated (at c 5)))))
 (def- deleted-blobs ((cs (list any)) (generated (map str bool)) (m (map str i64))) -> (map str i64)
   (cond
     ((null cs) m)
@@ -45,18 +49,21 @@
          (not (or (list-ok-p "") (list-ok-p "63630063") (list-ok-p "00636300") (list-ok-p "63630000636400") (list-ok-p "63630000") (list-ok-p "6300636300")
                   (list-ok-p "6363006700") (list-ok-p "786300"))))))
 
-;; Check the matching rule on small changes, where the format check covers every .aln file. Returns t when all hold.
+;; Check the matching rule on small changes, where the format check covers every .aln/.als file. Returns t when all hold.
 (def- added-aln ((cs (list any)) (m (map str bool))) -> (map str bool)
-  (if (null cs) m (added-aln (cdr cs) (if (s/ends-with (at (car cs) 5) ".aln") (put m (at (car cs) 5) t) m))))
+  (if (null cs) m (added-aln (cdr cs) (if (alien-ext-p (at (car cs) 5)) (put m (at (car cs) 5) t) m))))
 (def- moves ((cs (list any))) -> (list str) (pure-moves cs (put (make-map) "src/gen.aln" t) (added-aln cs (make-map))))
 (def- run-self-test () -> bool
   (let ((d (lambda ((o str) (p str)) -> any (vec "D" "100644" "000000" o "0" p))) (a (lambda ((o str) (p str)) -> any (vec "A" "000000" "100644" "0" o p))))
     (and (equal (moves (list (a "1" "n/x.aln") (d "1" "x.aln"))) (list "n/x.aln"))
+         (equal (moves (list (a "1" "n/x.als") (d "1" "x.aln"))) (list "n/x.als"))
+         (equal (moves (list (a "1" "n/x.als") (d "1" "x.als"))) (list "n/x.als"))
+         (equal (moves (list (a "1" "n/x.aln") (d "1" "x.ALS"))) (list "n/x.aln"))
          (null (moves (list (a "2" "n/x.aln") (d "1" "x.aln"))))
          (equal (moves (list (a "1" "n/x.aln") (a "1" "n/y.aln") (d "1" "x.aln"))) (list "n/x.aln"))
          (equal (moves (list (a "1" "n/x.aln") (a "1" "n/y.aln") (d "1" "x.aln") (d "1" "y.aln"))) (list "n/x.aln" "n/y.aln"))
          (null (moves (list (a "1" "n/x.aln")))) (null (moves (list (a "1" "n/x.aln") (d "1" "x.txt"))))
-         (null (moves (list (a "1" "n/x.aln") (d "1" "x.als")))) (equal (moves (list (a "1" "n/a.als") (a "1" "n/x.aln") (d "1" "x.aln"))) (list "n/x.aln"))
+         (null (moves (list (a "1" "n/x.als") (d "1" "x.txt")))) (equal (moves (list (a "1" "n/a.txt") (a "1" "n/x.aln") (d "1" "x.aln"))) (list "n/x.aln"))
          (null (moves (list (vec "A" "000000" "120000" "0" "1" "n/x.aln") (d "1" "x.aln"))))
          (null (moves (list (vec "M" "100644" "100644" "2" "1" "n/x.aln") (d "1" "x.aln"))))
          (null (moves (list (a "1" "n/x.aln") (d "1" "src/gen.aln"))))

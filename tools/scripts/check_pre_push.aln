@@ -187,7 +187,7 @@
 ;; Canonical template Git hooks under tools/repo-template/.githooks/ (text-only, symlink-free, panel-reviewed).
 (def- template-hook-p ((p str)) -> bool (or (equal p "tools/repo-template/.githooks/pre-commit") (equal p "tools/repo-template/.githooks/pre-push")))
 ;; True when path p is a tracked text source/doc/proof file that must never carry a binary diff (`-\t-`).
-(def- text-source-p ((p str)) -> bool (or (release-path-p p) (template-hook-p p) (ends-with-any-p (ascii-lower p) (list ".aln" ".md" ".lean"))))
+(def- text-source-p ((p str)) -> bool (or (release-path-p p) (template-hook-p p) (ends-with-any-p (ascii-lower p) (list ".aln" ".als" ".md" ".lean"))))
 ;; True when lowercased path lo has a compiled/VM rival benchmark language extension (excludes .py/.sh/.cu/.cuh).
 (def- rival-compiled-lang-p ((lo str)) -> bool (ends-with-any-p lo (list ".c" ".h" ".hpp" ".cpp" ".cc" ".rs" ".go" ".js" ".mjs" ".cjs" ".ts"
           ".java" ".swift" ".kt" ".erl" ".lua" ".rb")))
@@ -538,7 +538,7 @@
 (def- file-loc-cap ((p str) (layout sym)) -> i64 (cond
     ((equal p "packaging/npm/cli/bin/alien.js") 64)
     ((or (equal p "install.sh") (equal p "install.ps1") (template-hook-p p)) 200)
-    ((or (not (s/ends-with p ".aln")) (generated-aln-p p layout)) 0)
+    ((or (not (ends-with-any-p (ascii-lower p) (list ".aln" ".als"))) (generated-aln-p p layout)) 0)
     ((s/starts-with p "src/") 3000) ((s/starts-with p "tools/") 3000) ((s/starts-with p "lib/") 2000) (t 0)))
 ;; True when string s consists of >=1 ASCII digits.
 (def- digits-nonempty-loop ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) (fx> n 0))
@@ -818,7 +818,7 @@
   (if (null ls) errs (let ((ln (car ls))) (cond ((s/starts-with ln "diff --git ") (scan-unified-diff (cdr ls) "" nil nil nil nil ip-only pats errs))
         ((and (not in-hunk) (s/starts-with ln "+++ ")) (let* ((p (parse-plus-header-path ln)) (lo (if ip-only "" (ascii-lower p))))
            (scan-unified-diff (cdr ls) p (and (not ip-only) (s/ends-with lo ".md"))
-             (and (not ip-only) (s/ends-with lo ".aln")) (and (not ip-only) (equal p "README.md")) nil ip-only pats errs)))
+             (and (not ip-only) (ends-with-any-p lo (list ".aln" ".als"))) (and (not ip-only) (equal p "README.md")) nil ip-only pats errs)))
         ((s/starts-with ln "@@ ") (scan-unified-diff (cdr ls) cur-path is-md is-aln is-readme t ip-only pats errs))
         ((and in-hunk (fx> (len ln) 0) (fx= (at ln 0) 43)) (let* ((body (sub ln 1 (len ln))) (ip (ip-hit-reason cur-path body pats))
                 (e1 (if (fx> (len ip) 0) (cons (cat "STRICT_IP_HITS violation (" ip ") in " cur-path) errs) errs))
@@ -833,9 +833,9 @@
          ((fx= (len path) 0) (parse-name-status-z rest live added del all))
          ((s/starts-with st "D") (parse-name-status-z rest live added (cons path del) (cons path all)))
          (t (parse-name-status-z rest (cons path live) (if (s/starts-with st "A") (cons path added) added) del (cons path all))))))))
-;; Filters paths to non-generated .aln files eligible for alien-fmt --check under active template layout.
+;; Filters paths to non-generated .aln/.als files eligible for alien-fmt --check under active template layout.
 (def- filter-fmt-aln ((paths (list str)) (layout sym) (acc (list str))) -> (list str) (if (null paths) (reverse acc) (let ((p (car paths))) (filter-fmt-aln (cdr paths) layout
-        (if (and (s/ends-with p ".aln") (not (generated-aln-p p layout))) (cons p acc) acc)))))
+        (if (and (ends-with-any-p (ascii-lower p) (list ".aln" ".als")) (not (generated-aln-p p layout))) (cons p acc) acc)))))
 ;; True when byte b is a valid UTF-8 continuation byte (0x80..0xBF).
 (def- utf8-cont-p ((b i64)) -> bool (and (fx>= b 128) (fx<= b 191)))
 ;; Strict O(N) RFC 3629 UTF-8 + printable-text validator: rejects NUL bytes, non-printing ASCII control chars (other than \t, \n, \r), DEL (0x7F), lone continuations, overlongs, UTF-16 surrogates, >U+10FFFF, & truncated UTF-8.
@@ -946,7 +946,7 @@
     (let* ((p (car paths)) (mode (if (has modes p) (get modes p) ""))
            (is-reg (reg-mode-p mode))
            (need (and is-reg (has shas p)
-                      (or (fx> (file-loc-cap p layout) 0) (and (s/ends-with p ".aln") (not (generated-aln-p p layout)))
+                      (or (fx> (file-loc-cap p layout) 0) (and (ends-with-any-p (ascii-lower p) (list ".aln" ".als")) (not (generated-aln-p p layout)))
                           (bench-data-doc-p p) (release-path-p p) (template-hook-p p) (equal p "README.md") (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
       (collect-needed-blob-pairs (cdr paths) modes shas layout (if need (cons (cons p (get shas p)) acc) acc)))))
 ;; Reads ALL needed blobs in ONE SHA-verified `git cat-file --batch` call (safe for ALL Git-valid filenames!).
@@ -956,7 +956,7 @@
 ;; True when path p must be a regular Git file (never a symlink `120000`): ANY path under ext/, examples/, tests/, lib/, tools/, src/, bench/verify/, bench/perf_guard/, plus .aln/.lean/.md/frozen non-.aln/bench data!
 (def- symlink-forbidden-p ((p str)) -> bool (let ((lo (ascii-lower p)))
     (or (release-path-p lo) (starts-with-any-p lo (list "ext/" "examples/" "tests/" "lib/" "tools/" "src/" "bench/verify/" "bench/perf_guard/"))
-        (s/ends-with lo ".aln") (s/ends-with lo ".lean") (s/ends-with lo ".md")
+        (ends-with-any-p lo (list ".aln" ".als" ".lean" ".md"))
         (frozen-convertible-non-aln-p p) (bench-data-doc-p p))))
 ;; Checks committed/staged live paths using preloaded `modes` and `blobs` maps (fails closed on missing mode!): binary blobs, symlinks on tracked source/doc/perf_guard paths (incl. budgets.json!), LOC caps, & README layout.
 (def- kebab-stem-ok-loop ((s str) (i i64) (n i64) (prev-dash bool)) -> bool
@@ -1046,7 +1046,7 @@
            (fmt-bin (resolve-fmt-bin repo-cwd)) (td (sh/mktemp-dir "prepush-fmt-"))
            (st (stage-aln-blobs-loop head-sha td aln-files blobs nil errs)) (e1 (at st 0)) (rels (at st 1))
            (out (fmt-batches td fmt-bin rels "")) (_rm (sh/rm-rf td)))
-      (if (equal out "") e1 (cons (cat "alien-fmt --check failed on committed/staged .aln blobs (run alien-fmt -i):\n" out) e1)))))
+      (if (equal out "") e1 (cons (cat "alien-fmt --check failed on committed/staged .aln/.als blobs (run alien-fmt -i):\n" out) e1)))))
 ;; ===========================================================================
 ;; Hook-disabled, env-isolated, trusted-ref-pinned detached validators
 ;; ===========================================================================
@@ -2826,10 +2826,10 @@
                           (forbidden-build-artifact-p "ext/ml/build/x.so") (not (forbidden-build-artifact-p "ext/ml/builder.aln"))
                           (not (forbidden-build-artifact-p "src/xa_comp_mod.aln"))
                           (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln" 'flat) (not (generated-aln-p "src/xa_air_rt_x64_tmpl_custom.aln" 'flat))
-                          (symlink-forbidden-p "bench/perf_guard/budgets.json") (symlink-forbidden-p "README.md"))
+                          (symlink-forbidden-p "bench/perf_guard/budgets.json") (symlink-forbidden-p "README.md") (symlink-forbidden-p "root.als") (text-source-p "root.ALS") (fx= (file-loc-cap "src/a.als" 'none) 3000) (fx= (file-loc-cap "tools/a.als" 'none) 3000) (fx= (file-loc-cap "lib/a.ALS" 'none) 2000) (equal (filter-fmt-aln (list "a.als" "b.ALS" "c.txt") 'none nil) (list "a.als" "b.ALS")) (fx= (len (collect-needed-blob-pairs (list "a.als") (map "a.als" "100644") (map "a.als" "1111") 'none nil)) 1))
                      "binary blob, active 7-shard manifest, forbidden src/xa_compiler_all.aln, & budgets.json/README symlink guards pass" f0))
          (f2 (st-chk-non-aln-freeze f1))
-         (f3 (st-chk (and (fx> (len (check-numstat-z (list "10\t2\text/ml/rt_x.h") nil)) 0) (fx> (len (check-numstat-z (list "-\t-\tdocs/a.md") nil)) 0)
+         (f3 (st-chk (and (fx> (len (check-numstat-z (list "10\t2\text/ml/rt_x.h") nil)) 0) (fx> (len (check-numstat-z (list "-\t-\tdocs/a.md") nil)) 0) (fx> (len (check-numstat-z (list "-\t-\texamples/a.als") nil)) 0)
                           (fx> (len (check-numstat-z (list "10\t0\tlib/x.py" "0\t20\text/ml/old.c") nil)) 0)
                           (null (check-numstat-z (list "50\t0\text/ml/existing_a.c" "0\t50\text/ml/existing_b.c") nil)))
                      "numstat-z isolates per-tree buckets (no cross-tree offset), allows zero-net edit of existing files, and rejects binary .md/.aln" f2))
@@ -2922,11 +2922,11 @@
                      "dash & 2-col README-ICON-TABLE checks reject lookalikes, unclosed START, <th>, >2 <td> cells, out-of-block <table>, & pipe tables" f4b))
          (diff-lines (list "diff --git a/docs/my file.md b/docs/my file.md" "+++ b/docs/my file.md\t"
                            "@@ -0,0 +1,3 @@" "+++ b/fake.txt" "+++ secret-corp.example" "+--- | ---"
-                           "diff --git \"a/docs/del\\177.md\" \"b/docs/del\\177.md\"" "+++ \"b/docs/del\\177.md\"" "@@ -0,0 +1,1 @@" "+| a | b |" "+--- | ---"))
+                           "diff --git \"a/docs/del\\177.md\" \"b/docs/del\\177.md\"" "+++ \"b/docs/del\\177.md\"" "@@ -0,0 +1,1 @@" "+| a | b |" "+--- | ---" "diff --git a/x.als b/x.als" "+++ b/x.als" "@@ -0,0 +1,1 @@" (cat "+; " em)))
          (derrs (scan-unified-diff diff-lines "" nil nil nil nil nil pats nil))
          (bm-res (parse-sha-batch-loop (list (cons "a\nb.aln" "aaa") (cons "c.aln" "bbb")) "aaa blob 5\nhello\nbbb blob 3\nxyz\n" 0 32 (map)))
          (bm-bad (parse-sha-batch-loop (list (cons "a.aln" "aaa")) "zzz blob 5\nhello\n" 0 17 (map)))
-         (f6 (st-chk (and (fx= (len derrs) 3) (equal (get bm-res "a\nb.aln") "hello") (equal (get bm-res "c.aln") "xyz") (not (has bm-bad "a.aln")))
+         (f6 (st-chk (and (fx= (len derrs) 4) (equal (get bm-res "a\nb.aln") "hello") (equal (get bm-res "c.aln") "xyz") (not (has bm-bad "a.aln")))
                      "O(1)/line hunk scanner (C-quoted/TAB headers) & SHA-verified cat-file --batch parser (newline-safe) pass" f5))
          (ns (parse-name-status-z (list "A" "a\tb.o" "D" "docs/old.md" "M" "src/x.aln") nil nil nil nil))
          (f7 (st-chk (and (fx= (len (at ns 0)) 2) (fx= (len (at ns 1)) 1) (fx= (len (at ns 2)) 1) (equal (car (at ns 0)) "a\tb.o")
