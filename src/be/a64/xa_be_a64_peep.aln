@@ -296,9 +296,9 @@
     (add-r 'adds-r)
     (sub-r 'subs-r)
     (else nil)))
-;; Fold `(ubfm d rn K 63) [(movz z 0 0)] (cmp-i d 0) (csel dst a b eq|ne)` (`1 <= K <= 63`, `d` & flags dead) into `tst-bm`.
+;; Fold `(ubfm|sbfm d rn K 63) [(movz z 0 0)] (cmp-i d 0) (csel dst a b eq|ne)` (`1 <= K <= 63`, `d` & flags dead) into `tst-bm`.
 (def- xa-be-a64-peep-fold-lsr-tst (ins ins1 rest flag-m)
-  (if (not (and (eq (car ins) 'ubfm) (equal (nth 4 ins) 63) (numberp (nth 3 ins))
+  (if (not (and (or (eq (car ins) 'ubfm) (eq (car ins) 'sbfm)) (equal (nth 4 ins) 63) (numberp (nth 3 ins))
                 (fx>= (nth 3 ins) 1) (fx<= (nth 3 ins) 63) (fx< (nth 1 ins) 31) (fx< (nth 2 ins) 31)))
     nil
     (let ((d (nth 1 ins)) (rn (nth 2 ins)) (k (nth 3 ins)))
@@ -550,6 +550,9 @@
 ;; Dispatch helper for `add-i`/`sub-i`/`add-i12`/`sub-i12`/`add-r`, `str-rq`, and `v-ushr` in `xa-be-a64-peep-post-loop-ex`.
 (def- xa-be-a64-peep-post-alu-simd (ins op ins1 rest ref-m flag-m back-m x16-ok-p copy-m acc chg)
   (cond
+    ((and (or (eq op 'add-i) (eq op 'sub-i)) (equal (nth 3 ins) 0) (fx< (nth 1 ins) 29) (fx< (nth 2 ins) 29))
+     (xa-be-a64-peep-post-loop-ex (if (equal (nth 1 ins) (nth 2 ins)) rest (xa-cl3 'mov-rr (nth 1 ins) (nth 2 ins) rest))
+       ref-m flag-m back-m x16-ok-p copy-m acc t))
     ((null ins1)
      (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p
        (if (or (eq op 'str-rq) (eq op 'v-ushr)) copy-m (xa-be-a64-peep-post-cp-step ins copy-m))
@@ -682,7 +685,7 @@
         ((ubfm sbfm)
          (if (null ins1)
            (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p (xa-be-a64-peep-post-cp-step ins copy-m) (cons ins acc) chg)
-           (let ((ft (or (if (and (eq op 'ubfm) (not (null flag-m))) (xa-be-a64-peep-fold-lsr-tst ins ins1 (cdr rest) flag-m) nil)
+           (let ((ft (or (if (not (null flag-m)) (xa-be-a64-peep-fold-lsr-tst ins ins1 (cdr rest) flag-m) nil)
                          (xa-be-a64-peep-fold-rshift-store ins ins1 (cdr rest)))))
              (if (not (null ft))
                (xa-be-a64-peep-post-loop-ex ft ref-m flag-m back-m x16-ok-p copy-m acc t)
@@ -753,6 +756,7 @@
          ((eq op 'mul) (or (eq (car ins1) 'add-r) (eq (car ins1) 'sub-r)))
          ((and (eq op 'csel) (equal (nth 2 ins) (nth 3 ins))) t)
          ((and (or (eq op 'orr-r) (eq op 'and-r) (eq op 'eor-r) (eq op 'sub-r)) (equal (nth 2 ins) (nth 3 ins))) t)
+         ((and (or (eq op 'add-i) (eq op 'sub-i)) (equal (nth 3 ins) 0) (fx< (nth 1 ins) 29) (fx< (nth 2 ins) 29)) t)
          ((or (eq op 'ubfm) (eq op 'sbfm)) (not (null (xa-be-a64-peep-fold-shift-alu-ex ins ins1 (cddr xs)))))
          (t (and (eq (car ins1) 'mov-rr) (xa-be-a64-peep-single-gpr-def-p op)))))
      t)
@@ -895,25 +899,24 @@
          (xa-be-a64-pure-leaf-strip (cdr r1) acc))
         ((equal ins '(ldp-post 29 30 31 2)) (xa-be-a64-pure-leaf-strip r1 acc))
         (t (xa-be-a64-pure-leaf-strip r1 (cons ins acc)))))))
-;; Fold `(add-i d s 1)` / `(neg-r d s)` / `(mvn-r d s)` + `(csel dst a b cc)` into one `csinc`/`csneg`/`csinv`
-;; (caller verifies `d == dst` or `d` is dead after `csel`). Returns the fused instruction or nil.
+;; Fold `(add-i d s 1)` / `(neg-r d s)` / `(mvn-r d s)` / `(movz d 0|1 0)` / `(movn d 0 0)` + `(csel dst a b cc)`
+;; into one `csinc`/`csneg`/`csinv`/`csel`/`cset` (caller verifies `d == dst` or `d` is dead after `csel`), or nil.
 (def xa-be-a64-peep-fold-csel-op (ins ins1)
   (let ((op (car ins)))
-    (if (not (and (eq (car ins1) 'csel) (fx< (xa-be-a64-cc-code (nth 4 ins1)) 14)))
-      nil
-      (let ((cop (cond
-                   ((and (eq op 'add-i) (equal (nth 3 ins) 1)) 'csinc)
-                   ((eq op 'neg-r) 'csneg)
-                   ((eq op 'mvn-r) 'csinv)
-                   (t nil))))
-        (if (or (null cop) (not (fx< (nth 1 ins) 31)) (not (fx< (nth 2 ins) 31)))
-          nil
-          (let ((d (nth 1 ins)) (s (nth 2 ins))
-                (dst (nth 1 ins1)) (a (nth 2 ins1)) (b (nth 3 ins1)) (cc (nth 4 ins1)))
-            (cond
-              ((and (equal a d) (not (equal b d)) (fx< b 31)) (list cop dst b s (xa-be-a64-invert-cc cc)))
-              ((and (equal b d) (not (equal a d)) (fx< a 31)) (list cop dst a s cc))
-              (t nil))))))))
+    (cond
+      ((not (and (eq (car ins1) 'csel) (fx< (xa-be-a64-cc-code (nth 4 ins1)) 14))) nil)
+      ((and (or (eq op 'movz) (eq op 'movn)) (equal (nth 3 ins) 0)) (xa-be-a64-peep-fold-csel-imm1 ins ins1))
+      (t
+       (let ((cop (cond ((and (eq op 'add-i) (equal (nth 3 ins) 1)) 'csinc)
+                        ((eq op 'neg-r) 'csneg) ((eq op 'mvn-r) 'csinv) (t nil))))
+         (if (or (null cop) (not (fx< (nth 1 ins) 31)) (not (fx< (nth 2 ins) 31)))
+           nil
+           (let ((d (nth 1 ins)) (s (nth 2 ins))
+                 (dst (nth 1 ins1)) (a (nth 2 ins1)) (b (nth 3 ins1)) (cc (nth 4 ins1)))
+             (cond
+               ((and (equal a d) (not (equal b d)) (fx< b 31)) (list cop dst b s (xa-be-a64-invert-cc cc)))
+               ((and (equal b d) (not (equal a d)) (fx< a 31)) (list cop dst a s cc))
+               (t nil)))))))))
 ;; Elide unused `x29`/`x30` prologue/epilogue in pure zero-call `no-tc`+`noguard`+non-counted+non-fp-get leaves;
 ;; returns `ir` unchanged whenever any call, trap, or `x29`/`x30`/`sp` use exists (preserving all user backtraces).
 (def xa-be-a64-elide-pure-leaf-frame (ir no-tc-p noguard-p counted-p has-fp)

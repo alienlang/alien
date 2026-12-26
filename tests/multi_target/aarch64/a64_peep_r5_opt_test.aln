@@ -1,0 +1,255 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_peep_r5_opt_test.aln -- Regression suite for AArch64 peephole & R5 NEON leaf optimizations:
+;;;   1) Targeted positive & negative MIR pins for:
+;;;      - cset gap fusion (cg-reads-r preserved cset, fcsel-d/csinc/cset chains, bcond, cbz/tbz0, eor-bm 0 0, neg-r)
+;;;      - ubfm/sbfm redundant ext chains, shift chains, lsl+lsr/asr -> ubfx/sbfx, and single-bit/shifted cbz/tbz
+;;;      - movz 12-bit imm ALU/cmp/csel folding, tst-bm + cset -> bit extract, add/sub #0 cleanup, asr+cmp0+csel -> tst-bm
+;;;      - single/paired movz/movn + cmp + csel -> csinc/csinv/cset folding
+;;;      - R5 NEON leaf IR pins (branchless PNG bpp=1 Paeth, stur-w pal8 RGB24, SWAR orr-bm0/and-bm0 JPEG put64,
+;;;        NEON fdct8x8 load/transpose/branchless quant, VP8 LPF cset/sub-r-lsl/add-r-lsl)
+;;;   2) End-to-end exact checksum parity across x86-64 -O2 == AArch64 -O1 == AArch64 -O2 --verify-ir
+;;;      == AArch64 -Os == AArch64 GC64K under qemu-aarch64, covering peephole kernels + live R5 NEON leaves.
+;;; Usage: [ALIEN=...] [COMPILER=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_peep_r5_opt_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or find-qemu join-path no-skip-strict-mode-p))
+
+;; Fail immediately with diagnostic message when `ok` is false.
+(def- must ((ok bool) (msg str)) -> nil !try
+  (if ok nil (error (cat "FAIL: " msg))))
+
+;; Run one compiler MIR helper `--call <fn> --args <sexp>` and return trimmed stdout.
+(def- comp-call ((comp str) (fn-name str) (args-sexp str)) -> str (!exec !try)
+  (let ((r (sh/exec-cmd (list comp "--call" fn-name "--args" args-sexp) "")))
+    (must (fx= (at r 0) 0) (cat "compiler --call " fn-name " failed: " (at r 2)))
+    (s/trim (at r 1))))
+
+;; Part 1A: Positive and negative MIR pins for cset gap fusion and cset+eor/neg/csel.
+(def- check-cset-pins ((comp str)) -> nil (!io !exec !try)
+  (let* (;; Track-B cg-reads-r: folds cmp-i while preserving cset because csel reads x2
+         (g1 (comp-call comp "xa-be-a64-pp-try-cset-gap"
+               "((cset 2 \"lt\") ((movz 3 5 0) (cmp-i 2 0) (csel 0 2 3 \"ne\") (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         ;; cset + cmp-i 0 + fcsel-d drops both cset and cmp-i
+         (g2 (comp-call comp "xa-be-a64-pp-try-cset-gap"
+               "((cset 2 \"lt\") ((cmp-i 2 0) (fcsel-d 0 1 2 \"ne\") (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         ;; cset + cmp-i 0 + csinc + cset chain folds cmp-i and drops dead cset
+         (g3 (comp-call comp "xa-be-a64-pp-try-cset-gap"
+               "((cset 2 \"gt\") ((cmp-i 2 0) (csinc 0 3 4 \"eq\") (cset 5 \"ne\") (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         ;; cset + eor-bm 0 0 -> inverted cset; cset + neg-r -> csinv xzr xzr inv
+         (g7 (comp-call comp "xa-be-a64-pp-try-cset-gap"
+               "((cset 2 \"lt\") ((eor-bm 0 2 0 0) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (g8 (comp-call comp "xa-be-a64-pp-try-cset-gap"
+               "((cset 2 \"lt\") ((neg-r 0 2) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         ;; Negative: cset + eor-bm when x2 is live at ret (r0) must preserve x0 -> nil
+         (g9 (comp-call comp "xa-be-a64-pp-try-cset-gap"
+               "((cset 0 \"lt\") ((eor-bm 2 0 0 0) (ret)) () () ((\".L0\" . t)) nil t nil)")))
+    (must (equal g1 "(((cset 2 \"lt\") (movz 3 5 0) (csel 0 2 3 \"lt\")) (ret))")
+      (cat "cset cg-reads-r pin failed: " g1))
+    (must (equal g2 "(((fcsel-d 0 1 2 \"lt\")) (ret))")
+      (cat "cset fcsel-d pin failed: " g2))
+    (must (equal g3 "(((csinc 0 3 4 \"le\") (cset 5 \"gt\")) (ret))")
+      (cat "cset csinc+cset chain pin failed: " g3))
+    (must (equal g7 "(((cset 0 \"ge\")) (ret))") (cat "cset+eor-bm0 pin failed: " g7))
+    (must (equal g8 "(((csinv 0 31 31 \"ge\")) (ret))") (cat "cset+neg-r pin failed: " g8))
+    (must (equal g9 "nil") (cat "cset+eor-bm0 live-x0 negative failed: " g9))
+    (print "[PASS] Part 1A: cset gap/fcsel/csinc+cset/eor/neg MIR pins")))
+
+;; Part 1B: Positive and negative MIR pins for redundant ext/shift chains, movz imm, tst-bm+cset, add/sub #0, and csel.
+(def- check-ext-shift-csel-pins ((comp str)) -> nil (!io !exec !try)
+  (let* (;; Redundant ext chains + negative (sbfm 0 7 + ubfm 0 15 must NOT fold)
+         (e1 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((ubfm 2 1 0 7) ((ubfm 0 2 0 15) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (e2 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((ubfm 2 1 0 7) ((sbfm 0 2 0 15) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (e3 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((ubfm 2 1 0 15) ((sbfm 0 2 0 7) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (e4 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((sbfm 2 1 0 7) ((sbfm 0 2 0 15) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (e5 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((sbfm 2 1 0 15) ((ubfm 0 2 0 7) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (e6 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((sbfm 2 1 0 7) ((ubfm 0 2 0 15) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         ;; Shift chains: lsl #16 + asr #48 -> sbfx [32..47], lsl #3 + lsr #3 -> ubfm [0..60], lsr+lsr, asr+asr, lsl+lsl
+         (sh1 (comp-call comp "xa-be-a64-pp-ext-rule"
+                "((ubfm 2 1 48 47) ((sbfm 0 2 48 63) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (sh2 (comp-call comp "xa-be-a64-pp-ext-rule"
+                "((ubfm 2 1 61 60) ((ubfm 0 2 3 63) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (sh3 (comp-call comp "xa-be-a64-pp-ext-rule"
+                "((ubfm 2 1 4 63) ((ubfm 0 2 8 63) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (sh4 (comp-call comp "xa-be-a64-pp-ext-rule"
+                "((sbfm 2 1 40 63) ((sbfm 0 2 30 63) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (sh5 (comp-call comp "xa-be-a64-pp-ext-rule"
+                "((ubfm 2 1 62 61) ((ubfm 0 2 61 60) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         ;; movz 12-bit imm ALU/cmp/csel folds + cmp-r left-operand negative
+         (m1 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((movz 2 17 0) ((add-r 0 1 2) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (m2 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((movz 2 17 0) ((sub-r 0 1 2) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (m3 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((movz 2 17 0) ((cmp-r 1 2) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (m4 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((movz 2 17 0) ((cmp-r 2 1) (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (m5 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((movz 2 1 0) ((csel 0 2 3 \"lt\") (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         ;; tst-bm + cset -> ubfm bit extract
+         (t1 (comp-call comp "xa-be-a64-pp-ext-rule"
+               "((tst-bm 1 59 0) ((cset 0 \"ne\") (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         ;; peep-post: add-i #0 dropped, sub-i #0 -> mov-rr (sp untouched), asr+cmp0+csel -> tst-bm
+         (p1 (comp-call comp "xa-be-a64-peep-post"
+               "(((lbl \"f\") (add-i 0 0 0) (sub-i 2 1 0) (add-i 31 31 0) (add-r 0 0 2) (ret)))"))
+         (p2 (comp-call comp "xa-be-a64-peep-post"
+               "(((lbl \"f\") (sbfm 0 1 4 63) (cmp-i 0 0) (csel 0 3 4 \"ne\") (ret)))"))
+         ;; csel-fuse3: single movz/movn + cmp + csel, and paired (0, 1) -> cset / (0, -1) -> csinv xzr xzr
+         (c1 (comp-call comp "xa-be-a64-peep-fold-csel-fuse3"
+               "((movz 2 1 0) ((cmp-r 1 3) (csel 0 2 4 \"lt\") (ret)) (1 1 1))"))
+         (c2 (comp-call comp "xa-be-a64-peep-fold-csel-fuse3"
+               "((movn 2 0 0) ((cmp-r 1 3) (csel 0 2 4 \"lt\") (ret)) (1 1 1))"))
+         (c3 (comp-call comp "xa-be-a64-peep-fold-csel-fuse3"
+               "((movz 2 0 0) ((movz 3 1 0) (csel 0 3 2 \"lt\") (ret)) (1 1 1))"))
+         (c4 (comp-call comp "xa-be-a64-peep-fold-csel-fuse3"
+               "((movz 2 0 0) ((movn 3 0 0) (csel 0 3 2 \"lt\") (ret)) (1 1 1))")))
+    (must (equal e1 "((ubfm 0 1 0 7) (ret))") (cat "ubfm+ubfm failed: " e1))
+    (must (equal e2 "((ubfm 0 1 0 7) (ret))") (cat "ubfm+sbfm wide failed: " e2))
+    (must (equal e3 "((sbfm 0 1 0 7) (ret))") (cat "ubfm+sbfm narrow failed: " e3))
+    (must (equal e4 "((sbfm 0 1 0 7) (ret))") (cat "sbfm+sbfm failed: " e4))
+    (must (equal e5 "((ubfm 0 1 0 7) (ret))") (cat "sbfm+ubfm narrow failed: " e5))
+    (must (equal e6 "nil") (cat "sbfm7+ubfm15 negative failed: " e6))
+    (must (equal sh1 "((sbfm 0 1 32 47) (ret))") (cat "lsl16+asr48->sbfx failed: " sh1))
+    (must (equal sh2 "((ubfm 0 1 0 60) (ret))") (cat "lsl3+lsr3->ubfm failed: " sh2))
+    (must (equal sh3 "((ubfm 0 1 12 63) (ret))") (cat "lsr4+lsr8 failed: " sh3))
+    (must (equal sh4 "((sbfm 0 1 63 63) (ret))") (cat "asr40+asr30 clamp63 failed: " sh4))
+    (must (equal sh5 "((ubfm 0 1 59 58) (ret))") (cat "lsl2+lsl3 failed: " sh5))
+    (must (equal m1 "((add-i 0 1 17) (ret))") (cat "movz+add-r failed: " m1))
+    (must (equal m2 "((sub-i 0 1 17) (ret))") (cat "movz+sub-r failed: " m2))
+    (must (equal m3 "((cmp-i 1 17) (ret))") (cat "movz+cmp-r failed: " m3))
+    (must (equal m4 "nil") (cat "movz+cmp-r left negative failed: " m4))
+    (must (equal m5 "((csinc 0 3 31 \"ge\") (ret))") (cat "movz1+csel failed: " m5))
+    (must (equal t1 "((ubfm 0 1 5 5) (ret))") (cat "tst-bm+cset failed: " t1))
+    (must (and (not (s/contains p1 "(add-i 0 0 0)")) (not (s/contains p1 "(sub-i 2 1 0)"))
+               (s/contains p1 "(add-i 31 31 0)"))
+      (cat "peep-post add/sub #0 failed: " p1))
+    (must (and (s/contains p2 "(tst-bm 1 60 59)") (not (s/contains p2 "(sbfm 0 1 4 63)")))
+      (cat "peep-post asr+cmp0+csel->tst-bm failed: " p2))
+    (must (s/contains c1 "(csinc 0 4 31 \"ge\")") (cat "csel-fuse3 movz1+cmp+csel failed: " c1))
+    (must (s/contains c2 "(csinv 0 4 31 \"ge\")") (cat "csel-fuse3 movn0+cmp+csel failed: " c2))
+    (must (s/contains c3 "(cset 0 \"lt\")") (cat "csel-fuse3 (0,1)->cset failed: " c3))
+    (must (s/contains c4 "(csinv 0 31 31 \"ge\")") (cat "csel-fuse3 (0,-1)->csinv failed: " c4))
+    (print "[PASS] Part 1B: ext/shift/movz-imm/tst-cset/add0/csel-fuse3 MIR pins")))
+
+;; Part 1C: R5 NEON leaf IR pins verifying branchless PNG bpp=1 Paeth, NEON fdct8x8, SWAR put64, and VP8 LPF.
+(def- check-r5-leaf-ir-pins ((comp str)) -> nil (!io !exec !try)
+  (let* ((png-ir (comp-call comp "xa-r5a-png-unfilter-ir" "(\"rt_r5_png_unfilter_hw\")"))
+         (ext-ir (comp-call comp "xa-r5a-media-ext-ir" "(\"rt_r5_media_ext_hw\")"))
+         (fdct-ir (comp-call comp "xa-r5a-fdct8x8-ir" "(\"rt_r5_fdct8x8_hw\")"))
+         (lpf-ir (comp-call comp "xa-r5a-vp8-lpf-ir" "(\"rt_r5_vp8_lpf_hw\")"))
+         (put64-ir (comp-call comp "xa-r5a-jenc-put64" "(\".Lt\" nil)")))
+    (must (and (s/contains png-ir "(csneg 10 10 10 \"ge\")") (s/contains png-ir "(csel 13 9 6 \"lt\")")
+               (not (s/contains png-ir ".Lq0q")))
+      "png bpp=1 Paeth must be branchless csneg/csel")
+    (must (and (s/contains ext-ir "(stur-w 12 1 3)") (s/contains ext-ir "(stur-w 12 1 6)") (s/contains ext-ir "(stur-w 12 1 9)"))
+      "png pal8 RGB24 must use stur-w offsets 3/6/9")
+    (must (and (s/contains fdct-ir "(stp-q-off 1 2 7 0)") (s/contains fdct-ir "(csneg 9 9 9 \"ge\")")
+               (s/contains fdct-ir "(csel 15 7 15 \"gt\")") (not (s/contains fdct-ir ".Lq2p")))
+      "fdct8x8 must use NEON stp-q-off/trn8 and branchless quant")
+    (must (and (s/contains lpf-ir "(cset 10 \"lo\")") (s/contains lpf-ir "(sub-r-lsl 7 1 2 2)")
+               (s/contains lpf-ir "(add-r-lsl 1 1 2 3)"))
+      "vp8-lpf must use cset + shifted add/sub")
+    (must (and (s/contains put64-ir "(mvn-r 6 0)") (s/contains put64-ir "(orr-bm0 7 31 0 48)")
+               (s/contains put64-ir "(and-bm0 6 6 1 48)") (not (s/contains put64-ir "(movk 6"))
+               (not (s/contains put64-ir "(movk 7")))
+      "jenc-put64 must use 5-insn SWAR mvn/orr-bm0/and-bm0")
+    (print "[PASS] Part 1C: R5 NEON leaf IR pins (PNG Paeth/pal8, FDCT8x8, VP8 LPF, JPEG put64)")))
+
+;; End-to-end parity corpus exercising peephole folds + live PNG bpp=1 Paeth, FDCT8x8, and VP8 LPF kernels.
+(def- e2e-corpus-src () -> str
+  (cat "(def- mix-peep ((n i64) (i i64) (acc i64) (facc f64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    (fx+ acc (f64->int facc))\n"
+       "    (let* ((x (fx+ (fx* i 2654435761) 1013904223))\n"
+       "           (b1 (fxand (fxshr x 5) 1))\n"
+       "           (u8v (fxand (fxand x 255) 65535))\n"
+       "           (s8v (fxshr (fxshl x 56) 56))\n"
+       "           (s16v (fxshr (fxshl x 16) 48))\n"
+       "           (c1 (if (fx< s8v 0) 1 0))\n"
+       "           (c2 (if (fx= c1 0) (fx+ u8v 17) (fx- u8v 17)))\n"
+       "           (c3 (if (fx> s16v 100) -1 0))\n"
+       "           (c4 (if (fx= b1 0) (fx+ c2 c3) (fx- c2 c3)))\n"
+       "           (fv (if (fx< s8v 0) (f64+ facc 1.25) (f64- facc 0.5))))\n"
+       "      (mix-peep n (fx+ i 1) (fx+ (fx* acc 31) (fx+ c4 (fx+ s8v s16v))) fv))))\n"
+       "(def- fill-u8 ((v u8-vec) (i i64) (n i64) (seed i64)) -> u8-vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (let ((nv (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))\n"
+       "      (fill-u8 (u8-vec-set v i (fxand (fxshr nv 8) 255)) (fx+ i 1) n nv))))\n"
+       "(def- hash-u8 ((v u8-vec) (i i64) (n i64) (h i64)) -> i64\n"
+       "  (if (fx>= i n) h (hash-u8 v (fx+ i 1) n (fxand (fx+ (fx* h 131) (u8-vec-ref v i)) 1152921504606846975))))\n"
+       "(def- hash-i64 ((v i64-vec) (i i64) (n i64) (h i64)) -> i64\n"
+       "  (if (fx>= i n) h (hash-i64 v (fx+ i 1) n (fxand (fx+ (fx* h 131) (i64-vec-ref v i)) 1152921504606846975))))\n"
+       "(def- fill-pal ((v u8-vec) (i i64)) -> u8-vec\n"
+       "  (if (fx>= i 1024) v\n"
+       "    (fill-pal (u8-vec-set v i (if (fx= (fxand i 3) 3) 0 (fxand (fx+ (fx* i 37) 11) 255))) (fx+ i 1))))\n"
+       "(def- make-q ((v i64-vec) (i i64)) -> i64-vec\n"
+       "  (if (fx>= i 64) v (make-q (i64-vec-set v i (fx+ 1 (fxmod (fx* (fx+ i 3) 7) 40))) (fx+ i 1))))\n"
+       "(def- test-r5 () -> i64\n"
+       "  (let* ((raw (fill-u8 (u8-vec-make 128 0) 0 128 19))\n"
+       "         (prev (fill-u8 (u8-vec-make 128 0) 0 128 97))\n"
+       "         (p-paeth1 (u8-vec-png-unfilter-row 4 1 (u8-vec-make 128 0) 0 raw 0 prev 0 96))\n"
+       "         (p-sub1 (u8-vec-png-unfilter-row 1 1 (u8-vec-make 128 0) 0 raw 0 prev 0 96))\n"
+       "         (p-avg1 (u8-vec-png-unfilter-row 3 1 (u8-vec-make 128 0) 0 raw 0 prev 0 96))\n"
+       "         (p-paeth3 (u8-vec-png-unfilter-row 4 3 (u8-vec-make 128 0) 0 raw 0 prev 0 96))\n"
+       "         (p-pal7 (u8-vec-png-unfilter-row 7 3 (u8-vec-make 192 0) 0 raw 0 (fill-pal (u8-vec-make 1024 0) 0) 0 64))\n"
+       "         (q (make-q (i64-vec-make 64 0) 0))\n"
+       "         (fd1 (i64-vec-jpeg-fdct8x8 (i64-vec-make 128 0) 64 raw 3 12 q 0))\n"
+       "         (fd2 (i64-vec-jpeg-fdct8x8 (i64-vec-make 128 0) 64 prev 0 8 q 0))\n"
+       "         (lpf-in (fill-u8 (u8-vec-make 512 0) 0 512 313))\n"
+       "         (lpf-h (u8-vec-vp8-lpf 0 lpf-in 128 16 16 1315841))\n"
+       "         (lpf-v (u8-vec-vp8-lpf 1 lpf-h 132 16 16 1315841))\n"
+       "         (h1 (hash-u8 p-paeth1 0 96 (hash-u8 p-sub1 0 96 (hash-u8 p-avg1 0 96 (hash-u8 p-paeth3 0 96 (hash-u8 p-pal7 0 192 7))))))\n"
+       "         (h2 (hash-i64 fd1 0 128 (hash-i64 fd2 0 128 h1)))\n"
+       "         (h3 (hash-u8 lpf-v 0 512 h2)))\n"
+       "    h3))\n"
+       "(def main () -> nil !io\n"
+       "  (print (cat \"PEEP_R5=\" (cat (str (mix-peep 256 0 17 0.0)) (cat \":\" (str (test-r5)))))))\n"))
+
+;; Compile `src` for `target` with `extra-flags`, run via optional `runner`, and return trimmed stdout.
+(def- compile-and-run ((alien str) (src str) (bin str) (target str) (extra-flags (list str)) (runner (? str))) -> str (!exec !try)
+  (let* ((cmd (append (list alien "--target" target) (append extra-flags (list "--file" src "--out-elf" bin))))
+         (cr (sh/exec-cmd cmd "")))
+    (must (fx= (at cr 0) 0) (cat "compile failed (" target "): " (at cr 2)))
+    (let ((rr (sh/exec-cmd (if (null runner) (list bin "--call" "main") (list runner bin "--call" "main")) "")))
+      (must (fx= (at rr 0) 0) (cat "run failed (" target "): " (at rr 2)))
+      (s/trim (at rr 1)))))
+
+;; Part 2: Cross-target and opt-level parity on x86-64 -O2 vs AArch64 -O1/-O2/--verify-ir/-Os/GC64K.
+(def- check-e2e-parity ((alien str) (wd str)) -> nil (!io !fs !exec !try)
+  (let ((qemu (find-qemu)))
+    (if (null qemu)
+      (if (no-skip-strict-mode-p)
+        (error "FAIL: qemu-aarch64 required in strict mode (set QEMU_AARCH64 or install qemu-aarch64)")
+        (print "[SKIP] a64_peep_r5_opt_test Part 2: qemu-aarch64 not found"))
+      (let* ((src (join-path wd "corpus.aln"))
+             (_ (write-file src (e2e-corpus-src)))
+             (out-x64 (compile-and-run alien src (join-path wd "x64_o2") "x86_64-linux" (list "-O2") nil))
+             (out-a1 (compile-and-run alien src (join-path wd "a64_o1") "aarch64-linux" (list "-O1") qemu))
+             (out-a2 (compile-and-run alien src (join-path wd "a64_o2") "aarch64-linux" (list "-O2" "--verify-ir") qemu))
+             (out-as (compile-and-run alien src (join-path wd "a64_os") "aarch64-linux" (list "-Os") qemu))
+             (out-gc (compile-and-run alien src (join-path wd "a64_gc") "aarch64-linux" (list "-O2" "--gc-size" "65536") qemu)))
+        (must (s/starts-with out-x64 "PEEP_R5=") (cat "unexpected output: " out-x64))
+        (must (equal out-a1 out-x64) (cat "AArch64 -O1 mismatch: " out-a1 " vs " out-x64))
+        (must (equal out-a2 out-x64) (cat "AArch64 -O2 mismatch: " out-a2 " vs " out-x64))
+        (must (equal out-as out-x64) (cat "AArch64 -Os mismatch: " out-as " vs " out-x64))
+        (must (equal out-gc out-x64) (cat "AArch64 GC64K mismatch: " out-gc " vs " out-x64))
+        (print (cat "[PASS] Part 2: x86-64 -O2 == AArch64 -O1 == -O2(--verify-ir) == -Os == GC64K (" out-x64 ")"))))))
+
+;; Entry point: run MIR pins (Parts 1A-1C) and end-to-end AArch64/x86-64 parity (Part 2).
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien (env-or "ALIEN" "build/alien"))
+        (comp (env-or "COMPILER" "build/alien-compiler")))
+    (check-cset-pins comp)
+    (check-ext-shift-csel-pins comp)
+    (check-r5-leaf-ir-pins comp)
+    (sh/with-temp-dir "a64_peep_r5_opt_"
+      (lambda (wd)
+        (check-e2e-parity alien wd)))
+    (print "ALL A64 PEEP + R5 OPT TESTS PASSED")
+    0))
