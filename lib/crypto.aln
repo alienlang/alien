@@ -139,90 +139,65 @@
         nil
         (ct-eq-loop a b 0 na 0))))
 
-  ;; Map a 4-bit nibble (0..15) to its lowercase ASCII hex byte code.
-  (def- hex-nibble-code ((v i64)) -> i64
-    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+  ;; Four lowercase hex digits (little-endian ASCII) of the two bytes in v, without a branch or table lookup on them.
+  (def- hex-enc4 ((v i64)) -> i64
+    (let* ((w (fxor (fxand v 255) (fxshl (fxshr v 8) 16)))
+           (n (fxor (fxand (fxshr w 4) 983055) (fxshl (fxand w 983055) 8))))
+      ;; n holds one nibble per byte lane; lanes of 10 and above get 39 more to reach 'a'.
+      (fx+ (fx+ n 808464432) (fx* 39 (fxand (fxshr (fx+ n 1987475062) 7) 16843009)))))
 
-  ;; Pieces of codec output merged into one page string at a time: the codecs emit a small string per 1 to 4
-  ;; output bytes, and holding all of them until the end cost 20 to 55 times the input in memory.
-  (def- page-pieces () -> i64 1024)
-
-  ;; Sealed output pages (newest first) with the open page's pieces (newest first) sealed on top of them.
-  (def- pages-seal ((pages (list str)) (acc (list str))) -> (list str)
-    (if (null acc) pages (cons (bytes-concat (reverse acc)) pages)))
-
-  ;; Codec output: sealed pages (newest first) followed by the open page's pieces (newest first).
-  (def- pages-finish ((pages (list str)) (acc (list str))) -> str
-    (bytes-concat (reverse (pages-seal pages acc))))
-
-  ;; Encode bytes in s[i..n) as lowercase hex chunks packed into 4-byte strings, cnt pieces in the open page acc.
-  (def- hex-encode-loop ((s str) (i i64) (n i64) (acc (list str)) (cnt i64) (pages (list str))) -> str
+  ;; Append the hex digits of s[i..n) to sb.
+  (def- hex-encode-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (cond
-      ((fx>= cnt (page-pieces)) (hex-encode-loop s i n nil 0 (pages-seal pages acc)))
-      ((fx>= i n) (pages-finish pages acc))
-      ((fx<= (fx+ i 2) n)
-       (let* ((b0 (byte s i))
-              (b1 (byte s (fx+ i 1)))
-              (c0 (hex-nibble-code (fxshr b0 4)))
-              (c1 (hex-nibble-code (fxand b0 15)))
-              (c2 (hex-nibble-code (fxshr b1 4)))
-              (c3 (hex-nibble-code (fxand b1 15)))
-              (w (pack4-le c0 c1 c2 c3)))
-         (hex-encode-loop s (fx+ i 2) n (cons (bytes-u32 w) acc) (fx+ cnt 1) pages)))
-      (t
-       (let* ((b0 (byte s i))
-              (c0 (hex-nibble-code (fxshr b0 4)))
-              (c1 (hex-nibble-code (fxand b0 15))))
-         (pages-finish pages (cons (bytes-byte c1) (cons (bytes-byte c0) acc)))))))
+      ((fx<= (fx+ i 4) n)
+       (let ((v (bytes-u32-at s i)))
+         (hex-encode-loop s (fx+ i 4) n
+           (strbuf-push-u32! (strbuf-push-u32! sb (hex-enc4 (fxand v 65535))) (hex-enc4 (fxshr v 16))))))
+      ((fx< i n) (hex-encode-loop s (fx+ i 1) n (strbuf-push-u16! sb (fxand (hex-enc4 (byte s i)) 65535))))
+      (t (strbuf-to-str sb))))
 
   ;; Encode an arbitrary byte string as lowercase ASCII hexadecimal.
   (def hex-encode ((data str)) -> str
-    (hex-encode-loop data 0 (len data) nil 0 nil))
+    (let ((n (len data))) (hex-encode-loop data 0 n (strbuf-new (fx* 2 n)))))
 
-  ;; Decode one ASCII hex digit byte code to 0..15, or -1 if invalid.
-  (def- hex-digit-val ((c i64)) -> i64
-    (cond
-      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-      (t -1)))
+  ;; Decode four ASCII hex digits (either case, little-endian word x) to two bytes, or a negative number if any is
+  ;; invalid, without a branch or table lookup on them (hex also carries keys). All four are range-checked at once: bit 7
+  ;; of each byte lane of `dig` and `alf` tells whether that character is in 0..9 or in a..f.
+  (def- hex-dec4 ((x i64)) -> i64
+    (let* ((c (fxand x 2139062143))
+           (u (fxor c 538976288))
+           (dig (fxand (fx+ c 1347440720) (fxxor (fx+ c 1179010630) 2155905152)))
+           (alf (fxand (fx+ u 522133279) (fxxor (fx+ u 421075225) 2155905152)))
+           (ok (fxand (fxand (fxor dig alf) (fxxor x 2155905152)) 2155905152))
+           (n (fx+ (fxand x 252645135) (fx* 9 (fxand (fxshr alf 7) 16843009))))
+           (m (fxand (fxor (fxshl n 4) (fxshr n 8)) 16711935)))
+      (fxor (fxand (fxor m (fxshr m 8)) 65535) (fx- ok 2155905152))))
 
-  ;; Decode even-length hex bytes in s[i..n), failing closed on any non-hex character (cnt pieces in the open
-  ;; output page acc).
-  (def- hex-decode-loop ((s str) (i i64) (n i64) (acc (list str)) (cnt i64) (pages (list str))) -> (res/Result str str)
+  ;; Public verdict of a decoder: true when a character was invalid. The static CT check
+  ;; (crypto_ct_audit_test.aln) replaces this function by a constant and verifies the rest of the decoder.
+  (def- hex-bad? ((bad i64)) -> bool (fx< bad 0))
+
+  ;; Decode the hex digits s[i..n), an even number, into sb; bad is negative once a digit was invalid. The verdict is
+  ;; taken at the end, so the position of an invalid digit does not show in the timing.
+  (def- hex-decode-loop ((s str) (i i64) (n i64) (bad i64) (sb !strbuf)) -> (res/Result str str)
     (cond
-      ((fx>= cnt (page-pieces)) (hex-decode-loop s i n nil 0 (pages-seal pages acc)))
-      ((fx>= i n) (res/Ok (pages-finish pages acc)))
       ((fx<= (fx+ i 8) n)
-       (let* ((h0 (hex-digit-val (byte s i)))
-              (l0 (hex-digit-val (byte s (fx+ i 1))))
-              (h1 (hex-digit-val (byte s (fx+ i 2))))
-              (l1 (hex-digit-val (byte s (fx+ i 3))))
-              (h2 (hex-digit-val (byte s (fx+ i 4))))
-              (l2 (hex-digit-val (byte s (fx+ i 5))))
-              (h3 (hex-digit-val (byte s (fx+ i 6))))
-              (l3 (hex-digit-val (byte s (fx+ i 7)))))
-         (if (fx< (fxor h0 (fxor l0 (fxor h1 (fxor l1 (fxor h2 (fxor l2 (fxor h3 l3))))))) 0)
-           (res/Err "crypto: invalid hex character")
-           (let* ((b0 (fxor (fxshl h0 4) l0))
-                  (b1 (fxor (fxshl h1 4) l1))
-                  (b2 (fxor (fxshl h2 4) l2))
-                  (b3 (fxor (fxshl h3 4) l3))
-                  (w (pack4-le b0 b1 b2 b3)))
-             (hex-decode-loop s (fx+ i 8) n (cons (bytes-u32 w) acc) (fx+ cnt 1) pages)))))
-      (t
-       (let ((hi (hex-digit-val (byte s i)))
-             (lo (hex-digit-val (byte s (fx+ i 1)))))
-         (if (or (fx< hi 0) (fx< lo 0))
-           (res/Err "crypto: invalid hex character")
-           (hex-decode-loop s (fx+ i 2) n (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc) (fx+ cnt 1) pages))))))
+       (let ((a (hex-dec4 (bytes-u32-at s i))) (b (hex-dec4 (bytes-u32-at s (fx+ i 4)))))
+         (hex-decode-loop s (fx+ i 8) n (fxor bad (fxor a b))
+           (strbuf-push-u32! sb (fxor (fxand a 65535) (fxshl (fxand b 65535) 16))))))
+      ((fx< i n)
+       ;; Two digits, with "00" for the other two.
+       (let ((a (hex-dec4 (fxor (bytes-u16-at s i) 808452096))))
+         (hex-decode-loop s (fx+ i 2) n (fxor bad a) (strbuf-push-byte! sb (fxand a 255)))))
+      ((hex-bad? bad) (res/Err "crypto: invalid hex character"))
+      (t (res/Ok (strbuf-to-str sb)))))
 
   ;; Decode an even-length ASCII hexadecimal string (upper or lower case) to raw bytes.
   (def hex-decode ((hex str)) -> (res/Result str str)
     (let ((n (len hex)))
       (if (not (fx= (fxand n 1) 0))
         (res/Err "crypto: hex string must have even length")
-        (hex-decode-loop hex 0 n nil 0 nil))))
+        (hex-decode-loop hex 0 n 0 (strbuf-new (fxshr n 1))))))
 
   ;; Standard RFC 4648 Section 4 Base64 alphabet table.
   (def- b64-std-alphabet () -> str

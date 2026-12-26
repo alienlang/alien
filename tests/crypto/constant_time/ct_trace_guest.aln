@@ -2,7 +2,7 @@
 ;;;
 ;;; `--call main --args "(op)" -- v` runs one library operation on secrets derived from the one-digit variant v.
 ;;; Everything public (peer keys, nonces, lengths, moduli, the ML-KEM encapsulation key) is the same for every v, so two
-;;; runs of one op may only differ where the operation lets a secret steer control flow, a memory address or a divide. Ops 1..29 return the output length
+;;; runs of one op may only differ where the operation lets a secret steer control flow, a memory address or a divide. Ops 10..31 return the output length
 ;;; (or a negative number on failure); ops 90..93 are leaky controls; op 80 is a functional check of the inputs.
 
 (import result :as r)
@@ -118,6 +118,7 @@
       ((fx= op 19) (n-of (wl/p256-ecdh k32 (ok-of (p/p256-public-key (bytes-of "peer" 0 32))))))
       ((and (fx>= op 20) (fx< op 30)) (symmetric op v k32 m))
       ((fx= op 30) (n-of (dsa/mldsa-sign 44 (bytes-of "dsak" 0 32) (bytes-of "mesg" v 32) "" (bytes-of "rand" v 32))))
+      ((fx= op 31) (n-of (c/hex-decode (c/hex-encode (bytes-of "seed" v 45)))))
       ((fx= op 80) (kem-sanity))
       ((fx= op 90) (fx+ 32 (fxand 0 (early-eq k32 (bytes-of "keyk" 0 32) 0))))
       ((fx= op 91) (fx+ 256 (byte (modulus) (fxand (byte k32 0) 31))))
