@@ -1770,6 +1770,45 @@
     (chk "w8c-h1-bare-101-502" (equal bad-101 "<err 502>"))
     19))
 
+;; Build an exact target-len upstream response header block with <= 4000-byte X-P* fields.
+(def- build-up-exact-hdr ((head-pfx str) (target-len i64) (idx i64) (acc (list str)) (cur i64))
+    -> str
+  (let ((rem (fx- target-len cur)))
+    (if (fx<= rem 0)
+      (cat head-pfx (bytes-concat (reverse acc)))
+      (let* ((pfx (cat "\r\nX-P" (str idx) ": ")) (plen (len pfx)))
+        (if (fx<= rem 4000)
+          (build-up-exact-hdr head-pfx target-len (fx+ idx 1)
+            (cons (cat pfx (chunk-rep-str "a" (fx- rem plen))) acc) target-len)
+          (build-up-exact-hdr head-pfx target-len (fx+ idx 1)
+            (cons (cat pfx (chunk-rep-str "a" (fx- 4000 plen))) acc) (fx+ cur 4000)))))))
+
+;; Regression: strict RFC 9112 7.1.1 chunk-ext validation & exact 64 KiB split upstream heads.
+(def- test-proxy-chunk-ext-and-head-limit () -> i64 (!io !actors)
+  (let* ((ok-qstr (fwd-body (fwd-chunked
+                    "5;a=\"x\\\"y\";b=1\r\nhello\r\n0\r\n\r\n" 4096 4096)))
+         (bad-uncl (fwd-body (fwd-chunked
+                     "5;a=\"unclosed\r\nhello\r\n0\r\n\r\n" 4096 4096)))
+         (bad-bs (fwd-body (fwd-chunked
+                   "5;a=\"x\\\r\nhello\r\n0\r\n\r\n" 4096 4096)))
+         (bad-emp (fwd-body (fwd-chunked "5;\r\nhello\r\n0\r\n\r\n" 4096 4096)))
+         (bad-val (fwd-body (fwd-chunked "5;a=\r\nhello\r\n0\r\n\r\n" 4096 4096)))
+         (bad-spc (fwd-body (fwd-chunked "5;a=1 2\r\nhello\r\n0\r\n\r\n" 4096 4096)))
+         (pfx "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2")
+         (h64k (build-up-exact-hdr pfx 65536 0 nil (len pfx)))
+         (h64k1 (build-up-exact-hdr pfx 65537 0 nil (len pfx)))
+         (ok-64k (fwd-body (fwd-raw (cat h64k "\r\n\r\nok") 4096 4096)))
+         (bad-64k1 (fwd-body (fwd-raw (cat h64k1 "\r\n\r\nok") 4096 4096))))
+    (chk "proxy-chunk-ext-valid-qstr-200" (equal ok-qstr "hello"))
+    (chk "proxy-chunk-ext-unclosed-qstr-502" (equal bad-uncl "<err 502>"))
+    (chk "proxy-chunk-ext-dangling-bs-502" (equal bad-bs "<err 502>"))
+    (chk "proxy-chunk-ext-empty-name-502" (equal bad-emp "<err 502>"))
+    (chk "proxy-chunk-ext-missing-val-502" (equal bad-val "<err 502>"))
+    (chk "proxy-chunk-ext-space-val-502" (equal bad-spc "<err 502>"))
+    (chk "proxy-upstream-exact-65536-split-200" (equal ok-64k "ok"))
+    (chk "proxy-upstream-over-65537-502" (equal bad-64k1 "<err 502>"))
+    8))
+
 ;; Run all pure unit tests and live ACR loopback tests for web.proxy and web.unified.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((n1 (test-ip-cidr-pure))
@@ -1795,8 +1834,10 @@
          (n21 (test-upstream-forwarded-relay-edges))
          (n22 (test-conn-nominated-forwarding-parity))
          (n23 (test-http1-checked-cve-regress))
+         (n24 (test-proxy-chunk-ext-and-head-limit))
          (tot (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8)))
                    (fx+ (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16)))
-                        (fx+ (fx+ (fx+ n17 n18) (fx+ n19 n20)) (fx+ (fx+ n21 n22) n23))))))
+                        (fx+ (fx+ (fx+ n17 n18) (fx+ n19 n20))
+                             (fx+ (fx+ n21 n22) (fx+ n23 n24)))))))
     (print (cat "PASS proxy_unified_test (" (str tot) " checks)"))
     0))

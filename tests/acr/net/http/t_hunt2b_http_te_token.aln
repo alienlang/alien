@@ -676,6 +676,129 @@
   (expect-authority "http-authority-split accepts IPv4-mapped IPv6" "[::ffff:127.0.0.1]:80" "::ffff:127.0.0.1" 80)
   t)
 
+;; Check one chunked payload against both http-read-chunked and read-chunked-loop-dl.
+(def- expect-chunk-ext-both ((label str) (body str) (ok-p bool) (dl i64)) -> bool !io
+  (let ((r1 (chunk-tcp body 1024)) (r2 (chunk-dl body 1024 dl)))
+    (if ok-p
+      (and (expect-chunk (cat label " [tcp]") r1 'ok "5")
+           (expect-chunk (cat label " [dl]") r2 'ok "5"))
+      (and (expect-chunk (cat label " [tcp]") r1 'err "invalid chunk size")
+           (expect-chunk (cat label " [dl]") r2 'bad "invalid chunk size")))))
+
+;; Regression: strict RFC 9112 7.1.1 chunk-ext grammar across plain and deadline readers.
+(def- test-rfc9112-chunk-ext-grammar () -> bool !io
+  (let ((dl (fx+ (net/acr-monotonic-ns) 5000000000)))
+    (expect-chunk-ext-both "chunk-ext name-only ok" "5;ext\r\nhello\r\n0\r\n\r\n" t dl)
+    (expect-chunk-ext-both "chunk-ext bws+qstr+esc ok"
+      "5 ; ext = 1 ; b = \"a;b\\\"c\\\\d\"\r\nhello\r\n0\r\n\r\n" t dl)
+    (expect-chunk-ext-both "chunk-ext qstr-htab ok"
+      "5;a=\"x\ty\"\r\nhello\r\n0\r\n\r\n" t dl)
+    (expect-chunk-ext-both "chunk-ext empty-qstr+next ok"
+      "5;a=\"\" ;b=ok\r\nhello\r\n0\r\n\r\n" t dl)
+    (expect-chunk-ext-both "chunk-ext unclosed-quote bad"
+      "5;a=\"unclosed\r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext dangling-backslash bad"
+      "5;a=\"x\\\r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext escaped-ctl bad"
+      (cat "5;a=\"\\" (bytes-byte 0) "\"\r\nhello\r\n0\r\n\r\n") nil dl)
+    (expect-chunk-ext-both "chunk-ext raw-ctl-in-qstr bad"
+      (cat "5;a=\"" (bytes-byte 1) "\"\r\nhello\r\n0\r\n\r\n") nil dl)
+    (expect-chunk-ext-both "chunk-ext empty-name bad" "5;\r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext eq-without-name bad"
+      "5;=1\r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext missing-val bad" "5;a=\r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext bws-only-val bad"
+      "5;a= \r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext trailing-bws-val bad"
+      "5;a=1 \r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext trailing-bws-name bad"
+      "5;a \r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext space-in-name bad"
+      "5;a b=1\r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext space-in-val bad"
+      "5;a=1 2\r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext junk-after-qstr bad"
+      "5;a=\"x\"y\r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext empty-val-before-semi bad"
+      "5;a=;\r\nhello\r\n0\r\n\r\n" nil dl)
+    (expect-chunk-ext-both "chunk-ext stray-quote-in-token bad"
+      "5;a=1\"2\r\nhello\r\n0\r\n\r\n" nil dl)
+    t))
+
+;; Serve 1 or 2 scripted raw responses over TLS 1.3 loopback for session smuggling tests.
+(def- tls-session-script-server ((lfd i64) (tcfg tls/TLSServerCfg) (r1 str) (r2 str)
+                                  (parent (pid sym))) -> bool (!io !fs-ro !actors !dyn)
+  (let ((c (tls-accept-one lfd tcfg 6000)))
+    (if (not (null c))
+      (let ((rd1 (tls/acr-tls-read c 4000)))
+        (if (and (not (null rd1)) (stringp (cdr rd1)))
+          (let ((c2 (tls/acr-tls-write (car rd1) r1)))
+            (if (not (null c2))
+              (if (fx> (len r2) 0)
+                (let ((rd2 (tls/acr-tls-read c2 4000)))
+                  (if (and (not (null rd2)) (stringp (cdr rd2)))
+                    (let ((c3 (tls/acr-tls-write (car rd2) r2)))
+                      (if (not (null c3)) (tls/acr-tls-close c3) nil))
+                    (tls/acr-tls-close c2)))
+                (progn (tls/acr-tls-read c2 300) (tls/acr-tls-close c2)))
+              nil))
+          (tls/acr-tls-close c)))
+      nil))
+  (send parent 'sess-done)
+  t)
+
+;; Run one acr-https-session-request smuggling case: trailing bytes must fail closed.
+(def- expect-https-session-reject ((label str) (tcfg tls/TLSServerCfg) (pub str)
+                                   (method str) (wire str)) -> bool (!io !fs-ro !actors !dyn)
+  (let* ((lp (listen-or-fail label)) (lfd (car lp)) (port (cdr lp))
+         (_s (spawn tls-session-script-server (list lfd tcfg wire "" (self))))
+         (sess (http/acr-https-connect-pinned "127.0.0.1" port pub 5000))
+         (k1 (if (null sess) nil
+               (http/acr-https-session-request sess method "/first" (map) "" 4000))))
+    (if (not (null k1)) (http/acr-https-session-close (car k1)) nil)
+    (recv-match ('sess-done t) ((:after 6000) nil))
+    (net/acr-tcp-close lfd)
+    (check label (null k1))))
+
+;; Regression: acr-https-session-request must reject responses with unsolicited trailing bytes
+;; (preventing HTTP/1.1 response smuggling into HttpsSession.buf) while preserving clean KA.
+(def- test-https-session-trailing-smuggle () -> bool (!io !fs-ro !actors !dyn)
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (cert (car cp))
+         (seed (cdr cp))
+         (pub (tls/acr-tls-cert-pubkey cert))
+         (tcfg (tls/acr-tls-server-cfg-opts cert seed (map)))
+         (poison "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON"))
+    (if (or (null pub) (null tcfg))
+      (error "t_hunt2b_http_te_token FAIL: https-session-smuggle setup")
+      (progn
+        (expect-https-session-reject "https-sess 200+smuggled rejected" tcfg pub "GET"
+          (cat "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK" poison))
+        (expect-https-session-reject "https-sess 204+smuggled rejected" tcfg pub "GET"
+          (cat "HTTP/1.1 204 No Content\r\n\r\n" poison))
+        (expect-https-session-reject "https-sess HEAD+smuggled rejected" tcfg pub "HEAD"
+          (cat "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n" poison))
+        (let* ((lp (listen-or-fail "https-sess clean ka"))
+               (lfd (car lp))
+               (port (cdr lp))
+               (ok1 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nR1")
+               (ok2 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nR2")
+               (_s (spawn tls-session-script-server (list lfd tcfg ok1 ok2 (self))))
+               (sess (http/acr-https-connect-pinned "127.0.0.1" port pub 5000))
+               (k1 (if (null sess) nil
+                     (http/acr-https-session-request sess "GET" "/one" (map) "" 4000)))
+               (k2 (if (null k1) nil
+                     (http/acr-https-session-request (car k1) "GET" "/two" (map) "" 4000))))
+          (cond
+            ((not (null k2)) (http/acr-https-session-close (car k2)))
+            ((not (null k1)) (http/acr-https-session-close (car k1)))
+            (t nil))
+          (recv-match ('sess-done t) ((:after 6000) nil))
+          (net/acr-tcp-close lfd)
+          (check "https-sess clean 2-req ka ok"
+            (and (not (null k1)) (equal (get (cdr k1) ':body) "R1")
+                 (not (null k2)) (equal (get (cdr k2) ':body) "R2"))))))))
+
 ;; Run malformed Transfer-Encoding response rejection, RFC 9112 Section 6.1 HTTP/1.0 regressions,
 ;; R63 strict client/parser regressions over TCP and TLS, and chunked amplification bounds.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
@@ -692,5 +815,7 @@
   (test-trickle-split-crlf)
   (test-pool-tail-rec-regress)
   (test-bodyless-framing-and-ipv6-auth-regress)
+  (test-rfc9112-chunk-ext-grammar)
+  (test-https-session-trailing-smuggle)
   (print "PASS t_hunt2b_http_te_token")
   0)

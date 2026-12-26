@@ -977,10 +977,12 @@
               ((fx<= w 0) 502)
               (t (upstream-write-all fd data (fx+ off w) n dl-ns))))))))
 
-  ;; Incrementally read upstream HTTP/1.1 response headers under dl-ns and max-bytes (O(N) 3-byte overlap tail).
-  (def- upstream-read-head ((fd i64) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
+  ;; Incrementally read upstream HTTP/1.1 response headers under dl-ns and max-bytes
+  ;; (O(N) 3-byte overlap tail; allows exact max-bytes headers + 4-byte CRLFCRLF).
+  (def- upstream-read-head ((fd i64) (chunks (list str)) (tail str) (tot i64) (max-bytes i64)
+                            (dl-ns i64))
     -> (res/Result (pair str i64) i64) !io
-    (if (fx>= tot max-bytes)
+    (if (fx>= tot (fx+ max-bytes 4))
       (res/Err 502)
       (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
         (if (fx<= rem-ms 0)
@@ -1112,34 +1114,18 @@
       (cond ((fx> st 0) (res/Err st)) ((fx= (len c) 0) (res/Err 502))
             (t (res/Ok (if (fx= (len buf) 0) c (cat buf c)))))))
 
-  ;; True iff s[i..end) holds no control byte other than HTAB (DEL included), as chunk extensions require.
-  (def- no-ctl-p ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) t)
-      ((let ((b (byte s i))) (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))) nil)
-      (t (no-ctl-p s (fx+ i 1) end))))
-
-  ;; RFC 9112 7.1 text after the chunk-size digits: end of line, or BWS then ';' and CTL-free extension bytes.
-  ;; Junk after the size ("1 2") and trailing whitespace without an extension are rejected.
-  (def- chunk-ext-ok-p ((s str) (i i64) (end i64) (saw-ws bool)) -> bool
-    (if (fx>= i end)
-      (not saw-ws)
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 32) (fx= b 9)) (chunk-ext-ok-p s (fx+ i 1) end t))
-          ((fx= b 59) (no-ctl-p s (fx+ i 1) end))
-          (t nil)))))
-
-  ;; One pass over the chunk-size line s[i..eol): the size (at most 2^32-1) shifted left 11 bits plus the count of
-  ;; extension bytes after the digits (at most 1023, the line being capped at 1024 bytes), or -1 when the line breaks
-  ;; RFC 9112 7.1.
+  ;; One pass over the chunk-size line s[i..eol): size (<= 2^32-1) << 11 plus extension bytes
+  ;; (<= 1023), validating RFC 9112 7.1.1 chunk-ext syntax via hp/http-chunk-ext-ok-p, or -1.
   (def- chunk-line-scan ((s str) (i i64) (eol i64) (acc i64) (nd i64)) -> i64
     (if (fx>= i eol)
       (if (fx> nd 0) (fxshl acc 11) -1)
       (let ((v (_cu/hex-val (byte s i))))
         (cond
-          ((fx>= v 0) (if (fx> acc 268435455) -1 (chunk-line-scan s (fx+ i 1) eol (fxor (fxshl acc 4) v) (fx+ nd 1))))
-          ((and (fx> nd 0) (chunk-ext-ok-p s i eol nil)) (fxor (fxshl acc 11) (fx- eol i)))
+          ((fx>= v 0)
+           (if (fx> acc 268435455) -1
+             (chunk-line-scan s (fx+ i 1) eol (fxor (fxshl acc 4) v) (fx+ nd 1))))
+          ((and (fx> nd 0) (hp/http-chunk-ext-ok-p s i eol))
+           (fxor (fxshl acc 11) (fx- eol i)))
           (t -1)))))
 
   ;; Initial chunk budget word: chunk extension bytes allowed per body in the low 20 bits (64 KiB) and chunks above

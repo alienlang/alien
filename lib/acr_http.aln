@@ -1686,9 +1686,10 @@
                (wire (hc/format-http-request-wire host port method req-path headers body t)))
           (when-some (c2 (tls/acr-tls-write conn wire))
             (let* ((rr (hc/tls-read-http-response-loop c2 buf method timeout-ms 16))
-                   (resp (at rr 1)))
-              (if (and (eq (at rr 0) 'ok) (not (null resp)))
-                (cons (make-httpssession (at rr 3) host port (at rr 2)) resp)
+                   (resp (at rr 1))
+                   (rest (at rr 2)))
+              (if (and (eq (at rr 0) 'ok) (not (null resp)) (fx= (len rest) 0))
+                (cons (make-httpssession (at rr 3) host port "") resp)
                 (progn
                   (tls/acr-tls-close (at rr 3))
                   nil))))))))

@@ -270,7 +270,7 @@
          (let ((hit (fx+ (fx- tot (len probe)) phit)))
            (if (fx> hit max-bytes) (res/Err 431)
              (res/Ok (cons (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks))) hit)))))
-        ((fx>= tot max-bytes) (res/Err 431))
+        ((fx>= tot (fx+ max-bytes 4)) (res/Err 431))
         (t
          (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
            (if (fx<= rem-ms 0) (res/Err 408)

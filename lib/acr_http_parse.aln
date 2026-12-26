@@ -50,6 +50,7 @@
           http-parse-nonneg-int
           http-eq-ci-slice-p
           http-token-range-p
+          http-chunk-ext-ok-p
           http-header-has-token-ci-p
           http-should-keep-alive-p
           http-head-framing-ok-p
@@ -235,16 +236,53 @@
            (no-ctl-loop s lo hi)))
         (t (no-ctl-loop s lo hi)))))
 
-  ;; Validates the text after chunk-size digits: end of line, or optional SP/HTAB then a ';' extension.
-  ;; Trailing whitespace without an extension and any junk byte are rejected (RFC 9112 7.1).
-  (def- chunk-ext-ok-p ((s str) (i i64) (n i64) (saw-ws bool)) -> bool
-    (if (fx>= i n)
-      (not saw-ws)
-      (let ((b (char-code-at s i)))
+  ;; Scan maximal tchar run in s[i..n), returning the first non-tchar index.
+  (def- scan-tchar-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (tchar-p (byte s i))) (scan-tchar-end s (fx+ i 1) n) i))
+
+  ;; Scan RFC 9110 5.6.4 quoted-string body starting after opening '"' in s[i..n);
+  ;; returns index past closing '"', or -1 on unterminated quote, bad escape, or CTL.
+  (def- scan-chunk-qstr ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((b (byte s i)))
         (cond
-          ((or (fx= b 32) (fx= b 9)) (chunk-ext-ok-p s (fx+ i 1) n t))
-          ((fx= b 59) (no-ctl-loop s (fx+ i 1) n))
-          (t nil)))))
+          ((fx= b 34) (fx+ i 1))
+          ((fx= b 92)
+           (if (or (fx>= (fx+ i 1) n) (ctl-byte-p (byte s (fx+ i 1)))) -1
+             (scan-chunk-qstr s (fx+ i 2) n)))
+          ((ctl-byte-p b) -1)
+          (t (scan-chunk-qstr s (fx+ i 1) n))))))
+
+  ;; Scan one RFC 9112 7.1.1 chunk-ext: BWS ";" BWS 1*tchar [ BWS "=" BWS (token / qstr) ].
+  (def- scan-one-chunk-ext ((s str) (i i64) (n i64)) -> i64
+    (let ((semi (trim-left-idx s i n)))
+      (if (or (fx>= semi n) (not (fx= (byte s semi) 59))) -1
+        (let* ((ns (trim-left-idx s (fx+ semi 1) n))
+               (ne (scan-tchar-end s ns n)))
+          (cond
+            ((fx<= ne ns) -1)
+            ((fx= ne n) n)
+            (t
+             (let ((an (trim-left-idx s ne n)))
+               (if (fx>= an n) -1
+                 (let ((sep (byte s an)))
+                   (cond
+                     ((fx= sep 59) an)
+                     ((fx= sep 61)
+                      (let ((vs (trim-left-idx s (fx+ an 1) n)))
+                        (cond
+                          ((fx>= vs n) -1)
+                          ((fx= (byte s vs) 34) (scan-chunk-qstr s (fx+ vs 1) n))
+                          (t (let ((ve (scan-tchar-end s vs n)))
+                               (if (fx<= ve vs) -1 ve))))))
+                     (t -1)))))))))))
+
+  ;; Strict RFC 9112 7.1.1 chunk-ext validator over s[i..n): rejects empty names,
+  ;; missing values, stray trailing BWS, and unterminated or CTL-bearing quoted-strings.
+  (def http-chunk-ext-ok-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((nxt (scan-one-chunk-ext s i n)))
+        (if (fx< nxt 0) nil (http-chunk-ext-ok-p s nxt n)))))
 
   ;; Parses leading ASCII hex digits of a chunk-size line, returning (values size ext-bytes) or (values -1 0) on error.
   ;; Rejects sizes above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
@@ -257,7 +295,7 @@
            (if (fx> acc 72057594037927935)
              (values -1 0)
              (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) v) (fx+ digits 1))))
-          ((and (fx> digits 0) (chunk-ext-ok-p s i n nil)) (values acc (fx- n i)))
+          ((and (fx> digits 0) (http-chunk-ext-ok-p s i n)) (values acc (fx- n i)))
           (t (values -1 0))))))
 
   ;; Parses an HTTP/1.1 chunk-size line directly from s[lo..hi) without slicing.

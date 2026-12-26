@@ -670,6 +670,263 @@
                      (fx>= (string-find (cdr rd) "200 OK" 0) 0)
                      (fx>= (string-find (cdr rd) "frag:/frag-ok" 0) 0))))))))))
 
+;; Build an exact target-len HTTP/1.1 header block using <= 4000-byte X-P* fields.
+(def- build-exact-hdr ((head-pfx str) (target-len i64) (idx i64)
+                       (acc (list str)) (cur i64)) -> str
+  (let ((rem (fx- target-len cur)))
+    (if (fx<= rem 0)
+      (cat head-pfx (bytes-concat (reverse acc)))
+      (let* ((pfx (cat "\r\nX-P" (str idx) ": ")) (plen (len pfx)))
+        (if (fx<= rem 4000)
+          (build-exact-hdr head-pfx target-len (fx+ idx 1)
+            (cons (cat pfx (rep-str-tls "a" (fx- rem plen) nil)) acc) target-len)
+          (build-exact-hdr head-pfx target-len (fx+ idx 1)
+            (cons (cat pfx (rep-str-tls "a" (fx- 4000 plen) nil)) acc) (fx+ cur 4000)))))))
+
+;; Return body length past "\r\n\r\n" in raw HTTP/1.1 response s, or -1 if no delimiter.
+(def- resp-body-len ((s str)) -> i64
+  (let ((sep (string-find s "\r\n\r\n" 0)))
+    (if (fx< sep 0) -1 (fx- (len s) (fx+ sep 4)))))
+
+;; Raw TCP read until EOF/timeout for server regression probes.
+(def- tcp-read-all-tmo ((fd i64) (acc (list str)) (tmo i64)) -> str !io
+  (let ((c (net/acr-tcp-read-opt fd 65536 tmo)))
+    (if (or (null c) (fx= (len c) 0)) (bytes-concat (reverse acc))
+      (tcp-read-all-tmo fd (cons c acc) tmo))))
+
+;; Send p1 (and optional p2 after delay-ms) to 127.0.0.1:port and read response.
+(def- tcp-probe-split ((port i64) (p1 str) (p2 str) (delay-ms i64) (tmo i64))
+    -> str (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 4000)))
+    (if (null fd) ""
+      (progn
+        (net/acr-tcp-write-opt fd p1 4000)
+        (if (fx> (len p2) 0)
+          (progn
+            (if (fx> delay-ms 0) (recv-match ((:after delay-ms) t)) t)
+            (net/acr-tcp-write-opt fd p2 4000))
+          nil)
+        (let ((r (tcp-read-all-tmo fd nil tmo)))
+          (net/acr-tcp-close fd)
+          r)))))
+
+;; Build a 12-byte TLS 1.3 record nonce by XORing big-endian seq into iv[4..12).
+(def- raw-tls-nonce ((iv str) (seq i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i 12) (bytes-concat (reverse acc))
+    (let* ((shift (fx* (fx- 11 i) 8))
+           (sb (if (fx< i 4) 0 (fxand (fxshr seq shift) 255))))
+      (raw-tls-nonce iv seq (fx+ i 1) (cons (bytes-byte (fxxor (byte iv i) sb)) acc)))))
+
+;; Seal one TLS 1.3 application-data record (inner CT 23) using SecretSlot key-slot/iv/seq.
+(def- raw-tls-seal ((cipher i64) (slot i64) (iv str) (seq i64) (payload str)) -> str
+  (let* ((alg (cond ((fx= cipher 4865) 1) ((fx= cipher 4866) 2) (t 3)))
+         (inner (cat payload (bytes-byte 23)))
+         (clen (fx+ (len inner) 16))
+         (hdr (bytes-concat (list (bytes-byte 23) (bytes-byte 3) (bytes-byte 3)
+                                  (bytes-byte (fxand (fxshr clen 8) 255))
+                                  (bytes-byte (fxand clen 255)))))
+         (ct (secret-slot-aead-seal alg slot (raw-tls-nonce iv seq 0 nil) hdr inner)))
+    (cat hdr ct)))
+
+;; Read exact need bytes from fd before deadline-ns, or nil on EOF/timeout.
+(def- tcp-read-exact-dl ((fd i64) (buf str) (need i64) (dl-ns i64)) -> (? str) !io
+  (if (fx>= (len buf) need) buf
+    (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem 0) nil
+        (let ((c (net/acr-tcp-read-opt fd 65536 rem)))
+          (if (or (null c) (fx= (len c) 0)) nil
+            (tcp-read-exact-dl fd (cat buf c) need dl-ns)))))))
+
+;; Decrypt server TLS 1.3 app-data records until "\r\n\r\n" or EOF/alert.
+(def- raw-tls-read-resp ((fd i64) (cipher i64) (slot i64) (iv str) (seq i64)
+                         (buf str) (acc str) (dl-ns i64)) -> str !io
+  (let ((b5 (tcp-read-exact-dl fd buf 5 dl-ns)))
+    (if (null b5) acc
+      (let* ((rlen (fxor (fxshl (byte b5 3) 8) (byte b5 4)))
+             (ball (tcp-read-exact-dl fd b5 (fx+ 5 rlen) dl-ns)))
+        (if (null ball) acc
+          (let* ((alg (cond ((fx= cipher 4865) 1) ((fx= cipher 4866) 2) (t 3)))
+                 (hdr (sub ball 0 5)) (body (sub ball 5 (fx+ 5 rlen)))
+                 (rest (sub ball (fx+ 5 rlen) (len ball)))
+                 (pt (secret-slot-aead-open alg slot (raw-tls-nonce iv seq 0 nil) hdr body)))
+            (if (or (null pt) (fx= (len pt) 0) (not (fx= (byte pt (fx- (len pt) 1)) 23)))
+              acc
+              (let ((acc1 (cat acc (sub pt 0 (fx- (len pt) 1)))))
+                (if (fx>= (string-find acc1 "\r\n\r\n" 0) 0) acc1
+                  (raw-tls-read-resp fd cipher slot iv (fx+ seq 1) rest acc1 dl-ns))))))))))
+
+;; Write n consecutive empty TLS 1.3 application-data records starting at seq.
+(def- write-empty-tls-recs ((fd i64) (cipher i64) (ck i64) (civ str) (seq i64) (n i64))
+    -> bool !io
+  (if (fx<= n 0) t
+    (progn
+      (net/acr-tcp-write-opt fd (raw-tls-seal cipher ck civ seq "") 4000)
+      (write-empty-tls-recs fd cipher ck civ (fx+ seq 1) (fx- n 1)))))
+
+;; Send one raw TLS 1.3 request via acr-tls-write and read full response until close_notify.
+(def- tls-exchange-one ((port i64) (pub str) (chunks (list str))) -> str (!io !fs-ro)
+  (let* ((c0 (tls/acr-tls-connect-opts "127.0.0.1" port "localhost"
+               (map 'pin pub 'alpn "http/1.1")))
+         (c1 (if (null c0) nil (write-tls-chunks c0 chunks))))
+    (if (null c1) ""
+      (let ((rd (tls/acr-tls-read c1 4000)))
+        (cond
+          ((null rd) "")
+          ((not (stringp (cdr rd))) (tls/acr-tls-close (car rd)) "")
+          (t (let ((out (cdr rd))) (tls/acr-tls-close (car rd)) out)))))))
+
+;; Regression: web.tls_split RFC 8446 5.4 empty records (+ cap), 64 KiB header, HEAD body.
+(def- test-tls-split-rfc-regress () -> bool (!io !fs-ro !actors !try)
+  (let* ((ck (tls/acr-tls-self-signed-cert)) (cert (car ck)) (key (cdr ck))
+         (pub0 (tls/acr-tls-cert-pubkey cert)) (pub (if (null pub0) "" pub0))
+         (ts-r (tsplit/tls-web-server-start 0 1 cert key
+                 (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                   (let ((b (match (wt/webreq-body req)
+                              ((wt/ReqEmpty) "") ((wt/ReqBytes s) s))))
+                     (wt/resp-text 200 (cat "ok:" b)))))))
+    (match ts-r
+      ((res/Err _) (chk "tls-rfc-start" nil))
+      ((res/Ok ts)
+       (let* ((port (tsplit/tls-web-server-port ts))
+              ;; 1. Empty TLS 1.3 record before GET head -> 200 OK
+              (r-ehead
+               (let ((c (tls/acr-tls-connect-pinned "127.0.0.1" port pub 5000)))
+                 (if (null c) ""
+                   (match c
+                     ((tls/TLSConnection fd _ _ civ _ siv _ _ _ _ _)
+                      (let* ((ci (tls/acr-tls-cipher c)) (sl (tls/acr-tls-dir-slots c))
+                             (k1 (at sl 1)) (k2 (at sl 2)))
+                        (net/acr-tcp-write-opt fd (raw-tls-seal ci k1 civ 0 "") 4000)
+                        (net/acr-tcp-write-opt fd
+                          (raw-tls-seal ci k1 civ 1
+                            "GET /a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                          4000)
+                        (let ((r (raw-tls-read-resp fd ci k2 siv 0 "" ""
+                                   (fx+ (net/acr-monotonic-ns) 4000000000))))
+                          (tls/acr-tls-close-scrub c) r)))))))
+              ;; 2. Empty TLS 1.3 record inside POST body -> 200 OK "ok:abcd"
+              (r-ebody
+               (let ((c (tls/acr-tls-connect-pinned "127.0.0.1" port pub 5000)))
+                 (if (null c) ""
+                   (match c
+                     ((tls/TLSConnection fd _ _ civ _ siv _ _ _ _ _)
+                      (let* ((ci (tls/acr-tls-cipher c)) (sl (tls/acr-tls-dir-slots c))
+                             (k1 (at sl 1)) (k2 (at sl 2)))
+                        (net/acr-tcp-write-opt fd
+                          (raw-tls-seal ci k1 civ 0
+                            (cat "POST /b HTTP/1.1\r\nHost: localhost\r\n"
+                                 "Content-Length: 4\r\nConnection: close\r\n\r\nab")) 4000)
+                        (net/acr-tcp-write-opt fd (raw-tls-seal ci k1 civ 1 "") 4000)
+                        (net/acr-tcp-write-opt fd (raw-tls-seal ci k1 civ 2 "cd") 4000)
+                        (let ((r (raw-tls-read-resp fd ci k2 siv 0 "" ""
+                                   (fx+ (net/acr-monotonic-ns) 4000000000))))
+                          (tls/acr-tls-close-scrub c) r)))))))
+              ;; 3. 17 consecutive empty TLS 1.3 records (>16 cap) -> 400 Bad Request
+              (r-eflood
+               (let ((c (tls/acr-tls-connect-pinned "127.0.0.1" port pub 5000)))
+                 (if (null c) ""
+                   (match c
+                     ((tls/TLSConnection fd _ _ civ _ siv _ _ _ _ _)
+                      (let* ((ci (tls/acr-tls-cipher c)) (sl (tls/acr-tls-dir-slots c))
+                             (k1 (at sl 1)) (k2 (at sl 2)))
+                        (write-empty-tls-recs fd ci k1 civ 0 17)
+                        (let ((r (raw-tls-read-resp fd ci k2 siv 0 "" ""
+                                   (fx+ (net/acr-monotonic-ns) 4000000000))))
+                          (tls/acr-tls-close-scrub c) r)))))))
+              (pfx "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close")
+              (h64k (build-exact-hdr pfx 65536 0 nil (len pfx)))
+              (h64k1 (build-exact-hdr pfx 65537 0 nil (len pfx)))
+              (r-64k (tls-exchange-one port pub (list (cat h64k "\r\n\r\n"))))
+              (r-64k1 (tls-exchange-one port pub (list (cat h64k1 "\r\n\r\n"))))
+              ;; 4. HEAD error replies omit body; GET 413 keeps body
+              (r-hd413 (tls-exchange-one port pub
+                (list (cat "HEAD /x HTTP/1.1\r\nHost: localhost\r\n"
+                           "Content-Length: 99999999\r\n\r\n"))))
+              (r-hd411 (tls-exchange-one port pub
+                (list (cat "HEAD /x HTTP/1.1\r\nHost: localhost\r\n"
+                           "Transfer-Encoding: chunked\r\n\r\n"))))
+              (hpfx "HEAD /x HTTP/1.1\r\nHost: localhost\r\nConnection: close")
+              (hh64k1 (build-exact-hdr hpfx 65537 0 nil (len hpfx)))
+              (r-hd431 (tls-exchange-one port pub
+                (list "HE" (cat (sub hh64k1 2 (len hh64k1)) "\r\n\r\n"))))
+              (r-gt413 (tls-exchange-one port pub
+                (list (cat "GET /x HTTP/1.1\r\nHost: localhost\r\n"
+                           "Content-Length: 99999999\r\n\r\n"))))
+              (_st (tsplit/tls-web-server-stop-deadline ts
+                     (fx+ (net/acr-monotonic-ns) 5000000000))))
+         (and (chk "tls-rfc empty-rec-head 200" (fx>= (string-find r-ehead "200 OK" 0) 0))
+              (chk "tls-rfc empty-rec-body 200"
+                (and (fx>= (string-find r-ebody "200 OK" 0) 0)
+                     (fx>= (string-find r-ebody "ok:abcd" 0) 0)))
+              (chk "tls-rfc empty-rec-flood 400" (fx>= (string-find r-eflood "400 Bad" 0) 0))
+              (chk "tls-rfc exact-65536 200" (fx>= (string-find r-64k "200 OK" 0) 0))
+              (chk "tls-rfc over-65537 431" (fx>= (string-find r-64k1 "431 " 0) 0))
+              (chk "tls-rfc HEAD-413 0-body"
+                (and (fx>= (string-find r-hd413 "413 " 0) 0) (fx= (resp-body-len r-hd413) 0)))
+              (chk "tls-rfc HEAD-411 0-body"
+                (and (fx>= (string-find r-hd411 "411 " 0) 0) (fx= (resp-body-len r-hd411) 0)))
+              (chk "tls-rfc HEAD-431 split 0-body"
+                (and (fx>= (string-find r-hd431 "431 " 0) 0) (fx= (resp-body-len r-hd431) 0)))
+              (chk "tls-rfc GET-413 has-body"
+                (and (fx>= (string-find r-gt413 "413 " 0) 0)
+                     (fx> (resp-body-len r-gt413) 0)))))))))
+
+;; Regression: web.server 64 KiB split headers, 408 hdr/body timeout vs 400 EOF, HEAD body.
+(def- test-http1-server-rfc-regress () -> bool (!io !fs-ro !actors !try)
+  (let* ((opts (srv/make-webserveropts 1 16 150 300 150 1024 (wt/default-socket-budget) (map)))
+         (ws-r (srv/web-server-start-opts 0
+                 (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                   (wt/resp-text 200 "ok"))
+                 opts)))
+    (match ws-r
+      ((res/Err _) (chk "srv-rfc-start" nil))
+      ((res/Ok ws)
+       (let* ((port (srv/webserver-port ws))
+              (pfx "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close")
+              (h64k (build-exact-hdr pfx 65536 0 nil (len pfx)))
+              (h64k1 (build-exact-hdr pfx 65537 0 nil (len pfx)))
+              (r-1p (tcp-probe-split port (cat h64k "\r\n\r\n") "" 0 2000))
+              (r-2p (tcp-probe-split port h64k "\r\n\r\n" 20 2000))
+              (r-ov (tcp-probe-split port (cat h64k1 "\r\n\r\n") "" 0 2000))
+              (r-htmo (tcp-probe-split port
+                "GET /slow HTTP/1.1\r\nHost: localhost\r\n" "" 0 1500))
+              (r-btmo (tcp-probe-split port
+                (cat "POST /b HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Length: 10\r\n\r\nhi") "" 0 1500))
+              (r-hd413 (tcp-probe-split port
+                "HEAD /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\n\r\n"
+                "" 0 1500))
+              (r-hd411 (tcp-probe-split port
+                "HEAD /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "" 0 1500))
+              (r-hd408 (tcp-probe-split port
+                (cat "HEAD /b HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Length: 10\r\n\r\nhi") "" 0 1500))
+              (hpfx "HEAD /x HTTP/1.1\r\nHost: localhost\r\nConnection: close")
+              (hh64k1 (build-exact-hdr hpfx 65537 0 nil (len hpfx)))
+              (r-hd431 (tcp-probe-split port "HE" (cat (sub hh64k1 2 (len hh64k1)) "\r\n\r\n")
+                         10 2000))
+              (r-gt413 (tcp-probe-split port
+                "GET /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\n\r\n"
+                "" 0 1500))
+              (_st (srv/web-server-stop ws)))
+         (and (chk "srv-rfc exact-65536 1-pkt 200" (fx>= (string-find r-1p "200 OK" 0) 0))
+              (chk "srv-rfc exact-65536 2-pkt 200" (fx>= (string-find r-2p "200 OK" 0) 0))
+              (chk "srv-rfc over-65537 431" (fx>= (string-find r-ov "431 " 0) 0))
+              (chk "srv-rfc hdr-timeout 408" (fx>= (string-find r-htmo "408 " 0) 0))
+              (chk "srv-rfc body-timeout 408" (fx>= (string-find r-btmo "408 " 0) 0))
+              (chk "srv-rfc HEAD-413 0-body"
+                (and (fx>= (string-find r-hd413 "413 " 0) 0) (fx= (resp-body-len r-hd413) 0)))
+              (chk "srv-rfc HEAD-411 0-body"
+                (and (fx>= (string-find r-hd411 "411 " 0) 0) (fx= (resp-body-len r-hd411) 0)))
+              (chk "srv-rfc HEAD-408 0-body"
+                (and (fx>= (string-find r-hd408 "408 " 0) 0) (fx= (resp-body-len r-hd408) 0)))
+              (chk "srv-rfc HEAD-431 split 0-body"
+                (and (fx>= (string-find r-hd431 "431 " 0) 0) (fx= (resp-body-len r-hd431) 0)))
+              (chk "srv-rfc GET-413 has-body"
+                (and (fx>= (string-find r-gt413 "413 " 0) 0)
+                     (fx> (resp-body-len r-gt413) 0)))))))))
+
 (def main () -> i64 (!io !fs-ro !actors !try)
   (if (and (test-qpack-huff)
            (test-http1-live)
@@ -678,6 +935,8 @@
            (test-datapool-si-lease-insert)
            (test-tls-alpn-live)
            (test-tls-read-head-fragmented)
+           (test-tls-split-rfc-regress)
+           (test-http1-server-rfc-regress)
            (test-tls-shutdown-drain-o1)
            (test-alnr-live)
            (test-admission-lease-cdc)
