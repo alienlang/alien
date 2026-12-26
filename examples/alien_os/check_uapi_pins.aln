@@ -32,7 +32,7 @@
         "(O_RDWR|O_CLOEXEC)==524290" "ENOENT==2" "EINTR==4" "EAGAIN==11" "EINVAL==22" "SIGALRM==14"
         "SIG_BLOCK==0" "SIG_SETMASK==2" "AT_FDCWD==-100"))
 
-;; Syscall numbers and libtpms callback-table layout and signatures used by stage1_kvm_vmm_{sys,tpm,main}.aln.
+;; Syscall numbers and libtpms callback-table layout and signatures used by stage1_kvm_vmm_sys.als and stage1_kvm_vmm_{tpm,main}.aln.
 (def- stage1-pins () -> (list str)
   (append (kvm-pins)
     (list "SYS_ioctl==16" "SYS_openat==257" "SYS_rt_sigprocmask==14" "SYS_rt_sigtimedwait==128"

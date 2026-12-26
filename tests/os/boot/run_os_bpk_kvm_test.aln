@@ -250,8 +250,8 @@
                       (cons "compile stage1_kvm_entry.S" (list gcc-p "-c" "-Wa,--fatal-warnings" (sh/path-join bdir "stage1_kvm_entry.S") "-o" ent-obj))
                       (cons "link stage1_guest.elf" (list ld-p "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib" "-z" "max-page-size=0x1000" ent-obj s1-obj "-o" gst-elf))
                       (cons "compile stage1_kvm_vmm_main.aln" (list alien "-O2" "--strict-types" "--lib-dir" bdir "--out-obj" vmm-obj "--file" (sh/path-join bdir "stage1_kvm_vmm_main.aln")))
-                      (cons "compile stage1_kvm_vmm_sys.aln" (list alien "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "-O2" "--verify-ir" "--file" (sh/path-join bdir "stage1_kvm_vmm_sys.aln") "--out-obj" sys-obj "--emit-mir" sys-mir))
-                      (cons "verify stage1_kvm_vmm_sys.aln" (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--allow-syscall" "--target" "x86-64-linux" "--air-file" sys-mir "--obj-file" sys-obj))
+                      (cons "compile stage1_kvm_vmm_sys.als" (list alien "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "-O2" "--verify-ir" "--file" (sh/path-join bdir "stage1_kvm_vmm_sys.als") "--out-obj" sys-obj "--emit-mir" sys-mir))
+                      (cons "verify stage1_kvm_vmm_sys.als" (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--allow-syscall" "--target" "x86-64-linux" "--air-file" sys-mir "--obj-file" sys-obj))
                       (cons "link stage1_kvm_vmm" (list gcc-p vmm-obj sys-obj lib-f "-lcrypto" "-lm" "-o" vmm-bin))))))
     (if (fx= (len err) 0) (vec t vmm-bin gst-elf "") (vec nil "" "" err))))
 

@@ -380,20 +380,20 @@
          (m0 (preload-bfs root roots (map))))
     (put (put m0 "@stage1" (append s1-i (list "os.keystore_tpm_s1"))) "@bpk_wasm" w-i)))
 
-;; True iff relative path rel (e.g. "foo/bar.aln" or "mod.aln") shadows a dotted/plain module name in closed.
+;; True iff relative path rel (e.g. "foo/bar.aln" or "mod.als") shadows a dotted/plain module name in closed.
 (def- rel-shadows-p ((rel str) (closed (list str))) -> bool
-  (if (not (s/ends-with rel ".aln")) nil
+  (if (not (or (s/ends-with rel ".aln") (s/ends-with rel ".als"))) nil
     (let* ((stem (sub rel 0 (fx- (len rel) 4)))
            (dotted (s/replace-all stem "/" ".")))
       (mem-s dotted closed))))
 
-;; Verify no .aln file anywhere under dir (matching compiler dotted-path resolution) shadows any module in closed (or outside allowed).
+;; Verify no .aln/.als file anywhere under dir (matching compiler dotted-path resolution) shadows any module in closed (or outside allowed).
 (def- dir-no-shadow-p ((dir str) (closed (list str)) (allowed (list str))) -> bool (!exec)
-  (let ((r (sh/exec-cmd (list "find" dir "-type" "f" "-name" "*.aln" "-printf" "%P\n") "")))
+  (let ((r (sh/exec-cmd (list "find" dir "-type" "f" "(" "-name" "*.aln" "-o" "-name" "*.als" ")" "-printf" "%P\n") "")))
     (if (not (fx= (at r 0) 0)) nil
       (check-dir-names (s/split-lines (at r 1)) closed allowed))))
 
-;; Helper loop verifying no relative .aln path in ls shadows any module in closed (and stays within allowed if non-empty).
+;; Helper loop verifying no relative .aln/.als path in ls shadows any module in closed (and stays within allowed if non-empty).
 (def- check-dir-names ((ls (list str)) (closed (list str)) (allowed (list str))) -> bool
   (if (null ls) t
     (let ((rel (s/trim (car ls))))
@@ -415,7 +415,7 @@
          (no-s1-sh (dir-no-shadow-p (sh/path-join root "examples/alien_os/boot_stage1") (car s1-cl)
                      (list "stage1.aln" "stage1_test.aln" "stage1_kvm_leaves.aln"
                            "stage1_kvm_vmm_cli.aln" "stage1_kvm_vmm_elf.aln"
-                           "stage1_kvm_vmm_main.aln" "stage1_kvm_vmm_sys.aln"
+                           "stage1_kvm_vmm_main.aln" "stage1_kvm_vmm_sys.als"
                            "stage1_kvm_vmm_tpm.aln")))
          (no-w-sh (dir-no-shadow-p (sh/path-join root "examples/alien_os") (car w-cl) nil))
          (ok t)

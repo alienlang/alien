@@ -385,7 +385,7 @@
       (s3-ok (cat "AArch64 " opt " atomic-cas-u64! + call-leaf + a64-svc0")
         (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--verify-ir" "--file" cas-src "--out-obj" (cat dir "/cas" opt ".o")) "")
       (s3-ok (cat "AArch64 " opt " t0_freestanding_leaves --allow-syscall --verify-ir")
-        (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--verify-ir" "--file" "examples/alien_os/hal/t0_freestanding_leaves.aln" "--out-obj" (cat dir "/t0" opt ".o")) "")
+        (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--verify-ir" "--file" "examples/alien_os/hal/t0_freestanding_leaves.als" "--out-obj" (cat dir "/t0" opt ".o")) "")
       (s3-ok (cat "AArch64 " opt " a64_os_ipc_leaves --allow-syscall --verify-ir")
         (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--verify-ir" "--file" "examples/alien_os/unified_a64/a64_os_ipc_leaves.als" "--out-obj" (cat dir "/ipc" opt ".o")) "")
       (s3-r1-a64-mask-loop dir cas-src (cdr opts)))))

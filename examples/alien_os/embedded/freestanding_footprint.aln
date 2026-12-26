@@ -121,7 +121,7 @@
 
 ;; Wrap the exact encoded probe leaf in a sized ELF relocatable and retain its verified MIR dump.
 (def- emit-leaf ((root str) (dir str) (alien str) (x64 bool)) -> str (!fs-ro !fs !exec)
-  (let* ((src (source-path root "audit_probe.aln")) (verify (sh/path-join root "build/alien-ir-verify"))
+  (let* ((src (source-path root "audit_probe.als")) (verify (sh/path-join root "build/alien-ir-verify"))
          (tgt (if x64 "x86-64-none" "aarch64-none"))
          (raw (sh/path-join dir "probe.bin")) (sym-path (sh/path-join dir "probe.symmap.json"))
          (mir (sh/path-join dir "probe.mir")) (wrapper (sh/path-join dir "probe.S"))
@@ -244,7 +244,7 @@
     (if (equal alien "") t
       (write-file (sh/path-join out "inputs.json")
         (cat (json/stringify
-               (map "fixture_sources" (source-digests root (list "audit_probe.aln" "result.inc"
+               (map "fixture_sources" (source-digests root (list "audit_probe.als" "result.inc"
                                                                 "start_x64.S" "start_a64.S" "image.ld") (map))
                     "alien_cli" (tools/tool-manifest alien nil)
                     "compiler" (tools/tool-manifest (sh/path-join root "build/alien-compiler") nil))) "\n")))
@@ -278,7 +278,7 @@
     (let* ((dir (new-directory (sh/path-join out (cat target "_t0"))))
            (x64 (target-x64 target))
            (tgt (if x64 "x86-64-none" "aarch64-none"))
-           (src (source-path root "t0_leaves.aln"))
+           (src (source-path root "t0_leaves.als"))
            (verify (sh/path-join root "build/alien-ir-verify"))
            (mir (sh/path-join dir "t0.mir"))
            (raw-bin (sh/path-join dir "t0.bin"))
