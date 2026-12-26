@@ -349,7 +349,10 @@
       (list "bench/verify/pdf_checked/PdfCheckedProof.lean"))
     (suite-entry "arrow-ipc-checked" "roots" "typed" (list "bench/verify/arrow_ipc_checked/ArrowIpcCheckedExtracted.lean")
       (list "lib/arrow_ipc_checked.aln" "bench/verify/arrow_ipc_checked/arrow_ipc_roots.txt")
-      (list "bench/verify/arrow_ipc_checked/ArrowIpcCheckedProof.lean"))))
+      (list "bench/verify/arrow_ipc_checked/ArrowIpcCheckedProof.lean"))
+    (suite-entry "ldap-checked" "roots" "typed" (list "bench/verify/ldap_checked/LdapCheckedExtracted.lean")
+      (list "lib/checked_mods/ldap_checked.aln" "bench/verify/ldap_checked/ldap_roots.txt")
+      (list "bench/verify/ldap_checked/LdapCheckedProof.lean"))))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)

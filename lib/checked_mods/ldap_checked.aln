@@ -1,0 +1,550 @@
+;;; RFC 4511 LDAPv3 checked binary wire codec (strict definite BER subset).
+;;; Clean-room checked-wire pattern inspired by https://github.com/anthropics/rattle.
+;;; Supported ops: BindRequest/BindResponse, UnbindRequest, SearchRequest/SearchResultDone,
+;;; DeleteRequest, AbandonRequest, ExtendedRequest/ExtendedResponse (+ optional [0] Controls).
+;;; Excluded ops/features: SearchResultEntry, Add/Modify/ModifyDN/Compare, SearchResultReference,
+;;; IntermediateResponse, RFC 4511 Appendix A extension resultCodes, unknown trailing SEQUENCE extensions.
+;;; Scope: referral [3] is syntactic (not cross-checked vs resultCode=10); LDAPString/LDAPDN are raw
+;;; OCTET STRINGs (UTF-8 is not validated; FLAG-NO-NUL-DN enforces embedded 0x00 rejection on DNs).
+;;; Zero-alloc steady-state on `&u8-vec` (`--caps none --strict-types`), exclusive `[p, end)`.
+;;; 8-slot metadata `!i64-vec`: [rc, msgs, bytes, last-op, last-id, last-code, controls, filters].
+;;; Failure rejects the stream (`rc < 0`) and atomically rolls back slots 1..7 to accepted prefix.
+;;; Errors: 0 OK, -1 args, -2 span/outer/max-msg, -3 BER len, -4 int/enum/bool, -5 op/struct,
+;;; -6 Bind/auth, -7 Search/Filter/attrs, -8 Controls/OID, -9 policy, -10 budget/depth.
+(module ldap_checked
+  (export FLAG-STRICT-LEN FLAG-STRICT-V3 FLAG-NO-NUL-DN FLAG-NO-UNAUTH-SIMPLE FLAG-STRICT-DEFAULT-BOOL
+          ldap-meta-new ldap-meta-rc ldap-len-size ldap-len-hdr-size ldap-read-len ldap-int-size
+          ldap-read-int ldap-oid-valid? ldap-result-code-valid? ldap-validate-into ldap-validate
+          ldap-encode-len ldap-encode-int ldap-encode-tlv ldap-encode-bind-simple ldap-encode-bind-sasl
+          ldap-encode-unbind ldap-encode-filter-present ldap-encode-filter-eq ldap-encode-search
+          ldap-encode-delete ldap-encode-abandon ldap-encode-extended ldap-encode-control ldap-wrap-controls)
+
+  ;; Enforce canonical minimal definite BER lengths (reject overlong multi-byte lengths).
+  (def FLAG-STRICT-LEN () -> i64 1)
+
+  ;; Require LDAPv3 (`version == 3`) in BindRequest; otherwise allow versions 2..3.
+  (def FLAG-STRICT-V3 () -> i64 2)
+
+  ;; Reject embedded NUL (`0x00`) octets inside LDAPDN fields.
+  (def FLAG-NO-NUL-DN () -> i64 4)
+
+  ;; Reject unauthenticated simple BindRequest (non-empty DN with empty password).
+  (def FLAG-NO-UNAUTH-SIMPLE () -> i64 8)
+
+  ;; Reject explicit DEFAULT FALSE (`0x00`) BOOLEAN on Control.criticality / dnAttributes.
+  (def FLAG-STRICT-DEFAULT-BOOL () -> i64 16)
+
+  ;; Test a single bit in a policy bitmask.
+  (def- bit? ((v i64) (mask i64)) -> bool (not (= (fxand v mask) 0)))
+
+  ;; Total bounded byte load for Lean typed extraction.
+  (def- oct ((b &u8-vec) (i i64)) -> i64 (if (and (>= i 0) (< i (u8-vec-len b))) (u8-vec-ref b i) 0))
+
+  ;; Total bounded metadata slot load.
+  (def- slot ((m &i64-vec) (i i64)) -> i64 (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounded metadata slot store.
+  (def- store ((m !i64-vec) (i i64) (x i64)) -> !i64-vec (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i x) m))
+
+  ;; Total bounded byte store.
+  (def- emit ((d !u8-vec) (i i64) (x i64)) -> !u8-vec (if (and (>= i 0) (< i (u8-vec-len d)) (>= x 0) (<= x 255)) (u8-vec-set d i x) d))
+
+  ;; Allocate an 8-slot metadata vector once outside the validation loop.
+  (def ldap-meta-new () -> !i64-vec (i64-vec-make 8 0))
+
+  ;; Return the validation result code; undersized metadata always reports -1.
+  (def ldap-meta-rc ((m &i64-vec)) -> i64 (if (< (i64-vec-len m) 8) -1 (slot m 0)))
+
+  ;; Update slot 0 (status code / scratch cursor).
+  (def- status ((m !i64-vec) (rc i64)) -> !i64-vec (store m 0 rc))
+
+  ;; Overwrite all 8 metadata slots while leaving any caller tail slots intact.
+  (def- result ((m !i64-vec) (rc i64) (msgs i64) (bytes i64) (op i64) (id i64) (code i64) (ctrls i64) (flts i64)) -> !i64-vec
+    (store (store (store (store (store (store (store (status m rc) 1 msgs) 2 bytes) 3 op) 4 id) 5 code) 6 ctrls) 7 flts))
+
+  ;; Minimal canonical BER definite length header width (1..5), or -3 if out of [0, 2^31-1].
+  (def ldap-len-size ((v i64)) -> i64
+    (cond ((< v 0) -3) ((< v 128) 1) ((< v 256) 2) ((< v 65536) 3)
+          ((< v 16777216) 4) ((<= v 2147483647) 5) (t -3)))
+
+  ;; Decode the 31-bit value of a validated definite BER length header at `b[p]`.
+  (def- len-val ((b &u8-vec) (p i64)) -> i64
+    (let ((b0 (oct b p)))
+      (if (< b0 128) b0
+        (let ((k (- b0 128)) (f0 (oct b (+ p 1))))
+          (cond ((= k 1) f0) ((= k 2) (+ (* f0 256) (oct b (+ p 2))))
+                ((= k 3) (+ (+ (* f0 65536) (* (oct b (+ p 2)) 256)) (oct b (+ p 3))))
+                (t (+ (+ (+ (* f0 16777216) (* (oct b (+ p 2)) 65536))
+                         (* (oct b (+ p 3)) 256)) (oct b (+ p 4)))))))))
+
+  ;; Validate a definite BER length at `b[p..end)`, returning header width (1..5) or -3.
+  (def ldap-len-hdr-size ((b &u8-vec) (p i64) (end i64) (strict bool)) -> i64
+    (if (or (< p 0) (< end p) (> end (u8-vec-len b)) (= p end)) -3
+      (let ((b0 (oct b p)))
+        (cond ((< b0 128) (if (> b0 (- end (+ p 1))) -3 1))
+              ((or (= b0 128) (= b0 255)) -3)
+              (t (let ((k (- b0 128)))
+                   (if (or (> k 4) (< (- end (+ p 1)) k)) -3
+                     (let ((f0 (oct b (+ p 1))))
+                       (if (or (and (= k 4) (>= f0 128)) (and strict (= f0 0))) -3
+                         (let ((v (len-val b p)) (nx (+ (+ p 1) k)))
+                           (if (or (and strict (< v 128)) (> v (- end nx))) -3 (+ 1 k))))))))))))
+
+  ;; Decode a definite BER length value at `b[p..end)`, returning [0, 2^31-1] or -3.
+  (def ldap-read-len ((b &u8-vec) (p i64) (end i64) (strict bool)) -> i64 (if (< (ldap-len-hdr-size b p end strict) 0) -3 (len-val b p)))
+
+  ;; Minimal two's-complement BER INTEGER content width (1..4) for [0, 2^31-1], or -4.
+  (def ldap-int-size ((v i64)) -> i64
+    (cond ((or (< v 0) (> v 2147483647)) -4) ((< v 128) 1) ((< v 32768) 2) ((< v 8388608) 3) (t 4)))
+
+  ;; Decode minimal non-negative two's-complement BER INTEGER content `b[s..s+n)`, or -4.
+  (def- read-uint31 ((b &u8-vec) (s i64) (n i64)) -> i64
+    (if (or (< n 1) (> n 4) (< s 0) (> n (- (u8-vec-len b) s))) -4
+      (let ((b0 (oct b s)))
+        (cond ((>= b0 128) -4) ((= n 1) b0)
+              (t (let ((b1 (oct b (+ s 1))))
+                   (cond ((and (= b0 0) (< b1 128)) -4) ((= n 2) (+ (* b0 256) b1))
+                         ((= n 3) (+ (+ (* b0 65536) (* b1 256)) (oct b (+ s 2))))
+                         (t (+ (+ (+ (* b0 16777216) (* b1 65536))
+                                  (* (oct b (+ s 2)) 256)) (oct b (+ s 3)))))))))))
+
+  ;; Decode a full BER INTEGER/ENUMERATED TLV with expected `tag` at `b[p..end)`.
+  (def ldap-read-int ((b &u8-vec) (p i64) (end i64) (tag i64) (strict bool)) -> i64
+    (if (or (< p 0) (< end p) (> end (u8-vec-len b)) (= p end) (not (= (oct b p) tag))) -4
+      (let ((h (ldap-len-hdr-size b (+ p 1) end strict)))
+        (if (< h 0) -3 (read-uint31 b (+ (+ p 1) h) (len-val b (+ p 1)))))))
+
+  ;; Advance past a validated TLV header at `b[p..end)` when tag matches, else `err-tag`.
+  (def- tlv-stop ((b &u8-vec) (p i64) (end i64) (tag i64) (strict bool) (err-tag i64)) -> i64
+    (if (or (< p 0) (>= p end) (not (= (oct b p) tag))) err-tag
+      (let ((h (ldap-len-hdr-size b (+ p 1) end strict)))
+        (if (< h 0) -3 (+ (+ (+ p 1) h) (len-val b (+ p 1)))))))
+
+  ;; Content start offset of a TLV whose header at `b[p]` has already been validated.
+  (def- tlv-start ((b &u8-vec) (p i64)) -> i64 (let ((b0 (oct b (+ p 1)))) (if (< b0 128) (+ p 2) (+ (+ p 2) (- b0 128)))))
+
+  ;; Scan `b[p..end)` for an embedded NUL (`0x00`) byte.
+  (def- has-nul? ((b &u8-vec) (p i64) (end i64) (fuel i64)) -> bool
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((>= p end) nil) ((<= fuel 0) nil) ((= (oct b p) 0) t) (t (has-nul? b (+ p 1) end (- fuel 1)))))
+
+  ;; Enforce FLAG-NO-NUL-DN on a validated DN content slice `b[s..stop)`.
+  (def- check-dn ((b &u8-vec) (s i64) (stop i64) (f i64)) -> i64
+    (cond
+      ((or (<= stop s) (not (bit? f (FLAG-NO-NUL-DN)))) 0)
+      ((has-nul? b s stop (- stop s)) -9)
+      (t 0)))
+
+  ;; Validate an OCTET STRING LDAPDN TLV at `b[p..end)`, returning stop offset or error.
+  (def- scan-dn ((b &u8-vec) (p i64) (end i64) (strict bool) (f i64) (err-tag i64)) -> i64
+    (let ((stop (tlv-stop b p end 4 strict err-tag)))
+      (if (< stop 0) stop (let ((rc (check-dn b (tlv-start b p) stop f))) (if (< rc 0) rc stop)))))
+
+  ;; Validate a strict canonical BER BOOLEAN (`0x00`/`0xFF`); optionally reject `0x00` (-9).
+  (def- scan-bool ((b &u8-vec) (p i64) (end i64) (tag i64) (strict bool) (no-false bool) (err-tag i64)) -> i64
+    (let ((stop (tlv-stop b p end tag strict err-tag)))
+      (if (< stop 0) stop
+        (let ((s (tlv-start b p)))
+          (if (not (= (- stop s) 1)) -4
+            (let ((v (oct b s))) (cond ((= v 255) stop) ((= v 0) (if no-false -9 stop)) (t -4))))))))
+
+  ;; Scan RFC 4512 numericoid (`number 1*(DOT number)`) in `b[p..end)`.
+  (def- oid-loop ((b &u8-vec) (p i64) (end i64) (arc i64) (dots i64) (fuel i64)) -> bool
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((= p end) (and (> arc 0) (>= dots 1))) ((<= fuel 0) nil)
+          (t (let ((c (oct b p)))
+               (cond ((= c 46) (if (= arc 0) nil (oid-loop b (+ p 1) end 0 (+ dots 1) (- fuel 1))))
+                     ((or (< c 48) (> c 57)) nil)
+                     ((= arc 0) (oid-loop b (+ p 1) end (if (= c 48) 1 2) dots (- fuel 1)))
+                     ((= arc 1) nil) (t (oid-loop b (+ p 1) end 2 dots (- fuel 1))))))))
+
+  ;; True iff `b[s..stop)` is a non-empty dotted ASCII numericoid (RFC 4512 section 1.4).
+  (def ldap-oid-valid? ((b &u8-vec) (s i64) (stop i64)) -> bool (if (or (< s 0) (<= stop s) (> stop (u8-vec-len b))) nil (oid-loop b s stop 0 0 (- stop s))))
+
+  ;; RFC 4511 section 4.1.9 exact defined LDAPResult.resultCode set in [0, 80].
+  (def ldap-result-code-valid? ((r i64)) -> bool
+    (or (and (>= r 0) (<= r 8)) (and (>= r 10) (<= r 14)) (and (>= r 16) (<= r 21))
+        (and (>= r 32) (<= r 34)) (= r 36) (and (>= r 48) (<= r 54))
+        (and (>= r 64) (<= r 69)) (= r 71) (= r 80)))
+
+  ;; Validate a sequence of non-empty `0x04` strings (Referrals `min-n=1`, Attributes `min-n=0`).
+  (def- str-seq-loop ((b &u8-vec) (p i64) (end i64) (strict bool) (min-n i64) (n i64) (err i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((= p end) (if (>= n min-n) 0 err)) ((<= fuel 0) err)
+          (t (let ((stop (tlv-stop b p end 4 strict err)))
+               (cond ((< stop 0) stop) ((= (tlv-start b p) stop) err)
+                     (t (str-seq-loop b stop end strict min-n (+ n 1) err (- fuel 1))))))))
+
+  ;; Validate LDAPResult components at `b[p..end)`, storing resultCode in slot 5.
+  (def- ldap-result ((b &u8-vec) (p i64) (end i64) (strict bool) (f i64) (m !i64-vec)) -> !i64-vec
+    (let ((code (ldap-read-int b p end 10 strict)))
+      (cond ((< code 0) (status m code)) ((not (ldap-result-code-valid? code)) (status m -4))
+            (t (let* ((p1 (tlv-stop b p end 10 strict -4)) (p2 (scan-dn b p1 end strict f -5))
+                      (p3 (if (< p2 0) p2 (tlv-stop b p2 end 4 strict -5))) ((a !i64-vec) (store m 5 code)))
+                 (if (or (< p3 0) (= p3 end) (not (= (oct b p3) 163))) (status a p3)
+                   (let ((rstop (tlv-stop b p3 end 163 strict -5)))
+                     (if (< rstop 0) (status a rstop)
+                       (let* ((rs (tlv-start b p3)) (rn (- rstop rs)))
+                         (if (<= rn 0) (status a -5)
+                           (let ((rc (str-seq-loop b rs rstop strict 1 0 -5 rn)))
+                             (status a (if (< rc 0) rc rstop)))))))))))))
+
+  ;; Validate BindRequest (`0x60`): version (2..3 / strict 3), name (DN), simple/sasl auth.
+  (def- bind-req ((b &u8-vec) (p i64) (end i64) (strict bool) (f i64)) -> i64
+    (let ((ver (ldap-read-int b p end 2 strict)))
+      (cond
+        ((< ver 0) ver)
+        ((or (< ver 2) (> ver 3)) -6)
+        ((and (= ver 2) (bit? f (FLAG-STRICT-V3))) -9)
+        (t
+         (let* ((p1 (tlv-stop b p end 2 strict -4))
+                (p2 (scan-dn b p1 end strict f -6)))
+           (cond
+             ((< p2 0) p2)
+             ((>= p2 end) -6)
+             ((= (oct b p2) 128)
+              (let ((stop (tlv-stop b p2 end 128 strict -6)))
+                (cond ((< stop 0) stop) ((not (= stop end)) -6)
+                      ((and (> p2 (tlv-start b p1)) (= (tlv-start b p2) stop)
+                            (bit? f (FLAG-NO-UNAUTH-SIMPLE))) -9) (t 0))))
+             ((= (oct b p2) 163)
+              (let ((stop (tlv-stop b p2 end 163 strict -6)))
+                (cond
+                  ((< stop 0) stop)
+                  ((not (= stop end)) -6)
+                  (t
+                   (let* ((ms (tlv-start b p2)) (m1 (tlv-stop b ms stop 4 strict -6)))
+                     (cond ((< m1 0) m1) ((= m1 stop) 0)
+                           (t (let ((m2 (tlv-stop b m1 stop 4 strict -6)))
+                                (cond ((< m2 0) m2) ((= m2 stop) 0) (t -6))))))))))
+             (t -6)))))))
+
+  ;; Validate non-empty SubstringFilter choices with RFC 4511 order: [initial] any* [final].
+  (def- substr-loop ((b &u8-vec) (p i64) (end i64) (strict bool) (stage i64) (n i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((= p end) (if (> n 0) 0 -7)) ((<= fuel 0) -7)
+          (t (let* ((tag (oct b p))
+                    (next (cond ((and (= tag 128) (= stage 0)) 1) ((and (= tag 129) (<= stage 1)) 1)
+                                ((and (= tag 130) (<= stage 1)) 2) (t -7))))
+               (if (< next 0) -7
+                 (let ((stop (tlv-stop b p end tag strict -7)))
+                   (if (< stop 0) stop (substr-loop b stop end strict next (+ n 1) (- fuel 1)))))))))
+
+  ;; Validate MatchingRuleAssertion (`0xA9`): [1] matchingRule?, [2] type?, [3] matchValue, [4] dnAttributes?.
+  (def- filter-ext ((b &u8-vec) (s i64) (stop i64) (strict bool) (f i64)) -> i64
+    (let* ((has-mr (and (< s stop) (= (oct b s) 129))) (p1 (if has-mr (tlv-stop b s stop 129 strict -7) s)))
+      (cond ((< p1 0) p1) ((and has-mr (= (tlv-start b s) p1)) -7)
+            (t (let* ((has-ty (and (< p1 stop) (= (oct b p1) 130))) (p2 (if has-ty (tlv-stop b p1 stop 130 strict -7) p1)))
+                 (cond ((< p2 0) p2) ((and has-ty (= (tlv-start b p1) p2)) -7) ((and (not has-mr) (not has-ty)) -7)
+                       (t (let ((p3 (tlv-stop b p2 stop 131 strict -7)))
+                            (cond ((< p3 0) p3) ((= p3 stop) 0)
+                                  (t (let ((p4 (scan-bool b p3 stop 132 strict (bit? f (FLAG-STRICT-DEFAULT-BOOL)) -7)))
+                                       (cond ((< p4 0) p4) ((= p4 stop) 0) (t -7)))))))))))))
+
+  ;; Dispatch a non-recursive leaf Filter TLV (`0xA3`, `0xA4`, `0xA5`, `0xA6`, `0x87`, `0xA8`, `0xA9`).
+  (def- filter-leaf ((b &u8-vec) (tag i64) (s i64) (stop i64) (strict bool) (f i64)) -> i64
+    (cond
+      ((or (= tag 163) (= tag 165) (= tag 166) (= tag 168))
+       (let ((p1 (tlv-stop b s stop 4 strict -7)))
+         (cond ((< p1 0) p1) ((= (tlv-start b s) p1) -7)
+               (t (let ((p2 (tlv-stop b p1 stop 4 strict -7))) (cond ((< p2 0) p2) ((= p2 stop) 0) (t -7)))))))
+      ((= tag 164)
+       (let ((p1 (tlv-stop b s stop 4 strict -7)))
+         (cond ((< p1 0) p1) ((= (tlv-start b s) p1) -7)
+               (t (let ((p2 (tlv-stop b p1 stop 48 strict -7)))
+                    (cond ((< p2 0) p2) ((not (= p2 stop)) -7)
+                          (t (let* ((cs (tlv-start b p1)) (cn (- p2 cs)))
+                               (if (<= cn 0) -7 (substr-loop b cs p2 strict 0 0 cn))))))))))
+      ((= tag 135) (if (> stop s) 0 -7))
+      ((= tag 169) (filter-ext b s stop strict f))
+      (t -7)))
+
+  ;; Bounded recursive Filter validator (single function handles root, NOT, AND, and OR).
+  (def- filter-seq ((b &u8-vec) (p i64) (end i64) (depth i64) (max-depth i64) (strict bool)
+                    (f i64) (exact-one bool) (count i64) (fuel i64)) -> i64
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond
+      ((< count 0) count)
+      ((= p end) (if (> count 0) count -7))
+      ((<= fuel 0) -7)
+      ((> depth max-depth) -10)
+      (t (let ((tag (oct b p)) (h (ldap-len-hdr-size b (+ p 1) end strict)))
+           (if (< h 0) -3
+             (let* ((s (+ (+ p 1) h)) (stop (+ s (len-val b (+ p 1)))))
+               (if (and exact-one (not (= stop end))) -7
+                 (let ((sub (if (or (= tag 160) (= tag 161) (= tag 162))
+                              (filter-seq b s stop (+ depth 1) max-depth strict f (= tag 162) 0 (- fuel 1))
+                              (let ((rc (filter-leaf b tag s stop strict f))) (if (< rc 0) rc 0)))))
+                   (filter-seq b stop end depth max-depth strict f exact-one
+                               (if (< sub 0) sub (+ (+ count 1) sub)) (- fuel 1))))))))))
+
+  ;; Validate SearchRequest (`0x63`): baseObject, scope, derefAliases, limits, typesOnly, filter, attrs.
+  (def- search-req ((b &u8-vec) (p i64) (end i64) (max-depth i64) (strict bool) (f i64) (m !i64-vec)) -> !i64-vec
+    (let* ((p1 (scan-dn b p end strict f -7)) (scope (if (< p1 0) p1 (ldap-read-int b p1 end 10 strict)))
+           (p2 (if (or (< scope 0) (> scope 2)) (if (< scope 0) scope -4) (tlv-stop b p1 end 10 strict -4)))
+           (deref (if (< p2 0) p2 (ldap-read-int b p2 end 10 strict)))
+           (p3 (if (or (< deref 0) (> deref 3)) (if (< deref 0) deref -4) (tlv-stop b p2 end 10 strict -4)))
+           (slim (if (< p3 0) p3 (ldap-read-int b p3 end 2 strict)))
+           (p4 (if (< slim 0) slim (tlv-stop b p3 end 2 strict -4)))
+           (tlim (if (< p4 0) p4 (ldap-read-int b p4 end 2 strict)))
+           (p5 (if (< tlim 0) tlim (tlv-stop b p4 end 2 strict -4)))
+           (p6 (if (< p5 0) p5 (scan-bool b p5 end 1 strict nil -4))))
+      (cond ((< p6 0) (status m p6)) ((>= p6 end) (status m -7))
+            (t (let ((h (ldap-len-hdr-size b (+ p6 1) end strict)))
+                 (if (< h 0) (status m -3)
+                   (let* ((fstop (+ (+ (+ p6 1) h) (len-val b (+ p6 1)))) (fn (- fstop p6))
+                          (nodes (if (< fn 0) -3 (filter-seq b p6 fstop 1 max-depth strict f t 0 fn))))
+                     (if (< nodes 0) (status m nodes)
+                       (let ((astop (tlv-stop b fstop end 48 strict -7)))
+                         (cond ((< astop 0) (status m astop)) ((not (= astop end)) (status m -7))
+                               (t (let* ((as (tlv-start b fstop)) (an (- astop as)) (cur (slot m 7))
+                                         (rc (if (< an 0) -7 (str-seq-loop b as astop strict 0 0 -7 an))))
+                                    (if (< rc 0) (status m rc) (status (store m 7 (+ cur nodes)) 0))))))))))))))
+
+  ;; Validate ExtendedResponse (`0x78`): LDAPResult + optional responseName [10] (`0x8A`) + responseValue [11] (`0x8B`).
+  (def- ext-resp ((b &u8-vec) (p i64) (end i64) (strict bool) (f i64) (m !i64-vec)) -> !i64-vec
+    (let* (((a !i64-vec) (ldap-result b p end strict f m)) (p1 (ldap-meta-rc a)))
+      (if (< p1 0) a
+        (let* ((has-rn (and (< p1 end) (= (oct b p1) 138))) (p2 (if has-rn (tlv-stop b p1 end 138 strict -5) p1)))
+          (cond ((< p2 0) (status a p2)) ((and has-rn (not (ldap-oid-valid? b (tlv-start b p1) p2))) (status a -8))
+                ((= p2 end) (status a 0))
+                ((= (oct b p2) 139) (let ((p3 (tlv-stop b p2 end 139 strict -5)))
+                                      (status a (cond ((< p3 0) p3) ((= p3 end) 0) (t -5)))))
+                (t (status a -5)))))))
+
+  ;; Dispatch the core RFC 4511 protocolOp CHOICE tag.
+  (def- protocol-op ((b &u8-vec) (op i64) (s i64) (stop i64) (max-depth i64) (strict bool) (f i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((= op 96) (status m (bind-req b s stop strict f)))
+      ((= op 97)
+       (let* (((a !i64-vec) (ldap-result b s stop strict f m)) (p1 (ldap-meta-rc a)))
+         (cond ((< p1 0) a) ((= p1 stop) (status a 0))
+               ((= (oct b p1) 135) (let ((p2 (tlv-stop b p1 stop 135 strict -5)))
+                                     (status a (cond ((< p2 0) p2) ((= p2 stop) 0) (t -5)))))
+               (t (status a -5)))))
+      ((= op 66) (status m (if (= s stop) 0 -5)))
+      ((= op 99) (search-req b s stop max-depth strict f m))
+      ((= op 101) (let* (((a !i64-vec) (ldap-result b s stop strict f m)) (z (ldap-meta-rc a)))
+                    (status a (cond ((< z 0) z) ((= z stop) 0) (t -5)))))
+      ((= op 74) (status m (check-dn b s stop f)))
+      ((= op 80) (status m (if (< (read-uint31 b s (- stop s)) 0) -4 0)))
+      ((= op 119)
+       (let ((p1 (tlv-stop b s stop 128 strict -5)))
+         (status m (cond ((< p1 0) p1) ((not (ldap-oid-valid? b (tlv-start b s) p1)) -8) ((= p1 stop) 0)
+                         (t (let ((p2 (tlv-stop b p1 stop 129 strict -5))) (cond ((< p2 0) p2) ((= p2 stop) 0) (t -5))))))))
+      ((= op 120) (ext-resp b s stop strict f m))
+      (t (status m -5))))
+
+  ;; Validate one Control SEQUENCE (`0x30`): controlType OID, optional criticality, optional controlValue.
+  (def- control-one ((b &u8-vec) (s i64) (stop i64) (strict bool) (f i64)) -> i64
+    (let ((p1 (tlv-stop b s stop 4 strict -8)))
+      (cond ((< p1 0) p1) ((not (ldap-oid-valid? b (tlv-start b s) p1)) -8) ((= p1 stop) 0)
+            (t (let ((p2 (if (= (oct b p1) 1) (scan-bool b p1 stop 1 strict (bit? f (FLAG-STRICT-DEFAULT-BOOL)) -8) p1)))
+                 (cond ((< p2 0) p2) ((= p2 stop) 0)
+                       (t (let ((p3 (tlv-stop b p2 stop 4 strict -8))) (cond ((< p3 0) p3) ((= p3 stop) 0) (t -8))))))))))
+
+  ;; Validate `Controls ::= SEQUENCE OF Control` filling `b[p..end)`, returning total count or error.
+  (def- controls-loop ((b &u8-vec) (p i64) (end i64) (strict bool) (f i64) (count i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((= p end) count) ((<= fuel 0) -8)
+          (t (let ((stop (tlv-stop b p end 48 strict -8)))
+               (if (< stop 0) stop
+                 (let ((rc (control-one b (tlv-start b p) stop strict f)))
+                   (if (< rc 0) rc (controls-loop b stop end strict f (+ count 1) (- fuel 1)))))))))
+
+  ;; Validate optional trailing `[0] Controls` (`0xA0`) at `b[p..end)`, rejecting duplicates or garbage.
+  (def- controls-opt ((b &u8-vec) (p i64) (end i64) (strict bool) (f i64) (m !i64-vec)) -> !i64-vec
+    (cond ((= p end) (status m 0)) ((not (= (oct b p) 160)) (status m -8))
+          (t (let ((stop (tlv-stop b p end 160 strict -8)))
+               (cond ((< stop 0) (status m stop)) ((not (= stop end)) (status m -8))
+                     (t (let* ((cs (tlv-start b p)) (cn (- stop cs)) (cur (slot m 6))
+                               (v (if (< cn 0) -8 (controls-loop b cs stop strict f cur cn))))
+                          (if (< v 0) (status m v) (status (store m 6 v) 0)))))))))
+
+  ;; Validate one LDAPMessage body `[s, stop)` and atomically commit or roll back metadata slots.
+  (def- step-msg ((b &u8-vec) (s i64) (stop i64) (max-depth i64) (strict bool) (f i64) (m !i64-vec)) -> !i64-vec
+    (let ((id (ldap-read-int b s stop 2 strict)))
+      (if (< id 0) (status m id)
+        (let ((op-p (tlv-stop b s stop 2 strict -4)))
+          (if (>= op-p stop) (status m -5)
+            (let ((op (oct b op-p)) (oh (ldap-len-hdr-size b (+ op-p 1) stop strict)))
+              (cond ((< oh 0) (status m -3))
+                    ((and (= id 0) (not (= op 120))) (status m -4))
+                    (t (let* ((op-s (+ (+ op-p 1) oh)) (op-stop (+ op-s (len-val b (+ op-p 1))))
+                              (sv-id (slot m 4)) (sv-code (slot m 5)) (sv-ctrls (slot m 6)) (sv-flts (slot m 7))
+                              ((a !i64-vec) (protocol-op b op op-s op-stop max-depth strict f (store (store m 4 id) 5 0)))
+                              ((c !i64-vec) (if (< (ldap-meta-rc a) 0) a (controls-opt b op-stop stop strict f a))))
+                         (if (< (ldap-meta-rc c) 0)
+                           (store (store (store (store c 4 sv-id) 5 sv-code) 6 sv-ctrls) 7 sv-flts) (store c 3 op)))))))))))
+
+  ;; Validate one outer LDAPMessage SEQUENCE (`0x30`) at `b[p..end)` within `max-msg`.
+  (def- advance ((b &u8-vec) (p i64) (end i64) (max-msg i64) (max-depth i64) (strict bool) (f i64) (m !i64-vec)) -> !i64-vec
+    (if (not (= (oct b p) 48)) (status m -2)
+      (let ((h (ldap-len-hdr-size b (+ p 1) end strict)))
+        (if (< h 0) (status m -3)
+          (let* ((s (+ (+ p 1) h)) (stop (+ s (len-val b (+ p 1)))))
+            (if (> (- stop p) max-msg) (status m -2)
+              (let (((c !i64-vec) (step-msg b s stop max-depth strict f m)))
+                (if (< (ldap-meta-rc c) 0) c (status c stop)))))))))
+
+  ;; Walk a multi-message LDAPv3 TCP pipeline; each accepted message advances by >= 2 bytes.
+  (def- stream ((b &u8-vec) (start i64) (p i64) (end i64) (f i64) (max-msg i64)
+                (max-msgs i64) (max-depth i64) (n i64) (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (let (((a !i64-vec) (store (store m 1 n) 2 (- p start))))
+      (cond ((= p end) (status a 0)) ((>= n max-msgs) (status a -10))
+            ((<= fuel 0) (status a -2)) ((< (- end p) 2) (status a -2))
+            (t (let* (((c !i64-vec) (advance b p end max-msg max-depth (bit? f (FLAG-STRICT-LEN)) f a))
+                      (z (ldap-meta-rc c)))
+                 (if (< z 0) c (stream b start z end f max-msg max-msgs max-depth (+ n 1) c (- fuel 1))))))))
+
+  ;; Validate caller bounds, policy mask (0..31), and budgets (0 <= max-depth <= 64).
+  (def- preflight ((size i64) (p i64) (end i64) (f i64) (max-msg i64) (max-msgs i64) (max-depth i64)) -> i64
+    (cond ((or (< p 0) (< end p) (< f 0) (> f 31) (< max-msg 0) (< max-msgs 0) (< max-depth 0) (> max-depth 64)) -1)
+          ((or (> end size) (= p end)) -2) ((= max-msgs 0) -10) (t 0)))
+
+  ;; Validate `b[p..end)` as one or more LDAPv3 messages into caller-owned 8-slot metadata `m`.
+  (def ldap-validate-into ((b &u8-vec) (p i64) (end i64) (f i64) (max-msg i64)
+                           (max-msgs i64) (max-depth i64) (m !i64-vec)) -> !i64-vec
+    (let ((mlen (i64-vec-len m)))
+      (if (< mlen 8) (if (> mlen 0) (status m -1) m)
+        (let* ((rc (preflight (u8-vec-len b) p end f max-msg max-msgs max-depth))
+               ((a !i64-vec) (result m rc 0 0 0 0 0 0 0)))
+          (if (or (< end p) (< rc 0)) a (stream b p p end f max-msg max-msgs max-depth 0 a (- end p)))))))
+
+  ;; Convenience wrapper returning only the exact validation status code.
+  (def ldap-validate ((b &u8-vec) (p i64) (end i64) (f i64) (max-msg i64) (max-msgs i64) (max-depth i64)) -> i64
+    (ldap-meta-rc (ldap-validate-into b p end f max-msg max-msgs max-depth (ldap-meta-new))))
+
+  ;; Copy `n` bytes from `src[src-p..)` into `dst[dst-p..)` in reverse index order.
+  (def- copy-slice ((dst !u8-vec) (dst-p i64) (src &u8-vec) (src-p i64) (n i64)) -> !u8-vec
+    (requires (>= n 0)) (decreases n)
+    (if (<= n 0) dst (let ((i (- n 1))) (copy-slice (emit dst (+ dst-p i) (oct src (+ src-p i))) dst-p src src-p i))))
+
+  ;; Total guarded slice copy wrapper for clean typed Lean extraction.
+  (def- copy ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec (if (< n 0) dst (copy-slice dst dp src sp n)))
+
+  ;; Write `k` (`1..4`) big-endian bytes of `v` at `d[p..]`.
+  (def- put-be ((d !u8-vec) (p i64) (v i64) (k i64)) -> !u8-vec
+    (cond ((= k 1) (emit d p (fxand v 255)))
+          ((= k 2) (emit (emit d p (fxand (fxshr v 8) 255)) (+ p 1) (fxand v 255)))
+          ((= k 3) (emit (emit (emit d p (fxand (fxshr v 16) 255)) (+ p 1) (fxand (fxshr v 8) 255)) (+ p 2) (fxand v 255)))
+          (t (emit (emit (emit (emit d p (fxand (fxshr v 24) 255)) (+ p 1) (fxand (fxshr v 16) 255))
+                         (+ p 2) (fxand (fxshr v 8) 255)) (+ p 3) (fxand v 255)))))
+
+  ;; Write canonical definite BER length `v` (`0..2^31-1`) at `d[p..]`.
+  (def- put-len ((d !u8-vec) (p i64) (v i64)) -> !u8-vec (let ((w (ldap-len-size v))) (if (= w 1) (emit d p v) (put-be (emit d p (+ 127 w)) (+ p 1) v (- w 1)))))
+
+  ;; Write a tagged minimal non-negative BER INTEGER/ENUMERATED TLV at `d[p..]`.
+  (def- put-int-tlv ((d !u8-vec) (p i64) (tag i64) (v i64)) -> !u8-vec (let ((w (ldap-int-size v))) (put-be (emit (emit d p tag) (+ p 1) w) (+ p 2) v w)))
+
+  ;; Total bounded byte vector allocation (up to 2^28 bytes) for Lean typed extraction.
+  (def- make-buf ((n i64)) -> !u8-vec (if (and (>= n 0) (<= n 268435456)) (u8-vec-make n 0) (u8-vec-make 0 0)))
+
+  ;; Encode canonical definite BER length `v`, or empty vector if out of [0, 2^31-1].
+  (def ldap-encode-len ((v i64)) -> !u8-vec (let ((w (ldap-len-size v))) (if (< w 0) (u8-vec-make 0 0) (put-len (make-buf w) 0 v))))
+
+  ;; Encode minimal BER INTEGER (`0x02`) TLV for `v` in [0, 2^31-1], or empty vector.
+  (def ldap-encode-int ((v i64)) -> !u8-vec (let ((w (ldap-int-size v))) (if (< w 0) (u8-vec-make 0 0) (put-int-tlv (make-buf (+ 2 w)) 0 2 v))))
+
+  ;; Encode one canonical BER TLV (`tag` in 0..255, `val` length <= 2^28-6), or empty vector.
+  (def ldap-encode-tlv ((tag i64) (val &u8-vec)) -> !u8-vec
+    (let* ((n (u8-vec-len val)) (lw (ldap-len-size n)))
+      (if (or (< tag 0) (> tag 255) (< lw 0) (> n 268435450)) (u8-vec-make 0 0)
+        (copy (put-len (emit (make-buf (+ (+ 1 lw) n)) 0 tag) 1 n) (+ 1 lw) val 0 n))))
+
+  ;; Concatenate three byte slices into a tagged canonical TLV, failing closed on oversized inputs.
+  (def- tlv-cat3 ((tag i64) (a &u8-vec) (b &u8-vec) (c &u8-vec)) -> !u8-vec
+    (let* ((na (u8-vec-len a)) (nb (u8-vec-len b)) (nc (u8-vec-len c)) (n (+ (+ na nb) nc)) (lw (ldap-len-size n)))
+      (if (or (< lw 0) (> n 268435450)) (u8-vec-make 0 0)
+        (let* ((p (+ 1 lw)) ((d !u8-vec) (put-len (emit (make-buf (+ p n)) 0 tag) 1 n)))
+          (copy (copy (copy d p a 0 na) (+ p na) b 0 nb) (+ (+ p na) nb) c 0 nc)))))
+
+  ;; Wrap a validated request `messageID` (>= 1) and raw `op-tlv` in an outer LDAPMessage `0x30` TLV, fail-closed.
+  (def- wrap-msg ((msg-id i64) (op-tlv &u8-vec)) -> !u8-vec
+    (let* ((iw (ldap-int-size msg-id)) (on (u8-vec-len op-tlv)) (body (+ (+ 2 iw) on)) (lw (ldap-len-size body)))
+      (if (or (<= msg-id 0) (< iw 0) (= on 0) (< lw 0) (> body 268435450)) (u8-vec-make 0 0)
+        (let* ((p (+ 1 lw))
+               ((a !u8-vec) (put-int-tlv (put-len (emit (make-buf (+ p body)) 0 48) 1 body) p 2 msg-id))
+               ((d !u8-vec) (copy a (+ (+ p 2) iw) op-tlv 0 on)))
+          (if (= (ldap-validate d 0 (u8-vec-len d) 1 268435456 1 64) 0) d (u8-vec-make 0 0))))))
+
+  ;; Encode a complete LDAPMessage carrying a simple BindRequest (`0x60` / `0x80`).
+  (def ldap-encode-bind-simple ((msg-id i64) (version i64) (dn &u8-vec) (pw &u8-vec)) -> !u8-vec
+    (if (or (< version 2) (> version 3)) (u8-vec-make 0 0)
+      (let* (((vt !u8-vec) (ldap-encode-int version)) ((dt !u8-vec) (ldap-encode-tlv 4 dn)) ((pt !u8-vec) (ldap-encode-tlv 128 pw)))
+        (if (or (= (u8-vec-len dt) 0) (= (u8-vec-len pt) 0)) (u8-vec-make 0 0) (wrap-msg msg-id (tlv-cat3 96 vt dt pt))))))
+
+  ;; Encode a complete LDAPMessage carrying a SASL BindRequest (`0x60` / `0xA3`), allowing empty mechanism.
+  (def ldap-encode-bind-sasl ((msg-id i64) (version i64) (dn &u8-vec) (mech &u8-vec) (creds &u8-vec) (has-creds bool)) -> !u8-vec
+    (if (or (< version 2) (> version 3)) (u8-vec-make 0 0)
+      (let* (((vt !u8-vec) (ldap-encode-int version)) ((dt !u8-vec) (ldap-encode-tlv 4 dn)) ((mt !u8-vec) (ldap-encode-tlv 4 mech))
+             ((ct !u8-vec) (if has-creds (ldap-encode-tlv 4 creds) (u8-vec-make 0 0)))
+             ((st !u8-vec) (tlv-cat3 163 mt ct (u8-vec-make 0 0))))
+        (if (or (= (u8-vec-len dt) 0) (= (u8-vec-len mt) 0) (and has-creds (= (u8-vec-len ct) 0)) (= (u8-vec-len st) 0))
+          (u8-vec-make 0 0) (wrap-msg msg-id (tlv-cat3 96 vt dt st))))))
+
+  ;; Encode a complete LDAPMessage carrying an UnbindRequest (`0x42 0x00`).
+  (def ldap-encode-unbind ((msg-id i64)) -> !u8-vec (wrap-msg msg-id (ldap-encode-tlv 66 (u8-vec-make 0 0))))
+
+  ;; Encode a `present [7]` (`0x87`) Filter TLV for non-empty `attr`, or empty vector.
+  (def ldap-encode-filter-present ((attr &u8-vec)) -> !u8-vec (if (= (u8-vec-len attr) 0) (u8-vec-make 0 0) (ldap-encode-tlv 135 attr)))
+
+  ;; Encode an `equalityMatch [3]` (`0xA3`) Filter TLV for non-empty `attr` and `val`.
+  (def ldap-encode-filter-eq ((attr &u8-vec) (val &u8-vec)) -> !u8-vec
+    (if (= (u8-vec-len attr) 0) (u8-vec-make 0 0)
+      (let* (((at !u8-vec) (ldap-encode-tlv 4 attr)) ((vt !u8-vec) (ldap-encode-tlv 4 val)))
+        (if (or (= (u8-vec-len at) 0) (= (u8-vec-len vt) 0)) (u8-vec-make 0 0) (tlv-cat3 163 at vt (u8-vec-make 0 0))))))
+
+  ;; Encode a complete LDAPMessage carrying a SearchRequest (`0x63`) with Filter TLV and raw attrs.
+  (def ldap-encode-search ((msg-id i64) (base &u8-vec) (scope i64) (deref i64) (slim i64)
+                           (tlim i64) (types-only bool) (flt &u8-vec) (attrs &u8-vec)) -> !u8-vec
+    (let* ((sw (ldap-int-size slim)) (tw (ldap-int-size tlim)) ((bt !u8-vec) (ldap-encode-tlv 4 base))
+           ((at !u8-vec) (ldap-encode-tlv 48 attrs)) (bn (u8-vec-len bt)) (fn (u8-vec-len flt)) (an (u8-vec-len at))
+           (head (+ (+ (+ (+ bn 6) (+ 2 sw)) (+ 2 tw)) 3)) (n (+ (+ head fn) an)) (lw (ldap-len-size n)))
+      (if (or (< scope 0) (> scope 2) (< deref 0) (> deref 3) (< sw 0) (< tw 0)
+              (= bn 0) (= fn 0) (= an 0) (< lw 0) (> n 268435450)
+              (< (filter-seq flt 0 fn 1 64 t 1 t 0 fn) 0)) (u8-vec-make 0 0)
+        (let* ((p (+ 1 lw)) ((a !u8-vec) (put-len (emit (make-buf (+ p n)) 0 99) 1 n))
+               ((b !u8-vec) (put-int-tlv (put-int-tlv (copy a p bt 0 bn) (+ p bn) 10 scope) (+ (+ p bn) 3) 10 deref))
+               ((c !u8-vec) (put-int-tlv (put-int-tlv b (+ (+ p bn) 6) 2 slim) (+ (+ (+ p bn) 8) sw) 2 tlim))
+               (bp (+ (+ (+ (+ p bn) 10) sw) tw))
+               ((d !u8-vec) (emit (emit (emit c bp 1) (+ bp 1) 1) (+ bp 2) (if types-only 255 0))))
+          (wrap-msg msg-id (copy (copy d (+ bp 3) flt 0 fn) (+ (+ bp 3) fn) at 0 an))))))
+
+  ;; Encode a complete LDAPMessage carrying a DeleteRequest (`0x4A`).
+  (def ldap-encode-delete ((msg-id i64) (dn &u8-vec)) -> !u8-vec (wrap-msg msg-id (ldap-encode-tlv 74 dn)))
+
+  ;; Encode a complete LDAPMessage carrying an AbandonRequest (`0x50`).
+  (def ldap-encode-abandon ((msg-id i64) (target-id i64)) -> !u8-vec
+    (let ((w (ldap-int-size target-id)))
+      (if (< w 0) (u8-vec-make 0 0) (wrap-msg msg-id (put-int-tlv (make-buf (+ 2 w)) 0 80 target-id)))))
+
+  ;; Encode a complete LDAPMessage carrying an ExtendedRequest (`0x77`).
+  (def ldap-encode-extended ((msg-id i64) (oid &u8-vec) (val &u8-vec) (has-val bool)) -> !u8-vec
+    (if (not (ldap-oid-valid? oid 0 (u8-vec-len oid))) (u8-vec-make 0 0)
+      (let* (((ot !u8-vec) (ldap-encode-tlv 128 oid))
+             ((vt !u8-vec) (if has-val (ldap-encode-tlv 129 val) (u8-vec-make 0 0))))
+        (if (or (= (u8-vec-len ot) 0) (and has-val (= (u8-vec-len vt) 0))) (u8-vec-make 0 0)
+          (wrap-msg msg-id (tlv-cat3 119 ot vt (u8-vec-make 0 0)))))))
+
+  ;; Encode one canonical Control SEQUENCE (`0x30`) TLV; omits DEFAULT FALSE criticality per DER.
+  (def ldap-encode-control ((oid &u8-vec) (has-crit bool) (crit bool) (has-val bool) (val &u8-vec)) -> !u8-vec
+    (if (not (ldap-oid-valid? oid 0 (u8-vec-len oid))) (u8-vec-make 0 0)
+      (let* (((ot !u8-vec) (ldap-encode-tlv 4 oid))
+             ((ct !u8-vec) (if (and has-crit crit) (emit (emit (emit (u8-vec-make 3 0) 0 1) 1 1) 2 255) (u8-vec-make 0 0)))
+             ((vt !u8-vec) (if has-val (ldap-encode-tlv 4 val) (u8-vec-make 0 0))))
+        (if (or (= (u8-vec-len ot) 0) (and has-val (= (u8-vec-len vt) 0))) (u8-vec-make 0 0) (tlv-cat3 48 ot ct vt)))))
+
+  ;; Append `[0] Controls` (`0xA0`) containing `controls-body` inside an existing valid LDAPMessage without controls.
+  (def ldap-wrap-controls ((msg &u8-vec) (controls-body &u8-vec)) -> !u8-vec
+    (let ((mn (u8-vec-len msg)))
+      (if (not (= (ldap-validate msg 0 mn 1 268435456 1 64) 0)) (u8-vec-make 0 0)
+        (let* ((ms (tlv-start msg 0)) (mb (len-val msg 1))
+               ((ct !u8-vec) (ldap-encode-tlv 160 controls-body))
+               (cn (u8-vec-len ct)) (n (+ mb cn)) (lw (ldap-len-size n)))
+          (if (or (= cn 0) (< lw 0) (> n 268435450)) (u8-vec-make 0 0)
+            (let* ((p (+ 1 lw)) ((a !u8-vec) (put-len (emit (make-buf (+ p n)) 0 48) 1 n))
+                   ((d !u8-vec) (copy (copy a p msg ms mb) (+ p mb) ct 0 cn)))
+              (if (= (ldap-validate d 0 (u8-vec-len d) 1 268435456 1 64) 0) d (u8-vec-make 0 0)))))))))
