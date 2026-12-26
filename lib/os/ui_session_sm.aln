@@ -5,7 +5,7 @@
 ;;; 100% pure (--caps none --strict-types), zero imports, zero strings, zero heap containers.
 ;;; Every decision and transition function maps scalar i64 values to scalar i64 values using
 ;;; fx* comparisons and arithmetic so build/alien-lean extracts them verbatim into
-;;; bench/verify/os/OsUiSessionSmExtracted.lean, where OsUiSessionSmSafety.lean proves
+;;; bench/verify/os/ui/OsUiSessionSmExtracted.lean, where OsUiSessionSmSafety.lean proves
 ;;; universal safety and multi-step inductive theorems in Init-only Lean 4.
 
 (module os.ui_session_sm

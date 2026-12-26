@@ -1,7 +1,7 @@
 ;;; lib/browser/net_tab_access.aln -- Zero-import AlienBrowser TabPolicy & IPC scalar decision kernel.
 ;;;
 ;;; Pure (--caps none --strict-types), ZERO imports, fx* scalar arithmetic only, so build/alien-lean
-;;; extracts every function cleanly into bench/verify/os/OsNetBrowserTabExtracted.lean for Lean 4
+;;; extracts every function cleanly into bench/verify/os/net/OsNetBrowserTabExtracted.lean for Lean 4
 ;;; proofs BT1..BT8.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 6.1, 7.1 (BT1..BT8).
 

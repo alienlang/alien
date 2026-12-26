@@ -1,7 +1,7 @@
 ;;; lib/os/ui_cert.aln -- Lean 4 certificate emitter for the canonical AOSD1 desktop demo profile
 ;;;
 ;;; Host tooling only. Imports ONLY result, os.ui_profiles and os.access_profiles. Emits the deterministic,
-;;; import-free (Init-only) certificate bench/verify/os/AlienOsDesktopCert.lean
+;;; import-free (Init-only) certificate bench/verify/os/ui/AlienOsDesktopCert.lean
 ;;; (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.5). The certificate carries the canonical AOSD1 wire bytes
 ;;; computed by the same os.ui_profiles encoder the kernel runs at boot, the table those bytes encode, and the
 ;;; AOSP1 boot Spaces and grants; it restates the Appendix B.1 encoder, the Section 5.2 skeleton and

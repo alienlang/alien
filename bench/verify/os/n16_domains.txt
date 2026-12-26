@@ -1,7 +1,7 @@
 # N16 outer-bound domains of the AlienNet decision kernel (docs/ALIEN-OS-NETWORKING-DESIGN.md Appendix A.7,
 # middle column). Format: <lemma> TAB <root> TAB <denial result> TAB <domain>; one line per parameter domain in
 # statement order: a value outside <domain> forces the root to <denial result>. tests/run_os_net_access_test.aln
-# rebuilds each lemma statement of bench/verify/os/OsNetAccessSafety.lean from these lines and requires equality.
+# rebuilds each lemma statement of bench/verify/os/net/OsNetAccessSafety.lean from these lines and requires equality.
 N16_redirect_step	os-net-redirect-step	0	0 <= hop_count /\ hop_count <= 4
 N16_redirect_step	os-net-redirect-step	0	0 <= max_redirects /\ max_redirects <= 5
 N16_redirect_step	os-net-redirect-step	0	cur_scheme = 1

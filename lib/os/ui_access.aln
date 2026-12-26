@@ -2,7 +2,7 @@
 ;;;
 ;;; 100% pure (--caps none --strict-types), zero imports, zero heap allocation in the decision roots. The 18
 ;;; roots below use only fx* comparisons, fxand masks and fixed arithmetic, so build/alien-lean extracts them
-;;; byte-for-byte into bench/verify/os/OsUiAccessExtracted.lean, where OsUiAccessSafety.lean proves U0..U16
+;;; byte-for-byte into bench/verify/os/ui/OsUiAccessExtracted.lean, where OsUiAccessSafety.lean proves U0..U16
 ;;; directly over the executable code. Stateful wrappers (os.display, os.input, os.consent, os.media) unpack
 ;;; authoritative desktop and ledger state into these roots and act only on their answers.
 ;;; Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md (sections 4.1 to 4.4, Appendix D).

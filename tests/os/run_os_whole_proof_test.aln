@@ -306,12 +306,12 @@
 ;; The dependency stages of the base oleans (OsWholeSystemSafety + OsWholeSystemSafetyV4 direct imports and their closure).
 (def- base-stages () -> (list (list str))
   (list (list "AlienPrelude")
-        (list "os/OsAccessExtracted" "os/OsNetAccessExtracted" "os/OsUiAccessExtracted" "os/OsDevAccessExtracted"
-              "os/OsBootAccessExtracted" "os/OsNetWlExtracted" "vault/OsVaultExtracted"
-              "vault/OsVaultPqExtracted" "os/OsNetWlV4Extracted" "os/OsNetTcpExtracted" "os/OsNetTlsNativeExtracted"
-              "os/OsNetQuicExtracted" "os/OsNetH3Extracted" "os/OsBootM5SmExtracted"
-              "os/OsUiMediaSmExtracted" "os/OsUiSessionSmExtracted")
-        (list "os/OsAccessSafety" "os/OsNetAccessSafety" "os/OsNetAccessBridge" "os/OsUiAccessSafety" "os/OsDevAccessSafety"
+        (list "os/OsAccessExtracted" "os/net/OsNetAccessExtracted" "os/ui/OsUiAccessExtracted" "os/OsDevAccessExtracted"
+              "os/OsBootAccessExtracted" "os/net/OsNetWlExtracted" "vault/OsVaultExtracted"
+              "vault/OsVaultPqExtracted" "os/net/OsNetWlV4Extracted" "os/net/OsNetTcpExtracted" "os/net/OsNetTlsNativeExtracted"
+              "os/net/OsNetQuicExtracted" "os/net/OsNetH3Extracted" "os/OsBootM5SmExtracted"
+              "os/ui/OsUiMediaSmExtracted" "os/ui/OsUiSessionSmExtracted")
+        (list "os/OsAccessSafety" "os/net/OsNetAccessSafety" "os/net/OsNetAccessBridge" "os/ui/OsUiAccessSafety" "os/OsDevAccessSafety"
               "os/OsBootAccessSafety")))
 
 ;; The base build as one shell job: copy every module, then compile stage by stage (modules of a stage in parallel),

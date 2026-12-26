@@ -2009,6 +2009,7 @@
       ((s/starts-with rel "bench/verify/mvc/") (tok-contains mk base))
       ((s/starts-with rel "bench/verify/web/") (tok-contains mk base))
       ((s/starts-with rel "bench/verify/privacy/") (or (tok-contains mk base) (tok-contains rv base)))
+      ((s/starts-with rel "bench/verify/neg/") (or (tok-contains rv base) (tok-contains rv stem)))
       ((s/starts-with rel "bench/verify/alien_s/") (and (tok-contains mk "verify-alien-s-extract") (tok-contains rv rel)))
       ((s/starts-with rel "bench/verify/")
        (if (s/contains (sub rel 13 (len rel)) "/")

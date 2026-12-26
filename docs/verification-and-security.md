@@ -82,7 +82,7 @@ No, because Alien separates the **specification** (what must hold) from the **im
 
 #### Workflow 1: Contract-Guarded Refactoring (Zero Handwritten Lean)
 
-Suppose an engineer or AI agent maintains a billing helper whose contract guarantees the remaining balance stays in `[0, balance]` for every non-negative input ([`debit-safe`](../bench/verify/contracts_demo.aln#L41) in [`bench/verify/contracts_demo.aln`](../bench/verify/contracts_demo.aln)):
+Suppose an engineer or AI agent maintains a billing helper whose contract guarantees the remaining balance stays in `[0, balance]` for every non-negative input ([`debit-safe`](../bench/verify/contracts/contracts_demo.aln#L41) in [`bench/verify/contracts/contracts_demo.aln`](../bench/verify/contracts/contracts_demo.aln)):
 
 ```lisp
 ;; Contract (spec): balance >= 0 and spend >= 0 implies 0 <= result <= balance
@@ -107,7 +107,7 @@ pub fn debit_safe(
 
 </details>
 
-`alien --verify-native` checks the postcondition with Alien's native proof kernel. `alien --verify` generates and checks a Lean 4 theorem like [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2545). Neither route requires handwritten proofs for this example.
+`alien --verify-native` checks the postcondition with Alien's native proof kernel. `alien --verify` generates and checks a Lean 4 theorem like [`debit_safe_spec`](../bench/verify/contracts/contracts_demo.lean#L2545). Neither route requires handwritten proofs for this example.
 
 Now suppose an agent simplifies or refactors the body and accidentally drops the overdraft guard:
 
@@ -184,13 +184,13 @@ Rust is widely respected for compile-time safety, and its borrow checker genuine
   - **Alien (`--verify-native` / `--verify`):** Statically enforced across modules (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`)
 - **Array / vector bounds without runtime panics:**
   - **Rust (Borrow Checker):** Runtime bounds checks panic on out-of-bounds access
-  - **Alien (`--verify-native` / `--verify`):** Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts_demo.lean#L2698), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2722)) with zero runtime panic
+  - **Alien (`--verify-native` / `--verify`):** Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts/contracts_demo.lean#L2698), [`ref_set_same_spec`](../bench/verify/contracts/contracts_demo.lean#L2722)) with zero runtime panic
 - **Arbitrary postconditions & business invariants:**
   - **Rust (Borrow Checker):** Runtime `assert!` / `debug_assert!` or unit tests only
   - **Alien (`--verify-native` / `--verify`):** Automatically proved for **all inputs** via `--verify-native` or Lean 4 (`0 sorry`)
 - **Termination of recursive functions:**
   - **Rust (Borrow Checker):** Not checked (infinite loops compile)
-  - **Alien (`--verify-native` / `--verify`):** Kernel-checked via `(decreases ...)` ([`countdown_spec`](../bench/verify/contracts_demo.lean#L2775))
+  - **Alien (`--verify-native` / `--verify`):** Kernel-checked via `(decreases ...)` ([`countdown_spec`](../bench/verify/contracts/contracts_demo.lean#L2775))
 - **Proof-carrying optimizer rewrites:**
   - **Rust (Borrow Checker):** Trusted LLVM backend (miscompilations are unchecked)
   - **Alien (`--verify-native` / `--verify`):** 53/53 E-graph laws kernel-checked + live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L934) certificates
@@ -339,11 +339,11 @@ Not covered:
 Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorryAx`:
 
 - **Auto-extracted "freebie" contract proofs *(0 lines handwritten Lean)*:**
-  - **Source `.aln`:** [`bench/verify/contracts_demo.aln`](../bench/verify/contracts_demo.aln)
-  - **Lean 4 File:** [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean)
+  - **Source `.aln`:** [`bench/verify/contracts/contracts_demo.aln`](../bench/verify/contracts/contracts_demo.aln)
+  - **Lean 4 File:** [`bench/verify/contracts/contracts_demo.lean`](../bench/verify/contracts/contracts_demo.lean)
   - **Auto-Proved Lean Scope:** **13/13** auto-discharged `theorem *_spec` proofs:
-    - Arithmetic & bounds: [`unwrap_positive_spec`](../bench/verify/contracts_demo.lean#L2470), [`score_result_spec`](../bench/verify/contracts_demo.lean#L2494), [`clamp_spec`](../bench/verify/contracts_demo.lean#L2518), [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2545), [`abs_val_spec`](../bench/verify/contracts_demo.lean#L2572), [`max2_spec`](../bench/verify/contracts_demo.lean#L2599), [`half_nonneg_spec`](../bench/verify/contracts_demo.lean#L2626)
-    - Containers & termination: [`list_empty_len_spec`](../bench/verify/contracts_demo.lean#L2650), [`make_len_spec`](../bench/verify/contracts_demo.lean#L2674), [`set_len_spec`](../bench/verify/contracts_demo.lean#L2698), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2722), [`list_nonneg_spec`](../bench/verify/contracts_demo.lean#L2746), [`countdown_spec`](../bench/verify/contracts_demo.lean#L2775)
+    - Arithmetic & bounds: [`unwrap_positive_spec`](../bench/verify/contracts/contracts_demo.lean#L2470), [`score_result_spec`](../bench/verify/contracts/contracts_demo.lean#L2494), [`clamp_spec`](../bench/verify/contracts/contracts_demo.lean#L2518), [`debit_safe_spec`](../bench/verify/contracts/contracts_demo.lean#L2545), [`abs_val_spec`](../bench/verify/contracts/contracts_demo.lean#L2572), [`max2_spec`](../bench/verify/contracts/contracts_demo.lean#L2599), [`half_nonneg_spec`](../bench/verify/contracts/contracts_demo.lean#L2626)
+    - Containers & termination: [`list_empty_len_spec`](../bench/verify/contracts/contracts_demo.lean#L2650), [`make_len_spec`](../bench/verify/contracts/contracts_demo.lean#L2674), [`set_len_spec`](../bench/verify/contracts/contracts_demo.lean#L2698), [`ref_set_same_spec`](../bench/verify/contracts/contracts_demo.lean#L2722), [`list_nonneg_spec`](../bench/verify/contracts/contracts_demo.lean#L2746), [`countdown_spec`](../bench/verify/contracts/contracts_demo.lean#L2775)
   - **Native Verifier Scope:** Passes `--verify-native` (**93** VCs, **67** kernel certs; `~7 ms` standalone `alien-verify`).
 - **Mechanically extracted compiler/evaluator targets:**
   - **Source `.aln`:** [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln)
@@ -440,7 +440,7 @@ Alien supports both **block contract clauses** and **inline parameter/return ref
   - **Refined & open records:**
     - A refined record field (`(record (:host str) (:port Port))`) yields a record-invariant hypothesis (`aIsRecRef_<h>`) only where every call site and return proves it; top-level, effectful, untyped, `law`, `any`-cast, generic forgery paths, and nested refined records fail closed.
     - An open record (`(record (:host str) (:port i64) &open)`) supports `get`, `get-or`, `has`, `put`, and optional-key `del` on declared keys in both tools while preserving unknown extra keys (no key-count conjunct, opaque rest in `alien-verify`), while `map-keys`, `map-vals`, `len`, dynamic keys, and undeclared keys fail closed.
-  - **Regression fixtures:** Self-tests carry positive theorems and kernel-refuted negatives for each case (bad element in `(list Port)`, `vec-set` of a bad element, `:port 0` into a refined-record callee, an extra key assumed absent on an `&open` record), and `bench/verify/t18_neg_*.lean` are expected-failure proof jobs of `make verify`.
+  - **Regression fixtures:** Self-tests carry positive theorems and kernel-refuted negatives for each case (bad element in `(list Port)`, `vec-set` of a bad element, `:port 0` into a refined-record callee, an extra key assumed absent on an `&open` record), and `bench/verify/neg/t18_neg_*.lean` are expected-failure proof jobs of `make verify`.
 - **Closed-world `(dyn Trait)`**:
   - **Closed-world extraction:** Both proof tools model a pure target reaching `(dyn T)` by closing the world. Every `(pack-dyn T e)` in the verified input (including dead code, impl bodies, trait default methods, type-alias predicates, `law` bodies, and top-level forms, following lexical shadowing) contributes the statically determined type of `e`; a pack at a `T`-bounded type parameter contributes every impl of `T`.
   - **Symbolic variant model:** Each `dyn` type becomes a generated variant type over that closed set implementing `T` and its supertraits with one total dispatcher per method (in Lean, an `inductive` whose constructors are named by the module-qualified, z-encoded packed type). Each `dyn` value (including two parameters `d1` and `d2`) gets its own symbolic variant, so contracts assuming two values dispatch alike are refuted.
@@ -911,12 +911,12 @@ the approved recovery process.
   - **Total Theorems:** 859
   - **Make Target / Notes:** `make verify` (core suites; includes 6 Init-only proofs for disjoint-bit `l.or -> l.add` BCE, Wasm32 shadow-slot interference coloring / `ssync`, and guarded `g_memlim` loop splits in `alien_compiler_proofs.lean`)
 - **Core Extracted Targets, Checked `XAOA` Codec & C Model:**
-  - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`contracts_demo.lean`, `c_model_proofs.lean`, `alien_extracted.lean`, `alien_proofs.lean`, `xaoa_checked_proof.lean`)
-  - **Files:** 5
-  - **Public Theorems:** 67
-  - **Total Theorems:** 72
+  - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`c_model_proofs.lean`, `alien_extracted.lean`, `alien_proofs.lean`, `xaoa_checked_proof.lean`)
+  - **Files:** 4
+  - **Public Theorems:** 54
+  - **Total Theorems:** 59
   - **Make Target / Notes:** `make verify` (Workload 5: 0+17+8, prelude deduplicated in
-    `AlienPrelude.lean`), `make verify-contracts` (13, via `verify-domains`), and `make verify-xaoa-checked`
+    `AlienPrelude.lean`), and `make verify-xaoa-checked`
     (29 public / 34 total Init-only Lean 4.36.0 theorems mechanically extracted from
     [`tools/xao_linker/xa_xao_checked.aln`](../tools/xao_linker/xa_xao_checked.aln) via
     [`check-xaoa-extraction.aln`](../bench/verify/check-xaoa-extraction.aln), proving 124-byte / 28-section
@@ -929,6 +929,12 @@ the approved recovery process.
     symbolic winner selection, Section-27 provider matching, and encoder/decoder round trips are not
     extracted and are witnessed by T3 (`tests/multi_target/lib_objects/stdlib_xao10_xis_test.aln`) production tests and
     mutants instead
+- **Extracted Contract Example:**
+  - **Directory / Files:** [`bench/verify/contracts/`](../bench/verify/contracts/) (`contracts_demo.lean`)
+  - **Files:** 1
+  - **Public Theorems:** 13
+  - **Total Theorems:** 13
+  - **Make Target / Notes:** `make verify-contracts` (via `verify-domains`)
 - **ACR Green-Actor Runtime:**
   - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (19 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `LifecycleWave2Safety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
   - **Files:** 19
@@ -4393,7 +4399,7 @@ build/alien-verify --self-test
   - **Exact semantics:** `alien-verify` and `alien-lean` model `(record ...)` and `(: p T)` natively: key presence and value guards become facts, class tests become kind facts, and `(: n i64)` enforces `[-2^60, 2^60-1]` (`aIsFix61` in Lean) so BigInts never match `i64`. Defaults evaluate only when a key is absent after all arm structural tests, trapping defaults propagate errors instead of falling through, fall-through raises `Match failure`, and binding forms desugar to `let`/`if`/`match`.
   - **Fail-closed cases & fixtures:**
     - Class tests for `fn`, `slice`, `pid`, and `future` report `Unmodelled type pattern <T>`. `alien-verify` rejects record-sensitive patterns over unions holding a structural record, defaults in untyped functions or naming arm binders, and closed/unknown-key patterns over open records.
-    - `alien-lean` extracts those via the untyped if-chain (no typed companion) and rejects record-alias and refined-alias type patterns. `bench/verify/t18a_neg_*.lean` test expected kernel rejections (missing required key, `i64` arm accepting `2^60`, trapping default fall-through).
+    - `alien-lean` extracts those via the untyped if-chain (no typed companion) and rejects record-alias and refined-alias type patterns. `bench/verify/neg/t18a_neg_*.lean` test expected kernel rejections (missing required key, `i64` arm accepting `2^60`, trapping default fall-through).
 - **Trap-preserving optimizer equivalence (`--equiv-orig`)**:
   - **Runtime-check event matching:**
     - Equal returning values are insufficient because inputs passing entry guards can still trap (unvalidated container/tuple/ADT elements in arithmetic/comparisons/guards, boxed accessor field re-checks on concrete/`(? T)`/`(tuple ...)` fields, ADT `match` arity checks, or calls).

@@ -1,7 +1,7 @@
 ;;; lib/os/net_h3_access.aln -- Zero-import AlienNet v3 scalar HTTP/3 & QPACK decision kernel.
 ;;;
 ;;; Pure (--caps none --strict-types), zero imports, fx* scalar arithmetic only, so build/alien-lean
-;;; extracts every function into bench/verify/os/OsNetH3Extracted.lean for Lean 4 proofs H3_1..H3_6.
+;;; extracts every function into bench/verify/os/net/OsNetH3Extracted.lean for Lean 4 proofs H3_1..H3_6.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 5.2, 7.1.
 
 (module os.net_h3_access

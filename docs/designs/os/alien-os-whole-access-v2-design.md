@@ -3,7 +3,7 @@
 - **Status:** Approved v3.7 (unanimous 3-way adversarial design review).
 - **Builds On:**
   - V1 Whole-OS Composed Access: [`docs/designs/os/alien-os-proven-access-composed-design.md`](alien-os-proven-access-composed-design.md) (`AOSW1`, 5 subsystems, Roots `1..20`, `W1..W6`).
-  - Proven Wireless Access: [`docs/designs/os/alien-os-wireless-design.md`](alien-os-wireless-design.md) (`lib/os/net_wl_access.aln`, 23 frozen extracted roots, `bench/verify/os/OsNetWlSafety.lean`).
+  - Proven Wireless Access: [`docs/designs/os/alien-os-wireless-design.md`](alien-os-wireless-design.md) (`lib/os/net_wl_access.aln`, 23 frozen extracted roots, `bench/verify/os/net/OsNetWlSafety.lean`).
   - AlienKey Credential Vault: [`docs/designs/os/alien-os-vault-design.md`](alien-os-vault-design.md) (`lib/os/vault_access.aln`, 18 frozen extracted roots, `bench/verify/vault/OsVaultSafety.lean`, `PREREQ-REG`).
 
 ## 1. Motivation, Architectural Thesis, and Honest Threat Model
@@ -65,7 +65,7 @@ Track 3 (`wos-v2`) makes **ZERO edits** to:
 
 - `src/` (compiler, runtime, AIR, `alien-lean`) and `lib/crypto*.aln` (`CRYPTO_HITS = 0`).
 - Frozen read-only: `lib/os/net_wl_access.aln`, `lib/os/net_wl_abi.aln`, `lib/os/net_wl_profiles.aln`; `lib/os/vault_access.aln`, `lib/os/vault_abi.aln`, `lib/os/vault_ui_abi.aln`, `lib/os/vault_profiles.aln`, `lib/os/vault_store.aln`, `lib/os/vault_lease.aln`, `lib/os/vault_broker.aln`, `lib/os/vault_browser.aln`, `lib/os/vault_net.aln`, `lib/os/vault_net_host.aln`, `lib/os/vault_app_sink.aln`.
-- Frozen read-only (imported via `LEAN_PATH`): `bench/verify/vault/*` and `bench/verify/os/OsNetWl*.lean`.
+- Frozen read-only (imported via `LEAN_PATH`): `bench/verify/vault/*` and `bench/verify/os/net/OsNetWl*.lean`.
 - Frozen read-only: `lib/os/access.aln`, `lib/os/net_access.aln`, `lib/os/ui_access.aln`, `lib/os/dev_access.aln`, `lib/os/boot_access.aln`; plus `lib/os/fs_*.aln`, `lib/os/ui_svc*.aln`, `examples/alien_os/desktop/apps/*`.
 
 ### 2.2 Permitted File Edits and New Files

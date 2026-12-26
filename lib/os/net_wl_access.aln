@@ -1,6 +1,6 @@
 ;;; lib/os/net_wl_access.aln -- AlienOS Proven Wireless Access decision kernel.
 ;;; Pure (--caps none --strict-types), zero imports, fx* scalar arithmetic only, so build/alien-lean
-;;; extracts all 23 exported roots byte-for-byte into bench/verify/os/OsNetWlExtracted.lean.
+;;; extracts all 23 exported roots byte-for-byte into bench/verify/os/net/OsNetWlExtracted.lean.
 ;;; Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Section 7.1.
 
 (module os.net_wl_access

@@ -410,8 +410,8 @@
 
 ;; Run Lean 4.36.0 verification via run_verify.aln --verify-acr-file on both composition Lean files.
 (def- test-lean-comp () -> bool (!io !exec)
-  (test-lean-loop (list "bench/verify/os/OsNetWlV4CompExtracted.lean"
-                        "bench/verify/os/OsNetWlV4CompSafety.lean") t))
+  (test-lean-loop (list "bench/verify/os/net/OsNetWlV4CompExtracted.lean"
+                        "bench/verify/os/net/OsNetWlV4CompSafety.lean") t))
 
 ;; CLI entry point for tests/os/net/run_os_net_wl_v4_composition_test.aln.
 (def xa-cli-main () -> i64 (!io !exec)

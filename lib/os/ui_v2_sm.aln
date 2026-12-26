@@ -4,7 +4,7 @@
 ;;;
 ;;; 100% pure (--caps none --strict-types), zero imports, zero strings, zero heap containers.
 ;;; Every decision function maps bounded scalar i64 values in [0, 2^52 - 1] to bool using fx*
-;;; operations so build/alien-lean extracts them verbatim into bench/verify/os/OsUiV2SmExtracted.lean.
+;;; operations so build/alien-lean extracts them verbatim into bench/verify/os/ui/OsUiV2SmExtracted.lean.
 
 (module os.ui_v2_sm
   (export

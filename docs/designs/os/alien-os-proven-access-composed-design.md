@@ -19,8 +19,8 @@
 Each AlienOS subsystem owns one pure decision kernel whose code is extracted by `build/alien-lean` and proved in Lean 4 over the extracted `_typed` companions:
 
 1. AlienFS: `bench/verify/os/OsAccessExtracted.lean` + `OsAccessSafety.lean`.
-2. AlienNet: `bench/verify/os/OsNetAccessExtracted.lean` + `OsNetAccessSafety.lean` + `OsNetAccessBridge.lean`.
-3. Desktop: `bench/verify/os/OsUiAccessExtracted.lean` + `OsUiAccessSafety.lean`.
+2. AlienNet: `bench/verify/os/net/OsNetAccessExtracted.lean` + `OsNetAccessSafety.lean` + `OsNetAccessBridge.lean`.
+3. Desktop: `bench/verify/os/ui/OsUiAccessExtracted.lean` + `OsUiAccessSafety.lean`.
 4. HW-HAL: `bench/verify/os/OsDevAccessExtracted.lean` + `OsDevAccessSafety.lean`.
 5. Boot, package and keystore: `bench/verify/os/OsBootAccessExtracted.lean` + `OsBootAccessSafety.lean`.
 

@@ -3926,57 +3926,57 @@
     (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)
     (vec "OsDevAccessObligations" 'proof "bench/verify/os/OsDevAccessObligations.lean" nil nil)
     (vec "AlienOsDevCert" 'proof "bench/verify/os/AlienOsDevCert.lean" nil nil)
-    (vec "OsUiAccessExtracted" 'extracted "bench/verify/os/OsUiAccessExtracted.lean" "lib/os/ui_access.aln"
+    (vec "OsUiAccessExtracted" 'extracted "bench/verify/os/ui/OsUiAccessExtracted.lean" "lib/os/ui_access.aln"
          (rv-os-ui-access-roots))
-    (vec "OsUiAccessSafety" 'proof "bench/verify/os/OsUiAccessSafety.lean" nil nil)
-    (vec "OsUiAccessObligations" 'proof "bench/verify/os/OsUiAccessObligations.lean" nil nil)
-    (vec "AlienOsDesktopCert" 'proof "bench/verify/os/AlienOsDesktopCert.lean" nil nil)
-    (vec "OsUiHwSmExtracted" 'extracted "bench/verify/os/OsUiHwSmExtracted.lean" "lib/os/ui_hw_sm.aln"
+    (vec "OsUiAccessSafety" 'proof "bench/verify/os/ui/OsUiAccessSafety.lean" nil nil)
+    (vec "OsUiAccessObligations" 'proof "bench/verify/os/ui/OsUiAccessObligations.lean" nil nil)
+    (vec "AlienOsDesktopCert" 'proof "bench/verify/os/ui/AlienOsDesktopCert.lean" nil nil)
+    (vec "OsUiHwSmExtracted" 'extracted "bench/verify/os/ui/OsUiHwSmExtracted.lean" "lib/os/ui_hw_sm.aln"
          (rv-os-ui-hw-sm-roots))
-    (vec "OsUiHwSmSafety" 'proof "bench/verify/os/OsUiHwSmSafety.lean" nil nil)
-    (vec "OsUiProtoSmExtracted" 'extracted "bench/verify/os/OsUiProtoSmExtracted.lean" "lib/os/ui_proto_sm.aln"
+    (vec "OsUiHwSmSafety" 'proof "bench/verify/os/ui/OsUiHwSmSafety.lean" nil nil)
+    (vec "OsUiProtoSmExtracted" 'extracted "bench/verify/os/ui/OsUiProtoSmExtracted.lean" "lib/os/ui_proto_sm.aln"
          (rv-os-ui-proto-sm-roots))
-    (vec "OsUiProtoSmSafety" 'proof "bench/verify/os/OsUiProtoSmSafety.lean" nil nil)
-    (vec "OsUiMediaSmExtracted" 'extracted "bench/verify/os/OsUiMediaSmExtracted.lean" "lib/os/media_sm.aln"
+    (vec "OsUiProtoSmSafety" 'proof "bench/verify/os/ui/OsUiProtoSmSafety.lean" nil nil)
+    (vec "OsUiMediaSmExtracted" 'extracted "bench/verify/os/ui/OsUiMediaSmExtracted.lean" "lib/os/media_sm.aln"
          (rv-os-ui-media-sm-roots))
-    (vec "OsUiMediaSmSafety" 'proof "bench/verify/os/OsUiMediaSmSafety.lean" nil nil)
-    (vec "OsUiCompositorExtracted" 'extracted "bench/verify/os/OsUiCompositorExtracted.lean" "lib/os/ui_comp_sm.aln"
+    (vec "OsUiMediaSmSafety" 'proof "bench/verify/os/ui/OsUiMediaSmSafety.lean" nil nil)
+    (vec "OsUiCompositorExtracted" 'extracted "bench/verify/os/ui/OsUiCompositorExtracted.lean" "lib/os/ui_comp_sm.aln"
          (rv-os-ui-comp-sm-roots))
-    (vec "OsUiCompositorSafety" 'proof "bench/verify/os/OsUiCompositorSafety.lean" nil nil)
-    (vec "OsUiSessionSmExtracted" 'extracted "bench/verify/os/OsUiSessionSmExtracted.lean" "lib/os/ui_session_sm.aln"
+    (vec "OsUiCompositorSafety" 'proof "bench/verify/os/ui/OsUiCompositorSafety.lean" nil nil)
+    (vec "OsUiSessionSmExtracted" 'extracted "bench/verify/os/ui/OsUiSessionSmExtracted.lean" "lib/os/ui_session_sm.aln"
          (rv-os-ui-session-sm-roots))
-    (vec "OsUiSessionSmSafety" 'proof "bench/verify/os/OsUiSessionSmSafety.lean" nil nil)
-    (vec "OsUiV2SmExtracted" 'extracted "bench/verify/os/OsUiV2SmExtracted.lean" "lib/os/ui_v2_sm.aln"
+    (vec "OsUiSessionSmSafety" 'proof "bench/verify/os/ui/OsUiSessionSmSafety.lean" nil nil)
+    (vec "OsUiV2SmExtracted" 'extracted "bench/verify/os/ui/OsUiV2SmExtracted.lean" "lib/os/ui_v2_sm.aln"
          (rv-os-ui-v2-sm-roots))
-    (vec "OsUiV2SmSafety" 'proof "bench/verify/os/OsUiV2SmSafety.lean" nil nil)
-    (vec "AlienOsDesktopEndToEnd" 'proof "bench/verify/os/AlienOsDesktopEndToEnd.lean" nil nil)
-    (vec "OsNetAccessExtracted" 'extracted "bench/verify/os/OsNetAccessExtracted.lean" "lib/os/net_access.aln"
+    (vec "OsUiV2SmSafety" 'proof "bench/verify/os/ui/OsUiV2SmSafety.lean" nil nil)
+    (vec "AlienOsDesktopEndToEnd" 'proof "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean" nil nil)
+    (vec "OsNetAccessExtracted" 'extracted "bench/verify/os/net/OsNetAccessExtracted.lean" "lib/os/net_access.aln"
          (rv-os-net-access-roots))
-    (vec "OsNetAccessSafety" 'proof "bench/verify/os/OsNetAccessSafety.lean" nil nil)
-    (vec "OsNetAccessObligations" 'proof "bench/verify/os/OsNetAccessObligations.lean" nil nil)
-    (vec "AlienOsNetCert" 'proof "bench/verify/os/AlienOsNetCert.lean" nil nil)
-    (vec "OsNetAccessBridge" 'proof "bench/verify/os/OsNetAccessBridge.lean" nil nil)
-    (vec "OsNetTcpExtracted" 'extracted "bench/verify/os/OsNetTcpExtracted.lean" "lib/os/net_tcp_access.aln"
+    (vec "OsNetAccessSafety" 'proof "bench/verify/os/net/OsNetAccessSafety.lean" nil nil)
+    (vec "OsNetAccessObligations" 'proof "bench/verify/os/net/OsNetAccessObligations.lean" nil nil)
+    (vec "AlienOsNetCert" 'proof "bench/verify/os/net/AlienOsNetCert.lean" nil nil)
+    (vec "OsNetAccessBridge" 'proof "bench/verify/os/net/OsNetAccessBridge.lean" nil nil)
+    (vec "OsNetTcpExtracted" 'extracted "bench/verify/os/net/OsNetTcpExtracted.lean" "lib/os/net_tcp_access.aln"
          (rv-os-net-tcp-access-roots))
-    (vec "OsNetTcpSafety" 'proof "bench/verify/os/OsNetTcpSafety.lean" nil nil)
-    (vec "OsNetIpv6Extracted" 'extracted "bench/verify/os/OsNetIpv6Extracted.lean" "lib/os/net_ipv6_access.aln"
+    (vec "OsNetTcpSafety" 'proof "bench/verify/os/net/OsNetTcpSafety.lean" nil nil)
+    (vec "OsNetIpv6Extracted" 'extracted "bench/verify/os/net/OsNetIpv6Extracted.lean" "lib/os/net_ipv6_access.aln"
          (rv-os-net-ipv6-access-roots))
-    (vec "OsNetIpv6Safety" 'proof "bench/verify/os/OsNetIpv6Safety.lean" nil nil)
-    (vec "OsNetTcpSrvExtracted" 'extracted "bench/verify/os/OsNetTcpSrvExtracted.lean" "lib/os/net_tcp_srv_access.aln"
+    (vec "OsNetIpv6Safety" 'proof "bench/verify/os/net/OsNetIpv6Safety.lean" nil nil)
+    (vec "OsNetTcpSrvExtracted" 'extracted "bench/verify/os/net/OsNetTcpSrvExtracted.lean" "lib/os/net_tcp_srv_access.aln"
          (rv-os-net-tcp-srv-access-roots))
-    (vec "OsNetTcpSrvSafety" 'proof "bench/verify/os/OsNetTcpSrvSafety.lean" nil nil)
-    (vec "OsNetTlsNativeExtracted" 'extracted "bench/verify/os/OsNetTlsNativeExtracted.lean" "lib/os/net_tls_access.aln"
+    (vec "OsNetTcpSrvSafety" 'proof "bench/verify/os/net/OsNetTcpSrvSafety.lean" nil nil)
+    (vec "OsNetTlsNativeExtracted" 'extracted "bench/verify/os/net/OsNetTlsNativeExtracted.lean" "lib/os/net_tls_access.aln"
          (rv-os-net-tls-access-roots))
-    (vec "OsNetTlsNativeSafety" 'proof "bench/verify/os/OsNetTlsNativeSafety.lean" nil nil)
-    (vec "OsNetQuicExtracted" 'extracted "bench/verify/os/OsNetQuicExtracted.lean" "lib/os/net_quic_access.aln"
+    (vec "OsNetTlsNativeSafety" 'proof "bench/verify/os/net/OsNetTlsNativeSafety.lean" nil nil)
+    (vec "OsNetQuicExtracted" 'extracted "bench/verify/os/net/OsNetQuicExtracted.lean" "lib/os/net_quic_access.aln"
          (rv-os-net-quic-access-roots))
-    (vec "OsNetQuicSafety" 'proof "bench/verify/os/OsNetQuicSafety.lean" nil nil)
-    (vec "OsNetH3Extracted" 'extracted "bench/verify/os/OsNetH3Extracted.lean" "lib/os/net_h3_access.aln"
+    (vec "OsNetQuicSafety" 'proof "bench/verify/os/net/OsNetQuicSafety.lean" nil nil)
+    (vec "OsNetH3Extracted" 'extracted "bench/verify/os/net/OsNetH3Extracted.lean" "lib/os/net_h3_access.aln"
          (rv-os-net-h3-access-roots))
-    (vec "OsNetH3Safety" 'proof "bench/verify/os/OsNetH3Safety.lean" nil nil)
-    (vec "OsNetBrowserTabExtracted" 'extracted "bench/verify/os/OsNetBrowserTabExtracted.lean"
+    (vec "OsNetH3Safety" 'proof "bench/verify/os/net/OsNetH3Safety.lean" nil nil)
+    (vec "OsNetBrowserTabExtracted" 'extracted "bench/verify/os/net/OsNetBrowserTabExtracted.lean"
          "lib/browser/net_tab_access.aln" (rv-os-net-browser-tab-access-roots))
-    (vec "OsNetBrowserTabSafety" 'proof "bench/verify/os/OsNetBrowserTabSafety.lean" nil nil)))
+    (vec "OsNetBrowserTabSafety" 'proof "bench/verify/os/net/OsNetBrowserTabSafety.lean" nil nil)))
 
 ;; AlienOS network hardening, wireless state machines, vault, and whole-system proof modules.
 (def rv-modules-os-net-vault ()
@@ -3991,12 +3991,12 @@
                "  (def H2-MAX-HEADER-TABLE-SIZE " "  (def H2-MAX-HEADER-LIST-SIZE " "  (def H2-MAX-HEADERS "
                "  (struct H2DynTable" "  (def- hpack-entry-size " "  (def os-net-h2-hpack-dyn-new "
                "  (def SRV-COOKIE-ROTATE-MS " "  (def SRV-MAX-CONSUMED-COOKIES "))
-    (vec "OsNetHardeningSafety" 'proof "bench/verify/os/OsNetHardeningSafety.lean" nil nil)
+    (vec "OsNetHardeningSafety" 'proof "bench/verify/os/net/OsNetHardeningSafety.lean" nil nil)
     (vec "OsNetHardeningExtractionProofs" 'proof "bench/verify/os_net_extract/OsNetHardeningExtractionProofs.lean" nil nil)
-    (vec "OsNetWlExtracted" 'extracted "bench/verify/os/OsNetWlExtracted.lean" "lib/os/net_wl_access.aln"
+    (vec "OsNetWlExtracted" 'extracted "bench/verify/os/net/OsNetWlExtracted.lean" "lib/os/net_wl_access.aln"
          (rv-os-net-wl-access-roots))
-    (vec "OsNetWlSafety" 'proof "bench/verify/os/OsNetWlSafety.lean" nil nil)
-    (vec "OsNetWlObligations" 'proof "bench/verify/os/OsNetWlObligations.lean" nil nil)
+    (vec "OsNetWlSafety" 'proof "bench/verify/os/net/OsNetWlSafety.lean" nil nil)
+    (vec "OsNetWlObligations" 'proof "bench/verify/os/net/OsNetWlObligations.lean" nil nil)
     (vec "OsNetWlSmExtracted" 'extracted "bench/verify/os_net_extract/OsNetWlSmExtracted.lean"
          "lib/os/net_wl_abi.aln,lib/os/net_wpan.aln"
          (cat "wl-radio-active,wl-radio-rfkill-reserved,wl-radio-requalifying,wl-radio-dead,"
@@ -4011,12 +4011,12 @@
                "  (def wl-pub-word-exhausted-p " "  (def wl-radio-state-project "
                "  (def wl-ble-handle-encrypted-p " "  (def wl-ble-live-sec-gen "
                "  (def WPAN-TX-FC-MAX " "  (def WPAN-RX-FC-MAX " "  (def WPAN-TX-BLOCK-STRIDE "))
-    (vec "OsNetWlSmSafety" 'proof "bench/verify/os/OsNetWlSmSafety.lean" nil nil)
+    (vec "OsNetWlSmSafety" 'proof "bench/verify/os/net/OsNetWlSmSafety.lean" nil nil)
     (vec "OsNetWlSmExtractionProofs" 'proof "bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean" nil nil)
-    (vec "AlienOsWlCert" 'proof "bench/verify/os/AlienOsWlCert.lean" nil nil)
-    (vec "OsNetWlV4Extracted" 'extracted "bench/verify/os/OsNetWlV4Extracted.lean" "lib/os/net_wl_v4_access.aln"
+    (vec "AlienOsWlCert" 'proof "bench/verify/os/net/AlienOsWlCert.lean" nil nil)
+    (vec "OsNetWlV4Extracted" 'extracted "bench/verify/os/net/OsNetWlV4Extracted.lean" "lib/os/net_wl_v4_access.aln"
          (rv-os-net-wl-v4-access-roots))
-    (vec "OsNetWlV4Safety" 'proof "bench/verify/os/OsNetWlV4Safety.lean" nil nil)
+    (vec "OsNetWlV4Safety" 'proof "bench/verify/os/net/OsNetWlV4Safety.lean" nil nil)
     (vec "OsNetWlV4SmExtracted" 'extracted "bench/verify/os_net_extract/OsNetWlV4SmExtracted.lean"
          "lib/os/net_wl_abi_v4.aln,lib/os/net_ble_v4.aln,lib/os/net_wl_failover.aln"
          (cat "aoswl1-version-v2,max-ble-conns-v4,vlt-kind-os-ble-bond,"
@@ -4036,14 +4036,14 @@
                "  (def FO-IFC-STARTING " "  (def FO-IFC-DEAD "
                "  (struct DualStackIfcCtx"
                "  (def- valid-transition-p " "  (def- compute-active-id " "  (def- ctx-is-unauth-p "))
-    (vec "OsNetWlV4SmSafety" 'proof "bench/verify/os/OsNetWlV4SmSafety.lean" nil nil)
+    (vec "OsNetWlV4SmSafety" 'proof "bench/verify/os/net/OsNetWlV4SmSafety.lean" nil nil)
     (vec "OsNetWlV4SmExtractionProofs" 'proof "bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean" nil nil)
-    (vec "OsNetWlV4CompExtracted" 'extracted "bench/verify/os/OsNetWlV4CompExtracted.lean" "lib/os/whole_wl_v4_access.aln"
+    (vec "OsNetWlV4CompExtracted" 'extracted "bench/verify/os/net/OsNetWlV4CompExtracted.lean" "lib/os/whole_wl_v4_access.aln"
          (rv-os-net-wl-v4-comp-roots))
-    (vec "OsNetWlV4CompSafety" 'proof "bench/verify/os/OsNetWlV4CompSafety.lean" nil nil)
+    (vec "OsNetWlV4CompSafety" 'proof "bench/verify/os/net/OsNetWlV4CompSafety.lean" nil nil)
     (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
          "lib/os/net_freestanding.aln" "os-net-freestanding")
-    (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/OsNetFreestandingBridge.lean" nil nil)
+    (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/net/OsNetFreestandingBridge.lean" nil nil)
     (vec "OsVaultExtracted" 'extracted "bench/verify/vault/OsVaultExtracted.lean" "lib/os/vault_access.aln"
          (rv-os-vault-access-roots))
     (vec "OsVaultV2Extracted" 'extracted "bench/verify/vault/OsVaultV2Extracted.lean" "lib/os/vault_v2_access.aln" nil)
@@ -9284,7 +9284,7 @@
 
 ;; Extraction job of one fixture.
 (def rv-t21-extract-spec (alien-lean verify-dir tmp-dir (n str) step-timeout)
-  (vec (cat "t21x:" n) (list alien-lean "--file" (sh/path-join verify-dir (cat n ".aln")) "--out" (sh/path-join tmp-dir (cat n ".lean")))
+  (vec (cat "t21x:" n) (list alien-lean "--file" (sh/path-join verify-dir (cat "neg/" n ".aln")) "--out" (sh/path-join tmp-dir (cat n ".lean")))
        nil nil step-timeout))
 
 ;; Extraction jobs of every fixture and twin.
@@ -9922,18 +9922,18 @@
                     (vec "c_proofs" (list lean-bin "-j" mj (get snap-map "c_proofs")) nil nil step-timeout)
                     (vec "vtc" (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" verif-targets "--out-elf" vt-elf) nil nil step-timeout)
                     (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)
-                    (vec "neg:t15_record_neg_missing" (list lean-bin (sh/path-join verify-dir "t15_record_neg_missing.lean")) nil nil step-timeout)
-                    (vec "neg:t15_record_neg_extra" (list lean-bin (sh/path-join verify-dir "t15_record_neg_extra.lean")) nil nil step-timeout)
-                    (vec "neg:t15_record_neg_dupkey" (list lean-bin (sh/path-join verify-dir "t15_record_neg_dupkey.lean")) nil nil step-timeout)
-                    (vec "neg:t18_neg_record_port_zero" (list lean-bin (sh/path-join verify-dir "t18_neg_record_port_zero.lean")) nil nil step-timeout)
-                    (vec "neg:t18_neg_open_extra_absent" (list lean-bin (sh/path-join verify-dir "t18_neg_open_extra_absent.lean")) nil nil step-timeout)
-                    (vec "neg:t18_neg_list_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_list_bad_elem.lean")) nil nil step-timeout)
-                    (vec "neg:t18_neg_vec_set_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_vec_set_bad_elem.lean")) nil nil step-timeout)
-(vec "neg:t18a_neg_closed_skip" (list lean-bin (sh/path-join verify-dir "t18a_neg_closed_skip.lean")) nil nil step-timeout)
-                    (vec "neg:t18a_neg_fix61_bigint" (list lean-bin (sh/path-join verify-dir "t18a_neg_fix61_bigint.lean")) nil nil step-timeout)
-                    (vec "neg:t18a_neg_trap_default" (list lean-bin (sh/path-join verify-dir "t18a_neg_trap_default.lean")) nil nil step-timeout)
+                    (vec "neg:t15_record_neg_missing" (list lean-bin (sh/path-join verify-dir "neg/t15_record_neg_missing.lean")) nil nil step-timeout)
+                    (vec "neg:t15_record_neg_extra" (list lean-bin (sh/path-join verify-dir "neg/t15_record_neg_extra.lean")) nil nil step-timeout)
+                    (vec "neg:t15_record_neg_dupkey" (list lean-bin (sh/path-join verify-dir "neg/t15_record_neg_dupkey.lean")) nil nil step-timeout)
+                    (vec "neg:t18_neg_record_port_zero" (list lean-bin (sh/path-join verify-dir "neg/t18_neg_record_port_zero.lean")) nil nil step-timeout)
+                    (vec "neg:t18_neg_open_extra_absent" (list lean-bin (sh/path-join verify-dir "neg/t18_neg_open_extra_absent.lean")) nil nil step-timeout)
+                    (vec "neg:t18_neg_list_bad_elem" (list lean-bin (sh/path-join verify-dir "neg/t18_neg_list_bad_elem.lean")) nil nil step-timeout)
+                    (vec "neg:t18_neg_vec_set_bad_elem" (list lean-bin (sh/path-join verify-dir "neg/t18_neg_vec_set_bad_elem.lean")) nil nil step-timeout)
+(vec "neg:t18a_neg_closed_skip" (list lean-bin (sh/path-join verify-dir "neg/t18a_neg_closed_skip.lean")) nil nil step-timeout)
+                    (vec "neg:t18a_neg_fix61_bigint" (list lean-bin (sh/path-join verify-dir "neg/t18a_neg_fix61_bigint.lean")) nil nil step-timeout)
+                    (vec "neg:t18a_neg_trap_default" (list lean-bin (sh/path-join verify-dir "neg/t18a_neg_trap_default.lean")) nil nil step-timeout)
                     (vec "neg:t18b_forged_pure_io_neg"
-                         (list alien-lean "--file" (sh/path-join verify-dir "t18b_forged_pure_io_neg.aln")
+                         (list alien-lean "--file" (sh/path-join verify-dir "neg/t18b_forged_pure_io_neg.aln")
                                "--out" (sh/path-join tmp-dir "t18b_forged_pure_io_neg.lean")
                                "--module" "T18bForgedPureIoNeg")
                          nil nil step-timeout)))

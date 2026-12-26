@@ -1098,7 +1098,7 @@
 ;; The hand-written ZoneSpec IPv4 block of OsNetAccessSafety.lean (first `namespace ZoneSpec` .. `end ZoneSpec`),
 ;; pasted into the classifier witness so `decide` compares the mutant against the normative table itself.
 (def- zone-spec-block ((root str)) -> str !fs-ro
-  (let* ((raw (read-file (sh/path-join root "bench/verify/os/OsNetAccessSafety.lean")))
+  (let* ((raw (read-file (sh/path-join root "bench/verify/os/net/OsNetAccessSafety.lean")))
          (a (string-find raw "namespace ZoneSpec" 0))
          (b (if (fx< a 0) -1 (string-find raw "end ZoneSpec" a))))
     (if (or (fx< a 0) (fx< b 0)) "" (cat (sub raw a (fx+ b 12)) "\n"))))
@@ -1292,7 +1292,7 @@
              (_w (write-file ofile src))
              (orx (extract-module root ofile roots "OsNetAccessExtracted" ldir))
              (ok (chk (and (res/ok-p orx)
-                           (equal (read-file (res/ok-val orx)) (read-file (sh/path-join root "bench/verify/os/OsNetAccessExtracted.lean"))))
+                           (equal (read-file (res/ok-val orx)) (read-file (sh/path-join root "bench/verify/os/net/OsNetAccessExtracted.lean"))))
                       "mutation pipeline reproduces the checked-in OsNetAccessExtracted.lean byte for byte" ok))
              (pr (sh/exec-timeout 120 nil (list (sh/path-join root "build/alien-lean") "--emit-prelude"
                                                 "--out" (sh/path-join ldir "AlienPrelude.lean")) ""))
@@ -1308,7 +1308,7 @@
              (w3 (if ok (index-results (sh/run-parallel 4 (wit-lean-jobs lean ldir (len ms) nil)) (map)) (map)))
              (kok (kill-verdicts w1 w3 ms 1 ok))
              (rok (red-verdicts w1 rs 1 n-samples
-                                (read-file (sh/path-join root "bench/verify/os/OsNetAccessObligations.lean")) ok))
+                                (read-file (sh/path-join root "bench/verify/os/net/OsNetAccessObligations.lean")) ok))
              (_rm (sh/rm-rf tdir))
              (secs (fx/ (fx- (sys-time-ns) t0) 1000000000)))
         (print (cat "[INFO] mutation tests: " (str (len ms)) " killed-mutant fixtures, " (str (len rs))
@@ -1327,7 +1327,7 @@
       (and (lean-builds-ok m (cdr mods)) (not (null o))))))
 
 ;; 6. Verify deterministic byte-exact freshness of AlienOsNetCert.lean emission (Section 3.5 item 4). The checked-in
-;;    bench/verify/os/AlienOsNetCert.lean MUST exist and equal the emitted bytes; a missing file is a failure.
+;;    bench/verify/os/net/AlienOsNetCert.lean MUST exist and equal the emitted bytes; a missing file is a failure.
 (def- test-cert-freshness ((root str)) -> bool (!io !fs !exec)
   (let* ((tdir (sh/mktemp-dir "aliennet_cert_fresh"))
          (ok t))
@@ -1340,12 +1340,12 @@
              (disk1 (if (res/ok-p w1) (read-file p1) ""))
              (ok (chk (and (fx> (len disk1) 100) (equal disk1 (res/ok-val e2)))
                       "os_net_cert emission is deterministic byte-for-byte" ok))
-             (checked-in (sh/path-join root "bench/verify/os/AlienOsNetCert.lean"))
+             (checked-in (sh/path-join root "bench/verify/os/net/AlienOsNetCert.lean"))
              (present (sh/file-p checked-in))
-             (ok (chk present "bench/verify/os/AlienOsNetCert.lean is missing (regenerate with os-net-cert-write-lean)" ok))
+             (ok (chk present "bench/verify/os/net/AlienOsNetCert.lean is missing (regenerate with os-net-cert-write-lean)" ok))
              (ok (if present
                    (chk (equal (read-file checked-in) disk1)
-                        "bench/verify/os/AlienOsNetCert.lean is stale: it differs from the emitted bytes" ok)
+                        "bench/verify/os/net/AlienOsNetCert.lean is stale: it differs from the emitted bytes" ok)
                    ok))
              (_ (sh/rm-rf tdir)))
         ok))))
@@ -1356,7 +1356,7 @@
   (if (null mods)
     ok
     (let* ((m (car mods))
-           (rel (cat "bench/verify/os/" m))
+           (rel (cat "bench/verify/os/net/" m))
            (full (sh/path-join root rel)))
       (if (not (sh/file-p full))
         (progn
@@ -1767,10 +1767,10 @@
 ;; fails the gate.
 (def- test-statement-manifests ((root str)) -> bool (!io !fs-ro)
   (let* ((d (sh/path-join root "bench/verify/os"))
-         (ext (read-file (sh/path-join d "OsNetAccessExtracted.lean")))
-         (saf (read-file (sh/path-join d "OsNetAccessSafety.lean")))
-         (obl (read-file (sh/path-join d "OsNetAccessObligations.lean")))
-         (brg (read-file (sh/path-join d "OsNetAccessBridge.lean")))
+         (ext (read-file (sh/path-join d "net/OsNetAccessExtracted.lean")))
+         (saf (read-file (sh/path-join d "net/OsNetAccessSafety.lean")))
+         (obl (read-file (sh/path-join d "net/OsNetAccessObligations.lean")))
+         (brg (read-file (sh/path-join d "net/OsNetAccessBridge.lean")))
          (rows19 (manifest-rows (read-file (sh/path-join d "n19_clauses.txt"))))
          (rows16 (manifest-rows (read-file (sh/path-join d "n16_domains.txt"))))
          (k19 (row-keys rows19 "" nil nil))

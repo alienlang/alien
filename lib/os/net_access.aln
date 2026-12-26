@@ -1,6 +1,6 @@
 ;;; lib/os/net_access.aln -- AlienOS Proven Networking decision kernel.
 ;;; Pure (--caps none --strict-types), zero imports, fx* scalar arithmetic only, so build/alien-lean
-;;; extracts every function into bench/verify/os/OsNetAccessExtracted.lean.
+;;; extracts every function into bench/verify/os/net/OsNetAccessExtracted.lean.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md section 3.
 
 (module os.net_access

@@ -1,7 +1,7 @@
 ;;; lib/os/net_tcp_srv_access.aln -- Zero-import AlienNet v3 scalar TCP server decision kernel.
 ;;;
 ;;; Pure (--caps none --strict-types), zero imports, fx* scalar arithmetic only, so build/alien-lean
-;;; extracts every function into bench/verify/os/OsNetTcpSrvExtracted.lean for Lean 4 proofs NS1..NS8.
+;;; extracts every function into bench/verify/os/net/OsNetTcpSrvExtracted.lean for Lean 4 proofs NS1..NS8.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 3.2, 7.1.
 
 (module os.net_tcp_srv_access

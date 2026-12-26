@@ -63,7 +63,7 @@ Typed Tier-2 `svc-ui-*` wrappers (`lib/os/ui_sys.aln`) over `os/ui_service.aln` 
   - 1-4: `os-ui-valid-id-p`, `os-ui-valid-ts-p`, `os-ui-lease-ok`, `os-ui-lifecycle-ok` (pointwise equivalent to AlienFS Root 8). 5-6: `os-ui-layer-allowed-core`, `os-ui-commit-allowed-core` (29 args, implies AlienFS `os-acc-egress-allowed-core`).
   - 7-11: `os-ui-ptr-route-core`, `os-ui-key-route-core`, `os-ui-focus-allowed-core`, `os-ui-gesture-ok-core`, `os-ui-activation-ok-core` (integer microseconds, 400 ms delay, geometry/content epochs, quiet interval).
   - 12-13: `os-ui-consent-admit-core`, `os-ui-consent-complete-ok-core` (24 args). 14-16: `os-ui-media-deliver-ok-core`, `os-ui-sensor-power-ok-core`, `os-ui-indicator-on-core` (linger `3..30 s`). 17-18: `os-ui-derive-sub-ok-core` (32 args), `os-ui-sys-decide-ok-core`.
-- **4.4 Lean 4 Safety Theorems (`bench/verify/os/OsUiAccessSafety.lean` + `OsUiAccessObligations.lean`):** proves `U0..U16` (incl. cross-module `U0_lifecycle_equiv_alienfs` and `U2b_commit_implies_alienfs_egress` importing `OsAccessExtracted`) plus witnesses `UW1..UW11`, extended by stateful wrapper/protocol/media/compositor/session/V2/end-to-end proofs (**573 public / 750 total** `0 sorry` theorems under `make verify-os-ui`).
+- **4.4 Lean 4 Safety Theorems (`bench/verify/os/ui/OsUiAccessSafety.lean` + `OsUiAccessObligations.lean`):** proves `U0..U16` (incl. cross-module `U0_lifecycle_equiv_alienfs` and `U2b_commit_implies_alienfs_egress` importing `OsAccessExtracted`) plus witnesses `UW1..UW11`, extended by stateful wrapper/protocol/media/compositor/session/V2/end-to-end proofs (**573 public / 750 total** `0 sorry` theorems under `make verify-os-ui`).
 - **4.5 Wrapper Obligations, `AOSD1` Certificate & `make verify-os-ui`:** root proofs paired with wrapper obligations `WO1..WO12`, trace witnesses `TW1..TW6`, generated `AlienOsDesktopCert.lean`, semantic mutant kills, and `make verify-os-ui` (wired into `make verify`).
 
 <a id="5-compositor-os_display-surfaces-trusted-strip-exposure-presentation--object-tiles"></a>
@@ -144,7 +144,7 @@ Normative structs live in the desktop modules:
 - **B.1 Canonical Wire Layout & Installed-App Rows (Installed Apps Post-v1):** canonical little-endian binary `"AOSD1"` header, `DesktopParams`, `UiPlatform`, sorted `DesktopDomainSpec` rows, trust-class ceilings (`TC-SYSTEM`, `TC-STORE`, `TC-OWNER`, `TC-UNTRUSTED`).
 - **B.2 Validation (Fail Closed With `ERR_CORRUPT`):** strict bounds on geometry, delays (`UI-ENABLE-DELAY-MS = 400`), rate caps, sorted unique domain IDs, reserved `dom=15` rejection, `AOSP1`/`AOSN1` cross-checks in `lib/os/ui_profiles.aln`.
 - **B.3 Canonical Demo Table:** `T3-Wasm` / `T3-HW` demo domains (`1, 2, 3, 5, 6, 11, 14, 16, 17`) with certified masks and digest pins.
-- **B.4 Golden Vector (Mandatory in `tests/run_os_ui_access_test.aln`):** pinned canonical `AOSD1` SHA-256 digest checked in `bench/verify/os/AlienOsDesktopCert.lean` and `tests/run_os_ui_access_test.aln`.
+- **B.4 Golden Vector (Mandatory in `tests/run_os_ui_access_test.aln`):** pinned canonical `AOSD1` SHA-256 digest checked in `bench/verify/os/ui/AlienOsDesktopCert.lean` and `tests/run_os_ui_access_test.aln`.
 - **B.5 `T3-HW` Profile:** `UiPlatform.tier = 1`, `EV-L` scanout evidence, `P6`/`P7` hardware prerequisites.
 
 ## Appendix C: Call Schema, Sentinels & Error Precedence
@@ -175,4 +175,4 @@ Canonical `os/ui_service.aln` JSON/trap call schemas, `0` sentinel rules, and pe
 
 ## Appendix D: Witness Tuples (`UW1..UW11`)
 
-Executable `by decide` positive and negative witness tuples for Roots 1-18 verified in `bench/verify/os/OsUiAccessSafety.lean` and `OsUiAccessObligations.lean`.
+Executable `by decide` positive and negative witness tuples for Roots 1-18 verified in `bench/verify/os/ui/OsUiAccessSafety.lean` and `OsUiAccessObligations.lean`.

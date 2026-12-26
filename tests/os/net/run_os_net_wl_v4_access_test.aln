@@ -418,9 +418,9 @@
 
 ;; Run Lean 4.36.0 verification via run_verify.aln --verify-acr-file on all 3 v4 Lean files.
 (def- test-lean-v4 () -> bool (!io !exec)
-  (let* ((fs (list "bench/verify/os/OsNetWlV4Extracted.lean"
-                   "bench/verify/os/OsNetWlV4Safety.lean"
-                   "bench/verify/os/OsNetWlV4SmSafety.lean")))
+  (let* ((fs (list "bench/verify/os/net/OsNetWlV4Extracted.lean"
+                   "bench/verify/os/net/OsNetWlV4Safety.lean"
+                   "bench/verify/os/net/OsNetWlV4SmSafety.lean")))
     (test-lean-loop fs t)))
 
 ;; Execute run_verify.aln --verify-acr-file on each Lean proof file.

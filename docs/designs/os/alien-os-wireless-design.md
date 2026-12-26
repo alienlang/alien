@@ -138,7 +138,7 @@ Canonical little-endian binary format (`"AOSWL1\0"`, `version = 1`, `<= 65,536 B
 <a id="71-exact-23-root-extraction-manifest-libos_net_wl_accessaln-all-inputs-in-infix61"></a>
 ### 7.1 Exact 23-Root Extraction Manifest (`lib/os/net_wl_access.aln`, All Inputs in `inFix61`)
 
-Zero-import pure 23-root decision kernel mechanically extracted into `bench/verify/os/OsNetWlExtracted.lean` covering Wi-Fi suite/EAPOL/KRACK/firmware/MAC (`os-wl-fw-stage-ok`, `os-wl-eapol-rx-ok`, `os-wl-key-install-ok`, `os-wl-mac-priv-ok`),
+Zero-import pure 23-root decision kernel mechanically extracted into `bench/verify/os/net/OsNetWlExtracted.lean` covering Wi-Fi suite/EAPOL/KRACK/firmware/MAC (`os-wl-fw-stage-ok`, `os-wl-eapol-rx-ok`, `os-wl-key-install-ok`, `os-wl-mac-priv-ok`),
 BLE pairing/RPA/ATT/handle promotion (`os-wl-ble-pair-ok`, `os-wl-ble-rpa-ok`, `os-wl-ble-att-ok`), 802.15.4/6LoWPAN (`os-wl-wpan-tx-ok`, `os-wl-wpan-rx-ok`, `os-wl-6lo-frag-ok`), WWAN PDN/roaming/metering (`os-wl-wwan-pdn-ok`), and scan permits (`os-wl-scan-admit-ok`, `os-wl-scan-deliver-ok`).
 
 ### 7.2 Lean 4 Safety Theorems (`WL1..WL12`), Wrapper Obligations & Mutation Gate

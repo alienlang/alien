@@ -4,7 +4,7 @@
 ;;; Verifies Proposal 5:
 ;;;   1. Runtime witnesses for lib/os/ui_session_sm.aln (boot nonce, re-boot, sticky framed_ro,
 ;;;      monotonic clock, fencing, 2-step presentation handoff, Root 6 exposure delay, SAK teardown).
-;;;   2. Byte-exact alien-lean extraction freshness of bench/verify/os/OsUiSessionSmExtracted.lean.
+;;;   2. Byte-exact alien-lean extraction freshness of bench/verify/os/ui/OsUiSessionSmExtracted.lean.
 ;;;   3. Lean 4.36.0 kernel verification + 100% #print axioms audit (0 sorry, 0 axiom, -DwarningAsError=true)
 ;;;      for OsUiSessionSmSafety.lean (54 public theorems) and AlienOsDesktopEndToEnd.lean (11 public
 ;;;      theorems composing all 6 Desktop safety modules + AlienOsDesktopCert).
@@ -213,7 +213,7 @@
 ;; Gate 2: Verify OsUiSessionSmExtracted.lean is byte-exact fresh from lib/os/ui_session_sm.aln.
 (def- test-extraction-freshness ((root str) (tdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (read-file (sh/path-join root "lib/os/ui_session_sm.aln")))
-         (cur (read-file (sh/path-join root "bench/verify/os/OsUiSessionSmExtracted.lean")))
+         (cur (read-file (sh/path-join root "bench/verify/os/ui/OsUiSessionSmExtracted.lean")))
          (gen-p (sh/path-join tdir "OsUiSessionSmExtracted.fresh.lean"))
          (ok-ext (extract-session-sm root src tdir gen-p))
          (ok (chk (and ok-ext (equal cur (read-file gen-p)))
@@ -334,8 +334,8 @@
            (_ (write-file tmp-aln msrc))
            (ext-p (sh/path-join mdir "OsUiSessionSmExtracted.lean"))
            (oln-p (sh/path-join mdir "OsUiSessionSmExtracted.olean"))
-           (saf-p (sh/path-join root "bench/verify/os/OsUiSessionSmSafety.lean"))
-           (e2e-p (sh/path-join root "bench/verify/os/AlienOsDesktopEndToEnd.lean"))
+           (saf-p (sh/path-join root "bench/verify/os/ui/OsUiSessionSmSafety.lean"))
+           (e2e-p (sh/path-join root "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean"))
            (sh-script
              (cat "\"$1\" --module OsUiSessionSmExtracted --import-prelude --roots \"$2\" --file \"$3\" --out \"$4\" || exit 2; "
                   "LEAN_PATH=\"$5\" \"$6\" -j 1 --root=\"$7\" -o \"$8\" \"$4\" || exit 3; "
@@ -383,37 +383,37 @@
              (odir-ssm (sh/path-join tdir "oleans_ssm"))
              (_ (sh/mkdir-p odir))
              (_ (sh/mkdir-p odir-ssm))
-             (saf-raw (read-file (sh/path-join root "bench/verify/os/OsUiSessionSmSafety.lean")))
-             (e2e-raw (read-file (sh/path-join root "bench/verify/os/AlienOsDesktopEndToEnd.lean")))
+             (saf-raw (read-file (sh/path-join root "bench/verify/os/ui/OsUiSessionSmSafety.lean")))
+             (e2e-raw (read-file (sh/path-join root "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")))
              (ok t)
              (ok (chk (and (no-escape-tokens-p (s/split-lines saf-raw) nil)
                            (no-escape-tokens-p (s/split-lines e2e-raw) nil))
                       "zero sorry/admit/axiom/native_decide in SessionSmSafety and EndToEnd" ok))
              (stage1 (list (cons "AlienPrelude" "bench/verify/AlienPrelude.lean")
-                           (cons "AlienOsDesktopCert" "bench/verify/os/AlienOsDesktopCert.lean")))
+                           (cons "AlienOsDesktopCert" "bench/verify/os/ui/AlienOsDesktopCert.lean")))
              (stage2 (list (cons "OsAccessExtracted" "bench/verify/os/OsAccessExtracted.lean")
-                           (cons "OsUiAccessExtracted" "bench/verify/os/OsUiAccessExtracted.lean")
-                           (cons "OsUiHwSmExtracted" "bench/verify/os/OsUiHwSmExtracted.lean")
-                           (cons "OsUiProtoSmExtracted" "bench/verify/os/OsUiProtoSmExtracted.lean")
-                           (cons "OsUiMediaSmExtracted" "bench/verify/os/OsUiMediaSmExtracted.lean")
-                           (cons "OsUiCompositorExtracted" "bench/verify/os/OsUiCompositorExtracted.lean")))
-             (stage3 (list (cons "OsUiAccessSafety" "bench/verify/os/OsUiAccessSafety.lean")
-                           (cons "OsUiHwSmSafety" "bench/verify/os/OsUiHwSmSafety.lean")
-                           (cons "OsUiProtoSmSafety" "bench/verify/os/OsUiProtoSmSafety.lean")
-                           (cons "OsUiMediaSmSafety" "bench/verify/os/OsUiMediaSmSafety.lean")
-                           (cons "OsUiCompositorSafety" "bench/verify/os/OsUiCompositorSafety.lean")))
+                           (cons "OsUiAccessExtracted" "bench/verify/os/ui/OsUiAccessExtracted.lean")
+                           (cons "OsUiHwSmExtracted" "bench/verify/os/ui/OsUiHwSmExtracted.lean")
+                           (cons "OsUiProtoSmExtracted" "bench/verify/os/ui/OsUiProtoSmExtracted.lean")
+                           (cons "OsUiMediaSmExtracted" "bench/verify/os/ui/OsUiMediaSmExtracted.lean")
+                           (cons "OsUiCompositorExtracted" "bench/verify/os/ui/OsUiCompositorExtracted.lean")))
+             (stage3 (list (cons "OsUiAccessSafety" "bench/verify/os/ui/OsUiAccessSafety.lean")
+                           (cons "OsUiHwSmSafety" "bench/verify/os/ui/OsUiHwSmSafety.lean")
+                           (cons "OsUiProtoSmSafety" "bench/verify/os/ui/OsUiProtoSmSafety.lean")
+                           (cons "OsUiMediaSmSafety" "bench/verify/os/ui/OsUiMediaSmSafety.lean")
+                           (cons "OsUiCompositorSafety" "bench/verify/os/ui/OsUiCompositorSafety.lean")))
              (ok (if ok (compile-deps-parallel root lean-bin odir stage1) nil))
              (ok (if ok (compile-deps-parallel root lean-bin odir stage2) nil))
              (ok (if ok (compile-deps-parallel root lean-bin odir stage3) nil))
              (lpath-full (cat odir-ssm ":" odir))
              (r-ext (if ok (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lpath-full) lean-bin "-DwarningAsError=true"
                                               "-o" (sh/path-join odir-ssm "OsUiSessionSmExtracted.olean")
-                                              (sh/path-join root "bench/verify/os/OsUiSessionSmExtracted.lean")) "")
+                                              (sh/path-join root "bench/verify/os/ui/OsUiSessionSmExtracted.lean")) "")
                       (vec 1 "" "")))
              (ok (chk (fx= (at r-ext 0) 0) (cat "OsUiSessionSmExtracted.lean compile: " (at r-ext 1) (at r-ext 2)) ok))
              (r-saf (if ok (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lpath-full) lean-bin "-DwarningAsError=true"
                                               "-o" (sh/path-join odir-ssm "OsUiSessionSmSafety.olean")
-                                              (sh/path-join root "bench/verify/os/OsUiSessionSmSafety.lean")) "")
+                                              (sh/path-join root "bench/verify/os/ui/OsUiSessionSmSafety.lean")) "")
                       (vec 1 "" "")))
              (sout (cat (at r-saf 1) (at r-saf 2)))
              (ok (chk (and (fx= (at r-saf 0) 0)
@@ -430,7 +430,7 @@
                       (cat "OsUiSessionSmSafety.lean compile + axiom audit: " sout) ok))
              (r-e2e (if ok (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lpath-full) lean-bin "-DwarningAsError=true"
                                               "-o" (sh/path-join odir-ssm "AlienOsDesktopEndToEnd.olean")
-                                              (sh/path-join root "bench/verify/os/AlienOsDesktopEndToEnd.lean")) "")
+                                              (sh/path-join root "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")) "")
                       (vec 1 "" "")))
              (eout (cat (at r-e2e 1) (at r-e2e 2)))
              (ok (chk (and (fx= (at r-e2e 0) 0)
