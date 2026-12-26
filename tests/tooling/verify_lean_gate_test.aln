@@ -529,35 +529,107 @@
           (run "relative script path" bin "bench/verify/fsm/verify_lean.aln" out nil 2 "no checkout with")
           (run "empty script path" bin "" root nil 1 found))))
 
-;; Stub Lean binaries that report success without proving anything, print junk or fail must not pass, and neither must a
-;; leanchecker beside them that fails or that others could replace.
+;; Format declared theorems as const lines for a stub environment audit.
+(def- audit-const-lines ((ths (list lt/Theorem)) (acc (list str))) -> (list str)
+  (if (null ths)
+    (reverse acc)
+    (let ((th (car ths)))
+      (audit-const-lines (cdr ths)
+        (cons (cat "const\ttheorem\t" (if (lt/theorem-private th) "private" "public") "\t"
+                   (lt/theorem-name th) "\t")
+              acc)))))
+
+;; Build a valid environment listing for the real train modules so stub Lean binaries can
+;; pass audit-env and exercise replay (leanchecker) checks.
+(def- train-audit-lines ((root str) (mods (list str)) (n i64) (acc (list str))) -> str !fs-ro
+  (if (null mods)
+    (cat (string-join (reverse (cons (cat "end\t" (str n)) acc)) "\n") "\n")
+    (let* ((md (car mods))
+           (src (read-file (cat root "/bench/verify/train/" md ".lean")))
+           (ths (match (lt/check-source md src nil)
+                  ((Ok xs) xs)
+                  ((Err e) (error (cat "[stub fixture] " e))))))
+      (train-audit-lines root (cdr mods) (fx+ n (len ths))
+        (append (reverse (audit-const-lines ths nil)) (cons (cat "module\t" md) acc))))))
+
+;; Write one stub Lean binary and build its Case.
+(def- stub-case ((x Ctx) (suite str) (name str) (body str) (rc i64) (want str)) -> Case
+    (!fs !exec)
+  (let* ((work (ctx-work x))
+         (dir (make-dir (cat work "/stub-" name "/bin")))
+         (stub (write-stub (cat dir "/lean") body)))
+    (make-Case (cat suite " stub " name) (list (gate-bin x suite) "--lean" stub)
+               (clean-env work) (ctx-root x) rc want)))
+
+;; Write one stub leanchecker binary under work/stub-<name>/bin/leanchecker.
+(def- stub-checker ((work str) (name str) (body str)) -> str (!fs !exec)
+  (write-stub (cat (make-dir (cat work "/stub-" name "/bin")) "/leanchecker") body))
+
+;; Stub Lean binaries that report success without proving anything, print junk or fail must
+;; not pass, and neither must a leanchecker beside them that fails or that others could
+;; replace.
 (def- stub-cases ((x Ctx)) -> (list Case) (!fs !exec)
   (let* ((work (ctx-work x))
+         (audit-file (cat work "/train-audit.txt"))
          (on-audit "case \"$*\" in *audit_env.lean) ")
-         (loose (write-stub (cat (make-dir (cat work "/stub-loose/bin")) "/leanchecker") "exit 0\n"))
+         (pass-audit (cat on-audit "cat '" audit-file "'; exit 0;; esac\n"))
+         (loose (stub-checker work "loose" "exit 0\n"))
          (ver "[ \"$1\" = --version ] && { echo 'Lean (version 4.36.0, stub)'; exit 0; }\n")
-         (run (lambda ((suite str) (name str) (body str) (want str)) -> Case
-                (make-Case (cat suite " stub " name)
-                           (list (gate-bin x suite) "--lean"
-                                 (write-stub (cat (make-dir (cat work "/stub-" name "/bin")) "/lean") body))
-                           (clean-env work) (ctx-root x) 1 want))))
-    (write-stub (cat (make-dir (cat work "/stub-checker/bin")) "/leanchecker") "echo \"boom $LEAN_SYSROOT $*\"\nexit 3\n")
+         (pfx (lambda ((nm str)) -> str
+                (cat ver pass-audit "[ \"$1\" = --print-prefix ] && echo '" work "/stub-"
+                     nm "'\nexit 0\n")))
+         (train-mods '("TrainArenaProofs" "TrainLoraGrpoProofs" "diff_planner_check"))
+         (each-body
+           (cat "[ \"$#\" -ne 1 ] && { echo \"multi-arg $*\"; exit 99; }\n"
+                "echo \"checked $1\"\n"
+                "[ \"$1\" = diff_planner_check ] && exit 3\nexit 0\n"))
+         (opaque-audit
+           (cat ver on-audit
+                "printf 'module\\tTrainArenaProofs\\n"
+                "const\\topaque\\tpublic\\tAlienTrain.Arena.spin\\t\\nend\\t1\\n';"
+                " exit 0;; esac\nexit 0\n")))
+    (write-file audit-file (train-audit-lines (ctx-root x) train-mods 0 nil))
+    (stub-checker work "checker" "echo \"boom $LEAN_SYSROOT $*\"\nexit 3\n")
+    (stub-checker work "checker-each" each-body)
+    (stub-checker work "checker-signal" "exit 139\n")
+    (stub-checker work "audit-before-replay" "exit 139\n")
     (check (sh/chmod "777" loose) "fixture" "chmod")
-    (list (run "train" "silent" (cat ver "exit 0\n") "environment listing has no end line")
-          (run "train" "no-checker" (cat ver "exit 0\n") "[SKIP] kernel replay: no leanchecker beside lean")
-          (run "train" "checker" (cat ver "[ \"$1\" = --print-prefix ] && echo '" work "/stub-checker'\nexit 0\n")
-               (cat "leanchecker failed with exit status 3\nboom " work
-                    "/stub-checker TrainArenaProofs TrainLoraGrpoProofs diff_planner_check"))
-          (run "train" "loose" (cat ver "exit 0\n") (cat "not a trusted executable: " loose))
-          (run "train" "prefix" (cat ver "[ \"$1\" = --print-prefix ] && exit 4\nexit 0\n") "lean --print-prefix failed with exit status 4")
-          (run "train" "noisy" (cat ver "echo note\n") "lean TrainArenaProofs.lean printed unexpected output\nnote")
-          (run "fsm" "noisy-errors" (cat ver "echo note >&2\n") "lean AlienFSM/Spec.lean printed unexpected output\nnote")
-          (run "train" "noisy-audit" (cat ver on-audit "echo note >&2;; esac\n") "environment audit printed unexpected output\nnote")
-          (run "fsm" "silent-report" (cat ver "exit 0\n") "axiom report misses AlienFSM.canAcceptEof_eq_stackEofOk")
-          (run "train" "forged" (cat ver on-audit "echo '[PASS]';; esac\n") "unexpected environment line")
-          (run "train" "status" (cat ver "echo boom >&2\nexit 3\n") "failed with exit status 3\nboom")
-          (run "train" "no-version" "exit 0\n" "unrecognized lean --version output")
-          (run "train" "bad-version" "exit 7\n" "lean --version failed with exit status 7"))))
+    (list (stub-case x "train" "silent" (cat ver "exit 0\n") 1
+                     "environment listing has no end line")
+          (stub-case x "train" "no-checker" (cat ver pass-audit "exit 0\n") 0
+                     "[SKIP] kernel replay: no leanchecker beside lean")
+          (stub-case x "train" "checker" (pfx "checker") 1
+                     (cat "leanchecker failed with exit status 3\nboom " work
+                          "/stub-checker TrainArenaProofs"))
+          (stub-case x "train" "checker-each" (pfx "checker-each") 1
+                     "leanchecker failed with exit status 3\nchecked diff_planner_check")
+          (stub-case x "train" "checker-signal" (pfx "checker-signal") 1
+                     "leanchecker failed with exit status 139 (signal 11)")
+          (stub-case x "train" "audit-before-replay" opaque-audit 1
+                     "opaque declaration AlienTrain.Arena.spin in TrainArenaProofs")
+          (stub-case x "train" "loose" (cat ver pass-audit "exit 0\n") 1
+                     (cat "not a trusted executable: " loose))
+          (stub-case x "train" "prefix"
+                     (cat ver pass-audit "[ \"$1\" = --print-prefix ] && exit 4\nexit 0\n") 1
+                     "lean --print-prefix failed with exit status 4")
+          (stub-case x "train" "noisy" (cat ver "echo note\n") 1
+                     "lean TrainArenaProofs.lean printed unexpected output\nnote")
+          (stub-case x "fsm" "noisy-errors" (cat ver "echo note >&2\n") 1
+                     "lean AlienFSM/Spec.lean printed unexpected output\nnote")
+          (stub-case x "train" "noisy-audit" (cat ver on-audit "echo note >&2;; esac\n") 1
+                     "environment audit printed unexpected output\nnote")
+          (stub-case x "fsm" "silent-report" (cat ver "exit 0\n") 1
+                     "axiom report misses AlienFSM.canAcceptEof_eq_stackEofOk")
+          (stub-case x "train" "forged" (cat ver on-audit "echo '[PASS]';; esac\n") 1
+                     "unexpected environment line")
+          (stub-case x "train" "status" (cat ver "echo boom >&2\nexit 3\n") 1
+                     "failed with exit status 3\nboom")
+          (stub-case x "train" "timeout" (cat ver "exit 124\n") 1
+                     "failed with exit status 124 (time limit)")
+          (stub-case x "train" "no-version" "exit 0\n" 1
+                     "unrecognized lean --version output")
+          (stub-case x "train" "bad-version" "exit 7\n" 1
+                     "lean --version failed with exit status 7"))))
 
 ;; LEAN_BIN works as --lean does, and the flag wins. A stub that others could replace is refused.
 (def- lean-bin-cases ((x Ctx) (stub str)) -> (list Case) (!fs !exec)
@@ -780,22 +852,45 @@
           (run "ignore-fn-mixed" (hush "@[simp, unused_variables_ignore_fn] " "") 0 "")
           (run "verso" (cat (verso "nope") "theorem a : True := trivial\n") 1 "Unknown identifier `nope`"))))
 
-;; A Lean that slips a proof of False past the kernel into one module, which only leanchecker sees: the constant has no
-;; source position and reaches no axiom.
-(def- forger ((x Ctx)) -> Case (!fs !exec)
-  (let* ((dir (make-dir (cat (ctx-work x) "/forger")))
-         (tmp (make-dir (cat (ctx-work x) "/tmp/forger")))
+;; A Lean that slips a proof of False past the kernel into mod-file, which passes audit-env
+;; (no source position, zero axioms) so only leanchecker sees it.
+(def- forger-on ((x Ctx) (id str) (label str) (mod-file str)) -> Case (!fs !exec)
+  (let* ((dir (make-dir (cat (ctx-work x) "/" id)))
+         (tmp (make-dir (cat (ctx-work x) "/tmp/" id)))
          (lean (ctx-lean x))
-         (file (cat dir "/TrainLoraGrpoProofs.lean")))
+         (file (cat dir "/" mod-file)))
     (write-file (cat dir "/tail")
-      (cat "open Lean Elab Command in\nset_option debug.skipKernelTC true in\nrun_cmd liftCoreM <| addDecl (.thmDecl { name := `forged, "
-           "levelParams := [], type := mkConst ``False, value := mkConst ``True.intro })\n"))
-    (make-Case "train forged module"
+      (cat "open Lean Elab Command in\nset_option debug.skipKernelTC true in\n"
+           "run_cmd liftCoreM <| addDecl (.thmDecl { name := `forged, levelParams := [], "
+           "type := mkConst ``False, value := mkConst ``True.intro })\n"))
+    (make-Case label
       (list (gate-bin x "train") "--lean"
             (write-stub (cat dir "/lean")
-              (cat "case \"$*\" in */TrainLoraGrpoProofs.lean)\n{ echo 'import Lean'; cat \"$6\" '" dir "/tail'; } > '" file "'\n"
-                   "exec '" lean "' \"$1\" -R '" dir "' -o \"$5\" '" file "';;\nesac\nexec '" lean "' \"$@\"\n")))
+              (cat "case \"$*\" in */" mod-file ")\n"
+                   "{ echo 'import Lean'; cat \"$6\" '" dir "/tail'; } > '" file "'\n"
+                   "exec '" lean "' \"$1\" -R '" dir "' -o \"$5\" '" file "';;\nesac\n"
+                   "exec '" lean "' \"$@\"\n")))
       (clean-env tmp) (ctx-root x) 1 "leanchecker failed with exit status 1")))
+
+;; Live [train partial] against a crashing leanchecker prefix: proves audit-env catches
+;; partial def spin before leanchecker ever runs.
+(def- partial-no-replay ((x Ctx)) -> Case (!fs !exec)
+  (let* ((id "partial-no-replay")
+         (dir (make-dir (cat (ctx-work x) "/" id)))
+         (tmp (make-dir (cat (ctx-work x) "/tmp/" id)))
+         (spin "partial def spin (n : Nat) : Nat := spin (n + 1)\n")
+         (tree (make-tree x "train" (cat (ctx-work x) "/live/" id)
+                 (list (make-Edit "TrainArenaProofs.lean" (anchor) (cat spin (anchor))))))
+         (lean (ctx-lean x)))
+    (write-stub (cat (make-dir (cat dir "/bin")) "/leanchecker") "exit 139\n")
+    (make-Case "train partial audits before replay"
+      (list (gate-bin x "train") "--lean"
+            (write-stub (cat dir "/lean")
+              (cat "[ \"$1\" = --print-prefix ] && { echo '" dir "'; exit 0; }\n"
+                   "exec '" lean "' \"$@\"\n"))
+            "--root" tree)
+      (clean-env tmp) (ctx-work x) 1
+      "opaque declaration AlienTrain.Arena.spin in TrainArenaProofs")))
 
 ;; The listing program against a compiled module: hand-written unsafe, opaque and axiom declarations are refused, and the
 ;; unsafe tag reader that Lean adds to an enumeration is not.
@@ -834,7 +929,11 @@
            (check-listing x "axiom" "axiom z : False\n" "axiom declaration z in M")
            (check-listing x "stop" "theorem s : 1 = 2 := by stop rfl\n" "s in M reaches axiom sorryAx")
            (run-cases (readings x) 4)
-           (run-cases (cons (forger x) (append (positives x) (mutants x))) 4)
+           (let ((f1 (forger-on x "forger" "train forged module" "TrainLoraGrpoProofs.lean"))
+                 (f2 (forger-on x "forger-last" "train forged last module"
+                                "diff_planner_check.lean"))
+                 (p0 (partial-no-replay x)))
+             (run-cases (append (list f1 f2 p0) (append (positives x) (mutants x))) 4))
            (check-clean x)
            nil)))))
 
