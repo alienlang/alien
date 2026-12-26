@@ -355,7 +355,9 @@
                               (_n3 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_cuda_flux.h" "ALIEN_ML_HAVE_W2F_LEAVES" d-w2h))
                               (_n4 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_cuda_vit_fused.h" "ALIEN_ML_HAVE_W2F_LEAVES" d-w2h))
                               (_n5 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_cuda_quant_suite.h" "ALIEN_ML_HAVE_W2F_LEAVES" d-w2h))
-                              (_okn (print "[OK] Negative #error fail-closed verified on all 5 W2F headers"))
+                              (_n6 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_cuda_quant.h"
+                                                              "ALIEN_ML_HAVE_W2F_LEAVES" d-w2h))
+                              (_okn (print "[OK] Negative #error fail-closed verified on all 6 W2F headers"))
                               (_dc (wa/run-direct-cabi! (str cc) tmp "w2f_drv"
                                                         (cat (driver-preamble) "\n" (driver-nv-tts-src) "\n" (driver-flx-vit-qs-src) "\n")
                                                         objs "W2F_DIRECT_CABI_OK"))

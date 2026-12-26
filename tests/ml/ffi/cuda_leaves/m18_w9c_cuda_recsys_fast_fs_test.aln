@@ -1,12 +1,12 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w9c_cuda_recsys_fast_fs_test.aln
 ;;; Certification suite for Wave 9C freestanding Typed Alien-S CUDA RecSys/HSTU/TBE/Top-K fast leaves:
-;;;   - ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln (10 GLOBAL HIDDEN rcf_as_* symbols)
+;;;   - ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln (13 GLOBAL HIDDEN rcf_as_* symbols)
 ;;; Verifies x86-64-none (elf64) + aarch64-none (elf64 + macho64 LC_SEGMENT_64 nreloc==0 & LC_SYMTAB N_PEXT),
-;;; --strict-unpriv, 0 UND, 0 relocs, exact 10/10 symbol census, --batch-w2 w9c/cuda-recsys-fast & w1b,
-;;; 7-source freshness + .o SHA-256 sidecar + 10/10 .symtab binding + 0/10 leaked .dynsym on BOTH
+;;; --strict-unpriv, 0 UND, 0 relocs, exact 13/13 symbol census, --batch-w2 w9c/cuda-recsys-fast & w1b,
+;;; 7-source freshness + .o SHA-256 sidecar + 13/13 .symtab binding + 0/13 leaked .dynsym on BOTH
 ;;; alien-ml-rt and libalien_ml_rt.{so,dylib} (explicit [SKIP] when unbuilt), fail-closed #error on ALL 4
-;;; headers, 10/10 direct Pure-Alien C-ABI driver, GCC -fstack-protector-all -D_FORTIFY_SOURCE=2,
+;;; headers, 13/13 direct Pure-Alien C-ABI driver, GCC -fstack-protector-all -D_FORTIFY_SOURCE=2,
 ;;; Clang trapping-UBSan, and Valgrind Memcheck (0 errors, 0 leaks).
 
 (import sh :as sh)
@@ -20,11 +20,12 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w9c_cuda_recsys_fast_fs_test FAIL: " msg))))
 
-;; Exact list of 10 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln.
+;; Exact list of 13 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln.
 (def- w9c-syms () -> (list str)
   (list "rcf_as_parse_mode" "rcf_as_hstu_smem" "rcf_as_hstu_shape_plan" "rcf_as_hstu_pick"
         "rcf_as_tbe_fwd_plan" "rcf_as_tbe_bwd_plan" "rcf_as_silu_plan" "rcf_as_topk_plan"
-        "rcf_as_recsys_plan" "rcf_as_recsys_verb"))
+        "rcf_as_recsys_plan" "rcf_as_recsys_verb" "rcf_as_cache_slot"
+        "rcf_as_hstu_schedule" "rcf_as_tbe_bwd_schedule"))
 
 ;; Verifies every expected symbol name in xs is present in got.
 (def- chk-symset-loop ((tag str) (xs (list str)) (got (map str bool))) -> bool
@@ -203,7 +204,8 @@
              (assert-present-no-leak! bin all-syms
                (collect-nm-syms (s/split-lines (at ra 1)) (map))
                (collect-nm-syms (s/split-lines (at rd 1)) (map)))
-             (print (cat "[OK] Fresh " bin ": all 10/10 W9C symbols locally present, 0/10 leaked dynsyms, .o SHA-256 verified"))
+             (print (cat "[OK] Fresh " bin ": all 13/13 W9C symbols locally present, "
+                         "0/13 leaked dynsyms, .o SHA-256 verified"))
              t)))
         ((not (and (stringp nm) (stringp re)))
          (progn (print (cat "[SKIP] Runtime artifact symbol audit on " bin ": nm or readelf not found")) t))
@@ -212,8 +214,8 @@
                 (_rc (chk! (cat "readelf -sW failed on " bin ": " (at rs 2)) (fx= (at rs 0) 0)))
                 (maps (collect-elf-rt-syms (s/split-lines (at rs 1)) 0 is-so (map) (map))))
            (assert-present-no-leak! bin all-syms (car maps) (cdr maps))
-           (print (cat "[OK] Fresh " bin ": 10/10 " (if is-so "LOCAL" "GLOBAL HIDDEN")
-                       " in .symtab, 0/10 in .dynsym, .o SHA-256 verified"))
+           (print (cat "[OK] Fresh " bin ": 13/13 " (if is-so "LOCAL" "GLOBAL HIDDEN")
+                       " in .symtab, 0/13 in .dynsym, .o SHA-256 verified"))
            t))))))
 
 ;; Verifies cross-target symbol census (Mach-O64 + ELF64 x86-64/AArch64) and runtime artifacts.
@@ -223,12 +225,12 @@
                    ((and is-mac (sh/file-p "ext/ml/build/libalien_ml_rt.dylib")) "ext/ml/build/libalien_ml_rt.dylib")
                    (t "ext/ml/build/libalien_ml_rt.so"))))
     (audit-macho-obj! m64 syms)
-    (print "[OK] Exact 10/10 Mach-O64 LC_SEGMENT_64 (nreloc==0) + LC_SYMTAB census passed (0 UND, all N_PEXT)")
+    (print "[OK] Exact 13/13 Mach-O64 LC_SEGMENT_64 (nreloc==0) + LC_SYMTAB census passed (0 UND, all N_PEXT)")
     (if (and (not is-mac) (stringp (sh/which "nm")) (stringp (sh/which "readelf")))
       (progn
         (audit-elf-obj-census! x64 syms)
         (audit-elf-obj-census! a64 syms)
-        (print "[OK] Exact 10/10 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all GLOBAL HIDDEN)"))
+        (print "[OK] Exact 13/13 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all GLOBAL HIDDEN)"))
       (print "[SKIP] ELF64 symbol census: skipped (non-ELF host or nm/readelf not found)"))
     (audit-rt-artifact! "ext/ml/build/alien-ml-rt" nil is-mac syms)
     (audit-rt-artifact! so t is-mac syms)
@@ -274,7 +276,7 @@
     (print "[OK] build_fs_leaf_obj.aln: --batch-w2 w9c + cuda-recsys-fast emit flag+.o; --batch-w2 w1b omits flag")
     t))
 
-;; Direct Pure-Alien C-ABI driver exercising all 10/10 live W9C rcf_as_* exports.
+;; Direct Pure-Alien C-ABI driver exercising all 13/13 live W9C rcf_as_* exports.
 (def- cabi-driver-src () -> str
   (string-join
     (list
@@ -283,43 +285,66 @@
       "(extern-c p-mode \"rcf_as_parse_mode\" ((s c-ptr) (n i64)) -> i64)"
       "(extern-c p-hsm \"rcf_as_hstu_smem\" ((k i64) (v i64) (nbl i64)) -> i64)"
       "(extern-c p-hsp \"rcf_as_hstu_shape_plan\" ((rq c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
-      "(extern-c p-hpk \"rcf_as_hstu_pick\" ((rq c-ptr) (rn i64) (pl c-ptr) (pn i64) (fn c-ptr) (fn_ i64) (o c-ptr) (on i64)) -> i64)"
+      (cat "(extern-c p-hpk \"rcf_as_hstu_pick\" ((rq c-ptr) (rn i64) (pl c-ptr) (pn i64) "
+           "(fn c-ptr) (fn_ i64) (o c-ptr) (on i64)) -> i64)")
       "(extern-c p-tf \"rcf_as_tbe_fwd_plan\" ((rq c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c p-tb \"rcf_as_tbe_bwd_plan\" ((rq c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c p-si \"rcf_as_silu_plan\" ((x i64) (n i64) (dt i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c p-tk \"rcf_as_topk_plan\" ((m i64) (b i64) (n i64) (k i64) (lg i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c p-rs \"rcf_as_recsys_plan\" ((rq c-ptr) (rn i64) (sl c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c p-vb \"rcf_as_recsys_verb\" ((s c-ptr) (n i64) (nt i64)) -> i64)"
+      (cat "(extern-c p-cs \"rcf_as_cache_slot\" ((t c-ptr) (tn i64) (st i64) (en i64) "
+           "(s i64) (c i64) (m i64) (nx i64) (op i64)) -> i64)")
+      (cat "(extern-c p-hsc \"rcf_as_hstu_schedule\" ((rq c-ptr) (rn i64) (pl c-ptr) (pn i64) "
+           "(pk c-ptr) (kn i64) (ex c-ptr) (en i64) (o c-ptr) (on i64)) -> i64)")
+      (cat "(extern-c p-tbs \"rcf_as_tbe_bwd_schedule\" ((lo c-ptr) (ln i64) (in c-ptr) (in_ i64) "
+           "(o c-ptr) (on i64)) -> i64)")
       "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"W9C CABI FAIL: \" msg))))"
       "(def main () -> i64 (!io !ffi)"
-      "  (let ((b (c-calloc 1 64)) (rq (c-calloc 1 256)) (pl (c-calloc 1 256)) (fn (c-calloc 1 64)) (o (c-calloc 1 256)) (sl (c-calloc 1 512)))"
+      (cat "  (let ((b (c-calloc 1 64)) (rq (c-calloc 1 256)) (pl (c-calloc 1 256)) "
+           "(fn (c-calloc 1 64)) (o (c-calloc 1 256)) (sl (c-calloc 1 512)) "
+           "(ex (c-calloc 1 176)) (hs (c-calloc 1 3504)))")
       "    (ffi-write-u8 b 0 48) (chk! \"mode 0\" (fx= (p-mode b 1) 0))"
       "    (ffi-write-u8 b 0 50) (chk! \"mode 2\" (fx= (p-mode b 1) 2))"
       "    (chk! \"mode empty\" (fx= (p-mode b 0) 1)) (chk! \"mode neg\" (fx= (p-mode b -1) -1))"
       "    (chk! \"hstu smem ff fwd v0\" (fx= (p-hsm 0 0 0) 45056))"
       "    (chk! \"hstu smem tc fwd t1\" (fx= (p-hsm 3 1 0) 46080))"
       "    (chk! \"hstu smem bad kind\" (fx= (p-hsm 6 0 0) -1))"
-      "    (ffi-write-i64 rq 16 8) (ffi-write-i64 rq 64 4) (ffi-write-i64 rq 72 256) (ffi-write-i64 rq 80 8) (ffi-write-i64 rq 88 64) (ffi-write-i64 rq 96 64) (ffi-write-i64 rq 104 131072)"
+      (cat "    (ffi-write-i64 rq 16 8) (ffi-write-i64 rq 64 4) (ffi-write-i64 rq 72 256) "
+           "(ffi-write-i64 rq 80 8) (ffi-write-i64 rq 88 64) (ffi-write-i64 rq 96 64) "
+           "(ffi-write-i64 rq 104 131072)")
       "    (ffi-write-i64 rq 128 4096) (ffi-write-i64 rq 136 8192) (ffi-write-i64 rq 144 12288)"
-      "    (chk! \"hstu shape_plan ok\" (and (fx= (p-hsp rq 160 pl 104) 1) (fx= (ffi-read-i64-fx pl 0) 1) (fx= (ffi-read-i64-fx pl 96) 1)))"
-      "    (ffi-write-i64 fn 0 1) (ffi-write-i64 fn 8 1) (ffi-write-i64 fn 16 108) (ffi-write-i64 fn 24 167936) (ffi-write-i64 fn 32 3)"
-      "    (chk! \"hstu pick tc\" (and (fx= (p-hpk rq 160 pl 104 fn 40 o 32) 2) (fx= (ffi-read-i64-fx o 8) 128)))"
-      "    (ffi-write-i64 rq 0 0) (ffi-write-i64 rq 8 0) (ffi-write-i64 rq 16 6400) (ffi-write-i64 rq 24 4096) (ffi-write-i64 rq 32 8192)"
-      "    (ffi-write-i64 rq 40 16) (ffi-write-i64 rq 48 4) (ffi-write-i64 rq 56 64) (ffi-write-i64 rq 64 1024) (ffi-write-i64 rq 72 100)"
+      (cat "    (chk! \"hstu shape_plan ok\" (and (fx= (p-hsp rq 160 pl 104) 1) "
+           "(fx= (ffi-read-i64-fx pl 0) 1) (fx= (ffi-read-i64-fx pl 96) 1)))")
+      (cat "    (ffi-write-i64 fn 0 1) (ffi-write-i64 fn 8 1) (ffi-write-i64 fn 16 108) "
+           "(ffi-write-i64 fn 24 167936) (ffi-write-i64 fn 32 3)")
+      (cat "    (chk! \"hstu pick tc\" (and (fx= (p-hpk rq 160 pl 104 fn 40 o 32) 2) "
+           "(fx= (ffi-read-i64-fx o 8) 128)))")
+      "    (chk! \"hstu schedule ok\" (fx= (p-hsc rq 160 pl 104 o 32 ex 72 hs 1200) 2))"
+      (cat "    (ffi-write-i64 rq 0 0) (ffi-write-i64 rq 8 0) (ffi-write-i64 rq 16 6400) "
+           "(ffi-write-i64 rq 24 4096) (ffi-write-i64 rq 32 8192)")
+      (cat "    (ffi-write-i64 rq 40 16) (ffi-write-i64 rq 48 4) (ffi-write-i64 rq 56 64) "
+           "(ffi-write-i64 rq 64 1024) (ffi-write-i64 rq 72 100)")
       "    (chk! \"tbe fwd plan ok\" (and (fx= (p-tf rq 80 o 40) 1) (fx= (ffi-read-i64-fx o 0) 100)))"
       "    (chk! \"tbe bwd plan ok\" (and (fx= (p-tb rq 80 o 176) 1) (fx> (ffi-read-i64-fx o 96) 0)))"
+      "    (ffi-write-i64 ex 56 4096) (ffi-write-i64 ex 88 1024)"
+      "    (chk! \"tbe bwd schedule ok\" (fx> (p-tbs o 176 ex 168 hs 3496) 5))"
+      "    (chk! \"cache_slot empty\" (fx= (p-cs sl 64 32 2 100 200 300 0 1) 0))"
       "    (chk! \"silu plan ok\" (and (fx= (p-si 4096 1024 8 o 16) 1) (fx= (ffi-read-i64-fx o 0) 1)))"
       "    (chk! \"topk plan ok\" (and (fx= (p-tk 0 1 65536 32 1 o 56) 1) (fx= (ffi-read-i64-fx o 0) 64)))"
       "    (ffi-write-i64 rq 0 8) (ffi-write-i64 rq 16 1063675494) (ffi-write-i64 rq 24 1065336439)"
-      "    (ffi-write-i64 sl 0 100) (ffi-write-i64 sl 8 4096) (ffi-write-i64 sl 16 4) (ffi-write-i64 sl 24 16) (ffi-write-i32 sl 32 0) (ffi-write-i32 sl 36 3)"
+      (cat "    (ffi-write-i64 sl 0 100) (ffi-write-i64 sl 8 4096) (ffi-write-i64 sl 16 4) "
+           "(ffi-write-i64 sl 24 16) (ffi-write-i32 sl 32 0) (ffi-write-i32 sl 36 3)")
       "    (chk! \"recsys adam_advance ok\" (fx= (p-rs rq 88 sl 40 o 96) 0))"
-      "    (ffi-write-u8 b 0 84) (ffi-write-u8 b 1 66) (ffi-write-u8 b 2 69) (ffi-write-u8 b 3 95) (ffi-write-u8 b 4 70) (ffi-write-u8 b 5 87) (ffi-write-u8 b 6 68)"
+      (cat "    (ffi-write-u8 b 0 84) (ffi-write-u8 b 1 66) (ffi-write-u8 b 2 69) (ffi-write-u8 b 3 95) "
+           "(ffi-write-u8 b 4 70) (ffi-write-u8 b 5 87) (ffi-write-u8 b 6 68)")
       "    (chk! \"verb TBE_FWD\" (fx= (p-vb b 7 14) 9))"
-      "    (c-free b) (c-free rq) (c-free pl) (c-free fn) (c-free o) (c-free sl))"
+      (cat "    (c-free b) (c-free rq) (c-free pl) (c-free fn) (c-free o) (c-free sl) "
+           "(c-free ex) (c-free hs))")
       "  (print \"W9C_DIRECT_CABI_OK\") 0)")
     "\n"))
 
-;; Compiles and runs the 10/10 direct Pure-Alien C-ABI driver linked with native W9C leaf object.
+;; Compiles and runs the 13/13 direct Pure-Alien C-ABI driver linked with native W9C leaf object.
 (def- run-direct-cabi! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((al (find-tool "alien"))
          (cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
@@ -335,7 +360,7 @@
     (let ((rr (sh/exec-cmd (list bin) "")))
       (chk! (cat "run W9C C-ABI driver failed: " (at rr 1) (at rr 2))
             (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9C_DIRECT_CABI_OK"))))
-    (print "[OK] Direct Pure-Alien C-ABI W9C driver passed (10/10 rcf_as_* leaves)")
+    (print "[OK] Direct Pure-Alien C-ABI W9C driver passed (13/13 rcf_as_* leaves)")
     t))
 
 ;; C11 adversarial & parity harness part 1: structs, externs, parse_mode, HSTU smem/shape/pick, TBE, SiLU, TopK.

@@ -2034,7 +2034,7 @@ $(ML_ANN_OPS_LEAVES_O): $(ML_RT_DIR)/kernels/rt_ann_ops_leaves.aln $(ML_FS_LEAF_
 $(ML_W7_ANN_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_ann_leaves_b.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
-# Freestanding Typed Alien-S Wave 9C leaves (rt_cuda_{hstu_fast,tbe_fast,recsys,topk_fast}.h, 10 hidden globals).
+# Freestanding Typed Alien-S Wave 9C leaves (rt_cuda_{hstu_fast,tbe_fast,recsys,topk_fast}.h, 13 hidden globals).
 $(ML_W9C_CUDA_RECSYS_FAST_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_recsys_fast_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 

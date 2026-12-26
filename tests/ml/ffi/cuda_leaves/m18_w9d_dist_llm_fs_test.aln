@@ -1,14 +1,14 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w9d_dist_llm_fs_test.aln
 ;;; Certification suite for Wave 9D freestanding Typed Alien-S dist+LLM leaves:
-;;;   - ext/ml/kernels/rt_dist_llm_leaves.aln (27 GLOBAL HIDDEN dllm_as_* symbols)
+;;;   - ext/ml/kernels/rt_dist_llm_leaves.aln (29 GLOBAL HIDDEN dllm_as_* symbols)
 ;;;   - Owning C headers: ext/ml/rt_dist_fast.h, ext/ml/rt_nccl_opt.h,
 ;;;     ext/ml/rt_cuda_grammar.h, ext/ml/rt_cuda_llama3_pp.h
 ;;; Verifies x86-64-none (elf64) + aarch64-none (elf64 + macho64) --strict-unpriv, 0 UND, 0 relocs
-;;; (including Mach-O64 LC_SEGMENT_64 nreloc == 0 on every section + LC_SYMTAB exact 27/27 N_PEXT),
-;;; --batch-w2 dist-llm & w1b isolation, 7-source freshness + .o SHA-256 sidecar + 27/27 bindings +
-;;; 0/27 leaked dynsyms (with @... suffix stripping) on alien-ml-rt & libalien_ml_rt.{so,dylib},
-;;; fail-closed #error checks on ALL 4 headers, 27/27 direct Pure-Alien C-ABI driver, and C11
+;;; (including Mach-O64 LC_SEGMENT_64 nreloc == 0 on every section + LC_SYMTAB exact 29/29 N_PEXT),
+;;; --batch-w2 dist-llm & w1b isolation, 7-source freshness + .o SHA-256 sidecar + 29/29 bindings +
+;;; 0/29 leaked dynsyms (with @... suffix stripping) on alien-ml-rt & libalien_ml_rt.{so,dylib},
+;;; fail-closed #error checks on ALL 4 headers, 29/29 direct Pure-Alien C-ABI driver, and C11
 ;;; adversarial/parity harness under GCC -fstack-protector-all -D_FORTIFY_SOURCE=2, Clang trapping
 ;;; UBSan, and Valgrind Memcheck (0 errors, 0 leaks).
 
@@ -24,7 +24,7 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w9d_dist_llm_fs_test FAIL: " msg))))
 
-;; Exact list of 27 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_dist_llm_leaves.aln.
+;; Exact list of 29 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_dist_llm_leaves.aln.
 (def- w9d-syms () -> (list str)
   (list "dllm_as_fx_fnv" "dllm_as_fx_parse_env_u32" "dllm_as_fx_inline_eligible"
         "dllm_as_fx_trusted_ok" "dllm_as_fx_buf_need" "dllm_as_fx_build_hdr"
@@ -34,6 +34,7 @@
         "dllm_as_nccl_prepare_multi"
         "dllm_as_gr_classify_verb" "dllm_as_gr_parse_u32" "dllm_as_gr_parse_arg_tok"
         "dllm_as_gr_check_arg_bounds" "dllm_as_gr_op_plan" "dllm_as_gr_op_check_args"
+        "dllm_as_gr_op_slot_reqs" "dllm_as_gr_build_launch"
         "dllm_as_gr_parse_states_csv" "dllm_as_l3pp_setup_validate" "dllm_as_l3pp_plan"
         "dllm_as_l3pp_lender_check" "dllm_as_l3pp_fill_validate" "dllm_as_l3pp_build_records"
         "dllm_as_l3pp_handoff_geom" "dllm_as_l3pp_rowpar_geom"))
@@ -97,7 +98,7 @@
            (macho-scan-syms obj b (fx+ i 1) n symoff stroff strlim (put acc nm t))))
         (t (macho-scan-syms obj b (fx+ i 1) n symoff stroff strlim acc))))))
 
-;; Parses Mach-O64 LC_SEGMENT_64 (nreloc == 0) + LC_SYMTAB (0 N_UNDF, all externals N_PEXT, exact 26/26).
+;; Parses Mach-O64 LC_SEGMENT_64 (nreloc == 0) + LC_SYMTAB (0 N_UNDF, all externals N_PEXT, exact 29/29).
 (def- audit-macho-obj! ((obj str) (want (list str))) -> bool (!fs-ro)
   (let* ((b (read-file obj))
          (blen (len b)))
@@ -217,8 +218,8 @@
              (assert-present-no-leak! bin all-syms
                (collect-nm-syms (s/split-lines (at ra 1)) (map))
                (collect-nm-syms (s/split-lines (at rd 1)) (map)))
-             (print (cat "[OK] Fresh " bin ": all 27/27 W9D symbols present, "
-                         "0/27 leaked dynsyms, .o SHA-256 verified"))
+             (print (cat "[OK] Fresh " bin ": all 29/29 W9D symbols locally present, "
+                         "0/29 leaked dynsyms, .o SHA-256 verified"))
              t)))
         ((not (and (stringp nm) (stringp re)))
          (progn (print (cat "[SKIP] Runtime artifact symbol audit on " bin ": nm or readelf not found")) t))
@@ -227,8 +228,8 @@
                 (_rc (chk! (cat "readelf -sW failed on " bin ": " (at rs 2)) (fx= (at rs 0) 0)))
                 (maps (collect-elf-rt-syms (s/split-lines (at rs 1)) 0 is-so (map) (map))))
            (assert-present-no-leak! bin all-syms (car maps) (cdr maps))
-           (print (cat "[OK] Fresh " bin ": 27/27 " (if is-so "LOCAL" "GLOBAL HIDDEN")
-                       " in .symtab, 0/27 in .dynsym, .o SHA-256 verified"))
+           (print (cat "[OK] Fresh " bin ": 29/29 " (if is-so "LOCAL" "GLOBAL HIDDEN")
+                       " in .symtab, 0/29 in .dynsym, .o SHA-256 verified"))
            t))))))
 
 ;; Verifies cross-target symbol census (Mach-O64 LC_SEGMENT_64/LC_SYMTAB + ELF64 x86-64/AArch64) & runtime artifacts.
@@ -238,12 +239,12 @@
                    ((and is-mac (sh/file-p "ext/ml/build/libalien_ml_rt.dylib")) "ext/ml/build/libalien_ml_rt.dylib")
                    (t "ext/ml/build/libalien_ml_rt.so"))))
     (audit-macho-obj! m1 syms)
-    (print "[OK] Exact 27/27 Mach-O64 LC_SEGMENT_64 (nreloc==0) + LC_SYMTAB census passed (0 UND, all N_PEXT)")
+    (print "[OK] Exact 29/29 Mach-O64 LC_SEGMENT_64 (nreloc==0) + LC_SYMTAB census passed (0 UND, all N_PEXT)")
     (if (and (not is-mac) (stringp (sh/which "nm")) (stringp (sh/which "readelf")))
       (progn
         (audit-elf-obj-census! x1 syms)
         (audit-elf-obj-census! a1 syms)
-        (print "[OK] Exact 27/27 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all GLOBAL HIDDEN)"))
+        (print "[OK] Exact 29/29 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all GLOBAL HIDDEN)"))
       (print "[SKIP] ELF64 symbol census: skipped (non-ELF host or nm/readelf not found)"))
     (audit-rt-artifact! "ext/ml/build/alien-ml-rt" nil is-mac syms)
     (audit-rt-artifact! so t is-mac syms)
@@ -278,7 +279,7 @@
     (print "[OK] build_fs_leaf_obj.aln: --batch-w2 dist-llm emits flag+.o; --batch-w2 w1b omits it")
     t))
 
-;; Direct Pure-Alien C-ABI driver declarations for all 27/27 live W9D dllm_as_* leaves.
+;; Direct Pure-Alien C-ABI driver declarations for all 29/29 live W9D dllm_as_* leaves.
 (def- cabi-decls () -> str
   (string-join
     (list
@@ -307,6 +308,10 @@
       "(extern-c d-grb \"dllm_as_gr_check_arg_bounds\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c d-grp \"dllm_as_gr_op_plan\" ((op i64) (p0 i64) (p1 i64) (p2 i64) (p3 i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c d-grc \"dllm_as_gr_op_check_args\" ((op i64) (a c-ptr) (al i64) (b i64) (ms i64) (vr i64)) -> i64)"
+      (cat "(extern-c d-grsr \"dllm_as_gr_op_slot_reqs\" ((op i64) (p0 i64) (p1 i64) (p2 i64) "
+           "(p3 i64) (op_ c-ptr) (opl i64) (or_ c-ptr) (orl i64)) -> i64)")
+      (cat "(extern-c d-grbl \"dllm_as_gr_build_launch\" ((op i64) (p0 i64) (p1 i64) (p2 i64) "
+           "(p3 i64) (pl c-ptr) (pll i64) (ds c-ptr) (dsl i64) (o c-ptr) (ol i64)) -> i64)")
       "(extern-c d-grs \"dllm_as_gr_parse_states_csv\" ((s c-ptr) (n i64) (ns i64) (o c-ptr) (ol i64) (ob c-ptr) (bl i64)) -> i64)"
       "(extern-c d-pps \"dllm_as_l3pp_setup_validate\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c d-ppp \"dllm_as_l3pp_plan\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
@@ -318,7 +323,7 @@
       "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"W9D CABI FAIL: \" msg))))")
     "\n"))
 
-;; Direct Pure-Alien C-ABI driver exercising all 26/26 live W9D leaves.
+;; Direct Pure-Alien C-ABI driver exercising all 29/29 live W9D leaves.
 (def- cabi-tests-src () -> str
   (string-join
     (list
@@ -356,7 +361,7 @@
       "    (c-free pf) (c-free cfg) (c-free hdrs) (c-free ctx) (c-free out) (c-free req) (c-free slots) (c-free ht) (c-free desc) (c-free sbuf)) t)"
       "(def- test-gr-l3pp! () -> bool (!io !ffi)"
       "  (let ((sbuf (c-calloc 1 64)) (out (c-calloc 24 8)) (req (c-calloc 24 8)) (args (c-calloc 5 24))"
-      "        (ids (c-calloc 8 4)) (rec (c-calloc 16 4)))"
+      "        (ids (c-calloc 8 4)) (rec (c-calloc 16 4)) (sr (c-calloc 1 200)) (ln (c-calloc 1 112)))"
       "    (ffi-write-u8 sbuf 0 71) (ffi-write-u8 sbuf 1 82) (ffi-write-u8 sbuf 2 65) (ffi-write-u8 sbuf 3 77) (ffi-write-u8 sbuf 4 77) (ffi-write-u8 sbuf 5 65) (ffi-write-u8 sbuf 6 82) (ffi-write-u8 sbuf 7 95)"
       "    (ffi-write-u8 sbuf 8 80) (ffi-write-u8 sbuf 9 82) (ffi-write-u8 sbuf 10 69) (ffi-write-u8 sbuf 11 80) (ffi-write-u8 sbuf 12 65) (ffi-write-u8 sbuf 13 82) (ffi-write-u8 sbuf 14 69)"
       "    (chk! \"gr_classify_verb\" (fx= (d-grv sbuf 15 3) 1))"
@@ -371,6 +376,10 @@
       "    (ffi-write-i64 args 24 1) (ffi-write-i64 args 32 8192) (ffi-write-i64 args 40 16)"
       "    (ffi-write-i64 args 48 1) (ffi-write-i64 args 56 12288) (ffi-write-i64 args 64 128)"
       "    (chk! \"gr_op_check_args\" (fx= (d-grc 0 args 120 4 4 1) 0))"
+      (cat "    (chk! \"gr_op_slot_reqs\" (and (fx= (d-grsr 0 4 128 8 4 out 40 sr 200) 0) "
+           "(fx= (ffi-read-i64-fx sr 24) 512)))")
+      (cat "    (chk! \"gr_build_launch\" (and (fx= (d-grbl 0 4 128 8 4 out 40 args 120 ln 112) 0) "
+           "(fx= (ffi-read-i64-fx ln 24) 10)))")
       "    (ffi-write-u8 sbuf 0 49) (ffi-write-u8 sbuf 1 44) (ffi-write-u8 sbuf 2 50)"
       "    (chk! \"gr_parse_states_csv\" (and (fx= (d-grs sbuf 3 8 out 16 req 8) 2) (fx= (ffi-read-i32 out 0) 1) (fx= (ffi-read-i32 out 4) 2)))"
       "    (ffi-write-i64 req 0 4) (ffi-write-i64 req 8 0) (ffi-write-i64 req 16 0) (ffi-write-i64 req 24 0) (ffi-write-i64 req 32 0) (ffi-write-i64 req 40 0) (ffi-write-i64 req 48 80) (ffi-write-i64 req 56 4) (ffi-write-i64 req 64 2) (ffi-write-i64 req 72 0) (ffi-write-i64 req 80 0)"
@@ -385,11 +394,12 @@
       "    (chk! \"l3pp_build_records\" (fx= (d-ppr ids 12 0 3 2 1024 rec 24) 0))"
       "    (chk! \"l3pp_handoff_geom\" (and (fx= (d-pph 17 8 128 4 20 out 56) 0) (fx= (ffi-read-i64-fx out 0) 2)))"
       "    (chk! \"l3pp_rowpar_geom\" (and (fx= (d-ppw 4 1024 2816 4 1 out 64) 0) (fx= (ffi-read-i64-fx out 48) 512) (fx= (ffi-read-i64-fx out 56) 2)))"
-      "    (c-free sbuf) (c-free out) (c-free req) (c-free args) (c-free ids) (c-free rec)) t)"
+      "    (c-free sbuf) (c-free out) (c-free req) (c-free args) (c-free ids) (c-free rec)"
+      "    (c-free sr) (c-free ln)) t)"
       "(def main () -> i64 (!io !ffi) (test-fx-nccl!) (test-gr-l3pp!) (print \"W9D_DIRECT_CABI_OK\") 0)")
     "\n"))
 
-;; Runs 26/26 direct Pure-Alien C-ABI driver linked with native-format W9D leaf object.
+;; Runs 29/29 direct Pure-Alien C-ABI driver linked with native-format W9D leaf object.
 (def- run-direct-cabi! ((tmp str) (o1 str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((al (find-tool "alien"))
          (cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
@@ -405,13 +415,12 @@
     (let ((rr (sh/exec-cmd (list bin) "")))
       (chk! (cat "run W9D C-ABI driver failed: " (at rr 1) (at rr 2))
             (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9D_DIRECT_CABI_OK"))))
-    (print "[OK] Direct Pure-Alien C-ABI driver passed (27/27 live dllm_as_* symbols)")
+    (print "[OK] Direct Pure-Alien C-ABI driver passed (29/29 live dllm_as_* symbols)")
     t))
 
-;; C11 adversarial/parity harness part 1: externs + Group A (rt_dist_fast.h) & Group B (rt_nccl_opt.h) tests.
-(def- c11-harness-part1 () -> str
-  (string-join
-    (list
+;; C11 harness part 1: includes, extern declarations, and the FNV reference.
+(def- c11-part1-decls-c () -> (list str)
+  (list
       "#include <assert.h>"
       "#include <limits.h>"
       "#include <math.h>"
@@ -454,7 +463,11 @@
       "  const uint8_t *b = (const uint8_t *)p;"
       "  for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }"
       "  return h;"
-      "}"
+      "}"))
+
+;; C11 harness part 1: Group A rt_dist_fast.h adversarial and parity tests.
+(def- c11-part1-fx-c () -> (list str)
+  (list
       "static void test_fx(void) {"
       "  const char *msg = \"alien-w9d-fx\";"
       "  assert((uint64_t)dllm_as_fx_fnv((const uint8_t *)msg, 12, (int64_t)1469598103934665603ULL) == ref_fnv(msg, 12, 1469598103934665603ULL));"
@@ -511,7 +524,11 @@
       "  pr[6] = 1; pr[7] = INT64_MAX - 10; assert(dllm_as_fx_post_plan((const uint8_t *)pr, sizeof(pr), (uint8_t *)po, sizeof(po)) == -1);"
       "  int64_t pr_emp[10] = {1, 0, 0, 0, 4, 0, 0, 256, 1, 0};"
       "  assert(dllm_as_fx_post_plan((const uint8_t *)pr_emp, sizeof(pr_emp), (uint8_t *)po, sizeof(po)) == 0 && po[0] == 0 && po[1] == 0);"
-      "}"
+      "}"))
+
+;; C11 harness part 1: Group B rt_nccl_opt.h adversarial and parity tests.
+(def- c11-part1-nccl-c () -> (list str)
+  (list
       "static void test_nccl(void) {"
       "  typedef struct { uint64_t op, id, od; int64_t in, on; uint64_t nb, fl; } SM;"
       "  SM *sm = calloc(512, sizeof(SM)); uint8_t *tbl = calloc(32768, 224);"
@@ -601,7 +618,12 @@
       "  assert(dllm_as_nccl_exec_plan((const uint8_t *)pl, sizeof(pl), 1, 0, 1,"
       "         (uint8_t *)ep, sizeof(ep)) == -2 && ep[0] == 0);"
       "  free(wk); free(tbl); free(sm);"
-      "}")
+      "}"))
+
+;; C11 adversarial/parity harness part 1: externs + Group A (rt_dist_fast.h) & Group B (rt_nccl_opt.h) tests.
+(def- c11-harness-part1 () -> str
+  (string-join
+    (append (c11-part1-decls-c) (c11-part1-fx-c) (c11-part1-nccl-c))
     "\n"))
 
 ;; C11 adversarial/parity harness part 2: Group C (rt_cuda_grammar.h), Group D (rt_cuda_llama3_pp.h), hostile neg-len tests, + main.
