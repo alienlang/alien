@@ -24,7 +24,7 @@
   <rect x="64" y="94" width="180" height="12" rx="3" fill="#eaeef2"/>
   <rect x="64" y="94" width="180" height="12" rx="3" fill="#0284c7"/>
   <text x="374" y="104" text-anchor="end" class="v" fill="#57606a">67.85 KB</text>
-  <text x="16" y="126" class="s" fill="#1f2328">Self-Compile Fixed Point (parallel vs 24T)</text>
+  <text x="16" y="126" class="s" fill="#1f2328">Self-Compile Fixed Point</text>
   <rect x="276" y="115" width="98" height="16" rx="8" fill="#ccfbf1"/>
   <text x="325" y="126" text-anchor="middle" class="p" fill="#0f766e">2.76x faster</text>
   <text x="16" y="146" class="l" fill="#1f2328">Alien</text>
