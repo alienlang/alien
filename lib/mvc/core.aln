@@ -32,12 +32,10 @@
   ;; row-ver the write must match. valid is true iff errors is empty; the raw constructor stays unexported.
   (struct (Changeset a)
     (model-tag sym) (op-kind sym) (expected-ver i64) (data a) (errors (list FieldErr)) (valid bool))
-
   ;; The only way to mint a Changeset: valid is derived from the error list, never supplied.
   (def (changeset-new a) ((model-tag sym) (op-kind sym) (expected-ver i64) (data a) (errors (list FieldErr)))
       -> (Changeset a)
     (make-changeset model-tag op-kind expected-ver data errors (null errors)))
-
   ;; Return cs with error e appended (valid = nil); avoids rt_b_append for the common 0-, 1-, and 2-error cases.
   (def (changeset-with-error a) ((cs (Changeset a)) (e FieldErr)) -> (Changeset a)
     (let ((es (changeset-errors cs)))
@@ -50,41 +48,44 @@
   ;; == 2. Strong parameters ==
   ;; Parameter rejection: code ('ambiguous-key, 'spelling-conflict, 'bad-int, 'bad-bool, ...), field and message.
   (struct ParamErr (code sym) (field str) (msg str))
-
   ;; One-line diagnostic for a ParamErr (suitable for a 400 body).
   (def param-err-msg ((e ParamErr)) -> str
     (cat (str (paramerr-code e)) ": " (paramerr-field e) ": " (paramerr-msg e)))
-
   ;; Decoded, normalized request parameters: every value of every key in arrival order, plus the raw field count.
   (struct RawParams (values (map str (list str))) (raw-count i64))
   ;; Allowlisted parameters: single-valued keys and explicit multi-value keys.
   (struct PermittedParams (values (map str str)) (multi (map str (list str))))
   ;; Empty RawParams.
   (def rawparams-empty () -> RawParams (make-rawparams (map) 0))
-
   ;; All values of key k (nil when absent).
   (def rawparams-get-list ((rp RawParams) (k str)) -> (list str)
     (let ((vs (get (rawparams-values rp) k)))
       (if (null vs) nil vs)))
-
   ;; Append value v to key k (zero append allocation when key is new).
   (def rawparams-add ((rp RawParams) (k str) (v str)) -> RawParams
     (let* ((m (rawparams-values rp))
            (old (get m k))
            (next (if (null old) (list v) (append old (list v)))))
       (make-rawparams (put m k next) (fx+ (rawparams-raw-count rp) 1))))
-
-  ;; Fold (key . value) pairs into acc in order.
-  (def- rawparams-from-pairs-loop ((ps (list (pair str str))) (acc RawParams)) -> RawParams
-    (if (null ps) acc (rawparams-from-pairs-loop (cdr ps) (rawparams-add acc (car (car ps)) (cdr (car ps))))))
-
+  ;; Reverse only the duplicated keys recorded in dups (each appearing once) in O(N) map operations without map-keys sorting.
+  (def- rev-param-dups ((dups (list str)) (m (!map str (list str)))) -> (map str (list str))
+    (if (null dups) m
+      (let* ((k (car dups)) (vs (get m k)))
+        (rev-param-dups (cdr dups) (if (pairp vs) (put m k (reverse vs)) m)))))
+  ;; Fold (key . value) pairs into an affine map + count in O(N) map operations; records each duplicated key once on its 2nd occurrence.
+  (def- rawparams-from-pairs-loop ((ps (list (pair str str))) (m (!map str (list str))) (cnt i64) (dups (list str))) -> RawParams
+    (if (null ps)
+      (make-rawparams (if (null dups) m (rev-param-dups dups m)) cnt)
+      (let* ((kv (car ps)) (k (car kv)) (v (cdr kv)) (old (get m k)))
+        (rawparams-from-pairs-loop (cdr ps)
+          (put m k (if (null old) (list v) (cons v old)))
+          (fx+ cnt 1)
+          (if (and (pairp old) (null (cdr old))) (cons k dups) dups)))))
   ;; RawParams from (key . value) pairs in order.
   (def rawparams-from-pairs ((ps (list (pair str str)))) -> RawParams
-    (rawparams-from-pairs-loop ps (rawparams-empty)))
-
+    (rawparams-from-pairs-loop ps (map) 0 nil))
   ;; Keys in canonical (bytewise) order.
   (def rawparams-keys ((rp RawParams)) -> (list str) (map-keys (rawparams-values rp)))
-
   ;; Fail-closed scalar access: Ok nil when absent, Ok v for exactly one value, Err 'ambiguous-key for several.
   (def rawparams-get-scalar ((rp RawParams) (k str)) -> (res/Result (? str) ParamErr)
     (let ((vs (rawparams-get-list rp k)))
