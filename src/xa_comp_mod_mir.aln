@@ -1507,7 +1507,7 @@
   (if emit-p (xa-asm acc (label "rt_otel_bss") (zero-bytes 45056)) acc))
 
 ;; Assemble the complete M4b runtime `.data` section with explicit `otel-p` gating for `rt_otel_bss` and optional `live-lbls`.
-(def- xa-air-m4b-rt-data-opts-tbl-live (bclo-refs jit-syms bclo-tbl otel-p live-lbls)
+(def xa-air-m4b-rt-data-opts-tbl-live (bclo-refs jit-syms bclo-tbl otel-p live-lbls)
   (->>
     (xa-asm nil
       (align8) (label "rt_static_roots_start")

@@ -1144,7 +1144,31 @@
       (wd-run-engines engines runner dir want-u8 want-map want-host)
       (wd-run-regress-suite dir runner engines)
       (wd-run-sfind-wasm-checks dir runner engines)
+      (wd-run-slim-map-put-checks dir engines)
       (wd-run-lhoist-tlim8-checks dir engines))))
+
+;; Assert emitted Wasm module `path` retained the full HAMT map runtime (`rt_w1d_map_put_unchecked` and > 55 KiB).
+(def- wd-check-has-hamt-put ((label str) (path str)) -> i64 !fs-ro
+  (let ((b (read-file path)))
+    (if (<= (len b) 55000)
+      (error (cat label ": expected full HAMT fallback (> 55000 B), got " (str (len b)) " B")))
+    (if (< (string-find b "rt_w1d_map_put_unchecked" 0) 0)
+      (error (cat label ": missing rt_w1d_map_put_unchecked in emitted Wasm module")))
+    0))
+
+;; Regression: `has-map` set via `parse-lisp` + live `rt_b_put` must fall back from slim groups so `rt_b_put`
+;; retains its HAMT map arm (verified at `-O1` and `-O2` via Wasm symbol/size check, `--verify-ir`, and live execution).
+(def- wd-run-slim-map-put-checks ((dir str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let ((src (cat dir "/r_parse_put.aln"))
+        (w1 (cat dir "/r_parse_put_o1.wasm"))
+        (w2 (cat dir "/r_parse_put_o2.wasm")))
+    (write-file src "(def main () (put (car (parse-lisp \"((1 2) 3)\")) 0 9))\n")
+    (wd-exec-ok "w-pput-o1" (list "./build/alien" "--target" "wasm32-web" "-O1" "--verify-ir" "--file" src "--out-obj" w1))
+    (wd-exec-ok "w-pput-o2" (list "./build/alien" "--target" "wasm32-web" "-O2" "--verify-ir" "--file" src "--out-obj" w2))
+    (wd-check-has-hamt-put "parse_put_o1" w1)
+    (wd-check-has-hamt-put "parse_put_o2" w2)
+    (wd-run-lhoist-tlim8-engs engines "parse_put_o1" "err" "expects" w1)
+    (wd-run-lhoist-tlim8-engs engines "parse_put_o2" "err" "expects" w2)))
 
 ;; Differential Wasm32 `string-find` source exercising SWAR, carry false-positive guards, tail `rt_w1d_eq_bytes`
 ;; (`lim - si` in 0..8, needle lengths 2/3/8/9/10), high bytes (0x00/0x7F/0x80/0xFE/0xFF), periodic & non-periodic

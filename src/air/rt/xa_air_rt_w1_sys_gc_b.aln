@@ -62,19 +62,25 @@
       '(store i64 (i64->ptr st_p) 8 lpe)
       '(ret ri))))
 
-;; Rebuilds the call-free leaf `rt_w1s_gc_scan_minor_fast_loop` (keeping `lpe`/`pf_end`/`scan` in registers on
-;; AArch64 and in L1 `stp` on x86-64 for zero stack spills, pausing with return 1 on `to_p >= pf_end`) and its drivers.
-(def- xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-forms ()
+;; Builds call-free leaf `rt_w1s_gc_scan_minor_fast_loop` (keeping `lpe`/`pf_end`/`scan` in registers on
+;; AArch64 and in L1 `stp` on x86-64 for zero stack spills, pausing with return 1 on `to_p >= pf_end`).
+(def- xa-air-rt-w1s-gc-scan-minor-fast-loop-form ()
   (let ((a64-sb (xa-air-rt-w1s-gc-minor-slot-local '(load i64 (i64->ptr sb) 0) 'sb 0 nil))
         (a64-gen (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-generic-scan nil))
         (a64-pr (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-pair-scan nil))
         (p-sb (xa-air-rt-w1s-gc-minor-slot-local '(load i64 (i64->ptr sb) 0) 'sb 0 'stp))
         (p-gen (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-generic-scan 'stp))
         (p-pr (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-pair-scan 'stp)))
-    (list
-      (xa-air-rt-tmpl-p
-        "(routine \"rt_w1s_gc_scan_minor_fast_loop\" ((st_p i64) (ns i64) (nsz i64)) -> (i64) (attrs noguard) (impl (aarch64 (let* ((stp ptr (i64->ptr st_p)) (to_p ptr (i64->ptr (load i64 stp 0))) (lpe i64 (load i64 stp 8)) (pf_end i64 (load i64 stp 16)) (sb0 i64 (load i64 stp 32)) (tagged_span i64 (and (+ nsz 7) -8))) (if (!= sb0 0) (let ((sb i64 sb0) (se i64 (load i64 stp 40))) (while (u< sb se) (if (u>= (ptr->i64 to_p) pf_end) (progn (store i64 stp 0 (ptr->i64 to_p)) (store i64 stp 8 lpe) (store i64 stp 32 sb) (store i64 stp 40 se) (ret 1))) $as (set! sb (+ sb 8))))) (let ((scan i64 (load i64 stp 24))) (while (u< scan lpe) (if (u>= (ptr->i64 to_p) pf_end) (progn (store i64 stp 0 (ptr->i64 to_p)) (store i64 stp 8 lpe) (store i64 stp 24 scan) (store i64 stp 32 0) (ret 1))) (let ((hdr i64 (load i64 (i64->ptr scan) 0))) (if (!= hdr 6152) $ag $ap)))) (store i64 stp 0 (ptr->i64 to_p)) (ret 0))) (portable (let* ((stp ptr (i64->ptr st_p)) (to_p ptr (i64->ptr (load i64 stp 0))) (sb0 i64 (load i64 stp 32)) (tagged_span i64 (and (+ nsz 7) -8))) (if (!= sb0 0) (let ((sb i64 sb0) (se i64 (load i64 stp 40))) (while (u< sb se) (if (u>= (ptr->i64 to_p) (load i64 stp 16)) (progn (store i64 stp 0 (ptr->i64 to_p)) (store i64 stp 32 sb) (store i64 stp 40 se) (ret 1))) $ps (set! sb (+ sb 8))))) (let ((scan i64 (load i64 stp 24))) (while (u< scan (load i64 stp 8)) (if (u>= (ptr->i64 to_p) (load i64 stp 16)) (progn (store i64 stp 0 (ptr->i64 to_p)) (store i64 stp 24 scan) (store i64 stp 32 0) (ret 1))) (let ((hdr i64 (load i64 (i64->ptr scan) 0))) (if (!= hdr 6152) $pg $pp)))) (store i64 stp 0 (ptr->i64 to_p)) (ret 0)))))"
-        "$as $ag $ap $ps $pg $pp" (list a64-sb a64-gen a64-pr p-sb p-gen p-pr))
+    (xa-air-rt-tmpl-p
+      "(routine \"rt_w1s_gc_scan_minor_fast_loop\" ((st_p i64) (ns i64) (nsz i64)) -> (i64) (attrs noguard) (impl (aarch64 (let* ((stp ptr (i64->ptr st_p)) (to_p ptr (i64->ptr (load i64 stp 0))) (lpe i64 (load i64 stp 8)) (pf_end i64 (load i64 stp 16)) (sb0 i64 (load i64 stp 32)) (tagged_span i64 (and (+ nsz 7) -8))) (if (!= sb0 0) (let ((sb i64 sb0) (se i64 (load i64 stp 40))) (while (u< sb se) (if (u>= (ptr->i64 to_p) pf_end) (progn (store i64 stp 0 (ptr->i64 to_p)) (store i64 stp 8 lpe) (store i64 stp 32 sb) (store i64 stp 40 se) (ret 1))) $as (set! sb (+ sb 8))))) (let ((scan i64 (load i64 stp 24))) (while (u< scan lpe) (if (u>= (ptr->i64 to_p) pf_end) (progn (store i64 stp 0 (ptr->i64 to_p)) (store i64 stp 8 lpe) (store i64 stp 24 scan) (store i64 stp 32 0) (ret 1))) (let ((hdr i64 (load i64 (i64->ptr scan) 0))) (if (!= hdr 6152) $ag $ap)))) (store i64 stp 0 (ptr->i64 to_p)) (ret 0))) (portable (let* ((stp ptr (i64->ptr st_p)) (to_p ptr (i64->ptr (load i64 stp 0))) (sb0 i64 (load i64 stp 32)) (tagged_span i64 (and (+ nsz 7) -8))) (if (!= sb0 0) (let ((sb i64 sb0) (se i64 (load i64 stp 40))) (while (u< sb se) (if (u>= (ptr->i64 to_p) (load i64 stp 16)) (progn (store i64 stp 0 (ptr->i64 to_p)) (store i64 stp 32 sb) (store i64 stp 40 se) (ret 1))) $ps (set! sb (+ sb 8))))) (let ((scan i64 (load i64 stp 24))) (while (u< scan (load i64 stp 8)) (if (u>= (ptr->i64 to_p) (load i64 stp 16)) (progn (store i64 stp 0 (ptr->i64 to_p)) (store i64 stp 24 scan) (store i64 stp 32 0) (ret 1))) (let ((hdr i64 (load i64 (i64->ptr scan) 0))) (if (!= hdr 6152) $pg $pp)))) (store i64 stp 0 (ptr->i64 to_p)) (ret 0)))))"
+      "$as $ag $ap $ps $pg $pp" (list a64-sb a64-gen a64-pr p-sb p-gen p-pr))))
+
+;; Rebuilds `rt_w1s_gc_scan_minor_fast_loop` (lazy shell when `lazy-p`) and its drivers.
+(def- xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-forms-opt (lazy-p)
+  (list
+    (if lazy-p
+      (xa-air-rt-w1s-gc-lazy-hdr "rt_w1s_gc_scan_minor_fast_loop" 3 '(i64) 'minor-fast-loop)
+      (xa-air-rt-w1s-gc-scan-minor-fast-loop-form))
       '(routine "rt_w1s_gc_scan_minor_loop" ((scan_s i64) (to_p_in i64) (lpe_in i64) (ns i64) (nsz i64)) -> (i64)
         (attrs noguard)
         (let* ((oe i64 (tc-load old-end))
@@ -99,7 +105,7 @@
                       (set! p (+ p (shr h 8)))
                       (if (!= (and (shr 577282362 (shr (and h 248) 3)) 1) 0) (set! lpe p))))
                   (set! to_p nt)))))
-          (ret to_p))))))
+          (ret to_p)))))
 
 ;; Piece 1 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form.
 (def- xa-air-rt-w1s-rt-gc-run-piece-1 () '((attrs noguard)))
@@ -823,11 +829,12 @@
 ;;; Group 2B: Weak-Future/Shared-Bin Sweeps, 2-Gen Collector, Const Freezing (Part B)
 ;;; ============================================================================
 
-;; Part 1 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: call-free sbin major scanner + static-quoted driver and rt_w1s_gc_scan_obj_2gen.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-01 ()
+;; Part 1 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: call-free sbin major scanner (lazy when `lazy-p`) + static-quoted driver and rt_w1s_gc_scan_obj_2gen.
+(def- xa-air-rt-w1s-gc-arena-routines-b-part-01-opt (lazy-p)
   (cons
-    (xa-air-rt-w1s-gc-wrap-major-fast "rt_w1s_gc_scan_major_sbin_fast"
-      (xa-air-rt-w1s-gc-major-sbin-generic) (xa-air-rt-w1s-gc-major-sbin-pair))
+    (if lazy-p
+      (xa-air-rt-w1s-gc-lazy-hdr "rt_w1s_gc_scan_major_sbin_fast" 6 '(i64 i64) 'major-sbin-fast)
+      (xa-air-rt-w1s-gc-expand-lazy 'major-sbin-fast))
     '(
       (routine "rt_w1s_gc_scan_major_loop_sbin"
         ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64) (os i64) (osz i64)) -> (i64) (attrs noguard)
@@ -2304,14 +2311,37 @@
       "(routine\"rt_w1s_ring_cap\"()->(i64)(attrs noguard)($x14(>(call\"rt_w1s_max_heap_cap\")0)0)(impl(alienos($x8(semi(tc-load semi-size)s0(if(> semi 0)semi(load-acq i64(i64->ptr(sym-addr\"rt_semi_size\"))0))s1(if(<= s0 0)262144 s0)sc(shl s1 2)c0(if(u< sc 524288)524288 sc))(ret(if(u> c0 16777216)16777216(and(+ c0 4095)-4096)))))(portable($x14(==(call\"rt_w1s_rlim_ge2\"-1)0)0)($x9(ev(call\"rt_w1s_env_old_va_cap\"))($x14(>= ev 0)ev))($x9(semi(load-acq i64(i64->ptr(sym-addr\"rt_semi_size\"))0))($x14(or(<= semi 0)(u>= semi 33554432))1073741824)($x8(scaled(shl semi 4)c0(if(u< scaled 4194304)4194304 scaled)c1(and(+ c0 4095)-4096))(impl(aarch64(set! c1(and(+ c0 16383)-16384)))(portable(progn)))(ret(if(u> c1 1073741824)1073741824 c1)))))))")
   ))
 
-;; Assembles the gc-arena-routines-b Alien-S v2 routine bundle.
-(def xa-air-rt-w1s-gc-arena-routines-b ()
+;; Build `n` placeholder `(p i64)` param specs for a lazy routine header without static quoted bloat.
+(def- xa-air-rt-w1s-gc-i64-ps ((n i64) acc)
+  (if (fx<= n 0) acc (xa-air-rt-w1s-gc-i64-ps (fx- n 1) (cons '(p i64) acc))))
+
+;; Build a compact `(routine nm ps -> rets (attrs noguard) (xa-lazy-rt w1s-gc tag))` header without static quoted bloat.
+(def xa-air-rt-w1s-gc-lazy-hdr (nm (np i64) rets tag)
+  (list 'routine nm (xa-air-rt-w1s-gc-i64-ps np nil) '-> rets '(attrs noguard) (list 'xa-lazy-rt 'w1s-gc tag)))
+
+;; Expand a deferred `(xa-lazy-rt w1s-gc tag)` 2-gen GC fast-scanner routine on demand.
+(def xa-air-rt-w1s-gc-expand-lazy (tag)
+  (cond
+    ((eq tag 'major-fast)
+     (xa-air-rt-w1s-gc-wrap-major-fast "rt_w1s_gc_scan_major_fast"
+       (xa-air-rt-w1s-gc-major-fast-generic) (xa-air-rt-w1s-gc-major-fast-pair)))
+    ((eq tag 'major-sbin-fast)
+     (xa-air-rt-w1s-gc-wrap-major-fast "rt_w1s_gc_scan_major_sbin_fast"
+       (xa-air-rt-w1s-gc-major-sbin-generic) (xa-air-rt-w1s-gc-major-sbin-pair)))
+    ((eq tag 'minor-fast-loop) (xa-air-rt-w1s-gc-scan-minor-fast-loop-form))
+    ((eq tag 'remset-minor) (xa-air-rt-w1s-gc-scan-remset-minor-form))
+    (t (error "xa-air-rt-w1s: unknown lazy gc tag"))))
+
+;; Assembles the gc-arena-routines-b Alien-S v2 routine bundle (deferring 2-gen fast scanners when `lazy-p`).
+(def xa-air-rt-w1s-gc-arena-routines-b-opt (lazy-p)
   (append
-    (xa-air-rt-w1s-gc-arena-routines-b-part-01)
+    (xa-air-rt-w1s-gc-arena-routines-b-part-01-opt lazy-p)
     (xa-air-rt-w1s-gc-b-01b)
     (xa-air-rt-w1s-gc-b-02)
-    (list (xa-air-rt-w1s-gc-scan-remset-minor-form))
-    (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-forms)
+    (list (if lazy-p
+            (xa-air-rt-w1s-gc-lazy-hdr "rt_w1s_gc_scan_remset_minor" 6 '(i64) 'remset-minor)
+            (xa-air-rt-w1s-gc-scan-remset-minor-form)))
+    (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-forms-opt lazy-p)
     (xa-air-rt-w1s-gc-b-04)
     (xa-air-rt-w1s-gc-b-06)
     (xa-air-rt-w1s-gc-b-07)
@@ -2327,6 +2357,9 @@
     (xa-air-rt-w1s-gc-b-16)
     (xa-air-rt-w1s-gc-b-16b)
     (xa-air-rt-w1s-gc-b-16c)))
+
+;; Assembles the gc-arena-routines-b Alien-S v2 routine bundle (eagerly expanded).
+(def xa-air-rt-w1s-gc-arena-routines-b () (xa-air-rt-w1s-gc-arena-routines-b-opt nil))
 
 ;;; ============================================================================
 ;;; Group 5: Native S-Expression Parser & 88-Column Program Formatter (Wave 1G-b)

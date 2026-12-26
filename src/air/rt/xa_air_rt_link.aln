@@ -104,6 +104,38 @@
 ;; Canonical ordered list of `(data ...)` groups for `target`.
 (def xa-air-rt-target-data-groups (target)
   (xa-air-rt-materialize-data-roster (xa-air-rt-target-data-roster target) nil))
+;; Fast-tier slim Wasm32 routine groups omitting zero-override optional groups (HAMT map, crypto/AEAD, beam, OS I/O,
+;; fd/CRC/R5 media, io_uring, and non-x64 crypto/BMI2 stubs). Soundness is verified by `xa-air-rt-wasm-slim-ok-p`.
+(def xa-air-rt-wasm-slim-rt-groups (otel-p)
+  (list (xa-air-rt-core-routines-lazy) (xa-air-rt-w1n-routines-lazy)
+        (xa-air-rt-w1d-routines-lazy-slim) (xa-air-rt-w1s-routines-lazy-slim)
+        (xa-air-rt-w2s-routines-lazy) (xa-air-rt-w2p-routines-lazy)
+        (xa-air-rt-pal-routines-lazy) (if otel-p (xa-air-rt-w1-otel-forms) nil)))
+;; True when slim Wasm32 shaking is sound for `(vis, full-alias, caps)`:
+;; - Rejects when `has-map` is set and `rt_b_put` is live without `rt_w1d_map_put_unchecked` (prevents `xa-be-wasm-diet-put-routine`
+;;   from silently omitting the HAMT map arm).
+;; - Allows only symbols defined in `full-alias`, static data (`rt_d_*`), builtin closures (`rt_clo_*`), exact Wasm32 backend stubs
+;;   from `xa-be-wasm-stub-specs` / `xa-be-wasm-diet-stub-specs`, explicit Wasm32/`rt_lib_*` static labels, and static runtime
+;;   globals (never native HW probes or unknown `rt_wasm_*`/`rt_lib_*` symbols).
+(def xa-air-rt-wasm-slim-ok-p (vis full-alias caps)
+  (if (and (not (null caps)) (get caps "has-map") (has vis "rt_b_put") (not (has full-alias "rt_w1d_map_put_unchecked")))
+    nil
+    (let ((gl (cat " " (xa-air-rt-globals-str))))
+      (map-fold
+        (lambda (ok k _v)
+          (cond
+            ((not ok) nil)
+            ((or (not (stringp k)) (fx< (len k) 3) (not (string-eq-at k 0 "rt_"))
+                 (has full-alias k)
+                 (and (fx>= (len k) 5) (string-eq-at k 0 "rt_d_"))
+                 (and (fx>= (len k) 7) (string-eq-at k 0 "rt_clo_"))
+                 (xa-set-has k " rt_gc_entry rt_call_clo rt_call_clo_vec rt_b_xa_try rt_b_unwind_protect rt_wasm_try_msg rt_wasm_bad_try_trap rt_sha256_blocks_shani rt_crc32c_hw rt_wasm_memory_size rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_random_u64 rt_sb_longjmp rt_jit_invoke_tramp rt_clone_thread rt_lib_run_init_on_tc rt_lib_run_trim_gc_on_tc rt_wasm_oob_trap rt_wasm_stack_trap rt_wasm_reset_state rt_wasm_restore_state rt_wasm_host_return rt_wasm_reenter_push rt_wasm_reenter_pop rt_wasm_sync_memlim rt_wasm_leaf_cold rt_wasm_leaf_chk_ovf rt_wasm_leaf_chk_i64 rt_wasm_leaf_chk_u64 rt_wasm_exp_init_cold rt_wasm_shadow_avail rt_wasm_qs_unpack ")
+                 (xa-set-has k " rt_wasm_static_str_t rt_wasm_static_sym_t rt_wasm_sp_nl rt_wasm_msg_i64ovf rt_wasm_ok rt_wasm_err rt_wasm_mm_free rt_wasm_mm_brk rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_tail_argv rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_msg_bad_try rt_wasm_crc32c_init rt_wasm_try_syms rt_wasm_crc32c_tab rt_wasm_byte_tab_buf rt_wasm_image_end rt_wasm_scratch_cells rt_wasm_mmap_base rt_wasm_ffi_base rt_wasm_ffi_limit rt_lib_lifecycle_lock rt_lib_init_state rt_lib_err_active rt_lib_init_owner rt_lib_tc_count rt_lib_tc_key rt_lib_thr_live rt_lib_stopping rt_lib_orphan_msgs rt_lib_pool_thr rt_lib_init_errbuf rt_lib_leaf_gate rt_ffi_state_root rt_perm_chunk_head rt_has_fsgsbase rt_mut_bytes_gen rt_ext_bytes_state rt_ext_bytes_reg_ptr rt_ext_bytes_default_reg rt_pool_stop rt_pal_futex_table ")
+                 (xa-set-has k gl))
+             t)
+            (t nil)))
+        t
+        vis))))
 ;; Canonical ordered list of routine groups for `target`, `lazy-p` (lazy compact bodies when non-nil), and `otel-p`.
 (def xa-air-rt-target-rt-groups (target lazy-p otel-p)
   (let ((core-rs (if lazy-p (xa-air-rt-core-routines-lazy) (xa-air-rt-core-routines)))
@@ -847,6 +879,109 @@
          (chain (if refs (xa-air-rt-target-chain target) nil)))
     (if (or (xa-air-rt-in-list-p "x86-64" chain) (xa-air-rt-in-list-p "wasm32" chain))
       (xa-rev-prepend refs acc) acc)))
+;; Push every element (and any non-nil dotted tail) of `xs` onto stack `rem` in a single pass.
+(def- xa-air-rt-raw-push-list (xs rem)
+  (cond
+    ((null xs) rem)
+    ((pairp xs) (xa-air-rt-raw-push-list (cdr xs) (cons (car xs) rem)))
+    (t (cons xs rem))))
+;; Dispatch Alien-S special-form heads in `xa-air-rt-raw-scan-body` by first byte to skip 28 string comparisons on common ops.
+(def- xa-air-rt-raw-scan-hd (hd form rem target bclo-tbl acc)
+  (let* ((hl (len hd))
+         (b0 (if (fx> hl 0) (byte hd 0) 0))
+         (acc (if (and (fx>= hl 3) (or (fx= b0 102) (fx= b0 118))) (xa-air-rt-raw-fpx-refs hd target acc) acc)))
+    (case b0
+      (105
+       (if (equal hd "impl")
+         (let ((branch (xa-air-rt-pick-impl (cdr form) target)))
+           (xa-air-rt-raw-scan-body (if (null branch) rem (xa-air-rt-raw-push-list branch rem)) target bclo-tbl acc))
+         (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc)))
+      (108
+       (cond
+         ((or (equal hd "let") (equal hd "let*"))
+          (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-let-inits (nth 1 form) (xa-air-rt-raw-push-list (cdr (cdr form)) rem))
+            target bclo-tbl acc))
+         ((equal hd "let-mv")
+          (xa-air-rt-raw-scan-body (cons (nth 2 form) (xa-air-rt-raw-push-list (cdr (cdr (cdr form))) rem)) target bclo-tbl acc))
+         (t (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc))))
+      (99
+       (cond
+         ((or (equal hd "call") (equal hd "call-void") (equal hd "call-rt"))
+          (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
+            (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
+              (if (stringp nm) (cons nm acc) acc))))
+         ((or (equal hd "call-ext") (equal hd "call-ext-raw") (equal hd "call-ext-void") (equal hd "call-ext-raw-void"))
+          (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr (cdr form))) rem) target bclo-tbl acc))
+         ((or (equal hd "call-ext-ty") (equal hd "call-ext-raw-ty"))
+          (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr (cdr (cdr form)))) rem) target bclo-tbl acc))
+         ((equal hd "call-clo")
+          (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl (cons "rt_call_clo" acc)))
+         ((equal hd "cpu-has")
+          (let* ((f (if (pairp (cdr form)) (string-downcase (xa-air-rt-kw-str (nth 1 form))) ""))
+                 (acc1 (cond ((equal f "crc32c") (cons "rt_x64_detect_sse42" (cons "rt_has_sse42" acc)))
+                             ((equal f "sse41") (cons "rt_has_sse41" acc))
+                             ((equal f "avx512vl-dq") (cons "rt_has_avx512vl_dq" acc))
+                             ((equal f "bmi2") (cons "rt_has_bmi2" acc))
+                             (t acc))))
+            (xa-air-rt-raw-scan-body rem target bclo-tbl acc1)))
+         (t (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc))))
+      (116
+       (cond
+         ((equal hd "tailcall")
+          (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
+            (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
+              (if (stringp nm) (cons nm acc) acc))))
+         ((equal hd "tailcall-clo")
+          (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl (cons "rt_call_clo" acc)))
+         ((equal hd "trap")
+          (let ((kind (xa-air-rt-kw-str (nth 1 form))))
+            (xa-air-rt-raw-scan-body rem target bclo-tbl
+              (cons (if (equal kind "user")
+                      (if (fx= (xa-list-len form) 3) "rt_err_val" "rt_b_error")
+                      (xa-air-rt-trap-label kind))
+                    acc))))
+         (t (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc))))
+      (115
+       (cond
+         ((or (equal hd "sys") (equal hd "sys-void"))
+          (let ((stk1 (xa-air-rt-raw-push-list (cdr (cdr form)) rem)))
+            (if (xa-air-rt-target-pal-sys-p target)
+              (xa-air-rt-raw-scan-body stk1 target bclo-tbl (cons (xa-air-rt-sys-pal-name (xa-air-rt-lbl-str (nth 1 form))) acc))
+              (xa-air-rt-raw-scan-body stk1 target bclo-tbl acc))))
+         ((or (equal hd "sym-addr") (equal hd "sym"))
+          (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
+            (xa-air-rt-raw-scan-body rem target bclo-tbl (if (stringp nm) (cons nm acc) acc))))
+         ((or (equal hd "sdiv") (equal hd "srem"))
+          (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl (cons "rt_div_zero" acc)))
+         (t (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc))))
+      (100
+       (if (equal hd "data")
+         (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
+           (xa-air-rt-raw-scan-body rem target bclo-tbl (if (stringp nm) (cons nm acc) acc)))
+         (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc)))
+      (117
+       (if (or (equal hd "udiv") (equal hd "urem"))
+         (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl (cons "rt_div_zero" acc))
+         (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc)))
+      (102
+       (if (fx= hl 1)
+         (xa-air-rt-raw-scan-body rem target bclo-tbl acc)
+         (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc)))
+      (120
+       (cond
+         ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w"))
+          (let ((mode (xa-air-rt-kw-str (nth 3 form))) (w (nth 1 form)) (args-rem (cdr (cdr (cdr (cdr form))))))
+            (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list args-rem rem) target bclo-tbl
+              (if (and (equal mode "none") (or (equal hd "xa-s-load-w") (= w 8))) acc (cons "rt_prim_oob" acc)))))
+         ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync"))
+          (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
+            (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
+              (if (stringp nm) (cons nm acc) acc))))
+         ((and (fx>= hl 5) (string-eq-at hd 0 "xa-s-")
+               (xa-set-has hd " xa-s-byte-at xa-s-load-u64 xa-s-byte-put xa-s-mmio-load xa-s-mmio-put xa-s-atomic-load xa-s-atomic-store xa-s-atomic-cas xa-s-atomic-xadd xa-s-atomic-xchg xa-s-atomic-xbor xa-s-atomic-xband xa-s-ptr-atomic-load xa-s-ptr-atomic-store xa-s-ptr-atomic-cas xa-s-ptr-atomic-xadd xa-s-ptr-atomic-xchg xa-s-ptr-atomic-xbor xa-s-ptr-atomic-xband xa-s-ptr-load-w xa-s-ptr-put-w "))
+          (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl (cons "rt_prim_oob" acc)))
+         (t (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc))))
+      (else (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc)))))
 ;; Scans an unlowered Alien-S v2 routine body for callee, data, closure, div-zero, and trap dependencies.
 (def xa-air-rt-raw-scan-body (stk target bclo-tbl acc)
   (if (null stk)
@@ -854,97 +989,17 @@
     (let ((form (car stk)) (rem (cdr stk)))
       (cond
         ((stringp form)
-         (if (and (fx>= (len form) 7) (equal (sub form 0 7) "rt_clo_"))
+         (if (and (fx>= (len form) 7) (string-eq-at form 0 "rt_clo_"))
            (let ((h (xa-sb-get form bclo-tbl)))
              (xa-air-rt-raw-scan-body rem target bclo-tbl
                (if (null h) (cons form acc) (cons (car (cdr h)) (cons form acc)))))
            (xa-air-rt-raw-scan-body rem target bclo-tbl acc)))
-        ((f64p form) (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
         ((not (pairp form)) (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
         ((eq (car form) 'xa-lazy-rt)
-         (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (xa-air-rt-w1n-expand-lazy-body (list form)) rem) target bclo-tbl acc))
-        ((not (xa-air-proper-list-p form))
-         (xa-air-rt-raw-scan-body (cons (car form) (cons (cdr form) rem)) target bclo-tbl acc))
-        (t
-         (let* ((hd (xa-air-rt-kw-str (car form))) (acc (xa-air-rt-raw-fpx-refs hd target acc)))
-           (cond
-             ((equal hd "impl")
-              (let ((branch (xa-air-rt-pick-impl (cdr form) target)))
-                (xa-air-rt-raw-scan-body
-                  (if (null branch) rem (xa-obj-wasm-bs branch rem))
-                  target bclo-tbl acc)))
-             ((or (equal hd "let") (equal hd "let*"))
-              (let* ((stk1 (xa-obj-wasm-bs (cdr (cdr form)) rem))
-                     (stk2 (xa-air-rt-raw-push-let-inits (nth 1 form) stk1)))
-                (xa-air-rt-raw-scan-body stk2 target bclo-tbl acc)))
-             ((equal hd "let-mv")
-              (let* ((stk1 (xa-obj-wasm-bs (cdr (cdr (cdr form))) rem)) (stk2 (cons (nth 2 form) stk1)))
-                (xa-air-rt-raw-scan-body stk2 target bclo-tbl acc)))
-             ((or (equal hd "call") (equal hd "call-void") (equal hd "call-rt") (equal hd "tailcall"))
-              (let ((nm (xa-air-rt-lbl-str (nth 1 form))) (stk1 (xa-obj-wasm-bs (cdr (cdr form)) rem)))
-                (xa-air-rt-raw-scan-body stk1 target bclo-tbl (if (stringp nm) (cons nm acc) acc))))
-             ((or (equal hd "call-ext") (equal hd "call-ext-raw")
-                  (equal hd "call-ext-void") (equal hd "call-ext-raw-void"))
-              (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr (cdr (cdr form))) rem) target bclo-tbl acc))
-             ((or (equal hd "call-ext-ty") (equal hd "call-ext-raw-ty"))
-              (xa-air-rt-raw-scan-body
-                (xa-obj-wasm-bs (cdr (cdr (cdr (cdr form)))) rem)
-                target bclo-tbl acc))
-             ((or (equal hd "sys") (equal hd "sys-void"))
-              (let ((stk1 (xa-obj-wasm-bs (cdr (cdr form)) rem)))
-                (if (xa-air-rt-target-pal-sys-p target)
-                  (xa-air-rt-raw-scan-body stk1 target bclo-tbl
-                    (cons (xa-air-rt-sys-pal-name (xa-air-rt-lbl-str (nth 1 form))) acc))
-                  (xa-air-rt-raw-scan-body stk1 target bclo-tbl acc))))
-             ((or (equal hd "sym-addr") (equal hd "data") (equal hd "sym"))
-              (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
-                (xa-air-rt-raw-scan-body rem target bclo-tbl (if (stringp nm) (cons nm acc) acc))))
-             ((or (equal hd "call-clo") (equal hd "tailcall-clo"))
-              (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr form) rem) target bclo-tbl
-                (cons "rt_call_clo" acc)))
-             ((or (equal hd "sdiv") (equal hd "udiv") (equal hd "srem") (equal hd "urem"))
-              (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr form) rem) target bclo-tbl
-                (cons "rt_div_zero" acc)))
-             ((or (equal hd "xa-s-byte-at") (equal hd "xa-s-load-u64") (equal hd "xa-s-byte-put")
-                  (equal hd "xa-s-mmio-load") (equal hd "xa-s-mmio-put")
-                  (equal hd "xa-s-atomic-load") (equal hd "xa-s-atomic-store")
-                  (equal hd "xa-s-atomic-cas") (equal hd "xa-s-atomic-xadd") (equal hd "xa-s-atomic-xchg")
-                  (equal hd "xa-s-atomic-xbor") (equal hd "xa-s-atomic-xband")
-                  (equal hd "xa-s-ptr-atomic-load") (equal hd "xa-s-ptr-atomic-store")
-                  (equal hd "xa-s-ptr-atomic-cas") (equal hd "xa-s-ptr-atomic-xadd") (equal hd "xa-s-ptr-atomic-xchg")
-                  (equal hd "xa-s-ptr-atomic-xbor") (equal hd "xa-s-ptr-atomic-xband")
-                  (equal hd "xa-s-ptr-load-w") (equal hd "xa-s-ptr-put-w"))
-              (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr (cdr form)) rem) target bclo-tbl
-                (cons "rt_prim_oob" acc)))
-             ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w"))
-              (let ((mode (xa-air-rt-kw-str (nth 3 form)))
-                    (w (nth 1 form))
-                    (args-rem (cdr (cdr (cdr (cdr form))))))
-                (xa-air-rt-raw-scan-body (xa-obj-wasm-bs args-rem rem) target bclo-tbl
-                  (if (and (equal mode "none") (or (equal hd "xa-s-load-w") (= w 8)))
-                    acc
-                    (cons "rt_prim_oob" acc)))))
-             ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync"))
-              (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
-                (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr (cdr form)) rem) target bclo-tbl
-                  (if (stringp nm) (cons nm acc) acc))))
-             ((equal hd "cpu-has")
-              (let* ((f (if (pairp (cdr form)) (string-downcase (xa-air-rt-kw-str (nth 1 form))) ""))
-                     (acc1 (cond ((equal f "crc32c") (cons "rt_x64_detect_sse42" (cons "rt_has_sse42" acc)))
-                                 ((equal f "sse41") (cons "rt_has_sse41" acc))
-                                 ((equal f "avx512vl-dq") (cons "rt_has_avx512vl_dq" acc))
-                                 ((equal f "bmi2") (cons "rt_has_bmi2" acc))
-                                 (t acc))))
-                (xa-air-rt-raw-scan-body rem target bclo-tbl acc1)))
-             ((equal hd "f") (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
-             ((equal hd "trap")
-              (let ((kind (xa-air-rt-kw-str (nth 1 form))))
-                (xa-air-rt-raw-scan-body rem target bclo-tbl
-                  (cons (if (equal kind "user")
-                          (if (fx= (xa-list-len form) 3) "rt_err_val" "rt_b_error")
-                          (xa-air-rt-trap-label kind))
-                        acc))))
-             (t (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr form) rem) target bclo-tbl acc)))))))))
+         (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (xa-air-rt-w1n-expand-lazy-body (list form)) rem) target bclo-tbl acc))
+        ((or (symbolp (car form)) (stringp (car form)))
+         (xa-air-rt-raw-scan-hd (xa-air-rt-kw-str (car form)) form rem target bclo-tbl acc))
+        (t (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list form rem) target bclo-tbl acc))))))
 ;; Unified linear `!map` worker registering raw routine headers into `(body-m alias-m sigs err-acc lbl-m)`:
 ;; when `form-m` is nil, `items` is a list of raw forms; when `form-m` is non-nil, `items` is a list of winning names.
 (def- xa-air-rt-reg-raw-hdrs-u (items form-m (body-m !map) (alias-m !map) (sigs !map) err-acc (lbl-m !map))
@@ -1027,34 +1082,94 @@
          (form-m (nth 0 c)) (ord (nth 1 c)) (dforms (nth 2 c)) (dset (nth 3 c))
          (idx (xa-air-rt-reg-raw-hdrs-u ord form-m (map) (map) (xa-air-rt-clone-umap sigs0) nil (map))))
     (list (nth 0 idx) (nth 1 idx) (nth 2 idx) (nth 4 idx) form-m ord dforms dset)))
-;; Parse only visited `(data ...)` forms from `data-forms` in exact declaration order (zero parsing of dead data).
-(def xa-air-rt-wasm-live-data-forms (data-forms vis acc)
-  (if (null data-forms)
-    (reverse acc)
-    (let* ((f (car data-forms)) (lbl (car (cdr f))))
+;; Append parsed live `(data ...)` forms from `ds` onto `acc`, recording matched labels in `seen`.
+(def- xa-air-rt-wasm-parse-ds-u (ds vis acc seen)
+  (if (null ds)
+    (cons acc seen)
+    (let* ((f (car ds)) (lbl (car (cdr f))))
       (if (not (has vis lbl))
-        (xa-air-rt-wasm-live-data-forms (cdr data-forms) vis acc)
+        (xa-air-rt-wasm-parse-ds-u (cdr ds) vis acc seen)
         (let ((dr (xa-air-parse-data f)))
           (if (xa-air-err-p dr) (error (cdr dr))
-            (xa-air-rt-wasm-live-data-forms (cdr data-forms) vis (cons (cdr dr) acc))))))))
-;; Pick visited non-override routine forms in exact declaration `order` from `form-m` with a shared lazy cache.
-(def xa-air-rt-wasm-pick-from-order (order form-m vis ovr-set cache acc)
+            (xa-air-rt-wasm-parse-ds-u (cdr ds) vis (cons (cdr dr) acc) (put seen lbl t))))))))
+;; Materialize and parse only visited runtime `(data ...)` forms for Wasm32 in canonical `xa-air-rt-target-data-groups`
+;; order, deferring CRC32C/IEEE/Ryu/SHA/AEAD/crypto tables and untouched data groups until an unseen `rt_d_*` needs them.
+(def xa-air-rt-wasm-live-target-data (vis alias-m extra-dforms)
+  (let* ((r0 (xa-air-rt-wasm-parse-ds-u (xa-air-rt-core-data) vis nil (map)))
+         (r1 (if (xa-air-rt-has-unseen-data-p vis alias-m (cdr r0))
+               (xa-air-rt-wasm-parse-ds-u (xa-air-rt-w1n-data-for vis) vis (car r0) (cdr r0)) r0))
+         (r2 (if (xa-air-rt-has-unseen-data-p vis alias-m (cdr r1))
+               (let ((ra (xa-air-rt-wasm-parse-ds-u (xa-air-rt-w1d-raw-tables-for vis) vis (car r1) (cdr r1))))
+                 (if (xa-air-rt-has-unseen-data-p vis alias-m (cdr ra))
+                   (xa-air-rt-wasm-parse-ds-u (xa-air-rt-w1d-msg-data) vis (car ra) (cdr ra)) ra))
+               r1))
+         (pre (car r2))
+         (p0 (if (xa-air-rt-has-unseen-data-p vis alias-m (cdr r2))
+               (xa-air-rt-wasm-parse-ds-u (xa-air-rt-w1s-data) vis nil (cdr r2)) (cons nil (cdr r2))))
+         (p1 (if (xa-air-rt-has-unseen-data-p vis alias-m (cdr p0))
+               (xa-air-rt-wasm-parse-ds-u (xa-air-rt-w1f-data-for vis) vis (car p0) (cdr p0)) p0))
+         (p2 (if (xa-air-rt-has-unseen-data-p vis alias-m (cdr p1))
+               (xa-air-rt-wasm-parse-ds-u (xa-air-rt-w1u-data) vis (car p1) (cdr p1)) p1))
+         (p3 (if (xa-air-rt-has-unseen-data-p vis alias-m (cdr p2))
+               (xa-air-rt-wasm-parse-ds-u (xa-air-rt-w2s-data) vis (car p2) (cdr p2)) p2))
+         (p4 (if (xa-air-rt-has-unseen-data-p vis alias-m (cdr p3))
+               (xa-air-rt-wasm-parse-ds-u (xa-air-rt-w2p-data) vis (car p3) (cdr p3)) p3))
+         (p5 (xa-air-rt-wasm-parse-ds-u (xa-air-rt-pal-data) vis (car p4) (cdr p4)))
+         (p6 (if (null extra-dforms) p5 (xa-air-rt-wasm-parse-ds-u extra-dforms vis (car p5) (cdr p5))))
+         (pre1 (if (xa-air-rt-has-unseen-data-p vis alias-m (cdr p6))
+                 (car (xa-air-rt-wasm-parse-ds-u (xa-air-rt-w1d-crypto-data) vis pre (cdr p6))) pre)))
+    (xa-append-fast (reverse pre1) (reverse (car p6)))))
+;; Pick visited non-override routine forms in exact declaration `order` from `form-m`, reusing memoized `exp-m`.
+(def xa-air-rt-wasm-pick-from-order-exp (order form-m vis ovr-set exp-m cache acc)
   (if (null order)
     (reverse acc)
     (let ((nm (car order)))
       (if (or (not (has vis nm)) (has ovr-set nm))
-        (xa-air-rt-wasm-pick-from-order (cdr order) form-m vis ovr-set cache acc)
-        (let ((ec (xa-air-rt-w1n-expand-if-lazy-cached (get form-m nm) cache)))
-          (xa-air-rt-wasm-pick-from-order (cdr order) form-m vis ovr-set (cdr ec) (cons (car ec) acc)))))))
-;; Collect `eb-fmap` entries directly from `form-m` in O(|nms|) via O(1) lookups instead of scanning all runtime forms.
-(def xa-air-rt-wasm-eb-from-map (nms form-m (acc !map) cache) -> !map
+        (xa-air-rt-wasm-pick-from-order-exp (cdr order) form-m vis ovr-set exp-m cache acc)
+        (let* ((f (get form-m nm)) (lt (xa-air-rt-w1n-form-lazy-tag f))
+               (pre (if (or (null lt) (null exp-m)) nil (get exp-m nm))))
+          (cond
+            ((not (null pre)) (xa-air-rt-wasm-pick-from-order-exp (cdr order) form-m vis ovr-set exp-m cache (cons pre acc)))
+            ((null lt) (xa-air-rt-wasm-pick-from-order-exp (cdr order) form-m vis ovr-set exp-m cache (cons f acc)))
+            (t (let ((ec (xa-air-rt-w1n-expand-lazy-tag-cached lt cache)))
+                 (xa-air-rt-wasm-pick-from-order-exp (cdr order) form-m vis ovr-set exp-m (cdr ec) (cons (car ec) acc))))))))))
+;; Overlay lazy `(xa-lazy-rt wasm-eb ...)` stripping shells for `nms` onto Wasm runtime state `st` without expanding dead routines.
+(def xa-air-rt-wasm-overlay-eb-lazy (nms base-fm st strip-eb strip-mb bs-p)
   (if (null nms)
-    acc
-    (let* ((nm (car nms)) (f (get form-m nm)))
+    st
+    (let* ((nm (car nms)) (f0 (get (nth 4 st) nm)) (f (if (null f0) (get base-fm nm) f0)))
       (if (null f)
-        (xa-air-rt-wasm-eb-from-map (cdr nms) form-m acc cache)
-        (let ((ec (xa-air-rt-w1n-expand-if-lazy-cached f cache)))
-          (xa-air-rt-wasm-eb-from-map (cdr nms) form-m (put acc nm (car ec)) (cdr ec)))))))
+        (xa-air-rt-wasm-overlay-eb-lazy (cdr nms) base-fm st strip-eb strip-mb bs-p)
+        (let ((lt (list 'xa-lazy-rt 'wasm-eb (list f strip-eb strip-mb bs-p))))
+          (xa-air-rt-wasm-overlay-eb-lazy (cdr nms) base-fm
+            (list (put (nth 0 st) nm (list lt)) (nth 1 st) (nth 2 st) (nth 3 st)
+                  (put (nth 4 st) nm (list 'routine nm nil '-> nil lt)) (put (nth 5 st) nm t))
+            strip-eb strip-mb bs-p))))))
+;; Collect visited own/override forms from `form-m` in deterministic order `names`, reusing `exp-m` for lazy/eb routines.
+(def xa-air-rt-wasm-pick-own-exp (names vis form-m seen exp-m cache acc)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (car names)))
+      (if (or (null (get vis nm)) (not (null (get seen nm))))
+        (xa-air-rt-wasm-pick-own-exp (cdr names) vis form-m seen exp-m cache acc)
+        (let ((f (get form-m nm)))
+          (if (null f)
+            (xa-air-rt-wasm-pick-own-exp (cdr names) vis form-m (put seen nm t) exp-m cache acc)
+            (let* ((lt (xa-air-rt-w1n-form-lazy-tag f))
+                   (eb-p (and (not (null lt)) (eq (car (cdr lt)) 'wasm-eb)))
+                   (it (if eb-p (car (cdr (cdr lt))) nil))
+                   (hit (cond
+                          ((or (null lt) (null exp-m)) nil)
+                          (eb-p (let ((h (get exp-m (xa-air-rt-wasm-eb-key nm it))))
+                                  (if (and (pairp h) (eq (car h) (nth 0 it))) (cdr h) nil)))
+                          (t (get exp-m nm)))))
+              (cond
+                ((not (null hit))
+                 (xa-air-rt-wasm-pick-own-exp (cdr names) vis form-m (put seen nm t) exp-m cache (cons hit acc)))
+                ((null lt)
+                 (xa-air-rt-wasm-pick-own-exp (cdr names) vis form-m (put seen nm t) exp-m cache (cons f acc)))
+                (t (let ((ec (xa-air-rt-w1n-expand-lazy-tag-cached lt cache)))
+                     (xa-air-rt-wasm-pick-own-exp (cdr names) vis form-m (put seen nm t) exp-m (cdr ec) (cons (car ec) acc))))))))))))
 ;; Index lazy target routine groups in linear O(N) time for `xa-air-rt-shaken-raw-from-refs-opts`.
 (def xa-air-rt-index-target-rt (target otel-p)
   (let* ((c (xa-air-rt-collect-group-forms-u (xa-air-rt-target-rt-groups target t otel-p) nil (map) nil nil (map)))

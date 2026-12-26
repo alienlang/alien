@@ -128,7 +128,7 @@
 ;;; ============================================================================
 
 ;; Part 1 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 10 routines.
-(def- xa-air-rt-w1s-os-io-routines-part-01 ()
+(def xa-air-rt-w1s-os-io-routines-part-01 ()
   '(
     (routine "rt_w1s_io_err" () -> () (attrs noguard noreturn) (tailcall "rt_fatal_str" (data "rt_d_w1s_io")))
     (parse-s "rt_w1s_chk_cap" ((need i64)) () (attrs noguard)

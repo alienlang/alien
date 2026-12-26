@@ -2588,7 +2588,7 @@
 
 ;; Runtime `.data` forms of a wasm32 module using a prebuilt `bclo-tbl` (avoids rebuilding the closure table).
 (def xa-be-wasm-rt-data-tbl (bclo-refs bclo-tbl)
-  (xa-append-fast (xa-air-m4b-rt-data-opts-tbl bclo-refs nil bclo-tbl) (xa-air-m4b-rt-data-pal)))
+  (xa-append-fast (xa-air-m4b-rt-data-opts-tbl-live bclo-refs nil bclo-tbl t (map)) (xa-air-m4b-rt-data-pal)))
 
 ;; Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
 ;; library lifecycle state) that relocatable builds keep out of the static zero-libc table.
@@ -2704,14 +2704,14 @@
          (lbl2 (map-fold (lambda (m k l) (if (stringp l) (put m l k) m))
                  (map-fold (lambda (m k h) (if (null h) m (put m (nth 0 h) k))) (put (map) "xa_init_program" "xa_init_program") fn-lbl-map)
                  rt-lbl-map))
-         (rtdata0 (xa-norm-insts (xa-be-wasm-rt-data-tbl bclo-refs1 bclo-tbl)))
+         (rtdata0 (xa-norm-insts (xa-append-fast (xa-air-m4b-rt-data-opts-tbl-live bclo-refs1 nil bclo-tbl (xa-cmod-otel-p cmod1) (map)) (xa-air-m4b-rt-data-pal))))
          (dlbls (xa-be-wasm-data-lbls (xa-be-wasm-user-data cmod1)
                   (xa-be-wasm-data-lbls rtdata0 (xa-be-wasm-data-lbls (xa-be-wasm-own-data) (map)))))
          (dlbls2 (->> dlbls
                    (xa-be-wasm-mput "rt_wasm_scratch_cells" t) (xa-be-wasm-mput "rt_wasm_mmap_base" t)
                    (xa-be-wasm-mput "rt_wasm_ffi_base" t) (xa-be-wasm-mput "rt_wasm_ffi_limit" t)))
          (on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
-         (mc1 (let ((m (->> (car r5) (xa-be-wasm-mput "noframe-nat" (xa-be-wasm-noframe-nat-set all-air-fns nogc0 (car r5))) (xa-be-wasm-mput "lbl2name" lbl2) (xa-be-wasm-mput "data-lbls" dlbls2)))) (if on-p (xa-be-wasm-mput "__on_p" t m) m)))
+         (mc1 (let ((m (->> (car r5) (xa-be-wasm-mput "noframe-nat" (xa-be-wasm-noframe-nat-set all-air-fns nogc0 (car r5))) (xa-be-wasm-mput "lbl2name" lbl2) (xa-be-wasm-mput "data-lbls" dlbls2) (xa-be-wasm-mput "rt-data0" rtdata0)))) (if on-p (xa-be-wasm-mput "__on_p" t m) m)))
          (cu (xa-be-wasm-compile-fns-par ufns data-map fn-lbl-map nil mc1))
          (cr (xa-be-wasm-compile-fns-par rfns rt-dm rt-lbl-map t (cdr cu)))
          (co (xa-be-wasm-compile-fns-par own-fns rt-dm rt-lbl-map t (cdr cr)))
