@@ -1,0 +1,487 @@
+;;; Pure-Alien (--strict-types --caps none) Wave-7U deflate regression & adversarial test suite.
+;;; Covers Mode 2 inline unfused/overlap inflate, L9 h5-ins-rle1! + 512 MiB cutoff + base goldens, L6 DP binary
+;;; scan-chunk-bin!/search-h3/tj-scan-hit, hand-built BTYPE=1 fixed & 12..15-bit BTYPE=2 dynamic (r5-sec-go! + sw-fast-inflate!),
+;;; and exact error codes/messages across string, -into!, and -into-ctx! APIs.
+
+(import deflate :as z)
+(import deflate_enc_ext :as ext)
+(import deflate_huff :as dh)
+(import result :as res)
+
+;; Accumulates failed check labels and total check count.
+(struct Tally (fails (list str)) (count i64))
+
+;; Records one boolean check into tally t0.
+(def- check ((lbl str) (ok bool) (t0 Tally)) -> Tally
+  (make-tally (if ok (tally-fails t0) (cons lbl (tally-fails t0))) (fx+ (tally-count t0) 1)))
+
+;; Repeats string s k times.
+(def- rep-go ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-go s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Repeats string s k times using a pre-sized strbuf.
+(def- rep ((s str) (k i64)) -> str
+  (rep-go s k (strbuf-new (fx* (len s) k))))
+
+;; Deterministic LCG pseudo-random byte generator.
+(def- prng ((n i64) (i i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (prng n (fx+ i 1) nx (strbuf-push-byte! sb (fxand (fxshr nx 16) 255))))))
+
+;; Generates 8-byte periodic LCG-like words (Mode 2 short-dist dist=8 trigger at L1/L6/L9).
+(def- gen-mixed8 ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (gen-mixed8 (fx+ i 1) n (strbuf-push-str! sb (bytes-u64 (fx* (fx+ i 1) 2654435761))))))
+
+;; Generates Mode 2 overlap patterns covering dist=4 (ln=5..8), dist=8 (ln=9..16), and dist=16 (ln=16..32).
+(def- gen-m2-ov ((k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb)
+    (let* ((a (cat "ABCDABCD" "1234567812345678" "pqrstuvwpqrstuvwpqrstuvw"))
+           (b (cat (bytes-u32 (fx* k 2654435761)) (bytes-u32 (fx* (fx+ k 17) 2246822519)))))
+      (gen-m2-ov (fx- k 1) (strbuf-push-str! (strbuf-push-str! sb a) b)))))
+
+;; Generates structured binary + random blocks hitting L6 DP scan-chunk-bin!, search-h3, and tj-scan-hit.
+(def- gen-bin-dp ((blk i64) (max-blk i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= blk max-blk) (strbuf-to-str sb)
+    (let* ((hdr (cat (bytes-u32 (fxor 1313554688 (fxand blk 15)))
+                     (bytes-u32 blk) (bytes-u32 (fx* blk 16))
+                     (bytes-u64 4294967296) (bytes-u64 (fx* (fx+ blk 1) 65537))))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb hdr) hdr))
+           (nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (rnd (prng 64 0 nx (strbuf-new 64))))
+      (gen-bin-dp (fx+ blk 1) max-blk (fxand (fx+ (fx* nx 1664525) 1013904223) 2147483647)
+                  (strbuf-push-str! s1 rnd)))))
+
+;; Generates mixed RLE-1 runs (len 12..267) followed by 5 distinct tail bytes (exercises h5-ins-rle1! nx-4 tail).
+(def- gen-rle-tails ((k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb)
+    (let* ((b (fxand (fx* k 37) 255))
+           (rlen (fx+ 12 (fxand (fx* k 29) 255)))
+           (tail (cat (bytes-byte (fxand (fx+ b 1) 255))
+                      (bytes-byte (fxand (fx+ b 2) 255))
+                      (bytes-byte (fxand (fx+ b 3) 255))
+                      (bytes-byte (fxand (fx+ b 4) 255))
+                      (bytes-byte (fxand (fx+ b 5) 255)))))
+      (gen-rle-tails (fx- k 1) (strbuf-push-str! (strbuf-push-str! sb (rep (bytes-byte b) rlen)) tail)))))
+
+;; True when Result is Ok equal to want.
+(def- ok-is ((r (res/Result str str)) (want str)) -> bool
+  (match r ((res/Ok s) (equal s want)) ((res/Err _) nil)))
+
+;; True when Result is Err with exact error message want-msg.
+(def- err-is ((r (res/Result str str)) (want-msg str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err m) (equal m want-msg))))
+
+;; True when -into! buffer decoded to exact string want.
+(def- into-ok-is ((buf !u8-vec) (want str)) -> bool
+  (let ((n (z/deflate-into-len buf)))
+    (and (fx= n (len want)) (equal (dh/tvec->str buf n) want))))
+
+;; True when -into! buffer failed with exact error code want-code and exact message want-msg.
+(def- into-err-is ((buf !u8-vec) (want-code i64) (want-msg str)) -> bool
+  (and (fx= (z/deflate-into-len buf) want-code)
+       (equal (z/deflate-into-err buf) want-msg)))
+
+;; True when compressed stream c has exact expected length and CRC-32 digest.
+(def- golden-is ((c str) (want-len i64) (want-crc i64)) -> bool
+  (and (fx= (len c) want-len) (fx= (z/crc32 c) want-crc)))
+
+;; Asserts exact raw deflate error code and message across string, -into!, and -into-ctx! APIs.
+(def- raw-err3-is ((comp str) (lim i64) (code i64) (msg str) (cx z/DeflateCtx)) -> bool
+  (and (err-is (z/deflate-decompress-limit comp lim) msg)
+       (into-err-is (z/deflate-decompress-into! comp (u8-vec-make 0 0) lim) code msg)
+       (into-err-is (z/deflate-decompress-into-ctx! comp 0 (len comp) (u8-vec-make 0 0) lim cx) code msg)))
+
+;; Asserts exact zlib error code and message across string, -into!, and -into-ctx! APIs.
+(def- zlib-err3-is ((comp str) (lim i64) (code i64) (msg str) (cx z/DeflateCtx)) -> bool
+  (and (err-is (z/zlib-decompress-limit comp lim) msg)
+       (into-err-is (z/zlib-decompress-into! comp (u8-vec-make 0 0) lim) code msg)
+       (into-err-is (z/zlib-decompress-into-ctx! comp (u8-vec-make 0 0) lim cx) code msg)))
+
+;; Asserts exact raw decode match across string, -into!, and -into-ctx! APIs.
+(def- raw-ok3-is ((comp str) (want str) (lim i64) (cx z/DeflateCtx)) -> bool
+  (and (ok-is (z/deflate-decompress-limit comp lim) want)
+       (into-ok-is (z/deflate-decompress-into! comp (u8-vec-make 0 0) lim) want)
+       (into-ok-is (z/deflate-decompress-into-ctx! comp 0 (len comp) (u8-vec-make 0 0) lim cx) want)))
+
+;; Asserts exact zlib decode match across string, -into!, and -into-ctx! APIs.
+(def- zlib-ok3-is ((comp str) (want str) (lim i64) (cx z/DeflateCtx)) -> bool
+  (and (ok-is (z/zlib-decompress-limit comp lim) want)
+       (into-ok-is (z/zlib-decompress-into! comp (u8-vec-make 0 0) lim) want)
+       (into-ok-is (z/zlib-decompress-into-ctx! comp (u8-vec-make 0 0) lim cx) want)))
+
+;; Verifies raw+zlib+gzip round-trip and string vs -into! compress & decompress parity at level lv.
+(def- level-parity-ok? ((s str) (lv i64) (cx z/DeflateCtx)) -> bool
+  (let* ((cr (z/deflate-compress-level s lv))
+         (cz (z/zlib-compress-level s lv))
+         (cg (z/gzip-compress-level s lv))
+         ((ur !u8-vec) (z/deflate-compress-into! s lv (u8-vec-make 0 0)))
+         (nr (z/deflate-into-len ur))
+         ((uz !u8-vec) (z/zlib-compress-into! s lv (u8-vec-make 0 0)))
+         (nz (z/deflate-into-len uz))
+         (cap (fx+ (len s) 64)))
+    (and (equal cr (dh/tvec->str ur nr))
+         (equal cz (dh/tvec->str uz nz))
+         (ok-is (z/gzip-decompress-limit cg cap) s)
+         (raw-ok3-is cr s cap cx)
+         (zlib-ok3-is cz s cap cx))))
+
+;; Sweeps tiny lengths 0..64 across L0/L1/L6/L9 for both string and -into! APIs.
+(def- tiny-sweep-ok? ((src str) (k i64) (cx z/DeflateCtx)) -> bool
+  (if (fx> k 64) t
+    (let ((sub-s (sub src 0 k)))
+      (if (and (level-parity-ok? sub-s 0 cx)
+               (level-parity-ok? sub-s 1 cx)
+               (level-parity-ok? sub-s 6 cx)
+               (level-parity-ok? sub-s 9 cx))
+        (tiny-sweep-ok? src (fx+ k 1) cx)
+        nil))))
+
+;; Sweeps truncated raw deflate prefixes [lo..hi) asserting exact -4 EOF error across all 3 decode entry points.
+(def- trunc-sweep-ok? ((comp str) (lo i64) (hi i64) (lim i64) (cx z/DeflateCtx)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((raw-err3-is (sub comp 0 lo) lim -4 "deflate: unexpected end of stream" cx)
+     (trunc-sweep-ok? comp (fx+ lo 1) hi lim cx))
+    (t nil)))
+
+;; Verifies exact max-out acceptance and exact -1 (max-out - 1) rejection across all 3 entry points (raw and zlib).
+(def- maxout-ok? ((s str) (cr str) (cz str) (cx z/DeflateCtx)) -> bool
+  (let ((n (len s))
+        (lim-msg "deflate: output exceeds limit"))
+    (and (raw-ok3-is cr s n cx)
+         (raw-err3-is cr (fx- n 1) -1 lim-msg cx)
+         (zlib-ok3-is cz s n cx)
+         (zlib-err3-is cz (fx- n 1) -1 lim-msg cx))))
+
+;; Builds a valid RFC 1950 zlib stream with explicit cinfo (0..7) wrapping raw DEFLATE payload raw.
+(def- wrap-zlib-cinfo ((plain str) (raw str) (cinfo i64)) -> str
+  (let* ((cmf (fxor 8 (fxshl cinfo 4)))
+         (flg0 (fxand (fx- 31 (fxmod (fxshl cmf 8) 31)) 31))
+         (ad (z/adler32 plain)))
+    (cat (bytes-byte cmf) (bytes-byte flg0) raw
+         (bytes-byte (fxand (fxshr ad 24) 255))
+         (bytes-byte (fxand (fxshr ad 16) 255))
+         (bytes-byte (fxand (fxshr ad 8) 255))
+         (bytes-byte (fxand ad 255)))))
+
+;; Verifies cinfo = 0..6 (exercising compacted sw-fast-inflate! + r5-sec-go!) on short-window payloads.
+(def- cinfo-sweep-ok? ((cinfo i64) (cx z/DeflateCtx)) -> bool
+  (if (fx> cinfo 6) t
+    (let* ((win (fxshl 256 cinfo))
+           (plain (if (fx< win 512) (rep "abcdef0123456789" 12) (cat (rep "XYZ_0123" 16) (rep "A" 260) (rep "XYZ_0123" 16))))
+           (raw (z/deflate-compress-level plain 6))
+           (zl (wrap-zlib-cinfo plain raw cinfo)))
+      (if (zlib-ok3-is zl plain 65536 cx)
+        (cinfo-sweep-ok? (fx+ cinfo 1) cx)
+        nil))))
+
+;; Reverses the low nb bits of integer v (canonical Huffman MSB-first -> DEFLATE LSB-first).
+(def- bitrev ((v i64) (nb i64) (acc i64)) -> i64
+  (if (fx<= nb 0) acc (bitrev (fxshr v 1) (fx- nb 1) (fxor (fxshl acc 1) (fxand v 1)))))
+
+;; Allocates a 1600-byte !u8-vec bitstream writer with [len, bb, bc] trailer at offsets [1584, 1588, 1592].
+(def- bo-new () -> !u8-vec (u8-vec-make 1600 0))
+
+;; Flushes complete bytes from (bb, bc) into !u8-vec b at offset p and updates the [p, bb, bc] trailer.
+(def- bo-flush ((b !u8-vec) (p i64) (bb i64) (bc i64)) -> !u8-vec
+  (if (fx< bc 8)
+    (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b 1584 p) 1588 bb) 1592 bc)
+    (bo-flush (u8-vec-set b p (fxand bb 255)) (fx+ p 1) (fxshr bb 8) (fx- bc 8))))
+
+;; Appends nb LSB-first bits of val to !u8-vec bitstream writer b.
+(def- bo-put ((b !u8-vec) (val i64) (nb i64)) -> !u8-vec
+  (let ((p (u8-vec-u32-at b 1584)) (bb (u8-vec-u32-at b 1588)) (bc (u8-vec-u32-at b 1592)))
+    (bo-flush b p (fxor bb (fxshl val bc)) (fx+ bc nb))))
+
+;; Finalizes !u8-vec bitstream writer b by zero-padding any trailing bits and returning the encoded string.
+(def- bo-finish ((b !u8-vec)) -> str
+  (let ((p (u8-vec-u32-at b 1584)) (bb (u8-vec-u32-at b 1588)) (bc (u8-vec-u32-at b 1592)))
+    (if (fx> bc 0) (dh/tvec->str (u8-vec-set b p (fxand bb 255)) (fx+ p 1)) (dh/tvec->str b p))))
+
+;; Encodes ASCII literal bytes of s[i..n) using RFC 1951 BTYPE=1 fixed Huffman 8-bit codes (0..143).
+(def- bo-put-fixed-lits ((b !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) b
+    (bo-put-fixed-lits (bo-put b (bitrev (fx+ 48 (byte s i)) 8 0) 8) s (fx+ i 1) n)))
+
+;; Builds a hand-crafted RFC 1951 BTYPE=1 fixed Huffman stream (BFINAL=1, BTYPE=01, dist=4 ln=258x2 + literals).
+(def- make-fixed-btype1 () -> str
+  (let* (((b0 !u8-vec) (bo-put (bo-new) 3 3))
+         ((b1 !u8-vec) (bo-put-fixed-lits b0 "W7U!" 0 4))
+         ;; sym 285 (ln=258): 8b code 197 reversed; dist code 3 (dist=4): 5b code 3 reversed.
+         ((b2 !u8-vec) (bo-put (bo-put b1 (bitrev 197 8 0) 8) (bitrev 3 5 0) 5))
+         ((b3 !u8-vec) (bo-put (bo-put b2 (bitrev 197 8 0) 8) (bitrev 3 5 0) 5))
+         ((b4 !u8-vec) (bo-put-fixed-lits b3 "end-of-fixed-block" 0 18)))
+    (bo-finish (bo-put b4 0 7))))
+
+;; Builds canonical bit-reversed Huffman code table from code-length vector lens[0..nsym).
+(def- build-canon-codes ((lens &i32-vec) (nsym i64)) -> i32-vec
+  (let* (((cnt !i32-vec) (canon-count! lens 0 nsym (i32-vec-make 16 0)))
+         ((nxt !i32-vec) (canon-next! cnt (i32-vec-make 16 0) 1 0)))
+    (canon-assign! lens 0 nsym nxt (i32-vec-make nsym 0))))
+
+;; Counts histogram of non-zero code lengths in lens[i..n).
+(def- canon-count! ((lens &i32-vec) (i i64) (n i64) (cnt !i32-vec)) -> !i32-vec
+  (if (fx>= i n) cnt
+    (let ((l (i32-vec-ref lens i)))
+      (canon-count! lens (fx+ i 1) n (if (fx> l 0) (i32-vec-set cnt l (fx+ (i32-vec-ref cnt l) 1)) cnt)))))
+
+;; Computes starting canonical code per bit length l = 1..15.
+(def- canon-next! ((cnt &i32-vec) (nxt !i32-vec) (l i64) (code i64)) -> !i32-vec
+  (if (fx> l 15) nxt
+    (let ((c1 (fxshl (fx+ code (i32-vec-ref cnt (fx- l 1))) 1)))
+      (canon-next! cnt (i32-vec-set nxt l c1) (fx+ l 1) c1))))
+
+;; Assigns bit-reversed canonical codes for every symbol with lens[i] > 0.
+(def- canon-assign! ((lens &i32-vec) (i i64) (n i64) (nxt !i32-vec) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out
+    (let ((l (i32-vec-ref lens i)))
+      (if (fx= l 0) (canon-assign! lens (fx+ i 1) n nxt out)
+        (let ((c (i32-vec-ref nxt l)))
+          (canon-assign! lens (fx+ i 1) n (i32-vec-set nxt l (fx+ c 1))
+                         (i32-vec-set out i (bitrev c l 0))))))))
+
+;; Writes n repetitions of a fixed 3-bit value v to !u8-vec bitstream writer b.
+(def- bo-put-3b-rep ((b !u8-vec) (v i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0) b (bo-put-3b-rep (bo-put b v 3) v (fx- n 1))))
+
+;; Encodes symbol length table lens[i..n) using flat 4-bit code-length codes (cl[0..15] = 4).
+(def- bo-put-lens4 ((b !u8-vec) (lens &i32-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) b
+    (bo-put-lens4 (bo-put b (bitrev (i32-vec-ref lens i) 4 0) 4) lens (fx+ i 1) n)))
+
+;; Returns mutable complete 258-entry lit/len length vector with 12..15-bit codes spanning 3 primary 11-bit prefixes.
+(def- make-deep15-ll-mut () -> !i32-vec
+  (let* ((vals #(2 2 3 3 3 4 5 6 7 8 9 11 12 12 12 13 13 13 14 14 14 15 15 15 15))
+         ((v !i32-vec) (i32-vec-make 258 0))
+         ((v1 !i32-vec) (fill-ll-run! vals 0 25 v)))
+    (i32-vec-set (i32-vec-set v1 256 15) 257 15)))
+
+;; Returns complete 258-entry lit/len length vector with 12..15-bit codes spanning 3 primary 11-bit prefixes.
+(def- make-deep15-ll () -> i32-vec (make-deep15-ll-mut))
+
+;; Copies literal code lengths for 'A'..'Y' (65..89) from vals into !i32-vec v.
+(def- fill-ll-run! ((vals (vec i64)) (i i64) (n i64) (v !i32-vec)) -> !i32-vec
+  (if (fx>= i n) v (fill-ll-run! vals (fx+ i 1) n (i32-vec-set v (fx+ 65 i) (vec-ref vals i)))))
+
+;; Returns complete 16-entry distance length vector with 1..15-bit codes (11..15-bit secondary tables in r5-sec-go!).
+(def- make-deep15-dl ((i i64) (v !i32-vec)) -> i32-vec
+  (if (fx>= i 16) v
+    (make-deep15-dl (fx+ i 1) (i32-vec-set v i (if (fx= i 15) 15 (fx+ i 1))))))
+
+;; Emits k rounds of literals 'A'..'Y' into !u8-vec bitstream writer b.
+(def- emit-deep15-lits ((b !u8-vec) (ll &i32-vec) (lc &i32-vec) (k i64) (i i64)) -> !u8-vec
+  (cond
+    ((fx<= k 0) b)
+    ((fx>= i 25) (emit-deep15-lits b ll lc (fx- k 1) 0))
+    (t (let ((sym (fx+ 65 i)))
+         (emit-deep15-lits (bo-put b (i32-vec-ref lc sym) (i32-vec-ref ll sym)) ll lc k (fx+ i 1))))))
+
+;; Emits a len=3 match (sym 257, 15-bit) at distance code dc (with extra-bits xb = 0) into !u8-vec b.
+(def- emit-deep15-m3 ((b !u8-vec) (ll &i32-vec) (lc &i32-vec) (dl &i32-vec) (dc &i32-vec)
+                      (dcode i64) (xb i64)) -> !u8-vec
+  (let* (((b1 !u8-vec) (bo-put b (i32-vec-ref lc 257) (i32-vec-ref ll 257)))
+         ((b2 !u8-vec) (bo-put b1 (i32-vec-ref dc dcode) (i32-vec-ref dl dcode))))
+    (if (fx> xb 0) (bo-put b2 0 xb) b2)))
+
+;; Builds a hand-crafted BTYPE=2 dynamic Huffman stream (>= 512 B compressed) with real 12..15-bit lit/len and
+;; 11..15-bit distance codes (genuinely exercises r5-sec-go! secondary subtable decoding when wrapped with cinfo < 7).
+(def- make-deep15-dyn () -> (values str str)
+  (let* ((ll (make-deep15-ll))
+         (dl (make-deep15-dl 0 (i32-vec-make 16 0)))
+         (lc (build-canon-codes ll 258))
+         (dc (build-canon-codes dl 16))
+         ;; Header: BFINAL=1, BTYPE=10 (5), HLIT=1 (258), HDIST=15 (16), HCLEN=15 (19).
+         ((b0 !u8-vec) (bo-put (bo-put (bo-put (bo-put (bo-new) 5 3) 1 5) 15 5) 15 4))
+         ;; cl-ord: (16 17 18) -> 0, (0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15) -> 4.
+         ((b1 !u8-vec) (bo-put-3b-rep (bo-put-3b-rep b0 0 3) 4 16))
+         ((b2 !u8-vec) (bo-put-lens4 (bo-put-lens4 b1 ll 0 258) dl 0 16))
+         ((b3 !u8-vec) (emit-deep15-lits b2 ll lc 24 0))
+         ;; Emit 5 len=3 matches hitting distance codes 11..15 (12..15-bit secondary distance subtables, dists 49,65,97,129,193).
+         ((b4 !u8-vec) (emit-deep15-m3 b3 ll lc dl dc 11 4))
+         ((b5 !u8-vec) (emit-deep15-m3 b4 ll lc dl dc 12 5))
+         ((b6 !u8-vec) (emit-deep15-m3 b5 ll lc dl dc 13 5))
+         ((b7 !u8-vec) (emit-deep15-m3 b6 ll lc dl dc 14 6))
+         ((b8 !u8-vec) (emit-deep15-m3 b7 ll lc dl dc 15 6))
+         (raw (bo-finish (bo-put b8 (i32-vec-ref lc 256) (i32-vec-ref ll 256))))
+         (plain0 (rep "ABCDEFGHIJKLMNOPQRSTUVWXY" 24))
+         (p1 (cat plain0 (sub plain0 (fx- (len plain0) 49) (fx- (len plain0) 46))))
+         (p2 (cat p1 (sub p1 (fx- (len p1) 65) (fx- (len p1) 62))))
+         (p3 (cat p2 (sub p2 (fx- (len p2) 97) (fx- (len p2) 94))))
+         (p4 (cat p3 (sub p3 (fx- (len p3) 129) (fx- (len p3) 126))))
+         (p5 (cat p4 (sub p4 (fx- (len p4) 193) (fx- (len p4) 190)))))
+    (values raw p5)))
+
+;; Builds a Mode-2 (> 512 B, has-short-dist? = t via dl[7] = 1) dynamic stream whose unfused match has dist=13 > olen=4.
+(def- make-mode2-bad-dist () -> str
+  (let* (((ll0 !i32-vec) (i32-vec-set (i32-vec-set (make-deep15-ll-mut) 75 15) 257 9))
+         (ll ll0)
+         (dl (i32-vec-set (i32-vec-set (i32-vec-make 8 0) 0 1) 7 1))
+         (lc (build-canon-codes ll 258))
+         (dc (build-canon-codes dl 8))
+         ((b0 !u8-vec) (bo-put (bo-put (bo-put (bo-put (bo-new) 5 3) 1 5) 7 5) 15 4))
+         ((b1 !u8-vec) (bo-put-3b-rep (bo-put-3b-rep b0 0 3) 4 16))
+         ((b2 !u8-vec) (bo-put-lens4 (bo-put-lens4 b1 ll 0 258) dl 0 8))
+         ;; Emit 4 literals ('A','B','C','D') then unfused sym 257 (9b) + dist code 7 (1b + 2xb -> dist=13 > olen=4), padded >512B.
+         ((b3 !u8-vec) (bo-put (bo-put (bo-put (bo-put b2 (i32-vec-ref lc 65) (i32-vec-ref ll 65))
+                                               (i32-vec-ref lc 66) (i32-vec-ref ll 66))
+                                       (i32-vec-ref lc 67) (i32-vec-ref ll 67))
+                               (i32-vec-ref lc 68) (i32-vec-ref ll 68)))
+         ((b4 !u8-vec) (emit-deep15-m3 b3 ll lc dl dc 7 2))
+         ((b5 !u8-vec) (emit-deep15-lits b4 ll lc 20 0)))
+    (bo-finish (bo-put b5 (i32-vec-ref lc 256) (i32-vec-ref ll 256)))))
+
+;; Compares every slot [i..n) of two i32-vecs for exact workspace bit-identity.
+(def- i32-vec-eq-go ((a &i32-vec) (b &i32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (i32-vec-ref a i) (i32-vec-ref b i))
+     (i32-vec-eq-go a b (fx+ i 1) n))
+    (t nil)))
+
+;; Verifies the 512 MiB cutoff predicate (zero allocation) and exact workspace parity of h5-ins-rle1! vs h5-ins.
+(def- h5-rle1-cutoff-ok? () -> bool
+  (let* ((s (cat (rep "A" 40) "BCDEFGHIJK"))
+         ((wa1 !i32-vec) (ext/h5-ins-rle1-probe! s (i32-vec-make 143872 0) 1 40 40 nil))
+         ((wb1 !i32-vec) (ext/h5-ins-rle1-probe! s (i32-vec-make 143872 0) 1 40 40 t))
+         ((wa2 !i32-vec) (ext/h5-ins-rle1-probe! s (i32-vec-make 143872 0) 37 40 40 nil))
+         ((wb2 !i32-vec) (ext/h5-ins-rle1-probe! s (i32-vec-make 143872 0) 37 40 40 t))
+         ((w-cut !i32-vec) (ext/h5-ins-rle1-probe! s (i32-vec-make 143872 0) 536870890 536870902 536870902 t))
+         ((w-zero !i32-vec) (i32-vec-make 143872 0)))
+    (and (ext/h5-ins-ok? 143872 600000000 536870890 536870899)
+         (not (ext/h5-ins-ok? 143872 600000000 536870890 536870900))
+         (not (ext/h5-ins-ok? 143872 600000000 536870890 536870902))
+         (not (ext/h5-ins-ok? 143871 600000000 0 10))
+         (ext/h5-ins-ok? 143872 64 10 57)
+         (not (ext/h5-ins-ok? 143872 64 10 58))
+         (i32-vec-eq-go wa1 wb1 0 143872)
+         (i32-vec-eq-go wa2 wb2 0 143872)
+         (i32-vec-eq-go w-cut w-zero 0 143872))))
+
+;; Sweeps overlapping distances dist = 1..32 with lengths up to 64 across L1/L6/L9.
+(def- dist-sweep-ok? ((d i64) (cx z/DeflateCtx)) -> bool
+  (if (fx> d 32) t
+    (let* ((seed (prng d 0 (fx+ 1000 (fx* d 97)) (strbuf-new d)))
+           (plain (cat (rep seed (fx+ (fx/ 200 d) 2)) "END")))
+      (if (and (level-parity-ok? plain 1 cx)
+               (level-parity-ok? plain 6 cx)
+               (level-parity-ok? plain 9 cx))
+        (dist-sweep-ok? (fx+ d 1) cx)
+        nil))))
+
+;; Verifies exact error codes and messages across all 3 decode entry points for distance-too-far and corrupt streams.
+(def- exact-errors-ok? ((cx z/DeflateCtx)) -> bool
+  (let* (;; Fixed Huffman block with dist=1 at olen=0 (BFINAL=1, BTYPE=01, sym 257, dist 0, EOB 256).
+         (bad-dist-fx (cat (bytes-byte 3) (bytes-byte 2) (bytes-byte 0)))
+         (bad-dist-zl7 (wrap-zlib-cinfo "" bad-dist-fx 7))
+         (bad-dist-zl4 (wrap-zlib-cinfo "" bad-dist-fx 4))
+         (bad-dist-m2 (make-mode2-bad-dist))
+         (bad-btype0 (bytes-byte 6))
+         (bad-btype1 (bytes-byte 7))
+         (bad-stored (cat (bytes-byte 0) (bytes-byte 5) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (bad-adler (cat (bytes-byte 120) (bytes-byte 156) (bytes-byte 3) (bytes-byte 0)
+                         (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 2))))
+    (and (raw-err3-is bad-dist-fx 1024 -9 "deflate: invalid distance too far back" cx)
+         (zlib-err3-is bad-dist-zl7 1024 -9 "deflate: invalid distance too far back" cx)
+         (zlib-err3-is bad-dist-zl4 1024 -9 "deflate: invalid distance too far back" cx)
+         (fx>= (len bad-dist-m2) 512)
+         (raw-err3-is bad-dist-m2 4096 -9 "deflate: invalid distance too far back" cx)
+         (zlib-err3-is (wrap-zlib-cinfo "" bad-dist-m2 7) 4096 -9 "deflate: invalid distance too far back" cx)
+         (zlib-err3-is (wrap-zlib-cinfo "" bad-dist-m2 4) 4096 -9 "deflate: invalid distance too far back" cx)
+         (raw-err3-is bad-btype0 1024 -5 "deflate: invalid block type" cx)
+         (raw-err3-is bad-btype1 1024 -5 "deflate: invalid block type" cx)
+         (raw-err3-is bad-stored 1024 -6 "deflate: invalid stored block lengths" cx)
+         (zlib-err3-is bad-adler 1024 -23 "zlib: adler-32 mismatch" cx))))
+
+;; Runs all Wave-7U regression & adversarial checks.
+(def- run-all () -> Tally
+  (let* ((cx (z/deflate-fixed-ctx))
+         (m8 (gen-mixed8 0 16384 (strbuf-new 131072)))
+         (m2ov (gen-m2-ov 600 (strbuf-new 40000)))
+         (bdp (gen-bin-dp 0 600 424242 (strbuf-new 70000)))
+         ;; Enlarged rle-t (79,223 B >= 65,536 B) so generic-chain? routes L9 directly into h5-ins-rle1! with nx-4 tail.
+         (rle-t (gen-rle-tails 550 (strbuf-new 80000)))
+         (z64k (rep (bytes-byte 0) 65536))
+         (z65k (cat (rep (bytes-byte 0) 32768) "WRAP!" (rep (bytes-byte 255) 32770) "TAIL"))
+         (rnd80k (prng 80000 0 1234567 (strbuf-new 80000)))
+         (r-m8-9 (z/deflate-compress-level m8 9))
+         (c-m8-9 (z/zlib-compress-level m8 9))
+         (r-m2ov-1 (z/deflate-compress-level m2ov 1))
+         (c-m2ov-1 (z/zlib-compress-level m2ov 1))
+         (r-bdp-6 (z/deflate-compress-level bdp 6))
+         (c-bdp-6 (z/zlib-compress-level bdp 6))
+         (hits-bdp (ext/repeat-hits bdp (len bdp)))
+         ;; Base-pinned (dac93997d4b) L9 golden streams for z64k, z65k, and enlarged rle-t.
+         (r-z64k-9 (z/deflate-compress-level z64k 9))
+         (c-z64k-9 (z/zlib-compress-level z64k 9))
+         (r-z65k-9 (z/deflate-compress-level z65k 9))
+         (c-z65k-9 (z/zlib-compress-level z65k 9))
+         (r-rlet-9 (z/deflate-compress-level rle-t 9))
+         (c-rlet-9 (z/zlib-compress-level rle-t 9))
+         ;; Real hand-crafted BTYPE=1 fixed Huffman stream (dist=4, ln=258x2 + literals).
+         (fx-raw (make-fixed-btype1))
+         (fx-plain (cat (rep "W7U!" 130) "end-of-fixed-block"))
+         (fx-zl4 (wrap-zlib-cinfo fx-plain fx-raw 4))
+         (fx-zl7 (wrap-zlib-cinfo fx-plain fx-raw 7))
+         (t0 (make-tally nil 0))
+         (t1 (check "w7u-mode2-mixed8-L1-L6-L9"
+                    (and (level-parity-ok? m8 1 cx) (level-parity-ok? m8 6 cx) (level-parity-ok? m8 9 cx)) t0))
+         (t2 (check "w7u-mode2-overlap-L1-L6-L9"
+                    (and (level-parity-ok? m2ov 1 cx) (level-parity-ok? m2ov 6 cx) (level-parity-ok? m2ov 9 cx)) t1))
+         (t3 (check "w7u-mode2-maxout-exact-and-minus1"
+                    (and (maxout-ok? m8 r-m8-9 c-m8-9 cx) (maxout-ok? m2ov r-m2ov-1 c-m2ov-1 cx)) t2))
+         (t4 (check "w7u-mode2-trunc-40b-exact-err3"
+                    (trunc-sweep-ok? r-m8-9 (fx- (len r-m8-9) 40) (len r-m8-9) 262144 cx) t3))
+         (t5 (check "w7u-dp-bin-dispatch-and-L6-L9"
+                    (and (fx>= hits-bdp 96) (fx< hits-bdp 1536)
+                         (level-parity-ok? bdp 1 cx) (level-parity-ok? bdp 6 cx) (level-parity-ok? bdp 9 cx)
+                         (maxout-ok? bdp r-bdp-6 c-bdp-6 cx)) t4))
+         (t6 (check "w7u-l9-h5-ins-rle1-goldens-and-parity"
+                    (and (fx>= (len rle-t) 65536)
+                         (golden-is r-z64k-9 78 3823853556)
+                         (golden-is c-z64k-9 84 1714435498)
+                         (golden-is r-z65k-9 95 3954691070)
+                         (golden-is c-z65k-9 101 2043204428)
+                         (golden-is r-rlet-9 3032 2737941752)
+                         (golden-is c-rlet-9 3038 386263058)
+                         (level-parity-ok? z64k 9 cx)
+                         (level-parity-ok? z65k 9 cx)
+                         (level-parity-ok? rle-t 9 cx)) t5))
+         (t7 (check "w7u-l9-h5-rle1-512mib-cutoff"
+                    (h5-rle1-cutoff-ok?) t6))
+         (t8 (check "w7u-l9-rand80k-scan-multi"
+                    (and (level-parity-ok? rnd80k 6 cx) (level-parity-ok? rnd80k 9 cx)) t7))
+         (t9 (check "w7u-cinfo-0..6-sw-fast-inflate"
+                    (cinfo-sweep-ok? 0 cx) t8))
+         (t10 (check "w7u-deep-15bit-dyn-r5-sec-go"
+                     (bind (deep-raw deep-plain) (make-deep15-dyn)
+                       (let ((deep-zl4 (wrap-zlib-cinfo deep-plain deep-raw 4))
+                             (deep-zl7 (wrap-zlib-cinfo deep-plain deep-raw 7)))
+                         (and (fx>= (len deep-raw) 650)
+                              (raw-ok3-is deep-raw deep-plain 65536 cx)
+                              (zlib-ok3-is deep-zl4 deep-plain 65536 cx)
+                              (zlib-ok3-is deep-zl7 deep-plain 65536 cx)
+                              (maxout-ok? deep-plain deep-raw deep-zl4 cx)))) t9))
+         (t11 (check "w7u-handcrafted-btype1-fixed-and-dist-1..32"
+                     (and (raw-ok3-is fx-raw fx-plain 65536 cx)
+                          (zlib-ok3-is fx-zl4 fx-plain 65536 cx)
+                          (zlib-ok3-is fx-zl7 fx-plain 65536 cx)
+                          (dist-sweep-ok? 1 cx)) t10))
+         (t12 (check "w7u-tiny-0..64-sweep"
+                     (tiny-sweep-ok? rnd80k 0 cx) t11))
+         (t13 (check "w7u-exact-errors-all-3-apis"
+                     (exact-errors-ok? cx) t12)))
+    t13))
+
+;; Formats failed check labels into a single space-separated string.
+(def- fmt-fails ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (fmt-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc " " (car xs))))))
+
+;; Entrypoint returning ALL_TESTS_PASSED on success (100% pure, --caps none).
+(def main () -> str
+  (let* ((res (run-all))
+         (fs (tally-fails res)))
+    (if (null fs)
+      (cat "ALL_TESTS_PASSED " (str (tally-count res)))
+      (cat "FAIL: " (fmt-fails (reverse fs) "")))))
