@@ -33,7 +33,7 @@
 
   ;; Install a parsed font in a validated slot (0..2 primary, 3 fallback).
   ;; The caller owns its generation and presented-frame invalidation.
-  (def load-slot ((st (map i64 any)) (k i64) (font ttf/TtfFont)) -> (map i64 any)
+  (def- load-slot ((st (map i64 any)) (k i64) (font ttf/TtfFont)) -> (map i64 any)
     (let ((lims (lim/browser-default-limits)))
       (if (fx= k 3) (chain-fallback (put st 9 font) 0 font lims)
         (let ((fb (get-or st 9 nil)))

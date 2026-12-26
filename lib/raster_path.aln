@@ -29,11 +29,11 @@
     (max-edges i64))
 
   ;; Default raster limits: 8192x8192 max dims, 64 MP max pixels, 1M segments, 1M edges.
-  (def raster-default-limits () -> RasterLimits
+  (def- raster-default-limits () -> RasterLimits
     (make-rasterlimits 8192 8192 67108864 1000000 1000000))
 
   ;; Constructs RasterLimits with BigInt-safe clamping up to hard memory ceilings.
-  (def (raster-limits a b c d e) ((max-w a) (max-h b) (max-px c) (max-segs d) (max-edg e)) -> RasterLimits
+  (def- (raster-limits a b c d e) ((max-w a) (max-h b) (max-px c) (max-segs d) (max-edg e)) -> RasterLimits
     (make-rasterlimits
       (m/clamp-cap max-w 65536)
       (m/clamp-cap max-h 65536)
@@ -42,7 +42,7 @@
       (m/clamp-cap max-edg 8000000)))
 
   ;; Validates canvas dimensions against lim and the 256 MiB u8-vec ceiling before allocation.
-  (def raster-check-canvas-dims ((w i64) (h i64) (lim RasterLimits)) -> (res/Result i64 str)
+  (def- raster-check-canvas-dims ((w i64) (h i64) (lim RasterLimits)) -> (res/Result i64 str)
     (cond
       ((or (fx<= w 0) (fx<= h 0)) (res/Err "raster: canvas dimensions must be positive"))
       ((fx> w (rasterlimits-max-width lim)) (res/Err "raster: canvas width exceeds limit"))
@@ -67,11 +67,11 @@
     (count i64))
 
   ;; Empty vector path.
-  (def path-empty () -> Path
+  (def- path-empty () -> Path
     (make-path nil 0))
 
   ;; Returns commands in forward draw order.
-  (def path-cmds ((p Path)) -> (list PathCmd)
+  (def- path-cmds ((p Path)) -> (list PathCmd)
     (reverse (path-rev-cmds p)))
 
   ;; Pushes one command onto p in O(1).
@@ -79,28 +79,28 @@
     (make-path (cons cmd (path-rev-cmds p)) (fx+ (path-count p) 1)))
 
   ;; Starts a new subpath at (x, y).
-  (def path-move-to ((p Path) (x f64) (y f64)) -> Path
+  (def- path-move-to ((p Path) (x f64) (y f64)) -> Path
     (path-push p (PMove x y)))
 
   ;; Appends a straight line segment to (x, y).
-  (def path-line-to ((p Path) (x f64) (y f64)) -> Path
+  (def- path-line-to ((p Path) (x f64) (y f64)) -> Path
     (path-push p (PLine x y)))
 
   ;; Appends a quadratic Bezier curve with control point (cx, cy) to (x, y).
-  (def path-quad-to ((p Path) (cx f64) (cy f64) (x f64) (y f64)) -> Path
+  (def- path-quad-to ((p Path) (cx f64) (cy f64) (x f64) (y f64)) -> Path
     (path-push p (PQuad cx cy x y)))
 
   ;; Appends a cubic Bezier curve with control points (c1x, c1y), (c2x, c2y) to (x, y).
-  (def path-cubic-to ((p Path) (c1x f64) (c1y f64) (c2x f64) (c2y f64) (x f64) (y f64)) -> Path
+  (def- path-cubic-to ((p Path) (c1x f64) (c1y f64) (c2x f64) (c2y f64) (x f64) (y f64)) -> Path
     (path-push p (PCubic c1x c1y c2x c2y x y)))
 
   ;; Appends an SVG elliptical arc to (x, y) with radii (rx, ry), x-axis rotation in degrees, and arc flags.
-  (def path-arc-to ((p Path) (rx f64) (ry f64) (xrot-deg f64) (large-arc bool) (sweep bool)
+  (def- path-arc-to ((p Path) (rx f64) (ry f64) (xrot-deg f64) (large-arc bool) (sweep bool)
                     (x f64) (y f64)) -> Path
     (path-push p (PArc rx ry xrot-deg large-arc sweep x y)))
 
   ;; Closes the current subpath back to its initial point.
-  (def path-close ((p Path)) -> Path
+  (def- path-close ((p Path)) -> Path
     (path-push p (PClose)))
 
   ;; Prepends forward-order commands xs onto p.
@@ -108,11 +108,11 @@
     (if (null xs) p (push-cmds-fwd (path-push p (car xs)) (cdr xs))))
 
   ;; Appends all commands from p2 onto p1.
-  (def path-append ((p1 Path) (p2 Path)) -> Path
+  (def- path-append ((p1 Path) (p2 Path)) -> Path
     (push-cmds-fwd p1 (path-cmds p2)))
 
   ;; Appends an axis-aligned rectangle [x, x+w] x [y, y+h] onto p.
-  (def path-rect ((p Path) (x f64) (y f64) (w f64) (h f64)) -> Path
+  (def- path-rect ((p Path) (x f64) (y f64) (w f64) (h f64)) -> Path
     (if (or (m/f64-le w 0.0) (m/f64-le h 0.0))
       p
       (let* ((x1 (f64+ x w)) (y1 (f64+ y h))
@@ -123,7 +123,7 @@
         (path-close p))))
 
   ;; Appends a rounded rectangle onto p, clamping corner radii per SVG spec.
-  (def path-rounded-rect ((p Path) (x f64) (y f64) (w f64) (h f64) (rx-in f64) (ry-in f64)) -> Path
+  (def- path-rounded-rect ((p Path) (x f64) (y f64) (w f64) (h f64) (rx-in f64) (ry-in f64)) -> Path
     (if (or (m/f64-le w 0.0) (m/f64-le h 0.0))
       p
       (let* ((rx0
@@ -151,7 +151,7 @@
             (path-close p))))))
 
   ;; Appends an ellipse centered at (cx, cy) with radii (rx, ry) as 4 cubic Bezier quadrants.
-  (def path-ellipse ((p Path) (cx f64) (cy f64) (rx f64) (ry f64)) -> Path
+  (def- path-ellipse ((p Path) (cx f64) (cy f64) (rx f64) (ry f64)) -> Path
     (if (or (m/f64-le rx 0.0) (m/f64-le ry 0.0))
       p
       (let* ((k 0.5522847498307936)
@@ -164,11 +164,11 @@
         (path-close p))))
 
   ;; Appends a circle centered at (cx, cy) with radius r.
-  (def path-circle ((p Path) (cx f64) (cy f64) (r f64)) -> Path
+  (def- path-circle ((p Path) (cx f64) (cy f64) (r f64)) -> Path
     (path-ellipse p cx cy r r))
 
   ;; Appends a single line segment from (x0, y0) to (x1, y1).
-  (def path-line ((p Path) (x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> Path
+  (def- path-line ((p Path) (x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> Path
     (path-line-to (path-move-to p x0 y0) x1 y1))
 
   ;; Helper appending remaining vertices of a polyline/polygon.
@@ -178,13 +178,13 @@
       (poly-lines (path-line-to p (car (car pts)) (cdr (car pts))) (cdr pts))))
 
   ;; Appends an open polyline from a list of (x . y) vertices.
-  (def path-polyline ((p Path) (pts (list (pair f64 f64)))) -> Path
+  (def- path-polyline ((p Path) (pts (list (pair f64 f64)))) -> Path
     (if (null pts)
       p
       (poly-lines (path-move-to p (car (car pts)) (cdr (car pts))) (cdr pts))))
 
   ;; Appends a closed polygon from a list of (x . y) vertices.
-  (def path-polygon ((p Path) (pts (list (pair f64 f64)))) -> Path
+  (def- path-polygon ((p Path) (pts (list (pair f64 f64)))) -> Path
     (if (null pts)
       p
       (path-close (poly-lines (path-move-to p (car (car pts)) (cdr (car pts))) (cdr pts)))))
@@ -313,7 +313,7 @@
          (xform-cmds (cdr cmds) mat sx sy sx sy (path-close acc))))))
 
   ;; Returns a new Path with every vertex and curve transformed by affine matrix mat.
-  (def path-transform ((p Path) (mat m/Matrix)) -> Path
+  (def- path-transform ((p Path) (mat m/Matrix)) -> Path
     (xform-cmds (path-cmds p) mat 0.0 0.0 0.0 0.0 (path-empty)))
 
   ;; Wang's formula segment count for quadratic Bezier within chord tolerance tol (clamped to 1..256).
@@ -530,7 +530,7 @@
            (fill-edges-loop (cdr cmds) sx sy sx sy nil tol ebuf))))))
 
   ;; Flattens p into packed Edges for fill rasterization, enforcing RasterLimits before allocation.
-  (def path-flatten-edges ((p Path) (tol f64) (lim RasterLimits)) -> (res/Result Edges str)
+  (def- path-flatten-edges ((p Path) (tol f64) (lim RasterLimits)) -> (res/Result Edges str)
     (let ((cap (if (fx< (rasterlimits-max-segments lim) (rasterlimits-max-edges lim))
                  (rasterlimits-max-segments lim) (rasterlimits-max-edges lim))))
       (match (normalize-cmds (path-cmds p) 0.0 0.0 0.0 0.0 nil cap nil 0)
@@ -555,7 +555,7 @@
     (max-y f64))
 
   ;; Returns bounding box of flattened path p (for objectBoundingBox gradients).
-  (def path-bounds ((p Path) (lim RasterLimits)) -> (res/Result Bounds str)
+  (def- path-bounds ((p Path) (lim RasterLimits)) -> (res/Result Bounds str)
     (match (path-flatten-edges p 0.5 lim)
       ((res/Err e) (res/Err e))
       ((res/Ok ed)
@@ -696,7 +696,7 @@
                (flatten-subs-loop rest cx1 cy1 sx1 sy1 tol bud1 (cons sp acc))))))))
 
   ;; Flattens p into a list of Subpaths for stroke expansion, enforcing RasterLimits.
-  (def path-flatten-subpaths ((p Path) (tol f64) (lim RasterLimits)) -> (res/Result (list Subpath) str)
+  (def- path-flatten-subpaths ((p Path) (tol f64) (lim RasterLimits)) -> (res/Result (list Subpath) str)
     (let ((cap (rasterlimits-max-segments lim)))
       (match (normalize-cmds (path-cmds p) 0.0 0.0 0.0 0.0 nil cap nil 0)
         ((res/Err e) (res/Err e))
@@ -744,7 +744,7 @@
         (emit-subs-loop! (cdr subs) ebuf))))
 
   ;; Converts closed Subpaths into packed Edges, enforcing RasterLimits.max-edges before allocation.
-  (def subpaths-to-edges ((subs (list Subpath)) (lim RasterLimits)) -> (res/Result Edges str)
+  (def- subpaths-to-edges ((subs (list Subpath)) (lim RasterLimits)) -> (res/Result Edges str)
     (let* ((me (rasterlimits-max-edges lim))
            (cap (cond ((fx< me 0) 0) ((fx> me 8388600) 8388600) (t me)))
            (tot (count-sub-edges subs 0 cap)))

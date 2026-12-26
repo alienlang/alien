@@ -3,7 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero `lib/json` import.
 
 (module browser.web_wasm_bridge
-  (export CanvasDesc JsStateEnv jsstateenv-ok jsstateenv-st jsstateenv-logs jsstateenv-ckeys jsstateenv-dp jsstateenv-ran jsstateenv-has-v16 jsstateenv-nav-seq jsstateenv-inc jsstateenv-st-turn jsstateenv-canvases wb-parse-dec wb-parse-pipe-i64 wb-json-depth-ok? wb-parse-js-state-env-bounded wb-merge-safe-form-vals wb-v16-canvas-meta-key wb-v16-canvas-bmp-key wb-v16-reg-hdr-key wb-purge-nul-str wb-reconcile-canv-sb wb-hit-ctl-rev wb-ctl-is-password? wb-ctl-key wb-find-ctl wb-submit-json wb-blocked-json wb-hash-str wb-mask-stars wb-hover-empty wb-page-hover-info-json wb-page-hover-info-json-vp wb-page-hover-info-pf wb-hit-css-pf wb-page-select-text-json wb-build-pboxes-page wb-build-pboxes-page-dpr wb-build-pscrolls-page wb-fx-budget-can-exhaust? wb-box-click-by-uid wb-ctl-info-by-hit-id wb-has-inner-scroll? wb-apply-inner-scrolls wb-click-fvs-prepare-info wb-row-unit wb-strip-rows wb-boxes-have-shadow? wb-blit-plan wb-logs-json wb-count-hit-boxes wb-click-kind-info wb-meta-page-json wb-ok-sb wb-jki-k wb-jkq-k wb-jkb-k wb-jks-k wb-jkq wb-jdone wb-canv-meta-val wb-in-rng?)
+  (export jkq jkv1 wb-parse-dec wb-parse-pipe-i64 wb-json-depth-ok? wb-parse-js-state-env-bounded wb-hit-ctl-rev wb-ctl-is-password? wb-find-ctl wb-hash-str wb-mask-stars wb-page-hover-info-json wb-page-hover-info-json-vp wb-page-hover-info-pf wb-hit-css-pf wb-build-pboxes-page wb-build-pboxes-page-dpr wb-build-pscrolls-page wb-fx-budget-can-exhaust? wb-box-click-by-uid wb-ctl-info-by-hit-id wb-has-inner-scroll? wb-apply-inner-scrolls wb-row-unit wb-strip-rows wb-boxes-have-shadow? wb-logs-json wb-count-hit-boxes wb-click-kind-info)
 
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
@@ -21,14 +21,11 @@
   (import browser.web_v17 :as w17)
   (import browser.web_lv17 :as wl17)
   (import browser.web_v18_rrect :as p18)
-  (def- (ka a b) ((p (pair a b))) -> a (if (eq p "") (ka p) (car p)))
-  (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
-  ;; True when `v` lies in inclusive `[lo, hi]`.
-  (def wb-in-rng? ((v i64) (lo i64) (hi i64)) -> bool (and (fx>= v lo) (fx<= v hi)))
   ;; Out-of-line monomorphic 2D lookup on per-strip FX drop table `(vec u8-vec)`.
   (def- at-drp ((sts (vec u8-vec)) (s i64) (i i64)) -> bool (fx= (u8-vec-ref (at sts s) i) 1))
+  (def- jkq ((sb !strbuf) (k str) (v str)) -> !strbuf (strbuf-push-byte! (wp/pjks (strbuf-push-str! sb k) "\"" v t) 34))
   ;; Format one-field JSON object `pre + quoted(v) + "}"`.
-  (def- jkv1 ((pre str) (v str)) -> str (wb-jdone (wb-jkq (strbuf-new 96) pre v)))
+  (def- jkv1 ((pre str) (v str)) -> str (strbuf-to-str (strbuf-push-byte! (jkq (strbuf-new 96) pre v) 125)))
   ;; Unchecked bounded unsigned decimal integer scanner in `s[i, end)` (`cap`: max inclusive value; returns `-1` on invalid/overflow).
   (def- parse-dec-go ((s str) (i i64) (end i64) (acc i64) (cap i64)) -> i64 (if (fx>= i end) acc
       (let ((d (fx- (lim/lim-b-at s i) 48))) (if (or (fx< d 0) (fx> d 9)) -1 (let ((nv (fx+ (fx* acc 10) d)))
@@ -37,14 +34,14 @@
   (def- parse-i31 ((s str) (lo i64) (err i64)) -> i64 (let ((n (len s))) (if (or (fx= n 0) (fx> n 10)) err
         (let ((v (parse-dec-go s 0 n 0 2147483647))) (if (fx>= v lo) v err)))))
   ;; Parse bounded unsigned decimal integer in s[i, end), returning -1 on non-digits, overflow, or invalid range.
-  (def wb-parse-dec ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (def- wb-parse-dec ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (or (fx< i 0) (fx< end i) (fx> end (len s))) -1 (parse-dec-go s i end acc 10000009)))
   ;; Unchecked inner loop for wb-parse-pipe-i64 after bounds validation.
   (def- parse-pipe-go ((s str) (idx i64) (want i64) (i i64) (n i64)) -> i64 (if (fx>= i n) 0
       (let* ((f (bytes-find-byte s i 124)) (p (if (fx< f 0) n f)))
         (if (fx= idx want) (parse-dec-go s i p 0 10000009) (parse-pipe-go s (fx+ idx 1) want (fx+ p 1) n)))))
   ;; Extract the `want`-th pipe-delimited decimal field from s[i, n) (0 if out of range).
-  (def wb-parse-pipe-i64 ((s str) (idx i64) (want i64) (i i64) (n i64)) -> i64
+  (def- wb-parse-pipe-i64 ((s str) (idx i64) (want i64) (i i64) (n i64)) -> i64
     (if (or (fx< i 0) (fx> n (len s)) (fx>= i n)) 0 (parse-pipe-go s idx want i n)))
   ;; Unified balanced JSON scanner: when `close == 0` checks depth <= `max-d` (0 ok, -1 overflow); when `close > 0` returns index past matching closer or -1.
   (def- jscan-bal ((s str) (i i64) (n i64) (close i64) (dep i64) (max-d i64) (ins bool) (esc bool)) -> i64
@@ -56,23 +53,23 @@
                  ((fx= dep 1) (if (fx= b close) i1 -1)) (t (jscan-bal s i1 n close (fx- dep 1) max-d nil nil))))
           (t (jscan-bal s i1 n close dep max-d nil nil))))))
   ;; True iff JSON nesting depth in s[i, n) never exceeds max-d (bounds-checked once at entry).
-  (def wb-json-depth-ok? ((s str) (i i64) (n i64) (depth i64) (max-d i64) (in-str? bool) (esc? bool)) -> bool
+  (def- wb-json-depth-ok? ((s str) (i i64) (n i64) (depth i64) (max-d i64) (in-str? bool) (esc? bool)) -> bool
     (if (or (fx< i 0) (fx> n (len s)) (fx< depth 0) (fx> depth max-d)) nil
       (fx>= (jscan-bal s i n 0 depth max-d in-str? (and in-str? esc?)) 0)))
   ;; Advance past RFC 8259 JSON whitespace in `s[i, n)`.
   (def- jskip-ws ((s str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (not (_cu/ws? (lim/lim-b-at s i)))) i (jskip-ws s (fx+ i 1) n)))
-  ;; Map single-character JSON escape byte `e` to decoded ASCII byte, or `-1`.
-  (def- jesc-byte ((e i64)) -> i64
-    (if (or (fx= e 34) (fx= e 92) (fx= e 47)) e
-      (let ((p (bytes-find-byte "nrtbf" 0 e))) (if (fx< p 0) -1 (fx- (lim/lim-b-at ":=98<" p) 48)))))
   ;; Decode `k` hex digits from `s[i..)` into `acc`, returning `-1` if any byte is not hex.
   (def- jhex-n ((s str) (i i64) (k i64) (acc i64)) -> i64
     (if (fx<= k 0) acc (let ((h (_cu/hex-val (lim/lim-b-at s i)))) (if (fx< h 0) -1 (jhex-n s (fx+ i 1) (fx- k 1) (fxor (fxshl acc 4) h))))))
-  ;; Decode JSON string body after opening `"` returning `(decoded . next-i)` (`next-i = -1` on syntax error).
+  ;; Decode JSON string body after opening `"` returning `(decoded . next-i)`.
   (def- jread-str-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64) (if (fx>= i n) (cons "" -1)
       (let ((b (lim/lim-b-at s i))) (cond ((fx= b 34) (cons (strbuf-to-str sb) (fx+ i 1))) ((fx= b 92)
-           (if (fx>= (fx+ i 1) n) (cons "" -1) (let* ((e (lim/lim-b-at s (fx+ i 1))) (ec (jesc-byte e))) (cond
+           (if (fx>= (fx+ i 1) n) (cons "" -1)
+             (let* ((e (lim/lim-b-at s (fx+ i 1)))
+                    (ec (if (or (fx= e 34) (fx= e 92) (fx= e 47)) e
+                          (let ((p (bytes-find-byte "nrtbf" 0 e))) (if (fx< p 0) -1 (fx- (lim/lim-b-at ":=98<" p) 48))))))
+               (cond
                  ((fx>= ec 0) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb ec))) ((and (fx= e 117) (fx<= (fx+ i 6) n))
                   (let ((cp (jhex-n s (fx+ i 2) 4 0))) (if (fx< cp 0) (cons "" -1) (jread-str-go s (fx+ i 6) n (css/css-push-utf8 sb cp)))))
                  (t (cons "" -1)))))) (t (jread-str-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
@@ -82,187 +79,115 @@
   ;; Advance past an unquoted JSON primitive token (number, bool, null) in `s[i, n)`.
   (def- jskip-prim ((s str) (i i64) (n i64)) -> i64 (if (fx>= i n) i (let ((b (lim/lim-b-at s i)))
         (if (or (fx= b 44) (fx= b 125) (fx= b 93) (_cu/ws? b)) i (jskip-prim s (fx+ i 1) n)))))
-  ;; Skip one JSON value starting at `s[i0, n)` returning next index or `-1`.
+  ;; Skip one JSON value starting at `s[i0, n)`.
   (def- jskip-val ((s str) (i0 i64) (n i64)) -> i64 (let ((i (jskip-ws s i0 n))) (if (fx>= i n) -1
-        (let ((b (lim/lim-b-at s i))) (cond ((fx= b 34) (cdr (jread-str s i n)))
+        (let ((b (lim/lim-b-at s i))) (cond ((fx= b 34) (lim/lim-p1i (jread-str s i n)))
             ((or (fx= b 123) (fx= b 91)) (jscan-bal s (fx+ i 1) n (if (fx= b 123) 125 93) 1 0 nil nil))
             (t (jskip-prim s i n)))))))
   ;; Insert JS state key/value `k -> v` plus normalized `d:`/`a:` aliases into `acc`.
   (def- put-norm-kv ((acc (map str str)) (k str) (v str)) -> (map str str) (let* ((kl (len k)) (a1 (ws/ps acc k v))) (cond
-        ((has-pfx+? k "d:t:") (ws/ps a1 (cat "d:" (lim/lim-sub k 4 kl)) v)) ((and (fx> kl 5) (string-eq-at k 0 "d:a:"))
+        ((has-pfx+? k "d:t:") (ws/ps a1 (cat "d:" (sub k 4 kl)) v)) ((and (fx> kl 5) (string-eq-at k 0 "d:a:"))
          (let* ((c1 (bytes-find-byte k 4 58)) (idlen (if (fx> c1 4) (parse-dec-go k 4 c1 0 10000009) -1)) (id-end (fx+ (fx+ c1 1) idlen)))
            (if (or (fx<= idlen 0) (fx>= (fx+ id-end 1) kl)) a1
-             (ws/ps a1 (cat (cat (cat "a:" (lim/lim-sub k (fx+ c1 1) id-end)) (bytes-byte 1)) (lim/lim-sub k (fx+ id-end 1) kl)) v))))
+             (ws/ps a1 (cat (cat (cat "a:" (sub k (fx+ c1 1) id-end)) (bytes-byte 1)) (sub k (fx+ id-end 1) kl)) v))))
         (t a1))))
   ;; Read a JSON object `"key":` entry and return `(key . value-start-index)`.
   (def- jread-key-val ((s str) (i i64) (n i64)) -> (pair str i64)
-    (let* ((kp (jread-str s i n)) (ki (kd kp)) (c0 (if (fx< ki 0) -1 (jskip-ws s ki n))))
-      (if (or (fx< c0 0) (fx>= c0 n) (not (fx= (lim/lim-b-at s c0) 58))) (cons "" -1) (cons (ka kp) (jskip-ws s (fx+ c0 1) n)))))
+    (let* ((kp (jread-str s i n)) (ki (lim/lim-p1i kp)) (c0 (if (fx< ki 0) -1 (jskip-ws s ki n))))
+      (if (or (fx< c0 0) (fx>= c0 n) (not (fx= (lim/lim-b-at s c0) 58))) (cons "" -1) (cons (lim/lim-p0s kp) (jskip-ws s (fx+ c0 1) n)))))
   ;; Advance past `,` (returning `nx + 1`) or stop at closing delimiter `cl` (returning `nx`), or `-1` on error.
   (def- jsep-next ((s str) (vn i64) (n i64) (cl i64)) -> i64 (if (fx< vn 0) -1 (let ((nx (jskip-ws s vn n)))
         (cond ((fx>= nx n) -1) ((fx= (lim/lim-b-at s nx) 44) (fx+ nx 1)) ((fx= (lim/lim-b-at s nx) cl) nx) (t -1)))))
-  ;; Parse flat JSON object of string values into normalized `(map str str)` returning `(map . next-i)`.
+  ;; Parse flat JSON object of string values into normalized `(map str str)`.
   (def- jparse-str-map-go ((s str) (i0 i64) (n i64) (acc (map str str))) -> (pair (map str str) i64)
     (let ((i (jskip-ws s i0 n))) (cond ((fx>= i n) (cons acc -1)) ((fx= (lim/lim-b-at s i) 125) (cons acc (fx+ i 1)))
-        (t (let* ((kv (jread-key-val s i n)) (v0 (kd kv))) (if (fx< v0 0) (cons acc -1)
+        (t (let* ((kv (jread-key-val s i n)) (v0 (lim/lim-p1i kv))) (if (fx< v0 0) (cons acc -1)
                (let* ((is-s (and (fx< v0 n) (fx= (lim/lim-b-at s v0) 34)))
-                      (vp (if is-s (jread-str s v0 n) (cons "" (jskip-val s v0 n)))) (sn (jsep-next s (kd vp) n 125)))
+                      (vp (if is-s (jread-str s v0 n) (cons "" (jskip-val s v0 n)))) (sn (jsep-next s (lim/lim-p1i vp) n 125)))
                  (if (fx< sn 0) (cons acc -1)
-                   (jparse-str-map-go s sn n (if is-s (put-norm-kv acc (ka kv) (ka vp)) acc))))))))))
-  ;; Parse JSON array of strings returning `(list . next-i)`.
+                   (jparse-str-map-go s sn n (if is-s (put-norm-kv acc (lim/lim-p0s kv) (lim/lim-p0s vp)) acc))))))))))
+  ;; Parse JSON array of strings.
   (def- jparse-str-list-go ((s str) (i0 i64) (n i64) (acc (list str))) -> (pair (list str) i64) (let ((i (jskip-ws s i0 n)))
       (cond ((fx>= i n) (cons nil -1)) ((fx= (lim/lim-b-at s i) 93) (cons (lim/lim-rv acc) (fx+ i 1)))
         (t (let* ((is-s (fx= (lim/lim-b-at s i) 34)) (vp (if is-s (jread-str s i n) (cons "" (jskip-val s i n))))
-                  (sn (jsep-next s (kd vp) n 93))) (if (fx< sn 0) (cons nil -1)
-               (jparse-str-list-go s sn n (if is-s (cons (ka vp) acc) acc))))))))
-  ;; Compact 5-slot `i64-vec` canvas descriptor `[uid gen cturn w h]` (zero nested-pair allocations).
-  (type CanvasDesc i64-vec)
-  ;; Parse one canvas descriptor JSON object into 5-slot `!i64-vec` `v`, returning `(v . next-i)`.
-  (def- jparse-cdesc-obj ((s str) (i0 i64) (n i64) (v !i64-vec)) -> (pair CanvasDesc i64) (let ((i (jskip-ws s i0 n))) (cond
+                  (sn (jsep-next s (lim/lim-p1i vp) n 93))) (if (fx< sn 0) (cons nil -1)
+               (jparse-str-list-go s sn n (if is-s (cons (lim/lim-p0s vp) acc) acc))))))))
+  ;; Parse one canvas descriptor JSON object into 5-slot `!i64-vec`.
+  (def- jparse-cdesc-obj ((s str) (i0 i64) (n i64) (v !i64-vec)) -> (pair i64-vec i64) (let ((i (jskip-ws s i0 n))) (cond
         ((fx>= i n) (cons v -1)) ((fx= (lim/lim-b-at s i) 125)
          (let* ((w (lim/lim-iv-r v 3)) (h (lim/lim-iv-r v 4))
                 (ok? (and (fx>= (lim/lim-iv-r v 0) 0) (fx> (lim/lim-iv-r v 1) 0) (fx>= (lim/lim-iv-r v 2) 0)
                           (fx>= w 1) (fx<= w 1024) (fx>= h 1) (fx<= h 1024) (fx<= (fx* w h) 262144))))
            (cons v (if ok? (fx+ i 1) -1))))
-        (t (let* ((kv (jread-key-val s i n)) (v0 (kd kv))) (if (fx< v0 0) (cons v -1)
+        (t (let* ((kv (jread-key-val s i n)) (v0 (lim/lim-p1i kv))) (if (fx< v0 0) (cons v -1)
                (let* ((ve (jskip-prim s v0 n)) (sn (jsep-next s ve n 125))
-                      (fk (ws/tab-i "|uid=1|gen=2|content_turn_id=3|w=4|h=5|" (ka kv) 0))
-                      ((v1 !i64-vec) (if (fx> fk 0) (lim/lim-iv-s! v (fx- fk 1) (parse-i31 (lim/lim-sub s v0 ve) 0 -1)) v)))
+                      (fk (lim/tbl-idx ";;uid;gen;content_turn_id;w;h;" (lim/lim-p0s kv) 0))
+                      ((v1 !i64-vec) (if (fx> fk 0) (lim/lim-iv-s! v (fx- fk 1) (parse-i31 (sub s v0 ve) 0 -1)) v)))
                  (if (fx< sn 0) (cons v1 -1) (jparse-cdesc-obj s sn n v1)))))))))
-  ;; Parse JSON array of up to 8 canvas descriptors returning `(list . next-i)`.
-  (def- jparse-canv-list-go ((s str) (i0 i64) (n i64) (acc (list CanvasDesc))) -> (pair (list CanvasDesc) i64)
+  ;; Parse JSON array of up to 8 canvas descriptors.
+  (def- jparse-canv-list-go ((s str) (i0 i64) (n i64) (acc (list i64-vec))) -> (pair (list i64-vec) i64)
     (let ((i (jskip-ws s i0 n))) (cond ((fx>= i n) (cons nil -1)) ((fx= (lim/lim-b-at s i) 93) (cons (lim/lim-rv acc) (fx+ i 1)))
         ((not (fx= (lim/lim-b-at s i) 123)) (cons nil -1))
-        (t (let* ((cp (jparse-cdesc-obj s (fx+ i 1) n (lim/lim-iv-s! (i64-vec-make 5 0) 0 -1))) (sn (jsep-next s (kd cp) n 93)))
-             (if (fx< sn 0) (cons nil -1) (jparse-canv-list-go s sn n (if (fx< (len acc) 8) (cons (ka cp) acc) acc))))))))
-  ;; Parsed JS-state envelope carried between `alien_browser_js.wasm` and `browser_wasm_web.aln` (`sc` holds `[dp ran has-v16 nav inc turn ok]`).
-  (struct JsStateEnv (st (map str str)) (logs (list str)) (ckeys (list str)) (canvases (list CanvasDesc)) (sc i64-vec))
-  ;; Accessors for `JsStateEnv` scalar slots stored in `sc`.
-  (def jsstateenv-ok ((e JsStateEnv)) -> bool (fx= (lim/lim-iv-r (jsstateenv-sc e) 6) 1))
-  (def jsstateenv-dp ((e JsStateEnv)) -> bool (fx= (lim/lim-iv-r (jsstateenv-sc e) 0) 1))
-  (def jsstateenv-ran ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 1))
-  (def jsstateenv-has-v16 ((e JsStateEnv)) -> bool (fx= (lim/lim-iv-r (jsstateenv-sc e) 2) 1))
-  (def jsstateenv-nav-seq ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 3))
-  (def jsstateenv-inc ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 4))
-  (def jsstateenv-st-turn ((e JsStateEnv)) -> i64 (lim/lim-iv-r (jsstateenv-sc e) 5))
-  ;; Empty failed `JsStateEnv` sentinel.
-  (def- env-err () -> JsStateEnv (make-jsstateenv (map) nil nil nil (i64-vec-make 7 0)))
-  ;; Validate delimiter after a top-level JS state envelope field and continue parsing.
+        (t (let* ((cp (jparse-cdesc-obj s (fx+ i 1) n (lim/lim-iv-s! (i64-vec-make 5 0) 0 -1))) (sn (jsep-next s (lim/lim-p1i cp) n 93)))
+             (if (fx< sn 0) (cons nil -1) (jparse-canv-list-go s sn n (if (fx< (len acc) 8) (cons (lim/lim-p0 cp) acc) acc))))))))
+  ;; Empty failed JS-state envelope `(vec st logs ckeys canvases sc)` sentinel (`sc[6] == 0`).
+  (def- env-err () -> (tuple (map str str) (list str) (list str) (list i64-vec) i64-vec) (vec (map) nil nil nil (i64-vec-make 7 0)))
+  ;; Advance JS-state envelope parser past a value separator into `jparse-env-go`.
   (def- jparse-env-next ((s str) (vn i64) (n i64) (st (map str str)) (logs (list str)) (ckeys (list str))
-                         (canvs (list CanvasDesc)) (sc !i64-vec)) -> JsStateEnv (let ((sn (jsep-next s vn n 125)))
+                         (canvs (list i64-vec)) (sc !i64-vec)) -> (tuple (map str str) (list str) (list str) (list i64-vec) i64-vec) (let ((sn (jsep-next s vn n 125)))
       (if (fx< sn 0) (env-err) (jparse-env-go s sn n st logs ckeys canvs sc))))
-  ;; Parse top-level JS state envelope object in one pass using mutable 7-slot scalar vector `sc`.
+  ;; Parse top-level fields of a JS-state JSON envelope into `(tuple st logs ckeys canvases sc)`.
   (def- jparse-env-go ((s str) (i0 i64) (n i64) (st (map str str)) (logs (list str)) (ckeys (list str))
-                       (canvs (list CanvasDesc)) (sc !i64-vec)) -> JsStateEnv (let ((i (jskip-ws s i0 n))) (cond
+                       (canvs (list i64-vec)) (sc !i64-vec)) -> (tuple (map str str) (list str) (list str) (list i64-vec) i64-vec) (let ((i (jskip-ws s i0 n))) (cond
         ((fx>= i n) (env-err)) ((fx= (lim/lim-b-at s i) 125)
-         (if (fx= (jskip-ws s (fx+ i 1) n) n) (make-jsstateenv st logs ckeys canvs (lim/lim-iv-s! sc 6 1)) (env-err)))
-        (t (let* ((kv (jread-key-val s i n)) (v0 (kd kv))) (if (or (fx< v0 0) (fx>= v0 n)) (env-err)
-               (let* ((t0 (ws/tab-i "|state=1|logs=2|click_keys=3|default_prevented=4|scripts_ran=5|nav_seq=6|realm_incarnation=7|state_turn_id=8|canvases=9|" (ka kv) 0))
-                      (want (cond ((fx= t0 1) 123) ((or (fx= t0 2) (fx= t0 3) (fx= t0 9)) 91) (t 0)))
-                      (tag (if (and (fx> want 0) (not (fx= (lim/lim-b-at s v0) want))) 0 t0))
-                      ((sc1 !i64-vec) (if (fx>= tag 6) (lim/lim-iv-s! sc 2 1) sc))) (cond
-                   ((fx= tag 0) (jparse-env-next s (jskip-val s v0 n) n st logs ckeys canvs sc1))
-                   ((fx= tag 1) (let ((mp (jparse-str-map-go s (fx+ v0 1) n (map)))) (jparse-env-next s (kd mp) n (ka mp) logs ckeys canvs sc1)))
-                   ((or (fx= tag 2) (fx= tag 3)) (let ((lp (jparse-str-list-go s (fx+ v0 1) n nil)))
-                      (jparse-env-next s (kd lp) n st (if (fx= tag 2) (ka lp) logs) (if (fx= tag 3) (ka lp) ckeys) canvs sc1)))
-                   ((fx= tag 9) (let ((cp (jparse-canv-list-go s (fx+ v0 1) n nil))) (jparse-env-next s (kd cp) n st logs ckeys (ka cp) sc1)))
-                   (t (let* ((ve (jskip-prim s v0 n)) (sv (lim/lim-sub s v0 ve))
-                             (v1 (if (fx= tag 4) (if (lim/lim-se? sv "true") 1 0) (let ((v (parse-i31 sv (if (fx>= tag 7) 1 0) (if (fx>= tag 7) 0 -1)))) (if (fx= tag 5) (ws/clampi v 0 100000) v)))))
-                        (jparse-env-next s ve n st logs ckeys canvs (lim/lim-iv-s! sc1 (if (fx<= tag 5) (fx- tag 4) (fx- tag 3)) v1))))))))))))
-  ;; Parse `raw` as a JS state envelope only when JSON nesting depth does not exceed `maxd`.
-  (def wb-parse-js-state-env-bounded ((raw str) (maxd i64)) -> JsStateEnv
+         (if (fx= (jskip-ws s (fx+ i 1) n) n) (vec st logs ckeys canvs (lim/lim-iv-s! sc 6 1)) (env-err)))
+        (t (let* ((kv (jread-key-val s i n)) (v0 (lim/lim-p1i kv))) (if (or (fx< v0 0) (fx>= v0 n)) (env-err)
+               (let* ((t0 (lim/tbl-idx ";;state;logs;click_keys;default_prevented;scripts_ran;nav_seq;realm_incarnation;state_turn_id;canvases;" (lim/lim-p0s kv) 0))
+                      (want (case t0 ((1) 123) ((2 3 9) 91) (else 0)))
+                      (tag (if (or (fx<= t0 0) (and (fx> want 0) (not (fx= (lim/lim-b-at s v0) want)))) 0 t0))
+                      ((sc1 !i64-vec) (if (fx>= tag 6) (lim/lim-iv-s! sc 2 1) sc)))
+                 (case tag
+                   ((0) (jparse-env-next s (jskip-val s v0 n) n st logs ckeys canvs sc1))
+                   ((1) (let ((mp (jparse-str-map-go s (fx+ v0 1) n (map)))) (jparse-env-next s (lim/lim-p1i mp) n (lim/lim-p0 mp) logs ckeys canvs sc1)))
+                   ((2 3) (let ((lp (jparse-str-list-go s (fx+ v0 1) n nil)))
+                      (jparse-env-next s (lim/lim-p1i lp) n st (if (fx= tag 2) (lim/lim-p0 lp) logs) (if (fx= tag 3) (lim/lim-p0 lp) ckeys) canvs sc1)))
+                   ((9) (let ((cp (jparse-canv-list-go s (fx+ v0 1) n nil))) (jparse-env-next s (lim/lim-p1i cp) n st logs ckeys (lim/lim-p0 cp) sc1)))
+                   (else (let* ((ve (jskip-prim s v0 n)) (sv (sub s v0 ve))
+                                (v1 (if (fx= tag 4) (if (lim/lim-se? sv "true") 1 0) (let ((v (parse-i31 sv (if (fx>= tag 7) 1 0) (if (fx>= tag 7) 0 -1)))) (if (fx= tag 5) (ws/clampi v 0 100000) v)))))
+                           (jparse-env-next s ve n st logs ckeys canvs (lim/lim-iv-s! sc1 (if (fx<= tag 5) (fx- tag 4) (fx- tag 3)) v1))))))))))))
+  ;; Parse `raw` as a JS state envelope `(vec st logs ckeys canvases sc)` only when JSON nesting depth does not exceed `maxd`.
+  (def- wb-parse-js-state-env-bounded ((raw str) (maxd i64)) -> (tuple (map str str) (list str) (list str) (list i64-vec) i64-vec)
     (let* ((n (len raw)) (i0 (if (and (fx>= maxd 0) (fx>= (jscan-bal raw 0 n 0 0 maxd nil nil) 0)) (jskip-ws raw 0 n) n)))
       (if (or (fx>= i0 n) (not (fx= (lim/lim-b-at raw i0) 123))) (env-err)
         (jparse-env-go raw (fx+ i0 1) n (map) nil nil nil (i64-vec-make 7 0)))))
-  ;; Admit up to 128 bounded non-password form-restore entries from `src` into `dst`.
-  (def wb-merge-safe-form-vals ((ks (list str)) (src (map str str)) (dst (map str str)) (tot i64) (admitted i64))
-      -> (pair (map str str) i64) (if (null ks) (cons dst admitted)
-      (let* ((k (ka ks)) (kl (len k)) (v (ws/gs src k)) (had (ws/hs dst k))
-             (ok (and (fx> kl 0) (fx<= kl 256) (fx<= (len v) 8192) (not (fx= (lim/lim-b-at k 0) 0))
-                      (not (and (fx>= kl 2) (string-eq-at k 0 "p:"))) (or had (fx< tot 128)))))
-        (wb-merge-safe-form-vals (kd ks) src (if ok (ws/ps dst k v) dst) (if (and ok (not had)) (fx+ tot 1) tot) (if ok (fx+ admitted 1) admitted)))))
-  ;; Format NUL-prefixed internal canvas key (`pfx` + decimal `uid`).
-  (def- nul-canv-key ((pfx str) (uid i64)) -> str (cat (cat (bytes-byte 0) pfx) (lim/lim-i64->str uid)))
-  ;; Internal NUL-prefixed key for canvas metadata descriptor of `uid`.
-  (def wb-v16-canvas-meta-key ((uid i64)) -> str (nul-canv-key "cmeta:" uid))
-  ;; Internal NUL-prefixed key for canvas RGBA bitmap of `uid`.
-  (def wb-v16-canvas-bmp-key ((uid i64)) -> str (nul-canv-key "cbmp:" uid))
-  ;; Internal NUL-prefixed key for persisted V16 realm watermark header.
-  (def wb-v16-reg-hdr-key () -> str (cat (bytes-byte 0) "v16hdr"))
-  ;; Shared polymorphic NUL-key purger over string-keyed maps.
-  (def- (purge-nul-go v) ((ks (list str)) (m (map str v)) (out (map str v))) -> (map str v) (if (null ks) out
-      (let ((k (ka ks))) (purge-nul-go (kd ks) m (if (and (fx> (len k) 0) (fx= (lim/lim-b-at k 0) 0)) out (put out k (get m k)))))))
-  ;; Purge NUL-prefixed internal keys from string map `m`.
-  (def wb-purge-nul-str ((ks (list str)) (m (map str str)) (out (map str str))) -> (map str str) (purge-nul-go ks m out))
-  ;; Private canvas reconciler streaming missing canvas JSON directly into `!strbuf` `msb` (`[...]`).
-  (def- reconcile-canv-sb-go ((cs (list CanvasDesc)) (inc i64) (old-fv (map str str)) (old-im (map str pt/BitmapAsset))
-                              (new-fv (map str str)) (new-im (map str pt/BitmapAsset)) (msb !strbuf))
-      -> (pair (pair (map str str) (map str pt/BitmapAsset)) str)
-    (if (null cs) (cons (cons new-fv new-im) (strbuf-to-str (strbuf-push-byte! msb 93)))
-      (let* ((c (ka cs)) (uid (lim/lim-iv-r c 0)) (gen (lim/lim-iv-r c 1)) (ct (lim/lim-iv-r c 2)) (w (lim/lim-iv-r c 3)) (h (lim/lim-iv-r c 4))
-             (mk (nul-canv-key "cmeta:" uid)) (bk (nul-canv-key "cbmp:" uid)) (mval (wb-canv-meta-val inc ct gen w h))
-             (fv1 (ws/ps new-fv mk mval)))
-        (if (and (fx> inc 0) (lim/lim-se? (ws/gs old-fv mk) mval) (wp/bm-hs old-im bk))
-          (reconcile-canv-sb-go (kd cs) inc old-fv old-im fv1 (wp/bm-ps new-im bk (wp/bm-gs old-im bk)) msb)
-          (reconcile-canv-sb-go (kd cs) inc old-fv old-im fv1 new-im
-            (strbuf-push-byte! (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k
-              (if (fx> (strbuf-len msb) 1) (strbuf-push-byte! msb 44) msb)
-              347299 uid) 57966 gen) 92838 ct) 43604 w) 4616 h) 125))))))
-  ;; Reconcile incoming V16 canvas descriptors against cached bitmaps and stream missing canvas JSON array directly into `str`.
-  (def wb-reconcile-canv-sb ((cs (list CanvasDesc)) (inc i64) (old-fv (map str str)) (old-im (map str pt/BitmapAsset))
-                             (new-fv (map str str)) (new-im (map str pt/BitmapAsset)))
-      -> (pair (pair (map str str) (map str pt/BitmapAsset)) str)
-    (reconcile-canv-sb-go cs inc old-fv old-im new-fv new-im (strbuf-push-byte! (strbuf-new 32) 91)))
   ;; True when point `(x, y)` lies inside `WebControl` `c`'s rectangle.
   (def- ctl-pt-in? ((c we/WebControl) (x i64) (y i64)) -> bool (let ((cx (we/webcontrol-x c)) (cy (we/webcontrol-y c)))
       (and (fx>= x cx) (fx< x (fx+ cx (we/webcontrol-w c))) (fx>= y cy) (fx< y (fx+ cy (we/webcontrol-h c))))))
   ;; Reverse hit-test over controls[0..i] (clamps i to len(cs)-1 to prevent OOB).
-  (def wb-hit-ctl-rev ((cs (vec we/WebControl)) (i i64) (x i64) (y i64)) -> i64 (let ((j (ws/imin i (fx- (len cs) 1))))
+  (def- wb-hit-ctl-rev ((cs (vec we/WebControl)) (i i64) (x i64) (y i64)) -> i64 (let ((j (ws/imin i (fx- (len cs) 1))))
       (cond ((fx< j 0) -1) ((ctl-pt-in? (we/at-ct cs j) x y) j) (t (wb-hit-ctl-rev cs (fx- j 1) x y)))))
   ;; Find `WebControl` with exact id `id` in `cs[i..n)`.
   (def- find-ctl-go ((cs (vec we/WebControl)) (i i64) (n i64) (id str)) -> (? we/WebControl)
     (if (fx>= i n) nil (let ((c (we/at-ct cs i))) (if (lim/lim-se? (we/webcontrol-id c) id) c (find-ctl-go cs (fx+ i 1) n id)))))
   ;; True iff control id `fid` in cs[i..n) is a password input (bounds-checked against len(cs)).
-  (def wb-ctl-is-password? ((cs (vec we/WebControl)) (i i64) (n i64) (fid str)) -> bool
+  (def- wb-ctl-is-password? ((cs (vec we/WebControl)) (i i64) (n i64) (fid str)) -> bool
     (let ((c (if (fx< i 0) nil (find-ctl-go cs i (ws/imin n (len cs)) fid))))
       (and (not (null c)) (lim/lim-se? (we/webcontrol-kind c) "password"))))
-  ;; Storage key for form control `c` (delegates password key isolation to `w13/v13-pwd-val-key`).
-  (def wb-ctl-key ((c we/WebControl)) -> str (w13/v13-pwd-val-key (we/webcontrol-id c) (we/webcontrol-kind c)))
   ;; True when `s` starts with `pfx` and has at least one trailing byte.
   (def- has-pfx+? ((s str) (pfx str)) -> bool (and (fx> (len s) (len pfx)) (string-eq-at s 0 pfx)))
   ;; Look up `WebControl` with exact id `id` in `pg` (rejecting mismatched parse generations).
-  (def wb-find-ctl ((pg we/WebPage) (id str)) -> (? we/WebControl) (let ((gs (lim/lim-i64->str (we/webpage-parse-gen pg))))
-      (if (or (has-pfx+? id (cat (cat "n:" gs) ":")) (has-pfx+? id (cat (cat "__details:n:" gs) ":")))
+  (def- wb-find-ctl ((pg we/WebPage) (id str)) -> (? we/WebControl)
+    (let ((tail (cat (cat "n:" (lim/lim-i64->str (we/webpage-parse-gen pg))) ":")))
+      (if (or (has-pfx+? id tail) (has-pfx+? id (cat "__details:" tail)))
         (let ((cs (we/webpage-controls pg))) (find-ctl-go cs 0 (len cs) id)) nil)))
-  ;; Collect named GET form fields of owning form `(fid, act)` from `cs[i..n)` (using canonical `webcontrol-value` for `<select>`).
-  (def- form-collect ((cs (vec we/WebControl)) (i i64) (n i64) (fid i64) (act str) (fvs (map str str)) (acc (map str str)))
-      -> (map str str) (if (or (fx>= i n) (fx< fid 0)) acc
-      (let* ((c (we/at-ct cs i)) (kind (we/webcontrol-kind c)) (nm (we/webcontrol-name c))
-             (chk? (lim/lim-se? kind "checkbox"))
-             (v (if (lim/lim-se? kind "select") (we/webcontrol-value c) (ws/gs-or fvs (wb-ctl-key c) (we/webcontrol-value c))))
-             (take (and (fx> (len nm) 0) (fx= (we/webcontrol-form-id c) fid) (lim/lim-se? (we/webcontrol-form-action c) act)
-                        (or (lim/tbl-has? ";input;textarea;select;" kind) (and chk? (lim/tbl-has? ";1;on;true;" v))))))
-        (form-collect cs (fx+ i 1) n fid act fvs (if take (ws/ps acc nm (if chk? "on" v)) acc)))))
-  ;; Format blocked-action JSON error `{"ok":false,"action":"blocked","error":"<msg>"}`.
-  (def wb-blocked-json ((msg str)) -> str (jkv1 "{\"ok\":false,\"action\":\"blocked\",\"error\":" msg))
-  ;; Build policy-checked GET form submission JSON response for control `c` on `pg`.
-  (def wb-submit-json ((pg we/WebPage) (c we/WebControl) (fvs (map str str))) -> str
-    (let* ((act (we/webcontrol-form-action c)) (fid (we/webcontrol-form-id c))
-           (cs (we/webpage-controls pg)) (btn? (lim/tbl-has? ";submit;button;" (we/webcontrol-kind c)))
-           (url (if (or (fx= (len act) 0) (fx< fid 0)) ""
-                  (wm/web-encode-form-get-url (we/webpage-url pg) act (form-collect cs 0 (len cs) fid act fvs (map))
-                    (if btn? (we/webcontrol-name c) "") (if btn? (we/webcontrol-value c) "")))))
-      (if (fx= (vs/sec-form-url-ok (wm/web-url-scheme-code url) (ws/clampi (len url) 0 1000000000)) 1)
-        (jkv1 "{\"ok\":true,\"action\":\"navigate\",\"url\":" url)
-        (wb-blocked-json "form action blocked by URL policy"))))
   ;; Unchecked inner loop for wb-hash-str after bounds validation.
   (def- hash-str-go ((s str) (i i64) (n i64) (h i64)) -> i64
     (if (fx>= i n) h (hash-str-go s (fx+ i 1) n (fxand (fx+ (fx* h 131) (lim/lim-b-at s i)) 2147483647))))
   ;; Compute 31-bit polynomial hash of s[i, n) (bounds-checked once at entry).
-  (def wb-hash-str ((s str) (i i64) (n i64) (h i64)) -> i64
+  (def- wb-hash-str ((s str) (i i64) (n i64) (h i64)) -> i64
     (if (or (fx< i 0) (fx>= i n) (fx> n (len s))) h (hash-str-go s i n h)))
   ;; Append `n` ASCII '*' bytes (capped at 4096 against OOM) into `sb` and finalize string.
-  (def wb-mask-stars ((n i64) (sb !strbuf)) -> str (wp/mask-pwd (ws/clampi n 0 4096) sb))
+  (def- wb-mask-stars ((n i64) (sb !strbuf)) -> str (wp/mask-pwd (ws/clampi n 0 4096) sb))
   ;; Find topmost `WebControl` matching display box index `bi` or point `(x, y)`, or `-1`.
   (def- hit-ctl-by-box ((cs (vec we/WebControl)) (i i64) (bi i64) (x i64) (y i64)) -> i64 (if (fx< i 0) -1
       (let* ((c (we/at-ct cs i)) (cbi (we/webcontrol-box-idx c)))
@@ -270,9 +195,7 @@
           i (hit-ctl-by-box cs (fx- i 1) bi x y)))))
   ;; Serialize hover metadata fields into JSON.
   (def- hover-info-fmt ((cursor str) (href str) (title str) (ctl str) (kind str)) -> str
-    (wb-jdone (wb-jkq-k (wb-jkq-k (wb-jkq-k (wb-jkq-k (wb-jkq-k (strbuf-new 128) 438610 cursor) 167747 href) 109777 title) 178008 ctl) 111830 kind)))
-  ;; Default empty hover metadata JSON.
-  (def wb-hover-empty () -> str (hover-info-fmt "default" "" "" "" "none"))
+    (strbuf-to-str (strbuf-push-byte! (jkq (jkq (jkq (jkq (jkq (strbuf-new 128) "{\"cursor\":" cursor) ",\"href\":" href) ",\"title\":" title) ",\"ctl\":" ctl) ",\"kind\":" kind) 125)))
   ;; True when `did` is a registered JS click listener on `pg`.
   (def- is-js-box? ((pg we/WebPage) (did str)) -> bool
     (and (fx> (len did) 0) (ws/hs (we/webpage-js-state pg) (cat "c:" did))))
@@ -285,7 +208,7 @@
               ((and hov? (fx>= bi 0) (fx< bi (len bs)) (let ((k (we/webbox-kind (we/at-box bs bi)))) (or (fx= k 1) (fx= k 2)))) bi)
               (t (pbox-hit-css pbs bs (fx- i 1) vp x y hov?))))))))
   ;; Unified O(N + L) CSS-px hit test reusing cached `pf` boxes when valid at `sy`, else building `pbs` once.
-  (def wb-hit-css-pf ((pg we/WebPage) (pf wl17/PresentedFrame) (x i64) (y i64) (sy i64) (hov? bool)) -> i64
+  (def- wb-hit-css-pf ((pg we/WebPage) (pf wl17/PresentedFrame) (x i64) (y i64) (sy i64) (hov? bool)) -> i64
     (let ((vp0 (wl17/presentedframe-vp pf)) (pbs0 (wl17/presentedframe-boxes pf)))
       (if (and (fx> (wl17/presentedframe-frame-id pf) 0) (w17/viewportdesc-ok vp0) (fx<= (len pbs0) 65536) (fx= (wl17/presentedframe-root-sy pf) sy))
         (let* ((dq (w17/viewportdesc-eff-dpr-q4 vp0)) (ix (lim/lim-fxd (fx* x dq) 16)) (iy (lim/lim-fxd (fx* y dq) 16)))
@@ -293,79 +216,57 @@
         (let* ((vh (we/webpage-vh pg)) (vp1 (w17/v17-viewport-desc (we/webpage-vw pg) vh 16)))
           (if (and (w17/viewportdesc-ok vp1) (w17/v17-dev-px-in-viewport? vp1 x y))
             (let ((pbs1 (wb-build-pboxes-page-dpr pg sy vp1 vh))) (pbox-hit-css pbs1 (we/webpage-boxes pg) (fx- (len pbs1) 1) vp1 x y hov?)) -1)))))
-  ;; Hover metadata JSON at CSS viewport `(x-px, y-vp)` and scroll `scroll-y` reusing cached `pf` boxes when valid.
-  (def wb-page-hover-info-pf ((pg we/WebPage) (pf wl17/PresentedFrame) (x-px i64) (y-vp i64) (scroll-y i64)) -> str
-    (let* ((bi (wb-hit-css-pf pg pf x-px y-vp scroll-y t)) (cs (we/webpage-controls pg))
-           (ci (hit-ctl-by-box cs (fx- (len cs) 1) bi x-px (fx+ y-vp scroll-y)))) (cond ((fx>= ci 0)
+  ;; Hover metadata JSON at CSS viewport `(x-px, y-vp)` and scroll `scroll-y` reusing cached `pf` boxes when valid (`pg` may be `nil`).
+  (def- wb-page-hover-info-pf ((pg (? we/WebPage)) (pf wl17/PresentedFrame) (x-px i64) (y-vp i64) (scroll-y i64)) -> str
+    (let* ((bi (if (null pg) -1 (wb-hit-css-pf pg pf x-px y-vp scroll-y t)))
+           (cs (if (null pg) (vec) (we/webpage-controls pg)))
+           (ci (if (null pg) -1 (hit-ctl-by-box cs (fx- (len cs) 1) bi x-px (fx+ y-vp scroll-y)))))
+      (cond
+        ((fx>= ci 0)
          (let* ((c (we/at-ct cs ci)) (kd (we/webcontrol-kind c)))
            (hover-info-fmt (if (lim/tbl-has? ";input;textarea;password;" kd) "text" "pointer") "" (we/webcontrol-placeholder c) (we/webcontrol-id c) kd)))
-        ((fx< bi 0) (wb-hover-empty)) (t
+        ((or (null pg) (fx< bi 0)) (hover-info-fmt "default" "" "" "" "none"))
+        (t
          (let* ((b (we/at-box (we/webpage-boxes pg) bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b))
-                (hl? (fx> (len href) 0)) (js? (and (not hl?) (is-js-box? pg did))) (ptr? (or hl? js? (fx= k 3))))
-           (hover-info-fmt (cond (ptr? "pointer") ((or (fx= k 4) (fx= k 1) (fx= k 2)) "text") (t "default"))
-                           href (if ptr? (we/webbox-text b) "") (if (or js? (fx= k 3) (fx= k 4)) did "")
-                           (cond (hl? "link") (js? "js") ((fx= k 3) "button") ((fx= k 4) "input") ((or (fx= k 1) (fx= k 2)) "text") ((fx= k 7) "image") (t "box"))))))))
+                (hk (cond ((fx> (len href) 0) 0) ((is-js-box? pg did) 1) ((fx= k 3) 2) ((fx= k 4) 3) ((or (fx= k 1) (fx= k 2)) 4) ((fx= k 7) 5) (t 6)))
+                (ko (fx* hk 6)))
+           (hover-info-fmt (cond ((fx<= hk 2) "pointer") ((or (fx= hk 3) (fx= hk 4)) "text") (t "default"))
+                           href (if (fx<= hk 2) (we/webbox-text b) "") (if (and (fx>= hk 1) (fx<= hk 3)) did "")
+                           (ws/trim (sub "link  js    buttoninput text  image box   " ko (fx+ ko 6)))))))))
   ;; Hover metadata JSON at CSS viewport `(x-px, y-vp)` and scroll `scroll-y` using unified O(N + L) `wb-page-hover-info-pf`.
-  (def wb-page-hover-info-json-vp ((pg we/WebPage) (x-px i64) (y-vp i64) (scroll-y i64)) -> str
+  (def- wb-page-hover-info-json-vp ((pg we/WebPage) (x-px i64) (y-vp i64) (scroll-y i64)) -> str
     (wb-page-hover-info-pf pg (wl17/empty-presented-frame) x-px y-vp scroll-y))
   ;; Hover metadata JSON at document point `(x-px, y-px)` with scroll `0`.
-  (def wb-page-hover-info-json ((pg we/WebPage) (x-px i64) (y-px i64)) -> str (wb-page-hover-info-json-vp pg x-px y-px 0))
-  ;; True when box `(bx, by, bw, bh)` overlaps any password control in `cs[i..n)`.
-  (def- overlaps-pwd? ((cs (vec we/WebControl)) (i i64) (n i64) (bx i64) (by i64) (bw i64) (bh i64)) -> bool
-    (if (fx>= i n) nil (let ((c (we/at-ct cs i))) (if (and (lim/lim-se? (we/webcontrol-kind c) "password")
-                 (fx< bx (fx+ (we/webcontrol-x c) (we/webcontrol-w c))) (fx> (fx+ bx bw) (we/webcontrol-x c))
-                 (fx< by (fx+ (we/webcontrol-y c) (we/webcontrol-h c))) (fx> (fx+ by bh) (we/webcontrol-y c)))
-          t (overlaps-pwd? cs (fx+ i 1) n bx by bw bh)))))
-  ;; Single-pass streaming text selection scanner pushing directly into `tsb` (text) and `rsb` (rects) with zero intermediate lists.
-  (def- select-scan ((bs (vec we/WebBox)) (cs (vec we/WebControl)) (nc i64) (i i64) (n i64) (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)
-                     (cnt i64) (tbytes i64) (py i64) (ph i64) (tsb !strbuf) (rsb !strbuf)) -> str
-    (if (or (fx>= i n) (fx>= cnt 512) (fx>= tbytes 65536))
-      (strbuf-to-str (strbuf-push-str! (wp/pjks (wb-jkq (strbuf-new 256) "{\"text\":" (strbuf-to-str tsb)) "" (strbuf-to-str rsb) nil) "]}"))
-      (let* ((b (we/at-box bs i)) (k (we/webbox-kind b)) (txt (we/webbox-text b))
-             (bx (we/webbox-x b)) (by (we/webbox-y b)) (bw (we/webbox-w b)) (bh (we/webbox-h b)))
-        (if (or (fx< k 1) (fx> k 4) (fx= (len txt) 0)
-                (fx<= (fx+ bx bw) rx0) (fx>= bx rx1) (fx<= (fx+ by bh) ry0) (fx>= by ry1)
-                (overlaps-pwd? cs 0 nc bx by bw bh))
-          (select-scan bs cs nc (fx+ i 1) n rx0 ry0 rx1 ry1 cnt tbytes py ph tsb rsb)
-          (let* ((sep (cond ((fx= cnt 0) "") ((fx> by (fx+ py (fxshr ph 1))) "\n") (t " ")))
-                 ((tsb1 !strbuf) (strbuf-push-str! (strbuf-push-str! tsb sep) txt))
-                 ((rsb1 !strbuf) (strbuf-push-byte! (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k (if (fx= cnt 0) rsb (strbuf-push-byte! rsb 44)) 268299 bx) 82079 by) 43604 bw) 4616 bh) 125)))
-            (select-scan bs cs nc (fx+ i 1) n rx0 ry0 rx1 ry1 (fx+ cnt 1) (fx+ tbytes (fx+ (len sep) (len txt))) by bh tsb1 rsb1))))))
-  ;; Extract visible selected text and bounding rects inside `(x0, y0)..(x1, y1)` as JSON.
-  (def wb-page-select-text-json ((pg we/WebPage) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> str
-    (let ((rx0 (ws/imin x0 x1)) (rx1 (ws/imax x0 x1)) (ry0 (ws/imin y0 y1)) (ry1 (ws/imax y0 y1)))
-      (if (or (fx= rx0 rx1) (fx= ry0 ry1)) "{\"text\":\"\",\"rects\":[]}" (let ((bs (we/webpage-boxes pg)) (cs (we/webpage-controls pg)))
-          (select-scan bs cs (len cs) 0 (len bs) rx0 ry0 rx1 ry1 0 0 0 0
-            (strbuf-new 256) (strbuf-push-str! (strbuf-new 128) ",\"rects\":["))))))
+  (def- wb-page-hover-info-json ((pg we/WebPage) (x-px i64) (y-px i64)) -> str (wb-page-hover-info-json-vp pg x-px y-px 0))
   ;; True when `WebBox` `b` is interactive (has link href, DOM id, or button/input kind).
   (def- box-hit? ((b we/WebBox)) -> bool (let ((k (we/webbox-kind b)))
       (or (fx> (len (we/webbox-href b)) 0) (fx> (len (we/webbox-dom-id b)) 0) (fx= k 3) (fx= k 4))))
-  ;; Effective vertical scroll offset for box `bi` under optional fixed owner `fx` and sticky layers on `pg`.
-  (def- eff-sy-box ((pg we/WebPage) (fx (? wp/PaintFixed)) (bi i64) (sy i64) (chk-sticky? bool)) -> i64
-    (let ((ss (we/webpage-stickies pg))) (cond ((not (null fx)) (wp/fixed-sy fx))
+  ;; Effective vertical scroll offset for box `bi` under optional fixed owner index `fi` and sticky layers on `pg`.
+  (def- eff-sy-box ((pg we/WebPage) (fi i64) (bi i64) (sy i64) (chk-sticky? bool)) -> i64
+    (let ((ss (we/webpage-stickies pg))) (cond ((fx>= fi 0) (wp/fixed-sy (wp/at-f (we/webpage-fixeds pg) fi)))
             ((and chk-sticky? (fx>= bi 0) (fx> (len ss) 0)) (we/web-sticky-box-sy ss (len ss) bi sy (we/webpage-content-h pg)))
             (t sy))))
-  ;; Innermost PaintFixed enclosing box `bi` on `pg`, or `nil`.
-  (def- box-fixed-owner ((pg we/WebPage) (bi i64)) -> (? wp/PaintFixed)
+  ;; Innermost PaintFixed index enclosing box `bi` on `pg`, or `-1`.
+  (def- box-fixed-idx ((pg we/WebPage) (bi i64)) -> i64
     (let* ((fxs (we/webpage-fixeds pg)) (nf (len fxs)))
-      (owner-fx pg (if (or (fx< bi 0) (fx= nf 0)) -1 (wp/box-fixed-idx fxs 0 nf bi -1)))))
-  ;; True when `PaintClip` `c` applies to the combined `(fx, ab)` fixed/abs owner.
-  (def- clip-applies-owner? ((c w12/PaintClip) (fx (? wp/PaintFixed)) (ab (? w13/AbsLayer))) -> bool
-    (and (or (null fx) (w12/clip-applies-fixed? c (wp/paintfixed-b0 fx) (wp/paintfixed-b1 fx) (wp/paintfixed-own-depth fx)))
-         (or (null ab) (w12/clip-applies-abs? c (w13/abslayer-box-start ab) (w13/abslayer-box-end ab) (w13/abslayer-esc-depths ab)))))
+      (if (or (fx< bi 0) (fx= nf 0)) -1 (wp/box-fixed-idx fxs 0 nf bi -1))))
+  ;; True when `PaintClip` `c` applies to the combined `(fi, ai)` fixed/abs owner indices on `pg`.
+  (def- clip-applies-owner? ((pg we/WebPage) (c w12/PaintClip) (fi i64) (ai i64)) -> bool
+    (and (or (fx< fi 0) (let ((fx (wp/at-f (we/webpage-fixeds pg) fi))) (w12/clip-applies-fixed? c (wp/paintfixed-b0 fx) (wp/paintfixed-b1 fx) (wp/paintfixed-own-depth fx))))
+         (or (fx< ai 0) (let ((ab (w13/at-al (we/webpage-abs-all pg) ai))) (w12/clip-applies-abs? c (w13/abslayer-box-start ab) (w13/abslayer-box-end ab) (w13/abslayer-esc-depths ab))))))
   ;; Walk enclosing `cpar` chain to compute clipped bounds and enclosing scrollport uid `(values cx0 cy0 cx1 cy1 suid)`.
-  (def- box-clip-info ((cs (vec w12/PaintClip)) (cpar i64-vec) (k i64) (fx (? wp/PaintFixed)) (ab (? w13/AbsLayer)) (eff-sy i64)
+  (def- box-clip-info ((pg we/WebPage) (cs (vec w12/PaintClip)) (cpar i64-vec) (k i64) (fi i64) (ai i64) (eff-sy i64)
                        (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (suid i64)) -> (values i64 i64 i64 i64 i64)
     (if (fx< k 0) (values cx0 cy0 cx1 cy1 suid) (let ((c (w12/at-c cs k)) (nxt (lim/lim-iv-r cpar k)))
-        (if (clip-applies-owner? c fx ab) (let ((x0 (w12/paintclip-x c)) (y0 (fx- (w12/paintclip-y c) eff-sy)))
-            (box-clip-info cs cpar nxt fx ab eff-sy (ws/imax x0 cx0) (ws/imax y0 cy0)
+        (if (clip-applies-owner? pg c fi ai) (let ((x0 (w12/paintclip-x c)) (y0 (fx- (w12/paintclip-y c) eff-sy)))
+            (box-clip-info pg cs cpar nxt fi ai eff-sy (ws/imax x0 cx0) (ws/imax y0 cy0)
                            (ws/imin (fx+ x0 (w12/paintclip-w c)) cx1) (ws/imin (fx+ y0 (w12/paintclip-h c)) cy1)
                            (if (and (fx= suid 0) (fx>= (w12/paintclip-overflow c) 2)) (fx+ k 1) suid)))
-          (box-clip-info cs cpar nxt fx ab eff-sy cx0 cy0 cx1 cy1 suid)))))
+          (box-clip-info pg cs cpar nxt fi ai eff-sy cx0 cy0 cx1 cy1 suid)))))
   ;; Per-strip V15 FX-budget drop table `(strips . (dq | (srows << 16)))`.
   (type FxPlan (pair (vec u8-vec) i64))
-  ;; Pack `(strips, dq, srows)` into `FxPlan`.
-  (def- mk-fxplan ((sts (vec u8-vec)) (dq i64) (sr i64)) -> FxPlan (cons sts (fxor dq (fxshl sr 16))))
+  ;; True when `(a * op) / 255 > 204` (80% effective opacity threshold for opaque hit occlusion).
+  (def- opq204? ((a i64) (op i64)) -> bool (fx> (w15/v15-div255-exact (fx* a op)) 204))
   ;; True when any `WebBox` in `bs[i..n)` is a gradient decoration (`kind == 9`).
   (def- has-grad-box? ((bs (vec we/WebBox)) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil) ((fx= (we/webbox-kind (we/at-box bs i)) 9) t) (t (has-grad-box? bs (fx+ i 1) n))))
@@ -375,83 +276,73 @@
       (let* ((h (ws/imin (fx- ph r) srows)) (off-css (lim/lim-fxd (fx* r 16) dq))
              (pg-s (if (fx= off-css 0) pg (we/web-page-with-strip-offset pg off-css))))
         (plan-fx-strips-go pg pw ph dq sy (fx+ r h) srows (cons (we/web-plan-fx-budget pg-s pw h dq (fx+ sy off-css)) acc)))))
-  ;; Construct `FxPlan` strip drop table matching `paint-strips` strip height `srows0`.
-  (def- build-fx-plan ((pg we/WebPage) (sy i64) (pw i64) (ph i64) (dq i64) (srows0 i64)) -> FxPlan
-    (let* ((bs (we/webpage-boxes pg)) (sr (if (fx< srows0 1) (ws/imax ph 1) srows0)))
-      (if (or (fx<= pw 0) (fx<= ph 0) (not (has-grad-box? bs 0 (len bs)))) (mk-fxplan (vec) dq sr)
-        (mk-fxplan (plan-fx-strips-go pg pw ph dq sy 0 sr nil) dq sr))))
-  ;; True when composited source-over alpha of solid `bg-a0` + gradient stop 0 exceeds `204`.
-  (def- grad-stop0-opaque? ((txt str) (op i64) (bg-a0 i64) (fallback bool)) -> bool (let ((g (w15/v15-parse-gradient txt)))
-      (if (null g) fallback (let* ((st (w15/cssgradient-stops g))
-               (ga0 (if (fx<= (len st) 0) 0 (fxand (w15/cssgradstop-rgba (w15/at-gs st 0)) 255)))
-               (ca (fx- (fx+ bg-a0 ga0) (w15/v15-div255-exact (fx* bg-a0 ga0)))))
-          (fx> (w15/v15-div255-exact (fx* ca (ws/clampi op 0 255))) 204)))))
   ;; True when every strip in `[s..s1]` agrees with budget drop flag `d0` for box `bi`.
   (def- strips-same-drop? ((sts (vec u8-vec)) (s i64) (s1 i64) (bi i64) (d0 bool)) -> bool
     (cond ((fx> s s1) t) ((not (eq (at-drp sts s bi) d0)) nil) (t (strips-same-drop? sts (fx+ s 1) s1 bi d0))))
   ;; Build one strip-clipped `PresentedBoxV17` for gradient template `t0` with drop flag `drp`.
   (def- grad-strip-pb ((t0 wl17/PresentedBoxV17) (ny0 i64) (ny1 i64) (opq0 bool) (bg-a i64) (drp bool)) -> wl17/PresentedBoxV17
-    (let ((txt (wl17/presentedboxv17-grad t0)))
-      (wl17/pbox-for-strip t0 ny0 ny1 (if drp (or opq0 (grad-stop0-opaque? txt (wl17/presentedboxv17-eff-op t0) bg-a opq0)) opq0) (if drp "" txt))))
+    (let* ((txt (wl17/presentedboxv17-grad t0))
+           (opq1 (if (or (not drp) opq0) opq0
+                   (let ((g (w15/v15-parse-gradient (lim/lim-kd (w15/v15-bgclip txt)))))
+                     (if (null g) opq0
+                       (let* ((st (w15/cssgradient-stops g)) (ga0 (if (fx<= (len st) 0) 0 (fxand (w15/cssgradstop-rgba (w15/at-gs st 0)) 255)))
+                              (ca (fx- (fx+ bg-a ga0) (w15/v15-div255-exact (fx* bg-a ga0)))))
+                         (opq204? ca (ws/clampi (wl17/presentedboxv17-eff-op t0) 0 255))))))))
+      (wl17/pbox-for-strip t0 ny0 ny1 opq1 (if drp "" txt))))
   ;; Append `pb` onto `(boxes . count)` accumulator `ac` in O(1).
   (def- pb-add ((ac (pair (list wl17/PresentedBoxV17) i64)) (pb wl17/PresentedBoxV17)) -> (pair (list wl17/PresentedBoxV17) i64)
-    (cons (cons pb (ka ac)) (fx+ (kd ac) 1)))
+    (cons (cons pb (lim/lim-p0 ac)) (fx+ (lim/lim-p1i ac) 1)))
   ;; Emit split per-strip `PresentedBoxV17` clones of template `t0` across strips `s..s1` into `ac`.
   (def- emit-grad-strips ((sts (vec u8-vec)) (dq i64) (sr i64) (s i64) (s1 i64) (t0 wl17/PresentedBoxV17) (opq0 bool) (bg-a i64)
                           (ac (pair (list wl17/PresentedBoxV17) i64))) -> (pair (list wl17/PresentedBoxV17) i64)
-    (if (or (fx> s s1) (fx>= (kd ac) 65537)) ac
+    (if (or (fx> s s1) (fx>= (lim/lim-p1i ac) 65537)) ac
       (let* ((ny0 (ws/imax (lim/lim-fxd (fx* (fx* s sr) 16) dq) (wl17/presentedboxv17-clip-y0 t0)))
              (ny1 (ws/imin (lim/lim-fxd (fx* (fx* (fx+ s 1) sr) 16) dq) (wl17/presentedboxv17-clip-y1 t0))))
         (emit-grad-strips sts dq sr (fx+ s 1) s1 t0 opq0 bg-a
           (if (fx<= ny1 ny0) ac (pb-add ac (grad-strip-pb t0 ny0 ny1 opq0 bg-a (at-drp sts s (wl17/presentedboxv17-dom-id t0)))))))))
-  ;; Resolve per-strip FX drop range for gradient box `i` and append 1 or more `PresentedBoxV17`s onto `ac`.
-  (def- emit-grad-pbox ((fxp FxPlan) (i i64) (t0 wl17/PresentedBoxV17) (by i64) (bh i64) (cy0 i64) (cy1 i64)
-                        (opq0 bool) (bg-a0 i64) (ac (pair (list wl17/PresentedBoxV17) i64))) -> (pair (list wl17/PresentedBoxV17) i64)
-    (let* ((sts (ka fxp)) (nst (fx- (len sts) 1)) (pk (kd fxp)) (dq (fxand pk 65535)) (sr (fxshr pk 16))
-           (vy0 (lim/lim-fxd (fx* (ws/imax by cy0) dq) 16)) (vy1 (lim/lim-fxd (fx* (ws/imin (fx+ by bh) cy1) dq) 16))
-           (s0 (ws/clampi (lim/lim-fxd vy0 sr) 0 nst)) (s1 (ws/clampi (lim/lim-fxd (if (fx> vy1 vy0) (fx- vy1 1) vy0) sr) s0 nst))
-           (d0 (at-drp sts s0 i)))
-      (cond ((not (strips-same-drop? sts (fx+ s0 1) s1 i d0)) (emit-grad-strips sts dq sr s0 s1 t0 opq0 bg-a0 ac))
-            (d0 (pb-add ac (grad-strip-pb t0 cy0 cy1 opq0 bg-a0 t))) (t (pb-add ac t0)))))
-  ;; Emit visible `PresentedBoxV17`(s) for display box `i` on `pg` (`vwh` packs `vw | (vh << 16)`).
-  (def- emit-one-pbox ((pg we/WebPage) (cpar i64-vec) (bclip i64-vec) (i i64)
-                       (fx (? wp/PaintFixed)) (ab (? w13/AbsLayer)) (eff-sy i64) (vwh i64) (fxp FxPlan)
+  ;; Shared loop-invariant heap bundle for `pbox-tiers-go`, `pbox-range`, and `emit-one-pbox` (6 GC roots -> 1).
+  (struct PboxCtx (pg we/WebPage) (cpar i64-vec) (bclip i64-vec) (heads i64-vec) (nxt i64-vec) (fxp FxPlan))
+  ;; Emit visible `PresentedBoxV17`(s) for display box `i` on `pc` (`vwh` packs `vw | (vh << 16)`).
+  (def- emit-one-pbox ((pc PboxCtx) (i i64) (fi i64) (ai i64) (eff-sy i64) (vwh i64)
                        (ac (pair (list wl17/PresentedBoxV17) i64))) -> (pair (list wl17/PresentedBoxV17) i64)
-    (let* ((b (we/at-box (we/webpage-boxes pg) i)) (cs (we/webpage-clips pg))
+    (let* ((pg (pboxctx-pg pc)) (b (we/at-box (we/webpage-boxes pg) i)) (cs (we/webpage-clips pg))
            (bx (we/webbox-x b)) (by (fx- (we/webbox-y b) eff-sy)) (bw (we/webbox-w b)) (bh (we/webbox-h b)))
-      (bind (cx0 cy0 cx1 cy1 suid) (box-clip-info cs cpar (if (fx= (len cs) 0) -1 (lim/lim-iv-r bclip i)) fx ab eff-sy 0 0 (fxand vwh 65535) (fxshr vwh 16) 0)
-        (if (not (and (fx< (ws/imax bx cx0) (ws/imin (fx+ bx bw) cx1)) (fx< (ws/imax by cy0) (ws/imin (fx+ by bh) cy1)))) ac
-          (let* ((k (we/webbox-kind b)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (op (we/webbox-opacity b))
-                 (bg-a0 (cond ((fx= k 10) 0) ((fx= k 7) 255) (t (fxand (we/webbox-bg-rgba b) 255))))
-                 (opq0 (fx> (w15/v15-div255-exact (fx* bg-a0 op)) 204)) (bdr (we/webbox-bdr-px b))
-                 (bdr-px (if (and (fx>= op 205) (not (fx= k 10)) (fx> bdr 0) (fx> (w15/v15-div255-exact (fx* (fxand (we/webbox-bdr-rgba b) 255) op)) 204)) bdr 0))
-                 (t0 (wl17/make-presentedboxv17-o (we/webbox-id b) i bx by bw bh href did did suid
-                       (w16fx/make-mat2d 65536 0 0 65536 (fxshl bx 16) (fxshl by 16)) cx0 cy0 cx1 cy1 nil
-                       (and (fx>= op 51) (box-hit? b)) opq0
-                       (if (fx= k 3) 0 (we/webbox-rad-px b)) (if (fx= k 9) (we/webbox-text b) "") (fxor op (fxshl bg-a0 8)) bdr-px)))
-            (if (and (fx= k 9) (fx> (len (ka fxp)) 0)) (emit-grad-pbox fxp i t0 by bh cy0 cy1 opq0 bg-a0 ac) (pb-add ac t0)))))))
+      (bind (cx0 cy0 cx1 cy1 suid) (box-clip-info pg cs (pboxctx-cpar pc) (if (fx= (len cs) 0) -1 (lim/lim-iv-r (pboxctx-bclip pc) i)) fi ai eff-sy 0 0 (fxand vwh 65535) (fxshr vwh 16) 0)
+        (let ((vy0c (ws/imax by cy0)) (vy1c (ws/imin (fx+ by bh) cy1)))
+          (if (and (fx< (ws/imax bx cx0) (ws/imin (fx+ bx bw) cx1)) (fx< vy0c vy1c))
+            (let* ((k (we/webbox-kind b)) (did (we/webbox-dom-id b))
+                   (op (we/webbox-opacity b)) (bdr (we/webbox-bdr-px b))
+                   (bg-a0 (cond ((fx= k 10) 0) ((fx= k 7) 255) (t (fxand (we/webbox-bg-rgba b) 255))))
+                   (gtxt (if (fx= k 9) (we/webbox-text b) ""))
+                   (opq0 (opq204? bg-a0 op))
+                   (t0 (wl17/make-presentedboxv17-o (we/webbox-id b) i bx by bw bh (we/webbox-href b) did did suid
+                         (w16fx/make-mat2d 65536 0 0 65536 (fxshl bx 16) (fxshl by 16)) cx0 cy0 cx1 cy1 nil (and (fx>= op 51) (box-hit? b)) opq0 (if (fx= k 3) 0 (we/webbox-rad-px b)) gtxt (fxor op (fxshl bg-a0 8)) (if (and (fx>= op 205) (not (fx= k 10)) (fx> bdr 0) (opq204? (fxand (we/webbox-bdr-rgba b) 255) op)) bdr 0)))
+                   (fxp (pboxctx-fxp pc)) (sts (car fxp)))
+              (if (and (fx= k 9) (fx> (len sts) 0))
+                (let* ((nst (fx- (len sts) 1)) (pk (cdr fxp)) (dq (fxand pk 65535)) (sr (fxshr pk 16))
+                       (vy0 (lim/lim-fxd (fx* vy0c dq) 16)) (vy1 (lim/lim-fxd (fx* vy1c dq) 16))
+                       (s0 (ws/clampi (lim/lim-fxd vy0 sr) 0 nst)) (s1 (ws/clampi (lim/lim-fxd (if (fx> vy1 vy0) (fx- vy1 1) vy0) sr) s0 nst))
+                       (d0 (at-drp sts s0 i)))
+                  (if (strips-same-drop? sts (fx+ s0 1) s1 i d0)
+                    (pb-add ac (if d0 (grad-strip-pb t0 cy0 cy1 opq0 bg-a0 t) t0)) (emit-grad-strips sts dq sr s0 s1 t0 opq0 bg-a0 ac))) (pb-add ac t0))) ac)))))
   ;; Unified O(N + L) paint-order PresentedBox emitter (`tk < 0`: doc linear/bucket; `tk >= 0`: AbsLayer `tk` bucket via `nxt`).
-  (def- pbox-range ((pg we/WebPage) (cpar i64-vec) (bclip i64-vec) (nxt i64-vec)
-                    (tk i64) (i i64) (nb i64) (sy i64) (vwh i64) (fxp FxPlan)
+  (def- pbox-range ((pc PboxCtx) (tk i64) (i i64) (nb i64) (sy i64) (vwh i64)
                     (ac (pair (list wl17/PresentedBoxV17) i64))) -> (pair (list wl17/PresentedBoxV17) i64)
-    (if (or (fx< i 0) (fx>= i nb) (fx>= (kd ac) 65537)) ac
-      (let* ((lay? (fx>= tk 0)) (ni (if (fx> (len nxt) 0) (lim/lim-iv-r nxt i) (fx+ i 1))) (fx-t (box-fixed-owner pg i))
-             (ac1 (if (and (not lay?) (not (null fx-t))) ac (let* ((eab (if (not lay?) nil
-                                  (let ((a (w13/at-al (we/webpage-abs-all pg) tk)))
-                                    (if (or (null fx-t) (and (ab-in-fx? a fx-t) (not (null (w13/abslayer-esc-depths a))))) a nil))))
-                           (esy (eff-sy-box pg fx-t i sy lay?))) (emit-one-pbox pg cpar bclip i fx-t eab esy vwh fxp ac)))))
-        (pbox-range pg cpar bclip nxt tk ni nb sy vwh fxp ac1))))
+    (if (or (fx< i 0) (fx>= i nb) (fx>= (lim/lim-p1i ac) 65537)) ac
+      (let* ((pg (pboxctx-pg pc)) (nxt (pboxctx-nxt pc)) (lay? (fx>= tk 0)) (ni (if (fx> (len nxt) 0) (lim/lim-iv-r nxt i) (fx+ i 1))) (fi (box-fixed-idx pg i))
+             (ac1 (if (and (not lay?) (fx>= fi 0)) ac
+                    (let ((ai (if (not lay?) -1 (owner-ab-idx pg fi tk (fx>= fi 0)))))
+                      (emit-one-pbox pc i fi ai (eff-sy-box pg fi i sy lay?) vwh ac)))))
+        (pbox-range pc tk ni nb sy vwh ac1))))
   ;; Walk all 4 CSS 2.1 Appendix E tiers (`step`: 0=z<0, 1=normal flow, 2=z==0, 3=z>0) in O(N + L) box visits.
-  (def- pbox-tiers-go ((pg we/WebPage) (cpar i64-vec) (bclip i64-vec) (heads i64-vec) (nxt i64-vec)
-                       (nb i64) (sy i64) (vwh i64) (fxp FxPlan) (step i64) (k i64)
+  (def- pbox-tiers-go ((pc PboxCtx) (nb i64) (sy i64) (vwh i64) (step i64) (k i64)
                        (ac (pair (list wl17/PresentedBoxV17) i64))) -> (pair (list wl17/PresentedBoxV17) i64) (cond
-      ((or (fx>= step 4) (fx>= (kd ac) 65537)) ac) ((fx= step 1) (let ((h0 (if (fx> (len heads) 0) (lim/lim-iv-r heads 0) 0)))
-         (pbox-tiers-go pg cpar bclip heads nxt nb sy vwh fxp 2 0
-           (if (fx< h0 0) ac (pbox-range pg cpar bclip nxt -1 h0 nb sy vwh fxp ac))))) (t (let ((al (we/webpage-abs-all pg)))
-           (if (fx>= k (len al)) (pbox-tiers-go pg cpar bclip heads nxt nb sy vwh fxp (fx+ step 1) 0 ac)
-             (let ((h0 (if (w13/v13-z-in-ph? (w13/abslayer-z (w13/at-al al k)) (if (fx= step 0) 0 (fx- step 1))) (lim/lim-iv-r heads (fx+ k 1)) -1)))
-               (pbox-tiers-go pg cpar bclip heads nxt nb sy vwh fxp step (fx+ k 1)
-                 (if (fx< h0 0) ac (pbox-range pg cpar bclip nxt k h0 nb sy vwh fxp ac)))))))))
+      ((or (fx>= step 4) (fx>= (lim/lim-p1i ac) 65537)) ac) ((fx= step 1) (let* ((heads (pboxctx-heads pc)) (h0 (if (fx> (len heads) 0) (lim/lim-iv-r heads 0) 0)))
+         (pbox-tiers-go pc nb sy vwh 2 0 (if (fx< h0 0) ac (pbox-range pc -1 h0 nb sy vwh ac))))) (t (let ((al (we/webpage-abs-all (pboxctx-pg pc))))
+           (if (fx>= k (len al)) (pbox-tiers-go pc nb sy vwh (fx+ step 1) 0 ac)
+             (let ((h0 (if (w13/v13-z-in-ph? (w13/abslayer-z (w13/at-al al k)) (if (fx= step 0) 0 (fx- step 1))) (lim/lim-iv-r (pboxctx-heads pc) (fx+ k 1)) -1)))
+               (pbox-tiers-go pc nb sy vwh step (fx+ k 1)
+                 (if (fx< h0 0) ac (pbox-range pc k h0 nb sy vwh ac)))))))))
   ;; Conservative upper bound on cumulative gradient/shadow device pixels across all scroll offsets and fractional DPRs.
   (def- fx-can-exhaust-go ((bs (vec we/WebBox)) (i i64) (n i64) (pw i64) (dq i64) (tot i64) (shs i64)) -> bool
     (cond ((or (fx> tot 4194304) (fx> shs 64)) t) ((fx>= i n) nil) (t (let* ((b (we/at-box bs i)) (k (we/webbox-kind b)))
@@ -463,13 +354,13 @@
                    (fx-can-exhaust-go bs (fx+ i 1) n pw dq (fx+ tot px) (if sh? (fx+ shs 1) shs)))
                  (fx-can-exhaust-go bs (fx+ i 1) n pw dq tot shs))))))
   ;; True when box list `bs` could exceed V15 FX or shadow budget at any scroll offset.
-  (def wb-fx-budget-can-exhaust? ((bs (vec we/WebBox)) (pw i64) (dq i64)) -> bool (fx-can-exhaust-go bs 0 (len bs) pw dq 0 0))
+  (def- wb-fx-budget-can-exhaust? ((bs (vec we/WebBox)) (pw i64) (dq i64)) -> bool (fx-can-exhaust-go bs 0 (len bs) pw dq 0 0))
   ;; Find index of `WebControl` matching box index `bi` or DOM id `did`, or `-1`.
   (def- find-ctl-for-box ((cs (vec we/WebControl)) (i i64) (bi i64) (did str)) -> i64 (cond ((fx< i 0) -1)
           ((let ((c (we/at-ct cs i))) (or (fx= (we/webcontrol-box-idx c) bi) (and (fx> (len did) 0) (lim/lim-se? (we/webcontrol-id c) did)))) i)
           (t (find-ctl-for-box cs (fx- i 1) bi did))))
   ;; Authoritative O(1) `(kind . info-json)` for a `PresentedBoxV17` hit by its exact display-list index `bi` (`presentedboxv17-dom-id`).
-  (def wb-box-click-by-uid ((pg we/WebPage) (bi i64) (sy i64)) -> (pair str str) (let ((bs (we/webpage-boxes pg)))
+  (def- wb-box-click-by-uid ((pg we/WebPage) (bi i64) (sy i64)) -> (pair str str) (let ((bs (we/webpage-boxes pg)))
       (if (or (fx< bi 0) (fx>= bi (len bs))) (cons "none" "{\"kind\":\"none\"}")
         (let* ((b (we/at-box bs bi)) (k (we/webbox-kind b)) (href (we/webbox-href b)) (did (we/webbox-dom-id b))
                (cs (we/webpage-controls pg))
@@ -480,66 +371,65 @@
             (t (cons "none" "{\"kind\":\"none\"}")))))))
   ;; Format viewport-projected control info JSON for `ct` at box index `bi` and scroll `sy`.
   (def- ctl-info-at ((pg we/WebPage) (ct we/WebControl) (bi i64) (sy i64)) -> str
-    (let ((eff-sy (eff-sy-box pg (box-fixed-owner pg bi) bi sy t)))
+    (let ((eff-sy (eff-sy-box pg (box-fixed-idx pg bi) bi sy t)))
       (wp/format-ctl-info-json (we/webcontrol-kind ct) (we/webcontrol-id ct) (we/webcontrol-name ct)
                                (we/webcontrol-form-action ct) (we/webcontrol-value ct) (we/webcontrol-placeholder ct)
                                (we/webcontrol-x ct) (fx+ (fx- (we/webcontrol-y ct) eff-sy) sy)
                                (we/webcontrol-w ct) (we/webcontrol-h ct))))
   ;; Build post-click control info JSON for the exact `hit-id` that changed (stripping `__select:` prefix) on scrolled `pg`.
-  (def wb-ctl-info-by-hit-id ((pg we/WebPage) (kind str) (hit-id str) (sy i64) (fallback str)) -> str
-    (let* ((cid (if (and (lim/lim-se? kind "select") (has-pfx+? hit-id "__select:")) (lim/lim-sub hit-id 9 (len hit-id)) hit-id))
+  (def- wb-ctl-info-by-hit-id ((pg we/WebPage) (kind str) (hit-id str) (sy i64) (fallback str)) -> str
+    (let* ((cid (if (and (lim/lim-se? kind "select") (has-pfx+? hit-id "__select:")) (sub hit-id 9 (len hit-id)) hit-id))
            (ct (wb-find-ctl pg cid))) (if (null ct) fallback (ctl-info-at pg ct (we/webcontrol-box-idx ct) sy))))
   ;; Build paint-order `PresentedBoxV17` vector for `pg` at viewport `vd` and strip rows `srows`.
-  (def wb-build-pboxes-page-dpr ((pg we/WebPage) (sy i64) (vd w17/ViewportDesc) (srows i64)) -> (vec wl17/PresentedBoxV17)
-    (let* ((nb (len (we/webpage-boxes pg))) (cs (we/webpage-clips pg)) (nc (len cs))
+  (def- wb-build-pboxes-page-dpr ((pg we/WebPage) (sy i64) (vd w17/ViewportDesc) (srows i64)) -> (vec wl17/PresentedBoxV17)
+    (let* ((bs (we/webpage-boxes pg)) (nb (len bs)) (cs (we/webpage-clips pg)) (nc (len cs))
            (vwh (fxor (w17/viewportdesc-w-css vd) (fxshl (w17/viewportdesc-h-css vd) 16)))
-           (fxp (build-fx-plan pg sy (w17/viewportdesc-backing-w vd) (w17/viewportdesc-backing-h vd) (w17/viewportdesc-eff-dpr-q4 vd) srows))
+           (pw (w17/viewportdesc-backing-w vd)) (ph (w17/viewportdesc-backing-h vd)) (dq (w17/viewportdesc-eff-dpr-q4 vd))
+           (sr (if (fx< srows 1) (ws/imax ph 1) srows))
+           (fxp (cons (if (or (fx<= pw 0) (fx<= ph 0) (not (has-grad-box? bs 0 nb))) (vec) (plan-fx-strips-go pg pw ph dq sy 0 sr nil)) (fxor dq (fxshl sr 16))))
            (ev (i64-vec-make 0 -1)) (cpar (if (fx> nc 0) (w12/v12-build-clip-parents cs) ev))
            (bclip (if (fx> nc 0) (w12/v12-build-box-clips cs cpar nb) ev)) (na (len (we/webpage-abs-all pg)))
            (bk (if (and (fx= (len (we/webpage-fixeds pg)) 0) (fx= (len (we/webpage-stickies pg)) 0) (fx= na 0))
                  (cons ev ev) (w13/v13-build-layer-buckets (we/webpage-abs-ao pg) nb na))))
-      (lim/lim-rev->vec (ka (pbox-tiers-go pg cpar bclip (ka bk) (kd bk) nb sy vwh fxp 0 0 (cons nil 0))))))
+      (lim/lim-rev->vec (lim/lim-p0 (pbox-tiers-go (make-pboxctx pg cpar bclip (lim/lim-p0 bk) (lim/lim-p1 bk) fxp) nb sy vwh 0 0 (cons nil 0))))))
   ;; Build 1x DPR paint-order `PresentedBoxV17` vector for `pg` at `(vw, vh)` and scroll `sy`.
-  (def wb-build-pboxes-page ((pg we/WebPage) (sy i64) (vw i64) (vh i64)) -> (vec wl17/PresentedBoxV17)
+  (def- wb-build-pboxes-page ((pg we/WebPage) (sy i64) (vw i64) (vh i64)) -> (vec wl17/PresentedBoxV17)
     (wb-build-pboxes-page-dpr pg sy (w17/v17-viewport-desc vw vh 16) vh))
-  ;; Out-of-line `(get-or offs k (cons 0 0))` lookup for scroll offset maps.
-  (def- off-get ((offs (map i64 (pair i64 i64))) (k i64)) -> (pair i64 i64) (let ((v (get offs k))) (if (null v) (cons 0 0) v)))
-  ;; Look up `PaintFixed` at index `fi` on `pg`, or `nil`.
-  (def- owner-fx ((pg we/WebPage) (fi i64)) -> (? wp/PaintFixed) (if (fx< fi 0) nil (wp/at-f (we/webpage-fixeds pg) fi)))
-  ;; Look up `AbsLayer` at index `ki0` on `pg` compatible with `fx` (optionally requiring non-empty `esc-depths`).
-  (def- owner-ab ((pg we/WebPage) (fx (? wp/PaintFixed)) (ki0 i64) (esc? bool)) -> (? w13/AbsLayer)
-    (let ((al (we/webpage-abs-all pg))) (if (or (fx< ki0 0) (fx>= ki0 (len al))) nil (let ((a (w13/at-al al ki0)))
-          (if (and (or (not esc?) (not (null (w13/abslayer-esc-depths a)))) (or (null fx) (ab-in-fx? a fx))) a nil)))))
-  ;; Resolve owning `PaintFixed` for clip `c` on `pg`.
-  (def- clip-fx ((pg we/WebPage) (c w12/PaintClip)) -> (? wp/PaintFixed) (let* ((fxs (we/webpage-fixeds pg)) (nf (len fxs)))
-      (owner-fx pg (if (fx= nf 0) -1 (wp/clip-fixed-owner-idx fxs 0 nf c -1)))))
-  ;; Resolve owning `AbsLayer` for clip `c` compatible with `fx` on `pg`.
-  (def- clip-ab ((pg we/WebPage) (c w12/PaintClip) (fx (? wp/PaintFixed)) (esc? bool)) -> (? w13/AbsLayer)
+  ;; Validate `AbsLayer` index `ki0` on `pg` compatible with fixed owner `fi` (optionally requiring non-empty `esc-depths`), returning `ki0` or `-1`.
+  (def- owner-ab-idx ((pg we/WebPage) (fi i64) (ki0 i64) (esc? bool)) -> i64
+    (let ((al (we/webpage-abs-all pg))) (if (or (fx< ki0 0) (fx>= ki0 (len al))) -1 (let ((a (w13/at-al al ki0)))
+          (if (and (or (not esc?) (not (null (w13/abslayer-esc-depths a))))
+                   (or (fx< fi 0) (ab-in-fx? a (wp/at-f (we/webpage-fixeds pg) fi)))) ki0 -1)))))
+  ;; Resolve owning `PaintFixed` index for clip `c` on `pg`, or `-1`.
+  (def- clip-fx-idx ((pg we/WebPage) (c w12/PaintClip)) -> i64 (let* ((fxs (we/webpage-fixeds pg)) (nf (len fxs)))
+      (if (fx= nf 0) -1 (wp/clip-fixed-owner-idx fxs 0 nf c -1))))
+  ;; Resolve owning `AbsLayer` index for clip `c` compatible with `fi` on `pg`, or `-1`.
+  (def- clip-ab-idx ((pg we/WebPage) (c w12/PaintClip) (fi i64) (esc? bool)) -> i64
     (let ((lid (w12/paintclip-owner-lid c)))
-      (owner-ab pg fx (if (or (fx= (len (we/webpage-abs-all pg)) 0) (fx< lid 0)) -1 (get-or (we/webpage-abs-ap pg) lid -1)) esc?)))
+      (owner-ab-idx pg fi (if (or (fx= (len (we/webpage-abs-all pg)) 0) (fx< lid 0)) -1 (get-or (we/webpage-abs-ap pg) lid -1)) esc?)))
   ;; Collect up to 64 visible scrollable `PresentedScrollV17` containers from `PaintClip`s on `pg`.
   (def- build-pscrolls-go ((pg we/WebPage) (cpar i64-vec) (i i64) (n i64) (sy i64)
                            (offs (map i64 (pair i64 i64))) (acc (list wl17/PresentedScrollV17)) (cnt i64)) -> (vec wl17/PresentedScrollV17)
     (if (or (fx>= i n) (fx>= cnt 64)) (lim/lim-rev->vec acc)
       (let* ((cs (we/webpage-clips pg)) (c (w12/at-c cs i)) (ch (w12/paintclip-h c)) (cth (w12/paintclip-content-h c)))
         (if (or (fx< (w12/paintclip-overflow c) 2) (fx<= cth ch)) (build-pscrolls-go pg cpar (fx+ i 1) n sy offs acc cnt)
-          (let* ((fx (clip-fx pg c)) (ab (clip-ab pg c fx nil)) (uid (fx+ i 1)) (cur (off-get offs uid)) (ss (we/webpage-stickies pg))
-                 (eff-sy (cond ((not (null fx)) (wp/fixed-sy fx))
+          (let* ((fi (clip-fx-idx pg c)) (ai (clip-ab-idx pg c fi nil)) (uid (fx+ i 1)) (cur (w12/off-get12 offs uid)) (ss (we/webpage-stickies pg))
+                 (eff-sy (cond ((fx>= fi 0) (wp/fixed-sy (wp/at-f (we/webpage-fixeds pg) fi)))
                                ((fx> (len ss) 0) (we/web-clip-sticky-sy ss (len ss) c sy (we/webpage-content-h pg))) (t sy)))
                  (cx (w12/paintclip-x c)) (cy (fx- (w12/paintclip-y c) eff-sy)) (cw (w12/paintclip-w c)))
-            (bind (vx0 vy0 vx1 vy1 _) (box-clip-info cs cpar (lim/lim-iv-r cpar i) fx ab eff-sy cx cy (fx+ cx cw) (fx+ cy ch) 0)
+            (bind (vx0 vy0 vx1 vy1 _) (box-clip-info pg cs cpar (lim/lim-iv-r cpar i) fi ai eff-sy cx cy (fx+ cx cw) (fx+ cy ch) 0)
               (let ((vw1 (fx- vx1 vx0)) (vh1 (fx- vy1 vy0))) (if (or (fx<= vw1 0) (fx<= vh1 0))
                   (build-pscrolls-go pg cpar (fx+ i 1) n sy offs acc cnt) (build-pscrolls-go pg cpar (fx+ i 1) n sy offs
-                    (cons (wl17/make-presentedscrollv17 uid vx0 vy0 vw1 vh1 vw1 (fx+ vh1 (fx- cth ch)) (ka cur) (kd cur)) acc) (fx+ cnt 1))))))))))
+                    (cons (wl17/make-presentedscrollv17 uid vx0 vy0 vw1 vh1 vw1 (fx+ vh1 (fx- cth ch)) (lim/lim-p0i cur) (lim/lim-p1i cur)) acc) (fx+ cnt 1))))))))))
   ;; Build `PresentedScrollV17` vector for all scrollable clips on `pg` at scroll `sy`.
-  (def wb-build-pscrolls-page ((pg we/WebPage) (sy i64) (offs (map i64 (pair i64 i64)))) -> (vec wl17/PresentedScrollV17)
+  (def- wb-build-pscrolls-page ((pg we/WebPage) (sy i64) (offs (map i64 (pair i64 i64)))) -> (vec wl17/PresentedScrollV17)
     (let ((cs (we/webpage-clips pg))) (build-pscrolls-go pg (w12/v12-build-clip-parents cs) 0 (len cs) sy offs nil 0)))
   ;; True when any clip `i` (`uid = i + 1`) has a non-zero inner scroll offset in `offs`.
   (def- has-inner-go ((cs (vec w12/PaintClip)) (i i64) (n i64) (offs (map i64 (pair i64 i64)))) -> bool (if (fx>= i n) nil
-      (let ((p (off-get offs (fx+ i 1))))
-        (if (or (not (fx= (ka p) 0)) (not (fx= (kd p) 0))) t (has-inner-go cs (fx+ i 1) n offs)))))
+      (let ((p (w12/off-get12 offs (fx+ i 1))))
+        (if (or (not (fx= (lim/lim-p0i p) 0)) (not (fx= (lim/lim-p1i p) 0))) t (has-inner-go cs (fx+ i 1) n offs)))))
   ;; O(1) short-circuit when `offs` is empty; otherwise O(C) scan for any active scrolled clip.
-  (def wb-has-inner-scroll? ((cs (vec w12/PaintClip)) (offs (map i64 (pair i64 i64)))) -> bool
+  (def- wb-has-inner-scroll? ((cs (vec w12/PaintClip)) (offs (map i64 (pair i64 i64)))) -> bool
     (if (fx= (len offs) 0) nil (has-inner-go cs 0 (len cs) offs)))
   ;; True when `AbsLayer` `a` is fully enclosed within `PaintFixed` `fx`.
   (def- ab-in-fx? ((a w13/AbsLayer) (fx wp/PaintFixed)) -> bool
@@ -548,21 +438,21 @@
   (def- boff-c ((boff i64-vec) (bi i64) (c i64)) -> i64
     (let ((idx (fx+ (fxshl bi 1) c))) (if (and (fx>= bi 0) (fx< idx (len boff))) (lim/lim-iv-r boff idx) 0)))
   ;; Exact sum of active scrolled ancestor offsets along `aself` (visits only scrolled clips, depth <= 16).
-  (def- chain-off-go ((cs (vec w12/PaintClip)) (cpar i64-vec) (aself i64-vec) (offs (map i64 (pair i64 i64)))
-                      (j i64) (fx (? wp/PaintFixed)) (ab (? w13/AbsLayer)) (dx i64) (dy i64)) -> (pair i64 i64)
+  (def- chain-off-go ((pg we/WebPage) (cs (vec w12/PaintClip)) (cpar i64-vec) (aself i64-vec) (offs (map i64 (pair i64 i64)))
+                      (j i64) (fi i64) (ai i64) (dx i64) (dy i64)) -> (pair i64 i64)
     (if (fx< j 0) (cons dx dy) (let* ((p (lim/lim-iv-r cpar j)) (nxt (if (fx< p 0) -1 (lim/lim-iv-r aself p))))
-        (if (clip-applies-owner? (w12/at-c cs j) fx ab)
-          (let ((o (off-get offs (fx+ j 1)))) (chain-off-go cs cpar aself offs nxt fx ab (fx+ dx (ka o)) (fx+ dy (kd o))))
-          (chain-off-go cs cpar aself offs nxt fx ab dx dy)))))
+        (if (clip-applies-owner? pg (w12/at-c cs j) fi ai)
+          (let ((o (w12/off-get12 offs (fx+ j 1)))) (chain-off-go pg cs cpar aself offs nxt fi ai (fx+ dx (lim/lim-p0i o)) (fx+ dy (lim/lim-p1i o))))
+          (chain-off-go pg cs cpar aself offs nxt fi ai dx dy)))))
   ;; Single O(B) pass precomputing interleaved `boff[2*i..2*i+1]` scroll offsets shared across boxes, images, and controls.
   (def- build-boffs! ((pg we/WebPage) (cpar i64-vec) (bclip i64-vec) (aself i64-vec) (offs (map i64 (pair i64 i64)))
                       (i i64) (nb i64) (out !i64-vec)) -> i64-vec (if (fx>= i nb) out
       (let* ((k (lim/lim-iv-r bclip i)) (j0 (if (fx< k 0) -1 (lim/lim-iv-r aself k)))) (if (fx< j0 0)
           (build-boffs! pg cpar bclip aself offs (fx+ i 1) nb out)
-          (let* ((ao (we/webpage-abs-ao pg)) (fx (box-fixed-owner pg i))
-                 (ab (owner-ab pg fx (if (fx>= i (len ao)) -1 (lim/lim-iv-r ao i)) t))
-                 (po (chain-off-go (we/webpage-clips pg) cpar aself offs j0 fx ab 0 0)) (i2 (fxshl i 1)))
-            (build-boffs! pg cpar bclip aself offs (fx+ i 1) nb (lim/lim-iv-s! (lim/lim-iv-s! out i2 (ka po)) (fx+ i2 1) (kd po))))))))
+          (let* ((ao (we/webpage-abs-ao pg)) (fi (box-fixed-idx pg i))
+                 (ai (owner-ab-idx pg fi (if (fx>= i (len ao)) -1 (lim/lim-iv-r ao i)) t))
+                 (po (chain-off-go pg (we/webpage-clips pg) cpar aself offs j0 fi ai 0 0)) (i2 (fxshl i 1)))
+            (build-boffs! pg cpar bclip aself offs (fx+ i 1) nb (lim/lim-iv-s! (lim/lim-iv-s! out i2 (lim/lim-p0i po)) (fx+ i2 1) (lim/lim-p1i po))))))))
   ;; O(B) inner-scroll translation of display boxes `bs` from precomputed interleaved `boff`.
   (def- scroll-boxes-go ((bs (vec we/WebBox)) (boff i64-vec) (i i64) (n i64) (acc (list we/WebBox))) -> (vec we/WebBox)
     (if (fx>= i n) (lim/lim-rev->vec acc)
@@ -573,8 +463,8 @@
   (def- scroll-clips-go ((pg we/WebPage) (cpar i64-vec) (aself i64-vec) (offs (map i64 (pair i64 i64)))
                          (i i64) (n i64) (acc (list w12/PaintClip))) -> (vec w12/PaintClip) (if (fx>= i n) (lim/lim-rev->vec acc)
       (let* ((cs (we/webpage-clips pg)) (c (w12/at-c cs i)) (p (lim/lim-iv-r cpar i)) (j0 (if (fx< p 0) -1 (lim/lim-iv-r aself p)))
-             (po (if (fx< j0 0) (cons 0 0) (let ((fx (clip-fx pg c))) (chain-off-go cs cpar aself offs j0 fx (clip-ab pg c fx t) 0 0))))
-             (dx (ka po)) (dy (kd po))) (scroll-clips-go pg cpar aself offs (fx+ i 1) n
+             (po (if (fx< j0 0) (cons 0 0) (let ((fi (clip-fx-idx pg c))) (chain-off-go pg cs cpar aself offs j0 fi (clip-ab-idx pg c fi t) 0 0))))
+             (dx (lim/lim-p0i po)) (dy (lim/lim-p1i po))) (scroll-clips-go pg cpar aself offs (fx+ i 1) n
           (cons (if (fx= (fxor dx dy) 0) c (w12/clip-with-xy c (fx- (w12/paintclip-x c) dx) (fx- (w12/paintclip-y c) dy))) acc)))))
   ;; Reverse O(B) scan mapping each image slot `0..nm-1` to its first display-list box index (`kind=7`), or `-1`.
   (def- build-img-boxes! ((bs (vec we/WebBox)) (i i64) (nm i64) (out !i64-vec)) -> i64-vec (if (fx< i 0) out
@@ -593,101 +483,44 @@
         (scroll-ctls-go ks boff (fx+ i 1) n (cons (if (fx= (fxor dx dy) 0) k
                   (we/ctl-with-rect k (fx- (we/webcontrol-x k) dx) (fx- (we/webcontrol-y k) dy) (we/webcontrol-w k) (we/webcontrol-h k) bi)) acc)))))
   ;; Apply inner scrollport offsets `offs` (`clip-uid -> (sx . sy)`) to boxes, nested clips, images, and controls in O(B + C + M + K).
-  (def wb-apply-inner-scrolls ((pg we/WebPage) (offs (map i64 (pair i64 i64)))) -> we/WebPage
+  (def- wb-apply-inner-scrolls ((pg we/WebPage) (offs (map i64 (pair i64 i64)))) -> we/WebPage
     (let ((cs (we/webpage-clips pg))) (if (not (wb-has-inner-scroll? cs offs)) pg
-        (let* ((bs (we/webpage-boxes pg)) (nb (len bs)) (ms (we/webpage-imgs pg)) (nm (len ms)) (ks (we/webpage-controls pg))
+        (let* ((bs (we/webpage-boxes pg)) (nb (len bs))
                (cpar (w12/v12-build-clip-parents cs)) (bclip (w12/v12-build-box-clips cs cpar nb))
-               (aself (ka (w12/v12-build-active-clips cs cpar offs)))
-               (boff (build-boffs! pg cpar bclip aself offs 0 nb (i64-vec-make (fxshl nb 1) 0))))
-          (we/web-page-with-scrolls pg (scroll-boxes-go bs boff 0 nb nil) (scroll-clips-go pg cpar aself offs 0 (len cs) nil)
-            (if (fx= nm 0) ms (scroll-imgs-go ms (build-img-boxes! bs (fx- nb 1) nm (i64-vec-make nm -1)) boff 0 nm nil))
-            (scroll-ctls-go ks boff 0 (len ks) nil))))))
+               (aself (lim/lim-p0 (w12/v12-build-active-clips cs cpar offs)))
+               (boff (build-boffs! pg cpar bclip aself offs 0 nb (i64-vec-make (fxshl nb 1) 0)))
+               (bs1 (scroll-boxes-go bs boff 0 nb nil))
+               (cs1 (scroll-clips-go pg cpar aself offs 0 (len cs) nil))
+               (ms (we/webpage-imgs pg)) (nm (len ms))
+               (ms1 (if (fx= nm 0) ms (scroll-imgs-go ms (build-img-boxes! bs (fx- nb 1) nm (i64-vec-make nm -1)) boff 0 nm nil)))
+               (ks (we/webpage-controls pg)))
+          (we/web-page-with-scrolls pg bs1 cs1 ms1 (scroll-ctls-go ks boff 0 (len ks) nil))))))
   ;; Extract raw JSON string field value following key pattern `pat` in `info`.
   (def- json-str-fld ((info str) (pat str)) -> str (let ((p (string-find info pat 0))) (if (fx< p 0) ""
-        (let* ((s0 (fx+ p (len pat))) (e0 (bytes-find-byte info s0 34))) (if (fx< e0 0) "" (lim/lim-sub info s0 e0))))))
-  ;; Clear stale `<details>`/`<select>` keys from `fvs` using an already-computed click `info` JSON (zero re-hit-testing).
-  (def wb-click-fvs-prepare-info ((pg we/WebPage) (info str) (fvs (map str str))) -> (map str str)
-    (let ((cid (json-str-fld info "\"ctl\":\""))) (cond ((fx= (len cid) 0) fvs)
-        ((fx>= (string-find info "\"details_toggle\"" 0) 0) (ws/ds fvs cid)) ((fx>= (string-find info "\"select_cycle\"" 0) 0)
-         (let ((ci (wb-find-ctl pg cid)) (f1 (ws/ds (ws/ds fvs (cat "__select:" cid)) cid)))
-           (if (null ci) f1 (ws/ds f1 (wb-ctl-key ci))))) (t fvs))))
+        (let* ((s0 (fx+ p (len pat))) (e0 (bytes-find-byte info s0 34))) (if (fx< e0 0) "" (sub info s0 e0))))))
   ;; Compute smallest integer physical-row step aligning CSS rows at `dq / 16` DPR.
-  (def wb-row-unit ((dq i64)) -> i64
+  (def- wb-row-unit ((dq i64)) -> i64
     (cond ((fx= (fxand dq 15) 0) (fxshr dq 4)) ((fx= (fxand dq 7) 0) (fxshr dq 3)) ((fx= (fxand dq 3) 0) (fxshr dq 2))
           ((fx= (fxand dq 1) 0) (fxshr dq 1)) (t dq)))
   ;; Compute physical strip height aligned to row unit `u` fitting within ~256K pixels.
-  (def wb-strip-rows ((pw i64) (u i64)) -> i64 (let* ((u1 (ws/imax u 1)) (r (lim/lim-fxd 262144 (ws/imax pw 1))))
+  (def- wb-strip-rows ((pw i64) (u i64)) -> i64 (let* ((u1 (ws/imax u 1)) (r (lim/lim-fxd 262144 (ws/imax pw 1))))
       (if (fx< r u1) u1 (fx* (lim/lim-fxd r u1) u1))))
   ;; Inner scan for `wb-boxes-have-shadow?` over validated `[i..end)`.
   (def- boxes-sh-go? ((bs (vec we/WebBox)) (i i64) (end i64)) -> bool (cond ((fx>= i end) nil)
           ((let ((b (we/at-box bs i))) (or (fx= (we/webbox-kind b) 10) (we/webbox-shadow b))) t)
           (t (boxes-sh-go? bs (fx+ i 1) end))))
   ;; True iff any box in bs[i..n) carries a shadow (bounds-checked once against len(bs)).
-  (def wb-boxes-have-shadow? ((bs (vec we/WebBox)) (i i64) (n i64)) -> bool
+  (def- wb-boxes-have-shadow? ((bs (vec we/WebBox)) (i i64) (n i64)) -> bool
     (if (fx< i 0) nil (boxes-sh-go? bs i (ws/imin n (len bs)))))
-  ;; Construct 5-element blit-plan vector `[r0, r1, src-r, dst-r, copy-h]` out-of-line.
-  (def- bp-vec ((a i64) (b i64) (c i64) (d i64) (e i64)) -> (vec i64) (vec a b c d e))
-  ;; Compute physical strip blit plan `[r0, r1, src-r, dst-r, copy-h]` for incremental scroll reuse.
-  (def wb-blit-plan ((same bool) (old-sy i64) (pw i64) (ph i64) (dq i64) (sy i64) (u i64) (has-ov bool) (reach i64)) -> (vec i64)
-    (if (and same (not has-ov) (fx= sy old-sy)) (bp-vec ph ph 0 0 ph)
-      (let* ((pl (p18/v18-scroll-shift-plan same has-ov nil reach old-sy sy dq ph))
-             (src-r (p18/scrollplanv18-src-y0 pl)) (dst-r (p18/scrollplanv18-dst-y0 pl))
-             (ch (p18/scrollplanv18-copy-h pl)) (dr (fx- ph ch)) (dn? (fx> src-r dst-r))
-             (r0 (if dn? (vs/sec-hidpi-strip-r0 ph dr u) (p18/scrollplanv18-dirty-y0 pl)))
-             (r1 (if dn? ph (p18/scrollplanv18-dirty-y1 pl))))
-        (if (and (p18/scrollplanv18-reuse pl) (or (not dn?) (and (fx>= r0 0) (fx<= r0 ch)))
-                 (fx= (vs/sec-strip-scroll-bounds-ok pw ph dr (if dn? ch 0) dr) 1))
-          (bp-vec r0 r1 src-r dst-r ch) (bp-vec 0 ph 0 0 0)))))
   ;; Serialize console log list as a JSON array appended to prefix `acc` in O(N) total time.
-  (def wb-logs-json ((xs (list str)) (first bool) (acc str)) -> str
+  (def- wb-logs-json ((xs (list str)) (first bool) (acc str)) -> str
     (wm/web-jarr-go xs first (strbuf-push-str! (strbuf-new (fx+ (len acc) 64)) acc)))
   ;; Inner counter for `wb-count-hit-boxes` over validated `[i..end)`.
   (def- count-hit-go ((bs (vec we/WebBox)) (i i64) (end i64) (acc i64)) -> i64 (if (fx>= i end) acc
       (count-hit-go bs (fx+ i 1) end (if (box-hit? (we/at-box bs i)) (fx+ acc 1) acc))))
   ;; Count interactive hit boxes in bs[i..n) (bounds-checked once against len(bs)).
-  (def wb-count-hit-boxes ((bs (vec we/WebBox)) (i i64) (n i64) (acc i64)) -> i64
+  (def- wb-count-hit-boxes ((bs (vec we/WebBox)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx< i 0) acc (count-hit-go bs i (ws/imin n (len bs)) acc)))
   ;; Derive outer click `kind` authoritatively from layer-aware `info` JSON first, falling back to `nav`/`changed`.
-  (def wb-click-kind-info ((nav str) (changed bool) (info str)) -> str (let ((ik (json-str-fld info "\"kind\":\"")))
-      (cond ((and (fx> (len ik) 0) (not (lim/lim-se? ik "none"))) ik) ((fx> (len nav) 0) "link") (changed "js") (t "none"))))
-  ;; Append JSON key prefix `k` and JSON-quoted string `v` onto `!strbuf`.
-  (def wb-jkq ((sb !strbuf) (k str) (v str)) -> !strbuf (strbuf-push-byte! (wp/pjks (strbuf-push-str! sb k) "\"" v t) 34))
-  ;; Append JSON key prefix `k` and JSON boolean literal `v` onto `!strbuf`.
-  (def- wb-jkb ((sb !strbuf) (k str) (v bool)) -> !strbuf (wp/pjks sb k (if v "true" "false") nil))
-  ;; Close a JSON object `strbuf` with `}` and freeze it to `str`.
-  (def wb-jdone ((sb !strbuf)) -> str (strbuf-to-str (strbuf-push-byte! sb 125)))
-  ;; Format serialized V17 canvas metadata descriptor `"inc|cturn|gen|w|h"`.
-  (def wb-canv-meta-val ((inc i64) (ct i64) (gen i64) (w i64) (h i64)) -> str
-    (strbuf-to-str (wp/pjki (wp/pjki (wp/pjki (wp/pjki (wp/pjki (strbuf-new 32) "" inc) "|" ct) "|" gen) "|" w) "|" h)))
-  ;; Packed superstring of all 45 JSON field keys across metadata, canvas, rect, hover, click, and key responses.
-  (def- meta-ks () -> str "content_hboxesscripts_ranscripts_skippedignored_tagsloadsframe_idcontent_revbacking_wbacking_heff_dpr_q4parse_genimgCountcontrolCountcssCountimgsLoadedsource_bytesuidcontent_turn_idnav_urlhit_idchangedneeds_jstitlekindinfoconsole_logsfonts_loadedframe_completedefault_preventedmissing_canvasesfocused_idvaluecanonicaloriginhrefinteractivecursorctl")
-  ;; Start a JSON object `{"ok":<ok>` in a fresh `!strbuf` of capacity `cap`.
-  (def wb-ok-sb ((ok bool) (cap i64)) -> !strbuf (wb-jkb (strbuf-new cap) "{\"ok\":" ok))
-  ;; Append `,"<key>":` (or `{"<key>":` when bit 18 of `ab` is set; `a = ab & 511`, `b = (ab >> 9) & 511`) onto `!strbuf`.
-  (def- jkey ((sb !strbuf) (ab i64)) -> !strbuf
-    (strbuf-push-str! (strbuf-push-slice! (strbuf-push-str! sb (if (fx>= ab 262144) "{\"" ",\"")) (meta-ks) (fxand ab 511) (fxand (fxshr ab 9) 511)) "\":"))
-  ;; Exported packed-key emitters for `web_wasm_bridge` and `browser_wasm_web.aln`.
-  (def wb-jki-k ((sb !strbuf) (ab i64) (v i64)) -> !strbuf (wp/pjki (jkey sb ab) "" v))
-  (def wb-jkq-k ((sb !strbuf) (ab i64) (v str)) -> !strbuf (wb-jkq (jkey sb ab) "" v))
-  (def wb-jkb-k ((sb !strbuf) (ab i64) (v bool)) -> !strbuf (wb-jkb (jkey sb ab) "" v))
-  (def wb-jks-k ((sb !strbuf) (ab i64) (v str)) -> !strbuf (wp/pjks (jkey sb ab) "" v nil))
-  ;; Serialize active `WebPage` and `PresentedFrame` metadata JSON (hoists all struct reads before `strbuf` writes to minimize GC root spills).
-  (def wb-meta-page-json ((pg we/WebPage) (pf wl17/PresentedFrame) (nf str) (loads i64) (gen i64)
-                          (crev i64) (cssc i64) (imgc i64)) -> str
-    (let* ((vp (wl17/presentedframe-vp pf)) (pfid (wl17/presentedframe-frame-id pf)) (pfc (wl17/presentedframe-complete pf))
-           (bw (w17/viewportdesc-backing-w vp)) (bh (w17/viewportdesc-backing-h vp)) (dq (w17/viewportdesc-eff-dpr-q4 vp))
-           (bs (we/webpage-boxes pg)) (nbs (len bs)) (nhit (count-hit-go bs 0 nbs 0))
-           (tt (we/webpage-title pg)) (uu (we/webpage-url pg)) (ch (we/webpage-content-h pg))
-           (sran (we/webpage-scripts-ran pg)) (sskip (we/webpage-scripts-skipped pg)) (ign (we/webpage-ignored-tags pg))
-           (pgen (we/webpage-parse-gen pg)) (nimg (len (we/webpage-imgs pg))) (nctl (len (we/webpage-controls pg)))
-           (rlen (len (we/webpage-raw-html pg))) (ljs (wb-logs-json (we/webpage-console-logs pg) t "["))
-           ((sb !strbuf)
-            (wb-jki-k (wp/pjki (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k
-              (wb-jkb-k (wb-jki-k (wb-jki-k (wb-jks-k (wb-jks-k (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k (wb-jki-k
-                  (wb-jkq-k (wb-jkq-k (wb-ok-sb t 384) 109777 tt) 96441 uu)
-                  4608 ch) 7177 nbs) 12814 sran) 20505 sskip) 26664 ign)
-                120030 ljs) 126186 nf) 29236 loads) 33337 (if (fx> pfid 0) pfid gen)) 133366 pfc)
-              38977 crev) 43596 bw) 48213 bh) 53342 dq) 57960 pgen) 62065 nimg) 68217 nctl) 72325 cssc) 77453 imgc)
-              ",\"devtools\":{\"security\":{\"tier\":\"lean-web\",\"sandboxed\":true,\"wasm_imports\":0},\"hit_targets\":" nhit)
-              83607 rlen)))
-      (strbuf-to-str (strbuf-push-str! sb "}}")))))
+  (def- wb-click-kind-info ((nav str) (changed bool) (info str)) -> str (let ((ik (json-str-fld info "\"kind\":\"")))
+      (cond ((and (fx> (len ik) 0) (not (lim/lim-se? ik "none"))) ik) ((fx> (len nav) 0) "link") (changed "js") (t "none")))))

@@ -4,7 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 
 (module browser.web_engine
-  (export WebBox make-webbox webbox-p webbox-id webbox-kind webbox-x webbox-y webbox-w webbox-h webbox-bg-rgba webbox-fg-rgba webbox-bdr-rgba webbox-bdr-px webbox-rad-px webbox-font-slot webbox-font-px webbox-text webbox-href webbox-dom-id webbox-underline webbox-shadow webbox-opacity WebImgBox make-webimgbox webimgbox-p webimgbox-x webimgbox-y webimgbox-w webimgbox-h webimgbox-bm WebControl make-webcontrol webcontrol-p webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action webcontrol-form-id webcontrol-placeholder webcontrol-value webcontrol-x webcontrol-y webcontrol-w webcontrol-h WebSticky make-websticky websticky-p websticky-b0 websticky-b1 websticky-orig-y websticky-top-px websticky-h WebPage make-webpage make-webpage-v9 webpage-p webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls webpage-img-cache webpage-stickies webpage-fixeds webpage-clips webpage-parse-gen web-page-with-strip-offset web-page-with-view web-page-visible-view web-has-scripts? web-render-page-nojs web-render-page-nojs-sheets web-click-page-nojs web-input-page-nojs web-key-step web-key-page-nojs web-key-page-nojs-sheets web-load-page web-load-page-v9 web-load-page-gen web-load-page-gen-sheets web-click-page web-click-page-v9 web-click-page-v9-sheets web-relayout-page web-relayout-page-v9 web-relayout-page-v9-sheets web-hover-url web-paint-page! web-paint-page-scroll! web-click-info-json web-click-info-json-vp web-find-text-json web-find-in-page-v12-json web-focus-next-control-json web-page-img-count web-page-control-count)
+  (export WebBox make-webbox webbox-p webbox-id webbox-kind webbox-x webbox-y webbox-w webbox-h webbox-bg-rgba webbox-fg-rgba webbox-bdr-rgba webbox-bdr-px webbox-rad-px webbox-font-slot webbox-font-px webbox-text webbox-href webbox-dom-id webbox-underline webbox-shadow webbox-opacity WebImgBox make-webimgbox webimgbox-p webimgbox-x webimgbox-y webimgbox-w webimgbox-h webimgbox-bm WebControl make-webcontrol webcontrol-p webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action webcontrol-form-id webcontrol-placeholder webcontrol-value webcontrol-x webcontrol-y webcontrol-w webcontrol-h WebSticky make-websticky websticky-p websticky-b0 websticky-b1 websticky-orig-y websticky-top-px websticky-h WebPage make-webpage make-webpage-v9 webpage-p webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls webpage-img-cache webpage-stickies webpage-fixeds webpage-clips webpage-parse-gen web-page-with-strip-offset web-page-visible-view web-has-scripts? web-render-page-nojs web-render-page-nojs-sheets web-click-page-nojs web-input-page-nojs web-key-step web-key-page-nojs web-key-page-nojs-sheets web-load-page web-load-page-v9 web-load-page-gen web-load-page-gen-sheets web-click-page web-click-page-v9 web-click-page-v9-sheets web-relayout-page web-relayout-page-v9 web-relayout-page-v9-sheets web-hover-url web-paint-page! web-paint-page-scroll! web-click-info-json web-click-info-json-vp web-find-text-json web-find-in-page-v12-json web-focus-next-control-json web-page-img-count web-page-control-count)
 
   (import ttf :as ttf)
   (import html5 :as h5)
@@ -29,120 +29,118 @@
   (type WebPage wec/WebPage)
 
   ;; Construct a WebBox display record.
-  (def make-webbox ((id i64) (kind i64) (x i64) (y i64) (w i64) (h i64) (bg i64) (fg i64) (bdr i64)
+  (def- make-webbox ((id i64) (kind i64) (x i64) (y i64) (w i64) (h i64) (bg i64) (fg i64) (bdr i64)
                     (bpx i64) (rad i64) (slot i64) (fpx i64) (txt str) (href str) (did str)
                     (ul bool) (sh bool) (op i64)) -> WebBox
     (wec/make-webbox id kind x y w h bg fg bdr bpx rad slot fpx txt href did ul sh op))
 
   ;; WebBox predicate and field accessors.
-  (def webbox-p ((x WebBox)) -> bool (wec/webbox-p x))
-  (def webbox-id ((b WebBox)) -> i64 (wec/webbox-id b))
-  (def webbox-kind ((b WebBox)) -> i64 (wec/webbox-kind b))
-  (def webbox-x ((b WebBox)) -> i64 (wec/webbox-x b))
-  (def webbox-y ((b WebBox)) -> i64 (wec/webbox-y b))
-  (def webbox-w ((b WebBox)) -> i64 (wec/webbox-w b))
-  (def webbox-h ((b WebBox)) -> i64 (wec/webbox-h b))
-  (def webbox-bg-rgba ((b WebBox)) -> i64 (wec/webbox-bg-rgba b))
-  (def webbox-fg-rgba ((b WebBox)) -> i64 (wec/webbox-fg-rgba b))
-  (def webbox-bdr-rgba ((b WebBox)) -> i64 (wec/webbox-bdr-rgba b))
-  (def webbox-bdr-px ((b WebBox)) -> i64 (wec/webbox-bdr-px b))
-  (def webbox-rad-px ((b WebBox)) -> i64 (wec/webbox-rad-px b))
-  (def webbox-font-slot ((b WebBox)) -> i64 (wec/webbox-font-slot b))
-  (def webbox-font-px ((b WebBox)) -> i64 (wec/webbox-font-px b))
-  (def webbox-text ((b WebBox)) -> str (wec/webbox-text b))
-  (def webbox-href ((b WebBox)) -> str (wec/webbox-href b))
-  (def webbox-dom-id ((b WebBox)) -> str (wec/webbox-dom-id b))
-  (def webbox-underline ((b WebBox)) -> bool (wec/webbox-underline b))
-  (def webbox-shadow ((b WebBox)) -> bool (wec/webbox-shadow b))
-  (def webbox-opacity ((b WebBox)) -> i64 (wec/webbox-opacity b))
+  (def- webbox-p ((x WebBox)) -> bool (wec/webbox-p x))
+  (def- webbox-id ((b WebBox)) -> i64 (wec/webbox-id b))
+  (def- webbox-kind ((b WebBox)) -> i64 (wec/webbox-kind b))
+  (def- webbox-x ((b WebBox)) -> i64 (wec/webbox-x b))
+  (def- webbox-y ((b WebBox)) -> i64 (wec/webbox-y b))
+  (def- webbox-w ((b WebBox)) -> i64 (wec/webbox-w b))
+  (def- webbox-h ((b WebBox)) -> i64 (wec/webbox-h b))
+  (def- webbox-bg-rgba ((b WebBox)) -> i64 (wec/webbox-bg-rgba b))
+  (def- webbox-fg-rgba ((b WebBox)) -> i64 (wec/webbox-fg-rgba b))
+  (def- webbox-bdr-rgba ((b WebBox)) -> i64 (wec/webbox-bdr-rgba b))
+  (def- webbox-bdr-px ((b WebBox)) -> i64 (wec/webbox-bdr-px b))
+  (def- webbox-rad-px ((b WebBox)) -> i64 (wec/webbox-rad-px b))
+  (def- webbox-font-slot ((b WebBox)) -> i64 (wec/webbox-font-slot b))
+  (def- webbox-font-px ((b WebBox)) -> i64 (wec/webbox-font-px b))
+  (def- webbox-text ((b WebBox)) -> str (wec/webbox-text b))
+  (def- webbox-href ((b WebBox)) -> str (wec/webbox-href b))
+  (def- webbox-dom-id ((b WebBox)) -> str (wec/webbox-dom-id b))
+  (def- webbox-underline ((b WebBox)) -> bool (wec/webbox-underline b))
+  (def- webbox-shadow ((b WebBox)) -> bool (wec/webbox-shadow b))
+  (def- webbox-opacity ((b WebBox)) -> i64 (wec/webbox-opacity b))
 
   ;; WebImgBox constructor, predicate, and accessors.
-  (def make-webimgbox ((x i64) (y i64) (w i64) (h i64) (bm pt/BitmapAsset)) -> WebImgBox
+  (def- make-webimgbox ((x i64) (y i64) (w i64) (h i64) (bm pt/BitmapAsset)) -> WebImgBox
     (wec/make-webimgbox x y w h bm))
-  (def webimgbox-p ((x WebImgBox)) -> bool (wec/webimgbox-p x))
-  (def webimgbox-x ((b WebImgBox)) -> i64 (wec/webimgbox-x b))
-  (def webimgbox-y ((b WebImgBox)) -> i64 (wec/webimgbox-y b))
-  (def webimgbox-w ((b WebImgBox)) -> i64 (wec/webimgbox-w b))
-  (def webimgbox-h ((b WebImgBox)) -> i64 (wec/webimgbox-h b))
-  (def webimgbox-bm ((b WebImgBox)) -> pt/BitmapAsset (wec/webimgbox-bm b))
+  (def- webimgbox-p ((x WebImgBox)) -> bool (wec/webimgbox-p x))
+  (def- webimgbox-x ((b WebImgBox)) -> i64 (wec/webimgbox-x b))
+  (def- webimgbox-y ((b WebImgBox)) -> i64 (wec/webimgbox-y b))
+  (def- webimgbox-w ((b WebImgBox)) -> i64 (wec/webimgbox-w b))
+  (def- webimgbox-h ((b WebImgBox)) -> i64 (wec/webimgbox-h b))
+  (def- webimgbox-bm ((b WebImgBox)) -> pt/BitmapAsset (wec/webimgbox-bm b))
 
   ;; WebControl constructor, predicate, and accessors.
-  (def make-webcontrol ((id str) (kind str) (name str) (fa str) (fid i64) (ph str) (val str)
+  (def- make-webcontrol ((id str) (kind str) (name str) (fa str) (fid i64) (ph str) (val str)
                         (x i64) (y i64) (w i64) (h i64)) -> WebControl
     (wec/make-webcontrol-v8 id kind name fa fid ph val x y w h))
-  (def webcontrol-p ((x WebControl)) -> bool (wec/webcontrol-p x))
-  (def webcontrol-id ((c WebControl)) -> str (wec/webcontrol-id c))
-  (def webcontrol-kind ((c WebControl)) -> str (wec/webcontrol-kind c))
-  (def webcontrol-name ((c WebControl)) -> str (wec/webcontrol-name c))
-  (def webcontrol-form-action ((c WebControl)) -> str (wec/webcontrol-form-action c))
-  (def webcontrol-form-id ((c WebControl)) -> i64 (wec/webcontrol-form-id c))
-  (def webcontrol-placeholder ((c WebControl)) -> str (wec/webcontrol-placeholder c))
-  (def webcontrol-value ((c WebControl)) -> str (wec/webcontrol-value c))
-  (def webcontrol-x ((c WebControl)) -> i64 (wec/webcontrol-x c))
-  (def webcontrol-y ((c WebControl)) -> i64 (wec/webcontrol-y c))
-  (def webcontrol-w ((c WebControl)) -> i64 (wec/webcontrol-w c))
-  (def webcontrol-h ((c WebControl)) -> i64 (wec/webcontrol-h c))
+  (def- webcontrol-p ((x WebControl)) -> bool (wec/webcontrol-p x))
+  (def- webcontrol-id ((c WebControl)) -> str (wec/webcontrol-id c))
+  (def- webcontrol-kind ((c WebControl)) -> str (wec/webcontrol-kind c))
+  (def- webcontrol-name ((c WebControl)) -> str (wec/webcontrol-name c))
+  (def- webcontrol-form-action ((c WebControl)) -> str (wec/webcontrol-form-action c))
+  (def- webcontrol-form-id ((c WebControl)) -> i64 (wec/webcontrol-form-id c))
+  (def- webcontrol-placeholder ((c WebControl)) -> str (wec/webcontrol-placeholder c))
+  (def- webcontrol-value ((c WebControl)) -> str (wec/webcontrol-value c))
+  (def- webcontrol-x ((c WebControl)) -> i64 (wec/webcontrol-x c))
+  (def- webcontrol-y ((c WebControl)) -> i64 (wec/webcontrol-y c))
+  (def- webcontrol-w ((c WebControl)) -> i64 (wec/webcontrol-w c))
+  (def- webcontrol-h ((c WebControl)) -> i64 (wec/webcontrol-h c))
 
   ;; WebSticky constructor, predicate, and accessors.
-  (def make-websticky ((b0 i64) (b1 i64) (oy i64) (tp i64) (h i64)) -> WebSticky
+  (def- make-websticky ((b0 i64) (b1 i64) (oy i64) (tp i64) (h i64)) -> WebSticky
     (wec/make-websticky-v8 b0 b1 oy tp h))
-  (def websticky-p ((x WebSticky)) -> bool (wec/websticky-p x))
-  (def websticky-b0 ((s WebSticky)) -> i64 (wec/websticky-b0 s))
-  (def websticky-b1 ((s WebSticky)) -> i64 (wec/websticky-b1 s))
-  (def websticky-orig-y ((s WebSticky)) -> i64 (wec/websticky-orig-y s))
-  (def websticky-top-px ((s WebSticky)) -> i64 (wec/websticky-top-px s))
-  (def websticky-h ((s WebSticky)) -> i64 (wec/websticky-h s))
+  (def- websticky-p ((x WebSticky)) -> bool (wec/websticky-p x))
+  (def- websticky-b0 ((s WebSticky)) -> i64 (wec/websticky-b0 s))
+  (def- websticky-b1 ((s WebSticky)) -> i64 (wec/websticky-b1 s))
+  (def- websticky-orig-y ((s WebSticky)) -> i64 (wec/websticky-orig-y s))
+  (def- websticky-top-px ((s WebSticky)) -> i64 (wec/websticky-top-px s))
+  (def- websticky-h ((s WebSticky)) -> i64 (wec/websticky-h s))
 
   ;; WebPage constructors, predicate, and accessors.
-  (def make-webpage ((url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
+  (def- make-webpage ((url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
                      (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str))
                      (js-state (map str str)) (raw-html str)) -> WebPage
     (wec/make-webpage-v8 url title bg-rgba content-h vw vh boxes scripts-ran scripts-skipped ignored-tags
                          console-logs js-state raw-html))
-  (def make-webpage-v9 ((url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
+  (def- make-webpage-v9 ((url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
                         (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str))
                         (js-state (map str str)) (raw-html str) (imgs (vec WebImgBox)) (controls (vec WebControl))) -> WebPage
     (wec/make-webpage-v9 url title bg-rgba content-h vw vh boxes scripts-ran scripts-skipped ignored-tags
                          console-logs js-state raw-html imgs controls))
-  (def webpage-p ((x WebPage)) -> bool (wec/webpage-p x))
-  (def webpage-url ((pg WebPage)) -> str (wec/webpage-url pg))
-  (def webpage-title ((pg WebPage)) -> str (wec/webpage-title pg))
-  (def webpage-bg-rgba ((pg WebPage)) -> i64 (wec/webpage-bg-rgba pg))
-  (def webpage-content-h ((pg WebPage)) -> i64 (wec/webpage-content-h pg))
-  (def webpage-vw ((pg WebPage)) -> i64 (wec/webpage-vw pg))
-  (def webpage-vh ((pg WebPage)) -> i64 (wec/webpage-vh pg))
-  (def webpage-boxes ((pg WebPage)) -> (vec WebBox) (wec/webpage-boxes pg))
-  (def webpage-scripts-ran ((pg WebPage)) -> i64 (wec/webpage-scripts-ran pg))
-  (def webpage-scripts-skipped ((pg WebPage)) -> i64 (wec/webpage-scripts-skipped pg))
-  (def webpage-ignored-tags ((pg WebPage)) -> i64 (wec/webpage-ignored-tags pg))
-  (def webpage-console-logs ((pg WebPage)) -> (list str) (wec/webpage-console-logs pg))
-  (def webpage-js-state ((pg WebPage)) -> (map str str) (wec/webpage-js-state pg))
-  (def webpage-raw-html ((pg WebPage)) -> str (wec/webpage-raw-html pg))
-  (def webpage-imgs ((pg WebPage)) -> (vec WebImgBox) (wec/webpage-imgs pg))
-  (def webpage-controls ((pg WebPage)) -> (vec WebControl) (wec/webpage-controls pg))
-  (def webpage-img-cache ((pg WebPage)) -> (map str pt/BitmapAsset) (wec/webpage-img-cache pg))
-  (def webpage-stickies ((pg WebPage)) -> (vec WebSticky) (wec/webpage-stickies pg))
-  (def webpage-fixeds ((pg WebPage)) -> (vec wp/PaintFixed) (wec/webpage-fixeds pg))
-  (def webpage-clips ((pg WebPage)) -> (vec w12/PaintClip) (wec/webpage-clips pg))
-  (def webpage-parse-gen ((pg WebPage)) -> i64 (wec/webpage-parse-gen pg))
+  (def- webpage-p ((x WebPage)) -> bool (wec/webpage-p x))
+  (def- webpage-url ((pg WebPage)) -> str (wec/webpage-url pg))
+  (def- webpage-title ((pg WebPage)) -> str (wec/webpage-title pg))
+  (def- webpage-bg-rgba ((pg WebPage)) -> i64 (wec/webpage-bg-rgba pg))
+  (def- webpage-content-h ((pg WebPage)) -> i64 (wec/webpage-content-h pg))
+  (def- webpage-vw ((pg WebPage)) -> i64 (wec/webpage-vw pg))
+  (def- webpage-vh ((pg WebPage)) -> i64 (wec/webpage-vh pg))
+  (def- webpage-boxes ((pg WebPage)) -> (vec WebBox) (wec/webpage-boxes pg))
+  (def- webpage-scripts-ran ((pg WebPage)) -> i64 (wec/webpage-scripts-ran pg))
+  (def- webpage-scripts-skipped ((pg WebPage)) -> i64 (wec/webpage-scripts-skipped pg))
+  (def- webpage-ignored-tags ((pg WebPage)) -> i64 (wec/webpage-ignored-tags pg))
+  (def- webpage-console-logs ((pg WebPage)) -> (list str) (wec/webpage-console-logs pg))
+  (def- webpage-js-state ((pg WebPage)) -> (map str str) (wec/webpage-js-state pg))
+  (def- webpage-raw-html ((pg WebPage)) -> str (wec/webpage-raw-html pg))
+  (def- webpage-imgs ((pg WebPage)) -> (vec WebImgBox) (wec/webpage-imgs pg))
+  (def- webpage-controls ((pg WebPage)) -> (vec WebControl) (wec/webpage-controls pg))
+  (def- webpage-img-cache ((pg WebPage)) -> (map str pt/BitmapAsset) (wec/webpage-img-cache pg))
+  (def- webpage-stickies ((pg WebPage)) -> (vec WebSticky) (wec/webpage-stickies pg))
+  (def- webpage-fixeds ((pg WebPage)) -> (vec wp/PaintFixed) (wec/webpage-fixeds pg))
+  (def- webpage-clips ((pg WebPage)) -> (vec w12/PaintClip) (wec/webpage-clips pg))
+  (def- webpage-parse-gen ((pg WebPage)) -> i64 (wec/webpage-parse-gen pg))
 
   ;; Re-exported pure page helpers from browser.web_engine_core.
-  (def web-page-with-strip-offset ((pg WebPage) (strip-css-y i64)) -> WebPage (wec/web-page-with-strip-offset pg strip-css-y))
-  (def web-page-with-view ((pg WebPage) (boxes (vec WebBox)) (clips (vec w12/PaintClip))) -> WebPage
-    (wec/web-page-with-view pg boxes clips))
-  (def web-page-visible-view ((pg WebPage) (s0 i64) (s1 i64)) -> WebPage (wec/web-page-visible-view pg s0 s1))
-  (def web-page-img-count ((pg WebPage)) -> i64 (wec/web-page-img-count pg))
-  (def web-page-control-count ((pg WebPage)) -> i64 (wec/web-page-control-count pg))
-  (def web-has-scripts? ((html str)) -> bool (wec/web-has-scripts? html))
-  (def web-hover-url ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)) -> (pair str bool) (wec/web-hover-url pg x-px y-px scroll-y))
-  (def web-click-info-json-vp ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)) -> str (wec/web-click-info-json-vp pg x-px y-px scroll-y))
-  (def web-click-info-json ((pg WebPage) (x-px i64) (y-px i64)) -> str (wec/web-click-info-json pg x-px y-px))
-  (def web-find-text-json ((pg WebPage) (query str)) -> str (wec/web-find-text-json pg query))
-  (def web-find-in-page-v12-json ((pg WebPage) (query str)) -> str (wec/web-find-in-page-v12-json pg query))
-  (def web-focus-next-control-json ((pg WebPage) (cur-ctl str) (key str)) -> str (wec/web-focus-next-control-json pg cur-ctl key))
+  (def- web-page-with-strip-offset ((pg WebPage) (strip-css-y i64)) -> WebPage (wec/web-page-with-strip-offset pg strip-css-y))
+  (def- web-page-visible-view ((pg WebPage) (s0 i64) (s1 i64)) -> WebPage (wec/web-page-visible-view pg s0 s1))
+  (def- web-page-img-count ((pg WebPage)) -> i64 (wec/web-page-img-count pg))
+  (def- web-page-control-count ((pg WebPage)) -> i64 (wec/web-page-control-count pg))
+  (def- web-has-scripts? ((html str)) -> bool (wec/web-has-scripts? html))
+  (def- web-hover-url ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)) -> (pair str bool) (wec/web-hover-url pg x-px y-px scroll-y))
+  (def- web-click-info-json-vp ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)) -> str (wec/web-click-info-json-vp pg x-px y-px scroll-y))
+  (def- web-click-info-json ((pg WebPage) (x-px i64) (y-px i64)) -> str (wec/web-click-info-json pg x-px y-px))
+  (def- web-find-text-json ((pg WebPage) (query str)) -> str (wec/web-find-text-json pg query))
+  (def- web-find-in-page-v12-json ((pg WebPage) (query str)) -> str (wec/web-find-in-page-v12-json pg query))
+  (def- web-focus-next-control-json ((pg WebPage) (cur-ctl str) (key str)) -> str (wec/web-focus-next-control-json pg cur-ctl key))
 
   ;; Re-export JS-free rendering and interaction helpers from browser.web_engine_core.
-  (def web-render-page-nojs-sheets ((base-url str) (raw-html str) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset))
+  (def- web-render-page-nojs-sheets ((base-url str) (raw-html str) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset))
                                     (form-vals (map str str)) (focus-ctl str) (vw0 i64) (vh i64) (dark bool)
                                     (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                                     (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)
@@ -150,14 +148,14 @@
                                     (scripts-ran i64) (js-click-keys (list str)) (pgen i64)) -> WebPage
     (wec/web-render-page-nojs-sheets base-url raw-html ext-sheets imgs form-vals focus-ctl vw0 vh dark
                                      f0 a0 f1 a1 f2 a2 limits prev js-state js-logs scripts-ran js-click-keys pgen))
-  (def web-key-page-nojs-sheets ((pg WebPage) (focus-ctl str) (key str) (shift bool) (ext-sheets (list str))
+  (def- web-key-page-nojs-sheets ((pg WebPage) (focus-ctl str) (key str) (shift bool) (ext-sheets (list str))
                                  (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
                                  (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                                  (limits lim/BrowserLimits)) -> (tuple WebPage (map str str) str str bool)
     (wec/web-key-page-nojs-sheets pg focus-ctl key shift ext-sheets imgs form-vals f0 a0 f1 a1 f2 a2 limits))
-  (def web-key-step ((cs (vec WebControl)) (focus-ctl str) (key str) (shift bool) (form-vals (map str str))) -> (tuple (map str str) str str bool)
+  (def- web-key-step ((cs (vec WebControl)) (focus-ctl str) (key str) (shift bool) (form-vals (map str str))) -> (tuple (map str str) str str bool)
     (wec/web-key-step cs focus-ctl key shift form-vals))
-  (def web-render-page-nojs ((base-url str) (raw-html str) (ext-css str) (imgs (map str pt/BitmapAsset))
+  (def- web-render-page-nojs ((base-url str) (raw-html str) (ext-css str) (imgs (map str pt/BitmapAsset))
                              (form-vals (map str str)) (focus-ctl str) (vw0 i64) (vh i64) (dark bool)
                              (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                              (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)
@@ -167,7 +165,7 @@
                               f0 a0 f1 a1 f2 a2 limits prev js-state js-logs scripts-ran js-click-keys pgen))
 
   ;; Re-export JS-free keyboard focus & textarea handler from browser.web_engine_core.
-  (def web-key-page-nojs ((pg WebPage) (focus-ctl str) (key str) (shift bool) (ext-css str)
+  (def- web-key-page-nojs ((pg WebPage) (focus-ctl str) (key str) (shift bool) (ext-css str)
                           (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
                           (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                           (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits))
@@ -183,21 +181,21 @@
     (wec/web-key-page-nojs pg focus-ctl key shift ext-css imgs form-vals f0 a0 f1 a1 f2 a2 limits))
 
   ;; Re-export JS-free click handler from browser.web_engine_core.
-  (def web-click-page-nojs ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64) (ext-css str) (imgs (map str pt/BitmapAsset))
+  (def- web-click-page-nojs ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64) (ext-css str) (imgs (map str pt/BitmapAsset))
                             (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
                             (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                             (limits lim/BrowserLimits)) -> (tuple WebPage str str bool bool)
     (wec/web-click-page-nojs pg x-px y-px scroll-y ext-css imgs form-vals focus-ctl f0 a0 f1 a1 f2 a2 limits))
 
   ;; Re-export JS-free form input handler from browser.web_engine_core.
-  (def web-input-page-nojs ((pg WebPage) (ctl-id str) (new-val str) (ext-css str) (imgs (map str pt/BitmapAsset))
+  (def- web-input-page-nojs ((pg WebPage) (ctl-id str) (new-val str) (ext-css str) (imgs (map str pt/BitmapAsset))
                             (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
                             (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                             (limits lim/BrowserLimits)) -> (tuple WebPage (map str str) str bool)
     (wec/web-input-page-nojs pg ctl-id new-val ext-css imgs form-vals focus-ctl f0 a0 f1 a1 f2 a2 limits))
 
   ;; Paint the page into an RGBA buffer of w x h physical pixels at DPR dpr-q4 and scroll-y.
-  (def web-paint-page! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64) (pg WebPage)
+  (def- web-paint-page! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64) (pg WebPage)
                         (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                         (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))) -> !u8-vec
     (wec/web-paint-page! buf w h dpr-q4 scroll-y pg f0 a0 f1 a1 f2 a2))
@@ -343,21 +341,21 @@
                                     (walk-keys w) need-js over clk (at sx 1) (at sx 2) (walk-ignored w) (at sx 3) pstate pgen)))
 
   ;; Load a real web page from raw HTML with proportional TrueType layout at viewport width vw (CSS px). Never fails.
-  (def web-load-page ((base-url str) (raw-html str) (vw i64) (vh i64) (dark bool)
+  (def- web-load-page ((base-url str) (raw-html str) (vw i64) (vh i64) (dark bool)
                       (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                       (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)) -> WebPage
     (build base-url raw-html nil (map) (map) "" vw vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits nil "" 0))
 
   ;; V9 page loader: merges external stylesheets, decodes/lays out real `<img>` & inline `<svg>` bitmaps,
   ;; and binds live interactive form values & focused control styling.
-  (def web-load-page-v9 ((base-url str) (raw-html str) (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
+  (def- web-load-page-v9 ((base-url str) (raw-html str) (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
                          (focus-ctl str) (vw i64) (vh i64) (dark bool)
                          (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                          (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (lims lim/BrowserLimits)) -> WebPage
     (build base-url raw-html (if (fx= (len ext-css) 0) nil (list ext-css)) imgs form-vals focus-ctl vw vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims nil "" 0))
 
   ;; Generation-scoped page loader with individually isolated external stylesheets `ext-sheets`.
-  (def web-load-page-gen-sheets ((base-url str) (raw-html str) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
+  (def- web-load-page-gen-sheets ((base-url str) (raw-html str) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
                                  (focus-ctl str) (vw i64) (vh i64) (dark bool)
                                  (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                                  (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (lims lim/BrowserLimits) (parse-gen i64)) -> WebPage
@@ -365,27 +363,27 @@
 
   ;; Generation-scoped page loader: binds all control handles (`n:<gen>:<nid>`) and password storage (`p:<gen>:<nid>`)
   ;; to parse generation `parse-gen` so stale handles from an earlier streamed partial parse can never match.
-  (def web-load-page-gen ((base-url str) (raw-html str) (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
+  (def- web-load-page-gen ((base-url str) (raw-html str) (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
                           (focus-ctl str) (vw i64) (vh i64) (dark bool)
                           (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                           (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (lims lim/BrowserLimits) (parse-gen i64)) -> WebPage
     (build base-url raw-html (if (fx= (len ext-css) 0) nil (list ext-css)) imgs form-vals focus-ctl vw vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims nil "" parse-gen))
 
   ;; Click at viewport (x, y) with the page scrolled by scroll-y: (page nav-url hit-id changed?).
-  (def web-click-page ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)
+  (def- web-click-page ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)
                        (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                        (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)) -> (tuple WebPage str str bool)
     (web-click-page-v9-sheets pg x-px y-px scroll-y nil (map) (map) "" f0 a0 f1 a1 f2 a2 limits))
 
   ;; Re-lay out pg at a new viewport (vw, vh) and theme, restoring persisted script state without re-running scripts.
-  (def web-relayout-page ((pg WebPage) (vw i64) (vh i64) (dark bool)
+  (def- web-relayout-page ((pg WebPage) (vw i64) (vh i64) (dark bool)
                           (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                           (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)) -> WebPage
     (build (webpage-url pg) (webpage-raw-html pg) nil (map) (map) "" vw vh dark
            (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg "" (webpage-parse-gen pg)))
 
   ;; V9 click handler preserving individually isolated external CSS sheets, decoded images, form values, and focus control across script-driven rebuilds.
-  (def web-click-page-v9-sheets ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset))
+  (def- web-click-page-v9-sheets ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset))
                                  (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
                                  (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                                  (limits lim/BrowserLimits)) -> (tuple WebPage str str bool)
@@ -407,14 +405,14 @@
             (t (vec pg "" did nil)))))))
 
   ;; V9 click handler preserving external CSS, decoded images, form values, and focus control across script-driven rebuilds.
-  (def web-click-page-v9 ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64) (ext-css str) (imgs (map str pt/BitmapAsset))
+  (def- web-click-page-v9 ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64) (ext-css str) (imgs (map str pt/BitmapAsset))
                           (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
                           (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                           (limits lim/BrowserLimits)) -> (tuple WebPage str str bool)
     (web-click-page-v9-sheets pg x-px y-px scroll-y (if (fx= (len ext-css) 0) nil (list ext-css)) imgs form-vals focus-ctl f0 a0 f1 a1 f2 a2 limits))
 
   ;; V9 resize/relayout preserving persisted script state, individually isolated external CSS sheets, decoded images, form values, and focus control.
-  (def web-relayout-page-v9-sheets ((pg WebPage) (vw i64) (vh i64) (dark bool) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset))
+  (def- web-relayout-page-v9-sheets ((pg WebPage) (vw i64) (vh i64) (dark bool) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset))
                                     (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
                                     (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                                     (limits lim/BrowserLimits)) -> WebPage
@@ -422,14 +420,14 @@
            (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg "" (webpage-parse-gen pg)))
 
   ;; V9 resize/relayout preserving persisted script state, external CSS, decoded images, form values, and focus control.
-  (def web-relayout-page-v9 ((pg WebPage) (vw i64) (vh i64) (dark bool) (ext-css str) (imgs (map str pt/BitmapAsset))
+  (def- web-relayout-page-v9 ((pg WebPage) (vw i64) (vh i64) (dark bool) (ext-css str) (imgs (map str pt/BitmapAsset))
                              (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
                              (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                              (limits lim/BrowserLimits)) -> WebPage
     (build (webpage-url pg) (webpage-raw-html pg) (if (fx= (len ext-css) 0) nil (list ext-css)) imgs form-vals focus-ctl vw vh dark
            (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg "" (webpage-parse-gen pg)))
 
-  (def web-paint-page-scroll! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (old-sy i64) (new-sy i64) (same-env bool)
+  (def- web-paint-page-scroll! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (old-sy i64) (new-sy i64) (same-env bool)
                                (pg WebPage) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                                (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))) -> !u8-vec
     (wec/web-paint-page-scroll! buf w h dpr-q4 old-sy new-sy same-env pg f0 a0 f1 a1 f2 a2)))

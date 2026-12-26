@@ -9,7 +9,7 @@
   (import html5_body :as bd)
 
   ;; Pushes a template insertion mode.
-  (def tms-push ((m !i64-vec) (mode i64)) -> !i64-vec
+  (def- tms-push ((m !i64-vec) (mode i64)) -> !i64-vec
     (let ((n (d/reg m tmn)) (base (d/reg m tms)))
       (if (fx>= n (d/reg m lim-depth)) (d/set-reg m err 2)
         (d/set-reg (i64-vec-set m (fx+ base n) mode) tmn (fx+ n 1)))))
@@ -276,7 +276,7 @@
           (and (fx= ns 2) (text-ip? t0)))))
 
   ;; True for the MathML text integration point tags mi, mo, mn, ms and mtext.
-  (def text-ip? ((t0 i64)) -> bool
+  (def- text-ip? ((t0 i64)) -> bool
     (or (fx= t0 (tg/tag mi)) (fx= t0 (tg/tag mo)) (fx= t0 (tg/tag mn)) (fx= t0 (tg/tag ms)) (fx= t0 (tg/tag mtext))))
 
   ;; Pops foreign elements until the current node ends the breakout, then reprocesses with the insertion mode rules.
@@ -311,7 +311,7 @@
         (if (fx= self 1) (d/pop-open m1) m1))))
 
   ;; The rules for parsing tokens in foreign content (13.2.6.5); ns is the adjusted current node's namespace.
-  (def foreign-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64)
+  (def- foreign-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64)
                      (b i64) (ns i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars))
@@ -325,7 +325,7 @@
       (t m)))
 
   ;; Single exported tree-mode dispatcher (keeps all 13 handlers private def- with zero per-mode ABI checks).
-  (def tree-mode ((mode i64) (m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
+  (def- tree-mode ((mode i64) (m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
     (case mode
       ((0) (initial-mode m ps k t0 src a b))
       ((1) (before-html-mode m ps k t0 src a b))

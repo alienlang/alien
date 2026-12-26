@@ -19,7 +19,7 @@
   (def- band-rrect-shift ((rad i64) (sh i64)) -> i64
     (if (fx<= (fxshr rad sh) 1073741823) sh (band-rrect-shift rad (fx+ sh 1))))
   ;; Exact rounded-rect corner inset matching paint.aln/rrect-inset (overflow-safe across full 61-bit range).
-  (def band-rrect-inset ((rad i64) (row i64)) -> i64
+  (def- band-rrect-inset ((rad i64) (row i64)) -> i64
     (cond
       ((or (fx<= rad 0) (fx< row 0) (fx>= row rad)) 0)
       ((fx= rad 6) (cond ((fx= row 0) 6) ((fx= row 1) 3) ((fx= row 2) 2) ((fx<= row 4) 1) (t 0)))
@@ -32,7 +32,7 @@
       (t (let* ((dy (fx- rad row)) (sq (fx- (fx* rad rad) (fx* dy dy))) (dx (if (fx<= sq 0) 0 (isqrt-go sq 0 rad))))
            (if (fx> rad dx) (fx- rad dx) 0)))))
   ;; Build a solid RGBA pixel span of length `npx` pixels in ONE exact-size allocation via distance-4 backref copy.
-  (def make-solid-span ((npx i64) (rgba i64)) -> str
+  (def- make-solid-span ((npx i64) (rgba i64)) -> str
     (if (or (fx<= npx 0) (fx> npx 65536)) ""
       (let* (((s0 !strbuf) (strbuf-new (fxshl npx 2)))
              ((s1 !strbuf) (strbuf-push-byte! s0 (fxand (fxshr rgba 24) 255)))
@@ -41,12 +41,12 @@
              ((s4 !strbuf) (strbuf-push-byte! s3 (fxand rgba 255))))
         (strbuf-to-str (strbuf-push-backref! s4 4 (fx- (fxshl npx 2) 4))))))
   ;; Four back-to-back copies of scanline `row` in one exact-size allocation (contiguous 4-row burst source; <= 256 KiB).
-  (def make-row4 ((row str)) -> str
+  (def- make-row4 ((row str)) -> str
     (let ((n (len row)))
       (if (or (fx<= n 0) (fx> n 262144)) ""
         (strbuf-to-str (strbuf-push-backref! (strbuf-push-str! (strbuf-new (fxshl n 2)) row) n (fx* n 3))))))
   ;; Contiguous 4-row-chunked + tail row blit via native 2D runtime builtin `u8-vec-copy-str-2d`.
-  (def copy-contig-rows! ((buf !u8-vec) (off i64) (rem i64) (row-bytes i64) (s4 str) (s1 str)) -> !u8-vec
+  (def- copy-contig-rows! ((buf !u8-vec) (off i64) (rem i64) (row-bytes i64) (s4 str) (s1 str)) -> !u8-vec
     (let ((blen (u8-vec-len buf)))
       (if (or (fx< off 0) (fx<= rem 0) (fx<= row-bytes 0) (fx> row-bytes 16777216) (fx> off blen)
               (if (and (fx<= row-bytes 65536) (fx<= rem 65536))
@@ -60,7 +60,7 @@
             ((fx= (len s1) row-bytes) (u8-vec-copy-str-2d buf off row-bytes rem s1))
             (t buf))))))
   ;; Single-call strided 2D row blit for clipped sub-rectangles & 256x256 dirty tiles.
-  (def copy-strided-rows! ((buf !u8-vec) (off i64) (stride i64) (rem i64) (s1 str)) -> !u8-vec
+  (def- copy-strided-rows! ((buf !u8-vec) (off i64) (stride i64) (rem i64) (s1 str)) -> !u8-vec
     (let ((s1len (len s1)) (blen (u8-vec-len buf)))
       (if (or (fx< off 0) (fx<= rem 0) (fx<= s1len 0) (fx< stride s1len) (fx> off blen) (fx> s1len (fx- blen off))
               (and (fx> rem 1) (if (and (fx<= stride 65536) (fx<= rem 65536))
@@ -68,7 +68,7 @@
                                  (fx> (fx- rem 1) (fx/ (fx- (fx- blen off) s1len) stride))))) buf
         (u8-vec-copy-str-2d buf off stride rem s1))))
   ;; Blit pure background rows [y0..y1) inside horizontal clip [cx0..cx1) with overflow-free bounds validation.
-  (def blit-bg-rows! ((buf !u8-vec) (w i64) (cx0 i64) (cx1 i64) (y0 i64) (y1 i64) (bg4 str) (bg1 str)) -> !u8-vec
+  (def- blit-bg-rows! ((buf !u8-vec) (w i64) (cx0 i64) (cx1 i64) (y0 i64) (y1 i64) (bg4 str) (bg1 str)) -> !u8-vec
     (let* ((rem (fx- y1 y0)) (cw (fx- cx1 cx0)) (blen (u8-vec-len buf)))
       (if (or (fx<= y1 y0) (fx<= cx1 cx0) (fx<= w 0) (fx< cx0 0) (fx> cx1 w) (fx< y0 0) (fx> w (fxshr blen 2))
               (if (and (fx<= w 65536) (fx<= y1 65536)) (fx> (fxshl (fx* y1 w) 2) blen) (fx> y1 (fx/ blen (fxshl w 2))))
@@ -83,7 +83,7 @@
                (and (fx= (bandspan-x0 sa) (bandspan-x0 sb)) (fx= (bandspan-x1 sa) (bandspan-x1 sb))
                     (spans-equal? (cdr a) (cdr b)))))))
   ;; Verify exact equality of all 9 BandTemplate key fields (including framebuffer stride `w`).
-  (def band-template-matches? ((tpl BandTemplate) (w i64) (cx0 i64) (cx1 i64) (rad i64)
+  (def- band-template-matches? ((tpl BandTemplate) (w i64) (cx0 i64) (cx1 i64) (rad i64)
                                (bg i64) (fill i64) (has-bdr bool) (bdr i64) (spans (list BandSpan))) -> bool
     (and (fx= (bandtemplate-w tpl) w) (fx= (bandtemplate-cx0 tpl) cx0) (fx= (bandtemplate-cx1 tpl) cx1)
          (fx= (bandtemplate-rad tpl) rad) (fx= (bandtemplate-bg tpl) bg) (fx= (bandtemplate-fill tpl) fill)
@@ -138,7 +138,7 @@
              (ax1 (if (fx< (bandspan-x1 sp) cx1) (bandspan-x1 sp) cx1)) (w0 (fx- ax1 ax0)))
         (max-span-w (cdr spans) cx0 cx1 (if (fx> w0 best) w0 best)))))
   ;; Build complete BandTemplate for a horizontal row of sibling cards inside [cx0..cx1).
-  (def build-band-template ((w i64) (cx0 i64) (cx1 i64) (rad0 i64) (bg i64) (fill i64)
+  (def- build-band-template ((w i64) (cx0 i64) (cx1 i64) (rad0 i64) (bg i64) (fill i64)
                             (has-bdr bool) (bdr i64) (spans (list BandSpan))) -> BandTemplate
     (build-band-template-bg w cx0 cx1 rad0 bg fill has-bdr bdr spans ""))
   ;; True iff every cap scanline in `caps` has exact length `rb` bytes.
@@ -154,7 +154,7 @@
       (if (or (fx<= ncap 0) (fx<= rb 0) (not (caps-len-ok? caps ncap rb 0))) (u8-vec-make 0 0)
         (pack-caps-go! (u8-vec-make (fx* ncap rb) 0) caps ncap rb rev? 0))))
   ;; Build BandTemplate reusing caller solid bg span `bg-sp0` when it is `(cx1 - cx0) * 4` bytes.
-  (def build-band-template-bg ((w i64) (cx0 i64) (cx1 i64) (rad0 i64) (bg i64) (fill i64)
+  (def- build-band-template-bg ((w i64) (cx0 i64) (cx1 i64) (rad0 i64) (bg i64) (fill i64)
                                (has-bdr bool) (bdr i64) (spans (list BandSpan)) (bg-sp0 str)) -> BandTemplate
     (let* ((rad (cond ((fx< rad0 0) 0) ((fx> rad0 15) 15) (t rad0))) (cw (fx- cx1 cx0)))
       (if (or (fx<= cw 0) (fx<= w 0) (fx> w 16384) (fx< cx0 0) (fx> cx1 w))
@@ -182,7 +182,7 @@
                              buf)))
         (blit-cap-range! b1 (fx+ off stride) stride row-bytes (fx+ y 1) y-end y0 y1 from-top? caps))))
   ;; Blit a pre-built BandTemplate over vertical range [y0..y1) clipped strictly to [cy0..cy1).
-  (def blit-band-template! ((buf !u8-vec) (w i64) (cy0 i64) (cy1 i64) (y0 i64) (y1 i64) (tpl BandTemplate)) -> !u8-vec
+  (def- blit-band-template! ((buf !u8-vec) (w i64) (cy0 i64) (cy1 i64) (y0 i64) (y1 i64) (tpl BandTemplate)) -> !u8-vec
     (let* ((cx0 (bandtemplate-cx0 tpl)) (cx1 (bandtemplate-cx1 tpl)) (cw (fx- cx1 cx0)) (row-bytes (fxshl cw 2))
            (ay0 (let ((v (if (fx> y0 cy0) y0 cy0))) (if (fx< v 0) 0 v))) (ay1 (if (fx< y1 cy1) y1 cy1)) (blen (u8-vec-len buf)))
       (if (or (fx>= ay0 ay1) (fx<= cx1 cx0) (fx<= w 0) (not (fx= w (bandtemplate-w tpl))) (fx< cx0 0) (fx> cx1 w)

@@ -3,7 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero PNG/Deflate/AML/Paint imports, Wasm32-clean.
 
 (module browser.bitmap_types
-  (export BitmapAsset PxClip px-clip pxclip-x0 pxclip-y0 pxclip-x1 pxclip-y1 clip->px make-bitmapasset bitmapasset-p bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen bitmapasset-w bitmapasset-h bitmapasset-rgba buf-make rrect-inset blit-bitmap-xy!)
+  (export BitmapAsset make-bitmapasset bitmapasset-p bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen bitmapasset-w bitmapasset-h bitmapasset-rgba buf-make rrect-inset blit-bitmap-xy! PxClip px-clip pxclip-x0 pxclip-y0 pxclip-x1 pxclip-y1 clip->px)
 
   (import raster_scan :as sc)
   (import browser.limits :as lim)

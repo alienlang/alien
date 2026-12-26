@@ -3,20 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Re-exported by browser.web_v16_sel.
 
 (module browser.web_v16_sc
-  (export CompiledSel SibCache empty-sibcache sibcache-next-sid sibcache-ecnt sibcache-hcnt
-          MRes make-mres mres-ok mres-rem mres-sc h5-intern-sel h5-strip-sel
-          v16-selector-valid? v16-filter-valid-rules v16-compile-selector h5-sel-needs-tix? h5-make-tix
-          h5-matches-selector? h5-matches-compiled-ctx? h5-query-all-metered h5-query-all
-          css-prematch-html-rules v16-nth-matches? v16-match-compound-elem?
-          SelNode make-selnode selnode-p selnode-dom-id selnode-uid selnode-tag selnode-attrs
-          selnode-parent selnode-children selnode-inert
-          SelDoc make-seldoc seldoc-p seldoc-nodes seldoc-dom-to-uid seldoc-root-id seldoc-quirks
-          ScrollStepRes make-scrollstepres scrollstepres-p
-          scrollstepres-ok scrollstepres-sx scrollstepres-sy
-          scrollstepres-rem-x scrollstepres-rem-y scrollstepres-agg-x scrollstepres-agg-y
-          v16-norm2-128-le? v16-scroll-step-admit
-          v16-media-query-matches? v16-media-query-matches-wh? v16-supports-matches?
-          _sc-sn-g _sc-fcp _sc-ftc _sc-fcb _sc-hwt? _sc-ste _sc-pto? _sc-pid _sc-pcg _sc-savg _sc-sacm? _sc-as)
+  (export CompiledSel SibCache empty-sibcache sibcache-next-sid sibcache-ecnt sibcache-hcnt MRes make-mres mres-ok mres-rem mres-sc h5-intern-sel h5-strip-sel v16-selector-valid? v16-filter-valid-rules v16-compile-selector h5-sel-needs-tix? h5-make-tix h5-matches-selector? h5-matches-compiled-ctx? h5-query-all-metered h5-query-all css-prematch-html-rules v16-nth-matches? v16-match-compound-elem? SelNode make-selnode selnode-p selnode-dom-id selnode-uid selnode-tag selnode-attrs selnode-parent selnode-children selnode-inert SelDoc make-seldoc seldoc-p seldoc-nodes seldoc-dom-to-uid seldoc-root-id seldoc-quirks ScrollStepRes make-scrollstepres scrollstepres-p scrollstepres-ok scrollstepres-sx scrollstepres-sy scrollstepres-rem-x scrollstepres-rem-y scrollstepres-agg-x scrollstepres-agg-y v16-norm2-128-le? v16-scroll-step-admit v16-media-query-matches? v16-media-query-matches-wh? v16-supports-matches? _sc-sn-g _sc-fcp _sc-ftc _sc-fcb _sc-hwt? _sc-ste _sc-pto? _sc-pid _sc-pcg _sc-savg _sc-sacm? _sc-as)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -72,13 +59,13 @@
   ;; Out-of-line monomorphic `(map i64 SelNode)` lookup in `sd`.
   (def- sn-g ((sd SelDoc) (k i64)) -> (? SelNode) (if (fx< (len (seldoc-nodes sd)) 0) (sn-g sd k) (get (seldoc-nodes sd) k)))
   ;; Construct an empty SibCache with `hcnt = 0`, `next-sid = 1`, and `ecnt = 0`.
-  (def empty-sibcache () -> SibCache (make-sibcache (map) (map) (map) 1048576))
+  (def- empty-sibcache () -> SibCache (make-sibcache (map) (map) (map) 1048576))
   ;; Return the next suffix/has intern ID allocated in `sc` (1..32768).
-  (def sibcache-next-sid ((sc SibCache)) -> i64 (fxand (fxshr (sibcache-meta sc) 20) 1048575))
+  (def- sibcache-next-sid ((sc SibCache)) -> i64 (fxand (fxshr (sibcache-meta sc) 20) 1048575))
   ;; Return the cached sibling-edge entry count stored in `sc` (0..32768).
-  (def sibcache-ecnt ((sc SibCache)) -> i64 (fxand (sibcache-meta sc) 1048575))
+  (def- sibcache-ecnt ((sc SibCache)) -> i64 (fxand (sibcache-meta sc) 1048575))
   ;; Return the cached `:has()` memo entry count stored in `sc` (0..16384).
-  (def sibcache-hcnt ((sc SibCache)) -> i64 (fxshr (sibcache-meta sc) 40))
+  (def- sibcache-hcnt ((sc SibCache)) -> i64 (fxshr (sibcache-meta sc) 40))
   ;; Unified quote/escape-aware delimiter scanner (`mode`: 1=top `,`, 2=close `]`, 3=balanced `[...]` end+1).
   (def- scan-q-delim ((s str) (i i64) (end i64) (d i64) (q i64) (mode i64)) -> i64
     (if (fx>= i end) -1
@@ -140,7 +127,7 @@
                (if (and hit (fx>= fl 2)) (fxor 2147483648 (fx- rem 1))
                  (h5-count-same m (nd m c (if (fx= (fxand fl 1) 1) 3 4)) tk fl (if hit (fx+ acc 1) acc) (fx- rem 1)))))))
   ;; True when 1-based element index `idx` satisfies CSS `<An+B>` expression `expr`.
-  (def v16-nth-matches? ((expr str) (idx i64)) -> bool (nth-matches? expr idx))
+  (def- v16-nth-matches? ((expr str) (idx i64)) -> bool (nth-matches? expr idx))
   ;; Strict integer parser for CSS `<An+B>` returning signed value (`|v| <= 1e9`), or `1073741824` when invalid (`b-part?` requires leading sign and allows ws after sign).
   (def- parse-nth-int ((raw str) (b-part? bool)) -> i64
     (let* ((s (css/css-trim raw)) (n (len s)))
@@ -295,9 +282,9 @@
       (let* ((p (if (fx< i 0) root (fxshr (lim/lim-iv-r ord i) 20))) (f (nd m p 7)))
         (tix-all m root ord olen (fx+ i 3) (if (and (fx>= f 0) (fx> (nd m p 9) 32)) (tix-fill m f f (map) v) v)))))
   ;; True when selector `sel` contains an `*-of-type` pseudo-class.
-  (def h5-sel-needs-tix? ((sel str)) -> bool (fx>= (string-find (css/css-fast-lo sel) "of-type" 0) 0))
+  (def- h5-sel-needs-tix? ((sel str)) -> bool (fx>= (string-find (css/css-fast-lo sel) "of-type" 0) 0))
   ;; Build O(1) `(pos, total)` `*-of-type` lookup vector for `doc` when `need?` and node count `> 32`.
-  (def h5-make-tix ((doc h5/HtmlDoc) (need? bool)) -> i64-vec
+  (def- h5-make-tix ((doc h5/HtmlDoc) (need? bool)) -> i64-vec
     (let ((nc (if need? (h5/html-node-count doc) 0)))
       (if (fx> nc 32)
         (tix-all (h5/html-doc-mem doc) (h5/html-document doc) (h5/html-doc-order-raw doc) (h5/html-doc-order-len doc) -3
@@ -333,7 +320,7 @@
       (bind (a1 sc1) (sc-intern-rev (lim/lim-rv (car arms)) 0 sc nil)
         (intern-arms (cdr arms) sc1 (cons a1 acc)))))
   ;; Intern selector suffix chains into `sc`; returned suffix IDs are valid only with the returned `SibCache`.
-  (def h5-intern-sel ((cs CompiledSel) (sc SibCache)) -> (pair CompiledSel SibCache)
+  (def- h5-intern-sel ((cs CompiledSel) (sc SibCache)) -> (pair CompiledSel SibCache)
     (bind (cs1 sc1) (intern-arms cs sc nil) (cons cs1 sc1)))
   ;; Clear cached suffix IDs from combinator tags in part list `ps`.
   (def- strip-parts ((ps (list (pair i64 str))) (acc (list (pair i64 str)))) -> (list (pair i64 str))
@@ -343,11 +330,11 @@
     (if (null cs) (lim/lim-rv acc)
       (let ((a (car cs))) (strip-arms (cdr cs) (cons (if (or (null a) (fx= (fxshr (pt-tg a) 3) 0)) a (strip-parts a nil)) acc)))))
   ;; Strip SibCache-specific suffix IDs from `cs` so it is safe to evaluate against a fresh SibCache.
-  (def h5-strip-sel ((cs CompiledSel)) -> CompiledSel (strip-arms cs nil))
+  (def- h5-strip-sel ((cs CompiledSel)) -> CompiledSel (strip-arms cs nil))
   ;; Insert one `(pk, sid) -> e` sibling-edge entry into `sc` (`sid < 0` caches last-child exempt from the 32,768 `ecnt` cap without bumping `ecnt`).
   (def- sc-put ((sc SibCache) (pk i64) (sid i64) (e i64)) -> SibCache
-    (let* ((mt (sibcache-meta sc)) (cnt (fxand mt 1048575)))
-      (if (or (fx= sid 0) (fx>= sid 32768) (and (fx> sid 0) (fx>= cnt 32768))) sc
+    (let* ((mt (sibcache-meta sc)))
+      (if (or (fx= sid 0) (fx>= sid 32768) (and (fx> sid 0) (fx>= (fxand mt 1048575) 32768))) sc
         (make-sibcache (m2-put (sibcache-edges sc) pk sid e) (sibcache-hmem sc) (sibcache-intern sc) (if (fx< sid 0) mt (fx+ mt 1))))))
   ;; Insert `(pk, hid) -> v` into `sc.hmem`, resetting it first when fewer than `resv + 1` of its 16,384 slots remain.
   (def- sc-has-put ((sc SibCache) (pk i64) (hid i64) (v i64) (resv i64)) -> SibCache
@@ -497,9 +484,9 @@
   ;; Map ASCII-lowercased pseudo-class name `nm` and call form `fn?` to a compact dispatch ID (`0` if invalid, `22` for CSS2.1 single-colon pseudo-elements).
   (def- pseudo-id ((nm str) (fn? bool)) -> i64
     (if fn?
-      (let ((k (lim/tbl-u8 ";nth-child=10;nth-last-child=10;nth-of-type=11;nth-last-of-type=11;nth-col=20;nth-last-col=20;not=12;is=13;where=13;matches=13;-webkit-any=13;has=14;lang=15;dir=16;host=18;host-context=18;current=18;state=19;heading=19;active-view-transition-type=19;" nm)))
+      (let ((k (lim/tbl-idx ";;;;;;;;;;;nth-child,nth-last-child;nth-of-type,nth-last-of-type;not;is,where,matches,-webkit-any;has;lang;dir;;host,host-context,current;state,heading,active-view-transition-type;nth-col,nth-last-col;" nm -1)))
         (if (fx< k 0) 0 k))
-      (let ((k (lim/tbl-u8 ";root=01;scope=01;empty=02;first-child=03;last-child=03;only-child=03;first-of-type=04;last-of-type=04;only-of-type=04;defined=05;checked=06;disabled=07;enabled=08;link=09;any-link=09;open=21;before=22;after=22;first-letter=22;first-line=22;required=23;optional=24;" nm)))
+      (let ((k (lim/tbl-idx ";;root,scope;empty;first-child,last-child,only-child;first-of-type,last-of-type,only-of-type;defined;checked;disabled;enabled;link,any-link;;;;;;;;;;;;open;before,after,first-letter,first-line;required;optional;" nm -1)))
         (cond ((fx>= k 0) k)
               ((lim/tbl-has? ";active;active-view-transition;autofill;blank;buffering;closed;current;default;focus;focus-visible;focus-within;fullscreen;future;has-slotted;heading;host;hover;in-range;indeterminate;invalid;local-link;modal;muted;out-of-range;past;paused;picture-in-picture;placeholder-shown;playing;popover-open;read-only;read-write;seeking;stalled;target;target-current;target-within;user-invalid;user-valid;valid;visited;volume-locked;xr-overlay;-webkit-autofill;" nm) 17)
               (t 0)))))
@@ -587,6 +574,9 @@
   (def- pseudo-end ((s str) (i i64) (n i64)) -> i64
     (let* ((e0 (tok-end-go s i n t)) (lp (_cu/find-char s i e0 40)))
       (if (fx>= lp 0) (let ((rp (css/css-find-paren s (fx+ lp 1) n 1))) (if (fx< rp 0) n (fx+ rp 1))) e0)))
+  ;; End of the universal prefix at `s[i]`: past `*|*`, past the `*|` of `*|name`, else past `*`.
+  (def- univ-end ((s str) (i i64) (n i64)) -> i64
+    (let ((k (fx+ i 2))) (if (and (fx< k n) (fx= (lim/lim-b-at s (fx+ i 1)) 124)) (if (fx= (lim/lim-b-at s k) 42) (fx+ k 1) k) (fx+ i 1))))
   ;; Match one compound selector `s[i, n)` against HtmlDoc element `nid` under `(depth, rem, sc)`.
   (def- match-compound-go? ((cx SelCtx) (nid i64) (s str) (i i64) (n i64) (depth i64) (rem i64) (sc SibCache)) -> (values bool i64 SibCache)
     (cond
@@ -601,7 +591,7 @@
            (let ((ni
                    (cond
                      ((fx= b 31) (if (fx= (sel-sep-kind s i1 n) 1) i1 -1))
-                     ((fx= b 42) i1)
+                     ((fx= b 42) (univ-end s i n))
                      ((fx= b 91) (let ((rb (scan-q-delim s i1 n 0 0 2))) (if (and (fx>= rb 0) (attr-eval? doc nid (sub s i1 rb))) (fx+ rb 1) -1)))
                      (t (let* ((ic? (or (fx= b 46) (fx= b 35))) (j (if ic? i1 i))
                                (e (tok-end-go s j n t)) (want (css/css-unesc-ident (sub s j e)))
@@ -716,7 +706,7 @@
                         ((fx= b 58) (sel-pseudo-valid-end s i1 n dep))
                         ((or (fx= b 46) (fx= b 35)) (sel-ident-end s i1 n))
                         ((fx= st 0) -1)
-                        ((fx= b 42) i1)
+                        ((fx= b 42) (let ((u (univ-end s i n))) (if (fx= u (fx+ i 2)) (sel-ident-end s u n) u)))
                         (t (sel-ident-end s i n)))))
                (and (fx>= e 0) (sel-arm-valid-go s e n 0 dep))))))))
   ;; Validate comma-separated CSS selector list `s[i, n)` (allowing leading `>+~` when `rel?` is true).
@@ -725,7 +715,7 @@
            (arm (if (and rel? (fx> an0 0) (fx> (comb-id (lim/lim-b-at arm0 0)) 1)) (css/css-trim (sub arm0 1 an0)) arm0)) (an (len arm)))
       (cond ((or (fx= an 0) (not (sel-arm-valid-go arm 0 an 2 dep))) nil) ((fx< cm 0) t) (t (sel-list-valid-go s (fx+ cm 1) n dep rel?)))))
   ;; True when `sel` is a valid CSS Selectors Level 4 selector list within 2,048 bytes.
-  (def v16-selector-valid? ((sel str)) -> bool
+  (def- v16-selector-valid? ((sel str)) -> bool
     (let ((tr (css/css-trim sel))) (and (fx> (len tr) 0) (fx<= (len tr) 2048) (sel-list-valid-go tr 0 (len tr) 0 nil))))
   ;; True when `sel` is a syntactically valid `::pseudo-element` selector (allowed as a sibling arm in CSS rulesets without invalidating the group).
   (def- css-pe-arm? ((sel str)) -> bool
@@ -744,7 +734,7 @@
              (ok1 (and ok0 (or v? (css-pe-arm? sel)))))
         (filter-grp-go (cdr crs) d ok1 a0 (if (and ok0 v?) (cons r k0) k0)))))
   ;; Return stylesheet rules with invalid selector lists atomically dropped (CSS2.1 §4.1.7 / Selectors 4 §3.1).
-  (def v16-filter-valid-rules ((crs (list css/CssRule))) -> (list css/CssRule)
+  (def- v16-filter-valid-rules ((crs (list css/CssRule))) -> (list css/CssRule)
     (if (null crs) nil (filter-grp-go crs (css/cssrule-decls (car crs)) t nil nil)))
   ;; Pre-compiled CSS selector list: one reversed `(combinator . compound)` list per comma arm.
   (type CompiledSel (list (list (pair i64 str))))
@@ -755,7 +745,7 @@
         (let ((acc1 (cons (parse-complex-go arm 0 an 0 nil) acc)))
           (if (fx< cm 0) (lim/lim-rv acc1) (compile-sel-arms s (fx+ cm 1) n acc1))))))
   ;; Validate and compile a CSS selector list once (`<= 2048 B`) for repeated node matching.
-  (def v16-compile-selector ((sel str)) -> (? CompiledSel)
+  (def- v16-compile-selector ((sel str)) -> (? CompiledSel)
     (let ((tr (css/css-trim sel))) (if (or (fx= (len tr) 0) (fx> (len tr) 2048)) nil (compile-sel-arms tr 0 (len tr) nil))))
   ;; Match HtmlDoc element `nid` against pre-compiled selector arms `arms` under `(rem, sc)`.
   (def- match-compiled-go? ((cx SelCtx) (nid i64) (arms CompiledSel) (depth i64) (rem i64) (sc SibCache)) -> (values bool i64 SibCache)
@@ -763,13 +753,13 @@
       (bind (ok r1 sc1) (match-parts? cx nid (car arms) depth rem -1 sc)
         (if ok (values t r1 sc1) (match-compiled-go? cx nid (cdr arms) depth r1 sc1)))))
   ;; Match HtmlDoc element `nid` against `CompiledSel` using caller-supplied `(tix, rem, sc)`.
-  (def h5-matches-compiled-ctx? ((doc h5/HtmlDoc) (tix i64-vec) (nid i64) (cs CompiledSel) (rem i64) (sc SibCache)) -> MRes
+  (def- h5-matches-compiled-ctx? ((doc h5/HtmlDoc) (tix i64-vec) (nid i64) (cs CompiledSel) (rem i64) (sc SibCache)) -> MRes
     (let ((r0 (_cu/clampi rem 0 1073741823)))
       (if (or (fx< nid 0) (not (eq (h5/html-node-kind doc nid) 'element))) (make-mres nil r0 sc)
         (bind (ok r1 sc1) (match-compiled-go? (make-selctx doc (h5/html-doc-mem doc) tix) nid cs 0 r0 sc)
           (make-mres ok r1 sc1)))))
   ;; Standalone element match against selector string `sel` (validates `sel`, 2,048-step cap).
-  (def h5-matches-selector? ((doc h5/HtmlDoc) (nid i64) (sel str)) -> bool
+  (def- h5-matches-selector? ((doc h5/HtmlDoc) (nid i64) (sel str)) -> bool
     (let ((cs (v16-compile-selector sel))) (if (null cs) nil (mres-ok (h5-matches-compiled-ctx? doc (i64-vec-make 0 0) nid cs 2048 (empty-sibcache))))))
   ;; Walk `doc` elements in document order matching compiled selector `cs` under step budget `rem`.
   (def- h5-query-go ((cx SelCtx) (cs CompiledSel) (ord i64-vec) (k i64) (olen i64) (all? bool)
@@ -780,7 +770,7 @@
                (bind (hit r1 sc1) (match-compiled-go? cx nid cs 0 (fx- rem 1) sc)
                  (h5-query-go cx cs ord (if (and hit (not all?)) olen (fx+ k 3)) olen all? r1 sc1 (if hit (cons nid acc) acc)))))))
   ;; Match CSS Selectors Level 4 `sel` across `doc` under `budget` steps, returning `(result . steps-used)`.
-  (def h5-query-all-metered ((doc h5/HtmlDoc) (sel str) (all? bool) (budget i64)) -> (pair (res/Result (list i64) str) i64)
+  (def- h5-query-all-metered ((doc h5/HtmlDoc) (sel str) (all? bool) (budget i64)) -> (pair (res/Result (list i64) str) i64)
     (let ((cs (v16-compile-selector sel)) (b (_cu/clampi budget 1 1073741823)))
       (if (null cs) (cons (res/Err "ERR_CSS: invalid selector") 0)
         (bind (cs1 sc1) (intern-arms cs (empty-sibcache) nil)
@@ -788,7 +778,7 @@
                  (qr (h5-query-go cx cs1 (h5/html-doc-order-raw doc) 0 (h5/html-doc-order-len doc) all? b sc1 nil)))
             (cons (car qr) (fx- b (cdr qr))))))))
   ;; Query matching element handles of `doc` in document order (compiles `sel` once under the 200M-step budget).
-  (def h5-query-all ((doc h5/HtmlDoc) (sel str) (all? bool)) -> (res/Result (list i64) str)
+  (def- h5-query-all ((doc h5/HtmlDoc) (sel str) (all? bool)) -> (res/Result (list i64) str)
     (car (h5-query-all-metered doc sel all? 200000000)))
 
   ;; --- 2. Pre-compiled Complex Rule Stack-Memo Pre-Matcher ---
@@ -966,9 +956,8 @@
              (idv (if (fx= (fxand f2 18) 0) "" (h5-attr-s hdoc nid "id")))
              (cls (if (fx= (fxand f2 12) 0) "" (h5-attr-s hdoc nid "class")))
              (c1 (add-bkt idx (cat "t:" tg-lo) (idx-g idx "*")))
-             (c2 (if (or (fx= (fxand fl 2) 0) (fx= (len idv) 0)) c1 (add-bkt idx (cat "#" (css/css-fast-lo idv)) c1)))
-             (cands (if (or (fx= (fxand fl 4) 0) (fx= (len cls) 0)) c2 (cpx-cls-cands idx cls 0 (len cls) (map) c2))))
-        (bind (ms wh rem1 sc1 stk1) (cpx-match-node cands cx nid e-tid e-anc stk0 0 mw rem hrem sc nil)
+             (c2 (if (or (fx= (fxand fl 2) 0) (fx= (len idv) 0)) c1 (add-bkt idx (cat "#" (css/css-fast-lo idv)) c1))))
+             (bind (ms wh rem1 sc1 stk1) (cpx-match-node (if (or (fx= (fxand fl 4) 0) (fx= (len cls) 0)) c2 (cpx-cls-cands idx cls 0 (len cls) (map) c2)) cx nid (fxand w0 1048575) (lim/lim-iv-r ord (fx+ k 2)) stk0 0 mw rem hrem sc nil)
           (let* ((wk (fxand wh 1048575))
                  (cm1 (if (and (null ms) (fx< wk mw)) cm (put cm nid (cons ms wk)))))
             (if (fx<= rem1 0) cm1
@@ -976,7 +965,7 @@
                 (if has-kids (cons (make-cpxframe (fxor (fxshl nid 20) (if (null stk0) 0 (fx+ (fxand (cpxframe-meta (ka stk0)) 1048575) 1))) (if has-anc (cpx-push-anc fl want tg-lo idv cls acls) acls) (map)) stk1) stk1) cm1)))))))
   ;; Pre-match complex CSS rules once across hdoc with O(1) HTML5 ancestor bloom, charged ancestor-token prefilter,
   ;; and stack-scoped inductive ancestor memoization under a two-tier per-document budget with 256-step fallback.
-  (def css-prematch-html-rules ((cpx (list css/CssRule)) (hdoc h5/HtmlDoc) (lims lim/BrowserLimits)) -> (map i64 (pair (list css/CssRule) i64))
+  (def- css-prematch-html-rules ((cpx (list css/CssRule)) (hdoc h5/HtmlDoc) (lims lim/BrowserLimits)) -> (map i64 (pair (list css/CssRule) i64))
     (if (null cpx) (map)
       (cpx-prep-run cpx hdoc (lim/browserlimits-max-selector-work (lim/browser-clamp-limits lims))
                     (map) (empty-sibcache) (map) (if (fx= (h5/htmldoc-quirks hdoc) 1) 64 0) 0)))
@@ -995,7 +984,7 @@
   (def- norm2-128-le? ((x1 i64) (y1 i64) (x2 i64) (y2 i64)) -> bool
     (let ((n1 (norm2-128 x1 y1)) (n2 (norm2-128 x2 y2))) (or (fx< (car n1) (car n2)) (and (fx= (car n1) (car n2)) (fx<= (cdr n1) (cdr n2))))))
   ;; True iff exact mathematical `x1^2 + y1^2 <= x2^2 + y2^2` (100% overflow-free for `|x|, |y| <= 2^37`).
-  (def v16-norm2-128-le? ((x1 i64) (y1 i64) (x2 i64) (y2 i64)) -> bool (norm2-128-le? x1 y1 x2 y2))
+  (def- v16-norm2-128-le? ((x1 i64) (y1 i64) (x2 i64) (y2 i64)) -> bool (norm2-128-le? x1 y1 x2 y2))
   ;; Exact integer division truncated toward zero for transformed scroll delta inversion.
   (def- div-trunc ((a i64) (b i64)) -> i64
     (if (fx= b 0) 0 (let ((q (lim/lim-fxd (_cu/iabs a) (_cu/iabs b)))) (if (eq (fx< a 0) (fx< b 0)) q (fx- 0 q)))))
@@ -1003,7 +992,7 @@
   (def- s128-ok? ((v i64)) -> bool (fx<= (_cu/iabs v) 137438953472))
   ;; Pre-commit validation for one transformed scrollable ancestor checking all three 128-bit inequalities:
   ;; (i) ||rem'|| <= ||rem||, (ii) ||fwd|| <= ||rem||, and (iii) ||agg + fwd|| <= ||input_0||.
-  (def v16-scroll-step-admit ((sx i64) (sy i64) (max-sx i64) (max-sy i64) (a i64) (b i64) (c i64) (d i64)
+  (def- v16-scroll-step-admit ((sx i64) (sy i64) (max-sx i64) (max-sy i64) (a i64) (b i64) (c i64) (d i64)
                               (det-raw i64) (rem-x i64) (rem-y i64) (agg-x i64) (agg-y i64) (in0-x i64) (in0-y i64)) -> ScrollStepRes
     (if (fx< (_cu/iabs det-raw) 16777216) (make-scrollstepres nil sx sy rem-x rem-y agg-x agg-y)
       (let* ((ldx (div-trunc (fx- (fx* d rem-x) (fx* b rem-y)) det-raw)) (ldy (div-trunc (fx+ (fx* (fx- 0 c) rem-x) (fx* a rem-y)) det-raw))
@@ -1016,11 +1005,11 @@
 
   ;; --- 4. @media (delegated to canonical css_core) & @supports Evaluators ---
   ;; Evaluate CSS `@media` query list with explicit `(vw, vh, dark-flags)` via canonical `css/css-eval-mq4`.
-  (def v16-media-query-matches-wh? ((query str) (vw i64) (vh i64) (dark-flags i64)) -> bool (css/css-eval-mq4 query vw vh dark-flags))
+  (def- v16-media-query-matches-wh? ((query str) (vw i64) (vh i64) (dark-flags i64)) -> bool (css/css-eval-mq4 query vw vh dark-flags))
   ;; Evaluate CSS `@media` query list (`dark-flags`: bit0=dark, bit1=reduced-motion; MQ4 Kleene fail-closed).
-  (def v16-media-query-matches? ((query str) (vw i64) (dark-flags i64)) -> bool (css/css-eval-mq4 query vw 720 dark-flags))
+  (def- v16-media-query-matches? ((query str) (vw i64) (dark-flags i64)) -> bool (css/css-eval-mq4 query vw 720 dark-flags))
   ;; Evaluate CSS `@supports` condition (delegated to canonical `browser.css_core/css-supports-matches?`).
-  (def v16-supports-matches? ((cond-str str)) -> bool (css/css-supports-matches? cond-str))
+  (def- v16-supports-matches? ((cond-str str)) -> bool (css/css-supports-matches? cond-str))
 
   ;; Evaluate bracketed attribute selector body `inner` against SelNode attribute map `attrs`.
   (def- sel-attr-cond-match? ((attrs (map str str)) (inner str)) -> bool
@@ -1070,30 +1059,30 @@
                   (t (let ((e (tok-end-go s i end t))) (cons (if (and (fx> e i) (lim/lim-se? tg (css/css-fast-lo (css/css-unesc-ident (sub s i e))))) e -1) st1))))))
          (if (fx< (car nx) 0) (cons nil (cdr nx)) (mc-go s (car nx) end tg id-v cls attrs cidx ccnt dep (cdr nx)))))))
   ;; Match standalone compound selector `sel` against element fields `(tg, id, cls, attrs, cidx, ccnt)`.
-  (def v16-match-compound-elem? ((sel str) (tg str) (id-v str) (cls str) (attrs (map str str)) (cidx i64) (ccnt i64)) -> bool
+  (def- v16-match-compound-elem? ((sel str) (tg str) (id-v str) (cls str) (attrs (map str str)) (cidx i64) (ccnt i64)) -> bool
     (let ((tr (css/css-trim sel))) (if (or (fx= (len tr) 0) (fx> (len tr) 512)) nil (let ((r (mc-go tr 0 (len tr) (css/css-fast-lo tg) id-v cls attrs cidx ccnt 0 0))) (and (car r) (fx<= (cdr r) 64))))))
 
   ;; Thin exported forwarding wrappers for `browser.web_v16_sel` (tree-shaken out of `browser_web_wasm32`).
-  (def _sc-sn-g ((sd SelDoc) (k i64)) -> (? SelNode) (sn-g sd k))
+  (def- _sc-sn-g ((sd SelDoc) (k i64)) -> (? SelNode) (sn-g sd k))
   ;; Exported wrapper over `find-close-paren` for `browser.web_v16_sel`.
-  (def _sc-fcp ((s str) (i i64) (n i64) (d i64)) -> i64 (css/css-find-paren s i n d))
+  (def- _sc-fcp ((s str) (i i64) (n i64) (d i64)) -> i64 (css/css-find-paren s i n d))
   ;; Exported wrapper over `find-top-comma` for `browser.web_v16_sel`.
-  (def _sc-ftc ((s str) (i i64) (e i64) (d i64)) -> i64 (find-top-comma s i e d))
+  (def- _sc-ftc ((s str) (i i64) (e i64) (d i64)) -> i64 (find-top-comma s i e d))
   ;; Exported wrapper over `find-close-brack` for `browser.web_v16_sel`.
-  (def _sc-fcb ((s str) (i i64) (n i64) (q i64)) -> i64 (scan-q-delim s i n 0 q 2))
+  (def- _sc-fcb ((s str) (i i64) (n i64) (q i64)) -> i64 (scan-q-delim s i n 0 q 2))
   ;; Exported wrapper over `has-word-tok?` for `browser.web_v16_sel`.
-  (def _sc-hwt? ((s str) (tok str) (i i64) (n i64) (tn i64)) -> bool (has-word-tok? s tok i n tn))
+  (def- _sc-hwt? ((s str) (tok str) (i i64) (n i64) (tn i64)) -> bool (has-word-tok? s tok i n tn))
   ;; Exported wrapper over `simple-tok-end` for `browser.web_v16_sel`.
-  (def _sc-ste ((s str) (i i64) (n i64)) -> i64 (tok-end-go s i n t))
+  (def- _sc-ste ((s str) (i i64) (n i64)) -> i64 (tok-end-go s i n t))
   ;; Exported wrapper over `pos-tot-ok?` for `browser.web_v16_sel`.
-  (def _sc-pto? ((nm str) (arg str) (pos i64) (tot i64)) -> bool (pos-tot-ok? nm arg pos tot))
+  (def- _sc-pto? ((nm str) (arg str) (pos i64) (tot i64)) -> bool (pos-tot-ok? nm arg pos tot))
   ;; Exported wrapper over `pseudo-id` for `browser.web_v16_sel`.
-  (def _sc-pid ((nm str) (fn? bool)) -> i64 (pseudo-id nm fn?))
+  (def- _sc-pid ((nm str) (fn? bool)) -> i64 (pseudo-id nm fn?))
   ;; Exported wrapper over `parse-complex-go` for `browser.web_v16_sel`.
-  (def _sc-pcg ((s str) (i i64) (n i64) (c i64) (acc (list (pair i64 str)))) -> (list (pair i64 str)) (parse-complex-go s i n c acc))
+  (def- _sc-pcg ((s str) (i i64) (n i64) (c i64) (acc (list (pair i64 str)))) -> (list (pair i64 str)) (parse-complex-go s i n c acc))
   ;; Exported wrapper over `sel-arm-valid-go` for `browser.web_v16_sel`.
-  (def _sc-savg ((s str) (i i64) (n i64) (st i64) (dep i64)) -> bool (sel-arm-valid-go s i n st dep))
+  (def- _sc-savg ((s str) (i i64) (n i64) (st i64) (dep i64)) -> bool (sel-arm-valid-go s i n st dep))
   ;; Exported wrapper over `sel-attr-cond-match?` for `browser.web_v16_sel`.
-  (def _sc-sacm? ((attrs (map str str)) (inner str)) -> bool (sel-attr-cond-match? attrs inner))
+  (def- _sc-sacm? ((attrs (map str str)) (inner str)) -> bool (sel-attr-cond-match? attrs inner))
   ;; Exported wrapper over `h5-attr-s` for `browser.web_v13`.
-  (def _sc-as ((doc h5/HtmlDoc) (nid i64) (k str)) -> str (h5-attr-s doc nid k)))
+  (def- _sc-as ((doc h5/HtmlDoc) (nid i64) (k str)) -> str (h5-attr-s doc nid k)))

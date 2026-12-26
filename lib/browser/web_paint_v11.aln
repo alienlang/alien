@@ -4,7 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.web_paint_v11
-  (export PaintFonts make-paintfonts paintfonts-asans paintfonts-abold paintfonts-amono make-paintfonts-adv font-of measure-slice measure PaintFixed make-paintfixed make-paintfixed-d paintfixed-p paintfixed-b0 paintfixed-b1 paintfixed-orig-y paintfixed-top-px paintfixed-own-depth sort-fixed-by-z in-fixed? box-fixed-idx fixed-box-y fixed-sy fixed-with-yb shift-fixed-top fill-rect! fill-rect-clip! fill-rect-px! fill-rrect! with-op warm-slot draw-text! surface! shadow-clip! paint-box-pk! paint-box-px! paint-scrollbars! clip-fixed-owner-idx paint-one-scrollbar! paint-one-scrollbar-px! img-fit-dims mask-pwd predecode-inline-imgs merge-imgs bm-hs bm-gs bm-ps extract-base-origin extract-base-nofrag resolve-href-raw chunk-text format-ctl-info-json format-focus-ctl-json focus-empty-json list-split-rev list-rev-prepend wrap-pseudo-kids-v13 at-f pjks pjki ctl-kind-s on-val? ctl-build-meta run-visible? push-fxs push-clps push-abs has-tr? own-op? pin-dy pack-sp ac-offset tr-hdep? tr-defer? tag-dord-seq bg-or-grad find-done find-match-push! any-sb? sbm-g build-sb-map plan-fx-grad-step plan-fx-sh-step)
+  (export mc-at PaintFonts make-paintfonts paintfonts-asans paintfonts-abold paintfonts-amono make-paintfonts-adv font-of measure-slice measure PaintFixed make-paintfixed make-paintfixed-d paintfixed-p paintfixed-b0 paintfixed-b1 paintfixed-orig-y paintfixed-top-px paintfixed-own-depth sort-fixed-by-z in-fixed? box-fixed-idx fixed-box-y fixed-sy fixed-with-yb shift-fixed-top fill-rect! fill-rect-clip! fill-rrect! with-op warm-slot draw-text! surface! shadow-clip! paint-box-pk! paint-scrollbars! clip-fixed-owner-idx paint-one-scrollbar! img-fit-dims mask-pwd predecode-inline-imgs merge-imgs bm-hs bm-gs bm-ps extract-base-origin extract-base-nofrag resolve-href-raw chunk-text format-ctl-info-json format-focus-ctl-json focus-empty-json list-split-rev list-rev-prepend wrap-pseudo-kids-v13 at-f pjks pjki ctl-kind-s on-val? ctl-build-meta run-visible? push-fxs push-clps push-abs has-tr? own-op? pin-dy pack-sp ac-offset tr-hdep? tr-defer? tag-dord-seq bg-or-grad find-done find-match-push! any-sb? sbm-g build-sb-map plan-fx-grad-step plan-fx-sh-step fill-rect-px! paint-box-px! paint-one-scrollbar-px!)
 
   (import result :as res)
   (import ttf0 :as ttf)
@@ -24,12 +24,6 @@
   (import browser.web_v15f :as w15)
   (import browser.web_v18_rrect :as p18)
   (import browser.web_v18_bidi :as bd18)
-
-  ;; Out-of-line list head/tail and pair field reads (deduplicates inline Wasm32 `-O1` shape guards and loop-tail copies).
-  (def- (hd a) ((xs (list a))) -> a (if (eq xs "") (hd xs) (car xs)))
-  (def- (tl a) ((xs (list a))) -> (list a) (if (eq xs "") (tl xs) (cdr xs)))
-  (def- (ka a b) ((p (pair a b))) -> a (if (eq p "") (ka p) (car p)))
-  (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
 
   ;; The three optional TrueType faces, their glyph atlases, and precomputed 128-entry ASCII advance tables (at 1000px).
   (struct PaintFontsData
@@ -98,7 +92,7 @@
 
   ;; Probe glyph ID of `txt`'s first UTF-8 code point in `font`, or `-1` when `txt` is empty.
   (def- first-gid ((font ttf/TtfFont) (txt str)) -> i64
-    (if (fx= (len txt) 0) -1 (ttf/ttf-glyph-id font (ka (ws/cp-next txt 0 (len txt))))))
+    (if (fx= (len txt) 0) -1 (ttf/ttf-glyph-id font (lim/lim-ka (ws/cp-next txt 0 (len txt))))))
 
   ;; True when s[i, n) holds a UTF-8 lead that may start a Private Use Area code point (U+E000..U+F8FF).
   (def- has-pua-lead? ((s str) (i i64) (n i64)) -> bool
@@ -112,10 +106,10 @@
   (def- strip-pua-go ((font ttf/TtfFont) (s str) (i i64) (n i64) (run i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str (strbuf-push-slice! sb s run n))
-      (let* ((p (ws/cp-next s i n)) (cp (ka p)))
+      (let* ((p (ws/cp-next s i n)) (cp (lim/lim-ka p)))
         (if (and (fx>= cp 57344) (fx<= cp 63743) (fx= (ttf/ttf-glyph-id font cp) 0))
-          (strip-pua-go font s (kd p) n (kd p) (strbuf-push-slice! sb s run i))
-          (strip-pua-go font s (kd p) n run sb)))))
+          (strip-pua-go font s (lim/lim-kd p) n (lim/lim-kd p) (strbuf-push-slice! sb s run i))
+          (strip-pua-go font s (lim/lim-kd p) n run sb)))))
 
   ;; txt without unmapped Private Use Area code points, so absent icon fonts render no tofu boxes.
   (def- strip-pua ((font ttf/TtfFont) (txt str)) -> str
@@ -172,16 +166,16 @@
   (def- insert-fixed ((x PaintFixed) (xs (list PaintFixed))) -> (list PaintFixed)
     (cond
       ((null xs) (list x))
-      ((let* ((b (hd xs))  (zb (paintfixeddata-z-index b)))
+      ((let* ((b (lim/lim-hd xs))  (zb (paintfixeddata-z-index b)))
          (cond ((not (fx= (paintfixeddata-z-index x) zb)) (fx< (paintfixeddata-z-index x) zb))
                ((not (fx= (paintfixed-b0 x) (paintfixed-b0 b))) (fx< (paintfixed-b0 x) (paintfixed-b0 b)))
                (t (fx< (paintfixed-own-depth x) (paintfixed-own-depth b)))))
        (cons x xs))
-      (t (cons (hd xs) (insert-fixed x (tl xs))))))
+      (t (cons (lim/lim-hd xs) (insert-fixed x (lim/lim-tl xs))))))
 
   ;; Stable insertion sort for PaintFixed layers (bounded <= 32).
   (def- sort-fixed-go ((xs (list PaintFixed)) (acc (list PaintFixed))) -> (list PaintFixed)
-    (if (null xs) acc (sort-fixed-go (tl xs) (insert-fixed (hd xs) acc))))
+    (if (null xs) acc (sort-fixed-go (lim/lim-tl xs) (insert-fixed (lim/lim-hd xs) acc))))
 
   ;; Deterministically sort PaintFixed overlays by ascending (z-index, order) into a vector.
   (def- sort-fixed-by-z ((fs (list PaintFixed))) -> (vec PaintFixed)
@@ -362,9 +356,6 @@
         (rrect-cap-rows-clip! (fill-rect-px! buf w h (fx+ x0 ins) (fx+ y0 k) (fx- x1 ins) (fx+ (fx+ k 1) y0) rgba clip)
                               w h x0 y0 x1 hh rad rgba (fx+ k 1) kend clip))))
 
-  ;; Normalize uniform corner radius `r` for box `(w x h)` per CSS Backgrounds 3 sec. 4.5.
-  (def- norm-rad ((w i64) (h i64) (r i64)) -> i64 (p18/v18-norm-rad-u w h r))
-
   ;; True when framebuffer or rectangle coordinates are degenerate or exceed `lim`.
   (def- rect-oob? ((w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (lim i64)) -> bool
     (let ((e0 (fx- 0 lim))) (or (fx<= w 0) (fx<= h 0) (fx<= x1 x0) (fx<= y1 y0) (fx< x0 e0) (fx> x1 lim)
@@ -375,7 +366,7 @@
                            (clip pt/PxClip)) -> !u8-vec
     (if (or (rect-oob? w h x0 y0 x1 y1 1073742336) (fx= (fxand rgba 255) 0))
       buf
-      (let* ((hh (fx- y1 y0)) (rad (norm-rad (fx- x1 x0) hh rad0)))
+      (let* ((hh (fx- y1 y0)) (rad (p18/v18-norm-rad-u (fx- x1 x0) hh rad0)))
         (if (fx<= rad 1)
           (fill-rect-px! buf w h x0 y0 x1 y1 rgba clip)
           (let* ((k0 (fx- (ws/pos0 (pt/pxclip-y0 clip)) y0)) (k1 (fx- (ws/imin (pt/pxclip-y1 clip) h) y0))
@@ -408,12 +399,12 @@
       ((fx= (fxand bg 255) 255)
        (fill-rrect-clip! (fill-rrect-clip! buf w h x0 y0 x1 y1 rad bdr clip)
                          w h (fx+ x0 bpx) (fx+ y0 bpx) (fx- x1 bpx) (fx- y1 bpx) (ws/pos0 (fx- rad bpx)) bg clip))
-      (t (let* ((hh (fx- y1 y0)) (r (norm-rad (fx- x1 x0) hh rad))
+      (t (let* ((hh (fx- y1 y0)) (r (p18/v18-norm-rad-u (fx- x1 x0) hh rad))
                 ((b1 !u8-vec) (fill-rrect-clip! buf w h x0 y0 x1 y1 r bg clip)))
            (if (fx<= r 1)
              (shadow-ring-clip! b1 w h x0 y0 x1 y1 (fx+ x0 bpx) (fx+ y0 bpx) (fx- x1 bpx) (fx- y1 bpx) bdr clip)
              (let* ((ihh (fx- hh (fx* 2 bpx))) (iw (fx- (fx- x1 x0) (fx* 2 bpx)))
-                    (ri (if (and (fx> iw 0) (fx> ihh 0)) (norm-rad iw ihh (ws/pos0 (fx- r bpx))) 0)))
+                    (ri (if (and (fx> iw 0) (fx> ihh 0)) (p18/v18-norm-rad-u iw ihh (ws/pos0 (fx- r bpx))) 0)))
                (rrect-ring-rows! b1 w h x0 y0 x1 hh r bpx ri ihh bdr 0 clip)))))))
 
   ;; Fill a rounded rectangle across full framebuffer (delegates to clipped implementation).
@@ -446,9 +437,9 @@
   ;; True when the atlas already holds the glyph of every code point of txt[i, n) at px.
   (def- atlas-has-all? ((at0 ga/GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str) (i i64) (n i64)) -> bool
     (if (fx< i n)
-      (if (null (ga/glyph-atlas-lookup at0 (ttf/ttf-glyph-id font (ka (ws/cp-next txt i n))) px))
+      (if (null (ga/glyph-atlas-lookup at0 (ttf/ttf-glyph-id font (lim/lim-ka (ws/cp-next txt i n))) px))
           nil
-          (atlas-has-all? at0 font px txt (kd (ws/cp-next txt i n)) n))
+          (atlas-has-all? at0 font px txt (lim/lim-kd (ws/cp-next txt i n)) n))
       t))
 
   ;; PaintFonts with one slot atlas warmed for txt at px.
@@ -542,9 +533,9 @@
         buf
         (let ((cx (fx+ (phys-w f slot px last-txt) x)))
           (fill-rect-px! buf w h cx last-y (fx+ cx caret-w) (fx+ last-y lh) fg ic)))
-      (let* ((ln (hd lines))
+      (let* ((ln (lim/lim-hd lines))
              ((b1 !u8-vec) (if (not (fx= (len ln) 0)) (draw-text-px! buf w h f slot px ln x y lh fg ic) buf)))
-        (paint-wrapped-lines! b1 w h f slot px (tl lines) x (fx+ y lh) lh y1 fg caret caret-w y ln ic))))
+        (paint-wrapped-lines! b1 w h f slot px (lim/lim-tl lines) x (fx+ y lh) lh y1 fg caret caret-w y ln ic))))
 
   ;; Internal multi-line `<textarea>` painter avoiding exported entry guards.
   (def- paint-textarea-go! ((buf !u8-vec) (w i64) (h i64) (s i64) (f PaintFonts) (slot i64) (px i64)
@@ -584,10 +575,10 @@
   (def- scq ((v i64) (q i64)) -> i64 (lim/lim-fxd (fx* v q) 16))
   ;; Scale `CssShadow` offsets/blur/spread by Q4 DPR `q` when `q != 16`.
   (def- scale-shs ((xs (list w15/CssShadow)) (q i64) (acc (list w15/CssShadow))) -> (list w15/CssShadow)
-    (if (not (null xs)) (let ((s (hd xs)))
-        (scale-shs (tl xs) q (cons (w15/make-cssshadow (scq (w15/cssshadow-ox s) q) (scq (w15/cssshadow-oy s) q)
+    (if (not (null xs)) (let ((s (lim/lim-hd xs)))
+        (scale-shs (lim/lim-tl xs) q (cons (w15/make-cssshadow (scq (w15/cssshadow-ox s) q) (scq (w15/cssshadow-oy s) q)
                                       (scq (w15/cssshadow-blur s) q) (scq (w15/cssshadow-spread s) q)
-                                      (kd s) (w15/cssshadow-inset s)) acc)))
+                                      (lim/lim-kd s) (w15/cssshadow-inset s)) acc)))
       (lim/lim-rv acc)))
   ;; True when `[x0, x1) x [y0, y1)` and `clip` do not overlap.
   (def- clip-miss? ((clip pt/PxClip) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> bool
@@ -650,15 +641,15 @@
                                  (if (and (fx= (fxand bg0 255) 255) (fx= op 255)) (fx- x1 rad) x0) (fx- y1 rad))))))
                        (else
                         (let* ((code? (and tx? (fx= slot 2))) (hr (ws/imin rad (fxshr bh1 1)))  (s2 (fxshl s 1))
-                               (g (if (fx= k 9) (w15/v15-parse-grad-ext txt bw bh) nil))
+                               (k9? (fx= k 9)) (cg (if k9? (w15/v15-bgclip txt) (cons 0 ""))) (pk (lim/lim-ka cg)) (bc? (fx> pk 0)) (it (w15/clip-in pk 3 q)) (ir (w15/clip-in pk 15 q)) (ib (w15/clip-in pk 27 q)) (il (w15/clip-in pk 39 q)) (im (ws/imin (ws/imin it ib) (ws/imin il ir))) (irad (ws/pos0 (fx- rad im))) (bx0 (fx+ x0 im)) (by0 (fx+ y0 im)) (bx1 (fx- x1 im)) (by1 (fx- y1 im)) (kx0 (ws/imax cx0 (fx+ x0 il))) (ky0 (ws/imax cy0 (fx+ y0 it))) (kx1 (ws/imin cx1 (fx- x1 ir))) (ky1 (ws/imin cy1 (fx- y1 ib))) (gtxt (lim/lim-kd cg)) (g (if (fx> (len gtxt) 0) (w15/v15-parse-grad-ext gtxt bw bh) nil))
                                ((b0 !u8-vec)
-                                (cond ((not (null g)) (w15/v15-paint-gradient-rrect-bg! buf w h x0 y0 bw1 bh1 rad g bg0 op (not fxd) cx0 cy0 cx1 cy1))
+                                (cond ((and bc? (or (fx<= kx1 kx0) (fx<= ky1 ky0))) buf) ((not (null g)) (w15/v15-paint-gradient-rrect-bg! buf w h x0 y0 (fx- x1 x0) (fx- y1 y0) im irad g bg0 op (not fxd) kx0 ky0 kx1 ky1)) (bc? (fill-rrect-clip! buf w h bx0 by0 bx1 by1 irad bg (pt/px-clip kx0 ky0 kx1 ky1)))
                                       ((and sh0 (fx= k 0) (fx= (fxand bg 255) 255)) (shadow-px! buf w h x0 y0 x1 y1 rad s op clip))
                                       (t buf)))
-                               ((ba !u8-vec) (surface-clip! b0 w h (fx- x0 (if code? s2 0)) y0 (fx+ x1 (if code? s2 0)) y1 (cond ((or (fx= k 3) (fx= k 8)) hr) ((and (not code?) tx?) 0) (t rad)) (if (null g) bg 0) bdr
-                                               (cond (tx? 0) ((fx= k 8) (ws/imax 1 bpx)) (t bpx)) clip)))
+                               ((ba !u8-vec) (if (and bc? (fx<= bpx 0)) b0 (surface-clip! b0 w h (fx- x0 (if code? s2 0)) y0 (fx+ x1 (if code? s2 0)) y1 (cond ((or (fx= k 3) (fx= k 8)) hr) ((and (not code?) tx?) 0) (t rad)) (if (or bc? (not (null g))) 0 bg) bdr
+                                               (cond (tx? 0) ((fx= k 8) (ws/imax 1 bpx)) (t bpx)) clip))))
                           (cond
-                            ((or (fx= k 9) (fx= k 0)) ba)
+                            ((or k9? (fx= k 0)) ba)
                             (tx?
                              (let* ((slk (ws/imax (lim/lim-fxd px 3) s2)) (es (eff-slot f slot))
                                     (tclip (if (or (null (font-at f es)) (null (atlas-at f es)) (fx< raw-px 10)) clip (clip-inter clip (fx- x0 slk) cy0 (fx+ x1 slk) cy1)))
@@ -710,8 +701,8 @@
   ;; Seed aggregate count and pixel budget from preloaded `imgs0` into packed `st` (`cnt:5 | px<<23`).
   (def- seed-imgs-budget ((ks (list str)) (m (map str pt/BitmapAsset)) (cnt i64) (px i64)) -> i64
     (if (null ks) (fxor (ws/imin cnt 24) (fxshl (ws/imin px 4194305) 23))
-      (let ((bm (bm-gs m (hd ks))))
-        (seed-imgs-budget (tl ks) m (fx+ cnt 1)
+      (let ((bm (bm-gs m (lim/lim-hd ks))))
+        (seed-imgs-budget (lim/lim-tl ks) m (fx+ cnt 1)
           (ws/imin 4194305 (fx+ px (fx* (ws/pos0 (pt/bitmapasset-w bm)) (ws/pos0 (pt/bitmapasset-h bm)))))))))
 
   ;; True when an inline <svg> subtree contains external refs (`http://`, `https://`, `//`, `data:`, or `<script>`/`<foreignObject>`).
@@ -728,12 +719,12 @@
             (svg-kids-unsafe? (lh/legacynode-children nd) (fx+ depth 1))))))
 
   (def- svg-kids-unsafe? ((cs (list lh/LegacyNode)) (depth i64)) -> bool
-    (cond ((null cs) nil) ((not (svg-node-unsafe? (hd cs) depth)) (svg-kids-unsafe? (tl cs) depth)) (t t)))
+    (cond ((null cs) nil) ((not (svg-node-unsafe? (lim/lim-hd cs) depth)) (svg-kids-unsafe? (lim/lim-tl cs) depth)) (t t)))
 
   ;; Prepend reversed child list with depth onto predecode worklist (O(1) stack on Wasm32).
   (def- push-predecode-kids ((rev-cs (list lh/LegacyNode)) (d i64) (work (list (pair lh/LegacyNode i64))))
       -> (list (pair lh/LegacyNode i64))
-    (if (null rev-cs) work (push-predecode-kids (kd rev-cs) d (cons (cons (ka rev-cs) d) work))))
+    (if (null rev-cs) work (push-predecode-kids (lim/lim-kd rev-cs) d (cons (cons (lim/lim-ka rev-cs) d) work))))
 
   ;; Out-of-line monomorphic `(map str pt/BitmapAsset)` helpers shared across cold browser modules.
   (def- bm-hs ((m (map str pt/BitmapAsset)) (k str)) -> bool (has m k))
@@ -743,7 +734,7 @@
   (def- bm-ps ((m (map str pt/BitmapAsset)) (k str) (v pt/BitmapAsset)) -> (map str pt/BitmapAsset) (put m k v))
   ;; Iterative pre-order predecode worklist (strictly self-tail-recursive -> O(1) stack under Wasm32 --wasm-no-tail-call). `st = cnt:5 | att:6 | si:6 | di:6 | px:23`.
   (def- predecode-work ((work (list (pair lh/LegacyNode i64))) (m (map str pt/BitmapAsset)) (st i64)) -> (map str pt/BitmapAsset)
-    (if (and (not (null work)) (fx< (fxand (fxshr st 5) 63) 32) (fx< (fxshr st 23) 4194304) (fx< (fxand st 31) 24)) (let* ((item (hd work)) (depth (kd item)) (nd (ka item)) (rest (tl work))
+    (if (and (not (null work)) (fx< (fxand (fxshr st 5) 63) 32) (fx< (fxshr st 23) 4194304) (fx< (fxand st 31) 24)) (let* ((item (lim/lim-hd work)) (depth (lim/lim-kd item)) (nd (lim/lim-ka item)) (rest (lim/lim-tl work))
              (tg (lh/legacynode-tag nd)) (svg? (and (fx<= depth 96) (lim/lim-se? tg "svg")))
              (pr (cond
                    (svg?
@@ -764,7 +755,7 @@
                                  (cons m s1))
                                 (t (predecode-synth nd m s1 (lh/legacynode-attrs nd) src)))))))
                    (t (cons m st)))))
-        (predecode-work (if (or (fx> depth 96) svg?) rest (predecode-push rest nd depth)) (ka pr) (kd pr)))
+        (predecode-work (if (or (fx> depth 96) svg?) rest (predecode-push rest nd depth)) (lim/lim-ka pr) (lim/lim-kd pr)))
       m))
 
   ;; Bounded pre-resolve preloaded inline `data:image/*` and `<svg>` bitmaps from `imgs0`.
@@ -842,7 +833,7 @@
 
   ;; Merge cached inline bitmaps from src into dst without overwriting explicit caller entries.
   (def- merge-imgs ((dst (map str pt/BitmapAsset)) (src (map str pt/BitmapAsset)) (ks (list str))) -> (map str pt/BitmapAsset)
-    (if (null ks) dst (let ((k (hd ks))) (merge-imgs (if (not (bm-hs dst k)) (bm-ps dst k (bm-gs src k)) dst) src (tl ks)))))
+    (if (null ks) dst (let ((k (lim/lim-hd ks))) (merge-imgs (if (not (bm-hs dst k)) (bm-ps dst k (bm-gs src k)) dst) src (lim/lim-tl ks)))))
 
   ;; Format a keyboard focus/action JSON payload for a form control, redacting password values to "".
   (def- format-focus-ctl-json ((action str) (id str) (kind str) (name str) (val str) (x i64) (y i64) (w i64) (h i64) (idx i64) (n i64)) -> str
@@ -859,31 +850,30 @@
   ;; Wrap `#text` slice `[a..b)` in a synthetic `<span style=decls>` node, preserving leading `[0..a)` and trailing `[b..n)` `#text` siblings.
   (def- fl-wrap-text ((txt str) (a i64) (b i64) (decls str) (acc (list lh/LegacyNode))) -> (list lh/LegacyNode)
     (let* (
-           (a1 (if (fx> a 0) (cons (mk-tn (sub txt 0 a)) acc) acc))
-           (a2 (cons (lh/make-legacynode "span" (map "style" decls) "" (list (mk-tn (sub txt a b))) -1) a1)))
+           (a2 (cons (lh/make-legacynode "span" (map "style" decls) "" (list (mk-tn (sub txt a b))) -1) (if (fx> a 0) (cons (mk-tn (sub txt 0 a)) acc) acc))))
       (if (fx< b (len txt)) (cons (mk-tn (sub txt b (len txt))) a2) a2)))
 
   ;; Walk child list `cs` applying `:first-letter` style `decls` to the first formatted letter (recursing up to depth 12), returning `(next-st . new-kids)`.
   (def- fl-walk-kids ((br (list (pair str str))) (hdoc h5/HtmlDoc) (cs (list lh/LegacyNode)) (decls str) (st i64) (dep i64) (acc (list lh/LegacyNode))) -> (pair i64 (list lh/LegacyNode))
     (if (or (null cs) (fx>= st 2))
       (cons st (lim/lim-rev-cat acc cs))
-      (let* ((rest (tl cs)) (c (ka cs)) (tg (lh/legacynode-tag c)))
+      (let* ((rest (lim/lim-tl cs)) (c (lim/lim-ka cs)) (tg (lh/legacynode-tag c)))
         (if (lim/lim-se? tg "#text")
-          (let* ((sr (w13/v13-fl-split-range (lh/legacynode-text c) st))  (nst (ka sr)))
+          (let* ((sr (w13/v13-fl-split-range (lh/legacynode-text c) st))  (nst (lim/lim-ka sr)))
             (fl-walk-kids br hdoc rest decls nst dep
-              (if (or (fx= nst 1) (fx= nst 2)) (fl-wrap-text (lh/legacynode-text c) (ka (kd sr)) (kd (kd sr)) decls acc) (cons c acc))))
+              (if (or (fx= nst 1) (fx= nst 2)) (fl-wrap-text (lh/legacynode-text c) (lim/lim-ka (lim/lim-kd sr)) (lim/lim-kd (lim/lim-kd sr)) decls acc) (cons c acc))))
           (let ((cm (if (or (ws/skip-tag? tg) (fx>= dep 12)) 1
                       (fxand 3 (fxshr (w13/v13-fl-elem-kind br hdoc (lh/legacynode-dom-id c) tg (ws/gs (lh/legacynode-attrs c) "style")) 1)))))
             (if (fx= cm 2) (cons 3 (lim/lim-rev-cat acc cs))
               (let ((kr (if (not (fx= cm 1)) (let ((r0 (fl-walk-kids br hdoc (lh/legacynode-children c) decls st (fx+ dep 1) nil)))
-                            (cons (ka r0) (lh/make-legacynode tg (lh/legacynode-attrs c) (lh/legacynode-text c) (kd r0) (lh/legacynode-dom-id c))))
+                            (cons (lim/lim-ka r0) (lh/make-legacynode tg (lh/legacynode-attrs c) (lh/legacynode-text c) (lim/lim-kd r0) (lh/legacynode-dom-id c))))
                           (cons st c))))
-                (fl-walk-kids br hdoc rest decls (ka kr) dep (cons (kd kr) acc)))))))))
+                (fl-walk-kids br hdoc rest decls (lim/lim-ka kr) dep (cons (lim/lim-kd kr) acc)))))))))
 
   ;; Build synthetic `#text` or styled `<span style=sty>` node for evaluated pseudo-element `(has? . (txt . sty))`.
   (def- mk-pseudo-node ((pr (pair bool (pair str str)))) -> (? lh/LegacyNode)
-    (if (not (ka pr)) nil
-      (let ((txt (ka (kd pr))) (sty (kd (kd pr))))
+    (if (not (lim/lim-ka pr)) nil
+      (let ((txt (lim/lim-ka (lim/lim-kd pr))) (sty (lim/lim-kd (lim/lim-kd pr))))
         (cond ((fx> (len sty) 0) (lh/make-legacynode "span" (map "style" sty) "" (if (fx< 0 (len txt)) (list (mk-tn txt)) nil) -1))
               ((fx> (len txt) 0) (mk-tn txt)) (t nil)))))
 
@@ -900,7 +890,7 @@
                   (fx= (fxand (w13/v13-fl-elem-kind br hdoc nid (lh/legacynode-tag nd) (ws/gs (lh/legacynode-attrs nd) "style")) 1) 0)) k2
             (let ((fld (w13/v13-fl-match-decls br hdoc nid)))
               (if (fx= (len fld) 0) k2
-                (let ((fr (fl-walk-kids br hdoc k2 fld 0 0 nil))) (if (not (fx= (ka fr) 2)) k2 (cdr fr))))))))))
+                (let ((fr (fl-walk-kids br hdoc k2 fld 0 0 nil))) (if (not (fx= (lim/lim-ka fr) 2)) k2 (cdr fr))))))))))
 
   ;; --- Pure layout, control, find, and paint-budget helpers (extracted from browser.web_engine_core) ---
   ;; Map compact control kind code `0..7` to canonical `WebControl.kind` string.
@@ -919,8 +909,8 @@
            (e0 (fx= k 3)))
       (cond
 ((fx= k 2)
-(let* ((sr (w12/select-resolve-full nd ctl-id "" fvs ov)) (snxt (kd (kd sr))))
-(vec ctl-id (ka sr) (cat (ka (kd sr)) " v")
+(let* ((sr (w12/select-resolve-full nd ctl-id "" fvs ov)) (snxt (lim/lim-kd (lim/lim-kd sr))))
+(vec ctl-id (lim/lim-ka sr) (cat (lim/lim-ka (lim/lim-kd sr)) " v")
 (if (not (fx= (len snxt) 0)) (cat3 (w12/select-state-key ctl-id) (bytes-byte 1) snxt) (ws/sty-click st)))))
 ((or (fx= k 4) e0)
 (let* ((rad? e0) (nm (ws/gs attrs "name"))
@@ -942,28 +932,28 @@
 (vec ctl-id lv disp (ws/sty-click st)))))))
   ;; True when an inline run has visible content (not only collapsible whitespace; zero allocation).
   (def- run-visible? ((run (list (pair lh/LegacyNode ws/Sty)))) -> bool
-    (cond ((null run) nil) ((not (lim/lim-se? (lh/legacynode-tag (ka (ka run))) "#text")) t)
-          ((let ((t0 (lh/legacynode-text (ka (ka run))))) (fx< (ws/trim-l t0 0 (len t0)) (len t0))) t)
-          ((not (fx= (fxand 8 (ws/sty-flags (kd (hd run)))) 0)) t) (t (run-visible? (tl run)))))
+    (cond ((null run) nil) ((or (fx>= (ws/igq (lim/lim-kd (lim/lim-hd run)) 169 -1) 0) (not (lim/lim-se? (lh/legacynode-tag (lim/lim-ka (lim/lim-ka run))) "#text"))) t)
+          ((let ((t0 (lh/legacynode-text (lim/lim-ka (lim/lim-ka run))))) (fx< (ws/trim-l t0 0 (len t0)) (len t0))) t)
+          ((not (fx= (fxand 8 (ws/sty-flags (lim/lim-kd (lim/lim-hd run)))) 0)) t) (t (run-visible? (lim/lim-tl run)))))
   ;; Shift `PaintFixed` box ranges >= `n0` by `+dk` after under-insertion.
   (def- push-fxs ((xs (list PaintFixed)) (n0 i64) (dk i64) (acc (list PaintFixed))) -> (list PaintFixed)
-    (if (or (null xs) (fx<= (paintfixed-b1 (ka xs)) n0)) (if (fx< n0 0) acc (lim/lim-rev-cat acc xs))
-      (let ((f (ka xs))) (push-fxs (kd xs) n0 dk (cons (fixed-with-yb f (paintfixed-orig-y f) (paintfixed-top-px f) (fx+ (paintfixed-b0 f) dk) (fx+ (paintfixed-b1 f) dk)) acc)))))
+    (if (or (null xs) (fx<= (paintfixed-b1 (lim/lim-ka xs)) n0)) (if (fx< n0 0) acc (lim/lim-rev-cat acc xs))
+      (let ((f (lim/lim-ka xs))) (push-fxs (lim/lim-kd xs) n0 dk (cons (fixed-with-yb f (paintfixed-orig-y f) (paintfixed-top-px f) (fx+ (paintfixed-b0 f) dk) (fx+ (paintfixed-b1 f) dk)) acc)))))
   ;; Shift `PaintClip` box ranges >= `n0` by `+dk` after under-insertion.
   (def- push-clps ((xs (list w12/PaintClip)) (n0 i64) (dk i64) (acc (list w12/PaintClip))) -> (list w12/PaintClip)
-    (if (or (null xs) (fx<= (w12/paintclip-b1 (ka xs)) n0)) (if (fx< n0 0) acc (lim/lim-rev-cat acc xs))
-      (let ((c (ka xs))) (push-clps (kd xs) n0 dk (cons (w12/clip-with-ybh c (w12/paintclip-y c) (w12/paintclip-h c) (fx+ (w12/paintclip-b0 c) dk) (fx+ (w12/paintclip-b1 c) dk)) acc)))))
+    (if (or (null xs) (fx<= (w12/paintclip-b1 (lim/lim-ka xs)) n0)) (if (fx< n0 0) acc (lim/lim-rev-cat acc xs))
+      (let ((c (lim/lim-ka xs))) (push-clps (lim/lim-kd xs) n0 dk (cons (w12/clip-with-ybh c (w12/paintclip-y c) (w12/paintclip-h c) (fx+ (w12/paintclip-b0 c) dk) (fx+ (w12/paintclip-b1 c) dk)) acc)))))
   ;; Shift `AbsLayer` box ranges >= `n0` by `+dk` after under-insertion.
   (def- push-abs ((xs (list w13/AbsLayer)) (n0 i64) (dk i64) (acc (list w13/AbsLayer))) -> (list w13/AbsLayer)
     (cond
-      ((and (not (null xs)) (fx> (w13/abslayer-box-end (ka xs)) n0))
-       (let ((a (ka xs))) (push-abs (kd xs) n0 dk (cons (w13/v13-abs-with-yb a (w13/abslayer-y a) (fx+ (w13/abslayer-box-start a) dk) (fx+ (w13/abslayer-box-end a) dk)) acc))))
+      ((and (not (null xs)) (fx> (w13/abslayer-box-end (lim/lim-ka xs)) n0))
+       (let ((a (lim/lim-ka xs))) (push-abs (lim/lim-kd xs) n0 dk (cons (w13/v13-abs-with-yb a (w13/abslayer-y a) (fx+ (w13/abslayer-box-start a) dk) (fx+ (w13/abslayer-box-end a) dk)) acc))))
       ((fx< n0 0) acc)
       (t (lim/lim-rev-cat acc xs))))
   ;; True when style `st` declares a non-identity CSS 2D `transform`.
-  (def- has-tr? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (fx> (ws/sg0 st "tr_set") 0)))
+  (def- has-tr? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (fx> (ws/ig0 st 132) 0)))
   ;; True when element style `st` introduces opacity strictly less than its parent.
-  (def- own-op? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (let ((e0 (ws/sty-op st))) (fx> (ws/sg st "pop" e0) e0))))
+  (def- own-op? ((st ws/Sty)) -> bool (and (ws/sty-has-box st) (let ((e0 (ws/sty-op st))) (fx> (ws/ig st 145 e0) e0))))
   ;; Select vertical shift (`sdy`, `bdy`, or `0`) from pin classification `pk`.
   (def- pin-dy ((pk i64) (sdy i64) (bdy i64)) -> i64 (cond ((fx= pk 0) sdy) ((fx= pk 2) bdy) (t 0)))
   ;; Pack grid row-span metadata `(r1, rsp, ih)` into one integer.
@@ -974,19 +964,19 @@
       (cond ((or (fx< ac 2) (fx< cbh 0) (and (fx> (fxand acraw 8) 0) (fx< fr 0))) 0) ((fx= ac 2) (lim/lim-fxd fr 2)) ((fx= ac 3) fr) ((or (fx= ac 5) (fx= ac 6)) (ws/pos0 (lim/lim-fxd fr 2))) (t 0))))
   ;; True when `st`'s 2D transform depends on border-box height (`scaleY != 100%`, `%` `translateY`, or multi-op).
   (def- tr-hdep? ((st ws/Sty)) -> bool
-    (let ((ts (if (ws/sty-has-box st) (ws/sg0 st "tr_set") 0))) (and (fx> ts 0) (or (fx= ts 2) (not (fx= (ws/sg0 st "tr_yp") 0)) (not (fx= (ws/sg st "tr_sy" 100) 100))))))
+    (let ((ts (if (ws/sty-has-box st) (ws/ig0 st 132) 0))) (and (fx> ts 0) (or (fx= ts 2) (not (fx= (ws/ig0 st 136) 0)) (not (fx= (ws/ig st 138 100) 100))))))
   ;; True when block element `tg` defers height-dependent 2D `transform` until row fixup.
   (def- tr-defer? ((tg str) (st ws/Sty)) -> bool (and (not (lim/lim-se? tg "hr")) (tr-hdep? st)))
   ;; Stamp lossless CSS `order` DOM tie-breaking sequence ` _dord` onto `its`.
   (def- tag-dord-seq ((its (list (pair lh/LegacyNode ws/Sty))) (j i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
-    (if (null its) (lim/lim-rv acc) (let ((it (ka its))) (tag-dord-seq (kd its) (fx+ j 1) (cons (cons (ka it) (ws/sp (kd it) " _dord" j)) acc)))))
+    (if (null its) (lim/lim-rv acc) (let ((it (lim/lim-ka its))) (tag-dord-seq (lim/lim-kd its) (fx+ j 1) (cons (cons (lim/lim-ka it) (ws/ip (lim/lim-kd it) 162 j)) acc)))))
   ;; One unpremultiplied Porter-Duff src-over channel of `c` (`wa`) over `b` (`wb`) at bit shift `sh`.
   (def- pd-ch ((c i64) (b i64) (sh i64) (wa i64) (wb i64) (den i64)) -> i64
     (fxshl (lim/lim-fxd (fx+ (fx+ (fx* (fxand (fxshr b sh) 255) wb) (fx* (fxand (fxshr c sh) 255) wa)) (fxshr den 1)) den) sh))
   ;; Effective RGBA for `st`: exact Porter-Duff src-over compositing of gradient stop-0 over `bg` when ` __v15_grad` is present.
   (def- bg-or-grad ((st ws/Sty)) -> i64
     (if (or (fx= (ws/sty-disp st) 8) (fx= (ws/sty-disp st) 2)) 0
-        (let* ((gs (ws/svar st " __v15_grad")) (b (ws/sg0 st "bg")))
+        (let* ((gs (ws/smeta st 1)) (b (ws/ig0 st 103)))
           (if (fx= (len gs) 0) b
             (let ((g (w15/v15-parse-gradient gs)))
               (if (null g) b
@@ -1006,13 +996,14 @@
   (def- any-sb? ((cs (vec w12/PaintClip)) (k i64) (nc i64)) -> bool (cond ((fx>= k nc) nil) ((w12/clip-needs-scrollbar? (w12/at-c cs k)) t) (t (any-sb? cs (fx+ k 1) nc))))
   ;; Out-of-line `(get-or (map i64 (list i64)) k nil)` lookup for scrollbar ownership maps.
   (def- sbm-g ((m (map i64 (list i64))) (k i64)) -> (list i64) (let ((v (get m k))) (if (null v) nil v)))
-  ;; Map each owning `AbsLayer` index (or `-1` for normal flow) to its list of scrollbar-bearing clip indices.
+  ;; Map each `AbsLayer` index (or `-1` for normal flow) to the scrollbar-bearing clips `k..0` painted after it: the last layer with the owner's id. The page
+  ;; itself has id -1, and a layer only when it holds floats.
   (def- build-sb-map ((cs (vec w12/PaintClip)) (k i64) (lm (map i64 i64)) (mp (map i64 (list i64)))) -> (map i64 (list i64))
-    (if (fx< k 0) mp (let ((c (w12/at-c cs k))) (build-sb-map cs (fx- k 1) lm (if (not (w12/clip-needs-scrollbar? c)) mp (let* ((lid (w12/paintclip-owner-lid c)) (ow (if (fx< lid 0) -1 (get-or lm lid -1)))) (put mp ow (cons k (sbm-g mp ow)))))))))
+    (if (fx< k 0) mp (let ((c (w12/at-c cs k))) (build-sb-map cs (fx- k 1) lm (if (not (w12/clip-needs-scrollbar? c)) mp (let* ((lid (w12/paintclip-owner-lid c)) (ow (get-or lm (fxand lid 1099511627775) -1))) (put mp ow (cons k (sbm-g mp ow)))))))))
   ;; Charge raster + fx pixel work `px` against `FrameBudget` `bd`, returning `(drop? . bd1)`.
   (def- charge-fx ((bd w15/FrameBudget) (px i64)) -> (pair bool w15/FrameBudget)
-    (let* ((r1 (w15/v15-budget-charge-raster bd px)) (r2 (if (ka r1) (w15/v15-budget-charge-fx (kd r1) px) r1)))
-      (cons (not (ka r2)) (kd r2))))
+    (let* ((r1 (w15/v15-budget-charge-raster bd px)) (r2 (if (lim/lim-ka r1) (w15/v15-budget-charge-fx (lim/lim-kd r1) px) r1)))
+      (cons (not (lim/lim-ka r2)) (lim/lim-kd r2))))
   ;; Charge one V15 gradient box against `FrameBudget` `bd`, returning `(drop? . bd1)`.
   (def- plan-fx-grad-step ((bd w15/FrameBudget) (bx0 i64) (by0 i64) (bw0 i64) (bh0 i64) (q i64) (w i64) (h i64)) -> (pair bool w15/FrameBudget)
     (let* ((x0 (ws/clampi (scq bx0 q) 0 w)) (y0 (ws/clampi (scq by0 q) 0 h)))
@@ -1025,4 +1016,7 @@
                (oa (ws/imax (if (fx>= ox 0) ox (fx- 0 ox)) (if (fx>= oy 0) oy (fx- 0 oy)))))
           (if (fx= (vs/sec-css-shadow-ok 1 (w15/cssshadow-blur sv) (w15/cssshadow-spread sv) oa (fx+ sh-cnt 1)) 1)
             (charge-fx bd (w15/v15-shadow-work-px (scq bx0 q) (scq by0 q) (scq bw0 q) (scq bh0 q) sv 0 0 w h))
-            (cons t bd)))))))
+            (cons t bd))))))
+  ;; Locate list cell `xs` against the persistent range `(tl, hi]`: `0` range done, `1` above the range, `2` inside it.
+  (def- (mc-at a) ((xs (list a)) (hi (list a)) (tl (list a)) (on? bool)) -> i64
+    (cond ((or (null xs) (if on? (eq xs tl) (and (eq hi tl) (eq xs hi)))) 0) ((or on? (eq xs hi)) 2) (t 1))))
