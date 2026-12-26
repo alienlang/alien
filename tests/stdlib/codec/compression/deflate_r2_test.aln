@@ -47,6 +47,21 @@
            (rec (cat long96 tag ",\"m\":\"" m28 m28 "\",\"end\":" (str (fxand i 63)) "}\n")))
       (gen-m1-db25 (fx+ i 1) n (strbuf-push-str! sb rec)))))
 
+;; Fills sb with n pseudo-random bytes from linear congruential state st.
+(def- gen-noise ((n i64) (st i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (gen-noise (fx- n 1) nx (strbuf-push-str! sb (bytes-byte (fxand (fxshr nx 16) 255)))))))
+
+;; Generates one to three literals then a match of each length 17..258 out of base, covering every copy tier of the
+;; Mode 1 loop. Literals drawn from few values share one short code (dominant length); every 9th draws from 64 values.
+(def- gen-m1-tiers ((base str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((ln (fx+ 17 (fxmod (fx* i 37) 242))) (off (fxmod (fx* i 101) (fx- (len base) 258)))
+           (lit (bytes-byte (if (fx= (fxmod i 9) 0) (fx+ 128 (fxand (fx* i 29) 63)) (fx+ 48 (fxand (fx* i 5) 7))))))
+      (gen-m1-tiers base (fx+ i 1) n
+                    (strbuf-push-str! (strbuf-push-str! sb (rep lit (fx+ 1 (fxmod i 3)))) (sub base off (fx+ off ln)))))))
+
 ;; Generates mixed binary + short-dist (dist 4..16, overlap ln 5..32) data exercising Mode 2 dup-w! & unfused arms.
 (def- gen-m2-short ((i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
@@ -132,9 +147,10 @@
            (s4 (replay-copy s3 100 38)))
       (replay-m1-db25 s4 (fx- k 1)))))
 
-;; Builds a handcrafted Mode 1 BTYPE=2 bitstream + expected plaintext (128 + reps*76 + 38 B, plus 4 B stored tail if !fin).
+;; Builds a handcrafted Mode 1 BTYPE=2 bitstream + expected plaintext (seed*4 + reps*76 + 38 B, plus 4 B stored tail if !fin).
+;; seed=32 gives every match enough history. seed=0 makes the first match reach before the output start (invalid).
 ;; With reps=140 fin=t (rem-in >= 512) or fin=nil (BFINAL=0, prev-bout=-1), dyn-small? is false so Mode 1 fused-run-block! runs.
-(def- make-m1-db25-stream ((reps i64) (fin bool)) -> (pair str str)
+(def- make-m1-db25-stream ((seed i64) (reps i64) (fin bool)) -> (pair str str)
   (let* (;; Header: BFINAL=fin, BTYPE=2 (10b), HLIT=274-257=17, HDIST=14-1=13, HCLEN=19-4=15.
          (b0 (bw-put (bw-put (bw-put (bw-put (bw-put (make-bitw "" 0 0) (if fin 1 0) 1) 2 2) 17 5) 13 5) 15 4))
          ;; CL order: 16,17,18, 0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 (8 active CL syms with len=3: 8 * 1/8 = 1).
@@ -162,8 +178,8 @@
          ;; Dist lengths (14 total): 0..8 (9 zeros: sym 17 + 6), 9: 1, 10..12 (3 zeros: sym 17 + 0), 13: 1.
          (b10 (bw-put (bw-put (bw-put b9 (rev-bits 6 3 0) 3) 6 3) (rev-bits 1 3 0) 3))
          (b11 (bw-put (bw-put (bw-put b10 (rev-bits 6 3 0) 3) 0 3) (rev-bits 1 3 0) 3))
-         ;; Payload: 32*4 = 128B ABCD seed + reps iterations (each 76B) + tail db=25 matches (38B) + EOB.
-         (b12 (emit-m1-seed b11 32))
+         ;; Payload: seed*4 B of ABCD + reps iterations (each 76B) + tail db=25 matches (38B) + EOB.
+         (b12 (emit-m1-seed b11 seed))
          (b13 (emit-m1-db25-tokens b12 reps))
          ;; Final tail tokens (decoded by tail-step! in the final <= 8 B of bitstream or when lim - 264 <= olen):
          ;;   'C'(010), match ln=11 dist=29 (sym 265: 101 + eb 0 + dsym 9: 0 + deb 4),
@@ -179,9 +195,82 @@
                        (ba (if (fx> pad 0) (bw-put bh 0 pad) bh)))
                   (bw-put (bw-put ba 4 16) 65531 16))))
          (wire (if fin (bw-done b18) (cat (bw-done b18) "TAIL")))
-         (plain0 (replay-m1-db25 (rep "ABCD" 32) reps))
+         (plain0 (if (fx= seed 0) "" (replay-m1-db25 (rep "ABCD" seed) reps)))
          (plain (if fin plain0 (cat plain0 "TAIL"))))
     (cons wire plain)))
+
+;; Canonical Huffman code of symbol s with length l: every shorter code spans 2^(l - len) codes of length l.
+(def- canon-code ((lens str) (s i64) (l i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len lens)) acc
+    (let ((li (byte lens i)))
+      (canon-code lens s l (fx+ i 1)
+                  (cond ((fx= li 0) acc) ((fx< li l) (fx+ acc (fxshl 1 (fx- l li))))
+                        ((and (fx= li l) (fx< i s)) (fx+ acc 1)) (t acc))))))
+
+;; Emits symbol s of the canonical code described by the length string lens.
+(def- bw-sym ((bw BitW) (lens str) (s i64)) -> BitW
+  (let ((l (byte lens s))) (bw-put bw (rev-bits (canon-code lens s l 0 0) l 0) l)))
+
+;; Emits code lengths lens[i..] with a flat 4-bit code-length code.
+(def- bw-lens ((bw BitW) (lens str) (i i64)) -> BitW
+  (if (fx>= i (len lens)) bw (bw-lens (bw-put bw (rev-bits (byte lens i) 4 0) 4) lens (fx+ i 1))))
+
+;; Steps the 31-bit linear congruential generator.
+(def- lcg ((st i64)) -> i64 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Emits length symbol s (257..273) with extra bits from x and returns the match length.
+(def- far-len ((bw BitW) (ll str) (s i64) (x i64)) -> (pair BitW i64)
+  (let* ((eb (cond ((fx< s 265) 0) ((fx< s 269) 1) ((fx< s 273) 2) (t 3)))
+         (lx (fxand x (fx- (fxshl 1 eb) 1)))
+         (base (cond ((fx= eb 0) (fx- s 254)) ((fx= eb 1) (fx+ 11 (fxshl (fx- s 265) 1)))
+                     ((fx= eb 2) (fx+ 19 (fxshl (fx- s 269) 2))) (t 35))))
+    (cons (bw-put (bw-sym bw ll s) lx eb) (fx+ base lx))))
+
+;; Emits distance symbol d (3 or 26..29) with extra bits from x and returns the distance.
+(def- far-dist ((bw BitW) (dl str) (d i64) (x i64)) -> (pair BitW i64)
+  (let* ((deb (cond ((fx= d 3) 0) ((fx< d 28) 12) (t 13)))
+         (dx (fxand x (fx- (fxshl 1 deb) 1)))
+         (base (cond ((fx= d 3) 4) ((fx= d 26) 8193) ((fx= d 27) 12289) ((fx= d 28) 16385) (t 24577))))
+    (cons (bw-put (bw-sym bw dl d) dx deb) (fx+ base dx))))
+
+;; Emits one match and appends its bytes to cur. q = 0 selects distance 4, and q = 1..7 a distance of 8193..32768.
+(def- far-match ((ll str) (dl str) (s i64) (x i64) (y i64) (bw BitW) (cur str)) -> (pair BitW str)
+  (let* ((q (fxand (fxshr x 16) 7))
+         (m (far-len bw ll s (fxshr x 20)))
+         (dp (far-dist (car m) dl (cond ((fx= q 0) 3) ((fx= q 1) 29) (t (fx+ 25 (fxshr q 1)))) (fxshr y 16)))
+         (ln (cdr m)) (p (fx- (len cur) (cdr dp))))
+    (cons (car dp) (if (fx= q 0) (replay-copy cur 4 ln) (cat cur (sub cur p (fx+ p ln)))))))
+
+;; Emits one random token (half literals, half matches) from generator state n1 and appends its bytes to the plaintext.
+(def- far-token ((ll str) (dl str) (n1 i64) (r (pair BitW str))) -> (pair BitW str)
+  (let ((v (fxshr n1 17)) (n2 (lcg n1)))
+    (if (fx= (fxand (fxshr n1 16) 1) 0)
+      (cons (bw-sym (car r) ll (fxmod v 191)) (cat (cdr r) (bytes-byte (fxmod v 191))))
+      (far-match ll dl (fx+ 257 (fxmod v 17)) n2 (lcg n2) (car r) (cdr r)))))
+
+;; Emits k random tokens and their plaintext. Far matches have 12 or 13 extra bits, so two fused ones consume up to
+;; 44 bits. One match in eight has distance 4, which leaves the fast loop and re-enters it.
+(def- far-tokens ((ll str) (dl str) (k i64) (st i64) (r (pair BitW str))) -> (pair BitW str)
+  (if (fx<= k 0) r
+    (far-tokens ll dl (fx- k 1) (lcg (lcg (lcg st))) (far-token ll dl (lcg st) r))))
+
+;; Builds a stored block of 33000 bytes and a Mode 1 block whose 191 literals and EOB all have length kl (the dominant literal
+;; length), with lengths a for symbols 257..264, b for 265..272 and 4 for 273. Returns wire and plaintext.
+(def- make-far-stream ((kl i64) (a i64) (b i64) (k i64)) -> (pair str str)
+  (let* ((hist (rep (gen-noise 3000 kl (strbuf-new 3000)) 11))
+         (z65 (rep (bytes-byte 0) 65))
+         (ll (cat (rep (bytes-byte kl) 191) z65 (bytes-byte kl) (rep (bytes-byte a) 8) (rep (bytes-byte b) 8) (bytes-byte 4)
+                  (rep (bytes-byte 0) 12)))
+         (dl (cat (sub z65 0 3) (bytes-byte 3) (sub z65 0 22) (rep (bytes-byte 2) 3) (bytes-byte 3)))
+         ;; BFINAL=1, BTYPE=2, HLIT=29, HDIST=29, HCLEN=15, then 3-bit lengths: 0 for symbols 16..18 and 4 for 0..15.
+         (b0 (bw-put (bw-put (bw-put (bw-put (bw-put (make-bitw "" 0 0) 5 3) 29 5) 29 5) 15 4) 0 9))
+         (b1 (bw-put (bw-put b0 613566756 30) 149796 18))
+         (r (far-tokens ll dl k 1 (cons (bw-lens (bw-lens b1 ll 0) dl 0) hist))))
+    (cons (cat (bytes-byte 0) (bytes-u32 2132246760) hist (bw-done (bw-sym (car r) ll 256))) (cdr r))))
+
+;; Decodes a far-distance stream for one dominant literal length through all three inflate APIs.
+(def- far-ok? ((kl i64) (a i64) (b i64) (cx z/DeflateCtx)) -> bool
+  (let ((s (make-far-stream kl a b 4000))) (raw-inf3-ok? (car s) (cdr s) cx)))
 
 ;; Verifies raw inflate across all 3 public APIs (string, -into! with slack & exact lim, -into-ctx!).
 (def- raw-inf3-ok? ((wire str) (plain str) (cx z/DeflateCtx)) -> bool
@@ -259,12 +348,18 @@
          ((o2 !u8-vec) (z/deflate-decompress-into-ctx! trunc 0 (len trunc) (u8-vec-make 4096 0) 65536 cx)))
     (and s-err (fx< (z/deflate-into-len o1) 0) (fx< (z/deflate-into-len o2) 0))))
 
+;; Checks that a match reaching before the output start, right after a dominant-length literal, is a clean error.
+(def- far-dist-rejected? ((wire str) (cx z/DeflateCtx)) -> bool
+  (let* ((s-err (match (z/deflate-decompress wire) ((res/Ok _) nil) ((res/Err _) t)))
+         ((o1 !u8-vec) (z/deflate-decompress-into-ctx! wire 0 (len wire) (u8-vec-make 65536 0) 65536 cx)))
+    (and s-err (fx= (z/deflate-into-len o1) -9))))
+
 ;; Runs all R2 regression and adversarial checks.
 (def- run-all () -> Tally
   (let* ((cx (z/deflate-fixed-ctx))
          (t0 (make-tally nil 0))
-         (m1-hot (make-m1-db25-stream 140 t))
-         (m1-tail (make-m1-db25-stream 1 nil))
+         (m1-hot (make-m1-db25-stream 32 140 t))
+         (m1-tail (make-m1-db25-stream 32 1 nil))
          (txt64 (gen-text 0 65536 42 (strbuf-new 66000)))
          (txt1m (cat (rep txt64 16) (sub txt64 0 4096)))
          (m1-json (gen-m1-db25 0 600 (strbuf-new 120000)))
@@ -286,8 +381,17 @@
                     (and (level-roundtrip-ok? rle-mix 1 cx) (level-roundtrip-ok? rle-mix 6 cx)) t7))
          (t9 (check "r2-l1-edge-lengths-0..64" (l1-edge-sweep? txt64 0 64 cx) t8))
          (t10 (check "r2-l1-edge-lengths-256..270" (l1-edge-sweep? txt64 256 270 cx) t9))
-         (t11 (check "r2-l1-emit-long-tail-sweep" (l1-tail-boundary-ok? txt64 cx) t10)))
-    t11))
+         (t11 (check "r2-l1-emit-long-tail-sweep" (l1-tail-boundary-ok? txt64 cx) t10))
+         (tiers (gen-m1-tiers (gen-noise 2048 7 (strbuf-new 2048)) 0 4000 (strbuf-new 700000)))
+         (t12 (check "r2-m1-copy-tiers-and-literal-runs"
+                     (and (level-roundtrip-ok? tiers 1 cx) (level-roundtrip-ok? tiers 6 cx)
+                          (level-roundtrip-ok? tiers 9 cx)) t11))
+         (t13 (check "r2-m1-far-dist-after-literal"
+                     (far-dist-rejected? (car (make-m1-db25-stream 0 140 t)) cx) t12))
+         (t14 (check "r2-m1-far-matches-kl8" (far-ok? 8 6 7 cx) t13))
+         (t15 (check "r2-m1-far-matches-kl9" (far-ok? 9 4 7 cx) t14))
+         (t16 (check "r2-m1-far-matches-kl10" (far-ok? 10 4 5 cx) t15)))
+    t16))
 
 ;; Formats failed check labels into a single space-separated string.
 (def- fmt-fails ((xs (list str)) (acc str)) -> str

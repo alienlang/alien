@@ -3170,13 +3170,13 @@
       ("deflate l1 w6 regime-transition (900K A + 2.2M hex + 900K A) ratio <= 1.4MB & roundtrip"
        (and (fx> (len reg-cs) 0) (fx<= (len reg-cs) 1400000) (zl-into-ok? reg-cs 0 5000000 reg-s))))))
 
-;; Emits k rounds of Mode-1 fused/unfused matches covering: Lit->Match fused ln=200 (copy-long-zmm! >192),
-;; lm-cont fused ln=150 dist=40 (copy-long-zmm! 129..192 & lm-cont dist<64), Lit->Match fused ln=140 dist=40 (dist<64),
-;; 11/12-bit secondary distances (d_sym 16..17, even ex=14), unfused ln=258 (copy-long-zmm! 4B tail), and unfused dist=17..20.
+;; Emits k rounds of Mode-1 fused/unfused matches covering: Lit->Match fused ln=200 (copy-match! >192),
+;; lm-match fused ln=150 dist=40 (copy-match! 129..192 & lm-match dist<64), Lit->Match fused ln=140 dist=40 (dist<64),
+;; 11/12-bit secondary distances (d_sym 16..17, even ex=14), unfused ln=258 (copy-match! 4B tail), and unfused dist=17..20.
 (def- w7-m1-mats ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
   (if (fx<= k 0) st
     (let* (;; Lit->Match FUSED (lu=4+5=9, dl=2 -> tot=11<=11): ln=200 (>192), dist=75 (sym 283, d_sym 12)
-           ;; lm-cont FUSED (lu=4+4=8, dl=3 -> tot=11<=11): ln=130 (129..192), dist=40 (32..63; sym 280 eb=4, d_sym 10)
+           ;; lm-match FUSED (lu=4+4=8, dl=3 -> tot=11<=11): ln=130 (129..192), dist=40 (32..63; sym 280 eb=4, d_sym 10)
            (s2 (w6-mats! (w6-push-lits st ll '(10)) ll dt (283 5 5 12 5 10 200 75) (280 4 15 10 4 7 130 40)))
            ;; Lit->Match FUSED (lu=8, dl=3 -> tot=11<=11) + unfused ln=258/12 sec dist + dist=20/17
            (s7 (w6-mats! (w6-push-lits s2 ll '(11)) ll dt
@@ -3246,7 +3246,7 @@
          (c1 (raw-comp-into s 6 120000)))
     (and (fx> (len c1) 0) (raw-into-ok? c1 103000 200000 s) (raw-ok (z/deflate-compress-level s 6) s))))
 
-;; Wave-7 regressions: Mode-1 fused copy-long-zmm! (129..192 & >192, dist 32..63 on Lit->Match & lm-cont),
+;; Wave-7 regressions: Mode-1 fused copy-match! (129..192 & >192, dist 32..63 on Lit->Match & lm-match),
 ;; 11/12-bit secondary distances, unfused dist=17..20 & ln=258, Mode-0 fused dist=17..29, and L6 ring-wrap boundary.
 (def- t-fused-inf-w7-regress ((tl Tally)) -> Tally
   (let* ((b1 (w7-build-m1-sec)) (raw (w6blk-raw b1)) (exp (w6blk-exp b1))
