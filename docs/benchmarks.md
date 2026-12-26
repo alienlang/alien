@@ -1401,110 +1401,114 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
       - Pure-Alien A100 core ML kernels ([`results_a100_p1b_pure_aln.json`](../bench/ml/results/results_a100_p1b_pure_aln.json)): **51/54 WIN**, `3` ties, `0` Active WIP; Hopper PR1 ops ([`results_h100_pr1_ops.json`](../bench/ml/results_h100_pr1_ops.json)): **23/24 WIN**, `1` tie, `0` Active WIP.
   - **[AlienDW-GPU Pure-Alien `.aln -> PTX` matrix](designs/ml/alien-dw-pure-aln-gpu-design.md) (A100 `sm_80` and H100 `sm_90`, provisional):**
     - At a Glance (relative gains across both GPUs):
-      - vs CUB 12.8 filters: **1.15x-1.87x** faster.
-      - vs CUB 12.8 radix sort: near parity, **1.3%-4.2%** faster.
-      - vs CUB 12.8 TPC-H Q6: **1.77x-1.98x** faster.
-      - vs PyTorch joins: **1.89x-4.09x** faster.
-      - vs hand-written PyTorch group-by with five aggregates: **1.60x-79.57x** faster.
-      - vs FAISS GPU exact `FP32` search: **2.44x-11.16x** faster.
-      - vs FAISS GPU exact `FP16` search: **2.69x-3.70x** faster.
-      - vs FAISS GPU IVF-PQ at equal Recall@10: **1.37x-3.61x** faster.
-      - vs FAISS GPU CAGRA on A100: **1.15x slower** by median latency, at higher recall (Active WIP).
+      - vs CUB 12.8 filters: **1.14x-1.91x** faster.
+      - vs CUB 12.8 radix sort: near parity, **1.4%-4.3%** faster.
+      - vs CUB 12.8 TPC-H Q6: **1.76x-1.97x** faster.
+      - vs PyTorch joins: **1.90x-4.09x** faster.
+      - vs hand-written PyTorch group-by with five aggregates: **1.56x-79.89x** faster.
+      - vs FAISS GPU exact `FP32` search: **2.44x-11.13x** faster.
+      - vs FAISS GPU exact `FP16` search: **2.69x-3.00x** faster.
+      - vs FAISS GPU IVF-PQ at equal Recall@10: **1.40x-3.59x** faster.
+      - vs FAISS GPU CAGRA at one fixed setting: **2.19x-2.33x** faster, with higher Recall@10.
     - Scope and limits:
       - Raw data: [A100 JSON](../bench/dw/results_a100_dw_pure_aln.json) and [H100 JSON](../bench/dw/results_h100_dw_pure_aln.json); [harness](../bench/dw/bench_dw_gpu_rivals_pt_faiss.py) and [Alien benchmark](../bench/dw/bench_dw_gpu_pure_aln.aln).
-      - Both captures are marked `provisional_offline_host_pytorch`.
-      - Each GPU has 27 scored cells with the paired 95% CI above parity, plus one graph ANN comparison that is not scored.
-      - Times are medians over all samples. Speed ratios (other than graph ANN, labeled separately) are paired block geometric means of rival/Alien time, so they can differ from the quotient of the two medians.
+      - Both captures are marked `provisional_offline_host_pytorch`. They rerun all 28 cells and were checked in with [`8a10e18c88`](https://github.com/alienlang/alien/commit/8a10e18c8871898d735698366546e32c5be387ca). The recorded harness hash matches that commit.
+      - Each GPU has 28 scored cells. The paired 95% CI is above parity in every cell.
+      - Times are medians over all samples. Speed ratios are paired block geometric means of rival/Alien time, so they can differ from the quotient of the two medians.
       - PyTorch rivals are tensor code written in the harness, not a database engine. These captures do not measure cuDF.
       - Sample counts per block vary from 2 to 30; see `samples_per_block` in the JSON.
       - Exact `FP16`, exact cosine and graph ANN have different `index_sha256` values on the two GPUs, so do not treat those cells as a same-fixture A100-to-H100 comparison.
       - IVF-PQ Recall@10 is low (`0.166` L2, `0.101` inner product) for both engines, so it does not describe a high-recall operating point.
-      - Graph ANN searches the same graph with different algorithms. Its recall gate only requires Alien not to trail by more than `0.005`; recall is not matched, despite the JSON label `MATCHED_RECALL_COMPARISON`.
+      - Graph ANN compares two search algorithms on the same graph, vectors and queries:
+        - Alien runs three searches per query in parallel and merges them. FAISS runs with `itopk_size = 64` and `search_width = 1`. Other FAISS settings were not tested, so this is not a full speed and recall comparison.
+        - A win requires Alien's mean Recall@10 to be at least as high as FAISS's and the paired 95% CI to be above parity. Recall is not matched, despite the JSON label `MATCHED_RECALL_COMPARISON`.
+        - Recall@10 is low for both engines (about `0.25` vs `0.18`), so this is not a high-recall operating point.
+        - FAISS builds a new graph for each run, so do not compare these times or recall values with earlier captures.
     - Measured medians (Alien vs rival):
       - Filter 100M `i32`, 50% selected, vs CUB 12.8:
-        - A100: `0.511 ms` vs `0.811 ms`, **1.58x** faster
-        - H100: `0.338 ms` vs `0.511 ms`, **1.51x** faster
+        - A100: `0.505 ms` vs `0.811 ms`, **1.61x** faster
+        - H100: `0.341 ms` vs `0.510 ms`, **1.50x** faster
       - Filter 100M `i32`, 10% selected, vs CUB 12.8:
-        - A100: `0.416 ms` vs `0.777 ms`, **1.87x** faster
-        - H100: `0.273 ms` vs `0.484 ms`, **1.77x** faster
+        - A100: `0.406 ms` vs `0.777 ms`, **1.91x** faster
+        - H100: `0.275 ms` vs `0.484 ms`, **1.76x** faster
       - Filter 50M `f64`, 50% selected, vs CUB 12.8:
-        - A100: `0.416 ms` vs `0.524 ms`, **1.26x** faster
-        - H100: `0.289 ms` vs `0.331 ms`, **1.15x** faster
+        - A100: `0.414 ms` vs `0.524 ms`, **1.27x** faster
+        - H100: `0.290 ms` vs `0.331 ms`, **1.14x** faster
       - Filter 50M nullable `i32`, vs CUB 12.8:
-        - A100: `0.273 ms` vs `0.412 ms`, **1.51x** faster
-        - H100: `0.181 ms` vs `0.262 ms`, **1.44x** faster
+        - A100: `0.269 ms` vs `0.412 ms`, **1.53x** faster
+        - H100: `0.182 ms` vs `0.261 ms`, **1.43x** faster
       - Radix sort 50M `u32` pairs, vs CUB 12.8:
-        - A100: `2.662 ms` vs `2.701 ms`, **1.3%** faster
-        - H100: `1.936 ms` vs `1.999 ms`, **3.3%** faster
+        - A100: `2.661 ms` vs `2.701 ms`, **1.4%** faster
+        - H100: `1.919 ms` vs `1.993 ms`, **3.8%** faster
       - Radix sort 25M `u64` pairs, vs CUB 12.8:
-        - A100: `5.052 ms` vs `5.153 ms`, **1.9%** faster
-        - H100: `3.557 ms` vs `3.706 ms`, **4.2%** faster
+        - A100: `5.062 ms` vs `5.155 ms`, **1.8%** faster
+        - H100: `3.547 ms` vs `3.700 ms`, **4.3%** faster
       - Radix sort 50M `f32`/`u32` pairs, vs CUB 12.8:
-        - A100: `2.580 ms` vs `2.655 ms`, **2.6%** faster
-        - H100: `1.872 ms` vs `1.911 ms`, **2.1%** faster
+        - A100: `2.569 ms` vs `2.654 ms`, **3.3%** faster
+        - H100: `1.860 ms` vs `1.911 ms`, **2.7%** faster
       - Top-64 of 10M `f32`, vs PyTorch:
-        - A100: `0.247 ms` vs `0.432 ms`, **1.73x** faster
-        - H100: `0.164 ms` vs `0.256 ms`, **1.56x** faster
+        - A100: `0.242 ms` vs `0.430 ms`, **1.77x** faster
+        - H100: `0.163 ms` vs `0.276 ms`, **1.69x** faster
       - Inner join 60M x 1M, vs PyTorch sort/search:
-        - A100: `3.667 ms` vs `8.563 ms`, **2.33x** faster
-        - H100: `1.924 ms` vs `5.484 ms`, **2.85x** faster
+        - A100: `3.671 ms` vs `8.540 ms`, **2.33x** faster
+        - H100: `1.906 ms` vs `5.541 ms`, **2.90x** faster
       - Left outer join 60M x 1M, vs PyTorch sort/search:
-        - A100: `3.712 ms` vs `8.546 ms`, **2.30x** faster
-        - H100: `1.956 ms` vs `5.593 ms`, **2.86x** faster
+        - A100: `3.713 ms` vs `8.538 ms`, **2.30x** faster
+        - H100: `1.941 ms` vs `5.660 ms`, **2.92x** faster
       - Semi join 60M x 1M, vs PyTorch sort/search:
-        - A100: `2.525 ms` vs `7.720 ms`, **3.05x** faster
-        - H100: `1.478 ms` vs `4.874 ms`, **3.30x** faster
+        - A100: `2.542 ms` vs `7.693 ms`, **3.03x** faster
+        - H100: `1.485 ms` vs `4.931 ms`, **3.32x** faster
       - Inner join 60M x 15M, vs PyTorch sort/search:
-        - A100: `8.695 ms` vs `35.535 ms`, **4.09x** faster
-        - H100: `6.521 ms` vs `12.332 ms`, **1.89x** faster
+        - A100: `8.695 ms` vs `35.522 ms`, **4.09x** faster
+        - H100: `6.505 ms` vs `12.362 ms`, **1.90x** faster
       - Group-by 100M `f64`, 16 groups, vs PyTorch:
-        - A100: `4.930 ms` vs `268.145 ms`, **54.38x** faster
-        - H100: `2.560 ms` vs `138.088 ms`, **54.15x** faster
+        - A100: `4.913 ms` vs `268.074 ms`, **54.58x** faster
+        - H100: `2.547 ms` vs `137.936 ms`, **54.38x** faster
       - Group-by 100M, 100K Zipf groups, vs PyTorch:
-        - A100: `19.996 ms` vs `187.305 ms`, **9.37x** faster
-        - H100: `14.915 ms` vs `82.844 ms`, **5.56x** faster
+        - A100: `19.963 ms` vs `187.001 ms`, **9.36x** faster
+        - H100: `15.006 ms` vs `82.694 ms`, **5.51x** faster
       - Group-by 50M, 10M groups, vs PyTorch:
-        - A100: `25.124 ms` vs `130.148 ms`, **5.18x** faster
-        - H100: `19.066 ms` vs `30.484 ms`, **1.60x** faster
+        - A100: `25.126 ms` vs `129.985 ms`, **5.17x** faster
+        - H100: `19.073 ms` vs `29.708 ms`, **1.56x** faster
       - Multi-aggregate group-by 50M `i64`, 16 groups, vs PyTorch:
-        - A100: `2.472 ms` vs `175.308 ms`, **70.94x** faster
-        - H100: `1.284 ms` vs `102.145 ms`, **79.57x** faster
+        - A100: `2.467 ms` vs `175.342 ms`, **71.11x** faster
+        - H100: `1.276 ms` vs `101.991 ms`, **79.89x** faster
       - TPC-H Q6 60M, vs CUB 12.8:
-        - A100: `0.810 ms` vs `1.431 ms`, **1.77x** faster
-        - H100: `0.542 ms` vs `1.072 ms`, **1.98x** faster
+        - A100: `0.810 ms` vs `1.431 ms`, **1.76x** faster
+        - H100: `0.544 ms` vs `1.072 ms`, **1.97x** faster
       - TPC-H Q1 60M, vs PyTorch:
-        - A100: `5.547 ms` vs `239.722 ms`, **43.19x** faster
-        - H100: `3.322 ms` vs `189.063 ms`, **56.92x** faster
+        - A100: `5.548 ms` vs `239.706 ms`, **43.17x** faster
+        - H100: `3.421 ms` vs `189.226 ms`, **55.34x** faster
       - TPC-H Q9 60M, vs PyTorch:
-        - A100: `4.651 ms` vs `27.960 ms`, **6.01x** faster
-        - H100: `2.623 ms` vs `21.379 ms`, **8.15x** faster
+        - A100: `4.657 ms` vs `27.960 ms`, **6.00x** faster
+        - H100: `2.653 ms` vs `21.374 ms`, **8.05x** faster
       - Jagged-feature preprocessing 1M, vs PyTorch:
-        - A100: `0.489 ms` vs `3.496 ms`, **7.14x** faster
-        - H100: `0.291 ms` vs `2.666 ms`, **9.16x** faster
+        - A100: `0.492 ms` vs `3.495 ms`, **7.09x** faster
+        - H100: `0.291 ms` vs `2.667 ms`, **9.16x** faster
       - DLPack zero-copy pipe, vs PyTorch:
-        - A100: `0.095 ms` vs `0.168 ms`, **1.78x** faster
+        - A100: `0.095 ms` vs `0.168 ms`, **1.77x** faster
         - H100: `0.070 ms` vs `0.126 ms`, **1.80x** faster
       - Exact L2 `FP32`, 1M x 128, Q=1, vs FAISS GPU:
-        - A100: `0.713 ms` vs `4.655 ms`, **6.52x** faster; Recall@10 `1.000` vs `1.000`
-        - H100: `0.331 ms` vs `3.698 ms`, **11.16x** faster; Recall@10 `1.000` vs `1.000`
+        - A100: `0.711 ms` vs `4.653 ms`, **6.55x** faster; Recall@10 `1.000` vs `1.000`
+        - H100: `0.331 ms` vs `3.690 ms`, **11.13x** faster; Recall@10 `1.000` vs `1.000`
       - Exact L2 `FP32`, 1M x 128, Q=64, vs FAISS GPU:
-        - A100: `2.213 ms` vs `5.401 ms`, **2.44x** faster; Recall@10 `1.000` vs `1.000`
-        - H100: `0.932 ms` vs `4.086 ms`, **4.38x** faster; Recall@10 `1.000` vs `1.000`
+        - A100: `2.214 ms` vs `5.401 ms`, **2.44x** faster; Recall@10 `1.000` vs `1.000`
+        - H100: `0.931 ms` vs `4.091 ms`, **4.39x** faster; Recall@10 `1.000` vs `1.000`
       - Exact L2 `FP16`, 1M x 128, Q=1024, vs FAISS GPU:
-        - A100: `8.178 ms` vs `21.986 ms`, **2.69x** faster; Recall@10 `1.000` vs `0.999609`
-        - H100: `5.047 ms` vs `19.719 ms`, **3.70x** faster; Recall@10 `1.000` vs `0.999902`
+        - A100: `8.176 ms` vs `21.933 ms`, **2.69x** faster; Recall@10 `1.000` vs `0.999609`
+        - H100: `5.045 ms` vs `15.176 ms`, **3.00x** faster; Recall@10 `1.000` vs `0.999902`
       - Exact cosine `BF16`, 980K x 768, Q=64, vs PyTorch:
-        - A100: `2.038 ms` vs `3.552 ms`, **1.75x** faster; Recall@10 `1.000` vs `0.990625`
-        - H100: `1.277 ms` vs `2.422 ms`, **1.89x** faster; Recall@10 `1.000` vs `0.995313`
+        - A100: `2.041 ms` vs `3.564 ms`, **1.74x** faster; Recall@10 `1.000` vs `0.990625`
+        - H100: `1.272 ms` vs `2.423 ms`, **1.90x** faster; Recall@10 `1.000` vs `0.995313`
       - IVF-PQ L2, 1M x 128, Q=64, vs FAISS GPU:
-        - A100: `0.340 ms` vs `0.499 ms`, **1.48x** faster; Recall@10 `0.165625` vs `0.165625`
-        - H100: `0.184 ms` vs `0.251 ms`, **1.37x** faster; Recall@10 `0.165625` vs `0.165625`
+        - A100: `0.335 ms` vs `0.498 ms`, **1.48x** faster; Recall@10 `0.165625` vs `0.165625`
+        - H100: `0.183 ms` vs `0.256 ms`, **1.40x** faster; Recall@10 `0.165625` vs `0.165625`
       - IVF-PQ inner product, 1M x 128, Q=1024, vs FAISS GPU:
-        - A100: `0.921 ms` vs `2.751 ms`, **2.98x** faster; Recall@10 `0.100879` vs `0.100879`
-        - H100: `0.454 ms` vs `1.639 ms`, **3.61x** faster; Recall@10 `0.100879` vs `0.100879`
-      - Graph ANN, 1M x 128, Q=64, vs FAISS GPU CAGRA (not scored):
-        - A100: `0.537 ms` vs `0.465 ms`, Alien **1.15x slower** by medians (paired rival/Alien `0.867`, 95% CI `0.854-0.884`); Recall@10 `0.298438` vs `0.195312` (Active WIP)
-        - H100: `0.421 ms` vs `1.143 ms`, Alien 2.72x faster by medians (paired `3.32x`, wide 95% CI `1.93-5.70`); Recall@10 `0.309375` vs `0.185938`
+        - A100: `0.925 ms` vs `2.752 ms`, **2.97x** faster; Recall@10 `0.100879` vs `0.100879`
+        - H100: `0.456 ms` vs `1.640 ms`, **3.59x** faster; Recall@10 `0.100879` vs `0.100879`
+      - Graph ANN, 1M x 128, Q=64, vs FAISS GPU CAGRA:
+        - A100: `0.214 ms` vs `0.477 ms`, **2.19x** faster; Recall@10 `0.256250` vs `0.182813` (paired 95% CI for speed `2.15x-2.25x`)
+        - H100: `0.154 ms` vs `0.358 ms`, **2.33x** faster; Recall@10 `0.253125` vs `0.178125` (paired 95% CI for speed `2.32x-2.33x`)
   - **[`AlienDW-GPU`](designs/ml/alien-dw-gpu-design.md) (`sm_80`+`sm_90a`, `0` `.cu`/`.cuh` files, `76/76`
     0-spill PTX 7.8/8.5, `16/16` Gate-M split-alloc `compute-sanitizer` runs clean, `0/0/0/0` Layer-1+CUPTI
     Gate-Z in unified 3/3 cold-process passing runs per GPU, `78` public / `157` total Lean 4 proofs in
@@ -2857,6 +2861,7 @@ The [Linux benchmarks](../bench/browser/README.md) use a 200-card page and a `12
     - Full: `1,069.7 KiB`.
     - Slim: `134.3 KiB`.
     - Core: `68.5 KiB`.
+    - Provenance: Lean Web and cold shell were measured for [`daffc20f88`](https://github.com/alienlang/alien/commit/daffc20f884d1d5286f4ecc961a7fe4f49cd4b61). The other six sizes are from an earlier build. Later browser source changes are not included.
   - **Earlier Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **37,454 B** (`14,390 B` gz9, **-19.4%** raw / **-21.9%** gz9 smaller than `46,464 B` / `18,417 B` gz9 Apple Clang `-O2`), Android `AArch64` ELF64 **43,320 B** (`14,913 B` gz9), Wasm32 AOT **14,386 B** (`6,306 B` gz9), `app.c` **179,571 B** (`17,750 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **11,659 B** (`5,740 B` gz9)
   - The [earlier simulator smoke test](../bench/browser/README.md) checked cold boot and lazy loading on a different build. Its transfer sizes are not the module sizes above.
 

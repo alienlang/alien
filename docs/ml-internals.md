@@ -533,17 +533,17 @@ On CUDA, [`ml.fuse_rt`](../lib/ml/plan_mods/fuse_rt.aln) exposes `ml-compile-fas
 
 ### Weight-only FP8 for RecSys (`ml.fp8`)
 
-[`ml.fp8`](../lib/ml/train_mods/fp8.aln) packs an FP32 table or projection into E4M3FN bytes `[rows, cols]` plus one FP32 scale per row (`rows * (cols + 4)` bytes, approaching 4× smaller than FP32 and 2× smaller than BF16):
+[`ml.fp8`](../lib/ml/train_mods/fp8.aln) packs an FP32 table or projection into E4M3FN bytes `[rows, cols]` plus one FP32 scale per row (`rows * (cols + 4)` bytes, approaching 4x smaller than FP32 and 2x smaller than BF16):
 
 - **APIs & wire token**: call `fp8/rt-pack` once, then `fp8/rt-tbe-fwd` (sum or mean pooling) or `fp8/rt-qgemm` (`A[M,K] @ W[N,K]^T`, FP32/BF16 activations -> FP32 output); `fp8/qgemm-plan-line` and `fp8/tbe-plan-line` emit `PLAN_CREATE` ops. Wire token: `fp8` (aliases `e4m3`, `e4m3fn`).
-- **Numerics**: rounds ties to even, preserves signed zero and NaN, and saturates to ±448 (including infinities). By default, all devices dequantize weights and accumulate in FP32 without converting activations to FP8 (CPU and portable CUDA can differ in reduction order).
+- **Numerics**: rounds ties to even, preserves signed zero and NaN, and saturates to +/-448 (including infinities). By default, all devices dequantize weights and accumulate in FP32 without converting activations to FP8 (CPU and portable CUDA can differ in reduction order).
 - **Opt-in `sm_89+` native FP8 tensor cores (`ALIEN_ML_FP8_NATIVE=1`)**:
   - Uses native PTX or a workspace-free cuBLASLt algorithm for aligned QGEMM shapes; requires activations to round-trip exactly and excludes subnormals, non-finites, and extreme scales.
   - Failed guards fall back to weight-only FP32 accumulation without a host readback during graph replay (though Lt qualification/speculative matmul can still cost time). Tensor cores may use reduced internal accumulation precision even with FP32 output, so keep the default path for strict FP32 accumulation.
   - `ALIEN_ML_FP8_LT=0` or `ALIEN_ML_NO_CUBLASLT_GEMM=1` disables FP8 Lt (not native PTX); drivers unable to load the native module use portable PTX.
 - **Verification & benchmarking**:
   - Run the `fp8` section of [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln) (set `ALIEN_ML_FP8_GPU=1` on an exclusive GPU for live CUDA with graph capture; the `cuda` section always requires live FP8).
-  - Add `ALIEN_ML_FP8_NATIVE=1` on `sm_89+` to certify tensor-core arithmetic against a binary64 reference on 16×32×1024 dots (`< 0.1%` native, `< 0.001%` portable; physical hardware required). Set `ALIEN_ML_FP8_LT=1` (Lt opt-out unset) to require cuBLASLt; `INFO` reports `fp8_qgemm=portable|native`.
+  - Add `ALIEN_ML_FP8_NATIVE=1` on `sm_89+` to certify tensor-core arithmetic against a binary64 reference on 16x32x1024 dots (`< 0.1%` native, `< 0.001%` portable; physical hardware required). Set `ALIEN_ML_FP8_LT=1` (Lt opt-out unset) to require cuBLASLt; `INFO` reports `fp8_qgemm=portable|native`.
   - [`bench/ml/recsys/bench_fp8_recsys.aln`](../bench/ml/recsys/bench_fp8_recsys.aln) measures weight bytes, eager RPC latency (median/p95 of 100 calls per fresh daemon + `FP32/recheck` drift check), and error vs FP32 (`ALIEN_ML_FP8_GPU=1` includes CUDA).
 
 ### 2.6 Apple Silicon Metal GPU Sessions (`ml.metal_rt`)
@@ -765,7 +765,7 @@ Here are the bank-conflict padding logic and the built-in `tile_fused_rmsnorm_si
 
 Alien-ML pairs runtime test suites with **end-to-end machine-checked verification**, combining Lean 4 kernel proofs, static 32-bank SMEM analysis, 4-way differential fuzzing, fusion translation validation, exhaustive finite-difference gradchecks, and sanitizer/DST runtime hardening.
 
-### Lean 4 `0 sorry` Proof Corpus (712 Theorems)
+### Lean 4 `0 sorry` Proof Corpus (1,239 Public Theorems)
 
 - **Extracted Pure `--caps none` Modules (`209` theorems, `0 sorry`; checked via `./tests/ml/run_ml_tests.aln verify` (`--verify-native` + Lean 4 `--verify`))**:
   - [`lib/ml/shape.aln`](../lib/ml/shape.aln) (`21`): Broadcast compatibility, checked element counts, strided offset bounds, FlashAttention tile counts, KV-cache position bounds.
@@ -778,7 +778,7 @@ Alien-ML pairs runtime test suites with **end-to-end machine-checked verificatio
   - [`lib/ml/gpu_mods/verify_mem_plan.aln`](../lib/ml/gpu_mods/verify_mem_plan.aln) (`16`): CUDA memory planning, liveness disjointness, in-place buffer reuse, dying-input handoff, and dtype slot sizing.
   - [`lib/ml/gpu_mods/verify_checkpoint.aln`](../lib/ml/gpu_mods/verify_checkpoint.aln) (`16`): GPU activation checkpointing, segment ownership, microbatch accumulation, and peak memory bounds.
   - [`lib/ml/gpu_mods/verify_tbe_hstu.aln`](../lib/ml/gpu_mods/verify_tbe_hstu.aln) (`19`): TBE sharding adjacency/coverage, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile/sequence invariants.
-- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`503` theorems, `0 sorry` inside Lean)**:
+- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`600` theorems across 7 files, `0 sorry` inside Lean)**:
   - [`bench/verify/ml/ArenaPlanProofs.lean`](../bench/verify/ml/ArenaPlanProofs.lean) (`42`): Static arena planning, interval non-overlap, and slot reuse safety.
   - [`bench/verify/ml/QuantBoundProofs.lean`](../bench/verify/ml/QuantBoundProofs.lean) (`55`): Quantized packing/unpacking bounds and scale invariants.
   - [`bench/verify/ml/SpecDecodeProofs.lean`](../bench/verify/ml/SpecDecodeProofs.lean) (`46`): Lossless speculative decoding acceptance, rollback, and cursor invariants.
@@ -801,7 +801,18 @@ Alien-ML pairs runtime test suites with **end-to-end machine-checked verificatio
     (`targetMinPtxIsa <= minIsa <= maxIsa`)/CUBIN/cache-authenticity/complete-P2P-graph admission, and
     structured square vector-clock matrix coordinate recycling (rejecting ragged matrices and intervening
     syncs) plus strided byte-span provenance-gated physical aliasing safety.
-- **Grand Total**: **`712` Lean 4 proofs (`0 sorry`, zero skipped proof steps inside Lean)** = **`209` mechanically extracted + `503` hand-modeled**.
+  - [`PureAlnGpuSm90aProofs.lean`](../bench/verify/ml/PureAlnGpuSm90aProofs.lean) (`97`): Pure-Alien
+    `sm_90a` GPU model, checked against the shipped code by
+    [`pure_aln_gpu_sm90a_bridge_test.aln`](../tests/ml/pure_aln_gpu_sm90a_bridge_test.aln).
+- **Proofs over `alien-lean`-Extracted Definitions (`430` public theorems across 12 files, `0 sorry`)**:
+  - RecSys serving kernels: [`RecSysServingKernelExtracted.lean`](../bench/verify/ml/RecSysServingKernelExtracted.lean) (`9`) and [`RecSysServingKernelProofs.lean`](../bench/verify/ml/RecSysServingKernelProofs.lean) (`42`).
+  - OCP MXFP and CDNA4: [`OcpMxfpCdna4Extracted.lean`](../bench/verify/ml/OcpMxfpCdna4Extracted.lean) (`13`) and [`OcpMxfpCdna4Proofs.lean`](../bench/verify/ml/OcpMxfpCdna4Proofs.lean) (`57`).
+  - DCN launch planning: [`DcnLaunchExtracted.lean`](../bench/verify/ml/DcnLaunchExtracted.lean) (`3`) and [`DcnLaunchProofs.lean`](../bench/verify/ml/DcnLaunchProofs.lean) (`74`).
+  - Wide DCN: [`DcnWideExtracted.lean`](../bench/verify/ml/DcnWideExtracted.lean) (`4`) and [`DcnWideProofs.lean`](../bench/verify/ml/DcnWideProofs.lean) (`58`).
+  - DLRM launch planning: [`DlrmLaunchExtracted.lean`](../bench/verify/ml/DlrmLaunchExtracted.lean) (`10`) and [`DlrmLaunchProofs.lean`](../bench/verify/ml/DlrmLaunchProofs.lean) (`84`).
+  - FlashAttention launch planning: [`FlashAttnLaunchExtracted.lean`](../bench/verify/ml/FlashAttnLaunchExtracted.lean) (`1`) and [`FlashAttnLaunchProofs.lean`](../bench/verify/ml/FlashAttnLaunchProofs.lean) (`75`).
+- **Total**: **`1,239` public theorems** = `209` from `--verify` contracts + `1,030` in the 19 checked-in `bench/verify/ml/*.lean` files (`600` hand-modeled + `430` over extracted definitions; `private` helper lemmas are excluded).
+- **How to check them**: `./tests/ml/run_ml_tests.aln verify` covers the `209` contract theorems. `make verify-ml` checks the 19 checked-in files, their extraction drift gates and mutants, plus two `bench/verify/serve_scale/` files (`56` more theorems). Both need Lean 4.
 
 ### 32-Bank Static Shared-Memory Analyzer (`gpu_bank_check.aln` & `verify_gpu.aln`)
 
@@ -889,7 +900,7 @@ Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib
 ### Differential Fuzzing, Fusion TV, Autograd Gradcheck & Runtime Hardening
 
 - **Formal Proofs & Exhaustive Bit-Exact Formats** ([`tests/ml/core/m8_formal_proofs_test.aln`](../tests/ml/core/m8_formal_proofs_test.aln), [`tests/ml/core/m9_formal_infer_test.aln`](../tests/ml/core/m9_formal_infer_test.aln), [`tests/ml/gpu/m10_formal_gpu_proofs_test.aln`](../tests/ml/gpu/m10_formal_gpu_proofs_test.aln)):
-  - All 10 extracted Lean 4 modules (`209` theorems) + 6 hand-modeled Lean 4 suites (`503` theorems in `bench/verify/ml/*.lean`) = **`712` theorems, `0 sorry`** (zero skipped proof steps inside Lean), plus `gpu_bank_check` on real kernels and PagedKV/Radix/quant/sampling/mem-plan/checkpoint/TBE/HSTU/Pure-Alien GPU proofs.
+  - 10 contract-verified modules (`209` theorems) + 19 checked-in `bench/verify/ml/*.lean` files (`1,030` public theorems) = **`1,239` public theorems, `0 sorry`** (zero skipped proof steps inside Lean), plus `gpu_bank_check` on real kernels and PagedKV/Radix/quant/sampling/mem-plan/checkpoint/TBE/HSTU/Pure-Alien GPU proofs.
   - Exhaustive **`65,536` `f16` + `65,536` `bf16`** bit-for-bit parity against C11 `ext/ml/rt_common.h`.
 - **4-Way GPU-IR Differential Fuzzer** ([`tests/ml/core/m8_diff_verify_test.aln`](../tests/ml/core/m8_diff_verify_test.aln)): **26 diverse `GirKernel`s** verified 4 ways (`simt_sim == ptx_interp == cpu_emit == ptxas`).
 - **Certified Fusion Translation Validation** ([`tests/ml/core/m8_diff_verify_test.aln`](../tests/ml/core/m8_diff_verify_test.aln)): **20 fusion DAGs** checked fused vs eager + `./build/alien-verify --equiv-orig` kernel-certified rewrite pairs.
@@ -902,6 +913,7 @@ Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib
 Generate a signed, machine-readable JSON verification certificate in one command:
 
 ```bash
+export PATH="$PWD/build:$PATH"
 ./tests/ml/run_ml_tests.aln verify --cert /tmp/ml_verify_cert.json
 ```
 
@@ -923,19 +935,19 @@ These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU 
 </p>
 
 - **cuBLASLt Tensor Core Epilogues**:
-  - *C11 header (`ext/ml/`)*: `rt_cublaslt.h` · *Alien (`lib/ml/`)*: [`cuda_cublaslt.aln`](../lib/ml/cuda_ops_mods/cuda_cublaslt.aln)
+  - *C11 header (`ext/ml/`)*: `rt_cublaslt.h`; *Alien (`lib/ml/`)*: [`cuda_cublaslt.aln`](../lib/ml/cuda_ops_mods/cuda_cublaslt.aln)
   - *Capabilities*: Heuristic-cached BF16/F16/F32 GEMM + bias/GELU/ReLU epilogue fusion.
 - **FlashAttention-2 Fwd/Bwd/Train/Decode**:
-  - *C11 header*: `rt_cuda_flash_attn.h` (37 kernels) · *Alien*: [`cuda_flash_attn.aln`](../lib/ml/cuda_attn_mods/cuda_flash_attn.aln)
+  - *C11 header*: `rt_cuda_flash_attn.h` (37 kernels); *Alien*: [`cuda_flash_attn.aln`](../lib/ml/cuda_attn_mods/cuda_flash_attn.aln)
   - *Capabilities*: Built-in `sm_80`/`sm_90` causal/non-causal FlashAttention-2 (`FLASH_ATTN_FWD`, `FLASH_ATTN_IEEE_FWD/BWD`, and BF16 `FLASH_ATTN_TRAIN_FWD/BWD` with optional token-major `bshd` layout) with CUDA Graph slot validation.
 - **Fused Transformer & Skinny-GEMM Ops**:
-  - *C11 headers*: `rt_cuda_xform_ops.h` (30 kernels), `rt_cuda_skinny_gemm.h` (5 kernels) · *Alien*: [`cuda_xform_ops.aln`](../lib/ml/cuda_ops_mods/cuda_xform_ops.aln)
+  - *C11 headers*: `rt_cuda_xform_ops.h` (30 kernels), `rt_cuda_skinny_gemm.h` (5 kernels); *Alien*: [`cuda_xform_ops.aln`](../lib/ml/cuda_ops_mods/cuda_xform_ops.aln)
   - *Capabilities*: Fused RMSNorm/LayerNorm, Softmax/XEnt, SwiGLU, RoPE, KV-append, DecodeAttn, Embed, AdamW, two-pass argmax, skinny-M GEMM, and `ALIEN_ML_STATIC_WEIGHTS=1` FP32 K-major prefill tuning.
 - **GPU PagedAttention & W4A16/W8A16 Quant**:
-  - *C11 headers*: `rt_cuda_paged_attn.h`, `rt_cuda_quant.h`, `rt_cuda_quant_w4_turbo.h` · *Alien*: [`cuda_paged_attn.aln`](../lib/ml/cuda_attn_mods/cuda_paged_attn.aln), [`cuda_quant.aln`](../lib/ml/cuda_ops_mods/cuda_quant.aln), [`cuda_quant_w4_turbo.aln`](../lib/ml/cuda_ops_mods/cuda_quant_w4_turbo.aln)
+  - *C11 headers*: `rt_cuda_paged_attn.h`, `rt_cuda_quant.h`, `rt_cuda_quant_w4_turbo.h`; *Alien*: [`cuda_paged_attn.aln`](../lib/ml/cuda_attn_mods/cuda_paged_attn.aln), [`cuda_quant.aln`](../lib/ml/cuda_ops_mods/cuda_quant.aln), [`cuda_quant_w4_turbo.aln`](../lib/ml/cuda_ops_mods/cuda_quant_w4_turbo.aln)
   - *Capabilities*: Paged KV decode + W8A16/W4A16 Turbo GEMV kernels.
 - **On-GPU Sampling & Training Span Optim**:
-  - *C11 headers*: `rt_cuda_sampling.h` (23 kernels), `rt_cuda_optim.h` (12 kernels) · *Alien*: [`cuda_sampling.aln`](../lib/ml/cuda_attn_mods/cuda_sampling.aln), [`cuda_optim.aln`](../lib/ml/cuda_ops_mods/cuda_optim.aln)
+  - *C11 headers*: `rt_cuda_sampling.h` (23 kernels), `rt_cuda_optim.h` (12 kernels); *Alien*: [`cuda_sampling.aln`](../lib/ml/cuda_attn_mods/cuda_sampling.aln), [`cuda_optim.aln`](../lib/ml/cuda_ops_mods/cuda_optim.aln)
   - *Capabilities*: Device-resident Philox Top-K/Top-P sampling, multi-tensor AdamW/grad-clip, and flat-layout training spans (`OPTIM_TRAIN_SPANS_*`, `OPTIM_TRAIN_SPAN_SUMSQ/ADAMW`, `OPTIM_TRAIN_EMBED_BWD/SUMSQ`, `OPTIM_TRAIN_SPLITK_REDUCE`).
 - **Fused Vision Transformer (`ViT-B/16`)**:
   - *C11 header*: `rt_cuda_vit_fused.h` (32 kernels). *Test*: [`tests/ml/framework_parity/m14_vit_parity_test.aln`](../tests/ml/framework_parity/m14_vit_parity_test.aln)
@@ -1226,9 +1238,10 @@ export PATH="$PWD/build:$PATH"
 
 Verification runner behavior ([`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln)):
 
-- **Scope & certificates**: runs native and Lean verification over all formal proof sources, then formal/runtime parity, differential, runtime hardening, and inference/RLVR fixtures at `-O1`.
+- **Scope & certificates**: runs native and Lean verification over the 10 contract modules, then formal/runtime parity, differential, runtime hardening, and inference/RLVR fixtures at `-O1`.
+  - Run `make verify-ml` separately to check the hand-modeled and extracted `bench/verify/ml/*.lean` proof files.
   - The JSON records modules, suites, failures, and skips (`PARTIAL` on optional skip, `FAIL` on required failure).
-- **Sub-suite modes**: `./tests/ml/run_ml_tests.aln m8` and `./tests/ml/run_ml_tests.aln m9` run under `-O1`, `-O2`, and `-O1` with a 64 KiB heap; runtime hardening checks malformed runtime/checkpoint inputs and local distributed recovery.
+- **Sub-suite modes**: `./tests/ml/run_ml_tests.aln m8` and `./tests/ml/run_ml_tests.aln m9` run under `-O1`, `-O2`, and `-O1` with a 64 KiB heap (`--fast` drops the plain `-O1` pass); runtime hardening checks malformed runtime/checkpoint inputs and local distributed recovery.
 - **Sanitizer probing (`san_probe`)**:
   - ASan/UBSan, TSan, and MSan builds (`rt-build-daemon`, `ml.runtime_build`'s `san-cc-for`) probe `ALIEN_ML_SAN_CC`, `ALIEN_ML_SANITIZER_CC`, `clang`, `gcc`, `cc` via [`san_probe`](../lib/SCRIPTING.md#safety-notes).
   - If none work, gates print `[SKIP] <gate>: <reason>` and `rt-build-daemon` returns `(no-sanitizer . reason)` (distinct from `(err . msg)` or `(no-cc . msg)`).
@@ -1267,10 +1280,10 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 325 `.aln` modules total; 196 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 361 `.aln` modules total; 200 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
-    - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 391 hand-modeled in `bench/verify/ml/*.lean` = 600 total, `0 sorry`).
+    - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 contract theorems; the [checked-in proof files](#full-stack-verifiability-and-turnkey-proof-certificates) add 1,030 public theorems, `0 sorry`).
   - **Alien-S-GPU, certifying tile DSL & codegen backends (19)**:
     - IR & DSL: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `gpu_bank_check.aln`, `defkernel.aln`, `air_ptx.aln`, `flash_attn.aln`, `triton.aln`, `triton_autotune.aln`, `triton_emit.aln`, `triton_pat.aln`.
     - Simulators & codegen: `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cpu_lower.aln`, `kernels.aln`, `tensor_kernels.aln`.
@@ -1317,7 +1330,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
       [`tests/ml/llm/m15_model_detect_and_size_test.aln`](../tests/ml/llm/m15_model_detect_and_size_test.aln),
       which also drives the [`check-ml-rt-size.aln`](../tools/scripts/check-ml-rt-size.aln) `alien-ml-rt`
       header, embedded-PTX and binary size ratchet).
-  - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (34)**:
+  - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (38)**:
     - Data & ANN: `data.aln`, `data_ffi.aln`, `parquet.aln`, `parquet_rt.aln`, `featprep.aln`, `featprep_rt.aln`, `ann.aln`, `ann_rt.aln`.
     - RecSys serving & training: `init.aln`, `ple_cpu.aln`, `recsys.aln`, `eval_recsys.aln`,
       `ensemble_recsys.aln`, `recsys_layers.aln`, `tabular_layers.aln`, `recsys_models.aln`,

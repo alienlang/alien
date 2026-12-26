@@ -204,7 +204,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **271-module** compiler (**251** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,059 library modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,069 library modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
     - **2.144x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
     - **2.196x** vs C and native command-line tools
@@ -215,7 +215,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
   - **Cryptography ([Guide](docs/cryptography.md) | [Benchmarks](bench/crypto/README.md)):** Constant-time PQC, ECC, AEAD, hashing, RSA/ModExp, and TLS 1.3/QUIC with `SecretSlot` slabs (*not externally audited or FIPS 140-3 validated*, [Audit Scope](docs/designs/crypto/crypto-audit-scope.md)):
     - **1.56x** geomean faster than OpenSSL `3.5.9`
     - **2.00x** geomean faster than Go `1.27`
-    - **1,402** public Lean theorems in the [cryptography and TLS inventory](docs/verification-and-security.md#complete-lean-4-verification-inventory)
+    - **1,256** public Lean theorems across 33 crypto proof files in the [cryptography and TLS inventory](docs/verification-and-security.md#complete-lean-4-verification-inventory)
   - **Media & Image Codecs ([Guide](docs/media.md) | [Live Studio](https://alienlang.github.io/alien/media/)):** Pure PNG, WebP, 48 MP JPEG, GIF, BMP, EXIF, and 1080p camera stages:
     - **`28/28 #1`** in the [exploratory run](bench/media/results.json) at **1.23x-1.88x** faster than `libjpeg-turbo`, `libwebp`, `Wuffs`, `libpng`, and `libyuv`
     - **192.8 KiB** gz Wasm32 footprint
@@ -1329,7 +1329,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, live HTAP deltas, online vacuum, distributed joins, change streams, and encrypted backups.
   - **12,100** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults, plus live `kill -9` Raft/2PC/Jepsen runs)
   - **4,000+** fuzz seeds
-  - **65** database test suites (`make test-db`)
+  - **66** database test suites (`make test-db`)
 - **Engine capabilities:**
   - Cost-based `aql_opt` query optimizer, copy-on-write `branch` forks with time travel, and online vacuum (**78.7%** smaller after 80% deletes)
   - Live Zero-ETL HTAP into AlienDW (**1.46 ms** E2E for 100 mutations, **202.8x** faster than full stock rebuild / **85.5x** faster than dict rebuild)
@@ -1545,15 +1545,15 @@ It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2
   - Out-of-core disk-spilling HashAgg at **107.7 MB** peak RSS (where DuckDB 1.4.5 OOMs at `48-128 MB` `memory_limit` and runs at `256 MB`)
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with zero-copy GPU VRAM handoff into Alien-ML
   - **[`AlienDW-GPU`](docs/designs/ml/alien-dw-gpu-design.md) & [Pure-Alien `.aln -> PTX`](docs/designs/ml/alien-dw-pure-aln-gpu-design.md) ([`ext/ml/dw_gpu/`](ext/ml/dw_gpu/) | [`lib/dw/`](lib/dw/) | `0/0/0/0` `compute-sanitizer`):**
-    - Pure-Alien `.aln -> PTX`, provisional results: all 27 scored comparisons lead on each GPU, with graph ANN reported separately ([A100 JSON](bench/dw/results_a100_dw_pure_aln.json), [H100 JSON](bench/dw/results_h100_dw_pure_aln.json), [medians and limits](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards)):
-      - vs CUB 12.8 filters: **1.15x-1.87x** faster
-      - vs CUB 12.8 radix sort: near parity, **1.3%-4.2%** faster
-      - vs CUB 12.8 TPC-H Q6: **1.77x-1.98x** faster
-      - vs hand-written PyTorch joins: **1.89x-4.09x** faster
-      - vs hand-written PyTorch group-by with five aggregates: **1.60x-79.57x** faster
-      - vs FAISS GPU exact FP32: **2.44x-11.16x** faster
-      - vs FAISS GPU IVF-PQ at equal, low Recall@10: **1.37x-3.61x** faster
-      - vs FAISS GPU CAGRA on A100: **1.15x slower** at higher recall (`Active WIP`)
+    - Pure-Alien `.aln -> PTX`: Alien leads in all 28 scored comparisons on each GPU in provisional captures. Rivals include an offline PyTorch build, CUB, and FAISS GPU ([A100 JSON](bench/dw/results_a100_dw_pure_aln.json), [H100 JSON](bench/dw/results_h100_dw_pure_aln.json), [medians and limits](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards)).
+      - vs CUB 12.8 filters: **1.14x-1.91x** faster
+      - vs CUB 12.8 radix sort: near parity, **1.4%-4.3%** faster
+      - vs CUB 12.8 TPC-H Q6: **1.76x-1.97x** faster
+      - vs hand-written PyTorch joins: **1.90x-4.09x** faster
+      - vs hand-written PyTorch group-by with five aggregates: **1.56x-79.89x** faster
+      - vs FAISS GPU exact FP32: **2.44x-11.13x** faster
+      - vs FAISS GPU IVF-PQ at equal, low Recall@10: **1.40x-3.59x** faster
+      - vs FAISS GPU CAGRA at one fixed setting: **2.19x-2.33x** faster, with higher but still low recall.
 - **Verified optimizer & lakehouse:**
   - **228** public (**237** total) Lean 4 proofs (`0 sorry`, zero skipped proof steps inside Lean: **150** public / **159** total optimizer proofs in [`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean) + **78** GPU analytics/vector proofs in [`bench/verify/dw_gpu/`](bench/verify/dw_gpu/))
   - **2,500** 4-oracle DuckDB fuzz trials across **34** core test suites
@@ -1659,9 +1659,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - **AlienFS (`os_fs`, [Design](docs/designs/os/alien-fs-hw-storage-design.md) | [`alienfs_results.json`](bench/alien_os/alienfs_results.json)):** all native and Wasm32 latency targets met. SQLite3 ratios are medians of 15 paired runs. AlienFS hashes written data but uses a no-op flush, so they do not compare durability.
     - Typed Alien-S leaves vs GCC `-O3`: lower median on **5/5**; no established p99 lead
     - Hot 4 KiB read: **11.58x** faster than SQLite3 `:memory:`
-    - Tag query over 100 objects: **1.72x** faster than SQLite3 `:memory:`
-    - 100-object snapshot: **1.08x** vs the SQLite3 WAL read mark (`0.72x` to `1.57x` across pairs)
-    - 1 KiB replacement put: `0.84x` the speed of SQLite3 WAL, `Active WIP (optimization in progress)`
+    - Tag query over 100 objects: **1.76x** faster than SQLite3 `:memory:`
+    - 100-object snapshot: **1.08x** vs the SQLite3 WAL read mark (`0.77x` to `1.50x` across pairs)
+    - 1 KiB replacement put: `0.80x` the speed of SQLite3 WAL (`0.59x` to `1.05x` across pairs, Active WIP)
     - 1 KiB replacement put: `0.16x` the speed of unhashed SQLite3 `:memory:`, `Active WIP (optimization in progress)`
     - Hosted Wasm32 gzip size: **3/3** targets met
     - Hosted native `.text` size: `0/3` targets met, `Active WIP (optimization in progress)`
@@ -1844,7 +1844,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - **285** conformance & snapshot checks (`69` WPT CSS reftests, `24` html5lib, Acid2, `191` layout snapshots)
   - **1,729** adversarial security assertions (`1,375` core + `354` V18)
   - [Stripped Wasm32 modules](bench/browser/README.md), gzip level 9, excluding fonts and demo content:
-    - Lean Web: **312.9 KiB** (`730.7 KiB` raw, zero imports).
+    - Lean Web: **308.3 KiB** (`690.0 KiB` raw, zero imports).
     - On-demand image decoder: **274.5 KiB** with a 64 MiB memory limit.
     - Ultra-Slim Core: **68.5 KiB**.
 

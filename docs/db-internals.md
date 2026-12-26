@@ -8,7 +8,7 @@ This technical appendix holds the complete 64-module inventory, formal Lean 4 & 
 
 ## 2. Module Map
 
-All AlienDB library code lives under `lib/db/` as **64 modules** (`41,747 LOC`; the largest files are `acr_dist_alnr_node.aln` at `1,982 LOC` and `pager.aln` at `1,878 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+All AlienDB library code lives under `lib/db/` as **64 modules** (`41,810 LOC`; the largest files are `acr_dist_alnr_node.aln` at `1,986 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
 - **Strict build & format gate (`64/64 PASS`):** every module builds under `--strict-types -O2` and passes `alien-fmt --check`:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).
@@ -19,7 +19,7 @@ All AlienDB library code lives under `lib/db/` as **64 modules** (`41,747 LOC`; 
 
 AlienDB splits its 64 modules into two strict profiles so nothing outside the core is linked unless your program imports it:
 
-- **Core / lite** (27 modules, 17,825 LOC)
+- **Core / lite** (27 modules, 17,890 LOC)
   - **Engine & AQL:** `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`
   - **Storage & pager:** `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`
   - **Embedding & network:** `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv`
@@ -219,14 +219,14 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
 - **Corruption, SSI & AQL Suites**
   - **Artifacts**: `tests/db/w9_chaos_suite_test.aln`, `tests/db/aql_engine_w10_test.aln`
   - **Scope & Guarantee**: **600/600** corruption and torn-frame cases, **500/500** SSI chaos schedules, and full AQL engine, composite-index, join, window, aggregate, and materialized-view checks.
-- **Chaos & Property Swarms (`12,100` total trials, `0` failures, `lingering=0` processes)**
+- **Chaos & Property Swarms (`12,100+` total trials, `0` failures, `lingering=0` processes)**
   - **AQL & storage swarm (`tests/db/w10_aql_chaos_c6_test.aln`, `1,300` trials):** 500 `cidx` ordering/range trials, 500 `aql` differential join/aggregate/matview trials, and 300 adversarial pager/WAL/JSONB/FTS/HNSW corruption inputs.
   - **Optimizer, branching, WAL & live 6-process cluster swarm (`tests/db/w11_chaos_c7_test.aln`, `1,800` trials):** 500 `aql_opt` oracle plans, 400 branching/merge trials, 400 bulk `OrdTree` trials, 400 3-tier `WalWriter` trials, and 100 live 2x3 `acr_dist_alnr` 2PC/quorum trials.
   - **Fast WAL, GIN, agent memory, HTAP & mTLS cluster swarm (`tests/db/w12_chaos_c8_test.aln`, `2,500` trials):** 500 `wal_fast`, 600 `jsonb_gin`, 500 `ai_memory`, 500 `dw_live_bridge`, and 400 live `acr_dist_alnr` TCP/mTLS + Wasm staging trials.
   - **Pager ceilings, Wasm WAL, HTAP delta, dist AQL & membership swarm (`tests/db/w13_chaos_c9_test.aln`, `3,000` trials):** 600 pager (`pager-open-wb`, `pager-nowal`, `pager-mmap-get`), 600 `embed_wasm_wal` (400 native + 200 live `wasm32 --lib` under Node), 600 `dw_htap_delta`, 600 live 4-shard dist AQL (TCP/mTLS), and 600 live `rf = 3` rolling-membership trials.
   - **Vacuum, release Wasm, multi-shard HTAP, joins & streams swarm (`tests/db/w14_chaos_c10_test.aln`, `3,501` trials; `strace`/Node `[SKIP]` if absent):**
     - 700 `pager_vacuum` / `pschema-vacuum` trials including real `strace` fault injection (`fdatasync` `EIO`, `pwrite64` `ENOSPC`, `renameat` `EIO`/`SIGKILL`).
-    - 700 native `--wasm-strip`, ordered-lane load, and `embed_wasm_wal` trials (200 live `wasm32 --lib` under Node).
+    - 701 native `--wasm-strip`, `--wasm-compact`, ordered-lane load, and `embed_wasm_wal` trials (200 live `wasm32 --lib` under Node).
     - 700 4-/8-shard `dw_dist_htap` + `backup_enc` Suite 1/2 trials.
     - 700 live 4-shard broadcast/co-partitioned join and `SIDX` trials alternating TCP and mTLS.
     - 700 live 4x3 replicated change-stream trials with leader failover and leaderless-window rediscovery.
@@ -234,7 +234,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - **Artifacts**: `tests/db/fuzz_db_test.aln`, `tests/db/storage/fuzz_storage_wire_test.aln`
   - **Scope & Guarantee**: **3,150+ seeded fuzz cases** testing packed B+Tree bulk delete/reinsert, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` 0 traps), multi-table SI schedules, and SQL rendering quoting.
   - Also verifies AQL SIMD/index/scalar aggregate parity, 256-slot `fd-mmap-*` ABA exhaustion, and 1..128-entry `io_uring` batch boundaries under `--gc-size 65536`.
-- **Durability & Security Hardening Invariants (covered by the `65` suites of `make test-db`):**
+- **Durability & Security Hardening Invariants (covered by the `66` suites of `make test-db`):**
   - **Pager & `pager_schema`:** `sync=0` WAL `fdatasync` barrier before checkpoint publication, single-`pwrite` WAL block writes, per-file vacuum generation word to fence stale readers across online compaction, and `O_CREAT|O_EXCL|O_NOFOLLOW` temp staging for `schema.aps.tmp`.
   - **WAL & `wal_fast`:** 32 KiB batched checkpoint writes in `wal_fast`, streaming chunked WAL replay to bound recovery memory, and sticky `last-ckpt-err` latching so failed checkpoints never silently advance.
   - **Distributed 2PC & Raft:** 2PC payload digest verification and durable primary epoch fencing across `acr_dist_alnr*`, plus Raft torn-tail atomic truncation and corrupt-metadata fail-closed startup in `acr_raft_tcp`.
@@ -276,15 +276,15 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 **`PROOFS & RELIABILITY`**
 
 - **Machine-checked proofs:** `434` public proofs (`356` model + `68` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
-- **Strict build gate:** `64/64` `lib/db` modules passing `--strict-types -O2` and `65` suites in `make test-db`
-- **Chaos testing:** `12,100` chaos-swarm trials (`0` lingering processes)
+- **Strict build gate:** `64/64` `lib/db` modules passing `--strict-types -O2` and `66` suites in `make test-db`
+- **Chaos testing:** `12,100+` chaos-swarm trials (`0` lingering processes)
 
 </blockquote>
 
 Every number above comes from `bench/db/results/` (the mTLS pool: `bench/db/results_mtls_pool_w12.json`); jump to a full breakdown below:
-- [Pager & Vacuum](#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3) · [`ALNR` vs PostgreSQL 17.2](#alnr-v1-rpc-vs-postgresql-172-tpcb-1-rtt--6-rtt) · [Edge `wasm32` & Wasm WAL](#edge-webassembly-wasm32-vs-sqljs--adbw-v3-wasm-wal) · [Lite Profile Sizes](#lite-profile-binary-sizes)
-- [WAL & JSONB GIN](#fast-kv-wal-relational-wal--opt-in-jsonb-containment) · [Distributed `ALNR` & mTLS](#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool) · [Distributed AQL, Joins & Streams](#distributed-aql-pushdown-joins-secondary-indexes--change-streams)
-- [Live HTAP & Encrypted Backups](#live-zero-etl-htap-dwdeltatable-multi-shard-cdc--encrypted-backups) · [Current Ceilings & Known Limits](#current-ceilings--known-limits)
+- [Pager & Vacuum](#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3) | [`ALNR` vs PostgreSQL 17.2](#alnr-v1-rpc-vs-postgresql-172-tpcb-1-rtt--6-rtt) | [Edge `wasm32` & Wasm WAL](#edge-webassembly-wasm32-vs-sqljs--adbw-v3-wasm-wal) | [Lite Profile Sizes](#lite-profile-binary-sizes)
+- [WAL & JSONB GIN](#fast-kv-wal-relational-wal--opt-in-jsonb-containment) | [Distributed `ALNR` & mTLS](#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool) | [Distributed AQL, Joins & Streams](#distributed-aql-pushdown-joins-secondary-indexes--change-streams)
+- [Live HTAP & Encrypted Backups](#live-zero-etl-htap-dwdeltatable-multi-shard-cdc--encrypted-backups) | [Current Ceilings & Known Limits](#current-ceilings--known-limits)
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-1-light.svg"><img src="assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
@@ -732,49 +732,49 @@ Measured with `bench/db/bench_alnr_srv.aln` + `bench/db/bench_alnr_vs_pg17.aln` 
 <details>
 <summary>Full ALNR v1 vs PostgreSQL 17.2 breakdown (72 verified trials)</summary>
 
-- **`fsync` · 1 client**
+- **`fsync`, 1 client**
   - **`ALNR` v1 TPS (ms):** **2,033.2** (0.492)
   - **PG 17.2 PL/pgSQL TPS (ms):** 1,533.7 (0.652)
   - **PG 17.2 SQL TPS (ms):** 1,200.5 (0.833)
   - **`ALNR` vs PL/pgSQL:** **1.33x**
   - **`ALNR` vs SQL:** **1.69x**
-- **`fsync` · 4 clients**
+- **`fsync`, 4 clients**
   - **`ALNR` v1 TPS (ms):** **6,505.4** (0.610)
   - **PG 17.2 PL/pgSQL TPS (ms):** 3,450.7 (1.159)
   - **PG 17.2 SQL TPS (ms):** 3,446.6 (1.161)
   - **`ALNR` vs PL/pgSQL:** **1.89x**
   - **`ALNR` vs SQL:** **1.89x**
-- **`fsync` · 8 clients**
+- **`fsync`, 8 clients**
   - **`ALNR` v1 TPS (ms):** **9,924.0** (0.774)
   - **PG 17.2 PL/pgSQL TPS (ms):** 7,213.3 (1.109)
   - **PG 17.2 SQL TPS (ms):** 6,515.7 (1.228)
   - **`ALNR` vs PL/pgSQL:** **1.38x**
   - **`ALNR` vs SQL:** **1.52x**
-- **`fsync` · 16 clients**
+- **`fsync`, 16 clients**
   - **`ALNR` v1 TPS (ms):** **14,322.9** (1.099)
   - **PG 17.2 PL/pgSQL TPS (ms):** 8,992.3 (1.779)
   - **PG 17.2 SQL TPS (ms):** 8,358.4 (1.914)
   - **`ALNR` vs PL/pgSQL:** **1.59x**
   - **`ALNR` vs SQL:** **1.71x**
-- **`async` · 1 client**
+- **`async`, 1 client**
   - **`ALNR` v1 TPS (ms):** **27,069.9** (0.037)
   - **PG 17.2 PL/pgSQL TPS (ms):** 14,250.1 (0.070)
   - **PG 17.2 SQL TPS (ms):** 4,625.1 (0.216)
   - **`ALNR` vs PL/pgSQL:** **1.90x**
   - **`ALNR` vs SQL:** **5.85x**
-- **`async` · 4 clients**
+- **`async`, 4 clients**
   - **`ALNR` v1 TPS (ms):** **53,253.8** (0.073)
   - **PG 17.2 PL/pgSQL TPS (ms):** 37,492.9 (0.107)
   - **PG 17.2 SQL TPS (ms):** 15,354.1 (0.261)
   - **`ALNR` vs PL/pgSQL:** **1.42x**
   - **`ALNR` vs SQL:** **3.47x**
-- **`async` · 8 clients**
+- **`async`, 8 clients**
   - **`ALNR` v1 TPS (ms):** **76,302.1** (0.102)
   - **PG 17.2 PL/pgSQL TPS (ms):** 63,136.3 (0.127)
   - **PG 17.2 SQL TPS (ms):** 24,231.7 (0.330)
   - **`ALNR` vs PL/pgSQL:** **1.21x**
   - **`ALNR` vs SQL:** **3.15x**
-- **`async` · 16 clients**
+- **`async`, 16 clients**
   - **`ALNR` v1 TPS (ms):** **84,579.2** (0.183)
   - **PG 17.2 PL/pgSQL TPS (ms):** 78,129.2 (0.205)
   - **PG 17.2 SQL TPS (ms):** 45,686.6 (0.350)
@@ -1271,19 +1271,19 @@ Measured with `bench/db/bench_htap_dw_delta_w13.aln` ([`results_htap_dw_delta_w1
 
 **Multi-shard `dw_dist_htap` CDC:**
 
-- **4 shards · 50,000 base rows · 100 mutations**
+- **4 shards, 50,000 base rows, 100 mutations**
   - **Ingest:** 0.572
   - **Query:** 0.531
   - **End to end:** **1.103**
-- **8 shards · 50,000 base rows · 96 mutations**
+- **8 shards, 50,000 base rows, 96 mutations**
   - **Ingest:** 1.005
   - **Query:** 0.544
   - **End to end:** **1.541**
-- **4 shards · 100,000 base rows · 100 mutations**
+- **4 shards, 100,000 base rows, 100 mutations**
   - **Ingest:** 0.769
   - **Query:** 1.183
   - **End to end:** **1.939**
-- **8 shards · 100,000 base rows · 96 mutations**
+- **8 shards, 100,000 base rows, 96 mutations**
   - **Ingest:** 1.141
   - **Query:** 1.136
   - **End to end:** **2.336**
