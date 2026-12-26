@@ -1,5 +1,13 @@
 -- Proof-only static tactic pack for `alien-lean --typed` proofs.
 -- Never imported by extracted files; restricted strictly to 4 static tactic macros.
+-- `alien_simp_all` leaves out facts that only state a range, conditional or not (`alien_fxWrap_bounds`,
+-- `aFx61Add_inFix61`, `alien_inFix61I64_ofInt`, `alien_u8Ref_bounds` and so on). It would rewrite a hypothesis stating
+-- one to `True` and drop it, so pass them with `have`. Bool checks such as `aIsFix (aFxWrap n) = true` and `Ne ... nil`
+-- facts still simplify away. `alien_simp` never touches hypotheses, so it keeps the 61-bit range facts. It has
+-- `alien_inFix61I64_ofInt` with literal bounds, which simp can check.
+-- `alien_simp_all` rewrites `a` to `true` inside `if a = true then ...` before it looks at the `if`, so it states the
+-- two `or` bridges in that form.
+-- `alien_omega` and `alien_bounds` try plain `omega` first and only then pay for the full simp set.
 import Init
 import AlienPrelude
 import AlienTypedPrelude
@@ -47,7 +55,67 @@ macro "alien_simp" : tactic =>
     AlienTypedPrelude.aIsTuple_aOfTuple1, AlienTypedPrelude.aIsTuple_aOfTuple2,
     AlienTypedPrelude.aIsTuple_aOfTuple3, AlienTypedPrelude.aIsTuple_aOfTuple4,
     AlienTypedPrelude.aIsOpt_aOfOpt_none, AlienTypedPrelude.aIsRawStruct_of_rawStruct,
-    AlienTypedPrelude.aIsBoxedStruct_of_vec]))
+    AlienTypedPrelude.aIsBoxedStruct_of_vec,
+    AlienTypedPrelude.alien_fxWrap_of_bounds, AlienTypedPrelude.alien_fxWrap_idemp,
+    AlienTypedPrelude.alien_fxWrap_bounds, AlienTypedPrelude.alien_isFix_fxWrap,
+    AlienTypedPrelude.alien_in61_fxWrap, AlienTypedPrelude.aRet61_fxWrap,
+    AlienTypedPrelude.aFx61OfInt_toInt, AlienTypedPrelude.aFx61OfInt_inFix61,
+    AlienTypedPrelude.alien_i64_ofInt_toInt, AlienTypedPrelude.aIn61_aOfI64,
+    AlienTypedPrelude.aRet61_aOfI64, AlienTypedPrelude.aRet61_ite, AlienTypedPrelude.aFx61Add_inFix61,
+    AlienTypedPrelude.aFx61Sub_inFix61, AlienTypedPrelude.aFx61Mul_inFix61,
+    AlienTypedPrelude.aFx61MulHi_inFix61, AlienTypedPrelude.aFx61Div_inFix61,
+    AlienTypedPrelude.aFx61Mod_inFix61, AlienTypedPrelude.aFx61And_inFix61,
+    AlienTypedPrelude.aFx61Or_inFix61, AlienTypedPrelude.aFx61Xor_inFix61,
+    AlienTypedPrelude.aFx61Shl_inFix61, AlienTypedPrelude.aFx61Shr_inFix61,
+    AlienTypedPrelude.aFx61ShlLit_inFix61, AlienTypedPrelude.aFx61ShrLit_inFix61,
+    AlienTypedPrelude.aFxAdd_aOfI64, AlienTypedPrelude.aFxSub_aOfI64, AlienTypedPrelude.aFxMul_aOfI64,
+    AlienTypedPrelude.aFxMulHi_aOfI64, AlienTypedPrelude.aFxDiv_aOfI64, AlienTypedPrelude.aFxMod_aOfI64,
+    AlienTypedPrelude.aFxAnd_aOfI64, AlienTypedPrelude.aFxOr_aOfI64, AlienTypedPrelude.aFxXor_aOfI64,
+    AlienTypedPrelude.aFxShl_aOfI64, AlienTypedPrelude.aFxShr_aOfI64,
+    AlienTypedPrelude.aFxShlLit_aOfI64, AlienTypedPrelude.aFxShrLit_aOfI64,
+    AlienTypedPrelude.aFxLt_aOfI64, AlienTypedPrelude.aFxGt_aOfI64, AlienTypedPrelude.aFxLe_aOfI64,
+    AlienTypedPrelude.aFxGe_aOfI64, AlienTypedPrelude.aFxEq_aOfI64, AlienTypedPrelude.aFx61Add_no_wrap,
+    AlienTypedPrelude.aFx61Sub_no_wrap, AlienTypedPrelude.alien_aBitInRange_of_u64,
+    AlienTypedPrelude.alien_aBitInRange_of_i64, AlienTypedPrelude.aU64Div_aOfU64,
+    AlienTypedPrelude.aU64Rem_aOfU64, AlienTypedPrelude.aDiv_aOfInt, AlienTypedPrelude.aMod_aOfInt,
+    AlienTypedPrelude.aI64Popcnt_aOfI64, AlienTypedPrelude.aI64Ctz_aOfI64,
+    AlienTypedPrelude.aI64Clz_aOfI64, AlienTypedPrelude.alien_i32_toUInt32_toInt32,
+    AlienTypedPrelude.alien_u32_toInt32_toUInt32, AlienTypedPrelude.alien_fdiv_pos_eq,
+    AlienTypedPrelude.alien_fmod_pos_eq, AlienTypedPrelude.aBool_and_ite,
+    AlienTypedPrelude.alien_aBool_or_ite, AlienTypedPrelude.aOfBool_and_ite,
+    AlienTypedPrelude.aOfBool_or_ite, AlienTypedPrelude.aOfI64_ite, AlienTypedPrelude.aOfI64_ofInt_cond,
+    AlienTypedPrelude.alien_aOfBool_eq_aTrue, AlienTypedPrelude.alien_not_bang_eq_true,
+    AlienTypedPrelude.aOfI64_ne_nil, AlienTypedPrelude.aOfInt_ne_nil, AlienTypedPrelude.aOfU8_ne_nil,
+    AlienTypedPrelude.aOfI32_ne_nil, AlienTypedPrelude.aOfU32_ne_nil, AlienTypedPrelude.aOfU64_ne_nil,
+    AlienTypedPrelude.aOfStr_ne_nil, AlienTypedPrelude.aOfU8Arr_ne_nil,
+    AlienTypedPrelude.aOfI32Arr_ne_nil, AlienTypedPrelude.aOfI64Arr_ne_nil,
+    AlienTypedPrelude.aOfBoxedVec_ne_nil, AlienTypedPrelude.aOfTuple1_ne_nil,
+    AlienTypedPrelude.aOfTuple2_ne_nil, AlienTypedPrelude.aOfTuple3_ne_nil,
+    AlienTypedPrelude.aOfTuple4_ne_nil, AlienTypedPrelude.aOfPair_ne_nil,
+    AlienTypedPrelude.aIsOpt_aOfOpt_some, AlienTypedPrelude.aU8VecRef_aOfU8Arr,
+    AlienTypedPrelude.aU8VecSet_aOfU8Arr, AlienTypedPrelude.aI32VecRef_aOfI32Arr,
+    AlienTypedPrelude.aI32VecSet_aOfI32Arr, AlienTypedPrelude.aI64VecRef_aOfI64Arr,
+    AlienTypedPrelude.aI64VecSet_aOfI64Arr, AlienTypedPrelude.aVecSet_aOfBoxedVec,
+    AlienTypedPrelude.aStrByteAtI_eq, AlienTypedPrelude.aCharCodeAt_aOfStr,
+    AlienTypedPrelude.aBytesU16At_aOfStr, AlienTypedPrelude.aBytesU32At_aOfStr,
+    AlienTypedPrelude.aBytesU64At_aOfStr, AlienTypedPrelude.alien_aLeNat_two,
+    AlienTypedPrelude.alien_aLeNat_four, AlienTypedPrelude.alien_u8Wrap_of_range,
+    AlienTypedPrelude.alien_u8Wrap_idemp, AlienTypedPrelude.alien_u8Len_set,
+    AlienTypedPrelude.alien_u8Len_make, AlienTypedPrelude.alien_u8Ref_set_same_wrap,
+    AlienTypedPrelude.alien_u8Ref_set_ne, AlienTypedPrelude.alien_u8Ref_make,
+    AlienTypedPrelude.alien_i64Len_set, AlienTypedPrelude.alien_i64Len_make,
+    AlienTypedPrelude.alien_i64Ref_set_same, AlienTypedPrelude.alien_i64Ref_set_ne,
+    AlienTypedPrelude.alien_i64Ref_make, AlienTypedPrelude.alien_check_span_iff,
+    AlienTypedPrelude.alien_get_u8_in_bounds, AlienTypedPrelude.alien_get_u8_put_u8_same,
+    AlienTypedPrelude.alien_get_u8_put_u8_ne, AlienTypedPrelude.alien_put_u8_len,
+    AlienTypedPrelude.alien_put_u8_ref_same, AlienTypedPrelude.alien_put_u8_ref_ne,
+    AlienTypedPrelude.alien_get_i64_in_bounds, AlienTypedPrelude.alien_put_i64_len,
+    AlienTypedPrelude.alien_put_i64_ref_same, AlienTypedPrelude.alien_put_i64_ref_ne,
+    AlienTypedPrelude.alien_meta_write10_len, AlienTypedPrelude.alien_meta_write10_rc,
+    AlienTypedPrelude.alien_sparseBuf_len, AlienTypedPrelude.alien_dirtyMeta_len,
+    (show forall k : Int, -1152921504606846976 <= k -> k < 1152921504606846976 ->
+      AlienTypedPrelude.alienInFix61I64 (Int64.ofInt k) from AlienTypedPrelude.alien_inFix61I64_ofInt),
+    ne_eq, not_false_eq_true, Int.reduceNeg, Int.reduceLE, Int.reduceLT]))
 
 macro "alien_simp_all" : tactic =>
   `(tactic| (simp_all only [AlienTypedPrelude.alien_aGuard_true, AlienTypedPrelude.alien_aGuardTy_true,
@@ -90,15 +158,70 @@ macro "alien_simp_all" : tactic =>
     AlienTypedPrelude.aIsTuple_aOfTuple1, AlienTypedPrelude.aIsTuple_aOfTuple2,
     AlienTypedPrelude.aIsTuple_aOfTuple3, AlienTypedPrelude.aIsTuple_aOfTuple4,
     AlienTypedPrelude.aIsOpt_aOfOpt_none, AlienTypedPrelude.aIsRawStruct_of_rawStruct,
-    AlienTypedPrelude.aIsBoxedStruct_of_vec, and_self, true_and, and_true]))
+    AlienTypedPrelude.aIsBoxedStruct_of_vec,
+    AlienTypedPrelude.alien_fxWrap_of_bounds, AlienTypedPrelude.alien_fxWrap_idemp,
+    AlienTypedPrelude.alien_isFix_fxWrap, AlienTypedPrelude.alien_in61_fxWrap,
+    AlienTypedPrelude.aRet61_fxWrap, AlienTypedPrelude.aFx61OfInt_toInt,
+    AlienTypedPrelude.alien_i64_ofInt_toInt, AlienTypedPrelude.aIn61_aOfI64,
+    AlienTypedPrelude.aRet61_aOfI64, AlienTypedPrelude.aRet61_ite, AlienTypedPrelude.aFxAdd_aOfI64,
+    AlienTypedPrelude.aFxSub_aOfI64, AlienTypedPrelude.aFxMul_aOfI64, AlienTypedPrelude.aFxMulHi_aOfI64,
+    AlienTypedPrelude.aFxDiv_aOfI64, AlienTypedPrelude.aFxMod_aOfI64, AlienTypedPrelude.aFxAnd_aOfI64,
+    AlienTypedPrelude.aFxOr_aOfI64, AlienTypedPrelude.aFxXor_aOfI64, AlienTypedPrelude.aFxShl_aOfI64,
+    AlienTypedPrelude.aFxShr_aOfI64, AlienTypedPrelude.aFxShlLit_aOfI64,
+    AlienTypedPrelude.aFxShrLit_aOfI64, AlienTypedPrelude.aFxLt_aOfI64, AlienTypedPrelude.aFxGt_aOfI64,
+    AlienTypedPrelude.aFxLe_aOfI64, AlienTypedPrelude.aFxGe_aOfI64, AlienTypedPrelude.aFxEq_aOfI64,
+    AlienTypedPrelude.aFx61Add_no_wrap, AlienTypedPrelude.aFx61Sub_no_wrap,
+    AlienTypedPrelude.alien_aBitInRange_of_u64, AlienTypedPrelude.alien_aBitInRange_of_i64,
+    AlienTypedPrelude.aU64Div_aOfU64, AlienTypedPrelude.aU64Rem_aOfU64, AlienTypedPrelude.aDiv_aOfInt,
+    AlienTypedPrelude.aMod_aOfInt, AlienTypedPrelude.aI64Popcnt_aOfI64,
+    AlienTypedPrelude.aI64Ctz_aOfI64, AlienTypedPrelude.aI64Clz_aOfI64,
+    AlienTypedPrelude.alien_i32_toUInt32_toInt32, AlienTypedPrelude.alien_u32_toInt32_toUInt32,
+    AlienTypedPrelude.alien_fdiv_pos_eq, AlienTypedPrelude.alien_fmod_pos_eq,
+    AlienTypedPrelude.aBool_and_ite, AlienTypedPrelude.aOfBool_and_ite, AlienTypedPrelude.aOfI64_ite,
+    AlienTypedPrelude.aOfI64_ofInt_cond, AlienTypedPrelude.alien_aOfBool_eq_aTrue,
+    AlienTypedPrelude.alien_not_bang_eq_true, AlienTypedPrelude.aOfI64_ne_nil,
+    AlienTypedPrelude.aOfInt_ne_nil, AlienTypedPrelude.aOfU8_ne_nil, AlienTypedPrelude.aOfI32_ne_nil,
+    AlienTypedPrelude.aOfU32_ne_nil, AlienTypedPrelude.aOfU64_ne_nil, AlienTypedPrelude.aOfStr_ne_nil,
+    AlienTypedPrelude.aOfU8Arr_ne_nil, AlienTypedPrelude.aOfI32Arr_ne_nil,
+    AlienTypedPrelude.aOfI64Arr_ne_nil, AlienTypedPrelude.aOfBoxedVec_ne_nil,
+    AlienTypedPrelude.aOfTuple1_ne_nil, AlienTypedPrelude.aOfTuple2_ne_nil,
+    AlienTypedPrelude.aOfTuple3_ne_nil, AlienTypedPrelude.aOfTuple4_ne_nil,
+    AlienTypedPrelude.aOfPair_ne_nil, AlienTypedPrelude.aIsOpt_aOfOpt_some,
+    AlienTypedPrelude.aU8VecRef_aOfU8Arr, AlienTypedPrelude.aU8VecSet_aOfU8Arr,
+    AlienTypedPrelude.aI32VecRef_aOfI32Arr, AlienTypedPrelude.aI32VecSet_aOfI32Arr,
+    AlienTypedPrelude.aI64VecRef_aOfI64Arr, AlienTypedPrelude.aI64VecSet_aOfI64Arr,
+    AlienTypedPrelude.aVecSet_aOfBoxedVec, AlienTypedPrelude.aStrByteAtI_eq,
+    AlienTypedPrelude.aCharCodeAt_aOfStr, AlienTypedPrelude.aBytesU16At_aOfStr,
+    AlienTypedPrelude.aBytesU32At_aOfStr, AlienTypedPrelude.aBytesU64At_aOfStr,
+    AlienTypedPrelude.alien_aLeNat_two, AlienTypedPrelude.alien_aLeNat_four,
+    AlienTypedPrelude.alien_u8Wrap_of_range, AlienTypedPrelude.alien_u8Wrap_idemp,
+    AlienTypedPrelude.alien_u8Len_set, AlienTypedPrelude.alien_u8Len_make,
+    AlienTypedPrelude.alien_u8Ref_set_same_wrap, AlienTypedPrelude.alien_u8Ref_set_ne,
+    AlienTypedPrelude.alien_u8Ref_make, AlienTypedPrelude.alien_i64Len_set,
+    AlienTypedPrelude.alien_i64Len_make, AlienTypedPrelude.alien_i64Ref_set_same,
+    AlienTypedPrelude.alien_i64Ref_set_ne, AlienTypedPrelude.alien_i64Ref_make,
+    AlienTypedPrelude.alien_check_span_iff, AlienTypedPrelude.alien_get_u8_in_bounds,
+    AlienTypedPrelude.alien_get_u8_put_u8_same, AlienTypedPrelude.alien_get_u8_put_u8_ne,
+    AlienTypedPrelude.alien_put_u8_len, AlienTypedPrelude.alien_put_u8_ref_same,
+    AlienTypedPrelude.alien_put_u8_ref_ne, AlienTypedPrelude.alien_get_i64_in_bounds,
+    AlienTypedPrelude.alien_put_i64_len, AlienTypedPrelude.alien_put_i64_ref_same,
+    AlienTypedPrelude.alien_put_i64_ref_ne, AlienTypedPrelude.alien_meta_write10_len,
+    AlienTypedPrelude.alien_meta_write10_rc, AlienTypedPrelude.alien_sparseBuf_len,
+    AlienTypedPrelude.alien_dirtyMeta_len,
+    (show forall a b : Bool, (if a = true then AlienPrelude.aBool true else AlienPrelude.aBool b) =
+      AlienPrelude.aBool (a || b) from fun a b => by cases a <;> rfl),
+    (show forall a b : Bool, (if a = true then AlienTypedPrelude.aOfBool true else AlienTypedPrelude.aOfBool b) =
+      AlienTypedPrelude.aOfBool (a || b) from fun a b => by cases a <;> rfl),
+    ne_eq, not_false_eq_true, Int.reduceNeg, Int.reduceLE, Int.reduceLT, and_self, true_and, and_true]))
 
 macro "alien_omega" : tactic =>
-  `(tactic| ((try alien_simp_all); first | done | omega | (constructor <;> omega)))
+  `(tactic| (first | done | omega | (constructor <;> omega)
+                   | ((try alien_simp_all); first | done | omega | (constructor <;> omega))))
 
 macro "alien_bounds" : tactic =>
   `(tactic| ((try simp only [AlienTypedPrelude.alienInFix61, AlienTypedPrelude.alienInFix61I64,
     AlienPrelude.aFxHalf, AlienPrelude.aFxModVal, AlienTypedPrelude.aU8ArrSet_size,
     AlienTypedPrelude.aI32ArrSet_size, AlienTypedPrelude.aI64ArrSet_size,
-    Int.ofNat_eq_natCast] at *); (try alien_simp_all); first | done | omega | (constructor <;> omega)))
+    Int.ofNat_eq_natCast] at *); alien_omega))
 
 end AlienSimp

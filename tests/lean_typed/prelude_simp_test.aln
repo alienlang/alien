@@ -27,6 +27,73 @@
 (def- run-rv (repo args) (!fs !exec)
   (run-rv-in repo repo args))
 
+;; Lemmas whose statements `alien_simp_all` must close without help. A few also follow from other lemmas in the set.
+(def- simp-all-lemmas () -> (list str)
+  (s/split-ws
+    (cat
+      "alien_fxWrap_of_bounds alien_fxWrap_idemp alien_isFix_fxWrap alien_in61_fxWrap aRet61_fxWrap "
+      "aFx61OfInt_toInt alien_i64_ofInt_toInt aIn61_aOfI64 aRet61_aOfI64 aRet61_ite aFxAdd_aOfI64 "
+      "aFxSub_aOfI64 aFxMul_aOfI64 aFxMulHi_aOfI64 aFxDiv_aOfI64 aFxMod_aOfI64 aFxAnd_aOfI64 "
+      "aFxOr_aOfI64 aFxXor_aOfI64 aFxShl_aOfI64 aFxShr_aOfI64 aFxShlLit_aOfI64 aFxShrLit_aOfI64 "
+      "aFxLt_aOfI64 aFxGt_aOfI64 aFxLe_aOfI64 aFxGe_aOfI64 aFxEq_aOfI64 aFx61Add_no_wrap "
+      "aFx61Sub_no_wrap alien_aBitInRange_of_u64 alien_aBitInRange_of_i64 aU64Div_aOfU64 aU64Rem_aOfU64 "
+      "aDiv_aOfInt aMod_aOfInt aI64Popcnt_aOfI64 aI64Ctz_aOfI64 aI64Clz_aOfI64 "
+      "alien_i32_toUInt32_toInt32 alien_u32_toInt32_toUInt32 alien_fdiv_pos_eq alien_fmod_pos_eq "
+      "aBool_and_ite aOfBool_and_ite aOfI64_ite aOfI64_ofInt_cond alien_aOfBool_eq_aTrue "
+      "alien_not_bang_eq_true aOfI64_ne_nil aOfInt_ne_nil aOfU8_ne_nil aOfI32_ne_nil aOfU32_ne_nil "
+      "aOfU64_ne_nil aOfStr_ne_nil aOfU8Arr_ne_nil aOfI32Arr_ne_nil aOfI64Arr_ne_nil aOfBoxedVec_ne_nil "
+      "aOfTuple1_ne_nil aOfTuple2_ne_nil aOfTuple3_ne_nil aOfTuple4_ne_nil aOfPair_ne_nil "
+      "aIsOpt_aOfOpt_some aU8VecRef_aOfU8Arr aU8VecSet_aOfU8Arr aI32VecRef_aOfI32Arr "
+      "aI32VecSet_aOfI32Arr aI64VecRef_aOfI64Arr aI64VecSet_aOfI64Arr aVecSet_aOfBoxedVec "
+      "aStrByteAtI_eq aCharCodeAt_aOfStr aBytesU16At_aOfStr aBytesU32At_aOfStr aBytesU64At_aOfStr "
+      "alien_aLeNat_two alien_aLeNat_four alien_u8Wrap_of_range alien_u8Wrap_idemp alien_u8Len_set "
+      "alien_u8Len_make alien_u8Ref_set_same_wrap alien_u8Ref_set_ne alien_u8Ref_make alien_i64Len_set "
+      "alien_i64Len_make alien_i64Ref_set_same alien_i64Ref_set_ne alien_i64Ref_make "
+      "alien_check_span_iff alien_get_u8_in_bounds alien_get_u8_put_u8_same alien_get_u8_put_u8_ne "
+      "alien_put_u8_len alien_put_u8_ref_same alien_put_u8_ref_ne alien_get_i64_in_bounds "
+      "alien_put_i64_len alien_put_i64_ref_same alien_put_i64_ref_ne alien_meta_write10_len "
+      "alien_meta_write10_rc alien_sparseBuf_len alien_dirtyMeta_len ")))
+
+;; Range facts only `alien_simp` may know: `alien_simp_all` would drop a hypothesis stating one.
+(def- range-lemmas () -> (list str)
+  (s/split-ws
+    (cat
+      "alien_fxWrap_bounds aFx61OfInt_inFix61 aFx61Add_inFix61 aFx61Sub_inFix61 aFx61Mul_inFix61 "
+      "aFx61MulHi_inFix61 aFx61Div_inFix61 aFx61Mod_inFix61 aFx61And_inFix61 aFx61Or_inFix61 "
+      "aFx61Xor_inFix61 aFx61Shl_inFix61 aFx61Shr_inFix61 aFx61ShlLit_inFix61 aFx61ShrLit_inFix61 ")))
+
+;; Restate each lemma as a goal and close it with tactic `tac` alone.
+(def- lemma-goals ((names (list str)) (tac str) (acc (list str))) -> str
+  (if (null names)
+    (string-join (reverse acc) "")
+    (lemma-goals (cdr names) tac
+      (cons (cat "theorem fire_" (car names) " : type_of% @" (car names) " := by intros; " tac "\n") acc))))
+
+;; Both `or` bridges as goals named after tactic `tac` and closed by it.
+(def- or-goals ((tac str)) -> str
+  (cat "theorem or_bool_" tac " (a b : Bool) : (if a = true then aBool a else aBool b) = aBool (a || b) := by " tac "\n"
+       "theorem or_of_bool_" tac " (a b : Bool) : (if a = true then aOfBool a else aOfBool b) = aOfBool (a || b) := by " tac "\n"))
+
+;; A proof file with one goal per lemma, goals that need several lemmas at once, and range facts that must survive
+;; `alien_simp_all` as hypotheses. The Bool hypothesis there makes the tactic do some work, or it would just fail.
+(def- simp-coverage-src () -> str
+  (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nimport AlienSimp\n"
+       "open AlienPrelude AlienTypedPrelude AlienSimp\n"
+       (lemma-goals (simp-all-lemmas) "alien_simp_all" nil)
+       (lemma-goals (range-lemmas) "alien_simp" nil)
+       (or-goals "alien_simp")
+       (or-goals "alien_simp_all")
+       "theorem keep1 (x : Int) (b : Bool) (hb : aTruth (aOfBool b) = true) : aFxWrap x < aFxHalf /\\ b = true := by have h := alien_fxWrap_bounds x; alien_simp_all; exact h.2\n"
+       "theorem keep2 (a b : Int64) (c : Bool) (hc : aTruth (aOfBool c) = true) : (aFx61Add a b).toInt < 1152921504606846976 /\\ c = true := by have h : alienInFix61I64 (aFx61Add a b) := aFx61Add_inFix61 a b; alien_simp_all; unfold alienInFix61I64 alienInFix61 aFxHalf at h; omega\n"
+       "theorem keep3 (k : Int) (b : Bool) (h1 : -aFxHalf <= k) (h2 : k < aFxHalf) (hb : aTruth (aOfBool b) = true) : (Int64.ofInt k).toInt < aFxHalf /\\ b = true := by have h := alien_inFix61I64_ofInt k h1 h2; alien_simp_all; exact h.2\n"
+       "theorem lit1 : alienInFix61I64 (Int64.ofInt 7) := by alien_simp\n"
+       "theorem lit2 (a b : Int64) : aFxAdd (aFxAdd (aOfI64 (Int64.ofInt (-7))) (aOfI64 (aFx61Mul a b))) (aOfI64 (Int64.ofInt 7)) = aOfI64 (aFx61Add (aFx61Add (Int64.ofInt (-7)) (aFx61Mul a b)) (Int64.ofInt 7)) := by alien_simp\n"
+       "theorem c1 (a b c : Int64) (ha : alienInFix61I64 a) (hb : alienInFix61I64 b) (hc : alienInFix61I64 c) : aFxAdd (aOfI64 a) (aFxMul (aOfI64 b) (aOfI64 c)) = aOfI64 (aFx61Add a (aFx61Mul b c)) := by have hm := aFx61Mul_inFix61 b c; alien_simp_all\n"
+       "theorem c2 (xs : List Int) (i v : Int) (h0 : 0 <= i) (h1 : i < aU8VecLenTyped xs) (hv0 : 0 <= v) (hv1 : v <= 255) : aU8VecRefTyped (aU8VecSetTyped xs i v) i = v /\\ aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by alien_simp_all\n"
+       "theorem c3 (x : Int) : Int.fmod x 256 < 256 := by alien_omega\n"
+       "theorem c4 (xs : List Int) (i v : Int) (h : i < aU8VecLenTyped xs) : i < aU8VecLenTyped (aU8VecSetTyped xs i v) := by alien_bounds\n"
+       "theorem c5 (xs : List Int) (i : Int) (h : 255 < aU8VecRefTyped xs i) : False := by have hb := alien_u8Ref_bounds xs i; alien_omega\n"))
+
 ;; CLI entry point verifying AlienTypedPrelude, AlienSimp, and canonical symlink/macro security gates.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((repo (sh/cwd))
@@ -64,6 +131,11 @@
                           "theorem t10 (i lo step : Int) (hs : 0 < step) (hg : lo < i) (hfx : alienInFix61 (i - step)) : (aFxWrap (i - step) - lo).toNat < (i - lo).toNat := wf_fx61_countdown i lo step hs hg hfx\n")))
               (r-demo (run-rv repo (list "--verify-acr-file" demo-path)))
               (ok (and ok (check (fx= (at r-demo 0) 0) (cat "TypedPreludeDemo.lean failed --verify-acr-file: " (at r-demo 1) (at r-demo 2)))))
+              ;; 2b. Positive: the macros alone close the statement of every lemma added to the simp sets.
+              (cov-path (sh/path-join tdir "TypedSimpCoverage.lean"))
+              (_wc (write-file cov-path (simp-coverage-src)))
+              (r-cov (run-rv repo (list "--verify-acr-file" cov-path)))
+              (ok (and ok (check (fx= (at r-cov 0) 0) (cat "TypedSimpCoverage.lean failed --verify-acr-file: " (at r-cov 1) (at r-cov 2)))))
               ;; 3. Negative: renamed copy, non-normalized `..`, and canonical-path leaf/parent/grandparent symlinks MUST be rejected.
               (fake-simp (sh/path-join tdir "AlienSimp.lean"))
               (_w2 (write-file fake-simp (read-file (sh/path-join repo "bench/verify/AlienSimp.lean"))))
