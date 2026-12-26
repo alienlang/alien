@@ -161,6 +161,20 @@
               (_ nil)))
            (_ nil)))))
 
+;; Preserves full-cap indefinite-array CTape materialization: canonical header pushes cb to 64 MiB + 1.
+(def- full-cap-indef-array? () -> bool
+  (let* ((fill (fx- 67108864 65542))
+         (word (bytes-u32 (fxor (fxshl (fxand fill 255) 24)
+                                (fxor (fxshl (fxand (fxshr fill 8) 255) 16)
+                                      (fxor (fxshl (fxand (fxshr fill 16) 255) 8) (fxand (fxshr fill 24) 255))))))
+         (doc (bytes-concat (list (hx "9f") (repeat-bytes (bytes-byte 0) 65535) (bytes-byte 90)
+                                  word (repeat-bytes "a" fill) (hx "ff")))))
+    (and (fx= (len doc) 67108864)
+         (match (c/cbor-decode-opts doc (full-wire-opts))
+           ((res/Ok a)
+            (match (c/cbor-items a) ((res/Some items) (fx= (len items) 65536)) (_ nil)))
+           (_ nil)))))
+
 ;; Produces a wide map with 199,999 items in reverse key order, right below the hard cap.
 (def- wide-entries ((i i64) (acc (list (pair c/CborVal c/CborVal)))) -> (list (pair c/CborVal c/CborVal))
   (if (fx= i 99999) acc
@@ -228,5 +242,5 @@
     (gate "200,001 array elements" (best-reject c/cbor-decode items "max-items" 9 1000000000) 1000000)
     (gate "depth-30 shared DAG" (best-reject encode-reject shared "max-bytes" 9 1000000000) 10000)
     (lookup-dag-gates shared)
-    (if (and (output-edges) (input-edge) (full-cap-key?) (wide-map?) (bridge-scale?)) "CBOR_SCALE_OK"
+    (if (and (output-edges) (input-edge) (full-cap-key?) (full-cap-indef-array?) (wide-map?) (bridge-scale?)) "CBOR_SCALE_OK"
       (error "CBOR scale or boundary check failed"))))
