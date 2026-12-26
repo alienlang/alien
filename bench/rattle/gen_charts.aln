@@ -89,8 +89,8 @@
          (wa (bar-w al-ms vmax 136))
          (wr (bar-w rt-ms vmax 136))
          (badge (if win
-                  (cat (fmt-dec (if (f64> ratio 0.0) (f64/ 1.0 ratio) 1.0) 2) "x #1")
-                  (cat (fmt-dec ratio 2) "x WIP")))
+                  (cat (fmt-dec (if (f64> al-ms 0.0) (f64/ rt-ms al-ms) 1.0) 2) "x #1")
+                  (cat (fmt-dec (if (f64> rt-ms 0.0) (f64/ al-ms rt-ms) ratio) 2) "x WIP")))
          (val-s (cat (fmt-dec al-ms 1) " / " (fmt-dec rt-ms 1) " ms")))
     (cat
       "  <text x=\"16\" y=\"" (str (fx+ y 9)) "\" class=\"l\" fill=\"" fg "\">" (xml-esc name) "</text>\n"
@@ -196,8 +196,8 @@
          (wip (j/jget-int ov "wip" 0))
          (p1 (render-pair-panel 68 "Stripped Static Binary (hello)" (cat (fmt-dec (f64/ rt-kb al-kb) 2) "x smaller") t
                al-kb rt-kb (cat (fmt-dec al-kb 2) " KB") (cat (fmt-dec rt-kb 2) " KB") pal))
-         (p2 (render-pair-panel 126 "Self-Compile Fixed Point (1T vs 24T)" (cat (fmt-dec (f64/ rt-s5 al-s3) 2) "x faster") t
-               al-s3 rt-s5 (cat (fmt-dec al-s3 1) " s (1T)") (cat (fmt-dec rt-s5 1) " s (24T)") pal))
+         (p2 (render-pair-panel 126 "Self-Compile Fixed Point (parallel vs 24T)" (cat (fmt-dec (f64/ rt-s5 al-s3) 2) "x faster") t
+               al-s3 rt-s5 (cat (fmt-dec al-s3 1) " s (parallel)") (cat (fmt-dec rt-s5 1) " s (24T)") pal))
          (p3 (render-pair-panel 184 "Cold Release Compile (fib42)" (cat (fmt-dec (f64/ rt-cf al-cf) 2) "x faster") t
                al-cf rt-cf (cat (fmt-dec al-cf 1) " ms") (cat (fmt-dec rt-cf 1) " ms") pal))
          (p4 (render-pair-panel 242 "Core Systems: SHA-256 (2 MiB)" (cat (fmt-dec (f64/ rt-sh al-sh) 2) "x faster") t

@@ -1153,10 +1153,11 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     **11/11** classic **1.884x**; **7/7** scalar **1.487x**), including `DeltaBlue` `#1` at **4.954 ms** (`1.043x` Clang / `1.021x`
     GCC) and `Json` `#1` at **3.828 ms** (`1.471x` Clang / `1.277x` GCC); only `Havlak` (`6.779 ms`,
     `0.729x` Clang / `0.814x` GCC; under `perf stat`, `6.781 ms` also trails bounds-checked Clang `5.570 ms` and GCC `5.950 ms`) and microbenchmark `arr_xform_1m_x100` vs `-march=native` (`5.834` vs `5.748` / `5.190 ms`) remain **Active WIP (optimization in progress)**.
-  - **[Alien vs Rattle](../bench/rattle/results.json):** Across 63 canonical rows, Alien has 39 wins, two ties and 22 Active WIP results.
-    - AWFY: `1.603x` geometric mean and 11 wins in 14 workloads.
-    - Stage-3 self-compile: `17.59 s` on about four cores vs `48.0 s` on 24 threads. Alien's pinned single-core CPU time is `70.42 s`.
-    - The 22 gaps comprise ten compression tests, four ray-tracer cases, three AWFY workloads, three microbenchmarks and two compile-time tests.
+  - **[Alien vs Rattle](../bench/rattle/results.json):** Across 63 canonical rows (refreshed on `8cc959a085b`, 2026-12-26), Alien has 47 wins, two ties and 14 Active WIP results (`+8` live flips, `0` regressions).
+    - AWFY: `1.772x` geometric mean and 14/14 wins (100% sweep, flipping `CD`, `Havlak` and `Json`).
+    - Ray Tracer: 4/4 wins (100% sweep over Rattle AVX2 and AVX-512 on `stairs` and `town`, 1T and 8T).
+    - Stage-3 self-compile: `17.361 s` wall under default parallel M4b (`460%` median CPU util) vs `48.0 s` on 24 threads (`2.76x` faster wall time). Alien's pinned single-core CPU time is `82.127 s`.
+    - The 14 Active WIP rows comprise nine `zlib` workloads (vs AVX-512 `asm fn`; five vs pure Rattle), three Core Micros held conservatively in WIP pending harness check-in, and two compile-time tests (`compile_json_xlang`, `compile_awfy_all14`).
   - **AlienTouch native codegen & M1 diff
     ([`bench/touch/results_native_codegen.json`](../bench/touch/results_native_codegen.json),
     [`bench/touch/head_to_head_report.json`](../bench/touch/head_to_head_report.json),

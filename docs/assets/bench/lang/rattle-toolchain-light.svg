@@ -14,22 +14,22 @@
   <line x1="16" y1="48" x2="374" y2="48" stroke="#d0d7de" stroke-width="1"/>
   <text x="16" y="68" class="s" fill="#1f2328">Stripped Static Binary (hello)</text>
   <rect x="276" y="57" width="98" height="16" rx="8" fill="#dafbe1"/>
-  <text x="325" y="68" text-anchor="middle" class="p" fill="#116329">6.88x smaller</text>
+  <text x="325" y="68" text-anchor="middle" class="p" fill="#116329">6.91x smaller</text>
   <text x="16" y="88" class="l" fill="#1f2328">Alien</text>
   <rect x="64" y="78" width="180" height="12" rx="3" fill="#eaeef2"/>
   <rect x="64" y="78" width="26" height="12" rx="3" fill="#1a7f37"/>
-  <text x="374" y="88" text-anchor="end" class="v" fill="#1a7f37">9.86 KB</text>
+  <text x="374" y="88" text-anchor="end" class="v" fill="#1a7f37">9.82 KB</text>
   <text x="16" y="104" class="l" fill="#59636e">Rattle</text>
   <rect x="64" y="94" width="180" height="12" rx="3" fill="#eaeef2"/>
   <rect x="64" y="94" width="180" height="12" rx="3" fill="#0969da"/>
   <text x="374" y="104" text-anchor="end" class="v" fill="#59636e">67.85 KB</text>
-  <text x="16" y="126" class="s" fill="#1f2328">Self-Compile Fixed Point (1T vs 24T)</text>
+  <text x="16" y="126" class="s" fill="#1f2328">Self-Compile Fixed Point (parallel vs 24T)</text>
   <rect x="276" y="115" width="98" height="16" rx="8" fill="#dafbe1"/>
-  <text x="325" y="126" text-anchor="middle" class="p" fill="#116329">2.73x faster</text>
+  <text x="325" y="126" text-anchor="middle" class="p" fill="#116329">2.76x faster</text>
   <text x="16" y="146" class="l" fill="#1f2328">Alien</text>
   <rect x="64" y="136" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="136" width="66" height="12" rx="3" fill="#1a7f37"/>
-  <text x="374" y="146" text-anchor="end" class="v" fill="#1a7f37">17.6 s (1T)</text>
+  <rect x="64" y="136" width="65" height="12" rx="3" fill="#1a7f37"/>
+  <text x="374" y="146" text-anchor="end" class="v" fill="#1a7f37">17.4 s (parallel)</text>
   <text x="16" y="162" class="l" fill="#59636e">Rattle</text>
   <rect x="64" y="152" width="180" height="12" rx="3" fill="#eaeef2"/>
   <rect x="64" y="152" width="180" height="12" rx="3" fill="#0969da"/>
@@ -67,5 +67,5 @@
   <rect x="64" y="326" width="180" height="12" rx="3" fill="#eaeef2"/>
   <rect x="64" y="326" width="180" height="12" rx="3" fill="#0969da"/>
   <text x="374" y="336" text-anchor="end" class="v" fill="#59636e">137.8 ms</text>
-  <text x="16" y="370" class="n" fill="#59636e">Overall (63 rows): 39 #1 | 2 Tie | 22 Active WIP</text>
+  <text x="16" y="370" class="n" fill="#59636e">Overall (63 rows): 47 #1 | 2 Tie | 14 Active WIP</text>
 </svg>
