@@ -138,6 +138,11 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 - **Uniform style & exact equal heights inside every SVG grid:**
   - Every card in a 2-up or 2x2 grid MUST share the exact same visual system (`viewBox="0 0 386 H"`, `width="390"`, `rx="10"`, `16.5px` title at `y="29.0"`, `13.5px` subtitle/badge using middle-dot `·` rather than `|`, `14.5px` row labels, `11.0px rx="4"` bars or uniform paired bars, and matching Light/Dark `<picture>` palettes).
   - Equalize card heights across every sibling grid (`0.0px` height and outer-border variance, with bottom badges aligned flush along the bottom edge).
+- **Benchmark card palette (light / dark):**
+  - Frame fill: `#f6f8fa` / `#161b22`; frame stroke: `#d0d7de` / `#30363d`; bar tracks: `#eaeef2` / `#21262d`.
+  - Alien bar: `#0f766e` / `#2dd4bf`. A second Alien variant may use `#14b8a6` / `#5eead4`. Keep rival colors distinct and consistent across themes and comparable cards. On ratio charts, the rival color can identify the denominator.
+  - Rival colors: sky `#0284c7` / `#38bdf8`, slate `#475569` / `#94a3b8`, indigo `#4f46e5` / `#818cf8`, amber `#b45309` / `#f59e0b`, green `#16a34a` / `#4ade80`, rose `#be185d` / `#f472b6`, violet `#7c3aed` / `#a78bfa`.
+  - Teal callout fill: `#ccfbf1` / `#0f3d3b`; stroke: `#5eead4` / `#14b8a6`; text: `#0f766e` / `#2dd4bf`.
 - **Mobile readability (iPhone 13 rendered-pixel floor):**
   - On a `390px` phone (`358px` GitHub content width), verify `effective_px = font_size * min(1, 358 / viewBox_width)` meets **`>= 12.0px`** for badges/notes, **`>= 13.0px`** for row labels/body, and **`>= 15.0px`** for headings.
   - Wrap long subtitles/badges onto 2 lines rather than shrinking fonts, and verify zero text overlap or clipping under wider fallback fonts (`DejaVu Sans`, `Liberation Sans`).

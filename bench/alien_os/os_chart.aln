@@ -67,15 +67,27 @@
   ;; Leave clearance between the bottom of one bar and the next label.
   (def- row-step () -> i64 30)
 
+  ;; Map each runtime row to its distinct canonical bar color class.
+  (def- bar-class ((name str) (alien bool)) -> str
+    (cond
+      (alien "alien")
+      ((s/starts-with name "Go ") "go")
+      ((s/starts-with name "Node ") "node")
+      ((s/starts-with name "Linux eventfd") "linux-ev")
+      ((s/starts-with name "Linux AF_UNIX") "linux-ux")
+      ((s/starts-with name "Linux ") "linux-pipe")
+      ((s/starts-with name "C ") "c")
+      (t "other")))
+
   ;; Paint each raw median next to its label, with an explicit skip where applicable.
   (def- draw-rows ((xs (list map)) (x i64) (y i64) (scale str) (maxval f64)) -> str
     (if (null xs) ""
-      (let* ((entry (car xs)) (m (get entry "metric")) (alien (get entry "alien")))
-        (cat (label (if alien "name bold" "name") x y nil (get entry "label"))
+      (let* ((entry (car xs)) (m (get entry "metric")) (alien (get entry "alien")) (name (get entry "label")))
+        (cat (label (if alien "name bold" "name") x y nil name)
              (label (if alien "name bold" "name") (fx+ x 346) y t (if m (b/fmt-f64-2 m) "skipped"))
              (if (and m (not (equal scale "none")))
                (cat (rect "track" x (fx+ y 5) 346 8 3)
-                    (rect (if alien "alien" "other") x (fx+ y 5) (bar-width m maxval (equal scale "sqrt")) 8 3)) "")
+                    (rect (bar-class name alien) x (fx+ y 5) (bar-width m maxval (equal scale "sqrt")) 8 3)) "")
              (draw-rows (cdr xs) x (fx+ y (row-step)) scale maxval)))))
 
   ;; Find the largest measured row, ignoring optional arms that were skipped.
@@ -89,7 +101,7 @@
     (let* ((maxval (max-metric xs 0.0))
            (height (fx+ 56 (fx* (row-step) (len xs)))))
       (cons (fx+ y (fx+ height 12))
-            (cat (rect "card" 6 y 374 height 8)
+            (cat (rect "card" 6 y 374 height 10)
                  (label "heading" 20 (fx+ y 23) nil title)
                  (label "muted" 20 (fx+ y 43) nil subtitle)
                  (draw-rows xs 20 (fx+ y 66) scale maxval)))))
@@ -103,11 +115,11 @@
   ;; Style the figure with a readable white fallback and native dark-theme colors.
   (def- svg-style () -> str
     (cat "  <style>\n"
-         "    svg{--bg:#fff;--card:#f6f8fa;--line:#d0d7de;--ink:#1f2328;--muted:#57606a;--track:#e6ebf0;--alien:#0f766e;--other:#64748b}\n"
-         "    @media(prefers-color-scheme:dark){svg{--bg:#0d1117;--card:#161b22;--line:#30363d;--ink:#e6edf3;--muted:#aab4be;--track:#27313c;--alien:#2dd4bf;--other:#94a3b8}}\n"
+         "    svg{--card:#f6f8fa;--line:#d0d7de;--ink:#1f2328;--muted:#57606a;--track:#eaeef2;--alien:#0f766e;--go:#0284c7;--c:#475569;--node:#16a34a;--linux-pipe:#b45309;--linux-ev:#4f46e5;--linux-ux:#be185d;--other:#475569}\n"
+         "    @media(prefers-color-scheme:dark){svg{--card:#161b22;--line:#30363d;--ink:#e6edf3;--muted:#aab4be;--track:#21262d;--alien:#2dd4bf;--go:#38bdf8;--c:#94a3b8;--node:#4ade80;--linux-pipe:#f59e0b;--linux-ev:#818cf8;--linux-ux:#f472b6;--other:#94a3b8}}\n"
          "    text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;fill:var(--ink)}\n"
-         "    .bg{fill:var(--bg);stroke:var(--line)}.card{fill:var(--card);stroke:var(--line)}\n"
-         "    .track{fill:var(--track)}.alien{fill:var(--alien)}.other{fill:var(--other)}\n"
+         "    .bg,.card{fill:var(--card);stroke:var(--line)}\n"
+         "    .track{fill:var(--track)}.alien{fill:var(--alien)}.go{fill:var(--go)}.c{fill:var(--c)}.node{fill:var(--node)}.linux-pipe{fill:var(--linux-pipe)}.linux-ev{fill:var(--linux-ev)}.linux-ux{fill:var(--linux-ux)}.other{fill:var(--other)}\n"
          "    .title{font-size:19px;font-weight:700}.heading{font-size:17px;font-weight:700}\n"
          "    .muted{fill:var(--muted);font-size:13.5px}.name{font-size:14.5px}.bold{font-weight:700}\n"
          "  </style>\n"))

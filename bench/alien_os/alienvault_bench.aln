@@ -276,16 +276,16 @@
     (let ((s1 (exec-sample bin mode scale)))
       (solo-loop bin mode scale (fx- rem 1) (cons (car s1) acc)))))
 
-;; Render mobile-readable Sovereign Violet SVG chart (386px viewBox, ALL fonts >= 13.0px -> >= 12.06px on iPhone 13!).
+;; Render the mobile-readable benchmark card with distinct C11 and OpenSSL bars.
 (def- render-svg ((dark bool) (j (map str any))) -> str
-  (let* ((bg (if dark "#0d1117" "#ffffff"))
+  (let* ((card (if dark "#161b22" "#f6f8fa"))
          (bdr (if dark "#30363d" "#d0d7de"))
-         (card (if dark "#161b22" "#f6f8fa"))
          (fg (if dark "#e6edf3" "#1f2328"))
          (mut (if dark "#8b949e" "#57606a"))
          (trk (if dark "#21262d" "#eaeef2"))
-         (ac (if dark "#a78bfa" "#5b21b6"))
-         (ot (if dark "#6e7681" "#8c959f"))
+         (ac (if dark "#2dd4bf" "#0f766e"))
+         (c11 (if dark "#94a3b8" "#475569"))
+         (openssl (if dark "#f59e0b" "#b45309"))
          (an (get j "alien_native_x64"))
          (cn (get j "c11_o3_openssl35"))
          (wn (get j "alien_wasm32_node24"))
@@ -320,8 +320,7 @@
          (mx-b (if (f64> b-a b-c) b-a b-c))
          (mx-a (if (f64> a-a a-c) a-a a-c)))
     (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 534\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
-         "  <rect width=\"386\" height=\"534\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
-         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"514\" rx=\"8\" fill=\"" card "\"/>\n"
+         "  <rect x=\"2\" y=\"2\" width=\"382\" height=\"530\" rx=\"10\" fill=\"" card "\" stroke=\"" bdr "\"/>\n"
          "  <text x=\"20\" y=\"36\" fill=\"" fg "\" font-size=\"16.5\" font-weight=\"700\">AlienKey Vault &amp; Blind Auth (p50)</text>\n"
          "  <text x=\"20\" y=\"56\" fill=\"" mut "\" font-size=\"13\">x86-64 ABBA | v1 " (stats/fmt2 vgz) " / v2 " (stats/fmt2 v2gz) " / PQ " (stats/fmt2 pqgz) " KiB</text>\n"
          ;; Row 1: All 18 Extracted Decision Roots
@@ -331,7 +330,7 @@
          "  <rect x=\"20\" y=\"112\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"112\" width=\"" (str (bar-w r-a mx-r)) "\" height=\"9\" rx=\"4\" fill=\"" ac "\"/>\n"
          "  <rect x=\"20\" y=\"125\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
-         "  <rect x=\"20\" y=\"125\" width=\"" (str (bar-w r-c mx-r)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
+         "  <rect x=\"20\" y=\"125\" width=\"" (str (bar-w r-c mx-r)) "\" height=\"9\" rx=\"4\" fill=\"" c11 "\"/>\n"
          ;; Row 2: 256 B AES-256-GCM-SIV + Wipe (KAT + HKDF-Expand-Only)
          "  <text x=\"20\" y=\"156\" fill=\"" fg "\" font-size=\"14\" font-weight=\"600\">256 B Entry Seal/Open + Wipe (GCM-SIV)</text>\n"
          "  <text x=\"20\" y=\"176\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien: " (stats/fmt2 s-a) " us</text>\n"
@@ -339,7 +338,7 @@
          "  <rect x=\"20\" y=\"182\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"182\" width=\"" (str (bar-w s-a mx-s)) "\" height=\"9\" rx=\"4\" fill=\"" ac "\"/>\n"
          "  <rect x=\"20\" y=\"195\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
-         "  <rect x=\"20\" y=\"195\" width=\"" (str (bar-w s-c mx-s)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
+         "  <rect x=\"20\" y=\"195\" width=\"" (str (bar-w s-c mx-s)) "\" height=\"9\" rx=\"4\" fill=\"" openssl "\"/>\n"
          ;; Row 3: Two-Phase Blind Auth Cut
          "  <text x=\"20\" y=\"226\" fill=\"" fg "\" font-size=\"14\" font-weight=\"600\">Two-Phase Blind Auth Cut (Phase 1..3)</text>\n"
          "  <text x=\"20\" y=\"246\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien: " (stats/fmt2 b-a) " us</text>\n"
@@ -347,7 +346,7 @@
          "  <rect x=\"20\" y=\"252\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"252\" width=\"" (str (bar-w b-a mx-b)) "\" height=\"9\" rx=\"4\" fill=\"" ac "\"/>\n"
          "  <rect x=\"20\" y=\"265\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
-         "  <rect x=\"20\" y=\"265\" width=\"" (str (bar-w b-c mx-b)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
+         "  <rect x=\"20\" y=\"265\" width=\"" (str (bar-w b-c mx-b)) "\" height=\"9\" rx=\"4\" fill=\"" c11 "\"/>\n"
          ;; Row 4: Argon2id Master Unlock (19456 KiB, t=2, p=1)
          "  <text x=\"20\" y=\"296\" fill=\"" fg "\" font-size=\"14\" font-weight=\"600\">Argon2id Master Unlock (19.0 MiB, t=2)</text>\n"
          "  <text x=\"20\" y=\"316\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien: " (stats/fmt2 a-a) " ms</text>\n"
@@ -355,7 +354,7 @@
          "  <rect x=\"20\" y=\"322\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"322\" width=\"" (str (bar-w a-a mx-a)) "\" height=\"9\" rx=\"4\" fill=\"" ac "\"/>\n"
          "  <rect x=\"20\" y=\"335\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
-         "  <rect x=\"20\" y=\"335\" width=\"" (str (bar-w a-c mx-a)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
+         "  <rect x=\"20\" y=\"335\" width=\"" (str (bar-w a-c mx-a)) "\" height=\"9\" rx=\"4\" fill=\"" openssl "\"/>\n"
          ;; Footer metrics (ALL >= 13.0px for iPhone 13 358px column readability!)
          "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey (A/B CAS vs reseal): " (stats/fmt2 pk-a) " vs " (stats/fmt2 pk-c) " us</text>\n"
          "  <text x=\"20\" y=\"392\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">v2 Sync Frame: " (stats/fmt2 sy-a) " us vs OSSL " (stats/fmt2 sy-c) " us</text>\n"

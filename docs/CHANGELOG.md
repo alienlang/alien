@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Extended the benchmark chart refresh to the AlienFS, AlienHAL, AlienBoot, AlienKey Vault, and Desktop light/dark pairs, the adaptive Web and OS charts, and legacy single-mode cards. Aligned the ML Mobile renderer and documented the shared palette without changing benchmark data.
 - Removed recursion-depth overrides from the generated desktop Lean certificate. Its wire proof uses
   `decide +kernel`; certificate statements and axiom reports are unchanged.
 - **Unified benchmark chart visual design:** Standardized 170 light and dark benchmark SVGs and 18 `.aln` chart generators across ML overview, ML training, VLM, Rattle, AWFY, audio, embedded, OTel, media, touch, mobile DB, and OS onto the canonical card frame (`rx="10"`), track styling, Alien Teal accent, distinct canonical rival bar colors, and Teal callout footers while preserving all benchmark numbers.

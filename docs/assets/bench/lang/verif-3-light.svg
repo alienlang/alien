@@ -10,8 +10,8 @@
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#57606a">Erlang (OTP)</text>
   <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">2</text>
-  <text x="16.0" y="128.0" font-size="13.0" font-style="italic" fill="#6e7781">484x fewer than C11</text>
-  <text x="16.0" y="144.5" font-size="13.0" font-style="italic" fill="#6e7781">gap too large for a linear chart</text>
+  <text x="16.0" y="128.0" font-size="13.0" font-style="italic" fill="#656d76">484x fewer than C11</text>
+  <text x="16.0" y="144.5" font-size="13.0" font-style="italic" fill="#656d76">gap too large for a linear chart</text>
   <text x="16.0" y="167.5" font-size="14.5" font-weight="600" fill="#57606a">Python</text>
   <text x="370.0" y="167.5" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">106</text>
   <rect x="16.0" y="174.5" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>

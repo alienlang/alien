@@ -587,7 +587,7 @@
 
 ;; Render one paired bar group (`an` vs `on`, e.g. Native vs Wasm32) at vertical offset `y` in a 386px viewBox.
 (def- svg-bar-row ((lbl str) (nat-ns f64) (wasm-ns f64) (y i64)
-                   (fg str) (mut str) (al str) (ot str) (trk str) (an str) (on str)) -> str
+                   (fg str) (al str) (ot str) (mut str) (trk str) (an str) (on str)) -> str
   (let* ((mx (if (f64> nat-ns wasm-ns) nat-ns wasm-ns))
          (scale (cond ((not (f64< mx 1000000.0)) 1000000.0) ((not (f64< mx 1000.0)) 1000.0) (t 1.0)))
          (unit (cond ((not (f64< mx 1000000.0)) "ms") ((not (f64< mx 1000.0)) "us") (t "ns")))
@@ -619,13 +619,13 @@
 
 ;; Render one mobile-friendly responsive 390px Light or Dark SVG chart from parsed `results` map.
 (def- render-svg ((dark bool) (res-m (map str any))) -> str
-  (let* ((bg (if dark "#0d1117" "#ffffff"))
-         (card (if dark "#161b22" "#f6f8fa"))
+  (let* ((card (if dark "#161b22" "#f6f8fa"))
          (bdr (if dark "#30363d" "#d0d7de"))
-         (fg (if dark "#e6edf3" "#1f2328"))
-         (mut (if dark "#8b949e" "#57606a"))
-         (al (if dark "#58a6ff" "#0969da"))
-         (ot (if dark "#6e7681" "#8c959f"))
+         (fg (if dark "#f0f6fc" "#1f2328"))
+         (mut (if dark "#94a3b8" "#57606a"))
+         (al (if dark "#2dd4bf" "#0f766e"))
+         (ot-wasm (if dark "#38bdf8" "#0284c7"))
+         (ot-c11 (if dark "#94a3b8" "#475569"))
          (trk (if dark "#21262d" "#eaeef2"))
          (n-ops (get (get res-m "native_x86_64_o2") "ops"))
          (w-ops (get (get res-m "wasm32_node") "ops"))
@@ -634,14 +634,13 @@
          (t1-gz (fmt-kib0 (fp-gz-delta fp "t1")))
          (te-gz (fmt-kib0 (fp-gz-delta fp "t1_enc")))
          (row (lambda ((lbl str) (k str) (y i64)) -> str
-                (svg-bar-row lbl (op-p50-ns n-ops k) (op-p50-ns w-ops k) y fg mut al ot trk "Native" "Wasm32")))
+                (svg-bar-row lbl (op-p50-ns n-ops k) (op-p50-ns w-ops k) y fg al ot-wasm mut trk "Native" "Wasm32")))
          (s2l (get (get res-m "s2_vs_c11_o3") "leaves"))
          (srow (lambda ((lbl str) (k str) (y i64)) -> str
                  (svg-bar-row lbl (num-f64 (get (get (get s2l k) "s2_ns") "p50"))
-                              (num-f64 (get (get (get s2l k) "c11_o3_ns") "p50")) y fg mut al ot trk "S2" "C11 -O3"))))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 1108\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
-         "  <rect width=\"386\" height=\"1108\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
-         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"1088\" rx=\"8\" fill=\"" card "\"/>\n"
+                              (num-f64 (get (get (get s2l k) "c11_o3_ns") "p50")) y fg al ot-c11 mut trk "S2" "C11 -O3"))))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 1108\" width=\"390\" font-family=\"system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif\">\n"
+         "  <rect x=\"2\" y=\"2\" width=\"382\" height=\"1104\" rx=\"10\" fill=\"" card "\" stroke=\"" bdr "\" stroke-width=\"1\"/>\n"
          "  <text x=\"20\" y=\"34\" fill=\"" fg "\" font-size=\"16.5\" font-weight=\"700\">AlienFS &amp; Proven Access (p50)</text>\n"
          "  <text x=\"20\" y=\"54\" fill=\"" mut "\" font-size=\"13\">Native x86-64 (-O2) vs Wasm32 Node v24</text>\n"
          "  <text x=\"20\" y=\"72\" fill=\"" mut "\" font-size=\"13\">T0 +" t0-gz " / T1 +" t1-gz " / T1-Enc +" te-gz " KiB gz</text>\n"

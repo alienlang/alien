@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="460" height="1243" viewBox="0 0 460 1243" role="img" aria-labelledby="title desc">
 <title id="title">AlienOS density, RPC and recovery</title>
 <desc id="desc">Pinned medians across distinct isolation tiers. Sweep labels show mode / max requests in flight. Linux PSS/RSS omit VmPTE and host kernel stacks. KVM PSS includes guest page tables. ACR verifies only the pure RPC payload MIR, not an end-to-end Verified-MIR SIP.</desc>
-<style>svg{--bg:#fff;--fg:#172431;--soft:#475569;--line:#cbd5e1;--band:#eef2f6;--brand:#0e6865}@media(prefers-color-scheme:dark){svg{--bg:#111820;--fg:#e8eef3;--soft:#b2c2d0;--line:#3b4a59;--band:#1c2935;--brand:#6ee7db}}text{font:16px system-ui,sans-serif;fill:var(--fg)}.title{font-weight:750;font-size:23px}.soft{fill:var(--soft);font-size:15px}.marker{fill:var(--soft);font-size:14px}.heading{fill:var(--brand);font-weight:700;font-size:19px}.number{font:15px ui-monospace,monospace;text-anchor:end}.box{fill:var(--bg);stroke:var(--line)}.band{fill:var(--band)}</style>
-<rect class="box" x="1" y="1" width="458" height="1241" rx="12"/>
+<style>svg{--bg:#f6f8fa;--fg:#1f2328;--soft:#57606a;--line:#d0d7de;--band:#eaeef2;--brand:#0f766e}@media(prefers-color-scheme:dark){svg{--bg:#161b22;--fg:#e6edf3;--soft:#94a3b8;--line:#30363d;--band:#21262d;--brand:#2dd4bf}}text{font:16px system-ui,sans-serif;fill:var(--fg)}.title{font-weight:750;font-size:23px}.soft{fill:var(--soft);font-size:15px}.marker{fill:var(--soft);font-size:14px}.heading{fill:var(--brand);font-weight:700;font-size:19px}.number{font:15px ui-monospace,monospace;text-anchor:end}.box{fill:var(--bg);stroke:var(--line)}.band{fill:var(--band)}</style>
+<rect class="box" x="1" y="1" width="458" height="1241" rx="10"/>
 <text class="title" x="18" y="35">AlienOS benchmark results</text>
 <text class="soft" x="18" y="59">Linux x86-64 | CPUs 181-184 | 11 round medians</text>
 <text class="heading" x="18" y="95">1,000 endpoints: density controls</text>

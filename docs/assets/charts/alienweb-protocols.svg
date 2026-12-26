@@ -3,13 +3,13 @@
   <desc id="desc">Mobile-friendly 640px benchmark comparison of AlienWeb against C -O3, Bun, Go, and Node.js across TLS 1.3 + HTTP/2, HTTP/3 + QUIC, Live CDC fan-out, Web + DB MVCC, Wasm ALNR RPC, and Core HTTP/1.1 workloads.</desc>
   <style>
     text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1f2328; }
-    .frame { fill: #fff; stroke: #d0d7de; }
+    .frame { fill: #f6f8fa; stroke: #d0d7de; }
     .card { fill: #f6f8fa; stroke: #d0d7de; }
     .track { fill: #eaeef2; }
     .rule { stroke: #d0d7de; }
     .pill-bg { fill: #edf2f7; stroke: #cbd5e1; }
     .pill { font-size: 11px; font-weight: 700; fill: #334155; }
-    .win-bg { fill: #e6f4f1; stroke: #99d6cc; }
+    .win-bg { fill: #ccfbf1; stroke: #5eead4; }
     .win { font-size: 11px; font-weight: 700; fill: #0f766e; }
     .whisker { stroke: #1f2328; stroke-width: 1.5; opacity: 0.78; }
     .title { font-size: 21px; font-weight: 700; }
@@ -21,25 +21,25 @@
     .sub, .foot { fill: #57606a; }
     .num.lead { font-weight: 700; }
     .alien { fill: #0f766e; }
-    .c { fill: #64748b; }
+    .c { fill: #475569; }
     .bun { fill: #4f46e5; }
     .go { fill: #0284c7; }
     .node { fill: #16a34a; }
     @media (prefers-color-scheme: dark) {
       text { fill: #e6edf3; }
-      .frame { fill: #0d1117; stroke: #30363d; }
+      .frame { fill: #161b22; stroke: #30363d; }
       .card { fill: #161b22; stroke: #30363d; }
       .track { fill: #21262d; }
       .rule { stroke: #30363d; }
       .pill-bg { fill: #21262d; stroke: #3b434b; }
       .pill { fill: #c9d1d9; }
-      .win-bg { fill: #122b29; stroke: #1f5c55; }
-      .win { fill: #5eead4; }
+      .win-bg { fill: #0f3d3b; stroke: #14b8a6; }
+      .win { fill: #2dd4bf; }
       .whisker { stroke: #e6edf3; opacity: 0.85; }
       .sub, .foot { fill: #a1abb6; }
-      .alien { fill: #5eead4; }
+      .alien { fill: #2dd4bf; }
       .c { fill: #94a3b8; }
-      .bun { fill: #a5b4fc; }
+      .bun { fill: #818cf8; }
       .go { fill: #38bdf8; }
       .node { fill: #4ade80; }
     }

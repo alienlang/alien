@@ -41,9 +41,9 @@
       ((equal ak "alien_pure") "#0f766e")
       ((equal ak "alien_o2") "#14b8a6")
       ((equal ak "go") "#0284c7")
-      ((equal ak "c_o0") "#94a3b8")
+      ((equal ak "c_o0") "#7c3aed")
       ((equal ak "c_o2") "#475569")
-      ((equal ak "rust_o0") "#d97706")
+      ((equal ak "rust_o0") "#4f46e5")
       ((equal ak "rust_o") "#b45309")
       ((equal ak "node") "#16a34a")
       ((equal ak "erlang") "#be185d")
@@ -59,8 +59,8 @@
   ;; Returns the secondary body and axis label text hex color.
   (def text-secondary () "#57606a")
 
-  ;; Returns the muted caption and footnote text hex color.
-  (def text-muted () "#6e7781")
+  ;; Returns muted caption and footnote text with sufficient contrast on the light card.
+  (def text-muted () "#656d76")
 
   ;; Returns the card and panel border stroke hex color.
   (def border-color () "#d0d7de")
@@ -71,8 +71,8 @@
   ;; Returns the nested panel surface background hex color.
   (def panel-bg () "#f6f8fa")
 
-  ;; Returns the outer SVG card background hex color.
-  (def card-bg () "#ffffff")
+  ;; Returns the light outer SVG card background, shared by legacy and responsive cards.
+  (def card-bg () (panel-bg))
 
   ;; Returns the Alien highlight badge background fill hex color.
   (def badge-bg () "#ccfbf1")
