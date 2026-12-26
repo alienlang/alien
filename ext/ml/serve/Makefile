@@ -44,8 +44,8 @@ AS_LIB_DEPS := $(ALIEN_LIB)/sjson.aln $(ALIEN_LIB)/json_scan.aln \
                $(ALIEN_LIB)/ptx_emit_cabi.aln $(ALIEN_LIB)/ptx_emit_cabi_verify.aln \
                $(ALIEN_LIB)/ptx_emit_sm90a.aln $(ALIEN_LIB)/gpu_verify_sm90a.aln \
                $(ALIEN_LIB)/ml/gpu_ir.aln $(ALIEN_LIB)/ml/math_pure.aln \
-               $(ALIEN_LIB)/ml/ptx_verify_o2.aln $(ALIEN_LIB)/ml/ptx_verify_isa.aln \
-               $(ALIEN_LIB)/ml/ptx_parse.aln
+               $(ALIEN_LIB)/ml/ptx_mods/ptx_verify_o2.aln $(ALIEN_LIB)/ml/ptx_mods/ptx_verify_isa.aln \
+               $(ALIEN_LIB)/ml/ptx_mods/ptx_parse.aln
 PURE_OBJS   := $(BUILD_DIR)/as_host_engine.o $(BUILD_DIR)/as_plan_leaves.o \
                $(BUILD_DIR)/as_fsm_leaves.o $(BUILD_DIR)/as_cu_drv.o
 

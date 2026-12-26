@@ -418,7 +418,7 @@ Do not modify input files while a reader is open.
   - *Alien-ML (`ml`)*: `Alien-S-GPU` (`defkernel`), `air_ptx`, and certifying Triton-like `deftile` DSL -> structured GPU-IR -> direct PTX 7.0/7.8 (`cp.async` + `mma.sync.aligned.m16n8k16`, zero LLVM, zero `nvcc`), plus deterministic SIMT race sim and C11 CPU backend.
 - **Static Kernel Safety**:
   - *PyTorch + Triton + NCCL*: Runtime illegal-memory-access / silent warp deadlock on divergent `bar.sync`.
-  - *Alien-ML (`ml`)*: Compile-time control-dependence uniformity verifier, 32-bank static SMEM analyzer ([`gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln)), `cp.async` drain checks, `:alias` RMW checks, and non-trapping `_err_flag` fault model.
+  - *Alien-ML (`ml`)*: Compile-time control-dependence uniformity verifier, 32-bank static SMEM analyzer ([`gpu_bank_check.aln`](../lib/ml/gpu_mods/gpu_bank_check.aln)), `cp.async` drain checks, `:alias` RMW checks, and non-trapping `_err_flag` fault model.
   - *Formal Proofs*: Backed by **625 Lean 4 machine-checked theorems** (`0 sorry`, zero skipped proof steps inside Lean: `209` extracted across `10` pure modules + `416` hand-modeled).
 - **Distributed Safety**:
   - *PyTorch + Triton + NCCL*: Collective mismatch or rank drop commonly hangs until NCCL watchdog timeout.
@@ -458,7 +458,7 @@ The bet behind Alien-ML is practical: removing stack boundaries and catching str
 - **Silent train/serve and warehouse-to-model skew**:
   - In production ML, many failed quality experiments come from pipeline drift rather than weak modeling ideas.
   - Common culprits include schema renames, missing-value sentinel drift (`0.0` vs. null), offline/online feature divergence, timestamp or label leakage, and rounding mismatches between training and serving.
-  - Sharing one language and schema across columnar extraction (`ml.parquet`, [`ml.featprep`](../lib/ml/featprep.aln), and AlienDW), tensor graphs (`lib/ml/`), and native serving ([`ml.recsys_serve`](../lib/ml/recsys_serve.aln), `ml.infer_engine`) lets teams define feature transforms and policies once.
+  - Sharing one language and schema across columnar extraction (`ml.parquet`, [`ml.featprep`](../lib/ml/recsys_core_mods/featprep.aln), and AlienDW), tensor graphs (`lib/ml/`), and native serving ([`ml.recsys_serve`](../lib/ml/recsys_serve_mods/recsys_serve.aln), `ml.infer_engine`) lets teams define feature transforms and policies once.
 - **Slow runtime feedback loops**:
   - Architecture edits (sequence towers, jagged inputs, interaction layers, multi-task losses, or fused ops) often fail minutes into distributed startup or silently corrupt gradients through mutated `.grad` state or aliasing.
   - Static typing, shape and finiteness contracts, pure functional autodiff (`value-and-grad`), `:donate` linearity checks, and explicit effect boundaries (`!pure` vs. `ml-run!`) surface structural bugs locally before spending GPU cycles.
@@ -468,7 +468,7 @@ The bet behind Alien-ML is practical: removing stack boundaries and catching str
   - Teams can trade an expensive dense block for a cheaper fused interaction, quantized table, or sequence kernel while measuring model quality and serving latency in the same codebase.
 - **Noisy attribution for small quality deltas**:
   - Improving mature models often hinges on reliably detecting small shifts (fractions of a percent in log-loss, normalized entropy, or calibration error).
-  - Deterministic streaming readers, explicit PRNG streams ([`ml.philox`](../lib/ml/philox.aln)), pure optimizer updates, and low-overhead native runs aim to cut run-to-run variance and raise clean ablations per GPU-hour.
+  - Deterministic streaming readers, explicit PRNG streams ([`ml.philox`](../lib/ml/gpu_mods/philox.aln)), pure optimizer updates, and low-overhead native runs aim to cut run-to-run variance and raise clean ablations per GPU-hour.
 
 ### Honest Boundaries: What Typing and Integration Do Not Solve
 
@@ -996,7 +996,7 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
   - `flash-attn-fwd-kernel` emits a tiled online-softmax FlashAttention-2 forward kernel (`O` and log-sum-exp `L` in `O(N)` memory, supporting causal and non-causal masks).
   - `flash-attn-bwd-kernel` emits the matching tiled recomputation backward kernel (`dQ`, `dK`, `dV` in `O(N)` memory).
   - `mma-bf16-gemm-kernel` emits a `16x8x16` BF16 Tensor Core GEMM (`D = A * B + C`) using `cp.async` global-to-shared staging and `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`.
-- **Staged Kernel Macros & AIR-to-PTX Bridge ([`lib/ml/defkernel.aln`](../lib/ml/defkernel.aln), [`lib/ml/air_ptx.aln`](../lib/ml/air_ptx.aln))**:
+- **Staged Kernel Macros & AIR-to-PTX Bridge ([`lib/ml/defkernel.aln`](../lib/ml/defkernel.aln), [`lib/ml/ptx_mods/air_ptx.aln`](../lib/ml/ptx_mods/air_ptx.aln))**:
   - `defkernel`, `defkernel-checked`, and `defkernel-ptx` eliminate quoted AST boilerplate by validating kernel headers at macro-expansion time and compiling directly through `gpu_fe`, `gpu_verify`, and `ptx_emit`.
   - `air-routine->gir` and `air-routine->ptx` lower Typed Alien-S / AIR-L `(routine ...)` forms with `(par-for (i start end) ...)` grid-stride loops directly into verified `GirKernel` IR and PTX 7.0/7.8 (`sm_80`/`sm_90`).
 - **Static Nested-PyTree Donation Verification ([`lib/ml/pytree_uniq.aln`](../lib/ml/pytree_uniq.aln))**:
@@ -1257,7 +1257,7 @@ Per-rep rates, loads, CPU lists and token ids of this run: [`bench/ml/results/re
   - Single-binary prefill-once + `infer-fork-rollouts!` copy-on-write rollouts, pure `--caps none` deterministic grading, and GRPO with differentiable Schulman `k3` KL against the frozen base policy (`adapter = nil`).
   - Live in-memory `infer-publish-lora!` and OpenAI-compatible SSE serving ([`lib/ml/infer_openai.aln`](../lib/ml/infer_openai.aln), [`examples/ml/serve_llm.aln`](../examples/ml/serve_llm.aln)).
 - **35 Lean 4 machine-checked Serving Theorems**:
-  - [`lib/ml/verify_paged_kv.aln`](../lib/ml/verify_paged_kv.aln) (18 theorems) and [`lib/ml/verify_infer.aln`](../lib/ml/verify_infer.aln) (17 theorems).
+  - [`lib/ml/gpu_mods/verify_paged_kv.aln`](../lib/ml/gpu_mods/verify_paged_kv.aln) (18 theorems) and [`lib/ml/gpu_mods/verify_infer.aln`](../lib/ml/gpu_mods/verify_infer.aln) (17 theorems).
   - Part of the **625 Lean 4 machine-checked theorem** corpus (`0 sorry`, zero skipped proof steps inside Lean: `209` extracted across `10` pure modules + `416` hand-modeled in `bench/verify/ml/*.lean`).
 
 ### Measured Inference & RLVR Benchmarks (AMD EPYC Genoa AVX-512F, POSIX SHM SPSC Ring IPC)

@@ -710,7 +710,7 @@ Universal AlienMVC scales progressively without adding dependencies or boilerpla
 - **Level 3 ([`mvc.dw_proj`](../lib/mvc/dw_proj.aln), [`mvc.warehouse`](../lib/mvc/warehouse.aln))**:
   - Derive a validated `DwProjectionSpec` that physically strips `VIS-OWNER` columns (`private_notes`, `email`) before passing a shadow `DbSnap` to [`dw.db_cdc_actor`](../lib/dw/db_cdc_actor.aln).
   - Runs pre-filtered owner-scoped **AlienQL (AQL)** analytics (`mvc-dw-query-owner-aql`) with optional parameterized SQL export rendering ([`dw.sql_render`](../lib/dw/sql_render.aln)).
-- **Level 4 ([`mvc.ml`](../lib/mvc/ml.aln), 100% `--caps none`)**: Export consent- and erasure-filtered `[N, D]` training matrices from AlienDW ([`dw.ml_bridge`](../lib/dw/ml_bridge.aln)), rank feeds with SIMD ANN + [`ml.recsys_serve`](../lib/ml/recsys_serve.aln), and build policy-checked record-field LLM prompts + UTF-8-safe OpenAI SSE streams ([`ml.infer_openai`](../lib/ml/infer_openai.aln)).
+- **Level 4 ([`mvc.ml`](../lib/mvc/ml.aln), 100% `--caps none`)**: Export consent- and erasure-filtered `[N, D]` training matrices from AlienDW ([`dw.ml_bridge`](../lib/dw/ml_bridge.aln)), rank feeds with SIMD ANN + [`ml.recsys_serve`](../lib/ml/recsys_serve_mods/recsys_serve.aln), and build policy-checked record-field LLM prompts + UTF-8-safe OpenAI SSE streams ([`ml.infer_openai`](../lib/ml/infer_openai.aln)).
 
 ---
 

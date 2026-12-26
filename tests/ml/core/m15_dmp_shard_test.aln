@@ -1,5 +1,5 @@
 ;;; tests/ml/core/m15_dmp_shard_test.aln -- Pure (--caps none) unit and adversarial tests
-;;; for lib/ml/dmp_shard.aln (greedy table-wise/column-wise DMP sharding, AllToAllv
+;;; for lib/ml/recsys_core_mods/dmp_shard.aln (greedy table-wise/column-wise DMP sharding, AllToAllv
 ;;; forward/backward splits, and independent plan verification).
 ;;;
 ;;; Run under --caps none:

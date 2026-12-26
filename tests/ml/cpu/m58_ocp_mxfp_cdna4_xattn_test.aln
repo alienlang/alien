@@ -533,7 +533,7 @@
   (print "  [OK] CTA partitioning with zero bleed and exact coverage, per-user tail-K masking")
   t)
 
-;; Exact @opt-hot target set of lib/ml/ocp_mxfp.aln, sorted as in the compiler report.
+;; Exact @opt-hot target set of lib/ml/gpu_mods/ocp_mxfp.aln, sorted as in the compiler report.
 (def- opt-targets () -> (list str)
   (list "block-scan" "codes-loop" "copy-n" "dequant-loop" "ident-loop" "mask-row"
         "pack4" "pack6" "pad-rows" "pow2-loop" "rne-loop" "run-scan" "softmax-weights"))
@@ -549,14 +549,14 @@
 
 ;; Checks the original module with --opt-notes --json --fail-on-opt-fallback: 0 bailouts, all active.
 (def- test-opt-hot () -> bool (!io !exec)
-  (let* ((r (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "lib/ml/ocp_mxfp.aln"
+  (let* ((r (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "lib/ml/gpu_mods/ocp_mxfp.aln"
                                 "-O2" "--check-only" "--opt-notes" "--json" "--fail-on-opt-fallback") ""))
          (_ (assert-true (cat "opt-notes gate: " (at r 2)) (fx= (at r 0) 0)))
          (doc (json/decode (at r 1)))
          (_ (assert-true "opt-notes JSON" (eq (car doc) 'ok)))
          (on (get (cdr doc) "opt_notes"))
          (pure (sh/exec-cmd (list "./build/alien" "-O1" "--caps" "none" "--lib-dir" "lib"
-                                   "--file" "lib/ml/ocp_mxfp.aln" "--check-only") ""))
+                                   "--file" "lib/ml/gpu_mods/ocp_mxfp.aln" "--check-only") ""))
          (_ (assert-true (cat "--caps none: " (at pure 2)) (fx= (at pure 0) 0))))
     (assert-true "0 @opt-hot bailouts, exact active target set"
                  (and (fx= (get on "target_bailout_count") 0)

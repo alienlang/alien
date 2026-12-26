@@ -2,7 +2,7 @@
 ;;; validation + decomposed serve_recsys library unit/integration test suite.
 ;;;
 ;;; Gate 1 (CPU / pure):
-;;;   - Verifies lib/ml/recsys_serve_cli.aln & lib/ml/recsys_serve_http.aln helpers & bounds
+;;;   - Verifies lib/ml/recsys_serve_mods/recsys_serve_cli.aln & lib/ml/recsys_serve_mods/recsys_serve_http.aln helpers & bounds
 ;;;   - Verifies examples/ml/serve_recsys.aln compiles cleanly with --acr -O1
 ;;;   - Verifies bench/ml/results/results_a100_recsys_realworld_e2e.json schema & invariants
 ;;; Gate 2 (Live GPU E2E, [SKIP] if no CUDA GPU):

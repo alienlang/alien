@@ -25,23 +25,23 @@
 ;; pre-existing closure bailouts from generic line generators, capped at the base count.
 (def- opt-hot-specs () -> (list any)
   (list (vec "lib/ml/gpu_ir.aln" (list "ml.gpu_ir/fmt-stmts" "ml.gpu_ir/smem-bytes-loop") 0)
-        (vec "lib/ml/ptx_emit.aln"
+        (vec "lib/ml/ptx_mods/ptx_emit.aln"
              (list "ml.ptx_emit/collect-stmts-lens" "ml.ptx_emit/emit-prologue-params"
                    "ml.ptx_emit/emit-stmts" "ml.ptx_emit/parse-reg-num") 0)
-        (vec "lib/ml/ptx_emit_sm80.aln"
+        (vec "lib/ml/ptx_mods/ptx_emit_sm80.aln"
              (list "ml.ptx_emit_sm80/ptx-ident-go" "ml.ptx_emit_sm80/scan-stmts"
                    "ml.ptx_emit_sm80/sm80-emit-stmts" "ml.ptx_emit_sm80/sm80-prologue") 0)
-        (vec "lib/ml/ptx_verify_isa.aln"
+        (vec "lib/ml/ptx_mods/ptx_verify_isa.aln"
              (list "ml.ptx_verify_isa/bytes-in-p" "ml.ptx_verify_isa/count-ops-go" "ml.ptx_verify_isa/hex-digits-p"
                    "ml.ptx_verify_isa/ptx-mods-scan" "ml.ptx_verify_isa/skip-ws" "ml.ptx_verify_isa/split-ops-csv"
                    "ml.ptx_verify_isa/split-top-ops-go") 0)
-        (vec "lib/ml/ptx_verify_o2.aln"
+        (vec "lib/ml/ptx_mods/ptx_verify_o2.aln"
              (list "ml.ptx_verify_o2/build-cfg-blocks" "ml.ptx_verify_o2/cfg-step-insns" "ml.ptx_verify_o2/collect-regs"
                    "ml.ptx_verify_o2/find-live-reg" "ml.ptx_verify_o2/scan-ptx" "ml.ptx_verify_o2/split-ptx-lines") 0)
-        (vec "lib/ml/gpu_verify.aln"
+        (vec "lib/ml/gpu_mods/gpu_verify.aln"
              (list "ml.gpu_verify/alias-dfs-loop" "ml.gpu_verify/check-alias-rmw-loop"
                    "ml.gpu_verify/check-smem-loop" "ml.gpu_verify/verify-stmts") 0)
-        (vec "lib/ml/gpu_verify_v2.aln"
+        (vec "lib/ml/gpu_mods/gpu_verify_v2.aln"
              (list "ml.gpu_verify_v2/v2-check-stmts" "ml.gpu_verify_v2/v2-prescan-ext" "ml.gpu_verify_v2/v2-ptx-ident-go"
                    "ml.gpu_verify_v2/v2-static-smem-layout-go" "ml.gpu_verify_v2/vc-row-ok-p") 0)
         (vec "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln"

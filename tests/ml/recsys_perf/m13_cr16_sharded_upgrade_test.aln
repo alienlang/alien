@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys_perf/m13_cr16_sharded_upgrade_test.aln -- Sharded RecSys engine upgrade tests
 ;;;
-;;; Verifies pure-Alien upgrades to lib/ml/recsys_sharded_4gpu.aln and
-;;; lib/ml/recsys_sharded_hstu_4gpu.aln:
+;;; Verifies pure-Alien upgrades to lib/ml/recsys_core_mods/recsys_sharded_4gpu.aln and
+;;; lib/ml/recsys_core_mods/recsys_sharded_hstu_4gpu.aln:
 ;;;   Gate 1 (pure, runs on CPU CI):
 ;;;     * ml.recsys_sharded_opts validators, i64->i32 fail-closed narrowing, 50% CSR byte reduction,
 ;;;       and PTX kernel emission sanity.

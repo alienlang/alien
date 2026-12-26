@@ -1004,7 +1004,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 
 **COUPLE-DIFF / PIN** (1,407 lines). Anchor: `cpAsyncV2_cg_requires_16B` at line 79.
 
-- Target: `lib/ml/ptx_verify_isa.aln`.
+- Target: `lib/ml/ptx_mods/ptx_verify_isa.aln`.
 - Existing check: `tests/ml/gpu/pure_aln_gpu_bridge_test.aln`.
 - Strengthen the existing live Lean evaluation in Makefile target `verify-ml` (Oracle 1), not a new binding.
   Keep the Alien comparison and pin the path through optimization,
@@ -1033,7 +1033,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 
 **DELETE** (2,270 lines). Anchor: `lookupWorkerHandle_some_mem` at line 1069.
 
-- Target: `lib/ml/recsys_serve_pool.aln`.
+- Target: `lib/ml/recsys_serve_mods/recsys_serve_pool.aln`.
 - Existing check: `tests/ml/recsys_perf/serving/m13_cr19_serve_pool_test.aln`.
 - Pool behavior is tested, not all jagged indexing. Permute empty and skewed batches across workers and
   compare recovered order, offsets and embeddings to serial evaluation; reject reuse of an expired handle.
