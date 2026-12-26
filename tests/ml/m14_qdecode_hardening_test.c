@@ -152,7 +152,7 @@ int qh_log(RtState *s, int n, int cap, int slot, size_t bytes) {
 int64_t qh_header(const char *name, int len, int dt, int dim, int bytes,
                   int rn, int sn, uint8_t *h, int cap) {
     RtStWriterRec r = {.name_len=len, .rank=1, .shape={dim}};
-    struct { RtStWriteSlot s; char nm[4]; } p = {{dt, dim, bytes}, {0}};
+    struct { int64_t slot[3]; char nm[4]; } p = {{dt, dim, bytes}, {0}};
     memcpy(p.nm, name, sizeof(p.nm));
     return st_as_writer_emit_header((const uint8_t *)&r, rn, (const uint8_t *)&p, sn, h, cap);
 }

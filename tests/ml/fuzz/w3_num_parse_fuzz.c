@@ -62,13 +62,11 @@ int w3np_split_ref(const char *tok, uint64_t *idx, const char **suf) {
 #endif
 }
 int w3np_parse_spec(const char *tok, int *rank_out, uint64_t *shape8, char **name_out, size_t *nlen_out) {
-    RtStWriterEntry e; memset(&e, 0, sizeof(e));
-    if (!rt_st_parse_spec(tok, &e)) { free(e.name); return 0; }
-    *rank_out = (int)e.rank;
-    for (int i = 0; i < RT_ST_MAX_RANK; ++i) shape8[i] = e.shape[i];
-    *name_out = e.name; *nlen_out = e.name_len; return 1;
+    RtStWriterRec e = {0}; char nm[RT_ST_MAX_NAME + 1];
+    int64_t n = stio_spec((const uint8_t *)tok, (int64_t)strlen(tok), (uint8_t *)&e, sizeof(e), (uint8_t *)nm, sizeof(nm));
+    if (n < 0 || !(*name_out = strdup(nm))) return 0;
+    *rank_out = (int)e.rank; memcpy(shape8, e.shape, sizeof(e.shape)); *nlen_out = (size_t)n; return 1;
 }
-size_t w3np_st_utf8_len(const uint8_t *p, size_t n) { return rt_st_utf8_len(p, p + n); }
 int w3np_jag_parse_f(const char *tok, double *o) {
 #ifdef ALIEN_ML_RT_CUDA_JAGGED_ATTN_H
     return rt_jag_parse_f(tok, o) ? 1 : 0;

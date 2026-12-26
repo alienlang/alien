@@ -1,11 +1,9 @@
 ;;; ext/ml/kernels/rt_w8e_io_ckpt_leaves_b.aln -- Freestanding Typed Alien-S leaves for
 ;;; ext/ml/rt_bulk_io.h (w8e_bio_*).
 ;;;
-;;; Implements direct UlBuf pool & LRU descriptor management, unified bulk verb argument
-;;; parsing, direct RtSlot resolution/validation/epoch-stamping, bulk error splitting &
-;;; SHM ERR formatting, unified double-buffered H2D/D2H & FD chunk scheduling, small-upload
-;;; ring wait/routing/SHM-tail validation, reply/header formatting, and direct CUDA-Graph
-;;; fused sync precondition/output-descriptor planning.
+;;; Implements direct UlBuf table lookup, unified bulk verb argument parsing, direct RtSlot
+;;; resolution/validation/epoch-stamping, reply/header formatting, and direct CUDA-Graph
+;;; output-descriptor planning. Copy scheduling lives in rt_st_bulkio_leaves.aln.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
 ;; @fs-prelude: fmt parse
 
@@ -25,15 +23,6 @@
     (struct-layout W8ebMeta
       (slot_id u64) (dev_ptr u64) (nbytes u64) (numel i64)
       (dtype i64) (flags u64) (last_use_epoch u64))
-
-    ;; Exact ABI mirror of RtBulkUlBufDesc (24 B).
-    (struct-layout W8ebUlDesc
-      (active u64) (registered u64) (lru_tick u64))
-
-    ;; Exact ABI mirror of RtBulkSlotBuf (48 B).
-    (struct-layout W8ebRingSlot
-      (host u64) (dev u64) (ev u64) (stream u64) (seq u64) (busy u8)
-      (p0 u8) (p1 u8) (p2 u8) (p3 u8) (p4 u8) (p5 u8) (p6 u8))
 
     ;; Parses strict u64 at span idx into out[oo..oo+8).
     (def- w8eb_u64_sp ((flat (slice u8)) (spans (slice u8)) (idx i64) (out (slice u8 mut)) (oo i64)) -> i64
@@ -96,8 +85,7 @@
 (def xa-w8eb-pool1-src ()
   '(
     ;; Direct UlBuf table ops over RtBulkUlBuf[32] (104 B stride: base@0, reg@16, id@40, lru@48, name@56, active@96).
-    ;; io[0]=op: 0=find_free+fmt_name(io[1]=uid -> out[0..40)), 1=find_by_id+bump(io[1]=id,io[2]=lru),
-    ;;           2=pack_descs(io[1]=ulbufs_base, io[2]=target_arena_addr -> out[0..768) RtBulkUlBufDesc[32]).
+    ;; io[0]=op: 0=find_free+fmt_name(io[1]=uid -> out[0..40)), 1=find_by_id+bump(io[1]=id,io[2]=lru).
     (def w8e_bio_ulbuf_op ((ulbufs (slice u8 mut)) (io (slice u8 mut)) (out (slice u8 mut))) -> i64
       (if (or (< (len ulbufs) 3328) (< (len io) 32)) (return -1))
       (let ((op i64 (load-u64 io 0)))
@@ -126,17 +114,6 @@
                   (progn (put-u64! ulbufs (+ uo 48) tick) (return i))))
               (set! i (+ i 1)))
             (return -1)))
-        (if (= op 2)
-          (let ((base i64 (load-u64 io 8)) (tgt i64 (load-u64 io 16)) (skip i64 -1) (i i64 0))
-            (if (< (len out) 768) (return -1))
-            (while (< i 32)
-              (let ((uo i64 (* i 104)) (doff i64 (* i 24)))
-                (if (= (+ base uo) tgt) (set! skip i))
-                (field-put! W8ebUlDesc active out doff (if (!= (at ulbufs (+ uo 96)) 0) 1 0))
-                (field-put! W8ebUlDesc registered out doff (if (!= (load-u64 ulbufs (+ uo 16)) 0) 1 0))
-                (field-put! W8ebUlDesc lru_tick out doff (load-u64 ulbufs (+ uo 48))))
-              (set! i (+ i 1)))
-            (return skip)))
         (return -1)))
 
     ;; Unified bulk verb argument parser.
@@ -316,139 +293,8 @@
               (return cnt))))
         (return -1)))))
 
-;; Error splitting, double-buffered pipe/FD chunk scheduler, ring/SHM routing, formatting, CG-direct (5 exports).
+;; Reply formatting and direct CUDA-Graph output descriptors (2 exports).
 (def xa-w8eb-sched1-src ()
-  '(
-    ;; Splits "CODE message" (op=0 strict, op=1 clamp) or formats "ERR 0 0 CODE msg\n" (op=2).
-    ;; io[0]=op, io[1]=max_code; returns msg_offset (>=0) for op=0/1, formatted len for op=2, or -1.
-    (def w8e_bio_split_err ((msg (slice u8)) (out (slice u8 mut)) (io (slice u8))) -> i64
-      (let ((ml i64 (len msg)) (ol i64 (len out)))
-        (if (or (< (len io) 16) (< ml 0) (<= ol 1)) (return -1))
-        (let ((op i64 (load-u64 io 0)) (mc i64 (load-u64 io 8)) (sp i64 -1) (i i64 0))
-          (while (< i ml)
-            (if (= (at msg i) 32) (progn (set! sp i) (break)))
-            (set! i (+ i 1)))
-          (if (= op 0)
-            (progn
-              (if (or (<= mc 1) (< sp 1) (>= sp mc) (>= sp ol)) (return -1))
-              (let ((j i64 0)) (while (< j sp) (put! out j (at msg j)) (set! j (+ j 1))))
-              (put! out sp 0)
-              (return (+ sp 1))))
-          (if (= op 1)
-            (progn
-              (if (<= mc 1) (return -1))
-              (let* ((n0 i64 (if (>= sp 0) sp ml))
-                     (lim i64 (if (< mc ol) (- mc 1) (- ol 1)))
-                     (n i64 (if (> n0 lim) lim n0)) (j i64 0))
-                (while (< j n) (put! out j (at msg j)) (set! j (+ j 1)))
-                (put! out n 0)
-                (return (if (>= sp 0) (+ sp 1) -1)))))
-          (if (= op 2)
-            (progn
-              (if (< ol 41) (return -1))
-              ;; "ERR 0 0 "
-              (put-u64! out 0 2319389199168590405)
-              (let ((pos i64 8) (lim i64 (- ol 2)))
-                (if (< sp 1)
-                  (progn
-                    ;; "ERR_INTERNAL invalid bulk error\n"
-                    (put-u64! out 8 4995703963699532357) (put-u64! out 16 8533873931352886866)
-                    (put-u64! out 24 7815260619634469985) (put-u64! out 32 752786625060479083)
-                    (put! out 40 0) (return 40)))
-                (let ((j i64 0))
-                  (while (and (< j ml) (< pos lim))
-                    (put! out pos (at msg j))
-                    (set! pos (+ pos 1)) (set! j (+ j 1))))
-                (put! out pos 10) (put! out (+ pos 1) 0)
-                (return (+ pos 1)))))
-          (return -1))))
-
-    ;; Streaming double-buffered chunk scheduler for rt_bulk_{ul,dl}_pipe (op=0) and FD upload/download (op=1).
-    ;; op=0: cursor={0, count, entry_idx, entry_off, k}; out={dev_addr, buf_off, nbytes, half_idx, k}.
-    ;; op=1: cursor={1, size, off, has_pin, cap, io_chunk}; out={chunk, n, use_pair, a, b, half}.
-    (def w8e_bio_pipe_next ((entries (slice u8)) (cursor (slice u8 mut)) (out (slice u8 mut))) -> i64
-      (if (or (< (len cursor) 48) (< (len out) 48)) (return -1))
-      (let ((op i64 (load-u64 cursor 0)))
-        (if (= op 0)
-          (let ((cnt i64 (load-u64 cursor 8)) (ei i64 (load-u64 cursor 16))
-                (eo i64 (load-u64 cursor 24)) (k i64 (load-u64 cursor 32)))
-            (if (or (< cnt 0) (> cnt 256) (< ei 0) (< eo 0) (< k 0) (< (len entries) (* cnt 56))) (return -1))
-            (while (< ei cnt)
-              (let* ((base i64 (* ei 56)) (eb i64 (field-get W8ebEntry bytes entries base)))
-                (if (u< eo eb)
-                  (let* ((rem i64 (- eb eo))
-                         (n i64 (if (u< rem 524288) rem 524288))
-                         (dp0 i64 (field-get W8ebEntry dev_ptr entries base))
-                         (bo0 i64 (field-get W8ebEntry off entries base))
-                         (dp i64 (+ dp0 eo)) (bo i64 (+ bo0 eo)))
-                    (if (or (u< dp dp0) (u< bo bo0)) (return -1))
-                    (put-u64! out 0 dp) (put-u64! out 8 bo) (put-u64! out 16 n)
-                    (put-u64! out 24 (bit-and k 1)) (put-u64! out 32 k)
-                    (set! eo (+ eo n))
-                    (if (u>= eo eb) (progn (set! ei (+ ei 1)) (set! eo 0)))
-                    (put-u64! cursor 16 ei) (put-u64! cursor 24 eo) (put-u64! cursor 32 (+ k 1))
-                    (return 1))))
-              (set! ei (+ ei 1)) (set! eo 0))
-            (put-u64! cursor 16 ei) (put-u64! cursor 24 0)
-            (return 0)))
-        (if (= op 1)
-          (let* ((sz i64 (load-u64 cursor 8)) (off i64 (load-u64 cursor 16))
-                 (pin i64 (load-u64 cursor 24)) (cap i64 (load-u64 cursor 32))
-                 (ioc i64 (load-u64 cursor 40))
-                 (ch0 i64 (if (u<= sz cap) sz ioc))
-                 (ch i64 (if (and (= pin 0) (u> ch0 ioc)) ioc ch0))
-                 (rem i64 (if (u>= sz off) (- sz off) 0))
-                 (n i64 (if (u< rem ch) rem ch))
-                 (half i64 (shr ioc 1))
-                 (a i64 (if (u< n half) n half))
-                 (b i64 (- n a)))
-            (put-u64! out 0 ch) (put-u64! out 8 n)
-            (put-u64! out 16 (if (and (!= pin 0) (u> sz cap)) 1 0))
-            (put-u64! out 24 a) (put-u64! out 32 b) (put-u64! out 40 half)
-            (return (if (!= n 0) 1 0))))
-        (return -1)))
-
-    ;; Small-upload ring slot-wait (op=0), scatter/batch routing (op=1), and SHM ring/ticket check (op=2).
-    ;; op=0: ring=RtBulkSlotBuf[8](384B), io={0, next_slot, done_stream, done_seq, has_query} -> out: io[5]=nw_idx, ret 0=done,1=query_nw,2=sync_r.
-    ;; op=1: io={1, count, size, next_slot, has_scatter, host_addr} -> io[1]=payload, io[2]=pay_bytes, io[3]=use_scatter, io[4]=next_slot_new, io[5]=adj_base.
-    ;; op=2: io={2, shm_active, size, shm_req_cap, ticket, last_ticket, mem_ticket} -> io[1]=tail_off (ret 0=ok, -1=no_fit, -2=stale_ticket).
-    (def w8e_bio_ring_plan ((ring (slice u8)) (io (slice u8 mut))) -> i64
-      (if (< (len io) 56) (return -1))
-      (let ((op i64 (load-u64 io 0)))
-        (if (= op 0)
-          (let ((ns i64 (load-u64 io 8)) (ds i64 (load-u64 io 16)) (dq i64 (load-u64 io 24)) (hq i64 (load-u64 io 32)))
-            (if (or (< ns 0) (>= ns 8) (< (len ring) 384)) (return -1))
-            (let* ((ro i64 (* ns 48)) (rb i64 (field-get W8ebRingSlot busy ring ro))
-                   (rs i64 (field-get W8ebRingSlot stream ring ro))
-                   (rq i64 (field-get W8ebRingSlot seq ring ro)))
-              (if (or (= rb 0) (and (= rs ds) (u<= rq dq))) (return 0))
-              (let* ((nw i64 (bit-and (+ ns 7) 7)) (no i64 (* nw 48))
-                     (nb i64 (field-get W8ebRingSlot busy ring no))
-                     (nws i64 (field-get W8ebRingSlot stream ring no)))
-                (put-u64! io 40 nw)
-                (if (and (!= hq 0) (!= nb 0) (= nws rs)) (return 1))
-                (return 2)))))
-        (if (= op 1)
-          (let* ((cnt i64 (load-u64 io 8)) (sz i64 (load-u64 io 16)) (ns i64 (load-u64 io 24))
-                 (hsc i64 (load-u64 io 32)) (haddr i64 (load-u64 io 40))
-                 (pay i64 (+ 8 (shl cnt 5))))
-            (if (or (<= cnt 0) (> cnt 256) (u< sz pay)) (return -1))
-            (let* ((pb i64 (- sz pay))
-                   (scat i64 (if (and (!= hsc 0) (> cnt 4) (u< pb (* cnt 32768))) 1 0)))
-              (put-u64! io 8 pay) (put-u64! io 16 pb) (put-u64! io 24 scat)
-              (put-u64! io 32 (bit-and (+ ns 1) 7)) (put-u64! io 40 (- haddr pay))
-              (return 0))))
-        (if (= op 2)
-          (let ((sa i64 (load-u64 io 8)) (sz i64 (load-u64 io 16)) (cap i64 (load-u64 io 24)))
-            (if (or (= sa 0) (u> sz 262144) (u> (+ sz 136) cap)) (return -1))
-            (put-u64! io 8 (- (- cap sz) 8))
-            (return 0)))
-        (if (= op 3)
-          (let ((tk i64 (load-u64 io 8)) (lt i64 (load-u64 io 16)) (mt i64 (load-u64 io 24)))
-            (return (if (or (u<= tk lt) (!= mt tk)) -2 0))))
-        (return -1)))))
-
-(def xa-w8eb-sched2-src ()
   '(
     ;; Small bulk reply/header formatters & inline-download fit check (op=0..3).
     (def w8e_bio_fmt_misc ((op i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (out (slice u8 mut))) -> i64
@@ -495,20 +341,16 @@
             (field-put! W8ebMeta dtype metas mo dt) (field-put! W8ebMeta flags metas mo 1)
             (field-put! W8ebMeta last_use_epoch metas mo 0))
           (set! j (+ j 1)))
-        (return nout)))
+        (return nout)))))
 
-    ;; Bulk I/O state-machine: op=0 dma_policy, 1 prof_accum, 2 pipe_eligible, 3 d2h_record,
-    ;; 4 shm_precheck, 5 shm_append, 6 pipe_commit.
+;; Profile, async download, SHM append and pipeline commit state (1 export).
+(def xa-w8eb-sched2-src ()
+  '(
+    ;; Bulk I/O state-machine: op=1 prof_accum, 3 d2h_record, 5 shm_append, 6 pipe_commit.
     (def w8e_bio_state_op ((state (slice u8 mut)) (aux (slice u8 mut)) (io (slice u8 mut))) -> i64
       (if (< (len io) 24) (return -1))
       (let ((op i64 (load-u64 io 0)))
         (if (and (!= op 6) (< (len io) 64)) (return -1))
-        (if (= op 0)
-          (let* ((rc i64 (load-u64 io 8)) (into i64 (load-u64 io 16)) (qd i64 (load-u64 io 24))
-                 (jn i64 (load-u64 io 32)) (po i64 (load-u64 io 40))
-                 (rej i64 (if (or (= rc 1) (= rc 801)) 1 0))
-                 (np i64 (if (or (!= po 0) (= jn 0) (and (!= into 0) (!= qd 0)) (= rej 0)) 1 0)))
-            (put-u64! io 40 np) (return np)))
         (if (= op 1)
           (let ((idx i64 (load-u64 io 8)) (pin i64 (load-u64 io 16))
                 (t0 i64 (load-u64 io 24)) (t1 i64 (load-u64 io 32)) (t2 i64 (load-u64 io 40))
@@ -522,11 +364,6 @@
               (put-u64! state (+ o 32) (+ (load-u64 state (+ o 32)) 1))
               (put-u64! state (+ o 40) (+ (load-u64 state (+ o 40)) (if (!= pin 0) 1 0)))
               (return 0))))
-        (if (= op 2)
-          (let* ((dev i64 (load-u64 io 8)) (has i64 (load-u64 io 16)) (ap i64 (load-u64 io 24))
-                 (sz i64 (load-u64 io 32)) (cnt i64 (load-u64 io 40)) (hdr i64 (+ 8 (shl cnt 5))))
-            (if (or (= dev 0) (= has 0) (= ap 3) (< cnt 0) (> cnt 256) (u< sz hdr)) (return 0))
-            (return (if (u>= (- sz hdr) 262144) 1 0))))
         (if (= op 3)
           (let ((cnt i64 (load-u64 io 8)) (seq i64 (load-u64 io 16)) (pend i64 (load-u64 io 24)))
             (if (!= pend 0)
@@ -537,13 +374,6 @@
                     (put-u64! state (shl i 3) (field-get W8ebEntry handle aux (* i 56)))
                     (set! i (+ i 1))))))
             (let ((nt i64 (+ seq 1))) (put-u64! io 16 nt) (return nt))))
-        (if (= op 4)
-          (let ((inpr i64 (load-u64 io 8)) (met i64 (load-u64 io 16)) (cap i64 (load-u64 io 24))
-                (pois i64 (load-u64 io 32)) (sz i64 (load-u64 io 40)))
-            (if (or (!= inpr 0) (!= met 0)) (return 1))
-            (if (!= cap 0) (return 2))
-            (if (!= pois 0) (return 3))
-            (return (if (or (u< sz 8) (u> sz 262144)) 4 0))))
         (if (= op 5)
           (let* ((h i64 (load-u64 io 8)) (n i64 (load-u64 io 16)) (cap i64 (load-u64 io 24))
                  (ph i64 (load-u64 io 32)) (pb i64 (load-u64 io 40)) (hp i64 (load-u64 io 48))

@@ -3,8 +3,8 @@
 ;;; Implements MLB1 bulk tensor wire framing (magic/header/descriptor parsing, 8-byte aligned extent
 ;;; arithmetic, O(N) open-addressing hash duplicate-target detection, download descriptor assembly,
 ;;; LE metadata serialization with alignment-gap zeroing, septet codec decoding), GPU scatter/param-block
-;;; table builders & packers, DMA transfer-list & staged slice-clipping planners, O(N+M) H2D overlap fence
-;;; & pending-pipe conflict detectors, arena/pin/THP/UlBuf-LRU planners, SHM response parsing/formatting,
+;;; table builders & packers, DMA transfer-list planners, O(N+M) H2D overlap fence & pending-pipe conflict
+;;; detectors, arena/pin/THP planners, SHM response parsing/formatting,
 ;;; and bulk RPC verb/guard classifiers.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
 
@@ -19,15 +19,7 @@
     (struct-layout BioSlotMeta
       (slot_id u64) (dev_ptr u64) (nbytes u64) (numel i64) (dtype i64) (flags u64) (last_use_epoch u64))
 
-    ;; Staged upload clipped slice descriptor (32 bytes).
-    (struct-layout BioStageSlice
-      (entry_idx u64) (slot_off u64) (buf_off u64) (copy_len u64))
-
-    ;; Per-UlBuf LRU descriptor for bounded pin eviction (24 bytes).
-    (struct-layout BioUlBufDesc
-      (active u64) (registered u64) (lru_tick u64))
-
-    ;; Bulk profile timing record matching C RtBulkTiming (48 bytes).
+    ;; Bulk profile timing record matching C rt_bulk_timing[2][6] (48 bytes each).
     (struct-layout BioTiming
       (prepare u64) (slots u64) (copy u64) (publish u64) (calls u64) (pinned u64))))
 
@@ -212,7 +204,7 @@
             (set! g (+ g 1))))
         (return 0)))))
 
-;; Scatter & param-block builders, DMA list/overlap/stage planners, and arena/pin/LRU capacity math.
+;; Scatter & param-block builders, DMA list/overlap planners, and arena/pin/THP capacity math.
 (def xa-bio-dma-src ()
   '(
     ;; Returns 1 iff every non-empty BioEntry in ents resides on the CUDA device with non-zero dev_ptr.
@@ -415,33 +407,6 @@
           (put-u64! out 6160 need_d2h)
           (return n))))
 
-    ;; Clips BioEntry[0..cnt) against staged byte range [done, upto) into BioStageSlice[] slices. Returns count.
-    (def bio_as_plan_stage_slices ((ents (slice u8)) (slices (slice u8 mut)) (done i64) (upto i64)) -> i64
-      (if (or (< (len ents) 0) (< (len slices) 0)) (return -1))
-      (if (u<= upto done) (return 0))
-      (let ((cnt i64 (call-leaf ml_udiv64 (len ents) 56))
-            (scap i64 (shr (len slices) 5))
-            (ns i64 0) (i i64 0))
-        (while (< i cnt)
-          (let* ((eo i64 (* i 56))
-                 (off i64 (field-get BioEntry off ents eo))
-                 (nb i64 (field-get BioEntry bytes ents eo)))
-            (if (u> nb (- -1 off)) (return -1))
-            (let* ((lo i64 (if (u> off done) off done))
-                   (end i64 (+ off nb))
-                   (hi i64 (if (u< end upto) end upto)))
-              (if (u< lo hi)
-                (progn
-                  (if (>= ns scap) (return -1))
-                  (let ((so i64 (shl ns 5)))
-                    (field-put! BioStageSlice entry_idx slices so i)
-                    (field-put! BioStageSlice slot_off slices so (- lo off))
-                    (field-put! BioStageSlice buf_off slices so lo)
-                    (field-put! BioStageSlice copy_len slices so (- hi lo))
-                    (set! ns (+ ns 1)))))))
-          (set! i (+ i 1)))
-        (return ns)))
-
     ;; Computes target CUDA host-registration capacity for arena (0 if already covered).
     (def bio_as_arena_pin_cap ((want i64) (registered i64)) -> i64
       (if (u> want -9)
@@ -467,24 +432,7 @@
       (let* ((w i64 (if (u> want 69206016) 69206016 want))
              (tgt i64 (bit-and (+ w 2097151) (bit-not 2097151))))
         (if (u> tgt 69206016) (set! tgt 69206016))
-        (return (if (u<= tgt cur_pre) 0 tgt))))
-
-    ;; Scans 32 BioUlBufDesc entries skipping skip_idx; returns (pinned_count << 8) | victim_idx (255 if none).
-    (def bio_as_ulbuf_victim ((descs (slice u8)) (skip_idx i64)) -> i64
-      (if (< (len descs) 0) (return 255))
-      (let ((n i64 (call-leaf ml_udiv64 (len descs) 24)) (pn i64 0) (vic i64 255) (vtick i64 0) (i i64 0))
-        (while (< i n)
-          (if (!= i skip_idx)
-            (let* ((o i64 (* i 24))
-                   (act i64 (field-get BioUlBufDesc active descs o))
-                   (reg i64 (field-get BioUlBufDesc registered descs o)))
-              (if (and (!= act 0) (!= reg 0))
-                (let ((tk i64 (field-get BioUlBufDesc lru_tick descs o)))
-                  (set! pn (+ pn 1))
-                  (if (or (= vic 255) (u< tk vtick))
-                    (progn (set! vic i) (set! vtick tk)))))))
-          (set! i (+ i 1)))
-        (return (bit-or (shl pn 8) vic))))))
+        (return (if (u<= tgt cur_pre) 0 tgt))))))
 
 ;; Protocol parsing, SHM response parsing/formatting, and verb/guard classification.
 (def xa-bio-proto-src ()

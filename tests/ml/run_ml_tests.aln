@@ -2577,6 +2577,7 @@
              ("Wave C9D DW-GPU arena planner + guard freestanding leaves (m18_c9d)" "ffi/cuda_leaves" "m18_c9d_dw_arena_guards_fs_test" ok)
              ("Wave C9E Pass-2 CUDA, dist and planner leaves" "ffi/cuda_leaves" "m18_c9e_pass2_cuda_dist_fs_test" ok)
              ("Wave C7E freestanding Typed Alien-S mock CUDA/cuBLAS/NCCL leaves (m18_c7e)" "ffi/cuda_leaves" "m18_c7e_mock_cuda_fs_test" ok)
+             ("SafeTensors and bulk I/O step programs under a failing deferred driver (m18_io_steps_fs_test)" "runtime_leaves" "m18_io_steps_fs_test" "M18_IO_STEPS_OK")
              ("Wave 8E IO/Ckpt/Xform/MoE freestanding Typed Alien-S leaves (m18_w8e_io_ckpt_fs_test)" "runtime_leaves" "m18_w8e_io_ckpt_fs_test" ok)
              ("Wave C7B freestanding Typed Alien-S interact+recsys leaves (m18_c7b)" "ffi/host_leaves" "m18_c7b_interact_recsys_fs_test" ok)
              ("Wave C7A alien_ml_rt_lib.c FFI freestanding Typed Alien-S leaves (m18_c7a)" "ffi/host_leaves" "m18_c7a_rt_lib_fs_test" ok)

@@ -13,7 +13,7 @@ daemon's static functions directly. Nothing here is linked into the daemon.
   - **Target:** `rt_path_guard.h` `rt_pg_resolve` / `rt_pg_create_tmp` / `rt_pg_commit_tmp` with hostile paths (`//`, `/./`, trailing `/`, `..`, > NAME_MAX, >= PATH_MAX, control bytes, dot-files, reserved names) and hostile `TMPDIR` / `ALIEN_ML_PATH_ROOTS` (odd separators, relative, `..`, `/`, overlong)
   - **Oracle:** independent reference model: the parent fd is the lexical parent under the longest allowed root (no symlink followed, never outside the root), no foreign session dir, no write into a cache dir / dot-file / reserved name, no fd leak
 - **`w3_num_parse_fuzz.c`:**
-  - **Target:** `rt_parse_u64/i64/int/hex_u64`, `rt_fast_u64/int`, `rt_parse_scalar_val`, `rt_w2_split_ref`, `rt_st_parse_spec`, `rt_jag_parse_f`, `rt_jag_opts`, `rt_optim_parse_f64`
+  - **Target:** `rt_parse_u64/i64/int/hex_u64`, `rt_fast_u64/int`, `rt_parse_scalar_val`, `rt_w2_split_ref`, `stio_spec`, `rt_jag_parse_f`, `rt_jag_opts`, `rt_optim_parse_f64`
   - **Oracle:** differential against strict reference grammars
 
 The mock driver extension zero-fills device memory, accepts every live stream, provides capture/graph/event/priority

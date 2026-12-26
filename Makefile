@@ -2067,7 +2067,7 @@ $(ML_W8F_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8f_shampoo_pretrain_leaves_b.aln 
 $(ML_W8F_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8f_shampoo_pretrain_leaves_c.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
-# Freestanding Typed Alien-S Wave 8E leaves (safetensors, bulk_io, async_ckpt, xform_ops, moe; 44 hidden globals, --strict-unpriv, 0 UND).
+# Freestanding Typed Alien-S Wave 8E leaves (safetensors, bulk_io, async_ckpt, xform_ops, moe; 37 hidden globals, --strict-unpriv, 0 UND).
 $(ML_W8E_IO_CKPT_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8e_io_ckpt_leaves_a.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8ea-layout-src xa-w8ea-util-src xa-w8ea-st1-src xa-w8ea-st1b-src xa-w8ea-st2-src xa-w8ea-st3-src xa-w8ea-st4-src xa-w8ea-st5-src xa-w8ea-ck1-src xa-w8ea-ck2-src xa-w8ea-ck2b-src xa-w8ea-ck3-src)
 $(ML_W8E_IO_CKPT_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8e_io_ckpt_leaves_b.aln $(ML_FS_LEAF_DEPS)

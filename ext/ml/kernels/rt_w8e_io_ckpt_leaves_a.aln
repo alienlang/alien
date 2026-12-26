@@ -3,8 +3,7 @@
 ;;;
 ;;; Implements sidetable management, RtStTensor materialization, file/writer slot table
 ;;; resolution, unified SAFETENSORS_* & CKPT_*/DIST_* verb argument parsing, parallel
-;;; pread partitioning, madvise/upload/quant geometry planning, O(N+S) shard bucketing,
-;;; shard path joining, writer growth & header-limit planning, reply formatting, NCCL
+;;; pread partitioning, madvise/upload planning, O(N+S) shard bucketing, shard path joining, NCCL
 ;;; batch slot validation, staging descriptor extraction, snapshot validation, verified
 ;;; pread chunk geometry, deadline normalization, and optimizer-image reset.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
@@ -128,7 +127,7 @@
                 (put-u64! out out_off v)
                 (return 1)))))))))
 
-;; Safetensors runtime leaves (ext/ml/rt_safetensors.h, 15 exports).
+;; Safetensors runtime leaves (ext/ml/rt_safetensors.h, 11 exports).
 (def xa-w8ea-st1-src ()
   '(
     ;; Sidetable lookup/get-or-insert/take over {owner: u64, state: u64}[cap] (16 B/entry).
@@ -321,64 +320,6 @@
             (put-u64! out 32 nt)
             (return 0)))))
 
-    ;; Overflow-safe geometry planner for quant upload, quant slice chunks, and 256-thread CUDA grids.
-    ;; in (80 B): [0]=mode (0=quant_upload, 1=quant_slice_step, 2=launch_gx),
-    ;;            [1]=es, [2]=shape1, [3]=data_off, [4]=begin, [5]=r0, [6]=nr, [7]=c0, [8]=nc, [9]=group_or_thr.
-    (def w8e_st_quant_upload_geom ((in (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len in) 80) (< (len out) 64)) (return -1))
-      (let ((mode i64 (load-u64 in 0)))
-        (if (= mode 2)
-          (let ((thr i64 (load-u64 in 72)))
-            (if (= thr 0) (progn (put-u64! out 0 0) (return 0)))
-            (let* ((gx i64 (if (u> thr -256) 2147483647 (shr (+ thr 255) 8)))
-                   (cl i64 (if (u> gx 2147483647) 2147483647 gx)))
-              (put-u64! out 0 cl)
-              (return 0))))
-        (let ((es i64 (load-u64 in 8)) (s1 i64 (load-u64 in 16))
-              (doff i64 (load-u64 in 24)) (beg i64 (load-u64 in 32))
-              (r0 i64 (load-u64 in 40)) (nr i64 (load-u64 in 48))
-              (c0 i64 (load-u64 in 56)) (nc i64 (load-u64 in 64)) (grp i64 (load-u64 in 72)))
-          (if (= mode 0)
-            (progn
-              (if (or (= es 0) (= grp 0) (!= (umulh s1 es) 0)) (return -1))
-              (let ((rb i64 (* s1 es)))
-                (if (!= (umulh r0 rb) 0) (return -1))
-                (let ((p1 i64 (+ doff beg)))
-                  (if (u< p1 doff) (return -1))
-                  (let ((off i64 (+ p1 (* r0 rb))))
-                    (if (or (u< off p1) (!= (umulh nr rb) 0) (!= (umulh c0 es) 0) (!= (umulh nc es) 0))
-                      (return -1))
-                    (let* ((ng i64 (call-leaf ml_udiv64 nc grp))
-                           (q0 i64 (* nr ng)))
-                      (if (or (!= (umulh nr ng) 0) (!= (umulh q0 32) 0)) (return -1))
-                      (put-u64! out 0 (if (and (= c0 0) (= nc s1)) 1 0))
-                      (put-u64! out 8 off)
-                      (put-u64! out 16 (* nr rb))
-                      (put-u64! out 24 rb)
-                      (put-u64! out 32 (* c0 es))
-                      (put-u64! out 40 (* nc es))
-                      (put-u64! out 48 (* q0 32))
-                      (return 0)))))))
-          (if (= mode 1)
-            (progn
-              (if (or (= c0 0) (u>= r0 nr) (= grp 0)) (return -1))
-              (let* ((rem i64 (- nr r0))
-                     (take i64 (if (u< rem c0) rem c0))
-                     (row_idx i64 (+ nc r0)))
-                (if (or (u< row_idx nc) (!= (umulh row_idx s1) 0)) (return -1))
-                (let ((p1 i64 (+ doff beg)))
-                  (if (u< p1 doff) (return -1))
-                  (let ((off i64 (+ p1 (* row_idx s1))))
-                    (if (or (u< off p1) (!= (umulh take es) 0) (!= (umulh take grp) 0)) (return -1))
-                    (let ((qt i64 (* take grp)))
-                      (if (!= (umulh qt 32) 0) (return -1))
-                      (put-u64! out 0 take)
-                      (put-u64! out 8 off)
-                      (put-u64! out 16 (* take es))
-                      (put-u64! out 24 (* qt 32))
-                      (return 0)))))))
-          (return -1))))
-
     ;; Joins dirname(path) + sname + NUL into out; returns total length (excl. NUL) or -1 if overflow.
     (def w8e_st_join_shard_path ((path (slice u8)) (sname (slice u8)) (out (slice u8 mut))) -> i64
       (let ((pn i64 (len path)) (sn i64 (len sname)) (on i64 (len out)))
@@ -418,134 +359,6 @@
 
 (def xa-w8ea-st3-src ()
   '(
-    ;; Writer spec-split & doubling growth / 100 MiB header-cap planner.
-    ;; in[0]=0: find ':' in tok + optional __metadata__ check (in[1]=check_name).
-    ;; in[0]=1: compute doubling name_cap / hcap / cap and verify max tensors (65536) & 100 MiB header limit.
-    (def w8e_st_writer_grow_plan ((in (slice u8)) (tok (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len in) 72) (< (len out) 40)) (return -1))
-      (let ((op i64 (load-u64 in 0)))
-        (if (= op 0)
-          (let ((tn i64 (len tok)) (chk i64 (load-u64 in 8)))
-            (if (< tn 0) (return -1))
-            (if (!= chk 0)
-              (progn
-                (if (= tn 0) (return -1))
-                (if (and (= tn 12)
-                         (= (load-u64 tok 0) 7017841271895842655)
-                         (= (load-u32 tok 8) 1600086388))
-                  (return -1))
-                (return 0)))
-            (let ((i i64 0))
-              (while (< i tn)
-                (if (= (at tok i) 58) (return i))
-                (set! i (+ i 1)))
-              (return -1))))
-        (if (= op 1)
-          (let ((wn i64 (load-u64 in 8)) (wcap i64 (load-u64 in 16))
-                (hcap i64 (load-u64 in 24)) (nlen i64 (load-u64 in 32))
-                (ncap i64 (load-u64 in 40)) (nl i64 (load-u64 in 48))
-                (hmin i64 (load-u64 in 56)) (escl i64 (load-u64 in 64)))
-            (if (or (< wn 0) (< wcap 0) (> wcap 65536) (< hcap 0) (< nlen 0) (< ncap 0)
-                    (< nl 0) (< hmin 0) (< escl 0) (u> nlen 1073741824) (u> nl 1073741824))
-              (return -1))
-            (if (>= wn 65536) (return -2))
-            (if (or (u> escl 104857600) (u> hmin 104857600)) (return -3))
-            (let ((need i64 (+ (+ hmin escl) 50)))
-              (if (u> need 104857600) (return -3))
-              (let ((need_n i64 (+ (+ nlen nl) 1)))
-                (if (or (u< need_n nlen) (u> need_n 1073741824)) (return -1))
-                (let ((new_nc i64 0))
-                  (if (u> need_n ncap)
-                    (progn
-                      (set! new_nc (if (> ncap 0) ncap 1024))
-                      (while (u< new_nc need_n)
-                        (if (u> new_nc 536870912) (return -1))
-                        (set! new_nc (shl new_nc 1)))))
-                  (let ((want_h i64 (shl (+ wn 1) 1)) (new_hc i64 0))
-                    (if (or (= hcap 0) (u< hcap want_h))
-                      (progn
-                        (set! new_hc (if (> hcap 0) hcap 128))
-                        (while (u< new_hc want_h)
-                          (if (u> new_hc 262144) (return -1))
-                          (set! new_hc (shl new_hc 1)))))
-                    (let ((new_c i64 0))
-                      (if (>= wn wcap)
-                        (progn
-                          (set! new_c (if (> wcap 0) wcap 64))
-                          (while (<= new_c wn)
-                            (set! new_c (shl new_c 1)))
-                          (if (> new_c 65536) (set! new_c 65536))))
-                      (put-u64! out 0 new_nc)
-                      (put-u64! out 8 new_hc)
-                      (put-u64! out 16 new_c)
-                      (put-u64! out 24 need)
-                      (put-u64! out 32 need_n)
-                      (return 0))))))))
-        (if (= op 2)
-          (let ((nlen i64 (load-u64 in 32)) (ncap i64 (load-u64 in 40)) (nl i64 (load-u64 in 48)))
-            (if (or (< nlen 0) (< ncap 0) (< nl 0) (u> nlen 1073741824) (u> nl 1073741824)) (return -1))
-            (let ((need_n i64 (+ (+ nlen nl) 1)))
-              (if (or (u< need_n nlen) (u> need_n 1073741824)) (return -1))
-              (let ((new_nc i64 0))
-                (if (u> need_n ncap)
-                  (progn
-                    (set! new_nc (if (> ncap 0) ncap 1024))
-                    (while (u< new_nc need_n)
-                      (if (u> new_nc 536870912) (return -1))
-                      (set! new_nc (shl new_nc 1)))))
-                (put-u64! out 0 new_nc)
-                (put-u64! out 32 need_n)
-                (return 0)))))
-        (return -1)))
-
-    ;; Formats SAFETENSORS_OPEN (op=0) or finalizes SAFETENSORS_LIST reply in-place (op=1).
-    ;; io (48 B): op=0 -> [1]=fid, [2]=n, [3]=data_len, [4]=hdr_len;
-    ;;            op=1 -> [1]=total_n, [2]=next_i, [3]=body_pos, [4]=body_len.
-    (def w8e_st_fmt_reply ((io (slice u8)) (payload (slice u8 mut))) -> i64
-      (let ((pn i64 (len payload)))
-        (if (or (< (len io) 48) (<= pn 1)) (return -1))
-        (let ((op i64 (load-u64 io 0)) (lim i64 (- pn 1)))
-          (if (= op 0)
-            (let ((p i64 (call-leaf ml_fmt_u64 payload 0 lim (load-u64 io 8))))
-              (if (or (< p 0) (>= p lim)) (return -1))
-              (put! payload p 32) (set! p (+ p 1))
-              (set! p (call-leaf ml_fmt_u64 payload p lim (load-u64 io 16)))
-              (if (or (< p 0) (>= p lim)) (return -1))
-              (put! payload p 32) (set! p (+ p 1))
-              (set! p (call-leaf ml_fmt_u64 payload p lim (load-u64 io 24)))
-              (if (or (< p 0) (>= p lim)) (return -1))
-              (put! payload p 32) (set! p (+ p 1))
-              (set! p (call-leaf ml_fmt_u64 payload p lim (load-u64 io 32)))
-              (if (< p 0) (return -1))
-              (put! payload p 0)
-              (return p)))
-          (if (= op 1)
-            (let ((tot i64 (load-u64 io 8)) (nxt i64 (load-u64 io 16))
-                  (bpos i64 (load-u64 io 24)) (blen i64 (load-u64 io 32)))
-              (if (or (< bpos 0) (< blen 0) (>= bpos pn) (> blen (- pn bpos))) (return -1))
-              (let ((p i64 (call-leaf ml_fmt_u64 payload 0 bpos tot)))
-                (if (or (< p 0) (>= p bpos)) (return -1))
-                (put! payload p 32) (set! p (+ p 1))
-                (set! p (call-leaf ml_fmt_u64 payload p bpos nxt))
-                (if (< p 0) (return -1))
-                (if (> blen 0)
-                  (progn
-                    (if (or (>= p bpos) (>= p lim) (> blen (- lim (+ p 1)))) (return -1))
-                    (put! payload p 32) (set! p (+ p 1))
-                    (let ((k i64 0))
-                      (while (< k blen)
-                        (put! payload (+ p k) (at payload (+ bpos k)))
-                        (set! k (+ k 1))))
-                    (set! p (+ p blen))))
-                (put! payload p 0)
-                (return p))))
-          (if (= op 2)
-            (let ((p i64 (call-leaf ml_fmt_u64 payload 0 lim (load-u64 io 8))))
-              (if (< p 0) (return -1))
-              (put! payload p 0)
-              (return p)))
-          (return -1))))
-
     ;; Binary-search lookup by decoded name (raw_hash=0) or strict "#<idx>" index (raw_hash!=0).
     ;; Returns tensor index in [0, n) or -1 on invalid/not-found.
     (def w8e_st_lookup_name ((ts (slice u8)) (by (slice u8)) (pool (slice u8)) (key (slice u8))
@@ -603,77 +416,7 @@
                     (field-put! W8eaStTensor shard dst_ts doff si)))))
             (set! idx (load-u32 nexts (shl idx 2)))
             (set! steps (+ steps 1))))
-        (return 0)))
-
-    ;; Packs RtStLoadReq (op=0, 64 B), RtStLoadSliceReq (op=1, 96 B), or RtStFmtTensor (op=2, 96 B)
-    ;; directly from RtStTensor (112 B) + st->slots[32768] (224 B stride).
-    ;; io (64 B): [0]=op, [1]=handle_or_idx, [2]=comp_epoch, [3]=data_off_or_aux, [4]=r0_or_eoff, [5]=nr, [6]=c0, [7]=nc.
-    ;; out (144 B): op=0 -> [0..64)=RtStLoadReq, [64..112)={is_cuda, dst_ptr, file_off, nbytes, slot_idx, host_ptr};
-    ;;              op=1 -> [0..96)=RtStLoadSliceReq, [96..120)={dev_ptr, file_off_base, slot_idx};
-    ;;              op=2 -> [0..96)=RtStFmtTensor.
-    (def w8e_st_prep_req ((st_slots (slice u8 mut)) (tensor (slice u8)) (io (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len tensor) 112) (< (len io) 64) (< (len out) 144)) (return -1))
-      (let ((op i64 (load-u64 io 0)))
-        (if (= op 2)
-          (let* ((idx i64 (load-u64 io 8)) (aux i64 (load-u64 io 24))
-                 (beg i64 (field-get W8eaStTensor begin tensor 0))
-                 (endv i64 (field-get W8eaStTensor end tensor 0)))
-            (if (u< endv beg) (return -1))
-            (put-u64! out 0 idx)
-            (put-u32! out 8 (field-get W8eaStTensor dtype tensor 0))
-            (put-u32! out 12 (field-get W8eaStTensor rank tensor 0))
-            (let ((k i64 0))
-              (while (< k 64) (put-u64! out (+ 16 k) (load-u64 tensor (+ 24 k))) (set! k (+ k 8))))
-            (put-u64! out 80 (- endv beg))
-            (put-u64! out 88 aux)
-            (return 0)))
-        (if (< (len st_slots) 7340032) (return -1))
-        (let* ((h i64 (load-u64 io 8)) (ce i64 (load-u64 io 16)) (ep i64 (if (!= ce 0) ce 1))
-               (doff i64 (load-u64 io 24)) (sl i64 (bit-and h 32767)) (gn i64 (shr h 15)) (so i64 (* sl 224)))
-          (if (or (<= sl 0) (= gn 0) (= (at st_slots so) 0) (!= (load-u64 st_slots (+ so 8)) gn)
-                  (!= (at st_slots (+ so 56)) 0))
-            (return -2))
-          (let* ((icu i64 (if (!= (at st_slots (+ so 48)) 0) 1 0))
-                 (ro i64 (if (or (!= (at st_slots (+ so 52)) 0) (!= (at st_slots (+ so 54)) 0)
-                                 (!= (at st_slots (+ so 49)) 0)) 2 0))
-                 (df i64 (bit-or icu ro))
-                 (ddt i64 (load-u32 st_slots (+ so 20)))
-                 (dnum i64 (load-u64 st_slots (+ so 24)))
-                 (hptr i64 (load-u64 st_slots (+ so 96)))
-                 (dptr i64 (load-u64 st_slots (+ so 104)))
-                 (tdt i64 (field-get W8eaStTensor dtype tensor 0))
-                 (trk i64 (field-get W8eaStTensor rank tensor 0))
-                 (tnum i64 (field-get W8eaStTensor numel tensor 0))
-                 (beg i64 (field-get W8eaStTensor begin tensor 0))
-                 (endv i64 (field-get W8eaStTensor end tensor 0)))
-            (if (or (u< endv beg) (u< (+ doff beg) doff)) (return -1))
-            (if (!= icu 0) (put-u64! st_slots (+ so 160) ep))
-            (if (= op 0)
-              (let* ((eoff i64 (load-u64 io 32))
-                     (es i64 (if (or (= ddt 0) (= ddt 2) (= ddt 3)) 4
-                               (if (or (= ddt 1) (= ddt 4) (= ddt 5)) 8
-                                 (if (or (= ddt 7) (= ddt 8)) 2
-                                   (if (or (= ddt 6) (= ddt 9)) 1 0)))))
-                     (base i64 (if (!= icu 0) dptr hptr))
-                     (boff i64 (* eoff es))
-                     (dstp i64 (+ base boff)))
-                (if (or (= es 0) (!= (umulh eoff es) 0) (u< dstp base)) (return -1))
-                (put-u64! out 0 tdt) (put-u64! out 8 ddt) (put-u64! out 16 df) (put-u64! out 24 dnum)
-                (put-u64! out 32 tnum) (put-u64! out 40 eoff) (put-u64! out 48 (- endv beg)) (put-u64! out 56 0)
-                (put-u64! out 64 icu) (put-u64! out 72 dstp) (put-u64! out 80 (+ doff beg))
-                (put-u64! out 88 (- endv beg)) (put-u64! out 96 sl) (put-u64! out 104 hptr)
-                (return 0)))
-            (if (= op 1)
-              (progn
-                (put-u64! out 0 tdt) (put-u64! out 8 trk)
-                (put-u64! out 16 (field-get W8eaStTensor s0 tensor 0))
-                (put-u64! out 24 (field-get W8eaStTensor s1 tensor 0))
-                (put-u64! out 32 (load-u64 io 32)) (put-u64! out 40 (load-u64 io 40))
-                (put-u64! out 48 (load-u64 io 48)) (put-u64! out 56 (load-u64 io 56))
-                (put-u64! out 64 dnum) (put-u64! out 72 ddt) (put-u64! out 80 df) (put-u64! out 88 0)
-                (put-u64! out 96 dptr) (put-u64! out 104 (+ doff beg)) (put-u64! out 112 sl)
-                (return 0)))
-            (return -1)))))))
+        (return 0)))))
 
 (def xa-w8ea-st5-src ()
   '(

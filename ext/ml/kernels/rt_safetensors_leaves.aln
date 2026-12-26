@@ -545,36 +545,6 @@
           (field-put! StWriterEntry rank ent 0 rk)
           (return 0))))
 
-    ;; Probes open-addressing hash index (u32[hcap]) for name against entries+pool (bounded by hcap).
-    ;; Returns 1 if found, 0 if absent or malformed.
-    (def st_as_writer_find ((idx (slice u8)) (ents (slice u8)) (pool (slice u8))) -> i64
-      (let ((ilen i64 (len idx)) (elen i64 (len ents)) (plen i64 (len pool)))
-        (if (or (< ilen 20) (< elen 0) (< plen 0)) (return 0))
-        (let* ((hcap i64 (shr (- ilen 16) 2))
-               (nt i64 (call-leaf ml_udiv64 elen 88))
-               (mask i64 (- hcap 1))
-               (koff i64 (load-u64 idx (- ilen 16)))
-               (klen i64 (load-u64 idx (- ilen 8))))
-          (if (or (= hcap 0) (!= (bit-and hcap mask) 0)
-                  (< koff 0) (< klen 0) (> koff plen) (> klen (- plen koff))) (return 0))
-          (let ((p i64 (bit-and (call-leaf w3_fnv1a32_at pool koff klen) mask)) (probes i64 0))
-            (while (< probes hcap)
-              (let ((v i64 (load-u32 idx (shl p 2))))
-                (if (= v 0) (return 0))
-                (if (and (>= v 1) (<= v nt))
-                  (let* ((eo i64 (* (- v 1) 88))
-                         (el i64 (field-get StWriterEntry name_len ents eo))
-                         (po i64 (field-get StWriterEntry name_off ents eo)))
-                    (if (and (= el klen) (>= po 0) (<= po plen) (<= el (- plen po)))
-                      (let ((j i64 0) (eq i64 1))
-                        (while (< j klen)
-                          (if (!= (at pool (+ po j)) (at pool (+ koff j))) (progn (set! eq 0) (break)))
-                          (set! j (+ j 1)))
-                        (if (!= eq 0) (return 1)))))))
-              (set! p (bit-and (+ p 1) mask))
-              (set! probes (+ probes 1)))
-            (return 0)))))
-
     ;; Rehashes entries[0..n) into zeroed hash index idx[0..hcap*4) (bounded by hcap). Returns 0 ok, -1 invalid.
     (def st_as_writer_rehash ((idx (slice u8 mut)) (ents (slice u8)) (pool (slice u8))) -> i64
       (if (or (< (len idx) 4) (< (len ents) 0) (< (len pool) 0)) (return -1))
