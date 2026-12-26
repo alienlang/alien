@@ -195,6 +195,7 @@
   ;; Unprotect a 1-RTT short header packet with RFC 9001 Section 6 Key Update and Section 6.4 out-of-order
   ;; previous-phase key retention; AEAD authentication MUST succeed before any key update is committed.
   ;; Uses precomputed next-phase (n-sec, n-key, n-iv) when provided so unauthenticated packets never trigger HKDF.
+  ;; Only a packet numbered above largest, the highest received, can start the next phase (RFC 9001 Section 6).
   (def ku-unprotect-1rtt-cached ((ku QKeyUp) (cipher i64) (pkt str) (pnoff i64) (end i64)
                                  (cur-key str) (cur-iv str) (hp str) (largest i64)
                                  (n-sec str) (n-key str) (n-iv str)) -> KuOpenRes
@@ -223,7 +224,7 @@
                     (nk (if use-cache n-key (car (ku-derive-key-iv cipher ns))))
                     (niv (if use-cache n-iv (cdr (ku-derive-key-iv cipher ns))))
                     (pt (qc/open-short-unmasked cipher pkt u end nk niv)))
-               (if (null pt) (ku-fail ku)
+               (if (or (null pt) (fx<= pn largest)) (ku-fail ku)
                  (let* ((rot-tx (not (fx= (qkeyup-tx-phase ku) kp)))
                         (ku2 (make-qkeyup (qkeyup-tx-sec ku) ns (qkeyup-tx-phase ku) kp
                                (fx+ (qkeyup-updates ku) 1) (qkeyup-first-tx-pn ku) pn
@@ -352,6 +353,8 @@
 
   ;; Unprotect a 1-RTT packet using SecretSlot current/prev/next keys WITHOUT committing a candidate Key Update
   ;; until caller passes state/reserved-bit/dup-PN checks (zero SecretSlot mutation on rejected candidate).
+  ;; Only a packet numbered above largest, the highest received, can start the next phase (RFC 9001 Section 6); any other
+  ;; one is still opened first, so its timing does not tell why it was dropped.
   (def sku-unprotect-1rtt ((sk QSlotKu) (pkt str) (pnoff i64) (end i64) (largest i64)) -> SkuOpenRes
     (if (not (sku-live-p sk)) (sku-fail sk)
       (let* ((cipher (qslotku-cipher sk))
@@ -378,7 +381,7 @@
               (t
                (let ((pt (qc/open-short-slot-unmasked cipher pkt u end
                            (qslotku-next-rx-key-sl sk) (qslotku-next-rx-iv sk))))
-                 (if (null pt) (sku-fail sk)
+                 (if (or (null pt) (fx<= pn largest)) (sku-fail sk)
                    (make-skuopenres 2 pn pt b0 sk (not (fx= (qslotku-tx-phase sk) kp))))))))))))
 
   ;; Commit an authenticated candidate 1-RTT Key Update: wipes old rx-sec & old prev-rx-key SecretSlots,
