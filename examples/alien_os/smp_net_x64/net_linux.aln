@@ -1,0 +1,270 @@
+;;; Linux baselines for the AlienOS virtio-net benchmark: the same request/reply workloads (64 B and
+;;; 1472 B echo, framed RPC add, HTTP/1.0 GET, a 32-deep echo window) served by a host user-space
+;;; thread over UDP loopback (127.0.0.1), a Unix socketpair(AF_UNIX, SOCK_DGRAM), or that socketpair
+;;; with a busy-polling server (MSG_DONTWAIT), which mirrors kvm_smp_net's poll-mode device thread.
+;;;
+;;; The measured path is the host kernel, so it stays the libc calls a C program would make:
+;;; clock_gettime (vDSO), send, recv, recvfrom and sendto with the same flags, both threads pinned
+;;; with pthread_setaffinity_np, and the replies built by the zero-GC leaf in net_linux_serve.als.
+;;; Usage: net_linux udp|unix|unix_spin ITERS SERVER_CPU CLIENT_CPU
+;;; Output: BENCH lines with the field names of the kvm_smp_net wire client.
+
+(extern-c c-socket "socket" ((dom i32) (ty i32) (proto i32)) -> i32)
+(extern-c c-socketpair "socketpair" ((dom i32) (ty i32) (proto i32) (sv c-ptr)) -> i32)
+(extern-c c-bind "bind" ((fd i32) (addr c-ptr) (len u32)) -> i32)
+(extern-c c-connect "connect" ((fd i32) (addr c-ptr) (len u32)) -> i32)
+(extern-c c-getsockname "getsockname" ((fd i32) (addr c-ptr) (len c-ptr)) -> i32)
+(extern-c c-send "send" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+(extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+(extern-c c-sendto "sendto" ((fd i32) (buf c-ptr) (n u64) (flags i32) (addr c-ptr) (len u32)) -> i64)
+(extern-c c-recvfrom "recvfrom" ((fd i32) (buf c-ptr) (n u64) (flags i32) (addr c-ptr) (len c-ptr)) -> i64)
+(extern-c c-shutdown "shutdown" ((fd i32) (how i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-clock "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+(extern-c c-pthread-self "pthread_self" () -> u64)
+(extern-c c-setaffinity "pthread_setaffinity_np" ((th u64) (sz u64) (mask c-ptr)) -> i32)
+(extern-c c-create "pthread_create" ((t c-ptr) (a c-ptr) (fn (c-fn ((arg c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((t u64) (r c-ptr)) -> i32)
+(extern-c c-cancel "pthread_cancel" ((t u64)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-qsort "qsort" ((b c-ptr) (n u64) (sz u64) (cmp (c-fn ((a c-ptr) (b c-ptr)) -> i32))) -> void)
+(extern-c c-atoi "atoi" ((s c-ptr)) -> i32)
+(extern-c c-perror "perror" ((s c-str)) -> void)
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c c-serve "net_linux_serve" ((q c-ptr) (ql i64) (n i64) (r c-ptr) (rl i64)) -> i64)
+(extern-c c-pause "net_linux_pause" () -> i64)
+
+;; State shared by the two threads, in one buffer: server fd 0, client fd 4, spin flag 8,
+;; server CPU 12, stop flag 16, timespec 64, payload 128, RPC request 1600, GET request 1632,
+;; client reply 1664, zeroed throughput payload 3712, thread id 3776. check_uapi_pins.aln pins
+;; the Linux and pthread literals below against the host headers.
+
+;; A C int as an Alien i64. Extern returns are already in range, so this never loses anything.
+(def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+;; Monotonic nanoseconds, through libc so the vDSO serves it as it would a C caller.
+(def- now-ns ((ts int)) -> i64 !ffi
+  (c-clock 1 ts)
+  (fx+ (fx* (ffi-read-i64 ts 0) 1000000000) (ffi-read-i64 ts 8)))
+
+;; Pin the calling thread to one CPU, or leave the process when the mask or the CPU is refused.
+(def- pin ((cpu i64)) -> bool (!io !ffi)
+  (let ((mask (ffi-alloc-buf 128)))
+    (if (= mask 0) (progn (c-exit 1) nil)
+      (progn
+        (ffi-memset mask 0 128)
+        (if (and (fx>= cpu 0) (fx< cpu 1024)) (ffi-write-u8 mask (fxshr cpu 3) (fxshl 1 (fxand cpu 7))) nil)
+        (let ((rc (as-fx (c-setaffinity (c-pthread-self) 128 mask))))
+          (ffi-free-buf mask 128)
+          (if (fx= rc 0) t
+            (progn (print-err (cat "net_linux: cannot pin to CPU " (str cpu))) (c-exit 1) nil)))))))
+
+;; Answer datagrams until the client asks to stop. A datagram that arrived from an IPv4 address
+;; goes back to that address, and one from the socketpair goes back over the pair.
+(def- server-loop ((st int) (b int) (r int) (from int) (flp int) (fd i64) (flags i64)) -> bool !ffi
+  (if (not (fx= (ffi-read-i32 st 16) 0)) t
+    (progn
+      (ffi-write-i32 flp 0 16)
+      (let ((n (as-fx (c-recvfrom fd b 2048 flags from flp))))
+        (cond
+          ((fx< n 0)
+           (let ((e (ffi-read-i32 (c-errno-loc) 0)))
+             (if (or (fx= e 11) (fx= e 4)) (progn (c-pause) (server-loop st b r from flp fd flags)) t)))
+          (t
+           (let ((rn (as-fx (c-serve b 2048 n r 2048)))
+                 (fl (ffi-read-i32 flp 0)))
+             (if (and (fx>= fl 16) (fx= (ffi-read-u16 from 0) 2))
+               (c-sendto fd r rn 0 from fl)
+               (c-send fd r rn 0))
+             (server-loop st b r from flp fd flags))))))))
+
+;; Pin the server thread, then serve from its own request, reply and address buffers.
+(def server-main ((st int)) -> int (!io !ffi)
+  (pin (ffi-read-i32 st 12))
+  (let ((b (ffi-alloc-buf 4128)))
+    (if (= b 0) 0
+      (progn (server-loop st b (ffi-ptr-add b 2048) (ffi-ptr-add b 4096) (ffi-ptr-add b 4112)
+               (ffi-read-i32 st 0) (if (fx= (ffi-read-i32 st 8) 0) 0 64))
+             0))))
+
+;; Ordering of two sample words for qsort.
+(def cmp-u64 ((a int) (b int)) -> i64 !ffi
+  (let ((x (ffi-read-u64 a 0)) (y (ffi-read-u64 b 0)))
+    (cond ((u64< x y) -1) ((u64= x y) 0) (t 1))))
+
+;; Time iters round trips of one request into s. A reply of the wrong length ends the run,
+;; because a baseline that answered something else is not a baseline.
+(def- lat-loop ((fd i64) (ts int) (rep int) (name str) (req int) (n i64) (want i64) (s int) (i i64) (iters i64))
+    -> bool (!io !ffi)
+  (if (fx>= i iters) t
+    (let ((t0 (now-ns ts)))
+      (if (or (not (fx= (as-fx (c-send fd req n 0)) n))
+              (not (fx= (as-fx (c-recv fd rep 2048 0)) want)))
+        (progn (print-err (cat "net_linux: bad reply in " name)) (c-exit 1) nil)
+        (progn
+          (ffi-write-u64 s (fx* i 8) (u64 (fx- (now-ns ts) t0)))
+          (lat-loop fd ts rep name req n want s (fx+ i 1) iters))))))
+
+;; Sum of the samples in s[0..n).
+(def- sum-loop ((s int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (sum-loop s (fx+ i 1) n (fx+ acc (as-fx (ffi-read-u64 s (fx* i 8)))))))
+
+;; One latency workload: sort the samples and print the same BENCH fields as the wire client.
+(def- lat ((st int) (name str) (req int) (n i64) (want i64) (iters i64)) -> bool (!io !ffi)
+  (let ((s (c-calloc iters 8)))
+    (if (= s 0) (progn (c-exit 1) nil)
+      (progn
+        (lat-loop (ffi-read-i32 st 4) (ffi-ptr-add st 64) (ffi-ptr-add st 1664) name req n want s 0 iters)
+        (c-qsort s iters 8 (ffi-callback cmp-u64 ((a c-ptr) (b c-ptr)) -> i32))
+        (print (cat "BENCH name=" name " iters=" (str iters)
+                    " med_ns=" (str (ffi-read-u64 s (fx* (fx/ iters 2) 8)))
+                    " mean_ns=" (str (fx/ (sum-loop s 0 iters 0) iters))
+                    " p99_ns=" (str (ffi-read-u64 s (fx* (fx/ (fx* iters 99) 100) 8)))
+                    " min_ns=" (str (ffi-read-u64 s 0))))
+        (c-free s)
+        t))))
+
+;; Fill the window, then collect one reply before sending more. Returns (sent . got).
+(def- tput-loop ((fd i64) (q int) (rep int) (total i64) (win i64) (sent i64) (got i64)) -> bool !ffi
+  (cond
+    ((fx>= got total) t)
+    ((and (fx< sent total) (fx< (fx- sent got) win))
+     (if (not (fx= (as-fx (c-send fd q 64 0)) 64))
+       (progn (c-exit 1) nil)
+       (tput-loop fd q rep total win (fx+ sent 1) got)))
+    (t
+     (if (not (fx= (as-fx (c-recv fd rep 2048 0)) 64))
+       (progn (c-exit 1) nil)
+       (tput-loop fd q rep total win sent (fx+ got 1))))))
+
+;; The 32-deep echo window, reported in packets a second.
+(def- tput ((st int) (total i64) (win i64)) -> bool (!io !ffi)
+  (let ((t0 (now-ns (ffi-ptr-add st 64))))
+    (tput-loop (ffi-read-i32 st 4) (ffi-ptr-add st 3712) (ffi-ptr-add st 1664) total win 0 0)
+    (let ((dt (fx- (now-ns (ffi-ptr-add st 64)) t0)))
+      (print (cat "BENCH name=udp_tput_64 frames=" (str total) " window=" (str win)
+                  " ns=" (str dt)
+                  " pps=" (str (fx/ (fx* total 1000000000) (if (fx= dt 0) 1 dt)))))
+      t)))
+
+;; One sockaddr_in for 127.0.0.1 with a kernel-chosen port, at b[off..off+16).
+(def- loopback-addr ((b int) (off i64)) -> bool !ffi
+  (ffi-memset (ffi-ptr-add b off) 0 16)
+  (ffi-write-u16 b off 2)
+  (ffi-write-u8 b (fx+ off 4) 127)
+  (ffi-write-u8 b (fx+ off 7) 1)
+  t)
+
+;; Copy the 16-byte address at src[0..16) to dst[0..16).
+(def- copy-addr ((dst int) (src int) (i i64)) -> bool !ffi
+  (if (fx>= i 16) t
+    (progn (ffi-write-u8 dst i (ffi-read-u8 src i)) (copy-addr dst src (fx+ i 1)))))
+
+;; UDP loopback: bind the server, learn its port, bind the client and connect it, in that
+;; order and stopping at the first refusal.
+(def- open-udp ((st int)) -> bool !ffi
+  (let ((b (ffi-alloc-buf 48)))
+    (ffi-write-i32 st 0 (c-socket 2 2 0))
+    (ffi-write-i32 st 4 (c-socket 2 2 0))
+    (loopback-addr b 0)
+    (ffi-write-i32 b 32 16)
+    (copy-addr (ffi-ptr-add b 16) b 0)
+    (if (or (fx< (ffi-read-i32 st 0) 0) (fx< (ffi-read-i32 st 4) 0)
+            (not (fx= (as-fx (c-bind (ffi-read-i32 st 0) b 16)) 0))
+            (not (fx= (as-fx (c-getsockname (ffi-read-i32 st 0) b (ffi-ptr-add b 32))) 0))
+            (not (fx= (as-fx (c-bind (ffi-read-i32 st 4) (ffi-ptr-add b 16) 16)) 0))
+            (not (fx= (as-fx (c-connect (ffi-read-i32 st 4) b 16)) 0)))
+      (progn (c-perror "net_linux: udp loopback") (c-exit 1) nil)
+      (progn (ffi-free-buf b 48) t))))
+
+;; Warm the pair up before anything is timed; a short reply here fails the whole run.
+(def- warm-loop ((st int) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i 2000) t)
+    ((or (not (fx= (as-fx (c-send (ffi-read-i32 st 4) (ffi-ptr-add st 128) 64 0)) 64))
+         (not (fx= (as-fx (c-recv (ffi-read-i32 st 4) (ffi-ptr-add st 1664) 2048 0)) 64)))
+     nil)
+    (t (warm-loop st (fx+ i 1)))))
+
+;; The ramp payload, the RPC add of 40 and 2, and the GET the four workloads send.
+(def- fill-requests ((st int) (i i64)) -> bool !ffi
+  (if (fx< i 1472)
+    (progn (ffi-write-u8 st (fx+ 128 i) (fxand i 255)) (fill-requests st (fx+ i 1)))
+    (progn
+      (ffi-memset (ffi-ptr-add st 1600) 0 64)
+      (ffi-write-bytes (ffi-ptr-add st 1600) 4 "ARPC")
+      (ffi-write-u8 st 1605 1)
+      (ffi-write-u8 st 1611 7)
+      (ffi-write-u8 st 1619 40)
+      (ffi-write-u8 st 1627 2)
+      (ffi-write-bytes (ffi-ptr-add st 1632) 23 "GET /bench HTTP/1.0\r\n\r\n")
+      (ffi-memset (ffi-ptr-add st 3712) 0 64)
+      t)))
+
+;; A C int product, wrapping at 32 bits as the original int arithmetic did.
+(def- int32-mul ((a i64) (b i64)) -> i64
+  (let ((v (fxand (fx* a b) 4294967295)))
+    (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+
+;; Run the workloads, then stop the server: a spinning one sees the flag within a pause, and
+;; a blocked one has to be cancelled out of its receive.
+(def- run ((st int) (iters i64)) -> i64 (!io !ffi)
+  (fill-requests st 0)
+  (if (not (warm-loop st 0)) 1
+    (progn
+      (lat st "udp_echo_64" (ffi-ptr-add st 128) 64 64 iters)
+      (lat st "rpc_add" (ffi-ptr-add st 1600) 28 28 iters)
+      (lat st "http_get" (ffi-ptr-add st 1632) 23 71 iters)
+      (lat st "udp_echo_1472" (ffi-ptr-add st 128) 1472 1472 iters)
+      (tput st (int32-mul iters 8) 32)
+      (ffi-write-i32 st 16 1)
+      (c-shutdown (ffi-read-i32 st 4) 2)
+      (c-close (ffi-read-i32 st 4))
+      (if (fx= (ffi-read-i32 st 8) 0) (c-cancel (ffi-read-u64 st 3776)) 0)
+      (c-join (ffi-read-u64 st 3776) 0)
+      0)))
+
+;; The arm named on the command line: 0 opened, 1 the socketpair was refused, 2 no such arm.
+(def- open-arm ((st int) (arm str)) -> i64 !ffi
+  (cond
+    ((equal arm "udp") (open-udp st) 0)
+    ((or (equal arm "unix") (equal arm "unix_spin"))
+     (let ((sv (ffi-alloc-buf 8)))
+       (if (not (fx= (as-fx (c-socketpair 1 2 0 sv)) 0))
+         (progn (c-perror "socketpair") 1)
+         (progn
+           (ffi-write-i32 st 0 (ffi-read-i32 sv 0))
+           (ffi-write-i32 st 4 (ffi-read-i32 sv 4))
+           (ffi-write-i32 st 8 (if (equal arm "unix_spin") 1 0))
+           (ffi-free-buf sv 8)
+           0))))
+    (t 2)))
+
+;; The i-th command-line argument, as libc handed it over.
+(def- arg-ptr ((argv int) (i i64)) -> int !ffi (ffi-read-ptr argv (fx* i 8)))
+
+;; Entry point. The link names this main; argument parsing stays with libc atoi, so the
+;; program accepts and rejects exactly what it always did.
+(def net-linux-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (if (not (fx= argc 5))
+    (progn (print-err "usage: net_linux udp|unix|unix_spin ITERS SERVER_CPU CLIENT_CPU") 2)
+    (let* ((arm (let ((s (ffi-read-cstr (arg-ptr argv 1) 65536))) (if (stringp s) s "")))
+           (iters (as-fx (c-atoi (arg-ptr argv 2))))
+           (st (ffi-alloc-buf 3808)))
+      (ffi-memset st 0 3808)
+      (ffi-write-i32 st 12 (c-atoi (arg-ptr argv 3)))
+      (let ((opened (open-arm st arm)))
+        (cond
+          ((fx= opened 2) (print-err (cat "net_linux: unknown arm " arm)) 2)
+          ((fx= opened 1) 1)
+          ((fx< iters 10) 2)
+          (t
+           (pin (as-fx (c-atoi (arg-ptr argv 4))))
+           (if (not (fx= (as-fx (c-create (ffi-ptr-add st 3776) 0
+                                 (ffi-callback server-main ((arg c-ptr)) -> c-ptr) st)) 0))
+             1
+             (run st iters))))))))
+
+(export-c "net_linux_main" net-linux-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

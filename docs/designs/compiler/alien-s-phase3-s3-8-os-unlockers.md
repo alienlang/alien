@@ -1054,12 +1054,15 @@ same commit.
 
 ### 12.2 AlienOS: Not Blocked by the Compiler
 
-These 4 files (`1,106` lines) need nothing from S3-8.
+One file here needs nothing from S3-8, and it stays C on purpose.
 
-- **Benchmark baselines, 3 files and `998` lines. They stay C, because C is what they measure:**
-  - `smp_net_x64/net_c.c` (773), `smp_net_x64/net_linux.c` (188), and `unified_x64/vmm/linux_baseline.c` (37).
-- **Header serving those baselines, 1 file and `108` lines. It stays as long as `net_c.c` does:**
-  - `smp_net_x64/smp_net.h` (108).
+- **The rival baseline, `smp_net_x64/net_c.c` (773 lines). It stays C, because C is what it measures.** The same
+  kernel glue links against this twin and against the Alien-S blob, and the leaf benchmark and the security parity
+  probe both compare the two, so converting it would delete the comparison.
+- **The host baselines are not in this class, and they have moved.** `net_linux` measures Linux loopback and
+  socketpair round trips and `linux_baseline` measures a raw syscall and `sched_yield`; neither measures C, so both
+  now make the same calls from Alien, with the measured loops in Typed Alien-S leaves. The twin's layout header is
+  rendered into the work directory from `smp_net_abi.aln` instead of being checked in.
 
 ### 12.3 Audio
 

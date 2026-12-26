@@ -11,6 +11,7 @@
 (import str :as s)
 (import smp_ring0_emit :as sr0)
 (import smp_host_emit :as sh0)
+(import smp_net_abi :as abi)
 
 ;; Keeps source paths relative to the checkout, independent of the output directory.
 (def- src ((name str)) -> str
@@ -48,7 +49,8 @@
         "ksn_host.aln" "ksn_host.als" "ksn_host.o" "ksn_host.airdump" "ksn_layout"
         "smp_kernel.o" "smp-kcore.o" "net_c.o" "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf"
         "kvm_smp_net_aln.o" "ksn_host_shim.o"
-        "kvm_smp_net" "net_linux" "leaf_bench_aln.o" "leaf_bench_shim.o" "leaf_bench_aln"))
+        "kvm_smp_net" "net_linux" "net_linux.o" "net_linux_serve.o" "net_linux_serve.airdump" "smp_net.h"
+        "leaf_bench_aln.o" "leaf_bench_shim.o" "leaf_bench_aln"))
 
 ;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat, so a dangling link is seen),
 ;; attempting every entry even if one fails; sys-unlink returns t on success and nil on failure (rt_b_sys_unlink).
@@ -382,6 +384,14 @@
          (run-ok (list cc "-no-pie" "-Wl,--defsym=main=guest_abi_check" obj "-o" probe) 30)
          (run-ok (list probe) 10))))
 
+;; Renders the C twin's layout header into WORKDIR, refusing to build when a layout here
+;; disagrees with the constant the Alien-S leaves carry in net_emit.aln.
+(def- emit-twin-header ((work str)) -> bool (!fs-ro !fs !io)
+  (let ((r (abi/smp-net-header (read-file (src "net_emit.aln")))))
+    (if (fx> (len (at r 1)) 0)
+      (progn (print-err (cat "FAIL: C twin layout drift: " (at r 1))) nil)
+      (progn (write-file (cat work "/smp_net.h") (at r 0)) t))))
+
 ;; Links the same entry stubs and kernel glue against the Alien-S blob and against the C twin.
 (def- build-guests ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((lds (src "kernel.ld"))
@@ -397,10 +407,12 @@
                       (if (fx> (len hp) 0) hp (verify-isa-unpriv-reject "build/alien-ir-verify" hal-p))))))
     (if (fx> (len hal-err) 0)
       (progn (print-err (cat "FAIL: sk/hal MIR gate: " hal-err)) nil)
-      (and (check-guest-abi work cc)
+      (and (emit-twin-header work)
+           (check-guest-abi work cc)
            (build-static work (src "smp_guest_entry.als") "smp_kernel" t)
            (sr0/emit-smp-kcore-obj (cat work "/smp-kcore.o"))
-           (run-ok (append (list cc "-O3") (kflags) (list "-c" (src "net_c.c") "-o" (cat work "/net_c.o"))) 120)
+           (run-ok (append (list cc "-O3") (kflags)
+                     (list "-I" work "-c" (src "net_c.c") "-o" (cat work "/net_c.o"))) 120)
            (run-ok (list cc "-m64" "-c" (src "smp_entry.S") "-o" (cat work "/smp_entry.o")) 120)
            (run-ok (list as "--64" "-I" work "-o" (cat work "/smp-net-leaves.o") (cat work "/smp-net-leaves.S")) 120)
            (run-ok (list as "--64" "-I" work "-o" (cat work "/smp-isa.o") (cat work "/smp-isa.S")) 120)
@@ -423,7 +435,8 @@
                    120)))))
 
 ;; Host programs: the multi-vCPU Pure-Alien VMM over freestanding VMM/VirtIO leaves, the leaf bench, and the
-;; Linux C baselines. The host ABI literals and the C twin's header are pinned before anything links.
+;; Linux socket baselines. The host ABI literals and the C twin's rendered header are pinned before
+;; anything links.
 (def- build-host ((work str) (cc str) (as str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((aln-o (cat work "/kvm_smp_net_aln.o"))
          (ksn-shim-o (cat work "/ksn_host_shim.o"))
@@ -439,7 +452,7 @@
     (if (fx> (len vna-err) 0)
       (progn (print-err (cat "FAIL: vmm/vnet MIR gate: " vna-err)) nil)
       (and (run-ok (list "build/alien-run" "--lib-dir" "lib" "examples/alien_os/check_uapi_pins.aln" "smp-net"
-                         "-include" (src "smp_net.h"))
+                         "-include" (cat work "/smp_net.h"))
                    60)
            (run-ok (list as "--64" "-I" work "-o" vmm-o (cat work "/kvm-vmm-leaves.S")) 120)
            (run-ok (list as "--64" "-I" work "-o" vnet-o (cat work "/vmm-vnet-leaves.S")) 120)
@@ -451,8 +464,12 @@
            (run-ok (list cc "-pthread" aln-o ksn-shim-o vmm-o (cat work "/ksn_host.o") "-lm"
                          "-o" (cat work "/kvm_smp_net"))
                    120)
-           (run-ok (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-pthread" (src "net_linux.c")
-                         "-o" (cat work "/net_linux"))
+           (build-static work (src "net_linux_serve.als") "net_linux_serve" t)
+           (run-ok (list "build/alien" "--lib" "--lib-tc=r15" "-O2" "--strict-types" "--verify-ir"
+                         "--out-obj" (cat work "/net_linux.o") "--file" (src "net_linux.aln"))
+                   120)
+           (run-ok (list cc "-pthread" "-Wl,--defsym=main=net_linux_main" (cat work "/net_linux.o")
+                         (cat work "/net_linux_serve.o") "-lm" "-o" (cat work "/net_linux"))
                    120)
            (run-ok (list "build/alien" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/smp_net_x64"
                          "--out-obj" (cat work "/leaf_bench_aln.o") "--file" (src "leaf_bench_main.aln"))

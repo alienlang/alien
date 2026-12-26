@@ -4,7 +4,8 @@
 ;;; Every virtio-mmio register access, split-ring update, doorbell and hardware fence of the net driver,
 ;;; the Ethernet/ARP/IPv4/UDP stack with its echo, HTTP/1.0 and framed RPC services, the round-robin
 ;;; scheduler core and the LAPIC timer, IPI and TLB shootdown protocol are Typed Alien-S leaves.
-;;; Layout constants (`K-...`) mirror smp_net.h; `xa-sn-subst` expands them before the S expander runs.
+;;; Layout constants (`K-...`) are what smp_net_abi.aln checks the C twin's header against.
+;;; `xa-sn-subst` expands them before the S expander runs.
 
 ;; Shared layout constants: net region, virtio-mmio registers, scheduler table and shootdown mailbox.
 (def xa-sn-consts ()

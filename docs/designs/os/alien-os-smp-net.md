@@ -29,7 +29,7 @@ Requirements: `cc`, `as`, `ld`, `build/alien-compiler`, `build/alien-ir-verify` 
 - **`smp_kernel_leaves.aln`:** Typed Alien-S Ring-0 leaves (`68/68` `--strict-unpriv` x86-64, `smp-kernel-leaves.o`): W^X page tables, PVH cmdline/decimal parsing, per-CPU GDT/TSS/IDT and live CR0/CR4/EFER checks, domain setup, expected O(n) 3-way quickselect latency stats, witness fault validation, port-table lookup.
 - **`smp_ring0_emit.aln`, `smp_guest_entry.als`:** Ring-0 kernel object for per-CPU GDT/TSS/IST stacks, `IA32_GS_BASE`, xAPIC, AP bring-up, domain page tables, scheduler/shootdown orchestration, serial shell.
 - **`kvm_smp_net_{main,cli,kvm,vmm,threads,frames,wire}.aln`, `kvm_smp_net_{device,policy}.als`, `vnet_unit_test.aln`:** rootless Pure-Alien VMM with no C: strict CLI, 405-check wire client, and a Typed Alien-S host module for storage, admission and device events (64 MiB RAM, 1..4 vCPU threads on the in-kernel irqchip, line-buffered COM1, ACPI poweroff, VirtIO 1.2 device).
-- **`net_linux.c`, `leaf_bench_main.aln`, `leaf_security_test.aln`:** Linux baselines, direct-call leaf benchmark, Pure-Alien negative security parity probe across both twins.
+- **`net_linux.aln` and `net_linux_serve.als`, `leaf_bench_main.aln`, `leaf_security_test.aln`:** Linux baselines over the same libc socket calls a C program would make, direct-call leaf benchmark, Pure-Alien negative security parity probe across both twins. `smp_net_abi.aln` renders the twin's layout header into the work directory, checking each layout against the leaf constants first.
 
 The same entry stubs and glue link twice: Alien-S blob (`smpnet-aos.elf`) and C twin (`smpnet-c.elf`).
 

@@ -118,7 +118,7 @@
   ;; Leaf ID for tlb_ack.
   (def lid-tlb-ack () -> i64 20)
 
-  ;; SMP + VirtIO-Net layout constants shared by both twins (net_emit.aln, smp_net.h).
+  ;; SMP + VirtIO-Net layout constants shared by both twins (net_emit.aln, smp_net_abi.aln).
   (def g-net () -> i64 25165824)
   ;; Net region byte length (0x43000).
   (def net-len () -> i64 274432)

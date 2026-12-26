@@ -1,6 +1,6 @@
 ;;; examples/alien_os/unified_x64/kvm_uapi_locks.aln -- Linux x86-64 POSIX/KVM/pthread UAPI values and
-;;; layouts hard-coded by the Pure-Alien kvm_unified VMM (kvm_unified_*.aln, x64_kvm_emit.aln) and its Typed
-;;; Alien-S leaves (kvm_unified_vmm*_leaves.aln). Only the host C compiler can evaluate the kernel and libc
+;;; layouts hard-coded by the Pure-Alien kvm_unified VMM (kvm_unified_*.aln, x64_kvm_emit.aln), the Linux
+;;; syscall baseline and the VMM's Typed Alien-S leaves (kvm_unified_vmm*_leaves.aln). Only the host C compiler can evaluate the kernel and libc
 ;;; headers, so build_unified.aln renders one _Static_assert per row into WORKDIR and compiles it before the
 ;;; VMM is linked: a host whose UAPI differs fails the build. The probe contributes no code to kvm_unified.
 
@@ -32,7 +32,7 @@
       ("sizeof(pthread_cond_t)" 48) ("sizeof(atomic_uint)" 4) ("SIG_BLOCK" 0) ("SIG_UNBLOCK" 1)
       ("SIG_SETMASK" 2) ("SIGUSR1" 10) ("EINTR" 4) ("EAGAIN" 11) ("ENOENT" 2) ("ENODEV" 19) ("EACCES" 13)
       ("EPERM" 1) ("EISDIR" 21) ("ENXIO" 6) ("ENOTDIR" 20) ("ENOTTY" 25) ("EINVAL" 22) ("E2BIG" 7)
-      ("ETIMEDOUT" 110)))
+      ("ETIMEDOUT" 110) ("SYS_sched_yield" 24) ("SYS_getppid" 110)))
 
   ;; KVM ioctls, exit reasons and struct layouts: (C-expression value).
   (def- kvm-locks () -> (list (list any))

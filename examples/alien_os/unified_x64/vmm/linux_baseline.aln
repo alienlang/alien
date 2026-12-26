@@ -1,0 +1,19 @@
+;;; Linux baselines for the unified kernel's Ring-3 syscall bench: the cycle cost of a raw SYSCALL
+;;; round trip (getppid, no libc wrapper) and of sched_yield on the host kernel. The loops live in
+;;; linux_baseline.als; this part only reads the count and prints the line the test parses.
+;;; Usage: linux_baseline [N]
+
+(extern-c c-atol "atol" ((s c-ptr)) -> i64)
+(extern-c c-measure "linux_baseline_measure" ((n i64) (out c-ptr) (len i64)) -> i64)
+
+;; A missing or non-positive count means the default, as it always has.
+(def linux-baseline-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let* ((asked (if (fx> argc 1) (c-atol (ffi-read-ptr argv 8)) 100000))
+         (n (if (and (fixnump asked) (fx> asked 0)) asked 100000))
+         (out (ffi-alloc-buf 8)))
+    (print (cat "linux syscall n=" (str n)
+                " cyc_per_call=" (str (c-measure n out 8))
+                " yield_cyc=" (str (ffi-read-u64 out 0))))
+    0))
+
+(export-c "linux_baseline_main" linux-baseline-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

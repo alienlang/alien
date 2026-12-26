@@ -2,7 +2,7 @@
 ;;; examples/alien_os/check_uapi_pins.aln -- Compile-time Linux KVM/POSIX/libtpms ABI pins for the Pure-Alien
 ;;; KVM VMMs, whose sources spell UAPI struct offsets and constants as literals. Every build path (desktop_hw
 ;;; builder, boot_x64 and smp_net_x64 builders, Stage 1 KVM test, and BPK bench) runs this against the host C headers
-;;; before linking a VMM. smp-net also pins the layout header of its external C twin, passed as `-include smp_net.h`.
+;;; before linking a VMM. smp-net also pins the rendered layout header of its C twin, passed as `-include`.
 ;;; Usage: check_uapi_pins.aln <stage1|desktop|boot|smp-net> [cc-flag ...]
 
 (import sh :as sh)
@@ -124,7 +124,8 @@
           "offsetof(struct stat,st_size)==48" "S_IFMT==61440" "S_IFCHR==8192" "S_IFREG==32768" "EPERM==1" "ENXIO==6"
           "E2BIG==7" "EACCES==13" "ENODEV==19" "ENOTDIR==20" "EISDIR==21" "ENOTTY==25" "ENOSYS==38" "EUSERS==87")))
 
-;; Extra literals of smp_net_x64/{kvm_smp_net_*.{aln,als},kvm_vmm_leaves.aln,leaf_bench_main.aln,leaf_security_abi.aln}.
+;; Extra literals of smp_net_x64/{kvm_smp_net_*.{aln,als},kvm_vmm_leaves.aln,leaf_bench_main.aln,leaf_security_abi.aln},
+;; with the socket literals of net_linux.aln.
 ;; The pthread sizes fix the mutex and barrier extents inside the vm and com1 storage of kvm_smp_net_policy.als.
 (def- smp-net-host-pins () -> (list str)
   (list "sizeof(pthread_barrier_t)==32" "sizeof(cpu_set_t)==128" "CPU_SETSIZE==1024" "sizeof(Elf64_Ehdr)==64"
@@ -151,9 +152,12 @@
         "offsetof(struct kvm_segment,db)==17" "offsetof(struct kvm_segment,s)==18"
         "offsetof(struct kvm_segment,g)==20" "offsetof(struct kvm_sregs,tr)==144"
         "offsetof(struct kvm_regs,rbx)==8" "SYS_sendto==44" "SYS_futex==202"
-        "sizeof(pthread_attr_t)<=64" "FUTEX_WAIT_PRIVATE==128" "FUTEX_WAKE_PRIVATE==129"))
+        "sizeof(pthread_attr_t)<=64" "FUTEX_WAIT_PRIVATE==128" "FUTEX_WAKE_PRIVATE==129"
+        "AF_INET==2" "SOCK_DGRAM==2" "SHUT_RDWR==2" "INADDR_LOOPBACK==2130706433u"
+        "sizeof(struct sockaddr_in)==16" "offsetof(struct sockaddr_in,sin_family)==0"
+        "offsetof(struct sockaddr_in,sin_addr)==4"))
 
-;; Macros of the C -O3 twin's smp_net.h that the Alien-S leaves and the shared Ring-0 kernel also use by value.
+;; Macros of the C -O3 twin's rendered header that the Alien-S leaves and the shared Ring-0 kernel also use by value.
 (def- smp-net-twin-pins () -> (list str)
   (list "ST_LEN==8192" "ST_ND==16" "ST_CPU(0)==4096" "ST_CPU(1)==4352" "ST_STOP==6144" "P_CUR==0" "P_LAST==8"
         "P_TICKS==16" "P_SWITCH==24" "P_IDLE==32" "P_CR2==40" "P_CTX==80" "D_AFF==4" "D_CPU==8" "D_RUNS==16"
@@ -210,5 +214,5 @@
        (check-pins (boot-pins) (list "elf.h" "linux/virtio_config.h" "sched.h" "spawn.h" "termios.h") (cdr args)))
       ((equal vmm "smp-net")
        (check-pins (append (desktop-pins) (smp-net-host-pins) (smp-net-twin-pins))
-         (list "elf.h" "linux/futex.h" "sched.h" "sys/prctl.h") (cdr args)))
+         (list "elf.h" "linux/futex.h" "netinet/in.h" "sched.h" "sys/prctl.h") (cdr args)))
       (t (progn (print-err "usage: check_uapi_pins.aln <stage1|desktop|boot|smp-net> [cc-flag ...]") 2)))))
