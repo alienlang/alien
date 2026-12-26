@@ -785,9 +785,11 @@
                                           (and (not (u64= b 10)) (not (u64= b 35)) (not (u64= b 9))))))))
                              (codec/indent-lt-mi? s nx0 n bnd 0))))
                 (values bh nx0 dv) (values -1 -1 0))))))))
-  ;; Returns true when key k already appears in mapping pair list xs (O(|xs|), |xs| <= 7 on cached map tails).
+  ;; Returns true when key k already appears in mapping pair list xs (O(|xs|), pointer/length fast filter skips rt_equal!).
   (def- pair-has-key? ((k str) (xs (list (pair str YVal)))) -> bool
-    (cond ((null xs) nil) ((equal k (car (car xs))) t) (t (pair-has-key? k (cdr xs)))))
+    (cond ((null xs) nil)
+          ((let ((k2 (car (car xs)))) (or (eq k k2) (and (fx= (string-length k) (string-length k2)) (equal k k2)))) t)
+          (t (pair-has-key? k (cdr xs)))))
   ;; Shared warmup-only 2-hit suffix-replay cache updater storing exact parsed ddp=drn|(den<<5)|(deb<<11) and yval height.
   (def- cache-tail-offer ((cfg YFastCfg) (ls1 i64) (ls0 i64) (sbase i64) (vbase i64) (dbase i64) (meta i64) (ddp i64) (yv YVal) (ch KCache)) -> KCache
     (let ((sv (kcache-sv ch)) (tv (kcache-tv ch)) (tl (fx- ls0 ls1)))

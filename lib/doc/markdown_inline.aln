@@ -515,28 +515,6 @@
           ((fx= c 32) (if (or (fx= i start) prev-sp) nil (norm-label-range-p s (fx+ i 1) end start t)))
           ((ws-p c) nil)
           (t (norm-label-range-p s (fx+ i 1) end start nil))))))
-  ;; 16B->8B SWAR + LUT scanner for an HTML-clean plain image alt label ending at ']' (direct u64 ']' check, zero u64 fixnump box).
-  (def- scan-plain-img-alt ((s str) (i i64) (lim i64) (lut str)) -> i64
-    (cond
-      ((fx<= (fx+ i 8) lim)
-       (let* ((w0 (bytes-u64-at s i)) (m0 (md-swar8-clean w0)))
-         (if (u64= m0 0)
-           (let ((i1 (fx+ i 8)))
-             (if (fx<= (fx+ i1 8) lim)
-               (let* ((w1 (bytes-u64-at s i1)) (m1 (md-swar8-clean w1)))
-                 (if (u64= m1 0) (scan-plain-img-alt s (fx+ i 16) lim lut)
-                   (let* ((tz1 (i64-ctz m1)) (j (fx+ i1 (fxshr tz1 3))) (b1 (u64-and (u64-shr w1 (fxand tz1 -8)) 255)))
-                     (cond ((u64= b1 93) j)
-                           ((fx= (byte lut (byte s j)) 0) (scan-plain-img-alt s (fx+ j 1) lim lut))
-                           (t -1)))))
-               (scan-plain-img-alt s i1 lim lut)))
-           (let* ((tz (i64-ctz m0)) (j (fx+ i (fxshr tz 3))) (b0 (u64-and (u64-shr w0 (fxand tz -8)) 255)))
-             (cond ((u64= b0 93) j)
-                   ((fx= (byte lut (byte s j)) 0) (scan-plain-img-alt s (fx+ j 1) lim lut))
-                   (t -1))))))
-      ((fx>= i lim) -1)
-      (t (let ((b (byte s i)))
-           (cond ((fx= b 93) i) ((fx= (byte lut b) 0) (scan-plain-img-alt s (fx+ i 1) lim lut)) (t -1))))))
   ;; Generates static 256-byte autolink '>' scan LUT at macro-expansion time (0=safe, 1='>', 2=invalid/escape).
   (defmacro make-autolink-gt-lut ()
     (let ((go (lambda (self i acc) (if (= i 256) (bytes-concat (reverse acc))
@@ -988,8 +966,8 @@
                      (string-eq-at s r0 ck)))
             (let ((rv (directcfg-rvals cfg))) (if (null rv) nil (vec-ref rv h)))
             (let ((rm (directcfg-rmap cfg))) (if (null rm) nil (get rm (sub s r0 r1)))))))))
-  ;; 3-param 16B->8B SWAR scanner for clean HTML-safe `[label]` ending at ']' (direct u64 ']' check skips LUT on 99% of labels).
-  (def- scan-fast-label-clean ((s str) (i i64) (lim i64)) -> i64
+  ;; 4-param 16B->8B SWAR scanner for clean HTML-safe `[label]` / `![alt]` ending at ']' (uses preloaded clut, zero LUT call).
+  (def- scan-fast-label-clean ((s str) (i i64) (lim i64) (lut str)) -> i64
     (cond
       ((fx<= (fx+ i 8) lim)
        (let* ((w0 (bytes-u64-at s i))
@@ -1000,32 +978,32 @@
                (let* ((w1 (bytes-u64-at s i1))
                       (m1 (md-swar8-clean w1)))
                  (if (u64= m1 0)
-                   (scan-fast-label-clean s (fx+ i 16) lim)
+                   (scan-fast-label-clean s (fx+ i 16) lim lut)
                    (let* ((tz1 (i64-ctz m1))
                           (j (fx+ i1 (fxshr tz1 3)))
                           (b1 (u64-and (u64-shr w1 (fxand tz1 -8)) 255)))
                      (cond
                        ((u64= b1 93) j)
-                       ((fx= (byte (flat-clean-lut) (byte s j)) 0)
-                        (scan-fast-label-clean s (fx+ j 1) lim))
+                       ((fx= (byte lut (byte s j)) 0)
+                        (scan-fast-label-clean s (fx+ j 1) lim lut))
                        (t (fx- -2 j))))))
-               (scan-fast-label-clean s i1 lim)))
+               (scan-fast-label-clean s i1 lim lut)))
            (let* ((tz (i64-ctz m0))
                   (j (fx+ i (fxshr tz 3)))
                   (b0 (u64-and (u64-shr w0 (fxand tz -8)) 255)))
              (cond
                ((u64= b0 93) j)
-               ((fx= (byte (flat-clean-lut) (byte s j)) 0)
-                (scan-fast-label-clean s (fx+ j 1) lim))
+               ((fx= (byte lut (byte s j)) 0)
+                (scan-fast-label-clean s (fx+ j 1) lim lut))
                (t (fx- -2 j)))))))
       ((fx>= i lim) -1)
       ((fx= (byte s i) 93) i)
-      ((fx= (byte (flat-clean-lut) (byte s i)) 0) (scan-fast-label-clean s (fx+ i 1) lim))
+      ((fx= (byte lut (byte s i)) 0) (scan-fast-label-clean s (fx+ i 1) lim lut))
       (t (fx- -2 i))))
   ;; Scans `[label]` starting at l0 = '[' + 1; bit 27 signals 100% clean HTML-safe plain label (zero stream-flat-body).
-  (def- scan-fast-label ((s str) (l0 i64) (hi i64) (flut str)) -> i64
+  (def- scan-fast-label ((s str) (l0 i64) (hi i64) (flut str) (clut str)) -> i64
     (let* ((lim (if (fx< (fx+ l0 1000) hi) (fx+ l0 1000) hi))
-           (r (scan-fast-label-clean s l0 lim)))
+           (r (scan-fast-label-clean s l0 lim clut)))
       (cond ((fx>= r 0) (fxor r (fxshl 1 27)))
             ((fx= r -1) -1)
             (t (scan-flat-link-label s (fx- -2 r) l0 hi flut)))))
@@ -1073,7 +1051,7 @@
               (t (sb-bail3 sb1))))))))
   ;; Emits a verified flat link `[label](url ["title"])` or `[label][ref]` at '[' offset j (sb param 0), then continues.
   (def- stream-link-at! ((sb !strbuf) (s str) (lo i64) (hi i64) (j i64) (end i64) (cfg DirectCfg) (in-body? bool)) -> !strbuf
-    (let* ((pk (scan-fast-label s (fx+ j 1) end (directcfg-flut cfg)))
+    (let* ((pk (scan-fast-label s (fx+ j 1) end (directcfg-flut cfg) (directcfg-clut cfg)))
            (rb (fxand pk 134217727))
            (clean? (fx> (fxshr pk 27) 0))
            (p1 (fx+ rb 1)))
@@ -1155,7 +1133,7 @@
               ((fx< dcnt-an 0) (sb-bail3 sb1))
               ((fx= c 91)
                (let* ((l0 (fx+ j 1)) (llim (if (fx< (fx+ l0 1000) hi) (fx+ l0 1000) hi))
-                      (rc (scan-fast-label-clean s l0 llim))
+                      (rc (scan-fast-label-clean s l0 llim clut))
                       (pk (cond ((fx>= rc 0) (fxor rc 134217728)) ((fx= rc -1) -1) (t (scan-flat-link-label s (fx- -2 rc) l0 hi (directcfg-flut cfg)))))
                       (rb (fxand pk 134217727)) (clean? (fx> (fxshr pk 27) 0)) (p1 (fx+ rb 1)))
                  (if (or (fx< pk 0) (fx<= rb l0) (fx>= p1 hi)) (sb-bail3 sb1)
@@ -1203,7 +1181,7 @@
               ((fx= c 33)
                (if (and (fx< (fx+ j 1) hi) (fx= (byte s (fx+ j 1)) 91))
                  (let* ((a0 (fx+ j 2)) (alim (if (fx< (fx+ a0 1000) hi) (fx+ a0 1000) hi))
-                        (rb (scan-plain-img-alt s a0 alim clut)))
+                        (rb (scan-fast-label-clean s a0 alim clut)))
                    (if (and (fx> rb a0) (fx< (fx+ rb 2) hi) (fx= (byte s (fx+ rb 1)) 40))
                      (let* ((u0 (fx+ rb 2)) (ulim (if (fx< (fx+ u0 2048) hi) (fx+ u0 2048) hi))
                             (hs? (and (fx< (fx+ u0 8) ulim) (u64= (bytes-u64-at s u0) 3400000511170344040) (not (fx= (byte s (fx+ u0 8)) 47))))
