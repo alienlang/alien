@@ -402,91 +402,91 @@
                        (t seen-clr))))
            (xa-be-a64-rcs-split-blks-ex r1 bid (cons ins cur-rev) t sc1 buse1 bdef1 cs-mask call-use-m raw-mv-p lbl-m acc)))))))
 
+;; Read 29-bit live-in mask for block `bid` from either dense `i64-vec` or sparse map `lin-m`.
+(def- xa-be-a64-rcs-lin-get (lin-m (bid i64)) -> i64
+  (cond
+    ((mapp lin-m) (let ((v (get lin-m bid))) (if (null v) 0 v)))
+    ((and (fx>= bid 0) (fx< bid (i64-vec-len lin-m))) (i64-vec-ref lin-m bid))
+    (t 0)))
+
 ;; Compute block `live-out` for callee-saved interference (masking out `cs-mask` on external tailcall exits).
 (def xa-be-a64-rcs-blk-live-out (succ-lbls exit-live ft-p next-bid lbl-m lin-m cs-mask call-use-m)
-  (let* ((m0 (if ft-p (let ((v (get lin-m next-bid))) (fxor exit-live (if (null v) 0 v))) exit-live)))
+  (let ((m0 (if ft-p (fxor exit-live (xa-be-a64-rcs-lin-get lin-m next-bid)) exit-live)))
     (if (null succ-lbls)
       m0
       (let* ((l (car succ-lbls)) (tbid (get lbl-m l)))
         (cond
-          ((not (null tbid)) (let ((v (get lin-m tbid))) (fxor m0 (if (null v) 0 v))))
+          ((not (null tbid)) (fxor m0 (xa-be-a64-rcs-lin-get lin-m tbid)))
           ((xa-be-a64-peep-noreturn-trap-p l) (fxor m0 469762049))
           ((and (not (null call-use-m)) (has call-use-m l))
            (let ((v (get call-use-m l)))
              (fxor m0 (fxand (fxor 536346624 (if (pairp v) (car v) v)) (fxxor 536870911 cs-mask)))))
           (t (fxor m0 (fxand 536870911 (fxxor 536870911 cs-mask)))))))))
 
-;; Perform one backward sweep updating `lin-m` for callee-saved interference liveness.
+;; Sparse fallback backward sweep updating `lin-m` for callee-saved interference liveness on oversized CFGs.
 (def- xa-be-a64-rcs-live-sweep (rev-blks lbl-m lin-m cs-mask call-use-m changed)
   (if (null rev-blks)
     (cons changed lin-m)
-    (let* ((blk (car rev-blks))
-           (bid (nth 0 blk))
-           (bu (nth 2 blk))
-           (bd (nth 3 blk))
+    (let* ((blk (car rev-blks)) (bid (nth 0 blk))
            (lout (xa-be-a64-rcs-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ bid 1) lbl-m lin-m cs-mask call-use-m))
-           (nlin (fxor (fxand lout (fxxor 536870911 bd)) bu))
-           (old (get lin-m bid)))
+           (nlin (fxor (fxand lout (fxxor 536870911 (nth 3 blk))) (nth 2 blk))) (old (get lin-m bid)))
       (if (and (not (null old)) (fx= old nlin))
         (xa-be-a64-rcs-live-sweep (cdr rev-blks) lbl-m lin-m cs-mask call-use-m changed)
         (xa-be-a64-rcs-live-sweep (cdr rev-blks) lbl-m (put lin-m bid nlin) cs-mask call-use-m t)))))
 
-;; Solve exact 29-bit liveness for callee-saved remapping; returns nil if fixed point exceeds `iters`.
+;; Solve exact 29-bit liveness for callee-saved remapping (flat `!i64-vec` dense fast path, sparse map fallback); nil on overflow.
 (def xa-be-a64-rcs-live-solve (rev-blks lbl-m lin-m cs-mask call-use-m iters)
   (if (fx<= iters 0)
     nil
-    (let ((r (xa-be-a64-rcs-live-sweep rev-blks lbl-m lin-m cs-mask call-use-m nil)))
-      (if (not (car r))
-        (cdr r)
-        (xa-be-a64-rcs-live-solve rev-blks lbl-m (cdr r) cs-mask call-use-m (fx- iters 1))))))
+    (let ((nb (if (null rev-blks) 0 (fx+ (car (car rev-blks)) 1))))
+      (if (and (fx> nb 0) (xa-dense-alloc-ok-p (fx* nb 6)) (fx= (map-len lin-m) 0))
+        (let ((pr (xa-be-a64-rcs-live-prep rev-blks lbl-m cs-mask call-use-m (i64-vec-make (fx* nb 6) 0) 0)))
+          (xa-be-a64-rcs-live-dense 0 (car pr) (cdr pr) (i64-vec-make nb 0) nb iters nil))
+        (let ((r (xa-be-a64-rcs-live-sweep rev-blks lbl-m lin-m cs-mask call-use-m nil)))
+          (if (not (car r)) (cdr r) (xa-be-a64-rcs-live-solve rev-blks lbl-m (cdr r) cs-mask call-use-m (fx- iters 1))))))))
 
-;; Mark any callee-saved GPR unexpectedly live at function entry as non-remappable (`536870911`) in `!map` `interf`.
-(def- xa-be-a64-rcs-ban-entry-live (cs-list (entry-in i64) (interf !map)) -> !map
+;; Mark any callee-saved GPR unexpectedly live at function entry as non-remappable (`536870911`) in `!i64-vec` `interf`.
+(def- xa-be-a64-rcs-ban-entry-live (cs-list (entry-in i64) (interf !i64-vec)) -> !i64-vec
   (if (null cs-list)
     interf
     (let ((cs (car (car cs-list))))
       (xa-be-a64-rcs-ban-entry-live (cdr cs-list) entry-in
-        (if (not (fx= (fxand entry-in (fxshl 1 cs)) 0)) (put interf cs 536870911) interf)))))
+        (if (not (fx= (fxand entry-in (fxshl 1 cs)) 0)) (i64-vec-set interf cs 536870911) interf)))))
 
-;; Update 29-bit GPR interference masks in `!map` `interf` for each candidate `cs` at one instruction.
-(def- xa-be-a64-rcs-upd-interf (cs-list ins (def-m i64) (use-m i64) (live i64) (nlive i64) (interf !map)) -> !map
+;; Update 29-bit GPR interference masks in `!i64-vec` `interf` for each candidate `cs` at one instruction.
+(def- xa-be-a64-rcs-upd-interf (cs-list ins (def-m i64) (use-m i64) (live i64) (nlive i64) (interf !i64-vec)) -> !i64-vec
   (if (null cs-list)
     interf
-    (let* ((cs (car (car cs-list)))
-           (csb (fxshl 1 cs))
-           (coal-p (and (eq (car ins) 'mov-rr)
-                        (equal (nth 1 ins) cs)
-                        (not (equal (nth 2 ins) cs))
+    (let* ((cs (car (car cs-list))) (csb (fxshl 1 cs))
+           (coal-p (and (eq (car ins) 'mov-rr) (equal (nth 1 ins) cs) (not (equal (nth 2 ins) cs))
                         (fx= (fxand live (xa-be-a64-peep-gbit (nth 2 ins))) 0)))
            (add-m (cond
                     (coal-p (fxor def-m live))
-                    ((not (fx= (fxand (fxor def-m (fxor live nlive)) csb) 0))
-                     (fxor def-m (fxor use-m (fxor live nlive))))
+                    ((not (fx= (fxand (fxor def-m (fxor live nlive)) csb) 0)) (fxor def-m (fxor use-m (fxor live nlive))))
                     (t 0))))
       (xa-be-a64-rcs-upd-interf (cdr cs-list) ins def-m use-m live nlive
-        (if (fx= add-m 0) interf (let ((cur (get interf cs))) (put interf cs (fxor (if (null cur) 0 cur) add-m))))))))
+        (if (fx= add-m 0) interf (i64-vec-set interf cs (fxor (i64-vec-ref interf cs) add-m)))))))
 
-;; Walk one block's reversed instructions backward accumulating exact 29-bit GPR interference in `!map` `interf`.
-(def- xa-be-a64-rcs-interf-blk (rev-insns (live i64) cs-list call-use-m (interf !map)) -> !map
+;; Walk one block's reversed instructions backward accumulating exact 29-bit GPR interference in `!i64-vec` `interf`.
+(def- xa-be-a64-rcs-interf-blk (rev-insns (live i64) cs-list (cs-mask i64) call-use-m (interf !i64-vec)) -> !i64-vec
   (if (null rev-insns)
     interf
-    (let* ((ins (car rev-insns))
-           (ud (xa-be-a64-peep-live-ud ins 469766143 469762049 call-use-m))
-           (use-m (fxand ud 536870911))
-           (def-m0 (fxshr ud 29))
+    (let* ((ins (car rev-insns)) (ud (xa-be-a64-peep-live-ud ins 469766143 469762049 call-use-m))
+           (use-m (fxand ud 536870911)) (def-m0 (fxshr ud 29))
            (def-m (if (eq (car ins) 'movk) (fxor def-m0 (xa-be-a64-peep-gbit (nth 1 ins))) def-m0))
            (nlive (fxor (fxand live (fxxor 536870911 def-m0)) use-m))
-           ((i1 !map) (xa-be-a64-rcs-upd-interf cs-list ins def-m use-m live nlive interf)))
-      (xa-be-a64-rcs-interf-blk (cdr rev-insns) nlive cs-list call-use-m i1))))
+           ((i1 !i64-vec) (if (fx= (fxand cs-mask (fxor def-m (fxor live nlive))) 0)
+                            interf
+                            (xa-be-a64-rcs-upd-interf cs-list ins def-m use-m live nlive interf))))
+      (xa-be-a64-rcs-interf-blk (cdr rev-insns) nlive cs-list cs-mask call-use-m i1))))
 
-;; Accumulate exact 29-bit GPR interference across all blocks in `rev-blks` into `!map` `interf`.
-(def- xa-be-a64-rcs-interf-blks (rev-blks lbl-m lin-m cs-list (cs-mask i64) call-use-m (interf !map)) -> !map
+;; Accumulate exact 29-bit GPR interference across all blocks in `rev-blks` into `!i64-vec` `interf`.
+(def- xa-be-a64-rcs-interf-blks (rev-blks lbl-m lin-m cs-list (cs-mask i64) call-use-m (interf !i64-vec)) -> !i64-vec
   (if (null rev-blks)
     interf
-    (let* ((blk (car rev-blks))
-           (bid (nth 0 blk))
+    (let* ((blk (car rev-blks)) (bid (nth 0 blk))
            (lout (xa-be-a64-rcs-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ bid 1) lbl-m lin-m cs-mask call-use-m))
-           ((i1 !map) (xa-be-a64-rcs-interf-blk (nth 1 blk) lout cs-list call-use-m interf)))
+           ((i1 !i64-vec) (xa-be-a64-rcs-interf-blk (nth 1 blk) lout cs-list cs-mask call-use-m interf)))
       (xa-be-a64-rcs-interf-blks (cdr rev-blks) lbl-m lin-m cs-list cs-mask call-use-m i1))))
 
 ;; Pick the first candidate caller-saved GPR whose bit is clear in interference mask `im`, or -1.
@@ -497,14 +497,11 @@
     (t (xa-be-a64-rcs-pick-free im (cdr cands)))))
 
 ;; Greedily assign distinct free caller-saved GPRs from `x9..x15, x8..x0` to non-interfering callee-saved GPRs.
-(def- xa-be-a64-rcs-assign (cs-list interf (used-t i64) remap-m drop-off-m)
+(def- xa-be-a64-rcs-assign (cs-list (interf i64-vec) (used-t i64) remap-m drop-off-m)
   (if (null cs-list)
     (cons remap-m drop-off-m)
-    (let* ((p (car cs-list))
-           (cs (car p))
-           (off (cdr p))
-           (im0 (get interf cs))
-           (im (fxor (if (null im0) 0 im0) used-t))
+    (let* ((p (car cs-list)) (cs (car p)) (off (cdr p))
+           (im (fxor (i64-vec-ref interf cs) used-t))
            (t-reg (xa-be-a64-rcs-pick-free im '(9 10 11 12 13 14 15 8 7 6 5 4 3 2 1 0))))
       (if (fx< t-reg 0)
         (xa-be-a64-rcs-assign (cdr cs-list) interf used-t remap-m drop-off-m)
@@ -1171,9 +1168,8 @@
                     (let ((lin-m (xa-be-a64-rcs-live-solve rev-blks lbl-m (map) cs-mask call-use-m 12)))
                       (if (null lin-m)
                         ir
-                        (let* ((entry-in0 (get lin-m 0))
-                               (entry-in (fxor (if (null entry-in0) 0 entry-in0) (if (pairp clo-self-vids) 512 0)))
-                               ((init-i !map) (xa-be-a64-rcs-ban-entry-live cs-list entry-in (map)))
+                        (let* ((entry-in (fxor (xa-be-a64-rcs-lin-get lin-m 0) (if (pairp clo-self-vids) 512 0)))
+                               ((init-i !i64-vec) (xa-be-a64-rcs-ban-entry-live cs-list entry-in (i64-vec-make 29 0)))
                                (i0 (xa-be-a64-rcs-interf-blks rev-blks lbl-m lin-m cs-list cs-mask call-use-m init-i))
                                (asgn (xa-be-a64-rcs-assign cs-list i0 (if (pairp clo-self-vids) 512 0) (map) (map)))
                                (remap-m (car asgn))
