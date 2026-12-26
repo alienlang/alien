@@ -1442,6 +1442,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Separated Lean proofs that are bound to shipped code from design models and from proofs over code that does not ship.
   Lean itself now decides [which statements reach extracted code](designs/compiler/lean-provenance-audit.md), and the
   [verification inventory](verification-and-security.md#complete-lean-4-verification-inventory) counts each kind apart.
+- Extended the [AlienSimp](../bench/verify/AlienSimp.lean) proof tactics with 125 proven lemmas from the shared typed
+  library, covering 61-bit fixnum arithmetic, vector and string access, and checked buffers. `alien_omega` and
+  `alien_bounds` now try plain `omega` before the full simp set, which cuts Lean time for the eleven proof files that
+  use them most by about 20%. A [test](../tests/lean_typed/prelude_simp_test.aln) covers every added lemma.
 
 ## Daily Entries (Newest First)
 
