@@ -13,7 +13,7 @@
 - **Scope**:
   - **Part 1 (`VectorSegView` for Standalone `ADMH v1`):** Zero-copy `ext-bytes` POSIX `mmap` views over existing `ADMH v1` HNSW snapshots via `adm_db_vec_{reopen_file,rebuild,drop,export_file}` (`lib/db_mobile/vector_seg_view.aln`), retaining legacy ADMQ `OP-MAINTAIN` actions `25`/`26`.
   - **Part 2 (`ADMS v2` for `SEG-KIND-ROWS` `ADRS v2`):** Opt-in 64 KiB plain 4-byte block-CRC32C envelope (`ADMS v2` + `ADMB` footer) + opaque `VerifiedView`/`VerifiedCache` + lazy P5 bisect eliminating eager `O(file_size)` CRC and `O(nrows)` open scans.
-  - **Formal verification & benchmarks:** 7 new Init-only Lean 4 public theorems (`0 sorry`) + `SearchSegViewValid`/`decAdmfOpenView` live-layout fix in [`DbMobileProofs.lean`](../../../bench/verify/db_mobile/DbMobileProofs.lean), and matched isolated-process benchmarks in [`bench_r2_reopen.c`](../../../bench/db_mobile/bench_r2_reopen.c).
+  - **Formal verification & benchmarks:** 7 new Init-only Lean 4 public theorems (`0 sorry`) + `SearchSegViewValid`/`decAdmfOpenView` live-layout fix in [`DbMobileProofs.lean`](../../../bench/verify/db_mobile/DbMobileProofs.lean), and matched isolated-process benchmarks in [`r2_reopen_driver.aln`](../../../bench/db_mobile/r2_reopen_driver.aln).
 
 ## Contents
 
@@ -81,7 +81,7 @@ Seven new Init-only public theorems (`0 sorry`, `0 axiom`, `#print axioms` audit
 
 ## 5. Benchmark Methodology, Test Matrix, and Wave Plan
 
-- **Matched isolated-process benchmarks (`bench/db_mobile/bench_r2_reopen.c`, `>= 5` quiet runs, `mincore_res == 0` ):** Fixes SQLite `q1_ms` materialization & `open_through_q1_ms` parity; adds 6-arm `rows_100k_{evicted,warm}_v2` (`alien_v1_mmap_{random,normal}`, `alien_v2_{full,lazy}_mmap_on`, `sqlite3_mmap_{0,512m}` ) with open-phase breakdown timers and FNV-1a parity hash `"cafaa6c8eb0726bb"`, plus 3-arm `vector_10k_384d_mmap`
+- **Matched isolated-process benchmarks (`bench/db_mobile/r2_reopen_driver.aln`, `>= 5` quiet runs, `mincore_res == 0` ):** Fixes SQLite `q1_ms` materialization & `open_through_q1_ms` parity; adds 6-arm `rows_100k_{evicted,warm}_v2` (`alien_v1_mmap_{random,normal}`, `alien_v2_{full,lazy}_mmap_on`, `sqlite3_mmap_{0,512m}` ) with open-phase breakdown timers and FNV-1a parity hash `"cafaa6c8eb0726bb"`, plus 3-arm `vector_10k_384d_mmap`
   (`alien_admh_v1_{mmap,heap_view,admv_heap}`) and `600 x 384` `VecSidecar` parity fixture.
 - **Negative, corruption & cross-target test matrix (`tests/db_mobile/run_db_mobile_tests.aln`, `make test-sanitizers` ):** Covers `ADMS v2` block-0/mid/tail/footer/multi-block-ADSC/hidden-delta flips, size boundaries (`100 B`..`67,113,061 B`), `ADMN-FEAT-ADMS-V2` survival & mismatch, atomic `seg_format` /`ckpt_in_flight`/Web snapshot, sealed rejection, `0` `MADV_WILLNEED` isolation, C/Swift/Kotlin/Web status maps,
   forked-cache/cross-owner `VerifiedCache`, forged-CRC bisect inversions, `ADMH v1` CSR/lane/bridge/ancestry/staging faults, and x86-64/AArch64/Wasm32 parity.

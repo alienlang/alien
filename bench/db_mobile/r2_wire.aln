@@ -1,0 +1,71 @@
+;;; bench/db_mobile/r2_wire.aln -- ADMQ requests that the R2 benchmark drivers send outside every timed region.
+
+(module r2_wire
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import r2_corpus :as co)
+  (export create-rows-db create-search-db create-vector-db write-rows search-defs)
+
+  ;; Short constructor of an integer.
+  (def- int- ((n i64)) -> pr/Mv (pr/MvInt n))
+
+  ;; The frame of request op, which must be encodable.
+  (def- frame ((op i64) (body pr/Mv)) -> str
+    (match (pr/admq-encode op body)
+      ((res/Ok b) b)
+      ((res/Err e) (error (cat "ADMQ: " (pr/proto-err-msg e))))))
+
+  ;; Column id of type ty (0 integer, 3 text), not nullable; limit 0 means no byte limit.
+  (def- column ((id i64) (name str) (ty i64) (limit i64)) -> pr/Mv
+    (let ((no (pr/MvBool nil)))
+      (pr/MvList (vec (int- id) (pr/MvStr name) (int- ty) no (pr/MvBool (fx> limit 0)) (int- limit) no (int- 0) (int- 0)))))
+
+  ;; OP-CREATE request for a database whose table 1 has columns cols, the first being its key "id". search is 1 for a table
+  ;; with a search index, mode and cls are the durability and salt is that of the first log.
+  (def- create ((table str) (search i64) (cols (vec pr/Mv)) (mode i64) (cls i64) (quota i64) (salt str)) -> str
+    (let ((tbl (pr/MvList (vec (int- 1) (pr/MvStr table) (int- 1) (pr/MvStr "id") (int- 0) (int- search) (pr/MvList cols)))))
+      (frame (pr/OP-CREATE)
+             (pr/MvList (vec (pr/MvList (vec tbl)) (int- 1) (int- mode) (int- cls) (int- 67108864) (int- quota) (int- 1)
+                             (pr/MvBytes salt) (int- 1))))))
+
+  ;; Columns of the row and document tables.
+  (def- text-columns () -> (vec pr/Mv)
+    (vec (column 1 "id" 0 0) (column 2 "body" 3 512) (column 3 "score" 0 0)))
+
+  ;; The eight bytes k, 2k .. 8k from the i-th on.
+  (def- ramp ((k i64) (i i64) (sb !strbuf)) -> str
+    (if (fx> i 8) (strbuf-to-str sb) (ramp k (fx+ i 1) (strbuf-push-byte! sb (fx* k i)))))
+
+  ;; Table "bench", durability normal at power-loss class.
+  (def create-rows-db () -> str
+    (create "bench" 0 (text-columns) 1 2 0 (ramp 1 1 (strbuf-new 8))))
+
+  ;; Table "docs" with a search index, durability normal at power-loss class.
+  (def create-search-db () -> str
+    (create "docs" 1 (text-columns) 1 2 0 (ramp 11 1 (strbuf-new 8))))
+
+  ;; Table "vecs", which only hosts the imported vector index, without durability.
+  (def create-vector-db () -> str
+    (create "vecs" 0 (vec (column 1 "id" 0 0) (column 2 "tag" 3 64)) 0 0 65536 "vecbench"))
+
+  ;; Fill out with the puts of rows lo + i and later.
+  (def- puts ((lo i64) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (fx>= i (vec-len out))
+      out
+      (let* ((pk (fx+ lo i))
+             (vals (pr/MvList (vec (int- pk) (pr/MvStr (co/row-text pk)) (int- (co/row-score pk))))))
+        (puts lo (fx+ i 1)
+              (vec-set out i (pr/MvList (vec (int- 1) (int- 1) (pr/MvList (vec (int- pk) vals)))))))))
+
+  ;; OP-WRITE request for rows lo..hi with a 256 MiB budget.
+  (def write-rows ((lo i64) (hi i64)) -> str
+    (frame (pr/OP-WRITE)
+           (pr/MvList (vec (pr/MvList (puts lo 0 (vec-make (fx+ (fx- hi lo) 1) (pr/MvNull)))) (int- 268435456)))))
+
+  ;; Search definitions for OP-OPEN-DEFS: search 1 over column 1 with weight 1.0, ranked by column 2 descending. The value
+  ;; is sent without the 16-byte header and the CRC of a frame.
+  (def search-defs () -> str
+    (let* ((yes (pr/MvBool t))
+           (fields (pr/MvList (vec (pr/MvList (vec (int- 1) (pr/MvReal 1.0))))))
+           (f (frame (pr/OP-OPEN-DEFS) (pr/MvList (vec (pr/MvList (vec (int- 1) (int- 1) fields yes (int- 2) yes)))))))
+      (sub f 16 (fx- (len f) 4)))))

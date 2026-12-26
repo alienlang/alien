@@ -1,0 +1,285 @@
+;;; bench/db_mobile/r2_leaf_check.aln -- Checks r2_leaf_s.als against plain Alien models before run_r2_bench.aln and
+;;; run_r2_vector_bench.aln trust its hashes, requests and parsers. Every response is also tried at each shorter length and
+;;; with each byte changed. Inputs end at a page that cannot be read, so a leaf that reads too far ends the process.
+
+(import r2_host :as h)
+(import db_mobile.proto :as pr)
+(import result :as res)
+
+(extern-c c-page "getpagesize" () -> i32)
+(extern-c c-mmap "mmap" ((block c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((block c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c l-start "r2_fnv_start" ((into-hash c-ptr) (cap i64)) -> i64)
+(extern-c l-fold-row "r2_fold_row"
+          ((in-text c-ptr) (n i64) (pk i64) (score i64) (into-hash c-ptr) (cap i64)) -> i64)
+(extern-c l-fold-ids "r2_fold_ids" ((in-ids c-ptr) (cap i64) (n i64) (into-hash c-ptr) (hcap i64)) -> i64)
+(extern-c l-row "r2_row_parse" ((in-body c-ptr) (n i64) (into-row c-ptr) (cap i64)) -> i64)
+(extern-c l-search-req "r2_search_req" ((into-req c-ptr) (cap i64) (in-text c-ptr) (n i64) (unranked i64)) -> i64)
+(extern-c l-vector-req "r2_vector_req"
+          ((into-req c-ptr) (cap i64) (in-lanes c-ptr) (n i64) (k i64) (ef i64) (exact i64)) -> i64)
+(extern-c l-search-ids "r2_search_parse"
+          ((in-resp c-ptr) (n i64) (crc i64) (unranked i64) (into-ids c-ptr) (cap i64)) -> i64)
+(extern-c l-score "r2_vector_score"
+          ((in-resp c-ptr) (n i64) (in-pks c-ptr) (pn i64) (in-bits c-ptr) (bn i64) (into-st c-ptr) (cap i64)) -> i64)
+(extern-c l-exact "r2_vector_exact"
+          ((in-resp c-ptr) (n i64) (in-pks c-ptr) (pn i64) (in-bits c-ptr) (bn i64)) -> i64)
+(extern-c l-status "r2_status_kib" ((in-text c-ptr) (n i64) (into-kib c-ptr) (cap i64)) -> i64)
+(extern-c l-resident "r2_resident" ((in-pages c-ptr) (n i64)) -> i64)
+
+;; End the process unless ok.
+(def- check ((ok bool) (what str)) -> bool (!io !ffi) (h/need ok 1 (cat "[FAIL] r2_leaf_check: " what)))
+
+;; End of a 16-page buffer that a page without access follows.
+(def- guarded-end () -> int (!io !ffi)
+  (let* ((pg (c-page)) (p (c-mmap 0 (fx* 17 pg) 3 34 -1 0)))
+    (check (and (> p 0) (fx= (c-mprotect (+ p (fx* 16 pg)) pg 0) 0)) "guard page")
+    (+ p (fx* 16 pg))))
+
+;; Copy s so that it ends at end; returns its address.
+(def- place ((end int) (s str)) -> int !ffi
+  (if (fx= (len s) 0) end (progn (ffi-write-bytes (- end (len s)) (len s) s) (- end (len s)))))
+
+;; ---- Models ----
+
+;; FNV-1a of s from hash hash.
+(def- fnv ((s str) (i i64) (hash int)) -> int
+  (if (fx>= i (len s))
+    hash
+    (let* ((low (mod hash 256)) (x (+ (- hash low) (fxxor low (char-code-at s i)))))
+      (fnv s (fx+ i 1) (mod (* x 1099511628211) 18446744073709551616)))))
+(def- fnv-basis () -> int 14695981039346656037)
+
+;; The little-endian bytes of 64-bit words xs.
+(def- words ((xs (list int)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (words (cdr xs) (strbuf-push-u64! sb (car xs)))))
+(def- le64 ((xs (list int))) -> str (words xs (strbuf-new 64)))
+
+;; A 32-bit and a 64-bit little-endian field of s; the caller has checked the length.
+(def- u32-at ((s str) (i i64)) -> i64 (bytes-u32-at s i))
+(def- u64-at ((s str) (i i64)) -> int
+  (+ (bytes-u32-at s i) (* 4294967296 (bytes-u32-at s (fx+ i 4)))))
+
+;; A token (tag . value) of a response, or a pattern for one, where value -1 stands for any.
+(type Tok (pair i64 int))
+
+;; Flat tokens of the values in s[i..end), up to the first incomplete one: the count of a list, the word of an integer or
+;; real and the length of a string. A last token (0 . rest) holds the number of bytes left over.
+(def- tokens ((s str) (i i64) (end i64) (acc (list Tok))) -> (list Tok)
+  (let* ((tag (if (fx< i end) (char-code-at s i) 0)) (room (fx- end i))
+         (n (if (and (fx= tag 5) (fx>= room 5)) (u32-at s (fx+ i 1)) 0)))
+    (cond
+      ((or (fx= tag 1) (fx= tag 2)) (tokens s (fx+ i 1) end (cons (cons tag 0) acc)))
+      ((and (or (fx= tag 3) (fx= tag 4)) (fx>= room 9)) (tokens s (fx+ i 9) end (cons (cons tag (u64-at s (fx+ i 1))) acc)))
+      ((and (fx= tag 7) (fx>= room 5)) (tokens s (fx+ i 5) end (cons (cons tag (u32-at s (fx+ i 1))) acc)))
+      ((and (fx= tag 5) (fx>= room (fx+ 5 n))) (tokens s (fx+ i (fx+ 5 n)) end (cons (cons tag n) acc)))
+      (t (reverse (cons (cons 0 room) acc))))))
+
+;; True iff tokens ts start with the patterns pat.
+(def- shape-p ((ts (list Tok)) (pat (list Tok))) -> bool
+  (cond
+    ((null pat) t)
+    ((null ts) nil)
+    ((and (fx= (car (car ts)) (car (car pat))) (or (= (cdr (car pat)) -1) (= (cdr (car ts)) (cdr (car pat)))))
+     (shape-p (cdr ts) (cdr pat)))
+    (t nil)))
+
+;; Patterns: a list of n values, and any value of a tag.
+(def- of-list ((n i64)) -> Tok (cons 7 n))
+(def- of-tag ((tag i64)) -> Tok (cons tag -1))
+
+;; The patterns of n hits before rest: an integer each, or a pair of an integer and a real.
+(def- hits-pat ((n int) (unranked bool) (rest (list Tok))) -> (list Tok)
+  (cond
+    ((<= n 0) rest)
+    (unranked (cons (of-tag 3) (hits-pat (- n 1) unranked rest)))
+    (t (cons (of-list 2) (cons (of-tag 3) (cons (of-tag 4) (hits-pat (- n 1) unranked rest)))))))
+
+;; Token value i of ts, and ts without its first n tokens and only its first n.
+(def- val ((ts (list Tok)) (i i64)) -> int (cdr (nth i ts)))
+(def- drop- ((n i64) (xs (list Tok))) -> (list Tok) (if (or (fx<= n 0) (null xs)) xs (drop- (fx- n 1) (cdr xs))))
+(def- take- ((n int) (xs (list Tok))) -> (list Tok)
+  (if (or (<= n 0) (null xs)) nil (cons (car xs) (take- (- n 1) (cdr xs)))))
+
+;; What r2_row_parse must store for body s: key, score, offset and length of the text; nil if it must refuse s.
+(def- row-model ((s str)) -> (? str)
+  (let ((ts (tokens s 0 (len s) nil)))
+    (if (shape-p ts (list (of-list 2) (of-tag 2) (of-list 2) (of-tag 3) (of-list 3) (of-tag 3) (of-tag 5) (of-tag 3)))
+      (le64 (list (val ts 5) (val ts 7) 39 (val ts 6)))
+      nil)))
+
+;; Values of every step-th token from the first of ts, n in all.
+(def- every ((ts (list Tok)) (step i64) (n int)) -> (list int)
+  (if (<= n 0) nil (cons (val ts 0) (every (drop- step ts) step (- n 1)))))
+
+;; The keys that r2_search_parse must store for response s with a valid CRC, or nil if it must refuse s.
+(def- search-model ((s str) (unranked bool)) -> (? str)
+  (if (or (fx< (len s) 20) (not (equal (sub s 0 4) "ADMR")) (not (fx= (u32-at s 4) 1)) (not (fx= (u32-at s 8) (len s)))
+          (not (fx= (u32-at s 12) 0)))
+    nil
+    (let* ((ts (tokens s 16 (fx- (len s) 4) nil))
+           (n (if (shape-p ts (list (of-list 5) (of-tag 3) (of-tag 3) (of-tag 7))) (val ts 3) 21))
+           (hits (drop- 4 ts)))
+      (if (and (<= n 20)
+               (or (shape-p hits (hits-pat n unranked (list (of-tag 1) (of-tag 3) (cons 0 0))))
+                   (shape-p hits (hits-pat n unranked (list (of-tag 2) (of-tag 3) (cons 0 0))))))
+        (le64 (every (if unranked hits (drop- 1 hits)) (if unranked 1 3) n))
+        nil))))
+
+;; The status that r2_vector_score must return for response s.
+(def- vector-status ((s str)) -> i64
+  (if (or (fx< (len s) 20) (not (fx= (u32-at s 12) 0)))
+    7
+    (let ((ts (tokens s 16 (fx- (len s) 4) nil)))
+      (cond
+        ((not (shape-p ts (list (of-list 1) (of-tag 7)))) 8)
+        ((and (<= (val ts 1) 100) (shape-p (drop- 2 ts) (hits-pat (val ts 1) nil nil))) 0)
+        (t 9)))))
+
+;; The hit tokens of response s, whose status is 0.
+(def- vector-hits ((s str)) -> (list Tok)
+  (let ((ts (tokens s 16 (fx- (len s) 4) nil))) (take- (* 3 (val ts 1)) (drop- 2 ts))))
+
+;; ---- Comparisons ----
+
+;; Run f on s, on each prefix of s and on s with each byte changed in two ways. f gets the text and its address.
+(def- variants ((end int) (s str) (i i64) (f (fn (str int) bool (!io !ffi)))) -> bool (!io !ffi)
+  (if (fx>= i (len s))
+    (f s (place end s))
+    (let ((cut (sub s 0 i)) (rest (sub s (fx+ i 1) (len s))) (c (char-code-at s i)))
+      (f cut (place end cut))
+      (let ((a (cat cut (bytes-byte (fxxor c 1)) rest)) (b (cat cut (bytes-byte (fxmod (fx+ c 250) 256)) rest)))
+        (f a (place end a))
+        (f b (place end b)))
+      (variants end s (fx+ i 1) f))))
+
+;; Compare r2_row_parse with its model on s.
+(def- same-row ((s str) (p int) (out int)) -> bool (!io !ffi)
+  (let ((m (row-model s)) (r (l-row p (len s) out 32)))
+    (check (if (null m) (fx= r 0) (and (fx= r 1) (equal (ffi-read-str out 32) m))) (cat "row body of " (str (len s)) " bytes"))))
+
+;; Compare r2_search_parse with its model on s, whose CRC is taken as right, and check that a wrong one is refused.
+(def- same-search ((s str) (p int) (unranked bool) (out int)) -> bool (!io !ffi)
+  (let* ((n (len s)) (m (search-model s unranked)) (crc (if (fx< n 4) 0 (u32-at s (fx- n 4)))) (u (if unranked 1 0))
+         (r (l-search-ids p n crc u out 160)))
+    (check (if (null m) (fx= r -1) (and (fx= (fx* 8 r) (len m)) (or (fx= r 0) (equal (ffi-read-str out (len m)) m))))
+           (cat "search response of " (str n) " bytes"))
+    (check (fx= (l-search-ids p n (fxxor crc 1) u out 160) -1) "search response with a wrong CRC")))
+
+;; What the hits from ts on do to (hash recall-hits mismatches) for the oracle's hit tokens ora.
+(def- score-model ((ts (list Tok)) (ora (list Tok)) (hash int) (hits i64) (bad i64)) -> str
+  (if (null ts)
+    (le64 (list hash hits bad))
+    (let* ((pk (val ts 1)) (sc (val ts 2)) (o (oracle-score pk ora)))
+      (score-model (drop- 3 ts) ora (fnv (le64 (list pk sc)) 0 hash) (if (= o -1) hits (fx+ hits 1))
+                   (if (or (= o -1) (= o sc)) bad (fx+ bad 1))))))
+
+;; Score bits of key pk among the hit tokens ora, or -1.
+(def- oracle-score ((pk int) (ora (list Tok))) -> int
+  (cond ((null ora) -1) ((= (val ora 1) pk) (val ora 2)) (t (oracle-score pk (drop- 3 ora)))))
+
+;; Compare r2_vector_score and r2_vector_exact with their models on s for the oracle response best, whose keys are at pks and
+;; score bits at bits.
+(def- same-vector ((s str) (p int) (best str) (pks int) (bits int) (st int)) -> bool (!io !ffi)
+  (let* ((want (vector-status s)) (ora (vector-hits best)) (n (fx* 8 (fx/ (len ora) 3))) (_i (ffi-memset st 0 24))
+         (_h (l-start st 8)) (rc (l-score p (len s) pks n bits n st 24)) (hits (if (fx= want 0) (vector-hits s) nil)))
+    (check (fx= rc want) (cat "vector response status " (str rc) ", not " (str want)))
+    (check (or (not (fx= rc 0)) (equal (ffi-read-str st 24) (score-model hits ora (fnv-basis) 0 0))) "vector response score")
+    (check (fx= (l-exact p (len s) pks n bits n) (if (and (fx= want 0) (equal hits ora)) 1 0)) "exact vector response")))
+
+;; ---- Inputs ----
+
+;; Short constructors of protocol values.
+(def- int- ((n i64)) -> pr/Mv (pr/MvInt n))
+(def- hit ((pk i64) (score f64)) -> pr/Mv (pr/MvList (vec (int- pk) (pr/MvReal score))))
+(def- framed ((r (res/Result str pr/ProtoErr))) -> str (match r ((res/Ok b) b) ((res/Err _) (error "r2_leaf_check: encode"))))
+
+;; The body of an adm_db_get_pk response.
+(def- row-body ((pk i64) (text str) (score i64)) -> str
+  (let* ((row (pr/MvList (vec (int- pk) (pr/MvStr text) (int- score))))
+         (f (framed (pr/admr-encode 0 (pr/MvList (vec (pr/MvBool t) (pr/MvList (vec (int- pk) row))))))))
+    (sub f 16 (fx- (len f) 4))))
+
+;; A search response with hits.
+(def- search-resp ((hits (vec pr/Mv))) -> str
+  (framed (pr/admr-encode 0 (pr/MvList (vec (int- 7) (int- 99) (pr/MvList hits) (pr/MvBool nil) (int- 3))))))
+
+;; A vector response with hits.
+(def- vector-resp ((hits (vec pr/Mv))) -> str (framed (pr/admr-encode 0 (pr/MvList (vec (pr/MvList hits))))))
+
+;; ---- Checks ----
+
+;; Hashes against the model, with a published FNV-1a vector for the model itself.
+(def- check-hashes ((end int) (acc int)) -> bool (!io !ffi)
+  (check (= (fnv "foobar" 0 (fnv-basis)) 9625390261332436968) "FNV-1a model")
+  (let ((text "doc-0000007-end") (ids (list 1 1152921504606846975 0)))
+    (l-start acc 8)
+    (l-fold-row (place end text) (len text) -5 77 acc 8)
+    (let ((h1 (fnv (cat (le64 (list 18446744073709551611 77 (len text))) text) 0 (fnv-basis))))
+      (check (equal (ffi-read-str acc 8) (le64 (list h1))) "r2_fold_row")
+      (l-fold-ids (place end (le64 ids)) 24 3 acc 8)
+      (check (equal (ffi-read-str acc 8) (le64 (list (fnv (le64 (cons 3 ids)) 0 h1)))) "r2_fold_ids")
+      (check (equal (h/hash-hex (place end (le64 (list 81985529216486895)))) "0123456789abcdef") "hash-hex"))))
+
+;; Requests against the engine's own encoder, which adds the CRC, with the last flag set or not. The buffer holds other bytes
+;; before, so a byte that a leaf leaves out shows.
+(def- check-requests ((end int) (buf int) (flag bool)) -> bool (!io !ffi)
+  (let* ((q "abcd ") (no (pr/MvBool nil)) (nul (pr/MvNull)) (set (pr/MvBool flag)) (bit (if flag 1 0))
+         (s (framed (pr/admq-encode (pr/OP-SEARCH) (pr/MvList (vec (int- 1) (pr/MvStr q) (int- 20) no set)))))
+         (lanes (vec (pr/MvReal 1.5) (pr/MvReal -2.0) (pr/MvReal 0.1)))
+         (v (framed (pr/admq-encode (pr/OP-VECTOR-SEARCH)
+                                    (pr/MvList (vec (int- 1) (pr/MvList lanes) (int- 10) (int- 64) set nul nul (pr/MvReal 60.0))))))
+         (raw (words (list (f64->bits 1.5) (f64->bits -2.0) (f64->bits 0.1)) (strbuf-new 24)))
+         (sn (fx- (len s) 4)) (vn (fx- (len v) 4)))
+    (ffi-memset buf 170 256)
+    (check (fx= (l-search-req buf 256 (place end q) (len q) bit) sn) "search request length")
+    (check (equal (ffi-read-str buf sn) (sub s 0 sn)) "search request")
+    (ffi-memset buf 170 256)
+    (check (fx= (l-vector-req buf (len v) (place end raw) 24 10 64 bit) vn) "vector request length")
+    (check (equal (ffi-read-str buf vn) (sub v 0 vn)) "vector request")))
+
+;; Parsers against their models on valid and damaged responses.
+(def- check-parsers ((end int) (out int)) -> bool (!io !ffi)
+  (variants end (row-body 42 "some text" -9) 0 (lambda ((s str) (p int)) -> bool (same-row s p out)))
+  (variants end (search-resp (vec (int- 5) (int- 9) (int- 1))) 0
+            (lambda ((s str) (p int)) -> bool (same-search s p t out)))
+  (variants end (search-resp (vec (hit 5 2.0) (hit 9 1.0))) 0
+            (lambda ((s str) (p int)) -> bool (same-search s p nil out)))
+  (let ((most (search-resp (vec-make 20 (int- 3)))) (more (search-resp (vec-make 21 (int- 3)))) (none (search-resp (vec))))
+    (same-search most (place end most) t out)
+    (same-search more (place end more) t out)
+    (same-search none (place end none) nil out)
+    (check (not (null (search-model most t))) "20 results are allowed"))
+  (let* ((best (vector-resp (vec (hit 5 0.5) (hit 8 0.25) (hit 2 0.125)))) (pks (h/bytes-mem (le64 (list 5 8 2))))
+         (bits (h/bytes-mem (le64 (list (f64->bits 0.5) (f64->bits 0.25) (f64->bits 0.125))))))
+    (variants end best 0 (lambda ((s str) (p int)) -> bool (same-vector s p best pks bits out)))
+    (variants end (vector-resp (vec (hit 7 0.5) (hit 8 0.75))) 0
+              (lambda ((s str) (p int)) -> bool (same-vector s p best pks bits out)))
+    (check (fx= (l-exact (place end best) (len best) pks 24 bits 24) 1) "exact response is accepted")))
+
+;; The /proc/self/status and mincore readers.
+(def- check-samples ((end int) (out int)) -> bool (!io !ffi)
+  (let ((ok "Name:\tVmHWM: 1\nVmHWM:\t   10204 kB\nVmRSS:\t 5 kB\nRssAnon:\t     776 kB\nRssFile:\t   13598 kB\nRssShmem:\t 9 kB\n")
+        (two "VmHWM:\t 1 kB\nRssFile:\t 2 kB\n")
+        (twice "VmHWM:\t 1 kB\nVmHWM:\t 2 kB\nRssAnon:\t 3 kB\n")
+        (bad "VmHWM:\t 1 kB\nRssAnon:\t kB\nRssFile:\t 2 kB\n"))
+    (check (fx= (l-status (place end ok) (len ok) out 24) 3) "status fields")
+    (check (equal (ffi-read-str out 24) (le64 (list 10204 776 13598))) "status values")
+    (check (fx= (l-status (place end two) (len two) out 24) 2) "a missing status field")
+    (check (fx= (l-status (place end bad) (len bad) out 24) -1) "a status field without a number")
+    (check (fx= (l-status (place end twice) (len twice) out 24) 2) "a status field that is there twice")
+    (check (fx= (l-status (place end "RssFile:") 8 out 24) -1) "a cut status text")
+    (check (and (fx= (l-status (place end "VmHWM: 5") 8 out 24) 1) (= (ffi-read-i64 out 0) 5)) "a status text without a last newline")
+    (let ((v (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 129) (bytes-byte 254) (bytes-byte 255))))
+      (check (fx= (l-resident (place end v) 5) 3) "resident pages"))
+    (check (equal (cat (h/fmt-ms 1234567) " " (h/fmt-ms 499) " " (h/fmt-f64 "%.4f" 0.992)) "1.235 0.000 0.9920") "number format")))
+
+;; Entry: exits 0 if every leaf agrees with its model.
+(def main () -> i64 (!io !ffi)
+  (let ((end (guarded-end)) (out (h/mem 256)))
+    (check-hashes end out)
+    (check-requests end out t)
+    (check-requests end out nil)
+    (check-parsers end out)
+    (check-samples end out)
+    (print "[PASS] r2_leaf_check")
+    0))

@@ -1,0 +1,194 @@
+;;; bench/db_mobile/r2_vector_driver.aln -- Vector reopen, ANN latency and memory benchmark of AlienDB Mobile, one arm per
+;;; fresh process (docs/designs/compiler/alien-ext-bytes-r2-p2-addendum.md). run_r2_vector_bench.aln builds and runs it.
+;;;
+;;;   r2_vector <db-dir> <admh-file> <queries-file> <mmap|heap_view|certify|copy> [--evict]
+;;;
+;;; Attaches the finished ADMH v1 index in place through mmap, in place as a heap view, in place after certifying every lane,
+;;; or as a private copy. Memory is read after the attach and after all ANN queries. The queries file holds u32 count,
+;;; dimension, k and ef, the f64 query lanes, and the k keys (i64) and scores (f64) that an exact scan finds for each query.
+;;; Prints one JSON line with recall, agreement with that oracle and an FNV-1a hash of all hits.
+
+(import r2_abi :as a)
+(import r2_host :as h)
+(import r2_wire :as w)
+
+(extern-c c-create "adm_db_create"
+          ((sh c-ptr) (name c-ptr) (mode i32) (budget u64) (req c-ptr) (req-len u64) (resp c-ptr) (cap u64) (out-n c-ptr))
+          -> i32)
+(extern-c c-open "adm_db_open_with_opts"
+          ((sh c-ptr) (name c-ptr) (opts1 c-ptr) (out-db c-ptr) (out-w c-ptr) (out-d c-ptr)) -> i32)
+(extern-c c-attach "adm_db_vec_reopen_file"
+          ((db c-ptr) (sid i64) (tid i64) (name c-ptr) (max u64) (flags u32) (out-live c-ptr) (out-shards c-ptr)) -> i32)
+(extern-c c-exec "adm_db_exec_raw"
+          ((db c-ptr) (req c-ptr) (req-len u64) (resp c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+(extern-c c-close "adm_db_close" ((db c-ptr)) -> i32)
+(extern-c c-crc "adm_hc_crc32c_hw" ((req c-ptr) (n i64)) -> u32)
+(extern-c c-qsort "qsort" ((block c-ptr) (n u64) (size u64) (cmp (c-fn ((elem c-ptr) (elem2 c-ptr)) -> i32))) -> void)
+(extern-c l-start "r2_fnv_start" ((into-hash c-ptr) (cap i64)) -> i64)
+(extern-c l-request "r2_vector_req"
+          ((into-req c-ptr) (cap i64) (in-lanes c-ptr) (n i64) (k i64) (ef i64) (exact i64)) -> i64)
+(extern-c l-score "r2_vector_score"
+          ((in-resp c-ptr) (n i64) (in-pks c-ptr) (pn i64) (in-bits c-ptr) (bn i64) (into-st c-ptr) (cap i64)) -> i64)
+(extern-c l-exact "r2_vector_exact"
+          ((in-resp c-ptr) (n i64) (in-pks c-ptr) (pn i64) (in-bits c-ptr) (bn i64)) -> i64)
+
+;; A loaded queries file: its counts and the addresses of query lanes, oracle keys and oracle score bits.
+(struct Queries (count i64) (dim i64) (k i64) (ef i64) (lanes int) (pks int) (bits int))
+
+;; Bytes of a request for one query of dim lanes, and of the engine's response buffer.
+(def- req-bytes ((dim i64)) -> i64 (fx+ 69 (fx* 9 dim)))
+(def- resp-cap () -> i64 262144)
+
+;; The state block st: clock scratch at 0, hash, recall hits and score mismatches at 16, a length at 40, a handle at 48 with
+;; two i32 out-parameters at 56, live and shard counts at 64 and two memory samples at 80 and 104.
+(def- st-bytes () -> i64 128)
+(def- st-score () -> i64 16)
+(def- st-len () -> i64 40)
+(def- st-handle () -> i64 48)
+(def- st-live () -> i64 64)
+(def- st-mem ((i i64)) -> i64 (fx+ 80 (fx* i 24)))
+
+;; Load a queries file, whose size must match its counts.
+(def- load-queries ((path str)) -> Queries (!io !fs !ffi)
+  (let* ((fd (fd-open path 0 0))
+         (size (if (fx< fd 0) 0 (fd-size fd)))
+         (_s (h/need (and (fx>= size 16) (fx<= size 268435456)) 3 (cat "failed to load queries from " path)))
+         (p (h/mem size))
+         (n (sys-fd-read-exact-ptr fd p size))
+         (count (ffi-read-i32 p 0)) (dim (ffi-read-i32 p 4)) (k (ffi-read-i32 p 8)) (ef (ffi-read-i32 p 12))
+         (lanes (+ p 16)) (pks (+ lanes (* 8 (* count dim)))) (bits (+ pks (* 8 (* count k)))))
+    (fd-close fd)
+    (h/need (and (fx= n size) (fx> count 0) (fx> dim 0) (fx> k 0) (= size (- (+ bits (* 8 (* count k))) p))) 3
+            (cat "failed to load queries from " path))
+    (make-queries count dim k ef lanes pks bits)))
+
+;; Address of the lanes of query i, and of its row in an oracle array.
+(def- lanes-at ((q Queries) (i i64)) -> int (+ (queries-lanes q) (* 8 (* i (queries-dim q)))))
+(def- row-at ((q Queries) (base int) (i i64)) -> int (+ base (* 8 (* i (queries-k q)))))
+
+;; Write the request for query i to buf and return its length.
+(def- request! ((q Queries) (i i64) (exact i64) (buf int)) -> i64 !ffi
+  (let ((n (l-request buf (req-bytes (queries-dim q)) (lanes-at q i) (fx* 8 (queries-dim q)) (queries-k q) (queries-ef q)
+                      exact)))
+    (ffi-write-i32 buf n (c-crc buf n))
+    (fx+ n 4)))
+
+;; Write the requests for ANN queries i.. to blocks of their own, which fill the holes that opening the database left in the
+;; C heap, and store their addresses in tbl.
+(def- requests! ((q Queries) (i i64) (tbl int)) -> i64 (!io !ffi)
+  (if (fx>= i (queries-count q))
+    i
+    (let ((buf (h/mem (req-bytes (queries-dim q)))))
+      (request! q i 0 buf)
+      (ffi-write-ptr tbl (fx* i 8) buf)
+      (requests! q (fx+ i 1) tbl))))
+
+;; Length of the response in the length slot of st after a call that returned rc, or 0 if it failed or left no valid length.
+(def- resp-len ((rc i64) (st int)) -> i64 !ffi
+  (let ((n (ffi-read-i64 st (st-len)))) (if (and (fx= rc 0) (fixnump n) (fx>= n 0) (fx<= n (resp-cap))) n 0)))
+
+;; Run ANN queries i.. with the requests that requests! left in reqs, store their latencies (ns) in lats and score the
+;; responses in st. Only the engine call is timed. Returns 0, or the status that the process ends with if a query failed (7)
+;; or its response is malformed (8, 9).
+(def- ann-queries ((db int) (q Queries) (i i64) (reqs int) (resp int) (lats int) (st int)) -> i64 (!io !ffi)
+  (if (fx>= i (queries-count q))
+    0
+    (let* ((n (req-bytes (queries-dim q))) (req (ffi-read-ptr reqs (fx* i 8))) (_c (ffi-write-i64 st (st-len) 0))
+           (t0 (h/now-ns! st))
+           (rc (c-exec db req n resp (resp-cap) (+ st (st-len))))
+           (dt (fx- (h/now-ns! st) t0))
+           (row (fx* 8 (queries-k q)))
+           (bad (l-score resp (resp-len rc st) (row-at q (queries-pks q) i) row (row-at q (queries-bits q) i) row
+                         (+ st (st-score)) 24)))
+      (ffi-write-i64 lats (fx* i 8) dt)
+      (if (fx= bad 0)
+        (ann-queries db q (fx+ i 1) reqs resp lats st)
+        (progn (print-err (cat (if (fx= bad 7) "failed" "malformed") " response to query " (str i))) bad)))))
+
+;; Order of the latencies at x and y, for qsort.
+(def- cmp-ns ((x int) (y int)) -> i64 !ffi
+  (let ((a (ffi-read-i64 x 0)) (b (ffi-read-i64 y 0))) (cond ((< a b) -1) ((> a b) 1) (t 0))))
+
+;; Host the index in database r2vec_bench, which a copy needs to open for writing. Creating it again fails, harmlessly.
+(def- host-db ((sh int) (mode str) (resp int) (st int)) -> int (!io !ffi)
+  (let ((name (h/cstr "r2vec_bench")) (req (w/create-vector-db)) (copy (equal mode "copy"))
+        (opts (h/mem (a/size-of "AdmOpenOpts"))))
+    (h/set-class! sh (a/const-of "ADM_DUR_CLASS_POWER"))
+    (c-create sh name (a/const-of "ADM_DUR_MODE_NONE") 67108864 (h/bytes-mem req) (len req) resp (resp-cap) (+ st (st-len)))
+    (if copy 0 (h/set-class! sh (a/const-of "ADM_DUR_CLASS_NONE")))
+    (ffi-memset opts 0 (a/size-of "AdmOpenOpts"))
+    (ffi-write-i32 opts (a/off32 "AdmOpenOpts" "require_writable") (if copy 1 0))
+    (ffi-write-i32 opts (a/off32 "AdmOpenOpts" "mmap_override") (if (equal mode "heap_view") (h/OPEN-HEAP) (h/OPEN-MMAP)))
+    (let ((rc (c-open sh name opts (+ st (st-handle)) (+ st 56) (+ st 60))))
+      (h/need (and (fx= rc 0) (not (= (ffi-read-ptr st (st-handle)) 0))) 5 (cat "adm_db_open_with_opts failed: " (str rc))))
+    (ffi-read-ptr st (st-handle))))
+
+;; Import flags of a mode.
+(def- import-flags ((mode str)) -> i64
+  (cond
+    ((equal mode "certify")
+     (fxor (a/const-of "ADM_VEC_IMPORT_INPLACE_IMMUTABLE") (a/const-of "ADM_VEC_IMPORT_CERTIFY_LANES")))
+    ((equal mode "copy") (a/const-of "ADM_VEC_IMPORT_COPY_ON_MUTABLE"))
+    (t (a/const-of "ADM_VEC_IMPORT_INPLACE_IMMUTABLE"))))
+
+;; JSON name for a truth value.
+(def- json-bool ((b bool)) -> str (if b "true" "false"))
+
+;; Print the JSON line of a run.
+(def- report ((mode str) (evicted bool) (resident i64) (open i64) (q Queries) (lats int) (exact bool) (st int)) -> i64 (!io !ffi)
+  (let* ((n (queries-count q))
+         (_s (c-qsort lats n 8 (ffi-callback cmp-ns ((elem c-ptr) (elem2 c-ptr)) -> i32)))
+         (recall (f64/ (f64 (ffi-read-i64 st (fx+ (st-score) 8))) (f64 (fx* n (queries-k q))))))
+    (print (cat "{\"arm\":\"" mode "\",\"evicted\":" (json-bool evicted) ",\"mincore_res\":" (str resident)
+                ",\"live\":" (str (ffi-read-i64 st (st-live))) ",\"shards\":" (str (ffi-read-i64 st (fx+ (st-live) 8)))
+                ",\"open_ms\":" (h/fmt-ms open) ",\"ann_p50_ms\":" (h/fmt-ms (ffi-read-i64 lats (fx* 8 (fx/ n 2))))
+                ",\"ann_p99_ms\":" (h/fmt-ms (ffi-read-i64 lats (fx* 8 (fx/ (fx* n 99) 100))))
+                ",\"recall_at_10\":" (h/fmt-f64 "%.4f" recall)
+                ",\"open_rss_anon_kib\":" (str (ffi-read-i64 st (fx+ (st-mem 0) 8)))
+                ",\"open_rss_file_kib\":" (str (ffi-read-i64 st (fx+ (st-mem 0) 16)))
+                ",\"open_vm_hwm_kib\":" (str (ffi-read-i64 st (st-mem 0)))
+                ",\"after_rss_anon_kib\":" (str (ffi-read-i64 st (fx+ (st-mem 1) 8)))
+                ",\"after_vm_hwm_kib\":" (str (ffi-read-i64 st (st-mem 1)))
+                ",\"exact_parity_ok\":" (json-bool exact)
+                ",\"shared_pk_score_parity_ok\":" (json-bool (= (ffi-read-i64 st (fx+ (st-score) 16)) 0))
+                ",\"parity_hash\":\"" (h/hash-hex (+ st (st-score))) "\"}"))
+    0))
+
+;; Run one arm. The requests are encoded before the clock starts, and only the attach and the queries are timed.
+(def- run ((dir str) (admh str) (queries str) (mode str) (evict bool)) -> i64 (!io !fs !ffi)
+  (let* ((q (load-queries queries))
+         (resident (if evict (h/evict-file admh) -1))
+         (sh (h/open-shell dir))
+         (_s (h/need (not (= sh 0)) 4 "adm_shell_create_direct failed"))
+         (st (h/mem (st-bytes))) (resp (h/mem (resp-cap))) (scratch (h/mem (h/sample-bytes)))
+         (_z (ffi-memset st 0 (st-bytes)))
+         (_h (l-start (+ st (st-score)) 8))
+         (db (host-db sh mode resp st))
+         (size (req-bytes (queries-dim q)))
+         (reqs (h/mem (fx* 8 (queries-count q)))) (exact-req (h/mem size))
+         (_r (requests! q 0 reqs))
+         (_x (request! q 0 1 exact-req))
+         (path (h/cstr admh)) (flags (import-flags mode))
+         (t0 (h/now-ns! st))
+         (rc (c-attach db 1 1 path 67108864 flags (+ st (st-live)) (+ st (fx+ (st-live) 8))))
+         (open (fx- (h/now-ns! st) t0)))
+    (h/need (fx= rc 0) 6 (cat "adm_db_vec_reopen_file failed: " (str rc)))
+    (h/mem-sample! scratch (+ st (st-mem 0)))
+    (let* ((lats (h/mem (fx* 8 (queries-count q)))) (failed (ann-queries db q 0 reqs resp lats st)))
+      (if (not (fx= failed 0))
+        failed
+        (let* ((_m (h/mem-sample! scratch (+ st (st-mem 1))))
+               (_c (ffi-write-i64 st (st-len) 0)) (rc2 (c-exec db exact-req size resp (resp-cap) (+ st (st-len))))
+               (n (resp-len rc2 st)) (row (fx* 8 (queries-k q)))
+               (exact (fx= (l-exact resp n (queries-pks q) row (queries-bits q) row) 1)))
+          (report mode evict resident open q lats exact st)
+          (c-close db)
+          (h/close-shell sh)
+          0)))))
+
+;; Entry: exits 0, 2 for bad arguments or with the number of the step that failed.
+(def main () -> i64 (!io !fs !ffi)
+  (let ((a (cdr (sys-argv))))
+    (if (or (fx< (len a) 4) (not (member (nth 3 a) (list "mmap" "heap_view" "certify" "copy"))))
+      (progn (print-err "usage: r2_vector <db-dir> <admh-file> <queries-file> <mmap|heap_view|certify|copy> [--evict]") 2)
+      (run (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (and (fx> (len a) 4) (equal (nth 4 a) "--evict"))))))

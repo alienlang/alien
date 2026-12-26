@@ -1,0 +1,111 @@
+;;; bench/db_mobile/r2_abi.aln -- Offsets, sizes and constants of the C interfaces that the R2 benchmark drivers use. The
+;;; drivers name them only through the macros below and r2_build.aln asserts the same tables against the headers, so a
+;;; number cannot be checked in one place and wrong in the other. An unknown name is a compile error.
+
+(module r2_abi
+  (export off32 off64 off-of width-of size-of const-of abi-facts loop-facts)
+
+  ;; Struct and field with the field's offset and size in bytes, and a name with a number.
+  (type Field (pair (pair str str) (pair i64 i64)))
+  (type Named (pair str i64))
+  (def- field ((struct str) (name str) (off i64) (size i64)) -> Field (cons (cons struct name) (cons off size)))
+
+  ;; Fields that the drivers read or write.
+  (def- fields () -> (list Field)
+    (list (field "AdmStore" "faults.override_class" 82952 4)
+          (field "AdmConfig" "root_dir" 0 8)
+          (field "AdmConfig" "container_dir" 8 8)
+          (field "AdmConfig" "process_budget_bytes" 16 8)
+          (field "AdmOpenOpts" "require_writable" 0 4)
+          (field "AdmOpenOpts" "mmap_override" 4 4)
+          (field "AdmOpenOptsV2" "struct_size" 0 4)
+          (field "AdmOpenOptsV2" "abi_version" 4 4)
+          (field "AdmOpenOptsV2" "require_writable" 8 4)
+          (field "AdmOpenOptsV2" "mmap_override" 12 4)
+          (field "AdmOpenOptsV2" "open_defs_mv" 16 8)
+          (field "AdmOpenOptsV2" "open_defs_mv_len" 24 8)
+          (field "AdmOpenOptsV2" "open_verify" 32 4)
+          (field "AdmOpenOptsV2" "seg_format_override" 36 4)
+          (field "struct rusage" "ru_minflt" 64 8)
+          (field "struct rusage" "ru_majflt" 72 8)
+          (field "struct timespec" "tv_sec" 0 8)
+          (field "struct timespec" "tv_nsec" 8 8)))
+
+  ;; Fields of the structs that bench_r2_reopen.c shares with the reopen driver and the corpus.
+  (def- loop-fields () -> (list Field)
+    (list (field "R2Row" "pk" 0 8)
+          (field "R2Row" "score" 8 8)
+          (field "R2Row" "text" 16 8)
+          (field "R2Row" "len" 24 8)
+          (field "R2Query" "unranked" 0 1)
+          (field "R2Query" "len" 1 1)
+          (field "R2Query" "raw" 2 30)
+          (field "R2Query" "fts" 32 32)))
+  (def- loop-sizes () -> (list Named) (list (cons "R2Row" 32) (cons "R2Query" 64)))
+  (def- all-fields () -> (list Field) (append (fields) (loop-fields)))
+
+  ;; Sizes of the structs that the drivers allocate.
+  (def- sizes () -> (list Named)
+    (list (cons "AdmConfig" 32) (cons "AdmOpenOpts" 24) (cons "AdmOpenOptsV2" 40) (cons "struct rusage" 144)
+          (cons "struct timespec" 16)))
+
+  ;; Constants of adm_core.h and POSIX.
+  (def- constants () -> (list Named)
+    (list (cons "ADM_OK" 0) (cons "ADM_OPEN_OPTS_V2_VERSION" 2) (cons "ADM_OPEN_VERIFY_FULL" 1)
+          (cons "ADM_OPEN_VERIFY_LAZY_BLOCK" 2) (cons "ADM_DUR_MODE_NONE" 0) (cons "ADM_DUR_MODE_NORMAL" 1)
+          (cons "ADM_DUR_CLASS_NONE" 0) (cons "ADM_DUR_CLASS_POWER" 2) (cons "ADM_VEC_IMPORT_COPY_ON_MUTABLE" 0)
+          (cons "ADM_VEC_IMPORT_INPLACE_IMMUTABLE" 1) (cons "ADM_VEC_IMPORT_CERTIFY_LANES" 2)
+          (cons "CLOCK_MONOTONIC" 1) (cons "RUSAGE_SELF" 0) (cons "POSIX_FADV_DONTNEED" 4) (cons "PROT_READ" 1)
+          (cons "MAP_PRIVATE" 2)))
+
+  ;; Constants of sqlite3.h.
+  (def- sqlite-constants () -> (list Named)
+    (list (cons "SQLITE_OK" 0) (cons "SQLITE_ROW" 100) (cons "SQLITE_DONE" 101) (cons "SQLITE_OPEN_READONLY" 1)))
+
+  ;; Offset of a field among xs, which must be n bytes wide.
+  (def- offset ((struct str) (name str) (n i64) (xs (list Field))) -> i64
+    (cond
+      ((null xs) (error (cat "r2_abi: no " (str n) "-byte field " name " of " struct)))
+      ((equal (car xs) (field struct name (car (cdr (car xs))) n)) (car (cdr (car xs))))
+      (t (offset struct name n (cdr xs)))))
+
+  ;; Number of name among xs.
+  (def- number ((name str) (xs (list Named))) -> i64
+    (cond
+      ((null xs) (error (cat "r2_abi: no entry for " name)))
+      ((equal (car (car xs)) name) (cdr (car xs)))
+      (t (number name (cdr xs)))))
+
+  ;; Offset of a 4-byte field, for ffi-write-i32, and of an 8-byte field, for ffi-write-i64 and ffi-read-i64.
+  (defmacro off32 (struct name) (offset struct name 4 (all-fields)))
+  (defmacro off64 (struct name) (offset struct name 8 (all-fields)))
+
+  ;; Offset and width of a field, whatever its width.
+  (def- place ((struct str) (name str) (xs (list Field))) -> (pair i64 i64)
+    (cond
+      ((null xs) (error (cat "r2_abi: no field " name " of " struct)))
+      ((equal (car (car xs)) (cons struct name)) (cdr (car xs)))
+      (t (place struct name (cdr xs)))))
+  (defmacro off-of (struct name) (car (place struct name (all-fields))))
+  (defmacro width-of (struct name) (cdr (place struct name (all-fields))))
+
+  ;; Size of a struct, and value of a constant.
+  (defmacro size-of (struct) (number struct (append (sizes) (loop-sizes))))
+  (defmacro const-of (name) (number name (append (constants) (sqlite-constants))))
+
+  ;; C conditions that hold iff the tables are right.
+  (def- field-facts ((xs (list Field))) -> (list str)
+    (if (null xs)
+      nil
+      (let ((s (car (car (car xs)))) (f (cdr (car (car xs)))) (n (cdr (car xs))))
+        (cons (cat "offsetof(" s ", " f ") == " (str (car n)) " && sizeof(((" s " *)0)->" f ") == " (str (cdr n)))
+              (field-facts (cdr xs))))))
+  (def- number-facts ((before str) (after str) (xs (list Named))) -> (list str)
+    (if (null xs) nil (cons (cat before (car (car xs)) after (str (cdr (car xs)))) (number-facts before after (cdr xs)))))
+  (def abi-facts () -> (list str)
+    (append (field-facts (fields)) (append (number-facts "sizeof(" ") == " (sizes)) (number-facts "" " == " (constants)))))
+
+  ;; The same for bench_r2_reopen.c, which includes sqlite3.h.
+  (def loop-facts () -> (list str)
+    (append (field-facts (loop-fields))
+            (append (number-facts "sizeof(" ") == " (loop-sizes)) (number-facts "" " == " (sqlite-constants))))))

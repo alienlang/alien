@@ -1,0 +1,526 @@
+;;; bench/db_mobile/r2_reopen_driver.aln -- Reopen, latency and memory benchmark of AlienDB Mobile and SQLite, one arm per
+;;; fresh process (docs/designs/compiler/alien-ext-bytes-r2-p2-addendum.md). run_r2_bench.aln builds and runs it.
+;;;
+;;;   r2_reopen --mode <build|build-search|evict|run|run-search> --dir <d> [--rows <N>] [--arm <arm>]
+;;;
+;;; Row arms use one of two engine databases or bench.sqlite. alien_mmap_on and alien_mmap_off read ADMS v1 segments through
+;;; mmap or the heap, alien_v1_* and alien_v2_* pick the segment version, the madvise policy and full or lazy verification,
+;;; and sqlite3_mmap_0 and sqlite3_mmap_512m differ in PRAGMA mmap_size. Search arms use r2search or bench_search.sqlite.
+;;; An arm opens its database read-only, runs one query and then 100, and reads VmHWM, RssAnon and RssFile after each stage.
+;;; It prints one JSON line with an FNV-1a hash of all results, which must be equal for every arm.
+;;;
+;;; The query loops of both engines are in bench_r2_reopen.c, because calls from Alien would cost SQLite more. The
+;;; timed open makes one engine call or seven to eight SQLite calls from here, less than 1 us of overhead in all. The
+;;; Alien runtime of this driver adds 12 to 36 KiB of RssAnon to every arm, so its numbers do not mix with those of
+;;; the C harness before it.
+
+(import r2_abi :as a)
+(import r2_host :as h)
+(import r2_corpus :as co)
+(import r2_wire :as w)
+
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+
+;; Engine calls.
+(extern-c c-create "adm_db_create"
+          ((sh c-ptr) (name c-ptr) (mode i32) (budget u64) (req c-ptr) (req-len u64) (resp c-ptr) (cap u64) (out-n c-ptr))
+          -> i32)
+(extern-c c-open "adm_db_open" ((sh c-ptr) (name c-ptr) (wr i32) (out-db c-ptr) (out-w c-ptr) (out-d c-ptr)) -> i32)
+(extern-c c-open2 "adm_db_open_with_opts2"
+          ((sh c-ptr) (name c-ptr) (opts2 c-ptr) (out-db c-ptr) (out-w c-ptr) (out-d c-ptr)) -> i32)
+(extern-c c-seg-format "adm_db_set_seg_format" ((db c-ptr) (fmt i32)) -> i32)
+(extern-c c-set-mmap "adm_shell_set_mmap_enabled" ((sh c-ptr) (on bool)) -> i32)
+(extern-c c-write "adm_db_write_raw"
+          ((db c-ptr) (req c-ptr) (req-len u64) (flush i32) (resp c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+(extern-c c-flush "adm_db_flush" ((db c-ptr) (out-lsn c-ptr)) -> i32)
+(extern-c c-checkpoint "adm_db_maintain_checkpoint" ((db c-ptr) (resp c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+(extern-c c-mapped "adm_db_mapped_segment_count" ((const-db c-ptr)) -> u32)
+(extern-c c-close "adm_db_close" ((db c-ptr)) -> i32)
+
+;; SQLite calls.
+(extern-c q-open "sqlite3_open" ((name c-ptr) (out-sq c-ptr)) -> i32)
+(extern-c q-open2 "sqlite3_open_v2" ((name c-ptr) (out-sq c-ptr) (flags i32) (vfs c-ptr)) -> i32)
+(extern-c q-exec "sqlite3_exec" ((sq c-ptr) (sql c-ptr) (cb c-ptr) (arg c-ptr) (err c-ptr)) -> i32)
+(extern-c q-errmsg "sqlite3_errmsg" ((sq c-ptr)) -> c-ptr)
+(extern-c q-prepare "sqlite3_prepare_v2" ((sq c-ptr) (sql c-ptr) (n i32) (out-st c-ptr) (tail c-ptr)) -> i32)
+(extern-c q-reset "sqlite3_reset" ((stmt c-ptr)) -> i32)
+(extern-c q-bind-i64 "sqlite3_bind_int64" ((stmt c-ptr) (i i32) (v i64)) -> i32)
+(extern-c q-bind-text "sqlite3_bind_text" ((stmt c-ptr) (i i32) (sql c-ptr) (n i32) (dtor c-ptr)) -> i32)
+(extern-c q-step "sqlite3_step" ((stmt c-ptr)) -> i32)
+(extern-c q-i64 "sqlite3_column_int64" ((stmt c-ptr) (i i32)) -> i64)
+(extern-c q-finalize "sqlite3_finalize" ((stmt c-ptr)) -> i32)
+(extern-c q-close "sqlite3_close" ((sq c-ptr)) -> i32)
+
+;; Loops of bench_r2_reopen.c, which run the engine if db is not NULL and otherwise SQLite, and leaves of r2_leaf_s.als.
+(extern-c t-first-row "r2_first_row" ((db c-ptr) (stmt c-ptr) (pk i64) (resp c-ptr) (row c-ptr)) -> i64)
+(extern-c t-rows "r2_rows" ((db c-ptr) (stmt c-ptr) (nrows i64) (resp c-ptr) (hash c-ptr)) -> i64)
+(extern-c t-first-search "r2_first_search"
+          ((db c-ptr) (stmt c-ptr) (stmt2 c-ptr) (query c-ptr) (resp c-ptr) (hash c-ptr)) -> i64)
+(extern-c t-searches "r2_searches"
+          ((db c-ptr) (stmt c-ptr) (stmt2 c-ptr) (query c-ptr) (resp c-ptr) (hash c-ptr)) -> i64)
+(extern-c l-start "r2_fnv_start" ((into-hash c-ptr) (cap i64)) -> i64)
+(extern-c l-fold-row "r2_fold_row"
+          ((in-text c-ptr) (n i64) (pk i64) (score i64) (into-hash c-ptr) (cap i64)) -> i64)
+
+;; The state block st of a run: a struct timespec at 0, the hashes of the first query, of the 100 queries and of their second
+;; pass at 16, 24 and 32, a length or LSN at 40, the R2Row of the first query at 48, a pointer that C
+;; returns at 80 with two i32 out-parameters at 88, four pairs of fault counts at 96 and three memory samples at 160.
+(def- st-bytes () -> i64 232)
+(def- st-q1 () -> i64 16)
+(def- st-q100 () -> i64 24)
+(def- st-warm () -> i64 32)
+(def- st-len () -> i64 40)
+(def- st-row () -> i64 48)
+(def- st-slot () -> i64 (fx+ (st-row) (a/size-of "R2Row")))
+(def- st-faults ((i i64)) -> i64 (fx+ 96 (fx* i 16)))
+(def- st-mem ((i i64)) -> i64 (fx+ 160 (fx* i 24)))
+
+;; Capacity of the engine's response buffer when building.
+(def- resp-cap () -> i64 262144)
+
+;; A state block with all hashes at their start value.
+(def- new-state () -> int (!io !ffi)
+  (let ((st (h/mem (st-bytes))))
+    (ffi-memset st 0 (st-bytes))
+    (l-start (+ st (st-q1)) 8)
+    (l-start (+ st (st-q100)) 8)
+    (l-start (+ st (st-warm)) 8)
+    st))
+
+;; The pointer slot of st, cleared, so that a call that stores nothing leaves NULL.
+(def- clear-slot! ((st int)) -> int !ffi
+  (ffi-write-i64 st (st-slot) 0)
+  (+ st (st-slot)))
+
+;; The pointer that C stored in the slot of st.
+(def- slot-of ((st int)) -> int !ffi (ffi-read-ptr st (st-slot)))
+
+;; True iff status rc is 0 and the slot of st is set.
+(def- stored-p ((rc i64) (st int)) -> bool !ffi (and (fx= rc 0) (not (= (slot-of st) 0))))
+
+;; ,"name":value
+(def- field ((name str) (value str)) -> str (cat ",\"" name "\":" value))
+
+;; Difference of the counter at offset off between fault samples i - 1 and i.
+(def- fault-delta ((st int) (i i64) (off i64)) -> str !ffi
+  (str (- (ffi-read-i64 st (fx+ (st-faults i) off)) (ffi-read-i64 st (fx+ (st-faults (fx- i 1)) off)))))
+
+;; Print the JSON line of a run. Times are in ns; prepare, warm and sqlite-mmap are -1 where the arm has none, and rows says
+;; whether this is a row arm, which also reports the sum of all stages and the page faults.
+(def- report ((st int) (arm str) (nrows i64) (rows bool) (open i64) (prepare i64) (q1 i64) (q100 i64) (warm i64) (segs i64)
+              (sqlite-mmap i64)) -> i64 (!io !ffi)
+  (print (cat "{\"arm\":\"" arm "\"" (field "rows" (str nrows)) (field "open_ms" (h/fmt-ms open))
+              (if (fx< prepare 0) "" (field "prepare_ms" (h/fmt-ms prepare)))
+              (field "q1_ms" (h/fmt-ms q1)) (field "open_plus_q1_ms" (h/fmt-ms (fx+ open q1))) (field "q100_ms" (h/fmt-ms q100))
+              (if (fx< warm 0) "" (field "q100_warm_ms" (h/fmt-ms warm)))
+              (if rows
+                (cat (field "open_plus_q1_plus_q100_ms" (h/fmt-ms (fx+ open (fx+ q1 q100))))
+                     (field "open_minflt" (fault-delta st 1 0)) (field "open_majflt" (fault-delta st 1 8))
+                     (field "q1_minflt" (fault-delta st 2 0)) (field "q100_minflt" (fault-delta st 3 0)))
+                "")
+              (field "mapped_segs" (str segs))
+              (if (fx< sqlite-mmap 0) "" (field "sqlite_mmap_bytes" (str sqlite-mmap)))
+              (field "q1_parity_hash" (cat "\"" (h/hash-hex (+ st (st-q1))) "\""))
+              (field "parity_hash" (cat "\"" (h/hash-hex (+ st (st-q100))) "\""))
+              (h/mem-json "open" (+ st (st-mem 0))) (h/mem-json "q1" (+ st (st-mem 1))) (h/mem-json "q100" (+ st (st-mem 2)))
+              "}"))
+  0)
+
+;; ns of the first query or the loop of stage what, which returned r: -1 - i if query i failed.
+(def- first-ns ((r i64) (what str)) -> i64 (!io !ffi)
+  (h/need (fx>= r 0) 1 (cat what " failed"))
+  r)
+(def- loop-ns ((r i64) (what str)) -> i64 (!io !ffi)
+  (h/need (fx>= r 0) 1 (cat what " query " (str (fx- -1 r)) " failed"))
+  r)
+
+;; Run the point queries of arm arm on engine handle db or, if it is 0, SQLite statement s, sampling faults and memory
+;; after each stage, and print the result. The engine runs the 100 queries twice; the second pass finds every block
+;; verified. The first row is hashed after the fault sample and before the memory sample.
+(def- run-points ((st int) (scratch int) (arm str) (nrows i64) (db int) (s int) (buf int) (open i64) (prepare i64) (segs i64)
+                  (sqlite-mmap i64)) -> i64 (!io !fs !ffi)
+  (let* ((row (+ st (st-row)))
+         (q1 (first-ns (t-first-row db s (fx/ nrows 2) buf row) (cat arm ": 1st query")))
+         (_f1 (h/faults! scratch (+ st (st-faults 2))))
+         (_h1 (l-fold-row (ffi-read-ptr row (a/off64 "R2Row" "text")) (ffi-read-i64 row (a/off64 "R2Row" "len"))
+                          (ffi-read-i64 row (a/off64 "R2Row" "pk")) (ffi-read-i64 row (a/off64 "R2Row" "score"))
+                          (+ st (st-q1)) 8))
+         (_m1 (h/mem-sample! scratch (+ st (st-mem 1))))
+         (q100 (loop-ns (t-rows db s nrows buf (+ st (st-q100))) (cat arm ":")))
+         (_f2 (h/faults! scratch (+ st (st-faults 3))))
+         (_m2 (h/mem-sample! scratch (+ st (st-mem 2))))
+         (warm (if (= db 0) -1 (loop-ns (t-rows db s nrows buf (+ st (st-warm))) (cat arm ": warm")))))
+    (h/need (or (= db 0) (equal (h/hash-hex (+ st (st-warm))) (h/hash-hex (+ st (st-q100))))) 1 (cat arm ": warm hash mismatch"))
+    (report st arm nrows t open prepare q1 q100 warm segs sqlite-mmap)))
+
+;; The same for searches with engine handle db or SQLite statements ranked and plain on the records at qs. These arms do not
+;; report faults.
+(def- run-searches ((st int) (scratch int) (arm str) (nrows i64) (db int) (ranked int) (plain int) (qs int) (resp int)
+                    (open i64) (segs i64) (sqlite-mmap i64)) -> i64 (!io !fs !ffi)
+  (let* ((q1 (first-ns (t-first-search db ranked plain qs resp (+ st (st-q1))) (cat arm ": 1st search query")))
+         (_m1 (h/mem-sample! scratch (+ st (st-mem 1))))
+         (q100 (loop-ns (t-searches db ranked plain qs resp (+ st (st-q100))) (cat arm ": search")))
+         (_m2 (h/mem-sample! scratch (+ st (st-mem 2)))))
+    (report st arm nrows nil open -1 q1 q100 -1 segs sqlite-mmap)))
+
+;; Read and check the query records that build-search wrote. The loops in C rely on what this checks.
+(def- load-queries ((dir str)) -> int (!io !fs !ffi)
+  (let* ((n (fx* (co/query-count) (co/query-bytes)))
+         (qs (h/mem n))
+         (fd (fd-open (cat dir "/r2_queries.bin") 0 0)))
+    (h/need (and (fx>= fd 0) (fx= (sys-fd-read-exact-ptr fd qs n) n)) 1 "cannot read r2_queries.bin (run --mode build-search)")
+    (fd-close fd)
+    (check-records qs 0)
+    qs))
+
+;; End the process unless records i.. at qs are valid: a flag, a length that fits, and lowercase letters with one trailing
+;; blank or star at most and then only NULs.
+(def- check-records ((qs int) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i (co/query-count))
+    t
+    (let* ((q (+ qs (fx* i (co/query-bytes))))
+           (raw (a/off-of "R2Query" "raw")) (fts (a/off-of "R2Query" "fts"))
+           (n (ffi-read-u8 q (a/off-of "R2Query" "len")))
+           (raw-end (word-end q raw (fx+ raw (a/width-of "R2Query" "raw"))))
+           (fts-end (word-end q fts (fx+ fts (a/width-of "R2Query" "fts")))))
+      (h/need (and (fx<= (ffi-read-u8 q (a/off-of "R2Query" "unranked")) 1) (fx= raw-end (fx+ raw n)) (fx> fts-end fts)) 1
+              (cat "r2_queries.bin: bad record " (str i)))
+      (check-records qs (fx+ i 1)))))
+
+;; Offset of the first NUL of the text at offset i of q, or -1 unless the text is as check-records wants, has one or more
+;; letters and ends, with the NULs after it, at offset end.
+(def- word-end ((q int) (i i64) (end i64)) -> i64 !ffi
+  (let* ((j (letters-end q i end)) (c (if (fx< j end) (ffi-read-u8 q j) -1)) (k (if (or (fx= c 32) (fx= c 42)) (fx+ j 1) j)))
+    (if (and (fx> j i) (fx< k end) (nuls-p q k end)) k -1)))
+(def- letters-end ((q int) (i i64) (end i64)) -> i64 !ffi
+  (if (and (fx< i end) (fx>= (ffi-read-u8 q i) 97) (fx<= (ffi-read-u8 q i) 122)) (letters-end q (fx+ i 1) end) i))
+(def- nuls-p ((q int) (i i64) (end i64)) -> bool !ffi
+  (cond ((fx>= i end) t) ((fx= (ffi-read-u8 q i) 0) (nuls-p q (fx+ i 1) end)) (t nil)))
+
+;; ---- Engine arms ----
+
+;; Open options with the given fields.
+(def- open-opts ((writable i64) (mmap i64) (defs str) (verify i64) (format i64)) -> int (!io !ffi)
+  (let ((o (h/mem (a/size-of "AdmOpenOptsV2"))))
+    (ffi-memset o 0 (a/size-of "AdmOpenOptsV2"))
+    (ffi-write-i32 o (a/off32 "AdmOpenOptsV2" "struct_size") (a/size-of "AdmOpenOptsV2"))
+    (ffi-write-i32 o (a/off32 "AdmOpenOptsV2" "abi_version") (a/const-of "ADM_OPEN_OPTS_V2_VERSION"))
+    (ffi-write-i32 o (a/off32 "AdmOpenOptsV2" "require_writable") writable)
+    (ffi-write-i32 o (a/off32 "AdmOpenOptsV2" "mmap_override") mmap)
+    (ffi-write-i64 o (a/off64 "AdmOpenOptsV2" "open_defs_mv") (if (equal defs "") 0 (h/bytes-mem defs)))
+    (ffi-write-i64 o (a/off64 "AdmOpenOptsV2" "open_defs_mv_len") (len defs))
+    (ffi-write-i32 o (a/off32 "AdmOpenOptsV2" "open_verify") verify)
+    (ffi-write-i32 o (a/off32 "AdmOpenOptsV2" "seg_format_override") format)
+    o))
+
+;; Values of open_verify: check whole segments at open, or each block at its first use.
+(def- verify-full () -> i64 (a/const-of "ADM_OPEN_VERIFY_FULL"))
+(def- verify-lazy () -> i64 (a/const-of "ADM_OPEN_VERIFY_LAZY_BLOCK"))
+
+;; A shell for a read-only run, which must not touch the database: durability class none, mmap on or off.
+(def- run-shell ((dir str) (mmap bool)) -> int (!io !ffi)
+  (let ((sh (h/open-shell dir)))
+    (h/need (not (= sh 0)) 1 "adm_shell_create_direct failed")
+    (h/set-class! sh (a/const-of "ADM_DUR_CLASS_NONE"))
+    (h/need (fx= (c-set-mmap sh mmap) 0) 1 "adm_shell_set_mmap_enabled failed")
+    sh))
+
+;; Open database name with opts into slot, the pointer slot of st; returns the engine's status.
+(def- open-db ((sh int) (name int) (opts int) (st int) (slot int)) -> i64 !ffi
+  (c-open2 sh name opts slot (+ st 88) (+ st 92)))
+
+;; Run one row arm of the engine.
+(def- run-engine-rows ((dir str) (nrows i64) (name str) (arm str) (mmap bool) (verify i64) (random bool)) -> i64
+    (!io !fs !ffi)
+  (if random (c-setenv "ADM_BENCH_MADV_RANDOM" "1" 1) (c-unsetenv "ADM_BENCH_MADV_RANDOM"))
+  (let* ((sh (run-shell dir mmap))
+         (opts (open-opts 0 (if mmap (h/OPEN-MMAP) (h/OPEN-HEAP)) "" verify 0))
+         (st (new-state)) (buf (h/mem 1024)) (scratch (h/mem (h/sample-bytes))) (cname (h/cstr name)) (slot (clear-slot! st))
+         (_f0 (h/faults! scratch (+ st (st-faults 0))))
+         (t0 (h/now-ns! st))
+         (rc (open-db sh cname opts st slot))
+         (open (fx- (h/now-ns! st) t0))
+         (_o (h/need (stored-p rc st) 1 (cat arm ": open failed st=" (str rc))))
+         (_f1 (h/faults! scratch (+ st (st-faults 1))))
+         (_m0 (h/mem-sample! scratch (+ st (st-mem 0))))
+         (db (slot-of st))
+         (done (run-points st scratch arm nrows db 0 buf open -1 (c-mapped db) -1)))
+    (c-close db)
+    (h/close-shell sh)
+    done))
+
+;; Run one search arm of the engine.
+(def- run-engine-search ((dir str) (nrows i64) (arm str) (mmap bool)) -> i64 (!io !fs !ffi)
+  (let* ((sh (run-shell dir mmap))
+         (opts (open-opts 0 (if mmap (h/OPEN-MMAP) (h/OPEN-HEAP)) (w/search-defs) (verify-lazy) 0))
+         (qs (load-queries dir)) (st (new-state)) (resp (h/mem 65536)) (scratch (h/mem (h/sample-bytes)))
+         (name (h/cstr "r2search")) (slot (clear-slot! st))
+         (t0 (h/now-ns! st))
+         (rc (open-db sh name opts st slot))
+         (open (fx- (h/now-ns! st) t0))
+         (_o (h/need (stored-p rc st) 1 (cat arm ": search open failed st=" (str rc))))
+         (_m0 (h/mem-sample! scratch (+ st (st-mem 0))))
+         (db (slot-of st))
+         (done (run-searches st scratch arm nrows db 0 0 qs resp open (c-mapped db) -1)))
+    (c-close db)
+    (h/close-shell sh)
+    done))
+
+;; ---- SQLite arms ----
+
+;; End the process with SQLite's message unless ok; rc is the status that ok tests.
+(def- sq-check ((ok bool) (rc i64) (db int) (what str)) -> bool (!io !ffi)
+  (h/need ok 1 (cat what ": SQLite " (str rc) ": " (h/cptr-str (q-errmsg db)))))
+
+;; Prepare sql through the pointer slot of st.
+(def- prepare ((db int) (sql int) (st int)) -> int (!io !ffi)
+  (let ((rc (q-prepare db sql -1 (clear-slot! st) 0)))
+    (sq-check (stored-p rc st) rc db "prepare")
+    (slot-of st)))
+
+;; Open the database at path read-only.
+(def- open-sqlite ((path int) (st int) (arm str)) -> int (!io !ffi)
+  (let ((rc (q-open2 path (clear-slot! st) (a/const-of "SQLITE_OPEN_READONLY") 0)))
+    (sq-check (stored-p rc st) rc (slot-of st) arm)
+    (slot-of st)))
+
+;; Run the two PRAGMAs in sql and return the mmap_size that query then reports, which must be what the arm wants: SQLite caps
+;; it silently.
+(def- set-mmap ((db int) (sql int) (query int) (st int) (want i64)) -> i64 (!io !ffi)
+  (let ((rc (q-exec db sql 0 0 0)))
+    (sq-check (fx= rc 0) rc db "PRAGMA mmap_size")
+    (let* ((s (prepare db query st)) (rc2 (q-step s)) (got (if (fx= rc2 (a/const-of "SQLITE_ROW")) (q-i64 s 0) -1)))
+      (q-finalize s)
+      (h/need (if (fx= want 0) (fx= got 0) (fx>= got want)) 1
+              (cat "sqlite PRAGMA mmap_size unsupported or capped: wanted " (str want) ", got " (str got)))
+      got)))
+
+;; SQL that sets the mmap size to n bytes and the page cache to 2,000 KiB.
+(def- mmap-sql ((n i64)) -> int (!io !ffi) (h/cstr (cat "PRAGMA mmap_size=" (str n) "; PRAGMA cache_size=-2000;")))
+
+;; Run one row arm of SQLite with an mmap size of want bytes. Opening includes the PRAGMAs and the prepared statement.
+(def- run-sqlite-rows ((dir str) (nrows i64) (arm str) (want i64)) -> i64 (!io !fs !ffi)
+  (let* ((path (h/cstr (cat dir "/bench.sqlite"))) (pragmas (mmap-sql want)) (query (h/cstr "PRAGMA mmap_size;"))
+         (sql (h/cstr "SELECT id, body, score FROM bench WHERE id=?"))
+         (st (new-state)) (scratch (h/mem (h/sample-bytes)))
+         (_f0 (h/faults! scratch (+ st (st-faults 0))))
+         (t0 (h/now-ns! st))
+         (db (open-sqlite path st arm))
+         (got (set-mmap db pragmas query st want))
+         (t1 (h/now-ns! st))
+         (s (prepare db sql st))
+         (t2 (h/now-ns! st))
+         (_f1 (h/faults! scratch (+ st (st-faults 1))))
+         (_m0 (h/mem-sample! scratch (+ st (st-mem 0))))
+         (done (run-points st scratch arm nrows 0 s 0 (fx- t2 t0) (fx- t2 t1) 0 got)))
+    (q-finalize s)
+    (q-close db)
+    done))
+
+;; Run one FTS5 search arm of SQLite with an mmap size of want bytes.
+(def- run-sqlite-search ((dir str) (nrows i64) (arm str) (want i64)) -> i64 (!io !fs !ffi)
+  (let* ((path (h/cstr (cat dir "/bench_search.sqlite"))) (pragmas (mmap-sql want)) (query (h/cstr "PRAGMA mmap_size;"))
+         (sql-ranked (h/cstr (cat "SELECT docs.id FROM docs_fts JOIN docs ON docs.id = docs_fts.rowid "
+                                  "WHERE docs_fts MATCH ?1 ORDER BY docs.score DESC, docs.id ASC LIMIT 20;")))
+         (sql-plain (h/cstr "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1 ORDER BY rowid ASC LIMIT 20;"))
+         (qs (load-queries dir)) (st (new-state)) (scratch (h/mem (h/sample-bytes)))
+         (t0 (h/now-ns! st))
+         (db (open-sqlite path st arm))
+         (got (set-mmap db pragmas query st want))
+         (ranked (prepare db sql-ranked st))
+         (plain (prepare db sql-plain st))
+         (open (fx- (h/now-ns! st) t0))
+         (_m0 (h/mem-sample! scratch (+ st (st-mem 0))))
+         (done (run-searches st scratch arm nrows 0 ranked plain qs 0 open 0 got)))
+    (q-finalize ranked)
+    (q-finalize plain)
+    (q-close db)
+    done))
+
+;; ---- Database builds ----
+
+;; Create database name from request req.
+(def- create-db ((sh int) (name int) (req str) (resp int) (st int)) -> bool (!io !ffi)
+  (h/need (fx= (c-create sh name (a/const-of "ADM_DUR_MODE_NORMAL") 67108864 (h/bytes-mem req) (len req) resp (resp-cap)
+                              (+ st (st-len))) 0) 1
+          (cat "build: adm_db_create(" (h/cptr-str name) ") failed")))
+
+;; Write rows lo..nrows in batches of 250 through the request buffer msg.
+(def- write-batches ((db int) (lo i64) (nrows i64) (msg int) (resp int) (st int)) -> i64 (!io !ffi)
+  (if (fx> lo nrows)
+    0
+    (let* ((hi (if (fx< (fx+ lo 249) nrows) (fx+ lo 249) nrows)) (req (w/write-rows lo hi)))
+      (ffi-write-bytes msg 131072 req)
+      (h/need (fx= (c-write db msg (len req) 0 resp (resp-cap) (+ st (st-len))) 0) 1
+              (cat "build: adm_db_write_raw failed at pk=" (str lo)))
+      (write-batches db (fx+ hi 1) nrows msg resp st))))
+
+;; Build database name with nrows rows in segments of version format, then reopen and checkpoint it once more, which drops
+;; the log from before the first checkpoint.
+(def- build-rows-db ((sh int) (name str) (nrows i64) (format i64) (resp int) (st int)) -> bool (!io !ffi)
+  (let ((cname (h/cstr name)) (msg (h/mem 131072)))
+    (create-db sh cname (w/create-rows-db) resp st)
+    (h/need (stored-p (c-open sh cname 1 (clear-slot! st) (+ st 88) (+ st 92)) st) 1 (cat "build: adm_db_open(" name ") failed"))
+    (let ((db (slot-of st)))
+      (h/need (or (not (fx= format 2)) (fx= (c-seg-format db 2) 0)) 1 (cat "build: adm_db_set_seg_format(" name ", 2) failed"))
+      (write-batches db 1 nrows msg resp st)
+      (h/need (and (fx= (c-flush db (+ st (st-len))) 0) (fx= (c-checkpoint db resp (resp-cap) (+ st (st-len))) 0)) 1
+              (cat "build: flush/checkpoint(" name ") failed"))
+      (h/need (fx= (c-close db) 0) 1 (cat "build: adm_db_close(" name ") failed")))
+    (h/need (and (stored-p (open-db sh cname (open-opts 1 0 "" 0 format) st (clear-slot! st)) st)
+                 (fx= (c-checkpoint (slot-of st) resp (resp-cap) (+ st (st-len))) 0)) 1
+            (cat "build: post-rotate checkpoint(" name ") failed"))
+    (h/need (fx= (c-close (slot-of st)) 0) 1 (cat "build: adm_db_close(" name ") failed"))))
+
+;; A shell whose databases get the power-loss durability class.
+(def- build-shell ((dir str)) -> int (!io !ffi)
+  (let ((sh (h/open-shell dir)))
+    (h/need (not (= sh 0)) 1 "build: adm_shell_create_direct failed")
+    (h/set-class! sh (a/const-of "ADM_DUR_CLASS_POWER"))
+    sh))
+
+;; Create SQLite database path with the tables in schema and begin a transaction.
+(def- sqlite-create ((path str) (schema str) (st int)) -> int (!io !ffi)
+  (let ((rc (q-open (h/cstr path) (clear-slot! st))))
+    (sq-check (stored-p rc st) rc (slot-of st) "build")
+    (sqlite-exec (slot-of st) (cat "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" schema "BEGIN;"))
+    (slot-of st)))
+
+;; Run the statements in sql.
+(def- sqlite-exec ((db int) (sql str)) -> bool (!io !ffi)
+  (let ((rc (q-exec db (h/cstr sql) 0 0 0))) (sq-check (fx= rc 0) rc db "build")))
+
+;; Commit, checkpoint the WAL and close.
+(def- sqlite-finish ((db int)) -> i64 (!io !ffi)
+  (sqlite-exec db "COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
+  (let ((rc (q-close db))) (sq-check (fx= rc 0) rc db "build") rc))
+
+;; Insert key k with the NUL-terminated text and, unless it is negative, the score.
+(def- insert ((db int) (s int) (k i64) (text int) (score i64)) -> bool (!io !ffi)
+  (let ((rc (if (and (fx= (q-reset s) 0) (fx= (q-bind-i64 s 1 k) 0) (fx= (q-bind-text s 2 text -1 0) 0)
+                     (or (fx< score 0) (fx= (q-bind-i64 s 3 score) 0)))
+              (q-step s)
+              -1)))
+    (sq-check (fx= rc (a/const-of "SQLITE_DONE")) rc db "build: insert")))
+
+;; Store text with a final NUL in the 256 bytes at buf.
+(def- put-text! ((buf int) (text str)) -> int !ffi
+  (ffi-write-bytes buf 255 text)
+  (ffi-write-u8 buf (len text) 0)
+  buf)
+
+;; Insert rows k..nrows into the table of statement s.
+(def- insert-rows ((db int) (s int) (k i64) (nrows i64) (buf int)) -> i64 (!io !ffi)
+  (if (fx> k nrows)
+    0
+    (progn
+      (insert db s k (put-text! buf (co/row-text k)) (co/row-score k))
+      (insert-rows db s (fx+ k 1) nrows buf))))
+
+;; Insert documents k..nrows into the document table and the full-text index.
+(def- insert-docs ((db int) (doc int) (fts int) (k i64) (nrows i64) (vocab (vec str)) (rng i64) (buf int)) -> i64 (!io !ffi)
+  (if (fx> k nrows)
+    0
+    (let ((d (co/gen-doc vocab rng)))
+      (put-text! buf (car d))
+      (insert db doc k buf (co/row-score k))
+      (insert db fts k buf -1)
+      (insert-docs db doc fts (fx+ k 1) nrows vocab (cdr d) buf))))
+
+;; Build both row databases of the engine and the SQLite one with the same rows.
+(def- build-rows ((dir str) (nrows i64)) -> i64 (!io !ffi)
+  (let ((sh (build-shell dir)) (resp (h/mem (resp-cap))) (st (new-state)))
+    (build-rows-db sh "r2bench" nrows 1 resp st)
+    (build-rows-db sh "r2bench_v2" nrows 2 resp st)
+    (h/close-shell sh)
+    (let* ((db (sqlite-create (cat dir "/bench.sqlite")
+                              "CREATE TABLE bench(id INTEGER PRIMARY KEY, body TEXT NOT NULL, score INTEGER NOT NULL);" st))
+           (s (prepare db (h/cstr "INSERT INTO bench(id, body, score) VALUES(?,?,?)") st)))
+      (insert-rows db s 1 nrows (h/mem 256))
+      (q-finalize s)
+      (sqlite-finish db))))
+
+;; Create the empty engine database that run_r2_bench.aln fills, the SQLite one with FTS5 and the query records.
+(def- build-search ((dir str) (nrows i64)) -> i64 (!io !fs !ffi)
+  (let ((sh (build-shell dir)) (st (new-state)))
+    (create-db sh (h/cstr "r2search") (w/create-search-db) (h/mem (resp-cap)) st)
+    (h/close-shell sh)
+    (write-file (cat dir "/r2_queries.bin") (co/query-table))
+    (let* ((db (sqlite-create (cat dir "/bench_search.sqlite")
+                              (cat "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT NOT NULL, score INTEGER NOT NULL);"
+                                   "CREATE VIRTUAL TABLE docs_fts USING fts5(body, content='docs', content_rowid='id',"
+                                   " prefix='1 2 3', tokenize='unicode61');") st))
+           (doc (prepare db (h/cstr "INSERT INTO docs(id, body, score) VALUES(?,?,?)") st))
+           (fts (prepare db (h/cstr "INSERT INTO docs_fts(rowid, body) VALUES(?,?)") st)))
+      (insert-docs db doc fts 1 nrows (co/build-vocab) (co/doc-seed) (h/mem 256))
+      (q-finalize doc)
+      (q-finalize fts)
+      (sqlite-finish db))))
+
+;; ---- Command line ----
+
+;; Run row arm arm; 2 if there is none of that name.
+(def- run-arm ((arm str) (dir str) (nrows i64)) -> i64 (!io !fs !ffi)
+  (cond
+    ((equal arm "alien_mmap_on") (run-engine-rows dir nrows "r2bench" arm t (verify-full) nil))
+    ((equal arm "alien_mmap_off") (run-engine-rows dir nrows "r2bench" arm nil (verify-full) nil))
+    ((equal arm "alien_v1_mmap_random") (run-engine-rows dir nrows "r2bench" arm t (verify-full) t))
+    ((equal arm "alien_v1_mmap_normal") (run-engine-rows dir nrows "r2bench" arm t (verify-full) nil))
+    ((equal arm "alien_v2_full_mmap_on") (run-engine-rows dir nrows "r2bench_v2" arm t (verify-full) nil))
+    ((equal arm "alien_v2_lazy_mmap_on") (run-engine-rows dir nrows "r2bench_v2" arm t (verify-lazy) nil))
+    ((equal arm "sqlite3_mmap_0") (run-sqlite-rows dir nrows arm 0))
+    ((equal arm "sqlite3_mmap_512m") (run-sqlite-rows dir nrows arm 536870912))
+    (t 2)))
+
+;; Run search arm arm; 2 if there is none of that name.
+(def- run-search-arm ((arm str) (dir str) (nrows i64)) -> i64 (!io !fs !ffi)
+  (cond
+    ((equal arm "alien_mmap_on") (run-engine-search dir nrows arm t))
+    ((equal arm "alien_mmap_off") (run-engine-search dir nrows arm nil))
+    ((equal arm "sqlite3_fts5_mmap_0") (run-sqlite-search dir nrows arm 0))
+    ((equal arm "sqlite3_fts5_mmap_512m") (run-sqlite-search dir nrows arm 536870912))
+    (t 2)))
+
+;; Pages below dir that stay resident after up to tries evictions. On a busy host the kernel may hold a page for a moment.
+(def- evict-retry ((dir str) (tries i64)) -> i64 (!io !fs !fs-ro !ffi)
+  (let ((n (h/evict-tree dir)))
+    (if (or (fx<= n 0) (fx<= tries 1)) n (progn (c-usleep 20000) (evict-retry dir (fx- tries 1))))))
+
+;; Evict every file below dir from the page cache; 1 if pages stay resident or an error occurs.
+(def- evict ((dir str)) -> i64 (!io !fs !fs-ro !ffi)
+  (let ((n (evict-retry dir 50)))
+    (print (cat "{\"mincore_res\":" (str n) "}"))
+    (if (fx= n 0) 0 1)))
+
+;; Value of option name in args, or dflt; the last one wins.
+(def- option ((args (list str)) (name str) (dflt str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) dflt)
+    ((equal (car args) name) (option (cddr args) name (cadr args)))
+    (t (option (cdr args) name dflt))))
+
+;; Decimal number in s from byte i on, or -1.
+(def- parse-count ((s str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i (len s)) (if (fx= i 0) -1 acc))
+    ((or (fx< (char-code-at s i) 48) (fx> (char-code-at s i) 57) (fx> acc 1000000000)) -1)
+    (t (parse-count s (fx+ i 1) (fx+ (fx* acc 10) (fx- (char-code-at s i) 48))))))
+
+;; Entry: exits 0, 1 if the run failed or 2 for bad arguments.
+(def main () -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv)))
+         (mode (option args "--mode" "")) (dir (option args "--dir" "")) (arm (option args "--arm" ""))
+         (nrows (parse-count (option args "--rows" "10000") 0 0)))
+    (cond
+      ((or (equal mode "") (equal dir ""))
+       (print-err "usage: r2_reopen --mode <build|build-search|evict|run|run-search> --dir <d> [--rows <N>] [--arm <arm>]")
+       2)
+      ((equal mode "evict") (evict dir))
+      ((fx< nrows 100) 2)
+      ((equal mode "build") (build-rows dir nrows))
+      ((equal mode "build-search") (build-search dir nrows))
+      ((equal mode "run") (run-arm arm dir nrows))
+      ((equal mode "run-search") (run-search-arm arm dir nrows))
+      (t 2))))

@@ -1,0 +1,134 @@
+;;; bench/db_mobile/r2_admv_heap_arm.aln -- Control arm of run_r2_vector_bench.aln: reads the ADMH v1 file, decodes it into a
+;;; heap index and runs the queries of r2_vector_driver.aln on it in a fresh process, without the engine or C.
+;;;
+;;;   r2_admv_heap_arm -- <admh-file> <queries-file>
+
+(import result :as res)
+(import db_mobile.vector :as vc)
+(import db_mobile.vector_seg :as vseg)
+
+;; The first number after key in txt, or 0.
+(def- parse-int-after ((txt str) (key str)) -> i64
+  (let ((p (string-find txt key 0)))
+    (if (fx< p 0) 0 (parse-digs txt (fx+ p (len key)) (len txt) 0 nil))))
+
+;; The first run of digits in txt[i..n) as a number, or acc if there is none.
+(def- parse-digs ((txt str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n) acc
+    (let ((c (char-code-at txt i)))
+      (cond ((and (fx>= c 48) (fx<= c 57)) (parse-digs txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+            (seen acc) (t (parse-digs txt (fx+ i 1) n acc nil))))))
+
+;; RssAnon, RssFile and VmHWM of this process in KiB, or zeros without /proc.
+(def- sample-mem () -> (values i64 i64 i64) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+    (if (not (at r 0)) (values 0 0 0)
+      (let ((t0 (at r 1)))
+        (values (parse-int-after t0 "RssAnon:") (parse-int-after t0 "RssFile:") (parse-int-after t0 "VmHWM:"))))))
+
+;; Lanes j.. of the query vector at byte off.
+(def- read-q-vec ((raw str) (off i64) (j i64) (dim i64) (out (!vec f64))) -> (vec f64)
+  (if (fx>= j dim) out (read-q-vec raw (fx+ off 8) (fx+ j 1) dim (vec-set out j (bytes-f64-at raw off)))))
+
+;; Query vectors i.. from byte off.
+(def- read-qs ((raw str) (off i64) (i i64) (nq i64) (dim i64) (out (!vec (vec f64)))) -> (vec (vec f64))
+  (if (fx>= i nq) out
+    (read-qs raw (fx+ off (fx* dim 8)) (fx+ i 1) nq dim
+             (vec-set out i (read-q-vec raw off 0 dim (vec-make dim 0.0))))))
+
+;; The oracle's keys i.. from byte off.
+(def- read-ora ((raw str) (off i64) (i i64) (n i64) (out (!vec i64))) -> (vec i64)
+  (if (fx>= i n) out (read-ora raw (fx+ off 8) (fx+ i 1) n (vec-set out i (bytes-u32-at raw off)))))
+
+;; The oracle's scores i.. from byte off.
+(def- read-osc ((raw str) (off i64) (i i64) (n i64) (out (!vec f64))) -> (vec f64)
+  (if (fx>= i n) out (read-osc raw (fx+ off 8) (fx+ i 1) n (vec-set out i (bytes-f64-at raw off)))))
+
+;; Insert x into an ascending list.
+(def- ins-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (ins-i64 x (cdr xs))))))
+
+;; Insertion sort of the few query latencies.
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (ins-i64 (car xs) acc))))
+
+;; Element i of xs, or 0 past its end.
+(def- nth-i64 ((xs (list i64)) (i i64)) -> i64 (if (or (null xs) (fx<= i 0)) (if (null xs) 0 (car xs)) (nth-i64 (cdr xs) (fx- i 1))))
+
+;; (1 . same-score-bits) if key pk is among the k oracle hits at base, else (0 . t).
+(def- check-ora-hit ((ora (vec i64)) (osc (vec f64)) (base i64) (j i64) (k i64) (pk i64) (sc f64)) -> (pair i64 bool)
+  (cond ((fx>= j k) (cons 0 t))
+        ((fx= (vec-ref ora (fx+ base j)) pk)
+         (cons 1 (= (f64->bits sc) (f64->bits (vec-ref osc (fx+ base j))))))
+        (t (check-ora-hit ora osc base (fx+ j 1) k pk sc))))
+
+;; Number of hits that the oracle has too, and whether all of them have its score bits.
+(def- count-hits ((hs (list vc/VecHit)) (ora (vec i64)) (osc (vec f64)) (base i64) (k i64) (acc i64) (pok bool)) -> (pair i64 bool)
+  (if (null hs) (cons acc pok)
+    (let* ((h (car hs)) (pr (check-ora-hit ora osc base 0 k (vc/vechit-pk h) (vc/vechit-score h))))
+      (count-hits (cdr hs) ora osc base k (fx+ acc (car pr)) (and pok (cdr pr))))))
+
+;; True iff hs are the oracle's first k hits with the same score bits, in order.
+(def- check-exact ((hs (list vc/VecHit)) (ora (vec i64)) (osc (vec f64)) (j i64) (k i64)) -> bool
+  (cond ((fx>= j k) (null hs)) ((null hs) nil)
+        ((and (fx= (vc/vechit-pk (car hs)) (vec-ref ora j))
+              (= (f64->bits (vc/vechit-score (car hs))) (f64->bits (vec-ref osc j))))
+         (check-exact (cdr hs) ora osc (fx+ j 1) k))
+        (t nil)))
+
+;; Run ANN queries i..: latencies in ns (last first), recall hits and score agreement.
+(def- run-qs ((ix vseg/AdmvIndex) (qs (vec (vec f64))) (ora (vec i64)) (osc (vec f64)) (i i64) (nq i64) (k i64) (ef i64)
+              (lats (list i64)) (hits i64) (pok bool)) -> (values (list i64) i64 bool) !io
+  (if (fx>= i nq) (values lats hits pok)
+    (let* ((t0 (sys-time-ns))
+           (hs (match (vseg/admv-search ix (vec-ref qs i) k ef nil nil) ((res/Ok x) x) ((res/Err _) nil)))
+           (dt (fx- (sys-time-ns) t0))
+           (pr (count-hits hs ora osc (fx* i k) k 0 t)))
+      (run-qs ix qs ora osc (fx+ i 1) nq k ef (cons dt lats) (fx+ hits (car pr)) (and pok (cdr pr))))))
+
+;; ns as milliseconds with three decimals.
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((us (fx/ ns 1000)) (w (fx/ us 1000)) (f (fxmod us 1000)))
+    (cat (str w) "." (if (fx< f 100) "0" "") (if (fx< f 10) "0" "") (str f))))
+
+;; num / den with four decimals.
+(def- fmt-f4 ((num i64) (den i64)) -> str
+  (let* ((bp (fx/ (fx+ (fx* num 10000) (fx/ den 2)) den)) (w (fx/ bp 10000)) (f (fxmod bp 10000)))
+    (cat (str w) "." (if (fx< f 1000) "0" "") (if (fx< f 100) "0" "") (if (fx< f 10) "0" "") (str f))))
+
+;; Decode the index at argv 1, run the queries at argv 2 and print the JSON line.
+(def- run-arm () -> i64 (!io !fs-ro !try)
+  (let* ((argv (sys-argv))
+         (ai (if (equal (at argv 1) "--") 2 1))
+         (admh-p (at argv ai))
+         (q-p (at argv (fx+ ai 1)))
+         (qraw (read-file q-p))
+         (nq (bytes-u32-at qraw 0)) (dim (bytes-u32-at qraw 4)) (k (bytes-u32-at qraw 8)) (ef (bytes-u32-at qraw 12))
+         (qs (read-qs qraw 16 0 nq dim (vec-make nq (vec-make dim 0.0))))
+         (ora-off (fx+ 16 (fx* nq (fx* dim 8))))
+         (ora (read-ora qraw ora-off 0 (fx* nq k) (vec-make (fx* nq k) 0)))
+         (osc (read-osc qraw (fx+ ora-off (fx* (fx* nq k) 8)) 0 (fx* nq k) (vec-make (fx* nq k) 0.0)))
+         (t0 (sys-time-ns))
+         (raw (read-file admh-p))
+         (ix (match (vseg/admv-decode-eager raw) ((res/Ok x) x) ((res/Err _) (error "admv-decode-eager"))))
+         (open-ns (fx- (sys-time-ns) t0)))
+    (bind (oa of oh) (sample-mem)
+      (bind (lats hits spok) (run-qs ix qs ora osc 0 nq k ef nil 0 t)
+        (let* ((sl (sort-i64 lats nil))
+               (p50 (nth-i64 sl (fx/ nq 2)))
+               (p99 (nth-i64 sl (fx- nq 1)))
+               (ex-hs (match (vseg/admv-search ix (vec-ref qs 0) k ef t nil) ((res/Ok x) x) ((res/Err _) nil)))
+               (ex-ok (check-exact ex-hs ora osc 0 k)))
+          (bind (aa _af ah) (sample-mem)
+            (print (cat "{\"arm\":\"admv_heap\",\"live\":" (str (vseg/admv-index-live-count ix))
+                        ",\"shards\":1,\"open_ms\":" (fmt-ms open-ns)
+                        ",\"ann_p50_ms\":" (fmt-ms p50) ",\"ann_p99_ms\":" (fmt-ms p99)
+                        ",\"recall_at_10\":" (fmt-f4 hits (fx* nq k))
+                        ",\"open_rss_anon_kib\":" (str oa) ",\"open_rss_file_kib\":" (str of)
+                        ",\"open_vm_hwm_kib\":" (str oh) ",\"after_rss_anon_kib\":" (str aa)
+                        ",\"after_vm_hwm_kib\":" (str ah)
+                        ",\"exact_parity_ok\":" (if ex-ok "true" "false")
+                        ",\"shared_pk_score_parity_ok\":" (if spok "true" "false") "}"))
+            0))))))
+
+(run-arm)
