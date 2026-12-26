@@ -1862,6 +1862,8 @@
         ("Hopper sm_90a Pure-Alien PTX emitters & host suite (test-hopper-soc)" "gpu/hopper" "m30_hopper_sm90a_pure_aln_test" ok)
         ("Hopper sm_90a Batch 2 Pure-Alien PTX emitters (30 entries) & C-ABI guards" "gpu/hopper" "m31_hopper_batch2_pure_aln_test" ok)
         ("Hopper sm_90a Batch 1 Pure-Alien PTX emitters (43 entries) & C-ABI guards" "gpu/hopper" "m32_hopper_batch1_pure_aln_test" ok)
+        ("Hopper sm_90a + Blackwell sm_10* + Grace readiness: ptxas zero-spill, mock guards and FA4 CG2 shapes"
+         "gpu/hopper" "m15_hopper_blackwell_readiness_test" "M15_HOPPER_BLACKWELL_READINESS_PASSED")
         ("AlienFSM sm_80 Pure-Alien PTX 7.0 emitters (4 entries) & C-ABI guards" "llm" "m33_fsm_cuda_pure_aln_test" ok)
         ("AlienAudio-GPU sm_80/sm_90a Pure-Alien PTX 8.5 emitters (60/61 entries)" "llm/multimodal" "m34_audio_gpu_ptx_test" ok)
         ("AlienEmbed sm_80 Pure-Alien PTX 7.0 emitters (32 entries) & 3-slot C-ABI" "llm" "m34_embed_cuda_pure_aln_test" ok)

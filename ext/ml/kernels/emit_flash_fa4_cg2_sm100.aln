@@ -142,10 +142,6 @@
   (def- cg2-tmem-st-x16 ((taddr any) (ty sym) (ra str)) -> (list any)
     (cg/c-tcgen05-st 16 taddr (cg2-ra-gets ty ra 0 16)))
 
-  ;; Stores 8 TMEM words from reg-array ra[0..7] of type ty.
-  (def- cg2-tmem-st-x8 ((taddr any) (ty sym) (ra str)) -> (list any)
-    (cg/c-tcgen05-st 8 taddr (cg2-ra-gets ty ra 0 8)))
-
   ;; Emits cluster-wide barrier.cluster.arrive.aligned + barrier.cluster.wait.aligned.
   (def- cg2-cluster-sync () -> (list any)
     (cg/c-seq (list (cg/c-barrier-cluster 'arrive) (cg/c-barrier-cluster 'wait))))
@@ -227,9 +223,30 @@
            (list (cg/c-mbar-arrive-tx-cluster mb-cta0 (cg/c-lit 'u32 16384))
                  (cg/c-tma-load-3d-cg2 sdst tmv d-off k0-e bkh-e mb-cta0)))))))
 
+  ;; Launch constants below are rebuilt at each use site from kernel params and special registers. Holding them
+  ;; in named registers across the consumer loop costs ptxas 13.5 a 16 B stack frame at the 208-register cap.
+
+  ;; Number of 512-row Q work rows per (B, Hq) pair: ceil(Sq / 512).
+  (def- cg2-nqp-e () -> any
+    (cg/c-binop 'i32 'shr (cg/c-binop 'i32 'add (cg/c-var 'i32 "Sq") (cg/c-lit 'i32 511)) (cg/c-lit 'u32 9)))
+
+  ;; GQA group count Hq / Hkv.
+  (def- cg2-groups-e () -> any (cg/c-binop 'i32 'div (cg/c-var 'i32 "Hq") (cg/c-var 'i32 "Hkv")))
+
+  ;; Total (batch, head) pairs B * Hq.
+  (def- cg2-bh-tot-e () -> any (cg/c-binop 'i32 'mul (cg/c-var 'i32 "B") (cg/c-var 'i32 "Hq")))
+
+  ;; Number of 2-CTA clusters in the launch grid.
+  (def- cg2-nclusters-e () -> any
+    (cg/c-cast 'i32 'u32 (cg/c-binop 'u32 'shr (cg/c-coord 'gdim-x) (cg/c-lit 'u32 1))))
+
+  ;; Index of this 2-CTA cluster in the launch grid.
+  (def- cg2-cid-e () -> any
+    (cg/c-cast 'i32 'u32 (cg/c-binop 'u32 'shr (cg/c-coord 'bid-x) (cg/c-lit 'u32 1))))
+
   ;; Computes balanced causal pair-shift LPT cluster work index for wave.
   (def- cg2-wave-widx ((wave-e any)) -> any
-    (let* ((ncl (cg/c-var 'i32 "nclusters")) (cid (cg/c-var 'i32 "cid"))
+    (let* ((ncl (cg2-nclusters-e)) (cid (cg2-cid-e))
            (caus (cg/c-var 'i32 "causal")) (sh (cg/c-var 'i32 "sh"))
            (base-c (cg/c-select 'i32 (cg/c-cmp 'gt 'i32 sh (cg/c-lit 'i32 0))
                                 (cg/c-binop 'i32 'rem
@@ -245,8 +262,8 @@
   ;; Decodes 512-row cluster work item widx into existing i32 vars wb, wh, wkh, wq0, wnt0, wnt1, wnt.
   (def- cg2-decode-work ((widx-e any)) -> (list any)
     (let ((hq (cg/c-var 'i32 "Hq")) (sq (cg/c-var 'i32 "Sq")) (sk (cg/c-var 'i32 "Sk"))
-          (caus (cg/c-var 'i32 "causal")) (nqp (cg/c-var 'i32 "nqp"))
-          (grps (cg/c-var 'i32 "groups")) (bht (cg/c-var 'i32 "bh_tot"))
+          (caus (cg/c-var 'i32 "causal")) (nqp (cg2-nqp-e))
+          (grps (cg2-groups-e)) (bht (cg2-bh-tot-e))
           (wq0 (cg/c-var 'i32 "wq0")))
       (cg/c-seq
         (list
@@ -671,8 +688,6 @@
                           (list
                             (cg/c-if (cg/c-cmp 'gt 'i32 nt0 (cg/c-lit 'i32 0))
                               (list (cg/c-mbar-wait (mb-at 0) (cg/c-binop 'u32 'bit-and w0 (cg/c-lit 'u32 1)))) nil)
-                            (cg/c-if (cg/c-cmp 'gt 'i32 nt1 (cg/c-lit 'i32 0))
-                              (list (cg/c-mbar-wait (mb-at 16) (cg/c-binop 'u32 'bit-and w1 (cg/c-lit 'u32 1)))) nil)
                             (cg/c-mbar-wait (cg/c-binop 'u32 'add (mb-at mb-kf) ks8) kph)
                             (cg/c-if (cg/c-cmp 'gt 'i32 nt0 (cg/c-lit 'i32 0))
                               (list (qk-fn (cg/c-binop 'u32 'add tb (cg/c-lit 'u32 256)) (sm-at 0) sk-cur)
@@ -681,7 +696,8 @@
                                       (list (cg2-commit-both (mb-at 8))) nil))
                               nil)
                             (cg/c-if (cg/c-cmp 'gt 'i32 nt1 (cg/c-lit 'i32 0))
-                              (list (qk-fn (cg/c-binop 'u32 'add tb (cg/c-lit 'u32 384)) (sm-at s-q1) sk-cur)
+                              (list (cg/c-mbar-wait (mb-at 16) (cg/c-binop 'u32 'bit-and w1 (cg/c-lit 'u32 1)))
+                                    (qk-fn (cg/c-binop 'u32 'add tb (cg/c-lit 'u32 384)) (sm-at s-q1) sk-cur)
                                     (cg2-commit-both (mb-at (fx+ mb-s0 8)))
                                     (cg/c-if (cg/c-cmp 'eq 'i32 nt1 (cg/c-lit 'i32 1))
                                       (list (cg2-commit-both (mb-at 24))) nil))
@@ -702,97 +718,104 @@
             nil))
         nil)))
 
-  ;; Emits one 32-element softmax exp2 + pack + TMEM store block for CG2 consumer WG.
-  (def- cg2-pack-block ((fp8p bool) (sra str) (tmem-dst any)) -> (list any)
+  ;; Emits one 32-element softmax exp2 + pack into pq[pq-base..] with 4-way sum ILP.
+  (def- cg2-pack-into ((fp8p bool) (sra str) (pq-base i64)) -> (list any)
     (let ((sl2 (cg/c-var 'f32 "sl2")) (la0 (cg/c-var 'f32 "la0"))
           (la1 (cg/c-var 'f32 "la1")) (la2 (cg/c-var 'f32 "la2")) (la3 (cg/c-var 'f32 "la3")))
       (if fp8p
-        (let ((nm (cg/c-var 'f32 "neg_m")))
-          (cg/c-seq
-            (list
-              (cg2-unroll-n 8
-                (lambda ((j i64))
-                  (cg/c-seq
-                    (list
-                      (cg/c-let "ea0" 'f32 (cg2-exp2 (cg/c-fma 'f32 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 sra (fx* 4 j)) nm) sl2 (cg/c-lit 'f32 7.0))))
-                      (cg/c-let "ea1" 'f32 (cg2-exp2 (cg/c-fma 'f32 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 sra (fx+ (fx* 4 j) 1)) nm) sl2 (cg/c-lit 'f32 7.0))))
-                      (cg/c-let "ea2" 'f32 (cg2-exp2 (cg/c-fma 'f32 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 sra (fx+ (fx* 4 j) 2)) nm) sl2 (cg/c-lit 'f32 7.0))))
-                      (cg/c-let "ea3" 'f32 (cg2-exp2 (cg/c-fma 'f32 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 sra (fx+ (fx* 4 j) 3)) nm) sl2 (cg/c-lit 'f32 7.0))))
-                      (cg/c-set "la0" 'f32 (cg/c-binop 'f32 'add la0 (cg/c-var 'f32 "ea0")))
-                      (cg/c-set "la1" 'f32 (cg/c-binop 'f32 'add la1 (cg/c-var 'f32 "ea1")))
-                      (cg/c-set "la2" 'f32 (cg/c-binop 'f32 'add la2 (cg/c-var 'f32 "ea2")))
-                      (cg/c-set "la3" 'f32 (cg/c-binop 'f32 'add la3 (cg/c-var 'f32 "ea3")))
-                      (cg/c-ra-set "pq" 'u32 j (cg2-pack-e4m3x4 (cg/c-var 'f32 "ea0") (cg/c-var 'f32 "ea1")
-                                                                   (cg/c-var 'f32 "ea2") (cg/c-var 'f32 "ea3")))))))
-              (cg2-tmem-st-x8 tmem-dst 'u32 "pq"))))
+        (let* ((nm (cg/c-var 'f32 "neg_m"))
+               (exp-at (lambda ((k i64))
+                         (cg2-exp2 (cg/c-fma 'f32 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 sra k) nm)
+                                             sl2 (cg/c-lit 'f32 7.0))))))
+          (cg2-unroll-n 8
+            (lambda ((j i64))
+              (cg/c-seq
+                (list
+                  (cg/c-let "ea0" 'f32 (exp-at (fx* 4 j)))
+                  (cg/c-let "ea1" 'f32 (exp-at (fx+ (fx* 4 j) 1)))
+                  (cg/c-let "ea2" 'f32 (exp-at (fx+ (fx* 4 j) 2)))
+                  (cg/c-let "ea3" 'f32 (exp-at (fx+ (fx* 4 j) 3)))
+                  (cg/c-set "la0" 'f32 (cg/c-binop 'f32 'add la0 (cg/c-var 'f32 "ea0")))
+                  (cg/c-set "la1" 'f32 (cg/c-binop 'f32 'add la1 (cg/c-var 'f32 "ea1")))
+                  (cg/c-set "la2" 'f32 (cg/c-binop 'f32 'add la2 (cg/c-var 'f32 "ea2")))
+                  (cg/c-set "la3" 'f32 (cg/c-binop 'f32 'add la3 (cg/c-var 'f32 "ea3")))
+                  (cg/c-ra-set "pq" 'u32 (fx+ pq-base j)
+                               (cg2-pack-e4m3x4 (cg/c-var 'f32 "ea0") (cg/c-var 'f32 "ea1")
+                                                (cg/c-var 'f32 "ea2") (cg/c-var 'f32 "ea3"))))))))
         (let ((nmm (cg/c-var 'f32 "neg_mm")))
-          (cg/c-seq
-            (list
-              (cg2-unroll-n 16
-                (lambda ((j i64))
-                  (cg/c-seq
-                    (list
-                      (cg/c-let "ea" 'f32 (cg2-exp2 (cg/c-fma 'f32 (cg/c-ra-get 'f32 sra (fx* 2 j)) sl2 nmm)))
-                      (cg/c-let "eb" 'f32 (cg2-exp2 (cg/c-fma 'f32 (cg/c-ra-get 'f32 sra (fx+ (fx* 2 j) 1)) sl2 nmm)))
-                      (cg/c-set "la0" 'f32 (cg/c-binop 'f32 'add la0 (cg/c-var 'f32 "ea")))
-                      (cg/c-set "la1" 'f32 (cg/c-binop 'f32 'add la1 (cg/c-var 'f32 "eb")))
-                      (cg/c-ra-set "pq" 'u32 j (cg/c-pack-bf16x2 (cg/c-var 'f32 "ea") (cg/c-var 'f32 "eb")))))))
-              (cg2-tmem-st-x16 tmem-dst 'u32 "pq")))))))
+          (cg2-unroll-n 16
+            (lambda ((j i64))
+              (let ((sa (if (fx= (fxand j 1) 0) "la0" "la2"))
+                    (sb (if (fx= (fxand j 1) 0) "la1" "la3")))
+                (cg/c-seq
+                  (list
+                    (cg/c-let "ea" 'f32 (cg2-exp2 (cg/c-fma 'f32 (cg/c-ra-get 'f32 sra (fx* 2 j)) sl2 nmm)))
+                    (cg/c-let "eb" 'f32 (cg2-exp2 (cg/c-fma 'f32 (cg/c-ra-get 'f32 sra (fx+ (fx* 2 j) 1)) sl2 nmm)))
+                    (cg/c-set sa 'f32 (cg/c-binop 'f32 'add (cg/c-var 'f32 sa) (cg/c-var 'f32 "ea")))
+                    (cg/c-set sb 'f32 (cg/c-binop 'f32 'add (cg/c-var 'f32 sb) (cg/c-var 'f32 "eb")))
+                    (cg/c-ra-set "pq" 'u32 (fx+ pq-base j)
+                                 (cg/c-pack-bf16x2 (cg/c-var 'f32 "ea") (cg/c-var 'f32 "eb"))))))))))))
 
-  ;; Emits streaming online softmax + conditional O rescale + cluster P arrive for one KV tile.
+  ;; Masks a 32-element score block at k0 + k-off against lim_k (in-place in sra).
+  (def- cg2-mask-block ((sra str) (k-off i64)) -> (list any)
+    (let ((k0 (cg/c-var 'i32 "k0")) (lim (cg/c-var 'i32 "lim_k")) (ninf (cg/c-var 'f32 "ninf")))
+      (cg2-unroll-n 32
+        (lambda ((j i64))
+          (cg/c-if (cg/c-cmp 'ge 'i32 (cg/c-binop 'i32 'add k0 (cg/c-lit 'i32 (fx+ k-off j))) lim)
+            (list (cg/c-ra-set sra 'f32 j ninf)) nil)))))
+
+  ;; Reduces a 32-element score block in sra into running max var mx-var.
+  (def- cg2-max-block ((sra str) (mx-var str)) -> (list any)
+    (cg2-unroll-n 32
+      (lambda ((j i64))
+        (cg/c-set mx-var 'f32 (cg/c-binop 'f32 'max-nan (cg/c-var 'f32 mx-var) (cg/c-ra-get 'f32 sra j))))))
+
+  ;; Emits 3-block resident streaming online softmax (5 TMEM ld, 2 coalesced TMEM st) for one KV tile.
   (def- cg2-consumer-tile ((fp8p bool)) -> (list any)
     (let ((diff-lim (if fp8p 1.75 12.0))
           (pstride (if fp8p 8 16))
           (ts (cg/c-var 'u32 "tmem_s")) (to (cg/c-var 'u32 "tmem_o"))
           (ninf (cg/c-var 'f32 "ninf")) (mrow (cg/c-var 'f32 "m_row")) (lrow (cg/c-var 'f32 "l_row"))
           (sl2 (cg/c-var 'f32 "sl2")) (k0 (cg/c-var 'i32 "k0"))
-          (qb (cg/c-var 'i32 "q_base")) (blk (cg/c-var 'i32 "blk")))
+          (st-half (lambda ((taddr any))
+                     (if fp8p
+                       (cg2-tmem-st-x16 taddr 'u32 "pq")
+                       (cg2-tmem-st-x32 taddr 'u32 "pq")))))
       (cg/c-seq
         (list
           (cg/c-let "k0" 'i32 (cg/c-binop 'i32 'shl (cg/c-var 'i32 "ti") (cg/c-lit 'u32 7)))
           (cg/c-mbar-wait (cg/c-var 'u32 "mb_s_full") (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "s_step") (cg/c-lit 'u32 1)))
           (cg/c-tcgen05-fence 'after)
-          (cg2-tmem-ld-x32 ts "s0")
           (cg/c-let "full" 'bool
-                    (cg/c-binop 'bool 'bit-and
-                                (cg/c-binop 'bool 'bit-and (cg/c-cmp 'le 'i32 (cg/c-binop 'i32 'add k0 (cg/c-lit 'i32 128)) (cg/c-var 'i32 "Sk"))
-                                            (cg/c-cmp 'le 'i32 (cg/c-binop 'i32 'add qb (cg/c-lit 'i32 128)) (cg/c-var 'i32 "Sq")))
-                                (cg/c-binop 'bool 'bit-or (cg/c-cmp 'eq 'i32 (cg/c-var 'i32 "causal") (cg/c-lit 'i32 0))
-                                            (cg/c-cmp 'le 'i32 (cg/c-binop 'i32 'add k0 (cg/c-lit 'i32 127)) qb))))
-          (cg/c-let "lim_k" 'i32
-                    (cg/c-select 'i32 (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "qi") (cg/c-var 'i32 "Sq"))
-                                 (cg/c-select 'i32 (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "causal") (cg/c-lit 'i32 0))
-                                              (cg/c-binop 'i32 'min (cg/c-binop 'i32 'add (cg/c-var 'i32 "qi") (cg/c-lit 'i32 1)) (cg/c-var 'i32 "Sk"))
-                                              (cg/c-var 'i32 "Sk"))
-                                 (cg/c-lit 'i32 0)))
+                    (cg/c-cmp 'le 'i32 (cg/c-binop 'i32 'add k0 (cg/c-lit 'i32 128)) (cg/c-var 'i32 "k_full_hi")))
           (cg/c-let "mx0" 'f32 mrow) (cg/c-let "mx1" 'f32 ninf)
+          (cg/c-let "mx2" 'f32 ninf) (cg/c-let "mx3" 'f32 ninf)
+          ;; Pass 1: load blocks 0,1,2,3 keeping s0=blk0, s1=blk1, st=blk3 resident (only blk2 reloads in Pass 2).
+          (cg2-tmem-ld-x32 ts "s0")
+          (cg2-tmem-ld-x32 (cg/c-binop 'u32 'add ts (cg/c-lit 'u32 32)) "s1")
           (cg/c-if (cg/c-var 'bool "full")
             (list
-              (cg2-unroll-n 32 (lambda ((j i64)) (cg/c-set "mx0" 'f32 (cg/c-binop 'f32 'max-nan (cg/c-var 'f32 "mx0") (cg/c-ra-get 'f32 "s0" j)))))
-              (cg/c-for "blk" 'i32 (cg/c-lit 'i32 1) (cg/c-lit 'i32 4) (cg/c-lit 'i32 1)
-                (list
-                  (cg2-tmem-ld-x32 (cg/c-binop 'u32 'add ts (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 blk) (cg/c-lit 'u32 5))) "st")
-                  (cg2-unroll-n 32 (lambda ((j i64)) (cg/c-set "mx1" 'f32 (cg/c-binop 'f32 'max-nan (cg/c-var 'f32 "mx1") (cg/c-ra-get 'f32 "st" j))))))))
+              (cg2-max-block "s0" "mx0")
+              (cg2-max-block "s1" "mx1")
+              (cg2-tmem-ld-x32 (cg/c-binop 'u32 'add ts (cg/c-lit 'u32 64)) "st")
+              (cg2-max-block "st" "mx2")
+              (cg2-tmem-ld-x32 (cg/c-binop 'u32 'add ts (cg/c-lit 'u32 96)) "st")
+              (cg2-max-block "st" "mx3"))
             (list
-              (cg2-unroll-n 32
-                (lambda ((j i64))
-                  (cg/c-seq
-                    (list
-                      (cg/c-if (cg/c-cmp 'ge 'i32 (cg/c-binop 'i32 'add k0 (cg/c-lit 'i32 j)) (cg/c-var 'i32 "lim_k"))
-                        (list (cg/c-ra-set "s0" 'f32 j ninf)) nil)
-                      (cg/c-set "mx0" 'f32 (cg/c-binop 'f32 'max-nan (cg/c-var 'f32 "mx0") (cg/c-ra-get 'f32 "s0" j)))))))
-              (cg/c-for "blk" 'i32 (cg/c-lit 'i32 1) (cg/c-lit 'i32 4) (cg/c-lit 'i32 1)
-                (list
-                  (cg2-tmem-ld-x32 (cg/c-binop 'u32 'add ts (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 blk) (cg/c-lit 'u32 5))) "st")
-                  (cg/c-let "bk" 'i32 (cg/c-binop 'i32 'add k0 (cg/c-binop 'i32 'shl blk (cg/c-lit 'u32 5))))
-                  (cg2-unroll-n 32
-                    (lambda ((j i64))
-                      (cg/c-seq
-                        (list
-                          (cg/c-if (cg/c-cmp 'ge 'i32 (cg/c-binop 'i32 'add (cg/c-var 'i32 "bk") (cg/c-lit 'i32 j)) (cg/c-var 'i32 "lim_k"))
-                            (list (cg/c-ra-set "st" 'f32 j ninf)) nil)
-                          (cg/c-set "mx1" 'f32 (cg/c-binop 'f32 'max-nan (cg/c-var 'f32 "mx1") (cg/c-ra-get 'f32 "st" j)))))))))))
-          (cg/c-let "mc" 'f32 (cg/c-binop 'f32 'max-nan (cg/c-var 'f32 "mx0") (cg/c-var 'f32 "mx1")))
+              (cg2-mask-block "s0" 0)
+              (cg2-max-block "s0" "mx0")
+              (cg2-mask-block "s1" 32)
+              (cg2-max-block "s1" "mx1")
+              (cg2-tmem-ld-x32 (cg/c-binop 'u32 'add ts (cg/c-lit 'u32 64)) "st")
+              (cg2-mask-block "st" 64)
+              (cg2-max-block "st" "mx2")
+              (cg2-tmem-ld-x32 (cg/c-binop 'u32 'add ts (cg/c-lit 'u32 96)) "st")
+              (cg2-mask-block "st" 96)
+              (cg2-max-block "st" "mx3")))
+          (cg/c-let "mc" 'f32
+                    (cg/c-binop 'f32 'max-nan
+                                (cg/c-binop 'f32 'max-nan (cg/c-var 'f32 "mx0") (cg/c-var 'f32 "mx1"))
+                                (cg/c-binop 'f32 'max-nan (cg/c-var 'f32 "mx2") (cg/c-var 'f32 "mx3"))))
           (cg/c-let "alpha" 'f32 (cg/c-lit 'f32 1.0))
           (cg/c-if (cg/c-cmp 'eq 'f32 mrow ninf)
             (list (cg/c-set "m_row" 'f32 (cg/c-var 'f32 "mc")))
@@ -818,19 +841,18 @@
           (cg/c-set "l_row" 'f32 (cg/c-binop 'f32 'mul lrow (cg/c-var 'f32 "alpha")))
           (cg/c-let "la0" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "la1" 'f32 (cg/c-lit 'f32 0.0))
           (cg/c-let "la2" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "la3" 'f32 (cg/c-lit 'f32 0.0))
-          (cg2-pack-block fp8p "s0" ts)
-          (cg/c-for "blk" 'i32 (cg/c-lit 'i32 1) (cg/c-lit 'i32 4) (cg/c-lit 'i32 1)
-            (list
-              (cg2-tmem-ld-x32 (cg/c-binop 'u32 'add ts (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'i32 blk) (cg/c-lit 'u32 5))) "st")
-              (cg/c-if (cg/c-unop 'bool 'not (cg/c-var 'bool "full"))
-                (list
-                  (cg/c-let "bk2" 'i32 (cg/c-binop 'i32 'add k0 (cg/c-binop 'i32 'shl blk (cg/c-lit 'u32 5))))
-                  (cg2-unroll-n 32
-                    (lambda ((j i64))
-                      (cg/c-if (cg/c-cmp 'ge 'i32 (cg/c-binop 'i32 'add (cg/c-var 'i32 "bk2") (cg/c-lit 'i32 j)) (cg/c-var 'i32 "lim_k"))
-                        (list (cg/c-ra-set "st" 'f32 j ninf)) nil))))
-                nil)
-              (cg2-pack-block fp8p "st" (cg/c-binop 'u32 'add ts (cg/c-binop 'u32 'mul (cg/c-cast 'u32 'i32 blk) (cg/c-lit 'u32 pstride))))))
+          ;; Pass 2 half 0: pack resident blk0 (s0) + blk1 (s1) -> coalesced TMEM store cols 0..31 (BF16) / 0..15 (FP8).
+          (cg2-pack-into fp8p "s0" 0)
+          (cg2-pack-into fp8p "s1" pstride)
+          (st-half ts)
+          ;; Pass 2 half 1: reload blk2 (cols 64..95, disjoint from half-0 store) into s0, pair with resident blk3 (st).
+          (cg2-tmem-ld-x32 (cg/c-binop 'u32 'add ts (cg/c-lit 'u32 64)) "s0")
+          (cg/c-if (cg/c-unop 'bool 'not (cg/c-var 'bool "full"))
+            (list (cg2-mask-block "s0" 64))
+            nil)
+          (cg2-pack-into fp8p "s0" 0)
+          (cg2-pack-into fp8p "st" pstride)
+          (st-half (cg/c-binop 'u32 'add ts (cg/c-lit 'u32 (fx* 2 pstride))))
           (cg/c-set "l_row" 'f32
                     (cg/c-binop 'f32 'add lrow
                                 (cg/c-binop 'f32 'add (cg/c-binop 'f32 'add (cg/c-var 'f32 "la0") (cg/c-var 'f32 "la1"))
@@ -840,6 +862,12 @@
           (cg/c-tcgen05-fence 'before)
           (cg/c-mbar-arrive-cluster (cg/c-var 'u32 "mb_p_full0"))
           (cg/c-set "s_step" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "s_step") (cg/c-lit 'u32 1)))))))
+
+  ;; Number of KV rows visible to Q row q-e: causal ? min(q-e + 1, Sk) : Sk.
+  (def- cg2-klim-e ((q-e any)) -> any
+    (cg/c-select 'i32 (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "causal") (cg/c-lit 'i32 0))
+                 (cg/c-binop 'i32 'min (cg/c-binop 'i32 'add q-e (cg/c-lit 'i32 1)) (cg/c-var 'i32 "Sk"))
+                 (cg/c-var 'i32 "Sk")))
 
   ;; Emits consumer warp groups WG0 & WG1 (warps 0..7, setmaxnreg.inc 208) for CG2 forward.
   (def- cg2-consumer-wg ((fp8p bool) (bshdp bool) (k-stgs i64) (v-stgs i64)) -> (list any)
@@ -876,6 +904,15 @@
                                         (cg/c-binop 'i32 'add (cg/c-var 'i32 "wq0") (cg/c-binop 'i32 'shl wg (cg/c-lit 'u32 8)))
                                         (cg/c-cast 'i32 'u32 (cg/c-binop 'u32 'shl cta (cg/c-lit 'u32 7)))))
                   (cg/c-let "qi" 'i32 (cg/c-binop 'i32 'add (cg/c-var 'i32 "q_base") (cg/c-var 'i32 "ltid")))
+                  (cg/c-let "lim_k" 'i32
+                            (cg/c-select 'i32 (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "qi") (cg/c-var 'i32 "Sq"))
+                                         (cg2-klim-e (cg/c-var 'i32 "qi")) (cg/c-lit 'i32 0)))
+                  (cg/c-let "k_full_hi" 'i32
+                            (cg/c-select 'i32
+                                         (cg/c-cmp 'le 'i32
+                                                   (cg/c-binop 'i32 'add (cg/c-var 'i32 "q_base") (cg/c-lit 'i32 128))
+                                                   (cg/c-var 'i32 "Sq"))
+                                         (cg2-klim-e (cg/c-var 'i32 "q_base")) (cg/c-lit 'i32 0)))
                   (cg/c-let "m_row" 'f32 ninf) (cg/c-let "l_row" 'f32 (cg/c-lit 'f32 0.0))
                   (cg/c-for "ti" 'i32 (cg/c-lit 'i32 0) (cg/c-var 'i32 "nt_my") (cg/c-lit 'i32 1)
                     (list (cg2-consumer-tile fp8p)))
@@ -962,8 +999,9 @@
           (list (cg/csmem-extern "fa4_dyn_smem" 128))
           (list
             (cg/c-reg-array "s0" 'f32 32)
+            (cg/c-reg-array "s1" 'f32 32)
             (cg/c-reg-array "st" 'f32 32)
-            (cg/c-reg-array "pq" 'u32 (if fp8p 8 16))
+            (cg/c-reg-array "pq" 'u32 (if fp8p 16 32))
             (cg/c-let "raw_sa" 'u32 (cg/c-smem-base "fa4_dyn_smem"))
             (cg/c-let "sm" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'add (cg/c-var 'u32 "raw_sa") (cg/c-lit 'u32 1023)) (cg/c-lit 'u32 4294966272)))
             (cg/c-let "mb_base" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm") (cg/c-lit 'u32 mb-off)))
@@ -983,22 +1021,25 @@
             (cg2-cluster-sync)
             (cg/c-tcgen05-fence 'after)
             (cg/c-let "tmem_base" 'u32 (cg/c-ld 'u32 'shared (mb-at 512)))
-            (cg/c-let "nqp" 'i32 (cg/c-binop 'i32 'shr (cg/c-binop 'i32 'add (cg/c-var 'i32 "Sq") (cg/c-lit 'i32 511)) (cg/c-lit 'u32 9)))
-            (cg/c-let "groups" 'i32 (cg/c-binop 'i32 'div (cg/c-var 'i32 "Hq") (cg/c-var 'i32 "Hkv")))
-            (cg/c-let "bh_tot" 'i32 (cg/c-binop 'i32 'mul (cg/c-var 'i32 "B") (cg/c-var 'i32 "Hq")))
-            (cg/c-let "nwork" 'i32 (cg/c-binop 'i32 'mul (cg/c-var 'i32 "bh_tot") (cg/c-var 'i32 "nqp")))
-            (cg/c-let "nclusters" 'i32 (cg/c-cast 'i32 'u32 (cg/c-binop 'u32 'shr (cg/c-coord 'gdim-x) (cg/c-lit 'u32 1))))
-            (cg/c-let "cid" 'i32 (cg/c-cast 'i32 'u32 (cg/c-binop 'u32 'shr (cg/c-coord 'bid-x) (cg/c-lit 'u32 1))))
-            (cg/c-let "nwaves" 'i32 (cg/c-binop 'i32 'div (cg/c-binop 'i32 'add (cg/c-var 'i32 "nwork") (cg/c-binop 'i32 'sub (cg/c-var 'i32 "nclusters") (cg/c-lit 'i32 1))) (cg/c-var 'i32 "nclusters")))
+            (cg/c-let "nwork" 'i32 (cg/c-binop 'i32 'mul (cg2-bh-tot-e) (cg2-nqp-e)))
+            (cg/c-let "nwaves" 'i32
+                      (cg/c-binop 'i32 'div
+                                  (cg/c-binop 'i32 'add (cg/c-var 'i32 "nwork")
+                                              (cg/c-binop 'i32 'sub (cg2-nclusters-e) (cg/c-lit 'i32 1)))
+                                  (cg2-nclusters-e)))
             (cg/c-let "sh" 'i32
-                      (cg/c-select 'i32
-                                   (cg/c-binop 'bool 'bit-and
-                                               (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "causal") (cg/c-lit 'i32 0))
-                                                           (cg/c-cmp 'gt 'i32 (cg/c-var 'i32 "bh_tot") (cg/c-var 'i32 "nclusters")))
-                                               (cg/c-binop 'bool 'bit-and (cg/c-cmp 'le 'i32 (cg/c-var 'i32 "nqp") (cg/c-lit 'i32 8))
-                                                           (cg/c-cmp 'ge 'i32 (cg/c-var 'i32 "nclusters") (cg/c-lit 'i32 8))))
-                                   (cg/c-binop 'i32 'sub (cg/c-binop 'i32 'shr (cg/c-var 'i32 "nclusters") (cg/c-lit 'u32 1)) (cg/c-lit 'i32 2))
-                                   (cg/c-lit 'i32 0)))
+                      (cg/c-select
+                        'i32
+                        (cg/c-binop 'bool 'bit-and
+                                    (cg/c-binop 'bool 'bit-and
+                                                (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "causal") (cg/c-lit 'i32 0))
+                                                (cg/c-cmp 'gt 'i32 (cg2-bh-tot-e) (cg2-nclusters-e)))
+                                    (cg/c-binop 'bool 'bit-and
+                                                (cg/c-cmp 'le 'i32 (cg2-nqp-e) (cg/c-lit 'i32 8))
+                                                (cg/c-cmp 'ge 'i32 (cg2-nclusters-e) (cg/c-lit 'i32 8))))
+                        (cg/c-binop 'i32 'sub (cg/c-binop 'i32 'shr (cg2-nclusters-e) (cg/c-lit 'u32 1))
+                                    (cg/c-lit 'i32 2))
+                        (cg/c-lit 'i32 0)))
             (cg/c-let "wb" 'i32 (cg/c-lit 'i32 0)) (cg/c-let "wh" 'i32 (cg/c-lit 'i32 0))
             (cg/c-let "wkh" 'i32 (cg/c-lit 'i32 0)) (cg/c-let "wq0" 'i32 (cg/c-lit 'i32 0))
             (cg/c-let "wnt0" 'i32 (cg/c-lit 'i32 0)) (cg/c-let "wnt1" 'i32 (cg/c-lit 'i32 0))
