@@ -65,20 +65,20 @@
   - GPU GBDT: **3.05x-218.22x** faster training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, multi-task `T=4/8`) and **11.60x-73.60x** faster 100-tree inference ([oblivious](../bench/ml/results_a100_gbdt_oblivious.json), [leaf-wise](../bench/ml/results/results_a100_gbdt_hist_leafwise.json), [multi-task](../bench/ml/results/results_a100_gbdt_multitask.json)).
   - Multi-task fused BCE & Focal loss+grad: **2.00x-3.35x** faster than PyTorch CG (**14.61x-31.44x** vs eager; [`results_a100_recsys_loss.json`](../bench/ml/results/results_a100_recsys_loss.json)).
   - 4-GPU A100-80GB sharded HSTU + giant TBE (`AllToAllV` overlap): **1.21x+** HSTU ranking inference and sharded training ([`results_4gpu_hstu_tbe_oss.json`](../bench/ml/results/results_4gpu_hstu_tbe_oss.json)).
-- **Provisional Hopper H100 (`sm_90a`) full-stack RecSys & oblivious GBDT ([all 17 cells](benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards), [design](designs/ml/alien-p1b-recsys-gbdt-sm90a-design.md)):**
-  - **At a Glance (vs PyTorch `torch.compile` + CUDA Graph, the fastest PyTorch arm in every cell):**
-    - Overall: **3.57x** faster geometric mean, `17/17` wins.
-    - [6-kernel pipeline](../bench/ml/recsys/results_h100_recsys_fullstack.json): **1.12x-1.99x** serving, **1.51x-1.64x** training.
-    - [9-module pipeline](../bench/ml/recsys/results_h100_recsys_fullstack_v2.json): **1.24x-1.98x** serving, **1.32x-1.53x** training.
-    - [Oblivious GBDT](../bench/ml/recsys/results_h100_gbdt_oblivious.json): **3.52x-29.18x** training, **7.88x-11.49x** 100-tree inference. These cells lift the overall mean; the `10` pipeline cells alone average **1.53x**.
-  - **Absolute latency:**
-    - 6-kernel: **65.0-155.7 us** serving (`B=16-256`), **575.5-828.1 us** training (`B=128-256`).
-    - 9-module: **96.5-249.9 us** serving (`B=16-128`), **623.3-865.6 us** training (`B=32-64`).
-    - GBDT: **1.11-29.34 ms** per tree (`100k-5M` rows), **52.0-251.4 us** inference (`100k-1M` rows).
-  - **Limits:**
-    - The baseline is an offline-host PyTorch `2.17.0a0` alpha build with no verified public PyPI wheel. Results stay provisional until rerun on a pinned wheel.
-    - The `torch.compile` harness is not checked in. The checked-in PyTorch scripts cover eager and manual CUDA Graph only.
-    - The same files report A100 wins in `17/17` cells (**3.36x** geometric mean), but omit the PyTorch A100 latencies, so those ratios cannot be recomputed. They are separate from the A100-40GB / PyTorch `2.8.0+cu128` results above.
+- **Certified Hopper H100 (`sm_90a`) and Ampere A100-80GB (`sm_80`) full-stack RecSys & oblivious GBDT vs public PyPI PyTorch `2.11.0+cu128` ([all 17 cells per GPU](benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards), [design](designs/ml/alien-p1b-recsys-gbdt-sm90a-design.md)):**
+  - **At a Glance (vs fastest successful measured PyTorch `2.11.0+cu128` arm per cell across Eager, Manual CUDA Graph, and `torch.compile+CUDAGraph`; `allow_tf32 = False`, `CG_PATCH = 0`, aligned timed trajectories; numerical parity verified on all 34 cells: 100% of parameter gradients across the 8 RecSys training cells, logits on all 12 RecSys serving cells, first-tree splits/leaves on all 10 GBDT training cells, and 100-tree scores on all 4 GBDT inference cells):**
+    - H100 (`sm_90a`, 95 GiB usable): **2.61x** faster overall geometric mean (`16/17` wins; `10` RecSys cells alone **10/10** wins, **1.33x** geomean).
+      - [6-kernel pipeline](../bench/ml/recsys/results_h100_recsys_fullstack.json): **1.09x-1.78x** serving, **1.36x-1.44x** training (all 14/14 parameter grads verified; **1.42x** geomean).
+      - [9-module pipeline](../bench/ml/recsys/results_h100_recsys_fullstack_v2.json): **1.07x-1.56x** serving, **1.05x-1.29x** training (true `BSHD <-> BHSD` HSTU permutes, BF16 TensorCore HSTU in PyTorch, all 17/17 parameter grads + pure out-of-place AdamW verified over aligned `t=0 -> t=40` steps; **1.25x** geomean).
+      - [Oblivious GBDT](../bench/ml/recsys/results_h100_gbdt_oblivious.json): **4.40x-26.45x** training (eager plan, aligned `preds = -1.5` window, `feats_exact=true`, `bins_exact=true`), **0.73x** (`N=100k`, PyTorch unchunked `torch.compile+CG` wins on H100) and **1.31x** (`N=1M`) 100-tree inference on non-constant metadata (`scores_max_abs = 1e-6`; **6.81x** geomean, `6/7` wins).
+    - A100-80GB (`sm_80`, 79 GiB usable / 80 GB nominal; separate from the historical A100-40GB / PyTorch `2.8.0+cu128` results above): **2.62x** faster overall geometric mean (`16/17` wins; `10` RecSys cells **9/10** wins, **1.31x** geomean): [6-kernel](../bench/ml/recsys/results_a100_80gb_recsys_fullstack.json) **1.37x** (`5/5`), [9-module](../bench/ml/recsys/results_a100_80gb_recsys_fullstack_v2.json) **1.25x** (`4/5`; `B=32` train `0.91x` with `CG_PATCH=0`), [GBDT](../bench/ml/recsys/results_a100_80gb_gbdt_oblivious.json) **7.06x** (`7/7`).
+  - **Absolute H100 latency:**
+    - 6-kernel: **55.5-147.4 us** serving (`B=16-256`), **619.6-901.4 us** training (`B=128-256`).
+    - 9-module: **92.9-256.0 us** serving (`B=16-128`), **770.8-994.7 us** training (`B=32-64`).
+    - GBDT: **0.92-27.80 ms** per tree (`100k-5M` rows), **78.6-377.0 us** inference (`100k-1M` rows).
+  - **Reproducibility & gates:**
+    - Driven end-to-end by [`bench/ml/recsys/bench_p1b_abba_cert.py`](../bench/ml/recsys/bench_p1b_abba_cert.py) (3 paired interleaved rounds `A1-B1-B2-A2-A3-B3`, `CG_PATCH=0`, bit-reproducible binaries pinned byte-for-byte across both GPUs, requires `>= 2` unthrottled CPU cores for lock-free IPC, `active_handles = 0`).
+    - Dual CUDA 12.8 & 13.0 `ptxas -O3 -v` 172/172 pass on `cert_m45` + 24/24 across all 6 benchmark helper kernels (0 warnings, 0 stack, 0 spills); Gate M `--smoke 1 --no-cgraph 1`, `CG_PATCH=0`: A100 16/16 4-tool 0/0/0/0 across `cert_m45` and all three smoke drivers; H100 `cert_m45` + `bench_gbdt` 4-tool 0/0/0/0, `bench_fs1`/`bench_fs2` `memcheck=0, racecheck=0` (H100 `synccheck` fails inside `libcublasLt.so.12`, H100 `initcheck` reports unresolved `alien_rc_cross_fwd_none_bf16+0x550` reads downstream of `LT_GEMM_ACC`; 4/4 fail-closed traps on both GPUs).
 - **Provisional dual-GPU tabular, leaf-wise GBDT and multi-task GBDT ([all cells, evidence and limits](benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards), [design](designs/ml/alien-p1b-tabular-gbdt-sm90a-design.md)):**
   - These three suites are separate from the full-stack and oblivious GBDT result above. Do not combine their means.
   - **At a Glance (geometric mean vs the fastest of three PyTorch arms per cell, `7` cells per suite):**

@@ -66,10 +66,13 @@ The pure Alien updater checks 266 outputs in this checkout. Its main pass covers
     [`bench/ml/results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json),
     [`bench/ml/results/results_a100_fp8_quant_fused.json`](../bench/ml/results/results_a100_fp8_quant_fused.json),
     [`bench/ml/results/results_a100_recsys_fused_ln.json`](../bench/ml/results/results_a100_recsys_fused_ln.json).
-  - Alien-ML H100 full-stack RecSys & GBDT (provisional, with embedded A100 latencies and ratios):
+  - Alien-ML H100 & A100-80GB full-stack RecSys & GBDT (certified vs public PyPI PyTorch `2.11.0+cu128`):
     [`bench/ml/recsys/results_h100_recsys_fullstack.json`](../bench/ml/recsys/results_h100_recsys_fullstack.json),
     [`bench/ml/recsys/results_h100_recsys_fullstack_v2.json`](../bench/ml/recsys/results_h100_recsys_fullstack_v2.json),
-    [`bench/ml/recsys/results_h100_gbdt_oblivious.json`](../bench/ml/recsys/results_h100_gbdt_oblivious.json).
+    [`bench/ml/recsys/results_h100_gbdt_oblivious.json`](../bench/ml/recsys/results_h100_gbdt_oblivious.json),
+    [`bench/ml/recsys/results_a100_80gb_recsys_fullstack.json`](../bench/ml/recsys/results_a100_80gb_recsys_fullstack.json),
+    [`bench/ml/recsys/results_a100_80gb_recsys_fullstack_v2.json`](../bench/ml/recsys/results_a100_80gb_recsys_fullstack_v2.json),
+    [`bench/ml/recsys/results_a100_80gb_gbdt_oblivious.json`](../bench/ml/recsys/results_a100_80gb_gbdt_oblivious.json).
   - Alien-ML H100 and A100 tabular, leaf-wise GBDT and multi-task GBDT (provisional):
     [`bench/ml/results/h100/results_h100_tabular.json`](../bench/ml/results/h100/results_h100_tabular.json),
     [`bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json`](../bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json),
@@ -1468,8 +1471,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
         - Of the 45 cells, 20 use pure Alien GEMMs, 13 use Alien dequantization with cuBLASLt and 12 use cuBLASLt BF16. All attention and epilogue kernels use Alien.
     - Provisional offline-host PyTorch captures (`benchmark_status: "provisional_offline_host_pytorch"`, quarantined pending rerun against a pinned public PyPI PyTorch wheel on an internet-connected GPU host):
       - Hopper RecSys ([`results_h100_recsys.json`](../bench/ml/results/results_h100_recsys.json)): **43/43 WIN (100.0%)**, `0` ties, `0` Active WIP (`32` cells `>= 1.03x`, `11` cells `1.00x-1.03x`).
-      - Hopper full-stack RecSys and oblivious GBDT ([6-kernel](../bench/ml/recsys/results_h100_recsys_fullstack.json), [9-module](../bench/ml/recsys/results_h100_recsys_fullstack_v2.json), [GBDT](../bench/ml/recsys/results_h100_gbdt_oblivious.json)): **17/17 WIN**. These JSON files have no `benchmark_status` field; they are listed here because they use the same unverified `2.17.0a0` alpha build. Per-cell results follow the A100-40GB 9-module entry below.
-      - Dual-GPU [tabular](../bench/ml/results/h100/results_h100_tabular.json), [leaf-wise GBDT](../bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json) and [multi-task GBDT](../bench/ml/results/h100/results_h100_gbdt_multitask.json): faster medians in all `21` cells on each GPU. These files also use `2.17.0a0` and have no `benchmark_status` field. Per-cell results follow the full-stack entry below.
+      - Dual-GPU [tabular](../bench/ml/results/h100/results_h100_tabular.json), [leaf-wise GBDT](../bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json) and [multi-task GBDT](../bench/ml/results/h100/results_h100_gbdt_multitask.json): faster medians in all `21` cells on each GPU. These files also use `2.17.0a0` and have no `benchmark_status` field. Per-cell results follow the certified full-stack entry below.
       - Pure-Alien A100 core ML kernels ([`results_a100_p1b_pure_aln.json`](../bench/ml/results/results_a100_p1b_pure_aln.json)): **51/54 WIN**, `3` ties, `0` Active WIP; Hopper PR1 ops ([`results_h100_pr1_ops.json`](../bench/ml/results_h100_pr1_ops.json)): **23/24 WIN**, `1` tie, `0` Active WIP.
   - **[AlienDW-GPU Pure-Alien `.aln -> PTX` matrix](designs/ml/alien-dw-pure-aln-gpu-design.md) (A100 `sm_80` and H100 `sm_90`, provisional):**
     - At a Glance (relative gains across both GPUs):
@@ -1734,76 +1736,39 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
 - **Single-GPU A100-40GB 9-Module Full-Stack RecSys v2 (`HSTU` + `SwiGLU` + `AdamW` in 1 CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)):**
   - Serving (`L=64`): `B=16` **218.0 us** (`73.4k req/s`, **1.85x** CG, **5.07x** eager), `B=64` **409.1 us** (`156.4k req/s`, **1.82x** CG, **2.68x** eager), and `B=128` **588.0 us** (`217.7k req/s`, **2.13x** CG, **2.27x** eager).
   - Full training (`L=64` + fused AdamW): `B=32` **1,235.2 us** (`1.66M cands/s`, **1.43x** CG, **4.27x** eager) and `B=64` **2,033.4 us** (`2.01M cands/s`, **1.35x** CG, **2.80x** eager; **0** PyTorch wins across all 5 cells).
-- **Provisional H100 (`sm_90a`) and A100 (`sm_80`) full-stack RecSys and oblivious GBDT refresh (`17` cells per GPU vs PyTorch `2.17.0a0`; [design](designs/ml/alien-p1b-recsys-gbdt-sm90a-design.md)):**
-  - **At a Glance (geometric mean vs the fastest PyTorch arm, `torch.compile` + CUDA Graph in every H100 cell):**
-    - H100: **3.57x** faster over `17/17` wins (**1.12x-29.18x** per cell).
-      - 6-kernel pipeline: **1.53x** (`5` cells).
-      - 9-module pipeline: **1.53x** (`5` cells).
-      - Oblivious GBDT: **12.04x** (`7` cells). These cells lift the overall mean; the `10` pipeline cells alone average **1.53x**.
-    - H100 vs the other PyTorch arms: **5.90x** vs manual CUDA Graph and **8.85x** vs eager.
-    - A100, from reported ratios only: **3.36x** faster over `17/17` wins (**1.26x-22.36x** per cell; `1.45x`, `1.45x` and `11.16x` by suite).
-  - **Evidence and limits:**
-    - Raw data: [6-kernel](../bench/ml/recsys/results_h100_recsys_fullstack.json), [9-module](../bench/ml/recsys/results_h100_recsys_fullstack_v2.json) and [GBDT](../bench/ml/recsys/results_h100_gbdt_oblivious.json) JSON. Each latency is the median of three interleaved ABBA rounds.
-    - H100 speedups are recomputed from the recorded Alien and PyTorch medians.
-    - A100 speedups cannot be recomputed. The JSON files embed the Alien A100 latency and the ratio, but not the PyTorch A100 latency or the A100 host and software versions.
-    - PyTorch `2.17.0a0` is an alpha build from an offline host, with its build suffix removed. No matching public PyPI wheel has been verified, so all `34` results stay provisional until rerun on a pinned public wheel.
-    - The checked-in PyTorch scripts named in the JSON time eager and manual CUDA Graph only. The `torch.compile` + CUDA Graph harness is not checked in, so that column cannot yet be reproduced from this repository.
-    - Training `p50` and `p99` fields repeat the median and are not tail-latency measurements.
-    - No charts cover these files. The `ml-recsys-full-*`, `ml-recsys-full2-*` and `ml-tabular-{5,6}` charts below are generated by [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln) from the separate A100-40GB / PyTorch `2.8.0+cu128` captures. Do not mix the two sets of ratios.
-  - **6-kernel pipeline (`L=20`, `26` tables, `8` tasks, `BF16`; H100 baseline is `torch.compile` + CUDA Graph):**
-    - Serve `B=16`:
-      - H100: **65.0 us** vs `72.8 us`, **1.12x** faster (1.54x vs manual CUDA Graph, 5.11x vs eager)
-      - A100: **105.2 us**, reported **1.295x** faster
-    - Serve `B=64`:
-      - H100: **79.6 us** vs `120.0 us`, **1.51x** faster (2.02x vs manual CUDA Graph, 4.20x vs eager)
-      - A100: **154.2 us**, reported **1.618x** faster
-    - Serve `B=256`:
-      - H100: **155.7 us** vs `310.0 us`, **1.99x** faster (2.39x vs manual CUDA Graph, 2.62x vs eager)
-      - A100: **321.1 us**, reported **1.745x** faster
-    - Train `B=128`:
-      - H100: **575.5 us** vs `867.4 us`, **1.51x** faster (1.67x vs manual CUDA Graph, 2.35x vs eager)
-      - A100: **988.3 us**, reported **1.336x** faster
-    - Train `B=256`:
-      - H100: **828.1 us** vs `1.36 ms`, **1.64x** faster (1.80x vs manual CUDA Graph, 1.99x vs eager)
-      - A100: **1.62 ms**, reported **1.311x** faster
-  - **9-module pipeline (`L=64`, HSTU + SwiGLU, AdamW in training, `BF16`; same baseline):**
-    - Serve `B=16`:
-      - H100: **96.5 us** vs `119.7 us`, **1.24x** faster (1.98x vs manual CUDA Graph, 5.83x vs eager)
-      - A100: **167.3 us**, reported **1.263x** faster
-    - Serve `B=64`:
-      - H100: **165.4 us** vs `278.0 us`, **1.68x** faster (2.29x vs manual CUDA Graph, 3.31x vs eager)
-      - A100: **324.4 us**, reported **1.651x** faster
-    - Serve `B=128`:
-      - H100: **249.9 us** vs `494.1 us`, **1.98x** faster (2.63x vs manual CUDA Graph, 2.93x vs eager)
-      - A100: **518.3 us**, reported **1.833x** faster
-    - Train `B=32`:
-      - H100: **623.3 us** vs `824.5 us`, **1.32x** faster (1.67x vs manual CUDA Graph, 3.79x vs eager)
-      - A100: **1.01 ms**, reported **1.278x** faster
-    - Train `B=64`:
-      - H100: **865.6 us** vs `1.33 ms`, **1.53x** faster (1.86x vs manual CUDA Graph, 2.83x vs eager)
-      - A100: **1.60 ms**, reported **1.330x** faster
-  - **Oblivious GBDT (`F=128`, depth `6`; same baseline; Alien trains with an eager plan and infers with a CUDA Graph):**
-    - Train one tree, `N=100k`, `32` bins:
-      - H100: **1.11 ms** vs `3.92 ms`, **3.52x** faster (5.11x vs manual CUDA Graph, 5.39x vs eager)
-      - A100: **2.08 ms**, reported **3.593x** faster
-    - Train one tree, `N=500k`, `32` bins:
-      - H100: **3.84 ms** vs `40.57 ms`, **10.57x** faster (14.07x vs manual CUDA Graph, 14.45x vs eager)
-      - A100: **6.97 ms**, reported **9.454x** faster
-    - Train one tree, `N=1M`, `32` bins:
-      - H100: **6.61 ms** vs `118.07 ms`, **17.87x** faster (23.99x vs manual CUDA Graph, 24.46x vs eager)
-      - A100: **11.68 ms**, reported **15.653x** faster
-    - Train one tree, `N=5M`, `32` bins:
-      - H100: **29.34 ms** vs `856.29 ms`, **29.18x** faster (53.19x vs manual CUDA Graph, 52.75x vs eager)
-      - A100: **50.88 ms**, reported **22.364x** faster
-    - Train one tree, `N=1M`, `64` bins:
-      - H100: **6.83 ms** vs `142.25 ms`, **20.83x** faster (26.86x vs manual CUDA Graph, 27.29x vs eager)
-      - A100: **12.05 ms**, reported **18.199x** faster
-    - Infer `100` trees, `N=100k`:
-      - H100: **52.0 us** vs `410.1 us`, **7.88x** faster (123.73x vs manual CUDA Graph, 377.88x vs eager)
-      - A100: **70.9 us**, reported **10.907x** faster
-    - Infer `100` trees, `N=1M`:
-      - H100: **251.4 us** vs `2.89 ms`, **11.49x** faster (50.66x vs manual CUDA Graph, 76.44x vs eager)
-      - A100: **428.1 us**, reported **9.116x** faster
+- **Certified H100 (`sm_90a`) and A100-80GB (`sm_80`) full-stack RecSys and oblivious GBDT (`17` cells per GPU vs public PyPI PyTorch `2.11.0+cu128`; [design](designs/ml/alien-p1b-recsys-gbdt-sm90a-design.md)):**
+  - **At a Glance (unrounded geometric mean vs the fastest successful measured PyTorch `2.11.0+cu128` arm per cell across Eager, Manual CUDA Graph, and `torch.compile + CUDAGraph`; `allow_tf32 = False`, `CG_PATCH = 0`, aligned timed trajectories):**
+    - H100 (`sm_90a`, 95 GiB usable, 132 SMs): **2.6070x** faster over `16/17` wins (**0.726x-26.450x** per cell).
+      - 6-kernel pipeline: **1.4159x** (`5/5` wins, all 14/14 parameter gradients verified on non-uniform weights).
+      - 9-module pipeline: **1.2512x** (`5/5` wins, true `BSHD <-> BHSD` HSTU permutes, BF16 TensorCore HSTU in PyTorch, all 17/17 parameter gradients + pure out-of-place AdamW verified over aligned `t=0 -> t=40` steps).
+      - Oblivious GBDT: **6.8111x** (`6/7` wins; eager plan on train over aligned `preds = -1.5` window with `feats_exact=true`/`bins_exact=true`; CUDA Graph on infer vs unchunked all-100-trees PyTorch on non-constant metadata, where PyTorch wins `N=100k` at `0.726x`). The `10` pipeline cells alone average **1.3310x** (`10/10` wins).
+    - A100-80GB (`sm_80`, 79 GiB usable / 80 GB nominal, 108 SMs): **2.6200x** faster over `16/17` wins (**0.913x-22.023x** per cell; `1.3692x` `5/5`, `1.2503x` `4/5` with `B=32` train `0.913x`, and `7.0649x` `7/7` by suite; `10` pipeline cells average **1.3084x** `9/10`).
+  - **Evidence and scope:**
+    - Raw H100 JSON: [6-kernel](../bench/ml/recsys/results_h100_recsys_fullstack.json), [9-module](../bench/ml/recsys/results_h100_recsys_fullstack_v2.json), [GBDT](../bench/ml/recsys/results_h100_gbdt_oblivious.json).
+    - Raw A100-80GB JSON: [6-kernel](../bench/ml/recsys/results_a100_80gb_recsys_fullstack.json), [9-module](../bench/ml/recsys/results_a100_80gb_recsys_fullstack_v2.json), [GBDT](../bench/ml/recsys/results_a100_80gb_gbdt_oblivious.json).
+    - Reproducible runner & reducer: [`bench/ml/recsys/bench_p1b_abba_cert.py`](../bench/ml/recsys/bench_p1b_abba_cert.py) (3 paired interleaved rounds `A1-B1-B2-A2-A3-B3`, live `cg_patch = 0` verified across all 3 rounds on every cell, bit-reproducible binaries pinned byte-for-byte across both GPUs, requires `>= 2` unthrottled CPU cores for lock-free IPC, `active_handles = 0`, strict fail-closed Round-1 parity verified on every cell; superseded stalled remote H100 runs disclosed in the design doc).
+    - Training rows omit `alien_p50_us`/`alien_p99_us` (only serve cells sample per-iteration tail latency).
+    - These PyPI `2.11.0+cu128` scorecards are separate from the historical A100-40GB / PyTorch `2.8.0+cu128` JSONs (`bench/ml/results_a100_*.json`) rendered by [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln) in the `ml-recsys-full-*`, `ml-recsys-full2-*`, and `ml-tabular-{5,6}` charts below.
+  - **6-kernel pipeline (`L=20`, `26` tables, `8` tasks, `BF16`; baseline is fastest measured PyTorch `2.11.0+cu128` arm):**
+    - Serve `B=16`: H100 **55.48 us** vs `60.55 us` (**1.091x**); A100-80GB **92.50 us** vs `130.46 us` (**1.410x**).
+    - Serve `B=64`: H100 **68.09 us** vs `102.06 us` (**1.499x**); A100-80GB **140.58 us** vs `204.77 us` (**1.457x**).
+    - Serve `B=256`: H100 **147.40 us** vs `261.93 us` (**1.777x**); A100-80GB **297.52 us** vs `561.96 us` (**1.889x**).
+    - Train `B=128`: H100 **619.58 us** vs `843.26 us` (**1.361x**); A100-80GB **1,183.33 us** vs `1,370.84 us` (**1.158x**).
+    - Train `B=256`: H100 **901.42 us** vs `1,296.55 us` (**1.438x**); A100-80GB **1,868.04 us** vs `1,999.63 us` (**1.070x**).
+  - **9-module pipeline (`L=64`, true `BSHD <-> BHSD` HSTU + SwiGLU, pure out-of-place AdamW in training over aligned `t=0 -> t=40`, `BF16`):**
+    - Serve `B=16`: H100 **92.88 us** vs `99.13 us` (**1.067x**); A100-80GB **159.25 us** vs `227.06 us` (**1.426x**).
+    - Serve `B=64`: H100 **166.66 us** vs `227.00 us` (**1.362x**); A100-80GB **322.91 us** vs `455.18 us` (**1.410x**).
+    - Serve `B=128`: H100 **256.00 us** vs `398.40 us` (**1.556x**); A100-80GB **518.44 us** vs `758.11 us` (**1.462x**).
+    - Train `B=32`: H100 **770.75 us** vs `810.65 us` (**1.052x**); A100-80GB **1,331.64 us** vs `1,215.91 us` (**0.913x**, PyTorch wins).
+    - Train `B=64`: H100 **994.70 us** vs `1,281.85 us` (**1.289x**); A100-80GB **1,900.73 us** vs `2,163.71 us` (**1.138x**).
+  - **Oblivious GBDT (`F=128`, depth `6`; Alien trains with eager plan `cgraph=0` over aligned `preds = -1.5` window and infers with CUDA Graph `cgraph=1`):**
+    - Train `N=100k, B=32`: H100 **0.92 ms** vs `4.03 ms` (**4.396x**); A100-80GB **1.65 ms** vs `9.05 ms` (**5.481x**).
+    - Train `N=500k, B=32`: H100 **3.36 ms** vs `42.82 ms` (**12.743x**); A100-80GB **6.13 ms** vs `68.56 ms` (**11.176x**).
+    - Train `N=1M, B=32`: H100 **6.06 ms** vs `126.58 ms` (**20.874x**); A100-80GB **10.05 ms** vs `188.10 ms` (**18.721x**).
+    - Train `N=5M, B=32`: H100 **27.80 ms** vs `735.20 ms` (**26.450x**); A100-80GB **46.10 ms** vs `1,015.28 ms` (**22.023x**).
+    - Train `N=1M, B=64`: H100 **6.38 ms** vs `147.13 ms` (**23.062x**); A100-80GB **10.85 ms** vs `221.32 ms` (**20.405x**).
+    - Infer `100` trees `N=100k`: H100 **78.61 us** vs `57.04 us` (**0.726x**, PyTorch wins); A100-80GB **90.38 us** vs `108.28 us` (**1.198x**).
+    - Infer `100` trees `N=1M`: H100 **377.04 us** vs `495.38 us` (**1.314x**); A100-80GB **630.18 us** vs `896.66 us` (**1.423x**).
 - **Provisional H100 (`sm_90a`) and A100 (`sm_80`) tabular, leaf-wise GBDT and multi-task GBDT (`7` cells per suite and GPU vs PyTorch `2.17.0a0`; [design](designs/ml/alien-p1b-tabular-gbdt-sm90a-design.md)):**
   - **At a Glance (geometric mean vs the fastest PyTorch arm in each cell; three separate suites, not one combined score):**
     - Tabular `PLE` / `NODE`:
