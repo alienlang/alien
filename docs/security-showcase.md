@@ -80,10 +80,10 @@ Across [`bench/verify/crypto/`](../bench/verify/crypto/), `AlienPrelude.lean` + 
   pre-hash guards, split-64 `TreeIdx` div/mod + `AlienNative` bridges, `bswap32_fx`, message ceilings,
   and CT 4-lane bit-packers; 11/11 live-mutant-bound), and `Asn1Der` (9: live `lib/asn1.aln` DER
   INTEGER canonical uniqueness & BIT STRING pad checks; 3/3 roots live-mutant-bound).
-- **Zero silent drift:** `make verify-crypto-lean` runs all 35 proof files (33 crypto files + 2 shared preludes) in parallel (`sh/run-parallel`), runs **11/11** live extraction drift checks (`check-*-extraction.aln --check`), runs **10/10** negative tamper checks confirming that hand-editing a single literal in an extracted Lean bridge fails the gate, and kills **60/60** live semantic mutants across all 14 outputs.
+- **Zero silent drift:** `make verify-crypto-lean` runs all 35 proof files (33 crypto files + 2 shared preludes) in parallel (`sh/run-parallel`), runs **11/11** live extraction drift checks (`check-*-extraction.aln --check`), runs **10/10** negative tamper checks confirming that hand-editing a single literal in an extracted Lean bridge fails the gate, and kills **80/80** live semantic mutants across all 14 outputs.
 
 ```bash
-# Run all 35 Lean 4.36.0 proof files (33 crypto + 2 preludes) in parallel + drift checks + tamper rejections + 60/60 live mutants:
+# Run all 35 Lean 4.36.0 proof files (33 crypto + 2 preludes) in parallel + drift checks + tamper rejections + 80/80 live mutants:
 VERIFY_JOBS=16 make verify-crypto-lean
 ```
 

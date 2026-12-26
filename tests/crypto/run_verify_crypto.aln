@@ -12,7 +12,7 @@
 ;;;      `#print axioms` per public theorem, 0 sorry), with 10 negative provenance tamper checks on hand-edited
 ;;;      Field25519, ML-DSA, P-256, ChaCha20/GHASH, TLS/QUIC, TLS/QUIC sans-I/O, Noise, SLH-DSA, ASN.1 DER, and
 ;;;      QUIC Key Update artifacts, 11 extraction drift checks (`check-{mldsa,p256,crypto,aes-poly,chacha-ghash,
-;;;      tls-quic,tls-sansio,noise,slhdsa,asn1-der,quic-ku}-extraction.aln --check`), and 60 live source semantic
+;;;      tls-quic,tls-sansio,noise,slhdsa,asn1-der,quic-ku}-extraction.aln --check`), and 80 live source semantic
 ;;;      mutants across 14 outputs (`test-crypto-mutants.aln`). Fails closed without `lean`.
 ;;;   2. `tests/run_pkg_test.aln crypto`: 20 zero-capability module compiles, crypto, codec memory/scale
 ;;;      bounds, scalar25519, ML-KEM, ML-DSA, HPKE/X-Wing, webauth JWKS, P-256, crypto_safe, crypto_stream,
@@ -566,7 +566,7 @@
              "[PASS] QuicKeyUpdateExtracted matches a fresh alien-lean extraction")
            (step-into "Live source mutations across all crypto extractions"
              (list runner "--lib-dir" "lib" "--lib-dir" "bench/verify" "bench/verify/crypto/test-crypto-mutants.aln")
-             "[PASS] crypto mutants: 60/60 killed across 14 outputs, 0 survived, 0 invalid")))))))
+             "[PASS] crypto mutants: 80/80 killed across 14 outputs, 0 survived, 0 invalid")))))))
 
 ;; Step 3 body for one extra suite: enforce its success marker or run the generic test modes.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)
