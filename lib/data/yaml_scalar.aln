@@ -968,7 +968,7 @@
                  (let (((sb !strbuf) (strbuf-push-byte! (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j) out)))
                    (scan-fast-dq-sb sb s (fx+ j 2) n)))))
             (t (values "" -1)))))))
-  ;; Escaped single-line single-quoted loop via 1-pass 16B SWAR find-sq-nl-swar (sb param 0, zero-copy freeze).
+  ;; Escaped single-line single-quoted loop via 1-pass 16B SWAR find-sq-nl-swar (sb param 0, zero-copy FBIP freeze).
   (def- scan-fast-sq-sb ((sb !strbuf) (s str) (p i64) (n i64)) -> (values str i64)
     (let ((j (find-sq-nl-swar s p n)))
       (if (or (fx>= j n) (not (fx= (byte s j) 39))) (values "" -1)
@@ -982,7 +982,7 @@
       (cond
         ((or (fx>= j n) (not (fx= (byte s j) 39))) (values "" -1))
         ((and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 39))
-         (scan-fast-sq-sb (strbuf-push-byte! (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j) 39) s (fx+ j 2) n))
+         (scan-fast-sq-sb (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start (fx+ j 1)) s (fx+ j 2) n))
         (t (values (sub s start j) (fx+ j 1))))))
   ;; Static 64-LF string for O(1) inline blank-line pushes without touching !strbuf in a user helper (keeps rt_fbip_strbuf_to_str!).
   (def- nls64 () -> str "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n")

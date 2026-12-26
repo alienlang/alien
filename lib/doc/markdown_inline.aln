@@ -722,12 +722,12 @@
   ;; ---------------------------------------------------------------------------
   ;; 1-pass flat inline token tape (itape) + inline u56/u32/u16 HTML emitter
   ;; ---------------------------------------------------------------------------
-  ;; Inline compile-time literal strbuf append: zero-call word stores (u16/u32/u56/u64) for 1..12 B HTML tags & entities.
+  ;; Inline compile-time literal strbuf append: zero-box fixnum stores (u16/u32/u56) for 1..9/11 B (zero rt_w1d_u64_to_val!).
   (defmacro push-lit! (sb lit)
     (let* ((n (length lit))
            (u16 (lambda (o) (+ (byte lit o) (* 256 (byte lit (+ o 1))))))
            (u32 (lambda (o) (+ (funcall u16 o) (* 65536 (funcall u16 (+ o 2))))))
-           (u64w (lambda (o) (list 'u64-or (funcall u32 o) (list 'u64-shl (funcall u32 (+ o 4)) 32)))))
+           (u56 (lambda (o) (+ (funcall u32 o) (* 4294967296 (+ (funcall u16 (+ o 4)) (* 65536 (byte lit (+ o 6)))))))))
       (cond
         ((<= n 0) sb)
         ((= n 1) (list 'strbuf-push-byte! sb (byte lit 0)))
@@ -736,12 +736,11 @@
         ((= n 4) (list 'strbuf-push-u32! sb (funcall u32 0)))
         ((= n 5) (list 'strbuf-push-byte! (list 'strbuf-push-u32! sb (funcall u32 0)) (byte lit 4)))
         ((= n 6) (list 'strbuf-push-u16! (list 'strbuf-push-u32! sb (funcall u32 0)) (funcall u16 4)))
-        ((= n 7) (list 'strbuf-push-u56! sb (+ (funcall u32 0) (* 4294967296 (+ (funcall u16 4) (* 65536 (byte lit 6)))))))
-        ((= n 8) (list 'strbuf-push-u64! sb (funcall u64w 0)))
-        ((= n 9) (list 'strbuf-push-byte! (list 'strbuf-push-u64! sb (funcall u64w 0)) (byte lit 8)))
-        ((= n 10) (list 'strbuf-push-u16! (list 'strbuf-push-u64! sb (funcall u64w 0)) (funcall u16 8)))
-        ((= n 11) (list 'strbuf-push-byte! (list 'strbuf-push-u16! (list 'strbuf-push-u64! sb (funcall u64w 0)) (funcall u16 8)) (byte lit 10)))
-        ((= n 12) (list 'strbuf-push-u32! (list 'strbuf-push-u64! sb (funcall u64w 0)) (funcall u32 8)))
+        ((= n 7) (list 'strbuf-push-u56! sb (funcall u56 0)))
+        ((= n 8) (list 'strbuf-push-byte! (list 'strbuf-push-u56! sb (funcall u56 0)) (byte lit 7)))
+        ((= n 9) (list 'strbuf-push-u16! (list 'strbuf-push-u56! sb (funcall u56 0)) (funcall u16 7)))
+        ((= n 10) (list 'strbuf-push-u16! (list 'strbuf-push-u32! (list 'strbuf-push-u32! sb (funcall u32 0)) (funcall u32 4)) (funcall u16 8)))
+        ((= n 11) (list 'strbuf-push-u32! (list 'strbuf-push-u56! sb (funcall u56 0)) (funcall u32 7)))
         (t (list 'strbuf-push-str! sb lit)))))
   ;; Escapes one HTML special byte (or emits literal byte) via single lean def- (keeps Wasm32 compact).
   (def- push-esc-b-m! ((sb !strbuf) (c i64)) -> !strbuf
@@ -955,7 +954,7 @@
              (let ((orig (i64-vec-ref bc (fx+ b 1))))
                (if (span-eq? s pos orig clen) b (fx- -3 clen)))
              -1))))))
-  ;; Applies adaptive budget update after bc-probe-ro (branchless store on hit avoids 64->63->64 mispredicts!).
+  ;; Applies adaptive budget update after bc-probe-ro (kept out-of-line so stream-blocks-loop stays compact in L1-I).
   (def- bc-apply-probe! ((bc !i64-vec) (res i64)) -> !i64-vec
     (cond ((fx>= res 0) (put bc 263 64))
           ((fx= res -1) bc)
@@ -989,11 +988,15 @@
   ;; Aborts the fast streaming pass with sentinel len=3 to trigger one-time O(N) fallback to md-to-html-full.
   (def- sb-bail3 ((sb !strbuf)) -> !strbuf
     (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-clear! sb) 0) 0) 0))
-  ;; 6-bit direct-mapped hash for normalized ref label slice s[r0..r1).
-  (def- ref-slice-hash ((s str) (r0 i64) (r1 i64)) -> i64
-    (let ((rlen (fx- r1 r0)))
-      (fxand (fx+ (fxshl (byte s (fx- r1 1)) 1)
-                  (fx+ (byte s r0) (fx+ (fxshl (byte s (fx+ r0 (fxshr rlen 1))) 3) rlen))) 63)))
+  ;; Inline pure-fixnum ASCII alphanumeric predicate avoiding cross-module doc.markdown_text/alnum-p calls on hot paths.
+  (defmacro ascii-alnum? (c)
+    `(let* ((__ac ,c) (__al (fxor __ac 32)))
+       (or (and (fx>= __al 97) (fx<= __al 122)) (and (fx>= __ac 48) (fx<= __ac 57)))))
+  ;; Inline 6-bit direct-mapped hash for normalized ref label slice s[r0..r1).
+  (defmacro ref-slice-hash (s r0 r1)
+    `(let* ((__rs ,s) (__r0 ,r0) (__r1 ,r1) (__rl (fx- __r1 __r0)))
+       (fxand (fx+ (fxshl (byte __rs (fx- __r1 1)) 1)
+                   (fx+ (byte __rs __r0) (fx+ (fxshl (byte __rs (fx+ __r0 (fxshr __rl 1))) 3) __rl))) 63)))
   ;; Pre-formats one `<a href="escaped-url"[ title="escaped-title"]>` string for a ref-def entry.
   (def- format-ref-open-tag ((url str) (title str)) -> str
     (let* (((sb !strbuf) (strbuf-new (fx+ 24 (fx+ (len url) (len title)))))
@@ -1101,7 +1104,7 @@
                                 ((s1 !strbuf) (if cln (push-span-fast! s0 s l1 h1) (push-esc-pwf! s0 s l1 h1))))
                            (stream-flat-body (push-lit! s1 "</code>") s lo hi (fx+ q 1) end allow-link? cfg))))))))
               ((fx= c 95)
-               (if (and (fx> j lo) (fx< (fx+ j 1) hi) (alnum-p (byte s (fx- j 1))) (alnum-p (byte s (fx+ j 1))))
+               (if (and (fx> j lo) (fx< (fx+ j 1) hi) (ascii-alnum? (byte s (fx- j 1))) (ascii-alnum? (byte s (fx+ j 1))))
                  (stream-flat-body (strbuf-push-byte! sb1 95) s lo hi (fx+ j 1) end allow-link? cfg)
                  (sb-bail3 sb1)))
               ((fx= c 33)
@@ -1311,16 +1314,16 @@
                  (stream-flat-inline (push-esc-b-m! sb1 (byte s (fx+ j 1))) s (fx+ j 2) hi lodc cfg)
                  (stream-flat-inline (strbuf-push-byte! sb1 92) s (fx+ j 1) hi lodc cfg)))
               ((fx= c 95)
-               (if (and (fx> j (fxand lodc 268435455)) (fx< (fx+ j 1) hi) (alnum-p (byte s (fx- j 1))) (alnum-p (byte s (fx+ j 1))))
+               (if (and (fx> j (fxand lodc 268435455)) (fx< (fx+ j 1) hi) (ascii-alnum? (byte s (fx- j 1))) (ascii-alnum? (byte s (fx+ j 1))))
                  (stream-flat-inline (strbuf-push-byte! sb1 95) s (fx+ j 1) hi lodc cfg)
                  (sb-bail3 sb1)))
               ((or (fx= c 34) (fx= c 39) (fx= c 62))
                (stream-flat-inline (push-esc-b-m! sb1 c) s (fx+ j 1) hi lodc cfg))
               (t (sb-bail3 sb1))))))))
-  ;; Dispatches inline slice s[lo..hi) at depth d to 6-GPR stream-flat-inline (sb param 0, compact Wasm32).
-  (def- emit-inline-at! ((sb !strbuf) (s str) (lo i64) (hi i64) (d i64) (cfg DirectCfg)) -> !strbuf
-    (let ((imd (directcfg-md cfg)))
-      (stream-flat-inline sb s lo hi (fxor lo (fxshl (if (fx>= d imd) 0 (if (fx< (fx+ d 1) imd) 2 1)) 28)) cfg)))
+  ;; Inline macro dispatching slice s[lo..hi) at depth d to 6-GPR stream-flat-inline (eliminates 2,875 wrapper calls).
+  (defmacro emit-inline-at! (sb s lo hi d cfg)
+    `(let ((__imd (directcfg-md ,cfg)) (__ilo ,lo) (__id ,d))
+       (stream-flat-inline ,sb ,s __ilo ,hi (fxor __ilo (fxshl (if (fx>= __id __imd) 0 (if (fx< (fx+ __id 1) __imd) 2 1)) 28)) ,cfg)))
   ;; Emits opening tag for inline tape tag 1/2/5/8/9 unchecked via single lean def-.
   (def- emit-open-fast! ((sb !strbuf) (tag i64) (c i64)) -> !strbuf
     (case tag
@@ -1427,7 +1430,9 @@
              (cond ((or (fx= b1 120) (fx= b1 88)) (values t 2 (fx+ lo 4)))
                    ((fx= b1 32) (values t 1 (fx+ lo 4)))
                    (t (extract-fast-task s lo ihi)))))
-          ((and (fx< lo ihi) (not (fx= (byte s lo) 91)) (fast-item-text-ok? s lo ihi))
+          ((and (fx< lo ihi) (let ((b0 (byte s lo))) (and (not (fx= b0 91))
+                                                          (or (let ((bl (fxor b0 32))) (and (fx>= bl 97) (fx<= bl 122)))
+                                                              (fast-item-text-ok? s lo ihi)))))
            (values t 0 lo))
           (t (extract-fast-task s lo ihi)))
         (if (not ok) (sb-bail3 sb)
@@ -1440,11 +1445,17 @@
       (if (fx< r0 need) (sb-bail3 sb)
         (let (((s1 !strbuf) (emit-inline-at! (push-lit! sb "<p>") s p phi 0 cfg)))
           (if (fx<= (strbuf-len s1) 3) s1 (push-lit! s1 "</p>\n"))))))
-  ;; Scans pure ASCII alnum/dash/underscore language tag in s[i..eol) for fast fence-open path; returns t when clean.
-  (def- clean-lang-tag? ((s str) (i i64) (eol i64)) -> bool
+  ;; Scalar inline ASCII alnum/dash/underscore tail check for language tags (zero cross-module alnum-p calls).
+  (def- clean-lang-tag-loop? ((s str) (i i64) (eol i64)) -> bool
     (if (fx>= i eol) t
       (let ((c (byte s i)))
-        (if (or (alnum-p c) (fx= c 45) (fx= c 95)) (clean-lang-tag? s (fx+ i 1) eol) nil))))
+        (if (or (ascii-alnum? c) (fx= c 45) (fx= c 95)) (clean-lang-tag-loop? s (fx+ i 1) eol) nil))))
+  ;; Scans pure ASCII alnum/dash/underscore language tag in s[i..eol) via 4-byte pure-i64 SWAR lowercase fast path.
+  (def- clean-lang-tag? ((s str) (i i64) (eol i64)) -> bool
+    (if (and (fx= (fx- eol i) 4)
+             (let ((w (bytes-u32-at s i)))
+               (fx= (fxand (fxor w (fxor (fx+ w 84215045) (fxxor (fx+ w 522133279) 2155905152))) 2155905152) 0)))
+      t (clean-lang-tag-loop? s i eol)))
   ;; Parses an ATX heading ('#') or single-line blockquote ('>') line into (values ok lo hi d mtag tag tc).
   (def- parse-h-or-bq ((s str) (p i64) (eol i64) (nxt i64) (n i64) (ch i64) (cfg DirectCfg))
     -> (values i64 i64 i64 i64 i64 i64 i64)
@@ -1459,8 +1470,9 @@
   ;; Fast zero-d-eol suffix probe from lo0 for col-0 ATX heading ('#') or blockquote ('>'), returning (values hit sp).
   (def- probe-pfx-bc ((bc &i64-vec) (s str) (lo0 i64) (n i64) (mt i64) (cfg DirectCfg)) -> (values i64 i64)
     (if (or (fx<= (i64-vec-ref bc 263) 0) (fx>= lo0 n)
-            (let ((b (byte s lo0))) (or (fx= b 32) (fx= b 9)))
-            (and (fx= mt 7) (not (fast-item-text-ok? s lo0 n))))
+            (let ((b (byte s lo0))) (or (fx= b 32) (fx= b 9)
+                                        (and (fx= mt 7) (let ((bl (fxor b 32))) (not (and (fx>= bl 97) (fx<= bl 122))))
+                                             (not (fast-item-text-ok? s lo0 n))))))
       (values -1 0)
       (let* ((sp0 (find-colon-sp-clean s lo0 (if (fx< (fx+ lo0 36) (fx- n 1)) (fx+ lo0 36) (fx- n 1)) (directcfg-clut cfg)))
              (hb (if (fx> sp0 lo0) (bc-probe-ro bc s sp0 n mt nil) -1)))
@@ -1534,10 +1546,10 @@
               ((fx= (byte s (fx- b 1)) 32) b)
               (t (find-sp-lbrk s (fx+ b 1) hi))))))
   ;; Finds leading clean prefix + single-backtick code span followed by space in s[p..phi); returns (p2 | cln<<27 | (j-p)<<28) or -1.
-  (def- find-para-lead ((s str) (p i64) (phi i64)) -> i64
+  (def- find-para-lead ((s str) (p i64) (phi i64) (clut str)) -> i64
     (if (or (fx< (fx- phi p) 100) (fx>= (fx- phi p) 4096) (fx= (byte s p) 33)) -1
       (let* ((jlim (if (fx< (fx+ p 32) phi) (fx+ p 32) phi))
-             (j (scan-clean-lut s p jlim (flat-clean-lut))))
+             (j (scan-clean-lut s p jlim clut)))
         (if (and (fx< (fx+ j 2) phi) (fx= (byte s j) 96) (not (fx= (byte s (fx+ j 1)) 96)))
           (let* ((qlim (if (fx< (fx+ j 48) phi) (fx+ j 48) phi))
                  (pk (scan-code-end s (fx+ j 1) qlim 1)))
@@ -1607,9 +1619,10 @@
                 (_cend (if (fx= ,tag 1) ,nxt _nx))
                 ((_bc1 !i64-vec) (if _can (bc-put-if! ,bc ,s _sp _cend ,mtag _o0 (fx- _s2l _o0) 0) (bc-put-if! ,bc ,s _sp ,hi ,mtag _o0 0 0))))
            (stream-blocks-loop _s2 ,s _nx 0 _bc1 ,cfg)))))
-  ;; Macro emitting a standalone paragraph via open-ended bcache clause probe + single plain fallback.
-  (defmacro sbl-para-fast! (s pos p eol nxt n sb bc cfg)
-    `(let* ((_bon (fx> (i64-vec-ref ,bc 263) 0)) (_phi (d-hws-bwd ,s ,p ,eol)) (_lpk (if _bon (find-para-lead ,s ,p _phi) -1))
+  ;; Macro emitting a standalone paragraph via open-ended bcache clause probe + single plain fallback (skips lead probe on '!' & redundant bc-put on col-0 collision).
+  (defmacro sbl-para-fast! (s pos p eol nxt n sb bc cfg skip-put)
+    `(let* ((_bon (fx> (i64-vec-ref ,bc 263) 0)) (_phi (d-hws-bwd ,s ,p ,eol))
+            (_lpk (if (and _bon (fx< ,p _phi) (not (fx= (byte ,s ,p) 33))) (find-para-lead ,s ,p _phi (directcfg-clut ,cfg)) -1))
             (_p2 (if (fx>= _lpk 0) (fxand _lpk 134217727) -1))
             (_cln (and (fx>= _lpk 0) (fx= (fxand (fxshr _lpk 27) 1) 1)))
             (_j (if (fx>= _lpk 0) (fx+ ,p (fxshr _lpk 28)) -1))
@@ -1638,8 +1651,8 @@
          (t
           (let* ((_p0 (strbuf-len ,sb)) ((_sp !strbuf) (emit-para-line! ,sb ,s ,p _phi ,cfg)) (_spl (strbuf-len _sp)))
             (if (fx<= _spl 3) _sp
-              (let* ((_isb (and _bon (fx< ,nxt ,n) (fx= (byte ,s ,nxt) 10) (fx> _spl _p0))) (_nx (if _isb (fx+ ,nxt 1) ,nxt))
-                     ((_bc1 !i64-vec) (if _isb (bc-put-if! _bc0 ,s ,pos _nx 1 _p0 (fx- _spl _p0) 0) _bc0)))
+              (let* ((_isb (and (fx< ,nxt ,n) (fx= (byte ,s ,nxt) 10))) (_nx (if _isb (fx+ ,nxt 1) ,nxt))
+                     ((_bc1 !i64-vec) (if (and _bon (not ,skip-put) _isb (fx> _spl _p0)) (bc-put-if! _bc0 ,s ,pos _nx 1 _p0 (fx- _spl _p0) 0) _bc0)))
                 (stream-blocks-loop _sp ,s _nx 0 _bc1 ,cfg))))))))
   ;; Out-of-line GFM table header helper (sb param 0, compact Wasm32).
   (def- emit-tbl-head! ((sb !strbuf) (s str) (p i64) (eol i64) (nc i64) (al i64) (tcells i64) (cfg DirectCfg)) -> !strbuf
@@ -1650,9 +1663,9 @@
         (sb-bail3 sb)
         (stream-table-row! (strbuf-push-str! sb "<table>\n<thead>\n<tr>\n") s p eol nc al 4 cfg))))
   ;; Macro dispatching single-line paragraph or GFM pipe table header inside stream-blocks-loop (bc updated before call -> PWF!).
-  (defmacro sbl-para-or-tbl! (s pos p eol nxt n sb bc cfg)
+  (defmacro sbl-para-or-tbl! (s pos p eol nxt n sb bc cfg skip-put)
     `(if (d-blank? ,s ,nxt ,n)
-       (sbl-para-fast! ,s ,pos ,p ,eol ,nxt ,n ,sb ,bc ,cfg)
+       (sbl-para-fast! ,s ,pos ,p ,eol ,nxt ,n ,sb ,bc ,cfg ,skip-put)
        (let* ((_eol2 (d-eol ,s ,nxt ,n)) (_p2 (if (and (fx< ,nxt _eol2) (fx= (byte ,s ,nxt) 32)) (d-skip-sp ,s (fx+ ,nxt 1) _eol2) ,nxt))
               (_ind2 (fx- _p2 ,nxt)))
          (if (or (fx> _ind2 3) (fx>= _p2 _eol2) (fx= (byte ,s _p2) 9)
@@ -1856,12 +1869,13 @@
                                   (bind (rok _r2) (try-scan-ref-def s p eol nxt n (directcfg-refs cfg))
                                     (if rok (let ((sr (fx+ (i64-vec-ref bc 269) 1))) (stream-blocks-loop sb s nxt 0 (put bc 269 sr) cfg))
                                       (stream-blocks-loop sb s pos (fx+ 65536 eol) bc cfg))))
-                                 (t (stream-blocks-loop sb s pos (fx+ 65536 eol) bc cfg)))))))))))))))
+                                 (t (stream-blocks-loop sb s pos (fxor (fx+ 65536 eol) (if (fx= b -2) 536870912 0)) bc cfg)))))))))))))))
         ((fx< mode 0) (sbl-table-step! s pos n sb mode bc cfg cap))
         ((fx>= mode 65536)
-         (let* ((eol (fx- mode 65536)) (nxt (if (fx< eol n) (fx+ eol 1) n))
+         (let* ((skip-put (not (fx= (fxand mode 536870912) 0)))
+                (eol (fx- (fxand mode 536870911) 65536)) (nxt (if (fx< eol n) (fx+ eol 1) n))
                 (p (if (fx= (byte s pos) 32) (d-skip-sp s (fx+ pos 1) eol) pos)))
-           (sbl-para-or-tbl! s pos p eol nxt n sb bc cfg)))
+           (sbl-para-or-tbl! s pos p eol nxt n sb bc cfg skip-put)))
         (t
          (let ((ch (fxand mode 255)) (sub-ch (fxshr mode 8)))
            (if (and (fx= sub-ch 0) (fx= (byte s pos) ch))
