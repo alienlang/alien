@@ -126,9 +126,10 @@
   / `MXCSR = 0x1F80` / ISA-probe bounds, RNN-VAD 480-pt FFT / LUT / Dense-GRU / cepstral-ring bounds, and
   binaural HRTF / STFT Phase-Vocoder / 3-band LR4 multiband latency invariants), and
   [`bench/verify/audio_rt/AdspPhase3.lean`](../bench/verify/audio_rt/AdspPhase3.lean) (31 frozen-contract
-  Init-only proofs covering `int8` `KConst` packing/unpacking, RNNoise/Opus `eBands`/Kaiser FIR
-  correspondence, Win64 COFF prologue invariants, 4-phase AVX2/NEON xcorr bounds, A64 Mach-O
-  `LC_BUILD_VERSION` minos encoding, and dual-slot hot-swap crossfade conservation).
+  Init-only proofs covering `int8` `KConst` packing/unpacking, RNNoise tensor and `eBands` bounds, Opus framing
+  and range-coder rules, Win64 COFF prologue and auditor rules, plugin and worklet event rules, and synthesizer
+  bounds). The last three files are handwritten models that use no shipped code. The reference suites under
+  [`tests/audio_rt/`](../tests/audio_rt/) check the same ground on the shipped code.
 - **Decoded object auditors**: every emitted x86-64 ELF64, AArch64 ELF64/Mach-O, and `wasm32` binary is decoded and checked fail-closed against a closed opcode allowlist, ABI frame/register invariants (`MXCSR = 0x1F80` + `vzeroupper` + zero red-zone on x86-64; `x18` untouched + `x29` frame records intact on AArch64), and slab/relocation bounds before bytes are returned.
 
 ## Built-In Node and Workload Catalog
