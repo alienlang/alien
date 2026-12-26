@@ -20,10 +20,19 @@
 (import result_io :as rio)
 (import sjson :as j)
 
+;; Messages to the main actor: a shutdown signal, or whether the final stats write succeeded.
+(data MainMsg
+  (GotSignal (sig i64))
+  (StAck (ok bool)))
+
+(data AcceptMsg
+  (StopAccept))
+
 (data StatsMsg
   (StConn)
   (StReqStart (wk i64) (t-ns i64))
-  (StReqEnd (wk i64) (t-ns i64) (bad-wire i64) (mt-t4 i64) (bad-mt i64) (plen i64)))
+  (StReqEnd (wk i64) (t-ns i64) (bad-wire i64) (mt-t4 i64) (bad-mt i64) (plen i64))
+  (StFlush (reply (pid MainMsg))))
 
 (struct SpanTimes
   (first-warm i64)
@@ -105,13 +114,17 @@
 
 ;; Stats actor tracking live connections, requests, per-workload peak concurrency, exact prefix
 ;; byte lengths, max_tokens checks, causal per-workload monotonic spans, and wire-contract violations.
-;; Writes stats-file whenever in-flight concurrency returns to 0 (zero burst distortion).
+;; Writes stats-file whenever in-flight concurrency returns to 0 (zero burst distortion), and again
+;; for the final flush the main actor asks for on shutdown. Each snapshot goes to a sibling
+;; temporary file first and renames over the old one, so a kill during the write leaves the last
+;; complete snapshot rather than a damaged one. True only when the rename succeeded.
 (def- flush-stats ((path str) (s StatsState)) -> bool (!fs !try)
   (if (equal path "")
     t
-    (let ((sp (statsstate-spans s)))
-      (xa-try (lambda () -> bool
-                (write-file path
+    (let* ((sp (statsstate-spans s))
+           (tmp (cat path ".tmp"))
+           (wr (xa-try (lambda () -> bool
+                (write-file tmp
                             (cat "{\"conns\":" (str (statsstate-conns s))
                                  ",\"reqs\":" (str (statsstate-reqs s))
                                  ",\"max_conc\":" (str (statsstate-max-c s))
@@ -144,8 +157,8 @@
                                  ",\"span_2k_ns\":" (str (span-diff (spantimes-first-2k sp) (spantimes-last-2k sp)))
                                  ",\"span_4k_ns\":" (str (span-diff (spantimes-first-4k sp) (spantimes-last-4k sp)))
                                  ",\"span_8k_ns\":" (str (span-diff (spantimes-first-8k sp) (spantimes-last-8k sp)))
-                                 ",\"span_mt_ns\":" (str (span-diff (spantimes-first-mt sp) (spantimes-last-mt sp))) "}\n"))))
-      t)))
+                                 ",\"span_mt_ns\":" (str (span-diff (spantimes-first-mt sp) (spantimes-last-mt sp))) "}\n"))))))
+      (if (and (eq (at wr 0) 'ok) (sys-rename tmp path)) t (progn (sys-unlink tmp) nil)))))
 
 (def- empty-spans () -> SpanTimes
   (make-spantimes 0 0 0 0 0 0 0 0 0 0))
@@ -233,11 +246,14 @@
                      (statsstate-max-mt s) (statsstate-n-mt s) (car pm)
                      (span-record-end (statsstate-spans s) wk t-ns))))
 
-(def- stats-actor-loop ((path str) (s StatsState)) -> i64 (!fs !actors !try)
+;; pending holds a shutdown flush that arrived while requests were still in flight. It completes
+;; when the last of them ends, so the final file holds their real end times and concurrency.
+(def- stats-actor-loop ((path str) (s StatsState) (pending (? (pid MainMsg)))) -> i64 (!fs !actors !try)
   (let ((ev (recv-match
               ((StConn) (StConn))
               ((StReqStart wk tns) (StReqStart wk tns))
-              ((StReqEnd wk tns bw t4 bmt pl) (StReqEnd wk tns bw t4 bmt pl)))))
+              ((StReqEnd wk tns bw t4 bmt pl) (StReqEnd wk tns bw t4 bmt pl))
+              ((StFlush reply) (StFlush reply)))))
     (match ev
       ((StConn)
        (stats-actor-loop path
@@ -250,13 +266,21 @@
                                           (statsstate-cur-4k s) (statsstate-max-4k s) (statsstate-n-4k s) (statsstate-plen-4k s)
                                           (statsstate-cur-8k s) (statsstate-max-8k s) (statsstate-n-8k s) (statsstate-plen-8k s)
                                           (statsstate-cur-mt s) (statsstate-max-mt s) (statsstate-n-mt s) (statsstate-plen-mt s)
-                                          (statsstate-spans s))))
+                                          (statsstate-spans s))
+                         pending))
       ((StReqStart wk tns)
-       (stats-actor-loop path (apply-req-start s wk tns)))
+       (stats-actor-loop path (apply-req-start s wk tns) pending))
       ((StReqEnd wk tns bw t4 bmt pl)
        (let ((s1 (apply-req-end s wk tns bw t4 bmt pl)))
-         (if (fx= (statsstate-cur-c s1) 0) (flush-stats path s1) t)
-         (stats-actor-loop path s1))))))
+         (if (fx= (statsstate-cur-c s1) 0)
+           (let ((ok (flush-stats path s1)))
+             (if (not (null pending)) (send pending (StAck ok)))
+             (stats-actor-loop path s1 nil))
+           (stats-actor-loop path s1 pending))))
+      ((StFlush reply)
+       (if (fx= (statsstate-cur-c s) 0)
+         (progn (send reply (StAck (flush-stats path s))) (stats-actor-loop path s nil))
+         (stats-actor-loop path s reply))))))
 
 ;; Write all bytes of s to TCP fd.
 (def- tcp-send-all ((fd i64) (s str) (off i64) (n i64)) -> bool !io
@@ -613,13 +637,38 @@
   0)
 
 ;; Accept loop executed inside a spawned ACR green actor (prevents 2-CPU native-main starvation!).
+;; Shutdown sends StopAccept before closing the listener, because a closed handle returns nil at
+;; once and this loop would otherwise spin on it for the whole flush.
 (def- accept-loop-actor ((lfd i64) (mode str) (stats (pid StatsMsg)) (t0-ns i64)) -> i64 (!io !actors)
-  (let ((cfd (net/acr-tcp-accept-opt lfd 1000)))
-    (if (null cfd)
-      (accept-loop-actor lfd mode stats t0-ns)
-      (progn
-        (spawn (lambda () -> i64 (handle-client cfd mode stats t0-ns)) nil)
-        (accept-loop-actor lfd mode stats t0-ns)))))
+  (if (recv-match ((StopAccept) t) ((:after 0) nil))
+    0
+    (let ((cfd (net/acr-tcp-accept-opt lfd 1000)))
+      (if (not (null cfd))
+        (spawn (lambda () -> i64 (handle-client cfd mode stats t0-ns)) nil))
+      (accept-loop-actor lfd mode stats t0-ns))))
+
+;; Wait for SIGINT or SIGTERM and tell the main actor. Nothing on a measured request touches this.
+(def- signal-watcher ((parent (pid MainMsg))) -> i64 (!io !actors)
+  (let ((sig (net/acr-signal-wait -1)))
+    (if (not (null sig)) (send parent (GotSignal sig)))
+    0))
+
+;; Stop accepting, write any pending stats, and return rc, or 1 when that write failed or did not
+;; finish in time. The runner resorts to SIGKILL 1.5 s after SIGTERM, so the limit here sits just
+;; under that: a disk slower than this cannot be beaten, and the test says so from the call count
+;; in the last complete snapshot instead of reading a damaged one.
+(def- finish ((lfd i64) (acc (pid AcceptMsg)) (stats (pid StatsMsg)) (stats-file str) (rc i64)) -> i64 (!io !actors)
+  (send acc (StopAccept))
+  (net/acr-tcp-close lfd)
+  (let (((me (pid MainMsg)) (self)))
+    (send stats (StFlush me))
+    ;; A genuine write failure is this mock's to report. A timeout is not: the runner relays
+    ;; stderr into the test, and the test explains a stale snapshot better from its call count.
+    (let ((st (recv-match ((StAck ok) (if ok 1 0)) ((:after 1400) -1))))
+      (cond
+        ((fx= st 1) rc)
+        ((fx= st 0) (progn (print-err (cat "mock_server: could not write stats file " stats-file)) 1))
+        (t 1)))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((cfg (parse-srv-args (cdr (sys-argv)) 0 "normal" "" ""))
@@ -637,15 +686,20 @@
            1
            (progn (print (str (cdr lp))) (net/acr-tcp-close (car lp)) 0))))
       ((fx<= port 0) (print-err "mock_server: --port required") 2)
+      ((not (net/acr-signal-arm)) (print-err "mock_server: could not arm signal handling") 1)
       (t (let ((lp (net/acr-tcp-listen-opt port)))
            (if (null lp)
              (progn (print-err (cat "mock_server: failed to listen on port " (str port))) 1)
-             (let* (((stats (pid StatsMsg))
+             (let* (((me (pid MainMsg)) (self))
+                    ((stats (pid StatsMsg))
                      (spawn (lambda () -> i64
-                              (stats-actor-loop (srvcfg-stats-file cfg) (empty-stats)))
+                              (stats-actor-loop (srvcfg-stats-file cfg) (empty-stats) nil))
                             nil))
-                    (acc (spawn (lambda () -> i64 (accept-loop-actor (car lp) mode stats t0-ns)) nil)))
+                    ((acc (pid AcceptMsg)) (spawn (lambda () -> i64 (accept-loop-actor (car lp) mode stats t0-ns)) nil))
+                    (_sig (spawn (lambda () -> i64 (signal-watcher me)) nil)))
                (monitor acc)
                (recv-match
-                 ((list 'down dp _why) :when (equal dp acc) 0)
-                 ((:after 600000) 0)))))))))
+                 ((GotSignal sig) (finish (car lp) acc stats (srvcfg-stats-file cfg) (fx+ 128 sig)))
+                 ((list 'down dp _why) :when (equal dp acc)
+                  (finish (car lp) acc stats (srvcfg-stats-file cfg) 0))
+                 ((:after 600000) (finish (car lp) acc stats (srvcfg-stats-file cfg) 0))))))))))

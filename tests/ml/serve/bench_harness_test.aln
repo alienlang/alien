@@ -36,11 +36,23 @@
     ((res/Ok p) p)
     ((res/Err _e) nil)))
 
+;; True only when a small executable written under base actually runs. Containers often mount
+;; /dev/shm noexec, and this suite builds the programs it runs in its scratch directory.
+(def- exec-base-p ((base str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c"
+                              "d=$(mktemp -d -- \"$1/alien_exec_probe.XXXXXX\" 2>/dev/null) || exit 1; { echo '#!/bin/sh'; echo 'exit 0'; } > \"$d/p\" 2>/dev/null && chmod 700 \"$d/p\" && \"$d/p\" 2>/dev/null; rc=$?; rm -rf -- \"$d\"; exit $rc"
+                              "_" base) "") 0) 0))
+
 ;; FD-relative private mode-0700 temp directory creator with (dev, ino) verification.
 ;; Avoids lib/sh.aln's with-temp-dir and never fails on unsearchable cwd parents.
-(def- with-private-tmp ((prefix str) (body (fn (str) i64 (!io !fs !fs-ro !exec !try)))) -> i64
-  (!io !fs !fs-ro !exec !try)
-  (let* ((base (or (env-get "TMPDIR") "/dev/shm"))
+(def- with-private-tmp ((prefix str) (body (fn (str) i64 (!io !fs !fs-ro !exec !try)))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((td (env-get "TMPDIR"))
+         (base (if (and (not (null td)) (fx> (len td) 0) (exec-base-p td))
+                 td
+                 (let ((fb (if (exec-base-p "/dev/shm") "/dev/shm" "/tmp")))
+                   (if (and (not (null td)) (fx> (len td) 0))
+                     (print (cat "[NOTE] programs cannot run from TMPDIR=" td "; using " fb)))
+                   fb)))
          (base-fd (fd-open base 576 0)))
     (require (fx>= base-fd 0) (cat "cannot open temp base dir: " base))
     (let* ((name (cat "." prefix "." (crypto/hex-encode (sys-random-bytes 8))))
@@ -808,7 +820,7 @@
          (r (invoke dir
               (append (list "bash" "-c"
                             (cat "set -eu; sig=$1 mode=$2 pat=$3 msf=$4; shift 4; "
-                                 "log=$(mktemp \"${TMPDIR:-/dev/shm}/siglog.XXXXXX\"); "
+                                 "log=$(mktemp siglog.XXXXXX); "
                                  "\"$@\" >\"$log\" 2>&1 & pid=$!; "
                                  "i=0; while [ $i -lt 200 ]; do "
                                  "  if [ \"$mode\" = \"grep\" ]; then grep -q \"$pat\" \"$log\" 2>/dev/null && break; "

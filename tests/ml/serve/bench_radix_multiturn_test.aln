@@ -81,13 +81,22 @@
   (let ((st (sys-lstat path)))
     (if (null st) -1 (fxand (nth 2 st) 4095))))
 
-;; Pick scratch base dir from TMPDIR (if set & accessible) or /dev/shm.
-(def- choose-base-dir () -> str (!fs-ro !exec)
+;; True only when a small executable written under base actually runs. Containers often mount
+;; /dev/shm noexec, and this suite builds the programs it runs in its scratch directory.
+(def- exec-base-p ((base str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c"
+                              "d=$(mktemp -d -- \"$1/alien_exec_probe.XXXXXX\" 2>/dev/null) || exit 1; { echo '#!/bin/sh'; echo 'exit 0'; } > \"$d/p\" 2>/dev/null && chmod 700 \"$d/p\" && \"$d/p\" 2>/dev/null; rc=$?; rm -rf -- \"$d\"; exit $rc"
+                              "_" base) "") 0) 0))
+
+;; Pick scratch base dir from TMPDIR when programs run there, else /dev/shm when they do, else /tmp.
+(def- choose-base-dir () -> str (!io !exec)
   (let ((td (sh/getenv "TMPDIR")))
-    (cond
-      ((and (not (null td)) (fx> (len td) 0) (sh/dir-p td)) td)
-      ((sh/dir-p "/dev/shm") "/dev/shm")
-      (t "/tmp"))))
+    (if (and (not (null td)) (fx> (len td) 0) (exec-base-p td))
+      td
+      (let ((fb (if (exec-base-p "/dev/shm") "/dev/shm" "/tmp")))
+        (if (and (not (null td)) (fx> (len td) 0))
+          (print (cat "[NOTE] programs cannot run from TMPDIR=" td "; using " fb)))
+        fb))))
 
 ;; Preflight optional host tools per AGENTS.md:22.
 (def- preflight-strace () -> bool !exec
@@ -465,6 +474,8 @@
     ;; Verify mock server live stats: exact per-workload counts, keep-alive reuse, exact per-workload
     ;; concurrency bounds, max_tokens=16/128/96, exact HF prefix lengths (proving HF tokenizer invoked, not fallback),
     ;; and causal per-workload monotonic spans (used below for load-proof wall_s verification)!
+    (require (not (null (sys-lstat stats-path)))
+             "the mock's stats are missing: either the runner sent too few calls, or the machine was too slow to write the last snapshot within the runner's 1.5 s")
     (let ((sdec (j/decode (read-file stats-path))))
       (require (eq (car sdec) 'ok) "stats JSON decodes")
       (let* ((sm (cdr sdec))
@@ -506,7 +517,14 @@
              (bracket-3sh-s (f64/ (f64 (- first-mt-ns last-warm-ns)) 1000000000.0))
              (bracket-mt-s (f64/ (f64 (- last-mt-ns last-8k-ns)) 1000000000.0))
              (bracket-all-s (f64/ (f64 (- last-mt-ns last-warm-ns)) 1000000000.0)))
-        (require (= reqs 225) (cat "expected 225 total completion calls, got " (str reqs)))
+        ;; Snapshots publish by rename, so a short count sits in a complete snapshot. The test
+        ;; cannot tell a runner that sent too few calls from a final write that outlasted the
+        ;; runner's 1.5 s grace, and a retry could hide the first, so it names both and fails.
+        (require (= reqs 225)
+                 (if (< reqs 225)
+                   (cat "the mock's stats hold " (str reqs) " of 225 calls: either the runner sent too few, "
+                        "or the machine was too slow to write the last snapshot within the runner's 1.5 s")
+                   (cat "expected 225 total completion calls, got " (str reqs))))
         (require (and (= n-warm 1) (= n-2k 64) (= n-4k 64) (= n-8k 32) (= n-mt 64))
                  (cat "per-workload counts wrong: warm=" (str n-warm) " 2k=" (str n-2k)
                       " 4k=" (str n-4k) " 8k=" (str n-8k) " mt=" (str n-mt)))
