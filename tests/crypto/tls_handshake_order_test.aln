@@ -15,9 +15,9 @@
 ;;; Also: messages that straddle a key change, application data before completion, and post-handshake messages sent early.
 ;;;
 ;;; RFC 8446 Section 4 requires the unexpected_message alert for a message out of order. lib/acr_quic.aln reports it as
-;;; 0x010a, which is checked; at an old encryption level it should be PROTOCOL_VIOLATION, which passes too. A socket endpoint
-;;; must close the connection itself, at once and in good order, and any alert it sends first must be that one. The
-;;; sans-I/O clients have no alert to send, so their error is checked.
+;;; 0x010a, which is checked; at an old encryption level it should be PROTOCOL_VIOLATION, which passes too. lib/acr_tls.aln
+;;; must send it and then close the connection in good order. The sans-I/O clients have no alert to send, so their error is
+;;; checked.
 ;;; Legal messages that an endpoint does not support are not order errors. Section 5 reports them as unsupported features,
 ;;; and passes either way: a first HelloRetryRequest, CertificateRequest and 1-RTT NewSessionTicket for the QUIC clients,
 ;;; and a first HelloRetryRequest with only a cookie and some positions of ChangeCipherSpec for the socket endpoints.
@@ -678,8 +678,21 @@
 (def- (read-name a) ((rd (? (pair tls/TLSConnection a)))) -> str
   (cond ((null rd) "read failed") ((eq (cdr rd) 'eof) "eof") (t (cat "read " (str (cdr rd))))))
 
+;; Fill the send buffer of fd, in pieces of n bytes and then ever smaller ones, until not even one byte fits.
+(def- fill-out ((fd i64) (n i64)) -> bool !io
+  (cond ((not (null (net/acr-tcp-write-opt fd (tc/zero-bytes n) 100))) (fill-out fd n))
+        ((fx> n 1) (fill-out fd (fx/ n 16)))
+        (t t)))
+
+;; Verdict on a refusal under a 300 ms timeout, started at t0 with a full send buffer: "on time" when the alert write took
+;; the time left and no more. "no wait" means that the buffer had room, which proves nothing.
+(def- timed-refusal ((refused bool) (t0 i64)) -> str !io
+  (let ((ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+    (cond ((not refused) "not refused") ((fx< ms 200) "no wait") ((fx< ms 800) "on time") (t (cat "took " (str ms) " ms")))))
+
 ;; Classify the reads of a connected endpoint and close it. act 0: one read. 1: one read by the reader half of a duplex
-;; split.
+;; split. 2: two reads and then a write, since close_notify ends only the read side. 3: one read under a 300 ms
+;; timeout with a full send buffer.
 (def- first-read ((conn (? tls/TLSConnection)) (act i64)) -> Report !io
   (cond
     ((null conn) (make-report "refused" ""))
@@ -687,12 +700,19 @@
      (let ((halves (tls/acr-tls-handoff-duplex conn)))
        (if (null halves) (make-report "no split" "")
          (make-report (read-name (tls/acr-tls-read-duplex (cdr halves) 10000 (lambda () t))) ""))))
+    ((fx= act 3)
+     (progn
+       (fill-out (match conn ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)) 65536)
+       (let ((t0 (net/acr-monotonic-ns))) (make-report (timed-refusal (null (tls/acr-tls-read conn 300)) t0) ""))))
     (t
      (let ((rd (tls/acr-tls-read conn 10000)))
        (if (null rd) (make-report "read failed" "")
-         (let ((tk (tls/acr-tls-take-ticket (car rd))))
-           (tls/acr-tls-close (car rd))
-           (make-report (read-name rd) tk)))))))
+         (let* ((name (read-name rd)) (tk (tls/acr-tls-take-ticket (car rd)))
+                (rd2 (if (fx= act 2) (tls/acr-tls-read (car rd) 10000) rd))
+                (c2 (cond ((null rd2) nil) ((fx= act 2) (tls/acr-tls-write (car rd2) "bye")) (t (car rd2)))))
+           (if (null c2) nil (tls/acr-tls-close c2))
+           (make-report (if (fx= act 2) (cat name ", then " (read-name rd2) (if (null c2) ", write failed" ", wrote")) name)
+             tk)))))))
 
 ;; An endpoint under test and how to bring it to its first interesting stage. kind selects the connection:
 ;; client 0 before ServerHello, 1 full, 2 resumed; server 10 before ClientHello, 11 after HelloRetryRequest, 12 no
@@ -766,14 +786,13 @@
            ((equal (raw-frame fd) "") (cat "alert " (str (byte pt 1))))
            (t (cat "no orderly close after alert " (str (byte pt 1))))))))))
 
-;; True when fate f is a proper refusal of the given kind. 'order may carry only the unexpected_message alert (10), and today
-;; it may also be a bare close, because lib/acr_tls.aln sends no alert. 'content may
+;; True when fate f is a proper refusal of the given kind. 'order must carry the unexpected_message alert (10). 'content may
 ;; be a bare close or any alert but that one. 'clear, a record without the protection due, may be a bare close or that one.
 ;; 'silent allows no alert: after a peer's alert, for a record that does not authenticate, and from a duplex reader.
 (def- refusal-ok ((f str) (kind sym)) -> bool
   (cond
-    ((equal f "closed") t)
     ((eq kind 'order) (equal f "alert 10"))
+    ((equal f "closed") t)
     ((eq kind 'content) (and (fx= (string-find f "alert " 0) 0) (not (equal f "alert 10"))))
     ((eq kind 'clear) (equal f "alert 10"))
     (t nil)))
@@ -1024,6 +1043,38 @@
       (refuse r1 (cat (seal sec q 22 (sub m 0 cut)) (seal sec (fx+ q 1) 23 (sub m cut (len m)))) (hs-rx e (raw-tr r0) r1)
         'order what))))
 
+;; An endpoint whose send buffer is full refuses a message of an unknown type within its own 300 ms timeout: a client in
+;; its first read, or (srv) a server in its handshake. A busy machine may delay one attempt, so any of tries may show it;
+;; an alert write that ignores the timeout takes a second every time.
+(def- tcp-full ((e Ep) (srv bool) (tries i64) (what str)) -> i64 (!io !fs-ro !actors)
+  (let* ((me (self)) (k (ep-pki e)) (lfd (ep-lfd e))
+         (cfg (need (tls/acr-tls-server-cfg-opts (car (pki-chain k)) (pki-seed k) (map)) "server profile"))
+         (fd (if srv (need (net/acr-tcp-connect-opt "127.0.0.1" (ep-port e) 10000) "connection") -1)))
+    (if srv
+      (spawn (lambda ()
+               (let* ((sfd (need (net/acr-tcp-accept-opt lfd 10000) "accepted socket")) (_f (fill-out sfd 65536))
+                      (t0 (net/acr-monotonic-ns)) (conn (tls/acr-tls-accept-fd-opts sfd cfg 300)))
+                 (send me (make-report (timed-refusal (null conn) t0) "")))) nil)
+      nil)
+    (let* ((v (if srv nil (ep-ready (ep-doing e 3) (list 8 11 15 20)))) (m (hs-frame 99 ""))
+           (pfd (if (null v) fd (raw-fd (live-raw v)))))
+      (raw-send pfd (if (null v) (plain 22 m) (seal (live-ours v) 0 22 m)))
+      (let ((got (report-what (await what))))
+        (net/acr-tcp-close pfd)
+        (if (or (equal got "on time") (fx<= tries 1)) (ran (equal got "on time") (cat what ": " got))
+          (tcp-full e srv (fx- tries 1) what))))))
+
+;; An endpoint that reads twice and then writes: it must report the reads as want and its write must arrive. After
+;; close_notify it says so again and ignores the misplaced message that follows, without an alert; after data it reads on.
+(def- tcp-twice ((e Ep) (flight (list i64)) (eof bool) (want str) (what str)) -> i64 (!io !fs-ro !actors)
+  (let* ((v (ep-ready (ep-doing e 2) flight)) (rx (ep-settle e v)) (fd (raw-fd (live-raw v))) (sec (live-ours v)))
+    (raw-send fd (if eof (cat (seal sec 0 21 (our-alert t)) (seal sec 1 22 (hs-frame 99 "")))
+                   (cat (seal sec 0 23 "one") (seal sec 1 23 "two"))))
+    (let* ((rec (raw-frame fd)) (pt (if (null rec) nil (unseal (rx-secret rx) (rx-seq rx) rec))) (got (report-what (await what))))
+      (net/acr-tcp-close fd)
+      (check (equal pt (cat "bye" (bytes-byte 23))) (cat what ": the endpoint's write"))
+      (ran (equal got want) (cat what ": " got)))))
+
 ;; A ChangeCipherSpec of the right value between two fragments of the message of type typ that is right after ts, cut inside
 ;; the header or in the body: it may come only between messages.
 (def- tcp-ccs-inside ((e Ep) (ts (list i64)) (typ i64) (cut i64) (what str)) -> i64 (!io !fs-ro !actors)
@@ -1126,6 +1177,9 @@
             (tcp-tail e (list 8 11 15) (sub nst 0 1) "client: ticket started before the key change")
             (tcp-tail e (list 8 11 15) nst "client: ticket in the Finished record")
             (tcp-after (ep-doing e 1) done (hs-frame 99 "") 'silent "client: wrong type at a duplex reader")
+            (tcp-full e nil 3 "client: refusal with a full send buffer")
+            (tcp-twice e done t "eof, then eof, wrote" "client: read after close_notify")
+            (tcp-twice e done nil "read one, then read two, wrote" "client: read after data")
             (tcp-sweep e1 (make-stage "before ServerHello" nil (list 2)) (known-types) 0)
             (tcp-stages e (cli-stages) 0)
             (tcp-stages e2 (psk-stages) 0)
@@ -1172,6 +1226,9 @@
             (tcp-tail e nil (sub ku 0 1) "server: KeyUpdate started before the key change")
             (tcp-tail e nil ku "server: KeyUpdate in the Finished record")
             (tcp-after (ep-doing e 1) done (hs-frame 99 "") 'silent "server: wrong type at a duplex reader")
+            (tcp-full e t 3 "server: refusal with a full send buffer")
+            (tcp-twice e done t "eof, then eof, wrote" "server: read after close_notify")
+            (tcp-twice e done nil "read one, then read two, wrote" "server: read after data")
             (tcp-sweep first (make-stage "before ClientHello" nil (list 1)) (known-types) 0)
             (tcp-sweep retry (make-stage "after HelloRetryRequest" nil (list 1)) (known-types) 0)
             (tcp-stages e (list (make-stage "without client authentication" nil (list 20))) 0)
@@ -1279,15 +1336,21 @@
                 (str (tally-held m)) " refused only at the fourth message"))
     0))
 
+;; A refusal waits for its alert no longer than the caller's deadline allows, and never more than a second.
+(def- alert-wait-ok () -> bool !io
+  (let ((soon (tm/tls-alert-ms (tm/tls-deadline 50))) (late (tm/tls-alert-ms (tm/tls-deadline 60000))))
+    (check (and (fx> soon 0) (fx<= soon 51) (fx= late 1000) (fx= (tm/tls-alert-ms -1) 1000) (fx= (tm/tls-alert-ms 1) 0))
+      "alert write timeout")))
+
 ;; Socket part. Needs the --acr runtime.
 (def- run-sockets () -> i64 (!io !fs-ro !actors)
-  (let* ((k (mk-pki)) (n (run-tcp-client k)) (m (run-tcp-server k)) (_l (tcp-limits k)))
+  (let* ((k (mk-pki)) (n (run-tcp-client k)) (m (run-tcp-server k)) (_l (tcp-limits k)) (_w (alert-wait-ok)))
     (print (cat "ORDER_SOCKETS_OK client " (str n) " cases, server " (str m) " cases"))
     0))
 
 ;; Markers with the full case counts, so that a sweep that lost cases fails the run. Update them when cases change.
 (def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5089 cases, QUIC 8238 cases,")
-(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 625 cases, server 508 cases")
+(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 628 cases, server 511 cases")
 
 ;; Run one built binary's part and require its marker.
 (def- run-part ((label str) (argv (list str)) (marker str)) -> bool (!io !exec)

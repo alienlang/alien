@@ -4,7 +4,8 @@
 ;;;      working (no (key, nonce) reuse reaches the peer).
 ;;;   2. A stale read state with a complete record buffered is rejected without redelivering plaintext.
 ;;;   3. After grpc-h2-tls-transport (one-shot acr-tls-handoff), the original state cannot read, write or
-;;;      close_notify, a second split is rejected, and the split transport inherits the buffered records.
+;;;      close_notify, a second split is rejected, and the split transport inherits the buffered records. After
+;;;      close_notify has been read a split is refused, and the state can still write and close.
 ;;;   4. acr-tls-self-check covers the RFC 8446 5.5 record budgets (KeyUpdate before 2^23 AES-128-GCM records).
 ;;;   5. acr-tls-connect and acr-tls-connect-opts fail closed without a CA store or pin unless explicitly insecure.
 ;;;   6. With OpenSSL: a trusted CA chain for the wrong DNS name or IP is rejected, an untrusted CA is rejected,
@@ -16,6 +17,9 @@
 (import acr_grpc :as grpc)
 (import acr_grpc_tls :as gt)
 (import acr_h2 :as h2)
+(import acr_tls_crypto :as tc)
+(import acr_tls_msg :as tm)
+(import acr_tls_pqc :as pqc)
 (import acr_https_helpers :only (tls-fd))
 (import acr_actor_helpers :only (sleep-ms))
 
@@ -168,6 +172,43 @@
       (check "split writer second record" (gt/tr-write-all tr "tail" 5000))
       (check "peer received only the split writer's records" (equal (expect-srv "split-collect") "via-splittail"))
       (gt/tr-close tr)
+      (net/acr-tcp-close (car lr)))))
+
+;; Seal one record of inner plaintext (content and type byte) under traffic secret sec of suite cipher.
+(def- seal-raw ((cipher i64) (sec str) (seq tc/Word64) (inner str)) -> str
+  (let ((hdr (tm/tls-header 23 (fx+ (len inner) 16))))
+    (cat hdr (pqc/tls-record-seal (tc/tls-traffic-key cipher sec) (tm/tls-nonce (tc/tls-traffic-iv cipher sec) seq) hdr inner))))
+
+;; Server that sends close_notify and, against RFC 8446 Section 6.1, application data after it, then reports what it
+;; reads. Its own TLS state would refuse to, so the two records are sealed here from the connection's write secret.
+(def- after-close-server ((lfd i64) (cert (pair str str)) (parent (pid (list str)))) -> bool (!io !fs-ro !actors)
+  (let ((conn (tls/acr-tls-accept-opts lfd (car cert) (cdr cert) (map 'alpn "h2" 'timeout-ms "15000"))))
+    (if (null conn) (send parent (list "fail" "accept"))
+      (match conn
+        ((tls/TLSConnection fd _ _ _ _ _ _ s-seq _ s-sec _)
+         (let* ((cipher (tls/acr-tls-cipher conn))
+                (close (seal-raw cipher s-sec s-seq (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 21))))
+                (late (seal-raw cipher s-sec (tm/tls-seq-next s-seq) (cat "after-close" (bytes-byte 23))))
+                (_w (net/acr-tcp-write-opt fd (cat close late) 5000))
+                (got (tls/acr-tls-read conn 10000)))
+           (send parent (list (if (null got) "fail" "ok") (if (null got) "read" (str (cdr got)))))
+           (tls/acr-tls-close (if (null got) conn (car got)))))))))
+
+;; A connection that has read close_notify is not split: the new reader would deliver what came after it. The refusal
+;; does not consume the state, which still writes and closes.
+(def- test-split-after-close ((cert (pair str str)) (pin str)) -> bool (!io !fs-ro !actors !try)
+  (let* ((lr (need "listen" (net/acr-tcp-listen-opt 0)))
+         (parent (self))
+         (_s (spawn (lambda () (after-close-server (car lr) cert parent)) nil))
+         (c0 (need "connect h2" (tls/acr-tls-connect-opts "127.0.0.1" (cdr lr) "localhost" (map 'pin pin 'alpn "h2"))))
+         (r (need "read close_notify" (tls/acr-tls-read c0 5000)))
+         (c1 (car r))
+         (tr (grpc/grpc-h2-tls-transport c1)))
+    (check "close_notify is read as EOF" (eq (cdr r) 'eof))
+    (check (cat "no split after close_notify" (if (null tr) "" (cat ", transport read " (str (gt/tr-read tr 2000))))) (null tr))
+    (let ((c2 (need "write after the refused split" (tls/acr-tls-write c1 "bye"))))
+      (check "peer receives the write" (equal (expect-srv "after-close") "bye"))
+      (check "connection closes after the refused split" (tls/acr-tls-close c2))
       (net/acr-tcp-close (car lr)))))
 
 ;; Exercise partial H2 actor admission with ALIEN_ACR_MAX_LIVE=2 and argument split-admission.
@@ -634,6 +675,7 @@
       (test-bulk-failure cert pin)
       (print "[One-shot split]")
       (test-split cert pin)
+      (test-split-after-close cert pin)
       (test-split-keyupdate-close-wipe cert pin)
       (test-split-keyupdate-write-fail-wipe cert pin)
       (test-duplex-update cert pin)

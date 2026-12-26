@@ -189,14 +189,22 @@
         (send parent (list 'srv (if (and (not (null eof)) (eq (cdr eof) 'eof)) 'eof-ok 'eof-failed)))
         (if (null eof) nil (idle-checks (car eof) parent))))))
 
-;; After close_notify nothing else arrives: a timeout-0 poll returns nil at once.
+;; Close_notify ends the read side for good: a timeout-0 poll says so again at once and keeps the connection.
 (def- idle-checks ((c tls/TLSConnection) (parent (pid (list sym)))) -> bool (!io !actors)
   (let* ((t0 (sys-time-ns))
          (p (tls/acr-tls-read c 0))
          (t1 (sys-time-ns))
-         (ok (and (null p) (fx< (fx- t1 t0) 100000000))))
-    (send parent (list 'srv (if ok 'poll-ok 'poll-failed)))
-    (tls/acr-tls-close c)))
+         (ok (and (not (null p)) (eq (cdr p) 'eof) (fx< (fx- t1 t0) 100000000))))
+    (send parent (list 'srv (if ok 'eof-again 'eof-poll-failed)))
+    (tls/acr-tls-close (if (null p) c (car p)))))
+
+;; A timeout-0 poll with nothing buffered returns nil at once.
+(def- idle-poll-server ((lfd i64) (cert (pair str str)) (parent (pid (list sym)))) -> bool (!io !fs-ro !actors)
+  (let ((conn (tls/acr-tls-accept lfd (car cert) (cdr cert) 15000)))
+    (if (null conn) (progn (send parent (list 'srv 'accept-failed)) nil)
+      (let* ((t0 (sys-time-ns)) (p (tls/acr-tls-read conn 0)) (t1 (sys-time-ns)))
+        (send parent (list 'srv (if (and (null p) (fx< (fx- t1 t0) 100000000)) 'poll-ok 'poll-failed)))
+        t))))
 
 ;; The payloads for a size list, in order.
 (def- map-payloads ((xs (list i64))) -> (list str)
@@ -273,8 +281,12 @@
         (check "server reply after KeyUpdate" (equal (cdr r) "ready"))
         (tls/acr-tls-close-notify (car r))
         (expect-srv 'eof-ok "close_notify after read-ahead traffic is a clean EOF")
-        (expect-srv 'poll-ok "timeout-0 poll with nothing buffered returns nil at once")
+        (expect-srv 'eof-again "timeout-0 poll after close_notify says EOF again at once")
         (net/acr-tcp-close (tlsconn-fd (car r)))
+        (spawn (lambda () (idle-poll-server (car lr) cert parent)) nil)
+        (let ((idle (need "idle connect" (tls/acr-tls-connect-pinned "127.0.0.1" (cdr lr) pin 15000))))
+          (expect-srv 'poll-ok "timeout-0 poll with nothing buffered returns nil at once")
+          (tls/acr-tls-close idle))
         (net/acr-tcp-close (car lr))
         t))))
 

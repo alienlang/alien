@@ -10,7 +10,8 @@
     tlsclientcfg-require-ca tlsclientcfg-ciphers tlsclientcfg-alpn tlsclientcfg-cert-chain tlsclientcfg-key
     tlsclientcfg-key-kind tlsclientcfg-groups tlsclientcfg-insecure tlsclientcfg-with-insecure TLSHello TLSHandshake tls-header tls-plain-record tls-write-record tls-seq-ok tls-seq-next
     tls-seq-zero tls-nonce tls-deadline tls-ms-left tls-record-header-ok tls-plain-record-checked-ok tls-read-record tls-strip-inner
-    tls-dummy-ccs tls-hs-type-ok tls-chunk-end tls-abort tls-alpn-csv-ok tls-alpn-csv tls-alpn-wire
+    tls-dummy-ccs tls-hs-type-ok tls-chunk-end tls-frame-server-plain tls-abort TLSBufHs tls-misfit-p tls-alert-ms tls-end-hs
+    tls-alpn-csv-ok tls-alpn-csv tls-alpn-wire
     tls-alpn-parse tls-alpn-select tls-build-client-hello tls-build-server-hello tls-build-server-hello-psk
     tls-ext-at tls-id-offered i64-member tls-parse-client-hello tls-ch-psk-info tls-key-scheme tls-hrr-random
     tls-build-hrr tls-parse-server-hello tls-parse-server-hello-psk
@@ -29,6 +30,7 @@
   (import acr_tls_crypto)
   (import acr_tls_asn1)
   (import acr_tls_psk)
+  (import acr_tls_pqc)
   (import result :as res)
   (import crypto_mlkem :as kem)
   (import tls13_checked :as t13c)
@@ -159,15 +161,17 @@
             ((and (not (fx= (byte hdr 0) 23)) (not (tls-plain-record-checked-ok hdr body))) nil)
             (t (vec (byte hdr 0) hdr body)))))))
 
-  ;; Search only the padding suffix for the nonzero inner type; all-zero inner records are invalid.
+  ;; Search only the padding suffix for the nonzero inner type. Type 0 with an empty body stands for authenticated content
+  ;; that RFC 8446 Sections 5, 5.1 and 5.4 answer with unexpected_message: all zeros, an empty alert or handshake record,
+  ;; and any other type, such as a protected ChangeCipherSpec. Over-long content is nil.
   (def tls-strip-inner ((inner str) (i i64)) -> (? (pair i64 str))
-    (if (fx< i 0) nil
+    (if (fx< i 0) (cons 0 "")
       (let ((ct (byte inner i)))
         (cond
           ((fx= ct 0) (tls-strip-inner inner (fx- i 1)))
-          ((or (fx> i 16384) (and (not (fx= ct 23)) (fx= i 0))) nil)
-          ((or (fx= ct 21) (fx= ct 22) (fx= ct 23)) (cons ct (sub inner 0 i)))
-          (t nil)))))
+          ((fx> i 16384) nil)
+          ((or (fx= ct 23) (and (fx> i 0) (or (fx= ct 21) (fx= ct 22)))) (cons ct (sub inner 0 i)))
+          (t (cons 0 ""))))))
 
   ;; Drop exactly the compatibility-mode CCS defined by RFC 8446, during the handshake only.
   (def tls-dummy-ccs ((rec TLSRecord)) -> bool
@@ -177,6 +181,14 @@
   (def tls-hs-type-ok ((got i64) (want i64)) -> bool
     (or (fx= got want) (and (fx= want 1311) (or (fx= got 13) (fx= got 11)))))
 
+  ;; Build a checked ServerHello or HelloRetryRequest record with the optional compatibility CCS.
+  (def tls-frame-server-plain ((hello str) (send-ccs bool)) -> (? str)
+    (let ((sh (tls-plain-record 22 hello)))
+      (cond
+        ((null sh) nil)
+        (send-ccs (cat sh (tls-header 20 1) (bytes-byte 1)))
+        (t sh))))
+
   ;; Bound an outgoing record to at most 16 KiB of source bytes.
   (def tls-chunk-end ((data str) (off i64)) -> i64
     (let ((end (fx+ off 16384))) (if (fx< end (len data)) end (len data))))
@@ -185,6 +197,35 @@
   (def (tls-abort r) ((fd i64)) -> (? r) !io
     (acr-tcp-close fd)
     nil)
+
+  ;; A reassembled handshake read: message, bytes after it, next record sequence number and the read-ahead state.
+  (type TLSBufHs (tuple str str Word64 str i64))
+
+  ;; True for a read that broke message order: tls-read-hs returns an empty message for a wrong type or record content (but
+  ;; nil after an alert, which must not be answered with another), and bytes left after the last message under a key belong
+  ;; to one that spans the key change.
+  (def tls-misfit-p ((rec (? TLSBufHs)) (last bool)) -> bool
+    (and (not (null rec)) (or (equal (at rec 0) "") (and last (not (equal (at rec 1) ""))))))
+
+  ;; Longest wait for an alert write: what is left of the caller's deadline, at most one second (0 tries once).
+  (def tls-alert-ms ((deadline i64)) -> i64 !io
+    (let ((left (tls-ms-left deadline))) (if (or (fx< left 0) (fx> left 1000)) 1000 left)))
+
+  ;; Close a failed handshake. A peer that broke message order first gets the fatal unexpected_message alert RFC 8446
+  ;; Sections 4 and 5.1 require, as our first record under the current write key: none while hk is empty, the client's
+  ;; handshake key when tr is "", and otherwise the application key of a server that has sent its Finished (transcript tr).
+  (def (tls-end-hs r) ((fd i64) (rec (? TLSBufHs)) (last bool) (deadline i64) (hk (map sym str)) (tr str) (cipher i64))
+                      -> (? r) !io
+    (if (tls-misfit-p rec last)
+      (let* ((alert (bytes-u16-be 522)) (hdr (tls-header 23 19)) (srv (not (equal tr "")))
+             (ks (if srv (tls13-derive-app-secrets (get hk 'hs-secret) (tls-th cipher tr) cipher) hk))
+             (key (get-or ks (if srv 's-key 'c-key) "")))
+        (acr-tcp-write-opt fd
+          (if (equal key "") (cat (tls-header 21 2) alert)
+            (cat hdr (tls-record-seal key (tls-nonce (get ks (if srv 's-iv 'c-iv)) (tls-seq-zero)) hdr (cat alert (bytes-byte 21)))))
+          (tls-alert-ms deadline)))
+      nil)
+    (tls-abort fd))
 
   ;; Encode u16 identifiers in order.
   (def- tls-u16-list ((ids (list i64)) (acc (list str))) -> str
@@ -800,6 +841,8 @@
   ;; Split one post-handshake record into complete messages, holding at most one partial message as
   ;; fragments joined once, so reassembly stays linear. Only NewSessionTicket (clients) and 5-byte
   ;; KeyUpdate types are accepted, checked as soon as the 4-byte header is known.
+  ;; A message that may not come here gives -1 bytes held: another type, or anything after a KeyUpdate in its record, since
+  ;; that would span the key change. A malformed one gives nil.
   (def tls-ph-split ((body str) (off i64) (pend (list str)) (have i64) (want i64) (msgs (list str))
                       (client bool)) -> (? TLSPostHs)
     (let ((n (len body)))
@@ -810,14 +853,18 @@
                 (hdr (cat (bytes-concat (reverse pend)) (sub body off (fx+ off take)))))
            (if (fx< (len hdr) 4) (vec (reverse msgs) (list hdr) (len hdr) -1)
              (let ((typ (byte hdr 0)) (total (fx+ 4 (u24-be-at hdr 1))))
-               (if (or (and (fx= typ 4) client (fx<= total 131850)) (and (fx= typ 24) (fx= total 5)))
-                 (tls-ph-split body (fx+ off take) (list hdr) 4 total msgs client)
-                 nil)))))
+               (cond
+                 ((or (and (fx= typ 4) client (fx<= total 131850)) (and (fx= typ 24) (fx= total 5)))
+                  (tls-ph-split body (fx+ off take) (list hdr) 4 total msgs client))
+                 ((or (fx= typ 24) (and (fx= typ 4) client)) nil)
+                 (t (vec nil nil -1 -1)))))))
         (t
          (let* ((take (if (fx< (fx- n off) (fx- want have)) (fx- n off) (fx- want have)))
                 (pend (cons (sub body off (fx+ off take)) pend)) (have (fx+ have take)))
            (if (fx< have want) (vec (reverse msgs) pend have want)
-             (tls-ph-split body (fx+ off take) nil 0 -1 (cons (bytes-concat (reverse pend)) msgs) client)))))))
+             (let ((m (bytes-concat (reverse pend))))
+               (if (and (fx= (byte m 0) 24) (fx< (fx+ off take) n)) (vec nil nil -1 -1)
+                 (tls-ph-split body (fx+ off take) nil 0 -1 (cons m msgs) client)))))))))
 
   ;; ============================================================
   ;; 2. HTTPS request and response wire helpers
