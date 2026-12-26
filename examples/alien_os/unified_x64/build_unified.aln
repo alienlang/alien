@@ -705,14 +705,14 @@
 
 ;; Standalone Typed Alien-S module specs: #(src-name out-stem zero-simd-scope).
 (def- typed-s-specs () -> (list (vec str))
-  (list (vec "capstone_fs/capstone_ufiles_store_s.aln" "capstone-ufiles-store-s" "ufiles.store.s")
-        (vec "capstone_fs/capstone_ufiles_mount_s.aln" "capstone-ufiles-mount-s" "ufiles.mount.s")
-        (vec "capstone_fs/capstone_ufiles_rpc_s.aln" "capstone-ufiles-rpc-s" "ufiles.rpc.s")
-        (vec "capstone_fs/capstone_ufiles_v21_s.aln" "capstone-ufiles-v21-s" "ufiles.v21.s")
-        (vec "capstone_kernel/capstone_kafs_s.aln" "capstone-kafs-s" "kafs.s")
-        (vec "capstone_ktest/capstone_kt_run_s.aln" "capstone-kt-run-s" "kt.run.s")
-        (vec "capstone_ktest/capstone_kt_w3_s.aln" "capstone-kt-w3-s" "kt.w3.s")
-        (vec "capstone_ktest/capstone_kt_w3b_s.aln" "capstone-kt-w3b-s" "kt.w3b.s")))
+  (list (vec "capstone_fs/capstone_ufiles_store_s.als" "capstone-ufiles-store-s" "ufiles.store.s")
+        (vec "capstone_fs/capstone_ufiles_mount_s.als" "capstone-ufiles-mount-s" "ufiles.mount.s")
+        (vec "capstone_fs/capstone_ufiles_rpc_s.als" "capstone-ufiles-rpc-s" "ufiles.rpc.s")
+        (vec "capstone_fs/capstone_ufiles_v21_s.als" "capstone-ufiles-v21-s" "ufiles.v21.s")
+        (vec "capstone_kernel/capstone_kafs_s.als" "capstone-kafs-s" "kafs.s")
+        (vec "capstone_ktest/capstone_kt_run_s.als" "capstone-kt-run-s" "kt.run.s")
+        (vec "capstone_ktest/capstone_kt_w3_s.als" "capstone-kt-w3-s" "kt.w3.s")
+        (vec "capstone_ktest/capstone_kt_w3b_s.als" "capstone-kt-w3b-s" "kt.w3b.s")))
 
 ;; Ordered auxiliary leaf emitter specs: #(stem emit-fn).
 (def- aux-emit-specs () -> (list (pair str str))

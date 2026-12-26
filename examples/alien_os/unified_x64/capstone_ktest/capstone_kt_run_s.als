@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_run_s.aln
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_run_s.als
 ;;; Freestanding MIR-verified Typed Alien-S runner for the Capstone kernel test tables. ktest_table_emit.aln compiles
 ;;; the declarative scripts capstone_kt_{w1,w2,afs_*}.aln into the position-independent step table `kt_tbl`; this
 ;;; module embeds it, resumes a script where its last action left off, and returns the next action to the C executor.

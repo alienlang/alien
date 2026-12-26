@@ -496,7 +496,7 @@
                  (pol-lines (s/split-lines pol))
                  (kabi (sh/read-file-or "examples/alien_os/unified_x64/kabi_kernel.aln" ""))
                  (kc (sh/read-file-or "examples/alien_os/unified_x64/kcapstone.c" ""))
-                 (kafs (sh/read-file-or "examples/alien_os/unified_x64/capstone_kernel/capstone_kafs_s.aln" ""))
+                 (kafs (sh/read-file-or "examples/alien_os/unified_x64/capstone_kernel/capstone_kafs_s.als" ""))
                  (knb (sh/read-file-or "examples/alien_os/unified_x64/x64_kcap_emit.aln" ""))
                  (kc3 (sh/read-file-or "examples/alien_os/unified_x64/x64_kcap3_emit.aln" ""))
                  (lean (sh/read-file-or (sh/path-join src-dir "OsCapstoneBridge.lean") ""))

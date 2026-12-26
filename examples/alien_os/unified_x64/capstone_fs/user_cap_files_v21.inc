@@ -1,6 +1,6 @@
 /* AlienOS Capstone ring-3 AlienFS service: V2.1 TPM / AOSKBLK1 encrypted Region-3 CoW backend.
  * Included only by user_cap_files.c. Driven by MIR-verified Typed Alien-S FSMs ufs_v21_pub_step
- * and ufs_v21_ops_step in capstone_ufiles_v21_s.aln over compact C effect loops. */
+ * and ufs_v21_ops_step in capstone_ufiles_v21_s.als over compact C effect loops. */
 
 static struct v21_state g_v21 = {.next_bseq = 1u};
 static u8 g_v21_seed[1424];

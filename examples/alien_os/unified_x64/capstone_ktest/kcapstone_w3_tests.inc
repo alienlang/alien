@@ -2,7 +2,7 @@
  * ONLY under #ifdef CAPSTONE_W1_TESTS so release unified.elf has ZERO test symbols).
  * Packet/ticket/banner builders, consent minting, polling/reap/B3/B4 loops, and FSM drivers for
  * Modes 154/161/162/177/178/179/184/191/192/2107 live in dual-arch MIR-verified Typed Alien-S
- * modules capstone_kt_w3_s.aln and capstone_kt_w3b_s.aln. */
+ * modules capstone_kt_w3_s.als and capstone_kt_w3b_s.als. */
 
 /* Ring-3 CAP-B4 SYSCALL stub (x64_entry_emit.aln, x64_r3_bench.o). */
 extern const u8 r3_ks_bench_start[];

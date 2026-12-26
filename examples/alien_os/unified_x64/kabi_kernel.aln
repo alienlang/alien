@@ -1,6 +1,6 @@
 ;;; examples/alien_os/unified_x64/kabi_kernel.aln -- Ring-0 ABI tables of unified_x64: kernel constants,
 ;;; per-CPU/domain/Capstone state layouts shared by the Pure-Alien emitters (x64_k*_emit.aln) and the
-;;; Typed Alien-S leaves (capstone_*.aln), and the C view of the objects and helpers they export.
+;;; Typed Alien-S leaves (capstone_*.{aln,als}), and the C view of the objects and helpers they export.
 
 (module kabi_kernel
   (import kabi_pins :as p)
@@ -149,7 +149,7 @@
     ("kdev_priv" 1464 (0 "struct kdev_state ks") (280 "struct irqline lines[4]") (376 "struct inp_mev inp_st")
      (440 "struct cap_inp_event inp_ring[32]"))))
 
-  ;; Kernel AlienFS store authority (capstone_kafs_s.aln): publication reservation, store metadata and the
+  ;; Kernel AlienFS store authority (capstone_kafs_s.als): publication reservation, store metadata and the
   ;; reply provenance fold.
   (def- afs-structs () -> (list (list any))
     '(
@@ -166,7 +166,7 @@
     ("afs_fold" 48 (0 "int apply") (4 "u32 cls") (8 "u32 fhwm") (12 "u32 sinks") (16 "int settle_frontier")
      (24 "u64 frontier_gen") (32 "u64 ks_attached_gen") (40 "int queue") (44 "int is_attach"))))
 
-  ;; Test-only runner contexts of the capstone_ktest scripts (capstone_kt_{w1,w2,afs_*}.aln) and leaves (capstone_kt_{w3,w3b}_s.aln).
+  ;; Test-only runner contexts of the capstone_ktest scripts (capstone_kt_{w1,w2,afs_*}.aln) and leaves (capstone_kt_{w3,w3b}_s.als).
   (def- test-structs () -> (list (list any))
     '(
     ("kt_w1_ctx" 1168 (0 "u64 pc") (8 "u64 mode") (16 "i64 rc") (24 "u64 out1") (32 "u64 out2") (40 "u64 out3")

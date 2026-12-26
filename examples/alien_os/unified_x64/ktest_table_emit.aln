@@ -1,5 +1,5 @@
 ;;; examples/alien_os/unified_x64/ktest_table_emit.aln -- compiles the declarative Capstone kernel test scripts
-;;; capstone_ktest/capstone_kt_{w1,w2,afs_*}.aln into the step table that capstone_kt_run_s.aln embeds as `kt_tbl`.
+;;; capstone_ktest/capstone_kt_{w1,w2,afs_*}.aln into the step table that capstone_kt_run_s.als embeds as `kt_tbl`.
 ;;;
 ;;; A script is straight-line data: do an action, state what must hold, continue. `act` hands one action to the C
 ;;; executor and the script resumes behind it with the results in memory, so there are no step numbers.
@@ -44,7 +44,7 @@
   ;; Unconditional signed branch relative to the next instruction.
   (def- jmp ((n i64)) -> str (cat (bytes-byte 7) (le32 (fx+ n 8388608))))
 
-  ;; Opcode of a binary operator, or 0; must match kt_bin in capstone_kt_run_s.aln.
+  ;; Opcode of a binary operator, or 0; must match kt_bin in capstone_kt_run_s.als.
   (def- bin-op ((h str)) -> i64
     (get-or (map "+" 32 "-" 33 "*" 34 "/" 35 "urem" 36 "band" 37 "bor" 38 "bxor" 39 "shl" 40 "shr" 41 "=" 42 "!=" 43
               "<" 44 "<=" 45 ">" 46 ">=" 47 "u<" 48 "u<=" 49)

@@ -1,6 +1,6 @@
 /* AlienOS Capstone ring-3 AlienFS service: canonical dual-mirror AOSB scan and bounded AOSLOG1
  * replay. Included only by user_cap_files.c. Driven by MIR-verified Typed Alien-S FSM ufs_mt_step
- * in capstone_ufiles_mount_s.aln over one compact C effect loop. */
+ * in capstone_ufiles_mount_s.als over one compact C effect loop. */
 
 static int mt_run(u64 mode, u64 sid, u64 rec_off, const u8 *in, i64 ilen, u8 *out, i64 olen,
                   int *repair_blk, int *same_gen) {

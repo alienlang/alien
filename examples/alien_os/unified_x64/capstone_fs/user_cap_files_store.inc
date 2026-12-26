@@ -1,6 +1,6 @@
 /* AlienOS Capstone ring-3 AlienFS service: state, block transport, hashing, iterative radix-16
  * entries_root, and Appendix A.2 encoders. Included only by user_cap_files.c. Driven by MIR-
- * verified Typed Alien-S FSM ufs_st_step in capstone_ufiles_store_s.aln. */
+ * verified Typed Alien-S FSM ufs_st_step in capstone_ufiles_store_s.als. */
 
 struct afs_core *S, *B;
 u8 *G_CKPT, *G_FRAME, *G_PAD;
