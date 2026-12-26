@@ -1773,6 +1773,7 @@
       (xrt-cmd-job "a64-scalar-codegen" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_scalar_codegen_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-neon-runtime" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_neon_runtime_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-rt-num-vec" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_num_vec_test.aln" nil) env wd 300)
+      (xrt-cmd-job "a64-rt-gc-hash" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_gc_hash_test.aln" nil) env wd 300)
       (xrt-cmd-job "ffi-u16-u64-strict-on-error" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_u16_u64_strict_on_error_test.aln" nil) env wd 180)
       (xrt-cmd-job "ffi-u64-ptr-tbi" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_u64_ptr_tbi_test.aln" nil) env wd 180)
       (xrt-cmd-job "c-bytes-view" "" (xrt-aln-script repo "tests/multi_target/ffi/c_bytes_view_test.aln" nil) env wd 180)
