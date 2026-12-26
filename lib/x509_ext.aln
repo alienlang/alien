@@ -375,7 +375,8 @@
              (bit (fxand (fxshr b (fx- 7 (fxand i 7))) 1)))
         (ku-bits-loop s vs width (fx+ i 1) (if (fx= bit 1) (fxor acc (fxshl 1 i)) acc)))))
 
-  ;; Parse KeyUsage (OID 2.5.29.15) DER BIT STRING value.
+  ;; Parse KeyUsage (OID 2.5.29.15) into the mask of its 9 defined bits. Untrimmed trailing zero bits are accepted because
+  ;; public roots carry them. Bits past the 9th are ignored, as in OpenSSL: they never satisfy a usage check.
   (def- parse-key-usage ((raw str)) -> (r/Result i64 str)
     (match (read-exact-tlv raw 0 (len raw))
       ((r/Err e) (r/Err e))
@@ -392,14 +393,9 @@
                (if (or (fx> unused 7) (fx<= width 0) (not (fx= (fxand last pad-mask) 0)))
                  (r/Err "x509_ext: malformed KeyUsage BIT STRING padding")
                  (let ((bits (ku-bits-loop raw vs width 0 0)))
-                   (cond
-                     ((fx= bits 0)
-                      (r/Err "x509_ext: KeyUsage BIT STRING must assert at least one bit"))
-                     ((or (fx> n 3) (fx> width 9))
-                      (r/Err "x509_ext: KeyUsage BIT STRING exceeds 9 defined bits"))
-                     ((fx= (fxand last (fxshl 1 unused)) 0)
-                      (r/Err "x509_ext: non-canonical KeyUsage BIT STRING trailing zero bit"))
-                     (t (r/Ok bits))))))))))))
+                   (if (fx= bits 0)
+                     (r/Err "x509_ext: KeyUsage BIT STRING must assert at least one bit")
+                     (r/Ok bits)))))))))))
 
   ;; Parse BasicConstraints (OID 2.5.29.19): SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }.
   (def- parse-basic-constraints ((raw str)) -> (r/Result BasicConstraints str)

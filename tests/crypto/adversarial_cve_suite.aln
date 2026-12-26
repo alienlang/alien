@@ -1662,7 +1662,13 @@
          (n (chk n "w3-pkcs1-rsa-tag-n-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-tag-n)) "universal DER INTEGER"))))
     n))
 
-;; Wave 3 X.509 AuthorityKeyIdentifier RFC 5280 pairing/GeneralNames and canonical KeyUsage regressions.
+;; Defined KeyUsage mask parsed from a wrapped Extensions value, or -1 when parsing fails.
+(def- w3-ku-mask ((exts str)) -> i64
+  (match (xext/parse-extensions-der exts 0 (len exts) (xext/x509-default-limits) t)
+    ((r/Ok e) (xext/x509extensions-key-usage-bits e))
+    ((r/Err _) -1)))
+
+;; Wave 3 X.509 AuthorityKeyIdentifier RFC 5280 pairing/GeneralNames and KeyUsage padding, trimming and width regressions.
 (def- test-wave3-x509-aki-ku ((n i64)) -> i64
   (let* ((lim (xext/x509-default-limits))
          (wrap-ext (lambda ((oid-hex str) (val str)) -> str
@@ -1688,7 +1694,12 @@
          (ku-zero (funcall wrap-ext "551d0f" (w3-der 3 (hx "0000"))))
          (ku-zero-3b (funcall wrap-ext "551d0f" (w3-der 3 (hx "000000"))))
          (ku-noncanon (funcall wrap-ext "551d0f" (w3-der 3 (hx "0080"))))
+         (ku-trustwave (funcall wrap-ext "551d0f" (w3-der 3 (hx "070600"))))
          (ku-over9 (funcall wrap-ext "551d0f" (w3-der 3 (hx "0600c0"))))
+         (ku-over9-only (funcall wrap-ext "551d0f" (w3-der 3 (hx "060040"))))
+         (ku-over9-24b (funcall wrap-ext "551d0f" (w3-der 3 (hx "0002ffff"))))
+         (ku-bad-pad (funcall wrap-ext "551d0f" (w3-der 3 (hx "070601"))))
+         (ku-bad-unused (funcall wrap-ext "551d0f" (w3-der 3 (hx "080600"))))
          (ku-ok (funcall wrap-ext "551d0f" (w3-der 3 (hx "0780"))))
          (ku-ok-9b (funcall wrap-ext "551d0f" (w3-der 3 (hx "070080"))))
          (n (chk n "w3-aki-ordered-ok" (not (is-err (xext/parse-extensions-der aki-ok 0 (len aki-ok) lim t)))))
@@ -1709,8 +1720,14 @@
          (n (chk n "w3-aki-noncanon-serial-rejected" (is-err-has (xext/parse-extensions-der aki-pad-ser 0 (len aki-pad-ser) lim t) "authorityCertSerialNumber")))
          (n (chk n "w3-ku-all-zero-rejected" (is-err-has (xext/parse-extensions-der ku-zero 0 (len ku-zero) lim t) "at least one bit")))
          (n (chk n "w3-ku-all-zero-3b-rejected" (is-err-has (xext/parse-extensions-der ku-zero-3b 0 (len ku-zero-3b) lim t) "at least one bit")))
-         (n (chk n "w3-ku-noncanon-trailing-zero-rejected" (is-err-has (xext/parse-extensions-der ku-noncanon 0 (len ku-noncanon) lim t) "non-canonical KeyUsage")))
-         (n (chk n "w3-ku-over-9bits-rejected" (is-err-has (xext/parse-extensions-der ku-over9 0 (len ku-over9) lim t) "exceeds 9 defined bits")))
+         (n (chk n "w3-ku-noncanon-trailing-zero-accepted" (fx= (w3-ku-mask ku-noncanon) (xext/ku-digital-signature))))
+         (n (chk n "w3-ku-trustwave-untrimmed-accepted"
+                  (fx= (w3-ku-mask ku-trustwave) (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign)))))
+         (n (chk n "w3-ku-over-9bits-undefined-ignored" (fx= (w3-ku-mask ku-over9) (xext/ku-decipher-only))))
+         (n (chk n "w3-ku-over-9bits-grants-nothing" (fx= (w3-ku-mask ku-over9-24b) (fxor (xext/ku-crl-sign) (xext/ku-decipher-only)))))
+         (n (chk n "w3-ku-only-undefined-bits-rejected" (is-err-has (xext/parse-extensions-der ku-over9-only 0 (len ku-over9-only) lim t) "at least one bit")))
+         (n (chk n "w3-ku-bad-padding-rejected" (is-err-has (xext/parse-extensions-der ku-bad-pad 0 (len ku-bad-pad) lim t) "padding")))
+         (n (chk n "w3-ku-unused-over-7-rejected" (is-err-has (xext/parse-extensions-der ku-bad-unused 0 (len ku-bad-unused) lim t) "padding")))
          (n (chk n "w3-ku-valid-ok" (not (is-err (xext/parse-extensions-der ku-ok 0 (len ku-ok) lim t)))))
          (n (chk n "w3-ku-valid-9b-ok" (not (is-err (xext/parse-extensions-der ku-ok-9b 0 (len ku-ok-9b) lim t))))))
     n))

@@ -595,6 +595,49 @@
         "wave7: CA leaf with cA=true and keyCertSign accepted")
       (test-wave7-leaf-keys c-good roots opts rk dn-l dn-r even-n))))
 
+;; Replace the first occurrence of old in the TBS of an Ed25519-signed certificate and re-sign it with seed, or "" when absent.
+(def- resign-with ((der str) (old str) (new str) (seed str)) -> str
+  (match (x509/x509-parse-der der)
+    ((r/Err _) "")
+    ((r/Ok c)
+     (let* ((tbs (xext/x509cert-tbs-der c)) (i (string-find tbs old 0)))
+       (if (or (fx< i 0) (not (fx= (len old) (len new))))
+         ""
+         (let ((tbs2 (cat (sub tbs 0 i) new (sub tbs (fx+ i (len old)) (len tbs)))))
+           (match (crypto/ed25519-sign seed tbs2)
+             ((r/Err _) "")
+             ((r/Ok sig) (tlv1 48 (cat tbs2 (h2b "300506032b6570") (tlv1 3 (cat (bytes-byte 0) sig))))))))))))
+
+;; Interop: an issuing CA whose KeyUsage BIT STRING keeps trailing zero bits works, and gains no permission from the encoding.
+(def- test-ku-untrimmed-issuer ((fails (list str))) -> (list str)
+  (let* ((seed "a1a2a3a4a5a6a7a8a9aaabacadaeafb0")
+         (rk (mk-ed-key seed))
+         (dn-r (list (cons "CN" "Untrimmed KU Root")))
+         (opts (xverify/x509-verify-opts 1750000000))
+         ;; keyCertSign | cRLSign | decipherOnly gives the 9-bit form 03 03 07 06 80, patched in place below.
+         (root-der (build-der (x509/make-certbuildspec 801 dn-r dn-r 1700000000 2600000000 t nil 0
+                                (fxor (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign)) (xext/ku-decipher-only))
+                                nil nil nil nil nil nil nil nil nil)
+                     (ed-pub rk) rk))
+         (leaf (parse-list (build-der (leaf-spec 802 (list (cons "CN" "leaf.ku.example")) dn-r (list "leaf.ku.example") nil)
+                             (ed-pub rk) rk)))
+         (verify-under (lambda ((ku-hex str)) -> (r/Result xverify/VerifyResult str)
+                         (match (x509/x509-parse-der (resign-with root-der (h2b "0303070680") (h2b ku-hex) seed))
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok root) (xverify/x509-verify-chain (car leaf) nil (list root) opts))))))
+    (->> fails
+      (chk (r/ok-p (funcall verify-under "0303070680")) "ku-untrimmed: trimmed control root issues")
+      (chk (r/ok-p (funcall verify-under "0303070600")) "ku-untrimmed: root with 03 03 07 06 00 issues")
+      (chk (r/ok-p (funcall verify-under "0303000600")) "ku-untrimmed: root with 16-bit KeyUsage 03 03 00 06 00 issues")
+      (chk (wave7-err-eq? (funcall verify-under "0303070200") "x509: root KeyUsage missing keyCertSign")
+        "ku-untrimmed: untrimmed cRLSign-only root cannot issue")
+      (chk (wave7-err-eq? (funcall verify-under "030300027f") "x509: root KeyUsage missing keyCertSign")
+        "ku-untrimmed: asserted undefined bits do not stand in for keyCertSign")
+      (chk (wave7-err-eq? (funcall verify-under "0303070601") "x509_ext: malformed KeyUsage BIT STRING padding")
+        "ku-untrimmed: nonzero padding bits rejected")
+      (chk (wave7-err-eq? (funcall verify-under "0303070000") "x509_ext: KeyUsage BIT STRING must assert at least one bit")
+        "ku-untrimmed: all-zero KeyUsage rejected"))))
+
 ;; Run every regression check and print a structured verdict.
 (def- run-regress ((slack f64) (check-timing bool)) -> i64 (!io !try)
   (let ((fails (->> nil
@@ -611,7 +654,8 @@
                  (test-neg-clock-failclosed)
                  (test-wave5-dn-email-nc)
                  (test-wave5-san-gn-encoding)
-                 (test-wave7-verify-hardening))))
+                 (test-wave7-verify-hardening)
+                 (test-ku-untrimmed-issuer))))
     (if (null fails)
       (progn (print "X509_REGRESS_OK") 0)
       (progn (print (cat "X509_REGRESS_FAIL " (str (reverse fails)))) 1))))
