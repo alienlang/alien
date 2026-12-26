@@ -157,7 +157,7 @@ static inline size_t rt_ptxz_registry_len(const void *img) {
 #elif defined(RT_PTXZ_TEST_REGISTRY)
 #define RT_PTXZ_TEST_SLOTS 64
 
-/* Unit-test registry (ext/ml/test_rt_ptx_codec.c): adds (img, len) when add is set; returns the registered length of
+/* Unit-test registry (tests/ml/gpu/ptx_codec_cabi.aln): adds (img, len) when add is set; returns the registered length of
  * img, or 0. */
 static inline size_t rt_ptxz_test_registry(const void *img, size_t len, int add) {
     static uint64_t ptrs[RT_PTXZ_TEST_SLOTS], lens[RT_PTXZ_TEST_SLOTS];

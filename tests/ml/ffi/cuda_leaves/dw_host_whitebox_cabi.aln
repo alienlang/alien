@@ -1,0 +1,336 @@
+;;; tests/ml/ffi/cuda_leaves/dw_host_whitebox_cabi.aln -- Host program of the AlienDW-GPU header checks, built and run by
+;;; dw_host_whitebox_test.aln (make -C ext/ml/dw_gpu host-test) and by Gate 4 of m18_c9d_dw_arena_guards_fs_test.aln.
+;;;
+;;; Calls the static inline functions of ext/ml/dw_gpu/dw_arena_manifest.h and dw_guards.h, which the runner compiles with
+;;; its own compiler and sanitizer flags and exposes through dw_test_fn. The headers pin every struct offset, size and
+;;; constant used here with static assertions, and the runner's translation unit pins the remaining ones.
+;;;
+;;; The last two sections are contract models of the FFI registry's destroy drain and of the DMA fault rules. The production
+;;; registry and engine run against a mock driver in tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln.
+;;;
+;;; This is a --lib object, so the drain workers can run on plain pthreads. Exit status: 0 pass, 1 failed check.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c mu-init "pthread_mutex_init" ((mu c-ptr) (attr c-ptr)) -> i32)
+(extern-c mu-destroy "pthread_mutex_destroy" ((mu c-ptr)) -> i32)
+(extern-c mu-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+(extern-c mu-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+(extern-c cv-init "pthread_cond_init" ((cv c-ptr) (attr c-ptr)) -> i32)
+(extern-c cv-destroy "pthread_cond_destroy" ((cv c-ptr)) -> i32)
+(extern-c cv-wait "pthread_cond_wait" ((cv c-ptr) (mu c-ptr)) -> i32)
+(extern-c cv-broadcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
+(extern-c th-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn (c-fn ((a c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+(extern-c th-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+(extern-c dw-fn "dw_test_fn" ((i i32)) -> c-ptr)
+
+;; Raises unless ok holds; host-main reports the message.
+(def- chk! ((msg str) (ok bool)) -> bool (if ok t (error (cat "test_dw_host_whitebox: " msg))))
+
+;; Status codes of dw_abi_types.h.
+(def- dw-ok () -> i64 0)
+(def- err-arg () -> i64 1)
+(def- err-plan () -> i64 2)
+(def- err-budget () -> i64 3)
+(def- err-poisoned () -> i64 10)
+(def- err-cuda () -> i64 11)
+
+;; Physical types F32 and U32, and the SQL_CANONICAL and CANONICAL_OUTPUT sort flags.
+(def- ty-f32 () -> i64 5)
+(def- ty-u32 () -> i64 2)
+(def- sql-canonical () -> i64 1)
+(def- canonical-output () -> i64 2)
+
+;; sizeof(DwConfig) and sizeof(DwArenaPlan).
+(def- cfg-bytes () -> i64 176)
+(def- plan-bytes () -> i64 216)
+
+;; ---------------------------------------------------------------------------
+;; The header's functions
+;; ---------------------------------------------------------------------------
+
+;; int dw_compute_plan_inline(cfg, plan).
+(def- plan! ((c int) (p int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (dw-fn 0) c p))
+
+;; int dw_arena_plan_equal_inline(a, b).
+(def- plan-equal ((a int) (b int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (dw-fn 1) a b))
+
+;; int dw_validate_dense_hint_i64(lo, hi, cap, &span) and its unsigned twin.
+(def- hint-i64 ((lo int) (hi int) (cap int) (span int)) -> i64 !ffi
+  (call-c-fn (c-fn (int int u64 c-ptr) -> i32) (dw-fn 2) lo hi cap span))
+(def- hint-u64 ((lo int) (hi int) (cap int) (span int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 c-ptr) -> i32) (dw-fn 3) lo hi cap span))
+
+;; void dw_mask_valid_tail(words, rows).
+(def- mask-tail! ((words int) (rows i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr u64) -> void) (dw-fn 4) words rows)
+  t)
+
+;; int dw_validate_sort_flags(flags, dtype) and int dw_validate_join_dicts(left, right).
+(def- sort-flags ((flags i64) (ty i64)) -> i64 !ffi (call-c-fn (c-fn (u32 u32) -> i32) (dw-fn 5) flags ty))
+(def- join-dicts ((l i64) (r i64)) -> i64 !ffi (call-c-fn (c-fn (u64 u64) -> i32) (dw-fn 6) l r))
+
+;; int dw_validate_{bf16,fp16}_bits(uint16_t), int dw_validate_fp8_e4m3_bits(uint8_t).
+(def- bf16-ok ((b i64)) -> i64 !ffi (call-c-fn (c-fn (u16) -> i32) (dw-fn 7) b))
+(def- fp16-ok ((b i64)) -> i64 !ffi (call-c-fn (c-fn (u16) -> i32) (dw-fn 8) b))
+(def- fp8-ok ((b i64)) -> i64 !ffi (call-c-fn (c-fn (u8) -> i32) (dw-fn 9) b))
+
+;; int dw_validate_scale_f32(s) of the f32 with these bits.
+(def- scale-ok ((bits i64)) -> i64 !ffi (call-c-fn (c-fn (f32) -> i32) (dw-fn 10) (f32-bits->f64 bits)))
+
+;; ---------------------------------------------------------------------------
+;; Configurations
+;; ---------------------------------------------------------------------------
+
+;; Stores (offset value) pairs of u32 fields.
+(def- put-u32s! ((c int) (kv (list (list i64)))) -> bool !ffi
+  (or (null kv) (progn (ffi-write-i32 c (nth 0 (car kv)) (nth 1 (car kv))) (put-u32s! c (cdr kv)))))
+
+;; Stores the enabled hash tables' max_build_rows (u64 entries from offset 112).
+(def- put-rows! ((c int) (i i64) (rows (list i64))) -> bool !ffi
+  (or (null rows) (progn (ffi-write-u64 c (fx+ 112 (fx* i 8)) (car rows)) (put-rows! c (fx+ i 1) (cdr rows)))))
+
+;; Clears the config block and sets the two ABI words, the u32 fields and the build rows.
+(def- reset! ((c int) (kv (list (list i64))) (rows (list i64))) -> int !ffi
+  (ffi-memset c 0 (cfg-bytes))
+  (put-u32s! c (list (list 0 1) (list 4 (cfg-bytes))))
+  (put-u32s! c kv)
+  (put-rows! c 0 rows)
+  c)
+
+;; Relational engine without vectors: 16 slots of 2^20 rows, 6 hash tables of 256 partitions, 100000 groups.
+(def- rel-only! ((c int)) -> int !ffi
+  (reset! c '((12 16) (16 1048576) (20 8) (24 6) (28 256) (32 8) (36 100000)) '(65536 65536 65536 65536 65536)))
+
+;; Relational engine plus 100000 F32 vectors of dimension 128 with IVF-PQ build, graph search and FP32 rerank.
+(def- hybrid-vec! ((c int)) -> int !ffi
+  (reset! c '((12 8) (16 65536) (20 8) (24 2) (28 64) (32 4) (36 16384) (40 100000) (44 128) (48 5) (52 64) (56 10) (60 128)
+              (64 256) (68 16) (72 32) (76 4) (80 4096) (84 16384) (88 2048) (92 64) (96 4) (100 1) (104 1))
+          '(16384 16384)))
+
+;; ---------------------------------------------------------------------------
+;; Planner and guards
+;; ---------------------------------------------------------------------------
+
+;; Exact region sizes of both configurations and plan determinism.
+(def- planner-parity! ((c int) (p int) (q int)) -> bool !ffi
+  (rel-only! c)
+  (chk! "relational plan" (and (fx= (plan! c p) (dw-ok)) (fx= (plan! c q) (dw-ok))))
+  (chk! "equal plans compare equal" (fx= (plan-equal p q) 1))
+  (chk! "relational sz_r2" (= (ffi-read-u64 p 56) 0))
+  (chk! "relational sz_r3" (= (ffi-read-u64 p 72) 2048))
+  (chk! "relational slab bytes" (= (ffi-read-u64 p 208) 278654976))
+  (hybrid-vec! c)
+  (chk! "hybrid plan" (fx= (plan! c q) (dw-ok)))
+  (chk! "different plans compare unequal" (fx= (plan-equal p q) 0))
+  (chk! "hybrid sz_r2" (= (ffi-read-u64 q 56) 119410432))
+  (chk! "hybrid sz_vec_work" (= (ffi-read-u64 q 200) 135398400))
+  (chk! "hybrid slab bytes" (= (ffi-read-u64 q 208) 260806912))
+  ;; One query: regions whose sizes are not multiples of 256 are padded to 256 bytes, not less.
+  (put-u32s! c '((52 1)))
+  (chk! "one-query plan" (fx= (plan! c q) (dw-ok)))
+  (chk! "one-query sz_r2" (= (ffi-read-u64 q 56) 119341056)))
+
+;; Requires status want for the config at c after storing the u32 fields kv.
+(def- plan-status! ((msg str) (c int) (p int) (kv (list (list i64))) (want i64)) -> bool !ffi
+  (put-u32s! c kv)
+  (chk! msg (fx= (plan! c p) want)))
+
+;; One field at a time leaves the admitted range.
+(def- negative-configs! ((c int) (p int)) -> bool !ffi
+  (plan-status! "ABI version 99" (hybrid-vec! c) p '((0 99)) (err-arg))
+  (plan-status! "non-boolean rerank flag" (hybrid-vec! c) p '((100 2)) (err-arg))
+  (plan-status! "3 hash partitions" (rel-only! c) p '((28 3)) (err-plan))
+  (plan-status! "vector dimension without vectors" (rel-only! c) p '((44 128)) (err-plan))
+  (plan-status! "one query with k = 0" (hybrid-vec! c) p '((52 1) (56 0)) (err-plan))
+  (plan-status! "base-only vectors with q = k = 0" (hybrid-vec! c) p '((52 0) (56 0)) (dw-ok))
+  (ffi-write-u64 (rel-only! c) 168 1024)
+  (chk! "1024-byte VRAM budget" (fx= (plan! c p) (err-budget))))
+
+;; Dense hints that wrap the full 64-bit range are refused; the span is hi - lo + 1.
+(def- dense-hints! ((span int)) -> bool !ffi
+  (let ((i64-min -9223372036854775808) (i64-max 9223372036854775807))
+    (chk! "full i64 range" (fx= (hint-i64 i64-min i64-max 4096 span) 0))
+    (chk! "full u64 range" (fx= (hint-u64 0 18446744073709551615 4096 span) 0))
+    (chk! "[-10, 53] spans 64" (and (fx= (hint-i64 -10 53 64 span) 1) (= (ffi-read-u64 span 0) 64)))))
+
+;; Bitmap words keep every bit of a whole word: only the partial last word is masked.
+(def- valid-tail! ((w int)) -> bool !ffi
+  (ffi-write-u64 w 0 18446744073709551615)
+  (mask-tail! w 32)
+  (chk! "32 rows keep word 0" (= (ffi-read-u32 w 0) 4294967295))
+  (mask-tail! w 64)
+  (chk! "64 rows keep both words" (= (ffi-read-u64 w 0) 18446744073709551615))
+  (mask-tail! w 35)
+  (chk! "35 rows keep 3 bits of word 1" (and (= (ffi-read-u32 w 4) 7) (= (ffi-read-u32 w 0) 4294967295))))
+
+;; Canonical output needs SQL canonical order and a float key; joins need one dictionary.
+(def- sort-and-join! () -> bool !ffi
+  (let ((both (fxor (sql-canonical) (canonical-output))))
+    (chk! "canonical output alone" (fx= (sort-flags (canonical-output) (ty-f32)) (err-arg)))
+    (chk! "canonical output of U32" (fx= (sort-flags both (ty-u32)) (err-arg)))
+    (chk! "canonical output of F32" (fx= (sort-flags both (ty-f32)) (dw-ok)))
+    (chk! "different dictionaries" (fx= (join-dicts 0 1) (err-arg)))
+    (chk! "same dictionary" (fx= (join-dicts 7 7) (dw-ok)))))
+
+;; Requires (fn bits) = want for every bit pattern.
+(def- bits! ((msg str) (fn (fn (i64) i64 !ffi)) (want i64) (xs (list i64))) -> bool !ffi
+  (or (null xs)
+      (progn (chk! (cat msg " bits " (str (car xs))) (fx= (funcall fn (car xs)) want))
+             (bits! msg fn want (cdr xs)))))
+
+;; Raw BF16, FP16, FP8 and f32 scale boundaries: the last value inside [1e-12, 1e12] and its neighbor outside, and nonfinite
+;; patterns. 730643660 and 1399379109 are 1e-12f and 1e12f.
+(def- numeric-guards! () -> bool !ffi
+  (bits! "admitted BF16" bf16-ok 1 '(11149 21352 43917 54120))
+  (bits! "refused BF16" bf16-ok 0 '(11148 21353 43916 54121 32640))
+  (bits! "refused FP16" fp16-ok 0 '(31744))
+  (bits! "admitted FP16" fp16-ok 1 '(31743))
+  (bits! "refused FP8" fp8-ok 0 '(127 255))
+  (bits! "admitted FP8" fp8-ok 1 '(126))
+  (chk! "scale bounds are 1e-12f and 1e12f"
+        (and (fx= (f64->f32-bits 1.0e-12) 730643660) (fx= (f64->f32-bits 1.0e12) 1399379109)))
+  (bits! "admitted scale" scale-ok 1 '(730643660 1399379109))
+  (bits! "refused scale" scale-ok 0 '(730643659 1399379110 2143289344)))
+
+;; ---------------------------------------------------------------------------
+;; Destroy drain model on real pthreads
+;; ---------------------------------------------------------------------------
+
+;; Registry slot: 0 mutex, 128 condition variable, then u64 words 256 generation, 264 references, 272 closing, 280 finished
+;; calls, and the thread ids from 288.
+(def- slot-bytes () -> i64 320)
+
+;; Value of the u64 word of slot s at off, and a store to it. Both go through the C memcpy and the caller's own 8-byte cell,
+;; so ThreadSanitizer sees every access to the shared slot (compiled Alien loads and stores are not instrumented).
+(def- word ((s int) (off i64) (cell int)) -> int !ffi
+  (c-memcpy cell (ffi-ptr-add s off) 8)
+  (ffi-read-u64 cell 0))
+(def- set-word! ((s int) (off i64) (cell int) (v int)) -> bool !ffi
+  (ffi-write-u64 cell 0 v)
+  (c-memcpy (ffi-ptr-add s off) cell 8)
+  t)
+
+;; Adds d to the u64 word of slot s at off.
+(def- bump! ((s int) (off i64) (cell int) (d i64)) -> bool !ffi (set-word! s off cell (+ (word s off cell) d)))
+
+;; At most n ordinary calls: take a reference unless the slot is closing, then finish the call and wake the closer.
+(def- worker-calls ((s int) (cell int) (n i64)) -> i64 !ffi
+  (mu-lock s)
+  (if (or (fx= n 0) (not (= (word s 272 cell) 0)))
+    (progn (mu-unlock s) 0)
+    (progn
+      (bump! s 264 cell 1)
+      (mu-unlock s)
+      (mu-lock s)
+      (bump! s 280 cell 1)
+      (bump! s 264 cell -1)
+      (cv-broadcast (ffi-ptr-add s 128))
+      (mu-unlock s)
+      (worker-calls s cell (fx- n 1)))))
+
+;; Worker thread body.
+(def worker-main ((s int)) -> int !ffi
+  (let ((cell (c-malloc 8)))
+    (worker-calls s cell 200)
+    (c-free cell)
+    0))
+
+;; Starts the workers from i on; every one must start.
+(def- start-workers! ((s int) (i i64)) -> bool !ffi
+  (or (fx= i 4)
+      (progn (chk! "pthread_create" (fx= (th-create (ffi-ptr-add s (fx+ 288 (fx* i 8))) 0 (ffi-callback worker-main ((a c-ptr)) -> c-ptr) s) 0))
+             (start-workers! s (fx+ i 1)))))
+
+;; Joins the workers from i on.
+(def- join-workers! ((s int) (i i64)) -> bool !ffi
+  (or (fx= i 4)
+      (progn (chk! "pthread_join" (fx= (th-join (ffi-read-u64 s (fx+ 288 (fx* i 8))) 0) 0))
+             (join-workers! s (fx+ i 1)))))
+
+;; Waits under the mutex until no call holds a reference.
+(def- drain! ((s int) (cell int)) -> bool !ffi
+  (or (= (word s 264 cell) 0)
+      (progn (cv-wait (ffi-ptr-add s 128) s) (drain! s cell))))
+
+;; Destroy closes the slot, waits for the running calls and retires the generation. No call may finish after that.
+(def- destroy-drain! () -> bool !ffi
+  (let ((s (c-malloc (slot-bytes))) (cell (c-malloc 8)))
+    (ffi-memset s 0 (slot-bytes))
+    (chk! "mutex and condition variable" (and (fx= (mu-init s 0) 0) (fx= (cv-init (ffi-ptr-add s 128) 0) 0)))
+    (set-word! s 256 cell 1)
+    (start-workers! s 0)
+    (mu-lock s)
+    (set-word! s 272 cell 1)
+    (drain! s cell)
+    (bump! s 256 cell 1)
+    (let ((done (word s 280 cell)))
+      (mu-unlock s)
+      (join-workers! s 0)
+      (chk! "drained slot has no reference" (= (word s 264 cell) 0))
+      (chk! "one new generation" (= (word s 256 cell) 2))
+      (chk! "no call finishes after the drain" (= (word s 280 cell) done)))
+    (chk! "destroy" (and (fx= (cv-destroy (ffi-ptr-add s 128)) 0) (fx= (mu-destroy s) 0)))
+    (c-free cell)
+    (c-free s)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; DMA fault contract model
+;; ---------------------------------------------------------------------------
+
+;; Engine state after a commit: poisoned, staging lease quarantined, copy stream drained, and the commit status.
+(struct Dma (poisoned bool) (quarantined bool) (drained bool) (rc i64))
+
+;; Staging access and commit are refused once the engine is poisoned or the lease is quarantined.
+(def- dma-status ((d Dma)) -> i64 (if (or (dma-poisoned d) (dma-quarantined d)) (err-poisoned) (dw-ok)))
+
+;; Commits a chunk whose async DMA is already queued. The stream is drained even after a late fence failure, a failed drain
+;; quarantines the lease, and any failure poisons the engine.
+(def- dma-commit ((d Dma) (fail-fence bool) (fail-drain bool)) -> Dma
+  (if (not (fx= (dma-status d) (dw-ok)))
+    (make-dma (dma-poisoned d) (dma-quarantined d) (dma-drained d) (err-poisoned))
+    (let ((rc (if (or fail-fence fail-drain) (err-cuda) (dw-ok))))
+      (make-dma (not (fx= rc (dw-ok))) fail-drain t rc))))
+
+;; Both fault cases, then a commit without faults and one after a fault.
+(def- dma-faults! () -> bool
+  (let* ((fresh (make-dma nil nil nil 0)) (a (dma-commit fresh t nil)) (b (dma-commit fresh nil t)) (ok (dma-commit fresh nil nil)))
+    (chk! "late fence failure drains and poisons"
+          (and (fx= (dma-rc a) (err-cuda)) (dma-drained a) (dma-poisoned a) (not (dma-quarantined a))))
+    (chk! "no staging access after a fence failure" (fx= (dma-status a) (err-poisoned)))
+    (chk! "drain failure poisons and quarantines"
+          (and (fx= (dma-rc b) (err-cuda)) (dma-drained b) (dma-poisoned b) (dma-quarantined b)))
+    (chk! "no staging access after a drain failure" (fx= (dma-status b) (err-poisoned)))
+    (chk! "a clean commit stays usable" (and (fx= (dma-rc ok) (dw-ok)) (fx= (dma-status ok) (dw-ok)) (dma-drained ok)))
+    (chk! "a commit after a fault is refused" (fx= (dma-rc (dma-commit a nil nil)) (err-poisoned)))))
+
+;; ---------------------------------------------------------------------------
+
+;; Runs every section; the blocks are exact-size malloc blocks for the sanitizer builds.
+(def- run-all () -> bool !ffi
+  (let ((c (c-malloc (cfg-bytes))) (p (c-malloc (plan-bytes))) (q (c-malloc (plan-bytes))) (w (c-malloc 8)))
+    (planner-parity! c p q)
+    (negative-configs! c p)
+    (dense-hints! w)
+    (valid-tail! w)
+    (sort-and-join!)
+    (numeric-guards!)
+    (c-free c)
+    (c-free p)
+    (c-free q)
+    (c-free w)
+    (destroy-drain!)
+    (dma-faults!)))
+
+;; Program body: 0 after every check passed, else 1 with the failed check on stderr.
+(def host-main () -> i64 (!io !ffi !try)
+  (let ((r (xa-try (lambda () -> bool (run-all)))))
+    (if (eq (at r 0) 'ok)
+      (progn (print (cat "[PASS] test_dw_host_whitebox: planner parity, ABI and bounds guards, pthread drain model and DMA fault "
+                         "model clean."))
+             0)
+      (progn (print-err (cat "[FAIL] " (str (at r 1)))) 1))))
+
+(export-c "dw_host_whitebox_main" host-main () -> i32 :on-error 1)

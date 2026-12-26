@@ -1,0 +1,240 @@
+;;; tests/ml/gpu/ptx_codec_cabi.aln -- Host program of the packed-PTX codec checks (built and run by m15_ptx_diet_test.aln
+;;; and by Gate 4 of m18_w10b_path_cluster_fs_test.aln).
+;;;
+;;; Calls the static inline functions of ext/ml/rt_ptx_codec.h, which the runner compiles with its own compiler and
+;;; sanitizer flags and exposes through ptxz_test_fn. m15_ptx_diet_test.aln writes the binary command stream argv[1] and
+;;; the exact record counts argv[2..4] = images mutations shims. The gate fails closed unless the stream holds exactly those
+;;; nonzero counts (so a stream without mutations can never pass) and ends at a clean EOF. Exit status: 0 pass, 1 failed
+;;; check, 2 usage. Every buffer is a separate malloc block of the exact size, so sanitizer red zones bound each access.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fread "fread" ((p c-ptr) (sz u64) (n u64) (f c-ptr)) -> u64)
+(extern-c c-feof "feof" ((f c-ptr)) -> i32)
+(extern-c c-ferror "ferror" ((f c-ptr)) -> i32)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-ptr)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c codec-fn "ptxz_test_fn" ((i i32)) -> c-ptr)
+
+;; int rt_ptxz_decode(blob, avail, &out, &out_len).
+(def- decode ((b int) (n i64) (out int) (olen int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 c-ptr c-ptr) -> i32) (codec-fn 0) b n out olen))
+
+;; size_t rt_ptxz_blob_size(blob).
+(def- blob-size ((b int)) -> int !ffi (call-c-fn (c-fn (c-ptr) -> u64) (codec-fn 1) b))
+
+;; void rt_ptxz_test_register(img, len).
+(def- register! ((img int) (n i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr u64) -> void) (codec-fn 2) img n)
+  t)
+
+;; int rt_ptxz_load_with(loader, mod, img, nopt, opts, vals).
+(def- load-with ((loader int) (st int) (img int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32 c-ptr c-ptr) -> i32) (codec-fn 3) loader st img 5 (ffi-ptr-add st 40) (ffi-ptr-add st 48)))
+
+;; dlsym(handle, name) as a file that includes the header calls it.
+(def- shim-dlsym ((h int) (name int)) -> int !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) (codec-fn 4) h name))
+
+;; Reports a failed check and returns how many failed (0 or 1).
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_rt_ptx_codec: " msg)) 1)))
+
+;; Block the loaders fill, passed as the module pointer: 0 calls, 8 exact, 16 last image, 24 expected bytes, 32 expected
+;; length, 40 and 48 the option pointers. A call that drops or reorders an argument is counted as not exact.
+(def- state-bytes () -> i64 56)
+
+;; Loader that records the call and compares the NUL-terminated image with the expected bytes.
+(def fk-load ((st int) (img int) (n i64) (opts int) (vals int)) -> i64 !ffi
+  (let ((want (ffi-read-u64 st 24)) (wlen (ffi-read-u64 st 32)))
+    (ffi-write-u64 st 0 (+ (ffi-read-u64 st 0) 1))
+    (ffi-write-u64 st 16 img)
+    (ffi-write-u64 st 8
+      (if (and (fx= n 5) (= opts (+ st 40)) (= vals (+ st 48)) (not (= want 0)) (= (c-strlen img) wlen)
+               (fx= (c-memcmp img want wlen) 0))
+        1 0))
+    0))
+
+;; Loader for images that need not be NUL terminated: it records the pointer without reading a byte.
+(def fk-opaque ((st int) (img int) (n i64) (opts int) (vals int)) -> i64 !ffi
+  (ffi-write-u64 st 0 (+ (ffi-read-u64 st 0) 1))
+  (ffi-write-u64 st 16 img)
+  0)
+
+;; The driver symbol that the dlsym wrapper must replace: fk-load with a distinct result.
+(def driver-load ((st int) (img int) (n i64) (opts int) (vals int)) -> i64 !ffi (fx+ (fk-load st img n opts vals) 7))
+(export-c "cuModuleLoadDataEx" driver-load ((st c-ptr) (img c-ptr) (n u32) (opts c-ptr) (vals c-ptr)) -> i32)
+
+;; Addresses of the two recording loaders.
+(def- load-fn () -> int !ffi (ffi-callback fk-load ((st c-ptr) (img c-ptr) (n u32) (opts c-ptr) (vals c-ptr)) -> i32))
+(def- opaque-fn () -> int !ffi (ffi-callback fk-opaque ((st c-ptr) (img c-ptr) (n u32) (opts c-ptr) (vals c-ptr)) -> i32))
+
+;; Sets the image the next load must deliver.
+(def- expect! ((st int) (p int) (n i64)) -> bool !ffi
+  (ffi-write-u64 st 24 p)
+  (ffi-write-u64 st 32 n)
+  t)
+
+;; True when st has recorded n loads.
+(def- calls? ((st int) (n i64)) -> bool !ffi (= (ffi-read-u64 st 0) n))
+
+;; True when the last load delivered exactly the expected bytes.
+(def- exact? ((st int)) -> bool !ffi (= (ffi-read-u64 st 8) 1))
+
+;; malloc block with the bytes of s and a final NUL.
+(def- c-text ((txt str)) -> int !ffi
+  (let ((p (c-malloc (fx+ (len txt) 1))))
+    (ffi-write-bytes p (len txt) txt)
+    (ffi-write-u8 p (len txt) 0)
+    p))
+
+;; malloc copy of the first n bytes of src.
+(def- c-copy ((src int) (n i64)) -> int !ffi
+  (let ((p (c-malloc n))) (ffi-memcpy p src n) p))
+
+;; CUDA_ERROR_INVALID_IMAGE.
+(def- invalid-image () -> i64 200)
+
+;; The dlsym wrapper returns one stable decoding shim for cuModuleLoadDataEx and the plain symbol for any other name.
+(def- run-dlsym ((st int) (b int) (p int) (pl i64)) -> i64 (!io !ffi)
+  (let* ((h (c-dlopen 0 2)) (name (c-text "cuModuleLoadDataEx")) (other (c-text "strlen"))
+         (sym (shim-dlsym h name)) (again (shim-dlsym h name)) (oth (shim-dlsym h other)))
+    (expect! st p pl)
+    (let ((bad (chk (and (not (= sym 0))
+                         (fx= (call-c-fn (c-fn (c-ptr c-ptr u32 c-ptr c-ptr) -> i32) sym st b 5 (ffi-ptr-add st 40) (ffi-ptr-add st 48)) 7)
+                         (calls? st 3) (exact? st) (= again sym) (not (= sym (c-dlsym h name)))
+                         (not (= oth 0)) (= oth (c-dlsym h other)))
+                    "dlsym interposer must wrap cuModuleLoadDataEx deterministically")))
+      (c-free name)
+      (c-free other)
+      (c-dlclose h)
+      bad)))
+
+;; Loader interception on one packed image b[0..n) of the PTX p[0..pl); returns the number of failed checks.
+(def- run-shim ((b int) (n i64) (p int) (pl i64)) -> i64 (!io !ffi)
+  (if (fx<= n 12) (chk nil "shim image too short for corruption probe")
+    (let* ((cut (if (fx<= n 300) (fx- n 1) 300)) (ub (c-copy b cut)) (bad (c-copy b n)) (st (c-malloc (state-bytes)))
+           (plain-s ".version 8.0\n.target sm_80\n") (plain (c-text plain-s)))
+      (ffi-memset st 0 (state-bytes))
+      (ffi-write-u8 bad 12 (fxxor (ffi-read-u8 bad 12) 85))
+      (let* ((f1 (chk (and (fx= (load-with (opaque-fn) st ub) 0) (calls? st 1) (= (ffi-read-u64 st 16) ub))
+                      "unregistered truncated image must pass through untouched"))
+             (_r1 (register! ub cut))
+             (f2 (chk (and (fx= (load-with (opaque-fn) st ub) (invalid-image)) (calls? st 1))
+                      "registered truncated image must fail closed with INVALID_IMAGE"))
+             (_r2 (register! b n))
+             (_e1 (progn (expect! st p pl) (ffi-write-u64 st 0 0)))
+             (f3 (chk (and (fx= (load-with (load-fn) st b) 0) (calls? st 1) (exact? st))
+                      "registered packed image must decode byte-for-byte"))
+             (_e2 (expect! st plain (len plain-s)))
+             (f4 (chk (and (fx= (load-with (load-fn) st plain) 0) (calls? st 2) (exact? st) (= (ffi-read-u64 st 16) plain))
+                      "plain PTX must pass through directly"))
+             (_r3 (register! bad n))
+             (f5 (chk (and (fx= (load-with (load-fn) st bad) (invalid-image)) (calls? st 2))
+                      "corrupted registered blob must fail closed without calling driver"))
+             (f6 (chk (and (fx= (load-with 0 st b) 1) (calls? st 2)) "NULL loader must return INVALID_VALUE"))
+             (f7 (run-dlsym st b p pl)))
+        (c-free plain)
+        (c-free st)
+        (c-free bad)
+        (c-free ub)
+        (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) f7))))))
+
+;; Decodes b[0..bl) and compares the result with p[0..pl): bit 0 is set when the decoder accepted, bit 1 when the output has
+;; the exact length, bytes and final NUL. A rejected blob must leave a NULL output and a zero length (bit 2 when it did not).
+(def- decode-flags ((b int) (bl i64) (p int) (pl i64) (cell int)) -> i64 !ffi
+  (ffi-write-u64 cell 0 1)
+  (ffi-write-u64 cell 8 1)
+  (let* ((rc (decode b bl cell (ffi-ptr-add cell 8))) (out (ffi-read-u64 cell 0)) (ol (ffi-read-u64 cell 8)))
+    (if (not (fx= rc 0))
+      (if (and (= out 0) (= ol 0)) 0 4)
+      (let ((same (and (= ol pl) (fx= (c-memcmp out p pl) 0) (fx= (ffi-read-u8 out pl) 0))))
+        (c-free out)
+        (if same 3 1)))))
+
+;; Runs one record op (R round trip, F must fail, M must fail or decode to the same bytes, S shim); returns failed checks.
+(def- run-record ((op i64) (b int) (bl i64) (p int) (pl i64) (cell int)) -> i64 (!io !ffi)
+  (cond
+    ((fx= op 83) (run-shim b bl p pl))
+    ((not (or (fx= op 82) (fx= op 70) (fx= op 77))) (chk nil (cat "unknown stream opcode " (str op))))
+    (t
+     (let ((d (decode-flags b bl p pl cell)))
+       (fx+ (chk (fx< d 4) "rejected blob must leave a NULL output")
+            (cond
+              ((fx= op 82)
+               (chk (and (fx= d 3) (= (blob-size b) bl) (fx> bl 0) (not (fx= (ffi-read-u8 b 0) 0))) "round-trip decode mismatch"))
+              ((fx= op 70) (chk (fx= (fxand d 1) 0) "fail-closed mutation unexpectedly decoded"))
+              (t (chk (not (fx= d 1)) "payload mutation decoded to wrong plaintext"))))))))
+
+;; Reads a little-endian u32.
+(def- rd32 ((p int) (off i64)) -> i64 !ffi
+  (fx+ (ffi-read-u16 p off) (fxshl (ffi-read-u16 p (fx+ off 2)) 16)))
+
+;; Fresh malloc block with the next n stream bytes, or 0 when the stream is short.
+(def- read-body ((f int) (n i64)) -> int !ffi
+  (let ((p (c-malloc (if (fx= n 0) 1 n))))
+    (if (= (c-fread p 1 n f) n) p (progn (c-free p) 0))))
+
+;; Totals of a stream: failed checks, images, mutations, shims, PTX bytes and packed bytes.
+(struct Tally (fail i64) (imgs i64) (muts i64) (shims i64) (ptx i64) (packed i64))
+
+;; Adds one finished record to the totals.
+(def- tally ((a Tally) (op i64) (bad i64) (bl i64) (pl i64)) -> Tally
+  (let ((r (fx= op 82)) (m (or (fx= op 70) (fx= op 77))))
+    (make-tally (fx+ (tally-fail a) bad) (fx+ (tally-imgs a) (if r 1 0)) (fx+ (tally-muts a) (if m 1 0))
+                (fx+ (tally-shims a) (if (fx= op 83) 1 0)) (fx+ (tally-ptx a) (if r pl 0)) (fx+ (tally-packed a) (if r bl 0)))))
+
+;; Runs the records of f until its end; cell is a 32-byte scratch block (16: the 9-byte record header).
+(def- run-stream ((f int) (cell int) (a Tally)) -> Tally (!io !ffi)
+  (let* ((hdr (ffi-ptr-add cell 16)) (got (c-fread hdr 1 9 f)))
+    (if (not (= got 9))
+      (tally a 0 (fx+ (chk (= got 0) "short trailing command header")
+                      (chk (and (fx= (c-ferror f) 0) (not (fx= (c-feof f) 0))) "stream must end at a clean EOF")) 0 0)
+      (let* ((op (ffi-read-u8 hdr 0)) (bl (rd32 hdr 1)) (pl (rd32 hdr 5))
+             (b (read-body f bl)) (p (if (= b 0) 0 (read-body f pl))))
+        (if (= p 0)
+          (progn (if (= b 0) nil (c-free b)) (tally a 0 (chk nil "truncated record body") 0 0))
+          (let ((bad (run-record op b bl p pl cell)))
+            (c-free b)
+            (c-free p)
+            (run-stream f cell (tally a op bad bl pl))))))))
+
+;; Value of txt[i..) after the digits read so far (acc), or 0 for an empty text, any other byte, or more than 9 digits.
+(def- count-from ((txt str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx= i (len txt)) acc)
+    ((or (fx>= i 9) (fx< (byte txt i) 48) (fx> (byte txt i) 57)) 0)
+    (t (count-from txt (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte txt i) 48))))))
+
+;; Value of a decimal count in 1..100000000 (no sign, blank or trailing byte), or 0.
+(def- count-of ((txt str)) -> i64
+  (let ((v (count-from txt 0 0))) (if (fx> v 100000000) 0 v)))
+
+;; Runs an open stream against the manifest counts, prints the verdict and returns the exit status.
+(def- run-gate ((f int) (wi i64) (wm i64) (ws i64)) -> i64 (!io !ffi)
+  (let* ((cell (c-malloc 32)) (a (run-stream f cell (make-tally 0 0 0 0 0 0)))
+         (i (tally-imgs a)) (m (tally-muts a)) (n (tally-shims a)))
+    (c-free cell)
+    (c-fclose f)
+    (if (and (fx= (tally-fail a) 0) (fx= i wi) (fx= m wm) (fx= n ws))
+      (progn
+        (print (cat "[PASS] test_rt_ptx_codec images=" (str i) " ptx_bytes=" (str (tally-ptx a)) " packed_bytes="
+                    (str (tally-packed a)) " mutations=" (str m) " shims=" (str n)))
+        0)
+      (progn
+        (print-err (cat "[FAIL] test_rt_ptx_codec: fail=" (str (tally-fail a)) " imgs=" (str i) "/" (str wi) " mutations="
+                        (str m) "/" (str wm) " shims=" (str n) "/" (str ws) " (got/manifest)"))
+        1))))
+
+;; Entry point: <stream> <images> <mutations> <shims>.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (cdr (sys-argv))) (ok (fx= (length av) 4)) (wi (if ok (count-of (nth 1 av)) 0))
+         (wm (if ok (count-of (nth 2 av)) 0)) (ws (if ok (count-of (nth 3 av)) 0))
+         (f (if (and (fx> wi 0) (fx> wm 0) (fx> ws 0)) (c-fopen (nth 0 av) "rb") 0)))
+    (if (= f 0)
+      (progn (print-err "[FAIL] test_rt_ptx_codec: usage: <stream> <images> <mutations> <shims> (nonzero counts)") 2)
+      (run-gate f wi wm ws))))

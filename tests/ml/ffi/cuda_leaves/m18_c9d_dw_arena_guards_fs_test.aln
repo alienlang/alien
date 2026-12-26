@@ -1116,24 +1116,34 @@
       (chk! (cat src " failed under UBSan: " (str r)) (and (fx= (at r 0) 0) (s/contains (at r 1) marker)))
       t)))
 
-;; Runs the oracle and the host whitebox (the headers' real C caller) with one compiler; false when it cannot trap.
-(def- ubsan-with! ((cc str) (tmp str) (clang bool) (leaf-o str) (refs (list str))) -> bool (!io !fs !exec)
+;; Runs the oracle and the host whitebox (dw_host_whitebox_cabi.aln on the headers' inline functions; wbox holds its two
+;; link inputs) with one compiler; false when it cannot trap.
+(def- ubsan-with! ((cc str) (tmp str) (clang bool) (leaf-o str) (refs (list str)) (wbox (list str))) -> bool (!io !fs !exec)
   (if (not (trap-probe! cc tmp clang)) nil
     (let ((src (sh/path-join tmp "oracle.c")))
       (write-file src (string-join (list (oracle-caller-src) (oracle-overlap-src) (oracle-edges-src) (oracle-guards-src)) "\n"))
       (run-c! cc tmp clang src (cons leaf-o refs) "C9D_ORACLE_OK")
-      (run-c! cc tmp clang "ext/ml/dw_gpu/test_dw_host_whitebox.c" (list leaf-o) "[PASS] test_dw_host_whitebox")
+      (run-c! cc tmp clang (car wbox) (append (cdr wbox) (list leaf-o)) "[PASS] test_dw_host_whitebox")
       (print (cat "[PASS] Gate 4: " cc ": 8/8 leaves and every C wrapper match independent references on 1.2M plans, 65536 BF16 and 17M "
-                  "scale patterns, hostile lengths and guard pages; test_dw_host_whitebox.c clean"))
+                  "scale patterns, hostile lengths and guard pages; dw_host_whitebox_cabi.aln clean"))
       t)))
+
+;; Link inputs of the host whitebox: its C table of the headers' inline functions and the compiled host program.
+(def- whitebox! ((tmp str)) -> (list str) (!fs-ro !exec)
+  (let ((r (sh/exec-env (list (cons "ALIEN" (find-tool "alien")))
+                        (list (find-tool "alien-run") "--lib-dir" "lib" "tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln"
+                              "--harness" tmp) "")))
+    (chk! (cat "host whitebox build failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (list (sh/path-join tmp "dw_whitebox_table.c") (sh/path-join tmp "dw_whitebox_cabi.o"))))
 
 ;; Every installed compiler is tried, and at least one must trap once any is installed.
 (def- run-ubsan! ((tmp str) (leaf-o str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((clang (or (sh/which "clang") (sh/which "clang.par"))) (gcc (sh/which "gcc"))
          (refs (list (build-module! tmp (host-target) (list "--hidden") "reference.o" "tests/ml/ffi/cuda_leaves/m18_c9d_reference.aln")
                      (build-module! tmp (host-target) (list "--hidden") "corpus.o" "tests/ml/ffi/cuda_leaves/m18_c9d_corpus.aln")))
-         (a (if clang (ubsan-with! clang tmp t leaf-o refs) (progn (print "[SKIP] Gate 4: clang not found") nil)))
-         (b (if gcc (ubsan-with! gcc tmp nil leaf-o refs) (progn (print "[SKIP] Gate 4: gcc not found") nil))))
+         (wbox (whitebox! tmp))
+         (a (if clang (ubsan-with! clang tmp t leaf-o refs wbox) (progn (print "[SKIP] Gate 4: clang not found") nil)))
+         (b (if gcc (ubsan-with! gcc tmp nil leaf-o refs wbox) (progn (print "[SKIP] Gate 4: gcc not found") nil))))
     (chk! "no installed compiler has a working trapping UBSan" (or a b (and (null clang) (null gcc))))
     t))
 
@@ -1154,7 +1164,7 @@
   (sh/with-temp-dir "m18_c9d"
     (lambda (tmp)
       (let ((cc (or (sh/which "cc") (sh/which "clang") (sh/which "clang.par") (sh/which "gcc")))
-            (ready (available! (list "alien" "alien-compiler" "alien-ir-verify")))
+            (ready (available! (list "alien" "alien-compiler" "alien-ir-verify" "alien-run")))
             (isolated (equal (sh/getenv-or "ALIEN_ML_C9D_CLEAN" "") "1")))
         (if isolated (clean-tree!))
         (if cc (guards! cc tmp) (print "[SKIP] Gate 1: no C compiler"))
