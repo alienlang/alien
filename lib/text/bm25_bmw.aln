@@ -44,6 +44,22 @@
   (defmacro worse? (sc-a id-a sc-b id-b)
     `(or (f64< ,sc-a ,sc-b) (and (f64= ,sc-a ,sc-b) (fx> ,id-a ,id-b))))
 
+  ;; Packs (thrq, hlen) into one 56-bit fixnum (thrq <= 2^31-1, hlen <= 2^25-1).
+  (defmacro pack-hthr (thrq hlen)
+    `(fxor (fxshl ,thrq 25) ,hlen))
+
+  ;; Largest heap length pack-hthr can hold.
+  (defmacro hthr-max-hlen ()
+    `33554431)
+
+  ;; Extracts the heap length packed by pack-hthr.
+  (defmacro hthr-hlen (hthr)
+    `(fxand ,hthr (hthr-max-hlen)))
+
+  ;; Extracts the Q14 heap-root threshold packed by pack-hthr.
+  (defmacro hthr-thrq (hthr)
+    `(fxshr ,hthr 25))
+
   ;; Quantizes current top-k root threshold hscs[0] downward to Q14 fixnum (zero f64 param -> zero boxing!).
   (def- thr-to-q14-root ((hscs &f64-vec)) -> i64
     (let ((thr (f64-vec-ref hscs 0)))
@@ -375,36 +391,80 @@
     (k i64)
     (filt (? (fn (i64) bool))))
 
-  ;; Single-term block-skipping and posting scorer unified into one self-tail loop (O(1) stack on Wasm32).
-  (def- one-scan-blk ((oe OneEnv) (bi i64) (p i64) (pe i64) (thrq i64)
-                      (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
+  ;; Unfiltered single-term block-skipping and posting scorer in one self-tail loop (O(1) stack on Wasm32).
+  ;; dncut is the conservative tf==1 doc-norm cut for the current heap root (+Inf until the heap fills or
+  ;; while the root is zero), so a full heap can reject most of a surviving block in the same zero-frame
+  ;; leaf the two-term engine uses, with no f64 division and no rejected ties. Short tails stay scalar.
+  (def- one-scan-blk ((oe OneEnv) (bi i64) (p i64) (pe i64) (hthr i64)
+                      (hids !i32-vec) (hscs !f64-vec) (dncut f64)) -> (list core/Bm25Hit)
+    (let ((hlen (hthr-hlen hthr)) (thrq (hthr-thrq hthr)))
     (cond
       ((fx< p pe)
-       (let ((d (i32-vec-ref (oneenv-pdocs oe) p))
-             (filt (oneenv-filt oe)))
-         (if (and (not (null filt)) (not (funcall filt d)))
-           (one-scan-blk oe bi (fx+ p 1) pe thrq hids hscs hlen)
+       (let ((p (if (and (f64< dncut (f64/ 1.0 0.0)) (fx<= 16 (fx- pe p)))
+                  (scan-solo-reject (oneenv-pdocs oe) (oneenv-ptfs oe) (oneenv-dnorms oe) p pe 2147483647
+                                    (oneenv-ik1 oe) (f64-vec-ref hscs 0) dncut)
+                  p)))
+         (if (fx>= p pe)
+           (one-scan-blk oe bi p pe hthr hids hscs dncut)
+           (let* ((d (i32-vec-ref (oneenv-pdocs oe) p))
+                  (tf (i32-vec-ref (oneenv-ptfs oe) p))
+                  (dn (f64-vec-ref (oneenv-dnorms oe) d)))
+             (if (and (fx= tf 1) (f64> dn dncut))
+               (one-scan-blk oe bi (fx+ p 1) pe hthr hids hscs dncut)
+               (let* ((k (oneenv-k oe))
+                      (ftf (f64 tf))
+                      (sc (f64/ (f64* (oneenv-ik1 oe) ftf) (f64+ ftf dn))))
+                 (if (and (fx= hlen k) (not (worse? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc d)))
+                   (one-scan-blk oe bi (fx+ p 1) pe hthr hids hscs dncut)
+                   (let* (((hs0 !f64-vec) (f64-vec-set hscs k sc))
+                          (plan (heap-plan hids hs0 k hlen d))
+                          ((hi1 !i32-vec) (heap-apply-i32 hids hlen plan d))
+                          ((hs1 !f64-vec) (heap-apply-f64 hs0 k hlen plan))
+                          (nh (if (fx< hlen k) (fx+ hlen 1) hlen))
+                          (full (fx= nh k))
+                          (nt (if full (thr-to-q14-root hs1) 0))
+                          (ndc (if full (dnorm-cut-tf1 (oneenv-ik1 oe) (f64-vec-ref hs1 0)) (f64/ 1.0 0.0))))
+                     (one-scan-blk oe bi (fx+ p 1) pe (pack-hthr nt nh) hi1 hs1 ndc)))))))))
+      ((fx>= bi (oneenv-bend oe)) (drain-loop hids hscs hlen nil))
+      ((and (fx> thrq 0) (fx< (fx* (oneenv-qtf oe) (i32-vec-ref (oneenv-bq oe) bi)) thrq))
+       (one-scan-blk oe (fx+ bi 1) 0 0 hthr hids hscs dncut))
+      (t
+       (let* ((np (fx+ (oneenv-pstart oe) (fxshl (fx- bi (oneenv-bstart oe)) 6)))
+              (pend (oneenv-pend oe))
+              (pe0 (fx+ np 64))
+              (npe (if (fx< pe0 pend) pe0 pend)))
+         (one-scan-blk oe (fx+ bi 1) np npe hthr hids hscs dncut))))))
+
+  ;; Filtered single-term scorer in its own scalar self-tail loop: the caller guarantees a filter, and the
+  ;; reject leaf cannot run, so this loop carries no dncut or packed hthr state and tests neither per posting.
+  (def- one-scan-blk-filt ((oe OneEnv) (filt (fn (i64) bool)) (bi i64) (p i64) (pe i64) (thrq i64)
+                           (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
+    (cond
+      ((fx< p pe)
+       (let ((d (i32-vec-ref (oneenv-pdocs oe) p)))
+         (if (not (funcall filt d))
+           (one-scan-blk-filt oe filt bi (fx+ p 1) pe thrq hids hscs hlen)
            (let* ((k (oneenv-k oe))
                   (ftf (f64 (i32-vec-ref (oneenv-ptfs oe) p)))
                   (sc (f64/ (f64* (oneenv-ik1 oe) ftf) (f64+ ftf (f64-vec-ref (oneenv-dnorms oe) d)))))
              (if (and (fx= hlen k) (not (worse? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc d)))
-               (one-scan-blk oe bi (fx+ p 1) pe thrq hids hscs hlen)
+               (one-scan-blk-filt oe filt bi (fx+ p 1) pe thrq hids hscs hlen)
                (let* (((hs0 !f64-vec) (f64-vec-set hscs k sc))
                       (plan (heap-plan hids hs0 k hlen d))
                       ((hi1 !i32-vec) (heap-apply-i32 hids hlen plan d))
                       ((hs1 !f64-vec) (heap-apply-f64 hs0 k hlen plan))
                       (nh (if (fx< hlen k) (fx+ hlen 1) hlen))
                       (nt (if (fx= nh k) (thr-to-q14-root hs1) 0)))
-                 (one-scan-blk oe bi (fx+ p 1) pe nt hi1 hs1 nh)))))))
+                 (one-scan-blk-filt oe filt bi (fx+ p 1) pe nt hi1 hs1 nh)))))))
       ((fx>= bi (oneenv-bend oe)) (drain-loop hids hscs hlen nil))
       ((and (fx> thrq 0) (fx< (fx* (oneenv-qtf oe) (i32-vec-ref (oneenv-bq oe) bi)) thrq))
-       (one-scan-blk oe (fx+ bi 1) 0 0 thrq hids hscs hlen))
+       (one-scan-blk-filt oe filt (fx+ bi 1) 0 0 thrq hids hscs hlen))
       (t
        (let* ((np (fx+ (oneenv-pstart oe) (fxshl (fx- bi (oneenv-bstart oe)) 6)))
               (pend (oneenv-pend oe))
               (pe0 (fx+ np 64))
               (npe (if (fx< pe0 pend) pe0 pend)))
-         (one-scan-blk oe (fx+ bi 1) np npe thrq hids hscs hlen)))))
+         (one-scan-blk-filt oe filt (fx+ bi 1) np npe thrq hids hscs hlen)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Packed-cursor Block-Max WAND engine (Q >= 3) & symmetric 2-term engine (Q == 2)
@@ -485,10 +545,6 @@
        (if (fx>= (i32-vec-ref ,bdoc ,blk) ,target)
          ,blk
          (seek-blk-ge ,bdoc (fx+ ,blk 1) ,bend ,target))))
-
-  ;; Packs (thrq, hlen) into one 56-bit fixnum (thrq <= 2^31-1, hlen <= 2^25-1).
-  (defmacro pack-hthr (thrq hlen)
-    `(fxor (fxshl ,thrq 25) ,hlen))
 
   ;; Conservative dnorm threshold above which a tf==1 posting with weight w is strictly < thr (zero false rejects).
   (def- dnorm-cut-tf1 ((w f64) (thr f64)) -> f64
@@ -961,8 +1017,8 @@
              (pos0 (fxand c0 134217727))
              (doc1 (fxshr c1 27))
              (pos1 (fxand c1 134217727))
-             (hlen (fxand hthr 33554431))
-             (thrq (fxshr hthr 25))
+             (hlen (hthr-hlen hthr))
+             (thrq (hthr-thrq hthr))
              (p0 (fxand pp0 134217727))
              (p0e (fxshr pp0 27))
              (b0 (fxand bb0 134217727))
@@ -1082,7 +1138,7 @@
            (q (len qts)))
       (cond
         ((or (fx<= keff 0) (fx<= q 0)) nil)
-        ((fx= q 1)
+        ((and (fx= q 1) (fx<= keff (hthr-max-hlen)))
          (let* ((tid (car (car qts)))
                 (qtf (cdr (car qts)))
                 (ik1 (f64* (f64 qtf) (f64-vec-ref (core/bm25index-term-idf-k1 idx) tid)))
@@ -1092,8 +1148,12 @@
                 (b1 (i32-vec-ref (core/bm25index-term-blk-off idx) (fx+ tid 1)))
                 (oe (make-oneenv (core/bm25index-post-docs idx) (core/bm25index-post-tfs idx)
                                  (core/bm25index-blk-max-q idx) (core/bm25index-doc-norms idx)
-                                 ik1 qtf p0 p1 b0 b1 keff filt)))
-           (one-scan-blk oe b0 0 0 0 (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0)))
+                                 ik1 qtf p0 p1 b0 b1 keff filt))
+                ((hids !i32-vec) (i32-vec-make (fx+ keff 1) 0))
+                ((hscs !f64-vec) (lim/f64-vec-zeros (fx+ keff 1))))
+           (if (null filt)
+             (one-scan-blk oe b0 0 0 0 hids hscs (f64/ 1.0 0.0))
+             (one-scan-blk-filt oe filt b0 0 0 0 hids hscs 0))))
         ((and (fx= q 2) (null filt)
               (fx= (cdr (car qts)) 1) (fx= (cdr (car (cdr qts))) 1)
               (fx< nd (doc-sentinel))

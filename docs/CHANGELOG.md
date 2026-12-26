@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Faster BM25 Boolean and single-term search, exact scores:** common single-term top-10 runs about `1.5x` faster,
+  and Boolean AND, parsed OR/AND and NOT run `1.4x` to `1.5x` faster in pinned interleaved A/B. Boolean terms now
+  merge directly from the flat posting arrays, while a multi-term `QTerm` clause still sums its own terms first, so
+  doc ids, order and f64 score bits do not change. Filtered single-term queries keep their own tight scalar loop
+  and stay at or above parity, instead of paying for the unfiltered reject leaf they cannot use.
 - The audio C shims no longer carry checked-in copies of their Typed Alien-S leaf prototypes. Each build generates
   `adsp_native_leaf_s.h`, `adsp_shim_leaf_s.h`, `adsp_plugin_leaf_s.h` and `adsp_interpose_s.h` with `--emit-header`
   beside the object it links, so the declarations can't drift from the leaves. The Windows shims keep their inline

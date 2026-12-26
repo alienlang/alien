@@ -699,7 +699,7 @@
     (strbuf-to-str sb)
     (build-qterms (fx+ i 1) n (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 32) sb) (cat "q" (str i))))))
 
-;; Verifies 256-term BMW parity, exact blk-max-score for tf>=2, and multi-doc >256-token lwork reuse + growth.
+;; Verifies 256-term BMW parity, exact blk-max-score, lwork reuse, and multi-term QTerm f64 sum order.
 (def- test-bm25-audit-regressions? () -> bool
   (let* ((q256 (build-qterms 0 256 (strbuf-new 2048)))
          (q256-ok (res/result-unwrap-or
@@ -727,8 +727,27 @@
                        (res/Ok (and (fx= (bcore/bm25index-num-docs idx) 5)
                               (fx= (bcore/bm25index-num-terms idx) 600)
                               (fx= (len ph) 5))))
-                     nil)))
-    (and q256-ok bmax-ok lwork-ok)))
+                     nil))
+         ;; Multi-term QTerm clause must sum beta+gamma first: alpha+(beta+gamma) differs by 1 ulp from
+         ;; either left fold in this four-doc corpus, and sums-ok checks that discrimination in exact bits.
+         (sums-ok (res/result-unwrap-or
+            (let-result ((idx (bm25/bm25-build (vec (cat "alpha beta gamma " (th/rep "pad " 16)) "beta" "gamma" "gamma")))
+                         (sa (bm25/bm25-score-doc idx "alpha" 0))
+                         (sb (bm25/bm25-score-doc idx "beta" 0))
+                         (sc (bm25/bm25-score-doc idx "gamma" 0))
+                         (or-h (bm25/bm25-search-bool idx (bm25/QOr (list (bm25/QTerm "alpha") (bm25/QTerm "beta gamma"))) 10 nil))
+                         (and-h (bm25/bm25-search-bool idx (bm25/QAnd (list (bm25/QTerm "alpha") (bm25/QTerm "beta gamma"))) 10 nil)))
+              (let ((want (f64->bits (f64+ sa (f64+ sb sc)))))
+                (res/Ok (and (not (= want (f64->bits (f64+ (f64+ sa sb) sc))))
+                             (not (= want (f64->bits (f64+ (f64+ sa sc) sb))))
+                             (fx= (len or-h) 4)
+                             (fx= (bm25/bm25hit-id (car or-h)) 0)
+                             (= want (f64->bits (bm25/bm25hit-score (car or-h))))
+                             (fx= (len and-h) 1)
+                             (fx= (bm25/bm25hit-id (car and-h)) 0)
+                             (= want (f64->bits (bm25/bm25hit-score (car and-h))))))))
+            nil)))
+    (and q256-ok bmax-ok lwork-ok sums-ok)))
 
 ;; ---------------------------------------------------------------------------
 ;; Full 10,000 x 128d HNSW Recall@10 >= 0.97 Gate (Cosine, IP, L2) + Bit-Exact Digest
@@ -1727,7 +1746,7 @@
     ((not (test-hybrid-search?)) "FAIL: hybrid search")
     ((not (test-search-zscore-and-stack?)) "FAIL: zscore underflow / large rrf stack regression")
     ((not (test-review-regressions?)) "FAIL: adversarial review regressions (C1/M5/M6/L1/L3/L4)")
-    ((not (test-bm25-audit-regressions?)) "FAIL: bm25 256-term and exact blk-max-score regressions")
+    ((not (test-bm25-audit-regressions?)) "FAIL: bm25 256-term, exact blk-max-score, and QTerm sum-order regressions")
     ((not (test-fixmax-regressions?)) "FAIL: fixmax edit-distance / hybrid-query candidate-k regressions")
     ((not (test-bm25-opt-regressions?)) "FAIL: bm25 tie-breaking, SWAR rollback, and position regressions")
     ((not (test-bm25-bool-max-terms?)) "FAIL: bm25-query max-query-terms enforcement")
