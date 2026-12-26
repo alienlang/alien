@@ -581,7 +581,7 @@ static bool ht_resolve(RtState *st, HtTable *t, HtBatch *b, HtError e) {
  * Every lane keeps the scalar order and count of FP32 roundings. NaN payload selection is unspecified, as
  * between scalar builds on different ISAs. BF16 is widened and rounded with integers only, matching
  * rt_f32_to_bf16. Lanes with a +-0 gradient, even over signaling NaNs, keep their bits and raise no FP flag. */
-#if defined(__AVX512F__) || defined(__clang__) /* Clang splits wide steps into native registers. */
+#if defined(__AVX512F__) || (defined(__clang__) && defined(__aarch64__))
 #define HT_VBYTES 64
 #elif defined(__AVX__)
 #define HT_VBYTES 32
