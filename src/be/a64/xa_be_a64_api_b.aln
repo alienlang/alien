@@ -1924,13 +1924,16 @@
       (case op
         (mvn-r
          (cond
-           ((and (pairp r1) (eq (car (car r1)) 'and-r)
+           ((and (pairp r1) (or (eq (car (car r1)) 'and-r) (eq (car (car r1)) 'orr-r))
                  (let* ((r (nth 1 ins)) (d (nth 1 (car r1))) (a (nth 2 (car r1))) (b (nth 3 (car r1))))
-                   (and (or (fx= a r) (fx= b r)) (not (and (fx= a r) (fx= b r)))
+                   (and (fx< r 31) (fx< d 31) (fx< a 31) (fx< b 31) (fx< (nth 2 ins) 31)
+                        (or (fx= a r) (fx= b r)) (not (and (fx= a r) (fx= b r)))
                         (or (fx= d r) (xa-be-a64-pp-dead-after-p r (cdr r1) lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))))
-            (let* ((r (nth 1 ins)) (s (nth 2 ins)) (a2 (car r1)) (other (if (fx= (nth 3 a2) r) (nth 2 a2) (nth 3 a2))))
+            (let* ((r (nth 1 ins)) (s (nth 2 ins)) (a2 (car r1))
+                   (other (if (fx= (nth 3 a2) r) (nth 2 a2) (nth 3 a2)))
+                   (nop (if (eq (car a2) 'and-r) 'bic-r 'orn-r)))
               (xa-be-a64-post-peep-loop (cdr r1) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p m32-ctx
-                (xa-cl4 'bic-r (nth 1 a2) other s acc) t)))
+                (xa-cl4 nop (nth 1 a2) other s acc) t)))
            ((and (pairp r1) (eq (car (car r1)) 'csel))
             (let ((fc (xa-be-a64-peep-fold-csel-op ins (car r1))))
               (if (and (not (null fc))
@@ -2135,11 +2138,12 @@
                (lm4 (if (eq ir6 ir5) lm3 (nth 1 sp4)))
                (li4 (if (eq ir6 ir5) li3
                       (xa-be-a64-peep-live-solve (if single-ret-p (xa-be-a64-pp-fix-ret-live (nth 0 sp4) nil) (nth 0 sp4))
-                        lm4 (map) 477626369 call-use-m 8))))
-          (xa-be-a64-pp-hoist-seg-base ir6 lm4 li4 call-use-m single-ret-p raw-mv-p))))))
+                        lm4 (map) 477626369 call-use-m 8)))
+               (ir7 (xa-be-a64-pp-hoist-seg-base ir6 lm4 li4 call-use-m single-ret-p raw-mv-p)))
+          (if (eq ir7 ir4) ir7 (xa-be-a64-pp-val-cse ir7)))))))
 
 ;; Run AArch64 post-peepholes (6-arg entrypoint used by selftests without AIR function context).
-(def- xa-be-a64-post-peep-ex (ir call-use-m single-ret-p raw-mv-p safe-min fp-only)
+(def xa-be-a64-post-peep-ex (ir call-use-m single-ret-p raw-mv-p safe-min fp-only)
   (xa-be-a64-post-peep-fn ir nil call-use-m single-ret-p raw-mv-p safe-min fp-only))
 
 ;; Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
@@ -2331,7 +2335,7 @@
 (def- xa-be-a64-compile-air-fn-sv-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra ev-p)
   (let* ((pgo (xa-cmod-pgo cmod))
          (fn-pgo (if (not (xa-pgo-active-p pgo)) nil (xa-pgo-match-fn-blocks pgo air-l-fn0 "a64")))
-         (air-l-fn0a (if fast-ra-p air-l-fn0 (xa-be-a64-hoist-loop-consts air-l-fn0)))
+         (air-l-fn0a (if fast-ra-p air-l-fn0 (xa-be-a64-hoist-loop-consts (xa-be-a64-fuse-bzhi-fn air-l-fn0))))
          (air-l-fn0b (if fast-ra-p air-l-fn0a (xa-be-a64-mark-os-direct-allocs air-l-fn0a)))
          (ipra-m (if (null ipra) nil (vec-ref ipra 1)))
          (ipra-lbl-m (if (null ipra) nil (vec-ref ipra 2)))

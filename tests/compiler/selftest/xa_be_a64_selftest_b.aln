@@ -1716,7 +1716,8 @@
                   (xa-be-a64-selftest-storex-scratch-ok)
                   (xa-be-a64-selftest-a64-peep-range-ok)
                   (xa-be-a64-selftest-w2-review-ok)
-                  (xa-be-a64-selftest-w4p3-f32-splat-ok))))
+                  (xa-be-a64-selftest-w4p3-f32-splat-ok)
+                  (xa-be-a64-zstd-opt-selftest))))
     (if ok t (error (cat "a64 opt-codegen selftest failed: " (format-sexp (list 'ven ven-ok 'rot rot-ir)))))))
 
 ;; Pin Wave 2 adversarial review counterexamples: odd-qword `simd` `last-c` reset in extra call args,
@@ -2736,3 +2737,138 @@
   (if (and (xa-be-a64-w4sd-pos-selftest) (xa-be-a64-w4sd-neg-selftest) (xa-be-a64-w4sd-neg-r2-selftest))
     t
     (error "a64 Wave-4S-D peephole selftest failed")))
+
+;; Count instructions in `ir` matching `(add-i rd _ imm)` (`rd < 0` matches any `rd`).
+(def- xa-be-a64-st-count-addi (ir (rd i64) (imm i64) (acc i64)) -> i64
+  (if (null ir)
+    acc
+    (let ((ins (car ir)))
+      (xa-be-a64-st-count-addi (cdr ir) rd imm
+        (if (and (eq (car ins) 'add-i) (or (fx< rd 0) (equal (nth 1 ins) rd)) (equal (nth 3 ins) imm))
+          (fx+ acc 1)
+          acc)))))
+
+;; AIR-to-AArch64 selftests for Zstd `bzhi` loop-hoist, 32B `v.load`/`v.store` `ldp-q`/`stp-q` + CSP-v1 binding, and `bic`/`orn`/`and-bm`.
+(def- xa-be-a64-zstd-air-selftest () -> bool
+  (let* ((bz-src (cat "(air-module st_a64_bzhi\n"
+                      "  (func f ((w i64) (k1 i64) (k2 i64) (k3 i64) (n i64)) -> (i64) (attrs no-tc noguard)\n"
+                      "    (block entry ((w i64) (k1 i64) (k2 i64) (k3 i64) (n i64))\n"
+                      "      (jump (lp (i 0) w)))\n"
+                      "    (block lp ((i i64) (acc i64)) (attrs loop-header)\n"
+                      "      (= (c b1) (l.lt i n))\n"
+                      "      (br c (body) (done)))\n"
+                      "    (block body ()\n"
+                      "      (= (s1 i64) (l.shl (i 1) k1))\n"
+                      "      (= (m1 i64) (l.sub s1 (i 1)))\n"
+                      "      (= (t0 i64) (l.xor acc (i 7)))\n"
+                      "      (= (b1x i64) (l.and t0 m1))\n"
+                      "      (= (s2 i64) (l.shl (i 1) k2))\n"
+                      "      (= (m2 i64) (l.add s2 (i -1)))\n"
+                      "      (= (b2x i64) (l.and m2 b1x))\n"
+                      "      (= (s3 i64) (l.shl (i 1) k3))\n"
+                      "      (= (m3 i64) (l.add (i -1) s3))\n"
+                      "      (= (b3x i64) (l.and b2x m3))\n"
+                      "      (= (i1 i64) (l.add i (i 1)))\n"
+                      "      (jump (lp i1 b3x)))\n"
+                      "    (block done () (ret acc))))"))
+         (bz-pr (xa-air-parse-str bz-src))
+         (bz-cr (if (car bz-pr) (xa-be-a64-compile-mod-opts (cdr bz-pr) (map) (xa-cmod-new) nil t) (xa-air-err "bz")))
+         (bz-ir (if (xa-air-err-p bz-cr) nil (car (nth 0 (cdr bz-cr)))))
+         (bz-ev (if (car bz-pr)
+                  (xa-be-a64-compile-fn-ev (car (xa-air-mod-funcs (cdr bz-pr))) (map) nil (xa-cmod-new) (xa-air-ra-target-a64) nil nil)
+                  (xa-air-err "bzev")))
+         (bz-ok (and (not (xa-air-err-p bz-cr)) (not (xa-air-err-p bz-ev))
+                     (fx= (xa-be-a64-ir-count-op-loop bz-ir 'movn 0) 1)
+                     (fx= (xa-be-a64-ir-count-op-loop bz-ir 'lslv 0) 3)
+                     (fx= (xa-be-a64-ir-count-op-loop bz-ir 'bic-r 0) 3)))
+         (vq-src (cat "(air-module st_a64_vq32\n"
+                      "  (func cp32 ((dst val) (doff i64) (src val) (soff i64)) -> (val) (attrs no-tc noguard)\n"
+                      "    (block entry ((dst val) (doff i64) (src val) (soff i64))\n"
+                      "      (= (s0 i64) (l.add soff (i 11)))\n"
+                      "      (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) src s0))\n"
+                      "      (= (s1 i64) (l.add soff (i 27)))\n"
+                      "      (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) src s1))\n"
+                      "      (= (d0 i64) (l.add doff (i 11)))\n"
+                      "      (v.store (type (vec i8 16)) dst d0 v0)\n"
+                      "      (= (d1 i64) (l.add doff (i 27)))\n"
+                      "      (v.store (type (vec i8 16)) dst d1 v1)\n"
+                      "      (ret dst))))"))
+         (vq-pr (xa-air-parse-str vq-src))
+         (vq-cr (if (car vq-pr) (xa-be-a64-compile-mod-opts (cdr vq-pr) (map) (xa-cmod-new) nil t) (xa-air-err "vq")))
+         (vq-ir (if (xa-air-err-p vq-cr) nil (car (nth 0 (cdr vq-cr)))))
+         (vq-ev (if (car vq-pr)
+                  (xa-be-a64-compile-fn-ev (car (xa-air-mod-funcs (cdr vq-pr))) (map) nil (xa-cmod-new) (xa-air-ra-target-a64) nil nil)
+                  (xa-air-err "vqev")))
+         (vq-evs (if (xa-air-err-p vq-ev) "" (nth 4 vq-ev)))
+         (vq-ok (and (not (xa-air-err-p vq-cr)) (not (xa-air-err-p vq-ev))
+                     (fx= (xa-be-a64-ir-count-op-loop vq-ir 'ldp-q-off 0) 1)
+                     (fx= (xa-be-a64-ir-count-op-loop vq-ir 'stp-q-off 0) 1)
+                     (fx= (xa-be-a64-ir-count-op-loop vq-ir 'ldr-rq 0) 0)
+                     (fx= (xa-be-a64-ir-count-op-loop vq-ir 'str-rq 0) 0)
+                     (fx>= (string-find vq-evs "(\"v0\" " 0) 0)
+                     (fx>= (string-find vq-evs "(\"v1\" " 0) 0)
+                     (fx< (string-find vq-evs "\"x16\"" 0) 0)))
+         (sh-src (cat "(air-module st_a64_shnot\n"
+                      "  (func shn ((a i64) (b i64) (c i64)) -> (i64) (attrs no-tc noguard)\n"
+                      "    (block entry ((a i64) (b i64) (c i64))\n"
+                      "      (= (nb i64) (l.not b))\n"
+                      "      (= (x1 i64) (l.and a nb))\n"
+                      "      (= (nc i64) (l.not c))\n"
+                      "      (= (x2 i64) (l.or nc x1))\n"
+                      "      (= (r1 i64) (l.sar x2 (i 3)))\n"
+                      "      (= (r2 i64) (l.shl r1 (i 3)))\n"
+                      "      (ret r2))))"))
+         (sh-pr (xa-air-parse-str sh-src))
+         (sh-cr (if (car sh-pr) (xa-be-a64-compile-mod-opts (cdr sh-pr) (map) (xa-cmod-new) nil t) (xa-air-err "sh")))
+         (sh-ir (if (xa-air-err-p sh-cr) nil (car (nth 0 (cdr sh-cr))))))
+    (and bz-ok vq-ok (not (xa-air-err-p sh-cr))
+         (xa-be-a64-ir-has-op-p sh-ir 'bic-r)
+         (xa-be-a64-ir-has-op-p sh-ir 'orn-r)
+         (xa-be-a64-ir-has-exact-op-p sh-ir '(and-bm 0 0 61 60)))))
+
+;; MIR peephole/hoist selftests for `mvn-r + orr-r -> orn-r`, `rq4` `bl` safety, `x17` straight-line base hoist + `pp-val-cse`, and `v16` `str-rq`.
+(def- xa-be-a64-zstd-mir-selftest () -> bool
+  (let* ((vq-nobl (xa-be-a64-peep-pair-ldst-ex
+                    '((lbl "f") (add-i 16 0 11) (str-rq 5 16 2 0) (add-i 16 0 27) (str-rq 3 16 2 0) (bl "local_helper") (ret))
+                    nil nil))
+         (orn-ok (xa-be-a64-post-peep-ex '((lbl "fo") (mvn-r 2 1) (orr-r 0 3 2) (ret)) nil t nil 0 nil))
+         (orn-xzr (xa-be-a64-post-peep-ex '((lbl "fx") (mvn-r 31 1) (orr-r 0 3 31) (ret)) nil t nil 0 nil))
+         (hp-ir '((lbl "hp")
+                  (add-i 16 19 11) (ldrsw-rx 2 16 2 1) (add-i 16 20 11) (str-rh 2 16 3 0)
+                  (add-i 16 19 11) (ldrsw-rx 4 16 4 1) (add-i 16 20 11) (str-rh 4 16 5 0)
+                  (add-i 16 19 11) (ldrsw-rx 6 16 6 1) (add-i 16 20 11) (str-rh 6 16 7 0)
+                  (add-r 0 0 1) (add-r 0 0 2) (add-r 0 0 3) (add-r 0 0 4) (add-r 0 0 5) (add-r 0 0 6) (add-r 0 0 7)
+                  (add-r 0 0 8) (add-r 0 0 9) (add-r 0 0 10) (add-r 0 0 11) (add-r 0 0 12) (add-r 0 0 13)
+                  (add-r 0 0 14) (add-r 0 0 15) (ret)))
+         (hp-out (xa-be-a64-post-peep-ex hp-ir nil t nil 0 nil))
+         (hp-lbl '((lbl "hpl")
+                   (add-i 16 19 11) (ldrsw-rx 2 16 2 1) (lbl ".Lmid") (add-i 16 19 11) (ldrsw-rx 4 16 4 1)
+                   (add-r 0 0 1) (add-r 0 0 2) (add-r 0 0 3) (add-r 0 0 4) (add-r 0 0 5) (add-r 0 0 6) (add-r 0 0 7)
+                   (add-r 0 0 8) (add-r 0 0 9) (add-r 0 0 10) (add-r 0 0 11) (add-r 0 0 12) (add-r 0 0 13)
+                   (add-r 0 0 14) (add-r 0 0 15) (ret)))
+         (hp-lbl-out (xa-be-a64-post-peep-ex hp-lbl nil t nil 0 nil))
+         (hp-bl '((lbl "hpb")
+                  (add-i 16 19 11) (ldrsw-rx 2 16 2 1) (add-i 16 19 11) (ldrsw-rx 4 16 4 1)
+                  (add-r 0 0 1) (add-r 0 0 2) (add-r 0 0 3) (add-r 0 0 4) (add-r 0 0 5) (add-r 0 0 6) (add-r 0 0 7)
+                  (add-r 0 0 8) (add-r 0 0 9) (add-r 0 0 10) (add-r 0 0 11) (add-r 0 0 12) (add-r 0 0 13)
+                  (add-r 0 0 14) (add-r 0 0 15) (bl "local_helper") (ret)))
+         (hp-bl-out (xa-be-a64-post-peep-ex hp-bl nil t nil 0 nil))
+         (v16-st (xa-be-a64-lh-selftest-run
+                   '((lbl "fv16") (cmp-r 2 3) (bcond "ge" 92) (lbl 91) (add-i 16 0 11) (str-rq 16 16 2 0)
+                     (add-i 2 2 16) (cmp-r 2 3) (bcond "lt" 91) (lbl 92) (ret))))
+         (x16-st (xa-be-a64-lh-selftest-run
+                   '((lbl "fx16") (cmp-r 2 3) (bcond "ge" 92) (lbl 91) (add-i 16 0 11) (str-rx 16 16 2 0)
+                     (add-i 2 2 8) (cmp-r 2 3) (bcond "lt" 91) (lbl 92) (ret)))))
+    (and (not (xa-be-a64-ir-has-op-p vq-nobl 'stp-q-off))
+         (xa-be-a64-ir-has-exact-op-p orn-ok '(orn-r 0 3 1))
+         (not (xa-be-a64-ir-has-op-p orn-xzr 'orn-r))
+         (fx= (xa-be-a64-st-count-addi hp-out 17 11 0) 1)
+         (fx= (xa-be-a64-st-count-addi hp-out 16 11 0) 1)
+         (fx= (xa-be-a64-st-count-addi hp-lbl-out 17 11 0) 0)
+         (fx= (xa-be-a64-st-count-addi hp-bl-out 17 11 0) 0)
+         (not (null v16-st))
+         (null x16-st))))
+
+;; Combined Zstd-motivated AArch64 backend optimization selftest (AIR lowering + MIR peepholes/base hoisting).
+(def- xa-be-a64-zstd-opt-selftest () -> bool
+  (and (xa-be-a64-zstd-air-selftest) (xa-be-a64-zstd-mir-selftest)))

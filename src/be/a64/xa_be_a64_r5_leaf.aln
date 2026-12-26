@@ -1915,6 +1915,10 @@
 (def xa-be-a64-lh-regoff-st-p (op)
   (case op ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq) t) (else nil)))
 
+;; True when `op` is a GPR register-offset store whose value operand `rt` is a GPR (not FPR/NEON).
+(def xa-be-a64-lh-gpr-regoff-st-p (op)
+  (case op ((str-rx str-rw str-rh str-rb) t) (else nil)))
+
 ;; Local jump target of any direct branch (`b`/`b-far` and every conditional or `-far` form), or nil.
 ;; Unlike `xa-be-a64-peep-br-tgt`, unconditional jumps count, so a cold path re-entering a loop is seen.
 (def xa-be-a64-lh-jmp-tgt (ins)
@@ -2076,7 +2080,7 @@
   (let ((nx (vec-ref v rp)))
     (and (xa-be-a64-lh-regoff-op-p (car nx))
          (equal (nth 2 nx) 16) (not (equal (nth 3 nx) 16))
-         (or (not (xa-be-a64-lh-regoff-st-p (car nx))) (not (equal (nth 1 nx) 16)))
+         (or (not (xa-be-a64-lh-gpr-regoff-st-p (car nx))) (not (equal (nth 1 nx) 16)))
          (or (and (case (car nx) ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx) t) (else nil))
                   (equal (nth 1 nx) 16))
              (let* ((p2 (fx+ rp 1))
@@ -2369,7 +2373,7 @@
                                 (let ((nx (vec-ref v (fx+ i 1))))
                                   (and (xa-be-a64-lh-regoff-op-p (car nx))
                                        (equal (nth 2 nx) 16) (not (equal (nth 3 nx) 16))
-                                       (or (not (xa-be-a64-lh-regoff-st-p (car nx))) (not (equal (nth 1 nx) 16)))))
+                                       (or (not (xa-be-a64-lh-gpr-regoff-st-p (car nx))) (not (equal (nth 1 nx) 16)))))
                                 (let* ((p2 (fx+ i 2))
                                        (e2 (if (fx< (fx+ p2 130) n) (fx+ p2 130) n))
                                        (t16 (xa-air-opt-lv-vec-to-list v p2 e2 nil)))
