@@ -3375,7 +3375,7 @@
          (wr (dh/u8-written o-u8)))
     (and (fx> wr 0) (raw-ok (dp/enc-dp-l6-str s "" "") s) (raw-ok (dh/tvec->str o-u8 wr) s))))
 
-;; Builds a >= 12-deep colliding tail-anchor block after 32 KiB to exercise 8x tj-scan-hit plus recursive hop 9+.
+;; Builds a >= 12-deep colliding tail-anchor block after 32 KiB to exercise tj-loop5 past its first four turns.
 (def- w9b-deep-chain-go ((sb !strbuf) (k i64) (lim i64)) -> str
   (if (fx>= k lim)
     (strbuf-to-str (strbuf-push-str! sb "PA00_MATCH_HEAD_0_TAIL_ANCHOR_ZZ_END_PAD_0123456789"))
@@ -3399,7 +3399,7 @@
          (wr (dh/u8-written o1)))
     (and (not (fx= (fxand (i32-vec-ref hw 5) 3) 0)) (fx> wr 0) (raw-ok (dh/tvec->str o1 wr) want))))
 
-;; Tests Wave 9B DP-routed 32 KiB handoff, dist=32768, 12-deep tj-scan-hit, and 32 KiB ASCII ratio non-regression.
+;; Tests Wave 9B DP-routed 32 KiB handoff, dist=32768, 12-deep tj-loop5, and 32 KiB ASCII ratio non-regression.
 (def- t-enc-w9b-dp ((tl Tally)) -> Tally
   (let* ((s-32730 (w9b-med-text 32730 11)) (s-32768 (w9b-med-text 32768 17)) (s-32800 (w9b-med-text 32800 23))
          (s-66k (w9b-med-text 66000 31)) (s-131k (w9b-med-text 131072 47))
@@ -3414,7 +3414,7 @@
        (and (w9b-dp-direct-ok? s-32730) (w9b-dp-direct-ok? s-32768) (w9b-dp-direct-ok? s-32800)
             (w9b-lvl-rt-ok? s-32730 6) (w9b-lvl-rt-ok? s-32768 6) (w9b-lvl-rt-ok? s-32800 6)
             (w9b-dp-routed? s-d32k) (w9b-dp-direct-ok? s-d32k) (w9b-lvl-rt-ok? s-d32k 6)))
-      ("deflate l6 w9b >=12-deep tail chain & 8x tj-scan-hit direct + routed"
+      ("deflate l6 w9b >=12-deep tail chain & tj-loop5 direct + routed"
        (and (w9b-dp-direct-ok? s-66k) (w9b-dp-direct-ok? s-131k)
             (w9b-lvl-rt-ok? s-66k 6) (w9b-lvl-rt-ok? s-131k 6)
             (w9b-dp-direct-ok? s-deep) (w9b-lvl-rt-ok? s-deep 6)))
@@ -3435,7 +3435,7 @@
      (and (w9b-lvl-rt-ok? (cat (w9b-med-text 66000 71) (bytes-byte 200) (w9b-med-text 34000 79)) 1)
           (w9b-lvl-rt-ok? (cat (w9b-med-text 270000 89) (bytes-byte 200) "tail") 1)))))
 
-;; Regression suite for Wave 9B-Enc: DP-routed 32 KiB handoff, dist=32768, 12-deep tj-scan-hit, utoks split boundaries, and L1 > 256 KiB.
+;; Regression suite for Wave 9B-Enc: DP-routed 32 KiB handoff, dist=32768, 12-deep tj-loop5, utoks split boundaries, and L1 > 256 KiB.
 (def- t-enc-w9b-regress ((tl Tally)) -> Tally
   (t-enc-w9b-huff-l1 (t-enc-w9b-dp tl)))
 
@@ -3979,10 +3979,10 @@
       ("deflate w7h every split-token length, compact toks" (w7h-lens-ok? 3 1 257 2))
       ("deflate w7h split tokens in a fixed block" (and (w7h-lens-ok? 258 1 32768 1) (w7h-lens-ok? 11 247 2048 1)))
       ("deflate w7h dp chunk ends" (w7h-ends-ok? med 65532 65545))
-      ("deflate w7h L6 text stream pinned" (fx= (w7h-sig med 6) 263937164037216))
-      ("deflate w7h L6 run tails pinned" (fx= (w7h-stream-sig (dp/enc-dp-l6-str runs "" "") runs) 123316552154889))
-      ("deflate w7h L6 deep chains pinned" (fx= (w7h-sig deep 6) 144186918363719))
-      ("deflate w7h L6 mixed chunks pinned" (fx= (w7h-sig bin 6) 311109193274254))
+      ("deflate w7h L6 text stream pinned" (fx= (w7h-sig med 6) 263466432738309))
+      ("deflate w7h L6 run tails pinned" (fx= (w7h-stream-sig (dp/enc-dp-l6-str runs "" "") runs) 123238436379466))
+      ("deflate w7h L6 deep chains pinned" (fx= (w7h-sig deep 6) 143987287209865))
+      ("deflate w7h L6 mixed chunks pinned" (fx= (w7h-sig bin 6) 310586983613477))
       ("deflate w7h L1 text and record streams pinned"
        (all-fx= ((w7h-sig med 1) 281027839130062) ((w7h-sig runs 1) 163625807194904) ((w7h-sig rec 1) 5093246210647))))))
 
@@ -4317,7 +4317,7 @@
          (w7j-sweep-raw6-ok? fib wf2 reff (fx+ ofn 24) (fx+ ofn 44))
          (w7j-sweep-planned-ok? ss we1 refe (fx+ oe0n 19) (fx+ oe0n 32)))))
 
-;; Wave 7J: SWAR lane 0..7 + 7dcf0e24 base pins, 8x build-links-4!, L1 raw/zlib dedup, ml==15 -6!, tight handoff, and 20-bit wrap guard.
+;; Wave 7J: SWAR lane 0..7 pins, 8x build-links-4!, L1 raw/zlib dedup, ml==15 -6!, tight handoff, and 20-bit wrap guard.
 (def- t-w7j ((tl Tally)) -> Tally
   (let* ((swar-ok (w7j-swar-text))
          (swar-8ctl (cat (w7j-swar-8ctl-hdr) (sub swar-ok 0 69936)))
@@ -4334,22 +4334,22 @@
          ((of !u8-vec) (dh/emit-planned-u8! fib wf (u8-vec-make 8192 0) 0 0 0))
          (ofn (dh/u8-written of)) (fib-c (dh/tvec->str of ofn)))
     (checks tl
-      ("deflate w7j SWAR ASCII/8ctl/9ctl DP & L6 pinned to base 7dcf0e24"
+      ("deflate w7j SWAR ASCII/8ctl/9ctl DP & L6 pinned"
        (and (w9b-dp-routed? swar-ok) (w9b-dp-routed? swar-8ctl) (w9b-dp-routed? swar-9ctl)
-            (all-fx= ((w7h-stream-sig (dp/enc-dp-l6-str swar-ok "" "") swar-ok) 134495906397823)
-                     ((w7h-sig swar-ok 6) 134495906397823)
-                     ((w7h-stream-sig (dp/enc-dp-l6-str swar-8ctl "" "") swar-8ctl) 134527907502814)
-                     ((w7h-sig swar-8ctl 6) 134527907502814)
-                     ((w7h-stream-sig (dp/enc-dp-l6-str swar-9ctl "" "") swar-9ctl) 135492544927202)
-                     ((w7h-sig swar-9ctl 6) 135492544927202))))
+            (all-fx= ((w7h-stream-sig (dp/enc-dp-l6-str swar-ok "" "") swar-ok) 134284818463417)
+                     ((w7h-sig swar-ok 6) 134284818463417)
+                     ((w7h-stream-sig (dp/enc-dp-l6-str swar-8ctl "" "") swar-8ctl) 134322439606590)
+                     ((w7h-sig swar-8ctl 6) 134322439606590)
+                     ((w7h-stream-sig (dp/enc-dp-l6-str swar-9ctl "" "") swar-9ctl) 135363735467896)
+                     ((w7h-sig swar-9ctl 6) 135363735467896))))
       ("deflate w7j SWAR lanes 0..7 control and borrow boundaries"
        (and (w7j-swar-ctl0-31-ok? hdr8 tri-tail 0) (w7j-swar-lanes-go? hdr8 tri-tail 0)))
-      ("deflate w7j 8x build-links-4! alignments and base 7dcf0e24 pins"
+      ("deflate w7j 8x build-links-4! alignments and pins"
        (and (w7j-dp-align-ok? swar-ok 65528 65548)
-            (all-fx= ((w7h-stream-sig (dp/enc-dp-l6-str sub65536 "" "") sub65536) 126122251756197)
-                     ((w7h-sig sub65536 6) 126122251756197)
-                     ((w7h-stream-sig (dp/enc-dp-l6-str sub65544 "" "") sub65544) 126135159990218)
-                     ((w7h-sig sub65544 6) 126135159990218))))
+            (all-fx= ((w7h-stream-sig (dp/enc-dp-l6-str sub65536 "" "") sub65536) 125927135226226)
+                     ((w7h-sig sub65536 6) 125927135226226)
+                     ((w7h-stream-sig (dp/enc-dp-l6-str sub65544 "" "") sub65544) 125945552611206)
+                     ((w7h-sig sub65544 6) 125945552611206))))
       ("deflate w7j L1 raw-lit dedup raw+zlib str == into! pinned to base 7dcf0e24"
        (and (equal l1-str (raw-comp-into rawbin 1 80000)) (fx= (w7h-stream-sig l1-str rawbin) 271563029005550)
             (equal l1-zstr (zl-comp-into rawbin 1 80000)) (fx= (w7j-zlib-sig l1-zstr rawbin) 271588272949119)))

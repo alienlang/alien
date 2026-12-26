@@ -1,6 +1,6 @@
 ;;; Pure-Alien (--strict-types --caps none) Wave-7U deflate regression & adversarial test suite.
 ;;; Covers Mode 2 inline unfused/overlap inflate, L9 h5-ins-rle1! + 512 MiB cutoff + base goldens, L6 DP binary
-;;; scan-chunk-bin!/search-h3/tj-scan-hit, hand-built BTYPE=1 fixed & 12..15-bit BTYPE=2 dynamic (r5-sec-go! + sw-fast-inflate!),
+;;; scan-chunk-bin!/search-h3/tj-loop5, hand-built BTYPE=1 fixed & 12..15-bit BTYPE=2 dynamic (r5-sec-go! + sw-fast-inflate!),
 ;;; and exact error codes/messages across string, -into!, and -into-ctx! APIs.
 
 (import deflate :as z)
@@ -42,7 +42,7 @@
            (b (cat (bytes-u32 (fx* k 2654435761)) (bytes-u32 (fx* (fx+ k 17) 2246822519)))))
       (gen-m2-ov (fx- k 1) (strbuf-push-str! (strbuf-push-str! sb a) b)))))
 
-;; Generates structured binary + random blocks hitting L6 DP scan-chunk-bin!, search-h3, and tj-scan-hit.
+;; Generates structured binary + random blocks hitting L6 DP scan-chunk-bin!, search-h3, and tj-loop5.
 (def- gen-bin-dp ((blk i64) (max-blk i64) (st i64) (sb !strbuf)) -> str
   (if (fx>= blk max-blk) (strbuf-to-str sb)
     (let* ((hdr (cat (bytes-u32 (fxor 1313554688 (fxand blk 15)))

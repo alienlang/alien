@@ -414,9 +414,9 @@
   (let* ((src (gen-text 0 600000 4242 (strbuf-new 602000)))
          (a (sub src 0 524287)) (b (sub src 0 524288)) (c (sub src 0 600000))
          (ca (dp/enc-dp-l6-str a "" "")) (cb (dp/enc-dp-l6-str b "" "")) (cc (dp/enc-dp-l6-str c "" "")))
-    (and (fx= (len ca) 26922) (fx= (z/adler32 ca) 4080293406)
-         (fx= (len cb) 26777) (fx= (z/adler32 cb) 591992971)
-         (fx= (len cc) 30621) (fx= (z/adler32 cc) 2262181958)
+    (and (fx= (len ca) 26889) (fx= (z/adler32 ca) 3984951284)
+         (fx= (len cb) 26774) (fx= (z/adler32 cb) 1408967356)
+         (fx= (len cc) 30620) (fx= (z/adler32 cc) 2031371951)
          (raw-inf3-ok? ca a cx) (raw-inf3-ok? cb b cx) (raw-inf3-ok? cc c cx))))
 
 ;; Generates deterministic PRNG byte string of length n with LCG seed st (printable when print? is t).
