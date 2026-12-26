@@ -5174,6 +5174,10 @@
     (run-skippable-oracle repo-dir alien tmp-dir "x509_oracle" "tests/stdlib/net/x509_oracle_test.aln"
       "x509_oracle vs CA-bundle/OpenSSL/ssh-keygen" "X509_ORACLE_SKIP" "X509_ORACLE_OK" (list 'o1 'o2 'o1gc 'o2gc))
     (run-checked-codec repo-dir alien tmp-dir "pem_checked" "tests/pem_checked_test.aln" "PEM_CHECKED_OK ALL_TESTS_PASSED")
+    (run-modes repo-dir alien "pem_regress Wave-7S regressions --strict-types --caps none"
+      "tests/stdlib/codec/pem_regress_test.aln" (list "--strict-types" "--caps" "none")
+      "PEM_REGRESS_OK ALL_TESTS_PASSED" (all-modes))
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "pem_regress" "tests/stdlib/codec/pem_regress_test.aln")
     (run-checked-codec repo-dir alien tmp-dir "x509_checked" "tests/stdlib/net/x509_checked_test.aln" "X509_CHECKED_OK ALL_TESTS_PASSED")))
 
 ;; Checks the same tiktoken rank tables and spans across every build and target.
