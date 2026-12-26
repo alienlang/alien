@@ -1,0 +1,495 @@
+;;; tests/stdlib/text/peg_syntax_w8k_test.aln -- Wave-8K carry-free SWAR, 8-lane x 256-byte sweep,
+;;; intra-word/boundary carry-trap, byte-set, boundary-cap, exact-error, 10,812-case SHA-256
+;;; unambiguous AST differential parity, and Wasm32 O(1)-stack regression suite for text.peg_syntax.
+
+(import result :as r)
+(import text.peg :as peg)
+(import text.peg_syntax :as syn)
+
+;; Fails fast with diagnostic message on any mismatch across native, AArch64, and Wasm32.
+(def- assert-ok ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "peg_syntax_w8k_test FAIL: " msg))))
+
+;; Converts raw binary hash bytes into a lowercase hexadecimal string.
+(def- to-hex ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (to-hex s (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Appends byte b repeated k times into sb.
+(def- push-rep-b ((sb !strbuf) (b i64) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (push-rep-b (strbuf-push-byte! sb b) b (fx- k 1))))
+
+;; Returns a string of byte b repeated k times.
+(def- rep-b ((b i64) (k i64)) -> str
+  (strbuf-to-str (push-rep-b (strbuf-new (if (fx> k 0) k 1)) b k)))
+
+;; Reference scalar ASCII identifier continuation predicate [0-9A-Za-z_].
+(def- ref-ident? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 95)))
+
+;; Reference scalar whitespace predicate {SP, TAB, LF, CR}.
+(def- ref-ws? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; Builds a 16-byte string filled with fill byte except byte b placed at offset pos (0..15).
+(def- make-lane16 ((fill i64) (pos i64) (b i64)) -> str
+  (let* (((s0 !strbuf) (push-rep-b (strbuf-new 16) fill pos))
+         ((s1 !strbuf) (strbuf-push-byte! s0 b)))
+    (strbuf-to-str (push-rep-b s1 fill (fx- 15 pos)))))
+
+;; Worklist item for unambiguous O(1)-stack AST serialization (expression node or closing delimiter).
+(data SerItem
+  (SExpr (e syn/PegExpr))
+  (SClose (tok str)))
+
+;; Appends a length-prefixed payload "<len>:<bytes>;" into sb so payloads never collide with delimiters.
+(def- push-lstr ((sb !strbuf) (s str)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb (str (len s))) 58) s) 59))
+
+;; Counts PegExpr list length tail-recursively in O(1) stack.
+(def- expr-list-len ((xs (list syn/PegExpr)) (n i64)) -> i64
+  (if (null xs) n (expr-list-len (cdr xs) (fx+ n 1))))
+
+;; Counts PegRule list length tail-recursively in O(1) stack.
+(def- rule-list-len ((rs (list syn/PegRule)) (n i64)) -> i64
+  (if (null rs) n (rule-list-len (cdr rs) (fx+ n 1))))
+
+;; Prepends SExpr items from reversed list rxs onto worklist tail in O(1) stack.
+(def- push-ser-kids ((rxs (list syn/PegExpr)) (tail (list SerItem))) -> (list SerItem)
+  (if (null rxs) tail (push-ser-kids (cdr rxs) (cons (SExpr (car rxs)) tail))))
+
+;; Serializes PegExpr trees unambiguously into sb with explicit child counts, closing delimiters, and length prefixes.
+(def- ser-expr-wl ((wl (list SerItem)) (sb !strbuf)) -> !strbuf
+  (if (null wl)
+    sb
+    (let ((rest (cdr wl)))
+      (match (car wl)
+        ((SClose tok) (ser-expr-wl rest (strbuf-push-str! sb tok)))
+        ((SExpr e)
+         (match e
+           ((syn/PEmpty) (ser-expr-wl rest (strbuf-push-str! sb "E;")))
+           ((syn/PAny) (ser-expr-wl rest (strbuf-push-str! sb ".;")))
+           ((syn/PCut) (ser-expr-wl rest (strbuf-push-str! sb "^;")))
+           ((syn/PLit s) (ser-expr-wl rest (push-lstr (strbuf-push-str! sb "L:") s)))
+           ((syn/PClass bs lbl)
+            (ser-expr-wl rest (push-lstr (push-lstr (strbuf-push-str! sb "C:") (syn/bset-key bs)) lbl)))
+           ((syn/PRef nm) (ser-expr-wl rest (push-lstr (strbuf-push-str! sb "R:") nm)))
+           ((syn/PStar x) (ser-expr-wl (cons (SExpr x) (cons (SClose ");") rest)) (strbuf-push-str! sb "*(")))
+           ((syn/PPlus x) (ser-expr-wl (cons (SExpr x) (cons (SClose ");") rest)) (strbuf-push-str! sb "+(")))
+           ((syn/POpt x) (ser-expr-wl (cons (SExpr x) (cons (SClose ");") rest)) (strbuf-push-str! sb "?(")))
+           ((syn/PAnd x) (ser-expr-wl (cons (SExpr x) (cons (SClose ");") rest)) (strbuf-push-str! sb "&(")))
+           ((syn/PNot x) (ser-expr-wl (cons (SExpr x) (cons (SClose ");") rest)) (strbuf-push-str! sb "!(")))
+           ((syn/PCap nm x)
+            (ser-expr-wl (cons (SExpr x) (cons (SClose ");") rest))
+              (strbuf-push-byte! (push-lstr (strbuf-push-str! sb "cap(") nm) 44)))
+           ((syn/PSeq xs)
+            (let ((k (expr-list-len xs 0)))
+              (ser-expr-wl (push-ser-kids (reverse xs) (cons (SClose ");") rest))
+                (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "seq[") (str k)) "]("))))
+           ((syn/PChoice xs)
+            (let ((k (expr-list-len xs 0)))
+              (ser-expr-wl (push-ser-kids (reverse xs) (cons (SClose ");") rest))
+                (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "choice[") (str k)) "]("))))))))))
+
+;; Serializes a list of PegRules with length-prefixed names into sb.
+(def- ser-rules ((rs (list syn/PegRule)) (sb !strbuf)) -> !strbuf
+  (if (null rs)
+    sb
+    (let* ((rl (car rs))
+           ((s1 !strbuf) (strbuf-push-byte! (push-lstr sb (syn/pegrule-name rl)) 61)))
+      (ser-rules (cdr rs) (ser-expr-wl (list (SExpr (syn/pegrule-expr rl))) s1)))))
+
+;; Serializes parse-grammar outcome (explicit rule count + AST or length-prefixed error) into sb.
+(def- feed-parse ((src str) (lim syn/PegLimits) (sb !strbuf)) -> !strbuf
+  (match (syn/parse-grammar src lim)
+    ((r/Ok rs)
+     (let* ((k (rule-list-len rs 0))
+            ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "OK[") (str k)) "]:")))
+       (strbuf-push-byte! (ser-rules rs s1) 10)))
+    ((r/Err msg) (strbuf-push-byte! (push-lstr (strbuf-push-str! sb "ERR:") msg) 10))))
+
+;; Verifies all 256 bytes across SWAR lanes 0..7 + true <8-byte scalar tail (lane 8) for scan-ident-end.
+(def- sweep-ident-lanes ((b i64) (lane i64) (lim syn/PegLimits) (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (cond
+    ((fx>= b 256) (cons (strbuf-to-str sb) cnt))
+    ((fx>= lane 9) (sweep-ident-lanes (fx+ b 1) 0 lim sb cnt))
+    ((fx= lane 8)
+     ;; After "R <- A" (index 6), "01234567" fills 1 SWAR word and "aa<b>" is strictly in the 3-byte (<8) scalar tail.
+     (let* ((id (cat "A01234567aa" (bytes-byte b)))
+            (src (cat "R <- " id))
+            (res (syn/parse-grammar src lim))
+            (matched-id (match res
+                          ((r/Ok rs)
+                           (match (syn/pegrule-expr (car rs))
+                             ((syn/PRef nm) (equal nm id))
+                             (_ nil)))
+                          (_ nil)))
+            (_ (if (ref-ident? b)
+                 (assert-ok matched-id (cat "ident tail accept b=" (str b)))
+                 (assert-ok (not matched-id) (cat "ident tail reject b=" (str b))))))
+       (sweep-ident-lanes b (fx+ lane 1) lim (feed-parse src lim sb) (fx+ cnt 1))))
+    (t
+     (let* ((id (cat "A" (make-lane16 97 lane b)))
+            (src (cat id " <- 'x'\n"))
+            (res (syn/parse-grammar src lim))
+            (matched-id (match res
+                          ((r/Ok rs) (equal (syn/pegrule-name (car rs)) id))
+                          (_ nil)))
+            (_ (if (ref-ident? b)
+                 (assert-ok matched-id (cat "ident accept b=" (str b) " lane=" (str lane)))
+                 (assert-ok (not matched-id) (cat "ident reject b=" (str b) " lane=" (str lane))))))
+       (if (fx= lane 0)
+         (sweep-ident-lanes b (fx+ lane 1) lim (feed-parse src lim sb) (fx+ cnt 1))
+         (sweep-ident-lanes b (fx+ lane 1) lim sb cnt))))))
+
+;; Verifies all 256 bytes across all 8 SWAR lanes (0..7) for skip-ws and skip-comment.
+(def- sweep-ws-comment ((b i64) (lane i64) (lim syn/PegLimits) (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (cond
+    ((fx>= b 256) (cons (strbuf-to-str sb) cnt))
+    ((fx>= lane 8) (sweep-ws-comment (fx+ b 1) 0 lim sb cnt))
+    (t
+     (let* ((ws-run (make-lane16 32 lane b))
+            (src-ws (cat ws-run "R <- 'x'\n"))
+            (r-ws (syn/parse-grammar src-ws lim))
+            (_ (if (ref-ws? b)
+                 (assert-ok (r/ok-p r-ws) (cat "ws accept b=" (str b) " lane=" (str lane)))
+                 (assert-ok (not (r/ok-p r-ws)) (cat "ws reject b=" (str b) " lane=" (str lane)))))
+            (cm-run (make-lane16 97 lane b))
+            (src-cm (cat "# " cm-run "\nR <- 'x'\n"))
+            (r-cm (syn/parse-grammar src-cm lim))
+            (_ (if (or (fx= b 10) (fx= b 13))
+                 (assert-ok (not (r/ok-p r-cm)) (cat "comment eol b=" (str b) " lane=" (str lane)))
+                 (assert-ok (r/ok-p r-cm) (cat "comment body b=" (str b) " lane=" (str lane))))))
+       (if (fx= lane 3)
+         (sweep-ws-comment b (fx+ lane 1) lim (feed-parse src-cm lim (feed-parse src-ws lim sb)) (fx+ cnt 2))
+         (sweep-ws-comment b (fx+ lane 1) lim sb cnt))))))
+
+;; Verifies all 256 bytes across all 8 SWAR lanes (0..7) inside single- and double-quoted string literals.
+(def- sweep-lit-lanes ((b i64) (lane i64) (lim syn/PegLimits) (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (cond
+    ((fx>= b 256) (cons (strbuf-to-str sb) cnt))
+    ((fx>= lane 8) (sweep-lit-lanes (fx+ b 1) 0 lim sb cnt))
+    (t
+     (let* ((body (make-lane16 98 lane b))
+            (src (cat "R <- '" body "'\n"))
+            (res (syn/parse-grammar src lim))
+            (stop? (or (fx= b 39) (fx= b 92) (fx= b 10) (fx= b 13)))
+            (src-dq (cat "R <- \"" body "\"\n"))
+            (res-dq (syn/parse-grammar src-dq lim))
+            (stop-dq? (or (fx= b 34) (fx= b 92) (fx= b 10) (fx= b 13)))
+            (ok-sq (match res
+                     ((r/Ok rs) (match (syn/pegrule-expr (car rs)) ((syn/PLit txt) (equal txt body)) (_ nil)))
+                     (_ nil)))
+            (ok-dq (match res-dq
+                     ((r/Ok rs) (match (syn/pegrule-expr (car rs)) ((syn/PLit txt) (equal txt body)) (_ nil)))
+                     (_ nil)))
+            (_ (if (not stop?)
+                 (assert-ok ok-sq (cat "lit clean b=" (str b) " lane=" (str lane)))
+                 (assert-ok (not ok-sq) (cat "lit stop b=" (str b) " lane=" (str lane)))))
+            (_ (if (not stop-dq?)
+                 (assert-ok ok-dq (cat "dqlit clean b=" (str b) " lane=" (str lane)))
+                 (assert-ok (not ok-dq) (cat "dqlit stop b=" (str b) " lane=" (str lane))))))
+       (if (fx= lane 5)
+         (sweep-lit-lanes b (fx+ lane 1) lim (feed-parse src-dq lim (feed-parse src lim sb)) (fx+ cnt 2))
+         (sweep-lit-lanes b (fx+ lane 1) lim sb cnt))))))
+
+;; Independent scalar oracle for offset-line-col over s[0..lim).
+(def- ref-line-col ((s str) (i i64) (lim i64) (ln i64) (col i64)) -> (pair i64 i64)
+  (if (fx>= i lim)
+    (cons ln col)
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 10) (ref-line-col s (fx+ i 1) lim (fx+ ln 1) 1))
+        ((fx= b 13)
+         (if (and (fx< (fx+ i 1) lim) (fx= (byte s (fx+ i 1)) 10))
+           (ref-line-col s (fx+ i 2) lim (fx+ ln 1) 1)
+           (ref-line-col s (fx+ i 1) lim (fx+ ln 1) 1)))
+        (t (ref-line-col s (fx+ i 1) lim ln (fx+ col 1)))))))
+
+;; Checks offset-line-col at every offset in [off..hi] against scalar oracle and feeds sb.
+(def- check-lc-all-offsets ((s str) (off i64) (hi i64) (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (if (fx> off hi)
+    (cons (strbuf-to-str sb) cnt)
+    (let* ((lim (syn/clamp-i64 off 0 (len s)))
+           (got (syn/offset-line-col s off))
+           (want (ref-line-col s 0 lim 1 1))
+           (_ (assert-ok (and (fx= (car got) (car want)) (fx= (cdr got) (cdr want)))
+                (cat "lc off=" (str off)))))
+      (check-lc-all-offsets s (fx+ off 1) hi
+        (strbuf-push-str! sb (cat (str (car got)) ":" (str (cdr got)) ";")) (fx+ cnt 1)))))
+
+;; Verifies offset-line-col across all 256 bytes x 8 lanes, CRLF word-boundary splits, and clamp edges.
+(def- sweep-line-col ((b i64) (lane i64) (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (cond
+    ((fx>= b 256)
+     (let* ((s (cat "0123456\r\n" "abcdef\n\n\n\n\n\n\n\n" "xyz\r\n" "tail"))
+            (n (len s)))
+       (check-lc-all-offsets s -3 (fx+ n 3) sb cnt)))
+    ((fx>= lane 8) (sweep-line-col (fx+ b 1) 0 sb cnt))
+    (t
+     (let* ((doc (cat (make-lane16 120 lane b) "\n" (make-lane16 121 (fxand (fx+ lane 3) 7) b)))
+            (n (len doc))
+            (got (syn/offset-line-col doc n))
+            (want (ref-line-col doc 0 n 1 1))
+            (_ (assert-ok (and (fx= (car got) (car want)) (fx= (cdr got) (cdr want)))
+                 (cat "lc b=" (str b) " lane=" (str lane)))))
+       (if (fx= lane 7)
+         (sweep-line-col b (fx+ lane 1) (strbuf-push-str! sb (cat (str (car got)) ":" (str (cdr got)) ",")) (fx+ cnt 1))
+         (sweep-line-col b (fx+ lane 1) sb cnt))))))
+
+;; Independent scalar oracle for a single byte escaped inside format-lit-label.
+(def- ref-fmt-byte ((b i64)) -> str
+  (cond
+    ((fx= b 34) "\\\"")
+    ((fx= b 39) "'")
+    ((fx= b 9) "\\t")
+    ((fx= b 10) "\\n")
+    ((fx= b 13) "\\r")
+    ((fx= b 0) "\\0")
+    ((fx= b 92) "\\\\")
+    ((and (fx>= b 32) (fx<= b 126)) (bytes-byte b))
+    (t
+     (let ((d "0123456789abcdef"))
+       (cat "\\x" (bytes-byte (byte d (fxshr b 4))) (bytes-byte (byte d (fxand b 15))))))))
+
+;; Verifies format-lit-label exact bytes on all 256 bytes across ALL 8 lanes 0..7 + >64B clipping.
+(def- sweep-fmt-lit ((b i64) (lane i64) (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (cond
+    ((fx>= b 256)
+     (let* ((s1 (syn/format-lit-label (rep-b 65 80)))
+            (s2 (syn/format-lit-label (cat "ab\"cd'ef\\gh\t\n\r" (bytes-byte 0) (bytes-byte 127) (bytes-byte 255))))
+            ((sb1 !strbuf) (strbuf-push-byte! (push-lstr (push-lstr sb s1) s2) 10)))
+       (cons (strbuf-to-str sb1) (fx+ cnt 2))))
+    ((fx>= lane 8) (sweep-fmt-lit (fx+ b 1) 0 sb cnt))
+    (t
+     (let* ((lit (make-lane16 65 lane b))
+            (lbl (syn/format-lit-label lit))
+            (want (cat "\"" (rep-b 65 lane) (ref-fmt-byte b) (rep-b 65 (fx- 15 lane)) "\""))
+            (_ (assert-ok (equal lbl want) (cat "fmt-lit exact b=" (str b) " lane=" (str lane)))))
+       (if (fx= lane 2)
+         (sweep-fmt-lit b (fx+ lane 1) (strbuf-push-byte! (push-lstr sb lbl) 10) (fx+ cnt 1))
+         (sweep-fmt-lit b (fx+ lane 1) sb cnt))))))
+
+;; Tests one adjacent pair (b0, b1) at exact scanner-relative offset off (0..7) across ident, lit, and line-col.
+(def- feed-carry-at ((b0 i64) (b1 i64) (off i64) (lim syn/PegLimits) (sb !strbuf)) -> !strbuf
+  (let* ((p2 (cat (bytes-byte b0) (bytes-byte b1)))
+         (tail-n (fx- 10 off))
+         (s-id (cat "I" (rep-b 97 off) p2 (rep-b 98 tail-n) " <- 'ok'\n"))
+         (s-lt (cat "R <- '" (rep-b 48 off) p2 (rep-b 57 tail-n) "'\n"))
+         (s-lc (cat (rep-b 48 off) p2 (rep-b 97 tail-n) "\n"))
+         (got (syn/offset-line-col s-lc (len s-lc)))
+         (want (ref-line-col s-lc 0 (len s-lc) 1 1))
+         (_ (assert-ok (and (fx= (car got) (car want)) (fx= (cdr got) (cdr want)))
+              (cat "carry lc off=" (str off) " " (str b0) "," (str b1))))
+         ((sb1 !strbuf) (feed-parse s-id lim sb))
+         ((sb2 !strbuf) (feed-parse s-lt lim sb1)))
+    (strbuf-push-str! sb2 (cat (str (car got)) ":" (str (cdr got)) ";"))))
+
+;; Verifies 32x32 adjacent carry-trap pairs across word boundary 7/8 for ident, literal, and line-col.
+(def- check-carry-boundary ((ps (vec i64)) (i i64) (j i64) (lim syn/PegLimits) (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (let ((np (vec-len ps)))
+    (cond
+      ((fx>= i np) (cons (strbuf-to-str sb) cnt))
+      ((fx>= j np) (check-carry-boundary ps (fx+ i 1) 0 lim sb cnt))
+      (t
+       (check-carry-boundary ps i (fx+ j 1) lim
+         (feed-carry-at (vec-ref ps i) (vec-ref ps j) 7 lim sb) (fx+ cnt 3))))))
+
+;; Verifies 16x16 carry-critical pairs at ALL 7 intra-word scanner-relative offsets 0/1..6/7 inside the same 8B word.
+(def- check-carry-intra ((ps (vec i64)) (i i64) (j i64) (off i64) (lim syn/PegLimits)
+                         (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (let ((np (vec-len ps)))
+    (cond
+      ((fx>= i np) (cons (strbuf-to-str sb) cnt))
+      ((fx>= j np) (check-carry-intra ps (fx+ i 1) 0 0 lim sb cnt))
+      ((fx>= off 7) (check-carry-intra ps i (fx+ j 1) 0 lim sb cnt))
+      (t
+       (check-carry-intra ps i j (fx+ off 1) lim
+         (feed-carry-at (vec-ref ps i) (vec-ref ps j) off lim sb) (fx+ cnt 3))))))
+
+;; Verifies 256-bit bset operations, boundary ranges, short-vector guards, and oversized 9-word preservation.
+(def- check-bset-all ((b i64) (sb !strbuf) (cnt i64)) -> (pair str i64)
+  (if (fx>= b 256)
+    (let* ((r0 (syn/bset-add-range (syn/bset-empty) 0 255))
+           (r1 (syn/bset-add-range (syn/bset-empty) 30 65))
+           (r2 (syn/bset-add-range (syn/bset-empty) -5 33))
+           (r3 (syn/bset-add-range (syn/bset-empty) 250 300))
+           (r4 (syn/bset-add-range (syn/bset-empty) 100 50))
+           (nr1 (syn/bset-negate r1))
+           (u1 (syn/bset-union r1 nr1))
+           (short (i32-vec-make 4 0))
+           (over (i32-vec-set (i32-vec-make 9 0) 8 1234567))
+           (over-add (syn/bset-add over 65))
+           (over-oob (syn/bset-add over -1))
+           (over-hi (syn/bset-add over 256))
+           (over-rng (syn/bset-add-range over 30 65))
+           (over-neg (syn/bset-negate over))
+           (over-add-neg (syn/bset-negate over-add))
+           (over-u-l (syn/bset-union over r1))
+           (over-u-r (syn/bset-union r1 over))
+           (over-au-l (syn/bset-union over-add r1))
+           (over-au-r (syn/bset-union r1 over-add))
+           (r1-65-key (syn/bset-key (syn/bset-add r1 65)))
+           (_ (assert-ok (and (syn/bset-all? r0) (syn/bset-empty? r4) (syn/bset-all? u1)
+                              (syn/bset-disjoint? r1 nr1) (not (syn/bset-disjoint? r1 r2))
+                              (syn/bset-has? r1 30) (syn/bset-has? r1 31) (syn/bset-has? r1 32)
+                              (syn/bset-has? r1 63) (syn/bset-has? r1 64) (syn/bset-has? r1 65)
+                              (not (syn/bset-has? r1 29)) (not (syn/bset-has? r1 66))
+                              (syn/bset-has? r2 0) (syn/bset-has? r2 33) (not (syn/bset-has? r2 34))
+                              (syn/bset-has? r3 255) (not (syn/bset-has? r3 249))
+                              (fx= (syn/bset-singleton-byte r1) -1)
+                              (fx= (syn/bset-singleton-byte short) -1)
+                              (syn/bset-empty? short) (not (syn/bset-all? short))
+                              (syn/bset-disjoint? short r0)
+                              (fx= (i32-vec-len (syn/bset-add short -1)) 4)
+                              (fx= (i32-vec-len over-add) 9) (fx= (i32-vec-ref over-add 8) 1234567)
+                              (syn/bset-has? over-add 65) (not (syn/bset-has? over 65))
+                              (fx= (i32-vec-len over-oob) 9) (fx= (i32-vec-ref over-oob 8) 1234567)
+                              (syn/bset-empty? over-oob)
+                              (fx= (i32-vec-len over-hi) 9) (fx= (i32-vec-ref over-hi 8) 1234567)
+                              (syn/bset-empty? over-hi)
+                              (fx= (i32-vec-len over-rng) 9) (fx= (i32-vec-ref over-rng 8) 1234567)
+                              (syn/bset-has? over-rng 30) (syn/bset-has? over-rng 65)
+                              (fx= (i32-vec-len over-neg) 8) (syn/bset-all? over-neg)
+                              (fx= (i32-vec-len over-add-neg) 8)
+                              (equal (syn/bset-key over-add-neg) (syn/bset-key (syn/bset-negate (syn/bset-single 65))))
+                              (fx= (i32-vec-len over-u-l) 8) (equal (syn/bset-key over-u-l) (syn/bset-key r1))
+                              (fx= (i32-vec-len over-u-r) 8) (equal (syn/bset-key over-u-r) (syn/bset-key r1))
+                              (fx= (i32-vec-len over-au-l) 8) (equal (syn/bset-key over-au-l) r1-65-key)
+                              (fx= (i32-vec-len over-au-r) 8) (equal (syn/bset-key over-au-r) r1-65-key))
+                "bset boundary and oversized 9-word invariants"))
+           (ov-tag (cat (str (i32-vec-len over-add)) ":" (str (i32-vec-ref over-add 8)) ":"
+                        (str (i32-vec-len over-oob)) ":" (str (i32-vec-ref over-oob 8)) ":"
+                        (str (i32-vec-len over-rng)) ":" (str (i32-vec-ref over-rng 8))))
+           ((sb1 !strbuf) (strbuf-push-byte! (push-lstr (push-lstr (push-lstr sb (syn/bset-format r1))
+                                                          (syn/bset-format r3)) ov-tag) 10)))
+      (cons (strbuf-to-str sb1) (fx+ cnt 5)))
+    (let* ((s (syn/bset-single b))
+           (s2 (syn/bset-add s (fxand (fx+ b 1) 255)))
+           (_ (assert-ok (and (fx= (syn/bset-singleton-byte s) b)
+                              (fx= (syn/bset-singleton-byte s2) -1)
+                              (syn/bset-has? s b)
+                              (not (syn/bset-empty? s)))
+                (cat "bset single b=" (str b)))))
+      (check-bset-all (fx+ b 1) (push-lstr sb (syn/bset-format s)) (fx+ cnt 1)))))
+
+;; Builds n simple PEG rules for O(1)-stack grammar parsing stress.
+(def- build-many-rules ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (build-many-rules (fx- n 1)
+      (strbuf-push-str! sb (cat "Rule_" (str n) " <- 'literal_token_" (str n) "' [a-zA-Z0-9_]+\n")))))
+
+;; Verifies boundary caps, AST serializer non-collision, UTF-8 clip-quote, validate-rules, and O(1) stack.
+(def- check-edges-and-stack ((sb !strbuf) (cnt i64)) -> (pair str i64)
+  (let* ((lim (syn/default-peg-limits))
+         (opts (syn/default-compile-opts))
+         (g-self (peg/peg-self-grammar-src))
+         (g-json (peg/peg-json-grammar-src))
+         (g-arith (peg/peg-arith-grammar-src))
+         ((s1 !strbuf) (feed-parse g-self lim (feed-parse g-json lim (feed-parse g-arith lim sb))))
+         (lim-b (syn/peglimits-with-max-grammar-bytes lim 8))
+         (lim-r (syn/peglimits-with-max-rules lim 1))
+         (lim-n (syn/peglimits-with-max-expr-nodes lim 2))
+         ((s2 !strbuf) (feed-parse "A <- '123456'\n" lim-b s1))
+         ((s3 !strbuf) (feed-parse "A <- 'a'\nB <- 'b'\n" lim-r s2))
+         ((s4 !strbuf) (feed-parse "A <- 'a' 'b' 'c'\n" lim-n s3))
+         (d128 (cat "D <- " (rep-b 40 128) "'x'" (rep-b 41 128) "\n"))
+         (d129 (cat "D <- " (rep-b 40 129) "'x'" (rep-b 41 129) "\n"))
+         ((s5 !strbuf) (feed-parse d129 lim (feed-parse d128 lim s4)))
+         (esc-g (cat "E <- '0123456789abcdef\\n0123456789\\r\\t\\0\\'\\\"\\\\\\[\\]\\-\\x41\\xff0123456789abcdef' / \"\" / ''\n"
+                     "C <- [a-zA-Z0-9_-] / [^\"\\\\\\r\\n] / [\\x00-\\xff]\n"))
+         ((s5b !strbuf) (feed-parse esc-g lim s5))
+         ;; Prove unambiguous serializer distinguishes differently grouped choice trees.
+         (ast1 (strbuf-to-str (feed-parse "R <- ('a'/'b')/'c'/'d'\n" lim (strbuf-new 128))))
+         (ast2 (strbuf-to-str (feed-parse "R <- ('a'/'b'/'c')/'d'\n" lim (strbuf-new 128))))
+         (_ (assert-ok (not (equal ast1 ast2)) "unambiguous AST serializer collision"))
+         ((s5c !strbuf) (strbuf-push-str! (strbuf-push-str! s5b ast1) ast2))
+         ;; UTF-8 boundary clip-quote at 255..258 bytes.
+         (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (q255 (syn/clip-quote (cat (rep-b 97 254) u4)))
+         (_ (assert-ok (fx= (len q255) 257) "clip-quote utf8 4B backoff"))
+         ;; Validate-rules FIRST-set & LR parity on arith grammar, plus direct expr-first-set boundary & seed-local-first.
+         ;; Note: xa-try requires !try (disallowed under --strict-types --caps none), so OOB error-trapping of
+         ;; public expr-first-set on empty, short (< 8 words), and idx = 2^58 tables cannot run in this pure suite.
+         (fs-tbl (syn/bset-single 65))
+         (fs-rmap (put (map) "A" 0))
+         (fs-nul (i32-vec-make 1 0))
+         (fs-hit (syn/expr-first-set (syn/PRef "A") fs-nul fs-tbl fs-rmap))
+         (fs-miss (syn/expr-first-set (syn/PRef "Z") fs-nul fs-tbl fs-rmap))
+         (_ (assert-ok (and (fx= (i32-vec-len fs-hit) 8)
+                            (equal (syn/bset-key fs-hit) (syn/bset-key fs-tbl))
+                            (fx= (i32-vec-len fs-miss) 8)
+                            (syn/bset-empty? fs-miss))
+              "expr-first-set boundary idx=0 on 8-word table and unmapped PRef"))
+         (_ (match (syn/parse-grammar "S <- B / 'x'\nB <- 'y'\n" lim)
+              ((r/Ok rs2)
+               (match (syn/validate-rules rs2 opts)
+                 ((r/Ok vg2)
+                  (let* ((f2 (syn/validatedgrammar-first-sets vg2))
+                         (s-fs (syn/expr-first-set (syn/PRef "S") (syn/validatedgrammar-nullable vg2)
+                                 f2 (syn/validatedgrammar-rule-index vg2)))
+                         (want-s (syn/bset-add (syn/bset-single 120) 121)))
+                    (assert-ok (and (fx= (i32-vec-len s-fs) 8)
+                                    (equal (syn/bset-key s-fs) (syn/bset-key want-s)))
+                      "seed-local-first + SCC propagation for PRef in rule 0")))
+                 ((r/Err e) (assert-ok nil (cat "seed-local-first validate err: " e)))))
+              ((r/Err e) (assert-ok nil (cat "seed-local-first parse err: " e)))))
+         (v-key (match (syn/parse-grammar g-arith lim)
+                  ((r/Ok rs)
+                   (match (syn/validate-rules rs opts)
+                     ((r/Ok vg)
+                      (let ((fs (syn/validatedgrammar-first-sets vg)))
+                        (cat (str (vec-len (syn/validatedgrammar-rules vg))) ":"
+                             (str (i32-vec-ref fs 0)) ":" (str (i32-vec-ref fs 1)) ":"
+                             (str (i32-vec-ref (syn/validatedgrammar-is-lr vg) 0)))))
+                     ((r/Err e) e)))
+                  ((r/Err e) e)))
+         ;; O(1)-stack stress: 180 rules + 8 KiB offset-line-col.
+         (many (build-many-rules 180 (strbuf-new 8192)))
+         (_ (assert-ok (r/ok-p (syn/parse-grammar many lim)) "180-rule O(1)-stack parse"))
+         (lc-big (syn/offset-line-col many (len many)))
+         (_ (assert-ok (fx= (car lc-big) 181) "180-rule line count"))
+         ((s6 !strbuf) (strbuf-push-byte!
+                         (push-lstr (push-lstr (push-lstr s5c q255) v-key)
+                           (cat (str (car lc-big)) ":" (str (cdr lc-big)))) 10)))
+    (cons (strbuf-to-str s6) (fx+ cnt 14))))
+
+;; Computes the full deterministic SHA-256 golden parity digest and exact counted case total.
+(def- run-parity-digest () -> (pair str i64)
+  (let* ((lim (syn/default-peg-limits))
+         (traps (vec 0 1 9 10 13 31 32 34 35 39 47 48 57 58 64 65 90 91 92 94 95 96 97 122 123 126 127 128 138 141 191 255))
+         (intra (vec 0 1 9 10 13 32 34 39 48 57 65 92 95 127 128 255))
+         (p1 (sweep-ident-lanes 0 0 lim (strbuf-new 16384) 0))
+         (p2 (sweep-ws-comment 0 0 lim (strbuf-new 16384) 0))
+         (p3 (sweep-lit-lanes 0 0 lim (strbuf-new 16384) 0))
+         (p4 (sweep-line-col 0 0 (strbuf-new 4096) 0))
+         (p5 (sweep-fmt-lit 0 0 (strbuf-new 8192) 0))
+         (p6 (check-carry-boundary traps 0 0 lim (strbuf-new 65536) 0))
+         (p7 (check-carry-intra intra 0 0 0 lim (strbuf-new 131072) 0))
+         (p8 (check-bset-all 0 (strbuf-new 4096) 0))
+         (p9 (check-edges-and-stack (strbuf-new 16384) 0))
+         (total (fx+ (cdr p1) (fx+ (cdr p2) (fx+ (cdr p3) (fx+ (cdr p4)
+                  (fx+ (cdr p5) (fx+ (cdr p6) (fx+ (cdr p7) (fx+ (cdr p8) (cdr p9))))))))))
+         ((all !strbuf) (strbuf-new 262144))
+         ((a1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! all (car p1)) (car p2)) (car p3)))
+         ((a2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! a1 (car p4)) (car p5)) (car p6)))
+         ((a3 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! a2 (car p7)) (car p8)) (car p9))))
+    (cons (to-hex (sha256 (strbuf-to-str a3)) 0 (strbuf-new 64)) total)))
+
+;; Entrypoint returning verified exact golden case count and SHA-256 parity marker.
+(def main () -> str
+  (let* ((res (run-parity-digest))
+         (got (car res))
+         (cases (cdr res))
+         (want-cases 10812)
+         (want "6fa66514f19e89ad9a182f6b3dc725099576b05568cb64d71cb91a7deca433c8")
+         (_ (assert-ok (fx= cases want-cases) (cat "case count mismatch: got=" (str cases) " want=" (str want-cases))))
+         (_ (assert-ok (equal got want) (cat "SHA256 mismatch: got=" got " want=" want))))
+    (cat "PEG_SYNTAX_W8K_OK cases=" (str cases) " sha256=" got " ALL_TESTS_PASSED")))
