@@ -1,0 +1,1179 @@
+;;; bench/ml/serve/bench_radix_multiturn.aln -- Pure-Alien Pillar 3 Long-Prefix (2K/4K/8K)
+;;; and Multi-Turn Radix KV Benchmark Runner.
+;;;
+;;; Replaces bench/ml/serve/bench_radix_multiturn.py with zero Python, zero sh -c, and zero
+;;; pgrep/pkill/killall. Uses ACR non-blocking TCP + supervised keep-alive worker actors,
+;;; real HuggingFace tokenizer.json BPE tokenization (via lib/ml_mobile/ref_tok.aln in core)
+;;; when tokenizer.json is present in --model-dir, capability-free bench_radix_multiturn_core.aln
+;;; for CLI/HTTP/SSE/introselect/exact-binary64 metrics, and IR-verified bench_radix_multiturn_fs.aln
+;;; for closed-stdio FD pinning, atomic 0644 --out publication with dir fsync, and RLIMIT_FSIZE-
+;;; guarded stdio.
+;;;
+;;; Build:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir bench/ml/serve \
+;;;     --file bench/ml/serve/bench_radix_multiturn.aln --bin build/bench_radix_multiturn
+;;;
+;;; Exit status: 0 success, 1 benchmark/server/I/O error, 2 malformed command line,
+;;;              128+sig on SIGINT (130) / SIGTERM (143).
+
+(import acr_net :as net)
+(import bench_radix_multiturn_core :as core)
+(import bench_radix_multiturn_fs :as fs)
+(import result :as res)
+(import result_io :as rio)
+
+;; Strictly typed actor messages (zero explicit 'any').
+(data WorkerMsg
+  (WorkJob (prompt str))
+  (WorkStop))
+
+(data SigCtl
+  (StopSig))
+
+(data CoordMsg
+  (GotSig (sig i64))
+  (ProbeDone (bid i64) (wpid (pid i64)) (res (res/Result str str)))
+  (WarmDone (bid i64) (wpid (pid i64)) (res (res/Result core/CompResult str)))
+  (ReqDone (bid i64) (wpid (pid WorkerMsg)) (res (res/Result core/CompResult str)))
+  (ConvDone (bid i64) (wpid (pid i64)) (res (res/Result (list core/CompResult) str)))
+  (ReapDone (tag i64))
+  (LaunchLine (tag i64) (line (? str))))
+
+;; Outcome of a benchmark step or workload batch: value, runtime error, or OS signal interruption.
+(data (RunOut a)
+  (ROk (val a))
+  (RErr (msg str))
+  (RSig (sig i64)))
+
+;; Internal discriminated events for supervised coordinator recv-match loops.
+(data PrefixEv
+  (PEvSig (sig i64))
+  (PEvDone (wpid (pid WorkerMsg)) (res (res/Result core/CompResult str)))
+  (PEvDown (wpid (pid WorkerMsg)) (reason str)))
+
+(data ConvEv
+  (CEvSig (sig i64))
+  (CEvDone (wpid (pid i64)) (res (res/Result (list core/CompResult) str)))
+  (CEvDown (wpid (pid i64)) (reason str)))
+
+;; ---- Small helpers ----
+
+;; Strip trailing newlines from runtime error strings.
+(def- trim-err-nl ((s str) (n i64)) -> str
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10))
+    (trim-err-nl s (fx- n 1))
+    (sub s 0 n)))
+
+;; Write an error line to stderr via entry-identity-verified guard (never triggering SIGXFSZ).
+(def- fail-msg ((stdio fs/StdioGuard) (msg str) (status i64)) -> i64 (!io !fs-ro !fs !try)
+  (fs/emit-stderr-guarded stdio (cat (trim-err-nl msg (len msg)) "\n"))
+  status)
+
+;; Write a stdout line via entry-identity-verified guard; return RErr on stdout failure.
+(def- print-checked! ((stdio fs/StdioGuard) (line str)) -> (RunOut bool) (!io !fs-ro !fs !try)
+  (if (fs/emit-stdout-guarded stdio (cat line "\n"))
+    (ROk t)
+    (RErr "bench_radix_multiturn.aln: error: cannot write to standard output")))
+
+;; Sleep cooperatively for ms milliseconds.
+(def- nap-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Non-blocking check for a pending SIGINT/SIGTERM message in mailbox or ACR signal queue.
+(def- poll-signal () -> i64 (!io !actors)
+  (let ((m (recv-match
+             ((GotSig sig) sig)
+             ((:after 0) 0))))
+    (if (fx> m 0)
+      m
+      (let ((s (net/acr-signal-wait 0)))
+        (if (null s) 0 s)))))
+
+;; Sleep up to ms milliseconds, waking immediately if SIGINT/SIGTERM arrives.
+(def- nap-or-signal ((ms i64)) -> i64 (!io !actors)
+  (let ((s0 (poll-signal)))
+    (if (fx> s0 0)
+      s0
+      (recv-match
+        ((GotSig sig) sig)
+        ((:after ms) 0)))))
+
+;; ---- Real HuggingFace Tokenization (tokenizer.json via core/parse-hf-tokenizer-json) ----
+
+;; Build one prefix using loaded HfTok when present, or deterministic fallback core/make-prefix.
+(def- build-prefix ((ht (? core/HfTok)) (target-toks i64) (tag str)) -> (res/Result str str)
+  (if (null ht)
+    (res/Ok (core/make-prefix target-toks tag))
+    (core/make-prefix-hf ht target-toks tag)))
+
+;; Verify --model-dir exists as a directory and load tokenizer.json when present.
+(def- load-model-tokenizer ((model-dir str)) -> (res/Result (? core/HfTok) str) (!fs-ro !try)
+  (if (not (fs/dir-exists-p model-dir))
+    (res/Err (cat "ERROR: --model-dir does not exist or is not a directory: " model-dir))
+    (let* ((sep (if (and (fx> (len model-dir) 0) (fx= (byte model-dir (fx- (len model-dir) 1)) 47)) "" "/"))
+           (tok-path (cat model-dir sep "tokenizer.json")))
+      (if (not (fs/regular-file-exists-p tok-path))
+        (res/Ok nil)
+        (match (rio/try-result (lambda () -> str (read-file tok-path)))
+          ((res/Err e) (res/Err (cat "ERROR: failed to read " tok-path ": " e)))
+          ((res/Ok text)
+           (match (core/parse-hf-tokenizer-json text)
+             ((res/Err e) (res/Err (cat "ERROR: failed to parse " tok-path ": " e)))
+             ((res/Ok ht) (res/Ok ht)))))))))
+
+;; ---- Shell-free Server Launch & Process-Tree / Env-Tag Teardown ----
+
+;; Resolve system binary strictly from /usr/bin:/bin (NEVER caller PATH).
+(def- find-sys-bin ((name str)) -> (? str) !fs-ro
+  (let ((u (cat "/usr/bin/" name)) (b (cat "/bin/" name)))
+    (cond
+      ((sys-eaccess-x u) u)
+      ((sys-eaccess-x b) b)
+      (t nil))))
+
+;; Build safe direct execve argv using only /usr/bin:/bin (never caller PATH), putting "--"
+;; before operands on setsid and env, and rejecting cmd[0] containing '='.
+;; When use-stop-gate is true (Linux with /proc), wraps cmd in a POSIX stop-before-exec trampoline:
+;;   setsid -- env -- ALIEN_RADIX_TAG=<tag> /bin/sh -c
+;;     'echo ALIEN_RADIX_STOP $$ || exit 1; kill -s STOP $$; echo ALIEN_RADIX_GO || exit 1; exec "$@"'
+;;     _ /usr/bin/env -- ...user-envs ALIEN_RADIX_TAG=<tag> ...cmd
+;; so the server CANNOT exec cmd (including `env -i` stripping ALIEN_RADIX_TAG) until the detached
+;; --internal-guard has synchronously registered & ACKed its exact (pid, start-time) ROOT identity!
+(def- prepare-launch-argv ((argv (list str)) (tag-val str) (use-stop-gate bool)) -> (res/Result (list str) str) !fs-ro
+  (match (core/split-launch-argv argv)
+    ((res/Err e) (res/Err e))
+    ((res/Ok sp)
+     (let ((env-bin (find-sys-bin "env")))
+       (if (null env-bin)
+         (res/Err "ERROR: /usr/bin/env or /bin/env not found")
+         (let* ((envs (car sp))
+                (cmd (cdr sp))
+                (tag-entry (cat "ALIEN_RADIX_TAG=" tag-val))
+                (all-envs (append envs (list tag-entry)))
+                (inner-env (cons env-bin (cons "--" (append all-envs cmd))))
+                (setsid-bin (find-sys-bin "setsid")))
+           (if (not use-stop-gate)
+             (if (not (null setsid-bin))
+               (res/Ok (cons setsid-bin (cons "--" inner-env)))
+               (res/Ok inner-env))
+             (let ((sh-bin (find-sys-bin "sh")))
+               (if (null sh-bin)
+                 (res/Err "ERROR: /usr/bin/sh or /bin/sh not found")
+                 (let* ((trampoline
+                          (append (list sh-bin "-c"
+                                        "echo ALIEN_RADIX_STOP $$ || exit 1; kill -s STOP $$; echo ALIEN_RADIX_GO || exit 1; exec \"$@\""
+                                        "_")
+                                  inner-env))
+                        (with-env (cons env-bin (cons "--" (cons tag-entry trampoline)))))
+                   (if (not (null setsid-bin))
+                     (res/Ok (cons setsid-bin (cons "--" with-env)))
+                     (res/Ok with-env))))))))))))
+
+;; Filter ProcStat list to entries still alive with unchanged (pid, start-time).
+(def- filter-alive-procs ((ps (list core/ProcStat)) (acc (list core/ProcStat))) -> (list core/ProcStat) (!fs-ro !try)
+  (if (null ps)
+    acc
+    (let ((p (car ps)))
+      (filter-alive-procs (cdr ps) (if (fs/proc-alive-p p) (cons p acc) acc)))))
+
+;; Convert verified live ProcStat list to PID strings (re-verifying start-time immediately before signaling).
+(def- live-pid-strings ((ps (list core/ProcStat)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null ps)
+    acc
+    (let ((p (car ps)))
+      (if (fs/proc-alive-p p)
+        (live-pid-strings (cdr ps) (cons (str (core/procstat-pid p)) acc))
+        (live-pid-strings (cdr ps) acc)))))
+
+;; Send signal (e.g. "TERM", "KILL") to verified live processes using /usr/bin/kill or /bin/kill,
+;; with a POSIX dash-safe /bin/sh -c 'kill -s SIG -- "$@"' _ builtin fallback (never caller PATH).
+(def- signal-procs! ((sig-name str) (ps (list core/ProcStat))) -> bool (!fs-ro !exec !try)
+  (let ((pids (live-pid-strings ps nil)))
+    (if (null pids)
+      t
+      (let ((kbin (find-sys-bin "kill")))
+        (if (not (null kbin))
+          (progn
+            (xa-try (lambda () -> i64 (car (sys-exec (append (list kbin "-s" sig-name "--") pids) ""))))
+            t)
+          (let ((shbin (find-sys-bin "sh")))
+            (if (null shbin)
+              nil
+              (progn
+                (xa-try (lambda () -> i64
+                          (car (sys-exec (append (list shbin "-c" (cat "kill -s " sig-name " -- \"$@\"") "_") pids) ""))))
+                t))))))))
+
+;; Wait up to deadline-ns for all tracked identities in seed to exit (O(|seed|) /proc/<pid>/stat reads).
+(def- wait-procs-gone-wall ((seed (list core/ProcStat)) (deadline-ns i64)) -> bool (!io !fs-ro !try !actors)
+  (let ((still (filter-alive-procs seed nil)))
+    (cond
+      ((null still) t)
+      ((fx>= (sys-time-ns) deadline-ns) nil)
+      (t (nap-ms 25) (wait-procs-gone-wall still deadline-ns)))))
+
+;; Drain a proc-spawn handle's stdout until EOF so a chatty child never blocks on a full pipe.
+;; Never signals early server death (servers redirecting/closing stdout remain healthy).
+(def- drain-proc-loop ((h i64)) -> i64 (!exec !try)
+  (let ((r (xa-try (lambda () -> (? str) (proc-read-line h)))))
+    (if (and (eq (at r 0) 'ok) (not (null (at r 1))))
+      (drain-proc-loop h)
+      0)))
+
+;; Poll /proc briefly for the newly spawned child PID (including zombies for instant exits).
+(def- discover-child ((my-pid i64) (ignore (list i64)) (tries i64)) -> (? core/ProcStat) (!fs-ro !try !actors)
+  (let ((hit (fs/find-child-proc my-pid ignore)))
+    (cond
+      ((not (null hit)) hit)
+      ((fx<= tries 0) nil)
+      (t (nap-ms 10) (discover-child my-pid ignore (fx- tries 1))))))
+
+;; Extract PIDs from a list of ProcStat identities.
+(def- procstat-pids ((ps (list core/ProcStat)) (acc (list i64))) -> (list i64)
+  (if (null ps) acc (procstat-pids (cdr ps) (cons (core/procstat-pid (car ps)) acc))))
+
+;; True when pid appears in xs.
+(def- pid-in-list-p ((pid i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= (car xs) pid) t) (t (pid-in-list-p pid (cdr xs)))))
+
+;; Sweep and terminate target process tree/session/env-tagged descendants with PID-reuse safety:
+;; SIGTERM -> SIGCONT (so stopped processes wake and exit cleanly) -> grace -> fresh /proc pass
+;; unioned with retained (pid, start-time) identities -> SIGKILL, strictly excluding ignore-kids.
+(def- stop-tree-procs! ((root (? core/ProcStat)) (tag-needle str) (my-pid i64) (excl-pid i64)
+                        (min-st i64) (ignore-kids (list core/ProcStat)) (term-grace-ns i64))
+  -> bool (!io !fs-ro !exec !try !actors)
+  (let ((tree1 (fs/collect-tree-pids-guarded root tag-needle my-pid excl-pid min-st ignore-kids)))
+    (if (not (null tree1))
+      (progn
+        (signal-procs! "TERM" tree1)
+        (signal-procs! "CONT" tree1)
+        (wait-procs-gone-wall tree1 (fx+ (sys-time-ns) term-grace-ns))
+        ;; Always perform a fresh /proc pass unioned with still-live TERM-pass identities before SIGKILL.
+        (let* ((live1 (filter-alive-procs tree1 nil))
+               (fresh (fs/collect-tree-pids-guarded root tag-needle my-pid excl-pid min-st ignore-kids))
+               (tree2 (fs/union-proc-identities live1 fresh)))
+          (if (not (null tree2))
+            (progn
+              (signal-procs! "KILL" tree2)
+              (wait-procs-gone-wall tree2 (fx+ (sys-time-ns) 1000000000))
+              (let ((tree3 (fs/union-proc-identities
+                             (filter-alive-procs tree2 nil)
+                             (fs/collect-tree-pids-guarded root tag-needle my-pid excl-pid min-st ignore-kids))))
+                (if (not (null tree3))
+                  (progn
+                    (signal-procs! "KILL" tree3)
+                    (wait-procs-gone-wall tree3 (fx+ (sys-time-ns) 400000000)))
+                  t)))
+            t)))
+      t)))
+
+;; Immediately SIGKILL an unresumed startup server (NEVER sending SIGCONT so a stopped pre-exec
+;; trampoline never execs cmd), with optional bounded follow-up sweeps for just-forked children.
+(def- kill-unresumed-procs! ((root (? core/ProcStat)) (tag-needle str) (my-pid i64) (excl-pid i64)
+                             (min-st i64) (ignore-kids (list core/ProcStat)) (extra-sweeps bool))
+  -> bool (!io !fs-ro !exec !try !actors)
+  (let ((sweep (lambda () -> bool
+                 (let ((tree (fs/collect-tree-pids-guarded root tag-needle my-pid excl-pid min-st ignore-kids)))
+                   (if (not (null tree))
+                     (progn
+                       (signal-procs! "KILL" tree)
+                       (wait-procs-gone-wall tree (fx+ (sys-time-ns) 500000000)))
+                     t)))))
+    (sweep)
+    (nap-ms 50)
+    (sweep)
+    (if extra-sweeps
+      (progn
+        (nap-ms 100)
+        (sweep)
+        (nap-ms 150)
+        (sweep))
+      t)))
+
+;; Stop spawned server tree/session/env-tagged descendants cleanly (SIGTERM+SIGCONT -> grace ->
+;; unioned SIGKILL when resumed; direct SIGKILL without SIGCONT when unresumed) and perform a
+;; bounded proc-wait so inherited-pipe sleepers or missing /proc can never wedge teardown.
+(def- stop-server! ((h i64) (root (? core/ProcStat)) (tag-needle str) (my-pid i64) (my-start i64)
+                    (ignore-kids (list core/ProcStat)) (resumed bool)) -> bool (!io !fs-ro !exec !try !actors)
+  (xa-try (lambda () -> bool (proc-write h nil)))
+  (if resumed
+    (stop-tree-procs! root tag-needle my-pid -1 my-start ignore-kids 1500000000)
+    (kill-unresumed-procs! root tag-needle my-pid -1 my-start ignore-kids nil))
+  ;; Bounded proc-wait in a helper actor so teardown never wedges indefinitely.
+  (let (((me (pid CoordMsg)) (self)))
+    (spawn (lambda () -> i64
+             (xa-try (lambda () -> i64 (proc-wait h)))
+             (send me (ReapDone 1))
+             0)
+           nil)
+    (recv-match
+      ((ReapDone rt) :when (fx= rt 1) t)
+      ((:after 2000) nil))))
+
+;; ---- Detached --internal-guard (Survives Direct SIGKILL / SIGHUP to Runner) ----
+
+;; Write a short ASCII control reply line to pipe fd 1 (ignoring errors if runner already died).
+(def- guard-reply! ((s str)) -> bool (!io !fs !try)
+  (xa-try (lambda () -> i64 (sys-fd-write-bytes 1 s 0 (len s))))
+  t)
+
+;; Detached guard read loop: reads pipe commands from runner until "DISARM" or pipe EOF.
+;; Owns creation and exact (parent-dev, parent-ino, stage-dev, stage-ino) identity of the staged
+;; regular file via MKSTAGE BEFORE returning it to the runner (closing the pre-STAGE creation leak
+;; window). Also tracks snapshotted pre-existing direct children (PREKID) so helpers
+;; like >(tee log) or `helper & exec bench` are NEVER signaled, and tracks launch-state (0=pre-launch,
+;; 1=launching/stopped, 2=resumed) so abrupt runner death at 0..60 ms kills even `env -i` servers
+;; cleanly without resuming a stopped pre-exec trampoline.
+(def- guard-read-loop ((tag-needle str) (runner-pid i64) (runner-start i64)
+                       (root (? core/ProcStat)) (stage (? core/GuardStage))
+                       (pre-kids (list core/ProcStat)) (launch-state i64))
+  -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((r (xa-try (lambda () -> (? str) (read-line))))
+         (line (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (cond
+      ((null line)
+       (if (not (null stage))
+         (xa-try (lambda () -> bool (fs/cleanup-staged-file! stage)))
+         nil)
+       (let ((gpid (fs/self-pid)))
+         (cond
+           ((fx<= launch-state 0) 0)
+           ((fx= launch-state 1)
+            (kill-unresumed-procs! root tag-needle gpid runner-pid runner-start pre-kids (null root))
+            0)
+           (t
+            (stop-tree-procs! root tag-needle gpid runner-pid runner-start pre-kids 800000000)
+            (nap-ms 50)
+            (let ((stragglers (fs/collect-tree-pids-guarded root tag-needle gpid runner-pid runner-start pre-kids)))
+              (if (not (null stragglers))
+                (progn
+                  (signal-procs! "KILL" stragglers)
+                  (wait-procs-gone-wall stragglers (fx+ (sys-time-ns) 500000000)))
+                t))
+            0))))
+      ((equal line "DISARM") 0)
+      ((string-eq-at line 0 "PREKID ")
+       (let ((parsed (core/parse-guard-prekid line)))
+         (guard-reply! "ACK\n")
+         (guard-read-loop tag-needle runner-pid runner-start root stage
+                          (if (null parsed) pre-kids (cons parsed pre-kids)) launch-state)))
+      ((equal line "LAUNCHING")
+       (guard-reply! "ACK\n")
+       (guard-read-loop tag-needle runner-pid runner-start root stage pre-kids
+                        (if (fx< launch-state 1) 1 launch-state)))
+      ((string-eq-at line 0 "ROOT ")
+       (let ((parsed (core/parse-guard-root line)))
+         (guard-reply! "ACK\n")
+         (guard-read-loop tag-needle runner-pid runner-start (if (null parsed) root parsed) stage pre-kids launch-state)))
+      ((equal line "RESUMED")
+       (guard-reply! "ACK\n")
+       (guard-read-loop tag-needle runner-pid runner-start root stage pre-kids 2))
+      ((string-eq-at line 0 "MKSTAGE ")
+       (let ((parsed (core/parse-guard-mkstage line)))
+         (if (null parsed)
+           (progn
+             (guard-reply! "STAGEERR invalid mkstage\n")
+             (guard-read-loop tag-needle runner-pid runner-start root stage pre-kids launch-state))
+           (match (fs/create-staged-file! parsed)
+             ((res/Err e)
+              (guard-reply! (cat "STAGEERR " e "\n"))
+              (guard-read-loop tag-needle runner-pid runner-start root stage pre-kids launch-state))
+             ((res/Ok gs)
+              (guard-reply! (cat "STAGEOK "
+                                 (str (core/guardstage-stage-dev gs)) " "
+                                 (str (core/guardstage-stage-ino gs)) "\n"))
+              (guard-read-loop tag-needle runner-pid runner-start root gs pre-kids launch-state))))))
+      ((equal line "CLEANSTAGE")
+       (if (not (null stage))
+         (xa-try (lambda () -> bool (fs/cleanup-staged-file! stage)))
+         nil)
+       (guard-reply! "ACK\n")
+       (guard-read-loop tag-needle runner-pid runner-start root nil pre-kids launch-state))
+      ((equal line "UNSTAGE")
+       (guard-reply! "ACK\n")
+       (guard-read-loop tag-needle runner-pid runner-start root nil pre-kids launch-state))
+      (t (guard-read-loop tag-needle runner-pid runner-start root stage pre-kids launch-state)))))
+
+;; Detached --internal-guard entrypoint (runs in its own setsid session, closed-stdio safe).
+(def- run-internal-guard ((argv (list str))) -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (fs/init-stdio-guard!)
+  (net/acr-signal-arm)
+  (match (core/parse-guard-init-args argv)
+    ((res/Err _e) 2)
+    ((res/Ok tup)
+     (guard-reply! "READY\n")
+     (guard-read-loop (at tup 0) (at tup 1) (at tup 2) nil nil nil 0))))
+
+;; Spawn detached --internal-guard in its own session via /usr/bin:/bin setsid and wait for READY.
+(def- start-guard! ((tag-needle str) (my-pid i64) (my-start i64)) -> i64 (!io !fs-ro !exec !try)
+  (if (fx<= my-pid 0)
+    -1
+    (let ((own-exe (cat "/proc/" (str my-pid) "/exe")))
+      (if (not (sys-eaccess-x own-exe))
+        -1
+        (let* ((setsid-bin (find-sys-bin "setsid"))
+               (base (list own-exe "--internal-guard" tag-needle (str my-pid) (str my-start)))
+               (gargv (if (not (null setsid-bin)) (cons setsid-bin (cons "--" base)) base))
+               (tr (xa-try (lambda () -> i64 (proc-spawn gargv)))))
+          (if (not (eq (at tr 0) 'ok))
+            -1
+            (let* ((gh (at tr 1))
+                   (rr (xa-try (lambda () -> (? str) (proc-read-line gh)))))
+              (if (and (eq (at rr 0) 'ok) (equal (at rr 1) "READY"))
+                gh
+                (progn
+                  (xa-try (lambda () -> bool (proc-write gh nil)))
+                  (xa-try (lambda () -> i64 (proc-wait gh)))
+                  -1)))))))))
+
+;; Send one synchronous command line to detached guard and wait for ACK.
+(def- guard-cmd-ack! ((gh i64) (msg str)) -> bool (!exec !try)
+  (if (fx< gh 0)
+    t
+    (progn
+      (xa-try (lambda () -> bool (proc-write gh msg)))
+      (xa-try (lambda () -> (? str) (proc-read-line gh)))
+      t)))
+
+;; Register snapshotted pre-existing direct children with detached guard so they are never signaled.
+(def- guard-register-prekids! ((gh i64) (kids (list core/ProcStat))) -> bool (!exec !try)
+  (if (or (fx< gh 0) (null kids))
+    t
+    (let ((p (car kids)))
+      (guard-cmd-ack! gh (cat "PREKID " (str (core/procstat-pid p)) " " (str (core/procstat-start-time p)) "\n"))
+      (guard-register-prekids! gh (cdr kids)))))
+
+;; Notify detached guard immediately before proc-spawn that server launch is starting.
+(def- guard-mark-launching! ((gh i64)) -> bool (!exec !try)
+  (guard-cmd-ack! gh "LAUNCHING\n"))
+
+;; Register discovered server root (pid, start-time) with detached guard and wait for ACK.
+(def- guard-register-root! ((gh i64) (root (? core/ProcStat))) -> bool (!exec !try)
+  (if (or (fx< gh 0) (null root))
+    t
+    (guard-cmd-ack! gh (cat "ROOT " (str (core/procstat-pid root)) " " (str (core/procstat-start-time root)) "\n"))))
+
+;; Notify detached guard that server has passed startup stop gate and resumed.
+(def- guard-mark-resumed! ((gh i64)) -> bool (!exec !try)
+  (guard-cmd-ack! gh "RESUMED\n"))
+
+;; Ask detached guard to create and own the staged regular file via MKSTAGE, returning its
+;; verified GuardStage (falls back to local creation when guard is unavailable).
+(def- guard-create-stage! ((gh i64) (mk core/GuardMkStage)) -> (res/Result core/GuardStage str) (!fs !fs-ro !exec !try)
+  (if (fx< gh 0)
+    (fs/create-staged-file! mk)
+    (let* ((msg (cat "MKSTAGE "
+                     (str (core/guardmkstage-parent-dev mk)) " "
+                     (str (core/guardmkstage-parent-ino mk)) " "
+                     (core/guardmkstage-stage-name mk) " "
+                     (core/guardmkstage-parent-dir mk) "\n"))
+           (wr (xa-try (lambda () -> bool (proc-write gh msg)))))
+      (if (not (eq (at wr 0) 'ok))
+        (res/Err "guard failed to accept staging request")
+        (let* ((rr (xa-try (lambda () -> (? str) (proc-read-line gh))))
+               (reply (if (eq (at rr 0) 'ok) (at rr 1) nil)))
+          (cond
+            ((null reply) (res/Err "guard failed to create staging file"))
+            ((string-eq-at reply 0 "STAGEOK ")
+             (let ((parsed (core/parse-guard-stage-ok reply)))
+               (if (null parsed)
+                 (res/Err "invalid STAGEOK reply from guard")
+                 (res/Ok (core/make-guardstage (core/guardmkstage-parent-dev mk)
+                                               (core/guardmkstage-parent-ino mk)
+                                               (car parsed) (cdr parsed)
+                                               (core/guardmkstage-stage-name mk)
+                                               (core/guardmkstage-parent-dir mk))))))
+            ((string-eq-at reply 0 "STAGEERR ")
+             (res/Err (sub reply 9 (len reply))))
+            (t (res/Err "unexpected guard staging reply"))))))))
+
+;; Clear (or clean up & clear when clean is true) staged file ownership in detached guard.
+(def- guard-clear-stage! ((gh i64) (clean bool)) -> bool (!exec !try)
+  (guard-cmd-ack! gh (if clean "CLEANSTAGE\n" "UNSTAGE\n")))
+
+;; Disarm detached guard AFTER stop-server! completes, and reap it with bounded wait.
+(def- disarm-guard! ((gh i64)) -> bool (!io !exec !try !actors)
+  (if (fx< gh 0)
+    t
+    (progn
+      (xa-try (lambda () -> bool (proc-write gh "DISARM\n")))
+      (xa-try (lambda () -> bool (proc-write gh nil)))
+      (let (((me (pid CoordMsg)) (self)))
+        (spawn (lambda () -> i64
+                 (xa-try (lambda () -> i64 (proc-wait gh)))
+                 (send me (ReapDone 2))
+                 0)
+               nil)
+        (recv-match
+          ((ReapDone rt) :when (fx= rt 2) t)
+          ((:after 2000) nil))))))
+
+;; ---- Signal Watcher Actor ----
+
+;; Cooperatively wait for SIGINT/SIGTERM and notify parent immediately, stopping cleanly on StopSig.
+(def- signal-watcher-loop ((parent (pid CoordMsg))) -> i64 (!io !actors)
+  (let ((stop (recv-match ((StopSig) t) ((:after 0) nil))))
+    (if stop
+      0
+      (let ((sig (net/acr-signal-wait 50)))
+        (if (not (null sig))
+          (progn (send parent (GotSig sig)) 0)
+          (signal-watcher-loop parent))))))
+
+;; ---- Non-blocking ACR HTTP/1.1 + Keep-Alive + SSE Client ----
+
+;; Write all bytes of wire[off..n) to TCP fd within timeout-ms.
+(def- tcp-write-all ((fd i64) (wire str) (off i64) (n i64) (timeout-ms i64)) -> (res/Result bool str) !io
+  (if (fx>= off n)
+    (res/Ok t)
+    (let* ((chunk (if (fx= off 0) wire (sub wire off n)))
+           (w (net/acr-tcp-write-opt fd chunk timeout-ms)))
+      (cond
+        ((null w) (res/Err "TCP write failed or timed out"))
+        ((fx<= w 0) (res/Err "TCP write returned zero bytes"))
+        (t (tcp-write-all fd wire (fx+ off w) n timeout-ms))))))
+
+;; Read TCP chunks until HttpStreamState framing completes (ALWAYS calling http-stream-finish!) or EOF/error.
+(def- tcp-read-stream-loop ((fd i64) (st core/HttpStreamState) (deadline-ns i64))
+  -> (res/Result core/HttpStreamState str) !io
+  (if (core/http-stream-done-p st)
+    (core/http-stream-finish st (sys-time-ns))
+    (let* ((now (sys-time-ns))
+           (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+      (if (fx<= rem-ms 0)
+        (res/Err "HTTP read timed out")
+        (let ((chunk (net/acr-tcp-read-opt fd 65536 (if (fx> rem-ms 1) rem-ms 1))))
+          (cond
+            ((null chunk) (res/Err "TCP read failed or timed out"))
+            ((equal chunk "") (core/http-stream-finish st (sys-time-ns)))
+            (t (match (core/http-stream-feed st chunk (sys-time-ns))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok st2) (tcp-read-stream-loop fd st2 deadline-ns))))))))))
+
+;; Probe 127.0.0.1:<port> before spawning server to refuse an already-occupied port.
+(def- port-occupied-p ((port i64)) -> bool !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 250)))
+    (if (null fd)
+      nil
+      (progn (net/acr-tcp-close fd) t))))
+
+;; Perform one GET /v1/models probe. Returns (res/Ok model-id), (res/Err "retry"), or fatal error.
+(def- probe-models-once ((port i64)) -> (res/Result str str) !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+    (if (null fd)
+      (res/Err "retry")
+      (unwind-protect
+        (let ((wire (core/format-get-request port "/v1/models"))
+              (deadline (fx+ (sys-time-ns) 1500000000)))
+          (match (tcp-write-all fd wire 0 (len wire) 1000)
+            ((res/Err _e) (res/Err "retry"))
+            ((res/Ok _w)
+             (match (tcp-read-stream-loop fd (core/http-stream-init nil) deadline)
+               ((res/Err _e) (res/Err "retry"))
+               ((res/Ok st)
+                (if (not (fx= (core/http-stream-status st) 200))
+                  (res/Err "retry")
+                  (core/parse-models-response (core/http-stream-body st))))))))
+        (net/acr-tcp-close fd)))))
+
+;; Run one /v1/models probe in a monitored actor so SIGINT/SIGTERM wakes wait-ready-loop in < 1 ms.
+(def- probe-models-cancelable ((port i64) (batch-id i64)) -> (RunOut (res/Result str str)) (!io !actors !try)
+  (let* (((me (pid CoordMsg)) (self))
+         (wpid (spawn (lambda () -> i64
+                        (let (((wself (pid i64)) (self))
+                              (tr (xa-try (lambda () -> (res/Result str str) (probe-models-once port)))))
+                          (send me (ProbeDone batch-id wself
+                                              (if (eq (at tr 0) 'ok) (at tr 1) (res/Err "retry"))))
+                          0))
+                      nil)))
+    (monitor wpid)
+    (recv-match
+      ((GotSig sig) (RSig sig))
+      ((ProbeDone bid pid r) :when (and (fx= bid batch-id) (equal pid wpid))
+       (recv-match ((list 'down dp _why) :when (equal dp wpid) nil) ((:after 50) nil))
+       (ROk r))
+      ((list 'down dp _why) :when (equal dp wpid) (ROk (res/Err "retry"))))))
+
+;; Poll /v1/models until ready, early server exit (via /proc, never ChildEof), OS signal, or timeout.
+(def- wait-ready-loop ((port i64) (root (? core/ProcStat)) (deadline-ns i64) (probe-id i64))
+  -> (RunOut str) (!io !fs-ro !try !actors)
+  (let ((s0 (poll-signal)))
+    (cond
+      ((fx> s0 0) (RSig s0))
+      ((and (not (null root)) (not (fs/proc-alive-p root)))
+       (RErr "Server exited early before becoming ready"))
+      ((fx>= (sys-time-ns) deadline-ns)
+       (RErr "Server did not become ready before timeout"))
+      (t
+       (match (probe-models-cancelable port probe-id)
+         ((RSig s) (RSig s))
+         ((RErr e) (RErr e))
+         ((ROk pr)
+          (match pr
+            ((res/Ok mid) (ROk mid))
+            ((res/Err e)
+             (if (equal e "retry")
+               (let ((s1 (nap-or-signal 50)))
+                 (if (fx> s1 0)
+                   (RSig s1)
+                   (wait-ready-loop port root deadline-ns (fx+ probe-id 1))))
+               (RErr e))))))))))
+
+;; Execute one HTTP/1.1 POST /v1/completions on an already-connected fd, returning (Result (CompResult . next-fd) err).
+(def- send-comp-on-fd ((fd i64) (wire str) (t0 i64) (timeout-ms i64) (reused bool))
+  -> (res/Result (pair core/CompResult i64) str) !io
+  (let ((deadline (fx+ t0 (fx* timeout-ms 1000000))))
+    (match (tcp-write-all fd wire 0 (len wire) timeout-ms)
+      ((res/Err e)
+       (net/acr-tcp-close fd)
+       (res/Err (if reused "stale-keepalive" e)))
+      ((res/Ok _w)
+       (let* ((rem0 (fx/ (fx- deadline (sys-time-ns)) 1000000))
+              (first-chunk (if (fx<= rem0 0) nil (net/acr-tcp-read-opt fd 65536 (if (fx> rem0 1) rem0 1)))))
+         (cond
+           ((and reused (or (null first-chunk) (equal first-chunk "")))
+            ;; Server closed idle keep-alive socket before sending any response bytes: reconnect once.
+            (net/acr-tcp-close fd)
+            (res/Err "stale-keepalive"))
+           ((null first-chunk)
+            (net/acr-tcp-close fd)
+            (res/Err "TCP read failed or timed out"))
+           ((equal first-chunk "")
+            (net/acr-tcp-close fd)
+            (res/Err "connection closed before complete HTTP response header"))
+           (t
+            (match (core/http-stream-feed (core/http-stream-init t) first-chunk (sys-time-ns))
+              ((res/Err e)
+               (net/acr-tcp-close fd)
+               (res/Err e))
+              ((res/Ok st1)
+               (match (tcp-read-stream-loop fd st1 deadline)
+                 ((res/Err e)
+                  (net/acr-tcp-close fd)
+                  (res/Err e))
+                 ((res/Ok st-fin)
+                  (let* ((cr (core/finalize-comp-result st-fin t0 (sys-time-ns)))
+                         (keep (core/http-stream-reusable-p st-fin)))
+                    (if keep
+                      (res/Ok (cons cr fd))
+                      (progn (net/acr-tcp-close fd) (res/Ok (cons cr -1))))))))))))))))
+
+;; Send one streaming OpenAI /v1/completions request reusing cur-fd when >= 0 (HTTP/1.1 keep-alive pooling).
+;; Returns (Result (CompResult . next-fd) err); next-fd is >= 0 if socket remains open for reuse, else -1.
+(def- send-comp-pooled ((cur-fd i64) (port i64) (model-id str) (prompt str) (max-tokens i64) (timeout-ms i64))
+  -> (res/Result (pair core/CompResult i64) str) !io
+  (let* ((body (core/build-completion-request model-id prompt max-tokens))
+         (wire (core/format-post-request-ka port "/v1/completions" body t))
+         (t0 (sys-time-ns)))
+    (if (fx>= cur-fd 0)
+      (match (send-comp-on-fd cur-fd wire t0 timeout-ms t)
+        ((res/Ok pr) (res/Ok pr))
+        ((res/Err e)
+         (if (equal e "stale-keepalive")
+           (let ((fd2 (net/acr-tcp-connect-opt "127.0.0.1" port timeout-ms)))
+             (if (null fd2)
+               (res/Err "TCP connect to /v1/completions failed or timed out")
+               (send-comp-on-fd fd2 wire (sys-time-ns) timeout-ms nil)))
+           (res/Err e))))
+      (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port timeout-ms)))
+        (if (null fd)
+          (res/Err "TCP connect to /v1/completions failed or timed out")
+          (send-comp-on-fd fd wire t0 timeout-ms nil))))))
+
+;; Close an optional pooled TCP fd if >= 0.
+(def- close-fd-if-open ((fd i64)) -> bool !io
+  (if (fx>= fd 0) (net/acr-tcp-close fd) t))
+
+;; Run one supervised, cancelable completion request (used for warmup).
+(def- run-warmup-cancelable ((port i64) (model-id str) (req-ms i64) (batch-id i64))
+  -> (RunOut core/CompResult) (!io !actors !try)
+  (let* (((me (pid CoordMsg)) (self))
+         (wpid (spawn (lambda () -> i64
+                        (let (((wself (pid i64)) (self))
+                              (tr (xa-try (lambda () -> (res/Result core/CompResult str)
+                                            (match (send-comp-pooled -1 port model-id "Warmup prompt." 16 req-ms)
+                                              ((res/Err e) (res/Err e))
+                                              ((res/Ok pr)
+                                               (close-fd-if-open (cdr pr))
+                                               (res/Ok (car pr))))))))
+                          (send me (WarmDone batch-id wself
+                                             (if (eq (at tr 0) 'ok)
+                                               (at tr 1)
+                                               (res/Err (cat "warmup worker crashed: " (str (at tr 1)))))))
+                          0))
+                      nil)))
+    (monitor wpid)
+    (recv-match
+      ((GotSig sig) (RSig sig))
+      ((WarmDone bid pid r) :when (and (fx= bid batch-id) (equal pid wpid))
+       (recv-match ((list 'down dp _why) :when (equal dp wpid) nil) ((:after 50) nil))
+       (match r
+         ((res/Err e) (RErr e))
+         ((res/Ok cr) (ROk cr))))
+      ((list 'down dp why) :when (equal dp wpid)
+       (RErr (cat "warmup worker terminated unexpectedly: " (str why)))))))
+
+;; ---- Supervised Keep-Alive Shared-Prefix Worker Pool ----
+
+;; Persistent keep-alive worker loop handling sequential WorkJob requests until WorkStop.
+(def- prefix-worker-loop ((parent (pid CoordMsg)) (batch-id i64) (port i64) (model-id str)
+                          (max-tokens i64) (timeout-ms i64) (fd i64)) -> i64 (!io !actors !try)
+  (let (((wself (pid WorkerMsg)) (self))
+        (msg (recv-match
+               ((WorkStop) (WorkStop))
+               ((WorkJob p) (WorkJob p)))))
+    (match msg
+      ((WorkStop) (close-fd-if-open fd) 0)
+      ((WorkJob prompt)
+       (let ((tr (xa-try (lambda () -> (res/Result (pair core/CompResult i64) str)
+                           (send-comp-pooled fd port model-id prompt max-tokens timeout-ms)))))
+         (if (eq (at tr 0) 'ok)
+           (match (at tr 1)
+             ((res/Err e)
+              (send parent (ReqDone batch-id wself (res/Err e)))
+              (prefix-worker-loop parent batch-id port model-id max-tokens timeout-ms -1))
+             ((res/Ok pr)
+              (send parent (ReqDone batch-id wself (res/Ok (car pr))))
+              (prefix-worker-loop parent batch-id port model-id max-tokens timeout-ms (cdr pr))))
+           (progn
+             (close-fd-if-open fd)
+             (send parent (ReqDone batch-id wself (res/Err (cat "prefix worker crashed: " (str (at tr 1))))))
+             0)))))))
+
+;; Spawn and monitor n persistent keep-alive workers for one shared-prefix workload batch.
+(def- spawn-prefix-workers ((parent (pid CoordMsg)) (batch-id i64) (n i64) (port i64) (model-id str)
+                            (max-tokens i64) (timeout-ms i64) (acc (list (pid WorkerMsg))))
+  -> (list (pid WorkerMsg)) (!io !actors !try)
+  (if (fx<= n 0)
+    acc
+    (let (((wpid (pid WorkerMsg))
+           (spawn (lambda () -> i64
+                    (prefix-worker-loop parent batch-id port model-id max-tokens timeout-ms -1))
+                  nil)))
+      (monitor wpid)
+      (spawn-prefix-workers parent batch-id (fx- n 1) port model-id max-tokens timeout-ms (cons wpid acc)))))
+
+;; Send WorkStop to every worker pid in list.
+(def- stop-all-workers ((pids (list (pid WorkerMsg)))) -> bool !actors
+  (if (null pids)
+    t
+    (progn (send (car pids) (WorkStop)) (stop-all-workers (cdr pids)))))
+
+;; Build initial live-worker map and dispatch first job to each worker.
+(def- dispatch-initial-prefix ((pids (list (pid WorkerMsg))) (prefix str) (next-idx i64) (n-reqs i64)
+                               (live (map (pid WorkerMsg) bool)) (active (map (pid WorkerMsg) bool)))
+  -> (tuple i64 (map (pid WorkerMsg) bool) (map (pid WorkerMsg) bool)) !actors
+  (if (null pids)
+    (vec next-idx live active)
+    (let ((w (car pids)))
+      (if (fx< next-idx n-reqs)
+        (progn
+          (send w (WorkJob (core/shared-prefix-prompt prefix next-idx)))
+          (dispatch-initial-prefix (cdr pids) prefix (fx+ next-idx 1) n-reqs (put live w t) (put active w t)))
+        (progn
+          (send w (WorkStop))
+          (dispatch-initial-prefix (cdr pids) prefix next-idx n-reqs (put live w t) active))))))
+
+;; Coordinate supervised keep-alive worker pool with batch tags, monitor DOWN handling, and signal cancellation.
+(def- prefix-coord-loop ((batch-id i64) (prefix str) (next-idx i64) (n-reqs i64)
+                         (live (map (pid WorkerMsg) bool)) (active (map (pid WorkerMsg) bool))
+                         (all-pids (list (pid WorkerMsg))) (acc (list core/CompResult)) (err (? str)))
+  -> (RunOut (list core/CompResult)) (!io !actors)
+  (if (fx<= (map-len live) 0)
+    (if (not (null err)) (RErr err) (ROk acc))
+    (let ((ev (recv-match
+                ((GotSig sig) (PEvSig sig))
+                ((ReqDone bid wpid r) :when (and (fx= bid batch-id) (has live wpid))
+                 (PEvDone wpid r))
+                ((list 'down wpid why) :when (has live wpid)
+                 (PEvDown wpid (str why))))))
+      (match ev
+        ((PEvSig sig)
+         (stop-all-workers all-pids)
+         (RSig sig))
+        ((PEvDown wpid why)
+         (let* ((live1 (del live wpid))
+                (was-active (has active wpid))
+                (active1 (if was-active (del active wpid) active))
+                (err1 (if (and was-active (null err))
+                        (cat "prefix worker exited unexpectedly: " why)
+                        err)))
+           (if (and (not (null err1)) (null err)) (stop-all-workers all-pids) nil)
+           (prefix-coord-loop batch-id prefix next-idx n-reqs live1 active1 all-pids acc err1)))
+        ((PEvDone wpid r)
+         (let ((active1 (if (has active wpid) (del active wpid) active)))
+           (match r
+             ((res/Err e)
+              (if (null err) (stop-all-workers all-pids) nil)
+              (prefix-coord-loop batch-id prefix next-idx n-reqs live active1 all-pids acc (if (null err) e err)))
+             ((res/Ok cr)
+              (if (and (null err) (fx< next-idx n-reqs))
+                (progn
+                  (send wpid (WorkJob (core/shared-prefix-prompt prefix next-idx)))
+                  (prefix-coord-loop batch-id prefix (fx+ next-idx 1) n-reqs live (put active1 wpid t)
+                                     all-pids (cons cr acc) err))
+                (progn
+                  (send wpid (WorkStop))
+                  (prefix-coord-loop batch-id prefix next-idx n-reqs live active1 all-pids (cons cr acc) err)))))))))))
+
+;; Run one shared-prefix workload (e.g. P2K_c32, P4K_c32, P8K_c16) with supervised keep-alive workers.
+(def- run-shared-prefix ((batch-id i64) (port i64) (model-id str) (prefix-txt str) (concurrency i64)
+                         (n-reqs i64) (max-tokens i64) (timeout-ms i64))
+  -> (RunOut core/SharedSummary) (!io !actors !try)
+  (let* ((t0 (sys-time-ns))
+         ((me (pid CoordMsg)) (self))
+         (nw (if (fx< concurrency n-reqs) concurrency n-reqs))
+         (pids (spawn-prefix-workers me batch-id nw port model-id max-tokens timeout-ms nil))
+         (disp (dispatch-initial-prefix pids prefix-txt 0 n-reqs (map) (map))))
+    (match (prefix-coord-loop batch-id prefix-txt (at disp 0) n-reqs (at disp 1) (at disp 2) pids nil nil)
+      ((RSig s) (RSig s))
+      ((RErr e) (RErr e))
+      ((ROk results)
+       (let ((wall-s (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000000.0)))
+         (match (core/summarize-shared-prefix results concurrency n-reqs wall-s)
+           ((res/Err e) (RErr e))
+           ((res/Ok s) (ROk s))))))))
+
+;; ---- Supervised Keep-Alive Multi-Turn Conversation Driver ----
+
+;; Run all turns sequentially for one conversation session reusing one HTTP/1.1 keep-alive connection.
+(def- run-one-conv-loop ((fd i64) (port i64) (model-id str) (cid i64) (turn i64) (n-turns i64)
+                         (hist str) (max-tokens i64) (timeout-ms i64) (acc (list core/CompResult)))
+  -> (res/Result (list core/CompResult) str) !io
+  (if (fx>= turn n-turns)
+    (progn (close-fd-if-open fd) (res/Ok (reverse acc)))
+    (let ((prompt (core/multiturn-append-user hist cid turn)))
+      (match (send-comp-pooled fd port model-id prompt max-tokens timeout-ms)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let ((cr (car pr)) (next-fd (cdr pr)))
+           (run-one-conv-loop next-fd port model-id cid (fx+ turn 1) n-turns
+                              (core/multiturn-append-reply prompt (core/compresult-text cr))
+                              max-tokens timeout-ms (cons cr acc))))))))
+
+;; Spawn and monitor n-sessions concurrent multi-turn conversation actors with batch correlation tag.
+(def- spawn-convs ((parent (pid CoordMsg)) (batch-id i64) (port i64) (model-id str) (prefix-txt str) (cid i64)
+                   (n-sessions i64) (n-turns i64) (max-tokens i64) (timeout-ms i64)
+                   (live (map (pid i64) bool)))
+  -> (map (pid i64) bool) (!io !actors !try)
+  (if (fx>= cid n-sessions)
+    live
+    (let (((wpid (pid i64))
+           (spawn (lambda () -> i64
+                    (let (((wself (pid i64)) (self))
+                          (tr (xa-try (lambda () -> (res/Result (list core/CompResult) str)
+                                        (run-one-conv-loop -1 port model-id cid 0 n-turns
+                                                           (core/multiturn-init-hist prefix-txt cid)
+                                                           max-tokens timeout-ms nil)))))
+                      (send parent (ConvDone batch-id wself
+                                             (if (eq (at tr 0) 'ok)
+                                               (at tr 1)
+                                               (res/Err (cat "multiturn worker crashed: " (str (at tr 1)))))))
+                      0))
+                  nil)))
+      (monitor wpid)
+      (spawn-convs parent batch-id port model-id prefix-txt (fx+ cid 1) n-sessions n-turns
+                   max-tokens timeout-ms (put live wpid t)))))
+
+;; Collect supervised multi-turn conversation results with DOWN tracking and instant signal cancellation.
+(def- collect-convs ((batch-id i64) (live (map (pid i64) bool)) (active (map (pid i64) bool))
+                     (acc (list (list core/CompResult))) (err (? str)))
+  -> (RunOut (list (list core/CompResult))) !actors
+  (if (fx<= (map-len live) 0)
+    (if (not (null err)) (RErr err) (ROk acc))
+    (let ((ev (recv-match
+                ((GotSig sig) (CEvSig sig))
+                ((ConvDone bid wpid r) :when (and (fx= bid batch-id) (has live wpid))
+                 (CEvDone wpid r))
+                ((list 'down wpid why) :when (has live wpid)
+                 (CEvDown wpid (str why))))))
+      (match ev
+        ((CEvSig sig) (RSig sig))
+        ((CEvDown wpid why)
+         (let* ((live1 (del live wpid))
+                (was-active (has active wpid))
+                (active1 (if was-active (del active wpid) active))
+                (err1 (if (and was-active (null err))
+                        (cat "multiturn worker exited unexpectedly: " why)
+                        err)))
+           (collect-convs batch-id live1 active1 acc err1)))
+        ((CEvDone wpid r)
+         (let ((active1 (if (has active wpid) (del active wpid) active)))
+           (match r
+             ((res/Err e) (collect-convs batch-id live active1 acc (if (null err) e err)))
+             ((res/Ok turns) (collect-convs batch-id live active1 (cons turns acc) err)))))))))
+
+;; Run the 16-session x 4-turn multi-turn conversation workload.
+(def- run-multiturn ((batch-id i64) (port i64) (model-id str) (prefix-txt str) (n-sessions i64)
+                     (n-turns i64) (max-tokens i64) (timeout-ms i64))
+  -> (RunOut core/MultiTurnSummary) (!io !actors !try)
+  (let* ((t0 (sys-time-ns))
+         ((me (pid CoordMsg)) (self))
+         (live (spawn-convs me batch-id port model-id prefix-txt 0 n-sessions n-turns max-tokens timeout-ms (map))))
+    (match (collect-convs batch-id live live nil nil)
+      ((RSig s) (RSig s))
+      ((RErr e) (RErr e))
+      ((ROk convs)
+       (let ((wall-s (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000000.0)))
+         (match (core/summarize-multiturn convs n-sessions n-turns wall-s)
+           ((res/Err e) (RErr e))
+           ((res/Ok s) (ROk s))))))))
+
+;; ---- Main Orchestration ----
+
+;; Bind helper chaining RunOut stages cleanly.
+(def- (run-bind a b !e) ((r (RunOut a)) (f (fn (a) (RunOut b) !e))) -> (RunOut b) !e
+  (match r
+    ((ROk v) (funcall f v))
+    ((RErr e) (RErr e))
+    ((RSig s) (RSig s))))
+
+(struct PrefixSet
+  (p2k str)
+  (p4k str)
+  (p8k str)
+  (pmt str))
+
+;; Build all 4 prefixes (2K/4K/8K/MT) using the loaded HuggingFace tokenizer (or fallback).
+(def- build-all-prefixes ((ht (? core/HfTok))) -> (res/Result PrefixSet str)
+  (match (build-prefix ht 2048 "2K-sys")
+    ((res/Err e) (res/Err e))
+    ((res/Ok p2k)
+     (match (build-prefix ht 4096 "4K-sys")
+       ((res/Err e) (res/Err e))
+       ((res/Ok p4k)
+        (match (build-prefix ht 8192 "8K-sys")
+          ((res/Err e) (res/Err e))
+          ((res/Ok p8k)
+           (match (build-prefix ht 2048 "MT-sys")
+             ((res/Err e) (res/Err e))
+             ((res/Ok pmt) (res/Ok (make-prefixset p2k p4k p8k pmt)))))))))))
+
+;; Run workloads against the launched server, capture timestamp BEFORE workloads (matching Python),
+;; and publish --out atomically with bounded fd-pread readback, guard registration, and directory fsync.
+(def- run-workloads ((stdio fs/StdioGuard) (a core/Args) (bin-sha str) (prefixes PrefixSet)
+                     (root-proc (? core/ProcStat)) (guard-h i64))
+  -> (RunOut bool) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((port (core/args-port a))
+         (engine (core/args-engine a))
+         (req-ms (core/args-request-timeout-ms a))
+         (ready-deadline (fx+ (sys-time-ns) (fx* (core/args-ready-timeout a) 1000000000))))
+    (run-bind (wait-ready-loop port root-proc ready-deadline 100)
+      (lambda ((mid str)) -> (RunOut bool)
+        (run-bind (run-warmup-cancelable port mid req-ms 1)
+          (lambda ((_warm core/CompResult)) -> (RunOut bool)
+            ;; Capture report timestamp BEFORE running workloads (matching bench_radix_multiturn.py).
+            (let ((ts (core/format-utc-iso (sys-wall-seconds))))
+              (run-bind (run-shared-prefix 2 port mid (prefixset-p2k prefixes) 32 64 128 req-ms)
+                (lambda ((r2k core/SharedSummary)) -> (RunOut bool)
+                  (run-bind (print-checked! stdio (core/format-shared-line engine "P2K_c32" r2k))
+                    (lambda ((_o1 bool)) -> (RunOut bool)
+                      (run-bind (run-shared-prefix 3 port mid (prefixset-p4k prefixes) 32 64 128 req-ms)
+                        (lambda ((r4k core/SharedSummary)) -> (RunOut bool)
+                          (run-bind (print-checked! stdio (core/format-shared-line engine "P4K_c32" r4k))
+                            (lambda ((_o2 bool)) -> (RunOut bool)
+                              (run-bind (run-shared-prefix 4 port mid (prefixset-p8k prefixes) 16 32 128 req-ms)
+                                (lambda ((r8k core/SharedSummary)) -> (RunOut bool)
+                                  (run-bind (print-checked! stdio (core/format-shared-line engine "P8K_c16" r8k))
+                                    (lambda ((_o3 bool)) -> (RunOut bool)
+                                      (run-bind (run-multiturn 5 port mid (prefixset-pmt prefixes) 16 4 96 req-ms)
+                                        (lambda ((rmt core/MultiTurnSummary)) -> (RunOut bool)
+                                          (run-bind (print-checked! stdio (core/format-multiturn-line engine rmt))
+                                            (lambda ((_o4 bool)) -> (RunOut bool)
+                                              (let ((s-now (poll-signal)))
+                                                (if (fx> s-now 0)
+                                                  (RSig s-now)
+                                                  (let* ((rep (core/make-report engine mid bin-sha (core/args-launch-cmd a)
+                                                                                ts r2k r4k r8k rmt))
+                                                         (json-text (core/format-report-json rep)))
+                                                    (match (fs/publish-atomic-guarded
+                                                             (core/args-out a) json-text
+                                                             (lambda ((mk core/GuardMkStage)) -> (res/Result core/GuardStage str)
+                                                               (guard-create-stage! guard-h mk))
+                                                             (lambda ((clean bool)) -> bool
+                                                               (guard-clear-stage! guard-h clean)))
+                                                      ((res/Err e) (RErr e))
+                                                      ((res/Ok _pub)
+                                                       (print-checked! stdio (cat "Saved " (core/args-out a)))))))))))))))))))))))))))))))
+
+;; Cancelable single-line read from proc-h during the startup stop-gate handshake.
+(def- read-launch-line-cancelable ((proc-h i64) (tag i64) (timeout-ms i64)) -> (RunOut (? str)) (!io !exec !try !actors)
+  (let (((me (pid CoordMsg)) (self)))
+    (spawn (lambda () -> i64
+             (let ((r (xa-try (lambda () -> (? str) (proc-read-line proc-h)))))
+               (send me (LaunchLine tag (if (eq (at r 0) 'ok) (at r 1) nil)))
+               0))
+           nil)
+    (recv-match
+      ((GotSig sig) (RSig sig))
+      ((LaunchLine lt l) :when (fx= lt tag) (ROk l))
+      ((:after timeout-ms) (RErr "Server startup stop-gate handshake timed out")))))
+
+;; Wait briefly for root-proc to enter stopped state ('T' or ptrace 't') at `kill -s STOP $$`.
+(def- wait-until-stopped ((rp core/ProcStat) (deadline-ns i64)) -> (RunOut bool) (!io !fs-ro !try !actors)
+  (let ((s0 (poll-signal)))
+    (cond
+      ((fx> s0 0) (RSig s0))
+      ((fs/proc-stopped-p rp) (ROk t))
+      ((not (fs/proc-alive-p rp)) (RErr "Server exited early before becoming ready"))
+      ((fx>= (sys-time-ns) deadline-ns) (RErr "Server failed to reach startup stop gate"))
+      (t (nap-ms 5) (wait-until-stopped rp deadline-ns)))))
+
+;; Loop after sending SIGCONT until the trampoline emits "ALIEN_RADIX_GO" (re-sending SIGCONT
+;; if a transient strace -f 't' stop delayed delivery of the first SIGCONT).
+(def- await-go-loop ((rp core/ProcStat) (deadline-ns i64)) -> (RunOut bool) (!io !fs-ro !exec !try !actors)
+  (recv-match
+    ((GotSig sig) (RSig sig))
+    ((LaunchLine lt l) :when (fx= lt 2)
+     (if (equal l "ALIEN_RADIX_GO")
+       (ROk t)
+       (RErr "Server exited early before becoming ready")))
+    ((:after 25)
+     (cond
+       ((not (fs/proc-alive-p rp)) (RErr "Server exited early before becoming ready"))
+       ((fx>= (sys-time-ns) deadline-ns) (RErr "Server failed to resume after startup stop gate"))
+       (t
+        (if (fs/proc-stopped-p rp) (signal-procs! "CONT" (list rp)) t)
+        (await-go-loop rp deadline-ns))))))
+
+;; Send SIGCONT to stopped trampoline and wait for "ALIEN_RADIX_GO" confirmation.
+(def- resume-server-and-await-go ((proc-h i64) (rp core/ProcStat)) -> (RunOut bool) (!io !fs-ro !exec !try !actors)
+  (let (((me (pid CoordMsg)) (self)))
+    (spawn (lambda () -> i64
+             (let ((r (xa-try (lambda () -> (? str) (proc-read-line proc-h)))))
+               (send me (LaunchLine 2 (if (eq (at r 0) 'ok) (at r 1) nil)))
+               0))
+           nil)
+    (signal-procs! "CONT" (list rp))
+    (await-go-loop rp (fx+ (sys-time-ns) 5000000000))))
+
+;; Resolve server root ProcStat from handshake PID (O(1) /proc/<pid>/stat), with /proc child fallback.
+(def- resolve-handshake-root ((line (? str)) (my-pid i64) (existing-pids (list i64)))
+  -> (? core/ProcStat) (!fs-ro !try !actors)
+  (let* ((rpid (if (null line) nil (core/parse-stop-handshake-pid line)))
+         (direct (if (and (not (null rpid)) (not (pid-in-list-p rpid existing-pids)))
+                   (fs/read-proc-stat-pid rpid)
+                   nil)))
+    (if (and (not (null direct)) (fx= (core/procstat-ppid direct) my-pid))
+      direct
+      (discover-child my-pid existing-pids 10))))
+
+;; Launch server with stop-before-exec handshake, synchronous guard ROOT+ACK, SIGCONT resume, and teardown.
+(def- launch-and-run-server ((stdio fs/StdioGuard) (a core/Args) (bin-sha str) (prefixes PrefixSet)
+                             (argv (list str)) (tag-needle str) (my-pid i64) (my-start i64)
+                             (guard-h i64) (use-stop-gate bool))
+  -> (RunOut bool) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((pre-kids (if (fx> my-pid 0) (fs/direct-child-stats my-pid) nil))
+         (existing-pids (procstat-pids pre-kids nil)))
+    (guard-register-prekids! guard-h pre-kids)
+    (guard-mark-launching! guard-h)
+    (let ((proc-h (proc-spawn argv)))
+      (if (not use-stop-gate)
+        (progn
+          (spawn (lambda () -> i64 (drain-proc-loop proc-h)) nil)
+          (unwind-protect
+            (run-workloads stdio a bin-sha prefixes nil guard-h)
+            (stop-server! proc-h nil tag-needle my-pid my-start pre-kids t)))
+        (match (read-launch-line-cancelable proc-h 1 5000)
+          ((RSig s)
+           (stop-server! proc-h nil tag-needle my-pid my-start pre-kids nil)
+           (RSig s))
+          ((RErr e)
+           (stop-server! proc-h nil tag-needle my-pid my-start pre-kids nil)
+           (RErr e))
+          ((ROk line1)
+           (let ((root-proc (resolve-handshake-root line1 my-pid existing-pids)))
+             (if (null root-proc)
+               (progn
+                 (stop-server! proc-h nil tag-needle my-pid my-start pre-kids nil)
+                 (RErr "Server exited early before becoming ready"))
+               (progn
+                 ;; Register ROOT (pid, start-time) and wait for synchronous guard ACK BEFORE SIGCONT!
+                 (guard-register-root! guard-h root-proc)
+                 (match (wait-until-stopped root-proc (fx+ (sys-time-ns) 2000000000))
+                   ((RSig s)
+                    (stop-server! proc-h root-proc tag-needle my-pid my-start pre-kids nil)
+                    (RSig s))
+                   ((RErr e)
+                    (stop-server! proc-h root-proc tag-needle my-pid my-start pre-kids nil)
+                    (RErr e))
+                   ((ROk _stopped)
+                    (unwind-protect
+                      (match (resume-server-and-await-go proc-h root-proc)
+                        ((RSig s) (RSig s))
+                        ((RErr e) (RErr e))
+                        ((ROk _go)
+                         (guard-mark-resumed! guard-h)
+                         (spawn (lambda () -> i64 (drain-proc-loop proc-h)) nil)
+                         (run-workloads stdio a bin-sha prefixes root-proc guard-h)))
+                      (stop-server! proc-h root-proc tag-needle my-pid my-start pre-kids t)))))))))))))
+
+;; Pre-launch preflights, signal arming, server launch, workload execution, and guaranteed teardown.
+(def- run-benchmark ((stdio fs/StdioGuard) (a core/Args)) -> (RunOut bool) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((min-json-bytes (fx+ 700 (fx+ (len (core/args-engine a)) (len (core/args-launch-cmd a))))))
+    (match (fs/preflight-out (core/args-out a) min-json-bytes)
+      ((res/Err e) (RErr e))
+      ((res/Ok _pf)
+       (match (load-model-tokenizer (core/args-model-dir a))
+         ((res/Err e) (RErr e))
+         ((res/Ok ht)
+          (match (build-all-prefixes ht)
+            ((res/Err e) (RErr e))
+            ((res/Ok prefixes)
+             (match (fs/sha256-file-optional (core/args-binary-path a))
+               ((res/Err e) (RErr e))
+               ((res/Ok bin-sha)
+                (if (port-occupied-p (core/args-port a))
+                  (RErr (cat "ERROR: port " (str (core/args-port a))
+                             " on 127.0.0.1 is already in use before launching server"))
+                  (let* ((my-pid (fs/self-pid))
+                         (my-start (fs/proc-start-time my-pid))
+                         (use-stop-gate (fx> my-pid 0))
+                         (tag-val (cat "radix_mt_" (str my-pid) "_" (fs/rand-hex 12)))
+                         (tag-needle (cat "ALIEN_RADIX_TAG=" tag-val)))
+                    (match (prepare-launch-argv (core/args-launch-argv a) tag-val use-stop-gate)
+                      ((res/Err e) (RErr e))
+                      ((res/Ok argv)
+                       ;; Arm SIGINT/SIGTERM BEFORE spawning guard/server so teardown always runs on signal!
+                       (net/acr-signal-arm)
+                       (let* (((me (pid CoordMsg)) (self))
+                              ((sig-pid (pid SigCtl))
+                               (spawn (lambda () -> i64 (signal-watcher-loop me)) nil))
+                              (s-pre (poll-signal)))
+                         (if (fx> s-pre 0)
+                           (progn (send sig-pid (StopSig)) (RSig s-pre))
+                           (let ((guard-h (start-guard! tag-needle my-pid my-start)))
+                             (unwind-protect
+                               (launch-and-run-server stdio a bin-sha prefixes argv tag-needle
+                                                      my-pid my-start guard-h use-stop-gate)
+                               (progn
+                                 (send sig-pid (StopSig))
+                                 (disarm-guard! guard-h))))))))))))))))))))
+
+;; CLI entrypoint. Dispatches detached --internal-guard directly; for normal runs verifies FD 1
+;; and pins closed FDs 0..2 BEFORE opening any files/sockets/children.
+;; Exit 0 on success, 1 on runtime/I/O error, 2 on malformed command line, 128+sig on SIGINT/SIGTERM.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let ((raw-argv (cdr (sys-argv))))
+    (if (and (not (null raw-argv)) (equal (car raw-argv) "--internal-guard"))
+      (run-internal-guard (cdr raw-argv))
+      (let ((stdio (fs/init-stdio-guard!)))
+        (if (or (not (fs/stdioguard-stdout-open stdio)) (not (fs/stdioguard-pinned-ok stdio)))
+          (fail-msg stdio "bench_radix_multiturn.aln: error: standard I/O descriptor is closed or cannot be pinned" 1)
+          (match (core/parse-args raw-argv)
+            ((core/Help)
+             (if (fs/emit-stdout-guarded stdio (core/help-text))
+               0
+               (fail-msg stdio "bench_radix_multiturn.aln: error: cannot write to standard output" 1)))
+            ((core/Bad msg)
+             (fail-msg stdio (cat (core/usage-text) "\nbench_radix_multiturn.aln: error: " msg) 2))
+            ((core/Run a)
+             (match (rio/try-result (lambda () -> (RunOut bool) (run-benchmark stdio a)))
+               ((res/Err e) (fail-msg stdio e 1))
+               ((res/Ok out)
+                (match out
+                  ((ROk _ok) 0)
+                  ((RErr e) (fail-msg stdio e 1))
+                  ((RSig s)
+                   (fail-msg stdio (cat "bench_radix_multiturn.aln: interrupted by signal " (str s))
+                             (fx+ 128 s)))))))))))))

@@ -1,0 +1,854 @@
+;;; tests/ml/serve/bench_radix_multiturn_core_checks.aln -- Capability-free pure checks for
+;;; bench/ml/serve/bench_radix_multiturn_core.aln.
+;;;
+;;; Compiles cleanly with `--strict-types --caps none -O2 --verify-ir`.
+;;; Verifies:
+;;;   - strict CLI parsing, consistent --help validation (CTL/UTF-8/--out/launch before --help),
+;;;     duplicates, dash-leading values, overflows
+;;;   - shell-free --launch-cmd tokenizer, leading NAME=VALUE splitter, '=' in cmd[0] rejection
+;;;   - --out path validation (trailing '/', '.', '..', CTL, invalid UTF-8)
+;;;   - deterministic 2K/4K/8K long-prefix, multi-turn prompts, & real HF tokenizer.json BPE loader
+;;;   - linear O(N) RFC 9110/9112 HTTP/1.1 + chunked + SSE incremental parser: 65535/65536/65537
+;;;     boundaries, final newline-less SSE line flush, empty completion rejection, post-[DONE]
+;;;     framing completeness, trailing-byte rejection, strict chunk-ext + obs-text, forbidden
+;;;     trailers & 65536B cap, duplicate TE / HTTP/1.0 chunked rejection, 1xx interim handling,
+;;;     keep-alive reusability, strict sjson duplicate-key & overflowing bare-integer rejection
+;;;   - exact Python binary64 ties-to-even rounding (0.35, 2.675, 6.65, -0.0, 1.5e20, 1.0e306)
+;;;   - metric mutant killers (TTFT ms, TPOT != TTFT, out_tok_s from ctoks, p99 > p50, turn2+)
+;;;   - 40,000-element linear-time selection (sorted, reverse, constant, organ-pipe)
+;;;   - strict full-row /proc/self/limits, single-pass /proc/self/fdinfo/<fd>, /proc/<pid>/stat,
+;;;     /proc/<pid>/environ tag matching, and UTC ISO-8601 formatting
+
+(module bench_radix_multiturn_core_checks
+  (import bench_radix_multiturn_core :as core)
+  (import result :as res)
+  (import sjson :as j)
+
+  (export run-all-checks build-test-hf-tokenizer-json)
+
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "bench_radix_multiturn_core_checks FAIL: " label))))
+
+  (def- (is-err a b) ((r (res/Result a b))) -> bool
+    (match r ((res/Err _e) t) ((res/Ok _v) nil)))
+
+  (def- repeat-char ((ch i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (repeat-char ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+  (def- hex-digit ((d i64)) -> i64
+    (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))
+
+  (def- int->hex-loop ((v i64) (acc (list str))) -> str
+    (if (fx= v 0)
+      (if (null acc) "0" (bytes-concat acc))
+      (int->hex-loop (fxshr v 4) (cons (bytes-byte (hex-digit (fxand v 15))) acc))))
+
+  (def- make-chunk ((s str)) -> str
+    (cat (int->hex-loop (len s) nil) "\r\n" s "\r\n"))
+
+  ;; ---- Realistic Llama-3 Byte-Level BPE tokenizer.json Fixture Builder (p ~ 34 tokens/sentence) ----
+
+  (def- gpt2-kept-p ((b i64)) -> bool
+    (or (and (fx>= b 33) (fx<= b 126))
+        (and (fx>= b 161) (fx<= b 172))
+        (and (fx>= b 174) (fx<= b 255))))
+
+  (def- utf8-cp-bmp ((cp i64)) -> str
+    (if (fx< cp 128)
+      (bytes-byte cp)
+      (cat (bytes-byte (fxor 192 (fxshr cp 6)))
+           (bytes-byte (fxor 128 (fxand cp 63))))))
+
+  (def- build-b2u-loop ((b i64) (cp i64) (m (map i64 str))) -> (map i64 str)
+    (cond
+      ((fx>= b 256) m)
+      ((gpt2-kept-p b) (build-b2u-loop (fx+ b 1) cp (put m b (utf8-cp-bmp b))))
+      (t (build-b2u-loop (fx+ b 1) (fx+ cp 1) (put m b (utf8-cp-bmp cp))))))
+
+  (def- build-byte-vocab-entries ((b i64) (b2u (map i64 str)) (acc (list str))) -> (list str)
+    (if (fx>= b 256)
+      (reverse acc)
+      (let ((u (or (get b2u b) "")))
+        (build-byte-vocab-entries (fx+ b 1) b2u (cons (cat (j/encode u) ":" (str b)) acc)))))
+
+  ;; Convert raw ASCII bytes into list of single GPT-2 byte-level UTF-8 symbol strings.
+  (def- raw->bpe-syms ((s str) (i i64) (n i64) (b2u (map i64 str)) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (raw->bpe-syms s (fx+ i 1) n b2u (cons (or (get b2u (byte s i)) "") acc))))
+
+  ;; Builder state for incremental BPE vocab + merges generation.
+  (struct BpeGen
+    (next-id i64)
+    (seen (map str i64))
+    (v-entries (list str))
+    (m-entries (list str)))
+
+  ;; Add one merge (sa, sb) -> sab into BpeGen if not already present.
+  (def- bpe-add-merge ((g BpeGen) (sa str) (sb str)) -> BpeGen
+    (let ((sab (cat sa sb)))
+      (if (has (bpegen-seen g) sab)
+        g
+        (let ((nid (bpegen-next-id g)))
+          (make-bpegen (fx+ nid 1)
+                       (put (bpegen-seen g) sab nid)
+                       (cons (cat (j/encode sab) ":" (str nid)) (bpegen-v-entries g))
+                       (cons (cat "[" (j/encode sa) "," (j/encode sb) "]") (bpegen-m-entries g)))))))
+
+  ;; Merge a list of GPT-2 symbols left-to-right into a single whole-word BPE token.
+  (def- bpe-add-word-syms ((g BpeGen) (cur str) (rest (list str))) -> BpeGen
+    (if (null rest)
+      g
+      (let* ((nx (car rest))
+             (g1 (bpe-add-merge g cur nx)))
+        (bpe-add-word-syms g1 (cat cur nx) (cdr rest)))))
+
+  (def- bpe-add-words ((g BpeGen) (words (list str)) (b2u (map i64 str))) -> BpeGen
+    (if (null words)
+      g
+      (let* ((w (car words))
+             (syms (raw->bpe-syms w 0 (len w) b2u nil)))
+        (bpe-add-words (if (and (not (null syms)) (not (null (cdr syms))))
+                         (bpe-add-word-syms g (car syms) (cdr syms))
+                         g)
+                       (cdr words) b2u))))
+
+  ;; Build a realistic HuggingFace Llama-3 byte-level BPE tokenizer.json where each policy sentence
+  ;; encodes to ~34 tokens and repeated sentences merge trailing space into " Policy" (p -> p - 1).
+  (def build-test-hf-tokenizer-json () -> str
+    (let* ((b2u (build-b2u-loop 0 256 (map)))
+           (base (build-byte-vocab-entries 0 b2u nil))
+           (gsp (or (get b2u 32) ""))
+           ;; Put "Policy" BEFORE " Policy" so "Policy" merges first and then (gsp + "Policy") merges
+           ;; cleanly on every cross-repetition sentence boundary!
+           (words (list "Policy" " document" " section" " (" "-sys" "):"
+                        " Distributed" " GPU" " inference" " servers" " use"
+                        " paged" " KV" " memory" " radix" " prefix" " trees"
+                        " and" " CUDA" " graphs" " to" " maximize" " throughput"
+                        " while" " bounding" " tail" " latency" "MT"))
+           (g0 (make-bpegen 256 (map) nil nil))
+           (g1 (bpe-add-words g0 words b2u))
+           (g2 (bpe-add-merge g1 gsp "Policy"))
+           (nid (bpegen-next-id g2))
+           (sp-id (if (fx< nid 500) 500 nid))
+           (vstr (string-join (append base (reverse (bpegen-v-entries g2))) ","))
+           (mstr (string-join (reverse (bpegen-m-entries g2)) ",")))
+      (cat "{\"version\":\"1.0\","
+           "\"added_tokens\":[{\"id\":" (str sp-id) ",\"content\":\"<|begin_of_text|>\",\"special\":true},"
+           "{\"id\":" (str (fx+ sp-id 1)) ",\"content\":\"<|eot_id|>\",\"special\":true}],"
+           "\"model\":{\"type\":\"BPE\",\"vocab\":{" vstr "},\"merges\":[" mstr "]}}")))
+
+  ;; ---- 1. CLI, UTF-8/CTL, --launch-cmd, & --out Validation ----
+
+  (def- valid-base-args () -> (list str)
+    (list "--engine" "AlienServe" "--model-dir" "/models/llama3" "--port" "8000"
+          "--launch-cmd" "./server --port 8000" "--out" "report.json"))
+
+  (def- expect-bad-cli ((argv (list str)) (label str)) -> bool
+    (match (core/parse-args argv)
+      ((core/Bad _m) t)
+      ((core/Help) (require nil (cat label ": expected Bad, got Help")))
+      ((core/Run _a) (require nil (cat label ": expected Bad, got Run")))))
+
+  (def- expect-help-cli ((argv (list str)) (label str)) -> bool
+    (match (core/parse-args argv)
+      ((core/Help) t)
+      ((core/Bad m) (require nil (cat label ": expected Help, got Bad: " m)))
+      ((core/Run _a) (require nil (cat label ": expected Help, got Run")))))
+
+  (def- check-cli () -> bool
+    ;; Valid space and '=' forms
+    (match (core/parse-args (append (valid-base-args)
+                                    (list "--binary-path=/bin/srv" "--ready-timeout=45" "--request-timeout-ms" "9000")))
+      ((core/Run a)
+       (require (equal (core/args-engine a) "AlienServe") "engine")
+       (require (equal (core/args-model-dir a) "/models/llama3") "model-dir")
+       (require (fx= (core/args-port a) 8000) "port")
+       (require (equal (core/args-binary-path a) "/bin/srv") "binary-path")
+       (require (equal (core/args-out a) "report.json") "out")
+       (require (fx= (core/args-ready-timeout a) 45) "ready-timeout")
+       (require (fx= (core/args-request-timeout-ms a) 9000) "request-timeout-ms")
+       (require (equal (core/args-launch-argv a) (list "./server" "--port" "8000")) "launch-argv"))
+      (_ (require nil "valid cli must parse as Run")))
+    ;; Explicit = form allows dash-leading string value and valid UTF-8
+    (let ((utf8-ok (cat "eng-" (bytes-byte 195) (bytes-byte 169))))
+      (match (core/parse-args (list (cat "--engine=" utf8-ok) "--model-dir=-m" "--port=1" "--launch-cmd=./s" "--out=-out.json"))
+        ((core/Run a)
+         (require (and (equal (core/args-engine a) utf8-ok) (equal (core/args-out a) "-out.json")) "explicit = dash/utf8 val"))
+        (_ (require nil "explicit = dash/utf8 value must succeed"))))
+    ;; Valid help forms
+    (expect-help-cli (list "--help") "bare --help")
+    (expect-help-cli (list "-h") "bare -h")
+    (expect-help-cli (list "--port" "8000" "--help") "valid opt + --help")
+    ;; Consistent --help validation: invalid flags, CTL, invalid UTF-8, bad --out BEFORE --help -> Bad (exit 2)
+    (expect-bad-cli (list "--help" "--bogus") "--help --bogus")
+    (expect-bad-cli (list "-h" "--help") "duplicate -h --help")
+    (expect-bad-cli (list "--help" "--help") "duplicate --help")
+    (expect-bad-cli (list "--port" "0" "--help") "bad port + --help")
+    (expect-bad-cli (list "--engine" "--help") "dash-leading --help as value")
+    (expect-bad-cli (list "--help" "positional") "--help + positional")
+    (expect-bad-cli (list "--out" "dir/sub/" "--help") "trailing slash --out before --help")
+    (expect-bad-cli (list "--out" "dir/." "--help") "dot --out before --help")
+    (expect-bad-cli (list "--out" "dir/.." "--help") "dotdot --out before --help")
+    (expect-bad-cli (list "--engine" "bad\neng" "--help") "LF in --engine before --help")
+    (expect-bad-cli (list "--engine" (cat "bad" (bytes-byte 127)) "--help") "DEL in --engine before --help")
+    (expect-bad-cli (list "--engine" (cat "bad" (bytes-byte 255)) "--help") "invalid UTF-8 0xff in --engine")
+    (expect-bad-cli (list "--out" (cat "bad" (bytes-byte 192) (bytes-byte 175)) "--help") "overlong UTF-8 in --out")
+    (expect-bad-cli (list "--out" (cat "bad" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) "--help") "UTF-16 surrogate in --out")
+    (expect-bad-cli (list "--out" (cat "bad" (bytes-byte 31)) "--help") "0x1f CTL in --out")
+    ;; Missing required options & duplicates & overflows
+    (expect-bad-cli nil "empty argv")
+    (expect-bad-cli (list "--engine" "e" "--model-dir" "m" "--port" "8000" "--launch-cmd" "./s") "missing --out")
+    (expect-bad-cli (append (valid-base-args) (list "--port" "8001")) "dup --port")
+    (expect-bad-cli (append (valid-base-args) (list "--engine=x")) "dup --engine")
+    (expect-bad-cli (append (valid-base-args) (list "--out=other.json")) "dup --out")
+    (expect-bad-cli (list "--engine" "-foo" "--model-dir" "m" "--port" "8000" "--launch-cmd" "./s" "--out" "o") "dash engine")
+    (expect-bad-cli (list "--engine" "e" "--model-dir" "m" "--port" "0" "--launch-cmd" "./s" "--out" "o") "port 0")
+    (expect-bad-cli (list "--engine" "e" "--model-dir" "m" "--port=65536" "--launch-cmd" "./s" "--out" "o") "port 65536")
+    (expect-bad-cli (list "--engine" "e" "--model-dir" "m" "--port=18446744073709551617" "--launch-cmd" "./s" "--out" "o") "port u64+1")
+    (expect-bad-cli (list "--engine" "e" "--model-dir" "m" "--port=9223372036854775808" "--launch-cmd" "./s" "--out" "o") "port i64+1")
+    (expect-bad-cli (append (valid-base-args) (list "--ready-timeout" "0")) "ready-timeout 0")
+    (expect-bad-cli (append (valid-base-args) (list "--request-timeout-ms" "99")) "req-timeout 99")
+    ;; --launch-cmd quoting, env splitting, '=' in cmd[0], and shell metacharacter rejection
+    (match (core/parse-launch-cmd "FOO=1 BAR=two '/opt/my srv/bin' --arg \"a b\\\"c\" plain\\ x ''")
+      ((res/Ok argv)
+       (require (equal argv (list "FOO=1" "BAR=two" "/opt/my srv/bin" "--arg" "a b\"c" "plain x" "")) "quoted launch-cmd")
+       (match (core/split-launch-argv argv)
+         ((res/Ok sp)
+          (require (equal (car sp) (list "FOO=1" "BAR=two")) "split envs")
+          (require (equal (cdr sp) (list "/opt/my srv/bin" "--arg" "a b\"c" "plain x" "")) "split cmd"))
+         ((res/Err e) (require nil (cat "split-launch-argv failed: " e)))))
+      ((res/Err e) (require nil (cat "quoted launch-cmd failed: " e))))
+    (require (is-err (core/parse-launch-cmd "FOO=1")) "only env assign no cmd rejected")
+    (require (is-err (core/parse-launch-cmd "FOO=1 BAR=2")) "two env assigns no cmd rejected")
+    (require (is-err (core/parse-launch-cmd "FOO=1 ./srv=bad")) "cmd[0] with '=' after env rejected")
+    (require (is-err (core/parse-launch-cmd "./srv=bad --port 8000")) "cmd[0] with '=' rejected")
+    (require (is-err (core/parse-launch-cmd "9BAD=1 ./srv")) "invalid env name treated as cmd[0] with '=' rejected")
+    (require (is-err (core/parse-launch-cmd "")) "empty launch-cmd")
+    (require (is-err (core/parse-launch-cmd "./srv; rm -rf /")) "semicolon rejected")
+    (require (is-err (core/parse-launch-cmd "./srv | cat")) "pipe rejected")
+    (require (is-err (core/parse-launch-cmd "./srv &")) "ampersand rejected")
+    (require (is-err (core/parse-launch-cmd "./srv > out")) "redirect rejected")
+    (require (is-err (core/parse-launch-cmd "./srv $(id)")) "subshell rejected")
+    (require (is-err (core/parse-launch-cmd "./srv \"$HOME\"")) "dq $ rejected")
+    (require (is-err (core/parse-launch-cmd "./srv 'unclosed")) "unclosed sq")
+    (require (is-err (core/parse-launch-cmd "./srv \"unclosed")) "unclosed dq")
+    (require (is-err (core/parse-launch-cmd "./srv trailing\\")) "trailing backslash")
+    ;; Completion wire request payload checks
+    (let ((req (core/build-completion-request "m1" "hello" 128)))
+      (require (fx>= (string-find req "\"ignore_eos\":true" 0) 0) "req has ignore_eos:true")
+      (require (fx>= (string-find req "\"stream\":true" 0) 0) "req has stream:true")
+      (require (fx>= (string-find req "\"temperature\":0.0" 0) 0) "req has temperature:0.0")
+      (require (fx>= (string-find req "\"include_usage\":true" 0) 0) "req has include_usage:true"))
+    t)
+
+  ;; ---- 2. Deterministic Prompts & Pure HuggingFace BPE Tokenizer ----
+
+  (def- check-prompts-and-tokenizer () -> bool
+    (let ((p2a (core/make-prefix 2048 "2K-sys"))
+          (p2b (core/make-prefix 2048 "2K-sys"))
+          (p4 (core/make-prefix 4096 "4K-sys"))
+          (p8 (core/make-prefix 8192 "8K-sys"))
+          (pmt (core/make-prefix 2048 "MT-sys")))
+      (require (equal p2a p2b) "2K prefix deterministic")
+      (require (and (fx> (len p2a) 8000) (fx< (len p2a) (len p4)) (fx< (len p4) (len p8))) "2K < 4K < 8K growth")
+      (require (fx>= (string-find p2a "(2K-sys)" 0) 0) "2K tag present")
+      (require (fx>= (string-find p4 "(4K-sys)" 0) 0) "4K tag present")
+      (require (fx>= (string-find p8 "(8K-sys)" 0) 0) "8K tag present")
+      (require (fx>= (string-find pmt "(MT-sys)" 0) 0) "MT tag present")
+      (let* ((q0 (core/shared-prefix-prompt p2a 0))
+             (h0 (core/multiturn-init-hist pmt 3))
+             (h1 (core/multiturn-append-user h0 3 0))
+             (h2 (core/multiturn-append-reply h1 "reply1"))
+             (h3 (core/multiturn-append-user h2 3 1)))
+        (require (fx>= (string-find q0 "User Question #0: Summarize key architectural tradeoffs for query variant 0." 0) 0) "shared prompt format")
+        (require (fx>= (string-find h3 "Conversation #3:\nUser (turn 1): Explain subsystem aspect 3-1 in detail.\nAssistant:reply1\nUser (turn 2):" 0) 0)
+                 "multiturn history format")))
+    ;; Real HuggingFace Llama-3-style tokenizer.json BPE parsing, merging, cross-repetition
+    ;; trailing-space merge into " Policy" (p ~ 34 -> p - 1), and exact 2K/4K/8K prefix construction!
+    (match (core/parse-hf-tokenizer-json (build-test-hf-tokenizer-json))
+      ((res/Err e) (require nil (cat "HF tokenizer parse failed: " e)))
+      ((res/Ok ht)
+       (let* ((sample "Policy GPU")
+              (ids (core/hf-tok-encode ht sample))
+              (dec (core/hf-tok-decode ht ids))
+              (u4 (core/prefix-unit "4K-sys"))
+              (p1 (len (core/hf-tok-encode ht u4)))
+              (p2 (len (core/hf-tok-encode ht (cat u4 u4)))))
+         (require (equal dec sample) "HF tokenizer encode/decode round-trip")
+         ;; BPE merged "Policy" and " GPU" => 2 tokens (strictly fewer than 10 bytes!)
+         (require (fx= (len ids) 2) (cat "HF tokenizer BPE merge count expected 2, got " (str (len ids))))
+         ;; Special token ID 500 is skipped by decode
+         (require (equal (core/hf-tok-decode ht (cons 500 ids)) sample) "HF decode skips special token")
+         ;; Realistic Llama-3 density: p ~ 34 tokens per policy sentence, and cross-repetition
+         ;; merge of trailing space into " Policy" reduces 2 repetitions from 2*p to 2*p - 1!
+         (require (and (fx>= p1 32) (fx<= p1 36))
+                  (cat "realistic Llama-3 policy unit expected ~34 tokens, got " (str p1)))
+         (require (fx= p2 (fx- (fx* 2 p1) 1))
+                  (cat "cross-repetition trailing-space merge expected 2*p-1=" (str (fx- (fx* 2 p1) 1)) ", got " (str p2)))
+         ;; Exact 2K, 4K, 8K, and MT prefix construction (old target/p + 4 formula undershot 4K & 8K!)
+         (match (core/make-prefix-hf ht 2048 "2K-sys")
+           ((res/Err e) (require nil (cat "make-prefix-hf 2K failed: " e)))
+           ((res/Ok p2k-hf)
+            (require (fx>= (string-find p2k-hf "(2K-sys)" 0) 0) "HF 2K prefix has tag")
+            (require (fx= (len (core/hf-tok-encode ht p2k-hf)) 2048) "HF 2K prefix exact 2048 tokens")))
+         (match (core/make-prefix-hf ht 4096 "4K-sys")
+           ((res/Err e) (require nil (cat "make-prefix-hf 4K failed: " e)))
+           ((res/Ok p4k-hf)
+            (require (fx>= (string-find p4k-hf "(4K-sys)" 0) 0) "HF 4K prefix has tag")
+            (require (fx= (len (core/hf-tok-encode ht p4k-hf)) 4096) "HF 4K prefix exact 4096 tokens")
+            (require (not (equal (len p4k-hf) (len (core/make-prefix 4096 "4K-sys"))))
+                     "HF 4K prefix length differs from fallback make-prefix")))
+         (match (core/make-prefix-hf ht 8192 "8K-sys")
+           ((res/Err e) (require nil (cat "make-prefix-hf 8K failed: " e)))
+           ((res/Ok p8k-hf)
+            (require (fx>= (string-find p8k-hf "(8K-sys)" 0) 0) "HF 8K prefix has tag")
+            (require (fx= (len (core/hf-tok-encode ht p8k-hf)) 8192) "HF 8K prefix exact 8192 tokens")))
+         (match (core/make-prefix-hf ht 2048 "MT-sys")
+           ((res/Err e) (require nil (cat "make-prefix-hf MT failed: " e)))
+           ((res/Ok pmt-hf)
+            (require (fx>= (string-find pmt-hf "(MT-sys)" 0) 0) "HF MT prefix has tag")
+            (require (fx= (len (core/hf-tok-encode ht pmt-hf)) 2048) "HF MT prefix exact 2048 tokens"))))))
+    ;; Malformed tokenizer.json rejected cleanly
+    (require (is-err (core/parse-hf-tokenizer-json "{}")) "missing model rejected")
+    (require (is-err (core/parse-hf-tokenizer-json "{\"model\":{}}")) "missing vocab rejected")
+    (require (is-err (core/parse-hf-tokenizer-json "{\"model\":{\"vocab\":{\"a\":999999}}}")) "oob vocab id rejected")
+    t)
+
+  ;; ---- 3. Linear O(N) & Strict RFC 9110/9112 HTTP/1.1 + Chunked + SSE Checks ----
+
+  (def- feed-by-1 ((st core/HttpStreamState) (s str) (i i64) (n i64) (t0 i64)) -> (res/Result core/HttpStreamState str)
+    (if (fx>= i n)
+      (core/http-stream-finish st (fx+ t0 (fx* n 1000)))
+      (match (core/http-stream-feed st (sub s i (fx+ i 1)) (fx+ t0 (fx* i 1000)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok st2) (feed-by-1 st2 s (fx+ i 1) n t0)))))
+
+  (def- feed-and-finish ((sse bool) (wire str)) -> (res/Result core/HttpStreamState str)
+    (match (core/http-stream-feed (core/http-stream-init sse) wire 1000)
+      ((res/Err e) (res/Err e))
+      ((res/Ok st) (core/http-stream-finish st 2000))))
+
+  ;; Verify segmented \r\n\r\n header termination at exact byte boundary split-pos (65535, 65536, 65537).
+  (def- check-boundary ((hdr-pad-len i64) (split-pos i64) (label str)) -> bool
+    (let* ((base "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding:  \t chunked \t \r\nX-Pad: ")
+           (pad (repeat-char 97 (fx- hdr-pad-len (len base)) (strbuf-new (fx- hdr-pad-len (len base)))))
+           (ev1 "data: {\"choices\":[{\"text\":\"hi \"}]}\n\n")
+           (ev2 "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2048,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":2000}}}\n\n")
+           (done "data: [DONE]\n\n")
+           (body (cat (make-chunk ev1) (make-chunk ev2) (make-chunk done) "0\r\n\r\n"))
+           (full (cat base pad "\r\n\r\n" body))
+           (c1 (sub full 0 split-pos))
+           (c2 (sub full split-pos (len full))))
+      (match (core/http-stream-feed (core/http-stream-init t) c1 1000000)
+        ((res/Err e) (require nil (cat label " chunk1: " e)))
+        ((res/Ok s1)
+         (match (core/http-stream-feed s1 c2 2000000)
+           ((res/Err e) (require nil (cat label " chunk2: " e)))
+           ((res/Ok s2)
+            (require (core/http-stream-done-p s2) (cat label " done"))
+            (require (core/http-stream-reusable-p s2) (cat label " keep-alive reusable"))
+            (match (core/http-stream-finish s2 3000000)
+              ((res/Err e) (require nil (cat label " finish: " e)))
+              ((res/Ok s3)
+               (let ((cr (core/finalize-comp-result s3 500000 3000000)))
+                 (require (equal (core/compresult-text cr) "hi ") (cat label " text"))
+                 (require (fx= (core/compresult-ptoks cr) 2048) (cat label " ptoks"))
+                 (require (fx= (core/compresult-cached cr) 2000) (cat label " cached"))
+                 (require (fx= (core/compresult-ctoks cr) 4) (cat label " ctoks")))))))))))
+
+  (def- check-forbidden-trailers ((names (list str))) -> bool
+    (if (null names)
+      t
+      (let* ((nm (car names))
+             (wire (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        "2\r\nok\r\n0\r\n" nm ": val\r\n\r\n")))
+        (require (is-err (feed-and-finish nil wire)) (cat "forbidden trailer rejected: " nm))
+        (check-forbidden-trailers (cdr names)))))
+
+  (def- check-http-sse () -> bool
+    ;; Exact 65,535 / 65,536 / 65,537 segmented \r\n\r\n boundaries
+    (check-boundary 65535 65535 "boundary-65535")
+    (check-boundary 65535 65536 "boundary-65536")
+    (check-boundary 65535 65537 "boundary-65537")
+    (check-boundary 65535 65538 "boundary-65538")
+    (check-boundary 65536 65536 "boundary-pad65536")
+    (check-boundary 65537 65537 "boundary-pad65537")
+    ;; Linear OWS stress
+    (let* ((ows (repeat-char 32 4096 (strbuf-new 4096)))
+           (resp (cat "HTTP/1.1 200 OK\r\nContent-Length:" ows "\t12\t" ows "\r\n\r\n{\"data\":[]} ")))
+      (match (feed-and-finish nil resp)
+        ((res/Err e) (require nil (cat "linear OWS failed: " e)))
+        ((res/Ok st)
+         (require (and (fx= (core/http-stream-status st) 200)
+                       (equal (core/http-stream-body st) "{\"data\":[]} ")) "linear OWS parsed"))))
+    ;; 1-byte fragmentation with 100 Continue interim, RFC 9112 chunk-ext with obs-text, and valid trailer
+    (let* ((sse-raw ": ping\r\nevent: token\r\ndata: {\"choices\":[{\"text\":\"A\"}]}\r\ndata: {\"choices\":[{\"text\":\"B\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":8}}}\r\ndata: [DONE]\r\n")
+           (hex-len (int->hex-loop (len sse-raw) nil))
+           (ext (cat " ; foo = \"a\\tb" (bytes-byte 128) "\" ; flag"))
+           (wire (cat "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n"
+                      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                      hex-len ext "\r\n" sse-raw "\r\n0\r\nX-Trailer: ok\r\n\r\n")))
+      (match (feed-by-1 (core/http-stream-init t) wire 0 (len wire) 1000000)
+        ((res/Err e) (require nil (cat "1-byte feed with 1xx+ext+trailer failed: " e)))
+        ((res/Ok st)
+         (let ((cr (core/finalize-comp-result st 1000000 5000000)))
+           (require (equal (core/compresult-text cr) "AB") "1-byte text")
+           (require (and (fx= (core/compresult-ptoks cr) 10)
+                         (fx= (core/compresult-cached cr) 8)
+                         (fx= (core/compresult-ctoks cr) 2)) "1-byte usage")))))
+    ;; Final data: line WITHOUT trailing newline before Content-Length end AND before 0\r\n\r\n!
+    (let* ((ev "data: {\"choices\":[{\"text\":\"Z\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}")
+           (w-cl (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len ev)) "\r\n\r\n" ev))
+           (w-ch (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" (make-chunk ev) "0\r\n\r\n")))
+      (match (feed-and-finish t w-cl)
+        ((res/Err e) (require nil (cat "no-trailing-nl CL failed: " e)))
+        ((res/Ok st) (require (equal (core/compresult-text (core/finalize-comp-result st 0 1000)) "Z") "no-trailing-nl CL")))
+      (match (feed-and-finish t w-ch)
+        ((res/Err e) (require nil (cat "no-trailing-nl chunked failed: " e)))
+        ((res/Ok st) (require (equal (core/compresult-text (core/finalize-comp-result st 0 1000)) "Z") "no-trailing-nl chunked"))))
+    ;; Empty completion body / [DONE]-only / zero-token event MUST FAIL!
+    (require (is-err (feed-and-finish t "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")) "CL:0 SSE rejected")
+    (require (is-err (feed-and-finish t "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")) "empty chunked SSE rejected")
+    (require (is-err (feed-and-finish t (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" (make-chunk "data: [DONE]\n\n") "0\r\n\r\n")))
+             "[DONE]-only SSE rejected")
+    (require (is-err (feed-and-finish t (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                             (make-chunk "data: {\"choices\":[]}\n\n") "0\r\n\r\n")))
+             "zero-token zero-text SSE rejected")
+    ;; Complete HTTP framing required EVEN AFTER data: [DONE]!
+    (require (is-err (feed-and-finish t (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                             (make-chunk "data: {\"choices\":[{\"text\":\"A\"}]}\n\ndata: [DONE]\n\n"))))
+             "missing 0\\r\\n\\r\\n after [DONE] rejected")
+    (require (is-err (feed-and-finish t "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\ndata: {\"choices\":[{\"text\":\"A\"}]}\n\ndata: [DONE]\n\n"))
+             "truncated CL after [DONE] rejected")
+    ;; Unexpected trailing bytes after framed message completion rejected!
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiEXTRA")) "trailing bytes after CL rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nEXTRA"))
+             "trailing bytes after chunked rejected")
+    ;; Strict RFC 9112 chunk-ext rejections
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2 garbage\r\nhi\r\n0\r\n\r\n")) "chunk '2 garbage' rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;\r\na\r\n0\r\n\r\n")) "chunk '1;' rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;=x\r\na\r\n0\r\n\r\n")) "chunk '1;=x' rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;a=\r\na\r\n0\r\n\r\n")) "chunk '1;a=' rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1g\r\na\r\n0\r\n\r\n")) "chunk '1g' rejected")
+    (require (is-err (feed-and-finish nil (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;a=\"" (bytes-byte 7) "\"\r\na\r\n0\r\n\r\n")))
+             "chunk-ext CTL rejected")
+    ;; Strict trailer validation: forbidden trailers, malformed trailer, >65536B trailer cap
+    (check-forbidden-trailers (list "Transfer-Encoding" "Content-Length" "Host" "Authorization" "Set-Cookie"
+                                    "Trailer" "Connection" "TE" "Upgrade" "Content-Type" "Content-Encoding" "Cache-Control"))
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nBadTrailerNoColon\r\n\r\n"))
+             "malformed trailer no colon rejected")
+    (let ((big-t (cat "X-Big: " (repeat-char 97 65540 (strbuf-new 65540)) "\r\n")))
+      (require (is-err (feed-and-finish nil (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" big-t "\r\n")))
+               "trailer > 65536B rejected"))
+    ;; Duplicate TE, TE trailing comma, TE+CL smuggling (both orders + CL:0), HTTP/1.0 chunked, 101 rejected
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
+             "duplicate TE rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n0\r\n\r\n"))
+             "TE trailing comma rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\nhi\r\n0\r\n\r\n"))
+             "TE+CL (TE first) rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"))
+             "TE+CL (CL first) rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n"))
+             "TE+CL:0 rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
+             "HTTP/1.0 chunked rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 101 Switching Protocols\r\n\r\n")) "HTTP 101 rejected")
+    ;; Strict RFC 9110/9112 1xx interim framing: reject Content-Length (even 0), Transfer-Encoding, or raw body!
+    (require (is-err (feed-and-finish nil "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+             "100 Continue with CL:0 rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 100 Continue\r\nContent-Length: 4\r\n\r\nbodyHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+             "100 Continue with CL:4 rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+             "100 Continue with TE:chunked rejected")
+    ;; Header-only 1xx with Transfer-Encoding: chunked (NO body! Kills removing 1xx TE check!)
+    (require (is-err (feed-and-finish nil "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+             "100 Continue header-only TE:chunked rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+             "103 Early Hints header-only TE:chunked rejected")
+    (require (is-err (core/http-stream-feed (core/http-stream-init nil) "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n" 1000))
+             "100 Continue standalone header-only TE:chunked rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 100 Continue\r\n\r\nbody"))
+             "100 Continue with raw body rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+             "103 Early Hints with CL:0 rejected")
+    ;; Strict RFC 9110/9112 204 No Content framing: clean 204 ok (non-SSE), reject CL (even 0), TE, or body!
+    (match (feed-and-finish nil "HTTP/1.1 204 No Content\r\n\r\n")
+      ((res/Err e) (require nil (cat "clean 204 failed: " e)))
+      ((res/Ok st)
+       (require (and (fx= (core/http-stream-status st) 204)
+                     (equal (core/http-stream-body st) "")
+                     (core/http-stream-done-p st)
+                     (core/http-stream-reusable-p st))
+                "clean 204 No Content valid")))
+    (require (is-err (feed-and-finish t "HTTP/1.1 204 No Content\r\n\r\n")) "204 in SSE mode rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")) "204 with CL:0 rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 204 No Content\r\nContent-Length: 2\r\n\r\nhi")) "204 with CL:2 rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")) "204 with TE:chunked rejected")
+    ;; Header-only 204 with Transfer-Encoding: chunked (NO body! Kills removing 204 TE check!)
+    (require (is-err (feed-and-finish nil "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n"))
+             "204 header-only TE:chunked rejected")
+    (require (is-err (core/http-stream-feed (core/http-stream-init nil) "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n" 1000))
+             "204 immediate header-only TE:chunked rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 204 No Content\r\n\r\nhi")) "204 with same-chunk body rejected")
+    (match (core/http-stream-feed (core/http-stream-init nil) "HTTP/1.1 204 No Content\r\n\r\n" 1000)
+      ((res/Err e) (require nil (cat "204 chunk1 failed: " e)))
+      ((res/Ok st204)
+       (require (is-err (core/http-stream-feed st204 "hi" 2000)) "204 with second-chunk body rejected")))
+    ;; Strict bare CR / bare LF rejections in HTTP headers and chunked framing (single & split chunks)!
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nX-A: 1\nContent-Length: 2\r\n\r\nhi")) "bare LF in header rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nX-A: 1\r2\r\nContent-Length: 2\r\n\r\nhi")) "bare CR in header rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\nhi\r\n0\r\n\r\n"))
+             "bare LF in chunk size line rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\rhi\r\n0\r\n\r\n"))
+             "bare CR in chunk size line rejected")
+    (match (core/http-stream-feed (core/http-stream-init nil) "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r" 1000)
+      ((res/Err e) (require nil (cat "split bare CR size chunk1: " e)))
+      ((res/Ok s1) (require (is-err (core/http-stream-feed s1 "hi\r\n0\r\n\r\n" 2000)) "split bare CR in chunk size line rejected")))
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\n0\r\n\r\n"))
+             "bare LF after chunk data rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r0\r\n\r\n"))
+             "bare CR after chunk data rejected")
+    (match (core/http-stream-feed (core/http-stream-init nil) "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r" 1000)
+      ((res/Err e) (require nil (cat "split bare CR post-data chunk1: " e)))
+      ((res/Ok s1) (require (is-err (core/http-stream-feed s1 "0\r\n\r\n" 2000)) "split bare CR after chunk data rejected")))
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-A: 1\n\r\n"))
+             "bare LF in trailer rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-A: 1\rX-B: 2\r\n\r\n"))
+             "bare CR in trailer rejected")
+    (require (is-err (feed-and-finish nil "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\n"))
+             "bare LF terminating chunked body rejected")
+    ;; Keep-alive reusability checks
+    (match (feed-and-finish nil "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+      ((res/Ok st) (require (not (core/http-stream-reusable-p st)) "Connection: close not reusable"))
+      ((res/Err e) (require nil e)))
+    (match (feed-and-finish nil "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      ((res/Ok st) (require (not (core/http-stream-reusable-p st)) "HTTP/1.0 not reusable"))
+      ((res/Err e) (require nil e)))
+    ;; Strict sjson checks
+    (match (core/parse-models-response "{\"data\":[{\"id\":\"llama-3\"}]}")
+      ((res/Ok mid) (require (equal mid "llama-3") "models ok"))
+      ((res/Err e) (require nil e)))
+    (require (is-err (core/parse-models-response "{\"data\":[{\"id\":\"a\",\"id\":\"b\"}]}")) "models dup key rejected")
+    (require (is-err (core/parse-models-response "{\"x\":99999999999999999999999999999,\"data\":[{\"id\":\"a\"}]}")) "models overflow int rejected")
+    (require (is-err (core/parse-sse-event "{\"choices\":[],\"choices\":[]}" 0 0 0)) "SSE dup key rejected")
+    (require (is-err (core/parse-sse-event "{\"choices\":[],\"usage\":{\"prompt_tokens\":9223372036854775808}}" 0 0 0)) "SSE i64+1 rejected")
+    (require (is-err (core/parse-sse-event "{\"choices\":[],\"usage\":{\"prompt_tokens\":-1}}" 0 0 0)) "SSE negative rejected")
+    (require (is-err (core/parse-sse-event "{malformed" 0 0 0)) "SSE malformed json rejected")
+    t)
+
+  ;; ---- 4. Exact Python Binary64 Rounding, Scientific-Notation Safety, Selection, & Metric Mutants ----
+
+  (def- fill-sorted ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) v (fill-sorted (f64-vec-set v i (f64 i)) (fx+ i 1) n)))
+
+  (def- fill-rev ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) v (fill-rev (f64-vec-set v i (f64 (fx- (fx- n 1) i))) (fx+ i 1) n)))
+
+  (def- fill-organ-pipe ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      v
+      (let* ((half (fx/ n 2))
+             (val (if (fx< i half) (f64 i) (f64 (fx- (fx- n 1) i)))))
+        (fill-organ-pipe (f64-vec-set v i val) (fx+ i 1) n))))
+
+  (def- near-p ((a f64) (b f64) (eps f64)) -> bool
+    (let ((d (f64- a b)))
+      (and (f64> d (f64- 0.0 eps)) (f64< d eps))))
+
+  (def- build-seq-comp ((i i64) (n i64) (acc (list core/CompResult))) -> (list core/CompResult)
+    (if (fx> i n)
+      (reverse acc)
+      (build-seq-comp (fx+ i 1) n
+                      (cons (core/make-compresult "x" (f64 i) (f64 (fx+ i 10)) 2000 1900 100) acc))))
+
+  (def- build-mt-convs ((cid i64) (n-sess i64) (acc (list (list core/CompResult)))) -> (list (list core/CompResult))
+    (if (fx>= cid n-sess)
+      (reverse acc)
+      ;; Turn 1: 100..109 ms; Turns 2..4: 1..30 ms (30 distinct integers covering 1..30).
+      (let* ((base (fx+ (fx* cid 3) 1))
+             (t0 (core/make-compresult "a" (f64 (fx+ 100 cid)) 1.0 2000 1500 50))
+             (t1 (core/make-compresult "b" (f64 base) 1.0 2100 2050 50))
+             (t2 (core/make-compresult "c" (f64 (fx+ base 1)) 1.0 2200 2150 50))
+             (t3 (core/make-compresult "d" (f64 (fx+ base 2)) 1.0 2300 2250 50)))
+        (build-mt-convs (fx+ cid 1) n-sess (cons (list t0 t1 t2 t3) acc)))))
+
+  (def- check-rounding-selection-and-metrics () -> bool
+    ;; Exact Python binary64 ties-to-even rounding witnesses (zero double-rounding!)
+    (require (equal (core/fmt-exact-dec 0.35 1) "0.3") "exact binary64 0.35 -> 0.3")
+    (require (equal (core/fmt-exact-dec 2.675 2) "2.67") "exact binary64 2.675 -> 2.67")
+    (require (equal (core/fmt-exact-dec 6.65 1) "6.7") "exact binary64 6.65 -> 6.7")
+    (require (equal (core/fmt-exact-dec 0.5 0) "0") "exact tie 0.5 -> 0")
+    (require (equal (core/fmt-exact-dec 1.5 0) "2") "exact tie 1.5 -> 2")
+    (require (equal (core/fmt-exact-dec 2.5 0) "2") "exact tie 2.5 -> 2")
+    (require (equal (core/fmt-exact-dec 3.5 0) "4") "exact tie 3.5 -> 4")
+    (require (f64= (core/round-to 0.35 1) 0.3) "round-to 0.35 1 == 0.3")
+    (require (f64= (core/round-to 2.675 2) 2.67) "round-to 2.675 2 == 2.67")
+    (require (f64= (core/round-to 6.65 1) 6.7) "round-to 6.65 1 == 6.7")
+    ;; Scientific-notation safety & huge float safety (1.5e20, 1.0e306, -0.0)
+    (let* ((huge-sh (core/make-sharedsummary 1 1 1.5e20 1.0e306 0.001 1.5e20 (core/round-to -0.0001 2) 0.0 0.0))
+           (huge-mt (core/make-multiturnsummary 1 2 2 0.0 0.001 1.5e20 0.0 0.0 0.0))
+           (rep (core/make-report "eng" "mid" "" "./srv" "2026-12-25T00:00:00Z" huge-sh huge-sh huge-sh huge-mt))
+           (js (core/format-report-json rep)))
+      (require (fx>= (string-find js "150000000000000000000.0" 0) 0) "1.5e20 formatted without sci corruption")
+      (require (fx< (string-find js "1.5e+2" 0) 0) "no 1.5e+2 corruption")
+      (require (fx< (string-find js "inf" 0) 0) "no inf in JSON for 1.0e306")
+      (require (fx< (string-find js "-0.0" 0) 0) "no -0.0 in JSON")
+      (require (eq (car (j/decode js)) 'ok) "1.5e20 & 1.0e306 report decodes strictly as valid JSON"))
+    ;; Non-finite wall time rejected
+    (let ((cr1 (core/make-compresult "a" 10.0 1.0 100 90 10)))
+      (require (is-err (core/summarize-shared-prefix (list cr1) 1 1 (f64 "nan"))) "NaN wall rejected")
+      (require (is-err (core/summarize-shared-prefix (list cr1) 1 1 (f64 "inf"))) "Inf wall rejected")
+      (require (is-err (core/summarize-shared-prefix (list cr1) 1 1 -1.0)) "negative wall rejected"))
+    ;; Exact metric mutant killers: TTFT in ms, TPOT != TTFT, out_tok_s from ctoks not ptoks, p99 > p50, turn2+
+    (let* ((ev "data: {\"choices\":[{\"text\":\"x\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":5}}\n\n")
+           (wire (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len ev)) "\r\n\r\n" ev)))
+      (match (core/http-stream-feed (core/http-stream-init t) wire 25000000)
+        ((res/Err e) (require nil e))
+        ((res/Ok st)
+         (match (core/http-stream-finish st 65000000)
+           ((res/Err e) (require nil e))
+           ((res/Ok stf)
+            ;; t0=10ms, t_first=25ms => ttft = 15.0ms; t_end=65ms, ctoks=5 => tpot = (65-25)/(5-1) = 10.0ms!
+            (let ((cr (core/finalize-comp-result stf 10000000 65000000)))
+              (require (near-p (core/compresult-ttft-ms cr) 15.0 1.0e-9) "TTFT exact 15.0 ms")
+              (require (near-p (core/compresult-tpot-ms cr) 10.0 1.0e-9) "TPOT exact 10.0 ms != TTFT")))))))
+    (let* ((r1 (core/make-compresult "a" 10.0 2.0 2000 1800 100))
+           (r2 (core/make-compresult "b" 50.0 4.0 2000 1900 100)))
+      (match (core/summarize-shared-prefix (list r1 r2) 2 2 2.0)
+        ((res/Err e) (require nil e))
+        ((res/Ok sh)
+         ;; tot_out=200, wall=2.0 => out_tok_s=100.0 (NOT tot_p/wall=2000.0!)
+         (require (f64= (core/sharedsummary-out-tok-s sh) 100.0) "out_tok_s uses ctoks not ptoks")
+         (require (f64> (core/sharedsummary-ttft-p99-ms sh) (core/sharedsummary-ttft-p50-ms sh)) "p99 > p50")))
+      ;; Multi-turn: turn 0 has 100ms TTFT, turns 1..3 have 5ms TTFT => turn2+ p50 == 5.0 < overall p50!
+      (let* ((t0 (core/make-compresult "a" 100.0 1.0 2000 1000 50))
+             (t1 (core/make-compresult "b" 5.0 1.0 2100 2050 50))
+             (t2 (core/make-compresult "c" 5.0 1.0 2200 2150 50)))
+        (match (core/summarize-multiturn (list (list t0 t1 t2)) 1 3 1.0)
+          ((res/Err e) (require nil e))
+          ((res/Ok mt)
+           (require (f64= (core/multiturnsummary-turn2plus-ttft-p50-ms mt) 5.0) "turn2+ excludes turn 0")
+           (require (f64= (core/multiturnsummary-out-tok-s mt) 150.0) "mt out_tok_s exact")))))
+    ;; Exact percentile/wall_s/turn2+ mutant killers (kills p40, p90, 2*wall_s, turn1-in-turn2+):
+    ;; 101 elements 0..100 => exact p50 == 50.0 (not p40=40.0), exact p99 == 99.0 (not p90=90.0),
+    ;; exact tpot_p50_ms == 60.0, exact wall_s == 2.5 (not 2*wall_s=5.0), exact out_tok_s == 4040.0!
+    (match (core/summarize-shared-prefix (build-seq-comp 0 100 nil) 32 101 2.5)
+      ((res/Err e) (require nil e))
+      ((res/Ok sh)
+       (require (f64= (core/sharedsummary-ttft-p50-ms sh) 50.0) "exact p50 == 50.0 (kills p40)")
+       (require (f64= (core/sharedsummary-ttft-p99-ms sh) 99.0) "exact p99 == 99.0 (kills p90)")
+       (require (f64= (core/sharedsummary-tpot-p50-ms sh) 60.0) "exact tpot_p50 == 60.0")
+       (require (f64= (core/sharedsummary-wall-s sh) 2.5) "exact wall_s == 2.5 (kills 2*wall_s)")
+       (require (f64= (core/sharedsummary-out-tok-s sh) 4040.0) "exact out_tok_s == 4040.0")
+       (require (f64= (core/sharedsummary-avg-prompt-toks sh) 2000.0) "exact avg_prompt_toks == 2000.0")
+       (require (f64= (core/sharedsummary-cache-hit-pct sh) 95.0) "exact cache_hit_pct == 95.0")
+       (require (equal (core/format-shared-line "AlienServe" "P2K_c32" sh)
+                       "  [AlienServe           P2K_c32       ] out=4040.0 tok/s | TTFT p50=  50.0 p99=   99.0 ms | hit= 95.0%")
+                "exact format-shared-line stdout")))
+    ;; 10 sessions x 4 turns: turn 1 in 100..109, turns 2..4 in 1..30 =>
+    ;; overall p50 == 20.5 (not p40=16.6), overall p99 == 108.61 (not p90=105.1),
+    ;; turn2plus_ttft_p50_ms == 15.5 (strictly excludes turn 1!), wall_s == 1.25 (kills 2*wall_s)!
+    (match (core/summarize-multiturn (build-mt-convs 0 10 nil) 10 4 1.25)
+      ((res/Err e) (require nil e))
+      ((res/Ok mt)
+       (require (f64= (core/multiturnsummary-ttft-p50-ms mt) 20.5) "exact mt p50 == 20.5 (kills p40)")
+       (require (f64= (core/multiturnsummary-ttft-p99-ms mt) 108.61) "exact mt p99 == 108.61 (kills p90)")
+       (require (f64= (core/multiturnsummary-turn2plus-ttft-p50-ms mt) 15.5) "exact turn2+ p50 == 15.5 (excludes turn 1)")
+       (require (f64= (core/multiturnsummary-wall-s mt) 1.25) "exact mt wall_s == 1.25 (kills 2*wall_s)")
+       (require (f64= (core/multiturnsummary-out-tok-s mt) 1600.0) "exact mt out_tok_s == 1600.0")
+       (require (f64= (core/multiturnsummary-cache-hit-pct mt) 92.44) "exact mt cache_hit_pct == 92.44")
+       (require (equal (core/format-multiturn-line "AlienServe" mt)
+                       "  [AlienServe           MultiTurn_4t  ] out=1600.0 tok/s | TTFT p50=  20.5 turn2+= 15.5 ms | hit= 92.4%")
+                "exact format-multiturn-line stdout")))
+    ;; 40,000-element linear-time selection (sorted, reverse, constant, organ-pipe)
+    (let* ((n 40000)
+           (asc (fill-sorted (f64-vec-make n 0.0) 0 n))
+           (rev (fill-rev (f64-vec-make n 0.0) 0 n))
+           (con (f64-vec-make n 42.0))
+           (org (fill-organ-pipe (f64-vec-make n 0.0) 0 n)))
+      (match (core/select-percentile asc 50.0)
+        ((res/Ok v) (require (near-p v 19999.5 1.0e-9) "40k asc p50"))
+        ((res/Err e) (require nil e)))
+      (match (core/select-percentile asc 99.0)
+        ((res/Ok v) (require (near-p v 39599.01 1.0e-6) "40k asc p99"))
+        ((res/Err e) (require nil e)))
+      (match (core/select-percentile rev 50.0)
+        ((res/Ok v) (require (near-p v 19999.5 1.0e-9) "40k rev p50"))
+        ((res/Err e) (require nil e)))
+      (match (core/select-percentile con 99.0)
+        ((res/Ok v) (require (near-p v 42.0 1.0e-9) "40k const p99"))
+        ((res/Err e) (require nil e)))
+      (match (core/select-percentile org 50.0)
+        ((res/Ok v) (require (near-p v 9999.5 1.0e-9) "40k organ-pipe p50"))
+        ((res/Err e) (require nil e))))
+    t)
+
+  ;; ---- 5. Strict /proc/self/limits, /proc/self/fdinfo, /proc/<pid>/stat, /proc/<pid>/environ, & UTC ISO ----
+
+  (def- check-proc-and-time () -> bool
+    ;; /proc/self/limits full-row strict parser
+    (match (core/parse-fsize-limit "Limit                     Soft Limit           Hard Limit           Units\nMax file size             unlimited            unlimited            bytes\n")
+      ((res/Ok v) (require (= v -1) "unlimited fsize"))
+      ((res/Err e) (require nil e)))
+    ;; prlimit --fsize=4096:9223372036854775808 MUST PASS!
+    (match (core/parse-fsize-limit "Max file size             4096                 9223372036854775808  bytes     \n")
+      ((res/Ok v) (require (= v 4096) "soft=4096 hard=2^63 passes"))
+      ((res/Err e) (require nil e)))
+    (match (core/parse-fsize-limit "Max file size             9223372036854775807  18446744073709551614 bytes\n")
+      ((res/Ok v) (require (= v 9223372036854775807) "soft=INT64_MAX hard=2^64-2 passes"))
+      ((res/Err e) (require nil e)))
+    (require (is-err (core/parse-fsize-limit "Max file size             4096                 18446744073709551615 bytes\n")) "hard=2^64-1 rejected")
+    (require (is-err (core/parse-fsize-limit "Max file size             9223372036854775808  unlimited            bytes\n")) "soft=INT64_MAX+1 rejected")
+    (require (is-err (core/parse-fsize-limit "Max file size             8192                 4096                 bytes\n")) "soft>hard rejected")
+    (require (is-err (core/parse-fsize-limit "Max file size             unlimited            4096                 bytes\n")) "unlimited <finite> rejected")
+    (require (is-err (core/parse-fsize-limit "Max file size             4096                 4096                 blocks\n")) "wrong unit rejected")
+    (require (is-err (core/parse-fsize-limit "Max file size             4096                 4096                 bytes")) "missing LF rejected")
+    (require (is-err (core/parse-fsize-limit "Max file size             4096                 4096                 bytes\r\n")) "CRLF limits rejected")
+    (require (is-err (core/parse-fsize-limit "Max file size             4096                 unlimited            bytes\nMax file size             4096                 unlimited            bytes\n"))
+             "duplicate Max file size rejected")
+    (require (is-err (core/parse-fsize-limit "Max file size             4096                 unlimited            bytes\n  Max file size           4096                 unlimited            bytes\n"))
+             "indented duplicate Max file size rejected")
+    (require (is-err (core/parse-fsize-limit "  Max file size           unlimited            unlimited            bytes\n"))
+             "indented Max file size rejected")
+    ;; /proc/self/fdinfo strict single-pass parser
+    (match (core/parse-fdinfo "x_pos:\t999\npos:\t0\nmy_flags:\t0\nflags:\t0102001\nmnt_id:\t11\n")
+      ((res/Ok info)
+       (require (= (core/fdinfo-pos info) 0) "fdinfo pos=0")
+       (require (not (fx= (fxand (core/fdinfo-flags info) 1024) 0)) "fdinfo O_APPEND")
+       (require (core/check-regular-write-budget 25 20 info 5) "append budget exact fit")
+       (require (not (core/check-regular-write-budget 25 20 info 6)) "append budget over"))
+      ((res/Err e) (require nil e)))
+    ;; Exact INT64_MAX pos and 32-bit max octal flags 037777777777 pass!
+    (match (core/parse-fdinfo "pos:\t9223372036854775807\nflags:\t037777777777\n")
+      ((res/Ok info)
+       (require (= (core/fdinfo-pos info) 9223372036854775807) "fdinfo pos=INT64_MAX")
+       (require (fx= (core/fdinfo-flags info) 4294967295) "fdinfo flags=037777777777"))
+      ((res/Err e) (require nil e)))
+    (require (is-err (core/parse-fdinfo "pos:\t9223372036854775808\nflags:\t0100001\n")) "fdinfo pos>INT64_MAX rejected")
+    (require (is-err (core/parse-fdinfo "pos:\t0\nflags:\t040000000000\n")) "fdinfo flags>u32 rejected")
+    (require (is-err (core/parse-fdinfo "pos:\t0\nflags:\t100001\n")) "fdinfo missing leading 0 rejected")
+    (require (is-err (core/parse-fdinfo "pos:0\nflags:\t0100001\n")) "fdinfo pos missing tab rejected")
+    (require (is-err (core/parse-fdinfo "pos:\t0\nflags:0100001\n")) "fdinfo flags missing tab rejected")
+    (require (is-err (core/parse-fdinfo "pos:\t0\r\nflags:\t0100001\r\n")) "fdinfo CRLF rejected")
+    (require (is-err (core/parse-fdinfo "pos:\t0\nflags:\t0100001")) "fdinfo missing trailing LF rejected")
+    (require (is-err (core/parse-fdinfo "pos:\t0\npos:\t0\nflags:\t0100001\n")) "fdinfo duplicate pos rejected")
+    (require (is-err (core/parse-fdinfo "pos:\t0\nflags:\t0100001\nflags:\t0100001\n")) "fdinfo duplicate flags rejected")
+    (require (is-err (core/parse-fdinfo "pos:\tbad\npos:\t0\nflags:\t0100001\n")) "fdinfo malformed-before-canonical pos rejected")
+    (require (is-err (core/parse-fdinfo "flags:\tbad\npos:\t0\nflags:\t0100001\n")) "fdinfo malformed-before-canonical flags rejected")
+    ;; /proc/<pid>/stat & /proc/<pid>/environ
+    (require (null (core/parse-proc-stat "4242 (defunct) Z 1000 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0"))
+             "zombie parse-proc-stat returns nil")
+    (let ((z (core/parse-proc-stat-any "4242 (defunct) Z 1000 4240 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0")))
+      (require (and (not (null z)) (not (core/procstat-alive-p z)) (fx= (core/procstat-pgid z) 4240))
+               "parse-proc-stat-any captures zombie with alive-p=nil and pgid"))
+    (let ((ps (core/parse-proc-stat "4242 (my (weird) proc) S 1000 4241 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0")))
+      (require (and (not (null ps))
+                    (core/procstat-alive-p ps)
+                    (fx= (core/procstat-pid ps) 4242)
+                    (fx= (core/procstat-ppid ps) 1000)
+                    (fx= (core/procstat-pgid ps) 4241)
+                    (fx= (core/procstat-sid ps) 4242)
+                    (fx= (core/procstat-start-time ps) 987654))
+               "live proc stat fields"))
+    (require (core/proc-stat-stopped-p "4242 (sh) T 1000 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0")
+             "stopped state T detected")
+    (require (core/proc-stat-stopped-p "4242 (sh) t 1000 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0")
+             "ptrace stopped state t detected")
+    (require (not (core/proc-stat-stopped-p "4242 (sh) S 1000 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0"))
+             "sleeping state S not stopped")
+    (require (equal (core/parse-stop-handshake-pid "ALIEN_RADIX_STOP 4242") 4242) "stop handshake pid valid")
+    (require (null (core/parse-stop-handshake-pid "ALIEN_RADIX_STOP 0")) "stop handshake pid 0 rejected")
+    (require (null (core/parse-stop-handshake-pid "OTHER 4242")) "stop handshake bad prefix rejected")
+    (let ((env-b (cat "PATH=/usr/bin" (bytes-byte 0) "ALIEN_RADIX_TAG=abc123" (bytes-byte 0) "HOME=/tmp" (bytes-byte 0))))
+      (require (core/environ-has-tag-p env-b "ALIEN_RADIX_TAG=abc123") "environ exact tag match")
+      (require (not (core/environ-has-tag-p env-b "ALIEN_RADIX_TAG=abc12")) "environ prefix rejected")
+      (require (not (core/environ-has-tag-p env-b "LIEN_RADIX_TAG=abc123")) "environ suffix rejected"))
+    ;; --internal-guard argument, ROOT, and PREKID line parsers
+    (match (core/parse-guard-init-args (list "ALIEN_RADIX_TAG=radix_mt_1_aa" "1234" "987654"))
+      ((res/Err e) (require nil (cat "parse-guard-init-args failed: " e)))
+      ((res/Ok tup)
+       (require (and (equal (at tup 0) "ALIEN_RADIX_TAG=radix_mt_1_aa")
+                     (fx= (at tup 1) 1234)
+                     (fx= (at tup 2) 987654))
+                "parse-guard-init-args fields")))
+    (require (is-err (core/parse-guard-init-args (list "BAD=1" "1234" "987654"))) "guard bad tag rejected")
+    (require (is-err (core/parse-guard-init-args (list "ALIEN_RADIX_TAG=x" "0" "987654"))) "guard pid 0 rejected")
+    (let ((gr (core/parse-guard-root "ROOT 5678 112233")))
+      (require (and (not (null gr))
+                    (fx= (core/procstat-pid gr) 5678)
+                    (fx= (core/procstat-start-time gr) 112233))
+               "parse-guard-root valid"))
+    (require (null (core/parse-guard-root "ROOT 0 112233")) "parse-guard-root pid 0 rejected")
+    (require (null (core/parse-guard-root "BAD 123 456")) "parse-guard-root bad prefix rejected")
+    (let ((pk (core/parse-guard-prekid "PREKID 7890 445566")))
+      (require (and (not (null pk))
+                    (fx= (core/procstat-pid pk) 7890)
+                    (fx= (core/procstat-start-time pk) 445566))
+               "parse-guard-prekid valid"))
+    (require (null (core/parse-guard-prekid "PREKID 0 445566")) "parse-guard-prekid pid 0 rejected")
+    ;; --internal-guard MKSTAGE and STAGEOK parsers (preserve spaces in parent-dir, validate u64 & stage leaf)
+    (let ((mk (core/parse-guard-mkstage "MKSTAGE 42 100 .bench_radix_multiturn.0123456789abcdef01234567 /dev/shm/dir with spaces")))
+      (require (and (not (null mk))
+                    (= (core/guardmkstage-parent-dev mk) 42)
+                    (= (core/guardmkstage-parent-ino mk) 100)
+                    (equal (core/guardmkstage-stage-name mk) ".bench_radix_multiturn.0123456789abcdef01234567")
+                    (equal (core/guardmkstage-parent-dir mk) "/dev/shm/dir with spaces"))
+               "parse-guard-mkstage valid with spaces"))
+    (let ((mk64 (core/parse-guard-mkstage "MKSTAGE 18446744073709551615 9223372036854775808 .bench_radix_multiturn.deadbeef .")))
+      (require (and (not (null mk64))
+                    (= (core/guardmkstage-parent-dev mk64) 18446744073709551615)
+                    (= (core/guardmkstage-parent-ino mk64) 9223372036854775808)
+                    (equal (core/guardmkstage-parent-dir mk64) "."))
+               "parse-guard-mkstage u64 dev/ino and '.' parent"))
+    (require (null (core/parse-guard-mkstage "MKSTAGE 18446744073709551616 1 .bench_radix_multiturn.deadbeef ."))
+             "parse-guard-mkstage u64 overflow rejected")
+    (require (null (core/parse-guard-mkstage "MKSTAGE 1 2 ../evil .")) "parse-guard-mkstage traversal leaf rejected")
+    (require (null (core/parse-guard-mkstage "MKSTAGE 1 2 .bench_radix_multiturn.XYZ .")) "parse-guard-mkstage non-hex leaf rejected")
+    (require (null (core/parse-guard-mkstage "MKSTAGE 1 2 .bench_radix_multiturn.deadbeef ")) "parse-guard-mkstage empty parent rejected")
+    (require (null (core/parse-guard-mkstage (cat "MKSTAGE 1 2 .bench_radix_multiturn.deadbeef a" (bytes-byte 7) "b")))
+             "parse-guard-mkstage CTL in parent rejected")
+    (let ((sok (core/parse-guard-stage-ok "STAGEOK 18446744073709551615 9223372036854775808")))
+      (require (and (not (null sok)) (= (car sok) 18446744073709551615) (= (cdr sok) 9223372036854775808))
+               "parse-guard-stage-ok valid u64"))
+    (require (null (core/parse-guard-stage-ok "STAGEOK 18446744073709551616 1")) "parse-guard-stage-ok overflow rejected")
+    (require (null (core/parse-guard-stage-ok "STAGEERR boom")) "parse-guard-stage-ok rejects STAGEERR")
+    ;; /proc/self/status Umask: and CapEff: parser
+    (match (core/parse-proc-status-umask-caps "Name:\tbench\nUmask:\t0022\nUid:\t1000\t1000\nCapEff:\t0000000000000000\n")
+      ((res/Err e) (require nil (cat "status umask 0022 failed: " e)))
+      ((res/Ok pr) (require (and (fx= (car pr) 18) (fx= (cdr pr) 0)) "status umask 0022 caps 0")))
+    (match (core/parse-proc-status-umask-caps "Umask:\t0777\nCapEff:\tffffffffffffffff\n")
+      ((res/Err e) (require nil (cat "status umask 0777 u64 caps failed: " e)))
+      ((res/Ok pr) (require (and (fx= (car pr) 511) (fx= (cdr pr) 15)) "status umask 0777 caps 0xf")))
+    (match (core/parse-proc-status-umask-caps "Umask:\t0400\nCapEff:\t000001ffffffffff\n")
+      ((res/Err e) (require nil (cat "status umask 0400 root caps failed: " e)))
+      ((res/Ok pr) (require (and (fx= (car pr) 256) (fx= (cdr pr) 15)) "status umask 0400 root caps")))
+    (require (is-err (core/parse-proc-status-umask-caps "Name:\tUmask:\t0022\nCapEff:\t0000000000000000\n"))
+             "mid-line Umask: spoof rejected")
+    (require (is-err (core/parse-proc-status-umask-caps "Umask:\t0022\nUmask:\t0022\nCapEff:\t0000000000000000\n"))
+             "duplicate Umask: rejected")
+    (require (is-err (core/parse-proc-status-umask-caps "Umask:\t0888\nCapEff:\t0000000000000000\n"))
+             "non-octal Umask: rejected")
+    (require (is-err (core/parse-proc-status-umask-caps "Umask:\t1000\nCapEff:\t0000000000000000\n"))
+             "out-of-range Umask: > 0777 rejected")
+    (require (is-err (core/parse-proc-status-umask-caps "Umask:\t0022\nCapEff:\t000000000000000g\n"))
+             "non-hex CapEff: rejected")
+    (require (is-err (core/parse-proc-status-umask-caps "Umask:\t0022\nCapEff:\t00000000000000000\n"))
+             "17-char CapEff: rejected")
+    (require (is-err (core/parse-proc-status-umask-caps "Umask:\t0022\nCapEff:\t0000000000000000"))
+             "unterminated CapEff: rejected")
+    ;; UTC ISO-8601
+    (require (equal (core/format-utc-iso 0) "1970-01-01T00:00:00Z") "epoch 0")
+    (require (equal (core/format-utc-iso 1709164800) "2024-02-29T00:00:00Z") "leap day 2024-02-29")
+    (require (equal (core/format-utc-iso 1798220568) "2026-12-25T17:42:48Z") "2026-12-25T17:42:48Z")
+    t)
+
+  ;; Run all pure checks.
+  (def run-all-checks () -> bool
+    (check-cli)
+    (check-prompts-and-tokenizer)
+    (check-http-sse)
+    (check-rounding-selection-and-metrics)
+    (check-proc-and-time)
+    t))
