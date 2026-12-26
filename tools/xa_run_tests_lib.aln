@@ -6,11 +6,36 @@
   (import sh :as sh)
   (import str :as s)
   (export XrtLibJobSpec xrt-sfx-p xrt-entry-kind xrt-lstat-kind-p xrt-resolve-regress-fixture
+          xrt-safe-home-p xrt-augment-path
           xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files
           xrt-wave1-lib-jobs xrt-compression-manifest xrt-topic-sources)
 
   ;; A command label, repository-relative script path, and ordered script arguments.
   (type XrtLibJobSpec (tuple str str (list str)))
+
+  ;; Check whether a string contains no unsafe control bytes (CR, LF, NUL) or '..' path segments.
+  (def xrt-safe-home-p (home)
+    (and (stringp home)
+         (fx> (len home) 0)
+         (fx= (at home 0) 47)
+         (fx< (bytes-find-byte home 0 0) 0)
+         (fx< (bytes-find-byte home 0 10) 0)
+         (fx< (bytes-find-byte home 0 13) 0)
+         (not (s/ends-with home "/.."))
+         (not (s/contains home "/../"))))
+
+  ;; Build the augmented PATH including rootless user tool directories.
+  (def xrt-augment-path (home base-path)
+    (let ((base (if (stringp base-path) base-path "/usr/bin:/bin")))
+      (if (not (xrt-safe-home-p home))
+        base
+        (s/join-nonempty
+          (list (cat home "/.local/bin")
+                (cat home "/.local/lean4/bin")
+                (cat home "/.elan/bin")
+                (cat home "/.cargo/bin")
+                base)
+          ":"))))
 
   ;; True when name ends in sfx. The source suffix `.aln` also accepts `.als` (Typed Alien-S).
   (def xrt-sfx-p ((name str) (sfx str)) -> bool
@@ -123,6 +148,7 @@
       "tests/multi_target/aarch64/a64_neon_runtime_test.aln"
       "tests/multi_target/aarch64/a64_macho_short_tramp_test.aln"
       "tests/multi_target/aarch64/a64_isel_fusion_test.aln"
+      "tests/multi_target/aarch64/w4sd_a64_peep_opt_test.aln"
       "tests/compiler/debug_info/p12_typefacts_debug_compat_test.aln" "tests/compiler/codegen/p12_scalar_fp_los_test.aln"
       "tests/compiler/inlining/p12_compile_speed_inliner_test.aln" "tests/compiler/simd/u8_vec_blit_2d_test.aln" "tests/compiler/inlining/u8_vec_fbip_freeze_copy_test.aln" "tests/compiler/inlining/ipa_ub_bmi2_select_test.aln" "tests/compiler/loops/w13_rodata_mask_bce_nhr_test.aln" "tests/compiler/codegen/w14_bmi2_bzhi_dsb_sub_test.aln" "tests/compiler/loops/w16_cnt_bce_uiv2_test.aln" "tests/zstd_wasm_a64_parity_test.aln" "tests/compiler/simd/wasm32_f64x2_untagged_iv_test.aln"
       "tests/compiler/simd/bytes_find_html_special_test.aln"

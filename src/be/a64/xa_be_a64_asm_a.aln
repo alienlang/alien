@@ -312,6 +312,15 @@
     ((bcond cset csel bcond-far csinc csinv csneg ccmp-i fcsel-d fcsel-s adc adcs mrs-sysreg svc hvc smc raw-u32) t)
     (else nil)))
 
+;; True when branch target `tgt` discards NZCV flags: proven dead in `flag-m`,
+;; or an external non-local ABI target (never an in-function string label such as `xjtb_*`).
+(def xa-be-a64-peep-flag-tgt-dead-p (tgt flag-m)
+  (if (null flag-m)
+    nil
+    (or (has flag-m tgt)
+        (and (not (xa-be-x64-peep-local-lbl-p tgt))
+             (not (and (stringp tgt) (has flag-m (cat " " tgt))))))))
+
 ;; Look up to `fuel` flag-transparent instructions ahead (and across known-dead `b` targets) to prove NZCV flags dead.
 (def xa-be-a64-peep-flags-dead-next-p (rest flag-m fuel)
   (cond
@@ -329,14 +338,13 @@
           (cond
             ((xa-be-a64-peep-flag-sink-p op) t)
             ((xa-be-a64-peep-flag-reader-p op) nil)
-            ((eq op 'b)
-             (or (not (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (and (not (null flag-m)) (has flag-m (nth 1 ins)))))
+            ((eq op 'b) (xa-be-a64-peep-flag-tgt-dead-p (nth 1 ins) flag-m))
             ((or (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far))
-             (if (or (not (xa-be-x64-peep-local-lbl-p (nth 2 ins))) (and (not (null flag-m)) (has flag-m (nth 2 ins))))
+             (if (xa-be-a64-peep-flag-tgt-dead-p (nth 2 ins) flag-m)
                (xa-be-a64-peep-flags-dead-next-p (cdr rest) flag-m (fx- fuel 1))
                nil))
             ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far))
-             (if (or (not (xa-be-x64-peep-local-lbl-p (nth 3 ins))) (and (not (null flag-m)) (has flag-m (nth 3 ins))))
+             (if (xa-be-a64-peep-flag-tgt-dead-p (nth 3 ins) flag-m)
                (xa-be-a64-peep-flags-dead-next-p (cdr rest) flag-m (fx- fuel 1))
                nil))
             ((or (eq op 'b-far) (eq op 'br)) nil)
@@ -352,8 +360,7 @@
        (cond
          ((xa-be-a64-peep-flag-sink-p op) t)
          ((xa-be-a64-peep-flag-reader-p op) nil)
-         ((eq op 'b)
-          (or (not (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (and (not (null flag-m)) (has flag-m (nth 1 ins)))))
+         ((eq op 'b) (xa-be-a64-peep-flag-tgt-dead-p (nth 1 ins) flag-m))
          ((or (eq op 'lbl) (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz) (eq op 'cbz-far) (eq op 'cbnz-far)
               (eq op 'tbz-far) (eq op 'tbnz-far) (eq op 'b-far) (eq op 'br))
           nil)
@@ -369,20 +376,22 @@
        (cond
          ((xa-be-a64-peep-flag-sink-p op) 'dead)
          ((xa-be-a64-peep-flag-reader-p op) 'live)
-         ((eq op 'b) (let ((tgt (nth 1 ins))) (if (xa-be-x64-peep-local-lbl-p tgt) (cons 'jmp tgt) 'dead)))
+         ((eq op 'b) (cons 'jmp (nth 1 ins)))
          ((or (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far) (eq op 'tbz) (eq op 'tbnz)
               (eq op 'tbz-far) (eq op 'tbnz-far) (eq op 'b-far) (eq op 'br))
           'live)
          (t (xa-be-a64-peep-flags-dead-or-jmp (cdr rest) (fx- fuel 1))))))))
 
-;; In-place `!map` fixpoint propagating `flag-m` across local unconditional jump stubs `(l . tgt)` (bounded at `iters`).
+;; In-place `!map` fixpoint propagating `flag-m` across unconditional jump stubs `(l . tgt)` (bounded at `iters`).
 (def- xa-be-a64-peep-flag-jmp-pass (fjmps (flag-m !map) rem changed iters) -> !map
   (if (null fjmps)
     (if (and changed (pairp rem) (fx> iters 1))
       (xa-be-a64-peep-flag-jmp-pass rem flag-m nil nil (fx- iters 1))
       flag-m)
     (let* ((pr (car fjmps)) (l (car pr)) (tgt (cdr pr)))
-      (if (has flag-m tgt)
+      (if (or (has flag-m tgt)
+              (and (not (xa-be-x64-peep-local-lbl-p tgt))
+                   (not (and (stringp tgt) (has flag-m (cat " " tgt))))))
         (xa-be-a64-peep-flag-jmp-pass (cdr fjmps) (put flag-m l t) rem t iters)
         (xa-be-a64-peep-flag-jmp-pass (cdr fjmps) flag-m (cons pr rem) changed iters)))))
 
@@ -395,7 +404,7 @@
 ;; Prove NZCV flags are dead on both the fallthrough path and the branch target `tgt`.
 (def xa-be-a64-peep-flags-dead-both-p (rest tgt flag-m)
   (and (xa-be-a64-peep-flags-dead-next-p rest flag-m 16)
-       (or (not (xa-be-x64-peep-local-lbl-p tgt)) (and (not (null flag-m)) (has flag-m tgt)))))
+       (xa-be-a64-peep-flag-tgt-dead-p tgt flag-m)))
 
 ;; Return true when a straight-line label body reaches single-GPR `ret` (`str-x 31 28 224` + epilogue + `ret`)
 ;; without reading any caller-saved GPR `x1..x17`.
@@ -452,9 +461,12 @@
     (xa-be-a64-peep-flag-jmp-resolve fjmps flag-m 3)
     (let ((ins (car xs)) (rest (cdr xs)))
       (if (eq (car ins) 'lbl)
-        (let* ((l (cadr ins)) (fd (xa-be-a64-peep-flags-dead-or-jmp rest 16)))
-          (xa-be-a64-peep-flag-info-loop rest
-            (if (eq fd 'dead) (put flag-m l t) flag-m)
+        (let* ((l (cadr ins)) (fd (xa-be-a64-peep-flags-dead-or-jmp rest 16))
+               ((fm0 !map) (if (and (stringp l) (not (xa-be-x64-peep-local-lbl-p l)))
+                             (put flag-m (cat " " l) t)
+                             flag-m))
+               ((fm1 !map) (if (eq fd 'dead) (put fm0 l t) fm0)))
+          (xa-be-a64-peep-flag-info-loop rest fm1
             (if (pairp fd) (cons (cons l (cdr fd)) fjmps) fjmps)))
         (xa-be-a64-peep-flag-info-loop rest flag-m fjmps)))))
 
@@ -483,7 +495,10 @@
         (lbl
          (let* ((l (cadr ins))
                 (fd (xa-be-a64-peep-flags-dead-or-jmp rest 16))
-                ((fm1 !map) (if (eq fd 'dead) (put flag-m l t) flag-m))
+                ((fm0 !map) (if (and (stringp l) (not (xa-be-x64-peep-local-lbl-p l)))
+                              (put flag-m (cat " " l) t)
+                              flag-m))
+                ((fm1 !map) (if (eq fd 'dead) (put fm0 l t) fm0))
                 (fj1 (if (pairp fd) (cons (cons l (cdr fd)) fjmps) fjmps))
                 ((r1m !map) (if (and want-r1 (xa-be-a64-peep-ret1-body-p rest nil 14)) (put ret1-m l t) ret1-m))
                 (in-p (and (numberp l) (fx>= l lo) (fx<= l hi))))
@@ -963,7 +978,7 @@
     (else nil)))
 
 ;; Core shift + ALU/compare fusion when `d-dead-p` proves the shifted temp `d` is dead after `ins1` (or overwritten).
-(def- xa-be-a64-peep-fold-shift-alu-core (ins ins1 d-dead-p)
+(def xa-be-a64-peep-fold-shift-alu-core (ins ins1 d-dead-p)
   (let* ((op0 (car ins))
          (d (nth 1 ins))
          (rn (nth 2 ins))
@@ -2685,7 +2700,7 @@
   (if (null rev-ins)
     acc
     (let* ((ins (car rev-ins))
-           (ud (xa-be-a64-peep-live-ud ins 477630463 477626369 call-use-m))
+           (ud (xa-be-a64-peep-live-ud ins 477827071 477626369 call-use-m))
            (u (fxand ud 536870911))
            (d (fxshr ud 29))
            (lprev (fxor u (fxand live (fxxor 536870911 d)))))
@@ -2752,16 +2767,13 @@
             (b1b (xa-be-a64-post-b1-step (nth 1 an) b1a)))
        (xa-be-a64-post-cset-bitop-loop (cdr (cddr fwd)) (cdr (cddr lafts)) b1b next-fwd flag-m
          (cons (nth 1 an) (cons (nth 0 an) acc)) t)))
-    ((and (pairp (cdr fwd)) (or (eq (car (car fwd)) 'ubfm) (eq (car (car fwd)) 'sbfm))
-          (fx>= (nth 1 (car fwd)) 0) (fx<= (nth 1 (car fwd)) 28)
-          (let* ((d (nth 1 (car fwd)))
-                 (la1 (cadr lafts))
-                 (dead-p (fx= (fxand la1 (xa-be-a64-peep-gbit d)) 0)))
-            (not (null (xa-be-a64-peep-fold-shift-alu-core (car fwd) (cadr fwd) dead-p)))))
-     (let* ((d (nth 1 (car fwd)))
-            (dead-p (fx= (fxand (cadr lafts) (xa-be-a64-peep-gbit d)) 0))
-            (ni (xa-be-a64-peep-fold-shift-alu-core (car fwd) (cadr fwd) dead-p)))
-       (xa-be-a64-post-cset-bitop-loop (cddr fwd) (cddr lafts) (xa-be-a64-post-b1-step ni b1m) next-fwd flag-m (cons ni acc) t)))
+    ((and (pairp (cdr fwd))
+          (case (car (car fwd)) ((ubfm sbfm and-bm and-bm0 and-r cset) t) (else nil)))
+     (let ((st (xa-be-a64-p3-post-live-step fwd lafts next-fwd flag-m)))
+       (if (null st)
+         (xa-be-a64-post-cset-bitop-loop (cdr fwd) (cdr lafts) (xa-be-a64-post-b1-step (car fwd) b1m) next-fwd flag-m (cons (car fwd) acc) chg)
+         (xa-be-a64-post-cset-bitop-loop (nth 1 st) (nth 2 st)
+           (xa-be-a64-post-b1-step-list (nth 0 st) b1m) next-fwd flag-m (xa-rev-prepend (nth 0 st) acc) t))))
     (t (xa-be-a64-post-cset-bitop-loop (cdr fwd) (cdr lafts) (xa-be-a64-post-b1-step (car fwd) b1m) next-fwd flag-m (cons (car fwd) acc) chg))))
 
 ;; Rewrite one basic block's `cset` idioms (bitop, `cmp-i #0; csel/fcsel+`, tail `cbz`/`cbnz`, and `tst-r; bcond`)
@@ -2798,7 +2810,7 @@
            (if (and (fx>= d 0) (fx<= d 28) (fx>= other 0) (fx<= other 28)
                     (fx< (xa-be-a64-cc-code cc) 14)
                     (fx= (fxand lout (xa-be-a64-peep-gbit d)) 0)
-                    (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has flag-m tgt))
+                    (xa-be-a64-peep-flag-tgt-dead-p tgt flag-m)
                     (xa-be-a64-post-flags-dead-ft-p next-fwd flag-m)
                     (let* ((fwd1 (if chg0 (cdr cr) fwd0))
                            (b1m (xa-be-a64-post-b1-mask fwd1 (fx- (xa-list-len fwd1) 3) b1-in)))

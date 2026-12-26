@@ -287,7 +287,7 @@
       (if (and (not (null br)) (xa-be-a64-peep-flags-dead-both-p rest tgt flag-m)) br nil))
     nil))
 ;; Map a non-flag-setting add/sub opcode to its flag-setting `adds`/`subs` counterpart, or nil.
-(def- xa-be-a64-peep-to-alus (op)
+(def xa-be-a64-peep-to-alus (op)
   (case op
     (add-i 'adds-i)
     (sub-i 'subs-i)
@@ -296,27 +296,6 @@
     (add-r 'adds-r)
     (sub-r 'subs-r)
     (else nil)))
-;; Try folding `(add/sub d rn x); (cmp-i d 0); <Z/N-only cset/csel/csinc/csinv/csneg or b.mi/b.pl>` into `adds`/`subs`.
-(def- xa-be-a64-peep-fold-alus (ins ins1 rest flag-m)
-  (let ((sop (xa-be-a64-peep-to-alus (car ins))))
-    (if (or (null sop) (not (pairp rest)) (not (eq (car ins1) 'cmp-i)) (not (equal (nth 2 ins1) 0)))
-      nil
-      (let* ((d (nth 1 ins)) (rn (nth 2 ins)) (ins2 (car rest)) (op2 (car ins2)))
-        (cond
-          ((or (not (numberp d)) (fx< d 0) (fx>= d 31)
-               (not (numberp rn)) (fx< rn 0) (fx>= rn 31)
-               (and (or (eq (car ins) 'add-r) (eq (car ins) 'sub-r))
-                    (or (not (numberp (nth 3 ins))) (fx>= (nth 3 ins) 31)))
-               (not (equal (nth 1 ins1) d)))
-           nil)
-          ((and (eq op2 'bcond) (or (equal (nth 1 ins2) "mi") (equal (nth 1 ins2) "pl"))
-                (xa-be-a64-peep-flags-dead-both-p (cdr rest) (nth 2 ins2) flag-m))
-           (cons (cons sop (cdr ins)) rest))
-          ((and (or (eq op2 'cset) (eq op2 'csel) (eq op2 'csinc) (eq op2 'csinv) (eq op2 'csneg))
-                (xa-be-a64-pp-zn-cc-p (if (eq op2 'cset) (nth 2 ins2) (nth 4 ins2)))
-                (xa-be-a64-peep-flags-dead-next-p (cdr rest) flag-m 16))
-           (cons (cons sop (cdr ins)) rest))
-          (t nil))))))
 ;; Fold `(ubfm d rn K 63) [(movz z 0 0)] (cmp-i d 0) (csel dst a b eq|ne)` (`1 <= K <= 63`, `d` & flags dead) into `tst-bm`.
 (def- xa-be-a64-peep-fold-lsr-tst (ins ins1 rest flag-m)
   (if (not (and (eq (car ins) 'ubfm) (equal (nth 4 ins) 63) (numberp (nth 3 ins))
@@ -523,25 +502,35 @@
                 (xa-be-a64-peep-post-loop-ex (cons inv (cdr rest)) ref-m flag-m back-m x16-ok-p copy-m acc t)
                 (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m (cons ins acc) chg))))
            (t (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m (cons ins acc) chg))))))
+    ((cmp-i12 cmp-r cmn-i cmn-i12)
+     (let ((cs (if (null ins1) nil (xa-be-a64-p3-fold-cmp-sub ins ins1 (cdr rest)))))
+       (if (not (null cs))
+         (xa-be-a64-peep-post-loop-ex cs ref-m flag-m back-m x16-ok-p copy-m acc t)
+         (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m (cons ins acc) chg))))
     (cmp-i
-     (if (or (null ins1) (null flag-m))
-       (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m (cons ins acc) chg)
-       (let* ((fz (xa-be-a64-peep-cmp0-br ins ins1 (cdr rest) flag-m))
-              (rng (if (null fz) (xa-be-a64-peep-fold-range-cm (nth 1 ins) (nth 2 ins) rest ref-m flag-m x16-ok-p nil) nil))
-              (c1b (if (and (null fz) (null rng))
-                     (xa-be-a64-peep-fold-cmp-1bit (nth 1 ins) (nth 2 ins) rest flag-m x16-ok-p nil) nil)))
-         (cond
-           ((not (null fz)) (xa-be-a64-peep-post-loop-ex (cons fz (cdr rest)) ref-m flag-m back-m x16-ok-p copy-m acc t))
-           ((not (null rng)) (xa-be-a64-peep-post-loop-ex rng ref-m flag-m back-m x16-ok-p copy-m acc t))
-           ((not (null c1b)) (xa-be-a64-peep-post-loop-ex c1b ref-m flag-m back-m x16-ok-p copy-m acc t))
-           ((and (equal (nth 2 ins) 0) (fx< (nth 1 ins) 31)
-                 (eq (car ins1) 'cset) (fx< (nth 1 ins1) 31)
-                 (or (equal (nth 2 ins1) "lt") (equal (nth 2 ins1) "l") (equal (nth 2 ins1) "mi"))
-                 (xa-be-a64-peep-flags-dead-next-p (cdr rest) flag-m 16))
-            (xa-be-a64-peep-post-loop-ex (cdr rest) ref-m flag-m back-m x16-ok-p
-              (xa-be-a64-peep-post-cp-step (list 'ubfm (nth 1 ins1) (nth 1 ins) 63 63) copy-m)
-              (xa-cl5 'ubfm (nth 1 ins1) (nth 1 ins) 63 63 acc) t))
-           (t (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m (cons ins acc) chg))))))
+     (let ((cs (if (null ins1) nil (xa-be-a64-p3-fold-cmp-sub ins ins1 (cdr rest)))))
+       (cond
+         ((not (null cs))
+          (xa-be-a64-peep-post-loop-ex cs ref-m flag-m back-m x16-ok-p copy-m acc t))
+         ((or (null ins1) (null flag-m))
+          (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m (cons ins acc) chg))
+         (t
+          (let* ((fz (xa-be-a64-peep-cmp0-br ins ins1 (cdr rest) flag-m))
+                 (rng (if (null fz) (xa-be-a64-peep-fold-range-cm (nth 1 ins) (nth 2 ins) rest ref-m flag-m x16-ok-p nil) nil))
+                 (c1b (if (and (null fz) (null rng))
+                        (xa-be-a64-peep-fold-cmp-1bit (nth 1 ins) (nth 2 ins) rest flag-m x16-ok-p nil) nil)))
+            (cond
+              ((not (null fz)) (xa-be-a64-peep-post-loop-ex (cons fz (cdr rest)) ref-m flag-m back-m x16-ok-p copy-m acc t))
+              ((not (null rng)) (xa-be-a64-peep-post-loop-ex rng ref-m flag-m back-m x16-ok-p copy-m acc t))
+              ((not (null c1b)) (xa-be-a64-peep-post-loop-ex c1b ref-m flag-m back-m x16-ok-p copy-m acc t))
+              ((and (equal (nth 2 ins) 0) (fx< (nth 1 ins) 31)
+                    (eq (car ins1) 'cset) (fx< (nth 1 ins1) 31)
+                    (or (equal (nth 2 ins1) "lt") (equal (nth 2 ins1) "l") (equal (nth 2 ins1) "mi"))
+                    (xa-be-a64-peep-flags-dead-next-p (cdr rest) flag-m 16))
+               (xa-be-a64-peep-post-loop-ex (cdr rest) ref-m flag-m back-m x16-ok-p
+                 (xa-be-a64-peep-post-cp-step (list 'ubfm (nth 1 ins1) (nth 1 ins) 63 63) copy-m)
+                 (xa-cl5 'ubfm (nth 1 ins1) (nth 1 ins) 63 63 acc) t))
+              (t (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m (cons ins acc) chg))))))))
     (else
      (if (and (pairp ins1) (equal (nth 3 ins) 0) (fx< (nth 1 ins) 31) (not (null flag-m)))
        (let ((bit (fxand (fx- 64 (nth 2 ins)) 63)))
@@ -578,7 +567,7 @@
     (t
      (let ((fa (or (xa-be-a64-peep-fold-sub-cmp ins ins1 (cdr rest))
                    (if (eq op 'add-i) (xa-be-a64-peep-fold-qpair ins rest) nil)
-                   (if (not (null flag-m)) (xa-be-a64-peep-fold-alus ins ins1 (cdr rest) flag-m) nil))))
+                   (if (not (null flag-m)) (xa-be-a64-p3-fold-alus-ex ins ins1 (cdr rest) flag-m) nil))))
        (if (not (null fa))
          (xa-be-a64-peep-post-loop-ex fa ref-m flag-m back-m x16-ok-p copy-m acc t)
          (xa-be-a64-peep-post-tail ins op ins1 rest ref-m flag-m back-m x16-ok-p copy-m acc chg))))))
@@ -640,7 +629,7 @@
          (if (and (pairp ins1) (xa-be-a64-peep-leading-lbl-p rest (cadr ins)))
            (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m acc t)
            (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p nil (cons ins acc) chg)))
-        ((bcond cbz cbnz tbz tbnz cmp-i tst-bm)
+        ((bcond cbz cbnz tbz tbnz cmp-i cmp-i12 cmp-r cmn-i cmn-i12 tst-bm)
          (xa-be-a64-peep-post-br ins op ins1 rest ref-m flag-m back-m x16-ok-p copy-m acc chg))
         ((str-x stur-x)
          (let ((rep (if (null ins1) nil (xa-be-a64-peep-st-ld-rep ins ins1))))
@@ -670,7 +659,7 @@
                 ref-m flag-m back-m x16-ok-p copy-m acc t)))
            (t
             (let ((fa (or (if (eq op 'sub-r) (xa-be-a64-peep-fold-sub-cmp ins ins1 (cdr rest)) nil)
-                          (if (and (eq op 'sub-r) (not (null flag-m))) (xa-be-a64-peep-fold-alus ins ins1 (cdr rest) flag-m) nil))))
+                          (if (and (eq op 'sub-r) (not (null flag-m))) (xa-be-a64-p3-fold-alus-ex ins ins1 (cdr rest) flag-m) nil))))
               (if (not (null fa))
                 (xa-be-a64-peep-post-loop-ex fa ref-m flag-m back-m x16-ok-p copy-m acc t)
                 (xa-be-a64-peep-post-tail ins op ins1 rest ref-m flag-m back-m x16-ok-p copy-m acc chg))))))
@@ -755,6 +744,9 @@
          ((and (eq op 'add-i) (or (eq (car ins1) 'ldr-x) (eq (car ins1) 'ldur-x) (eq (car ins1) 'str-x) (eq (car ins1) 'stur-x) (eq (car ins1) 'ldr-rq) (eq (car ins1) 'cmn-i))) t)
          ((and (or (eq op 'sub-i) (eq op 'sub-i12) (eq op 'sub-r) (eq op 'add-i12))
                (or (eq (car ins1) 'cmp-i) (eq (car ins1) 'cmp-i12) (eq (car ins1) 'cmp-r) (eq (car ins1) 'cmn-i12))) t)
+         ((and (or (eq op 'cmp-i) (eq op 'cmp-i12) (eq op 'cmp-r))
+               (or (eq (car ins1) 'sub-i) (eq (car ins1) 'sub-i12) (eq (car ins1) 'sub-r))) t)
+         ((and (or (eq op 'cmn-i) (eq op 'cmn-i12)) (or (eq (car ins1) 'add-i) (eq (car ins1) 'add-i12))) t)
          ((and (eq op 'str-rq) (eq (car ins1) 'add-i)) t)
          ((eq op 'v-ushr) t)
          ((or (eq op 'str-x) (eq op 'stur-x)) (not (null (xa-be-a64-peep-st-ld-rep ins ins1))))
@@ -936,7 +928,7 @@
 ;;; `madd` fusion). Hoisting up to 6 high-weight immediates into call-free loop preheaders
 ;;; cuts loop-body materialization without touching x86-64 register pressure.
 
-;; True when 64-bit integer multiply constant `c` lowers to a single ARMv8 ALU/shift instruction (`0`, `±1`, `2^k`, `2^k+1`, `1-2^k`).
+;; True when 64-bit integer multiply constant `c` lowers to a single ARMv8 ALU/shift instruction (`0`, `+/-1`, `2^k`, `2^k+1`, `1-2^k`).
 (def- xa-be-a64-mul-1insn-imm-p (c)
   (cond
     ((or (equal c 0) (equal c 1) (equal c -1)) t)
