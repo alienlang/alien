@@ -786,6 +786,38 @@
                         (null (qw/peer-tp-flow (put tp-base 13 pa-bad-len) fl0 t "peerscid" "origdcid"))))))
     11))
 
+;; RFC 9001 Section 6: only a packet number higher than any received in the current key phase calls for the next keys.
+;; Accepting a phase-1 packet with pn=5 after pn=10 committed phase=1, lowered first-rx-pn to 5, and broke decryption of
+;; out-of-order phase-0 pn=8. A phase-1 packet above pn=10 must still update, and phase-0 pn=9 must still open after it.
+(def- test-ku-lower-pn-rejected () -> i64
+  (let* ((cfg (q/make-quicconfig "" "" "h3" 0 30000 1048576 262144 100))
+         (cipher (qc/cipher-chacha20-poly1305))
+         (t0 (sha256 "t-w11d-lowpn-t0"))
+         (r0 (sha256 "t-w11d-lowpn-r0"))
+         (k0 (q/quic-derive-keys-for cipher r0))
+         (k1 (q/quic-derive-keys-for cipher (qc/quic-next-app-secret r0)))
+         (hp (q/qkeys-hp k0))
+         (pl (q/quic-encode-frames (list (q/FPing))))
+         (pkt (lambda ((phase i64) (pn i64)) -> (pair str (pair str i64))
+                (let ((k (if (fx= phase 0) k0 k1)))
+                  (cons (qc/protect-short-cipher cipher phase "ourscid1" pn -1 pl (q/qkeys-key k) (q/qkeys-iv k) hp) (cons "10.0.0.1" 4433)))))
+         (low (list (funcall pkt 0 10) (funcall pkt 1 5) (funcall pkt 0 8)))
+         (res (q/quic-debug-ku cfg cipher t0 r0 1 100 100 0 low))
+         (same-pn (q/quic-debug-ku cfg cipher t0 r0 1 100 100 0 (list (funcall pkt 0 10) (funcall pkt 1 10))))
+         (then (q/quic-debug-ku cfg cipher t0 r0 1 100 100 0 (append low (list (funcall pkt 1 11) (funcall pkt 0 9) (funcall pkt 1 12)))))
+         (old (car (funcall pkt 1 5)))
+         (u (qtx/ku-unprotect-1rtt (qtx/ku-init cipher t0 r0) cipher old 9 (len old) (q/qkeys-key k0) (q/qkeys-iv k0) hp 10)))
+    (check (cat "RFC 9001 Section 6: Key Update on pn=5 < largest-rx=10 must not commit (got rx-phase="
+                (str (nth 1 res)) " tx-phase=" (str (nth 2 res)) " updates=" (str (nth 3 res))
+                " rx-fails=" (str (nth 4 res)) ", expected updates=0)")
+      (and (fx= (nth 1 res) 0) (fx= (nth 2 res) 0) (fx= (nth 3 res) 0)))
+    (check "only the pn=5 packet fails, pn=8 still opens" (and (fx= (nth 0 res) -1) (fx= (nth 4 res) 1)))
+    (check "a Key Update on a packet number already received does not commit" (and (fx= (nth 3 same-pn) 0) (fx= (nth 4 same-pn) 1)))
+    (check "pn=11 updates once and delayed pn=9 opens with the previous keys"
+      (and (fx= (nth 0 then) -1) (fx= (nth 1 then) 1) (fx= (nth 2 then) 1) (fx= (nth 3 then) 1) (fx= (nth 4 then) 1)))
+    (check "ku-unprotect-1rtt applies the same rule" (fx= (qtx/kuopenres-status u) 0))
+    5))
+
 ;; Echo one stream on (c, sc) and verify exact payload.
 (def- ku-echo ((c q/QuicConn) (sc q/QuicConn) (msg str) (label str)) -> bool (!io !actors)
   (let* ((sid (q/quic-open-stream c t))
@@ -895,7 +927,7 @@
          (ql (test-qpack-live))
          (ku1 (test-ku-unit-suite (qc/cipher-aes-128-gcm) "aes128"))
          (ku2 (test-ku-unit-suite (qc/cipher-chacha20-poly1305) "chacha20"))
-         (ku3 (test-ku-c1-c3-m3))
+         (ku3 (fx+ (test-ku-c1-c3-m3) (test-ku-lower-pn-rejected)))
          (sku1 (test-sku-unit-suite (qc/cipher-aes-128-gcm) "aes128"))
          (sku2 (test-sku-unit-suite (qc/cipher-chacha20-poly1305) "chacha20"))
          (kl1 (test-ku-live-suite (qc/cipher-aes-128-gcm) "aes128"))
