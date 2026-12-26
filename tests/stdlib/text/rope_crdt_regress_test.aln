@@ -1398,7 +1398,7 @@
       (if ok (check-nl0b-aligns (fx+ k 1)) nil))))
 
 ;; Verifies Wave-7N 8B u64 SWAR char-off/char-off-back/nl-after (all lanes 0..7 + \n\x0b carry-free), single-pass
-;; leaf-build-q, branchless cmov descents, inline push-short!, and O(1)-stack utf8-non-ascii validation.
+;; leaf-build-q, branchless cmov descents, short splice inserts, and O(1)-stack utf8-non-ascii validation.
 (def- t-wave7n-rope-swar-cmov-boundaries ((tl th/Tally)) -> th/Tally
   (let* ((em (th/fixture-bytes (list 240 159 152 128)))
          (ea (th/fixture-bytes (list 195 169)))
@@ -1431,7 +1431,7 @@
                      (rp-c2b-all-ok r-em s-em 0 0 320)
                      (match (rp/rope-byte->char r-em 1276) ((r/Ok v) (fx= v 319)) ((r/Err _) nil))
                      (fx= (rp/rope-byte-at r-em 1276) 240)))
-         ;; push-short! exact 1, 2, 3, 4, 5, 8, 9 byte inserts at start, middle, and end
+         ;; Short splice exact 1, 2, 3, 4, 5, 8, 9 byte inserts at start, middle, and end
          (r-p0 (match (rp/rope-from-str (th/rep (cat "abcd" ea eu em "\n") 60)) ((r/Ok v) v) ((r/Err e) (error e))))
          (r-p1 (match (rp/rope-insert r-p0 0 "x") ((r/Ok v) v) ((r/Err e) (error e))))
          (r-p2 (match (rp/rope-insert r-p1 (rp/rope-len r-p1) "yz") ((r/Ok v) v) ((r/Err e) (error e))))
@@ -1465,8 +1465,116 @@
       (th/ckb "Wave-7N carry-free nl8-u64 8B word (1 NL + 7 0x0b) exact line count" nl0b-word-ok)
       (th/ckb "Wave-7N insert \\n + 7*\\x0b into abcdefghij and delete [1,9) keeps 1 line & rope-check" nl0b-insdel-ok)
       (th/ckb "Wave-7N 100% 4-byte emoji multi-leaf char<->byte & cmov descents" em-ok)
-      (th/ckb "Wave-7N inline push-short! 1/2/3/4/5/8/9B inserts preserve rope-check & text" push-ok)
+      (th/ckb "Wave-7N short splice 1/2/3/4/5/8/9B inserts preserve rope-check & text" push-ok)
       (th/ckb "Wave-7N utf8-non-ascii valid/malformed runs + 120KB alternating UTF-8 O(1) stack" utf8-ok))))
+
+;; Chars in s[i..e) by a flat scalar scan, which is the oracle for the fused byte indexes.
+(def- rp-flat-chars ((s str) (i i64) (e i64) (acc i64)) -> i64
+  (if (fx>= i e) acc (rp-flat-chars s (fx+ i 1) e (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1)))))
+
+;; Offset just past the last newline before i, or 0 when the line runs back to the start.
+(def- rp-flat-line-start ((s str) (i i64)) -> i64
+  (cond ((fx<= i 0) 0) ((fx= (byte s (fx- i 1)) 10) i) (t (rp-flat-line-start s (fx- i 1)))))
+
+;; Checks byte->char, byte->line-col and the line-col round trip at every offset i..len against the
+;; flat text, so boundaries, continuation bytes and lines that cross leaves all get the same answer.
+(def- rp-indexes-ok ((x rp/Rope) (s str) (i i64)) -> bool
+  (if (fx> i (len s))
+    t
+    (let* ((bad (and (fx< i (len s)) (fx= (fxand (byte s i) 192) 128)))
+           (b2c (match (rp/rope-byte->char x i)
+                  ((r/Ok v) (and (not bad) (fx= v (rp-flat-chars s 0 i 0))))
+                  ((r/Err e) (and bad (equal e "rope: offset is not a char boundary")))))
+           (ln (scalar-count-nl s 0 i 0))
+           (col (rp-flat-chars s (rp-flat-line-start s i) i 0))
+           (lc (match (rp/rope-byte->line-col x i)
+                 ((r/Ok p) (and (not bad) (fx= (car p) ln) (fx= (cdr p) col)
+                                (match (rp/rope-line-col->byte x ln col) ((r/Ok v) (fx= v i)) ((r/Err _e) nil))))
+                 ((r/Err e) (and bad (equal e "rope: offset is not a char boundary"))))))
+      (if (and b2c lc) (rp-indexes-ok x s (fx+ i 1)) nil))))
+
+;; Copies a leaf with bit 60 set in its checkpoint slot, which is how the forged-index check gets its input.
+(def- (rp-forged-q60 a) ((x a)) -> a
+  (let* ((z (if (eq 0 1) (vec) x)) ((q i64) (at z 3))) (put z 3 (fxor q (fxshl 1 60)))))
+
+;; Covers the single-descent byte, line and range indexes, shared-structure equality, in-order chunks,
+;; growing search windows, edge-leaf drops and the fused UTF-8 sequence check.
+(def- t-rope-single-descent-indexes ((tl th/Tally)) -> th/Tally
+  (let* ((ea (th/fixture-bytes (list 195 169)))
+         (eu (th/fixture-bytes (list 226 130 172)))
+         (em (th/fixture-bytes (list 240 159 152 128)))
+         (unit (cat "alpha " ea eu em " beta\r\n" "gamma " em "\n"))
+         ;; A long first line forces the line-crossing fallbacks, and the mixed tail keeps most
+         ;; queries inside one leaf with CRLF, a trailing newline and an empty last line.
+         (s (cat (th/rep "long" 500) "\n" (th/rep unit 90)))
+         (x (match (rp/rope-from-str s) ((r/Ok v) v) ((r/Err e) (error e))))
+         (idx-ok (and (null (rp/rope-check x)) (rp-indexes-ok x s 0)
+                      (match (rp/rope-byte->char x -1) ((r/Err e) (equal e "rope: offset is not a char boundary")) ((r/Ok _v) nil))
+                      (match (rp/rope-byte->line-col x (fx+ (len s) 1)) ((r/Err e) (equal e "rope: offset out of range")) ((r/Ok _v) nil))
+                      (match (rp/rope-line-col->byte x 0 2001) ((r/Err _e) t) ((r/Ok _v) nil))
+                      (match (rp/rope-line-col->byte x (fx- (rp/rope-line-count x) 1) 0)
+                        ((r/Ok v) (fx= v (len s))) ((r/Err _e) nil))))
+         (mid (fx- (len s) 700))
+         (r4 (match (rp/rope-from-str (th/rep "a" 4000)) ((r/Ok v) v) ((r/Err e) (error e))))
+         (r4-last (match (rp/rope-from-str (cat (th/rep "a" 3999) "b")) ((r/Ok v) v) ((r/Err e) (error e))))
+         (r4-first (match (rp/rope-from-str (cat "b" (th/rep "a" 3999))) ((r/Ok v) v) ((r/Err e) (error e))))
+         (rb (match (rp/rope-from-str (cat (th/rep "a" 100) ea "b")) ((r/Ok v) v) ((r/Err e) (error e))))
+         (range-ok (and (match (rp/rope-substr x mid (fx+ mid 24)) ((r/Ok v) (equal v (sub s mid (fx+ mid 24)))) ((r/Err _e) nil))
+                        (match (rp/rope-substr x 1900 3402) ((r/Ok v) (equal v (sub s 1900 3402))) ((r/Err _e) nil))
+                        (match (rp/rope-slice x 1900 3402)
+                          ((r/Ok v) (and (equal (rp/rope-to-str v) (sub s 1900 3402)) (null (rp/rope-check v)))) ((r/Err _e) nil))
+                        (match (rp/rope-slice x mid mid)
+                          ((r/Ok v) (and (fx= (rp/rope-len v) 0) (null (rp/rope-check v)))) ((r/Err _e) nil))
+                        (match (rp/rope-substr x 2008 2010) ((r/Err _e) t) ((r/Ok _v) nil))
+                        ;; The end lands inside C3 A9 while the start sits on its boundary, so only the end check can reject it.
+                        (match (rp/rope-substr rb 100 101) ((r/Err _e) t) ((r/Ok _v) nil))
+                        ;; A whole leaf comes back as itself, and two slices of the first leaf share one object too.
+                        (match (rp/rope-slice rb 0 (rp/rope-len rb)) ((r/Ok v) (eq v rb)) ((r/Err _e) nil))
+                        (let ((k (len (car (rp/rope-chunks r4)))))
+                          (match (rp/rope-slice r4 0 k)
+                            ((r/Ok v) (match (rp/rope-slice r4 0 k) ((r/Ok w) (eq v w)) ((r/Err _e) nil)))
+                            ((r/Err _e) nil)))
+                        (match (rp/rope-slice x 3002 2000) ((r/Err e) (equal e "rope: range end before start")) ((r/Ok _v) nil))))
+         (same (match (rp/rope-from-str s) ((r/Ok v) v) ((r/Err e) (error e))))
+         (shifted (match (rp/rope-insert same 0 "x") ((r/Ok v) v) ((r/Err e) (error e))))
+         (resplit (match (rp/rope-delete shifted 0 1) ((r/Ok v) v) ((r/Err e) (error e))))
+         (eq-ok (and (rp/rope-equal x x) (rp/rope-equal x same) (rp/rope-equal x resplit)
+                     (not (rp/rope-equal x shifted))
+                     ;; One differing byte at either end of a same-shaped tree must reach the leaf text check.
+                     (not (rp/rope-equal r4 r4-last)) (not (rp/rope-equal r4 r4-first))
+                     (equal (string-join (rp/rope-chunks x) "") s)
+                     (fx= (length (rp/rope-chunks x)) (rp/rope-leaf-count x))))
+         (hay (cat (th/rep "0123456789" 3000) "needle-here" (th/rep "ab" 4000) "tail"))
+         (hr (match (rp/rope-from-str hay) ((r/Ok v) v) ((r/Err e) (error e))))
+         (fr (match (rp/rope-from-str (cat (th/rep "." 4097) "XY" (th/rep "." 9000))) ((r/Ok v) v) ((r/Err e) (error e))))
+         ;; "XY" starts one position past the first window, which is where an off-by-one advance would skip it.
+         (find-ok (and (fx= (rp/rope-find fr "XY" 0) 4097)
+                       (fx= (rp/rope-find hr "needle-here" 0) 30000)
+                       (fx= (rp/rope-find hr "absent!" 0) -1)
+                       (fx= (rp/rope-find hr (th/rep "ab" 60) 30011) 30011)
+                       (fx= (rp/rope-find hr (cat (th/rep "ab" 60) "c") 0) -1)
+                       (fx= (rp/rope-find hr "tail" 0) (fx- (len hay) 4))))
+         (cat-x (match (rp/rope-concat (match (rp/rope-slice x 0 2001) ((r/Ok v) v) ((r/Err e) (error e)))
+                                      (match (rp/rope-slice x 2001 (len s)) ((r/Ok v) v) ((r/Err e) (error e))))
+                  ((r/Ok v) v) ((r/Err e) (error e))))
+         (utf8-ok (and (rp/rope-valid-utf8-p (th/rep (cat ea eu em) 2000))
+                       (not (rp/rope-valid-utf8-p (th/fixture-bytes (list 224 128 128))))
+                       (not (rp/rope-valid-utf8-p (th/fixture-bytes (list 224 159 128))))
+                       (not (rp/rope-valid-utf8-p (th/fixture-bytes (list 237 160 128))))
+                       (not (rp/rope-valid-utf8-p (th/fixture-bytes (list 244 144 128 128))))
+                       (not (rp/rope-valid-utf8-p (th/fixture-bytes (list 240 128 128 128))))
+                       (not (rp/rope-valid-utf8-p (cat em (th/fixture-bytes (list 240 159 152)))))
+                       (null (rp/rope-check cat-x)) (equal (rp/rope-to-str cat-x) s)))
+         (ql (match (rp/rope-from-str (th/rep ea 100)) ((r/Ok v) v) ((r/Err e) (error e))))
+         (qidx-ok (and (null (rp/rope-check ql))
+                       (equal (rp/rope-check (rp-forged-q60 ql)) "leaf checkpoint index"))))
+    (->> tl
+      (th/ckb "rope single-descent byte/line indexes exact at every offset, crossing lines included" idx-ok)
+      (th/ckb "rope one-leaf and crossing substr/slice keep text, invariants and errors" range-ok)
+      (th/ckb "rope shared, rebuilt and rechunked equality plus in-order chunks" eq-ok)
+      (th/ckb "rope growing-window short search and unified two-way long search" find-ok)
+      (th/ckb "rope fused UTF-8 sequence check and edge-leaf concat invariants" utf8-ok)
+      (th/ckb "rope-check rejects a forged leaf checkpoint index with bit 60 set" qidx-ok))))
 
 ;; Runs every regression group.
 (def main () -> str
@@ -1475,7 +1583,7 @@
               (t-r14-batch-limits-and-hostile) (t-r15-review-b) (t-r16-high-replicas-and-bigseq)
               (t-r17-rslot-neg-and-wasm-split-storm) (t-r18-compact12-dlog2-bidir) (t-r19-wovl-chain-and-long-delete)
               (t-r20-cmax64-u56-plan-and-lcbvis-old) (t-swar-ll-u64-even-odd) (t-rga-boundary-and-odd-flush)
-              (t-r21-simd-tag8-u16wb-lbsp) (t-lbsp-readonly-and-precedence) (t-wave7n-rope-swar-cmov-boundaries))))
+              (t-r21-simd-tag8-u16wb-lbsp) (t-lbsp-readonly-and-precedence) (t-wave7n-rope-swar-cmov-boundaries) (t-rope-single-descent-indexes))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n tl)) " checks ROPECRDT_REGRESS_OK")
       (cat "FAIL: " (format-sexp (reverse (th/tally-fails tl)))))))
