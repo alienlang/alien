@@ -273,6 +273,45 @@
                              (dwrap 160 (dwrap 48 ext-body))))))
     (crl/x509-crl-parse-der (build-custom-crl (testpki-seed pki) tbs ed-alg))))
 
+;; Status of cert under an extension-carrying CRL: "good", "revoked", or the parse or check error text.
+(def- crl-status ((pki TestPki) (ext-body str) (cert xext/X509Cert)) -> str
+  (match (parse-ext-crl pki ext-body)
+    ((r/Err e) (cat "parse: " e))
+    ((r/Ok c)
+     (match (crl/x509-crl-check-cert c cert (testpki-ca pki) (crl/x509-crl-verify-opts 1755000000))
+       ((r/Err e) e)
+       ((r/Ok st) (match st ((crl/CrlGood) "good") ((crl/CrlRevoked _) "revoked")))))))
+
+;; A non-critical issuingDistributionPoint violates RFC 5280 Section 5.2.5 but is accepted, as in OpenSSL. Its scope must be
+;; enforced exactly as for a critical one: a certificate outside the scope gets an error, never "good".
+(def- run-noncritical-idp-tests ((pki TestPki) (mk-idp (fn (bool str) str)) (n0 i64)) -> i64 !io
+  (let* ((leaf (testpki-l2 pki))
+         (ca (testpki-ca pki))
+         (yes (bytes-byte 255))
+         (only-user (dwrap 129 yes))
+         (only-ca (dwrap 130 yes))
+         (partitioned "x509_crl: partitioned, partial-reason, indirect, or attribute-only IDP CRL rejected")
+         (same (lambda ((body str) (cert xext/X509Cert) (want str)) -> bool
+                 (and (equal (crl-status pki (funcall mk-idp nil body) cert) want)
+                      (equal (crl-status pki (funcall mk-idp t body) cert) want))))
+         (n (chk (funcall same only-user leaf "good") "non-critical IDP onlyContainsUserCerts covers an end-entity cert" n0))
+         (n (chk (funcall same only-user ca "x509_crl: CRL IDP onlyContainsUserCerts cannot check a CA certificate")
+                 "non-critical IDP onlyContainsUserCerts still refuses a CA cert" n))
+         (n (chk (funcall same only-ca ca "good") "non-critical IDP onlyContainsCACerts covers a CA cert" n))
+         (n (chk (funcall same only-ca leaf "x509_crl: CRL IDP onlyContainsCACerts cannot check an end-entity certificate")
+                 "non-critical IDP onlyContainsCACerts still refuses an end-entity cert" n))
+         (n (chk (funcall same (dwrap 160 (dwrap 160 (dwrap 134 "http://x.example/crl"))) leaf partitioned)
+                 "non-critical IDP distributionPoint still rejected" n))
+         (n (chk (funcall same (hx "83020640") leaf partitioned) "non-critical IDP onlySomeReasons still rejected" n))
+         (n (chk (funcall same (dwrap 132 yes) leaf partitioned) "non-critical IDP indirectCRL still rejected" n))
+         (n (chk (funcall same (dwrap 133 yes) leaf partitioned) "non-critical IDP onlyContainsAttributeCerts still rejected" n))
+         (n (chk (funcall same "" leaf "parse: x509_crl: empty issuingDistributionPoint") "non-critical empty IDP still rejected" n))
+         (n (chk (funcall same (dwrap 134 yes) leaf "parse: x509_crl: unknown IssuingDistributionPoint tag")
+                 "non-critical IDP with unknown field still rejected" n))
+         (n (chk (funcall same (cat only-user only-ca) leaf "parse: x509_crl: IDP sets mutually exclusive user/CA/attribute flags")
+                 "non-critical IDP with conflicting scope flags still rejected" n)))
+    n))
+
 ;; Wave 5 hostile-input regressions (part 1): IDP canonicality/criticality & AKI [1]/[2] parity.
 (def- run-wave5-crl-ext-tests ((pki TestPki) (n0 i64)) -> i64 !io
   (let* ((mk-idp (lambda ((crit bool) (seq-body str))
@@ -302,9 +341,7 @@
                  "wave5 M1: canonical 1-byte IDP onlySomeReasons 06 40 accepted" n))
          (n (chk (r/ok-p (parse-ext-crl pki (mk-idp t (hx "8303078080"))))
                  "wave5 M1: canonical 2-byte 9-bit IDP onlySomeReasons 07 80 80 accepted" n))
-         (n (chk (err-has? (parse-ext-crl pki (mk-idp nil (dwrap 129 (bytes-byte 255))))
-                   "issuingDistributionPoint must be critical")
-                 "wave5 M3: non-critical issuingDistributionPoint rejected" n))
+         (n (run-noncritical-idp-tests pki mk-idp n))
          (n (chk (err-has? (parse-ext-crl pki (mk-idp t "")) "empty issuingDistributionPoint")
                  "wave5 M3: empty issuingDistributionPoint SEQUENCE rejected" n))
          ;; 2. AKI [1]/[2] pairing, x509_ext parity, and 20-octet [2] serial bound
