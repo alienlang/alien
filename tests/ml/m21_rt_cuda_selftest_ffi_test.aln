@@ -802,7 +802,7 @@
       "  KA(g_c6b_bus_addr), KA(g_c6b_bus_code), KA(g_c6b_bus_cycles), KA(g_c6b_bus_hits), KA(g_c6b_bus_state), KA(g_c6b_bus_usr1),"
       "  KA(g_c6b_bus_chained), KA(g_c6b_bus_failed),"
       "  KA(g_ffi_atfork_once), KA(g_rt_pg_nsess), KA(g_rt_sigbus_chains), KA(g_rt_sigbus_fail_init), KA(g_rt_sigbus_mu),"
-      "  KC(RT_ANN_MAX_INDEXES), KA(g_ffi_mu), KA(g_rt_pg_sess_mu), KA(g_rt_st_mu), KA(g_rt_ann), KA(pq_readers),"
+      "  KF(fstat), KS(struct stat), KO(struct stat, st_dev), KO(struct stat, st_ino), KO(struct dirent, d_name), KC(AF_UNIX), KC(SOCK_STREAM), KC(MSG_DONTWAIT), KC(RT_ANN_MAX_INDEXES), KA(g_ffi_mu), KA(g_rt_pg_sess_mu), KA(g_rt_st_mu), KA(g_rt_ann), KA(pq_readers),"
       "  KA(g_rt_sigbus_in_flight), KA(g_ffi_abandoned_n), KA(g_ffi_abandoned_pinned), KA(g_ffi_abandoned_pinned_len),"
       "  C6B_CELL(g_ffi_shampoo_cus), C6B_CELL(g_ffi_shampoo_states), C6B_CELL(g_ffi_shampoo_states_cap),"
       "  C6B_CELL(g_ffi_shampoo_states_live), C6B_CELL(g_ffi_swish_ln), C6B_CELL(g_ffi_wgmma), C6B_CELL(g_ffi_prev_ctx),"

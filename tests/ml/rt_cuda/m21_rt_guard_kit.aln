@@ -10,7 +10,7 @@
   (export host-act! act-restore! act-current act-is? bus-dfl! bus-ign! mask-unblock-usr1! mask-restore!
           mask-usr1-blocked? bus-raise! bus-raise-n! bus-queue-ao! word word! bus-hits bus-usr1? bus-reset! host-fault? runtime-fault?
           sigbus-init? sigbus-uninstall? copy-guarded? rows-guarded? host-copy-guarded?
-          dead-map! dead-unmap! file-new! file-new-dir! file-write! file-size! file-exists? file-unlink! dir-remove! dir-open! fd-close!
+          dead-map! dead-unmap! file-new! file-new-dir! file-write! file-size! file-exists? file-unlink! dir-remove! dir-open! file-open! fd-close!
           thread-start! thread-join! bus-state! wait-state! child! child-exit! first-bad-exit! c-exit! sanitized? e-rpc
           first-of open-first open-first! died-of-sigbus?)
 
@@ -257,6 +257,10 @@
     (let ((fd (g-open path (+ (kc "O_RDONLY") (kc "O_DIRECTORY") (kc "O_CLOEXEC")))))
       (check! (>= fd 0) (cat "open dir " path))
       fd))
+
+  ;; Opens a file for reading.
+  (def file-open! ((path str)) -> i64 (!io !ffi)
+    (let ((fd (g-open path (+ (kc "O_RDONLY") (kc "O_CLOEXEC"))))) (check! (>= fd 0) (cat "open " path)) fd))
 
   ;; close(fd).
   (def fd-close! ((fd i64)) -> any !ffi (g-close fd))

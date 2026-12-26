@@ -2,8 +2,8 @@
 ;;; Host-process checks against a built libalien_ml_rt.so (M21_DLOPEN_LIB), loaded with dlopen and called only through its public
 ;;; C ABI: a clean unload, five mock-CUDA capture + replay cycles without a leak, the stuck-capture pin, SIGBUS chaining across
 ;;; destroy and dlclose, and repeated safetensors cycles. Each unload check runs in its own fork() child, before this process
-;;; pins the library. Under Valgrind everything runs in this one process, so that its exit reports every leak, except the two checks
-;;; that keep a session live on purpose. Linked by tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 shim, for the SIGBUS handlers and
+;;; pins the library. Under Valgrind everything runs in this one process, so that its exit reports every leak, except the
+;;; exported tensor check, which keeps its child, and the two checks that keep a session live on purpose, which are skipped. Linked by tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 shim, for the SIGBUS handlers and
 ;;; the bridge table.
 
 (import str :as s)
@@ -26,6 +26,11 @@
 
 ;; True when the library is still mapped.
 (def- lib-mapped? () -> bool (!io !ffi) (let ((h (drv-open (lib-path)))) (drv-close h) (not (= h 0))))
+
+;; Loads the library for a check that it stays mapped: it must not be mapped yet, or an earlier pin would decide the check.
+(def- lib-load-fresh () -> int (!io !ffi)
+  (check! (not (lib-mapped?)) "dlopen host: the library is not mapped before a pin check")
+  (lib-load))
 
 ;; The library's alien_ml_ffi_create(be, thr).
 (def- lib-create ((lib int) (be str) (thr i64)) -> int (!io !ffi)
@@ -161,7 +166,7 @@
 ;; With graph A live, a capture whose end fails with 908 poisons the session and keeps the library mapped after dlclose.
 (def- stuck-pin! () -> any (!io !ffi)
   (bus-dfl!)
-  (let* ((lib (lib-load)) (st (lib-create lib "cuda" 0)) (pc (alloc! 1 8 "pinned"))
+  (let* ((lib (lib-load-fresh)) (st (lib-create lib "cuda" 0)) (pc (alloc! 1 8 "pinned"))
          (prc (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (lib-fn lib "alien_ml_ffi_pinned_alloc") st 4096 pc)))
     (check! (and (= prc 0) (not (= (ffi-read-u64 pc 0) 0))) "dlopen host: pinned_alloc")
     (free! pc)
@@ -176,10 +181,10 @@
     (check! (lib-mapped?) "dlopen host: stuck capture keeps the library mapped")))
 
 ;; A tensor exported through DLPack outlives its session and dlclose: the library stays mapped, and the consumer can still run the
-;; deleter.
+;; deleter. It runs in a fork() child under Valgrind too: in the one process there, its pin would hide a missing pin of chain-host!.
 (def- export-pin! () -> any (!io !ffi)
   (bus-dfl!)
-  (let* ((lib (lib-load)) (st (lib-create lib "cpu" 1)) (h (lib-op lib st "V1 1 FILL f32 4 2.5")) (c (alloc! 2 8 "exported tensor"))
+  (let* ((lib (lib-load-fresh)) (st (lib-create lib "cpu" 1)) (h (lib-op lib st "V1 1 FILL f32 4 2.5")) (c (alloc! 2 8 "exported tensor"))
          (_n (ffi-write-i64 c 8 4))
          (rc (call-c-fn (c-fn (c-ptr u64 i32 c-ptr c-ptr) -> i32) (lib-fn lib "alien_ml_ffi_dlpack_export") st h 1 (+ c 8) c))
          (mt (ffi-read-u64 c 0)))
@@ -233,7 +238,7 @@
 
 ;; SIGBUS chaining through the library in this process, across destroy and dlclose; returns its label.
 (def- chain-host! () -> str (!io !ffi)
-  (let* ((lib (lib-load)) (st (lib-create lib "cpu" 1)))
+  (let* ((lib (lib-load-fresh)) (st (lib-create lib "cpu" 1)))
     (chain-rounds! lib st 2)
     (lib-destroy! lib st)
     (check! (act-is? (hk "bus_jump")) "dlopen host: destroy restores the host handler")
@@ -246,7 +251,7 @@
 (def- run-host! ((vg bool)) -> any (!io !ffi)
   (let* ((a (run-clean! "clean unload" "clean 0-stuck dlclose unloads DSO (RTLD_NOLOAD == NULL)" vg clean-unload!))
          (b (run-clean! "plan cycles" "5x clean mock-CUDA PLAN_RUN capture+replay destroy+dlclose unloads cleanly" vg (lambda () (plan-clean! vg))))
-         (p (run-clean! "exported tensor pin" "an exported tensor outlives destroy and dlclose" vg export-pin!))
+         (p (progn (in-child! "an exported tensor outlives destroy and dlclose" export-pin!) "exported tensor pin"))
          (c (run-live! "stuck-capture pin" "live Graph A + stuck-capture CGRAPH_END 908 dlclose keeps DSO pinned (RTLD_NOLOAD != NULL)" vg stuck-pin!))
          (_h (host-act! "bus_jump" 0 nil))
          (d (run-live! "live-session dlclose" "dlclose without destroy restores the host handler" vg close-live!))

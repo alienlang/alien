@@ -10,6 +10,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
+(import testkit :as tk)
 (import ml_ffi_test_helpers :only (find-tool))
 
 ;; C-ABI extern declarations and shared memory/assertion helpers for the unit driver.
@@ -316,6 +317,8 @@
       "    (ffi-write-u8 ts 20 2) (ffi-write-i32 ts 16 8) (ffi-write-u64 ts 32 (u64 0)) (let ((s8 (c-calloc 8 8)))"
       "      (ones! s8 0) (ffi-write-u64 s8 56 (u64 5)) (ffi-write-u64 ts 24 s8) (chk! \"dlp 8 dimensions\" (and (fx= (c-val-pre ts meta) 0) (u64= (ffi-read-u64 meta 8) (u64 5)))) (c-free s8))"
       "    (ffi-write-u64 ts 24 shp) (ffi-write-i32 ts 16 9) (chk! \"dlp bad ndim\" (fx= (c-val-pre ts meta) -1))"
+      "    (ffi-write-u8 ts 20 9) (chk! \"dlp a bad rank wins over a bad dtype\" (and (fx= (c-val-pre ts meta) -1) (progn (ffi-write-i32 ts 16 -1) (fx= (x-tens ts 48 shp 0 0 0 meta 16) -1))"
+      "      (progn (ffi-write-i32 ts 16 1) (fx= (x-tens ts 48 0 0 0 0 meta 16) -1)))) (ffi-write-u8 ts 20 2)"
       "    ;; Data pointer: null, then byte_offset overflow, then alignment. Empty tensors skip null and alignment."
       "    (chk! \"admit ok\" (and (fx= (c-admit (u64 1024) (u64 16) 0 (u64 4) meta 8) 0) (u64= (ffi-read-u64 meta 0) (u64 1040))))"
       "    (chk! \"admit element sizes\" (admit-sizes? meta 0))"
@@ -589,13 +592,14 @@
       ((ch/CcMissing msg)
        (if req-live
          (error (cat "FAIL: m18_wave5_dlpack_fs_test: live validation requested but " msg))
-         (progn (print (cat "[SKIP] m18_wave5_dlpack_fs_test: " msg)) 0)))
+         (progn (tk/skip-suite! "m18_wave5_dlpack_fs_test" msg) 0)))
       ((ch/CcOk cc-cmd)
        (cond
          ((not (sh/exec-p alien))
           (if req-live
             (error (cat "FAIL: m18_wave5_dlpack_fs_test: live validation requested but alien not executable: " alien))
-            (progn (print "[SKIP] m18_wave5_dlpack_fs_test: build/alien not found") 0)))
+            (progn (tk/skip-suite! "m18_wave5_dlpack_fs_test" "build/alien not found") 0)))
          (t
           (sh/with-temp-dir "alien_m18_dlp_fs_" (lambda (tmp) (run-all! cc-cmd alien tmp)))
+          (print "M18_WAVE5_DLPACK_FS_OK")
           0))))))

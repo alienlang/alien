@@ -10,7 +10,11 @@
   (export guard-fork-held! guard-fork-busy! guard-fork-depth! guard-fork-forget! guard-fork-drop!)
 
   (extern-c x-mutex-trylock "pthread_mutex_trylock" ((m c-ptr)) -> i32)
-  (extern-c x-fcntl "fcntl" ((fd i32) (cmd i32)) -> i32)
+  (extern-c x-socketpair "socketpair" ((dom i32) (type i32) (proto i32) (sv c-ptr)) -> i32)
+  (extern-c x-opendir "opendir" ((p c-str)) -> c-ptr)
+  (extern-c x-readdir "readdir" ((d c-ptr)) -> c-ptr)
+  (extern-c x-closedir "closedir" ((d c-ptr)) -> i32)
+  (extern-c x-recv "recv" ((fd i32) (buf c-ptr) (n u64) (fl i32)) -> i64)
   (extern-c x-was-reset "c6b_lock_was_reset" ((m c-ptr)) -> void)
   (extern-c x-wire "c6b_wire_cell" () -> c-ptr)
 
@@ -141,8 +145,16 @@
                               ")")))
       (check! (= (ffi-destroy st) 0) "fork-state: parent destroy after the inherited tables")))
 
-  ;; True when descriptor fd is open: fcntl(fd, F_GETFD) succeeds.
-  (def- fd-open? ((fd i64)) -> bool !ffi (>= (x-fcntl fd 1) 0))
+  ;; A connected socket pair as (planted end . watched end).
+  (def- pair-new! () -> (pair i64 i64) (!io !ffi)
+    (let ((c (scratch! 8 "socket pair")))
+      (check! (= (x-socketpair (kc "AF_UNIX") (kc "SOCK_STREAM") 0 c) 0) "fork-state: socketpair")
+      (cons (ffi-read-i32 c 0) (ffi-read-i32 c 4))))
+
+  ;; True when the planted end of pair p was closed: the watched end reads end of file. Unlike a look at the descriptor's number, this
+  ;; holds when the number was given out again.
+  (def- closed? ((p (pair i64 i64))) -> bool (!io !ffi)
+    (= (x-recv (cdr p) (scratch! 8 "socket byte") 1 (kc "MSG_DONTWAIT")) 0))
 
   ;; Entries from i to n, sz bytes each from table tbl, whose field fld is not 0.
   (def- live ((tbl int) (sz i64) (fld str) (i i64) (n i64)) -> i64 (!io !ffi)
@@ -163,14 +175,48 @@
   (def- wpack-add! ((rt int)) -> bool (!io !ffi)
     (not (= (call-c-fn (c-fn (c-ptr u64 c-ptr c-ptr u64 i32 i64 i64) -> u8) (cfn "rt_wpack_register") rt 1 0 0 2 1 1 1) 0)))
 
-  ;; Child body: marks a process group and a columnar reader live, creates a session, which drops everything inherited, and returns
-  ;; 0 when nothing is left, or the number of the first registry that kept its entry.
-  (def- dropped! ((dir str)) -> i64 (!io !ffi)
-    (let ((g (gaddr "g_dist_groups")) (r (gaddr "pq_readers")) (sfd (dir-open! dir)) (rfd (dir-open! dir)))
+  ;; Device and inode of descriptor fd, or nil when it is not open. b holds a struct stat.
+  (def- fd-id ((fd i64) (b int)) -> (? (pair int int)) (!io !ffi)
+    (if (= (call-c-fn (c-fn (i32 c-ptr) -> i32) (cfn "fstat") fd b) 0)
+      (cons (fget b "struct stat.st_dev") (fget b "struct stat.st_ino"))
+      nil))
+
+  ;; Identity of the file at path.
+  (def- path-id ((path str)) -> (pair int int) (!io !ffi)
+    (let* ((fd (file-open! path)) (id (fd-id fd (scratch! (szof "struct stat") "stat"))))
+      (fd-close! fd)
+      (check! (not (null id)) (cat "fork-state: fstat " path))
+      (or id (cons 0 0))))
+
+  ;; Open descriptors that name file id, whatever their number: every entry of /dev/fd from directory stream d. b holds
+  ;; a struct stat.
+  (def- count-fds ((d int) (b int) (id (pair int int)) (n i64)) -> i64 (!io !ffi)
+    (let ((e (x-readdir d)))
+      (if (= e 0)
+        n
+        (let* ((fd (s/parse-int-strict (cs (faddr e "struct dirent.d_name") 256))) (x (if (null fd) nil (fd-id fd b))))
+          (count-fds d b id (if (and (not (null x)) (= (car x) (car id)) (= (cdr x) (cdr id))) (+ n 1) n))))))
+
+  ;; Number of open descriptors that name file id.
+  (def- fds-of ((id (pair int int))) -> i64 (!io !ffi)
+    (let ((d (x-opendir "/dev/fd")))
+      (check! (not (= d 0)) "fork-state: list /dev/fd")
+      (let ((n (count-fds d (scratch! (szof "struct stat") "stat") id 0))) (x-closedir d) n)))
+
+  ;; Puts the planted end of a new socket pair into field fld of inherited state rt and closes the descriptor it held; returns the pair.
+  (def- plant-fd! ((rt int) (fld str)) -> (pair i64 i64) (!io !ffi)
+    (let ((p (pair-new!))) (fd-close! (stf rt fld)) (stf! rt fld (car p)) p))
+
+  ;; Child body: marks a process group and a columnar reader live, plants descriptors that report their own closing in the group and in
+  ;; the inherited state rt, whose open safetensors file is shard, and creates a session, which drops everything inherited. Returns 0
+  ;; when nothing is left and the session can be destroyed, or the number of the first registry that kept its entry.
+  (def- dropped! ((rt int) (shard (pair int int))) -> i64 (!io !ffi)
+    (let ((g (gaddr "g_dist_groups")) (r (gaddr "pq_readers")) (sp (pair-new!)) (rp (pair-new!))
+          (dp (plant-fd! rt "dir_fd")) (lp (plant-fd! rt "lock_fd")))
       (fset! g "RtDistGroup.active" 1)
       (fset! g "RtDistGroup.aborted" 1)
-      (fset! g "RtDistGroup.send_fd" sfd)
-      (fset! g "RtDistGroup.recv_fd" rfd)
+      (fset! g "RtDistGroup.send_fd" (car sp))
+      (fset! g "RtDistGroup.recv_fd" (car rp))
       (fset! r "PqReader.id" 7)
       (cond ((<= (ann-live) 0) 11)
             ((<= (dyn-live) 0) 12)
@@ -179,34 +225,60 @@
             ((not (= (gu64 "g_ffi_abandoned_pinned_len") 1)) 15)
             ((<= (st-live) 0) 16)
             ((<= (gi "rt_wpack_live") 0) 17)
-            ((= (ffi-create "cpu" 1) 0) 10)
-            ((not (= (ann-live) 0)) 1)
-            ((not (= (dyn-live) 0)) 2)
-            ((not (pg-empty?)) 3)
-            ((not (= (gi "g_ffi_abandoned_n") 0)) 4)
-            ((not (and (= (gptr "g_ffi_abandoned_pinned") 0) (= (gu64 "g_ffi_abandoned_pinned_len") 0))) 5)
-            ((not (= (fgeti r "PqReader.id") 0)) 6)
-            ((not (and (= (fgeti g "RtDistGroup.active") 0) (= (fgeti g "RtDistGroup.aborted") 0))) 7)
-            ((or (fd-open? sfd) (fd-open? rfd)) 8)
-            ((not (= (st-live) 0)) 9)
-            ((not (= (gi "rt_wpack_live") 0)) 20)
-            (t 0))))
+            ((<= (fds-of shard) 0) 18)
+            (t (let* ((st (ffi-create "cpu" 1)) (kept (if (= st 0) 10 (first-registry g r shard (list sp rp) (list dp lp)))))
+                 (cond ((not (= kept 0)) kept) ((not (= (ffi-destroy st) 0)) 22) (t 0)))))))
+
+  ;; Number of the first inherited registry that still has its entry once the child has a session of its own, or 0.
+  (def- first-registry ((g int) (r int) (shard (pair int int)) (group (list (pair i64 i64))) (dirs (list (pair i64 i64)))) -> i64
+      (!io !ffi)
+    (cond ((not (= (ann-live) 0)) 1)
+          ((not (= (dyn-live) 0)) 2)
+          ((not (pg-empty?)) 3)
+          ((not (= (gi "g_ffi_abandoned_n") 0)) 4)
+          ((not (and (= (gptr "g_ffi_abandoned_pinned") 0) (= (gu64 "g_ffi_abandoned_pinned_len") 0))) 5)
+          ((not (= (fgeti r "PqReader.id") 0)) 6)
+          ((not (and (= (fgeti g "RtDistGroup.active") 0) (= (fgeti g "RtDistGroup.aborted") 0))) 7)
+          ((not (and (closed? (nth 0 group)) (closed? (nth 1 group)))) 8)
+          ((not (= (st-live) 0)) 9)
+          ((not (= (gi "rt_wpack_live") 0)) 20)
+          ((not (and (closed? (nth 0 dirs)) (closed? (nth 1 dirs)))) 21)
+          ((not (= (fds-of shard) 0)) 23)
+          (t 0)))
+
+  ;; Forks the dropped! child of session st, which has shard open, and checks its verdict and the entries the parent keeps.
+  (def- drop-checked! ((st int) (shard (pair int int))) -> any (!io !ffi)
+    (wb-lock)
+    (let ((rt (wb-find-rt st)))
+      (wb-unlock)
+      (check! (wpack-add! rt) "fork-state: register a weight pack")
+      (check! (= (car (ffi-pinned-alloc st 4096)) 0) "fork-state: pinned buffer")
+      (let* ((ann (ann-live)) (dyn (dyn-live)) (rc (child! 60 (lambda () (dropped! rt shard)))))
+        (check! (= rc 0) (cat "fork-state: the child's first session drops every inherited registry entry (status " (str rc)
+                              ": 1 ANN, 2 embedding, 3 session file, 4 context, 5 pinned, 6 reader, 7 group, 8 group descriptors, "
+                              "9 safetensors table, 20 weight pack, 21 session descriptors, 23 safetensors descriptor, "
+                              "10 no session, 22 destroy, 11 to 18 setup)"))
+        (check! (and (= (ann-live) ann) (= (dyn-live) dyn) (not (pg-empty?))) "fork-state: the parent keeps its registry entries"))))
+
+  ;; True when tensor w of open file fid loads as the 16 nonzero bytes of tensor h, from which it was saved.
+  (def- loads-back? ((st int) (rb int) (fid i64) (h str)) -> bool (!io !ffi)
+    (let* ((x (op! st (cat "V1 6 SAFETENSORS_LOAD " (str fid) " w f32") rb)) (a (scratch! 16 "saved values")) (b (scratch! 16 "loaded values")))
+      (and (= (car (ffi-download st (or (s/parse-int-strict h) 0) a 16)) 0) (= (car (ffi-download st x b 16)) 0)
+           (= (cmp-bytes a b 16) 0) (not (= (ffi-read-i64 a 0) 0)))))
 
   ;; The first session a child creates releases every registry entry of the inherited one: ANN index, dynamic embedding table,
-  ;; session file, context, pinned buffer, columnar reader, process group, safetensors table and weight pack. The parent keeps its own.
+  ;; session file, context, pinned buffer, columnar reader, process group, safetensors table and file, and weight pack. The parent
+  ;; keeps its own and still reads its open file.
   (def guard-fork-drop! () -> any (!io !ffi)
-    (let* ((rb (rb-new)) (st (ffi-gpu-create "cpu" 0 1)) (dir (file-new-dir! "fdrop")))
+    (let* ((rb (rb-new)) (st (ffi-gpu-create "cpu" 0 1)))
       (check! (not (= st 0)) "fork-state: create for the inherited registries")
       (op! st "V1 1 ANN_CREATE flat l2 8" rb)
       (op! st "V1 2 DYN_EMB_CREATE 16 4 f32 lru 0.01 3" rb)
-      (check! (> (cdr (save-open! st rb "fdrop")) 0) "fork-state: session file")
-      (wb-lock)
-      (let ((rt (wb-find-rt st))) (wb-unlock) (check! (wpack-add! rt) "fork-state: register a weight pack"))
-      (let* ((p (ffi-pinned-alloc st 4096)) (ann (ann-live)) (dyn (dyn-live)) (rc (child! 60 (lambda () (dropped! dir)))))
-        (check! (= rc 0) (cat "fork-state: the child's first session drops every inherited registry entry (status " (str rc)
-                              ": 1 ANN, 2 embedding, 3 session file, 4 context, 5 pinned, 6 reader, 7 group, "
-                              "8 group descriptors, 9 safetensors, 20 weight pack, 10 no session, 11 to 17 setup)"))
-        (check! (and (= (ann-live) ann) (= (dyn-live) dyn) (not (pg-empty?))) "fork-state: the parent keeps its registry entries")
-        (check! (= (car p) 0) "fork-state: pinned buffer"))
-      (check! (= (ffi-destroy st) 0) "fork-state: destroy after the inherited registries")
-      (check! (= (dir-remove! dir) 0) "fork-state: remove the fixture directory"))))
+      (let ((o (save-open! st rb "fdrop")))
+        (check! (> (cdr o) 0) "fork-state: session file")
+        (wb-lock)
+        (let ((dir (cs (faddr (wb-find-rt st) "RtState.session_dir") 4096)))
+          (wb-unlock)
+          (drop-checked! st (path-id (cat dir "/fdrop.safetensors"))))
+        (check! (loads-back? st rb (cdr o) (car o)) "fork-state: the parent still loads from its open safetensors file"))
+      (check! (= (ffi-destroy st) 0) "fork-state: destroy after the inherited registries"))))
