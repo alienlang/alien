@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**435** Lean 4 proof files prove **17,164 public / 24,172 total deduplicated theorems** with
+**435** Lean 4 proof files prove **17,165 public / 24,173 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1311,10 +1311,10 @@ the approved recovery process.
       `LC_BUILD_VERSION` minos encoding, and dual-slot hot-swap crossfade conservation.
 - **On-Device Mobile AI (`ml_mobile`) Proofs & Extracted Contracts:**
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/)
-    (`MlMobile{Quant,Layout,Control}TypedExtracted`, `MlMobile{Plan,Vision}Contracts` and five `MlMobile*Proofs` files)
+    (five `MlMobile*TypedExtracted` modules and five `MlMobile*Proofs` companions)
   - **Files:** 10
-  - **Public Theorems:** 131
-  - **Total Theorems:** 178
+  - **Public Theorems:** 132
+  - **Total Theorems:** 179
   - **Make Target / Notes:** `make verify-ml-mobile` (also run by `make verify` and `make check`;
     see [Alien-ML Mobile Design](designs/ml/alien-ml-mobile-design.md#101-proofs)):
     - 33 generated specifications and two representation bridges from
@@ -1330,16 +1330,22 @@ the approved recovery process.
       BPE heap and output writes, and sampler ordering, limits and draws on selected inputs.
       It must reject 28 native mutations and one freshly extracted sampler limit fault, then pass again
       on clean code. This does not prove floating-point accuracy or equivalence on untested inputs.
-    - The 96 companion theorems include 63 in the three `extracted` files and 33 in the `pinned-model`
-      plan and vision files. The total also includes 47 private helpers. All five proof files retain
-      `.pins` manifests. Live `lib/ml_mobile/` differential vectors are verified by
+    - The 97 companion theorems span five `extracted` files. Plan retains pinned-model evidence for its
+      original 21 obligations and adds `scratch_alignment_agrees` over `MlMobilePlanTypedExtracted`.
+      The `verify_plan.aln` projections are model-level, with no direct production callers. The
+      [structural lock](../bench/verify/proof_value.lock) has no remaining `debt:*` rows under
+      `bench/verify/ml_mobile/`.
+      This does not establish production coupling for every theorem. The total includes 47 private helpers.
+      All five companions retain `.pins` manifests.
+      Live `lib/ml_mobile/` differential vectors are verified by
       [`check-ml-mobile-vectors.aln`](../bench/verify/ml_mobile/check-ml-mobile-vectors.aln).
       The [native bounds replay](../bench/verify/ml_mobile/native_bounds.aln) compares two layers of
       FP16 key and value writes through the last position, including untouched rows and a trailing sentinel.
       It also cross-compiles the I8MM and DotProd tiers and checks the Plan stack theorem on the resulting
       conservative frame sizes. Without Clang or `ld.lld`, local runs skip these LLVM checks and native
-      control replay. `MLM_REQUIRE_NATIVE=1` and the `lean-verify` job require all three. The scratch comparison
-      calls the [production planner](../lib/ml_mobile/ampk_plan_ops_check.aln) even without LLVM.
+      control replay. `MLM_REQUIRE_NATIVE=1` and the `lean-verify` job require all three. On supported Linux hosts,
+      scratch vectors compare the B34 projection and Pure Alien planner with the shipped native allocator,
+      even without LLVM. The three inputs include a 3,072-byte request that must not round up.
       Vision covers resize tap and byte bounds, signed Q22 rounding before storage, two-segment ring
       indexing, patch gathering, pool strides and tails, and RGB, planar and L2 buffer indices. These
       are integer contract proofs, not proofs of floating-point accuracy or native code equivalence.
@@ -4333,8 +4339,8 @@ the approved recovery process.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **435**
-  - **Public Theorems:** **17,164**
-  - **Total Theorems:** **24,172**
+  - **Public Theorems:** **17,165**
+  - **Total Theorems:** **24,173**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

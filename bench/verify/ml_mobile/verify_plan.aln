@@ -1,4 +1,4 @@
-;;; PLAN/MEMPLAN contracts for MlMobilePlanContracts.lean (design Sections 4.1, 6.3 and Appendix B).
+;;; PLAN/MEMPLAN projections for typed extraction (design Sections 4.1, 6.3 and Appendix B).
 
 (module ml_mobile.verify_plan
   (export bounds-check-no-overflow align-up-correct regions-fit context-guard scratch-fits

@@ -1,11 +1,69 @@
-;;; Production KV stores and compiler-reported AArch64 stack frames for the mobile proof replay.
+;;; Production scratch, KV stores and compiler-reported AArch64 stack frames for mobile proof replay.
 (module native_bounds
   (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ampk_plan_ops_check :as ops)
   (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.verify_plan :as vp)
   (import ml_mobile.verify_quant :as vq)
   (import sh :as sh)
   (import str :as s)
-  (export tools missing run row-guards)
+  (export tools missing run row-guards section-stores scratch-guards scratch-cases)
+
+  ;; One admitted META prefix and the corresponding Lean evaluator call and rounding result.
+  (struct ScratchSample (meta str) (call str) (aligned i64))
+
+  ;; Text (patch 0) needs 2080 bytes. Vision patches 9 and 16 need 972 and 3072 bytes.
+  ;; The aligned case catches a mask-only widening or an off-by-one rounding addend.
+  (def- scratch-sample ((patch i64)) -> ScratchSample
+    (let* ((vision (fx> patch 0)) (kind (if vision 4 1)) (arch (if vision 7 1)) (emb (if vision 64 512))
+           (qpk (if vision 1 4)) (hdim (if vision 32 64)) (attn (if vision 392 2080))
+           (pe (fx* 12 (fx* patch patch))) (need (if vision pe attn))
+           (fields (list (cons 0 kind) (cons 4 arch) (cons 16 1) (cons 20 (if vision 2 4))
+                         (cons 24 1) (cons 28 1) (cons 32 1) (cons 36 2) (cons 44 emb) (cons 48 (fx* 2 emb))
+                         (cons 52 (fx* 2 qpk)) (cons 56 2) (cons 60 hdim) (cons 172 4) (cons 176 925353388)))
+           (extras (if vision (list (cons 88 (if (fx= patch 16) 196 625)) (cons 96 (if (fx= patch 16) 224 225))
+                                    (cons 100 64) (cons 156 patch) (cons 160 3))
+                     (list (cons 64 256) (cons 68 16) (cons 72 4) (cons 76 1) (cons 80 1) (cons 84 1176256512))))
+           (meta (af/meta-section (append fields extras) 0 ""))
+           (call (cat (str kind) " " (str qpk) " " (str hdim) " " (str attn) " " (str emb)
+                      " 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 " (str patch) " " (str pe) " " (str need) " " (str need))))
+      (make-scratchsample meta call
+        (vp/scratch-fits kind qpk hdim attn emb 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 patch pe need need))))
+
+  ;; Materialize exact little-endian fields into a zeroed native local buffer.
+  (def section-stores ((sec str) (buf str) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len sec)) (bytes-concat (reverse acc))
+      (let ((v (ad/u32 sec i)))
+        (section-stores sec buf (fx+ i 4)
+          (if (fx= v 0) acc (cons (cat "  (put-u32! " buf " " (str i) " " (str v) ")\n") acc))))))
+
+  ;; Emit the exact demand for the manifest to replay in both Lean representations.
+  (def- scratch-guard ((p ScratchSample) (emit bool)) -> bool !io
+    (let* ((got (ops/per-thread-scratch (cat (ad/zeros (ad/meta-offset)) (scratchsample-meta p))))
+           (want (scratchsample-aligned p)) (args (scratchsample-call p)))
+      (cond
+        ((not (fx= got want))
+         (print-err (cat "[FAIL] Pure Alien scratch: got " (str got) ", expected " (str want))) nil)
+        (emit (print (cat "#guard ml_mobile_verify_plan_scratch_fits_typed " args " == " (str got))) t)
+        (t t))))
+
+  ;; Keep checking the Pure Alien mirror and Lean on hosts without a native probe.
+  (def scratch-guards ((emit bool)) -> bool !io
+    (and (scratch-guard (scratch-sample 0) emit) (scratch-guard (scratch-sample 9) emit)
+         (scratch-guard (scratch-sample 16) emit)))
+
+  ;; Exercise both native callers' modes: raw allocation and validation of KV and scratch capacity.
+  (def- scratch-case ((p ScratchSample) (buf str)) -> str
+    (let ((meta (scratchsample-meta p)) (want (str (scratchsample-aligned p))))
+      (cat "  (local-buf " buf " " (str (len meta)) ")\n" (section-stores meta buf 0 nil)
+           "  (if (or (!= (call-leaf ampk_view_scratch " buf " 0) " want ")\n"
+           "          (!= (call-leaf ampk_view_scratch " buf " 1) " want ")) (return (scratch-exit)))\n")))
+
+  ;; The native test uses the same bytes and expected rounding as the Lean replay.
+  (def scratch-cases () -> str
+    (cat (scratch-case (scratch-sample 0) "textmeta") (scratch-case (scratch-sample 9) "visionmeta")
+         (scratch-case (scratch-sample 16) "vision16meta")))
 
   ;; The only C boundary is the private ampk_model ABI. Pass both calls through the real dispatcher,
   ;; including its plan/view lookups, conversion and store. The final extra row is allocated, not UB.

@@ -2648,7 +2648,7 @@ test-ml-mobile: build/alien-compiler build/alien build/alien-ir-verify build/ali
 # Run the Lean 4 formal-verification gate for ml_mobile (docs/designs/ml/alien-ml-mobile-design.md, Section 10.1 & Appendix B):
 # checks zero-lean byte-exact alien-lean extraction freshness, 3-tier .pins provenance + live differential vectors,
 # pinned Lean 4.36.0 version + commit, run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public
-# theorem count equality), SHA-256 closures for 131 obligations including native bridges, and 18 self-tests.
+# theorem count equality), SHA-256 closures for 132 obligations including native bridges, and 18 self-tests.
 # Lean is mandatory. Require Clang and ld.lld for MLM_REQUIRE_NATIVE=1, lean-verify CI or a detected pair.
 verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@PATH="$(TOOL_PATH)"; command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }
@@ -2664,13 +2664,13 @@ verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-l
 	  bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean \
 	  bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean \
 	  bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean \
-	  bench/verify/ml_mobile/MlMobilePlanContracts.lean \
-	  bench/verify/ml_mobile/MlMobileVisionContracts.lean \
+	  bench/verify/ml_mobile/MlMobilePlanTypedExtracted.lean \
+	  bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean \
 	  bench/verify/ml_mobile/MlMobileQuantProofs.lean \
 	  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \
 	  bench/verify/ml_mobile/MlMobileControlProofs.lean \
 	  bench/verify/ml_mobile/MlMobilePlanProofs.lean \
-	  bench/verify/ml_mobile/MlMobileVisionProofs.lean
+	  bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean
 
 # Run C11 sanitizer gate (-Wall -Wextra -Werror + ASan+UBSan, trapping UBSan, and Valgrind on stage0_vm.c, AlienTouch core & ml_mobile units).
 SAN_STRICT_FLAG ?=

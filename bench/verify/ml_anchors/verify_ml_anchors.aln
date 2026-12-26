@@ -90,7 +90,7 @@
        (list (vec "sampler_capacity.heap-bytes" "theorem sampler_capacity" "8*i+8 <= 8*v /\\ 8*v <= {N}")
              (vec "heap_edge.heap-slots" "theorem heap_edge" "(hn : n <= {N})")
              (vec "merge_unpack.rank-bound" "theorem merge_unpack" "rank < merges /\\ merges < {N}")))
-      ((equal file "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
+      ((equal file "bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean")
        (list (vec "axis-limit" "theorem axis_taps" "n <= {N}" ")")
              (vec "target-limit" "theorem axis_taps" "bn <= {N}" ")")
              (vec "tap-limit" "theorem axis_taps" "km <= {N}" ")")

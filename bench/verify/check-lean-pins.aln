@@ -2888,12 +2888,12 @@
                      "\"bench/verify/ml_mobile/MlMobilePlanProofs.lean\" "
                      "\"bench/verify/ml_mobile/MlMobileQuantProofs.lean\" "
                      "\"bench/verify/ml_mobile/MlMobileControlProofs.lean\" "
-                     "\"bench/verify/ml_mobile/MlMobileVisionProofs.lean\"))\n")))
+                     "\"bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean\"))\n")))
          (a (mlm-fixtures repo root "Layout" (cases/layout) 0))
          (b (mlm-fixtures repo root "Plan" (cases/plan) a))
          (c (mlm-fixtures repo root "Quant" (cases/quant) b))
          (d (mlm-fixtures repo root "Control" (cases/control) c)))
-    (mlm-fixtures repo root "Vision" (cases/vision) d)))
+    (mlm-fixtures repo root "VisionTyped" (cases/vision) d)))
 
 ;; Test library topic-folder resolution in check-lean-pins (flat and moved layouts, fail-closed refusals, live sha256).
 (def- run-topic-folder-selftests ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)

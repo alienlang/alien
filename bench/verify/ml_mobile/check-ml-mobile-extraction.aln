@@ -4,8 +4,8 @@
 ;;;   - verify_quant.aln  -> MlMobileQuantTypedExtracted.lean
 ;;;   - verify_layout.aln -> MlMobileLayoutTypedExtracted.lean
 ;;;   - verify_control.aln -> MlMobileControlTypedExtracted.lean
-;;;   - verify_plan.aln   -> MlMobilePlanContracts.lean
-;;;   - verify_vision.aln -> MlMobileVisionContracts.lean
+;;;   - verify_plan.aln   -> MlMobilePlanTypedExtracted.lean
+;;;   - verify_vision.aln -> MlMobileVisionTypedExtracted.lean
 ;;;
 ;;; Requires only build/alien-lean (zero `lean` binary) so standalone extraction checks
 ;;; (`./bench/verify/ml_mobile/check-ml-mobile-extraction.aln --check`) and `make verify-ml-mobile`
@@ -33,11 +33,11 @@
           "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean"
           "MlMobileControlTypedExtracted")
     (list "bench/verify/ml_mobile/verify_plan.aln"
-          "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
-          "MlMobilePlanContracts")
+          "bench/verify/ml_mobile/MlMobilePlanTypedExtracted.lean"
+          "MlMobilePlanTypedExtracted")
     (list "bench/verify/ml_mobile/verify_vision.aln"
-          "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
-          "MlMobileVisionContracts")))
+          "bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean"
+          "MlMobileVisionTypedExtracted")))
 
 ;; Check whether a single committed Lean file matches a fresh alien-lean run on src byte for byte.
 (def- verify-one-pair ((alien-lean str) (src str) (committed str) (mod str) (dir str) (tag str))

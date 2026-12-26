@@ -1969,13 +1969,13 @@
                    " \t  bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean \\"
-                   " \t  bench/verify/ml_mobile/MlMobilePlanContracts.lean \\"
-                   " \t  bench/verify/ml_mobile/MlMobileVisionContracts.lean \\"
+                   " \t  bench/verify/ml_mobile/MlMobilePlanTypedExtracted.lean \\"
+                   " \t  bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobileQuantProofs.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobileControlProofs.lean \\"
                    " \t  bench/verify/ml_mobile/MlMobilePlanProofs.lean \\"
-                   " \t  bench/verify/ml_mobile/MlMobileVisionProofs.lean")))
+                   " \t  bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean")))
     (cond
       ((mk-has-recipeprefix-p lines)
        (progn (print-err "[FAIL] Makefile verify-ml-mobile: .RECIPEPREFIX is forbidden (could hide overriding rules)") 1))

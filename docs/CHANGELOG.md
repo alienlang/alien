@@ -237,6 +237,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Moved the [audio_rt Wasm benchmark](../bench/audio_rt/README.md#wasm-benchmark) from JavaScript to Alien. A bridge
   of 80 lines remains for V8 and JavaScriptCore.
 
+- Unified [ML Mobile proof extraction](designs/ml/alien-ml-mobile-design.md#101-proofs) under five typed modules.
+  - The five suites audit 132 public obligations, 179 including private helpers.
+  - Plan keeps its 21 original obligations and adds `scratch_alignment_agrees` over the typed extract.
+  - Native vectors check scratch rounding in both allocator modes, including an already-aligned 3,072-byte request.
+  - Vision moves all 12 theorems without changes and preserves all 30 native replay fault checks.
+  - Retired the last four `debt:*` rows under `bench/verify/ml_mobile/` in the
+    [structural lock](../bench/verify/proof_value.lock), leaving zero. The `verify_plan.aln` projections remain
+    model-level with no direct production callers.
+
 - Bound [mobile control proofs](designs/ml/alien-ml-mobile-design.md#101-proofs) to typed extraction.
   - Check blank suppression, BPE packing and sampler ordering against 28 native faults and a changed sampler limit.
 

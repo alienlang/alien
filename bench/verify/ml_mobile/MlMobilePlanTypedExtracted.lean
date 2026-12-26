@@ -2,7 +2,7 @@
 import AlienPrelude
 import AlienTypedPrelude
 
-namespace MlMobilePlanContracts
+namespace MlMobilePlanTypedExtracted
 
 set_option linter.unusedVariables false
 set_option linter.unusedSectionVars false
@@ -204,4 +204,4 @@ def ml_mobile_verify_plan_encoder_kv_index_bound (__xal_var_layer : _root_.Int64
 
 end AlienNative
 
-end MlMobilePlanContracts
+end MlMobilePlanTypedExtracted

@@ -143,8 +143,9 @@
          (expected (s/sort-strings (s/split-ws (at pins 1))))
          (all (run-aln root root "bench/verify/check-lean-pins.aln"
                 (if has-lean (list "--all" "--require-lean") (list "--all"))))
-         (f1 (fx+ f0 (check "check-lean-pins verifies exactly eleven tracked manifests"
+         (f1 (fx+ f0 (check "check-lean-pins verifies eleven tracked manifests including the moved Vision pin"
                        (and (fx= (at pins 0) 0) (fx= (len expected) 11) (fx= (at all 0) 0)
+                            (member "bench/verify/ml_mobile/MlMobileVisionTypedProofs.pins" expected)
                             (equal expected (pin-passes (s/split-lines (at all 1)) nil))
                             (or has-lean (s/contains (cat (at all 1) (at all 2)) "[SKIP]")))
                        (cat (at all 1) (at all 2)))))
@@ -886,8 +887,9 @@
 ;; Generated spec inputs that each miss one condition of the refresh rule: a live entry in one gate, one module in both, or
 ;; the spec-input role. The last one sits at a path that the static manifest of generated files lists.
 (def- odd-paths () -> (list str)
-  (list (d-path "BareExtracted.lean") (d-path "LooseExtracted.lean") (d-path "GateExtracted.lean") (d-path "RegExtracted.lean") (d-path "TwinExtracted.lean") (plan-path)))
-(def- plan-path () -> str "bench/verify/ml_mobile/MlMobilePlanContracts.lean")
+  (list (d-path "BareExtracted.lean") (d-path "LooseExtracted.lean") (d-path "GateExtracted.lean")
+        (d-path "RegExtracted.lean") (d-path "TwinExtracted.lean") (static-path)))
+(def- static-path () -> str "bench/verify/contracts_demo.lean")
 (def- weak-def () -> str "theorem idle : True := trivial\n")
 
 ;; Files and lock rows of odd-paths.
@@ -907,7 +909,8 @@
   (cat (entry-defs) "(def- full-manifest () -> (list any) (append (manifest-domains) (manifest-formats)))\n(def- manifest-formats () -> (list any) nil)\n"
        "(def- manifest-domains () -> (list any) (list\n"
        (gate-entries (list (d-path "RefExtracted.lean") (d-path "HandSpec.lean") (d-path "LooseExtracted.lean") (d-path "UncExtracted.lean") (d-path "WeakExtracted.lean")
-                           (d-path "CtxExtracted.lean") (d-path "RegExtracted.lean") (d-path "TwinExtracted.lean") (plan-path)))
+                           (d-path "CtxExtracted.lean") (d-path "RegExtracted.lean")
+                           (d-path "TwinExtracted.lean") (static-path)))
        (gate-entry-of "AlienPrelude" (d-path "GateExtracted.lean")) "))\n;; bench/verify/demo/BareExtracted.lean\n"))
 ;; Macro module of the range fixture, exporting one more name.
 (def- range-macros ((more str)) -> str (cat "(module macros (export when" more ") (defmacro when (c x) (list 'if c x nil)))\n"))
@@ -1470,7 +1473,8 @@
          (f1 (fx+ f0 (edit "its own entry added to check-lean-extraction.aln" bare ce gate g-ref (cat g-ref (gate-entry bare)))))
          (f2 (fx+ f1 (edit "its own entry dropped from check-lean-extraction.aln" cp ce gate (gate-entry cp) "")))
          (f3 (fx+ f2 (edit "its own entry dropped from run_verify.aln" cp rv reg (reg-entry cp) "")))
-         (f4 (fx+ f3 (edit "its own entry added to run_verify.aln for a manifest file" (plan-path) rv reg r-ref (cat r-ref (reg-entry (plan-path))))))
+         (f4 (fx+ f3 (edit "its own entry added to run_verify.aln for a manifest file" (static-path) rv reg r-ref
+                       (cat r-ref (reg-entry (static-path))))))
          (f5 (fx+ f4 (edit "its own entry added to run_verify.aln" loose rv reg r-ref (cat r-ref (reg-entry loose)))))
          (f6 (fx+ f5 (edit "check-lean-extraction.aln turned to another module" cp ce gate (gate-entry cp) (gate-entry-of "AlienPrelude" cp))))
          (f7 (fx+ f6 (edit "run_verify.aln turned to another module" cp rv reg (reg-entry cp) (reg-entry-of "AlienPrelude" cp))))

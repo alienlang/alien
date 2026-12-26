@@ -1,14 +1,14 @@
--- @alien-proof: pinned-model
--- @alien-pins: bench/verify/ml_mobile/MlMobileVisionProofs.pins
-import MlMobileVisionContracts
+-- @alien-proof: extracted
+-- @alien-pins: bench/verify/ml_mobile/MlMobileVisionTypedProofs.pins
+import MlMobileVisionTypedExtracted
 
 /- Integer obligations for the ampk_vis_e10_* leaves called by ampk_ops_vision.c.
    These are properties of the extracted contracts. Native replay covers selected
    inputs, not arbitrary machine code, floating-point accuracy or pointer aliasing.
    On AArch64 and Wasm SIMD, rows of at least 4 bytes use C vi_vrow4_simd,
    outside the ampk_vis_e10_vrow ring proof. -/
-namespace MlMobileVisionProofs
-open MlMobileVisionContracts AlienTypedPrelude
+namespace MlMobileVisionTypedProofs
+open MlMobileVisionTypedExtracted AlienTypedPrelude
 
 private theorem span {i n w x size : Int} (hi : 0 <= i) (hin : i < n) (hx : 0 <= x)
     (hs : 0 < size) (he : x + size <= w) :
@@ -230,4 +230,4 @@ theorem norm_buffers (dim out k : Int) (hd : dim <= out /\ out <= 268435456) (hk
     h, Int.ofNat_eq_natCast, Int.toNat_of_nonneg hk.1, alienInFix61, AlienPrelude.aFxHalf]
   omega
 
-end MlMobileVisionProofs
+end MlMobileVisionTypedProofs

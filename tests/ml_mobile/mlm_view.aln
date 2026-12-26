@@ -295,6 +295,13 @@
           (cons "(u< (- first 0xf490) 48)" "(u< (- first 0xf491) 47)")
           (cons "(shr (at s off) 6)" "(shr (at s off) 7)")))
 
+  ;; Compile dependencies from source in the test directory. Never reuse a developer's oleans.
+  (def- whitespace-lean ((dir str) (lean str) (name str) (source str)) -> str (!fs !fs-ro !exec)
+    (let* ((base (cat dir "/" name)) (file (cat base ".lean")))
+      (write-file file (read-file (cat "bench/verify/" source ".lean")))
+      (checked (list "env" (cat "LEAN_PATH=" dir) lean "-j1" "-DwarningAsError=true"
+                     "-R" dir "-o" (cat base ".olean") file))))
+
   ;; Replay identical UTF-8 whitespace runs with EOF, punctuation and digit stops in Lean and the live object.
   ;; No single space followed by punctuation: that earlier prefix alternative is outside the theorem.
   (def- whitespace ((dir str) (bin str)) -> i64 (!io !fs !fs-ro !exec)
@@ -304,15 +311,20 @@
                (ws (cat (bytes-byte 227) (bytes-byte 128) (bytes-byte 128))) ; U+3000
                (cases (list " " "  " "  1" "  !" "\n  !" "\t\r  " "\n\t\n   1" "\r\n"
                             (cat ws ws "!") (cat ws "\n" ws ws)))
-               (driver (cat "\ndef main (args : List String) : IO Unit := do\n"
+               (driver (cat "import MlMobilePlanProofs\n\ndef main (args : List String) : IO Unit := do\n"
                             "  for s in args do\n"
                             "    let stop : Int := if s.endsWith \"1\" then 2 else if s.endsWith \"!\" then 0 else -1\n"
                             "    let run := if stop < 0 then s.toList else s.toList.dropLast\n"
                             "    for f in [1,2,3] do\n"
                             "      let cut := MlMobilePlanProofs.whitespaceEnd f run stop\n"
                             "      IO.println (String.ofList (run.take cut)).utf8ByteSize\n"))
-               (_ (write-file src (cat (read-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean") driver)))
-               (want (checked (append (list lean "-DwarningAsError=true" "--run" src) cases)))
+               (_ (whitespace-lean dir lean "AlienPrelude" "AlienPrelude"))
+               (_t (whitespace-lean dir lean "AlienTypedPrelude" "AlienTypedPrelude"))
+               (_e (whitespace-lean dir lean "MlMobilePlanTypedExtracted" "ml_mobile/MlMobilePlanTypedExtracted"))
+               (_p (whitespace-lean dir lean "MlMobilePlanProofs" "ml_mobile/MlMobilePlanProofs"))
+               (_d (write-file src driver))
+               (want (checked (append (list "env" (cat "LEAN_PATH=" dir) lean "-j1" "-DwarningAsError=true"
+                                            "-R" dir "--run" src) cases)))
                (got (checked (cons bin cases))))
           (if (and (equal got want) (fx= (len (s/split-ws got)) 30))
             (progn (print "[PASS] tokenizer: 30 whitespace byte cuts agree with Lean and ref_tok") 0)

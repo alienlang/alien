@@ -2,9 +2,9 @@
 ;;; piece-sha256 = SHA256(hex(SHA256(native)) + ":" + hex(SHA256(contract))).
 (ml-mobile-pin
   (lean-version "4.36.0")
-  (prefix-sha256 "56b80b6b4966f74be34fda186fbda4bf3ef788f903544b0fedcb2ba46772618d")
+  (prefix-sha256 "f6745f57182f8d0b537b02825d875712f499360863850c35effbe7de62e0048a")
   (piece-sha256 "5fae6e1665bd2f13438297c428087c7694653d9503bb85bc8a1b8de8a14eda0f")
-  (lean-file "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
+  (lean-file "bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean")
   (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
   (pinned-constants
     (q22-one 4194304)

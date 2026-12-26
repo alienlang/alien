@@ -3627,9 +3627,9 @@
       "bench/verify/ml_mobile/verify_layout.aln" nil)
     (vec "MlMobileControlTypedExtracted" 'extracted-typed "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean"
       "bench/verify/ml_mobile/verify_control.aln" nil)
-    (vec "MlMobilePlanContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
+    (vec "MlMobilePlanTypedExtracted" 'extracted-typed "bench/verify/ml_mobile/MlMobilePlanTypedExtracted.lean"
       "bench/verify/ml_mobile/verify_plan.aln" nil)
-    (vec "MlMobileVisionContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
+    (vec "MlMobileVisionTypedExtracted" 'extracted-typed "bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean"
       "bench/verify/ml_mobile/verify_vision.aln" nil)
     (vec "RecSysServingKernelExtracted" 'extracted-typed "bench/verify/ml/RecSysServingKernelExtracted.lean"
          "lib/ml/recsys_serving_contracts.aln" nil)
@@ -5200,8 +5200,8 @@
       (equal root "MlMobileQuantTypedExtracted")
       (equal root "MlMobileLayoutTypedExtracted")
       (equal root "MlMobileControlTypedExtracted")
-      (equal root "MlMobilePlanContracts")
-      (equal root "MlMobileVisionContracts")
+      (equal root "MlMobilePlanTypedExtracted")
+      (equal root "MlMobileVisionTypedExtracted")
       (equal root "OsVaultSmExtracted")
       (equal root "OsVaultExtExtracted")
       (equal root "OsVaultV2SmExtracted")

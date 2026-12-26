@@ -225,7 +225,6 @@
           "bench/verify/alien_s/AlienSModel.lean"
           "bench/verify/audio_rt/AdspCertificates.lean"
           "bench/verify/contracts/contracts_demo.lean"
-          "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
           "bench/verify/os/AlienOsAccessCert.lean"
           "bench/verify/os/AlienOsBootCert.lean"
           "bench/verify/os/ui/AlienOsDesktopCert.lean"
@@ -3700,13 +3699,13 @@
     (let* ((ce-raw (read-file (sh/path-join root "bench/verify/check-lean-extraction.aln"))) (rv-raw (read-file (sh/path-join root "bench/verify/run_verify.aln")))
            (ce (gate-claims ce-raw 'full-manifest t)) (rv (gate-claims rv-raw 'rv-crypto-modules nil))
            (both (lambda ((p str)) -> bool (and (sole-claim-p ce (lean-stem p) p nil) (sole-claim-p rv (lean-stem p) p nil))))
-           (os "bench/verify/os/typed_extract/OsSpecTyped") (ml "bench/verify/ml_mobile/MlMobile") (osx (cat os "Extracted.lean"))
+           (os "bench/verify/os/typed_extract/OsSpecTyped") (osx (cat os "Extracted.lean"))
            (st (lambda ((label str) (got bool) (want bool)) -> i64 (assert-bool (cat "gate claims: " label) got want)))
            (ce-after (lambda ((label str) (from str) (to str)) -> i64
                        (assert-bool (cat "gate claims: check-lean-extraction.aln with " label)
                          (sole-claim-p (gate-claims (s/replace-all ce-raw from to) 'full-manifest t) "OsSpecTypedExtracted" osx nil) nil)))
            (row "(rv-entry \"os-spec-typed\"") (fm "(def- full-manifest ()"))
-      (fx+ (st "both gates own every generated spec input" (and (both osx) (both (cat ml "PlanContracts.lean")) (both (cat ml "VisionContracts.lean"))) t)
+      (fx+ (st "both gates own the remaining generated spec input" (both osx) t)
       (fx+ (st "neither owns a proof listed beside its extraction" (or (sole-claim-p ce "OsSpecTypedProofs" (cat os "Proofs.lean") nil) (sole-claim-p rv "OsSpecTypedProofs" (cat os "Proofs.lean") nil)) nil)
       (fx+ (ce-after "the same row twice" row (cat "(rv-entry \"x\" \"OsSpecTypedExtracted\" \"" osx "\" nil nil \"\") " row))
       (fx+ (ce-after "a raw entry that names the module" row (cat "(make-checkentry \"x\" 'rv-mod (list \"OsSpecTypedExtracted\") (list \"y\") nil nil \"\" \"\" \"\") " row))

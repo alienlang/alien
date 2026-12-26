@@ -33,23 +33,23 @@
               "MlMobileLayoutTypedExtracted")
         (list "bench/verify/ml_mobile/verify_control.aln" "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean"
               "MlMobileControlTypedExtracted")
-        (list "bench/verify/ml_mobile/verify_plan.aln" "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
-              "MlMobilePlanContracts")
-        (list "bench/verify/ml_mobile/verify_vision.aln" "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
-              "MlMobileVisionContracts")))
+        (list "bench/verify/ml_mobile/verify_plan.aln" "bench/verify/ml_mobile/MlMobilePlanTypedExtracted.lean"
+              "MlMobilePlanTypedExtracted")
+        (list "bench/verify/ml_mobile/verify_vision.aln" "bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean"
+              "MlMobileVisionTypedExtracted")))
 
 ;; All audited Lean files in canonical repo-relative form.
 (def- default-files () -> (list str)
   (list "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean"
         "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean"
         "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean"
-        "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
-        "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
+        "bench/verify/ml_mobile/MlMobilePlanTypedExtracted.lean"
+        "bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean"
         "bench/verify/ml_mobile/MlMobileQuantProofs.lean"
         "bench/verify/ml_mobile/MlMobileLayoutProofs.lean"
         "bench/verify/ml_mobile/MlMobileControlProofs.lean"
         "bench/verify/ml_mobile/MlMobilePlanProofs.lean"
-        "bench/verify/ml_mobile/MlMobileVisionProofs.lean"))
+        "bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean"))
 
 ;; One required entry from theorems.txt: canonical file path, fully qualified theorem name, pinned SHA-256 hex.
 (struct ReqEntry (file str) (name str) (sha str))
@@ -558,7 +558,9 @@
     (let ((contract (at (car pairs) 2)))
       (cond
         ((equal mod contract) "AlienPrelude")
-        ((equal mod (s/replace-all (s/replace-all contract "TypedExtracted" "Proofs") "Contracts" "Proofs"))
+        ((equal mod (if (equal contract "MlMobileVisionTypedExtracted")
+                       "MlMobileVisionTypedProofs"
+                       (s/replace-all contract "TypedExtracted" "Proofs")))
          contract)
         (t (allowed-import mod (cdr pairs)))))))
 
@@ -1049,9 +1051,14 @@
          ;; 14. Malformed manifest line, duplicate lean_version:, and missing required file must all fail closed!
          (bad-mf (parse-manifest-strict "lean_version: version 4.36.0, commit abc\nfoo.lean bar.baz 0123 # trailing\n"))
          (dup-ver (parse-manifest-strict "lean_version: v1\nlean_version: v2\nfoo.lean bar.baz 0123\n"))
+         (vision-row (lambda ((stem str)) -> str
+                       (cat "bench/verify/ml_mobile/" stem ".lean " stem ".axis_taps " (hex-bytes (sha256 stem)) "\n")))
+         (dup-id (parse-manifest-strict (cat "lean_version: v1\n" (vision-row "MlMobileVisionProofs")
+                                           (vision-row "MlMobileVisionTypedProofs"))))
          (miss-f (missing-manifest-files (manifest-files reqs (map) nil) (list "bench/verify/ml_mobile/MlMobileQuantProofs.lean")))
-         (f14 (if (and (not (car bad-mf)) (not (car dup-ver)) (not (null miss-f))) 0
-                (progn (print-err "[FAIL] self-test 14: malformed manifest, duplicate lean_version, or missing file accepted") 1)))
+         (f14 (if (and (not (car bad-mf)) (not (car dup-ver)) (not (null miss-f)) (not (car dup-id))
+                       (s/contains (car (cdr dup-id)) "duplicate manifest entry")) 0
+                (progn (print-err "[FAIL] self-test 14: invalid manifest accepted") 1)))
          ;; 15. Glued `#print axioms foo/-` polarity-swap + `sorry` bypass MUST be rejected fail-closed!
          (pol-src (cat "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (x : S) : Prop := x.ok\n"
                        "#print axioms helper/-\ntheorem goal : True := trivial\n"
@@ -1129,7 +1136,7 @@
     (if (car res)
       (progn (print (cat "[PASS] " canon-file ": " (str (len names)) " public theorems audited, "
                          (str (len f-reqs)) " pinned obligation closures verified"))
-             (if (equal (mod-name-of canon-file) "MlMobileVisionProofs") (replay-vision lean pdir) 0))
+             (if (equal (mod-name-of canon-file) "MlMobileVisionTypedProofs") (replay-vision lean pdir) 0))
       (progn (print-err (cat "[FAIL] " (cat canon-file (cat ": " (cdr res)))))
              1))))
 
@@ -1196,7 +1203,7 @@
   -> (pair i64 bool) (!io !fs !fs-ro !exec)
   (let* ((q (replay-module lean dir "MlMobileQuantTypedExtracted"))
          (l (replay-module lean dir "MlMobileLayoutTypedExtracted"))
-         (p (replay-module lean dir "MlMobilePlanContracts"))
+         (p (replay-module lean dir "MlMobilePlanTypedExtracted"))
          (src (get snaps "bench/verify/ml_mobile/MlMobilePlanProofs.lean"))
          (_ (write-file (cat dir "/MlMobilePlanProofs.lean") (read-file src)))
          (proof (compile-snapshot lean dir "MlMobilePlanProofs"))
@@ -1212,10 +1219,10 @@
        (print-err (cat "[FAIL] replay imports: " (cdr q) (cdr l) (cdr p) (cdr proof))) (cons 1 nil))
       ((and required skipped) (print-err "[FAIL] required native replay skipped") (cons 1 nil))
       ((or (not (fx= (at r 0) 0)) (fx< start 0) (fx<= end start)
-           (not (fx= (len (s/split-str (sub guards start end) "#guard ")) 195))
+           (not (fx= (len (s/split-str (sub guards start end) "#guard ")) 197))
            (not (fx= (len (s/split-str guards "#guard ml_mobile_verify_quant_kv_row_index_bound_typed ")) 13))
            (not (fx= (len (s/split-str guards "#guard ml_mobile_verify_layout_scale_index_bound_typed ")) 7))
-           (not (s/contains guards "#guard ml_mobile_verify_plan_scratch_fits_typed "))
+           (not (fx= (len (s/split-str guards "#guard ml_mobile_verify_plan_scratch_fits_typed ")) 4))
            (and (not skipped) (not (fx= (len (s/split-str guards "#guard i8mmPathStack ")) 3))))
        (print-err (cat "[FAIL] missing or incomplete live replay corpus: " (at r 2))) (cons 1 nil))
       (t (let* ((body (sub guards start end))
@@ -1224,7 +1231,7 @@
            (write-file (cat dir "/Replay.lean") (cat guards "\n" native))
            (let ((checked (compile-snapshot lean dir "Replay")))
              (if (car checked)
-               (progn (print (cat "[PASS] 194 differential guards per view (Int and Int64)"
+               (progn (print (cat "[PASS] 196 differential guards per view (Int and Int64)"
                                   (if skipped "" " + 2 measured I8MM paths"))) (cons 0 skipped))
                (progn (print-err (cat "[FAIL] " (cdr checked))) (cons 1 nil)))))))))
 
@@ -1294,8 +1301,8 @@
                        (bad (run-self-test lean dir snaps reqs)))
                   (sh/rm-rf dir) (if (fx= bad 0) 0 1)))
                ;; Keep the standalone gate fail-closed if both a theorem and its manifest row disappear.
-               ((not (fx= (len reqs) 131))
-                (print-err (cat "[FAIL] verify-ml-mobile: expected 131 pinned obligations, got " (str (len reqs))))
+               ((not (fx= (len reqs) 132))
+                (print-err (cat "[FAIL] verify-ml-mobile: expected 132 pinned obligations, got " (str (len reqs))))
                 (sh/rm-rf dir) 1)
                (t
                 (let ((miss-files (missing-manifest-files (manifest-files reqs (map) nil) files)))

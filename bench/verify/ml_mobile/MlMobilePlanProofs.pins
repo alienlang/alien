@@ -11,7 +11,7 @@
 
 (ml-mobile-pin
   (lean-version "4.36.0")
-  (prefix-sha256 "405c68a29da1625ef5f2649f3baaf157aea573b818c2d09e49c49740d63df1ad")
+  (prefix-sha256 "ec5881c0923dafb287a3a34b6d7092b2c9e19126faecd2ea33b8b4680bde88fb")
   (piece-sha256 "be362abfde35b6a3801d49acb2a291f4b694ff74e55cefa6b305cec2ef3b4b22")
   (lean-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
   (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
