@@ -416,6 +416,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   theorem shows that its proof depends on the shipped code, not that the faults or the theorems are complete. Several
   proofs that had relied on a lemma now check the shipped function, and the TLS 1.3 handshake theorem also covers a badly
   framed second message.
+- The AlienPic playground query guard now holds aggregates to the 24-column output cap that it already applied to scans,
+  projections, joins and windows. A grouped query with 10 group columns and 16 aggregates used to pass with 26 columns.
 - Optimized AArch64 `-O2` bump allocation, cold-call shrink-wrapping, and `i32-vec` bounds-check codegen: enabled
   inline small-vector allocation (`vec-make-fast`) for spilled destinations with strictly ascending zero-overlap 16B
   `stp` fills (avoiding backward overlapping store-buffer stalls on Neoverse-V2), added post-pair straight-line

@@ -2,7 +2,7 @@
 ;;; 100% pure (--caps none --strict-types). Implements every Warehouse resource and safety guard in
 ;;; docs/ALIENPIC-PLAYGROUND-DESIGN.md Section 4 Tab 3:
 ;;;   1. Pre-optimization AlienQL S-expr join policy (<=1 fact table, <=1 join, right=users_dim, sole user_id key)
-;;;   2. Pre-execution DwPlan cardinality, projection width (<=24), aggregate count (<=16),
+;;;   2. Pre-execution DwPlan cardinality, output width of every operator (<=24), aggregate count (<=16),
 ;;;      bottom-up per-slot string max-byte bounds, GROUP BY key+agg <= 16 MiB, PlanSort/PlanTopN <= 16 MiB.
 
 (module wh_guard
@@ -32,7 +32,7 @@
   ;; Maximum rows permitted on the right-hand users_dim hash-join build side (matches Lean model).
   (def WH-MAX-DIM-ROWS () -> i64 4096)
 
-  ;; Maximum columns allowed in any physical PlanProject / PlanWindow / PlanHashJoin / PlanScan output.
+  ;; Maximum columns allowed in any physical PlanProject / PlanWindow / PlanHashJoin / PlanHashAgg / PlanScan output.
   (def WH-MAX-PROJ-COLS () -> i64 24)
 
   ;; Maximum aggregate expressions allowed in any PlanHashAgg node.
@@ -771,6 +771,14 @@
       (let ((cb (if (pvec-ref is i) (fx+ (fx* (pvec-ref ms i) 2) 64) 16)))
         (summary-row-bytes-loop ms is (fx+ i 1) n (fx+ acc cb)))))
 
+  ;; Why PlanHashAgg may not have ng group columns and na aggregates, or "". Its output holds both.
+  (def- agg-shape-error ((ng i64) (na i64)) -> str
+    (cond
+      ((fx> na (WH-MAX-AGGS)) (cat "wh_guard: aggregate count " (str na) " exceeds cap of 16"))
+      ((fx> (fx+ ng na) (WH-MAX-PROJ-COLS))
+       (cat "wh_guard: PlanHashAgg output column count " (str (fx+ ng na)) " exceeds cap of 24"))
+      (t "")))
+
   ;; Walk and validate every operator in DwPlan (including Wave 8 PlanDistinct/PlanSetOp/PlanWindow/PlanWith).
   (def- guard-dw-plan-rec ((tables (map str dwc/DwTable)) (ctes (map str PlanSummary))
                            (seen-lc (map str bool)) (pl dwp/DwPlan)) -> (res/Result PlanSummary str)
@@ -849,8 +857,8 @@
       ((dwp/PlanHashAgg inp gcols aggs)
        (let ((na (pvec-len aggs))
              (ng (pvec-len gcols)))
-         (if (fx> na (WH-MAX-AGGS))
-           (res/Err (cat "wh_guard: aggregate count " (str na) " exceeds cap of 16"))
+         (if (not (equal (agg-shape-error ng na) ""))
+           (res/Err (agg-shape-error ng na))
            (match (guard-dw-plan-rec tables ctes seen-lc inp)
              ((res/Err e) (res/Err e))
              ((res/Ok s0)
