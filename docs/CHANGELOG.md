@@ -149,6 +149,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   107.7 to at most 68 ms (70B) and from 109.9 to at most 68 ms (235B); live GPU confirmation is pending.
 - **Windows CI and installer readiness:** Multi-target CI now has a native Windows x64 job. It links stock COFF programs with `link.exe` and `lld-link`, runs them, calls an Alien library from C and tests `install.ps1` under Windows PowerShell 5.1 and PowerShell 7. The installer, still disabled, now survives stale lock files, briefly locked files, .NET Framework before 4.7.2 and failed cleanup or `PATH` updates. The [promotion checklist](designs/compiler/release-distribution.md#windows-promotion-checklist) lists what remains before Windows packages ship.
 - Extended the benchmark chart refresh to the AlienFS, AlienHAL, AlienBoot, AlienKey Vault, and Desktop light/dark pairs, the adaptive Web and OS charts, and legacy single-mode cards. Aligned the ML Mobile renderer and documented the shared palette without changing benchmark data.
+- **Paired Zstandard literals in the workspace runner:** **1.116x** over the previous workspace and
+  **1.057x** over C `libzstd` on `zstd-1-binary`, at **`0 B/iter`** of warm allocation. The runner now
+  looks one block ahead from a large literal-only depth-9 block and decodes both sections in four
+  rotating six-chain phases, since eight chains at once spill and run slower. The lookahead reuses the
+  workspace it already owns and never grows the caller's output buffer, while a pending flag set only at
+  pair commit means no trailer from an earlier frame can ever be trusted. The size tradeoff is confined
+  to that path: `bench_zstd` grows **+4.85%** at `-Os` (`442,304` to `463,752 B`) and **+5.79%** at `-O2`
+  (`942,904` to `997,456 B`), whereas standalone `zstd/decompress` and `decompress-limits` stay `+0 B`
+  across `-Os`, `-O1` and `-O2`.
 - Removed recursion-depth overrides from the generated desktop Lean certificate. Its wire proof uses
   `decide +kernel`; certificate statements and axiom reports are unchanged.
 - **Win64 COFF hardening:** `--lib --otel` objects for `x86-64-pc-windows-msvc` link again (the TC lookup behind

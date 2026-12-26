@@ -3,6 +3,7 @@
   (export make-zctx-ftab make-zctx-fscr make-zctx-htab
           wksp-active? wksp-open-dict-range!
           wksp-prep-block! wksp-build-htab! wksp-build-htab2!
+          wksp-pair-save! wksp-pair-parse! wksp-pair-table! wksp-pair-restore!
           wksp-decode-lits! wksp-parse-seq-hdr! wksp-build-ftab!
           wksp-exec-seqs! wksp-commit-and-prep!
           wksp-finalize-dict-range! wksp-try-fast-dict1!
@@ -26,13 +27,16 @@
   (defmacro set4 (v i0 x0 i1 x1 i2 x2 i3 x3)
     `(i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ,v ,i0 ,x0) ,i1 ,x1) ,i2 ,x2) ,i3 ,x3))
 
+  ;; `fscr[287]` is the pair-pending flag. Only `wksp-commit-pair!` sets it, after the following block
+  ;; has been prepared and its position and literal count match the trailer that this block just wrote;
+  ;; open, prep, fail, done and every literal decode clear it, and finalize clears the trailer itself.
   ;; Marks workspace `fscr` failed (`status = -1`) with error code `ec` and cap-message selector `cf`.
   (def- wksp-fail ((fscr (!i32-vec 320)) (ec i64) (cf i64)) -> (!i32-vec 320)
-    (set4 fscr 288 -1 291 0 293 cf 315 ec))
+    (i32-vec-set (set4 fscr 288 -1 291 0 293 cf 315 ec) 287 0))
 
   ;; Marks workspace `fscr` completed (`status = -1, err = 0`) with final decoded byte offset `no`.
   (def- wksp-done ((fscr (!i32-vec 320)) (no i64) (cf i64)) -> (!i32-vec 320)
-    (set4 fscr 288 -1 291 no 293 cf 315 0))
+    (i32-vec-set (set4 fscr 288 -1 291 no 293 cf 315 0) 287 0))
 
   ;; True while `fscr` has remaining blocks or frames to decode in the current stream (`status > 0`).
   (def wksp-active? ((fscr (&i32-vec 320))) -> bool
@@ -81,7 +85,7 @@
              (if (fx> (fx+ o n) cap)
                (wksp-fail fscr lim-code cf1)
                (let (((f1 (!i32-vec 320)) (set4 fscr 288 3 289 q 291 o 285 n)))
-                 (i32-vec-set (i32-vec-set (i32-vec-set f1 301 (fxor bf-base (if (fx= bkind 1) 128 0))) 308 end) 309 cap))))
+                 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set f1 301 (fxor bf-base (if (fx= bkind 1) 128 0))) 308 end) 309 cap) 287 0) 270 0))))
             (t (let* ((hs0 (i32-vec-ref fscr 302))
                       (max-lit (fx- cap o))
                       (need-save? (and (fx< q end) (fx= (fxand (byte s q) 3) 2)
@@ -105,12 +109,12 @@
                                      (t bf-base)))
                           (lbase (seq/choose-lbase o cap k s start end (u8-vec-len dst)))
                           ((f2 (!i32-vec 320)) (set4 fs1 288 2 289 q 291 o 301 bf1)))
-                     (set4 f2 302 (fxand hs1 31) 308 end 309 cap 310 lbase))))))))))
+                     (i32-vec-set (i32-vec-set (set4 f2 302 (fxand hs1 31) 308 end 309 cap 310 lbase) 287 0) 270 0))))))))))
 
   ;; Stage B: parses the 3-byte block header and literal header + Huffman weights into `fscr` when `status == 1`.
   (def wksp-prep-block! ((s str) (dst &u8-vec) (fscr (!i32-vec 320))) -> (!i32-vec 320)
     (if (not (fx= (i32-vec-ref fscr 288) 1))
-      fscr
+      (i32-vec-set fscr 287 0)
       (wksp-prep-at! s dst (i32-vec-ref fscr 289) (i32-vec-ref fscr 291) fscr)))
 
   ;; Parses an RFC 8878 frame header at `p0` (used for Frame >= 1 in multi-frame streams).
@@ -171,7 +175,7 @@
                                     ((f1 (!i32-vec 320)) (set4 fscr 288 1 289 end 291 o0 292 o0))
                                     ((f2 (!i32-vec 320)) (set4 f1 297 n 298 win 299 cmax 300 acap))
                                     ((f3 (!i32-vec 320)) (set4 f2 301 bf 302 d-hs 303 d-fl 304 r1)))
-                               (i32-vec-set (i32-vec-set (i32-vec-set f3 305 r2) 306 r3) 307 seq-budget))
+                               (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set f3 305 r2) 306 r3) 307 seq-budget) 287 0))
                              (let* ((flogs0 (seq/entropy-flogs ent)) (dtree (seq/entropy-huff ent)) (ddepth (h/huff-depth dtree))
                                     (b0 (if (and (fx> ddepth 0) (not (null (h/huff-tab dtree)))) 1 0))
                                     (b1 (if (and (fx= b0 1) (not (null (h/huff-tab2 dtree)))) 2 0))
@@ -182,7 +186,7 @@
                                     ((f1 (!i32-vec 320)) (set4 fscr 288 1 289 end 291 o0 292 o0))
                                     ((f2 (!i32-vec 320)) (set4 f1 297 n 298 win 299 cmax 300 acap))
                                     ((f3 (!i32-vec 320)) (set4 f2 301 bf 302 hs0 303 flogs0 304 (seq/entropy-r1 ent))))
-                               (i32-vec-set (i32-vec-set (i32-vec-set f3 305 (seq/entropy-r2 ent)) 306 (seq/entropy-r3 ent)) 307 seq-budget)))))))))))))))))
+                               (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set f3 305 (seq/entropy-r2 ent)) 306 (seq/entropy-r3 ent)) 307 seq-budget) 287 0)))))))))))))))))
 
   ;; Fast Frame-0 opener using precomputed `winit` (`bf_init | hs0<<12 | flogs0<<18`) for zero `entropy-flogs` calls.
   (def- wksp-open-frame-fast! ((fscr (!i32-vec 320)) (s str) (p0 i64) (send i64)
@@ -222,7 +226,7 @@
                                   ((f1 (!i32-vec 320)) (set4 f0 288 1 289 end 291 0 292 0))
                                   ((f2 (!i32-vec 320)) (set4 f1 297 n 298 win 299 cmax 300 acap))
                                   ((f3 (!i32-vec 320)) (set4 f2 301 bf 302 hs0 303 flogs0 304 r1)))
-                             (i32-vec-set (i32-vec-set (i32-vec-set f3 305 r2) 306 r3) 307 seq-budget)))))))))))))
+                             (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set f3 305 r2) 306 r3) 307 seq-budget) 287 0)))))))))))))
 
   ;; Stage A helper clamping `output-limit`/`window-limit` and extracting precomputed `z/Dictionary` init word.
   (def wksp-open-dict-range! ((fscr (!i32-vec 320)) (s str) (start i64) (send i64)
@@ -233,12 +237,12 @@
       (cond
         ((or (fx< start 0) (fx< send start) (fx> send (len s))) (wksp-fail fscr 22 cf))
         ((fx= start send) (wksp-fail fscr 23 cf))
-        ((fx> send 1073741823) (i32-vec-set fscr 288 -2))
+        ((fx> send 1073741823) (i32-vec-set (i32-vec-set fscr 288 -2) 287 0))
         (t (let* ((did (z/dictionary-dict-id dict)) (dstr (z/dictionary-content dict))
                   (du8 (z/dictionary-content-u8 dict)) (du-len (u8-vec-len du8))
                   (has-dict? (or (not (fx= did 0)) (fx> du-len 0) (fx> (len dstr) 0))))
              (if (and has-dict? (or (fx> (z/dictionary-content-start dict) 1073741823) (fx> (len dstr) 1073741823)))
-               (i32-vec-set fscr 288 -2)
+               (i32-vec-set (i32-vec-set fscr 288 -2) 287 0)
                (let* ((dnf (cond ((not has-dict?) 0) ((fx> du-len 64) (fx- du-len 64)) (t (fx- (len dstr) (z/dictionary-content-start dict)))))
                       (winit (if has-dict? (z/dictionary-wksp-init dict) 0))
                       (ent (if (not (fx= winit 0)) (z/dictionary-entropy dict) nil))
@@ -262,20 +266,64 @@
                           (htab (&i32-vec 2048)) (htab2 (!i32-vec 2048))) -> (!i32-vec 2048)
     (seq/build-htab2-borrow (i32-vec-ref fscr 286) (fx> (fxand (i32-vec-ref fscr 301) 1) 0) ent htab htab2))
 
+  ;; Decodes the current section alone through the ordinary workspace or dictionary-borrow path.
+  (defmacro wksp-lits-single (s ent fscr htab htab2 dst)
+    `(let ((q# (i32-vec-ref ,fscr 289)) (bf# (i32-vec-ref ,fscr 301))
+           (k# (i32-vec-ref ,fscr 285)) (hs# (fxand (i32-vec-ref ,fscr 286) 31))
+           (lbase# (i32-vec-ref ,fscr 310)))
+       (if (fx= (fxand bf# 3) 0)
+         (h/decode-literals-into-at-wksp ,s (i32-vec-ref ,fscr 281) (i32-vec-ref ,fscr 282)
+                                         (fx+ q# (i32-vec-ref ,fscr 283)) (fx+ q# (i32-vec-ref ,fscr 284))
+                                         k# hs# ,htab ,htab2 lbase# ,dst)
+         (seq/decode-lits-borrow ,s (i32-vec-ref ,fscr 281) (i32-vec-ref ,fscr 282)
+                                 (fx+ q# (i32-vec-ref ,fscr 283)) (fx+ q# (i32-vec-ref ,fscr 284))
+                                 k# hs# bf# ,ent ,htab ,htab2 lbase# ,dst))))
+
+  ;; Whether the prepared block can start a pair: a large literal-only depth-9 four-stream section
+  ;; with no dictionary tree and no fused table, so `htab2` is free for the following block.
+  (def- wksp-pair-current? ((s str) (fscr (&i32-vec 320))) -> bool
+    (let ((q (i32-vec-ref fscr 289)))
+      (and (fx= (fxand (i32-vec-ref fscr 286) 31) 9) (fx>= (i32-vec-ref fscr 285) 32768)
+           (fx= (fxand (i32-vec-ref fscr 301) 35) 0) (fx>= (i32-vec-ref fscr 281) 2)
+           (not (fx= (i32-vec-ref fscr 282) 0))
+           (fx= (fx+ (fx+ q (i32-vec-ref fscr 284)) 1) (i32-vec-ref fscr 308))
+           (fx= (byte s (fx+ q (i32-vec-ref fscr 284))) 0))))
+
+  ;; Whether a lookahead may parse the following block at all, before any workspace slot changes hands.
+  (def- wksp-pair-next? ((s str) (fscr (&i32-vec 320))) -> bool
+    (let ((end (i32-vec-ref fscr 308)) (send (i32-vec-ref fscr 290)))
+      (and (fx= (i32-vec-ref fscr 287) 0) (wksp-pair-current? s fscr) (fx<= (fx+ end 3) send)
+           (let* ((word (if (fx<= (fx+ end 4) send) (fxand (bytes-u32-at s end) 16777215) (b/le s end 3)))
+                  (bkind (fxand (fxshr word 1) 3)) (n2 (fxshr word 3))
+                  (max (b/min-size (i32-vec-ref fscr 298) 131072)))
+             (and (fx= bkind 2)
+                  (fx= (seq/validate-block-header bkind n2 max (i32-vec-ref fscr 299)
+                                                  (fx+ (fx+ end 3) n2) send) 0))))))
+
   ;; Stage D1: decodes literals into `dst[lbase..lbase+k)` while `htab`/`htab2` are hot in L1D (before `ftab` build).
+  ;; The one-block cache counts only while the pair-pending flag stands, and this stage clears the trailer
+  ;; before any fresh decode, so a stamp left over from an earlier frame -- even one a direct
+  ;; `zctx-wksp-step!` caller never finalized -- can never be mistaken for work done here. A standing
+  ;; pair plan (`fscr[270] == 1`, written by the pair stages and cleared by prep) decodes both sections.
   (def wksp-decode-lits! ((s str) (ent (? seq/Entropy)) (fscr (&i32-vec 320))
                           (htab (&i32-vec 2048)) (htab2 (&i32-vec 2048)) (dst !u8-vec)) -> !u8-vec
-    (let* ((q (i32-vec-ref fscr 289)) (o (i32-vec-ref fscr 291))
-           (bf (i32-vec-ref fscr 301)) (lbase (i32-vec-ref fscr 310))
-           (k (i32-vec-ref fscr 285)) (hs (fxand (i32-vec-ref fscr 286) 31))
-           ((out1 !u8-vec) (seq/ensure-u8-room dst o (fx+ (fx- lbase o) (fx+ k 256)))))
-      (if (fx= (fxand bf 3) 0)
-        (h/decode-literals-into-at-wksp s (i32-vec-ref fscr 281) (i32-vec-ref fscr 282)
-                                        (fx+ q (i32-vec-ref fscr 283)) (fx+ q (i32-vec-ref fscr 284))
-                                        k hs htab htab2 lbase out1)
-        (seq/decode-lits-borrow s (i32-vec-ref fscr 281) (i32-vec-ref fscr 282)
-                                (fx+ q (i32-vec-ref fscr 283)) (fx+ q (i32-vec-ref fscr 284))
-                                k hs bf ent htab htab2 lbase out1))))
+    (let* ((q (i32-vec-ref fscr 289))
+           (o (i32-vec-ref fscr 291))
+           (lbase (i32-vec-ref fscr 310))
+           (k (i32-vec-ref fscr 285))
+           ((out1 !u8-vec) (seq/ensure-u8-room dst o (fx+ (fx- lbase o) (fx+ k 256))))
+           (u (u8-vec-len out1))
+           (base (if (fx>= u 256) (u8-vec-u32-at out1 (fx- u 180)) -1)))
+      (if (and (fx= (i32-vec-ref fscr 287) 1) (fx>= u 256)
+               (fx= (u8-vec-u32-at out1 (fx- u 192)) 1515871058)
+               (fx= (u8-vec-u32-at out1 (fx- u 188)) q) (fx= (u8-vec-u32-at out1 (fx- u 184)) k)
+               (fx>= base 0) (fx<= (fx+ base k) (fx- u 256)))
+        (let (((d1 !u8-vec) (u8-vec-set-u32 out1 (fx- u 192) 0)))
+          (if (fx= base lbase) d1 (u8-vec-copy d1 lbase d1 base k)))
+        (let (((out2 !u8-vec) (if (fx>= u 256) (u8-vec-set-u32 out1 (fx- u 192) 0) out1)))
+          (if (fx= (i32-vec-ref fscr 270) 1)
+            (wksp-decode-pair! s ent fscr htab htab2 out2)
+            (wksp-lits-single s ent fscr htab htab2 out2))))))
 
   ;; Parses RFC 8878 variable-length sequence count into `count | ((qs - p) << 28)` (`-1` on truncated header; `0` closures).
   (def- seq-count-packed ((s str) (p i64) (end i64)) -> i64
@@ -289,8 +337,10 @@
           (t -1)))))
 
   ;; Stage D2: validates literal decode result and parses sequence count + LL/OF/ML FSE headers into `fscr`.
-  (def wksp-parse-seq-hdr! ((s str) (dst &u8-vec) (fscr (!i32-vec 320))) -> (!i32-vec 320)
-    (let* ((cf (i32-vec-ref fscr 293)) (bf (i32-vec-ref fscr 301))
+  (def wksp-parse-seq-hdr! ((s str) (dst &u8-vec) (fscr0 (!i32-vec 320))) -> (!i32-vec 320)
+    ;; The literal stage has already spent or refused both, so neither survives into sequence state.
+    (let* (((fscr (!i32-vec 320)) (i32-vec-set (i32-vec-set fscr0 287 0) 270 0))
+           (cf (i32-vec-ref fscr 293)) (bf (i32-vec-ref fscr 301))
            (cf1 (if (fx> (fxand bf 16) 0) 2 cf)))
       (if (fx= (u8-vec-len dst) 0)
         (wksp-fail fscr 10 cf1)
@@ -435,6 +485,22 @@
                           (wksp-prep-at! s dst (i32-vec-ref fnx 289) no fnx)
                           fnx)))))))))))
 
+  ;; Prepares the block after a literal-only one, then sets the pair-pending flag only when the prepared
+  ;; block is the one the trailer describes. `wksp-decode-lits!` cleared that trailer before decoding,
+  ;; so a stamp standing here was written by the block that just finished and by nothing else.
+  (def- wksp-commit-pair! ((s str) (dst &u8-vec) (bend i64) (no i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (let* ((u (u8-vec-len dst))
+           (magic (if (fx>= u 256) (u8-vec-u32-at dst (fx- u 192)) 0))
+           (tq (if (fx>= u 256) (u8-vec-u32-at dst (fx- u 188)) -1))
+           (tk (if (fx>= u 256) (u8-vec-u32-at dst (fx- u 184)) -1))
+           (base (if (fx>= u 256) (u8-vec-u32-at dst (fx- u 180)) -1))
+           ((fs1 (!i32-vec 320)) (wksp-prep-at! s dst bend no fscr)))
+      (if (and (fx= magic 1515871058) (fx= (i32-vec-ref fs1 288) 2)
+               (fx= tq (i32-vec-ref fs1 289)) (fx= tk (i32-vec-ref fs1 285))
+               (fx>= base 0) (fx<= (fx+ base tk) (fx- u 256)))
+        (i32-vec-set fs1 287 1)
+        fs1)))
+
   ;; Fused commit + next-block prep stage keeping `(bend, no, ra, rc, rd)` in registers across multi-block frames.
   (def wksp-commit-and-prep! ((s str) (dict-id i64) (ent (? seq/Entropy))
                               (dst &u8-vec) (fscr (!i32-vec 320))) -> (!i32-vec 320)
@@ -454,14 +520,18 @@
                                    (i32-vec-set (i32-vec-set (i32-vec-set fscr 304 ra) 305 rc) 306 rd))
                     (wksp-finish-frame! s dict-id ent dst bend no fscr)))))
             (let ((no (fx+ (i32-vec-ref fscr 291) (i32-vec-ref fscr 285))))
-              (if (fx= (fxand bf 32) 0)
-                (wksp-prep-at! s dst bend no fscr)
-                (wksp-finish-frame! s dict-id ent dst bend no fscr))))))))
+              (cond ((not (fx= (fxand bf 32) 0)) (wksp-finish-frame! s dict-id ent dst bend no fscr))
+                    ((fx= st 4) (wksp-commit-pair! s dst bend no fscr))
+                    (t (wksp-prep-at! s dst bend no fscr)))))))))
 
   ;; Finalizes `dst` trailer for `z/Dictionary` callers (`mf-stamp` on `status == -1`, cold `> 1 GiB` fallback on `-2`).
+  ;; It clears the pair trailer on every path, so even a call in mid-stream leaves nothing a later decode
+  ;; could trust; on the runner's paths the pending flag is already down, since done, failed and the cold
+  ;; fallback each cleared it.
   (def wksp-finalize-dict-range! ((dst !u8-vec) (fscr (&i32-vec 320)) (s str) (start i64) (send i64)
                                   (dict z/Dictionary) (output-limit i64) (window-limit i64)) -> !u8-vec
-    (let ((st (i32-vec-ref fscr 288)))
+    (let* ((st (i32-vec-ref fscr 288)) (u (u8-vec-len dst))
+           ((dst !u8-vec) (if (fx>= u 256) (u8-vec-set-u32 dst (fx- u 192) 0) dst)))
       (cond
         ((fx= st -1) (seq/mf-stamp dst (i32-vec-ref fscr 291) (i32-vec-ref fscr 315) (i32-vec-ref fscr 293)))
         ((fx= st -2) (z/decompress-prepared-range-into-u8! dst s start send dict output-limit window-limit))
@@ -582,7 +652,9 @@
           (s-prp (sym "zstd_wksp/wksp-prep-block!")) (s-ht1 (sym "zstd_wksp/wksp-build-htab!"))
           (s-ht2 (sym "zstd_wksp/wksp-build-htab2!")) (s-lit (sym "zstd_wksp/wksp-decode-lits!"))
           (s-shd (sym "zstd_wksp/wksp-parse-seq-hdr!")) (s-ftb (sym "zstd_wksp/wksp-build-ftab!"))
-          (s-exe (sym "zstd_wksp/wksp-exec-seqs!")) (s-cap (sym "zstd_wksp/wksp-commit-and-prep!")))
+          (s-exe (sym "zstd_wksp/wksp-exec-seqs!")) (s-cap (sym "zstd_wksp/wksp-commit-and-prep!"))
+          (s-psv (sym "zstd_wksp/wksp-pair-save!")) (s-ppa (sym "zstd_wksp/wksp-pair-parse!"))
+          (s-ptb (sym "zstd_wksp/wksp-pair-table!")) (s-prs (sym "zstd_wksp/wksp-pair-restore!")))
       `(let* ((s# ,s-in) (dc# ,dc-in) (did# (,f-did dc#)) (ds# (,f-dc dc#)) (du# (,f-du8 dc#))
               (hd# (or (not (fx= did# 0)) (fx> (u8-vec-len du#) 0) (fx> (len ds#) 0)))
               (en# (if hd# (,f-ent dc#) nil))
@@ -591,15 +663,20 @@
               (hs1# (i32-vec-ref fs1# 286))
               ((ht1# (!i32-vec 2048)) (if (and c1# (fx> (fxand hs1# 32) 0)) (,s-ht1 fs1# ,htab-in) ,htab-in))
               ((ht2# (!i32-vec 2048)) (if (and c1# (fx> (fxand hs1# 64) 0)) (,s-ht2 fs1# en# ht1# ,htab2-in) ,htab2-in))
-              ((d1# !u8-vec) (if c1# (,s-lit s# en# fs1# ht1# ht2# ,dst-in) ,dst-in))
-              ((fs2# (!i32-vec 320)) (if c1# (,s-shd s# d1# fs1#) fs1#))
+              (p1# (and c1# (fx= (i32-vec-ref fs1# 287) 0) (fx>= (i32-vec-ref fs1# 285) 32768)))
+              ((ht2s# (!i32-vec 2048)) (if p1# (,s-psv s# fs1# ht2#) ht2#))
+              ((fsp# (!i32-vec 320)) (if p1# (,s-ppa s# ,dst-in fs1#) fs1#))
+              ((ht2b# (!i32-vec 2048)) (if p1# (,s-ptb fsp# ht2s#) ht2s#))
+              ((fsr# (!i32-vec 320)) (if p1# (,s-prs ht2b# fsp#) fsp#))
+              ((d1# !u8-vec) (if c1# (,s-lit s# en# fsr# ht1# ht2b# ,dst-in) ,dst-in))
+              ((fs2# (!i32-vec 320)) (if c1# (,s-shd s# d1# fsr#) fsr#))
               ((ft1# (!i64-vec 1280)) (if (and (fx= (i32-vec-ref fs2# 288) 2) (fx> (fxand (i32-vec-ref fs2# 301) 256) 0))
                                         (,s-ftb en# fs2# ,ftab-in)
                                         ,ftab-in))
               ((d2# !u8-vec) (,s-exe s# ds# du# en# fs2# ft1# d1#))
               ((,fscr-out (!i32-vec 320)) (,s-cap s# did# en# d2# fs2#))
               ((,dst-out !u8-vec) d2#) ((,ftab-out (!i64-vec 1280)) ft1#)
-              ((,htab-out (!i32-vec 2048)) ht1#) ((,htab2-out (!i32-vec 2048)) ht2#))
+              ((,htab-out (!i32-vec 2048)) ht1#) ((,htab2-out (!i32-vec 2048)) ht2b#))
          ,body)))
 
   ;; Defines a zero-allocation self-tail-recursive runner holding `(dst, ftab, fscr, htab, htab2)` across blocks and frames.
@@ -656,4 +733,87 @@
                             ,(mk-cont s-df ftab `(if act# ,fscr (,f-opn ,fscr ,s-ex ,st-ex ,en-ex ,s-dc ,ol-ex ,wl-ex)) htab htab2))))))))
       (if (null effects)
         `(def- ,fn-name ,full-params -> ,ret-ty ,body)
-        `(def- ,fn-name ,full-params -> ,ret-ty ,effects ,body)))))
+        `(def- ,fn-name ,full-params -> ,ret-ty ,effects ,body))))
+
+  ;; Stamps the one-block literal cache in trailer slack beyond every sequence exit field.
+  (def- wksp-pair-stamp ((dst !u8-vec) (q i64) (k i64) (base i64)) -> !u8-vec
+    (let* ((u (u8-vec-len dst))
+           ((d1 !u8-vec) (u8-vec-set-u32 dst (fx- u 192) 1515871058))
+           ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx- u 188) q))
+           ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx- u 184) k)))
+      (u8-vec-set-u32 d3 (fx- u 180) base)))
+
+  ;; Copy loop behind `wksp-pair-save!`, forty-three slots at most.
+  (def- wksp-pair-save-loop ((fscr (&i32-vec 320)) (i i64) (htab2 (!i32-vec 2048))) -> (!i32-vec 2048)
+    (if (fx>= i 43) htab2
+      (wksp-pair-save-loop fscr (fx+ i 1) (i32-vec-set htab2 (fx+ 1024 i) (i32-vec-ref fscr (fx+ 277 i))))))
+
+  ;; Stage C3: parks `fscr[277..320)` -- the Huffman result, the literal header and every persistent slot --
+  ;; in `htab2[1024..1067)` when a lookahead will parse into `fscr` itself. A depth-9 table fills only
+  ;; `htab2[0..512)`, and the current block has no fused table, so neither side can touch the other.
+  (def wksp-pair-save! ((s str) (fscr (&i32-vec 320)) (htab2 (!i32-vec 2048))) -> (!i32-vec 2048)
+    (if (wksp-pair-next? s fscr) (wksp-pair-save-loop fscr 0 htab2) htab2))
+
+  ;; Stage C4: parses the following literal header into `fscr` itself and records the plan in `fscr[270..276)`
+  ;; (`1` ready with position, count, base and stream bounds, `2` parsed and refused, `0` never parsed).
+  ;; Those slots are sequence scratch, which a literal-only block has not touched and the sequence stage
+  ;; clears before reading. Everything below `277` is header or sequence scratch in the same position --
+  ;; repeat tables live in `ftab` and their logs wait with the parked slots -- so the parse allocates
+  ;; nothing even when its weight table reaches `fscr[320)`.
+  (def wksp-pair-parse! ((s str) (dst &u8-vec) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (if (not (wksp-pair-next? s fscr))
+      (i32-vec-set fscr 270 0)
+      (let* ((o (i32-vec-ref fscr 291)) (send (i32-vec-ref fscr 290))
+             (k (i32-vec-ref fscr 285)) (hs (fxand (i32-vec-ref fscr 286) 31))
+             (end (i32-vec-ref fscr 308)) (acap (i32-vec-ref fscr 300))
+             (word (if (fx<= (fx+ end 4) send) (fxand (bytes-u32-at s end) 16777215) (b/le s end 3)))
+             (n2 (fxshr word 3)) (q2 (fx+ end 3)) (end2 (fx+ q2 n2))
+             (max (b/min-size (i32-vec-ref fscr 298) 131072))
+             ((fs2 (!i32-vec 320)) (h/parse-literals-hdr-wksp s q2 end2 hs 131072 fscr))
+             (k2 (h/wksp-lit-len fs2)) (hs2 (h/wksp-hstate fs2))
+             (dstart2 (h/wksp-dstart fs2)) (start2 (fx+ q2 (h/wksp-dr fs2))))
+        (if (or (not (fx= (h/wksp-err-code fs2) 0)) (not (fx= (h/wksp-kind fs2) 2))
+                (fx= (h/wksp-fmt fs2) 0) (not (fx= (fxand hs2 31) 9)) (fx< k2 32768)
+                (fx> k2 (fx+ k (fxshr k 1))) (fx> k (fx+ k2 (fxshr k2 1))))
+          (i32-vec-set fs2 270 2)
+          (let* ((o2 (fx+ o k))
+                 (cap2 (b/min-size (fx+ o2 max) acap))
+                 (lbase2 (seq/choose-lbase o2 cap2 k2 s start2 end2 (u8-vec-len dst))))
+            (if (fx> k2 (fx- cap2 o2))
+              (i32-vec-set fs2 270 2)
+              (i32-vec-set (i32-vec-set (set4 fs2 270 1 271 q2 272 k2 273 lbase2) 274 dstart2) 275 start2)))))))
+
+  ;; Stage C5: builds the following block's depth-9 table in `htab2[0..512)`, below the parked slots.
+  (def wksp-pair-table! ((fscr (&i32-vec 320)) (htab2 (!i32-vec 2048))) -> (!i32-vec 2048)
+    (if (fx= (i32-vec-ref fscr 270) 1) (h/build-huff-tab-wksp fscr htab2) htab2))
+
+  ;; Copy loop behind `wksp-pair-restore!`.
+  (def- wksp-pair-restore-loop ((htab2 (&i32-vec 2048)) (i i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (if (fx>= i 43) fscr
+      (wksp-pair-restore-loop htab2 (fx+ i 1) (i32-vec-set fscr (fx+ 277 i) (i32-vec-ref htab2 (fx+ 1024 i))))))
+
+  ;; Stage C6: puts `fscr[277..320)` back exactly as stage C3 found it whenever a lookahead parsed,
+  ;; whether the plan stands or was refused, so a weight parse into persistent state leaves no trace.
+  (def wksp-pair-restore! ((htab2 (&i32-vec 2048)) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (if (fx= (i32-vec-ref fscr 270) 0) fscr (wksp-pair-restore-loop htab2 0 fscr)))
+
+  ;; Decodes both sections under a standing pair plan, falling back to the current block alone on any
+  ;; malformation, which keeps error reporting on the ordinary single-block path and in block order.
+  ;; A pair never grows `dst`: the literal stage has already ensured the current block's room, and the
+  ;; lookahead only runs when that same buffer also holds the following section and its trailer. That
+  ;; keeps a caller's capacity policy intact instead of doubling a buffer that was already sufficient.
+  (def- wksp-decode-pair! ((s str) (ent (? seq/Entropy)) (fscr (&i32-vec 320))
+                           (htab (&i32-vec 2048)) (htab2 (&i32-vec 2048)) (dst !u8-vec)) -> !u8-vec
+    (let* ((q (i32-vec-ref fscr 289))
+           (lbase (i32-vec-ref fscr 310)) (k (i32-vec-ref fscr 285))
+           (start (fx+ q (i32-vec-ref fscr 284)))
+           (q2 (i32-vec-ref fscr 271)) (k2 (i32-vec-ref fscr 272)) (lbase2 (i32-vec-ref fscr 273))
+           (need0 (let ((a (fx+ lbase k)) (b2 (fx+ lbase2 k2))) (if (fx> a b2) a b2))))
+      (if (fx> need0 (fx- (u8-vec-len dst) 256))
+        (wksp-lits-single s ent fscr htab htab2 dst)
+        (let (((d2 !u8-vec) (h/decode-literals-pair-d9
+                             s (fx+ q (i32-vec-ref fscr 283)) start k htab lbase
+                             (fx+ q2 (i32-vec-ref fscr 274)) (i32-vec-ref fscr 275) k2 htab2 lbase2 dst)))
+          (if (fx= (u8-vec-u32-at d2 (fx- (u8-vec-len d2) 176)) 1)
+            (wksp-pair-stamp d2 q2 k2 lbase2)
+            (wksp-lits-single s ent fscr htab htab2 d2)))))))
