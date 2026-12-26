@@ -63,7 +63,7 @@
       (let (((buf1 !u8-vec) (fill-card-row buf w h y 0 r0 g0 b0 r1 g1 b1)))
         (fill-card-rows buf1 w h (fx+ y 1) r0 g0 b0 r1 g1 b1))))
 
-  ;; Generate one bundled RGB PNG card asset via pure-Alien lib/png.
+  ;; Generate one bundled RGB PNG card asset via pure-Alien lib/image_mods/png.
   (def- write-card-png ((tag str) (dst str) (r0 i64) (g0 i64) (b0 i64)
                         (r1 i64) (g1 i64) (b1 i64)) -> bool (!fs !try)
     (let* ((w 160) (h 104)

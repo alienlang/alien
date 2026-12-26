@@ -678,7 +678,7 @@
           ((fx<= pb pc) b)
           (t c))))
 
-;; Fast t3 Paeth formula matching lib/png_enc.aln.
+;; Fast t3 Paeth formula matching lib/image_mods/png_enc.aln.
 (def- fast-paeth ((a i64) (b i64) (c i64)) -> i64
   (let* ((a-lo (fx<= a b)) (lo (if a-lo a b)) (hi (if a-lo b a))
          (t3 (fx- (fx* c 3) (fx+ a b))))
@@ -1962,7 +1962,7 @@
 (def- str->u8-vec-loop ((s str) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
   (if (fx>= i n) out (str->u8-vec-loop s (fx+ i 1) n (u8-vec-set out i (byte s i)))))
 
-;; Helper: encode 1x1 RGBA8 via `png_checked/png-encode-1x1-rgba-into` into 0xAA buffer and decode via `lib/png.aln`.
+;; Helper: encode 1x1 RGBA8 via `png_checked/png-encode-1x1-rgba-into` into 0xAA buffer and decode via `lib/image_mods/png.aln`.
 (def- check-1x1-checked-interop ((r i64) (g i64) (b i64) (a i64)) -> bool
   (let* ((raw (pngc/png-encode-1x1-rgba-into r g b a (u8-vec-make 73 170) 0))
          (s (bytes-from-tvec raw 0 73)))
@@ -1979,7 +1979,7 @@
               (fx= (u8-vec-ref px 2) b) (fx= (u8-vec-ref px 3) a))))
       (_ nil))))
 
-;; Verifies real round-trip interop between `lib/png_checked.aln` and `lib/png.aln` in both directions.
+;; Verifies real round-trip interop between `lib/png_checked.aln` and `lib/image_mods/png.aln` in both directions.
 (def- test-png-checked-interop () -> bool
   (let* ((ok-00 (check-1x1-checked-interop 0 0 0 0))
          (ok-ff (check-1x1-checked-interop 255 255 255 255))
@@ -1999,7 +1999,7 @@
                         (fx= (i64-vec-ref m 5) 0) (fx= (i64-vec-ref m 6) 63))))
                 (_ nil)))
              (_ nil)))
-         ;; Interlaced Adam7 PNG round-trip: validate with lib/png_checked.aln and decode with lib/png.aln
+         ;; Interlaced Adam7 PNG round-trip: validate with lib/png_checked.aln and decode with lib/image_mods/png.aln
          (a7-raw (bytes-of (list 0 1 0 3 0 7 9 0 2 0 8 0 4 5 6) (strbuf-new 15)))
          (a7-bs (cat (png-sig)
                      (mk-chunk "IHDR" (mk-ihdr 3 3 8 0 1))

@@ -2,7 +2,7 @@
 ;;; & 1x1 baseline grayscale encoder test suite:
 ;;;   - all 14 error codes (-1 .. -14) and exact boundary accepts,
 ;;;   - 0xAA-filled encoder buffer untouched on -14,
-;;;   - bit-exact lib/jpeg.aln decode interop on ALL 256 grayscale values (0..255),
+;;;   - bit-exact lib/image_mods/jpeg.aln decode interop on ALL 256 grayscale values (0..255),
 ;;;   - multi-scan progressive SOF2, DRI + RST0..RST7 wrap-around, 0xFF 0x00 stuffing,
 ;;;     JFIF APP0 + Exif APP1 + COM metadata budget, 4:2:0 YCbCr, CMYK, 12-bit, MJPEG,
 ;;;   - zero-alloc steady-state GC delta probe & throughput probe.
@@ -94,7 +94,7 @@
          ((b1 !u8-vec) (u8-vec-set (u8-vec-set b 0 255) 1 marker)))
     (u8-vec-set (u8-vec-set b1 2 (fx/ sl 256)) 3 (fxmod sl 256))))
 
-;; 1. Verify all 256 grayscale values (0..255) encode, validate, and decode bit-exact via lib/jpeg.aln!
+;; 1. Verify all 256 grayscale values (0..255) encode, validate, and decode bit-exact via lib/image_mods/jpeg.aln!
 (def- interop-gray-loop ((g i64)) -> bool
   (if (fx> g 255)
     t
@@ -134,7 +134,7 @@
 (def- str-to-u8 ((s str)) -> u8-vec
   (let ((n (len s))) (str-to-u8-loop s (u8-vec-make n 0) 0 n)))
 
-;; Bidirectional interop: lib/jpeg_enc.aln -> lib/jpeg_checked.aln on 8x8 gray, 16x16 RGB, 17x13 RGB.
+;; Bidirectional interop: lib/image_mods/jpeg_enc.aln -> lib/jpeg_checked.aln on 8x8 gray, 16x16 RGB, 17x13 RGB.
 (def- check-jenc-interop ((w i64) (h i64) (ch i64) (q i64)) -> bool
   (let ((raw (mk-pattern-u8 w h ch)))
     (match (jenc/jpeg-encode-u8 raw w h ch q)

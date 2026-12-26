@@ -27,15 +27,15 @@ AD_ENG_SRCS := ad_cuda_ffi.aln ad_json_strict.aln ad_validate.aln ad_safetensors
 ALN_LIB_DEPS := $(ALIEN_LIB)/deflate_dp.aln $(ALIEN_LIB)/deflate_enc.aln \
                 $(ALIEN_LIB)/deflate_enc_ext.aln $(ALIEN_LIB)/deflate_huff.aln \
                 $(ALIEN_LIB)/deflate_l1.aln $(ALIEN_LIB)/image.aln \
-                $(ALIEN_LIB)/image_ops.aln $(ALIEN_LIB)/image_pnm.aln \
+                $(ALIEN_LIB)/image_mods/image_ops.aln $(ALIEN_LIB)/image_mods/image_pnm.aln \
                 $(ALIEN_LIB)/json.aln $(ALIEN_LIB)/json_scan.aln \
                 $(ALIEN_LIB)/media_d4_buf.aln $(ALIEN_LIB)/media_exif_geom.aln \
                 $(ALIEN_LIB)/media_geom.aln $(ALIEN_LIB)/ml/bin_codec.aln \
                 $(ALIEN_LIB)/ml/math_pure.aln $(ALIEN_LIB)/ml/num.aln \
-                $(ALIEN_LIB)/png.aln $(ALIEN_LIB)/png_decode.aln \
-                $(ALIEN_LIB)/png_enc.aln $(ALIEN_LIB)/png_filter.aln \
-                $(ALIEN_LIB)/png_geom.aln $(ALIEN_LIB)/png_unfilter.aln \
-                $(ALIEN_LIB)/png_zlib.aln $(ALIEN_LIB)/result.aln $(ALIEN_LIB)/str.aln
+                $(ALIEN_LIB)/image_mods/png.aln $(ALIEN_LIB)/image_mods/png_decode.aln \
+                $(ALIEN_LIB)/image_mods/png_enc.aln $(ALIEN_LIB)/image_mods/png_filter.aln \
+                $(ALIEN_LIB)/image_mods/png_geom.aln $(ALIEN_LIB)/image_mods/png_unfilter.aln \
+                $(ALIEN_LIB)/image_mods/png_zlib.aln $(ALIEN_LIB)/result.aln $(ALIEN_LIB)/str.aln
 
 ALN_SRCS := diff_slab.aln diff_scheduler.aln diff_ffi.aln \
             diff_unicode_tables.aln diff_tokenizer_clip.aln diff_tokenizer_t5.aln diff_cli.aln \

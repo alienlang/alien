@@ -4,7 +4,7 @@
 ;;; Renders live AlienBrowser frames directly through lib/browser/web_engine (including real JS-DOM
 ;;; script & click execution via web-load-page/web-click-page and real monotonic render timings via
 ;;; sys-time-ns) with bundled TrueType fonts across Obsidian Bioluminescence (Dark) and Glacial
-;;; Porcelain (Light) scenes, encodes docs/assets/alien-browser-showcase.gif via lib/gif_encode,
+;;; Porcelain (Light) scenes, encodes docs/assets/alien-browser-showcase.gif via lib/image_mods/gif_encode,
 ;;; and enforces fail-closed GIF89a/NETSCAPE2.0-infinite-loop/EOF-trailer/dims/frames/size via --check.
 
 (import result :as res)

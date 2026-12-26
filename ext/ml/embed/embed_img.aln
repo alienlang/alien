@@ -1,6 +1,6 @@
 ;;; ./ext/ml/embed/embed_img.aln
 ;;; Pure-.aln JPEG & WebP Decode + Resize Pipeline (zero Python, zero PIL GIL).
-;;; Built directly on Alien stdlib lib/jpeg.aln, lib/jpeg_thumb.aln, lib/webp.aln, lib/image_ops.aln.
+;;; Built directly on Alien stdlib lib/image_mods/jpeg.aln, lib/image_mods/jpeg_thumb.aln, lib/webp_mods/webp.aln, lib/image_mods/image_ops.aln.
 
 (module embed_img
   (export DecodedRgb make-decodedrgb decodedrgb-w decodedrgb-h decodedrgb-rgb

@@ -464,7 +464,7 @@
     (let ((k (u8-vec-ref lens i)))
       (indep-hist lens (fx+ i 1) n (i64-vec-set cnt k (fx+ (i64-vec-ref cnt k) 1))))))
 
-;; Checks Kraft sum and sums exact adaptive 2-level table size independently of lib/webp_huffman.
+;; Checks Kraft sum and sums exact adaptive 2-level table size independently of lib/webp_mods/webp_huffman.
 (def- indep-kraft ((cnt i64-vec) (len0 i64) (first i64) (last i64) (starts !i64-vec)) -> i64
   (if (fx= len0 16)
     (cond

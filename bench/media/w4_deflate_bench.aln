@@ -117,7 +117,7 @@
         (parse-idat s nx (strbuf-push-slice! acc s (fx+ pos 8) (fx+ (fx+ pos 8) ln)))
         (parse-idat s nx acc)))))
 
-;; Computes exact expected PNG scanline bytes from IHDR (matching lib/png_zlib.aln cap).
+;; Computes exact expected PNG scanline bytes from IHDR (matching lib/image_mods/png_zlib.aln cap).
 (def- png-ihdr-expected ((s str)) -> i64
   (let* ((w (bytes-u32be-at s 16))
          (h (bytes-u32be-at s 20))

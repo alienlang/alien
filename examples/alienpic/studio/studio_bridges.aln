@@ -18,7 +18,7 @@
 ;;;                   Comp, AND certified zero-alloc neural RNN-VAD (`W7`/`W10b_full`) across all 4
 ;;;                   backends: C11 + audited Wasm32 + Direct AArch64 NEON + Direct x86-64 AVX2/FMA ELF64!
 ;;;   5. mobile_media (touch.bridge.media.v1): decodes real examples/alienpic/assets/photos/europa/photo_0.jpg via
-;;;                   pure-Alien lib/jpeg.aln, resizes 64x64 RGBA + 32x32 crop, staged RFC 9649 VP8L
+;;;                   pure-Alien lib/image_mods/jpeg.aln, resizes 64x64 RGBA + 32x32 crop, staged RFC 9649 VP8L
 ;;;                   preset 0/4 pixel-exact round-trip, AND Wave 5 33-point 3D tetrahedral LUT grading
 ;;;                   (`media_lut`) + exact integer camera filters (`media_filter`) over `media_frame`!
 ;;;

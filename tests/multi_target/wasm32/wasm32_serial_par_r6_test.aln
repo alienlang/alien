@@ -3,7 +3,7 @@
 ;;; Verifies R6 wasm32 single-threaded serial lowering of pure parallelism builtins (pmap-vec, pfold,
 ;;; par-let / __xa_par_run, future / force / futurep), exact bit-for-bit parity vs x86-64 -O2
 ;;; (including non-associative pfold reduction trees, error semantics, GC64K & gc-stress, and
-;;; zero native thread-pool symbols), and end-to-end lib/jpeg + lib/image + lib/image_ops decoding
+;;; zero native thread-pool symbols), and end-to-end lib/image_mods/jpeg + lib/image + lib/image_mods/image_ops decoding
 ;;; and bilinear resize on both wasm32-wasi -O2 and wasm32-web -O2.
 
 (import sh :as sh)
