@@ -477,7 +477,7 @@
 (def- gen-log-total ((i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
     (let* ((st (if (fx= (fxmod i 19) 0) "503" "200"))
-           (rec (cat "ts=" (str i) " level=info service=api-gateway path=/v1/users/" (str (fxmod i 400))
+           (rec (cat "ts=" (str i) " level=info service=api-gateway path=/v1/nodes/" (str (fxmod i 400))
                      "/profile status=" st " lat=" (str (fxmod (fx* i 13) 250)) " region=us-east\n")))
       (gen-log-total (fx+ i 1) n (strbuf-push-str! sb rec)))))
 
