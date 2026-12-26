@@ -371,8 +371,8 @@
   (defmacro jerr-b () `(values nil "template: output byte budget exceeded" 0))
   ;; Shared 3-tuple JSON step-budget error macro.
   (defmacro jerr-s () `(values nil "template: render step budget exceeded" 0))
-  ;; Shared 6-tuple JSON string encoder error macro.
-  (defmacro jstr-err (msg) `(values -1 ,msg "" 0 0 0))
+  ;; Shared 4-tuple JSON string planner error macro.
+  (defmacro jstr-err (msg) `(values -1 ,msg 0 0))
   ;; Shared 5-tuple span-filters bail/error macro.
   (defmacro sf-ret (st) `(values ,st "" 0 0 0))
   ;; Shared 6-tuple run-filters error macro.
@@ -486,14 +486,20 @@
             (__t2 (fx+ (fxxor (fxor __lo7 33686018) 1044266558) __c7f)))
        (fxand (fxxor (fxor (fxand (fxand __t0 __t1) __t2) __w) -1) 2155905152)))
 
-  ;; Carry-free 8B u64 SWAR scanner finding next attribute-special byte in s[i..n), or n when clean (overlapping n-8 tail).
+  ;; Carry-free 16B/8B SWAR loop finding next attribute special byte in s[i..n), or n when clean.
   (def- scan-attr-swar ((s str) (i i64) (n i64)) -> i64
     (cond
+      ((fx<= 16 (fx- n i))
+       (let ((m0 (swar-attr-mask (bytes-u64-at s i))))
+         (if (not (u64= m0 0)) (fx+ i (fxshr (i64-ctz m0) 3))
+           (let ((m1 (swar-attr-mask (bytes-u64-at s (fx+ i 8)))))
+             (if (not (u64= m1 0)) (fx+ (fx+ i 8) (fxshr (i64-ctz m1) 3))
+               (scan-attr-swar s (fx+ i 16) n))))))
       ((fx<= 8 (fx- n i))
        (let ((m (swar-attr-mask (bytes-u64-at s i))))
          (if (not (u64= m 0)) (fx+ i (fxshr (i64-ctz m) 3))
            (let ((nx (fx+ i 8)))
-             (if (fx>= nx n) n (scan-attr-swar s (if (fx<= 8 (fx- n nx)) nx (fx- n 8)) n))))))
+             (if (fx>= nx n) n (scan-attr-swar s (fx- n 8) n))))))
       ((fx< i n)
        (let ((b (byte s i)))
          (if (and (fx< b 128) (or (fx<= b 32) (fx= b 34) (fx= b 38) (fx= b 39) (fx= b 47)
@@ -518,14 +524,23 @@
          (if (and (fx>= b 34) (fx<= b 62) (fx= (fxand (fxshr 335544369 (fx- b 34)) 1) 1)) i (find-html-swar s (fx+ i 1) n))))
       (t n)))
 
-  ;; Fast HTML-special scanner over s[i..n): inline 8B/4B SWAR for short spans (< 32 B), SIMD for >= 32 B spans.
+  ;; Fast HTML-special scanner over s[i..n): inline 8B/4B SWAR for short spans (< 16 B), SIMD for >= 16 B spans.
   (def- find-html-fast ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) n)
-      ((fx< (fx- n i) 32) (find-html-swar s i n))
+      ((fx< (fx- n i) 16) (find-html-swar s i n))
       ((fx<= (string-length s) (fx+ n 256))
        (let ((p (bytes-find-html-special s i))) (if (or (fx< p 0) (fx>= p n)) n p)))
       (t (find-html-swar s i n))))
+
+  ;; Next HTML-special scanner from post-special offset i: probes one 8B SWAR word inline before calling SIMD.
+  (def- find-html-next ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx< (fx- n i) 16) (find-html-swar s i n))
+      (t (let ((m0 (swar-html-mask (bytes-u64-at s i))))
+           (if (not (u64= m0 0)) (fx+ i (fxshr (i64-ctz m0) 3))
+             (find-html-fast s (fx+ i 8) n))))))
 
   ;; Exact HTML entity length for one special byte.
   (defmacro html-rep-len (b) `(let ((__hb ,b)) (case __hb (38 5) (60 4) (62 4) (34 6) (39 5) (else (if (fx= __hb 0) 8 6)))))
@@ -533,20 +548,94 @@
   ;; Finds next HTML or attribute special byte in s[i..n) using carry-free SWAR/SIMD.
   (defmacro find-spec (s i n attr?) `(if ,attr? (scan-attr-swar ,s ,i ,n) (find-html-fast ,s ,i ,n)))
 
-  ;; Exact HTML/attr special-byte counter via carry-free 8B u64 SWAR popcnt (wrap-free bounds).
-  (def- count-spec-swar ((s str) (i i64) (n i64) (attr? bool) (acc i64)) -> i64
+  ;; Window masks hold one bit per byte (bit 8*k set iff byte k is special), so they stay below 2^57. They are read and
+  ;; narrowed with u64 operators only: no range test exists whose failure could drop a special byte.
+  ;; Special mask of the window starting at w0, keeping only bytes at or after from (w0 <= from < w0+8).
+  (defmacro win-from (m w0 from)
+    `(u64-and (u64-shr ,m 7) (fx- 144115188075855872 (fxshl 1 (fxshl (fx- ,from ,w0) 3)))))
+
+  ;; Clears the lowest set bit of a nonzero window mask.
+  (defmacro win-next (m) `(u64-and ,m (u64+ ,m 18446744073709551615)))
+
+  ;; Loads two bytes as a little-endian word.
+  (defmacro byte-pair (s i) `(fxor (byte ,s ,i) (fxshl (byte ,s (fx+ ,i 1)) 8)))
+
+  ;; Loads a 1..7 byte string as one zero-padded little-endian word (overlapping loads, never past n).
+  (def- short-word ((s str) (n i64)) -> i64
     (cond
-      ((fx<= 8 (fx- n i))
-       (let ((m (if attr? (swar-attr-mask (bytes-u64-at s i)) (swar-html-mask (bytes-u64-at s i)))))
-         (count-spec-swar s (fx+ i 8) n attr? (if (u64= m 0) acc (fx+ acc (i64-popcnt (u64->i64 (u64-shr m 7))))))))
-      ((fx>= i n) acc)
-      (t (let ((b (byte s i)))
-           (count-spec-swar s (fx+ i 1) n attr?
-             (if (if attr?
-                   (and (fx< b 128) (or (fx<= b 32) (fx= b 34) (fx= b 38) (fx= b 39) (fx= b 47)
-                                        (and (fx>= b 60) (fx<= b 62)) (fx= b 96) (fx= b 127)))
-                   (and (fx>= b 34) (fx<= b 62) (fx= (fxand (fxshr 335544369 (fx- b 34)) 1) 1)))
-               (fx+ acc 1) acc))))))
+      ((fx>= n 4) (fxor (bytes-u32-at s 0) (fxshl (bytes-u32-at s (fx- n 4)) (fxshl (fx- n 4) 3))))
+      ((fx>= n 2) (fxor (byte-pair s 0) (fxshl (byte s (fx- n 1)) (fxshl (fx- n 1) 3))))
+      (t (byte s 0))))
+
+  ;; Start of the last full window covering byte i < n, or 0 when n < 8.
+  (defmacro win-lo (i n) `(if (fx< ,n 8) 0 (min ,i (fx- ,n 8))))
+  ;; Drops the padding bytes of a window that starts at 0 and is longer than n; other masks pass unchanged.
+  (defmacro win-upto (m n) `(let ((wu--m ,m)) (if (fx< ,n 8) (u64-and wu--m (fx- (fxshl 1 (fxshl ,n 3)) 1)) wu--m)))
+  ;; Window word at w0 from win-lo; strings under 8 bytes are zero-padded.
+  (defmacro win-word (s w0 n) `(if (fx< ,n 8) (u64-or (short-word ,s ,n) 0) (bytes-u64-at ,s ,w0)))
+
+  ;; Special mask of one window word under the attribute or the text rules.
+  (defmacro spec-mask (w attr?) `(let ((sm--w ,w)) (if ,attr? (swar-attr-mask sm--w) (swar-html-mask sm--w))))
+
+  ;; Exact SWAR extra-byte count for two 8B HTML windows (w0,m0) and (w1,m1) with total special count dc.
+  (defmacro html-pair-ex (w0 m0 w1 m1 dc)
+    `(let* ((hx--a0 (u64-and (u64-shr ,m0 3) (u64-not ,w0))) (hx--b0 (u64-and (u64-shr ,m0 5) (u64-not ,w0)))
+            (hx--a1 (u64-and (u64-shr ,m1 3) (u64-not ,w1))) (hx--b1 (u64-and (u64-shr ,m1 5) (u64-not ,w1)))
+            (hx--u (u64-or (u64-or (u64-shr hx--a0 4) (u64-shr hx--b0 1)) (u64-or hx--b1 (u64-shr hx--a1 1)))))
+       (fx+ (fx* 3 ,dc) (if (u64= hx--u 0) 0 (i64-popcnt (u64->i64 hx--u))))))
+
+  ;; Exact SWAR extra-byte count for two 8B attr windows (w0,m0) and (w1,m1) with total special count dc.
+  (defmacro attr-pair-ex (w0 m0 w1 m1 dc)
+    `(let* ((ax--c7f 9187201950435737471) (ax--l0 (u64-and ,w0 ax--c7f)) (ax--l1 (u64-and ,w1 ax--c7f))
+            (ax--n0 (u64-and ,m0 (u64-not (u64+ ax--l0 ax--c7f)))) (ax--n1 (u64-and ,m1 (u64-not (u64+ ax--l1 ax--c7f))))
+            (ax--g0 (u64-and ,m0 (u64-not (u64+ (u64-xor (u64-and ax--l0 9042521604759584125) 4340410370284600380) ax--c7f))))
+            (ax--g1 (u64-and ,m1 (u64-not (u64+ (u64-xor (u64-and ax--l1 9042521604759584125) 4340410370284600380) ax--c7f))))
+            (ax--a0 (u64-and ,m0 (u64-not (u64+ (u64-xor (u64-and ax--l0 9114861777597660798) 2748926567846913574) ax--c7f))))
+            (ax--a1 (u64-and ,m1 (u64-not (u64+ (u64-xor (u64-and ax--l1 9114861777597660798) 2748926567846913574) ax--c7f))))
+            (ax--nn (u64-or (u64-shr ax--n0 7) (u64-shr ax--n1 6)))
+            (ax--gg (u64-or (u64-shr ax--g0 7) (u64-shr ax--g1 6)))
+            (ax--aa (u64-or (u64-shr ax--a0 7) (u64-shr ax--a1 6)))
+            (ax--dn (if (u64= ax--nn 0) 0 (i64-popcnt (u64->i64 ax--nn))))
+            (ax--dg (if (u64= ax--gg 0) 0 (i64-popcnt (u64->i64 ax--gg))))
+            (ax--da (if (u64= ax--aa 0) 0 (i64-popcnt (u64->i64 ax--aa)))))
+       (fx- (fx+ (fx* 5 ,dc) (fxshl ax--dn 1)) (fx+ (fxshl ax--dg 1) ax--da))))
+
+  ;; Exact SWAR extra-byte count for a masked tail window (ww, m7, mm = bit-0 mask of [i..n)) with special count dc.
+  (defmacro spec-tail-ex (ww m7 mm w0 i n attr? dc)
+    `(if ,attr?
+       (let* ((st--c7f 9187201950435737471) (st--lo (u64-and ,ww st--c7f))
+              (st--nn (win-upto (win-from (u64-and ,m7 (u64-not (u64+ st--lo st--c7f))) ,w0 ,i) ,n))
+              (st--gg (win-upto (win-from (u64-and ,m7 (u64-not (u64+ (u64-xor (u64-and st--lo 9042521604759584125) 4340410370284600380) st--c7f))) ,w0 ,i) ,n))
+              (st--aa (win-upto (win-from (u64-and ,m7 (u64-not (u64+ (u64-xor (u64-and st--lo 9114861777597660798) 2748926567846913574) st--c7f))) ,w0 ,i) ,n))
+              (st--dn (if (u64= st--nn 0) 0 (i64-popcnt (u64->i64 st--nn))))
+              (st--dg (if (u64= st--gg 0) 0 (i64-popcnt (u64->i64 st--gg))))
+              (st--da (if (u64= st--aa 0) 0 (i64-popcnt (u64->i64 st--aa)))))
+         (fx- (fx+ (fx* 5 ,dc) (fxshl st--dn 1)) (fx+ (fxshl st--dg 1) st--da)))
+       (let ((st--a (u64-and ,mm (u64-not (u64-shr ,ww 4)))) (st--b (u64-and ,mm (u64-not (u64-shr ,ww 2)))))
+         (fx+ (fx* 3 ,dc) (fx+ (i64-popcnt (u64->i64 st--a)) (i64-popcnt (u64->i64 st--b)))))))
+
+  ;; Exact HTML/attr special-byte and extra-byte counter for s[i..n): two 8B windows per step, zero strbuf-len.
+  ;; Clean HTML pairs hand over to SIMD find-html-fast; attr stays in the 16B unrolled SWAR loop.
+  (def- count-spec-swar ((s str) (i i64) (n i64) (attr? bool) (acc i64) (ex i64)) -> (values i64 i64)
+    (cond
+      ((fx<= 16 (fx- n i))
+       (let* ((w0 (bytes-u64-at s i)) (w1 (bytes-u64-at s (fx+ i 8)))
+              (m0 (spec-mask w0 attr?)) (m1 (spec-mask w1 attr?))
+              (mm (u64-or (u64-shr m0 7) (u64-shr m1 6))) (nx (fx+ i 16)))
+         (if (u64= mm 0)
+           (if attr? (count-spec-swar s nx n t acc ex)
+             (let ((q (find-html-fast s nx n)))
+               (if (fx>= q n) (values acc ex) (count-spec-swar s q n nil acc ex))))
+           (let* ((dc (i64-popcnt (u64->i64 mm)))
+                  (de (if attr? (attr-pair-ex w0 m0 w1 m1 dc) (html-pair-ex w0 m0 w1 m1 dc))))
+             (count-spec-swar s nx n attr? (fx+ acc dc) (fx+ ex de))))))
+      ((fx>= i n) (values acc ex))
+      (t (let* ((w0 (win-lo i n)) (ww (win-word s w0 n)) (m7 (spec-mask ww attr?))
+                (mm (win-upto (win-from m7 w0 i) n)))
+           (if (u64= mm 0) (count-spec-swar s (fx+ w0 8) n attr? acc ex)
+             (let* ((dc (i64-popcnt (u64->i64 mm)))
+                    (de (spec-tail-ex ww m7 mm w0 i n attr? dc)))
+               (count-spec-swar s (fx+ w0 8) n attr? (fx+ acc dc) (fx+ ex de))))))))
 
   ;; Pre-checks HTML/attr escaping budgets for s[i..n) starting at j on tight-budget/case-fold paths.
   (def- esc-budget ((s str) (i i64) (j i64) (n i64) (attr? bool) (bytes i64) (steps i64)) -> (values i64 i64 i64)
@@ -566,29 +655,52 @@
                            (j2 (find-spec s nx n attr?)))
                       (esc-budget s nx j2 n attr? (fx- b1 rl) s1)))))))))))
 
-  ;; Zero-alloc direct HTML/attr escaper into out over s[i..n) starting at special byte j (out at param 0 -> __pwf!).
-  (def- push-esc-loop! ((out !strbuf) (s str) (i i64) (j i64) (n i64) (attr? bool)) -> !strbuf
-    (let* (((o1 !strbuf) (if (fx= j i) out (strbuf-push-slice! out s i j)))
-           (b (byte s j))
-           ((o2 !strbuf)
-            (case b
-              (38 (strbuf-push-byte! (strbuf-push-u32! o1 1886216486) 59))
-              (60 (strbuf-push-u32! o1 997485606))
-              (62 (strbuf-push-u32! o1 997484326))
-              (34 (strbuf-push-u16! (strbuf-push-u32! o1 1869967654) 15220))
-              (39 (strbuf-push-byte! (strbuf-push-u32! o1 959652646) 59))
-              (else (if (fx= b 0) (strbuf-push-str! o1 "&#xfffd;")
-                      (strbuf-push-byte! (push-hex2! (strbuf-push-str! o1 "&#x") "0123456789abcdef" b) 59)))))
-           (nx (fx+ j 1)))
-      (if (fx>= nx n)
-        o2
-        (let ((j2 (find-spec s nx n attr?)))
-          (if (fx>= j2 n)
-            (strbuf-push-slice! o2 s nx n)
-            (push-esc-loop! o2 s nx j2 n attr?))))))
+  ;; Appends the clean run s[rs..i). A caller's top-level definitions can replace builtins, so clean text
+  ;; must not go through the word stores that only the entities need; 1-byte runs use strbuf-push-byte! inline.
+  (defmacro push-run! (out s rs i)
+    `(let ((pr--d (fx- ,i ,rs)))
+       (cond ((fx= pr--d 0) ,out)
+             ((fx= pr--d 1) (strbuf-push-byte! ,out (byte ,s ,rs)))
+             (t (strbuf-push-slice! ,out ,s ,rs ,i)))))
+
+  ;; Appends the HTML entity of special byte b, or its "&#xHH;" form for the other attribute specials (NUL is U+FFFD).
+  (defmacro push-entity! (out b)
+    `(let ((pe--b ,b))
+       (case pe--b
+         (60 (strbuf-push-u32! ,out 997485606))
+         (62 (strbuf-push-u32! ,out 997484326))
+         (38 (strbuf-push-byte! (strbuf-push-u32! ,out 1886216486) 59))
+         (34 (strbuf-push-u16! (strbuf-push-u32! ,out 1869967654) 15220))
+         (39 (strbuf-push-byte! (strbuf-push-u32! ,out 959652646) 59))
+         (else (if (fx= pe--b 0) (strbuf-push-str! ,out "&#xfffd;")
+                 (let* ((pe--h "0123456789abcdef")
+                        (pe--hi (byte pe--h (fxshr pe--b 4)))
+                        (pe--lo (byte pe--h (fxand pe--b 15))))
+                   (strbuf-push-u16! (strbuf-push-u32! ,out (fxor 7873318 (fxshl pe--hi 24)))
+                     (fxor pe--lo 15104))))))))
+
+  ;; Window-mask HTML/attr escaper: m marks the unescaped specials of s[w0..w0+8), s[rs..) is not yet copied.
+  ;; Every special in a window costs one mask step; a clean 8-byte window moves on to find-spec.
+  (def- push-esc-win! ((out !strbuf) (s str) (rs i64) (w0 i64) (m int) (n i64) (attr? bool)) -> !strbuf
+    (if (not (u64= m 0))
+      (let* ((p (fx+ w0 (fxshr (i64-ctz m) 3))) ((o1 !strbuf) (push-run! out s rs p)))
+        (push-esc-win! (push-entity! o1 (byte s p)) s (fx+ p 1) w0 (win-next m) n attr?))
+      (let* ((j (fx+ w0 8)) (q (if (fx>= (fx- j rs) 8) (find-spec s j n attr?) j)))
+        (if (fx>= q n) (if (fx>= rs n) out (strbuf-push-slice! out s rs n))
+          (let ((w1 (min q (fx- n 8))))
+            (push-esc-win! out s rs w1 (win-from (spec-mask (bytes-u64-at s w1) attr?) w1 q) n attr?))))))
+
+  ;; Escapes s[p..e) (e - p >= 8, s[p] special) directly via window-mask without short-string padding checks.
+  (def- push-esc-chunk! ((out !strbuf) (s str) (p i64) (e i64) (attr? bool)) -> !strbuf
+    (push-esc-win! out s p p (u64-shr (spec-mask (bytes-u64-at s p) attr?) 7) e attr?))
+
+  ;; Escapes s[lo..n) for HTML text or attributes from its first special byte j.
+  (def- push-esc! ((out !strbuf) (s str) (lo i64) (j i64) (n i64) (attr? bool)) -> !strbuf
+    (let ((w0 (win-lo j n)))
+      (push-esc-win! out s lo w0 (win-upto (win-from (spec-mask (win-word s w0 n) attr?) w0 j) n) n attr?)))
 
   ;; Plans sink emission for s[lo..hi) under mode ('raw/'html/'attr) and case-fold cdir; j0 >= 0 reuses prior scan & step debit.
-  ;; Returns (k err txt lo hi b1 s1 j0): k=0 empty, 1=slice, 2=html, 5=up, 6=lo, 7=attr, -1=err; b1=-1 means ample-budget push.
+  ;; Returns (k err txt lo hi b1 s1 j0): k=0 empty, 1=slice, 2=html, 5=up, 6=lo, 7=attr, -1=err; b1 is always exact.
   (def- emit-sink-plan ((s str) (lo i64) (hi i64) (mode sym) (cdir i64) (bytes i64) (steps i64) (j0 i64))
     -> (values i64 str str i64 i64 i64 i64 i64)
     (let ((n (fx- hi lo)) (attr? (eq mode 'attr)))
@@ -605,7 +717,8 @@
                       (values (cond ((fx= cdir 0) 1) ((fx> cdir 0) 5) (t 6)) "" s lo hi (fx- bytes n) s1 0)
                       (emit-sink-plan s lo hi mode cdir bytes s1 j))))))))
         ((and (fx= cdir 0) (fx<= (fx* n (if attr? 8 6)) bytes) (fx<= n steps))
-         (values (if attr? 7 2) "" s lo hi -1 (fx- steps (count-spec-swar s (fx+ j0 1) hi attr? 1)) j0))
+         (bind (c ex) (count-spec-swar s (fx+ j0 1) hi attr? 1 (fx- (html-rep-len (byte s j0)) 1))
+           (values (if attr? 7 2) "" s lo hi (fx- bytes (fx+ n ex)) (fx- steps c) j0)))
         (t
          (let* ((txt (if (fx= cdir 0) s (strbuf-to-str (push-case-swar! (strbuf-new n) s lo hi (fx> cdir 0)))))
                 (tlo (if (fx= cdir 0) lo 0))
@@ -617,20 +730,9 @@
                ((fx= ec 1) (plan-err "template: output byte budget exceeded"))
                (t (plan-err "template: render step budget exceeded")))))))))
 
-  ;; Plans raw/HTML emission of a TplVal (without filters), returning (k err txt lo hi b1 s1 j0).
+  ;; Plans raw/HTML emission of an unfiltered value that vm-emit-plain! does not stream; containers and null are empty.
   (def- emit-val-plan ((v TplVal) (raw bool) (bytes i64) (steps i64)) -> (values i64 str str i64 i64 i64 i64 i64)
-    (match v
-      ((TStr s) (emit-sink-plan s 0 (len s) (if raw 'raw 'html) 0 bytes steps -1))
-      ((TInt n)
-       (let ((dlen (i64-dec-len n)) (s1 (if raw steps (fx- steps 1))))
-         (cond
-           ((fx> dlen bytes) (plan-err "template: output byte budget exceeded"))
-           ((fx< s1 0) (plan-err "template: render step budget exceeded"))
-           (t (values 3 "" "" 0 0 (fx- bytes dlen) s1 n)))))
-      ((TNull) (values 0 "" "" 0 0 bytes steps 0))
-      ((TList _) (values 0 "" "" 0 0 bytes steps 0))
-      ((TMap _) (values 0 "" "" 0 0 bytes steps 0))
-      (_ (let ((s (scalar v))) (emit-sink-plan s 0 (len s) (if raw 'raw 'html) 0 bytes steps -1)))))
+    (let ((s (scalar v))) (emit-sink-plan s 0 (len s) (if raw 'raw 'html) 0 bytes steps -1)))
 
   ;; Carry-free 8B u64 SWAR mask: bit 7 set for any forbidden URL byte (0..32, 92='\\', 127; UTF-8 >=128 allowed).
   (defmacro swar8-url-bad (w)
@@ -772,10 +874,14 @@
 
   ;; Zero-alloc direct RFC 3986 percent-encoder into out starting at already-found byte j (out at param 0 -> __pwf!).
   (def- push-urlenc! ((out !strbuf) (s str) (j i64) (n i64)) -> !strbuf
-    (let* (((o1 !strbuf) (push-hex2! (strbuf-push-byte! out 37) "0123456789ABCDEF" (byte s j)))
-           (nx (fx+ j 1)) (j2 (urlenc-scan s nx n))
-           ((o2 !strbuf) (if (fx= j2 nx) o1 (strbuf-push-slice! o1 s nx j2))))
-      (if (fx>= j2 n) o2 (push-urlenc! o2 s j2 n))))
+    (let* ((b (byte s j)) (hi (fxshr b 4)) (lo (fxand b 15))
+           (d0 (fx+ hi (if (fx< hi 10) 48 55))) (d1 (fx+ lo (if (fx< lo 10) 48 55)))
+           ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-u16! out (fxor 37 (fxshl d0 8))) d1))
+           (nx (fx+ j 1)))
+      (if (fx>= nx n) o1
+        (let* ((j2 (urlenc-scan s nx n))
+               ((o2 !strbuf) (if (fx= j2 nx) o1 (strbuf-push-slice! o1 s nx j2))))
+          (if (fx>= j2 n) o2 (push-urlenc! o2 s j2 n))))))
 
   ;; Pre-checks urlencode byte/step budgets on tight-budget paths without allocating or mutating any !strbuf.
   (def- urlenc-budget ((s str) (j i64) (n i64) (bytes i64) (steps i64)) -> (values i64 i64 i64)
@@ -789,29 +895,51 @@
                ((fx>= j2 n) (values 0 (fx- b1 w) s1))
                (t (urlenc-budget s j2 n (fx- b1 w) s1))))))))
 
+  ;; Exact RFC 3986 percent-encoding special count over s[i..n) via carry-free 16B/8B u64 SWAR popcnt.
+  (def- count-urlenc-swar ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx<= 16 (fx- n i))
+       (let* ((m0 (swar8-urlenc-bad (bytes-u64-at s i)))
+              (m1 (swar8-urlenc-bad (bytes-u64-at s (fx+ i 8))))
+              (mm (u64-or (u64-shr m0 7) (u64-shr m1 6))))
+         (count-urlenc-swar s (fx+ i 16) n (if (u64= mm 0) acc (fx+ acc (i64-popcnt (u64->i64 mm)))))))
+      ((fx<= 8 (fx- n i))
+       (let ((m (swar8-urlenc-bad (bytes-u64-at s i))))
+         (count-urlenc-swar s (fx+ i 8) n (if (u64= m 0) acc (fx+ acc (i64-popcnt (u64->i64 (u64-shr m 7))))))))
+      ((fx>= i n) acc)
+      (t (let ((b (byte s i)))
+           (count-urlenc-swar s (fx+ i 1) n
+             (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+                     (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126))
+               acc (fx+ acc 1)))))))
+
   ;; Entry for the urlencode filter, returning the original string unchanged when all bytes are unreserved.
   (def- filter-urlenc ((s str) (max-out i64) (steps i64)) -> (values bool str i64)
     (let ((n (len s)))
       (cond
         ((fx> n max-out) (values nil "template: output byte budget exceeded" 0))
         ((fx= n 0) (values t "" steps))
-        (t (let ((s1 (fx- steps (scan-cost n))))
-             (if (fx< s1 0) (values nil "template: render step budget exceeded" 0)
-               (let ((j (urlenc-scan s 0 n)))
-                 (if (fx= j n) (values t s s1)
-                   (bind (ec b-rem s-rem)
-                     (if (and (fx<= (fx* 3 n) max-out) (fx<= n s1))
-                       (values 0 (min max-out (min 4096 (fx+ n 16))) -1)
-                       (urlenc-budget s j n (fx- max-out j) s1))
-                     (cond
-                       ((fx= ec 2) (values nil "template: render step budget exceeded" 0))
-                       ((fx= ec 1) (values nil "template: output byte budget exceeded" 0))
-                       (t (let* (((sb0 !strbuf) (strbuf-new (if (fx< s-rem 0) b-rem (fx- max-out b-rem))))
-                                 ((sb1 !strbuf) (if (fx= j 0) sb0 (strbuf-push-slice! sb0 s 0 j)))
-                                 ((o2 !strbuf) (push-urlenc! sb1 s j n))
-                                 (l2 (strbuf-len o2)))
-                            (values t (strbuf-to-str o2)
-                              (if (fx< s-rem 0) (fx- s1 (fxshr (fx- l2 n) 1)) s-rem))))))))))))))
+        (t
+         (let ((s1 (fx- steps (scan-cost n))))
+           (if (fx< s1 0)
+             (values nil "template: render step budget exceeded" 0)
+             (let ((j (urlenc-scan s 0 n)))
+               (cond
+                 ((fx= j n) (values t s s1))
+                 ((and (fx<= (fx* 3 n) max-out) (fx<= n s1))
+                  (let* ((c (count-urlenc-swar s (fx+ j 1) n 1))
+                         (w (fx+ n (fxshl c 1)))
+                         ((sb0 !strbuf) (strbuf-new w))
+                         ((sb1 !strbuf) (if (fx= j 0) sb0 (strbuf-push-slice! sb0 s 0 j))))
+                    (values t (strbuf-to-str (push-urlenc! sb1 s j n)) (fx- s1 c))))
+                 (t
+                  (bind (ec b-rem s-rem) (urlenc-budget s j n (fx- max-out j) s1)
+                    (cond
+                      ((fx= ec 2) (values nil "template: render step budget exceeded" 0))
+                      ((fx= ec 1) (values nil "template: output byte budget exceeded" 0))
+                      (t (let* (((sb0 !strbuf) (strbuf-new (fx- max-out b-rem)))
+                                ((sb1 !strbuf) (if (fx= j 0) sb0 (strbuf-push-slice! sb0 s 0 j))))
+                           (values t (strbuf-to-str (push-urlenc! sb1 s j n)) s-rem))))))))))))))
 
   ;; Validates UTF-8 continuation byte 0x80..0xBF inline.
   (defmacro continuation? (s i) `(fx= (fxand (byte ,s ,i) 192) 128))
@@ -845,148 +973,260 @@
     (let ((j (bytes-find-json-special s i n)))
       (if (or (fx>= j n) (fx< (byte s j) 128)) j (json-find-esc s (fx+ j 1) n))))
 
-  ;; Single-pass streaming JSON string body escaper over s[i..n) + closing '"' into local !strbuf.
-  (def- esc-json-str-tail ((out !strbuf) (s str) (i i64) (j i64) (n i64)
-                            (bytes i64) (steps i64)) -> (values i64 str i64 i64)
-    (let ((w (fx- j i)))
-      (if (fx> w bytes) (values 1 "" 0 0)
-        (let* ((b1 (fx- bytes w))
-               ((o1 !strbuf) (if (fx= w 0) out (strbuf-push-slice! out s i j))))
-          (if (fx>= j n)
-            (if (fx> 1 b1) (values 1 "" 0 0) (values 0 (strbuf-to-str (strbuf-push-byte! o1 34)) (fx- b1 1) steps))
-            (let ((s1 (fx- steps 1)))
-              (if (fx< s1 0) (values 2 "" 0 0)
-                (let* ((c (byte s j)) (rl (json-rep-len c)))
-                  (if (fx> rl b1) (values 1 "" 0 0)
-                    (let* ((ew (case c (34 8796) (92 23644) (8 25180) (9 29788) (10 28252) (12 26204) (13 29276) (else 0)))
-                           ((o2 !strbuf) (if (fx> ew 0) (strbuf-push-u16! o1 ew)
-                                           (push-hex2! (strbuf-push-str! o1 "\\u00") "0123456789abcdef" c)))
-                           (nx (fx+ j 1)) (j2 (json-find-esc s nx n)))
-                      (esc-json-str-tail o2 s nx j2 n (fx- b1 rl) s1)))))))))))
+  ;; Exact 8B SWAR mask of the bytes JSON strings must escape (0..31, '"' and backslash); UTF-8 bytes pass.
+  (defmacro swar-json-mask (w)
+    `(let* ((__jw ,w) (__c7f 9187201950435737471) (__lo7 (u64-and __jw __c7f))
+            (__t0 (u64+ __lo7 6944656592455360608))
+            (__t1 (u64+ (u64-xor __lo7 2459565876494606882) __c7f))
+            (__t2 (u64+ (u64-xor __lo7 6655295901103053916) __c7f)))
+       (u64-and (u64-not (u64-or (u64-and (u64-and __t0 __t1) __t2) __jw)) 9259542123273814144)))
 
-  ;; Single-pass UTF-8 validator and JSON string encoder; returns (kind err tail j0 b1 s2): 0=empty, 1=clean, 2=esc, -1=err.
-  (def- json-str-encode ((s str) (bytes i64) (steps i64)) -> (values i64 str str i64 i64 i64)
+  ;; Exact 8B SWAR mask of 6-byte JSON control escapes (0..7, 11, 14..31), given w and its swar-json-mask m.
+  (defmacro swar-json-u6 (w m)
+    `(let* ((__j6c7f 9187201950435737471) (__j6l (u64-and ,w __j6c7f))
+            (__j6mc (u64-and ,m (u64-not (u64+ __j6l 6944656592455360608))))
+            (__j6in (u64-and (u64+ __j6l 8680820740569200760) (u64-not (u64+ __j6l 8246779703540740722))))
+            (__j6n11 (u64+ (u64-xor __j6l 795741901218843403) __j6c7f)))
+       (u64-and __j6mc (u64-not (u64-and __j6in __j6n11)))))
+
+  ;; Exact JSON escape and extra-byte counter for s[i..n); clean 16B pairs hand over to SIMD bytes-find-json-special.
+  (def- count-json-swar ((s str) (i i64) (n i64) (acc i64) (ex i64)) -> (values i64 i64)
+    (cond
+      ((fx<= 16 (fx- n i))
+       (let* ((w0 (bytes-u64-at s i)) (w1 (bytes-u64-at s (fx+ i 8)))
+              (m0 (swar-json-mask w0)) (m1 (swar-json-mask w1))
+              (mm (u64-or (u64-shr m0 7) (u64-shr m1 6))) (nx (fx+ i 16)))
+         (if (u64= mm 0)
+           (let ((q (bytes-find-json-special s nx n)))
+             (if (fx>= q n) (values acc ex) (count-json-swar s q n acc ex)))
+           (let* ((dc (i64-popcnt (u64->i64 mm)))
+                  (u0 (swar-json-u6 w0 m0)) (u1 (swar-json-u6 w1 m1))
+                  (uu (u64-or (u64-shr u0 7) (u64-shr u1 6)))
+                  (du (if (u64= uu 0) 0 (i64-popcnt (u64->i64 uu)))))
+             (count-json-swar s nx n (fx+ acc dc) (fx+ ex (fx+ dc (fxshl du 2))))))))
+      ((fx>= i n) (values acc ex))
+      (t (let* ((w0 (win-lo i n)) (ww (win-word s w0 n)) (m (swar-json-mask ww))
+                (mm (win-upto (win-from m w0 i) n)))
+           (if (u64= mm 0) (count-json-swar s (fx+ w0 8) n acc ex)
+             (let* ((dc (i64-popcnt (u64->i64 mm)))
+                    (uu (win-upto (win-from (swar-json-u6 ww m) w0 i) n))
+                    (du (if (u64= uu 0) 0 (i64-popcnt (u64->i64 uu)))))
+               (count-json-swar s (fx+ w0 8) n (fx+ acc dc) (fx+ ex (fx+ dc (fxshl du 2))))))))))
+
+  ;; Appends one JSON escape sequence for special byte c into out.
+  (defmacro push-json-esc! (out c)
+    `(let* ((je--c ,c)
+            (je--e (byte "uuuuuuuubtnufruuuuuuuuuuuuuuuuuuuu\"uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu\\" je--c)))
+       (if (fx= je--e 117) (push-hex2! (strbuf-push-str! ,out "\\u00") "0123456789abcdef" je--c)
+         (strbuf-push-u16! ,out (fx+ 92 (fxshl je--e 8))))))
+
+  ;; Window-mask JSON escaper with the push-esc-win! contract; a clean 8-byte window hands over to SIMD.
+  (def- push-json-win! ((out !strbuf) (s str) (rs i64) (w0 i64) (m int) (n i64)) -> !strbuf
+    (if (not (u64= m 0))
+      (let* ((p (fx+ w0 (fxshr (i64-ctz m) 3))) ((o1 !strbuf) (push-run! out s rs p)))
+        (push-json-win! (push-json-esc! o1 (byte s p)) s (fx+ p 1) w0 (win-next m) n))
+      (let* ((j (fx+ w0 8)) (q (if (and (fx>= (fx- j rs) 8) (fx< j n)) (bytes-find-json-special s j n) j)))
+        (if (fx>= q n) (if (fx>= rs n) out (strbuf-push-slice! out s rs n))
+          (let ((w1 (min q (fx- n 8))))
+            (push-json-win! out s rs w1 (win-from (swar-json-mask (bytes-u64-at s w1)) w1 q) n))))))
+
+  ;; Pre-checks the JSON body s[i..n) and its closing quote on tight budgets; returns (0=ok 1=byte 2=step, bytes, steps).
+  (def- json-budget ((s str) (i i64) (j i64) (n i64) (bytes i64) (steps i64)) -> (values i64 i64 i64)
+    (let ((b1 (fx- bytes (fx- j i))))
+      (cond
+        ((fx< b1 0) (values 1 0 0))
+        ((fx>= j n) (if (fx> 1 b1) (values 1 0 0) (values 0 (fx- b1 1) steps)))
+        ((fx< steps 1) (values 2 0 0))
+        (t (let ((b2 (fx- b1 (json-rep-len (byte s j)))) (nx (fx+ j 1)))
+             (if (fx< b2 0) (values 1 0 0)
+               (json-budget s nx (json-find-esc s nx n) n b2 (fx- steps 1))))))))
+
+  ;; Validates UTF-8 and charges one JSON string without writing it; returns (j0 err b1 s2) with zero strbuf-len.
+  ;; j0 = -1 is an error, len(s) a clean string, else first escape; b1 = -1 means ample budget -> stream via mode 2.
+  (def- json-str-plan ((s str) (bytes i64) (steps i64)) -> (values i64 str i64 i64)
     (let ((n (len s)))
       (if (fx> 1 bytes) (jstr-err "template: output byte budget exceeded")
         (let* ((b1 (fx- bytes 1)) (sc (scan-cost n)) (s1 (fx- steps sc)))
           (cond
             ((fx< s1 0) (jstr-err "template: render step budget exceeded"))
             ((fx>= n b1) (jstr-err "template: output byte budget exceeded"))
-            ((fx= n 0) (values 0 "" "" 0 (fx- b1 1) s1))
+            ((fx= n 0) (values 0 "" (fx- b1 1) s1))
             (t (let ((j (bytes-find-json-special s 0 n)))
                  (if (and (fx< j n) (not (valid-utf8? s j n)))
                    (jstr-err "template: invalid UTF-8 in JSON value")
                    (let ((s2 (fx- s1 sc)))
                      (if (fx< s2 0) (jstr-err "template: render step budget exceeded")
-                       (let ((je (cond ((fx= j n) n) ((fx< (byte s j) 128) j) (t (json-find-esc s (fx+ j 1) n)))))
+                       (let ((je (if (or (fx= j n) (fx< (byte s j) 128)) j (json-find-esc s (fx+ j 1) n))))
                          (cond
-                           ((fx>= je n) (values 1 "" "" 0 (fx- (fx- b1 n) 1) s2))
-                           ((fx<= s2 0) (jstr-err "template: render step budget exceeded"))
-                           ((fx> (json-rep-len (byte s je)) (fx- b1 je))
-                            (jstr-err "template: output byte budget exceeded"))
-                           (t (bind (ec tail b2 s3)
-                                (esc-json-str-tail (strbuf-new (min (fx- b1 je) (min 4096 (fx+ (fx- n je) 24)))) s je je n (fx- b1 je) s2)
-                                (if (fx= ec 0) (values 2 "" tail je b2 s3)
-                                  (jstr-err (if (fx= ec 1) "template: output byte budget exceeded"
-                                              "template: render step budget exceeded")))))))))))))))))
+                           ((fx>= je n) (values n "" (fx- (fx- b1 n) 1) s2))
+                           ((and (fx<= (fx+ (fx* 6 (fx- n je)) 1) (fx- b1 je)) (fx<= (fx- n je) s2))
+                            (values je "" -1 s2))
+                           (t (bind (ec b2 s3) (json-budget s 0 je n b1 s2)
+                                (cond
+                                  ((fx= ec 0) (values je "" b2 s3))
+                                  ((fx= ec 1) (jstr-err "template: output byte budget exceeded"))
+                                  (t (jstr-err "template: render step budget exceeded")))))))))))))))))
 
-  ;; Appends an encoded JSON string (kind 0=empty, 1=clean, 2=pre[0..j0)+tail) into out (param 0 -> __pwf!).
-  (def- push-json-str! ((out !strbuf) (s str) (kind i64) (tail str) (j0 i64)) -> !strbuf
+  ;; Appends s as a quoted JSON string whose first escape is j0 (len(s) when clean).
+  (def- push-json-str! ((out !strbuf) (s str) (j0 i64)) -> !strbuf
+    (let ((n (string-length s)))
+      (if (fx= n 0) (strbuf-push-u16! out 8738)
+        (let (((o1 !strbuf) (strbuf-push-byte! out 34)))
+          (strbuf-push-byte!
+            (if (fx>= j0 n) (strbuf-push-str! o1 s)
+              (let ((w0 (win-lo j0 n)))
+                (push-json-win! o1 s 0 w0 (win-upto (win-from (swar-json-mask (win-word s w0 n)) w0 j0) n) n)))
+            34)))))
+
+  ;; Exact 8B SWAR mask: bit 7 set for any byte needing JSON escape or non-ASCII (>= 128).
+  (defmacro swar-json-any (w)
+    `(let ((ja--w ,w)) (u64-or (swar-json-mask ja--w) (u64-and ja--w 9259542123273814144))))
+
+  ;; Fast clean-ASCII check for JSON keys/strings: 1B scalar, 2-16B inline SWAR, SIMD for > 16B.
+  (def- json-clean-ascii? ((s str) (n i64)) -> bool
     (cond
-      ((fx= kind 0) (strbuf-push-u16! out 8738))
-      ((fx= kind 1) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 34) s) 34))
-      (t (let* (((o1 !strbuf) (strbuf-push-byte! out 34))
-                ((o2 !strbuf) (if (fx= j0 0) o1 (strbuf-push-slice! o1 s 0 j0))))
-           (strbuf-push-str! o2 tail)))))
+      ((fx<= n 0) t)
+      ((fx= n 1) (let ((b (byte s 0))) (and (fx>= b 32) (fx< b 128) (not (fx= b 34)) (not (fx= b 92)))))
+      ((fx< n 8) (u64= (win-upto (u64-shr (swar-json-any (u64-or (short-word s n) 0)) 7) n) 0))
+      ((fx<= n 16)
+       (and (u64= (swar-json-any (bytes-u64-at s 0)) 0)
+            (u64= (swar-json-any (bytes-u64-at s (fx- n 8))) 0)))
+      (t (fx= (bytes-find-json-special s 0 n) n))))
 
-  ;; Unified self-tail-recursive JSON serializer (mode 0=emit v, 1=pop frames; out at param 0 -> __pwf!, O(1) Wasm32 stack).
+  ;; Appends dense JSON chunk s[pos..e) (e - pos >= 8, s[pos] special) via window-mask without inflating json-emit!.
+  (def- push-json-chunk! ((out !strbuf) (s str) (pos i64) (e i64)) -> !strbuf
+    (push-json-win! out s pos pos (u64-shr (swar-json-mask (bytes-u64-at s pos)) 7) e))
+
+  ;; Single-pass JSON string body escaper step inside json-emit! (mode 2: v = TStr s, depth = pos of current special).
+  (defmacro json-esc-step! (out v pos max-d frames bytes steps)
+    `(let* ((js--s (match ,v ((TStr js--x) js--x) (_ ""))) (js--n (string-length js--s))
+            (js--r (fx+ ,pos 1)) (js--q (json-find-esc js--s js--r js--n)))
+       (if (and (fx< (fx- js--q js--r) 5) (fx>= (fx- js--n ,pos) 8)
+                (fx<= (fx* 6 (min (fx- js--n ,pos) 1024)) ,bytes) (fx<= (min (fx- js--n ,pos) 1024) ,steps))
+         (let* ((js--e (min js--n (fx+ ,pos 1024))) (js--w (fx- js--e ,pos)))
+           (bind (js--c js--ex) (count-json-swar js--s ,pos js--e 0 0)
+             (let* (((js--o1 !strbuf) (push-json-chunk! ,out js--s ,pos js--e))
+                    (js--b1 (fx- ,bytes (fx+ js--w js--ex)))
+                    (js--q2 (if (fx>= js--e js--n) js--n (json-find-esc js--s js--e js--n))) (js--g (fx- js--q2 js--e))
+                    ((js--o2 !strbuf) (if (fx= js--g 0) js--o1 (strbuf-push-slice! js--o1 js--s js--e js--q2))))
+               (if (fx< js--q2 js--n)
+                 (json-emit! js--o2 2 ,v js--q2 ,max-d ,frames (fx- js--b1 js--g) (fx- ,steps js--c))
+                 (json-emit! (strbuf-push-byte! js--o2 34) 1 ,v 0 ,max-d ,frames (fx- (fx- js--b1 js--g) 1) (fx- ,steps js--c))))))
+         (let* ((js--c (byte js--s ,pos)) (js--b1 (fx- ,bytes (json-rep-len js--c))) (js--g (fx- js--q js--r))
+                ((js--o1 !strbuf) (push-json-esc! ,out js--c))
+                ((js--o2 !strbuf) (if (fx= js--g 0) js--o1 (strbuf-push-slice! js--o1 js--s js--r js--q))))
+           (if (fx< js--q js--n)
+             (json-emit! js--o2 2 ,v js--q ,max-d ,frames (fx- js--b1 js--g) (fx- ,steps 1))
+             (json-emit! (strbuf-push-byte! js--o2 34) 1 ,v 0 ,max-d ,frames (fx- (fx- js--b1 js--g) 1) (fx- ,steps 1)))))))
+
+  ;; Unified self-tail-recursive JSON serializer (mode 0=emit v, 1=pop frames, 2=escape string; out at param 0 -> __pwf!).
   (def- json-emit! ((out !strbuf) (mode i64) (v TplVal) (depth i64) (max-d i64) (frames (list JFrame))
                     (bytes i64) (steps i64)) -> (values bool str i64)
-    (if (fx= mode 1)
-      (if (null frames)
-        (values t (strbuf-to-str out) steps)
-        (let ((rest (cdr frames)))
-          (match (car frames)
-            ((JArr xs d)
-             (cond
-               ((null xs)
-                (if (fx> 1 bytes) (jerr-b)
-                  (json-emit! (strbuf-push-byte! out 93) 1 v 0 max-d rest (fx- bytes 1) steps)))
-               ((fx> 1 bytes) (jerr-b))
-               (t (json-emit! (strbuf-push-byte! out 44) 0 (car xs) d max-d (cons (JArr (cdr xs) d) rest)
-                    (fx- bytes 1) steps))))
-            ((JObj m ks d)
-             (cond
-               ((fx< d 0)
-                (let ((dd (fx- -1 d)))
-                  (if (fx> 1 bytes) (jerr-b)
-                    (json-emit! (strbuf-push-byte! out 58) 0 (get-or m (car ks) (TNull)) dd max-d
-                      (cons (JObj m (cdr ks) dd) rest) (fx- bytes 1) steps))))
-               ((null ks)
-                (if (fx> 1 bytes) (jerr-b)
-                  (json-emit! (strbuf-push-byte! out 125) 1 v 0 max-d rest (fx- bytes 1) steps)))
-               (t
-                (let* ((first (fx>= d 1000000)) (dd (if first (fx- d 1000000) d))
-                       (k (car ks)) (kn (len k)) (sep (if first 0 1)) (b0 (fx- bytes sep)))
-                  (cond
-                    ((and (fx> kn 0) (fx<= 3 (fx- b0 kn)) (fx= (bytes-find-json-special k 0 kn) kn))
-                     (let ((s2 (fx- steps (fx* 2 (scan-cost kn)))))
-                       (if (fx< s2 0) (jerr-s)
-                         (let* (((o0 !strbuf) (if first (strbuf-push-byte! out 34) (strbuf-push-u16! out 8748)))
-                                ((o1 !strbuf) (strbuf-push-u16! (strbuf-push-str! o0 k) 14882))
-                                (b3 (fx- b0 (fx+ kn 3))))
-                           (json-emit! o1 0 (get-or m k (TNull)) dd max-d (cons (JObj m (cdr ks) dd) rest) b3 s2)))))
-                    ((fx< b0 0) (jerr-b))
-                    (t (bind (sk err tail j0 b1 s1) (json-str-encode k b0 steps)
-                         (if (fx< sk 0) (values nil err 0)
-                           (json-emit! (push-json-str! (if first out (strbuf-push-byte! out 44)) k sk tail j0)
-                             1 v 0 max-d (cons (JObj m ks (fx- -1 dd)) rest) b1 s1))))))))))))
-      (let ((s1 (fx- steps 1)))
-        (cond
-          ((fx< s1 0) (jerr-s))
-          ((fx> depth max-d) (values nil "template: JSON nesting depth exceeded" 0))
-          (t
-           (match v
-             ((TNull)
-              (if (fx> 4 bytes) (jerr-b)
-                (json-emit! (strbuf-push-str! out "null") 1 v 0 max-d frames (fx- bytes 4) s1)))
-             ((TBool b)
-              (let ((txt (if b "true" "false")) (ln (if b 4 5)))
-                (if (fx> ln bytes) (jerr-b)
-                  (json-emit! (strbuf-push-str! out txt) 1 v 0 max-d frames (fx- bytes ln) s1))))
-             ((TInt n)
-              (let ((dlen (i64-dec-len n)))
-                (if (fx> dlen bytes) (jerr-b)
-                  (json-emit! (strbuf-push-i64! out n) 1 v 0 max-d frames (fx- bytes dlen) s1))))
-             ((TFloat n)
-              (let ((d (f64- n n)))
-                (if (not (f64= d d)) (values nil "template: non-finite JSON number" 0)
-                  (let ((txt (f64->str n)))
-                    (if (fx> (len txt) bytes) (jerr-b)
-                      (json-emit! (strbuf-push-str! out txt) 1 v 0 max-d frames (fx- bytes (len txt)) s1))))))
-             ((TStr s)
-              (bind (sk err tail j0 b1 s2) (json-str-encode s bytes s1)
-                (if (fx< sk 0) (values nil err 0)
-                  (json-emit! (push-json-str! out s sk tail j0) 1 v 0 max-d frames b1 s2))))
-             ((TList ls)
+    (cond
+      ((fx= mode 1)
+       (if (null frames)
+         (values t (strbuf-to-str out) steps)
+         (let ((rest (cdr frames)))
+           (match (car frames)
+             ((JArr xs d)
               (cond
+                ((null xs)
+                 (if (fx> 1 bytes) (jerr-b)
+                   (json-emit! (strbuf-push-byte! out 93) 1 v 0 max-d rest (fx- bytes 1) steps)))
                 ((fx> 1 bytes) (jerr-b))
-                ((null ls)
-                 (if (fx> 2 bytes) (jerr-b)
-                   (json-emit! (strbuf-push-str! out "[]") 1 v 0 max-d frames (fx- bytes 2) s1)))
-                (t (json-emit! (strbuf-push-byte! out 91) 0 (car ls) (fx+ depth 1) max-d
-                     (cons (JArr (cdr ls) (fx+ depth 1)) frames) (fx- bytes 1) s1))))
-             ((TMap m)
-              (let* ((cnt (map-len m)) (b1 (fx- bytes 1)) (s2 (fx- s1 (fx* 16 cnt))))
-                (cond
-                  ((fx< b1 0) (jerr-b))
-                  ((fx< s2 0) (jerr-s))
-                  ((fx> (fx* 5 cnt) b1) (jerr-b))
-                  ((fx= cnt 0)
-                   (if (fx> 1 b1) (jerr-b)
-                     (json-emit! (strbuf-push-str! out "{}") 1 v 0 max-d frames (fx- b1 1) s2)))
-                  (t (json-emit! (strbuf-push-byte! out 123) 1 v 0 max-d
-                       (cons (JObj m (map-keys m) (fx+ (fx+ depth 1) 1000000)) frames) b1 s2)))))))))))
+                (t (json-emit! (strbuf-push-byte! out 44) 0 (car xs) d max-d (cons (JArr (cdr xs) d) rest)
+                     (fx- bytes 1) steps))))
+             ((JObj m ks d)
+              (cond
+                ((fx< d 0)
+                 (let ((dd (fx- -1 d)))
+                   (if (fx> 1 bytes) (jerr-b)
+                     (json-emit! (strbuf-push-byte! out 58) 0 (get-or m (car ks) (TNull)) dd max-d
+                       (cons (JObj m (cdr ks) dd) rest) (fx- bytes 1) steps))))
+                ((null ks)
+                 (if (fx> 1 bytes) (jerr-b)
+                   (json-emit! (strbuf-push-byte! out 125) 1 v 0 max-d rest (fx- bytes 1) steps)))
+                (t
+                 (let* ((first (fx>= d 1000000)) (dd (if first (fx- d 1000000) d))
+                        (k (car ks)) (kn (len k)) (sep (if first 0 1)) (b0 (fx- bytes sep)))
+                   (cond
+                     ((and (fx> kn 0) (fx<= 3 (fx- b0 kn)) (json-clean-ascii? k kn))
+                      (let ((s2 (fx- steps (fx* 2 (scan-cost kn)))))
+                        (if (fx< s2 0) (jerr-s)
+                          (let* (((o0 !strbuf) (if first (strbuf-push-byte! out 34) (strbuf-push-u16! out 8748)))
+                                 ((o1 !strbuf) (strbuf-push-u16! (strbuf-push-str! o0 k) 14882))
+                                 (b3 (fx- b0 (fx+ kn 3))))
+                            (json-emit! o1 0 (get-or m k (TNull)) dd max-d (cons (JObj m (cdr ks) dd) rest) b3 s2)))))
+                     ((fx< b0 0) (jerr-b))
+                     (t (bind (j0 err b1 s1) (json-str-plan k b0 steps)
+                          (cond
+                            ((fx< j0 0) (values nil err 0))
+                            ((fx< b1 0)
+                             (let* (((o0 !strbuf) (if first (strbuf-push-byte! out 34) (strbuf-push-u16! out 8748)))
+                                    ((o1 !strbuf) (if (fx= j0 0) o0 (strbuf-push-slice! o0 k 0 j0))))
+                               (json-emit! o1 2 (TStr k) j0 max-d (cons (JObj m ks (fx- -1 dd)) rest)
+                                 (fx- b0 (fx+ j0 1)) s1)))
+                            (t (json-emit! (push-json-str! (if first out (strbuf-push-byte! out 44)) k j0)
+                                 1 v 0 max-d (cons (JObj m ks (fx- -1 dd)) rest) b1 s1))))))))))))))
+      ((fx= mode 0)
+       (let ((s1 (fx- steps 1)))
+         (cond
+           ((fx< s1 0) (jerr-s))
+           ((fx> depth max-d) (values nil "template: JSON nesting depth exceeded" 0))
+           (t
+            (match v
+              ((TNull)
+               (if (fx> 4 bytes) (jerr-b)
+                 (json-emit! (strbuf-push-str! out "null") 1 v 0 max-d frames (fx- bytes 4) s1)))
+              ((TBool b)
+               (let ((txt (if b "true" "false")) (ln (if b 4 5)))
+                 (if (fx> ln bytes) (jerr-b)
+                   (json-emit! (strbuf-push-str! out txt) 1 v 0 max-d frames (fx- bytes ln) s1))))
+              ((TInt n)
+               (let ((dlen (i64-dec-len n)))
+                 (if (fx> dlen bytes) (jerr-b)
+                   (json-emit! (strbuf-push-i64! out n) 1 v 0 max-d frames (fx- bytes dlen) s1))))
+              ((TFloat n)
+               (let ((d (f64- n n)))
+                 (if (not (f64= d d)) (values nil "template: non-finite JSON number" 0)
+                   (let ((txt (f64->str n)))
+                     (if (fx> (len txt) bytes) (jerr-b)
+                       (json-emit! (strbuf-push-str! out txt) 1 v 0 max-d frames (fx- bytes (len txt)) s1))))))
+              ((TStr s)
+               (let ((sn (string-length s)))
+                 (if (and (fx> sn 0) (fx<= sn 16) (fx<= (fx+ sn 2) bytes) (json-clean-ascii? s sn))
+                   (let ((s2 (fx- s1 (fxshl (scan-cost sn) 1))))
+                     (if (fx< s2 0) (jerr-s)
+                       (json-emit! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 34) s) 34)
+                         1 v 0 max-d frames (fx- bytes (fx+ sn 2)) s2)))
+                   (bind (j0 err b1 s2) (json-str-plan s bytes s1)
+                     (cond
+                       ((fx< j0 0) (values nil err 0))
+                       ((fx< b1 0)
+                        (let* (((o0 !strbuf) (strbuf-push-byte! out 34))
+                               ((o1 !strbuf) (if (fx= j0 0) o0 (strbuf-push-slice! o0 s 0 j0))))
+                          (json-emit! o1 2 v j0 max-d frames (fx- bytes (fx+ j0 1)) s2)))
+                       (t (json-emit! (push-json-str! out s j0) 1 v 0 max-d frames b1 s2)))))))
+              ((TList ls)
+               (cond
+                 ((fx> 1 bytes) (jerr-b))
+                 ((null ls)
+                  (if (fx> 2 bytes) (jerr-b)
+                    (json-emit! (strbuf-push-str! out "[]") 1 v 0 max-d frames (fx- bytes 2) s1)))
+                 (t (json-emit! (strbuf-push-byte! out 91) 0 (car ls) (fx+ depth 1) max-d
+                      (cons (JArr (cdr ls) (fx+ depth 1)) frames) (fx- bytes 1) s1))))
+              ((TMap m)
+               (let* ((cnt (map-len m)) (b1 (fx- bytes 1)) (s2 (fx- s1 (fx* 16 cnt))))
+                 (cond
+                   ((fx< b1 0) (jerr-b))
+                   ((fx< s2 0) (jerr-s))
+                   ((fx> (fx* 5 cnt) b1) (jerr-b))
+                   ((fx= cnt 0)
+                    (if (fx> 1 b1) (jerr-b)
+                      (json-emit! (strbuf-push-str! out "{}") 1 v 0 max-d frames (fx- b1 1) s2)))
+                   (t (json-emit! (strbuf-push-byte! out 123) 1 v 0 max-d
+                        (cons (JObj m (map-keys m) (fx+ (fx+ depth 1) 1000000)) frames) b1 s2))))))))))
+      (t (json-esc-step! out v depth max-d frames bytes steps))))
 
   ;; Evaluates a compiled filter pipeline without allocating Filtered or Out structs; status=t on ok.
   (def- run-filters ((fs (list Filter)) (v TplVal) (opts TplOpts) (mode sym) (url bool) (steps i64))
@@ -1028,7 +1268,7 @@
                       (filter-case (scalar v) (eq kind 'upper) (tplopts-max-output-bytes opts) s1))
                      ((eq kind 'urlencode)
                       (filter-urlenc (scalar v) (tplopts-max-output-bytes opts) s1))
-                     (t (json-emit! (strbuf-new 256) 0 v 0 (tplopts-max-depth opts) nil (tplopts-max-output-bytes opts) s1)))
+                     (t (json-emit! (strbuf-new (min (tplopts-max-output-bytes opts) 256)) 0 v 0 (tplopts-max-depth opts) nil (tplopts-max-output-bytes opts) s1)))
                    (if ok (run-filters rest (TStr res-s) opts mode url s2) (rf-err v mode url res-s))))))))))
 
   ;; Computes next VM state when entering a block (if/not/section) without mutual recursion.
@@ -1125,50 +1365,46 @@
               ((eq kind 'html) (span-filters rest s lo hi st max-out s1))
               (t (sf-ret 0))))))))
 
-  ;; Appends any planned emission (0=empty, 1=slice, 2=esc-html, 3=i64, 5=up, 6=lo, 7=esc-attr) into out (param 0 -> __pwf!).
+  ;; Appends any planned emission (0=empty, 1=slice, 2=esc-html, 5=up, 6=lo, 7=esc-attr) into out (param 0 -> __pwf!).
   (def- apply-emit-plan! ((out !strbuf) (k i64) (txt str) (lo i64) (hi i64) (j0 i64)) -> !strbuf
     (cond
       ((fx= k 0) out)
       ((fx= k 1) (if (and (fx= lo 0) (fx= hi (string-length txt))) (strbuf-push-str! out txt) (strbuf-push-slice! out txt lo hi)))
-      ((fx= k 2) (push-esc-loop! out txt lo j0 hi nil))
-      ((fx= k 7) (push-esc-loop! out txt lo j0 hi t))
-      ((fx= k 3) (strbuf-push-i64! out j0))
+      ((or (fx= k 2) (fx= k 7)) (push-esc! out txt lo j0 hi (fx= k 7)))
       (t (push-case-swar! out txt lo hi (fx= k 5)))))
 
   ;; Plans filter pipeline + sink emission (zero-alloc span-filters when try-span? is true, else direct run-filters).
   (def- vm-plan-emit ((env REnv) (val TplVal) (fs (list Filter)) (raw bool) (bytes i64) (steps i64) (try-span? bool))
     -> (values i64 str str i64 i64 i64 i64 i64)
-    (if (null fs)
-      (emit-val-plan val raw bytes steps)
-      (bind (st s0 lo hi s3)
-        (if (or raw (not try-span?)) (sf-ret 0)
-          (match val
-            ((TStr s) (span-filters fs s 0 (string-length s) 16 (tplopts-max-output-bytes (renv-opts env)) steps))
-            (_ (sf-ret 0))))
-        (bind (fl txt tlo thi s2)
-          (cond
-            ((fx>= st 16) (values st s0 lo hi s3))
-            ((fx= st -1) (values -1 "template: render step budget exceeded" 0 0 0))
-            ((fx= st -2) (values -1 "template: output byte budget exceeded" 0 0 0))
-            (t (bind ((rok bool) (fv TplVal) (rmode sym) (rurl bool) (rs2 i64) (rerr str))
-                 (run-filters fs val (renv-opts env) (if raw 'raw 'html) nil steps)
-                 (if (not rok) (values -1 rerr 0 0 0)
-                   (let ((rs (scalar fv)))
-                     (values (if (eq rmode 'raw) 0 (fxor 16 (fxor (if (eq rmode 'attr) 4 0) (if rurl 8 0))))
-                       rs 0 (len rs) rs2))))))
-          (cond
-            ((fx< fl 0) (plan-err txt))
-            ((fx= fl 0) (emit-sink-plan txt tlo thi 'raw 0 bytes s2 -1))
-            (t (let* ((mode (if (not (fx= (fxand fl 4) 0)) 'attr 'html))
-                      (cd (fxand fl 3))
-                      (cdir (cond ((fx= cd 1) 1) ((fx= cd 2) -1) (t 0))))
-                 (if (fx< fl 24) (emit-sink-plan txt tlo thi mode cdir bytes s2 -1)
-                   (let* ((n (fx- thi tlo)) (su (fx- s2 (scan-cost n))))
-                     (if (and (fx>= su 0) (fx<= n bytes) (url-shape? txt) (url-bytes? txt 0 n))
-                       (emit-sink-plan txt tlo thi mode cdir bytes su -1)
-                       (plan-err (cond ((fx< su 0) "template: render step budget exceeded")
-                                       ((fx> n bytes) "template: output byte budget exceeded")
-                                       (t "template: unsafe URL")))))))))))))
+    (bind (st s0 lo hi s3)
+      (if (or raw (not try-span?)) (sf-ret 0)
+        (match val
+          ((TStr s) (span-filters fs s 0 (string-length s) 16 (tplopts-max-output-bytes (renv-opts env)) steps))
+          (_ (sf-ret 0))))
+      (bind (fl txt tlo thi s2)
+        (cond
+          ((fx>= st 16) (values st s0 lo hi s3))
+          ((fx= st -1) (values -1 "template: render step budget exceeded" 0 0 0))
+          ((fx= st -2) (values -1 "template: output byte budget exceeded" 0 0 0))
+          (t (bind ((rok bool) (fv TplVal) (rmode sym) (rurl bool) (rs2 i64) (rerr str))
+               (run-filters fs val (renv-opts env) (if raw 'raw 'html) nil steps)
+               (if (not rok) (values -1 rerr 0 0 0)
+                 (let ((rs (scalar fv)))
+                   (values (if (eq rmode 'raw) 0 (fxor 16 (fxor (if (eq rmode 'attr) 4 0) (if rurl 8 0))))
+                     rs 0 (len rs) rs2))))))
+        (cond
+          ((fx< fl 0) (plan-err txt))
+          ((fx= fl 0) (emit-sink-plan txt tlo thi 'raw 0 bytes s2 -1))
+          (t (let* ((mode (if (not (fx= (fxand fl 4) 0)) 'attr 'html))
+                    (cd (fxand fl 3))
+                    (cdir (cond ((fx= cd 1) 1) ((fx= cd 2) -1) (t 0))))
+               (if (fx< fl 24) (emit-sink-plan txt tlo thi mode cdir bytes s2 -1)
+                 (let* ((n (fx- thi tlo)) (su (fx- s2 (scan-cost n))))
+                   (if (and (fx>= su 0) (fx<= n bytes) (url-shape? txt) (url-bytes? txt 0 n))
+                     (emit-sink-plan txt tlo thi mode cdir bytes su -1)
+                     (plan-err (cond ((fx< su 0) "template: render step budget exceeded")
+                                     ((fx> n bytes) "template: output byte budget exceeded")
+                                     (t "template: unsafe URL"))))))))))))
 
   ;; Checks whether an instruction vector contains only flat non-branching/non-allocating leaf ops (Literal, EmitFast, IfLit).
   (def- flat-body? ((body (vec Instr)) (i i64) (n i64)) -> bool
@@ -1199,27 +1435,27 @@
                    (,b0 (fx- ,bytes fp--pn)) (,sa (if (fx> fp--pn 0) (fx- ,s1 1) ,s1)))
               ,body)))))
 
-  ;; Applies a planned emission (k err txt lo hi b1 s3 j0) to out and tail-calls exec-vm.
+  ;; Applies a planned emission (k err txt lo hi b1 s3 j0) to out and tail-calls exec-vm (b1 is always exact).
   (defmacro vm-apply-plan! (out b0 plan env code next-pc scopes nest frames flat-map flat-xs)
     `(bind (vp--k vp--err vp--txt vp--lo vp--hi vp--b1 vp--s3 vp--j0) ,plan
        (if (fx< vp--k 0) (res/Err vp--err)
-         (let* ((vp--l0 (strbuf-len ,out)) ((vp--o1 !strbuf) (apply-emit-plan! ,out vp--k vp--txt vp--lo vp--hi vp--j0))
-                (vp--l1 (strbuf-len vp--o1)))
-           (exec-vm vp--o1 ,env ,code ,next-pc ,scopes ,nest ,frames
-             (if (fx< vp--b1 0) (fx- ,b0 (fx- vp--l1 vp--l0)) vp--b1) vp--s3 ,flat-map ,flat-xs)))))
+         (exec-vm (apply-emit-plan! ,out vp--k vp--txt vp--lo vp--hi vp--j0)
+           ,env ,code ,next-pc ,scopes ,nest ,frames vp--b1 vp--s3 ,flat-map ,flat-xs "" -1))))
 
   ;; Direct zero-alloc ample-budget urlencode fast path inside exec-vm (caller guarantees 3*n <= b0 and ample steps).
   (defmacro vm-emit-urlenc! (out val b0 s2 env code next-pc scopes nest frames flat-map flat-xs)
     `(let* ((ue--s (match ,val ((TStr ue--x) ue--x) (_ ""))) (ue--n (string-length ue--s))
             (ue--su (fx- (fx- ,s2 1) (scan-cost ue--n)))
-            (ue--l0 (strbuf-len ,out)) (ue--j (urlenc-scan ue--s 0 ue--n))
-            ((ue--o2 !strbuf)
-             (if (fx= ue--j ue--n) (strbuf-push-str! ,out ue--s)
-               (let (((ue--o1 !strbuf) (if (fx= ue--j 0) ,out (strbuf-push-slice! ,out ue--s 0 ue--j))))
-                 (push-urlenc! ue--o1 ue--s ue--j ue--n))))
-            (ue--w (fx- (strbuf-len ue--o2) ue--l0))
-            (ue--s4 (fx- (fx- ue--su (fxshr (fx- ue--w ue--n) 1)) (scan-cost ue--w))))
-       (exec-vm ue--o2 ,env ,code ,next-pc ,scopes ,nest ,frames (fx- ,b0 ue--w) ue--s4 ,flat-map ,flat-xs)))
+            (ue--j (urlenc-scan ue--s 0 ue--n)))
+       (if (fx= ue--j ue--n)
+         (exec-vm (strbuf-push-str! ,out ue--s) ,env ,code ,next-pc ,scopes ,nest ,frames
+           (fx- ,b0 ue--n) (fx- ue--su (scan-cost ue--n)) ,flat-map ,flat-xs "" -1)
+         (let* ((ue--c (count-urlenc-swar ue--s (fx+ ue--j 1) ue--n 1))
+                (ue--w (fx+ ue--n (fxshl ue--c 1)))
+                ((ue--o1 !strbuf) (if (fx= ue--j 0) ,out (strbuf-push-slice! ,out ue--s 0 ue--j)))
+                ((ue--o2 !strbuf) (push-urlenc! ue--o1 ue--s ue--j ue--n)))
+           (exec-vm ue--o2 ,env ,code ,next-pc ,scopes ,nest ,frames
+             (fx- ,b0 ue--w) (fx- (fx- ue--su ue--c) (scan-cost ue--w)) ,flat-map ,flat-xs "" -1)))))
 
   ;; Direct zero-alloc span-filters fast path inside exec-vm (handles safe_url errors directly with exact precedence).
   (defmacro vm-emit-filtered! (out env val fs raw b0 s2 code next-pc scopes nest frames flat-map flat-xs)
@@ -1236,7 +1472,7 @@
               ((and ef--url (fx< ef--su 0)) (err-s))
               ((fx> ef--n ,b0) (err-b))
               ((and ef--url (not (and (url-shape? ef--s0) (url-bytes? ef--s0 0 ef--n)))) (res/Err "template: unsafe URL"))
-              ((fx= ef--n 0) (exec-vm ,out ,env ,code ,next-pc ,scopes ,nest ,frames ,b0 ef--su ,flat-map ,flat-xs))
+              ((fx= ef--n 0) (exec-vm ,out ,env ,code ,next-pc ,scopes ,nest ,frames ,b0 ef--su ,flat-map ,flat-xs "" -1))
               (t (let ((ef--sc (fx- ef--su (scan-cost ef--n))) (ef--at (not (fx= (fxand ef--st 4) 0))))
                    (if (fx< ef--sc 0) (err-s)
                      (let ((ef--j (find-spec ef--s0 ef--lo ef--hi ef--at)))
@@ -1247,34 +1483,163 @@
                                        ((and (fx= ef--lo 0) (fx= ef--hi (string-length ef--s0))) (strbuf-push-str! ,out ef--s0))
                                        (t (strbuf-push-slice! ,out ef--s0 ef--lo ef--hi)))))
                            (exec-vm ef--o1 ,env ,code ,next-pc ,scopes ,nest ,frames
-                             (fx- ,b0 ef--n) ef--sc ,flat-map ,flat-xs))
+                             (fx- ,b0 ef--n) ef--sc ,flat-map ,flat-xs "" -1))
                          (let ((ef--cd (fxand ef--st 3)))
-                           (vm-apply-plan! ,out ,b0
-                             (emit-sink-plan ef--s0 ef--lo ef--hi (if ef--at 'attr 'html)
-                               (cond ((fx= ef--cd 1) 1) ((fx= ef--cd 2) -1) (t 0)) ,b0 ef--sc ef--j)
-                             ,env ,code ,next-pc ,scopes ,nest ,frames ,flat-map ,flat-xs))))))))))
+                           (if (and ef--at (fx= ef--cd 0) (fx= ef--lo 0) (fx= ef--hi (string-length ef--s0))
+                                    (fx<= (fx* 8 (fx- ef--hi ef--j)) (fx- ,b0 ef--j))
+                                    (fx<= (fx- ef--hi ef--j) ef--sc))
+                             (exec-vm (if (fx= ef--j 0) ,out (strbuf-push-slice! ,out ef--s0 0 ef--j))
+                               ,env ,code ,next-pc ,scopes ,nest ,frames
+                               (fx- ,b0 ef--j) ef--sc ,flat-map ,flat-xs ef--s0 (fxor (fxshl ef--j 2) 1))
+                             (vm-apply-plan! ,out ,b0
+                               (emit-sink-plan ef--s0 ef--lo ef--hi (if ef--at 'attr 'html)
+                                 (cond ((fx= ef--cd 1) 1) ((fx= ef--cd 2) -1) (t 0)) ,b0 ef--sc ef--j)
+                               ,env ,code ,next-pc ,scopes ,nest ,frames ,flat-map ,flat-xs)))))))))))
          ((fx= ef--st -1) (err-s))
          ((fx= ef--st -2) (err-b))
          (t (vm-apply-plan! ,out ,b0 (vm-plan-emit ,env ,val ,fs ,raw ,b0 ,s2 nil) ,env ,code ,next-pc ,scopes ,nest ,frames ,flat-map ,flat-xs)))))
 
+  ;; Emits an unfiltered value inside exec-vm: text and integers stream straight into out, other values are planned.
+  ;; Tight-budget text runs a zero-copy esc-budget preflight before touching out so rejections never copy large prefixes.
+  (defmacro vm-emit-plain! (out env val raw b0 s2 code next-pc scopes nest frames flat-map flat-xs)
+    `(match ,val
+       ((TStr pl--s)
+        (let ((pl--n (string-length pl--s)))
+          (cond
+            ((fx= pl--n 0) (exec-vm ,out ,env ,code ,next-pc ,scopes ,nest ,frames ,b0 ,s2 ,flat-map ,flat-xs "" -1))
+            ((fx> pl--n ,b0) (err-b))
+            (,raw
+             (exec-vm (strbuf-push-str! ,out pl--s) ,env ,code ,next-pc ,scopes ,nest ,frames (fx- ,b0 pl--n) ,s2 ,flat-map ,flat-xs "" -1))
+            (t (let ((pl--s3 (fx- ,s2 (scan-cost pl--n))))
+                 (if (fx< pl--s3 0) (err-s)
+                   (let ((pl--j (find-html-fast pl--s 0 pl--n)))
+                     (if (fx>= pl--j pl--n)
+                       (exec-vm (strbuf-push-str! ,out pl--s)
+                         ,env ,code ,next-pc ,scopes ,nest ,frames (fx- ,b0 pl--n) pl--s3 ,flat-map ,flat-xs "" -1)
+                       (let ((pl--rem (fx- pl--n pl--j)))
+                         (if (and (fx<= (fx* 6 pl--rem) (fx- ,b0 pl--j)) (fx<= pl--rem pl--s3))
+                           (exec-vm (if (fx= pl--j 0) ,out (strbuf-push-slice! ,out pl--s 0 pl--j))
+                             ,env ,code ,next-pc ,scopes ,nest ,frames (fx- ,b0 pl--j) pl--s3 ,flat-map ,flat-xs pl--s (fxshl pl--j 2))
+                           (bind (pl--ec pl--b2 pl--s4) (esc-budget pl--s 0 pl--j pl--n nil ,b0 pl--s3)
+                             (cond
+                               ((fx= pl--ec 0)
+                                (exec-vm (push-esc! ,out pl--s 0 pl--j pl--n nil)
+                                  ,env ,code ,next-pc ,scopes ,nest ,frames pl--b2 pl--s4 ,flat-map ,flat-xs "" -1))
+                               ((fx= pl--ec 1) (err-b))
+                               (t (err-s))))))))))))))
+       ((TInt pl--i)
+        (let ((pl--dl (i64-dec-len pl--i)) (pl--s3 (if ,raw ,s2 (fx- ,s2 1))))
+          (cond
+            ((fx> pl--dl ,b0) (err-b))
+            ((fx< pl--s3 0) (err-s))
+            (t (exec-vm (strbuf-push-i64! ,out pl--i) ,env ,code ,next-pc ,scopes ,nest ,frames
+                 (fx- ,b0 pl--dl) pl--s3 ,flat-map ,flat-xs "" -1)))))
+       (_ (vm-apply-plan! ,out ,b0 (emit-val-plan ,val ,raw ,b0 ,s2) ,env ,code ,next-pc ,scopes ,nest ,frames ,flat-map ,flat-xs))))
+
+  ;; True when val is text that a lone raw json filter can stream without any chance of a byte-budget error.
+  (defmacro json-direct? (val fs raw b0)
+    `(and ,raw (null (cdr ,fs)) (eq (filter-kind (car ,fs)) 'json)
+          (match ,val
+            ((TStr jd--s) (fx<= (fx+ (fx* 6 (string-length jd--s)) 3) ,b0))
+            (_ nil))))
+
+  ;; Streams a json-direct? value into out in one pass (sparse) or 1 KiB chunks (dense), independent of strbuf-len.
+  (defmacro vm-emit-json! (out val b0 s2 env code next-pc scopes nest frames flat-map flat-xs)
+    `(let* ((ej--s (match ,val ((TStr ej--x) ej--x) (_ ""))) (ej--n (string-length ej--s))
+            (ej--sc (scan-cost ej--n)) (ej--s1 (fx- (fx- ,s2 2) ej--sc)))
+       (cond
+         ((fx< ej--s1 0) (err-s))
+         ((fx= ej--n 0)
+          (exec-vm (strbuf-push-u16! ,out 8738) ,env ,code ,next-pc ,scopes ,nest ,frames
+            (fx- ,b0 2) ej--s1 ,flat-map ,flat-xs "" -1))
+         (t (let ((ej--j (bytes-find-json-special ej--s 0 ej--n)))
+              (if (and (fx< ej--j ej--n) (not (valid-utf8? ej--s ej--j ej--n)))
+                (res/Err "template: invalid UTF-8 in JSON value")
+                (let ((ej--s3 (fx- ej--s1 ej--sc)))
+                  (if (fx< ej--s3 0) (err-s)
+                    (let ((ej--je (if (or (fx= ej--j ej--n) (fx< (byte ej--s ej--j) 128)) ej--j
+                                    (json-find-esc ej--s (fx+ ej--j 1) ej--n))))
+                      (cond
+                        ((fx>= ej--je ej--n)
+                         (exec-vm (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! ,out 34) ej--s) 34)
+                           ,env ,code ,next-pc ,scopes ,nest ,frames (fx- ,b0 (fx+ ej--n 2)) ej--s3 ,flat-map ,flat-xs "" -1))
+                        ((fx<= (fx- ej--n ej--je) ej--s3)
+                         (let* (((ej--o1 !strbuf) (strbuf-push-byte! ,out 34))
+                                ((ej--o2 !strbuf) (if (fx= ej--je 0) ej--o1 (strbuf-push-slice! ej--o1 ej--s 0 ej--je))))
+                           (exec-vm ej--o2 ,env ,code ,next-pc ,scopes ,nest ,frames
+                             (fx- ,b0 (fx+ ej--je 1)) ej--s3 ,flat-map ,flat-xs ej--s (fxor (fxshl ej--je 2) 2))))
+                        (t (bind (ej--ec ej--b2 ej--s4) (json-budget ej--s 0 ej--je ej--n (fx- ,b0 1) ej--s3)
+                             (cond
+                               ((fx= ej--ec 0)
+                                (exec-vm (push-json-str! ,out ej--s ej--je) ,env ,code ,next-pc ,scopes ,nest ,frames
+                                  ej--b2 ej--s4 ,flat-map ,flat-xs "" -1))
+                               ((fx= ej--ec 1) (err-b))
+                               (t (err-s)))))))))))))))
+
+  ;; Escapes from packed ep = (pos << 2) | mode (0=html, 1=attr, 2=json) inside exec-vm with exact arithmetic budgets.
+  ;; Sparse text takes one special + clean run per step; dense runs (gap < 5, span >= 8) take a 1 KiB window chunk.
+  (defmacro vm-escape-step! (out env code pc scopes nest frames bytes steps flat-map flat-xs es ep)
+    `(let* ((ve--m (fxand ,ep 3)) (ve--p (fxshr ,ep 2)) (ve--n (string-length ,es)) (ve--r (fx+ ve--p 1)))
+       (if (fx= ve--m 2)
+         (let ((ve--q (json-find-esc ,es ve--r ve--n)))
+           (if (and (fx< (fx- ve--q ve--r) 5) (fx>= (fx- ve--n ve--p) 8)
+                    (fx<= (fx* 6 (min (fx- ve--n ve--p) 1024)) ,bytes) (fx<= (min (fx- ve--n ve--p) 1024) ,steps))
+             (let* ((ve--e (min ve--n (fx+ ve--p 1024))) (ve--w (fx- ve--e ve--p)))
+               (bind (ve--c ve--ex) (count-json-swar ,es ve--p ve--e 0 0)
+                 (let* (((ve--o1 !strbuf) (push-json-chunk! ,out ,es ve--p ve--e))
+                        (ve--b1 (fx- ,bytes (fx+ ve--w ve--ex)))
+                        (ve--q2 (if (fx>= ve--e ve--n) ve--n (json-find-esc ,es ve--e ve--n))) (ve--g (fx- ve--q2 ve--e))
+                        ((ve--o2 !strbuf) (if (fx= ve--g 0) ve--o1 (strbuf-push-slice! ve--o1 ,es ve--e ve--q2))))
+                   (if (fx< ve--q2 ve--n)
+                     (exec-vm ve--o2 ,env ,code ,pc ,scopes ,nest ,frames (fx- ve--b1 ve--g) (fx- ,steps ve--c)
+                       ,flat-map ,flat-xs ,es (fxor (fxshl ve--q2 2) 2))
+                     (exec-vm (strbuf-push-byte! ve--o2 34) ,env ,code ,pc ,scopes ,nest ,frames
+                       (fx- (fx- ve--b1 ve--g) 1) (fx- ,steps ve--c) ,flat-map ,flat-xs "" -1)))))
+             (let* ((ve--c (byte ,es ve--p)) (ve--b1 (fx- ,bytes (json-rep-len ve--c))) (ve--g (fx- ve--q ve--r))
+                    ((ve--o1 !strbuf) (push-json-esc! ,out ve--c))
+                    ((ve--o2 !strbuf) (if (fx= ve--g 0) ve--o1 (strbuf-push-slice! ve--o1 ,es ve--r ve--q))))
+               (if (fx< ve--q ve--n)
+                 (exec-vm ve--o2 ,env ,code ,pc ,scopes ,nest ,frames (fx- ve--b1 ve--g) (fx- ,steps 1)
+                   ,flat-map ,flat-xs ,es (fxor (fxshl ve--q 2) 2))
+                 (exec-vm (strbuf-push-byte! ve--o2 34) ,env ,code ,pc ,scopes ,nest ,frames
+                   (fx- (fx- ve--b1 ve--g) 1) (fx- ,steps 1) ,flat-map ,flat-xs "" -1)))))
+         (let* ((ve--at (fx= ve--m 1)) (ve--q (if ve--at (scan-attr-swar ,es ve--r ve--n) (find-html-next ,es ve--r ve--n))))
+           (if (and (fx< (fx- ve--q ve--r) 5) (fx>= (fx- ve--n ve--p) 8)
+                    (fx<= (fx* (if ve--at 8 6) (min (fx- ve--n ve--p) 1024)) ,bytes)
+                    (fx<= (min (fx- ve--n ve--p) 1024) ,steps))
+             (let* ((ve--e (min ve--n (fx+ ve--p 1024))) (ve--w (fx- ve--e ve--p)))
+               (bind (ve--c ve--ex) (count-spec-swar ,es ve--p ve--e ve--at 0 0)
+                 (let* (((ve--o1 !strbuf) (push-esc-chunk! ,out ,es ve--p ve--e ve--at))
+                        (ve--b1 (fx- ,bytes (fx+ ve--w ve--ex)))
+                        (ve--q2 (if (fx>= ve--e ve--n) ve--n (find-spec ,es ve--e ve--n ve--at))) (ve--g (fx- ve--q2 ve--e)))
+                   (exec-vm (if (fx= ve--g 0) ve--o1 (strbuf-push-slice! ve--o1 ,es ve--e ve--q2))
+                     ,env ,code ,pc ,scopes ,nest ,frames (fx- ve--b1 ve--g) (fx- ,steps ve--c) ,flat-map ,flat-xs
+                     ,es (if (fx< ve--q2 ve--n) (fxor (fxshl ve--q2 2) ve--m) -1)))))
+             (let* ((ve--c (byte ,es ve--p)) (ve--b1 (fx- ,bytes (html-rep-len ve--c))) (ve--g (fx- ve--q ve--r))
+                    ((ve--o1 !strbuf) (push-entity! ,out ve--c)))
+               (exec-vm (if (fx= ve--g 0) ve--o1 (strbuf-push-slice! ve--o1 ,es ve--r ve--q))
+                 ,env ,code ,pc ,scopes ,nest ,frames (fx- ve--b1 ve--g) (fx- ,steps 1) ,flat-map ,flat-xs
+                 ,es (if (fx< ve--q ve--n) (fxor (fxshl ve--q 2) ve--m) -1))))))))
+
   ;; Main self-tail-recursive template VM (out at param 0 -> __pwf!, unpacked flat-map, carry-free SWAR, O(1) Wasm32 stack).
   (def- exec-vm ((out !strbuf) (env REnv) (code (vec Instr)) (pc i64) (scopes (list Scope)) (nest Nest)
                  (frames (list RFrame)) (bytes i64) (steps i64)
-                 (flat-map (? (map str TplVal))) (flat-xs (list TplVal))) -> (res/Result str str)
-    (if (fx>= pc (vec-len code))
+                 (flat-map (? (map str TplVal))) (flat-xs (list TplVal)) (es str) (ep i64)) -> (res/Result str str)
+    (if (or (fx>= ep 0) (fx>= pc (vec-len code)))
       (cond
+        ((fx>= ep 0) (vm-escape-step! out env code pc scopes nest frames bytes steps flat-map flat-xs es ep))
         ((not (null flat-xs))
          (let ((s1 (fx- steps 1)))
            (if (fx< s1 0) (err-s)
-             (exec-vm out env code 0 scopes nest frames bytes s1 (match (car flat-xs) ((TMap m) m) (_ (make-map))) (cdr flat-xs)))))
+             (exec-vm out env code 0 scopes nest frames bytes s1 (match (car flat-xs) ((TMap m) m) (_ (make-map))) (cdr flat-xs) "" -1))))
         ((null frames) (res/Ok (strbuf-to-str out)))
         (t
          (let ((rest (cdr frames)))
            (match (car frames)
-             ((FCode c1 p1 sc1 n1) (exec-vm out env c1 p1 sc1 n1 rest bytes steps nil nil))
+             ((FCode c1 p1 sc1 n1) (exec-vm out env c1 p1 sc1 n1 rest bytes steps nil nil "" -1))
              ((FList body xs idx outer pcode ppc nest1 pnest)
               (if (null xs)
-                (exec-vm out env pcode ppc outer pnest rest bytes steps nil nil)
+                (exec-vm out env pcode ppc outer pnest rest bytes steps nil nil "" -1)
                 (let ((s1 (fx- steps 1)))
                   (cond
                     ((fx< s1 0) (err-s))
@@ -1282,7 +1647,7 @@
                      (res/Err "template: render nesting depth exceeded"))
                     (t (let ((tail (cdr xs)))
                          (exec-vm out env body 0 (cons (make-scope (car xs) idx (null tail)) outer) nest1
-                           (cons (FList body tail (fx+ idx 1) outer pcode ppc nest1 pnest) rest) bytes s1 nil nil)))))))))))
+                           (cons (FList body tail (fx+ idx 1) outer pcode ppc nest1 pnest) rest) bytes s1 nil nil "" -1)))))))))))
       (let ((s1 (fx- steps 1)))
         (if (fx< s1 0)
           (err-s)
@@ -1291,36 +1656,18 @@
               ((Literal lit)
                (let ((n (string-length lit)))
                  (cond
-                   ((fx= n 0) (exec-vm out env code next-pc scopes nest frames bytes s1 flat-map flat-xs))
+                   ((fx= n 0) (exec-vm out env code next-pc scopes nest frames bytes s1 flat-map flat-xs "" -1))
                    ((fx> n bytes) (err-b))
-                   (t (exec-vm (strbuf-push-str! out lit) env code next-pc scopes nest frames (fx- bytes n) s1 flat-map flat-xs)))))
+                   (t (exec-vm (strbuf-push-str! out lit) env code next-pc scopes nest frames (fx- bytes n) s1 flat-map flat-xs "" -1)))))
               ((EmitFast pre key fs raw)
                (with-fused-pre out pre bytes s1 o0 b0 sa
                  (bind ((st i64) (val TplVal) (s2 i64)) (lookup-cur flat-map scopes key sa)
                    (cond
                      ((fx< st 0) (err-s))
                      ((and (fx= st 0) (tplopts-strict-vars? (renv-opts env))) (err-miss))
-                     ((null fs)
-                      (match val
-                        ((TStr s)
-                         (let ((n (string-length s)))
-                           (cond
-                             ((fx= n 0) (exec-vm o0 env code next-pc scopes nest frames b0 s2 flat-map flat-xs))
-                             ((fx> n b0) (err-b))
-                             (raw (exec-vm (strbuf-push-str! o0 s) env code next-pc scopes nest frames (fx- b0 n) s2 flat-map flat-xs))
-                             (t (let ((s3 (fx- s2 (scan-cost n))))
-                                  (if (fx< s3 0) (err-s)
-                                    (let ((j (find-html-fast s 0 n)))
-                                      (if (fx>= j n)
-                                        (exec-vm (strbuf-push-str! o0 s) env code next-pc scopes nest frames (fx- b0 n) s3 flat-map flat-xs)
-                                        (vm-apply-plan! o0 b0 (emit-sink-plan s 0 n 'html 0 b0 s3 j) env code next-pc scopes nest frames flat-map flat-xs)))))))))
-                        ((TInt iv)
-                         (let ((dl (i64-dec-len iv)) (s3 (if raw s2 (fx- s2 1))))
-                           (cond
-                             ((fx> dl b0) (err-b))
-                             ((fx< s3 0) (err-s))
-                             (t (exec-vm (strbuf-push-i64! o0 iv) env code next-pc scopes nest frames (fx- b0 dl) s3 flat-map flat-xs)))))
-                        (_ (vm-apply-plan! o0 b0 (emit-val-plan val raw b0 s2) env code next-pc scopes nest frames flat-map flat-xs))))
+                     ((null fs) (vm-emit-plain! o0 env val raw b0 s2 code next-pc scopes nest frames flat-map flat-xs))
+                     ((json-direct? val fs raw b0)
+                      (vm-emit-json! o0 val b0 s2 env code next-pc scopes nest frames flat-map flat-xs))
                      ((and (not raw) (null (cdr fs)) (eq (filter-kind (car fs)) 'urlencode)
                            (match val
                              ((TStr s)
@@ -1344,19 +1691,20 @@
                                   (lit (if ok? ylit nlit)) (s3 (fx- s2 1)) (n (string-length lit)))
                              (cond
                                ((fx< s3 0) (err-s))
-                               ((fx= n 0) (exec-vm out env code next-pc scopes nest frames bytes s3 flat-map flat-xs))
+                               ((fx= n 0) (exec-vm out env code next-pc scopes nest frames bytes s3 flat-map flat-xs "" -1))
                                ((fx> n bytes) (err-b))
-                               (t (exec-vm (strbuf-push-str! out lit) env code next-pc scopes nest frames (fx- bytes n) s3 flat-map flat-xs))))))))))
+                               (t (exec-vm (strbuf-push-str! out lit) env code next-pc scopes nest frames (fx- bytes n) s3 flat-map flat-xs "" -1))))))))))
               ((Emit p fs raw)
                (let ((up (path-up p)))
                  (bind ((st i64) (val TplVal) (s2 i64)) (lookup-v scopes up (fx> up 0) (path-keys p) s1)
                    (cond
                      ((fx< st 0) (err-s))
                      ((and (fx= st 0) (tplopts-strict-vars? (renv-opts env))) (err-miss))
+                     ((null fs) (vm-emit-plain! out env val raw bytes s2 code next-pc scopes nest frames nil nil))
                      (t (vm-apply-plan! out bytes (vm-plan-emit env val fs raw bytes s2 t) env code next-pc scopes nest frames nil nil))))))
               ((Include name)
                (bind (ok err c1 p1 sc1 n1 fr1 s2) (vm-include-step env code next-pc scopes nest frames name bytes s1)
-                 (if ok (exec-vm out env c1 p1 sc1 n1 fr1 bytes s2 nil nil) (res/Err err))))
+                 (if ok (exec-vm out env c1 p1 sc1 n1 fr1 bytes s2 nil nil "" -1) (res/Err err))))
               ((Block mode p yes no)
                (let ((up (path-up p)))
                  (bind ((st i64) (val TplVal) (s2 i64)) (lookup-v scopes up (fx> up 0) (path-keys p) s1)
@@ -1371,9 +1719,9 @@
                         (if (fx< s3 0) (err-s)
                           (let ((fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes nest) frames) frames)))
                             (exec-vm out env yes 0 scopes (nest-with-depth nest (fx+ (nest-depth nest) 1)) fr bytes s3
-                              (match (car xs) ((TMap m) m) (_ (make-map))) (cdr xs))))))
+                              (match (car xs) ((TMap m) m) (_ (make-map))) (cdr xs) "" -1)))))
                      (t (bind (ok err c1 p1 sc1 n1 fr1 s3) (vm-block-step env code next-pc scopes nest frames mode val yes no s2)
-                          (if ok (exec-vm out env c1 p1 sc1 n1 fr1 bytes s3 nil nil) (res/Err err))))))))))))))
+                          (if ok (exec-vm out env c1 p1 sc1 n1 fr1 bytes s3 nil nil "" -1) (res/Err err))))))))))))))
 
   ;; Validates reachable compiled partials and renders under the root's options without I/O.
   (def tpl-render-with-partials ((tpl Template) (context TplVal) (partials (map str Template))) -> (res/Result str str)
@@ -1394,7 +1742,7 @@
              ((fx> (summary-steps sum) max-s) (err-s))
              (t (let ((init-cap (min max-b (min 65536 (max 8192 (fx+ (template-bytes tpl) 256))))))
                   (exec-vm (strbuf-new init-cap) (make-renv opts partials (graph-memo (car p))) (template-code tpl) 0
-                    (list (make-scope context -1 nil)) (make-nest 0 nil 0) nil max-b max-s nil nil)))))))))
+                    (list (make-scope context -1 nil)) (make-nest 0 nil 0) nil max-b max-s nil nil "" -1)))))))))
   ;; Renders a compiled template without any registered partials.
   (def tpl-render ((tpl Template) (context TplVal)) -> (res/Result str str) (tpl-render-with-partials tpl context (make-map)))
   ;; Compiles and renders one source string with default options.

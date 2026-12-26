@@ -1,10 +1,25 @@
 ;;; tests/stdlib/formats/template_w8g_test.aln -- Wave-8G carry-free SWAR, streaming & differential SHA-256 parity suite
 ;;; Verifies 256x16 offset + carry-trap checks across HTML, attr, urlencode, safe_url, trim, case-fold, JSON, and
 ;;; identifier scanning; exact byte/step budget & error-priority boundaries on EmitFast/fused-prefix/Emit; Wasm32-compact
-;;; O(1)-stack safety; and a 1,448-case Ok + exact Err SHA-256 parity digest pinned to unmodified dd570bae7f3e.
+;;; O(1)-stack safety; exact-budget escapes of 402 generated texts; and a 1,448-case Ok + exact Err SHA-256 parity digest pinned to unmodified dd570bae7f3e.
 
 (import text.template :as tpl)
 (import result :as res)
+
+;; A program's own definitions replace builtins inside imported modules too. These four stay defined for the whole suite,
+;; so any use of them by text.template corrupts its output: a 7-byte run writer that appends 8 bytes,
+(def strbuf-push-u56! ((sb !strbuf) (w i64)) -> !strbuf (strbuf-push-str! sb (if (fx= w 0) "12345678" "87654321")))
+;; a 7-byte load that always reads zero,
+(def bytes-u56-at ((s str) (i i64)) -> i64 (if (fx= i (len s)) 1 0))
+;; and a word conversion that loses its argument.
+(def u64 ((w i64)) -> i64 (if (fx= w 0) 1 0))
+;; The fourth stays exact for the words of entities, escapes and punctuation, and appends 8 bytes instead of 2 for a pair
+;; of lowercase letters, so clean text written as 16-bit words is corrupted and outgrows the byte budget.
+(def strbuf-push-u16! ((sb !strbuf) (w i64)) -> !strbuf
+  (let ((lo (fxand w 255)) (hi (fxand (fxshr w 8) 255)))
+    (if (and (fx>= lo 97) (fx<= lo 122) (fx>= hi 97) (fx<= hi 122))
+      (strbuf-push-str! sb "87654321")
+      (strbuf-push-byte! (strbuf-push-byte! sb lo) hi))))
 
 ;; Builds a string of len n filled with ASCII byte ch into sb.
 (def- fill-byte ((ch i64) (n i64) (sb !strbuf)) -> str
@@ -254,7 +269,70 @@
       (ok-eq? (run-budget "{{.}}" (tpl/TInt i-min) 20 10) "-1152921504606846976")
       (match (run-budget "{{.}}" (tpl/TInt i-min) 19 10)
         ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (check-json-budgets?)
       (check-r2-precedence?))))
+
+;; Repeats s k times into sb for JSON budget fixtures.
+(def- rep-str ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Verifies JSON trailing-text exact/one-short step checks under ample bytes and multi-key objects at exact byte budgets.
+(def- check-json-budgets? () -> bool
+  (let* ((sb-err "template: output byte budget exceeded")
+         (st-err "template: render step budget exceeded")
+         (s-sp (cat "hello\n\"world\"" (bytes-byte 1) "ok"))
+         (w-sp "\"hello\\n\\\"world\\\"\\u0001ok\"!")
+         (v-sp (tpl/TMap (map "a" (tpl/TStr s-sp))))
+         (s-dn (rep-str "\"\n" 30 (strbuf-new 64)))
+         (w-dn (cat "\"" (rep-str "\\\"\\n" 30 (strbuf-new 128)) "\"END"))
+         (v-dn (tpl/TMap (map "a" (tpl/TStr s-dn))))
+         (pad300 (fill-byte 120 300 (strbuf-new 300)))
+         (t-pad (cat "{{{a|json}}}" pad300))
+         (w-pad (cat "\"" (rep-str "\\\"\\n" 30 (strbuf-new 128)) "\"" pad300))
+         (obj1 (tpl/TMap (map "a\"k" (tpl/TStr (cat "x\n" (bytes-byte 2) "y")) "b" (tpl/TStr "clean") "c\n" (tpl/TInt 42))))
+         (w-obj1 (res/result-unwrap-or (tpl/tpl-render-str "{{{.|json}}}" obj1) ""))
+         (obj2 (tpl/TMap (map "a\"k" (tpl/TStr "v\n1") "z" (tpl/TStr (fill-byte 113 80 (strbuf-new 80))))))
+         (w-obj2 (res/result-unwrap-or (tpl/tpl-render-str "{{{o|json}}}" (tpl/TMap (map "o" obj2))) ""))
+         (v-sp2 (tpl/TMap (map "a" (tpl/TStr "abcdefghijklmnop\"zz") "b" (tpl/TStr (fill-byte 60 30 (strbuf-new 30))))))
+         (w-sp2 (cat "\"abcdefghijklmnop\\\"zz\"" (rep-str "&lt;" 30 (strbuf-new 128)))))
+    (and
+      (ok-eq? (run-budget "{{{a|json}}}!" v-sp 4096 11) w-sp)
+      (err-eq? (run-budget "{{{a|json}}}!" v-sp 4096 10) st-err)
+      (ok-eq? (run-budget "{{{a|json}}}{{b}}" v-sp2 4096 40) w-sp2)
+      (err-eq? (run-budget "{{{a|json}}}{{b}}" v-sp2 4096 39) st-err)
+      (ok-eq? (run-budget "{{{a|json}}}END" v-dn 4096 67) w-dn)
+      (err-eq? (run-budget "{{{a|json}}}END" v-dn 4096 66) st-err)
+      (ok-eq? (run-budget t-pad v-dn (len w-pad) 200) w-pad)
+      (err-eq? (run-budget t-pad v-dn (fx- (len w-pad) 1) 200) sb-err)
+      (fx> (len w-obj1) 0)
+      (ok-eq? (run-budget "{{{.|json}}}" obj1 (len w-obj1) 1000) w-obj1)
+      (err-eq? (run-budget "{{{.|json}}}" obj1 (fx- (len w-obj1) 1) 1000) sb-err)
+      (fx> (len w-obj2) 0)
+      (ok-eq? (run-budget "{{{o|json}}}" (tpl/TMap (map "o" obj2)) (len w-obj2) 1000) w-obj2)
+      (err-eq? (run-budget "{{{o|json}}}" (tpl/TMap (map "o" obj2)) (fx- (len w-obj2) 1) 1000) sb-err))))
+
+;; Checks one clean run of k letters between two specials at the exact byte budget and one short, in every escaping mode.
+(def- check-clean-runs? ((k i64)) -> bool
+  (if (fx> k 9) t
+    (let* ((run (strbuf-to-str (strbuf-push-slice! (strbuf-new 16) "abcdefghi" 0 k))) (v (tpl/TMap (map "a" (tpl/TStr (cat "&" run "&")) "j" (tpl/TStr (cat "\"" run "\"")))))
+           (want (cat "&amp;" run "&amp;")) (n (fx+ k 10)) (short "template: output byte budget exceeded"))
+      (and (ok-eq? (run-budget "{{a|attr}}" v n 1000) want) (err-eq? (run-budget "{{a|attr}}" v (fx- n 1) 1000) short)
+           (ok-eq? (run-budget "{{a}}" v n 1000) want) (err-eq? (run-budget "{{a}}" v (fx- n 1) 1000) short)
+           (ok-eq? (run-budget "{{{j|json}}}" v (fx+ k 6) 1000) (cat "\"\\\"" run "\\\"\""))
+           (err-eq? (run-budget "{{{j|json}}}" v (fx+ k 5) 1000) short)
+           (check-clean-runs? (fx+ k 1))))))
+
+;; Verifies 7-byte clean runs and sub-8-byte strings under the shadowed builtins, at the exact byte budget and one short.
+(def- check-shadowed-builtins? () -> bool
+  (let ((v (tpl/TMap (map "a" (tpl/TStr "&abcdefg&")))) (w (tpl/TMap (map "a" (tpl/TStr "&abc&")))))
+    (and
+      (ok-eq? (run-budget "{{a|attr}}" v 17 1000) "&amp;abcdefg&amp;")
+      (match (run-budget "{{a|attr}}" v 16 1000)
+        ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (ok-eq? (run-budget "{{a}}" v 17 1000) "&amp;abcdefg&amp;")
+      (ok-eq? (run-budget "{{{a|json}}}" (tpl/TMap (map "a" (tpl/TStr "\"abcdefg\""))) 80 1000) "\"\\\"abcdefg\\\"\"")
+      (ok-eq? (run-budget "{{a|attr}}" w 100 1000) "&amp;abc&amp;")
+      (check-clean-runs? 1))))
 
 ;; Verifies R2 fixes: JSON pre-alloc step check, safe_url error precedence, EmitFast urlencode, and dotted Emit span-filters.
 (def- check-r2-precedence? () -> bool
@@ -474,7 +552,67 @@
     (let ((b (byte s i)) (d "0123456789abcdef"))
       (to-hex s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
 
-;; Runs 256x16 SWAR offset/ident/trim checks, carry-trap checks, budget checks, and 1,448-case SHA-256 parity digest.
+;; Next state of the deterministic generator behind the window-escape cases.
+(def- lcg ((r i64)) -> i64 (fxand (fx+ (fx* r 1103515245) 12345) 1073741823))
+
+;; Appends about n generated bytes to sb: one in gap is special (any byte below 128 when wide), one in 32 a UTF-8 pair.
+(def- gen-text ((r i64) (n i64) (gap i64) (wide bool) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let* ((r1 (lcg r)) (r2 (lcg r1)) (k (fxshr r2 8)))
+      (cond
+        ((fx= (fxmod (fxshr r1 8) gap) 0)
+         (gen-text r2 (fx- n 1) gap wide
+           (strbuf-push-byte! sb (if wide (fxmod k 128) (byte "&<>\"'\\\n/= " (fxmod k 10))))))
+        ((fx= (fxand (fxshr r1 16) 31) 0) (gen-text r2 (fx- n 2) gap wide (strbuf-push-u16! sb 43459)))
+        (t (gen-text r2 (fx- n 1) gap wide (strbuf-push-byte! sb (fx+ 97 (fxmod k 26)))))))))
+
+;; Oracle text for one byte under mode 0 (html), 1 (attr) or 2 (json).
+(def- oracle-byte ((mode i64) (b i64)) -> str
+  (cond ((fx= mode 0) (oracle-html-byte b)) ((fx= mode 1) (oracle-attr-byte b)) (t (oracle-json-byte b))))
+
+;; Bytewise oracle rendering of s[i..) into sb.
+(def- oracle-text ((mode i64) (s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (oracle-text mode s (fx+ i 1) (strbuf-push-str! sb (oracle-byte mode (byte s i))))))
+
+;; Number of bytes of s[i..) the oracle escapes.
+(def- oracle-escapes ((mode i64) (s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc
+    (oracle-escapes mode s (fx+ i 1) (if (fx= (len (oracle-byte mode (byte s i))) 1) acc (fx+ acc 1)))))
+
+;; Checks that a render failed with exactly this message.
+(def- err-eq? ((r (res/Result str str)) (want str)) -> bool
+  (match r ((res/Err e) (equal e want)) ((res/Ok _) nil)))
+
+;; Renders s under its exact byte and step budgets, then one byte short (with exact and with ample steps, which take
+;; different paths) and one step short, against the bytewise oracle.
+(def- check-exact? ((src str) (v tpl/TplVal) (s str) (mode i64)) -> bool
+  (let* ((body (oracle-text mode s 0 (strbuf-new 64)))
+         (want (if (fx= mode 2) (cat "\"" body "\"") body)) (b (len want))
+         (sc (fx+ 1 (fxshr (len s) 6))) (n (oracle-escapes mode s 0 0))
+         (st (fx+ n (cond ((fx= mode 0) (fx+ sc 2)) ((fx= mode 1) (fx+ sc 3)) (t (fx+ (fx* 2 sc) 4))))))
+    (and (ok-eq? (tpl/tpl-render-str src v) want)
+         (ok-eq? (run-budget src v b st) want)
+         (err-eq? (run-budget src v (fx- b 1) st) "template: output byte budget exceeded")
+         (err-eq? (run-budget src v (fx- b 1) (fx+ st 2000)) "template: output byte budget exceeded")
+         (err-eq? (run-budget src v b (fx- st 1)) "template: render step budget exceeded"))))
+
+;; Generated text i: 1..64, 30..189 and 900..2,299 bytes at six densities, then two dense chunks with a long clean tail.
+(def- window-text ((i i64)) -> str
+  (let* ((r (lcg (fx+ (fx* i 7919) 17))) (gap (at (vec 1 2 4 9 30 200) (fxmod i 6)))
+         (n (cond ((fx< i 160) (fx+ 1 (fxand i 63))) ((fx< i 320) (fx- i 130)) (t (fx+ 900 (fxmod (fxshr r 8) 1400))))))
+    (if (fx< i 400) (gen-text r n gap (fx= (fxand (fxshr i 3) 1) 1) (strbuf-new n))
+      (cat (gen-text r (fx+ 1000 (fx* 24 (fx- i 400))) 2 nil (strbuf-new 1100)) (fill-byte 120 9000 (strbuf-new 9000))))))
+
+;; Checks 402 texts across the 8-byte windows and the 1 KiB chunk; returns the first failing case or -1.
+(def- check-window-escapes ((i i64)) -> i64
+  (if (fx>= i 402) -1
+    (let* ((s (window-text i)) (d (tpl/TStr s)) (v (tpl/TMap (map "a" d))))
+      (if (and (check-exact? "{{a}}" v s 0) (check-exact? "{{.}}" d s 0) (check-exact? "{{a|attr}}" v s 1)
+               (check-exact? "{{{a|json}}}" v s 2) (check-exact? "{{{.|json}}}" d s 2))
+        (check-window-escapes (fx+ i 1)) i))))
+
+;; Runs 256x16 SWAR offset/ident/trim checks, carry-trap checks, budget checks, window escapes, and 1,448-case SHA-256 parity digest.
 (def main () -> str
   (let* ((t-html (must-compile "{{.}}"))
          (t-attr (must-compile "{{.|attr}}"))
@@ -486,12 +624,15 @@
          (t-json (must-compile "{{{.|json}}}"))
          (f-off (check-byte-offsets 0 0 t-html t-attr t-uenc t-surl 0))
          (f-id (check-ident-and-trim 0 0 t-trim 0))
-         (f-ct (check-carry-traps t-html t-attr t-uenc t-up t-lo t-json)))
+         (f-ct (check-carry-traps t-html t-attr t-uenc t-up t-lo t-json))
+         (f-win (check-window-escapes 0)))
     (cond
       ((fx> f-off 0) (cat "FAIL: 256x16 offset mismatches=" (str f-off)))
       ((fx> f-id 0) (cat "FAIL: 256x16 ident/trim mismatches=" (str f-id)))
       ((fx> f-ct 0) (cat "FAIL: carry-trap mismatches=" (str f-ct)))
+      ((not (check-shadowed-builtins?)) "FAIL: caller definitions of builtins changed template output")
       ((not (check-budgets-and-ints?)) "FAIL: budget or integer boundary check failed")
+      ((fx>= f-win 0) (cat "FAIL: window escape case " (str f-win)))
       (t (let* (((s0 !strbuf) (strbuf-new 262144))
                 ((s1 !strbuf) (run-byte-diff 0 t-html t-attr t-uenc t-surl s0))
                 ((s2 !strbuf) (run-edge-diff s1))

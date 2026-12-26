@@ -154,6 +154,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - **AlienDB Mobile W3 benchmark in Alien:** Move the driver, workload, request encoding, decoding and report of the durable OLTP benchmark from C to Alien and Typed Alien-S. The hot read and insert loops stay in C, and both engines receive the same calls in the same timed regions. A self-test and pinned row digests now guard the shared generator and decoder. Cheaper row formatting and encoding lower the seed and batch times of both engines, those of AlienDB Mobile by more.
 - Ported the AlienDB Mobile R2 reopen and vector benchmark drivers from C to Alien and Typed Alien-S. Only the timed query loops stay in C, and the drivers now run on Linux only.
+- [`text.template`](../lib/README.md#template-templatealn) renders escaped text faster: 1.01x to 1.45x on short dense
+  HTML and attribute strings (N=16..28), 1.03x to 1.30x when specials sit 7-8 bytes apart, 1.06x to 1.89x on sparse
+  HTML, attribute and JSON text, 1.73x on 1 KiB clean JSON, and 1.52x to 4.25x on dense markup and JSON (64 B to
+  1 KiB). Clean short HTML (0.95x to 1.06x), 5-field clean JSON objects (1.03x to 1.10x), nested JSON objects, and
+  50-row flat tables stay near parity or faster. Percent-encoding text that needs escapes is about 8-14% slower, in
+  exchange for exact shadow-safe budgets. HTML, attribute and JSON text stream directly in one pass for sparse runs
+  and in up to 1 KiB window-mask chunks for dense runs, with exact arithmetic byte and step budgets across all paths
+  including `urlencode` (zero `strbuf-len` calls) and zero-copy tight-budget preflight. Results, limits and errors are
+  unchanged.
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp_mods/webp*.aln` (VP8/VP8L still + animation) codecs
   across T=1, 2, 3, 4, 8, and 16 via statically separated `pmap-vec` `-par` APIs with 100% bit-exact parity
