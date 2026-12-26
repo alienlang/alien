@@ -1,0 +1,202 @@
+;;; bench/db_mobile/ref_fts.aln -- SQLite WAL and FTS5, the rival in the search, bulk load and open benchmark that
+;;; run_bench.aln builds and runs. It holds the same deterministic corpus as alien_dbm_bench.aln and answers the same
+;;; typed keystroke queries, which the runner proves from the hashes below.
+;;;
+;;;   sqlite_fts5_bench <db_path> <n_docs> <n_queries> <sync_mode:full|normal|off> [reopen]
+;;;
+;;; A full run loads the documents in one transaction, times every keystroke as a matched search, a static-rank
+;;; search and a BM25 search, then runs point reads, range reads and a batched update. The reopen form opens a
+;;; database that a full run wrote and times the open through the first search.
+;;;
+;;; The loops that make SQLite calls per row or per query are in sqlite_fts5_bench.c, so SQLite pays what it paid
+;;; when this benchmark was C, and the statements, the pragma order, the statement reuse and the points where the
+;;; clock is read are those of that program. Corpus and query generation are in ref_leaf_s.als. Two things differ.
+;;; Generating a document in Typed Alien-S is faster in wall time than it was in C, although it takes about six
+;;; percent more instructions, which is about a tenth of a percent of the bulk load timer. The driver is built with
+;;; the smallest Alien nursery, so the peak memory it reports is close to the C program's at the recorded scales,
+;;; while its compact query records use much less memory for very many queries. The committed results still come
+;;; from the C program.
+
+(import ref_abi :as a)
+(import ref_host :as h)
+
+(extern-c now-ns "ref_fts_now_ns" () -> i64)
+(extern-c t-bulk "ref_fts_bulk" ((stmt c-ptr) (stmt2 c-ptr) (n i64)) -> i32)
+(extern-c t-first "ref_fts_first" ((stmt c-ptr) (text c-ptr)) -> i32)
+(extern-c t-search "ref_fts_search" ((stmt c-ptr) (text c-ptr) (hash c-ptr)) -> i64)
+(extern-c t-pk "ref_fts_pk" ((stmt c-ptr) (n i64) (total c-ptr)) -> i64)
+(extern-c t-range "ref_fts_range" ((stmt c-ptr) (n i64) (total c-ptr)) -> i64)
+(extern-c t-update "ref_fts_update" ((stmt c-ptr) (n i64)) -> i32)
+(extern-c l-queries "ref_fts_queries" ((into-qs c-ptr) (cap i64) (into-scratch c-ptr) (scap i64) (n i64)) -> i64)
+(extern-c l-query "ref_fts_query" ((in-q c-ptr) (n i64) (into-q c-ptr) (cap i64)) -> i64)
+
+;; Buffers lent to C: one handle slot, the memory sample scratch, the query records, one rendered query, and three
+;; words for the match hash, the static-rank hash and the point and range accumulator.
+(struct Bufs (slot int) (scratch int) (qs int) (n-ks i64) (ftsq int) (words int))
+
+;; The statements that a run prepares once and reuses.
+(struct Stmts (match int) (srank int) (bm25 int) (pk int) (rng int) (upd int))
+
+;; Latency slots for the four search series, each as long as the keystroke log.
+(struct Lats (m12 int) (m3 int) (sr int) (bm int))
+
+;; A C loop must have succeeded, and a timed one must not have returned its failure value.
+(def- loop-ok ((db int) (rc i64) (what str)) -> bool (!io !ffi)
+  (h/need (fx= rc 1) 1 (cat "SQLite failed at " what ": " (h/sq-errmsg db))))
+(def- loop-ns ((db int) (ns i64) (what str)) -> i64 (!io !ffi)
+  (h/need (fx>= ns 0) 1 (cat "SQLite failed at " what ": " (h/sq-errmsg db)))
+  ns)
+
+;; Nanoseconds as milliseconds, as the C program divided them.
+(def- ms ((ns i64)) -> f64 (f64/ (f64 ns) 1000000.0))
+
+;; One handle slot, the sample scratch, the query records of n-queries typed searches and the rest of the buffers.
+;; The queries come first, before any timer starts.
+(def- bufs-new ((n-queries i64)) -> Bufs (!io !ffi)
+  (let* ((cap (fx* n-queries 128)) (qs (h/mem cap)) (ftsq (h/mem 128)) (words (h/mem 24))
+         (n-ks (l-queries qs cap ftsq 128 n-queries)))
+    (h/need (and (fx> n-ks 0) (fx<= n-ks (fx* n-queries 8))) 1 "gen_queries failed")
+    (ffi-memset words 0 24)
+    (make-Bufs (h/mem 8) (h/mem (h/sample-bytes)) qs n-ks ftsq words)))
+
+;; Render keystroke i into the query buffer, outside the timers that cover the searches themselves.
+(def- render! ((b Bufs) (i i64)) -> int (!io !ffi)
+  (let ((q (+ (Bufs-qs b) (fx* i (a/query-bytes)))))
+    (h/need (fx>= (l-query (+ q (a/query-text)) (a/query-text-bytes) (Bufs-ftsq b) 128) 0) 1 "query rendering failed")
+    q))
+
+;; Drop and create the table and its index, then load n-docs documents in one transaction. Only the transaction is
+;; timed, and document generation stays inside it, as it was.
+(def- bulk-load ((db int) (b Bufs) (n-docs i64)) -> i64 (!io !ffi)
+  (h/sq-exec db "DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS docs_fts;")
+  (h/sq-exec db "CREATE TABLE docs (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);")
+  (h/sq-exec db (cat "CREATE VIRTUAL TABLE docs_fts USING fts5(title, body, content='docs', content_rowid='id', "
+                     "prefix='1 2 3', tokenize='unicode61');"))
+  (let ((doc (h/sq-prepare db "INSERT INTO docs(id, ts, title, body) VALUES(?1, ?2, ?3, ?4);" (Bufs-slot b)))
+        (fts (h/sq-prepare db "INSERT INTO docs_fts(rowid, title, body) VALUES(?1, ?2, ?3);" (Bufs-slot b))))
+    (let ((t0 (now-ns)))
+      (h/sq-exec db "BEGIN;")
+      (loop-ok db (t-bulk doc fts n-docs) "bulk load")
+      (h/sq-exec db "COMMIT;")
+      (let ((ns (fx- (now-ns) t0)))
+        (h/sq-finalize db doc)
+        (h/sq-finalize db fts)
+        ns))))
+
+;; Prepare the matched and product statements, in their old order.
+(def- prepare-all ((db int) (b Bufs)) -> Stmts (!io !ffi)
+  (make-Stmts (h/sq-prepare db "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1 ORDER BY rowid ASC LIMIT 20;" (Bufs-slot b))
+              (h/sq-prepare db (cat "SELECT docs.id FROM docs_fts JOIN docs ON docs.id = docs_fts.rowid "
+                                    "WHERE docs_fts MATCH ?1 ORDER BY docs.ts DESC, docs.id ASC LIMIT 20;") (Bufs-slot b))
+              (h/sq-prepare db (cat "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1 "
+                                    "ORDER BY bm25(docs_fts, 2.0, 1.0), rowid ASC LIMIT 20;") (Bufs-slot b))
+              (h/sq-prepare db "SELECT ts, title FROM docs WHERE id = ?1;" (Bufs-slot b))
+              (h/sq-prepare db "SELECT id, ts FROM docs WHERE id BETWEEN ?1 AND ?2 ORDER BY id ASC LIMIT 50;" (Bufs-slot b))
+              (h/sq-prepare db "UPDATE docs SET ts = ?1 WHERE id = ?2;" (Bufs-slot b))))
+
+(def- finalize-all ((db int) (st Stmts)) -> bool (!io !ffi)
+  (h/sq-finalize db (Stmts-match st)) (h/sq-finalize db (Stmts-srank st)) (h/sq-finalize db (Stmts-bm25 st))
+  (h/sq-finalize db (Stmts-pk st)) (h/sq-finalize db (Stmts-rng st)) (h/sq-finalize db (Stmts-upd st)))
+
+;; Time the searches for keystrokes i on: the matched search always, the static-rank one for a short single token,
+;; and BM25 always. Returns how many samples each series got.
+(def- searches ((db int) (st Stmts) (b Bufs) (lats Lats) (i i64) (c12 i64) (c3 i64) (csr i64) (cbm i64))
+    -> (values i64 i64 i64 i64) (!io !ffi)
+  (if (fx>= i (Bufs-n-ks b))
+    (values c12 c3 csr cbm)
+    (let* ((q (render! b i)) (last (ffi-read-u8 q (a/query-last-len))) (single (ffi-read-u8 q (a/query-single)))
+           (short (fx<= last 2)) (ftsq (Bufs-ftsq b))
+           (dt (loop-ns db (t-search (Stmts-match st) ftsq (Bufs-words b)) "match search")))
+      (ffi-write-i64 (if short (Lats-m12 lats) (Lats-m3 lats)) (fx* 8 (if short c12 c3)) dt)
+      (let ((csr1 (if (and (fx= single 1) short)
+                    (progn (ffi-write-i64 (Lats-sr lats) (fx* 8 csr)
+                                          (loop-ns db (t-search (Stmts-srank st) ftsq (+ (Bufs-words b) 8)) "static-rank search"))
+                           (fx+ csr 1))
+                    csr)))
+        (ffi-write-i64 (Lats-bm lats) (fx* 8 cbm) (loop-ns db (t-search (Stmts-bm25 st) ftsq 0) "bm25 search"))
+        (searches db st b lats (fx+ i 1) (if short (fx+ c12 1) c12) (if short c3 (fx+ c3 1)) csr1 (fx+ cbm 1))))))
+
+;; Point reads, range reads and one batched update, each timed as a whole.
+(def- oltp ((db int) (st Stmts) (b Bufs) (n-docs i64)) -> (values i64 i64 i64) (!io !ffi)
+  (let* ((acc (+ (Bufs-words b) 16))
+         (pk (loop-ns db (t-pk (Stmts-pk st) n-docs acc) "point reads"))
+         (rng (loop-ns db (t-range (Stmts-rng st) n-docs acc) "range reads"))
+         (t0 (now-ns)))
+    (h/sq-exec db "BEGIN;")
+    (loop-ok db (t-update (Stmts-upd st) n-docs) "batched update")
+    (h/sq-exec db "COMMIT;")
+    (values pk rng (fx- (now-ns) t0))))
+
+;; The JSON line of a full run, with peak memory read before any of it is built.
+(def- report ((b Bufs) (lats Lats) (n-docs i64) (w1 f64) (c12 i64) (c3 i64) (csr i64) (cbm i64) (pk i64) (rng i64)
+              (upd i64))
+    -> str (!io !fs !ffi)
+  (let ((kb (h/vmhwm-kb (Bufs-scratch b))) (w (Bufs-words b)))
+    (cat "{\"engine\":\"sqlite3-fts5\",\"version\":\"" (h/sq-libversion) "\",\"n_docs\":" (str n-docs)
+         ",\"n_keystrokes\":" (str (Bufs-n-ks b))
+         ",\"w1_bulk_load_ms\":" (h/fmt-f64 "%.3f" w1)
+         ",\"w2_match_12_p50_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-m12 lats) c12 0.50))
+         ",\"w2_match_12_p99_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-m12 lats) c12 0.99))
+         ",\"w2_match_3p_p50_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-m3 lats) c3 0.50))
+         ",\"w2_match_3p_p99_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-m3 lats) c3 0.99))
+         ",\"w2_srank_12_p50_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-sr lats) csr 0.50))
+         ",\"w2_srank_12_p99_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-sr lats) csr 0.99))
+         ",\"w2_bm25_p50_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-bm lats) cbm 0.50))
+         ",\"w2_bm25_p99_us\":" (h/fmt-f64 "%.2f" (h/pct-us (Lats-bm lats) cbm 0.99))
+         ",\"w3_pk_read_us\":" (h/fmt-f64 "%.3f" (f64/ (f64/ (f64 pk) 1000.0) 10000.0))
+         ",\"w3_range50_us\":" (h/fmt-f64 "%.3f" (f64/ (f64/ (f64 rng) 1000.0) 1000.0))
+         ",\"w3_batch1k_upd_ms\":" (h/fmt-f64 "%.3f" (ms upd))
+         ",\"match_hash\":\"" (str (ffi-read-u64 w 0)) "\",\"srank_hash\":\"" (str (ffi-read-u64 w 8))
+         "\",\"pk_acc\":" (str (ffi-read-u64 w 16)) ",\"vmhwm_kb\":" (str kb) "}")))
+
+;; Open the database, set its journal and synchronization, load it unless this is a reopen, prepare everything and
+;; run the first search. The open timer covers all of that, which is what makes the reopen form mean anything.
+(def- run ((path str) (n-docs i64) (n-queries i64) (sync str) (reopen bool)) -> i64 (!io !fs !ffi)
+  (let* ((b (bufs-new n-queries)) (t-open (now-ns)) (db (h/sq-open path (Bufs-slot b))))
+    (h/sq-exec db "PRAGMA journal_mode=WAL;")
+    (h/sq-exec db (cond
+                    ((equal sync "full") "PRAGMA synchronous=FULL;")
+                    ((equal sync "normal") "PRAGMA synchronous=NORMAL;")
+                    (t "PRAGMA synchronous=OFF;")))
+    (let* ((w1-ns (if reopen 0 (bulk-load db b n-docs))) (st (prepare-all db b)))
+      (render! b 0)
+      (loop-ok db (t-first (Stmts-match st) (Bufs-ftsq b)) "first search")
+      (let* ((open-ns (fx- (now-ns) t-open))
+             (line (if reopen
+                     (cat "{\"w5_cold_open_ms\":" (h/fmt-f64 "%.3f" (ms open-ns)) ",\"vmhwm_kb\":"
+                          (str (h/vmhwm-kb (Bufs-scratch b))) "}")
+                     (let ((lats (make-Lats (h/latencies (Bufs-n-ks b)) (h/latencies (Bufs-n-ks b))
+                                            (h/latencies (Bufs-n-ks b)) (h/latencies (Bufs-n-ks b)))))
+                       (bind (c12 c3 csr cbm) (searches db st b lats 0 0 0 0 0)
+                         (bind (pk rng upd) (oltp db st b n-docs)
+                           (let ((text (report b lats n-docs (ms w1-ns) c12 c3 csr cbm pk rng upd)))
+                             (h/free-mem (Lats-m12 lats)) (h/free-mem (Lats-m3 lats))
+                             (h/free-mem (Lats-sr lats)) (h/free-mem (Lats-bm lats))
+                             text)))))))
+        ;; Peak memory was read while the database was still open. The report itself waits until finalizing and
+        ;; closing have succeeded, so a checked failure there cannot leave one behind.
+        (finalize-all db st)
+        (h/sq-close db)
+        (print line)
+        (h/free-mem (Bufs-slot b)) (h/free-mem (Bufs-scratch b)) (h/free-mem (Bufs-qs b))
+        (h/free-mem (Bufs-ftsq b)) (h/free-mem (Bufs-words b))
+        0))))
+
+;; One bounded size argument, rejected with status 2 exactly where the C program rejected it.
+(def- bounded ((s str) (lo i64) (hi i64) (name str)) -> i64 (!io !ffi)
+  (if (or (equal s "") (fx= (char-code-at s 0) 45))
+    (progn (h/die 2 (cat "Invalid " name ": '" s "'")) 0)
+    (let ((v (h/parse-c-int s t)))
+      (cond
+        ((or (null v) (< v lo) (> v hi))
+         (progn (h/die 2 (cat "Out-of-range " name ": '" s "' (expected [" (str lo) ", " (str hi) "])")) 0))
+        ((fixnump v) v)
+        (t 0)))))
+
+;; Entry: a usage or argument error is status 2, and anything SQLite refuses is status 1 without a report.
+(def main () -> i64 (!io !fs !ffi)
+  (let* ((argv (sys-argv)) (args (cdr argv)))
+    (if (fx< (len args) 4)
+      (progn (print-err (cat "Usage: " (car argv) " <db_path> <n_docs> <n_queries> <sync_mode:full|normal|off> [reopen_only]")) 2)
+      (run (nth 0 args) (bounded (nth 1 args) 1 2000000 "n_docs") (bounded (nth 2 args) 1 500000 "n_queries")
+           (nth 3 args) (and (fx>= (len args) 5) (equal (nth 4 args) "reopen"))))))

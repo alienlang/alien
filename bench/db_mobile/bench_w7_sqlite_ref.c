@@ -1,97 +1,68 @@
 /*
- * bench/db_mobile/bench_w7_sqlite_ref.c -- Matched C11 (-O3 -march=native) + SQLite3 BLOB
- * exact cosine vector search reference baseline for AlienDB Mobile W7 benchmark.
+ * bench/db_mobile/bench_w7_sqlite_ref.c -- The timed loops of the SQLite BLOB and C exact cosine reference
+ * baseline for the W7 vector benchmark, whose driver is ref_w7.aln.
  *
- * Uses the EXACT same deterministic 30-bit LCG + 64-cluster corpus and query generator as
- * bench/db_mobile/bench_w7_vector.aln, stores L2-normalized f32 embeddings as SQLite3 BLOBs,
- * measures SQLite3 insert + cold reopen/BLOB-load latency, runs exact C11 SIMD cosine top-10
- * scans over all N vectors, and emits a 64-bit FNV-1a parity hash of all top-10 PKs for exact
- * oracle verification.
+ * This file is a baseline twice over, so it stays C11 and is built with the flags it always had. SQLite
+ * stores the embeddings, and its insert and load loops make several calls per vector. The exact cosine
+ * scan below is itself the compiled C rival that the Alien brute force is measured against, down to the
+ * order in which its binary64 lanes add up, so porting it would delete the thing being compared. The corpus
+ * and queries come from ref_leaf_s.als and everything else is in ref_w7.aln.
  *
- * Usage: bench_w7_sqlite_ref <db_path> <n_vectors> <dim> <n_queries>
+ * A loop returns 0 when SQLite fails or a stored vector is not the size it should be, and the driver then
+ * ends the run without a report.
  */
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 
-#include <errno.h>
-#include <inttypes.h>
-#include <limits.h>
-#include <math.h>
 #include <sqlite3.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-static uint64_t now_ns(void) {
+int64_t ref_w7_now_ns(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
-}
-
-static uint64_t read_vmhwm_kb(void) {
-    FILE *f = fopen("/proc/self/status", "r");
-    if (f == NULL) return 0u;
-    char line[256];
-    uint64_t kb = 0u;
-    while (fgets(line, sizeof(line), f) != NULL) {
-        if (strncmp(line, "VmHWM:", 6u) == 0) {
-            unsigned long long v = 0ull;
-            if (sscanf(line + 6, "%llu", &v) == 1) kb = (uint64_t)v;
-            break;
-        }
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        perror("clock_gettime");
+        exit(1);
     }
-    fclose(f);
-    return kb;
+    return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
 }
 
-static int cmp_u64(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a;
-    uint64_t y = *(const uint64_t *)b;
-    return (x < y) ? -1 : ((x > y) ? 1 : 0);
-}
-
-static uint64_t percentile_ns(uint64_t *arr, size_t n, int pct) {
-    if (n == 0u) return 0u;
-    qsort(arr, n, sizeof(uint64_t), cmp_u64);
-    size_t idx = ((n - 1u) * (size_t)pct) / 100u;
-    if (idx >= n) idx = n - 1u;
-    return arr[idx];
-}
-
-static uint64_t fnv1a_u64(uint64_t h, uint64_t v) {
-    for (int i = 0; i < 8; i++) {
-        h ^= (v >> (i * 8)) & 0xffu;
-        h *= UINT64_C(1099511628211);
+/* Insert n vectors of dim lanes as BLOBs through the reused statement, in the caller's transaction. The C
+ * benchmark did not check the reset and the binds; a failed one would have inserted the wrong vector and
+ * left the parity hash to notice, so they are checked now, at the cost of a predicted branch each. */
+int32_t ref_w7_insert(sqlite3_stmt *st, const float *src, int64_t n, int64_t dim) {
+    int blob_bytes = (int)(dim * (int64_t)sizeof(float));
+    for (int64_t i = 0; i < n; i++) {
+        if (sqlite3_reset(st) != SQLITE_OK || sqlite3_bind_int64(st, 1, i + 1) != SQLITE_OK ||
+            sqlite3_bind_blob(st, 2, src + i * dim, blob_bytes, SQLITE_STATIC) != SQLITE_OK ||
+            sqlite3_step(st) != SQLITE_DONE) return 0;
     }
-    return h;
+    return 1;
 }
 
-static int64_t lcg_step(int64_t st) {
-    return (st * INT64_C(1103515245) + INT64_C(12345)) & INT64_C(1073741823);
-}
-
-static int64_t fill_canon_vec(int64_t seed, int dim, int cid, double *tmp, float *out) {
-    double n2 = 0.0;
-    for (int j = 0; j < dim; j++) {
-        seed = lcg_step(seed);
-        double noise = (double)(seed % 2001) / 1000.0 - 1.0;
-        double boost = ((j % 16) == (cid % 16)) ? 2.5 : 0.0;
-        double x = boost + noise;
-        tmp[j] = x;
-        n2 += x * x;
+/* Load exactly n vectors of dim lanes, in key order, into one contiguous slab with their keys beside it. */
+int32_t ref_w7_load(sqlite3_stmt *st, float *slab, int64_t *pks, int64_t n, int64_t dim) {
+    int blob_bytes = (int)(dim * (int64_t)sizeof(float));
+    int64_t loaded = 0;
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (loaded >= n) return 0;
+        pks[loaded] = sqlite3_column_int64(st, 0);
+        const void *bp = sqlite3_column_blob(st, 1);
+        int bn = sqlite3_column_bytes(st, 1);
+        if (bp == NULL || bn != blob_bytes) return 0;
+        memcpy(slab + loaded * dim, bp, (size_t)blob_bytes);
+        loaded++;
     }
-    double inv = 1.0 / sqrt(n2);
-    for (int j = 0; j < dim; j++) {
-        float f = (float)(tmp[j] * inv);
-        out[j] = (f == 0.0f) ? 0.0f : f;
-    }
-    return seed;
+    return rc == SQLITE_DONE && loaded == n;
 }
 
+/* The exact cosine scan, as it was: binary64 dot products of the f32 lanes, with ties going to the smaller
+ * key, and no approximation anywhere. */
 typedef struct TopHit {
     double dist;
     int64_t pk;
@@ -100,24 +71,6 @@ typedef struct TopHit {
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
-
-static bool parse_int_range(const char *s, int min_v, int max_v, int *out) {
-    if (s == NULL || s[0] == '\0') return false;
-    errno = 0;
-    char *end = NULL;
-    long v = strtol(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0' || v < (long)min_v || v > (long)max_v) {
-        return false;
-    }
-    *out = (int)v;
-    return true;
-}
-
-static bool mul_size_ok(size_t a, size_t b, size_t *out) {
-    if (a != 0u && b > SIZE_MAX / a) return false;
-    *out = a * b;
-    return true;
-}
 
 static inline double dot_f64(const float * restrict a, const float * restrict b, int dim) {
     int j = 0;
@@ -198,156 +151,22 @@ static void exact_top10(const float *slab, const int64_t *pks, int n, int dim,
     }
 }
 
-int main(int argc, char **argv) {
-    if (argc < 5) {
-        fprintf(stderr, "usage: bench_w7_sqlite_ref <db_path> <n_vectors> <dim> <n_queries>\n");
-        return 2;
-    }
-    const char *db_path = argv[1];
-    int n = 0, dim = 0, nq = 0;
-    if (!parse_int_range(argv[2], 10, 10000000, &n) ||
-        !parse_int_range(argv[3], 1, 4096, &dim) ||
-        !parse_int_range(argv[4], 1, 1000000, &nq)) {
-        fprintf(stderr, "bench_w7_sqlite_ref: invalid numeric argument\n");
-        return 2;
-    }
-
-    size_t n_dim = 0u, nq_dim = 0u, slab_bytes = 0u, q_bytes = 0u, tmp_bytes = 0u,
-           pk_bytes = 0u, lat_bytes = 0u, blob_sz = 0u;
-    if (!mul_size_ok((size_t)n, (size_t)dim, &n_dim) ||
-        !mul_size_ok(n_dim, sizeof(float), &slab_bytes) ||
-        !mul_size_ok((size_t)nq, (size_t)dim, &nq_dim) ||
-        !mul_size_ok(nq_dim, sizeof(float), &q_bytes) ||
-        !mul_size_ok((size_t)dim, sizeof(double), &tmp_bytes) ||
-        !mul_size_ok((size_t)n, sizeof(int64_t), &pk_bytes) ||
-        !mul_size_ok((size_t)nq, sizeof(uint64_t), &lat_bytes) ||
-        !mul_size_ok((size_t)dim, sizeof(float), &blob_sz) ||
-        blob_sz > (size_t)INT_MAX) {
-        fprintf(stderr, "bench_w7_sqlite_ref: allocation size overflow\n");
-        return 2;
-    }
-
-    int exit_code = 1;
-    double *tmp = (double *)malloc(tmp_bytes);
-    float *src = (float *)malloc(slab_bytes);
-    float *qs = (float *)malloc(q_bytes);
-    float *slab = NULL;
-    int64_t *pks = NULL;
-    uint64_t *lats = NULL;
-    sqlite3 *db = NULL;
-    sqlite3_stmt *ins = NULL;
-    sqlite3_stmt *sel = NULL;
-    if (!tmp || !src || !qs) goto cleanup;
-
-    int64_t seed = 10007 + dim;
-    for (int i = 0; i < n; i++) {
-        seed = fill_canon_vec(seed, dim, i % 64, tmp, src + (size_t)i * (size_t)dim);
-    }
-    for (int i = 0; i < nq; i++) {
-        seed = fill_canon_vec(seed, dim, i % 64, tmp, qs + (size_t)i * (size_t)dim);
-    }
-
-    /* 1. Build SQLite3 WAL database storing normalized f32 BLOBs. */
-    uint64_t t_ins0 = now_ns();
-    if (sqlite3_open(db_path, &db) != SQLITE_OK) goto cleanup;
-    if (sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
-                         "CREATE TABLE vecs (id INTEGER PRIMARY KEY, emb BLOB NOT NULL);"
-                         "BEGIN;", NULL, NULL, NULL) != SQLITE_OK) goto cleanup;
-    if (sqlite3_prepare_v2(db, "INSERT INTO vecs(id, emb) VALUES(?, ?);", -1, &ins, NULL) != SQLITE_OK) {
-        goto cleanup;
-    }
-    int blob_bytes = (int)blob_sz;
-    for (int i = 0; i < n; i++) {
-        sqlite3_reset(ins);
-        sqlite3_bind_int64(ins, 1, (int64_t)(i + 1));
-        sqlite3_bind_blob(ins, 2, src + (size_t)i * (size_t)dim, blob_bytes, SQLITE_STATIC);
-        if (sqlite3_step(ins) != SQLITE_DONE) goto cleanup;
-    }
-    sqlite3_finalize(ins);
-    ins = NULL;
-    if (sqlite3_exec(db, "COMMIT; PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL) != SQLITE_OK) goto cleanup;
-    sqlite3_close(db);
-    db = NULL;
-    uint64_t ins_ns = now_ns() - t_ins0;
-
-    /* Free source corpus & scratch before allocating reopen slab so peak RSS reflects reopen fairly. */
-    free(src);
-    src = NULL;
-    free(tmp);
-    tmp = NULL;
-
-    slab = (float *)malloc(slab_bytes);
-    pks = (int64_t *)malloc(pk_bytes);
-    lats = (uint64_t *)malloc(lat_bytes);
-    if (!slab || !pks || !lats) goto cleanup;
-
-    /* 2. Reopen read-only (uncontrolled page cache) + load all SQLite3 BLOBs into contiguous C11 float slab. */
-    uint64_t t_ld0 = now_ns();
-    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) goto cleanup;
-    if (sqlite3_prepare_v2(db, "SELECT id, emb FROM vecs ORDER BY id ASC;", -1, &sel, NULL) != SQLITE_OK) {
-        goto cleanup;
-    }
-    int loaded = 0;
-    int rc;
-    while ((rc = sqlite3_step(sel)) == SQLITE_ROW) {
-        if (loaded >= n) goto cleanup;
-        pks[loaded] = sqlite3_column_int64(sel, 0);
-        const void *bp = sqlite3_column_blob(sel, 1);
-        int bn = sqlite3_column_bytes(sel, 1);
-        if (bp == NULL || bn != blob_bytes) goto cleanup;
-        memcpy(slab + (size_t)loaded * (size_t)dim, bp, blob_sz);
-        loaded++;
-    }
-    if (rc != SQLITE_DONE || loaded != n) goto cleanup;
-    sqlite3_finalize(sel);
-    sel = NULL;
-    sqlite3_close(db);
-    db = NULL;
-    uint64_t load_ns = now_ns() - t_ld0;
-
-    /* 3. Warmup + timed exact cosine scans (binary64 -dot ranking key matching Alien oracle). */
+/* The warmup scans, which nobody times. */
+int32_t ref_w7_warm(const float *slab, const int64_t *pks, int64_t n, int64_t dim, const float *qs, int64_t warm) {
     TopHit hits[10];
-    int warm = (nq < 5) ? nq : 5;
-    for (int i = 0; i < warm; i++) {
-        exact_top10(slab, pks, n, dim, qs + (size_t)i * (size_t)dim, hits);
+    for (int64_t i = 0; i < warm; i++) {
+        exact_top10(slab, pks, (int)n, (int)dim, qs + i * dim, hits);
     }
+    return 1;
+}
 
-    uint64_t tot_ns = 0u;
-    uint64_t hash = UINT64_C(14695981039346656037);
-    for (int i = 0; i < nq; i++) {
-        uint64_t t0 = now_ns();
-        exact_top10(slab, pks, n, dim, qs + (size_t)i * (size_t)dim, hits);
-        uint64_t dt = now_ns() - t0;
-        lats[i] = dt;
-        tot_ns += dt;
-        for (int k = 0; k < 10; k++) {
-            hash = fnv1a_u64(hash, (uint64_t)hits[k].pk);
-        }
-    }
-
-    uint64_t p50_ns = percentile_ns(lats, (size_t)nq, 50);
-    uint64_t p99_ns = percentile_ns(lats, (size_t)nq, 99);
-    double qps = (tot_ns > 0u) ? ((double)nq * 1.0e9 / (double)tot_ns) : 0.0;
-    uint64_t hwm = read_vmhwm_kb();
-
-    printf("{\"n_vectors\":%d,\"dim\":%d,\"metric\":\"cosine\",\"ranking_key\":\"neg_dot_f64\","
-           "\"reopen_page_cache\":\"uncontrolled_warm\",\"n_queries\":%d,"
-           "\"sqlite_insert_ms\":%.3f,\"sqlite_reopen_load_ms\":%.3f,"
-           "\"query_p50_ms\":%.3f,\"query_p99_ms\":%.3f,\"query_qps\":%.2f,"
-           "\"top10_hash\":\"%016" PRIx64 "\",\"vmhwm_kb\":%" PRIu64 "}\n",
-           n, dim, nq, (double)ins_ns / 1e6, (double)load_ns / 1e6,
-           (double)p50_ns / 1e6, (double)p99_ns / 1e6, qps, hash, hwm);
-    exit_code = 0;
-
-cleanup:
-    if (sel != NULL) sqlite3_finalize(sel);
-    if (ins != NULL) sqlite3_finalize(ins);
-    if (db != NULL) sqlite3_close(db);
-    free(lats);
-    free(pks);
-    free(slab);
-    free(qs);
-    free(src);
-    free(tmp);
-    return exit_code;
+/* One timed exact scan for q, in nanoseconds, with the ten winning keys in out. The keys are copied after
+ * the clock stops, where the C benchmark hashed them. */
+int64_t ref_w7_query(const float *slab, const int64_t *pks, int64_t n, int64_t dim, const float *q, int64_t *out) {
+    TopHit hits[10];
+    int64_t t0 = ref_w7_now_ns();
+    exact_top10(slab, pks, (int)n, (int)dim, q, hits);
+    int64_t dt = ref_w7_now_ns() - t0;
+    for (int k = 0; k < 10; k++) out[k] = hits[k].pk;
+    return dt;
 }

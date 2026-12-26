@@ -1,0 +1,284 @@
+;;; bench/db_mobile/ref_build.aln -- Builds one SQLite reference benchmark: checks what its Alien code assumes about C
+;;; against the headers, compiles the leaves, the driver and the timed loops with the flags those loops always had,
+;;; and runs the check program and the fault test before any number is taken. Its diagnostics go to stderr,
+;;; because one runner prints JSON on stdout.
+
+(module ref_build
+  (import sh :as sh)
+  (import str :as s)
+  (import dbm_bench_kit :only (must-exec-argv))
+  (import ref_abi :only (abi-facts))
+  (export build-ref json-keys-p check-ref-host ref-strfromd-p)
+
+  ;; ---- What the Alien code assumes about C ----
+
+  ;; One static assertion for every fact.
+  (def- assertions ((facts (list str))) -> str
+    (string-join (each-str (lambda ((f str)) -> str (cat "_Static_assert(" f ", \"" f "\");\n")) facts) ""))
+  (def- each-str ((f (fn (str) str)) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons (f (car xs)) (each-str f (cdr xs)))))
+
+  ;; The C type that the name of a c-ptr parameter stands for. A slice that a leaf only reads is named in- and one it
+  ;; writes into-, as r2_build.aln names them.
+  (def- ptr-type ((name str)) -> str
+    (cond
+      ((s/starts-with name "in-") "const uint8_t *")
+      ((s/starts-with name "into-") "uint8_t *")
+      (t (or (cdr (or (assoc name '(("sq" . "sqlite3 *") ("out-sq" . "sqlite3 **") ("stmt" . "sqlite3_stmt *")
+                                    ("stmt2" . "sqlite3_stmt *") ("out-st" . "sqlite3_stmt **")
+                                    ("vfs" . "const char *") ("tail" . "const char **") ("err" . "char **")
+                                    ("arg" . "void *") ("cb" . "int (*)(void *, int, char **, char **)")
+                                    ("block" . "void *") ("dtor" . "void (*)(void *)") ("chars" . "char *") ("text" . "const char *")
+                                    ("hash" . "int64_t *") ("total" . "uint64_t *") ("name" . "const char *") ("lats" . "int64_t *")
+                                    ("pks" . "const int64_t *") ("out-pks" . "int64_t *")
+                                    ("sql" . "const char *") ("ts" . "struct timespec *") ("lanes" . "const float *") ("lanes2" . "const float *")
+                                    ("out-lanes" . "float *") ("tmp" . "double *") ("state" . "uint32_t *")))
+                      '(nil . nil)))
+             (error (cat "ref_build: no C type for pointer parameter " name))))))
+
+  ;; C spelling of type ty of parameter name of function sym. sqlite3_int64 is long long, which C keeps apart from
+  ;; int64_t.
+  (def- c-type ((sym str) (name str) (ty any)) -> str
+    (cond
+      ((eq ty 'c-ptr) (ptr-type name))
+      ((eq ty 'c-str) "const char *")
+      ((eq ty 'f64) "double")
+      ((eq ty 'void) "void")
+      ((eq ty 'i32) "int32_t")
+      ((eq ty 'u32) "uint32_t")
+      ((eq ty 'i64) (if (s/starts-with sym "sqlite3_") "sqlite3_int64" "int64_t"))
+      ((eq ty 'u64) (if (s/starts-with sym "sqlite3_") "sqlite3_uint64" "uint64_t"))
+      (t (error (cat "ref_build: no C type for " (str ty))))))
+
+  ;; C type of what function sym returns.
+  (def- return-type ((sym str) (ty any)) -> str
+    (cond
+      ((not (eq ty 'c-ptr)) (c-type sym "" ty))
+      ((or (equal sym "sqlite3_errmsg") (equal sym "sqlite3_libversion")) "const char *")
+      ((equal sym "getenv") "char *")
+      (t "void *")))
+
+  (def- param-types ((sym str) (ps (list any))) -> (list str)
+    (if (null ps) nil (cons (c-type sym (str (car (car ps))) (cadr (car ps))) (param-types sym (cdr ps)))))
+
+  ;; The function a fault wrapper stands in for, where sym names one, and sym itself otherwise.
+  (def- wrapped ((sym str)) -> str
+    (cond
+      ((s/starts-with sym "__real_") (sub sym 7 (len sym)))
+      ((s/starts-with sym "ref_fault_") (sub sym 10 (len sym)))
+      (t sym)))
+
+  ;; Declaration d as a C prototype, whether it imports a function, (extern-c name "sym" params -> ret), or exports
+  ;; a fault wrapper for one. C rejects a second declaration whose types are not exactly those of the first one,
+  ;; whatever could be converted in a call.
+  (def- prototype ((d any)) -> str
+    (let* ((exported (eq (car d) 'export-c)) (sym (wrapped (nth (if exported 1 2) d)))
+           (ps (nth 3 d)))
+      (cat (return-type sym (nth 5 d)) " " sym "(" (if (null ps) "void" (string-join (param-types sym ps) ", ")) ");\n")))
+
+  ;; Prototypes for all C functions that the forms declare, inside a module or not.
+  (def- prototypes ((forms (list any)) (acc (list str))) -> (list str)
+    (cond
+      ((null forms) (reverse acc))
+      ((not (pairp (car forms))) (prototypes (cdr forms) acc))
+      ((eq (car (car forms)) 'module) (prototypes (append (cddr (car forms)) (cdr forms)) acc))
+      ((or (eq (car (car forms)) 'extern-c) (eq (car (car forms)) 'export-c)) (prototypes (cdr forms) (cons (prototype (car forms)) acc)))
+      (t (prototypes (cdr forms) acc))))
+
+  ;; Check source name of this directory against head, which includes the headers and the C loops it calls.
+  (def- check-abi ((root str) (cc str) (wd str) (name str) (head str)) -> str (!io !fs-ro !exec)
+    (let* ((src (read-file (sh/path-join root (cat "bench/db_mobile/" name ".aln"))))
+           (decls (prototypes (parse-lisp src) nil))
+           (text (cat head "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\n" (assertions (abi-facts))
+                      (string-join (or decls (error "ref_build: no C declarations to check")) "")))
+           (r (sh/exec-cmd (list cc "-std=c11" "-D_DEFAULT_SOURCE" "-D__STDC_WANT_IEC_60559_BFP_EXT__"
+                                 "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-fsyntax-only" "-I" wd
+                                 "-I" (sh/path-join root "bench/db_mobile") "-x" "c" "-")
+                           text)))
+      (if (fx= (at r 0) 0) name (error (cat name ".aln does not match the C headers: " (at r 2) (at r 1))))))
+
+  ;; ---- Compiling and linking ----
+
+  (def- bench ((root str) (name str)) -> str (sh/path-join root (cat "bench/db_mobile/" name)))
+
+  ;; Compile one Typed Alien-S leaf and the header that C checks its calls against.
+  (def- compile-leaf ((root str) (alien str) (wd str) (name str) (extra (list str))) -> str (!exec !io)
+    (must-exec-argv (append (list alien "--target" "x86-64-linux" "--hidden" "-O2" "--verify-ir" "--file"
+                                  (bench root (cat name ".als")) "--out-obj" (sh/path-join wd (cat name ".o"))
+                                  "--emit-header" (sh/path-join wd (cat name ".h")))
+                            extra)))
+
+  ;; Compile Alien program name of this directory to an object that calls C. A driver reports its own peak memory
+  ;; and holds almost nothing on the Alien heap, so it gets the smallest nursery: the default one would add about
+  ;; two megabytes to a peak that belongs to SQLite.
+  (def- compile-program ((root str) (alien str) (wd str) (name str)) -> str (!exec !io)
+    (must-exec-argv (list alien "--target" "x86-64-linux" "--strict-types" "-O2" "--verify-ir" "--gc-size" "65536"
+                          "--lib-dir" (sh/path-join root "lib") "--file" (bench root (cat name ".aln"))
+                          "--out-obj" (sh/path-join wd (cat name ".o")))))
+
+  ;; Linker flags that send the calls of the driver through ref_faults.aln.
+  (def- fault-flags ((names (list str))) -> (list str)
+    (if (null names)
+      nil
+      (cons (cat "-Wl,--wrap=" (car names) ",--defsym=__wrap_" (car names) "=ref_fault_" (car names))
+            (fault-flags (cdr names)))))
+
+  ;; One injected fault: the call, how many calls of it pass first, and what the driver says when it refuses that
+  ;; call itself. The exact call site matters, because a driver that reuses a stale handle or ignores a failed
+  ;; BEGIN can still die later, when SQLite notices the freed pointer or refuses the COMMIT.
+  (struct Fault (name str) (nth i64) (message str))
+
+  ;; The faulty driver must refuse this call itself, with its own message and without a report.
+  (def- check-fault ((faulty str) (fault Fault) (args (list str))) -> bool (!exec !io)
+    (let ((r (sh/exec-cmd (append (list "env" (cat "REF_FAULT=" (Fault-name fault))
+                                        (cat "REF_FAULT_AT=" (str (Fault-nth fault))) faulty) args) "")))
+      (if (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) (Fault-message fault))) t
+        (error (cat "the driver did not refuse a faulty " (Fault-name fault) " call " (str (Fault-nth fault))
+                    ": exit " (str (at r 0)) " " (at r 1) (at r 2))))))
+
+  ;; Every call site where a lost handle, a failed exec or a failed clock read could hide, after a run with no fault
+  ;; at all. Each run gets its own database, because a faulty one leaves a partial database behind.
+  (def- check-faults ((faulty str) (wd str) (prog str) (cases (list Fault)) (i i64)) -> bool (!exec !io)
+    (let ((args (if (equal prog "fts")
+                  (list (sh/path-join wd (cat "fault_" (str i) ".db")) "200" "4" "full")
+                  (list (sh/path-join wd (cat "fault_" (str i) ".db")) "64" "16" "4"))))
+      (cond
+        ((fx< i 0)
+         (must-exec-argv (cons faulty (if (equal prog "fts")
+                                       (list (sh/path-join wd "fault_none.db") "200" "4" "full")
+                                       (list (sh/path-join wd "fault_none.db") "64" "16" "4"))))
+         (check-faults faulty wd prog cases 0))
+        ((null cases) (print-err (cat "[PASS] ref_" prog " refuses a lost handle, a failed exec and a failed clock")) t)
+        (t (check-fault faulty (car cases) args)
+           (check-faults faulty wd prog (cdr cases) (fx+ i 1))))))
+
+  ;; Faults of each program, with the SQL of every exec and prepare they cover. A clock read and a finalize have no
+  ;; call site in their message, and one fault at a time leaves no later one to hide behind.
+  (def- fault-cases ((prog str)) -> (list Fault)
+    (if (equal prog "fts")
+      (list (make-Fault "open" 0 "SQLite stored no handle at sqlite3_open")
+            (make-Fault "prepare" 0 "SQLite stored no handle at INSERT INTO docs(id, ts, title, body)")
+            (make-Fault "prepare" 2 "SQLite stored no handle at SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?1 ORDER BY rowid ASC LIMIT 20;")
+            (make-Fault "prepare" 7 "SQLite stored no handle at UPDATE docs SET ts = ?1 WHERE id = ?2;")
+            (make-Fault "exec" 0 "SQLite error (PRAGMA journal_mode=WAL;):")
+            (make-Fault "exec" 5 "SQLite error (BEGIN;):")
+            (make-Fault "exec" 6 "SQLite error (COMMIT;):")
+            (make-Fault "finalize" 0 "SQLite rc=10 (expected 0) at sqlite3_finalize")
+            (make-Fault "finalize" 2 "SQLite rc=10 (expected 0) at sqlite3_finalize")
+            (make-Fault "clock" 0 "clock_gettime:") (make-Fault "clock" 3 "clock_gettime:")
+            (make-Fault "clock" 9 "clock_gettime:"))
+      (list (make-Fault "open" 0 "SQLite stored no handle at sqlite3_open")
+            (make-Fault "open2" 0 "SQLite stored no handle at sqlite3_open_v2")
+            (make-Fault "prepare" 0 "SQLite stored no handle at INSERT INTO vecs(id, emb) VALUES(?, ?);")
+            (make-Fault "prepare" 1 "SQLite stored no handle at SELECT id, emb FROM vecs ORDER BY id ASC;")
+            (make-Fault "exec" 0 (cat "SQLite error (PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+                                      "CREATE TABLE vecs (id INTEGER PRIMARY KEY, emb BLOB NOT NULL);BEGIN;):"))
+            (make-Fault "exec" 1 "SQLite error (COMMIT; PRAGMA wal_checkpoint(TRUNCATE);):")
+            (make-Fault "finalize" 0 "SQLite rc=10 (expected 0) at sqlite3_finalize")
+            (make-Fault "finalize" 1 "SQLite rc=10 (expected 0) at sqlite3_finalize")
+            (make-Fault "clock" 0 "clock_gettime:") (make-Fault "clock" 2 "clock_gettime:")
+            (make-Fault "clock" 5 "clock_gettime:"))))
+
+  ;; The driver must refuse arguments outside its bounds with status 2 and no report, as the C program did.
+  (def- check-arguments ((exe str) (cases (list (list str)))) -> bool (!exec !io)
+    (if (null cases)
+      t
+      (let ((r (sh/exec-cmd (cons exe (car cases)) "")))
+        (if (and (fx= (at r 0) 2) (equal (at r 1) ""))
+          (check-arguments exe (cdr cases))
+          (error (cat "the driver accepted the arguments " (str (car cases)) ": exit " (str (at r 0))))))))
+
+  (def- argument-cases ((prog str) (wd str)) -> (list (list str))
+    (let ((db (sh/path-join wd "arguments.db")))
+      (if (equal prog "fts")
+        (list nil (list db "0" "1" "full") (list db "2000001" "1" "full") (list db "10" "0" "full")
+              (list db "10" "500001" "full") (list db "-5" "1" "full") (list db "10x" "1" "full")
+              (list db "10" "1"))
+        (list nil (list db "9" "8" "1") (list db "10000001" "8" "1") (list db "10" "0" "1")
+              (list db "10" "4097" "1") (list db "10" "8" "0") (list db "10" "8" "1000001")
+              (list db "10x" "8" "1")))))
+
+  ;; True iff text is what getconf prints for glibc 2.25 or later.
+  (def- glibc-ok-p ((text str)) -> bool
+    (let ((dot (string-find text "." 0)))
+      (and (s/starts-with text "glibc ") (fx> dot 6)
+           (let ((major (s/parse-int-strict (sub text 6 dot)))
+                 (minor (s/parse-int-strict (sub text (fx+ dot 1) (len text)))))
+             (and (not (null major)) (not (null minor)) (or (fx> major 2) (and (fx= major 2) (fx>= minor 25))))))))
+
+  ;; The drivers are Linux on x86-64 with glibc 2.25 or later, because the build emits that target and the report
+  ;; formatting calls strfromd. Both runners call this before compiling or measuring anything. A compiler that
+  ;; can't link is a separate question, below, because the SQLite reference itself is optional when one isn't ready.
+  (def check-ref-host () -> bool (!exec !io)
+    (let* ((r (sh/exec-cmd (list "uname" "-s" "-m") "")) (host (s/trim (at r 1)))
+           (g (sh/exec-cmd (list "getconf" "GNU_LIBC_VERSION") "")) (libc (s/trim (at g 1)))
+           (need "the SQLite reference benchmarks need Linux on x86-64 with glibc 2.25 or later"))
+      (cond
+        ((not (and (fx= (at r 0) 0) (equal host "Linux x86_64")))
+         (error (cat need "; this host is " (if (equal host "") "unknown" host))))
+        ((not (and (fx= (at g 0) 0) (glibc-ok-p libc)))
+         (error (cat need "; this host reports " (if (equal libc "") "no glibc" libc))))
+        (t t))))
+
+  ;; True iff compiler cc can link strfromd. A glibc version string alone doesn't prove that it can, so a runner
+  ;; asks here before the reference is compiled or timed, and skips the optional reference when the answer is no.
+  (def ref-strfromd-p ((cc str)) -> bool !exec
+    (fx= (at (sh/exec-cmd (list cc "-std=c11" "-D__STDC_WANT_IEC_60559_BFP_EXT__" "-x" "c" "-" "-o" "/dev/null" "-lm")
+                         (cat "#include <stdlib.h>\n"
+                              "int main(void){char b[64];return strfromd(b,64,\"%.3f\",1.5)<0;}\n")) 0) 0))
+
+  ;; Build the reference benchmark prog, "fts" or "w7", in wd and return its path, having run its check program and
+  ;; its fault test. The C loops keep the compiler flags of the program they came from, which for the vector scan
+  ;; are part of the baseline.
+  (def build-ref ((root str) (alien str) (wd str) (cc str) (prog str)) -> str (!io !fs !fs-ro !exec !try)
+    (let* ((fts (equal prog "fts")) (driver (cat "ref_" prog)) (check (cat driver "_check"))
+           (c-name (if fts "sqlite_fts5_bench" "bench_w7_sqlite_ref"))
+           (cflags (if fts (list "-O2" "-std=c11") (list "-std=c11" "-O3" "-march=native")))
+           (exe (sh/path-join wd c-name)) (faulty (sh/path-join wd (cat c-name "_faults")))
+           (head (cat "#include \"" c-name ".c\"\n#include \"ref_leaf_s.h\"\n"))
+           (leaves (list (sh/path-join wd "ref_leaf_s.o") (sh/path-join wd "r2_leaf_s.o")
+                         (sh/path-join wd "w3_leaf_s.o") (sh/path-join wd (cat c-name ".o")))))
+      (check-ref-host)
+      (if (ref-strfromd-p cc) t (error (cat cc " cannot link strfromd")))
+      (compile-leaf root alien wd "ref_leaf_s" (list "--allow-fp-simd"))
+      (compile-leaf root alien wd "r2_leaf_s" nil)
+      (compile-leaf root alien wd "w3_leaf_s" (list "--emit-struct-defs"))
+      (check-abi root cc wd "ref_host" "#include <sqlite3.h>\n#include \"r2_leaf_s.h\"\n#include \"w3_leaf_s.h\"\n")
+      (check-abi root cc wd driver head)
+      (check-abi root cc wd check head)
+      (check-abi root cc wd "ref_faults" "#include <sqlite3.h>\n")
+      (compile-program root alien wd driver)
+      (compile-program root alien wd check)
+      (must-exec-argv (list alien "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O2" "--lib"
+                            "--lib-prefix" "ref_fault_" "--lib-dir" (sh/path-join root "lib")
+                            "--file" (bench root "ref_faults.aln") "--out-obj" (sh/path-join wd "ref_faults.o")))
+      (must-exec-argv (append (append (list cc) cflags)
+                              (list "-Wall" "-Wextra" "-Werror" (cat "-I" wd) "-c" (bench root (cat c-name ".c"))
+                                    "-o" (sh/path-join wd (cat c-name ".o")))))
+      (must-exec-argv (append (append (list cc (sh/path-join wd (cat check ".o"))) leaves)
+                              (list "-lsqlite3" "-pthread" "-lm" "-o" (sh/path-join wd check))))
+      (print-err (must-exec-argv (list (sh/path-join wd check))))
+      (must-exec-argv (append (append (list cc (sh/path-join wd (cat driver ".o"))) leaves)
+                              (list "-lsqlite3" "-pthread" "-lm" "-o" exe)))
+      (must-exec-argv (append (append (append (list cc (sh/path-join wd (cat driver ".o"))) leaves)
+                                      (fault-flags (list "sqlite3_open" "sqlite3_open_v2" "sqlite3_prepare_v2"
+                                                         "sqlite3_exec" "sqlite3_finalize" "clock_gettime")))
+                              (list (sh/path-join wd "ref_faults.o") "-lsqlite3" "-pthread" "-lm" "-o" faulty)))
+      (check-faults faulty wd prog (fault-cases prog) -1)
+      (check-arguments exe (argument-cases prog wd))
+      exe))
+
+  ;; How often pat appears in line from i on.
+  (def- occurrences ((line str) (pat str) (i i64) (n i64)) -> i64
+    (let ((at (string-find line pat i)))
+      (if (fx< at 0) n (occurrences line pat (fx+ at (len pat)) (fx+ n 1)))))
+
+  ;; True iff the compact JSON line holds exactly keys, in that order and no others. The values of these reports hold
+  ;; no quote and colon of their own, so counting them counts the members.
+  (def json-keys-p ((line str) (keys (list str))) -> bool
+    (and (fx= (occurrences line "\":" 0 0) (len keys)) (keys-in-order-p line keys 0)))
+  (def- keys-in-order-p ((line str) (keys (list str)) (i i64)) -> bool
+    (if (null keys)
+      t
+      (let ((at (string-find line (cat "\"" (car keys) "\":") i)))
+        (and (fx>= at 0) (keys-in-order-p line (cdr keys) (fx+ at (len (car keys)))))))))

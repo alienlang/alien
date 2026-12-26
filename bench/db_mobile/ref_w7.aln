@@ -1,0 +1,111 @@
+;;; bench/db_mobile/ref_w7.aln -- SQLite BLOBs and an exact C cosine scan, the rival in the W7 vector benchmark that
+;;; bench_w7_vector.aln builds and runs. It generates the same cluster corpus and queries, which the runner proves
+;;; from the hash of every top ten.
+;;;
+;;;   bench_w7_sqlite_ref <db_path> <n_vectors> <dim> <n_queries>
+;;;
+;;; SQLite stores the normalized embeddings in one transaction, a read-only reopen loads them back into one
+;;; contiguous slab, and the exact scan answers every query over all of them. Those loops and the scan are in
+;;; bench_w7_sqlite_ref.c, built with the flags they always had, because the scan is the compiled C baseline and
+;;; SQLite should not pay more for its driver than it did. The statements, the pragma order, the statement reuse
+;;; and the points where the clock is read are those of the C program, and the source corpus is freed before the
+;;; slab exists, so peak memory still describes the reopen. The driver is built with the smallest Alien nursery,
+;;; so that peak is the C program's to within a few dozen kilobytes, and the committed results still come from the
+;;; C program.
+
+(import ref_host :as h)
+
+(extern-c now-ns "ref_w7_now_ns" () -> i64)
+(extern-c t-insert "ref_w7_insert" ((stmt c-ptr) (lanes c-ptr) (n i64) (dim i64)) -> i32)
+(extern-c t-load "ref_w7_load" ((stmt c-ptr) (out-lanes c-ptr) (out-pks c-ptr) (n i64) (dim i64)) -> i32)
+(extern-c t-warm "ref_w7_warm" ((lanes c-ptr) (pks c-ptr) (n i64) (dim i64) (lanes2 c-ptr) (warm i64)) -> i32)
+(extern-c t-query "ref_w7_query" ((lanes c-ptr) (pks c-ptr) (n i64) (dim i64) (lanes2 c-ptr) (out-pks c-ptr)) -> i64)
+(extern-c l-fill "ref_vec_fill" ((out-lanes c-ptr) (n i64) (tmp c-ptr) (cap i64) (dim i64) (seed i64)) -> i64)
+(extern-c l-fold "ref_fnv_fold" ((hash c-ptr) (in-ids c-ptr) (n i64)) -> i64)
+
+;; A C loop must have succeeded.
+(def- loop-ok ((db int) (rc i64) (what str)) -> bool (!io !ffi)
+  (h/need (fx= rc 1) 1 (cat "SQLite failed at " what ": " (h/sq-errmsg db))))
+
+;; Store n vectors of dim lanes from src in a new WAL database at path, timed from the open to the close.
+(def- store ((path str) (slot int) (src int) (n i64) (dim i64)) -> i64 (!io !ffi)
+  (let* ((t0 (now-ns))
+         (db (h/sq-open path slot)))
+    (h/sq-exec db (cat "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+                       "CREATE TABLE vecs (id INTEGER PRIMARY KEY, emb BLOB NOT NULL);BEGIN;"))
+    (let ((ins (h/sq-prepare db "INSERT INTO vecs(id, emb) VALUES(?, ?);" slot)))
+      (loop-ok db (t-insert ins src n dim) "insert")
+      (h/sq-finalize db ins)
+      (h/sq-exec db "COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
+      (h/sq-close db)
+      (fx- (now-ns) t0))))
+
+;; Reopen path read-only, with the page cache as it happens to be, and load every vector into slab and pks.
+(def- load ((path str) (slot int) (slab int) (pks int) (n i64) (dim i64)) -> i64 (!io !ffi)
+  (let* ((t0 (now-ns))
+         (db (h/sq-open-readonly path slot))
+         (sel (h/sq-prepare db "SELECT id, emb FROM vecs ORDER BY id ASC;" slot)))
+    (loop-ok db (t-load sel slab pks n dim) "reopen load")
+    (h/sq-finalize db sel)
+    (h/sq-close db)
+    (fx- (now-ns) t0)))
+
+;; Time queries i on, storing each latency, folding each top ten into the hash after its clock has stopped, and
+;; returning the total.
+(def- queries ((slab int) (pks int) (qs int) (lats int) (hits int) (hash int) (n i64) (dim i64) (i i64) (nq i64)
+               (total i64))
+    -> i64 (!io !ffi)
+  (if (fx>= i nq)
+    total
+    (let ((dt (t-query slab pks n dim (+ qs (fx* i (fx* dim 4))) hits)))
+      (ffi-write-i64 lats (fx* 8 i) dt)
+      (h/need (fx= (l-fold hash hits 80) 10) 1 "top ten hashing failed")
+      (queries slab pks qs lats hits hash n dim (fx+ i 1) nq (fx+ total dt)))))
+
+;; Generate the corpus and the queries from one seed, store and reload the corpus, scan it, and report.
+(def- run ((path str) (n i64) (dim i64) (nq i64)) -> i64 (!io !fs !ffi)
+  (let* ((slot (h/mem 8)) (scratch (h/mem (h/sample-bytes))) (tmp (h/mem (fx* dim 8)))
+         (src (h/mem (fx* n (fx* dim 4)))) (qs (h/mem (fx* nq (fx* dim 4))))
+         (seed (l-fill src (fx* n dim) tmp dim dim (fx+ 10007 dim))))
+    (h/need (and (fx>= seed 0) (fx>= (l-fill qs (fx* nq dim) tmp dim dim seed) 0)) 1 "vector generation failed")
+    (let ((insert-ns (store path slot src n dim)))
+      (h/free-mem src)
+      (h/free-mem tmp)
+      (let* ((slab (h/mem (fx* n (fx* dim 4)))) (pks (h/mem (fx* n 8))) (lats (h/latencies nq))
+             (load-ns (load path slot slab pks n dim)) (hits (h/mem 80)) (hash (h/mem 8)))
+        (ffi-write-u64 hash 0 14695981039346656037)
+        (t-warm slab pks n dim qs (if (fx< nq 5) nq 5))
+        (let* ((total (queries slab pks qs lats hits hash n dim 0 nq 0))
+               (p50 (h/pct-ns lats nq 50)) (p99 (h/pct-ns lats nq 99)) (kb (h/vmhwm-kb scratch)))
+          (print (cat "{\"n_vectors\":" (str n) ",\"dim\":" (str dim)
+                      ",\"metric\":\"cosine\",\"ranking_key\":\"neg_dot_f64\""
+                      ",\"reopen_page_cache\":\"uncontrolled_warm\",\"n_queries\":" (str nq)
+                      ",\"sqlite_insert_ms\":" (h/fmt-f64 "%.3f" (f64/ (f64 insert-ns) 1000000.0))
+                      ",\"sqlite_reopen_load_ms\":" (h/fmt-f64 "%.3f" (f64/ (f64 load-ns) 1000000.0))
+                      ",\"query_p50_ms\":" (h/fmt-f64 "%.3f" (f64/ (f64 p50) 1000000.0))
+                      ",\"query_p99_ms\":" (h/fmt-f64 "%.3f" (f64/ (f64 p99) 1000000.0))
+                      ",\"query_qps\":" (h/fmt-f64 "%.2f" (if (fx> total 0) (f64/ (f64* (f64 nq) 1.0e9) (f64 total)) 0.0))
+                      ",\"top10_hash\":\"" (h/hash-hex hash) "\",\"vmhwm_kb\":" (str kb) "}"))
+          (h/free-mem slab) (h/free-mem pks) (h/free-mem qs) (h/free-mem lats)
+          (h/free-mem hits) (h/free-mem hash) (h/free-mem slot) (h/free-mem scratch)
+          0)))))
+
+;; One argument inside its bounds, or nil.
+(def- bounded ((s str) (lo i64) (hi i64)) -> (? i64)
+  (let ((v (h/parse-c-int s nil)))
+    (cond
+      ((or (null v) (< v lo) (> v hi)) nil)
+      ((fixnump v) v)
+      (t nil))))
+
+;; Entry: a usage or argument error is status 2. The bounds keep every allocation size far inside 64 bits, which
+;; is why the overflow checks of the C program have nothing left to catch.
+(def main () -> i64 (!io !fs !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (fx< (len args) 4)
+      (progn (print-err "usage: bench_w7_sqlite_ref <db_path> <n_vectors> <dim> <n_queries>") 2)
+      (let ((n (bounded (nth 1 args) 10 10000000)) (dim (bounded (nth 2 args) 1 4096))
+            (nq (bounded (nth 3 args) 1 1000000)))
+        (if (or (null n) (null dim) (null nq))
+          (progn (print-err "bench_w7_sqlite_ref: invalid numeric argument") 2)
+          (run (nth 0 args) n dim nq))))))
