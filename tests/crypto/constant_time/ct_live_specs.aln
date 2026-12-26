@@ -1,0 +1,101 @@
+;;; tests/crypto/constant_time/ct_live_specs.aln -- Guard against --ct-check specs that name a hollow function
+;;;
+;;; A private function returning several values is compiled into an unboxed twin (`__air_lam_<name>_rmv`). Every caller uses
+;;; the twin, and what is left under the original name is a stub that returns nil. A spec on that name checks the stub, so
+;;; it passes whatever the source does. The probes here call such functions and fold every result into one word, which
+;;; makes the verifier analyze the code that runs. `hollow-specs` finds specs that still name a stub.
+;;; Imported by ct_taint_test.aln and crypto_ct_audit_test.aln. Uses builtins only, so it passes --strict-types.
+
+(module ct_live_specs
+  (export hollow-specs p256-live-exports p256-live-probes p256-live-specs p256-live-calls
+          wl-live-exports wl-live-probes wl-live-specs wl-live-calls)
+
+  ;; "<pre>0<post><sep><pre>1<post>..." for i..n-1.
+  (def- each ((pre str) (post str) (sep str) (i i64) (n i64)) -> str
+    (if (fx>= i n) "" (cat (if (fx= i 0) "" sep) pre (str i) post (each pre post sep (fx+ i 1) n))))
+
+  ;; P-256 kernels of n secret fixnum arguments and five results: (name lead n), where lead is a public first argument.
+  (struct Kern (name str) (lead str) (n i64))
+
+  ;; The limb kernels under test.
+  (def- kerns () -> (list Kern)
+    (list (make-kern "fe-sub-p-if-ge" "" 6) (make-kern "sn-sub-n-if-ge" "" 6) (make-kern "fe-wide" "" 5)
+          (make-kern "divsteps" "0 " 7) (make-kern "sn-neg" "" 5) (make-kern "fe-mul" "" 10) (make-kern "fe-sqr" "" 5)
+          (make-kern "fe-add" "" 10) (make-kern "fe-sub" "" 10) (make-kern "fe-inv" "" 5) (make-kern "sn-mul" "" 10)))
+
+  ;; Probe definition of one kernel.
+  (def- kern-probe ((k Kern)) -> str
+    (cat "  (def lv-" (kern-name k) " (" (each "(a" " i64)" " " 0 (kern-n k)) ") -> i64\n"
+         "    (lv-fold (" (kern-name k) " " (kern-lead k) (each "a" "" " " 0 (kern-n k)) ")))\n"))
+
+  ;; Concatenate f over ks, separated by sep.
+  (def- over ((f (fn (Kern) str)) (sep str) (ks (list Kern))) -> str
+    (if (null ks) "" (cat (funcall f (car ks)) (if (null (cdr ks)) "" sep) (over f sep (cdr ks)))))
+
+  ;; Names the P-256 probes add to the export list of crypto_p256.
+  (def p256-live-exports () -> str
+    (cat (over (lambda ((k Kern)) -> str (cat "lv-" (kern-name k))) " " (kerns)) " lv-be32-limbs lv-comb-odd"))
+
+  ;; P-256 probe definitions for the module scope of crypto_p256.
+  (def p256-live-probes () -> str
+    (cat "  (defmacro lv-fold (call)\n"
+         "    `(bind ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)) ,call (fxxor (fxxor (fxxor r0 r1) (fxxor r2 r3)) r4)))\n"
+         (over kern-probe "" (kerns))
+         "  (def lv-be32-limbs ((s str)) -> i64 (lv-fold (be32-limbs s 0)))\n"
+         "  (def lv-comb-odd ((s str)) -> i64 (lv-fold (comb-odd s)))\n"))
+
+  ;; Specs of the P-256 probes.
+  (def p256-live-specs () -> (list str)
+    (append (kern-specs (kerns)) (list "crypto_p256/lv-be32-limbs:0s" "crypto_p256/lv-comb-odd:0s")))
+
+  ;; Spec of every limb kernel: all n arguments secret fixnums.
+  (def- kern-specs ((ks (list Kern))) -> (list str)
+    (if (null ks) nil
+      (cons (cat "crypto_p256/lv-" (kern-name (car ks)) ":" (each "" "x" "," 0 (kern-n (car ks)))) (kern-specs (cdr ks)))))
+
+  ;; Driver forms that keep the P-256 probes reachable (p256 = alias of crypto_p256, k = a 32-byte string).
+  (def p256-live-calls () -> str
+    (cat (over (lambda ((k Kern)) -> str (cat "(print (p256/lv-" (kern-name k) " " (each "" "" " " 0 (kern-n k)) "))")) " " (kerns))
+         " (print (p256/lv-be32-limbs k)) (print (p256/lv-comb-odd k))"))
+
+  ;; Names the point-addition probes add to crypto_wl_ecc.
+  (def wl-live-exports () -> str "lv-p256-add lv-p384-add")
+
+  ;; Point-addition probes: the encoded sum and the zero mask as a pair, so both results are used.
+  (def wl-live-probes () -> str
+    (cat "  (def lv-p256-add ((p str) (q str)) -> (pair str i64)\n"
+         "    (bind ((s str) (z i64)) (p256-point-add-vm p q) (cons s z)))\n"
+         "  (def lv-p384-add ((p str) (q str)) -> (pair str i64)\n"
+         "    (bind ((s str) (z i64)) (p384-point-add-vm p q) (cons s z)))\n"))
+
+  ;; Specs of the point-addition probes.
+  (def wl-live-specs () -> (list str) (list "crypto_wl_ecc/lv-p256-add:0s,1s" "crypto_wl_ecc/lv-p384-add:0s,1s"))
+
+  ;; Driver forms for the point-addition probes (ecc = alias of crypto_wl_ecc, p256 and p = encoded points).
+  (def wl-live-calls () -> str "(print (ecc/lv-p256-add p256 p256)) (print (ecc/lv-p384-add p p))")
+
+  ;; Last offset of needle in s from i on, or best.
+  (def- last-find ((s str) (needle str) (i i64) (best i64)) -> i64
+    (let ((k (string-find s needle i))) (if (fx< k 0) best (last-find s needle (fx+ k 1) k))))
+
+  ;; Number of occurrences of needle in s from i on.
+  (def- count-of ((s str) (needle str) (i i64) (n i64)) -> i64
+    (let ((k (string-find s needle i))) (if (fx< k 0) n (count-of s needle (fx+ k 1) (fx+ n 1)))))
+
+  ;; Text of the last definition (AIR-L follows AIR-H) of name in dump, or "".
+  (def- body-of ((dump str) (name str)) -> str
+    (let* ((h (last-find dump (cat "\n  (func " name " (") 0 -1))
+           (m (if (fx< h 0) (last-find dump (cat "/" name " ((") 0 -1) h)))
+      (if (fx< m 0) ""
+        (let ((e (string-find dump "\n  (func " (fx+ m 1)))) (sub dump m (if (fx< e 0) (len dump) e))))))
+
+  ;; Specs whose function is absent from the AIR dump or only builds nil results.
+  (def hollow-specs ((dump str) (specs (list str)) (acc (list str))) -> (list str)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (b (body-of dump (sub sp 0 (string-find sp ":" 0))))
+             (defs (count-of b "\n      (= " 0 0))
+             (nils (count-of b "(h.const nil)" 0 0)))
+        (hollow-specs dump (cdr specs)
+                      (if (or (equal b "") (and (fx> defs 0) (fx= defs nils))) (cons (cat sp " checks a hollow function") acc) acc))))))
