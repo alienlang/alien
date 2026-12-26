@@ -22,7 +22,8 @@
           pi f64-finite? f64-le f64-ge f64-abs f64-min f64-max f64-clamp f64-floor f64-ceil f64-hypot
           safe-floor-i64 safe-ceil-i64 safe-round-i64 safe-round-u8 clamp-i64 min-i64 max-i64 checked-mul-max align4
           f64-exp f64-log f64-pow f64-cbrt f64-sin f64-cos f64-atan f64-atan2
-          make-strip-ranges copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips trans-cols
+          make-strip-ranges choose-par-strips strip-halo-rows
+          copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips trans-cols
           pack-u8-4cols-span quant-row-u8-c clamp-quant-row! store-quant-row!
           fill-f64-span unpack-u8-row pad-u8-row-f64 pad-f64-row-f64 vconv-pairs3 vconv-acc3 row-max-f64
           pad-stride make-u8-f64-lut vconv-sym-seed3
@@ -720,6 +721,16 @@
       (vec)
       (let ((k (min-i64 n (clamp-i64 nb 1 1024))))
         (strip-ranges-loop 0 k (fx/ n k) (fxmod n k) nil))))
+
+  ;; Chooses power-of-two strip count (8 or 16) matching T=1/4/8/16 pools evenly with zero tail imbalance.
+  (def choose-par-strips ((h i64) (px i64) (min-rows i64) (px16 i64)) -> i64
+    (if (and (fx>= h (fxshl min-rows 4)) (fx>= px px16)) 16 8))
+
+  ;; Computes minimal contiguous source row window [sy0, sy1) covering border-idx(y, h, border) for y in [y0-r, y1-1+r].
+  (def strip-halo-rows ((y0 i64) (y1 i64) (h i64) (r i64) (border BorderMode)) -> (pair i64 i64)
+    (if (fx<= r 0)
+      (cons y0 y1)
+      (cons (max-i64 0 (fx- y0 r)) (min-i64 h (fx+ y1 r)))))
 
   ;; Copies cnt bytes from src[soff .. soff+cnt) into affine dst[doff .. doff+cnt) via zero-alloc u8-vec-copy.
   (def copy-u8-span ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (cnt i64)) -> !u8-vec

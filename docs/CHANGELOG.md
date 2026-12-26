@@ -6,10 +6,26 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Scaled `lib/vision/` multi-core `pmap-vec` pipelines across T=1, T=4, T=8, and T=16 while preserving bit-exact
+  parity across `-O1`, `-O2`, `GC64K`, and all worker counts: added balanced power-of-two `choose-par-strips` (8
+  strips below 524,288 px, 16 strips at >= 524,288 px; >= 2,097,152 px for grayscale nearest resize, while keeping
+  the prior strip selector on grayscale Gaussian blur, Harris response, and Harris corners for cold-start parity) and
+  `strip-halo-rows` in `vision_core.aln`; fused horizontal and vertical passes into single-fork strip-parallel
+  `pmap-vec` workers with halo-ratio gates for box blur (`i32-vec` prefix/column accumulators, hoisted `r <= 128`
+  exact multiply-shift reciprocal vs `r > 128` division path, 12.4x-16.2x warm T8/T16, 8.57x cold T16, and 4.20x
+  warm T1 on 1080p r=5) and morphology (branchless fused scalar interior r=1 loops and reused monotonic-deque buffers
+  with 8-partition independent column-parallel fallback for wide-short `h < 32` shapes and large radii, 6.3x-7.4x
+  warm T8/T16 and 3.55x cold T16 on 1080p r=1 erode, 1.05x-1.08x cold T16 and 1.00x-1.04x warm T1/T8/T16 on 1080p
+  r=5/32/128); fused RGBA Gaussian blur (3.0x-3.3x warm T8/T16, 1.71x cold T16) and RGBA resampling (1.8x-2.1x warm
+  Lanczos-3, 1.72x cold T16, and ~19x nearest at T=16) via SIMD `u8-vec-deinterleave`/`u8-vec-interleave` strip
+  workers (with a ~12-26% peak RSS tradeoff on sequential 2048x2048 RGBA strips); packed parallel Sobel strips into
+  flat `f64-vec` leaves for parallel decode (1.54x at T=16) alongside 1.30x-1.95x T=16 gains on bilateral, median,
+  and warps; and added independent naive-reference oracles plus pinned
+  `T1 == T4 == T8 == T16` SHA-256 parity across 17 parallel vision cases in
+  `tests/stdlib/media/vision_regress_test.aln` and `tests/run_pkg_test.aln`.
 - Accelerated AArch64 NEON runtime kernels with `-Os` size-neutral gating (`<= 0 B` `-Os`): 64B/iter NEON loops for `rt_w1x_find_byte_sse`, `rt_b_bytes_find_byte_in`, `rt_w1x_skip_ws_avx`, `rt_w1x_scan_atom_avx`, `rt_w1x_html_special_sse`, `rt_w1x_i32_filter_count_avx`, `rt_w1x_f64_axpy_avx`, `rt_w1d_eq_bytes_val`/`rt_w1x_eq_bytes_avx_val`, `rt_w1d_sfind_neon`, `rt_w1d_quote_bytes`, `rt_w1d_u8_move`, `rt_w1s_evac_copy_mem`, `rt_w1d_u64_to_str`, and long string/vector copy helpers (`quote_bytes` 8.22x, `str_append2` 2.38x, `sfind` 2.09x in QEMU microbenches; `tests/multi_target/aarch64/a64_neon_runtime_test.aln`).
 
 - Fixed three AArch64 codegen/debug correctness bugs: preserved `-g` vs stripped `_start` and `xa_init_program` short-prefix parity (including initializers straddling the 32 KiB cutoff, fixing `p3_dwarf_a64_macho_test` and `p4_dwarf_locals_inlined_test` parity failures), fixed IPRA `bl` callee-live killing `x12..x15` in `xa-be-a64-peep-gpr-dead-in-p` (eliminating live miscompiles verified across 15,000+ differential fuzz modules), and guarded TCE outlining against non-terminator fallthrough (`tests/multi_target/aarch64/a64_w2a_bugfix_test.aln`).
-
 - Accelerated `data.parquet/read-parallel` multi-core scaling on homogeneous required INT64/INT32 PLAIN/SNAPPY/LZ4_RAW
   workloads (interleaved x86-64 CPUs 64-79 vs `49f5515d0af`; warm `parquet_par_read` `2x16x16,384` Snappy INT64:
   T8 `-2.09%`, T16 `-7.22%`, default-16 `-2.75%` on 15x3 reps and T16 `-1.03%` / default-16 `-2.09%` on 15x5 reps;
