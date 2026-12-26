@@ -18,9 +18,10 @@
   (defmacro u64-fx (x mask)
     `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
 
-  ;; Computes the 16-bit 5-byte hash index into w[53760..119295] from the low 40 bits of u64 word w64 (1 multiply, 0 mask).
+  ;; Computes the 16-bit 5-byte hash index into w[53760..119295] from low 40 bits of u64 w64 (pre-shifted mul -> 0 shl, 0 mask!).
+  ;; Exact identity: ((w64 << 24) * 889523592379) mod 2^64 == (w64 * 14923729446438436864) mod 2^64.
   (defmacro h5-of (w64)
-    `(let ((__h (u64-shr (u64* (u64-shl ,w64 24) (u64 889523592379)) 48)))
+    `(let ((__h (u64-shr (u64* ,w64 14923729446438436864) 48)))
        (fx+ 53760 (if (fixnump __h) __h 0))))
 
   ;; Computes 14-bit 4-byte hash slot in w[119296..135679] from low 32 bits of u64 w64 (0 post-shift mask).
@@ -116,24 +117,32 @@
                            (bc1 (fxor bd1 (fxor (fxshl bl1 16) (fxor (fxshl (fx- ch 1) 25) (fxshl stop 38))))))
                       (l6-search-slow s w nxt i bc1 t1)))))))))))
 
-  ;; Call-free 2x-unrolled 0-BCE hash-chain miss scanner for chain-search; returns (rem-ch<<32)|hit-c or 0.
+  ;; Call-free 4x-unrolled 0-BCE hash-chain miss scanner for chain-search; returns (rem-ch<<32)|hit-c or 0.
   ;; d-ch packs (delta + 256) in bits 0..9 and exact remaining hop count ch in bits 10..23 (caller ensures c >= min-c, ch >= 1).
   (def- cs-scan-hit ((s str) (w &i32-vec) (c i64) (min-c i64) (d-ch i64) (key i64)) -> i64
     (if (fx< (i32-vec-len w) 53760)
       0
-      (let ((dl (fx- (fxand d-ch 1023) 256)))
+      (let ((dl (fx- (fxand d-ch 1023) 256))
+            (c2 (i32-vec-ref w (fx+ 20992 (fxand (fx- c 1) 32767)))))
         (cond
           ((fx= (bytes-u32-at s (fx+ c dl)) key) (fxor c (fxshl (fxshr d-ch 10) 32)))
-          ((fx< d-ch 2048) 0)
+          ((or (fx< d-ch 2048) (fx< c2 min-c)) 0)
+          ((fx< d-ch 4096) (cs-scan-hit s w c2 min-c (fx- d-ch 1024) key))
           (t
-           (let ((c2 (i32-vec-ref w (fx+ 20992 (fxand (fx- c 1) 32767)))))
+           (let ((c3 (i32-vec-ref w (fx+ 20992 (fxand (fx- c2 1) 32767)))))
              (cond
-               ((fx< c2 min-c) 0)
                ((fx= (bytes-u32-at s (fx+ c2 dl)) key) (fxor c2 (fxshl (fx- (fxshr d-ch 10) 1) 32)))
-               ((fx< d-ch 3072) 0)
+               ((fx< c3 min-c) 0)
                (t
-                (let ((c3 (i32-vec-ref w (fx+ 20992 (fxand (fx- c2 1) 32767)))))
-                  (if (fx< c3 min-c) 0 (cs-scan-hit s w c3 min-c (fx- d-ch 2048) key)))))))))))
+                (let ((c4 (i32-vec-ref w (fx+ 20992 (fxand (fx- c3 1) 32767)))))
+                  (cond
+                    ((fx= (bytes-u32-at s (fx+ c3 dl)) key) (fxor c3 (fxshl (fx- (fxshr d-ch 10) 2) 32)))
+                    ((fx< c4 min-c) 0)
+                    ((fx= (bytes-u32-at s (fx+ c4 dl)) key) (fxor c4 (fxshl (fx- (fxshr d-ch 10) 3) 32)))
+                    ((fx< d-ch 5120) 0)
+                    (t
+                     (let ((c5 (i32-vec-ref w (fx+ 20992 (fxand (fx- c4 1) 32767)))))
+                       (if (fx< c5 min-c) 0 (cs-scan-hit s w c5 min-c (fx- d-ch 4096) key))))))))))))))
 
   ;; Zero-spill 6-param longest-match search probing first link inline before calling cs-scan-hit.
   ;; i-jo-off = i(0..28) | jo(29..37) | off(38..46); bc-ch = bd(0..15) | bl(16..24) | nice(25..33) | ch(34..46).
@@ -363,7 +372,8 @@
                  (fxand bc 33554431)
                  (l6-search-leaf s w (i32-vec-ref w (fx+ 20992 (fxand p 32767))) pos (fx- bc 33554432) t32))))
             (t
-             (let* ((ml (ml-u64-52 s p pos 4))
+             (let* ((x4 (u64-xor (bytes-u64-at s (fx+ p 4)) (bytes-u64-at s (fx+ pos 4))))
+                    (ml (if (not (u64= x4 0)) (fx+ 4 (fxshr (i64-ctz x4) 3)) (ml-u64-52 s p pos 12)))
                     (bd0 (fxand bc 65535))
                     (win (or (fx> ml bl) (and (fx= ml bl) (fx> ml 4) (fx< d bd0))))
                     (bl1 (if win ml bl)) (bd1 (if win d bd0))
