@@ -3442,6 +3442,7 @@
                             "@%p0 bra L_S;\nL_S:\nL_W:\nmbarrier.try_wait.parity.shared.b64 %p1, [%r20], 0;\n"
                             "@!%p1 bra L_W;\nld.shared.f32 %f0, [%r0];")))
          (e-tma-ld '(err . "Oracle 2: ordering violation: shared memory accessed while TMA bulk load is in-flight before mbarrier wait"))
+         (e-tma-ret '(err . "Oracle 2: ordering violation: unawaited TMA bulk load before ret"))
          (e-tma-st '(err . "Oracle 2: ordering violation: CTA/WG rendezvous (bar.sync or post-fence mbarrier arrive+wait) must follow fence.proxy.async before TMA store"))
          (e-cp-ld '(err . "Oracle 2: ordering violation: shared load of in-flight cp.async destination before wait")))
     (check! "mbarrier arrive.wait and arrive_drop.wait never clear TMA load or store dirty state"
@@ -3452,13 +3453,233 @@
     (check! "ooff-join (-16 . ge) with exact 64 preserves lower bound (disjoint +0 ok, overlapping +16 err)"
             (and (eq (car (o2/verify-lowered-ptx-cabi (mk-neg-ge "%rd2"))) 'ok)
                  (equal (o2/verify-lowered-ptx-cabi (mk-neg-ge "%rd2+16")) e-cp-ld)))
-    (check! "tlds self-join merges duplicate __CLOBBERED__ keys and preserves 8-entry widening parity"
+    (check! "tlds self-join merges duplicate __CLOBBERED__ keys and avoids premature 8-entry overflow"
             (and (equal (o2/verify-lowered-ptx-cabi k-clob) e-tma-ld)
-                 (equal (o2/verify-lowered-ptx-cabi k-t8) e-tma-ld)))))
+                 (equal (o2/verify-lowered-ptx-cabi k-t8) e-tma-ret)))))
+
+;; Builds a 64-thread SM90a C-ABI fixture with 10 shared buffers and mbarrier registers.
+(def- tlds-fixture ((body str)) -> str
+  (cat (ptx-head "8.5" "sm_90a") ".visible .entry k0(\n.param .u64 p_a\n)\n.reqntid 64\n{\n"
+       ".shared .align 128 .b8 sm0[256];\n.shared .align 128 .b8 sm1[256];\n"
+       ".shared .align 128 .b8 sm2[256];\n.shared .align 128 .b8 sm3[256];\n"
+       ".shared .align 128 .b8 sm4[256];\n.shared .align 128 .b8 sm5[256];\n"
+       ".shared .align 128 .b8 sm6[256];\n.shared .align 128 .b8 sm7[256];\n"
+       ".shared .align 128 .b8 sm8[256];\n.shared .align 128 .b8 sm9[256];\n"
+       ".shared .align 8 .b64 mb[32];\n.shared .align 8 .b64 __CLOBBERED__[1];\n"
+       ".shared .align 8 .b64 __MULTI__[1];\n"
+       ".reg .pred %p<4>;\n.reg .u32 %r<32>;\n.reg .u64 %rd<8>;\n.reg .f32 %f<4>;\n"
+       "ld.param.u64 %rd0, [p_a];\nmov.u32 %r10, %tid.x;\nsetp.eq.u32 %p0, %r10, 0;\n"
+       "mov.u32 %r0, sm0;\nmov.u32 %r1, sm1;\nmov.u32 %r2, sm2;\nmov.u32 %r3, sm3;\n"
+       "mov.u32 %r4, sm4;\nmov.u32 %r5, sm5;\nmov.u32 %r6, sm6;\nmov.u32 %r7, sm7;\n"
+       "mov.u32 %r8, sm8;\nmov.u32 %r9, sm9;\nmov.u32 %r12, mb;\nmov.u32 %r20, mb;\n"
+       "add.u32 %r21, %r20, 8;\nadd.u32 %r29, %r20, 72;\nadd.u32 %r30, %r20, 80;\n"
+       body "\nret;\n}\n"))
+
+;; Emits a TMA 1D bulk tensor load targeting dst and tracked by mbar.
+(def- tlds-issue ((dst str) (mbar str)) -> str
+  (cat "cp.async.bulk.tensor.1d.shared::cluster.global.tile.mbarrier::complete_tx::bytes ["
+       dst "], [%rd0, {%r10}], [" mbar "];\n"))
+
+;; Emits a try_wait spin loop on mbar at label lbl.
+(def- tlds-wait ((lbl str) (mbar str)) -> str
+  (cat lbl ":\nmbarrier.try_wait.parity.shared.b64 %p1, [" mbar "], 0;\n@!%p1 bra " lbl ";\n"))
+
+;; Verifies tlds-add overflow preservation, length-8 same-key updates, and 8-barrier acceptance.
+(def- test-o2-tlds-soundness () -> bool !io
+  (let* ((lds8 (cat (tlds-issue "%r0" "%r20") (tlds-issue "%r1" "%r21") (tlds-issue "%r2" "%r22")
+                    (tlds-issue "%r3" "%r23") (tlds-issue "%r4" "%r24") (tlds-issue "%r5" "%r25")
+                    (tlds-issue "%r6" "%r26") (tlds-issue "%r7" "%r27")))
+         (lds9 (cat lds8 (tlds-issue "%r8" "%r28")))
+         (wait8 (cat (tlds-wait "L0" "%r20") (tlds-wait "L1" "%r21") (tlds-wait "L2" "%r22")
+                     (tlds-wait "L3" "%r23") (tlds-wait "L4" "%r24") (tlds-wait "L5" "%r25")
+                     (tlds-wait "L6" "%r26") (tlds-wait "L7" "%r27")))
+         (reads8 (cat "ld.shared.f32 %f0, [%r0];\nld.shared.f32 %f0, [%r1];\n"
+                      "ld.shared.f32 %f0, [%r2];\nld.shared.f32 %f0, [%r3];\n"
+                      "ld.shared.f32 %f0, [%r4];\nld.shared.f32 %f0, [%r5];\n"
+                      "ld.shared.f32 %f0, [%r6];\nld.shared.f32 %f0, [%r7];\n"))
+         (e-tma-ld
+           (cons 'err (cat "Oracle 2: ordering violation: "
+                           "shared memory accessed while TMA bulk load is in-flight before mbarrier wait")))
+         (all-regs-rejected
+           (lambda ((prefix str) (regs (list str)))
+             (let ((go (lambda (self rs)
+                         (cond ((null rs) t)
+                               ((equal (o2/verify-lowered-ptx-cabi
+                                         (tlds-fixture (cat prefix "ld.shared.f32 %f0, [" (car rs) "];")))
+                                       e-tma-ld)
+                                (self self (cdr rs)))
+                               (t nil)))))
+               (go go regs))))
+         (regs9 '("%r0" "%r1" "%r2" "%r3" "%r4" "%r5" "%r6" "%r7" "%r8"))
+         (join9 (cat "@%p0 bra L_B;\n"
+                     (tlds-issue "%r0" "%r20") (tlds-issue "%r1" "%r21") (tlds-issue "%r2" "%r22")
+                     (tlds-issue "%r3" "%r23") (tlds-issue "%r4" "%r24") "bra L_J;\nL_B:\n"
+                     (tlds-issue "%r5" "%r25") (tlds-issue "%r6" "%r26") (tlds-issue "%r7" "%r27")
+                     (tlds-issue "%r8" "%r28") "L_J:\n"))
+         (lds10 (cat lds9 (tlds-issue "%r9" "%r29") (tlds-wait "L_W29" "%r29")))
+         (upd-ok
+           (lambda ((mb str))
+             (eq (car (o2/verify-lowered-ptx-cabi
+                        (tlds-fixture (cat lds8 (tlds-issue "%r8" mb) wait8 reads8 "ld.shared.f32 %f0, [%r8];"))))
+                 'ok)))
+         (k-upd-neg
+           (tlds-fixture (cat lds8 (tlds-issue "%r8" "%r21") (tlds-wait "L0" "%r20") "ld.shared.f32 %f0, [%r8];")))
+         (k-pos8 (tlds-fixture (cat lds8 wait8 reads8)))
+         (k-pos8-join (tlds-fixture (cat lds8 "@%p0 bra L_S;\nL_S:\n" wait8 reads8))))
+    (check! "9 distinct TMA loads preserve ALL 9 footprints in __MULTI__ (unawaited read 1..9 rejected)"
+            (all-regs-rejected lds9 regs9))
+    (check! "CFG join overflowing past 8 TMA barriers preserves ALL 9 footprints (loads 1..9 rejected)"
+            (all-regs-rejected join9 regs9))
+    (check! "10th TMA load after __MULTI__ overflow remains unwaitable and preserves all footprints"
+            (all-regs-rejected lds10 (append regs9 '("%r9"))))
+    (check! "updating existing mbarrier at length 8 merges without __MULTI__ overflow"
+            (and (upd-ok "%r20") (upd-ok "%r21") (upd-ok "%r24") (upd-ok "%r27")
+                 (equal (o2/verify-lowered-ptx-cabi k-upd-neg) e-tma-ld)))
+    (check! "8 distinct TMA loads (straight-line and self-join) all awaited before reading are accepted"
+            (and (eq (car (o2/verify-lowered-ptx-cabi k-pos8)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-cabi k-pos8-join)) 'ok)))))
+
+;; Pins sticky __MULTI__, clobber dedup, token boundary matching, and alist-has-le-p coverage.
+(def- test-o2-tlds-sticky-and-clobber () -> bool !io
+  (let* ((lds9 (cat (tlds-issue "%r0" "%r20") (tlds-issue "%r1" "%r21") (tlds-issue "%r2" "%r22")
+                    (tlds-issue "%r3" "%r23") (tlds-issue "%r4" "%r24") (tlds-issue "%r5" "%r25")
+                    (tlds-issue "%r6" "%r26") (tlds-issue "%r7" "%r27") (tlds-issue "%r8" "%r28")))
+         (e-tma-ld
+           (cons 'err (cat "Oracle 2: ordering violation: "
+                           "shared memory accessed while TMA bulk load is in-flight before mbarrier wait")))
+         (e-tma-ret '(err . "Oracle 2: ordering violation: unawaited TMA bulk load before ret"))
+         (k-clob-unwait (tlds-fixture (cat (tlds-issue "%r0" "%r20") "add.u32 %r20, %r20, 8;\n"
+                                           (tlds-wait "L_C" "%r20") "ld.shared.f32 %f0, [%r0];")))
+         (join-same (cat "@%p0 bra L_B;\n" (tlds-issue "%r0" "%r20") "bra L_J;\nL_B:\n"
+                         (tlds-issue "%r1" "%r20") "L_J:\n"))
+         (k-sticky-seq (tlds-fixture (cat lds9 (tlds-issue "%r9" "%r29")
+                                          "mbarrier.wait.parity.shared.b64 [%r29], 0;\nld.shared.f32 %f0, [%r9];")))
+         (k-sticky-ja
+           (tlds-fixture (cat "@%p0 bra L_B;\n" lds9 "bra L_J;\nL_B:\n" (tlds-issue "%r9" "%r29")
+                              "L_J:\nmbarrier.wait.parity.shared.b64 [%r29], 0;\nld.shared.f32 %f0, [%r9];")))
+         (k-sticky-jb
+           (tlds-fixture (cat "@%p0 bra L_B;\n" (tlds-issue "%r9" "%r29") "bra L_J;\nL_B:\n" lds9
+                              "L_J:\nmbarrier.wait.parity.shared.b64 [%r29], 0;\nld.shared.f32 %f0, [%r9];")))
+         (k-clob-dedup (tlds-fixture (cat (tlds-issue "%r0" "%r12") (tlds-issue "%r1" "%r12+8")
+                                          "add.u32 %r12, %r12, 16;\n"
+                                          (tlds-issue "%r2" "%r20") (tlds-issue "%r3" "%r21")
+                                          (tlds-issue "%r4" "%r22") (tlds-issue "%r5" "%r23")
+                                          (tlds-issue "%r6" "%r24") (tlds-issue "%r7" "%r25")
+                                          (tlds-issue "%r8" "%r26")
+                                          (tlds-wait "L_W20" "%r20") "ld.shared.f32 %f0, [%r2];")))
+         (same-mb (cat (tlds-issue "%r0" "%r20") (tlds-issue "%r1" "%r20")))
+         (k-multi-loop
+           (tlds-fixture (cat lds9 "L_LP:\nld.shared.f32 %f0, [%r9];\n" (tlds-issue "%r9" "%r29") "@%p0 bra L_LP;")))
+         (k-prefix (tlds-fixture (cat (tlds-issue "%r0" "%r20") "mov.u32 %r2, %r10;\n"
+                                      (tlds-wait "W_A" "%r20") "ld.shared.f32 %f0, [%r0];")))
+         (k-plus-off (tlds-fixture (cat (tlds-issue "%r0" "%r20+8") "add.u32 %r20, %r20, 8;\n"
+                                        (tlds-wait "W_A" "%r20+8") "ld.shared.f32 %f0, [%r0];"))))
+    (check! "clobbered barrier unwaitable and same-key CFG join retains both footprints"
+            (and (equal (o2/verify-lowered-ptx-cabi k-clob-unwait) e-tma-ld)
+                 (equal (o2/verify-lowered-ptx-cabi (tlds-fixture (cat join-same "ld.shared.f32 %f0, [%r0];")))
+                        e-tma-ld)
+                 (equal (o2/verify-lowered-ptx-cabi (tlds-fixture (cat join-same "ld.shared.f32 %f0, [%r1];")))
+                        e-tma-ld)
+                 (eq (car (o2/verify-lowered-ptx-cabi
+                            (tlds-fixture (cat join-same (tlds-wait "L_W" "%r20")
+                                               "ld.shared.f32 %f0, [%r0];\nld.shared.f32 %f0, [%r1];"))))
+                     'ok)))
+    (check! "__MULTI__ stays sticky across updates/joins and tlds-clobber deduplicates __CLOBBERED__"
+            (and (equal (o2/verify-lowered-ptx-cabi k-sticky-seq) e-tma-ld)
+                 (equal (o2/verify-lowered-ptx-cabi k-sticky-ja) e-tma-ld)
+                 (equal (o2/verify-lowered-ptx-cabi k-sticky-jb) e-tma-ld)
+                 (equal (o2/verify-lowered-ptx-cabi k-clob-dedup) e-tma-ret)))
+    (check! "same-key update keeps both footprints, __MULTI__ loop checks grp-le-p, and token match is exact"
+            (and (equal (o2/verify-lowered-ptx-cabi (tlds-fixture (cat same-mb "ld.shared.f32 %f0, [%r0];"))) e-tma-ld)
+                 (equal (o2/verify-lowered-ptx-cabi (tlds-fixture (cat same-mb "ld.shared.f32 %f0, [%r1];"))) e-tma-ld)
+                 (equal (o2/verify-lowered-ptx-cabi k-multi-loop) e-tma-ld)
+                 (eq (car (o2/verify-lowered-ptx-cabi k-prefix)) 'ok)
+                 (equal (o2/verify-lowered-ptx-cabi k-plus-off) e-tma-ld)))))
+
+;; Pins __MULTI__ exit-drain guards against mbar.arrive/bar.sync/5+4 join plus positive 64-thread handoff.
+(def- test-o2-tlds-multi-exit-and-handoff () -> bool !io
+  (let* ((ld-a (tlds-issue "%r0" "%r20"))
+         (lds5 (cat (tlds-issue "%r0" "%r20") (tlds-issue "%r1" "%r21") (tlds-issue "%r2" "%r22")
+                    (tlds-issue "%r3" "%r23") (tlds-issue "%r4" "%r24")))
+         (lds4 (cat (tlds-issue "%r5" "%r25") (tlds-issue "%r6" "%r26")
+                    (tlds-issue "%r7" "%r27") (tlds-issue "%r8" "%r28")))
+         (lds9 (cat lds5 lds4))
+         (e-tma-ret '(err . "Oracle 2: ordering violation: unawaited TMA bulk load before ret"))
+         (arr-a "mbarrier.arrive.shared::cta.b64 %rd1, [%r20];\n")
+         (arr-b "mbarrier.arrive.shared::cta.b64 %rd1, [%r29];\n")
+         (ws "setp.ge.u32 %p0, %r10, 32;\n@%p0 bra L_CONSUMER;\n")
+         (k-h1-arrive (tlds-fixture (cat ws lds9 arr-b "ret;\nL_CONSUMER:\n" (tlds-wait "W_B" "%r29"))))
+         (k-h1-barsync (tlds-fixture (cat "@%p0 bra L_J;\n" lds9 "bra L_J;\nL_J:\nbar.sync 0;\n"
+                                          "@%p0 bra L_C;\nret;\nL_C:\n" (tlds-wait "W_B" "%r29"))))
+         (k-h1-join54 (tlds-fixture (cat ws "@%p0 bra L_B;\n" lds5 arr-b "bra L_J;\nL_B:\n"
+                                         lds4 arr-b "L_J:\nret;\nL_CONSUMER:\n" (tlds-wait "W_B" "%r29"))))
+         (k-handoff (tlds-fixture (cat ws ld-a arr-a (tlds-wait "W_B" "%r29") "ret;\nL_CONSUMER:\n"
+                                       (tlds-wait "W_A" "%r20") "ld.shared.f32 %f0, [%r0];\n" arr-b))))
+    (check! "H1: 9-barrier __MULTI__ overflow is rejected across mbar.arrive, bar.sync, and 5+4 join"
+            (and (equal (o2/verify-lowered-ptx-cabi k-h1-arrive) e-tma-ret)
+                 (equal (o2/verify-lowered-ptx-cabi k-h1-barsync) e-tma-ret)
+                 (equal (o2/verify-lowered-ptx-cabi k-h1-join54) e-tma-ret)))
+    (check! "64-thread warp-specialized producer/consumer handoff is accepted"
+            (eq (car (o2/verify-lowered-ptx-cabi k-handoff)) 'ok))))
+
+;; Pins Sol62 H2 wait-predicate clobber and selective TMA-load invalidation plus valid pipelining.
+(def- test-o2-tlds-wait-predicates () -> bool !io
+  (let* ((poll "mbarrier.try_wait.parity.shared.b64 %p1, [%r20], 0;\n")
+         (rebind "add.u32 %r20, %r20, 8;\n")
+         (branch "@!%p1 bra L_END;\n")
+         (rd-b "ld.shared.f32 %f0, [%r1];\nL_END:")
+         (tma-st (cat "cp.async.bulk.tensor.1d.global.shared::cta.tile.bulk_group [%rd0, {%r10}], [%r1];\n"
+                      "cp.async.bulk.commit_group;\ncp.async.bulk.wait_group 0;\nL_END:"))
+         (e-tma-ld
+           (cons 'err (cat "Oracle 2: ordering violation: "
+                           "shared memory accessed while TMA bulk load is in-flight before mbarrier wait")))
+         (e-tma-st
+           (cons 'err (cat "Oracle 2: ordering violation: CTA/WG rendezvous (bar.sync or post-fence "
+                           "mbarrier arrive+wait) must follow fence.proxy.async before TMA store")))
+         (k-independent (cat (tlds-issue "%r0" "%r20") "L_POLL:\n" poll
+                             (tlds-issue "%r1" "%r21") "@!%p1 bra L_POLL;\n"
+                             "ld.shared.f32 %f0, [%r0];\n" (tlds-wait "W_B" "%r21")))
+         (k-h2-rebind (cat "st.shared.u32 [%r1], %r10;\nfence.proxy.async.shared::cta;\n"
+                           "mbarrier.arrive.shared::cta.b64 %rd1, [%r20];\n" poll rebind branch tma-st))
+         (k-h2-rebind-tma (cat poll rebind (tlds-issue "%r1" "%r20") branch rd-b))
+         (k-h2-pred-clob (cat (tlds-issue "%r0" "%r20") poll "setp.eq.u32 %p1, %r10, 0;\n"
+                              branch "ld.shared.f32 %f0, [%r0];\nL_END:"))
+         (k-h2-postld (cat poll (tlds-issue "%r1" "%r20") branch rd-b))
+         (mk-sentinel
+           (lambda ((sym-nm str))
+             (cat "st.shared.u32 [%r1], %r10;\nfence.proxy.async.shared::cta;\n"
+                  "mbarrier.arrive.shared::cta.b64 %rd1, [" sym-nm "];\n"
+                  "mbarrier.try_wait.parity.shared.b64 %p1, [" sym-nm "], 0;\n"
+                  (tlds-issue "%r2" "%r21") branch tma-st)))
+         (k-tmem-wp-clob
+           (cat (ptx-head "9.0" "sm_100f") ".visible .entry k0(\n.param .u64 p_a\n)\n{\n"
+                ".reg .pred %p<4>;\n.reg .u32 %r<8>;\n.reg .u64 %rd<4>;\n"
+                "tcgen05.mma.cta_group::1.kind::f16 [%r0], %rd0, %rd1, %r2, %p0;\n"
+                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%r1];\nL_W:\n"
+                "mbarrier.try_wait.parity.shared::cta.b64 %p1, [%r1], 0;\n"
+                "setp.eq.u32 %p1, %r0, 0;\n@!%p1 bra L_W;\n"
+                "tcgen05.fence::after_thread_sync;\nret;\n}\n"))
+         (e-tmem-ret
+           '(err . "Oracle 2: ret reached with in-flight tcgen05.{ld,st,mma} before completion")))
+    (check! "H2 pos: issuing TMA load on independent barrier B preserves poll of barrier A"
+            (eq (car (o2/verify-lowered-ptx-cabi (tlds-fixture k-independent))) 'ok))
+    (check! "H2 neg: rebinding polled barrier reg invalidates wp even without subsequent matching TMA load"
+            (and (equal (o2/verify-lowered-ptx-cabi (tlds-fixture k-h2-rebind)) e-tma-st)
+                 (equal (o2/verify-lowered-ptx-cabi (tlds-fixture k-h2-rebind-tma)) e-tma-ld)
+                 (equal (o2/verify-lowered-ptx-cabi (tlds-fixture k-h2-pred-clob)) e-tma-ld)
+                 (equal (o2/verify-lowered-ptx-cabi k-tmem-wp-clob) e-tmem-ret)))
+    (check! "H2 neg: post-poll TMA load on matching or sentinel barrier invalidates wp"
+            (and (equal (o2/verify-lowered-ptx-cabi (tlds-fixture k-h2-postld)) e-tma-ld)
+                 (equal (o2/verify-lowered-ptx-cabi (tlds-fixture (mk-sentinel "__CLOBBERED__"))) e-tma-st)
+                 (equal (o2/verify-lowered-ptx-cabi (tlds-fixture (mk-sentinel "__MULTI__"))) e-tma-st)))))
 
 ;; CLI entrypoint running all ptx_emit_cabi compiler unit tests.
 (def xa-cli-main () -> i64 !io
   (test-o2-l3-regressions)
+  (test-o2-tlds-soundness)
+  (test-o2-tlds-sticky-and-clobber)
+  (test-o2-tlds-multi-exit-and-handoff)
+  (test-o2-tlds-wait-predicates)
   (test-shadowing)
   (test-for-shadowing)
   (test-mma-3x-tf32)
