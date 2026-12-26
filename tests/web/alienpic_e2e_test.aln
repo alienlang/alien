@@ -453,6 +453,8 @@
     (write-file (sh/path-join top "examples/alienpic/ios/ios_cli_common.aln")
       (read-file (sh/path-join root "examples/alienpic/ios/ios_cli_common.aln")))
     (write-file (sh/path-join top pg) (read-file (sh/path-join root pg)))
+    (write-file (sh/path-join top "examples/alienpic/playground/pg_html.aln")
+      (read-file (sh/path-join root "examples/alienpic/playground/pg_html.aln")))
     (write-file (sh/path-join top ios) (read-file (sh/path-join root ios)))
     (h/chk (s/contains (stub-build-err root top pg pg-args (photo-lines 0 24 7 "")) msg) "playground accepted a duplicate photo")
     (h/chk (not (s/contains (stub-build-err root top pg pg-args (photo-lines 0 24 -1 "")) msg)) "playground rejected a correct photo list")
