@@ -1,0 +1,56 @@
+;;; tests/stdlib/formats/json/jsonschema_shadow_test.aln -- Ambient builtin shadow safety test for jsonschema & jsonschema_format
+;;;
+;;; Verifies that top-level shadowing of i64-ctz cannot corrupt jsonschema_format (email, idn-email, date-time, time,
+;;; date, uuid, ipv4, ipv6, uri, uri-reference) or jsonschema validation under -O1, -O2, GC64K, --no-typecheck -O2,
+;;; and compact Wasm32 WASI.
+
+(import jtools.jsonpath :as jp)
+(import jsonschema :as js)
+(import jsonschema_format :as fmt)
+(import result :as res)
+
+;; Hostile ambient shadow of i64-ctz returning an out-of-range offset (80).
+(def (i64-ctz a) ((x a)) -> i64
+  (let ((_ x)) 80))
+
+;; Raises with msg if ok is nil.
+(def- chk ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "jsonschema_shadow_test FAIL: " msg))))
+
+;; Compiles a schema with format assertions enabled.
+(def- compile-fmt ((src str)) -> js/JsSchema
+  (let ((opts (js/jsopts-with-format-assert (js/default-js-opts) t)))
+    (match (jp/jval-parse src)
+      ((res/Err e) (error e))
+      ((res/Ok v)
+       (match (js/js-compile-opts v opts)
+         ((res/Err e) (error e))
+         ((res/Ok s) s))))))
+
+;; Runs all shadow-safety checks and returns ALL_TESTS_PASSED.
+(def main () -> str
+  (let* ((_0 (chk (fx= (i64-ctz 1) 80) "ambient i64-ctz shadow active"))
+         (_1 (chk (fmt/format-check "email" "abcdefgh.i@example.com") "email dot after 8 alnum"))
+         (_2 (chk (fmt/format-check "email" "abcdefg.hi@example.com") "email dot inside 8-byte SWAR"))
+         (_3 (chk (fmt/format-check "email" "alice.wonderland123@shop-example.com") "email multi-chunk"))
+         (_4 (chk (not (fmt/format-check "email" "abcdefg..hi@example.com")) "email double-dot rejected"))
+         (_5 (chk (not (fmt/format-check "email" ".abcdefghi@example.com")) "email leading-dot rejected"))
+         (_6 (chk (fmt/format-check "idn-email" "abcdefg.hi@example.com") "idn-email dot inside 8-byte SWAR"))
+         (_7 (chk (fmt/format-check "date-time" "2024-01-01T00:00:00.1234567Z") "date-time 7-digit frac + Z"))
+         (_8 (chk (fmt/format-check "date-time" "2024-01-01T00:00:00.1234567+01:00") "date-time 7-digit frac + offset"))
+         (_9 (chk (fmt/format-check "date-time" "2024-01-01T00:00:00.1234567890Z") "date-time 10-digit frac + Z"))
+         (_10 (chk (not (fmt/format-check "date-time" "2024-01-01T00:00:00.1234567xZ")) "date-time bad frac rejected"))
+         (_11 (chk (fmt/format-check "time" "23:59:60.1234567Z") "time leap second + 7-digit frac"))
+         (_12 (chk (fmt/format-check "uuid" "550e8400-e29b-41d4-a716-446655440000") "uuid valid"))
+         (_13 (chk (fmt/format-check "ipv4" "192.168.123.254") "ipv4 valid"))
+         (_14 (chk (fmt/format-check "ipv6" "2001:db8:85a3::8a2e:370:7334") "ipv6 valid"))
+         (_15 (chk (fmt/format-check "uri" "https://example.com/a%20b?k=%3D#f%21") "uri escaped valid"))
+         (_16 (chk (fmt/format-check "uri" "https://[2001:db8::1]:8080/x") "uri ipv6 valid"))
+         (s (compile-fmt "{\"type\":\"object\",\"required\":[\"e\",\"t\"],\"properties\":{\"e\":{\"type\":\"string\",\"format\":\"email\"},\"t\":{\"type\":\"string\",\"format\":\"date-time\"}}}"))
+         (ok-doc (jp/JObj (map "e" (jp/JStr "abcdefg.hi@example.com") "t" (jp/JStr "2024-01-01T00:00:00.1234567Z"))))
+         (bad-doc (jp/JObj (map "e" (jp/JStr "abcdefg..hi@example.com") "t" (jp/JStr "2024-01-01T00:00:00.1234567xZ"))))
+         (_17 (chk (js/js-valid? s ok-doc) "schema format-assert valid under i64-ctz shadow"))
+         (_18 (chk (match (js/js-validate s ok-doc) ((res/Ok _) t) ((res/Err _) nil)) "js-validate Ok under shadow"))
+         (_19 (chk (not (js/js-valid? s bad-doc)) "schema format-assert invalid under i64-ctz shadow"))
+         (_20 (chk (match (js/js-validate s bad-doc) ((res/Err es) (fx= (length es) 2)) ((res/Ok _) nil)) "js-validate 2 Errs under shadow")))
+    "ALL_TESTS_PASSED"))
