@@ -736,15 +736,16 @@
       (let ((rt (legacy-route (car routes))))
         (legacy-routes (cdr routes) (if (null rt) acc (cons rt acc))))))
 
-  ;; Dispatches a single exact 4..8B legacy route with direct closure call and zero-tag-check 32-bit path compares.
+  ;; Dispatches a single exact 4..8B legacy route with direct closure call and narrowed inline 32-bit path compares.
   (def- (legacy-single-exact-4-8 h) ((method str) (plen i64) (w0 i64) (off1 i64) (w1 i64)
                                      (handler h)) -> (fn (HttpReq) HttpHandlerOut) !dyn
     (lambda (req)
       (if (not (mapp req))
         (acr-http-text 404 "Not Found")
         (let ((m (get req ':method)) (p (get req ':path)))
-          (if (and (or (eq method m) (equal method m)) (stringp p) (eq (string-length p) plen)
-                   (eq (bytes-u32-at p 0) w0) (eq (bytes-u32-at p off1) w1))
+          (if (and (or (eq method m) (equal method m)) (stringp p)
+                   (let (((ps str) (if (fx= 0 1) "" p)))
+                     (and (eq (string-length ps) plen) (eq (bytes-u32-at ps 0) w0) (eq (bytes-u32-at ps off1) w1))))
             (let* ((out ((if (fx= 0 1) 'fn handler) (if (fx= 0 1) 'req req))) (res (if (fx= 0 1) 'res out)))
               (cond ((not (mapp res)) (acr-http-text 500 "Invalid Handler Response"))
                     ((and (eq (len res) 3) (let ((st (get res ':status))) (and (fixnump st) (fx>= st 100) (fx<= st 999)))
@@ -911,7 +912,7 @@
           nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil)))
       'done))
 
-  ;; Cold fallback for conn-serve-memo when the inline 7-byte SWAR fast path sees OWS, obs-text, long values or CTLs.
+  ;; Cold fallback for conn-serve-memo when the inline SWAR fast path sees OWS, obs-text, long values or CTLs.
   (def- memo-extract-slow ((chunk str) (vlo0 i64) (nel i64)) -> (? str)
     (if (and (fx> nel vlo0) (not (http-no-ctl-p chunk vlo0 nel)))
       nil
@@ -924,7 +925,7 @@
                     (http-trim-right chunk vlo nel) nel)))
         (if (fx< vlo vhi) (sub chunk vlo vhi) ""))))
 
-  ;; L1i-compact direct keep-alive loop for single-header-delta GET/HEAD requests (tail7-first repeat check, pre-deleted hdrs).
+  ;; L1i-compact direct keep-alive loop for single-header-delta GET/HEAD requests (tail7 repeat check, 1..14B SWAR).
   (def- (conn-serve-memo v !e u r) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
                                     (rem-reqs i64) (wire str) (wtail7 i64) (req (map sym u)) (hdrs-base HttpHeaders)
                                     (pre str) (suf str) (vlo0 i64) (suflen i64) (key str)
@@ -950,7 +951,8 @@
                                   (or (fx= vlo0 nel) (fx= (http-common-prefix-len chunk wire vlo0 nel) nel)))
                            req
                            (let* ((vl (fx- nel vlo0))
-                                  (val (if (and (fx> vl 0) (fx<= vl 8) (vis-word7-p tail7)
+                                  (val (if (and (fx> vl 0) (fx<= vl 14) (vis-word7-p tail7)
+                                                (or (fx<= vl 8) (vis-word7-p (bytes-u56-at chunk vlo0)))
                                                 (let ((b0 (byte chunk vlo0))) (and (fx> b0 32) (fx<= b0 126))))
                                          (sub chunk vlo0 nel)
                                          (memo-extract-slow chunk vlo0 nel))))
