@@ -7,9 +7,11 @@
 ;;;     words, foreign imports and text that Lean could read another way (lean_text);
 ;;;   - compiles a private copy of the text it checked, in order, with -DwarningAsError=true, and refuses any output
 ;;;     other than the report below;
-;;;   - replays the compiled modules through the kernel with leanchecker, when it is installed beside lean;
-;;;   - lists every constant of the compiled modules from outside them. Each may use only propext, Classical.choice and
-;;;     Quot.sound, and the written theorems must be exactly those in the source, in the pinned numbers;
+;;;   - lists every constant of the compiled modules from outside them. Each may use only
+;;;     propext, Classical.choice and Quot.sound, and the written theorems must be exactly
+;;;     those in the source, in the pinned numbers;
+;;;   - replays each compiled module one at a time through the kernel with leanchecker, when
+;;;     it is installed beside lean;
 ;;;   - requires the headline theorems of the suite, if any, in the source and in the `#print axioms` report of the last
 ;;;     module.
 ;;; Exit status: 0 when every check passes, 1 when one fails, 2 for a bad command line or no checkout. The checkout tree
@@ -139,8 +141,12 @@
   (def- need-ok ((r Run) (what str) (x Ran)) -> (Result str str)
     (if (fx= (ran-rc x) 0)
       (Ok (ran-out x))
-      (Err (cat what " failed with exit status " (str (ran-rc x)) (if (fx= (ran-rc x) 124) " (time limit)" "") "\n"
-                (shown r x)))))
+      (let* ((rc (ran-rc x))
+             (note (cond
+                     ((fx= rc 124) " (time limit)")
+                     ((fx> rc 128) (cat " (signal " (str (fx- rc 128)) ")"))
+                     (t ""))))
+        (Err (cat what " failed with exit status " (str rc) note "\n" (shown r x))))))
 
   ;; Output of a run that must succeed with nothing on standard error, and nothing at all unless report.
   (def- need-quiet ((r Run) (what str) (x Ran) (report bool)) -> (Result str str)
@@ -253,8 +259,18 @@
               (print (cat "[OK] " rel))
               (compile-all r (cdr srcs) out)))))))
 
-  ;; Replay the compiled modules through the kernel with the leanchecker beside the running Lean, if there is one. Lean
-  ;; names its own prefix, because the binary that was started may be elan's.
+  ;; Replay modules one per leanchecker process. Lean 4.36.0's findOLean caches imported
+  ;; root names from .olean compacted regions without deep-copying them, so multi-module
+  ;; leanchecker runs can SIGSEGV when one IO.asTask frees regions during another findOLean.
+  (def- replay-mods ((r Run) (env (list (pair str (? str)))) (bin str) (mods (list str)))
+      -> (Result bool str) !exec
+    (if (null mods)
+      (Ok t)
+      (m/let-result ((_c (need-ok r "leanchecker" (exec-tool r env (list bin (car mods))))))
+        (replay-mods r env bin (cdr mods)))))
+
+  ;; Replay each compiled module through the kernel with the leanchecker beside the running
+  ;; Lean, if there is one. Lean names its own prefix, since the started binary may be elan.
   (def- replay ((r Run)) -> (Result bool str) (!io !fs-ro !exec)
     (m/let-result ((out (need-ok r "lean --print-prefix" (exec-lean r (list "--print-prefix")))))
       (let* ((ls (lt/lines-of out))
@@ -263,9 +279,10 @@
              (mods (suite-modules (run-suite r)))
              (env (if (null ls) nil (list (cons "LEAN_SYSROOT" (car ls))))))
         (cond
-          ((not (sh/file-p bin)) (progn (print "[SKIP] kernel replay: no leanchecker beside lean") (Ok t)))
+          ((not (sh/file-p bin))
+           (progn (print "[SKIP] kernel replay: no leanchecker beside lean") (Ok t)))
           ((not (sh/safe-exe-p bin)) (Err (cat "not a trusted executable: " bin)))
-          (t (m/let-result ((_c (need-ok r "leanchecker" (exec-tool r env (cons bin mods)))))
+          (t (m/let-result ((_c (replay-mods r env bin mods)))
                (print (cat "[OK] leanchecker replayed " (str (len mods)) " modules"))
                (Ok t)))))))
 
@@ -282,15 +299,17 @@
       (Ok t)
       (progn (print (string-join (lt/lines-of report) "\n")) (lt/check-axioms-report report (suite-headline s)))))
 
-  ;; Run every check in the scratch directory and print the verdict.
+  ;; Run every check in the scratch directory and print the verdict. Audit the compiled
+  ;; environment before kernel replay so forbidden opaque/unsafe/axiom/partial declarations
+  ;; fail closed with their exact audit diagnostic, while replay stays mandatory after audit.
   (def- check-suite ((r Run)) -> (Result bool str) (!io !fs !fs-ro !exec !try)
     (let ((s (run-suite r)))
       (m/let-result ((_v (check-version r))
                      (c (check-sources r))
                      (report (compile-all r (checked-sources c) ""))
                      (_h (check-headline s report))
-                     (_k (replay r))
-                     (a (audit-env r c)))
+                     (a (audit-env r c))
+                     (_k (replay r)))
         (print (cat "[PASS] " (suite-title s) " Lean proofs: " (str (suite-public s)) " public and " (str (suite-private s))
                     " private theorems match the compiled environment, " (str (lt/envaudit-constants a))
                     " constants use only propext, Classical.choice and Quot.sound, 0 sorry, 0 native_decide"))
