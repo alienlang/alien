@@ -23,6 +23,16 @@
 (extern-c c-kc3-elf "kc3_dom_elf_iter" ((im c-ptr) (il u64) (it c-ptr) (itl u64)) -> i64)
 (extern-c c-kc3-sact "kc3_dom_sched_act"
   ((dm c-ptr) (dl u64) (st c-ptr) (sl u64) (cx c-ptr) (cl u64)) -> i64)
+(extern-c c-kc3-trap "kc3_kern_trap_id"
+  ((pc c-ptr) (pl u64) (cvec i64) (cs i64) (rf i64)) -> i64)
+(extern-c c-kc3-yield-idle "kc3_kern_yield_bsp_idle"
+  ((st c-ptr) (sl u64) (fr c-ptr) (fl u64)) -> i64)
+(extern-c c-kc6-kstep "kc6_kern_step"
+  ((pc c-ptr) (pl u64) (cx c-ptr) (cl u64) (ax c-ptr) (al u64)) -> i64)
+(extern-c c-kc6-lcall "kc6_leaf_call"
+  ((a c-ptr) (al u64) (b c-ptr) (bl u64) (c c-ptr) (cl u64)) -> i64)
+(extern-c c-kc7-xlat4 "kc7_kern_xlat4"
+  ((pc c-ptr) (pl u64) (kc c-ptr) (kl u64) (cx c-ptr) (cl u64)) -> i64)
 
 (extern-c c-kcap3-rq "kcap3_reaper_q"
   ((k c-ptr) (kl u64) (q c-ptr) (ql u64) (ops i64) (gen i64)) -> i64)
@@ -1067,10 +1077,117 @@
       (chk (and (= hn -1) (= h0 3) (= hln (- i64max 1)) (= hlh 0)
                 (= how (- i64max 1)) (= hs3 13) (= hok 15)) "vmm_put_hex bounds"))))))
 
+;; Checks kc3_kern_trap_id on one CPU c (0..3): VEC_TIMER honors percpu[c].timer_on, VEC_SPURIOUS -> 8,
+;; VEC_SHOOT -> 2 even with timer_on=0, VEC_KICK -> 3 + kicks++, dev IRQs 80..83 -> 4..7, user/kernel faults.
+(def- check-trap-cpu ((pc int) (c i64)) -> i64 (!ffi !io)
+  (let* ((po (fx* c 256))
+         (_ (progn (ffi-memset pc 0 1024)
+                   (w64 pc 56 1) (w64 pc 312 1) (w64 pc 568 1) (w64 pc 824 1)
+                   (w64 pc (fx+ po 56) 0)))
+         (t-off (c-kc3-trap pc 1024 (fxor c (fxshl 48 8)) 24 514))
+         (sh-off (c-kc3-trap pc 1024 (fxor c (fxshl 64 8)) 24 514))
+         (_ (w64 pc (fx+ po 56) 1))
+         (t-on (c-kc3-trap pc 1024 (fxor c (fxshl 48 8)) 24 514))
+         (sp (c-kc3-trap pc 1024 (fxor c (fxshl 255 8)) 24 514))
+         (kk (c-kc3-trap pc 1024 (fxor c (fxshl 65 8)) 24 514))
+         (kcnt (r64 pc (fx+ po 200)))
+         (d0 (c-kc3-trap pc 1024 (fxor c (fxshl 80 8)) 24 514))
+         (d3 (c-kc3-trap pc 1024 (fxor c (fxshl 83 8)) 24 514))
+         (uf-clean (c-kc3-trap pc 1024 (fxor c (fxshl 14 8)) 51 514))
+         (df0 (r64 pc (fx+ po 232)))
+         (uf-dirty (c-kc3-trap pc 1024 (fxor c (fxshl 14 8)) 51 263170))
+         (df1 (r64 pc (fx+ po 232)))
+         (kf (c-kc3-trap pc 1024 (fxor c (fxshl 14 8)) 24 514)))
+    (sum-rc (list
+      (chk (and (= t-off 1) (= t-on 0) (= sh-off 2) (= sp 8))
+           (cat "kc3_kern_trap_id timer_on/shoot/spurious cpu=" (str c)))
+      (chk (and (= kk 3) (= kcnt 1) (= d0 4) (= d3 7)
+                (= uf-clean 9) (= df0 0) (= uf-dirty 9) (= df1 1) (= kf -1))
+           (cat "kc3_kern_trap_id kick/dev/fault cpu=" (str c)))))))
+
+;; Checks kc3_kern_yield_bsp_idle: saves domain frame, marks DS_RUNNING -> DS_RUNNABLE, loads ST_IDLE(0).
+(def- check-yield-bsp-idle () -> i64 (!ffi !io)
+  (let* ((st (zbuf 8192)) (fr (zbuf 176))
+         (bad-st (c-kc3-yield-idle st 8191 fr 176))
+         (bad-fr (c-kc3-yield-idle st 8192 fr 175))
+         (_ (w64 st 4096 -1))
+         (bad-neg (c-kc3-yield-idle st 8192 fr 176))
+         (_ (w64 st 4096 16))
+         (bad-hi (c-kc3-yield-idle st 8192 fr 176))
+         (_ (progn (w64 st 4096 4) (w32 st 1024 2) (w64 st 4112 7) (w64 st 4120 11)
+                   (w64 fr 136 1073745920) (w64 fr 144 51) (w64 fr 168 43)
+                   (w64 st 4312 1052672) (w64 st 4320 24) (w64 st 4344 32)))
+         (rc (c-kc3-yield-idle st 8192 fr 176))
+         (ok (and (= bad-st -2) (= bad-fr -2) (= bad-neg -2) (= bad-hi -2)
+                  (= rc -1) (= (r64 st 4096) -1) (= (r32 st 1024) 1)
+                  (= (r64 st 4112) 8) (= (r64 st 4120) 12)
+                  (= (r64 st 1240) 1073745920) (= (r64 st 1248) 51) (= (r64 st 1272) 43)
+                  (= (r64 fr 136) 1052672) (= (r64 fr 144) 24) (= (r64 fr 168) 32))))
+    (ffi-free-buf st 8192) (ffi-free-buf fr 176)
+    (chk ok "kc3_kern_yield_bsp_idle context save/load and bounds")))
+
+;; Runs one kc6_kern_step sm=5/sp=0 dispatch probe and returns ctx[40] (25=yield_bsp_idle, 5=sched_tick).
+(def- probe-sm5-act
+  ((pc int) (cx int) (st int) (cpu i64) (cap i64) (src i64) (eoi i64) (nc i64) (tk i64)) -> int (!ffi !io)
+  (progn
+    (ffi-memset pc 0 1024) (ffi-memset cx 0 1344) (ffi-memset st 0 8192)
+    (w64 pc 176 tk)
+    (w64 st (fx+ 4096 (fxshl cpu 8)) 4)
+    (w64 cx 16 5) (w64 cx 24 0) (w64 cx 32 1)
+    (w64 cx 160 cpu) (w64 cx 168 0) (w64 cx 208 eoi) (w64 cx 224 src)
+    (w64 cx 416 nc) (w64 cx 456 cap)
+    (let ((rc (c-kc6-kstep pc 1024 cx 1344 st 8192)))
+      (if (and (= rc 4) (= (r64 cx 24) 2)) (r64 cx 40) -1))))
+
+;; Checks kc6_kern_step timer-vs-kick/AP/non-Capstone/1-vCPU gating, kc7_kern_xlat4 c0=25, and kc6_leaf_call op=124.
+(def- check-bsp-yield-dispatch () -> i64 (!ffi !io)
+  (let* ((pc (zbuf 1024)) (cx (zbuf 1344)) (st (zbuf 8192)) (fr (zbuf 176))
+         (a-timer (probe-sm5-act pc cx st 0 1 6 1 2 1))
+         (a-kick (probe-sm5-act pc cx st 0 1 6 0 2 1))
+         (a-ap (probe-sm5-act pc cx st 1 1 6 1 2 1))
+         (a-nocap (probe-sm5-act pc cx st 0 0 6 1 2 1))
+         (a-sys (probe-sm5-act pc cx st 0 1 0 1 2 1))
+         (a-up0 (probe-sm5-act pc cx st 0 1 6 1 1 0))
+         (a-up1 (probe-sm5-act pc cx st 0 1 6 1 1 1))
+         (a-up2 (probe-sm5-act pc cx st 0 1 6 1 1 2))
+         (a-up3 (probe-sm5-act pc cx st 0 1 6 1 1 3))
+         (a-up4 (probe-sm5-act pc cx st 0 1 6 1 1 4))
+         (_ (progn (ffi-memset cx 0 1344) (w64 cx 40 25) (w64 cx 1144 0) (w64 cx 1152 176)))
+         (xrc (c-kc7-xlat4 pc 1024 st 8192 cx 1344))
+         (x-ok (and (= xrc 4) (= (r64 cx 1168) 0) (= (r64 cx 1176) 0)
+                    (= (r64 cx 1184) 1) (= (r64 cx 1208) 5) (= (r64 cx 1232) 10)
+                    (= (r64 cx 1240) 1256) (= (r64 cx 1248) 8) (= (r64 cx 1256) 124)))
+         (_ (progn (ffi-memset st 0 8192) (ffi-memset fr 0 176)
+                   (w64 st 4096 4) (w32 st 1024 2) (w64 fr 136 1073745920) (w64 st 4312 1052672)))
+         (lrc (c-kc6-lcall st 8192 fr 176 (+ cx 1256) 8))
+         (l-ok (and (= lrc -1) (= (r64 st 4096) -1) (= (r32 st 1024) 1)
+                    (= (r64 st 1240) 1073745920) (= (r64 fr 136) 1052672))))
+    (ffi-free-buf pc 1024) (ffi-free-buf cx 1344) (ffi-free-buf st 8192) (ffi-free-buf fr 176)
+    (sum-rc (list
+      (chk (and (= a-timer 25) (= a-kick 5) (= a-ap 5) (= a-nocap 5) (= a-sys 5)
+                (= a-up0 25) (= a-up1 5) (= a-up2 5) (= a-up3 5) (= a-up4 25))
+           "kc6_kern_step BSP idle yield timer-vs-kick/AP/non-Capstone/1-vCPU gating")
+      (chk (and x-ok l-ok) "kc7_kern_xlat4 c0=25 and kc6_leaf_call op=124 dispatch")))))
+
+;; Case 12: kc3_kern_trap_id VEC_TIMER timer_on suppression, VEC_SPURIOUS ignore, and BSP idle yield.
+(def- case-kcore3-trap-timer-on () -> i64 (!ffi !io)
+  (let* ((pc (zbuf 1024))
+         (short-rc (c-kc3-trap pc 1023 (fxshl 48 8) 24 514))
+         (c0 (check-trap-cpu pc 0))
+         (c1 (check-trap-cpu pc 1))
+         (c2 (check-trap-cpu pc 2))
+         (c3 (check-trap-cpu pc 3))
+         (yi (check-yield-bsp-idle))
+         (yd (check-bsp-yield-dispatch)))
+    (ffi-free-buf pc 1024)
+    (fx+ (chk (= short-rc -1) "kc3_kern_trap_id short slice")
+         (fx+ yd (fx+ yi (fx+ c0 (fx+ c1 (fx+ c2 c3))))))))
+
 ;; Dispatches one named isolated case from --case NAME.
 (def- run-case ((name str)) -> i64 (!ffi !io)
   (cond
     ((equal name "kcore3-lapic-sched") (case-kcore3-lapic-sched))
+    ((equal name "kcore3-trap-timer-on") (case-kcore3-trap-timer-on))
     ((equal name "kcore3-vq-dev") (case-kcore3-vq-dev))
     ((equal name "kcore3-cap-elf-sched") (case-kcore3-cap-elf-sched))
     ((equal name "kcap3-reaper-def") (case-kcap3-reaper-def))

@@ -1004,7 +1004,7 @@
         "kc2_dom_copy_step" "kc2_dom_fault_record" "kc2_fmt_shell_msg" "kc2_kdev_gpu_commit_prep"
         "kc2_fmt_dispatch"))
 
-;; Exact 48 Ring-0 Kernel Core Wave-19C leaf exports emitted by xa-kcore3-mod-src in capstone_kcore3_leaves.aln.
+;; Exact 49 Ring-0 Kernel Core Wave-19C leaf exports emitted by xa-kcore3-mod-src in capstone_kcore3_leaves.aln.
 (def- expected-kcore3-exports () -> (list str)
   (list "kc3_udiv64" "kc3_clock_conv" "kc3_ipi_send" "kc3_kern_lapic_op" "kc3_kern_switch"
         "kc3_kern_timer_end" "kc3_kern_shoot_pre" "kc3_kern_ap_poll" "kc3_kern_sched_ctl"
@@ -1017,7 +1017,7 @@
         "kc3_sys_cap_run" "kc3_pt_tomb_owned" "kc3_pt_map_move"
         "kc3_dom_caps_init" "kc3_dom_ipc_take" "kc3_shell_shoot_caps"
         "kc3_shell_step" "kc3_shell_shoot_step"
-        "kc3_kern_timer_dl" "kc3_kern_trap_id" "kc3_dom_sys_perm" "kc3_kdev_irq_all"
+        "kc3_kern_timer_dl" "kc3_kern_trap_id" "kc3_kern_yield_bsp_idle" "kc3_dom_sys_perm" "kc3_kdev_irq_all"
         "kc3_dom_elf_iter" "kc3_dom_unmap_acct" "kc3_dom_sched_act" "kc3_kdev_gpuinput_pack"
         "kc3_kdev_irq_quar" "kc3_kern_cpuid_all" "kc3_kdev_boot_step"))
 

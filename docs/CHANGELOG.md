@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed the intermittent 2-vCPU `cap_tlb_shoot_sync` SMP deadlock and BSP idle starvation in AlienOS `unified_x64`: restored the `percpu[c].timer_on` check on `VEC_TIMER` (48) and ignore classification on `VEC_SPURIOUS` (255) in `kc3_kern_trap_id`, unconditionally suppressed and restored `percpu[me].timer_on` under `cli` inside `cap_tlb_shoot_sync`, and added the freestanding Typed Alien-S leaf `kc3_kern_yield_bsp_idle` (gated strictly on Capstone CPU 0 timer ticks) with deterministic ABI/disassembly and dispatcher regression coverage (`test_kabi.aln`, `os_wave19c_probe.aln` Case 12).
 - Optimized AArch64 Darwin Mach-O code size (`-2.0%..-3.1%` `-Os`), trampolines, and register allocator compile speed: added same-atom `ADRP+ADD`/`ADRP+LDR` -> `ADR`/`LDR-lit` + `NOP` Mach-O folding guarded against referenced `pc+4` targets (symbols, relocations, PC-relative branches, `ADR`, and unrelocated `ADRP`) while preserving `__ALIEN,__leaf` twin qualification; compacted Darwin `_main` and lifecycle trampolines (`-72 B`); replaced sparse RCS liveness maps with dense `!i64-vec` bitsets and 29-entry interference tables; and removed the redundant post-MIR AIR call-use rescan in IPRA enrichment (`tests/multi_target/aarch64/a64_macho_short_tramp_test.aln`).
 
 - Scaled `lib/vision/` multi-core `pmap-vec` pipelines across T=1, T=4, T=8, and T=16 while preserving bit-exact
@@ -26,7 +27,6 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `T1 == T4 == T8 == T16` SHA-256 parity across 17 parallel vision cases in
   `tests/stdlib/media/vision_regress_test.aln` and `tests/run_pkg_test.aln`.
 - Accelerated AArch64 NEON runtime kernels with `-Os` size-neutral gating (`<= 0 B` `-Os`): 64B/iter NEON loops for `rt_w1x_find_byte_sse`, `rt_b_bytes_find_byte_in`, `rt_w1x_skip_ws_avx`, `rt_w1x_scan_atom_avx`, `rt_w1x_html_special_sse`, `rt_w1x_i32_filter_count_avx`, `rt_w1x_f64_axpy_avx`, `rt_w1d_eq_bytes_val`/`rt_w1x_eq_bytes_avx_val`, `rt_w1d_sfind_neon`, `rt_w1d_quote_bytes`, `rt_w1d_u8_move`, `rt_w1s_evac_copy_mem`, `rt_w1d_u64_to_str`, and long string/vector copy helpers (`quote_bytes` 8.22x, `str_append2` 2.38x, `sfind` 2.09x in QEMU microbenches; `tests/multi_target/aarch64/a64_neon_runtime_test.aln`).
-
 - Fixed three AArch64 codegen/debug correctness bugs: preserved `-g` vs stripped `_start` and `xa_init_program` short-prefix parity (including initializers straddling the 32 KiB cutoff, fixing `p3_dwarf_a64_macho_test` and `p4_dwarf_locals_inlined_test` parity failures), fixed IPRA `bl` callee-live killing `x12..x15` in `xa-be-a64-peep-gpr-dead-in-p` (eliminating live miscompiles verified across 15,000+ differential fuzz modules), and guarded TCE outlining against non-terminator fallthrough (`tests/multi_target/aarch64/a64_w2a_bugfix_test.aln`).
 - Accelerated `data.parquet/read-parallel` multi-core scaling on homogeneous required INT64/INT32 PLAIN/SNAPPY/LZ4_RAW
   workloads (interleaved x86-64 CPUs 64-79 vs `49f5515d0af`; warm `parquet_par_read` `2x16x16,384` Snappy INT64:
@@ -67,7 +67,6 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `AutoTokenizer` prompt-sizing helper (with `--prompts-json` for zero-Python runs). It adds strict segmented
   HTTP/1.1 + SSE verification, `/proc` RSS/CPU% and bounded `nvidia-smi` HBM sampling, linear-time percentile
   selection, atomic mode-0644 JSON publication, and `RLIMIT_FSIZE` stdio guards.
-
 - Added K1 bare-metal VirtIO-GPU 2D scanout, VirtIO-Input, and VirtIO-Sound freestanding Typed Alien-S drivers (`examples/alien_os/unified_a64/a64_os_media_leaves.als`), dedicated `L2[34]` media DMA (`0x44400000..0x44600000`) with persisted media state at `0x445FF000`, post-probe `AOS_A64:SCAN` UART milestone, and the live `qemu-system-aarch64` `A64-LIVE-MEDIA` gate in `tests/os/run_os_unified_a64_test.aln`.
 - Improved AArch64 scalar and NEON post-RA codegen (`src/be/a64/`): generalized loop-invariant
   `add x16, base, #disp` hoisting across rotated, branch-preheader, and multi-use natural loops while
