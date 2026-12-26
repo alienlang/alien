@@ -694,7 +694,7 @@
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-w7-selftest) (xa-be-a64-far-unconditional-selftest) (xa-be-a64-align-enc-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-closed-quiet-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-opt-codegen-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (xa-be-a64-r2-spill-soundness-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-w7-selftest) (xa-be-a64-far-unconditional-selftest) (xa-be-a64-align-enc-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-closed-quiet-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-opt-codegen-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (xa-be-a64-r2-spill-soundness-selftest) (xa-be-a64-selftest-lane6-review-ok) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok
@@ -2092,7 +2092,7 @@
                                   'clmp clmp-ok 'amem amem-ok 'trap trap-ok 'pro pro-ok 'sound sound-ok)))))))
 
 ;; Build 3 synthetic AArch64 function IRs sharing a Tier-2 prologue shape with distinct `(n, c)` and body `tail`.
-(def- xa-be-a64-st-mk-pro3 (sc-p has-c tail)
+(def xa-be-a64-st-mk-pro3 (sc-p has-c tail)
   (let* ((sc (if sc-p '((ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")) nil))
          (mk (lambda (nm n c)
                (cons (list 'lbl nm)

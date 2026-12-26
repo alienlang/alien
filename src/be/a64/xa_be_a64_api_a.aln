@@ -213,25 +213,30 @@
 ;; Verify `op` is handled by `xa-be-a64-rcs-subst-ins` so remapping never misses a GPR operand.
 (def xa-be-a64-rcs-known-op-p (op)
   (case op
-    ((lbl b b-far bcond bcond-far bl blr br ret nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
-      movz movk movn mov-rr mvn-r mvn-w neg-r clz rbit rev rev32 ror-i32 ror-i64
-      add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
-      add-r sub-r adds-r subs-r add-ext sub-ext
-      add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-      and-r bic-r orr-r eor-r orn-r
+    ((ldur-x mov-rr ldr-x stur-x str-x movz add-i sub-i lbl b bcond cmp-i cmp-r bl cbz cbnz
+      stp-off ldp-off ret and-bm ubfm sbfm adr-lbl adr-ldr-x add-r sub-r orr-bm eor-bm
+      ldr-w ldur-w str-w stur-w ldr-b ldur-b str-b stur-b cset csel tbz tbnz tst-bm tst-r
+      movk movn b-far bcond-far stp-pre ldp-post adr-str-x adds-i subs-i and-r orr-r eor-r mul
+      add-i12 sub-i12 adr-lbl-add add-r-lsl sub-r-lsl ldr-rx
+      blr br nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
+      mvn-r mvn-w neg-r clz rbit rev rev32 ror-i32 ror-i64
+      adds-i12 subs-i12
+      adds-r subs-r add-ext sub-ext
+      add-r-lsr add-r-asr sub-r-lsr sub-r-asr
+      bic-r orn-r
       and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-      and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm
-      mul smulh umulh sdiv udiv udiv32 madd msub lslv lsrv asrv rorv rorv32
-      cmp-i cmn-i cmp-i12 cmn-i12 ccmp-i cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr
-      tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr
-      cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
-      cset csel csinc csinv csneg adr-lbl adr-lbl-add adr-ldr-x adr-str-x
-      ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
-      str-x stur-x str-w stur-w str-h stur-h str-b stur-b
-      ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb
+      and-bm0 orr-bm0 eor-bm0
+      smulh umulh sdiv udiv udiv32 madd msub lslv lsrv asrv rorv rorv32
+      cmn-i cmp-i12 cmn-i12 ccmp-i cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr
+      tst-bm0 tst-r-lsl tst-r-lsr tst-r-asr
+      cbz-far cbnz-far tbz-far tbnz-far
+      csinc csinv csneg
+      ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldrsb-x ldursb-x
+      str-h stur-h
+      ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb
       ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q
       ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq
-      stp-pre ldp-post stp-off ldp-off stp-d-off ldp-d-off stp-q-off ldp-q-off
+      stp-d-off ldp-d-off stp-q-off ldp-q-off
       ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b
       ldaxr-x stlxr-x ldaxr-w stlxr-w ldaxr-h stlxr-h ldaxr-b stlxr-b
       casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b

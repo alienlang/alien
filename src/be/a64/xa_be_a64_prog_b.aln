@@ -515,7 +515,7 @@
     (cons (xa-rev-prepend u-all r1) u-all)))
 
 ;; Emit minimal exit/ret/branch stubs for shaken-out JIT/CLI/alias entries referenced in `ref-m` (nil = emit all).
-(def- xa-be-a64-unused-jit-cli-stubs-live (rt-mod ref-m)
+(def xa-be-a64-unused-jit-cli-stubs-live (rt-mod ref-m)
   (let* ((fns (xa-air-mod-funcs rt-mod))
          (s0 (if (and (null (xa-air-rt-find-fn fns "rt_sandbox_worker_main"))
                       (or (null ref-m) (xa-sb-has-p "rt_sandbox_worker_main" ref-m)))
@@ -552,7 +552,7 @@
       (xa-be-a64-collect-rels-lbls (nth 2 (car chunks)) m))))
 
 ;; Collect all string target labels referenced by `(addr lbl)` entries in AArch64 user data `udata` into `m`.
-(def- xa-be-a64-collect-udata-lbls (udata m)
+(def xa-be-a64-collect-udata-lbls (udata m)
   (if (null udata)
     m
     (let ((it (car udata)))
@@ -644,7 +644,7 @@
       (xa-be-a64-standalone-jit-stubs-live-m (cdr alts) names-m ref-m seen1 next))))
 
 ;; Unused JIT CLI stubs and standalone forwarding stubs from O(1) kept-routine map `names-m`, filtered by `ref-m`.
-(def- xa-be-a64-unused-jit-cli-stubs-live-m (names-m ref-m)
+(def xa-be-a64-unused-jit-cli-stubs-live-m (names-m ref-m)
   (let* ((s0 (if (and (not (xa-sb-has-p "rt_sandbox_worker_main" names-m))
                       (or (null ref-m) (xa-sb-has-p "rt_sandbox_worker_main" ref-m)))
                '((lbl "rt_sandbox_worker_main") (movz 0 1 0) (movz 8 94 0) (svc 0))
@@ -751,10 +751,23 @@
                       (raw-p (xa-be-a64-unused-jit-cli-stubs-live-m rt-names-m stub-refs))
                       (t (xa-be-a64-unused-jit-cli-stubs-live rt-mod stub-refs))))
          (pfx-ir (xa-append-fast tramp-only jit-stubs))
+         (live-lbls (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls pfx-ir (xa-obj-a64-collect-ref-lbls init-ir rt-refs))))
+         (rt-data-pre (if uses-jit-p nil (xa-be-a64-rt-data-shaken bclo-refs-f nil live-lbls)))
+         (short-pfx-p (and (not uses-jit-p) (null (xa-cmod-xcmdbg modf))
+                           (fx< (fx+ (xa-be-a64-p3-chunks-bytes u-chunks
+                                       (xa-be-a64-p3-chunks-bytes top-chunks (xa-be-a64-p3-chunks-bytes rt-chunks 0)))
+                                  (fx+ (xa-be-a64-p3-ir-code-upper pfx-ir (xa-be-a64-p3-ir-code-upper init-ir 2048))
+                                    (fx+ (xa-be-a64-p3-data-upper rt-data-pre 0)
+                                      (fx+ (xa-be-a64-p3-data-upper udata 0) 131072))))
+                             920000)))
          (pfx-chunk (xa-be-a64-stream-finish-chunk
-                      (xa-be-a64-stream-add-fn-ir pfx-ir 0 (xa-be-a64-stream-new 0 nil))))
+                      (if short-pfx-p
+                        (xa-be-a64-p3-stream-add-fn-ir-short pfx-ir 0 (xa-be-a64-stream-new 0 nil))
+                        (xa-be-a64-stream-add-fn-ir pfx-ir 0 (xa-be-a64-stream-new 0 nil)))))
          (init-chunk (xa-be-a64-stream-finish-chunk
-                       (xa-be-a64-stream-add-fn-ir init-ir 0 (xa-be-a64-stream-new 0 nil))))
+                       (if short-pfx-p
+                         (xa-be-a64-p3-stream-add-fn-ir-short init-ir 0 (xa-be-a64-stream-new 0 nil))
+                         (xa-be-a64-stream-add-fn-ir init-ir 0 (xa-be-a64-stream-new 0 nil)))))
          (jit-syms (if uses-jit-p
                      (let* ((rt-data0 (xa-be-a64-rt-data-for-opts bclo-refs-f nil))
                             (def-lbls (->> (put (map) "xa_bss_base" t)
@@ -764,10 +777,7 @@
                        (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-fn-lbl-map) def-lbls nil))
                      nil))
          (code-chunks (cons pfx-chunk (xa-append-fast rt-chunks (xa-append-fast u-chunks (cons init-chunk top-chunks)))))
-         (live-lbls (if uses-jit-p
-                      nil
-                      (xa-be-a64-collect-chunks-rel-lbls (list pfx-chunk init-chunk) rt-refs)))
-         (rt-data (xa-be-a64-rt-data-shaken bclo-refs-f jit-syms live-lbls))
+         (rt-data (if uses-jit-p (xa-be-a64-rt-data-shaken bclo-refs-f jit-syms nil) rt-data-pre))
          (jit-note-p (and uses-jit-p (xa-str-in-list-p "xa-jit-compile" (xa-export-names-for modf)))))
     (xa-dwarf-a64-link modf code-chunks rt-data udata jit-note-p)))
 
@@ -980,15 +990,19 @@
              (f-sp (cons (xa-pgo-order-air-fns (car f-sp0) (xa-cmod-pgo cmod0p) nil) (cdr f-sp0)))
              (u-nhr (xa-be-a64-user-nhr-fns (car f-sp) cmod0p))
              (tv-on (and verify-ir (not (null (xa-tv-dump-dir)))))
-             (u-res (if tv-on
-                      (xa-be-a64-compile-mod-tv (car f-sp) fn-lbl-map data-map cmod0p u-nhr)
-                      (xa-be-a64-compile-mod-packed-par-nhr (car f-sp) fn-lbl-map data-map cmod0p nil verify-ir u-nhr)))
+             (os-comb-p (and (xa-cmod-opt-size-p cmod0p) (not tv-on) (null verify-ir)
+                             (null (xa-cmod-xcmdbg cmod0p)) (null (xa-cmod-sandbox-p cmod0p)) (not uses-jit-pre)))
+             (u-res (cond
+                      (tv-on (xa-be-a64-compile-mod-tv (car f-sp) fn-lbl-map data-map cmod0p u-nhr))
+                      (os-comb-p (xa-be-a64-compile-mod-os-irs-nhr (car f-sp) fn-lbl-map data-map cmod0p nil nil u-nhr))
+                      (t (xa-be-a64-compile-mod-packed-par-nhr (car f-sp) fn-lbl-map data-map cmod0p nil verify-ir u-nhr))))
              (u-pl (if (xa-air-err-p u-res) (error (cdr u-res)) (cdr u-res)))
              (u-chunks (nth 0 u-pl))
              (cmod0c1 (nth 1 u-pl))
              (t-res (cond
-                      ((null (cdr f-sp)) (xa-air-ok (list nil cmod0c1 nil)))
+                      ((null (cdr f-sp)) (xa-air-ok (list nil cmod0c1 (if os-comb-p (map) nil))))
                       (tv-on (xa-be-a64-compile-mod-tv (cdr f-sp) fn-lbl-map data-map cmod0c1 u-nhr))
+                      (os-comb-p (xa-be-a64-compile-mod-os-irs-nhr (cdr f-sp) fn-lbl-map data-map cmod0c1 nil nil u-nhr))
                       (t (xa-be-a64-compile-mod-packed-par-nhr (cdr f-sp) fn-lbl-map data-map cmod0c1 nil verify-ir u-nhr))))
              (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
              (top-chunks (nth 0 t-pl))
@@ -1003,8 +1017,13 @@
              (er-pr (xa-be-a64-extra-roots-compact cmod0c refs bclo-refs0 bclo-flbls uses-jit-p cli-main-p))
              (rt-pr (xa-be-a64-elf-rt-plan-ext uses-jit-p refs (cdr er-pr) (car er-pr) bclo-refs0 cmod0c cli-main-p
                       (xa-air-m4b-daemon-export-p cmod0c) o0-p))
-             (elf-out (xa-be-a64-finish-elf-from-user-opts-mv u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map
-                        (not (xa-be-a64-fns-has-mv-p lfuncs)))))
+             (elf-out (if (and os-comb-p (not uses-jit-p))
+                        (xa-be-a64-p3-finish-os-elf u-chunks top-chunks (nth 2 u-pl) cmod0c bclo-refs0 rt-pr top-fn fn-lbl-map
+                          (not (xa-be-a64-fns-has-mv-p lfuncs)))
+                        (xa-be-a64-finish-elf-from-user-opts-mv
+                          (if os-comb-p (xa-be-a64-p3-asm-irs-chunks u-chunks 8 nil) u-chunks)
+                          (if os-comb-p (xa-be-a64-p3-asm-irs-chunks top-chunks 1 nil) top-chunks)
+                          cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map (not (xa-be-a64-fns-has-mv-p lfuncs))))))
         (if tv-on (vec 'tv-a64-res elf-out lmod fn-lbl-map top-fn (xa-append-fast (nth 2 u-pl) (nth 2 t-pl))) elf-out)))))
 
 ;; Default-option AArch64 AIR ELF64 build (no profiling, contracts, or tracing).

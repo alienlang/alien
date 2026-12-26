@@ -387,7 +387,7 @@
               (xa-be-a64-peep-flags-dead-next-p tail flag-m 16))
          (cons (xa-be-a64-peep-bit-extract (nth 1 ins2) rn bit) tail))
         (t nil)))))
-;; Advance intra-block GPR copy-equivalence alist `copy-m` across one emitted post-RA instruction.
+;; Advance intra-block GPR copy-equivalence alist `copy-m` across one emitted post-RA instruction (frequency-ordered fast path).
 (def- xa-be-a64-peep-post-cp-step (ins copy-m)
   (let ((op (car ins)))
     (cond
@@ -397,23 +397,27 @@
            (cons (cons d s) (if (null copy-m) nil (xa-be-a64-peep-al-del-copy d copy-m nil)))
            nil)))
       ((null copy-m) nil)
-      ((eq op 'stp-pre)
-       (let ((rn (nth 3 ins))) (if (fx< rn 31) (xa-be-a64-peep-al-del-copy rn copy-m nil) copy-m)))
       ((case op
-         ((cmp-i cmn-i cmp-i12 cmn-i12 cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr ccmp-i
-           tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr
-           bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
-           str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off
+         ((lbl b b-far bl blr ret brk) t)
+         (else nil))
+       nil)
+      ((case op
+         ((bcond cbz cbnz cmp-i cmp-r stur-x str-x stp-off tbz tbnz tst-bm tst-r
+           str-w stur-w str-b stur-b bcond-far cbz-far cbnz-far tbz-far tbnz-far
+           cmn-i cmp-i12 cmn-i12 cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr ccmp-i
+           tst-bm0 tst-r-lsl tst-r-lsr tst-r-asr str-h stur-h str-rx str-rw str-rh str-rb
            nop yield clrex dmb-ish dmb-osh dmb-ishld dmb-oshld dsb-ish dsb-ishst dsb-sy isb)
           t)
          (else nil))
        copy-m)
+      ((xa-be-a64-peep-single-gpr-def-p op)
+       (let ((d (nth 1 ins))) (if (fx< d 31) (xa-be-a64-peep-al-del-copy d copy-m nil) nil)))
       ((eq op 'ldp-off)
        (let ((cm1 (xa-be-a64-peep-al-del-copy (nth 1 ins) copy-m nil)))
          (if (null cm1) nil (xa-be-a64-peep-al-del-copy (nth 2 ins) cm1 nil))))
       ((eq op 'adr-str-x) (xa-be-a64-peep-al-del-copy (nth 2 ins) copy-m nil))
-      ((xa-be-a64-peep-single-gpr-def-p op)
-       (let ((d (nth 1 ins))) (if (fx< d 31) (xa-be-a64-peep-al-del-copy d copy-m nil) nil)))
+      ((eq op 'stp-pre)
+       (let ((rn (nth 3 ins))) (if (fx< rn 31) (xa-be-a64-peep-al-del-copy rn copy-m nil) copy-m)))
       ((case op
          ((str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq
            ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq stp-d-off ldp-d-off stp-q-off ldp-q-off
