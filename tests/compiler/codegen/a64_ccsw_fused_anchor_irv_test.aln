@@ -1,11 +1,13 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/a64_ccsw_fused_anchor_irv_test.aln -- AArch64 IR-Verify gate for Case-A cold-call bridge nil-scrub,
 ;;; fused 2-op arithmetic marker attribution (bfx, ubfx, shift-alu, madd), dead fused intermediate suppression,
-;;; post-peephole owner tracking, and straight-line read-guarded ubfm def-anchor preservation.
+;;; post-peephole owner tracking, straight-line read-guarded ubfm def-anchor preservation, and heap-bump / scheduled-run
+;;; def anchors with evidence and MIR mutants alien-ir-verify must reject, and the producer anchor before a same-arm select.
 ;;; Usage: [COMPILER=...] [IRV=...] ./tests/compiler/codegen/a64_ccsw_fused_anchor_irv_test.aln [work-dir]
 
 (import str :as s)
 (import sh :as sh)
+(import testkit :as tk)
 (import compiler_test_io :only (env-or))
 
 ;; Prints one PASS/FAIL line and returns its failure count (0 or 1).
@@ -224,6 +226,122 @@
        "    (f64-vec-len out)))\n"
        "(main)\n"))
 
+;; Reduced lib/net_mods/uri.aln scan-ref-dots: a 3-cons batch whose last tag goes to scratch x16 before the final heap
+;; bump (`add x16, x27, #1; add x27, x27, #24`), then through a register cycle into a loop parameter.
+(def- seg-scan-src () -> str
+  (cat "(def seg-scan ((ref str) (i i64) (end i64) (n i64) (s0 i64) (s1 i64) (rest (list i64)) (tot i64)) -> any\n"
+       "  (if (fx>= i end)\n"
+       "    (cons n (cons s0 (cons s1 (cons tot rest))))\n"
+       "    (let ((code (fxor (fxshl i 27) (byte ref i))))\n"
+       "      (bind ((nn i64) (a i64) (b i64) (nr (list i64)))\n"
+       "        (cond ((fx= n 0) (values 1 code 0 nil))\n"
+       "              ((fx= n 1) (values 2 s0 code nil))\n"
+       "              ((fx= n 2) (values -1 0 0 (cons code (cons s1 (cons s0 nil)))))\n"
+       "              (t (values -1 0 0 (cons code rest))))\n"
+       "        (seg-scan ref (fx+ i 1) end nn a b nr (fx+ tot code))))))\n"
+       "(def main () -> i64 (length (seg-scan \"/a/b/c/d/e\" 0 10 0 0 0 nil 0)))\n"
+       "(main)\n"))
+
+;; First `(rec def)` of `recs` whose def anchor writes `reg`, names a value starting with `prefix` and sits on an
+;; instruction of `(op reg src _)`, or nil.
+(def- find-anchor ((recs list) (ds list) (prefix str) (op sym) (reg i64) (src i64)) -> list
+  (cond
+    ((null recs) nil)
+    ((null ds) (if (null (cdr recs)) nil (find-anchor (cdr recs) (rec-defs (car (cdr recs))) prefix op reg src)))
+    (t
+     (let* ((d (car ds)) (k (anchor-idx d)) (ins (if (fx>= k 0) (nth k (nth 4 (car recs))) nil)))
+       (if (and (pairp ins) (s/starts-with (nth 0 d) prefix) (equal (nth 2 d) (cat "x" (str reg)))
+                (eq (car ins) op) (equal (nth 1 ins) reg) (equal (nth 2 ins) src))
+         (list (car recs) d)
+         (find-anchor recs (cdr ds) prefix op reg src))))))
+
+;; Machine index of the main anchor of def entry `d`, or -1.
+(def- anchor-idx ((d list)) -> i64
+  (let ((a (if (and (pairp d) (pairp (nth 1 d))) (car (nth 1 d)) nil)))
+    (if (and (pairp a) (eq (car a) 'main) (numberp (nth 1 a))) (nth 1 a) -1)))
+
+;; Dump text of def entry `(nm ((main k 0)) reg)`.
+(def- anchor-text ((nm str) (k i64) (reg str)) -> str
+  (cat "(\"" nm "\" ( (main " (str k) " 0)) \"" reg "\")"))
+
+;; Write `dump` with `old` replaced by `new` to `path` and check that alien-ir-verify rejects it with `want`.
+(def- check-mutant ((irv str) (comp str) (dump str) (old str) (new str) (path str) (want str) (lbl str)) -> i64 (!io !exec !fs)
+  (let* ((mut (s/replace-all dump old new))
+         (_w (write-file path mut))
+         (r (sh/exec-cmd (list irv "--compiler" comp "--arch" "aarch64" "--air-file" path) ""))
+         (out (cat (str (vec-ref r 0)) " " (vec-ref r 1) (vec-ref r 2))))
+    (ck (and (not (equal mut dump)) (not (fx= (vec-ref r 0) 0)) (s/contains (cat (vec-ref r 1) (vec-ref r 2)) want)) lbl
+      (if (equal mut dump) (cat "mutation did not apply: " old) out))))
+
+;; Fix 5: a tag built in x16 anchors there, not on the x27 heap bump after it; the moved anchor and a move that really
+;; copies the bumped x27 are both rejected.
+(def- check-heap-bump-anchor ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat work "/seg_scan.aln"))
+         (out (cat work "/seg_scan_o2.mir"))
+         (_w (write-file src (seg-scan-src)))
+         (recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to" src out))
+         (hit (if (null recs) nil (find-anchor recs (rec-defs (car recs)) "v" 'add-i 16 27)))
+         (bad (if (null recs) nil (find-anchor recs (rec-defs (car recs)) "" 'add-i 27 27)))
+         (a (ck (and (pairp hit) (null bad)) "Fix 5a: Cons tag in x16 anchors before, never on, the x27 heap bump"
+              (cat "hit=" (if (null hit) "nil" (str (nth 1 hit))) " bad=" (if (null bad) "nil" (str (nth 1 bad))))))
+         (b (check-irv-files irv comp (list src) 0)))
+    (if (null hit)
+      (fx+ a b)
+      (let* ((d (nth 1 hit)) (k (anchor-idx d)) (dump (read-file out)) (want "stores a word of unproven type dp into a GC slot"))
+        (fx+ (fx+ a b)
+          (fx+ (check-mutant irv comp dump (anchor-text (nth 0 d) k "x16") (anchor-text (nth 0 d) (fx+ k 1) "x27")
+                 (cat work "/seg_scan_m1.mir") want "Fix 5b: Evidence mutant (tag anchored to the x27 bump) is rejected")
+               (check-mutant irv comp dump "(mov-rr 6 16)" "(mov-rr 6 27)"
+                 (cat work "/seg_scan_m2.mir") want "Fix 5c: Codegen mutant (loop parameter takes the bumped x27) is rejected")))))))
+
+;; Fix 6: in the scheduled guard block of rev_load_repro.aln the same-arm `lv_rb_lv*` selects anchor to moves only; a
+;; select anchored to a guard `csel` of x5 is rejected. Reads the source check-mir-shapes wrote to `work`.
+(def- check-sched-select-anchor ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((out (cat work "/rev_load_o2.mir"))
+         (recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to" (cat work "/rev_load_repro.aln") out))
+         (rec (find-mir-rec recs "rfft-rev-repro__fx__pwf"))
+         (ds (rec-defs rec))
+         (mir (if (null rec) nil (nth 4 rec)))
+         (hit (if (null rec) nil (find-anchor (list rec) ds "lv_rb_lv2" 'mov-rr 7 2)))
+         (kc (find-mir-op mir 0 'csel 31 -1))
+         (ins (if (fx>= kc 0) (nth kc mir) nil))
+         (a (ck (and (pairp hit) (pairp ins) (selects-on-moves-p ds mir))
+              "Fix 6a: Same-arm lv_rb_lv selects of a scheduled guard block anchor to moves only" (str ds))))
+    (if (not (and (pairp hit) (pairp ins)))
+      a
+      (fx+ a
+        (check-mutant irv comp (read-file out) (anchor-text "lv_rb_lv2" (anchor-idx (nth 1 hit)) "x7")
+          (anchor-text "lv_rb_lv2" kc (cat "x" (str (nth 1 ins)))) (cat work "/rev_load_m1.mir")
+          "read after a call clobbered it" "Fix 6b: Evidence mutant (select anchored to a guard csel) is rejected")))))
+
+;; True when every `lv_rb_lv*` def of `ds` anchors to a `mov-rr` of `mir`.
+(def- selects-on-moves-p ((ds list) (mir list)) -> bool
+  (cond
+    ((null ds) t)
+    ((and (s/starts-with (nth 0 (car ds)) "lv_rb_lv") (fx>= (anchor-idx (car ds)) 0)
+          (not (eq (car (nth (anchor-idx (car ds)) mir)) 'mov-rr))) nil)
+    (t (selects-on-moves-p (cdr ds) mir))))
+
+;; Dump record (def anchors and MIR, as the `-v2` dump lists them) of `f(a, b)` with `x = prod` and its next user `y = use`.
+(def- air-ev-rec ((st-comp str) (prod str) (use str)) -> list !exec
+  (let* ((src (cat "(air-module m (func f ((a i64) (b i64)) -> (i64) (attrs (effects)) (block e ((a i64) (b i64)) "
+                "(= (c b1) (l.lt a b)) (= (x i64) " prod ") (= (y i64) " use ") (ret y))))"))
+         (r (sh/exec-cmd (list st-comp "--raw" "--call" "xa-be-a64-air-ev-str" "--arg" src) ""))
+         (fs (if (fx= (vec-ref r 0) 0) (parse-lisp (vec-ref r 1)) nil)))
+    (if (and (pairp fs) (pairp (cdr fs))) (list "f" 0 0 nil (nth 1 fs) nil (car fs)) nil)))
+
+;; Fix 7: a codeless same-arm `l.select c x x` sharing x0 with `x` is no fused consumer, so `x` keeps its anchor; the
+;; control, a shift folded into its user's `add`, still leaves the anchor to the user.
+(def- check-same-sel-producer ((st-comp str)) -> i64 (!io !exec)
+  (let* ((rec (air-ev-rec st-comp "(l.add a (i 1))" "(l.select c x x)"))
+         (ds (rec-defs rec))
+         (fus (air-ev-rec st-comp "(l.shl a (i 3))" "(l.add b x)"))
+         (fds (rec-defs fus)))
+    (fx+ (ck (and (pairp (find-anchor (list rec) ds "x" 'add-i 0 0)) (not (def-has-name-p ds "y")))
+           "Fix 7a: Producer before a codeless same-arm l.select in its register keeps its anchor" (str rec))
+         (ck (and (pairp (find-anchor (list fus) fds "y" 'add-r-lsl 0 1)) (not (def-has-name-p fds "x")))
+           "Fix 7b: Producer fused into its user's shifted add still leaves the anchor to the user" (str fus)))))
+
 ;; True when `mir` tail after a bridge call has reload(s), `(movz 16 7 0)`, and a nil-scrub store before frame pop.
 (def- bridge-has-scrub-p ((mir list) (seen-load bool) (seen-nil bool)) -> bool
   (if (null mir)
@@ -326,7 +444,7 @@
     (fx+ f1 (fx+ f3a (fx+ f3b (fx+ f2a (fx+ f2b (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f2f (fx+ f2g (fx+ f4a (fx+ f4b (fx+ f4c f4d)))))))))))))))
 
 ;; Run full AArch64 IR-Verify gate inside `work`.
-(def- run-suite ((work str)) -> i64 (!io !exec !fs)
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((_mk (sh/mkdir-p work))
          (comp (env-or "COMPILER" "build/alien-compiler"))
          (irv (env-or "IRV" "build/alien-ir-verify"))
@@ -335,6 +453,8 @@
                       "tests/regress/neon/aarch64_and_backend/neon_r12_a64_sw_loop_hdr.aln"
                       "tests/regress/audit/error_messages/adv5_oos3_join_cap.aln"
                       "bench/awfy/aln/DeltaBlue.aln"
+                      ;; k-unr4: a select arm move sharing its register with the guard's csel chain.
+                      "tests/regress/codegen/vectorization/slp_f64_avx2_v4_ieee_bits.aln"
                       "lib/num/rational.aln"
                       "lib/num/dsp_spectral.aln"
                       "lib/os/net_radio_mods/net_wpan.aln"
@@ -345,7 +465,9 @@
          (f-x64 (check-irv-arch-files irv comp "x86-64" (list "examples/alien_os/os_kernel.aln") 0))
          (f-irv (check-irv-files irv comp files f-x64))
          (f-mir (check-mir-shapes irv comp work))
-         (fails (fx+ f-irv f-mir)))
+         (f-mut (fx+ (check-heap-bump-anchor irv comp work) (check-sched-select-anchor irv comp work)))
+         (f-sel (check-same-sel-producer (tk/resolve-selftest-compiler)))
+         (fails (fx+ (fx+ f-irv f-mir) (fx+ f-mut f-sel))))
     (print (if (fx= fails 0) "a64_ccsw_fused_anchor_irv_test: PASS"
              (cat "a64_ccsw_fused_anchor_irv_test: FAIL (" (cat (str fails) ")"))))
     (if (fx= fails 0) 0 1)))

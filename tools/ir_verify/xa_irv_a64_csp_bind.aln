@@ -1798,13 +1798,14 @@
         (t (xav-a64-sa-blk-ret7-kind imap (fx+ i 1) e
              (if (fx= (fxand (xav-a64-gpr-write-mask ins) 1) 0) has7 nil)))))))
 
-;; Scan `imap[j..lim]` backward for `(movz sr lo 0)` / `(movz sr lo 0) + (movk sr hi 1)` defining register `sr` with no
-;; intervening write to `sr` (crossing `bl`/`blr` only for ABI callee-saved `x19..x25`, requiring GC-safe constant on
-;; root regs `x19..x22`); returns the exact 48-bit constant or `-281474976710657`.
+;; Scan `imap[j..lim]` backward for the `(movz sr lo hw)` + `(movk sr hi hw)*` chain defining register `sr` with no other
+;; write to `sr` in between (a `movk` may reuse a base set before a fall-through `bcond`, never across a `lbl` join;
+;; crossing `bl`/`blr` only for ABI callee-saved `x19..x25`, requiring GC-safe constant on root regs `x19..x22`);
+;; returns the exact 48-bit constant or `-281474976710657`.
 (def xav-a64-sa-find-k48 ((imap vec) (j i64) (lim i64) (sr i64)) -> i64
   (xav-a64-sa-find-k48-loop imap j lim sr nil))
 
-;; Tail helper for `xav-a64-sa-find-k48` tracking whether a call (`bl`/`blr`) was crossed.
+;; Backward scan of `xav-a64-sa-find-k48` (`sc`: a call was crossed); a `movk` recurses (non-tail) for its base constant.
 (def- xav-a64-sa-find-k48-loop ((imap vec) (j i64) (lim i64) (sr i64) (sc bool)) -> i64
   (if (fx< j lim)
     -281474976710657
@@ -1816,11 +1817,9 @@
         ((and (eq op 'movz) (equal (xav-i1 ins) sr) (fx<= (xav-i3 ins) 2))
          (funcall ok-k (fxshl (xav-i2 ins) (fx* (xav-i3 ins) 16))))
         ((and (eq op 'movk) (equal (xav-i1 ins) sr) (fx<= (xav-i3 ins) 2) (fx> j lim))
-         (let ((p (at imap (fx- j 1))))
-           (if (and (eq (car p) 'movz) (equal (xav-i1 p) sr) (fx<= (xav-i3 p) 2))
-             (let* ((lo (fxshl (xav-i2 p) (fx* (xav-i3 p) 16))) (hw (xav-i3 ins)))
-               (funcall ok-k (fxor (fxand lo (fxxor (fxshl 65535 (fx* hw 16)) 281474976710655)) (fxshl (xav-i2 ins) (fx* hw 16)))))
-             -281474976710657)))
+         (let* ((base (xav-a64-sa-find-k48-loop imap (fx- j 1) lim sr nil))
+                (nk (xav-a64-movk-k48 base (xav-i2 ins) (xav-i3 ins))))
+           (if (null nk) -281474976710657 (funcall ok-k nk))))
         ((or (eq op 'bl) (eq op 'blr))
          (if (and (fx>= sr 19) (fx<= sr 25)) (xav-a64-sa-find-k48-loop imap (fx- j 1) lim sr t) -281474976710657))
         ((or (eq op 'lbl) (not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-a64-reg-bit sr nil)) 0)))

@@ -2448,7 +2448,8 @@
         k
         (xa-be-a64-ev-last-store v s k)))))
 ;; Index of the last register write of v[s, e) that is no x29-relative address computation or far-offset scratch
-;; register restore (`(sub-i/sub-i12 R 29 OFF); (ldr-x R R 0)`), or -1.
+;; register restore (`(sub-i/sub-i12 R 29 OFF); (ldr-x R R 0)`), nor (when an earlier write exists) a nil constant or a
+;; heap bump of x27, the allocation pointer no value lives in (`add x16, x27, #1; add x27, x27, #24` anchors x16), or -1.
 (def xa-be-a64-ev-last-nonaddr (v s e)
   (let ((j (xa-be-a64-ev-last-def v s e "")))
     (cond
@@ -2458,7 +2459,7 @@
             (fx> j s) (member (car (at v (fx- j 1))) '(sub-i sub-i12))
             (equal (nth 1 (at v (fx- j 1))) (nth 1 (at v j))) (equal (nth 2 (at v (fx- j 1))) 29))
        (xa-be-a64-ev-last-nonaddr v s (fx- j 1)))
-      ((and (equal (at v j) '(movz 16 7 0)) (fx>= (xa-be-a64-ev-last-def v s j "") 0))
+      ((and (or (equal (at v j) '(movz 16 7 0)) (xa-be-a64-ev-writes-p (at v j) "x27")) (fx>= (xa-be-a64-ev-last-def v s j "") 0))
        (xa-be-a64-ev-last-nonaddr v s j))
       (t j))))
 ;; RA register of the first result of the AIR instruction of owner `o` ("" for none, a terminator or a frame slot).
@@ -2472,10 +2473,10 @@
 ;; Key of the `claimed` map of an anchor `j` binding RA location `rloc`: the index and the register it writes for it (a
 ;; pair load anchors two values, one per register).
 (def- xa-be-a64-ev-claim-key (v j rloc) (cat (str j) (cat ":" (xa-be-a64-ev-anchor-reg (at v j) rloc))))
-;; Index of the last register write of v[s, e) not `claimed` by another value's anchor, or -1.
-(def- xa-be-a64-ev-last-free (v s e claimed)
-  (let ((j (xa-be-a64-ev-last-def v s e "")))
-    (cond ((fx< j 0) -1) ((has claimed (xa-be-a64-ev-claim-key v j "")) (xa-be-a64-ev-last-free v s j claimed)) (t j))))
+;; Last unclaimed write of `loc` ("" = any reg) in v[s, e), or -1 (an RA reg never takes a neighbour's reg).
+(def- xa-be-a64-ev-last-free (v s e loc claimed)
+  (let ((j (xa-be-a64-ev-last-def v s e loc)))
+    (cond ((fx< j 0) -1) ((has claimed (xa-be-a64-ev-claim-key v j loc)) (xa-be-a64-ev-last-free v s j loc claimed)) (t j))))
 ;; Last non-empty hot run of block `bid` ending at `s` in `hs` (the code an empty range's lowering merged into), or nil.
 (def- xa-be-a64-ev-prev-run (hs bid s acc)
   (cond
@@ -2573,7 +2574,8 @@
             (d0 (if (pairp dsts) (car dsts) nil))
             (fp-p (and (not (null d0)) (member (str (xa-air-v-param-type d0)) '("f64" "f32"))))
             (rloc (if (null d0) "" (xa-be-a64-ev-ra-reg bind (xa-air-v-dst-name d0))))
-            (dead-p (xa-be-a64-ev-dead-fused-p bind (at o 0) (at o 1)))
+            (dead-p (or (xa-be-a64-ev-dead-fused-p bind (at o 0) (at o 1))
+                        (and (fx= pass 1) (equal op "l.select") (equal (nth 1 (xa-air-inst-args ins)) (nth 2 (xa-air-inst-args ins))))))
             (fpv (if (and (fx= pass 1) (not (null d0)) (not dead-p) (not (xa-be-a64-ev-call-op-p op)) (null (xa-be-a64-ev-copy-src ins)))
                    (xa-be-a64-ev-fused-prev afn hs bind o v)
                    -1))
@@ -2595,7 +2597,7 @@
                           (fx< (xa-be-a64-ev-last-def v (nth 1 (car hr)) (nth 2 (car hr)) "") 0)))
             (c0 (and (fx>= j0 0) (has claimed (xa-be-a64-ev-claim-key v j0 rloc))))
             (jr (if c0 (xa-be-a64-ev-run-of hs j0) nil))
-            (j (cond (alias-p -1) ((not c0) j0) ((null jr) -1) (t (xa-be-a64-ev-last-free v (nth 1 jr) (nth 2 jr) claimed))))
+            (j (cond (alias-p -1) ((not c0) j0) ((null jr) -1) (t (xa-be-a64-ev-last-free v (nth 1 jr) (nth 2 jr) rloc claimed))))
             (src (if alias-p (xa-be-a64-ev-copy-src ins) nil))
             ;; the anchors of the value in the duplicates of its position (copy `K` code computing it again; never on identity copy ops)
             (dsa (if (or (null d0) dead-p (xa-be-a64-ev-call-op-p op) (not (null (xa-be-a64-ev-copy-src ins)))
@@ -2767,9 +2769,9 @@
          (xa-be-a64-ev-ovf-op-p (xa-be-a64-op-str (xa-air-inst-op ins)))
          (pairp (xa-air-inst-dsts ins)) (pairp tr) (fx< (nth 1 tr) (nth 2 tr)))))
 ;; True when the AIR instruction after owner `o` in its block has an empty hot range among the runs `hs`, is no identity
-;; copy or call, is not fused forwards into the block terminator, and its first destination's RA location (register `rn`
-;; or spill slot `soff`) is what `o`'s range `h` computes (the lowering of `o` emitted the fused instruction of its user,
-;; such as a shift folded into a shifted-operand `add`/`orr` or a multiply into a `madd`, whose value is the user's).
+;; copy, same-arm select (it computes nothing) or call, is not fused forwards into the block terminator, and its first
+;; destination's RA location (register `rn` or spill slot `soff`) is what `o`'s range `h` computes (the lowering of `o`
+;; emitted the fused code of its user, such as a shift folded into an `add`/`orr` or a multiply into a `madd`).
 (def xa-be-a64-ev-fused-next-p (afn hs bind o rloc v h)
   (let* ((ob (at o 0)) (oi (at o 1)) (ni (fx+ oi 1)) (hs1 (nth 1 h)) (he1 (nth 2 h))
          (cur (xa-be-a64-ev-air-ins afn ob oi))
@@ -2786,7 +2788,8 @@
          (pairp cds) (xa-be-a64-ev-args-var-p (xa-air-inst-args nx) (xa-air-v-dst-name (car cds)))
          (not (xa-be-a64-ev-ovf-br-fused-p afn hs v ob ni))
          (not (equal (str (xa-air-v-param-type (car ds))) "b1"))
-         (not (xa-be-a64-ev-call-op-p (xa-be-a64-op-str (xa-air-inst-op nx))))
+         (let ((nop (xa-be-a64-op-str (xa-air-inst-op nx))) (as (xa-air-inst-args nx)))
+           (not (or (xa-be-a64-ev-call-op-p nop) (and (equal nop "l.select") (equal (nth 1 as) (nth 2 as))))))
          (let ((lrl (if (equal rloc "") -1 (xa-be-a64-ev-last-def v hs1 he1 rloc)))
                (no-call (and (not (xa-be-a64-ev-has-call-p v hs1 he1))
                              (not (xa-be-a64-ev-call-op-p (xa-be-a64-op-str (xa-air-inst-op cur)))))))
