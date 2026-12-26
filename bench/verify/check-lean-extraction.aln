@@ -498,8 +498,7 @@
       (list "bench/verify/audio_rt/AdspCertificates.lean" "bench/verify/audio_rt/AdspHelpers.lean")
       (list "lib/audio_rt/voice_alloc.aln" "lib/audio_rt/cert.aln" "lib/audio_rt/cert_emit.aln"
             "bench/verify/audio_rt/AdspModel.lean.in" "bench/verify/audio_rt/AdspContract.txt"
-            "bench/verify/audio_rt/AdspHelpersContract.txt" "bench/verify/audio_rt/AdspPhase2Contract.txt"
-            "bench/verify/audio_rt/AdspPhase3Contract.txt" "bench/verify/audio_rt/AdspWave345Contract.txt")
+            "bench/verify/audio_rt/AdspHelpersContract.txt")
       (list "bench/verify/audio_rt/AdspCertificates.lean" "bench/verify/audio_rt/AdspHelpers.lean")
       "build/alien-run --lib-dir lib bench/verify/audio_rt/gen_certs.aln --write")
     (rv-entry "privacy-policy" "PrivacyPolicyExtracted" "bench/verify/privacy/PrivacyPolicyExtracted.lean"

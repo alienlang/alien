@@ -1288,9 +1288,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `--lean-only --require-lean`: checks byte-exact freshness of `AdspCertificates.lean`
     ([`audio_rt.cert`](../lib/audio_rt/cert.aln) + `AdspModel.lean.in` + six certified kernel sections) and
     `AdspHelpers.lean` (extracted from [`lib/audio_rt/voice_alloc.aln`](../lib/audio_rt/voice_alloc.aln);
-    regenerate both with `bench/verify/audio_rt/gen_certs.aln --write`), plus source rules on
-    `AdspWave345.lean`, `AdspPhase2.lean`, and `AdspPhase3.lean`.
-  - Validates source rules, required theorems (`voice_alloc_unique`, `voice_alloc_bounded`, `voice_alloc_steals_oldest`, 48 shared-model and 18 per-kernel theorems), frozen contracts (`AdspContract.txt` with 20 negatives; `AdspHelpersContract.txt` with 8 negatives; `AdspWave345Contract.txt` with 4 negatives; `AdspPhase2Contract.txt` with 4 negatives; `AdspPhase3Contract.txt` with 12 negatives), and runs `run_verify.aln --verify-acr-file` (**256 public** theorems: 151 + 27 + 23 + 31 Init-only + 5 over the native shims + 19 `AlienPrelude`, 100% axiom-audited, rejecting `sorry`/dropped axioms/broken proofs, plus emitted zero-step, `SIf`, and deep straight-line certificate compilation). Fails closed without `lean`.
+    regenerate both with `bench/verify/audio_rt/gen_certs.aln --write`).
+  - Validates source rules, required theorems (`voice_alloc_unique`, `voice_alloc_bounded`, `voice_alloc_steals_oldest`, 48 shared-model and 18 per-kernel theorems), frozen contracts (`AdspContract.txt` with 20 negatives; `AdspHelpersContract.txt` with 8 negatives), and runs `run_verify.aln --verify-acr-file` (**175 public** theorems: 151 Init-only + 5 over the native shims + 19 `AlienPrelude`, 100% axiom-audited, rejecting `sorry`/dropped axioms/broken proofs, plus emitted zero-step, `SIf`, and deep straight-line certificate compilation). Fails closed without `lean`.
 - **`make verify-ml-mobile`:**
   - Runs [`bench/verify/ml_mobile/check_manifest.aln`](../bench/verify/ml_mobile/check_manifest.aln) on the
     ten `ml_mobile` Lean 4 files (five typed extracts and five companions): verifies the pinned

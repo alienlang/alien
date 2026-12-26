@@ -511,7 +511,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### AlienAudio (`audio_rt`) and Mobile Media ([`audio-dsp.md`](audio-dsp.md), [`media.md`](media.md))
 
 - **AlienAudio:**
-  - Bounded ADSP IR over one 128-byte cache-line-aligned prefaulted slab (0 allocs, 0 GC, 0 locks, 0 syscalls; **256 public / 279 total** Lean 4 proofs, 251 of the public ones about kernel certificates and models and 5 about shipped shim functions) lowered across 5 zero-ULP-parity backends (direct x86-64 AVX2/FMA, direct AArch64 NEON, direct Wasm32 SIMD128, freestanding `nm -u == 0` C11, exact reference oracle).
+  - Bounded ADSP IR over one 128-byte cache-line-aligned prefaulted slab (0 allocs, 0 GC, 0 locks, 0 syscalls; **175 public / 198 total** Lean 4 proofs, 170 of the public ones about kernel certificates and models and 5 about shipped shim functions) lowered across 5 zero-ULP-parity backends (direct x86-64 AVX2/FMA, direct AArch64 NEON, direct Wasm32 SIMD128, freestanding `nm -u == 0` C11, exact reference oracle).
   - Direct x86-64 AVX2/FMA 256-bit YMM (`zero Clang`) sweeps all 4 core native median workloads vs strict
     bare C++ `-O3` in the recorded 7-round run, beating even bare C++ `-ffast-math` on `W1_biquad8` (**1.13
     us**, **1.97x** C++ scalar / **1.77x** `-ffast-math`), `W2_svf16` (**1.30 us**, **1.26x** C++ scalar /

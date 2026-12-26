@@ -233,6 +233,10 @@ All six kernels are pure ADSP IR (`--caps none --strict-types`), zero-alloc, bou
 
 ## 7. Lean 4.36.0 Formal Proof Plan (`AdspPhase3.lean`)
 
+Superseded on 2026-12-26: `AdspPhase3.lean`, `AdspWave345.lean`, `AdspPhase2.lean` and their contracts were deleted,
+because they used no shipped code. The [list per theorem](../compiler/lean-coupling-remediation-design.md#audio-and-cryptography)
+names the suites that check the shipped code instead. The plan below is kept as it was approved.
+
 Extends the verified **217-theorem** `audio_rt` baseline (`AdspCertificates.lean`: 151, `AdspHelpers.lean`: 16, `AdspWave345.lean`: 27, `AdspPhase2.lean`: 23) with **`bench/verify/audio_rt/AdspPhase3.lean`** and frozen **`bench/verify/audio_rt/AdspPhase3Contract.txt`**:
 
 - **Audit:** Init-only, `-DwarningAsError=true`, `0 sorry`, `0 axiom`, `#print axioms` audited; wired into `Makefile`, `tools/scripts/check-test-hygiene.aln`, `tests/audio_rt/run_audio_rt_tests.aln`, `docs/verification-and-security.md`, `docs/cli-and-tooling.md`).
