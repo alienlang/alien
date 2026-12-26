@@ -1562,27 +1562,27 @@
            ((fx= r1 (fxshr rm23 25)) (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil wb0 wb1 wb2 (u8-vec-set-u16 wb3 bp v1) whi wovl1))
            (t (compact-wb-loop cc rm01 rm23 ser np endp nwv b nil wb0 wb1 wb2 wb3 (whi-set-one whi (c24-id u) wv) wovl)))))))
 
-  ;; Cold exit wrappers for compact-wb-loop3 (moves allocations out of hot loop -> 3-vec __pwf!).
+  ;; Cold exit wrapper for compact-wb-1 (moves CompactOut allocation out of hot compaction loops).
   (def- compact-wb-done ((bi i64-vec) (wb0 u8-vec) (wb1 u8-vec) (wb2 u8-vec)) -> CompactOut (make-compactout bi wb0 wb1 wb2 (u8-vec-make 0 0) (map) (map)))
-  (def- compact-wb-wide ((wb0 !u8-vec) (wb1 !u8-vec) (wb2 !u8-vec) (cc CompactCtx) (ser1 i64) (nb u8-vec)) -> CompactOut
-    (compact-wb-loop cc (compactctx-rm01 cc) (compactctx-rm23 cc) ser1 (if (blk-m16? nb) 8 56) (u8-vec-len nb) (fxshl ser1 7) nb t wb0 wb1 wb2 (u8-vec-make 0 0) (map) (map)))
+  ;; True when every block in bufs[ser..nbpos) is compact (allows 1-vec __pwf compact-wb-1 -> 0 rt_x64_wr_slow!).
+  (def- bufs-all-compact? ((bufs (vec u8-vec)) (ser i64) (nbpos i64)) -> bool
+    (cond ((fx>= ser nbpos) t)
+          ((not (fx= (fxand (u8-vec-u32-at (vec-ref bufs ser) 0) 1) 0)) nil)
+          (t (bufs-all-compact? bufs (fx+ ser 1) nbpos))))
 
-  ;; Strictly self-tail-recursive (O(1) Wasm32 --wasm-no-tail-call stack!) <=3-replica u16 compact-block compaction loop.
-  (def- compact-wb-loop3 ((wb0 !u8-vec) (wb1 !u8-vec) (wb2 !u8-vec) (cc CompactCtx) (pew i64) (r012 i64) (b u8-vec)) -> CompactOut
-    (let ((p (fxand pew 4095)) (endp (fxand (fxshr pew 12) 4095)) (ser1 (fxshr pew 24)))
-      (if (fx>= p endp)
-        (if (fx>= ser1 (compactctx-nbpos cc))
-          (compact-wb-done (compactctx-binfo cc) wb0 wb1 wb2)
-          (let* ((nb (vec-ref (compactctx-bufs cc) ser1)) (nn (u8-vec-u32-at nb 4)) (nser1 (fx+ ser1 1)))
-            (if (not (fx= (fxand (u8-vec-u32-at nb 0) 1) 0))
-              (compact-wb-wide wb0 wb1 wb2 cc ser1 nb)
-              (compact-wb-loop3 wb0 wb1 wb2 cc (fxor (fxshl nser1 24) (fxor (fxshl (fx+ 56 (fxshl nn 3)) 12) 56)) r012 nb))))
-        (let* ((u (fxand (u8-vec-u32-at b p) 16777215)) (er (fxshr u 20)) (bp (fxshl (fx- (fxand u 1048575) 1) 1))
-               (npew (fx+ pew 8)))
-          (cond
-            ((fx= er (fxand r012 15)) (compact-wb-loop3 (u8-vec-set-u16 wb0 bp ser1) wb1 wb2 cc npew r012 b))
-            ((fx= er (fxand (fxshr r012 4) 15)) (compact-wb-loop3 wb0 (u8-vec-set-u16 wb1 bp ser1) wb2 cc npew r012 b))
-            (t (compact-wb-loop3 wb0 wb1 (u8-vec-set-u16 wb2 bp ser1) cc npew r012 b)))))))
+  ;; 1-writable-vec 100%-__pwf/BCE compact-block compaction for a single replica r (0 rt_x64_wr_slow, 0 rt_fbip_u8_vec_set_u16!).
+  (def- compact-wb-1-blk ((wb !u8-vec) (b u8-vec) (p i64) (endp i64) (r i64) (ser1 i64)) -> !u8-vec
+    (if (fx>= p endp) wb
+      (let ((u (fxand (u8-vec-u32-at b p) 16777215)))
+        (if (fx= (fxshr u 20) r)
+          (compact-wb-1-blk (u8-vec-set-u16 wb (fxshl (fx- (fxand u 1048575) 1) 1) ser1) b (fx+ p 8) endp r ser1)
+          (compact-wb-1-blk wb b (fx+ p 8) endp r ser1)))))
+
+  ;; Walks compact blocks bufs[ser..nbpos) updating one replica's affine u16 wb in place.
+  (def- compact-wb-1 ((wb !u8-vec) (bufs (vec u8-vec)) (r i64) (ser i64) (nbpos i64)) -> !u8-vec
+    (if (or (fx< r 0) (fx>= ser nbpos)) wb
+      (let* ((b (vec-ref bufs ser)) (endp (fx+ 56 (fxshl (u8-vec-u32-at b 4) 3))))
+        (compact-wb-1 (compact-wb-1-blk wb b 56 endp r (fx+ ser 1)) bufs r (fx+ ser 1) nbpos))))
 
   ;; Compacts u16 wb0..wb3 + 128B wt0..wt3, clears flat binfo snext chains, and re-indexes blocks [sbase..nbpos) from bufs.
   (def compact-wb-all ((bufs (vec u8-vec)) (binfo i64-vec) (sbase i64) (nbpos i64)
@@ -1592,13 +1592,13 @@
                        (whi (map i64 i32-vec))) -> CompactOut
     (let* ((bi1 (clear-binfo-snext (vec-sub binfo 0 (i64-vec-len binfo)) 0 nbpos))
            ((n0 !u8-vec) (grow-wb-slot-pages wb0 wt0 vc0)) ((n1 !u8-vec) (grow-wb-slot-pages wb1 wt1 vc1))
-           ((n2 !u8-vec) (grow-wb-slot-pages wb2 wt2 vc2)) (cc (make-compactctx bufs bi1 nbpos rm01 rm23))
+           ((n2 !u8-vec) (grow-wb-slot-pages wb2 wt2 vc2))
            (r0 (fx- (fxand rm01 33554431) 1)) (r1 (fx- (fxshr rm01 25) 1)) (r2 (fx- (fxand rm23 33554431) 1)))
-      (if (and (fx= (fxshr rm23 25) 0) (fx= (map-len whi) 0) (fx< nbpos 65534) (fx< r0 15) (fx< r1 15) (fx< r2 15) (fx> sbase 0))
-        (compact-wb-loop3 n0 n1 n2 cc (fxshl sbase 24)
-          (fxor (if (fx>= r0 0) r0 15) (fxor (fxshl (if (fx>= r1 0) r1 15) 4) (fxshl (if (fx>= r2 0) r2 15) 8)))
-          (u8-vec-make 0 0))
-        (let ((s0 (if (fx> sbase 65534) 65534 sbase)))
+      (if (and (fx= (fxshr rm23 25) 0) (fx= (map-len whi) 0) (fx< nbpos 65534) (fx< r0 15) (fx< r1 15) (fx< r2 15)
+               (fx> sbase 0) (bufs-all-compact? bufs sbase nbpos))
+        (compact-wb-done bi1 (compact-wb-1 n0 bufs r0 sbase nbpos)
+          (compact-wb-1 n1 bufs r1 sbase nbpos) (compact-wb-1 n2 bufs r2 sbase nbpos))
+        (let ((s0 (if (fx> sbase 65534) 65534 sbase)) (cc (make-compactctx bufs bi1 nbpos rm01 rm23)))
           (compact-wb-loop cc rm01 rm23 (fx- s0 1) 0 0 0 (u8-vec-make 0 0) nil
             n0 n1 n2 (grow-wb-slot-pages wb3 wt3 vc3) whi (map))))))
 

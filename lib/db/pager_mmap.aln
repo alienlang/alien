@@ -1,5 +1,4 @@
 ;;; lib/db/pager_mmap.aln -- opt-in read-only mmap read path over an db.pager database
-;;;
 
 (module db.pager_mmap
   (export
@@ -39,12 +38,14 @@
   (defmacro fxw (v) `(let ((fxw-v ,v)) (if (fixnump fxw-v) fxw-v (FIXMAX))))
   ;; True when bounds lo, hi fit safely inside 60-bit span arithmetic (hi - lo < 2^60).
   (defmacro in-span-p (lo hi) `(and (fx>= ,lo -576460752303423488) (fx<= ,hi 576460752303423487)))
-  ;; Overflow-safe interpolation slot guess for lo <= key < hi over n <= 1024 entries (shifts wide spans > 2^50 by 10).
+  ;; Overflow-safe interpolation slot guess for lo <= key < hi over n <= 1024 entries (1-cycle shifts on stride 1/8/16!).
   (defmacro interp-g (key lo hi n)
-    `(let* ((sp# (fx- ,hi ,lo))
-            (g0# (cond ((fx= sp# ,n) (fx- ,key ,lo))
-                       ((fx<= sp# 1125899906842624) (fx/ (fx* (fx- ,key ,lo) ,n) sp#))
-                       (t (fx/ (fx* (fxshr (fx- ,key ,lo) 10) ,n) (fxshr sp# 10))))))
+    `(let* ((sp# (fx- ,hi ,lo)) (dk# (fx- ,key ,lo))
+            (g0# (cond ((fx= sp# ,n) dk#)
+                       ((fx= sp# (fxshl ,n 4)) (fxshr dk# 4))
+                       ((fx= sp# (fxshl ,n 3)) (fxshr dk# 3))
+                       ((fx<= sp# 1125899906842624) (fx/ (fx* dk# ,n) sp#))
+                       (t (fx/ (fx* (fxshr dk# 10) ,n) (fxshr sp# 10))))))
        (if (fx>= g0# ,n) (fx- ,n 1) g0#)))
   ;; True when mapped header words (w0, key count n, layout word w4) describe a valid APG1 internal or leaf page.
   (def- hdr-ok-p ((w0 i64) (n i64) (w4 i64)) -> bool (and (fx= (fxand w0 4294967295) (PG-MAGIC)) (or (fx= (fxshr w0 32) 1) (fx= (fxshr w0 32) 2)) (wb/layout-ok-p n w4)))
@@ -428,8 +429,11 @@
                 (kcap (if (fx< est limit) est limit))
                 (wlim (cond ((not (fx= mask 0)) (if (fx> kcap 64) 256 (fxshl kcap 2))) ((fx<= kcap 12) 16) ((fx> kcap 224) 256) (t (fx+ kcap 32))))
                 (w0 (if (fx< wlim 16) 16 wlim)) (cnt (if (fx< rem w0) rem w0)) (ch0 (if (and (fx< shi hi) (fx> limit 64)) 32 256))
-                (wv (fd-mmap-read-i64-vec h (fx+ poff (fxshl (fx+ eb (fxshl a 1)) 3)) (fxshl cnt 1))) (j (win-lb wv key)))
-           (if (and (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key)) (or (fx< j 16) (fx= (fx+ a 16) n)))
+                (wv (fd-mmap-read-i64-vec h (fx+ poff (fxshl (fx+ eb (fxshl a 1)) 3)) (fxshl cnt 1)))
+                (j0 (fx- g a)) (rk0 (i64-vec-ref wv (fxshl j0 1)))
+                (hit0 (and (fixnump rk0) (fx= rk0 key) (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key))))
+                (j (if hit0 j0 (win-lb wv key))))
+           (if (or hit0 (and (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key)) (or (fx< j 16) (fx= (fx+ a 16) n))))
              (let (((s1 !i64-vec) (mrun-pv st wv (fxshl j 1) (fxshl cnt 1) shi limit 0 0 mask)))
                (cond ((not (fx= (rd-fx s1 (mx serv)) 2)) s1)
                      ((fx< (fx+ a cnt) n) (mwalk-map-tail s1 h pid eb (fx+ a cnt) n rr shi limit eh0 ch0 mask))
@@ -541,15 +545,18 @@
                                   (if (fx>= j2 8) (wr s2 30 2)
                                     (let ((k2 (i64-vec-ref wv (fxshl j2 1))))
                                       (if (and (fixnump k2) (fx> k2 hi)) (wr s2 30 2) (win-copy8-lp s2 wv j2 hi 2)))))))))))))))
-  ;; Mapped leaf run read: 16-word (8-entry = 2 cache lines!) window halves memcpy/alloc & uses 3-compare win-lb8.
+  ;; Mapped leaf run read: 16-word (8-entry) window + direct j0=g-a exact-hit shortcut skipping win-lb8 & wv[0]!
   (def- mapped-run-win ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (rr i64) (key i64) (rhi i64) (lo i64) (hb i64)) -> !i64-vec (!fs-ro)
     (if (and (fx>= n 8) (fx<= n 1024) (fx<= lo key) (fx< key hb) (in-span-p lo hb))
       (let* ((g (interp-g key lo hb n)) (a (cond ((fx> g (fx- n 6)) (fx- n 8)) ((fx> g 2) (fx- g 3)) (t 0)))
-             (wv (fd-mmap-read-i64-vec h (fx+ poff (fxshl (fx+ eb (fxshl a 1)) 3)) 16)) (j (win-lb8 wv key)))
-        (if (not (and (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key)) (fx< j 8))) (wr st (mx serv) 0)
+             (wv (fd-mmap-read-i64-vec h (fx+ poff (fxshl (fx+ eb (fxshl a 1)) 3)) 16))
+             (j0 (fx- g a)) (rk0 (i64-vec-ref wv (fxshl j0 1)))
+             (hit0 (and (fixnump rk0) (fx= rk0 key) (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key))))
+             (j (if hit0 j0 (win-lb8 wv key))))
+        (if (not (or hit0 (and (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key)) (fx< j 8)))) (wr st (mx serv) 0)
           (let* (((s1 !i64-vec) (win-copy8 (wr st (mx serv) 1) wv j rhi)) (e (fx+ j (rd-fx s1 (pg/pager-ix-scan-n)))))
-            (cond ((fx= (rd-fx s1 (mx serv)) 0) s1) ((fx< e 8) (wr s1 (mx serv) 1))
-                  ((and (fx= (fx+ a 8) n) (fixnump rr) (fx= rr 0)) (wr s1 (mx serv) 1)) (t (wr s1 (mx serv) 0))))))
+            (cond ((fx= (rd-fx s1 (mx serv)) 0) s1) ((fx< e 8) s1)
+                  ((and (fx= (fx+ a 8) n) (fixnump rr) (fx= rr 0)) s1) (t (wr s1 (mx serv) 0))))))
       (wr st (mx serv) 0)))
   ;; Cold mapped-page header read for mdesc-run (populates verified leaf-header cache when wblen == 0; preserves dep!).
   (def- mdesc-run-map-miss ((st0 !i64-vec) (h i64) (pid i64) (key i64) (dep i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
