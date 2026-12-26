@@ -2111,7 +2111,7 @@ $(ML_C7A_RT_LIB_LEAVES_O): $(ML_RT_DIR)/kernels/rt_lib_ffi_leaves.aln $(ML_FS_LE
 
 # Freestanding Typed Alien-S Wave 10-Hopper-Flash leaves (WGMMA, Flash FA4/Attn/B128, PagedAttention/DeepSeek MLA).
 $(ML_W10_WGMMA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w10_wgmma_leaves.aln $(ML_FS_LEAF_DEPS)
-	$(call ML_BUILD_FS_LEAF_CMD,auto)
+	$(call ML_BUILD_FS_LEAF_CMD,auto,--allow-fp-simd)
 $(ML_W10_FLASH_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w10_flash_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_W10_PAGED_MLA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w10_paged_mla_leaves.aln $(ML_FS_LEAF_DEPS)
@@ -2326,9 +2326,9 @@ endif
 
 # Freestanding Typed Alien-S Wave 4D + Wave 4E leaves (VLM/ViT/RL, Quant/FP8, FA4/SHM/RQ, Metal/FFI, CUDA ops).
 $(ML_W4D_VLM_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4d_vlm_vit_rl_leaves.aln $(ML_FS_LEAF_DEPS)
-	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-vlm-vit-rl-leaves-src)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-vlm-vit-rl-leaves-src,--allow-fp-simd)
 $(ML_W4D_QFP8_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4d_quant_fp8_leaves.aln $(ML_FS_LEAF_DEPS)
-	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-quant-fp8-leaves-src)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-quant-fp8-leaves-src,--allow-fp-simd)
 $(ML_W4D_FA4_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4d_fa4_shm_rq_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-fa4-shm-rq-leaves-src)
 $(ML_W4E_MTL_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4e_metal_ffi_leaves.aln $(ML_FS_LEAF_DEPS)

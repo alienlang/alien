@@ -3,12 +3,12 @@
 ;;;
 ;;; Ports pure-integer capability/arch gating, kernel symbol formatting, 2D/3D TMA descriptor
 ;;; parameter validation & packing, IEEE-754 float-bit scale validation & dispatch flag packing,
-;;; O(n) in-place session-table partition compaction, bit-exact bulk BF16/E4M3FN/F32 row codecs
-;;; and zero-fill, CPU reference attention/GEMM loop & offset planning, and FFI capture/error/
-;;; pointer-substitution state machines (16 hidden w10_wg_* exports).
-;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
-;;; --visibility hidden; standalone, @fs-prelude groups only, zero FP/SIMD).
-;; @fs-prelude: udiv mul-ok wrap finite
+;;; O(n) in-place session-table partition compaction, complete hardware-FP64 CPU jagged attention
+;;; and grouped GEMM reference kernels with bit-exact BF16/E4M3FN/F32 codecs, and FFI capture/
+;;; error/pointer-substitution/dispatch-meta state machines (14 hidden w10_wg_* exports).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --allow-fp-simd
+;;; --strict-unpriv --visibility hidden; standalone, @fs-prelude groups only, 0 UND, 0 relocs).
+;; @fs-prelude: udiv mul-ok sum-ok finite index audio
 
 ;; Shared flat C-ABI struct layouts (pinned with _Static_assert in rt_cuda_sm90a_wgmma.h
 ;; and rt_ffi_sm90a_wgmma.h).
@@ -39,7 +39,18 @@
     ;; CPU jagged attention top-level plan matching C RtW10AttnCpuPlan (56 bytes).
     (struct-layout WgAttnCpuPlan
       (causal i64) (hstu i64) (gqa i64) (max_q_grid i64)
-      (score_bytes u64) (q_stride i64) (kv_stride i64))))
+      (score_bytes u64) (q_stride i64) (kv_stride i64))
+
+    ;; Unified WGMMA FFI op dispatch metadata (64 bytes).
+    (struct-layout WgFfiOpMeta
+      (count i64) (req_mask i64) (write_mask i64) (desc_stage i64)
+      (slot_stage i64) (sub_zero_dim i64) (sub_fb_idx i64) (sub_mask i64))
+
+    ;; Per-sequence config for w10_wg_attn_seq_cpu (128 bytes: 16 x i64).
+    (struct-layout WgAttnSeqCfg
+      (qs i64) (qe i64) (ks i64) (ke i64) (lq_run i64) (total_q i64) (total_k i64)
+      (nh i64) (nh_kv i64) (hd i64) (q_stride i64) (kv_stride i64)
+      (gqa i64) (flags i64) (eff_u32 u64) (out_u32 u64))))
 
 ;; Shared pure-integer arithmetic and IEEE-754 bit helpers.
 (def xa-w10-wg-util-src ()
@@ -306,30 +317,9 @@
         (return (if (and (> sc0_bits 0) (<= sc0_bits 2147483647)) sc0_bits 132)))
       (return -1))))
 
-;; Pointer/overlap helpers and session table compaction for rt_ffi_sm90a_wgmma.h.
+;; Session table compaction and slice-safe FP64/codec primitives for rt_ffi_sm90a_wgmma.h.
 (def xa-w10-wg-codec-a-src ()
   '(
-    ;; Loads a little-endian u16 from raw byte pointer p at byte offset off.
-    (def- wg_ptr_ld_u16 ((p (ptr u8)) (off i64)) -> i64
-      (return (bit-or (at p off) (shl (at p (+ off 1)) 8))))
-
-    ;; Loads a little-endian u32 from raw byte pointer p at byte offset off.
-    (def- wg_ptr_ld_u32 ((p (ptr u8)) (off i64)) -> i64
-      (return (bit-or (call-leaf wg_ptr_ld_u16 p off)
-                      (shl (call-leaf wg_ptr_ld_u16 p (+ off 2)) 16))))
-
-    ;; Stores a little-endian u16 to mutable byte pointer p at byte offset off.
-    (def- wg_ptr_st_u16 ((p (ptr u8 mut)) (off i64) (v i64)) -> i64
-      (put-u8! p off (bit-and v 255))
-      (put-u8! p (+ off 1) (bit-and (shr v 8) 255))
-      (return 0))
-
-    ;; Stores a little-endian u32 to mutable byte pointer p at byte offset off.
-    (def- wg_ptr_st_u32 ((p (ptr u8 mut)) (off i64) (v i64)) -> i64
-      (call-leaf wg_ptr_st_u16 p off v)
-      (call-leaf wg_ptr_st_u16 p (+ off 2) (shr v 16))
-      (return 0))
-
     ;; Swaps two non-overlapping fixed-size entries of width stride bytes inside tbl in O(stride).
     (def- wg_swap_entry ((tbl (slice u8 mut)) (off_a i64) (off_b i64) (stride i64)) -> i64
       (let ((k i64 0))
@@ -363,92 +353,65 @@
                 (set! hi (- hi 1))
                 (if (< lo hi)
                   (call-leaf wg_swap_entry tbl lo_off (* hi stride) stride))))))
-        (return lo)))))
+        (return lo)))
 
-;; Bulk bit-exact BF16/E4M3FN/F32 row codecs and zero-fill for rt_ffi_sm90a_wgmma.h.
-(def xa-w10-wg-codec-b-src ()
-  '(
-    ;; Unpacks cnt elements starting at off_elems from src (dt: 0=BF16, 1=E4M3, 2=F32) into f32 u32 bits in dst.
-    ;; Enforces strict non-overlap between accessed [src+off*eb, +cnt*eb) and [dst, +cnt*4) ranges.
-    ;; Returns 0 on success, -1 on null/short buffer, bad dtype, negative args, overlap, or integer overflow.
-    (def w10_wg_unpack_row_f32 ((src (ptr u8)) (src_len i64) (off_elems i64) (cnt i64) (dt i64)
-                                (dst (ptr u8 mut)) (dst_len i64)) -> i64
-      (let ((eb i64 (call-leaf wg_dt_eb dt)))
-        (if (or (= eb 0) (< off_elems 0) (< cnt 0)) (return -1))
-        (if (= cnt 0) (return 0))
-        (if (or (ptr-null? src) (ptr-null? dst)) (return -1))
-        (let ((end_e i64 (+ off_elems cnt)))
-          (if (or (< end_e off_elems)
-                  (= (call-leaf ml_mul_ok end_e eb) 0)
-                  (= (call-leaf ml_mul_ok cnt 4) 0))
-            (return -1))
-          (if (or (< src_len (* end_e eb)) (< dst_len (shl cnt 2))) (return -1))
-          (let* ((base i64 (* off_elems eb))
-                 (sa i64 (ptr-addr src))
-                 (da i64 (ptr-addr dst))
-                 (s_lo i64 (+ sa base)))
-            (if (or (u< s_lo sa)
-                    (!= (call-leaf ml_overlap_or_wrap s_lo (* cnt eb) da (shl cnt 2)) 0))
-              (return -1))
-            (let ((i i64 0))
-              (if (= dt 0)
-                (while (< i cnt)
-                  (call-leaf wg_ptr_st_u32 dst (shl i 2)
-                             (shl (call-leaf wg_ptr_ld_u16 src (+ base (shl i 1))) 16))
-                  (set! i (+ i 1)))
-                (if (= dt 1)
-                  (while (< i cnt)
-                    (call-leaf wg_ptr_st_u32 dst (shl i 2)
-                               (call-leaf wg_e4m3_to_f32_bits (at src (+ base i))))
-                    (set! i (+ i 1)))
-                  (while (< i cnt)
-                    (call-leaf wg_ptr_st_u32 dst (shl i 2)
-                               (call-leaf wg_ptr_ld_u32 src (+ base (shl i 2))))
-                    (set! i (+ i 1)))))
-              (return 0))))))
+    ;; IEEE-754 total f64 exp wrapper over shared prelude ml_exp (preserves NaN, +/-Inf, subnormal underflow).
+    (def- wg_exp_safe ((x f64)) -> f64
+      (let ((b i64 (f64->bits x)))
+        (if (u> (bit-and b 9223372036854775807) 9218868437227405312) (return x))
+        (if (= (f64-lt x -746.0) 1) (return 0.0))
+        (if (= (f64-lt x -708.0) 1)
+          (return (f64* (call-leaf ml_exp (f64+ x 44.3614195558364998027))
+                        (bits->f64 4318952042648305664))))
+        (if (= (f64-gt x 709.78) 1) (return (bits->f64 9218868437227405312)))
+        (return (call-leaf ml_exp x))))
 
-    ;; Packs cnt IEEE-754 f32 u32 bits from src into dst starting at off_elems (dt: 0=BF16, 1=E4M3, 2=F32).
-    ;; Enforces strict non-overlap between accessed [src, +cnt*4) and [dst+off*eb, +cnt*eb) ranges.
-    ;; Returns 0 on success, -1 on null/short buffer, bad dtype, negative args, overlap, or integer overflow.
-    (def w10_wg_pack_row_f32 ((src (ptr u8)) (src_len i64) (dst (ptr u8 mut)) (dst_len i64)
-                              (off_elems i64) (cnt i64) (dt i64)) -> i64
-      (let ((eb i64 (call-leaf wg_dt_eb dt)))
-        (if (or (= eb 0) (< off_elems 0) (< cnt 0)) (return -1))
-        (if (= cnt 0) (return 0))
-        (if (or (ptr-null? src) (ptr-null? dst)) (return -1))
-        (let ((end_e i64 (+ off_elems cnt)))
-          (if (or (< end_e off_elems)
-                  (= (call-leaf ml_mul_ok end_e eb) 0)
-                  (= (call-leaf ml_mul_ok cnt 4) 0))
-            (return -1))
-          (if (or (< src_len (shl cnt 2)) (< dst_len (* end_e eb))) (return -1))
-          (let* ((base i64 (* off_elems eb))
-                 (sa i64 (ptr-addr src))
-                 (da i64 (ptr-addr dst))
-                 (d_lo i64 (+ da base)))
-            (if (or (u< d_lo da)
-                    (!= (call-leaf ml_overlap_or_wrap sa (shl cnt 2) d_lo (* cnt eb)) 0))
-              (return -1))
-            (let ((i i64 0))
-              (if (= dt 0)
-                (while (< i cnt)
-                  (call-leaf wg_ptr_st_u16 dst (+ base (shl i 1))
-                             (call-leaf wg_f32_bits_to_bf16 (call-leaf wg_ptr_ld_u32 src (shl i 2))))
-                  (set! i (+ i 1)))
-                (if (= dt 1)
-                  (while (< i cnt)
-                    (put-u8! dst (+ base i)
-                             (call-leaf wg_f32_bits_to_e4m3 (call-leaf wg_ptr_ld_u32 src (shl i 2))))
-                    (set! i (+ i 1)))
-                  (while (< i cnt)
-                    (call-leaf wg_ptr_st_u32 dst (+ base (shl i 2))
-                               (call-leaf wg_ptr_ld_u32 src (shl i 2)))
-                    (set! i (+ i 1)))))
-              (return 0))))))
+    ;; IEEE-754 total f64 ln wrapper for x > 0 over shared prelude ml_ln (handles +Inf and subnormals).
+    (def- wg_ln_safe ((x f64)) -> f64
+      (let ((b i64 (f64->bits x)))
+        (if (u> (bit-and b 9223372036854775807) 9218868437227405312) (return x))
+        (if (= b 9218868437227405312) (return x))
+        (if (= (f64-lt x 2.2250738585072014e-308) 1)
+          (return (f64- (call-leaf ml_ln (f64* x 18014398509481984.0)) 37.4299477502370467085)))
+        (return (call-leaf ml_ln x))))
 
-    ;; Zero-fills cnt elements of dt (0=BF16, 1=E4M3, 2=F32) at off_elems in dst (+0.0 is all-zero bits).
-    ;; Returns 0 on success, -1 on null/short slice, bad dtype, negative args, or integer overflow.
-    (def w10_wg_zero_row ((dst (slice u8 mut)) (off_elems i64) (cnt i64) (dt i64)) -> i64
+    ;; Exact sigmoid matching ffi_common_sigmoid_d (NaN-preserving, h < -88 -> 0.0).
+    (def- wg_sigmoid_d ((h f64)) -> f64
+      (if (!= (f64-eq h h) 1) (return h))
+      (if (= (f64-lt h -88.0) 1) (return 0.0))
+      (if (= (f64-ge h 0.0) 1)
+        (return (f64/ 1.0 (f64+ 1.0 (call-leaf wg_exp_safe (f64-neg h))))))
+      (let ((e f64 (call-leaf wg_exp_safe h)))
+        (return (f64/ e (f64+ 1.0 e)))))
+
+    ;; Grouped GEMM epilogue matching GPU sm_90a/sm_89/sm_80 (NaN-propagating ReLU, SiLU, tanh-approx GELU).
+    (def- wg_apply_epilogue ((y f64) (ep i64)) -> f64
+      (if (= ep 0) (return y))
+      (if (= ep 1) (return (if (or (= (f64-gt y 0.0) 1) (!= (f64-eq y y) 1)) y 0.0)))
+      (if (= ep 2) (return (f64* y (call-leaf wg_sigmoid_d y))))
+      (return (f64* y (call-leaf wg_sigmoid_d
+                                 (f64* 1.5957691216057308 (f64+ y (f64* 0.044715 (f64* (f64* y y) y))))))))
+
+    ;; Loads one element at index idx of dt (0=BF16, 1=E4M3, 2=F32) as f64 (caller validated bounds).
+    (def- wg_load_f64 ((buf (slice u8)) (idx i64) (dt i64)) -> f64
+      (if (= dt 0)
+        (return (f32->f64 (bits->f32 (shl (load-u16 buf (shl idx 1)) 16)))))
+      (if (= dt 1)
+        (return (f32->f64 (bits->f32 (call-leaf wg_e4m3_to_f32_bits (at buf idx))))))
+      (return (f32->f64 (load-f32 buf (shl idx 2)))))
+
+    ;; Stores f64 value narrowed to f32 into buf at index idx with dt (0=BF16, 1=E4M3, 2=F32).
+    (def- wg_store_f64 ((buf (slice u8 mut)) (idx i64) (dt i64) (val f64)) -> i64
+      (let ((u i64 (bit-and (f32->bits (f64->f32 val)) 4294967295)))
+        (if (= dt 0)
+          (put-u16! buf (shl idx 1) (bit-and (call-leaf wg_f32_bits_to_bf16 u) 65535))
+          (if (= dt 1)
+            (put-u8! buf idx (bit-and (call-leaf wg_f32_bits_to_e4m3 u) 255))
+            (put-u32! buf (shl idx 2) u)))
+        (return 0)))
+
+    ;; Zero-fills cnt elements of dt (0=BF16, 1=E4M3, 2=F32) at off_elems in dst.
+    (def- wg_zero_row_s ((dst (slice u8 mut)) (off_elems i64) (cnt i64) (dt i64)) -> i64
       (let ((eb i64 (call-leaf wg_dt_eb dt)))
         (if (or (= eb 0) (< off_elems 0) (< cnt 0)) (return -1))
         (if (= cnt 0) (return 0))
@@ -464,9 +427,316 @@
               (while (< k nbytes)
                 (put-u8! dst (+ base k) 0)
                 (set! k (+ k 1)))
-              (return 0))))))))
+              (return 0))))))
 
-;; CPU reference planners and FFI capture/error/pointer-substitution state machines.
+    ;; Clamps i32 offset pair offs[idx..idx+1] into [0..total], returning start (want_end==0) or end (want_end==1).
+    (def- wg_clamp_pair ((offs (slice u8)) (idx i64) (total i64) (want_end i64)) -> i64
+      (let ((rs i64 (call-leaf ml_i32_at offs idx))
+            (re i64 (call-leaf ml_i32_at offs (+ idx 1))))
+        (if (< rs 0) (set! rs 0))
+        (if (< re rs) (set! re rs))
+        (if (> rs total) (set! rs total))
+        (if (> re total) (set! re total))
+        (return (if (!= want_end 0) re rs))))
+
+    ;; Overflow-safe visible key limit k_lim for query qi (causal: ki + lq <= qi + lk).
+    (def- wg_causal_klim ((qi i64) (lq i64) (lk i64) (causal i64)) -> i64
+      (if (or (<= lk 0) (< qi 0) (< lq 0)) (return 0))
+      (if (= causal 0) (return lk))
+      (if (>= qi lq) (return lk))
+      (let ((mv i64 (+ (+ (- qi lq) lk) 1)))
+        (if (<= mv 0) (return 0))
+        (return (if (< mv lk) mv lk))))
+
+    ;; Dot product of sq[q_off..+d] and sk[kv_off..+d] in f64 ascending order.
+    (def- wg_dot_f64 ((sq (slice u8)) (q_off i64) (sk (slice u8)) (kv_off i64) (d i64) (in_dt i64)) -> f64
+      (let ((s f64 0.0) (i i64 0))
+        (while (< i d)
+          (set! s (f64+ s (f64* (call-leaf wg_load_f64 sq (+ q_off i) in_dt)
+                                (call-leaf wg_load_f64 sk (+ kv_off i) in_dt))))
+          (set! i (+ i 1)))
+        (return s)))))
+
+;; Complete hardware-FP64 CPU reference kernels for P1 Jagged Attention and P1.5 Grouped GEMM.
+(def xa-w10-wg-codec-b-src ()
+  '(
+    ;; Prepares per-sequence bounds & config for pre-clamped (qs, qe, ks, ke) into WgAttnSeqCfg (128 B).
+    ;; dt_flags packs: bits 0..7 = in_dt, bits 8..15 = out_dt.
+    ;; Returns: 1 to run sequence, 0 to skip empty sequence, -2 bad args/bounds/slice.
+    (def w10_wg_attn_seq_prep ((desc (slice u8)) (cp (slice u8))
+                               (qs i64) (qe i64) (ks i64) (ke i64)
+                               (dt_flags i64) (out_cfg (slice u8 mut))) -> i64
+      (if (or (slice-null? out_cfg) (< (len out_cfg) (sizeof WgAttnSeqCfg))) (return -2))
+      (let ((z i64 0))
+        (while (< z (sizeof WgAttnSeqCfg)) (put-u64! out_cfg z 0) (set! z (+ z 8))))
+      (if (or (slice-null? desc) (< (len desc) 128) (slice-null? cp) (< (len cp) (sizeof WgAttnCpuPlan)))
+        (return -2))
+      (let* ((total_q i64 (load-u64 desc 64)) (total_k i64 (load-u64 desc 72))
+             (nh i64 (load-u64 desc 88)) (nh_kv i64 (load-u64 desc 96))
+             (hd i64 (sar (shl (load-u32 desc 104) 32) 32))
+             (eff_u i64 (load-u32 desc 112)) (out_u i64 (load-u32 desc 116))
+             (in_dt i64 (bit-and dt_flags 255)) (out_dt i64 (bit-and (shr dt_flags 8) 255))
+             (causal i64 (field-get WgAttnCpuPlan causal cp 0))
+             (hstu i64 (field-get WgAttnCpuPlan hstu cp 0))
+             (gqa i64 (field-get WgAttnCpuPlan gqa cp 0))
+             (mq_grid i64 (field-get WgAttnCpuPlan max_q_grid cp 0))
+             (qst i64 (field-get WgAttnCpuPlan q_stride cp 0))
+             (kvst i64 (field-get WgAttnCpuPlan kv_stride cp 0)))
+        (if (or (< total_q 0) (< total_k 0) (< qs 0) (< qe qs) (> qe total_q)
+                (< ks 0) (< ke ks) (> ke total_k) (<= nh 0) (<= nh_kv 0)
+                (<= gqa 0) (<= mq_grid 0)
+                (and (!= hd 64) (!= hd 128) (!= hd 192) (!= hd 256))
+                (= (call-leaf wg_dt_eb in_dt) 0) (= (call-leaf wg_dt_eb out_dt) 0)
+                (= (call-leaf ml_mul_ok gqa nh_kv) 0)
+                (= (call-leaf ml_mul_ok nh hd) 0)
+                (= (call-leaf ml_mul_ok nh_kv hd) 0)
+                (!= (* gqa nh_kv) nh) (!= qst (* nh hd)) (!= kvst (* nh_kv hd)))
+          (return -2))
+        (let* ((lq i64 (- qe qs))
+               (lq_run i64 (if (< lq mq_grid) lq mq_grid)))
+          (if (<= lq_run 0) (return 0))
+          (field-put! WgAttnSeqCfg qs out_cfg 0 qs)
+          (field-put! WgAttnSeqCfg qe out_cfg 0 qe)
+          (field-put! WgAttnSeqCfg ks out_cfg 0 ks)
+          (field-put! WgAttnSeqCfg ke out_cfg 0 ke)
+          (field-put! WgAttnSeqCfg lq_run out_cfg 0 lq_run)
+          (field-put! WgAttnSeqCfg total_q out_cfg 0 total_q)
+          (field-put! WgAttnSeqCfg total_k out_cfg 0 total_k)
+          (field-put! WgAttnSeqCfg nh out_cfg 0 nh)
+          (field-put! WgAttnSeqCfg nh_kv out_cfg 0 nh_kv)
+          (field-put! WgAttnSeqCfg hd out_cfg 0 hd)
+          (field-put! WgAttnSeqCfg q_stride out_cfg 0 qst)
+          (field-put! WgAttnSeqCfg kv_stride out_cfg 0 kvst)
+          (field-put! WgAttnSeqCfg gqa out_cfg 0 gqa)
+          (field-put! WgAttnSeqCfg flags out_cfg 0
+                      (bit-or (bit-and causal 1)
+                              (bit-or (shl (bit-and hstu 1) 1)
+                                      (bit-or (shl in_dt 8) (shl out_dt 16)))))
+          (field-put! WgAttnSeqCfg eff_u32 out_cfg 0 eff_u)
+          (field-put! WgAttnSeqCfg out_u32 out_cfg 0 out_u)
+          (return 1))))
+
+    ;; Double-precision CPU reference for one sequence of P1 Jagged Attention Forward (16 ABI words).
+    ;; Runs all nh x lq_run rows using native hardware f64; returns 0 ok, -1 bounds/slice, -2 overflow.
+    (def w10_wg_attn_seq_cpu ((cfg (slice u8)) (sq (slice u8)) (sk (slice u8)) (sv (slice u8))
+                              (sout (slice u8 mut)) (slse (slice u8 mut))
+                              (scores (slice u8 mut)) (acc_buf (slice u8 mut))) -> i64
+      (if (or (slice-null? cfg) (< (len cfg) (sizeof WgAttnSeqCfg))
+              (slice-null? acc_buf) (< (len acc_buf) 2048))
+        (return -1))
+      (let* ((qs i64 (field-get WgAttnSeqCfg qs cfg 0)) (qe i64 (field-get WgAttnSeqCfg qe cfg 0))
+             (ks i64 (field-get WgAttnSeqCfg ks cfg 0)) (ke i64 (field-get WgAttnSeqCfg ke cfg 0))
+             (lq_run i64 (field-get WgAttnSeqCfg lq_run cfg 0))
+             (total_q i64 (field-get WgAttnSeqCfg total_q cfg 0))
+             (total_k i64 (field-get WgAttnSeqCfg total_k cfg 0))
+             (nh i64 (field-get WgAttnSeqCfg nh cfg 0)) (nh_kv i64 (field-get WgAttnSeqCfg nh_kv cfg 0))
+             (hd i64 (field-get WgAttnSeqCfg hd cfg 0))
+             (qst i64 (field-get WgAttnSeqCfg q_stride cfg 0))
+             (kvst i64 (field-get WgAttnSeqCfg kv_stride cfg 0))
+             (gqa i64 (field-get WgAttnSeqCfg gqa cfg 0))
+             (fl i64 (field-get WgAttnSeqCfg flags cfg 0))
+             (causal i64 (bit-and fl 1)) (hstu i64 (bit-and (shr fl 1) 1))
+             (in_dt i64 (bit-and (shr fl 8) 255)) (out_dt i64 (bit-and (shr fl 16) 255))
+             (d_eff f64 (f32->f64 (bits->f32 (bit-and (field-get WgAttnSeqCfg eff_u32 cfg 0) 4294967295))))
+             (d_out f64 (f32->f64 (bits->f32 (bit-and (field-get WgAttnSeqCfg out_u32 cfg 0) 4294967295))))
+             (eb_in i64 (call-leaf wg_dt_eb in_dt)) (eb_out i64 (call-leaf wg_dt_eb out_dt))
+             (has_lse i64 (if (and (not (slice-null? slse)) (> (len slse) 0)) 1 0)))
+        (if (or (= eb_in 0) (= eb_out 0) (< qs 0) (< qe qs) (> qe total_q) (< ks 0) (< ke ks) (> ke total_k)
+                (< lq_run 0) (> lq_run (- qe qs)) (<= nh 0) (<= nh_kv 0) (<= gqa 0)
+                (and (!= hd 64) (!= hd 128) (!= hd 192) (!= hd 256)))
+          (return -1))
+        (if (or (= (call-leaf ml_mul_ok gqa nh_kv) 0)
+                (= (call-leaf ml_mul_ok nh hd) 0)
+                (= (call-leaf ml_mul_ok nh_kv hd) 0))
+          (return -2))
+        (if (or (!= (* gqa nh_kv) nh) (!= qst (* nh hd)) (!= kvst (* nh_kv hd)))
+          (return -1))
+        (if (= lq_run 0) (return 0))
+        (if (or (slice-null? sq) (slice-null? sout) (< (len sq) 0) (< (len sout) 0)
+                (= (call-leaf ml_mul_ok total_q qst) 0)
+                (= (call-leaf ml_mul_ok (* total_q qst) eb_in) 0)
+                (= (call-leaf ml_mul_ok (* total_q qst) eb_out) 0)
+                (< (len sq) (* (* total_q qst) eb_in))
+                (< (len sout) (* (* total_q qst) eb_out)))
+          (return -1))
+        (let ((lq i64 (- qe qs)) (lk i64 (- ke ks)))
+          (if (> lk 0)
+            (if (or (slice-null? sk) (slice-null? sv) (< (len sk) 0) (< (len sv) 0)
+                    (= (call-leaf ml_mul_ok total_k kvst) 0)
+                    (= (call-leaf ml_mul_ok (* total_k kvst) eb_in) 0)
+                    (< (len sk) (* (* total_k kvst) eb_in))
+                    (< (len sv) (* (* total_k kvst) eb_in)))
+              (return -1)))
+          (if (!= has_lse 0)
+            (if (or (= (call-leaf ml_mul_ok nh total_q) 0)
+                    (= (call-leaf ml_mul_ok (* nh total_q) 4) 0)
+                    (< (len slse) (shl (* nh total_q) 2)))
+              (return -1)))
+          (if (and (= hstu 0) (> lk 0))
+            (if (or (slice-null? scores) (< (len scores) 0)
+                    (= (call-leaf ml_mul_ok lk 8) 0) (< (len scores) (shl lk 3)))
+              (return -1)))
+          (let ((neg_inf_f64 f64 (bits->f64 -4503599627370496))
+                (nan_f64 f64 (bits->f64 9221120237041090560))
+                (neg_inf_u32 i64 4286578688) (nan_u32 i64 2143289344) (hi i64 0))
+            (while (< hi nh)
+              (let ((hkv i64 (call-leaf ml_udiv64 hi gqa)) (qi i64 0))
+                (while (< qi lq_run)
+                  (let* ((q_tok i64 (+ qs qi))
+                         (q_off i64 (+ (* q_tok qst) (* hi hd)))
+                         (kv_base i64 (+ (* ks kvst) (* hkv hd)))
+                         (lse_idx i64 (+ (* hi total_q) q_tok))
+                         (k_lim i64 (call-leaf wg_causal_klim qi lq lk causal)))
+                    (if (<= k_lim 0)
+                      (progn
+                        (if (!= (call-leaf wg_zero_row_s sout q_off hd out_dt) 0) (return -1))
+                        (if (and (= hstu 0) (!= has_lse 0))
+                          (put-u32! slse (shl lse_idx 2) neg_inf_u32)))
+                      (let ((d0 i64 0) (out_mul f64 d_out) (do_write i64 1))
+                        (while (< d0 hd)
+                          (put-f64! acc_buf (shl d0 3) 0.0)
+                          (set! d0 (+ d0 1)))
+                        (if (!= hstu 0)
+                          (let ((ki i64 0))
+                            (while (< ki k_lim)
+                              (let* ((kv_off i64 (+ kv_base (* ki kvst)))
+                                     (s f64 (f64* (call-leaf wg_dot_f64 sq q_off sk kv_off hd in_dt) d_eff))
+                                     (w f64 (f64* s (call-leaf wg_sigmoid_d s)))
+                                     (di i64 0))
+                                (while (< di hd)
+                                  (let ((ao i64 (shl di 3)))
+                                    (put-f64! acc_buf ao
+                                              (f64+ (load-f64 acc_buf ao)
+                                                    (f64* w (call-leaf wg_load_f64 sv (+ kv_off di) in_dt)))))
+                                  (set! di (+ di 1))))
+                              (set! ki (+ ki 1))))
+                          (let ((mv f64 neg_inf_f64) (ki i64 0))
+                            (while (< ki k_lim)
+                              (let* ((kv_off i64 (+ kv_base (* ki kvst)))
+                                     (s f64 (f64* (call-leaf wg_dot_f64 sq q_off sk kv_off hd in_dt) d_eff)))
+                                (put-f64! scores (shl ki 3) s)
+                                (if (or (= (f64-gt s mv) 1) (!= (f64-eq s s) 1)) (set! mv s)))
+                              (set! ki (+ ki 1)))
+                            ;; Every visible score is -inf: match GPU -inf mask sentinel (out 0, lse -inf).
+                            (if (= (f64->bits mv) -4503599627370496)
+                              (progn
+                                (if (!= (call-leaf wg_zero_row_s sout q_off hd out_dt) 0) (return -1))
+                                (if (!= has_lse 0) (put-u32! slse (shl lse_idx 2) neg_inf_u32))
+                                (set! do_write 0))
+                              (let ((sum_w f64 0.0) (k2 i64 0))
+                                (while (< k2 k_lim)
+                                  (let ((w f64 (call-leaf wg_exp_safe (f64- (load-f64 scores (shl k2 3)) mv))))
+                                    (put-f64! scores (shl k2 3) w)
+                                    (set! sum_w (f64+ sum_w w)))
+                                  (set! k2 (+ k2 1)))
+                                (let ((bad_sm i64 (if (or (!= (f64-eq mv mv) 1) (!= (f64-eq sum_w sum_w) 1)) 1 0))
+                                      (pos_sw i64 (f64-gt sum_w 0.0)))
+                                  (if (!= has_lse 0)
+                                    (let ((lse_b i64
+                                           (if (!= bad_sm 0) nan_u32
+                                             (if (!= pos_sw 0)
+                                               (bit-and (f32->bits (f64->f32 (f64+ mv (call-leaf wg_ln_safe sum_w))))
+                                                        4294967295)
+                                               neg_inf_u32))))
+                                      (put-u32! slse (shl lse_idx 2) lse_b)))
+                                  (set! out_mul (if (!= bad_sm 0) nan_f64
+                                                  (if (!= pos_sw 0) (f64/ d_out sum_w) 0.0)))
+                                  (let ((k3 i64 0))
+                                    (while (< k3 k_lim)
+                                      (let ((w f64 (load-f64 scores (shl k3 3)))
+                                            (kv_off i64 (+ kv_base (* k3 kvst)))
+                                            (di i64 0))
+                                        (while (< di hd)
+                                          (let ((ao i64 (shl di 3)))
+                                            (put-f64! acc_buf ao
+                                                      (f64+ (load-f64 acc_buf ao)
+                                                            (f64* w (call-leaf wg_load_f64 sv (+ kv_off di) in_dt)))))
+                                          (set! di (+ di 1))))
+                                      (set! k3 (+ k3 1)))))))))
+                        (if (!= do_write 0)
+                          (let ((dw i64 0))
+                            (while (< dw hd)
+                              (call-leaf wg_store_f64 sout (+ q_off dw) out_dt
+                                         (f64* (load-f64 acc_buf (shl dw 3)) out_mul))
+                              (set! dw (+ dw 1))))))))
+                  (set! qi (+ qi 1))))
+              (set! hi (+ hi 1)))
+            (return 0)))))
+
+    ;; Double-precision CPU reference for P1.5 Grouped GEMM (15 ABI words).
+    ;; dt_flags packs: bits 0..7 = in_dt, bits 8..15 = out_dt, bit 16 = bias_is_f32.
+    ;; Returns 0 ok, -1 invalid offsets span, -2 row/slice bounds or arg error.
+    (def w10_wg_grouped_gemm_cpu ((desc (slice u8)) (dt_flags i64)
+                                  (sx (slice u8)) (sw (slice u8)) (soff (slice u8))
+                                  (sbias (slice u8)) (salpha (slice u8))
+                                  (sout (slice u8 mut))) -> i64
+      (if (or (slice-null? desc) (< (len desc) 96)) (return -2))
+      (let* ((in_dt i64 (bit-and dt_flags 255))
+             (out_dt i64 (bit-and (shr dt_flags 8) 255))
+             (bias_f32 i64 (bit-and (shr dt_flags 16) 1))
+             (ng i64 (load-u64 desc 48)) (tm i64 (load-u64 desc 56))
+             (nk i64 (load-u64 desc 64)) (nn i64 (load-u64 desc 72))
+             (ab_sc f64 (f32->f64 (load-f32 desc 80)))
+             (d_out_inv f64 (f32->f64 (load-f32 desc 84)))
+             (ep i64 (load-u32 desc 88))
+             (eb_in i64 (call-leaf wg_dt_eb in_dt))
+             (eb_out i64 (call-leaf wg_dt_eb out_dt))
+             (bias_dt i64 (if (!= bias_f32 0) 2 0))
+             (eb_b i64 (if (!= bias_f32 0) 4 2))
+             (has_bias i64 (if (and (not (slice-null? sbias)) (> (len sbias) 0)) 1 0))
+             (has_alpha i64 (if (and (not (slice-null? salpha)) (> (len salpha) 0)) 1 0)))
+        (if (or (= eb_in 0) (= eb_out 0) (< ng 0) (< tm 0) (< nk 0) (< nn 0) (u> ep 3)) (return -2))
+        (if (or (= ng 0) (= tm 0) (= nn 0)) (return 0))
+        (if (or (slice-null? soff) (< (len soff) 0) (= ng 9223372036854775807)
+                (= (call-leaf ml_mul_ok (+ ng 1) 4) 0) (< (len soff) (shl (+ ng 1) 2)))
+          (return -1))
+        (if (or (slice-null? sout) (< (len sout) 0)
+                (= (call-leaf ml_mul_ok tm nn) 0) (= (call-leaf ml_mul_ok ng nn) 0)
+                (= (call-leaf ml_mul_ok (* tm nn) eb_out) 0)
+                (< (len sout) (* (* tm nn) eb_out)))
+          (return -2))
+        (let ((gn i64 (* ng nn)))
+          (if (> nk 0)
+            (if (or (slice-null? sx) (slice-null? sw) (< (len sx) 0) (< (len sw) 0)
+                    (= (call-leaf ml_mul_ok tm nk) 0) (= (call-leaf ml_mul_ok gn nk) 0)
+                    (= (call-leaf ml_mul_ok (* tm nk) eb_in) 0)
+                    (= (call-leaf ml_mul_ok (* gn nk) eb_in) 0)
+                    (< (len sx) (* (* tm nk) eb_in))
+                    (< (len sw) (* (* gn nk) eb_in)))
+              (return -2)))
+          (if (!= has_bias 0)
+            (if (or (= (call-leaf ml_mul_ok gn eb_b) 0) (< (len sbias) (* gn eb_b))) (return -2)))
+          (if (!= has_alpha 0)
+            (if (or (= (call-leaf ml_mul_ok ng 4) 0) (< (len salpha) (shl ng 2))) (return -2)))
+          (let ((gi i64 0))
+            (while (< gi ng)
+              (let* ((m0 i64 (call-leaf wg_clamp_pair soff gi tm 0))
+                     (m1 i64 (call-leaf wg_clamp_pair soff gi tm 1)))
+                (if (< m0 m1)
+                  (let ((bg i64 (* gi nn))
+                        (ag f64 (if (!= has_alpha 0) (f32->f64 (load-f32 salpha (shl gi 2))) ab_sc))
+                        (mi i64 m0))
+                    (let ((wg_base i64 (* bg nk)))
+                      (while (< mi m1)
+                        (let ((x_base i64 (* mi nk)) (o_base i64 (* mi nn)) (ni i64 0))
+                          (while (< ni nn)
+                            (let ((acc f64 0.0) (w_row i64 (+ wg_base (* ni nk))) (ki i64 0))
+                              (while (< ki nk)
+                                (set! acc (f64+ acc (f64* (call-leaf wg_load_f64 sx (+ x_base ki) in_dt)
+                                                          (call-leaf wg_load_f64 sw (+ w_row ki) in_dt))))
+                                (set! ki (+ ki 1)))
+                              ;; Preserve -0.0 bit-exactness when sbias is absent (do not add +0.0).
+                              (let ((y f64 (f64* acc ag)))
+                                (if (!= has_bias 0)
+                                  (set! y (f64+ y (call-leaf wg_load_f64 sbias (+ bg ni) bias_dt))))
+                                (call-leaf wg_store_f64 sout (+ o_base ni) out_dt
+                                           (f64* (call-leaf wg_apply_epilogue y ep) d_out_inv))))
+                            (set! ni (+ ni 1))))
+                        (set! mi (+ mi 1)))))))
+              (set! gi (+ gi 1)))
+            (return 0)))))))
+
+;; CPU reference top-level planner and FFI capture/error/pointer-substitution/op-spec state machines.
 (def xa-w10-wg-ffi-src ()
   '(
     ;; Plans CPU jagged attention setup and score-buffer sizing into WgAttnCpuPlan (56 bytes).
@@ -502,36 +772,6 @@
           (field-put! WgAttnCpuPlan kv_stride out 0 (* h_kv hd))
           (return 0))))
 
-    ;; Validates per-sequence query/key bounds and returns lq_run = min(qe - qs, max_q_grid),
-    ;; or 0 for empty sequence, or -1 on invalid bounds.
-    (def w10_wg_attn_seq_plan ((qs i64) (qe i64) (ks i64) (ke i64) (max_q_grid i64)) -> i64
-      (if (or (< qs 0) (< qe qs) (< ks 0) (< ke ks) (< max_q_grid 0)) (return -1))
-      (let ((lq i64 (- qe qs)))
-        (return (if (< lq max_q_grid) lq max_q_grid))))
-
-    ;; Computes overflow-safe visible key limit k_lim for query qi (causal: ki + lq <= qi + lk).
-    (def w10_wg_attn_causal_klim ((qi i64) (lq i64) (lk i64) (causal i64)) -> i64
-      (if (or (<= lk 0) (< qi 0) (< lq 0)) (return 0))
-      (if (= causal 0) (return lk))
-      (if (>= qi lq) (return lk))
-      (let ((mv i64 (+ (+ (- qi lq) lk) 1)))
-        (if (<= mv 0) (return 0))
-        (return (if (< mv lk) mv lk))))
-
-    ;; Plans overflow-checked per-group offsets for CPU grouped GEMM into out_bases[2]={w_g_base, b_g_base} (16B).
-    ;; Returns 1 to run group, 0 to skip empty group, -1 on invalid bounds/overflow/short slice.
-    (def w10_wg_ggemm_group_plan ((g i64) (m0 i64) (m1 i64) (total_m i64) (k i64) (n i64)
-                                  (out_bases (slice u8 mut))) -> i64
-      (if (or (slice-null? out_bases) (< (len out_bases) 16)) (return -1))
-      (if (or (< g 0) (< m0 0) (< m1 m0) (> m1 total_m) (< k 0) (< n 0)) (return -1))
-      (if (= m1 m0) (return 0))
-      (if (= (call-leaf ml_mul_ok g n) 0) (return -1))
-      (let ((bg i64 (* g n)))
-        (if (= (call-leaf ml_mul_ok bg k) 0) (return -1))
-        (put-u64! out_bases 0 (* bg k))
-        (put-u64! out_bases 8 bg)
-        (return 1)))
-
     ;; Evaluates CUDA capture, poison, and async-join gate for WGMMA FFI entrypoints.
     ;; Returns: 0=ok(not capturing), 1=ok(capturing), -1=poison+stream query fail,
     ;;          -2=capture forbidden (RT_FFI_E_UNSUPPORTED), -3=async join fail (RT_FFI_E_POISONED).
@@ -555,4 +795,58 @@
 
     ;; Substitutes fallback device pointer for external 0-element CUDA tensors (zero_dim==0 && ptr==0).
     (def w10_wg_ffi_sub_ptr ((zero_dim i64) (ptr i64) (fallback_ptr i64)) -> i64
-      (return (if (and (= zero_dim 0) (= ptr 0)) fallback_ptr ptr)))))
+      (return (if (and (= zero_dim 0) (= ptr 0)) fallback_ptr ptr)))
+
+    ;; Zeroes n bytes (multiple of 8) at start of dst slice.
+    (def- wg_zero_u64s ((dst (slice u8 mut)) (n i64)) -> i64
+      (let ((k i64 0))
+        (while (< k n)
+          (put-u64! dst k 0)
+          (set! k (+ k 8)))
+        (return 0)))
+
+    ;; Extracts tensor handle array and dispatch metadata for WGMMA FFI op (0=jagged_attn, 1=grouped_gemm).
+    ;; Writes handles[0..count-1] to out_handles (>= 56 B) and WgFfiOpMeta (64 B) to out_meta.
+    ;; Returns 0 on success, -1 on invalid op or null/short slices (zeroing valid outputs).
+    (def w10_wg_ffi_op_spec ((op i64) (desc (slice u8)) (out_handles (slice u8 mut))
+                             (out_meta (slice u8 mut))) -> i64
+      (if (and (not (slice-null? out_handles)) (>= (len out_handles) 56))
+        (call-leaf wg_zero_u64s out_handles 56))
+      (if (and (not (slice-null? out_meta)) (>= (len out_meta) (sizeof WgFfiOpMeta)))
+        (call-leaf wg_zero_u64s out_meta (sizeof WgFfiOpMeta)))
+      (if (or (slice-null? desc) (slice-null? out_handles) (slice-null? out_meta)
+              (< (len out_handles) 56) (< (len out_meta) (sizeof WgFfiOpMeta)))
+        (return -1))
+      (if (= op 0)
+        (progn
+          (if (< (len desc) 128) (return -1))
+          (let ((i i64 0))
+            (while (< i 7)
+              (put-u64! out_handles (shl i 3) (load-u64 desc (shl i 3)))
+              (set! i (+ i 1))))
+          (field-put! WgFfiOpMeta count out_meta 0 7)
+          (field-put! WgFfiOpMeta req_mask out_meta 0 63)
+          (field-put! WgFfiOpMeta write_mask out_meta 0 96)
+          (field-put! WgFfiOpMeta desc_stage out_meta 0 0)
+          (field-put! WgFfiOpMeta slot_stage out_meta 0 1)
+          (field-put! WgFfiOpMeta sub_zero_dim out_meta 0 (load-u64 desc 72))
+          (field-put! WgFfiOpMeta sub_fb_idx out_meta 0 0)
+          (field-put! WgFfiOpMeta sub_mask out_meta 0 6)
+          (return 0)))
+      (if (= op 1)
+        (progn
+          (if (< (len desc) 96) (return -1))
+          (let ((i i64 0))
+            (while (< i 6)
+              (put-u64! out_handles (shl i 3) (load-u64 desc (shl i 3)))
+              (set! i (+ i 1))))
+          (field-put! WgFfiOpMeta count out_meta 0 6)
+          (field-put! WgFfiOpMeta req_mask out_meta 0 39)
+          (field-put! WgFfiOpMeta write_mask out_meta 0 32)
+          (field-put! WgFfiOpMeta desc_stage out_meta 0 2)
+          (field-put! WgFfiOpMeta slot_stage out_meta 0 3)
+          (field-put! WgFfiOpMeta sub_zero_dim out_meta 0 (load-u64 desc 64))
+          (field-put! WgFfiOpMeta sub_fb_idx out_meta 0 2)
+          (field-put! WgFfiOpMeta sub_mask out_meta 0 3)
+          (return 0)))
+      (return -1))))

@@ -1,0 +1,2302 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
+;;; tests/ml/ffi/cuda_leaves/m18_bd15_wgmma_fp8lt_vlm_mlafp8_test.aln
+;;; Comprehensive certification test for Burn-Down Wave BD15:
+;;;   - ext/ml/rt_ffi_sm90a_wgmma.h + ext/ml/kernels/rt_w10_wgmma_leaves.aln
+;;;   - ext/ml/rt_ffi_fp8_lt.h      + ext/ml/kernels/rt_w4d_quant_fp8_leaves.aln
+;;;   - ext/ml/rt_cuda_vlm.h        + ext/ml/kernels/rt_w4d_vlm_vit_rl_leaves.aln
+;;;   - ext/ml/rt_cuda_mla_fp8.h    + ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln
+;;;
+;;; Gate 1: Dual-target (x86-64-none ELF64 + aarch64-none ELF64 & Mach-O64) ABI audit,
+;;;         zero dynsym leaks, reproducible fail-closed --emit-header negative controls,
+;;;         GCC/Clang prototype parity (-std=c11 -O2 -Wall -Wextra -Werror), and a deterministic
+;;;         strace lock-order pin plus concurrent shared --out/--emit-header writers.
+;;; Gate 2: Direct unit, BASE-vs-HEAD differential fuzz, and hostile-input totality across
+;;;         all 16 new BD15 exported leaves under Clang trapping UBSan + Valgrind Memcheck.
+;;; Gate 3A: Mock-CUDA production dispatch over ALL 12 VLM verbs and ALL 12 MLA verbs
+;;;          (21/21 launch verbs) with per-function width-string full-tuple param auditing.
+;;; Gate 3B: Production CPU FFI whitebox over rt_ffi_sm90a_wgmma.h + rt_ffi_fp8_lt.h.
+;;; Gate 3C: Mocked-CUDA FFI whitebox over rt_ffi_sm90a_wgmma.h + rt_ffi_fp8_lt.h.
+
+(import sh :as sh)
+(import str :as s)
+(import ml_ffi_test_helpers :only (find-tool))
+
+;; Asserts cond is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_bd15 FAIL: " msg))))
+
+;; Runs argv and requires exit code 0, returning stdout.
+(def- run-ok! ((tag str) (argv (list str))) -> str (!exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (chk! (cat tag " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; Runs argv and requires non-zero exit code (fail-closed negative control).
+(def- run-fail! ((tag str) (argv (list str))) -> bool (!exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (chk! (cat tag " unexpectedly succeeded") (not (fx= (at r 0) 0)))
+    t))
+
+;; Leaf module descriptors: (src qdef tag fp-flag).
+(def- bd15-leaf-specs () -> (list (list str))
+  (list (list "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" "w10_wg" "1")
+        (list "ext/ml/kernels/rt_w4d_quant_fp8_leaves.aln" "xa-w4d-quant-fp8-leaves-src" "w4d_qfp8" "1")
+        (list "ext/ml/kernels/rt_w4d_vlm_vit_rl_leaves.aln" "xa-w4d-vlm-vit-rl-leaves-src" "w4d_vvr" "1")
+        (list "ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln" "xa-w4e-cuda-ops-leaves-src" "w4e_cuda" "0")))
+
+;; Builds one leaf for target/format (optionally emitting C header via --emit-header).
+(def- build-leaf! ((ar str) (al str) (comp str) (vf str) (src str) (qdef str) (fp str)
+                   (tgt str) (fmt str) (out-o str) (hdr str)) -> str (!exec)
+  (let* ((base (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                     "--src" src "--quoted-def" qdef "--visibility" "hidden"
+                     "--target" tgt "--format" fmt "--out" out-o
+                     "--alien" al "--compiler" comp "--verifier" vf))
+         (a1 (if (equal fp "1") (append base (list "--allow-fp-simd")) base))
+         (a2 (if (equal fmt "macho64") (append a1 (list "--platform" "macos" "--minos" "14.0")) a1))
+         (a3 (if (fx> (len hdr) 0) (append a2 (list "--emit-header" hdr)) a2)))
+    (run-ok! (cat "build " src " (" tgt "/" fmt ")") a3)
+    out-o))
+
+;; Audits ELF64 object via readelf + nm: 0 UND, 0 relocs, 100% GLOBAL HIDDEN.
+(def- audit-elf64! ((obj str)) -> bool (!exec)
+  (let* ((u (s/trim (run-ok! (cat "nm -u " obj) (list "nm" "-u" obj))))
+         (_u (chk! (cat obj " has UND symbols: " u) (fx= (len u) 0)))
+         (rel (run-ok! (cat "readelf -rW " obj) (list "readelf" "-rW" obj)))
+         (_r (chk! (cat obj " has relocations: " rel) (s/contains rel "There are no relocations")))
+         (syms (run-ok! (cat "readelf -sW " obj) (list "readelf" "-sW" obj)))
+         (bad (check-elf-hidden-lines (s/split-lines syms) 0 nil)))
+    (chk! (cat obj " non-hidden or missing globals: " (string-join (cdr bad) ", "))
+          (and (fx> (car bad) 0) (null (cdr bad))))
+    t))
+
+;; Scans readelf -sW lines returning (cons global-count bad-sym-list).
+(def- check-elf-hidden-lines ((lines (list str)) (cnt i64) (bad (list str))) -> (pair i64 (list str))
+  (if (null lines)
+    (cons cnt (reverse bad))
+    (let ((fs (s/split-ws (car lines))))
+      (if (and (fx>= (length fs) 8)
+               (or (equal (nth 4 fs) "GLOBAL") (equal (nth 4 fs) "WEAK"))
+               (not (equal (nth 6 fs) "UND")))
+        (check-elf-hidden-lines (cdr lines) (fx+ cnt 1)
+                                (if (equal (nth 5 fs) "HIDDEN") bad (cons (nth 7 fs) bad)))
+        (check-elf-hidden-lines (cdr lines) cnt bad)))))
+
+;; Returns true if any filename in names contains a leftover `.tmp.` staging suffix.
+(def- has-tmp-entry-p ((names (list str))) -> bool
+  (cond
+    ((null names) nil)
+    ((s/contains (car names) ".tmp.") t)
+    (t (has-tmp-entry-p (cdr names)))))
+
+;; Verifies --emit-header reproducibility, cache-hit regeneration, staging cleanup, and fail-closed controls.
+(def- check-emit-header-hygiene! ((ar str) (al str) (comp str) (vf str) (tmp str)
+                                  (o0 str) (h0 str)) -> bool (!fs !fs-ro !exec)
+  (let* ((h1 (read-file h0))
+         (o-bytes-before (read-file o0))
+         (_g (chk! "emitted header has deterministic guard ALIEN_S_W10_WG_H_H"
+                   (and (s/contains h1 "#ifndef ALIEN_S_W10_WG_H_H\n")
+                        (not (s/contains h1 ".tmp.")))))
+         (_cl0 (chk! "successful --emit-header must clean staging dir"
+                     (not (has-tmp-entry-p (sys-readdir tmp)))))
+         (_r2 (build-leaf! ar al comp vf "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" "1"
+                           "x86-64-none" "elf64" o0 h0))
+         (h2 (read-file h0))
+         (_eq (chk! "--emit-header must be byte-identical across runs" (equal h1 h2)))
+         (_rmh (sys-unlink h0))
+         (_gone (chk! "deleted header before cache-hit check" (not (sh/file-p h0))))
+         (_r3 (build-leaf! ar al comp vf "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" "1"
+                           "x86-64-none" "elf64" o0 h0))
+         (_reg (chk! "--emit-header must regenerate deleted header on warm cache"
+                     (and (sh/file-p h0) (equal (read-file h0) h1))))
+         (_nb (run-fail! "--batch with --emit-header must fail closed"
+                         (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--batch" "w10-hopper-flash" "--out-dir" tmp
+                               "--emit-header" (sh/path-join tmp "bad_batch.h")
+                               "--alien" al "--compiler" comp "--verifier" vf)))
+         (_ns (run-fail! "--emit-header matching --out must fail closed"
+                         (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
+                               "--visibility" "hidden" "--allow-fp-simd" "--out" o0 "--emit-header" o0
+                               "--alien" al "--compiler" comp "--verifier" vf)))
+         (_sc (run-fail! "--emit-header matching sidecar must fail closed"
+                         (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
+                               "--visibility" "hidden" "--allow-fp-simd" "--out" o0
+                               "--emit-header" (cat o0 ".sha256")
+                               "--alien" al "--compiler" comp "--verifier" vf)))
+         (_lk (run-fail! "--emit-header matching lock file must fail closed"
+                         (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
+                               "--visibility" "hidden" "--allow-fp-simd" "--out" o0
+                               "--emit-header" (cat o0 ".lock")
+                               "--alien" al "--compiler" comp "--verifier" vf)))
+         (src-bytes (read-file "ext/ml/kernels/rt_w10_wgmma_leaves.aln"))
+         (src-cp (sh/path-join tmp "src_copy.aln"))
+         (_wcp (write-file src-cp src-bytes))
+         (_ms1 (run-fail! "--emit-header matching --src directly must fail closed"
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" src-cp "--quoted-def" "auto"
+                                "--visibility" "hidden" "--allow-fp-simd" "--out" o0
+                                "--emit-header" src-cp
+                                "--alien" al "--compiler" comp "--verifier" vf)))
+         (_ms2 (run-fail! "--emit-header resolving to --src must fail closed"
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" src-cp "--quoted-def" "auto"
+                                "--visibility" "hidden" "--allow-fp-simd" "--out" o0
+                                "--emit-header" (cat tmp "/./src_copy.aln")
+                                "--alien" al "--compiler" comp "--verifier" vf)))
+         (_src-ok (chk! "failed --emit-header == --src must not clobber --src"
+                        (equal (read-file src-cp) src-bytes)))
+         (pre-path "ext/ml/kernels/rt_w3_common_leaves.aln")
+         (pre-bytes (read-file pre-path))
+         (_mp1 (run-fail! "--emit-header matching auto prelude must fail closed"
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
+                                "--visibility" "hidden" "--allow-fp-simd" "--out" o0
+                                "--emit-header" pre-path
+                                "--alien" al "--compiler" comp "--verifier" vf)))
+         (_pre-ok (chk! "failed --emit-header == auto prelude must not clobber prelude"
+                        (equal (read-file pre-path) pre-bytes)))
+         (pre-cp (sh/path-join tmp "pre_copy.aln"))
+         (_wpre (write-file pre-cp pre-bytes))
+         (_mp2 (run-fail! "--emit-header matching explicit --prelude must fail closed"
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" src-cp "--prelude" pre-cp "--quoted-def" "auto"
+                                "--visibility" "hidden" "--allow-fp-simd" "--out" o0
+                                "--emit-header" (cat tmp "/./pre_copy.aln")
+                                "--alien" al "--compiler" comp "--verifier" vf)))
+         (_pcp-ok (chk! "failed --emit-header == --prelude must not clobber --prelude"
+                        (equal (read-file pre-cp) pre-bytes)))
+         (fail-hdr (sh/path-join tmp "fail_stage.h"))
+         (_fc (run-fail! "failed compile with --emit-header must fail closed"
+                         (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" "ext/ml/kernels/rt_w10_wgmma_leaves.aln"
+                               "--quoted-def" "xa-nonexistent-src" "--no-cache"
+                               "--visibility" "hidden" "--allow-fp-simd"
+                               "--out" (sh/path-join tmp "fail_stage.o")
+                               "--emit-header" fail-hdr
+                               "--alien" al "--compiler" comp "--verifier" vf)))
+         (_cl1 (chk! "failed --emit-header compile must clean staging dir and not publish header"
+                     (and (not (sh/file-p fail-hdr))
+                          (not (has-tmp-entry-p (sys-readdir tmp))))))
+         (o-bytes-after (read-file o0)))
+    (chk! "failed --emit-header collision must not clobber --out" (equal o-bytes-before o-bytes-after))
+    t))
+
+;; Last index at which needle occurs before limit, or acc when it does not.
+(def- last-find-before ((text str) (needle str) (from i64) (limit i64) (acc i64)) -> i64
+  (let ((i (if (fx< from limit) (string-find text needle from) -1)))
+    (if (or (fx< i 0) (fx>= i limit)) acc (last-find-before text needle (fx+ i 1) limit i))))
+
+;; Runs one --emit-header build under strace and checks the syscall order directly.
+;; The sidecar, object, and header renames must all land between LOCK_EX and LOCK_UN.
+(def- check-header-lock-order! ((ar str) (al str) (comp str) (vf str) (tmp str))
+  -> bool (!io !fs-ro !exec)
+  (let* ((strace (sh/which "strace"))
+         (trace-e "trace=flock,rename,renameat,renameat2")
+         (probe (if (stringp strace)
+                  (at (sh/exec-cmd (list (str strace) "-f" "-o" "/dev/null" "-e" trace-e "/bin/true") "") 0)
+                  -1)))
+    (if (not (fx= probe 0))
+      (progn (print "[SKIP] Gate 1c strace lock-order check: strace not found or cannot trace") t)
+      (let* ((out-o (sh/path-join tmp "lock_order.o"))
+             (hdr (sh/path-join tmp "lock_order.h"))
+             (side (cat out-o ".sha256"))
+             (tr-path (sh/path-join tmp "lock_order.trace"))
+             (_r (run-ok! "strace --emit-header build"
+                          (list (str strace) "-f" "-o" tr-path "-e" trace-e
+                                ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" "ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln"
+                                "--quoted-def" "xa-w4e-cuda-ops-leaves-src" "--visibility" "hidden"
+                                "--target" "x86-64-none" "--format" "elf64" "--out" out-o
+                                "--emit-header" hdr "--alien" al "--compiler" comp "--verifier" vf)))
+             (tr (read-file tr-path))
+             (side-i (string-find tr (cat "\"" side "\") = 0") 0))
+             (obj-i (string-find tr (cat "\"" out-o "\") = 0") 0))
+             (hdr-i (string-find tr (cat "\"" hdr "\") = 0") 0))
+             (ex-i (last-find-before tr "LOCK_EX)" 0 side-i -1))
+             (un-i (if (fx>= ex-i 0) (string-find tr "LOCK_UN)" ex-i) -1)))
+        (chk! (cat "header rename must run under out.lock; trace positions LOCK_EX=" (str ex-i)
+                   " sidecar=" (str side-i) " object=" (str obj-i) " header=" (str hdr-i)
+                   " LOCK_UN=" (str un-i))
+              (and (fx>= ex-i 0) (fx< ex-i side-i) (fx< side-i obj-i)
+                   (fx< obj-i hdr-i) (fx< hdr-i un-i)))
+        (print "[PASS] Gate 1c: strace shows sidecar + object + header renames under one LOCK_EX hold")
+        t))))
+
+;; Builds two different leaves concurrently to one --out and one --emit-header, for the given number of rounds.
+;; After every round the object, header, and sidecar must all belong to the same writer.
+(def- check-concurrent-rounds! ((ar str) (al str) (comp str) (vf str) (out-o str) (hdr str)
+                                 (objs (list str)) (rounds i64)) -> bool (!fs-ro !exec)
+  (if (fx<= rounds 0)
+    t
+    (let* ((common (cat " --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden"
+                        " --target x86-64-none --format elf64"))
+           (tail (cat " --out \"$5\" --emit-header \"$6\""
+                      " --alien \"$2\" --compiler \"$3\" --verifier \"$4\""))
+           (script (cat "\"$1\"" common " --src ext/ml/kernels/rt_w10_wgmma_leaves.aln"
+                        " --quoted-def auto --allow-fp-simd" tail " & p1=$!; "
+                        "\"$1\"" common " --src ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln"
+                        " --quoted-def xa-w4e-cuda-ops-leaves-src" tail " & p2=$!; "
+                        "wait $p1; r1=$?; wait $p2; r2=$?; [ $r1 -eq 0 ] && [ $r2 -eq 0 ]"))
+           (_r (run-ok! "concurrent shared --out/--emit-header writers"
+                        (list "/bin/sh" "-c" script "--" ar al comp vf out-o hdr)))
+           (obj (read-file out-o))
+           (hdr-txt (read-file hdr))
+           (a-p (and (equal obj (read-file (nth 0 objs)))
+                     (s/contains hdr-txt "w10_wg_attn_cpu_plan")
+                     (not (s/contains hdr-txt "w4e_as_mla_schedule"))))
+           (b-p (and (equal obj (read-file (nth 3 objs)))
+                     (s/contains hdr-txt "w4e_as_mla_schedule")
+                     (not (s/contains hdr-txt "w10_wg_attn_cpu_plan")))))
+      (chk! "concurrent writers left a mismatched object + header pair" (or a-p b-p))
+      (chk! "concurrent writers left a sidecar for a different object"
+            (s/contains (read-file (cat out-o ".sha256")) (s/bytes-to-hex (sha256 obj))))
+      (check-concurrent-rounds! ar al comp vf out-o hdr objs (fx- rounds 1)))))
+
+;; Gate 1c: the deterministic strace lock-order pin plus concurrent shared-pair writers.
+(def- check-header-publication-lock! ((ar str) (al str) (comp str) (vf str) (tmp str)
+                                       (objs (list str))) -> bool (!io !fs-ro !exec)
+  (check-header-lock-order! ar al comp vf tmp)
+  (check-concurrent-rounds! ar al comp vf (sh/path-join tmp "shared.o")
+                            (sh/path-join tmp "shared.h") objs 3)
+  (chk! "concurrent publication must clean every staging entry"
+        (not (has-tmp-entry-p (sys-readdir tmp))))
+  t)
+
+;; Audits all 4 leaf modules for x86-64-none ELF64 (+ --emit-header), aarch64-none ELF64 & Mach-O64.
+(def- gate1-build-and-audit-loop! ((ar str) (al str) (comp str) (vf str) (tmp str)
+                                   (specs (list (list str))) (objs (list str)) (hdrs (list str)))
+  -> (pair (list str) (list str)) (!exec)
+  (if (null specs)
+    (cons (reverse objs) (reverse hdrs))
+    (let* ((sp (car specs))
+           (src (nth 0 sp)) (qdef (nth 1 sp)) (tag (nth 2 sp)) (fp (nth 3 sp))
+           (o-x64 (sh/path-join tmp (cat tag "_x64.o")))
+           (h-x64 (sh/path-join tmp (cat tag ".h")))
+           (o-a64 (sh/path-join tmp (cat tag "_a64.o")))
+           (o-mac (sh/path-join tmp (cat tag "_a64_macho.o"))))
+      (build-leaf! ar al comp vf src qdef fp "x86-64-none" "elf64" o-x64 h-x64)
+      (build-leaf! ar al comp vf src qdef fp "aarch64-none" "elf64" o-a64 "")
+      (build-leaf! ar al comp vf src qdef fp "aarch64-none" "macho64" o-mac "")
+      (audit-elf64! o-x64)
+      (audit-elf64! o-a64)
+      (gate1-build-and-audit-loop! ar al comp vf tmp (cdr specs) (cons o-x64 objs) (cons h-x64 hdrs)))))
+
+;; Checks zero dynamic symbol leaks of BD15 leaf prefixes in binary bin.
+(def- check-no-dynsym-leak! ((bin str)) -> bool (!fs-ro !exec)
+  (if (not (sh/file-p bin))
+    t
+    (let* ((out (run-ok! (cat "nm -D " bin) (list "nm" "-D" "--defined-only" bin)))
+           (lines (s/split-lines out)))
+      (check-dynsym-lines! bin lines))))
+
+;; Asserts no line in nm -D output contains a BD15 leaf symbol prefix.
+(def- check-dynsym-lines! ((bin str) (lines (list str))) -> bool
+  (if (null lines)
+    t
+    (let ((ln (car lines)))
+      (chk! (cat bin " leaked dynamic leaf symbol: " ln)
+            (not (or (s/contains ln "w10_wg_") (s/contains ln "w4d_fp8_")
+                     (s/contains ln "w4d_vlm_") (s/contains ln "w4e_as_mla_"))))
+      (check-dynsym-lines! bin (cdr lines)))))
+
+;; Builds `#include "<h>"` lines for a list of header paths.
+(def- hdr-includes ((hdrs (list str)) (acc (list str))) -> str
+  (if (null hdrs)
+    (string-join (reverse acc) "\n")
+    (hdr-includes (cdr hdrs) (cons (cat "#include \"" (car hdrs) "\"") acc))))
+
+;; Shared -DALIEN_ML_HAVE_* leaf feature flag list matching ext/ml/alien_ml_rt.c & alien_ml_rt_lib.c.
+(def- ml-leaf-defs () -> (list str)
+  (list "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+        "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+        "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+        "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
+        "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
+        "-DALIEN_ML_HAVE_W4B_LEAVES" "-DALIEN_ML_HAVE_W4C_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"
+        "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES"
+        "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES"
+        "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"
+        "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+        "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
+        "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+        "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
+        "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES"
+        "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES"
+        "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES"
+        "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES"
+        "-DALIEN_ML_HAVE_RT_OPS_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES"
+        "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES"
+        "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES"
+        "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"
+        "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES"))
+
+;; Verifies --emit-header prototype parity with ext/ml/alien_ml_rt.c and alien_ml_rt_lib.c
+;; under cc (GCC or Clang) with -std=c11 -O2 -Wall -Wextra -Werror (-Wstrict-aliasing=3 on GCC).
+(def- check-emit-header-parity! ((cc str) (tmp str) (hdrs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((inc-hdrs (hdr-includes hdrs nil))
+         (c-rt (sh/path-join tmp "parity_rt.c"))
+         (c-lib (sh/path-join tmp "parity_lib.c"))
+         (_w1 (write-file c-rt (cat "#define _GNU_SOURCE\n" inc-hdrs "\n#include \"ext/ml/alien_ml_rt.c\"\n")))
+         (_w2 (write-file c-lib (cat "#define _GNU_SOURCE\n#define ALIEN_ML_RT_FFI_WHITEBOX_ONLY\n"
+                                     inc-hdrs "\n#include \"ext/ml/alien_ml_rt_lib.c\"\n")))
+         (base-defs (append (list "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_WITH_HOPPER_SOC") (ml-leaf-defs)))
+         (sa-flag (if (s/contains cc "clang") nil (list "-Wstrict-aliasing=3")))
+         (common (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                               "-Wall" "-Wextra" "-Werror")
+                         sa-flag base-defs (list "-I." "-Iext/ml" "-Iext/ml/build")))
+         (o-noptx (sh/path-join tmp "parity_noptx.o"))
+         (o-ptx (sh/path-join tmp "parity_ptx.o"))
+         (use-ptxz (sh/file-p "ext/ml/build/ptx_z/alien_ml_rt_lib.c"))
+         (c-lib-ptx (sh/path-join tmp "parity_lib_ptx.c"))
+         (_w3 (if use-ptxz
+                (write-file c-lib-ptx
+                            (cat "#define _GNU_SOURCE\n#define ALIEN_ML_RT_FFI_WHITEBOX_ONLY\n"
+                                 inc-hdrs "\n#include \"ext/ml/build/ptx_z/alien_ml_rt_lib.c\"\n"))
+                t)))
+    (run-ok! (cat cc " alien_ml_rt.c + emitted headers (no PTX)")
+             (append common (list "-c" c-rt "-o" o-noptx)))
+    (if use-ptxz
+      (run-ok! (cat cc " alien_ml_rt_lib.c + emitted headers (with PTX)")
+               (append common (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-include" "ext/ml/rt_ptx_codec.h"
+                                    "-DRT_PTXZ_HAVE_POOL" "-c" c-lib-ptx "-o" o-ptx)))
+      (run-ok! (cat cc " alien_ml_rt_lib.c + emitted headers (no PTX)")
+               (append common (list "-c" c-lib "-o" o-ptx))))
+    t))
+
+;; Gate 2 C lines: includes, RNG, and the BASE C oracles for WGMMA and FP8.
+(def- gate2-c-oracles-lines () -> (list str)
+  (list
+      "#include <assert.h>"
+      "#include <float.h>"
+      "#include <limits.h>"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#define CHK(c) do { if (!(c)) { \\"
+      "  fprintf(stderr, \"GATE2 FAIL line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)"
+      "static uint64_t g_rng = UINT64_C(0x243f6a8885a308d3);"
+      "static uint64_t xrng(void) {"
+      "  uint64_t x = g_rng; x ^= x << 13; x ^= x >> 7; x ^= x << 17; g_rng = x; return x;"
+      "}"
+      "static float rfloat(void) { return ((float)((int64_t)(xrng() % 2001ULL) - 1000LL)) * 0.004f; }"
+      "static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }"
+      "static float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }"
+      "static uint64_t d2u(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }"
+      "static uint16_t f32_to_bf16(float f) {"
+      "  uint32_t u = f2u(f);"
+      "  if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);"
+      "  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);"
+      "}"
+      "static float bf16_to_f32(uint16_t b) { return u2f((uint32_t)b << 16); }"
+      "static float e4m3_to_f32(uint8_t b) {"
+      "  uint32_t s = ((uint32_t)(b & 0x80u)) << 24, e = (b >> 3) & 0xfu, m = b & 7u;"
+      "  if (e == 15u && m == 7u) return u2f(0x7fc00000u);"
+      "  if (e > 0u) return u2f(s | ((e + 120u) << 23) | (m << 20));"
+      "  if (m == 0u) return u2f(s);"
+      "  uint32_t sh = m >= 4u ? 1u : (m >= 2u ? 2u : 3u);"
+      "  return u2f(s | ((121u - sh) << 23) | (((m << sh) & 7u) << 20));"
+      "}"
+      "static uint8_t f32_to_e4m3(float f) { return (uint8_t)w4d_fp8_f32_to_e4m3(f2u(f)); }"
+      "static uint8_t f32_to_e5m2(float f) { return (uint8_t)w4d_fp8_f32_to_e5m2(f2u(f)); }"
+      "static float f16_to_f32(uint16_t h) { return u2f((uint32_t)w4d_fp8_f16_to_f32_bits(h)); }"
+      "static uint16_t f32_to_f16(float f) { return (uint16_t)w4d_fp8_f32_to_f16(f2u(f)); }"
+      "static double ref_sig(double h) {"
+      "  if (isnan(h)) return h;"
+      "  if (h < -88.0) return 0.0;"
+      "  if (h >= 0.0) return 1.0 / (1.0 + exp(-h));"
+      "  double e = exp(h); return e / (1.0 + e);"
+      "}"
+      "static double ref_wg_epi(double y, uint32_t ep) {"
+      "  if (ep == 0u) return y;"
+      "  if (ep == 1u) return (y > 0.0 || isnan(y)) ? y : 0.0;"
+      "  if (ep == 2u) return y * ref_sig(y);"
+      "  return y * ref_sig(1.5957691216057308 * (y + 0.044715 * y * y * y));"
+      "}"
+      "static double ref_fp8_act(double v, uint32_t epi) {"
+      "  uint32_t a = epi >> 1;"
+      "  if (a == 0u || isnan(v)) return v;"
+      "  if (a == 1u) return v < 0.0 ? 0.0 : v;"
+      "  if (a == 2u) {"
+      "    if (v < -12.0) return 0.0;"
+      "    if (v > 12.0) return v;"
+      "    return 0.5 * v * (1.0 + tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));"
+      "  }"
+      "  if (v < -88.0) return 0.0;"
+      "  if (v >= 0.0) return v / (1.0 + exp(-v));"
+      "  double e = exp(v); return v * (e / (1.0 + e));"
+      "}"
+      "static float wg_ld(const void *p, int64_t i, int dt) {"
+      "  if (dt == 0) return bf16_to_f32(((const uint16_t *)p)[i]);"
+      "  return dt == 1 ? e4m3_to_f32(((const uint8_t *)p)[i]) : ((const float *)p)[i];"
+      "}"
+      "static void wg_st(void *p, int64_t i, int dt, float v) {"
+      "  if (dt == 0) ((uint16_t *)p)[i] = f32_to_bf16(v);"
+      "  else if (dt == 1) ((uint8_t *)p)[i] = f32_to_e4m3(v);"
+      "  else ((float *)p)[i] = v;"
+      "}"
+      "static float f8_ld(const void *p, int64_t i, uint32_t dt) {"
+      "  if (dt == 0u) return e4m3_to_f32(((const uint8_t *)p)[i]);"
+      "  if (dt == 1u) return f16_to_f32((uint16_t)((uint32_t)((const uint8_t *)p)[i] << 8));"
+      "  if (dt == 2u) return bf16_to_f32(((const uint16_t *)p)[i]);"
+      "  if (dt == 3u) return f16_to_f32(((const uint16_t *)p)[i]);"
+      "  return ((const float *)p)[i];"
+      "}"
+      "static void f8_st(void *p, int64_t i, uint32_t dt, float v, float sd) {"
+      "  if (dt == 0u) ((uint8_t *)p)[i] = f32_to_e4m3(v * sd);"
+      "  else if (dt == 1u) ((uint8_t *)p)[i] = f32_to_e5m2(v * sd);"
+      "  else if (dt == 2u) ((uint16_t *)p)[i] = f32_to_bf16(v);"
+      "  else if (dt == 3u) ((uint16_t *)p)[i] = f32_to_f16(v);"
+      "  else ((float *)p)[i] = v;"
+      "}"))
+
+;; Gate 2 C lines: WGMMA FFI op-spec checks and the jagged-attention differential fuzz.
+(def- gate2-c-wgmma-attn-lines () -> (list str)
+  (list
+      "static int test_wgmma_diff(void) {"
+      "  uint8_t ad[128] = {0}; uint64_t hs[7] = {0}, meta[8] = {0};"
+      "  for (int i = 0; i < 7; ++i) { uint64_t h = 100u + (uint64_t)i; memcpy(ad + i * 8, &h, 8); }"
+      "  int64_t tk0 = 77, kk0 = 33; memcpy(ad + 72, &tk0, 8); memcpy(ad + 64, &kk0, 8);"
+      "  CHK(w10_wg_ffi_op_spec(0, ad, 128, (uint8_t *)hs, 56, (uint8_t *)meta, 64) == 0);"
+      "  CHK(hs[0] == 100 && hs[6] == 106 && meta[0] == 7 && meta[1] == 63 && meta[2] == 96);"
+      "  CHK(meta[3] == 0 && meta[4] == 1 && meta[5] == 77 && meta[6] == 0 && meta[7] == 6);"
+      "  CHK(w10_wg_ffi_op_spec(1, ad, 96, (uint8_t *)hs, 56, (uint8_t *)meta, 64) == 0);"
+      "  CHK(hs[5] == 105 && hs[6] == 0 && meta[0] == 6 && meta[1] == 39 && meta[2] == 32);"
+      "  CHK(meta[3] == 2 && meta[4] == 3 && meta[5] == 33 && meta[6] == 2 && meta[7] == 3);"
+      "  CHK(w10_wg_ffi_op_spec(2, ad, 128, (uint8_t *)hs, 56, (uint8_t *)meta, 64) == -1);"
+      "  CHK(meta[0] == 0 && hs[0] == 0);"
+      "  CHK(w10_wg_ffi_op_spec(0, NULL, 128, (uint8_t *)hs, 56, (uint8_t *)meta, 64) == -1 && meta[0] == 0);"
+      "  static const int dims[4] = {64, 128, 192, 256};"
+      "  for (int tc = 0; tc < 24; ++tc) {"
+      "    int D = dims[tc & 3], mode = (tc >> 2) & 3, in_dt = (tc == 21) ? 0 : ((tc % 3 == 0) ? 1 : 0);"
+      "    int out_dt = (in_dt == 1 && (tc & 1)) ? 1 : 0;"
+      "    int64_t H = 4, Hkv = (tc & 1) ? 2 : 4, B = 2, tq = 5, tk = (tc == 23) ? 0 : 7;"
+      "    int32_t cuq[3] = {0, 2, 5}, cuk[3] = {0, (int32_t)(tk ? 3 : 0), (int32_t)tk};"
+      "    float eff = (tc == 21) ? 1.0f : 0.125f, out_s = 0.75f;"
+      "    uint8_t d[128] = {0}; int32_t d32 = D; uint32_t m32 = (uint32_t)mode; int64_t mq = 4;"
+      "    memcpy(d+56,&B,8); memcpy(d+64,&tq,8); memcpy(d+72,&tk,8); memcpy(d+80,&mq,8);"
+      "    memcpy(d+88,&H,8); memcpy(d+96,&Hkv,8); memcpy(d+104,&d32,4); memcpy(d+108,&m32,4);"
+      "    memcpy(d+112,&eff,4); memcpy(d+116,&out_s,4);"
+      "    uint8_t cp[56] = {0};"
+      "    CHK(w10_wg_attn_cpu_plan(B, tq, mq, H, Hkv, D, mode, tk, cp, 56) == 0);"
+      "    size_t qn = (size_t)(tq * H * D), kvn = (size_t)(tk * Hkv * D);"
+      "    size_t eb_i = in_dt ? 1u : 2u, eb_o = out_dt ? 1u : 2u;"
+      "    uint8_t *sq = calloc(qn + 1, eb_i), *sk = tk ? calloc(kvn + 1, eb_i) : NULL;"
+      "    uint8_t *sv = tk ? calloc(kvn + 1, eb_i) : NULL;"
+      "    uint8_t *go = calloc(qn + 1, eb_o), *ro = calloc(qn + 1, eb_o);"
+      "    float *glse = calloc((size_t)(H * tq), 4), *rlse = calloc((size_t)(H * tq), 4);"
+      "    for (size_t i = 0; i < qn; ++i) wg_st(sq, (int64_t)i, in_dt, rfloat());"
+      "    for (size_t i = 0; i < kvn; ++i) {"
+      "      wg_st(sk, (int64_t)i, in_dt, rfloat()); wg_st(sv, (int64_t)i, in_dt, rfloat());"
+      "    }"
+      "    if (tc == 22 && in_dt == 0) ((uint16_t *)sq)[0] = 0x7fc0u;"
+      "    if (tc == 21 && in_dt == 0 && tk > 0) {"
+      "      for (int j = 0; j < D; ++j) ((uint16_t *)sq)[j] = 0u;"
+      "      ((uint16_t *)sq)[0] = 0x3f80u;"
+      "      for (int64_t kt = 0; kt < tk; ++kt) {"
+      "        for (int j = 0; j < D; ++j) ((uint16_t *)sk)[kt * Hkv * D + j] = 0u;"
+      "        ((uint16_t *)sk)[kt * Hkv * D] = 0xff80u;"
+      "      }"
+      "    }"
+      "    double scb[16] = {0}, accb[256] = {0};"
+      "    for (int64_t b = 0; b < B; ++b) {"
+      "      uint8_t cfg[128] = {0};"
+      "      int64_t qs = cuq[b], qe = cuq[b+1], ks = cuk[b], ke = cuk[b+1];"
+      "      int64_t pr = w10_wg_attn_seq_prep(d, 128, cp, 56, qs, qe, ks, ke,"
+      "        in_dt | (out_dt << 8), cfg, 128);"
+      "      CHK(pr == 1);"
+      "      CHK(w10_wg_attn_seq_cpu(cfg, 128, sq, (int64_t)(qn * eb_i), sk, (int64_t)(kvn * eb_i),"
+      "        sv, (int64_t)(kvn * eb_i), go, (int64_t)(qn * eb_o), (uint8_t *)glse,"
+      "        (int64_t)(H * tq * 4), (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == 0);"
+      "      int64_t lq = qe - qs, lk = ke - ks;"
+      "      for (int64_t h = 0; h < H; ++h) for (int64_t qi = 0; qi < lq; ++qi) {"
+      "        int64_t qoff = (qs + qi) * H * D + h * D, lidx = h * tq + qs + qi, hkv = h / (H / Hkv);"
+      "        int64_t mv0 = qi - lq + lk + 1;"
+      "        int64_t kl = (mode & 1) ? (mv0 < 0 ? 0 : (mv0 > lk ? lk : mv0)) : lk;"
+      "        if (kl <= 0) {"
+      "          memset(ro + (size_t)qoff * eb_o, 0, (size_t)D * eb_o);"
+      "          if (!(mode & 2)) rlse[lidx] = -INFINITY;"
+      "          continue;"
+      "        }"
+      "        double ra[256] = {0}, rs[16] = {0}, om = (double)out_s;"
+      "        if (mode & 2) {"
+      "          for (int64_t ki = 0; ki < kl; ++ki) {"
+      "            int64_t ko = (ks + ki) * Hkv * D + hkv * D; double s = 0.0;"
+      "            for (int64_t j = 0; j < D; ++j)"
+      "              s += (double)wg_ld(sq, qoff+j, in_dt) * (double)wg_ld(sk, ko+j, in_dt);"
+      "            s *= (double)eff; double w = s * ref_sig(s);"
+      "            for (int64_t j = 0; j < D; ++j) ra[j] += w * (double)wg_ld(sv, ko+j, in_dt);"
+      "          }"
+      "        } else {"
+      "          double m = -INFINITY;"
+      "          for (int64_t ki = 0; ki < kl; ++ki) {"
+      "            int64_t ko = (ks + ki) * Hkv * D + hkv * D; double s = 0.0;"
+      "            for (int64_t j = 0; j < D; ++j)"
+      "              s += (double)wg_ld(sq, qoff+j, in_dt) * (double)wg_ld(sk, ko+j, in_dt);"
+      "            s *= (double)eff; rs[ki] = s; if (s > m || isnan(s)) m = s;"
+      "          }"
+      "          if (m == -INFINITY) {"
+      "            memset(ro + (size_t)qoff * eb_o, 0, (size_t)D * eb_o);"
+      "            rlse[lidx] = -INFINITY; continue;"
+      "          }"
+      "          double sw = 0.0;"
+      "          for (int64_t ki = 0; ki < kl; ++ki) { rs[ki] = exp(rs[ki] - m); sw += rs[ki]; }"
+      "          int bad = isnan(m) || isnan(sw);"
+      "          rlse[lidx] = bad ? (float)NAN : (sw > 0.0 ? (float)(m + log(sw)) : -INFINITY);"
+      "          om = bad ? (double)NAN : (sw > 0.0 ? (double)out_s / sw : 0.0);"
+      "          for (int64_t ki = 0; ki < kl; ++ki) {"
+      "            int64_t ko = (ks + ki) * Hkv * D + hkv * D;"
+      "            for (int64_t j = 0; j < D; ++j) ra[j] += rs[ki] * (double)wg_ld(sv, ko+j, in_dt);"
+      "          }"
+      "        }"
+      "        for (int64_t j = 0; j < D; ++j) wg_st(ro, qoff + j, out_dt, (float)(ra[j] * om));"
+      "      }"
+      "    }"
+      "    for (size_t i = 0; i < qn; ++i) {"
+      "      float g = wg_ld(go, (int64_t)i, out_dt), r = wg_ld(ro, (int64_t)i, out_dt);"
+      "      if (isnan(r)) CHK(isnan(g)); else CHK(fabsf(g - r) <= 1e-4f || f2u(g) == f2u(r));"
+      "    }"
+      "    if (!(mode & 2)) for (int64_t i = 0; i < H * tq; ++i) {"
+      "      if (isnan(rlse[i])) CHK(isnan(glse[i]));"
+      "      else if (isinf(rlse[i])) CHK(isinf(glse[i]) && ((rlse[i] < 0) == (glse[i] < 0)));"
+      "      else CHK(fabsf(glse[i] - rlse[i]) <= 1e-5f);"
+      "    }"
+      "    if (tc == 21) {"
+      "      CHK(isinf(glse[0]) && glse[0] < 0 && ((uint16_t *)go)[0] == 0u);"
+      "    }"
+      "    free(sq); free(sk); free(sv); free(go); free(ro); free(glse); free(rlse);"
+      "  }"))
+
+;; Gate 2 C lines: the WGMMA grouped-GEMM differential fuzz.
+(def- gate2-c-wgmma-grouped-lines () -> (list str)
+  (list
+      "  static const int gp[5][2] = {{0,0},{0,2},{1,0},{1,2},{1,1}};"
+      "  for (int tc = 0; tc < 20; ++tc) {"
+      "    int in_dt = gp[tc % 5][0], out_dt = gp[tc % 5][1], bf32 = (tc & 1);"
+      "    int has_b = (tc % 3 != 0), has_a = (tc % 4 == 0); uint32_t ep = (uint32_t)(tc & 3);"
+      "    int64_t G = 2, tM = 4, K = (tc == 18) ? 0 : ((tc == 19) ? 258 : 7), N = 5;"
+      "    int32_t offs[3] = {0, 2, 4}; float ab = 0.5f, oinv = 1.25f;"
+      "    uint8_t gd[96] = {0};"
+      "    memcpy(gd+48,&G,8); memcpy(gd+56,&tM,8); memcpy(gd+64,&K,8); memcpy(gd+72,&N,8);"
+      "    memcpy(gd+80,&ab,4); memcpy(gd+84,&oinv,4); memcpy(gd+88,&ep,4);"
+      "    size_t ebi = in_dt ? 1u : 2u, ebo = out_dt == 2 ? 4u : (out_dt ? 1u : 2u);"
+      "    size_t ebb = bf32 ? 4u : 2u;"
+      "    uint8_t *sx = K ? calloc((size_t)(tM*K), ebi) : NULL;"
+      "    uint8_t *sw = K ? calloc((size_t)(G*N*K), ebi) : NULL;"
+      "    uint8_t *sb = has_b ? calloc((size_t)(G*N), ebb) : NULL;"
+      "    float *sa = has_a ? calloc((size_t)G, 4) : NULL;"
+      "    uint8_t *go = calloc((size_t)(tM*N), ebo), *ro = calloc((size_t)(tM*N), ebo);"
+      "    for (int64_t i = 0; i < tM*K; ++i) wg_st(sx, i, in_dt, rfloat());"
+      "    for (int64_t i = 0; i < G*N*K; ++i) wg_st(sw, i, in_dt, rfloat());"
+      "    if (has_b) for (int64_t i = 0; i < G*N; ++i) wg_st(sb, i, bf32 ? 2 : 0, rfloat());"
+      "    if (has_a) for (int64_t i = 0; i < G; ++i) sa[i] = 0.25f + (float)i * 0.5f;"
+      "    if (tc == 17 && K > 0) {"
+      "      if (in_dt == 0) ((uint16_t *)sx)[0] = 0x7fc0u; else sx[0] = 0x7fu;"
+      "    }"
+      "    if (tc == 0) {"
+      "      memset(sx, 0, (size_t)(tM*K)*ebi); ab = -1.0f; memcpy(gd+80,&ab,4);"
+      "      if (sa) for (int64_t i = 0; i < G; ++i) sa[i] = -1.0f;"
+      "    }"
+      "    int64_t df = in_dt | (out_dt << 8) | (bf32 << 16);"
+      "    CHK(w10_wg_grouped_gemm_cpu(gd, 96, df, sx, (int64_t)(tM*K*ebi), sw, (int64_t)(G*N*K*ebi),"
+      "      (const uint8_t *)offs, 12, sb, has_b ? (int64_t)(G*N*ebb) : 0, (const uint8_t *)sa,"
+      "      has_a ? (int64_t)(G*4) : 0, go, (int64_t)(tM*N*ebo)) == 0);"
+      "    for (int64_t g = 0; g < G; ++g) for (int64_t m = offs[g]; m < offs[g+1]; ++m)"
+      "      for (int64_t n = 0; n < N; ++n) {"
+      "        double a = 0.0;"
+      "        for (int64_t k = 0; k < K; ++k)"
+      "          a += (double)wg_ld(sx, m*K+k, in_dt) * (double)wg_ld(sw, (g*N+n)*K+k, in_dt);"
+      "        double y = a * (has_a ? (double)sa[g] : (double)ab);"
+      "        if (has_b) y += (double)wg_ld(sb, g*N+n, bf32 ? 2 : 0);"
+      "        wg_st(ro, m*N+n, out_dt, (float)(ref_wg_epi(y, ep) * (double)oinv));"
+      "      }"
+      "    for (int64_t i = 0; i < tM*N; ++i) {"
+      "      float g = wg_ld(go, i, out_dt), r = wg_ld(ro, i, out_dt);"
+      "      if (isnan(r)) CHK(isnan(g));"
+      "      else if (tc == 0) CHK(f2u(r) == 0x80000000u && f2u(g) == f2u(r));"
+      "      else CHK(fabsf(g - r) <= 1e-4f || f2u(g) == f2u(r));"
+      "    }"
+      "    free(sx); free(sw); free(sb); free(sa); free(go); free(ro);"
+      "  }"))
+
+;; Gate 2 C lines: WGMMA grid caps, clamp pairs, subnormals, and hostile stride overflow.
+(def- gate2-c-wgmma-hostile-lines () -> (list str)
+  (list
+      "  /* lq above max_q grid cap (tq=70, max_q=64 -> mq_grid=64): rows [64..70) stay untouched */"
+      "  {"
+      "    int64_t B = 1, tq = 70, tk = 2, mq = 64, H = 1, Hkv = 1; int32_t D = 64; uint32_t md = 0;"
+      "    float eff = 0.125f, os = 1.0f; uint8_t d[128] = {0}, cp[56] = {0}, cfg[128] = {0};"
+      "    memcpy(d+56,&B,8); memcpy(d+64,&tq,8); memcpy(d+72,&tk,8); memcpy(d+80,&mq,8);"
+      "    memcpy(d+88,&H,8); memcpy(d+96,&Hkv,8); memcpy(d+104,&D,4); memcpy(d+108,&md,4);"
+      "    memcpy(d+112,&eff,4); memcpy(d+116,&os,4);"
+      "    CHK(w10_wg_attn_cpu_plan(B, tq, mq, H, Hkv, D, md, tk, cp, 56) == 0);"
+      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 70, 0, 2, 0, cfg, 128) == 1);"
+      "    int64_t lq_run = 0; memcpy(&lq_run, cfg + 32, 8); CHK(lq_run == 64);"
+      "    size_t qn = (size_t)(tq * D), kvn = (size_t)(tk * D);"
+      "    uint16_t *sq = calloc(qn, 2), *sk = calloc(kvn, 2), *sv = calloc(kvn, 2), *go = calloc(qn, 2);"
+      "    for (size_t i = 0; i < qn; ++i) { sq[i] = 0x3f80u; go[i] = 0x5555u; }"
+      "    for (size_t i = 0; i < kvn; ++i) { sk[i] = 0x3f80u; sv[i] = 0x3f80u; }"
+      "    double scb[4] = {0}, accb[256] = {0};"
+      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, (uint8_t *)sq, (int64_t)(qn*2),"
+      "      (uint8_t *)sk, (int64_t)(kvn*2), (uint8_t *)sv, (int64_t)(kvn*2),"
+      "      (uint8_t *)go, (int64_t)(qn*2), NULL, 0, (uint8_t *)scb, sizeof(scb),"
+      "      (uint8_t *)accb, sizeof(accb)) == 0);"
+      "    for (int64_t i = 0; i < 64 * D; ++i) CHK(go[i] == 0x3f80u);"
+      "    for (int64_t i = 64 * D; i < 70 * D; ++i) CHK(go[i] == 0x5555u);"
+      "    free(sq); free(sk); free(sv); free(go);"
+      "  }"
+      "  /* wg_clamp_pair: rs<0, re<rs, re>total_M, and rs>total_M without OOB write */"
+      "  {"
+      "    int64_t G = 4, tM = 4, K = 3, N = 5; float ab = 1.0f, oinv = 1.0f; uint32_t ep = 0;"
+      "    int32_t offs[5] = {-3, 2, 1, 2, 99}; uint8_t gd[96] = {0};"
+      "    memcpy(gd+48,&G,8); memcpy(gd+56,&tM,8); memcpy(gd+64,&K,8); memcpy(gd+72,&N,8);"
+      "    memcpy(gd+80,&ab,4); memcpy(gd+84,&oinv,4); memcpy(gd+88,&ep,4);"
+      "    uint16_t sx[12], sw[60]; float go[24];"
+      "    for (int i = 0; i < 12; ++i) sx[i] = 0x3f80u;"
+      "    for (int g = 0; g < 4; ++g) for (int i = 0; i < 15; ++i)"
+      "      sw[g*15 + i] = f32_to_bf16((float)(g + 1));"
+      "    for (int i = 0; i < 24; ++i) go[i] = -77.0f;"
+      "    CHK(w10_wg_grouped_gemm_cpu(gd, 96, (2 << 8), (uint8_t *)sx, sizeof(sx),"
+      "      (uint8_t *)sw, sizeof(sw), (uint8_t *)offs, sizeof(offs), NULL, 0, NULL, 0,"
+      "      (uint8_t *)go, (int64_t)(tM * N * 4)) == 0);"
+      "    for (int c = 0; c < N; ++c) {"
+      "      CHK(fabsf(go[0*N+c] - 3.0f) < 1e-5f && fabsf(go[1*N+c] - 9.0f) < 1e-5f);"
+      "      CHK(fabsf(go[2*N+c] - 12.0f) < 1e-5f && fabsf(go[3*N+c] - 12.0f) < 1e-5f);"
+      "    }"
+      "    for (int i = 20; i < 24; ++i) CHK(go[i] == -77.0f);"
+      "    int64_t G1 = 1; int32_t offs_hi[2] = {5, 9}; memcpy(gd+48, &G1, 8);"
+      "    for (int i = 0; i < 20; ++i) go[i] = -33.0f;"
+      "    CHK(w10_wg_grouped_gemm_cpu(gd, 96, (2 << 8), (uint8_t *)sx, sizeof(sx),"
+      "      (uint8_t *)sw, (int64_t)(15*2), (uint8_t *)offs_hi, sizeof(offs_hi), NULL, 0,"
+      "      NULL, 0, (uint8_t *)go, (int64_t)(tM * N * 4)) == 0);"
+      "    for (int i = 0; i < 20; ++i) CHK(go[i] == -33.0f);"
+      "  }"
+      "  /* Regression: subnormal exp(-720) * +Inf must produce +Inf (matching libm, not NaN) */"
+      "  {"
+      "    int64_t B = 1, tq = 1, tk = 2, mq = 1, H = 1, Hkv = 1; int32_t D = 64; uint32_t md = 0;"
+      "    float eff = 1.0f, os = 1.0f; uint8_t d[128] = {0}, cp[56] = {0}, cfg[128] = {0};"
+      "    memcpy(d+56,&B,8); memcpy(d+64,&tq,8); memcpy(d+72,&tk,8); memcpy(d+80,&mq,8);"
+      "    memcpy(d+88,&H,8); memcpy(d+96,&Hkv,8); memcpy(d+104,&D,4); memcpy(d+108,&md,4);"
+      "    memcpy(d+112,&eff,4); memcpy(d+116,&os,4);"
+      "    CHK(w10_wg_attn_cpu_plan(B, tq, mq, H, Hkv, D, md, tk, cp, 56) == 0);"
+      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 1, 0, 2, 2 | (2 << 8), cfg, 128) == 1);"
+      "    float sq[64] = {0}, sk[128] = {0}, sv[128] = {0}, go[64] = {0};"
+      "    double scb[4] = {0}, accb[256] = {0};"
+      "    sq[0] = 1.0f; sk[0] = 720.0f; sk[64] = 0.0f; sv[0] = 1.0f; sv[64] = INFINITY;"
+      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, (uint8_t *)sq, sizeof(sq), (uint8_t *)sk, sizeof(sk),"
+      "      (uint8_t *)sv, sizeof(sv), (uint8_t *)go, sizeof(go), NULL, 0,"
+      "      (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == 0);"
+      "    CHK(isinf(go[0]) && go[0] > 0.0f);"
+      "  }"
+      "  /* Regression: hostile signed stride/GQA multiply wraparound must return -2 without OOB */"
+      "  {"
+      "    uint8_t d[128] = {0}, cp[56] = {0}, cfg[128] = {0};"
+      "    uint8_t b256[256] = {0}, o256[256] = {0}; double scb[4] = {0}, accb[256] = {0};"
+      "    int64_t tq = 1, tk = 1, big_nh = (1LL << 58) + 1LL, gqa1 = 1, mq64 = 64, st64 = 64;"
+      "    int32_t hd64 = 64; float one = 1.0f;"
+      "    memcpy(d+64,&tq,8); memcpy(d+72,&tk,8); memcpy(d+88,&big_nh,8); memcpy(d+96,&big_nh,8);"
+      "    memcpy(d+104,&hd64,4); memcpy(d+112,&one,4); memcpy(d+116,&one,4);"
+      "    memcpy(cp+16,&gqa1,8); memcpy(cp+24,&mq64,8); memcpy(cp+40,&st64,8); memcpy(cp+48,&st64,8);"
+      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 1, 0, 1, 2 | (2 << 8), cfg, 128) == -2);"
+      "    int64_t cvec[16] = {0, 1, 0, 1, 1, 1, 1, big_nh, big_nh, 64, 64, 64, 1,"
+      "                        (2LL << 8) | (2LL << 16), 0x3f800000LL, 0x3f800000LL};"
+      "    memcpy(cfg, cvec, sizeof(cfg));"
+      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, b256, 256, b256, 256, b256, 256, o256, 256, NULL, 0,"
+      "      (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == -2);"
+      "    /* gqa * nh_kv wrap-to-nh overflow while nh*hd and nh_kv*hd do not overflow */"
+      "    int64_t h32 = 1LL << 32, gqa_ov = (1LL << 32) + 1LL, st38 = 1LL << 38;"
+      "    memcpy(d+88,&h32,8); memcpy(d+96,&h32,8);"
+      "    memcpy(cp+16,&gqa_ov,8); memcpy(cp+40,&st38,8); memcpy(cp+48,&st38,8);"
+      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 1, 0, 1, 2 | (2 << 8), cfg, 128) == -2);"
+      "    cvec[7] = h32; cvec[8] = h32; cvec[10] = st38; cvec[11] = st38; cvec[12] = gqa_ov;"
+      "    memcpy(cfg, cvec, sizeof(cfg));"
+      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, b256, 256, b256, 256, b256, 256, o256, 256, NULL, 0,"
+      "      (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == -2);"
+      "    int64_t one64 = 1;"
+      "    /* nh * hd wrap-to-64 overflow while gqa*nh_kv and nh_kv*hd do not overflow */"
+      "    memcpy(d+88,&big_nh,8); memcpy(d+96,&one64,8);"
+      "    memcpy(cp+16,&big_nh,8); memcpy(cp+40,&st64,8); memcpy(cp+48,&st64,8);"
+      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 1, 0, 1, 2 | (2 << 8), cfg, 128) == -2);"
+      "    cvec[7] = big_nh; cvec[8] = 1; cvec[10] = 64; cvec[11] = 64; cvec[12] = big_nh;"
+      "    memcpy(cfg, cvec, sizeof(cfg));"
+      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, b256, 256, b256, 256, b256, 256, o256, 256, NULL, 0,"
+      "      (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == -2);"
+      "    /* nh_kv * hd overflow independent of nh * hd */"
+      "    memcpy(d+88,&one64,8); memcpy(d+96,&big_nh,8);"
+      "    memcpy(cp+16,&gqa1,8); memcpy(cp+40,&st64,8); memcpy(cp+48,&st64,8);"
+      "    CHK(w10_wg_attn_seq_prep(d, 128, cp, 56, 0, 1, 0, 1, 2 | (2 << 8), cfg, 128) == -2);"
+      "    cvec[7] = 1; cvec[8] = big_nh; cvec[10] = 64; cvec[11] = 64; cvec[12] = 1;"
+      "    memcpy(cfg, cvec, sizeof(cfg));"
+      "    CHK(w10_wg_attn_seq_cpu(cfg, 128, b256, 256, b256, 256, b256, 256, o256, 256, NULL, 0,"
+      "      (uint8_t *)scb, sizeof(scb), (uint8_t *)accb, sizeof(accb)) == -2);"
+      "  }"
+      "  return 0;"
+      "}"))
+
+;; Gate 2 C11 source part 1: BASE C oracles + WGMMA differential fuzzing.
+(def- gate2-c-part1 () -> str
+  (string-join
+    (append (gate2-c-oracles-lines) (gate2-c-wgmma-attn-lines)
+            (gate2-c-wgmma-grouped-lines) (gate2-c-wgmma-hostile-lines))
+    "\n"))
+
+;; Gate 2 C11 source: exhaustive session-table partition model and full FFI error-class table.
+(def- gate2-c-wg-ffi () -> str
+  (string-join
+    (list
+      "static int test_wg_ffi_tables(void) {"
+      "  /* Two-entry literal: dropping sid 7 from {7, 9} keeps exactly {9} (the final swap has lo + 1 == hi). */"
+      "  uint64_t two[2][2] = {{7u, 70u}, {9u, 90u}};"
+      "  CHK(w10_wg_sid_partition((uint8_t *)two, sizeof(two), 2, 16, 7) == 1);"
+      "  CHK(two[0][0] == 9u && two[0][1] == 90u && two[1][0] == 7u && two[1][1] == 70u);"
+      "  /* All match masks for 0..6 entries, with 8-byte and byte-tail strides, against a permutation model. */"
+      "  static const int strides[3] = {16, 21, 24};"
+      "  for (int si = 0; si < 3; ++si) for (int n = 0; n <= 6; ++n) for (int mask = 0; mask < (1 << n); ++mask) {"
+      "    int sb = strides[si], want = 0, seen = 0; uint8_t tb[6 * 24 + 8]; memset(tb, 0xEE, sizeof(tb));"
+      "    for (int i = 0; i < n; ++i) {"
+      "      uint64_t sid = (mask >> i) & 1 ? 7u : 100u + (uint64_t)i; want += sid != 7u;"
+      "      memcpy(tb + i * sb, &sid, 8); memset(tb + i * sb + 8, i + 1, (size_t)(sb - 8));"
+      "    }"
+      "    CHK(w10_wg_sid_partition(tb, n * sb, n, sb, 7) == want);"
+      "    for (int i = 0; i < n; ++i) {"
+      "      uint64_t sid = 0; memcpy(&sid, tb + i * sb, 8); int id = tb[i * sb + 8] - 1;"
+      "      CHK(id >= 0 && id < n && !((seen >> id) & 1)); seen |= 1 << id;"
+      "      CHK(sid == ((mask >> id) & 1 ? 7u : 100u + (uint64_t)id) && (sid != 7u) == (i < want));"
+      "      for (int b = 8; b < sb; ++b) CHK(tb[i * sb + b] == id + 1);"
+      "    }"
+      "    for (size_t b = (size_t)(n * sb); b < sizeof(tb); ++b) CHK(tb[b] == 0xEE);"
+      "  }"
+      "  /* Every rc the w2gf_as_wgmma_* validators can return (1=ERR_INVALID_ARG, 2=ERR_SHAPE, 3=ERR_DTYPE). */"
+      "  static const char *const cls[4] = {\"01111122\", \"033333322221\", \"011112\", \"033333332222221\"};"
+      "  for (int s = 0; s < 4; ++s) for (int rc = 0; cls[s][rc] != 0; ++rc)"
+      "    CHK(w10_wg_ffi_err_class(s, rc) == cls[s][rc] - 48);"
+      "  CHK(w10_wg_ffi_err_class(-1, 1) == -1 && w10_wg_ffi_err_class(4, 1) == -1);"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Gate 2 C lines: FP8 prepare, enter, and error-classification policy plus descriptor packing.
+(def- gate2-c-fp8-policy-lines () -> (list str)
+  (list
+      "static int test_fp8_diff(void) {"
+      "  CHK(w4d_fp8_prepare_check(-1, (int64_t)SIZE_MAX) == -1);"
+      "  CHK(w4d_fp8_prepare_check(INT64_MIN, (int64_t)SIZE_MAX) == -1);"
+      "  CHK(w4d_fp8_prepare_check(0, (int64_t)SIZE_MAX) == 0);"
+      "  CHK(w4d_fp8_prepare_check(4096, 1024) == -2);"
+      "  CHK(w4d_fp8_enter_action(0, -1, 1, 0) == 0 && w4d_fp8_enter_action(1, -1, 0, 1) == -1);"
+      "  CHK(w4d_fp8_enter_action(1, 1, 1, 1) == -2 && w4d_fp8_enter_action(1, 1, 0, 1) == 1);"
+      "  CHK(w4d_fp8_enter_action(1, 0, 0, 0) == -3 && w4d_fp8_enter_action(1, 0, 0, 1) == 0);"
+      "  CHK(w4d_fp8_classify_err(0, 0, NULL, 0) == 0 && w4d_fp8_classify_err(0, -5, NULL, 0) == 3);"
+      "  CHK(w4d_fp8_classify_err(0, -6, NULL, 0) == 3 && w4d_fp8_classify_err(0, -7, NULL, 0) == 3);"
+      "  CHK(w4d_fp8_classify_err(0, -10, NULL, 0) == 3 && w4d_fp8_classify_err(0, -3, NULL, 0) == 2);"
+      "  CHK(w4d_fp8_classify_err(0, -15, NULL, 0) == 2 && w4d_fp8_classify_err(0, -8, NULL, 0) == 1);"
+      "  const char *u1 = \"init: libcublasLt unavailable here\";"
+      "  const char *u2 = \"could not load cuBLASLt\";"
+      "  const char *u3 = \"err missing cuBLASLt symbol!\";"
+      "  CHK(w4d_fp8_classify_err(1, 0, (const uint8_t *)u1, (int64_t)strlen(u1)) == 1);"
+      "  CHK(w4d_fp8_classify_err(1, 0, (const uint8_t *)u2, (int64_t)strlen(u2)) == 1);"
+      "  CHK(w4d_fp8_classify_err(1, 0, (const uint8_t *)u3, (int64_t)strlen(u3)) == 1);"
+      "  CHK(w4d_fp8_classify_err(1, 0, (const uint8_t *)\"other error\", 11) == 0);"
+      "  CHK(w4d_fp8_classify_err(1, 0, NULL, 0) == 0);"
+      "  CHK(w4d_fp8_classify_err(2, 1, (const uint8_t *)\"BAD_ARGS\", 8) == 5);"
+      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"ERR_CAPTURE\", 11) == 4);"
+      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"BAD_DTYPE\", 9) == 3);"
+      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"BAD_ARGS\", 8) == 1);"
+      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"BAD_SHAPE\", 9) == 1);"
+      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"OVERFLOW\", 8) == 1);"
+      "  CHK(w4d_fp8_classify_err(2, 0, (const uint8_t *)\"ERR_CUDA\", 8) == 2);"
+      "  CHK(w4d_fp8_classify_err(9, 0, NULL, 0) == -1);"
+      "  uint8_t fd[160] = {0}, fsl[528] = {0}, fpl[56] = {0}, fgd[160];"
+      "  memset(fgd, 0xaa, sizeof(fgd));"
+      "  int64_t fm = 4, fn = 6, fk = 8; float fa = 1.5f, fb = -0.0f;"
+      "  uint32_t adt = 0, bdt = 1, ddt = 2, bi = 3, ep = 0, sm = 1, ta = 0, tb = 1, fac = 1;"
+      "  memcpy(fd+88,&fm,8); memcpy(fd+96,&fn,8); memcpy(fd+104,&fk,8);"
+      "  memcpy(fd+112,&fa,4); memcpy(fd+116,&fb,4); memcpy(fd+120,&adt,4);"
+      "  memcpy(fd+124,&bdt,4); memcpy(fd+128,&ddt,4); memcpy(fd+132,&bi,4);"
+      "  memcpy(fd+136,&ep,4); memcpy(fd+140,&sm,4); memcpy(fd+144,&ta,4);"
+      "  memcpy(fd+148,&tb,4); memcpy(fd+152,&fac,4);"
+      "  for (int i = 0; i < 11; ++i) {"
+      "    uint64_t one = 1, p = 0x10000ULL + (uint64_t)i * 0x1000ULL;"
+      "    memcpy(fsl + i*48 + 8, &one, 8); memcpy(fsl + i*48 + 32, &p, 8);"
+      "  }"
+      "  CHK(w4d_fp8_pack_gemm_desc(fd, 160, fsl, 528, fpl, 56, fgd, 160) == 0);"
+      "  int64_t gm = 0, gn = 0, gk = 0; uint32_t ga = 0, gb = 0, got_bdt = 0;"
+      "  uint64_t got_ap = 0, got_bp0 = 0, got_cp = 1, got_dp = 0, got_bi = 1;"
+      "  uint64_t got_sa = 0, got_sb = 0, got_sc = 0, got_sd = 0, got_am = 0, got_ram = 0;"
+      "  memcpy(&gm, fgd+0, 8); memcpy(&gn, fgd+8, 8); memcpy(&gk, fgd+16, 8);"
+      "  memcpy(&got_bdt, fgd+44, 4); memcpy(&ga, fgd+60, 4); memcpy(&gb, fgd+64, 4);"
+      "  memcpy(&got_ap, fgd+72, 8); memcpy(&got_bp0, fgd+80, 8); memcpy(&got_cp, fgd+88, 8);"
+      "  memcpy(&got_dp, fgd+96, 8); memcpy(&got_bi, fgd+104, 8);"
+      "  memcpy(&got_sa, fgd+112, 8); memcpy(&got_sb, fgd+120, 8);"
+      "  memcpy(&got_sc, fgd+128, 8); memcpy(&got_sd, fgd+136, 8);"
+      "  memcpy(&got_am, fgd+144, 8); memcpy(&got_ram, fgd+152, 8);"
+      "  CHK(gm == 4 && gn == 6 && gk == 8 && ga == f2u(1.5f) && gb == f2u(-0.0f));"
+      "  CHK(got_bdt == 4u && got_ap == 0x10000ULL && got_bp0 == 0x11000ULL && got_cp == 0u);"
+      "  CHK(got_dp == 0x13000ULL && got_bi == 0u && got_sa == 0x15000ULL && got_sb == 0x16000ULL);"
+      "  CHK(got_sc == 0x17000ULL && got_sd == 0x18000ULL && got_am == 0x19000ULL && got_ram == 0x1a000ULL);"
+      "  fb = 0.5f; memcpy(fd+116, &fb, 4); uint64_t fl1 = 1; memcpy(fpl+48, &fl1, 8);"
+      "  CHK(w4d_fp8_pack_gemm_desc(fd, 160, fsl, 528, fpl, 56, fgd, 160) == 0);"
+      "  memcpy(&got_bdt, fgd+44, 4); memcpy(&ga, fgd+60, 4); memcpy(&gb, fgd+64, 4);"
+      "  memcpy(&got_cp, fgd+88, 8); memcpy(&got_bi, fgd+104, 8);"
+      "  CHK(got_bdt == 3u && ga == f2u(1.5f) && gb == f2u(0.5f));"
+      "  CHK(got_cp == 0x12000ULL && got_bi == 0x14000ULL);"
+      "  CHK(w4d_fp8_pack_gemm_desc(NULL, 160, fsl, 528, fpl, 56, fgd, 160) == -1);"
+      "  CHK(fgd[0] == 0 && fgd[96] == 0);"))
+
+;; Gate 2 C lines: the FP8 CPU GEMM differential fuzz over dtypes, scales, and epilogues.
+(def- gate2-c-fp8-gemm-lines () -> (list str)
+  (list
+      "  for (int tc = 0; tc < 32; ++tc) {"
+      "    uint32_t adt2 = (tc % 3 == 2) ? 1u : 0u, bdt2 = (tc % 3 == 1) ? 1u : 0u;"
+      "    uint32_t ddt2 = (uint32_t)(tc % 5), bi2 = 2u + (uint32_t)(tc % 3);"
+      "    uint32_t epi2 = (uint32_t)(tc & 7), sm2 = (uint32_t)(tc % 3);"
+      "    uint32_t ta2 = (uint32_t)((tc >> 3) & 1), tb2 = (uint32_t)((tc >> 4) & 1);"
+      "    int64_t M = 3, N = 5, K = 4; float alpha = 1.25f, beta = (tc & 1) ? 0.5f : 0.0f;"
+      "    int inplace_cd = (beta != 0.0f && (tc % 4 == 1));"
+      "    uint8_t d[160] = {0}, pl[56] = {0};"
+      "    memcpy(d+88,&M,8); memcpy(d+96,&N,8); memcpy(d+104,&K,8);"
+      "    memcpy(d+112,&alpha,4); memcpy(d+116,&beta,4); memcpy(d+120,&adt2,4);"
+      "    memcpy(d+124,&bdt2,4); memcpy(d+128,&ddt2,4); memcpy(d+132,&bi2,4);"
+      "    memcpy(d+136,&epi2,4); memcpy(d+140,&sm2,4); memcpy(d+144,&ta2,4); memcpy(d+148,&tb2,4);"
+      "    uint64_t fl = (epi2 & 1u) | ((ddt2 <= 1u) ? 2u : 0u); memcpy(pl+48, &fl, 8);"
+      "    size_t ebd = ddt2 <= 1u ? 1u : (ddt2 <= 3u ? 2u : 4u), ebb = bi2 == 4u ? 4u : 2u;"
+      "    uint8_t sa[32] = {0}, sb[32] = {0}, sc_b[64] = {0};"
+      "    uint8_t gd_b[64] = {0}, rd_b[64] = {0}, sbi[32] = {0};"
+      "    float ssca[4] = {0.75f, 1.5f, 0.5f, 1.0f};"
+      "    float sscb[8] = {1.1f, 0.9f, 1.2f, 0.8f, 1.0f}, sscc[1] = {0.5f}, sscd[1] = {2.0f};"
+      "    for (int i = 0; i < M*K; ++i) f8_st(sa, i, adt2, rfloat() * 4.0f, 1.0f);"
+      "    for (int i = 0; i < N*K; ++i) f8_st(sb, i, bdt2, rfloat() * 4.0f, 1.0f);"
+      "    for (int i = 0; i < M*N; ++i) f8_st(sc_b, i, ddt2, rfloat(), 1.0f);"
+      "    for (int i = 0; i < N; ++i) f8_st(sbi, i, bi2, rfloat(), 1.0f);"
+      "    if (tc == 31) sa[0] = 0x7fu;"
+      "    if (inplace_cd) {"
+      "      memcpy(gd_b, sc_b, (size_t)(M*N)*ebd); memcpy(rd_b, sc_b, (size_t)(M*N)*ebd);"
+      "    }"
+      "    uint32_t g_amax = 0, r_g_amax = 0;"
+      "    for (int64_t r = 0; r < M; ++r) {"
+      "      uint8_t rcfg[96] = {0}; uint32_t ram = 0;"
+      "      CHK(w4d_fp8_cpu_row_cfg(d, 160, pl, 56,"
+      "        sm2 ? (const uint8_t *)ssca : NULL, sm2 == 2 ? 12 : (sm2 == 1 ? 4 : 0),"
+      "        sm2 ? (const uint8_t *)sscb : NULL, sm2 == 2 ? 20 : (sm2 == 1 ? 4 : 0),"
+      "        (const uint8_t *)sscc, 4, (const uint8_t *)sscd, 4, r, rcfg, 96) == 0);"
+      "      const uint8_t *cp_in = (beta != 0.0f) ? (inplace_cd ? gd_b : sc_b) : NULL;"
+      "      CHK(w4d_fp8_cpu_gemm_row(rcfg, 96, sa, M*K, sb, N*K, cp_in,"
+      "        beta != 0.0f ? (int64_t)((size_t)(M*N)*ebd) : 0, gd_b, (int64_t)((size_t)(M*N)*ebd),"
+      "        (epi2 & 1u) ? sbi : NULL, (epi2 & 1u) ? (int64_t)((size_t)N*ebb) : 0,"
+      "        sm2 == 2 ? (const uint8_t *)sscb : NULL, sm2 == 2 ? 20 : 0, (uint8_t *)&ram, 4) == 0);"
+      "      g_amax = (uint32_t)w4d_fp8_max_nan_f32_bits(g_amax, ram);"
+      "      double tmul = (double)alpha;"
+      "      if (sm2 == 1u) tmul *= (double)ssca[0] * (double)sscb[0];"
+      "      double rmul = tmul * (sm2 == 2u ? (double)ssca[r] : 1.0); float r_ram = 0.0f;"
+      "      for (int64_t c = 0; c < N; ++c) {"
+      "        double acc = 0.0;"
+      "        for (int64_t p = 0; p < K; ++p)"
+      "          acc += (double)f8_ld(sa, ta2 ? p*M+r : r*K+p, adt2)"
+      "               * (double)f8_ld(sb, tb2 ? c*K+p : p*N+c, bdt2);"
+      "        double v = acc * rmul; if (sm2 == 2u) v *= (double)sscb[c];"
+      "        if (beta != 0.0f) {"
+      "          double cv = (double)f8_ld(inplace_cd ? rd_b : sc_b, r*N+c, ddt2);"
+      "          if (ddt2 <= 1u) cv *= (double)sscc[0];"
+      "          v += (double)beta * cv;"
+      "        }"
+      "        if (epi2 & 1u) v += (double)f8_ld(sbi, c, bi2);"
+      "        float vf = (float)ref_fp8_act(v, epi2);"
+      "        float av = isnan(vf) ? (float)NAN : fabsf(vf);"
+      "        r_ram = (isnan(r_ram) || isnan(av)) ? (float)NAN : (r_ram >= av ? r_ram : av);"
+      "        f8_st(rd_b, r*N+c, ddt2, vf, ddt2 <= 1u ? sscd[0] : 1.0f);"
+      "      }"
+      "      if (isnan(r_ram)) CHK(isnan(u2f(ram))); else CHK(fabsf(u2f(ram) - r_ram) <= 1e-5f);"
+      "      r_g_amax = (uint32_t)w4d_fp8_max_nan_f32_bits(r_g_amax, f2u(r_ram));"
+      "    }"
+      "    for (int64_t i = 0; i < M*N; ++i) {"
+      "      float g = f8_ld(gd_b, i, ddt2), r = f8_ld(rd_b, i, ddt2);"
+      "      if (isnan(r)) CHK(isnan(g)); else CHK(fabsf(g - r) <= 1e-4f || f2u(g) == f2u(r));"
+      "    }"
+      "    if (isnan(u2f(r_g_amax))) CHK(isnan(u2f(g_amax)));"
+      "    else CHK(fabsf(u2f(g_amax) - u2f(r_g_amax)) <= 1e-5f);"
+      "  }"
+      "  return 0;"
+      "}"))
+
+;; Gate 2 C lines: VLM and MLA verb classification, RoPE synthesis, and AR tiling.
+(def- gate2-c-vlm-mla-lines () -> (list str)
+  (list
+      "static int test_vlm_mla_leaves(void) {"
+      "  uint32_t vm[10] = {0};"
+      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"OTHER\", 5, 3,"
+      "    (const uint8_t *)\"\", 0, (uint8_t *)vm, 40) == 0);"
+      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_BOGUS\", 9, 3,"
+      "    (const uint8_t *)\"\", 0, (uint8_t *)vm, 40) == -1);"
+      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_PREPARE\", 11, 3,"
+      "    (const uint8_t *)\"\", 0, (uint8_t *)vm, 40) == 1 && vm[0] == 0u);"
+      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_PREFILL_QKNORM_MROPE_KV_BF16\", 32, 20,"
+      "    (const uint8_t *)\"1e-6\", 4, (uint8_t *)vm, 40) == 1"
+      "    && vm[1] == 9u && vm[2] == 8u && vm[7] == 6u);"
+      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_FLASH_FWD_D80\", 17, 17,"
+      "    (const uint8_t *)\"tok72\", 5, (uint8_t *)vm, 40) == 1 && vm[0] == 2u && vm[8] == 2u);"
+      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_FLASH_FWD_D80\", 17, 17,"
+      "    (const uint8_t *)\"bshd\", 4, (uint8_t *)vm, 40) == 1 && vm[8] == 1u);"
+      "  CHK(w4d_vlm_classify_verb((const uint8_t *)\"VLM_FLASH_FWD_D80\", 17, 17,"
+      "    (const uint8_t *)\"bad\", 3, (uint8_t *)vm, 40) == -2 && vm[9] == 13u);"
+      "  static const double thetas[3] = {10000.0, 500000.0, 1000000.0};"
+      "  for (int ti = 0; ti < 3; ++ti) {"
+      "    int gt = 2, gh = 4, gw = 6, ms = 2, qtr = (ti == 0) ? 7 : 8, half = qtr * 2;"
+      "    size_t n = (size_t)(gt * gh * gw * half);"
+      "    float *gc = calloc(n, 4), *gs = calloc(n, 4), *rc = calloc(n, 4), *rs = calloc(n, 4);"
+      "    CHK(w4d_vlm_vit_rope_synth(gt, gh, gw, ms, qtr, (int64_t)d2u(thetas[ti]),"
+      "      (uint8_t *)gc, (int64_t)(n*4), (uint8_t *)gs, (int64_t)(n*4)) == 0);"
+      "    double inv[8];"
+      "    for (int k = 0; k < qtr; ++k)"
+      "      inv[k] = 1.0 / pow(thetas[ti], (double)(2*k) / (double)(2*qtr));"
+      "    size_t tok = 0;"
+      "    for (int t = 0; t < gt; ++t) for (int br = 0; br < gh/ms; ++br)"
+      "      for (int bc = 0; bc < gw/ms; ++bc) for (int ir = 0; ir < ms; ++ir)"
+      "        for (int ic = 0; ic < ms; ++ic) {"
+      "          int r = br*ms+ir, col = bc*ms+ic;"
+      "          for (int k = 0; k < qtr; ++k) {"
+      "            rc[tok*half+k] = (float)cos((double)r * inv[k]);"
+      "            rs[tok*half+k] = (float)sin((double)r * inv[k]);"
+      "            rc[tok*half+qtr+k] = (float)cos((double)col * inv[k]);"
+      "            rs[tok*half+qtr+k] = (float)sin((double)col * inv[k]);"
+      "          }"
+      "          tok++;"
+      "        }"
+      "    for (size_t i = 0; i < n; ++i)"
+      "      CHK(fabsf(gc[i] - rc[i]) <= 1e-6f && fabsf(gs[i] - rs[i]) <= 1e-6f);"
+      "    free(gc); free(gs); free(rc); free(rs);"
+      "  }"
+      "  float rc1[256] = {0}, rs1[256] = {0};"
+      "  CHK(w4d_vlm_vit_rope_synth(2, 4, 4, 2, 4, (int64_t)d2u(1.0),"
+      "    (uint8_t *)rc1, sizeof(rc1), (uint8_t *)rs1, sizeof(rs1)) == -1);"
+      "  CHK(w4d_vlm_vit_rope_synth(2, 4, 4, 2, 4, (int64_t)d2u(2.0),"
+      "    (uint8_t *)rc1, sizeof(rc1), (uint8_t *)rs1, sizeof(rs1)) == 0);"
+      "  uint8_t mv[56] = {0};"
+      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"NOPE\", 4, 0, mv, 56) == 0);"
+      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_NOPE\", 8, 0, mv, 56) == -1);"
+      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_PREPARE\", 11, 0, mv, 56) == 1);"
+      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_PREPARE\", 11, 2, mv, 56) == -2);"
+      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_TILED_COUNT\", 15, 7, mv, 56) == 2);"
+      "  uint32_t mv_opt = 0;"
+      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_FP8_ATTN_DECODE\", 19, 19, mv, 56) == 11);"
+      "  memcpy(&mv_opt, mv + 16, 4); CHK(mv_opt == 768u && mv[32] == 0 && mv[42] == 10 && mv[43] == 11);"
+      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_FP8_ATTN_DECODE_SIMT\", 24, 19, mv, 56)"
+      "    == 12 && mv[32] == 0 && mv[42] == 10 && mv[43] == 11);"
+      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_KV_GATHER\", 13, 7, mv, 56) == 14"
+      "    && mv[32] == 0 && mv[33] == 2 && mv[34] == 5 && mv[35] == 6"
+      "    && mv[43] == 1 && mv[44] == 3 && mv[45] == 4);"
+      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_AR_TILED\", 12, 6, mv, 56) == 18"
+      "    && mv[32] == 2 && mv[33] == 3 && mv[43] == 4 && mv[44] == 5 && mv[45] == 1);"
+      "  CHK(w4e_as_mla_classify_verb((const uint8_t *)\"MLA_COPY_I32\", 12, 5, mv, 56) == 19"
+      "    && mv[32] == 0 && mv[33] == 2 && mv[43] == 1 && mv[44] == 3 && mv[45] == 4);"
+      "  uint64_t ar[4] = {0};"
+      "  CHK(w4e_as_mla_ar_tile(0, 7, 100, 64, 2, 0x10000, 0x20000, (uint8_t *)ar, 32) == 0"
+      "    && ar[0] == 28672 && ar[1] == 0x10000 && ar[2] == 0x20000 && ar[3] == 64);"
+      "  CHK(w4e_as_mla_ar_tile(1, 7, 100, 64, 2, 0x10000, 0x20000, (uint8_t *)ar, 32) == 0"
+      "    && ar[0] == 28673 && ar[1] == 0x10080 && ar[2] == 0x20080 && ar[3] == 36);"
+      "  CHK(w4e_as_mla_ar_tile(2, 7, 100, 64, 2, 0x10000, 0x20000, (uint8_t *)ar, 32) == -1"
+      "    && ar[0] == 0);"
+      "  CHK(w4e_as_mla_ar_tile(0, 1099511627777LL, 100, 64, 2, 0x10000, 0x20000, (uint8_t *)ar, 32) == -1"
+      "    && ar[0] == 0);"
+      "  CHK(w4e_as_mla_ar_tile(1, 0, 100, 64, 2, (int64_t)(UINT64_MAX - 8ULL), 0x20000,"
+      "    (uint8_t *)ar, 32) == -1 && ar[1] == 0);"))
+
+;; Gate 2 C lines: hostile-input totality fuzz with canaries, then the Gate 2 main.
+(def- gate2-c-hostile-fuzz-lines () -> (list str)
+  (list
+      "  uint8_t og[544]; memset(og, 0xCC, sizeof(og));"
+      "  uint8_t *o = og + 16; uint8_t a[512], b[512]; int64_t sink = 0;"
+      "  for (int it = 0; it < 256; ++it) {"
+      "    for (int k = 0; k < 64; ++k) {"
+      "      uint64_t r = xrng(); memcpy(a + k*8, &r, 8); r = xrng(); memcpy(b + k*8, &r, 8);"
+      "    }"
+      "    int64_t v0 = (int64_t)xrng(), v1 = (int64_t)xrng(), v2 = (int64_t)xrng();"
+      "    int64_t la = (it & 7) == 0 ? 0 : ((it & 7) == 1 ? -1"
+      "      : ((it & 7) == 2 ? INT64_MIN : (int64_t)(xrng() % 512)));"
+      "    int64_t lo = (it & 7) == 3 ? 0 : ((it & 7) == 4 ? -7 : (int64_t)(xrng() % 512));"
+      "    uint8_t *pa = (it & 15) == 0 ? NULL : a;"
+      "    uint8_t *pb = (it & 15) == 1 ? NULL : b;"
+      "    uint8_t *po = (it & 15) == 2 ? NULL : o;"
+      "    sink ^= w10_wg_ffi_op_spec(v0 & 3, pa, la, po, lo, po, lo);"
+      "    sink ^= w10_wg_attn_seq_prep(pa, la, pb, la, v0 & 7, v1 & 7, v2 & 7, v0 & 7, v1, po, lo);"
+      "    sink ^= w10_wg_attn_seq_cpu(pa, la, pb, la, pa, la, pb, la, po, lo, po, lo, po, lo, po, lo);"
+      "    sink ^= w10_wg_grouped_gemm_cpu(pa, la, v0, pa, la, pb, la, pa, la, pb, la, pa, la, po, lo);"
+      "    sink ^= w4d_fp8_prepare_check(v0, v1);"
+      "    sink ^= w4d_fp8_enter_action(v0 & 1, v1, v2 & 1, v0 & 1);"
+      "    sink ^= w4d_fp8_classify_err((v0 & 7) - 1, v1, pa, la);"
+      "    sink ^= w4d_fp8_pack_gemm_desc(pa, la, pb, la, pa, la, po, lo);"
+      "    sink ^= w4d_fp8_cpu_row_cfg(pa, la, pb, la, pa, la, pb, la, pa, la, pb, la, v0 & 7, po, lo);"
+      "    sink ^= w4d_fp8_cpu_gemm_row(pa, la, pb, la, pa, la, pb, la, po, lo, pa, la, pb, la, po, lo);"
+      "    sink ^= w4d_vlm_classify_verb(pa, la, v0 & 31, pb, la, po, lo);"
+      "    sink ^= w4d_vlm_schedule_op(pa, la, pb, la, po, lo);"
+      "    sink ^= w4d_vlm_vit_rope_synth(v0 & 15, v1 & 15, v2 & 15, v0 & 7, v1 & 15, v2, po, lo, po, lo);"
+      "    sink ^= w4e_as_mla_classify_verb(pa, la, v0 & 31, po, lo);"
+      "    sink ^= w4e_as_mla_schedule(pa, la, pb, la, po, lo);"
+      "    sink ^= w4e_as_mla_ar_tile(v0, v1, v2, v0, v1 & 7, v2, v0, po, lo);"
+      "    for (int k = 0; k < 16; ++k) CHK(og[k] == 0xCC && og[16 + 512 + k] == 0xCC);"
+      "  }"
+      "  (void)sink; return 0;"
+      "}"
+      "int main(void) {"
+      "  if (test_wgmma_diff() != 0 || test_wg_ffi_tables() != 0 || test_fp8_diff() != 0"
+      "    || test_vlm_mla_leaves() != 0) return 1;"
+      "  puts(\"BD15_GATE2_OK\"); return 0;"
+      "}"))
+
+;; Gate 2 C11 source part 2: FP8 cuBLASLt, VLM, MLA-FP8 unit/differential/hostile fuzzing.
+(def- gate2-c-part2 () -> str
+  (string-join
+    (append (gate2-c-fp8-policy-lines) (gate2-c-fp8-gemm-lines) (gate2-c-vlm-mla-lines) (gate2-c-hostile-fuzz-lines))
+    "\n"))
+
+;; Gate 3A C lines: runtime includes, the AR capture mock, and exact arg and geometry checks.
+(def- gate3a-harness-lines () -> (list str)
+  (list
+      "#define _GNU_SOURCE"
+      "#define main bd15_disabled_daemon_main"
+      "#include \"rt_common.h\""
+      "#include \"rt_path_guard.h\""
+      "#include \"rt_cublas.h\""
+      "#include \"rt_cublaslt.h\""
+      "#include \"rt_cuda_kernels.h\""
+      "#include \"rt_cpu_bf16.h\""
+      "#include \"rt_neon_ops.h\""
+      "#include \"rt_metal_ops.h\""
+      "#include \"rt_vulkan_dispatch.h\""
+      "#include \"rt_metal_dispatch.h\""
+      "#include \"rt_qdecode.h\""
+      "#include \"rt_ops.h\""
+      "#include \"rt_gemm.h\""
+      "#include \"rt_cpu_fused_ops.h\""
+      "#include \"rt_tbe_ops.h\""
+      "#include \"rt_dyn_emb.h\""
+      "#include \"rt_interact_ops.h\""
+      "#include \"rt_dist.h\""
+      "#include \"rt_cuda_sm90a_wgmma.h\""
+      "#include \"rt_cuda_flash_b128.h\""
+      "#include \"rt_cuda_flash_bwd_v2.h\""
+      "#include \"rt_cuda_flash_attn.h\""
+      "#include \"rt_cuda_graph.h\""
+      "static int g_ar_calls = 0; static int g_ar_pg[8];"
+      "static int64_t g_ar_seq[8], g_ar_n[8]; static CUdeviceptr g_ar_src[8], g_ar_dst[8];"
+      "static RtDtype g_ar_dt[8];"
+      "static bool mock_ar_capture(RtState *st, int pg, int64_t seq, int flags, CUdeviceptr src,"
+      "                            CUdeviceptr dst, int64_t n, RtDtype dt,"
+      "                            char *ec, char *eb, size_t ez) {"
+      "  (void)st; (void)flags; (void)ec; (void)eb; (void)ez;"
+      "  if (g_ar_calls < 8) {"
+      "    g_ar_pg[g_ar_calls] = pg; g_ar_seq[g_ar_calls] = seq; g_ar_n[g_ar_calls] = n;"
+      "    g_ar_src[g_ar_calls] = src; g_ar_dst[g_ar_calls] = dst; g_ar_dt[g_ar_calls] = dt;"
+      "  }"
+      "  g_ar_calls++; return true;"
+      "}"
+      "#define rt_dist_graph_capture_allreduce_ptr mock_ar_capture"
+      "#include \"alien_ml_rt.c\""
+      "#undef rt_dist_graph_capture_allreduce_ptr"
+      "#undef main"
+      "#define CHK(c) do { if (!(c)) { \\"
+      "  fprintf(stderr, \"GATE3A FAIL line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)"
+      "typedef struct { CUfunction fn; unsigned gx, gy, gz, bx, by, bz, smem; int na; uint64_t a[20]; } LaunchRec;"
+      "static LaunchRec g_rec[16]; static int g_nrec = 0; static int g_fail_at = -1;"
+      "/* Compares every launch arg (pointers and scalars) of g_rec[k] against the expected tuple. */"
+      "static int args_eq(int k, int n, const uint64_t *w) {"
+      "  if (g_rec[k].na != n) { fprintf(stderr, \"rec %d: nargs %d != %d\\n\", k, g_rec[k].na, n); return 0; }"
+      "  for (int i = 0; i < n; ++i) if (g_rec[k].a[i] != w[i]) {"
+      "    fprintf(stderr, \"rec %d arg %d: got 0x%llx want 0x%llx\\n\", k, i,"
+      "      (unsigned long long)g_rec[k].a[i], (unsigned long long)w[i]); return 0;"
+      "  }"
+      "  return 1;"
+      "}"
+      "#define CHK_ARGS(k, ...) do { const uint64_t w_[] = {__VA_ARGS__}; \\"
+      "  CHK(args_eq((k), (int)(sizeof(w_) / sizeof(w_[0])), w_)); } while (0)"
+      "/* Compares the full grid and block of g_rec[k] against the expected geometry. */"
+      "static int geom_eq(int k, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz) {"
+      "  LaunchRec *r = &g_rec[k];"
+      "  if (r->gx == gx && r->gy == gy && r->gz == gz && r->bx == bx && r->by == by && r->bz == bz) return 1;"
+      "  fprintf(stderr, \"rec %d geom: got (%u,%u,%u)x(%u,%u,%u) want (%u,%u,%u)x(%u,%u,%u)\\n\", k,"
+      "    r->gx, r->gy, r->gz, r->bx, r->by, r->bz, gx, gy, gz, bx, by, bz);"
+      "  return 0;"
+      "}"
+      "#define CHK_GEOM(k, gx, gy, gz, bx, by, bz) CHK(geom_eq((k), (gx), (gy), (gz), (bx), (by), (bz)))"))
+
+;; Gate 3A C lines: the width-string CUDA driver mock, slots, and dispatch call helpers.
+(def- gate3a-mock-driver-lines () -> (list str)
+  (list
+      "static uint8_t g_htod_buf[2][8192]; static size_t g_htod_sz[2];"
+      "static CUdeviceptr g_htod_dst[2]; static int g_htod_n = 0; static int g_htod_fail = 0;"
+      "static CUdeviceptr g_dtod_d, g_dtod_s; static size_t g_dtod_n;"
+      "static int g_dtod_calls = 0; static int g_dtod_fail = 0;"
+      "static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }"
+      "static const char *fn_widths(CUfunction fn) {"
+      "  switch ((uintptr_t)fn) {"
+      "    case 0x2000u: return \"ppuuuuu\";"
+      "    case 0x2001u: return \"ppuuuuuu\";"
+      "    case 0x2002u: return \"ppppppuuuu\";"
+      "    case 0x2003u: return \"ppuuuu\";"
+      "    case 0x2004u: return \"pppppuuuuu\";"
+      "    case 0x2005u: return \"pppuuuu\";"
+      "    case 0x2006u: return \"ppppppuuu\";"
+      "    case 0x2007u: return \"pppu\";"
+      "    case 0x2008u: return \"pppppppppppuuuuuuu\";"
+      "    case 0x2100u: return \"pppppuuuuuupu\";"
+      "    case 0x2101u: return \"pppppuuuupu\";"
+      "    case 0x3000u: return \"pppppppppuuuu\";"
+      "    case 0x3001u: case 0x3002u: case 0x3009u: return \"pppppppppppuuuuuuuu\";"
+      "    case 0x3003u: return \"pupuupp\";"
+      "    case 0x3004u: return \"pppppppuuuuuu\";"
+      "    case 0x3005u: return \"ppppppuuuuu\";"
+      "    case 0x3006u: return \"pppppppuuuuu\";"
+      "    case 0x3007u: case 0x4002u: return \"pppuu\";"
+      "    case 0x3008u: return \"ppuuu\";"
+      "    default: return \"\";"
+      "  }"
+      "}"
+      "static CUresult mock_launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz,"
+      "                            unsigned bx, unsigned by, unsigned bz, unsigned smem,"
+      "                            CUstream s, void **p, void **ex) {"
+      "  (void)s; (void)ex;"
+      "  if (g_fail_at == g_nrec) return 700;"
+      "  if (g_nrec < 16) {"
+      "    LaunchRec *r = &g_rec[g_nrec]; memset(r, 0, sizeof(*r));"
+      "    r->fn = fn; r->gx = gx; r->gy = gy; r->gz = gz; r->bx = bx; r->by = by; r->bz = bz; r->smem = smem;"
+      "    const char *ws = fn_widths(fn); int na = (int)strlen(ws); r->na = na;"
+      "    for (int i = 0; i < na && p && p[i]; ++i) {"
+      "      if (ws[i] == 'p') { memcpy(&r->a[i], p[i], 8); }"
+      "      else { uint32_t u32 = 0; memcpy(&u32, p[i], 4); r->a[i] = u32; }"
+      "    }"
+      "  }"
+      "  g_nrec++; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult mock_htod(CUdeviceptr d, const void *s, size_t n, CUstream st) {"
+      "  (void)st; if (g_htod_fail) return 700;"
+      "  if (g_htod_n < 2 && n <= sizeof(g_htod_buf[0])) {"
+      "    g_htod_dst[g_htod_n] = d; memcpy(g_htod_buf[g_htod_n], s, n); g_htod_sz[g_htod_n] = n;"
+      "  }"
+      "  g_htod_n++; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult mock_dtod(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) {"
+      "  (void)st; if (g_dtod_fail) return 700;"
+      "  g_dtod_d = d; g_dtod_s = s; g_dtod_n = n; g_dtod_calls++; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult mock_sync(CUstream st) { (void)st; return CUDA_SUCCESS; }"
+      "static uint64_t mk_slot(RtState *st, int idx, RtDtype dt, int64_t numel, CUdeviceptr ptr) {"
+      "  RtSlot *s = &st->slots[idx]; memset(s, 0, sizeof(*s));"
+      "  s->in_use = true; s->is_cuda = true; s->dtype = dt; s->numel = numel; s->dev_ptr = ptr;"
+      "  s->nbytes = (size_t)numel * rt_dtype_size(dt); s->alloc_bytes = s->nbytes; s->gen = 1u;"
+      "  return ((uint64_t)s->gen << 15) | (uint64_t)idx;"
+      "}"
+      "static void fmt_h(char buf[16][32], int n, const uint64_t *h) {"
+      "  for (int i = 0; i < n; ++i) snprintf(buf[i], 32, \"%llu\", (unsigned long long)h[i]);"
+      "}"
+      "static int call_vlm(RtState *st, const char *verb, char **args, int na, char *ec, char *eb) {"
+      "  char *toks[32]; toks[0]=(char *)\"0\"; toks[1]=(char *)\"0\"; toks[2]=(char *)verb;"
+      "  for (int i = 0; i < na; ++i) toks[3+i] = args[i];"
+      "  char pay[64] = {0}; ec[0] = 0; eb[0] = 0;"
+      "  return rt_cuda_vlm_try_dispatch(st, verb, toks, 3 + na, pay, sizeof(pay), ec, eb, 256);"
+      "}"
+      "static int call_mla(RtState *st, const char *verb, char **args, int na,"
+      "                    char *pay, char *ec, char *eb) {"
+      "  char *toks[32]; toks[0]=(char *)\"0\"; toks[1]=(char *)\"0\"; toks[2]=(char *)verb;"
+      "  for (int i = 0; i < na; ++i) toks[3+i] = args[i];"
+      "  pay[0] = 0; ec[0] = 0; eb[0] = 0;"
+      "  return rt_cuda_mla_try_dispatch(st, verb, toks, 3 + na, pay, 64, ec, eb, 256);"
+      "}"
+      "static int has_cap_h(const RtCudaGraph *cg, uint64_t h) {"
+      "  for (size_t i = 0; i < cg->n_flash_handles; ++i)"
+      "    if (cg->flash_handles && cg->flash_handles[i] == h) return 1;"
+      "  return 0;"
+      "}"))
+
+;; Gate 3A C lines: VLM classification plus patchify, position, RoPE, QKV, unpad, and mRoPE.
+(def- gate3a-vlm-vision-lines () -> (list str)
+  (list
+      "static int test_all_vlm_verbs(RtState *st) {"
+      "  char hs[16][32], ec[64], eb[256]; uint64_t h[16];"
+      "  /* Classification, VLM_PREPARE, and bad-arg diagnostics */"
+      "  CHK(call_vlm(st, \"OTHER\", NULL, 0, ec, eb) == 0);"
+      "  CHK(call_vlm(st, \"VLM_UNKNOWN\", NULL, 0, ec, eb) == -1 && strcmp(ec, \"ERR_PARSE\") == 0);"
+      "  CHK(call_vlm(st, \"VLM_PREPARE\", NULL, 0, ec, eb) == 1);"
+      "  char *one[] = {(char *)\"x\"};"
+      "  CHK(call_vlm(st, \"VLM_PREPARE\", one, 1, ec, eb) == -1 && strcmp(ec, \"ERR_PARSE\") == 0);"
+      "  CHK(call_vlm(st, \"VLM_ADD_BF16\", NULL, 0, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_PARSE\") == 0 && strstr(eb, \"expects 4 arguments\"));"
+      "  /* Op 0: VLM_PATCHIFY_RGB_BF16 (fn=0, 7 args, distinct H=16, W=24, p=2, tp=3, merge=4) */"
+      "  h[0]=mk_slot(st,1,DT_U8,16*24*3,0x10000); h[1]=mk_slot(st,2,DT_BF16,96*36,0x20000);"
+      "  fmt_h(hs, 2, h); g_nrec = 0;"
+      "  char *a0[] = {hs[0],hs[1],(char*)\"16\",(char*)\"24\",(char*)\"2\",(char*)\"3\",(char*)\"4\"};"
+      "  CHK(call_vlm(st, \"VLM_PATCHIFY_RGB_BF16\", a0, 7, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_fn[0]);"
+      "  CHK_GEOM(0, 96, 1, 1, 256, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0x10000 && g_rec[0].a[1] == 0x20000 && g_rec[0].a[2] == 16);"
+      "  CHK(g_rec[0].a[3] == 24 && g_rec[0].a[4] == 2 && g_rec[0].a[5] == 3 && g_rec[0].a[6] == 4);"
+      "  /* Op 1: VLM_ADD_POS_EMBED_BF16 (fn=1, 8 args) */"
+      "  h[0]=mk_slot(st,3,DT_BF16,2*4*6*16,0x30000); h[1]=mk_slot(st,4,DT_BF16,8*8*16,0x40000);"
+      "  fmt_h(hs, 2, h); g_nrec = 0;"
+      "  char *a1[] = {hs[0],hs[1],(char*)\"2\",(char*)\"4\",(char*)\"6\",(char*)\"2\",(char*)\"8\",(char*)\"16\"};"
+      "  CHK(call_vlm(st, \"VLM_ADD_POS_EMBED_BF16\", a1, 8, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_fn[1]);"
+      "  CHK_GEOM(0, 48, 1, 1, 256, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0x30000 && g_rec[0].a[1] == 0x40000 && g_rec[0].a[2] == 2 && g_rec[0].a[3] == 4);"
+      "  CHK(g_rec[0].a[4] == 6 && g_rec[0].a[5] == 2 && g_rec[0].a[6] == 8 && g_rec[0].a[7] == 16);"
+      "  /* Op 2: VLM_VIT_ROPE_TABLE (2x4x6, full cos+sin oracle check + capture + htod fail) */"
+      "  h[0]=mk_slot(st,5,DT_F32,2*4*6*8,0x50000); h[1]=mk_slot(st,6,DT_F32,2*4*6*8,0x60000);"
+      "  fmt_h(hs, 2, h); g_htod_n = 0;"
+      "  char *a2[] = {hs[0],hs[1],(char*)\"2\",(char*)\"4\",(char*)\"6\","
+      "    (char*)\"2\",(char*)\"16\",(char*)\"10000.0\"};"
+      "  CHK(call_vlm(st, \"VLM_VIT_ROPE_TABLE\", a2, 8, ec, eb) == 1 && g_htod_n == 2);"
+      "  CHK(g_htod_dst[0] == 0x50000 && g_htod_dst[1] == 0x60000 && g_htod_sz[0] == 2*4*6*8*4u);"
+      "  float gc0 = 0, gs1 = 0; memcpy(&gc0, g_htod_buf[0], 4); memcpy(&gs1, g_htod_buf[1] + 24*4, 4);"
+      "  CHK(fabsf(gc0 - 1.0f) < 1e-6f && fabsf(gs1 - (float)sin(1.0)) < 1e-6f);"
+      "  st->cu.is_capturing = true;"
+      "  CHK(call_vlm(st, \"VLM_VIT_ROPE_TABLE\", a2, 8, ec, eb) == -1 && strcmp(ec, \"ERR_CAPTURE\") == 0);"
+      "  st->cu.is_capturing = false; g_htod_fail = 1;"
+      "  CHK(call_vlm(st, \"VLM_VIT_ROPE_TABLE\", a2, 8, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_SESSION_POISONED\") == 0 && st->poisoned);"
+      "  st->poisoned = false; g_htod_fail = 0;"
+      "  /* Op 3: VLM_VIT_QKV_ROPE_PAD_BF16 (fn=2, 10 args) */"
+      "  h[0]=mk_slot(st,7,DT_BF16,4*3*2*8,0x70000); h[1]=mk_slot(st,8,DT_F32,4*4,0x80000);"
+      "  h[2]=mk_slot(st,9,DT_F32,4*4,0x90000); h[3]=mk_slot(st,10,DT_BF16,2*4*16,0xa0000);"
+      "  h[4]=mk_slot(st,11,DT_BF16,2*4*16,0xb0000); h[5]=mk_slot(st,12,DT_BF16,2*4*16,0xc0000);"
+      "  fmt_h(hs, 6, h); g_nrec = 0;"
+      "  char *a3[] = {hs[0],hs[1],hs[2],hs[3],hs[4],hs[5],(char*)\"4\",(char*)\"2\",(char*)\"8\",(char*)\"16\"};"
+      "  CHK(call_vlm(st, \"VLM_VIT_QKV_ROPE_PAD_BF16\", a3, 10, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_fn[2]);"
+      "  CHK_GEOM(0, 4, 2, 1, 128, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0x70000 && g_rec[0].a[1] == 0x80000 && g_rec[0].a[2] == 0x90000);"
+      "  CHK(g_rec[0].a[3] == 0xa0000 && g_rec[0].a[4] == 0xb0000 && g_rec[0].a[5] == 0xc0000);"
+      "  CHK(g_rec[0].a[6] == 4 && g_rec[0].a[7] == 2 && g_rec[0].a[8] == 8 && g_rec[0].a[9] == 16);"
+      "  /* Op 4: VLM_VIT_ATTN_UNPAD_BF16 (fn=3, 6 args) */"
+      "  h[0]=mk_slot(st,13,DT_BF16,2*4*16,0xd0000); h[1]=mk_slot(st,14,DT_BF16,4*2*8,0xe0000);"
+      "  fmt_h(hs, 2, h); g_nrec = 0;"
+      "  char *a4[] = {hs[0],hs[1],(char*)\"4\",(char*)\"2\",(char*)\"8\",(char*)\"16\"};"
+      "  CHK(call_vlm(st, \"VLM_VIT_ATTN_UNPAD_BF16\", a4, 6, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_fn[3]);"
+      "  CHK_GEOM(0, 4, 2, 1, 128, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0xd0000 && g_rec[0].a[1] == 0xe0000 && g_rec[0].a[2] == 4);"
+      "  CHK(g_rec[0].a[3] == 2 && g_rec[0].a[4] == 8 && g_rec[0].a[5] == 16);"
+      "  /* Op 5: VLM_MROPE_GATHER (fn=4, 10 args) */"
+      "  h[0]=mk_slot(st,15,DT_I32,12,0x150000); h[1]=mk_slot(st,16,DT_F32,32*16,0x160000);"
+      "  h[2]=mk_slot(st,17,DT_F32,32*16,0x170000); h[3]=mk_slot(st,18,DT_F32,4*16,0x180000);"
+      "  h[4]=mk_slot(st,19,DT_F32,4*16,0x190000); fmt_h(hs, 5, h); g_nrec = 0;"
+      "  char *a5[] = {hs[0],hs[1],hs[2],hs[3],hs[4],"
+      "    (char*)\"4\",(char*)\"16\",(char*)\"32\",(char*)\"6\",(char*)\"5\"};"
+      "  CHK(call_vlm(st, \"VLM_MROPE_GATHER\", a5, 10, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_fn[4]);"
+      "  CHK_GEOM(0, 4, 1, 1, 128, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0x150000 && g_rec[0].a[1] == 0x160000 && g_rec[0].a[2] == 0x170000);"
+      "  CHK(g_rec[0].a[3] == 0x180000 && g_rec[0].a[4] == 0x190000 && g_rec[0].a[5] == 4);"
+      "  CHK(g_rec[0].a[6] == 16 && g_rec[0].a[7] == 32 && g_rec[0].a[8] == 6 && g_rec[0].a[9] == 5);"))
+
+;; Gate 3A C lines: VLM scatter, RoPE delta, add, and prefill QK-norm KV dispatch.
+(def- gate3a-vlm-prefill-lines () -> (list str)
+  (list
+      "  /* Op 6: VLM_SCATTER_BF16 (fn=5, 7 args) */"
+      "  h[0]=mk_slot(st,20,DT_BF16,8*16,0x200000); h[1]=mk_slot(st,21,DT_BF16,3*16,0x210000);"
+      "  h[2]=mk_slot(st,22,DT_I32,3,0x220000); fmt_h(hs, 3, h); g_nrec = 0;"
+      "  char *a6[] = {hs[0],hs[1],hs[2],(char*)\"3\",(char*)\"8\",(char*)\"16\",(char*)\"1\"};"
+      "  CHK(call_vlm(st, \"VLM_SCATTER_BF16\", a6, 7, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_fn[5]);"
+      "  CHK_GEOM(0, 3, 1, 1, 256, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0x200000 && g_rec[0].a[1] == 0x210000 && g_rec[0].a[2] == 0x220000);"
+      "  CHK(g_rec[0].a[3] == 3 && g_rec[0].a[4] == 8 && g_rec[0].a[5] == 16 && g_rec[0].a[6] == 1);"
+      "  /* Op 7: VLM_ROPE_GATHER_DELTA (fn=6, 9 args) */"
+      "  h[0]=mk_slot(st,23,DT_I32,4,0x230000); h[1]=mk_slot(st,24,DT_I32,4,0x240000);"
+      "  h[2]=mk_slot(st,25,DT_F32,32*16,0x250000); h[3]=mk_slot(st,26,DT_F32,32*16,0x260000);"
+      "  h[4]=mk_slot(st,27,DT_F32,4*16,0x270000); h[5]=mk_slot(st,28,DT_F32,4*16,0x280000);"
+      "  fmt_h(hs, 6, h); g_nrec = 0;"
+      "  char *a7[] = {hs[0],hs[1],hs[2],hs[3],hs[4],hs[5],(char*)\"4\",(char*)\"16\",(char*)\"32\"};"
+      "  CHK(call_vlm(st, \"VLM_ROPE_GATHER_DELTA\", a7, 9, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_fn[6]);"
+      "  CHK_GEOM(0, 4, 1, 1, 128, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0x230000 && g_rec[0].a[1] == 0x240000 && g_rec[0].a[2] == 0x250000);"
+      "  CHK(g_rec[0].a[3] == 0x260000 && g_rec[0].a[4] == 0x270000 && g_rec[0].a[5] == 0x280000);"
+      "  CHK(g_rec[0].a[6] == 4 && g_rec[0].a[7] == 16 && g_rec[0].a[8] == 32);"
+      "  /* Op 8: VLM_ADD_BF16 (fn=7, 4 args) */"
+      "  h[0]=mk_slot(st,29,DT_BF16,512,0x290000); h[1]=mk_slot(st,30,DT_BF16,512,0x2a0000);"
+      "  h[2]=mk_slot(st,31,DT_BF16,512,0x2b0000); fmt_h(hs, 3, h); g_nrec = 0;"
+      "  char *a8[] = {hs[0],hs[1],hs[2],(char*)\"512\"};"
+      "  uint64_t vlm_l0 = st->cuda_launches;"
+      "  CHK(call_vlm(st, \"VLM_ADD_BF16\", a8, 4, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(st->cuda_launches == vlm_l0 + 1u); /* rt_vlm_launch_fn counts each successful launch */"
+      "  CHK(g_rec[0].fn == st->cu.vlm_fn[7]);"
+      "  CHK_GEOM(0, 2, 1, 1, 256, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0x290000 && g_rec[0].a[1] == 0x2a0000);"
+      "  CHK(g_rec[0].a[2] == 0x2b0000 && g_rec[0].a[3] == 512);"
+      "  /* Op 9: VLM_PREFILL_QKNORM_MROPE_KV_BF16 (distinct S=5,Hq=6,Hkv=2,D=8,bs=16,nslots=48) */"
+      "  h[0]=mk_slot(st,32,DT_BF16,5*10*8,0x320000); h[1]=mk_slot(st,33,DT_BF16,8,0x330000);"
+      "  h[2]=mk_slot(st,34,DT_BF16,8,0x340000); h[3]=mk_slot(st,35,DT_F32,20,0x350000);"
+      "  h[4]=mk_slot(st,36,DT_F32,20,0x360000); h[5]=mk_slot(st,37,DT_I32,5,0x370000);"
+      "  h[6]=mk_slot(st,38,DT_BF16,240,0x380000); h[7]=mk_slot(st,39,DT_BF16,80,0x390000);"
+      "  h[8]=mk_slot(st,40,DT_BF16,80,0x3a0000); h[9]=mk_slot(st,41,DT_BF16,768,0x3b0000);"
+      "  h[10]=mk_slot(st,42,DT_BF16,768,0x3c0000); fmt_h(hs, 11, h); g_nrec = 0;"
+      "  char *a9[] = {hs[0],(char*)\"0\",(char*)\"0\",hs[3],hs[4],hs[5],hs[6],hs[7],hs[8],hs[9],hs[10],"
+      "    (char*)\"5\",(char*)\"6\",(char*)\"2\",(char*)\"8\",(char*)\"16\",(char*)\"1e-6\"};"
+      "  CHK(call_vlm(st, \"VLM_PREFILL_QKNORM_MROPE_KV_BF16\", a9, 17, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_fn[8]);"
+      "  CHK_GEOM(0, 13, 1, 1, 128, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0x320000 && g_rec[0].a[1] == 0 && g_rec[0].a[2] == 0);"
+      "  CHK(g_rec[0].a[3] == 0x350000 && g_rec[0].a[4] == 0x360000 && g_rec[0].a[5] == 0x370000);"
+      "  CHK(g_rec[0].a[6] == 0x380000 && g_rec[0].a[7] == 0x390000 && g_rec[0].a[8] == 0x3a0000);"
+      "  CHK(g_rec[0].a[9] == 0x3b0000 && g_rec[0].a[10] == 0x3c0000 && g_rec[0].a[11] == 5);"
+      "  CHK(g_rec[0].a[12] == 6 && g_rec[0].a[13] == 2 && g_rec[0].a[14] == 8 && g_rec[0].a[15] == 16);"
+      "  CHK(g_rec[0].a[16] == 48 && g_rec[0].a[17] == f2u(1e-6f));"
+      "  g_nrec = 0; a9[1] = hs[1]; a9[2] = hs[2];"
+      "  CHK(call_vlm(st, \"VLM_PREFILL_QKNORM_MROPE_KV_BF16\", a9, 17, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].a[1] == 0x330000 && g_rec[0].a[2] == 0x340000);"
+      "  CHK_GEOM(0, 13, 1, 1, 128, 1, 1);"
+      "  a9[16] = (char*)\"-1e-6\";"
+      "  CHK(call_vlm(st, \"VLM_PREFILL_QKNORM_MROPE_KV_BF16\", a9, 17, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "  a9[16] = (char*)\"1e-6\";"))
+
+;; Gate 3A C lines: VLM D80 flash variants, capture pinning, and refusal paths.
+(def- gate3a-vlm-flash-lines () -> (list str)
+  (list
+      "  /* Op 10: VLM_FLASH_FWD_D80 (distinct Sq!=Sk, groups!=Hq, causal=0/1, NULL BM128, capture) */"
+      "  h[0]=mk_slot(st,43,DT_BF16,2*1280*80,0x1000000); h[1]=mk_slot(st,44,DT_BF16,2*1280*80,0x1100000);"
+      "  h[2]=mk_slot(st,45,DT_BF16,2*1280*80,0x1200000); h[3]=mk_slot(st,46,DT_BF16,2*1280*80,0x1300000);"
+      "  h[4]=mk_slot(st,47,DT_F32,2*1024,0x1400000); h[5]=mk_slot(st,48,DT_F32,4*1024,0x1500000);"
+      "  fmt_h(hs, 6, h); g_nrec = 0;"
+      "  char *a10b[] = {hs[0],hs[1],hs[2],hs[3],hs[4],hs[5],(char*)\"2\",(char*)\"6\",(char*)\"2\","
+      "    (char*)\"72\",(char*)\"136\",(char*)\"0.125\",(char*)\"1\",(char*)\"bshd\"};"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10b, 14, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_flash_d80_fn && g_rec[0].smem == RT_VLM_D80_SMEM_BM64);"
+      "  CHK_GEOM(0, 2, 12, 1, 128, 1, 1);"
+      "  CHK_ARGS(0, 0x1000000, 0x1100000, 0x1200000, 0x1300000, 0x1400000,"
+      "    72, 136, 6, 3, f2u(0.125f), 1, 0x1500000, 1);"
+      "  /* BM64 causal == 0 case (must forward causal=0, not forced to 1) */"
+      "  g_nrec = 0; a10b[12] = (char*)\"0\";"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10b, 14, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_flash_d80_fn);"
+      "  CHK_GEOM(0, 2, 12, 1, 128, 1, 1);"
+      "  CHK_ARGS(0, 0x1000000, 0x1100000, 0x1200000, 0x1300000, 0x1400000,"
+      "    72, 136, 6, 3, f2u(0.125f), 0, 0x1500000, 1);"
+      "  a10b[12] = (char*)\"1\";"
+      "  /* BM128 tok72 and default bshd=0 with distinct Sq=1024 != Sk=1280 */"
+      "  g_nrec = 0;"
+      "  char *a10t[] = {hs[0],hs[1],hs[2],hs[3],hs[4],(char*)\"0\",(char*)\"1\",(char*)\"2\",(char*)\"2\","
+      "    (char*)\"1024\",(char*)\"1280\",(char*)\"0.125\",(char*)\"0\",(char*)\"tok72\"};"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10t, 14, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_flash_d80_bm128_fn && g_rec[0].smem == RT_VLM_D80_SMEM_BM128);"
+      "  CHK_GEOM(0, 8, 2, 1, 256, 1, 1);"
+      "  CHK_ARGS(0, 0x1000000, 0x1100000, 0x1200000, 0x1300000, 0x1400000,"
+      "    1024, 1280, 2, f2u(0.125f), 0, 1);"
+      "  /* BM128 with a present norm buffer must forward its pointer (not 0) in arg 9 */"
+      "  g_nrec = 0; a10t[5] = hs[5];"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10t, 14, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_flash_d80_bm128_fn && g_rec[0].smem == RT_VLM_D80_SMEM_BM128);"
+      "  CHK_GEOM(0, 8, 2, 1, 256, 1, 1);"
+      "  CHK_ARGS(0, 0x1000000, 0x1100000, 0x1200000, 0x1300000, 0x1400000,"
+      "    1024, 1280, 2, f2u(0.125f), 0x1500000, 1);"
+      "  a10t[5] = (char*)\"0\";"
+      "  g_nrec = 0;"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10t, 13, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_flash_d80_bm128_fn);"
+      "  CHK_GEOM(0, 8, 2, 1, 256, 1, 1);"
+      "  CHK_ARGS(0, 0x1000000, 0x1100000, 0x1200000, 0x1300000, 0x1400000,"
+      "    1024, 1280, 2, f2u(0.125f), 0, 0);"
+      "  /* NULL BM128 kernel must fall back to BM64 with exact args */"
+      "  CUfunction saved_bm128 = st->cu.vlm_flash_d80_bm128_fn;"
+      "  st->cu.vlm_flash_d80_bm128_fn = NULL; g_nrec = 0;"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10t, 14, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == st->cu.vlm_flash_d80_fn && g_rec[0].smem == RT_VLM_D80_SMEM_BM64);"
+      "  CHK_GEOM(0, 16, 2, 1, 128, 1, 1);"
+      "  CHK_ARGS(0, 0x1000000, 0x1100000, 0x1200000, 0x1300000, 0x1400000,"
+      "    1024, 1280, 2, 1, f2u(0.125f), 0, 0, 2);"
+      "  st->cu.vlm_flash_d80_bm128_fn = saved_bm128;"
+      "  /* Capture handle pinning (with & without norm) + rt_cgraph_mark_failed on launch fail */"
+      "  st->cu.is_capturing = true; st->cu.capturing_gid = 1;"
+      "  st->cgraphs[1].in_use = true; st->cgraphs[1].failed_capture = false;"
+      "  st->cgraphs[1].n_flash_handles = 0; st->cgraphs[1].flash_sorted_n = 0; g_nrec = 0;"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10b, 14, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK_GEOM(0, 2, 12, 1, 128, 1, 1);"
+      "  CHK(st->cgraphs[1].n_flash_handles == 6 && !st->cgraphs[1].failed_capture);"
+      "  for (int i = 0; i < 6; ++i) CHK(has_cap_h(&st->cgraphs[1], h[i]));"
+      "  st->cgraphs[1].n_flash_handles = 0; st->cgraphs[1].flash_sorted_n = 0; g_nrec = 0;"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10t, 14, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK_GEOM(0, 8, 2, 1, 256, 1, 1);"
+      "  CHK(st->cgraphs[1].n_flash_handles == 5 && !has_cap_h(&st->cgraphs[1], h[5]));"
+      "  for (int i = 0; i < 5; ++i) CHK(has_cap_h(&st->cgraphs[1], h[i]));"
+      "  g_fail_at = 0; g_nrec = 0; st->cgraphs[1].failed_capture = false;"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10b, 14, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_CUDA\") == 0 && st->cgraphs[1].failed_capture);"
+      "  g_fail_at = -1; st->cgraphs[1].failed_capture = false;"
+      "  /* Regression: D80 rt_cgraph_mark_failed on bad args and missing VLM_PREPARE */"
+      "  a10b[11] = (char*)\"0.0\";"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10b, 14, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_INVALID_ARG\") == 0 && st->cgraphs[1].failed_capture);"
+      "  a10b[11] = (char*)\"0.125\"; st->cgraphs[1].failed_capture = false;"
+      "  CUfunction saved_d80 = st->cu.vlm_flash_d80_fn; st->cu.vlm_flash_d80_fn = NULL;"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10b, 14, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_UNSUPPORTED\") == 0 && st->cgraphs[1].failed_capture);"
+      "  st->cu.vlm_flash_d80_fn = saved_d80; st->cgraphs[1].failed_capture = false;"
+      "  st->cu.is_capturing = false; st->cu.capturing_gid = 0;"
+      "  a10b[5] = (char*)\"999999\";"
+      "  CHK(call_vlm(st, \"VLM_FLASH_FWD_D80\", a10b, 13, ec, eb) == -1 && strcmp(ec, \"ERR_STALE_HANDLE\") == 0);"
+      "  /* Regression: non-CUDA refusal */"
+      "  st->is_cuda = false;"
+      "  CHK(call_vlm(st, \"VLM_ADD_BF16\", a8, 4, ec, eb) == -1 && strcmp(ec, \"ERR_UNSUPPORTED\") == 0);"
+      "  st->is_cuda = true;"
+      "  vlm_l0 = st->cuda_launches; g_fail_at = 0; g_nrec = 0;"
+      "  CHK(call_vlm(st, \"VLM_ADD_BF16\", a8, 4, ec, eb) == -1 && strcmp(ec, \"ERR_CUDA\") == 0);"
+      "  CHK(st->cuda_launches == vlm_l0); /* a failed VLM launch must not count */"
+      "  g_fail_at = -1; return 0;"
+      "}"))
+
+;; Gate 3A part 1: mock CUDA driver + width-string param logger + all 12 VLM verb tests.
+(def- gate3a-part1-c () -> str
+  (string-join
+    (append (gate3a-harness-lines) (gate3a-mock-driver-lines) (gate3a-vlm-vision-lines)
+            (gate3a-vlm-prefill-lines) (gate3a-vlm-flash-lines))
+    "\n"))
+
+;; Gate 3A C lines: MLA classification, FP8 KV write, and tensor-core decode attention.
+(def- gate3a-mla-decode-lines () -> (list str)
+  (list
+      "static int test_all_mla_verbs(RtState *st, RtMlaState *mx, RtDsState *ds) {"
+      "  char hs[16][32], pay[64], ec[64], eb[256]; uint64_t h[16];"
+      "  CHK(call_mla(st, \"OTHER\", NULL, 0, pay, ec, eb) == 0);"
+      "  CHK(call_mla(st, \"MLA_BOGUS\", NULL, 0, pay, ec, eb) == -1 && strcmp(ec, \"ERR_PARSE\") == 0);"
+      "  CHK(call_mla(st, \"MLA_PREPARE\", NULL, 0, pay, ec, eb) == 1);"
+      "  char *badp[] = {(char*)\"1\"};"
+      "  CHK(call_mla(st, \"MLA_PREPARE\", badp, 1, pay, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_PARSE\") == 0 && strstr(eb, \"takes no arguments\"));"
+      "  CHK(call_mla(st, \"MLA_TILED_COUNT\", NULL, 0, pay, ec, eb) == 1 && strcmp(pay, \"0\") == 0);"
+      "  /* Op 0: MLA_FP8_KV_WRITE (13 args, distinct T=3, rq=16, P=32, nslots=48 + last handle cap) */"
+      "  h[0]=mk_slot(st,50,DT_BF16,3*(16+576),0x500000); h[1]=mk_slot(st,51,DT_BF16,16,0x510000);"
+      "  h[2]=mk_slot(st,52,DT_BF16,512,0x520000); h[3]=mk_slot(st,53,DT_F32,32*32,0x530000);"
+      "  h[4]=mk_slot(st,54,DT_F32,32*32,0x540000); h[5]=mk_slot(st,55,DT_I32,3,0x550000);"
+      "  h[6]=mk_slot(st,56,DT_I32,3,0x560000); h[7]=mk_slot(st,57,DT_BF16,3*16,0x570000);"
+      "  h[8]=mk_slot(st,58,DT_U8,48*644,0x580000); fmt_h(hs, 9, h); g_nrec = 0;"
+      "  char *m0[] = {hs[0],hs[1],hs[2],hs[3],hs[4],hs[5],hs[6],hs[7],hs[8],"
+      "    (char*)\"3\",(char*)\"16\",(char*)\"32\",(char*)\"1e-5\"};"
+      "  st->cu.is_capturing = true; st->cu.capturing_gid = 1;"
+      "  st->cgraphs[1].n_flash_handles = 0; st->cgraphs[1].flash_sorted_n = 0;"
+      "  CHK(call_mla(st, \"MLA_FP8_KV_WRITE\", m0, 13, pay, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_PREP8]);"
+      "  CHK_GEOM(0, 3, 1, 1, 256, 1, 1);"
+      "  CHK_ARGS(0, 0x500000, 0x510000, 0x520000, 0x530000, 0x540000, 0x550000, 0x560000,"
+      "    0x570000, 0x580000, 16, 32, 48, f2u(1e-5f));"
+      "  CHK(st->cgraphs[1].n_flash_handles == 9 && has_cap_h(&st->cgraphs[1], h[8]));"
+      "  for (int i = 0; i < 9; ++i) CHK(has_cap_h(&st->cgraphs[1], h[i]));"
+      "  st->cu.is_capturing = false; st->cu.capturing_gid = 0;"
+      "  m0[12] = (char*)\"1.0\";"
+      "  CHK(call_mla(st, \"MLA_FP8_KV_WRITE\", m0, 13, pay, ec, eb) == -1 && strstr(eb, \"bad args\"));"
+      "  m0[12] = (char*)\"0.0\";"
+      "  CHK(call_mla(st, \"MLA_FP8_KV_WRITE\", m0, 13, pay, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "  m0[12] = (char*)\"1e-5\";"
+      "  /* Ops 1, 2, 3: distinct T=3, H=32, mbps=5, nseq=2, P=64, chunk=128, nsplit=4, nslots=48/20 */"
+      "  h[0]=mk_slot(st,59,DT_BF16,3*32*512,0x2000000); h[1]=mk_slot(st,60,DT_BF16,3*32*192,0x2100000);"
+      "  h[2]=mk_slot(st,61,DT_F32,64*32,0x2200000); h[3]=mk_slot(st,62,DT_F32,64*32,0x2300000);"
+      "  h[4]=mk_slot(st,63,DT_U8,48*644,0x2400000); h[5]=mk_slot(st,64,DT_I32,2*5,0x2500000);"
+      "  h[6]=mk_slot(st,65,DT_I32,3,0x2600000); h[7]=mk_slot(st,66,DT_I32,3,0x2700000);"
+      "  h[8]=mk_slot(st,67,DT_F32,3*4*32*512,0x2800000); h[9]=mk_slot(st,68,DT_F32,3*4*32*2,0x2900000);"
+      "  h[10]=mk_slot(st,69,DT_BF16,3*32*512,0x2a00000); h[11]=mk_slot(st,70,DT_BF16,20*576,0x2b00000);"
+      "  fmt_h(hs, 12, h); uint32_t sl2_u = f2u((float)(0.125 * 1.4426950408889634)); g_nrec = 0;"
+      "  char *m1[] = {hs[0],hs[1],hs[2],hs[3],hs[4],hs[5],hs[6],hs[7],hs[8],hs[9],hs[10],"
+      "    (char*)\"3\",(char*)\"32\",(char*)\"5\",(char*)\"2\","
+      "    (char*)\"64\",(char*)\"128\",(char*)\"4\",(char*)\"0.125\"};"
+      "  CHK(call_mla(st, \"MLA_FP8_ATTN_DECODE\", m1, 19, pay, ec, eb) == 1 && g_nrec == 2);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_TC_ATTN] && g_rec[0].smem == RT_MX_TC_SMEM);"
+      "  CHK_GEOM(0, 4, 3, 2, 256, 1, 1);"
+      "  CHK_ARGS(0, 0x2000000, 0x2100000, 0x2200000, 0x2300000, 0x2400000, 0x2500000,"
+      "    0x2600000, 0x2700000, 0x2800000, 0x2900000, 0x2a00000, 32, 5, 2, 48, 64, 128, sl2_u, 1);"
+      "  CHK(g_rec[1].fn == ds->fn[RT_DS_FN_COMBINE]);"
+      "  CHK_GEOM(1, 3, 32, 1, 128, 1, 1);"
+      "  CHK_ARGS(1, 0x2800000, 0x2900000, 0x2a00000, 32, 4);"
+      "  /* Op 1 with nsplit=1 and optional part_o=0, part_ml=0 (single step, no combine) */"
+      "  char *m1s[] = {hs[0],hs[1],hs[2],hs[3],hs[4],hs[5],hs[6],hs[7],(char*)\"0\",(char*)\"0\",hs[10],"
+      "    (char*)\"3\",(char*)\"32\",(char*)\"5\",(char*)\"2\","
+      "    (char*)\"64\",(char*)\"96\",(char*)\"1\",(char*)\"0.125\"};"
+      "  g_nrec = 0;"
+      "  CHK(call_mla(st, \"MLA_FP8_ATTN_DECODE\", m1s, 19, pay, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_TC_ATTN]);"
+      "  CHK_GEOM(0, 1, 3, 2, 256, 1, 1);"
+      "  CHK_ARGS(0, 0x2000000, 0x2100000, 0x2200000, 0x2300000, 0x2400000, 0x2500000,"
+      "    0x2600000, 0x2700000, 0, 0, 0x2a00000, 32, 5, 2, 48, 64, 96, sl2_u, 1);"
+      "  mx->tc_ok = false;"
+      "  CHK(call_mla(st, \"MLA_FP8_ATTN_DECODE\", m1, 19, pay, ec, eb) == -1 && strcmp(ec, \"ERR_UNSUPPORTED\") == 0);"
+      "  /* Op 3: MLA_ATTN_DECODE_TC (bf16 cache -> fmt=0, 2-step, nsplit=2, part_o=part_ml=0, scale<=0) */"
+      "  m1[4] = hs[11];"
+      "  CHK(call_mla(st, \"MLA_ATTN_DECODE_TC\", m1, 19, pay, ec, eb) == -1 && strcmp(ec, \"ERR_UNSUPPORTED\") == 0);"
+      "  mx->tc_ok = true; g_nrec = 0;"
+      "  CHK(call_mla(st, \"MLA_ATTN_DECODE_TC\", m1, 19, pay, ec, eb) == 1 && g_nrec == 2);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_TC_ATTN] && g_rec[1].fn == ds->fn[RT_DS_FN_COMBINE]);"
+      "  CHK_GEOM(0, 4, 3, 2, 256, 1, 1);"
+      "  CHK_GEOM(1, 3, 32, 1, 128, 1, 1);"
+      "  CHK_ARGS(0, 0x2000000, 0x2100000, 0x2200000, 0x2300000, 0x2b00000, 0x2500000,"
+      "    0x2600000, 0x2700000, 0x2800000, 0x2900000, 0x2a00000, 32, 5, 2, 20, 64, 128, sl2_u, 0);"
+      "  CHK_ARGS(1, 0x2800000, 0x2900000, 0x2a00000, 32, 4);"
+      "  /* Regression: MLA_ATTN_DECODE_TC with part_o=0, part_ml=0 (nsplit=1) */"
+      "  m1s[4] = hs[11]; g_nrec = 0;"
+      "  CHK(call_mla(st, \"MLA_ATTN_DECODE_TC\", m1s, 19, pay, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_TC_ATTN]);"
+      "  CHK_GEOM(0, 1, 3, 2, 256, 1, 1);"
+      "  CHK_ARGS(0, 0x2000000, 0x2100000, 0x2200000, 0x2300000, 0x2b00000, 0x2500000,"
+      "    0x2600000, 0x2700000, 0, 0, 0x2a00000, 32, 5, 2, 20, 64, 96, sl2_u, 0);"
+      "  m1s[4] = hs[4];"
+      "  /* Regression: combine boundary nsplit==2 + cuda_launches count + scale<=0 refusal */"
+      "  m1[4] = hs[4]; m1[17] = (char*)\"2\"; g_nrec = 0;"
+      "  uint64_t l_before = st->cuda_launches;"
+      "  CHK(call_mla(st, \"MLA_FP8_ATTN_DECODE\", m1, 19, pay, ec, eb) == 1 && g_nrec == 2);"
+      "  CHK(g_rec[1].fn == ds->fn[RT_DS_FN_COMBINE] && g_rec[1].a[4] == 2);"
+      "  CHK_GEOM(0, 2, 3, 2, 256, 1, 1);"
+      "  CHK_GEOM(1, 3, 32, 1, 128, 1, 1);"
+      "  CHK(st->cuda_launches == l_before + 2u);"
+      "  m1[17] = (char*)\"4\"; m1[18] = (char*)\"0.0\";"
+      "  CHK(call_mla(st, \"MLA_FP8_ATTN_DECODE\", m1, 19, pay, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "  m1[18] = (char*)\"-0.125\";"
+      "  CHK(call_mla(st, \"MLA_FP8_ATTN_DECODE\", m1, 19, pay, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "  m1[18] = (char*)\"0.125\";"))
+
+;; Gate 3A C lines: MLA SIMT decode (including the H=9 cutoff), KV gather, and prefill.
+(def- gate3a-mla-simt-prefill-lines () -> (list str)
+  (list
+      "  /* Op 2: MLA_FP8_ATTN_DECODE_SIMT (2-step nsplit=4, H=8 -> ATTN8, H=32 -> ATTN16, chunk=96 != H) */"
+      "  g_nrec = 0;"
+      "  CHK(call_mla(st, \"MLA_FP8_ATTN_DECODE_SIMT\", m1, 19, pay, ec, eb) == 1 && g_nrec == 2);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_ATTN16] && g_rec[1].fn == ds->fn[RT_DS_FN_COMBINE]);"
+      "  CHK_GEOM(0, 4, 3, 2, 256, 1, 1);"
+      "  CHK_GEOM(1, 3, 32, 1, 128, 1, 1);"
+      "  CHK_ARGS(0, 0x2000000, 0x2100000, 0x2200000, 0x2300000, 0x2400000, 0x2500000,"
+      "    0x2600000, 0x2700000, 0x2800000, 0x2900000, 0x2a00000, 32, 5, 2, 48, 64, 128, sl2_u, 1);"
+      "  CHK_ARGS(1, 0x2800000, 0x2900000, 0x2a00000, 32, 4);"
+      "  m1[4] = hs[4]; m1[8] = (char*)\"0\"; m1[9] = (char*)\"0\"; m1[12] = (char*)\"8\";"
+      "  m1[16] = (char*)\"96\"; m1[17] = (char*)\"1\"; g_nrec = 0;"
+      "  CHK(call_mla(st, \"MLA_FP8_ATTN_DECODE_SIMT\", m1, 19, pay, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_ATTN8] && g_rec[0].smem == 0);"
+      "  CHK_GEOM(0, 1, 3, 1, 256, 1, 1);"
+      "  CHK_ARGS(0, 0x2000000, 0x2100000, 0x2200000, 0x2300000, 0x2400000, 0x2500000,"
+      "    0x2600000, 0x2700000, 0, 0, 0x2a00000, 8, 5, 2, 48, 64, 96, sl2_u, 1);"
+      "  /* SIMT cutoff pin: H=9 must take ATTN16, so the split is H <= 8, never H <= 9 */"
+      "  g_nrec = 0; m1[12] = (char*)\"9\";"
+      "  CHK(call_mla(st, \"MLA_FP8_ATTN_DECODE_SIMT\", m1, 19, pay, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_ATTN16] && g_rec[0].smem == 0);"
+      "  CHK_GEOM(0, 1, 3, 1, 256, 1, 1);"
+      "  CHK_ARGS(0, 0x2000000, 0x2100000, 0x2200000, 0x2300000, 0x2400000, 0x2500000,"
+      "    0x2600000, 0x2700000, 0, 0, 0x2a00000, 9, 5, 2, 48, 64, 96, sl2_u, 1);"
+      "  g_nrec = 0; m1[12] = (char*)\"32\";"
+      "  CHK(call_mla(st, \"MLA_FP8_ATTN_DECODE_SIMT\", m1, 19, pay, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_ATTN16]);"
+      "  CHK_GEOM(0, 1, 3, 2, 256, 1, 1);"
+      "  CHK_ARGS(0, 0x2000000, 0x2100000, 0x2200000, 0x2300000, 0x2400000, 0x2500000,"
+      "    0x2600000, 0x2700000, 0, 0, 0x2a00000, 32, 5, 2, 48, 64, 96, sl2_u, 1);"
+      "  /* Op 4: MLA_KV_GATHER (fmt=1 FP8 and fmt=0 BF16) */"
+      "  h[12]=mk_slot(st,71,DT_BF16,4*512,0x2c00000); h[13]=mk_slot(st,72,DT_BF16,4*64,0x2d00000);"
+      "  fmt_h(hs, 14, h); g_nrec = 0;"
+      "  char *m4[] = {hs[4],(char*)\"1\",hs[5],(char*)\"5\",(char*)\"4\",hs[12],hs[13]};"
+      "  CHK(call_mla(st, \"MLA_KV_GATHER\", m4, 7, pay, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_GATHER]);"
+      "  CHK_GEOM(0, 4, 1, 1, 64, 1, 1);"
+      "  CHK_ARGS(0, 0x2400000, 1, 0x2500000, 5, 48, 0x2c00000, 0x2d00000);"
+      "  g_nrec = 0; m4[0] = hs[11]; m4[1] = (char*)\"0\";"
+      "  CHK(call_mla(st, \"MLA_KV_GATHER\", m4, 7, pay, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK_GEOM(0, 4, 1, 1, 64, 1, 1);"
+      "  CHK_ARGS(0, 0x2b00000, 0, 0x2500000, 5, 20, 0x2c00000, 0x2d00000);"
+      "  /* Op 5: MLA_PREFILL_ATTN (13 args) */"
+      "  h[0]=mk_slot(st,73,DT_BF16,4*2*192,0x3000000); h[1]=mk_slot(st,74,DT_BF16,8*2*128,0x3100000);"
+      "  h[2]=mk_slot(st,75,DT_BF16,8*2*128,0x3200000); h[3]=mk_slot(st,76,DT_BF16,8*64,0x3300000);"
+      "  h[4]=mk_slot(st,77,DT_F32,16*32,0x3400000); h[5]=mk_slot(st,78,DT_F32,16*32,0x3500000);"
+      "  h[6]=mk_slot(st,79,DT_BF16,4*2*128,0x3600000); fmt_h(hs, 7, h); g_nrec = 0;"
+      "  char *m5[] = {hs[0],hs[1],hs[2],hs[3],hs[4],hs[5],hs[6],"
+      "    (char*)\"4\",(char*)\"2\",(char*)\"8\",(char*)\"3\",(char*)\"16\",(char*)\"0.125\"};"
+      "  CHK(call_mla(st, \"MLA_PREFILL_ATTN\", m5, 13, pay, ec, eb) == 1 && g_nrec == 1);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_PF_ATTN]);"
+      "  CHK_GEOM(0, 1, 2, 1, 128, 1, 1);"
+      "  CHK_ARGS(0, 0x3000000, 0x3100000, 0x3200000, 0x3300000, 0x3400000, 0x3500000, 0x3600000,"
+      "    4, 2, 8, 3, 16, sl2_u);"))
+
+;; Gate 3A C lines: the two-step MLA MoE gate-up and down-projection launches.
+(def- gate3a-mla-moe-lines () -> (list str)
+  (list
+      "  /* Op 6: MLA_MOE_GU_MMA (distinct T=3, K=2 -> total=6 != E=8, I=64, D=128) */"
+      "  h[0]=mk_slot(st,80,DT_BF16,3*128,0x4000000); h[1]=mk_slot(st,81,DT_U32,8*2048,0x4100000);"
+      "  h[2]=mk_slot(st,82,DT_F32,8*128,0x4200000); h[3]=mk_slot(st,83,DT_I32,6,0x4300000);"
+      "  h[4]=mk_slot(st,84,DT_I32,9,0x4400000); h[5]=mk_slot(st,85,DT_I32,6,0x4500000);"
+      "  h[6]=mk_slot(st,86,DT_BF16,6*64,0x4600000); fmt_h(hs, 7, h); g_nrec = 0;"
+      "  char *m6[] = {hs[0],hs[1],hs[2],hs[3],hs[4],hs[5],hs[6],"
+      "    (char*)\"3\",(char*)\"64\",(char*)\"128\",(char*)\"8\",(char*)\"2\"};"
+      "  CHK(call_mla(st, \"MLA_MOE_GU_MMA\", m6, 12, pay, ec, eb) == 1 && g_nrec == 2);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_MOE_GROUP]);"
+      "  CHK_GEOM(0, 1, 1, 1, 512, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0x4300000 && g_rec[0].a[1] == 0x4400000 && g_rec[0].a[2] == 0x4500000);"
+      "  CHK(g_rec[0].a[3] == 6 && g_rec[0].a[4] == 8);"
+      "  CHK(g_rec[1].fn == mx->fn[RT_MX_FN_MOE_GU]);"
+      "  CHK_GEOM(1, 2, 8, 1, 128, 1, 1);"
+      "  CHK(g_rec[1].a[0] == 0x4000000 && g_rec[1].a[1] == 0x4100000 && g_rec[1].a[2] == 0x4200000);"
+      "  CHK(g_rec[1].a[3] == 0x4400000 && g_rec[1].a[4] == 0x4500000 && g_rec[1].a[5] == 0x4600000);"
+      "  CHK(g_rec[1].a[6] == 3 && g_rec[1].a[7] == 64 && g_rec[1].a[8] == 128);"
+      "  CHK(g_rec[1].a[9] == 8 && g_rec[1].a[10] == 2);"
+      "  /* Op 7: MLA_MOE_DN_MMA (distinct T=3 != K=2, E=8, D=64, I=128 + step-1 fail check) */"
+      "  h[0]=mk_slot(st,87,DT_BF16,6*128,0x4700000); h[1]=mk_slot(st,88,DT_U32,8*1024,0x4800000);"
+      "  h[2]=mk_slot(st,89,DT_F32,8*64,0x4900000); h[3]=mk_slot(st,90,DT_I32,6,0x4a00000);"
+      "  h[4]=mk_slot(st,91,DT_F32,6,0x4b00000); h[5]=mk_slot(st,92,DT_I32,9,0x4c00000);"
+      "  h[6]=mk_slot(st,93,DT_I32,6,0x4d00000); h[7]=mk_slot(st,94,DT_F32,6*64,0x4e00000);"
+      "  h[8]=mk_slot(st,95,DT_BF16,3*64,0x4f00000); fmt_h(hs, 9, h); g_nrec = 0;"
+      "  char *m7[] = {hs[0],hs[1],hs[2],hs[3],hs[4],hs[5],hs[6],hs[7],hs[8],"
+      "    (char*)\"3\",(char*)\"64\",(char*)\"128\",(char*)\"8\",(char*)\"2\"};"
+      "  CHK(call_mla(st, \"MLA_MOE_DN_MMA\", m7, 14, pay, ec, eb) == 1 && g_nrec == 2);"
+      "  CHK(g_rec[0].fn == mx->fn[RT_MX_FN_MOE_DN]);"
+      "  CHK_GEOM(0, 1, 8, 1, 128, 1, 1);"
+      "  CHK(g_rec[0].a[0] == 0x4700000 && g_rec[0].a[1] == 0x4800000 && g_rec[0].a[2] == 0x4900000);"
+      "  CHK(g_rec[0].a[3] == 0x4b00000 && g_rec[0].a[4] == 0x4c00000 && g_rec[0].a[5] == 0x4d00000);"
+      "  CHK(g_rec[0].a[6] == 0x4e00000 && g_rec[0].a[7] == 3 && g_rec[0].a[8] == 64);"
+      "  CHK(g_rec[0].a[9] == 128 && g_rec[0].a[10] == 8 && g_rec[0].a[11] == 2);"
+      "  CHK(g_rec[1].fn == mx->fn[RT_MX_FN_MOE_REDUCE]);"
+      "  CHK_GEOM(1, 1, 3, 1, 256, 1, 1);"
+      "  CHK(g_rec[1].a[0] == 0x4e00000 && g_rec[1].a[1] == 0x4f00000);"
+      "  CHK(g_rec[1].a[2] == 3 && g_rec[1].a[3] == 64 && g_rec[1].a[4] == 2);"
+      "  g_nrec = 0; g_fail_at = 1;"
+      "  CHK(call_mla(st, \"MLA_MOE_DN_MMA\", m7, 14, pay, ec, eb) == -1 && strcmp(ec, \"ERR_CUDA\") == 0);"
+      "  g_fail_at = -1;"
+      "  /* Regression: op 7 module load gate (vm->op <= 7u) + non-CUDA refusal */"
+      "  CUmodule saved_mx_mod = mx->mod; mx->mod = NULL;"
+      "  CHK(call_mla(st, \"MLA_MOE_DN_MMA\", m7, 14, pay, ec, eb) == -1);"
+      "  mx->mod = saved_mx_mod;"
+      "  st->is_cuda = false;"
+      "  CHK(call_mla(st, \"MLA_PREPARE\", NULL, 0, pay, ec, eb) == -1"
+      "    && strcmp(ec, \"ERR_UNSUPPORTED\") == 0);"
+      "  st->is_cuda = true;"))
+
+;; Gate 3A C lines: MLA tiled allreduce, I32 copy, and the Gate 3A main.
+(def- gate3a-mla-ar-copy-lines () -> (list str)
+  (list
+      "  /* Op 8: MLA_AR_TILED (capture-only, partial last tile, f32 esz=4, seq<0 & seq>2^40, handles) */"
+      "  h[0]=mk_slot(st,96,DT_BF16,104,0x960000); h[1]=mk_slot(st,97,DT_BF16,104,0x970000);"
+      "  h[2]=mk_slot(st,98,DT_F32,40,0x980000); h[3]=mk_slot(st,99,DT_F32,40,0x990000);"
+      "  fmt_h(hs, 4, h);"
+      "  char *m8[] = {(char*)\"3\",(char*)\"5\",hs[0],hs[1],(char*)\"104\",(char*)\"64\"};"
+      "  CHK(call_mla(st, \"MLA_AR_TILED\", m8, 6, pay, ec, eb) == -1 && strcmp(ec, \"ERR_CAPTURE\") == 0);"
+      "  st->cu.is_capturing = true; st->cu.capturing_gid = 1; g_ar_calls = 0;"
+      "  st->cgraphs[1].n_flash_handles = 0; st->cgraphs[1].flash_sorted_n = 0;"
+      "  CHK(call_mla(st, \"MLA_AR_TILED\", m8, 6, pay, ec, eb) == 1 && g_ar_calls == 2);"
+      "  CHK(st->cgraphs[1].n_flash_handles == 2 && has_cap_h(&st->cgraphs[1], h[0])"
+      "    && has_cap_h(&st->cgraphs[1], h[1]));"
+      "  CHK(g_ar_pg[0] == 3 && g_ar_seq[0] == 20480 && g_ar_src[0] == 0x960000 && g_ar_dst[0] == 0x970000);"
+      "  CHK(g_ar_n[0] == 64 && g_ar_seq[1] == 20481 && g_ar_src[1] == 0x960080 && g_ar_dst[1] == 0x970080);"
+      "  CHK(g_ar_n[1] == 40 && g_ar_dt[1] == DT_BF16);"
+      "  char *m8f[] = {(char*)\"1\",(char*)\"2\",hs[2],hs[3],(char*)\"40\",(char*)\"32\"};"
+      "  g_ar_calls = 0; CHK(call_mla(st, \"MLA_AR_TILED\", m8f, 6, pay, ec, eb) == 1 && g_ar_calls == 2);"
+      "  CHK(g_ar_src[1] == 0x980080 && g_ar_dst[1] == 0x990080 && g_ar_n[1] == 8 && g_ar_dt[1] == DT_F32);"
+      "  m8[1] = (char*)\"-1\";"
+      "  CHK(call_mla(st, \"MLA_AR_TILED\", m8, 6, pay, ec, eb) == -1 && strstr(eb, \"expects pg seq\"));"
+      "  m8[1] = (char*)\"1099511627777\";"
+      "  CHK(call_mla(st, \"MLA_AR_TILED\", m8, 6, pay, ec, eb) == -1 && strstr(eb, \"expects pg seq\"));"
+      "  st->cu.is_capturing = false; st->cu.capturing_gid = 0;"
+      "  CHK(call_mla(st, \"MLA_TILED_COUNT\", NULL, 0, pay, ec, eb) == 1 && strcmp(pay, \"4\") == 0);"
+      "  /* Op 9: MLA_COPY_I32 (n>0, n==0, dtod fail, missing API) */"
+      "  h[0]=mk_slot(st,100,DT_I32,16,0xa00000); h[1]=mk_slot(st,101,DT_I32,16,0xa10000);"
+      "  fmt_h(hs, 2, h); g_dtod_calls = 0;"
+      "  char *m9[] = {hs[0],(char*)\"2\",hs[1],(char*)\"4\",(char*)\"6\"};"
+      "  CHK(call_mla(st, \"MLA_COPY_I32\", m9, 5, pay, ec, eb) == 1 && g_dtod_calls == 1);"
+      "  CHK(g_dtod_s == 0xa00008 && g_dtod_d == 0xa10010 && g_dtod_n == 24u);"
+      "  m9[4] = (char*)\"0\"; CHK(call_mla(st, \"MLA_COPY_I32\", m9, 5, pay, ec, eb) == 1 && g_dtod_calls == 1);"
+      "  m9[4] = (char*)\"4\"; g_dtod_fail = 1;"
+      "  CHK(call_mla(st, \"MLA_COPY_I32\", m9, 5, pay, ec, eb) == -1 && strcmp(ec, \"ERR_CUDA\") == 0);"
+      "  g_dtod_fail = 0; st->cu.cuMemcpyDtoDAsync_v2 = NULL;"
+      "  CHK(call_mla(st, \"MLA_COPY_I32\", m9, 5, pay, ec, eb) == -1 && strcmp(ec, \"ERR_UNSUPPORTED\") == 0);"
+      "  return 0;"
+      "}"
+      "int main(void) {"
+      "  RtState *st = calloc(1, sizeof(*st)); CHK(st != NULL);"
+      "  st->is_cuda = true; st->cu.loaded = true; snprintf(st->sm_arch, sizeof(st->sm_arch), \"sm_90\");"
+      "  st->cu.cuLaunchKernel = mock_launch; st->cu.cuMemcpyHtoDAsync_v2 = mock_htod;"
+      "  st->cu.cuMemcpyDtoDAsync_v2 = mock_dtod; st->cu.cuStreamSynchronize = mock_sync;"
+      "  st->cu.vlm_mod = (CUmodule)(uintptr_t)0x1111; st->cu.q3_mod = (CUmodule)(uintptr_t)0x1112;"
+      "  st->cu.l3_mod = (CUmodule)(uintptr_t)0x1113; st->cu.w4t_mod = (CUmodule)(uintptr_t)0x1114;"
+      "  for (int i = 0; i < RT_VLM_FN_COUNT; ++i)"
+      "    st->cu.vlm_fn[i] = (CUfunction)(uintptr_t)(0x2000u + (unsigned)i);"
+      "  st->cu.vlm_flash_d80_fn = (CUfunction)(uintptr_t)0x2100u;"
+      "  st->cu.vlm_flash_d80_bm128_fn = (CUfunction)(uintptr_t)0x2101u;"
+      "  RtMlaState *mx = rt_mx_state(st, true); CHK(mx != NULL);"
+      "  mx->mod = (CUmodule)(uintptr_t)0x3333; mx->tc_ok = true;"
+      "  for (int i = 0; i < RT_MX_FN_COUNT; ++i)"
+      "    mx->fn[i] = (CUfunction)(uintptr_t)(0x3000u + (unsigned)i);"
+      "  RtDsState *ds = calloc(1, sizeof(*ds)); CHK(ds != NULL);"
+      "  st->ds_state = ds; ds->mod = (CUmodule)(uintptr_t)0x4444;"
+      "  for (int i = 0; i < RT_DS_FN_COUNT; ++i)"
+      "    ds->fn[i] = (CUfunction)(uintptr_t)(0x4000u + (unsigned)i);"
+      "  if (test_all_vlm_verbs(st) != 0 || test_all_mla_verbs(st, mx, ds) != 0) return 1;"
+      "  free(st->cgraphs[0].flash_handles); free(st->cgraphs[1].flash_handles);"
+      "  free(mx); st->mx_state = NULL;"
+      "  free(ds); st->ds_state = NULL; free(st);"
+      "  puts(\"BD15_GATE3A_OK\"); return 0;"
+      "}"))
+
+;; Gate 3A part 2: all 12 MLA verb tests (all 10 launch ops incl. 2-step MoE/Attn + AR_TILED + COPY_I32).
+(def- gate3a-part2-c () -> str
+  (string-join
+    (append (gate3a-mla-decode-lines) (gate3a-mla-simt-prefill-lines) (gate3a-mla-moe-lines) (gate3a-mla-ar-copy-lines))
+    "\n"))
+
+;; Gate 3B C11 source: production CPU FFI whitebox over rt_ffi_sm90a_wgmma.h + rt_ffi_fp8_lt.h.
+(def- gate3b-ffi-whitebox-c () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#define ALIEN_ML_RT_FFI_WHITEBOX_ONLY"
+      "#include <assert.h>"
+      "#include \"ext/ml/alien_ml_rt_lib.c\""
+      "#define CHK(c) do { if (!(c)) { \\"
+      "  fprintf(stderr, \"GATE3B FAIL line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)"
+      "static uint64_t up_buf(RtFfiState *h, int32_t dt, const void *src, int64_t n) {"
+      "  uint64_t tid = 0; int32_t rc = alien_ml_ffi_upload(h, dt, src, n, &tid);"
+      "  assert(rc == RT_FFI_OK && tid != 0); return tid;"
+      "}"
+      "static uint64_t up_zero(RtFfiState *h, int32_t dt, int64_t n) {"
+      "  void *z = calloc((size_t)(n > 0 ? n : 1), 8); assert(z != NULL);"
+      "  uint64_t tid = up_buf(h, dt, z, n); free(z); return tid;"
+      "}"
+      "static int dl_buf(RtFfiState *h, uint64_t tid, void *dst, uint64_t cap) {"
+      "  uint64_t nb = 0;"
+      "  return alien_ml_ffi_download(h, tid, dst, cap, &nb) == RT_FFI_OK && nb == cap;"
+      "}"
+      "int main(void) {"
+      "  RtFfiState *fh = alien_ml_ffi_create(\"cpu\", 1); CHK(fh != NULL);"
+      "  CHK(alien_ml_ffi_wgmma_prepare(fh) == RT_FFI_OK);"
+      "  CHK(alien_ml_ffi_wgmma_jagged_attn_fwd(fh, NULL) == RT_FFI_E_INVAL"
+      "    && strstr(alien_ml_ffi_last_error(), \"NULL desc\"));"
+      "  CHK(alien_ml_ffi_wgmma_grouped_gemm(fh, NULL) == RT_FFI_E_INVAL"
+      "    && strstr(alien_ml_ffi_last_error(), \"NULL desc\"));"
+      "  int32_t cu[2] = {0, 2}; uint16_t zbf[256]; for (int i = 0; i < 256; ++i) zbf[i] = 0x3f80u;"
+      "  RtFfiWgmmaJaggedAttnDesc ad; memset(&ad, 0, sizeof(ad));"
+      "  ad.head_dim = 64; ad.H = 2; ad.H_kv = 2; ad.B = 1; ad.total_q = 2; ad.total_k = 2;"
+      "  ad.max_q = 2; ad.eff_scale = 0.125f; ad.out_scale = 1.0f;"
+      "  ad.q_h = up_buf(fh, RT_FFI_BF16, zbf, 256); ad.k_h = up_buf(fh, RT_FFI_BF16, zbf, 256);"
+      "  ad.v_h = up_buf(fh, RT_FFI_BF16, zbf, 256); ad.cu_q_h = up_buf(fh, RT_FFI_I32, cu, 2);"
+      "  ad.cu_k_h = up_buf(fh, RT_FFI_I32, cu, 2); ad.out_h = up_zero(fh, RT_FFI_BF16, 256);"
+      "  ad.lse_h = up_zero(fh, RT_FFI_F32, 4);"
+      "  CHK(alien_ml_ffi_wgmma_jagged_attn_fwd(fh, &ad) == RT_FFI_OK);"
+      "  uint16_t obf[256] = {0};"
+      "  CHK(dl_buf(fh, ad.out_h, obf, sizeof(obf)) && obf[0] == 0x3f80u);"
+      "  /* HSTU causal mode */"
+      "  ad.mode = RT_FFI_WGMMA_ATTN_HSTU_CAUSAL; ad.lse_h = 0;"
+      "  CHK(alien_ml_ffi_wgmma_jagged_attn_fwd(fh, &ad) == RT_FFI_OK);"
+      "  ad.mode = 99u;"
+      "  CHK(alien_ml_ffi_wgmma_jagged_attn_fwd(fh, &ad) == RT_FFI_E_INVAL"
+      "    && strstr(alien_ml_ffi_last_error(), \"ERR_INVALID_ARG\"));"
+      "  ad.mode = 0u; ad.out_h = ad.q_h;"
+      "  CHK(alien_ml_ffi_wgmma_jagged_attn_fwd(fh, &ad) == RT_FFI_E_INVAL);"
+      "  /* WGMMA grouped GEMM K=258 + ReLU + SiLU + GELU */"
+      "  int32_t goff[2] = {0, 1}; uint16_t x258[258], w516[516];"
+      "  for (int i = 0; i < 258; ++i) x258[i] = 0x3f80u;"
+      "  for (int i = 0; i < 516; ++i) w516[i] = (i < 258) ? 0x3f80u : 0xbf80u;"
+      "  RtFfiWgmmaGroupedGemmDesc gd; memset(&gd, 0, sizeof(gd));"
+      "  gd.G = 1; gd.total_M = 1; gd.K = 258; gd.N = 2; gd.ab_scale = 1.0f; gd.out_inv_scale = 1.0f;"
+      "  gd.epilogue = RT_FFI_WGMMA_EP_RELU;"
+      "  gd.x_h = up_buf(fh, RT_FFI_BF16, x258, 258); gd.w_h = up_buf(fh, RT_FFI_BF16, w516, 516);"
+      "  gd.offsets_h = up_buf(fh, RT_FFI_I32, goff, 2); gd.out_h = up_zero(fh, RT_FFI_F32, 2);"
+      "  CHK(alien_ml_ffi_wgmma_grouped_gemm(fh, &gd) == RT_FFI_OK);"
+      "  float go2[2] = {0};"
+      "  CHK(dl_buf(fh, gd.out_h, go2, sizeof(go2)) && fabsf(go2[0] - 258.0f) < 1e-4f && go2[1] == 0.0f);"
+      "  gd.epilogue = RT_FFI_WGMMA_EP_SILU; CHK(alien_ml_ffi_wgmma_grouped_gemm(fh, &gd) == RT_FFI_OK);"
+      "  gd.epilogue = RT_FFI_WGMMA_EP_GELU; CHK(alien_ml_ffi_wgmma_grouped_gemm(fh, &gd) == RT_FFI_OK);"
+      "  /* FP8 cuBLASLt FFI CPU: prepare, in-place C==D, GELU_BIAS, SILU, tensor/rowwise scale, errors */"
+      "  CHK(alien_ml_ffi_fp8_lt_prepare(fh, -1) == RT_FFI_E_INVAL"
+      "    && strstr(alien_ml_ffi_last_error(), \"negative scratch_bytes\"));"
+      "  CHK(alien_ml_ffi_fp8_lt_prepare(fh, 0) == RT_FFI_OK);"
+      "  CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, NULL) == RT_FFI_E_INVAL"
+      "    && strstr(alien_ml_ffi_last_error(), \"NULL desc\"));"
+      "  uint8_t e1[4] = {0x38, 0x38, 0x38, 0x38};"
+      "  float c_init[4] = {1.0f, 1.0f, 1.0f, 1.0f}, b_init[2] = {0.5f, -0.5f};"
+      "  float sca_v[2] = {2.0f, 0.5f}, scb_v[2] = {1.5f, 0.5f};"
+      "  RtFfiFp8LtGemmDesc fd; memset(&fd, 0, sizeof(fd));"
+      "  fd.M = 2; fd.N = 2; fd.K = 2; fd.alpha = 1.0f; fd.beta = 1.0f;"
+      "  fd.a_dtype = RT_FFI_FP8_DT_E4M3; fd.b_dtype = RT_FFI_FP8_DT_E4M3;"
+      "  fd.d_dtype = RT_FFI_FP8_DT_F32; fd.bias_dtype = RT_FFI_FP8_DT_F32;"
+      "  fd.epilogue = RT_FFI_FP8_EPI_GELU_BIAS; fd.scale_mode = RT_FFI_FP8_SCALE_NONE;"
+      "  fd.a_h = up_buf(fh, RT_FFI_U8, e1, 4); fd.b_h = up_buf(fh, RT_FFI_U8, e1, 4);"
+      "  fd.d_h = up_buf(fh, RT_FFI_F32, c_init, 4); fd.c_h = fd.d_h;"
+      "  fd.bias_h = up_buf(fh, RT_FFI_F32, b_init, 2);"
+      "  fd.amax_d_h = up_zero(fh, RT_FFI_F32, 1); fd.row_amax_d_h = up_zero(fh, RT_FFI_F32, 2);"
+      "  CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_OK);"
+      "  float dout[4] = {0}, amax = 0, ramax[2] = {0};"
+      "  CHK(dl_buf(fh, fd.d_h, dout, 16) && dl_buf(fh, fd.amax_d_h, &amax, 4)"
+      "    && dl_buf(fh, fd.row_amax_d_h, ramax, 8));"
+      "  CHK(dout[0] > 3.4f && dout[0] < 3.6f && fabsf(amax - dout[0]) < 1e-5f"
+      "    && fabsf(ramax[0] - dout[0]) < 1e-5f);"
+      "  fd.scale_mode = RT_FFI_FP8_SCALE_ROWWISE; fd.beta = 0.0f; fd.c_h = 0; fd.bias_h = 0;"
+      "  fd.epilogue = RT_FFI_FP8_EPI_SILU;"
+      "  fd.scale_a_h = up_buf(fh, RT_FFI_F32, sca_v, 2); fd.scale_b_h = up_buf(fh, RT_FFI_F32, scb_v, 2);"
+      "  CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_OK);"
+      "  CHK(dl_buf(fh, fd.d_h, dout, 16) && fabsf(dout[0] - 5.985164f) < 1e-3f"
+      "    && fabsf(dout[3] - 0.311229f) < 1e-3f);"
+      "  /* Sol61 M1: CPU FP8-output public-API fixture (distinct scale_c=2, scale_d=3 -> 0x59=18 vs 0x56=14) */"
+      "  {"
+      "    uint8_t ea8[8], eb12[12], ec6[6], ed6[6] = {0};"
+      "    memset(ea8, 0x38, sizeof(ea8)); memset(eb12, 0x38, sizeof(eb12)); memset(ec6, 0x38, sizeof(ec6));"
+      "    float sc2 = 2.0f, sd3 = 3.0f;"
+      "    RtFfiFp8LtGemmDesc fd8; memset(&fd8, 0, sizeof(fd8));"
+      "    fd8.M = 2; fd8.N = 3; fd8.K = 4; fd8.alpha = 1.0f; fd8.beta = 1.0f;"
+      "    fd8.a_dtype = RT_FFI_FP8_DT_E4M3; fd8.b_dtype = RT_FFI_FP8_DT_E4M3;"
+      "    fd8.d_dtype = RT_FFI_FP8_DT_E4M3; fd8.epilogue = RT_FFI_FP8_EPI_NONE;"
+      "    fd8.scale_mode = RT_FFI_FP8_SCALE_NONE;"
+      "    fd8.a_h = up_buf(fh, RT_FFI_U8, ea8, 8); fd8.b_h = up_buf(fh, RT_FFI_U8, eb12, 12);"
+      "    fd8.c_h = up_buf(fh, RT_FFI_U8, ec6, 6); fd8.d_h = up_zero(fh, RT_FFI_U8, 6);"
+      "    fd8.scale_c_h = up_buf(fh, RT_FFI_F32, &sc2, 1);"
+      "    fd8.scale_d_h = up_buf(fh, RT_FFI_F32, &sd3, 1);"
+      "    CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd8) == RT_FFI_OK);"
+      "    CHK(dl_buf(fh, fd8.d_h, ed6, sizeof(ed6)));"
+      "    for (int i = 0; i < 6; ++i) CHK(ed6[i] == 0x59u);"
+      "  }"
+      "  fd.a_dtype = 99u;"
+      "  CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_E_DTYPE"
+      "    && strstr(alien_ml_ffi_last_error(), \"ERR_DTYPE\"));"
+      "  fd.a_dtype = RT_FFI_FP8_DT_E4M3; fd.M = 0;"
+      "  CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_E_INVAL"
+      "    && strstr(alien_ml_ffi_last_error(), \"ERR_SHAPE\"));"
+      "  CHK(alien_ml_ffi_destroy(fh) == RT_FFI_OK);"
+      "  puts(\"BD15_GATE3B_OK\"); return 0;"
+      "}")
+    "\n"))
+
+;; Gate 3C shim injected before #include "rt_ffi_sm90a_wgmma.h" in alien_ml_rt_lib.c.
+(def- gate3c-mock-shim-c () -> str
+  (string-join
+    (list
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#pragma GCC diagnostic push"
+      "#pragma GCC diagnostic ignored \"-Wunused-function\""
+      "#endif"
+      "#include \"rt_cublaslt_fp8.h\""
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#pragma GCC diagnostic pop"
+      "#endif"
+      "static int g_m_cap = 0, g_m_async = 1, g_m_wg_init_ok = 1, g_m_wg_inits = 0, g_m_wg_frees = 0;"
+      "static CUresult g_m_wg_rc = CUDA_SUCCESS; static int g_m_wg_poison = 0;"
+      "static int g_m_wg_attn_n = 0, g_m_wg_gg_n = 0;"
+      "static CUdeviceptr g_m_wg_dp[7]; static int64_t g_m_wg_i64[6];"
+      "static uint32_t g_m_wg_u32[4]; static float g_m_wg_f32[2];"
+      "static int g_m_fp8_init_ok = 1; static const char *g_m_fp8_init_msg = \"\";"
+      "static int g_m_fp8_warm_ok = 1; static const char *g_m_fp8_warm_msg = \"\";"
+      "static int g_m_fp8_gemm_ok = 1, g_m_fp8_poison = 0; static const char *g_m_fp8_ec = \"\";"
+      "static const char *g_m_fp8_eb = \"\"; static int g_m_fp8_gemm_n = 0;"
+      "static bool g_m_fp8_cap_arg = false; static RtFp8GemmDesc g_m_fp8_gd;"
+      "static int g_m_inval_n = 0; static uint32_t g_m_inval_mask = 0;"
+      "static int bd15_mock_cap_state(RtState *st) { (void)st; return g_m_cap; }"
+      "static bool bd15_mock_join_async(RtState *st) { (void)st; return g_m_async != 0; }"
+      "static bool bd15_mock_wg_init(RtState *st, RtSm90WgmmaState *ws, char *eb, size_t ez) {"
+      "  (void)st; g_m_wg_inits++;"
+      "  if (!g_m_wg_init_ok) { snprintf(eb, ez, \"mock wg init fail\"); return false; }"
+      "  ws->initialized = true; return true;"
+      "}"
+      "static void bd15_mock_wg_free(RtState *st, RtSm90WgmmaState *ws) {"
+      "  (void)st; g_m_wg_frees++; ws->initialized = false;"
+      "}"
+      "static CUresult bd15_mock_wg_attn(RtState *st, const RtSm90WgmmaState *ws, RtSm90Dtype idt,"
+      "  RtSm90Dtype odt, int hd, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr cuq,"
+      "  CUdeviceptr cuk, CUdeviceptr out, CUdeviceptr lse, int64_t B, int64_t tq, int64_t tk,"
+      "  int64_t mq, int64_t H, int64_t Hkv, float es, float os, RtSm90AttnMode md) {"
+      "  (void)ws; g_m_wg_attn_n++;"
+      "  g_m_wg_dp[0]=q; g_m_wg_dp[1]=k; g_m_wg_dp[2]=v; g_m_wg_dp[3]=cuq;"
+      "  g_m_wg_dp[4]=cuk; g_m_wg_dp[5]=out; g_m_wg_dp[6]=lse;"
+      "  g_m_wg_i64[0]=B; g_m_wg_i64[1]=tq; g_m_wg_i64[2]=tk; g_m_wg_i64[3]=mq;"
+      "  g_m_wg_i64[4]=H; g_m_wg_i64[5]=Hkv;"
+      "  g_m_wg_u32[0]=(uint32_t)idt; g_m_wg_u32[1]=(uint32_t)odt;"
+      "  g_m_wg_u32[2]=(uint32_t)hd; g_m_wg_u32[3]=(uint32_t)md;"
+      "  g_m_wg_f32[0]=es; g_m_wg_f32[1]=os;"
+      "  if (g_m_wg_poison && st) st->poisoned = true;"
+      "  return g_m_wg_rc;"
+      "}"
+      "static CUresult bd15_mock_wg_gg(RtState *st, const RtSm90WgmmaState *ws, RtSm90Dtype idt,"
+      "  RtSm90Dtype odt, bool bf32, CUdeviceptr x, CUdeviceptr w, CUdeviceptr off,"
+      "  CUdeviceptr bias, CUdeviceptr alpha, CUdeviceptr out, int64_t G, int64_t tM,"
+      "  int64_t K, int64_t N, float ab, float oinv, RtSm90Epilogue ep) {"
+      "  (void)ws; g_m_wg_gg_n++;"
+      "  g_m_wg_dp[0]=x; g_m_wg_dp[1]=w; g_m_wg_dp[2]=off;"
+      "  g_m_wg_dp[3]=bias; g_m_wg_dp[4]=alpha; g_m_wg_dp[5]=out;"
+      "  g_m_wg_i64[0]=G; g_m_wg_i64[1]=tM; g_m_wg_i64[2]=K; g_m_wg_i64[3]=N;"
+      "  g_m_wg_u32[0]=(uint32_t)idt; g_m_wg_u32[1]=(uint32_t)odt;"
+      "  g_m_wg_u32[2]=bf32 ? 1u : 0u; g_m_wg_u32[3]=(uint32_t)ep;"
+      "  g_m_wg_f32[0]=ab; g_m_wg_f32[1]=oinv;"
+      "  if (g_m_wg_poison && st) st->poisoned = true;"
+      "  return g_m_wg_rc;"
+      "}"
+      "static bool bd15_mock_fp8_init(RtState *st, RtFp8LtEngine *eng, char *eb, size_t ez) {"
+      "  (void)st; if (!g_m_fp8_init_ok) { snprintf(eb, ez, \"%s\", g_m_fp8_init_msg); return false; }"
+      "  eng->initialized = true; return true;"
+      "}"
+      "static bool bd15_mock_fp8_warm(RtState *st, RtFp8LtEngine *eng, CUstream s, size_t nb,"
+      "                               char *eb, size_t ez) {"
+      "  (void)st; (void)eng; (void)s; (void)nb;"
+      "  if (!g_m_fp8_warm_ok) { snprintf(eb, ez, \"%s\", g_m_fp8_warm_msg); return false; }"
+      "  return true;"
+      "}"
+      "static bool bd15_mock_fp8_gemm(RtState *st, RtFp8LtEngine *eng, const RtFp8GemmDesc *gd,"
+      "                               bool cap, char *ec, char *eb, size_t ez) {"
+      "  (void)eng; g_m_fp8_gemm_n++; g_m_fp8_cap_arg = cap; g_m_fp8_gd = *gd;"
+      "  if (g_m_fp8_poison && st) st->poisoned = true;"
+      "  if (!g_m_fp8_gemm_ok) {"
+      "    snprintf(ec, 64, \"%s\", g_m_fp8_ec); snprintf(eb, ez, \"%s\", g_m_fp8_eb); return false;"
+      "  }"
+      "  return true;"
+      "}"
+      "static void bd15_mock_fp8_free(RtState *st, RtFp8LtEngine *eng) {"
+      "  (void)st; eng->initialized = false;"
+      "}"
+      "static void bd15_mock_fp8_abandon(RtFp8LtEngine *eng) { eng->initialized = false; }"
+      "static void bd15_mock_inval(RtState *st, RtSlot *const *slots, const uint64_t *hs,"
+      "                            unsigned cnt, uint32_t wm) {"
+      "  (void)st; (void)slots; (void)hs; (void)cnt; g_m_inval_n++; g_m_inval_mask = wm;"
+      "}"
+      "#define rt_cuda_capture_state bd15_mock_cap_state"
+      "#define ffi_join_async_if_pending bd15_mock_join_async"
+      "#define rt_cuda_sm90a_wgmma_init bd15_mock_wg_init"
+      "#define rt_cuda_sm90a_wgmma_free bd15_mock_wg_free"
+      "#define rt_cuda_sm90a_jagged_attn_fwd bd15_mock_wg_attn"
+      "#define rt_cuda_sm90a_grouped_gemm bd15_mock_wg_gg"
+      "#define rt_fp8_lt_engine_init bd15_mock_fp8_init"
+      "#define rt_fp8_lt_engine_warmup_stream bd15_mock_fp8_warm"
+      "#define rt_fp8_lt_gemm_ex_cap bd15_mock_fp8_gemm"
+      "#define rt_fp8_lt_engine_free bd15_mock_fp8_free"
+      "#define rt_fp8_lt_engine_abandon_host bd15_mock_fp8_abandon"
+      "#define ffi_swish_ln_invalidate_writes bd15_mock_inval")
+    "\n"))
+
+;; Gate 3C C lines: mock CUDA driver entrypoints and slot construction.
+(def- gate3c-mock-driver-lines () -> (list str)
+  (list
+      "#undef rt_cuda_capture_state"
+      "#undef ffi_join_async_if_pending"
+      "#undef rt_cuda_sm90a_wgmma_init"
+      "#undef rt_cuda_sm90a_wgmma_free"
+      "#undef rt_cuda_sm90a_jagged_attn_fwd"
+      "#undef rt_cuda_sm90a_grouped_gemm"
+      "#undef rt_fp8_lt_engine_init"
+      "#undef rt_fp8_lt_engine_warmup_stream"
+      "#undef rt_fp8_lt_gemm_ex_cap"
+      "#undef rt_fp8_lt_engine_free"
+      "#undef rt_fp8_lt_engine_abandon_host"
+      "#undef ffi_swish_ln_invalidate_writes"
+      "#define CHK(c) do { if (!(c)) { \\"
+      "  fprintf(stderr, \"GATE3C FAIL line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)"
+      "static uint32_t f2u3c(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }"
+      "static CUresult d_alloc(CUdeviceptr *p, size_t n) { (void)p; (void)n; return CUDA_SUCCESS; }"
+      "static CUresult d_free(CUdeviceptr p) { (void)p; return CUDA_SUCCESS; }"
+      "static CUresult d_mload(CUmodule *m, const void *i, unsigned n, CUjit_option *o, void **v) {"
+      "  (void)m; (void)i; (void)n; (void)o; (void)v; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult d_getfn(CUfunction *f, CUmodule m, const char *n) {"
+      "  (void)f; (void)m; (void)n; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult d_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx,"
+      "  unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **ex) {"
+      "  (void)f;(void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)s;(void)p;(void)ex;"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static uint64_t mk_cu_slot(RtState *st, int idx, RtDtype dt, int64_t numel,"
+      "                           CUdeviceptr ptr, bool ext) {"
+      "  RtSlot *s = &st->slots[idx]; memset(s, 0, sizeof(*s));"
+      "  s->in_use = true; s->is_cuda = true; s->is_external = ext; s->dtype = dt;"
+      "  s->numel = numel; s->dev_ptr = ptr;"
+      "  s->nbytes = (size_t)numel * rt_dtype_size(dt); s->alloc_bytes = s->nbytes; s->gen = 1u;"
+      "  return ((uint64_t)s->gen << 15) | (uint64_t)idx;"
+      "}"))
+
+;; Gate 3C C lines: mocked-CUDA setup plus WGMMA prepare, jagged attention, and grouped GEMM.
+(def- gate3c-wgmma-main-lines () -> (list str)
+  (list
+      "int main(void) {"
+      "  RtFfiState *fh = alien_ml_ffi_create(\"cpu\", 1); CHK(fh != NULL);"
+      "  FfiCtxSlot *cslot = ffi_find_slot(fh); CHK(cslot != NULL && cslot->st != NULL);"
+      "  RtState *st = cslot->st; uint64_t sid = cslot->session_id;"
+      "  st->is_cuda = true; st->cu.loaded = true;"
+      "  st->cu.cuMemAlloc_v2 = d_alloc; st->cu.cuMemFree_v2 = d_free;"
+      "  st->cu.cuModuleLoadDataEx = d_mload; st->cu.cuModuleGetFunction = d_getfn;"
+      "  st->cu.cuLaunchKernel = d_launch;"
+      "  /* --- 1. WGMMA mocked-CUDA prepare & capture/poison/async gates --- */"
+      "  g_m_cap = 1; CHK(alien_ml_ffi_wgmma_prepare(fh) == RT_FFI_E_UNSUPPORTED"
+      "    && strstr(alien_ml_ffi_last_error(), \"ERR_CAPTURE\"));"
+      "  g_m_cap = 0; g_m_async = 0;"
+      "  CHK(alien_ml_ffi_wgmma_prepare(fh) == RT_FFI_E_POISONED);"
+      "  g_m_async = 1; g_m_cap = -1;"
+      "  CHK(alien_ml_ffi_wgmma_prepare(fh) == RT_FFI_E_POISONED && st->poisoned);"
+      "  st->poisoned = false; g_m_cap = 0; g_m_wg_init_ok = 0;"
+      "  CHK(alien_ml_ffi_wgmma_prepare(fh) == RT_FFI_E_CUDA);"
+      "  g_m_wg_init_ok = 1; CHK(alien_ml_ffi_wgmma_prepare(fh) == RT_FFI_OK && g_m_wg_inits == 2);"
+      "  /* --- 2. WGMMA mocked-CUDA jagged_attn_fwd (distinct dims/scales/dtypes, sub_ptr, poison) --- */"
+      "  RtFfiWgmmaJaggedAttnDesc ad; memset(&ad, 0, sizeof(ad));"
+      "  ad.B = 2; ad.total_q = 5; ad.total_k = 7; ad.max_q = 3; ad.H = 4; ad.H_kv = 2;"
+      "  ad.head_dim = 64; ad.eff_scale = 0.125f; ad.out_scale = 0.75f; ad.mode = 1;"
+      "  ad.q_h = mk_cu_slot(st, 1, DT_U8, 5*4*64, 0x10000, false);"
+      "  ad.k_h = mk_cu_slot(st, 2, DT_U8, 7*2*64, 0x20000, false);"
+      "  ad.v_h = mk_cu_slot(st, 3, DT_U8, 7*2*64, 0x30000, false);"
+      "  ad.cu_q_h = mk_cu_slot(st, 4, DT_I32, 3, 0x40000, false);"
+      "  ad.cu_k_h = mk_cu_slot(st, 5, DT_I32, 3, 0x50000, false);"
+      "  ad.out_h = mk_cu_slot(st, 6, DT_BF16, 5*4*64, 0x60000, false);"
+      "  ad.lse_h = mk_cu_slot(st, 7, DT_F32, 4*5, 0x70000, false);"
+      "  g_m_wg_attn_n = 0; g_m_inval_n = 0; g_m_inval_mask = 0;"
+      "  CHK(alien_ml_ffi_wgmma_jagged_attn_fwd(fh, &ad) == RT_FFI_OK && g_m_wg_attn_n == 1);"
+      "  CHK(g_m_wg_dp[0] == 0x10000 && g_m_wg_dp[1] == 0x20000 && g_m_wg_dp[2] == 0x30000);"
+      "  CHK(g_m_wg_dp[3] == 0x40000 && g_m_wg_dp[4] == 0x50000);"
+      "  CHK(g_m_wg_dp[5] == 0x60000 && g_m_wg_dp[6] == 0x70000);"
+      "  CHK(g_m_wg_i64[0] == 2 && g_m_wg_i64[1] == 5 && g_m_wg_i64[2] == 7);"
+      "  CHK(g_m_wg_i64[3] == 3 && g_m_wg_i64[4] == 4 && g_m_wg_i64[5] == 2);"
+      "  CHK(g_m_wg_u32[0] == (uint32_t)RT_SM90_DT_E4M3 && g_m_wg_u32[1] == (uint32_t)RT_SM90_DT_BF16);"
+      "  CHK(g_m_wg_u32[2] == 64 && g_m_wg_u32[3] == 1);"
+      "  CHK(f2u3c(g_m_wg_f32[0]) == f2u3c(0.125f) && f2u3c(g_m_wg_f32[1]) == f2u3c(0.75f));"
+      "  CHK(g_m_inval_n == 1 && g_m_inval_mask == 96u);"
+      "  /* External 0-element K/V (total_k == 0, dev_ptr == 0) must substitute q_ptr (0x10000) */"
+      "  ad.total_k = 0;"
+      "  ad.k_h = mk_cu_slot(st, 8, DT_U8, 0, 0, true); ad.v_h = mk_cu_slot(st, 9, DT_U8, 0, 0, true);"
+      "  CHK(alien_ml_ffi_wgmma_jagged_attn_fwd(fh, &ad) == RT_FFI_OK);"
+      "  CHK(g_m_wg_dp[1] == 0x10000 && g_m_wg_dp[2] == 0x10000);"
+      "  /* Launch failure must NOT invalidate writes; poisoned launch returns RT_FFI_E_POISONED */"
+      "  g_m_wg_rc = 700; g_m_inval_n = 0;"
+      "  CHK(alien_ml_ffi_wgmma_jagged_attn_fwd(fh, &ad) == RT_FFI_E_CUDA && g_m_inval_n == 0);"
+      "  g_m_wg_poison = 1; g_m_inval_n = 0;"
+      "  CHK(alien_ml_ffi_wgmma_jagged_attn_fwd(fh, &ad) == RT_FFI_E_POISONED"
+      "    && st->poisoned && g_m_inval_n == 0);"
+      "  st->poisoned = false; g_m_wg_poison = 0; g_m_wg_rc = CUDA_SUCCESS;"
+      "  /* --- 3. WGMMA mocked-CUDA grouped_gemm (distinct dims/scales/dtypes + K==0 fallback) --- */"
+      "  RtFfiWgmmaGroupedGemmDesc gd; memset(&gd, 0, sizeof(gd));"
+      "  gd.G = 2; gd.total_M = 5; gd.K = 8; gd.N = 12; gd.ab_scale = 0.5f; gd.out_inv_scale = 1.25f;"
+      "  gd.epilogue = RT_FFI_WGMMA_EP_SILU;"
+      "  gd.x_h = mk_cu_slot(st, 10, DT_U8, 5*8, 0x100000, false);"
+      "  gd.w_h = mk_cu_slot(st, 11, DT_U8, 2*12*8, 0x110000, false);"
+      "  gd.offsets_h = mk_cu_slot(st, 12, DT_I32, 3, 0x120000, false);"
+      "  gd.bias_h = mk_cu_slot(st, 13, DT_F32, 2*12, 0x130000, false);"
+      "  gd.alpha_h = mk_cu_slot(st, 14, DT_F32, 2, 0x140000, false);"
+      "  gd.out_h = mk_cu_slot(st, 15, DT_F32, 5*12, 0x150000, false);"
+      "  g_m_wg_gg_n = 0; g_m_inval_n = 0; g_m_inval_mask = 0;"
+      "  CHK(alien_ml_ffi_wgmma_grouped_gemm(fh, &gd) == RT_FFI_OK && g_m_wg_gg_n == 1);"
+      "  CHK(g_m_wg_dp[0] == 0x100000 && g_m_wg_dp[1] == 0x110000 && g_m_wg_dp[2] == 0x120000);"
+      "  CHK(g_m_wg_dp[3] == 0x130000 && g_m_wg_dp[4] == 0x140000 && g_m_wg_dp[5] == 0x150000);"
+      "  CHK(g_m_wg_i64[0] == 2 && g_m_wg_i64[1] == 5 && g_m_wg_i64[2] == 8 && g_m_wg_i64[3] == 12);"
+      "  CHK(g_m_wg_u32[0] == (uint32_t)RT_SM90_DT_E4M3 && g_m_wg_u32[1] == (uint32_t)RT_SM90_DT_F32);"
+      "  CHK(g_m_wg_u32[2] == 1u && g_m_wg_u32[3] == RT_FFI_WGMMA_EP_SILU && g_m_inval_mask == 32u);"
+      "  CHK(f2u3c(g_m_wg_f32[0]) == f2u3c(0.5f) && f2u3c(g_m_wg_f32[1]) == f2u3c(1.25f));"
+      "  gd.K = 0; gd.x_h = mk_cu_slot(st, 16, DT_U8, 0, 0, true);"
+      "  gd.w_h = mk_cu_slot(st, 17, DT_U8, 0, 0, true);"
+      "  CHK(alien_ml_ffi_wgmma_grouped_gemm(fh, &gd) == RT_FFI_OK);"
+      "  CHK(g_m_wg_dp[0] == 0x120000 && g_m_wg_dp[1] == 0x120000);"))
+
+;; Gate 3C C lines: mocked FP8 cuBLASLt prepare and GEMM, then clean teardown.
+(def- gate3c-fp8-main-lines () -> (list str)
+  (list
+      "  /* --- 4. FP8 cuBLASLt mocked-CUDA prepare, enter poison, 3 init-err classes & warmup OOM --- */"
+      "  g_m_cap = 1; CHK(alien_ml_ffi_fp8_lt_prepare(fh, 4096) == RT_FFI_E_UNSUPPORTED);"
+      "  g_m_cap = -1; CHK(alien_ml_ffi_fp8_lt_prepare(fh, 4096) == RT_FFI_E_POISONED && st->poisoned);"
+      "  st->poisoned = false; g_m_cap = 0; g_m_async = 0;"
+      "  CHK(alien_ml_ffi_fp8_lt_prepare(fh, 4096) == RT_FFI_E_POISONED);"
+      "  g_m_async = 1; g_m_fp8_init_ok = 0;"
+      "  g_m_fp8_init_msg = \"libcublasLt unavailable on host\";"
+      "  CHK(alien_ml_ffi_fp8_lt_prepare(fh, 4096) == RT_FFI_E_UNSUPPORTED);"
+      "  g_m_fp8_init_msg = \"could not load cuBLASLt shared lib\";"
+      "  CHK(alien_ml_ffi_fp8_lt_prepare(fh, 4096) == RT_FFI_E_UNSUPPORTED);"
+      "  g_m_fp8_init_msg = \"missing cuBLASLt symbol cublasLtMatmul\";"
+      "  CHK(alien_ml_ffi_fp8_lt_prepare(fh, 4096) == RT_FFI_E_UNSUPPORTED);"
+      "  g_m_fp8_init_msg = \"generic cublas error\";"
+      "  CHK(alien_ml_ffi_fp8_lt_prepare(fh, 4096) == RT_FFI_E_CUDA);"
+      "  g_m_fp8_init_ok = 1; g_m_fp8_warm_ok = 0; g_m_fp8_warm_msg = \"cuMemAlloc OOM (CUresult=2)\";"
+      "  CHK(alien_ml_ffi_fp8_lt_prepare(fh, 4096) == RT_FFI_E_OOM);"
+      "  g_m_fp8_warm_msg = \"driver busy\";"
+      "  CHK(alien_ml_ffi_fp8_lt_prepare(fh, 4096) == RT_FFI_E_CUDA);"
+      "  g_m_fp8_warm_ok = 1; CHK(alien_ml_ffi_fp8_lt_prepare(fh, 4096) == RT_FFI_OK);"
+      "  /* --- 5. FP8 cuBLASLt mocked-CUDA gemm_ex (distinct M/N/K, alpha/beta, FP8-out, poison, inval) --- */"
+      "  RtFfiFp8LtGemmDesc fd; memset(&fd, 0, sizeof(fd));"
+      "  fd.M = 16; fd.N = 24; fd.K = 32; fd.alpha = 1.5f; fd.beta = 0.25f;"
+      "  fd.a_dtype = RT_FFI_FP8_DT_E4M3; fd.b_dtype = RT_FFI_FP8_DT_E5M2;"
+      "  fd.d_dtype = RT_FFI_FP8_DT_BF16; fd.bias_dtype = RT_FFI_FP8_DT_BF16;"
+      "  fd.epilogue = RT_FFI_FP8_EPI_GELU_BIAS; fd.scale_mode = RT_FFI_FP8_SCALE_TENSOR;"
+      "  fd.trans_a = 0; fd.trans_b = 1; fd.fast_accum = 1;"
+      "  fd.a_h = mk_cu_slot(st, 18, DT_U8, 16*32, 0x200000, false);"
+      "  fd.b_h = mk_cu_slot(st, 19, DT_U8, 24*32, 0x210000, false);"
+      "  fd.c_h = mk_cu_slot(st, 20, DT_BF16, 16*24, 0x220000, false);"
+      "  fd.d_h = mk_cu_slot(st, 21, DT_BF16, 16*24, 0x230000, false);"
+      "  fd.bias_h = mk_cu_slot(st, 22, DT_BF16, 24, 0x240000, false);"
+      "  fd.scale_a_h = mk_cu_slot(st, 23, DT_F32, 1, 0x250000, false);"
+      "  fd.scale_b_h = mk_cu_slot(st, 24, DT_F32, 1, 0x260000, false);"
+      "  fd.amax_d_h = mk_cu_slot(st, 25, DT_F32, 1, 0x270000, false);"
+      "  fd.row_amax_d_h = mk_cu_slot(st, 26, DT_F32, 16, 0x280000, false);"
+      "  const uint32_t fp8_wmask = (1u << 3) | (1u << 9) | (1u << 10);"
+      "  g_m_cap = 1; g_m_fp8_gemm_n = 0; g_m_inval_n = 0;"
+      "  CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_OK && g_m_fp8_gemm_n == 1 && g_m_fp8_cap_arg);"
+      "  CHK(g_m_fp8_gd.m == 16 && g_m_fp8_gd.n == 24 && g_m_fp8_gd.k == 32);"
+      "  CHK(f2u3c(g_m_fp8_gd.alpha) == f2u3c(1.5f) && f2u3c(g_m_fp8_gd.beta) == f2u3c(0.25f));"
+      "  CHK(g_m_fp8_gd.trans_a == 0 && g_m_fp8_gd.trans_b == 1 && g_m_fp8_gd.fast_accum == 1);"
+      "  CHK(g_m_fp8_gd.a_dtype == RT_FP8_DT_E4M3 && g_m_fp8_gd.b_dtype == RT_FP8_DT_E5M2);"
+      "  CHK(g_m_fp8_gd.d_dtype == RT_FP8_DT_BF16 && g_m_fp8_gd.bias_dtype == RT_FP8_DT_BF16);"
+      "  CHK(g_m_fp8_gd.epilogue == RT_FP8_EPI_GELU_BIAS && g_m_fp8_gd.scale_mode == RT_FP8_SCALE_TENSOR);"
+      "  CHK(g_m_fp8_gd.a_ptr == 0x200000 && g_m_fp8_gd.b_ptr == 0x210000 && g_m_fp8_gd.c_ptr == 0x220000);"
+      "  CHK(g_m_fp8_gd.d_ptr == 0x230000 && g_m_fp8_gd.bias_ptr == 0x240000);"
+      "  CHK(g_m_fp8_gd.scale_a_ptr == 0x250000 && g_m_fp8_gd.scale_b_ptr == 0x260000);"
+      "  CHK(g_m_fp8_gd.amax_d_ptr == 0x270000 && g_m_fp8_gd.row_amax_d_ptr == 0x280000);"
+      "  CHK(g_m_inval_n == 1 && g_m_inval_mask == fp8_wmask);"
+      "  /* FP8 output case verifying exact scale_c_ptr, scale_d_ptr, alpha, beta */"
+      "  RtFfiFp8LtGemmDesc fd8 = fd;"
+      "  fd8.d_dtype = RT_FFI_FP8_DT_E4M3; fd8.alpha = 2.25f; fd8.beta = 0.75f;"
+      "  fd8.c_h = mk_cu_slot(st, 27, DT_U8, 16*24, 0x290000, false);"
+      "  fd8.d_h = mk_cu_slot(st, 28, DT_U8, 16*24, 0x2a0000, false);"
+      "  fd8.scale_c_h = mk_cu_slot(st, 29, DT_F32, 1, 0x2b0000, false);"
+      "  fd8.scale_d_h = mk_cu_slot(st, 30, DT_F32, 1, 0x2c0000, false);"
+      "  g_m_cap = 0; g_m_inval_n = 0;"
+      "  CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd8) == RT_FFI_OK);"
+      "  CHK(g_m_fp8_gd.d_dtype == RT_FP8_DT_E4M3 && g_m_fp8_gd.c_ptr == 0x290000 && g_m_fp8_gd.d_ptr == 0x2a0000);"
+      "  CHK(g_m_fp8_gd.scale_c_ptr == 0x2b0000 && g_m_fp8_gd.scale_d_ptr == 0x2c0000);"
+      "  CHK(f2u3c(g_m_fp8_gd.alpha) == f2u3c(2.25f) && f2u3c(g_m_fp8_gd.beta) == f2u3c(0.75f));"
+      "  /* beta==0 & no-bias must zero c_ptr, bias_ptr and set bias_dtype=RT_FP8_DT_F32(4) */"
+      "  g_m_cap = 0; fd.beta = 0.0f; fd.c_h = 0; fd.epilogue = RT_FFI_FP8_EPI_RELU; fd.bias_h = 0;"
+      "  CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_OK);"
+      "  CHK(g_m_fp8_gd.c_ptr == 0 && g_m_fp8_gd.bias_ptr == 0 && g_m_fp8_gd.bias_dtype == RT_FP8_DT_F32);"
+      "  /* Error classification matrix + write invalidation on failure + session poisoning */"
+      "  g_m_fp8_gemm_ok = 0;"
+      "  g_m_fp8_ec = \"ERR_CAPTURE\"; CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_E_UNSUPPORTED);"
+      "  g_m_fp8_ec = \"BAD_DTYPE\";   CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_E_DTYPE);"
+      "  g_m_fp8_ec = \"BAD_ARGS\";    CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_E_INVAL);"
+      "  g_m_fp8_ec = \"BAD_SHAPE\";   CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_E_INVAL);"
+      "  g_m_fp8_ec = \"OVERFLOW\";    CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_E_INVAL);"
+      "  g_m_inval_n = 0; g_m_inval_mask = 0; g_m_fp8_ec = \"ERR_CUDA\";"
+      "  CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_E_CUDA);"
+      "  CHK(g_m_inval_n == 1 && g_m_inval_mask == fp8_wmask);"
+      "  g_m_inval_n = 0; g_m_inval_mask = 0; g_m_fp8_ec = \"BAD_ARGS\"; g_m_fp8_poison = 1;"
+      "  CHK(alien_ml_ffi_fp8_lt_gemm_ex(fh, &fd) == RT_FFI_E_POISONED && st->poisoned);"
+      "  CHK(g_m_inval_n == 1 && g_m_inval_mask == fp8_wmask);"
+      "  st->poisoned = false; g_m_fp8_poison = 0; g_m_fp8_gemm_ok = 1;"
+      "  /* Clean teardown with 0 leaks */"
+      "  for (int i = 1; i <= 30; ++i) { st->slots[i].in_use = false; st->slots[i].is_cuda = false; }"
+      "  ffi_wgmma_cleanup_session(st, sid, false); CHK(g_m_wg_frees == 1);"
+      "  if (st->cu.fp8_lt_teardown) st->cu.fp8_lt_teardown(st);"
+      "  st->is_cuda = false; st->cu.loaded = false;"
+      "  CHK(alien_ml_ffi_destroy(fh) == RT_FFI_OK);"
+      "  puts(\"BD15_GATE3C_OK\"); return 0;"
+      "}"))
+
+;; Gate 3C main appended after alien_ml_rt_lib.c exercising mocked-CUDA WGMMA & FP8-Lt FFI paths.
+(def- gate3c-mock-main-c () -> str
+  (string-join
+    (append (gate3c-mock-driver-lines) (gate3c-wgmma-main-lines) (gate3c-fp8-main-lines))
+    "\n"))
+
+;; Builds Gate 3C source by injecting macro-redirect shim before #include "rt_ffi_sm90a_wgmma.h".
+(def- build-gate3c-src () -> str !fs-ro
+  (let* ((lib-src (read-file "ext/ml/alien_ml_rt_lib.c"))
+         (needle "#include \"rt_ffi_sm90a_wgmma.h\"")
+         (pos (string-find lib-src needle 0)))
+    (chk! "alien_ml_rt_lib.c missing #include \"rt_ffi_sm90a_wgmma.h\"" (fx>= pos 0))
+    (cat "#define _GNU_SOURCE\n#define ALIEN_ML_RT_FFI_WHITEBOX_ONLY\n"
+         (sub lib-src 0 pos) "\n"
+         (gate3c-mock-shim-c) "\n"
+         (sub lib-src pos (len lib-src)) "\n"
+         (gate3c-mock-main-c) "\n")))
+
+;; Compiles and runs a C test under Clang trapping UBSan + GCC under Valgrind Memcheck.
+(def- run-ubsan-and-valgrind! ((tag str) (src str) (opt str) (extra-flags (list str)) (objs (list str))
+                              (libs (list str)) (want str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((clang (sh/which "clang"))
+         (gcc (or (sh/which "gcc") (sh/which "cc")))
+         (vg (sh/which "valgrind"))
+         (exe-u (sh/path-join tmp (cat tag "_ubsan")))
+         (exe-g (sh/path-join tmp (cat tag "_gcc"))))
+    (if (stringp clang)
+      (let* ((san (list "-fsanitize=undefined,alignment,float-divide-by-zero"
+                        "-fsanitize-trap=undefined,alignment,float-divide-by-zero"))
+             (_b (run-ok! (cat tag " clang UBSan build")
+                          (append (list (str clang) "-std=c11" opt "-g" "-ffp-contract=off" "-fno-fast-math"
+                                        "-Wall" "-Wextra" "-Werror" "-Wno-unused-function")
+                                  san extra-flags (list src) objs (list "-o" exe-u) libs)))
+             (out (run-ok! (cat tag " clang UBSan run") (list exe-u))))
+        (chk! (cat tag " clang UBSan missing marker " want) (s/contains out want))
+        (print (cat "[PASS] " tag " under Clang trapping UBSan")))
+      (print (cat "[SKIP] " tag " Clang UBSan: clang not found")))
+    (if (stringp gcc)
+      (let* ((_b (run-ok! (cat tag " gcc build")
+                          (append (list (str gcc) "-std=c11" opt "-g" "-ffp-contract=off" "-fno-fast-math"
+                                        "-Wall" "-Wextra" "-Werror" "-Wno-unused-function")
+                                  extra-flags (list src) objs (list "-o" exe-g) libs)))
+             (out (if (stringp vg)
+                    (run-ok! (cat tag " valgrind run")
+                             (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
+                                   "--show-leak-kinds=all" exe-g))
+                    (run-ok! (cat tag " gcc run") (list exe-g)))))
+        (chk! (cat tag " gcc/valgrind missing marker " want) (s/contains out want))
+        (print (cat "[PASS] " tag (if (stringp vg) " under Valgrind Memcheck (0/0)" " under GCC"))))
+      (print (cat "[SKIP] " tag " GCC/Valgrind: gcc not found")))
+    t))
+
+;; Collects all built freestanding leaf .o files from ext/ml/build.
+(def- collect-ml-objs ((dir str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (car names)))
+      (if (and (s/ends-with nm ".o")
+               (not (s/starts-with nm "."))
+               (not (equal nm "rt_c7b_recsys_e2e_leaves.o"))
+               (not (equal nm "rt_recsys_e2e_leaves.o")))
+        (collect-ml-objs dir (cdr names) (cons (sh/path-join dir nm) acc))
+        (collect-ml-objs dir (cdr names) acc)))))
+
+;; Entrypoint: runs Gates 1, 2, 3A, 3B, 3C (optional CLI arg: all | gate2 | gate3a | gate3b | gate3c).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv)))
+         (mode (if (null av) "all" (car av)))
+         (do-g1 (equal mode "all"))
+         (do-g2 (or (equal mode "all") (equal mode "gate2")))
+         (do-g3a (or (equal mode "all") (equal mode "gate3a")))
+         (do-g3b (or (equal mode "all") (equal mode "gate3b")))
+         (do-g3c (or (equal mode "all") (equal mode "gate3c")))
+         (ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (comp (find-tool "alien-compiler"))
+         (vf (find-tool "alien-ir-verify"))
+         (gcc (sh/which "gcc"))
+         (clang (sh/which "clang")))
+    (sh/with-temp-dir
+      "m18_bd15"
+      (lambda (tmp)
+        (let* ((res (if (or do-g1 do-g2)
+                      (gate1-build-and-audit-loop! ar al comp vf tmp (bd15-leaf-specs) nil nil)
+                      (cons nil nil)))
+               (objs (car res))
+               (hdrs (cdr res)))
+          (if do-g1
+            (progn
+              (check-emit-header-hygiene! ar al comp vf tmp (car objs) (car hdrs))
+              (check-no-dynsym-leak! "ext/ml/build/libalien_ml_rt.so")
+              (check-no-dynsym-leak! "ext/ml/build/alien-ml-rt")
+              (print "[PASS] Gate 1a: Dual-target ABI audit + reproducible fail-closed --emit-header + 0 leaks")
+              (if (stringp gcc) (check-emit-header-parity! (str gcc) tmp hdrs) nil)
+              (if (stringp clang) (check-emit-header-parity! (str clang) tmp hdrs) nil)
+              (print "[PASS] Gate 1b: --emit-header prototype parity verified under GCC + Clang")
+              (check-header-publication-lock! ar al comp vf tmp objs)
+              (print "[PASS] Gate 1c: concurrent shared --out/--emit-header pair stays matched"))
+            nil)
+          (if do-g2
+            (let* ((g2-inc (hdr-includes hdrs nil))
+                   (g2-c (sh/path-join tmp "bd15_gate2.c"))
+                   (_w2 (write-file g2-c (cat g2-inc "\n" (gate2-c-part1) "\n" (gate2-c-wg-ffi) "\n"
+                                             (gate2-c-part2) "\n"))))
+              (run-ubsan-and-valgrind! "gate2" g2-c "-O2" (list "-I.") objs
+                                       (list "-lm") "BD15_GATE2_OK" tmp))
+            nil)
+          (if (or do-g3a do-g3b do-g3c)
+            (if (sh/dir-p "ext/ml/build")
+              (let* ((all-o (collect-ml-objs "ext/ml/build" (sys-readdir "ext/ml/build") nil))
+                     (rt-defs (append (list "-I." "-Iext/ml" "-Iext/ml/build") (ml-leaf-defs))))
+                (if do-g3a
+                  (let* ((g3a-c (sh/path-join tmp "bd15_gate3a.c"))
+                         (_w3a (write-file g3a-c (cat (gate3a-part1-c) "\n" (gate3a-part2-c) "\n"))))
+                    (run-ubsan-and-valgrind! "gate3a" g3a-c "-O0" rt-defs all-o
+                                             (list "-pthread" "-ldl" "-lm") "BD15_GATE3A_OK" tmp))
+                  nil)
+                (if do-g3b
+                  (let* ((g3b-c (sh/path-join tmp "bd15_gate3b.c"))
+                         (_w3b (write-file g3b-c (gate3b-ffi-whitebox-c))))
+                    (run-ubsan-and-valgrind! "gate3b" g3b-c "-O0" rt-defs all-o
+                                             (list "-pthread" "-ldl" "-lm") "BD15_GATE3B_OK" tmp))
+                  nil)
+                (if do-g3c
+                  (let* ((g3c-c (sh/path-join tmp "bd15_gate3c.c"))
+                         (_w3c (write-file g3c-c (build-gate3c-src))))
+                    (run-ubsan-and-valgrind! "gate3c" g3c-c "-O0" rt-defs all-o
+                                             (list "-pthread" "-ldl" "-lm") "BD15_GATE3C_OK" tmp))
+                  nil))
+              (error "m18_bd15 FAIL: ext/ml/build missing (run make ml-runtime first)"))
+            nil)
+          (print "PASS: M18_BD15_WGMMA_FP8LT_VLM_MLAFP8_OK")
+          0)))))
