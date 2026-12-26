@@ -5074,7 +5074,7 @@ verify-crypto-mutants: build/alien-compiler build/alien build/alien-lean build/a
 #   1. All 33 bench/verify/crypto/*.lean files + 2 shared preludes via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
 #      + 10 hand-edited provenance negatives and 11 live extraction drift checks (`check-{mldsa,p256,crypto,aes-poly,
 #      chacha-ghash,tls-quic,tls-sansio,noise,slhdsa,asn1-der,quic-ku}-extraction.aln --check`)
-#      + 80 live source mutation checks across all 14 extracted outputs (FAILS without lean).
+#      + 100 live source mutation checks across all 14 extracted outputs (FAILS without lean).
 #   2. `tests/run_pkg_test.aln crypto` (14 zero-cap compiles + crypto, scalar25519, ML-KEM, ML-DSA,
 #      HPKE/X-Wing, JWKS, P-256 fast path, crypto_safe, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and
 #      SHA-512 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
