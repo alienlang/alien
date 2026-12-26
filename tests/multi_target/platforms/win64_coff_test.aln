@@ -7,7 +7,7 @@
 (import sh :as sh)
 (import str :as s)
 (import runner_fixtures :only (count-substr-from has-substr-p))
-(import mt_test_helpers :only (exec-argv exec-sh hex-nib seh-epi-pops-p seh-starts-rec-p
+(import mt_test_helpers :only (exec-argv exec-sh first-exe mingw-import-libs wine-run hex-nib seh-epi-pops-p seh-starts-rec-p
                                seh-strip-comment seh-wr-rbp-p seh-wr-rsp-p tally3-check
                                tally3-skip text-after))
 
@@ -715,7 +715,9 @@
          (body (w4-seh-check (w4-seh-fake-dis) (w4-seh-fake-unw 1 "        0x01: PUSH_NONVOL reg=RBX\n")))
          (sem (w4-seh-check (w4-seh-fake-dis) (w4-seh-fake-unw 2 "        0x01: PUSH_NONVOL reg=RBX\n")))
          (st1 (tally3-check st "win64 SEH checker self-test: correct record passes, missing/partial/wrong records fail"
-                (and (null (nth 0 good)) (fx= (nth 2 good) 1)
+                (and (seh-wr-rsp-p "popq\t%rax") (seh-wr-rsp-p "popfq") (seh-wr-rsp-p "popcntq\t%rax, %rsp")
+                     (not (seh-wr-rsp-p "popcntq\t%rax, %rax"))
+                     (null (nth 0 good)) (fx= (nth 2 good) 1)
                      (pairp (nth 0 norec)) (pairp (nth 0 body)) (pairp (nth 0 sem)))))
          (src-obj (cat dir "/win_seh.obj"))
          (lib-obj (cat dir "/win_lib.obj"))
@@ -1507,10 +1509,10 @@
          (a-zero (w4-compiler-call "xa-obj-coff-encode-uop" "((alloc 8 0) nil nil)"))
          (r-ovf (w4-compiler-call "xa-obj-coff-emit"
                   (cat "((\"x86-64\" \"windows\" \"coff64\" nil \"\" 0 0 "
-                       "(232 0 0 0 0 195) nil 0 ((1 x64-rel32 ext \"ext_fn\" 2147483648 5)) nil nil nil (\"ext_fn\")))")))
+                       "(232 0 0 0 0 195) nil 0 ((1 x64-plt32 ext \"ext_fn\" 2147483648 5)) nil nil nil (\"ext_fn\")))")))
          (r-neg (w4-compiler-call "xa-obj-coff-emit"
                   (cat "((\"x86-64\" \"windows\" \"coff64\" nil \"\" 0 0 "
-                       "(232 0 0 0 0 195) nil 0 ((1 x64-rel32 ext \"ext_fn\" -2147483649 5)) nil nil nil (\"ext_fn\")))")))
+                       "(232 0 0 0 0 195) nil 0 ((1 x64-plt32 ext \"ext_fn\" -2147483649 5)) nil nil nil (\"ext_fn\")))")))
          (st1 (tally3-check st "win64 COFF bounds: valid save-xmm128 disp=32 encodes scaled=2"
                 (and (fx= (nth 0 u-ok) 0) (has-substr-p (nth 1 u-ok) "(2 26632)"))))
          (st2 (tally3-check st1 "win64 COFF bounds: unaligned/negative save-xmm128 disp fails closed"
@@ -1522,6 +1524,94 @@
     (tally3-check st3 "win64 COFF bounds: overflowing 32-bit .text REL32 addend fails closed"
       (and (not (fx= (nth 0 r-ovf) 0)) (has-substr-p (nth 2 r-ovf) "32-bit relocation addend out of range")
            (not (fx= (nth 0 r-neg) 0)) (has-substr-p (nth 2 r-neg) "32-bit relocation addend out of range")))))
+
+;; Emit a 12-byte one-function COFF object with the given .text relocations and prologue ops (prolog size 5).
+(def w4-emit-fn ((rels str) (ops str)) -> (list any) !exec
+  (w4-compiler-call "xa-obj-coff-emit"
+    (cat "((\"x86-64\" \"windows\" \"coff64\" nil \"\" 0 0 (232 0 0 0 0 195 144 144 144 144 144 144) nil 0 (" rels
+      ") nil ((\"f\" text 0 6 func)) ((\"f\" text 0 6 func)) (\"ext_fn\") ((\"f\" 0 6 5 (" ops ")))))")))
+
+;; True when compiler result r failed with a message containing want.
+(def w4-rejects-p ((r (list any)) (want str)) -> bool
+  (and (not (fx= (nth 0 r) 0)) (has-substr-p (nth 2 r) want)))
+
+;; Malformed emitter input must fail closed instead of producing an object: an unknown unwind op, prologue ops whose code
+;; offsets decrease (the unwinder would replay them in the wrong order), and an unknown .text relocation kind.
+(def w4-test-coff-fail-closed ((st (list i64))) -> (list i64) (!io !exec)
+  (let* ((ops "(push-nonvol 1 3) (alloc 5 8) (alloc 5 8)")
+         (plt "(1 x64-plt32 ext \"ext_fn\" 0 5)")
+         (order "Win64 unwind prolog exceeds UNWIND_INFO limits")
+         (st1 (tally3-check st "win64 COFF fail-closed control: ordered ops (equal offsets allowed), x64-plt32 and x64-pc32 are accepted"
+                (and (fx= (nth 0 (w4-emit-fn plt ops)) 0)
+                     (fx= (nth 0 (w4-emit-fn "(1 x64-pc32 ext \"ext_fn\" 0 5)" ops)) 0))))
+         (st2 (tally3-check st1 "win64 COFF fail-closed: an unknown unwind op is rejected, not dropped"
+                (and (w4-rejects-p (w4-emit-fn plt "(bogus 5 1)") "unknown Win64 unwind op: bogus")
+                     (w4-rejects-p (w4-emit-fn plt "(push-nonvol 1 3) (bogus 5 1)") "unknown Win64 unwind op: bogus"))))
+         (st3 (tally3-check st2 "win64 COFF fail-closed: decreasing, negative and past-prolog unwind code offsets are rejected"
+                (and (w4-rejects-p (w4-emit-fn plt "(push-nonvol 5 3) (alloc 1 8)") order)
+                     (w4-rejects-p (w4-emit-fn plt "(push-nonvol -1 3)") order)
+                     (w4-rejects-p (w4-emit-fn plt "(push-nonvol 6 3)") order)))))
+    (tally3-check st3 "win64 COFF fail-closed: an unknown .text relocation kind is rejected (local and external targets)"
+      (and (w4-rejects-p (w4-emit-fn "(1 x64-bogus ext \"ext_fn\" 0 5)" ops) "unsupported .text reloc kind: x64-bogus")
+           (w4-rejects-p (w4-emit-fn "(1 a64-call26 text \"f\" 0 5)" ops) "unsupported .text reloc kind: a64-call26")))))
+
+;; A Win64 `--lib --otel` object always roots alien_otel_after_fork, whose TC lookup must use TlsGetValue: no Windows import
+;; library defines pthread_getspecific, so every such object used to fail to link.
+(def w4-test-win64-otel-lib ((st (list i64)) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/otel_lib.aln"))
+         (obj (cat dir "/otel_lib.obj"))
+         (_w (write-file src "(def add2 ((x i64)) -> i64 (+ x 2))\n(export-c \"al_add2\" add2 ((x i64)) -> i64)\n"))
+         (c (exec-argv (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "--lib" "--otel" "--file" src "--out-obj" obj)))
+         (o (if (fx= (nth 0 c) 0) (read-file obj) "")))
+    (tally3-check st "win64 COFF: --lib --otel imports TlsGetValue and no pthread_* symbol"
+      (and (has-substr-p o "alien_otel_after_fork") (has-substr-p o "TlsGetValue") (not (has-substr-p o "pthread_"))))))
+
+;; Host program of the DLL test. It fills three TLS slots before the DLL allocates its own, so a lookup of a wrong slot
+;; would return a value that is not a thread context, then reports (alien_otel_after_fork result, GetLastError) with the
+;; last error preset to 1234 (TlsGetValue itself clears it) in each state: library not initialized, initialized but thread
+;; not attached, attached by a call, detached, attached again, detached again, shut down.
+(def w4-otel-host-src () -> str
+  (cat "(extern-c tls-alloc \"TlsAlloc\" () -> u32)\n(extern-c tls-set \"TlsSetValue\" ((i u32) (v c-ptr)) -> i32)\n"
+       "(extern-c tls-get \"TlsGetValue\" ((i u32)) -> c-ptr)\n(extern-c set-err \"SetLastError\" ((e u32)) -> void)\n"
+       "(extern-c get-err \"GetLastError\" () -> u32)\n(extern-c after-fork \"d_alien_otel_after_fork\" () -> i64)\n"
+       "(extern-c dll-init \"d_alien_lib_init\" () -> i64)\n(extern-c detach \"d_alien_lib_thread_detach\" () -> i64)\n"
+       "(extern-c shutdown \"d_alien_lib_shutdown\" () -> i64)\n(extern-c add2 \"al_add2\" ((x i64)) -> i64)\n"
+       "(def slot (v) !ffi (let* ((i (tls-alloc)) (_ (tls-set i v))) i))\n"
+       "(def probe () !ffi (let* ((_ (set-err 1234)) (r (after-fork)) (e (get-err))) (list r e)))\n"
+       "(def main () (!io !ffi)\n"
+       "  (let* ((a (slot 4097)) (b (slot 4098)) (c (slot 4099)) (_p0 (print (probe)))\n"
+       "         (i (dll-init)) (_p1 (print (cons i (probe)))) (r (add2 40)) (_p2 (print (cons r (probe))))\n"
+       "         (d (detach)) (_p3 (print (cons d (probe)))) (r2 (add2 5)) (_p4 (print (cons r2 (probe))))\n"
+       "         (d2 (detach)) (_p5 (print (cons d2 (probe)))) (s (shutdown)) (_p6 (print (cons s (probe)))))\n"
+       "    (print (list (tls-get a) (tls-get b) (tls-get c)))\n    0))\n"))
+
+;; Load a `--lib --otel` DLL into a separate Alien executable under Wine and check the TLS lookup of alien_otel_after_fork
+;; over the whole attach / detach lifecycle: -1 without an attached thread, -3 (no tracer) with one.
+(def w4-test-otel-dll-live ((st (list i64)) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((label "win64 DLL live: alien_otel_after_fork TLS lifecycle and GetLastError under wine")
+         (wine (first-exe (list (sh/getenv "WINE") (sh/which "wine"))))
+         (ld (w4-find-tool (list "x86_64-w64-mingw32-ld")))
+         (libs (mingw-import-libs (w4-find-tool (list "x86_64-w64-mingw32-gcc")) (list "kernel32" "ws2_32" "bcrypt") nil))
+         (why (cond ((equal wine "") "wine") ((equal ld "") "x86_64-w64-mingw32-ld") ((null libs) "mingw import libraries") (t ""))))
+    (if (not (equal why ""))
+      (tally3-skip st label why)
+      (let* ((src (cat dir "/dll_lib.aln")) (obj (cat dir "/dll_lib.obj")) (dll (cat dir "/dll_lib.dll")) (imp (cat dir "/dll_lib.a"))
+             (hsrc (cat dir "/dll_host.aln")) (hobj (cat dir "/dll_host.obj")) (exe (cat dir "/dll_host.exe"))
+             (_w (write-file src "(def add2 ((x i64)) -> i64 (+ x 2))\n(export-c \"al_add2\" add2 ((x i64)) -> i64)\n"))
+             (_h (write-file hsrc (w4-otel-host-src)))
+             (win "x86-64-pc-windows-msvc")
+             (c1 (exec-argv (list "./build/alien" "--target" win "--lib" "--otel" "--lib-prefix" "d_" "--file" src "--out-obj" obj)))
+             (c2 (exec-argv (list "./build/alien" "--target" win "--file" hsrc "--out-obj" hobj)))
+             ;; alien_abi_version always returns 1, which is what a DLL entry point returns to report success.
+             (k1 (exec-argv (append (list ld "-shared" "-e" "d_alien_abi_version" "--out-implib" imp "-o" dll obj) libs)))
+             (k2 (exec-argv (append (list ld "-e" "main" "--subsystem" "console" "-o" exe hobj imp) libs)))
+             (r (wine-run wine dir exe))
+             (want (cat "(-1 1234)\n(0 -1 1234)\n(42 -3 1234)\n(0 -1 1234)\n(7 -3 1234)\n(0 -1 1234)\n(0 -1 1234)\n"
+                        "(4097 4098 4099)\n"))
+             (ok (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0) (fx= (nth 0 k1) 0) (fx= (nth 0 k2) 0) (fx= (nth 0 r) 0)
+                      (equal (nth 1 r) want)))
+             (_ (if ok nil (print (cat "    " (nth 2 c1) (nth 2 c2) (nth 2 k1) (nth 2 k2) "rc=" (str (nth 0 r)) " " (nth 1 r) (nth 2 r))))))
+        (tally3-check st label ok)))))
 
 ;; Entrypoint running all W4 Win64 COFF, tc-r15, and SysV FFI v2 verification suites.
 (def xa-cli-main () (!io !fs !fs-ro !exec !try)
@@ -1542,7 +1632,10 @@
              (st10 (w4-test-win64-pal-threads st9 dir))
              (st10b (w4-test-win64-pal-live st10 dir))
              (st11 (w4-test-ror64 st10b dir))
-             (st12 (w4-test-coff-bounds st11))
+             (st12a (w4-test-coff-bounds st11))
+             (st12b (w4-test-coff-fail-closed st12a))
+             (st12c (w4-test-win64-otel-lib st12b dir))
+             (st12 (w4-test-otel-dll-live st12c dir))
              (p (nth 0 st12))
              (f (nth 1 st12))
              (sk (nth 2 st12)))

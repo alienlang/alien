@@ -10,7 +10,7 @@
     find-qemu-usr-local find-qemu-a64 find-qemu-a64-or-nil find-qemu-local-bin find-path-or-home-tool
     find-tool-or-fallback find-env-path-or-fallback find-env-file-path-or-fallback find-env-or-scan probe-dirs
     command-v-or-nil resolve-cmd which-or-empty find-host-cc find-a64-objdump find-ndk-bin-in-roots first-exec
-    first-exe host-arch no-skip-mode-p no-skip-strict-mode-p no-skip-env-p file-exists-p file-nonempty-p sh-quote
+    first-exe mingw-import-libs wine-run host-arch no-skip-mode-p no-skip-strict-mode-p no-skip-env-p file-exists-p file-nonempty-p sh-quote
     sh-single-quote exec-argv exec-sh sh-out run-log-out-err run-log-cmd-rc run-log-stdout-stderr run-cmd run-bin
     run-bin-out-err run-rc-combined run-tgt run-expect build-and-run build-run lane-check ir-verify-file
     ir-verify-or-skip ok-marker-p fail-with-p combined-out out-nl-err compiler-supports-ffi-v2-p ck ck400 ck-detail
@@ -252,6 +252,22 @@
       ((null paths) "")
       ((and (stringp (car paths)) (not (equal (car paths) "")) (sh/exec-p (car paths))) (car paths))
       (t (first-exe (cdr paths)))))
+
+  ;; Paths of the mingw import libraries lib<name>.a, or nil when gcc is "" or does not know one of them (gcc then echoes
+  ;; the bare file name).
+  (def mingw-import-libs ((gcc str) (names (list str)) (acc (list str))) -> (list str) !exec
+    (cond
+      ((equal gcc "") nil)
+      ((null names) (reverse acc))
+      (t
+       (let ((p (s/trim (at (sh/exec-cmd (list gcc (cat "-print-file-name=lib" (car names) ".a")) "") 1))))
+         (if (s/contains p "/") (mingw-import-libs gcc (cdr names) (cons p acc)) nil)))))
+
+  ;; Run exe under Wine ($WINEPREFIX, else a prefix below scratch) for at most 120 s; (rc out err) without carriage returns.
+  (def wine-run ((wine str) (scratch str) (exe str)) -> (list any) !exec
+    (let* ((pfx (env-or "WINEPREFIX" (join-path scratch "wineprefix")))
+           (r (sh/exec-cmd (list "timeout" "120" "env" (cat "WINEPREFIX=" pfx) "WINEDEBUG=-all" wine exe) "")))
+      (list (at r 0) (s/replace-all (at r 1) "\r" "") (at r 2))))
 
   ;; Host CPU architecture from `uname -m`, or "unknown".
   (def host-arch () -> str (!fs-ro !exec)
@@ -904,9 +920,9 @@
       ((s/starts-with (cdr (car insts)) "popq") (seh-epi-pops-p (cdr insts)))
       (t (or (s/starts-with (cdr (car insts)) "retq") (s/starts-with (cdr (car insts)) "jmp")))))
 
-  ;; True when instruction text writes rsp.
+  ;; True when instruction text writes rsp (popcnt is not a pop).
   (def seh-wr-rsp-p ((tx str)) -> bool
-    (or (s/starts-with tx "push") (s/starts-with tx "pop")
+    (or (s/starts-with tx "push") (and (s/starts-with tx "pop") (not (s/starts-with tx "popcnt")))
         (and (s/ends-with tx ", %rsp") (not (s/starts-with tx "cmp")) (not (s/starts-with tx "test"))
              (not (and (s/starts-with tx "movq") (s/contains tx "(") (s/contains tx "), %rsp"))))))
 

@@ -6,7 +6,7 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
-(import mt_test_helpers :only (first-exe seh-epi-pops-p seh-starts-rec-p seh-strip-comment seh-wr-rbp-p seh-wr-rsp-p
+(import mt_test_helpers :only (first-exe mingw-import-libs wine-run seh-epi-pops-p seh-starts-rec-p seh-strip-comment seh-wr-rbp-p seh-wr-rsp-p
                                text-after))
 
 ;; Sum two (pass fail skip) 3-element counter lists.
@@ -405,6 +405,53 @@
                (cat (at rok 2) " | " (at roob1 2) " | " (at roob2 2) " | " (at rbadty 2) " | " (at rwrap 2)))))
     (add-res c0 (add-res c1 c2))))
 
+;; Program run under Wine: RtlCaptureStackBackTrace walks .pdata/.xdata, so N more nested calls must add exactly N frames
+;; (plain and GC-slot frames); MultiByteToWideChar / WideCharToMultiByte pass 6 and 8 arguments through the stack home area;
+;; MulDiv returns a negative 32-bit int; a caught error unwinds; and q unpacks a lazy static quote.
+(def wine-live-src () -> str
+  (cat "(extern-c walk \"RtlCaptureStackBackTrace\" ((skip u32) (n u32) (buf c-ptr) (hash c-ptr)) -> u32)\n"
+       "(extern-c wide \"MultiByteToWideChar\" ((cp u32) (fl u32) (s c-ptr) (n i32) (d c-ptr) (cap i32)) -> i32)\n"
+       "(extern-c narrow \"WideCharToMultiByte\" ((cp u32) (fl u32) (s c-ptr) (n i32) (d c-ptr) (cap i32) (dc c-ptr) (used c-ptr)) -> i32)\n"
+       "(extern-c muldiv \"MulDiv\" ((a i32) (b i32) (c i32)) -> i32)\n"
+       "(def q () '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20))\n"
+       "(def frames (buf) !ffi (fxand (walk 0 60 buf 0) 65535))\n"
+       "(def nest (d buf) !ffi (if (<= d 0) (frames buf) (let ((r (nest (- d 1) buf))) (if (< r 0) d r))))\n"
+       "(def many (d buf) !ffi\n"
+       "  (let* ((a (cons d 1)) (b (cons d a)) (r (nest d buf))) (if (equal a b) 0 (+ r (- (len (list a b)) 2)))))\n"
+       "(def round-trip (s buf) !ffi\n"
+       "  (let* ((n (ffi-write-bytes buf 1024 s)) (w (wide 65001 0 buf (len s) (+ buf 128) 64)))\n"
+       "    (list n w (ffi-read-str (+ buf 512) (narrow 65001 0 (+ buf 128) w (+ buf 512) 64 0 0)))))\n"
+       "(def main () (!io !ffi !try)\n"
+       "  (let* ((buf (ffi-alloc-buf 1024)) (f0 (nest 1 buf)) (f1 (nest 21 buf)) (m0 (many 1 buf)) (m1 (many 11 buf)))\n"
+       "    (print (list (- f1 f0) (- m1 m0) (- m0 f0) (> f0 3)))\n"
+       "    (print (list (muldiv -7 6 2) (round-trip \"hello wide\" buf) (len (q))))\n"
+       "    (print (xa-try (lambda () (error (str (> (nest 3 buf) 3))))))\n    0))\n"))
+
+;; Build, link (mingw ld with import libraries libs) and run the live program under Wine at each optimization level,
+;; comparing its exact output.
+(def test-wine-live ((alien str) (ld str) (libs (list str)) (wine str) (scratch str) (opts (list str)) (acc (list i64))) -> (list i64)
+  (!io !fs !exec)
+  (let ((why (cond ((equal wine "") "wine not found") ((equal ld "") "x86_64-w64-mingw32-ld not found")
+                   ((null libs) "mingw import libraries not found") (t ""))))
+    (cond
+      ((null opts) acc)
+      ((not (equal why "")) (add-res acc (skp "Win64 live stack walk, 8-argument FFI and static-quote unpack under wine" why)))
+      (t
+       (let* ((opt (car opts))
+              (src (cat scratch "/live.aln"))
+              (obj (cat scratch "/live" opt ".obj"))
+              (exe (cat scratch "/live" opt ".exe"))
+              (_w (write-file src (wine-live-src)))
+              (c (sh/exec-cmd (list alien "--target" "x86_64-pc-windows-msvc" opt "--file" src "--out-obj" obj) ""))
+              (k (sh/exec-cmd (append (list ld "-e" "main" "--subsystem" "console" "-o" exe obj) libs) ""))
+              (r (wine-run wine scratch exe))
+              (want "(20 10 1 t)\n(-21 (10 10 \"hello wide\") 20)\n#(err \"t\")\n"))
+         (test-wine-live alien ld libs wine scratch (cdr opts)
+           (add-res acc
+             (chk (and (fx= (at c 0) 0) (fx= (at k 0) 0) (fx= (at r 0) 0) (equal (at r 1) want))
+               (cat "wine " opt ": exact live stack walk, 6/8-argument FFI, narrow int return, caught error, lazy static quote")
+               (s/trim (cat (at c 2) " " (at k 2) " rc=" (str (at r 0)) " " (at r 1) " " (at r 2)))))))))))
+
 ;; Verify Win64 COFF -g DWARF across -O1/-O2/static-quotes/--lib/--link-staticlib, fail-closed --link-exe/-shared,
 ;; optional lld-link + wine probes, and 0-byte .text/.data drift.
 (def test-dwarf ((alien str) (readobj str) (dwdump str) (lld str) (wine str) (repo str) (scratch str)) -> (list i64) (!io !fs-ro !fs !exec)
@@ -470,8 +517,9 @@
                (skp "lld-link /debug:dwarf linked-image DWARF verify" "lld-link not found")
                (let* ((dll1 (cat scratch "/dbg_linked.dll"))
                       (dll2 (cat scratch "/dbg_multi.dll"))
-                      (lk1 (sh/exec-cmd (list lld "/nologo" "/dll" "/noentry" "/force:unresolved" "/debug:dwarf" (cat "/out:" dll1) o1g) ""))
-                      (lk2 (sh/exec-cmd (list lld "/nologo" "/dll" "/noentry" "/force:unresolved" "/debug:dwarf" (cat "/out:" dll2) o1g libobj) "")))
+                      ;; Every lld binary accepts a leading -flavor, whatever its file name (lld-link, lld, lld-17).
+                      (lk1 (sh/exec-cmd (list lld "-flavor" "link" "/nologo" "/dll" "/noentry" "/force:unresolved" "/debug:dwarf" (cat "/out:" dll1) o1g) ""))
+                      (lk2 (sh/exec-cmd (list lld "-flavor" "link" "/nologo" "/dll" "/noentry" "/force:unresolved" "/debug:dwarf" (cat "/out:" dll2) o1g libobj) "")))
                  (add-res
                    (if (fx= (at lk1 0) 0)
                      (check-dwarf-verify dwdump dll1 "lld-link /debug:dwarf single-obj DLL + llvm-dwarfdump --verify")
@@ -479,10 +527,10 @@
                    (if (fx= (at lk2 0) 0)
                      (check-dwarf-verify dwdump dll2 "lld-link /debug:dwarf multi-obj DLL + llvm-dwarfdump --verify")
                      (chk nil "lld-link /debug:dwarf multi-obj DLL" (s/trim (at lk2 2))))))))
-         (c10 (if (or (equal wine "") (equal lld ""))
-                (skp "Win64 lazy static-quote runtime unpack under wine"
-                  (if (equal wine "") "wine not found" "lld-link not found"))
-                (skp "Win64 lazy static-quote runtime unpack under wine" "Windows CRT libs required for PE exe link"))))
+         (c10 (test-wine-live alien (first-exe (list (sh/which "x86_64-w64-mingw32-ld")))
+                (mingw-import-libs (first-exe (list (sh/which "x86_64-w64-mingw32-gcc")))
+                  (list "kernel32" "ntdll" "ws2_32" "bcrypt") nil)
+                wine scratch (list "-O1" "-O2") (list 0 0 0))))
     (add-res c0 (add-res c1 (add-res c2 (add-res c3 (add-res c4
       (add-res c5 (add-res c6 (add-res c7 (add-res c8 (add-res c9 c10))))))))))))
 
