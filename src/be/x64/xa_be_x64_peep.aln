@@ -697,14 +697,9 @@
         ((xa-be-x64-peep-overwrites-gpr-p ins d) nil)
         (t (xa-be-x64-peep-feeds-fx-guard-p d (cdr xs) (fx- fuel 1)))))))
 
-;; Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
-;; exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
-;; elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
-;; True when `r11` holds a positive caller-stack load `[rbp + >=16]` (possibly followed by straight-line `r11`
-;; tag-conversion ops and debug/alignment markers) immediately before `(3 5 off 11)`. Suppressing `(off . 11)`
-;; from `slot-m` keeps `r11` dead after the spill store for Wave 4A-3 verification and prevents deleting
-;; `(3 5 off 11)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects scratch promotion.
-(def- xa-be-x64-peep-stk-r11-p (xs steps)
+;; True when reversed prefix `xs` loads a caller-stack `[rbp + >=16]` param into `r11` (with straight-line
+;; tag-conversion ops and debug/alignment markers) immediately before `(3 5 off 11)`, suppressing `slot-m`/`stk-fwd`.
+(def xa-be-x64-peep-stk-r11-p (xs steps)
   (cond
     ((or (null xs) (fx<= steps 0)) nil)
     (t (let* ((x (car xs)) (op (car x)))
@@ -714,6 +709,8 @@
            ((xa-be-x64-peep-stk-r11-conv-p x) (xa-be-x64-peep-stk-r11-p (cdr xs) (fx- steps 1)))
            (t nil))))))
 
+;; Forward streaming x86-64 peephole with constant/copy/slot propagation across forward local CFG edges,
+;; redundant cmp/test/mov/reload/store elimination, LEA/SIB/RIP folds, and branch cleanup.
 (def xa-be-x64-peep-run-ex (xs ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (let (((ecm0 !map) (if (or (null edge-cm) (fx= (map-len edge-cm) 0)) (map) (xa-air-copy-to-umap (map-keys edge-cm) edge-cm (map)))))
     (xa-be-x64-peep-run-ex-u xs ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m ecm0 acc)))

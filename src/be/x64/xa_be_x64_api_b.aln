@@ -1877,10 +1877,11 @@
                    (map)))
            (li (xa-be-x64-peep-label-info-r2 ir-list ref0 (map) (map) ref0 (map) nil))
            (ref-m (cons (nth 0 li) (nth 1 li)))
-           (cfg-m (if has-jtbl-p nil (vec (nth 2 li) (nth 3 li) ref0 nil nil 0)))
+           (tmp-hi (if (or (xa-be-x64-fr-frameless-p fr) (not (eq (vec-ref fr 0) 'x64-frame))) nil (fx+ (xa-be-x64-fr-tmp0 fr) 15)))
+           (cfg-m (if has-jtbl-p nil (vec (nth 2 li) (nth 3 li) ref0 nil nil 0 tmp-hi)))
            (smin (cond (has-fp-get-p 0) ((fx< (xa-be-x64-fr-alloca-base fr) 0) (xa-be-x64-fr-tmp3 fr)) (t -1000000000)))
            (p1 (xa-be-x64-peep-run-ex-u ir-list ref-m smin has-jtbl-p nil nil nil nil nil cfg-m (map) nil))
-           (p2 (if has-jtbl-p p1 (xa-be-x64-liveness-opt-r3 p1 (nth 0 li) 'fast nil (if has-fp-get-p nil smin) mv-ret-p))))
+           (p2 (if has-jtbl-p p1 (xa-be-x64-liveness-opt-r3-ex p1 (nth 0 li) 'fast nil smin mv-ret-p tmp-hi 0))))
       (xa-be-x64-dedup-lea-r11 p2))))
 
 ;; Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
