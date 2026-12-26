@@ -42,7 +42,7 @@
     (make-Entry "snappy" "snappy_checked" 100 8 "SNAPPY_MUTANT_JOBS" 'fuzz)
     (make-Entry "sqlite" "sqlite_checked" 100 8 "SQLITE_MUTANT_JOBS" 'fuzz)
     (make-Entry "ssh" "ssh_checked" 109 16 "SSH_MUTANT_JOBS" 'plain)
-    (make-Entry "swiss" "swiss_map" 27 6 "" 'plain)
+    (make-Entry "swiss" "swiss_map" 28 6 "" 'plain)
     (make-Entry "tar" "tar_checked" 97 12 "TAR_MUTANT_JOBS" 'fuzz)
     (make-Entry "tls13" "tls13_checked" 103 8 "TLS13_MUTANT_JOBS" 'plain)
     (make-Entry "ttf" "ttf_checked" 100 8 "TTF_MUTANT_JOBS" 'fuzz)

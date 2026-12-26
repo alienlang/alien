@@ -12,6 +12,8 @@
 ;; Decision procedures for the range and decision tables, and a concrete value model.
 (def- helpers () -> str
   (cat "instance (n : Int) : Decidable (inFix61 n) := by unfold inFix61; infer_instance\n"
+       "instance (n : Int64) : Decidable (AlienTypedPrelude.alienInFix61I64 n) := by\n"
+       "  unfold AlienTypedPrelude.alienInFix61I64 AlienTypedPrelude.alienInFix61; infer_instance\n"
        "instance (a b c d e : Int) : Decidable (VisAdmits a b c d e) := by unfold VisAdmits ValidId; infer_instance\n"
        "instance (a b : Int) : Decidable (PurposeAdmits a b) := by unfold PurposeAdmits; infer_instance\n"
        "instance (a b c : Int) : Decidable (ConsentAdmits a b c) := by unfold ConsentAdmits; infer_instance\n"))
@@ -69,6 +71,10 @@
         (export "(and (or (fx= vis 0) (fx= vis 1))") (purpose-call "\n         (privacy-purpose-ok allowed-purposes req-purpose)"))
     (list
       (vec "purpose_bit_ignored" p5 purpose-bit "(fx>= (fxand allowed-purposes req-purpose) 0)" "h 0 1 0 0 1 1 0 2 0")
+      (vec "native_purpose_bit_inverted" "native_purpose_ok_iff" purpose-bit
+           "(fx= (fxand allowed-purposes req-purpose) 0)" "h 1 2")
+      (vec "boxed_purpose_accepts_missing_bit" "boxed_purpose_ok_iff" purpose-bit
+           "(fx<= (fxand allowed-purposes req-purpose) req-purpose)" "h 1 2" "native_purpose_ok_iff")
       (vec "purpose_pair_accepted" p5 "(fx= p 16) (fx= p 32))" "(fx= p 16) (fx= p 32) (fx= p 3))" "h 0 3 0 0 1 1 0 3 0" "single_purpose_vals")
       (vec "purpose_mask_7_bits" p5 "(fx<= m 63)" "(fx<= m 127)" "h 0 65 0 0 1 1 0 1 0" "valid_purp_bounds")
       (vec "consent_ignored" p6 "(t (fx= (fxand consent-mask req-purpose) req-purpose))" "(t t)" "h 0 2 0 1 1 0 2 0")

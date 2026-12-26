@@ -3041,7 +3041,7 @@ $(MUTANT_SUITE_TARGETS): test-%-mutants: build/alien-compiler build/alien build/
 # 16-byte SIMD SwissTable map Lean 4.36.0 files (29-root mechanical alien-lean extraction + SIMD16-mask/probe/rehash proofs; referenced by verify-swiss-map).
 SWISS_MAP_LEAN_FILES := bench/verify/swiss_map/SwissMapExtracted.lean bench/verify/swiss_map/SwissMapProof.lean
 
-# Verify lib/swiss_map Lean 4.36.0 proofs (zero-drift 29-root extraction + bijective hash/sentinel/SIMD16-mask/triangular-probe/rehash theorems + 27 real-production mutants).
+# Verify lib/swiss_map Lean 4.36.0 proofs (zero-drift 29-root extraction + bijective hash/sentinel/SIMD16-mask/triangular-probe/rehash theorems + 28 real-production mutants).
 verify-swiss-map: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \

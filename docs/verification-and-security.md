@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**466** Lean 4 proof files prove **17,493 public / 25,130 total deduplicated theorems** with
+**466** Lean 4 proof files prove **17,496 public / 25,136 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -830,7 +830,7 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
 - **Extracted from code that does not ship:** 26 files, 828 public theorems. The same method, applied to a benchmark, a
   test, a fixture, an example program, or a reference model or mirror in the library. A file counts here when any of
   its sources does not ship. Theorems over such a source do not detect regressions in shipped code.
-- **Abstract design models:** 117 files, 7,880 public theorems. These files prove facts about models written by hand.
+- **Abstract design models:** 117 files, 7,883 public theorems. These files prove facts about models written by hand.
   **They do not detect regressions in shipped code:** the code can change and every theorem still holds. The count
   includes 760 theorems in [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean). Twelve of the files
   are mixed: they also hold theorems over extracted code, which do detect regressions, and are counted here because the
@@ -1435,9 +1435,11 @@ the approved recovery process.
 - **AlienPrivacy:**
   - **Directory / Files:** [`bench/verify/privacy/`](../bench/verify/privacy/) (`AlienPicPrivacyCert`, `PrivacyPolicyExtracted`, `PrivacySafety`)
   - **Files:** 3
-  - **Public Theorems:** 76
-  - **Total Theorems:** 107
-  - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`; imports `AlienPrelude.lean`; see [Verified Privacy Guide](privacy.md))
+  - **Public Theorems:** 78
+  - **Total Theorems:** 110
+  - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`; includes exact admission over the
+    extracted `Int64`/`Bool` purpose check (`native_purpose_ok_iff`) and its boxed result on signed fix61
+    inputs (`boxed_purpose_ok_iff`); see [Verified Privacy Guide](privacy.md))
 - **AlienGames:**
   - **Directory / Files:** [`bench/verify/game/`](../bench/verify/game/) (`GameExtracted`, `GameProofs`)
   - **Files:** 2
@@ -1784,8 +1786,8 @@ the approved recovery process.
 - **16-Byte SIMD SwissTable Map Formal Proofs (`bench/verify/swiss_map/`):**
   - **Directory / Files:** [`bench/verify/swiss_map/`](../bench/verify/swiss_map/) (`SwissMapExtracted`, `SwissMapProof`)
   - **Files:** 2
-  - **Public Theorems:** 47
-  - **Total Theorems:** 86
+  - **Public Theorems:** 48
+  - **Total Theorems:** 89
   - **Make Target / Notes:** `make verify-swiss-map` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 29 single-source production
     roots from [`lib/swiss_map.aln`](../lib/swiss_map.aln) via
@@ -1801,8 +1803,9 @@ the approved recovery process.
     extracted backend lowering proofs), packed `(h2, step)` probing (`h2s_pack_roundtrip_and_inc`),
     triangular probe bijection (`triangular_probe_bijection`), load-factor/MAX-CAP rehash growth invariants
     (`load_factor_leaves_empty`, `rehash_cap_leaves_growth`), control-header and interleaved KV/value arena
-    bounds (`ctrl_group_in_bounds`, `kv_off_in_bounds`), and 32-bit key/val packing (`i64_u32_roundtrip`),
-    100% `#print axioms`-audited, plus 27/27 target-pinned real-production macro/function source mutant
+    bounds (`ctrl_group_in_bounds`, `kv_off_in_bounds`), native `Int64` control/key/value offsets and span separation
+    (`native_slot_layout`), and 32-bit key/val packing (`i64_u32_roundtrip`),
+    100% `#print axioms`-audited, plus 28/28 target-pinned real-production macro/function source mutant
     kills via [`swiss mutants`](../bench/verify/swiss_map/mutants.sexp); stateful
     `!u8-vec` operations are tested by [`tests/core/swiss_map_test.aln`](../tests/core/swiss_map_test.aln);
     clean-room architecture inspired by `anthropics/rattle` and Abseil SwissTable)
@@ -4486,8 +4489,8 @@ the approved recovery process.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **466**
-  - **Public Theorems:** **17,493**
-  - **Total Theorems:** **25,130**
+  - **Public Theorems:** **17,496**
+  - **Total Theorems:** **25,136**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

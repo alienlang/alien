@@ -166,7 +166,7 @@ In [`examples/alienpic/mvc/alienpic_privacy.aln`](../examples/alienpic/mvc/alien
 - `alienpic_photo_private_notes_never_in_ai_prompt`
 - `alienpic_user_email_only_owner` (and all five sink-exclusion theorems)
 
-Run `make verify-mvc` to re-extract `PrivacyPolicyExtracted.lean` byte-for-byte, verify `PrivacySafety.lean` (25 theorems) and `AlienPicPrivacyCert.lean` (47 theorems) with `lean -DwarningAsError=true`, and audit every theorem's axioms alongside `AlienMvcSafety.lean` (143 theorems). It also plants faults in the policy kernel and requires the proofs to reject them.
+Run `make verify-mvc` to re-extract `PrivacyPolicyExtracted.lean` byte-for-byte, verify `PrivacySafety.lean` (27 public theorems) and `AlienPicPrivacyCert.lean` (47 public theorems) with `lean -DwarningAsError=true`, and audit every theorem's axioms alongside `AlienMvcSafety.lean` (143 public theorems). It also plants faults in the policy kernel and requires the proofs to reject them.
 
 ---
 
