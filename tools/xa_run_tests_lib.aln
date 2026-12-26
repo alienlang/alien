@@ -154,6 +154,7 @@
       "tests/compiler/simd/bytes_find_html_special_test.aln"
       "tests/multi_target/aarch64/p10_a64_codegen_w2_test.aln" "tests/multi_target/platforms/p10_mt_apple_android_ml_test.aln"
       "tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln" "tests/multi_target/wasm32/p12_wasm32_opt_w2_test.aln"
+      "tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln"
       "tests/multi_target/wasm32/wasm32_rt_diet_test.aln" "tests/multi_target/wasm32/wasm32_simd_2x128_test.aln"
       "tests/multi_target/lib_objects/native_elf_diet_test.aln"
       "tests/multi_target/wasm32/wasm32_serial_par_r6_test.aln" "tests/multi_target/runtime/r2_r3_crc32_adler32_test.aln"
