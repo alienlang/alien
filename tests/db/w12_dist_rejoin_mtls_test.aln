@@ -5,8 +5,9 @@
 ;;; automatic follower rejoin (rf 3 -> 2 -> 3 -> 2), (3) online 2PC reaper under live 2PC
 ;;; traffic, plus its deterministic commit-vs-abort interleavings, a COMMIT_LA-vs-reaper race,
 ;;; a full primary WAL, a primary that lost its majority before a failover, reused
-;;; transaction ids, colliding payload digests, a late ABORT of a re-routed transfer and the
-;;; group id limit, (4) group-commit
+;;; transaction ids, colliding payload digests, a late ABORT of a re-routed transfer, the
+;;; group id limit and paginated AGED / LISTPREP recovery beyond 1365 / 2048 intents (3h),
+;;; (4) group-commit
 ;;; crash recovery of a shard under 16 concurrent writers, (5) keep-alive mTLS ALNR client pool (bad keys rejected,
 ;;; no descriptor leak across connect/close cycles, reconnect after a server restart). Every shard is a separate
 ;;; OS process of this binary under one mktemp -d root; the root and every process are removed on exit (graceful
@@ -1660,6 +1661,349 @@
     (check "mTLS phase clean stop" (stop-srv s1))))
 
 ;; ---------------------------------------------------------------------------
+;; 3h. Paginated AGED / LISTPREP Beyond 1365 / 2048 Intents & Anti-Starvation
+;; ---------------------------------------------------------------------------
+
+;; Raw reply payload for one request at port, or "" when unreachable.
+(def- raw-reply ((port i64) (op i64) (body str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) ""
+      (let* ((r (rpc/alnr-client-call fd op 1 body)) (_ (net/acr-tcp-close fd)))
+        (if (null r) "" r)))))
+
+;; Decode a status-0 i61-list reply, returning nil on transport or status error.
+(def- dec-i61-reply ((r str)) -> (? (list i64))
+  (if (or (fx< (len r) 5) (not (fx= (byte r 0) 0))) nil (cdr (dn/dan-dec-i61s r 1))))
+
+;; Extract every step-th element (txids) starting at index 0 of xs.
+(def- step-head ((xs (list i64)) (step i64) (acc (list i64))) -> (list i64)
+  (cond ((null xs) (reverse acc))
+        ((fx= step 2)
+         (if (null (cdr xs)) (reverse acc)
+           (step-head (cdr (cdr xs)) 2 (cons (car xs) acc))))
+        (t (if (or (null (cdr xs)) (null (cdr (cdr xs)))) (reverse acc)
+             (step-head (cdr (cdr (cdr xs))) 3 (cons (car xs) acc))))))
+
+;; True when xs is strictly ascending above prev.
+(def- asc-p ((xs (list i64)) (prev i64)) -> bool
+  (or (null xs) (and (fx> (car xs) prev) (asc-p (cdr xs) (car xs)))))
+
+;; Last element of non-empty xs (-1 when empty).
+(def- last-int ((xs (list i64)) (d i64)) -> i64
+  (if (null xs) d (last-int (cdr xs) (car xs))))
+
+;; True when reply r decodes to n strictly ascending txids (> prev) from first to last.
+(def- page-ok-p ((r str) (step i64) (n i64) (prev i64) (first i64) (last i64)) -> bool
+  (let ((xs (dec-i61-reply r)))
+    (if (null xs) nil
+      (let ((ts (step-head xs step nil)))
+        (and (fx= (len xs) (fx* n step)) (fx= (len ts) n) (asc-p ts prev)
+             (fx= (car ts) first) (fx= (last-int ts -1) last))))))
+
+;; True when bounded reply r has n ascending txids (> prev) [first..last] and trailing hw.
+(def- hw-page-ok-p ((r str) (step i64) (n i64) (prev i64) (first i64) (last i64)
+                    (want-hw i64)) -> bool
+  (if (or (fx< (len r) 13) (not (fx= (byte r 0) 0))) nil
+    (let* ((dec (dn/dan-dec-i61s r 1)) (end (car dec)) (xs (cdr dec))
+           (ts (step-head xs step nil)))
+      (and (fx= (fx+ end 8) (len r)) (fx= (dn/dan-rd-i61 r end) want-hw)
+           (fx= (len xs) (fx* n step)) (fx= (len ts) n) (asc-p ts prev)
+           (or (fx= n 0) (and (fx= (car ts) first) (fx= (last-int ts -1) last)))))))
+
+;; Current durable intent count at shard port (-1 when unreachable).
+(def- intents-at ((port i64)) -> i64 !io
+  (let ((h (da/dist-alnr-health port))) (if (null h) -1 (da/danhealth-intents h))))
+
+;; Raw TXSTATUS byte of txid at port (0 committed, 1 prepared, 2 unknown/aborted, -1 err).
+(def- txst-raw ((port i64) (txid i64)) -> i64 !io
+  (let ((r (raw-reply port 35 (dn/dan-i61 txid))))
+    (if (and (fx= (len r) 2) (fx= (byte r 0) 0)) (byte r 1) -1)))
+
+;; Stage prepares i..n-1 on shard gid (txid base-tx+j, key base-k+j, primary pgid).
+(def- stage-on ((s da/DanSess) (gid i64) (i i64) (n i64) (base-tx i64) (base-k i64)
+                (pgid i64)) -> da/DanSess !io
+  (if (fx>= i n) s
+    (let ((r (da/dist-alnr-prepare-raw s gid (fx+ base-tx i) (pref pgid 1)
+               (list (vec (fx+ base-k i) 0 (fx+ 100 i))))))
+      (if (fx= (cdr r) 0) (stage-on (car r) gid (fx+ i 1) n base-tx base-k pgid)
+        (error (cat "bulk prepare failed at " (str i) ": " (str (cdr r))))))))
+
+;; Stage prepares i..n-1 on group 1 (txid base-tx+j, key base-k+j, primary pgid).
+(def- stage-bulk ((s da/DanSess) (i i64) (n i64) (base-tx i64) (base-k i64)
+                  (pgid i64)) -> da/DanSess !io
+  (stage-on s 1 i n base-tx base-k pgid))
+
+;; Commit transactions i..n-1 via COMMIT_LA on primary p0 (group 0, key base-k+j).
+(def- commit-bulk ((p0 i64) (i i64) (n i64) (base-tx i64) (base-k i64)) -> bool !io
+  (if (fx>= i n) t
+    (let ((st (raw-st p0 37 (ver-body (fx+ base-tx i) (pref 0 1) (fx+ base-k i) 0
+                              (fx+ 500 i)))))
+      (if (fx= st 0) (commit-bulk p0 (fx+ i 1) n base-tx base-k)
+        (error (cat "bulk commit_la failed at " (str i) ": " (str st)))))))
+
+;; True when keys base-k+i..base-k+n-1 match present (value 100+j) or absent (nil).
+(def- bulk-vals-ok ((s da/DanSess) (i i64) (n i64) (base-k i64) (present bool)) -> bool
+    (!io !actors)
+  (if (fx>= i n) t
+    (let* ((g (da/dist-alnr-get s (fx+ base-k i))) (v (cdr g))
+           (ok (if present (and (not (null v)) (fx= (car v) (fx+ 100 i))) (null v))))
+      (and ok (bulk-vals-ok (car g) (fx+ i 1) n base-k present)))))
+
+;; Stage 2049 prepares (incl. multi-slot txid 1 and dan-txid-max), asserting exact legacy
+;; 1025 / 1365 / 2048 non-truncation and explicit status-2 rejection at 1366 / 2049.
+(def- stage-and-legacy-checks ((s0 da/DanSess) (p1 i64) (mx i64)) -> da/DanSess !io
+  (let* ((p1r (da/dist-alnr-prepare-raw s0 1 1 (pref 2 1)
+                (list (vec 400000 0 100) (vec 409000 0 999))))
+         (s1 (stage-bulk (car p1r) 0 1024 700001 400001 2))
+         (cap (dn/dan-prep-cap))
+         (_c1 (check "legacy 4B AGED & 0B LISTPREP return all 1025 incl. txid 1 (12B/8B=1024)"
+                (and (fx= (cdr p1r) 0)
+                     (page-ok-p (raw-reply p1 60 (bytes-u32 0)) 3 1025 0 1 701024)
+                     (page-ok-p (raw-reply p1 36 "") 2 1025 0 1 701024)
+                     (page-ok-p (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 0)))
+                       3 cap 0 1 701023)
+                     (page-ok-p (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 701023)))
+                       3 1 701023 701024 701024)
+                     (page-ok-p (raw-reply p1 36 (dn/dan-i61 0)) 2 cap 0 1 701023)
+                     (page-ok-p (raw-reply p1 36 (dn/dan-i61 701023))
+                       2 1 701023 701024 701024))))
+         (s2 (stage-bulk s1 0 340 701025 401025 2))
+         (_c2 (check "legacy 4B AGED returns all 1365 prepares at exact wire cap (4095 ints)"
+                (page-ok-p (raw-reply p1 60 (bytes-u32 0)) 3 1365 0 1 701364)))
+         (s3 (stage-bulk s2 0 1 701365 401365 2))
+         (_c3 (check "legacy 4B AGED = status 2 at 1366 while 0B LISTPREP returns all 1366"
+                (and (fx= (raw-st p1 60 (bytes-u32 0)) 2)
+                     (page-ok-p (raw-reply p1 36 "") 2 1366 0 1 701365))))
+         (s4 (stage-bulk s3 0 582 701366 401366 2))
+         (s5 (stage-bulk s4 0 100 701948 401948 0))
+         (_c4 (check "legacy 0B LISTPREP returns all 2048 at exact wire cap (4096 ints)"
+                (page-ok-p (raw-reply p1 36 "") 2 2048 0 1 702047)))
+         (pm (da/dist-alnr-prepare-raw s5 1 mx (pref 0 1) (list (vec 409001 0 777))))
+         (_c5 (check "2049 prepares staged (incl. txid 1 & max-txid); legacy 0B LISTPREP = 2"
+                (and (fx= (cdr pm) 0) (fx= (da/dist-alnr-in-doubt (car pm)) 2050)
+                     (fx= (raw-st p1 36 "") 2)))))
+    (car pm)))
+
+;; After p1 restart (empty aux-pt), malformed bodies, legacy overflow, and continuation pages
+;; (after > 0) must leave aux-pt untouched; after = 0 seeds aux-pt across all 2049 prepares.
+(def- restart-aux-checks ((p1 i64) (mx i64)) -> bool (!io !actors)
+  (let* ((emp (cat (bytes-byte 0) (bytes-u32 0)))
+         (bad (list (raw-st p1 60 "") (raw-st p1 60 "abc") (raw-st p1 60 "12345")
+                (raw-st p1 60 (cat (bytes-u32 0) (dn/dan-i61 -1)))
+                (raw-st p1 60 (cat (bytes-u32 0) (dn/dan-i61 0) "x"))
+                (raw-st p1 60 (cat (bytes-u32 0) (dn/dan-i61 0) (dn/dan-i61 -1)))
+                (raw-st p1 60 (cat (bytes-u32 0) (dn/dan-i61 -1) (dn/dan-i61 0)))
+                (raw-st p1 60 (cat (bytes-u32 0) (dn/dan-i61 0) (dn/dan-i61 0) "x"))
+                (raw-st p1 36 "x") (raw-st p1 36 "1234567")
+                (raw-st p1 36 (dn/dan-i61 -1)) (raw-st p1 36 (cat (dn/dan-i61 0) "x"))
+                (raw-st p1 36 (cat (dn/dan-i61 0) (dn/dan-i61 -1)))
+                (raw-st p1 36 (cat (dn/dan-i61 -1) (dn/dan-i61 0)))
+                (raw-st p1 36 (cat (dn/dan-i61 0) (dn/dan-i61 0) "x"))))
+         (ov (raw-st p1 60 (bytes-u32 0)))
+         (c0 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 701023))))
+         (c20 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 701023) (dn/dan-i61 0))))
+         (c0a (dec-i61-reply c0))
+         (_n (nap 90))
+         (c50 (raw-reply p1 60 (cat (bytes-u32 50) (dn/dan-i61 701023))))
+         (hi (raw-reply p1 60 (bytes-u32 600000))))
+    (and (check (cat "malformed AGED & LISTPREP bodies rejected with status 2 " (str bad))
+           (equal bad (list 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2)))
+         (check "continuation AGED (after>0), malformed & overflow leave aux-pt untouched"
+           (and (fx= ov 2) (page-ok-p c0 3 1024 701023 701024 702047)
+                (hw-page-ok-p c20 3 1024 701023 701024 702047 mx)
+                (not (null c0a)) (fx= (nth 2 c0a) 0) (equal c50 emp) (equal hi emp))))))
+
+;; 3-page raw wire checks for 12B/20B AGED and 8B/16B LISTPREP over 2049 prepares + bounds.
+(def- paged-wire-checks ((p1 i64) (mx i64)) -> bool (!io !actors)
+  (let* ((cap (dn/dan-prep-cap)) (emp (cat (bytes-byte 0) (bytes-u32 0)))
+         (imax (dbt/DB-I61-MAX)) (_n (nap 100))
+         (r1 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 0))))
+         (r2 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 701023))))
+         (r3 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 702047))))
+         (r4 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 mx))))
+         (r5 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 imax))))
+         (a1 (dec-i61-reply r1)) (a2 (dec-i61-reply r2))
+         (age1 (if (or (null a1) (fx< (len a1) 3)) -1 (nth 2 a1)))
+         (age2p (if (or (null a2) (fx< (len a2) 3)) -1 (nth 2 a2)))
+         (a1b (dec-i61-reply (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 0)))))
+         (age2 (if (or (null a1b) (fx< (len a1b) 3)) -1 (nth 2 a1b)))
+         (l1 (raw-reply p1 36 (dn/dan-i61 0)))
+         (l2 (raw-reply p1 36 (dn/dan-i61 701023)))
+         (l3 (raw-reply p1 36 (dn/dan-i61 702047)))
+         (l4 (raw-reply p1 36 (dn/dan-i61 mx)))
+         (l5 (raw-reply p1 36 (dn/dan-i61 imax)))
+         (b1 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 0) (dn/dan-i61 0))))
+         (b2 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 701023) (dn/dan-i61 701500))))
+         (b3 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 701500) (dn/dan-i61 701500))))
+         (b4 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 0) (dn/dan-i61 imax))))
+         (b5 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 0) (dn/dan-i61 500))))
+         (b6 (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 702047) (dn/dan-i61 702050))))
+         (bl1 (raw-reply p1 36 (cat (dn/dan-i61 0) (dn/dan-i61 0))))
+         (bl2 (raw-reply p1 36 (cat (dn/dan-i61 701023) (dn/dan-i61 701500))))
+         (bl3 (raw-reply p1 36 (cat (dn/dan-i61 mx) (dn/dan-i61 0))))
+         (bl4 (raw-reply p1 36 (cat (dn/dan-i61 imax) (dn/dan-i61 imax))))
+         (bl5 (raw-reply p1 36 (cat (dn/dan-i61 0) (dn/dan-i61 500))))
+         (bl6 (raw-reply p1 36 (cat (dn/dan-i61 702047) (dn/dan-i61 702050)))))
+    (and (check "12B AGED paginates 2049 prepares across 3 pages (txid 1..max) & bounds"
+           (and (page-ok-p r1 3 cap 0 1 701023)
+                (page-ok-p r2 3 cap 701023 701024 702047)
+                (page-ok-p r3 3 1 702047 mx mx)
+                (equal r4 emp) (equal r5 emp)
+                (fx= (raw-st p1 60 (bytes-u32 50)) 2)))
+         (check (cat "AGED preserves first-seen ages across pages (" (str age1) "/"
+                  (str age2p) " -> " (str age2) " ms)")
+           (and (fx>= age1 80) (fx>= age2p 80) (fx>= age2 age1)))
+         (check "8B LISTPREP paginates 2049 prepares across 3 pages (txid 1..max) & bounds"
+           (and (page-ok-p l1 2 cap 0 1 701023)
+                (page-ok-p l2 2 cap 701023 701024 702047)
+                (page-ok-p l3 2 1 702047 mx mx)
+                (equal l4 emp) (equal l5 emp)
+                (fx= (raw-st p1 36 "") 2)))
+         (check "20B AGED & 16B LISTPREP snapshot hw on hi=0 and enforce upper bound hi"
+           (and (hw-page-ok-p b1 3 cap 0 1 701023 mx)
+                (hw-page-ok-p b2 3 477 701023 701024 701500 701500)
+                (hw-page-ok-p b3 3 0 701500 0 0 701500)
+                (hw-page-ok-p b4 3 cap 0 1 701023 mx)
+                (hw-page-ok-p b5 3 1 0 1 1 500)
+                (hw-page-ok-p b6 3 0 702047 0 0 702050)
+                (hw-page-ok-p bl1 2 cap 0 1 701023 mx)
+                (hw-page-ok-p bl2 2 477 701023 701024 701500 701500)
+                (hw-page-ok-p bl3 2 0 mx 0 0 mx)
+                (hw-page-ok-p bl4 2 0 imax 0 0 mx)
+                (hw-page-ok-p bl5 2 1 0 1 1 500)
+                (hw-page-ok-p bl6 2 0 702047 0 0 702050))))))
+
+;; Non-blocking check for a CGo stop signal.
+(def- stop-p () -> bool !actors (recv-match ((CGo _) t) ((:after 0) nil)))
+
+;; Poll until shard p1 starts draining below n (page 1 already snapshotted hw) or stopped.
+(def- wait-drain ((p1 i64) (n i64) (tries i64)) -> bool (!io !actors)
+  (cond ((or (fx<= tries 0) (stop-p)) nil)
+        ((fx< (intents-at p1) n) t)
+        (t (let ((_ (nap 2))) (wait-drain p1 n (fx- tries 1))))))
+
+;; Stage higher-txid prepares on shard 1 while reaper drains it, reporting (staged . saw-tail).
+(def- feed-busy ((s da/DanSess) (p1 i64) (i i64) (lim i64) (saw i64)) -> (pair i64 i64)
+    (!io !actors)
+  (if (or (fx>= i lim) (stop-p)) (let ((_ (da/dist-alnr-close s))) (cons i saw))
+    (let ((r (da/dist-alnr-prepare-raw s 1 (fx+ 730001 i) (pref 0 1)
+               (list (vec (fx+ 420001 i) 0 (fx+ 200 i))))))
+      (if (not (fx= (cdr r) 0)) (let ((_ (da/dist-alnr-close (car r)))) (cons i saw))
+        (let ((sw (if (and (fx= i 63) (fx= (txst-raw p1 722100) 1)) 1 saw)))
+          (feed-busy (car r) p1 (fx+ i 1) lim sw))))))
+
+;; Wait until shard p2 begins draining below n, then return TXSTATUS of p1's page-3 tail.
+(def- watch-fair ((p1 i64) (p2 i64) (n i64) (tries i64)) -> i64 (!io !actors)
+  (cond ((or (fx<= tries 0) (stop-p)) -1)
+        ((fx< (intents-at p2) n) (txst-raw p1 722100))
+        (t (let ((_ (nap 2))) (watch-fair p1 p2 n (fx- tries 1))))))
+
+;; Two-route fairness & bounded-termination check: busy shard 1 (>2048 prepares + concurrent
+;; newly eligible higher-txid arrivals) must neither starve shard 2 nor chase new arrivals.
+(def- two-route-fair-checks ((s0 da/DanSess) (seeds (list i64)) (p1 i64) (p2 i64))
+    -> da/DanSess (!io !actors !try)
+  (let* ((s1 (stage-on (stage-on s0 1 0 2100 720001 410001 0) 2 0 20 725001 800001 0))
+         (_i0 (check "two-route setup: 2100 prepares on shard 1 and 20 on shard 2"
+                (and (fx= (intents-at p1) 2100) (fx= (intents-at p2) 20))))
+         (fid (spawn (lambda ((sd (list i64)) (pt1 i64) (par (pid CMsg))) -> i64
+                       (let* ((ok (wait-drain pt1 2100 15000))
+                              (res (if ok (feed-busy (da/dist-alnr-session sd nil 1545)
+                                            pt1 0 1200 0)
+                                     (cons 0 0)))
+                              (_ (send par (CReap (car res) (cdr res)))))
+                         0))
+                (list seeds p1 (self))))
+         (wid (spawn (lambda ((pt1 i64) (pt2 i64) (par (pid CMsg))) -> i64
+                       (let* ((st (watch-fair pt1 pt2 20 15000))
+                              (_ (send par (CInject st))))
+                         0))
+                (list p1 p2 (self))))
+         (r1 (da/dist-alnr-reap-online s1 0))
+         (_sf (send fid (CGo 0))) (_sw (send wid (CGo 0)))
+         (fd (recv-match ((CReap n sw) (cons n sw))
+               ((:after 60000) (error "busy-shard feeder join timed out"))))
+         (tail-st (recv-match ((CInject st) st)
+                    ((:after 60000) (error "fairness watcher join timed out"))))
+         (staged (car fd)) (saw (cdr fd))
+         (p1-left (intents-at p1)) (p2-left (intents-at p2))
+         (_c1 (check (cat "round-robin resolves shard 2 while shard 1 page-3 tail stays live "
+                       "(tail-st=" (str tail-st) ", p2-left=" (str p2-left) ")")
+                (and (fx= tail-st 1) (fx= p2-left 0))))
+         (_c2 (check (cat "bounded sweep resolves exact 2120 pre-existing prepares & stops at "
+                       "hw (r1=" (str (cdr r1)) ", staged=" (str staged) ", saw=" (str saw)
+                       ", p1-left=" (str p1-left) ")")
+                (and (equal (cdr r1) (cons 0 2120)) (fx>= staged 100) (fx= saw 1)
+                     (fx= p1-left staged) (fx= (txst-raw p1 722100) 2)
+                     (fx= (txst-raw p1 730001) 1))))
+         (r2 (da/dist-alnr-reap-online (car r1) 0))
+         (_c3 (check (cat "follow-up sweep drains all " (str staged) " newly arrived prepares "
+                       (str (cdr r2)))
+                (and (equal (cdr r2) (cons 0 staged))
+                     (fx= (da/dist-alnr-in-doubt (car r2)) 0)))))
+    (car r2)))
+
+;; Phase 3h (aliendb-reaper-1365-limit): >=2049 prepares paginate cleanly over 3 pages of
+;; AGED & LISTPREP, preserve legacy caps with explicit status-2 overflow, avoid starvation
+;; behind 1948 unresolvable prepares, and drain cleanly via reap-online and recover.
+(def- reap-paged-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/pg") 3 0 1 1 nil 1048575)))
+         (p0 (port-of cl 0)) (p1 (port-of cl 1)) (p2 (port-of cl 2)) (mx (dn/dan-txid-max))
+         (seeds (da/dancluster-seeds cl))
+         (s0 (da/dist-alnr-session seeds nil 1540))
+         (s3 (stage-and-legacy-checks s0 p1 mx))
+         (_cm (commit-bulk p0 0 25 701948 10000))
+         (old1 (must-proc (da/dist-alnr-proc cl 1 0))) (k1 (da/dist-alnr-kill9 cl 1 0))
+         (cl1 (must (da/dist-alnr-restart (car k1) old1)))
+         (_ax (restart-aux-checks p1 mx))
+         (_w (paged-wire-checks p1 mx))
+         (old2 (must-proc (da/dist-alnr-proc cl1 2 0))) (k2 (da/dist-alnr-kill9 cl1 2 0))
+         (y (da/dist-alnr-reap-online s3 600000))
+         (_y (check "reaper below threshold resolves 0 of 2049 prepares"
+               (and (equal (cdr y) (cons 0 0))
+                    (fx= (da/dist-alnr-in-doubt (car y)) 2050))))
+         (r1 (da/dist-alnr-reap-online (car y) 50))
+         (_r1 (check (cat "reaper resolves 25 commits + 76 aborts behind 1948 unresolvable "
+                       "(commit . abort) " (str (cdr r1)))
+                (and (equal (cdr r1) (cons 25 76))
+                     (fx= (da/dist-alnr-in-doubt (car r1)) 1949))))
+         (_v (check "committed keys applied and aborted keys absent behind unresolvable prefix"
+               (and (bulk-vals-ok (car r1) 0 25 401948 t)
+                    (bulk-vals-ok (car r1) 25 100 401948 nil)
+                    (null (cdr (da/dist-alnr-get (car r1) 409001))))))
+         (cl2 (must (da/dist-alnr-restart (car k2) old2)))
+         (r2 (da/dist-alnr-reap-online (car r1) 50))
+         (_r2 (check (cat "after primary restart reaper drains 1948 remaining incl. txid 1 "
+                       (str (cdr r2)))
+                (and (equal (cdr r2) (cons 0 1948))
+                     (fx= (da/dist-alnr-in-doubt (car r2)) 0)
+                     (null (cdr (da/dist-alnr-get (car r2) 400000)))
+                     (null (cdr (da/dist-alnr-get (car r2) 409000))))))
+         (s4a (stage-bulk (car r2) 0 10 715000 406000 0)) (_n2 (nap 250))
+         (s4b (stage-bulk s4a 0 1100 710000 403000 0))
+         (ay (dec-i61-reply (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 0)))))
+         (ao (dec-i61-reply (raw-reply p1 60 (cat (bytes-u32 0) (dn/dan-i61 714999)))))
+         (yms (if (or (null ay) (fx< (len ay) 3)) -1 (nth 2 ay)))
+         (oms (if (or (null ao) (fx< (len ao) 3)) -1 (nth 2 ao)))
+         (thr (fx+ yms (fx/ (fx- oms yms) 2)))
+         (r3 (da/dist-alnr-reap-online s4b thr))
+         (_r3 (check (cat "1100 young prepares do not cap or starve 10 aged prepares behind "
+                       "them (" (str yms) "/" (str oms) " ms, thr " (str thr) ", "
+                       (str (cdr r3)) ")")
+                (and (fx>= yms 0) (fx> oms (fx+ yms 40)) (equal (cdr r3) (cons 0 10))
+                     (fx= (da/dist-alnr-in-doubt (car r3)) 1100))))
+         (s4 (stage-bulk (car r3) 1100 2049 710000 403000 0))
+         (_l2 (check "legacy 0B LISTPREP rejects 2049 prepares with status 2"
+                (fx= (raw-st p1 36 "") 2)))
+         (rc (da/dist-alnr-recover s4))
+         (_rc (check (cat "dist-alnr-recover (3-page LISTPREP) drains 2049 prepares "
+                       (str (cdr rc)))
+                (and (equal (cdr rc) (cons 0 2049))
+                     (fx= (da/dist-alnr-in-doubt (car rc)) 0))))
+         (sf (two-route-fair-checks (car rc) seeds p1 p2))
+         (_x (da/dist-alnr-close sf)))
+    (check "paged reaper cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl2) 3))))
+
+;; ---------------------------------------------------------------------------
 ;; Suite Driver
 ;; ---------------------------------------------------------------------------
 
@@ -1669,7 +2013,7 @@
        (decide-phase exe base) (full-phase exe base) (majority-phase exe base 0)
        (majority-phase exe base 1) (refusal-phase exe base) (reuse-phase exe base)
        (late-abort-phase exe base nil) (late-abort-phase exe base t)
-       (pretag-reap-phase exe base)
+       (pretag-reap-phase exe base) (reap-paged-phase exe base)
        (bounds-phase exe base) (crash-phase exe base) (mtls-phase base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
