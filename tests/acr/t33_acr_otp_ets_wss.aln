@@ -593,18 +593,42 @@
     ((WssClosedMsg _ reason) reason)
     ((:after wait-ms) "")))
 
-;; Number of open file descriptors in this process (via /proc/self/fd).
+;; Number of open file descriptors in this process, or 0 where the platform has no /proc to count.
 (def- open-fd-count () -> i64 !fs-ro
   (len (sys-readdir "/proc/self/fd")))
 
-;; Poll until the open fd count drops to at most limit or tries run out; returns the final count.
-(def- await-fd-count ((limit i64) (tries i64)) -> i64 (!fs-ro !actors)
-  (let ((n (open-fd-count)))
-    (if (or (fx<= n limit) (fx<= tries 0))
-      n
-      (progn
-        (recv-match ((:after 50) t))
-        (await-fd-count limit (fx- tries 1))))))
+;; Socket handle of a client connection.
+(def- wss-conn-fd ((conn ws/WsConn)) -> i64
+  (match conn
+    ((ws/WsConn f _ _ _ _ _ _ _) f)))
+
+;; Poll until fd has left the reactor, and until the descriptor count is back to limit where the platform
+;; can count descriptors at all. Neither condition is enough on Windows by itself: the reactor invalidates
+;; its record before it closes the native socket, so a nil peer address can precede the release, and there
+;; is no /proc to count. The Windows runner therefore gets the checkpoint below and reads the native TCP
+;; table for this process and server port, where a socket the reactor forgot is still in CLOSE_WAIT.
+(def- await-socket-released ((fd i64) (limit i64) (tries i64)) -> bool (!io !fs-ro !actors)
+  (cond
+    ((and (null (net/acr-tcp-peer-addr fd)) (or (fx= limit 0) (fx<= (open-fd-count) limit))) t)
+    ((fx<= tries 0) nil)
+    (t (progn (recv-match ((:after 50) t)) (await-socket-released fd limit (fx- tries 1))))))
+
+;; Wait for a file to appear, at most n times ten milliseconds.
+(def- await-release-file ((path str) (n i64)) -> bool (!fs !actors)
+  (cond
+    ((pairp (sys-stat path)) t)
+    ((fx= n 0) nil)
+    (t (recv-match ((:after 10) t)) (await-release-file path (fx- n 1)))))
+
+;; Pause with the server still listening, if a runner asked for it, so it can read the native TCP table for
+;; this process. The first file carries the server port, and the runner creates the second when it has looked.
+;; The port is written beside the first file and renamed into place, so the runner never reads part of it.
+(def- socket-checkpoint ((files (list str)) (port i64)) -> bool (!fs !actors)
+  (or (null files)
+      (let ((tmp (cat (nth 0 files) ".tmp")))
+        (write-file tmp (str port))
+        (assert-ok "wss-socket-checkpoint-published" (sys-rename tmp (nth 0 files)))
+        (assert-ok "wss-socket-checkpoint-released" (await-release-file (nth 1 files) 3000)))))
 
 ;; Mask a client payload with a fixed 4-byte key (RFC 6455 5.3).
 (def- raw-mask-loop ((p str) (i i64) (acc (list str))) -> str
@@ -701,7 +725,7 @@
     (assert-ok (cat "wss-" tag "-data") (equal (ws/wsmessage-data m) data))))
 
 ;; Run WSS test: server + pinned client echo, fragments, ping/pong, close, wrong-pin.
-(def- run-phase-6-wss () -> i64 (!io !fs-ro !actors !dyn)
+(def- run-phase-6-wss ((checkpoint (list str))) -> i64 (!io !fs !fs-ro !actors !dyn)
   (let* (((me (pid WssClosedNotice)) (self))
          (cp (tls/acr-tls-self-signed-cert))
          (cert-der (car cp))
@@ -756,13 +780,17 @@
       (ws/acr-ws-close conn 1000 "")
       (assert-ok "wss-big-srv-close" (fx> (len (wss-await-notice 5000)) -1)))
     ;; 11. A client that only reads the server's Close (never calling acr-ws-close) releases its socket.
-    (let ((fd0 (open-fd-count))
-          (conn (require-val "wss-srvclose-connect" (ws/acr-wss-connect-pinned "127.0.0.1" port "/echo" pub opts))))
+    (let* ((fd0 (open-fd-count))
+           (conn (require-val "wss-srvclose-connect" (ws/acr-wss-connect-pinned "127.0.0.1" port "/echo" pub opts)))
+           (cfd (wss-conn-fd conn)))
+      ;; The handle has to be live first, or the release check below could pass on a handle that never was.
+      (assert-ok "wss-srvclose-socket-live" (stringp (net/acr-tcp-peer-addr cfd)))
       (assert-ok "wss-srvclose-send" (ws/acr-ws-send-text conn "please-close"))
       (let ((m (require-val "wss-srvclose-recv" (ws/acr-ws-recv conn))))
         (assert-ok "wss-srvclose-kind" (and (eq (ws/wsmessage-kind m) 'close) (fx= (ws/wsmessage-code m) 1000))))
       (assert-ok "wss-srvclose-notice" (equal (wss-await-notice 5000) "srv-closed"))
-      (assert-ok "wss-client-fd-released" (fx<= (await-fd-count fd0 60) fd0)))
+      (assert-ok "wss-client-fd-released" (await-socket-released cfd fd0 60))
+      (socket-checkpoint checkpoint port))
     ;; 12. A stalled TLS handshake does not block other clients.
     (let ((stall1 (require-val "wss-stall-tcp" (net/acr-tcp-connect-opt "127.0.0.1" port 2000))))
       (recv-match ((:after 100) t))
@@ -791,14 +819,17 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Execute all 6 test phases and print PASS summary.
-(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !try)
-  (let* ((t0 (sys-time-ns))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !actors !dyn !try)
+  (let* ((checkpoint (cli-args))
+         (_args (assert-ok "expected no arguments, or a checkpoint and a release file"
+                  (or (null checkpoint) (fx= (length checkpoint) 2))))
+         (t0 (sys-time-ns))
          (p1 (run-phase-1-gen-server))
          (p2 (run-phase-2-dyn-sup))
          (p3 (run-phase-3-task-pool))
          (p4 (run-phase-4-pub-sub))
          (p5 (run-phase-5-ets))
-         (p6 (run-phase-6-wss))
+         (p6 (run-phase-6-wss checkpoint))
          (t1 (sys-time-ns))
          (total-ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
     (print (cat "PASS t33_acr_otp_ets_wss: gen_srv=" (str p1)

@@ -1896,7 +1896,7 @@
                    (equal got '(((if (== role 1) 1048576 262144) "rt_acr_win_native_start" 65536) (2097152 "rt_acr_win_scheduler_start" 65536))))
       (cat "thread stack reservations: " (format-sexp got)))))
 
-;; Verify that Win64 hashing uses portable leaves and both read-line forms use the dirty pool.
+;; Verify that Win64 hashing uses portable leaves, both read-line forms use the dirty pool and try-send is a hook.
 (def- wac-builtins (man) (!jit !io !try)
   (let* ((full (xa-acr-win-full-manifest))
          (crc (wac-read (wac-build '((def main () (crc32c-str 0 "123456789" 0 9))) man nil)))
@@ -1909,7 +1909,12 @@
          (rl (wac-read (wac-build '((def main () !io (read-line))) full nil)))
          (rl-s (at rl 1))
          (rl-c (wac-read (wac-build '((def main () (!io !dyn) read-line)) full t)))
-         (rl-cs (at rl-c 1)))
+         (rl-cs (at rl-c 1))
+         (ts (wac-read (wac-build '((def __acr_rt_try_send (p m) !actors t) (def __acr_rt_self () !actors 0)
+                                     (def main () !actors (__acr_rt_try_send (__acr_rt_self) 1))) full t))))
+    ;; A tail-jump edge out of the user function, not just a retained symbol: the manifest could keep the
+    ;; routine while the hook went somewhere else entirely.
+    (wac-edge ts "xfn_3" "rt_acr_try_send" 233 nil)
     (wac-check (and (has crc-s "rt_crc32c_raw") (has crc-s "rt_crc32c_sw")
                     (not (has crc-s "rt_crc32c_hw")) (not (has crc-s "rt_x64_detect_sse42")))
       "crc32c-str must lower to portable rt_crc32c_sw without SysV HW leaf")
