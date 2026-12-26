@@ -39,6 +39,37 @@
 (def- tamper ((s str)) -> str
   (cat (bytes-byte (fxxor 1 (byte s 0))) (sub s 1 (len s))))
 
+;; Flip bits at an arbitrary byte index without changing length.
+(def- flip-at ((s str) (idx i64) (mask i64)) -> str
+  (cat (sub s 0 idx) (cat (bytes-byte (fxxor mask (byte s idx))) (sub s (fx+ idx 1) (len s)))))
+
+;; Replace a single byte at idx without changing length.
+(def- put-at ((s str) (idx i64) (val i64)) -> str
+  (cat (sub s 0 idx) (cat (bytes-byte val) (sub s (fx+ idx 1) (len s)))))
+
+;; Flip the final byte (for trailing AEAD tags and signatures).
+(def- tamper-last ((s str)) -> str
+  (flip-at s (fx- (len s) 1) 1))
+
+;; Decode a constant hex fixture, failing loudly on malformed test vectors.
+(def- hx ((h str)) -> str
+  (ok (c/hex-decode h)))
+
+;; Exact 32-byte little-endian addition (mod 2^256) for Ed25519 S + L malleability checks.
+(def- add-le32-loop ((a str) (b str) (i i64) (carry i64) (acc str)) -> str
+  (if (fx= i 32) acc
+    (let ((sum (fx+ (fx+ (byte a i) (byte b i)) carry)))
+      (add-le32-loop a b (fx+ i 1) (fxshr sum 8) (cat acc (bytes-byte (fxand sum 255)))))))
+
+;; Add two 32-byte little-endian unsigned integers modulo 2^256.
+(def- add-le32 ((a str) (b str)) -> str
+  (add-le32-loop a b 0 0 ""))
+
+;; Write the 20-bit packed ML-DSA-65 z[0] value v (gamma1 - z[0]) at offset 48, preserving adjacent bits.
+(def- set-mldsa65-z0 ((sig str) (v i64)) -> str
+  (let ((b2 (fxor (fxand (byte sig 50) 240) (fxand (fxshr v 16) 15))))
+    (put-at (put-at (put-at sig 48 (fxand v 255)) 49 (fxand (fxshr v 8) 255)) 50 b2)))
+
 ;; Make assertion failures diagnostic even when a Wasm host contains the trap.
 (def- require ((pass bool) (label str)) -> bool
   (if pass t (error label)))
@@ -86,7 +117,82 @@
     (require (equal (h/x4-out four 0 200) (h/shake256 msg 200)) "SHAKE256 lane 0")
     (row "keccak" (list (h/sha3-256 msg) single four (bytes-keccak-f1600-4x states)))))
 
-;; Compare native accelerated AEAD with the portable and library paths, including rejected AAD.
+;; Verify hostile-input AEAD rejections (tag/AAD/CT bit flips, truncated tag) and empty-PT + AAD round-trip.
+(def- aead-hostile-checks ((k16 str) (key str) (nonce str) (aad str) (a128 str) (a256 str) (ch str)) -> bool
+  (let* ((bad-aad (tamper aad))
+         (a128-auth "aes128-gcm: authentication failed")
+         (a256-auth "aes256-gcm: authentication failed")
+         (ch-auth "crypto: aead authentication failed")
+         (a128-short "aes128-gcm: ciphertext too short")
+         (a256-short "aes256-gcm: ciphertext too short")
+         (ch-short "crypto: aead ciphertext shorter than 16-byte tag")
+         (a128-m1 (sub a128 0 (fx- (len a128) 1)))
+         (a256-m1 (sub a256 0 (fx- (len a256) 1)))
+         (ch-m1 (sub ch 0 (fx- (len ch) 1)))
+         (e128 (bytes-aes128-gcm-seal k16 nonce aad ""))
+         (e256 (bytes-aes256-gcm-seal key nonce aad ""))
+         (ech (bytes-chacha20-poly1305-seal key nonce aad "")))
+    ;; Tag bit flips rejected across all three AEADs (runtime builtins + library + pure-Alien SW ChaCha20-Poly1305).
+    (require (and (null (bytes-aes128-gcm-open k16 nonce aad (tamper-last a128)))
+                  (rejected-with (hp/aes128-gcm-open k16 nonce aad (tamper-last a128)) a128-auth)
+                  (null (bytes-aes256-gcm-open key nonce aad (tamper-last a256)))
+                  (rejected-with (hp/aes256-gcm-open key nonce aad (tamper-last a256)) a256-auth)
+                  (null (bytes-chacha20-poly1305-open key nonce aad (tamper-last ch)))
+                  (rejected-with (c/chacha20-poly1305-open key nonce aad (tamper-last ch)) ch-auth)
+                  (rejected-with (c/chacha20-poly1305-open-sw key nonce aad (tamper-last ch) 0 (len ch)) ch-auth))
+             "AEAD tag flip reject")
+    ;; AAD bit flips rejected across all three AEADs.
+    (require (and (null (bytes-aes128-gcm-open k16 nonce bad-aad a128))
+                  (rejected-with (hp/aes128-gcm-open k16 nonce bad-aad a128) a128-auth)
+                  (null (bytes-aes256-gcm-open key nonce bad-aad a256))
+                  (rejected-with (hp/aes256-gcm-open key nonce bad-aad a256) a256-auth)
+                  (null (bytes-chacha20-poly1305-open key nonce bad-aad ch))
+                  (rejected-with (c/chacha20-poly1305-open key nonce bad-aad ch) ch-auth)
+                  (rejected-with (c/chacha20-poly1305-open-sw key nonce bad-aad ch 0 (len ch)) ch-auth))
+             "AEAD AAD flip reject")
+    ;; Ciphertext bit flips rejected across all three AEADs.
+    (require (and (null (bytes-aes128-gcm-open k16 nonce aad (tamper a128)))
+                  (rejected-with (hp/aes128-gcm-open k16 nonce aad (tamper a128)) a128-auth)
+                  (null (bytes-aes256-gcm-open key nonce aad (tamper a256)))
+                  (rejected-with (hp/aes256-gcm-open key nonce aad (tamper a256)) a256-auth)
+                  (null (bytes-chacha20-poly1305-open key nonce aad (tamper ch)))
+                  (rejected-with (c/chacha20-poly1305-open key nonce aad (tamper ch)) ch-auth)
+                  (rejected-with (c/chacha20-poly1305-open-sw key nonce aad (tamper ch) 0 (len ch)) ch-auth))
+             "AEAD CT flip reject")
+    ;; Truncated tags (<16 B short-ciphertext and len-1 auth-fail) rejected across runtime and library paths.
+    (require (and (null (bytes-aes128-gcm-open k16 nonce aad (sub a128 0 15)))
+                  (null (bytes-aes128-gcm-open k16 nonce aad a128-m1))
+                  (rejected-with (hp/aes128-gcm-open k16 nonce aad (sub a128 0 15)) a128-short)
+                  (rejected-with (hp/aes128-gcm-open k16 nonce aad a128-m1) a128-auth)
+                  (null (bytes-aes256-gcm-open key nonce aad (sub a256 0 15)))
+                  (null (bytes-aes256-gcm-open key nonce aad a256-m1))
+                  (rejected-with (hp/aes256-gcm-open key nonce aad (sub a256 0 15)) a256-short)
+                  (rejected-with (hp/aes256-gcm-open key nonce aad a256-m1) a256-auth)
+                  (null (bytes-chacha20-poly1305-open key nonce aad (sub ch 0 15)))
+                  (null (bytes-chacha20-poly1305-open key nonce aad ch-m1))
+                  (rejected-with (c/chacha20-poly1305-open key nonce aad (sub ch 0 15)) ch-short)
+                  (rejected-with (c/chacha20-poly1305-open key nonce aad ch-m1) ch-auth)
+                  (rejected-with (c/chacha20-poly1305-open-sw key nonce aad (sub ch 0 15) 0 15) ch-short)
+                  (rejected-with (c/chacha20-poly1305-open-sw key nonce aad ch-m1 0 (len ch-m1)) ch-auth))
+             "AEAD truncated tag reject")
+    ;; Empty plaintext + non-empty AAD round-trip and tamper rejection.
+    (require (and (= (len e128) 16) (= (len e256) 16) (= (len ech) 16)
+                  (equal e128 (ok (hp/aes128-gcm-seal k16 nonce aad "")))
+                  (equal e256 (ok (hp/aes256-gcm-seal key nonce aad "")))
+                  (equal ech (ok (c/chacha20-poly1305-seal key nonce aad "")))
+                  (equal "" (bytes-aes128-gcm-open k16 nonce aad e128))
+                  (equal "" (ok (hp/aes128-gcm-open k16 nonce aad e128)))
+                  (equal "" (bytes-aes256-gcm-open key nonce aad e256))
+                  (equal "" (ok (hp/aes256-gcm-open key nonce aad e256)))
+                  (equal "" (bytes-chacha20-poly1305-open key nonce aad ech))
+                  (equal "" (ok (c/chacha20-poly1305-open key nonce aad ech)))
+                  (equal "" (ok (c/chacha20-poly1305-open-sw key nonce aad ech 0 16)))
+                  (null (bytes-aes128-gcm-open k16 nonce bad-aad e128))
+                  (null (bytes-aes256-gcm-open key nonce aad (tamper-last e256)))
+                  (null (bytes-chacha20-poly1305-open key nonce bad-aad ech))) "AEAD empty PT + AAD")
+    t))
+
+;; Compare native accelerated AEAD with the portable and library paths, including hostile-input parity.
 (def- aead-row ((key str) (msg str)) -> (pair str str)
   (let* ((k16 (sub key 0 16)) (nonce (sub key 16 28)) (aad "odd-length AAD!")
          (a128 (bytes-aes128-gcm-seal k16 nonce aad msg))
@@ -96,21 +202,89 @@
                   (equal a256 (ok (hp/aes256-gcm-seal key nonce aad msg)))
                   (equal ch (ok (c/chacha20-poly1305-seal key nonce aad msg)))) "AEAD library vs runtime seal")
     (require (and (equal msg (bytes-aes128-gcm-open k16 nonce aad a128))
+                  (equal msg (ok (hp/aes128-gcm-open k16 nonce aad a128)))
                   (equal msg (bytes-aes256-gcm-open key nonce aad a256))
+                  (equal msg (ok (hp/aes256-gcm-open key nonce aad a256)))
                   (equal msg (bytes-chacha20-poly1305-open key nonce aad ch))
-                  (equal msg (ok (c/chacha20-poly1305-open key nonce aad ch)))) "AEAD open")
-    (require (and (null (bytes-aes128-gcm-open k16 nonce "bad" a128))
-                  (null (bytes-aes256-gcm-open key nonce aad (tamper a256)))
-                  (null (bytes-chacha20-poly1305-open key nonce aad (sub ch 0 15)))) "AEAD reject")
+                  (equal msg (ok (c/chacha20-poly1305-open key nonce aad ch)))
+                  (equal msg (ok (c/chacha20-poly1305-open-sw key nonce aad ch 0 (len ch))))) "AEAD open")
+    (aead-hostile-checks k16 key nonce aad a128 a256 ch)
     (row "aead" (list a128 a256 ch (aes/aes128-ct-block k16 k16) (aes/aes256-ct-block key k16)))))
 
-;; Store public keys, shared secret and Ed25519 signature; reject a changed message.
+;; Reject all 14 RFC 7748 X25519 low-order u-coordinate encodings with the exact fail-closed diagnostic.
+(def- check-x25519-low-order ((sk str) (pts (list str))) -> bool
+  (if (null pts) t
+    (progn
+      (require (rejected-with (c/x25519 sk (car pts)) "crypto: low-order point") "X25519 low-order point")
+      (check-x25519-low-order sk (cdr pts)))))
+
+;; Reject small-order and non-canonical Ed25519 points with exact status classification under forgery shapes.
+(def- check-ed25519-bad-pts ((pts (list str)) (want-status sym) (id-pt str) (z32 str)) -> bool
+  (if (null pts) t
+    (let ((pt (car pts)))
+      (require (and (eq (c/ed25519-point-status pt) want-status)
+                    (not (c/ed25519-verify pt "" (cat id-pt z32)))
+                    (not (c/ed25519-verify id-pt "" (cat pt z32)))) "Ed25519 bad point reject")
+      (check-ed25519-bad-pts (cdr pts) want-status id-pt z32))))
+
+;; Verify all 14 RFC 7748 X25519 low-order encodings and Ed25519 torsion, S >= L, and non-canonical R guards.
+(def- curve25519-hostile-checks ((seed str) (ed str) (msg str) (sig str)) -> bool
+  (let* ((z32 (hx "0000000000000000000000000000000000000000000000000000000000000000"))
+         (u1 (flip-at z32 0 1))
+         (base-b (hx "5866666666666666666666666666666666666666666666666666666666666666"))
+         (mone (hx "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (p25519 (hx "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (p-plus-1 (hx "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (p-plus-3 (hx "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (y3 (put-at z32 0 3))
+         (o8a (hx "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"))
+         (o8b (hx "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"))
+         (t8 (hx "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"))
+         (t8n (hx "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"))
+         ;; All 14 RFC 7748 X25519 low-order encodings (7 canonical/non-canonical u plus 7 MSB-set aliases).
+         (x-low14 (list z32 u1 o8a o8b mone p25519 p-plus-1
+                        (flip-at z32 31 128) (flip-at u1 31 128)
+                        (flip-at o8a 31 128) (flip-at o8b 31 128) (flip-at mone 31 128)
+                        (flip-at p25519 31 128) (flip-at p-plus-1 31 128)))
+         (ed-small-order (list u1 mone z32 (flip-at z32 31 128) t8 (flip-at t8 31 128) t8n (flip-at t8n 31 128)))
+         (ed-invalid (list (flip-at u1 31 128) (flip-at mone 31 128) p25519 p-plus-1
+                           (flip-at p25519 31 128) (flip-at p-plus-1 31 128) p-plus-3))
+         (r-part (sub sig 0 32))
+         (s-part (sub sig 32 64))
+         (s-eq-l (hx "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (s-l-plus-1 (hx "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (s-plus-l (add-le32 s-part s-eq-l))
+         ;; S = k * a mod L for R = identity, A = ed, msg: satisfies S*B = 0 + k*A, isolating R small-order guard.
+         (s-r-torsion (hx "062185fa9004dac0d2c62e77930f55473754245eaa3881f35e8a70a4202dfa04")))
+    (check-x25519-low-order seed x-low14)
+    (check-ed25519-bad-pts ed-small-order 'small-order u1 z32)
+    (check-ed25519-bad-pts ed-invalid 'invalid u1 z32)
+    ;; Independent torsion isolation: A=id with (R=B, S=1) isolates A guard; R=id with S=k*a mod L isolates R guard.
+    (require (and (eq (c/ed25519-point-status base-b) 'valid)
+                  (not (c/ed25519-verify u1 msg (cat base-b u1)))
+                  (not (c/ed25519-verify ed msg (cat u1 s-r-torsion)))) "Ed25519 independent A/R torsion reject")
+    ;; Canonical y = 3 is valid, while non-canonical aliases y = p + 1 and y = p + 3 are invalid.
+    (require (and (eq (c/ed25519-point-status y3) 'valid)
+                  (not (c/ed25519-verify ed msg (cat p-plus-1 s-part)))
+                  (not (c/ed25519-verify ed msg (cat p-plus-3 s-part)))) "Ed25519 non-canonical R reject")
+    ;; Non-canonical S >= L (S = L, S = L + 1, and algebraic malleation R || (s + L)) plus bit-flips/truncation.
+    (require (and (not (c/ed25519-verify ed msg (cat r-part s-eq-l)))
+                  (not (c/ed25519-verify ed msg (cat r-part s-l-plus-1)))
+                  (not (c/ed25519-verify ed msg (cat r-part s-plus-l)))
+                  (not (c/ed25519-verify ed msg (tamper sig)))
+                  (not (c/ed25519-verify ed msg (flip-at sig 32 1)))
+                  (not (c/ed25519-verify ed msg (tamper-last sig)))
+                  (not (c/ed25519-verify ed msg (sub sig 0 63)))) "Ed25519 S>=L and bit-flip reject")
+    t))
+
+;; Store public keys, shared secret and Ed25519 signature; reject hostile Curve25519 inputs.
 (def- curve25519-row ((seed str) (other str) (msg str)) -> (pair str str)
   (let* ((pub (ok (c/x25519-base seed))) (peer (ok (c/x25519-base other)))
          (shared (ok (c/x25519 seed peer))) (ed (ok (c/ed25519-public-key seed)))
          (sig (ok (c/ed25519-sign seed msg))))
     (require (equal shared (ok (c/x25519 other pub))) "X25519 agreement")
     (require (and (c/ed25519-verify ed msg sig) (not (c/ed25519-verify ed "bad" sig))) "Ed25519 verify")
+    (curve25519-hostile-checks seed ed msg sig)
     (row "curve25519" (list pub peer shared ed sig))))
 
 ;; Verify P-256 ECDSA through the BigInt signature interface.
@@ -127,19 +301,62 @@
   (let* ((keys (ok (kem/mlkem768-keygen-seed (cat seed other))))
          (pk (kem/kemkeys-ek keys)) (sk (kem/kemkeys-dk keys))
          (enc (ok (kem/mlkem768-encaps-internal pk other)))
-         (ct (kem/kemenc-ct enc)) (ss (ok (kem/mlkem768-decaps sk ct))))
+         (ct (kem/kemenc-ct enc)) (ss (ok (kem/mlkem768-decaps sk ct)))
+         (bad-ct (tamper ct))
+         (imp1 (ok (kem/mlkem768-decaps sk bad-ct)))
+         (imp2 (ok (kem/mlkem768-decaps sk bad-ct)))
+         ;; FIPS 203 Section 7.2: set coeff 0 = 3328 (0x0d00, max valid) and 3329 (0x0d01, invalid), preserving byte 1 high nibble.
+         (b1-hi (fxand (byte pk 1) 240))
+         (max-ek-coeff (put-at (put-at pk 0 0) 1 (fxor b1-hi 13)))
+         (bad-ek-coeff (put-at (put-at pk 0 1) 1 (fxor b1-hi 13))))
     (require (and (= (len pk) 1184) (= (len sk) 2400) (= (len ct) 1088) (= (len ss) 32)) "ML-KEM output sizes")
     (require (equal ss (kem/kemenc-ss enc)) "ML-KEM agreement")
-    (require (not (equal ss (ok (kem/mlkem768-decaps sk (tamper ct))))) "ML-KEM implicit rejection")
+    (require (and (= (len imp1) 32)
+                  (equal imp1 (h/shake256 (cat (sub sk 2368 2400) bad-ct) 32))
+                  (equal imp1 imp2) (not (equal imp1 ss))) "ML-KEM deterministic implicit rejection")
+    (require (and (kem/mlkem768-check-ek pk)
+                  (kem/mlkem768-check-ek max-ek-coeff)
+                  (not (kem/mlkem768-check-ek bad-ek-coeff))
+                  (rejected-with (kem/mlkem768-encaps-internal bad-ek-coeff other)
+                    "mlkem: encapsulation key coefficient >= q (modulus check failed)")
+                  (not (kem/mlkem768-check-ek (sub pk 0 1183)))
+                  (rejected-with (kem/mlkem768-encaps-internal (sub pk 0 1183) other)
+                    "mlkem: encapsulation key has the wrong length")
+                  (rejected-with (kem/mlkem768-encaps-internal (cat pk (bytes-byte 0)) other)
+                    "mlkem: encapsulation key has the wrong length")
+                  (rejected-with (kem/mlkem768-decaps sk (sub ct 0 1087))
+                    "mlkem: ciphertext has the wrong length")
+                  (rejected-with (kem/mlkem768-decaps sk (cat ct (bytes-byte 0)))
+                    "mlkem: ciphertext has the wrong length")
+                  (rejected-with (kem/mlkem768-decaps (sub sk 0 2399) ct)
+                    "mlkem: decapsulation key has the wrong length")) "ML-KEM hostile ek/ct/dk reject")
     (row "ml-kem-768" (list pk sk ct ss))))
 
-;; Sign and verify ML-DSA-65 with a context, and require the context to bind the signature.
+;; Sign and verify ML-DSA-65 with a context, and enforce tamper and z-norm boundary rejections.
 (def- dsa-row ((seed str) (msg str)) -> (pair str str)
   (let* ((keys (ok (dsa/mldsa-keygen 65 seed))) (pk (dsa/keypair-pk keys)) (sk (dsa/keypair-sk keys))
-         (sig (ok (dsa/mldsa-sign-deterministic 65 seed msg "context"))))
+         (sig (ok (dsa/mldsa-sign-deterministic 65 seed msg "context")))
+         ;; ML-DSA-65: gamma1 = 524288, beta = 196; packed v = gamma1 - z[0].
+         (sig-z-pos (set-mldsa65-z0 sig 196))
+         (sig-z-neg (set-mldsa65-z0 sig (fx- (fx* 2 524288) 196)))
+         (sig-z-ok (set-mldsa65-z0 sig 197))
+         (sig-z-neg-ok (set-mldsa65-z0 sig (fx- (fx* 2 524288) 197))))
     (require (and (= (len pk) 1952) (= (len sk) 4032) (= (len sig) 3309)) "ML-DSA output sizes")
     (require (and (dsa/mldsa-verify 65 pk msg "context" sig)
-                  (not (dsa/mldsa-verify 65 pk msg "wrong" sig))) "ML-DSA verify")
+                  (not (dsa/mldsa-verify 65 pk msg "wrong" sig))
+                  (not (dsa/mldsa-verify 65 pk (tamper msg) "context" sig))
+                  (not (dsa/mldsa-verify 65 pk msg "context" (tamper sig)))
+                  (not (dsa/mldsa-verify 65 pk msg "context" (tamper-last sig)))
+                  (not (dsa/mldsa-verify 65 pk msg "context" (sub sig 0 3308)))
+                  (not (dsa/mldsa-verify 65 pk msg "context" (cat sig (bytes-byte 0))))) "ML-DSA verify and tamper")
+    (require (and (rejected-with (dsa/decode-signature 65 sig-z-pos) "mldsa: z out of range")
+                  (not (dsa/mldsa-verify 65 pk msg "context" sig-z-pos))
+                  (rejected-with (dsa/decode-signature 65 sig-z-neg) "mldsa: z out of range")
+                  (not (dsa/mldsa-verify 65 pk msg "context" sig-z-neg))
+                  (not (rejected (dsa/decode-signature 65 sig-z-ok)))
+                  (not (dsa/mldsa-verify 65 pk msg "context" sig-z-ok))
+                  (not (rejected (dsa/decode-signature 65 sig-z-neg-ok)))
+                  (not (dsa/mldsa-verify 65 pk msg "context" sig-z-neg-ok))) "ML-DSA coeff-0 z norm bound")
     (row "ml-dsa-65" (list pk sk sig))))
 
 ;; Complete the NIST PQ Triad with FIPS 205 SLH-DSA-SHA2-128s keygen, deterministic sign, and tamper rejections.
@@ -156,8 +373,16 @@
     (require (and (slh/slhdsa-verify-expanded vk msg "slh-ctx" sig)
                   (slh/slhdsa-verify p pk-raw msg "slh-ctx" sig)) "SLH-DSA-SHA2-128s verify")
     (require (and (not (slh/slhdsa-verify p pk-raw (tamper msg) "slh-ctx" sig))
+                  (not (slh/slhdsa-verify-expanded vk (tamper msg) "slh-ctx" sig))
                   (not (slh/slhdsa-verify p pk-raw msg "slh-ctx" (tamper sig)))
-                  (not (slh/slhdsa-verify p pk-raw msg "wrong" sig))) "SLH-DSA-SHA2-128s tamper reject")
+                  (not (slh/slhdsa-verify p pk-raw msg "slh-ctx" (tamper-last sig)))
+                  (not (slh/slhdsa-verify-expanded vk msg "slh-ctx" (tamper-last sig)))
+                  (not (slh/slhdsa-verify p pk-raw msg "wrong" sig))
+                  (not (slh/slhdsa-verify p pk-raw msg "slh-ctx" (sub sig 0 (fx- (len sig) 1))))
+                  (not (slh/slhdsa-verify p pk-raw msg "slh-ctx" (cat sig (bytes-byte 0))))
+                  (not (slh/slhdsa-verify p pk-raw msg "slh-ctx" ""))
+                  (not (slh/slhdsa-verify-expanded vk msg "slh-ctx" (sub sig 0 (fx- (len sig) 1)))))
+             "SLH-DSA-SHA2-128s tamper and wrong-length reject")
     (row "slh-dsa-sha2-128s" (list pk-raw sk-raw sig))))
 
 ;; Verify RFC 9106 Sections 5.2-5.3 Argon2i & Argon2id exact 32-byte KDF vectors and single-lane PHC verify.
