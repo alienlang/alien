@@ -1111,6 +1111,150 @@
          (p3-f32-ok (th/ok-len-p (hj (p/JoinInner) cfg p3-f32-l p3-f32-r 1 k0) 1)))
     (and p1-in p1-sm p1-an p2-hj p2-as p3-ok p3-i32-ok p3-dec-ok p3-f32-ok)))
 
+;; Pins all 8 ASOF combinations (Le/Lt/Ge/Gt x FirstSeq/LastSeq) with duplicate strict & equal neighbors + tolerance.
+(def- asof-4op-tie-pins () -> bool
+  (let* ((k0 (s/dw-pvec-from-list (list 0)))
+         (al (th/row-list (list (list (s/DwValI64 1) (s/DwValI64 10)))))
+         (ar (th/row-list (list (list (s/DwValI64 1) (s/DwValI64 5) (s/DwValI64 51))
+                                (list (s/DwValI64 1) (s/DwValI64 5) (s/DwValI64 52))
+                                (list (s/DwValI64 1) (s/DwValI64 10) (s/DwValI64 101))
+                                (list (s/DwValI64 1) (s/DwValI64 10) (s/DwValI64 102))
+                                (list (s/DwValI64 1) (s/DwValI64 15) (s/DwValI64 151))
+                                (list (s/DwValI64 1) (s/DwValI64 15) (s/DwValI64 152)))))
+         (asof-val (lambda ((op p/DwAsofOp) (tie p/DwAsofTie) (has-tol bool) (tol i64)) -> i64
+                     (match (ej/dw-exec-asof-join-rows nil al ar 3 k0 k0 1 1 op has-tol tol -1 -1 tie)
+                       ((res/Ok rs) (if (null rs) -1 (match (pvec-ref (car rs) 4) ((s/DwValI64 v) v) (_ -2))))
+                       (_ -3)))))
+    (and (fx= (asof-val (p/AsofLe) (p/TieFirstSeq) nil -1) 101)
+         (fx= (asof-val (p/AsofLe) (p/TieLastSeq) nil -1) 102)
+         (fx= (asof-val (p/AsofLt) (p/TieFirstSeq) nil -1) 51)
+         (fx= (asof-val (p/AsofLt) (p/TieLastSeq) nil -1) 52)
+         (fx= (asof-val (p/AsofGe) (p/TieFirstSeq) nil -1) 101)
+         (fx= (asof-val (p/AsofGe) (p/TieLastSeq) nil -1) 102)
+         (fx= (asof-val (p/AsofGt) (p/TieFirstSeq) nil -1) 151)
+         (fx= (asof-val (p/AsofGt) (p/TieLastSeq) nil -1) 152)
+         (fx= (asof-val (p/AsofGt) (p/TieFirstSeq) t 5) 151)
+         (fx= (asof-val (p/AsofGt) (p/TieFirstSeq) t 4) -1)
+         (fx= (asof-val (p/AsofLt) (p/TieLastSeq) t 5) 52)
+         (fx= (asof-val (p/AsofLt) (p/TieLastSeq) t 4) -1))))
+
+;; Put the only matching key in the last probed slot. The second row must miss after a full circuit.
+(def- q4-full-range ((n i64)) -> bool
+  (let* ((mask (fx- n 1)) (seed 17)
+         (last (fxand (fx- (fxand (s/dw-fast-hash-i64 seed 7) mask) 1) mask))
+         (keys (i64-vec-set (i64-vec-make n 9) last 7))
+         (uids (i64-vec-set (i64-vec-make 2 7) 1 8))
+         (amts (f64-vec-set (f64-vec-make 2 3.5) 1 100.0))
+         (ch (c/make-dwchunk 2 (s/dw-pvec-from-list (list (c/ChunkI64 (i64-vec-make 2 10) nil)
+                                                           (c/ChunkI64 uids nil) (c/ChunkF64 amts nil)))))
+         (pr (ej/dw-q4-ht-range seed keys (i32-vec-make n 0) (u8-vec-make n 1) mask
+               (pvec-push (pvec-empty) (cons ch 0)) 0 1 0 1 2 10 1 (i64-vec-make 1 0) (f64-vec-make 1 0.0))))
+    (and (fx= (i64-vec-ref (car pr) 0) 1) (f64= (f64-vec-ref (cdr pr) 0) 3.5))))
+
+;; Verifies dw-q4-i32-range preserves exact modulo-2^60 counter wrap on caller-seeded fixnum and wide-64 accumulators.
+(def- q4-i32-wrap-ok () -> bool
+  (let* ((ch (c/make-dwchunk 1 (s/dw-pvec-from-list
+               (list (c/ChunkI64 (i64-vec-make 1 10) nil)
+                     (c/ChunkI64 (i64-vec-make 1 1) nil)
+                     (c/ChunkF64 (f64-vec-make 1 3.5) nil)))))
+         (chs (pvec-push (pvec-empty) (cons ch 0)))
+         (lut (i32-vec-make 2 0))
+         (sb (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 24) (u64-shl 1 60))
+                                                 (u64- (u64-shl 1 63) 1))
+                               (u64-shl 1 63)))
+         (wv (bytes-to-i64-vec (strbuf-to-str sb) 0 3))
+         (chk (lambda ((seed int) (want i64)) -> bool
+                (let ((pr (ej/dw-q4-i32-range lut 0 1 chs 0 1 0 1 2 10
+                            (i64-vec-set (i64-vec-make 1 0) 0 seed) (f64-vec-make 1 0.0))))
+                  (and (equal (i64-vec-ref (car pr) 0) want) (f64= (f64-vec-ref (cdr pr) 0) 3.5))))))
+    (and (chk 0 1)
+         (chk 1152921504606846975 0)
+         (chk -2 1152921504606846975)
+         (chk -1 0)
+         (chk -1152921504606846976 1)
+         (chk (i64-vec-ref wv 0) 1)
+         (chk (i64-vec-ref wv 1) 0)
+         (chk (i64-vec-ref wv 2) 1))))
+
+;; Builds a wide n-column row with val-at at target-col and exact I64 7 elsewhere.
+(def- mk-wide-row ((i i64) (n i64) (target-col i64) (val-at s/DwVal) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+  (if (fx>= i n) acc
+    (mk-wide-row (fx+ i 1) n target-col val-at (pvec-push acc (if (fx= i target-col) val-at (s/DwValI64 7))))))
+
+;; Builds key-index pvec [0, 1, ..., n-1].
+(def- mk-key-idxs ((i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+  (if (fx>= i n) acc (mk-key-idxs (fx+ i 1) n (pvec-push acc i))))
+
+;; Pins multi-column mixed-key joins where col > 0 (col 1 AND col 31 across 30-col word boundary) differs from col 0,
+;; plus extreme signed 64-bit timestamps (INT64_MIN / INT64_MAX) in Q6 CSR ASOF.
+(def- multi-col-mixed-and-q6-i64-pins () -> bool
+  (let* ((cfg (s/dw-default-config))
+         ;; 2-col join: col 0 is exact I64 (distinct 2^53+1 vs 2^53+2 -> must NOT match if col 0 becomes float!),
+         ;; col 1 is mixed I64(1) vs F64(1.0) -> MUST match! (Kills merge-side-modes write-to-0 mutant!)
+         (k01 (s/dw-pvec-from-list (list 0 1)))
+         (big1 9007199254740993) (big2 9007199254740994)
+         (ml (th/row-list (list (list (s/DwValI64 big1) (s/DwValI64 1)))))
+         (mr-hit (th/row-list (list (list (s/DwValI64 big1) (s/DwValF64 1.0)))))
+         (mr-miss (th/row-list (list (list (s/DwValI64 big2) (s/DwValF64 1.0)))))
+         (ok2 (and (th/ok-len-p (hj (p/JoinInner) cfg ml mr-hit 2 k01) 1)
+                   (th/ok-len-p (hj (p/JoinInner) cfg ml mr-miss 2 k01) 0)))
+         ;; 33-col join: col 0 exact I64, col 31 mixed I64(1) vs F64(1.0) (crosses 30-col 60-bit word boundary!).
+         (k33 (mk-key-idxs 0 33 (pvec-empty)))
+         (wl (list (mk-wide-row 0 33 31 (s/DwValI64 1) (pvec-empty))))
+         (wr (list (mk-wide-row 0 33 31 (s/DwValF64 1.0) (pvec-empty))))
+         (ok33 (th/ok-len-p (hj (p/JoinInner) cfg wl wr 33 k33) 1))
+         ;; Wide labels must not take the fixnum fast path even with narrow events, or vice versa.
+         (sb-ev (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 16) (u64-shl 1 63)) (u64- (u64-shl 1 63) 1)))
+         (ev-ts (bytes-to-i64-vec (strbuf-to-str sb-ev) 0 2))
+         (sb-lb (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 24) (u64-shl 1 63)) 0)
+                                  (u64- (u64-shl 1 63) 1)))
+         (lb-ts (bytes-to-i64-vec (strbuf-to-str sb-lb) 0 3))
+         (narrow (i64-vec-set (i64-vec-make 2 -1) 1 1))
+         ;; One wide end is enough to leave the fixnum path, even when the other end and every label are fixnums.
+         (wide-first (i64-vec-set (i64-vec-make 2 (i64-vec-ref ev-ts 0)) 1 1))
+         (wide-last (i64-vec-set (i64-vec-make 2 (i64-vec-ref ev-ts 1)) 0 -1))
+         (fx-lbs (i64-vec-set (i64-vec-set (i64-vec-make 3 -5) 1 0) 2 2)))
+    (and ok2 ok33
+         (q6-csr-pins ev-ts lb-ts 3 11.0 11.0 22.0)
+         (q6-csr-pins wide-first fx-lbs 3 11.0 11.0 22.0)
+         (q6-csr-pins wide-last fx-lbs 2 0.0 11.0 11.0)
+         (q6-csr-pins narrow lb-ts 2 0.0 11.0 22.0)
+         (q6-csr-pins ev-ts (i64-vec-make 3 0) 3 11.0 11.0 11.0)
+         (q6-csr-pins (i64-vec-make 2 7) (i64-vec-make 3 7) 3 22.0 22.0 22.0))))
+
+;; Empty zone maps force the binary-search path. Amounts distinguish duplicate timestamps.
+(def- q6-csr-pins ((ev-ts i64-vec) (lb-ts i64-vec) (hits i64) (a f64) (b f64) (d f64)) -> bool
+  (let* ((mksc (lambda ((nm str) (cols (list s/DwColDef))) -> s/DwSchema
+                 (match (s/dw-make-schema nm (s/dw-pvec-from-list cols) (pvec-empty))
+                   ((res/Ok x) x) ((res/Err _) (error nm)))))
+         (esc (funcall mksc "q6e" (list (s/make-dwcoldef "ts" (s/DwI64) nil) (s/make-dwcoldef "u" (s/DwI64) nil)
+                                        (s/make-dwcoldef "a" (s/DwF64) nil) (s/make-dwcoldef "p" (s/DwF64) nil)
+                                        (s/make-dwcoldef "q" (s/DwI32) nil))))
+         (lsc (funcall mksc "q6l" (list (s/make-dwcoldef "u" (s/DwI64) nil) (s/make-dwcoldef "ts" (s/DwI64) nil))))
+         (amtv (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 11.0) 1 22.0))
+         (ech (c/make-dwchunk 2
+                (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                  (c/ChunkI64 ev-ts nil)) (c/ChunkI64 (i64-vec-make 2 0) nil))
+                  (c/ChunkF64 amtv nil)) (c/ChunkF64 amtv nil)) (c/ChunkI32 (i32-vec-make 2 1) nil))))
+         (lch (c/make-dwchunk 3
+                (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 3 0) nil)) (c/ChunkI64 lb-ts nil))))
+         (etbl (c/dw-table-from-stripes esc (pvec-push (pvec-empty) (c/make-dwstripe 2 (pvec-push (pvec-empty) ech) (pvec-empty) (pvec-empty) (pvec-empty)))))
+         ;; Two label chunks in one stripe pin the running row offset in q6-probe-labels-loop across chunks.
+         (ltbl (c/dw-table-from-stripes lsc (pvec-push (pvec-empty)
+                 (c/make-dwstripe 6 (pvec-push (pvec-push (pvec-empty) lch) lch) (pvec-empty) (pvec-empty) (pvec-empty)))))
+         (ok-q6 (match (ej/dw-exec-q6-asof-features ltbl etbl 0 1 0 1 2 3 4 4)
+                  ((res/Ok pr)
+                   (let ((fv (car pr)))
+                     (and (fx= (cdr pr) (fx* 2 hits))
+                          (f64= (f32-vec-ref fv 0) a)
+                          (f64= (f32-vec-ref fv 4) b)
+                          (f64= (f32-vec-ref fv 8) d)
+                          (f64= (f32-vec-ref fv 12) a)
+                          (f64= (f32-vec-ref fv 16) b)
+                          (f64= (f32-vec-ref fv 20) d))))
+                  (_ nil))))
+    ok-q6))
+
 (def main () -> str
   (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
            (cd-and-agg-fast-paths) (r615-agg-strdict-regress) (r615-ext-semi-join-regress)
@@ -1119,6 +1263,7 @@
            (dec64-canon-key-parity-ok) (dec64-canon-matrix-ok) (iceberg-bf-escapes-ok)
            (mixed-numeric-hash-join-parity) (exact-int-join-keys)
            (asof-fallback-and-scale-pins) (mixed-right-scale-and-negzero-pins)
-           (join-mutant-pins))
+           (join-mutant-pins) (asof-4op-tie-pins) (multi-col-mixed-and-q6-i64-pins)
+           (q4-full-range 1) (q4-full-range 16) (q4-i32-wrap-ok))
     "DW_R54_OK ALL_TESTS_PASSED"
     "FAIL dw r54"))

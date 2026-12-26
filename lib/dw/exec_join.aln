@@ -54,6 +54,13 @@
   ;; 1. Fast Star-Schema HashJoin + DirectArray Group-By (Q4)
   ;; ---------------------------------------------------------------------------
 
+  ;; Payload vector of a column chunk, or an empty vector (every access fails its bounds check) on another type.
+  (def- col-i64 ((col c/DwColChunk)) -> i64-vec (match col ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+  ;; Same for an i32 column chunk.
+  (def- col-i32 ((col c/DwColChunk)) -> i32-vec (match col ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
+  ;; Same for an f64 column chunk.
+  (def- col-f64 ((col c/DwColChunk)) -> f64-vec (match col ((c/ChunkF64 d _) d) (_ (f64-vec-make 0 0.0))))
+
   ;; Smallest power of 2 >= target (at least 64).
   (def- ht-size-for ((n i64)) -> i64
     (_cu/next-pow2-2 (fx* (if (fx< n 32) 32 n) 2) 64))
@@ -108,8 +115,8 @@
               (sl (if (or (fx= (u8-vec-ref bused s0) 0) (fx= (i64-vec-ref bkeys s0) uid))
                     s0
                     (_cu/hset-find-slot bkeys bused uid (fxand (fx+ s0 1) mask) mask)))
-              (mn2 (cond ((fx= bcnt 0) uid) ((< uid mn) uid) (t mn)))
-              (mx2 (cond ((fx= bcnt 0) uid) ((> uid mx) uid) (t mx))))
+              (mn2 (if (or (fx= bcnt 0) (< uid mn)) uid mn))
+              (mx2 (if (or (fx= bcnt 0) (> uid mx)) uid mx)))
          (q4-build-loop seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm (fx+ i 1) n mask
                         (i64-vec-set bkeys sl uid) (i32-vec-set bsegs sl seg) (u8-vec-set bused sl 1)
                         mn2 mx2 (fx+ bcnt 1))))
@@ -142,13 +149,14 @@
       (let ((chs (c/dwstripe-chunks (pvec-ref stripes si))))
         (flatten-stripe-chunks stripes (fx+ si 1) ns (flatten-chunks-inner chs 0 (pvec-len chs) acc)))))
 
-  ;; Probe build table for uid with bounded probe count <= mask+1 (zero infinite-loop hazard!); return segment >= 0 or -1.
-  (def- q4-lookup ((bkeys i64-vec) (bsegs i32-vec) (bused u8-vec) (uid i64) (slot i64) (mask i64) (rem i64)) -> i64
+  ;; Probe the table for uid from slot. One circuit back to home bounds a full table with no counter. Matching slot or -1.
+  ;; @opt-hot
+  (def- q4-lookup ((bkeys i64-vec) (bused u8-vec) (uid i64) (slot i64) (mask i64) (home i64)) -> i64
     (cond
-      ((fx<= rem 0) -1)
+      ((fx= slot home) -1)
       ((fx= (u8-vec-ref bused slot) 0) -1)
-      ((fx= (i64-vec-ref bkeys slot) uid) (i32-vec-ref bsegs slot))
-      (t (q4-lookup bkeys bsegs bused uid (fxand (fx+ slot 1) mask) mask (fx- rem 1)))))
+      ((u64= (i64-vec-ref bkeys slot) uid) slot)
+      (t (q4-lookup bkeys bused uid (fxand (fx+ slot 1) mask) mask home))))
 
   ;; Compact per-chunk context for Q4 cold/general leaves (keeps parameter count <= 7 -> zero register-spill bloat!).
   (struct Q4LeafCtx
@@ -181,44 +189,48 @@
   ;; Compact range context for shared HT/i32 Q4 range workers (keeps self-tail loop <= 8 params -> 0 spill bloat!).
   (struct Q4RangeCtx
     (chs (pvec (pair c/DwChunk i64))) (hi i64) (e-ts i64) (e-uid i64) (e-amt i64) (t0 i64)
-    (base i64) (rhi i64) (seg-cap i64) (seed i64) (bkeys i64-vec) (bsegs i32-vec) (bused u8-vec) (mask i64))
+    (base i64) (rhi i64) (seg-cap i64) (seed i64) (bkeys i64-vec) (mask i64))
 
   ;; Load one tagged chunk into Q4LeafCtx for shared Q4 range workers.
   (def- q4-load-chunk ((rc Q4RangeCtx) (ci i64)) -> (pair Q4LeafCtx i64)
     (let* ((pr (pvec-ref (q4rangectx-chs rc) ci)) (ch (car pr)) (cols (c/dwchunk-cols ch))
            (tsc (pvec-ref cols (q4rangectx-e-ts rc))) (uidc (pvec-ref cols (q4rangectx-e-uid rc)))
            (amtc (pvec-ref cols (q4rangectx-e-amt rc)))
-           (tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-           (uidv (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-           (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))))
+           (tsv (col-i64 tsc))
+           (uidv (col-i64 uidc))
+           (amtv (col-f64 amtc)))
       (cons (make-q4leafctx tsv (c/dw-col-valid tsc) uidv (c/dw-col-valid uidc) amtv (c/dw-col-valid amtc)
                             (not (fx= (fxand (cdr pr) 1) 0)) (q4rangectx-t0 rc)
                             (q4rangectx-base rc) (q4rangectx-rhi rc) (q4rangectx-seg-cap rc))
             (c/dwchunk-rows ch))))
 
-  ;; Shared HT Q4 self-tail chunk+row worker (7 params! preserves !tc/!ts affinity across chunks -> O(1) stack).
-  (def- q4-ht-run ((rc Q4RangeCtx) (ci i64) (c (? Q4LeafCtx)) (i i64) (n i64)
+  ;; Self-tail HT chunk+row worker (keeps !cnts/!sums unique across chunks). bused and bsegs are parameters, so each is
+  ;; checked once per range, not once per row. Passing more makes x86-64 keep slow paths inline and mispredict probes.
+  ;; @opt-hot
+  (def- q4-ht-run ((rc Q4RangeCtx) (bused u8-vec) (bsegs i32-vec) (ci i64) (c (? Q4LeafCtx)) (i i64) (n i64)
                    (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (cond
       ((or (null c) (fx>= i n))
        (if (fx>= ci (q4rangectx-hi rc)) (cons cnts sums)
          (let ((pr (q4-load-chunk rc ci)))
-           (q4-ht-run rc (fx+ ci 1) (car pr) 0 (cdr pr) cnts sums))))
+           (q4-ht-run rc bused bsegs (fx+ ci 1) (car pr) 0 (cdr pr) cnts sums))))
       ((and (c/dw-valid-get (q4leafctx-ts-bm c) i) (c/dw-valid-get (q4leafctx-uid-bm c) i)
             (or (q4leafctx-all-ge c) (fx>= (i64-vec-ref (q4leafctx-tsv c) i) (q4leafctx-t0 c))))
-       (let* ((uid (i64-vec-ref (q4leafctx-uidv c) i)) (bkeys (q4rangectx-bkeys rc)) (bsegs (q4rangectx-bsegs rc))
-              (bused (q4rangectx-bused rc)) (mask (q4rangectx-mask rc))
+       (let* ((uid (i64-vec-ref (q4leafctx-uidv c) i))
+              (bkeys (q4rangectx-bkeys rc))
+              (mask (q4rangectx-mask rc))
               (s0 (fxand (s/dw-fast-hash-i64 (q4rangectx-seed rc) uid) mask))
-              (seg (cond ((fx= (u8-vec-ref bused s0) 0) -1)
-                         ((fx= (i64-vec-ref bkeys s0) uid) (i32-vec-ref bsegs s0))
-                         (t (q4-lookup bkeys bsegs bused uid (fxand (fx+ s0 1) mask) mask mask)))))
+              (slot (cond ((fx= (u8-vec-ref bused s0) 0) -1)
+                          ((fx= (i64-vec-ref bkeys s0) uid) s0)
+                          (t (q4-lookup bkeys bused uid (fxand (fx+ s0 1) mask) mask s0))))
+              (seg (if (fx< slot 0) -1 (i32-vec-ref bsegs slot))))
          (if (and (fx>= seg 0) (fx< seg (q4leafctx-seg-cap c)))
-           (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
-                  (av (if (c/dw-valid-get (q4leafctx-amt-bm c) i) (f64-vec-ref (q4leafctx-amtv c) i) 0.0))
+           (let* ((av (if (c/dw-valid-get (q4leafctx-amt-bm c) i) (f64-vec-ref (q4leafctx-amtv c) i) 0.0))
+                  ((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
                   ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) av))))
-             (q4-ht-run rc ci c (fx+ i 1) n c1 s1))
-           (q4-ht-run rc ci c (fx+ i 1) n cnts sums))))
-      (t (q4-ht-run rc ci c (fx+ i 1) n cnts sums))))
+             (q4-ht-run rc bused bsegs ci c (fx+ i 1) n c1 s1))
+           (q4-ht-run rc bused bsegs ci c (fx+ i 1) n cnts sums))))
+      (t (q4-ht-run rc bused bsegs ci c (fx+ i 1) n cnts sums))))
 
   ;; Exported HT Q4 range worker (non-acyclic barrier prevents cross-module inlining bloat into par-q4-impl).
   (def dw-q4-ht-range ((seed i64) (bkeys i64-vec) (bsegs i32-vec) (bused u8-vec) (mask i64)
@@ -227,7 +239,7 @@
                        (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx< (pvec-len chs) 0)
       (dw-q4-ht-range seed bkeys bsegs bused mask chs ci hi e-ts e-uid e-amt t0 seg-cap tc ts)
-      (q4-ht-run (make-q4rangectx chs hi e-ts e-uid e-amt t0 0 0 seg-cap seed bkeys bsegs bused mask) ci nil 0 0 tc ts)))
+      (q4-ht-run (make-q4rangectx chs hi e-ts e-uid e-amt t0 0 0 seg-cap seed bkeys mask) bused bsegs ci nil 0 0 tc ts)))
 
   ;; True when an integer/timestamp zone map proves all rows in stripe have ts >= t0 with 0 NULLs.
   (def- q4-zone-all-ge ((zm c/DwZoneMap) (t0 i64)) -> bool
@@ -384,18 +396,14 @@
             (q4-dense-leaf-u8-gen c lut (fx+ i 1) n a2))
           (q4-dense-leaf-u8-gen c lut (fx+ i 1) n acc)))))
 
-  ;; Unpack even count slots [0, 2, ...] from interleaved f64-vec [0..seg-cap) discarding sink slot at seg-cap.
-  (def- q4-unpack-cnts ((acc f64-vec) (i i64) (cap i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= i cap) out (q4-unpack-cnts acc (fx+ i 1) cap (i64-vec-set out i (f64->int (f64-vec-ref acc (fxshl i 1)))))))
-
-  ;; Unpack odd sum slots [1, 3, ...] from interleaved f64-vec [0..seg-cap) discarding sink slot at seg-cap.
-  (def- q4-unpack-sums ((acc f64-vec) (i i64) (cap i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i cap) out (q4-unpack-sums acc (fx+ i 1) cap (f64-vec-set out i (f64-vec-ref acc (fx+ (fxshl i 1) 1))))))
-
-  ;; Unpack interleaved Q4 accumulator into opaque (cnts . sums) pair.
-  (def- q4-unpack-pair ((acc f64-vec) (cap i64) (tnm str)) -> (pair i64-vec f64-vec)
-    (ej-pair (q4-unpack-cnts acc 0 cap (i64-vec-make cap 0))
-             (q4-unpack-sums acc 0 cap (s/dw-make-f64-vec-mut cap 0.0)) tnm))
+  ;; Unpack interleaved [cnt0, sum0, ...] f64-vec into opaque (cnts . sums) pair in one pass (discards sink slot cap).
+  (def- q4-unpack-loop ((acc f64-vec) (i i64) (cap i64) (cnts !i64-vec) (sums !f64-vec) (tnm str)) -> (pair i64-vec f64-vec)
+    (if (fx>= i cap)
+      (ej-pair cnts sums tnm)
+      (let ((p (fxshl i 1)))
+        (q4-unpack-loop acc (fx+ i 1) cap
+                        (i64-vec-set cnts i (f64->int (f64-vec-ref acc p)))
+                        (f64-vec-set sums i (f64-vec-ref acc (fx+ p 1))) tnm))))
 
   ;; Zero-flatten u8-LUT PerfectHashJoin worker over one stripe's chunks chs[ci..end-i) (qcfg = (base hi seg-cap e-ts e-uid e-amt t0)).
   (def- q4-u8-chs-lp ((lut u8-vec) (chs (pvec c/DwChunk)) (ci i64) (end-i i64) (fl i64)
@@ -459,26 +467,27 @@
              ((a1 !f64-vec) (q4-u8-chs-lp lut chs off (fx+ off take) (vec-ref e 2) qcfg acc)))
         (dw-q4-u8-walk sts (fx+ si 1) 0 (fx- rem take) lut qcfg a1))))
 
-  ;; Shared wide i32-LUT Q4 self-tail chunk+row worker (7 params! preserves !tc/!ts affinity across chunks -> O(1) stack).
-  (def- q4-i32-run ((rc Q4RangeCtx) (ci i64) (c (? Q4LeafCtx)) (i i64) (n i64)
+  ;; Self-tail dense i32-LUT chunk+row worker. It stays separate from q4-ht-run so hash-only programs never link it.
+  ;; @opt-hot
+  (def- q4-i32-run ((rc Q4RangeCtx) (lut i32-vec) (ci i64) (c (? Q4LeafCtx)) (i i64) (n i64)
                     (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (cond
       ((or (null c) (fx>= i n))
        (if (fx>= ci (q4rangectx-hi rc)) (cons cnts sums)
          (let ((pr (q4-load-chunk rc ci)))
-           (q4-i32-run rc (fx+ ci 1) (car pr) 0 (cdr pr) cnts sums))))
-      (t
-       (let* ((ok (and (c/dw-valid-get (q4leafctx-ts-bm c) i) (c/dw-valid-get (q4leafctx-uid-bm c) i)
-                       (or (q4leafctx-all-ge c) (fx>= (i64-vec-ref (q4leafctx-tsv c) i) (q4leafctx-t0 c)))))
-              (uid (if ok (i64-vec-ref (q4leafctx-uidv c) i) 0)) (base (q4leafctx-base c))
-              (seg (if (and ok (>= uid base) (<= uid (q4leafctx-hi c))) (i32-vec-ref (q4rangectx-bsegs rc) (- uid base)) -1)))
+           (q4-i32-run rc lut (fx+ ci 1) (car pr) 0 (cdr pr) cnts sums))))
+      ((and (c/dw-valid-get (q4leafctx-ts-bm c) i) (c/dw-valid-get (q4leafctx-uid-bm c) i)
+            (or (q4leafctx-all-ge c) (fx>= (i64-vec-ref (q4leafctx-tsv c) i) (q4leafctx-t0 c))))
+       (let* ((uid (i64-vec-ref (q4leafctx-uidv c) i)) (base (q4leafctx-base c))
+              (seg (if (and (>= uid base) (<= uid (q4leafctx-hi c))) (i32-vec-ref lut (fx- uid base)) -1)))
          (if (fx>= seg 0)
            (let* ((nc1 (u64-and (u64+ (i64-vec-ref cnts seg) 1) 1152921504606846975))
                   ((c1 !i64-vec) (i64-vec-set cnts seg (if (fixnump nc1) nc1 0)))
                   (av (if (c/dw-valid-get (q4leafctx-amt-bm c) i) (f64-vec-ref (q4leafctx-amtv c) i) 0.0))
                   ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) av))))
-             (q4-i32-run rc ci c (fx+ i 1) n c1 s1))
-           (q4-i32-run rc ci c (fx+ i 1) n cnts sums))))))
+             (q4-i32-run rc lut ci c (fx+ i 1) n c1 s1))
+           (q4-i32-run rc lut ci c (fx+ i 1) n cnts sums))))
+      (t (q4-i32-run rc lut ci c (fx+ i 1) n cnts sums))))
 
   ;; Exported wide i32-LUT Q4 range worker (non-acyclic barrier prevents cross-module inlining bloat).
   (def dw-q4-i32-range ((lut i32-vec) (base i64) (hi i64)
@@ -487,8 +496,7 @@
                         (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx< (pvec-len chs) 0)
       (dw-q4-i32-range lut base hi chs ci end-i e-ts e-uid e-amt t0 tc ts)
-      (q4-i32-run (make-q4rangectx chs end-i e-ts e-uid e-amt t0 base hi 0 0 (i64-vec-make 0 0) lut (u8-vec-make 0 0) 0)
-                  ci nil 0 0 tc ts)))
+      (q4-i32-run (make-q4rangectx chs end-i e-ts e-uid e-amt t0 base hi 0 0 (i64-vec-make 0 0) 0) lut ci nil 0 0 tc ts)))
 
   ;; Private worker for Q4 star-schema hash join (shares range workers with dw.exec_par!).
   (def- q4-star-join-impl ((_sbbf-t i64-vec) (cfg s/DwExecConfig) (events c/DwTable) (users c/DwTable)
@@ -497,38 +505,32 @@
                            (min-tier i64) (t0 i64) (seg-cap i64)) -> (pair i64-vec f64-vec)
     (let* ((tnm (s/dwschema-name (c/dwtable-schema events)))
            (ust (c/dwtable-stripes users)) (est (c/dwtable-stripes events))
-           (bnds (if (fx<= seg-cap 0) (vec 0 0 nil) (dw-q4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0 tnm))))
-      (if (and (fx> seg-cap 0) (vec-ref bnds 2) (fx<= seg-cap 255)
-               (fx<= (c/dwtable-total-rows events) 4503599627370496))
-        (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (fx- hi base) 1))
-               (lut (dw-q4-dense-build-u8-stripes ust 0 (pvec-len ust) u-uid u-seg u-tier
-                                                  min-tier base seg-cap (u8-vec-make span seg-cap)))
-               (qcfg (vec base hi seg-cap e-ts e-uid e-amt t0))
-               (sp (dw-q4-surv-stripes est qcfg))
-               (acc (dw-q4-u8-walk (car sp) 0 0 (fx+ (cdr sp) 0) lut qcfg
-                                   (s/dw-make-f64-vec-mut (fxshl (fx+ seg-cap 8) 1) 0.0))))
-          (q4-unpack-pair acc seg-cap tnm))
-        (let* ((u-chs (flatten-stripe-chunks ust 0 (pvec-len ust) (pvec-empty)))
-               (n-qual (if (vec-ref bnds 2) 1
-                         (q4-count-qual-chunks u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier 0))))
-          (cond
-            ((or (fx= n-qual 0) (fx<= seg-cap 0))
-             (let ((sc (if (fx> seg-cap 0) seg-cap 0)))
-               (ej-pair (i64-vec-make sc 0) (s/dw-make-f64-vec sc 0.0) tnm)))
-            ((vec-ref bnds 2)
-             (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (fx- hi base) 1))
-                    (lut (dw-q4-dense-build-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier
-                                                min-tier base seg-cap (i32-vec-make span -1)))
-                    (echs (q4-surviving-chunks est 0 (pvec-len est) e-ts e-uid t0 base hi (pvec-empty))))
-               (dw-q4-i32-range lut base hi echs 0 (pvec-len echs) e-ts e-uid e-amt t0
-                                (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0))))
-            (t
-             (let* ((ht-sz (ht-size-for n-qual)) (mask (fx- ht-sz 1)) (seed (s/dwexecconfig-hash-seed cfg))
-                    (built (dw-q4-build-all seed u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier mask
-                                            (i64-vec-make ht-sz 0) (i32-vec-make ht-sz 0) (u8-vec-make ht-sz 0) 0 0 0))
-                    (echs (q4-surviving-chunks est 0 (pvec-len est) e-ts e-uid t0 (vec-ref built 3) (vec-ref built 4) (pvec-empty))))
-               (dw-q4-ht-range seed (vec-ref built 0) (vec-ref built 1) (vec-ref built 2) mask echs 0 (pvec-len echs)
-                               e-ts e-uid e-amt t0 seg-cap (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))))))))
+           (nu (pvec-len ust)) (ne (pvec-len est))
+           (bnds (if (fx<= seg-cap 0) (vec 0 0 nil) (dw-q4-users-bounds ust 0 nu u-uid nil 0 0 tnm))))
+      (if (vec-ref bnds 2)
+        (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (fx- hi base) 1)))
+          (if (and (fx<= seg-cap 255) (fx<= (c/dwtable-total-rows events) 4503599627370496))
+            (let* ((lut (dw-q4-dense-build-u8-stripes ust 0 nu u-uid u-seg u-tier min-tier base seg-cap (u8-vec-make span seg-cap)))
+                   (qcfg (vec base hi seg-cap e-ts e-uid e-amt t0))
+                   (sp (dw-q4-surv-stripes est qcfg))
+                   (acc (dw-q4-u8-walk (car sp) 0 0 (fx+ (cdr sp) 0) lut qcfg
+                                       (s/dw-make-f64-vec-mut (fxshl (fx+ seg-cap 8) 1) 0.0))))
+              (q4-unpack-loop acc 0 seg-cap (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0) tnm))
+            (let* ((u-chs (flatten-stripe-chunks ust 0 nu (pvec-empty)))
+                   (lut (dw-q4-dense-build-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier base seg-cap (i32-vec-make span -1)))
+                   (echs (q4-surviving-chunks est 0 ne e-ts e-uid t0 base hi (pvec-empty))))
+              (dw-q4-i32-range lut base hi echs 0 (pvec-len echs) e-ts e-uid e-amt t0
+                               (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))))
+        (let* ((u-chs (flatten-stripe-chunks ust 0 nu (pvec-empty))) (nuc (pvec-len u-chs))
+               (n-qual (q4-count-qual-chunks u-chs 0 nuc u-uid u-seg u-tier min-tier 0)))
+          (if (or (fx= n-qual 0) (fx<= seg-cap 0))
+            (let ((sc (if (fx> seg-cap 0) seg-cap 0))) (ej-pair (i64-vec-make sc 0) (s/dw-make-f64-vec sc 0.0) tnm))
+            (let* ((ht-sz (ht-size-for n-qual)) (mask (fx- ht-sz 1)) (seed (s/dwexecconfig-hash-seed cfg))
+                   (built (dw-q4-build-all seed u-chs 0 nuc u-uid u-seg u-tier min-tier mask
+                                           (i64-vec-make ht-sz 0) (i32-vec-make ht-sz 0) (u8-vec-make ht-sz 0) 0 0 0))
+                   (echs (q4-surviving-chunks est 0 ne e-ts e-uid t0 (vec-ref built 3) (vec-ref built 4) (pvec-empty))))
+              (dw-q4-ht-range seed (vec-ref built 0) (vec-ref built 1) (vec-ref built 2) mask echs 0 (pvec-len echs)
+                              e-ts e-uid e-amt t0 seg-cap (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0))))))))
 
   ;; Execute Q4 star-schema hash join (events JOIN users ON uid WHERE tier >= min_tier AND ts >= t0 GROUP BY segment).
   (def dw-exec-q4-star-join ((_sbbf-t i64-vec) (cfg s/DwExecConfig) (events c/DwTable) (users c/DwTable)
@@ -550,6 +552,7 @@
 
   ;; Append canonical exact prefix-free encoding of non-NULL DwVal v to sb.
   ;; Integers and whole Dec64 values share tag 'I' + u64; floats use tag 'N' + canonical IEEE-754 f64.
+  ;; @opt-hot
   (def- push-exact-val ((sb !strbuf) (v s/DwVal)) -> !strbuf
     (match v
       ((s/DwValI64 x) (strbuf-push-u64! (strbuf-push-byte! sb 73) x))
@@ -564,19 +567,18 @@
            (strbuf-push-u64! (strbuf-push-byte! sb 73) x)
            (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! sb 68) sc) x))))
       ((s/DwValBool b) (strbuf-push-byte! sb (if b 66 65)))
-      ((s/DwValStr st) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 83) (len st)) st))
-      ((s/DwValBytes st) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 88) (len st)) st))
+      ((s/DwValStr st) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 83) (string-length st)) st))
+      ((s/DwValBytes st) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 88) (string-length st)) st))
       (s/DwValNull sb)))
 
   ;; Numeric kind bit for v: 1 for I64/I32/Dec64, 2 for F64/F32, 0 otherwise.
+  ;; Two nested 3-arm matches stay below the jump-table threshold so inlined callers emit no .data tables.
   (def- val-num-bit ((v s/DwVal)) -> i64
     (match v
       ((s/DwValI64 _) 1)
       ((s/DwValI32 _) 1)
       ((s/DwValDec64 _ _) 1)
-      ((s/DwValF64 _) 2)
-      ((s/DwValF32 _) 2)
-      (_ 0)))
+      (_ (match v ((s/DwValF64 _) 2) ((s/DwValF32 _) 2) (_ 0)))))
 
   ;; Encodes one integer key (I64/I32) into a 9-byte tagged exact key when numeric kinds do not mix.
   (def- enc-int1 ((x i64) (km i64)) -> (values (? str) i64 bool)
@@ -590,7 +592,9 @@
       (if (fx= km1 3) (values nil -1 nil)
         (values (strbuf-to-str (push-canon-f64 (strbuf-push-byte! (strbuf-new 9) 78) x)) km1 nil))))
 
-  ;; Fast single-key encoder: returns (values key km1 row-eq), with km1 == -1 iff col 0 mixes float with int/Dec64.
+  ;; Fast single-key encoder: returns (values key km1 row-eq), with km1 == -1 iff col 0 mixes float with int/Dec64,
+  ;; and key == nil with km1 >= 0 on NULL.
+  ;; @opt-hot
   (def- encode-fast-1 ((v s/DwVal) (km i64)) -> (values (? str) i64 bool)
     (match v
       (s/DwValNull (values nil km nil))
@@ -678,37 +682,44 @@
   (def- fmask-from-kinds ((km i64)) -> i64
     (fxand (fxand km (fxshr km 1)) 24019198012642645))
 
-  ;; Update per-column 2-bit numeric kind masks for one row (bit 0 = int/Dec64, bit 1 = float).
-  (def- mark-row-kinds ((row (pvec s/DwVal)) (ks (pvec i64)) (i i64) (nk i64) (km !u8-vec)) -> !u8-vec
-    (if (fx>= i nk)
-      km
-      (let ((b (val-num-bit (pvec-ref row (pvec-ref ks i)))))
-        (if (fx= b 0)
-          (mark-row-kinds row ks (fx+ i 1) nk km)
-          (mark-row-kinds row ks (fx+ i 1) nk (u8-vec-set km i (fxor (u8-vec-ref km i) b)))))))
+  ;; Scans one column across rows for its 2-bit numeric kind mask (early exit at mask 3, zero alloc).
+  ;; @opt-hot
+  (def- scan-col-kind ((rows (list (pvec s/DwVal))) (col i64) (m i64)) -> i64
+    (if (or (null rows) (fx= m 3))
+      m
+      (scan-col-kind (cdr rows) col (fxor m (val-num-bit (pvec-ref (car rows) col))))))
 
-  ;; Scan rows accumulating per-column 2-bit numeric kind masks into km.
-  (def- scan-row-kinds ((rows (list (pvec s/DwVal))) (ks (pvec i64)) (nk i64) (km !u8-vec)) -> !u8-vec
-    (if (null rows)
-      km
-      (scan-row-kinds (cdr rows) ks nk (mark-row-kinds (car rows) ks 0 nk km))))
+  ;; Column-major 2-bit combined kind scanner packing 29 columns per 58-bit i64 word (bit 58 of head word = both-ex).
+  ;; @opt-hot
+  (def- scan-row-kinds ((lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
+                        (lks (pvec i64)) (rks (pvec i64)) (i i64) (w i64)
+                        (ws (list i64)) (be bool)) -> (list i64)
+    (let* ((l (scan-col-kind lrows (pvec-ref lks i) 0))
+           (r (scan-col-kind rrows (pvec-ref rks i) 0))
+           (u (fxor l r))
+           (be1 (or be (and (fx= u 3) (fx= (fxand (fxand l r) 1) 1))))
+           (w1 (fxor (fxshl w 2) u)))
+      (cond
+        ((fx<= i 0) (cons (if be1 (fxor w1 288230376151711744) w1) ws))
+        ((fx= (fxmod i 29) 0) (scan-row-kinds lrows rrows lks rks (fx- i 1) 0 (cons w1 ws) be1))
+        (t (scan-row-kinds lrows rrows lks rks (fx- i 1) w1 ws be1)))))
 
-  ;; Combine per-side 2-bit kind masks into kmodes[i] = l|r and report whether any mixed col has exact on both sides.
-  (def- merge-side-modes ((lm u8-vec) (rm u8-vec) (i i64) (nk i64) (km !u8-vec) (both-ex bool)) -> (pair u8-vec bool)
-    (if (fx>= i nk)
-      (cons km both-ex)
-      (let* ((l (u8-vec-ref lm i))
-             (r (u8-vec-ref rm i))
-             (u (fxor l r))
-             (be (or both-ex (and (fx= u 3) (fx= (fxand (fxand l r) 1) 1)))))
-        (merge-side-modes lm rm (fx+ i 1) nk (u8-vec-set km i u) be))))
+  ;; Unpacks 29-column 58-bit kind words into unique !u8-vec km[0..nk) (km at param 0 -> 100% PWF clean).
+  ;; @opt-hot
+  (def- merge-side-modes ((km !u8-vec) (w i64) (ws (list i64)) (i i64) (nk i64) (rem i64)) -> u8-vec
+    (cond
+      ((fx>= i nk) km)
+      ((fx<= rem 0) (merge-side-modes km (car ws) (cdr ws) i nk 29))
+      (t (merge-side-modes (u8-vec-set km i (fxand w 3)) (fxshr w 2) ws (fx+ i 1) nk (fx- rem 1)))))
 
   ;; Per-column 2-bit numeric kind masks across both sides, plus whether any mixed column has exact values on both sides.
   (def- join-mixed-modes ((lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
                           (lks (pvec i64)) (rks (pvec i64)) (nk i64)) -> (pair u8-vec bool)
-    (let ((lm (scan-row-kinds lrows lks nk (u8-vec-make nk 0)))
-          (rm (scan-row-kinds rrows rks nk (u8-vec-make nk 0))))
-      (merge-side-modes lm rm 0 nk (u8-vec-make nk 0) nil)))
+    (if (fx<= nk 0)
+      (cons (u8-vec-make 0 0) nil)
+      (let* ((ws (scan-row-kinds lrows rrows lks rks (fx- nk 1) 0 nil nil))
+             (h (car ws)) (be (not (fx= (fxshr h 58) 0))))
+        (cons (merge-side-modes (u8-vec-make nk 0) h (cdr ws) 0 nk 29) be))))
 
   ;; Encode non-NULL join key columns of row into sb using per-column kind masks kmodes (nil if any key col is NULL).
   ;; Columns with kmodes[i] == 3 bucket all numerics by canonical f64; all other columns use exact encoding.
@@ -739,15 +750,16 @@
        (join-keys-eq-p lr rr lks rks (fx+ i 1) n))
       (t nil)))
 
-  ;; Test whether any right row in bucket run matches lr on exact join keys, metering steps.
-  (def- run-has-key-match-p ((lr (pvec s/DwVal)) (run (list (pvec s/DwVal)))
-                             (lks (pvec i64)) (rks (pvec i64)) (nk i64)
-                             (steps i64) (max-steps i64)) -> (res/Result (pair bool i64) s/DwErr)
+  ;; Metered scan for the first right row matching lr without a residual predicate. A run without row-eq holds only
+  ;; matches, so its first row decides. Same (err, rows, hit, steps) shape as probe-run-loop, with no rows collected.
+  (def- run-match ((lr (pvec s/DwVal)) (run (list (pvec s/DwVal)))
+                   (lks (pvec i64)) (rks (pvec i64)) (nk i64) (row-eq bool)
+                   (steps i64) (max-steps i64)) -> (values (? s/DwErr) (list (pvec s/DwVal)) bool i64)
     (cond
-      ((null run) (res/Ok (cons nil steps)))
-      ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
-      ((join-keys-eq-p lr (car run) lks rks 0 nk) (res/Ok (cons t (fx+ steps 1))))
-      (t (run-has-key-match-p lr (cdr run) lks rks nk (fx+ steps 1) max-steps))))
+      ((null run) (values nil nil nil steps))
+      ((fx>= steps max-steps) (values (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded") nil nil steps))
+      ((or (not row-eq) (join-keys-eq-p lr (car run) lks rks 0 nk)) (values nil nil t (fx+ steps 1)))
+      (t (run-match lr (cdr run) lks rks nk row-eq (fx+ steps 1) max-steps))))
 
   ;; Concatenate left row and right row into one combined row pvec.
   (def- concat-rows-loop ((r (pvec s/DwVal)) (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
@@ -759,41 +771,30 @@
 
   ;; Build right-side hash map in one pass using fmask while tracking per-column 2-bit kind mask km (0 <= nk <= 28).
   ;; Returns (values rmap saw-null km1), with km1 == -1 immediately if any non-fmask col mixes float with int/Dec64.
-  (def- build-right-map-fast ((rrows (list (pvec s/DwVal))) (rks (pvec i64)) (nk i64) (fmask i64) (km i64)
-                              (rmap (map str (list (pvec s/DwVal)))) (saw-null bool))
-                              -> (values (map str (list (pvec s/DwVal))) bool i64)
+  (def- build-right-map ((rrows (list (pvec s/DwVal))) (rks (pvec i64)) (nk i64) (fmask i64) (km i64)
+                         (kmodes (? u8-vec)) (rmap (map str (list (pvec s/DwVal)))) (saw-null bool))
+                         -> (values (map str (list (pvec s/DwVal))) bool i64)
     (if (null rrows)
       (values rmap saw-null km)
       (let ((rr (car rrows)))
-        (bind ((ks (? str)) (km1 i64) (_eq bool)) (encode-fast-key rr rks nk fmask 0 km)
+        (bind ((ks (? str)) (km1 i64) (_eq bool))
+              (if (null kmodes) (encode-fast-key rr rks nk fmask 0 km) (values (join-key-str rr rks kmodes nk) 0 nil))
           (cond
             ((fx< km1 0) (values rmap saw-null -1))
-            ((null ks) (build-right-map-fast (cdr rrows) rks nk fmask km1 rmap t))
+            ((null ks) (build-right-map (cdr rrows) rks nk fmask km1 kmodes rmap t))
             (t (let ((prev (map-get-or rmap ks nil)))
-                 (build-right-map-fast (cdr rrows) rks nk fmask km1 (map-put rmap ks (cons rr prev)) saw-null))))))))
-
-  ;; Build distinct-key -> row-run map over right rows (mixed-mode fallback), also tracking rhs-has-null-key.
-  (def- build-right-map ((rrows (list (pvec s/DwVal))) (rks (pvec i64)) (kmodes u8-vec) (nk i64)
-                         (rmap (map str (list (pvec s/DwVal)))) (saw-null bool))
-                         -> (pair (map str (list (pvec s/DwVal))) bool)
-    (if (null rrows)
-      (cons rmap saw-null)
-      (let* ((rr (car rrows))
-             (ks (join-key-str rr rks kmodes nk)))
-        (if (null ks)
-          (build-right-map (cdr rrows) rks kmodes nk rmap t)
-          (let ((prev (map-get-or rmap ks nil)))
-            (build-right-map (cdr rrows) rks kmodes nk (map-put rmap ks (cons rr prev)) saw-null))))))
+                 (build-right-map (cdr rrows) rks nk fmask km1 kmodes (map-put rmap ks (cons rr prev)) saw-null))))))))
 
   ;; Probe candidate right-row run against one left row lr, verifying exact dw-val-eq keys when check-eq is true,
-  ;; evaluating residual_on & metering steps!
+  ;; evaluating residual_on and metering steps. Return the error, output, hit flag and step count
+  ;; directly so a successful probe needs neither a result wrapper nor a tuple.
   (def- probe-run-loop ((lr (pvec s/DwVal)) (run (list (pvec s/DwVal)))
                         (lks (pvec i64)) (rks (pvec i64)) (nk i64) (check-eq bool) (resid (? p/DwPred))
                         (steps i64) (max-steps i64) (matched bool) (out (list (pvec s/DwVal))))
-                        -> (res/Result (tuple (list (pvec s/DwVal)) bool i64) s/DwErr)
+                        -> (values (? s/DwErr) (list (pvec s/DwVal)) bool i64)
     (cond
-      ((null run) (res/Ok (vec out matched steps)))
-      ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
+      ((null run) (values nil out matched steps))
+      ((fx>= steps max-steps) (values (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded") nil nil steps))
       (t
        (let ((rr (car run)))
          (if (and check-eq (not (join-keys-eq-p lr rr lks rks 0 nk)))
@@ -802,7 +803,7 @@
              (if (null resid)
                (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps t (cons comb out))
                (match (es/dw-eval-pred-row resid comb)
-                 ((res/Err e) (res/Err e))
+                 ((res/Err e) (values e nil nil steps))
                  ((res/Ok t3)
                   (if (es/dw-tri-true-p t3)
                     (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps t (cons comb out))
@@ -823,16 +824,15 @@
            (composite-key-matches-or-unknown-p lr rr lks rks (fx+ i 1) n))
           (t nil)))))
 
-  ;; Scan all right rows for composite 3VL NOT IN (checking step budget).
-  (def- composite-notin-blocked-p ((lr (pvec s/DwVal)) (rrows (list (pvec s/DwVal)))
-                                   (lks (pvec i64)) (rks (pvec i64)) (steps i64) (max-steps i64))
-                                   -> (res/Result (pair bool i64) s/DwErr)
+  ;; Scan all right rows for composite 3VL NOT IN (checking step budget). Returns (err, blocked, steps).
+  (def- notin-scan ((lr (pvec s/DwVal)) (rrows (list (pvec s/DwVal)))
+                    (lks (pvec i64)) (rks (pvec i64)) (steps i64) (max-steps i64))
+                    -> (values (? s/DwErr) bool i64)
     (cond
-      ((null rrows) (res/Ok (cons nil steps)))
-      ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "composite NOT IN step limit exceeded")))
-      ((composite-key-matches-or-unknown-p lr (car rrows) lks rks 0 (pvec-len lks))
-       (res/Ok (cons t (fx+ steps 1))))
-      (t (composite-notin-blocked-p lr (cdr rrows) lks rks (fx+ steps 1) max-steps))))
+      ((null rrows) (values nil nil steps))
+      ((fx>= steps max-steps) (values (s/DwErrStepLimit "composite NOT IN step limit exceeded") nil steps))
+      ((composite-key-matches-or-unknown-p lr (car rrows) lks rks 0 (pvec-len lks)) (values nil t (fx+ steps 1)))
+      (t (notin-scan lr (cdr rrows) lks rks (fx+ steps 1) max-steps))))
 
   ;; Composite 3VL SQL NOT IN loop (nk > 1): scans right rows with exact row-wise 3VL without building a hash map.
   (def- probe-composite-notin ((lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
@@ -841,11 +841,10 @@
     (if (null lrows)
       (res/Ok (reverse acc))
       (let ((lr (car lrows)))
-        (match (composite-notin-blocked-p lr rrows lks rks steps max-steps)
-          ((res/Err e) (res/Err e))
-          ((res/Ok bpr)
-           (probe-composite-notin (cdr lrows) rrows lks rks (cdr bpr) max-steps
-                                  (if (car bpr) acc (cons lr acc))))))))
+        (bind (err blocked next) (notin-scan lr rrows lks rks steps max-steps)
+          (if err (res/Err err)
+            (probe-composite-notin (cdr lrows) rrows lks rks next max-steps
+                                   (if blocked acc (cons lr acc))))))))
 
   ;; Probe all left rows for general 5-kind HashJoin (single-pass exact/fmask fast path when kmodes is nil;
   ;; returns nil iff a non-fmask key column mixes float with int/Dec64 so caller can run mixed-column fallback).
@@ -864,111 +863,65 @@
                 (values (join-key-str lr lks kmodes nk) 0 check-eq))
           (if (fx< km1 0)
             nil
-            (let ((raw-run (if (null ks) nil (map-get-or rmap ks nil))))
-              (match kind
-                (p/JoinInner
-                 (if (null raw-run)
-                   (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc)
-                   (match (probe-run-loop lr (reverse raw-run) lks rks nk row-eq resid steps max-steps nil acc)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok pr) (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
-                                                   (vec-ref pr 2) max-steps (vec-ref pr 0))))))
-                (p/JoinLeft
-                 (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) lks rks nk row-eq resid steps max-steps nil acc)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok pr)
-                    (let ((acc2 (if (vec-ref pr 1)
-                                  (vec-ref pr 0)
-                                  (cons (concat-rows-loop (null-row-loop r-ncols (pvec-empty)) 0 r-ncols lr) (vec-ref pr 0)))))
-                      (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
-                                       (vec-ref pr 2) max-steps acc2)))))
-                (p/JoinSemi
-                  (if (null resid)
-                    (cond
-                      (row-eq
-                       (match (run-has-key-match-p lr raw-run lks rks nk steps max-steps)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok mpr)
-                          (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
-                                           (cdr mpr) max-steps (if (car mpr) (cons lr acc) acc)))))
-                      ((null raw-run) (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid steps max-steps acc))
-                      ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
-                      (t (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps (cons lr acc))))
-                    (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) lks rks nk row-eq resid steps max-steps nil nil)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok pr)
-                       (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
-                                        (vec-ref pr 2) max-steps (if (vec-ref pr 1) (cons lr acc) acc))))))
-                (p/JoinAnti
-                  (if (null resid)
-                    (cond
-                      (row-eq
-                       (match (run-has-key-match-p lr raw-run lks rks nk steps max-steps)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok mpr)
-                          (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
-                                           (cdr mpr) max-steps (if (car mpr) acc (cons lr acc))))))
-                      ((null raw-run) (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
-                      ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
-                      (t (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc)))
-                    (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) lks rks nk row-eq resid steps max-steps nil nil)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok pr)
-                       (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
-                                        (vec-ref pr 2) max-steps (if (vec-ref pr 1) acc (cons lr acc)))))))
-                (p/JoinNullAwareAnti
-                  ;; Exact 3VL SQL NOT IN for nk <= 1 (composite nk > 1 handled directly via probe-composite-notin).
-                  (cond
-                    (rhs-empty (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
-                                                (fx+ steps 1) max-steps (cons lr acc)))
-                    ((or (null ks) rhs-has-null)
-                     (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
-                                      (fx+ steps 1) max-steps acc))
-                    ((null resid)
-                     (cond
-                       (row-eq
-                        (match (run-has-key-match-p lr raw-run lks rks nk steps max-steps)
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok mpr)
-                           (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
-                                            (cdr mpr) max-steps (if (car mpr) acc (cons lr acc))))))
-                       ((null raw-run) (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
-                       ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
-                       (t (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc))))
-                    (t
-                     (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) lks rks nk row-eq resid steps max-steps nil nil)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok pr)
-                        (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
-                                         (vec-ref pr 2) max-steps (if (vec-ref pr 1) acc (cons lr acc)))))))))))))))
+            (let ((run (if (null ks) nil (map-get-or rmap ks nil))))
+              (bind (err out hit next)
+                    (match kind
+                      (p/JoinInner
+                       (if (null run) (values nil acc nil (fx+ steps 1))
+                         (probe-run-loop lr (if (null (cdr run)) run (reverse run)) lks rks nk row-eq resid steps max-steps nil acc)))
+                      (p/JoinLeft (probe-run-loop lr (reverse run) lks rks nk row-eq resid steps max-steps nil acc))
+                      (_
+                       (cond
+                         ;; Exact 3VL SQL NOT IN for nk <= 1 (composite nk > 1 handled directly via probe-composite-notin).
+                         ((and (or rhs-empty rhs-has-null (null ks)) (match kind (p/JoinNullAwareAnti t) (_ nil)))
+                          (values nil nil (not rhs-empty) (fx+ steps 1)))
+                         ((null resid) (run-match lr run lks rks nk row-eq steps max-steps))
+                         (t (probe-run-loop lr (reverse run) lks rks nk row-eq resid steps max-steps nil nil)))))
+                (if err (res/Err err)
+                  (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
+                                   next max-steps
+                                   (match kind
+                                     (p/JoinInner out)
+                                     (p/JoinLeft (if hit out (cons (null-row-loop r-ncols lr) out)))
+                                     (p/JoinSemi (if hit (cons lr acc) acc))
+                                     (_ (if hit acc (cons lr acc)))))))))))))
 
-  ;; Execute HashJoin using per-column mixed-kind modes (only verifying exact dw-val-eq when a mixed col has exact on both sides).
-  (def- exec-hash-join-mixed ((kind p/DwJoinKind) (lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
-                              (r-ncols i64) (lks (pvec i64)) (rks (pvec i64)) (nk i64)
-                              (rhs-empty bool) (resid (? p/DwPred)) (max-steps i64))
-                              -> (res/Result (list (pvec s/DwVal)) s/DwErr)
-    (let* ((mpr (join-mixed-modes lrows rrows lks rks nk))
-           (kmodes (car mpr))
-           (need-eq (cdr mpr))
-           (built (build-right-map rrows rks kmodes nk (make-map) nil))
-           (z0 (if (fx< (pvec-len lks) 0) 1 0))
-           (res-fl (probe-left-loop kind lrows lks rks nk (+ z0 0) (+ z0 0) (+ z0 0) kmodes need-eq (car built) rhs-empty (cdr built)
-                                    r-ncols resid (+ z0 0) max-steps nil)))
-      (if (null res-fl) (res/Ok nil) res-fl)))
+  ;; Peek both sides for the first-pass key plan: (values fmask km keep). fmask marks columns that already mix float
+  ;; with exact, keep masks the kind bits still tracked outside fmask, and km seeds the build side with the left kinds.
+  (def- key-plan ((lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
+                  (lks (pvec i64)) (rks (pvec i64)) (nk i64)) -> (values i64 i64 i64)
+    (let* ((kl (peek-first-kinds lrows lks nk 4))
+           (fmask (fmask-from-kinds (fxor kl (peek-first-kinds rrows rks nk 4))))
+           (keep (fxxor 72057594037927935 (fxor fmask (fxshl fmask 1)))))
+      (values fmask (fxand kl keep) keep)))
 
-  ;; Verify every key column index in ks[i..n) is within [0, row-len) for row.
-  (def- keys-in-bounds-p ((ks (pvec i64)) (i i64) (n i64) (rlen i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((let ((c (pvec-ref ks i))) (or (fx< c 0) (fx>= c rlen))) nil)
-      (t (keys-in-bounds-p ks (fx+ i 1) n rlen))))
+  ;; Build and probe once. A nil kmodes keys rows by fmask while tracking kinds in km (nil result when a column outside
+  ;; fmask mixes float with exact). Otherwise per-column kmodes decide, and need-eq asks for exact dw-val-eq checks.
+  ;; Non-acyclic barrier prevents duplicate inlining/cloning at both call sites in dw-exec-hash-join-rows.
+  (def- hash-join-modes ((kind p/DwJoinKind) (lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
+                         (r-ncols i64) (lks (pvec i64)) (rks (pvec i64)) (nk i64)
+                         (fmask i64) (km i64) (keep i64) (kmodes (? u8-vec)) (need-eq bool)
+                         (resid (? p/DwPred)) (max-steps i64))
+                         -> (? (res/Result (list (pvec s/DwVal)) s/DwErr))
+    (if (fx< (pvec-len lks) 0)
+      (hash-join-modes kind lrows rrows r-ncols lks rks nk fmask km keep kmodes need-eq resid max-steps)
+      (bind ((rmap (map str (list (pvec s/DwVal)))) (saw-null bool) (km-r i64))
+            (build-right-map rrows rks nk fmask km kmodes (make-map) nil)
+        (if (fx< km-r 0)
+          nil
+          (probe-left-loop kind lrows lks rks nk fmask (fxand fmask km-r) (fxand km-r keep) kmodes need-eq
+                           rmap (null rrows) saw-null r-ncols resid 0 max-steps nil)))))
 
-  ;; Verify every row in rows has valid column indices for ks.
-  (def- rows-keys-ok-p ((rows (list (pvec s/DwVal))) (ks (pvec i64)) (nk i64)) -> bool
+  ;; Check key indices once, then validate each row against the largest index (mx starts at the largest other column
+  ;; the caller reads, or -1). Empty sides need no checks.
+  (def- rows-keys-ok-p ((rows (list (pvec s/DwVal))) (ks (pvec i64)) (nk i64) (mx i64)) -> bool
     (cond
       ((null rows) t)
-      ((keys-in-bounds-p ks 0 nk (pvec-len (car rows))) (rows-keys-ok-p (cdr rows) ks nk))
-      (t nil)))
+      ((fx> nk 0)
+       (let* ((i (fx- nk 1)) (k (pvec-ref ks i)))
+         (if (fx< k 0) nil (rows-keys-ok-p rows ks i (if (fx> k mx) k mx)))))
+      ((fx>= mx (pvec-len (car rows))) nil)
+      (t (rows-keys-ok-p (cdr rows) ks 0 mx))))
 
   ;; Execute general 5-kind HashJoin over row lists with candidate-pair step metering.
   ;; Fails closed on key count mismatch, OOB key index, or residual_on with JoinNullAwareAnti.
@@ -981,7 +934,7 @@
       (cond
         ((not (fx= nlk nrk))
          (res/Err (s/DwErrInvalidArg "hash join key column count mismatch")))
-        ((or (not (rows-keys-ok-p lrows lks nlk)) (not (rows-keys-ok-p rrows rks nrk)))
+        ((or (not (rows-keys-ok-p lrows lks nlk -1)) (not (rows-keys-ok-p rrows rks nrk -1)))
          (res/Err (s/DwErrInvalidArg "hash join key column index out of bounds")))
         ((and (not (null resid)) (match kind (p/JoinNullAwareAnti t) (_ nil)))
          (res/Err (s/DwErrUnsupported "residual_on on JoinNullAwareAnti not supported")))
@@ -991,26 +944,18 @@
            (probe-composite-notin lrows rrows lks rks 0 (s/dwexecconfig-max-steps cfg) nil)))
         ((null lrows) (res/Ok nil))
         (t
-         (let* ((rhs-empty (null rrows))
-                (max-steps (s/dwexecconfig-max-steps cfg)))
-           (if (fx<= nlk 28)
-             (let* ((km-l0 (peek-first-kinds lrows lks nlk 4))
-                    (km-r0 (peek-first-kinds rrows rks nrk 4))
-                    (fmask (fmask-from-kinds (fxor km-l0 km-r0)))
-                    (keep-non-f (fxxor 72057594037927935 (fxor fmask (fxshl fmask 1))))
-                    (km-r-init (fxand km-l0 keep-non-f)))
-               (bind ((rmap (map str (list (pvec s/DwVal)))) (saw-null bool) (km-r i64))
-                     (build-right-map-fast rrows rks nlk fmask km-r-init (make-map) nil)
-                 (if (fx>= km-r 0)
-                   (let* ((req-mask (fxand fmask km-r))
-                          (km-l-init (fxand km-r keep-non-f))
-                          (res-ex (probe-left-loop kind lrows lks rks nlk fmask req-mask km-l-init nil nil
-                                                   rmap rhs-empty saw-null r-ncols resid 0 max-steps nil)))
-                     (if (not (null res-ex))
-                       res-ex
-                       (exec-hash-join-mixed kind lrows rrows r-ncols lks rks nlk rhs-empty resid max-steps)))
-                   (exec-hash-join-mixed kind lrows rrows r-ncols lks rks nlk rhs-empty resid max-steps))))
-             (exec-hash-join-mixed kind lrows rrows r-ncols lks rks nlk rhs-empty resid max-steps)))))))
+         (let* ((max-steps (s/dwexecconfig-max-steps cfg))
+                (fast (if (fx<= nlk 28)
+                        (bind (fmask km keep) (key-plan lrows rrows lks rks nlk)
+                          (hash-join-modes kind lrows rrows r-ncols lks rks nlk fmask km keep
+                                                nil nil resid max-steps))
+                        nil)))
+           (if (not (null fast))
+             fast
+             (let* ((mpr (join-mixed-modes lrows rrows lks rks nlk))
+                    (res (hash-join-modes kind lrows rrows r-ncols lks rks nlk 0 0 0
+                                               (car mpr) (cdr mpr) resid max-steps)))
+               (if (null res) (res/Ok nil) res))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Complete ASOF JOIN (Pure Balanced AVL Tree for Per-Cutoff Availability Sweep)
@@ -1084,68 +1029,37 @@
            ((fx> c-k 0) (avl-bal nts nsq nrow l (avl-insert r ts seq row)))
            (t (avl-mk ts seq row l r)))))))
 
-  ;; Step 1 (Backward): find largest timestamp ts* <= target (if inclusive) or < target (if strict).
-  (def- avl-find-prev-ts ((t0 AsofAvl) (target i64) (inclusive bool) (best (? i64))) -> (? i64)
+  ;; Step 1: find nearest qualifying timestamp ts* (bwd: largest <=/< target; fwd: smallest >=/> target).
+  (def- avl-find-ts ((t0 AsofAvl) (target i64) (bwd bool) (inc bool) (best (? i64))) -> (? i64)
     (match t0
       (AvlEmpty best)
       ((AvlNode nts _ _ _ l r)
-       (let ((ok (if inclusive (<= nts target) (< nts target))))
-         (if ok
-           (avl-find-prev-ts r target inclusive nts)
-           (avl-find-prev-ts l target inclusive best))))))
+       (let* ((le (if (eq bwd inc) (<= nts target) (< nts target)))
+              (ok (if bwd le (not le))))
+         (avl-find-ts (if (eq bwd ok) r l) target bwd inc (if ok nts best))))))
 
-  ;; Step 1 (Forward): find smallest timestamp ts* >= target (if inclusive) or > target (if strict).
-  (def- avl-find-next-ts ((t0 AsofAvl) (target i64) (inclusive bool) (best (? i64))) -> (? i64)
-    (match t0
-      (AvlEmpty best)
-      ((AvlNode nts _ _ _ l r)
-       (let ((ok (if inclusive (>= nts target) (> nts target))))
-         (if ok
-           (avl-find-next-ts l target inclusive nts)
-           (avl-find-next-ts r target inclusive best))))))
-
-  ;; Step 2 (TieLastSeq): among all nodes with exact ts == ts*, find maximum _row_seq!
-  (def- avl-find-last-seq ((t0 AsofAvl) (ts-star i64) (best (? (pvec s/DwVal)))) -> (? (pvec s/DwVal))
+  ;; Step 2: among all nodes with exact ts == ts*, find maximum (last?=t) or minimum (last?=nil) _row_seq.
+  (def- avl-find-seq ((t0 AsofAvl) (ts-star i64) (last? bool) (best (? (pvec s/DwVal)))) -> (? (pvec s/DwVal))
     (match t0
       (AvlEmpty best)
       ((AvlNode nts _ nrow _ l r)
        (cond
-         ((< nts ts-star) (avl-find-last-seq r ts-star best))
-         ((> nts ts-star) (avl-find-last-seq l ts-star best))
-         (t (avl-find-last-seq r ts-star nrow))))))
-
-  ;; Step 2 (TieFirstSeq): among all nodes with exact ts == ts*, find minimum _row_seq!
-  (def- avl-find-first-seq ((t0 AsofAvl) (ts-star i64) (best (? (pvec s/DwVal)))) -> (? (pvec s/DwVal))
-    (match t0
-      (AvlEmpty best)
-      ((AvlNode nts _ nrow _ l r)
-       (cond
-         ((< nts ts-star) (avl-find-first-seq r ts-star best))
-         ((> nts ts-star) (avl-find-first-seq l ts-star best))
-         (t (avl-find-first-seq l ts-star nrow))))))
+         ((< nts ts-star) (avl-find-seq r ts-star last? best))
+         ((> nts ts-star) (avl-find-seq l ts-star last? best))
+         (t (avl-find-seq (if last? r l) ts-star last? nrow))))))
 
   ;; Two-step direction-independent ASOF lookup (Section 5.3):
   ;;   1) Find nearest qualifying ts* (and check symmetric tolerance >= 0).
   ;;   2) Apply FirstSeq / LastSeq independently of backward vs forward direction!
   (def- avl-asof-lookup ((tree AsofAvl) (l-ts i64) (op p/DwAsofOp) (tol i64) (tie p/DwAsofTie))
                         -> (? (pvec s/DwVal))
-    (let ((ts-star (match op
-                     (p/AsofLe (avl-find-prev-ts tree l-ts t nil))
-                     (p/AsofLt (avl-find-prev-ts tree l-ts nil nil))
-                     (p/AsofGe (avl-find-next-ts tree l-ts t nil))
-                     (p/AsofGt (avl-find-next-ts tree l-ts nil nil)))))
-      (if (null ts-star)
-        nil
-        (let* ((dist (match op
-                       (p/AsofLe (- l-ts ts-star))
-                       (p/AsofLt (- l-ts ts-star))
-                       (_ (- ts-star l-ts))))
-               (tol-ok (or (fx< tol 0) (<= dist tol))))
-          (if (not tol-ok)
-            nil
-            (match tie
-              (p/TieLastSeq (avl-find-last-seq tree ts-star nil))
-              (p/TieFirstSeq (avl-find-first-seq tree ts-star nil))))))))
+    (let* ((bwd (match op (p/AsofLe t) (p/AsofLt t) (_ nil)))
+           (inc (match op (p/AsofLe t) (p/AsofGe t) (_ nil)))
+           (ts-star (avl-find-ts tree l-ts bwd inc nil)))
+      (cond
+        ((null ts-star) nil)
+        ((and (fx>= tol 0) (> (if bwd (- l-ts ts-star) (- ts-star l-ts)) tol)) nil)
+        (t (avl-find-seq tree ts-star (match tie (p/TieLastSeq t) (_ nil)) nil)))))
 
   ;; Helper record for sweep-line items: (sort-key, row-seq, row).
   (struct AsofItem
@@ -1167,15 +1081,15 @@
 
   ;; Split AsofItem list into two halves.
   (def- split-asof-items ((xs (list AsofItem)) (a (list AsofItem)) (b (list AsofItem)))
-                         -> (pair (list AsofItem) (list AsofItem))
-    (if (null xs) (cons a b) (split-asof-items (cdr xs) b (cons (car xs) a))))
+                         -> (values (list AsofItem) (list AsofItem))
+    (if (null xs) (values a b) (split-asof-items (cdr xs) b (cons (car xs) a))))
 
   ;; Sort AsofItem list ascending by (sort-k, seq).
   (def- sort-asof-items ((xs (list AsofItem))) -> (list AsofItem)
     (if (or (null xs) (null (cdr xs)))
       xs
-      (let ((h (split-asof-items xs nil nil)))
-        (merge-asof-items (sort-asof-items (car h)) (sort-asof-items (cdr h)) nil))))
+      (bind ((a (list AsofItem)) (b (list AsofItem))) (split-asof-items xs nil nil)
+        (merge-asof-items (sort-asof-items a) (sort-asof-items b) nil))))
 
   ;; Extract integer timestamp from DwVal, or nil if NULL.
   (def- val-as-ts ((v s/DwVal)) -> (? i64)
@@ -1184,113 +1098,57 @@
       ((s/DwValI32 x) x)
       (_ nil)))
 
-  ;; Partition right rows into map eq_key -> list of AsofItem in one pass using fmask while tracking kind mask km.
-  ;; Returns (values rmap km1), with km1 == -1 immediately if any live non-fmask key col mixes float with int/Dec64.
-  (def- group-right-asof-fast ((rrows (list (pvec s/DwVal))) (req (pvec i64)) (nk i64) (rts i64) (avail-c i64)
-                               (seq i64) (fmask i64) (km i64) (rmap (map str (list AsofItem))))
-                               -> (values (map str (list AsofItem)) i64)
-    (if (null rrows)
-      (values rmap km)
-      (let* ((rr (car rrows))
-             (tv (val-as-ts (pvec-ref rr rts)))
-             (av (if (fx>= avail-c 0) (val-as-ts (pvec-ref rr avail-c)) 0)))
-        (if (or (null tv) (null av))
-          (group-right-asof-fast (cdr rrows) req nk rts avail-c (fx+ seq 1) fmask km rmap)
-          (bind ((ks (? str)) (km1 i64) (_eq bool)) (encode-fast-key rr req nk fmask 0 km)
+  ;; Partition rows into map eq_key -> list of AsofItem in one pass, keyed like build-right-map (fmask/km, or kmodes).
+  ;; Rows with a NULL key, ts or sort column never join. They are returned in order as unmatch when keep is set (left side
+  ;; of a Left join) and cost no allocation otherwise.
+  ;; Returns km = -1 immediately if any live non-fmask key col mixes float with int/Dec64.
+  (def- group-asof ((rows (list (pvec s/DwVal))) (ks (pvec i64)) (nk i64) (ts-c i64) (sort-c i64)
+                    (seq i64) (fmask i64) (km i64) (kmodes (? u8-vec)) (keep bool) (m (map str (list AsofItem)))
+                    (unmatch (list (pvec s/DwVal))))
+                    -> (values (map str (list AsofItem)) (list (pvec s/DwVal)) i64)
+    (if (null rows)
+      (values m (reverse unmatch) km)
+      (let* ((row (car rows))
+             (tv (val-as-ts (pvec-ref row ts-c)))
+             (sv (if (fx>= sort-c 0) (val-as-ts (pvec-ref row sort-c)) 0)))
+        (if (or (null tv) (null sv))
+          (group-asof (cdr rows) ks nk ts-c sort-c (fx+ seq 1) fmask km kmodes keep m (if keep (cons row unmatch) unmatch))
+          (bind ((k (? str)) (km1 i64) (_eq bool))
+                (if (null kmodes) (encode-fast-key row ks nk fmask 0 km) (values (join-key-str row ks kmodes nk) 0 nil))
             (cond
-              ((fx< km1 0) (values rmap -1))
-              ((null ks) (group-right-asof-fast (cdr rrows) req nk rts avail-c (fx+ seq 1) fmask km1 rmap))
-              (t (let ((item (make-asofitem av tv seq rr)))
-                   (group-right-asof-fast (cdr rrows) req nk rts avail-c (fx+ seq 1) fmask km1
-                                          (map-put rmap ks (cons item (map-get-or rmap ks nil))))))))))))
-
-  ;; Partition left rows into map eq_key -> list of AsofItem in one pass using fmask while tracking kind mask km.
-  ;; Returns (values lmap unmatch km1), with km1 == -1 immediately if any live non-fmask key col mixes float with int/Dec64.
-  (def- group-left-asof-fast ((lrows (list (pvec s/DwVal))) (leq (pvec i64)) (nk i64) (lts i64) (cut-c i64)
-                              (seq i64) (fmask i64) (km i64) (lmap (map str (list AsofItem))) (unmatch (list (pvec s/DwVal))))
-                              -> (values (map str (list AsofItem)) (list (pvec s/DwVal)) i64)
-    (if (null lrows)
-      (values lmap (reverse unmatch) km)
-      (let* ((lr (car lrows))
-             (tv (val-as-ts (pvec-ref lr lts)))
-             (cv (if (fx>= cut-c 0) (val-as-ts (pvec-ref lr cut-c)) 0)))
-        (if (or (null tv) (null cv))
-          (group-left-asof-fast (cdr lrows) leq nk lts cut-c (fx+ seq 1) fmask km lmap (cons lr unmatch))
-          (bind ((ks (? str)) (km1 i64) (_eq bool)) (encode-fast-key lr leq nk fmask 0 km)
-            (cond
-              ((fx< km1 0) (values lmap unmatch -1))
-              ((null ks) (group-left-asof-fast (cdr lrows) leq nk lts cut-c (fx+ seq 1) fmask km1 lmap (cons lr unmatch)))
-              (t (let ((item (make-asofitem cv tv seq lr)))
-                   (group-left-asof-fast (cdr lrows) leq nk lts cut-c (fx+ seq 1) fmask km1
-                                         (map-put lmap ks (cons item (map-get-or lmap ks nil))) unmatch)))))))))
-
-  ;; Partition right rows into map eq_key -> list of AsofItem (mixed-mode fallback, dropping NULL eq_key, ts, or avail_ts!).
-  (def- group-right-asof ((rrows (list (pvec s/DwVal))) (req (pvec i64)) (kmodes u8-vec) (nk i64) (rts i64) (avail-c i64)
-                          (seq i64) (rmap (map str (list AsofItem)))) -> (map str (list AsofItem))
-    (if (null rrows)
-      rmap
-      (let* ((rr (car rrows))
-             (ks (join-key-str rr req kmodes nk))
-             (tv (val-as-ts (pvec-ref rr rts)))
-             (av (if (fx>= avail-c 0) (val-as-ts (pvec-ref rr avail-c)) 0)))
-        (if (or (null ks) (null tv) (null av))
-          ;; NULL eq_key, NULL ts, or NULL right.avail_ts is NEVER inserted into the sweep tree!
-          (group-right-asof (cdr rrows) req kmodes nk rts avail-c (fx+ seq 1) rmap)
-          (let ((item (make-asofitem av tv seq rr)))
-            (group-right-asof (cdr rrows) req kmodes nk rts avail-c (fx+ seq 1)
-                              (map-put rmap ks (cons item (map-get-or rmap ks nil)))))))))
-
-  ;; Partition left rows into map eq_key -> list of AsofItem (plus separate list of unmatchable NULL left rows).
-  (def- group-left-asof ((lrows (list (pvec s/DwVal))) (leq (pvec i64)) (kmodes u8-vec) (nk i64) (lts i64) (cut-c i64)
-                         (seq i64) (lmap (map str (list AsofItem))) (unmatch (list (pvec s/DwVal))))
-                         -> (pair (map str (list AsofItem)) (list (pvec s/DwVal)))
-    (if (null lrows)
-      (cons lmap (reverse unmatch))
-      (let* ((lr (car lrows))
-             (ks (join-key-str lr leq kmodes nk))
-             (tv (val-as-ts (pvec-ref lr lts)))
-             (cv (if (fx>= cut-c 0) (val-as-ts (pvec-ref lr cut-c)) 0)))
-        (if (or (null ks) (null tv) (null cv))
-          (group-left-asof (cdr lrows) leq kmodes nk lts cut-c (fx+ seq 1) lmap (cons lr unmatch))
-          (let ((item (make-asofitem cv tv seq lr)))
-            (group-left-asof (cdr lrows) leq kmodes nk lts cut-c (fx+ seq 1)
-                             (map-put lmap ks (cons item (map-get-or lmap ks nil))) unmatch))))))
+              ((fx< km1 0) (values m unmatch -1))
+              ((null k)
+               (group-asof (cdr rows) ks nk ts-c sort-c (fx+ seq 1) fmask km1 kmodes keep m (if keep (cons row unmatch) unmatch)))
+              (t (let ((item (make-asofitem sv tv seq row)))
+                   (group-asof (cdr rows) ks nk ts-c sort-c (fx+ seq 1) fmask km1 kmodes keep
+                               (map-put m k (cons item (map-get-or m k nil))) unmatch)))))))))
 
   ;; Advance availability pointer inserting all right items with avail_ts <= cutoff_ts into AVL tree.
-  (def- sweep-insert-avail ((rs (list AsofItem)) (cutoff i64) (tree AsofAvl)) -> (pair (list AsofItem) AsofAvl)
+  (def- sweep-insert-avail ((rs (list AsofItem)) (cutoff i64) (tree AsofAvl)) -> (values (list AsofItem) AsofAvl)
     (if (or (null rs) (> (asofitem-sort-k (car rs)) cutoff))
-      (cons rs tree)
+      (values rs tree)
       (let ((it (car rs)))
         (sweep-insert-avail (cdr rs) cutoff (avl-insert tree (asofitem-ts-v it) (asofitem-seq it) (asofitem-row it))))))
 
   ;; Sweep one eq_key group in ascending cutoff_ts order (O(N log N + (N + M) log M)).
+  ;; Without availability columns every sort key is 0, so the first left row admits the whole unsorted right group.
   (def- sweep-group-loop ((ls (list AsofItem)) (rs (list AsofItem)) (tree AsofAvl)
                           (is-left bool) (op p/DwAsofOp) (tol i64) (tie p/DwAsofTie)
-                          (r-ncols i64) (has-avail bool) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+                          (r-ncols i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
     (if (null ls)
       acc
-      (let* ((lit (car ls))
-             (adv (if has-avail (sweep-insert-avail rs (asofitem-sort-k lit) tree) (cons rs tree)))
-             (rs2 (car adv))
-             (tree2 (cdr adv))
-             (hit (avl-asof-lookup tree2 (asofitem-ts-v lit) op tol tie))
-             (lr (asofitem-row lit)))
-        (cond
-          ((not (null hit))
-           (sweep-group-loop (cdr ls) rs2 tree2 is-left op tol tie r-ncols has-avail
-                             (cons (concat-rows-loop hit 0 (pvec-len hit) lr) acc)))
-          (is-left
-           (sweep-group-loop (cdr ls) rs2 tree2 is-left op tol tie r-ncols has-avail
-                             (cons (concat-rows-loop (null-row-loop r-ncols (pvec-empty)) 0 r-ncols lr) acc)))
-          (t
-           (sweep-group-loop (cdr ls) rs2 tree2 is-left op tol tie r-ncols has-avail acc))))))
-
-  ;; Build complete AVL tree up front when no avail_filter is active.
-  (def- build-full-avl ((rs (list AsofItem)) (tree AsofAvl)) -> AsofAvl
-    (if (null rs)
-      tree
-      (let ((it (car rs)))
-        (build-full-avl (cdr rs) (avl-insert tree (asofitem-ts-v it) (asofitem-seq it) (asofitem-row it))))))
+      (let* ((lit (car ls)) (lr (asofitem-row lit)))
+        (bind ((rs2 (list AsofItem)) (tree2 AsofAvl)) (sweep-insert-avail rs (asofitem-sort-k lit) tree)
+          (let ((hit (avl-asof-lookup tree2 (asofitem-ts-v lit) op tol tie)))
+            (cond
+              ((not (null hit))
+               (sweep-group-loop (cdr ls) rs2 tree2 is-left op tol tie r-ncols
+                                 (cons (concat-rows-loop hit 0 (pvec-len hit) lr) acc)))
+              (is-left
+               (sweep-group-loop (cdr ls) rs2 tree2 is-left op tol tie r-ncols
+                                 (cons (null-row-loop r-ncols lr) acc)))
+              (t
+               (sweep-group-loop (cdr ls) rs2 tree2 is-left op tol tie r-ncols acc))))))))
 
   ;; Filter right ASOF items in a float-mode bucket to those exact-equal to left row lr on (leq, req).
   (def- filter-asof-right-eq ((lr (pvec s/DwVal)) (rs (list AsofItem)) (leq (pvec i64)) (req (pvec i64))
@@ -1321,9 +1179,8 @@
       (let* ((sub-ls (sort-asof-items (map-get-or sub-lmap (car ekeys) nil)))
              (sub-rs-raw (if (null sub-ls) nil
                            (filter-asof-right-eq (asofitem-row (car sub-ls)) rs-raw leq req nk nil)))
-             (sub-rs (if has-avail (sort-asof-items sub-rs-raw) nil))
-             (tree0 (if has-avail (AvlEmpty) (build-full-avl sub-rs-raw (AvlEmpty))))
-             (acc2 (sweep-group-loop sub-ls sub-rs tree0 is-left op tol tie r-ncols has-avail acc)))
+             (sub-rs (if has-avail (sort-asof-items sub-rs-raw) sub-rs-raw))
+             (acc2 (sweep-group-loop sub-ls sub-rs (AvlEmpty) is-left op tol tie r-ncols acc)))
         (asof-exact-sub-loop (cdr ekeys) sub-lmap rs-raw leq req nk is-left op tol tie r-ncols has-avail acc2))))
 
   ;; Process all left eq_key groups (using exact sub-partitioning only when a key column is in float mode).
@@ -1341,9 +1198,8 @@
                        (asof-exact-sub-loop (map-keys sub-lmap) sub-lmap rs-raw leq req nk
                                             is-left op tol tie r-ncols has-avail acc))
                      (let* ((ls (sort-asof-items ls-raw))
-                            (rs (if has-avail (sort-asof-items rs-raw) nil))
-                            (tree0 (if has-avail (AvlEmpty) (build-full-avl rs-raw (AvlEmpty)))))
-                       (sweep-group-loop ls rs tree0 is-left op tol tie r-ncols has-avail acc)))))
+                            (rs (if has-avail (sort-asof-items rs-raw) rs-raw)))
+                       (sweep-group-loop ls rs (AvlEmpty) is-left op tol tie r-ncols acc)))))
         (asof-groups-loop (cdr lkeys) lmap rmap leq req zmodes nk any-float is-left op tol tie r-ncols has-avail acc2))))
 
   ;; Emit NULL-extended rows for unmatchable (NULL key/ts/cutoff) left rows in Left ASOF mode.
@@ -1351,33 +1207,29 @@
     (if (null us)
       acc
       (emit-unmatched-left (cdr us) r-ncols
-                           (cons (concat-rows-loop (null-row-loop r-ncols (pvec-empty)) 0 r-ncols (car us)) acc))))
+                           (cons (null-row-loop r-ncols (car us)) acc))))
 
-  ;; Verify every row in rows has valid column index c (when c >= 0).
-  (def- rows-col-ok-p ((rows (list (pvec s/DwVal))) (c i64)) -> bool
-    (cond
-      ((null rows) t)
-      ((and (fx>= c 0) (fx< c (pvec-len (car rows)))) (rows-col-ok-p (cdr rows) c))
-      (t nil)))
-
-  ;; Execute ASOF JOIN using per-column mixed-kind modes (only sub-partitioning buckets when a mixed col has exact on both sides).
-  (def- exec-asof-mixed ((is-left bool) (lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
-                         (r-ncols i64) (leq (pvec i64)) (req (pvec i64)) (nk i64)
-                         (lts i64) (rts i64) (op p/DwAsofOp) (eff-tol i64)
-                         (avail-c i64) (cut-c i64) (tie p/DwAsofTie) (has-avail bool))
-                         -> (res/Result (list (pvec s/DwVal)) s/DwErr)
-    (let* ((mpr (join-mixed-modes lrows rrows leq req nk))
-           (kmodes (car mpr))
-           (need-sub (cdr mpr))
-           (zmodes (if need-sub (u8-vec-make nk 0) (u8-vec-make 0 0)))
-           (rmap (group-right-asof rrows req kmodes nk rts avail-c 0 (make-map)))
-           (lpr (group-left-asof lrows leq kmodes nk lts cut-c 0 (make-map) nil))
-           (lmap (car lpr))
-           (unmatch (cdr lpr))
-           (matched (asof-groups-loop (map-keys lmap) lmap rmap leq req zmodes nk need-sub
-                                      is-left op eff-tol tie r-ncols has-avail nil))
-           (all-out (if is-left (emit-unmatched-left unmatch r-ncols matched) matched)))
-      (res/Ok (reverse all-out))))
+  ;; Group both sides and sweep every key once. kmodes selects the key encoding exactly as in hash-join-modes,
+  ;; and both-ex reports a mixed column with exact values on both sides, which needs the exact sub-partition.
+  (def- asof-modes ((is-left bool) (lrows (list (pvec s/DwVal))) (rrows (list (pvec s/DwVal)))
+                    (r-ncols i64) (leq (pvec i64)) (req (pvec i64)) (nk i64)
+                    (fmask i64) (km i64) (keep i64) (kmodes (? u8-vec)) (both-ex bool)
+                    (lts i64) (rts i64) (op p/DwAsofOp) (eff-tol i64)
+                    (avail-c i64) (cut-c i64) (tie p/DwAsofTie))
+                    -> (? (res/Result (list (pvec s/DwVal)) s/DwErr))
+    (bind ((rmap (map str (list AsofItem))) (_drop (list (pvec s/DwVal))) (km-r i64))
+          (group-asof rrows req nk rts avail-c 0 fmask km kmodes nil (make-map) nil)
+      (if (fx< km-r 0)
+        nil
+        (bind ((lmap (map str (list AsofItem))) (unmatch (list (pvec s/DwVal))) (km-l i64))
+              (group-asof lrows leq nk lts cut-c 0 fmask (fxand km-r keep) kmodes is-left (make-map) nil)
+          (if (fx< km-l 0)
+            nil
+            (let* ((need-sub (or both-ex (not (fx= (fxand (fxand fmask km-r) km-l) 0))))
+                   (zmodes (u8-vec-make (if need-sub nk 0) 0))
+                   (matched (asof-groups-loop (map-keys lmap) lmap rmap leq req zmodes nk need-sub
+                                              is-left op eff-tol tie r-ncols (fx>= avail-c 0) nil)))
+              (res/Ok (reverse (if is-left (emit-unmatched-left unmatch r-ncols matched) matched)))))))))
 
   ;; Execute complete ASOF JOIN (pass tol = -1 for no tolerance; tol < -1 rejected fail-closed!).
   ;; Pass has-tol = t to validate tol >= 0 strictly (rejecting negative tolerance with DwErrInvalidArg).
@@ -1397,52 +1249,40 @@
          (res/Err (s/DwErrInvalidArg "ASOF equi-join key column count mismatch")))
         ((not (eq (fx>= avail-c 0) (fx>= cut-c 0)))
          (res/Err (s/DwErrInvalidArg "ASOF avail_col and cutoff_col must both be provided or both omitted (-1)")))
-        ((or (not (rows-keys-ok-p lrows leq nleq)) (not (rows-keys-ok-p rrows req nreq))
-             (not (rows-col-ok-p lrows lts)) (not (rows-col-ok-p rrows rts))
-             (and (fx>= cut-c 0) (not (rows-col-ok-p lrows cut-c)))
-             (and (fx>= avail-c 0) (not (rows-col-ok-p rrows avail-c))))
+        ((or (and (fx< lts 0) (pairp lrows)) (and (fx< rts 0) (pairp rrows))
+             (not (rows-keys-ok-p lrows leq nleq (if (fx> cut-c lts) cut-c lts)))
+             (not (rows-keys-ok-p rrows req nreq (if (fx> avail-c rts) avail-c rts))))
          (res/Err (s/DwErrInvalidArg "ASOF join column index out of bounds")))
         ((null lrows) (res/Ok nil))
         (t
          (let* ((eff-tol (if has-tol tol -1))
-                (has-avail (and (fx>= avail-c 0) (fx>= cut-c 0))))
-           (if (fx<= nleq 28)
-             (let* ((km-l0 (peek-first-kinds lrows leq nleq 4))
-                    (km-r0 (peek-first-kinds rrows req nreq 4))
-                    (fmask (fmask-from-kinds (fxor km-l0 km-r0)))
-                    (keep-non-f (fxxor 72057594037927935 (fxor fmask (fxshl fmask 1))))
-                    (km-r-init (fxand km-l0 keep-non-f)))
-               (bind ((rmap-ex (map str (list AsofItem))) (km-r i64))
-                     (group-right-asof-fast rrows req nreq rts avail-c 0 fmask km-r-init (make-map))
-                 (if (fx>= km-r 0)
-                   (let ((km-l-init (fxand km-r keep-non-f)))
-                     (bind ((lmap-ex (map str (list AsofItem))) (unm-ex (list (pvec s/DwVal))) (km-l i64))
-                           (group-left-asof-fast lrows leq nleq lts cut-c 0 fmask km-l-init (make-map) nil)
-                       (if (fx>= km-l 0)
-                         (let* ((need-sub (not (fx= (fxand (fxand fmask km-r) km-l) 0)))
-                                (zmodes (if need-sub (u8-vec-make nleq 0) (u8-vec-make 0 0)))
-                                (matched (asof-groups-loop (map-keys lmap-ex) lmap-ex rmap-ex leq req zmodes
-                                                           nleq need-sub is-left op eff-tol tie r-ncols has-avail nil))
-                                (all-out (if is-left (emit-unmatched-left unm-ex r-ncols matched) matched)))
-                           (res/Ok (reverse all-out)))
-                         (exec-asof-mixed is-left lrows rrows r-ncols leq req nleq lts rts op eff-tol avail-c cut-c tie has-avail))))
-                   (exec-asof-mixed is-left lrows rrows r-ncols leq req nleq lts rts op eff-tol avail-c cut-c tie has-avail))))
-             (exec-asof-mixed is-left lrows rrows r-ncols leq req nleq lts rts op eff-tol avail-c cut-c tie has-avail)))))))
+                (fast (if (fx<= nleq 28)
+                        (bind (fmask km keep) (key-plan lrows rrows leq req nleq)
+                          (asof-modes is-left lrows rrows r-ncols leq req nleq fmask km keep nil nil
+                                           lts rts op eff-tol avail-c cut-c tie))
+                        nil)))
+           (if (not (null fast))
+             fast
+             (let* ((mpr (join-mixed-modes lrows rrows leq req nleq))
+                    (res (asof-modes is-left lrows rrows r-ncols leq req nleq 0 0 0 (car mpr) (cdr mpr)
+                                          lts rts op eff-tol avail-c cut-c tie)))
+               (if (null res) (res/Ok nil) res))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Fast Columnar Q6 ASOF JOIN + [N, 4] f32 Feature Extraction (O(N+M) Packed!)
   ;; ---------------------------------------------------------------------------
 
   ;; Validate ALL non-NULL uids lie in [0, ucap) independently of timestamp validity!
-  (def- q6-validate-events-row ((uidv i64-vec) (u-bm (? i64-vec)) (i i64) (n i64) (ucap i64)) -> (res/Result bool s/DwErr)
+  ;; @opt-hot
+  (def- q6-validate-events-row ((uidv i64-vec) (u-bm (? i64-vec)) (i i64) (n i64) (ucap i64)) -> bool
     (cond
-      ((fx>= i n) (res/Ok t))
+      ((fx>= i n) t)
       ((not (c/dw-valid-get u-bm i))
        (q6-validate-events-row uidv u-bm (fx+ i 1) n ucap))
       (t
        (let ((u (i64-vec-ref uidv i)))
          (if (or (fx< u 0) (fx>= u ucap))
-           (ej-err-arg "Q6 uid outside [0, user-cap)")
+           nil
            (q6-validate-events-row uidv u-bm (fx+ i 1) n ucap))))))
 
   ;; Validate all event chunks have exact physical types and in-range non-NULL uids before bucketing!
@@ -1463,9 +1303,9 @@
                    ((c/ChunkF64 _ _)
                     (match (pvec-ref cols qty-c)
                       ((c/ChunkI32 _ _)
-                       (match (q6-validate-events-row uidv u-bm 0 (c/dwchunk-rows ch) ucap)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok _) (q6-validate-events-all chs (fx+ ci 1) nc ts-c uid-c amt-c prc-c qty-c ucap))))
+                       (if (q6-validate-events-row uidv u-bm 0 (c/dwchunk-rows ch) ucap)
+                         (q6-validate-events-all chs (fx+ ci 1) nc ts-c uid-c amt-c prc-c qty-c ucap)
+                         (ej-err-arg "Q6 uid outside [0, user-cap)")))
                       (_ (ej-err-ty "Q6 event qty column must be ChunkI32"))))
                    (_ (ej-err-ty "Q6 event price column must be ChunkF64"))))
                 (_ (ej-err-ty "Q6 event amount column must be ChunkF64"))))
@@ -1483,41 +1323,46 @@
           ((c/ChunkI64 uidv u-bm)
            (match (pvec-ref cols l-ts)
              ((c/ChunkI64 _ _)
-              (match (q6-validate-events-row uidv u-bm 0 (c/dwchunk-rows ch) ucap)
-                ((res/Err e) (res/Err e))
-                ((res/Ok _) (q6-validate-labels-all chs (fx+ ci 1) nc l-uid l-ts ucap))))
+              (if (q6-validate-events-row uidv u-bm 0 (c/dwchunk-rows ch) ucap)
+                (q6-validate-labels-all chs (fx+ ci 1) nc l-uid l-ts ucap)
+                (ej-err-arg "Q6 uid outside [0, user-cap)")))
              (_ (ej-err-ty "Q6 label ts column must be ChunkI64"))))
           (_ (ej-err-ty "Q6 label uid column must be ChunkI64"))))))
 
   ;; Count non-NULL (uid, ts) events per user (skipping NULL uid or NULL ts -- zero backfill/unknown-time leakage!).
+  ;; @opt-hot
   (def- q6-count-users-chunk ((uidv i64-vec) (u-bm (? i64-vec)) (ts-bm (? i64-vec))
-                              (i i64) (n i64) (ucap i64) (cnts !i64-vec)) -> !i64-vec
-    (cond
-      ((fx>= i n) cnts)
-      ((and (c/dw-valid-get u-bm i) (c/dw-valid-get ts-bm i))
-       (let ((u (i64-vec-ref uidv i)))
-         (q6-count-users-chunk uidv u-bm ts-bm (fx+ i 1) n ucap (i64-vec-set cnts u (fx+ (i64-vec-ref cnts u) 1)))))
-      (t (q6-count-users-chunk uidv u-bm ts-bm (fx+ i 1) n ucap cnts))))
+                              (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      cnts
+      (let (((c1 !i64-vec)
+             (if (and (c/dw-valid-get u-bm i) (c/dw-valid-get ts-bm i))
+               (let ((u (i64-vec-ref uidv i)))
+                 (i64-vec-set cnts u (fx+ (i64-vec-ref cnts u) 1)))
+               cnts)))
+        (q6-count-users-chunk uidv u-bm ts-bm (fx+ i 1) n c1))))
 
   ;; Count valid events per user across all flattened chunks.
-  (def- q6-count-users-all ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (ts-c i64) (uid-c i64) (ucap i64) (cnts !i64-vec)) -> i64-vec
+  (def- q6-count-users-all ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (ts-c i64) (uid-c i64) (cnts !i64-vec)) -> i64-vec
     (if (fx>= ci nc)
       cnts
       (let* ((ch (pvec-ref chs ci))
              (cols (c/dwchunk-cols ch))
              (ts-bm (c/dw-col-valid (pvec-ref cols ts-c)))
              (ucol (pvec-ref cols uid-c))
-             (uidv (match ucol ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-             ((c1 !i64-vec) (q6-count-users-chunk uidv (c/dw-col-valid ucol) ts-bm 0 (c/dwchunk-rows ch) ucap cnts)))
-        (q6-count-users-all chs (fx+ ci 1) nc ts-c uid-c ucap c1))))
+             (uidv (col-i64 ucol))
+             ((c1 !i64-vec) (q6-count-users-chunk uidv (c/dw-col-valid ucol) ts-bm 0 (c/dwchunk-rows ch) cnts)))
+        (q6-count-users-all chs (fx+ ci 1) nc ts-c uid-c c1))))
 
   ;; Compute exclusive CSR prefix offsets from user counts into affine !i64-vec.
+  ;; @opt-hot
   (def- q6-prefix-sum ((cnts i64-vec) (i i64) (n i64) (acc i64) (offs !i64-vec)) -> i64-vec
     (if (fx>= i n)
       (i64-vec-set offs n acc)
       (q6-prefix-sum cnts (fx+ i 1) n (fx+ acc (i64-vec-ref cnts i)) (i64-vec-set offs i acc))))
 
   ;; Copy offsets[0..n) into mutable write cursors.
+  ;; @opt-hot
   (def- q6-copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) dst (q6-copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
 
@@ -1531,11 +1376,11 @@
   (def- q6-load-scat ((ch c/DwChunk) (ts-c i64) (uid-c i64) (amt-c i64) (prc-c i64) (qty-c i64)) -> Q6ScatChunk
     (let* ((cols (c/dwchunk-cols ch)) (tcol (pvec-ref cols ts-c)) (ucol (pvec-ref cols uid-c))
            (acol (pvec-ref cols amt-c)) (pcol (pvec-ref cols prc-c)) (qcol (pvec-ref cols qty-c)))
-      (make-q6scatchunk (match tcol ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))) (c/dw-col-valid tcol)
-                        (match ucol ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))) (c/dw-col-valid ucol)
-                        (match acol ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))) (c/dw-col-valid acol)
-                        (match pcol ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))) (c/dw-col-valid pcol)
-                        (match qcol ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))) (c/dw-col-valid qcol)
+      (make-q6scatchunk (col-i64 tcol) (c/dw-col-valid tcol)
+                        (col-i64 ucol) (c/dw-col-valid ucol)
+                        (col-f64 acol) (c/dw-col-valid acol)
+                        (col-f64 pcol) (c/dw-col-valid pcol)
+                        (col-i32 qcol) (c/dw-col-valid qcol)
                         (c/dwchunk-rows ch))))
 
   ;; Compact 9-param CSR event scatter over chunk sc[i..n) across all chunks chs[ci..nc) (O(1) stack).
@@ -1560,76 +1405,81 @@
                          (f32-vec-set o-amt pos av) (f32-vec-set o-prc pos pv) (f32-vec-set o-qty pos qv))))
       (t (q6-scatter-row chs ci nc cols5 sc (fx+ i 1) lnm cur o-ts o-amt o-prc o-qty))))
 
-  ;; Binary search largest index in [lo..hi) with o-ts[idx] <= target (TieLastSeq = rightmost!).
+  ;; Binary search largest index in [lo..hi) with o-ts[idx] <= target for 61-bit fixnum buckets (100% pure ro-fns!).
+  ;; @opt-hot
   (def- bsearch-asof-le ((o-ts i64-vec) (target i64) (lo i64) (hi i64) (best i64)) -> i64
     (if (fx>= lo hi)
       best
       (let ((mid (fxshr (fx+ lo hi) 1)))
-        (if (<= (i64-vec-ref o-ts mid) target)
+        (if (fx<= (fx+ (i64-vec-ref o-ts mid) 0) target)
           (bsearch-asof-le o-ts target (fx+ mid 1) hi mid)
           (bsearch-asof-le o-ts target lo mid best)))))
 
-  ;; Emit one [n_rows, 4] f32-vec feature chunk for labels chunk ci (NULL label uid/ts NEVER matches!).
+  ;; Full signed 64-bit binary search (INT64_MIN..INT64_MAX) split into order-preserving 4-bit t-hi + 60-bit t-lo (100% ro-fns!).
+  ;; @opt-hot
+  (def- bsearch-wide ((o-ts i64-vec) (t-hi i64) (t-lo i64) (lo i64) (hi i64) (best i64)) -> i64
+    (if (fx>= lo hi)
+      best
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (h0 (u64-shr (i64-vec-ref o-ts mid) 60))
+             (l0 (u64-and (i64-vec-ref o-ts mid) 1152921504606846975))
+             (m-hi (fxxor (if (fixnump h0) h0 0) 8))
+             (m-lo (if (fixnump l0) l0 0)))
+        (if (if (fx= m-hi t-hi) (fx<= m-lo t-lo) (fx< m-hi t-hi))
+          (bsearch-wide o-ts t-hi t-lo (fx+ mid 1) hi mid)
+          (bsearch-wide o-ts t-hi t-lo lo mid best)))))
+
+  ;; Stream validated chunks into the final [total_labels, 4] tensor. Offset counts completed rows,
+  ;; including NULLs and misses, whose four features stay zero. No intermediate chunks or copy pass.
+  ;; @opt-hot
   (def- q6-probe-labels-loop ((luid i64-vec) (lu-bm (? i64-vec)) (lts i64-vec) (lt-bm (? i64-vec))
-                              (i i64) (n i64) (lnm str)
+                              (i i64) (n i64) (lnm str) (all-fx bool)
                               (offs i64-vec) (e-ts i64-vec) (e-amt f32-vec) (e-prc f32-vec) (e-qty f32-vec)
-                              (out !f32-vec) (matched i64)) -> (pair f32-vec i64)
+                              (out !f32-vec) (matched i64) (lchs (pvec c/DwChunk)) (ci i64)
+                              (l-uid i64) (l-ts i64) (offset i64)) -> (pair f32-vec i64)
     (cond
-      ((fx>= i n) (ej-pair out matched lnm))
+      ((fx>= i n)
+       (if (fx>= ci (pvec-len lchs)) (ej-pair out matched lnm)
+         (let* ((ch (pvec-ref lchs ci)) (cols (c/dwchunk-cols ch))
+                (uc (pvec-ref cols l-uid)) (tc (pvec-ref cols l-ts))
+                (lu (col-i64 uc))
+                (lt (col-i64 tc)))
+           (q6-probe-labels-loop lu (c/dw-col-valid uc) lt (c/dw-col-valid tc) 0 (c/dwchunk-rows ch) lnm all-fx
+                                 offs e-ts e-amt e-prc e-qty out matched lchs (fx+ ci 1) l-uid l-ts (fx+ offset n)))))
       ((and (c/dw-valid-get lu-bm i) (c/dw-valid-get lt-bm i))
-       (let* ((u (i64-vec-ref luid i)) (lt (i64-vec-ref lts i))
-              (hit (bsearch-asof-le e-ts lt (i64-vec-ref offs u) (i64-vec-ref offs (fx+ u 1)) -1))
-              (base (fxshl i 2)))
+       (let* ((u (i64-vec-ref luid i))
+              (lt (i64-vec-ref lts i))
+              (lo0 (i64-vec-ref offs u))
+              (hi0 (i64-vec-ref offs (fx+ u 1)))
+              (hit (if (and all-fx (fixnump lt))
+                     (bsearch-asof-le e-ts lt lo0 hi0 -1)
+                     (let ((h0 (u64-shr (i64-vec-ref lts i) 60))
+                           (l0 (u64-and (i64-vec-ref lts i) 1152921504606846975)))
+                       (bsearch-wide e-ts (fxxor (if (fixnump h0) h0 0) 8) (if (fixnump l0) l0 0) lo0 hi0 -1))))
+              (base (fxshl (fx+ offset i) 2)))
          (if (fx>= hit 0)
            (let* (((o1 !f32-vec) (f32-vec-set out base (f32-vec-ref e-amt hit)))
                   ((o2 !f32-vec) (f32-vec-set o1 (fx+ base 1) (f32-vec-ref e-prc hit)))
                   ((o3 !f32-vec) (f32-vec-set o2 (fx+ base 2) (f32-vec-ref e-qty hit)))
                   ((o4 !f32-vec) (f32-vec-set o3 (fx+ base 3) (f64* (f64 (- lt (i64-vec-ref e-ts hit))) 1e-6))))
-             (q6-probe-labels-loop luid lu-bm lts lt-bm (fx+ i 1) n lnm offs e-ts e-amt e-prc e-qty o4 (fx+ matched 1)))
-           (q6-probe-labels-loop luid lu-bm lts lt-bm (fx+ i 1) n lnm offs e-ts e-amt e-prc e-qty out matched))))
-      (t (q6-probe-labels-loop luid lu-bm lts lt-bm (fx+ i 1) n lnm offs e-ts e-amt e-prc e-qty out matched))))
+             (q6-probe-labels-loop luid lu-bm lts lt-bm (fx+ i 1) n lnm all-fx offs e-ts e-amt e-prc e-qty
+                                   o4 (fx+ matched 1) lchs ci l-uid l-ts offset))
+           (q6-probe-labels-loop luid lu-bm lts lt-bm (fx+ i 1) n lnm all-fx offs e-ts e-amt e-prc e-qty
+                                 out matched lchs ci l-uid l-ts offset))))
+      (t (q6-probe-labels-loop luid lu-bm lts lt-bm (fx+ i 1) n lnm all-fx offs e-ts e-amt e-prc e-qty
+                               out matched lchs ci l-uid l-ts offset))))
 
-  ;; Copy f32 chunk into final contiguous [total_labels, 4] f32-vec tensor at dst-off.
-  (def- copy-f32-into ((src f32-vec) (dst !f32-vec) (src-i i64) (dst-off i64) (n i64)) -> !f32-vec
-    (if (fx>= src-i n) dst (copy-f32-into src (f32-vec-set dst (fx+ dst-off src-i) (f32-vec-ref src src-i)) (fx+ src-i 1) dst-off n)))
-
-  ;; Probe all labels chunks into immutable 2,048-row f32-vec chunks (zero old-gen promotion!), then concat once!
-  (def- q6-probe-all-chunks ((lchs (pvec c/DwChunk)) (ci i64) (nc i64) (l-uid i64) (l-ts i64) (lnm str)
-                             (offs i64-vec) (e-ts i64-vec) (e-amt f32-vec) (e-prc f32-vec) (e-qty f32-vec)
-                             (fchunks (pvec f32-vec)) (matched i64)) -> (pair (pvec f32-vec) i64)
-    (if (fx>= ci nc) (ej-pair fchunks matched lnm)
-      (let* ((ch (pvec-ref lchs ci)) (cols (c/dwchunk-cols ch))
-             (lu-col (pvec-ref cols l-uid)) (lt-col (pvec-ref cols l-ts))
-             (lu (match lu-col ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-             (lt (match lt-col ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-             (nr (c/dwchunk-rows ch))
-             (pr (q6-probe-labels-loop lu (c/dw-col-valid lu-col) lt (c/dw-col-valid lt-col) 0 nr lnm offs
-                                       e-ts e-amt e-prc e-qty (f32-vec-make (fxshl nr 2) 0.0) 0)))
-        (q6-probe-all-chunks lchs (fx+ ci 1) nc l-uid l-ts lnm offs e-ts e-amt e-prc e-qty
-                             (pvec-push fchunks (car pr)) (fx+ matched (cdr pr))))))
-
-  ;; Concatenate immutable f32-vec chunks once at export into flat [N, 4] f32-vec.
-  (def- concat-f32-chunks ((fchs (pvec f32-vec)) (ci i64) (nc i64) (dst-off i64) (dst !f32-vec)) -> f32-vec
-    (if (fx>= ci nc) dst
-      (let* ((src (pvec-ref fchs ci)) (sl (f32-vec-len src)) ((dst1 !f32-vec) (copy-f32-into src dst 0 dst-off sl)))
-        (concat-f32-chunks fchs (fx+ ci 1) nc (fx+ dst-off sl) dst1))))
-
-  ;; Verify every per-user CSR bucket u in [0..ucap) has monotonically nondecreasing timestamps!
-  (def- q6-check-bucket-sorted ((o-ts i64-vec) (i i64) (hi i64)) -> bool
+  ;; Verify per-user CSR buckets [u..ucap) are sorted ascending; returns 0=unsorted, 1=sorted+all-fixnum, 2=sorted+wide64.
+  (def- q6-check-all-sorted ((offs i64-vec) (o-ts i64-vec) (u i64) (ucap i64) (i i64) (hi i64) (all-fx bool)) -> i64
     (cond
-      ((fx>= i hi) t)
-      ((> (i64-vec-ref o-ts (fx- i 1)) (i64-vec-ref o-ts i)) nil)
-      (t (q6-check-bucket-sorted o-ts (fx+ i 1) hi))))
-
-  ;; Check monotonicity across all user buckets [u..ucap).
-  (def- q6-check-all-sorted ((offs i64-vec) (o-ts i64-vec) (u i64) (ucap i64)) -> bool
-    (if (fx>= u ucap)
-      t
-      (let ((lo (i64-vec-ref offs u))
-            (hi (i64-vec-ref offs (fx+ u 1))))
-        (if (and (fx< (fx+ lo 1) hi) (not (q6-check-bucket-sorted o-ts (fx+ lo 1) hi)))
-          nil
-          (q6-check-all-sorted offs o-ts (fx+ u 1) ucap)))))
+      ((fx< i hi)
+       (if (> (i64-vec-ref o-ts (fx- i 1)) (i64-vec-ref o-ts i)) 0
+         (q6-check-all-sorted offs o-ts u ucap (fx+ i 1) hi all-fx)))
+      ((fx>= u ucap) (if all-fx 1 2))
+      (t (let ((lo (i64-vec-ref offs u)) (nhi (i64-vec-ref offs (fx+ u 1))))
+           (q6-check-all-sorted offs o-ts (fx+ u 1) ucap (fx+ lo 1) nhi
+             (and all-fx (or (fx>= lo nhi)
+                             (and (fixnump (i64-vec-ref o-ts lo)) (fixnump (i64-vec-ref o-ts (fx- nhi 1)))))))))))
 
   ;; Verify all stripes are non-null, zone-ordered on ts, and uid in [0, ucap); tracks ZM-FLAG-SORTED-ASC.
   (def- q6-stripes-streamable ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (ts-c i64) (uid-c i64)
@@ -1906,30 +1756,32 @@
   (def- q6-exec-csr-fallback ((labels c/DwTable) (echs (pvec c/DwChunk)) (lchs (pvec c/DwChunk))
                               (l-uid i64) (l-ts i64) (e-ts i64) (e-uid i64) (e-amt i64) (e-prc i64) (e-qty i64)
                               (user-cap i64)) -> (res/Result (pair f32-vec i64) s/DwErr)
-    (let ((lnm (s/dwschema-name (c/dwtable-schema labels))))
-      (if (fx< (len lnm) 0)
+    (let ((lnm (s/dwschema-name (c/dwtable-schema labels)))
+          (nec (pvec-len echs))
+          (nlc (pvec-len lchs)))
+      (if (fx< (string-length lnm) 0)
         (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap)
-        (match (q6-validate-events-all echs 0 (pvec-len echs) e-ts e-uid e-amt e-prc e-qty user-cap)
+        (match (q6-validate-events-all echs 0 nec e-ts e-uid e-amt e-prc e-qty user-cap)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
-           (match (q6-validate-labels-all lchs 0 (pvec-len lchs) l-uid l-ts user-cap)
-             ((res/Err e) (res/Err e))
-             ((res/Ok _)
-              (let* ((tot-l (c/dwtable-total-rows labels))
-                     (cnts (q6-count-users-all echs 0 (pvec-len echs) e-ts e-uid user-cap (i64-vec-make user-cap 0)))
-                     (offs (q6-prefix-sum cnts 0 user-cap 0 (i64-vec-make (fx+ user-cap 1) 0)))
-                     (tot-in (i64-vec-ref offs user-cap))
-                     ((cur !i64-vec) (q6-copy-i64 offs (i64-vec-make user-cap 0) 0 user-cap))
-                     (scat (q6-scatter-row echs 0 (pvec-len echs) (vec e-ts e-uid e-amt e-prc e-qty) nil 0 lnm
-                                           cur (i64-vec-make tot-in 0) (f32-vec-make tot-in 0.0)
-                                           (f32-vec-make tot-in 0.0) (f32-vec-make tot-in 0.0)))
-                     (o-ts (vec-ref scat 0)))
-                (if (not (q6-check-all-sorted offs o-ts 0 user-cap))
-                  (ej-err-arg "Q6 events must be sorted ascending by ts per user")
-                  (let* ((pr (q6-probe-all-chunks lchs 0 (pvec-len lchs) l-uid l-ts lnm offs
-                                                  o-ts (vec-ref scat 1) (vec-ref scat 2) (vec-ref scat 3) (pvec-empty) 0))
-                         (fchs (car pr)))
-                    (res/Ok (cons (concat-f32-chunks fchs 0 (pvec-len fchs) 0 (f32-vec-make (fxshl tot-l 2) 0.0)) (cdr pr)))))))))))))
+            (match (q6-validate-labels-all lchs 0 nlc l-uid l-ts user-cap)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+                (let* ((tot-l (c/dwtable-total-rows labels))
+                       (cnts (q6-count-users-all echs 0 nec e-ts e-uid (i64-vec-make user-cap 0)))
+                       (offs (q6-prefix-sum cnts 0 user-cap 0 (i64-vec-make (fx+ user-cap 1) 0)))
+                       (tot-in (i64-vec-ref offs user-cap))
+                       ((cur !i64-vec) (q6-copy-i64 offs (i64-vec-make user-cap 0) 0 user-cap))
+                       (scat (q6-scatter-row echs 0 nec (vec e-ts e-uid e-amt e-prc e-qty) nil 0 lnm
+                                             cur (i64-vec-make tot-in 0) (f32-vec-make tot-in 0.0)
+                                             (f32-vec-make tot-in 0.0) (f32-vec-make tot-in 0.0)))
+                       (o-ts (vec-ref scat 0))
+                       (srt (q6-check-all-sorted offs o-ts 0 user-cap 0 0 t)))
+                  (if (fx= srt 0)
+                    (ej-err-arg "Q6 events must be sorted ascending by ts per user")
+                    (res/Ok (q6-probe-labels-loop offs nil offs nil 0 0 lnm (fx= srt 1) offs
+                              o-ts (vec-ref scat 1) (vec-ref scat 2) (vec-ref scat 3)
+                              (f32-vec-make (fxshl tot-l 2) 0.0) 0 lchs 0 l-uid l-ts 0)))))))))))
 
   ;; Private worker for Q6 PIT LEFT ASOF JOIN (avoids 2x __fx cloning of public 8-i64 API!).
   (def- q6-asof-impl ((labels c/DwTable) (events c/DwTable) (l-uid i64) (l-ts i64)
@@ -1945,14 +1797,17 @@
              (fx< e-amt 0) (fx>= e-amt enc) (fx< e-prc 0) (fx>= e-prc enc) (fx< e-qty 0) (fx>= e-qty enc))
          (ej-err-arg "Q6 column index out of bounds"))
         (t
-         (let* ((est (c/dwtable-stripes events)) (lst (c/dwtable-stripes labels))
+         (let* ((est (c/dwtable-stripes events))
+                (lst (c/dwtable-stripes labels))
                 (echs (flatten-stripe-chunks est 0 (pvec-len est) (pvec-empty)))
                 (lchs (flatten-stripe-chunks lst 0 (pvec-len lst) (pvec-empty)))
                 (tot-l (c/dwtable-total-rows labels))
                 (nonempty (and (fx> tot-l 0) (fx> (pvec-len lchs) 0) (fx> (pvec-len echs) 0)))
                 (es (if nonempty (q6-stripes-streamable est 0 (pvec-len est) e-ts e-uid user-cap nil t 0 0 lnm) (vec nil nil 0 0)))
                 (ls (if (and nonempty (vec-ref es 0)) (q6-stripes-streamable lst 0 (pvec-len lst) l-ts l-uid user-cap nil t 0 0 lnm) (vec nil nil 0 0)))
-                (e-mn (vec-ref es 2)) (e-mx (vec-ref es 3)) (l-mn (vec-ref ls 2))
+                (e-mn (vec-ref es 2))
+                (e-mx (vec-ref es 3))
+                (l-mn (vec-ref ls 2))
                 (fast-ok (and (vec-ref ls 0) (vec-ref es 1) (vec-ref ls 1)
                               (fx>= e-mn 0) (fx>= l-mn 0) (<= (- e-mx e-mn) 2147483647))))
            (let ((nlc (pvec-len lchs)) (nec (pvec-len echs))
@@ -1961,27 +1816,33 @@
                    (if (vec-ref ls 0)
                      (q6-extract-lb-cols lchs 0 nlc l-uid l-ts (vec-make nlc ei0) (vec-make nlc ei0) (i32-vec-make nlc 0))
                      (values nil (vec) (vec) eq0))
-               (let ((sc (if lok
-                           (q6-extract-ev-cols echs 0 nec e-ts e-uid e-amt e-prc e-qty
-                                               (vec-make nec ei0) (vec-make nec ei0) (vec-make nec ef0)
-                                               (vec-make nec ef0) (vec-make nec eq0) (i32-vec-make nec 0)
-                                               lu lt ln nlc user-cap e-mn lnm)
-                           nil)))
-                 (if (not (null sc))
-                   (if (and fast-ok (q6-nrs-le2048? (q6streamcols-e-nrs sc) 0 nec) (q6-nrs-le2048? (q6streamcols-l-nrs sc) 0 nlc))
-                     (let ((ucb (fxshl user-cap 4)))
-                       (q6u-drv sc 0 0 0 0 0 ucb (u8-vec-set-u32 (u8-vec-make (fx+ ucb 32776) 128) (fx+ ucb 32772) 0) (f32-vec-make (fxshl tot-l 2) 0.0)))
-                     (let* ((cur0 (q6-s64-cur sc 0 0))
-                            (bo (fx+ 48 (fx* user-cap 24)))
-                            (lo0 (u64+ -9223372036854775808 0))
-                            ((b0 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-make (fx+ bo (fxshl tot-l 4)) 0) 24 lo0) 32 lo0))
-                            (pr (q6-stream64 sc cur0 b0)) (st (cdr pr)))
-                       (cond
-                         ((fx>= st 0)
-                          (res/Ok (cons (q6-unpack-f32 (car pr) bo 0 (fxshl tot-l 2) (f32-vec-make (fxshl tot-l 2) 0.0)) st)))
-                         ((fx= st -1) (ej-err-arg "Q6 user_id out of [0, user_cap) range"))
-                         (t (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap)))))
-                   (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap))))))))))
+               (let* ((sc (if lok
+                            (q6-extract-ev-cols echs 0 nec e-ts e-uid e-amt e-prc e-qty
+                                                (vec-make nec ei0) (vec-make nec ei0) (vec-make nec ef0)
+                                                (vec-make nec ef0) (vec-make nec eq0) (i32-vec-make nec 0)
+                                                lu lt ln nlc user-cap e-mn lnm)
+                            nil))
+                      (fast
+                        (cond
+                          ((null sc) nil)
+                          ((and fast-ok (q6-nrs-le2048? (q6streamcols-e-nrs sc) 0 nec) (q6-nrs-le2048? (q6streamcols-l-nrs sc) 0 nlc))
+                           (let ((ucb (fxshl user-cap 4)))
+                             (q6u-drv sc 0 0 0 0 0 ucb (u8-vec-set-u32 (u8-vec-make (fx+ ucb 32776) 128) (fx+ ucb 32772) 0)
+                                      (f32-vec-make (fxshl tot-l 2) 0.0))))
+                          (t
+                           (let* ((cur0 (q6-s64-cur sc 0 0))
+                                  (bo (fx+ 48 (fx* user-cap 24)))
+                                  (lo0 (u64+ -9223372036854775808 0))
+                                  ((b0 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-make (fx+ bo (fxshl tot-l 4)) 0) 24 lo0) 32 lo0))
+                                  (pr (q6-stream64 sc cur0 b0)) (st (cdr pr)))
+                             (cond
+                               ((fx>= st 0)
+                                (res/Ok (cons (q6-unpack-f32 (car pr) bo 0 (fxshl tot-l 2) (f32-vec-make (fxshl tot-l 2) 0.0)) st)))
+                               ((fx= st -1) (ej-err-arg "Q6 user_id out of [0, user_cap) range"))
+                               (t nil)))))))
+                 (if (null fast)
+                   (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap)
+                   fast)))))))))
 
   ;; Execute Q6 PIT LEFT ASOF JOIN: uses O(N + M) single-pass streaming merge-ASOF when stripe zone maps
   ;; and columns are non-null monotonic, seamlessly falling back to exact CSR binary search otherwise!

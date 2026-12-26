@@ -100,15 +100,11 @@
                (peephole-fcode code (fx+ pc 4) end))))
           (t (peephole-fcode code (fx+ pc 4) end))))))
 
-  ;; True iff byte set sid matches the exact set of non-negative entries in luts[lbase..lbase+255].
-  (def- bset-matches-lut? ((bsets u8-vec) (sid i64) (luts i32-vec) (lbase i64) (b i64)) -> bool
-    (let ((sbase (fxshl sid 8)))
-      (cond
-        ((or (fx< sid 0) (fx< lbase 0) (fx> (fx+ sbase 256) (u8-vec-len bsets)) (fx> (fx+ lbase 256) (i32-vec-len luts))) nil)
-        ((fx>= b 256) t)
-        ((eq (not (fx= (u8-vec-ref bsets (fx+ sbase b)) 0)) (fx>= (i32-vec-ref luts (fx+ lbase b)) 0))
-         (bset-matches-lut? bsets sid luts lbase (fx+ b 1)))
-        (t nil))))
+  ;; @opt-hot True iff byte set at sbase matches the exact set of non-negative entries in luts[lbase..lbase+255].
+  (def- bset-matches-lut? ((bsets u8-vec) (sbase i64) (luts i32-vec) (lbase i64) (b i64)) -> bool
+    (or (fx>= b 256)
+        (and (eq (not (fx= (u8-vec-ref bsets (fx+ sbase b)) 0)) (fx>= (i32-vec-ref luts (fx+ lbase b)) 0))
+             (bset-matches-lut? bsets sbase luts lbase (fx+ b 1)))))
 
   ;; Pass-2 jump-target-safe superinstruction fusion without shifting any PC.
   (def- fuse-fcode ((code !i32-vec) (tgts u8-vec) (bsets u8-vec) (luts i32-vec) (pc i64) (end i64)) -> !i32-vec
@@ -131,7 +127,8 @@
                 (vchk (i32-vec-ref code (fx+ pc 5)) 65535 0))
            (fuse-fcode (i32-vec-set code pc (fxor 27 (fxshl (fx+ (i32-vec-ref code (fx+ pc 5)) 1) 5))) tgts bsets luts (fx+ pc 8) end))
           ((and (fx= op 12) has4 (fx= (u8-vec-ref tgts (fx+ pc 4)) 0) (fx= (i32-vec-ref code (fx+ pc 4)) 22)
-                (fx= (i32-vec-ref code (fx+ pc 7)) 1) (bset-matches-lut? bsets a luts (i32-vec-ref code (fx+ pc 5)) 0))
+                (fx= (i32-vec-ref code (fx+ pc 7)) 1) (fx>= a 0) (fx<= (fx+ (fxshl a 8) 256) (u8-vec-len bsets))
+                (let ((lb (i32-vec-ref code (fx+ pc 5)))) (and (fx>= lb 0) (fx<= (fx+ lb 256) (i32-vec-len luts)) (bset-matches-lut? bsets (fxshl a 8) luts lb 0))))
            (let ((lb (i32-vec-ref code (fx+ pc 5))) (rpc (i32-vec-ref code (fx+ pc 6))))
              (fuse-fcode (fset4! code pc 54 lb rpc b) tgts bsets luts (fx+ pc 8) end)))
           ((and (fx= op 24) (vchk a 65535 0) has4 (fx= (u8-vec-ref tgts (fx+ pc 4)) 0)
@@ -252,17 +249,19 @@
                   (i32-vec-set out (fx+ off0 b) v) off0 meta (fx+ b 1) (fx+ cnt 1)))
               (i32-vec-set out meta -1)))))))
 
-  ;; Scans luts[sub-lb..sub-lb+255] once for leaf (op=104), unary (op=27, oc>0), and group (op=27, oc=0) bytes -> packed or -1.
-  (def- lr2-find-3ch ((code &i32-vec) (luts &i32-vec) (end i64) (sub-lb i64) (b i64) (lch i64) (uch i64) (och i64)) -> i64
-    (if (fx>= b 256)
-      (if (or (fx< lch 0) (fx< uch 0) (fx< och 0) (fx= uch och)) -1 (fxor lch (fxor (fxshl uch 9) (fxshl och 18))))
-      (let* ((tpc (i32-vec-ref luts (fx+ sub-lb b)))
-             (op (if (and (fx>= tpc 0) (fx< (fx+ tpc 3) end)) (i32-vec-ref code tpc) -1))
-             (oc (if (fx= op 27) (fxshr (i32-vec-ref code (fx+ tpc 3)) 10) -1)))
-        (lr2-find-3ch code luts end sub-lb (fx+ b 1)
-          (if (and (fx< lch 0) (fx= op 104)) b lch)
-          (if (and (fx< uch 0) (fx> oc 0)) b uch)
-          (if (and (fx< och 0) (fx= oc 0)) b och)))))
+  ;; @opt-hot Scans luts[sub-lb..sub-lb+255] once for leaf/unary/group bytes; sb packs sub-lb<<9|b, res packs lch|uch<<9|och<<18.
+  (def- lr2-find-3ch ((code &i32-vec) (luts &i32-vec) (sb i64) (res i64)) -> i64
+    (let ((b (fxand sb 511)))
+      (if (fx>= b 256)
+        (let ((lch (fxand res 511)) (uch (fxand (fxshr res 9) 511)) (och (fxshr res 18)))
+          (if (or (fx= lch 511) (fx= uch 511) (fx= och 511) (fx= uch och)) -1 res))
+        (let* ((tpc (i32-vec-ref luts (fx+ (fxshr sb 9) b)))
+               (op (if (and (fx>= tpc 0) (fx< (fx+ tpc 3) (i32-vec-len code))) (i32-vec-ref code tpc) -1))
+               (oc (if (fx= op 27) (fxshr (i32-vec-ref code (fx+ tpc 3)) 10) -1)))
+          (lr2-find-3ch code luts (fx+ sb 1)
+            (cond ((and (fx= op 104) (fx= (fxand res 511) 511)) (fxor (fxand res -512) b))
+                  ((and (fx> oc 0) (fx= (fxand (fxshr res 9) 511) 511)) (fxor (fxand res -261633) (fxshl b 9)))
+                  ((and (fx= oc 0) (fx= (fxshr res 18) 511)) (fxor (fxand res 262143) (fxshl b 18))) (t res)))))))
 
   ;; Copies luts[0..olen) and writes reversed nested-container descriptor words into dst[idx..dlen) (cold, avoids SIMD fcopy-i32 inline).
   (def- write-nest-descs! ((dst !i32-vec) (src i32-vec) (i i64) (olen i64) (xs (list i64)) (idx i64)) -> !i32-vec
@@ -405,7 +404,7 @@
                (add-ret (i32-vec-ref code (fx+ add-pc 7)))
                (lb-ok (and (fx>= sub-lb 0) (fx<= (fx+ sub-lb 256) llen) (fx>= lb0 0) (fx<= (fx+ lb0 256) llen)
                            (vchk add-ret end 0) (fx= (i32-vec-ref code add-ret) 23)))
-               (ch3 (if lb-ok (lr2-find-3ch code luts end sub-lb 0 -1 -1 -1) -1)))
+               (ch3 (if lb-ok (lr2-find-3ch code luts (fxshl sub-lb 9) 134217727) -1)))
           (if (fx< ch3 0) luts
             (let* ((lch (fxand ch3 511)) (uch (fxand (fxshr ch3 9) 511)) (och (fxshr ch3 18))
                    (lpc (i32-vec-ref luts (fx+ sub-lb lch))) (upc (i32-vec-ref luts (fx+ sub-lb uch)))
@@ -1691,17 +1690,21 @@
                        (or (fx<= span 21) (string-eq-at inp a (vec-ref sc h)))) (i64-vec-set sck 12288 h))
                  ((fx= cur 0) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set sck h2 k0) (fx+ h2 1) w1) (fx+ 8192 h) w2) 12288 (fx- -11 h)))
                  (t (i64-vec-set sck 12288 -2))))))))
-  ;; Computes maximum child subtree height across hpool[i..end) for exact max-ast-depth enforcement under LR wraps.
-  (def- max-hpool-loop ((hp &i32-vec) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end) acc (let ((h (i32-vec-ref hp i))) (max-hpool-loop hp (fx+ i 1) end (if (fx> h acc) h acc)))))
-  ;; Inline subtree-height pool write macro growing hp dynamically alongside kpool.
-  (defmacro hput! (hp idx val) `(let ((hp-i ,idx) (hp-v ,val)) (if (fx< hp-i (i32-vec-len ,hp)) (i32-vec-set ,hp hp-i hp-v) (i32-vec-set (fgrow-i32 ,hp hp-i (fx+ hp-i 1) 16777215) hp-i hp-v))))
+  ;; @opt-hot Computes maximum child subtree height across hpool[lo..i] descending (avoids AArch64 w256 fallback).
+  (def- max-hpool-loop ((hp &i32-vec) (lo i64) (i i64) (acc i64)) -> i64
+    (if (fx< i lo) acc
+      (let ((h (i32-vec-ref hp i))) (max-hpool-loop hp lo (fx- i 1) (if (fx> h acc) h acc)))))
+
+  ;; Share the growth path across LR lookahead arms. The unique pool stays in the first argument.
+  (def- hput! ((hp !i32-vec) (idx i64) (val i64)) -> !i32-vec
+    (if (or (fx< idx (i32-vec-len hp)) (fx>= idx 16777215)) (i32-vec-set hp idx val)
+      (hput! (fgrow-i32 hp idx (fx+ idx 1) 16777215) idx val)))
   ;; Inline child max-height extraction specializing dominant 0, 1, and 2 child cases.
   (defmacro max-kid-h! (hp kbase nkids)
     `(let ((mh-b ,kbase) (mh-n ,nkids))
        (cond ((fx<= mh-n 0) 0) ((fx= mh-n 1) (i32-vec-ref ,hp mh-b))
              ((fx= mh-n 2) (let ((mh-0 (i32-vec-ref ,hp mh-b)) (mh-1 (i32-vec-ref ,hp (fx+ mh-b 1)))) (if (fx> mh-0 mh-1) mh-0 mh-1)))
-             (t (max-hpool-loop ,hp mh-b (fx+ mh-b mh-n) 0)))))
+             (t (max-hpool-loop ,hp mh-b (fx+ mh-b (fx- mh-n 1)) 0)))))
   ;; Fast 16B-aligned AoS write-once leaf-string lookup for span in 8..21 (skips span<=7 checks already done by intern-hit-in-fb!).
   (def- intern-hit-long ((inp str) (n i64) (a i64) (span i64) (sck &i64-vec)) -> i64
     (cond
@@ -1855,7 +1858,7 @@
                  (build-leaf-nolr (kput! kpool kbase nd emp) cnames emp cap inp cd nx (fxor (fx+ kbase 1) (fxshl nfsp 24)) fstk sck sc (fx- dn 67108864)))))
             (t (r/Err "")))))))
 
-  ;; Specialized LR AST builder (single-load 2x EV_WRAP2 lookahead, 16 KiB L1D i32-vec interning, zero hot-path imul $8/jo).
+  ;; @opt-hot LR AST builder: two consecutive wrap lookaheads, a shared height store and 16 KiB i32-vec interning.
   (def- build-leaf-lr ((kpool (!vec syn/PegNode)) (cnames (vec str)) (emp (vec syn/PegNode)) (cap i64-vec)
                        (inp str) (cd i64) (idx i64) (fk i64) (fstk !i32-vec)
                        (hpool !i32-vec) (sck !i32-vec) (sc (!vec str)) (dn i64)) -> (r/Result (tuple (vec syn/PegNode) i64 i64) str)
@@ -1880,12 +1883,12 @@
                                   (if (and (fx>= k1 1) (fx< (fx+ idx 2) clen))
                                     (let ((w2 (i64-vec-ref cap (fx+ idx 2))))
                                       (if (not (fx= (fxshr w2 57) 3))
-                                        (build-leaf-lr (vec-set kpool k1 wnd) cnames emp cap inp cd (fx+ idx 2) fk fstk (i32-vec-set hpool k1 nh) sck sc (fx+ dn 2))
+                                        (build-leaf-lr (vec-set kpool k1 wnd) cnames emp cap inp cd (fx+ idx 2) fk fstk (hput! hpool k1 nh) sck sc (fx+ dn 2))
                                         (let* ((k0 (fx- k1 1)) (lh2 (i32-vec-ref hpool k0)) (nh2 (fx+ (if (fx> lh2 nh) lh2 nh) 1)) (sp2 (fxand w2 134217727)))
                                           (if (fx> (fx+ open-d nh2) max-d) (r/Err "limit: max-ast-depth exceeded")
                                             (let ((wnd2 (syn/make-pegnode (vec-ref cnames (fxand (fxshr w2 43) 16383)) sp2 (fx+ sp2 (fxand (fxshr w2 27) 65535)) "" (vec (vec-ref kpool k0) wnd))))
-                                              (build-leaf-lr (vec-set kpool k0 wnd2) cnames emp cap inp cd (fx+ idx 3) (fx- fk 1) fstk (i32-vec-set hpool k0 nh2) sck sc (fx+ dn 3)))))))
-                                    (build-leaf-lr (vec-set kpool k1 wnd) cnames emp cap inp cd (fx+ idx 2) fk fstk (i32-vec-set hpool k1 nh) sck sc (fx+ dn 2)))))))
+                                              (build-leaf-lr (vec-set kpool k0 wnd2) cnames emp cap inp cd (fx+ idx 3) (fx- fk 1) fstk (hput! hpool k0 nh2) sck sc (fx+ dn 3)))))))
+                                    (build-leaf-lr (vec-set kpool k1 wnd) cnames emp cap inp cd (fx+ idx 2) fk fstk (hput! hpool k1 nh) sck sc (fx+ dn 2)))))))
                            ((and (fx= (fxshr wev 57) 0) (fx< (fx+ idx 2) clen) (fx< (fx+ open-d 1) max-d))
                             (let ((w2 (i64-vec-ref cap (fx+ idx 2))))
                               (if (not (fx= (fxshr w2 57) 3))
@@ -1903,7 +1906,7 @@
                                             (let* ((k1 (fx- kdep 1)) (lh3 (i32-vec-ref hpool k1)) (nh3 (fx+ (if (fx> lh3 2) lh3 2) 1)) (sp3 (fxand w3 134217727)))
                                               (if (fx> (fx+ open-d nh3) max-d) (r/Err "limit: max-ast-depth exceeded")
                                                 (let ((wnd3 (syn/make-pegnode (vec-ref cnames (fxand (fxshr w3 43) 16383)) sp3 (fx+ sp3 (fxand (fxshr w3 27) 65535)) "" (vec (vec-ref kpool k1) wnd))))
-                                                  (build-leaf-lr (vec-set kpool k1 wnd3) cnames emp cap inp cd (fx+ idx 4) fk fstk (i32-vec-set hpool k1 nh3) sck sc (fx+ dn 4)))))))
+                                                  (build-leaf-lr (vec-set kpool k1 wnd3) cnames emp cap inp cd (fx+ idx 4) fk fstk (hput! hpool k1 nh3) sck sc (fx+ dn 4)))))))
                                         (build-leaf-lr (kput! kpool kdep wnd emp) cnames emp cap inp cd (fx+ idx 3) (fx+ fk 1) fstk (hput! hpool kdep 2) sck sc (fx+ dn 3)))))))))
                            (t (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck sc (fx+ dn 1)))))
                        (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck sc (fx+ dn 1))))
@@ -1923,7 +1926,7 @@
                    (if (fx> (fx+ open-d nh) max-d) (r/Err "limit: max-ast-depth exceeded")
                      (let ((wnd (syn/make-pegnode (vec-ref cnames cid) spos en "" (vec (vec-ref kpool k1) (vec-ref kpool (fx+ k1 1))))))
                        (build-leaf-lr (vec-set kpool k1 wnd) cnames emp cap inp cd (if is-w (fx+ idx 2) nx) (fx- fk 1)
-                         fstk (i32-vec-set hpool k1 nh) sck sc (fx+ dn 1))))))))
+                         fstk (hput! hpool k1 nh) sck sc (fx+ dn 1))))))))
             ((fx= tag 1)
              (let ((a (fxand ev 134217727)) (cid (fxand (fxshr ev 27) 1073741823)))
                (cond
