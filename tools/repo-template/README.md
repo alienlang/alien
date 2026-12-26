@@ -38,8 +38,10 @@ fail-closed. Once any `refs/remotes/origin/*` ref exists, the hooks require
 - `tools/scripts/check_pre_push.aln`: Pure-Alien gate enforcing OSS/IP/email
   and secret hygiene, canonical commit identity, `Reviewed-By:` trailers on
   `main`, `alien-fmt --check`, `<= 3,000` LOC per file, `<= 50` direct files
-  per directory, clean ASCII with zero dashes or tables, and non-`.aln`/`.als`
-  drift protection across final and intermediate commits plus annotated tags.
+  per directory (with a no-growth ratchet for pre-existing legacy directories
+  and strict `<= 50` on `--bootstrap`), clean ASCII with zero dashes or tables,
+  and non-`.aln`/`.als` drift protection across final and intermediate commits
+  plus annotated tags.
 - `.alien-repo.sexp`: Optional declarative allowlist for unavoidable
   non-`.aln` ecosystem files (for example `Formula/*.rb`). Active patterns
   are loaded strictly from the trusted base ref (`origin/main` or PR

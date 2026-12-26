@@ -10,6 +10,13 @@
 ;; Canonical Git empty tree SHA-1 used strictly for first-commit bootstrap scans.
 (def- empty-tree-sha () -> str "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
 
+;; All-zero Git null OID indicating an unborn or non-existent ref.
+(def- zero-sha () -> str "0000000000000000000000000000000000000000")
+
+;; True when rev represents no valid base tree (empty, empty-tree SHA, or all-zero null OID).
+(def- no-base-tree-p ((rev str)) -> bool
+  (or (fx= (len rev) 0) (equal rev (empty-tree-sha)) (equal rev (zero-sha))))
+
 ;; Returns a safe short OID prefix (up to 8 sanitized chars) without out-of-bounds slicing.
 (def- short-oid ((s0 str)) -> str
   (let ((clean (rgc/sanitize-diag-path s0)))
@@ -379,16 +386,27 @@
                   fshas
                   em-cfg)))))))))
 
-;; Checks directory fan-out <= 50 for staged index or commit/tree-oid tree-rev (redacting sensitive dir names).
-(def- check-tree-fanout ((staged bool) (tree-rev str) (pats (list str)) (fshas (list str))
+;; Lists tracked paths in commit or tree OID rev via git ls-tree -r --name-only -z; returns #(ok paths).
+(def- list-tree-paths ((rev str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let ((rt (git-ro (list "ls-tree" "-r" "--name-only" "-z" rev) "")))
+    (if (fx= (at rt 0) 0) (vec t (rgc/split-nul (at rt 1))) (vec nil nil))))
+
+;; Checks directory fan-out ratchet (<= max(50, base-count); strict <= 50 when base-rev is absent/empty/zero).
+(def- check-tree-fanout ((staged bool) (base-rev str) (head-rev str) (pats (list str)) (fshas (list str))
                          (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
-  (if staged
-    (let ((r (git-ro (list "ls-files" "--cached" "-z") "")))
-      (if (fx= (at r 0) 0) (rgc/check-dir-fanout (rgc/split-nul (at r 1)) pats fshas errs)
-        (cons "cannot list staged tree for directory fan-out check" errs)))
-    (let ((rt (git-ro (list "ls-tree" "-r" "--name-only" "-z" tree-rev) "")))
-      (if (fx= (at rt 0) 0) (rgc/check-dir-fanout (rgc/split-nul (at rt 1)) pats fshas errs)
-        (cons (cat "cannot list tree " tree-rev " for directory fan-out check") errs)))))
+  (let ((head-res (if staged
+                    (let ((r (git-ro (list "ls-files" "--cached" "-z") "")))
+                      (if (fx= (at r 0) 0) (vec t (rgc/split-nul (at r 1))) (vec nil nil)))
+                    (list-tree-paths head-rev))))
+    (if (not (at head-res 0))
+      (cons (if staged
+              "cannot list staged tree for directory fan-out check"
+              (cat "cannot list tree " (short-oid head-rev) " for directory fan-out check"))
+        errs)
+      (let ((base-res (if (no-base-tree-p base-rev) (vec t nil) (list-tree-paths base-rev))))
+        (if (not (at base-res 0))
+          (cons (cat "cannot list base tree " (short-oid base-rev) " for directory fan-out check") errs)
+          (rgc/check-dir-fanout (at base-res 1) (at head-res 1) pats fshas errs))))))
 
 ;; Runs the --staged (pre-commit) gate (enforcing trusted config and skipping identity only when index diff is empty).
 (def- run-staged-gate ((trusted-ref str) (bootstrap bool) (cfg-path str)) -> i64 (!io !fs-ro !fs !exec !try)
@@ -428,7 +446,7 @@
                  (bres (if (at es 0) (read-blobs-batch live (at es 1) (at es 2)) (vec nil (map))))
                  (e4 (rgc/scan-unified-diff (s/split-lines (at rd 1)) "" nil nil nil nil pats fshas e3))
                  (e5 (check-live-blobs live (at es 1) (at bres 0) (at bres 1) allows pats fshas e4))
-                 (e6 (check-tree-fanout t "" pats fshas e5))
+                 (e6 (check-tree-fanout t (if bootstrap "" head-sha) "" pats fshas e5))
                  (e7 (run-fmt-check live (at bres 1) pats fshas e6)))
             (finish-gate "staged" (reverse e7))))))))
 
@@ -498,12 +516,14 @@
             (let ((rrl (list-introduced-commits base-sha head-sha tr-sha bootstrap)))
               (if (not (fx= (at rrl 0) 0))
                 (progn (print "[FAIL] check_pre_push: cannot enumerate introduced git commits") 1)
-                (let ((commits (collect-nonempty-lines (s/split-lines (at rrl 1)) nil)))
+                (let* ((commits (collect-nonempty-lines (s/split-lines (at rrl 1)) nil))
+                       (mb-sha (at mbr 1)) (final-tree (at ftr 1))
+                       (diff-base (if pr base-sha mb-sha)))
                   (if (and (null commits) (not require-ff) (not bootstrap) (not pr))
-                    (finish-gate lbl (reverse e1))
-                    (let* ((mb-sha (at mbr 1)) (final-tree (at ftr 1))
-                           (diff-base (if pr base-sha mb-sha))
-                           (diff-head (if pr final-tree head-sha))
+                    (let ((ef (if (equal diff-base final-tree) e1
+                                (check-tree-fanout nil diff-base final-tree pats fshas e1))))
+                      (finish-gate lbl (reverse ef)))
+                    (let* ((diff-head (if pr final-tree head-sha))
                            (cfgr (load-trusted-config cfg-path tr-sha bootstrap))
                            (allows (if (at cfgr 0) (at cfgr 1) nil))
                            (e2 (if (at cfgr 0) e1 (cons (at cfgr 2) e1)))
@@ -523,7 +543,7 @@
                                (e4 (rgc/scan-unified-diff (s/split-lines (at rd 1)) "" nil nil nil nil pats fshas e3))
                                (e5 (check-live-blobs live (at es 1) (at bres 0) (at bres 1) allows pats fshas e4))
                                (e6 (check-commits-loop commits (and (not skip-review) (not pr)) allows pats fshas em-cfg e5))
-                               (e7 (check-tree-fanout nil final-tree pats fshas e6))
+                               (e7 (check-tree-fanout nil (if bootstrap "" diff-base) final-tree pats fshas e6))
                                (e8 (run-fmt-check live (at bres 1) pats fshas e7)))
                           (finish-gate lbl (reverse e8))))))))))))))))
 
@@ -663,9 +683,11 @@
          (fails (if (and (at p-ok 0) (equal (at p-ok 1) "a") (equal (at p-ok 2) "b")
                          (equal (at p-ok 3) "c") (at p-ok 5) (equal (at p-ok 9) "x.sexp")
                          (at p-ok 10) (equal (at p-ok 11) "deadbeef") (equal (at p-ok 12) "refs/heads/feat")
-                         (not (at p-bad 0)))
+                         (not (at p-bad 0))
+                         (no-base-tree-p "") (no-base-tree-p (empty-tree-sha)) (no-base-tree-p (zero-sha))
+                         (not (no-base-tree-p "0123456789abcdef0123456789abcdef01234567")))
                   core-fails
-                  (cons "CLI flag parser self-test" core-fails))))
+                  (cons "CLI flag parser and base-tree guard self-test" core-fails))))
     (if (null fails)
       (progn (print "check_pre_push self-test: ALL PASSED") 0)
       (progn (print (cat "check_pre_push self-test: " (str (len fails)) " FAILED")) (print-errs (reverse fails))))))
