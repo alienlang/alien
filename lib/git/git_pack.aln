@@ -352,48 +352,37 @@
                   ((res/Ok off) (res/Ok (res/Some off)))))))))))
 
   ;; Look up raw 20-byte oid20 in idx and return its byte offset inside the companion packfile.
-  ;; Fast path probes slots 0..2 on one cache line with 11-bit tag filter + single straight-line 20-byte verify + packed off32.
+  ;; Checks ht-mask >= 0 first (implies valid=t), probing slots 0..2 on one cache line with 11-bit tag filter + packed off32.
   (def idx-find-offset ((idx GitIdx) (oid20 str)) -> (res/Result (res/Option i64) str)
-    (cond
-      ((not (fx= (len oid20) 20)) (res/Err "git: oid must be 20 raw bytes"))
-      ((not (gitidxraw-valid idx)) (res/Err "git: invalid idx structure"))
-      (t (let ((mask (gitidxraw-ht-mask idx)))
-           (if (fx< mask 0)
-             (idx-find-offset-slow idx oid20 0 0 0)
-             (let* ((raw (gitidxraw-raw idx))
-                    (ht (gitidxraw-ht idx))
-                    (w0 (bytes-u64-at oid20 0))
-                    (mx (idx-oid-mix-w0 w0))
-                    (h0 (idx-mix-bucket mx mask))
-                    (tag11 (idx-mix-tag11 mx))
-                    (e0 (i64-vec-ref ht h0))
-                    ;; Empty slot is -1 so (fxshr -1 48) == -1 != tag11 (0..2047); single compare proves hit & e >= 0.
-                    (hit (cond
-                           ((fx= (fxshr e0 48) tag11) e0)
-                           ((fx< e0 0) -1)
-                           (t (let ((e1 (i64-vec-ref ht (fxand (fx+ h0 1) mask))))
-                                (cond
-                                  ((fx= (fxshr e1 48) tag11) e1)
-                                  ((fx< e1 0) -1)
-                                  (t (let ((e2 (i64-vec-ref ht (fxand (fx+ h0 2) mask))))
-                                       (cond
-                                         ((fx= (fxshr e2 48) tag11) e2)
-                                         ((fx< e2 0) -1)
-                                         (t -2))))))))))
-               (cond
-                 ((fx>= hit 0)
-                  (let ((pos (fxand (fxshr hit 32) 65535)))
-                    (if (oid20-eq-at-w0 raw (fx+ 1032 (fx* pos 20)) w0 oid20)
-                      (let ((v (fxand hit 4294967295)))
-                        (if (fx< v 2147483648)
-                          (res/Ok (res/Some v))
-                          (match (idx-offset-unchecked idx pos)
-                            ((res/Err m) (res/Err m))
-                            ((res/Ok off) (res/Ok (res/Some off))))))
-                      (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 1) mask) 63))))
-                 ((and (fx= hit -1) (gitidxraw-ht-complete idx)) (res/Ok (res/None)))
-                 ((fx= hit -1) (idx-find-offset-slow idx oid20 tag11 0 0))
-                 (t (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 3) mask) 61)))))))))
+    (if (not (fx= (len oid20) 20))
+      (res/Err "git: oid must be 20 raw bytes")
+      (let ((mask (gitidxraw-ht-mask idx)))
+        (if (fx< mask 0)
+          (if (not (gitidxraw-valid idx)) (res/Err "git: invalid idx structure") (idx-find-offset-slow idx oid20 0 0 0))
+          (let* ((raw (gitidxraw-raw idx)) (ht (gitidxraw-ht idx))
+                 (w0 (bytes-u64-at oid20 0)) (mx (idx-oid-mix-w0 w0))
+                 (h0 (idx-mix-bucket mx mask)) (tag11 (idx-mix-tag11 mx)) (e0 (i64-vec-ref ht h0))
+                 (hit (cond
+                        ((fx= (fxshr e0 48) tag11) e0)
+                        ((fx< e0 0) -1)
+                        (t (let ((e1 (i64-vec-ref ht (fxand (fx+ h0 1) mask))))
+                             (cond
+                               ((fx= (fxshr e1 48) tag11) e1)
+                               ((fx< e1 0) -1)
+                               (t (let ((e2 (i64-vec-ref ht (fxand (fx+ h0 2) mask))))
+                                    (cond ((fx= (fxshr e2 48) tag11) e2) ((fx< e2 0) -1) (t -2))))))))))
+            (cond
+              ((fx>= hit 0)
+               (let ((pos (fxand (fxshr hit 32) 65535)))
+                 (if (oid20-eq-at-w0 raw (fx+ 1032 (fx* pos 20)) w0 oid20)
+                   (let ((v (fxand hit 4294967295)))
+                     (if (fx< v 2147483648) (res/Ok (res/Some v))
+                       (match (idx-offset-unchecked idx pos)
+                         ((res/Err m) (res/Err m)) ((res/Ok off) (res/Ok (res/Some off))))))
+                   (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 1) mask) 63))))
+              ((and (fx= hit -1) (gitidxraw-ht-complete idx)) (res/Ok (res/None)))
+              ((fx= hit -1) (idx-find-offset-slow idx oid20 tag11 0 0))
+              (t (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 3) mask) 61))))))))
 
   ;; Return the raw 20-byte OID at 0-based entry i of idx.
   (def idx-oid-at ((idx GitIdx) (i i64)) -> (res/Result str str)
@@ -442,46 +431,41 @@
                   (values v1 (fx+ pos 2))
                   (delta-varint-tail delta (fx+ pos 2) dlen v1 14)))))))))
 
-  ;; The low four command bits describe offset bytes, the next three size bytes. Dense flags use word loads.
-  (def- copy-field-fn ((s str) (p i64) (mask i64)) -> i64
-    (case mask
-      (0 0)
-      (1 (byte s p))
-      (3 (bytes-u16-at s p))
-      (7 (fxor (bytes-u16-at s p) (fxshl (byte s (fx+ p 2)) 16)))
-      (15 (bytes-u32-at s p))
-      (else (sparse-copy-field s p mask 0 0))))
-
-  ;; Noncontiguous flags omit a byte of the value, not a byte of the input stream.
+  ;; Noncontiguous/tail copy field decoder for the final < 8 bytes of a delta stream.
   (def- sparse-copy-field ((s str) (p i64) (mask i64) (shift i64) (v i64)) -> i64
     (cond ((fx= mask 0) v)
           ((fx= (fxand mask 1) 0) (sparse-copy-field s p (fxshr mask 1) (fx+ shift 8) v))
           (t (sparse-copy-field s (fx+ p 1) (fxshr mask 1) (fx+ shift 8) (fxor v (fxshl (byte s p) shift))))))
 
+  ;; Zero-call inline u64-to-fixnum low byte extraction for branchless delta copy decoder.
+  (defmacro u64-lo8 (x) `(let ((m# (u64-and ,x 255))) (if (fixnump m#) m# 0)))
+
   ;; Zero-spill 6-param Git delta executor tracking rem-out in a register (zero strbuf-len calls, zero Result heap boxing!).
-  ;; Direct case fast paths for hot copy opcodes 144/145/147/160/176/177/179 with one shared bounds+push tail.
+  ;; Branchless 1-load copy decoder (when p0+8 <= dlen) + inline word pushes for common <=16B inserts (zero push-slice calls!).
   (def- delta-exec ((out !strbuf) (base str) (delta str) (pos i64) (dlen i64) (rem-out i64)) -> (values str str)
     (if (fx>= pos dlen)
-      (if (fx= rem-out 0)
-        (values (strbuf-to-str out) "")
-        (values "" "git: delta output size mismatch"))
+      (if (fx= rem-out 0) (values (strbuf-to-str out) "") (values "" "git: delta output size mismatch"))
       (let* ((cmd (byte delta pos)) (p0 (fx+ pos 1)))
         (cond
           ((fx>= cmd 128)
            (bind ((off i64) (n i64) (end i64))
-             (case cmd
-               (144 (if (fx> (fx+ p0 1) dlen) (values 0 0 -1) (values 0 (byte delta p0) (fx+ p0 1))))
-               (145 (if (fx> (fx+ p0 2) dlen) (values 0 0 -1) (values (byte delta p0) (byte delta (fx+ p0 1)) (fx+ p0 2))))
-               (147 (if (fx> (fx+ p0 3) dlen) (values 0 0 -1) (values (bytes-u16-at delta p0) (byte delta (fx+ p0 2)) (fx+ p0 3))))
-               (160 (if (fx> (fx+ p0 1) dlen) (values 0 0 -1) (values 0 (fxshl (byte delta p0) 8) (fx+ p0 1))))
-               (176 (if (fx> (fx+ p0 2) dlen) (values 0 0 -1) (values 0 (bytes-u16-at delta p0) (fx+ p0 2))))
-               (177 (if (fx> (fx+ p0 3) dlen) (values 0 0 -1) (values (byte delta p0) (bytes-u16-at delta (fx+ p0 1)) (fx+ p0 3))))
-               (179 (if (fx> (fx+ p0 4) dlen) (values 0 0 -1) (values (bytes-u16-at delta p0) (bytes-u16-at delta (fx+ p0 2)) (fx+ p0 4))))
-               (else
-                (let* ((om (fxand cmd 15)) (sm (fxand (fxshr cmd 4) 7))
-                       (split (fx+ p0 (i64-popcnt om))) (end0 (fx+ split (i64-popcnt sm))))
-                  (if (fx> end0 dlen) (values 0 0 -1)
-                    (values (copy-field-fn delta p0 om) (copy-field-fn delta split sm) end0)))))
+             (cond
+               ((and (fx= cmd 147) (fx<= (fx+ p0 3) dlen))
+                (values (bytes-u16-at delta p0) (byte delta (fx+ p0 2)) (fx+ p0 3)))
+               ((fx<= (fx+ p0 8) dlen)
+                (let* ((w0 (bytes-u64-at delta p0))
+                       (f0 (not (fx= (fxand cmd 1) 0))) (o0 (if f0 (u64-lo8 w0) 0)) (w1 (if f0 (u64-shr w0 8) w0))
+                       (f1 (not (fx= (fxand cmd 2) 0))) (o1 (if f1 (fxor o0 (fxshl (u64-lo8 w1) 8)) o0)) (w2 (if f1 (u64-shr w1 8) w1))
+                       (f2 (not (fx= (fxand cmd 4) 0))) (o2 (if f2 (fxor o1 (fxshl (u64-lo8 w2) 16)) o1)) (w3 (if f2 (u64-shr w2 8) w2))
+                       (f3 (not (fx= (fxand cmd 8) 0))) (o3 (if f3 (fxor o2 (fxshl (u64-lo8 w3) 24)) o2)) (w4 (if f3 (u64-shr w3 8) w3))
+                       (f4 (not (fx= (fxand cmd 16) 0))) (n0 (if f4 (u64-lo8 w4) 0)) (w5 (if f4 (u64-shr w4 8) w4))
+                       (f5 (not (fx= (fxand cmd 32) 0))) (n1 (if f5 (fxor n0 (fxshl (u64-lo8 w5) 8)) n0)) (w6 (if f5 (u64-shr w5 8) w5))
+                       (n2 (if (not (fx= (fxand cmd 64) 0)) (fxor n1 (fxshl (u64-lo8 w6) 16)) n1)))
+                  (values o3 n2 (fx+ p0 (i64-popcnt (fxand cmd 127))))))
+               (t (let* ((om (fxand cmd 15)) (sm (fxand (fxshr cmd 4) 7))
+                         (split (fx+ p0 (i64-popcnt om))) (end0 (fx+ split (i64-popcnt sm))))
+                    (if (fx> end0 dlen) (values 0 0 -1)
+                      (values (sparse-copy-field delta p0 om 0 0) (sparse-copy-field delta split sm 0 0) end0)))))
              (if (fx< end 0)
                (values "" "git: truncated delta copy instruction")
                (let ((size (if (fx= n 0) 65536 n)))
@@ -493,7 +477,16 @@
            (cond
              ((fx> p0 (fx- dlen cmd)) (values "" "git: truncated delta insert instruction"))
              ((fx> cmd rem-out) (values "" "git: delta insert exceeds target size"))
-             (t (delta-exec (strbuf-push-slice! out delta p0 (fx+ p0 cmd)) base delta (fx+ p0 cmd) dlen (fx- rem-out cmd)))))
+             (t (let (((o1 !strbuf)
+                       (case cmd
+                         (8 (strbuf-push-u64! out (bytes-u64-at delta p0)))
+                         (4 (strbuf-push-u32! out (bytes-u32-at delta p0)))
+                         (1 (strbuf-push-byte! out (byte delta p0)))
+                         (2 (strbuf-push-u16! out (bytes-u16-at delta p0)))
+                         (16 (let (((oa !strbuf) (strbuf-push-u64! out (bytes-u64-at delta p0))))
+                               (strbuf-push-u64! oa (bytes-u64-at delta (fx+ p0 8)))))
+                         (else (strbuf-push-slice! out delta p0 (fx+ p0 cmd))))))
+                  (delta-exec o1 base delta (fx+ p0 cmd) dlen (fx- rem-out cmd))))))
           (t (values "" "git: reserved delta opcode 0"))))))
 
   ;; Zero-alloc peek of declared target output size of a Git delta stream (-1=truncated, -2=overflow).

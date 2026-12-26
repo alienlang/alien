@@ -88,16 +88,13 @@
     (message str))
 
   ;; Hard runtime string ceiling (64 MiB); no object or decompression cap may exceed this.
-  (def max-string-bytes () -> i64
-    67108864)
+  (def max-string-bytes () -> i64 67108864)
 
   ;; Default safe resource limits with SHA-1 checksum verification enabled.
-  (def default-limits () -> GitLimits
-    (make-gitlimits 67108864 64 268435456 262144 1000000 1000000 t))
+  (def default-limits () -> GitLimits (make-gitlimits 67108864 64 268435456 262144 1000000 1000000 t))
 
   ;; Default resource limits with whole-file/object SHA-1 verification disabled for read-only speed.
-  (def fast-limits () -> GitLimits
-    (make-gitlimits 67108864 64 268435456 262144 1000000 1000000 nil))
+  (def fast-limits () -> GitLimits (make-gitlimits 67108864 64 268435456 262144 1000000 1000000 nil))
 
   ;; Normalize every cap in lim into safe runtime bounds so allocations can never trap.
   (def clamp-limits ((lim GitLimits)) -> GitLimits
@@ -112,70 +109,41 @@
         (gitlimits-verify-checksums lim))))
 
   ;; Return a copy of lim with max-object-bytes updated and clamped.
-  (def limits-with-max-object-bytes ((lim GitLimits) (v i64)) -> GitLimits
-    (clamp-limits (gitlimits-with-max-object-bytes lim v)))
-
+  (def limits-with-max-object-bytes ((lim GitLimits) (v i64)) -> GitLimits (clamp-limits (gitlimits-with-max-object-bytes lim v)))
   ;; Return a copy of lim with max-delta-depth updated and clamped.
-  (def limits-with-max-delta-depth ((lim GitLimits) (v i64)) -> GitLimits
-    (clamp-limits (gitlimits-with-max-delta-depth lim v)))
-
+  (def limits-with-max-delta-depth ((lim GitLimits) (v i64)) -> GitLimits (clamp-limits (gitlimits-with-max-delta-depth lim v)))
   ;; Return a copy of lim with max-decompressed-bytes updated and clamped.
-  (def limits-with-max-decompressed-bytes ((lim GitLimits) (v i64)) -> GitLimits
-    (clamp-limits (gitlimits-with-max-decompressed-bytes lim v)))
-
+  (def limits-with-max-decompressed-bytes ((lim GitLimits) (v i64)) -> GitLimits (clamp-limits (gitlimits-with-max-decompressed-bytes lim v)))
   ;; Return a copy of lim with max-tree-entries updated and clamped.
-  (def limits-with-max-tree-entries ((lim GitLimits) (v i64)) -> GitLimits
-    (clamp-limits (gitlimits-with-max-tree-entries lim v)))
-
+  (def limits-with-max-tree-entries ((lim GitLimits) (v i64)) -> GitLimits (clamp-limits (gitlimits-with-max-tree-entries lim v)))
   ;; Return a copy of lim with max-index-entries updated and clamped.
-  (def limits-with-max-index-entries ((lim GitLimits) (v i64)) -> GitLimits
-    (clamp-limits (gitlimits-with-max-index-entries lim v)))
-
+  (def limits-with-max-index-entries ((lim GitLimits) (v i64)) -> GitLimits (clamp-limits (gitlimits-with-max-index-entries lim v)))
   ;; Return a copy of lim with max-revwalk-commits updated and clamped.
-  (def limits-with-max-revwalk-commits ((lim GitLimits) (v i64)) -> GitLimits
-    (clamp-limits (gitlimits-with-max-revwalk-commits lim v)))
-
+  (def limits-with-max-revwalk-commits ((lim GitLimits) (v i64)) -> GitLimits (clamp-limits (gitlimits-with-max-revwalk-commits lim v)))
   ;; Return a copy of lim with verify-checksums set to v.
-  (def limits-with-verify-checksums ((lim GitLimits) (v bool)) -> GitLimits
-    (gitlimits-with-verify-checksums lim v))
+  (def limits-with-verify-checksums ((lim GitLimits) (v bool)) -> GitLimits (gitlimits-with-verify-checksums lim v))
 
   ;; Return the lowercase Git wire name ("blob", "tree", "commit", or "tag") for kind.
   (def obj-type-name ((kind GitObjType)) -> str
-    (match kind
-      ((GitBlob) "blob")
-      ((GitTree) "tree")
-      ((GitCommit) "commit")
-      ((GitTag) "tag")))
+    (match kind ((GitBlob) "blob") ((GitTree) "tree") ((GitCommit) "commit") ((GitTag) "tag")))
 
   ;; Parse a lowercase Git object type name into GitObjType.
   (def obj-type-from-name ((name str)) -> (res/Result GitObjType str)
-    (cond
-      ((equal name "blob") (res/Ok (GitBlob)))
-      ((equal name "tree") (res/Ok (GitTree)))
-      ((equal name "commit") (res/Ok (GitCommit)))
-      ((equal name "tag") (res/Ok (GitTag)))
-      (t (res/Err "git: unknown object type"))))
+    (cond ((equal name "blob") (res/Ok (GitBlob))) ((equal name "tree") (res/Ok (GitTree)))
+          ((equal name "commit") (res/Ok (GitCommit))) ((equal name "tag") (res/Ok (GitTag)))
+          (t (res/Err "git: unknown object type"))))
 
   ;; Return the packfile type code (1=commit, 2=tree, 3=blob, 4=tag) for kind.
   (def obj-type-code ((kind GitObjType)) -> i64
-    (match kind
-      ((GitCommit) 1)
-      ((GitTree) 2)
-      ((GitBlob) 3)
-      ((GitTag) 4)))
+    (match kind ((GitCommit) 1) ((GitTree) 2) ((GitBlob) 3) ((GitTag) 4)))
 
   ;; Decode a non-delta packfile object type code (1..4) into GitObjType.
   (def obj-type-from-code ((code i64)) -> (res/Result GitObjType str)
-    (case code
-      (1 (res/Ok (GitCommit)))
-      (2 (res/Ok (GitTree)))
-      (3 (res/Ok (GitBlob)))
-      (4 (res/Ok (GitTag)))
-      (t (res/Err "git: invalid object type code"))))
+    (case code (1 (res/Ok (GitCommit))) (2 (res/Ok (GitTree))) (3 (res/Ok (GitBlob)))
+          (4 (res/Ok (GitTag))) (t (res/Err "git: invalid object type code"))))
 
   ;; Check equality of two GitObjType values.
-  (def obj-type-eq? ((a GitObjType) (b GitObjType)) -> bool
-    (fx= (obj-type-code a) (obj-type-code b)))
+  (def obj-type-eq? ((a GitObjType) (b GitObjType)) -> bool (fx= (obj-type-code a) (obj-type-code b)))
 
   ;; ---------------------------------------------------------------------------
   ;; Big-Endian Binary Readers and OID Utilities
@@ -259,7 +227,7 @@
           (if (fixnump u) u -1))
         -1)))
 
-  ;; Zero-Result-boxing unrolled 40-char hex decoder at validated s[start..start+40); returns 20B raw str or "" on invalid hex.
+  ;; Zero-Result-boxing unrolled 40-char hex decoder at validated s[start..start+40); 2x u64 + 1x u32 coalesced pushes!
   (def- oid-from-hex-raw ((s str) (start i64)) -> str
     (let* ((w0 (swar-hex-dec8 s start))
            (w1 (swar-hex-dec8 s (fx+ start 8)))
@@ -268,12 +236,10 @@
            (w4 (swar-hex-dec8 s (fx+ start 32))))
       (if (fx< (fxor w0 (fxor w1 (fxor w2 (fxor w3 w4)))) 0)
         ""
-        (let* (((s0 !strbuf) (strbuf-push-u32! (strbuf-new 20) w0))
-               ((s1 !strbuf) (strbuf-push-u32! s0 w1))
-               ((s2 !strbuf) (strbuf-push-u32! s1 w2))
-               ((s3 !strbuf) (strbuf-push-u32! s2 w3))
-               ((s4 !strbuf) (strbuf-push-u32! s3 w4)))
-          (strbuf-to-str s4)))))
+        (let* (((s0 !strbuf) (strbuf-push-u64! (strbuf-new 20) (u64-or w0 (u64-shl w1 32))))
+               ((s1 !strbuf) (strbuf-push-u64! s0 (u64-or w2 (u64-shl w3 32))))
+               ((s2 !strbuf) (strbuf-push-u32! s1 w4)))
+          (strbuf-to-str s2)))))
 
   ;; Decode a 40-character ASCII hex SHA-1 OID starting at s[start..start+40) without slicing s.
   (def oid-from-hex-span ((s str) (start i64)) -> (res/Result str str)
@@ -351,11 +317,7 @@
 
   ;; Pre-spaced Git object header prefix ("blob ", "tree ", "commit ", "tag ") avoiding an extra strbuf push per hash.
   (def- obj-type-hdr-pfx ((kind GitObjType)) -> str
-    (match kind
-      ((GitCommit) "commit ")
-      ((GitTree) "tree ")
-      ((GitBlob) "blob ")
-      ((GitTag) "tag ")))
+    (match kind ((GitCommit) "commit ") ((GitTree) "tree ") ((GitBlob) "blob ") ((GitTag) "tag ")))
 
   ;; Append canonical Git object header "<type> <n>\0" into sb (division-free 1-store u64 fast path for blobs < 10000 B).
   (def push-obj-hdr! ((sb !strbuf) (kind GitObjType) (n i64)) -> !strbuf
@@ -392,16 +354,11 @@
       (strbuf-to-str (strbuf-push-str! sb0 data))))
 
   ;; Compute the raw 20-byte Git SHA-1 OID for an object of kind and payload data in one allocation.
-  (def git-hash-object ((kind GitObjType) (data str)) -> str
-    (ch/sha1 (make-framed-obj kind data)))
-
+  (def git-hash-object ((kind GitObjType) (data str)) -> str (ch/sha1 (make-framed-obj kind data)))
   ;; Compute the 40-character lowercase hex Git SHA-1 OID for an object of kind and payload data.
-  (def git-hash-object-hex ((kind GitObjType) (data str)) -> str
-    (oid-to-hex (git-hash-object kind data)))
-
+  (def git-hash-object-hex ((kind GitObjType) (data str)) -> str (oid-to-hex (git-hash-object kind data)))
   ;; Compute the raw 32-byte Git SHA-256 OID for an object of kind and payload data.
-  (def git-hash-object-sha256 ((kind GitObjType) (data str)) -> str
-    (ch/digest (make-framed-obj kind data)))
+  (def git-hash-object-sha256 ((kind GitObjType) (data str)) -> str (ch/digest (make-framed-obj kind data)))
 
   ;; ---------------------------------------------------------------------------
   ;; Tree Mode Helpers
@@ -433,10 +390,7 @@
 
   ;; Map a Git tree entry mode to its referenced GitObjType (040000 -> tree, 160000 -> commit, else blob).
   (def tree-entry-type ((mode i64)) -> GitObjType
-    (cond
-      ((fx= mode 16384) (GitTree))
-      ((fx= mode 57344) (GitCommit))
-      (t (GitBlob))))
+    (cond ((fx= mode 16384) (GitTree)) ((fx= mode 57344) (GitCommit)) (t (GitBlob))))
 
   ;; ---------------------------------------------------------------------------
   ;; Loose Object Parser
@@ -535,24 +489,43 @@
       (trim-right-spaces s start (fx- end 1))
       end))
 
-  ;; Zero-alloc unsigned base-10 integer parser in s[i..end), returning value >= 0 or -1 on non-digit.
-  (def- parse-ts-u64 ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end) acc
-      (let ((d (fx- (byte s i) 48)))
-        (if (or (fx< d 0) (fx> d 9)) -1
-          (parse-ts-u64 s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
+  ;; Single-pass decimal timestamp scanner in s[i..end) stopping on ASCII space (0x20), returning (values acc sp-pos).
+  ;; EOF before space is uniquely identified by (and (fx= acc -1) (fx>= sp end)); non-digit returns (values -2 idx).
+  (def- parse-ts-to-sp ((s str) (i i64) (end i64) (acc i64)) -> (values i64 i64)
+    (if (fx>= i end)
+      (values -1 end)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 32) (values acc i))
+          ((and (fx>= c 48) (fx<= c 57))
+           (parse-ts-to-sp s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48))))
+          (t (values -2 i))))))
 
-  ;; Zero-alloc signed decimal Unix timestamp parser returning (values ts ok-bool) with exact error behavior.
-  (def- parse-timestamp-v ((s str) (start i64) (end i64)) -> (values i64 i64)
-    (if (fx>= start end)
-      (values 0 -1)
-      (let* ((neg (fx= (byte s start) 45))
-             (d0 (if neg (fx+ start 1) start))
-             (dlen (fx- end d0)))
-        (if (or (fx<= dlen 0) (fx> dlen 17))
-          (values 0 -2)
-          (let ((v (parse-ts-u64 s d0 end 0)))
-            (if (fx< v 0) (values 0 -2) (values (if neg (fx- 0 v) v) 0)))))))
+  ;; Zero-alloc fused timestamp + timezone parser starting at gt+1; returns (values ts tz-start tz-end err).
+  ;; err: 0=ok, -3=missing tz, -4=empty tz, -5=empty ts, -6=invalid ts (tz-first? selects commit-meta vs parse-ident error order).
+  (def- parse-ident-tail-v ((s str) (gt i64) (end i64) (tz-first? bool)) -> (values i64 i64 i64 i64)
+    (let* ((ts0 (let ((p (fx+ gt 1))) (if (and (fx< p end) (fx= (byte s p) 32)) (skip-spaces s (fx+ p 1) end) p)))
+           (neg (and (fx< ts0 end) (fx= (byte s ts0) 45)))
+           (d0 (if neg (fx+ ts0 1) ts0)))
+      (mv-let (acc sp) (parse-ts-to-sp s d0 end 0)
+        (if (and (fx>= acc 0) (fx> sp d0) (fx<= (fx- sp d0) 17))
+          (let* ((ts (if neg (fx- 0 acc) acc))
+                 (tz0 (fx+ sp 1)))
+            (if (and (fx< tz0 end) (not (fx= (byte s tz0) 32)) (not (fx= (byte s (fx- end 1)) 32)))
+              (values ts tz0 end 0)
+              (let* ((tzs (skip-spaces s tz0 end)) (tze (trim-right-spaces s tzs end)))
+                (if (fx>= tzs tze) (values 0 0 0 -4) (values ts tzs tze 0)))))
+          ;; Cold error path preserving exact error precedence (missing-tz -> empty/invalid-ts vs empty-tz).
+          (let ((sp2 (if (and (fx= acc -1) (fx>= sp end)) -1 (bytes-find-byte-in s ts0 end 32))))
+            (if (fx< sp2 0)
+              (values 0 0 0 -3)
+              (let* ((tzs (skip-spaces s (fx+ sp2 1) end))
+                     (tze (trim-right-spaces s tzs end))
+                     (tz-empty (fx>= tzs tze)))
+                (cond
+                  ((and tz-first? tz-empty) (values 0 0 0 -4))
+                  ((fx= sp2 ts0) (values 0 0 0 -5))
+                  (t (values 0 0 0 -6))))))))))
 
   ;; Parse a Git ident span ("Name <email> <timestamp> <tz>") in s[start..end), validating bounds safely.
   (def parse-ident ((s str) (start i64) (end i64)) -> (res/Result GitIdent str)
@@ -565,20 +538,17 @@
             (let ((lt (rfind-byte s start (fx- gt 1) 60)))
               (if (fx< lt 0)
                 (res/Err "git: missing '<' in ident")
-                (let* ((name-end (trim-right-spaces s start lt))
-                       (ts-start (skip-spaces s (fx+ gt 1) end))
-                       (sp (bytes-find-byte-in s ts-start end 32)))
-                  (if (fx< sp 0)
-                    (res/Err "git: missing timezone in ident")
-                    (mv-let (ts err) (parse-timestamp-v s ts-start sp)
-                      (cond
-                        ((fx= err -1) (res/Err "git: empty ident timestamp"))
-                        ((fx< err 0) (res/Err "git: invalid ident timestamp"))
-                        (t (let* ((tz-start (skip-spaces s (fx+ sp 1) end))
-                                  (tz-end (trim-right-spaces s tz-start end)))
-                             (if (fx>= tz-start tz-end)
-                               (res/Err "git: empty timezone in ident")
-                               (res/Ok (make-gitident (sub s start name-end) (sub s (fx+ lt 1) gt) ts (sub s tz-start tz-end)))))))))))))))))
+                (bind ((ts i64) (tzs i64) (tze i64) (err i64)) (parse-ident-tail-v s gt end nil)
+                  (cond
+                    ((fx= err 0)
+                     (let ((name-end (if (and (fx> lt start) (fx= (byte s (fx- lt 1)) 32))
+                                       (trim-right-spaces s start (fx- lt 1))
+                                       lt)))
+                       (res/Ok (make-gitident (sub s start name-end) (sub s (fx+ lt 1) gt) ts (sub s tzs tze)))))
+                    ((fx= err -3) (res/Err "git: missing timezone in ident"))
+                    ((fx= err -4) (res/Err "git: empty timezone in ident"))
+                    ((fx= err -5) (res/Err "git: empty ident timestamp"))
+                    (t (res/Err "git: invalid ident timestamp")))))))))))
 
   ;; Zero-alloc committer timestamp extractor returning (values ts err-code) where err-code==0 on success.
   (def- parse-ident-time-v ((s str) (start i64) (end i64)) -> (values i64 i64)
@@ -588,16 +558,8 @@
         (let ((lt (rfind-byte s start (fx- gt 1) 60)))
           (if (fx< lt 0)
             (values 0 -2)
-            (let* ((ts-start (skip-spaces s (fx+ gt 1) end))
-                   (sp (bytes-find-byte-in s ts-start end 32)))
-              (if (fx< sp 0)
-                (values 0 -3)
-                (let* ((tz-start (skip-spaces s (fx+ sp 1) end))
-                       (tz-end (trim-right-spaces s tz-start end)))
-                  (if (fx>= tz-start tz-end)
-                    (values 0 -4)
-                    (mv-let (ts err) (parse-timestamp-v s ts-start sp)
-                      (cond ((fx= err -1) (values 0 -5)) ((fx< err 0) (values 0 -6)) (t (values ts 0)))))))))))))
+            (bind ((ts i64) (_tzs i64) (_tze i64) (err i64)) (parse-ident-tail-v s gt end t)
+              (values ts err)))))))
 
   ;; Accumulate a multi-line commit header whose continuation lines begin with ASCII space (0x20).
   (def- read-cont-lines ((data str) (pos i64) (n i64) (sb !strbuf)) -> (pair str i64)
@@ -631,111 +593,128 @@
       ((null committer) (res/Err "git: commit missing committer header"))
       (t (res/Ok (make-gitcommitdata oid tree (rev-if-many parents) author committer enc gpg (rev-if-many extras) msg)))))
 
-  ;; Scan commit headers sequentially from pos until a blank line or end of data (word-matched headers, 0-box OIDs).
+  ;; Fast zero-memchr predicate for a fixed-length "tree <40hex>\n" (or EOF) commit header line.
+  (defmacro hdr-tree45? (data pos n b0)
+    `(and (fx= ,b0 116) (fx<= (fx+ ,pos 45) ,n) (fx= (bytes-u32-at ,data ,pos) 1701147252)
+          (fx= (byte ,data (fx+ ,pos 4)) 32) (or (fx= (fx+ ,pos 45) ,n) (fx= (byte ,data (fx+ ,pos 45)) 10))))
+
+  ;; Fast zero-memchr predicate for a fixed-length "parent <40hex>\n" (or EOF) commit header line.
+  (defmacro hdr-parent47? (data pos n b0)
+    `(and (fx= ,b0 112) (fx<= (fx+ ,pos 47) ,n) (fx= (bytes-u56-at ,data ,pos) 9135216751960432)
+          (or (fx= (fx+ ,pos 47) ,n) (fx= (byte ,data (fx+ ,pos 47)) 10))))
+
+  ;; Scan commit headers sequentially from pos until a blank line or EOF (0-memchr fast paths for blank/tree/parent!).
   (def- commit-loop ((oid str) (data str) (pos i64) (n i64) (tree str) (parents (list str))
                      (author (? GitIdent)) (committer (? GitIdent)) (enc str) (gpg str)
                      (extras (list (pair str str)))) -> (res/Result GitCommitData str)
     (if (fx>= pos n)
       (finish-commit oid tree parents author committer enc gpg extras "")
-      (let* ((nl (bytes-find-byte-in data pos n 10))
-             (eol (if (fx< nl 0) n nl))
-             (nxt (if (fx< nl 0) n (fx+ nl 1))))
-        (if (fx= eol pos)
-          (finish-commit oid tree parents author committer enc gpg extras (sub data nxt n))
-          (let ((llen (fx- eol pos)) (b0 (byte data pos)))
-            (cond
-              ((and (fx= b0 116) (fx>= llen 5) (fx= (bytes-u32-at data pos) 1701147252) (fx= (byte data (fx+ pos 4)) 32))
+      (let ((b0 (byte data pos)))
+        (cond
+          ((fx= b0 10) (finish-commit oid tree parents author committer enc gpg extras (sub data (fx+ pos 1) n)))
+          ((hdr-tree45? data pos n b0)
+           (if (fx> (len tree) 0)
+             (res/Err "git: duplicate tree header in commit")
+             (let ((toid (oid-from-hex-raw data (fx+ pos 5))))
                (cond
-                 ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
-                 ((not (fx= llen 45)) (res/Err "git: invalid commit tree oid"))
-                 (t (let ((toid (oid-from-hex-raw data (fx+ pos 5))))
-                      (if (fx= (len toid) 20)
-                        (commit-loop oid data nxt n toid parents author committer enc gpg extras)
-                        (res/Err "git: invalid hex oid"))))))
-              ((and (fx= b0 112) (fx>= llen 7) (fx= (bytes-u56-at data pos) 9135216751960432))
-               (if (not (fx= llen 47))
-                 (res/Err "git: invalid commit parent oid")
-                 (let ((poid (oid-from-hex-raw data (fx+ pos 7))))
-                   (if (fx= (len poid) 20)
-                     (commit-loop oid data nxt n tree (cons poid parents) author committer enc gpg extras)
-                     (res/Err "git: invalid hex oid")))))
-              ((and (fx= b0 97) (fx>= llen 7) (fx= (bytes-u56-at data pos) 9133022074140001))
-               (match (parse-ident data (fx+ pos 7) eol)
-                 ((res/Err m) (res/Err m))
-                 ((res/Ok id) (commit-loop oid data nxt n tree parents id committer enc gpg extras))))
-              ((and (fx= b0 99) (fx>= llen 10) (fx= (bytes-u56-at data pos) 32779093454712675)
-                    (fx= (bytes-u32-at data (fx+ pos 6)) 544367988))
-               (match (parse-ident data (fx+ pos 10) eol)
-                 ((res/Err m) (res/Err m))
-                 ((res/Ok id) (commit-loop oid data nxt n tree parents author id enc gpg extras))))
-              (t (let ((sp (bytes-find-byte-in data pos eol 32)))
-                   (if (fx<= sp pos)
-                     (res/Err "git: malformed commit header line")
-                     (let ((klen (fx- sp pos)) (vstart (fx+ sp 1)))
-                       (cond
-                         ((and (fx= klen 8) (bytes-span-eq data pos "encoding"))
-                          (commit-loop oid data nxt n tree parents author committer (sub data vstart eol) gpg extras))
-                         ((and (fx= klen 6) (bytes-span-eq data pos "gpgsig"))
-                          (let* (((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- eol vstart) 64)) data vstart eol))
-                                 (pr (read-cont-lines data nxt n sb)))
-                            (commit-loop oid data (cdr pr) n tree parents author committer enc (car pr) extras)))
-                         (t
-                          (let* ((k (sub data pos sp))
-                                 ((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- eol vstart) 32)) data vstart eol))
-                                 (pr (read-cont-lines data nxt n sb)))
-                            (commit-loop oid data (cdr pr) n tree parents author committer enc gpg
-                                         (cons (cons k (car pr)) extras)))))))))))))))
+                 ((fx= (len toid) 20)
+                  (commit-loop oid data (if (fx< (fx+ pos 45) n) (fx+ pos 46) n) n toid parents author committer enc gpg extras))
+                 ((fx>= (bytes-find-byte-in data pos (fx+ pos 45) 10) 0)
+                  (res/Err "git: invalid commit tree oid"))
+                 (t (res/Err "git: invalid hex oid"))))))
+          ((hdr-parent47? data pos n b0)
+           (let ((poid (oid-from-hex-raw data (fx+ pos 7))))
+             (cond
+               ((fx= (len poid) 20)
+                (commit-loop oid data (if (fx< (fx+ pos 47) n) (fx+ pos 48) n) n tree (cons poid parents) author committer enc gpg extras))
+               ((fx>= (bytes-find-byte-in data pos (fx+ pos 47) 10) 0)
+                (res/Err "git: invalid commit parent oid"))
+               (t (res/Err "git: invalid hex oid")))))
+          (t
+           (let* ((nl (bytes-find-byte-in data pos n 10)) (eol (if (fx< nl 0) n nl))
+                  (nxt (if (fx< nl 0) n (fx+ nl 1))) (llen (fx- eol pos)))
+             (cond
+               ((and (fx= b0 97) (fx>= llen 7) (fx= (bytes-u56-at data pos) 9133022074140001))
+                (match (parse-ident data (fx+ pos 7) eol)
+                  ((res/Err m) (res/Err m)) ((res/Ok id) (commit-loop oid data nxt n tree parents id committer enc gpg extras))))
+               ((and (fx= b0 99) (fx>= llen 10) (fx= (bytes-u56-at data pos) 32779093454712675)
+                     (fx= (bytes-u32-at data (fx+ pos 6)) 544367988))
+                (match (parse-ident data (fx+ pos 10) eol)
+                  ((res/Err m) (res/Err m)) ((res/Ok id) (commit-loop oid data nxt n tree parents author id enc gpg extras))))
+               ((and (fx= b0 116) (fx>= llen 5) (fx= (bytes-u32-at data pos) 1701147252) (fx= (byte data (fx+ pos 4)) 32))
+                (if (fx> (len tree) 0) (res/Err "git: duplicate tree header in commit") (res/Err "git: invalid commit tree oid")))
+               ((and (fx= b0 112) (fx>= llen 7) (fx= (bytes-u56-at data pos) 9135216751960432)) (res/Err "git: invalid commit parent oid"))
+               (t (let ((sp (bytes-find-byte-in data pos eol 32)))
+                    (if (fx<= sp pos) (res/Err "git: malformed commit header line")
+                      (let ((klen (fx- sp pos)) (vstart (fx+ sp 1)))
+                        (cond
+                          ((and (fx= klen 8) (bytes-span-eq data pos "encoding"))
+                           (commit-loop oid data nxt n tree parents author committer (sub data vstart eol) gpg extras))
+                          ((and (fx= klen 6) (bytes-span-eq data pos "gpgsig"))
+                           (let ((pr (read-cont-lines data nxt n (strbuf-push-slice! (strbuf-new (fx+ (fx- eol vstart) 64)) data vstart eol))))
+                             (commit-loop oid data (cdr pr) n tree parents author committer enc (car pr) extras)))
+                          (t (let ((pr (read-cont-lines data nxt n (strbuf-push-slice! (strbuf-new (fx+ (fx- eol vstart) 32)) data vstart eol))))
+                               (commit-loop oid data (cdr pr) n tree parents author committer enc gpg
+                                            (cons (cons (sub data pos sp) (car pr)) extras))))))))))))))))
 
   ;; Parse raw commit payload bytes into a GitCommitData record.
   (def parse-commit ((oid str) (data str)) -> (res/Result GitCommitData str)
     (commit-loop oid data 0 (len data) "" nil nil nil "" "" nil))
 
-  ;; Scan only tree, parent OIDs, and committer timestamp from raw commit bytes (word-matched headers, 0-box OIDs/ts).
+  ;; Finalize lightweight GitCommitMeta once header scanning hits blank line or EOF.
+  (def- finish-cmeta ((oid str) (tree str) (parents (list str)) (has-ct bool) (ct i64)) -> (res/Result GitCommitMeta str)
+    (cond ((not (fx= (len tree) 20)) (res/Err "git: commit missing tree header"))
+          ((not has-ct) (res/Err "git: commit missing committer header"))
+          (t (res/Ok (make-gitcommitmeta oid tree (rev-if-many parents) ct)))))
+
+  ;; Scan only tree, parent OIDs, and committer timestamp (0-memchr blank/tree/parent + 1-memchr author skip!).
   (def- commit-meta-loop ((oid str) (data str) (pos i64) (n i64) (tree str) (parents (list str))
                           (has-ct bool) (ct i64)) -> (res/Result GitCommitMeta str)
     (if (fx>= pos n)
-      (cond
-        ((not (fx= (len tree) 20)) (res/Err "git: commit missing tree header"))
-        ((not has-ct) (res/Err "git: commit missing committer header"))
-        (t (res/Ok (make-gitcommitmeta oid tree (rev-if-many parents) ct))))
-      (let* ((nl (bytes-find-byte-in data pos n 10))
-             (eol (if (fx< nl 0) n nl))
-             (nxt (if (fx< nl 0) n (fx+ nl 1))))
-        (if (fx= eol pos)
-          (cond
-            ((not (fx= (len tree) 20)) (res/Err "git: commit missing tree header"))
-            ((not has-ct) (res/Err "git: commit missing committer header"))
-            (t (res/Ok (make-gitcommitmeta oid tree (rev-if-many parents) ct))))
-          (let ((llen (fx- eol pos)) (b0 (byte data pos)))
-            (cond
-              ((and (fx= b0 116) (fx>= llen 5) (fx= (bytes-u32-at data pos) 1701147252) (fx= (byte data (fx+ pos 4)) 32))
-               (cond ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
-                     ((not (fx= llen 45)) (res/Err "git: invalid commit tree oid"))
-                     (t (let ((toid (oid-from-hex-raw data (fx+ pos 5))))
-                          (if (fx= (len toid) 20)
-                            (commit-meta-loop oid data nxt n toid parents has-ct ct)
-                            (res/Err "git: invalid hex oid"))))))
-              ((and (fx= b0 112) (fx>= llen 7) (fx= (bytes-u56-at data pos) 9135216751960432))
-               (if (not (fx= llen 47))
-                 (res/Err "git: invalid commit parent oid")
-                 (let ((poid (oid-from-hex-raw data (fx+ pos 7))))
-                   (if (fx= (len poid) 20)
-                     (commit-meta-loop oid data nxt n tree (cons poid parents) has-ct ct)
-                     (res/Err "git: invalid hex oid")))))
-              ((and (fx= b0 99) (fx>= llen 10) (fx= (bytes-u56-at data pos) 32779093454712675)
-                    (fx= (bytes-u32-at data (fx+ pos 6)) 544367988))
-               (mv-let (ts err) (parse-ident-time-v data (fx+ pos 10) eol)
-                 (case err
-                   (0 (commit-meta-loop oid data nxt n tree parents t ts))
-                   (-1 (res/Err "git: missing '>' in committer"))
-                   (-2 (res/Err "git: missing '<' in committer"))
-                   (-3 (res/Err "git: missing timezone in committer"))
-                   (-4 (res/Err "git: empty timezone in committer"))
-                   (-5 (res/Err "git: empty ident timestamp"))
-                   (else (res/Err "git: invalid ident timestamp")))))
-              ((fx> (bytes-find-byte-in data pos eol 32) pos)
-               (commit-meta-loop oid data (skip-cont-lines data nxt n) n tree parents has-ct ct))
-              (t (res/Err "git: malformed commit header line"))))))))
+      (finish-cmeta oid tree parents has-ct ct)
+      (let ((b0 (byte data pos)))
+        (cond
+          ((fx= b0 10) (finish-cmeta oid tree parents has-ct ct))
+          ((hdr-tree45? data pos n b0)
+           (if (fx> (len tree) 0)
+             (res/Err "git: duplicate tree header in commit")
+             (let ((toid (oid-from-hex-raw data (fx+ pos 5))))
+               (cond
+                 ((fx= (len toid) 20)
+                  (commit-meta-loop oid data (if (fx< (fx+ pos 45) n) (fx+ pos 46) n) n toid parents has-ct ct))
+                 ((fx>= (bytes-find-byte-in data pos (fx+ pos 45) 10) 0)
+                  (res/Err "git: invalid commit tree oid"))
+                 (t (res/Err "git: invalid hex oid"))))))
+          ((hdr-parent47? data pos n b0)
+           (let ((poid (oid-from-hex-raw data (fx+ pos 7))))
+             (cond
+               ((fx= (len poid) 20)
+                (commit-meta-loop oid data (if (fx< (fx+ pos 47) n) (fx+ pos 48) n) n tree (cons poid parents) has-ct ct))
+               ((fx>= (bytes-find-byte-in data pos (fx+ pos 47) 10) 0)
+                (res/Err "git: invalid commit parent oid"))
+               (t (res/Err "git: invalid hex oid")))))
+          (t
+           (let* ((nl (bytes-find-byte-in data pos n 10)) (eol (if (fx< nl 0) n nl))
+                  (nxt (if (fx< nl 0) n (fx+ nl 1))) (llen (fx- eol pos)))
+             (cond
+               ((and (fx= b0 97) (fx>= llen 7) (fx= (bytes-u56-at data pos) 9133022074140001))
+                (commit-meta-loop oid data (if (and (fx< nxt n) (fx= (byte data nxt) 32)) (skip-cont-lines data nxt n) nxt)
+                                  n tree parents has-ct ct))
+               ((and (fx= b0 99) (fx>= llen 10) (fx= (bytes-u56-at data pos) 32779093454712675)
+                     (fx= (bytes-u32-at data (fx+ pos 6)) 544367988))
+                (mv-let (ts err) (parse-ident-time-v data (fx+ pos 10) eol)
+                  (case err
+                    (0 (commit-meta-loop oid data nxt n tree parents t ts))
+                    (-1 (res/Err "git: missing '>' in committer")) (-2 (res/Err "git: missing '<' in committer"))
+                    (-3 (res/Err "git: missing timezone in committer")) (-4 (res/Err "git: empty timezone in committer"))
+                    (-5 (res/Err "git: empty ident timestamp")) (else (res/Err "git: invalid ident timestamp")))))
+               ((and (fx= b0 116) (fx>= llen 5) (fx= (bytes-u32-at data pos) 1701147252) (fx= (byte data (fx+ pos 4)) 32))
+                (if (fx> (len tree) 0) (res/Err "git: duplicate tree header in commit") (res/Err "git: invalid commit tree oid")))
+               ((and (fx= b0 112) (fx>= llen 7) (fx= (bytes-u56-at data pos) 9135216751960432)) (res/Err "git: invalid commit parent oid"))
+               ((fx> (bytes-find-byte-in data pos eol 32) pos)
+                (commit-meta-loop oid data (if (and (fx< nxt n) (fx= (byte data nxt) 32)) (skip-cont-lines data nxt n) nxt)
+                                  n tree parents has-ct ct))
+               (t (res/Err "git: malformed commit header line")))))))))
 
   ;; Extract lightweight commit metadata (tree, parents, committer timestamp) without full header allocation.
   (def parse-commit-meta ((oid str) (data str)) -> (res/Result GitCommitMeta str)
@@ -783,36 +762,42 @@
            (cond ((fx= b 0) i) ((fx= b 47) -2) (t (tree-find-nul-no-slash data (fx+ i 1) n)))))
         (t -1))))
 
-  ;; Single bytes-u56-at fast mode matcher returning (values canon-mode space-pos mode-str), falling back to parse-octal-mode-v.
-  (def- parse-tree-mode-fast ((data str) (pos i64) (n i64)) -> (values i64 i64 str)
-    (if (fx<= (fx+ pos 7) n)
-      (let ((w7 (bytes-u56-at data pos)))
-        (cond
-          ((fx= w7 9064598106812465) (values 33188 (fx+ pos 6) "100644"))
-          ((fx= (fxand w7 281474976710655) 35391338983476) (values 16384 (fx+ pos 5) "040000"))
-          ((fx= w7 9065701930184753) (values 33261 (fx+ pos 6) "100755"))
-          (t (mv-let (m sp) (parse-octal-mode-v data pos n 0 0)
-               (if (fx< sp 0) (values m sp "")
-                 (let ((cm (canon-tree-mode m))) (values cm sp (tree-mode-format cm))))))))
+  ;; Fallback octal mode parser for symlinks/submodules/non-canonical modes (non-acyclic so -O2 keeps tree-loop tight).
+  (def- parse-tree-mode-slow ((data str) (pos i64) (n i64)) -> (values i64 i64 str)
+    (if (fx< n -1) (parse-tree-mode-slow data 0 0)
       (mv-let (m sp) (parse-octal-mode-v data pos n 0 0)
         (if (fx< sp 0) (values m sp "")
           (let ((cm (canon-tree-mode m))) (values cm sp (tree-mode-format cm)))))))
 
-  ;; Parse binary tree entries sequentially from pos while enforcing max-entries (1 u56 mode load + 16B SWAR NUL/'/' scan).
+  ;; Parse binary tree entries sequentially from pos: inline 1-word u56 mode match + inline 24B SWAR NUL/'/' scan (0 calls on <=24B names!).
   (def- tree-loop ((data str) (pos i64) (n i64) (cnt i64) (max-ents i64)
                    (acc (list GitTreeEntry))) -> (res/Result (list GitTreeEntry) str)
     (cond
       ((fx>= pos n) (res/Ok (reverse acc)))
       ((fx>= cnt max-ents) (res/Err "git: tree exceeds max-tree-entries"))
       (t
-       (mv-let (cmode sp mstr) (parse-tree-mode-fast data pos n)
+       (bind ((cmode i64) (sp i64) (mstr str))
+         (if (fx<= (fx+ pos 7) n)
+           (let ((w7 (bytes-u56-at data pos)))
+             (cond
+               ((fx= w7 9064598106812465) (values 33188 (fx+ pos 6) "100644"))
+               ((fx= (fxand w7 281474976710655) 35391338983476) (values 16384 (fx+ pos 5) "040000"))
+               ((fx= w7 9065701930184753) (values 33261 (fx+ pos 6) "100755"))
+               (t (parse-tree-mode-slow data pos n))))
+           (parse-tree-mode-slow data pos n))
          (if (fx< sp 0)
            (cond
              ((fx= cmode -1) (res/Err "git: truncated tree entry mode"))
              ((fx= cmode -2) (res/Err "git: empty tree entry mode"))
              (t (res/Err "git: invalid tree entry mode")))
            (let* ((name-start (fx+ sp 1))
-                  (nul (tree-find-nul-no-slash data name-start n)))
+                  (c01 72340172838076673) (c80 9259542123273814144) (c2f 3399988123389603631)
+                  (nul (if (fx<= (fx+ name-start 24) n)
+                         (swar-scan-word data name-start c01 c80 c2f
+                           (swar-scan-word data (fx+ name-start 8) c01 c80 c2f
+                             (swar-scan-word data (fx+ name-start 16) c01 c80 c2f
+                               (tree-find-nul-no-slash data (fx+ name-start 24) n))))
+                         (tree-find-nul-no-slash data name-start n))))
              (cond
                ((fx= nul -1) (res/Err "git: unterminated tree entry name"))
                ((fx= nul -2)
