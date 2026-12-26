@@ -337,7 +337,9 @@
     (xa-be-a64-emit-jump-to-bref src-bid def-bref next-bid air-fn ctx st)
     (let* ((arm (car arms))
            (key (xa-air-v-op-arg1 arm))
-           (bref (xa-air-v-op-arg2 arm))
+           (bjoin-m (at ctx 9))
+           (bref0 (xa-air-v-op-arg2 arm))
+           (bref (if (null bjoin-m) bref0 (xa-be-x64-resolve-bref bref0 bjoin-m 6)))
            (dst-bid (get (at ctx 7) (xa-air-v-op-arg1 bref)))
            (dst-lbl (xa-be-x64-block-label (at ctx 6) dst-bid))
            (data-map (at ctx 1))
@@ -536,6 +538,13 @@
                     (xa-be-a64-emit (xa-be-a64-mk-cond-br cc zreg tlbl))
                     (xa-be-a64-emit-edge-copies-movs fmovs fbref air-fn ctx))))
          (if (and (not (null next-bid)) (fx= fbid next-bid)) st1 (xa-be-a64-e2 'b flbl st1))))
+      ((and (not (null next-bid)) (fx= tbid next-bid) (not (fx= fbid next-bid)))
+       (let* ((lt-r (xa-be-a64-new-lbl ".Lbrt_" st)) (lt (car lt-r)))
+         (->> (cdr lt-r)
+           (xa-be-a64-emit (xa-be-a64-mk-cond-br cc zreg lt))
+           (xa-be-a64-emit-edge-copies-movs fmovs fbref air-fn ctx)
+           (xa-be-a64-e2 'b flbl) (xa-be-a64-e2 'lbl lt)
+           (xa-be-a64-emit-edge-copies-movs tmovs tbref air-fn ctx))))
       (t
        (let* ((lf-r (xa-be-a64-new-lbl ".Lbrf_" st))
               (lf (car lf-r))
@@ -574,13 +583,11 @@
          (fr-r (if fec-p (xa-be-a64-new-lbl ".Lff_" (cdr tr-r)) (cons flbl (cdr tr-r))))
          (f-edge (car fr-r))
          (s0 (cdr fr-r))
-         (s1 (if (equal pred "ueq")
-               (->> s0
-                 (xa-be-a64-e3 'bcond "eq" t-edge) (xa-be-a64-e3 'bcond "vs" t-edge)
-                 (xa-be-a64-e2 'b f-edge))
-               (->> s0
-                 (xa-be-a64-e3 'bcond "mi" t-edge) (xa-be-a64-e3 'bcond "gt" t-edge)
-                 (xa-be-a64-e2 'b f-edge))))
+         (f-ft-p (and (not tec-p) (or fec-p (and (not (null next-bid)) (fx= fbid next-bid)))))
+         (s1a (if (equal pred "ueq")
+                (->> s0 (xa-be-a64-e3 'bcond "eq" t-edge) (xa-be-a64-e3 'bcond "vs" t-edge))
+                (->> s0 (xa-be-a64-e3 'bcond "mi" t-edge) (xa-be-a64-e3 'bcond "gt" t-edge))))
+         (s1 (if f-ft-p s1a (xa-be-a64-e2 'b f-edge s1a)))
          (s2 (if tec-p
                (let ((st1 (->> s1
                             (xa-be-a64-e2 'lbl t-edge)

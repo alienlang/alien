@@ -1893,70 +1893,49 @@
 
 ;; Check whether any function-local `tbz`/`tbnz` exceeds +/-32 KiB during streaming function layout.
 (def- xa-be-a64-fn-has-oob-tbz-p (forms pos vbase ltbl fn-gtbl)
-  (if (null forms)
-    nil
-    (let* ((form (car forms))
-           (op (car form))
-           (sz (cond
-                 ((eq op 'zeros) (if (fx> (nth 1 form) 0) (xa-be-a64-align-up (nth 1 form) 4) 0))
-                 (t (xa-be-a64-form-size form pos)))))
+  (if (null forms) nil
+    (let* ((form (car forms)) (op (car form))
+           (sz (if (eq op 'zeros) (if (fx> (nth 1 form) 0) (xa-be-a64-align-up (nth 1 form) 4) 0)
+                 (xa-be-a64-form-size form pos))))
       (if (and (or (eq op 'tbz) (eq op 'tbnz))
-               (let* ((lbl (nth 3 form))
-                      (tbl (if (numberp lbl) ltbl fn-gtbl))
-                      (delta (- (xa-be-a64-lookup-lbl lbl tbl t) (+ vbase pos))))
+               (let* ((lbl (nth 3 form)) (delta (- (xa-be-a64-lookup-lbl lbl (if (numberp lbl) ltbl fn-gtbl) t) (+ vbase pos))))
                  (or (< delta -32768) (>= delta 32768))))
         t
         (xa-be-a64-fn-has-oob-tbz-p (cdr forms) (+ pos sz) vbase ltbl fn-gtbl)))))
 
 ;; Widen out-of-range function-local `bcond`/`cbz`/`cbnz`/`tbz`/`tbnz` to `*-far` in streaming assembly.
 (def- xa-be-a64-fn-widen-bcond-loop (forms pos vbase ltbl fn-gtbl changed acc)
-  (if (null forms)
-    (cons changed (reverse acc))
-    (let* ((form (car forms))
-           (op (car form))
-           (sz (cond
-                 ((eq op 'zeros) (if (fx> (nth 1 form) 0) (xa-be-a64-align-up (nth 1 form) 4) 0))
-                 (t (xa-be-a64-form-size form pos)))))
+  (if (null forms) (cons changed (reverse acc))
+    (let* ((form (car forms)) (op (car form))
+           (sz (if (eq op 'zeros) (if (fx> (nth 1 form) 0) (xa-be-a64-align-up (nth 1 form) 4) 0)
+                 (xa-be-a64-form-size form pos))))
       (cond
         ((or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz))
-         (let* ((lbl (nth 2 form))
-                (tbl (if (numberp lbl) ltbl fn-gtbl))
-                (tgt (xa-be-a64-lookup-lbl lbl tbl t))
-                (delta (- tgt (+ vbase pos))))
+         (let* ((lbl (nth 2 form)) (delta (- (xa-be-a64-lookup-lbl lbl (if (numberp lbl) ltbl fn-gtbl) t) (+ vbase pos))))
            (if (or (< delta -1048576) (>= delta 1048576))
-             (let ((far-op (case op (bcond 'bcond-far) (cbz 'cbz-far) (else 'cbnz-far))))
-               (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl t
-                 (xa-cl3 far-op (nth 1 form) lbl acc)))
+             (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl t
+               (xa-cl3 (case op (bcond 'bcond-far) (cbz 'cbz-far) (else 'cbnz-far)) (nth 1 form) lbl acc))
              (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl changed (cons form acc)))))
         ((or (eq op 'tbz) (eq op 'tbnz))
-         (let* ((lbl (nth 3 form))
-                (tbl (if (numberp lbl) ltbl fn-gtbl))
-                (tgt (xa-be-a64-lookup-lbl lbl tbl t))
-                (delta (- tgt (+ vbase pos))))
+         (let* ((lbl (nth 3 form)) (delta (- (xa-be-a64-lookup-lbl lbl (if (numberp lbl) ltbl fn-gtbl) t) (+ vbase pos))))
            (if (or (< delta -32768) (>= delta 32768))
-             (let ((far-op (if (eq op 'tbz) 'tbz-far 'tbnz-far)))
-               (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl t
-                 (xa-cl4 far-op (nth 1 form) (nth 2 form) lbl acc)))
+             (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl t
+               (xa-cl4 (if (eq op 'tbz) 'tbz-far 'tbnz-far) (nth 1 form) (nth 2 form) lbl acc))
              (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl changed (cons form acc)))))
         (t (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl changed (cons form acc)))))))
 
 ;; Run per-function layout + branch-widening fixpoint using split local/global label tables.
 (def xa-be-a64-fn-layout-fixpoint (forms start-pos vbase gtbl sdefs)
   (let* ((lay (xa-be-a64-fn-layout-loop forms start-pos vbase nil (map) gtbl sdefs))
-         (end-pos (nth 0 lay))
-         (ltbl (nth 1 lay))
-         (fn-gtbl (nth 2 lay))
-         (sdefs1 (nth 3 lay))
+         (end-pos (nth 0 lay)) (ltbl (nth 1 lay)) (fn-gtbl (nth 2 lay)) (sdefs1 (nth 3 lay))
          (span (- end-pos start-pos)))
     (cond
       ((< span 32768) (list end-pos ltbl fn-gtbl sdefs1 forms))
       ((and (< span 1048576) (not (xa-be-a64-fn-has-oob-tbz-p forms start-pos vbase ltbl fn-gtbl)))
        (list end-pos ltbl fn-gtbl sdefs1 forms))
-      (t
-       (let ((wr (xa-be-a64-fn-widen-bcond-loop forms start-pos vbase ltbl fn-gtbl nil nil)))
-         (if (car wr)
-           (xa-be-a64-fn-layout-fixpoint (cdr wr) start-pos vbase gtbl sdefs)
-           (list end-pos ltbl fn-gtbl sdefs1 forms)))))))
+      (t (let ((wr (xa-be-a64-fn-widen-bcond-loop forms start-pos vbase ltbl fn-gtbl nil nil)))
+           (if (car wr) (xa-be-a64-fn-layout-fixpoint (cdr wr) start-pos vbase gtbl sdefs)
+             (list end-pos ltbl fn-gtbl sdefs1 forms)))))))
 
 ;; Encode a `B`/`BL` immediately when its target is already known (supporting dense numeric `ltbl`), else `'b26` reloc.
 (def xa-be-a64-fn-enc-rel-br (base lbl pc-vaddr ltbl gtbl widx acc rels)
@@ -2290,7 +2269,7 @@
   (case kind
     (qs-chk 3)
     ((adrp2 adrp2-off adrp2-add adrp2-add-off adrp2-ldr adrp2-ldr-off adrp2-str adrp2-str-off) 2)
-    ((b26 adr21 adr21-add adr21-off ldr19 br19 br19-off) 1)
+    ((b26 adr21 adr21-add adr21-off ldr19 br19 br19-off tbz14 tbz14-off) 1)
     (else 0)))
 
 ;; Index chunk `rels` into `#(rm occ am)` (recording `'align-mark` barriers), or `nil` on overlap/OOB.
@@ -2358,31 +2337,48 @@
 
 ;; Decode unrelocated PC-relative target word index (`-1` non-PC-rel, `-2` bail if outside 8-word re-pad margin).
 (def- xa-be-a64-ec-pcrel-tgt ((w i64) (i i64)) -> i64
-  (cond
-    ((fx= (fxand w 2080374784) 335544320)
-     (let* ((v (fxand w 67108863)) (d (if (fx>= v 33554432) (fx- v 67108864) v)))
-       (if (and (fx>= d -33554424) (fx<= d 33554423)) (fx+ i d) -2)))
-    ((or (fx= (fxand w 4278190080) 1409286144) (fx= (fxand w 2113929216) 872415232))
-     (let* ((v (fxand (fxshr w 5) 524287)) (d (if (fx>= v 262144) (fx- v 524288) v)))
-       (if (and (fx>= d -262136) (fx<= d 262135)) (fx+ i d) -2)))
-    ((fx= (fxand w 2113929216) 905969664)
-     (let* ((v (fxand (fxshr w 5) 16383)) (d (if (fx>= v 8192) (fx- v 16384) v)))
-       (if (and (fx>= d -8184) (fx<= d 8183)) (fx+ i d) -2)))
-    ((fx= (fxand w 989855744) 402653184) -2)
-    ((fx= (fxand w 520093696) 268435456)
-     (if (not (fx= (fxand w 2147483648) 0)) -2
-       (let* ((v (fxor (fxshl (fxand (fxshr w 5) 524287) 2) (fxand (fxshr w 29) 3)))
-              (s21 (if (fx>= v 1048576) (fx- v 2097152) v)) (d (fxshr s21 2)))
-         (if (and (fx= (fxand s21 3) 0) (fx>= d -262136) (fx<= d 262135)) (fx+ i d) -2))))
-    (t -1)))
+  (let ((t28 (fxand w 469762048)))
+    (cond
+      ((or (fx< t28 268435456) (fx= t28 469762048)) -1)
+      ((fx= (fxand w 2080374784) 335544320)
+       (let* ((v (fxand w 67108863)) (d (if (fx>= v 33554432) (fx- v 67108864) v)))
+         (if (and (fx>= d -33554424) (fx<= d 33554423)) (fx+ i d) -2)))
+      ((or (fx= (fxand w 4278190080) 1409286144) (fx= (fxand w 2113929216) 872415232))
+       (let* ((v (fxand (fxshr w 5) 524287)) (d (if (fx>= v 262144) (fx- v 524288) v)))
+         (if (and (fx>= d -262136) (fx<= d 262135)) (fx+ i d) -2)))
+      ((fx= (fxand w 2113929216) 905969664)
+       (let* ((v (fxand (fxshr w 5) 16383)) (d (if (fx>= v 8192) (fx- v 16384) v)))
+         (if (and (fx>= d -8184) (fx<= d 8183)) (fx+ i d) -2)))
+      ((fx= (fxand w 989855744) 402653184) -2)
+      ((fx= (fxand w 520093696) 268435456)
+       (if (not (fx= (fxand w 2147483648) 0)) -2
+         (let* ((v (fxor (fxshl (fxand (fxshr w 5) 524287) 2) (fxand (fxshr w 29) 3)))
+                (s21 (if (fx>= v 1048576) (fx- v 2097152) v)) (d (fxshr s21 2)))
+           (if (and (fx= (fxand s21 3) 0) (fx>= d -262136) (fx<= d 262135)) (fx+ i d) -2))))
+      (t -1))))
 
-;; Scan unrelocated words of `pvec` into `!map` `ban` (sentinel `-1` on unrelocated `ADRP`/`LDR-lit`/near-limit/OOB).
-(def- xa-be-a64-ec-scan-brs (pvec (i i64) (n i64) rm occ (ban !map)) -> !map
-  (cond ((fx>= i n) ban) ((or (has rm i) (has occ i)) (xa-be-a64-ec-scan-brs pvec (fx+ i 1) n rm occ ban))
-        (t (let ((tg (xa-be-a64-ec-pcrel-tgt (fxand (i64-vec-ref pvec i) 4294967295) i)))
-             (cond ((fx= tg -1) (xa-be-a64-ec-scan-brs pvec (fx+ i 1) n rm occ ban))
-                   ((or (fx= tg -2) (fx< tg 0) (fx>= tg n)) (put ban -1 t))
-                   (t (xa-be-a64-ec-scan-brs pvec (fx+ i 1) n rm occ (put ban tg t))))))))
+;; Scan unrelocated words of `pvec` into `(cons ban vred)` (redirecting `b`/`bcond`/`cbz`/`cbnz` past `b26` veneers).
+(def- xa-be-a64-ec-scan-brs ((i i64) (n i64) ctx (ban !map) (vred !map))
+  (if (fx>= i n) (cons ban vred)
+    (let ((pvec (at ctx 0)) (rm (at ctx 1)) (occ (at ctx 2)))
+      (if (or (has rm i) (and occ (has occ i))) (xa-be-a64-ec-scan-brs (fx+ i 1) n ctx ban vred)
+        (let* ((w (fxand (i64-vec-ref pvec i) 4294967295)) (tg (xa-be-a64-ec-pcrel-tgt w i)))
+          (cond
+            ((fx= tg -1) (xa-be-a64-ec-scan-brs (fx+ i 1) n ctx ban vred))
+            ((or (fx= tg -2) (fx< tg 0) (fx>= tg n)) (cons (put ban -1 t) vred))
+            (t (let* ((r-tg (if (and (not (fx= tg (fx+ i 1))) (not (fx= tg (fx+ i 2))) (has rm tg)) (get rm tg) nil))
+                      (tbl3 (if (null r-tg) nil (at ctx 4)))
+                      (ok-v (and (not (null r-tg)) (eq (nth 0 r-tg) 'b26) (fx= (nth 3 r-tg) 335544320) (has tbl3 (nth 2 r-tg))))
+                      (vlbl (if ok-v (nth 2 r-tg) nil))
+                      (vd (if ok-v (- (car (get tbl3 vlbl)) (+ (at ctx 3) (fx* i 4))) 0))
+                      (vrel (cond ((not ok-v) nil)
+                                  ((fx= (fxand w 4227858432) 335544320) (list 'b26 vlbl 335544320))
+                                  ((and (or (and (fx= (fxand w 4278190096) 1409286144) (fx< (fxand w 15) 14))
+                                            (fx= (fxand w 2113929216) 872415232)) (>= vd -978944) (< vd 978944))
+                                   (list 'br19 vlbl (fxand w 4278190111)))
+                                  (t nil))))
+                 (if (not (null vrel)) (xa-be-a64-ec-scan-brs (fx+ i 1) n ctx ban (put vred i vrel))
+                   (xa-be-a64-ec-scan-brs (fx+ i 1) n ctx (put ban tg t) vred))))))))))
 
 ;; Re-encode unrelocated PC-relative instruction `w` from old index `oi` to `ni` via `o2n`, failing closed on overflow.
 (def- xa-be-a64-ec-reenc-pcrel ((w i64) (oi i64) (ni i64) o2n) -> i64
@@ -2427,7 +2423,7 @@
                (not (fx= (fxand (fxshr wk 5) 31) rd)) (not (fx= (fxand (fxshr wk 16) 31) rd))) t)
          (t nil))))))
 
-;; Try fusing two adjacent unrelocated words `(w0, w1)` into 1 word (`STR/STUR+STR/STUR->STP`, `LDR+LDR->LDP`, `MOVZ+ASRV->ASR`).
+;; Try fusing two adjacent unrelocated words `(w0, w1)` into 1 word (`STR/STUR/LDR/LDUR->STP/LDP`, `MOVZ+SHV->imm`).
 (def- xa-be-a64-ec-pair-w ((w0 i64) (w1 i64) (i i64) (n i64) pvec rm) -> i64
   (let ((op0 (fxand w0 4290772992)) (op1 (fxand w1 4290772992)))
     (cond
@@ -2442,24 +2438,32 @@
                   (fx< t1 31) (fx< t2 31) (not (fx= t1 t2)) (not (fx= t1 rn))
                   (not (fx= t1 29)) (not (fx= t1 30)) (not (fx= t2 29)) (not (fx= t2 30)))
            (fxor 2839543808 (fxor (fxshl im0 15) (fxor (fxshl t2 10) (fxor (fxshl rn 5) t1)))) -1)))
-      ((and (fx= (fxand w0 4292873216) 4160749568) (fx= (fxand w1 4292873216) 4160749568))
-       (let* ((rn (fxand (fxshr w0 5) 31)) (t1 (fxand w0 31)) (t2 (fxand w1 31))
+      ((let ((m0 (fxand w0 4292873216))) (and (or (fx= m0 4160749568) (fx= m0 4164943872)) (fx= (fxand w1 4292873216) m0)))
+       (let* ((ld-p (fx= (fxand w0 4292873216) 4164943872)) (base (if ld-p 2839543808 2835349504))
+              (rn (fxand (fxshr w0 5) 31)) (t1 (fxand w0 31)) (t2 (fxand w1 31))
               (u0 (fxand (fxshr w0 12) 511)) (s0 (if (fx>= u0 256) (fx- u0 512) u0))
               (u1 (fxand (fxshr w1 12) 511)) (s1 (if (fx>= u1 256) (fx- u1 512) u1)))
          (if (and (fx= rn (fxand (fxshr w1 5) 31)) (fx= (fxand s0 7) 0)
-                  (not (fx= t1 29)) (not (fx= t1 30)) (not (fx= t2 29)) (not (fx= t2 30)))
+                  (not (fx= t1 29)) (not (fx= t1 30)) (not (fx= t2 29)) (not (fx= t2 30))
+                  (or (not ld-p) (and (fx< t1 31) (fx< t2 31) (not (fx= t1 t2)) (not (fx= t1 rn)))))
            (cond
              ((and (fx= s1 (fx- s0 8)) (fx>= s1 -512) (fx<= s1 504))
-              (fxor 2835349504 (fxor (fxshl (fxand (fxshr s1 3) 127) 15) (fxor (fxshl t1 10) (fxor (fxshl rn 5) t2)))))
+              (fxor base (fxor (fxshl (fxand (fxshr s1 3) 127) 15) (fxor (fxshl t1 10) (fxor (fxshl rn 5) t2)))))
              ((and (fx= s1 (fx+ s0 8)) (fx>= s0 -512) (fx<= s0 504))
-              (fxor 2835349504 (fxor (fxshl (fxand (fxshr s0 3) 127) 15) (fxor (fxshl t2 10) (fxor (fxshl rn 5) t1)))))
+              (fxor base (fxor (fxshl (fxand (fxshr s0 3) 127) 15) (fxor (fxshl t2 10) (fxor (fxshl rn 5) t1)))))
              (t -1))
            -1)))
-      ((and (fx= (fxand w0 4292870144) 3531603968) (fx= (fxand w1 4292934656) 2596284416))
-       (let ((rd (fxand w0 31)) (k (fxand (fxshr w0 5) 65535)) (dst (fxand w1 31)) (rn (fxand (fxshr w1 5) 31)))
+      ((and (fx= (fxand w0 4292870144) 3531603968) (fx= (fxand w1 4292931584) 2596282368))
+       (let ((rd (fxand w0 31)) (k (fxand (fxshr w0 5) 65535)) (dst (fxand w1 31)) (rn (fxand (fxshr w1 5) 31))
+             (shk (fxand (fxshr w1 10) 3)))
          (if (and (fx>= k 1) (fx<= k 63) (fx= (fxand (fxshr w1 16) 31) rd) (not (fx= rn rd))
                   (or (fx= dst rd) (xa-be-a64-ec-rd-dead-p rd (fx+ i 2) n pvec rm 4)))
-           (fxor 2470509568 (fxor (fxshl k 16) (fxor (fxshl rn 5) dst))) -1)))
+           (case shk
+             (0 (fxor 3544186880 (fxor (fxshl (fx- 64 k) 16) (fxor (fxshl (fx- 63 k) 10) (fxor (fxshl rn 5) dst)))))
+             (1 (fxor 3544251392 (fxor (fxshl k 16) (fxor (fxshl rn 5) dst))))
+             (2 (fxor 2470509568 (fxor (fxshl k 16) (fxor (fxshl rn 5) dst))))
+             (else (fxor 2478833664 (fxor (fxshl rn 16) (fxor (fxshl k 10) (fxor (fxshl rn 5) dst))))))
+           -1)))
       (t -1))))
 
 ;; True when `LDR Xrt, [Xrd, #0]` at `k` (`rt <= 30`) can fold into `ldr19` with `rd` dead afterward; returns `rt` or `-1`.
@@ -2507,62 +2511,70 @@
       (t (list sz sz (list rk nw lbl ex))))))
 
 ;; Plan exact compaction edits over chunk `pvec[i..n)` into `(list nw o2n kw ksrc rels-rev)` preserving `am` alignments.
-(def- xa-be-a64-ec-plan ((i i64) (nw i64) (n i64) pvec rm am ban cvbase0 cend0-va tbl3 qs-set (o2n !i64-vec) (kw !i64-vec) (ksrc !i64-vec) rels-rev)
-  (cond
-    ((fx>= i n) (list nw (i64-vec-set o2n n nw) kw ksrc rels-rev))
-    ((and (has am i) (let ((e (get am i))) (or (fx> (car e) 0) (not (fx= (fxand nw (fx- (cdr e) 1)) 0)))))
-     (let* ((e (get am i)) (opad (car e)) (alw (cdr e))
-            (nw1 (fxand (fx+ nw (fx- alw 1)) (fx- 0 alw)))
-            ((o1 !i64-vec) (if (fx> opad 0) (xa-be-a64-ec-fill-o2n (fx+ i 1) (fx+ i opad) nw1 (i64-vec-set o2n i nw)) o2n)))
-       (xa-be-a64-ec-plan (fx+ i opad) nw1 n pvec rm am ban cvbase0 cend0-va tbl3 qs-set
-         o1 (xa-be-a64-ec-fill-nop nw nw1 kw) ksrc rels-rev)))
-    ((has rm i)
-     (let* ((st (xa-be-a64-ec-rel-step (get rm i) i nw n pvec rm ban cvbase0 cend0-va tbl3 qs-set))
-            (di (nth 0 st)) (dnw (nth 1 st)) (nr (nth 2 st))
-            ((o1 !i64-vec) (cond ((fx= di 1) (i64-vec-set o2n i nw))
-                                 ((fx= di 2) (i64-vec-set (i64-vec-set o2n i nw) (fx+ i 1) (if (fx= dnw 2) (fx+ nw 1) nw)))
-                                 (t (i64-vec-set (i64-vec-set (i64-vec-set o2n i nw) (fx+ i 1) (if (fx= dnw 3) (fx+ nw 1) nw))
-                                      (fx+ i 2) (if (fx= dnw 3) (fx+ nw 2) nw)))))
-            ((k1 !i64-vec) (cond ((fx= dnw 1) (i64-vec-set kw nw 0))
-                                 ((fx= dnw 2) (i64-vec-set (i64-vec-set kw nw 0) (fx+ nw 1) 0))
-                                 (t (i64-vec-set (i64-vec-set (i64-vec-set kw nw (fxand (i64-vec-ref pvec i) 4294967295))
-                                                   (fx+ nw 1) 0) (fx+ nw 2) (fxand (i64-vec-ref pvec (fx+ i 2)) 4294967295))))))
-       (xa-be-a64-ec-plan (fx+ i di) (fx+ nw dnw) n pvec rm am ban cvbase0 cend0-va tbl3 qs-set
-         o1 k1 (i64-vec-set ksrc nw i) (cons nr rels-rev))))
-    (t
-     (let* ((w0 (fxand (i64-vec-ref pvec i) 4294967295))
-            (inv-br (if (and (fx< (fx+ i 1) n) (not (has ban (fx+ i 1))))
-                      (cond ((and (fx= (fxand w0 4294967280) 1409286208) (fx< (fxand w0 15) 14))
-                             (fxor 1409286144 (fxxor (fxand w0 15) 1)))
-                            ((fx= (fxand w0 4278190048) 3019898944) (fxxor w0 16777280))
-                            (t -1)) -1))
-            (br-rel
-              (cond
-                ((fx< inv-br 0) nil)
-                ((has rm (fx+ i 1))
-                 (let ((r1 (get rm (fx+ i 1))))
-                   (if (and (eq (nth 0 r1) 'b26) (fx= (nth 3 r1) 335544320)
-                            (let ((d0 (- (xa-be-a64-lookup-lbl (nth 2 r1) tbl3 t) (+ cvbase0 (fx* i 4)))))
-                              (and (>= d0 -1048544) (< d0 1048544))))
-                     (list 'br19 nw (nth 2 r1) inv-br) nil)))
-                (t
-                 (let ((w1 (fxand (i64-vec-ref pvec (fx+ i 1)) 4294967295)))
-                   (if (fx= (fxand w1 4227858432) 335544320)
-                     (let* ((tg (xa-be-a64-ec-pcrel-tgt w1 (fx+ i 1))) (dw (fx- tg i)))
-                       (if (and (fx>= tg 0) (fx< tg n) (fx>= dw -262136) (fx< dw 262136))
-                         (list 'br19-off nw (fxshl tg 2) inv-br) nil))
-                     nil))))))
-       (if (not (null br-rel))
-         (xa-be-a64-ec-plan (fx+ i 2) (fx+ nw 1) n pvec rm am ban cvbase0 cend0-va tbl3 qs-set
-           (i64-vec-set (i64-vec-set o2n i nw) (fx+ i 1) nw)
-           (i64-vec-set kw nw 0) (i64-vec-set ksrc nw i) (cons br-rel rels-rev))
-         (let ((pw (if (and (fx< (fx+ i 1) n) (not (has ban (fx+ i 1))) (not (has rm (fx+ i 1))))
-                     (xa-be-a64-ec-pair-w w0 (fxand (i64-vec-ref pvec (fx+ i 1)) 4294967295) i n pvec rm) -1)))
-           (if (fx>= pw 0)
-             (xa-be-a64-ec-plan (fx+ i 2) (fx+ nw 1) n pvec rm am ban cvbase0 cend0-va tbl3 qs-set
-               (i64-vec-set (i64-vec-set o2n i nw) (fx+ i 1) nw) (i64-vec-set kw nw pw) (i64-vec-set ksrc nw i) rels-rev)
-             (xa-be-a64-ec-plan (fx+ i 1) (fx+ nw 1) n pvec rm am ban cvbase0 cend0-va tbl3 qs-set
-               (i64-vec-set o2n i nw) (i64-vec-set kw nw -1) (i64-vec-set ksrc nw i) rels-rev))))))))
+(def- xa-be-a64-ec-plan ((i i64) (nw i64) (n i64) ctx (o2n !i64-vec) (kw !i64-vec) (ksrc !i64-vec) rels-rev)
+  (if (fx>= i n) (list nw (i64-vec-set o2n n nw) kw ksrc rels-rev)
+    (let ((pvec (at ctx 0)) (rm (at ctx 1)) (am (at ctx 2)))
+      (cond
+        ((and am (has am i) (let ((e (get am i))) (or (fx> (car e) 0) (not (fx= (fxand nw (fx- (cdr e) 1)) 0)))))
+         (let* ((e (get am i)) (opad (car e)) (alw (cdr e))
+                (nw1 (fxand (fx+ nw (fx- alw 1)) (fx- 0 alw)))
+                ((o1 !i64-vec) (if (fx> opad 0) (xa-be-a64-ec-fill-o2n (fx+ i 1) (fx+ i opad) nw1 (i64-vec-set o2n i nw)) o2n)))
+           (xa-be-a64-ec-plan (fx+ i opad) nw1 n ctx o1 (xa-be-a64-ec-fill-nop nw nw1 kw) ksrc rels-rev)))
+        ((has rm i)
+         (let* ((st (xa-be-a64-ec-rel-step (get rm i) i nw n pvec rm (at ctx 3) (at ctx 5) (at ctx 6) (at ctx 7) (at ctx 8)))
+                (di (nth 0 st)) (dnw (nth 1 st)) (nr (nth 2 st))
+                ((o1 !i64-vec) (cond ((fx= di 1) (i64-vec-set o2n i nw))
+                                     ((fx= di 2) (i64-vec-set (i64-vec-set o2n i nw) (fx+ i 1) (if (fx= dnw 2) (fx+ nw 1) nw)))
+                                     (t (i64-vec-set (i64-vec-set (i64-vec-set o2n i nw) (fx+ i 1) (if (fx= dnw 3) (fx+ nw 1) nw))
+                                          (fx+ i 2) (if (fx= dnw 3) (fx+ nw 2) nw)))))
+                ((k1 !i64-vec) (cond ((fx= dnw 1) (i64-vec-set kw nw 0))
+                                     ((fx= dnw 2) (i64-vec-set (i64-vec-set kw nw 0) (fx+ nw 1) 0))
+                                     (t (i64-vec-set (i64-vec-set (i64-vec-set kw nw (fxand (i64-vec-ref pvec i) 4294967295))
+                                                       (fx+ nw 1) 0) (fx+ nw 2) (fxand (i64-vec-ref pvec (fx+ i 2)) 4294967295))))))
+           (xa-be-a64-ec-plan (fx+ i di) (fx+ nw dnw) n ctx o1 k1 (i64-vec-set ksrc nw i) (cons nr rels-rev))))
+        (t
+         (let* ((w0 (fxand (i64-vec-ref pvec i) 4294967295)) (ban (at ctx 3)) (vred (at ctx 4)) (i1 (fx+ i 1))
+                (br-rel
+                  (if (and (fx= (fxand w0 524256) 64) (fx< i1 n) (not (has ban i1)))
+                    (let* ((is-tbz (fx= (fxand w0 2114453472) 905969728))
+                           (inv-br (cond (is-tbz (fxxor w0 16777280))
+                                         ((and (fx= (fxand w0 4294967280) 1409286208) (fx< (fxand w0 15) 14)) (fxor 1409286144 (fxxor (fxand w0 15) 1)))
+                                         ((fx= (fxand w0 4278190048) 3019898944) (fxxor w0 16777280))
+                                         (t -1)))
+                           (lim (if is-tbz 32704 1048544)))
+                      (cond
+                        ((fx< inv-br 0) nil)
+                        ((has rm i1)
+                         (let ((r1 (get rm i1)))
+                           (if (and (eq (nth 0 r1) 'b26) (fx= (nth 3 r1) 335544320)
+                                    (let ((d0 (- (xa-be-a64-lookup-lbl (nth 2 r1) (at ctx 7) t) (+ (at ctx 5) (fx* i 4)))))
+                                      (and (>= d0 (- 0 lim)) (< d0 lim))))
+                             (list (if is-tbz 'tbz14 'br19) nw (nth 2 r1) inv-br) nil)))
+                        ((and vred (has vred i1))
+                         (let ((vr (get vred i1)))
+                           (if (and (eq (nth 0 vr) 'b26)
+                                    (let ((d0 (- (xa-be-a64-lookup-lbl (nth 1 vr) (at ctx 7) t) (+ (at ctx 5) (fx* i 4)))))
+                                      (and (>= d0 (- 0 lim)) (< d0 lim))))
+                             (list (if is-tbz 'tbz14 'br19) nw (nth 1 vr) inv-br) nil)))
+                        (t (let ((w1 (fxand (i64-vec-ref pvec i1) 4294967295)) (wlim (if is-tbz 8176 262136)))
+                             (if (fx= (fxand w1 4227858432) 335544320)
+                               (let* ((tg (xa-be-a64-ec-pcrel-tgt w1 i1)) (dw (fx- tg i)))
+                                 (if (and (fx>= tg 0) (fx< tg n) (fx>= dw (fx- 0 wlim)) (fx< dw wlim))
+                                   (list (if is-tbz 'tbz14-off 'br19-off) nw (fxshl tg 2) inv-br) nil)) nil)))))
+                    nil)))
+           (cond
+             ((not (null br-rel))
+              (xa-be-a64-ec-plan (fx+ i 2) (fx+ nw 1) n ctx (i64-vec-set (i64-vec-set o2n i nw) i1 nw) (i64-vec-set kw nw 0) (i64-vec-set ksrc nw i) (cons br-rel rels-rev)))
+             ((and vred (has vred i))
+              (let ((vr (get vred i)))
+                (xa-be-a64-ec-plan i1 (fx+ nw 1) n ctx (i64-vec-set o2n i nw) (i64-vec-set kw nw 0) (i64-vec-set ksrc nw i) (cons (list (nth 0 vr) nw (nth 1 vr) (nth 2 vr)) rels-rev))))
+             (t
+              (let ((pw (if (and (or (fx= (fxand w0 4261412864) 4160749568) (fx= (fxand w0 4292870144) 3531603968))
+                                 (fx< i1 n) (not (has ban i1)) (not (has rm i1)))
+                          (xa-be-a64-ec-pair-w w0 (fxand (i64-vec-ref pvec i1) 4294967295) i n pvec rm) -1)))
+                (if (fx>= pw 0)
+                  (xa-be-a64-ec-plan (fx+ i 2) (fx+ nw 1) n ctx (i64-vec-set (i64-vec-set o2n i nw) i1 nw) (i64-vec-set kw nw pw) (i64-vec-set ksrc nw i) rels-rev)
+                  (xa-be-a64-ec-plan i1 (fx+ nw 1) n ctx (i64-vec-set o2n i nw) (i64-vec-set kw nw -1) (i64-vec-set ksrc nw i) rels-rev)))))))))))
 
 ;; Materialize compacted `pvec` (re-encoding intra-chunk PC-relative words via `o2n` and padding tail to 32B with NOPs).
 (def- xa-be-a64-ec-build-pvec ((k i64) (nw i64) (pad-n i64) pvec kw ksrc o2n (out !i64-vec)) -> !i64-vec
@@ -2578,7 +2590,7 @@
   (if (null rels-rev) acc
     (let* ((r (car rels-rev)) (k (nth 0 r)))
       (xa-be-a64-ec-remap-rels (cdr rels-rev) o2n
-        (cons (if (or (eq k 'adr21-off) (eq k 'br19-off) (eq k 'adrp2-off) (eq k 'adrp2-add-off) (eq k 'adrp2-ldr-off) (eq k 'adrp2-str-off))
+        (cons (if (or (eq k 'adr21-off) (eq k 'br19-off) (eq k 'tbz14-off) (eq k 'adrp2-off) (eq k 'adrp2-add-off) (eq k 'adrp2-ldr-off) (eq k 'adrp2-str-off))
                 (list k (nth 1 r) (fxshl (i64-vec-ref o2n (fxshr (nth 2 r) 2)) 2) (nth 3 r)) r) acc)))))
 
 ;; Remap chunk `sdefs` byte offsets through `o2n`.
@@ -2607,13 +2619,16 @@
         (if (null ir) (cons nil ch)
           (let* ((rm (at ir 0)) (occ (at ir 1)) (am (at ir 2))
                  ((b1 !map) (xa-be-a64-ec-ban-sdefs sdefs n (xa-be-a64-ec-ban-offs rels (map))))
-                 (b2 (if (has b1 -1) b1 (xa-be-a64-ec-scan-brs pvec 0 n rm occ b1)))
+                 (sctx (vec pvec rm (if (fx> (map-len occ) 0) occ nil) cvbase0 tbl3))
+                 (bv (if (has b1 -1) (cons b1 (map)) (xa-be-a64-ec-scan-brs 0 n sctx b1 (map))))
+                 (b2 (car bv)) (vred0 (cdr bv)) (vred (if (fx> (map-len vred0) 0) vred0 nil))
                  (ban (if (has b2 -1) b2 (xa-be-a64-ec-chk-am (map-keys am) am pvec rm occ b2))))
             (if (has ban -1) (cons nil ch)
-              (let* ((pl (xa-be-a64-ec-plan 0 0 n pvec rm am ban cvbase0 cend0-va tbl3 qs-set
+              (let* ((pctx (vec pvec rm (if (fx> (map-len am) 0) am nil) ban vred cvbase0 cend0-va tbl3 qs-set))
+                     (pl (xa-be-a64-ec-plan 0 0 n pctx
                            (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) (i64-vec-make n -1) nil))
                      (nw0 (nth 0 pl)))
-                (if (fx>= nw0 n) (cons nil ch)
+                (if (and (fx>= nw0 n) (null vred)) (cons nil ch)
                   (let* ((o2n (nth 1 pl)) (kw (nth 2 pl)) (ksrc (nth 3 pl))
                          (msw (xa-be-a64-ec-max-sdef sdefs 0))
                          (nw1 (xa-be-a64-ec-trim-tail nw0 pvec kw ksrc rm ban msw))
@@ -2694,6 +2709,12 @@
              ((or (eq kind 'adr21) (eq kind 'adr21-add) (eq kind 'br19))
               (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
                 (cons (xa-pk-u32 (xa-be-a64-p3-resolve-short-rel kind lbl extra pc tbl3 qs-set)) (cons widx racc))))
+             ((or (eq kind 'tbz14) (eq kind 'tbz14-off))
+              (let ((d (- (if (eq kind 'tbz14-off) (+ cvbase lbl) (xa-be-a64-lookup-lbl lbl tbl3 t)) pc)))
+                (if (and (>= d -32768) (< d 32768) (fx= (fxand d 3) 0))
+                  (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
+                    (cons (xa-pk-u32 (fxor extra (fxshl (fxand (fxshr d 2) 16383) 5))) (cons widx racc)))
+                  (error (cat "AArch64 br19 out of range: " (str lbl))))))
              ((or (eq kind 'adr21-off) (eq kind 'br19-off))
               (let* ((d (- (+ cvbase lbl) pc))
                      (w (cond ((eq kind 'adr21-off) (xa-be-a64-elf-adr-w extra d lbl))

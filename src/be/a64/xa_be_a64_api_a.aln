@@ -33,7 +33,8 @@
            cur))
         ((or (eq op 'sub-i) (eq op 'subs-i))
          (if (equal (nth 2 ins) 29)
-           (if (and (xa-be-a64-chk-fx-p (nth 3 ins)) (fx>= (fx- 0 (nth 3 ins)) limit0)) cur 'bail)
+           (if (and (xa-be-a64-chk-fx-p (nth 3 ins)) (fx>= (fx- 0 (nth 3 ins)) limit0))
+             (let ((d (fx- 0 (nth 3 ins)))) (if (fx< d cur) d cur)) 'bail)
            cur))
         ((or (eq op 'sub-i12) (eq op 'subs-i12)) (if (equal (nth 2 ins) 29) 'bail cur))
         ((or (eq op 'sub-r) (eq op 'add-r) (eq op 'adds-r) (eq op 'subs-r)
@@ -81,7 +82,11 @@
             (fx< (xa-be-a64-fr-alloca-base fr) 0) (fx> (xa-be-a64-fr-tier2-out-bytes fr) 0)
             (null pos-prof) (fx> old-tot 4095))
       ir-list
-      (let* ((limit0 (fx- 0 pos-prof)) (min-off (xa-be-a64-ir-min-fp-off ir-list limit0 limit0)))
+      (let* ((limit0 (fx- 0 pos-prof))
+             (floor0 (cond ((or (not (null (xa-be-a64-fr-prof-fid fr))) (xa-be-a64-fr-has-simd fr)) limit0)
+                           ((xa-be-a64-fr-counted-p fr) (fx- -8 (fx* 8 (xa-be-a64-fr-n-tot fr))))
+                           (t -8)))
+             (min-off (xa-be-a64-ir-min-fp-off ir-list floor0 limit0)))
         (if (eq min-off 'bail)
           ir-list
           (let ((new-tot (xa-be-a64-align-up (fx- 0 min-off) 16)))
@@ -2821,18 +2826,26 @@
                   ((and (or (eq op 'tbnz) (eq op 'tbnz-far)) (has redir (nth 3 ins))) (list 'tbnz (nth 1 ins) (nth 2 ins) (get redir (nth 3 ins))))
                   (t ins))))
        (xa-be-a64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m repl-m (cons ni a0))))))
-;; Return index of cold/latch-stub terminator (`b`/`b-far` local, `ret`, `brk`) in `iv[i..lim)` allowing `bl`/local cbr.
-;; Explicitly checks `dtl-cbr-tgt` so `allow-cbr = nil` (`>= 32 KiB` fns) and 14-bit `tbz`/`tbnz` always fail closed.
-(def- xa-be-a64-csb-find-end ((iv vec) (i i64) (lim i64) allow-cbr) -> i64
+;; True when `ins` is the canonical AArch64 frame-setup `(stp-pre 29 30 31 -2)`.
+(def- xa-be-a64-csb-stp-p (ins) -> bool
+  (and (eq (car ins) 'stp-pre) (equal (nth 1 ins) 29) (equal (nth 2 ins) 30) (equal (nth 3 ins) 31) (equal (nth 4 ins) -2)))
+;; Return index of cold/latch-stub terminator (`b`/`b-far` local, `ret`, `brk`) in `iv[i..lim)` allowing `bl`/local cbr
+;; and canonical `stp-pre`/`sub-i sp` framed `brk`-terminated trap bridges.
+(def- xa-be-a64-csb-find-end ((iv vec) (i i64) (lim i64) allow-cbr trap-fr) -> i64
   (if (fx>= i lim) -1
     (let* ((ins (vec-ref iv i)) (op (car ins)) (ct (xa-be-a64-dtl-cbr-tgt ins)))
       (cond
-        ((or (xa-be-a64-dtl-jmp-p ins) (eq op 'ret) (eq op 'brk)) i)
+        ((eq op 'brk) i)
+        ((or (xa-be-a64-dtl-jmp-p ins) (eq op 'ret)) (if trap-fr -1 i))
         ((not (null ct))
-         (if (and allow-cbr (or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz)) (xa-be-x64-peep-local-lbl-p ct))
-           (xa-be-a64-csb-find-end iv (fx+ i 1) lim allow-cbr) -1))
-        ((and (not (eq op 'bl)) (not (xa-be-a64-dtl-safe-op-p ins))) -1)
-        (t (xa-be-a64-csb-find-end iv (fx+ i 1) lim allow-cbr))))))
+         (if (and (not trap-fr) allow-cbr (or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz)) (xa-be-x64-peep-local-lbl-p ct))
+           (xa-be-a64-csb-find-end iv (fx+ i 1) lim allow-cbr nil) -1))
+        ((or (eq op 'bl) (xa-be-a64-dtl-safe-op-p ins)
+             (and trap-fr (or (xa-be-a64-csb-stp-p ins)
+                              (and (eq op 'mov-rr) (equal (nth 1 ins) 29) (equal (nth 2 ins) 31))
+                              (and (eq op 'sub-i) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)))))
+         (xa-be-a64-csb-find-end iv (fx+ i 1) lim allow-cbr trap-fr))
+        (t -1)))))
 ;; Build structured list key for AArch64 cold stub `iv[s..e]`, returning nil if any branch targets `forbid`.
 (def- xa-be-a64-csb-key ((iv vec) (s i64) (e i64) forbid acc)
   (if (fx> s e) (reverse acc)
@@ -2847,7 +2860,8 @@
     (let* ((ins (vec-ref iv i)) (op (car ins)))
       (if (and prev-nf (eq op 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has nonbr-m (nth 1 ins))))
         (let* ((clbl (nth 1 ins))
-               (ej (xa-be-a64-csb-find-end iv (fx+ i 1) (let ((m (fx+ i 25))) (if (fx< m n) m n)) (fx< n 8000)))
+               (ej (xa-be-a64-csb-find-end iv (fx+ i 1) (let ((m (fx+ i 25))) (if (fx< m n) m n)) (fx< n 8000)
+                     (and (fx< (fx+ i 1) n) (xa-be-a64-csb-stp-p (vec-ref iv (fx+ i 1))))))
                (key (if (fx> ej i) (xa-be-a64-csb-key iv (fx+ i 1) ej clbl nil) nil))
                (ex (if (pairp key) (get seen key) nil)))
           (cond
@@ -2967,7 +2981,7 @@
   (let ((ir1
           (cond
             (ft-p (xa-be-a64-merge-tails ir fn-lbl))
-            ((or (not (xa-be-a64-dtl-len-ge-p ir 1024)) (xa-be-a64-peep-has-catch-top-p ir)) ir)
+            ((or (not (xa-be-a64-dtl-len-ge-p ir 40)) (xa-be-a64-peep-has-catch-top-p ir)) ir)
             (t (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
                       (nonbr-m (xa-be-a64-peep-trap-nonbr-refs ir (map)))
                       (pfx (cat ".Ldta_" (str fn-lbl) "_"))
