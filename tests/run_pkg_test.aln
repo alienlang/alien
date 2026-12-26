@@ -3964,6 +3964,9 @@
           "tests/stdlib/formats/toml/toml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "toml_lex/scan-clean-lf-swar,toml/fast-shape-kvs,toml/fast-comp-lookup") nil nil)
       (ra run-modes "toml --strict-types --caps none" "tests/stdlib/formats/toml/toml_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "toml_wave7y --strict-types --caps none" "tests/stdlib/formats/toml/toml_wave7y_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "toml_wave7y" "tests/stdlib/formats/toml/toml_wave7y_test.aln")
+      (rat run-pure-wasm32-compact "toml_wave7y" "tests/stdlib/formats/toml/toml_wave7y_test.aln")
       (rat run-a64-file nil "[SKIP] toml aarch64 -O2: qemu-aarch64 not found" "toml_a64" "toml build aarch64 -O2"
         ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/formats/toml/toml_test.aln" "toml aarch64 -O2 (qemu-aarch64)"
         "main" "ALL_TESTS_PASSED")
