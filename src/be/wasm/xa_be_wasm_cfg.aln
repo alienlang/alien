@@ -2492,13 +2492,13 @@
     ((xa-obj-wasm-pp-noreturn-p op) 'noret)
     (t nil)))
 ;; Pass 2 of bytecode peephole: fold zero/tag comparisons, extends, `if; br; end`, `br_if 0; br L; end`, `unreachable`, `nop`, and pure-push+`drop`.
-(def- xa-be-wasm-peep-bytes (xs prev-op cstk acc)
+(def- xa-be-wasm-peep-bytes (xs prev-op cstk w4u-p acc)
   (cond
     ((null xs) (reverse acc))
     ((pairp (car xs))
-     (xa-be-wasm-peep-bytes (cdr xs) (if (eq (car (car xs)) 'dbg) prev-op nil) cstk (cons (car xs) acc)))
-    ((fx= (car xs) 1) (xa-be-wasm-peep-bytes (cdr xs) prev-op cstk acc))
-    ((and (fx= (car xs) 0) (eq prev-op 'noret)) (xa-be-wasm-peep-bytes (cdr xs) 'noret cstk acc))
+     (xa-be-wasm-peep-bytes (cdr xs) (if (eq (car (car xs)) 'dbg) prev-op nil) cstk w4u-p (cons (car xs) acc)))
+    ((fx= (car xs) 1) (xa-be-wasm-peep-bytes (cdr xs) prev-op cstk w4u-p acc))
+    ((and (fx= (car xs) 0) (eq prev-op 'noret)) (xa-be-wasm-peep-bytes (cdr xs) 'noret cstk w4u-p acc))
     (t
      (let* ((op (car xs))
             (rest (cdr xs))
@@ -2508,8 +2508,8 @@
                  ((and (fx= op 65) (pairp rest) (not (pairp (car rest)))
                        (or (and (fx= (car rest) 1) (xa-be-wasm-peep-bool-p prev-op)) (fx= (car rest) 127)))
                   (or (xa-be-wasm-peep-and-id 113 (if (fx= (car rest) 1) prev-op nil) (cdr rest) acc)
-                      (xa-be-wasm-p3-peep-const-ext 65 rest prev-op acc)))
-                 ((fx= op 65) (xa-be-wasm-p3-peep-const-ext 65 rest prev-op acc))
+                      (if w4u-p (xa-be-wasm-p3-peep-const-ext 65 rest prev-op acc) nil)))
+                 ((and w4u-p (fx= op 65)) (xa-be-wasm-p3-peep-const-ext 65 rest prev-op acc))
                  ((and (fx= op 66) (pairp rest) (not (pairp (car rest))) (fx= (car rest) 0))
                   (let ((m0 (xa-be-wasm-peep-i64z (cdr rest) acc)))
                     (if (not (null m0)) m0 (xa-be-wasm-peep-i64-const rest acc))))
@@ -2521,7 +2521,7 @@
                     (if (not (null m0))
                       (list (car m0) nil (cdr m0))
                       (or (xa-be-wasm-peep-i64-const rest acc)
-                          (xa-be-wasm-p3-peep-const-ext 66 rest prev-op acc)))))
+                          (if w4u-p (xa-be-wasm-p3-peep-const-ext 66 rest prev-op acc) nil)))))
                  ((fx= op 167) (xa-be-wasm-peep-wrap-ext rest acc))
                  ((or (fx= op 172) (fx= op 173))
                   (let ((m0 (xa-be-wasm-peep-ext-z rest acc)))
@@ -2548,7 +2548,7 @@
                  (t nil))))
        (cond
          ((not (null m))
-          (xa-be-wasm-peep-bytes (nth 0 m) (nth 1 m) cstk (nth 2 m)))
+          (xa-be-wasm-peep-bytes (nth 0 m) (nth 1 m) cstk w4u-p (nth 2 m)))
          ((xa-be-wasm-peep-pure-push-p op)
           (let* ((after (xa-obj-wasm-pp-skip-imm op rest))
                  (sk (xa-obj-wasm-pp-skip-dbg after acc))
@@ -2558,12 +2558,12 @@
                        (xa-be-wasm-peep-push-drop after acc))))
             (cond
               ((not (null pd))
-               (xa-be-wasm-peep-bytes (car pd) nil cstk (cdr pd)))
+               (xa-be-wasm-peep-bytes (car pd) nil cstk w4u-p (cdr pd)))
               ((and (fx= (xa-obj-wasm-pp-shape op) 1) (fx< (car rest) 128))
-               (xa-be-wasm-peep-bytes (cdr rest) (if (and (fx= op 35) (fx= (car rest) (xa-be-wasm-g-ssp))) 'gssp nil) cstk (cons (car rest) (cons op acc))))
+               (xa-be-wasm-peep-bytes (cdr rest) (if (and w4u-p (fx= op 35) (fx= (car rest) (xa-be-wasm-g-ssp))) 'gssp nil) cstk w4u-p (cons (car rest) (cons op acc))))
               (t
                (let ((cp (xa-obj-wasm-pp-copy-imm op rest (cons op acc))))
-                 (xa-be-wasm-peep-bytes (car cp) nil cstk (cdr cp)))))))
+                 (xa-be-wasm-peep-bytes (car cp) nil cstk w4u-p (cdr cp)))))))
          (t
           (let* ((sh (xa-obj-wasm-pp-shape op))
                  (cstk2 (cond
@@ -2574,21 +2574,22 @@
                           (t cstk)))
                  (npv (xa-be-wasm-peep-next-prev op)))
             (cond
-              ((fx= sh 0) (xa-be-wasm-peep-bytes rest npv cstk2 (cons op acc)))
-              ((and (fx= sh 1) (fx< (car rest) 128)) (xa-be-wasm-peep-bytes (cdr rest) npv cstk2 (cons (car rest) (cons op acc))))
+              ((fx= sh 0) (xa-be-wasm-peep-bytes rest npv cstk2 w4u-p (cons op acc)))
+              ((and (fx= sh 1) (fx< (car rest) 128)) (xa-be-wasm-peep-bytes (cdr rest) npv cstk2 w4u-p (cons (car rest) (cons op acc))))
               ((and (fx= sh 2) (fx< (car rest) 128) (fx< (cadr rest) 128))
-               (xa-be-wasm-peep-bytes (cddr rest) npv cstk2 (cons (cadr rest) (cons (car rest) (cons op acc)))))
+               (xa-be-wasm-peep-bytes (cddr rest) npv cstk2 w4u-p (cons (cadr rest) (cons (car rest) (cons op acc)))))
               (t (let ((cp (xa-obj-wasm-pp-copy-imm op rest (cons op acc))))
-                   (xa-be-wasm-peep-bytes (car cp) npv cstk2 (cdr cp))))))))))))
+                   (xa-be-wasm-peep-bytes (car cp) npv cstk2 w4u-p (cdr cp))))))))))))
 
-;; Run sound post-lowering bytecode peepholes, common-suffix hoisting, jump threading, and dead-void-block stripping on a resolved Wasm body.
-(def xa-be-wasm-peep-opt (body np)
+;; Run post-lowering bytecode peepholes, common-suffix hoisting, dead-void-block stripping, and (when `w4u-p`) Wave-4U jump threading/const folds.
+(def xa-be-wasm-peep-opt-o (body np w4u-p)
   (let* ((b0 (xa-be-wasm-peep-copy-fwd body np))
          (cnt (xa-be-wasm-peep-count b0 (map) (map) (map)))
-         (b1 (xa-be-wasm-hoist-blk-suf (xa-be-wasm-peep-dead-rw b0 np (nth 0 cnt) (nth 1 cnt) (nth 2 cnt) nil))))
-    (->> (xa-be-wasm-peep-bytes b1 nil nil nil)
-      xa-be-wasm-peep-dead-blocks
-      xa-be-wasm-p3-jt-and-strip)))
+         (b1 (xa-be-wasm-hoist-blk-suf (xa-be-wasm-peep-dead-rw b0 np (nth 0 cnt) (nth 1 cnt) (nth 2 cnt) nil)))
+         (b2 (xa-be-wasm-peep-dead-blocks (xa-be-wasm-peep-bytes b1 nil nil w4u-p nil))))
+    (if w4u-p (xa-be-wasm-p3-jt-and-strip b2) b2)))
+;; Run full post-lowering bytecode peepholes (with Wave-4U enabled) on a resolved Wasm body.
+(def xa-be-wasm-peep-opt (body np) (xa-be-wasm-peep-opt-o body np t))
 ;; Lattice meet of two definite-assignment sets (`'top` = unreachable, 60-bit fixnum bitset when `nloc <= 60`, else map `v -> t`).
 (def- xa-be-wasm-clr-inter (m1 m2)
   (cond
@@ -2809,21 +2810,22 @@
         (if (or (equal x pf) (equal x ef)) acc (cons x acc))))))
 
 ;; Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
-(def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn stub-m promo-m compact-p fast-fns o2-p)
+(def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn stub-m promo-m w4u-p fast-fns o2-p)
   (let* ((np (xa-obj-wasm-len (nth 1 r)))
          (fnm (nth 0 r))
          (pm (if (or (null promo-m) (equal fnm "__wasm_rt_init") (equal fnm "xa_init_program")
                      (equal fnm "rt_init_main_tc"))
                nil promo-m))
-         (res0 (xa-be-wasm-peep-opt (xa-be-wasm-resolve-body-promo (nth 4 r) amap thunks pm nil) np))
+         (res0 (xa-be-wasm-peep-opt-o (xa-be-wasm-resolve-body-promo (nth 4 r) amap thunks pm nil) np w4u-p))
          (fast-p (and (not (null fast-fns)) (not (null (get fast-fns fnm)))))
          (outl-p (cond (fast-p nil) ((and (stringp fnm) (string-eq-at fnm 0 "rt_")) 'rt) (t t)))
          (res1 (if (and (stringp fnm) (string-eq-at fnm 0 "__wasm_")) res0
                  (xa-be-wasm-peep-stub-loads res0 stub-m outl-p)))
          (rw (xa-obj-wasm-pp-body-rw-o res1 np (nth 3 r) (nth 2 r) trap-fn o2-p))
-         (cp (xa-be-wasm-color-locals-map (xa-be-wasm-p3-precolor-tee-if (car rw) np) np (nth 1 r) (nth 3 r)))
-         (crev0 (xa-be-wasm-pcp-ext (xa-be-wasm-post-color-peep (car cp)) np stub-m (xa-obj-wasm-len (nth 2 r))))
-         (crev (reverse (xa-be-wasm-p3-jt-and-strip (reverse crev0))))
+         (rw-b (if w4u-p (xa-be-wasm-p3-precolor-tee-if (car rw) np) (car rw)))
+         (cp (xa-be-wasm-color-locals-map rw-b np (nth 1 r) (nth 3 r)))
+         (crev0 (xa-be-wasm-pcp-ext-o (xa-be-wasm-post-color-peep (car cp)) np stub-m (xa-obj-wasm-len (nth 2 r)) w4u-p))
+         (crev (if w4u-p (reverse (xa-be-wasm-p3-jt-and-strip (reverse crev0))) crev0))
          (cmap (cdr cp))
          (lr (xa-be-wasm-relocal-freq crev np (nth 3 r)))
          (nspec (if (pairp (cdr (cdr (cdr (cdr (cdr r)))))) (nth 5 r) nil))
@@ -2848,12 +2850,12 @@
           (xa-be-wasm-finish-prep (cdr recs) (fx+ idx 1) thunk-base live-seen (cdr tr) (fx+ pos 1)
             (cons (cons w (list pos (car tr) r)) witems) (fx+ live-cnt 1) (fx+ tot-w w) (cons (nth 0 r) names)))))))
 ;; Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
-(def- xa-be-wasm-finish-loop (items amap thunks trap-fn stub-m promo-m compact-p fast-fns o2-p acc)
+(def- xa-be-wasm-finish-loop (items amap thunks trap-fn stub-m promo-m w4u-p fast-fns o2-p acc)
   (if (null items)
     (reverse acc)
     (let ((it (car items)))
-      (xa-be-wasm-finish-loop (cdr items) amap thunks trap-fn stub-m promo-m compact-p fast-fns o2-p
-        (cons (cons (nth 0 it) (xa-be-wasm-finish-one (nth 2 it) (nth 1 it) amap thunks trap-fn stub-m promo-m compact-p fast-fns o2-p)) acc)))))
+      (xa-be-wasm-finish-loop (cdr items) amap thunks trap-fn stub-m promo-m w4u-p fast-fns o2-p
+        (cons (cons (nth 0 it) (xa-be-wasm-finish-one (nth 2 it) (nth 1 it) amap thunks trap-fn stub-m promo-m w4u-p fast-fns o2-p)) acc)))))
 ;; `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
 (def- xa-be-wasm-finish-chunk (task)
   (let ((sh (cdr task)))
@@ -2885,13 +2887,14 @@
          (promo-m (get mc2 "promo-m"))
          (compact-p (xa-be-wasm-o mc2 "compact"))
          (o2-p (xa-be-wasm-o mc2 "o2"))
+         (w4u-p (or o2-p compact-p (not (null (get mc2 "opt-size")))))
          (fast-fns (get mc2 "fast-fns"))
          (nw (xa-be-wasm-choose-workers live-cnt mc2))
          (live-pairs
            (if (or (fx< live-cnt 16) (fx< tot-w 8000) (fx<= nw 1))
-             (xa-be-wasm-finish-loop (xa-air-opt-par-strip-idx witems nil) amap thunks trap-fn stub-m1 promo-m compact-p fast-fns o2-p nil)
+             (xa-be-wasm-finish-loop (xa-air-opt-par-strip-idx witems nil) amap thunks trap-fn stub-m1 promo-m w4u-p fast-fns o2-p nil)
              (let* ((buckets (xa-air-opt-par-lpt-buckets witems nw))
-                    (tasks (xa-air-opt-par-mk-tasks buckets (list amap thunks trap-fn stub-m1 promo-m compact-p fast-fns o2-p) nil))
+                    (tasks (xa-air-opt-par-mk-tasks buckets (list amap thunks trap-fn stub-m1 promo-m w4u-p fast-fns o2-p) nil))
                     (res-vec (pmap-vec xa-be-wasm-finish-chunk tasks)))
                (xa-air-opt-par-merge-runs-idx (xa-be-wasm-par-collect-runs res-vec 0 (vec-len res-vec) nil))))))
     (list (xa-be-wasm-finish-assemble 0 total live-pairs nil) mc2 names)))
