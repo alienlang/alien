@@ -1,0 +1,432 @@
+;;; tests/stdlib/text/bm25_tok_w7v_test.aln -- Wave-7V carry-free SWAR, stopword, stemmer, and Wasm32 O(1)-stack tests for text.bm25_tok
+;;;
+;;; 100% pure (`--caps none --strict-types`). Verifies all 65,536 adjacent byte pairs (b0, b1) through the production
+;;; public API of text.bm25_tok, checks all 105 stopwords + zero false positives, tests every stemmer branch and
+;;; non-ASCII boundary, and exercises O(1)-stack tokenization over 16 KiB inputs under --wasm-no-tail-call.
+
+(import text.bm25_tok :as tok)
+
+;; Running tally of executed checks and failed check names.
+(struct Tally (count i64) (fails (list str)))
+
+;; Records the outcome of one boolean check under label name.
+(def- check ((name str) (ok bool) (t0 Tally)) -> Tally
+  (make-tally (fx+ (tally-count t0) 1) (if ok (tally-fails t0) (cons name (tally-fails t0)))))
+
+;; Independent scalar ASCII lowercase oracle for one byte (0..255).
+(def- ref-lower-byte ((b i64)) -> i64
+  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+;; Independent scalar ASCII alphanumeric oracle for one byte (0..255).
+(def- ref-alnum-byte? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))))
+
+;; Independent scalar ASCII lowercase string builder for slice s[i..n).
+(def- ref-lower-str ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (ref-lower-str s (fx+ i 1) n (strbuf-push-byte! sb (ref-lower-byte (byte s i))))))
+
+;; Independent scalar 60-bit FNV-1a hash oracle (raw when fold=nil, ASCII-lowercased when fold=t).
+(def- ref-fnv ((s str) (i i64) (n i64) (fold bool) (h i64)) -> i64
+  (if (fx>= i n)
+    (fxand h 1152921504606846975)
+    (let ((b (if fold (ref-lower-byte (byte s i)) (byte s i))))
+      (ref-fnv s (fx+ i 1) n fold (fx* (fxxor h b) 1099511628211)))))
+
+;; Independent scalar ASCII tokenizer oracle (default-tok-opts semantics) for pure-ASCII strings.
+(def- ref-tok-ascii ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((not (ref-alnum-byte? (byte s i))) (ref-tok-ascii s (fx+ i 1) n acc))
+    (t (let ((j (ref-tok-end s (fx+ i 1) n)))
+         (ref-tok-ascii s j n (cons (ref-lower-str s i j (strbuf-new (fx- j i))) acc))))))
+
+;; Scans past scalar ASCII alphanumeric bytes for ref-tok-ascii.
+(def- ref-tok-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ref-alnum-byte? (byte s i))) (ref-tok-end s (fx+ i 1) n) i))
+
+;; Copies string bytes into a fresh u8-vec.
+(def- str->u8 ((s str) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= i n) dst (str->u8 s (fx+ i 1) n (u8-vec-set dst i (byte s i)))))
+
+;; Builds a 512-byte row of all 256 pairs (b0, 0)..(b0, 255) (b0 at even lanes, b1 at odd; shifted by 1 in caller).
+(def- build-pair-row ((b0 i64) (b1 i64) (sb !strbuf)) -> str
+  (if (fx>= b1 256)
+    (strbuf-to-str sb)
+    (build-pair-row b0 (fx+ b1 1) (strbuf-push-byte! (strbuf-push-byte! sb b0) b1))))
+
+;; Exhaustively verifies all 65,536 byte pairs (b0, b1) in 0..255 x 0..255 through production SWAR public APIs.
+(def- check-swar-65536 ((b0 i64)) -> bool
+  (if (fx>= b0 256)
+    t
+    (let* ((raw (build-pair-row b0 0 (strbuf-new 512)))
+           (exp (ref-lower-str raw 0 512 (strbuf-new 512)))
+           (got (tok/slice-lower-ascii raw 0 512))
+           (got1 (tok/slice-lower-ascii raw 1 511))
+           (exp1 (sub exp 1 511))
+           (uexp (str->u8 exp 0 512 (u8-vec-make 512 0)))
+           (h-got (tok/hash-ascii-slice raw 0 512))
+           (h-exp (ref-fnv raw 0 512 t 146959810393466560))
+           (hr-got (tok/hash-bytes-str raw 0 512))
+           (hr-exp (ref-fnv raw 0 512 nil 146959810393466560)))
+      (if (and (equal got exp)
+               (equal got1 exp1)
+               (tok/eq-ascii-lower-str? raw 0 512 exp 0 512)
+               (tok/eq-ascii-lower-str? raw 1 511 exp 1 511)
+               (tok/eq-ascii-lower-u8? raw 0 512 uexp 0 512)
+               (tok/eq-ascii-lower-u8? raw 1 511 uexp 1 510)
+               (tok/eq-str-slice? got 0 512 exp 0 512)
+               (fx= h-got h-exp)
+               (fx= hr-got hr-exp))
+        (check-swar-65536 (fx+ b0 1))
+        nil))))
+
+;; Builds a 256-byte pure-ASCII row containing all 128 adjacent ASCII pairs (b0, 0)..(b0, 127).
+(def- build-ascii-pair-row ((b0 i64) (b1 i64) (sb !strbuf)) -> str
+  (if (fx>= b1 128)
+    (strbuf-to-str sb)
+    (build-ascii-pair-row b0 (fx+ b1 1) (strbuf-push-byte! (strbuf-push-byte! sb b0) b1))))
+
+;; Exhaustively verifies all 16,384 ASCII byte pairs (0..127 x 0..127) through production alnum8-mask tokenize.
+(def- check-alnum-16384 ((b0 i64)) -> bool
+  (if (fx>= b0 128)
+    t
+    (let* ((row (build-ascii-pair-row b0 0 (strbuf-new 256)))
+           (got (tok/tokenize row))
+           (exp (ref-tok-ascii row 0 256 nil)))
+      (if (equal got exp) (check-alnum-16384 (fx+ b0 1)) nil))))
+
+;; Canonical list of all 105 built-in English stopwords.
+(def- all-stopwords () -> (vec str)
+  (vec "a" "i"
+       "an" "as" "at" "be" "by" "do" "if" "in" "is" "it" "no" "of" "on" "or" "so" "to" "up" "we" "he" "me" "my"
+       "all" "and" "any" "are" "but" "can" "did" "for" "had" "has" "her" "him" "his" "how" "its" "may" "not" "now" "our"
+       "out" "she" "the" "too" "was" "who" "why" "you"
+       "also" "been" "both" "does" "each" "from" "have" "here" "into" "more" "most" "much" "must" "only" "over" "same"
+       "some" "such" "than" "that" "them" "then" "they" "this" "very" "were" "what" "when" "will" "with" "your"
+       "about" "after" "again" "being" "below" "could" "other" "shall" "should" "their" "there" "these" "those" "through"
+       "under" "until" "where" "which" "while" "would" "between" "because" "before" "during"))
+
+;; Verifies every stopword is accepted by stopword?, dropped in mixed-case english-tok-opts, and rejects mutations.
+(def- check-stopwords-all ((v (vec str)) (i i64) (n i64) (opts tok/TokOpts)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((w (at v i))
+           (w-up (cat (bytes-byte (fx- (byte w 0) 32)) (sub w 1 (len w))))
+           (w-nul (cat w (bytes-byte 0)))
+           (w-hi (cat w (bytes-byte 128)))
+           (w-ext (cat w "z")))
+      (if (and (tok/stopword? w)
+               (not (tok/stopword? w-up))
+               (not (tok/stopword? w-nul))
+               (not (tok/stopword? w-hi))
+               (not (tok/stopword? w-ext))
+               (null (tok/tokenize-opts (cat "  " w " " w-up "  ") opts)))
+        (check-stopwords-all v (fx+ i 1) n opts)
+        nil))))
+
+;; Counts how many 1-byte strings 0..255 return true for stopword? (must equal exactly 2: "a" and "i").
+(def- count-stop1 ((b i64) (acc i64)) -> i64
+  (if (fx>= b 256) acc
+    (count-stop1 (fx+ b 1) (if (tok/stopword? (bytes-byte b)) (fx+ acc 1) acc))))
+
+;; Counts how many 2-letter lowercase strings "aa".."zz" return true for stopword? (must equal exactly 21).
+(def- count-stop2 ((a i64) (b i64) (acc i64)) -> i64
+  (cond
+    ((fx> a 122) acc)
+    ((fx> b 122) (count-stop2 (fx+ a 1) 97 acc))
+    (t (let ((w (cat (bytes-byte a) (bytes-byte b))))
+         (count-stop2 a (fx+ b 1) (if (tok/stopword? w) (fx+ acc 1) acc))))))
+
+;; Verifies non-ASCII bytes at every position 0..len-1 prevent stem-english from modifying 4..12 byte words.
+(def- check-stem-nonascii ((base str) (pos i64) (n i64)) -> bool
+  (if (fx>= pos n)
+    t
+    (let ((s (cat (sub base 0 pos) (bytes-byte 195) (bytes-byte 169) (sub base (fx+ pos 1) n))))
+      (if (equal (tok/stem-english s) s) (check-stem-nonascii base (fx+ pos 1) n) nil))))
+
+;; Verifies stem-english across all step1, step2, undouble, step3, fallback, and boundary cases.
+(def- check-stemmer () -> bool
+  (and (equal (tok/stem-english "a") "a")
+       (equal (tok/stem-english "cat") "cat")
+       (equal (tok/stem-english "cats") "cat")
+       (equal (tok/stem-english "caresses") "caress")
+       (equal (tok/stem-english "ponies") "poni")
+       (equal (tok/stem-english "pass") "pass")
+       (equal (tok/stem-english "bus") "bus")
+       (equal (tok/stem-english "this") "this")
+       (equal (tok/stem-english "agreed") "agree")
+       (equal (tok/stem-english "running") "run")
+       (equal (tok/stem-english "stopped") "stop")
+       (equal (tok/stem-english "falling") "fall")
+       (equal (tok/stem-english "hissing") "hiss")
+       (equal (tok/stem-english "fizzing") "fizz")
+       (equal (tok/stem-english "rhythm") "rhythm")
+       (equal (tok/stem-english "relational") "relate")
+       (equal (tok/stem-english "conditional") "condition")
+       (equal (tok/stem-english "provisional") "provision")
+       (equal (tok/stem-english "personal") "person")
+       (equal (tok/stem-english "normalization") "normalizate")
+       (equal (tok/stem-english "optimizer") "optimize")
+       (equal (tok/stem-english "happiness") "happi")
+       (equal (tok/stem-english "management") "manage")
+       (equal (tok/stem-english "capable") "cap")
+       (equal (tok/stem-english "sensible") "sens")
+       (equal (tok/stem-english "careless") "care")
+       (equal (tok/stem-english "helpful") "help")
+       (equal (tok/stem-english "dangerous") "danger")
+       (equal (tok/stem-english "effective") "effect")
+       (equal (tok/stem-english "simplicity") "simplic")
+       (equal (tok/stem-english "quickly") "quick")
+       (equal (tok/stem-english "faster") "fast")
+       (equal (tok/stem-english "logical") "logic")
+       (check-stem-nonascii "cats" 0 4)
+       (check-stem-nonascii "running" 0 7)
+       (check-stem-nonascii "management" 0 10)))
+
+;; Builds an n-byte string filled with byte b.
+(def- rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Verifies all-NUL, all-0x01, all-0xff (lengths 1..7), and 0x01+4*NUL are never stopwords; normalize-token keeps 5-NUL.
+(def- check-stopword-sentinels ((k i64)) -> bool
+  (if (fx> k 7)
+    (let* ((nul5 (rep-byte 0 5 (strbuf-new 5)))
+           (one0 (cat (bytes-byte 1) (rep-byte 0 4 (strbuf-new 4)))))
+      (and (not (tok/stopword? one0))
+           (equal (tok/normalize-token nul5 (tok/english-tok-opts)) nul5)))
+    (and (not (tok/stopword? (rep-byte 0 k (strbuf-new k))))
+         (not (tok/stopword? (rep-byte 1 k (strbuf-new k))))
+         (not (tok/stopword? (rep-byte 255 k (strbuf-new k))))
+         (check-stopword-sentinels (fx+ k 1)))))
+
+;; Verifies cmp-str-slice and cmp-u8-slices at every mismatch position 0..n-1 for a given length n (127/128 and 0/128).
+(def- check-cmp-at-len ((base str) (pos i64) (n i64)) -> bool
+  (if (fx>= pos n)
+    t
+    (let* ((p0 (sub base 0 pos))
+           (p1 (sub base (fx+ pos 1) n))
+           (hi (cat p0 (bytes-byte 128) p1))
+           (lo (cat p0 (bytes-byte 127) p1))
+           (z0 (cat p0 (bytes-byte 0) p1))
+           (ub (str->u8 (cat lo hi) 0 (fx* 2 n) (u8-vec-make (fx* 2 n) 0)))
+           (uz (str->u8 (cat z0 hi) 0 (fx* 2 n) (u8-vec-make (fx* 2 n) 0))))
+      (if (and (fx= (tok/cmp-str-slice lo 0 n hi) -1)
+               (fx= (tok/cmp-str-slice hi 0 n lo) 1)
+               (fx= (tok/cmp-str-slice lo 0 n lo) 0)
+               (fx= (tok/cmp-str-slice z0 0 n hi) -1)
+               (fx= (tok/cmp-str-slice hi 0 n z0) 1)
+               (fx= (tok/cmp-u8-slices ub 0 n n (fx* 2 n)) -1)
+               (fx= (tok/cmp-u8-slices ub n (fx* 2 n) 0 n) 1)
+               (fx= (tok/cmp-u8-slices ub 0 n 0 n) 0)
+               (fx= (tok/cmp-u8-slices uz 0 n n (fx* 2 n)) -1)
+               (fx= (tok/cmp-u8-slices uz n (fx* 2 n) 0 n) 1))
+        (check-cmp-at-len base (fx+ pos 1) n)
+        nil))))
+
+;; Sweeps cmp-str-slice and cmp-u8-slices across ALL lengths 0..max-n (word + non-multiple-of-8 scalar tails).
+(def- check-cmp-lengths ((base str) (n i64) (max-n i64)) -> bool
+  (if (fx> n max-n)
+    t
+    (let* ((pref (sub base 0 n))
+           (up (str->u8 pref 0 n (u8-vec-make n 0))))
+      (if (and (fx= (tok/cmp-str-slice pref 0 n pref) 0)
+               (fx= (tok/cmp-u8-slices up 0 n 0 n) 0)
+               (check-cmp-at-len base 0 n))
+        (check-cmp-lengths base (fx+ n 1) max-n)
+        nil))))
+
+;; Verifies opposing diffs in the same 8-byte word (first diff wins) and unequal-length prefix ordering.
+(def- check-cmp-opposing ((k i64)) -> bool
+  (if (fx>= k 7)
+    t
+    (let* ((a (cat (rep-byte 97 k (strbuf-new k)) (bytes-byte 98) (rep-byte 97 (fx- 6 k) (strbuf-new 6)) (bytes-byte 122)))
+           (b (cat (rep-byte 97 k (strbuf-new k)) (bytes-byte 99) (rep-byte 97 (fx- 6 k) (strbuf-new 6)) (bytes-byte 65)))
+           (ub (str->u8 (cat a b) 0 16 (u8-vec-make 16 0))))
+      (if (and (fx= (tok/cmp-str-slice a 0 8 b) -1)
+               (fx= (tok/cmp-str-slice b 0 8 a) 1)
+               (fx= (tok/cmp-u8-slices ub 0 8 8 16) -1)
+               (fx= (tok/cmp-u8-slices ub 8 16 0 8) 1))
+        (check-cmp-opposing (fx+ k 1))
+        nil))))
+
+;; Verifies unequal-length prefix ordering across lengths 0..16 for cmp-str-slice and cmp-u8-slices.
+(def- check-cmp-prefix ((base str) (n i64)) -> bool
+  (if (fx> n 16)
+    t
+    (let* ((s0 (sub base 0 n))
+           (s1 (sub base 0 (fx+ n 1)))
+           (u1 (str->u8 s1 0 (fx+ n 1) (u8-vec-make (fx+ n 1) 0))))
+      (if (and (fx= (tok/cmp-str-slice s0 0 n s1) -1)
+               (fx= (tok/cmp-str-slice s1 0 (fx+ n 1) s0) 1)
+               (fx= (tok/cmp-u8-slices u1 0 n 0 (fx+ n 1)) -1)
+               (fx= (tok/cmp-u8-slices u1 0 (fx+ n 1) 0 n) 1))
+        (check-cmp-prefix base (fx+ n 1))
+        nil))))
+
+;; Verifies eq-ascii-lower-u8?, eq-ascii-lower-str?, and eq-str-slice? detect mismatches at every lane 0..15.
+(def- check-eq-mismatches ((pos i64)) -> bool
+  (if (fx>= pos 16)
+    t
+    (let* ((up "ABCDEFGHIJKLMNOP")
+           (lo "abcdefghijklmnop")
+           (bad (cat (sub lo 0 pos) (bytes-byte 120) (sub lo (fx+ pos 1) 16)))
+           (hi7 (cat (sub lo 0 pos) (bytes-byte (fxor (byte lo pos) 128)) (sub lo (fx+ pos 1) 16)))
+           (b-at (cat (sub lo 0 pos) "@" (sub lo (fx+ pos 1) 16)))
+           (b-sp (cat (sub lo 0 pos) "`" (sub lo (fx+ pos 1) 16)))
+           (ubad (str->u8 bad 0 16 (u8-vec-make 16 0)))
+           (uhi7 (str->u8 hi7 0 16 (u8-vec-make 16 0)))
+           (ubsp (str->u8 b-sp 0 16 (u8-vec-make 16 0))))
+      (if (and (not (tok/eq-ascii-lower-str? up 0 16 bad 0 16))
+               (not (tok/eq-ascii-lower-str? up 0 16 hi7 0 16))
+               (not (tok/eq-ascii-lower-str? b-at 0 16 b-sp 0 16))
+               (not (tok/eq-ascii-lower-u8? up 0 16 ubad 0 16))
+               (not (tok/eq-ascii-lower-u8? up 0 16 uhi7 0 16))
+               (not (tok/eq-ascii-lower-u8? b-at 0 16 ubsp 0 16))
+               (not (tok/eq-str-slice? lo 0 16 bad 0 16))
+               (not (tok/eq-str-slice? lo 0 16 hi7 0 16)))
+        (check-eq-mismatches (fx+ pos 1))
+        nil))))
+
+;; Verifies extreme wrap-bound inputs (MIN_FIXNUM, MAX_FIXNUM) across all 8 exported slice helpers.
+(def- check-wrap-bounds () -> bool
+  (let* ((mn -1152921504606846976)
+         (mx 1152921504606846975)
+         (fnv0 146959810393466560)
+         (u (str->u8 "abcd" 0 4 (u8-vec-make 4 0))))
+    (and (not (tok/eq-ascii-lower-u8? "AbCd" 1 mn u 0 0))
+         (not (tok/eq-ascii-lower-u8? "AbCd" mx mn u 0 1))
+         (not (tok/eq-ascii-lower-u8? "AbCd" 0 mx u 0 4))
+         (not (tok/eq-ascii-lower-u8? "AbCd" 0 4 u 0 mx))
+         (not (tok/eq-ascii-lower-u8? "AbCd" 0 4 u mx 1))
+         (not (tok/eq-ascii-lower-str? "AbCd" 1 mn "abcd" 1 mn))
+         (not (tok/eq-ascii-lower-str? "AbCd" mx mn "a" 0 1))
+         (not (tok/eq-ascii-lower-str? "AbCd" 0 4 "abcd" 1 mn))
+         (not (tok/eq-ascii-lower-str? "AbCd" 0 mx "abcd" 0 mx))
+         (not (tok/eq-str-slice? "abcd" 1 mn "abcd" 1 mn))
+         (not (tok/eq-str-slice? "abcd" mx mn "a" 0 1))
+         (not (tok/eq-str-slice? "abcd" 0 4 "abcd" 1 mn))
+         (not (tok/eq-str-slice? "abcd" 0 mx "abcd" 0 mx))
+         (fx= (tok/hash-ascii-slice "AbCd" 1 mn) fnv0)
+         (fx= (tok/hash-ascii-slice "AbCd" mn mx) (tok/hash-bytes-str "abcd" 0 4))
+         (fx= (tok/hash-ascii-slice "AbCd" mx mx) fnv0)
+         (fx= (tok/hash-bytes-str "AbCd" 1 mn) fnv0)
+         (fx= (tok/hash-bytes-str "AbCd" mn mx) (tok/hash-bytes-str "AbCd" 0 4))
+         (fx= (tok/hash-bytes-str "AbCd" mx mx) fnv0)
+         (fx= (tok/cmp-u8-slices u 1 mn 0 0) 0)
+         (fx= (tok/cmp-u8-slices u 1 mn 0 4) -1)
+         (fx= (tok/cmp-u8-slices u 0 4 1 mn) 1)
+         (fx= (tok/cmp-u8-slices u mn mx 0 4) 0)
+         (fx= (tok/cmp-u8-slices u mx mx 0 0) 0)
+         (fx= (tok/cmp-str-slice "abcd" 1 mn "") 0)
+         (fx= (tok/cmp-str-slice "abcd" 1 mn "a") -1)
+         (fx= (tok/cmp-str-slice "abcd" mn mx "abcd") 0)
+         (fx= (tok/cmp-str-slice "abcd" mx mx "") 0)
+         (equal (tok/slice-lower-ascii "AbCd" 1 mn) "")
+         (equal (tok/slice-lower-ascii "AbCd" mn mx) "abcd")
+         (equal (tok/slice-lower-ascii "AbCd" mx mn) ""))))
+
+;; Verifies empty/1-byte strings, long token/sep/Unicode runs, custom TokOpts, and stemmed-to-stopword drops.
+(def- check-tok-edge-cases () -> bool
+  (let* ((long-lo (rep-byte 97 200 (strbuf-new 200)))
+         (long-up (rep-byte 65 200 (strbuf-new 200)))
+         (long-sep (rep-byte 45 200 (strbuf-new 200)))
+         (ea (cat (bytes-byte 195) (bytes-byte 169)))
+         (bad-utf8 (cat (bytes-byte 255) (bytes-byte 128)))
+         (uword (cat "Caf" ea))
+         (uroot (cat "caf" ea))
+         (ulong (cat uword " " uword " " bad-utf8 " " uword " " uword))
+         (o-wide (tok/make-tokopts nil nil 1 256))
+         (o-bnd (tok/make-tokopts nil nil 3 5))
+         (o-inv (tok/make-tokopts nil nil 5 3))
+         (o-stem-only (tok/make-tokopts t nil 1 128))
+         (o-eng (tok/english-tok-opts)))
+    (and (null (tok/tokenize ""))
+         (null (tok/tokenize "!"))
+         (equal (tok/tokenize "a") (list "a"))
+         (equal (tok/tokenize "A") (list "a"))
+         (equal (tok/tokenize "0") (list "0"))
+         (null (tok/tokenize-opts "A" o-eng))
+         (equal (tok/tokenize-opts "Z" o-eng) (list "z"))
+         (null (tok/tokenize long-lo))
+         (equal (tok/tokenize-opts long-lo o-wide) (list long-lo))
+         (equal (tok/tokenize-opts long-up o-wide) (list long-lo))
+         (null (tok/tokenize long-sep))
+         (equal (tok/tokenize (cat long-sep "Ab9" long-sep)) (list "ab9"))
+         (equal (tok/tokenize ulong) (list uroot uroot uroot uroot))
+         (equal (tok/tokenize-opts "a bb ccc dddd eeeee ffffff" o-bnd) (list "ccc" "dddd" "eeeee"))
+         (null (tok/tokenize-opts "a bb ccc dddd eeeee" o-inv))
+         (null (tok/tokenize-opts "hers yours Hers YOURS" o-eng))
+         (equal (tok/tokenize-opts "hers yours" o-stem-only) (list "her" "your"))
+         (equal (tok/normalize-token "hers" o-eng) "")
+         (equal (tok/normalize-token "yours" o-eng) "")
+         (equal (tok/normalize-token "hers" o-stem-only) "her")
+         (equal (tok/normalize-token "yours" o-stem-only) "your"))))
+
+;; Builds a large 16 KiB repeated ASCII document to verify O(1)-stack tail recursion under --wasm-no-tail-call.
+(def- build-large-doc ((k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str sb)
+    (build-large-doc (fx- k 1)
+                     (strbuf-push-str! sb "The Running National Management System 2026 -- Between Vectorized Engines! "))))
+
+;; Counts elements in a list in O(1) stack.
+(def- list-count ((xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc (list-count (cdr xs) (fx+ acc 1))))
+
+;; Runs all Wave-7V bm25_tok correctness, carry-free SWAR, stopword, stemmer, and O(1)-stack checks.
+(def- run-all () -> Tally
+  (let* ((t0 (make-tally 0 nil))
+         (t1 (check "swar-65536-pairs" (check-swar-65536 0) t0))
+         (t2 (check "alnum-16384-pairs" (check-alnum-16384 0) t1))
+         (stops (all-stopwords))
+         (t3 (check "stopwords-all-105" (check-stopwords-all stops 0 (vec-len stops) (tok/english-tok-opts)) t2))
+         (t4 (check "stopwords-1byte-exact2" (fx= (count-stop1 0 0) 2) t3))
+         (t5 (check "stopwords-2byte-exact21" (fx= (count-stop2 97 97 0) 21) t4))
+         (t6 (check "stemmer-all-branches" (check-stemmer) t5))
+         (t6b (check "stopword-sentinels-nul-ff" (check-stopword-sentinels 1) t6))
+         (t7 (check "cmp-lengths-0-40-bit7" (check-cmp-lengths "abcdefghijklmnopqrstuvwxyz0123456789ABCD" 0 40) t6b))
+         (t7b (check "cmp-opposing-and-prefix"
+                     (and (check-cmp-opposing 0) (check-cmp-prefix "abcdefghijklmnopq" 0))
+                     t7))
+         (t7c (check "eq-mismatches-all-lanes" (check-eq-mismatches 0) t7b))
+         (t8 (check "bounds-clamping-and-wrap"
+                    (and (equal (tok/slice-lower-ascii "AbCd" -5 99) "abcd")
+                         (equal (tok/slice-lower-ascii "AbCd" 3 1) "")
+                         (fx= (tok/hash-ascii-slice "AbCd" -5 99) (tok/hash-bytes-str "abcd" 0 4))
+                         (fx= (tok/cmp-str-slice "abc" -3 10 "abc") 0)
+                         (not (tok/eq-str-slice? "abc" -1 3 "abc" 0 3))
+                         (not (tok/eq-ascii-lower-str? "abc" 0 4 "abc" 0 4))
+                         (check-wrap-bounds))
+                    t7c))
+         (t8b (check "tok-edge-cases-and-opts" (check-tok-edge-cases) t8))
+         (t9 (check "unicode-tokenize"
+                    (let ((ea (cat (bytes-byte 195) (bytes-byte 169)))
+                          (up (cat (bytes-byte 206) (bytes-byte 145) (bytes-byte 206) (bytes-byte 146) (bytes-byte 206) (bytes-byte 147)))
+                          (lo (cat (bytes-byte 206) (bytes-byte 177) (bytes-byte 206) (bytes-byte 178) (bytes-byte 206) (bytes-byte 179))))
+                      (equal (tok/tokenize (cat "Caf" ea " " up " 123"))
+                             (list (cat "caf" ea) lo "123")))
+                    t8b))
+         (big (build-large-doc 220 (strbuf-new 16384)))
+         (big-def (tok/tokenize big))
+         (big-eng (tok/tokenize-opts big (tok/english-tok-opts)))
+         (t10 (check "large-16k-o1-stack"
+                     (and (fx= (list-count big-def 0) 1980)
+                          (fx= (list-count big-eng 0) 1540)
+                          (equal (car big-eng) "run"))
+                     t9)))
+    t10))
+
+;; Formats failed test labels into a space-separated string.
+(def- fmt-fails ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (fmt-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc " " (car xs))))))
+
+;; Entrypoint returning ALL_TESTS_PASSED on success or failing check labels (100% pure, --caps none).
+(def main () -> str
+  (let* ((res (run-all))
+         (fs (tally-fails res)))
+    (if (null fs)
+      (cat "ALL_TESTS_PASSED " (str (tally-count res)))
+      (cat "FAIL: " (fmt-fails (reverse fs) "")))))

@@ -4728,6 +4728,9 @@
       (rat search-core-check "text.posting_query")
       (ra run-modes "search --strict-types --caps none" "tests/stdlib/text/search_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "search" "tests/stdlib/text/search_test.aln")
+      (ra run-modes "bm25_tok_w7v --strict-types --caps none" "tests/stdlib/text/bm25_tok_w7v_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "bm25_tok_w7v" "tests/stdlib/text/bm25_tok_w7v_test.aln")
+      (rat run-pure-wasm32-compact "bm25_tok_w7v" "tests/stdlib/text/bm25_tok_w7v_test.aln")
       (ra run-modes "text.posting_set + text.posting_query + ScoreAccum (--strict-types --caps io,fs-ro)" "tests/core/posting_set_test.aln"
         ("--strict-types" "--caps" "io,fs-ro") "PASS posting_set_test" all)
       (rat run-caps-a64 "posting_set" "tests/core/posting_set_test.aln" "io,fs-ro")
