@@ -73,7 +73,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The web server no longer sends a body when it answers `HEAD` with an error of its own (RFC 9110 section 9.3.2). A bad
   request target, a missing asset, an unusable response from a handler and the like now give `HEAD` the status and fields
   of `GET` alone, over plain HTTP/1.1 and HTTP/2, in MVC apps and in the development servers. Before, the text could be
-  read as the start of the next HTTP/1.1 answer, and HTTP/2 clients gave up the stream.
+  read as the start of the next HTTP/1.1 answer, and HTTP/2 clients gave up the stream. `acr_http`, refused `acr_ws`
+  upgrades and the HTTP endpoint of the warehouse no longer send a body for `HEAD` either.
 - Fix stale `opt_notes_test` `-O2` leaf-loop provenance expectation: dead integer-specialized twin `sum-n__fx` is pruned (`854f5b33b1`), so `sum-n` inlining now reports `"into":["main"]`.
 - **ACR scheduler lock race fixed:** a worker that gave up its queue lock to drain its remote inbox went on without the
   lock when a thief had emptied the inbox first. It could then lose actors, damage its overflow list or release a lock

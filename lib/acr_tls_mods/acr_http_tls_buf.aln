@@ -4,7 +4,7 @@
 ;;; Internal sub-module: import lib/acr_http.aln (which keeps the public API) rather than this file.
 
 (module acr_http_tls_buf
-  (export tls-deadline-from tls-chunk-deadline tls-read-chunk tls-read-chunk-dl tls-tail tls-gather-delim)
+  (export tls-deadline-from tls-chunk-deadline tls-read-chunk tls-read-chunk-dl tls-tail first-bytes tls-gather-delim)
   (import acr_tls :as tls)
 
   ;; Saturating monotonic deadline from an arbitrary now-ns and timeout-ms (negative waits indefinitely).
@@ -60,8 +60,17 @@
         ((fx<= m n) s)
         (t (sub s (fx- m n) m)))))
 
+  ;; The first n bytes of pieces, newest first, or all of them when they have fewer. Copies no more than n bytes per
+  ;; piece that it needs, so a refused request is not joined only to look at its method.
+  (def first-bytes ((pieces (list str)) (n i64)) -> str (first-bytes-loop (reverse pieces) n ""))
+  (def- first-bytes-loop ((ps (list str)) (n i64) (acc str)) -> str
+    (if (or (null ps) (fx>= (len acc) n)) acc
+      (let* ((p (car ps)) (want (fx- n (len acc))))
+        (first-bytes-loop (cdr ps) n (cat acc (if (fx> (len p) want) (sub p 0 want) p))))))
+
   ;; Bounded delimiter gatherer under one overall monotonic deadline so 1-byte drips cannot extend timeouts.
-  ;; Accumulates chunks in O(1) via cons and performs one linear O(n) join only when the delimiter is found.
+  ;; Accumulates chunks in O(1) via cons and performs one linear O(n) join only when the delimiter is found
+  ;; within cap; past cap only the first 8 bytes come back.
   (def- tls-gather-delim-loop ((conn tls/TLSConnection) (pieces (list str)) (total i64) (tail str) (delim str)
                                (cap i64) (deadline-ns i64) (poll bool)) -> (tuple sym tls/TLSConnection str i64) !io
     (let ((r (tls-read-chunk-loop conn deadline-ns 16 poll)))
@@ -78,17 +87,18 @@
              ((fx>= k 0)
               (let ((idx (fx+ (fx- total (len tail)) k)))
                 (if (fx> (fx+ idx (len delim)) cap)
-                  (vec 'cap c1 "" (fx+ total dlen))
+                  (vec 'cap c1 (first-bytes (cons data pieces) 8) (fx+ total dlen))
                   (vec 'ok c1 (if (null pieces) data (bytes-concat (reverse (cons data pieces)))) idx))))
-             ((fx>= dlen (fx- cap total)) (vec 'cap c1 "" (fx+ total dlen)))
+             ((fx>= dlen (fx- cap total)) (vec 'cap c1 (first-bytes (cons data pieces) 8) (fx+ total dlen)))
              (t
               (tls-gather-delim-loop c1 (cons data pieces) (fx+ total dlen)
                 (tls-tail probe (fx- (len delim) 1)) delim cap deadline-ns poll))))))))
 
   ;; Gathers decrypted records after the total bytes held in pieces until delim appears, searching only each new record
   ;; and the tail before it, so a peer sending 1-byte records costs neither quadratic copying nor a heap object per
-  ;; byte. Returns #(tag conn joined idx): 'ok with the delimiter offset, 'cap once cap bytes hold no delimiter,
-  ;; 'timeout or 'eof (idx is then the byte count held, 0 for a clean EOF).
+  ;; byte. Returns #(tag conn joined idx): 'ok with the delimiter offset, 'cap once cap bytes hold no delimiter
+  ;; (joined is then the first 8 bytes, enough to see the method), 'timeout or 'eof (idx is then the byte count held, 0 for
+  ;; a clean EOF).
   (def tls-gather-delim ((conn tls/TLSConnection) (pieces (list str)) (total i64) (tail str) (delim str)
                          (cap i64) (timeout-ms i64)) -> (tuple sym tls/TLSConnection str i64) !io
     (if (or (fx< total 0) (fx<= cap 0) (fx>= total cap) (fx= (len delim) 0) (fx> (len tail) total))

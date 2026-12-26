@@ -204,7 +204,7 @@
   (def tls-read-http-response-cap ((conn tls/TLSConnection) (buf str) (method str) (timeout-ms i64) (rem-1xx i64)
                                    (max-body i64)) -> (tuple sym (? HttpClientResp) str tls/TLSConnection) !io
     (match (tls-read-header-block conn buf 65536 timeout-ms 0)
-      ((TlsHdrErr c1 _ _) (vec 'err nil "" c1))
+      ((TlsHdrErr c1 _ _ _) (vec 'err nil "" c1))
       ((TlsHdrOk c1 hdr-block rest0)
        (let* ((hblen (len hdr-block))
               (first-crlf (string-find hdr-block "\r\n" 0))

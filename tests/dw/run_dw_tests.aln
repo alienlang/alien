@@ -1780,6 +1780,11 @@
          (alnr-ok (ok-let ((pr (wire/dw-alnr-decode-reply (cdr (wire/dw-alnr-handle-frame wcat fr)))))
                     (and (fx= (car pr) 0) (has-sub (cdr pr) "3,60.0"))))
          (http? (lambda ((want str) (req str)) -> bool (has-sub (cdr (wire/dw-http-handle-request wcat req)) want)))
+         ;; An error has the same fields for HEAD as for POST, and no body.
+         (http-head? (lambda ((req str)) -> bool
+                       (let ((p (cdr (wire/dw-http-handle-request wcat (cat "POST " req)))) (end "\r\n\r\n"))
+                         (and (fx> (len p) (fx+ (string-find p end 0) 4))
+                              (equal (cdr (wire/dw-http-handle-request wcat (cat "HEAD " req))) (sub p 0 (fx+ (string-find p end 0) 4)))))))
          (auth "Authorization: Bearer secret-token-123456\r\n")
          (bad "400 Bad Request")
          (n256 (rep-strbuf "X" 256 (strbuf-new 256)))
@@ -1793,6 +1798,8 @@
                                    "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n"))
                        (http? bad (cat "GET /health HTTP/1.1\r\nAuthorization: Bearer wrong\r\n" auth "\r\n"))
                        (http? bad (cat "GET /health GARBAGE/9.9\r\n" auth "\r\n"))
+                       (http-head? "/tables HTTP/1.1\r\n\r\n") (http-head? (cat "/none HTTP/1.1\r\n" auth "\r\n"))
+                       (http-head? (cat "/health GARBAGE/9.9\r\n" auth "\r\n"))
                        (http? bad (cat "GET /health HTTP/1.1\r\n" auth "X-Evil: a\nb\r\n\r\n"))
                        (http? "200 OK" (cat "GET /health HTTP/1.0\r\n" auth "\r\n"))
                        (http? bad (cat "GET /hea" (bytes-byte 1) "lth HTTP/1.1\r\n" auth "\r\n"))

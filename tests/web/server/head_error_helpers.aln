@@ -1,6 +1,7 @@
 ;;; Requests that a server refuses, sent with GET and with HEAD, for head_error_test.aln and head_error_acr_test.aln.
 (module head_error_helpers
-  (export Peer make-peer chk need rep ask h1 ask-peer fields-len full same-fields each-refused in-step no-body endless late-end)
+  (export Peer make-peer peer-port peer-pin chk need rep ask h1 ask-peer tls-half
+    fields-len full same-fields each-refused in-step no-body endless late-end)
   (import acr_net :as net)
   (import acr_tls :as tls)
   (import web.types :as wt)
@@ -65,6 +66,29 @@
   ;; The whole reply of p to the request w.
   (def ask-peer ((p Peer) (w str)) -> str (!io !fs-ro !actors)
     (ask-pieces p (if (peer-cut p) (list (sub w 0 2) (sub w 2 (len w))) (list w))))
+
+  ;; The socket of c.
+  (def- fd-of ((c tls/TLSConnection)) -> i64 (match c ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)))
+
+  ;; The reply of p to the pieces ps when the client says goodbye behind them and goes on reading, which takes two owners of
+  ;; the connection. The reader has to begin before the writer ends, and can read once: the server sends an error as one
+  ;; record.
+  (def tls-half ((p Peer) (ps (list str))) -> str (!io !fs-ro !actors)
+    (let* ((c (need "tls" (tls/acr-tls-connect-opts "127.0.0.1" (peer-port p) "localhost" (map 'pin (peer-pin p) 'alpn "http/1.1"))))
+           (ends (need "tls halves" (tls/acr-tls-handoff-duplex c))) (rx (cdr ends)) ((me (pid str)) (self)))
+      (spawn (lambda ()
+               (let ((rd (tls/acr-tls-read-duplex rx 8000 (lambda () t))))
+                 ;; Nobody else wipes the keys of this half.
+                 (if (null rd) nil (tls/acr-tls-scrub (car rd)))
+                 (send me (if (or (null rd) (not (stringp (cdr rd)))) "" (cdr rd)))))
+        nil)
+      (recv-match ((:after 60) nil))
+      (tls/acr-tls-close-notify (tls-pieces (car ends) ps))
+      ;; Here both halves are done. After a good read and a good goodbye the socket is still open, and it is closed here.
+      ;; When the read or the goodbye failed, that half has closed it for both, and this call finds nothing to close.
+      (let ((out (recv-match (w :when (stringp w) w) ((:after 10000) (error "head_error FAIL: no reply over half of TLS")))))
+        (net/acr-tcp-close (fd-of c))
+        out)))
 
   ;; Length of the status line and fields of w with the empty line, or 3 when w has no end of them.
   (def fields-len ((w str)) -> i64 (fx+ (string-find w "\r\n\r\n" 0) 4))
