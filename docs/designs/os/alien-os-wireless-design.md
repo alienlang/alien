@@ -23,10 +23,10 @@ Archived: finalized the three closing Option-A clarifications (`WL-QUAL-HW-INTER
 
 1. **Zero SoftMAC, zero baseband RF in AlienOS:** targets strictly FullMAC Wi-Fi, standard BLE 5.x HCI, 802.15.4 transceivers, and USB MBIM cellular modems.
 2. **Trusted control brokers + untrusted RX-only adapters:** hardware-free trusted brokers (`wland 43`, `bled 45`, `wpand 32`, `wwand 39`) hold sole outbound TX authority via immutable one-use `WlTxTicket`s, while untrusted RX adapters (`wlan_drv 42`, `ble_drv 44`, `wpan_drv 38`, `wwan_drv 47`) only schedule RX buffers into trusted immutable `WlRxCompletion` snapshots.
-3. **Modern-only cryptography, zero legacy downgrade:** `lib/os/net_wl_access.aln` unconditionally refuses WEP, TKIP, WPA1, WPA2-PSK, SAE hunting-and-pecking, unprotected management frames, BLE Legacy/Just-Works/Passkey/OOB pairing, unencrypted 802.15.4 (`sec_level < 6`), and raw cellular AT/vendor MBIM commands.
+3. **Modern-only cryptography, zero legacy downgrade:** `lib/os/net_wl_mods/net_wl_access.aln` unconditionally refuses WEP, TKIP, WPA1, WPA2-PSK, SAE hunting-and-pecking, unprotected management frames, BLE Legacy/Just-Works/Passkey/OOB pairing, unencrypted 802.15.4 (`sec_level < 6`), and raw cellular AT/vendor MBIM commands.
 4. **Radio scans are location sensors:** delivery-only `AOSWLP1` permits + atomic `ScanPubCommit.pub_commit_word` CAS + `CLS-SENSITIVE (3)` (`obj-sinks = 3`) provenance merge before exposing any scan entry, count, or status; broker scan buffers tag every entry at intake with immutable `(boot_id, radio_id, attachment_id, rf_power_epoch, permit_gen, scan_txn_id, sess_id, sess_epoch, display_epoch)`.
 5. **Single `NetBroker` spine (`interface_count <= 1`):** integrates Wi-Fi (`link_kind = 1`), MBIM (`link_kind = 2`), and 6LoWPAN (`link_kind = 3`) into `NetBroker` with zero wireless code in wired/Wasm profiles (`0 B` transitive).
-6. **Strict crypto boundary (`CRYPTO_HITS = 0`):** zero inline crypto; all keys stay in locked `SecretBuf` handles via `lib/os/net_wl_crypto_port.aln`.
+6. **Strict crypto boundary (`CRYPTO_HITS = 0`):** zero inline crypto; all keys stay in locked `SecretBuf` handles via `lib/os/net_wl_mods/net_wl_crypto_port.aln`.
 
 ### 0.3 Threat Model, Trusted Computing Base & Honest Residuals
 
@@ -50,7 +50,7 @@ SoftMAC, monitor/injection, Wi-Fi AP/P2P/mesh/802.11r/WPA3-Enterprise, Classic B
 
 ### 1.2 Crypto-Owned Seams (`CRYPTO_HITS = 0`) & Locked `SecretBuf` Custody
 
-Consumes read-only `lib/crypto*` + locked `SecretBuf` primitives (`C-WL1` P-256 ECDH & SAE-H2E, `C-WL2` AES-128-CMAC, `C-WL3` AES-128-CCM/CCM*, `C-WL4` AES-128 Key Wrap, `C-WL5` locked-buffer HMAC/HKDF/KDF-SHA256-512/AES-128 block & key fingerprint) strictly via `lib/os/net_wl_crypto_port.aln` (`WlCryptoOp` over opaque `KeySlotId`, zero GC `str` key copies).
+Consumes read-only `lib/crypto*` + locked `SecretBuf` primitives (`C-WL1` P-256 ECDH & SAE-H2E, `C-WL2` AES-128-CMAC, `C-WL3` AES-128-CCM/CCM*, `C-WL4` AES-128 Key Wrap, `C-WL5` locked-buffer HMAC/HKDF/KDF-SHA256-512/AES-128 block & key fingerprint) strictly via `lib/os/net_wl_mods/net_wl_crypto_port.aln` (`WlCryptoOp` over opaque `KeySlotId`, zero GC `str` key copies).
 
 ### 1.3 Keystore, Desktop Shell & HW-HAL Seams
 
@@ -121,7 +121,7 @@ Wired and Wasm profiles (`T0`, `T1`, `T1-TLS`, `T2`, `T3-Wasm`) keep `0 B` trans
 ## 6. Certified Wireless Policy (`AOSWL1`), Permits (`AOSWLP1`) & Lifecycle / Lock Discipline
 
 <a id="61-canonical-binary-wireless-policy-aoswl1-libos_net_wl_profilesaln"></a>
-### 6.1 Canonical Binary Wireless Policy (`AOSWL1`, `lib/os/net_wl_profiles.aln`)
+### 6.1 Canonical Binary Wireless Policy (`AOSWL1`, `lib/os/net_wl_mods/net_wl_profiles.aln`)
 
 Canonical little-endian binary format (`"AOSWL1\0"`, `version = 1`, `<= 65,536 B`, SHA-256 pinned in `AOSU1` v2) containing sorted `WlRadioRow`, `WlFwRow`, `WlanProfRow`, `BleGrantRow`, `WpanPeerRow`, and `WwanApnRow` tables validated fail-closed (`WV1..WV12`).
 
@@ -133,10 +133,10 @@ Canonical little-endian binary format (`"AOSWL1\0"`, `version = 1`, `<= 65,536 B
 ---
 
 <a id="7-proven-wireless-access-kernel-libos_net_wl_accessaln--lean-4-proof-plan"></a>
-## 7. Proven Wireless Access Kernel (`lib/os/net_wl_access.aln`) & Lean 4 Proof Plan
+## 7. Proven Wireless Access Kernel (`lib/os/net_wl_mods/net_wl_access.aln`) & Lean 4 Proof Plan
 
 <a id="71-exact-23-root-extraction-manifest-libos_net_wl_accessaln-all-inputs-in-infix61"></a>
-### 7.1 Exact 23-Root Extraction Manifest (`lib/os/net_wl_access.aln`, All Inputs in `inFix61`)
+### 7.1 Exact 23-Root Extraction Manifest (`lib/os/net_wl_mods/net_wl_access.aln`, All Inputs in `inFix61`)
 
 Zero-import pure 23-root decision kernel mechanically extracted into `bench/verify/os/net/OsNetWlExtracted.lean` covering Wi-Fi suite/EAPOL/KRACK/firmware/MAC (`os-wl-fw-stage-ok`, `os-wl-eapol-rx-ok`, `os-wl-key-install-ok`, `os-wl-mac-priv-ok`),
 BLE pairing/RPA/ATT/handle promotion (`os-wl-ble-pair-ok`, `os-wl-ble-rpa-ok`, `os-wl-ble-att-ok`), 802.15.4/6LoWPAN (`os-wl-wpan-tx-ok`, `os-wl-wpan-rx-ok`, `os-wl-6lo-frag-ok`), WWAN PDN/roaming/metering (`os-wl-wwan-pdn-ok`), and scan permits (`os-wl-scan-admit-ok`, `os-wl-scan-deliver-ok`).

@@ -1123,7 +1123,7 @@
          (_w (write-file wide "(def f () -> i64 (!fs-ro !try) 1)\n(def main () -> i64 (f))\n"))
          (r1 (sh/exec-timeout 300 nil
                (list "build/alien" "--caps" "fs-ro" "--check-only" "--lib-dir" "lib"
-                     "--file" "lib/os/net_t1_tls_ca_loop.aln") ""))
+                     "--file" "lib/os/net_proto_mods/net_t1_tls_ca_loop.aln") ""))
          (r2 (sh/exec-timeout 120 nil
                (list "build/alien" "--caps" "fs-ro" "--check-only" "--file" wide) ""))
          (e2 (cat (at r2 1) (at r2 2)))

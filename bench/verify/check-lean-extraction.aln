@@ -626,12 +626,12 @@
 
 ;; True when p is either the nested or flat AlienNet freestanding module path.
 (def- os-net-fs-dual-path-p ((p str)) -> bool
-  (or (equal p "lib/os/net_freestanding.aln")
+  (or (equal p "lib/os/net_mods/net_freestanding.aln")
       (equal p "lib/os_net_freestanding.aln")))
 
-;; Resolves lib/os/net_freestanding.aln vs lib/os_net_freestanding.aln under root (fail-closed if both or neither exist).
+;; Resolves lib/os/net_mods/net_freestanding.aln vs lib/os_net_freestanding.aln under root (fail-closed if both or neither exist).
 (def- resolve-os-net-fs-under ((root str)) -> (pair sym str) !fs-ro
-  (let* ((nested "lib/os/net_freestanding.aln")
+  (let* ((nested "lib/os/net_mods/net_freestanding.aln")
          (flat "lib/os_net_freestanding.aln")
          (n-sym (path-has-symlink-component-p root nested))
          (f-sym (path-has-symlink-component-p root flat))
@@ -640,10 +640,10 @@
     (cond
       ((or n-sym f-sym) (cons 'err "forbidden symlink on AlienNet freestanding module path"))
       ((and has-n has-f)
-       (cons 'err "ambiguous AlienNet freestanding module: both lib/os/net_freestanding.aln and lib/os_net_freestanding.aln exist"))
+       (cons 'err "ambiguous AlienNet freestanding module: both lib/os/net_mods/net_freestanding.aln and lib/os_net_freestanding.aln exist"))
       (has-n (cons 'ok nested))
       (has-f (cons 'ok flat))
-      (t (cons 'err "missing AlienNet freestanding module: neither lib/os/net_freestanding.aln nor lib/os_net_freestanding.aln exists")))))
+      (t (cons 'err "missing AlienNet freestanding module: neither lib/os/net_mods/net_freestanding.aln nor lib/os_net_freestanding.aln exists")))))
 
 ;; Typed Alien-S and AlienOS S1/unified/freestanding/whole-system extractor checks.
 (def- manifest-alien-s-and-os-extract () -> (list CheckEntry)
@@ -684,7 +684,7 @@
       "build/alien-run --lib-dir lib tools/os_unified_extract.aln")
     (rv-entry "os-extract-net-freestanding" "ExtractedOsNetFreestanding"
       "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
-      (list "lib/os/net_freestanding.aln" "lib/os_net_freestanding.aln"
+      (list "lib/os/net_mods/net_freestanding.aln" "lib/os_net_freestanding.aln"
             "tools/os_unified_extract.aln" "tools/scripts/os_lean_extract_core.aln"
             "examples/alien_os/unified_x64/capstone_net_leaves.aln")
       (list "bench/verify/os/net/OsNetFreestandingBridge.lean")
@@ -695,7 +695,7 @@
       (list "lib/os/whole_access.aln" "lib/os/whole_ceilings.aln"
             "lib/os/whole_audit_v2.aln" "lib/os/whole_audit_v3.aln" "lib/os/whole_audit_v4.aln"
             "lib/os/access_cert.aln" "lib/os/boot_cert.aln"
-            "lib/os/dev_cert.aln" "lib/os/net_cert.aln" "lib/os/ui_cert.aln")
+            "lib/os/dev_cert.aln" "lib/os/net_mods/net_cert.aln" "lib/os/ui_cert.aln")
       (list "bench/verify/os/AlienOsWholeSystemCert.lean")
       "build/alien-run --lib-dir lib tools/os_whole_audit.aln --canonical --emit-lean bench/verify/os/AlienOsWholeSystemCert.lean")))
 
@@ -792,8 +792,8 @@
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-hardening-typed" "OsNetHardeningTypedExtracted"
       "bench/verify/os/typed_extract/OsNetHardeningTypedExtracted.lean"
-      (list "lib/os/net_quic_reasm.aln" "lib/os/net_h2.aln" "lib/os/net_wl_abi.aln"
-            "lib/os/net_wpan.aln" "lib/os/net_wl_failover.aln")
+      (list "lib/os/net_proto_mods/net_quic_reasm.aln" "lib/os/net_proto_mods/net_h2.aln" "lib/os/net_wl_mods/net_wl_abi.aln"
+            "lib/os/net_radio_mods/net_wpan.aln" "lib/os/net_wl_mods/net_wl_failover.aln")
       (list "bench/verify/os/typed_extract/OsNetHardeningTypedProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-whole-system-v4" "OsWholeSystemV4Extracted" "bench/verify/whole_v4/OsWholeSystemV4Extracted.lean"
@@ -804,50 +804,50 @@
 (def- manifest-os-net-and-vault () -> (list CheckEntry)
   (list
     (rv-entry "os-net-access" "OsNetAccessExtracted" "bench/verify/os/net/OsNetAccessExtracted.lean"
-      (list "lib/os/net_access.aln" "lib/os/net_url.aln")
+      (list "lib/os/net_mods/net_access.aln" "lib/os/net_proto_mods/net_url.aln")
       (list "bench/verify/os/net/OsNetAccessSafety.lean" "bench/verify/os/net/OsNetAccessObligations.lean"
             "bench/verify/os/net/AlienOsNetCert.lean" "bench/verify/os/net/OsNetAccessBridge.lean"
             "bench/verify/os/net/OsNetFreestandingBridge.lean" "bench/verify/os/AlienOsWholeSystemCert.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-tcp" "OsNetTcpExtracted" "bench/verify/os/net/OsNetTcpExtracted.lean"
-      (list "lib/os/net_tcp_access.aln") (list "bench/verify/os/net/OsNetTcpSafety.lean")
+      (list "lib/os/net_proto_mods/net_tcp_access.aln") (list "bench/verify/os/net/OsNetTcpSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-ipv6" "OsNetIpv6Extracted" "bench/verify/os/net/OsNetIpv6Extracted.lean"
-      (list "lib/os/net_ipv6_access.aln") (list "bench/verify/os/net/OsNetIpv6Safety.lean")
+      (list "lib/os/net_proto_mods/net_ipv6_access.aln") (list "bench/verify/os/net/OsNetIpv6Safety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-tcp-srv" "OsNetTcpSrvExtracted" "bench/verify/os/net/OsNetTcpSrvExtracted.lean"
-      (list "lib/os/net_tcp_srv_access.aln") (list "bench/verify/os/net/OsNetTcpSrvSafety.lean")
+      (list "lib/os/net_proto_mods/net_tcp_srv_access.aln") (list "bench/verify/os/net/OsNetTcpSrvSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-tls-native" "OsNetTlsNativeExtracted" "bench/verify/os/net/OsNetTlsNativeExtracted.lean"
-      (list "lib/os/net_tls_access.aln") (list "bench/verify/os/net/OsNetTlsNativeSafety.lean")
+      (list "lib/os/net_proto_mods/net_tls_access.aln") (list "bench/verify/os/net/OsNetTlsNativeSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-quic" "OsNetQuicExtracted" "bench/verify/os/net/OsNetQuicExtracted.lean"
-      (list "lib/os/net_quic_access.aln") (list "bench/verify/os/net/OsNetQuicSafety.lean")
+      (list "lib/os/net_proto_mods/net_quic_access.aln") (list "bench/verify/os/net/OsNetQuicSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-h3" "OsNetH3Extracted" "bench/verify/os/net/OsNetH3Extracted.lean"
-      (list "lib/os/net_h3_access.aln") (list "bench/verify/os/net/OsNetH3Safety.lean")
+      (list "lib/os/net_proto_mods/net_h3_access.aln") (list "bench/verify/os/net/OsNetH3Safety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-browser-tab" "OsNetBrowserTabExtracted" "bench/verify/os/net/OsNetBrowserTabExtracted.lean"
       (list "lib/browser/net_tab_access.aln") (list "bench/verify/os/net/OsNetBrowserTabSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-hardening" "OsNetHardeningExtracted" "bench/verify/os_net_extract/OsNetHardeningExtracted.lean"
-      (list "lib/os/net_quic_reasm.aln" "lib/os/net_h2.aln" "lib/os/net_tcp_srv.aln"
-            "lib/os/net_tcp_srv_access.aln")
+      (list "lib/os/net_proto_mods/net_quic_reasm.aln" "lib/os/net_proto_mods/net_h2.aln" "lib/os/net_proto_mods/net_tcp_srv.aln"
+            "lib/os/net_proto_mods/net_tcp_srv_access.aln")
       (list "bench/verify/os_net_extract/OsNetHardeningExtractionProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl" "OsNetWlExtracted" "bench/verify/os/net/OsNetWlExtracted.lean"
-      (list "lib/os/net_wl_access.aln")
+      (list "lib/os/net_wl_mods/net_wl_access.aln")
       (list "bench/verify/os/net/OsNetWlSafety.lean" "bench/verify/os/net/AlienOsWlCert.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl-sm" "OsNetWlSmExtracted" "bench/verify/os_net_extract/OsNetWlSmExtracted.lean"
-      (list "lib/os/net_wl_abi.aln" "lib/os/net_wpan.aln")
+      (list "lib/os/net_wl_mods/net_wl_abi.aln" "lib/os/net_radio_mods/net_wpan.aln")
       (list "bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl-v4" "OsNetWlV4Extracted" "bench/verify/os/net/OsNetWlV4Extracted.lean"
-      (list "lib/os/net_wl_v4_access.aln") (list "bench/verify/os/net/OsNetWlV4Safety.lean")
+      (list "lib/os/net_wl_mods/net_wl_v4_access.aln") (list "bench/verify/os/net/OsNetWlV4Safety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl-v4-sm" "OsNetWlV4SmExtracted" "bench/verify/os_net_extract/OsNetWlV4SmExtracted.lean"
-      (list "lib/os/net_wl_abi_v4.aln" "lib/os/net_ble_v4.aln" "lib/os/net_wl_failover.aln")
+      (list "lib/os/net_wl_mods/net_wl_abi_v4.aln" "lib/os/net_radio_mods/net_ble_v4.aln" "lib/os/net_wl_mods/net_wl_failover.aln")
       (list "bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl-v4-comp" "OsNetWlV4CompExtracted" "bench/verify/os/net/OsNetWlV4CompExtracted.lean"

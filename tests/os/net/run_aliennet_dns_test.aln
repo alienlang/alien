@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/net/run_aliennet_dns_test.aln -- Standalone AlienNet DNS resolver query, validation & classification tests.
 ;;;
-;;; Verifies lib/os/net_dns.aln against docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 5.3, 5.4 and Appendix A.3:
+;;; Verifies lib/os/net_proto_mods/net_dns.aln against docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 5.3, 5.4 and Appendix A.3:
 ;;;   1. Both 40 B query golden vectors (UDP + DoH) and protocol limit helpers.
 ;;;   2. Wire framing & decoder limits: truncation, UDP/DoH oversize, pointer loops, >16 hops,
 ;;;      forward pointers, trailing bytes, Z bit, max questions, max RRs, and expanded name budget.

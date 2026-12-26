@@ -5,7 +5,7 @@
 ;;;   1. tests/os/net/run_os_net_http1_test.aln (HTTP/1.1 framing, budgets, 64 KiB candidate drain, K13 redirects)
 ;;;   2. tests/run_os_net_tls_host_test.aln (AOSN1-PK-V1, AOSCA1, K15 in modes 1/2/3, K4, entropy)
 ;;;   3. examples/alien_os/net/net_t2_host.aln (pre-amendment T2 host root self-check)
-;;; PLUS direct host-loop tests (lib/os/net_host_loop.aln):
+;;; PLUS direct host-loop tests (lib/os/net_mods/net_host_loop.aln):
 ;;;   4. os-net-host-loop-boot (valid CA bundle, missing/mismatched CA fail-closed, non-host policy rejected)
 ;;;   5. Pre-amendment os-net-host-loop-step-no-flow (net-flow-export -> ERR_NOSYS, zero AlienFS mutation)
 ;;;      and joint quarantine latch (HostStepQuarantineLatch -> network + AlienFS quarantined)

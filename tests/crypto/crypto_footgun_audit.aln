@@ -91,7 +91,7 @@
       ;; cron's mac is macro-expanded schedule text, not a message authentication code.
       (and (equal p "lib/cron.aln") (equal fnm "cron-parse-opts") (equal x '(equal mac s)))
       ;; Ethernet 6-byte IPv6 multicast MAC prefix (33:33::), not a message authentication code.
-      (and (equal p "lib/os/net_l2l3.aln") (equal fnm "mac-ipv6-mcast-p")
+      (and (equal p "lib/os/net_mods/net_l2l3.aln") (equal fnm "mac-ipv6-mcast-p")
            (member x '((fx= (byte mac 0) 51) (fx= (byte mac 1) 51))))
       ;; Public integer frame/state/replay/recovery counters and signature byte-length checks (i64).
       (and (equal p "lib/game/agmp_remote.aln") (equal fnm "agmp1-verify-frame")
@@ -156,7 +156,7 @@
      (or (and (equal fnm "ws-sha1") (equal n "bytes-sha1"))
          (and (equal fnm "ws-accept-key") (equal n "ws-sha1"))))
     ((equal p "lib/websocket.aln") (and (equal fnm "ws-accept-key") (equal n "sha1-pair")))
-    ((equal p "lib/os/net_ws.aln") (and (equal fnm "os-net-ws-compute-accept") (equal n "sha1")))
+    ((equal p "lib/os/net_proto_mods/net_ws.aln") (and (equal fnm "os-net-ws-compute-accept") (equal n "sha1")))
     ;; RFC 4226 / RFC 6238 HMAC-SHA1 OTP (PRF security, >= 128-bit key enforced in lib/webauth.aln).
     ((member n '("hotp-sha1" "totp-sha1" "totp-verify-sha1")) t)
     ((equal p "lib/webauth.aln")
@@ -267,7 +267,7 @@
                             (bytes-concat (hash-tls-opts-loop m1 sorted nil)))))))
            (t nil)))
     ;; AlienNet mode-3 PIN-only TLS opt-in: strictly gated to NET-TLS-MODE-PIN inside os-net-tls-build-opts.
-    ((equal p "lib/os/net_tls_host.aln")
+    ((equal p "lib/os/net_proto_mods/net_tls_host.aln")
      (and (equal fnm "os-net-tls-build-opts")
           (equal x '(if (fx= tls-mode (NET-TLS-MODE-PIN))
                       (put m0 'insecure-skip-verify "true")
@@ -305,7 +305,7 @@
              ((and (or (and security (or (weak-p n)
                                          (and (equal n "rc2")
                                               (not (and (not (s/contains (str x) "/"))
-                                                        (or (and (equal p "lib/os/net_core_state_v3.aln")
+                                                        (or (and (equal p "lib/os/net_mods/net_core_state_v3.aln")
                                                                  (equal fnm "v3-close-live-listener"))
                                                             (and (equal p "lib/os/wm.aln")
                                                                  (equal fnm "os-wm-dispatch-event"))))))))
@@ -362,7 +362,7 @@
             ;; Non-crypto local let*-binding variables named `rc2` (row count / retired contacts, 1-expr binding only).
             (not (and (equal op "rc2") (not (s/contains (str (car x)) "/"))
                       (pairp (cdr x)) (null (cdr (cdr x)))
-                      (or (and (equal p "lib/os/net_core_state_v3.aln") (equal fnm "v3-close-live-listener"))
+                      (or (and (equal p "lib/os/net_mods/net_core_state_v3.aln") (equal fnm "v3-close-live-listener"))
                           (and (equal p "lib/os/wm.aln") (equal fnm "os-wm-dispatch-event")))))) "legacy-alg")
       ((and security (entropy-name-p op) (pairp (cdr x))
             (clock-p (cdr x) (aliases-clocks aliases)) (not (clock-exception-p p x))) "clock-rng")
@@ -538,7 +538,7 @@
 ;; The pinned checks are allowed only at their real sites, with a false default and the rejection predicate intact.
 (def- pinned-tls-tests-p () -> bool
   (let ((client "lib/acr_http_client.aln") (pool "lib/acr_http_pool.aln")
-        (browser "lib/browser/net_live.aln") (host-tls "lib/os/net_tls_host.aln"))
+        (browser "lib/browser/net_live.aln") (host-tls "lib/os/net_proto_mods/net_tls_host.aln"))
     (and (null (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"false\") \"false\"))"))
          (null (scan browser "(module m (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b))) (def- tls-opts-trust-ok? ((opts (map sym str))) -> bool (let ((pin (get-or opts 'pin \"\")) (ca (get-or opts 'ca-pem \"\"))) (and (se? (get-or opts 'insecure-skip-verify \"false\") \"false\") (or (fx= (len pin) 32) (and (fx= (len pin) 0) (fx> (len ca) 0)))))))"))
          (equal (scan browser "(module m (def- se? ((a str) (b str)) -> bool t) (def- tls-opts-trust-ok? ((opts (map sym str))) -> bool (let ((pin (get-or opts 'pin \"\")) (ca (get-or opts 'ca-pem \"\"))) (and (se? (get-or opts 'insecure-skip-verify \"false\") \"false\") (or (fx= (len pin) 32) (and (fx= (len pin) 0) (fx> (len ca) 0)))))))") "tls-default")

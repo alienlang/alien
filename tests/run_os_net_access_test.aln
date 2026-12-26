@@ -2,13 +2,13 @@
 ;;; tests/run_os_net_access_test.aln -- AlienNet runtime, codec, validator & Lean 4 formal gate.
 ;;;
 ;;; Verifies Track anet-1-proven-net-lean end-to-end:
-;;;   1. Kernel root boundary & 52-bit JS safe-integer checks (lib/os/net_access.aln).
+;;;   1. Kernel root boundary & 52-bit JS safe-integer checks (lib/os/net_mods/net_access.aln).
 ;;;   2. All 70 classifier vectors of Appendix A.4, redirect truth table of Appendix A.5,
 ;;;      and all witness tuples NW1..NW10, NW12..NW19 of Appendix A.8.
-;;;   3. Canonical URL, IPv4/IPv6, special-use name, host-pattern & RFC 9110 checks (lib/os/net_url.aln).
+;;;   3. Canonical URL, IPv4/IPv6, special-use name, host-pattern & RFC 9110 checks (lib/os/net_proto_mods/net_url.aln).
 ;;;   4. AOSN1 v3 encoder/decoder round trips, fail-closed validator V1..V15 positive & negative
-;;;      fixtures (lib/os/net_profiles.aln), and all Appendix A.3 golden bytes & SHA-256 digests.
-;;;   5. Byte-exact freshness of the checked-in AlienOsNetCert.lean against lib/os/net_cert.aln (a missing or
+;;;      fixtures (lib/os/net_mods/net_profiles.aln), and all Appendix A.3 golden bytes & SHA-256 digests.
+;;;   5. Byte-exact freshness of the checked-in AlienOsNetCert.lean against lib/os/net_mods/net_cert.aln (a missing or
 ;;;      stale file fails).
 ;;;   6. --require-lean: run_verify.aln --verify-acr-file on all five AlienNet Lean modules (a missing module
 ;;;      fails), plus the Section 3.5 item 5 mutation tests (8 killed mutants, each witnessed natively and by
@@ -875,7 +875,7 @@
 
 ;; ---------------------------------------------------------------------------
 ;; 8. Mutation tests (design Section 3.5 item 5, Section 13.1 item 2), run under --require-lean.
-;;    Each mutant edits a COPY of lib/os/net_access.aln, is re-extracted with the exact
+;;    Each mutant edits a COPY of lib/os/net_mods/net_access.aln, is re-extracted with the exact
 ;;    `alien --expand-macros` + `alien-lean --roots` pipeline of bench/verify/run_verify.aln, and its
 ;;    witness is checked natively (alien-run over the mutated module) and by `decide` in Lean against
 ;;    the mutated extraction: the mutant admits (true) where the original denies (false) and the targeted
@@ -1277,7 +1277,7 @@
 ;; checked-in extraction, then runs the native and Lean witness checks in parallel waves (-j4).
 (def- run-mutation-tests ((root str) (lean str)) -> bool (!io !fs !exec !actors !try)
   (let* ((t0 (sys-time-ns))
-         (src (read-file (sh/path-join root "lib/os/net_access.aln")))
+         (src (read-file (sh/path-join root "lib/os/net_mods/net_access.aln")))
          (roots (kernel-roots src))
          (ms (mutant-specs))
          (rs (redundant-specs))

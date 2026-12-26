@@ -1363,7 +1363,7 @@ clients import the smaller foundation and all original live obligations still pa
 
 **RETAIN-SUPPORT** (800 lines). Anchor: `NH10_h2_forbidden_headers_rejected` at line 471.
 
-- Target: `lib/os/net_h2.aln`.
+- Target: `lib/os/net_proto_mods/net_h2.aln`.
 - Existing check: `tests/os/net/run_os_net_h2_doh_test.aln`.
 - Retain only the minimal bridge foundation used by `OsNetHardeningTypedProofs` and
   `OsNetHardeningExtractionProofs`. No new extraction for the six string literals in `h2-forbidden-resp-hdr-p`.
@@ -1374,8 +1374,8 @@ clients import the smaller foundation and all original live obligations still pa
 
 **COUPLE-EXTRACT** (610 lines). Anchor: `WSM16_wpan_rx_floor_blocks_replay` at line 457.
 
-- Target: `lib/os/net_wpan.aln`.
-- Production caller: `wpand-rx-process-completion` at `lib/os/net_wpand.aln:793` calls `wpan/wpan-rx-commit-floor`.
+- Target: `lib/os/net_radio_mods/net_wpan.aln`.
+- Production caller: `wpand-rx-process-completion` at `lib/os/net_radio_mods/net_wpand.aln:793` calls `wpan/wpan-rx-commit-floor`.
 - Existing check: `tests/os/net/run_os_net_wpan_test.aln`.
 - Extracted tag lengths and radio projection do not prove replay protection. AVal `wpan-rx-commit-floor`:
   split the scalar check and prove verified, durable, in-range, strictly newer commits after initialization.
@@ -1385,9 +1385,9 @@ clients import the smaller foundation and all original live obligations still pa
 
 **COUPLE-EXTRACT** (656 lines). Anchor: `WSM4_8_caseA_switch_fences_departing_flows` at line 588.
 
-- Target: `lib/os/net_wl_failover.aln:165`. Exclude `wl-failover-validate-tx-ticket`: only tests call it
+- Target: `lib/os/net_wl_mods/net_wl_failover.aln:165`. Exclude `wl-failover-validate-tx-ticket`: only tests call it
   (`tests/os/net/run_os_net_wl_failover_test.aln:55,61,111`).
-- Production caller: `apply-ctx-transition` at `lib/os/net_wl_failover.aln:237` calls `fence-flows-for-ifc`.
+- Production caller: `apply-ctx-transition` at `lib/os/net_wl_mods/net_wl_failover.aln:237` calls `fence-flows-for-ifc`.
   `wl-failover-set-ifc-state` calls the dispatcher at line 276 from `run-scen-v4-failover`
   (`examples/alien_os/wireless_lab/wireless_lab_wasm.aln:315`).
 - Existing check: `tests/os/net/run_os_net_wl_failover_test.aln` exercises a switch. The extracted lifecycle

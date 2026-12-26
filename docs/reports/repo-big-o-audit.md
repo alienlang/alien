@@ -244,14 +244,14 @@ SECTION 3: OS & XR -- lib/browser/, lib/os/
                lib/os/fs_service.aln:710, lib/os/fs_sync.aln:1313,
                lib/os/fs_sync_demo.aln:245,261,323,347,410,
                lib/os/hal_flash_ej.aln:257,294,763,1204,1461,1925,
-               lib/os/net_quic_v1.aln:1807, lib/os/net_wwand.aln:391
+               lib/os/net_proto_mods/net_quic_v1.aln:1807, lib/os/net_radio_mods/net_wwand.aln:391
   Trap Class : B (`(len (map-keys m))` / `(length (map-keys m))` materializes O(N) list!)
   Bound      : Unbounded CapTable / Space entries / flash segments N (x K fixpoint iters)
   Complexity : O(K * N) -> O(K) in loops; O(N) -> O(1) at all 24 call sites
   Fix Sketch : Mechanical 1-line replacement `(len (map-keys m))` -> `(map-len m)` across
                all 24 call sites in `lib/os/`.
 
-[OS-03] [P1] lib/os/net_loopback.aln:229, lib/os/net_core_pipe.aln:1307, lib/os/input.aln:472
+[OS-03] [P1] lib/os/net_mods/net_loopback.aln:229, lib/os/net_mods/net_core_pipe.aln:1307, lib/os/input.aln:472
   Functions  : loopback-enqueue, tx-reserve, os-input-enqueue-ex
   Trap Class : E (Unindexed FIFO snoc queue `(append q (list ev))`)
   Code       : (append evs (list ev)) / (append cur-q (list tkt)) / (append qs (list ...))

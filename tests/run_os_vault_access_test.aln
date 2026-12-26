@@ -4,7 +4,7 @@
 ;;;
 ;;; Verifies:
 ;;;   1. All 60 executable accept/reject scalar witnesses across Roots 1..18 (lib/os/vault_access.aln).
-;;;   2. VaultOrigin DNS parser parity with lib/os/net_url.aln, zero-% segment-boundary path & query
+;;;   2. VaultOrigin DNS parser parity with lib/os/net_proto_mods/net_url.aln, zero-% segment-boundary path & query
 ;;;      validators, Base32 normalizer, AOSVLT1 TLV/dir_pt/image roundtrip & hostile negatives.
 ;;;   3. AOSVP1 VV1..VV10 validator, all 5 demo digests matching bench/verify/vault/AlienOsVaultCert.lean.
 ;;;   4. Live byte-exact alien-lean extraction drift check against bench/verify/vault/OsVaultExtracted.lean.

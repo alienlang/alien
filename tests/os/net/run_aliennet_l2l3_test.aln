@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/os/net/run_aliennet_l2l3_test.aln -- Standalone verification suite for lib/os/net_l2l3.aln.
+;;; tests/os/net/run_aliennet_l2l3_test.aln -- Standalone verification suite for lib/os/net_mods/net_l2l3.aln.
 ;;;
 ;;; Verifies design Sections 4.8, 5.4, 6.6, 7.1, Appendix A.3.3, and Appendix A.6:
 ;;;   1. Appendix A.3.3 Ethernet II + IPv4 + UDP golden vector (50 B logical, IPv4 csum 0x1085,

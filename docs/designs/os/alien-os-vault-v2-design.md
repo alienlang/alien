@@ -12,7 +12,7 @@
   2. **COSE-Verified Hardware Unlock & Single-Use `UV = 1` Passkeys (`lib/os/vault_hw_uv.aln`)**
   3. **Zero-Knowledge Authenticated E2E Multi-Device Delta Sync (`lib/os/vault_sync.aln`)**
 - **Strict Non-Regression & Isolation Guarantees:**
-  - **Zero edits** to protected sets (`src/`, `.github/workflows/`, `lib/crypto*`, `lib/argon2.aln`, `lib/webauth.aln`, `lib/os/access*`, `lib/os/fs_*`, `lib/os/net_access.aln`, `lib/os/ui_access.aln`, `lib/os/dev_access.aln`, `lib/os/boot_access.aln`, `lib/os/sys.aln`, `lib/os/vault_access.aln`, `bench/verify/os/`).
+  - **Zero edits** to protected sets (`src/`, `.github/workflows/`, `lib/crypto*`, `lib/argon2.aln`, `lib/webauth.aln`, `lib/os/access*`, `lib/os/fs_*`, `lib/os/net_mods/net_access.aln`, `lib/os/ui_access.aln`, `lib/os/dev_access.aln`, `lib/os/boot_access.aln`, `lib/os/sys.aln`, `lib/os/vault_access.aln`, `bench/verify/os/`).
   - **`CRYPTO_HITS = 0`:** strictly read-only imports of `crypto`, `crypto_safe`, `crypto_p256`, `argon2`, `webauth`; all entropy originates strictly from injected `VaultRngPort`.
   - **`0 B` cold delta** on all headless/Stage-1 profiles (`T0`, `T1`, `T1-Enc`, `T1-TLS`, `T1-UDP`, `Stage 1`), cold standalone `AlienBrowser`, and the v1 `vaultd.wasm` (`<= 170 KiB` gz9) desktop bundle.
 - **Device-Local Non-Exportable Boundary & Explicit v1 Section 3.1 TOTP Amendment:**

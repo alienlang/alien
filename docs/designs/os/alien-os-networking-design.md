@@ -2,8 +2,8 @@
 # AlienOS Networking & Proven Egress Specification (`os.net_access` + `os.net_*`)
 
 - **Status:** Shipped / Archived Historical Design Record (v31.0 landed on `main`; extended and superseded for newer transports by [AlienOS Networking v2](alien-os-networking-v2-design.md) and [v3](alien-os-networking-v3-design.md); live docs: [`docs/os-networking.md`](../../os-networking.md)).
-- **Scope:** capability-addressed, non-POSIX AlienOS networking: (1) zero-import decision kernel [`lib/os/net_access.aln`](../../../lib/os/net_access.aln) (44 functions) extracted via `build/alien-lean` into `bench/verify/os/net/OsNetAccessExtracted.lean` (**510 public / 532 total** theorems across `OsNetAccessSafety`, `OsNetAccessObligations`, `OsNetAccessBridge`, `AlienOsNetCert`).
-  - (2) `NetBroker` (`lib/os/net_core*.aln`) enforcing `K1..K18`; (3) backends `native`, `native-vmm`, `host`, `browser-live`, `mock`; (4) certified per-boot policy `AOSN1` v3.
+- **Scope:** capability-addressed, non-POSIX AlienOS networking: (1) zero-import decision kernel [`lib/os/net_mods/net_access.aln`](../../../lib/os/net_mods/net_access.aln) (44 functions) extracted via `build/alien-lean` into `bench/verify/os/net/OsNetAccessExtracted.lean` (**510 public / 532 total** theorems across `OsNetAccessSafety`, `OsNetAccessObligations`, `OsNetAccessBridge`, `AlienOsNetCert`).
+  - (2) `NetBroker` (`lib/os/net_mods/net_core*.aln`) enforcing `K1..K18`; (3) backends `native`, `native-vmm`, `host`, `browser-live`, `mock`; (4) certified per-boot policy `AOSN1` v3.
 - **Companion specifications:** [AlienFS & Proven Access](alien-fs-proven-access-design.md) (shared spine), [AlienOS App API & SDK](../../os.md), Networking v2 and v3 (above).
 - **Shared spine & hard boundaries:** `ACC_MAX_ID = 4503599627370495` (`2^52 - 1`), saturating counters (never wrap), closed 6-bit sink ABI (`SINK-LOCAL=1`, `SINK-UI-RENDER=2`, `SINK-IPC-LOCAL=4`, `SINK-NET-LOOPBACK=8`, `SINK-NET-EXTERNAL=16`, `SINK-AI-AGENT=32`; v1 grants use `16`), `DomainState` + `DomainProvLock[dom_id]`, canonical domain registry (`1..13`, `33=timed`, `46=nic_drv`), `CRYPTO_HITS = 0`, Wave R0 caps (`<= 2,000` LOC/file, `<= 150` LOC/fn, 0 waivers).
 
@@ -19,7 +19,7 @@ Archived: review rounds 1-29 (final `v31.0`, incl. the FLOW rank-3 guard locator
   - **TCB:** Layer-0 kernel, `os.access`, `os.net_access`, `NetBroker`, read-only crypto modules, pinned `AOSP1` / `AOSN1` boot policies, plus per-backend TCB (`MMU + IOMMU` on `native`, reference VMM on `native-vmm`, host OS/ACR on `host`, host browser on `browser-live`).
   - **Guarantees (`G1..G8`):** `G1` no ambient authority; `G2` destination zone confinement; `G3` provenance-gated egress; `G4` TLS peer authentication before payload; `G5` single-use `ONESHOT` burn at commit; `G6` chain-sticky redirect safety; `G7` ingress provenance merge before observation; `G8` bounded revocation/quarantine tail.
   - **Non-goals:** availability against peers/on-path attackers/`nic_drv`, traffic-analysis timing/size side channels, covert timing of permitted requests.
-- **1.3 Proof Boundary:** mechanically verified (`OsNetAccessSafety.lean`): `N1..N19` and witnesses `NW1..NW19` over extracted `lib/os/net_access.aln`, plus cross-module provenance bridge `N17` in `OsNetAccessBridge.lean`. Stateful broker invariants `K1..K18` are enforced by `os.net_core` and adversarial tests:
+- **1.3 Proof Boundary:** mechanically verified (`OsNetAccessSafety.lean`): `N1..N19` and witnesses `NW1..NW19` over extracted `lib/os/net_mods/net_access.aln`, plus cross-module provenance bridge `N17` in `OsNetAccessBridge.lean`. Stateful broker invariants `K1..K18` are enforced by `os.net_core` and adversarial tests:
   - `K1` single egress reservation+claim (`H-TX`), `K2` ingress merge before exposure, `K3` burn at commit (`S4`), `K4` exact classified-literal dial, `K5` zero blocking I/O under Ranks 4-8/`IfcQueueLock`, `K6` 9-tuple epoch binding on `ConnRecord`, `K7` hierarchical connection ledgers, `K8` reboot-only quarantine, `K9` canonical 8-hop ancestor words.
   - `K10` TLS session gate before payload, `K11` strict DNS all-answers validation, `K12` copy-out from DMA before parsing, `K13` chain-sticky redirect re-authorization, `K14` `ONESHOT` continuation projection, `K15` TLS leaf key consistency, `K16` closed mint paths (boot `AOSN1` + `net-derive`), `K17` single-transaction delivery publication with provenance merge, `K18` bidirectional DMA-vs-NetBroker pool exclusion.
 - **1.4 Principals & Domain Registry:** AlienFS canonical domain IDs (`1..13`, plus `33 = timed` and `46 = nic_drv` for HW-HAL). `alien-browser` (`dom = 5`) is a single AlienOS principal; tabs are isolated inside AlienBrowser (per-tab `TabFetchTicket` in v2/v3). `NetBroker` lives in the kernel TCB (`dom = 1`) on native targets.
@@ -34,11 +34,11 @@ Archived: review rounds 1-29 (final `v31.0`, incl. the FLOW rank-3 guard locator
 - **2.5 Deferred Items & Companion Prerequisites:** native TCP, native IPv6/NDP, HW-HAL `LinkBackend` & resume, `T1-TLS`, duplex `wss://`/`alnr://`, QUIC/HTTP/3, HTTP/2, native TCP server, `SINK-NET-LOOPBACK = 8` and AlienBrowser `TabFetchTicket` were deferred in v1 and landed in v2/v3.
 
 <a id="3-proven-networking-libos_net_accessaln"></a>
-## 3. Proven Networking: `lib/os/net_access.aln`
+## 3. Proven Networking: `lib/os/net_mods/net_access.aln`
 
 - **3.1 Encodings:** all decision roots take scalar fixnum-domain inputs (`inFix61`, `[0, ACC_MAX_ID]` for counters/epochs/timestamps, bitmasks for zones/schemes/sinks/ops/flags, 8-hop ancestor words `h0..h7` for `os-net-chain-alive`).
 - **3.2 Kernel State:** pure stateless predicates evaluated by `NetBroker` over live snapshots of `NetCapRecord`, `DomainState`, `ConnRecord`, and `IfcState`.
-- **3.3 Normative Reference Source:** the 44-function zero-import kernel is checked in verbatim at `lib/os/net_access.aln` and extracted without edits into `bench/verify/os/net/OsNetAccessExtracted.lean`.
+- **3.3 Normative Reference Source:** the 44-function zero-import kernel is checked in verbatim at `lib/os/net_mods/net_access.aln` and extracted without edits into `bench/verify/os/net/OsNetAccessExtracted.lean`.
 - **3.4 Lean 4 Theorems & Witnesses:** `bench/verify/os/net/OsNetAccessSafety.lean`, `OsNetAccessObligations.lean`, `OsNetAccessBridge.lean`, `AlienOsNetCert.lean` (**510 public / 532 total**, `0 sorry`):
   - `N1_lifecycle_and_quarantine`, `N2_zone_classification` (against independent literal `ZoneSpec`), `N3_zone_sink_confinement`, `N4_provenance_egress`, `N5_tls_session_gate`, `N6_scheme_port_host`, `N7_untrusted_confinement`, `N8_derive_attenuation`, `N9_redirect_policy`, `N10_stream_liveness_and_quota`.
   - `N11_flow_pairing`, `N12_quota_no_overflow`, `N13_chain_alive_canonical`, `N14_listen_accept`, `N15_admin_supervisor_only`, `N16_deny_by_default_bounds`, `N17_prov_rule_matches_os_access`, `N18_revoke_authority`, `N19_relational_clauses`, plus witnesses `NW1..NW19`.
@@ -131,7 +131,7 @@ Interfaces are suspended/quiesced through the ordered fence before platform powe
 
 ## 11. Error Codes
 
-17 canonical `os.sys` error codes (`net-err-codes` in `lib/os/net_abi.aln`), including `ERR_PERM`, `ERR_RIGHTS`, `ERR_INVAL`, `ERR_STATE`, `ERR_LIMIT`, `ERR_SIZE`, `ERR_CORRUPT`, `ERR_NOSYS`, `ERR_NET_RESET`, `ERR_NET_TIMEOUT`, `ERR_NET_PROTO`, and `ERR_NET_DNS`.
+17 canonical `os.sys` error codes (`net-err-codes` in `lib/os/net_mods/net_abi.aln`), including `ERR_PERM`, `ERR_RIGHTS`, `ERR_INVAL`, `ERR_STATE`, `ERR_LIMIT`, `ERR_SIZE`, `ERR_CORRUPT`, `ERR_NOSYS`, `ERR_NET_RESET`, `ERR_NET_TIMEOUT`, `ERR_NET_PROTO`, and `ERR_NET_DNS`.
 
 ## 12. Performance & Footprint Targets (Provisional Until Measured in `anet-5`)
 
@@ -144,7 +144,7 @@ Interfaces are suspended/quiesced through the ordered fence before platform powe
 
 ## Appendix A: Normative Structs, Encodings & Verified Golden Vectors
 
-- **A.1 Core Structs:** `NetCapRecord`, `ConnRecord`, `OpRecord`, `ResolveRecord`, `IfcState`, `FsOwnerLookup`, `NetResponseHead`, `NetOutcome` live in `lib/os/net_abi.aln` and `lib/os/net_core_state.aln`.
+- **A.1 Core Structs:** `NetCapRecord`, `ConnRecord`, `OpRecord`, `ResolveRecord`, `IfcState`, `FsOwnerLookup`, `NetResponseHead`, `NetOutcome` live in `lib/os/net_mods/net_abi.aln` and `lib/os/net_mods/net_core_state.aln`.
 - **A.2 Encodings:** fixed little-endian binary encodings for `AOSN1` v3 records, bitmasks, and canonical 8-hop ancestor words.
 - **A.3 Verified Golden Vectors:** pinned policy SHA-256 digests and wire golden vectors live in `bench/verify/os/net/AlienOsNetCert.lean` and `tests/run_os_net_access_test.aln`.
 - **A.4 Address Classification Matrix (70 Normative Vectors):** all 70 IPv4/IPv6 zone-classification vectors (`NW11`) are kernel-verified in `bench/verify/os/net/OsNetAccessSafety.lean` and tested in `tests/run_os_net_access_test.aln`.
