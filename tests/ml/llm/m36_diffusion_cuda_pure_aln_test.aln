@@ -227,7 +227,8 @@
     "  pl->total_work_bytes=(mx+255)&~255ULL;\n"
     "}\n"
     "int main(int argc,char **argv){\n"
-    "  C(argc==2,\"argv\"); const char *wd=argv[1];\n"
+    "  int run_gatez=(argc==2);\n"
+    "  C(argc==2 || (argc==3 && strcmp(argv[2],\"--no-gatez\")==0),\"argv\"); const char *wd=argv[1];\n"
     "  ad_mock_set_ctx((void*)0xCAFE); char err[256]={0}; int64_t h=0;\n"
     "  C(ad_ffi_create(NULL,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<34,&h)==AD_ERR_INVALID_ARG,\"null model_dir\");\n"
     "  C(ad_ffi_last_error(0,err,sizeof(err))==AD_OK && strlen(err)>0,\"global last_error\");\n"
@@ -252,14 +253,16 @@
     "  float z0[4096]={0}; int32_t cls[1]={42};\n"
     "  C(ad_ffi_set_latents_host(h,z0,4096)==AD_OK && ad_ffi_set_class_ids(h,cls,1)==AD_OK,\"inputs\");\n"
     "  C(ad_ffi_run_e2e(h)==AD_OK && ad_ffi_run_step(h,0,1)==AD_OK && ad_ffi_run_vae(h)==AD_OK,\"runs\");\n"
-    "  void (*arm)(void)=(void(*)(void))dlsym(RTLD_DEFAULT,\"ad_host_alloc_guard_reset_and_arm\");\n"
-    "  void (*disarm)(void)=(void(*)(void))dlsym(RTLD_DEFAULT,\"ad_host_alloc_guard_disarm\");\n"
-    "  uint64_t (*hits)(int)=(uint64_t(*)(int))dlsym(RTLD_DEFAULT,\"ad_host_alloc_guard_hits\");\n"
-    "  C(arm && disarm && hits,\"LD_PRELOAD libad_malloc_interpose active\");\n"
-    "  arm(); void *pc=calloc(1,16); disarm(); C(pc!=NULL && hits(1)>=1,\"Gate Z positive control calloc\"); free(pc);\n"
-    "  arm(); for(int i=0;i<10;i++){ C(ad_ffi_run_e2e(h)==AD_OK,\"e2e\"); C(ad_ffi_run_vae(h)==AD_OK,\"vae\"); } disarm();\n"
-    "  uint64_t tot_h=0; for(int f=0;f<7;f++) tot_h+=hits(f);\n"
-    "  C(tot_h==0,\"Gate Z 0 libc host allocs across 10 e2e+vae replays\");\n"
+    "  if(run_gatez){\n"
+    "    void (*arm)(void)=(void(*)(void))dlsym(RTLD_DEFAULT,\"ad_host_alloc_guard_reset_and_arm\");\n"
+    "    void (*disarm)(void)=(void(*)(void))dlsym(RTLD_DEFAULT,\"ad_host_alloc_guard_disarm\");\n"
+    "    uint64_t (*hits)(int)=(uint64_t(*)(int))dlsym(RTLD_DEFAULT,\"ad_host_alloc_guard_hits\");\n"
+    "    C(arm && disarm && hits,\"LD_PRELOAD libad_malloc_interpose active\");\n"
+    "    arm(); void *pc=calloc(1,16); __asm__ volatile(\"\" : \"+r\"(pc) :: \"memory\"); disarm(); C(pc!=NULL && hits(1)>=1,\"Gate Z positive control calloc\"); free(pc);\n"
+    "    arm(); for(int i=0;i<10;i++){ C(ad_ffi_run_e2e(h)==AD_OK,\"e2e\"); C(ad_ffi_run_vae(h)==AD_OK,\"vae\"); } disarm();\n"
+    "    uint64_t tot_h=0; for(int f=0;f<7;f++) tot_h+=hits(f);\n"
+    "    C(tot_h==0,\"Gate Z 0 libc host allocs across 10 e2e+vae replays\");\n"
+    "  }\n"
     "  ThrArg ta={h,0,0}; pthread_t th;\n"
     "  C(pthread_create(&th,NULL,handoff_worker,&ta)==0 && pthread_join(th,NULL)==0 && ta.ok,\"cross-thread handoff\");\n"
     "  ThrArg ra={h,0,0}; pthread_t rth;\n"
@@ -527,6 +530,61 @@
       (print "[SKIP] ptxas not installed; structural PTX checks passed"))
     0))
 
+;; Probes whether compiler cand can compile, link, and run an ASan+UBSan executable + shared library.
+(def- probe-asan-cc ((cand str) (dir str)) -> bool (!fs !fs-ro !exec)
+  (if (fx= (len cand) 0) nil
+    (let* ((pc (sh/path-join dir "p_san.c"))
+           (pso (sh/path-join dir "p_san.so"))
+           (pbin (sh/path-join dir "p_san_bin"))
+           (_w (write-file pc "int main(void){return 0;}\n"))
+           (r1 (sh/exec-timeout 30 nil
+                 (list cand "-x" "c" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                       "-shared" "-fPIC" "-o" pso "/dev/null") ""))
+           (r2 (if (fx= (at r1 0) 0)
+                 (sh/exec-timeout 30 nil
+                   (list cand "-std=c11" "-O1" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                         pc "-o" pbin) "")
+                 r1))
+           (r3 (if (fx= (at r2 0) 0)
+                 (sh/exec-timeout 30
+                   (list (cons "ASAN_OPTIONS" "detect_leaks=0:halt_on_error=1")
+                         (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))
+                   (list pbin) "")
+                 r2)))
+      (fx= (at r3 0) 0))))
+
+;; Builds and runs the ASan+UBSan ABI suite in dir/asan without LD_PRELOAD (ASan runtime must come first
+;; and replaces malloc/calloc/free, which is mutually exclusive with LD_PRELOAD=libad_malloc_interpose.so).
+(def- run-asan-abi-pass! ((san-cc str) (dir str) (eng-o str) (slab-o str) (drv-c str) (c-src str) (dit-d str))
+    -> i64 (!io !fs !fs-ro !exec)
+  (let* ((adir (sh/path-join dir "asan"))
+         (_mk (sh/mkdir-p adir))
+         (a-drv-so (sh/path-join adir "libad_mock_drv.so"))
+         (a-so (sh/path-join adir "libalien_diffusion_cuda.so"))
+         (a-bin (sh/path-join adir "test_abi"))
+         (san-f (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (san-e (list (cons "ASAN_OPTIONS" "detect_leaks=0:halt_on_error=1:quarantine_size_mb=16")
+                      (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")))
+         (r-drv (sh/exec-timeout 60 nil
+                  (append (list san-cc "-std=c11" "-O2" "-fPIC" "-shared")
+                          (append san-f (list drv-c "-lpthread" "-ldl" "-o" a-drv-so))) ""))
+         (r-so (sh/exec-timeout 60 nil
+                 (append (list san-cc "-fPIC" "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_diffusion_cuda.so"
+                               "-Wl,--version-script=ext/ml/diffusion/ad_exports.map")
+                         (append san-f (list eng-o (cat "-L" adir) (cat "-Wl,-rpath," adir) "-lad_mock_drv"
+                                             "-lpthread" "-ldl" "-lm" "-o" a-so))) ""))
+         (r-bn (sh/exec-timeout 180 nil
+                 (append (list san-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra")
+                         (append san-f (list "-Iext/ml/diffusion" c-src slab-o (cat "-L" adir) (cat "-Wl,-rpath," adir)
+                                             "-lalien_diffusion_cuda" "-lad_mock_drv" "-lpthread" "-ldl" "-lm" "-o" a-bin))) "")))
+    (check! (cat "link ASan mock drv so: " (at r-drv 2)) (fx= (at r-drv 0) 0))
+    (check! (cat "link ASan mock so: " (at r-so 2)) (fx= (at r-so 0) 0))
+    (check! (cat "link ASan test_abi: " (at r-bn 2)) (fx= (at r-bn 0) 0))
+    (let ((rr (sh/exec-timeout 300 san-e (list a-bin dit-d "--no-gatez") "")))
+      (check! (cat "ASan+UBSan dynamic DSO ABI run failed rc=" (str (at rr 0)) " out=" (at rr 1) " err=" (at rr 2))
+              (fx= (at rr 0) 0))
+      0)))
+
 ;; Builds Pure-Alien libalien_diffusion_cuda.so + mock-driver C11 ABI suite inside a temp dir.
 (def- run-abi-and-compile-checks ((alien str) (cc str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((eng-o (sh/path-join dir "ad_engine.o"))
@@ -564,14 +622,11 @@
          (r1d (sh/exec-timeout 60 nil
                 (list cc "-std=c11" "-O2" "-pthread" "-fPIC" "-Wall" "-Wextra" "-Werror"
                       "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-o) ""))
-         (san-p (sh/exec-timeout 30 nil
-                  (list cc "-x" "c" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
-                        "-shared" "-fPIC" "-o" (sh/path-join dir "p.so") "/dev/null") ""))
-         (san-f (if (fx= (at san-p 0) 0) (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") nil))
-         (san-e (if (null san-f) nil
-                  (list (cons "ASAN_OPTIONS" "detect_leaks=0:halt_on_error=1")
-                        (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))))
-         (_ (print (if (null san-f) "[m36] sanitizers=OFF (probe failed)" "[m36] sanitizers=ON (ASan+UBSan fatal)"))))
+         (clang-alt (if (fx> (len (sh/getenv-or "CC" "")) 0) "" (or (sh/which "clang") "")))
+         (san-cc (cond ((probe-asan-cc cc dir) cc)
+                       ((and (fx> (len clang-alt) 0) (probe-asan-cc clang-alt dir)) clang-alt)
+                       (t "")))
+         (_ (print (if (fx= (len san-cc) 0) "[m36] sanitizers=OFF (probe failed)" "[m36] sanitizers=ON (ASan+UBSan fatal)"))))
     (check! (cat "build ad_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
     (check! (cat "build test_gpu_gates.o: " (at r1b 2)) (fx= (at r1b 0) 0))
     (check! (cat "make ad_slab_c_bridge.o: " (at r1c 2)) (fx= (at r1c 0) 0))
@@ -590,17 +645,16 @@
                     (list cc "-O2" "-shared" "-fPIC" "ext/ml/diffusion/ad_malloc_interpose.c" imp-lv "-ldl" "-o" imp-so) ""))
            (nm-imp (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" imp-so) ""))
            (r-drv (sh/exec-timeout 60 nil
-                    (append (list cc "-std=c11" "-O2" "-fPIC" "-shared")
-                            (append san-f (list drv-c "-lpthread" "-ldl" "-o" drv-so))) ""))
+                    (list cc "-std=c11" "-O2" "-fPIC" "-shared" drv-c "-lpthread" "-ldl" "-o" drv-so) ""))
            (r-so (sh/exec-timeout 60 nil
-                   (append (list cc "-fPIC" "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_diffusion_cuda.so"
-                                 "-Wl,--version-script=ext/ml/diffusion/ad_exports.map")
-                           (append san-f (list eng-o (cat "-L" dir) (cat "-Wl,-rpath," dir) "-lad_mock_drv"
-                                               "-lpthread" "-ldl" "-lm" "-o" so-p))) ""))
+                   (list cc "-fPIC" "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_diffusion_cuda.so"
+                         "-Wl,--version-script=ext/ml/diffusion/ad_exports.map"
+                         eng-o (cat "-L" dir) (cat "-Wl,-rpath," dir) "-lad_mock_drv"
+                         "-lpthread" "-ldl" "-lm" "-o" so-p) ""))
            (r-bn (sh/exec-timeout 180 nil
-                   (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra")
-                           (append san-f (list "-Iext/ml/diffusion" c-src slab-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
-                                               "-lalien_diffusion_cuda" "-lad_mock_drv" "-lpthread" "-ldl" "-lm" "-o" c-bin))) "")))
+                   (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra"
+                         "-Iext/ml/diffusion" c-src slab-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
+                         "-lalien_diffusion_cuda" "-lad_mock_drv" "-lpthread" "-ldl" "-lm" "-o" c-bin) "")))
       (check! (cat "build interposer leaves: " (at r-lv 2)) (fx= (at r-lv 0) 0))
       (check! (cat "link interpose so: " (at r-imp 2)) (fx= (at r-imp 0) 0))
       (check! (cat "interposer exports zero ad_ia_* leaf symbols: " (at nm-imp 1))
@@ -611,13 +665,14 @@
       (let* ((nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-p) ""))
              (re (sh/exec-timeout 30 nil (list "readelf" "-d" so-p) ""))
              (ns (count-sub (at nm 1) " T ad_" 0 0))
-             (run-env (if (null san-f) (list (cons "LD_PRELOAD" imp-so)) (cons (cons "LD_PRELOAD" imp-so) san-e)))
-             (rr (sh/exec-timeout 180 run-env (list c-bin dit-d) "")))
+             (rr (sh/exec-timeout 180 (list (cons "LD_PRELOAD" imp-so)) (list c-bin dit-d) "")))
         (check! (cat "exported ad_* symbols == 19 (got " (str ns) ")") (fx= ns 19))
         (check! "DF_1_NODELETE present" (has? (at re 1) "NODELETE"))
         (check! "zero libcudart NEEDED" (not (has? (at re 1) "libcudart")))
         (check! (cat "dynamic DSO ABI run failed rc=" (str (at rr 0)) " out=" (at rr 1) " err=" (at rr 2)) (fx= (at rr 0) 0))
-        0))))
+        (if (fx> (len san-cc) 0)
+          (run-asan-abi-pass! san-cc dir eng-o slab-o drv-c c-src dit-d)
+          0)))))
 
 ;; Main test entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

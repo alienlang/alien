@@ -216,7 +216,8 @@
       (chk! (cat bin " leaks W7C dynsym: " k) (not (get-or dyn-m k nil)))
       (assert-present-no-leak! bin (cdr syms) local-m dyn-m))))
 
-;; Parses readelf -sW into (symtab-matching-map . dynsym-map); want-local=t checks LOCAL (.so), nil checks GLOBAL HIDDEN (daemon).
+;; Parses readelf -sW into (symtab-matching-map . dynsym-map); want-local=t checks LOCAL (.so),
+;; nil checks LOCAL (PIE ET_DYN daemon on binutils 2.38+/lld) or GLOBAL HIDDEN (non-PIE daemon).
 (def- collect-elf-rt-syms ((lines (list str)) (sec i64) (want-local bool) (loc-m (map str bool)) (dyn-m (map str bool)))
     -> (pair (map str bool) (map str bool))
   (if (null lines) (cons loc-m dyn-m)
@@ -234,7 +235,8 @@
                 (new-dyn (if (and defd (fx= sec 1)) (put dyn-m nm t) dyn-m))
                 (bind-ok (and defd (fx= sec 2)
                               (if want-local (equal (at parts 4) "LOCAL")
-                                (and (equal (at parts 4) "GLOBAL") (equal (at parts 5) "HIDDEN")))))
+                                (or (equal (at parts 4) "LOCAL")
+                                    (and (equal (at parts 4) "GLOBAL") (equal (at parts 5) "HIDDEN"))))))
                 (new-loc (if bind-ok (put loc-m nm t) loc-m)))
            (collect-elf-rt-syms (cdr lines) sec want-local new-loc new-dyn)))))))
 

@@ -612,6 +612,22 @@
   (print "[PASS] Gate 1: all 4 headers fail closed with #error without -DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES")
   t)
 
+;; Locates the first DEFINED (st_shndx != 0) STB_GLOBAL symbol matching want-name (or any defined STB_GLOBAL if want-name is "").
+(def- elf64-find-def-global-off ((b str) (sym-off i64) (sym-ent i64) (cnt i64) (str-off i64) (str-lim i64)
+                                 (want-name str) (i i64)) -> i64
+  (if (fx>= i cnt)
+    -1
+    (let* ((p (fx+ sym-off (fx* i sym-ent)))
+           (st-name (u32-le b p))
+           (bind (fxshr (byte b (fx+ p 4)) 4))
+           (st-shndx (u16-le b (fx+ p 6)))
+           (nm (if (and (fx> st-name 0) (fx< (fx+ str-off st-name) str-lim))
+                 (read-cstr b (fx+ str-off st-name) str-lim) "")))
+      (if (and (fx= bind 1) (not (fx= st-shndx 0))
+               (or (fx= (len want-name) 0) (equal nm want-name)))
+        p
+        (elf64-find-def-global-off b sym-off sym-ent cnt str-off str-lim want-name (fx+ i 1))))))
+
 ;; Negative self-test: mutates probe_w8d in a copy of .so to w8d_leak with STB_GNU_UNIQUE(10) and asserts rejection.
 (def- check-dynsym-gnu-unique-mutant! ((dir str) (so str)) -> bool (!io !fs !fs-ro !try)
   (let* ((b (read-file so)) (n (len b))
@@ -621,8 +637,8 @@
          (str-off (rd-u64-bounded b (fx+ str-hdr 24) n))
          (str-sz (rd-u64-bounded b (fx+ str-hdr 32) n))
          (sym-off (nth 0 dsec)) (sym-ent (nth 2 dsec)) (cnt (fx/ (nth 1 dsec) sym-ent))
-         (tp (elf64-first-global-off b sym-off sym-ent cnt 1))
-         (_tp (check! "dynsym target global not found for STB_GNU_UNIQUE mutant" (fx> tp 0)))
+         (tp (elf64-find-def-global-off b sym-off sym-ent cnt str-off (fx+ str-off str-sz) "probe_w8d" 1))
+         (_tp (check! "dynsym target defined global probe_w8d not found for STB_GNU_UNIQUE mutant" (fx> tp 0)))
          (sn (u32-le b tp))
          (_sb (check! "dynsym target name too short" (fx<= (fx+ sn 4) str-sz)))
          (m1 (patch-byte (patch-byte (patch-byte (patch-byte b (fx+ str-off sn) 119) (fx+ str-off (fx+ sn 1)) 56)

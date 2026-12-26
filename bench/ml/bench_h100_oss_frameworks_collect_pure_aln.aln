@@ -243,12 +243,17 @@
           (req! (s/starts-with c "/") (cat ctx ": non-absolute physical cwd: " c))
           (if (equal dir-norm ".") c (cat (strip-trailing-slash c) "/" dir-norm)))))))
 
-;; Walks every ancestor directory up to / via sys-lstat checking whether any ancestor shares (st_dev, st_ino) with raw-st.
+;; True iff two fd-fstatat result vectors represent the same filesystem object (exact st_dev and st_ino).
+(def- same-dev-ino? ((a any) (b any)) -> bool
+  (and (vecp a) (vecp b) (= (at a 0) (at b 0)) (= (at a 1) (at b 1))))
+
+;; Walks every ancestor directory up to / via fd-fstatat (AT_FDCWD=-100, AT_SYMLINK_NOFOLLOW=1)
+;; checking whether any ancestor shares (st_dev, st_ino) with raw-st.
 (def- ancestor-aliases-raw? ((abs-dir str) (raw-st any) (depth i64)) -> bool (!fs-ro)
   (if (fx> depth 64) t
-    (let ((st (sys-lstat abs-dir)))
+    (let ((st (fd-fstatat -100 abs-dir 1)))
       (cond
-        ((and (not (null st)) (not (null raw-st)) (fx= (nth 0 st) (nth 0 raw-st)) (fx= (nth 1 st) (nth 1 raw-st))) t)
+        ((same-dev-ino? st raw-st) t)
         ((or (equal abs-dir "/") (fx= (len abs-dir) 0)) nil)
         (t (let ((p (sh/dirname abs-dir)))
              (if (equal p abs-dir) nil (ancestor-aliases-raw? p raw-st (fx+ depth 1)))))))))
@@ -259,7 +264,8 @@
   (let* ((parent (check-dir-no-symlink! (sh/dirname out-path) "out-path parent"))
          (abs-p (abs-dir-path! parent "out-path parent"))
          (abs-r (abs-dir-path! raw-norm "raw-dir"))
-         (raw-st (sys-lstat raw-norm)))
+         (raw-st (fd-fstatat -100 raw-norm 1)))
+    (req! (vecp raw-st) (cat "cannot stat raw-dir: " raw-norm))
     (req! (and (not (equal abs-p abs-r))
                (not (s/starts-with abs-p (cat abs-r "/")))
                (not (ancestor-aliases-raw? abs-p raw-st 0)))
@@ -269,8 +275,9 @@
         (let ((ft (fxand (nth 2 st) 61440)))
           (req! (not (fx= ft 40960)) (cat "output path must not be a symlink: " out-path))
           (req! (fx= ft 32768) (cat "output path must be a regular file when present: " out-path))
-          (let ((mst (sys-lstat (cat raw-norm "/manifest.json"))))
-            (req! (not (and (not (null mst)) (fx= (nth 0 st) (nth 0 mst)) (fx= (nth 1 st) (nth 1 mst))))
+          (let ((ost (fd-fstatat -100 out-path 1))
+                (mst (fd-fstatat -100 (cat raw-norm "/manifest.json") 1)))
+            (req! (not (same-dev-ino? ost mst))
                   (cat "out aliases raw-dir manifest.json: " out-path))))
         t))))
 

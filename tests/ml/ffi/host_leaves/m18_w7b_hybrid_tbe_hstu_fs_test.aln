@@ -201,7 +201,8 @@
 (def- strip-sym-ver ((nm str)) -> str
   (if (s/contains nm "@") (car (s/split-str nm "@")) nm))
 
-;; Parses readelf -sW into (symtab-matching-map . dynsym-map); is-so=t checks LOCAL (.so), nil checks GLOBAL HIDDEN (daemon).
+;; Parses readelf -sW into (symtab-matching-map . dynsym-map); is-so=t checks LOCAL (.so),
+;; nil checks LOCAL (PIE ET_DYN daemon on binutils 2.38+/lld) or GLOBAL HIDDEN (non-PIE daemon).
 (def- collect-elf-rt-syms ((lines (list str)) (sec i64) (is-so bool) (loc-m (map str bool)) (dyn-m (map str bool)))
     -> (pair (map str bool) (map str bool))
   (if (null lines)
@@ -217,7 +218,8 @@
                 (nd (if (and defd (fx= sec 1)) (put dyn-m nm t) dyn-m))
                 (bok (and defd (fx= sec 2)
                           (if is-so (equal (nth 4 parts) "LOCAL")
-                            (and (equal (nth 4 parts) "GLOBAL") (equal (nth 5 parts) "HIDDEN")))))
+                            (or (equal (nth 4 parts) "LOCAL")
+                                (and (equal (nth 4 parts) "GLOBAL") (equal (nth 5 parts) "HIDDEN"))))))
                 (nl (if bok (put loc-m nm t) loc-m)))
            (collect-elf-rt-syms (cdr lines) sec is-so nl nd)))))))
 
