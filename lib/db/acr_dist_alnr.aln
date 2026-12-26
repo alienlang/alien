@@ -615,15 +615,47 @@
              (next (cond ((fx= (cdr x) 1) (cons (fx+ (car acc) 1) (cdr acc))) ((fx= (cdr x) 0) (cons (car acc) (fx+ (cdr acc) 1))) (t acc))))
         (resolve-all (car x) r (cdr ps) next))))
 
+  ;; Highest txid in ps (0 when empty).
+  (def- max-txid ((ps (list (pair i64 i64))) (m i64)) -> i64
+    (if (null ps) m (let ((x (car (car ps)))) (max-txid (cdr ps) (if (fx> x m) x m)))))
+
+  ;; Per-route pagination cursor for one bounded sweep: route, exclusive lower txid, and
+  ;; inclusive upper high-water txid (0 before page 1 snapshots the shard's max staged txid).
+  (struct RCur (rt DanRoute) (after i64) (hi i64))
+
+  ;; Seed one round-robin cursor (after = 0, hi = 0) per route in rs.
+  (def- rcur-init ((rs (list DanRoute)) (acc (list RCur))) -> (list RCur)
+    (if (null rs) (reverse acc) (rcur-init (cdr rs) (cons (make-rcur (car rs) 0 0) acc))))
+
+  ;; Advance one page of op (36 LISTPREP or 60 AGED) per active route in round-robin order,
+  ;; fixing each route's upper txid bound hi on page 1 (16B LISTPREP / 20B AGED) so no busy
+  ;; shard can starve later routes or chase newly arriving higher-txid prepares indefinitely.
+  (def- resolve-round ((s DanSess) (todo (list RCur)) (more (list RCur)) (op i64) (body str)
+                       (acc (pair i64 i64))) -> (pair DanSess (pair i64 i64)) !io
+    (cond
+      ((and (null todo) (null more)) (cons s acc))
+      ((null todo) (resolve-round s (reverse more) nil op body acc))
+      (t
+       (let* ((rc (car todo)) (rt (rcur-rt rc)) (after (rcur-after rc)) (hi (rcur-hi rc))
+              (req (cat body (dn/dan-i61 after) (dn/dan-i61 hi)))
+              (c (call-port s (danroute-port rt) op req)) (r (cdr c)))
+         (if (not (fx= (byte r 0) 0)) (resolve-round (car c) (cdr todo) more op body acc)
+           (let* ((dec (dn/dan-dec-i61s r 1)) (end (car dec))
+                  (ps (prep-pairs (cdr dec) (fx= op 60) nil))
+                  (hw (cond ((fx> hi 0) hi)
+                            ((fx<= (fx+ end 8) (len r)) (dn/dan-rd-i61 r end))
+                            (t 0)))
+                  (x (resolve-all (car c) rt ps acc)) (nxt (max-txid ps 0))
+                  (next (if (and (fx>= (len ps) (dn/dan-prep-cap)) (fx> nxt after)
+                                 (fx< nxt hw) (fx< nxt (dn/dan-txid-max)))
+                          (cons (make-rcur rt nxt hw) more)
+                          more)))
+             (resolve-round (car x) (cdr todo) next op body (cdr x))))))))
+
   ;; Resolve the prepares that request op (36 LISTPREP or 60 AGED) with body lists on rs.
   (def- resolve-routes ((s DanSess) (rs (list DanRoute)) (op i64) (body str)
                         (acc (pair i64 i64))) -> (pair DanSess (pair i64 i64)) !io
-    (if (null rs) (cons s acc)
-      (let* ((c (call-port s (danroute-port (car rs)) op body)) (r (cdr c)))
-        (if (not (fx= (byte r 0) 0)) (resolve-routes (car c) (cdr rs) op body acc)
-          (let* ((ps (prep-pairs (cdr (dn/dan-dec-i61s r 1)) (fx= op 60) nil))
-                 (x (resolve-all (car c) (car rs) ps acc)))
-            (resolve-routes (car x) (cdr rs) op body (cdr x)))))))
+    (resolve-round s (rcur-init rs nil) nil op body acc))
 
   ;; Quiescent recovery after crashes: resolve every prepared transaction on every primary (presumed abort).
   ;; Returns (committed . aborted) resolution counts.
