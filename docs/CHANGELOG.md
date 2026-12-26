@@ -1204,6 +1204,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   tensors, with a minimal UInt8 stream encoder. The [mechanically extracted proof suite](../bench/verify/arrow_ipc_checked/)
   uses a clean-room checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 
+- **AArch64 P3 Late Scheduler, Media Leaves, Outliner, and Zero-Memset Folding (`src/be/a64/xa_be_a64_p3.aln`, `xa_be_a64_prog_a.aln`, `xa_be_a64_prog_b.aln`, `xa_be_a64_media_leaf.aln`)**:
+  - Added post-diet `-O2` GPR+FP+NEON latency scheduler (`xa-be-a64-p3-sched-late`), GC-slot-safe adjacent `ldp`/`stp` pairing (`xa-be-a64-p3-pair-adj`), constant-zero small `l.memset` (`8..64 B`) `stp xzr, xzr` folding, dead raw frame-slot store elimination, `0..2`-mid `cset; cmp #0; csel` folding with exact frame-provenance stepping, and `-Os` framed `l.memset`/`l.memcpy` outlining.
+  - Upgraded `xa-a64md-adler32-ir` to a 12-insn/32B ARMv8.0 NEON `uaddlp`/`uadalp`/`umull`/`umlal` loop, `xa-a64md-crc32-ieee-ir` to 4-way interleaved 64B `pmull`/`pmull2`, and `xa-r4a-resample-{h,v16}-ir` to paired `ldp` 2x tap loops, reclaiming ~5.8 KiB of compiler RW `.bss` with 0 `f64-fma` and 0 x86-64 template drift.
+  - Added `tests/multi_target/aarch64/a64_p3_media_opt_test.aln` verifying 31 MIR, disassembly, `-Os` IPRA, Adler-32 all-`0xFF` (`4160..65536 B`), and cross-target live QEMU parity checks.
 - **AArch64 Runtime Poly, OTel, and R5 Media Optimizations (`src/air/rt/xa_air_rt_w1_data_poly.aln`, `src/air/rt/xa_air_rt_w1_otel.aln`, `src/air/rt/xa_air_rt_w1_r5.aln`)**:
   - Vectorized AArch64 NEON fast paths for `quote_bytes`, `fmt_sym`, `sfind_twoway`, `beam_step_chk`, base-10^9 `big_to_str`, OTel `bag_valid`/`ts_valid`/`copy_a64`/`zero_a64`/`ring_push`/`span_end` (keeping single-copy-atomic `load-acq i64` shard scans), and R5 `idct8x8`/`fdct8x8_sw`/`color420`/`vp8_fancy`/`resize_row_ext`/`vp8_p0_row`/`vp8l_xform`/`vp8_lpf_line`.
   - Reclaimed ~80 KiB of compiler RW `.bss` (~33.5 KiB net RW segment reduction) via compact string-parsed AArch64 routine builders with `+0 B` AArch64 `-Os` delta and `0` x86-64 template drift.
