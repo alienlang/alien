@@ -44,7 +44,7 @@
           inferengine-prefill-chunk-size inferengine-faults
           infer-engine-init-live! infer-load-hf!
           infer-publish-weights! infer-publish-lora!
-          infer-submit-request! infer-step-scheduler!
+          infer-submit-request! infer-submit-prefill! infer-step-scheduler!
           infer-cancel-request! infer-poll-request infer-forget-request
           infer-generate-batch! infer-fork-rollouts!
           infer-engine-stats infer-engine-teardown!
@@ -672,6 +672,14 @@
       (if (not (ok-p v)) v
         (submit-core eng prompt-ids adapter-id cfg gram max-new))))
 
+  ;; Queues KV-only prefill for an external decoder. The request parks without emitting tokens;
+  ;; cancel it to release the pinned snapshot and KV sequence when decoding is done.
+  (def infer-submit-prefill! ((eng InferEngine) (prompt-ids (list i64)) (cfg samp/SamplingConfig))
+    -> (pair sym any)
+    (let ((v (validate-submit eng prompt-ids "" cfg nil 1)))
+      (if (not (ok-p v)) v
+        (submit-core eng prompt-ids "" cfg nil 0))))
+
   ;; Returns t iff req waits in the queue without a KV sequence: never admitted ('waiting) or
   ;; preempted and awaiting recomputation ('preempted).
   (def- queued-p ((req InferRequest)) -> bool
@@ -1045,7 +1053,7 @@
                              rids types (cdr rfwd))))))
 
   ;; Returns t iff every request in this batch discards its logits (intermediate prefill chunk or
-  ;; max-new <= 0 fork parent), skipping req-prompt-len on decode rows.
+  ;; parked prefill or fork parent), skipping req-prompt-len on decode rows.
   (def- batch-skips-logits-p ((eng InferEngine) (rids (list i64)) (types (list sym))
                               (w-reqs (list (pair i64 i64)))) -> bool
     (if (null rids) t

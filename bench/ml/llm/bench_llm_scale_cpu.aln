@@ -1183,12 +1183,15 @@
   (let* ((d0 (cold-engine d-eng))
          (t0-eng (cold-engine t-eng))
          (ts0 (sys-time-ns))
-         (d-sub (submit-batch! d0 (list prompt) scfg max-new nil))
+         ;; Only target prefill samples the first token; the draft just needs a committed KV prefix.
+         (d-sub (assert-ok "spec arm draft prefill submit" (eng/infer-submit-prefill! d0 prompt scfg)))
          (d1 (car d-sub))
-         (d-rid (car (cdr d-sub)))
+         (d-rid (cdr d-sub))
          (d-chunk (eng/inferengine-prefill-chunk-size d1))
          (d-pre (fx/ (fx+ (length prompt) (fx- d-chunk 1)) d-chunk))
          (d2 (step-count! d1 "spec arm draft prefill" d-pre))
+         (_dp (assert-true "spec arm draft parked after KV-only prefill"
+                          (eq (eng/inferrequest-state (trial-req d2 d-rid)) 'parked)))
          (t-sub (submit-batch! t0-eng (list prompt) scfg max-new nil))
          (t1 (car t-sub))
          (t-rid (car (cdr t-sub)))
