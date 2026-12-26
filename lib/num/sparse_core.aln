@@ -124,12 +124,9 @@
   (def finite-p ((x f64)) -> bool
     (f64= (f64- x x) 0.0))
 
-  ;; Magnitude of x without a generic numeric dispatch (-0.0 maps to 0.0).
+  ;; Magnitude of x via sign-bit clear on non-NaNs (-0.0 -> +0.0, +/-Inf -> +Inf, NaN bit pattern preserved unchanged).
   (def f64-absv ((x f64)) -> f64
-    (cond
-      ((f64< x 0.0) (f64- 0.0 x))
-      ((f64= x 0.0) 0.0)
-      (t x)))
+    (if (f64= x x) (bits->f64 (u64-and (f64->bits x) (u64-shr (u64-not 0) 1))) x))
 
   ;; Scans v[i..n) for a NaN or infinity after the SIMD sum fast path failed.
   (def- finite-scan ((v &f64-vec) (i i64) (n i64)) -> bool
@@ -545,38 +542,39 @@
       (t (let ((pi (eye-fill (i32-vec-make (fx+ n 1) 0) (i32-vec-make n 0) 0 n)))
            (res/Ok (make-csrmatrix n n (car pi) (cdr pi) (f64-vec-make n 1.0)))))))
 
-  ;; Zero-TLS 6-GPR 2D 5-point Dirichlet Laplacian CSR filler (packs ij=(i<<14)|j, nxy=(nx<<14)|ny).
-  ;; Multi-value return avoids tuple allocation and duplicate PWF twin on this one-time matrix builder.
-  (def- poisson-fill ((p !i32-vec) (ind !i32-vec) (dat !f64-vec) (w i64) (k i64) (ij i64) (nxy i64))
-      -> (values i32-vec i32-vec f64-vec)
-    (let* ((nx (fxshr nxy 14)) (ny (fxand nxy 16383))
-           (i (fxshr ij 14)) (j (fxand ij 16383)))
+  ;; Fills 2D 5-point Dirichlet Laplacian row offsets indptr[0..nx*ny] using row-degree counts.
+  (def- poisson-p ((p !i32-vec) (w i64) (k i64) (i i64) (j i64) (nx i64) (ny i64)) -> !i32-vec
+    (cond
+      ((fx>= i nx) (i32-vec-set p k w))
+      ((fx>= j ny) (poisson-p p w k (fx+ i 1) 0 nx ny))
+      (t (let ((d (fx+ 1 (fx+ (fx+ (if (fx> i 0) 1 0) (if (fx> j 0) 1 0))
+                              (fx+ (if (fx< (fx+ j 1) ny) 1 0) (if (fx< (fx+ i 1) nx) 1 0))))))
+           (poisson-p (i32-vec-set p k w) (fx+ w d) (fx+ k 1) i (fx+ j 1) nx ny)))))
+
+  ;; Sets diagonal 4.0 entries of 2D Dirichlet Laplacian using filled indptr p.
+  (def- poisson-diag ((p &i32-vec) (dat !f64-vec) (i i64) (j i64) (k i64) (nx i64) (ny i64)) -> !f64-vec
+    (cond
+      ((fx>= i nx) dat)
+      ((fx>= j ny) (poisson-diag p dat (fx+ i 1) 0 k nx ny))
+      (t (let ((d (fx+ (i32-vec-ref p k) (fx+ (if (fx> i 0) 1 0) (if (fx> j 0) 1 0)))))
+           (poisson-diag p (f64-vec-set dat d 4.0) i (fx+ j 1) (fx+ k 1) nx ny)))))
+
+  ;; Zero-TLS 1-vector 2D 5-point Dirichlet Laplacian column-index filler (packs ij=(i<<14)|j, nxy=(nx<<14)|ny;
+  ;; 1 writable vector stays well within GP<=9 for 0 LICM fallbacks while saving ~6 KB .text).
+  (def- poisson-fill ((p &i32-vec) (ind !i32-vec) (k i64) (ij i64) (nxy i64)) -> !i32-vec
+    (let ((nx (fxshr nxy 14)) (ny (fxand nxy 16383))
+          (i (fxshr ij 14)) (j (fxand ij 16383)))
       (cond
-        ((fx>= i nx) (values (i32-vec-set p k w) ind dat))
-        ((fx>= j ny) (poisson-fill p ind dat w k (fxshl (fx+ i 1) 14) nxy))
-        ((and (fx> i 0) (fx< (fx+ i 1) nx) (fx> j 0) (fx< (fx+ j 1) ny))
-         (poisson-fill (i32-vec-set p k w)
-           (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ind (fx+ w 4) (fx+ k ny))
-             (fx+ w 3) (fx+ k 1)) (fx+ w 2) k) (fx+ w 1) (fx- k 1)) w (fx- k ny))
-           (f64-vec-set dat (fx+ w 2) 4.0) (fx+ w 5) (fx+ k 1) (fx+ ij 1) nxy))
+        ((fx>= i nx) ind)
+        ((fx>= j ny) (poisson-fill p ind k (fxshl (fx+ i 1) 14) nxy))
         (t
-         (let* (((p1 !i32-vec) (i32-vec-set p k w))
-                (has-n (fx> i 0))
-                ((i1 !i32-vec) (if has-n (i32-vec-set ind w (fx- k ny)) ind))
-                (w1 (if has-n (fx+ w 1) w))
-                (has-w (fx> j 0))
-                ((i2 !i32-vec) (if has-w (i32-vec-set i1 w1 (fx- k 1)) i1))
-                (w2 (if has-w (fx+ w1 1) w1))
-                ((i3 !i32-vec) (i32-vec-set i2 w2 k))
-                ((d1 !f64-vec) (f64-vec-set dat w2 4.0))
-                (w3 (fx+ w2 1))
-                (has-e (fx< (fx+ j 1) ny))
-                ((i4 !i32-vec) (if has-e (i32-vec-set i3 w3 (fx+ k 1)) i3))
-                (w4 (if has-e (fx+ w3 1) w3))
-                (has-s (fx< (fx+ i 1) nx))
-                ((i5 !i32-vec) (if has-s (i32-vec-set i4 w4 (fx+ k ny)) i4))
-                (w5 (if has-s (fx+ w4 1) w4)))
-           (poisson-fill p1 i5 d1 w5 (fx+ k 1) (fx+ ij 1) nxy))))))
+         (let* ((w (i32-vec-ref p k))
+                (hn (fx> i 0)) ((i1 !i32-vec) (if hn (i32-vec-set ind w (fx- k ny)) ind)) (w1 (if hn (fx+ w 1) w))
+                (hw (fx> j 0)) ((i2 !i32-vec) (if hw (i32-vec-set i1 w1 (fx- k 1)) i1)) (w2 (if hw (fx+ w1 1) w1))
+                ((i3 !i32-vec) (i32-vec-set i2 w2 k)) (w3 (fx+ w2 1))
+                (he (fx< (fx+ j 1) ny)) ((i4 !i32-vec) (if he (i32-vec-set i3 w3 (fx+ k 1)) i3)) (w4 (if he (fx+ w3 1) w3))
+                (hs (fx< (fx+ i 1) nx)) ((i5 !i32-vec) (if hs (i32-vec-set i4 w4 (fx+ k ny)) i4)))
+           (poisson-fill p i5 (fx+ k 1) (fx+ ij 1) nxy))))))
 
   ;; Non-acyclic 2D 5-point Dirichlet Laplacian builder (single copy across all grid sizes).
   (def- csr-poisson-2d-ni ((nx i64) (ny i64) (tag str)) -> (res/Result CsrMatrix str)
@@ -587,12 +585,12 @@
       ((fx> (fx- (fx* 5 (fx* nx ny)) (fx* 2 (fx+ nx ny))) (sparse-max-nnz)) (sc-err "sparse: poisson nnz exceeds limit"))
       (t
        (let* ((n (fx* nx ny))
-              (nnz (fx- (fx* 5 n) (fx* 2 (fx+ nx ny)))))
-         (mv-let (pv iv dv)
-           (poisson-fill (i32-vec-make (fx+ n 1) 0) (i32-vec-make nnz 0) (f64-vec-make nnz -1.0)
-                         0 0 0 (fxor (fxshl nx 14) ny))
-           (let ((raw (make-csrmatrix n n pv iv dv)))
-             (res/Ok (if (fx>= n 64) (attach-plan raw) raw))))))))
+              (nnz (fx- (fx* 5 n) (fx* 2 (fx+ nx ny))))
+              (pv (poisson-p (i32-vec-make (fx+ n 1) 0) 0 0 0 0 nx ny))
+              (iv (poisson-fill pv (i32-vec-make nnz 0) 0 0 (fxor (fxshl nx 14) ny)))
+              (dv (poisson-diag pv (f64-vec-make nnz -1.0) 0 0 0 nx ny))
+              (raw (make-csrmatrix n n pv iv dv)))
+         (res/Ok (if (fx>= n 64) (attach-plan raw) raw))))))
 
   ;; Builds the 2D 5-point Dirichlet Laplacian (4 on the diagonal, -1 per grid neighbour) on an nx x ny grid,
   ;; unknown k = i * ny + j; SPD with 5 * nx * ny - 2 * (nx + ny) stored entries.
@@ -830,11 +828,11 @@
       (let ((v (cond ((fx= k 0) s) ((fx= k 1) e) ((fx= k 2) w) ((fx= k 3) ob) (t db))))
         (plan-put-run r (i32-vec-set runs (fx+ (fx* r 5) k) v) s e w ob db (fx+ k 1)))))
 
-  ;; Stores row i0's offsets col - row (entries from k0) at offs[ob + j] for lanes j..w-1.
-  (def- plan-copy-offs ((ai i32-vec) (k0 i64) (i0 i64) (offs !i32-vec) (ob i64) (j i64) (w i64)) -> !i32-vec
-    (if (fx>= j w)
+  ;; Stores row i0's offsets col - row (entries from k0) at offs[ob + j] for lanes 0..w-1 (countdown avoids dead SIMD clones on w<=8).
+  (def- plan-copy-offs ((ai i32-vec) (k0 i64) (i0 i64) (offs !i32-vec) (ob i64) (j i64)) -> !i32-vec
+    (if (fx< j 0)
       offs
-      (plan-copy-offs ai k0 i0 (i32-vec-set offs (fx+ ob j) (fx- (i32-vec-ref ai (fx+ k0 j)) i0)) ob (fx+ j 1) w)))
+      (plan-copy-offs ai k0 i0 (i32-vec-set offs (fx+ ob j) (fx- (i32-vec-ref ai (fx+ k0 j)) i0)) ob (fx- j 1))))
 
   ;; Single-pass row-major diagonal scatter for stencil runs [s, e) of width w in [2, 8] (1 contiguous pass over ap/ad).
   (def- plan-copy-dia ((ap i32-vec) (ad f64-vec) (dia !f64-vec) (db i64) (len i64) (s i64) (e i64)
@@ -863,7 +861,7 @@
                  (rr (if open-p (fx+ r 1) r))
                  (len (fx- e i)))
             (plan-scan a n e e (fx+ rr 1) (fx+ ob w) (fx+ db (fx* w len))
-                       (plan-put-run rr r1 i e w ob db 0) (plan-copy-offs ai k0 i offs ob 0 w)
+                       (plan-put-run rr r1 i e w ob db 0) (plan-copy-offs ai k0 i offs ob (fx- w 1))
                        (plan-copy-dia ap ad dia db len i e w i k0 0)))
           (plan-scan a n (fx+ i 1) gs r ob db runs offs dia)))))
 
@@ -1039,7 +1037,7 @@
     (let ((r3 (fx+ r (fx* 3 w))))
       (if (fx> r3 rend)
         (if (fx< r rend)
-          (grid2d-fix-lr-neg1 (stencil5-grid y x -1.0 -1.0 v2 -1.0 -1.0 (fx- 0 w) -1 w r rend) x v2 w r rend)
+          (grid2d-fix-lr-neg1 (stencil5-grid y x -1.0 -1.0 v2 -1.0 -1.0 (fx- 0 w) -1 w r (fx- rend 1)) x v2 w r rend)
           y)
         (let* ((r1 (fx+ r w)) (r2 (fx+ r1 w)) (wm1 (fx- w 1))
                ((y1 !f64-vec) (stencil5-neg1-3r y x v2 w r r1))
@@ -1056,22 +1054,20 @@
             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y1 r rl0) rr0i rr0) r1 rl1) rr1i rr1) r2 rl2) rr2i rr2)
             x v2 w r3 rend)))))
 
-  ;; Zero-spill 8-wide AVX-512 / 4-wide AVX2 general 5-pt constant-coeff stencil (private 1 compact copy).
+  ;; Compact general 5-pt constant-coeff stencil over [lo, i] descending (non-unit-offdiag interior and 1..2 unit tail rows; saves ~6 KB .text).
   (def- stencil5-grid ((y !f64-vec) (x &f64-vec) (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64)
-                       (d0 i64) (d1 i64) (d4 i64) (i i64) (e i64)) -> !f64-vec
-    (cond
-      ((fx< d4 0) (f64-vec-make 0 0.0))
-      ((fx>= i e) y)
-      (t
-       (let ((m (fx+ i d1)))
-         (stencil5-grid
-           (f64-vec-set y i
-             (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* v0 (f64-vec-ref x (fx+ i d0))))
-                                     (f64* v1 (f64-vec-ref x m)))
-                               (f64* v2 (f64-vec-ref x (fx+ m 1))))
-                         (f64* v3 (f64-vec-ref x (fx+ m 2))))
-                   (f64* v4 (f64-vec-ref x (fx+ i d4)))))
-           x v0 v1 v2 v3 v4 d0 d1 d4 (fx+ i 1) e)))))
+                       (d0 i64) (d1 i64) (d4 i64) (lo i64) (i i64)) -> !f64-vec
+    (if (fx< i lo)
+      y
+      (let ((m (fx+ i d1)))
+        (stencil5-grid
+          (f64-vec-set y i
+            (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* v0 (f64-vec-ref x (fx+ i d0))))
+                                    (f64* v1 (f64-vec-ref x m)))
+                              (f64* v2 (f64-vec-ref x (fx+ m 1))))
+                        (f64* v3 (f64-vec-ref x (fx+ m 2))))
+                  (f64* v4 (f64-vec-ref x (fx+ i d4)))))
+          x v0 v1 v2 v3 v4 d0 d1 d4 lo (fx- i 1)))))
 
   ;; Fixes all left/right boundaries for interior grid-rows [r, rend) stepping by w (private 1 compact copy).
   (def- grid2d-fix-lr ((y !f64-vec) (x &f64-vec) (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64) (w i64) (r i64) (rend i64)) -> !f64-vec
@@ -1114,7 +1110,7 @@
               (let* ((rem (fxmod (fx- (fx/ r-end w) 1) 3))
                      (r-tail (fx- r-end (fx* rem w))))
                 (stencil5-neg1-3r-drv y x v2 w w r-tail)))
-            (grid2d-fix-lr (stencil5-grid y x v0 v1 v2 v3 v4 (fx- 0 w) -1 w w r-end) x v0 v1 v2 v3 v4 w w r-end))))))
+            (grid2d-fix-lr (stencil5-grid y x v0 v1 v2 v3 v4 (fx- 0 w) -1 w w (fx- r-end 1)) x v0 v1 v2 v3 v4 w w r-end))))))
 
   ;; Shared full Dirichlet 2D grid SpMV (overflow-proof boundary check, 100% __pwf! top + interior + bottom).
   ;; Callers must have verified periodic grid structure; invalid dimensions return y unchanged without trapping.
@@ -1251,38 +1247,39 @@
       (let ((e32 (i32-vec-make 0 0)) (e64 (f64-vec-make 0 0.0)))
         (make-spop (make-csrmatrix 0 0 (i32-vec-make 1 0) e32 e64) e32 e32 e64 0))))
 
-  ;; First diagonal pass over run rows [i, e): y[i] = 0.0 + d[o + i] * x[i + c] (8-wide AVX-512 / 4-wide AVX2).
-  (def- dia-first ((y !f64-vec) (d f64-vec) (o i64) (x &f64-vec) (c i64) (i i64) (e i64)) -> !f64-vec
-    (if (fx>= i e) y
-      (dia-first (f64-vec-set y i (f64+ 0.0 (f64* (f64-vec-ref d (fx+ o i)) (f64-vec-ref x (fx+ i c))))) d o x c (fx+ i 1) e)))
+  ;; Zeroes y[lo..i] descending before dia-next j=0 so dia-next covers j=0 bit-exact (+0.0 + (-0.0) == +0.0).
+  (def- f64-zero-range! ((y !f64-vec) (lo i64) (i i64)) -> !f64-vec
+    (if (fx< i lo) y (f64-zero-range! (f64-vec-set y i 0.0) lo (fx- i 1))))
 
-  ;; Later diagonal pass over run rows [i, e): y[i] += d[o + i] * x[i + c] (8-wide AVX-512 / 4-wide AVX2).
-  (def- dia-next ((y !f64-vec) (d f64-vec) (o i64) (x &f64-vec) (c i64) (i i64) (e i64)) -> !f64-vec
-    (if (fx>= i e) y
+  ;; Diagonal pass over run rows [lo..i] descending: y[i] += d[o + i] * x[i + c] (cold non-grid DIA path; compact .text).
+  (def- dia-next ((y !f64-vec) (d f64-vec) (o i64) (x &f64-vec) (c i64) (lo i64) (i i64)) -> !f64-vec
+    (if (fx< i lo) y
       (dia-next (f64-vec-set y i (f64+ (f64-vec-ref y i) (f64* (f64-vec-ref d (fx+ o i)) (f64-vec-ref x (fx+ i c)))))
-                d o x c (fx+ i 1) e)))
+                d o x c lo (fx- i 1))))
 
-  ;; Applies diagonals j..w-1 of run [s, e) (handles all widths 2..8 with compact AVX-512/AVX2 passes).
+  ;; Applies diagonals j..w-1 of run [s, e) for non-grid DIA runs.
   (def- dia-passes ((y !f64-vec) (dia f64-vec) (of i32-vec) (x &f64-vec) (s i64) (e i64)
                     (w i64) (ob i64) (db i64) (j i64)) -> !f64-vec
     (if (fx>= j w)
       y
-      (let ((o (fx- (fx+ db (fx* j (fx- e s))) s)) (c (i32-vec-ref of (fx+ ob j))))
-        (dia-passes (if (fx= j 0) (dia-first y dia o x c s e) (dia-next y dia o x c s e))
-                    dia of x s e w ob db (fx+ j 1)))))
+      (let* (((y0 !f64-vec) (if (fx= j 0) (f64-zero-range! y s (fx- e 1)) y))
+             (o (fx- (fx+ db (fx* j (fx- e s))) s)) (c (i32-vec-ref of (fx+ ob j))))
+        (dia-passes (dia-next y0 dia o x c s (fx- e 1)) dia of x s e w ob db (fx+ j 1)))))
 
-  ;; Applies plan runs [r, r-end) into y.
+  ;; Applies plan runs [r, r-end) into y (non-acyclic barrier omits duplicate PWF twin on cold DIA path).
   (def- plan-apply-range ((y !f64-vec) (ap i32-vec) (ai i32-vec) (ad f64-vec) (rt i32-vec) (of i32-vec) (dia f64-vec)
-                          (x &f64-vec) (r i64) (r-end i64)) -> !f64-vec
-    (if (fx>= r r-end)
-      y
-      (let* ((b (fx* r 5)) (s (i32-vec-ref rt b)) (e (i32-vec-ref rt (fx+ b 1)))
-             (w (i32-vec-ref rt (fx+ b 2))))
-        (plan-apply-range
-          (if (fx= w 0)
-            (fast-spmv-rows y ap ai ad x s e (i32-vec-ref ap s))
-            (dia-passes y dia of x s e w (i32-vec-ref rt (fx+ b 3)) (i32-vec-ref rt (fx+ b 4)) 0))
-          ap ai ad rt of dia x (fx+ r 1) r-end))))
+                          (x &f64-vec) (r i64) (r-end i64) (tag str)) -> !f64-vec
+    (cond
+      ((fx< (len tag) 0) (plan-apply-range y ap ai ad rt of dia x r r-end tag))
+      ((fx>= r r-end) y)
+      (t
+       (let* ((b (fx* r 5)) (s (i32-vec-ref rt b)) (e (i32-vec-ref rt (fx+ b 1)))
+              (w (i32-vec-ref rt (fx+ b 2))))
+         (plan-apply-range
+           (if (fx= w 0)
+             (fast-spmv-rows y ap ai ad x s e (i32-vec-ref ap s))
+             (dia-passes y dia of x s e w (i32-vec-ref rt (fx+ b 3)) (i32-vec-ref rt (fx+ b 4)) 0))
+           ap ai ad rt of dia x (fx+ r 1) r-end tag)))))
 
   ;; Verifies every diagonal offset c in offs[ob..ob+w) stays inside [0, xlen) over rows [s, e).
   (def- dia-offs-ok? ((of i32-vec) (ob i64) (j i64) (w i64) (s i64) (e i64) (xlen i64)) -> bool
@@ -1343,7 +1340,7 @@
                          0 (fx* (fx- -1 nr-runs) 12) (csrmatrix-nrows a) 0))
         (t
          (plan-apply-range y (csrmatrix-indptr a) (csrmatrix-indices a) (csrmatrix-data a)
-                           rt (spop-offs op) (spop-dia op) x 0 nr-runs)))))
+                           rt (spop-offs op) (spop-dia op) x 0 nr-runs "")))))
 
   ;; Computes y = A x into a reusable unique buffer y (checks dest length in O(1) before any scan; leaves y unchanged on mismatch).
   (def spop-apply-into ((op SpOp) (x &f64-vec) (y !f64-vec)) -> !f64-vec
