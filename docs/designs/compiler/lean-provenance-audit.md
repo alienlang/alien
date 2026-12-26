@@ -168,9 +168,9 @@ Lean can show that a statement never reaches extracted code, but not that a stat
     The counts include files that still use the older names.
   - The two support proofs are `bench/verify/os/net/AlienOsWlCert.lean` and `bench/verify/vault/AlienOsVaultCert.lean`. They check demo policies that are copied by hand, have a `support:*` role, and are not counted as bound.
 - **Theorem counts by class** live in the [verification inventory](../../verification-and-security.md#complete-lean-4-verification-inventory). The same audit fails when they are stale.
-- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 478 Lean files, including the U64
-  benchmark and diffusion driver outside those two trees. This structural audit records 189 quarantined
-  extracts and pinned models, 187 support files and 102 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
+- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 480 Lean files, including the U64
+  benchmark and diffusion driver outside those two trees. This structural audit records 190 quarantined
+  extracts and pinned models, 188 support files and 102 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
   It reports 8 resource overrides across 4 files.
 - **[Extraction manifest](../../../bench/verify/check-lean-extraction.aln)**: `--check-manifest` reports
   170 checks covering all registered extraction targets.
