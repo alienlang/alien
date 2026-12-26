@@ -1,5 +1,5 @@
 /* EL0 entry ABI: no Typed Alien-S extern-leaf or fixed X3 binding yet.
- * The service loop exits through user_a64_exit.aln and never returns. */
+ * The service loop exits through user_a64_exit.als and never returns. */
 .section .text.start, "ax", @progbits
 .globl _start
 _start:

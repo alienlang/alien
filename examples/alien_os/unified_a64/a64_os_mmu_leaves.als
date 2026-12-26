@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_a64/a64_os_mmu_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; examples/alien_os/unified_a64/a64_os_mmu_leaves.als -- Freestanding MIR-verified Typed Alien-S
 ;;; MMU page-table validation, index translation, acquire-load, and BBM action planning leaves.
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.
 ;;; Layout of stack io[64]:

@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_a64/a64_os_media_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; examples/alien_os/unified_a64/a64_os_media_leaves.als -- Freestanding MIR-verified Typed Alien-S
 ;;; leaves for K1 VirtIO-MMIO v2 media devices: VirtIO-GPU 2D scanout (device_id=16, controlq 0),
 ;;; VirtIO-Input (device_id=18, eventq 0), and VirtIO-Sound (device_id=25, controlq 0 + eventq 1 + txq 2).
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.

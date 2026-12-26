@@ -1,6 +1,6 @@
-;;; examples/alien_os/unified_a64/a64_os_s1_orch_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; examples/alien_os/unified_a64/a64_os_s1_orch_leaves.als -- Freestanding MIR-verified Typed Alien-S
 ;;; EL1 Stage-1, AOSFLR1 dual-mirror floor, and C-PQ1 Hybrid-PQ orchestration state machines.
-;;; Orchestrates the authoritative hardened Stage-1 leaves in a64_os_stage1_leaves.aln directly
+;;; Orchestrates the authoritative hardened Stage-1 leaves in a64_os_stage1_leaves.als directly
 ;;; (zero duplicated leaf logic) via call-leaf and a64_s1_exec boundary dispatch.
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.
 ;;; Layout of a64_flr_ctx_t (1288 B prefix) & a64_s1_t (415936 B), guarded by _Static_assert in kernel_a64.c:

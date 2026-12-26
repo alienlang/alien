@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_a64/a64_os_virtio2_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; examples/alien_os/unified_a64/a64_os_virtio2_leaves.als -- Freestanding MIR-verified Typed Alien-S
 ;;; VirtIO-MMIO EL1 orchestration state machines: probe_all, bind_all_roles, bind_owner,
 ;;; stage1_handoff_blk, blk_xfer, and EL1-mediated SYS_BLK_IO bounce/pinning.
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.

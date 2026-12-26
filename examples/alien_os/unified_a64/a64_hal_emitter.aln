@@ -276,15 +276,15 @@
 ;; Reads and parses top-level Typed Alien-S forms from the unified_a64 OS auxiliary leaf modules.
 (def xa-hal-load-os-aux-src () !fs-ro
   (let* ((p "examples/alien_os/unified_a64/")
-         (s (cat (read-file (cat p "a64_os_user_leaves.aln")) "\n"
-                 (read-file (cat p "a64_os_stage1_leaves.aln")) "\n"
-                 (read-file (cat p "a64_os_ipc_leaves.aln")) "\n"
-                 (read-file (cat p "a64_os_virtio_leaves.aln")) "\n"
-                 (read-file (cat p "a64_os_s1_orch_leaves.aln")) "\n"
-                 (read-file (cat p "a64_os_kernel2_leaves.aln")) "\n"
-                 (read-file (cat p "a64_os_virtio2_leaves.aln")) "\n"
-                 (read-file (cat p "a64_os_mmu_leaves.aln")) "\n"
-                 (read-file (cat p "a64_os_media_leaves.aln")) "\n")))
+         (s (cat (read-file (cat p "a64_os_user_leaves.als")) "\n"
+                 (read-file (cat p "a64_os_stage1_leaves.als")) "\n"
+                 (read-file (cat p "a64_os_ipc_leaves.als")) "\n"
+                 (read-file (cat p "a64_os_virtio_leaves.als")) "\n"
+                 (read-file (cat p "a64_os_s1_orch_leaves.als")) "\n"
+                 (read-file (cat p "a64_os_kernel2_leaves.als")) "\n"
+                 (read-file (cat p "a64_os_virtio2_leaves.als")) "\n"
+                 (read-file (cat p "a64_os_mmu_leaves.als")) "\n"
+                 (read-file (cat p "a64_os_media_leaves.als")) "\n")))
     (parse-lisp s)))
 
 ;; Runs build/alien-ir-verify --strict-unpriv on dump-path; fails closed with error on non-zero exit.
@@ -471,7 +471,7 @@
 
 ;; Check the exact host composition on both targets. Only x86-64 links the mock ICC implementation.
 (def- xa-hal-host-routines (work unpriv dispatch) (!fs-rw !exec !io !try)
-  (let* ((mock (parse-lisp (read-file "examples/alien_os/unified_a64/a64_mock_leaves.aln")))
+  (let* ((mock (parse-lisp (read-file "examples/alien_os/unified_a64/a64_mock_leaves.als")))
          (src (append unpriv mock dispatch))
          (dump (cat work "/os_mock.a64.airdump")))
     (xa-dump-air-a64-s-mir-to src dump)
@@ -588,7 +588,7 @@
 (def xa-a64-hal-emit-all (work) (!fs-rw !exec !io !try)
   (let* ((unpriv-src (xa-a64-hal-unpriv-src))
          (priv-src (xa-a64-hal-priv-src))
-         (dispatch (parse-lisp (read-file "examples/alien_os/unified_a64/a64_hal_dispatch.aln")))
+         (dispatch (parse-lisp (read-file "examples/alien_os/unified_a64/a64_hal_dispatch.als")))
          (all-src (append (xa-a64-hal-all-src) dispatch))
          (unpriv-rt (xa-air-rt-s-expand-mod unpriv-src))
          (all-rt (xa-air-rt-s-expand-mod all-src))

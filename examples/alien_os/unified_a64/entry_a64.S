@@ -1,4 +1,4 @@
-/* EL1 entry and exceptions. boot_a64.aln owns BSS clearing, translation tables,
+/* EL1 entry and exceptions. boot_a64.als owns BSS clearing, translation tables,
  * MMU policy, identity teardown and PSCI. Typed Alien-S has no stackless entry,
  * linker-symbol addresses, PAN, MMFR1/CPACR/CNTKCTL/VBAR, SP switch or ERET. */
 .section .text.boot, "ax", @progbits

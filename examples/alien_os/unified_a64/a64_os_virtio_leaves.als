@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_a64/a64_os_virtio_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; examples/alien_os/unified_a64/a64_os_virtio_leaves.als -- Freestanding MIR-verified Typed Alien-S
 ;;; leaves for CAPSTONE-A64-V1 VirtIO-MMIO v2 split virtqueue setup, descriptor submission & polling,
 ;;; AOSH1-A64 topology verification, and SYS_BLK_IO routing/admission.
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.

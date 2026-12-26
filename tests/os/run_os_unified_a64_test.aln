@@ -1082,12 +1082,12 @@
                     (list "./build/alien-run" "--lib-dir" "lib"
                           "examples/alien_os/unified_a64/a64_elf_linker.aln"
                           "--mode" "el1" "-o" out-elf
-                          (cat work "/entry_a64.S.o") (cat work "/boot_a64.aln.o")
+                          (cat work "/entry_a64.S.o") (cat work "/boot_a64.als.o")
                           hal-o (cat work "/a64_tier2_leaves.o") pq-o) ""))
                  (t
                   (sh/exec-timeout 60 nil
                     (list (car ld) "-static" "-T" "examples/alien_os/unified_a64/linker_a64.ld"
-                          (cat work "/entry_a64.S.o") (cat work "/boot_a64.aln.o")
+                          (cat work "/entry_a64.S.o") (cat work "/boot_a64.als.o")
                           hal-o (cat work "/a64_tier2_leaves.o") pq-o
                           "-o" out-elf) ""))))
          (_ req-qemu))
@@ -1140,7 +1140,7 @@
       (if req-user
         (progn (print-err "FAIL Tier-2 freestanding AArch64 compile: --require-a64-user set but clang not found") 1)
         (progn (print "[SKIP] Tier-2 freestanding AArch64 compile: clang not found") 0))
-      (let* ((files (list "entry_a64.S" "boot_a64.aln"))
+      (let* ((files (list "entry_a64.S" "boot_a64.als"))
              (rc (check-tier2-loop clang work files)))
         (if (not (fx= rc 0))
           rc
@@ -1512,7 +1512,7 @@
     (let* ((f (car files))
            (src (cat "examples/alien_os/unified_a64/" f))
            (obj (cat work "/" f ".o"))
-           (r (if (equal f "boot_a64.aln")
+           (r (if (equal f "boot_a64.als")
                 (if (dispatch/compile-boot obj) (vec 0 "" "") (vec 1 "" "boot verification failed"))
                 (sh/exec-timeout 60 nil
                   (list clang "--target=aarch64-linux-gnu" "-march=armv8.1-a" "-ffreestanding" "-mgeneral-regs-only"

@@ -35,8 +35,8 @@
     (let* ((dir "examples/alien_os/unified_a64/")
            (r (sh/exec-timeout 60 nil (list "./build/alien-run" "--lib-dir" "lib" (cat dir "a64_abi.aln")) "")))
       (if (and (fx= (at r 0) 0) (s/contains (at r 1) "kernel-va=-281473902968832 GICR=4x262144=1048576")
-               (safe-forms (parse-lisp (read-file (cat dir "a64_hal_dispatch.aln"))))
-               (safe-forms (parse-lisp (read-file (cat dir "a64_cap_dispatch.aln"))))
+               (safe-forms (parse-lisp (read-file (cat dir "a64_hal_dispatch.als"))))
+               (safe-forms (parse-lisp (read-file (cat dir "a64_cap_dispatch.als"))))
                (not (safe-forms '(load-u32 regs 0))) (not (safe-forms '(mmio-put-u32! slot 0 0)))
                (not (safe-forms '(call-leaf hal_a64_gic_spi_enable regs (load-u32 regs 0)))))
         (progn (print (s/trim (at r 1))) 0)
@@ -71,16 +71,16 @@
   ;; Only the production boot module gets EL1 and mutable-static authority. No syscall flag.
   (def compile-boot ((obj str)) -> bool (!fs-ro !exec !io)
     (run-ok (list "./build/alien" "--target" "aarch64-none" "-Os" "--allow-priv-isa" "--allow-static-mut"
-                  "--verify-ir" "--file" "examples/alien_os/unified_a64/boot_a64.aln" "--out-obj" obj) 60))
+                  "--verify-ir" "--file" "examples/alien_os/unified_a64/boot_a64.als" "--out-obj" obj) 60))
 
   ;; Link a test-only entry to inspect all descriptors without executing privileged instructions.
   (def check-boot ((work str) (ld (list str))) -> bool (!fs-ro !fs !exec !io)
     (let* ((q (find-qemu-user)) (dir "examples/alien_os/unified_a64/")
-           (src (cat work "/check-boot.aln")) (obj (cat work "/check-boot.o")) (exe (cat work "/check-boot")))
+           (src (cat work "/check-boot.als")) (obj (cat work "/check-boot.o")) (exe (cat work "/check-boot")))
       (if (or (null q) (null ld))
         (progn (print "[SKIP] boot descriptor execution: qemu-aarch64 or AArch64 linker missing") t)
         (progn
-          (write-file src (cat (read-file (cat dir "boot_a64.aln")) "\n" (read-file (cat dir "boot_a64_test.aln"))))
+          (write-file src (cat (read-file (cat dir "boot_a64.als")) "\n" (read-file (cat dir "boot_a64_test.als"))))
           (and (run-ok (list "./build/alien" "--target" "aarch64-none" "-Os" "--allow-priv-isa" "--allow-static-mut"
                              "--allow-syscall" "--verify-ir" "--file" src "--out-obj" obj) 60)
                (run-ok (list (car ld) "-static" "-e" "boot_test" obj "-o" exe) 30)

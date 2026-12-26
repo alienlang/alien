@@ -1,7 +1,7 @@
-;;; examples/alien_os/unified_a64/a64_os_kernel2_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; examples/alien_os/unified_a64/a64_os_kernel2_leaves.als -- Freestanding MIR-verified Typed Alien-S
 ;;; EL1 kernel orchestration state machines: certified domain spawn, Cut-2 reap, scheduler dispatch,
 ;;; EL0 sync/fault handling, closed-world IPC send/recv, SVC dispatch, and boot_or_halt.
-;;; Orchestrates the authoritative hardened kernel leaves in a64_os_ipc_leaves.aln directly
+;;; Orchestrates the authoritative hardened kernel leaves in a64_os_ipc_leaves.als directly
 ;;; (zero duplicated leaf logic) via call-leaf and a64_kern_run boundary dispatch.
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.
 ;;; Layout of a64_kio_t (2560 B), guarded by _Static_assert in kernel_a64.c:

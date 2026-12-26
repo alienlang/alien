@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_a64/a64_os_ipc_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; examples/alien_os/unified_a64/a64_os_ipc_leaves.als -- Freestanding MIR-verified Typed Alien-S
 ;;; leaves for CAPSTONE-A64-V1 domain table, capability authorization, closed-world IPC routing &
 ;;; queues, L3 EL0-RW PTE validation, and Cut-2 reap peer-queue/move-slot purging.
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.

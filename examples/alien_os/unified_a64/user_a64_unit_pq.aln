@@ -6,7 +6,7 @@
 
   (import user_a64_unit_abi :as a)
 
-  ;; Iterate SigBlock entries [i, cnt), verifying release ML-DSA-65 legs via a64_os_user_leaves.aln.
+  ;; Iterate SigBlock entries [i, cnt), verifying release ML-DSA-65 legs via a64_os_user_leaves.als.
   (def- verify-entries-loop ((sb int) (cnt i64) (i i64) (stmt int) (pq-buf int)
                              (scr int) (scr-len i64) (prev-ord i64) (n-valid i64)
                              (saw-pq-fail bool) (order-ok bool)) -> (vec i64) !ffi
@@ -25,7 +25,7 @@
           (verify-entries-loop sb cnt (fx+ i 1) stmt pq-buf scr scr-len
                                ord n-valid saw-pq-fail ord-ok2)))))
 
-  ;; Verify SIG-HYBRID-1 SigBlock via a64_os_user_leaves.aln helpers (-14/-15/-122/-17/0).
+  ;; Verify SIG-HYBRID-1 SigBlock via a64_os_user_leaves.als helpers (-14/-15/-122/-17/0).
   (def sigblock-verify-pq-aligned ((sb int) (sblen i64) (u1-hash int)
                                    (scr int) (scr-len i64) (out-nv int)
                                    (stmt int) (pq-buf int)) -> i64 !ffi

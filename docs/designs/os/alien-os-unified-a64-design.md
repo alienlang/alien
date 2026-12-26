@@ -4,7 +4,7 @@
 - **Profile**: `CAPSTONE-A64-V1` brings AlienOS Capstone to AArch64 via a dual-tier strategy.
   - Tier 1: native `EM_AARCH64` execution of the shared `--strict-unpriv` MIR-verified Capstone leaves under `qemu-aarch64` or native `ubuntu-24.04-arm`.
   - Tier 2: freestanding EL1/EL0 bare-metal AArch64 microkernel in `examples/alien_os/unified_a64/` targeting `qemu-system-aarch64 -M virt-8.2,gic-version=3 -cpu max` and native Linux KVM-arm64 `-cpu host` for the reduced Verified Boot + FloorPort + `blk_drv` + `files` CoW + `nic_drv`/`NetBroker` profile.
-  - K1 bare-metal VirtIO-GPU 2D scanout, VirtIO-Input, and VirtIO-Sound kernel drivers (`a64_os_media_leaves.aln`, `A64-LIVE-MEDIA`) are active in `CAPSTONE-A64-V1`; the full trusted desktop compositor and Cap32 consent UI (`NEG-4`, `NEG-5`) are deferred to `CAPSTONE-A64-V1.1`.
+  - K1 bare-metal VirtIO-GPU 2D scanout, VirtIO-Input, and VirtIO-Sound kernel drivers (`a64_os_media_leaves.als`, `A64-LIVE-MEDIA`) are active in `CAPSTONE-A64-V1`; the full trusted desktop compositor and Cap32 consent UI (`NEG-4`, `NEG-5`) are deferred to `CAPSTONE-A64-V1.1`.
 - **Builds On (Coordinated Owned Tool Edits Only; Zero Peer Edits)**:
   - [`docs/designs/os/alien-os-capstone-design.md`](alien-os-capstone-design.md) (`CAPSTONE-KVM-V1` on `examples/alien_os/unified_x64/`).
   - [`examples/alien_os/unified_x64/capstone_leaves.aln`](../../../examples/alien_os/unified_x64/capstone_leaves.aln) (owns the shared Capstone leaf list),
@@ -38,7 +38,7 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
    - Legacy `elf_hdr_check` (Class (b)) is linked ONLY in the Tier-1 differential harness, NOT in the production Tier-2 `unified_a64.elf` kernel (Section 3 gives per-class linkage).
 2. **Tier 2 (Freestanding EL1/EL0 AArch64 Microkernel: `CAPSTONE-A64-V1` Reduced Profile)**:
    - Implements a freestanding EL1/EL0 AArch64 microkernel (`entry_a64.S`, `mmu_a64.c`, `gicv3_a64.c`, `virtio_mmio_a64.c`, `kernel_a64.c`, `user_a64_start.S`) sharing calls `0..26` of the `kabi_spec.aln` syscall surface and wire formats.
-   - Pins a reduced, self-consistent vertical-slice profile (`CAPSTONE-A64-V1`: Verified Boot + FloorPort + `blk_drv` + `files` CoW + `nic_drv`/`NetBroker`, plus K1 bare-metal VirtIO-GPU 2D, VirtIO-Input, and VirtIO-Sound kernel drivers in `a64_os_media_leaves.aln`, deferring the full trusted desktop compositor and Cap32 consent UI to `CAPSTONE-A64-V1.1`) with its own signed `AOSI1-A64` IPC/requires graph (preserving `lib/os/boot_policy.aln` bijection), `AOSH1-A64` `0x200`-stride VirtIO-MMIO selectors, and `AOSN1-A64` direct-export UDP policy (explicit non-consent export rule since desktop consent is deferred to V1.1).
+   - Pins a reduced, self-consistent vertical-slice profile (`CAPSTONE-A64-V1`: Verified Boot + FloorPort + `blk_drv` + `files` CoW + `nic_drv`/`NetBroker`, plus K1 bare-metal VirtIO-GPU 2D, VirtIO-Input, and VirtIO-Sound kernel drivers in `a64_os_media_leaves.als`, deferring the full trusted desktop compositor and Cap32 consent UI to `CAPSTONE-A64-V1.1`) with its own signed `AOSI1-A64` IPC/requires graph (preserving `lib/os/boot_policy.aln` bijection), `AOSH1-A64` `0x200`-stride VirtIO-MMIO selectors, and `AOSN1-A64` direct-export UDP policy (explicit non-consent export rule since desktop consent is deferred to V1.1).
    - Targets ARMv8.1+ with mandatory `FEAT_PAN` and PSCI secondary-CPU startup under pinned QEMU TCG and local KVM-arm64 launcher commands.
 
 ### 1.2 Pinned Launcher Commands & Honest Host-Toolchain / CI Gating
@@ -88,11 +88,11 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
   - `TCR_EL1`: `T0SZ = 16`, `T1SZ = 16`, 4 KiB granule (`TG0 = 0`, `TG1 = 2`), `A1 = 0` (ASID in `TTBR0_EL1[63:48]`), 8-bit ASID (`AS = 0`).
   - `MAIR_EL1`: `Attr0 = 0xFF` (Normal WB-WA RAM), `Attr1 = 0x00` (`Device-nGnRnE` for PL011 `0x09000000`, GICv3 `0x08000000`/`0x080a0000`, VirtIO-MMIO `0x0a000000` stride `0x200`, all `PXN=1, UXN=1`), `Attr2 = 0x44` (Normal Non-Cacheable for VirtIO DMA apertures, paired with `DSB OSHST`/`DSB OSHLD`).
   - **Strict W^X**: kernel text (`AP=EL1-RO, PXN=0, UXN=1`), kernel data (`AP=EL1-RW, PXN=1, UXN=1`), user text (`AP=EL0-RO, PXN=1, UXN=0, nG=1`), user data (`AP=EL0-RW, PXN=1, UXN=1, nG=1`).
-  - **Dedicated Media DMA Window (`L2[34]`)**: `boot_a64.aln` maps `L2[34]`
+  - **Dedicated Media DMA Window (`L2[34]`)**: `boot_a64.als` maps `L2[34]`
     (`PA 0x44400000..0x44600000`, `VA 0xffff000044400000`, 2 MiB Normal Non-Cacheable, EL1 RW/NX,
     descriptor `0x0060000044400609`), completely disjoint from the `0x44000000..0x44400000`
     blk/net/floor DMA window (`L2[32..33]`).
-    Pure Typed Alien-S media leaves in `a64_os_media_leaves.aln` (verified `--strict-unpriv` on
+    Pure Typed Alien-S media leaves in `a64_os_media_leaves.als` (verified `--strict-unpriv` on
     both AArch64 and x86-64 with 0 FP/SIMD instructions) probe VirtIO-MMIO slots `3..31` after
     secondary CPU bring-up: VirtIO-GPU 2D scanout (`device_id=16`, controlq 0 with `VIRTIO_GPU_FLAG_FENCE`,
     `0x44400000` rings and `0x44440000` 256x256x4 `B8G8R8X8` framebuffer), VirtIO-Input
