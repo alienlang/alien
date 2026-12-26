@@ -284,7 +284,8 @@
   (check! (not (= p 0)) (cat "alloc " what)) p)
 
 (def-externs! ""
-  (c-calloc "calloc" (u64 u64) p) (c-malloc "malloc" (u64) p) (c-free "free" (p) v))
+  (c-calloc "calloc" (u64 u64) p) (c-malloc "malloc" (u64) p) (c-free "free" (p) v)
+  (c-getenv "getenv" (s) p) (c-dlsym "dlsym" (p s) p))
 
 (def- alloc! ((n int) (sz int) (what str)) -> int (!io !ffi)
   (let ((p (c-calloc n sz))) (check! (not (= p 0)) (cat "calloc " what)) p))
@@ -2069,8 +2070,31 @@
       (cgp-test-scale-compaction!)))
   t)
 
+;; True when the runner says Valgrind hosts this process: ALIEN_ML_VALGRIND is exactly "1".
+(def- under-valgrind? () -> bool !ffi
+  (let ((p (c-getenv "ALIEN_ML_VALGRIND"))) (and (not (= p 0)) (fx= (ffi-read-u8 p 0) 49) (fx= (ffi-read-u8 p 1) 0))))
+
+;; Why the C heap counter, which now reads before, cannot work in this process, or "". A shim that reads -1 although the C
+;; library has mallinfo2 is broken, not unsupported.
+(def- heap-counter-gap ((before i64)) -> str !ffi
+  (cond ((under-valgrind?) "Valgrind owns malloc")
+        ((fx= before -2) "a sanitizer owns malloc")
+        ((and (fx= before -1) (= (c-dlsym 0 "mallinfo2") 0)) "mallinfo2 not found")
+        (t "")))
+
+;; Probes the C heap counter behind the three warm-call zero-allocation checks with one 64 KiB block: it must move, unless it
+;; cannot work here, in which case those checks are reported as skipped.
+(def- report-heap-counter! () -> any (!io !ffi)
+  (with-res! ((before :let (wb-mallinfo2-bytes)) (_p :alloc 65536 1 "heap probe"))
+    (let ((grown (fx- (wb-mallinfo2-bytes) before)) (gap (heap-counter-gap before)))
+      (if (equal gap "")
+        (check! (and (fx>= before 0) (fx>= grown 65536))
+                (cat "w32b heap counter does not see a 64 KiB allocation (read " (str before) ", grew " (str grown) " B)"))
+        (print (cat "[SKIP] m19_w32b_bigo: 3 warm-call zero-allocation checks: " gap))))))
+
 ;; Entrypoint: runs all 7 retired W32B/parity/Hopper-SoC selftest families in Pure Alien.
 (def main () -> i64 (!io !ffi)
+  (report-heap-counter!)
   (test-crc32-parity!)
   (test-bf16-prepack-parity!)
   (test-lv-gemv-and-q4-vnni-parity!)

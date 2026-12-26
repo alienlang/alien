@@ -512,6 +512,32 @@ def _compute_ext_ml_manifest_sha256(repo_root: str) -> str:
     return h_all.hexdigest()
 
 
+def _selftest_form(c11_txt: str, repo_root: str) -> str:
+    """Names the runtime self-test that c11_selftest.log shows passing under both GCC and Clang, or raises. The checkout matches
+    the captured ext/ml manifest, so its runtime tells which form applies: the C self-test it used to contain, or the m21 suites."""
+    with open(os.path.join(repo_root, "ext/ml/alien_ml_rt_lib.c")) as f:
+        if "[PASS] rt_ffi selftest" in f.read():
+            n_old = c11_txt.count("[PASS] rt_ffi selftest")
+            if n_old < 4:
+                raise RuntimeError(f"c11_selftest.log expected >=4 '[PASS] rt_ffi selftest' (GCC+Clang), got {n_old}")
+            return "CPU & CUDA-mock -DALIEN_ML_RT_FFI_SELFTEST"
+    seen, cc = set(), None
+    for built_by, verdict in re.findall(r"^(?:\[INFO\] m21_rt_cuda_selftest: built by (.+)|\[PASS\] m21_rt_cuda_selftest(.+))$", c11_txt, re.M):
+        if built_by:
+            m = re.fullmatch(r"(gcc|clang) \d+\.\d+\.\d+", built_by)
+            if not m:
+                raise RuntimeError(f"c11_selftest.log: m21_rt_cuda_selftest built by {built_by!r}, expected GCC or Clang")
+            cc = m.group(1)
+        elif cc is None or verdict != ": mock, w31d, guard, dlopen":
+            raise RuntimeError(f"c11_selftest.log: m21_rt_cuda_selftest verdict {verdict!r} is partial or names no compiler")
+        else:
+            seen.add(cc)
+            cc = None
+    if seen != {"gcc", "clang"}:
+        raise RuntimeError(f"c11_selftest.log needs a full m21_rt_cuda_selftest run per compiler (GCC and Clang), got {sorted(seen)}")
+    return "m21 mock, w31d, guard & dlopen suites"
+
+
 def write_scorecard(args: argparse.Namespace) -> int:
     """Fail-closed reproducible generator for bench/ml/results_a100_pr1_ops.json (stdlib-only)."""
     req = [
@@ -678,15 +704,14 @@ def write_scorecard(args: argparse.Namespace) -> int:
         "san_racecheck.log",
     )
 
-    # Verify GCC + Clang -U__GLIBC__ & -DALIEN_ML_RT_FFI_SELFTEST (BOTH CPU & CUDA-mock, zero FAIL/SKIP).
+    # Verify GCC + Clang -U__GLIBC__ builds and runtime self-tests (BOTH CPU & CUDA-mock, zero FAIL/SKIP).
     if re.search(r"\[FAIL\]|\[SKIP\]", c11_txt):
         raise RuntimeError("c11_selftest.log contains [FAIL] or [SKIP]")
     for tok in ("GCC_NON_GLIBC_WERROR=PASS", "CLANG_NON_GLIBC_WERROR=PASS",
                 "GCC_CUDA_MOCK_SELFTEST=PASS", "CLANG_CUDA_MOCK_SELFTEST=PASS"):
         if tok not in c11_txt:
             raise RuntimeError(f"c11_selftest.log missing {tok}")
-    if c11_txt.count("[PASS] rt_ffi selftest") < 4:
-        raise RuntimeError(f"c11_selftest.log expected >=4 '[PASS] rt_ffi selftest' (GCC+Clang CPU+CUDA-mock), got {c11_txt.count('[PASS] rt_ffi selftest')}")
+    selftest = _selftest_form(c11_txt, repo_root)
     m_gcc = re.search(r"gcc.*\s(\d+\.\d+\.\d+)", c11_txt)
     m_clg = re.search(r"clang version\s+(\d+\.\d+\.\d+)", c11_txt)
     if not m_gcc or not m_clg:
@@ -964,8 +989,8 @@ def write_scorecard(args: argparse.Namespace) -> int:
             ),
             "edge_repros": f"{len(edge_seen)}/{len(EXPECTED_EDGE_REPROS)} PASS ({', '.join(edge_seen)})",
             "c11_werror": (
-                f"GCC {gcc_ver} (-U__GLIBC__ + CPU & CUDA-mock -DALIEN_ML_RT_FFI_SELFTEST) + "
-                f"Clang {clg_ver} (-U__GLIBC__ + CPU & CUDA-mock -DALIEN_ML_RT_FFI_SELFTEST) PASS (0 SKIP)"
+                f"GCC {gcc_ver} (-U__GLIBC__ + {selftest}) + "
+                f"Clang {clg_ver} (-U__GLIBC__ + {selftest}) PASS (0 SKIP)"
             ),
             "strict_ieee_fp32": True,
             "active_handles_after_run": active_handles,

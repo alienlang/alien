@@ -9,7 +9,7 @@
  *   - alien_ml_ffi_swish_ln_bwd
  *
  * Included by ext/ml/alien_ml_rt_lib.c after ffi_enter/ffi_leave/ffi_fail/ffi_check_poison/
- * ffi_join_async_if_pending and before ALIEN_ML_RT_FFI_SELFTEST.
+ * ffi_join_async_if_pending.
  */
 
 #ifndef ALIEN_ML_HAVE_W2G_LEAVES

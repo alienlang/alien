@@ -36,6 +36,13 @@
     (strbuf-to-str sb)
     (repeat-sp-tokens (fx- n 1) (strbuf-push-byte! (strbuf-push-byte! sb 120) 32))))
 
+;; Verifies that unset-suite-env drops each common setting and the extra ones, in order.
+(def- test-unset-env! () -> bool
+  (check! "unset-suite-env"
+          (equal (ch/unset-suite-env "ZZ" (list "ONLY"))
+                 (list (cons "ZZ_CC" nil) (cons "ZZ_CPPFLAGS" nil) (cons "ZZ_CFLAGS" nil) (cons "ZZ_LDFLAGS" nil) (cons "ZZ_LDLIBS" nil)
+                       (cons "ZZ_VALGRIND" nil) (cons "ZZ_TIMEOUT_SEC" nil) (cons "ZZ_ONLY" nil)))))
+
 ;; Verifies POSIX shell-word tokenization, empty quoted words, syntax errors, and O(N) scale.
 (def- test-tokenizer! () -> bool
   (check-words-ok! "empty" "" nil)
@@ -357,6 +364,7 @@
 ;; Entrypoint: runs all ml.cabi_harness unit tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (test-tokenizer!)
+  (test-unset-env!)
   (sh/with-temp-dir "alien_m17_ch_"
                     (lambda (td)
                       (test-compiler-resolution! td)

@@ -6,20 +6,15 @@
 ;;;
 ;;; Gates:
 ;;;   1. Strict C builds of BOTH the daemon and the shared library (gcc -O3 -march=native, gcc -O2
-;;;      -mno-avx512f, clang -O2, all -Wall -Wextra -Werror), plus the C ABI self-test built with -O3,
-;;;      ASan+UBSan (-fno-sanitize-recover=all, leak checking on) and TSan; each must print
-;;;      "[PASS] rt_ffi selftest". The concurrent-caller, DLPack-race, DMA / host-reduce, cuBLASLt workspace,
-;;;      scratch-OOM, small-stack, and extension-ownership whitebox checks run in the Pure-Alien suites of
-;;;      tests/ml/m20_rt_cpu_selftest_ffi_test.aln, and the mock-CUDA checks (CUDA context binding for calls
-;;;      from any thread and around create / destroy, DLPack exports, device-buffer pins, poisoned-session
-;;;      guards, CUDA extension ownership, and the W31D capture-scratch / stuck-capture invariants) run in
-;;;      tests/ml/m21_rt_cuda_selftest_ffi_test.aln (both wired below). The C self-test covers SA_SIGINFO
-;;;      SIGBUS chaining with uninstall on destroy (also racing a re-install on another thread, one-shot
-;;;      SA_RESETHAND host handlers, and fork() children leaving through exit() while another thread
-;;;      held the guard lock). The -O3 self-test also dlopens the built library, faults, destroys and
-;;;      dlcloses it, then checks that a host SIGBUS still reaches the host's own handler; a second dlopen
-;;;      run on the context-tracking CUDA mock (tests/ml/cuda_ctx_mock_fixture.aln) keeps a live graph
-;;;      through a stuck-capture destroy and checks the dlclosed library stays pinned.
+;;;      -mno-avx512f, clang -O2, all -Wall -Wextra -Werror), plus ASan+UBSan and TSan builds of the library.
+;;;      The whitebox checks of the C ABI run in Pure-Alien suites, each plain, under ASan+UBSan (leak checking on)
+;;;      and TSan, and under Valgrind: tests/ml/m20_rt_cpu_selftest_ffi_test.aln has the concurrent-caller,
+;;;      DLPack-race, DMA / host-reduce, cuBLASLt workspace, scratch-OOM, small-stack and extension-ownership
+;;;      checks; tests/ml/m21_rt_cuda_selftest_ffi_test.aln has the mock-CUDA checks (context binding, DLPack
+;;;      exports, device-buffer pins, poisoned sessions, capture scratch) and the SIGBUS guard, session-file and
+;;;      fork() checks. Its plain run also loads the library built here with dlopen: faults, destroys and
+;;;      dlcloses it, checks that a host SIGBUS still reaches the host's own handler, and checks on the
+;;;      context-tracking CUDA mock that a stuck capture keeps the library mapped.
 ;;;   2. An Alien driver (lib/ml/runtime_ffi.aln over `extern-c`, linked with --link-exe) runs the
 ;;;      same tensor/op/batch/plan/decode workload on the SHM daemon and in-process: every output must be
 ;;;      byte-identical, error replies must match byte for byte, and both sessions end at
@@ -35,7 +30,7 @@
 ;;; Environment (all optional):
 ;;;   ALIEN_ML_SAN_CC         sanitizer-capable C compiler (else clang / gcc found on PATH are probed)
 ;;;   ALIEN_ML_PYTHON         interpreter for the ctypes / PyTorch bridge (else python3 on PATH)
-;;;   ALIEN_ML_FFI_MATRIX=0   skip the strict compiler matrix (the -O3 library and self-test still build)
+;;;   ALIEN_ML_FFI_MATRIX=0   skip the strict compiler matrix (the -O3 library still builds)
 ;;;   ALIEN_ML_FFI_BENCH_SCALE  multiplies benchmark iteration counts (default 1)
 ;;;   ALIEN_ML_STRICT_PERF=1  on a quiet host, require PING >= 3.0x and >= 1.0x on every benchmark row
 ;;;                           (the default gate only covers the dispatch-bound rows: PING >= 1.5x, FILL >= 1.25x)
@@ -43,9 +38,9 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
-(import cuda_ctx_mock_fixture :as cm)
 (import ml_root_pure_helpers :only (has-flag? strict-flags))
 
 ;; Reports the failing invariant and aborts the run.
@@ -901,11 +896,6 @@ sys.exit(1 if fails else 0)
        (print (cat "[FAIL] " label " (rc " (str rc) ")"))
        (vec 1 0 0)))))
 
-;; Runs one self-test binary (argv) under env and returns 1 unless it exits 0 printing pass-tag.
-(def- run-selftest-argv ((label str) (argv (list str)) (env (list (pair str str))) (pass-tag str)) -> i64 (!io !fs-ro !exec)
-  (let ((r (sh/exec-timeout 1800 env argv "")))
-    (at (report-selftest-result label (at r 0) (at r 1) (at r 2) pass-tag "") 0)))
-
 ;; Evaluates ordered sh/run-parallel self-test results against #(label pass-tag skip-tag) metadata,
 ;; accumulating #(fail full-skip partial-skip).
 (def- report-parallel-selftests ((meta (list (vec str))) (res (list (vec any))) (acc (vec i64))) -> (vec i64) !io
@@ -940,22 +930,6 @@ sys.exit(1 if fails else 0)
            (res (sh/run-parallel 3 specs)))
       (report-parallel-selftests meta res (vec 0 0 0)))))
 
-;; Runs one self-test binary under env and returns 1 on failure, relaying its output.
-(def- run-selftest ((label str) (exe str) (env (list (pair str str)))) -> i64 (!io !fs-ro !exec)
-  (run-selftest-argv label (list exe) env "[PASS] rt_ffi selftest"))
-
-;; Builds the shared context-tracking CUDA mock (tests/ml/cuda_ctx_mock_fixture.aln) as tmp/libcuda_ctxmock.so; returns its
-;; path, or "" on failure.
-(def- build-cuda-shim ((cc str) (tmp str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((r (cm/build-ctx-mock (list cc) (list "-O2") "-shared" "./build/alien-run" tmp))
-         (good (at r 0)))
-    (print (cat (if good "[PASS] " "[FAIL] ") "build context-tracking CUDA mock (mock_libcuda.c + shim)"))
-    (if good (at r 1) (progn (relay "  [cuda mock build] " (at r 2)) ""))))
-
-;; Self-test environment for the mock-CUDA paths (the optimizer self-test's CUDA verification and the --dlopen DSO pin run).
-(def- cuda-env ((so str)) -> (list (pair str str))
-  (list (cons "ALIEN_ML_FFI_SELFTEST_CUDA" "1") (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_CUDA_LIB" so)))
-
 ;; Returns the first non-nil string among xs.
 (def- first-str ((xs (list (? str)))) -> str
   (cond
@@ -980,20 +954,29 @@ sys.exit(1 if fails else 0)
                     (job "lib clang -O2 -Werror" clang (list "-O2") so l (sh/path-join tmp "l_clang_o2.so") w2f)))))
     (append g c)))
 
-;; Sanitizer self-test jobs (ASan+UBSan executable + shared library with fatal UB reports, and TSan).
+;; Sanitizer builds of the shared library (ASan+UBSan with fatal UB reports, and TSan).
 (def- san-jobs ((san-cc str) (tmp str) (leaves (list str)) (w2f (list str))) -> (list any)
   (let ((l "ext/ml/alien_ml_rt_lib.c"))
-    (list (job "selftest ASan+UBSan" san-cc (list "-O1" "-g" "-march=native")
-               (append (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-DALIEN_ML_RT_FFI_SELFTEST") leaves)
-               l (sh/path-join tmp "selftest_asan") w2f)
-          (job "lib ASan+UBSan" san-cc (list "-O1" "-g" "-march=native")
+    (list (job "lib ASan+UBSan" san-cc (list "-O1" "-g" "-march=native")
                (append (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fPIC" "-shared" "-fvisibility=hidden") leaves)
                l (sh/path-join tmp "l_asan.so") w2f)
           (job "lib TSan" san-cc (list "-O1" "-g" "-march=native")
                (append (list "-fsanitize=thread" "-fPIC" "-shared" "-fvisibility=hidden") leaves)
-               l (sh/path-join tmp "l_tsan.so") w2f)
-          (job "selftest TSan" san-cc (list "-O1" "-g" "-march=native")
-               (append (list "-fsanitize=thread" "-DALIEN_ML_RT_FFI_SELFTEST") leaves) l (sh/path-join tmp "selftest_tsan") w2f))))
+               l (sh/path-join tmp "l_tsan.so") w2f))))
+
+;; Turns an m21 job #(label script env pass-tag skip-tag timeout) into a full-roster one: every inherited M21_* setting is unset
+;; before the job's own, the summary line must name exactly the suites in roster, and the job limit is 3600s.
+(def- m21-job ((job (vec any)) (roster str)) -> (vec any)
+  (vec (at job 0) (at job 1)
+       (append (ch/unset-suite-env "M21" (list "ONLY" "DLOPEN_LIB")) (at job 2))
+       (cat "[PASS] m21_rt_cuda_selftest: " roster "\n") (at job 4) 3600))
+
+;; Turns every memcheck job of js into an m21-job: a sanitizer cannot instrument the library the dlopen suite loads, Valgrind can.
+(def- m21-jobs ((js (list (vec any)))) -> (list (vec any))
+  (if (null js)
+    nil
+    (cons (m21-job (car js) (if (s/contains (at (car js) 0) "Valgrind") "mock, w31d, guard, dlopen" "mock, w31d, guard"))
+          (m21-jobs (cdr js)))))
 
 ;; Builds ASan+UBSan+LSan and Valgrind job specs for one Pure-Alien public FFI suite.
 (def- build-public-memcheck-jobs ((cc str) (san-cc str) (label str) (script str)
@@ -1100,15 +1083,15 @@ sys.exit(1 if fails else 0)
                                (cons "M20_LDFLAGS" "-fsanitize=thread")
                                (cons "TSAN_OPTIONS" "halt_on_error=1"))
                          "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" 1800)
-                    (vec "Pure-Alien public FFI suite TSan (m21_rt_cuda_selftest)"
-                         "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
-                         (list (cons "M21_CC" san-cc)
-                               (cons "M21_VALGRIND" "")
-                               (cons "M21_TIMEOUT_SEC" "900")
-                               (cons "M21_CFLAGS" w32b-tsan-cf)
-                               (cons "M21_LDFLAGS" "-fsanitize=thread")
-                               (cons "TSAN_OPTIONS" "halt_on_error=1"))
-                         "[PASS] m21_rt_cuda_selftest:" "[SKIP] m21_rt_cuda_selftest_ffi_test:" 1800))))
+                    (m21-job (vec "Pure-Alien public FFI suite TSan (m21_rt_cuda_selftest)"
+                                  "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
+                                  (list (cons "M21_CC" san-cc)
+                                        (cons "M21_TIMEOUT_SEC" "1800")
+                                        (cons "M21_CFLAGS" w32b-tsan-cf)
+                                        (cons "M21_LDFLAGS" "-fsanitize=thread")
+                                        (cons "TSAN_OPTIONS" "halt_on_error=1"))
+                                  "" "[SKIP] m21_rt_cuda_selftest_ffi_test:" 3600)
+                             "mock, w31d, guard"))))
               (j17 (build-public-memcheck-jobs cc san-cc "m17_ffi_rt_public"
                                                "tests/ml/ffi/m17_ffi_rt_public_ffi_test.aln"
                                                "RT_PUBLIC" "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:"
@@ -1125,10 +1108,10 @@ sys.exit(1 if fails else 0)
                                                "tests/ml/m20_rt_cpu_selftest_ffi_test.aln"
                                                "M20" "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:"
                                                adir vdir has-noavx w32b-asan-cf "900" has-vg))
-              (j21 (build-public-memcheck-jobs cc san-cc "m21_rt_cuda_selftest"
-                                               "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
-                                               "M21" "[PASS] m21_rt_cuda_selftest:" "[SKIP] m21_rt_cuda_selftest_ffi_test:"
-                                               adir vdir has-noavx w32b-asan-cf "900" has-vg))
+              (j21 (m21-jobs (build-public-memcheck-jobs cc san-cc "m21_rt_cuda_selftest"
+                                                         "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
+                                                         "M21" "" "[SKIP] m21_rt_cuda_selftest_ffi_test:"
+                                                         adir vdir has-noavx w32b-asan-cf "1800" has-vg)))
               (vg-pre-skips (if has-vg 0 5)))
          (add-st-counts (vec 0 vg-pre-skips 0)
                         (run-parallel-ffi-jobs (append tsan-jobs (append j17 (append j18 (append j19 (append j20 j21))))))))))))
@@ -1232,7 +1215,7 @@ sys.exit(1 if fails else 0)
          (_cc (check "a C11 compiler (gcc, cc or clang) is required" (fx> (len cc) 0)))
          (tmp (sh/mktemp-dir "alien-m13-ffi"))
          (san-cc (find-san-cc tmp))
-         (_san (if (equal san-cc "") (print "[SKIP] ASan+UBSan / TSan self-tests: sanitizer-capable compiler not found (set ALIEN_ML_SAN_CC)") nil))
+         (_san (if (equal san-cc "") (print "[SKIP] ASan+UBSan / TSan suites: sanitizer-capable compiler not found (set ALIEN_ML_SAN_CC)") nil))
          (lib (sh/path-join tmp "libalien_ml_rt.so"))
          (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp) ""))
          (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
@@ -1243,9 +1226,7 @@ sys.exit(1 if fails else 0)
          (native (list "-O3" "-march=native"))
          (base (list (job (cat "lib " (sh/basename cc) " -O3 -march=native -Werror (driver build)") cc native
                           (append (list "-fPIC" "-shared" "-fvisibility=hidden") leaves)
-                          "ext/ml/alien_ml_rt_lib.c" lib w2f)
-                     (job "selftest -O3 -march=native" cc native (append (list "-DALIEN_ML_RT_FFI_SELFTEST") leaves)
-                          "ext/ml/alien_ml_rt_lib.c" (sh/path-join tmp "selftest_o3") w2f)))
+                          "ext/ml/alien_ml_rt_lib.c" lib w2f)))
          (matrix (if (equal (sh/getenv "ALIEN_ML_FFI_MATRIX") "0")
                    (progn (print "[SKIP] strict compiler matrix: ALIEN_ML_FFI_MATRIX=0") nil)
                    (matrix-jobs gcc clang tmp leaves w2f)))
@@ -1253,27 +1234,6 @@ sys.exit(1 if fails else 0)
          (results (sh/run-parallel 12 (append base (append matrix sjobs))))
          (build-bad (check-builds results 0))
          (_b (check (cat (str build-bad) " C build(s) failed") (fx= build-bad 0)))
-         (shim (build-cuda-shim cc tmp))
-         (cenv (if (equal shim "") nil (cuda-env shim)))
-         (st-bad (fx+ (fx+ (if (equal shim "") 1 0) (run-selftest "selftest -O3" (sh/path-join tmp "selftest_o3") cenv))
-                      (fx+ (fx+ (run-selftest-argv "selftest -O3 --dlopen (SIGBUS chaining, uninstall, dlclose)"
-                                                   (list (sh/path-join tmp "selftest_o3") "--dlopen" lib) nil
-                                                   "[PASS] rt_ffi dlopen host")
-                                (if (null cenv)
-                                  0
-                                  (run-selftest-argv "selftest -O3 --dlopen mock CUDA (stuck-capture DSO pin)"
-                                                     (list (sh/path-join tmp "selftest_o3") "--dlopen" lib) cenv
-                                                     "[PASS] dlopen host: live Graph A + stuck-capture CGRAPH_END 908")))
-                           (if (equal san-cc "")
-                             0
-                             (fx+ (run-selftest "selftest ASan+UBSan" (sh/path-join tmp "selftest_asan")
-                                                (append (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
-                                                              (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))
-                                                        cenv))
-                                  ;; die_after_fork=0: the st_fork_* checks fork while the parent session keeps live writer/helper
-                                  ;; threads and the child then starts fresh runtime threads, which TSan otherwise aborts on.
-                                  (run-selftest "selftest TSan" (sh/path-join tmp "selftest_tsan")
-                                                (cons (cons "TSAN_OPTIONS" "halt_on_error=1:die_after_fork=0") cenv)))))))
          (_mk (sh/mkdir-p "ext/ml/build"))
          (_cp (check "install ext/ml/build/libalien_ml_rt.so" (install-lib lib)))
          (env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
@@ -1299,17 +1259,18 @@ sys.exit(1 if fails else 0)
                              "tests/ml/m20_rt_cpu_selftest_ffi_test.aln"
                              (list (cons "M20_CC" cc))
                              "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" 1800)
-                        (vec "Pure-Alien mock-CUDA rt_lib selftest FFI suite (m21_rt_cuda_selftest)"
-                             "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
-                             (list (cons "M21_CC" cc))
-                             "[PASS] m21_rt_cuda_selftest:" "[SKIP] m21_rt_cuda_selftest_ffi_test:" 1800)))
+                        (m21-job (vec "Pure-Alien mock-CUDA rt_lib selftest FFI suite (m21_rt_cuda_selftest)"
+                                      "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
+                                      (list (cons "M21_CC" cc) (cons "M21_DLOPEN_LIB" lib))
+                                      "" "[SKIP] m21_rt_cuda_selftest_ffi_test:" 3600)
+                                 "mock, w31d, guard, dlopen")))
                     (run-public-memcheck tmp cc san-cc)))
          (drv-bad (fx+ (at pub-res 0)
                        (fx+ (run-native-ffi-driver tmp)
                             (run-driver tmp (if (stringp rt-abs) rt-abs rt-bin) (if (stringp scale-env) scale-env "1")))))
          (py (run-bridge tmp lib))
-         (total (fx+ st-bad (fx+ drv-bad (car py)))))
-    (print (cat "[SUMMARY] builds ok, self-tests failed=" (str st-bad) ", driver failed=" (str drv-bad)
+         (total (fx+ drv-bad (car py))))
+    (print (cat "[SUMMARY] builds ok, suites + driver failed=" (str drv-bad)
                 ", python failed=" (str (car py))
                 ", public-ffi full-skips=" (str (at pub-res 1))
                 ", partial-skips=" (str (at pub-res 2))

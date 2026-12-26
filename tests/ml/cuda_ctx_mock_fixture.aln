@@ -1,8 +1,7 @@
 ;;; tests/ml/cuda_ctx_mock_fixture.aln
 ;;; Shared test fixture: the context-tracking CUDA driver mock, ext/ml/mock_libcuda.c compiled with its context-dependent
 ;;; entry points renamed to mock_impl_* behind a generated shim that tracks the current context per thread. Used by
-;;; tests/ml/m13_ffi_inproc_rt_test.aln (the C self-test's --dlopen mock-CUDA run) and by
-;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln (the Pure-Alien mock-CUDA rt_lib suites).
+;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln (the Pure-Alien rt_lib whitebox suites).
 
 (module cuda_ctx_mock_fixture
   (import sh :as sh)

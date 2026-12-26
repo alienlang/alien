@@ -1,0 +1,305 @@
+;;; tests/ml/rt_cuda/m21_rt_guard_kit.aln
+;;; Signal, temp-file, thread and fork helpers of the m21 guard suite (tests/ml/rt_cuda/m21_rt_guard_cabi_test.aln).
+;;; The C shim keeps only what an Alien object cannot do: SIGBUS handlers that record the delivery (one returns, one leaves
+;;; through siglongjmp), the sigsetjmp probe, three pthread bodies, and acquire / release access to the control words those share
+;;; with this suite. Dispositions, faults, children and verdicts are here.
+
+(module m21_rt_guard_kit
+  (import str :as s)
+  (import m21_rt_cuda_kit)
+  (export host-act! act-restore! act-current act-is? bus-dfl! bus-ign! mask-unblock-usr1! mask-restore!
+          mask-usr1-blocked? bus-raise! bus-raise-n! bus-queue-ao! word word! bus-hits bus-usr1? bus-reset! host-fault? runtime-fault?
+          sigbus-init? sigbus-uninstall? copy-guarded? rows-guarded? host-copy-guarded?
+          dead-map! dead-unmap! file-new! file-new-dir! file-write! file-size! file-exists? file-unlink! dir-remove! dir-open! fd-close!
+          thread-start! thread-join! bus-state! wait-state! child! child-exit! first-bad-exit! c-exit! sanitized? e-rpc
+          first-of open-first open-first! died-of-sigbus?)
+
+  (extern-c g-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+  (extern-c g-sigprocmask "sigprocmask" ((how i32) (set c-ptr) (old c-ptr)) -> i32)
+  (extern-c g-sigemptyset "sigemptyset" ((set c-ptr)) -> i32)
+  (extern-c g-sigaddset "sigaddset" ((set c-ptr) (sig i32)) -> i32)
+  (extern-c g-sigismember "sigismember" ((set c-ptr) (sig i32)) -> i32)
+  (extern-c g-raise "raise" ((sig i32)) -> i32)
+  (extern-c g-getpid "getpid" () -> i32)
+  (extern-c g-syscall "syscall" ((nr i64) (a i64) (b i64) (c i64) (d c-ptr)) -> i64)
+  (extern-c g-mkstemp "mkstemp" ((tmpl c-ptr)) -> i32)
+  (extern-c g-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+  (extern-c g-open "open" ((p c-str) (fl i32)) -> i32)
+  (extern-c g-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c g-close "close" ((fd i32)) -> i32)
+  (extern-c g-ftruncate "ftruncate" ((fd i32) (n i64)) -> i32)
+  (extern-c g-access "access" ((p c-str) (mode i32)) -> i32)
+  (extern-c g-unlink "unlink" ((p c-str)) -> i32)
+  (extern-c g-rmdir "rmdir" ((p c-str)) -> i32)
+  (extern-c g-mmap "mmap" ((a c-ptr) (n u64) (prot i32) (fl i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c g-munmap "munmap" ((a c-ptr) (n u64)) -> i32)
+  (extern-c g-pthread-create "pthread_create" ((th c-ptr) (attr c-ptr) (fnp c-ptr) (arg c-ptr)) -> i32)
+  (extern-c g-pthread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+  (extern-c g-yield "sched_yield" () -> i32)
+  (extern-c g-exit "exit" ((code i32)) -> void)
+  (extern-c g-exit-now "_exit" ((code i32)) -> void)
+  (extern-c g-probe "c6b_bus_probe" ((p c-ptr)) -> i32)
+  (extern-c g-load "c6b_word_load" ((p c-ptr)) -> i32)
+  (extern-c g-store "c6b_word_store" ((p c-ptr) (v i32)) -> void)
+
+  ;; --- SIGBUS dispositions ---------------------------------------------------------------------------------------
+
+  ;; Builds a struct sigaction for handler address h (0 = SIG_DFL, 1 = SIG_IGN) with sa_flags fl, blocking SIGUSR1 when usr1.
+  (def- act-new ((h int) (fl i64) (usr1 bool)) -> int (!io !ffi)
+    (let ((a (scratch! (szof "struct sigaction") "sigaction")))
+      (fptr! a "struct sigaction.sa_sigaction" h)
+      (fset! a "struct sigaction.sa_flags" fl)
+      (g-sigemptyset (faddr a "struct sigaction.sa_mask"))
+      (if usr1 (g-sigaddset (faddr a "struct sigaction.sa_mask") (kc "SIGUSR1")) nil)
+      a))
+
+  ;; Installs act for SIGBUS and returns the replaced struct sigaction.
+  (def- act-set! ((act int)) -> int (!io !ffi)
+    (let ((old (scratch! (szof "struct sigaction") "old sigaction")))
+      (check! (= (g-sigaction (kc "SIGBUS") act old) 0) "sigaction(SIGBUS)")
+      old))
+
+  ;; Puts a struct sigaction returned by act-set! back.
+  (def act-restore! ((old int)) -> any (!io !ffi) (check! (= (g-sigaction (kc "SIGBUS") old 0) 0) "sigaction(SIGBUS) restore"))
+
+  ;; Installs shim handler c6b_<nm> as the host's SA_SIGINFO handler with extra flags fl; returns the replaced action.
+  (def host-act! ((nm str) (fl i64) (usr1 bool)) -> int (!io !ffi) (act-set! (act-new (hk nm) (+ (kc "SA_SIGINFO") fl) usr1)))
+
+  ;; Sets SIGBUS to SIG_DFL.
+  (def bus-dfl! () -> any (!io !ffi) (act-set! (act-new 0 0 nil)))
+
+  ;; Sets SIGBUS to SIG_IGN.
+  (def bus-ign! () -> any (!io !ffi) (act-set! (act-new 1 0 nil)))
+
+  ;; Reads the current SIGBUS action as #(handler flags).
+  (def act-current () -> (vec int) (!io !ffi)
+    (let ((a (scratch! (szof "struct sigaction") "current sigaction")))
+      (check! (= (g-sigaction (kc "SIGBUS") 0 a) 0) "sigaction(SIGBUS) read")
+      (vec (fptr a "struct sigaction.sa_sigaction") (fget a "struct sigaction.sa_flags"))))
+
+  ;; True when the current SIGBUS action is the SA_SIGINFO handler at address h.
+  (def act-is? ((h int)) -> bool (!io !ffi)
+    (let ((c (act-current))) (and (= (at c 0) h) (flag? (at c 1) (kc "SA_SIGINFO")))))
+
+  ;; True when single-bit flag b is set in v.
+  (def- flag? ((v int) (b i64)) -> bool (= (mod (/ v b) 2) 1))
+
+  ;; Unblocks SIGUSR1 on this thread and returns the previous signal mask.
+  (def mask-unblock-usr1! () -> int (!io !ffi)
+    (let ((s (scratch! (szof "sigset_t") "sigset")) (old (scratch! (szof "sigset_t") "old sigset")))
+      (g-sigemptyset s)
+      (g-sigaddset s (kc "SIGUSR1"))
+      (g-sigprocmask (kc "SIG_UNBLOCK") s old)
+      old))
+
+  ;; Restores a mask from mask-unblock-usr1!.
+  (def mask-restore! ((old int)) -> any (!io !ffi) (g-sigprocmask (kc "SIG_SETMASK") old 0))
+
+  ;; True when SIGUSR1 is blocked on this thread.
+  (def mask-usr1-blocked? () -> bool (!io !ffi)
+    (let ((s (scratch! (szof "sigset_t") "sigset")))
+      (g-sigemptyset s)
+      (g-sigprocmask (kc "SIG_SETMASK") 0 s)
+      (not (= (g-sigismember s (kc "SIGUSR1")) 0))))
+
+  ;; raise(SIGBUS) on this thread.
+  (def bus-raise! () -> any (!io !ffi) (g-raise (kc "SIGBUS")))
+
+  ;; Raises SIGBUS n times.
+  (def bus-raise-n! ((n i64)) -> any (!io !ffi) (raise-loop! (kc "SIGBUS") n))
+
+  ;; Tail loop of bus-raise-n!.
+  (def- raise-loop! ((sig i64) (n i64)) -> any !ffi (if (<= n 0) nil (progn (g-raise sig) (raise-loop! sig (- n 1)))))
+
+  ;; Queues SIGBUS with si_code BUS_MCEERR_AO to this thread, as the kernel's asynchronous memory-error report arrives.
+  (def bus-queue-ao! () -> i64 (!io !ffi)
+    (let ((si (scratch! (szof "siginfo_t") "siginfo")) (sig (kc "SIGBUS")))
+      (fset! si "siginfo_t.si_signo" sig)
+      (fset! si "siginfo_t.si_code" (kc "BUS_MCEERR_AO"))
+      (g-syscall (kc "SYS_rt_tgsigqueueinfo") (g-getpid) (g-syscall (kc "SYS_gettid") 0 0 0 0) sig si)))
+
+  ;; Acquire load of control word g_c6b_bus_<nm>, which the shim's threads and signal handlers access atomically.
+  (def word ((nm str)) -> i64 (!io !ffi) (g-load (gaddr (cat "g_c6b_bus_" nm))))
+
+  ;; Release store to control word g_c6b_bus_<nm>.
+  (def word! ((nm str) (v i64)) -> any (!io !ffi) (g-store (gaddr (cat "g_c6b_bus_" nm)) v))
+
+  ;; Deliveries the returning host handler recorded.
+  (def bus-hits () -> i64 (!io !ffi) (word "hits"))
+
+  ;; True when the returning host handler ran with SIGUSR1 blocked.
+  (def bus-usr1? () -> bool (!io !ffi) (= (word "usr1") 1))
+
+  ;; Clears both handler records.
+  (def bus-reset! () -> any (!io !ffi) (word! "hits" 0) (word! "usr1" 0))
+
+  ;; --- Faults ----------------------------------------------------------------------------------------------------
+
+  ;; Maps 8 KiB of a file, truncates the file to 0 and unlinks it: any access to the mapping raises SIGBUS.
+  (def dead-map! ((tag str)) -> int (!io !ffi)
+    (let* ((f (file-new! tag))
+           (fd (cdr f))
+           (_a (file-size! fd 8192))
+           (p (g-mmap 0 8192 (kc "PROT_READ") (kc "MAP_SHARED") fd 0)))
+      (check! (not (u64= p (u64- 0 1))) (cat "mmap " tag))
+      (file-size! fd 0)
+      (g-close fd)
+      (g-unlink (car f))
+      p))
+
+  ;; Unmaps a dead-map! block.
+  (def dead-unmap! ((p int)) -> any !ffi (g-munmap p 8192))
+
+  ;; Touches a page past the end of a truncated mapping; true when the longjmp host handler saw exactly that fault (BUS_ADRERR
+  ;; at the touched address) rather than a re-raised copy.
+  (def host-fault? () -> bool (!io !ffi)
+    (let* ((p (dead-map! "bus")) (at-p (+ p 4096)))
+      (gi! "g_c6b_bus_code" 0)
+      (gptr! "g_c6b_bus_addr" 0)
+      (let* ((hit (g-probe at-p))
+             (good (and (= hit 1) (= (gi "g_c6b_bus_code") (kc "BUS_ADRERR")) (= (gptr "g_c6b_bus_addr") at-p))))
+        (dead-unmap! p)
+        good)))
+
+  ;; RT_FFI_E_RPC (pinned to -5 by a _Static_assert in alien_ml_rt_lib.c; the bridge table holds no negative values).
+  (def e-rpc () -> i64 -5)
+
+  ;; Opens a 64-float mapping in st, truncates its file, and checks that the DOWNLOAD_INLINE verb and the typed C download both
+  ;; report ERR_IO instead of dying on SIGBUS.
+  (def runtime-fault? ((st int) (rb int)) -> bool (!io !ffi)
+    (let* ((f (file-new! "rtbus")) (path (car f)) (fd (cdr f)))
+      (file-size! fd 256)
+      (let* ((h (op! st (cat "V1 1 TBE_MMAP_OPEN " path " f32 64") rb))
+             (cut (g-ftruncate fd 0))
+             (verb (rpc-err? st (cat "V1 2 DOWNLOAD_INLINE " (str h)) rb "ERR_IO"))
+             (d (ffi-download st h (scratch! 256 "rtbus dst") 256))
+             (err (last-err)))
+        (g-close fd)
+        (ffi-free st h)
+        (g-unlink path)
+        (and (= cut 0) verb (= (car d) (e-rpc)) (fx= (string-find err "ERR_IO " 0) 0)))))
+
+  ;; --- Runtime guard entry points (static ext/ml internals through the bridge table) -----------------------------
+
+  ;; rt_sigbus_init().
+  (def sigbus-init? () -> bool (!io !ffi) (not (= (call-c-fn (c-fn () -> u8) (cfn "rt_sigbus_init")) 0)))
+
+  ;; rt_sigbus_uninstall().
+  (def sigbus-uninstall? () -> bool (!io !ffi) (not (= (call-c-fn (c-fn () -> u8) (cfn "rt_sigbus_uninstall")) 0)))
+
+  ;; rt_st_guarded_copy(scratch, src, n).
+  (def copy-guarded? ((src int) (n i64)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (c-ptr c-ptr u64) -> u8) (cfn "rt_st_guarded_copy") (scratch! n "guard dst") src n) 0)))
+
+  ;; rt_st_guarded_copy_rows(scratch, 16, src, 16, 16, rows).
+  (def rows-guarded? ((src int) (rows i64)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 u64 u64) -> u8) (cfn "rt_st_guarded_copy_rows")
+                       (scratch! (* rows 16) "guard rows") 16 src 16 16 rows)
+            0)))
+
+  ;; ffi_host_copy_guarded(FFI_COPY_BYTES, scratch, src, n).
+  (def host-copy-guarded? ((src int) (n i64)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (i32 c-ptr c-ptr u64) -> u8) (cfn "ffi_host_copy_guarded") (kc "FFI_COPY_BYTES")
+                       (scratch! n "guard dst") src n)
+            0)))
+
+  ;; --- Replies ---------------------------------------------------------------------------------------------------
+
+  ;; First payload integer of an "OK <req> <n> ..." reply with any number of further tokens; 0 unless it is positive.
+  (def first-of ((line str) (reply str)) -> i64
+    (let* ((ts (reply-toks reply)) (v (if (fx>= (length ts) 3) (s/parse-int-strict (nth 2 ts)) nil)))
+      (if (and (reply-ok? (nth 1 (reply-toks line)) reply) (not (null v)) (fixnump v) (> v 0)) v 0)))
+
+  ;; Runs a V1 line and returns first-of its reply (0 on failure): the file id of the SAFETENSORS_OPEN verbs.
+  (def open-first ((st int) (line str) (rb int)) -> i64 (!io !ffi)
+    (let ((r (rpc! st line rb))) (if (= (car r) 0) (first-of line (cdr r)) 0)))
+
+  ;; open-first, failing the suite on 0.
+  (def open-first! ((st int) (line str) (rb int)) -> i64 (!io !ffi)
+    (let ((v (open-first st line rb))) (check! (> v 0) (cat "op " line)) v))
+
+  ;; --- Files -----------------------------------------------------------------------------------------------------
+
+  ;; Absolute mkstemp / mkdtemp template for tag inside the private fixture dir (argv[1], also the CWD).
+  (def- tmp-path ((tag str)) -> str (!io !ffi) (cat (nth 1 (sys-argv)) "/guard_" tag "_XXXXXX"))
+
+  ;; Creates an empty private file; returns (path . fd).
+  (def file-new! ((tag str)) -> (pair str i64) (!io !ffi)
+    (let* ((t0 (cstr-new! (tmp-path tag))) (fd (g-mkstemp t0)) (path (cs t0 4096)))
+      (free! t0)
+      (check! (>= fd 0) (cat "create temp file " tag))
+      (cons path fd)))
+
+  ;; Creates a private directory and returns its path.
+  (def file-new-dir! ((tag str)) -> str (!io !ffi)
+    (let* ((t0 (cstr-new! (tmp-path tag))) (r (g-mkdtemp t0)) (path (cs t0 4096)))
+      (free! t0)
+      (check! (not (= r 0)) (cat "create temp dir " tag))
+      path))
+
+  ;; ftruncate(fd, n).
+  (def file-size! ((fd i64) (n i64)) -> any (!io !ffi) (check! (= (g-ftruncate fd n) 0) (cat "ftruncate to " (str n))))
+
+  ;; Writes n bytes at buf to fd; true when all were written.
+  (def file-write! ((fd i64) (buf int) (n i64)) -> bool !ffi (= (g-write fd buf n) n))
+
+  ;; True when path exists.
+  (def file-exists? ((path str)) -> bool !ffi (= (g-access path 0) 0))
+
+  ;; unlink(path).
+  (def file-unlink! ((path str)) -> any !ffi (g-unlink path))
+
+  ;; rmdir(path).
+  (def dir-remove! ((path str)) -> any !ffi (g-rmdir path))
+
+  ;; Opens a directory fd.
+  (def dir-open! ((path str)) -> i64 (!io !ffi)
+    (let ((fd (g-open path (+ (kc "O_RDONLY") (kc "O_DIRECTORY") (kc "O_CLOEXEC")))))
+      (check! (>= fd 0) (cat "open dir " path))
+      fd))
+
+  ;; close(fd).
+  (def fd-close! ((fd i64)) -> any !ffi (g-close fd))
+
+  ;; --- Threads and children --------------------------------------------------------------------------------------
+
+  ;; Starts shim thread body c6b_<nm> with argument arg and returns its pthread_t.
+  (def thread-start! ((nm str) (arg i64)) -> int (!io !ffi)
+    (let ((c (scratch! 8 "pthread_t")))
+      (check! (= (g-pthread-create c 0 (hk nm) arg) 0) (cat "pthread_create " nm))
+      (ffi-read-u64 c 0)))
+
+  ;; Joins a thread-start! thread.
+  (def thread-join! ((th int)) -> any (!io !ffi) (check! (= (g-pthread-join th 0) 0) "pthread_join"))
+
+  ;; Writes the shim threads' control word.
+  (def bus-state! ((v i64)) -> any (!io !ffi) (word! "state" v))
+
+  ;; Yields until control word nm is at least v; false after n yields.
+  (def wait-state! ((nm str) (v i64) (n i64)) -> bool (!io !ffi)
+    (cond ((>= (word nm) v) t) ((<= n 0) nil) (t (g-yield) (wait-state! nm v (- n 1)))))
+
+  ;; Forks a child bounded by alarm(secs) that runs f and leaves through _exit(f's result); returns its exit status (256 + signal
+  ;; when killed, negative when fork or wait failed).
+  (def child! ((secs i64) (f (fn () i64 (!io !ffi)))) -> i64 (!io !ffi)
+    (let ((pid (fork!)))
+      (cond ((< pid 0) -1)
+            ((= pid 0) (c-alarm secs) (g-exit-now (f)) 0)
+            (t (wait-child pid)))))
+
+  ;; Forks a child that leaves at once through exit(0), so library destructors run; returns its exit status as child! does.
+  (def child-exit! ((secs i64)) -> i64 (!io !ffi) (child! secs (lambda () (progn (g-exit 0) 0))))
+
+  ;; Forks n child-exit! children, stopping at the first that does not exit 0; returns its status, or 0 when all did.
+  (def first-bad-exit! ((secs i64) (n i64)) -> i64 (!io !ffi)
+    (if (<= n 0) 0 (let ((st (child-exit! secs))) (if (= st 0) (first-bad-exit! secs (- n 1)) st))))
+
+  ;; exit(code): runs library destructors.
+  (def c-exit! ((code i64)) -> any !ffi (g-exit code))
+
+  ;; True under ASan or TSan.
+  (def sanitized? () -> bool (!io !ffi) (= (kc "C6B_SANITIZED") 1))
+
+  ;; True when a child! status means SIGBUS killed the child. No exit code counts, a sanitizer's own (66 for TSan) included: with
+  ;; SIGBUS at SIG_DFL, ASan and TSan leave the signal to the kernel.
+  (def died-of-sigbus? ((st i64)) -> bool (!io !ffi) (= st (+ 256 (kc "SIGBUS")))))

@@ -1,0 +1,211 @@
+;;; tests/ml/rt_cuda/m21_rt_guard_sigbus.aln
+;;; SIGBUS guard checks of the m21 guard suite: SA_SIGINFO chaining and recovery, install / uninstall races, one-shot and
+;;; asynchronous signals, host sa_mask, chain-record reuse, a displaced handler, and fork() children that leave through exit()
+;;; while another thread holds the guard lock or raises SIGBUS.
+
+(module m21_rt_guard_sigbus
+  (import m21_rt_cuda_kit)
+  (import m21_rt_guard_kit)
+  (export guard-chain! guard-race! guard-resethand! guard-async! guard-fork-exit! guard-fork-sigbus! guard-sa-mask!
+          guard-install-failure! guard-chain-reuse! guard-displaced!)
+
+  (extern-c x-pthread-once "pthread_once" ((once c-ptr) (fnp c-ptr)) -> i32)
+
+  ;; An unarmed fault reaches the host handler with the kernel's siginfo before, during and after a session; the runtime still
+  ;; recovers its own faults after chaining (the host handler left through siglongjmp); destroy gives SIGBUS back.
+  (def guard-chain! () -> any (!io !ffi)
+    (let* ((saved (host-act! "bus_jump" 0 nil))
+           (rb (rb-new))
+           (_h (check! (host-fault?) "M3 host fault before any session reaches the host handler"))
+           (st (ffi-create "cpu" 2)))
+      (check! (not (= st 0)) "M3 create")
+      (check! (runtime-fault? st rb) "M3 the runtime turns a truncated mapping into ERR_IO (verb and typed download)")
+      (check! (and (act-is? (cfn "rt_sigbus_handler")) (act-onstack?))
+              "M3 the runtime handler is installed with SA_SIGINFO | SA_ONSTACK")
+      (check! (host-fault?) "M3 an unarmed fault is chained to the host handler with the kernel's siginfo")
+      (check! (runtime-fault? st rb) "M3 the runtime still recovers its own faults after chaining")
+      (check! (host-fault?) "M3 a second unarmed fault is chained again")
+      (check! (= (ffi-destroy st) 0) "M3 destroy")
+      (check! (act-is? (hk "bus_jump")) "M3 destroy restores the host handler")
+      (check! (host-fault?) "M3 host fault after destroy reaches the host handler")
+      (let ((st2 (ffi-create "cpu" 2)))
+        (check! (and (not (= st2 0)) (runtime-fault? st2 rb)) "M3 a new session reinstalls and recovers")
+        (check! (= (ffi-destroy st2) 0) "M3 second destroy")
+        (check! (act-is? (hk "bus_jump")) "M3 and gives SIGBUS back again"))
+      (act-restore! saved)))
+
+  ;; True when the current SIGBUS action runs on the alternate stack.
+  (def- act-onstack? () -> bool (!io !ffi) (= (mod (/ (at (act-current) 1) (kc "SA_ONSTACK")) 2) 1))
+
+  ;; Raises SIGBUS in batches of 1000 until at least lo were raised, one reached the host through the runtime's handler (chained)
+  ;; and the toggler thread completed 10 cycles, or hi were raised; returns how many were raised.
+  (def- race-raise! ((n i64) (lo i64) (hi i64)) -> i64 (!io !ffi)
+    (if (or (>= n hi) (and (>= n lo) (> (word "chained") 0) (>= (word "cycles") 10)))
+      n
+      (progn (bus-raise-n! 1000) (race-raise! (+ n 1000) lo hi))))
+
+  ;; Every SIGBUS raised while another thread installs and uninstalls the guard reaches the host handler exactly once, and some of
+  ;; them through the runtime's handler, which the host handler reads from the runtime's own per-thread depth. The toggler counts
+  ;; only cycles whose install and uninstall both succeeded.
+  (def guard-race! () -> any (!io !ffi)
+    (let ((saved (host-act! "bus_count" 0 nil)) (lo (if (sanitized?) 4000 40000)))
+      (bus-reset!)
+      (word! "cycles" 0)
+      (word! "chained" 0)
+      (word! "failed" 0)
+      ;; Handlers left through siglongjmp by earlier checks still count toward this thread's depth: clear it, then see that a
+      ;; signal delivered straight to the host does not count as chained.
+      (call-c-fn (c-fn () -> void) (cfn "rt_sigbus_reconcile_tls"))
+      (bus-raise!)
+      (check! (and (= (bus-hits) 1) (= (word "chained") 0)) "M3 a signal without the guard reaches the host directly")
+      (bus-reset!)
+      (bus-state! 0)
+      (let* ((th (thread-start! "bus_toggler" 0)) (ready (wait-state! "cycles" 1 100000000)) (raises (race-raise! 0 lo 4000000)))
+        (bus-state! 1)
+        (thread-join! th)
+        (check! ready "M3 the install/uninstall thread completed a cycle before the race")
+        (check! (= (word "failed") 0) "M3 every install and uninstall in the race succeeded")
+        (check! (and (> (word "chained") 0) (>= (word "cycles") 10))
+                (cat "M3 the race went through the guard: it chained " (str (word "chained")) " signals over "
+                     (str (word "cycles")) " cycles"))
+        (check! (= (bus-hits) raises)
+                "M3 every SIGBUS raised while another thread installs and uninstalls the guard reaches the host once"))
+      (check! (act-is? (hk "bus_count")) "M3 the host handler is current again after the install/uninstall race")
+      (act-restore! saved)))
+
+  ;; Child body: installs a one-shot host handler, the guard over it, and raises once; 0 when the host handler ran exactly once.
+  (def- oneshot-setup! () -> i64 (!io !ffi)
+    (sigbus-uninstall?)
+    (bus-reset!)
+    (host-act! "bus_count" (kc "SA_RESETHAND") nil)
+    (if (sigbus-init?) (progn (bus-raise!) (if (= (bus-hits) 1) 0 3)) 4))
+
+  ;; Chaining honors SA_RESETHAND: the one-shot handler runs once, the next unarmed SIGBUS takes the default action, and uninstall
+  ;; then restores SIG_DFL instead of the spent handler.
+  (def guard-resethand! () -> any (!io !ffi)
+    (check! (died-of-sigbus? (child! 20 (lambda () (let ((rc (oneshot-setup!))) (if (= rc 0) (progn (bus-raise!) 4) rc)))))
+            "M3 a one-shot (SA_RESETHAND) host handler runs once, then an unarmed SIGBUS takes the default action")
+    (check! (= (child! 20 (lambda ()
+                            (let ((rc (oneshot-setup!)))
+                              (cond ((not (= rc 0)) rc) ((not (sigbus-uninstall?)) 5) ((= (at (act-current) 0) 0) 0) (t 7)))))
+               0)
+            "M3 uninstall after the one-shot handler ran restores SIG_DFL, not the spent handler"))
+
+  ;; Child body: queues an asynchronous BUS_MCEERR_AO to itself with the guard installed over SIG_IGN (ign) or SIG_DFL.
+  (def- async-body! ((ign bool)) -> i64 (!io !ffi)
+    (sigbus-uninstall?)
+    (if ign (bus-ign!) (bus-dfl!))
+    (cond ((not (sigbus-init?)) 5)
+          ((not (= (bus-queue-ao!) 0)) 2)
+          ((not ign) 3)
+          (t (let* ((p (dead-map! "abus")) (rc (if (copy-guarded? (+ p 4096) 16) 4 0))) (dead-unmap! p) rc))))
+
+  ;; A queued SIGBUS never re-executes a fault: over SIG_DFL it takes the default action, over SIG_IGN it is ignored, and the guard
+  ;; is never left disabled behind a SIG_DFL disposition. Needs rt_tgsigqueueinfo (Linux).
+  (def guard-async! () -> any (!io !ffi)
+    (check! (died-of-sigbus? (child! 20 (lambda () (async-body! nil))))
+            "M3 a queued BUS_MCEERR_AO over SIG_DFL takes the default action instead of disabling the guard")
+    (let ((st (child! 20 (lambda () (async-body! t)))))
+      (check! (= st 0) (cat "M3 a queued BUS_MCEERR_AO over SIG_IGN is ignored and the guard keeps catching faults (status "
+                            (str st) ")"))))
+
+  ;; A child forked while another thread holds the guard lock (inside a call when in-call is 1) leaves through exit(), which runs
+  ;; ffi_library_fini, without deadlocking on the inherited locks.
+  (def guard-fork-exit! ((in-call i64)) -> any (!io !ffi)
+    (x-pthread-once (gaddr "g_ffi_atfork_once") (cfn "ffi_atfork_register"))
+    (bus-state! 0)
+    (let ((th (thread-start! "bus_holder" in-call)))
+      (check! (wait-state! "state" 1 100000000) "M3 lock holder started")
+      (let ((st (child-exit! 10)))
+        (bus-state! 2)
+        (thread-join! th)
+        (check! (= st 0) (cat "M3 a fork() child exits via exit() while another thread" (if (= in-call 1) ", inside a call," "")
+                              " holds the SIGBUS guard lock (status " (str st) ")")))))
+
+  ;; Two threads raise SIGBUS through the guard while 400 children leave through exit(0) (rt_sigbus_fini). A child that inherits a
+  ;; handler in flight must neither hang nor crash. The reset of that count in the child is not checked here: without it, exit only
+  ;; gives up after 25 ms.
+  (def guard-fork-sigbus! () -> any (!io !ffi)
+    (let* ((saved (host-act! "bus_count" 0 nil)) (st (ffi-create "cpu" 1)))
+      (check! (and (not (= st 0)) (sigbus-init?)) "fork-sigbus: install rt_sigbus_handler over returning host handler")
+      (bus-reset!)
+      (bus-state! 0)
+      (let* ((a (thread-start! "bus_raiser" 0)) (b (thread-start! "bus_raiser" 0)) (bad (first-bad-exit! 60 400)))
+        (bus-state! 1)
+        (thread-join! a)
+        (thread-join! b)
+        (ffi-destroy st)
+        (act-restore! saved)
+        (check! (> (bus-hits) 0) "fork-sigbus: SIGBUS handler traffic while the children ran")
+        (check! (= bad 0) (cat "fork-sigbus: 400 fork()+exit(0) children during active SIGBUS handler traffic exit cleanly (first bad status "
+                               (str bad) ")")))))
+
+  ;; A chained host handler sees the signals of its own sa_mask blocked, and the thread's mask is restored afterwards. The
+  ;; safetensors LOAD of path installs the guard.
+  (def guard-sa-mask! ((path str)) -> any (!io !ffi)
+    (let* ((orig (mask-unblock-usr1!)) (saved (host-act! "bus_count" 0 t)) (rb (rb-new)) (st (ffi-gpu-create "cpu" 0 2)))
+      (check! (not (= st 0)) "ST-FFI sa_mask create context")
+      (let ((fid (open-first! st (cat "V1 1 SAFETENSORS_OPEN " path) rb)))
+        (op! st (cat "V1 2 SAFETENSORS_LOAD " (str fid) " w f32") rb))
+      (check! (act-is? (cfn "rt_sigbus_handler")) "ST-FFI sa_mask load installs rt_sigbus_handler")
+      (bus-reset!)
+      (bus-raise!)
+      (check! (and (= (bus-hits) 1) (bus-usr1?)) "ST-FFI chained host handler sees SIGUSR1 blocked per host sa_mask")
+      (check! (not (mask-usr1-blocked?)) "ST-FFI thread signal mask restored after chained host handler returns")
+      (check! (= (ffi-destroy st) 0) "ST-FFI sa_mask destroy context")
+      (act-restore! saved)
+      (mask-restore! orig)))
+
+  ;; Checks that every guarded copy fails closed without touching its NULL source.
+  (def- copies-refused! ((why str)) -> any (!io !ffi)
+    (check! (not (copy-guarded? 0 16)) (cat "ST-FFI " why ": rt_st_guarded_copy fails closed without touching src"))
+    (check! (not (rows-guarded? 0 2)) (cat "ST-FFI " why ": rt_st_guarded_copy_rows fails closed without touching src"))
+    (check! (not (host-copy-guarded? 0 16)) (cat "ST-FFI " why ": ffi_host_copy_guarded fails closed without touching src")))
+
+  ;; When the guard cannot be installed, guarded copies fail without reading the source.
+  (def guard-install-failure! () -> any (!io !ffi)
+    (gi! "g_rt_sigbus_fail_init" 1)
+    (check! (not (sigbus-init?)) "ST-FFI rt_sigbus_init returns false on install failure")
+    (copies-refused! "install failure")
+    (gi! "g_rt_sigbus_fail_init" 0))
+
+  ;; Length of the runtime's chain-record list (under its mutex).
+  (def- chain-len () -> i64 (!io !ffi)
+    (mutex-lock! (gaddr "g_rt_sigbus_mu"))
+    (let ((n (chain-count (gptr "g_rt_sigbus_chains") 0)))
+      (mutex-unlock! (gaddr "g_rt_sigbus_mu"))
+      n))
+
+  ;; Counts records from c.
+  (def- chain-count ((c int) (n i64)) -> i64 (!io !ffi) (if (= c 0) n (chain-count (fptr c "RtSigbusChain.next") (+ n 1))))
+
+  ;; Runs n install / uninstall cycles, dirtying the C stack before each so stale sigset_t padding differs; true when all succeed.
+  (def- cycles? ((i i64) (n i64)) -> bool (!io !ffi)
+    (if (>= i n)
+      t
+      (progn
+        (call-c-fn (c-fn (i32) -> void) (hk "bus_stir") (mod (* i 37) 256))
+        (if (and (sigbus-init?) (sigbus-uninstall?)) (cycles? (+ i 1) n) nil))))
+
+  ;; 50 install / uninstall cycles over one host action share a single chain record.
+  (def guard-chain-reuse! () -> any (!io !ffi)
+    (let* ((saved (host-act! "bus_count" (kc "SA_NODEFER") t)) (before (chain-len)) (good (cycles? 0 50)) (after (chain-len)))
+      (act-restore! saved)
+      (check! (and good (= after (+ before 1)))
+              "ST-FFI 50 rt_sigbus_init/uninstall cycles deduplicate normalized sa_mask into 1 chain node")))
+
+  ;; When the host replaces SIGBUS without chaining, the guard fails closed, never clobbers the host handler, and resumes once its
+  ;; own action is put back.
+  (def guard-displaced! () -> any (!io !ffi)
+    (check! (sigbus-init?) "ST-FFI displaced probe: initial rt_sigbus_init succeeds")
+    (bus-reset!)
+    (let ((guard (host-act! "bus_count" 0 nil)))
+      (check! (not (sigbus-init?)) "ST-FFI displaced probe: rt_sigbus_init returns false when displaced")
+      (check! (act-is? (hk "bus_count")) "ST-FFI displaced probe: rt_sigbus_init does not clobber replacement host handler")
+      (copies-refused! "displaced probe")
+      (check! (= (bus-hits) 0) "ST-FFI displaced probe: replacement host handler was never invoked")
+      (check! (not (sigbus-uninstall?)) "ST-FFI displaced probe: rt_sigbus_uninstall refuses to clobber replacement handler")
+      (check! (act-is? (hk "bus_count")) "ST-FFI displaced probe: replacement host handler still intact after uninstall")
+      (act-restore! guard))
+    (check! (sigbus-init?) "ST-FFI displaced probe: rt_sigbus_init resumes returning true after restore")
+    (check! (sigbus-uninstall?) "ST-FFI displaced probe: clean uninstall succeeds after restore")))

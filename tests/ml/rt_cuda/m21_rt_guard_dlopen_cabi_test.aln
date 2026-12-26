@@ -1,0 +1,238 @@
+;;; tests/ml/rt_cuda/m21_rt_guard_dlopen_cabi_test.aln
+;;; Host-process checks against a built libalien_ml_rt.so (M21_DLOPEN_LIB), loaded with dlopen and called only through its public
+;;; C ABI: a clean unload, five mock-CUDA capture + replay cycles without a leak, the stuck-capture pin, SIGBUS chaining across
+;;; destroy and dlclose, and repeated safetensors cycles. Each unload check runs in its own fork() child, before this process
+;;; pins the library. Under Valgrind everything runs in this one process, so that its exit reports every leak, except the two checks
+;;; that keep a session live on purpose. Linked by tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 shim, for the SIGBUS handlers and
+;;; the bridge table.
+
+(import str :as s)
+(import m21_rt_cuda_kit)
+(import m21_rt_guard_kit)
+
+(extern-c wb-heap-used "c6b_heap_used" () -> u64)
+(extern-c x-fcntl "fcntl" ((fd i32) (cmd i32)) -> i32)
+
+;; Path of the library under test.
+(def- lib-path () -> str !ffi (or (getenv-str "M21_DLOPEN_LIB") ""))
+
+;; Loads the library.
+(def- lib-load () -> int (!io !ffi)
+  (let ((h (drv-load (lib-path)))) (check! (not (= h 0)) (cat "dlopen " (lib-path))) h))
+
+;; Address of exported function nm.
+(def- lib-fn ((lib int) (nm str)) -> int (!io !ffi)
+  (let ((p (drv-sym lib nm))) (check! (not (= p 0)) (cat "dlsym " nm)) p))
+
+;; True when the library is still mapped.
+(def- lib-mapped? () -> bool (!io !ffi) (let ((h (drv-open (lib-path)))) (drv-close h) (not (= h 0))))
+
+;; The library's alien_ml_ffi_create(be, thr).
+(def- lib-create ((lib int) (be str) (thr i64)) -> int (!io !ffi)
+  (let ((st (call-c-fn (c-fn (c-str i32) -> c-ptr) (lib-fn lib "alien_ml_ffi_create") be thr)))
+    (check! (not (= st 0)) (cat "dlopen host: create " be))
+    st))
+
+;; The library's alien_ml_ffi_destroy(st).
+(def- lib-destroy! ((lib int) (st int)) -> any (!io !ffi)
+  (check! (= (call-c-fn (c-fn (c-ptr) -> i32) (lib-fn lib "alien_ml_ffi_destroy") st) 0) "dlopen host: destroy"))
+
+;; The library's alien_ml_ffi_free(st, h).
+(def- lib-free! ((lib int) (st int) (h int)) -> any (!io !ffi)
+  (check! (= (call-c-fn (c-fn (c-ptr u64) -> i32) (lib-fn lib "alien_ml_ffi_free") st h) 0) "dlopen host: free"))
+
+;; Runs one V1 line through the library's alien_ml_ffi_rpc; returns the reply, which must come with RT_FFI_OK.
+(def- lib-rpc ((lib int) (st int) (line str)) -> str (!io !ffi)
+  (let* ((c (cstr-new! line)) (out (alloc! 1 520 "dlopen reply"))
+         (rc (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64 c-ptr) -> i32) (lib-fn lib "alien_ml_ffi_rpc") st c (len line) out 511
+                        (+ out 512)))
+         (reply (cs out 512)))
+    (free! c)
+    (free! out)
+    (check! (= rc 0) (cat "dlopen host: rpc " line))
+    reply))
+
+;; Runs a V1 line whose reply must be "OK <req> <n> ..." with n positive; returns n.
+(def- lib-op ((lib int) (st int) (line str)) -> i64 (!io !ffi)
+  (let* ((reply (lib-rpc lib st line)) (v (first-of line reply)))
+    (check! (> v 0) (cat "dlopen host: " line " -> " reply))
+    v))
+
+;; Runs a V1 line whose reply must start "OK <req>".
+(def- lib-ok! ((lib int) (st int) (line str)) -> any (!io !ffi)
+  (let ((reply (lib-rpc lib st line)))
+    (check! (reply-ok? (nth 1 (s/split-ws line)) reply) (cat "dlopen host: " line " -> " reply))))
+
+;; Maps a 64-float file through the library, truncates it, and checks that a typed download reports the caught SIGBUS.
+(def- lib-fault! ((lib int) (st int) (what str)) -> any (!io !ffi)
+  (let* ((f (file-new! "dlbus")) (_z (file-size! (cdr f) 256))
+         (h (lib-op lib st (cat "V1 1 TBE_MMAP_OPEN " (car f) " f32 64")))
+         (_t (file-size! (cdr f) 0))
+         (buf (alloc! 1 264 "dlopen download"))
+         (rc (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32) (lib-fn lib "alien_ml_ffi_download") st h buf 256 (+ buf 256))))
+    (free! buf)
+    (check! (= rc (e-rpc)) what)
+    (lib-ok! lib st (cat "V1 2 FREE " (str h)))
+    (fd-close! (cdr f))
+    (file-unlink! (car f))))
+
+;; Number of open file descriptors among [fd, 1024): fcntl(fd, F_GETFD) succeeds on an open one.
+(def- open-fds ((fd i64) (n i64)) -> i64 !ffi (if (>= fd 1024) n (open-fds (+ fd 1) (if (>= (x-fcntl fd 1) 0) (+ n 1) n))))
+
+;; Runs body in a fork() child that must finish and return 0.
+(def- in-child! ((what str) (body (fn () any (!io !ffi)))) -> any (!io !ffi)
+  (let ((st (child! 300 (lambda () (progn (body) 0)))))
+    (check! (= st 0) (cat "dlopen host: " what " (status " (str st) ")"))
+    (print (cat "[PASS] dlopen host: " what))))
+
+;; Create, destroy and dlclose with nothing stuck unloads the library.
+(def- clean-unload! () -> any (!io !ffi)
+  (bus-dfl!)
+  (let ((lib (lib-load)))
+    (lib-destroy! lib (lib-create lib "cpu" 1))
+    (drv-close lib)
+    (check! (not (lib-mapped?)) "clean dlclose unloads the library")))
+
+;; One PLAN_RUN of plan pid on input h: the 16 outputs must be (in + 3) * 3.
+(def- plan-run! ((lib int) (st int) (req i64) (pid i64) (h int) (in int)) -> any (!io !ffi)
+  (let* ((oh (lib-op lib st (cat "V1 " (str req) " PLAN_RUN " (str pid) " 1 " (str h) " 0")))
+         (out (alloc! 1 72 "plan output"))
+         (rc (call-c-fn (c-fn (c-ptr u64 c-ptr i64 c-ptr) -> i32) (lib-fn lib "alien_ml_ffi_download_f32") st oh out 16 (+ out 64))))
+    (check! (and (= rc 0) (= (ffi-read-i64-fx out 64) 16) (plan-exact? out in 0)) "dlopen host: PLAN_RUN output exact")
+    (free! out)
+    (lib-free! lib st oh)))
+
+;; True when out[i] == (in[i] + 3) * 3 for the 16 lanes from i.
+(def- plan-exact? ((out int) (in int) (i i64)) -> bool !ffi
+  (or (>= i 16) (and (f64= (f32-at out i) (f64* (f64+ (f32-at in i) 3.0) 3.0)) (plan-exact? out in (+ i 1)))))
+
+;; One mock-CUDA cycle: capture and replay a plan, check its graph counters, free everything, destroy and unload.
+(def- plan-cycle! ((cyc i64)) -> any (!io !ffi)
+  (let* ((lib (lib-load)) (st (lib-create lib "cuda" 0)) (in (f32-buf-new! 16 (f64 (+ cyc 1)) 1.0 "plan input"))
+         (hc (alloc! 1 8 "plan handle"))
+         (urc (call-c-fn (c-fn (c-ptr c-ptr i64 c-ptr) -> i32) (lib-fn lib "alien_ml_ffi_upload_f32") st in 16 hc))
+         (h (ffi-read-u64 hc 0)))
+    (check! (and (= urc 0) (not (= h 0))) "dlopen host: plan input upload")
+    (let ((pid (lib-op lib st (cat "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 2;NOPS 3;"
+                                   "FILL f32 16 3.0;EW_BINARY add p:0 r:0;EW_BINARY mul r:1 r:0")))
+          (ps (alloc! 1 (szof "RtDlPlanStats") "plan stats")))
+      (plan-run! lib st 2 pid h in)
+      (plan-run! lib st 3 pid h in)
+      (check! (and (= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32) (lib-fn lib "alien_ml_dlpack_plan_stats") st pid ps) 0)
+                   (= (fgeti ps "RtDlPlanStats.cg_captured") 1) (= (fgeti ps "RtDlPlanStats.cg_captures") 1)
+                   (= (fgeti ps "RtDlPlanStats.cg_replays") 1))
+              "dlopen host: one capture and one replay")
+      (lib-ok! lib st (cat "V1 9 PLAN_FREE " (str pid)))
+      (free! ps))
+    (lib-free! lib st h)
+    (free! hc)
+    (free! in)
+    (lib-destroy! lib st)
+    (drv-close lib)
+    (check! (not (lib-mapped?)) "dlopen host: plan cycle unloads the library")))
+
+;; Runs body in this process under Valgrind (vg), whose leak report at exit then covers it, else in a fork() child; returns nm.
+(def- run-clean! ((nm str) (what str) (vg bool) (body (fn () any (!io !ffi)))) -> str (!io !ffi)
+  (if vg (progn (body) (print (cat "[PASS] dlopen host: " what))) (in-child! what body))
+  nm)
+
+;; Runs body, which keeps a session live on purpose, in a fork() child and returns nm; under Valgrind (vg) prints a [SKIP] line
+;; instead and returns "".
+(def- run-live! ((nm str) (what str) (vg bool) (body (fn () any (!io !ffi)))) -> str (!io !ffi)
+  (if vg
+    (progn (print (cat "[SKIP] m21_rt_cuda_dlopen: " what ": it keeps a session live, which Valgrind reports as a leak")) "")
+    (progn (in-child! what body) nm)))
+
+;; Runs plan cycles [cyc, 5); returns the C heap in use after the first one.
+(def- plan-cycles! ((cyc i64) (base int)) -> int (!io !ffi)
+  (if (>= cyc 5) base (progn (plan-cycle! cyc) (plan-cycles! (+ cyc 1) (if (= cyc 0) (wb-heap-used) base)))))
+
+;; Five capture + replay + destroy + dlclose cycles unload every time, leave no descriptor open, and keep heap growth under 64 KiB.
+;; Under Valgrind (vg), which owns malloc, the leak report at exit stands in for the heap counter.
+(def- plan-clean! ((vg bool)) -> any (!io !ffi)
+  (bus-dfl!)
+  (setenv! "ALIEN_ML_PLAN_CGRAPH" "1")
+  (let* ((fds (open-fds 0 0)) (base (plan-cycles! 0 0)) (grown (- (wb-heap-used) base)))
+    (check! (= (open-fds 0 0) fds) "dlopen host: plan cycles leave no descriptor open")
+    (cond (vg nil)
+          ((= base 0) (print "[SKIP] m21_rt_cuda_dlopen: heap growth over the plan cycles: mallinfo2 not found"))
+          (t (check! (< grown 65536) (cat "dlopen host: plan cycles heap growth " (str grown) " B"))))))
+
+;; With graph A live, a capture whose end fails with 908 poisons the session and keeps the library mapped after dlclose.
+(def- stuck-pin! () -> any (!io !ffi)
+  (bus-dfl!)
+  (let* ((lib (lib-load)) (st (lib-create lib "cuda" 0)) (pc (alloc! 1 8 "pinned"))
+         (prc (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (lib-fn lib "alien_ml_ffi_pinned_alloc") st 4096 pc)))
+    (check! (and (= prc 0) (not (= (ffi-read-u64 pc 0) 0))) "dlopen host: pinned_alloc")
+    (free! pc)
+    (lib-ok! lib st "V1 11 CGRAPH_BEGIN")
+    (lib-ok! lib st "V1 12 CGRAPH_END")
+    (lib-ok! lib st "V1 1 CGRAPH_BEGIN")
+    (setenv! "ALIEN_ML_MOCK_CUDA_STUCK_END_RC" "908")
+    (check! (equal (err-reply-code "2" (lib-rpc lib st "V1 2 CGRAPH_END")) "ERR_SESSION_POISONED") "dlopen host: stuck CGRAPH_END")
+    (lib-destroy! lib st)
+    (unsetenv! "ALIEN_ML_MOCK_CUDA_STUCK_END_RC")
+    (drv-close lib)
+    (check! (lib-mapped?) "dlopen host: stuck capture keeps the library mapped")))
+
+;; dlclose with a session left live (a contract violation) still hands SIGBUS back to the host, also for a later child.
+(def- close-live! () -> any (!io !ffi)
+  (let ((lib (lib-load)))
+    (lib-fault! lib (lib-create lib "cpu" 1) "a fresh copy installs the guard and catches a fault")
+    (drv-close lib)
+    (check! (act-is? (hk "bus_jump")) "dlclose without destroy restores the host handler")
+    (in-child! "a host fault in a fork() child after that dlclose reaches the host handler"
+               (lambda () (check! (host-fault?) "host fault in child")))))
+
+;; Alternates runtime faults and unarmed host faults through the library's chaining handler.
+(def- chain-rounds! ((lib int) (st int) (n i64)) -> any (!io !ffi)
+  (if (<= n 0)
+    nil
+    (progn
+      (lib-fault! lib st "dlopen host: runtime fault is ERR_IO")
+      (check! (host-fault?) "dlopen host: unarmed host fault chained with the kernel's siginfo")
+      (chain-rounds! lib st (- n 1)))))
+
+;; dlopen, save + reopen one safetensors file, destroy, dlclose; repeated n times; returns its label.
+(def- st-cycles! ((n i64)) -> str (!io !ffi)
+  (if (<= n 0)
+    "safetensors cycles"
+    (let* ((lib (lib-load)) (st (lib-create lib "cpu" 1)) (h (lib-op lib st "V1 1 FILL f32 4 1.0"))
+           (sid (lib-op lib st "V1 2 SAFETENSORS_SAVE_BEGIN cyc.safetensors")))
+      (lib-ok! lib st (cat "V1 3 SAFETENSORS_SAVE_ADD " (str sid) " w " (str h)))
+      (lib-ok! lib st (cat "V1 4 SAFETENSORS_SAVE_COMMIT " (str sid)))
+      (lib-ok! lib st (cat "V1 6 SAFETENSORS_CLOSE " (str (lib-op lib st "V1 5 SAFETENSORS_OPEN cyc.safetensors"))))
+      (lib-destroy! lib st)
+      (drv-close lib)
+      (st-cycles! (- n 1)))))
+
+;; Entrypoint: argv[1] is the private fixture dir (CWD), argv[2] "valgrind" when Valgrind hosts this process and "native" when not,
+;; M21_DLOPEN_LIB the library, ALIEN_ML_CUDA_LIB the CUDA mock.
+(def xa-cli-main () -> i64 (!io !ffi !fs !try)
+  (enter-fix-dir!)
+  (let ((mode (if (fx>= (length (sys-argv)) 3) (nth 2 (sys-argv)) "")))
+    (check! (or (equal mode "native") (equal mode "valgrind")) "argv[2] must be native or valgrind")
+    (run-host! (equal mode "valgrind")))
+  0)
+
+;; SIGBUS chaining through the library in this process, across destroy and dlclose; returns its label.
+(def- chain-host! () -> str (!io !ffi)
+  (let* ((lib (lib-load)) (st (lib-create lib "cpu" 1)))
+    (chain-rounds! lib st 2)
+    (lib-destroy! lib st)
+    (check! (act-is? (hk "bus_jump")) "dlopen host: destroy restores the host handler")
+    (drv-close lib)
+    (check! (host-fault?) "dlopen host: host fault after dlclose reaches the host handler"))
+  "SIGBUS chaining across destroy and dlclose")
+
+;; Runs every check that this host (Valgrind when vg) can run; the verdict joins the labels they return.
+(def- run-host! ((vg bool)) -> any (!io !ffi)
+  (let* ((a (run-clean! "clean unload" "clean 0-stuck dlclose unloads DSO (RTLD_NOLOAD == NULL)" vg clean-unload!))
+         (b (run-clean! "plan cycles" "5x clean mock-CUDA PLAN_RUN capture+replay destroy+dlclose unloads cleanly" vg (lambda () (plan-clean! vg))))
+         (c (run-live! "stuck-capture pin" "live Graph A + stuck-capture CGRAPH_END 908 dlclose keeps DSO pinned (RTLD_NOLOAD != NULL)" vg stuck-pin!))
+         (_h (host-act! "bus_jump" 0 nil))
+         (d (run-live! "live-session dlclose" "dlclose without destroy restores the host handler" vg close-live!))
+         (e (chain-host!))
+         (f (st-cycles! 5)))
+    (release-scratch!)
+    (print (cat "[PASS] m21_rt_cuda_dlopen: " (s/join-nonempty (list a b c d e f) ", ")))))

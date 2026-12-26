@@ -6,8 +6,8 @@
 ;;;   tests/ml/ffi/m20_rt_cpu_sess_cabi_test.aln  (multi-session concurrency, scratch OOM, small stacks, fork/ext ownership)
 ;;; Builds the freestanding Alien-S rt_lib leaves (including rt_hopper_soc_leaves.o and every W2 / W3 / W4 / W5A leaf object, with each -D macro
 ;;; the leaf builder reports forwarded to the shim compile), compiles mock_libcuda.so, and
-;;; generates ONE minimal C whitebox shim over ext/ml/alien_ml_rt_lib.c static internals (ALIEN_ML_RT_FFI_SELFTEST +
-;;; ALIEN_ML_RT_FFI_WHITEBOX_ONLY): a sorted name -> value bridge table (struct offsets, field sizes, sizeofs, constants,
+;;; generates ONE minimal C whitebox shim over ext/ml/alien_ml_rt_lib.c static internals (ALIEN_ML_RT_FFI_SELFTEST exposes the
+;;; test hooks): a sorted name -> value bridge table (struct offsets, field sizes, sizeofs, constants,
 ;;; global addresses, hook function pointers) plus thin forwarders, driver hook callbacks that only record raw observations,
 ;;; fork-child / pthread trampolines that report raw return codes, reply text and recorded bytes through shared memory, and a
 ;;; thread-safe export ring. No oracle or verdict lives in C (the fake-driver callbacks only mimic driver entry points and record
@@ -26,7 +26,7 @@
 (import ml_root_pure_helpers :only (tsan-supp-src))
 (import ml_root_str_pure_helpers :only (has-ws?))
 
-;; Shim header: includes alien_ml_rt_lib.c in whitebox-only mode, pins ABI facts, and defines the bridge table macros.
+;; Shim header: includes alien_ml_rt_lib.c with its test hooks, pins ABI facts, and defines the bridge table macros.
 (def- shim-head-src () -> str
   (string-join
     (list
@@ -34,7 +34,6 @@
       "#define _POSIX_C_SOURCE 200809L"
       "#endif"
       "#define ALIEN_ML_RT_FFI_SELFTEST 1"
-      "#define ALIEN_ML_RT_FFI_WHITEBOX_ONLY 1"
       "#if defined(__GNUC__) || defined(__clang__)"
       "#pragma GCC diagnostic push"
       "#pragma GCC diagnostic ignored \"-Wunused-function\""
@@ -865,7 +864,7 @@
     (write-file shim-c (build-shim-src))
     (cons (and ok-ptx ok-mock-fs
                (ch/run-step! "build mock_libcuda.so" mock-cmd)
-               (ch/run-step! "compile m20 whitebox shim (alien_ml_rt_lib.c whitebox-only)" shim-cmd))
+               (ch/run-step! "compile m20 whitebox shim (alien_ml_rt_lib.c with test hooks)" shim-cmd))
           leaves)))
 
 ;; Builds shared fixtures once, then compiles, links, and runs the three Pure-Alien C-ABI suites.

@@ -14,7 +14,7 @@
 ;;;   Gate 3: 20/20 Pure-Alien C-ABI differential + edge/SIGILL/precedence/hostile-slice + 512-round
 ;;;           fuzz (tests/ml/ffi/host_leaves/m18_c7a_rt_lib_cabi_test.aln) executed directly AND under Valgrind
 ;;;           Memcheck (linked freestanding leaf machine code, 0 errors, 0 leaks)
-;;;   Gate 4: Live -DALIEN_ML_RT_FFI_SELFTEST compiled under Clang trapping-UBSan (C runtime code)
+;;;   Gate 4: The m21 guard suite (SIGBUS, session files, fork) over the C runtime built under Clang trapping-UBSan
 ;;;           + Pure-Alien 1 MiB alien_ml_ffi_rpc framing guard vs the same in-process memcpy + 3 memchr
 
 (import sh :as sh)
@@ -1098,33 +1098,29 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 4: Clang trapping-UBSan -DALIEN_ML_RT_FFI_SELFTEST + relative 1 MiB RPC guard
+;; Gate 4: guard suite under Clang trapping-UBSan + relative 1 MiB RPC guard
 ;; ---------------------------------------------------------------------------
 
-;; Run the instrumented runtime selftest and the RPC framing performance controls.
-(def- gate4-ubsan-selftest-and-perf! ((alien str) (cc str) (tmp str) (iso-so str)
-                                      (defs (list str)) (objs (list str)) (mtl-o str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((darwin (darwin-p))
-         (clang-w (sh/which "clang"))
+;; Prints the [SKIP] lines among ls; true when there was one.
+(def- relay-skips! ((ls (list str))) -> bool !io
+  (cond ((null ls) nil)
+        ((s/starts-with (car ls) "[SKIP]") (print (car ls)) (relay-skips! (cdr ls)) t)
+        (t (relay-skips! (cdr ls)))))
+
+;; Run the guard suite over the instrumented runtime and the RPC framing performance controls.
+(def- gate4-ubsan-guard-and-perf! ((ar str) (alien str) (cc str) (tmp str) (iso-so str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((clang-w (sh/which "clang"))
          (ub-cc (if (null clang-w) cc (str clang-w)))
          (trap-flag (if (null clang-w) "-fsanitize-undefined-trap-on-error" "-fsanitize-trap=undefined"))
-         (st-bin (sh/path-join tmp "rt_ffi_selftest_ubsan"))
-         (st-cmd (append (list ub-cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
-                               "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" trap-flag
-                               "-DALIEN_ML_RT_FFI_SELFTEST" "-DALIEN_ML_NO_GEN_MSL=1")
-                         defs
-                         (list "-Iext/ml" "ext/ml/alien_ml_rt_lib.c")
-                         (if darwin (list mtl-o) nil)
-                         objs
-                         (if darwin
-                           (list "-o" st-bin "-framework" "Metal" "-framework" "Foundation" "-pthread" "-ldl" "-lm")
-                           (list "-o" st-bin "-pthread" "-ldl" "-lm"))))
-         (rc-b (sh/exec-cmd st-cmd ""))
-         (_ok-b (chk! (cat "Gate 4a trapping-UBSan selftest compile failed: " (at rc-b 2)) (fx= (at rc-b 0) 0)))
-         (rc-r (sh/exec-cmd (list st-bin) "")))
-    (chk! (cat "Gate 4a trapping-UBSan -DALIEN_ML_RT_FFI_SELFTEST failed: " (at rc-r 1) "\n" (at rc-r 2))
-          (fx= (at rc-r 0) 0))
-    (print (cat "[PASS] Gate 4a: live -DALIEN_ML_RT_FFI_SELFTEST passed under trapping-UBSan on C runtime (" ub-cc "; all C OS/PathGuard selftests intact)"))
+         (rc-r (sh/exec-env (append (ch/unset-suite-env "M21" (list "DLOPEN_LIB"))
+                                    (list (cons "M21_ONLY" "guard") (cons "M21_CC" ub-cc)
+                                          (cons "M21_CFLAGS" (cat "-O1 -fsanitize=undefined " trap-flag))))
+                            (list ar "--lib-dir" "lib" "tests/ml/m21_rt_cuda_selftest_ffi_test.aln") "")))
+    (chk! (cat "Gate 4a guard suite under trapping-UBSan failed: " (at rc-r 1) "\n" (at rc-r 2))
+          (and (fx= (at rc-r 0) 0) (s/contains (at rc-r 1) "[PASS] m21_rt_cuda_selftest (partial, M21_ONLY): guard\n")))
+    (let ((skipped (relay-skips! (s/split-lines (at rc-r 1)))))
+      (print (cat "[PASS] Gate 4a: SIGBUS / session-file / fork guard suite passed" (if skipped " with the skips above" "")
+                  " under trapping-UBSan on the C runtime (" ub-cc ")")))
     ;; Gate 4b: time a live plan as well as rejected-line framing. Release runs provide a matched base batch.
     (let* ((target (ch/host-target))
            (perf-o (sh/path-join tmp "c7a_rpc_perf.o"))
@@ -1158,11 +1154,9 @@
                        (let* ((g2 (gate2-binary-and-liveness! ar alien comp vf cc tmp))
                               (host-o (str (at g2 0)))
                               (iso-so (str (at g2 1)))
-                              (defs (at g2 2))
-                              (objs (at g2 3))
-                              (mtl-o (str (at g2 4))))
+                              (objs (at g2 3)))
                          (gate3-cabi-and-valgrind! alien cc host-o (find-leaf-obj objs "rt_common_leaves.o") tmp)
-                         (gate4-ubsan-selftest-and-perf! alien cc tmp iso-so defs objs mtl-o)
+                         (gate4-ubsan-guard-and-perf! ar alien cc tmp iso-so)
                          t))))
          (_rm (sh/rm-rf tmp)))
     (if (eq (at tr 0) 'ok)

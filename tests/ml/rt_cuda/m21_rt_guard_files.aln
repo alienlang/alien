@@ -1,0 +1,364 @@
+;;; tests/ml/rt_cuda/m21_rt_guard_files.aln
+;;; Session-file checks of the m21 guard suite: safetensors and PathGuard isolation between two sessions, guarded copies, the
+;;; per-session file quota shared by safetensors and CKPT_ASYNC writers, fork() children that inherit open files or a running
+;;; checkpoint writer, and the cuBLASLt tuning-scratch cap parser.
+
+(module m21_rt_guard_files
+  (import str :as s)
+  (import m21_rt_cuda_kit)
+  (import m21_rt_guard_kit)
+  (export st-file-new! guard-safetensors! guard-fork-contexts! guard-lt-cap! guard-quota! guard-fork-ckpt! guard-fork-ackpt!)
+
+  ;; The six f32 values of every fixture tensor.
+  (def- vals-new () -> int (!io !ffi)
+    (let ((b (scratch! 24 "vals")))
+      (vals-fill! b 0 (list 1.25 -2.5 3.75 4.0 5.5 -6.25))
+      b))
+
+  ;; Writes vs into b from index i.
+  (def- vals-fill! ((b int) (i i64) (vs (list f64))) -> any !ffi
+    (if (null vs) nil (progn (f32-set! b i (car vs)) (vals-fill! b (+ i 1) (cdr vs)))))
+
+  ;; Writes a safetensors file holding the 2x3 f32 tensor "w"; returns its path.
+  (def st-file-new! () -> str (!io !ffi)
+    (let* ((f (file-new! "stffi"))
+           (hdr "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0,24]}}")
+           (n (len hdr))
+           (b (scratch! (+ n 9) "safetensors header")))
+      (ffi-write-u64 b 0 n)
+      (write-cstr! (+ b 8) hdr)
+      (check! (and (file-write! (cdr f) b (+ n 8)) (file-write! (cdr f) (vals-new) 24)) "ST-FFI write minimal safetensors")
+      (fd-close! (cdr f))
+      (car f)))
+
+  ;; Creates a two-thread CPU session.
+  (def- cpu-new! ((what str)) -> int (!io !ffi)
+    (let ((st (ffi-gpu-create "cpu" 0 2))) (check! (not (= st 0)) (cat "ST-FFI create context: " what)) st))
+
+  ;; Loads tensor "w" of open file fid and checks that it holds the fixture values exactly.
+  (def- load-exact! ((st int) (rb int) (req i64) (fid i64) (what str)) -> any (!io !ffi)
+    (let* ((h (op! st (cat "V1 " (str req) " SAFETENSORS_LOAD " (str fid) " w f32") rb))
+           (got (scratch! 24 "loaded values"))
+           (d (ffi-download st h got 24)))
+      (check! (and (= (car d) 0) (= (cdr d) 24) (= (cmp-bytes got (vals-new) 24) 0)) what)))
+
+  ;; Points a session at a fresh private session directory and removes its own, which holds only its .lock; returns the path.
+  (def- redirect! ((st int) (tag str)) -> str (!io !ffi)
+    (let* ((d (file-new-dir! tag)) (fd (dir-open! d)))
+      (wb-lock)
+      (let* ((rt (wb-find-rt st)) (old (faddr rt "RtState.session_dir")))
+        (if (>= (stf rt "dir_fd") 0) (fd-close! (stf rt "dir_fd")) nil)
+        (let ((own (cs old 4096)))
+          (file-unlink! (cat own "/.lock"))
+          (check! (= (dir-remove! own) 0) (cat "ST-FFI remove the replaced session directory " own)))
+        (stf! rt "dir_fd" fd)
+        (write-cstr! old d))
+      (wb-unlock)
+      d))
+
+  ;; Uploads the fixture tensor and saves it as same.safetensors in the session directory.
+  (def- save-same! ((st int) (rb int) (who str)) -> any (!io !ffi)
+    (let* ((u (ffi-upload st (kc "DT_F32") (vals-new) 6)) (w (op! st "V1 10 SAFETENSORS_SAVE_BEGIN same.safetensors" rb)))
+      (check! (= (car u) 0) (cat "ST-FFI upload save tensor " who))
+      (check! (rpc-ok? st (cat "V1 11 SAFETENSORS_SAVE_ADD " (str w) " w:2x3 " (str (cdr u))) rb) (cat "ST-FFI SAVE_ADD " who))
+      (check! (rpc-ok? st (cat "V1 12 SAFETENSORS_SAVE_COMMIT " (str w)) rb) (cat "ST-FFI SAVE_COMMIT " who))))
+
+  ;; Session files tracked by the PathGuard over all owners.
+  (def- nsess () -> int (!io !ffi) (gu64 "g_rt_pg_nsess"))
+
+  ;; True when the PathGuard tracks nothing and holds no storage.
+  (def- pg-empty? () -> bool (!io !ffi)
+    (and (= (nsess) 0) (not (= (call-c-fn (c-fn () -> u8) (cfn "rt_pg_buckets_empty_locked")) 0))))
+
+  ;; Guarded copies out of a truncated mapping report the fault, and the host handler still sees its own faults afterwards.
+  (def- guarded-copies! () -> any (!io !ffi)
+    (let ((p (dead-map! "stbus")))
+      (check! (not (copy-guarded? (+ p 4096) 64)) "ST-FFI rt_st_guarded_copy catches SIGBUS cleanly")
+      (check! (not (rows-guarded? (+ p 4096) 4)) "ST-FFI rt_st_guarded_copy_rows catches SIGBUS cleanly")
+      (dead-unmap! p))
+    (check! (host-fault?) "ST-FFI host SIGBUS still chains after guarded_copy faults"))
+
+  ;; Two sessions open the same file and save the same relative leaf: each destroy sweeps only its own file, and the survivor keeps
+  ;; reading both. The last destroy gives SIGBUS back to the host.
+  (def guard-safetensors! ((path str)) -> any (!io !ffi)
+    (let* ((saved (host-act! "bus_jump" 0 nil)) (rb (rb-new)) (s1 (cpu-new! "s1")) (s2 (cpu-new! "s2"))
+           (open-line (cat "V1 2 SAFETENSORS_OPEN " path)) (fid1 (open-first! s1 open-line rb)) (fid2 (open-first! s2 open-line rb)))
+      (op! s1 (cat "V1 3 SAFETENSORS_LOAD " (str fid1) " w f32") rb)
+      (check! (act-is? (cfn "rt_sigbus_handler")) "ST-FFI SAFETENSORS_LOAD uses chaining rt_sigbus_handler")
+      (check! (host-fault?) "ST-FFI unarmed host SIGBUS chains after SAFETENSORS_LOAD")
+      (guarded-copies!)
+      (let* ((d1 (redirect! s1 "pgd1")) (d2 (redirect! s2 "pgd2"))
+             (f1 (cat d1 "/same.safetensors")) (f2 (cat d2 "/same.safetensors")))
+        (save-same! s1 rb "s1")
+        (save-same! s2 rb "s2")
+        (check! (and (= (nsess) 2) (file-exists? f1) (file-exists? f2)) "ST-FFI PathGuard tracks 2 owners for same relative leaf")
+        (check! (= (ffi-destroy s1) 0) "ST-FFI destroy s1")
+        (check! (and (= (nsess) 1) (not (file-exists? f1)) (file-exists? f2)) "ST-FFI s1 destroy sweeps only s1 leaf (2 -> 1)")
+        (let ((r2 (open-first! s2 "V1 13 SAFETENSORS_OPEN same.safetensors" rb)))
+          (load-exact! s2 rb 14 r2 "ST-FFI s2 loads exact values from its relative same.safetensors")
+          (check! (rpc-ok? s2 (cat "V1 15 SAFETENSORS_CLOSE " (str r2)) rb) "ST-FFI close relative file"))
+        (load-exact! s2 rb 16 fid2 "ST-FFI s2 keeps loading exact values after s1 destroy")
+        (check! (rpc-ok? s2 (cat "V1 17 SAFETENSORS_CLOSE " (str fid2)) rb) "ST-FFI close fid2")
+        (check! (= (ffi-destroy s2) 0) "ST-FFI destroy s2")
+        (check! (and (= (nsess) 0) (not (file-exists? f2))) "ST-FFI s2 destroy sweeps s2 leaf (1 -> 0)")
+        (check! (not (or (file-exists? d1) (file-exists? d2))) "ST-FFI destroy removes both session directories"))
+      (check! (act-is? (hk "bus_jump")) "ST-FFI destroy last context restores host SIGBUS handler")
+      (act-restore! saved)))
+
+  ;; Creates sessions until n exist, each opening the safetensors file with open-line; returns them (short on failure).
+  (def- open-all ((n i64) (open-line str) (rb int) (acc (list int))) -> (list int) (!io !ffi)
+    (if (<= n 0)
+      acc
+      (let* ((st (ffi-gpu-create "cpu" 0 2)) (good (and (not (= st 0)) (> (open-first st open-line rb) 0))))
+        (cond (good (open-all (- n 1) open-line rb (cons st acc))) ((= st 0) acc) (t (ffi-destroy st) acc)))))
+
+  ;; Destroys every session; true when all succeed.
+  (def- destroy-all? ((sts (list int)) (good bool)) -> bool !ffi
+    (if (null sts) good (destroy-all? (cdr sts) (and (= (ffi-destroy (car sts)) 0) good))))
+
+  ;; A fork() child drops the safetensors files and side-table slots it inherited, so it can open one in all 64 contexts; the
+  ;; parent's own handles stay readable.
+  (def guard-fork-contexts! ((path str)) -> any (!io !ffi)
+    (let* ((rb (rb-new)) (p1 (cpu-new! "fork p1")) (p2 (cpu-new! "fork p2")) (open-line (cat "V1 1 SAFETENSORS_OPEN " path))
+           (f1 (open-first! p1 open-line rb)) (_f2 (open-first! p2 open-line rb)) (n (kc "RT_FFI_MAX_CONTEXTS"))
+           (st (child! 120 (lambda ()
+                             (let ((sts (open-all n open-line rb nil)))
+                               (if (and (destroy-all? sts t) (= (length sts) n)) 0 1))))))
+      (check! (= st 0) (cat "ST-FFI fork child drops inherited safetensors & opens all 64 contexts (status " (str st) ")"))
+      (load-exact! p1 rb 2 f1 "ST-FFI fork parent handle still loads exact values")
+      (check! (destroy-all? (list p1 p2) t) "ST-FFI fork parent destroy")))
+
+  ;; Checks rt_lt_tune_scratch_cap() == want MiB for each (value . want) setting.
+  (def- lt-caps! ((cases (list (pair str i64)))) -> any (!io !ffi)
+    (if (null cases)
+      nil
+      (let ((c (car cases)))
+        (setenv! "ALIEN_ML_LT_TUNE_SCRATCH_MB" (car c))
+        (check! (= (lt-cap) (* (cdr c) 1048576)) (cat "LT-CAP '" (car c) "' -> " (str (cdr c)) " MiB"))
+        (lt-caps! (cdr cases)))))
+
+  ;; rt_lt_tune_scratch_cap().
+  (def- lt-cap () -> int (!io !ffi) (call-c-fn (c-fn () -> u64) (cfn "rt_lt_tune_scratch_cap")))
+
+  ;; The cap accepts strict ASCII digits only, saturates at 2048 MiB and falls back to 128 MiB.
+  (def guard-lt-cap! () -> any (!io !ffi)
+    (let ((prev (getenv-str "ALIEN_ML_LT_TUNE_SCRATCH_MB")))
+      (unsetenv! "ALIEN_ML_LT_TUNE_SCRATCH_MB")
+      (check! (= (lt-cap) 134217728) "LT-CAP unset -> 128 MiB")
+      (lt-caps! (list (cons "0" 0) (cons "256" 256) (cons "2048" 2048) (cons "4096" 2048)
+                      (cons "999999999999999999999999" 2048) (cons " 256" 128) (cons "+256" 128) (cons "-1" 128)))
+      (if (null prev) (unsetenv! "ALIEN_ML_LT_TUNE_SCRATCH_MB") (setenv! "ALIEN_ML_LT_TUNE_SCRATCH_MB" prev))))
+
+  ;; --- Per-session file quota ------------------------------------------------------------------------------------
+
+  ;; Runs one real PathGuard resolve / create / commit / release for leaf; 1 when committed, 0 when the commit was refused by the
+  ;; file quota, -1 on any other outcome.
+  (def- pg-file! ((owner int) (leaf str) (nonce i64)) -> i64 (!io !ffi)
+    (let* ((c (alloc! 1 (+ (szof "RtPathRef") 272) "path ref"))
+           (tmp (+ c (szof "RtPathRef")))
+           (code (+ tmp 256))
+           (msg (+ tmp 264))
+           (r (if (= (call-c-fn (c-fn (c-ptr c-str u8 c-ptr c-ptr c-ptr) -> u8) (cfn "rt_pg_resolve") owner leaf 1 c code msg) 0)
+                -1
+                (let ((v (pg-commit! c tmp msg nonce)))
+                  (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_pg_release") c)
+                  v))))
+      (free! c)
+      r))
+
+  ;; Creates and commits the temp file of resolved ref (see pg-file!).
+  (def- pg-commit! ((ref int) (tmp int) (msg int) (nonce i64)) -> i64 (!io !ffi)
+    (let ((fd (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> i32) (cfn "rt_pg_create_tmp") ref nonce tmp 256)))
+      (if (< fd 0)
+        -1
+        (progn
+          (fd-close! fd)
+          (cond ((not (= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> u8) (cfn "rt_pg_commit_tmp") ref tmp msg) 0)) 1)
+                ((s/contains (cs (ffi-read-u64 msg 0) 256) "too many files") 0)
+                (t -1))))))
+
+  ;; Commits files <prefix><first>.st .. for owner; true when all n are accepted.
+  (def- pg-files? ((owner int) (prefix str) (first i64) (n i64) (nonce i64)) -> bool (!io !ffi)
+    (cond ((<= n 0) t)
+          ((= (pg-file! owner (cat prefix (str first) ".st") nonce) 1) (pg-files? owner prefix (+ first 1) (- n 1) (+ nonce 1)))
+          (t nil)))
+
+  ;; True when the quota refuses leaf for owner.
+  (def- pg-refused? ((owner int) (leaf str) (nonce i64)) -> bool (!io !ffi) (= (pg-file! owner leaf nonce) 0))
+
+  ;; Dispatches one checkpoint verb on a bare RtState (not a registered handle) and returns its payload, nil when the verb failed.
+  (def- ckpt! ((st int) (toks (list str))) -> (? str) (!io !ffi)
+    (let* ((args (toks-new toks)) (c (alloc! 1 832 "ckpt reply"))
+           (rc (call-c-fn (c-fn (c-ptr c-str c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) (cfn "rt_cuda_async_ckpt_try_dispatch")
+                          st (nth 2 toks) args (length toks) c 512 (+ c 512) (+ c 576) 256))
+           (payload (if (= rc 1) (cs c 512) nil)))
+      (free! c)
+      (free! args)
+      payload))
+
+  ;; CKPT_ASYNC_BEGIN of leaf; returns the job id, 0 when the verb failed or its payload does not start with a positive one.
+  (def- ckpt-begin! ((st int) (leaf str) (sync bool)) -> i64 (!io !ffi)
+    (let* ((r (ckpt! st (list "V1" "1" "CKPT_ASYNC_BEGIN" leaf "1" "0" "1" (if sync "1" "0") "0")))
+           (ts (if (null r) nil (s/split-ws r)))
+           (v (if (null ts) nil (s/parse-int-strict (car ts)))))
+      (if (and (not (null v)) (fixnump v) (> v 0)) v 0)))
+
+  ;; Adds tensor h as "w" to job jid and commits it.
+  (def- ckpt-commit? ((st int) (jid i64) (h int)) -> bool (!io !ffi)
+    (and (> jid 0) (not (null (ckpt! st (list "V1" "2" "CKPT_ASYNC_ADD" (str jid) "w" (str h)))))
+         (not (null (ckpt! st (list "V1" "3" "CKPT_ASYNC_COMMIT" (str jid)))))))
+
+  ;; Runs a job verb that takes only the job id.
+  (def- ckpt-job? ((st int) (verb str) (jid i64)) -> bool (!io !ffi) (and (> jid 0) (not (null (ckpt! st (list "V1" "4" verb (str jid)))))))
+
+  ;; rt_pg_cleanup_session(owner).
+  (def- pg-clean! ((owner int)) -> any (!io !ffi) (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_pg_cleanup_session") owner))
+
+  ;; rt_pg_session_count().
+  (def- pg-count () -> int (!io !ffi) (call-c-fn (c-fn () -> u64) (cfn "rt_pg_session_count")))
+
+  ;; Builds a bare RtState whose session directory is a fresh private one; returns (state . path).
+  (def- owner-new! ((tag str)) -> (pair int str) (!io !ffi)
+    (let* ((d (file-new-dir! tag)) (o (alloc! 1 (szof "RtState") "owner state")))
+      (stf! o "dir_fd" (dir-open! d))
+      (write-cstr! (faddr o "RtState.session_dir") d)
+      (cons o d)))
+
+  ;; Frees an owner-new! state and its (now empty) directory.
+  (def- owner-free! ((o (pair int str))) -> any (!io !ffi)
+    (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_host_pool_drain") (car o))
+    (fd-close! (stf (car o) "dir_fd"))
+    (free! (car o))
+    (check! (= (dir-remove! (cdr o)) 0) (cat "ST-FFI quota probe: no file survives in " (cdr o))))
+
+  ;; One owner at the 64-file limit is refused its 65th file without starving another owner; cleanup releases exactly its own.
+  (def- quota-owners! ((a int) (b int)) -> any (!io !ffi)
+    (check! (pg-files? a "f" 0 64 1) "ST-FFI quota probe: owner A commits 64 session files")
+    (check! (pg-refused? a "f64.st" 65) "ST-FFI quota probe: owner A 65th session file rejected by quota")
+    (check! (and (pg-files? b "b" 0 1 100) (= (nsess) 65)) "ST-FFI quota probe: owner B not starved when owner A is at 64")
+    (pg-clean! a)
+    (check! (= (nsess) 1) "ST-FFI quota probe: cleanup A removes A's 64 entries and keeps B's 1")
+    (pg-clean! b)
+    (check! (pg-empty?) "ST-FFI quota probe: cleanup B frees backing array with 0 leaks"))
+
+  ;; A checkpoint on an empty registry (written inline when sync, by the writer thread otherwise) registers one file, and teardown
+  ;; removes it with the storage.
+  (def- quota-fresh-ckpt! ((b int) (db str) (h int) (sync bool)) -> any (!io !ffi)
+    (check! (pg-empty?) "ST-FFI CKPT_ASYNC fresh probe starts with an empty registry")
+    (let* ((leaf (if sync "ckpt_sync.bin" "ckpt_async.bin")) (path (cat db "/" leaf)) (jid (ckpt-begin! b leaf sync)))
+      (check! (and (ckpt-commit? b jid h) (or sync (ckpt-job? b "CKPT_ASYNC_WAIT" jid)) (= (nsess) 1) (file-exists? path))
+              (cat "ST-FFI CKPT_ASYNC sync_mode=" (if sync "1" "0") " on NULL backing array commits & registers"))
+      (pg-clean! b)
+      (check! (and (pg-empty?) (not (file-exists? path))) "ST-FFI CKPT_ASYNC teardown removes session file & frees backing array")))
+
+  ;; Owner B's checkpoint succeeds and is swept alone while owner A holds 64 files.
+  (def- quota-ckpt-owners! ((a int) (b int) (db str) (h int)) -> any (!io !ffi)
+    (let ((full (pg-files? a "a" 0 64 200)) (path (cat db "/ckpt_owner_b.bin")))
+      (check! (and full (ckpt-commit? b (ckpt-begin! b "ckpt_owner_b.bin" t) h) (= (nsess) 65) (file-exists? path))
+              "ST-FFI CKPT_ASYNC owner B succeeds & tracks while owner A holds 64 files")
+      (pg-clean! b)
+      (check! (and (= (nsess) 64) (not (file-exists? path)))
+              "ST-FFI CKPT_ASYNC cleanup owner B removes B's checkpoint without touching A's 64")
+      (pg-clean! a)
+      (check! (and (= (pg-count) 0) (pg-empty?)) "ST-FFI CKPT_ASYNC cleanup owner A leaves 0 entries & NULL backing array")))
+
+  ;; An open job reserves its slot against other writers; ABORT gives it back; an in-flight writer still counts.
+  (def- quota-reserve! ((b int) (db str) (h int)) -> any (!io !ffi)
+    (let* ((jid (ckpt-begin! b "pending.ackpt" t)) (filled (pg-files? b "p" 0 63 400)) (refused (pg-refused? b "p63.st" 499))
+           (path (cat db "/pending.ackpt")))
+      (check! (and filled refused (ckpt-commit? b jid h) (= (pg-count) 64) (file-exists? path))
+              "ST-FFI quota reservation: pending CKPT_ASYNC reserves slot against 64th safetensors & commits cleanly")
+      (pg-clean! b)
+      (check! (and (= (pg-count) 0) (not (file-exists? path)))
+              "ST-FFI quota reservation: cleanup removes all 64 files including pending.ackpt"))
+    (let ((filled (pg-files? b "c" 0 63 600)))
+      (check! (and filled (ckpt-job? b "CKPT_ASYNC_ABORT" (ckpt-begin! b "aborted.ackpt" nil)) (= (pg-count) 63))
+              "ST-FFI quota reservation: CKPT_ASYNC_ABORT releases reserved slot")
+      (let* ((jid (ckpt-begin! b "async_x.ackpt" nil)) (done (ckpt-commit? b jid h)) (refused (pg-refused? b "sync_y.st" 700))
+             (path (cat db "/async_x.ackpt")))
+        (check! (and done (ckpt-job? b "CKPT_ASYNC_WAIT" jid) refused (= (pg-count) 64) (file-exists? path))
+                "ST-FFI quota reservation: 63 + in-flight async X rejects sync Y & tracks async X")
+        (pg-clean! b)
+        (check! (and (= (pg-count) 0) (pg-empty?) (not (file-exists? path)))
+                "ST-FFI quota reservation: teardown removes async X + all 63 files with 0 survivors"))))
+
+  ;; Quota isolation and atomic reservation between two bare sessions with safetensors, synchronous and asynchronous checkpoint
+  ;; writers.
+  (def guard-quota! () -> any (!io !ffi)
+    (check! (= (kc "RT_PG_MAX_SESSION_FILES") 64) "ST-FFI quota probe: the limit is 64 files")
+    (let* ((oa (owner-new! "pgqa")) (ob (owner-new! "pgqb")) (a (car oa)) (b (car ob)) (db (cdr ob)) (hc (scratch! 8 "slot handle")))
+      (quota-owners! a b)
+      (let* ((slot (call-c-fn (c-fn (c-ptr i32 i64 u8 c-ptr c-ptr u64) -> i32) (cfn "rt_alloc_slot_ex") b (kc "DT_F32") 4 1 hc 0 0))
+             (h (ffi-read-u64 hc 0)))
+        (check! (and (>= slot 0) (not (= h 0))) "ST-FFI CKPT_ASYNC probe: alloc tensor slot on owner B")
+        (quota-fresh-ckpt! b db h t)
+        (quota-fresh-ckpt! b db h nil)
+        (quota-ckpt-owners! a b db h)
+        (quota-reserve! b db h)
+        (call-c-fn (c-fn (c-ptr i32) -> void) (cfn "rt_free_slot_idx") b slot)
+        (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_async_ckpt_shutdown") b))
+      (owner-free! oa)
+      (owner-free! ob)))
+
+  ;; --- fork() with checkpoint state ------------------------------------------------------------------------------
+
+  ;; Uploads a 4-float tensor, saves it as <nm>.safetensors and reopens it; returns (tensor text . open file id), the id 0 when any
+  ;; verb failed.
+  (def- save-open! ((st int) (rb int) (nm str)) -> (pair str i64) (!io !ffi)
+    (let* ((u (ffi-upload-f32 st (vals-new) 4)) (h (str (cdr u)))
+           (sid (rpc-ok-pos st (cat "V1 1 SAFETENSORS_SAVE_BEGIN " nm ".safetensors") rb))
+           (saved (and (= (car u) 0) (> sid 0) (rpc-ok? st (cat "V1 2 SAFETENSORS_SAVE_ADD " (str sid) " w " h) rb)
+                       (rpc-ok? st (cat "V1 3 SAFETENSORS_SAVE_COMMIT " (str sid)) rb))))
+      (cons h (if saved (open-first st (cat "V1 4 SAFETENSORS_OPEN " nm ".safetensors") rb) 0))))
+
+  ;; BEGIN / ADD / COMMIT of tensor h into leaf, then during, then WAIT; true when all succeed.
+  (def- ackpt-cycle? ((st int) (rb int) (leaf str) (step i64) (h str) (during (fn () bool (!io !ffi)))) -> bool (!io !ffi)
+    (let* ((jid (rpc-ok-pos st (cat "V1 5 CKPT_ASYNC_BEGIN " leaf " " (str step) " 0 1 0 0") rb)) (j (str jid)))
+      (and (> jid 0) (rpc-ok? st (cat "V1 6 CKPT_ASYNC_ADD " j " w " h) rb) (rpc-ok? st (cat "V1 7 CKPT_ASYNC_COMMIT " j) rb)
+           (during) (rpc-ok? st (cat "V1 8 CKPT_ASYNC_WAIT " j) rb))))
+
+  ;; Child body: a fresh session saves, opens and closes a safetensors file, then checkpoints with no file open, and leaves through
+  ;; exit(0).
+  (def- ckpt-child! ((rb int)) -> i64 (!io !ffi)
+    (let* ((ch (ffi-gpu-create "cpu" 0 1)) (o (if (= ch 0) (cons "" 0) (save-open! ch rb "c"))))
+      (cond ((= ch 0) 10)
+            ((= (cdr o) 0) 12)
+            ((not (rpc-ok? ch (cat "V1 9 SAFETENSORS_CLOSE " (str (cdr o))) rb)) 16)
+            ((not (ackpt-cycle? ch rb "c.ackpt" 2 (car o) (lambda () t))) 17)
+            ((not (= (ffi-destroy ch) 0)) 21)
+            (t (c-exit! 0) 22))))
+
+  ;; A child forked from a session with an open safetensors file and a used checkpoint writer reclaims the inherited state, resets
+  ;; the writer without hanging, and runs both features again.
+  (def guard-fork-ckpt! () -> any (!io !ffi)
+    (let* ((rb (rb-new)) (parent (ffi-gpu-create "cpu" 0 1)))
+      (check! (not (= parent 0)) "fork-st: parent create")
+      (let* ((o (save-open! parent rb "p")) (fid (cdr o)))
+        (check! (and (> fid 0) (ackpt-cycle? parent rb "p.ackpt" 1 (car o) (lambda () t)))
+                "fork-st: parent safetensors + CKPT_ASYNC setup")
+        (let ((st (child! 15 (lambda () (ckpt-child! rb)))))
+          (check! (= st 0) (cat "fork-st: child creates fresh context with safetensors + CKPT_ASYNC and exits cleanly (status "
+                                (str st) ")")))
+        (check! (rpc-ok? parent (cat "V1 9 SAFETENSORS_CLOSE " (str fid)) rb) "fork-st: parent file still open after child fork"))
+      (check! (= (ffi-destroy parent) 0) "fork-st: parent destroy intact after child fork")))
+
+  ;; Forks n children that leave through exit(0) during a background write; fails the suite with the first bad status.
+  (def- exits-clean! ((n i64)) -> bool (!io !ffi)
+    (let ((bad (first-bad-exit! 10 n)))
+      (check! (= bad 0) (cat "fork-ackpt: a fork()+exit(0) child during a 16 MiB CKPT_ASYNC_COMMIT exits cleanly (status " (str bad) ")"))))
+
+  ;; Runs checkpoint rounds [i, n), forking 20 children during each background write.
+  (def- ackpt-rounds? ((st int) (rb int) (h str) (i i64) (n i64)) -> bool (!io !ffi)
+    (cond ((>= i n) t)
+          ((ackpt-cycle? st rb (cat "stress_" (str i) ".ackpt") (+ i 1) h (lambda () (exits-clean! 20)))
+           (ackpt-rounds? st rb h (+ i 1) n))
+          (t nil)))
+
+  ;; 200 children leave through exit(0) while the parent's writer thread commits 16 MiB checkpoints: no double free, crash or hang.
+  (def guard-fork-ackpt! () -> any (!io !ffi)
+    (let* ((rb (rb-new)) (parent (ffi-gpu-create "cpu" 0 1)))
+      (check! (not (= parent 0)) "fork-ackpt: parent create")
+      (let ((h (op! parent "V1 1 FILL f32 4194304 1.25" rb)))
+        (check! (ackpt-rounds? parent rb (str h) 0 10)
+                "fork-ackpt: 200 concurrent fork()+exit(0) children during 16 MiB CKPT_ASYNC_COMMIT exit 0 cleanly"))
+      (check! (= (ffi-destroy parent) 0) "fork-ackpt: parent destroy clean"))))

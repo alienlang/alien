@@ -990,7 +990,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Return the standalone Alien FFI suites replacing all retired ext/ml C selftest harnesses:
-;; each entry is (label script pass-marker skip-prefix extra-env-key).
+;; each entry is (label script pass-marker skip-prefix extra-env-key). A marker between newlines matches a whole output line.
 (def- standalone-aln-ffi-suites () -> (list (list str))
   (list (list "cabi_harness" "tests/ml/ffi/m17_cabi_harness_test.aln"
               "[PASS] ml.cabi_harness unit tests" "[SKIP] m17_cabi_harness_test:" "")
@@ -1015,14 +1015,19 @@
         (list "rt_cpu_wb_selftest" "tests/ml/m20_rt_cpu_selftest_ffi_test.aln"
               "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" "")
         (list "rt_cuda_wb_selftest" "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
-              "[PASS] m21_rt_cuda_selftest:" "[SKIP] m21_rt_cuda_selftest_ffi_test:" "")))
+              "\n[PASS] m21_rt_cuda_selftest: mock, w31d, guard, dlopen\n" "[SKIP] m21_rt_cuda_selftest_ffi_test:" "")))
 
 ;; Report whether either captured child stream emitted a [SKIP] diagnostic.
 (def- output-has-skip? ((out str) (err str)) -> bool
   (or (s/contains out "[SKIP]") (s/contains err "[SKIP]")))
 
-;; Build sh/run-parallel job specs for standalone Alien FFI suites (CC forwarded from M10_CC when set); the m20 / m21 job limit is
-;; 600 s, strictly above their 300 s M20_TIMEOUT_SEC / M21_TIMEOUT_SEC, other suites keep 300 s.
+;; Job limit of standalone suite label: 600 s for m20, strictly above its 300 s M20_TIMEOUT_SEC; 3600 s for m21, whose own limits
+;; reach 1800 s per suite; 300 s for the others.
+(def- aln-ffi-limit ((label str)) -> i64
+  (cond ((equal label "rt_cuda_wb_selftest") 3600) ((equal label "rt_cpu_wb_selftest") 600) (t 300)))
+
+;; Build sh/run-parallel job specs for standalone Alien FFI suites (CC forwarded from M10_CC when set). The m21 marker names every
+;; suite, so inherited settings that would drop one or test another library are cleared.
 (def- build-aln-ffi-specs ((ptx-dir str) (m10-cc str) (ss (list (list str)))) -> (list (vec any))
   (if (null ss)
     nil
@@ -1049,12 +1054,11 @@
                           (cons (cons "M20_VALGRIND" "")
                                 (cons (cons "M20_TIMEOUT_SEC" "300") env0))))
                    ((equal label "rt_cuda_wb_selftest")
-                    (cons (cons "M21_VALGRIND" "")
-                          (cons (cons "M21_TIMEOUT_SEC" "300") env0)))
+                    (append (ch/unset-suite-env "M21" (list "ONLY" "DLOPEN_LIB")) env0))
                    (t env0)))
            (env (if (fx> (len m10-cc) 0) (cons (cons "CC" m10-cc) env1) env1)))
       (cons (vec label (list "./build/alien-run" "--lib-dir" "lib" script) env nil
-                 (if (or (equal label "rt_cpu_wb_selftest") (equal label "rt_cuda_wb_selftest")) 600 300))
+                 (aln-ffi-limit label))
             (build-aln-ffi-specs ptx-dir m10-cc (cdr ss))))))
 
 ;; Evaluate ordered parallel FFI suite results, returning #(passed partial-skipped full-skipped).
@@ -1076,7 +1080,7 @@
       (if (fx> (len out) 0) (print out) nil)
       (if (fx> (len err) 0) (print-err err) nil)
       (cond
-        ((and (fx= rc 0) (s/contains out marker))
+        ((and (fx= rc 0) (s/contains (cat "\n" out "\n") marker))
          (check-aln-ffi-results (cdr ss) (cdr rs)
                                 (fx+ passed 1)
                                 (if any-skip (fx+ partial-sk 1) partial-sk)

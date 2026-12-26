@@ -1,21 +1,28 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln
-;;; Standalone Pure-Alien FFI runner for the Wave C6B mock-CUDA rt_lib selftest retirement suites:
+;;; Standalone Pure-Alien FFI runner for the rt_lib whitebox suites that replaced the C self-test of ext/ml/alien_ml_rt_lib.c:
 ;;;   tests/ml/rt_cuda/m21_rt_cuda_mock_cabi_test.aln  (session-id limit, TBE fast-path mutation boundary, st_cuda_mock M5 / H1 / CR12 /
 ;;;                                             R167 / Sol / W31C / ZERO_ONCE pins, poisoned-session guards, CUDA ext ownership)
 ;;;   tests/ml/rt_cuda/m21_rt_cuda_w31d_cabi_test.aln  (st_w31d_cuda_ws_invariants Parts A .. P: capture scratch, stuck-capture teardown)
+;;;   tests/ml/rt_cuda/m21_rt_guard_cabi_test.aln      (SIGBUS guard chaining and races, session files and quota, fork() safety)
+;;;   tests/ml/rt_cuda/m21_rt_guard_dlopen_cabi_test.aln  (host process around a built libalien_ml_rt.so: unload, pin, SIGBUS chaining;
+;;;                                                      left out, with a [SKIP] line, in sanitizer runs, which cannot instrument it;
+;;;                                                      under Valgrind it leaves out the two checks that keep a session live)
 ;;; Builds the freestanding Alien-S rt_lib leaves and PTX overlays (every -D / -I flag the leaf builder reports is forwarded to
 ;;; the shim compile, every object to the link), the context-tracking CUDA mock (tests/ml/cuda_ctx_mock_fixture.aln), and
-;;; generates ONE C whitebox shim over ext/ml/alien_ml_rt_lib.c static internals (ALIEN_ML_RT_FFI_SELFTEST +
-;;; ALIEN_ML_RT_FFI_WHITEBOX_ONLY): a sorted name -> value bridge table (struct offsets, field sizes, sizeofs, constants, global
+;;; generates ONE C whitebox shim over ext/ml/alien_ml_rt_lib.c static internals (ALIEN_ML_RT_FFI_SELFTEST exposes the test
+;;; hooks): a sorted name -> value bridge table (struct offsets, field sizes, sizeofs, constants, global
 ;;; addresses, hook function pointers), thin forwarders, a pointer-only scratch arena, and driver-mimic hooks that only record
 ;;; raw observations or inject the faults a check arms. No oracle or verdict lives in C: every expected value and assertion is
 ;;; in the Pure-Alien suites linked against that shim.
 ;;; Environment: M21_CC / M21_CPPFLAGS / M21_CFLAGS / M21_LDFLAGS / M21_LDLIBS (compiler and flags; sanitizer runs pass their
 ;;; -fsanitize flags through M21_CFLAGS and M21_LDFLAGS; the CUDA mock is built with the same compiler and sanitizer flags),
 ;;; M21_VALGRIND=1 (x86_64: -mno-avx512f + valgrind with --errors-for-leak-kinds=definite,indirect,possible), M21_TIMEOUT_SEC
-;;; (per-suite run timeout). A suite passes only on exit 0 plus its own [PASS] line. Every run generates suppression files
-;;; naming ONLY Alien's unjoined actor threads (rt_b_spawn / rt_w2p_actor_child_entry Valgrind actor-TLS suppressions and a
+;;; (per-suite run timeout), M21_ONLY (run one suite by label; such a run prints a "partial" summary that no full gate accepts),
+;;; M21_DLOPEN_LIB (the library the dlopen suite loads; built here when unset). A suite passes only on exit 0 plus its own [PASS]
+;;; line, which for guard and dlopen must list every check this host can run. The summary line names the suites that passed. A gate
+;;; that runs this file clears inherited settings with ml.cabi_harness unset-suite-env and matches the whole summary line; no gate
+;;; repeats the check lists. Every run generates suppression files naming ONLY Alien's unjoined actor threads (rt_b_spawn / rt_w2p_actor_child_entry Valgrind actor-TLS suppressions and a
 ;;; TSan `thread:rt_pal_spawn_thread` suppression merged into TSAN_OPTIONS), passed only to the suite that spawns actors.
 
 (import sh :as sh)
@@ -27,7 +34,7 @@
 (import ml_root_pure_helpers :only (tsan-supp-src))
 (import ml_root_str_pure_helpers :only (has-ws?))
 
-;; Shim header: includes alien_ml_rt_lib.c in whitebox-only mode, pins ABI facts, and defines the bridge table macros.
+;; Shim header: includes alien_ml_rt_lib.c with its test hooks, pins ABI facts, and defines the bridge table macros.
 (def- shim-head-src () -> str
   (string-join
     (list
@@ -35,7 +42,6 @@
       "#define _POSIX_C_SOURCE 200809L"
       "#endif"
       "#define ALIEN_ML_RT_FFI_SELFTEST 1"
-      "#define ALIEN_ML_RT_FFI_WHITEBOX_ONLY 1"
       "#if defined(__GNUC__) || defined(__clang__)"
       "#pragma GCC diagnostic push"
       "#pragma GCC diagnostic ignored \"-Wunused-function\""
@@ -50,6 +56,9 @@
       "#endif"
       "typedef struct RtCublasLt RtCublasLt;"
       "#include <dlfcn.h>"
+      "#if defined(__GLIBC__)"
+      "#include <malloc.h>"
+      "#endif"
       "#include <sys/mman.h>"
       "#include <sys/wait.h>"
       "_Static_assert(sizeof(bool) == 1, \"bool must be 1 byte\");"
@@ -264,6 +273,91 @@
       "/* Scratch arena storage (pointers only; the Alien kit allocates, records and frees). */"
       "static void *g_c6b_arena[8192];"
       "static int g_c6b_arena_n;")
+    "\n"))
+
+;; Shim guard hooks: SIGBUS handlers that record the delivery and return or longjmp, the sigsetjmp probe, the pthread bodies that
+;; raise, toggle the guard or hold its lock (steered by g_c6b_bus_state), acquire / release access to their control words, a stack
+;; scrubber, and the C heap size (0 when mallinfo2 is missing).
+(def- shim-guard-src () -> str
+  (string-join
+    (list
+      "#ifndef SYS_rt_tgsigqueueinfo"
+      "#define SYS_rt_tgsigqueueinfo 0 /* the suite prints [SKIP] for the queued-signal checks */"
+      "#endif"
+      "#ifndef SYS_gettid"
+      "#define SYS_gettid 0"
+      "#endif"
+      "#ifndef BUS_MCEERR_AO"
+      "#define BUS_MCEERR_AO 5"
+      "#endif"
+      "static sigjmp_buf g_c6b_bus_jb;"
+      "_Static_assert(ATOMIC_INT_LOCK_FREE == 2, \"signal handlers need lock-free atomic int\");"
+      "static _Atomic int g_c6b_bus_hits, g_c6b_bus_usr1, g_c6b_bus_state, g_c6b_bus_cycles;"
+      "static _Atomic int g_c6b_bus_chained, g_c6b_bus_failed;"
+      "int32_t c6b_word_load(const _Atomic int *p) { return atomic_load_explicit(p, memory_order_acquire); }"
+      "void c6b_word_store(_Atomic int *p, int32_t v) { atomic_store_explicit(p, v, memory_order_release); }"
+      "static volatile sig_atomic_t g_c6b_bus_code;"
+      "static void *volatile g_c6b_bus_addr;"
+      "static void c6b_bus_jump(int sig, siginfo_t *si, void *uc) {"
+      "  (void)sig; (void)uc;"
+      "  g_c6b_bus_code = si ? si->si_code : -999;"
+      "  g_c6b_bus_addr = si ? si->si_addr : NULL;"
+      "  siglongjmp(g_c6b_bus_jb, 1);"
+      "}"
+      "static void c6b_bus_count(int sig, siginfo_t *si, void *uc) {"
+      "  (void)sig; (void)si; (void)uc;"
+      "  sigset_t m;"
+      "  sigemptyset(&m);"
+      "  if (sigprocmask(SIG_SETMASK, NULL, &m) == 0 && sigismember(&m, SIGUSR1) == 1) atomic_store(&g_c6b_bus_usr1, 1);"
+      "  if (g_rt_sigbus_tls_depth > 0) atomic_fetch_add(&g_c6b_bus_chained, 1); /* rt_sigbus_handler is below us on this thread */"
+      "  atomic_fetch_add(&g_c6b_bus_hits, 1);"
+      "}"
+      "int32_t c6b_bus_probe(const volatile uint8_t *p) {"
+      "  if (sigsetjmp(g_c6b_bus_jb, 1) != 0) return 1;"
+      "  volatile uint8_t got = *p; /* a used value: Valgrind drops a dead load, and the fault with it */"
+      "  (void)got;"
+      "  return 0;"
+      "}"
+      "static void *c6b_bus_raiser(void *arg) {"
+      "  while (atomic_load(&g_c6b_bus_state) == 0) (void)raise(SIGBUS);"
+      "  return arg;"
+      "}"
+      "static void *c6b_bus_toggler(void *arg) {"
+      "  while (atomic_load(&g_c6b_bus_state) == 0) {"
+      "    bool ok = rt_sigbus_init();"
+      "    if (ok) {"
+      "      sched_yield(); /* lets the raising thread in while the guard is installed */"
+      "      ok = rt_sigbus_uninstall();"
+      "    }"
+      "    atomic_fetch_add(ok ? &g_c6b_bus_cycles : &g_c6b_bus_failed, 1);"
+      "  }"
+      "  return arg;"
+      "}"
+      "static void *c6b_bus_holder(void *in_call) {"
+      "  if (in_call != NULL) ffi_lock();"
+      "  pthread_mutex_lock(&g_rt_sigbus_mu);"
+      "  atomic_store(&g_c6b_bus_state, 1);"
+      "  while (atomic_load(&g_c6b_bus_state) != 2) sched_yield();"
+      "  pthread_mutex_unlock(&g_rt_sigbus_mu);"
+      "  if (in_call != NULL) ffi_unlock();"
+      "  return NULL;"
+      "}"
+      "RT_NOINLINE static void c6b_bus_stir(int fill) {"
+      "  volatile uint8_t buf[4096];"
+      "  for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = (uint8_t)(fill + (int)i);"
+      "}"
+      "uint64_t c6b_heap_used(void) {"
+      "#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))"
+      "  return (uint64_t)mallinfo2().uordblks;"
+      "#else"
+      "  return 0;"
+      "#endif"
+      "}"
+      "#if defined(RT_HAS_ASAN) || defined(RT_HAS_TSAN)"
+      "#define C6B_SANITIZED 1"
+      "#else"
+      "#define C6B_SANITIZED 0"
+      "#endif")
     "\n"))
 
 ;; Shim W31D hooks A: the allocation record / counter globals plus the stream-destroy, staging, cuBLAS / cuBLASLt destroy,
@@ -696,6 +790,30 @@
       "  KF(rt_cgraph_abort_capture), KF(rt_cgraph_begin), KF(rt_cgraph_begin_decl), KF(rt_cgraph_end), KF(rt_cgraph_lookup),")
     "\n"))
 
+;; Bridge table part for the guard and dlopen suites.
+(def- shim-tbl-guard-src () -> str
+  (string-join
+    (list
+      "  KC(C6B_SANITIZED), KC(BUS_ADRERR), KC(BUS_MCEERR_AO), KC(FFI_COPY_BYTES), KC(O_CLOEXEC), KC(O_DIRECTORY), KC(O_RDONLY),"
+      "  KC(RT_FFI_ABI_VERSION), KC(RT_FFI_MAX_CONTEXTS), KC(RT_PG_MAX_SESSION_FILES), KC(RT_PLAN_MAX_IO),"
+      "  KC(RT_PLAN_MAX_OPS), KC(SA_NODEFER), KC(SA_ONSTACK), KC(SA_RESETHAND), KC(SA_SIGINFO), KC(SIGBUS), KC(SIGUSR1),"
+      "  KC(SIG_SETMASK), KC(SIG_UNBLOCK), KC(SYS_gettid), KC(SYS_rt_tgsigqueueinfo),"
+      "  KA(g_c6b_bus_addr), KA(g_c6b_bus_code), KA(g_c6b_bus_cycles), KA(g_c6b_bus_hits), KA(g_c6b_bus_state), KA(g_c6b_bus_usr1),"
+      "  KA(g_c6b_bus_chained), KA(g_c6b_bus_failed),"
+      "  KA(g_ffi_atfork_once), KA(g_rt_pg_nsess), KA(g_rt_sigbus_chains), KA(g_rt_sigbus_fail_init), KA(g_rt_sigbus_mu),"
+      "  KS(RtDlPlanStats), KS(RtPathRef), KS(g_c6b_bus_code), KS(g_rt_sigbus_fail_init), KS(siginfo_t), KS(sigset_t), KS(struct sigaction),"
+      "  KO(RtDlPlanStats, cg_captured), KO(RtDlPlanStats, cg_captures), KO(RtDlPlanStats, cg_replays), KO(RtSigbusChain, next),"
+      "  KO(RtState, session_dir), KO(siginfo_t, si_code), KO(siginfo_t, si_signo), KO(struct sigaction, sa_flags),"
+      "  KO(struct sigaction, sa_mask), KO(struct sigaction, sa_sigaction),"
+      "  KF(c6b_bus_count), KF(c6b_bus_holder), KF(c6b_bus_jump), KF(c6b_bus_raiser), KF(c6b_bus_stir), KF(c6b_bus_toggler),"
+      "  KF(ffi_atfork_register), KF(ffi_host_copy_guarded), KF(rt_alloc_slot_ex), KF(rt_async_ckpt_shutdown),"
+      "  KF(rt_cuda_async_ckpt_try_dispatch), KF(rt_free_slot_idx), KF(rt_host_pool_drain), KF(rt_lt_tune_scratch_cap),"
+      "  KF(rt_pg_buckets_empty_locked), KF(rt_pg_cleanup_session), KF(rt_pg_commit_tmp), KF(rt_pg_create_tmp), KF(rt_pg_release),"
+      "  KF(rt_pg_resolve), KF(rt_pg_session_count), KF(rt_sigbus_handler), KF(rt_sigbus_init),"
+      "  KF(rt_sigbus_reconcile_tls), KF(rt_sigbus_uninstall),"
+      "  KF(rt_st_guarded_copy), KF(rt_st_guarded_copy_rows),")
+    "\n"))
+
 ;; Bridge table part C: closes the table.
 (def- shim-tbl-c-src () -> str
   (string-join
@@ -812,15 +930,40 @@
 ;; Concatenates all C whitebox bridge shim sections into one C11 translation unit.
 (def- build-shim-src () -> str
   (string-join
-    (list (shim-head-src) (shim-hooks-a-src) (shim-hooks-b-src) (shim-hooks-c-src) (shim-w31d-a-src) (shim-w31d-b-src)
-          (shim-w31d-c-src) (shim-w31d-d-src) (shim-w31d-e-src) (shim-tbl-a-src) (shim-tbl-b-src) (shim-tbl-c-src) (shim-tail-src))
+    (list (shim-head-src) (shim-hooks-a-src) (shim-hooks-b-src) (shim-hooks-c-src) (shim-guard-src) (shim-w31d-a-src) (shim-w31d-b-src)
+          (shim-w31d-c-src) (shim-w31d-d-src) (shim-w31d-e-src) (shim-tbl-a-src) (shim-tbl-b-src) (shim-tbl-guard-src) (shim-tbl-c-src) (shim-tail-src))
     "\n"))
 
-;; The two Pure-Alien C-ABI suites linked against the one whitebox shim object: #(label source actors), where actors is
-;; "actors" for the suite that spawns Alien !actors (the M5 worker threads) and "" for a suite that never does.
+;; The Pure-Alien C-ABI suites linked against the one whitebox shim object: #(label source kind). Kind is "actors" for the suite
+;; that spawns Alien !actors (the M5 worker threads), "fork" for one whose fork() children start fresh runtime threads, "dlopen"
+;; for the one that loads the plain library, and "" otherwise.
 (def- suites () -> (list (vec str))
   (list (vec "mock" "tests/ml/rt_cuda/m21_rt_cuda_mock_cabi_test.aln" "actors")
-        (vec "w31d" "tests/ml/rt_cuda/m21_rt_cuda_w31d_cabi_test.aln" "")))
+        (vec "w31d" "tests/ml/rt_cuda/m21_rt_cuda_w31d_cabi_test.aln" "")
+        (vec "guard" "tests/ml/rt_cuda/m21_rt_guard_cabi_test.aln" "fork")
+        (vec "dlopen" "tests/ml/rt_cuda/m21_rt_guard_dlopen_cabi_test.aln" "dlopen")))
+
+;; The suites of ss this run executes: M21_ONLY selects one label, and a sanitizer run (not plain) leaves out the dlopen suite.
+(def- wanted-suites ((ss (list (vec str))) (only str) (plain bool)) -> (list (vec str))
+  (cond
+    ((null ss) nil)
+    ((and (or (equal only "") (equal only (at (car ss) 0))) (or plain (not (equal (at (car ss) 2) "dlopen"))))
+     (cons (car ss) (wanted-suites (cdr ss) only plain)))
+    (t (wanted-suites (cdr ss) only plain))))
+
+;; Prints a [SKIP] line for each suite of ss that wanted-suites leaves out of a sanitizer run.
+(def- report-left-out! ((ss (list (vec str))) (only str) (plain bool)) -> any !io
+  (cond
+    ((or plain (null ss)) nil)
+    (t
+     (if (and (equal (at (car ss) 2) "dlopen") (or (equal only "") (equal only (at (car ss) 0))))
+       (print (cat "[SKIP] m21_rt_cuda_" (at (car ss) 0) ": a sanitizer run cannot instrument the library it loads"))
+       nil)
+     (report-left-out! (cdr ss) only plain))))
+
+;; Labels of ss joined for the summary line.
+(def- suite-labels ((ss (list (vec str)))) -> str
+  (if (null ss) "" (cat (at (car ss) 0) (if (null (cdr ss)) "" ", ") (suite-labels (cdr ss)))))
 
 ;; Alien's runtime spawns every `spawn`ed actor with rt_pal_spawn_thread and never joins it, so a finished actor thread keeps
 ;; its glibc DTV block, and the dynamic-TLS entry it allocated for the dlopen'ed CUDA mock, "possibly lost" (Valgrind), and
@@ -842,13 +985,22 @@
 ;; Path of the generated TSan suppression file (written into the whitespace-free private fixture dir).
 (def- tsan-supp-path ((fix-dir str)) -> str (sh/path-join fix-dir "m21_actor_threads.tsan.supp"))
 
-;; Resolves optional M21_TIMEOUT_SEC (positive integer); defaults to 300s (normal) or 900s (Valgrind).
-(def- resolve-timeout-sec ((want-vg bool)) -> i64 !exec
+;; Resolves optional M21_TIMEOUT_SEC (positive integer); 0 leaves each suite its default (suite-timeout), -1 is an invalid value.
+(def- resolve-timeout-sec () -> i64 !exec
   (let ((raw (sh/getenv "M21_TIMEOUT_SEC")))
     (if (or (null raw) (fx= (len raw) 0))
-      (if want-vg 900 300)
+      0
       (let ((v (s/parse-int-strict raw)))
         (if (and (not (null v)) (fx> v 0)) v -1)))))
+
+;; Run limit of a suite of kind: tmo when set, else 1800s for the guard and dlopen suites (600 fork() children and 16 MiB
+;; checkpoints on a loaded host), 900s for the others under Valgrind and 300s for them natively.
+(def- suite-timeout ((kind str) (vg (? str)) (tmo i64)) -> i64
+  (cond ((fx> tmo 0) tmo) ((or (equal kind "fork") (equal kind "dlopen")) 1800) ((null vg) 300) (t 900)))
+
+;; Runs argv under a tmo-second limit. macOS ships no timeout binary; there the suite runs without a limit, as xa-cli-main reports.
+(def- run-limited ((tmo i64) (env (list (pair str (? str)))) (argv (list str))) -> (vec any) (!fs-ro !exec)
+  (if (null (sh/sys-which "timeout")) (sh/exec-env env argv "") (sh/exec-timeout tmo env argv "")))
 
 ;; Allocates a private whitespace-free fixture directory (the suites' CWD); falls back to mktemp under /tmp.
 (def- make-fix-dir! ((tmp str)) -> (pair str bool) (!io !fs !exec)
@@ -868,27 +1020,49 @@
 (def- has-line-prefix? ((out str) (marker str)) -> bool
   (or (s/starts-with out marker) (s/contains out (cat "\n" marker))))
 
-;; Mock-CUDA env for one suite run; the TSan actor-thread suppressions are appended to TSAN_OPTIONS only when actors.
-(def- suite-env ((mock-so str) (fix-dir str) (actors bool) (vg (? str))) -> (list (pair str str)) !exec
-  (let* ((tsan-cur (or (sh/getenv "TSAN_OPTIONS") ""))
-         (base (list (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_CUDA_LIB" mock-so)))
-         (env (if actors
-                (cons (cons "TSAN_OPTIONS" (cat tsan-cur (if (fx> (len tsan-cur) 0) ":" "") "suppressions=" (tsan-supp-path fix-dir))) base)
-                base)))
-    (if (null vg) env (cons (cons "ALIEN_ML_VALGRIND" "1") env))))
+;; Extra TSAN_OPTIONS of a suite kind: the actor-thread suppressions, or leave to start threads in a fork() child of a
+;; multi-threaded parent (TSan aborts such a child otherwise) and no one-second exit sleep in each of its 600 children.
+(def- tsan-extra ((kind str) (fix-dir str)) -> str
+  (cond ((equal kind "actors") (cat "suppressions=" (tsan-supp-path fix-dir))) ((equal kind "fork") "die_after_fork=0:atexit_sleep_ms=0") (t "")))
 
-;; Runs one compiled suite binary (optionally under Valgrind) with the mock-CUDA env, a fixture dir argv, and a hard timeout;
-;; passes only when it exits 0 AND prints its own "[PASS] m21_rt_cuda_<label>:" summary line. The actor-thread suppressions
+;; Mock-CUDA env for one suite run, with tsan-extra appended to TSAN_OPTIONS and ALIEN_ML_VALGRIND set only under Valgrind. There
+;; DEBUGINFOD_URLS is dropped: with it, Valgrind 3.22 opens descriptors in this process, which the dlopen suite counts as leaks.
+(def- suite-env ((mock-so str) (fix-dir str) (kind str) (vg (? str)) (lib str)) -> (list (pair str (? str))) !exec
+  (let* ((tsan-cur (or (sh/getenv "TSAN_OPTIONS") ""))
+         (extra (tsan-extra kind fix-dir))
+         (base (list (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_CUDA_LIB" mock-so) (cons "M21_DLOPEN_LIB" lib)))
+         (env (if (equal extra "") base (cons (cons "TSAN_OPTIONS" (cat tsan-cur (if (fx> (len tsan-cur) 0) ":" "") extra)) base))))
+    (cons (cons "ALIEN_ML_VALGRIND" (if (null vg) nil "1")) (if (null vg) env (cons (cons "DEBUGINFOD_URLS" nil) env)))))
+
+;; The summary line suite label must print on this host. The guard and dlopen suites build theirs from the checks they ran, so the
+;; list is exact: a check they left out fails the run unless this host cannot run it (vg: Valgrind; queued signals on macOS).
+(def- suite-verdict ((label str) (vg bool)) -> str !exec
+  (cat "[PASS] m21_rt_cuda_" label ":"
+       (cond
+         ((equal label "guard")
+          (cat " abi, sigbus chaining, safetensors, host mask, fork contexts, scratch cap, install failure, chain reuse, displaced handler, quota"
+               (if vg
+                 "\n"
+                 (cat ", install race, one-shot handler, " (if (darwin?) "" "async signals, ")
+                      "fork under the guard lock, fork inside a call, fork with checkpoint state, fork during checkpoint writes, "
+                      "fork during SIGBUS traffic\n"))))
+         ((equal label "dlopen")
+          (cat " clean unload, plan cycles, " (if vg "" "stuck-capture pin, live-session dlclose, ") "SIGBUS chaining across destroy and dlclose, safetensors cycles\n"))
+         (t ""))))
+
+;; Runs one compiled suite binary (optionally under Valgrind) with the mock-CUDA env, the fixture dir and native / valgrind as
+;; arguments, and a hard timeout; passes only when it exits 0 AND prints its suite-verdict line. The actor-thread suppressions
 ;; are passed only when actors.
-(def- run-test-bin! ((label str) (test-bin str) (mock-so str) (fix-dir str) (actors bool) (vg (? str)) (tmo i64))
+(def- run-test-bin! ((label str) (test-bin str) (mock-so str) (fix-dir str) (kind str) (vg (? str)) (tmo i64) (lib str))
     -> bool (!io !fs-ro !exec !try)
-  (let* ((env (suite-env mock-so fix-dir actors vg))
+  (let* ((env (suite-env mock-so fix-dir kind vg lib))
+         (actors (equal kind "actors"))
          (argv (if (null vg)
-                 (list test-bin fix-dir)
+                 (list test-bin fix-dir "native")
                  (append (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible")
-                         (append (if actors (list (cat "--suppressions=" (valgrind-supp-path fix-dir))) nil) (list test-bin fix-dir)))))
-         (marker (cat "[PASS] m21_rt_cuda_" label ":"))
-         (r (xa-try (lambda () (sh/exec-timeout tmo env argv "")))))
+                         (append (if actors (list (cat "--suppressions=" (valgrind-supp-path fix-dir))) nil) (list test-bin fix-dir "valgrind")))))
+         (marker (suite-verdict label (not (null vg))))
+         (r (xa-try (lambda () (run-limited tmo env argv)))))
     (if (not (eq (at r 0) 'ok))
       (progn (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: " label ": exec error: " (str (at r 1)))) nil)
       (let* ((run (at r 1))
@@ -899,19 +1073,18 @@
           ((or (fx= rc 124) (fx= rc 137))
            (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: " label " timed out after " (str tmo) "s (rc=" (str rc) ")")))
           ((and (fx= rc 0) (not has-pass))
-           (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: " label " exited 0 without its " marker " line")))
+           (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: " label " exited 0 without its full verdict: " (s/trim-right marker))))
           (t nil))
         (and (fx= rc 0) has-pass io-ok)))))
 
 ;; Compiles one Pure-Alien suite to an object, links it with the shared shim object and leaves, and runs it.
 (def- build-and-run-suite! ((cc-cmd (list str)) (alien str) (eff-cf (list str)) (ldf (list str)) (ldlibs (list str))
                             (tmp str) (shim-o str) (leaves (list str)) (suite (vec str))
-                            (mock-so str) (fix-dir str) (vg (? str)) (tmo i64)) -> bool (!io !fs !fs-ro !exec !try)
+                            (mock-so str) (fix-dir str) (vg (? str)) (tmo i64) (lib str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((label (at suite 0))
          (src (at suite 1))
          (test-o (sh/path-join tmp (cat "m21_" label "_cabi_test.o")))
          (test-bin (sh/path-join tmp (cat "m21_" label "_cabi_test")))
-         (actors (equal (at suite 2) "actors"))
          (ok-aln (ch/run-step! (cat "compile " src)
                                (list alien "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" src "--out-obj" test-o)))
          (link-cmd (append cc-cmd
@@ -921,16 +1094,16 @@
                                                    (append leaves (append (list "-o" test-bin "-pthread" "-ldl" "-lm") ldlibs))))))))
     (and ok-aln
          (ch/run-step! (cat "link " test-bin) link-cmd)
-         (run-test-bin! label test-bin mock-so fix-dir actors vg tmo))))
+         (run-test-bin! label test-bin mock-so fix-dir (at suite 2) vg (suite-timeout (at suite 2) vg tmo) lib))))
 
 ;; Runs every suite in order, stopping at the first failure.
 (def- run-suites! ((cc-cmd (list str)) (alien str) (eff-cf (list str)) (ldf (list str)) (ldlibs (list str))
                    (tmp str) (shim-o str) (leaves (list str)) (ss (list (vec str)))
-                   (mock-so str) (fix-dir str) (vg (? str)) (tmo i64)) -> bool (!io !fs !fs-ro !exec !try)
+                   (mock-so str) (fix-dir str) (vg (? str)) (tmo i64) (lib str)) -> bool (!io !fs !fs-ro !exec !try)
   (if (null ss)
     t
-    (and (build-and-run-suite! cc-cmd alien eff-cf ldf ldlibs tmp shim-o leaves (car ss) mock-so fix-dir vg tmo)
-         (run-suites! cc-cmd alien eff-cf ldf ldlibs tmp shim-o leaves (cdr ss) mock-so fix-dir vg tmo))))
+    (and (build-and-run-suite! cc-cmd alien eff-cf ldf ldlibs tmp shim-o leaves (car ss) mock-so fix-dir vg tmo lib)
+         (run-suites! cc-cmd alien eff-cf ldf ldlibs tmp shim-o leaves (cdr ss) mock-so fix-dir vg tmo lib))))
 
 ;; Splits the leaf / overlay builder output into (compile-flags . objs): every "-D..." macro and "-I..." overlay dir goes to the
 ;; shim compile line, every object path goes to the link line; any other flag fails closed.
@@ -940,6 +1113,19 @@
     ((or (s/starts-with (car fs) "-D") (s/starts-with (car fs) "-I")) (split-leaf-flags (cdr fs) (cons (car fs) cflags) objs))
     ((s/starts-with (car fs) "-") (error (cat "m21_rt_cuda_selftest: unexpected leaf / overlay flag: " (car fs))))
     (t (split-leaf-flags (cdr fs) cflags (cons (car fs) objs)))))
+
+;; True when the suites run on macOS, where the runtime needs its Metal backend object and frameworks.
+(def- darwin? () -> bool !exec (equal (ch/host-target) "aarch64-apple-darwin"))
+
+;; Compiles ext/ml/rt_metal_ops.m into tmp with the leaf flags leaf-cf; returns its link inputs, or nil on failure.
+(def- metal-link! ((cc-cmd (list str)) (leaf-cf (list str)) (tmp str)) -> (list str) (!io !fs-ro !exec)
+  (let ((obj (sh/path-join tmp "rt_metal_ops.o")))
+    (if (ch/run-step! "compile rt_metal_ops.m"
+                      (append cc-cmd
+                              (append (list "-O1" "-fobjc-arc" "-fPIC" "-DALIEN_ML_NO_GEN_MSL=1")
+                                      (append leaf-cf (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj)))))
+      (list obj "-framework" "Metal" "-framework" "Foundation")
+      nil)))
 
 ;; Emits the Pure-Alien PTX overlay headers and builds every freestanding leaf they need into tmp (selector "ptx"); returns
 ;; the (compile-flags . objs) split; a failed build is an error.
@@ -964,19 +1150,38 @@
 
 ;; Builds the context-tracking CUDA mock with the suites' compiler (cc-cmd) and mock-cflags (compile and shared-object link).
 (def- build-mock! ((cc-cmd (list str)) (alien-run str) (eff-cf (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((sh-flag (if (equal (ch/host-target) "aarch64-apple-darwin") "-dynamiclib" "-shared"))
+  (let* ((sh-flag (if (darwin?) "-dynamiclib" "-shared"))
          (r (cm/build-ctx-mock cc-cmd (mock-cflags eff-cf) sh-flag alien-run tmp)))
     (if (at r 0)
       t
       (progn (print-err (cat "[FAIL] build context-tracking CUDA mock:\n" (at r 2))) nil))))
 
+;; Returns the library the dlopen suite loads: M21_DLOPEN_LIB, else one built here from the production source at -O1 (its checks
+;; do not depend on the optimization level); "" when the build fails.
+(def- dlopen-lib! ((cc-cmd (list str)) (leaf-cf (list str)) (leaves (list str)) (tmp str)) -> str (!io !fs-ro !exec)
+  (let ((given (or (sh/getenv "M21_DLOPEN_LIB") "")) (out (sh/path-join tmp (if (darwin?) "libalien_ml_rt.dylib" "libalien_ml_rt.so"))))
+    (cond
+      ((fx> (len given) 0) (or (sh/abs-path given) given))
+      ((ch/run-step! (cat "build " (sh/basename out) " for the dlopen suite")
+                     (append cc-cmd
+                             (append (list "-O1" "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-fPIC" (if (darwin?) "-dynamiclib" "-shared") "-fvisibility=hidden")
+                                     (append leaf-cf
+                                             (append (list "-Iext/ml" "ext/ml/alien_ml_rt_lib.c")
+                                                     (append leaves (list "-o" out "-pthread" "-ldl" "-lm")))))))
+       out)
+      (t ""))))
+
 ;; Builds the freestanding rt_lib leaves, PTX overlays + leaves, the context-tracking CUDA mock, and the one whitebox shim
-;; object; returns (ok . leaf-objects) where leaf-objects are the objects every suite binary links.
+;; object; returns #(ok link-inputs leaf-compile-flags) where link-inputs are the leaf objects every suite binary links, plus the
+;; Metal backend on macOS (whose generated MSL header the old gate also left out: ALIEN_ML_NO_GEN_MSL).
 (def- build-prereqs! ((cc-cmd (list str)) (alien str) (alien-run str) (cppf (list str)) (eff-cf (list str))
-                      (tmp str) (shim-o str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+                      (tmp str) (shim-o str)) -> (vec any) (!io !fs !fs-ro !exec !try)
   (let* ((ok-leaves (ch/run-step! "build rt_lib freestanding leaves"
                                   (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp "--alien" alien)))
-         (ovl (if ok-leaves (build-overlay-flags tmp) (cons nil nil)))
+         (ovl0 (if ok-leaves (build-overlay-flags tmp) (cons nil nil)))
+         (mac (darwin?))
+         (ovl (if mac (cons (cons "-DALIEN_ML_NO_GEN_MSL=1" (car ovl0)) (cdr ovl0)) ovl0))
+         (metal (if (and mac ok-leaves) (metal-link! cc-cmd (car ovl0) tmp) nil))
          (ok-mock (and ok-leaves (build-mock! cc-cmd alien-run eff-cf tmp)))
          (shim-c (sh/path-join tmp "m21_wb_shim.c"))
          (shim-cmd (append cc-cmd
@@ -984,12 +1189,13 @@
                                    (append eff-cf
                                            (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
                                                    (append (car ovl) (list "-Iext/ml" "-c" shim-c "-o" shim-o)))))))
-         (leaves (append (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")) (cdr ovl))))
+         (leaves (append (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")) (append (cdr ovl) metal))))
     (write-file shim-c (build-shim-src))
-    (cons (and ok-leaves ok-mock (ch/run-step! "compile m21 whitebox shim (alien_ml_rt_lib.c whitebox-only)" shim-cmd)) leaves)))
+    (vec (and ok-leaves ok-mock (or (not mac) metal) (ch/run-step! "compile m21 whitebox shim (alien_ml_rt_lib.c with test hooks)" shim-cmd)) leaves
+         (car ovl))))
 
-;; Builds shared fixtures once, then compiles, links, and runs the two Pure-Alien C-ABI suites.
-(def- run-suite! ((cc-cmd (list str)) (alien str) (alien-run str) (want-vg bool) (tmo i64)
+;; Builds shared fixtures once, then compiles, links, and runs the Pure-Alien C-ABI suites ss.
+(def- run-suite! ((ss (list (vec str))) (cc-cmd (list str)) (alien str) (alien-run str) (want-vg bool) (tmo i64)
                   (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (raw-tmp str))
     -> bool (!io !fs !fs-ro !exec !try)
   (let ((tmp (ch/canonical-temp-dir raw-tmp)))
@@ -1002,23 +1208,37 @@
                  (shim-o (sh/path-join tmp "m21_wb_shim.o"))
                  (fp (make-fix-dir! tmp))
                  (_supp (if (equal (car fp) "") nil (write-supps! (car fp))))
-                 (pre (if (equal (car fp) "") (cons nil nil) (build-prereqs! cc-cmd alien alien-run cppf eff-cf tmp shim-o)))
-                 (ok (and (car pre)
-                          (run-suites! cc-cmd alien eff-cf ldf ldlibs tmp shim-o (cdr pre) (suites)
-                                       (sh/path-join tmp "libcuda_ctxmock.so") (car fp) vg tmo))))
+                 (pre (if (equal (car fp) "") (vec nil nil nil) (build-prereqs! cc-cmd alien alien-run cppf eff-cf tmp shim-o)))
+                 (lib (if (and (at pre 0) (s/contains (suite-labels ss) "dlopen")) (dlopen-lib! cc-cmd (at pre 2) (at pre 1) tmp) "-"))
+                 (ok (and (at pre 0)
+                          (not (equal lib ""))
+                          (run-suites! cc-cmd alien eff-cf ldf ldlibs tmp shim-o (at pre 1) ss
+                                       (sh/path-join tmp "libcuda_ctxmock.so") (car fp) vg tmo lib))))
             (if (cdr fp) (sh/rm-rf (car fp)) nil)
             ok))))))
 
-;; Entrypoint: runs the Pure-Alien mock-CUDA rt_lib selftest suites (mock, w31d) against alien_ml_rt_lib.c.
+;; Entrypoint: runs the Pure-Alien rt_lib whitebox suites against alien_ml_rt_lib.c.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((want-vg (equal (or (sh/getenv "M21_VALGRIND") "") "1"))
-         (tmo (resolve-timeout-sec want-vg)))
+         (tmo (resolve-timeout-sec))
+         (no-limit (null (sh/sys-which "timeout"))))
+    (if (and no-limit (darwin?)) (print "[INFO] m21_rt_cuda_selftest_ffi_test: timeout binary not found: suites run without a limit") nil)
     (cond
-      ((fx<= tmo 0)
+      ((fx< tmo 0)
        (progn (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: invalid M21_TIMEOUT_SEC: " (or (sh/getenv "M21_TIMEOUT_SEC") ""))) 1))
-      ((null (sh/sys-which "timeout"))
+      ((and no-limit (not (darwin?)))
        (progn (print "[SKIP] m21_rt_cuda_selftest_ffi_test: timeout binary not found") 0))
       (t (run-with-toolchain! want-vg tmo)))))
+
+;; Family and version of the compiler behind cc-cmd with flags, from the macros it predefines: "clang 23.1.0", "gcc 14.4.1", or
+;; "unknown" for any other. The A100 bench validator ties a verdict to it.
+(def- cc-family ((cc-cmd (list str)) (flags (list str))) -> str (!fs-ro !exec)
+  (let* ((src (string-join (list "#if defined(__clang__)" "clang __clang_major__ __clang_minor__ __clang_patchlevel__"
+                                 "#elif defined(__GNUC__) && !defined(__INTEL_COMPILER)" "gcc __GNUC__ __GNUC_MINOR__ __GNUC_PATCHLEVEL__"
+                                 "#endif" "") "\n"))
+         (r (sh/exec-cmd (append cc-cmd (append flags (list "-x" "c" "-E" "-P" "-"))) src))
+         (ws (if (fx= (at r 0) 0) (s/split-ws (at r 1)) nil)))
+    (if (fx= (length ws) 4) (cat (car ws) " " (string-join (cdr ws) ".")) "unknown")))
 
 ;; Resolves the C compiler, flag quad, and Alien tools, then runs run-suite! inside a private temp dir.
 (def- run-with-toolchain! ((want-vg bool) (tmo i64)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1035,8 +1255,14 @@
             ((null alien) (print "[SKIP] m21_rt_cuda_selftest_ffi_test: alien not found") 0)
             ((null alien-run) (print "[SKIP] m21_rt_cuda_selftest_ffi_test: alien-run not found") 0)
             (t
-             (let ((ok (sh/with-temp-dir "alien_m21_rtcs_"
-                                         (lambda (tmp) (run-suite! cc-cmd alien alien-run want-vg tmo cppf cf ldf ldlibs tmp)))))
+             (let* ((only (or (sh/getenv "M21_ONLY") ""))
+                    (plain (null (san-flags cf)))
+                    (ss (wanted-suites (suites) only plain))
+                    (_out (report-left-out! (suites) only plain))
+                    (_cc (print (cat "[INFO] m21_rt_cuda_selftest: built by " (cc-family cc-cmd (append cppf cf)))))
+                    (ok (and (or ss (progn (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: no suite matches M21_ONLY=" only)) nil))
+                             (sh/with-temp-dir "alien_m21_rtcs_"
+                                               (lambda (tmp) (run-suite! ss cc-cmd alien alien-run want-vg tmo cppf cf ldf ldlibs tmp))))))
                (if ok
-                 (progn (print "[PASS] m21_rt_cuda_selftest: mock, w31d") 0)
+                 (progn (print (cat "[PASS] m21_rt_cuda_selftest" (if (equal only "") "" " (partial, M21_ONLY)") ": " (suite-labels ss))) 0)
                  1))))))))))
