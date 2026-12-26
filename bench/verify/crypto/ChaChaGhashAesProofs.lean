@@ -44,7 +44,6 @@
   extracted bridge is scheduled for M2). The tree has no AES-256 implementation, so AES-256 is out of scope.
 -/
 
-set_option maxRecDepth 100000
 set_option linter.unusedSimpArgs false
 
 namespace ChaChaGhashAesProofs
