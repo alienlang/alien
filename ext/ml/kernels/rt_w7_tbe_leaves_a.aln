@@ -21,17 +21,11 @@
     (struct-layout W7TbeCsrOut
       (total_rows i64) (active_nnz i64))
 
-    ;; Matches RtTbeThreadArena on 64-bit targets (72 bytes).
+    ;; Matches RtTbeThreadArena on 64-bit targets (64 bytes).
     (struct-layout W7TbeThreadArena
-      (ht_keys u64) (ht_vals u64) (ht_cap u64)
-      (active_rows u64) (active_rows_cap u64)
-      (active_grads u64) (active_grads_cap u64)
-      (wf32 u64) (wf32_cap u64))
-
-    ;; Grow-plan output for tables or per-thread arena (64 bytes).
-    (struct-layout W7TbeGrowPlan
-      (c0 i64) (b0 i64) (c1 i64) (b1 i64)
-      (c2 i64) (b2 i64) (c3 i64) (b3 i64))
+      (arena_mem u64) (arena_bytes i64)
+      (ht_keys u64) (ht_vals u64) (active_rows u64)
+      (active_grads u64) (wf32 u64) (active_rows_cap u64))
 
     ;; Forward op sizing plan (32 bytes).
     (struct-layout W7TbeFwdPlan
@@ -45,16 +39,12 @@
 ;; Overflow helpers, prefetch env parser, thread chooser, range partitioner, finite check, and quant mode parser.
 (def xa-w7ta-util-src ()
   '(
-    ;; Checked unsigned power-of-two capacity growth starting from init_cap; returns >= need or 0 on overflow.
-    (def- w7ta_grow_cap ((cur i64) (need i64) (init_cap i64)) -> i64
-      (if (u>= cur need) (return cur))
-      (let ((cap i64 (if (!= cur 0) cur init_cap))
-            (half_max i64 (shr -1 1)))
-        (while (u< cap need)
-          (if (u> cap half_max)
-            (progn (set! cap need) (break)))
-          (set! cap (shl cap 1)))
-        (return cap)))
+    ;; Geometric byte growth policy: returns 0 (no grow), >= need (new bytes), or -1 on error.
+    (def- w7ta_grow_bytes ((cur i64) (need i64)) -> i64
+      (if (or (< cur 0) (<= need 0)) (return -1))
+      (if (<= need cur) (return 0))
+      (let ((dbl i64 (if (<= cur 4611686018427387903) (shl cur 1) need)))
+        (return (if (> dbl need) dbl need))))
 
     ;; Parses ALIEN_ML_TBE_PREFETCH decimal integer matching strtol(..., 10) + [0, 64] clamp; returns -2 on invalid/empty.
     (def w7_tbe_parse_prefetch_env ((env (slice u8))) -> i64
@@ -157,87 +147,55 @@
           (if (or (= v 4) (= v 8)) (return v))
           (return -1))))))
 
-;; Grow-only scratch byte accounting and capacity growth planners.
+;; Grow-only scratch byte accounting and single-arena geometric growth planners.
 (def xa-w7ta-scratch-src ()
   '(
-    ;; Computes total allocated bytes of RtTbeScratch (sizeof_sc + t_cap*(4*8+4) + sum_r arena bytes).
-    (def w7_tbe_scratch_bytes ((sc (slice u8)) (pool_max_threads i64) (t_cap_off i64) (sizeof_sc i64)) -> i64
-      (if (or (<= pool_max_threads 0) (< t_cap_off 0) (< sizeof_sc 0)
+    ;; Computes total allocated bytes of RtTbeScratch (sizeof_sc + tables.bytes + sum_r thr[r].arena.bytes).
+    (def w7_tbe_scratch_bytes ((sc (slice u8)) (pool_max_threads i64) (tbl_bytes_off i64) (sizeof_sc i64)) -> i64
+      (if (or (<= pool_max_threads 0) (< tbl_bytes_off 0) (< sizeof_sc 0)
               (< (len sc) 8) (slice-null? sc))
         (return -1))
       (let ((thr_bytes i64 (call-leaf ml_mul pool_max_threads (sizeof W7TbeThreadArena))))
-        (if (or (< thr_bytes 0) (< (len sc) thr_bytes) (> t_cap_off (- (len sc) 8))) (return -1))
-        (let* ((t_cap i64 (load-u64 sc t_cap_off))
-               (total i64 (+ sizeof_sc (* t_cap 36)))
+        (if (or (< thr_bytes 0) (< (len sc) thr_bytes) (> tbl_bytes_off (- (len sc) 8))) (return -1))
+        (let* ((tbl_b i64 (load-u64 sc tbl_bytes_off))
+               (total i64 (+ sizeof_sc tbl_b))
                (r i64 0)
                (off i64 0))
+          (if (or (< tbl_b 0) (< total sizeof_sc)) (return -1))
           (while (< r pool_max_threads)
-            (let* ((hc i64 (field-get W7TbeThreadArena ht_cap sc off))
-                   (rc i64 (field-get W7TbeThreadArena active_rows_cap sc off))
-                   (gc i64 (field-get W7TbeThreadArena active_grads_cap sc off))
-                   (wc i64 (field-get W7TbeThreadArena wf32_cap sc off)))
-              (set! total (+ total (shl hc 4)))
-              (set! total (+ total (shl rc 3)))
-              (set! total (+ total (shl gc 2)))
-              (set! total (+ total (shl wc 2))))
+            (let ((ab i64 (field-get W7TbeThreadArena arena_bytes sc off)))
+              (if (or (< ab 0) (> ab (- 9223372036854775807 total))) (return -1))
+              (set! total (+ total ab)))
             (set! off (+ off (sizeof W7TbeThreadArena)))
             (set! r (+ r 1)))
           (return total))))
 
-    ;; Plans RtTbeScratch table-array growth: returns 0 (no grow), 1 (grow in out), -1 (overflow/bad out).
-    (def w7_tbe_plan_tables_grow ((cur_cap i64) (need_t i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len out) (sizeof W7TbeGrowPlan)) (slice-null? out)) (return -1))
-      (if (u>= cur_cap need_t) (return 0))
-      (let ((cap i64 (call-leaf w7ta_grow_cap cur_cap need_t 32)))
-        (if (or (!= (umulh cap 8) 0) (!= (umulh cap 4) 0)) (return -1))
-        (field-put! W7TbeGrowPlan c0 out 0 cap)
-        (field-put! W7TbeGrowPlan b0 out 0 (* cap 8))
-        (field-put! W7TbeGrowPlan c1 out 0 cap)
-        (field-put! W7TbeGrowPlan b1 out 0 (* cap 4))
-        (return 1)))
+    ;; Plans Path A table-schedule arena growth (36 bytes/table: 4 x i64 + 1 x i32, init 32 tables).
+    ;; Returns 0 (no grow), > 0 (new byte size to allocate), or -1 on bad input/overflow.
+    (def w7_tbe_plan_tables_grow ((cur_bytes i64) (need_t i64)) -> i64
+      (if (or (< cur_bytes 0) (< need_t 0)) (return -1))
+      (if (= need_t 0) (return 0))
+      (let ((need_b i64 (call-leaf ml_mul need_t 36)))
+        (if (< need_b 0) (return -1))
+        (let ((min_b i64 (if (< need_b 1152) 1152 need_b)))
+          (return (call-leaf w7ta_grow_bytes cur_bytes min_b)))))
 
-    ;; Plans per-thread arena buffer growth (uses 10 flattened ABI words); returns 1 ok / -1 overflow/err.
-    (def w7_tbe_plan_arena_grow ((cur_ht i64) (cur_rows i64) (cur_grads i64) (cur_wf32 i64)
-                                 (need_ht i64) (need_rows i64) (need_grads i64) (need_wf32 i64)
-                                 (out (slice u8 mut))) -> i64
-      (if (or (< (len out) (sizeof W7TbeGrowPlan)) (slice-null? out)) (return -1))
-      (let ((ht_c i64 0) (ht_b i64 0) (r_c i64 0) (r_b i64 0)
-            (g_c i64 0) (g_b i64 0) (w_c i64 0) (w_b i64 0))
-        (if (u< cur_ht need_ht)
-          (progn
-            (if (!= (umulh need_ht 8) 0) (return -1))
-            (set! ht_c need_ht)
-            (set! ht_b (* need_ht 8))))
-        (if (u< cur_rows need_rows)
-          (let ((cap i64 (call-leaf w7ta_grow_cap cur_rows need_rows 64)))
-            (if (!= (umulh cap 8) 0) (return -1))
-            (set! r_c cap)
-            (set! r_b (* cap 8))))
-        (if (u< cur_grads need_grads)
-          (let ((cap i64 (call-leaf w7ta_grow_cap cur_grads need_grads 1024)))
-            (if (!= (umulh cap 4) 0) (return -1))
-            (set! g_c cap)
-            (set! g_b (* cap 4))))
-        (if (and (!= need_wf32 0) (u< cur_wf32 need_wf32))
-          (progn
-            (if (!= (umulh need_wf32 4) 0) (return -1))
-            (set! w_c need_wf32)
-            (set! w_b (* need_wf32 4))))
-        (field-put! W7TbeGrowPlan c0 out 0 ht_c)
-        (field-put! W7TbeGrowPlan b0 out 0 ht_b)
-        (field-put! W7TbeGrowPlan c1 out 0 r_c)
-        (field-put! W7TbeGrowPlan b1 out 0 r_b)
-        (field-put! W7TbeGrowPlan c2 out 0 g_c)
-        (field-put! W7TbeGrowPlan b2 out 0 g_b)
-        (field-put! W7TbeGrowPlan c3 out 0 w_c)
-        (field-put! W7TbeGrowPlan b3 out 0 w_b)
-        (return 1)))))
+    ;; Plans one worker arena byte size: 64B-aligned, cache-set-staggered ht_keys & ht_vals [ht_cap],
+    ;; active_rows [rows], and f32 grads & wf32 (320B align/stagger slack, never zero).
+    ;; Returns 0 (no grow), > 0 (new bytes), or -1 on negative/overflow.
+    (def w7_tbe_plan_arena_grow ((cur_bytes i64) (ht_cap i64) (rows i64) (grads i64) (wf32 i64)) -> i64
+      ;; The three shifted terms stay below 2^61 - 512, 2^61 and 2^62, so +320 cannot wrap.
+      (if (or (< cur_bytes 0) (u> ht_cap 144115188075855840) (u> rows 288230376151711743)
+              (u> grads 576460752303423487) (u> wf32 576460752303423487))
+        (return -1))
+      (let ((need i64 (+ 320 (+ (+ (shl ht_cap 4) (shl rows 3)) (shl (+ grads wf32) 2)))))
+        (return (call-leaf w7ta_grow_bytes cur_bytes need))))))
 
 ;; Counter-based Philox-4x32-10 PRNG, step-key derivation, and exact bit-level BF16/FP16 stochastic rounding.
 (def xa-w7ta-philox-src ()
   '(
     ;; Runs 10 rounds of Philox-4x32-10 (Salmon et al. SC11) and stores 4 u32 words into out[0..16).
-    (def w7_tbe_philox4x32_10 ((out (slice u8 mut)) (c0_in i64) (c1_in i64) (c2_in i64)
+    (def- w7ta_philox4x32_10 ((out (slice u8 mut)) (c0_in i64) (c1_in i64) (c2_in i64)
                                (c3_in i64) (k0_in i64) (k1_in i64)) -> i64
       (if (or (< (len out) 16) (slice-null? out)) (return -1))
       (let ((c0 i64 (bit-and c0_in 4294967295))
@@ -275,7 +233,7 @@
              (k1 i64 (bit-and (shr sr_seed 32) 4294967295))
              (s0 i64 (bit-and sr_step 4294967295))
              (s1 i64 (bit-and (shr sr_step 32) 4294967295)))
-        (call-leaf w7_tbe_philox4x32_10 tmp s0 s1 1397771348 1262836016 k0 k1)
+        (call-leaf w7ta_philox4x32_10 tmp s0 s1 1397771348 1262836016 k0 k1)
         (put-u32! out 0 (load-u32 tmp 0))
         (put-u32! out 4 (load-u32 tmp 4))
         (return 0)))

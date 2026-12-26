@@ -22,9 +22,9 @@
     (struct-layout W7TbeSpan
       (slot_ptr u64) (data_ptr u64) (nbytes u64))
 
-    ;; Post-CSR backward sizing output (32 bytes).
+    ;; Post-CSR backward sizing output (16 bytes).
     (struct-layout W7TbeBwdPostOut
-      (work_elems i64) (psw_aliases_out i64) (ht_cap_seq i64) (grad_elems_seq i64))))
+      (work_elems i64) (psw_aliases_out i64))))
 
 ;; Overflow helpers, IEEE-754 f64/f32 hyperparameter checks, and backward pre/post validation.
 (def xa-w7tb-valid-src ()
@@ -109,7 +109,7 @@
             (return 5)))
         (return 0)))
 
-    ;; Post-CSR backward shape & sequential scratch validation: 0 ok, 6 size mismatch, -1 ABI err.
+    ;; Post-CSR backward shape validation: 0 ok, 6 size mismatch, -1 ABI err.
     (def w7_tbe_bwd_validate_post ((meta (slice u8)) (spans (slice u8)) (out (slice u8 mut))) -> i64
       (if (or (< (len meta) (sizeof W7TbeBwdMeta)) (slice-null? meta)
               (< (len spans) 168) (slice-null? spans)
@@ -136,18 +136,12 @@
                                     (or (!= (call-leaf w7tb_spans_overlap spans 6 0) 0)
                                         (!= (call-leaf w7tb_spans_overlap spans 6 1) 0)))
                              1
-                             0))
-               (cap_tot i64 (if (< annz trows) annz trows))
-               (ht_c i64 (call-leaf w7tb_ht_cap cap_tot))
-               (ge i64 (call-leaf ml_mul cap_tot dim)))
-          (if (< ge 0) (set! ht_c -1))
+                             0)))
           (field-put! W7TbeBwdPostOut work_elems out 0 we)
           (field-put! W7TbeBwdPostOut psw_aliases_out out 0 psw_al)
-          (field-put! W7TbeBwdPostOut ht_cap_seq out 0 ht_c)
-          (field-put! W7TbeBwdPostOut grad_elems_seq out 0 ge)
           (return 0))))))
 
-;; Open-addressing hash-table clear (hot Path B count & fused bag dedup loops stay inline in C).
+;; Open-addressing hash-table clear and Path B row ownership counts (SIMD pow2 count & fused bag dedup stay in C).
 (def xa-w7tb-dedup-src ()
   '(
     ;; Clears ht_keys[0..ht_cap) to -1 (0xFFFFFFFFFFFFFFFF); returns 0 ok / -1 ABI err.
@@ -159,7 +153,104 @@
         (while (< i ht_cap)
           (put-u64! ht_keys (shl i 3) -1)
           (set! i (+ i 1)))
-        (return 0)))))
+        (return 0)))
+
+    ;; Loads element i of an i64 (wide) or sign-extended i32 index array.
+    (def- w7tb_idx ((s (slice u8)) (wide i64) (i i64)) -> i64
+      (if (!= wide 0) (return (load-u64 s (shl i 3))))
+      (return (sar (shl (load-u32 s (shl i 2)) 32) 32)))
+
+    ;; Fast non-power-of-two ownership count for i32 indices using a single-division 64-bit ceiling reciprocal
+    ;; c = floor((2^64 - 1) / nt) + 1. For any 0 <= r < 2^32 and 3 <= nt <= 256 (non-pow2, so nt does not
+    ;; divide 2^64), x = r + (nt - tid) satisfies: x % nt == 0 iff ((x * c) mod 2^64) >> 48 == 0.
+    ;; Proof: c*nt = 2^64 + e with 1 <= e < nt; if x = q*nt then (x*c) mod 2^64 = q*e < x < 2^33 < 2^48,
+    ;; else c <= q*e + rem*c <= (q+1)*(nt-1) + 2^64 - c < 2^64 so ((x*c) mod 2^64) >= c >= 2^56.
+    ;; Falls back to urem when r >= 2^32.
+    (def- w7tb_count_mod32 ((idx (slice u8)) (base i64) (lo i64) (hi i64)
+                            (nt i64) (shift i64) (tid i64)) -> i64
+      (let ((k i64 lo) (count i64 0) (c i64 (+ (udiv -1 nt) 1)) (off i64 (- nt tid)))
+        (while (<= (+ k 2) hi)
+          (let* ((w i64 (load-u64 idx (shl k 2)))
+                 (r0 i64 (shr (+ base (sar (shl w 32) 32)) shift))
+                 (r1 i64 (shr (+ base (sar w 32)) shift)))
+            (if (= (shr (bit-or r0 r1) 32) 0)
+              (let ((m0 i64 (shr (- (shr (* (+ r0 off) c) 48) 1) 63))
+                    (m1 i64 (shr (- (shr (* (+ r1 off) c) 48) 1) 63)))
+                (set! count (+ count (+ m0 m1))))
+              (let ((o0 i64 (urem r0 nt))
+                    (o1 i64 (urem r1 nt)))
+                (set! count (+ count (+ (shr (- (bit-xor o0 tid) 1) 63)
+                                        (shr (- (bit-xor o1 tid) 1) 63)))))))
+          (set! k (+ k 2)))
+        (if (< k hi)
+          (let ((r0 i64 (shr (+ base (sar (shl (load-u32 idx (shl k 2)) 32) 32)) shift)))
+            (if (= (shr r0 32) 0)
+              (set! count (+ count (shr (- (shr (* (+ r0 off) c) 48) 1) 63)))
+              (set! count (+ count (shr (- (bit-xor (urem r0 nt) tid) 1) 63))))))
+        (return count)))
+
+    ;; Fast non-power-of-two ownership count for i64 indices (same 64-bit ceiling reciprocal, urem fallback >= 2^32).
+    (def- w7tb_count_mod64 ((idx (slice u8)) (base i64) (lo i64) (hi i64)
+                            (nt i64) (shift i64) (tid i64)) -> i64
+      (let ((k i64 lo) (count i64 0) (c i64 (+ (udiv -1 nt) 1)) (off i64 (- nt tid)))
+        (while (<= (+ k 2) hi)
+          (let* ((r0 i64 (shr (+ base (load-u64 idx (shl k 3))) shift))
+                 (r1 i64 (shr (+ base (load-u64 idx (shl (+ k 1) 3))) shift)))
+            (if (= (shr (bit-or r0 r1) 32) 0)
+              (let ((m0 i64 (shr (- (shr (* (+ r0 off) c) 48) 1) 63))
+                    (m1 i64 (shr (- (shr (* (+ r1 off) c) 48) 1) 63)))
+                (set! count (+ count (+ m0 m1))))
+              (let ((o0 i64 (urem r0 nt))
+                    (o1 i64 (urem r1 nt)))
+                (set! count (+ count (+ (shr (- (bit-xor o0 tid) 1) 63)
+                                        (shr (- (bit-xor o1 tid) 1) 63)))))))
+          (set! k (+ k 2)))
+        (if (< k hi)
+          (let ((r0 i64 (shr (+ base (load-u64 idx (shl k 3))) shift)))
+            (if (= (shr r0 32) 0)
+              (set! count (+ count (shr (- (shr (* (+ r0 off) c) 48) 1) 63)))
+              (set! count (+ count (shr (- (bit-xor (urem r0 nt) tid) 1) 63))))))
+        (return count)))
+
+    ;; Counts k in [lo, hi) whose row base + idx[k] belongs to worker tid, i.e. (row >> shift) % nt == tid.
+    ;; Ownership is random, so matches are added as (x - 1) >> 63 instead of branching.
+    (def- w7tb_count_run ((idx (slice u8)) (wide i64) (base i64) (lo i64) (hi i64)
+                          (nt i64) (shift i64) (tid i64)) -> i64
+      (let ((k i64 lo) (count i64 0) (mask i64 (- nt 1)))
+        (if (!= (bit-and nt mask) 0)
+          (if (!= wide 0)
+            (return (call-leaf w7tb_count_mod64 idx base lo hi nt shift tid))
+            (return (call-leaf w7tb_count_mod32 idx base lo hi nt shift tid))))
+        (if (!= wide 0)
+          (while (< k hi)
+            (let ((own i64 (bit-and (shr (+ base (load-u64 idx (shl k 3))) shift) mask)))
+              (set! count (+ count (shr (- (bit-xor own tid) 1) 63))))
+            (set! k (+ k 1)))
+          (while (< k hi)
+            (let* ((ix i64 (sar (shl (load-u32 idx (shl k 2)) 32) 32))
+                   (own i64 (bit-and (shr (+ base ix) shift) mask)))
+              (set! count (+ count (shr (- (bit-xor own tid) 1) 63))))
+            (set! k (+ k 1))))
+        (return count)))
+
+    ;; Counts the validated CSR indices that Path B worker tid owns. dtype_flags: bit0 ro, bit1 bo, bit2 idx are
+    ;; i64. Uses 12 flattened ABI words; returns the count, or -1 on a bad shape or a bag offset out of range.
+    (def w7_tbe_bwd_count_rows ((ro (slice u8)) (bo (slice u8)) (idx (slice u8)) (dtype_flags i64) (nb i64)
+                                (ntbl i64) (nt i64) (shift i64) (tid i64)) -> i64
+      (let* ((tb i64 (call-leaf ml_mul ntbl nb)) (rw i64 (bit-and dtype_flags 1))
+             (bw i64 (bit-and dtype_flags 2)) (iw i64 (bit-and dtype_flags 4)) (ti i64 0) (count i64 0))
+        (if (or (< tb 0) (< (len ro) 0) (< (len bo) 0) (< (len idx) 0) (<= nt 0) (> nt 256)
+                (u>= tid nt) (u> shift 63) (slice-null? ro) (slice-null? bo) (slice-null? idx)
+                (>= ntbl (shr (len ro) (if (= rw 0) 2 3))) (>= tb (shr (len bo) (if (= bw 0) 2 3))))
+          (return -1))
+        (while (< ti ntbl)
+          (let ((lo i64 (call-leaf w7tb_idx bo bw (* ti nb)))
+                (hi i64 (call-leaf w7tb_idx bo bw (* (+ ti 1) nb))))
+            (if (or (< lo 0) (< hi lo) (> hi (shr (len idx) (if (= iw 0) 2 3)))) (return -1))
+            (set! count (+ count (call-leaf w7tb_count_run idx iw (call-leaf w7tb_idx ro rw ti)
+                                            lo hi nt shift tid))))
+          (set! ti (+ ti 1)))
+        (return count)))))
 
 ;; O(T + E) descending 8-bit LSB radix table sort and Path A (table) / Path B (cyclic row-block) schedulers.
 (def xa-w7tb-sched-src ()

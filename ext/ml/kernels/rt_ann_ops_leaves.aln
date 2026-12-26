@@ -261,17 +261,21 @@
 ;; reads make a negative int32 larger than the legal count/level/id maximum.
 (def xa-ann-load-src ()
   '(
-    (def ann_levels ((levels (slice u8)) (n i64) (m i64) (entry i64) (top i64)
+    ;; Check every node level and the entry point, and lay out the upper link
+    ;; pool: rows[i] is the first row of node i and rows[n] their total.
+    (def ann_levels ((levels (slice u8)) (rows (ptr i64 mut)) (n i64) (m i64) (entry i64) (top i64)
                      (off i64) (bytes i64) (limit i64)) -> i64
-      (if (or (< n 0) (> n 2147483647) (< m 1) (> m 256) (!= (len levels) (shl n 2))
+      (if (or (< n 0) (> n 2147483647) (< m 1) (> m 256) (!= (len levels) (shl n 2)) (ptr-null? rows)
               (and (> n 0) (slice-null? levels))) (return 14))
       (let ((i i64 0) (high i64 0) (sum i64 0))
         (while (< i n)
           (let ((v i64 (load-u32 levels (shl i 2))))
             (if (> v 24) (return 14))
             (if (> v high) (set! high v))
+            (ptr-put-i64! rows i sum)
             (set! sum (+ sum v)))
           (set! i (+ i 1)))
+        (ptr-put-i64! rows n sum)
         (if (> n 0)
           (progn
             (if (or (!= high top) (< entry 0) (>= entry n)) (return 15))
@@ -281,38 +285,56 @@
           (return 16))
         (return 0)))
 
-    ;; Base links have one row per vertex. Upper links have one row per level
-    ;; of a single vertex; every target must participate at the same level.
-    (def ann_links ((levels (slice u8)) (links (slice u8)) (n i64) (rows i64) (m i64) (upper i64)) -> i64
-      (let ((err i64 (if (= upper 0) 17 19)) (i i64 0) (off i64 0))
-        (if (or (< n 0) (> n 2147483647) (< rows 0) (> rows 2147483647) (< m 1) (> m 512)
-                (!= (len levels) (shl n 2)) (!= (len links) (* rows (shl (+ m 1) 2)))
-                (and (> rows 0) (or (slice-null? levels) (slice-null? links)))) (return err))
+    ;; Check and canonicalize link rows of m + 1 words, zeroing the unused tail.
+    ;; Base links have one row per node. Upper links have one row per level of
+    ;; each node, laid out by ann_levels, and a target must reach that level.
+    (def ann_links ((first (ptr i64)) (links (ptr u32 mut)) (n i64) (rows i64) (m i64) (upper i64)) -> i64
+      (let ((err i64 (if (= upper 0) 17 19)) (i i64 0) (node i64 0) (off i64 0))
+        (if (or (< n 0) (> n 2147483647) (< rows 0) (> rows 51539607528) (< m 1) (> m 512) (ptr-null? links)
+                (and (= upper 0) (!= rows n))) (return err))
+        (if (!= upper 0)
+          (if (or (ptr-null? first) (!= rows (ptr-load-i64 first n))) (return err)))
         (while (< i rows)
-          (let ((count i64 (load-u32 links off)) (j i64 1))
+          (let ((count i64 (ptr-load-u32 links off)) (level i64 0) (j i64 1))
+            (if (!= upper 0)
+              (progn
+                (while (and (< node n) (>= i (ptr-load-i64 first (+ node 1)))) (set! node (+ node 1)))
+                (if (>= node n) (return err))
+                (set! level (- i (ptr-load-i64 first node)))))
             (if (> count m) (return err))
             (while (<= j count)
-              (let ((v i64 (load-u32 links (+ off (shl j 2)))))
+              (let ((v i64 (ptr-load-u32 links (+ off j))))
                 (if (>= v n) (return (+ err 1)))
                 (if (!= upper 0)
-                  (let ((level i64 (load-u32 levels (shl v 2))))
-                    (if (or (<= level i) (> level 24)) (return 20)))))
+                  (if (<= (- (ptr-load-i64 first (+ v 1)) (ptr-load-i64 first v)) level) (return 20))))
+              (set! j (+ j 1)))
+            (while (<= j m)
+              (ptr-put-u32! links (+ off j) 0)
               (set! j (+ j 1))))
-          (set! off (+ off (shl (+ m 1) 2))) (set! i (+ i 1)))
+          (set! off (+ (+ off m) 1)) (set! i (+ i 1)))
         (return 0)))
 
-    ;; Validate the LSIZ snapshot and scatter counts into zeroed RtAnnList
-    ;; records (stride 48, n at offset zero, pinned by C static assertions).
-    (def ann_list_sizes ((sizes (slice u8)) (lists (slice u8 mut)) (nl i64) (n i64) (blocks i64) (pq i64)) -> i64
-      (if (or (< nl 1) (> nl 1048576) (< n 0) (> n 2147483647) (slice-null? sizes) (slice-null? lists)
+    ;; Validate the LSIZ snapshot and wire RtAnnList records (stride 48, pinned
+    ;; by C static assertions) to consecutive rows of the file payloads: ids,
+    ;; then T16 blocks of codes (pq > 0) or d floats, then optional raw rows.
+    ;; Addresses are plain words. cap stays zero because the rows are borrowed.
+    (def ann_lists ((sizes (slice u8)) (lists (slice u8 mut)) (nl i64) (n i64) (blocks i64) (pq i64) (d i64)
+                    (ids i64) (main i64) (raw i64)) -> i64
+      (if (or (< nl 1) (> nl 1048576) (< n 0) (> n 2147483647) (< d 1) (> d 65536) (< pq 0) (> pq 256)
+              (slice-null? sizes) (slice-null? lists)
               (!= (len sizes) (shl nl 3)) (!= (len lists) (* nl 48))) (return 37))
-      (let ((i i64 0) (sum i64 0) (total i64 0))
+      (let ((i i64 0) (sum i64 0) (total i64 0) (r i64 0) (row i64 (if (= pq 0) (shl d 2) pq)))
         (while (< i nl)
           (let ((v i64 (load-u64 sizes (shl i 3))))
             (if (or (< v 0) (> v (- n sum))) (return 37))
-            (put-u64! lists (* i 48) v)
+            (put-u64! lists r v)
+            (put-u64! lists (+ r 8) 0)
+            (put-u64! lists (+ r 16) (if (= pq 0) (+ main (* (shl total 4) row)) 0))
+            (put-u64! lists (+ r 24) (if (= pq 0) 0 (+ main (* (shl total 4) row))))
+            (put-u64! lists (+ r 32) (if (= raw 0) 0 (+ raw (* sum (shl d 2)))))
+            (put-u64! lists (+ r 40) (+ ids (shl sum 3)))
             (set! sum (+ sum v)) (set! total (+ total (shr (+ v 15) 4))))
-          (set! i (+ i 1)))
+          (set! i (+ i 1)) (set! r (+ r 48)))
         (if (!= sum n) (return 48))
         (if (!= total blocks) (return (if (= pq 0) 46 41)))
         (return 0)))))

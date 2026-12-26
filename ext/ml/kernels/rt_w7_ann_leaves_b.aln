@@ -3,7 +3,7 @@
 ;;; Implements "ALIENANN" v1 persistence encoding (file header, 64-byte aligned section headers,
 ;;; trailer, HNSW LNKU / IVF block sizing, path validation), full fail-closed binary load
 ;;; validation (header, trailer, CRC32C match, section offsets, HNSW graph/level/link invariants,
-;;; IVF list sums, float32 finiteness, ID range & order checks, canonical link zero-padding),
+;;; IVF list sums, float32 finiteness, ID range & order checks),
 ;;; and complete RPC verb/token/option parsers and validators (ANN_CREATE, ANN_LOAD, ANN_TRAIN,
 ;;; ANN_ADD, ANN_SEARCH, ANN_EXPORT).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
@@ -497,26 +497,7 @@
           (set! rc (call-leaf w7ab_load_validate_hnsw buf hdr out_plan))
           (set! rc (call-leaf w7ab_load_validate_ivf buf hdr out_plan)))
         (if (= rc 0) (return 0))
-        (return rc)))
-
-    ;; Canonicalizes unused tail slots [cnt+1..maxm] to 0 in n consecutive (maxm+1)-word HNSW link rows.
-    (def w7_ann_hnsw_zero_loaded_links ((links (slice u8 mut)) (n i64) (maxm i64)) -> i64
-      (if (or (< n 0) (< maxm 0) (< (len links) 0)) (return -1))
-      (if (= n 0) (return 0))
-      (let* ((stride i64 (+ maxm 1))
-             (tot_w i64 (call-leaf ml_mul n stride)))
-        (if (or (< tot_w 0) (slice-null? links) (> tot_w (shr (len links) 2))) (return -1))
-        (let ((i i64 0))
-          (while (< i n)
-            (let* ((base i64 (* i stride))
-                   (cnt i64 (sar (shl (load-u32 links (shl base 2)) 32) 32)))
-              (if (or (< cnt 0) (> cnt maxm)) (return -1))
-              (let ((j i64 (+ cnt 1)))
-                (while (<= j maxm)
-                  (put-u32! links (shl (+ base j) 2) 0)
-                  (set! j (+ j 1)))))
-            (set! i (+ i 1)))
-          (return 0))))))
+        (return rc)))))
 
 ;; RPC verb matching, handle/int/option parsing, and dispatch validation for rt_ann_dispatch_impl.
 (def xa-w7ab-rpc-src ()

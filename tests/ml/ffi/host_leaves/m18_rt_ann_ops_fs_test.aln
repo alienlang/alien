@@ -74,27 +74,61 @@
 (def- metadata-driver () -> str
   (string-join
     (list
-      "(extern-c levels \"ann_levels\" ((p c-ptr) (sz i64) (n i64) (m i64) (e i64) (top i64) (off i64) (bytes i64) (lim i64)) -> i64)"
-      "(extern-c links \"ann_links\" ((p c-ptr) (sz i64) (lk c-ptr) (len i64) (n i64) (rows i64) (m i64) (upper i64)) -> i64)"
-      "(extern-c sizes \"ann_list_sizes\" ((p c-ptr) (sz i64) (o c-ptr) (len i64) (nl i64) (n i64) (blocks i64) (pq i64)) -> i64)"
+      "(extern-c levels \"ann_levels\""
+      "  ((p c-ptr) (sz i64) (rows c-ptr) (n i64) (m i64) (e i64) (top i64) (off i64) (bytes i64) (lim i64)) -> i64)"
+      "(extern-c links \"ann_links\" ((first c-ptr) (lk c-ptr) (n i64) (rows i64) (m i64) (upper i64)) -> i64)"
+      "(extern-c lists \"ann_lists\""
+      "  ((p c-ptr) (sz i64) (o c-ptr) (len i64) (nl i64) (n i64) (blocks i64) (pq i64)"
+      "   (d i64) (ids i64) (main i64) (raw i64)) -> i64)"
       "(extern-c capacity \"ann_visited_capacity\" ((cap i64) (n i64)) -> i64)"
       "(def- metadata! ((a int) (b int) (o int)) -> bool !ffi"
       "  (check \"growth\" (and (= (capacity 0 0) 0) (= (capacity 0 1025) 2048) (= (capacity 1 -1) -1)))"
-      "  (ffi-write-i32 a 0 1) (ffi-write-i32 a 4 0)"
-      "  (check \"levels\" (= (levels a 8 2 2 0 1 64 12 76) 0))"
-      "  (check \"wrong entry\" (= (levels a 8 2 2 1 1 64 12 76) 15))"
-      "  (check \"short links\" (= (levels a 8 2 2 0 1 64 12 75) 16))"
-      "  (ffi-write-i32 b 0 1) (ffi-write-i32 b 4 1)"
-      "  (check \"upper target too low\" (= (links a 8 b 12 2 1 2 1) 20))"
-      "  (ffi-write-i32 b 4 0) (check \"upper ok\" (= (links a 8 b 12 2 1 2 1) 0))"
-      "  (ffi-write-i32 b 0 -1) (check \"negative count\" (= (links a 8 b 24 2 2 2 0) 17))"
-      "  (ffi-write-i32 a 0 -1) (check \"negative level\" (= (levels a 8 2 2 0 1 64 12 76) 14))"
-      "  (ffi-write-i32 b 0 1) (check \"negative target level\" (= (links a 8 b 12 2 1 2 1) 20))"
-      "  (ffi-write-i64 a 0 17) (ffi-write-i64 a 8 1)"
-      "  (check \"sizes\" (and (= (sizes a 16 o 96 2 18 3 0) 0) (= (ffi-read-i64 o 0) 17) (= (ffi-read-i64 o 48) 1)))"
-      "  (check \"sum\" (= (sizes a 16 o 96 2 19 3 0) 48))"
-      "  (check \"bad blocks\" (= (sizes a 16 o 96 2 18 2 1) 41))"
-      "  (check \"oversize\" (= (sizes a 16 o 96 2 17 3 0) 37)))")
+      ;; Three nodes at levels 1, 0 and 2 own upper rows 0, none and 1..2 of a pool with m = 2.
+      "  (ffi-write-i32 a 0 1) (ffi-write-i32 a 4 0) (ffi-write-i32 a 8 2)"
+      "  (check \"levels\" (= (levels a 12 o 3 2 2 2 64 36 100) 0))"
+      "  (check \"row offsets\""
+      "    (and (= (ffi-read-i64 o 0) 0) (= (ffi-read-i64 o 8) 1)"
+      "         (= (ffi-read-i64 o 16) 1) (= (ffi-read-i64 o 24) 3)))"
+      "  (check \"wrong entry\" (= (levels a 12 o 3 2 0 2 64 36 100) 15))"
+      "  (check \"wrong top\" (= (levels a 12 o 3 2 2 3 64 36 100) 15))"
+      "  (check \"short links\" (= (levels a 12 o 3 2 2 2 64 36 99) 16))"
+      "  (check \"extent mismatch\" (= (levels a 12 o 3 2 2 2 64 24 100) 16))"
+      "  (check \"null rows\" (= (levels a 12 0 3 2 2 2 64 36 100) 14))"
+      "  (ffi-write-i32 a 8 24) (check \"top level\" (= (levels a 12 o 3 2 2 24 64 300 364) 0))"
+      "  (ffi-write-i32 a 8 25) (check \"level past top\" (= (levels a 12 o 3 2 2 25 64 312 376) 14))"
+      "  (ffi-write-i32 a 8 2) (check \"levels again\" (= (levels a 12 o 3 2 2 2 64 36 100) 0))"
+      "  (fill-bytes b 255 40) (ffi-write-i32 b 0 1) (ffi-write-i32 b 4 2)"
+      "  (ffi-write-i32 b 12 0) (ffi-write-i32 b 24 0)"
+      "  (check \"upper ok\" (= (links o b 3 3 2 1) 0))"
+      "  (check \"upper tails zeroed\""
+      "    (and (= (ffi-read-i32 b 4) 2) (= (ffi-read-i32 b 8) 0) (= (ffi-read-i64 b 16) 0)"
+      "         (= (ffi-read-i64 b 28) 0) (= (ffi-read-i32 b 36) -1)))"
+      "  (ffi-write-i32 b 4 1) (check \"upper target too low\" (= (links o b 3 3 2 1) 20)) (ffi-write-i32 b 4 2)"
+      "  (ffi-write-i32 b 24 1)"
+      "  (check \"level 2 target reaches level 1\" (= (links o b 3 3 2 1) 20)) (ffi-write-i32 b 28 2)"
+      "  (check \"level 2 self target\" (= (links o b 3 3 2 1) 0))"
+      "  (ffi-write-i32 b 24 3) (check \"upper count\" (= (links o b 3 3 2 1) 19))"
+      "  (check \"row without a node\" (= (links o b 3 4 2 1) 19)) (check \"null first\" (= (links 0 b 3 3 2 1) 19))"
+      "  (check \"short upper rows\" (= (links o b 3 2 2 1) 19))"
+      "  (ffi-write-i32 b 0 -1) (check \"negative count\" (= (links 0 b 3 3 2 0) 17))"
+      "  (ffi-write-i32 b 0 1) (ffi-write-i32 b 4 3)"
+      "  (check \"base target\" (= (links 0 b 3 3 2 0) 18)) (check \"base rows\" (= (links 0 b 3 2 2 0) 17))"
+      "  (ffi-write-i32 a 0 -1) (check \"negative level\" (= (levels a 12 o 3 2 2 2 64 36 100) 14))"
+      "  (ffi-write-i64 a 0 17) (ffi-write-i64 a 8 0) (ffi-write-i64 a 16 1) (fill-bytes o 255 144)"
+      "  (check \"float lists\" (= (lists a 24 o 144 3 18 3 0 4 1000 2000 0) 0))"
+      "  (check \"list 0\""
+      "    (and (= (ffi-read-i64 o 0) 17) (= (ffi-read-i64 o 8) 0) (= (ffi-read-i64 o 16) 2000)"
+      "         (= (ffi-read-i64 o 24) 0) (= (ffi-read-i64 o 32) 0) (= (ffi-read-i64 o 40) 1000)))"
+      "  (check \"list 2\" (and (= (ffi-read-i64 o 96) 1) (= (ffi-read-i64 o 112) 2512) (= (ffi-read-i64 o 136) 1136)))"
+      "  (check \"code lists\" (= (lists a 24 o 144 3 18 3 2 4 1000 2000 9000) 0))"
+      "  (check \"code list 2\""
+      "    (and (= (ffi-read-i64 o 112) 0) (= (ffi-read-i64 o 120) 2064)"
+      "         (= (ffi-read-i64 o 128) 9272) (= (ffi-read-i64 o 136) 1136)))"
+      "  (check \"sum\" (= (lists a 24 o 144 3 19 3 0 4 1 1 0) 48))"
+      "  (check \"bad vector blocks\" (= (lists a 24 o 144 3 18 2 0 4 1 1 0) 46))"
+      "  (check \"bad code blocks\" (= (lists a 24 o 144 3 18 2 1 4 1 1 0) 41))"
+      "  (check \"oversize\" (= (lists a 24 o 144 3 17 3 0 4 1 1 0) 37))"
+      "  (check \"short records\" (= (lists a 24 o 96 3 18 3 0 4 1 1 0) 37)))")
     "\n"))
 
 ;; Partial T16 and ADC blocks, ordered splits and non-finite residuals.
@@ -206,7 +240,7 @@
                       (hidden-symbol? lines "ann_visited_capacity" darwin)
                       (hidden-symbol? lines "ann_levels" darwin)
                       (hidden-symbol? lines "ann_links" darwin)
-                      (hidden-symbol? lines "ann_list_sizes" darwin)
+                      (hidden-symbol? lines "ann_lists" darwin)
                       (hidden-symbol? lines "ann_append_t16" darwin)))))))
 
 ;; Compile the real auto-discovered module in isolation, never the daemon or a cached archive.

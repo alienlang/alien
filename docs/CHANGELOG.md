@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **CPU ANN and embedding tables:** Move index and scratch planning to Typed Alien-S, bound HNSW result
+  selection by the requested top-k, and report allocated upper-link capacity in `ANN_INFO`.
 - **TP4 OpenAI server tail latency:** Idle wake now coalesces concurrent HTTP arrivals for up to 12 ms before the
   first step, so a 32-client burst triggers the ITL guard. Decode steps, including the first after prefill, start
   at most 4 submits. A drain may handle one message for progress, then checks the 2 ms deadline again after each
