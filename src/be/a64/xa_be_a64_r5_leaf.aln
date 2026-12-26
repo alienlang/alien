@@ -924,7 +924,32 @@
            nil)))
       (t nil))))
 
-;; Fold CFG-dead `ubfm`/`sbfm` shift + ALU/cmp/tst/`and-bm`/`sbfm` or 3-insn `lsr+lsl+orr` -> `ror-i64`.
+;; Fold two chained constant shifts (`lsr/asr+lsl #k -> and-bm`, `lsl+lsr/asr -> ubfx/sbfx`, or same-direction combine).
+(def- xa-be-a64-pp-fold-shift2 (sk d rn i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p)
+  (let ((sk1 (xa-be-a64-peep-shift-kind i1)))
+    (if (or (null sk1) (not (equal (nth 2 i1) d)) (not (fx< (nth 1 i1) 31)))
+      nil
+      (let ((k0 (car sk)) (sh0 (cdr sk)) (k1 (car sk1)) (sh1 (cdr sk1)) (dst (nth 1 i1)))
+        (if (or (fx< sh0 1) (fx< sh1 1)
+                (not (or (equal dst d)
+                         (xa-be-a64-pp-dead-after-p d tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32))))
+          nil
+          (cond
+            ((and (or (eq k0 'lsr) (eq k0 'asr)) (eq k1 'lsl) (fx= sh0 sh1))
+             (xa-cl5 'and-bm dst rn (fx- 64 sh0) (fx- 63 sh0) tail))
+            ((and (eq k0 'lsl) (or (eq k1 'lsr) (eq k1 'asr)) (fx>= sh1 sh0))
+             (xa-cl5 (if (eq k1 'asr) 'sbfm 'ubfm) dst rn (fx- sh1 sh0) (fx- 63 sh0) tail))
+            ((and (eq k0 'lsl) (eq k1 'lsl))
+             (let ((ks (fx+ sh0 sh1)))
+               (if (fx<= ks 63) (xa-cl5 'ubfm dst rn (fx- 64 ks) (fx- 63 ks) tail) (xa-cl4 'movz dst 0 0 tail))))
+            ((and (eq k0 'lsr) (eq k1 'lsr))
+             (let ((ks (fx+ sh0 sh1)))
+               (if (fx<= ks 63) (xa-cl5 'ubfm dst rn ks 63 tail) (xa-cl4 'movz dst 0 0 tail))))
+            ((and (eq k0 'asr) (eq k1 'asr))
+             (xa-cl5 'sbfm dst rn (if (fx> (fx+ sh0 sh1) 63) 63 (fx+ sh0 sh1)) 63 tail))
+            (t nil)))))))
+
+;; Fold CFG-dead `ubfm`/`sbfm` shift + shift/ALU/cmp/tst/`and-bm`/`sbfm` or 3-insn `lsr+lsl+orr` -> `ror-i64`.
 (def- xa-be-a64-pp-fold-shift (ins i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p)
   (let* ((d (nth 1 ins)) (rn (nth 2 ins)) (op1 (car i1)) (sk (xa-be-a64-peep-shift-kind ins)))
     (cond
@@ -958,6 +983,10 @@
             (equal (nth 2 i1) d) (equal (nth 3 i1) 0) (fx<= (fx+ (cdr sk) (nth 4 i1)) 63) (fx< (nth 1 i1) 31)
             (or (equal (nth 1 i1) d) (xa-be-a64-pp-dead-after-p d tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))
        (xa-cl5 'sbfm (nth 1 i1) rn (cdr sk) (fx+ (cdr sk) (nth 4 i1)) tail))
+      ;; 2-shift combine (`lsr/asr+lsl #k -> and-bm`, `lsl+lsr/asr -> ubfx/sbfx`, `lsl+lsl`, `lsr+lsr`, `asr+asr`).
+      ((and (or (eq op1 'ubfm) (eq op1 'sbfm))
+            (not (null (xa-be-a64-pp-fold-shift2 sk d rn i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))))
+       (xa-be-a64-pp-fold-shift2 sk d rn i1 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))
       ;; `shift` + `cmp-r`
       ((and (eq op1 'cmp-r) (equal (nth 2 i1) d) (not (equal (nth 1 i1) d)) (fx< (nth 1 i1) 31)
             (xa-be-a64-pp-dead-after-p d tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32))
@@ -1818,6 +1847,10 @@
 (def xa-be-a64-lh-regoff-st-p (op)
   (case op ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq) t) (else nil)))
 
+;; True when `op` is a GPR register-offset store whose value operand `rt` is a GPR (not FPR/NEON).
+(def xa-be-a64-lh-gpr-regoff-st-p (op)
+  (case op ((str-rx str-rw str-rh str-rb) t) (else nil)))
+
 ;; Local jump target of any direct branch (`b`/`b-far` and every conditional or `-far` form), or nil.
 ;; Unlike `xa-be-a64-peep-br-tgt`, unconditional jumps count, so a cold path re-entering a loop is seen.
 (def xa-be-a64-lh-jmp-tgt (ins)
@@ -1979,7 +2012,7 @@
   (let ((nx (vec-ref v rp)))
     (and (xa-be-a64-lh-regoff-op-p (car nx))
          (equal (nth 2 nx) 16) (not (equal (nth 3 nx) 16))
-         (or (not (xa-be-a64-lh-regoff-st-p (car nx))) (not (equal (nth 1 nx) 16)))
+         (or (not (xa-be-a64-lh-gpr-regoff-st-p (car nx))) (not (equal (nth 1 nx) 16)))
          (or (and (case (car nx) ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx) t) (else nil))
                   (equal (nth 1 nx) 16))
              (let* ((p2 (fx+ rp 1))
@@ -2272,7 +2305,7 @@
                                 (let ((nx (vec-ref v (fx+ i 1))))
                                   (and (xa-be-a64-lh-regoff-op-p (car nx))
                                        (equal (nth 2 nx) 16) (not (equal (nth 3 nx) 16))
-                                       (or (not (xa-be-a64-lh-regoff-st-p (car nx))) (not (equal (nth 1 nx) 16)))))
+                                       (or (not (xa-be-a64-lh-gpr-regoff-st-p (car nx))) (not (equal (nth 1 nx) 16)))))
                                 (let* ((p2 (fx+ i 2))
                                        (e2 (if (fx< (fx+ p2 130) n) (fx+ p2 130) n))
                                        (t16 (xa-air-opt-lv-vec-to-list v p2 e2 nil)))

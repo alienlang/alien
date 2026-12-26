@@ -2401,7 +2401,7 @@
          (xa-be-a64-wave2-selftest))))
 
 ;; Selftest helper: run `xa-be-a64-pp-hoist-base-off` on `ir` with fresh liveness, returning the rewrite or nil if unchanged.
-(def- xa-be-a64-lh-selftest-run (ir)
+(def xa-be-a64-lh-selftest-run (ir)
   (let* ((sp (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477630463 477626369 nil nil nil (map) nil))
          (lin (xa-be-a64-peep-live-solve (nth 0 sp) (nth 1 sp) (map) 477626369 nil 8))
          (rw (xa-be-a64-pp-hoist-base-off ir (nth 1 sp) lin nil nil nil)))
