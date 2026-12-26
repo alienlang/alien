@@ -161,11 +161,12 @@
                    (progn (print-err (cat "[FAIL] interlock tamper gate: rc=" (str (at tr 0)))) 1))))
         (fx+ (fx+ f1 f1b) f2)))))
 
-;; Verify one zero-drift `alien-lean --import-prelude` extraction matches `checked-in` byte-for-byte.
-(def- check-extract-drift ((src str) (mod-name str) (roots str) (checked-in str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+;; Verify one zero-drift `alien-lean --import-prelude` (optionally `--typed`) extraction matches `checked-in` byte-for-byte.
+(def- check-extract-drift ((src str) (mod-name str) (roots str) (checked-in str) (typed bool) (work str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((tmp (cat work "/" mod-name ".lean"))
-         (r (sh/exec-cmd (list "build/alien-lean" "--import-prelude" "--file" src
-                               "--module" mod-name "--roots" roots "--out" tmp) "")))
+         (argv (append (list "build/alien-lean") (if typed (list "--typed") nil)
+                       (list "--import-prelude" "--file" src "--module" mod-name "--roots" roots "--out" tmp)))
+         (r (sh/exec-cmd argv "")))
     (cond
       ((not (fx= (at r 0) 0))
        (progn (print-err (cat "[FAIL] alien-lean extract " mod-name ":\n" (at r 1) (at r 2))) 1))
@@ -201,10 +202,85 @@
       0
       (progn (print-err (cat "[FAIL] lean -DwarningAsError=true " src ":\n" (at r 1) (at r 2))) 1))))
 
-;; Compile AlienPrelude + InterlockFsm + all 4 extracted modules with `-DwarningAsError=true`,
-;; then audit both InterlockFsm.lean and EmbeddedKitProofs.lean via `run_verify.aln --verify-acr-file`
-;; and verify all 16 theorem axiom lines.
-(def- check-kit-lean ((proof-file str) (work str) (req-lean bool)) -> i64 (!io !fs-ro !fs !exec)
+;; Verify that `run_verify.aln --verify-acr-file` rejects a forbidden import in `EmbeddedKitNativeBridges.lean`.
+(def- check-native-bridges-forbidden-import ((ol str) (src str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((bdir (cat work "/bad_bridge_import"))
+         (_m (sh/exec-cmd (list "mkdir" "-p" bdir) ""))
+         (bad-src (cat bdir "/EmbeddedKitNativeBridges.lean"))
+         (orig (read-file src))
+         (_w (write-file bad-src (cat "import Std\n" orig)))
+         (r (sh/exec-env (list (cons "LEAN_PATH" ol))
+                         (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                               "--verify-acr-file" bad-src) ""))
+         (out (cat (at r 1) "\n" (at r 2))))
+    (if (and (not (fx= (at r 0) 0)) (s/contains out "Std"))
+      (progn (print "[PASS] embedded kit native bridges negative test: forbidden `import Std` rejected by --verify-acr-file") 0)
+      (progn (print-err (cat "[FAIL] embedded kit native bridges negative test: rc=" (str (at r 0)) "\n" out)) 1))))
+
+;; Audit all 6 generated `AlienNative.*_aval_bridge` theorems in a temporary Lean file against the strict axiom allowlist.
+(def- check-generated-aval-bridges ((lean-path str) (ol str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((generated (list "Crc8FrameExtracted.AlienNative.crc8_bit_aval_bridge"
+                          "Crc8FrameExtracted.AlienNative.replay_window_accept_aval_bridge"
+                          "DspSignalExtracted.AlienNative.dsp_ema_step_aval_bridge"
+                          "DspSignalExtracted.AlienNative.dsp_clamp_aval_bridge"
+                          "InterlockExtracted.AlienNative.interlock_pack_aval_bridge"
+                          "InterlockExtracted.AlienNative.interlock_is_safe_aval_bridge"))
+         (chk-src (cat work "/CheckGeneratedAValBridges.lean"))
+         (body (cat "import Crc8FrameExtracted\n"
+                    "import DspSignalExtracted\n"
+                    "import InterlockExtracted\n"
+                    "#print axioms Crc8FrameExtracted.AlienNative.crc8_bit_aval_bridge\n"
+                    "#print axioms Crc8FrameExtracted.AlienNative.replay_window_accept_aval_bridge\n"
+                    "#print axioms DspSignalExtracted.AlienNative.dsp_ema_step_aval_bridge\n"
+                    "#print axioms DspSignalExtracted.AlienNative.dsp_clamp_aval_bridge\n"
+                    "#print axioms InterlockExtracted.AlienNative.interlock_pack_aval_bridge\n"
+                    "#print axioms InterlockExtracted.AlienNative.interlock_is_safe_aval_bridge\n"))
+         (_w (write-file chk-src body))
+         (r (sh/exec-env (list (cons "LEAN_PATH" ol)) (list lean-path "-DwarningAsError=true" chk-src) ""))
+         (out (cat (at r 1) "\n" (at r 2)))
+         (lines (s/split-lines (s/replace-all out ",\n " ", ")))
+         (miss (check-required-theorems lines generated)))
+    (if (and (fx= (at r 0) 0) (equal miss ""))
+      0
+      (progn (print-err (cat "[FAIL] embedded kit generated AVal bridges: missing/bad=" miss "\n" out)) 1))))
+
+;; Require all 11 native-to-Int proofs via canonical `--verify-acr-file`, all 6 generated AVal bridges,
+;; and rejection of a forbidden import (`import Std`).
+(def- check-native-bridges ((lean-path str) (ol str) (src str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((names (list "EmbeddedKitNativeBridges.crc8_bit_native_eq"
+                      "EmbeddedKitNativeBridges.crc8_byte_native_eq"
+                      "EmbeddedKitNativeBridges.crc8_hdr24_native_eq"
+                      "EmbeddedKitNativeBridges.frame_pack_hdr_native_eq"
+                      "EmbeddedKitNativeBridges.frame_verify_hdr_native_eq"
+                      "EmbeddedKitNativeBridges.replay_window_accept_native_eq"
+                      "EmbeddedKitNativeBridges.interlock_pack_native_eq"
+                      "EmbeddedKitNativeBridges.interlock_step_native_eq"
+                      "EmbeddedKitNativeBridges.interlock_is_safe_native_eq"
+                      "EmbeddedKitNativeBridges.dsp_ema_step_native_eq"
+                      "EmbeddedKitNativeBridges.dsp_clamp_native_eq"))
+         (vr (sh/exec-env (list (cons "LEAN_PATH" ol))
+                          (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                                "--verify-acr-file" src) ""))
+         (r (sh/exec-env (list (cons "LEAN_PATH" ol)) (list lean-path "-DwarningAsError=true" src) ""))
+         (out (cat (at r 1) "\n" (at r 2)))
+         (lines (s/split-lines (s/replace-all out ",\n " ", ")))
+         (miss (check-required-theorems lines names))
+         (fg (if (and (fx= (at vr 0) 0) (fx= (at r 0) 0) (equal miss ""))
+               (check-generated-aval-bridges lean-path ol work)
+               1)))
+    (if (and (fx= (at vr 0) 0) (fx= (at r 0) 0) (equal miss "") (fx= fg 0))
+      (progn
+        (print "[PASS] embedded kit native Lean bridges: 11/11 native-to-Int (--verify-acr-file), 6/6 generated AVal (strict axiom allowlist)")
+        (check-native-bridges-forbidden-import ol src work))
+      (progn
+        (print-err (cat "[FAIL] embedded kit native Lean bridges: vr=" (str (at vr 0))
+                        " lr=" (str (at r 0)) " fg=" (str fg) " missing/bad=" miss "\n"
+                        (at vr 1) (at vr 2) "\n" out))
+        1))))
+
+;; Compile both preludes, the FSM spec and all 4 extracted modules with `-DwarningAsError=true`,
+;; then audit the original Lean claims and native bridges.
+(def- check-kit-lean ((proof-file str) (bridge-file str) (work str) (req-lean bool)) -> i64 (!io !fs-ro !fs !exec)
   (let ((lean-path (sh/which "lean")))
     (cond
       ((null lean-path)
@@ -215,7 +291,8 @@
        (let* ((ol (cat work "/olean"))
               (_m (sh/exec-cmd (list "mkdir" "-p" ol) ""))
               (c0 (compile-olean-wae lean-path ol "bench/verify/AlienPrelude.lean" (cat ol "/AlienPrelude.olean")))
-              (c1 (if (fx= c0 0) (compile-olean-wae lean-path ol "bench/verify/interlock/InterlockFsm.lean" (cat ol "/InterlockFsm.olean")) 1))
+              (c0t (if (fx= c0 0) (compile-olean-wae lean-path ol "bench/verify/AlienTypedPrelude.lean" (cat ol "/AlienTypedPrelude.olean")) 1))
+              (c1 (if (fx= c0t 0) (compile-olean-wae lean-path ol "bench/verify/interlock/InterlockFsm.lean" (cat ol "/InterlockFsm.olean")) 1))
               (c2 (if (fx= c1 0) (compile-olean-wae lean-path ol "bench/verify/interlock/DspSignalExtracted.lean" (cat ol "/DspSignalExtracted.olean")) 1))
               (c3 (if (fx= c2 0) (compile-olean-wae lean-path ol "bench/verify/interlock/InterlockExtracted.lean" (cat ol "/InterlockExtracted.olean")) 1))
               (c4 (if (fx= c3 0) (compile-olean-wae lean-path ol "bench/verify/interlock/Crc8FrameExtracted.lean" (cat ol "/Crc8FrameExtracted.olean")) 1))
@@ -234,7 +311,9 @@
                   (lout (s/replace-all lout0 ",\n " ", "))
                   (miss (check-required-theorems (s/split-lines lout) (required-kit-theorems))))
              (if (and (fx= (at vr 0) 0) (fx= (at vr0 0) 0) (fx= (at lr 0) 0) (equal miss ""))
-               (progn (print "[PASS] embedded kit zero-drift lean 4: 16/16 theorems proved (-DwarningAsError=true all 7 modules + run_verify --verify-acr-file)") 0)
+               (progn
+                 (print "[PASS] embedded kit zero-drift lean 4: 16/16 theorems proved (-DwarningAsError=true + run_verify --verify-acr-file)")
+                 (check-native-bridges lean-path ol bridge-file work))
                (progn
                  (print-err (cat "[FAIL] embedded kit lean 4: vr=" (str (at vr 0)) " vr0=" (str (at vr0 0))
                                  " lr=" (str (at lr 0)) " missing/bad=" miss "\n"
@@ -254,9 +333,10 @@
          (req-lean (not (null (member "--require-lean" args))))
          (lean-file "bench/verify/interlock/InterlockFsm.lean")
          (kit-proof "bench/verify/interlock/EmbeddedKitProofs.lean")
+         (bridge-file "bench/verify/interlock/EmbeddedKitNativeBridges.lean")
          (aln-file "bench/verify/interlock/interlock_fsm.aln")
          (lines (s/split-lines (read-file lean-file)))
-         (all-lean (list lean-file kit-proof
+         (all-lean (list lean-file kit-proof bridge-file
                          "bench/verify/interlock/DspSignalExtracted.lean"
                          "bench/verify/interlock/InterlockExtracted.lean"
                          "bench/verify/interlock/Crc8FrameExtracted.lean"
@@ -267,22 +347,22 @@
                          "ofReduceBool" "trustCompiler" "unsafe" "partial" "implemented_by" "extern"))
          (f0 (if (has-bad-token clean bad-toks)
                (progn (print-err "[FAIL] interlock static audit: forbidden token found") 1)
-               (progn (print "[PASS] interlock static audit: 0 sorry/admit/axiom/escape-hatches across 6 Lean files") 0)))
+               (progn (print "[PASS] interlock static audit: 0 sorry/admit/axiom/escape-hatches across 7 Lean files") 0)))
          (f1 (check-lean lean-file req-lean))
          (work (sh/mktemp-dir "alien-interlock-"))
          (f2 (check-binary aln-file lean-table work))
          (f3a (check-extract-drift "examples/wasm_embedded/dsp_signal.aln" "DspSignalExtracted"
                 "dsp-ema-step,dsp-clamp"
-                "bench/verify/interlock/DspSignalExtracted.lean" work))
+                "bench/verify/interlock/DspSignalExtracted.lean" t work))
          (f3b (check-extract-drift "examples/wasm_embedded/interlock_fsm.aln" "InterlockExtracted"
                 "interlock-pack,interlock-step,interlock-is-safe"
-                "bench/verify/interlock/InterlockExtracted.lean" work))
+                "bench/verify/interlock/InterlockExtracted.lean" t work))
          (f3c (check-extract-drift "examples/wasm_embedded/crc8_frame.aln" "Crc8FrameExtracted"
                 "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept"
-                "bench/verify/interlock/Crc8FrameExtracted.lean" work))
+                "bench/verify/interlock/Crc8FrameExtracted.lean" t work))
          (f3d (check-extract-drift "examples/wasm_embedded/power_budget.aln" "PowerBudgetExtracted"
                 "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit"
-                "bench/verify/interlock/PowerBudgetExtracted.lean" work))
-         (f4 (check-kit-lean kit-proof work req-lean))
+                "bench/verify/interlock/PowerBudgetExtracted.lean" nil work))
+         (f4 (check-kit-lean kit-proof bridge-file work req-lean))
          (_ (sh/rm-rf work)))
     (if (fx= (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f4)) (fx+ (fx+ f3a f3b) (fx+ f3c f3d))) 0) 0 1)))

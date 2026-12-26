@@ -5099,10 +5099,11 @@ test-os-uk-web: build/alien build/alien-compiler build/alien-ir-verify build/ali
 	./build/alien-run --lib-dir lib tests/os/run_os_uk_web_test.aln --require-kvm
 
 # Verify the generic hardware sensor-interlock FSM Lean 4 proof (bench/verify/interlock/InterlockFsm.lean),
-# zero-drift alien-lean extracted proofs for all 4 embedded reference modules (bench/verify/interlock/EmbeddedKitProofs.lean),
+# zero-drift extracted proofs and native bridges for the embedded reference kit,
 # and compiled-binary equivalence + SHA-256 tamper detection (bench/verify/interlock/interlock_fsm.aln).
 verify-interlock: build/alien-compiler build/alien build/alien-run build/alien-lean \
 	bench/verify/interlock/InterlockFsm.lean bench/verify/interlock/EmbeddedKitProofs.lean \
+	bench/verify/interlock/EmbeddedKitNativeBridges.lean bench/verify/AlienTypedPrelude.lean \
 	bench/verify/interlock/DspSignalExtracted.lean bench/verify/interlock/InterlockExtracted.lean \
 	bench/verify/interlock/Crc8FrameExtracted.lean bench/verify/interlock/PowerBudgetExtracted.lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \

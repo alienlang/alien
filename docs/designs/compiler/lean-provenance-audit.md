@@ -74,7 +74,7 @@ Typed Alien-S files may end in `.als`. Every rule treats them like `.aln` files.
 - **Shipped:** `.aln` files under `src/`, `ext/` and `tools/`, and a module under `lib/` that shipped code imports or that is public library API for users. The `*_checked` codecs, `f32_math.aln` and the `lib/db/` feature modules are public API.
 - **Public API that no other shipped module imports** still ships, but say so: tests may import it, but a proof over it covers nothing that Alien itself runs. The audit counts these files, and the count is in the [verification inventory](../../verification-and-security.md#complete-lean-4-verification-inventory).
 - **Not shipped:** `bench/`, `tests/`, fixtures, self-tests and spec mirrors.
-- **Not shipped: `examples/`.** An example shows how to use Alien. Users copy it, but no release package contains it. That holds for deployed examples such as the playground too. A proof over an example detects regressions in that example only. The files are listed under [Proofs over Code That Does Not Ship](#proofs-over-code-that-does-not-ship-26).
+- **Not shipped: `examples/`.** An example shows how to use Alien. Users copy it, but no release package contains it. That holds for deployed examples such as the playground too. A proof over an example detects regressions in that example only. The files are listed under [Proofs over Code That Does Not Ship](#proofs-over-code-that-does-not-ship-27).
 - **Not shipped: reference models, mirrors and proof kernels, wherever they live.** Some modules under `lib/` restate or model other code so that `alien-lean` can extract it, and no other shipped module imports them. Changing the code they restate does not change them. The checker lists them in `mirror-manifest`. Drop a line there once shipped code imports the module.
 
 ### Ratchet
@@ -159,17 +159,17 @@ Lean can show that a statement never reaches extracted code, but not that a stat
 
 ## Snapshot Inventory Summary
 
-- **Current `--provenance-audit` snapshot:** `477` files. Print it with `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when one of these three lines is stale.
-  - `166` generated: `110` `extracted-typed`, `46` `extracted-boxed`, `10` preludes and certificates. `2` support libraries. `14` negative fixtures.
-  - `295` proof files: `145` `proof-of-extracted`, `26` `proof-of-unshipped`, `5` `pinned-model`, `117` `design-model-only`, `2` support proofs. None is untagged or invalid. The counts include files that still use the older names.
+- **Current `--provenance-audit` snapshot:** `478` files. Print it with `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when one of these three lines is stale.
+  - `166` generated: `113` `extracted-typed`, `43` `extracted-boxed`, `10` preludes and certificates. `2` support libraries. `14` negative fixtures.
+  - `296` proof files: `145` `proof-of-extracted`, `27` `proof-of-unshipped`, `5` `pinned-model`, `117` `design-model-only`, `2` support proofs. None is untagged or invalid. The counts include files that still use the older names.
   - The two support proofs are `bench/verify/os/net/AlienOsWlCert.lean` and `bench/verify/vault/AlienOsVaultCert.lean`. They check demo policies that are copied by hand, have a `support:*` role, and are not counted as bound.
 - **Theorem counts by class** live in the [verification inventory](../../verification-and-security.md#complete-lean-4-verification-inventory). The same audit fails when they are stale.
-- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 479 Lean files, including the U64
-  benchmark and diffusion driver outside those two trees. This structural audit records 182 quarantined
+- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 480 Lean files, including the U64
+  benchmark and diffusion driver outside those two trees. This structural audit records 183 quarantined
   extracts, 187 support files and 110 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
-  It reports 20 resource overrides across 13 files.
+  It reports 11 resource overrides across 7 files.
 - **[Extraction manifest](../../../bench/verify/check-lean-extraction.aln)**: `--check-manifest` reports
-  155 checks covering all registered extraction targets.
+  170 checks covering all registered extraction targets.
 - **AlienOS `--typed` Extracted Proof Migration (Waves 1 & 2)**:
   - **Wave 1** added 3 `--typed` generated modules (`OsRefKernelTypedExtracted.lean`, `OsSpecTypedExtracted.lean`, `OsFsFlashJournalTypedExtracted.lean`; 36 generated public theorems) and 3 `-- @alien-proof: extracted` suites (`OsRefKernelTypedProofs` `RK1..RK13`, `OsSpecTypedProofs` `OSP1..OSP15`, `OsFsFlashJournalTypedProofs` `FJE1..FJE15`; 79 public / 136 total), plus fixed `OsAccessSafety.lean`'s `[AValModel]` synthesis.
   - **Wave 2** added 4 `--typed` generated modules (`OsFsWireTypedExtracted.lean`, `OsBootKeystoreTypedExtracted.lean`, `OsIpcCapTypedExtracted.lean`, `OsNetHardeningTypedExtracted.lean`; 136 auto `*_aval_bridge` theorems) and 4 `-- @alien-proof: extracted` suites (`OsFsWireTypedProofs` `FSW1..FSW14`, `OsBootKeystoreTypedProofs` `BK1..BK15`, `OsIpcCapTypedProofs` `IC1..IC15`, `OsNetHardeningTypedProofs` `NHT1..NHT14`; 194 public / 309 total, `0 sorry`, 100% `#print axioms` audited).
@@ -180,7 +180,7 @@ Lean can show that a statement never reaches extracted code, but not that a stat
 
 ## Extracted Proof Files in the Baseline Breakdown (103)
 
-The original baseline's extracted proofs plus the 7 AlienOS `--typed` suites. All of them are tagged. This list records which module each proof imports, not its class: see [mixed files](#mixed-files-12) and [proofs over code that does not ship](#proofs-over-code-that-does-not-ship-26). Entries read proof file (imported extracted module), with the extraction check per group.
+The original baseline's extracted proofs plus the 7 AlienOS `--typed` suites. All of them are tagged. This list records which module each proof imports, not its class: see [mixed files](#mixed-files-12) and [proofs over code that does not ship](#proofs-over-code-that-does-not-ship-27). Entries read proof file (imported extracted module), with the extraction check per group.
 
 - **Core/ACR & Compiler** (10 files)
   - `bench/verify/alien_proofs.lean` (`alien_extracted`); check: [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln) (live `alien-lean` Workload 5 extraction)
@@ -259,13 +259,14 @@ These files hold theorems over extracted code beside theorems about hand-written
 - `bench/verify/os/net/OsNetWlV4CompSafety.lean`: 18 `VLT_BLE_*` and `BOOT_WL4_*` theorems over models of `lib/os/vault_ble_bridge.aln` and `lib/os/boot_mods/boot_wl_v4_policy.aln`. Its header still says `extracted`.
 - `bench/verify/os/OsCapstoneBridge.lean`: 7 theorems over `a64FloorSelect`, `A64DomSlot` and policy tables. Its header still says `extracted`.
 
-## Proofs over Code That Does Not Ship (26)
+## Proofs over Code That Does Not Ship (27)
 
 Files marked "old tag" still say `extracted`. The checker derives their class from the source.
 
 - **Examples** (4 files)
   - `bench/verify/alien_s/A64HalRefinementProofs.lean`: `examples/alien_os/unified_a64/a64_hal_leaves.aln`
   - `bench/verify/interlock/EmbeddedKitProofs.lean`: `dsp_signal.aln`, `interlock_fsm.aln`, `crc8_frame.aln` and `power_budget.aln` under `examples/wasm_embedded/`
+  - `bench/verify/interlock/EmbeddedKitNativeBridges.lean`: `dsp_signal.aln`, `interlock_fsm.aln` and `crc8_frame.aln` under `examples/wasm_embedded/`
   - `bench/verify/os/extract/UnifiedRefinementProofs.lean`: `examples/alien_os/unified_x64/` (old tag). `OsCapstoneBridge.lean` has the same source and is listed above.
   - `bench/verify/playground/WhGuardBudgetProofs.lean`: `examples/alienpic/playground/wh_guard.aln` (old tag)
 - **Benchmarks, tests, fixtures and spec mirrors** (10 files)

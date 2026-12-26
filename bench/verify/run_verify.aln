@@ -4311,15 +4311,16 @@
     (vec "OsWholeSystemObligations" 'proof "bench/verify/os/OsWholeSystemObligations.lean" nil nil)
     (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)
     (vec "InterlockFsm" 'proof "bench/verify/interlock/InterlockFsm.lean" nil nil)
-    (vec "DspSignalExtracted" 'extracted "bench/verify/interlock/DspSignalExtracted.lean"
+    (vec "DspSignalExtracted" 'extracted-typed "bench/verify/interlock/DspSignalExtracted.lean"
          "examples/wasm_embedded/dsp_signal.aln" "dsp-ema-step,dsp-clamp")
-    (vec "InterlockExtracted" 'extracted "bench/verify/interlock/InterlockExtracted.lean"
+    (vec "InterlockExtracted" 'extracted-typed "bench/verify/interlock/InterlockExtracted.lean"
          "examples/wasm_embedded/interlock_fsm.aln" "interlock-pack,interlock-step,interlock-is-safe")
-    (vec "Crc8FrameExtracted" 'extracted "bench/verify/interlock/Crc8FrameExtracted.lean"
+    (vec "Crc8FrameExtracted" 'extracted-typed "bench/verify/interlock/Crc8FrameExtracted.lean"
          "examples/wasm_embedded/crc8_frame.aln" "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept")
     (vec "PowerBudgetExtracted" 'extracted "bench/verify/interlock/PowerBudgetExtracted.lean"
          "examples/wasm_embedded/power_budget.aln" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit")
     (vec "EmbeddedKitProofs" 'proof "bench/verify/interlock/EmbeddedKitProofs.lean" nil nil)
+    (vec "EmbeddedKitNativeBridges" 'proof "bench/verify/interlock/EmbeddedKitNativeBridges.lean" nil nil)
     (vec "X64Syntax" 'proof "bench/verify/tv/x86/X64Syntax.lean" nil nil)
     (vec "X64Decode" 'proof "bench/verify/tv/x86/X64Decode.lean" nil nil)
     (vec "X64Encode" 'proof "bench/verify/tv/x86/X64Encode.lean" nil nil)
@@ -11702,7 +11703,21 @@
     ((equal label "BrowserRenderMath.lean") (list "Init" "AlienPrelude" "BrowserRenderMathExtracted"))
     (t nil)))
 
-;; Strict per-module local-only import allowlist for AlienFS proof files (rejects Std, crypto, etc.).
+;; Strict local-only import allowlist for the embedded interlock proof family.
+(def- rv-interlock-allowed-imports (label)
+  (cond
+    ((equal label "InterlockFsm.lean") (list "Init"))
+    ((equal label "DspSignalExtracted.lean") (list "Init" "AlienPrelude" "AlienTypedPrelude"))
+    ((equal label "InterlockExtracted.lean") (list "Init" "AlienPrelude" "AlienTypedPrelude"))
+    ((equal label "Crc8FrameExtracted.lean") (list "Init" "AlienPrelude" "AlienTypedPrelude"))
+    ((equal label "PowerBudgetExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "EmbeddedKitProofs.lean")
+     (list "Init" "AlienPrelude" "InterlockFsm" "DspSignalExtracted" "InterlockExtracted"
+           "Crc8FrameExtracted" "PowerBudgetExtracted"))
+    ((equal label "EmbeddedKitNativeBridges.lean")
+     (list "Init" "Crc8FrameExtracted" "InterlockExtracted" "DspSignalExtracted"))
+    (t nil)))
+
 ;; Strict per-module local-only import allowlist for AlienFS and AlienOS boot proof files (rejects Std, crypto, etc.).
 (def rv-alienfs-allowed-imports (label)
   (cond
@@ -11847,15 +11862,7 @@
     ((equal label "AlienOsWholeSystemCert.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsAccessExtracted" "OsNetAccessExtracted"
            "OsUiAccessExtracted" "OsDevAccessExtracted" "OsBootAccessExtracted"))
-    ((equal label "InterlockFsm.lean") (list "Init"))
-    ((equal label "DspSignalExtracted.lean") (list "Init" "AlienPrelude"))
-    ((equal label "InterlockExtracted.lean") (list "Init" "AlienPrelude"))
-    ((equal label "Crc8FrameExtracted.lean") (list "Init" "AlienPrelude"))
-    ((equal label "PowerBudgetExtracted.lean") (list "Init" "AlienPrelude"))
-    ((equal label "EmbeddedKitProofs.lean")
-     (list "Init" "AlienPrelude" "InterlockFsm" "DspSignalExtracted" "InterlockExtracted"
-           "Crc8FrameExtracted" "PowerBudgetExtracted"))
-    (t (rv-browser-render-imports label))))
+    (t (or (rv-interlock-allowed-imports label) (rv-browser-render-imports label)))))
 
 ;; The proof family named in an import-allowlist rejection (AlienOS whole-OS, boot, HW-HAL, desktop, AlienNet or AlienFS).
 (def rv-os-proof-family (label)
