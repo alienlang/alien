@@ -4,7 +4,7 @@
 ;;; L1-cache per-doc aggregation, compact 1-or-2-lane raw postings, heapsort, and zero-dest CSR scatter.
 
 (module text.bm25_build
-  (export bm25-build bm25-build-cfg bm25-build-list)
+  (export bm25-build bm25-build-cfg bm25-build-list bm25-build-par bm25-build-cfg-par)
   (import result :as res)
   (import text.search_limits :as lim)
   (import text.bm25_tok :as tok)
@@ -1206,4 +1206,570 @@
 
   ;; Convenience builder accepting a (list str) of documents.
   (def bm25-build-list ((docs (list str)) (cfg core/Bm25Config)) -> (res/Result core/Bm25Index str)
-    (bm25-build-cfg (apply vec docs) cfg)))
+    (bm25-build-cfg (apply vec docs) cfg))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel sharded BM25 builder (100% separate from scalar bm25-build paths)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Flat primitive-vector shard produced by one pmap-vec worker (zero boxed objects, omits derived tables).
+  (struct Bm25Shard
+    (err str)
+    (lo i64)
+    (hi i64)
+    (nt i64)
+    (np i64)
+    (npos i64)
+    (tot-tok i64)
+    (dl i32-vec)
+    (tbytes str)
+    (toffs i32-vec)
+    (poffs i32-vec)
+    (pdocs i32-vec)
+    (ptfs i32-vec)
+    (ppo i32-vec)
+    (ppos i32-vec))
+
+  ;; Empty error shard with zero large allocations.
+  (def- err-shard ((msg str) (lo i64) (hi i64)) -> Bm25Shard
+    (let ((e32 (i32-vec-make 0 0)))
+      (make-bm25shard msg lo hi 0 0 0 0 e32 "" e32 e32 e32 e32 e32 e32)))
+
+  ;; Slices docs[lo..hi) into a contiguous (vec str) of length hi - lo.
+  (def- slice-docs ((docs (vec str)) (lo i64) (i i64) (m i64) (out (!vec str))) -> (vec str)
+    (if (fx>= i m) out (slice-docs docs lo (fx+ i 1) m (vec-set out i (vec-ref docs (fx+ lo i))))))
+
+  ;; Partitions docs[0..nd) into <= nc byte-balanced non-empty contiguous (lo . hi) ranges.
+  (def- byte-ranges-loop ((docs (vec str)) (nd i64) (nc i64) (ci i64) (lo i64) (i i64)
+                          (acc-b i64) (rem-b i64) (out (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (cond
+      ((fx>= lo nd) (apply vec (reverse out)))
+      ((or (fx>= (fx+ ci 1) nc) (fx>= i nd))
+       (apply vec (reverse (cons (cons lo nd) out))))
+      (t
+       (let* ((left (fx- nc ci))
+              (target (fx/ (fx+ rem-b (fx- left 1)) left))
+              (nb (fx+ acc-b (len (vec-ref docs i))))
+              (ni (fx+ i 1))
+              (rem-docs (fx- nd ni)))
+         (if (or (fx>= nb target) (fx<= rem-docs (fx- left 1)))
+           (byte-ranges-loop docs nd nc (fx+ ci 1) ni ni 0 (if (fx> rem-b nb) (fx- rem-b nb) 0)
+                             (cons (cons lo ni) out))
+           (byte-ranges-loop docs nd nc ci lo ni nb rem-b out))))))
+
+  ;; Builds one sorted CSR shard over docs[lo..hi), stripping ppo and derived tables before pmap-vec transfer.
+  (def- build-one-shard ((docs (vec str)) (cfg core/Bm25Config) (rg (pair i64 i64))) -> Bm25Shard
+    (let* ((lo (car rg))
+           (hi (cdr rg))
+           (m (fx- hi lo)))
+      (if (fx<= m 0)
+        (err-shard "" 0 0)
+        (let ((sub-d (slice-docs docs lo 0 m (vec-make m ""))))
+          (match (bm25-build-cfg sub-d cfg)
+            ((res/Err e) (err-shard e lo hi))
+            ((res/Ok idx)
+             (make-bm25shard "" lo hi
+               (core/bm25index-num-terms idx)
+               (core/bm25index-num-postings idx)
+               (core/bm25index-num-positions idx)
+               (core/bm25index-total-tokens idx)
+               (core/bm25index-doc-lens idx)
+               (core/bm25index-term-bytes idx)
+               (core/bm25index-term-offs idx)
+               (core/bm25index-term-post-off idx)
+               (core/bm25index-post-docs idx)
+               (core/bm25index-post-tfs idx)
+               (core/bm25index-post-pos-off idx)
+               (core/bm25index-post-pos idx))))))))
+
+  ;; Compares two byte slices a[a0..a1) and b[b0..b1) lexicographically (<0, 0, >0).
+  (def- cmp-str-spans ((a str) (a0 i64) (a1 i64) (b str) (b0 i64) (b1 i64)) -> i64
+    (cond
+      ((and (fx>= a0 a1) (fx>= b0 b1)) 0)
+      ((fx>= a0 a1) -1)
+      ((fx>= b0 b1) 1)
+      (t
+       (let ((ca (byte a a0)) (cb (byte b b0)))
+         (if (fx= ca cb)
+           (cmp-str-spans a (fx+ a0 1) a1 b (fx+ b0 1) b1)
+           (fx- ca cb))))))
+
+  ;; Scans shards[0..ns) for first error and totals (returns (values err-idx tot-tok tot-np tot-npos)).
+  (def- scan-shards ((shs (vec Bm25Shard)) (i i64) (ns i64) (tt i64) (np i64) (npos i64)) -> (values i64 i64 i64 i64)
+    (if (fx>= i ns)
+      (values -1 tt np npos)
+      (let ((sh (vec-ref shs i)))
+        (if (fx> (len (bm25shard-err sh)) 0)
+          (values i tt np npos)
+          (scan-shards shs (fx+ i 1) ns
+                       (fx+ tt (bm25shard-tot-tok sh))
+                       (fx+ np (bm25shard-np sh))
+                       (fx+ npos (bm25shard-npos sh)))))))
+
+  ;; Flat primitive-vector merged term partition produced by one Stage-3 pmap-vec worker.
+  (struct Bm25Part
+    (nt i64) (np i64) (npos i64) (nblks i64)
+    (tbytes str) (toffs i32-vec) (poffs i32-vec) (pdocs i32-vec) (ptfs i32-vec)
+    (ppo i32-vec) (ppos i32-vec) (idfs f64-vec) (ik1s f64-vec) (tmax f64-vec) (tmq i32-vec)
+    (bo i32-vec) (bdoc i32-vec) (btf i32-vec) (bsc f64-vec) (bq i32-vec))
+
+  ;; Finds the shard index with the largest vocabulary count (0 if all empty).
+  (def- max-nt-shard ((shs (vec Bm25Shard)) (i i64) (ns i64) (best-i i64) (best-nt i64)) -> i64
+    (if (fx>= i ns) best-i
+      (let ((nt (bm25shard-nt (vec-ref shs i))))
+        (if (fx> nt best-nt)
+          (max-nt-shard shs (fx+ i 1) ns i nt)
+          (max-nt-shard shs (fx+ i 1) ns best-i best-nt)))))
+
+  ;; Binary search in shard sh's sorted vocabulary for smallest tid with term[tid] >= piv[p0..p1).
+  (def- shard-lower-bound ((sh Bm25Shard) (piv str) (p0 i64) (p1 i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (to (bm25shard-toffs sh))
+             (t0 (i32-vec-ref to mid)) (t1 (i32-vec-ref to (fx+ mid 1))))
+        (if (fx< (cmp-str-spans (bm25shard-tbytes sh) t0 t1 piv p0 p1) 0)
+          (shard-lower-bound sh piv p0 p1 (fx+ mid 1) hi)
+          (shard-lower-bound sh piv p0 p1 lo mid)))))
+
+  ;; Compares shard c's current term at cur[c] against shard bc's current term at cur[bc].
+  (def- cmp-shard-terms ((shs (vec Bm25Shard)) (cur &i32-vec) (c i64) (bc i64)) -> i64
+    (let* ((sh (vec-ref shs c)) (bsh (vec-ref shs bc))
+           (ti (i32-vec-ref cur c)) (bti (i32-vec-ref cur bc))
+           (to (bm25shard-toffs sh)) (bto (bm25shard-toffs bsh)))
+      (cmp-str-spans (bm25shard-tbytes sh) (i32-vec-ref to ti) (i32-vec-ref to (fx+ ti 1))
+                     (bm25shard-tbytes bsh) (i32-vec-ref bto bti) (i32-vec-ref bto (fx+ bti 1)))))
+
+  ;; Finds lexicographically smallest active term in cur[c] < ends[c] across shards[0..ns), returning (best-c << 16) | mask.
+  (def- find-min-term-b ((shs (vec Bm25Shard)) (cur &i32-vec) (ends &i32-vec) (c i64) (ns i64) (bm i64)) -> i64
+    (cond
+      ((fx>= c ns) bm)
+      ((fx>= (i32-vec-ref cur c) (i32-vec-ref ends c))
+       (find-min-term-b shs cur ends (fx+ c 1) ns bm))
+      ((fx= (fxand bm 65535) 0)
+       (find-min-term-b shs cur ends (fx+ c 1) ns (fxor (fxshl c 16) (fxshl 1 c))))
+      (t
+       (let ((cmp (cmp-shard-terms shs cur c (fxshr bm 16))))
+         (cond
+           ((fx< cmp 0) (find-min-term-b shs cur ends (fx+ c 1) ns (fxor (fxshl c 16) (fxshl 1 c))))
+           ((fx= cmp 0) (find-min-term-b shs cur ends (fx+ c 1) ns (fxor bm (fxshl 1 c))))
+           (t (find-min-term-b shs cur ends (fx+ c 1) ns bm)))))))
+
+  ;; Copies 4x-unrolled i32 slice src[src-i..src-end) into dst[dst-i..] adding delta to every element.
+  (def- copy-i32-add! ((dst !i32-vec) (src i32-vec) (src-i i64) (src-end i64) (dst-i i64) (delta i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ src-i 4) src-end)
+       (let* (((d0 !i32-vec) (i32-vec-set dst dst-i (fx+ (i32-vec-ref src src-i) delta)))
+              ((d1 !i32-vec) (i32-vec-set d0 (fx+ dst-i 1) (fx+ (i32-vec-ref src (fx+ src-i 1)) delta)))
+              ((d2 !i32-vec) (i32-vec-set d1 (fx+ dst-i 2) (fx+ (i32-vec-ref src (fx+ src-i 2)) delta)))
+              ((d3 !i32-vec) (i32-vec-set d2 (fx+ dst-i 3) (fx+ (i32-vec-ref src (fx+ src-i 3)) delta))))
+         (copy-i32-add! d3 src (fx+ src-i 4) src-end (fx+ dst-i 4) delta)))
+      ((fx< src-i src-end)
+       (copy-i32-add! (i32-vec-set dst dst-i (fx+ (i32-vec-ref src src-i) delta))
+                      src (fx+ src-i 1) src-end (fx+ dst-i 1) delta))
+      (t dst)))
+
+  ;; Copies 4x-unrolled f64 slice src[src-i..src-end) into dst[dst-i..].
+  (def- copy-f64-span! ((dst !f64-vec) (src f64-vec) (src-i i64) (src-end i64) (dst-i i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ src-i 4) src-end)
+       (let* (((d0 !f64-vec) (f64-vec-set dst dst-i (f64-vec-ref src src-i)))
+              ((d1 !f64-vec) (f64-vec-set d0 (fx+ dst-i 1) (f64-vec-ref src (fx+ src-i 1))))
+              ((d2 !f64-vec) (f64-vec-set d1 (fx+ dst-i 2) (f64-vec-ref src (fx+ src-i 2))))
+              ((d3 !f64-vec) (f64-vec-set d2 (fx+ dst-i 3) (f64-vec-ref src (fx+ src-i 3)))))
+         (copy-f64-span! d3 src (fx+ src-i 4) src-end (fx+ dst-i 4))))
+      ((fx< src-i src-end)
+       (copy-f64-span! (f64-vec-set dst dst-i (f64-vec-ref src src-i)) src (fx+ src-i 1) src-end (fx+ dst-i 1)))
+      (t dst)))
+
+  ;; Copies doc-lens from all shards[0..ns) into final dl[0..nd).
+  (def- merge-doc-lens! ((shs (vec Bm25Shard)) (c i64) (ns i64) (dl !i32-vec)) -> i32-vec
+    (if (fx>= c ns) dl
+      (let* ((sh (vec-ref shs c)) (lo (bm25shard-lo sh)) (m (fx- (bm25shard-hi sh) lo)))
+        (merge-doc-lens! shs (fx+ c 1) ns (copy-i32-add! dl (bm25shard-dl sh) 0 m lo 0)))))
+
+  ;; Advances shard cursors and copies postings/positions for mask bits using O(1) ppo lookup.
+  (def- merge-part-mask! ((shs (vec Bm25Shard)) (ends &i32-vec) (ns i64) (store-pos bool)
+                          (nt i64) (tblen i64) (pdst i64) (qdst i64) (mask i64) (c i64)
+                          (cur !i32-vec) (sb !strbuf) (toffs !i32-vec) (poffs !i32-vec)
+                          (pdocs !i32-vec) (ptfs !i32-vec) (ppos !i32-vec)) -> (values i64 str i32-vec i32-vec i32-vec i32-vec i32-vec)
+    (cond
+      ((or (fx= mask 0) (fx>= c ns))
+       (merge-part-loop shs ends ns store-pos nt tblen pdst qdst cur sb toffs poffs pdocs ptfs ppos))
+      ((fx= (fxand mask (fxshl 1 c)) 0)
+       (merge-part-mask! shs ends ns store-pos nt tblen pdst qdst mask (fx+ c 1)
+                         cur sb toffs poffs pdocs ptfs ppos))
+      (t
+       (let* ((sh (vec-ref shs c)) (ti (i32-vec-ref cur c)) (po (bm25shard-poffs sh))
+              (p0 (i32-vec-ref po ti)) (p1 (i32-vec-ref po (fx+ ti 1))) (cnt (fx- p1 p0))
+              (nmask (fxxor mask (fxshl 1 c)))
+              ((cur1 !i32-vec) (i32-vec-set cur c (fx+ ti 1)))
+              ((pd1 !i32-vec) (copy-i32-add! pdocs (bm25shard-pdocs sh) p0 p1 pdst (bm25shard-lo sh)))
+              ((pt1 !i32-vec) (copy-i32-add! ptfs (bm25shard-ptfs sh) p0 p1 pdst 0)))
+         (if store-pos
+           (let* ((ppo (bm25shard-ppo sh)) (q0 (i32-vec-ref ppo p0)) (q1 (i32-vec-ref ppo p1))
+                  ((pp1 !i32-vec) (copy-i32-add! ppos (bm25shard-ppos sh) q0 q1 qdst 0)))
+             (merge-part-mask! shs ends ns store-pos nt tblen (fx+ pdst cnt) (fx+ qdst (fx- q1 q0))
+                               nmask (fx+ c 1) cur1 sb toffs poffs pd1 pt1 pp1))
+           (merge-part-mask! shs ends ns store-pos nt tblen (fx+ pdst cnt) qdst
+                             nmask (fx+ c 1) cur1 sb toffs poffs pd1 pt1 ppos))))))
+
+  ;; Appends byte slice s[a..b) into sb.
+  (def- push-str-span! ((s str) (a i64) (b i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= a b) sb (push-str-span! s (fx+ a 1) b (strbuf-push-byte! sb (byte s a)))))
+
+  ;; K-way merges bounded slice cur[c]..ends[c] across ns <= 16 sorted shards into local CSR arrays.
+  (def- merge-part-loop ((shs (vec Bm25Shard)) (ends &i32-vec) (ns i64) (store-pos bool)
+                         (nt i64) (tblen i64) (pdst i64) (qdst i64)
+                         (cur !i32-vec) (sb !strbuf) (toffs !i32-vec) (poffs !i32-vec)
+                         (pdocs !i32-vec) (ptfs !i32-vec) (ppos !i32-vec))
+                         -> (values i64 str i32-vec i32-vec i32-vec i32-vec i32-vec)
+    (let* ((bm (find-min-term-b shs cur ends 0 ns 0)) (mask (fxand bm 65535)))
+      (if (fx= mask 0)
+        (let* (((to1 !i32-vec) (lim/grow-i32-vec toffs nt (fx+ nt 1) 0))
+               ((po1 !i32-vec) (lim/grow-i32-vec poffs nt (fx+ nt 1) 0)))
+          (values nt (strbuf-to-str sb) (i32-vec-set to1 nt tblen) (i32-vec-set po1 nt pdst) pdocs ptfs ppos))
+        (let* ((bc (fxshr bm 16)) (bsh (vec-ref shs bc)) (bti (i32-vec-ref cur bc))
+               (bto (bm25shard-toffs bsh)) (t0 (i32-vec-ref bto bti)) (t1 (i32-vec-ref bto (fx+ bti 1)))
+               (wlen (fx- t1 t0)) (cap (i32-vec-len toffs)) (need (fx+ nt 2))
+               ((to0 !i32-vec) (if (fx> need cap)
+                                 (lim/grow-i32-vec toffs nt (lim/grow-cap-clamped cap need (lim/i32-vec-limit)) 0)
+                                 toffs))
+               ((po0 !i32-vec) (if (fx> need cap)
+                                 (lim/grow-i32-vec poffs nt (lim/grow-cap-clamped cap need (lim/i32-vec-limit)) 0)
+                                 poffs))
+               ((to1 !i32-vec) (i32-vec-set to0 nt tblen))
+               ((po1 !i32-vec) (i32-vec-set po0 nt pdst))
+               ((sb1 !strbuf) (push-str-span! (bm25shard-tbytes bsh) t0 t1 sb)))
+          (merge-part-mask! shs ends ns store-pos (fx+ nt 1) (fx+ tblen wlen) pdst qdst
+                            mask 0 cur sb1 to1 po1 pdocs ptfs ppos)))))
+
+  ;; Quantizes non-negative f64 upper bound upward to Q14 (matches core/quant-upper-q14 bit-for-bit).
+  (def- par-quant-q14 ((x f64)) -> i64
+    (cond ((not (f64> x 0.0)) 0)
+          ((f64> x 131000.0) 2147483647)
+          (t (fx+ (f64->int (f64* x 16384.0)) 1))))
+
+  ;; Max tf over ptfs[p..pe) (2-step scalar avoids AArch64 w256 wide-SIMD fallback).
+  (def- par-blk-mtf ((ptfs i32-vec) (p i64) (pe i64) (mtf i64)) -> i64
+    (cond
+      ((fx<= (fx+ p 2) pe)
+       (let* ((a (i32-vec-ref ptfs p))
+              (b (i32-vec-ref ptfs (fx+ p 1)))
+              (m1 (if (fx> a mtf) a mtf)))
+         (par-blk-mtf ptfs (fx+ p 2) pe (if (fx> b m1) b m1))))
+      ((fx< p pe)
+       (let ((tf (i32-vec-ref ptfs p)))
+         (if (fx> tf mtf) tf mtf)))
+      (t mtf)))
+
+  ;; Reads doc norm for posting index p (keeps par-blk-score GP register pressure <= 9 on x86-64).
+  (def- par-blk-dn ((pdocs i32-vec) (dnorms f64-vec) (p i64)) -> f64
+    (f64-vec-ref dnorms (i32-vec-ref pdocs p)))
+
+  ;; Exact max BM25 score over [p..pe) (bit-identical to core/scan-blk-score, 0 x86-64/AArch64 fallbacks).
+  (def- par-blk-score ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (p i64) (pe i64)
+                       (ik1 f64) (best f64) (min-dn1 f64)) -> f64
+    (if (fx>= p pe)
+      (if (f64< min-dn1 (f64/ 1.0 0.0))
+        (let ((sc1 (f64/ ik1 (f64+ 1.0 min-dn1)))) (if (f64> sc1 best) sc1 best))
+        best)
+      (let ((tf (i32-vec-ref ptfs p)) (dn (par-blk-dn pdocs dnorms p)))
+        (if (fx= tf 1)
+          (par-blk-score pdocs ptfs dnorms (fx+ p 1) pe ik1 best (if (f64< dn min-dn1) dn min-dn1))
+          (let* ((ftf (f64 tf)) (sc (f64/ (f64* ik1 ftf) (f64+ ftf dn))))
+            (par-blk-score pdocs ptfs dnorms (fx+ p 1) pe ik1 (if (f64> sc best) sc best) min-dn1))))))
+
+  ;; @opt-hot Builds BMW block metadata for one partition [0..nt) into flat arrays (bit-identical to core/fill-derived-blks).
+  (def- par-fill-blks ((po i32-vec) (pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (ik1s f64-vec)
+                       (nt i64) (tid i64) (p i64) (p1 i64) (bi i64) (ik1 f64) (tbest f64)
+                       (bdoc !i32-vec) (btf !i32-vec) (bsc !f64-vec) (bq !i32-vec)
+                       (tmax !f64-vec) (tmq !i32-vec))
+                       -> (values i32-vec i32-vec f64-vec i32-vec f64-vec i32-vec)
+    (cond
+      ((fx< p p1)
+       (let* ((pe0 (fx+ p 64)) (pe (if (fx< pe0 p1) pe0 p1))
+              (sc (if (f64> ik1 0.0) (par-blk-score pdocs ptfs dnorms p pe ik1 0.0 (f64/ 1.0 0.0)) 0.0))
+              (mtf (par-blk-mtf ptfs p pe 1)) (ntb (if (f64> sc tbest) sc tbest)))
+         (par-fill-blks po pdocs ptfs dnorms ik1s nt tid pe p1 (fx+ bi 1) ik1 ntb
+                        (i32-vec-set bdoc bi (i32-vec-ref pdocs (fx- pe 1)))
+                        (i32-vec-set btf bi mtf) (f64-vec-set bsc bi sc) (i32-vec-set bq bi (par-quant-q14 sc))
+                        tmax tmq)))
+      ((fx>= tid 0)
+       (let* (((tmax1 !f64-vec) (f64-vec-set tmax tid tbest))
+              ((tmq1 !i32-vec) (i32-vec-set tmq tid (par-quant-q14 tbest)))
+              (ntid (fx+ tid 1)))
+         (if (fx>= ntid nt)
+           (values bdoc btf bsc bq tmax1 tmq1)
+           (par-fill-blks po pdocs ptfs dnorms ik1s nt ntid (i32-vec-ref po ntid)
+                          (i32-vec-ref po (fx+ ntid 1)) bi (f64-vec-ref ik1s ntid) 0.0
+                          bdoc btf bsc bq tmax1 tmq1))))
+      ((fx<= nt 0) (values bdoc btf bsc bq tmax tmq))
+      (t
+       (par-fill-blks po pdocs ptfs dnorms ik1s nt 0 (i32-vec-ref po 0) (i32-vec-ref po 1)
+                      0 (f64-vec-ref ik1s 0) 0.0 bdoc btf bsc bq tmax tmq))))
+
+  ;; Fills doc-norms[i] = base + scale * dl[i] (bit-identical to core/fill-doc-norms).
+  (def- par-doc-norms ((dl i32-vec) (i i64) (n i64) (base f64) (scale f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (par-doc-norms dl (fx+ i 1) n base scale
+        (f64-vec-set out i (f64+ base (f64* scale (f64 (i32-vec-ref dl i))))))))
+
+  ;; Fills term-blk-off[0..nt] prefix sums of 64-posting blocks.
+  (def- par-blk-offs ((po i32-vec) (tid i64) (nt i64) (acc i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= tid nt) (i32-vec-set out nt acc)
+      (let* ((df (fx- (i32-vec-ref po (fx+ tid 1)) (i32-vec-ref po tid)))
+             (nb (if (fx<= df 0) 0 (fxshr (fx+ df 63) 6))))
+        (par-blk-offs po (fx+ tid 1) nt (fx+ acc nb) (i32-vec-set out tid acc)))))
+
+  ;; Fills term-idf and term-idf-k1 for all terms [0..nt).
+  (def- par-idfs ((nd i64) (k1p1 f64) (po i32-vec) (tid i64) (nt i64)
+                  (idfs !f64-vec) (ik1s !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= tid nt) (cons idfs ik1s)
+      (let* ((df (fx- (i32-vec-ref po (fx+ tid 1)) (i32-vec-ref po tid)))
+             (idf (core/bm25-idf nd df)))
+        (par-idfs nd k1p1 po (fx+ tid 1) nt (f64-vec-set idfs tid idf) (f64-vec-set ik1s tid (f64* idf k1p1))))))
+
+  ;; Builds vocabulary hash table for final index (matches core/build-vocab-ht).
+  (def- par-ht-insert ((ht !i32-vec) (mask i64) (slot i64) (tid i64)) -> !i32-vec
+    (if (fx< (i32-vec-ref ht slot) 0) (i32-vec-set ht slot tid)
+      (par-ht-insert ht mask (fxand (fx+ slot 1) mask) tid)))
+
+  ;; Populates vocabulary open-addressed hash table over [tid..nt).
+  (def- par-ht-loop ((tb str) (to i32-vec) (tid i64) (nt i64) (mask i64) (ht !i32-vec)) -> i32-vec
+    (if (fx>= tid nt) ht
+      (let* ((t0 (i32-vec-ref to tid)) (t1 (i32-vec-ref to (fx+ tid 1)))
+             (h (tok/hash-bytes-str tb t0 t1)))
+        (par-ht-loop tb to (fx+ tid 1) nt mask (par-ht-insert ht mask (fxand h mask) tid)))))
+
+  ;; Power-of-two table size >= need (at least 16).
+  (def- par-next-pow2 ((need i64) (p i64)) -> i64
+    (if (fx>= p need) p (par-next-pow2 need (fxshl p 1))))
+
+  ;; Computes exact per-partition (cur, ends) and totals (part-np, part-npos, mxnt) in O(ns log V) using ppo.
+  (def- prep-part-bounds ((shs (vec Bm25Shard)) (ps Bm25Shard) (ns i64) (p i64) (np-parts i64) (store-pos bool)
+                          (c i64) (cur !i32-vec) (ends !i32-vec) (pnp i64) (pnpos i64) (mxnt i64))
+                          -> (values i32-vec i32-vec i64 i64 i64)
+    (if (fx>= c ns)
+      (values cur ends pnp pnpos mxnt)
+      (let* ((sh (vec-ref shs c)) (snt (bm25shard-nt sh))
+             (pnt (bm25shard-nt ps)) (ptb (bm25shard-tbytes ps)) (pto (bm25shard-toffs ps))
+             (lo (if (fx= p 0) 0
+                   (let ((pid (fx/ (fx* p pnt) np-parts)))
+                     (shard-lower-bound sh ptb (i32-vec-ref pto pid) (i32-vec-ref pto (fx+ pid 1)) 0 snt))))
+             (hi (if (fx= (fx+ p 1) np-parts) snt
+                   (let ((pid (fx/ (fx* (fx+ p 1) pnt) np-parts)))
+                     (shard-lower-bound sh ptb (i32-vec-ref pto pid) (i32-vec-ref pto (fx+ pid 1)) lo snt))))
+             (po (bm25shard-poffs sh)) (p0 (i32-vec-ref po lo)) (p1 (i32-vec-ref po hi)) (dp (fx- p1 p0))
+             (dq (if (and store-pos (fx> dp 0))
+                   (let ((ppo (bm25shard-ppo sh))) (fx- (i32-vec-ref ppo p1) (i32-vec-ref ppo p0)))
+                   0))
+             (cnt (fx- hi lo)))
+        (prep-part-bounds shs ps ns p np-parts store-pos (fx+ c 1)
+                          (i32-vec-set cur c lo) (i32-vec-set ends c hi)
+                          (fx+ pnp dp) (fx+ pnpos dq) (if (fx> cnt mxnt) cnt mxnt)))))
+
+  ;; Runs Stage-3 worker for term partition p: merges shards + builds local IDF & BMW blocks in parallel!
+  (def- build-one-part ((shs (vec Bm25Shard)) (ps Bm25Shard) (ns i64) (p i64) (np-parts i64)
+                        (nd i64) (k1p1 f64) (store-pos bool) (dnorms f64-vec)) -> Bm25Part
+    (bind ((cur0 i32-vec) (ends i32-vec) (pnp i64) (pnpos i64) (mxnt i64))
+          (prep-part-bounds shs ps ns p np-parts store-pos 0 (i32-vec-make ns 0) (i32-vec-make ns 0) 0 0 0)
+      (let ((est-t (lim/max-i64 32 (fx+ mxnt 16))))
+        (bind ((nt i64) (tstr str) (toffs i32-vec) (poffs i32-vec) (pdocs i32-vec) (ptfs i32-vec) (ppos i32-vec))
+              (merge-part-loop shs ends ns store-pos 0 0 0 0
+                               (copy-i32-add! (i32-vec-make ns 0) cur0 0 ns 0 0)
+                               (strbuf-new (lim/max-i64 64 (fxshl est-t 3)))
+                               (i32-vec-make est-t 0) (i32-vec-make est-t 0)
+                               (i32-vec-make pnp 0) (i32-vec-make pnp 0)
+                               (i32-vec-make (if store-pos pnpos 0) 0))
+          (let* ((ppo (if store-pos (build-pos-offs (i32-vec-make (fx+ pnp 1) 0) ptfs 0 pnp 0) (i32-vec-make 0 0)))
+                 (idfp (par-idfs nd k1p1 poffs 0 nt (lim/f64-vec-zeros nt) (lim/f64-vec-zeros nt)))
+                 (idfs (car idfp)) (ik1s (cdr idfp))
+                 (bo (par-blk-offs poffs 0 nt 0 (i32-vec-make (fx+ nt 1) 0)))
+                 (nblks (i32-vec-ref bo nt)))
+            (bind ((bdoc i32-vec) (btf i32-vec) (bsc f64-vec) (bq i32-vec) (tmax f64-vec) (tmq i32-vec))
+                  (par-fill-blks poffs pdocs ptfs dnorms ik1s nt -1 0 0 0 0.0 0.0
+                                 (i32-vec-make nblks 0) (i32-vec-make nblks 0) (lim/f64-vec-zeros nblks)
+                                 (i32-vec-make nblks 0) (lim/f64-vec-zeros nt) (i32-vec-make nt 0))
+              (make-bm25part nt pnp pnpos nblks tstr toffs poffs pdocs ptfs ppo ppos
+                             idfs ik1s tmax tmq bo bdoc btf bsc bq)))))))
+
+  ;; Sums (nt, tblen, nblks) across Bm25Part vector parts[0..np).
+  (def- sum-parts-meta ((parts (vec Bm25Part)) (i i64) (np i64) (nt i64) (tb i64) (nb i64)) -> (values i64 i64 i64)
+    (if (fx>= i np) (values nt tb nb)
+      (let ((pt (vec-ref parts i)))
+        (sum-parts-meta parts (fx+ i 1) np (fx+ nt (bm25part-nt pt))
+                        (fx+ tb (len (bm25part-tbytes pt))) (fx+ nb (bm25part-nblks pt))))))
+
+  ;; Concatenates all term-bytes strings across parts[0..np) into one str.
+  (def- concat-part-tbytes ((parts (vec Bm25Part)) (i i64) (np i64) (sb !strbuf)) -> str
+    (if (fx>= i np) (strbuf-to-str sb)
+      (concat-part-tbytes parts (fx+ i 1) np (strbuf-push-str! sb (bm25part-tbytes (vec-ref parts i))))))
+
+  ;; Concatenates i32 prefix-offset arrays (kind: 0=toffs, 1=poffs, 2=ppo, 3=bo) with cumulative base offset.
+  (def- concat-part-offs ((parts (vec Bm25Part)) (kind i64) (i i64) (np i64) (dst i64) (base i64)
+                          (out !i32-vec)) -> i32-vec
+    (if (fx>= i np) (i32-vec-set out dst base)
+      (let* ((pt (vec-ref parts i))
+             (src (case kind ((0) (bm25part-toffs pt)) ((1) (bm25part-poffs pt))
+                             ((2) (bm25part-ppo pt)) (else (bm25part-bo pt))))
+             (cnt (if (fx= kind 2) (bm25part-np pt) (bm25part-nt pt)))
+             (delta (case kind ((0) (len (bm25part-tbytes pt))) ((1) (bm25part-np pt))
+                               ((2) (bm25part-npos pt)) (else (bm25part-nblks pt)))))
+        (concat-part-offs parts kind (fx+ i 1) np (fx+ dst cnt) (fx+ base delta)
+                          (copy-i32-add! out src 0 cnt dst base)))))
+
+  ;; Concatenates flat i32 payload arrays (kind: 0=pdocs, 1=ptfs, 2=ppos, 3=tmq, 4=bdoc, 5=btf, 6=bq).
+  (def- concat-part-i32 ((parts (vec Bm25Part)) (kind i64) (i i64) (np i64) (dst i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i np) out
+      (let* ((pt (vec-ref parts i))
+             (src (case kind ((0) (bm25part-pdocs pt)) ((1) (bm25part-ptfs pt)) ((2) (bm25part-ppos pt))
+                             ((3) (bm25part-tmq pt)) ((4) (bm25part-bdoc pt)) ((5) (bm25part-btf pt))
+                             (else (bm25part-bq pt))))
+             (cnt (i32-vec-len src)))
+        (concat-part-i32 parts kind (fx+ i 1) np (fx+ dst cnt) (copy-i32-add! out src 0 cnt dst 0)))))
+
+  ;; Concatenates flat f64 payload arrays (kind: 0=idfs, 1=ik1s, 2=tmax, 3=bsc).
+  (def- concat-part-f64 ((parts (vec Bm25Part)) (kind i64) (i i64) (np i64) (dst i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i np) out
+      (let* ((pt (vec-ref parts i))
+             (src (case kind ((0) (bm25part-idfs pt)) ((1) (bm25part-ik1s pt))
+                             ((2) (bm25part-tmax pt)) (else (bm25part-bsc pt))))
+             (cnt (f64-vec-len src)))
+        (concat-part-f64 parts kind (fx+ i 1) np (fx+ dst cnt) (copy-f64-span! out src 0 cnt dst)))))
+
+  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
+  (def- pad-shard-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Empty no-op Bm25Part used for padded Stage-3 pmap-vec lanes on T=2..3.
+  (def- empty-bm25-part () -> Bm25Part
+    (let ((e32 (i32-vec-make 0 0)) (ef64 (lim/f64-vec-zeros 0)))
+      (make-bm25part 0 0 0 0 "" e32 e32 e32 e32 e32 e32 ef64 ef64 ef64 e32 e32 e32 e32 ef64 e32)))
+
+  ;; Builds integer vector [0, 1, ..., n-1] padded with -1 to length 4 when 2 <= n <= 3 so pmap-vec forks on T=2..3.
+  (def- make-part-ids ((i i64) (n i64) (tot i64) (out (!vec i64))) -> (vec i64)
+    (if (fx>= i tot) out (make-part-ids (fx+ i 1) n tot (vec-set out i (if (fx< i n) i -1)))))
+
+  ;; Runs Stage-1 (parallel doc shards) + Stage-3 (parallel term partitions) in an isolated scope so Stage-1 shs
+  ;; become unreachable before Stage-4 allocates final Bm25Index arrays (cuts peak live memory and GC pressure).
+  (def- build-shards-and-parts ((docs (vec str)) (cfg core/Bm25Config) (sl lim/SearchLimits)
+                                (nd i64) (tot-bytes i64) (nc i64))
+      -> (values i64 str i64 i64 i64 i32-vec f64-vec (vec Bm25Part))
+    (let* ((ranges (byte-ranges-loop docs nd nc 0 0 0 0 tot-bytes nil))
+           (ns (vec-len ranges))
+           (e32 (i32-vec-make 0 0)) (ef64 (lim/f64-vec-zeros 0)) (ep (vec)))
+      (if (fx< ns 2)
+        (values 2 "" 0 0 0 e32 ef64 ep)
+        (let ((shs (pmap-vec (lambda ((rg (pair i64 i64))) -> Bm25Shard (build-one-shard docs cfg rg))
+                             (pad-shard-ranges ranges))))
+          (bind ((eidx i64) (tot-tok i64) (tot-np i64) (tot-npos i64)) (scan-shards shs 0 ns 0 0 0)
+            (cond
+              ((fx= eidx 0) (values 1 (bm25shard-err (vec-ref shs 0)) 0 0 0 e32 ef64 ep))
+              ((or (fx> eidx 0)
+                   (fx> tot-np (lim/searchlimits-max-postings sl))
+                   (and (core/bm25config-store-positions cfg)
+                        (fx> tot-npos (lim/searchlimits-max-positions sl))))
+               (values 2 "" 0 0 0 e32 ef64 ep))
+              (t
+               (let* ((store-pos (core/bm25config-store-positions cfg))
+                      (dl (merge-doc-lens! shs 0 ns (i32-vec-make nd 0)))
+                      (ps-idx (max-nt-shard shs 0 ns 0 0))
+                      (ps (vec-ref shs ps-idx))
+                      (ps-nt (bm25shard-nt ps)))
+                 (if (fx= ps-nt 0)
+                   (values 3 "" 0 0 0 dl ef64 ep)
+                   (let* ((k1 (core/bm25config-k1 cfg)) (b (core/bm25config-b cfg))
+                          (avg-dl (if (and (fx> nd 0) (fx> tot-tok 0)) (f64/ (f64 tot-tok) (f64 nd)) 0.0))
+                          (dnorms (par-doc-norms dl 0 nd (f64* k1 (f64- 1.0 b))
+                                    (if (f64> avg-dl 0.0) (f64/ (f64* k1 b) avg-dl) 0.0)
+                                    (lim/f64-vec-zeros nd)))
+                          (k1p1 (f64+ k1 1.0))
+                          (np-p (if (or (fx< tot-np 16384) (fx< ps-nt 2)) 1 (lim/min-i64 ns ps-nt)))
+                          (np-tot (if (fx< np-p 4) 4 np-p))
+                          (parts (if (fx<= np-p 1)
+                                   (vec (build-one-part shs ps ns 0 1 nd k1p1 store-pos dnorms))
+                                   (pmap-vec (lambda ((pi i64)) -> Bm25Part
+                                               (if (fx< pi 0)
+                                                 (empty-bm25-part)
+                                                 (build-one-part shs ps ns pi np-p nd k1p1 store-pos dnorms)))
+                                             (make-part-ids 0 np-p np-tot (vec-make np-tot 0))))))
+                     (values 0 "" tot-tok tot-np tot-npos dl dnorms parts)))))))))))
+
+  ;; Assembles final Bm25Index from Stage-3 parts (Stage-1 shs are already dead).
+  (def- assemble-from-parts ((cfg core/Bm25Config) (sl lim/SearchLimits) (nd i64)
+                             (tot-tok i64) (tot-np i64) (tot-npos i64)
+                             (dl i32-vec) (dnorms f64-vec) (parts (vec Bm25Part))) -> (? core/Bm25Index)
+    (let* ((store-pos (core/bm25config-store-positions cfg))
+           (max-t (lim/min-i64 (lim/searchlimits-max-terms sl) 10066329))
+           (max-b (lim/searchlimits-max-bytes sl))
+           (np-p (vec-len parts)))
+      (bind ((nt i64) (tblen i64) (nblks i64)) (sum-parts-meta parts 0 np-p 0 0 0)
+        (if (or (fx> nt max-t) (fx> tblen max-b))
+          nil
+          (let* ((avg-dl (if (and (fx> nd 0) (fx> tot-tok 0)) (f64/ (f64 tot-tok) (f64 nd)) 0.0))
+                 (tstr (concat-part-tbytes parts 0 np-p (strbuf-new tblen)))
+                 (toffs (concat-part-offs parts 0 0 np-p 0 0 (i32-vec-make (fx+ nt 1) 0)))
+                 (poffs (concat-part-offs parts 1 0 np-p 0 0 (i32-vec-make (fx+ nt 1) 0)))
+                 (pdocs (concat-part-i32 parts 0 0 np-p 0 (i32-vec-make tot-np 0)))
+                 (ptfs (concat-part-i32 parts 1 0 np-p 0 (i32-vec-make tot-np 0)))
+                 (ppo (if store-pos
+                        (concat-part-offs parts 2 0 np-p 0 0 (i32-vec-make (fx+ tot-np 1) 0))
+                        (i32-vec-make 0 0)))
+                 (ppos (if store-pos
+                         (concat-part-i32 parts 2 0 np-p 0 (i32-vec-make tot-npos 0))
+                         (i32-vec-make 0 0)))
+                 (ht (if (fx<= nt 0)
+                       (i32-vec-make 0 -1)
+                       (let ((ht-sz (par-next-pow2 (fx+ (fxshl nt 1) 1) 16)))
+                         (par-ht-loop tstr toffs 0 nt (fx- ht-sz 1) (i32-vec-make ht-sz -1)))))
+                 (idfs (concat-part-f64 parts 0 0 np-p 0 (lim/f64-vec-zeros nt)))
+                 (ik1s (concat-part-f64 parts 1 0 np-p 0 (lim/f64-vec-zeros nt)))
+                 (tmax (concat-part-f64 parts 2 0 np-p 0 (lim/f64-vec-zeros nt)))
+                 (tmq (concat-part-i32 parts 3 0 np-p 0 (i32-vec-make nt 0)))
+                 (bo (concat-part-offs parts 3 0 np-p 0 0 (i32-vec-make (fx+ nt 1) 0)))
+                 (bdoc (concat-part-i32 parts 4 0 np-p 0 (i32-vec-make nblks 0)))
+                 (btf (concat-part-i32 parts 5 0 np-p 0 (i32-vec-make nblks 0)))
+                 (bsc (concat-part-f64 parts 3 0 np-p 0 (lim/f64-vec-zeros nblks)))
+                 (bq (concat-part-i32 parts 6 0 np-p 0 (i32-vec-make nblks 0))))
+            (core/make-bm25index cfg nd nt tot-np (if store-pos tot-npos 0)
+                                 tot-tok avg-dl dl dnorms tstr toffs ht
+                                 idfs ik1s tmax poffs pdocs ptfs ppo ppos
+                                 bo bdoc btf bsc bq tmq))))))
+
+  ;; Parallel 2-stage partitioned BM25 builder (zero bm25_core edits -> +0 B scalar, 100% bit-identical to bm25-build-cfg).
+  (def bm25-build-cfg-par ((docs (vec str)) (raw-cfg core/Bm25Config) (threads i64)) -> (res/Result core/Bm25Index str)
+    (match (core/bm25-validate-config raw-cfg)
+      ((res/Err e) (res/Err e))
+      ((res/Ok cfg)
+       (let* ((sl (core/bm25config-limits cfg))
+              (nd (vec-len docs)))
+         (cond
+           ((or (fx< threads 1) (fx> threads 256)) (res/Err "bm25: threads out of allowed range"))
+           ((fx> nd (lim/searchlimits-max-docs sl)) (res/Err "bm25: document count exceeds max-docs limit"))
+           ((or (fx<= threads 1) (fx< nd 256)) (bm25-build-cfg docs cfg))
+           (t
+            (let ((tot-bytes (sum-doc-bytes docs 0 nd 0)))
+              (if (fx< tot-bytes 16384)
+                (bm25-build-cfg docs cfg)
+                (let ((nc (lim/min-i64 nd (lim/min-i64 16 threads))))
+                  (bind ((st i64) (emsg str) (tot-tok i64) (tot-np i64) (tot-npos i64)
+                         (dl i32-vec) (dnorms f64-vec) (parts (vec Bm25Part)))
+                        (build-shards-and-parts docs cfg sl nd tot-bytes nc)
+                    (cond
+                      ((fx= st 1) (res/Err emsg))
+                      ((fx= st 2) (bm25-build-cfg docs cfg))
+                      ((fx= st 3)
+                       (let ((sp (core/bm25config-store-positions cfg)))
+                         (res/Ok (core/build-derived-index cfg nd 0 0 dl "" (i32-vec-make 1 0) (i32-vec-make 1 0)
+                                   (i32-vec-make 0 0) (i32-vec-make 0 0)
+                                   (i32-vec-make (if sp 1 0) 0) (i32-vec-make 0 0)))))
+                      (t
+                       (let ((idx (assemble-from-parts cfg sl nd tot-tok tot-np tot-npos dl dnorms parts)))
+                         (if (null idx) (bm25-build-cfg docs cfg) (res/Ok idx)))))))))))))))
+
+  ;; Parallel sharded BM25 builder with default configuration (100% bit-identical to bm25-build).
+  (def bm25-build-par ((docs (vec str)) (threads i64)) -> (res/Result core/Bm25Index str)
+    (bm25-build-cfg-par docs (core/default-bm25-config) threads)))

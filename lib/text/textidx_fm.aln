@@ -2,7 +2,8 @@
 (module text.textidx_fm
   (import result :as r)
   (import text.textidx_sais :as s)
-  (export TextIdxFM textidx-bwt textidx-ibwt textidx-fm-build textidx-fm-count textidx-fm-locate)
+  (export TextIdxFM textidx-bwt textidx-ibwt textidx-fm-build textidx-fm-count textidx-fm-locate
+    textidx-fm-count-batch-par textidx-fm-locate-batch-par)
 
   ;; An immutable query closure keeps trusted tables unreachable to forged records.
   (type TextIdxFM (fn (s/TextIdxBytes bool) (r/Result (or int i32-vec) str)))
@@ -587,4 +588,224 @@
 
   ;; LF-restored offsets are sorted ascending, including matches that overlap.
   (def textidx-fm-locate ((query TextIdxFM) (pattern s/TextIdxBytes)) -> (r/Result i32-vec str)
-    (match (query pattern t) ((r/Ok v) (if (i32-vecp v) (r/Ok v) (r/Err "textidx: bad locations"))) ((r/Err msg) (r/Err msg)))))
+    (match (query pattern t) ((r/Ok v) (if (i32-vecp v) (r/Ok v) (r/Err "textidx: bad locations"))) ((r/Err msg) (r/Err msg))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel batch TextIdx FM-index count and locate APIs (zero scalar bloat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits [0..total) into nc balanced contiguous (lo . hi) ranges.
+  (def- tfm-chunk-ranges ((total i64) (nc i64) (ci i64) (lo i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo total))
+      (apply vec (reverse acc))
+      (let* ((rem (fx- total lo)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (hi (let ((h (fx+ lo step))) (if (fx< h total) h total))))
+        (tfm-chunk-ranges total nc (fx+ ci 1) hi (cons (cons lo hi) acc)))))
+
+  ;; Sequential count batch loop preserving exact first-error order.
+  (def- tfm-count-seq ((query TextIdxFM) (pats (vec s/TextIdxBytes)) (i i64) (n i64) (out !i64-vec)) -> (r/Result i64-vec str)
+    (if (fx>= i n) (r/Ok out)
+      (match (textidx-fm-count query (vec-ref pats i))
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok c) (tfm-count-seq query pats (fx+ i 1) n (i64-vec-set out i (if (fixnump c) c 0)))))))
+
+  ;; Counts pats[lo..hi) into flat !i64-vec (slot 0: 0 OK, -1 err + failing index in slot 1; results at [1..)).
+  (def- tfm-count-chunk ((query TextIdxFM) (pats (vec s/TextIdxBytes)) (lo i64) (i i64) (hi i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i hi) (i64-vec-set out 0 0)
+      (match (textidx-fm-count query (vec-ref pats i))
+        ((r/Err _msg) (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 -1) 1 i))
+        ((r/Ok c) (tfm-count-chunk query pats lo (fx+ i 1) hi (i64-vec-set out (fx+ 1 (fx- i lo)) (if (fixnump c) c 0)))))))
+
+  ;; Scans count chunk buffers for first failing index (-1 if all OK).
+  (def- tfm-count-err ((parts (vec i64-vec)) (w i64) (nw i64)) -> i64
+    (if (fx>= w nw) -1
+      (let ((v (vec-ref parts w)))
+        (if (fx< (i64-vec-ref v 0) 0) (i64-vec-ref v 1) (tfm-count-err parts (fx+ w 1) nw)))))
+
+  ;; Concatenates count chunk payloads v[1..len) into out[0..n).
+  (def- tfm-concat-counts ((parts (vec i64-vec)) (w i64) (nw i64) (j i64) (off i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= w nw) out
+      (let* ((v (vec-ref parts w)) (m (fx- (i64-vec-len v) 1)))
+        (if (fx>= j m)
+          (tfm-concat-counts parts (fx+ w 1) nw 0 (fx+ off m) out)
+          (tfm-concat-counts parts w nw (fx+ j 1) off (i64-vec-set out (fx+ off j) (i64-vec-ref v (fx+ j 1))))))))
+
+  ;; Parallel batch FM-index count (flat i64-vec handoff, bit-exact with textidx-fm-count).
+  (def textidx-fm-count-batch-par ((query TextIdxFM) (patterns (vec s/TextIdxBytes)) (threads int)) -> (r/Result i64-vec str)
+    (if (not (and (fixnump threads) (fx>= threads 1) (fx<= threads 256)))
+      (r/Err "textidx: threads out of allowed range")
+      (let ((n (vec-len patterns))
+            (nt (if (fixnump threads) threads 1)))
+        (cond
+          ((fx= n 0) (r/Ok (i64-vec-make 0 0)))
+          ((or (fx<= nt 1) (fx< n 16)) (tfm-count-seq query patterns 0 n (i64-vec-make n 0)))
+          (t
+           (let* ((nc0 (if (fx> nt 16) 16 nt))
+                  (nc (if (fx< nc0 n) nc0 n))
+                  (ranges (tfm-chunk-ranges n nc 0 0 nil))
+                  (active (vec-len ranges))
+                  (parts (pmap-vec
+                           (lambda ((rg (pair i64 i64))) -> i64-vec
+                             (let ((lo (car rg)) (hi (cdr rg)))
+                               (if (fx>= lo hi) (i64-vec-make 1 0)
+                                 (tfm-count-chunk query patterns lo lo hi (i64-vec-make (fx+ 1 (fx- hi lo)) 0)))))
+                           (tfm-pad-ranges ranges)))
+                  (eidx (tfm-count-err parts 0 active)))
+             (if (fx>= eidx 0)
+               (match (textidx-fm-count query (vec-ref patterns eidx))
+                 ((r/Err msg) (r/Err msg))
+                 ((r/Ok _) (tfm-count-seq query patterns 0 n (i64-vec-make n 0))))
+               (r/Ok (tfm-concat-counts parts 0 active 0 0 (i64-vec-make n 0))))))))))
+
+  ;; Copies i32-vec src[src-off..src-off+cnt) into dst[dst-off..dst-off+cnt).
+  (def- tfm-copy-i32-off ((dst !i32-vec) (src &i32-vec) (src-off i64) (dst-off i64) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i cnt) dst
+      (tfm-copy-i32-off (i32-vec-set dst (fx+ dst-off i) (i32-vec-ref src (fx+ src-off i))) src src-off dst-off (fx+ i 1) cnt)))
+
+  ;; Grows flat i32-vec to hold at least need elements.
+  (def- tfm-grow-i32 ((buf !i32-vec) (pos i64) (need i64)) -> !i32-vec
+    (let ((cap (len buf)))
+      (if (fx<= need cap) buf
+        (let* ((dbl (fxshl cap 1)) (nc (if (fx> dbl need) dbl need)))
+          (tfm-copy-i32-off (i32-vec-make nc 0) buf 0 0 0 pos)))))
+
+  ;; Splits [lo..hi) into nc balanced contiguous ranges prepended to acc.
+  (def- tfm-split-range ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi)) acc
+      (let* ((rem (fx- hi lo)) (left (fx- nc ci)) (step (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (let ((h (fx+ lo step))) (if (fx< h hi) h hi))))
+        (tfm-split-range nhi hi nc (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Sums remaining pattern counts across partial ranges.
+  (def- tfm-sum-rem ((xs (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null xs) acc (tfm-sum-rem (cdr xs) (fx+ acc (fx- (cdr (car xs)) (car (car xs)))))))
+
+  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
+  (def- tfm-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Expands remaining partial ranges using one shared remaining slot budget (rem-slots <= nc).
+  (def- tfm-expand-loop ((xs (list (pair i64 i64))) (rem-slots i64) (rem-tot i64) (rem-cnt i64)
+                         (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (null xs)
+      (apply vec (reverse acc))
+      (let* ((rg (car xs))
+             (lo (car rg))
+             (hi (cdr rg))
+             (m (fx- hi lo))
+             (cap-slots (fx- rem-slots (fx- rem-cnt 1)))
+             (max-sub (if (fx< m cap-slots) m cap-slots))
+             (sub0 (if (fx<= rem-cnt 1) max-sub
+                     (fx/ (fx+ (fx* rem-slots m) (fxshr rem-tot 1)) rem-tot)))
+             (sub
+               (cond
+                 ((fx< sub0 1) 1)
+                 ((fx> sub0 max-sub) max-sub)
+                 (t sub0))))
+        (tfm-expand-loop (cdr xs) (fx- rem-slots sub) (fx- rem-tot m) (fx- rem-cnt 1)
+                         (tfm-split-range lo hi sub 0 acc)))))
+
+  ;; Prepares next parallel wave ranges from remaining list rem (ascending order), strictly <= nc non-empty tasks.
+  (def- tfm-expand-ranges ((rem (list (pair i64 i64))) (nc i64)) -> (vec (pair i64 i64))
+    (let ((nr (len rem)))
+      (if (fx>= nr nc) (apply vec rem)
+        (let ((tot (tfm-sum-rem rem 0)))
+          (if (fx<= tot nr) (apply vec rem) (tfm-expand-loop rem nc tot nr nil))))))
+
+  ;; Sequential locate batch loop preserving exact first-error order.
+  (def- tfm-locate-seq ((query TextIdxFM) (pats (vec s/TextIdxBytes)) (i i64) (n i64)
+                        (out (!vec i32-vec))) -> (r/Result (vec i32-vec) str)
+    (if (fx>= i n) (r/Ok out)
+      (match (textidx-fm-locate query (vec-ref pats i))
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok v) (tfm-locate-seq query pats (fx+ i 1) n (vec-set out i v))))))
+
+  ;; @opt-hot Locates pats[i..hi) into one flat i32-vec ([status, used, next-i, payload...]); stops cleanly at soft-cap before item i.
+  (def- tfm-locate-chunk ((query TextIdxFM) (pats (vec s/TextIdxBytes)) (i i64) (hi i64)
+                          (pos i64) (soft-cap i64) (buf !i32-vec)) -> i32-vec
+    (cond
+      ((fx>= i hi)
+       (i32-vec-set (i32-vec-set (i32-vec-set buf 0 0) 1 pos) 2 hi))
+      ((and (fx> pos 3) (fx>= pos soft-cap))
+       (i32-vec-set (i32-vec-set (i32-vec-set buf 0 -3) 1 pos) 2 i))
+      (t
+       (match (textidx-fm-locate query (vec-ref pats i))
+         ((r/Err _msg) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 -1) 1 3) 2 i))
+         ((r/Ok v)
+          (let* ((cnt (len v)) (need (fx+ pos (fx+ 1 cnt)))
+                 ((b0 !i32-vec) (tfm-grow-i32 buf pos need))
+                 ((b1 !i32-vec) (i32-vec-set b0 pos cnt))
+                 ((b2 !i32-vec) (tfm-copy-i32-off b1 v 0 (fx+ pos 1) 0 cnt)))
+            (tfm-locate-chunk query pats (fx+ i 1) hi need soft-cap b2)))))))
+
+  ;; Unpacks one chunk buffer flat[pos..used) into out[qi..].
+  (def- tfm-locate-unpack-chunk ((flat i32-vec) (pos i64) (used i64) (qi i64)
+                                 (out (!vec i32-vec))) -> (!vec i32-vec)
+    (if (fx>= pos used) out
+      (let* ((cnt (i32-vec-ref flat pos))
+             (row (tfm-copy-i32-off (i32-vec-make cnt 0) flat (fx+ pos 1) 0 0 cnt)))
+        (tfm-locate-unpack-chunk flat (fx+ (fx+ pos 1) cnt) used (fx+ qi 1) (vec-set out qi row)))))
+
+  ;; Consumes one parallel locate wave in chunk order, returning earliest exact error or scheduling remaining tails.
+  (def- tfm-locate-collect-wave ((query TextIdxFM) (pats (vec s/TextIdxBytes)) (nc i64)
+                                 (ranges (vec (pair i64 i64))) (parts (vec i32-vec)) (w i64) (nw i64)
+                                 (rem (list (pair i64 i64))) (out (!vec i32-vec)))
+      -> (r/Result (vec i32-vec) str)
+    (if (fx>= w nw)
+      (if (null rem)
+        (r/Ok out)
+        (tfm-locate-run-waves query pats nc (tfm-expand-ranges (reverse rem) nc) out))
+      (let* ((rg (vec-ref ranges w)) (lo (car rg)) (hi (cdr rg))
+             (flat (vec-ref parts w))
+             (st (i32-vec-ref flat 0)) (used (i32-vec-ref flat 1)) (ni (i32-vec-ref flat 2)))
+        (cond
+          ((fx= st 0)
+           (tfm-locate-collect-wave query pats nc ranges parts (fx+ w 1) nw rem
+             (tfm-locate-unpack-chunk flat 3 used lo out)))
+          ((fx= st -3)
+           (tfm-locate-collect-wave query pats nc ranges parts (fx+ w 1) nw (cons (cons ni hi) rem)
+             (tfm-locate-unpack-chunk flat 3 used lo out)))
+          ((null rem)
+           (match (textidx-fm-locate query (vec-ref pats ni))
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok _) (tfm-locate-seq query pats 0 (vec-len pats) (vec-make (vec-len pats) (i32-vec-make 0 0))))))
+          (t
+           (tfm-locate-run-waves query pats nc (tfm-expand-ranges (reverse (cons (cons ni (fx+ ni 1)) rem)) nc) out))))))
+
+  ;; Executes parallel pmap-vec locate waves until all chunks complete (zero wasted work on soft-cap).
+  (def- tfm-locate-run-waves ((query TextIdxFM) (pats (vec s/TextIdxBytes)) (nc i64)
+                              (ranges (vec (pair i64 i64))) (out (!vec i32-vec)))
+      -> (r/Result (vec i32-vec) str)
+    (let* ((active (vec-len ranges))
+           (soft-cap (let ((c (fx/ 4194304 active))) (if (fx< c 4096) 4096 c)))
+           (parts (pmap-vec
+                    (lambda ((rg (pair i64 i64))) -> i32-vec
+                      (let ((lo (car rg)) (hi (cdr rg)))
+                        (if (fx>= lo hi)
+                          (i32-vec-set (i32-vec-make 3 0) 1 3)
+                          (let* ((m (fx- hi lo))
+                                 (ic0 (fx+ 3 (fxshl m 3)))
+                                 (ic (if (fx< ic0 64) 64 (if (fx> ic0 soft-cap) soft-cap ic0))))
+                            (tfm-locate-chunk query pats lo hi 3 soft-cap (i32-vec-make ic 0))))))
+                    (tfm-pad-ranges ranges))))
+      (tfm-locate-collect-wave query pats nc ranges parts 0 active nil out)))
+
+  ;; Parallel batch FM-index locate (flat i32-vec handoff, bit-exact with textidx-fm-locate).
+  (def textidx-fm-locate-batch-par ((query TextIdxFM) (patterns (vec s/TextIdxBytes)) (threads int)) -> (r/Result (vec i32-vec) str)
+    (if (not (and (fixnump threads) (fx>= threads 1) (fx<= threads 256)))
+      (r/Err "textidx: threads out of allowed range")
+      (let ((n (vec-len patterns))
+            (nt (if (fixnump threads) threads 1)))
+        (cond
+          ((fx= n 0) (r/Ok (vec)))
+          ((or (fx<= nt 1) (fx< n 4)) (tfm-locate-seq query patterns 0 n (vec-make n (i32-vec-make 0 0))))
+          (t
+           (let* ((nc0 (if (fx> nt 16) 16 nt))
+                  (nc (if (fx< nc0 n) nc0 n))
+                  (ranges (tfm-chunk-ranges n nc 0 0 nil)))
+             (tfm-locate-run-waves query patterns nc ranges (vec-make n (i32-vec-make 0 0))))))))))

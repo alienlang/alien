@@ -6,6 +6,52 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Scaled pure `lib/text/` multi-core `pmap-vec` pipelines across `T=1..16` (including `T=2` and `T=3` via 4-lane
+  no-op padding so `rt_b_pmap_vec` forks cleanly while executing strictly `<= threads` non-empty work items) across
+  `bm25_build.aln`, `bm25_bmw.aln`, `bm25.aln`, `search.aln`, `aho_corasick.aln`, `fm_index.aln`, `textidx_fm.aln`,
+  `textidx_myers.aln`, and `wordpiece.aln` with strict bit-exact deterministic parity, zero `-Os` bloat on scalar-only
+  callers (`+0 B` byte-identical across all six scalar-only `-Os` binaries and `app_dw_x64`), zero `src/` or
+  `budgets.json` edits, and 0 `@opt-hot` fallbacks across both x86-64 and AArch64:
+  - Added explicit `-par` APIs completely separated from scalar paths (`threads` is a strict upper bound on non-empty
+    `pmap-vec` tasks across both initial and retry waves via a shared remaining slot budget `rem-slots <= threads`,
+    capped at `16` or `32`) with flat zero-box primitive-vector `pmap-vec` worker handoff, chunk-level wave retry on
+    soft-cap output overflow (zero discarded parallel work), and exact per-row first-error-order validation:
+    `bm25-build-par` / `bm25-build-cfg-par` (2-stage partitioned parallel shard + k-way term merge + parallel BMW
+    blocks + exact vocab hash table, whole-struct `equal` and live-query parity with `bm25-build-cfg`),
+    `bm25-search-batch` / `bm25-search-batch-par`, `bm25-query-batch` / `bm25-query-batch-par` (parallel per-row
+    parse+eval preserving exact first-error order), `hybrid-build-par` / `hybrid-build-cfg-par`,
+    `hybrid-query-batch-opts` / `hybrid-query-batch-par` / `hybrid-query-batch-opts-par`, `ac-count-par` /
+    `ac-find-all-par` (fast short-text/T=1 guard before pattern-length scan, exact `(max-pat-len - 1)`-byte overlap
+    warmup, bounded Wu-Manber range scan, and zero-alloc early-stop count-first flat `!i32-vec` dense path rejecting
+    `max-results=1` on 2 MB of `'a'` in `~4.5 us` and default `1M`-result 2M-byte dense overflows at `1.5 MiB` RSS vs
+    `69.0 MiB` scalar -- `45.4x` lower RSS and `30x` faster), `ac-count-batch-par` / `ac-find-all-batch-par` /
+    `ac-find-leftmost-longest-batch-par` / `ac-replace-all-batch-par`, `fm-count-batch-par` / `fm-count-slices-par` /
+    `fm-locate-batch-par`, `textidx-fm-count-batch-par` / `textidx-fm-locate-batch-par`, `textidx-myers-search-par`
+    (exact `2 * m` overlap with `wm-verify-only` avoiding redundant single-threaded scans on false-positive WM seeds:
+    `2.31x`/`3.52x`/`3.40x` at T4/T8/T16) / `textidx-myers-distance-batch-par` / `textidx-myers-search-batch-par`, and
+    `wordpiece-encode-batch-par`.
+  - Interleaved 5-round warm medians vs `f1a7dd093f` (pinned to 16 cores, `T1` / `T4` / `T8` / `T16`, bit-exact
+    checksums including live `bm25-search` on parallel-built indexes): Myers batch distance 1.00x / 3.86x / 7.61x /
+    14.72x, BM25 boolean/phrase query batch 1.00x / 3.78x / 7.45x / 14.34x, Aho-Corasick single-text count 1.00x /
+    3.89x / 7.55x / 14.28x, FM batch locate 1.01x / 3.79x / 7.71x / 13.90x (large 6k x 1000-hit wave-retry batch
+    3.90x / 7.48x / 14.90x), hybrid query batch 1.00x / 3.80x / 6.90x / 11.78x, Aho-Corasick single-text WM find-all
+    0.99x / 3.24x / 5.91x / 9.86x, FM batch count 0.98x / 3.42x / 6.15x / 9.79x, WordPiece encode batch 1.02x / 3.40x /
+    5.79x / 9.66x (large 32 x 1.2 MB wave-retry batch 3.73x / 6.77x / 11.58x), BM25 search batch 0.99x / 3.85x /
+    7.64x / 9.45x (large 120k k=10 wave-retry batch 3.48x / 6.09x / 9.46x), Myers single-text search 1.00x / 2.88x /
+    5.08x / 8.24x, TextIdx FM batch count 1.00x / 3.01x / 4.95x / 7.14x, BM25 English stemmed build 1.08x / 2.27x /
+    4.52x / 5.91x, and BM25 ASCII build 1.01x / 1.85x / 1.58x / 3.14x. Nested `pmap-vec` calls execute without
+    deadlock (caveat: single-text `ac-count-par` / `ac-find-all-par` invoked inside an outer `pmap-vec` still run
+    chunk overlap warmups sequentially; callers already inside an outer `pmap-vec` should pass `threads = 1` or call
+    the scalar API).
+  - Added whole-index `Bm25Index` `equal` + live query parity, threshold-crossing, boundary overlap `+/-1` (exact
+    65,536 B DFA, WM, and forced-sparse automata, Myers strict `2 * m` / `drop-le +/-1` / end-0 / multi-word), WM
+    result-limit sum & false-positive checks, in-module Aho-Corasick retry-wave slot-budget invariant (`<= threads`
+    verified under 3-tail `T=4` overflow), whole-result distinct-row wave-overflow retry tests across all 8 retry-wave
+    APIs (including both `ac-find-all-batch-par` and `ac-find-leftmost-longest-batch-par`),
+    BM25 merge limits, dual-error-order (BM25 phrase-limit vs syntax, AC result-limit vs text-limit, WordPiece `> 4 MB`
+    length vs UTF-8), nested `pmap-vec`, and `T=1/2/3/4/8/16` bit-exact parity tests across
+    `tests/stdlib/text/{search_test,automata_test,textidx_test,bpe_test}.aln` (100% pure ASCII, verified across `-O1`,
+    `-O2`, `GC64K`, and live `qemu-aarch64`).
 - Accelerated AArch64 polymorphic equality, numeric vector/struct NaN and equality scans, string quoting/escaping,
   `u8-vec` copy/fill, and streaming I/O runtime kernels across `src/air/rt/` (`xa_air_rt_w1_data_poly.aln`,
   `xa_air_rt_w1_sys_io.aln`, `xa_air_rt_w1_fd.aln`): added NEON 32B/16B `f64-vec` / `f32-vec` / boxed-vec / raw-struct

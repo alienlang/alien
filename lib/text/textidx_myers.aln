@@ -2,7 +2,8 @@
 (module text.textidx_myers
   (import result :as r)
   (import text.textidx_sais :as s)
-  (export TextIdxSearch TextIdxTrace textidx-myers-distance textidx-myers-search textidx-myers-traceback)
+  (export TextIdxSearch TextIdxTrace textidx-myers-distance textidx-myers-search textidx-myers-traceback
+    textidx-myers-search-par textidx-myers-distance-batch-par textidx-myers-search-batch-par)
 
   ;; Best distance and parallel arrays of exclusive text ends and exact distances.
   (type TextIdxSearch (tuple int i32-vec i32-vec))
@@ -459,4 +460,367 @@
           (if (not (and (s/textidx-budget? lim 0 cells) (s/textidx-budget? lim 0 ops))) (r/Err "textidx: traceback workspace exceeds limits")
             (let* ((x (packed text)) (p (packed pat)) (dp (trace-matrix x p cols 1 0 cols (i32-vec-make cells 0)))
                    (score (i32-vec-ref dp (fx- cells 1))))
-              (r/Ok (trace-path x p dp cols m e score ops (u8-vec-make ops 0))))))))))
+              (r/Ok (trace-path x p dp cols m e score ops (u8-vec-make ops 0)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel Myers approximate search and batch distance/search (zero scalar bloat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits [0..total) into nc balanced contiguous (lo . hi) ranges.
+  (def- my-even-ranges ((total i64) (nc i64) (ci i64) (lo i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo total))
+      (apply vec (reverse acc))
+      (let* ((rem (fx- total lo)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (hi (let ((h (fx+ lo step))) (if (fx< h total) h total))))
+        (my-even-ranges total nc (fx+ ci 1) hi (cons (cons lo hi) acc)))))
+
+  ;; Pre-validates every pattern's fits? budget against lim in exact index order, returning total pattern bytes or -1.
+  (def- (my-validate-pats a) ((pats (vec s/TextIdxBytes)) (n i64) (lim a) (search bool) (i i64) (cnt i64) (acc i64)) -> i64
+    (if (fx>= i cnt) acc
+      (let* ((m (len (vec-ref pats i))) (w (block-count m)))
+        (if (not (fits? lim n m w search)) -1
+          (my-validate-pats pats n lim search (fx+ i 1) cnt (fx+ acc (if (fx= m 0) 1 m)))))))
+
+  ;; Partitions pats[0..cnt) into <= nc work-balanced contiguous ranges weighted by pattern length.
+  (def- my-pat-ranges ((pats (vec s/TextIdxBytes)) (cnt i64) (nc i64) (ci i64) (lo i64) (i i64)
+                       (acc-w i64) (rem-w i64) (out (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (cond
+      ((fx>= lo cnt) (apply vec (reverse out)))
+      ((or (fx>= (fx+ ci 1) nc) (fx>= i cnt)) (apply vec (reverse (cons (cons lo cnt) out))))
+      (t
+       (let* ((left (fx- nc ci)) (target (fx/ (fx+ rem-w (fx- left 1)) left))
+              (pl (len (vec-ref pats i))) (nw (fx+ acc-w (if (fx= pl 0) 1 pl)))
+              (ni (fx+ i 1)) (rem-n (fx- cnt ni)))
+         (if (or (fx>= nw target) (fx<= rem-n (fx- left 1)))
+           (my-pat-ranges pats cnt nc (fx+ ci 1) ni ni 0 (if (fx> rem-w nw) (fx- rem-w nw) 0) (cons (cons lo ni) out))
+           (my-pat-ranges pats cnt nc ci lo ni nw rem-w out))))))
+
+  ;; Copies i32-vec src[src-off..src-off+cnt) into dst[dst-off..dst-off+cnt) adding delta.
+  (def- my-copy-i32-add ((dst !i32-vec) (src &i32-vec) (src-off i64) (dst-off i64) (delta i64) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i cnt) dst
+      (my-copy-i32-add (i32-vec-set dst (fx+ dst-off i) (fx+ (i32-vec-ref src (fx+ src-off i)) delta))
+                       src src-off dst-off delta (fx+ i 1) cnt)))
+
+  ;; Counts hits in we[i..n) with end > drop-le.
+  (def- my-count-keep ((we i32-vec) (drop-le i64) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (my-count-keep we drop-le (fx+ i 1) n (if (fx> (i32-vec-ref we i) drop-le) (fx+ acc 1) acc))))
+
+  ;; Packs kept (end + scan-lo, cost) pairs from we/wc into flat i32-vec out[2..2+k) and out[2+k..2+2*k).
+  (def- my-pack-kept ((out !i32-vec) (we i32-vec) (wc i32-vec) (drop-le i64) (scan-lo i64)
+                      (k i64) (i i64) (j i64) (n i64)) -> i32-vec
+    (if (fx>= i n) out
+      (let ((e (i32-vec-ref we i)))
+        (if (fx> e drop-le)
+          (my-pack-kept (i32-vec-set (i32-vec-set out (fx+ 2 j) (fx+ e scan-lo)) (fx+ (fx+ 2 k) j) (i32-vec-ref wc i))
+                        we wc drop-le scan-lo k (fx+ i 1) (fx+ j 1) n)
+          (my-pack-kept out we wc drop-le scan-lo k (fx+ i 1) j n)))))
+
+  ;; Runs exact myers-run on x[scan-lo..hi) with 2*m overlap and packs [best, kept-cnt, ends..., costs...].
+  (def- my-search-one-chunk ((x u8-vec) (masks i64-vec) (m i64) (budget i64) (lo i64) (hi i64)) -> i32-vec
+    (let* ((s0 (fx- lo (fxshl m 1))) (scan-lo (if (fx< s0 0) 0 s0))
+           (drop-le (if (fx= lo 0) -1 (fx- lo scan-lo)))
+           (wlen (fx- hi scan-lo))
+           (ans (myers-run (wm-slice x scan-lo (fx- wlen 1) (u8-vec-make wlen 0)) masks m budget))
+           (wb0 (at ans 0)) (wb (if (fixnump wb0) wb0 m))
+           (we (at ans 1)) (wc (at ans 2)) (wn (len we))
+           (kept (my-count-keep we drop-le 0 wn 0))
+           ((out !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make (fx+ 2 (fxshl kept 1)) 0) 0 wb) 1 kept)))
+      (my-pack-kept out we wc drop-le scan-lo kept 0 0 wn)))
+
+  ;; Computes global min best and total kept hits across chunk buffers parts[0..nw).
+  (def- my-merge-stats ((parts (vec i32-vec)) (w i64) (nw i64) (best i64) (tot i64)) -> (pair i64 i64)
+    (if (fx>= w nw) (cons best tot)
+      (let* ((v (vec-ref parts w)) (b (i32-vec-ref v 0)) (k (i32-vec-ref v 1)))
+        (my-merge-stats parts (fx+ w 1) nw (if (fx< b best) b best) (fx+ tot k)))))
+
+  ;; Concatenates chunk ends or costs (is-cost?=nil -> ends at offset 2, t -> costs at offset 2+k).
+  (def- my-concat-chunk-field ((parts (vec i32-vec)) (is-cost? bool) (w i64) (nw i64) (off i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= w nw) out
+      (let* ((v (vec-ref parts w)) (k (i32-vec-ref v 1)) (src-off (if is-cost? (fx+ 2 k) 2)))
+        (my-concat-chunk-field parts is-cost? (fx+ w 1) nw (fx+ off k)
+          (my-copy-i32-add out v src-off off 0 0 k)))))
+
+  ;; Verifies disjoint pigeonhole windows for textidx-myers-search-par; returns nil when best > budget
+  ;; instead of running a redundant single-threaded full myers-run fallback.
+  (def- wm-verify-only ((x u8-vec) (masks i64-vec) (m i64) (budget i64) (wins i32-vec) (i i64)
+                        (best i64) (cnt i64) (ends !i32-vec) (costs !i32-vec)) -> (? TextIdxSearch)
+    (if (fx>= i (i32-vec-ref wins 128))
+      (if (fx<= best budget) (finish-hits best cnt ends costs) nil)
+      (let* ((pi (fxshl i 1)) (lo (i32-vec-ref wins pi)) (wlen (fx- (i32-vec-ref wins (fx+ pi 1)) lo))
+             (ans (myers-run (wm-slice x lo (fx- wlen 1) (u8-vec-make wlen 0)) masks m budget))
+             (wb (at ans 0)) (we (at ans 1)) (wc (at ans 2))
+             (nb (if (and (fixnump wb) (fx< wb best)) wb best))
+             (lim (fx+ (len x) 1))
+             ((e1 !i32-vec) (wm-app we lo 0 lim cnt ends))
+             ((c1 !i32-vec) (wm-app wc 0 0 lim cnt costs)))
+        (wm-verify-only x masks m budget wins (fx+ i 1) nb (fx+ cnt (len we)) e1 c1))))
+
+  ;; Parallel single-text Myers approximate search with exact 2*m overlap (bit-exact with textidx-myers-search).
+  ;; Keeps fast Wu-Manber prefilter on sparse inputs and dispatches parallel Myers DP across chunks when DP dominates.
+  (def (textidx-myers-search-par a) ((text s/TextIdxBytes) (pattern s/TextIdxBytes) (k int) (lim a) (threads int)) -> (r/Result TextIdxSearch str)
+    (if (not (and (fixnump threads) (fx>= threads 1) (fx<= threads 256)))
+      (r/Err "textidx: threads out of allowed range")
+      (let* ((n (len text))
+             (m (len pattern))
+             (words (block-count m))
+             (nt (if (fixnump threads) threads 1)))
+        (if (not (and (fixnump k) (fx>= k 0) (fits? lim n m words t)))
+          (r/Err "textidx: invalid Myers threshold or workspace")
+          (let* ((budget (if (fixnump k) k 0))
+                 (nc0 (if (fx> nt 16) 16 nt))
+                 (nc (if (fx< nc0 n) nc0 n)))
+            (cond
+              ((or (fx<= nt 1) (fx= m 0) (fx< n 16384) (fx>= (fx* (fxshl m 1) nc) (fxshr n 1)))
+               (textidx-myers-search text pattern k lim))
+              (t
+               (let* ((x (packed text)) (pat (packed pattern))
+                      (pad (if (fx= words 1) (fx- 64 m) 0))
+                      ((m0 !i64-vec) (if (fx= pad 0) (i64-vec-make (fxshl words 8) 0)
+                                       (fill-u64 (i64-vec-make 256 0) 255 (u64- (u64-shl 1 pad) 1))))
+                      (masks (peq pat 0 0 pad m0))
+                      (wm-ok? (and (fx>= n 1024) (fx>= m 16) (fx<= budget 15) (fx>= (fx/ m (fx+ budget 1)) 9)))
+                      (wm-ans (if (not wm-ok?) nil
+                                (let* ((step (fx/ m (fx+ budget 1))) (sl (if (fx< step 256) step 256))
+                                       (skip (wm-build pat budget 0 (fx- sl 4) step (u8-vec-make 1024 (fx- sl 3))))
+                                       (wins (wm-scan x pat skip budget sl step 0 0 (i32-vec-make 129 0))))
+                                  (if (fx> (i32-vec-ref wins 128) 0)
+                                    (wm-verify-only x masks m budget wins 0 m 0 (i32-vec-make 16 0) (i32-vec-make 16 0))
+                                    nil)))))
+                 (if (not (null wm-ans))
+                   (r/Ok wm-ans)
+                   (let* ((ranges (my-even-ranges n nc 0 0 nil)) (active (vec-len ranges))
+                          (parts (pmap-vec
+                                   (lambda ((rg (pair i64 i64))) -> i32-vec
+                                     (let ((lo (car rg)) (hi (cdr rg)))
+                                       (if (fx>= lo hi) (i32-vec-set (i32-vec-make 2 0) 0 m)
+                                         (my-search-one-chunk x masks m budget lo hi))))
+                                   (my-pad-ranges ranges)))
+                          (st (my-merge-stats parts 0 active m 0))
+                          (tot (cdr st)))
+                     (r/Ok (vec (car st)
+                                (my-concat-chunk-field parts nil 0 active 0 (i32-vec-make tot 0))
+                                (my-concat-chunk-field parts t 0 active 0 (i32-vec-make tot 0))))))))))))))
+
+  ;; Computes exact Myers distance against already-packed text x for one pre-validated pattern.
+  (def- my-dist-one ((x u8-vec) (pattern s/TextIdxBytes)) -> i64
+    (let ((n (len x)) (m (len pattern)))
+      (cond
+        ((fx= m 0) n)
+        ((fx= n 0) m)
+        (t (let* ((words (block-count m)) (pat (packed pattern)) (shift (fx- 63 (fxand (fx- m 1) 63)))
+                  (masks (peq pat 0 0 0 (i64-vec-make (fxshl words 8) 0))))
+             (if (fx= words 1)
+               (distance-one x masks shift 0 (all-ones) 0 m)
+               (distance-blocks x masks words shift 0
+                 (init-bstate (i64-vec-make (fx+ (fx* words 3) 1) 0) 0 words m))))))))
+
+  ;; Computes distances for pats[lo..hi) into a flat !i64-vec of length hi - lo.
+  (def- my-dist-chunk ((x u8-vec) (pats (vec s/TextIdxBytes)) (lo i64) (i i64) (hi i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i hi) out
+      (my-dist-chunk x pats lo (fx+ i 1) hi (i64-vec-set out (fx- i lo) (my-dist-one x (vec-ref pats i))))))
+
+  ;; Concatenates flat i64-vec chunks into out[0..cnt).
+  (def- my-concat-i64 ((parts (vec i64-vec)) (w i64) (nw i64) (j i64) (off i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= w nw) out
+      (let* ((v (vec-ref parts w)) (m (i64-vec-len v)))
+        (if (fx>= j m)
+          (my-concat-i64 parts (fx+ w 1) nw 0 (fx+ off m) out)
+          (my-concat-i64 parts w nw (fx+ j 1) off (i64-vec-set out (fx+ off j) (i64-vec-ref v j)))))))
+
+  ;; Parallel batch Myers global edit distance against one text (pre-validated, packs text once, flat i64-vec handoff).
+  (def (textidx-myers-distance-batch-par a) ((text s/TextIdxBytes) (patterns (vec s/TextIdxBytes)) (lim a) (threads int)) -> (r/Result i64-vec str)
+    (if (not (and (fixnump threads) (fx>= threads 1) (fx<= threads 256)))
+      (r/Err "textidx: threads out of allowed range")
+      (let* ((n (len text))
+             (cnt (vec-len patterns))
+             (nt (if (fixnump threads) threads 1))
+             (tot-w (my-validate-pats patterns n lim nil 0 cnt 0)))
+        (cond
+          ((fx< tot-w 0) (r/Err "textidx: Myers workspace exceeds limits"))
+          ((fx= cnt 0) (r/Ok (i64-vec-make 0 0)))
+          (t
+           (let ((x (packed text)))
+             (if (or (fx<= nt 1) (fx< cnt 4))
+               (r/Ok (my-dist-chunk x patterns 0 0 cnt (i64-vec-make cnt 0)))
+               (let* ((nc0 (if (fx> nt 16) 16 nt))
+                      (nc (if (fx< nc0 cnt) nc0 cnt))
+                      (ranges (my-pat-ranges patterns cnt nc 0 0 0 0 tot-w nil))
+                      (nw (vec-len ranges)))
+                 (if (fx< nw 2)
+                   (r/Ok (my-dist-chunk x patterns 0 0 cnt (i64-vec-make cnt 0)))
+                   (let ((parts (pmap-vec
+                                  (lambda ((rg (pair i64 i64))) -> i64-vec
+                                    (let ((lo (car rg)) (hi (cdr rg)))
+                                      (if (fx>= lo hi) (i64-vec-make 0 0)
+                                        (my-dist-chunk x patterns lo lo hi (i64-vec-make (fx- hi lo) 0)))))
+                                  (my-pad-ranges ranges))))
+                     (r/Ok (my-concat-i64 parts 0 nw 0 0 (i64-vec-make cnt 0)))))))))))))
+
+  ;; Runs exact semiglobal Myers search against already-packed text x for one pre-validated pattern.
+  (def- my-search-one-packed ((x u8-vec) (pattern s/TextIdxBytes) (budget i64)) -> TextIdxSearch
+    (let ((n (len x)) (m (len pattern)))
+      (cond
+        ((fx= m 0) (vec 0 (fill-seq (i32-vec-make (fx+ n 1) 0) 0) (i32-vec-make (fx+ n 1) 0)))
+        ((fx= n 0) (let ((k0 (if (fx<= m budget) 1 0))) (vec m (i32-vec-make k0 0) (i32-vec-make k0 m))))
+        (t
+         (let* ((words (block-count m)) (pat (packed pattern))
+                (pad (if (fx= words 1) (fx- 64 m) 0))
+                ((m0 !i64-vec) (if (fx= pad 0) (i64-vec-make (fxshl words 8) 0)
+                                 (fill-u64 (i64-vec-make 256 0) 255 (u64- (u64-shl 1 pad) 1))))
+                (masks (peq pat 0 0 pad m0)))
+           (if (and (fx>= n 1024) (fx>= m 16) (fx<= budget 15) (fx>= (fx/ m (fx+ budget 1)) 9))
+             (let* ((step (fx/ m (fx+ budget 1))) (sl (if (fx< step 256) step 256))
+                    (skip (wm-build pat budget 0 (fx- sl 4) step (u8-vec-make 1024 (fx- sl 3))))
+                    (wins (wm-scan x pat skip budget sl step 0 0 (i32-vec-make 129 0))))
+               (wm-verify x masks m budget wins 0 m 0 (i32-vec-make 16 0) (i32-vec-make 16 0)))
+             (myers-run x masks m budget)))))))
+
+  ;; Sequential packed search batch loop.
+  (def- my-search-batch-seq ((x u8-vec) (pats (vec s/TextIdxBytes)) (budget i64) (i i64) (cnt i64)
+                             (out (!vec TextIdxSearch))) -> (vec TextIdxSearch)
+    (if (fx>= i cnt) out
+      (my-search-batch-seq x pats budget (fx+ i 1) cnt (vec-set out i (my-search-one-packed x (vec-ref pats i) budget)))))
+
+  ;; Grows flat i32-vec to hold at least need elements.
+  (def- my-grow-i32 ((buf !i32-vec) (pos i64) (need i64)) -> !i32-vec
+    (let ((cap (len buf)))
+      (if (fx<= need cap) buf
+        (let* ((dbl (fxshl cap 1)) (nc (if (fx> dbl need) dbl need)))
+          (my-copy-i32-add (i32-vec-make nc 0) buf 0 0 0 0 pos)))))
+
+  ;; Splits [lo..hi) into nc balanced contiguous ranges prepended to acc.
+  (def- my-split-range ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi)) acc
+      (let* ((rem (fx- hi lo)) (left (fx- nc ci)) (step (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (let ((h (fx+ lo step))) (if (fx< h hi) h hi))))
+        (my-split-range nhi hi nc (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Sums remaining pattern counts across partial ranges.
+  (def- my-sum-rem ((xs (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null xs) acc (my-sum-rem (cdr xs) (fx+ acc (fx- (cdr (car xs)) (car (car xs)))))))
+
+  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
+  (def- my-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Expands remaining partial ranges using one shared remaining slot budget (rem-slots <= nc).
+  (def- my-expand-loop ((xs (list (pair i64 i64))) (rem-slots i64) (rem-tot i64) (rem-cnt i64)
+                        (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (null xs)
+      (apply vec (reverse acc))
+      (let* ((rg (car xs))
+             (lo (car rg))
+             (hi (cdr rg))
+             (m (fx- hi lo))
+             (cap-slots (fx- rem-slots (fx- rem-cnt 1)))
+             (max-sub (if (fx< m cap-slots) m cap-slots))
+             (sub0 (if (fx<= rem-cnt 1) max-sub
+                     (fx/ (fx+ (fx* rem-slots m) (fxshr rem-tot 1)) rem-tot)))
+             (sub
+               (cond
+                 ((fx< sub0 1) 1)
+                 ((fx> sub0 max-sub) max-sub)
+                 (t sub0))))
+        (my-expand-loop (cdr xs) (fx- rem-slots sub) (fx- rem-tot m) (fx- rem-cnt 1)
+                        (my-split-range lo hi sub 0 acc)))))
+
+  ;; Prepares next parallel wave ranges from remaining list rem (ascending order), strictly <= nc non-empty tasks.
+  (def- my-expand-ranges ((rem (list (pair i64 i64))) (nc i64)) -> (vec (pair i64 i64))
+    (let ((nr (len rem)))
+      (if (fx>= nr nc) (apply vec rem)
+        (let ((tot (my-sum-rem rem 0)))
+          (if (fx<= tot nr) (apply vec rem) (my-expand-loop rem nc tot nr nil))))))
+
+  ;; Runs pats[i..hi) into one flat i32-vec ([status, used, next-i, payload...]); stops cleanly at soft-cap before item i.
+  (def- my-search-batch-chunk ((x u8-vec) (pats (vec s/TextIdxBytes)) (budget i64) (i i64) (hi i64)
+                               (pos i64) (soft-cap i64) (buf !i32-vec)) -> i32-vec
+    (cond
+      ((fx>= i hi)
+       (i32-vec-set (i32-vec-set (i32-vec-set buf 0 0) 1 pos) 2 hi))
+      ((and (fx> pos 3) (fx>= pos soft-cap))
+       (i32-vec-set (i32-vec-set (i32-vec-set buf 0 -3) 1 pos) 2 i))
+      (t
+       (let* ((ans (my-search-one-packed x (vec-ref pats i) budget))
+              (wb0 (at ans 0)) (wb (if (fixnump wb0) wb0 0))
+              (we (at ans 1)) (wc (at ans 2)) (k (len we))
+              (need (fx+ pos (fx+ 2 (fxshl k 1))))
+              ((b0 !i32-vec) (my-grow-i32 buf pos need))
+              ((b1 !i32-vec) (i32-vec-set (i32-vec-set b0 pos wb) (fx+ pos 1) k))
+              ((b2 !i32-vec) (my-copy-i32-add b1 we 0 (fx+ pos 2) 0 0 k))
+              ((b3 !i32-vec) (my-copy-i32-add b2 wc 0 (fx+ (fx+ pos 2) k) 0 0 k)))
+         (my-search-batch-chunk x pats budget (fx+ i 1) hi need soft-cap b3)))))
+
+  ;; Unpacks one chunk buffer flat[pos..used) into out[qi..].
+  (def- my-search-unpack-chunk ((flat i32-vec) (pos i64) (used i64) (qi i64)
+                                (out (!vec TextIdxSearch))) -> (!vec TextIdxSearch)
+    (if (fx>= pos used) out
+      (let* ((wb (i32-vec-ref flat pos))
+             (k (i32-vec-ref flat (fx+ pos 1)))
+             (we (my-copy-i32-add (i32-vec-make k 0) flat (fx+ pos 2) 0 0 0 k))
+             (wc (my-copy-i32-add (i32-vec-make k 0) flat (fx+ (fx+ pos 2) k) 0 0 0 k)))
+        (my-search-unpack-chunk flat (fx+ pos (fx+ 2 (fxshl k 1))) used (fx+ qi 1)
+          (vec-set out qi (vec wb we wc))))))
+
+  ;; Consumes one parallel search wave, unpacking completed work and scheduling remaining partial tails.
+  (def- my-search-collect-wave ((x u8-vec) (pats (vec s/TextIdxBytes)) (budget i64) (nc i64)
+                                (ranges (vec (pair i64 i64))) (parts (vec i32-vec)) (w i64) (nw i64)
+                                (rem (list (pair i64 i64))) (out (!vec TextIdxSearch))) -> (vec TextIdxSearch)
+    (if (fx>= w nw)
+      (if (null rem) out
+        (my-search-run-waves x pats budget nc (my-expand-ranges (reverse rem) nc) out))
+      (let* ((rg (vec-ref ranges w)) (lo (car rg)) (hi (cdr rg))
+             (flat (vec-ref parts w))
+             (st (i32-vec-ref flat 0)) (used (i32-vec-ref flat 1)) (ni (i32-vec-ref flat 2))
+             ((out1 (!vec TextIdxSearch)) (my-search-unpack-chunk flat 3 used lo out)))
+        (my-search-collect-wave x pats budget nc ranges parts (fx+ w 1) nw
+          (if (fx= st -3) (cons (cons ni hi) rem) rem) out1))))
+
+  ;; Executes parallel pmap-vec search waves until all chunks complete (zero wasted work on soft-cap).
+  (def- my-search-run-waves ((x u8-vec) (pats (vec s/TextIdxBytes)) (budget i64) (nc i64)
+                             (ranges (vec (pair i64 i64))) (out (!vec TextIdxSearch))) -> (vec TextIdxSearch)
+    (let* ((active (vec-len ranges))
+           (soft-cap (let ((c (fx/ 4194304 active))) (if (fx< c 4096) 4096 c)))
+           (parts (pmap-vec
+                    (lambda ((rg (pair i64 i64))) -> i32-vec
+                      (let ((lo (car rg)) (hi (cdr rg)))
+                        (if (fx>= lo hi)
+                          (i32-vec-set (i32-vec-make 3 0) 1 3)
+                          (let* ((m (fx- hi lo))
+                                 (ic0 (fx+ 3 (fxshl m 3)))
+                                 (ic (if (fx< ic0 64) 64 (if (fx> ic0 soft-cap) soft-cap ic0))))
+                            (my-search-batch-chunk x pats budget lo hi 3 soft-cap (i32-vec-make ic 0))))))
+                    (my-pad-ranges ranges))))
+      (my-search-collect-wave x pats budget nc ranges parts 0 active nil out)))
+
+  ;; Parallel batch Myers approximate search over patterns against one text (pre-validated, bit-exact with textidx-myers-search).
+  (def (textidx-myers-search-batch-par a) ((text s/TextIdxBytes) (patterns (vec s/TextIdxBytes)) (k int) (lim a) (threads int)) -> (r/Result (vec TextIdxSearch) str)
+    (if (not (and (fixnump threads) (fx>= threads 1) (fx<= threads 256)))
+      (r/Err "textidx: threads out of allowed range")
+      (let* ((n (len text))
+             (cnt (vec-len patterns))
+             (nt (if (fixnump threads) threads 1)))
+        (if (not (and (fixnump k) (fx>= k 0)))
+          (r/Err "textidx: invalid Myers threshold or workspace")
+          (let ((tot-w (my-validate-pats patterns n lim t 0 cnt 0))
+                (budget (if (fixnump k) k 0))
+                (empty-res (vec 0 (i32-vec-make 0 0) (i32-vec-make 0 0))))
+            (cond
+              ((fx< tot-w 0) (r/Err "textidx: invalid Myers threshold or workspace"))
+              ((fx= cnt 0) (r/Ok (vec)))
+              (t
+               (let ((x (packed text)))
+                 (if (or (fx<= nt 1) (fx< cnt 4))
+                   (r/Ok (my-search-batch-seq x patterns budget 0 cnt (vec-make cnt empty-res)))
+                   (let* ((nc0 (if (fx> nt 16) 16 nt))
+                          (nc (if (fx< nc0 cnt) nc0 cnt))
+                          (ranges (my-pat-ranges patterns cnt nc 0 0 0 0 tot-w nil))
+                          (nw (vec-len ranges)))
+                     (if (fx< nw 2)
+                       (r/Ok (my-search-batch-seq x patterns budget 0 cnt (vec-make cnt empty-res)))
+                       (r/Ok (my-search-run-waves x patterns budget nc ranges (vec-make cnt empty-res)))))))))))))))

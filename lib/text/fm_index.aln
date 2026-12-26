@@ -1,6 +1,7 @@
 ;;; Byte FM-index with branchless 64-symbol 4-bitplane bit-sliced rank (w<=16), enriched 5-mer seeds, and SA sampling.
 (module text.fm_index
-  (export FmIndex fm-build fm-build-with-limits fm-count fm-count-slice fm-locate fm-encode fm-decode fm-decode-with-limits)
+  (export FmIndex fm-build fm-build-with-limits fm-count fm-count-slice fm-locate fm-encode fm-decode fm-decode-with-limits
+    fm-count-batch-par fm-count-slices-par fm-locate-batch-par)
   (import result :as res)
   (import text.automata_limits :as lim)
   (import text.suffix_array :as sa)
@@ -879,4 +880,245 @@
 
   ;; Parses a snapshot under the default policy.
   (def fm-decode ((blob str)) -> (res/Result FmIndex str)
-    (fm-decode-with-limits blob (lim/default-automata-limits))))
+    (fm-decode-with-limits blob (lim/default-automata-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel batch FM-index count and locate APIs (zero scalar -Os bloat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits [0..total) into nc balanced contiguous (lo . hi) ranges.
+  (def- fm-chunk-ranges ((total i64) (nc i64) (ci i64) (lo i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo total))
+      (apply vec (reverse acc))
+      (let* ((rem (fx- total lo)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (hi (let ((h (fx+ lo step))) (if (fx< h total) h total))))
+        (fm-chunk-ranges total nc (fx+ ci 1) hi (cons (cons lo hi) acc)))))
+
+  ;; Concatenates flat i64-vec chunks into out[0..n).
+  (def- fm-concat-i64 ((parts (vec i64-vec)) (w i64) (nw i64) (j i64) (off i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= w nw) out
+      (let* ((v (vec-ref parts w)) (m (i64-vec-len v)))
+        (if (fx>= j m)
+          (fm-concat-i64 parts (fx+ w 1) nw 0 (fx+ off m) out)
+          (fm-concat-i64 parts w nw (fx+ j 1) off (i64-vec-set out (fx+ off j) (i64-vec-ref v j)))))))
+
+  ;; Counts pats[lo..hi) into a flat !i64-vec of length hi - lo.
+  (def- fm-count-chunk ((idx FmIndex) (pats (vec str)) (lo i64) (i i64) (hi i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i hi) out
+      (let ((p (vec-ref pats i)))
+        (fm-count-chunk idx pats lo (fx+ i 1) hi (i64-vec-set out (fx- i lo) (fm-count-slice idx p 0 (len p)))))))
+
+  ;; Parallel batch FM-index count across pattern strings (flat i64-vec handoff, bit-exact with fm-count).
+  (def fm-count-batch-par ((idx FmIndex) (pats (vec str)) (threads i64)) -> (res/Result i64-vec str)
+    (cond
+      ((not (fm-raw-ok? idx)) (res/Err "fm: invalid index"))
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "fm: threads out of allowed range"))
+      (t
+       (let ((n (vec-len pats)))
+         (cond
+           ((fx= n 0) (res/Ok (i64-vec-make 0 0)))
+           ((or (fx<= threads 1) (fx< n 2048))
+            (res/Ok (fm-count-chunk idx pats 0 0 n (i64-vec-make n 0))))
+           (t
+            (let* ((nc0 (if (fx> threads 16) 16 threads))
+                   (nc (if (fx< nc0 n) nc0 n))
+                   (ranges (fm-chunk-ranges n nc 0 0 nil))
+                   (active (vec-len ranges))
+                   (parts (pmap-vec
+                            (lambda ((rg (pair i64 i64))) -> i64-vec
+                              (let ((lo (car rg)) (hi (cdr rg)))
+                                (if (fx>= lo hi) (i64-vec-make 0 0)
+                                  (fm-count-chunk idx pats lo lo hi (i64-vec-make (fx- hi lo) 0)))))
+                            (fm-pad-ranges ranges))))
+              (res/Ok (fm-concat-i64 parts 0 active 0 0 (i64-vec-make n 0))))))))))
+
+  ;; Validates all slice bounds [offs[i], offs[i]+lens[i]) against blen in exact index order.
+  (def- fm-validate-slices ((offs i32-vec) (lens i32-vec) (blen i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((o (i32-vec-ref offs i)) (l (i32-vec-ref lens i)))
+        (if (or (fx< o 0) (fx< l 0) (fx> l (fx- blen o))) nil
+          (fm-validate-slices offs lens blen (fx+ i 1) n)))))
+
+  ;; Counts slices [offs[i]..offs[i]+lens[i]) in buf over i in [lo..hi) into a flat !i64-vec.
+  (def- fm-slices-chunk ((idx FmIndex) (buf str) (offs i32-vec) (lens i32-vec)
+                         (lo i64) (i i64) (hi i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i hi) out
+      (let* ((o (i32-vec-ref offs i)) (e (fx+ o (i32-vec-ref lens i))))
+        (fm-slices-chunk idx buf offs lens lo (fx+ i 1) hi
+          (i64-vec-set out (fx- i lo) (fm-count-slice idx buf o e))))))
+
+  ;; Parallel batch FM-index count over packed byte slices (zero slice allocation, bit-exact with fm-count-slice).
+  (def fm-count-slices-par ((idx FmIndex) (buf str) (offs i32-vec) (lens i32-vec) (threads i64)) -> (res/Result i64-vec str)
+    (let ((n (len offs)))
+      (cond
+        ((not (fm-raw-ok? idx)) (res/Err "fm: invalid index"))
+        ((or (fx< threads 1) (fx> threads 256)) (res/Err "fm: threads out of allowed range"))
+        ((not (fx= n (len lens))) (res/Err "fm: slice offset/length mismatch"))
+        ((not (fm-validate-slices offs lens (len buf) 0 n)) (res/Err "fm: slice out of bounds"))
+        ((fx= n 0) (res/Ok (i64-vec-make 0 0)))
+        ((or (fx<= threads 1) (fx< n 2048))
+         (res/Ok (fm-slices-chunk idx buf offs lens 0 0 n (i64-vec-make n 0))))
+        (t
+         (let* ((nc0 (if (fx> threads 16) 16 threads))
+                (nc (if (fx< nc0 n) nc0 n))
+                (ranges (fm-chunk-ranges n nc 0 0 nil))
+                (active (vec-len ranges))
+                (parts (pmap-vec
+                         (lambda ((rg (pair i64 i64))) -> i64-vec
+                           (let ((lo (car rg)) (hi (cdr rg)))
+                             (if (fx>= lo hi) (i64-vec-make 0 0)
+                               (fm-slices-chunk idx buf offs lens lo lo hi (i64-vec-make (fx- hi lo) 0)))))
+                         (fm-pad-ranges ranges))))
+           (res/Ok (fm-concat-i64 parts 0 active 0 0 (i64-vec-make n 0))))))))
+
+  ;; Copies i32-vec src[src-off..src-off+cnt) into dst[dst-off..dst-off+cnt).
+  (def- fm-copy-i32-off ((dst !i32-vec) (src &i32-vec) (src-off i64) (dst-off i64) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i cnt) dst
+      (fm-copy-i32-off (i32-vec-set dst (fx+ dst-off i) (i32-vec-ref src (fx+ src-off i))) src src-off dst-off (fx+ i 1) cnt)))
+
+  ;; Grows flat i32-vec to hold at least need elements.
+  (def- fm-grow-i32 ((buf !i32-vec) (pos i64) (need i64)) -> !i32-vec
+    (let ((cap (len buf)))
+      (if (fx<= need cap) buf
+        (let* ((dbl (fxshl cap 1)) (nc (if (fx> dbl need) dbl need)))
+          (fm-copy-i32-off (i32-vec-make nc 0) buf 0 0 0 pos)))))
+
+  ;; Splits [lo..hi) into nc balanced contiguous ranges prepended to acc.
+  (def- fm-split-range ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi)) acc
+      (let* ((rem (fx- hi lo)) (left (fx- nc ci)) (step (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (let ((h (fx+ lo step))) (if (fx< h hi) h hi))))
+        (fm-split-range nhi hi nc (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Sums remaining pattern counts across partial ranges.
+  (def- fm-sum-rem ((xs (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null xs) acc (fm-sum-rem (cdr xs) (fx+ acc (fx- (cdr (car xs)) (car (car xs)))))))
+
+  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
+  (def- fm-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Expands remaining partial ranges using one shared remaining slot budget (rem-slots <= nc).
+  (def- fm-expand-loop ((xs (list (pair i64 i64))) (rem-slots i64) (rem-tot i64) (rem-cnt i64)
+                        (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (null xs)
+      (apply vec (reverse acc))
+      (let* ((rg (car xs))
+             (lo (car rg))
+             (hi (cdr rg))
+             (m (fx- hi lo))
+             (cap-slots (fx- rem-slots (fx- rem-cnt 1)))
+             (max-sub (if (fx< m cap-slots) m cap-slots))
+             (sub0 (if (fx<= rem-cnt 1) max-sub
+                     (fx/ (fx+ (fx* rem-slots m) (fxshr rem-tot 1)) rem-tot)))
+             (sub
+               (cond
+                 ((fx< sub0 1) 1)
+                 ((fx> sub0 max-sub) max-sub)
+                 (t sub0))))
+        (fm-expand-loop (cdr xs) (fx- rem-slots sub) (fx- rem-tot m) (fx- rem-cnt 1)
+                        (fm-split-range lo hi sub 0 acc)))))
+
+  ;; Prepares next parallel wave ranges from remaining list rem (ascending order), strictly <= nc non-empty tasks.
+  (def- fm-expand-ranges ((rem (list (pair i64 i64))) (nc i64)) -> (vec (pair i64 i64))
+    (let ((nr (len rem)))
+      (if (fx>= nr nc) (apply vec rem)
+        (let ((tot (fm-sum-rem rem 0)))
+          (if (fx<= tot nr) (apply vec rem) (fm-expand-loop rem nc tot nr nil))))))
+
+  ;; Sequential locate batch loop preserving exact first-error order.
+  (def- fm-locate-seq ((idx FmIndex) (pats (vec str)) (i i64) (n i64) (out (!vec i32-vec)))
+      -> (res/Result (vec i32-vec) str)
+    (if (fx>= i n) (res/Ok out)
+      (match (fm-locate idx (vec-ref pats i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (fm-locate-seq idx pats (fx+ i 1) n (vec-set out i v))))))
+
+  ;; Locates pats[i..hi) into one flat i32-vec ([status, used, next-i, payload...]); stops cleanly at soft-cap before item i.
+  (def- fm-locate-chunk ((idx FmIndex) (pats (vec str)) (i i64) (hi i64) (pos i64) (soft-cap i64)
+                         (buf !i32-vec)) -> i32-vec
+    (cond
+      ((fx>= i hi)
+       (i32-vec-set (i32-vec-set (i32-vec-set buf 0 0) 1 pos) 2 hi))
+      ((and (fx> pos 3) (fx>= pos soft-cap))
+       (i32-vec-set (i32-vec-set (i32-vec-set buf 0 -3) 1 pos) 2 i))
+      (t
+       (match (fm-locate idx (vec-ref pats i))
+         ((res/Err _e) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 -1) 1 3) 2 i))
+         ((res/Ok v)
+          (let* ((cnt (len v)) (need (fx+ pos (fx+ 1 cnt)))
+                 ((b0 !i32-vec) (fm-grow-i32 buf pos need))
+                 ((b1 !i32-vec) (i32-vec-set b0 pos cnt))
+                 ((b2 !i32-vec) (fm-copy-i32-off b1 v 0 (fx+ pos 1) 0 cnt)))
+            (fm-locate-chunk idx pats (fx+ i 1) hi need soft-cap b2)))))))
+
+  ;; Unpacks one chunk buffer flat[pos..used) into out[qi..].
+  (def- fm-locate-unpack-chunk ((flat i32-vec) (pos i64) (used i64) (qi i64)
+                                (out (!vec i32-vec))) -> (!vec i32-vec)
+    (if (fx>= pos used) out
+      (let* ((cnt (i32-vec-ref flat pos))
+             (row (fm-copy-i32-off (i32-vec-make cnt 0) flat (fx+ pos 1) 0 0 cnt)))
+        (fm-locate-unpack-chunk flat (fx+ (fx+ pos 1) cnt) used (fx+ qi 1) (vec-set out qi row)))))
+
+  ;; Consumes one parallel locate wave in chunk order, returning earliest exact error or scheduling remaining tails.
+  (def- fm-locate-collect-wave ((idx FmIndex) (pats (vec str)) (nc i64)
+                                (ranges (vec (pair i64 i64))) (parts (vec i32-vec)) (w i64) (nw i64)
+                                (rem (list (pair i64 i64))) (out (!vec i32-vec)))
+      -> (res/Result (vec i32-vec) str)
+    (if (fx>= w nw)
+      (if (null rem)
+        (res/Ok out)
+        (fm-locate-run-waves idx pats nc (fm-expand-ranges (reverse rem) nc) out))
+      (let* ((rg (vec-ref ranges w)) (lo (car rg)) (hi (cdr rg))
+             (flat (vec-ref parts w))
+             (st (i32-vec-ref flat 0)) (used (i32-vec-ref flat 1)) (ni (i32-vec-ref flat 2)))
+        (cond
+          ((fx= st 0)
+           (fm-locate-collect-wave idx pats nc ranges parts (fx+ w 1) nw rem
+             (fm-locate-unpack-chunk flat 3 used lo out)))
+          ((fx= st -3)
+           (fm-locate-collect-wave idx pats nc ranges parts (fx+ w 1) nw (cons (cons ni hi) rem)
+             (fm-locate-unpack-chunk flat 3 used lo out)))
+          ((null rem) (res/Err "fm: result limit"))
+          (t
+           (fm-locate-run-waves idx pats nc (fm-expand-ranges (reverse (cons (cons ni (fx+ ni 1)) rem)) nc) out))))))
+
+  ;; Executes parallel pmap-vec locate waves until all chunks complete (zero wasted work on soft-cap).
+  (def- fm-locate-run-waves ((idx FmIndex) (pats (vec str)) (nc i64)
+                             (ranges (vec (pair i64 i64))) (out (!vec i32-vec)))
+      -> (res/Result (vec i32-vec) str)
+    (let* ((active (vec-len ranges))
+           (soft-cap (let ((c (fx/ 4194304 active))) (if (fx< c 4096) 4096 c)))
+           (parts (pmap-vec
+                    (lambda ((rg (pair i64 i64))) -> i32-vec
+                      (let ((lo (car rg)) (hi (cdr rg)))
+                        (if (fx>= lo hi)
+                          (i32-vec-set (i32-vec-make 3 0) 1 3)
+                          (let* ((m (fx- hi lo))
+                                 (ic0 (fx+ 3 (fxshl m 3)))
+                                 (ic (if (fx< ic0 64) 64 (if (fx> ic0 soft-cap) soft-cap ic0))))
+                            (fm-locate-chunk idx pats lo hi 3 soft-cap (i32-vec-make ic 0))))))
+                    (fm-pad-ranges ranges))))
+      (fm-locate-collect-wave idx pats nc ranges parts 0 active nil out)))
+
+  ;; Parallel batch FM-index locate across patterns (flat i32-vec handoff, bit-exact with fm-locate).
+  (def fm-locate-batch-par ((idx FmIndex) (pats (vec str)) (threads i64)) -> (res/Result (vec i32-vec) str)
+    (cond
+      ((not (fm-raw-ok? idx)) (res/Err "fm: invalid index"))
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "fm: threads out of allowed range"))
+      (t
+       (let ((n (vec-len pats)))
+         (cond
+           ((fx= n 0) (res/Ok (vec)))
+           ((or (fx<= threads 1) (fx< n 4))
+            (fm-locate-seq idx pats 0 n (vec-make n (i32-vec-make 0 0))))
+           (t
+            (let* ((nc0 (if (fx> threads 16) 16 threads))
+                   (nc (if (fx< nc0 n) nc0 n))
+                   (ranges (fm-chunk-ranges n nc 0 0 nil)))
+              (fm-locate-run-waves idx pats nc ranges (vec-make n (i32-vec-make 0 0)))))))))))

@@ -268,12 +268,207 @@
        (equal (s/textidx-longest-common (u8-vec-from-list (list 0 255 0)) (u8-vec-from-list (list 255 0 0)) lim)
               (r/Ok (vec 1 0 2)))))
 
+;; Builds n distinct TextIdxBytes patterns from x (including absent and varied lengths).
+(def- w3f-ti-pats ((x u8-vec) (i i64) (n i64) (out (!vec s/TextIdxBytes))) -> (vec s/TextIdxBytes)
+  (if (fx>= i n) out
+    (let* ((nx (len x)) (off (fxmod (fx* i 53) (fx- nx 16))) (mlen (fx+ 4 (fxmod i 12)))
+           (p (if (fx= (fxmod i 7) 0) (make-bytes 1 0 (fx+ 900 i) (u8-vec-make mlen 0))
+                (cut x off 0 (u8-vec-make mlen 0)))))
+      (w3f-ti-pats x (fx+ i 1) n (vec-set out i p)))))
+
+;; Builds n distinct Myers patterns (mix of empty, short <=64B, and multi-word >64B).
+(def- w3f-my-pats ((x u8-vec) (i i64) (n i64) (out (!vec s/TextIdxBytes))) -> (vec s/TextIdxBytes)
+  (if (fx>= i n) out
+    (let* ((nx (len x))
+           (mlen (cond ((fx= i 0) 0) ((fx= (fxmod i 3) 0) 80) (t (fx+ 8 (fxmod (fx* i 7) 48)))))
+           (off (if (fx= mlen 0) 0 (fxmod (fx* i 31) (fx- nx mlen))))
+           (p (if (fx= mlen 0) (u8-vec-make 0 0) (cut x off 0 (u8-vec-make mlen 0)))))
+      (w3f-my-pats x (fx+ i 1) n (vec-set out i p)))))
+
+;; Sequential reference for textidx-fm-count-batch-par.
+(def- w3f-tfm-cnt-seq ((fm f/TextIdxFM) (ps (vec s/TextIdxBytes)) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= i n) out
+    (match (f/textidx-fm-count fm (vec-ref ps i))
+      ((r/Ok c) (w3f-tfm-cnt-seq fm ps (fx+ i 1) n (i64-vec-set out i (if (fixnump c) c 0))))
+      ((r/Err _) (i64-vec-make 0 0)))))
+
+;; Sequential reference for textidx-fm-locate-batch-par.
+(def- w3f-tfm-loc-seq ((fm f/TextIdxFM) (ps (vec s/TextIdxBytes)) (i i64) (n i64)
+                       (out (!vec i32-vec))) -> (vec i32-vec)
+  (if (fx>= i n) out
+    (match (f/textidx-fm-locate fm (vec-ref ps i))
+      ((r/Ok v) (w3f-tfm-loc-seq fm ps (fx+ i 1) n (vec-set out i v)))
+      ((r/Err _) (vec)))))
+
+;; Sequential reference for textidx-myers-distance-batch-par.
+(def- w3f-my-dist-seq ((x u8-vec) (ps (vec s/TextIdxBytes)) (lim s/TextIdxLimits) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= i n) out
+    (match (m/textidx-myers-distance x (vec-ref ps i) lim)
+      ((r/Ok d) (w3f-my-dist-seq x ps lim (fx+ i 1) n (i64-vec-set out i (if (fixnump d) d 0))))
+      ((r/Err _) (i64-vec-make 0 0)))))
+
+;; Sequential reference for textidx-myers-search-batch-par.
+(def- w3f-my-srch-seq ((x u8-vec) (ps (vec s/TextIdxBytes)) (k i64) (lim s/TextIdxLimits) (i i64) (n i64)
+                       (out (!vec m/TextIdxSearch))) -> (vec m/TextIdxSearch)
+  (if (fx>= i n) out
+    (match (m/textidx-myers-search x (vec-ref ps i) k lim)
+      ((r/Ok v) (w3f-my-srch-seq x ps k lim (fx+ i 1) n (vec-set out i v)))
+      ((r/Err _) (vec)))))
+
+;; Verifies W3F parallel TextIdx FM and Myers APIs across T=1, 4, 8, 16, boundary overlaps, errors, and nested pmap-vec.
+(def- w3f-textidx-par-ok? ((lim s/TextIdxLimits)) -> bool
+  (let* ((big (make-bytes 1 0 12345 (u8-vec-make 20000 0)))
+         (small (make-bytes 1 0 54321 (u8-vec-make 512 0)))
+         (fm (match (f/textidx-fm-build big 8 lim) ((r/Ok x) x) ((r/Err _) (error "fm build"))))
+         (pats64 (w3f-ti-pats big 0 64 (vec-make 64 "")))
+         (pats32 (w3f-ti-pats big 0 32 (vec-make 32 "")))
+         (fc-seq (w3f-tfm-cnt-seq fm pats64 0 64 (i64-vec-make 64 0)))
+         (fl-seq (w3f-tfm-loc-seq fm pats32 0 32 (vec-make 32 (i32-vec-make 0 0))))
+         ;; Single-text Myers parallel (crosses 16,384 threshold): both Wu-Manber (m=48, k=3) and pure DP (m=24, k=8)
+         (pat-wm (cut big 4990 0 (u8-vec-make 48 0)))
+         (pat-dp (cut big 9995 0 (u8-vec-make 24 0)))
+         (ms-wm (m/textidx-myers-search big pat-wm 3 lim))
+         (ms-dp (m/textidx-myers-search big pat-dp 8 lim))
+         ;; Batch Myers distance and search (short, empty, multi-word)
+         (mpats (w3f-my-pats small 0 24 (vec-make 24 "")))
+         (md-seq (w3f-my-dist-seq small mpats lim 0 24 (i64-vec-make 24 0)))
+         (msb-seq (w3f-my-srch-seq small mpats 4 lim 0 24 (vec-make 24 (vec 0 (i32-vec-make 0 0) (i32-vec-make 0 0)))))
+         (tlim (match (s/textidx-limits 64 64) ((r/Ok x) x) ((r/Err _) lim))))
+    (and
+      (equal (f/textidx-fm-count-batch-par fm pats64 0) (r/Err "textidx: threads out of allowed range"))
+      (equal (f/textidx-fm-count-batch-par fm pats64 1) (r/Ok fc-seq))
+      (equal (f/textidx-fm-count-batch-par fm pats64 2) (r/Ok fc-seq))
+      (equal (f/textidx-fm-count-batch-par fm pats64 3) (r/Ok fc-seq))
+      (equal (f/textidx-fm-count-batch-par fm pats64 4) (r/Ok fc-seq))
+      (equal (f/textidx-fm-count-batch-par fm pats64 8) (r/Ok fc-seq))
+      (equal (f/textidx-fm-count-batch-par fm pats64 16) (r/Ok fc-seq))
+      (equal (f/textidx-fm-locate-batch-par fm pats32 1) (r/Ok fl-seq))
+      (equal (f/textidx-fm-locate-batch-par fm pats32 2) (r/Ok fl-seq))
+      (equal (f/textidx-fm-locate-batch-par fm pats32 3) (r/Ok fl-seq))
+      (equal (f/textidx-fm-locate-batch-par fm pats32 4) (r/Ok fl-seq))
+      (equal (f/textidx-fm-locate-batch-par fm pats32 8) (r/Ok fl-seq))
+      (equal (f/textidx-fm-locate-batch-par fm pats32 16) (r/Ok fl-seq))
+      (equal (m/textidx-myers-search-par big pat-wm 3 lim 1) ms-wm)
+      (equal (m/textidx-myers-search-par big pat-wm 3 lim 2) ms-wm)
+      (equal (m/textidx-myers-search-par big pat-wm 3 lim 3) ms-wm)
+      (equal (m/textidx-myers-search-par big pat-wm 3 lim 4) ms-wm)
+      (equal (m/textidx-myers-search-par big pat-wm 3 lim 8) ms-wm)
+      (equal (m/textidx-myers-search-par big pat-wm 3 lim 16) ms-wm)
+      (equal (m/textidx-myers-search-par big pat-dp 8 lim 1) ms-dp)
+      (equal (m/textidx-myers-search-par big pat-dp 8 lim 2) ms-dp)
+      (equal (m/textidx-myers-search-par big pat-dp 8 lim 3) ms-dp)
+      (equal (m/textidx-myers-search-par big pat-dp 8 lim 4) ms-dp)
+      (equal (m/textidx-myers-search-par big pat-dp 8 lim 8) ms-dp)
+      (equal (m/textidx-myers-search-par big pat-dp 8 lim 16) ms-dp)
+      (equal (m/textidx-myers-distance-batch-par small mpats lim 1) (r/Ok md-seq))
+      (equal (m/textidx-myers-distance-batch-par small mpats lim 2) (r/Ok md-seq))
+      (equal (m/textidx-myers-distance-batch-par small mpats lim 3) (r/Ok md-seq))
+      (equal (m/textidx-myers-distance-batch-par small mpats lim 4) (r/Ok md-seq))
+      (equal (m/textidx-myers-distance-batch-par small mpats lim 8) (r/Ok md-seq))
+      (equal (m/textidx-myers-distance-batch-par small mpats lim 16) (r/Ok md-seq))
+      (equal (m/textidx-myers-search-batch-par small mpats 4 lim 1) (r/Ok msb-seq))
+      (equal (m/textidx-myers-search-batch-par small mpats 4 lim 2) (r/Ok msb-seq))
+      (equal (m/textidx-myers-search-batch-par small mpats 4 lim 3) (r/Ok msb-seq))
+      (equal (m/textidx-myers-search-batch-par small mpats 4 lim 4) (r/Ok msb-seq))
+      (equal (m/textidx-myers-search-batch-par small mpats 4 lim 8) (r/Ok msb-seq))
+      (equal (m/textidx-myers-search-batch-par small mpats 4 lim 16) (r/Ok msb-seq))
+      (equal (m/textidx-myers-distance-batch-par small mpats lim 0) (r/Err "textidx: threads out of allowed range"))
+      (equal (m/textidx-myers-search-batch-par small mpats -1 lim 8) (r/Err "textidx: invalid Myers threshold or workspace"))
+      (equal (m/textidx-myers-distance-batch-par small mpats tlim 8) (r/Err "textidx: Myers workspace exceeds limits"))
+      (let ((nest (pmap-vec (lambda ((_k i64)) -> bool
+                              (and (equal (f/textidx-fm-count-batch-par fm pats64 8) (r/Ok fc-seq))
+                                   (equal (m/textidx-myers-distance-batch-par small mpats lim 8) (r/Ok md-seq))))
+                            (vec 0 1 2 3))))
+        (and (vec-ref nest 0) (vec-ref nest 1) (vec-ref nest 2) (vec-ref nest 3))))))
+
+;; Plants byte slice src[0..cnt) into dst at offset off.
+(def- w3f-plant ((dst !u8-vec) (src u8-vec) (off i64) (i i64) (cnt i64)) -> !u8-vec
+  (if (fx>= i cnt) dst (w3f-plant (u8-vec-set dst (fx+ off i) (u8-vec-ref src i)) src off (fx+ i 1) cnt)))
+
+;; Builds distinct ASCII byte sequence [65..65+cnt) for Myers 2*m overlap mutant-killer.
+(def- w3f-alpha-pat ((i i64) (cnt i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i cnt) out (w3f-alpha-pat (fx+ i 1) cnt (u8-vec-set out i (fx+ 65 i)))))
+
+;; Builds 320 distinct patterns for textidx-fm-locate-batch-par whole-result wave overflow (rows 0..19 sum ~330k > 262,144).
+(def- w3f-tfm-ovf-pats ((base u8-vec) (i i64) (n i64) (out (!vec s/TextIdxBytes))) -> (vec s/TextIdxBytes)
+  (if (fx>= i n) out
+    (let ((p (if (fx< i 20)
+               (u8-vec-make (fx+ i 1) 65)
+               (cut base (fx+ 16500 (fxmod (fx* i 13) 480)) 0 (u8-vec-make 5 0)))))
+      (w3f-tfm-ovf-pats base (fx+ i 1) n (vec-set out i p)))))
+
+;; Builds 170 distinct patterns for textidx-myers-search-batch-par whole-result wave overflow (Chunk 0 emits ~330k > 262,144).
+(def- w3f-my-ovf-pats ((base u8-vec) (i i64) (n i64) (out (!vec s/TextIdxBytes))) -> (vec s/TextIdxBytes)
+  (if (fx>= i n) out
+    (let ((p (if (fx< i 10)
+               (u8-vec-make (fx+ i 1) 65)
+               (cut base (fx+ 16500 (fxmod (fx* i 7) 470)) 0 (u8-vec-make 10 0)))))
+      (w3f-my-ovf-pats base (fx+ i 1) n (vec-set out i p)))))
+
+;; Tests R2/R3 Myers mutant-killers: strict 2*m->m overlap (cost 9 vs 14 at lo=4096), drop-le +/-1, end-0, multi-word >64B,
+;; WM false-positive seeds (wm-verify-only), and whole-result distinct-row wave overflow for BOTH textidx-fm-locate & textidx-myers-search!
+(def- w3f-textidx-r2-ok? ((lim s/TextIdxLimits)) -> bool
+  (let* (;; 16,384 bytes of 'z' (122); T=4 has exact chunk boundary at lo = 4096!
+         ;; Pattern P = "ABCDEFGHIJKLMNOPQRST" (m=20, all bytes != 'z').
+         ;; Plant P[0..14] at 4068..4082, 9 'z's at 4082..4091, P[14..20] at 4091..4097 (ends at 4097 = lo+1!).
+         ;; True cost at 4097 with 2*m lookback (scan-lo=4056) is 9 <= k=9.
+         ;; With m lookback (scan-lo=4076), P[0..8] are cut off -> min cost at 4097 is 14 > 9 -> KILLS 2*m -> m mutant!
+         (m20 (w3f-alpha-pat 0 20 (u8-vec-make 20 0)))
+         ((t0 !u8-vec) (u8-vec-make 16384 122))
+         ((t1 !u8-vec) (w3f-plant t0 m20 4068 0 14))
+         (t2 (w3f-plant t1 (cut m20 14 0 (u8-vec-make 6 0)) 4091 0 6))
+         ;; Also plant exact m20 ending at 4095, 4096, 4097 in tb to kill drop-le +/-1 mutants!
+         ((tb0 !u8-vec) (u8-vec-make 16384 122))
+         ((tb1 !u8-vec) (w3f-plant tb0 m20 4075 0 20))
+         ((tb2 !u8-vec) (w3f-plant tb1 m20 8172 0 20))
+         (tb (w3f-plant tb2 m20 12269 0 20))
+         ;; Multi-word (>64B and >128B) single-text parallel Myers DP
+         (pat80 (make-bytes 1 0 333 (u8-vec-make 80 0)))
+         (pat130 (make-bytes 1 0 444 (u8-vec-make 130 0)))
+         (tmw0 (make-bytes 1 0 888 (u8-vec-make 16384 0)))
+         ((tmw1 !u8-vec) (w3f-plant (u8-vec-make 16384 0) tmw0 0 0 16384))
+         ((tmw2 !u8-vec) (w3f-plant tmw1 pat80 4050 0 80))
+         (tmw (w3f-plant tmw2 pat130 8120 0 130))
+         ;; End-0 qualifying search (k >= m on n=16384 -> kills drop-le = -1 vs 0 mutant!)
+         (pat4 (make-bytes 1 0 99 (u8-vec-make 4 0)))
+         ;; WM false-positive seed (m=32, k=2 -> step=10 >= 9 -> wm-scan finds seeds, all > k=2 -> wm-verify-only returns nil!)
+         (pat-fp (make-bytes 2 0 111 (u8-vec-make 32 0)))
+         ((tfp0 !u8-vec) (u8-vec-make 20000 122))
+         ((tfp1 !u8-vec) (w3f-plant tfp0 pat-fp 5000 0 11))
+         (tfp (w3f-plant tfp1 pat-fp 12000 0 11))
+         ;; Shared 17,000-byte overflow fixture (16,500 'A's + 500 distinct non-'A' bytes)
+         (tail500 (make-bytes 2 0 919 (u8-vec-make 500 0)))
+         ((ovf0 !u8-vec) (u8-vec-make 17000 65))
+         (ovf-x (w3f-plant ovf0 tail500 16500 0 500))
+         (ovf-fm (match (f/textidx-fm-build ovf-x 8 lim) ((r/Ok x) x) ((r/Err _) (error "ovf fm build"))))
+         (tfm-ops (w3f-tfm-ovf-pats ovf-x 0 320 (vec-make 320 "")))
+         (tfm-ref (w3f-tfm-loc-seq ovf-fm tfm-ops 0 320 (vec-make 320 (i32-vec-make 0 0))))
+         (my-ops (w3f-my-ovf-pats ovf-x 0 170 (vec-make 170 "")))
+         (my-ref (w3f-my-srch-seq ovf-x my-ops 0 lim 0 170 (vec-make 170 (vec 0 (i32-vec-make 0 0) (i32-vec-make 0 0))))))
+    (and
+      (equal (m/textidx-myers-search-par t2 m20 9 lim 4) (m/textidx-myers-search t2 m20 9 lim))
+      (equal (m/textidx-myers-search-par t2 m20 9 lim 8) (m/textidx-myers-search t2 m20 9 lim))
+      (equal (m/textidx-myers-search-par tb m20 1 lim 4) (m/textidx-myers-search tb m20 1 lim))
+      (equal (m/textidx-myers-search-par tb m20 1 lim 8) (m/textidx-myers-search tb m20 1 lim))
+      (equal (m/textidx-myers-search-par tb pat4 4 lim 4) (m/textidx-myers-search tb pat4 4 lim))
+      (equal (m/textidx-myers-search-par tmw pat80 20 lim 4) (m/textidx-myers-search tmw pat80 20 lim))
+      (equal (m/textidx-myers-search-par tmw pat80 20 lim 8) (m/textidx-myers-search tmw pat80 20 lim))
+      (equal (m/textidx-myers-search-par tmw pat130 30 lim 4) (m/textidx-myers-search tmw pat130 30 lim))
+      (equal (m/textidx-myers-search-par tfp pat-fp 2 lim 4) (m/textidx-myers-search tfp pat-fp 2 lim))
+      (equal (m/textidx-myers-search-par tfp pat-fp 2 lim 8) (m/textidx-myers-search tfp pat-fp 2 lim))
+      (equal (m/textidx-myers-search-par tfp pat-fp 2 lim 16) (m/textidx-myers-search tfp pat-fp 2 lim))
+      ;; Whole-result distinct-row wave overflow checks (compares ENTIRE output vector!)
+      (equal (f/textidx-fm-locate-batch-par ovf-fm tfm-ops 16) (r/Ok tfm-ref))
+      (equal (m/textidx-myers-search-batch-par ovf-x my-ops 0 lim 16) (r/Ok my-ref)))))
+
 ;; A pure transcript reports the case counts and ordered output digest on every target.
 (def main () -> str
   (let* ((lim (s/textidx-default-limits)) (a (fixture-loop (fixed-fixtures) 0 927451 lim 0)))
     (cond ((fx< (cdr a) 0) (cat "FAIL suffix/FM fixture=" (str (car a))))
           ((not (constants? 1 lim)) "FAIL constant NUL SA/LCP")
           ((not (substring-smoke? lim)) "FAIL longest substring")
+          ((not (w3f-textidx-par-ok? lim)) "FAIL W3F textidx parallel parity")
+          ((not (w3f-textidx-r2-ok? lim)) "FAIL W3F textidx R2 mutant-killer parity")
           (t (let* ((b (edit-cases (list 0 1 7 55 56 57 63 64 65 112 113 128 168 169 180 256 1000) 0 lim (cdr a)))
                     (c (if (fx< b 0) b (edit-oracle (u8-vec-make 0 0) (u8-vec-make 57 255) lim b)))
                     (d (if (fx< c 0) c (edit-oracle (u8-vec-make 64 255) (u8-vec-make 64 255) lim c))))

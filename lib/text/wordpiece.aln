@@ -1,6 +1,6 @@
 ;;; Greedy WordPiece and the uncased BERT basic tokenization pipeline.
 (module text.wordpiece
-  (export WordPiece wordpiece-new wordpiece-encode-word wordpiece-encode)
+  (export WordPiece wordpiece-new wordpiece-encode-word wordpiece-encode wordpiece-encode-batch-par)
   (import result :as res)
   (import unicode :as uc)
   (import unicode_utf8 :as utf)
@@ -249,4 +249,209 @@
                  ((res/Err e) (res/Err e))
                  ((res/Ok text)
                   (let* ((tn (len text)) (cap (if (fx< (fxshr tn 2) 16) 16 (fxshr tn 2))))
-                    (res/Ok (words (i32-vec-make (fx+ cap 1) 0) 1 w text 0 tn 0))))))))))
+                    (res/Ok (words (i32-vec-make (fx+ cap 1) 0) 1 w text 0 tn 0)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel batch WordPiece encoding (zero scalar -Os bloat, flat i32-vec handoff)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sums byte lengths across texts[0..n) in O(n) without scanning UTF-8 bytes on the caller thread.
+  (def- wp-sum-bytes ((texts (vec str)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (wp-sum-bytes texts (fx+ i 1) n (fx+ acc (len (vec-ref texts i))))))
+
+  ;; Partitions texts[0..n) into <= nc byte-balanced non-empty contiguous (lo . hi) ranges.
+  (def- wp-byte-ranges ((texts (vec str)) (n i64) (nc i64) (ci i64) (lo i64) (i i64)
+                        (acc-b i64) (rem-b i64) (out (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (cond
+      ((fx>= lo n) (apply vec (reverse out)))
+      ((or (fx>= (fx+ ci 1) nc) (fx>= i n)) (apply vec (reverse (cons (cons lo n) out))))
+      (t
+       (let* ((left (fx- nc ci)) (target (fx/ (fx+ rem-b (fx- left 1)) left))
+              (nb (fx+ acc-b (len (vec-ref texts i)))) (ni (fx+ i 1)) (rem-n (fx- n ni)))
+         (if (or (fx>= nb target) (fx<= rem-n (fx- left 1)))
+           (wp-byte-ranges texts n nc (fx+ ci 1) ni ni 0 (if (fx> rem-b nb) (fx- rem-b nb) 0)
+                           (cons (cons lo ni) out))
+           (wp-byte-ranges texts n nc ci lo ni nb rem-b out))))))
+
+  ;; Copies cnt i32 slots from src[src-off..] into dst[dst-off..] (4x unrolled).
+  (def- wp-copy-i32-span ((dst !i32-vec) (src &i32-vec) (src-off i64) (dst-off i64) (i i64) (cnt i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) cnt)
+       (let* ((s0 (fx+ src-off i)) (d0 (fx+ dst-off i))
+              ((b0 !i32-vec) (i32-vec-set dst d0 (i32-vec-ref src s0)))
+              ((b1 !i32-vec) (i32-vec-set b0 (fx+ d0 1) (i32-vec-ref src (fx+ s0 1))))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ d0 2) (i32-vec-ref src (fx+ s0 2))))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ d0 3) (i32-vec-ref src (fx+ s0 3)))))
+         (wp-copy-i32-span b3 src src-off dst-off (fx+ i 4) cnt)))
+      ((fx< i cnt)
+       (wp-copy-i32-span (i32-vec-set dst (fx+ dst-off i) (i32-vec-ref src (fx+ src-off i)))
+                         src src-off dst-off (fx+ i 1) cnt))
+      (t dst)))
+
+  ;; Grows flat i32-vec to hold at least need elements.
+  (def- wp-grow-i32 ((buf !i32-vec) (pos i64) (need i64)) -> !i32-vec
+    (let ((cap (len buf)))
+      (if (fx<= need cap) buf
+        (let* ((dbl (fxshl cap 1)) (nc (if (fx> dbl need) dbl need)))
+          (wp-copy-i32-span (i32-vec-make nc 0) buf 0 0 0 pos)))))
+
+  ;; Splits [lo..hi) into nc balanced contiguous ranges prepended to acc.
+  (def- wp-split-range ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi)) acc
+      (let* ((rem (fx- hi lo)) (left (fx- nc ci)) (step (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (let ((h (fx+ lo step))) (if (fx< h hi) h hi))))
+        (wp-split-range nhi hi nc (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Sums remaining item counts across partial ranges.
+  (def- wp-sum-rem ((xs (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null xs) acc (wp-sum-rem (cdr xs) (fx+ acc (fx- (cdr (car xs)) (car (car xs)))))))
+
+  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
+  (def- wp-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Expands remaining partial ranges using one shared remaining slot budget (rem-slots <= nc).
+  (def- wp-expand-loop ((xs (list (pair i64 i64))) (rem-slots i64) (rem-tot i64) (rem-cnt i64)
+                        (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (null xs)
+      (apply vec (reverse acc))
+      (let* ((rg (car xs))
+             (lo (car rg))
+             (hi (cdr rg))
+             (m (fx- hi lo))
+             (cap-slots (fx- rem-slots (fx- rem-cnt 1)))
+             (max-sub (if (fx< m cap-slots) m cap-slots))
+             (sub0 (if (fx<= rem-cnt 1) max-sub
+                     (fx/ (fx+ (fx* rem-slots m) (fxshr rem-tot 1)) rem-tot)))
+             (sub
+               (cond
+                 ((fx< sub0 1) 1)
+                 ((fx> sub0 max-sub) max-sub)
+                 (t sub0))))
+        (wp-expand-loop (cdr xs) (fx- rem-slots sub) (fx- rem-tot m) (fx- rem-cnt 1)
+                        (wp-split-range lo hi sub 0 acc)))))
+
+  ;; Prepares next parallel wave ranges from remaining list rem (ascending order), strictly <= nc non-empty tasks.
+  (def- wp-expand-ranges ((rem (list (pair i64 i64))) (nc i64)) -> (vec (pair i64 i64))
+    (let ((nr (len rem)))
+      (if (fx>= nr nc) (apply vec rem)
+        (let ((tot (wp-sum-rem rem 0)))
+          (if (fx<= tot nr) (apply vec rem) (wp-expand-loop rem nc tot nr nil))))))
+
+  ;; Sequential WordPiece batch loop preserving exact first-error order.
+  (def- wp-batch-seq ((w WordPiece) (texts (vec str)) (i i64) (n i64) (out (!vec i32-vec)))
+      -> (res/Result (vec i32-vec) str)
+    (if (fx>= i n) (res/Ok out)
+      (match (wordpiece-encode w (vec-ref texts i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok ids) (wp-batch-seq w texts (fx+ i 1) n (vec-set out i ids))))))
+
+  ;; @opt-hot Validates and encodes texts[i..hi) in parallel into one flat i32-vec ([status, used, next-i, payload...]).
+  ;; Stops cleanly at soft-cap before computing item i (zero wasted work, exact first-error order).
+  (def- wp-batch-chunk ((w WordPiece) (texts (vec str)) (i i64) (hi i64) (pos i64) (soft-cap i64)
+                        (buf !i32-vec)) -> i32-vec
+    (cond
+      ((fx>= i hi)
+       (i32-vec-set (i32-vec-set (i32-vec-set buf 0 0) 1 pos) 2 hi))
+      ((and (fx> pos 3) (fx>= pos soft-cap))
+       (i32-vec-set (i32-vec-set (i32-vec-set buf 0 -3) 1 pos) 2 i))
+      (t
+       (let* ((s (vec-ref texts i)) (n (len s)))
+         (cond
+           ((fx> n 4194304) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 -1) 1 3) 2 i))
+           ((fx< (utf/valid-to s 0 n) n) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 -2) 1 3) 2 i))
+           (t
+            (match (normalize (clean-loop s 0 n -1 (strbuf-new 0)) (wordpiece-uncased w))
+              ((res/Err _e) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 -4) 1 3) 2 i))
+              ((res/Ok text)
+               (let* ((tn (len text)) (cap (if (fx< (fxshr tn 2) 16) 16 (fxshr tn 2)))
+                      (ids (words (i32-vec-make (fx+ cap 1) 0) 1 w text 0 tn 0))
+                      (cnt (len ids)) (need (fx+ pos (fx+ 1 cnt)))
+                      ((b0 !i32-vec) (wp-grow-i32 buf pos need))
+                      ((b1 !i32-vec) (i32-vec-set b0 pos cnt))
+                      ((b2 !i32-vec) (wp-copy-i32-span b1 ids 0 (fx+ pos 1) 0 cnt)))
+                 (wp-batch-chunk w texts (fx+ i 1) hi need soft-cap b2))))))))))
+
+  ;; Unpacks one chunk buffer flat[pos..used) into out[qi..].
+  (def- wp-unpack-chunk ((flat i32-vec) (pos i64) (used i64) (qi i64)
+                         (out (!vec i32-vec))) -> (!vec i32-vec)
+    (if (fx>= pos used) out
+      (let* ((cnt (i32-vec-ref flat pos))
+             (row (wp-copy-i32-span (i32-vec-make cnt 0) flat (fx+ pos 1) 0 0 cnt)))
+        (wp-unpack-chunk flat (fx+ (fx+ pos 1) cnt) used (fx+ qi 1) (vec-set out qi row)))))
+
+  ;; Consumes one parallel WordPiece wave in chunk order, returning earliest exact error or scheduling remaining tails.
+  (def- wp-collect-wave ((w WordPiece) (texts (vec str)) (nc i64)
+                         (ranges (vec (pair i64 i64))) (parts (vec i32-vec)) (k i64) (nw i64)
+                         (rem (list (pair i64 i64))) (out (!vec i32-vec)))
+      -> (res/Result (vec i32-vec) str)
+    (if (fx>= k nw)
+      (if (null rem)
+        (res/Ok out)
+        (wp-run-waves w texts nc (wp-expand-ranges (reverse rem) nc) out))
+      (let* ((rg (vec-ref ranges k)) (lo (car rg)) (hi (cdr rg))
+             (flat (vec-ref parts k))
+             (st (i32-vec-ref flat 0)) (used (i32-vec-ref flat 1)) (ni (i32-vec-ref flat 2)))
+        (cond
+          ((fx= st 0)
+           (wp-collect-wave w texts nc ranges parts (fx+ k 1) nw rem
+             (wp-unpack-chunk flat 3 used lo out)))
+          ((fx= st -3)
+           (wp-collect-wave w texts nc ranges parts (fx+ k 1) nw (cons (cons ni hi) rem)
+             (wp-unpack-chunk flat 3 used lo out)))
+          ((null rem)
+           (cond
+             ((fx= st -1) (res/Err "wordpiece: input exceeds limit"))
+             ((fx= st -2) (res/Err "wordpiece: invalid UTF-8"))
+             (t (match (wordpiece-encode w (vec-ref texts ni))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _) (wp-batch-seq w texts 0 (vec-len texts) (vec-make (vec-len texts) (i32-vec-make 0 0))))))))
+          (t
+           (wp-run-waves w texts nc (wp-expand-ranges (reverse (cons (cons ni (fx+ ni 1)) rem)) nc) out))))))
+
+  ;; Executes parallel pmap-vec WordPiece waves until all chunks complete (zero wasted work on soft-cap).
+  (def- wp-run-waves ((w WordPiece) (texts (vec str)) (nc i64)
+                      (ranges (vec (pair i64 i64))) (out (!vec i32-vec)))
+      -> (res/Result (vec i32-vec) str)
+    (let* ((active (vec-len ranges))
+           (soft-cap (let ((c (fx/ 4194304 active))) (if (fx< c 4096) 4096 c)))
+           (parts (pmap-vec
+                    (lambda ((rg (pair i64 i64))) -> i32-vec
+                      (let ((lo (car rg)) (hi (cdr rg)))
+                        (if (fx>= lo hi)
+                          (i32-vec-set (i32-vec-make 3 0) 1 3)
+                          (let* ((m (fx- hi lo))
+                                 (ic0 (fx+ 3 (fxshl m 4)))
+                                 (ic (if (fx< ic0 64) 64 (if (fx> ic0 soft-cap) soft-cap ic0))))
+                            (wp-batch-chunk w texts lo hi 3 soft-cap (i32-vec-make ic 0))))))
+                    (wp-pad-ranges ranges))))
+      (wp-collect-wave w texts nc ranges parts 0 active nil out)))
+
+  ;; Parallel pmap-vec batch WordPiece encoding (byte-balanced, flat i32-vec handoff, exact first-error order, bit-exact with wordpiece-encode).
+  (def wordpiece-encode-batch-par ((w WordPiece) (texts (vec str)) (threads i64)) -> (res/Result (vec i32-vec) str)
+    (let ((n (vec-len texts)))
+      (cond
+        ((or (fx< threads 1) (fx> threads 256)) (res/Err "wordpiece: threads out of allowed range"))
+        ((fx= n 0) (res/Ok (vec)))
+        (t
+         (let* ((s0 (vec-ref texts 0))
+                (n0 (len s0)))
+           (cond
+             ((fx> n0 4194304) (res/Err "wordpiece: input exceeds limit"))
+             ((fx< (utf/valid-to s0 0 n0) n0) (res/Err "wordpiece: invalid UTF-8"))
+             ((or (fx<= threads 1) (fx< n 4)) (wp-batch-seq w texts 0 n (vec-make n (i32-vec-make 0 0))))
+             (t
+              (let ((tot-b (wp-sum-bytes texts 0 n 0)))
+                (if (fx< tot-b 256)
+                  (wp-batch-seq w texts 0 n (vec-make n (i32-vec-make 0 0)))
+                  (let* ((nc0 (if (fx> threads 16) 16 threads))
+                         (nc (if (fx< nc0 n) nc0 n))
+                         (ranges (wp-byte-ranges texts n nc 0 0 0 0 tot-b nil))
+                         (nw (vec-len ranges)))
+                    (if (fx< nw 2)
+                      (wp-batch-seq w texts 0 n (vec-make n (i32-vec-make 0 0)))
+                      (wp-run-waves w texts nc ranges (vec-make n (i32-vec-make 0 0)))))))))))))))

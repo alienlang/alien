@@ -1,6 +1,7 @@
 ;;; Aho-Corasick over raw bytes. Positive-width patterns retain their original IDs, including duplicates.
 (module text.aho_corasick
   (export AcIndex AcMatch ac-compile ac-compile-with-limits ac-find-all ac-find-leftmost-longest ac-count ac-replace-all
+    ac-count-par ac-find-all-par ac-count-batch-par ac-find-all-batch-par ac-find-leftmost-longest-batch-par ac-replace-all-batch-par
     acmatch-start acmatch-end acmatch-pat-id)
   (import result :as res)
   (import text.automata_limits :as lim)
@@ -483,4 +484,603 @@
                    (room (replacement-size hits replacements (len text) 0 cap)))
               (cond ((fx< room 0) (res/Err "ac: output byte limit"))
                     ((null hits) (res/Ok text))
-                    (t (res/Ok (splice text hits replacements 0 (strbuf-new (fx- cap room)))))))))))))
+                    (t (res/Ok (splice text hits replacements 0 (strbuf-new (fx- cap room))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel single-text and multi-text batch Aho-Corasick APIs (zero scalar bloat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum pattern byte length across distinct nonempty entries (0 if none).
+  (def- max-pat-len ((xs (vec (pair str (list i64)))) (i i64) (best i64)) -> i64
+    (if (fx>= i (len xs)) best
+      (let ((k (len (car (at xs i)))))
+        (max-pat-len xs (fx+ i 1) (if (fx> k best) k best)))))
+
+  ;; Pre-validates text lengths against cap in exact index order, returning total bytes or -1 on limit violation.
+  (def- ac-validate-texts ((texts (vec str)) (i i64) (n i64) (cap i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((k (len (vec-ref texts i))))
+        (if (fx> k cap) -1 (ac-validate-texts texts (fx+ i 1) n cap (fx+ acc k))))))
+
+  ;; Sums byte lengths across texts[0..n) without rejecting oversized rows early (preserves per-row first-error order).
+  (def- ac-sum-bytes ((texts (vec str)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (ac-sum-bytes texts (fx+ i 1) n (fx+ acc (len (vec-ref texts i))))))
+
+  ;; Partitions texts[0..n) into <= nc byte-balanced non-empty contiguous (lo . hi) ranges.
+  (def- ac-byte-ranges ((texts (vec str)) (n i64) (nc i64) (ci i64) (lo i64) (i i64)
+                        (acc-b i64) (rem-b i64) (out (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (cond
+      ((fx>= lo n) (apply vec (reverse out)))
+      ((or (fx>= (fx+ ci 1) nc) (fx>= i n)) (apply vec (reverse (cons (cons lo n) out))))
+      (t
+       (let* ((left (fx- nc ci))
+              (target (fx/ (fx+ rem-b (fx- left 1)) left))
+              (nb (fx+ acc-b (len (vec-ref texts i))))
+              (ni (fx+ i 1))
+              (rem-n (fx- n ni)))
+         (if (or (fx>= nb target) (fx<= rem-n (fx- left 1)))
+           (ac-byte-ranges texts n nc (fx+ ci 1) ni ni 0 (if (fx> rem-b nb) (fx- rem-b nb) 0)
+                           (cons (cons lo ni) out))
+           (ac-byte-ranges texts n nc ci lo ni nb rem-b out))))))
+
+  ;; Splits [0..total) into nc balanced contiguous (lo . hi) ranges.
+  (def- ac-even-ranges ((total i64) (nc i64) (ci i64) (lo i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo total))
+      (apply vec (reverse acc))
+      (let* ((rem (fx- total lo)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (hi (let ((h (fx+ lo step))) (if (fx< h total) h total))))
+        (ac-even-ranges total nc (fx+ ci 1) hi (cons (cons lo hi) acc)))))
+
+  ;; Warms up dense DFA from i to end without counting, returning final row offset.
+  (def- warmup-dense ((dfa i32-vec) (code i32-vec) (w i64) (s str) (i i64) (end i64) (row i64)) -> i64
+    (if (fx>= i end) row
+      (let ((c (i32-vec-ref code (byte s i))))
+        (if (fx< c 0)
+          (warmup-dense dfa code w s (fx+ i 1) end 0)
+          (let ((next (i32-vec-ref dfa (fx+ row c))))
+            (warmup-dense dfa code w s (fx+ i 1) end (if (fx>= next 0) next (fx* (fx- -1 next) w))))))))
+
+  ;; Warms up sparse automaton from i to end without counting, returning final node.
+  (def- warmup-sparse ((m Machine) (s str) (i i64) (end i64) (node i64)) -> i64
+    (if (fx>= i end) node
+      (warmup-sparse m s (fx+ i 1) end
+        (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i)))))
+
+  ;; Counts sparse matches strictly over [i..end) starting from node.
+  (def- count-sparse-range ((m Machine) (s str) (i i64) (end i64) (node i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i))))
+        (count-sparse-range m s (fx+ i 1) end next (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))))
+
+  ;; Sums i64 chunk counts from v[i..n).
+  (def- sum-i64-vec ((v (vec i64)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (sum-i64-vec v (fx+ i 1) n (fx+ acc (vec-ref v i)))))
+
+  ;; Splits [lo..hi) into nc balanced contiguous (lo . hi) ranges prepended to acc.
+  (def- ac-split-range ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi))
+      acc
+      (let* ((rem (fx- hi lo)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (let ((h (fx+ lo step))) (if (fx< h hi) h hi))))
+        (ac-split-range nhi hi nc (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Sums remaining items across partial ranges.
+  (def- ac-sum-rem ((xs (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null xs) acc (ac-sum-rem (cdr xs) (fx+ acc (fx- (cdr (car xs)) (car (car xs)))))))
+
+  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
+  (def- ac-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Expands remaining partial ranges using one shared remaining slot budget (rem-slots <= nc).
+  (def- ac-expand-loop ((xs (list (pair i64 i64))) (rem-slots i64) (rem-tot i64) (rem-cnt i64)
+                        (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (null xs)
+      (apply vec (reverse acc))
+      (let* ((rg (car xs))
+             (lo (car rg))
+             (hi (cdr rg))
+             (m (fx- hi lo))
+             (cap-slots (fx- rem-slots (fx- rem-cnt 1)))
+             (max-sub (if (fx< m cap-slots) m cap-slots))
+             (sub0 (if (fx<= rem-cnt 1) max-sub
+                     (fx/ (fx+ (fx* rem-slots m) (fxshr rem-tot 1)) rem-tot)))
+             (sub
+               (cond
+                 ((fx< sub0 1) 1)
+                 ((fx> sub0 max-sub) max-sub)
+                 (t sub0))))
+        (ac-expand-loop (cdr xs) (fx- rem-slots sub) (fx- rem-tot m) (fx- rem-cnt 1)
+                        (ac-split-range lo hi sub 0 acc)))))
+
+  ;; Prepares next parallel wave ranges from remaining list rem (ascending order), enforcing strictly <= nc non-empty tasks.
+  (def- ac-expand-ranges ((rem (list (pair i64 i64))) (nc i64)) -> (vec (pair i64 i64))
+    (let* ((nr (len rem))
+           (out (if (fx>= nr nc)
+                  (apply vec rem)
+                  (let ((tot (ac-sum-rem rem 0)))
+                    (if (fx<= tot nr) (apply vec rem) (ac-expand-loop rem nc tot nr nil))))))
+      (if (fx> (vec-len out) nc) (error "ac: retry wave exceeded thread cap") out)))
+
+  ;; Builds integer vector [0..n-1] for indexed parallel dispatch.
+  (def- ac-make-ids ((i i64) (n i64) (out (!vec i64))) -> (vec i64)
+    (if (fx>= i n) out (ac-make-ids (fx+ i 1) n (vec-set out i i))))
+
+  ;; Single-text parallel Aho-Corasick count using exact (max-pat-len - 1)-byte overlap warmup (bit-exact with ac-count).
+  (def ac-count-par ((idx AcIndex) (text str) (threads i64)) -> (res/Result i64 str)
+    (cond
+      ((not (ac-raw-ok? idx)) (res/Err "ac: invalid index"))
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "ac: threads out of allowed range"))
+      ((fx> (len text) (lim/automatalimits-text (acindex-limits idx))) (res/Err "ac: text limit"))
+      (t
+       (let ((n (len text)))
+         (if (or (fx<= threads 1) (fx< n 65536))
+           (ac-count idx text)
+           (let* ((m (acindex-forward idx))
+                  (mpl (max-pat-len (machine-entries m) 0 0))
+                  (nc0 (if (fx> threads 16) 16 threads))
+                  (nc (if (fx< nc0 n) nc0 n)))
+             (if (or (fx<= mpl 0) (fx>= (fx* mpl nc) (fxshr n 2)))
+               (ac-count idx text)
+               (let* ((ranges (ac-even-ranges n nc 0 0 nil))
+                      (active (vec-len ranges))
+                      (pranges (ac-pad-ranges ranges))
+                      (dfa (machine-dfa m)) (code (machine-code m)) (links (machine-links m)) (w (machine-width m))
+                      (dense? (fx> (len dfa) 0))
+                      (parts (pmap-vec
+                               (lambda ((rg (pair i64 i64))) -> i64
+                                 (let ((lo (car rg)) (hi (cdr rg)))
+                                   (if (fx>= lo hi) 0
+                                     (let* ((s0 (fx- lo (fx- mpl 1))) (scan-lo (if (fx< s0 0) 0 s0)))
+                                       (if dense?
+                                         (let ((row (if (fx< scan-lo lo) (warmup-dense dfa code w text scan-lo lo 0) 0)))
+                                           (count-dense dfa code links w text hi lo row 0))
+                                         (let ((node (if (fx< scan-lo lo) (warmup-sparse m text scan-lo lo 0) 0)))
+                                           (count-sparse-range m text lo hi node 0)))))))
+                               pranges)))
+                 (res/Ok (sum-i64-vec parts 0 active 0))))))))))
+
+  ;; Copies i32-vec src[i..n) into dst[i..n).
+  (def- ac-copy-i32 ((dst !i32-vec) (src &i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (ac-copy-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Grows flat i32-vec to hold at least need elements.
+  (def- ac-grow-i32 ((buf !i32-vec) (pos i64) (need i64)) -> !i32-vec
+    (let ((cap (len buf)))
+      (if (fx<= need cap) buf
+        (let* ((dbl (fxshl cap 1)) (nc (if (fx> dbl need) dbl need)))
+          (ac-copy-i32 (i32-vec-make nc 0) buf 0 pos)))))
+
+  ;; Packs AcMatch list as 3 i32s each (start, end, pat-id) into buf[pos..].
+  (def- ac-pack-matches ((buf !i32-vec) (pos i64) (xs (list AcMatch))) -> !i32-vec
+    (if (null xs) buf
+      (let* ((h (car xs))
+             ((b1 !i32-vec) (i32-vec-set buf pos (acmatch-start h)))
+             ((b2 !i32-vec) (i32-vec-set b1 (fx+ pos 1) (acmatch-end h)))
+             ((b3 !i32-vec) (i32-vec-set b2 (fx+ pos 2) (acmatch-pat-id h))))
+        (ac-pack-matches b3 (fx+ pos 3) (cdr xs)))))
+
+  ;; Unpacks cnt AcMatches from flat[base..base+3*cnt) in reverse into forward list order.
+  (def- ac-unpack-matches ((flat i32-vec) (base i64) (j i64) (acc (list AcMatch))) -> (list AcMatch)
+    (if (fx< j 0) acc
+      (let ((o (fx+ base (fx* j 3))))
+        (ac-unpack-matches flat base (fx- j 1)
+          (cons (make-acmatch (i32-vec-ref flat o) (i32-vec-ref flat (fx+ o 1)) (i32-vec-ref flat (fx+ o 2))) acc)))))
+
+  ;; Emits a duplicate ID group directly into pre-sized flat !i32-vec buf, storing updated pos in slot 0.
+  (def- emit-flat ((i i64) (ids (list i64)) (start i64) (pos i64) (buf !i32-vec)) -> !i32-vec
+    (if (null ids) (i32-vec-set buf 0 pos)
+      (let* (((b1 !i32-vec) (i32-vec-set buf pos start))
+             ((b2 !i32-vec) (i32-vec-set b1 (fx+ pos 1) i))
+             ((b3 !i32-vec) (i32-vec-set b2 (fx+ pos 2) (car ids))))
+        (emit-flat i (cdr ids) start (fx+ pos 3) b3))))
+
+  ;; Walks dictionary links at byte end i, writing (start, end, pat-id) triples into pre-sized !i32-vec buf (slot 0 = next pos).
+  (def- emit-state-flat ((m Machine) (i i64) (node i64) (pos i64) (buf !i32-vec)) -> !i32-vec
+    (if (fx= node 0) (i32-vec-set buf 0 pos)
+      (let* ((entry (at (machine-entries m) (tr/terminal (machine-trie m) node)))
+             (suffix (i32-vec-ref (machine-links m) (fx+ (fx* node 3) 1)))
+             ((buf2 !i32-vec) (emit-flat i (cdr entry) (fx- i (len (car entry))) pos buf))
+             (pos2 (i32-vec-ref buf2 0)))
+        (emit-state-flat m i suffix pos2 buf2))))
+
+  ;; Scans chunk [i..hi) in automaton state `state`, emitting directly into pre-sized flat !i32-vec buf (resets slot 0 = 0 on exit).
+  (def- scan-range-flat ((m Machine) (s str) (i i64) (hi i64) (state i64) (pos i64) (buf !i32-vec)) -> i32-vec
+    (let ((dfa (machine-dfa m)))
+      (cond
+        ((fx>= i hi) (i32-vec-set buf 0 0))
+        ((fx> (len dfa) 0)
+         (let ((hit (advance-dense dfa (machine-code m) s hi i (fx* state (machine-width m)))))
+           (if (fx< hit 0) (i32-vec-set buf 0 0)
+             (let* ((node (fxshr hit 27)) (j (fxand hit 134217727))
+                    ((buf2 !i32-vec) (emit-state-flat m j (first-terminal m node) pos buf))
+                    (pos2 (i32-vec-ref buf2 0)))
+               (scan-range-flat m s j hi node pos2 buf2)))))
+        (t
+         (let* ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) state (byte s i)))
+                ((buf2 !i32-vec) (emit-state-flat m (fx+ i 1) (first-terminal m next) pos buf))
+                (pos2 (i32-vec-ref buf2 0)))
+           (scan-range-flat m s (fx+ i 1) hi next pos2 buf2))))))
+
+  ;; Bounded Wu-Manber scan over e in (lo..hi], returning nil if budget expires so caller uses count-first path.
+  (def- wm-scan-range ((wbits u8-vec) (bkt i32-vec) (hd i32-vec) (entries (vec (pair str (list i64))))
+                       (s str) (lo i64) (hi i64) (e i64) (lim i64) (left i64) (budget i64)
+                       (out (list AcMatch))) -> (? (res/Result (list AcMatch) str))
+    (if (fx<= e lim)
+      (if (fx<= e lo)
+        (wm-scan-range wbits bkt hd entries s lo hi (fx+ e 1) lim left budget out)
+        (let* ((w (bytes-u32-at s (fx- e 4))) (h (wm-hash16 w))
+               (hit (fxand (u8-vec-ref wbits (fx+ 262144 (fxshr h 3))) (fxshl 1 (fxand h 7)))))
+          (if (fx= hit 0)
+            (wm-scan-range wbits bkt hd entries s lo hi (fx+ e 1) lim left budget out)
+            (let ((cost (i32-vec-ref hd 65538)))
+              (if (fx<= budget cost) nil
+                (bind ((left2 i64) (out2 (list AcMatch)))
+                  (wm-verify-bkt bkt entries s e (fx- w 2147483648) (i32-vec-ref hd h) left out)
+                  (if (fx< left2 0) (res/Err "ac: result limit")
+                    (wm-scan-range wbits bkt hd entries s lo hi (fx+ e 1) lim left2 (fx- budget cost) out2))))))))
+      (let* ((st (i32-vec-ref hd 65537))
+             (p (wm-advance wbits s hi st (fx+ lim 1))))
+        (if (fx> p hi) (res/Ok (reverse out))
+          (let ((wend (fx- (fx+ p st) 1)))
+            (wm-scan-range wbits bkt hd entries s lo hi p (if (fx< wend hi) wend hi) left budget out))))))
+
+  ;; Tries bounded Wu-Manber scan on [lo..hi) with per-worker match cap wm-cap (slot 0: 0 OK, -1 limit, -2 bail to count-first).
+  (def- wm-find-one-range ((m Machine) (wm Wm) (text str) (lo i64) (hi i64) (wm-cap i64) (lim-r i64)) -> i32-vec
+    (let* ((hd (wm-head wm)) (ml (i32-vec-ref hd 65536)) (st (i32-vec-ref hd 65537))
+           (p0-raw (fx- (fx+ lo 2) st))
+           (p0 (if (fx< p0-raw ml) ml p0-raw))
+           (r0 (wm-scan-range (wm-bits wm) (wm-bkt wm) hd (machine-entries m) text lo hi p0 (fx- p0 1)
+                              wm-cap (fx+ (fxshl (fx- hi lo) 2) 65536) nil)))
+      (if (null r0)
+        (i32-vec-set (i32-vec-make 2 0) 0 -2)
+        (match r0
+          ((res/Err _e)
+           (i32-vec-set (i32-vec-make 2 0) 0 (if (fx< wm-cap lim-r) -2 -1)))
+          ((res/Ok xs)
+           (let* ((cnt (len xs)) (need (fx+ 2 (fx* cnt 3))))
+             (ac-pack-matches (i32-vec-set (i32-vec-make need 0) 1 cnt) 2 xs)))))))
+
+  ;; Scans chunk [lo..hi) into an exact pre-sized flat i32-vec using known match count cnt.
+  (def- emit-one-range-flat ((m Machine) (text str) (lo i64) (hi i64) (mpl i64) (cnt i64)) -> i32-vec
+    (if (fx<= cnt 0)
+      (i32-vec-make 2 0)
+      (let* ((s0 (fx- lo (fx- mpl 1))) (scan-lo (if (fx< s0 0) 0 s0))
+             (dfa (machine-dfa m)) (w (machine-width m))
+             (st0 (if (fx< scan-lo lo)
+                    (if (fx> (len dfa) 0)
+                      (fx/ (warmup-dense dfa (machine-code m) w text scan-lo lo 0) w)
+                      (warmup-sparse m text scan-lo lo 0))
+                    0))
+             ((buf !i32-vec) (i32-vec-set (i32-vec-make (fx+ 2 (fx* cnt 3)) 0) 1 cnt)))
+        (scan-range-flat m text lo hi st0 2 buf))))
+
+  ;; Sums total matches across WM chunk buffers and checks errors (-1 limit, -2 bail to count-first).
+  (def- ac-check-find-parts ((parts (vec i32-vec)) (w i64) (nw i64) (tot i64) (lim-r i64)) -> i64
+    (if (fx>= w nw) (if (fx> tot lim-r) -1 tot)
+      (let* ((flat (vec-ref parts w)) (st (i32-vec-ref flat 0)))
+        (if (fx< st 0) st (ac-check-find-parts parts (fx+ w 1) nw (fx+ tot (i32-vec-ref flat 1)) lim-r)))))
+
+  ;; Unpacks all chunk flat i32-vec match buffers from right to left into one ordered (list AcMatch).
+  (def- ac-unpack-find-parts ((parts (vec i32-vec)) (w i64) (acc (list AcMatch))) -> (list AcMatch)
+    (if (fx< w 0) acc
+      (let* ((flat (vec-ref parts w)) (cnt (i32-vec-ref flat 1)))
+        (ac-unpack-find-parts parts (fx- w 1) (ac-unpack-matches flat 2 (fx- cnt 1) acc)))))
+
+  ;; Bounded dense counter for count-first find-all precheck: stops immediately once acc > lim.
+  (def- count-dense-lim ((dfa i32-vec) (code i32-vec) (links i32-vec) (w i64) (s str) (end i64)
+                         (i i64) (row i64) (acc i64) (lim i64)) -> i64
+    (if (fx>= i end) acc
+      (let ((c (i32-vec-ref code (byte s i))))
+        (if (fx< c 0)
+          (count-dense-lim dfa code links w s end (fx+ i 1) 0 acc lim)
+          (let ((next (i32-vec-ref dfa (fx+ row c))))
+            (if (fx>= next 0)
+              (count-dense-lim dfa code links w s end (fx+ i 1) next acc lim)
+              (let* ((node (fx- -1 next))
+                     (nacc (fx+ acc (i32-vec-ref links (fx+ (fx* node 3) 2)))))
+                (if (fx> nacc lim) nacc
+                  (count-dense-lim dfa code links w s end (fx+ i 1) (fx* node w) nacc lim)))))))))
+
+  ;; Bounded sparse counter for count-first find-all precheck: stops immediately once acc > lim.
+  (def- count-sparse-lim ((m Machine) (s str) (i i64) (end i64) (node i64) (acc i64) (lim i64)) -> i64
+    (if (fx>= i end) acc
+      (let* ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i)))
+             (nacc (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))
+        (if (fx> nacc lim) nacc
+          (count-sparse-lim m s (fx+ i 1) end next nacc lim)))))
+
+  ;; Zero-allocation count-first parallel find-all: early-stops chunks at lim-r with ~0 heap, else emits exact flat i32-vecs.
+  (def- ac-find-all-count-first ((m Machine) (text str) (ranges (vec (pair i64 i64))) (mpl i64) (lim-r i64))
+      -> (res/Result (list AcMatch) str)
+    (let* ((active (vec-len ranges))
+           (pranges (ac-pad-ranges ranges))
+           (nw (vec-len pranges))
+           (dfa (machine-dfa m)) (code (machine-code m)) (links (machine-links m)) (w (machine-width m))
+           (dense? (fx> (len dfa) 0))
+           (counts (pmap-vec
+                     (lambda ((rg (pair i64 i64))) -> i64
+                       (let ((lo (car rg)) (hi (cdr rg)))
+                         (if (fx>= lo hi) 0
+                           (let* ((s0 (fx- lo (fx- mpl 1))) (scan-lo (if (fx< s0 0) 0 s0)))
+                             (if dense?
+                               (let ((row (if (fx< scan-lo lo) (warmup-dense dfa code w text scan-lo lo 0) 0)))
+                                 (count-dense-lim dfa code links w text hi lo row 0 lim-r))
+                               (let ((node (if (fx< scan-lo lo) (warmup-sparse m text scan-lo lo 0) 0)))
+                                 (count-sparse-lim m text lo hi node 0 lim-r)))))))
+                     pranges))
+           (tot (sum-i64-vec counts 0 active 0)))
+      (cond
+        ((fx> tot lim-r) (res/Err "ac: result limit"))
+        ((fx= tot 0) (res/Ok nil))
+        (t
+         (let ((parts (pmap-vec
+                        (lambda ((wi i64)) -> i32-vec
+                          (if (fx>= wi active)
+                            (i32-vec-make 2 0)
+                            (let ((rg (vec-ref ranges wi)))
+                              (emit-one-range-flat m text (car rg) (cdr rg) mpl (vec-ref counts wi)))))
+                        (ac-make-ids 0 nw (vec-make nw 0)))))
+           (res/Ok (ac-unpack-find-parts parts (fx- active 1) nil)))))))
+
+  ;; Single-text parallel Aho-Corasick find-all (bit-exact with ac-find-all, zero-alloc dense rejection).
+  (def ac-find-all-par ((idx AcIndex) (text str) (threads i64)) -> (res/Result (list AcMatch) str)
+    (cond
+      ((not (ac-raw-ok? idx)) (res/Err "ac: invalid index"))
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "ac: threads out of allowed range"))
+      ((fx> (len text) (lim/automatalimits-text (acindex-limits idx))) (res/Err "ac: text limit"))
+      (t
+       (let ((n (len text)))
+         (if (or (fx<= threads 1) (fx< n 65536))
+           (ac-find-all idx text)
+           (let* ((m (acindex-forward idx))
+                  (mpl (max-pat-len (machine-entries m) 0 0))
+                  (lim-r (lim/automatalimits-results (acindex-limits idx)))
+                  (nc0 (if (fx> threads 16) 16 threads))
+                  (nc (if (fx< nc0 n) nc0 n)))
+             (if (or (fx<= mpl 0) (fx>= (fx* mpl nc) (fxshr n 2)))
+               (ac-find-all idx text)
+               (let* ((ranges (ac-even-ranges n nc 0 0 nil))
+                      (active (vec-len ranges))
+                      (wm (machine-wm m)))
+                 (if (null wm)
+                   (ac-find-all-count-first m text ranges mpl lim-r)
+                   (let* ((pranges (ac-pad-ranges ranges))
+                          (wc0 (fx+ (fx/ lim-r active) 4096))
+                          (wm-cap (if (fx> wc0 lim-r) lim-r wc0))
+                          (parts (pmap-vec
+                                   (lambda ((rg (pair i64 i64))) -> i32-vec
+                                     (let ((lo (car rg)) (hi (cdr rg)))
+                                       (if (fx>= lo hi) (i32-vec-make 2 0)
+                                         (wm-find-one-range m wm text lo hi wm-cap lim-r))))
+                                   pranges))
+                          (st (ac-check-find-parts parts 0 active 0 lim-r)))
+                     (cond
+                       ((fx= st -1) (res/Err "ac: result limit"))
+                       ((fx= st -2) (ac-find-all-count-first m text ranges mpl lim-r))
+                       (t (res/Ok (ac-unpack-find-parts parts (fx- active 1) nil))))))))))))))
+
+  ;; Counts texts[lo..hi) into a flat !i64-vec of length hi - lo.
+  (def- ac-count-chunk ((m Machine) (texts (vec str)) (lo i64) (i i64) (hi i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i hi) out
+      (let* ((s (vec-ref texts i)) (dfa (machine-dfa m))
+             (c (if (fx> (len dfa) 0)
+                  (count-dense dfa (machine-code m) (machine-links m) (machine-width m) s (len s) 0 0 0)
+                  (count-sparse m s 0 0 0))))
+        (ac-count-chunk m texts lo (fx+ i 1) hi (i64-vec-set out (fx- i lo) c)))))
+
+  ;; Copies i64-vec chunks into one contiguous out[0..n).
+  (def- ac-concat-i64 ((parts (vec i64-vec)) (w i64) (nw i64) (j i64) (off i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= w nw) out
+      (let* ((v (vec-ref parts w)) (m (i64-vec-len v)))
+        (if (fx>= j m)
+          (ac-concat-i64 parts (fx+ w 1) nw 0 (fx+ off m) out)
+          (ac-concat-i64 parts w nw (fx+ j 1) off (i64-vec-set out (fx+ off j) (i64-vec-ref v j)))))))
+
+  ;; Parallel batch Aho-Corasick count across texts (pre-validated, work-balanced, flat i64-vec handoff).
+  (def ac-count-batch-par ((idx AcIndex) (texts (vec str)) (threads i64)) -> (res/Result i64-vec str)
+    (cond
+      ((not (ac-raw-ok? idx)) (res/Err "ac: invalid index"))
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "ac: threads out of allowed range"))
+      (t
+       (let* ((n (vec-len texts))
+              (cap (lim/automatalimits-text (acindex-limits idx)))
+              (tot-b (ac-validate-texts texts 0 n cap 0)))
+         (cond
+           ((fx< tot-b 0) (res/Err "ac: text limit"))
+           ((fx= n 0) (res/Ok (i64-vec-make 0 0)))
+           ((or (fx<= threads 1) (fx< n 4) (fx< tot-b 256))
+            (res/Ok (ac-count-chunk (acindex-forward idx) texts 0 0 n (i64-vec-make n 0))))
+           (t
+            (let* ((m (acindex-forward idx))
+                   (nc0 (if (fx> threads 16) 16 threads))
+                   (nc (if (fx< nc0 n) nc0 n))
+                   (ranges (ac-byte-ranges texts n nc 0 0 0 0 tot-b nil))
+                   (nw (vec-len ranges)))
+              (if (fx< nw 2)
+                (res/Ok (ac-count-chunk m texts 0 0 n (i64-vec-make n 0)))
+                (let ((parts (pmap-vec
+                               (lambda ((rg (pair i64 i64))) -> i64-vec
+                                 (let ((lo (car rg)) (hi (cdr rg)))
+                                   (if (fx>= lo hi) (i64-vec-make 0 0)
+                                     (ac-count-chunk m texts lo lo hi (i64-vec-make (fx- hi lo) 0)))))
+                               (ac-pad-ranges ranges))))
+                  (res/Ok (ac-concat-i64 parts 0 nw 0 0 (i64-vec-make n 0))))))))))))
+
+  ;; Sequential batch match helper for ac-find-all / ac-find-leftmost-longest.
+  (def- ac-batch-match-seq ((idx AcIndex) (texts (vec str)) (ll? bool) (i i64) (n i64)
+                            (out (!vec (list AcMatch)))) -> (res/Result (vec (list AcMatch)) str)
+    (if (fx>= i n) (res/Ok out)
+      (match (if ll? (ac-find-leftmost-longest idx (vec-ref texts i)) (ac-find-all idx (vec-ref texts i)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok xs) (ac-batch-match-seq idx texts ll? (fx+ i 1) n (vec-set out i xs))))))
+
+  ;; Runs batch match chunk [i..hi) into one flat i32-vec ([status, used, next-i, payload...]).
+  ;; Validates + runs per row (exact first-error order) and stops cleanly at soft-cap before item i.
+  (def- ac-batch-match-chunk ((idx AcIndex) (texts (vec str)) (ll? bool) (i i64) (hi i64)
+                              (pos i64) (soft-cap i64) (buf !i32-vec)) -> i32-vec
+    (cond
+      ((fx>= i hi)
+       (i32-vec-set (i32-vec-set (i32-vec-set buf 0 0) 1 pos) 2 hi))
+      ((and (fx> pos 3) (fx>= pos soft-cap))
+       (i32-vec-set (i32-vec-set (i32-vec-set buf 0 -3) 1 pos) 2 i))
+      (t
+       (match (if ll? (ac-find-leftmost-longest idx (vec-ref texts i)) (ac-find-all idx (vec-ref texts i)))
+         ((res/Err _e) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 -1) 1 3) 2 i))
+         ((res/Ok xs)
+          (let* ((cnt (len xs)) (need (fx+ pos (fx+ 1 (fx* cnt 3))))
+                 ((b0 !i32-vec) (ac-grow-i32 buf pos need))
+                 ((b1 !i32-vec) (i32-vec-set b0 pos cnt))
+                 ((b2 !i32-vec) (ac-pack-matches b1 (fx+ pos 1) xs)))
+            (ac-batch-match-chunk idx texts ll? (fx+ i 1) hi need soft-cap b2)))))))
+
+  ;; Unpacks one chunk buffer flat[pos..used) into out[qi..].
+  (def- ac-unpack-batch-chunk ((flat i32-vec) (pos i64) (used i64) (qi i64)
+                               (out (!vec (list AcMatch)))) -> (!vec (list AcMatch))
+    (if (fx>= pos used)
+      out
+      (let* ((cnt (i32-vec-ref flat pos)) (base (fx+ pos 1))
+             (row (ac-unpack-matches flat base (fx- cnt 1) nil)))
+        (ac-unpack-batch-chunk flat (fx+ base (fx* cnt 3)) used (fx+ qi 1) (vec-set out qi row)))))
+
+  ;; Consumes one parallel batch-match wave in chunk order, returning earliest exact error or scheduling remaining tails.
+  (def- ac-batch-collect-wave ((idx AcIndex) (texts (vec str)) (ll? bool) (nc i64)
+                               (ranges (vec (pair i64 i64))) (parts (vec i32-vec)) (w i64) (nw i64)
+                               (rem (list (pair i64 i64))) (out (!vec (list AcMatch))))
+      -> (res/Result (vec (list AcMatch)) str)
+    (if (fx>= w nw)
+      (if (null rem)
+        (res/Ok out)
+        (ac-batch-run-waves idx texts ll? nc (ac-expand-ranges (reverse rem) nc) out))
+      (let* ((rg (vec-ref ranges w)) (lo (car rg)) (hi (cdr rg))
+             (flat (vec-ref parts w))
+             (st (i32-vec-ref flat 0)) (used (i32-vec-ref flat 1)) (ni (i32-vec-ref flat 2)))
+        (cond
+          ((fx= st 0)
+           (ac-batch-collect-wave idx texts ll? nc ranges parts (fx+ w 1) nw rem
+             (ac-unpack-batch-chunk flat 3 used lo out)))
+          ((fx= st -3)
+           (ac-batch-collect-wave idx texts ll? nc ranges parts (fx+ w 1) nw (cons (cons ni hi) rem)
+             (ac-unpack-batch-chunk flat 3 used lo out)))
+          ((null rem)
+           (match (if ll? (ac-find-leftmost-longest idx (vec-ref texts ni)) (ac-find-all idx (vec-ref texts ni)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (ac-batch-match-seq idx texts ll? 0 (vec-len texts) (vec-make (vec-len texts) nil)))))
+          (t
+           (ac-batch-run-waves idx texts ll? nc (ac-expand-ranges (reverse (cons (cons ni (fx+ ni 1)) rem)) nc) out))))))
+
+  ;; Executes parallel batch-match waves until all chunks finish or earliest exact error is found.
+  (def- ac-batch-run-waves ((idx AcIndex) (texts (vec str)) (ll? bool) (nc i64)
+                           (ranges (vec (pair i64 i64))) (out (!vec (list AcMatch))))
+      -> (res/Result (vec (list AcMatch)) str)
+    (let* ((active (vec-len ranges))
+           (soft-cap (let ((c (fx/ 4194304 active))) (if (fx< c 4096) 4096 c)))
+           (parts (pmap-vec
+                    (lambda ((rg (pair i64 i64))) -> i32-vec
+                      (let ((lo (car rg)) (hi (cdr rg)))
+                        (if (fx>= lo hi)
+                          (i32-vec-set (i32-vec-make 3 0) 1 3)
+                          (let* ((m (fx- hi lo))
+                                 (ic0 (fx+ 3 (fxshl m 3)))
+                                 (ic (if (fx< ic0 64) 64 (if (fx> ic0 soft-cap) soft-cap ic0))))
+                            (ac-batch-match-chunk idx texts ll? lo hi 3 soft-cap (i32-vec-make ic 0))))))
+                    (ac-pad-ranges ranges))))
+      (ac-batch-collect-wave idx texts ll? nc ranges parts 0 active nil out)))
+
+  ;; Shared parallel driver for ac-find-all-batch-par and ac-find-leftmost-longest-batch-par.
+  (def- ac-batch-match-par ((idx AcIndex) (texts (vec str)) (threads i64) (ll? bool)) -> (res/Result (vec (list AcMatch)) str)
+    (cond
+      ((not (ac-raw-ok? idx)) (res/Err "ac: invalid index"))
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "ac: threads out of allowed range"))
+      (t
+       (let* ((l (acindex-limits idx))
+              (n (vec-len texts))
+              (tl (lim/automatalimits-text l))
+              (ll (lim/automatalimits-lanes l))
+              (cap (if (and ll? (fx< ll tl)) ll tl)))
+         (cond
+           ((fx= n 0) (res/Ok (vec)))
+           ((fx> (len (vec-ref texts 0)) cap) (res/Err "ac: text limit"))
+           ((or (fx<= threads 1) (fx< n 4))
+            (ac-batch-match-seq idx texts ll? 0 n (vec-make n nil)))
+           (t
+            (let ((tot-b (ac-sum-bytes texts 0 n 0)))
+              (if (fx< tot-b 256)
+                (ac-batch-match-seq idx texts ll? 0 n (vec-make n nil))
+                (let* ((nc0 (if (fx> threads 16) 16 threads))
+                       (nc (if (fx< nc0 n) nc0 n))
+                       (ranges (ac-byte-ranges texts n nc 0 0 0 0 tot-b nil))
+                       (nw (vec-len ranges)))
+                  (if (fx< nw 2)
+                    (ac-batch-match-seq idx texts ll? 0 n (vec-make n nil))
+                    (ac-batch-run-waves idx texts ll? nc ranges (vec-make n nil))))))))))))
+
+  ;; Parallel batch Aho-Corasick find-all across texts (bit-exact with sequential ac-find-all).
+  (def ac-find-all-batch-par ((idx AcIndex) (texts (vec str)) (threads i64)) -> (res/Result (vec (list AcMatch)) str)
+    (ac-batch-match-par idx texts threads nil))
+
+  ;; Parallel batch Aho-Corasick leftmost-longest across texts (bit-exact with sequential ac-find-leftmost-longest).
+  (def ac-find-leftmost-longest-batch-par ((idx AcIndex) (texts (vec str)) (threads i64))
+      -> (res/Result (vec (list AcMatch)) str)
+    (ac-batch-match-par idx texts threads t))
+
+  ;; Sequential batch replace loop preserving exact first-error order.
+  (def- ac-replace-chunk ((idx AcIndex) (texts (vec str)) (reps (vec str)) (lo i64) (i i64) (hi i64)
+                          (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= i hi) (res/Ok out)
+      (match (ac-replace-all idx (vec-ref texts i) reps)
+        ((res/Err e) (res/Err e))
+        ((res/Ok s) (ac-replace-chunk idx texts reps lo (fx+ i 1) hi (vec-set out (fx- i lo) s))))))
+
+  ;; Flattens validated chunk results into out[0..n), returning the first error in chunk order.
+  (def- ac-flatten-str-chunks ((parts (vec (res/Result (vec str) str))) (w i64) (nw i64) (j i64) (off i64)
+                               (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= w nw) (res/Ok out)
+      (match (vec-ref parts w)
+        ((res/Err e) (res/Err e))
+        ((res/Ok v)
+         (let ((m (vec-len v)))
+           (if (fx>= j m)
+             (ac-flatten-str-chunks parts (fx+ w 1) nw 0 (fx+ off m) out)
+             (ac-flatten-str-chunks parts w nw (fx+ j 1) off (vec-set out (fx+ off j) (vec-ref v j)))))))))
+
+  ;; Parallel batch Aho-Corasick replace-all across texts (exact first-error order, bit-exact with sequential ac-replace-all).
+  (def ac-replace-all-batch-par ((idx AcIndex) (texts (vec str)) (replacements (vec str)) (threads i64)) -> (res/Result (vec str) str)
+    (cond
+      ((not (ac-raw-ok? idx)) (res/Err "ac: invalid index"))
+      ((not (fx= (len replacements) (acindex-n idx))) (res/Err "ac: wrong replacement count"))
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "ac: threads out of allowed range"))
+      (t
+       (let* ((l (acindex-limits idx))
+              (n (vec-len texts))
+              (tl (lim/automatalimits-text l))
+              (ll (lim/automatalimits-lanes l))
+              (cap (if (fx< ll tl) ll tl)))
+         (cond
+           ((fx= n 0) (res/Ok (vec)))
+           ((fx> (len (vec-ref texts 0)) cap) (res/Err "ac: text limit"))
+           ((or (fx<= threads 1) (fx< n 4))
+            (ac-replace-chunk idx texts replacements 0 0 n (vec-make n "")))
+           (t
+            (let ((tot-b (ac-sum-bytes texts 0 n 0)))
+              (if (fx< tot-b 256)
+                (ac-replace-chunk idx texts replacements 0 0 n (vec-make n ""))
+                (let* ((nc0 (if (fx> threads 16) 16 threads))
+                       (nc (if (fx< nc0 n) nc0 n))
+                       (ranges (ac-byte-ranges texts n nc 0 0 0 0 tot-b nil))
+                       (nw (vec-len ranges)))
+                  (if (fx< nw 2)
+                    (ac-replace-chunk idx texts replacements 0 0 n (vec-make n ""))
+                    (let ((parts (pmap-vec
+                                   (lambda ((rg (pair i64 i64))) -> (res/Result (vec str) str)
+                                     (let ((lo (car rg)) (hi (cdr rg)))
+                                       (if (fx>= lo hi) (res/Ok (vec))
+                                         (ac-replace-chunk idx texts replacements lo lo hi (vec-make (fx- hi lo) "")))))
+                                   (ac-pad-ranges ranges))))
+                      (ac-flatten-str-chunks parts 0 nw 0 0 (vec-make n ""))))))))))))))

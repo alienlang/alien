@@ -2,6 +2,7 @@
 (import result :as r)
 (import text.suffix_array :as sa)
 (import text.fm_index :as fm)
+(import text.automata_limits :as lim)
 (import text.aho_corasick :as ac)
 (import text.fst :as fst)
 
@@ -232,6 +233,294 @@
            (check (prefix-scan xs prefix 0 (ok (fst/fst-prefix m prefix))) "FST prefix" i)
            (fst-cases m xs (fx+ i 1))))))
 
+;; Builds a 70,000-byte deterministic text with boundary-straddling matches across all 4/8/16 chunk splits.
+(def- w3f-ac-big-text ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((pat (case (fxmod i 5) ((0) "abcdefg1") ((1) "xyz12345") ((2) "qwertyui") ((3) "abcdefgh") (else "01234567"))))
+      (w3f-ac-big-text (fx+ i 8) n (strbuf-push-str! sb pat)))))
+
+;; Builds n distinct batch texts with skewed lengths (slot 0 huge, others distinct) to kill swap mutants.
+(def- w3f-ac-batch-texts ((i i64) (n i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out
+    (let ((s (if (fx= i 0)
+               (w3f-ac-big-text 0 4096 (strbuf-new 4096))
+               (cat "id" (str i) " " (if (fx= (fxand i 1) 0) "abcdefg1" "xyz12345")
+                    "-" (if (fx= (fxmod i 3) 0) "abcdefgh" "qwertyui") "-end"))))
+      (w3f-ac-batch-texts (fx+ i 1) n (vec-set out i s)))))
+
+;; Builds n distinct pattern strings from base text (for crossing FM 2048-query threshold).
+(def- w3f-fm-pats ((s str) (i i64) (n i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out
+    (let* ((off (fxmod (fx* i 37) (fx- (len s) 8)))
+           (p (if (fx= (fxmod i 5) 0) (cat "z" (sub s off (fx+ off 7))) (sub s off (fx+ off 8)))))
+      (w3f-fm-pats s (fx+ i 1) n (vec-set out i p)))))
+
+;; Builds parallel (offs, lens) i32-vecs for fm-count-slices-par.
+(def- w3f-fm-slices ((i i64) (n i64) (slen i64) (offs !i32-vec) (lens !i32-vec)) -> (pair i32-vec i32-vec)
+  (if (fx>= i n) (cons offs lens)
+    (let ((o (fxmod (fx* i 29) (fx- slen 8)))
+          (l (fx+ 3 (fxmod i 6))))
+      (w3f-fm-slices (fx+ i 1) n slen (i32-vec-set offs i o) (i32-vec-set lens i l)))))
+
+;; Sequential reference for ac-count-batch-par.
+(def- w3f-ac-cnt-seq ((idx ac/AcIndex) (ts (vec str)) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= i n) out (w3f-ac-cnt-seq idx ts (fx+ i 1) n (i64-vec-set out i (ok (ac/ac-count idx (vec-ref ts i)))))))
+
+;; Sequential reference for ac-find-all-batch-par / leftmost-longest / replace-all.
+(def- w3f-ac-fa-seq ((idx ac/AcIndex) (ts (vec str)) (ll? bool) (i i64) (n i64)
+                     (out (!vec (list ac/AcMatch)))) -> (vec (list ac/AcMatch))
+  (if (fx>= i n) out
+    (w3f-ac-fa-seq idx ts ll? (fx+ i 1) n
+      (vec-set out i (ok (if ll? (ac/ac-find-leftmost-longest idx (vec-ref ts i)) (ac/ac-find-all idx (vec-ref ts i))))))))
+
+;; Sequential reference for ac-replace-all-batch-par.
+(def- w3f-ac-rep-seq ((idx ac/AcIndex) (ts (vec str)) (reps (vec str)) (i i64) (n i64)
+                      (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out (w3f-ac-rep-seq idx ts reps (fx+ i 1) n (vec-set out i (ok (ac/ac-replace-all idx (vec-ref ts i) reps))))))
+
+;; Sequential reference for fm-count-batch-par.
+(def- w3f-fm-cnt-seq ((idx fm/FmIndex) (ps (vec str)) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= i n) out (w3f-fm-cnt-seq idx ps (fx+ i 1) n (i64-vec-set out i (fm/fm-count idx (vec-ref ps i))))))
+
+;; Sequential reference for fm-count-slices-par.
+(def- w3f-fm-sl-seq ((idx fm/FmIndex) (s str) (offs i32-vec) (lens i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= i n) out
+    (let ((o (i32-vec-ref offs i)) (l (i32-vec-ref lens i)))
+      (w3f-fm-sl-seq idx s offs lens (fx+ i 1) n (i64-vec-set out i (fm/fm-count-slice idx s o (fx+ o l)))))))
+
+;; Sequential reference for fm-locate-batch-par.
+(def- w3f-fm-loc-seq ((idx fm/FmIndex) (ps (vec str)) (i i64) (n i64) (out (!vec i32-vec))) -> (vec i32-vec)
+  (if (fx>= i n) out (w3f-fm-loc-seq idx ps (fx+ i 1) n (vec-set out i (ok (fm/fm-locate idx (vec-ref ps i)))))))
+
+;; Tests all W3F parallel AC and FM APIs across T=1, 4, 8, 16, boundary overlaps, skewed inputs, dual errors, and nested pmap-vec.
+(def- w3f-par-automata-cases () -> bool
+  (let* ((pats (list "abcdefg1" "abcdefgh" "xyz12345" "qwertyui" "defg1xyz" "12345qwe" "abcdefg1"))
+         (reps (vec "[A1]" "[AH]" "[XY]" "[QW]" "[DX]" "[1Q]" "[A2]"))
+         (idx (ok (ac/ac-compile pats)))
+         (idx-short (ok (ac/ac-compile (list "ab" "bc" "cd" "abcd"))))
+         (big (w3f-ac-big-text 0 70000 (strbuf-new 70000)))
+         (ts (w3f-ac-batch-texts 0 48 (vec-make 48 "")))
+         (c-seq (ok (ac/ac-count idx big)))
+         (fa-seq (ok (ac/ac-find-all idx big)))
+         (cs-seq (ok (ac/ac-count idx-short big)))
+         (fas-seq (ok (ac/ac-find-all idx-short big)))
+         (bc-seq (w3f-ac-cnt-seq idx ts 0 48 (i64-vec-make 48 0)))
+         (bfa-seq (w3f-ac-fa-seq idx ts nil 0 48 (vec-make 48 nil)))
+         (bll-seq (w3f-ac-fa-seq idx ts t 0 48 (vec-make 48 nil)))
+         (brep-seq (w3f-ac-rep-seq idx ts reps 0 48 (vec-make 48 "")))
+         (tight (ok (lim/automata-limits 32 65536 4 1048576)))
+         (idx-t (ok (ac/ac-compile-with-limits (list "aa" "bb") tight)))
+         (idx-t2 (ok (ac/ac-compile-with-limits (list "aa" "bb") (ok (lim/automata-limits 32 65536 4 20)))))
+         (err-ro (vec "ok" "ok" "ok" "ok" "aaaaaaaaaa" "bb" "ok" "ok"))
+         (err-or (vec "ok" "ok" "ok" "ok" "bb" "aaaaaaaaaa" "ok" "ok"))
+         (reps-big (vec "X" "01234567890123456789012345"))
+         ;; FM-index fixtures crossing 2048-query threshold
+         (fms (w3f-ac-big-text 0 16384 (strbuf-new 16384)))
+         (fmi (ok (fm/fm-build fms)))
+         (fmp (w3f-fm-pats fms 0 2200 (vec-make 2200 "")))
+         (fmp64 (w3f-fm-pats fms 0 64 (vec-make 64 "")))
+         (slp (w3f-fm-slices 0 2200 16384 (i32-vec-make 2200 0) (i32-vec-make 2200 0)))
+         (fc-seq (w3f-fm-cnt-seq fmi fmp 0 2200 (i64-vec-make 2200 0)))
+         (fsl-seq (w3f-fm-sl-seq fmi fms (car slp) (cdr slp) 0 2200 (i64-vec-make 2200 0)))
+         (fl-seq (w3f-fm-loc-seq fmi fmp64 0 64 (vec-make 64 (i32-vec-make 0 0))))
+         (fmi-tight (ok (fm/fm-build-with-limits "aaaaaaaaaa" (ok (lim/automata-limits 64 65536 2 1048576))))))
+    (and
+      ;; AC single-text T1/4/8/16 parity (WM path + dense DFA path)
+      (check (fx= c-seq (ok (ac/ac-count-par idx big 1))) "AC count-par T1" 0)
+      (check (fx= c-seq (ok (ac/ac-count-par idx big 4))) "AC count-par T4" 0)
+      (check (fx= c-seq (ok (ac/ac-count-par idx big 8))) "AC count-par T8" 0)
+      (check (fx= c-seq (ok (ac/ac-count-par idx big 16))) "AC count-par T16" 0)
+      (check (equal fa-seq (ok (ac/ac-find-all-par idx big 1))) "AC find-all-par WM T1" 0)
+      (check (equal fa-seq (ok (ac/ac-find-all-par idx big 4))) "AC find-all-par WM T4" 0)
+      (check (equal fa-seq (ok (ac/ac-find-all-par idx big 8))) "AC find-all-par WM T8" 0)
+      (check (equal fa-seq (ok (ac/ac-find-all-par idx big 16))) "AC find-all-par WM T16" 0)
+      (check (fx= cs-seq (ok (ac/ac-count-par idx-short big 8))) "AC count-par DFA T8" 0)
+      (check (equal fas-seq (ok (ac/ac-find-all-par idx-short big 8))) "AC find-all-par DFA T8" 0)
+      ;; AC batch T1/4/8/16 parity (skewed + distinct slots)
+      (check (equal bc-seq (ok (ac/ac-count-batch-par idx ts 1))) "AC count-batch T1" 0)
+      (check (equal bc-seq (ok (ac/ac-count-batch-par idx ts 4))) "AC count-batch T4" 0)
+      (check (equal bc-seq (ok (ac/ac-count-batch-par idx ts 8))) "AC count-batch T8" 0)
+      (check (equal bc-seq (ok (ac/ac-count-batch-par idx ts 16))) "AC count-batch T16" 0)
+      (check (equal bfa-seq (ok (ac/ac-find-all-batch-par idx ts 8))) "AC find-all-batch T8" 0)
+      (check (equal bfa-seq (ok (ac/ac-find-all-batch-par idx ts 16))) "AC find-all-batch T16" 0)
+      (check (equal bll-seq (ok (ac/ac-find-leftmost-longest-batch-par idx ts 8))) "AC ll-batch T8" 0)
+      (check (equal brep-seq (ok (ac/ac-replace-all-batch-par idx ts reps 8))) "AC rep-batch T8" 0)
+      ;; AC errors, empty/singleton, dual errors in both orders
+      (check (equal (ac/ac-count-par idx big 0) (r/Err "ac: threads out of allowed range")) "AC bad threads" 0)
+      (check (equal (ac/ac-count-batch-par idx (vec) 8) (r/Ok (i64-vec-make 0 0))) "AC empty batch" 0)
+      (check (equal (ac/ac-count-batch-par idx-t (vec "a" "b" "c" "d" "012345678901234567890123456789012345") 8)
+                    (r/Err "ac: text limit")) "AC batch text limit" 0)
+      (check (equal (ac/ac-replace-all-batch-par idx-t2 err-ro reps-big 8) (r/Err "ac: result limit")) "AC dual err res-first" 0)
+      (check (equal (ac/ac-replace-all-batch-par idx-t2 err-or reps-big 8) (r/Err "ac: output byte limit")) "AC dual err out-first" 0)
+      ;; FM batch count, slices, locate T1/4/8/16 parity + errors + nested pmap-vec
+      (check (equal fc-seq (ok (fm/fm-count-batch-par fmi fmp 1))) "FM count-batch T1" 0)
+      (check (equal fc-seq (ok (fm/fm-count-batch-par fmi fmp 4))) "FM count-batch T4" 0)
+      (check (equal fc-seq (ok (fm/fm-count-batch-par fmi fmp 8))) "FM count-batch T8" 0)
+      (check (equal fc-seq (ok (fm/fm-count-batch-par fmi fmp 16))) "FM count-batch T16" 0)
+      (check (equal fsl-seq (ok (fm/fm-count-slices-par fmi fms (car slp) (cdr slp) 8))) "FM slices-par T8" 0)
+      (check (equal fsl-seq (ok (fm/fm-count-slices-par fmi fms (car slp) (cdr slp) 16))) "FM slices-par T16" 0)
+      (check (equal fl-seq (ok (fm/fm-locate-batch-par fmi fmp64 1))) "FM locate-batch T1" 0)
+      (check (equal fl-seq (ok (fm/fm-locate-batch-par fmi fmp64 4))) "FM locate-batch T4" 0)
+      (check (equal fl-seq (ok (fm/fm-locate-batch-par fmi fmp64 8))) "FM locate-batch T8" 0)
+      (check (equal fl-seq (ok (fm/fm-locate-batch-par fmi fmp64 16))) "FM locate-batch T16" 0)
+      (check (equal (fm/fm-count-batch-par fmi fmp 0) (r/Err "fm: threads out of allowed range")) "FM bad threads" 0)
+      (check (equal (fm/fm-count-slices-par fmi "abcd" (i32-vec-from-list (list 2)) (i32-vec-from-list (list 5)) 8)
+                    (r/Err "fm: slice out of bounds")) "FM slice OOB" 0)
+      (check (equal (fm/fm-locate-batch-par fmi-tight (vec "b" "b" "b" "b" "a" "b") 8)
+                    (r/Err "fm: result limit")) "FM locate limit" 0)
+      (let ((nest (pmap-vec (lambda ((_k i64)) -> bool
+                              (and (equal bc-seq (ok (ac/ac-count-batch-par idx ts 8)))
+                                   (equal fl-seq (ok (fm/fm-locate-batch-par fmi fmp64 8)))))
+                            (vec 0 1 2 3))))
+        (check (and (vec-ref nest 0) (vec-ref nest 1) (vec-ref nest 2) (vec-ref nest 3)) "AC/FM nested pmap-vec" 0)))))
+
+;; Repeats string s cnt times into sb.
+(def- w3f-rep ((s str) (cnt i64) (sb !strbuf)) -> str
+  (if (fx<= cnt 0) (strbuf-to-str sb) (w3f-rep s (fx- cnt 1) (strbuf-push-str! sb s))))
+
+;; Builds a 65,536-byte text with exact boundary-straddling 16-byte pattern at 16384-15, 32768-16, 49152-14 (kills overlap +/-1 mutants).
+(def- w3f-ac-boundary-text () -> str
+  (let* ((p "0123456789ABCDEF")
+         (z (w3f-rep "x" 16384 (strbuf-new 16384)))
+         ;; Exact 65,536 bytes (>= 65,536 threshold!):
+         ;; [0..16369) 'x', [16369..16385) p (needs full mpl-1=15 warmup before 16384!)
+         ;; [16385..32752) 'x', [32752..32768) p (ends exactly at 32768)
+         ;; [32768..49138) 'x', [49138..49154) p (straddles 49152 by 2 bytes), [49154..65536) 'x'
+         (sb (strbuf-new 65536))
+         (sb (strbuf-push-str! sb (sub z 0 16369)))
+         (sb (strbuf-push-str! sb p))
+         (sb (strbuf-push-str! sb (sub z 0 16367)))
+         (sb (strbuf-push-str! sb p))
+         (sb (strbuf-push-str! sb (sub z 0 16370)))
+         (sb (strbuf-push-str! sb p))
+         (sb (strbuf-push-str! sb (sub z 0 16382))))
+    (strbuf-to-str sb)))
+
+;; Builds 65,536-byte text with 3 occurrences of "abcdef" in each of 4 chunks (12 total, 3/chunk <= wm-cap=10).
+(def- w3f-wm-sum-text () -> str
+  (let* ((p "abcdef")
+         (gap (w3f-rep "q" 4000 (strbuf-new 4000)))
+         (tail (w3f-rep "q" 8366 (strbuf-new 8366)))
+         (blk (cat p gap p gap p tail)))
+    (cat blk blk blk blk)))
+
+;; Builds 64 distinct texts where rows 0..17 have 5000+i 'a's (270k > 262,144 soft-cap at T=16) and rows 18..63 balance bytes.
+(def- w3f-ac-ovf-texts ((i i64) (n i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out
+    (let ((s (if (fx< i 18)
+               (w3f-rep "a" (fx+ 5000 i) (strbuf-new (fx+ 5000 i)))
+               (cat (w3f-rep "z" (fx+ 32000 (fx* i 17)) (strbuf-new (fx+ 32000 (fx* i 17)))) "a"))))
+      (w3f-ac-ovf-texts (fx+ i 1) n (vec-set out i s)))))
+
+;; Builds 64 texts where first 3 of 4 T=4 byte-balanced chunks overflow 1,048,576 i32s (~1.2M i32s each) and 4th stays light.
+(def- w3f-ac-ovf3-texts ((i i64) (n i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out
+    (let ((s (if (fx< i 48)
+               (w3f-rep "a" (fx+ 25000 (fxmod i 16)) (strbuf-new (fx+ 25000 (fxmod i 16))))
+               (cat (w3f-rep "z" 25000 (strbuf-new 25000)) "a"))))
+      (w3f-ac-ovf3-texts (fx+ i 1) n (vec-set out i s)))))
+
+;; Builds 320 distinct FM locate patterns: rows 0..19 are "a"*1.."a"*20 (~330k hits > 262,144 soft-cap at T=16), rest sparse.
+(def- w3f-fm-ovf-pats ((base str) (i i64) (n i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out
+    (let ((p (if (fx< i 20)
+               (w3f-rep "a" (fx+ i 1) (strbuf-new (fx+ i 1)))
+               (sub base (fx+ 16500 (fxmod (fx* i 13) 480)) (fx+ 16505 (fxmod (fx* i 13) 480))))))
+      (w3f-fm-ovf-pats base (fx+ i 1) n (vec-set out i p)))))
+
+;; Builds 160 distinct 2-byte patterns covering > 150 distinct bytes plus 16-byte boundary pattern (sparse when lanes=4096).
+(def- w3f-sparse-pats ((i i64) (acc (list str))) -> (list str)
+  (if (fx>= i 160) (cons "0123456789ABCDEF" acc)
+    (w3f-sparse-pats (fx+ i 1) (cons (cat (bytes-byte (fx+ 64 i)) "!") acc))))
+
+;; Tests R2/R3 AC/FM boundary overlap +/-1 (DFA/WM/sparse), T=2/3 parity, shared retry-wave budget, WM sum limit, and whole-result wave overflow.
+(def- w3f-par-automata-r2-cases () -> bool
+  (let* ((btxt (w3f-ac-boundary-text))
+         ;; >= 4 patterns of length >= 6 -> genuine Wu-Manber prefilter!
+         (idx-b-wm (ok (ac/ac-compile (list "0123456789ABCDEF" "yyyyyy" "zzzzzz" "wwwwww"))))
+         (idx-b-dfa (ok (ac/ac-compile (list "0123456789ABCDEF" "yy"))))
+         ;; lanes=4096 fits trie (1685 lanes) but rejects dense DFA (~59,649 cells) -> genuine SPARSE automaton!
+         (idx-b-sp (ok (ac/ac-compile-with-limits (w3f-sparse-pats 0 nil) (ok (lim/automata-limits 131072 4096 1024 1048576)))))
+         ;; Wu-Manber result-limit sum mutant killer: 4 chunks x 3 matches = 12 total, each chunk <= wm-cap=10/11!
+         (wm-stxt (w3f-wm-sum-text))
+         (wm-pats (list "abcdef" "ghijkl" "mnopqr" "stuvwx"))
+         (idx-wm-s10 (ok (ac/ac-compile-with-limits wm-pats (ok (lim/automata-limits 131072 1048576 10 4194304)))))
+         (idx-wm-s11 (ok (ac/ac-compile-with-limits wm-pats (ok (lim/automata-limits 131072 1048576 11 4194304)))))
+         (idx-wm-s12 (ok (ac/ac-compile-with-limits wm-pats (ok (lim/automata-limits 131072 1048576 12 4194304)))))
+         ;; Dual-error order: row 0 result-limit vs row 4 text-limit (tot-b >= 256 so parallel path runs)
+         (lim-r2 (ok (lim/automata-limits 48 65536 2 1048576)))
+         (idx-r2 (ok (ac/ac-compile-with-limits (list "aa" "bb") lim-r2)))
+         (pad40 (w3f-rep "z" 40 (strbuf-new 40)))
+         (over60 (w3f-rep "z" 60 (strbuf-new 60)))
+         (dual-rt (vec "aaaaaaaa" pad40 pad40 pad40 over60 pad40 pad40 pad40))
+         (dual-tr (vec pad40 over60 pad40 pad40 "aaaaaaaa" pad40 pad40 pad40))
+         (reps2 (vec "X" "Y"))
+         ;; Single-text dense result limit + early-stop max-results=1 & 0
+         (dense70k (w3f-rep "a" 70000 (strbuf-new 70000)))
+         (idx-d-lim1 (ok (ac/ac-compile-with-limits (list "a") (ok (lim/automata-limits 1048576 131072 1 1048576)))))
+         (idx-d-lim0 (ok (ac/ac-compile-with-limits (list "a") (ok (lim/automata-limits 1048576 131072 0 1048576)))))
+         (idx-d-lim (ok (ac/ac-compile-with-limits (list "a") (ok (lim/automata-limits 1048576 131072 500 1048576)))))
+         (idx-d-exact (ok (ac/ac-compile-with-limits (list "a") (ok (lim/automata-limits 1048576 131072 70000 1048576)))))
+         (idx-d-minus1 (ok (ac/ac-compile-with-limits (list "a") (ok (lim/automata-limits 1048576 131072 69999 1048576)))))
+         (idx-wm-lim (ok (ac/ac-compile-with-limits (list "aaaaaa" "bbbbbb" "cccccc" "dddddd")
+                                                    (ok (lim/automata-limits 1048576 1048576 500 4194304)))))
+         ;; Whole-result distinct-row wave overflow tests for AC batch (find-all + leftmost-longest) AND FM locate!
+         (ovf-ts (w3f-ac-ovf-texts 0 64 (vec-make 64 "")))
+         (idx-ovf (ok (ac/ac-compile (list "a"))))
+         (ovf-seq (w3f-ac-fa-seq idx-ovf ovf-ts nil 0 64 (vec-make 64 nil)))
+         (ovf-ll-seq (w3f-ac-fa-seq idx-ovf ovf-ts t 0 64 (vec-make 64 nil)))
+         (ovf3-ts (w3f-ac-ovf3-texts 0 64 (vec-make 64 "")))
+         (ovf3-seq (w3f-ac-fa-seq idx-ovf ovf3-ts nil 0 64 (vec-make 64 nil)))
+         (fm-base (cat (w3f-rep "a" 16500 (strbuf-new 16500)) (w3f-ac-big-text 0 512 (strbuf-new 512))))
+         (fm-ovf-i (ok (fm/fm-build fm-base)))
+         (fm-ovf-p (w3f-fm-ovf-pats fm-base 0 320 (vec-make 320 "")))
+         (fm-ovf-seq (w3f-fm-loc-seq fm-ovf-i fm-ovf-p 0 320 (vec-make 320 (i32-vec-make 0 0)))))
+    (and
+      ;; Verify btxt crosses 65,536 parallel threshold!
+      (check (fx= (len btxt) 65536) "AC boundary text exact 65536" 0)
+      ;; Overlap +/-1 across WM, dense DFA, and genuine SPARSE automaton (T=2, T=3, T=4!)
+      (check (fx= (ok (ac/ac-count idx-b-wm btxt)) (ok (ac/ac-count-par idx-b-wm btxt 2))) "AC overlap WM count T2" 0)
+      (check (fx= (ok (ac/ac-count idx-b-wm btxt)) (ok (ac/ac-count-par idx-b-wm btxt 3))) "AC overlap WM count T3" 0)
+      (check (fx= (ok (ac/ac-count idx-b-wm btxt)) (ok (ac/ac-count-par idx-b-wm btxt 4))) "AC overlap WM count T4" 0)
+      (check (equal (ok (ac/ac-find-all idx-b-wm btxt)) (ok (ac/ac-find-all-par idx-b-wm btxt 2))) "AC overlap WM find-all T2" 0)
+      (check (equal (ok (ac/ac-find-all idx-b-wm btxt)) (ok (ac/ac-find-all-par idx-b-wm btxt 3))) "AC overlap WM find-all T3" 0)
+      (check (equal (ok (ac/ac-find-all idx-b-wm btxt)) (ok (ac/ac-find-all-par idx-b-wm btxt 4))) "AC overlap WM find-all T4" 0)
+      (check (fx= (ok (ac/ac-count idx-b-dfa btxt)) (ok (ac/ac-count-par idx-b-dfa btxt 4))) "AC overlap DFA count T4" 0)
+      (check (equal (ok (ac/ac-find-all idx-b-dfa btxt)) (ok (ac/ac-find-all-par idx-b-dfa btxt 4))) "AC overlap DFA find-all T4" 0)
+      (check (fx= (ok (ac/ac-count idx-b-sp btxt)) (ok (ac/ac-count-par idx-b-sp btxt 4))) "AC overlap sparse count T4" 0)
+      (check (equal (ok (ac/ac-find-all idx-b-sp btxt)) (ok (ac/ac-find-all-par idx-b-sp btxt 4))) "AC overlap sparse find-all T4" 0)
+      ;; Wu-Manber result-limit sum mutant killer (65,536B: 4 chunks x 3 = 12 > 10, 12 > 11, 12 == 12)
+      (check (fx= (len wm-stxt) 65536) "AC WM sum text exact 65536" 0)
+      (check (equal (ac/ac-find-all-par idx-wm-s10 wm-stxt 4) (r/Err "ac: result limit")) "AC WM sum limit 10" 0)
+      (check (equal (ac/ac-find-all-par idx-wm-s11 wm-stxt 4) (r/Err "ac: result limit")) "AC WM sum limit 11" 0)
+      (check (fx= (len (ok (ac/ac-find-all-par idx-wm-s12 wm-stxt 4))) 12) "AC WM sum limit 12 ok" 0)
+      ;; Short-text parity
+      (check (equal (ac/ac-count idx-b-sp "01234") (ac/ac-count-par idx-b-sp "01234" 8)) "AC short text count" 0)
+      (check (equal (ac/ac-find-all idx-b-sp "01234") (ac/ac-find-all-par idx-b-sp "01234" 8)) "AC short text find-all" 0)
+      ;; Exact first-error order
+      (check (equal (ac/ac-find-all-batch-par idx-r2 dual-rt 8) (r/Err "ac: result limit")) "AC find-all batch res-before-text" 0)
+      (check (equal (ac/ac-find-all-batch-par idx-r2 dual-tr 8) (r/Err "ac: text limit")) "AC find-all batch text-before-res" 0)
+      (check (equal (ac/ac-find-leftmost-longest-batch-par idx-r2 dual-rt 8) (r/Err "ac: result limit")) "AC ll batch res-before-text" 0)
+      (check (equal (ac/ac-find-leftmost-longest-batch-par idx-r2 dual-tr 8) (r/Err "ac: text limit")) "AC ll batch text-before-res" 0)
+      (check (equal (ac/ac-replace-all-batch-par idx-r2 dual-rt reps2 8) (r/Err "ac: result limit")) "AC rep batch res-before-text" 0)
+      (check (equal (ac/ac-replace-all-batch-par idx-r2 dual-tr reps2 8) (r/Err "ac: text limit")) "AC rep batch text-before-res" 0)
+      ;; Single-text dense result limit (early-stop max-results=0, 1, 500, exact boundary)
+      (check (equal (ac/ac-find-all-par idx-d-lim0 dense70k 8) (r/Err "ac: result limit")) "AC single early-stop limit 0" 0)
+      (check (equal (ac/ac-find-all-par idx-d-lim1 dense70k 8) (r/Err "ac: result limit")) "AC single early-stop limit 1" 0)
+      (check (equal (ac/ac-find-all-par idx-d-lim dense70k 8) (r/Err "ac: result limit")) "AC single dense limit DFA" 0)
+      (check (equal (ac/ac-find-all-par idx-wm-lim dense70k 8) (r/Err "ac: result limit")) "AC single dense limit WM" 0)
+      (check (equal (ac/ac-find-all-par idx-d-minus1 dense70k 8) (r/Err "ac: result limit")) "AC single exact limit-1" 0)
+      (check (fx= (len (ok (ac/ac-find-all-par idx-d-exact dense70k 8))) 70000) "AC single exact limit ok" 0)
+      ;; Whole-result distinct-row wave overflow retry (AC find-all & leftmost-longest T16/T3 + FM locate T16/T2/T3)
+      (check (equal (ok (ac/ac-find-all-batch-par idx-ovf ovf-ts 16)) ovf-seq) "AC batch whole-result overflow T16" 0)
+      (check (equal (ok (ac/ac-find-all-batch-par idx-ovf ovf-ts 3)) ovf-seq) "AC batch whole-result T3" 0)
+      (check (equal (ok (ac/ac-find-leftmost-longest-batch-par idx-ovf ovf-ts 16)) ovf-ll-seq) "AC ll batch whole-result overflow T16" 0)
+      (check (equal (ok (ac/ac-find-leftmost-longest-batch-par idx-ovf ovf-ts 3)) ovf-ll-seq) "AC ll batch whole-result T3" 0)
+      (check (equal (ok (ac/ac-find-all-batch-par idx-ovf ovf3-ts 4)) ovf3-seq) "AC batch 3-tail shared-budget overflow T4" 0)
+      (check (equal (ok (fm/fm-locate-batch-par fm-ovf-i fm-ovf-p 16)) fm-ovf-seq) "FM locate whole-result overflow T16" 0)
+      (check (equal (ok (fm/fm-locate-batch-par fm-ovf-i fm-ovf-p 2)) fm-ovf-seq) "FM locate whole-result T2" 0)
+      (check (equal (ok (fm/fm-locate-batch-par fm-ovf-i fm-ovf-p 3)) fm-ovf-seq) "FM locate whole-result T3" 0))))
+
 ;; Provides exact parity output after each independent result has been checked.
 (def main () -> str
   (let* ((xs (words 0 (vec-make 5000 (cons "" 0)))) (m (ok (fst/fst-build xs))))
@@ -243,6 +532,7 @@
              (fm-cases 0) (ac-cases 0)
              (check (equal (ok (ac/ac-replace-all (ok (ac/ac-compile (list "a" "ab" "ab" "" "bc" "abc")))
                                   "a-abc-ab-bc" (vec "A" "B" "C" "!" "D" "E"))) "A-E-B-D") "AC replace" 0)
-             (check (exact-map m 0) "FST exact" 0) (fst-cases m xs 0))
+             (check (exact-map m 0) "FST exact" 0) (fst-cases m xs 0)
+             (w3f-par-automata-cases) (w3f-par-automata-r2-cases))
       "SA=609 FM=2560 AC=1024 FST=500x5000x3 ALL_TESTS_PASSED"
       (error "automata: unexpected false oracle"))))

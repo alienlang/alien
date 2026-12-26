@@ -6,6 +6,7 @@
 (module text.bm25_bmw
   (export bm25-score-doc bm25-search bm25-search-bmw bm25-search-exhaustive
           bm25-search-filter bm25-search-terms-bmw bm25-search-terms-exhaustive
+          bm25-search-batch bm25-search-batch-par
           extract-query-terms posting-seek-ge
           topk-worse? topk-push-and-next topk-drain topk-rank-scored)
   (import result :as res)
@@ -1233,4 +1234,194 @@
   (def bm25-search-exhaustive ((idx core/Bm25Index) (query str) (k i64)) -> (res/Result (list core/Bm25Hit) str)
     (match (extract-query-terms idx query)
       ((res/Err e) (res/Err e))
-      ((res/Ok qts) (res/Ok (bm25-search-terms-exhaustive idx qts k nil))))))
+      ((res/Ok qts) (res/Ok (bm25-search-terms-exhaustive idx qts k nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Batch BM25 search: sequential (zero pmap-vec) and flat f64-vec parallel -par
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sequential batch search loop filling out[i..nq) with exact first-error order.
+  (def- batch-seq-loop ((idx core/Bm25Index) (queries (vec str)) (k i64) (i i64) (nq i64)
+                        (out (!vec (list core/Bm25Hit)))) -> (res/Result (vec (list core/Bm25Hit)) str)
+    (if (fx>= i nq)
+      (res/Ok out)
+      (match (bm25-search-filter idx (vec-ref queries i) k nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok hs) (batch-seq-loop idx queries k (fx+ i 1) nq (vec-set out i hs))))))
+
+  ;; Pure sequential batch BM25 search (zero pmap-vec reachability for scalar-only callers).
+  (def bm25-search-batch ((idx core/Bm25Index) (queries (vec str)) (k i64))
+      -> (res/Result (vec (list core/Bm25Hit)) str)
+    (let ((nq (vec-len queries)))
+      (if (fx= nq 0)
+        (res/Ok (vec))
+        (batch-seq-loop idx queries k 0 nq (vec-make nq nil)))))
+
+  ;; Copies f64-vec src[i..n) into dst[i..n).
+  (def- copy-f64-loop ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64-loop (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Grows flat f64-vec buffer to hold at least need elements.
+  (def- grow-flat-f64 ((buf !f64-vec) (pos i64) (need i64)) -> !f64-vec
+    (let ((cap (f64-vec-len buf)))
+      (if (fx<= need cap)
+        buf
+        (let* ((dbl (fxshl cap 1))
+               (nc (if (fx> dbl need) dbl need)))
+          (copy-f64-loop (f64-vec-make nc 0.0) buf 0 pos)))))
+
+  ;; Appends hits hs as (id, score) pairs into buf starting at pos.
+  (def- pack-hits-f64 ((buf !f64-vec) (pos i64) (hs (list core/Bm25Hit))) -> !f64-vec
+    (if (null hs)
+      buf
+      (let* ((h (car hs))
+             ((b1 !f64-vec) (f64-vec-set buf pos (f64 (core/bm25hit-id h))))
+             ((b2 !f64-vec) (f64-vec-set b1 (fx+ pos 1) (core/bm25hit-score h))))
+        (pack-hits-f64 b2 (fx+ pos 2) (cdr hs)))))
+
+  ;; @opt-hot Runs queries[i..hi) into one flat f64-vec ([status, used, next-i, payload...]).
+  ;; Stops cleanly at soft-cap before computing item i (zero wasted work).
+  (def- run-bmw-chunk-flat ((idx core/Bm25Index) (queries (vec str)) (k i64) (i i64) (hi i64)
+                            (pos i64) (soft-cap i64) (buf !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= i hi)
+       (f64-vec-set (f64-vec-set (f64-vec-set buf 0 0.0) 1 (f64 pos)) 2 (f64 hi)))
+      ((and (fx> pos 3) (fx>= pos soft-cap))
+       (f64-vec-set (f64-vec-set (f64-vec-set buf 0 -3.0) 1 (f64 pos)) 2 (f64 i)))
+      (t
+       (match (extract-query-terms idx (vec-ref queries i))
+         ((res/Err e)
+          (let ((code (if (equal e "bm25: query exceeds max-query-bytes limit") -1.0 -2.0)))
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 code) 1 3.0) 2 (f64 i))))
+         ((res/Ok qts)
+          (let* ((hs (bm25-search-terms-bmw idx qts k nil))
+                 (cnt (len hs))
+                 (need (fx+ pos (fx+ 1 (fxshl cnt 1))))
+                 ((b0 !f64-vec) (grow-flat-f64 buf pos need))
+                 ((b1 !f64-vec) (f64-vec-set b0 pos (f64 cnt)))
+                 ((b2 !f64-vec) (pack-hits-f64 b1 (fx+ pos 1) hs)))
+            (run-bmw-chunk-flat idx queries k (fx+ i 1) hi need soft-cap b2)))))))
+
+  ;; Splits [lo..hi) into nc balanced contiguous (lo . hi) ranges prepended to acc.
+  (def- bmw-split-range ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi))
+      acc
+      (let* ((rem (fx- hi lo))
+             (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (lim/min-i64 hi (fx+ lo step))))
+        (bmw-split-range nhi hi nc (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Sums total remaining queries across partial ranges.
+  (def- bmw-sum-rem ((xs (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null xs) acc (bmw-sum-rem (cdr xs) (fx+ acc (fx- (cdr (car xs)) (car (car xs)))))))
+
+  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
+  (def- bmw-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Expands remaining partial ranges using one shared remaining slot budget (rem-slots <= nc).
+  (def- bmw-expand-loop ((xs (list (pair i64 i64))) (rem-slots i64) (rem-tot i64) (rem-cnt i64)
+                         (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (null xs)
+      (apply vec (reverse acc))
+      (let* ((rg (car xs)) (lo (car rg)) (hi (cdr rg)) (m (fx- hi lo))
+             (cap-slots (fx- rem-slots (fx- rem-cnt 1)))
+             (max-sub (lim/min-i64 m cap-slots))
+             (sub0 (if (fx<= rem-cnt 1) max-sub
+                     (fx/ (fx+ (fx* rem-slots m) (fxshr rem-tot 1)) rem-tot)))
+             (sub (lim/clamp-i64 sub0 1 max-sub)))
+        (bmw-expand-loop (cdr xs) (fx- rem-slots sub) (fx- rem-tot m) (fx- rem-cnt 1)
+                         (bmw-split-range lo hi sub 0 acc)))))
+
+  ;; Prepares next parallel wave ranges from remaining list rem (ascending order), strictly <= nc non-empty tasks.
+  (def- bmw-expand-ranges ((rem (list (pair i64 i64))) (nc i64)) -> (vec (pair i64 i64))
+    (let ((nr (len rem)))
+      (if (fx>= nr nc)
+        (apply vec rem)
+        (let ((tot (bmw-sum-rem rem 0)))
+          (if (fx<= tot nr) (apply vec rem) (bmw-expand-loop rem nc tot nr nil))))))
+
+  ;; Unpacks cnt (id, score) pairs from flat[base .. base + 2*cnt) in reverse into best-first (list Bm25Hit).
+  (def- unpack-one-row ((flat f64-vec) (base i64) (j i64) (acc (list core/Bm25Hit))) -> (list core/Bm25Hit)
+    (if (fx< j 0)
+      acc
+      (let ((o (fx+ base (fxshl j 1))))
+        (unpack-one-row flat base (fx- j 1)
+          (cons (core/make-bm25hit (f64->int (f64-vec-ref flat o)) (f64-vec-ref flat (fx+ o 1))) acc)))))
+
+  ;; Unpacks one chunk buffer flat[pos..used) into out[qi..].
+  (def- unpack-bmw-chunk ((flat f64-vec) (pos i64) (used i64) (qi i64)
+                          (out (!vec (list core/Bm25Hit)))) -> (!vec (list core/Bm25Hit))
+    (if (fx>= pos used)
+      out
+      (let* ((cnt (f64->int (f64-vec-ref flat pos)))
+             (base (fx+ pos 1))
+             (row (unpack-one-row flat base (fx- cnt 1) nil)))
+        (unpack-bmw-chunk flat (fx+ base (fxshl cnt 1)) used (fx+ qi 1) (vec-set out qi row)))))
+
+  ;; Consumes one parallel wave in chunk order: unpacks completed work, returns earliest exact error, or schedules remaining tails.
+  (def- bmw-collect-wave ((idx core/Bm25Index) (queries (vec str)) (k i64) (nc i64)
+                          (ranges (vec (pair i64 i64))) (parts (vec f64-vec)) (w i64) (nw i64)
+                          (rem (list (pair i64 i64))) (out (!vec (list core/Bm25Hit))))
+      -> (res/Result (vec (list core/Bm25Hit)) str)
+    (if (fx>= w nw)
+      (if (null rem)
+        (res/Ok out)
+        (bmw-run-waves idx queries k nc (bmw-expand-ranges (reverse rem) nc) out))
+      (let* ((rg (vec-ref ranges w)) (lo (car rg)) (hi (cdr rg))
+             (flat (vec-ref parts w))
+             (st (f64->int (f64-vec-ref flat 0)))
+             (used (f64->int (f64-vec-ref flat 1)))
+             (ni (f64->int (f64-vec-ref flat 2))))
+        (cond
+          ((fx= st 0)
+           (bmw-collect-wave idx queries k nc ranges parts (fx+ w 1) nw rem
+             (unpack-bmw-chunk flat 3 used lo out)))
+          ((fx= st -3)
+           (bmw-collect-wave idx queries k nc ranges parts (fx+ w 1) nw (cons (cons ni hi) rem)
+             (unpack-bmw-chunk flat 3 used lo out)))
+          ((null rem)
+           (if (fx= st -1)
+             (res/Err "bm25: query exceeds max-query-bytes limit")
+             (res/Err "bm25: query exceeds max-query-terms limit")))
+          (t
+           (bmw-run-waves idx queries k nc (bmw-expand-ranges (reverse (cons (cons ni (fx+ ni 1)) rem)) nc) out))))))
+
+  ;; Executes parallel pmap-vec waves until all chunks complete or earliest exact error is found.
+  (def- bmw-run-waves ((idx core/Bm25Index) (queries (vec str)) (k i64) (nc i64)
+                       (ranges (vec (pair i64 i64))) (out (!vec (list core/Bm25Hit))))
+      -> (res/Result (vec (list core/Bm25Hit)) str)
+    (let* ((active (vec-len ranges))
+           (soft-cap (lim/max-i64 4096 (fx/ 2097152 active)))
+           (est-k (lim/clamp-i64 k 1 16))
+           (parts (pmap-vec
+                    (lambda ((rg (pair i64 i64))) -> f64-vec
+                      (let ((lo (car rg)) (hi (cdr rg)))
+                        (if (fx>= lo hi)
+                          (f64-vec-set (f64-vec-make 3 0.0) 1 3.0)
+                          (let* ((m (fx- hi lo))
+                                 (init-cap (lim/min-i64 soft-cap (lim/max-i64 64 (fx+ 3 (fx* m (fx+ 1 (fxshl est-k 1))))))))
+                            (run-bmw-chunk-flat idx queries k lo hi 3 soft-cap (f64-vec-make init-cap 0.0))))))
+                    (bmw-pad-ranges ranges))))
+      (bmw-collect-wave idx queries k nc ranges parts 0 active nil out)))
+
+  ;; Parallel pmap-vec batch BM25 search via zero-box flat f64-vec worker handoff (bit-exact with bm25-search-batch).
+  (def bm25-search-batch-par ((idx core/Bm25Index) (queries (vec str)) (k i64) (threads i64))
+      -> (res/Result (vec (list core/Bm25Hit)) str)
+    (let ((nq (vec-len queries)))
+      (cond
+        ((or (fx< threads 1) (fx> threads 256)) (res/Err "bm25: threads out of allowed range"))
+        ((fx= nq 0) (res/Ok (vec)))
+        ((or (fx<= threads 1) (fx< nq 4)) (batch-seq-loop idx queries k 0 nq (vec-make nq nil)))
+        (t
+         (let ((sl (core/bm25config-limits (core/bm25index-cfg idx))))
+           (if (fx> (len (vec-ref queries 0)) (lim/searchlimits-max-query-bytes sl))
+             (res/Err "bm25: query exceeds max-query-bytes limit")
+             (let* ((nc (lim/min-i64 nq (lim/min-i64 32 threads)))
+                    (ranges (apply vec (reverse (bmw-split-range 0 nq nc 0 nil)))))
+               (bmw-run-waves idx queries k nc ranges (vec-make nq nil))))))))))

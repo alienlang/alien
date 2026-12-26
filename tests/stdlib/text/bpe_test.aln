@@ -373,12 +373,90 @@
          (check (equal (sub big 0 2097152) (ok (b/bpe-decode-bytes raw (bm/packed-to-ids p0)))) "n=2097152 round-trip")
          (check (equal (sub big 5 2097162) (ok (b/bpe-decode-bytes raw (bm/packed-to-ids p3)))) "n=2097157 off=5 round-trip"))))
 
+;; Builds 64 distinct WordPiece inputs (ASCII, accented Unicode, CJK, punctuation, skewed slot 0) to kill swap mutants.
+(def- w3f-wp-inputs ((i i64) (n i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out
+    (let* ((cafe (cat "caf" (th/fixture-bytes (list 195 169))))
+           (zh (th/fixture-bytes (list 228 184 173)))
+           (naive (cat "na" (th/fixture-bytes (list 195 175)) "ve"))
+           (s (cond
+                ((fx= i 0) (th/rep-into (cat "Playing " cafe "! " zh " unplaying. ") 40 (strbuf-new 2048)))
+                ((fx= (fxmod i 4) 0) (cat "Playing #" (str i) " " cafe "!"))
+                ((fx= (fxmod i 4) 1) (cat "unplaying-" (str i) " " zh))
+                ((fx= (fxmod i 4) 2) (cat "PLAY" (str i) " ..."))
+                (t (cat naive " " (str i) " play!")))))
+      (w3f-wp-inputs (fx+ i 1) n (vec-set out i s)))))
+
+;; Builds 48 distinct WordPiece inputs forcing soft-cap wave retry at T=16 (rows 0..17 emit ~288k tokens > 262,144).
+(def- w3f-wp-ovf-inputs ((bang16k str) (word150k str) (i i64) (n i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out
+    (let ((s (if (fx< i 18)
+               (cat (sub bang16k 0 (fx+ 15980 i)) " play" (if (fx= (fxand i 1) 0) "ing" ""))
+               (cat word150k (if (fx= (fxand i 1) 0) " play" " cafe")))))
+      (w3f-wp-ovf-inputs bang16k word150k (fx+ i 1) n (vec-set out i s)))))
+
+;; Sequential reference for wordpiece-encode-batch-par.
+(def- w3f-wp-seq ((w wp/WordPiece) (ts (vec str)) (i i64) (n i64) (out (!vec i32-vec))) -> (vec i32-vec)
+  (if (fx>= i n) out
+    (w3f-wp-seq w ts (fx+ i 1) n (vec-set out i (ok (wp/wordpiece-encode w (vec-ref ts i)))))))
+
+;; Tests wordpiece-encode-batch-par across T=1..16, skewed/Unicode/CJK, >4MB length & UTF-8 error order, wave overflow, and nested pmap-vec.
+(def- w3f-wordpiece-par-tests () -> bool
+  (let* ((zh (th/fixture-bytes (list 228 184 173)))
+         (v (put (put (put (put (put (put (put (put (put (map) "[UNK]" 0) "play" 1) "##ing" 2) "un" 3) "##play" 4)
+                    "cafe" 5) "!" 6) zh 7) "naive" 8))
+         (wu (ok (wp/wordpiece-new v "[UNK]" 32 t)))
+         (wc (ok (wp/wordpiece-new v "[UNK]" 32 nil)))
+         (ts (w3f-wp-inputs 0 64 (vec-make 64 "")))
+         (su (w3f-wp-seq wu ts 0 64 (vec-make 64 (i32-vec-make 0 0))))
+         (sc (w3f-wp-seq wc ts 0 64 (vec-make 64 (i32-vec-make 0 0))))
+         (bad-utf (bytes-byte 255))
+         (pad64 (th/rep-into "play! " 11 (strbuf-new 66)))
+         (a1k (th/rep-into "a" 1024 (strbuf-new 1024)))
+         (over4m (cat (th/rep-into a1k 4096 (strbuf-new 4194304)) "a"))
+         (err-slot0 (vec bad-utf pad64 pad64 pad64 pad64 pad64 pad64 pad64))
+         (err-slot5 (vec pad64 pad64 pad64 pad64 pad64 (cat pad64 bad-utf) pad64 pad64))
+         (err-slot1 (vec pad64 (cat pad64 bad-utf) pad64 pad64 pad64 (cat pad64 bad-utf) pad64 pad64))
+         (len-slot0 (vec over4m pad64 pad64 pad64))
+         (len-slot5 (vec pad64 pad64 pad64 pad64 pad64 over4m pad64 pad64))
+         (dual-lu (vec pad64 over4m pad64 pad64 pad64 (cat pad64 bad-utf) pad64 pad64))
+         (dual-ul (vec pad64 (cat pad64 bad-utf) pad64 pad64 pad64 over4m pad64 pad64))
+         ;; Whole-result distinct-row wave overflow test (> 262,144 i32s in Chunk 0 on T=16)
+         (bang16k (th/rep-into "!" 16000 (strbuf-new 16000)))
+         (word150k (th/rep-into a1k 147 (strbuf-new 150528)))
+         (ovf-ts (w3f-wp-ovf-inputs bang16k word150k 0 48 (vec-make 48 "")))
+         (ovf-seq (w3f-wp-seq wu ovf-ts 0 48 (vec-make 48 (i32-vec-make 0 0)))))
+    (and (check (equal (wp/wordpiece-encode-batch-par wu ts 0) (res/Err "wordpiece: threads out of allowed range")) "wp par bad threads 0")
+         (check (equal (wp/wordpiece-encode-batch-par wu ts 257) (res/Err "wordpiece: threads out of allowed range")) "wp par bad threads 257")
+         (check (equal (wp/wordpiece-encode-batch-par wu (vec) 8) (res/Ok (vec))) "wp par empty")
+         (check (equal (wp/wordpiece-encode-batch-par wu (vec "Playing!") 8)
+                       (res/Ok (vec (ok (wp/wordpiece-encode wu "Playing!"))))) "wp par singleton")
+         (check (equal (wp/wordpiece-encode-batch-par wu err-slot0 8) (res/Err "wordpiece: invalid UTF-8")) "wp par utf8 err 0")
+         (check (equal (wp/wordpiece-encode-batch-par wu err-slot5 8) (res/Err "wordpiece: invalid UTF-8")) "wp par utf8 err 5 (>256B)")
+         (check (equal (wp/wordpiece-encode-batch-par wu err-slot1 8) (res/Err "wordpiece: invalid UTF-8")) "wp par utf8 err 1 (>256B)")
+         (check (equal (wp/wordpiece-encode-batch-par wu len-slot0 8) (res/Err "wordpiece: input exceeds limit")) "wp par len err 0")
+         (check (equal (wp/wordpiece-encode-batch-par wu len-slot5 8) (res/Err "wordpiece: input exceeds limit")) "wp par len err 5")
+         (check (equal (wp/wordpiece-encode-batch-par wu dual-lu 8) (res/Err "wordpiece: input exceeds limit")) "wp par len-before-utf8")
+         (check (equal (wp/wordpiece-encode-batch-par wu dual-ul 8) (res/Err "wordpiece: invalid UTF-8")) "wp par utf8-before-len")
+         (check (equal (wp/wordpiece-encode-batch-par wu ts 1) (res/Ok su)) "wp par uncased T1")
+         (check (equal (wp/wordpiece-encode-batch-par wu ts 2) (res/Ok su)) "wp par uncased T2")
+         (check (equal (wp/wordpiece-encode-batch-par wu ts 3) (res/Ok su)) "wp par uncased T3")
+         (check (equal (wp/wordpiece-encode-batch-par wu ts 4) (res/Ok su)) "wp par uncased T4")
+         (check (equal (wp/wordpiece-encode-batch-par wu ts 8) (res/Ok su)) "wp par uncased T8")
+         (check (equal (wp/wordpiece-encode-batch-par wu ts 16) (res/Ok su)) "wp par uncased T16")
+         (check (equal (wp/wordpiece-encode-batch-par wc ts 8) (res/Ok sc)) "wp par cased T8")
+         (check (equal (wp/wordpiece-encode-batch-par wu ovf-ts 16) (res/Ok ovf-seq)) "wp par whole-result wave overflow T16")
+         (let ((nest (pmap-vec (lambda ((_k i64)) -> bool
+                                 (equal (wp/wordpiece-encode-batch-par wu ts 8) (res/Ok su)))
+                               (vec 0 1 2 3))))
+           (check (and (vec-ref nest 0) (vec-ref nest 1) (vec-ref nest 2) (vec-ref nest 3)) "wp par nested pmap-vec")))))
+
 ;; Runs all cases under the same no-capabilities compile and execution path.
 (def main () -> str
   (let* ((data (ranks 0 (strbuf-new 2048))) (l (b/bpe-default-limits))
          (gpt (ok (b/bpe-load-tiktoken data (pre/Gpt2) l))) (cl (ok (b/bpe-load-tiktoken data (pre/Cl100k) l)))
          (o (ok (b/bpe-load-tiktoken data (pre/O200k) l))) (raw (ok (b/bpe-load-tiktoken data (pre/Raw) l))))
     (if (and (split-tests) (roundtrips (vec gpt cl o) 0) (codec-tests raw cl) (long-test raw)
-             (files data l) (training l) (wordpiece) (review-allowlist) (review-hf) (review-blank) (review-range) (review-nbsp)
+             (files data l) (training l) (wordpiece) (w3f-wordpiece-par-tests) (review-allowlist) (review-hf) (review-blank) (review-range) (review-nbsp)
              (special-automaton) (review-rule-bounds) (wasm-o1-stack) (decode-edge-tests) (oversized-piece-tests raw))
       "ALL_TESTS_PASSED" (error "failed BPE tests"))))
