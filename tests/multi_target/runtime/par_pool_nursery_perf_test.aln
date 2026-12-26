@@ -171,19 +171,37 @@
        "             (cat \"HOT_BAD base=\" (str base) \" strays=\" (str (strays v 0 0)) \" gen=\" (str (le64 v 16 7 0)))))\n"
        "    0))\n"))
 
-;; VA of the first global loaded in code bytes s[pos..end) at va: x86-64 mov r64,[rip+disp32], AArch64 adrp + ldr x.
+;; VA of the first global loaded in code bytes s[pos..end) at va: x86-64 mov r64,[rip+disp32],
+;; or AArch64 ldr x,#imm19 (short PC-rel) / adrp+ldr x / adr+ldr x.
 (def- first-global-va ((s str) (pos i64) (end i64) (va i64) (is-a64 bool)) -> i64
   (cond
-    ((fx> (fx+ pos 8) end) (error "first-global-va: no global load found"))
     (is-a64
-     (let ((w0 (u32-le s pos)) (w1 (u32-le s (fx+ pos 4))))
-       (if (and (fx= (fxand w0 2667577344) 2415919104) (fx= (fxand w1 4290772992) 4181721088)
-                (fx= (fxand w0 31) (fxand (fxshr w1 5) 31)))
-         (fx+ (fx+ (fxand va -4096) (fxshl (fxor (fxshl (fxand (fxshr w0 5) 524287) 2) (fxand (fxshr w0 29) 3)) 12))
-              (fxshl (fxand (fxshr w1 10) 4095) 3))
-         (first-global-va s (fx+ pos 4) end (fx+ va 4) is-a64))))
+     (if (fx> (fx+ pos 4) end)
+       (error "first-global-va: no global load found")
+       (let ((w0 (u32-le s pos)))
+         (if (fx= (fxand w0 4278190080) 1476395008)
+           (let* ((imm19 (fxand (fxshr w0 5) 524287))
+                  (s19 (if (fx>= imm19 262144) (fx- imm19 524288) imm19)))
+             (fx+ va (fxshl s19 2)))
+           (let* ((has-w1 (fx<= (fx+ pos 8) end))
+                  (w1 (if has-w1 (u32-le s (fx+ pos 4)) 0))
+                  (op0 (fxand w0 2667577344))
+                  (is-ldr (and has-w1 (fx= (fxand w1 4290772992) 4181721088)
+                               (not (fx= (fxand w0 31) 31))
+                               (fx= (fxand w0 31) (fxand (fxshr w1 5) 31))))
+                  (imm21 (fxor (fxshl (fxand (fxshr w0 5) 524287) 2) (fxand (fxshr w0 29) 3)))
+                  (s21 (if (fx>= imm21 1048576) (fx- imm21 2097152) imm21))
+                  (off12 (fxshl (fxand (fxshr w1 10) 4095) 3)))
+             (cond
+               ((and is-ldr (fx= op0 2415919104))
+                (fx+ (fx+ (fxand va -4096) (fxshl s21 12)) off12))
+               ((and is-ldr (fx= op0 268435456))
+                (fx+ (fx+ va s21) off12))
+               (t (first-global-va s (fx+ pos 4) end (fx+ va 4) is-a64))))))))
+    ((fx> (fx+ pos 7) end) (error "first-global-va: no global load found"))
     ((and (fx= (fxand (byte s pos) 251) 72) (fx= (byte s (fx+ pos 1)) 139) (fx= (fxand (byte s (fx+ pos 2)) 199) 5))
-     (fx+ (fx+ va 7) (u32-le s (fx+ pos 3))))
+     (let ((d (u32-le s (fx+ pos 3))))
+       (fx+ (fx+ va 7) (if (fx>= d 2147483648) (fx- d 4294967296) d))))
     (t (first-global-va s (fx+ pos 1) end (fx+ va 1) is-a64))))
 
 ;; Builds the hot-block probe for one target, finds the VA of rt_pool_hot in its code (which must lie in the RW segment)
@@ -309,29 +327,89 @@
           (t (let ((e (if dash (fx+ (fx+ j 1) (len (str b))) j)))
                (if (and (fx< e (len s)) (fx= (byte s e) 44)) (first-cpus s (fx+ e 1) (fx- k 1) acc2) acc2))))))
 
-;; Command prefix that confines a shell to 4 of our CPUs: "" when we have no more than that, nil without taskset.
-(def- four-cpu-prefix ((ncpus i64)) -> (? str) (!fs-ro !exec)
-  (cond ((fx<= ncpus 4) "")
+;; Strict parser for a Linux kernel CPU list such as "0-3" or "0,2-3,8"; returns CPU count, or -1 if malformed.
+(def- count-cpu-list ((s str) (i i64) (acc i64)) -> i64
+  (let ((n (len s)))
+    (if (or (fx>= i n) (fx< (byte s i) 48) (fx> (byte s i) 57))
+      -1
+      (let* ((a (scan-dec s i 0))
+             (j (fx+ i (len (str a))))
+             (dash (and (fx< j n) (fx= (byte s j) 45))))
+        (if dash
+          (if (or (fx>= (fx+ j 1) n) (fx< (byte s (fx+ j 1)) 48) (fx> (byte s (fx+ j 1)) 57))
+            -1
+            (let* ((b (scan-dec s (fx+ j 1) 0))
+                   (e (fx+ (fx+ j 1) (len (str b)))))
+              (if (fx< b a)
+                -1
+                (let ((acc2 (fx+ acc (fx+ (fx- b a) 1))))
+                  (cond ((fx= e n) acc2)
+                        ((fx= (byte s e) 44) (count-cpu-list s (fx+ e 1) acc2))
+                        (t -1))))))
+          (let ((acc2 (fx+ acc 1)))
+            (cond ((fx= j n) acc2)
+                  ((fx= (byte s j) 44) (count-cpu-list s (fx+ j 1) acc2))
+                  (t -1))))))))
+
+;; Command prefix and requested CPU list confining a shell to 4 of our CPUs: ("" . "") when we have no more than 4,
+;; nil when taskset is absent or exits 0 while the kernel/container leaves >4 CPUs in Cpus_allowed_list.
+(def- four-cpu-prefix ((ncpus i64)) -> (? (pair str str)) (!fs-ro !exec)
+  (cond ((fx<= ncpus 4) (cons "" ""))
         ((null (sh/which "taskset")) nil)
         (t (let* ((s (read-file "/proc/self/status")) (key "Cpus_allowed_list:\t") (p (string-find s key 0)))
-             (if (fx< p 0) nil (cat "taskset -c " (first-cpus (first-line (sub s (fx+ p (len key)) (len s))) 0 4 "") " "))))))
+             (if (fx< p 0) nil
+               (let ((cpus (first-cpus (first-line (sub s (fx+ p (len key)) (len s))) 0 4 "")))
+                 (if (not (fx= (count-cpu-list cpus 0 0) 4))
+                   (error (cat "four-cpu-prefix: first-cpus produced malformed or short CPU list: '" cpus "'")))
+                 (let* ((pre (cat "taskset -c " cpus " "))
+                        (chk (sys-exec (list "/bin/sh" "-c"
+                                             (cat pre "/bin/sh -c 'set -f; cl=\"\"; while IFS= read -r l; do case \"$l\" in Cpus_allowed_list:*) set -- ${l#Cpus_allowed_list:}; cl=$1; break ;; esac; done < /proc/self/status; printf \"%s\\n\" \"$cl\"'")) "")))
+                   (if (not (fx= (nth 0 chk) 0))
+                     (error (cat "four-cpu-prefix: taskset failed (rc=" (str (nth 0 chk)) "): " (nth 1 chk) (nth 2 chk))))
+                   (let* ((cl (first-line (nth 1 chk)))
+                          (cnt (count-cpu-list cl 0 0)))
+                     (cond
+                       ((and (fx= cnt 4) (equal (first-cpus cl 0 4 "") cpus)) (cons pre cpus))
+                       ((fx> cnt 4) nil)
+                       (t (error (cat "four-cpu-prefix: unexpected child Cpus_allowed_list='" cl "' (count=" (str cnt) ", want 4 CPUs: " cpus ")"))))))))))))
 
 ;; Runs two 4-worker processes at once on at most 4 CPUs (8 busy threads) and requires both to exit 0 with the output
-;; want. Without taskset on a larger host nothing would be oversubscribed, so that prints [SKIP].
+;; want. Without effective taskset on a larger host nothing would be oversubscribed, so that prints [SKIP].
 (def- check-oversubscribed ((dir str) (run4 str) (ncpus i64) (want str)) -> i64 (!io !fs-ro !fs !exec)
-  (let ((pre (four-cpu-prefix ncpus)) (f (cat dir "/hyst_2x4.sh")) (fa (cat dir "/hyst_a.out")) (fb (cat dir "/hyst_b.out")))
+  (let ((pref (four-cpu-prefix ncpus)) (f (cat dir "/hyst_2x4.sh")) (fa (cat dir "/hyst_a.out")) (fb (cat dir "/hyst_b.out")))
     (cond
       ((fx< ncpus 2) (print "[SKIP] par_pool_nursery_perf oversubscribed 2x4 run: only 1 CPU available (need >=2)"))
-      ((null pre) (print "[SKIP] par_pool_nursery_perf oversubscribed 2x4 run: taskset not found"))
+      ((null pref) (print "[SKIP] par_pool_nursery_perf oversubscribed 2x4 run: taskset unavailable or kernel ignored sched_setaffinity"))
       (t
-       (write-file f (cat "unset OMP_NUM_THREADS OMP_THREAD_LIMIT; n=$(nproc) || exit 1; [ \"$n\" -eq " (str (if (fx< ncpus 4) ncpus 4)) " ] || { echo \"unexpected CPU count $n\"; exit 1; }\n"
-                          run4 " >" fa " & a=$!; " run4 " >" fb " & b=$!; wait $a; ra=$?; wait $b; rb=$?\n"
-                          "[ $ra -eq 0 ] && [ $rb -eq 0 ] || { echo \"exit codes $ra $rb\"; exit 1; }\necho $n\n"))
-       (let* ((n (first-line (run-ok (list "/bin/sh" "-c" (cat pre "/bin/sh " f)) "x64 hyst oversubscribed 2x4 run")))
-              (oa (first-line (read-file fa))) (ob (first-line (read-file fb))))
-         (if (not (and (equal oa want) (equal ob want)))
-           (error (cat "hyst oversubscribed mismatch: got " oa " and " ob " expected " want)))
-         (print (cat "PASS x86-64 pool hysteresis probe parity in two 4-worker processes on " n " CPU(s)")))))
+       (let ((pre (car pref)) (want-cpus (cdr pref)) (want-n (if (fx< ncpus 4) ncpus 4)))
+         (write-file f (cat "set -f; cl=\"\"\n"
+                            "while IFS= read -r l; do case \"$l\" in Cpus_allowed_list:*) set -- ${l#Cpus_allowed_list:}; cl=$1; break ;; esac; done < /proc/self/status\n"
+                            "[ -n \"$cl\" ] || { echo \"missing Cpus_allowed_list\"; exit 1; }\n"
+                            "case \"$cl\" in ,*|*,|*,,*) echo \"malformed Cpus_allowed_list $cl\"; exit 1 ;; esac\n"
+                            "n=0; old_ifs=$IFS; IFS=,\n"
+                            "for tok in $cl; do\n"
+                            "  case \"$tok\" in\n"
+                            "    *-*) a=${tok%%-*}; b=${tok#*-}\n"
+                            "         case \"$a\" in ''|*[!0-9]*) echo \"bad token $tok\"; exit 1 ;; esac\n"
+                            "         case \"$b\" in ''|*[!0-9]*) echo \"bad token $tok\"; exit 1 ;; esac\n"
+                            "         [ \"$b\" -ge \"$a\" ] || { echo \"bad range $tok\"; exit 1; }\n"
+                            "         n=$((n + b - a + 1)) ;;\n"
+                            "    *) case \"$tok\" in ''|*[!0-9]*) echo \"bad token $tok\"; exit 1 ;; esac\n"
+                            "       n=$((n + 1)) ;;\n"
+                            "  esac\n"
+                            "done\n"
+                            "IFS=$old_ifs; set +f\n"
+                            "[ \"$n\" -eq " (str want-n) " ] || { echo \"unexpected Cpus_allowed_list $cl (count=$n, want=" (str want-n) ")\"; exit 1; }\n"
+                            run4 " >" fa " & a=$!; " run4 " >" fb " & b=$!; wait $a; ra=$?; wait $b; rb=$?\n"
+                            "[ $ra -eq 0 ] && [ $rb -eq 0 ] || { echo \"exit codes $ra $rb\"; exit 1; }\nprintf '%s\\n' \"$cl\"\n"))
+         (let* ((cl (first-line (run-ok (list "/bin/sh" "-c" (cat pre "/bin/sh " f)) "x64 hyst oversubscribed 2x4 run")))
+                (oa (first-line (read-file fa))) (ob (first-line (read-file fb))))
+           (if (or (not (fx= (count-cpu-list cl 0 0) want-n))
+                   (and (not (equal want-cpus "")) (not (equal (first-cpus cl 0 4 "") want-cpus))))
+             (error (cat "hyst oversubscribed affinity mismatch: got '" cl "' want-n=" (str want-n) " want-cpus=" want-cpus)))
+           (if (not (and (equal oa want) (equal ob want)))
+             (error (cat "hyst oversubscribed mismatch: got " oa " and " ob " expected " want)))
+           (print (cat "PASS x86-64 pool hysteresis probe parity in two 4-worker processes on " (str want-n) " CPU(s) (" cl ")"))))))
     0))
 
 ;; Verifies pause hysteresis, burst recovery and long-gap backoff by futex parks and worker CPU, plus checksum parity

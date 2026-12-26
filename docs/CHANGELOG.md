@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed `rt_b_par_run` AlienOS serial fallback, AArch64 `ldr19` probe and POSIX CPU-affinity check in `par_pool_nursery_perf_test`, and deterministic THP Case B static lane dispatch in `gc_los_nonmoving_test`.
 - Added tests that check the shipped [Raft](acr.md) code itself where Lean models could only check a copy. One runs the
   replica actors on 2,100 seeded schedules, playing the network and the clocks, and checks the safety properties after
   every step. The other cuts and damages the write-ahead log at every byte, stops a snapshot between its files, fills
