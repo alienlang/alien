@@ -108,20 +108,23 @@
         ((u64= hk 0) (fx- -1 slot))
         (t (probe-fast ht k0 k1 (fxand (fx+ slot 1) (fx- (fxshr (i64-vec-len ht) 1) 1)))))))
 
-  ;; Packs 1..4 bytes s[lo..lo+n) (| mask) into one little-endian 32-bit fixnum.
-  (def- pack-u32-le ((s str) (lo i64) (n i64) (mask i64) (acc i64) (sh i64)) -> i64
-    (if (fx<= n 0)
-      acc
-      (pack-u32-le s (fx+ lo 1) (fx- n 1) mask (fxor acc (fxshl (fxor (byte s lo) mask) sh)) (fx+ sh 8))))
+  ;; Packs 1..4 bytes s[lo..lo+n) (| mask per byte) into one little-endian 32-bit fixnum, with no per-byte loop.
+  (def- pack-u32-le ((s str) (lo i64) (n i64) (mask i64)) -> i64
+    (case n
+      ((1) (fxor (byte s lo) mask))
+      ((2) (fxor (fxor (byte s lo) (fxshl (byte s (fx+ lo 1)) 8)) (fx* mask 257)))
+      ((4) (fxor (bytes-u32-at s lo) (fx* mask 16843009)))
+      (else (fxor (fxor (byte s lo) (fxor (fxshl (byte s (fx+ lo 1)) 8) (fxshl (byte s (fx+ lo 2)) 16)))
+                  (fx* mask 65793)))))
 
   ;; Packs 1..8-byte ASCII slice s[lo..hi) (| case-mask) into zero-padded (k0, k1), or (1, 0) for long/non-ASCII.
   (def- short-key-fields ((s str) (lo i64) (hi i64) (is-asc bool) (case-mask i64)) -> (values i64 i64)
     (let ((wlen (fx- hi lo)))
       (if (and is-asc (fx>= wlen 1) (fx<= wlen 8))
         (if (fx<= wlen 4)
-          (values (pack-u32-le s lo wlen case-mask 0 0) 0)
+          (values (pack-u32-le s lo wlen case-mask) 0)
           (values (fxor (bytes-u32-at s lo) (if (fx= case-mask 32) 538976288 0))
-                  (pack-u32-le s (fx+ lo 4) (fx- wlen 4) case-mask 0 0)))
+                  (pack-u32-le s (fx+ lo 4) (fx- wlen 4) case-mask)))
         (values 1 0))))
 
   ;; Writes lowercased ASCII-alnum (mask=32) or raw (mask=0) bytes s[lo..hi) into tb starting at dst.
@@ -1186,13 +1189,17 @@
                                       (tok/tokopts-min-len to) (tok/tokopts-max-token-len to)
                                       (lim/min-i64 (lim/searchlimits-max-terms sl) 10066329) max-p max-pos
                                       (lim/searchlimits-max-bytes sl)))
+                  ;; Vocabulary tables sized from input bytes, capped well below every limit, so a large
+                  ;; corpus does not rehash and copy its way up from 512 terms; small inputs keep base sizes.
+                  (est-nt (lim/clamp-i64 (fxshr tot-bytes 10) 512
+                                         (lim/min-i64 8192 (lim/max-i64 512 (lim/searchlimits-max-terms sl)))))
                   ((rpost0 !i32-vec) (i32-vec-set (i32-vec-make est-rp 0) 0 1))
                   ((rpos0 !i32-vec) (if store-pos (i32-vec-set (i32-vec-make est-pos 0) 0 1) (i32-vec-make 0 0))))
              (index-docs-loop ctx 0 0 "" 0 0 0 nil 0 0 0 0 0
-                              (i64-vec-make (fxshl 1024 1) 0)
-                              (u8-vec-make 8192 0)
-                              (i32-vec-make (fxshl 512 2) 0)
-                              (i64-vec-make (fx+ 1544 512) 0)
+                              (i64-vec-make (fxshl (next-pow2 (fxshl est-nt 1) 1024) 1) 0)
+                              (u8-vec-make (fxshl est-nt 4) 0)
+                              (i32-vec-make (fxshl est-nt 2) 0)
+                              (i64-vec-make (fx+ 1544 est-nt) 0)
                               (i32-vec-make nd 0)
                               (i32-vec-make nd 0)
                               rpost0
@@ -1540,10 +1547,6 @@
              (h (tok/hash-bytes-str tb t0 t1)))
         (par-ht-loop tb to (fx+ tid 1) nt mask (par-ht-insert ht mask (fxand h mask) tid)))))
 
-  ;; Power-of-two table size >= need (at least 16).
-  (def- par-next-pow2 ((need i64) (p i64)) -> i64
-    (if (fx>= p need) p (par-next-pow2 need (fxshl p 1))))
-
   ;; Computes exact per-partition (cur, ends) and totals (part-np, part-npos, mxnt) in O(ns log V) using ppo.
   (def- prep-part-bounds ((shs (vec Bm25Shard)) (ps Bm25Shard) (ns i64) (p i64) (np-parts i64) (store-pos bool)
                           (c i64) (cur !i32-vec) (ends !i32-vec) (pnp i64) (pnpos i64) (mxnt i64))
@@ -1723,7 +1726,7 @@
                          (i32-vec-make 0 0)))
                  (ht (if (fx<= nt 0)
                        (i32-vec-make 0 -1)
-                       (let ((ht-sz (par-next-pow2 (fx+ (fxshl nt 1) 1) 16)))
+                       (let ((ht-sz (next-pow2 (fx+ (fxshl nt 1) 1) 16)))
                          (par-ht-loop tstr toffs 0 nt (fx- ht-sz 1) (i32-vec-make ht-sz -1)))))
                  (idfs (concat-part-f64 parts 0 0 np-p 0 (lim/f64-vec-zeros nt)))
                  (ik1s (concat-part-f64 parts 1 0 np-p 0 (lim/f64-vec-zeros nt)))
