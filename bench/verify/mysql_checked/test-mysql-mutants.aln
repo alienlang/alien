@@ -140,17 +140,38 @@
   (list "unknown module" "unknown identifier" "unknownidentifier" "unknown constant" "no such file"
         "maxheartbeats" "heartbeat" "deterministic timeout" "timeout" "timed out" "deep recursion"
         "maxrecdepth" "maximum recursion" "excessive memory" "not enough memory" "memory exhausted"
-        "cannot allocate memory" "memory limit exceeded" "out of memory" "std::bad_alloc" "stack overflow"
+        "cannot allocate memory" "memory limit exceeded" "out of memory" "out-of-memory" "oom-kill"
+        "oomkill" "oom_kill" "oom killer" "oom_reaper" "fatal error: oom" "std::bad_alloc" "stack overflow"
         "interrupted" "aborting" "aborted" "segmentation fault" "segfault" "killed" "maximum number of steps"
         "no space left on device" "bus error" "sigkill" "internal panic" "illegal instruction" "permission denied"
-        "too many open files" "disk quota exceeded" "terminated" "sorry" "oom" "warning:" "warning(" "linter."
+        "too many open files" "disk quota exceeded" "terminated" "sorry" "warning:" "warning(" "linter."
         "sigsegv" "sigbus" "sigabrt" "sigxcpu" "sigterm" "sigill" "core dumped" "stack exhausted"
         "resource temporarily unavailable" "failed to create thread"
         "stack space exceeded" "llvm error:" "panic at" "uncaught exception:"))
 
-;; Scan the whole stream, not merely the line that would earn credit.
+;; True for lowercased ASCII bytes that extend a word or filesystem path segment on the left.
+(def- oom-left-char? ((c i64)) -> bool
+  (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57)) (= c 46) (= c 95) (= c 45) (= c 47)))
+
+;; True for lowercased ASCII bytes that extend a word or filesystem path segment on the right (drops `.`).
+(def- oom-right-char? ((c i64)) -> bool
+  (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57)) (= c 95) (= c 45) (= c 47)))
+
+;; Match standalone ASCII `oom` when left byte is not in `[a-z0-9._-/]` and right byte is not in `[a-z0-9_-/]`.
+(def- standalone-oom? ((s0 str) (i i64)) -> bool
+  (let* ((p (string-find s0 "oom" i)) (q (+ p 3)))
+    (and (>= p 0)
+         (or (and (or (= p 0) (not (oom-left-char? (byte s0 (- p 1)))))
+                  (or (>= q (len s0)) (not (oom-right-char? (byte s0 q)))))
+             (standalone-oom? s0 q)))))
+
+;; True when none of the flat exclusion substrings occur anywhere in lowercased `s0`.
+(def- clean-list? ((s0 str) (xs (list str))) -> bool
+  (or (null xs) (and (not (s/contains s0 (car xs))) (clean-list? s0 (cdr xs)))))
+
+;; Scan the whole stream for flat exclusions and standalone `oom`, not merely the hit line.
 (def- clean? ((s0 str) (xs (list str))) -> bool
-  (or (null xs) (and (not (s/contains s0 (car xs))) (clean? s0 (cdr xs)))))
+  (and (not (standalone-oom? s0 0)) (clean-list? s0 xs)))
 
 ;; Decimal diagnostic coordinates are nonempty, unsigned and bounded before conversion.
 (def- number-end ((ln str) (i i64)) -> i64
@@ -274,6 +295,28 @@
            (not (direct-kill? 1 (cat hit (bytes-ascii-downcase (car xs))) "" pfx 5 5))
            (not (direct-kill? 1 "" (cat (car xs) "\n" hit) pfx 5 5)) (rejects? (cdr xs) hit pfx))))
 
+;; Compiled positive and negative self-controls for path/word-bounded OOM detection.
+(def- oom-controls? () -> bool
+  (let* ((mk "Built /tmp/xa_cli_bin.ihkOOM/out_bin (213160 B, backend=x86-64) in 83.0 ms\n")
+         (mk-dot "Built /tmp/xa_cli_bin.OOM.bin (213160 B, backend=x86-64) in 83.0 ms\n")
+         (pfx "/tmp/mysql-batch.OOM123/M065/MysqlCheckedProof.lean:")
+         (hit (cat pfx "5:1: error: unsolved goals\n"))
+         (oom-bad (list "OOM" "OOM." "OOM\n" "(oom)" ": oom" "oom: killed" "oom!"
+                        "oom-kill:constraint=x" "oom-killed" "OOMKilled" "oom-killer" "oom_kill"
+                        "oom killer" "oom_reaper: reaped process 123 (lean)" "out of memory"
+                        "out-of-memory" "fatal error: oom" (cat mk "OOM"))))
+    (and (runtime-kill? 0 (cat mk "MYSQL_ASSERT unicode\n") "")
+         (runtime-kill? 0 "MYSQL_ASSERT unicode\n" mk)
+         (runtime-kill? 0 (cat mk-dot "MYSQL_ASSERT unicode\n") "")
+         (runtime-kill? 0 "OOM123\nMYSQL_ASSERT unicode\n" "")
+         (runtime-kill? 0 "MYSQL_ASSERT unicode\nhroom zoom\n" "")
+         (direct-kill? 1 hit "" pfx 5 5)
+         (direct-kill? 1 "" hit pfx 5 5)
+         (direct-kill? 1 (cat "OOM123\n" hit) "" pfx 5 5)
+         (direct-kill? 1 (cat hit "  hroom zoom\n") "" pfx 5 5)
+         (runtime-rejects? oom-bad)
+         (rejects? oom-bad hit pfx))))
+
 ;; Compiled controls run even in fuzz-only mode.
 (def- controls? () -> bool
   (let ((hit "P:5:1: error: unsolved goals\n"))
@@ -287,6 +330,7 @@
                          "P:5:: error: unsolved goals" "P:5:1: error(): unsolved goals" "P:5:1x: error: unsolved goals"
                          "P:5:1: info: example: error: unsolved goals" "`sorry`" "'sorry'" "sorryAx" "INTERNAL PANIC") hit "P:")
          (rejects? (crash-markers) "MysqlCheckedProof.lean:5:1: error: unsolved goals\n" "MysqlCheckedProof.lean:")
+         (oom-controls?)
          (runtime-controls?)
          (refute-controls?)
          (trap-controls?)

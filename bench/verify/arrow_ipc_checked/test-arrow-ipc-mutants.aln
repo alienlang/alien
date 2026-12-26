@@ -135,18 +135,31 @@
 (def- has-any? ((d str) (terms (list str))) -> bool
   (and (pairp terms) (or (fx>= (string-find d (car terms) 0) 0) (has-any? d (cdr terms)))))
 
-;; Match the OOM acronym anywhere, but not the suffix of Lean names such as hroom.
+;; True for lowercased ASCII bytes that extend a word or filesystem path segment on the left.
+(def- oom-left-char? ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
+      (fx= c 46) (fx= c 95) (fx= c 45) (fx= c 47)))
+
+;; True for lowercased ASCII bytes that extend a word or filesystem path segment on the right (drops `.`).
+(def- oom-right-char? ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95) (fx= c 45) (fx= c 47)))
+
+;; Match standalone ASCII `oom` when left byte is not in `[a-z0-9._-/]` and right byte is not in `[a-z0-9_-/]`.
 (def- oom? ((d str) (i i64)) -> bool
-  (let ((p (string-find d "oom" i)))
-    (and (fx>= p 0) (or (fx= p 0) (fx< (byte d (fx- p 1)) 97) (fx> (byte d (fx- p 1)) 122)
-                        (oom? d (fx+ p 3))))))
+  (let* ((p (string-find d "oom" i)) (q (fx+ p 3)))
+    (and (fx>= p 0)
+         (or (and (or (fx= p 0) (not (oom-left-char? (byte d (fx- p 1)))))
+                  (or (fx>= q (len d)) (not (oom-right-char? (byte d q)))))
+             (oom? d q)))))
 
 ;; Match global vetoes irrespective of case, location or stream.
 (def- diag-has-resource-exhaustion? ((diag str)) -> bool
   (let ((d (bytes-ascii-downcase diag)))
     (or (oom? d 0) (has-any? d
     (list "heartbeat" "deep recursion" "maxrecdepth" "maximum recursion" "timeout" "excessive memory"
-          "out of memory" "bad_alloc" "stack overflow" "interrupted" "abort" "unknown module" "no such file"
+          "out of memory" "out-of-memory" "oom-kill" "oomkill" "oom_kill" "oom killer" "oom_reaper"
+          "fatal error: oom" "bad_alloc" "stack overflow" "interrupted" "abort" "unknown module" "no such file"
           "segmentation fault" "segfault" "killed" "cannot allocate memory" "memory limit exceeded" "not enough memory"
           "sigsegv" "timed out" "bus error" "illegal instruction" "panic" "permission denied"
           "too many open files" "disk quota exceeded" "terminated" "no space left on device" "sigkill"
@@ -205,10 +218,40 @@
 (def- reject-diags? ((ds (list str))) -> bool
   (or (null ds) (and (not (direct-kill? 1 (car ds) "P:" 2 3)) (reject-diags? (cdr ds)))))
 
+;; Reject every OOM marker whether before (stdout) or after (stderr) an in-span proof error.
+(def- oom-rejects? ((xs (list str)) (hit str) (pfx str)) -> bool
+  (or (null xs)
+      (let ((m (car xs)))
+        (and (not (direct-kill? 1 (cat hit "\n" m) pfx 2 3))
+             (not (direct-kill? 1 (cat m "\n" hit) pfx 2 3))
+             (oom-rejects? (cdr xs) hit pfx)))))
+
+;; Compiled positive and negative self-controls for path/word-bounded OOM detection.
+(def- oom-controls? () -> bool
+  (let* ((mk "Built /tmp/xa_cli_bin.ihkOOM/out_bin (213160 B, backend=x86-64) in 83.0 ms\n")
+         (mk-dot "Built /tmp/xa_cli_bin.OOM.bin (213160 B, backend=x86-64) in 83.0 ms\n")
+         (pfx "/tmp/arrow-ipc-batch.OOM123/A001/ArrowIpcCheckedProof.lean:")
+         (hit (cat pfx "2:1: error: unsolved goals"))
+         (oom-bad (list "OOM" "OOM." "OOM\n" "(oom)" ": oom" "oom: killed" "oom!"
+                        "oom-kill:constraint=x" "oom-killed" "OOMKilled" "oom-killer" "oom_kill"
+                        "oom killer" "oom_reaper: reaped process 123 (lean)" "out of memory"
+                        "out-of-memory" "fatal error: oom" (cat mk "OOM"))))
+    (and (direct-kill? 1 (cat mk hit) pfx 2 3)
+         (direct-kill? 1 (cat hit "\n" mk) pfx 2 3)
+         (direct-kill? 1 (cat mk-dot hit) pfx 2 3)
+         (direct-kill? 1 (cat "OOM123\n" hit) pfx 2 3)
+         (direct-kill? 1 (cat hit "\n  hroom zoom") pfx 2 3)
+         (not (diag-has-resource-exhaustion? (cat mk "ASSERT ok\n")))
+         (not (diag-has-resource-exhaustion? (cat "ASSERT ok\n" mk)))
+         (not (diag-has-resource-exhaustion? "OOM123\n"))
+         (oom-rejects? oom-bad hit pfx)
+         (vetoes-ok? oom-bad "P:2:1: error: unsolved goals"))))
+
 ;; Exercise the production classifier, including both line boundaries and quote styles.
 (def- classifier-ok? () -> bool
   (let ((msg "P:2:1: error: unsolved goals"))
-    (and (exits-ok? 255 msg) (direct-kill? 1 "P:3:7: error: mismatch" "P:" 2 3)
+    (and (oom-controls?)
+         (exits-ok? 255 msg) (direct-kill? 1 "P:3:7: error: mismatch" "P:" 2 3)
          (direct-kill? 1 "P:2:0: error(lean.typeMismatch): Type mismatch" "P:" 2 3)
          (reject-diags? (list "P:2:1: warning: text: error: mismatch" "P:2:1: info: foo: error: bar"
                               "P:2:1: warning: Q:9:1: error: wrong file" "P:2x:1: error: text"

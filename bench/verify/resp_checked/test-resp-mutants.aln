@@ -77,16 +77,37 @@
   (list "unknown module" "unknown identifier" "unknownidentifier" "unknown constant" "no such file"
         "maxheartbeats" "heartbeat" "deterministic timeout" "timeout" "timed out" "deep recursion"
         "maxrecdepth" "maximum recursion" "excessive memory" "not enough memory" "memory exhausted"
-        "cannot allocate memory" "memory limit exceeded" "out of memory" "std::bad_alloc" "stack overflow"
+        "cannot allocate memory" "memory limit exceeded" "out of memory" "out-of-memory" "oom-kill"
+        "oomkill" "oom_kill" "oom killer" "oom_reaper" "fatal error: oom" "std::bad_alloc" "stack overflow"
         "interrupted" "aborting" "aborted" "segmentation fault" "segfault" "killed" "maximum number of steps"
         "no space left on device" "bus error" "sigkill" "internal panic" "illegal instruction" "permission denied"
-        "too many open files" "disk quota exceeded" "terminated" "sorry" "oom" "warning:" "warning(" "linter."
+        "too many open files" "disk quota exceeded" "terminated" "sorry" "warning:" "warning(" "linter."
         "sigsegv" "sigbus" "sigabrt" "sigxcpu" "resource temporarily unavailable" "failed to create thread"
         "stack space exceeded" "llvm error:" "panic at" "uncaught exception:"))
 
-;; Scan the whole stream, not merely the line that would earn credit.
+;; True for lowercased ASCII bytes that extend a word or filesystem path segment on the left.
+(def- oom-left-char? ((c i64)) -> bool
+  (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57)) (= c 46) (= c 95) (= c 45) (= c 47)))
+
+;; True for lowercased ASCII bytes that extend a word or filesystem path segment on the right (drops `.`).
+(def- oom-right-char? ((c i64)) -> bool
+  (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57)) (= c 95) (= c 45) (= c 47)))
+
+;; Match standalone ASCII `oom` when left byte is not in `[a-z0-9._-/]` and right byte is not in `[a-z0-9_-/]`.
+(def- standalone-oom? ((s0 str) (i i64)) -> bool
+  (let* ((p (string-find s0 "oom" i)) (q (+ p 3)))
+    (and (>= p 0)
+         (or (and (or (= p 0) (not (oom-left-char? (byte s0 (- p 1)))))
+                  (or (>= q (len s0)) (not (oom-right-char? (byte s0 q)))))
+             (standalone-oom? s0 q)))))
+
+;; True when none of the flat exclusion substrings occur anywhere in lowercased `s0`.
+(def- clean-list? ((s0 str) (xs (list str))) -> bool
+  (or (null xs) (and (not (s/contains s0 (car xs))) (clean-list? s0 (cdr xs)))))
+
+;; Scan the whole stream for flat exclusions and standalone `oom`, not merely the hit line.
 (def- clean? ((s0 str) (xs (list str))) -> bool
-  (or (null xs) (and (not (s/contains s0 (car xs))) (clean? s0 (cdr xs)))))
+  (and (not (standalone-oom? s0 0)) (clean-list? s0 xs)))
 
 ;; Decimal diagnostic coordinates are nonempty, unsigned and bounded before conversion.
 (def- number-end ((ln str) (i i64)) -> i64
@@ -141,6 +162,20 @@
 (def- direct-kill? ((rc i64) (out str) (err str) (pfx str) (lo i64) (hi i64)) -> bool
   (pinned-kill? rc out err pfx lo hi nil))
 
+;; Require exit 0, a printed RESP test assertion, no full-pass banner, and clean stdout/stderr.
+(def- runtime-kill? ((rc i64) (out str) (err str)) -> bool
+  (and (= rc 0) (s/contains out "RESP_ASSERT ") (not (s/contains out "ALL_TESTS_PASSED"))
+       (clean? (bytes-ascii-downcase (cat out "\n" err)) (exclusions))))
+
+;; Reject every crash or exclusion marker in stdout or stderr on a Phase 0 runtime kill.
+(def- runtime-rejects? ((xs (list str))) -> bool
+  (or (null xs)
+      (let ((m (car xs)))
+        (and (not (runtime-kill? 0 (cat "RESP_ASSERT framing\n" m "\n") ""))
+             (not (runtime-kill? 0 "RESP_ASSERT framing\n" m))
+             (not (runtime-kill? 0 (cat m "\nRESP_ASSERT framing\n") ""))
+             (runtime-rejects? (cdr xs))))))
+
 ;; Crash and resource markers as printed, independent of the exclusion list they must hit.
 (def- crash-markers () -> (list str)
   (list "SIGSEGV" "SIGBUS" "SIGABRT" "SIGXCPU" "SIGKILL" "Resource temporarily unavailable" "failed to create thread"
@@ -158,6 +193,40 @@
            (not (direct-kill? 1 (cat hit (bytes-ascii-downcase (car xs))) "" pfx 5 5))
            (not (direct-kill? 1 "" (cat (car xs) "\n" hit) pfx 5 5)) (rejects? (cdr xs) hit pfx))))
 
+;; Reject every OOM marker on stdout during a checked overflow trap.
+(def- oom-trap-rejects? ((xs (list str)) (err str)) -> bool
+  (or (null xs)
+      (and (not (trap? "R164_overflow_guard" 1 (car xs) err))
+           (oom-trap-rejects? (cdr xs) err))))
+
+;; Compiled positive and negative self-controls for path/word-bounded OOM detection.
+(def- oom-controls? () -> bool
+  (let* ((mk "Built /tmp/xa_cli_bin.ihkOOM/out_bin (213160 B, backend=x86-64) in 83.0 ms\n")
+         (mk-dot "Built /tmp/xa_cli_bin.OOM.bin (213160 B, backend=x86-64) in 83.0 ms\n")
+         (pfx "/tmp/resp-batch.OOM123/R001/RespCheckedProof.lean:")
+         (hit (cat pfx "5:1: error: unsolved goals\n"))
+         (trap-err (cat (overflow-head) "  at resp_checked/node\n  at main\n"))
+         (oom-bad (list "OOM" "OOM." "OOM\n" "(oom)" ": oom" "oom: killed" "oom!"
+                        "oom-kill:constraint=x" "oom-killed" "OOMKilled" "oom-killer" "oom_kill"
+                        "oom killer" "oom_reaper: reaped process 123 (lean)" "out of memory"
+                        "out-of-memory" "fatal error: oom" (cat mk "OOM"))))
+    (and (runtime-kill? 0 (cat mk "RESP_ASSERT framing\n") "")
+         (runtime-kill? 0 "RESP_ASSERT framing\n" mk)
+         (runtime-kill? 0 (cat mk-dot "RESP_ASSERT framing\n") "")
+         (runtime-kill? 0 "OOM123\nRESP_ASSERT framing\n" "")
+         (runtime-kill? 0 "RESP_ASSERT framing\nhroom zoom\n" "")
+         (not (runtime-kill? 1 "RESP_ASSERT framing\n" ""))
+         (not (runtime-kill? 0 "RESP_ASSERT framing\nALL_TESTS_PASSED\n" ""))
+         (direct-kill? 1 hit "" pfx 5 5)
+         (direct-kill? 1 "" hit pfx 5 5)
+         (direct-kill? 1 (cat "OOM123\n" hit) "" pfx 5 5)
+         (direct-kill? 1 (cat hit "  hroom zoom\n") "" pfx 5 5)
+         (trap? "R164_overflow_guard" 1 mk trap-err)
+         (trap? "R164_overflow_guard" 1 "hroom zoom\n" trap-err)
+         (runtime-rejects? oom-bad)
+         (rejects? oom-bad hit pfx)
+         (oom-trap-rejects? oom-bad trap-err))))
+
 ;; Compiled controls run even in fuzz-only mode.
 (def- controls? () -> bool
   (let ((hit "P:5:1: error: unsolved goals\n"))
@@ -171,6 +240,7 @@
                          "P:5:: error: unsolved goals" "P:5:1: error(): unsolved goals" "P:5:1x: error: unsolved goals"
                          "P:5:1: info: example: error: unsolved goals" "`sorry`" "'sorry'" "sorryAx" "INTERNAL PANIC") hit "P:")
          (rejects? (crash-markers) "RespCheckedProof.lean:5:1: error: unsolved goals\n" "RespCheckedProof.lean:")
+         (oom-controls?)
          (trap-controls?)
          (script-controls? (list "Tactic `rewrite` failed: Did not find an occurrence of the pattern" "`grind` failed"
                                  "Tactic `rfl` failed: The left-hand side" "omega could not prove the goal:"
@@ -990,7 +1060,7 @@
            (pfx (cat (sh/path-join dir label) "/RespCheckedProof.lean:"))
            (ok (and (equal (at u 0) label)
                     (case phase
-                      (0 (or (and (= rc 0) (s/contains out "RESP_ASSERT ") (not (s/contains out "ALL_TESTS_PASSED")))
+                      (0 (or (runtime-kill? rc out err)
                              (trap? label rc out err)))
                       (5 (pinned-kill? rc out err pfx (car span) (cdr span) (= (length m) 6)))
                       (else (= rc 0))))))
