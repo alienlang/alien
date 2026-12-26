@@ -198,7 +198,7 @@ Rust is widely respected for compile-time safety, and its borrow checker genuine
   - **Rust (Borrow Checker):** Requires heavy external translation pipelines (e.g. Charon/Aeneas) and ownership modeling
   - **Alien (`--verify-native` / `--verify`):** Built into the compiler (`~4-6 ms`, zero Mathlib)
 
-### Running semantic mutants
+### Running source mutants
 
 Run `make test-proto-mutants MUTANT_JOBS=4` for the mutation gate alone, or
 `make verify-proto-checked PROTO_MUTANT_JOBS=4` to also check extraction freshness and proof axioms.
@@ -209,6 +209,11 @@ directory and update the expected count in the runner. Register new suites in bo
 `MUTANT_SUITES` in the Makefile. Manifests, companions and suite inputs must be regular files with
 no symlinks in their repository paths. A missing needle, duplicate match, failed
 positive control, infrastructure error or surviving mutant fails the gate.
+
+A mutant is killed when Lean no longer accepts the proof of its target theorem. That shows that the proof depends on
+the shipped code at this place. It does not show that the statement itself is false for the mutant, and one mutant for
+each theorem does not show that the theorems cover every fault. Theorems in `*Extracted.lean` files are generated and
+have no mutants of their own. For 17 suites the runner refuses a public theorem that has no mutant.
 
 From the repository root, after building `alien`, `alien-run` and `alien-lean`:
 
@@ -1724,7 +1729,7 @@ the approved recovery process.
     triangular probe bijection (`triangular_probe_bijection`), load-factor/MAX-CAP rehash growth invariants
     (`load_factor_leaves_empty`, `rehash_cap_leaves_growth`), control-header and interleaved KV/value arena
     bounds (`ctrl_group_in_bounds`, `kv_off_in_bounds`), and 32-bit key/val packing (`i64_u32_roundtrip`),
-    100% `#print axioms`-audited, plus 26/26 target-pinned real-production macro/function semantic mutant
+    100% `#print axioms`-audited, plus 27/27 target-pinned real-production macro/function source mutant
     kills via [`swiss mutants`](../bench/verify/swiss_map/mutants.sexp); stateful
     `!u8-vec` operations are tested by [`tests/core/swiss_map_test.aln`](../tests/core/swiss_map_test.aln);
     clean-room architecture inspired by `anthropics/rattle` and Abseil SwissTable)
@@ -1754,8 +1759,8 @@ the approved recovery process.
     9113 Section 5.1.1 PUSH_PROMISE zero/odd promised-stream rejection (`h2_frame_hdr_roundtrip`,
     `h2_frame_hdr_rejects_invalid`, `h2_pad_bounds_safe`, `h2_validate_frame_payload_sound`), and RFC 7541
     Section 4.2/6.3 dynamic-table shrink, ascending two-update, and pending-shrink header guard invariants
-    (`hpack_dyn_update_invariant`), 100% `#print axioms`-audited, plus 47/47 target-pinned real-production
-    semantic mutant kills via [`wire mutants`](../bench/verify/wire_checked/mutants.sexp);
+    (`hpack_dyn_update_invariant`), 100% `#print axioms`-audited, plus 49/49 target-pinned real-production
+    source mutant kills via [`wire mutants`](../bench/verify/wire_checked/mutants.sexp);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 1035 / EDNS0 DNS Wire Codec (`bench/verify/dns_checked/`):**
   - **Directory / Files:** [`bench/verify/dns_checked/`](../bench/verify/dns_checked/) (`DnsCheckedExtracted`, `DnsCheckedProof`)
@@ -1789,7 +1794,7 @@ the approved recovery process.
     across `NS`/`CNAME`/`MB`/`MX`/`SOA`/`SRV`/`DNAME`/`RRSIG`/`NSEC`/`NAPTR`/`SVCB`/`HTTPS`
     (`dns_scan_rdata_msg_names_and_labels`), and unconditional end-to-end packet-arena message scan bounds &
     no-trailing-bytes safety (`dns_message_scan_sound`, `dns_validate_message_rejects_trunc_and_oversize`),
-    100% `#print axioms`-audited, plus 43/43 target-pinned real-production semantic mutant kills via
+    100% `#print axioms`-audited, plus 50/50 target-pinned real-production source mutant kills via
     [`dns mutants`](../bench/verify/dns_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 6455 WebSocket Wire Codec (`bench/verify/ws_checked/`):**
@@ -1817,7 +1822,7 @@ the approved recovery process.
     `ws_validate_frame_sound`), and exact RFC 6455 `key[i mod 4]` XOR masking key schedule + self-inverse
     involution (`ws_xor_mask_u8_involution`, `ws_mask_bytes_involution`,
     `ws_xor_mask_u8_exact_key_schedule`, `ws_mask_bytes_exact_key_schedule`), 100% `#print axioms`-audited,
-    plus 35/35 target-pinned real-production semantic mutant kills via
+    plus 39/39 target-pinned real-production source mutant kills via
     [`ws mutants`](../bench/verify/ws_checked/mutants.sexp); clean-room checked-wire pattern
     inspired by `anthropics/rattle`)
 - **Checked X.690 ASN.1 DER Wire Codec (`bench/verify/asn1_checked/`):**
@@ -1854,8 +1859,8 @@ the approved recovery process.
     (`asn1_encode_len_roundtrip`, `asn1_encode_tlv_hdr_roundtrip`, `asn1_encode_bool_roundtrip`,
     `asn1_encode_null_roundtrip`, `asn1_i64_content_len_and_wire_size_exact`, `asn1_encode_i64_roundtrip`,
     `asn1_encode_checked_sound`, `asn1_encode_i64_guarded_61_correspondence`,
-    `asn1_encode_i64_checked_guarded_61_correspondence`), 100% `#print axioms`-audited, plus 41/41
-    target-pinned real-production semantic mutant kills via
+    `asn1_encode_i64_checked_guarded_61_correspondence`), 100% `#print axioms`-audited, plus 59/59
+    target-pinned real-production source mutant kills via
     [`asn1 mutants`](../bench/verify/asn1_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9000 / RFC 9369 / RFC 8999 QUIC Wire Codec (`bench/verify/quic_checked/`):**
@@ -1901,7 +1906,7 @@ the approved recovery process.
     encoders plus guarded `AValModel` correspondence (`quic_encode_varint_u62_checked_roundtrip`,
     `quic_encode_crypto_hdr_checked_roundtrip`, `quic_encode_stream_hdr_checked_bounds`,
     `quic_encode_ping_valid_frame`, `quic_aval_guarded_correspondence`), 100% `#print axioms`-audited, plus
-    45/45 target-pinned real-production semantic mutant kills via
+    55/55 target-pinned real-production source mutant kills via
     [`quic mutants`](../bench/verify/quic_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 8446 TLS 1.3 Wire Codec (`bench/verify/tls13_checked/`):**
@@ -1949,7 +1954,7 @@ the approved recovery process.
     `tls13_encode_key_update_checked_roundtrip`, `tls13_encode_supported_versions_sh_checked_roundtrip`,
     `tls13_encode_alpn_ext_checked_roundtrip`), and guarded fix61 `AValModel` correspondence
     (`aval_tls13_predicates_and_bit60_bridge`, `aval_tls13_bounds_and_key_update_bridge`), 100%
-    `#print axioms`-audited, plus 84/84 target-pinned real-production non-equivalent semantic mutant kills
+    `#print axioms`-audited, plus 103/103 target-pinned real-production source mutant kills
     via [`tls13 mutants`](../bench/verify/tls13_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9113 HTTP/2 Wire Codec (`bench/verify/http2_checked/`):**
@@ -1995,7 +2000,7 @@ the approved recovery process.
     `http2_encode_ping_checked_roundtrip`), and guarded fix61 `AValModel` correspondence
     (`aval_check_span_no_wrap`, `aval_valid_max_frame_size_correspondence`,
     `aval_setting_err_ret61_correspondence`, `aval_next_cont_sid_ret61_correspondence`), 100%
-    `#print axioms`-audited, plus 89/89 target-pinned real-production semantic mutant kills via
+    `#print axioms`-audited, plus 101/101 target-pinned real-production source mutant kills via
     [`http2 mutants`](../bench/verify/http2_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 8949 CBOR Wire Validator & Canonical Encoder (`bench/verify/cbor_checked/`):**
@@ -2028,7 +2033,7 @@ the approved recovery process.
     `cbor_validate_signed_zero_e2e`; normal maps without mixed `+0.0`/`-0.0` keys run zero-alloc single-pass
     O(n) via `-into`/`-with-stack`, while maps mixing both `+0.0` and `-0.0` keys run an iterative map-close
     check charged against the validator-wide linear rescan budget with O(1) native call stack), 100%
-    `#print axioms`-audited, plus 31/31 target-pinned real-production semantic mutant kills via
+    `#print axioms`-audited, plus 42/42 target-pinned real-production source mutant kills via
     [`cbor mutants`](../bench/verify/cbor_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked Protobuf v2/v3 Wire Validator & Checked Encoder (`bench/verify/proto_checked/`):**
@@ -2057,7 +2062,7 @@ the approved recovery process.
     `proto_packed_varint_budget_sound`), top-level proto2/proto3 message, legacy group stack & wrapper
     bounds soundness (`proto_validate_message_sound`, `proto_group_invariants`,
     `proto_valid_rejects_neg_bounds`; zero heap allocs in strict proto3 mode and via `-with-stack`), 100%
-    `#print axioms`-audited, plus 27/27 target-pinned real-production semantic mutant kills via
+    `#print axioms`-audited, plus 33/33 target-pinned real-production source mutant kills via
     [`proto mutants`](../bench/verify/proto_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked MessagePack Wire Validator & Canonical Encoder (`bench/verify/msgpack_checked/`):**
@@ -2091,8 +2096,8 @@ the approved recovery process.
     decode round-trips (`msgpack_encoder_sizes_exact`, `msgpack_encode_nil_bool_roundtrip`,
     `msgpack_encode_uint_roundtrip`, `msgpack_encode_sint_roundtrip`,
     `msgpack_encode_str_bin_guarded_roundtrip`, `msgpack_encode_container_ext_hdr_roundtrip`,
-    `msgpack_encode_float_bits_nan_guarded_roundtrip`), 100% `#print axioms`-audited, plus 69/69
-    target-pinned real-production semantic mutant kills via
+    `msgpack_encode_float_bits_nan_guarded_roundtrip`), 100% `#print axioms`-audited, plus 77/77
+    target-pinned real-production source mutant kills via
     [`msgpack mutants`](../bench/verify/msgpack_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 7515/7519 JWS/JWT & Base64URL Auth Codec (`bench/verify/jwt_checked/`):**
@@ -2126,7 +2131,7 @@ the approved recovery process.
     all 17 exact error codes `-1..-17` (`jwt_wrapper_propagation`, `jwt_all_17_error_codes_pinned`), RFC
     7515 Appendix A.1 vector (`jwt_rfc7515_appendix_a1_exact`), and checked compact encoder round-trip +
     field recovery (`jwt_encode_compact_errors_exact`, `jwt_encode_validate_roundtrip_recovery`), 100%
-    `#print axioms`-audited, plus 70/70 target-pinned real-production semantic mutant kills via
+    `#print axioms`-audited, plus 80/80 target-pinned real-production source mutant kills via
     [`jwt mutants`](../bench/verify/jwt_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9110/9112 HTTP/1.1 Wire & Anti-Smuggling Codec (`bench/verify/http1_checked/`):**
@@ -2173,8 +2178,8 @@ the approved recovery process.
     bare status lines (`http1_end_to_end_valid_messages`), 61-bit fixnum size-helper boundary
     checks (`http1_size_helpers_61bit_overflow_exact`), and 4 canonical checked `-into`
     encoder round-trip witnesses (`http1_encode_validate_roundtrip_recovery`); 100% `#print
-    axioms`-audited, plus 107/107 target-pinned strictly non-equivalent real-production
-    semantic mutant kills via
+    axioms`-audited, plus 111/111 target-pinned real-production
+    source mutant kills via
     [`http1 mutants`](../bench/verify/http1_checked/mutants.sexp);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 3986 URI/URL & Anti-SSRF Codec (`bench/verify/uri_checked/`):**
@@ -2213,8 +2218,7 @@ the approved recovery process.
     `uri_size_helpers_61bit_overflow_exact`), and canonical percent + origin URI checked encoder validation
     and 12-slot metadata round-trip recovery (`uri_pct_encode_canonical_exact`,
     `uri_encode_origin_errors_exact`, `uri_end_to_end_structural_validation`,
-    `uri_encode_origin_roundtrip_recovery`); 100% `#print axioms`-audited, plus 75/75 target-pinned strictly
-    non-equivalent real-production semantic mutant kills via
+    `uri_encode_origin_roundtrip_recovery`); 100% `#print axioms`-audited, plus 88/88 target-pinned real-production source mutant kills via
     [`uri mutants`](../bench/verify/uri_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 7468 PEM Armor & Non-Malleable Base64 Codec (`bench/verify/pem_checked/`):**
@@ -2250,7 +2254,7 @@ the approved recovery process.
     SWAR+LUT lines, and fast-path edge cases (`pem_all_13_error_codes_pinned_witnesses`,
     `pem_rfc7468_labels_and_flags_witnesses`, `pem_decode_into_byte_recovery_witnesses`,
     `pem_encode_validate_decode_roundtrip_witnesses`, `pem_fast_path_edge_cases_witnesses`); 100%
-    `#print axioms`-audited, plus 83/83 target-pinned strictly non-equivalent real-production semantic
+    `#print axioms`-audited, plus 90/90 target-pinned real-production source
     mutant kills via [`pem mutants`](../bench/verify/pem_checked/mutants.sexp);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 5280 X.509 v3 DER Certificate Anti-CVE Codec (`bench/verify/x509_checked/`):**
@@ -2301,8 +2305,8 @@ the approved recovery process.
     CA & leaf certificates across all 16 metadata slots, and checked DER builder round-trips +
     error-unchanged destination safety (`x509_all_15_error_codes_pinned`,
     `x509_end_to_end_valid_certs_witnesses`, `x509_encoders_roundtrip_and_untouched_witnesses`);
-    100% `#print axioms`-audited, plus 102/102 target-pinned strictly non-equivalent real-production
-    semantic mutant kills via [`x509 mutants`](../bench/verify/x509_checked/mutants.sexp);
+    100% `#print axioms`-audited, plus 105/105 target-pinned real-production
+    source mutant kills via [`x509 mutants`](../bench/verify/x509_checked/mutants.sexp);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9052 / RFC 9053 / RFC 8392 COSE_Sign1, COSE_Mac0 & CWT Claims Anti-CVE Codec (`bench/verify/cose_checked/`):**
   - **Directory / Files:** [`bench/verify/cose_checked/`](../bench/verify/cose_checked/) (`CoseCheckedExtracted`, `CoseCheckedProof`)
@@ -2339,8 +2343,7 @@ the approved recovery process.
     `witness_cve_header_shadowing_and_unprot_alg`, `witness_cve_alg_confusion_and_bad_sig_len`,
     `witness_cve_forbidden_crit_and_detached_payload`, `witness_encode_sig_structure_roundtrip`,
     `witness_encode_mac_structure_roundtrip`, `witness_encode_sign1_roundtrip`,
-    `witness_encode_mac0_roundtrip`); 100% `#print axioms`-audited, plus 88/88 target-pinned strictly
-    non-equivalent real-production semantic mutant kills via
+    `witness_encode_mac0_roundtrip`); 100% `#print axioms`-audited, plus 89/89 target-pinned real-production source mutant kills via
     [`cose mutants`](../bench/verify/cose_checked/mutants.sexp). Scope note:
     `FLAG-VALIDATE-CWT` (bit 4) enforces the integer-keyed structural deterministic CBOR CWT map profile
     (strictly canonical integer claim keys per RFC 8392/8949, rejecting text claim keys with `-10`;
@@ -2389,7 +2392,7 @@ the approved recovery process.
     `witness_encode_part_close_roundtrip_and_injection`,
     `witness_rfc5987_filename_star_and_name_star_rejected`, `witness_stale_table_cleared_shorter_and_error`,
     `witness_bounded_body_scan_exact_and_over`, `witness_delim_lws_64_accept_65_reject`); 100%
-    `#print axioms`-audited, plus 93/93 target-pinned strictly non-equivalent real-production semantic
+    `#print axioms`-audited, plus 96/96 target-pinned real-production source
     mutant kills via
     [`multipart mutants`](../bench/verify/multipart_checked/mutants.sexp);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
@@ -2427,8 +2430,8 @@ the approved recovery process.
     `witness_kexinit_valid_openssh_strict_kex`, `witness_kexinit_none_cipher_downgrade_rejected`,
     `witness_ed25519_pubkey_and_sig_valid`, `witness_ecdsa_p256_pubkey_and_sig_valid`,
     `witness_weak_rsa1024_and_legacy_ssh_rsa_rejected`, `witness_encode_banner_and_packet_roundtrip`,
-    `witness_encode_ed25519_pubkey_and_string_roundtrip`); 100% `#print axioms`-audited, plus 106/106
-    target-pinned strictly non-equivalent real-production semantic mutant kills via
+    `witness_encode_ed25519_pubkey_and_string_roundtrip`); 100% `#print axioms`-audited, plus 109/109
+    target-pinned real-production source mutant kills via
     [`ssh mutants`](../bench/verify/ssh_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked System V gABI ELF64 Anti-CVE Loader Codec (`bench/verify/elf_checked/`):**
@@ -2489,8 +2492,7 @@ the approved recovery process.
     `witness_err_neg13_shdr_security`, `witness_encoders_and_minimal_exec_roundtrip`,
     `witness_valid_rich_le_and_be_elfs`, `witness_et_exec_other_phdrs_and_eof`,
     `witness_encoders_aa_buf_and_shdr_bounds`); 100% `#print axioms`-audited, plus a 45-image runtime kernel
-    corpus (including a 64-`PT_LOAD` image and a `pos = 7` subspan) and 167/167 target-pinned strictly
-    non-equivalent real-production semantic mutant kills via
+    corpus (including a 64-`PT_LOAD` image and a `pos = 7` subspan) and 196/196 target-pinned real-production source mutant kills via
     [`elf mutants`](../bench/verify/elf_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 2083 PNG Anti-CVE Header & Chunk Codec (`bench/verify/png_checked/`):**
@@ -2530,8 +2532,8 @@ the approved recovery process.
     `png-encode-1x1-rgba-into` (`png_encode_1x1_rgba_error_leaves_dst_untouched`). **Concrete end-to-end
     witness theorem (1):** 1x1 RGBA8 `0xAA`-buffer encoder output with `dst_off = 7` canary hygiene and full
     end-to-end `png-validate-into` evaluation returning `[73, 1, 1, 8, 6, 0, 5, 3, 16, 0]`
-    (`png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene`); 100% `#print axioms`-audited, plus 101/101
-    target-pinned strictly non-equivalent real-production semantic mutant kills and 500,000-iteration
+    (`png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene`); 100% `#print axioms`-audited, plus 102/102
+    target-pinned real-production source mutant kills and 500,000-iteration
     differential/property fuzzing (`0` violations) via
     [`png mutants`](../bench/verify/png_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
@@ -2571,8 +2573,7 @@ the approved recovery process.
     `witness_err_neg1_invalid_args`..`witness_err_neg14_encoder_and_roundtrip`, including
     `witness_err_neg10_max_entries`). **Opt-in flag caveat:** `FLAG-ALLOW-TRAILING` permits extra zero
     blocks or trailing bytes after the 2x512-byte EOF trailer, so callers enabling it must ignore or bound
-    bytes past `meta[1]`. 100% `#print axioms`-audited, plus 96/96 target-pinned strictly non-equivalent
-    real-production semantic mutant kills and 500,000-iteration differential/property fuzzing via
+    bytes past `meta[1]`. 100% `#print axioms`-audited, plus 97/97 target-pinned real-production source mutant kills and 500,000-iteration differential/property fuzzing via
     [`tar mutants`](../bench/verify/tar_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked PKZIP / ZIP64 / Zip-Slip / Janus / Zip-Bomb Anti-CVE Codec (`bench/verify/zip_checked/`):**
@@ -2609,8 +2610,8 @@ the approved recovery process.
     (`witness_err_neg1_and_neg2_args_eocd_trailing`..`witness_err_neg14_entry_inspect_and_stored_roundtrip`).
     **Opt-in flag caveat:** `FLAG-ALLOW-PREAMBLE` permits unreferenced prepended bytes before the first LFH
     / empty CD, which can allow polyglot or Janus-style payloads if enabled on untrusted inputs.
-    100% `#print axioms`-audited, plus 104/104 target-pinned strictly non-equivalent real-production
-    semantic mutant kills and 500,000-iteration differential/property fuzzing via
+    100% `#print axioms`-audited, plus 104/104 target-pinned real-production
+    source mutant kills and 500,000-iteration differential/property fuzzing via
     [`zip mutants`](../bench/verify/zip_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 1952 Gzip + RFC 1950 Zlib Anti-CVE Codec (`bench/verify/gzip_checked/`):**
@@ -2669,7 +2670,7 @@ the approved recovery process.
     agreement is verified by concrete witnesses, `100,000` direct bitwise checksum-oracle iterations within
     the `500,000`-iteration decorrelated fuzzer (`0` violations across all 5 suites of `100,000` iterations
     each), and bidirectional `lib/deflate.aln` interop. 100% `#print axioms`-audited, plus 104/104
-    target-pinned strictly non-equivalent pairwise-distinct real-production semantic mutant kills via
+    target-pinned real-production source mutant kills via
     [`gzip mutants`](../bench/verify/gzip_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked GIF87a/GIF89a Anti-CVE Codec (`bench/verify/gif_checked/`):**
@@ -2720,8 +2721,7 @@ the approved recovery process.
     -> validate round-trip (`witness_gif_encode_rect_roundtrip`), and valid GIF89a with GCE/Comment/App
     extensions (`witness_gif89a_with_gce_comment_app_ext_valid`). **Opt-in flag caveat:**
     `FLAG-ALLOW-TRAILING` permits bytes after the `0x3B` trailer, so callers enabling it must ignore or
-    bound bytes past `meta[9]`. 100% `#print axioms`-audited, plus 100/100 target-pinned strictly
-    non-equivalent real-production semantic mutant kills and 500,000-iteration decorrelated
+    bound bytes past `meta[9]`. 100% `#print axioms`-audited, plus 100/100 target-pinned real-production source mutant kills and 500,000-iteration decorrelated
     differential/property fuzzing (`0` violations) via
     [`gif mutants`](../bench/verify/gif_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
@@ -2765,7 +2765,7 @@ the approved recovery process.
     (`witness_encode_pcm16_roundtrip`), IEEE-Float32 acceptance (`witness_ieee_float32_accepted`),
     `WAVE_FORMAT_EXTENSIBLE` PCM GUID acceptance (`witness_extensible_pcm_guid_accepted`), and odd-length
     `JUNK` chunk pad-byte acceptance (`witness_odd_junk_pad_accepted`). 100% `#print axioms`-audited, plus
-    100/100 target-pinned strictly non-equivalent & pairwise-distinct real-production semantic mutant kills
+    100/100 target-pinned real-production source mutant kills
     and 500,000-iteration decorrelated differential/property fuzzing (`0` violations) via
     [`wav mutants`](../bench/verify/wav_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
@@ -2821,7 +2821,7 @@ the approved recovery process.
     `BI_RGB` pixel bytes are not scanned here (palette index bounds for uncompressed `BI_RGB` remain
     validated by `lib/bmp.aln`), and trailing slack bytes after RLE EOB inside `bfSize` are permitted
     (matching uncompressed `bfSize` slack). 100% `#print axioms`-audited, plus 100/100 target-pinned
-    strictly non-equivalent & pairwise-distinct real-production semantic mutant kills and 500,000-iteration
+    real-production source mutant kills and 500,000-iteration
     decorrelated fuzzing (`0` violations) via
     [`bmp mutants`](../bench/verify/bmp_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
@@ -3014,7 +3014,7 @@ the approved recovery process.
     `FLAG-FORBID-DICT` (`-4`). Full LZ4 decompression and compressed-stream Content_Checksum verification
     live in [`lib/lz4.aln`](../lib/lz4.aln). 100% `#print axioms`-audited, plus the checked-in
     [`lz4 mutants`](../bench/verify/lz4_checked/mutants.sexp) gate verifying `100/100`
-    target-pinned real-production semantic mutants KILLED across all `23` public theorems on Lean 4.36.0 +
+    target-pinned real-production source mutants KILLED across all `23` public theorems on Lean 4.36.0 +
     `500,000` decorrelated fuzz iterations with `0` violations; clean-room checked-wire pattern inspired by
     `anthropics/rattle`)
 - **Checked RFC 9639 FLAC Framing, Metadata Block Chain & CRC-8 Frame-Sync Audio Codec (`bench/verify/flac_checked/`):**
@@ -3078,7 +3078,7 @@ the approved recovery process.
     CD-DA/ISRC/index-point contents or rejecting trailing bytes after the track table); rejecting
     `sample_rate == 0` (`STREAMINFO`) and `frame_samples == 0` (`SEEKTABLE`) are strict audio-only policies
     beyond RFC 9639. 100% `#print axioms`-audited, plus 500,000-iteration decorrelated differential/property
-    fuzzing (`0` violations) and 101/101 target-pinned real-production semantic mutants KILLED across 23
+    fuzzing (`0` violations) and 101/101 target-pinned real-production source mutants KILLED across 23
     `FlacCheckedProof.lean` public theorems on Lean 4.36.0 via
     [`flac mutants`](../bench/verify/flac_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
@@ -3107,7 +3107,7 @@ the approved recovery process.
     encoder round-trip safety. Scope: progressive AC initial-before-refinement is tracked per component
     rather than per individual coefficient `1..63`, keeping zero-alloc O(1) framing state. 100%
     `#print axioms`-audited; [`jpeg mutants`](../bench/verify/jpeg_checked/mutants.sexp)
-    verifies `117/117` target-pinned real-production semantic mutants KILLED across `26/26` public proof
+    verifies `117/117` target-pinned real-production source mutants KILLED across `26/26` public proof
     theorems on Lean 4.36.0 plus `500,000` decorrelated fuzz (`0` violations) across baseline, progressive
     `SOF2`, and 12-bit `SOF2` seeds; clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked Bzip2 (`BZh1..9`) Stream Header, EOS Trailer, Big-Endian CRC-32 & First-Block BWT/Huffman Framing Codec (`bench/verify/bzip2_checked/`):**
@@ -3168,7 +3168,7 @@ the approved recovery process.
     decompression and block/combined CRC verification on non-empty streams live in
     [`lib/compress/bzip2.aln`](../lib/compress/bzip2.aln). 100% `#print axioms`-audited, plus the checked-in
     [`bzip2 mutants`](../bench/verify/bzip2_checked/mutants.sexp) gate verifying
-    `100/100` target-pinned real-production semantic mutants KILLED across all `24/24`
+    `100/100` target-pinned real-production source mutants KILLED across all `24/24`
     `Bzip2CheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with
     `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked XZ File Format v1.0.4 Anti-CVE Codec (`bench/verify/xz_checked/`):**
@@ -3350,7 +3350,7 @@ the approved recovery process.
     PE32+ encoder; [`lib/pe.aln`](../lib/pe.aln) parses imports, exports, and COFF symbols (not relocation
     or resource directory payloads). 100% `#print axioms`-audited, plus the checked-in
     [`pe mutants`](../bench/verify/pe_checked/mutants.sexp) gate verifying `100/100`
-    target-pinned real-production semantic mutants KILLED across all `28/28` `PeCheckedProof.lean` public
+    target-pinned real-production source mutants KILLED across all `28/28` `PeCheckedProof.lean` public
     theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations across `22/22`
     branch buckets; clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked Snappy Raw Block & Framing v1.1 Codec (`bench/verify/snappy_checked/`):**
@@ -3407,7 +3407,7 @@ the approved recovery process.
     Default `flags = 0` performs structural validation without verifying uncompressed-chunk CRCs;
     pass `FLAG-VERIFY-UNCOMP-CRC` (`2`) for uncompressed-chunk CRC integrity. 100% `#print axioms`-audited,
     plus `500,000`-iteration decorrelated fuzzing (`0` violations, `35/35` scenario buckets hit) and
-    `100/100` target-pinned real-production semantic mutants KILLED across all `25/25`
+    `100/100` target-pinned real-production source mutants KILLED across all `25/25`
     `SnappyCheckedProof.lean` public theorems on Lean 4.36.0 via
     [`snappy mutants`](../bench/verify/snappy_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
@@ -3474,7 +3474,7 @@ the approved recovery process.
     32-bit Mach-O (`MH_MAGIC`), dyld-opcode execution, and cryptographic code-signature verification are out
     of scope. 100% `#print axioms`-audited, plus the checked-in
     [`macho mutants`](../bench/verify/macho_checked/mutants.sexp) gate verifying
-    `100/100` target-pinned real-production semantic mutants KILLED across all `27/27`
+    `100/100` target-pinned real-production source mutants KILLED across all `27/27`
     `MachoCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated property fuzz
     iterations with `0` violations across `16/16` outcome buckets; clean-room checked-wire pattern inspired
     by `anthropics/rattle`)
@@ -3536,7 +3536,7 @@ the approved recovery process.
     schema SQL parsing, and query execution live in [`lib/store/sqlite.aln`](../lib/store/sqlite.aln) /
     `lib/db/`. 100% `#print axioms`-audited, plus the checked-in
     [`sqlite mutants`](../bench/verify/sqlite_checked/mutants.sexp) gate (`100/100`
-    target-pinned real-production semantic mutants KILLED across all `24/24` `SqliteCheckedProof.lean`
+    target-pinned real-production source mutants KILLED across all `24/24` `SqliteCheckedProof.lean`
     public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations across `27/27` scenario
     buckets + `8/8` page sizes with `0` violations); clean-room checked-wire pattern inspired by
     `anthropics/rattle`)

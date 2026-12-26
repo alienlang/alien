@@ -323,12 +323,12 @@
       "(if (not (= (kimg-u32 buf base i 0) 1))\n      0" "(if nil\n      0")
     ("K64_base_drops_pos" "witness_kernel_positive_flanked_and_pos"
       "(kimg-scan buf (+ pos (read-u32 buf (+ pos 32) nil))" "(kimg-scan buf (read-u32 buf (+ pos 32) nil)")
-    ("E101_entry_read_from_phoff" "elf64_validate_after_ehdr"
+    ("E111_entry_read_from_phoff" "elf64_validate_after_ehdr"
       "(e-machine (read-u16 buf (+ pos 18) be))\n                  (e-entry (read-u64-at buf (+ pos 24) be))"
       "(e-machine (read-u16 buf (+ pos 18) be))\n                  (e-entry (read-u64-at buf (+ pos 32) be))")
-    ("E102_meta_rc_reads_slot_2" "elf64_validate_of_phdr_fail"
+    ("E112_meta_rc_reads_slot_2" "elf64_validate_of_phdr_fail"
       "(if (< (i64-vec-len meta) 14) -1 (get-i64 meta 0))" "(if (< (i64-vec-len meta) 14) -1 (get-i64 meta 2))")
-    ("E103_meta_rc_rejects_14_slots" "elf64_validate_of_shdr_fail"
+    ("E113_meta_rc_rejects_14_slots" "elf64_validate_of_shdr_fail"
       "(if (< (i64-vec-len meta) 14) -1 (get-i64 meta 0))" "(if (< (i64-vec-len meta) 15) -1 (get-i64 meta 0))")
     ("E104_meta_rc_slot_gets_type" "elf64_validate_of_all_ok" "(put-i64 meta 0 s0)" "(put-i64 meta 0 s1)")
     ("E105_bad_args_code_m2" "witness_err_neg1_args_flags_caps"

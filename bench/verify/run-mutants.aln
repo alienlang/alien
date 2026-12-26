@@ -73,15 +73,29 @@
 ;; Paths to data and companion programs are fixed, never read from the data itself.
 (def- directory ((e Entry)) -> str (cat "bench/verify/" (Entry-name e) "/"))
 
-;; Keep the independent full-public-coverage guards and their private theorem controls.
-(def- coverage ((key str)) -> (pair i64 str)
-  (cond
-    ((equal key "xz") (cons 23 "meta_fail_len"))
-    ((equal key "pe") (cons 28 "u8Len_nonneg"))
-    ((equal key "macho") (cons 27 "i64Len_nonneg"))
-    ((equal key "snappy") (cons 25 "i64Len_set"))
-    ((equal key "sqlite") (cons 24 "i64Len_set"))
-    (t (cons 0 ""))))
+;; Suites that must keep a fault for every public theorem: the number of theorems and a private lemma that must not count.
+;; Ten more have full coverage today, but the guard's scanner does not accept strings or faults aimed at private lemmas.
+(def- covered-suites () -> (map str (pair i64 str))
+  (map "cbor" (cons 27 "cbor_put_u8_eq")
+       "cose" (cons 30 "put_len")
+       "dns" (cons 27 "dns_get_eq")
+       "flac" (cons 23 "put_i64_len")
+       "http2" (cons 55 "dT")
+       "macho" (cons 27 "i64Len_nonneg")
+       "msgpack" (cons 35 "fuel_succ")
+       "pe" (cons 28 "u8Len_nonneg")
+       "png" (cons 20 "put_i64_len")
+       "quic" (cons 41 "quic_get_eq")
+       "snappy" (cons 25 "i64Len_set")
+       "sqlite" (cons 24 "i64Len_set")
+       "uri" (cons 38 "lB")
+       "wire" (cons 20 "u8Ref_nonneg")
+       "ws" (cons 22 "dpos")
+       "x509" (cons 22 "lB")
+       "xz" (cons 23 "meta_fail_len")))
+
+;; A theorem that is added later without a fault fails the manifest check.
+(def- coverage ((key str)) -> (pair i64 str) (or (get (covered-suites) key) (cons 0 "")))
 
 ;; Only probe validated repo-relative paths. Check every prefix before following the leaf.
 (def- suite-file? ((path str)) -> bool (!fs-ro !try)
@@ -284,7 +298,7 @@
   (if (equal (Entry-env e) "") (Entry-jobs e)
     (let* ((raw (sh/getenv-or (Entry-env e) "")) (n (vm/parse-uint-token raw 0)) (key (Entry-key e)))
       (cond
-        ((or (equal key "ttf") (equal key "bzip2") (fx> (car (coverage key)) 0))
+        ((member key (list "ttf" "bzip2" "xz" "pe" "macho" "snappy" "sqlite"))
          (guard/parse-strict-jobs raw (Entry-jobs e)))
         ((equal raw "") (Entry-jobs e))
         ((member key (list "cose" "multipart" "ssh" "elf" "png" "tar" "zip")) n)
