@@ -310,7 +310,7 @@
       (kcap/emit-knb-shims-obj shim nil)
       (write-file src (harness-c))
       (let* ((b (run (list "build/alien" "--target" "x86-64-none" "--alien-s" "-Os" "--verify-ir" "--file"
-                           "examples/alien_os/unified_x64/capstone_kernel/capstone_kafs_s.aln" "--out-obj" leaf)))
+                           "examples/alien_os/unified_x64/capstone_kernel/capstone_kafs_s.als" "--out-obj" leaf)))
              (l (if (fx= (at b 0) 0)
                   (run (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" src leaf shim "-o" exe)) b))
              (r (if (fx= (at l 0) 0) (run (list exe)) l)))

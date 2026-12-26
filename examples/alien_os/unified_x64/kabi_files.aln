@@ -1,6 +1,6 @@
 ;;; examples/alien_os/unified_x64/kabi_files.aln -- Ring-3 AlienFS service (dom_id = 3) ABI tables: store
 ;;; constants, on-heap state and FSM contexts shared with the Typed Alien-S modules
-;;; capstone_ufiles_{store,mount,rpc,v21}_s.aln, and the C view of the emitted service helpers.
+;;; capstone_ufiles_{store,mount,rpc,v21}_s.als, and the C view of the emitted service helpers.
 
 (module kabi_files
   (import kabi_pins :as p)

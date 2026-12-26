@@ -4,7 +4,7 @@
  *
  * Pure decision gates, struct validation, table scans, reservation/ticket/reply/provenance/policy
  * checks, and non-atomic state transitions live in MIR-verified freestanding Typed Alien-S leaves
- * (capstone_kafs_s.aln, kafs_s_*). This file retains all spinlock acquisition/release, AFS_HELD()
+ * (capstone_kafs_s.als, kafs_s_*). This file retains all spinlock acquisition/release, AFS_HELD()
  * lock-discipline checks, atomic acquire/release/seq_cst fence & Cut-1 operations, and external
  * crypto/IPC/kdev/user-copy hooks. Layouts and prototypes come from kernel_abi.h / kernel_leaves.h.
  *
@@ -18,7 +18,7 @@
 #define AFS_SP_SLICE ((u8 *)g_space_epoch)
 #define AFS_SP_LEN 36
 _Static_assert(sizeof g_space_mut_owner_gen == 32 && AFS_SP_LEN == 36,
-               "store authority slices drifted from capstone_kafs_s.aln");
+               "store authority slices drifted from capstone_kafs_s.als");
 
 #ifdef CAPSTONE_W1_TESTS
 #define AFS_HELD(l)                                                                                \

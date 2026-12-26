@@ -1,7 +1,7 @@
 ;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_auth.aln -- AlienFS Section 2.2 kernel authority test
 ;;; suites 0..17, run under the kernel's own locks against synthetic tickets and a snapshot of the reservation state,
 ;;; for kcapstone_fs_tests.inc. Pure data: ktest_table_emit.aln documents the script language and compiles it into the
-;;; step table that capstone_kt_run_s.aln executes.
+;;; step table that capstone_kt_run_s.als executes.
 
 (module capstone_ktest.capstone_kt_afs_auth
   (export suites)

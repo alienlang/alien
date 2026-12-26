@@ -1,6 +1,6 @@
 /* AlienOS Capstone Wave-1 live 4-vCPU KVM adversarial test runner (included by kcapstone.c).
  * Test logic lives in the capstone_kt_w1.aln script tables run by MIR-verified Typed Alien-S
- * (capstone_kt_run_s.aln); C retains only cross-file helpers, locks/atomics, and single-shot
+ * (capstone_kt_run_s.als); C retains only cross-file helpers, locks/atomics, and single-shot
  * syscall dispatch. */
 
 static u64 test_count_free_locked(i64 kind) {

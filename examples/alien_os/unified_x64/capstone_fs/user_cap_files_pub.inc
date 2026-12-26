@@ -1,6 +1,6 @@
 /* AlienOS Capstone ring-3 AlienFS service: canonical placement, D1 block writer, dual-mirror AOSB
  * publication and compaction. Included only by user_cap_files.c. Driven by Typed Alien-S FSM
- * ufs_pub_step in capstone_ufiles_rpc_s.aln over one compact C effect loop. */
+ * ufs_pub_step in capstone_ufiles_rpc_s.als over one compact C effect loop. */
 
 static struct pub_ctx g_pub;
 #define g_cmp_cids g_pub.cids

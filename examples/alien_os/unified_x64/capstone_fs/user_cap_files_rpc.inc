@@ -1,5 +1,5 @@
 /* AlienOS Capstone ring-3 AlienFS service: RPC handlers. Included only by user_cap_files.c.
- * Driven by MIR-verified Typed Alien-S FSM ufs_rpc_handle_step in capstone_ufiles_rpc_s.aln over
+ * Driven by MIR-verified Typed Alien-S FSM ufs_rpc_handle_step in capstone_ufiles_rpc_s.als over
  * one compact C effect loop. */
 
 static struct rpc_ctx g_rpc;

@@ -2,7 +2,7 @@
  * CAPSTONE_W1_TESTS so release unified.elf carries zero test symbols). All 13 modes (193..200,
  * 208..212, V1 and V2.1), Section 2.2 authority suites, SMP Cut-1 handshakes, wait loops and output
  * banners are the script tables of capstone_kt_afs_{drv,ops,v21,auth,smp}.aln, run by MIR-verified
- * Typed Alien-S (capstone_kt_run_s.aln); this file holds only the compact C effect executor and
+ * Typed Alien-S (capstone_kt_run_s.als); this file holds only the compact C effect executor and
  * spinlock/atomic/HW primitives. */
 
 static u8 g_afs_rep[4096];
