@@ -4,6 +4,13 @@ project(alien_touch C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+# Gradle sets ANDROID_ABI; CMake's built-in Android support sets CMAKE_ANDROID_ARCH_ABI instead.
+if(DEFINED CMAKE_ANDROID_ARCH_ABI AND NOT "${CMAKE_ANDROID_ARCH_ABI}" STREQUAL "")
+    set(AM_ANDROID_ABI "${CMAKE_ANDROID_ARCH_ABI}")
+else()
+    set(AM_ANDROID_ABI "${ANDROID_ABI}")
+endif()
+
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR
         "alien_touch_jni requires a 64-bit ABI (arm64-v8a, x86_64, or 64-bit host Linux); "
@@ -65,12 +72,12 @@ if(AM_NEED_BUILD)
         if(DEFINED ANDROID_PLATFORM_LEVEL AND NOT "${ANDROID_PLATFORM_LEVEL}" STREQUAL "")
             set(AM_ANDROID_API "${ANDROID_PLATFORM_LEVEL}")
         endif()
-        if("${ANDROID_ABI}" STREQUAL "arm64-v8a")
+        if("${AM_ANDROID_ABI}" STREQUAL "arm64-v8a")
             set(AM_JNI_LEAF_TARGET "aarch64-linux-android")
-        elseif("${ANDROID_ABI}" STREQUAL "x86_64")
+        elseif("${AM_ANDROID_ABI}" STREQUAL "x86_64")
             set(AM_JNI_LEAF_TARGET "x86-64-linux-android")
         else()
-            message(FATAL_ERROR "Unsupported 64-bit ANDROID_ABI for am_jni_leaf_s: ${ANDROID_ABI}")
+            message(FATAL_ERROR "Unsupported 64-bit ANDROID_ABI for am_jni_leaf_s: ${AM_ANDROID_ABI}")
         endif()
         list(APPEND AM_JNI_LEAF_EXTRA_FLAGS "--android-api" "${AM_ANDROID_API}")
     else()
@@ -259,6 +266,11 @@ target_compile_options(alien_touch_jni PRIVATE
     -Werror
     -fvisibility=hidden
 )
+
+if(ANDROID AND AM_ANDROID_ABI STREQUAL "arm64-v8a")
+    # The JNI class cache and the runtime busy flag must not import __aarch64_cas* helpers.
+    target_compile_options(alien_touch_jni PRIVATE -mno-outline-atomics)
+endif()
 
 if(ANDROID AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     # Android 15 (SDK 35) 16 KB ELF page-size alignment requirement for 64-bit ABIs.

@@ -183,6 +183,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   phase or lean-step rollback cannot confirm quiescence. The CPU certificate exercises static and
   lean SHM ring parity, DMA ordering, multi-chunk CE, CP/DP gradient routing, and fault rollback.
 - **iOS host feature selection design:** A draft design for leaving unused UIKit host features out of release AOT-only builds, measured feature by feature on a Mac, where a PulseFeed-shaped build drops 29.2% of its code and a missing feature fails the link rather than the user.
+- [AlienTouch](touch.md) Android Java builds cleanly on JDK 21, and its arm64 native code no longer imports
+  outline-atomic helpers. Release 8 targeting keeps every code lint as an error and silences only the warning that
+  release 8 itself is obsolete, while the image loader builds its validated HTTPS URL through `URI` and the JVM
+  allocation probes resolve a thread ID without the deprecated name. The APK and Android Studio builds now pass
+  `-mno-outline-atomics`, and the host leaf suite checks the compiled JNI bridge and the exact native exports of a
+  freestanding AArch64 link instead of scraping Java source lines.
 - The x86-64 compiler binary needs 15% less `.bss` and starts with a 34% smaller
   [init prefix](internals.md#init-prefix-and-static-quote-images). Lazy quote shards now store shared cells once when at
   least 256 cells are shared across shards, small quotes unpack from a packed image instead of 12,000 startup `cons`

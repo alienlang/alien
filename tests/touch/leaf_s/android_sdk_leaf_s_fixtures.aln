@@ -1281,7 +1281,7 @@
         "    v.setScaleX(1f); v.setScaleY(1f);"
         "    com.sun.management.ThreadMXBean mx ="
         "        (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();"
-        "    long tid = Thread.currentThread().getId();"
+        "    long tid = currentThreadId();"
         "    long m0 = mx.getThreadAllocatedBytes(tid), m1 = mx.getThreadAllocatedBytes(tid), ovh = m1 - m0;"
         "    long bestNew = Long.MAX_VALUE, bestOld = Long.MAX_VALUE, minAlloc = Long.MAX_VALUE, sink = 0;"
         "    for (int rep = 0; rep < 8; rep++) {"
