@@ -7,6 +7,8 @@
 (import data.parquet_meta :as m)
 (import data.parquet_delta :as pdel)
 (import data.parquet_pages :as pp)
+(import data.parquet_bytes :as pby)
+(import data.parquet_par :as ppar)
 (import data.parquet_values :as pv)
 (import data.parquet_write :as pw)
 (import data.parquet_dump :as pd)
@@ -16,6 +18,7 @@
 (import dw.column :as dwc)
 (import compress.snappy :as sn)
 (import lz4 :as lz4)
+(import zstd_fse :as zf)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------
@@ -1690,6 +1693,193 @@
          (par-thp-and-decline-ok?)
          budget-ok)))
 
+;; ---------------------------------------------------------------------------
+;; One required PLAIN ZSTD chunk split by page (data.parquet_par)
+;; ---------------------------------------------------------------------------
+
+;; A slice of ent planned entries without pages, for joins whose decoder makes up the values.
+(def- mk-slice ((ent i64)) -> pp/PlainPlan (pp/slice-plan nil ent (fx* 8 ent) 0 (big-budget)))
+
+;; Joins the slices of ents (INT64) decoded by dec and returns the resulting length, or -1 when the join is refused.
+(def- join-len ((ents (list i64)) (dec (fn (pp/PlainPlan) (? pv/Vals))) (ty i64) (cnt i64)) -> i64
+  (match (ppar/stitch-slices (apply vec (map-list ents (lambda ((e i64)) -> pp/PlainPlan (mk-slice e)))) dec ty cnt)
+    (nil -1)
+    (v (pv/vals-count v))))
+
+;; Applies f to every element of xs in order.
+(def- map-list ((xs (list i64)) (f (fn (i64) pp/PlainPlan))) -> (list pp/PlainPlan)
+  (if (null xs) nil (cons (f (car xs)) (map-list (cdr xs) f))))
+
+;; The join refuses entry counts that are too large, too small, zero or negative, unsupported types, empty slices, and
+;; results that are missing, short or of another representation.
+(def- split-join-guards-ok? () -> bool
+  (let* ((i5 (list 3 3 3 3 3)) (e (map))
+         (ints (lambda ((sl pp/PlainPlan)) -> (? pv/Vals) (pv/Ints (i64-vec-make (pp/plainplan-entries sl) 7))))
+         (none (lambda ((sl pp/PlainPlan)) -> (? pv/Vals) nil))
+         (late (lambda ((sl pp/PlainPlan)) -> (? pv/Vals)
+                 (if (fx= (pp/plainplan-entries sl) 4) nil (pv/Ints (i64-vec-make (pp/plainplan-entries sl) 7)))))
+         (short (lambda ((sl pp/PlainPlan)) -> (? pv/Vals) (pv/Ints (i64-vec-make (fx- (pp/plainplan-entries sl) 1) 7))))
+         (long (lambda ((sl pp/PlainPlan)) -> (? pv/Vals) (pv/Ints (i64-vec-make (fx+ (pp/plainplan-entries sl) 1) 7))))
+         (i32s (lambda ((sl pp/PlainPlan)) -> (? pv/Vals) (pv/I32s (i32-vec-make (pp/plainplan-entries sl) 7))))
+         (f64s (lambda ((sl pp/PlainPlan)) -> (? pv/Vals) (pv/Floats (f64-vec-make (pp/plainplan-entries sl) 0.5) e))))
+    (and (ppar/slices-ok? (vec (mk-slice 3) (mk-slice 2)) 5) (not (ppar/slices-ok? (vec (mk-slice 3) (mk-slice 0)) 3))
+         (fx= (join-len i5 ints 2 15) 15) (fx= (join-len i5 i32s 1 15) 15) (fx= (join-len i5 f64s 5 15) 15)
+         (fx= (join-len i5 ints 2 16) -1) (fx= (join-len i5 ints 2 14) -1) (fx= (join-len i5 ints 2 12) -1)
+         (fx= (join-len i5 ints 2 0) -1) (fx= (join-len i5 ints 2 -15) -1) (fx= (join-len nil ints 2 0) -1)
+         (fx= (join-len i5 ints 2 33554432) -1)
+         (fx= (join-len i5 ints 0 15) -1) (fx= (join-len i5 ints 3 15) -1) (fx= (join-len i5 f64s 4 15) -1)
+         (fx= (join-len i5 ints 7 15) -1) (fx= (join-len i5 ints -1 15) -1)
+         (fx= (join-len (list 3 0 3 3 3) ints 2 12) -1) (fx= (join-len (list 3 0 3 3 3) none 2 12) -1)
+         (fx= (join-len (list 9 -3 3 3 3) ints 2 15) -1)
+         (fx= (join-len i5 none 2 15) -1) (fx= (join-len (list 3 3 3 3 4) late 2 16) -1)
+         (fx= (join-len i5 short 2 15) -1) (fx= (join-len i5 long 2 15) -1)
+         (fx= (join-len i5 i32s 2 15) -1) (fx= (join-len i5 ints 1 15) -1) (fx= (join-len i5 ints 5 15) -1)
+         (fx= (join-len i5 ints 6 15) -1))))
+
+;; A segment of cnt entries at base over data with the given offsets.
+(def- mk-seg ((base i64) (cnt i64) (data str) (offs (list i64))) -> pby/Seg
+  (pby/make-seg base cnt data (i64-vec-from-list offs) nil))
+
+;; Byte segments must start at entry 0, follow each other, end at the entry count, and have count + 1 ordered offsets
+;; inside their data; the join renumbers them by chunk entry.
+(def- split-segs-ok? () -> bool
+  (let* ((g0 (mk-seg 0 2 "abcd" (list 0 1 4))) (g2 (mk-seg 2 1 "xy" (list 0 2)))
+         (bad (lambda ((g pby/Seg)) -> bool (not (ppar/segs-full? (vec g) 2))))
+         (dec (lambda ((sl pp/PlainPlan)) -> (? pv/Vals) (pv/Bytes (vec g0 g2)))))
+    (and (ppar/segs-full? (vec g0 g2) 3) (ppar/segs-full? (vec g0) 2)
+         (not (ppar/segs-full? (vec g0 g2) 2)) (not (ppar/segs-full? (vec g0 g2) 4)) (not (ppar/segs-full? (vec g2 g0) 3))
+         (not (ppar/segs-full? (vec) 0)) (not (ppar/segs-full? (vec) 1)) (not (ppar/segs-full? (vec g0) -1))
+         (all-funcall! bad (mk-seg 1 2 "abcd" (list 0 1 4)) (mk-seg 0 2 "abcd" (list 0 1)) (mk-seg 0 2 "abcd" (list 0 1 4 4))
+                           (mk-seg 0 2 "abcd" (list 0 1 5)) (mk-seg 0 2 "abcd" (list 0 3 1)) (mk-seg 0 2 "abcd" (list -1 1 4))
+                           (mk-seg 0 0 "abcd" (list 0)) (mk-seg 0 -1 "abcd" nil))
+         (match (ppar/stitch-slices (vec (mk-slice 3) (mk-slice 3) (mk-slice 3) (mk-slice 3)) dec 6 12)
+           ((pv/Bytes gs) (and (fx= (len gs) 8) (ppar/segs-full? gs 12) (fx= (pby/seg-base (at gs 7)) 11)
+                               (equal (pby/seg-value (at gs 6) 1) "bcd")))
+           (_ nil)))))
+
+;; Value bytes of row i for each physical type: INT32 and INT64 with extremes, DOUBLE with NaN payloads and signed
+;; zeros in several slices, BYTE_ARRAY with empty values.
+(def- split-row ((phys i64) (i i64)) -> str
+  (let ((k (fxand i 16383)))
+    (case phys
+      ((1) (bytes-u32 (cond ((fx= k 5) 2147483648) ((fx= k 6) 4294967295) (t (fx* (fxand i 4095) 1009)))))
+      ((2) (cond ((fx= k 5) (bytes-u64 9223372036854775808)) ((fx= k 6) (bytes-u64 9223372036854775807))
+                 (t (bytes-u64 (fx* (fxand i 4095) 1000003)))))
+      ((5) (bytes-u64 (cond ((fx= k 5) (bits-pay1)) ((fx= k 6) (bits-snan1)) ((fx= k 7) (bits-qneg)) ((fx= k 8) (bits-ninf))
+                            ((fx= k 9) 9223372036854775808) (t (f64->bits (f64+ (f64 (fxand i 4095)) 0.25))))))
+      (else (let ((s (if (fx= (fxand i 7) 3) "" (cat "row-" (str (fxand i 2047)))))) (cat (bytes-u32 (len s)) s))))))
+
+;; Packs the PLAIN values of rows [i, stop).
+(def- split-body ((phys i64) (i i64) (stop i64) (sb !strbuf)) -> str
+  (if (fx>= i stop) (strbuf-to-str sb) (split-body phys (fx+ i 1) stop (strbuf-push-str! sb (split-row phys i)))))
+
+;; Appends np V1 ZSTD pages of pr rows. Page bad (or none for -1) gets a broken frame that only decoding notices when lie
+;; is 0, and otherwise a sound frame whose header claims lie uncompressed bytes.
+(def- split-pages ((phys i64) (pg i64) (np i64) (pr i64) (bad i64) (lie i64) (raw-acc i64) (acc (list str))) -> (pair str i64)
+  (if (fx>= pg np) (cons (bytes-concat (reverse acc)) raw-acc)
+    (let* ((body (split-body phys (fx* pg pr) (fx* (fx+ pg 1) pr) (strbuf-new (fx* pr 12))))
+           (z0 (zf/encode-frame body 0 (len body) 1)) (nz (len z0)) (hit (fx= pg bad))
+           (z (if (and hit (fx= lie 0)) (flip-xor-byte z0 (fx- nz 40)) z0))
+           (h (tc-v1-data-hdr pr 0 (if (and hit (not (fx= lie 0))) lie (len body)) nz)))
+      (split-pages phys (fx+ pg 1) np pr bad lie (fx+ raw-acc (fx+ (len h) (len body))) (cons z (cons h acc))))))
+
+;; A file whose only chunk has np ZSTD pages of pr rows.
+(def- split-file ((phys i64) (np i64) (pr i64) (bad i64)) -> str
+  (let ((pgs (split-pages phys 0 np pr bad 0 0 nil)))
+    (single-col-file phys 6 (fx* np pr) (cdr pgs) (car pgs) -1 4 nil)))
+
+;; Checks that a file splits into at least 4 slices holding all n entries, and that read-parallel equals read entry by
+;; entry, including exact NaN bits. A split byte-array column has a segment per slice.
+(def- split-parity? ((raw str) (phys i64) (n i64)) -> bool
+  (ok-let* ((f (pq/open raw)) (seq-bs (pq/read f)) (par-bs (pq/read-parallel f nil nil (pq/default-limits))))
+    (let ((c (pq/chunk-of f 0 0)))
+      (if (null c) nil
+        (let ((pl (pp/scan-plain-plan raw c (big-budget) (case phys ((1) 4) ((6) 0) (else 8))))
+              (vs (pq/column-values (col-at (car par-bs) 0))))
+          (and (ppar/zstd-split-elig? c) (not (null pl))
+               (let* ((sls (ppar/split-zstd-spans pl phys)) (k (len sls)))
+                 (and (fx>= k 4) (ppar/slices-ok? sls n) (not (ppar/slices-ok? sls (fx+ n 1)))
+                      (match vs ((pv/Bytes gs) (fx= (len gs) k)) (_ t))))
+               (fx= (pv/vals-count vs) n)
+               (equal (pd/dump par-bs) (pd/dump seq-bs))))))))
+
+;; A slice of raw claimed bytes and ent entries without pages.
+(def- raw-slice ((raw i64) (ent i64)) -> pp/PlainPlan (pp/slice-plan nil ent raw 0 (big-budget)))
+
+;; np copies of the ZSTD page sp with raw claimed bytes and ent entries.
+(def- raw-pages ((sp pp/PlainSpan) (np i64) (raw i64) (ent i64) (acc (list pp/PlainSpan))) -> (list pp/PlainSpan)
+  (if (fx= np 0) acc
+    (raw-pages sp (fx- np 1) raw ent (cons (pp/plainspan-with-n (pp/plainspan-with-raw sp raw) ent) acc))))
+
+;; Number of slices for a plan of np such pages that claims tot raw bytes in total; sp is any page of a ZSTD chunk.
+(def- raw-cut ((sp pp/PlainSpan) (np i64) (raw i64) (ent i64) (tot i64)) -> i64
+  (len (ppar/split-zstd-spans (pp/slice-plan (raw-pages sp np raw ent nil) (fx* np ent) tot raw (big-budget)) 2)))
+
+;; Plans whose pages or total claim negative, zero or oversized raw sizes or entry counts give no slices.
+(def- raw-plans-ok? ((file str)) -> bool
+  (ok-let* ((f (pq/open file)))
+    (let* ((c (pq/chunk-of f 0 0)) (pl (if (null c) nil (pp/scan-plain-plan file c (big-budget) 8))))
+      (if (null pl) nil
+        (let ((sp (car (pp/plainplan-spans pl))) (least -1152921504606846976))
+          (and (fx= (raw-cut sp 8 262144 32768 2097152) 8)
+               (fx= (raw-cut sp 8 262144 32768 -1) 0) (fx= (raw-cut sp 8 262144 32768 least) 0)
+               (fx= (raw-cut sp 8 -262144 32768 2097152) 0) (fx= (raw-cut sp 8 least 32768 2097152) 0)
+               (fx= (raw-cut sp 8 0 32768 2097152) 0) (fx= (raw-cut sp 8 2097153 262144 16777224) 0)
+               (fx= (raw-cut sp 8 262144 -1 2097152) 0)))))))
+
+;; Negative, zero and oversized raw sizes, in hand-made plans or in a page header or footer, never reach a split decode:
+;; plans give no slices, joins are refused, and files read exactly as with the sequential reader.
+(def- split-raw-hostile-ok? () -> bool
+  (let* ((ints (lambda ((sl pp/PlainPlan)) -> (? pv/Vals) (pv/Ints (i64-vec-make (pp/plainplan-entries sl) 7))))
+         (joins (lambda ((raw i64)) -> bool
+                  (not (null (ppar/stitch-slices (vec (raw-slice 24 3) (raw-slice raw 3) (raw-slice 24 3) (raw-slice 24 3)) ints 2 12)))))
+         (lies (lambda ((lie i64)) -> bool
+                 (let ((pgs (split-pages 2 0 18 8192 9 lie 0 nil)))
+                   (par-err-parity? (single-col-file 2 6 147456 (cdr pgs) (car pgs) -1 4 nil)))))
+         (pgs (split-pages 2 0 18 8192 -1 0 0 nil))
+         (foot (lambda ((raw i64)) -> bool
+                 (match (pq/open (single-col-file 2 6 147456 raw (car pgs) -1 4 nil))
+                   ((r/Ok f) (ok-let* ((a (pq/read f)) (b (pq/read-parallel f nil nil (pq/default-limits))))
+                               (equal (pd/dump a) (pd/dump b))))
+                   (_ (fx< raw 0))))))
+    (and (raw-plans-ok? (single-col-file 2 6 147456 (cdr pgs) (car pgs) -1 4 nil))
+         (joins 24) (joins 1)
+         (not (joins -1)) (not (joins -4194305)) (not (joins -1152921504606846976)) (not (joins 0))
+         (not (joins 2097153)) (not (joins 1152921504606846975))
+         (all-funcall! lies -1 -65536 -4194305 -2147483648 1 65535 65537 2147483647)
+         (all-funcall! foot -1 -4194305 -1152921504606846976 0 1152921504606846975))))
+
+;; Cuts sls into waves from slice lo; returns the wave count when each wave has a slice, at most 4 slices come first,
+;; and no wave holds more than cap decoded bytes (8 MiB when it has at most 4 slices), else -1.
+(def- waves-in ((sls (vec pp/PlainPlan)) (ty i64) (size i64) (cap i64) (lo i64) (acc i64)) -> i64
+  (if (fx>= lo (len sls)) (if (fx= lo (len sls)) acc -1)
+    (let* ((hi (ppar/wave-end sls ty lo)) (k (fx- hi lo)))
+      (if (or (fx< k 1) (and (fx= lo 0) (fx> k 4)) (fx> (fx* k size) (if (fx> k 4) cap 8388608))) -1
+        (waves-in sls ty size cap hi (fx+ acc 1))))))
+
+;; Waves are bounded by decoded bytes, not by slice count: 4 MiB for numbers beyond 4 slices, and 8 MiB otherwise, with
+;; the offsets of byte arrays counted.
+(def- split-waves-ok? () -> bool
+  (and (fx= (waves-in (vec-make 80 (raw-slice 262144 32768)) 2 262144 4194304 0 0) 6)
+       (fx= (waves-in (vec-make 9 (raw-slice 2097152 262144)) 2 2097152 4194304 0 0) 3)
+       (fx= (waves-in (vec-make 24 (raw-slice 786432 98304)) 5 786432 4194304 0 0) 5)
+       (fx= (waves-in (vec-make 24 (raw-slice 786432 32768)) 6 1048576 8388608 0 0) 4)
+       (fx= (waves-in (vec-make 9 (raw-slice 1048576 131072)) 6 2097152 8388608 0 0) 3)
+       (fx= (waves-in (vec-make 5 (raw-slice 8 1)) 1 8 4194304 0 0) 2)))
+
+;; Every supported type splits and matches the sequential reader; a corrupt first, middle or last page and exhausted
+;; limits give its exact error.
+(def- zstd-split-ok? () -> bool
+  (let* ((i64-raw (split-file 2 18 8192 -1)) (few (mk-lim 1073741824 17 268435456)) (small (mk-lim 1300000 1048576 268435456)))
+    (and (split-parity? i64-raw 2 147456) (split-parity? (split-file 1 20 16384 -1) 1 327680)
+         (split-parity? (split-file 5 18 8192 -1) 5 147456) (split-parity? (split-file 6 20 8192 -1) 6 163840)
+         (all-call! par-err-parity? (split-file 2 18 8192 0) (split-file 2 18 8192 9) (split-file 5 18 8192 17)
+                                    (split-file 6 20 8192 19))
+         (ok-let* ((f (pq/open i64-raw)))
+           (and (r/err-p (pq/read-parallel f nil nil few)) (r/err-p (pq/read-parallel f nil nil small))
+                (equal (pq/read-parallel f nil nil few) (pq/read-limited f nil nil few))
+                (equal (pq/read-parallel f nil nil small) (pq/read-limited f nil nil small)))))))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (let* ((flat (read-file "tests/data/parquet/flat_plain_v1.parquet"))
@@ -1730,4 +1920,9 @@
       (:check (and (distinct-multichunk-bytes-ok? 1) (distinct-multichunk-bytes-ok? 7)) "FAIL: distinct multi-chunk compressed BYTE_ARRAY")
       (:check (dict-eof-and-dw-pins-ok?) "FAIL: dict EOF, non-12 OOB, dn=4097, RLE nz, lane-7/15, DW I32s/DwBool")
       (:check (multi-rg-slab-ok?) "FAIL: multi-RG >=12 MiB slab (PLAIN/SNAPPY/LZ4_RAW, reversed groups, NaN, limits, corrupt RG1)")
-      (:check (par-leaf-slab-ok?) "FAIL: raw-leaf parallel slab path (INT64/INT32, codecs 0/1/7, nj=5/8, projection, fallbacks)"))))
+      (:check (par-leaf-slab-ok?) "FAIL: raw-leaf parallel slab path (INT64/INT32, codecs 0/1/7, nj=5/8, projection, fallbacks)")
+      (:check (split-join-guards-ok?) "FAIL: ZSTD page-slice join must refuse wrong counts, types and results")
+      (:check (split-segs-ok?) "FAIL: ZSTD page-slice join byte segments")
+      (:check (split-raw-hostile-ok?) "FAIL: negative, zero or oversized raw sizes must not reach a split decode")
+      (:check (split-waves-ok?) "FAIL: ZSTD page-slice waves must be bounded by decoded bytes")
+      (:check (zstd-split-ok?) "FAIL: single ZSTD chunk split by page differs from read"))))

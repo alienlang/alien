@@ -1,12 +1,20 @@
 ;; regress: modes=o1,o2,gc64k,a64
-;; Check normal cold startup. Re-run the native binary under `ulimit -v 120000`
+;; Check normal cold startup. Re-run the native binary under `ulimit -v 80000`
 ;; on an unrestricted-affinity host: --raw --call main must print
-;; first:err:Thread spawn/pool error and exit zero, not lose its xa-try handler.
+;; first:err:Thread spawn/pool error and exit zero, not lose its xa-try handler,
+;; because a failed mapping during startup still raises. Under
+;; `prlimit --nproc=1:1` with ALIEN_POOL_MAX_WORKERS=8 it must instead print
+;; first:ok: the system refuses every worker thread, so the pool stays empty
+;; and pmap, pmap-vec and futures run on the calling thread.
 
-;; Call a parallel primitive before any other use of the pool and catch startup errors.
+;; Call a parallel primitive before any other use of the pool and catch startup errors, then
+;; check that later parallel calls still return their values with whatever pool startup left.
 (def main () -> str (!actors !try)
   (let ((r (xa-try (lambda () (pmap (lambda ((i i64)) (+ i 1)) (list 1 2 3 4))))))
     (cond
       ((eq (at r 0) 'err) (cat "first:err:" (at r 1)))
-      ((equal (at r 1) (list 2 3 4 5)) "first:ok")
+      ((and (equal (at r 1) (list 2 3 4 5))
+            (equal (pmap-vec (lambda ((i i64)) -> i64 (fx* i 3)) (vec 1 2 3 4 5 6 7 8))
+                   (vec 3 6 9 12 15 18 21 24))
+            (fx= (force (future 41)) 41)) "first:ok")
       (t "first:bad-result"))))

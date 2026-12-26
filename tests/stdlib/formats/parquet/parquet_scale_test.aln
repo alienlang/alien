@@ -1,13 +1,16 @@
 ;;; parquet scale and bomb guards: decompression, Thrift and level bombs must fail fast and cleanly, a
 ;;; 200k-row file written by parquet_write must decode within a generous time budget (best of five runs, more
 ;;; than 3x headroom over the measured time on the reference host), and encoder outputs past the 64 MiB string
-;;; limit must be refused with an Err. Run natively, not under emulation.
+;;; limit must be refused with an Err. Run natively, not under emulation. main-capped decodes single
+;;; ZSTD chunks of 19 to 28 MB and belongs under a small heap cap with --gc-size 65536. main-threads belongs in a fresh
+;;; process with ALIEN_POOL_MAX_WORKERS=8.
 (import data.parquet :as pq)
 (import data.parquet_write :as pw)
 (import data.parquet_bits :as b)
 (import compress.snappy :as s)
 (import data.thrift_compact :as c)
 (import data.columnar_wire :as w)
+(import zstd_fse :as zf)
 (import result :as r)
 
 ;; Repeats a byte string n times.
@@ -121,6 +124,101 @@
          (t0 (hybrid-best v0 6 5 999999999999))
          (t1 (hybrid-best v1 6 5 999999999999)))
     (and (fx> t0 0) (fx> t1 0) (fx<= t1 (fx* t0 3)))))
+
+;; Value of row i of a capped-heap BYTE_ARRAY column: 100 to 106 bytes.
+(def- capped-str ((i i64)) -> str
+  (cat "a value long enough that its bytes, not its eight-byte offset, make up most of the decoded column: " (str (fx* i 977))))
+
+;; PLAIN rows [i, stop) of a capped-heap file: INT64 (ty 2) or BYTE_ARRAY (ty 6).
+(def- capped-body ((ty i64) (i i64) (stop i64) (sb !strbuf)) -> str
+  (if (fx>= i stop) (strbuf-to-str sb)
+    (let (((sb1 !strbuf) (if (fx= ty 2) (strbuf-push-u64! sb (fx* i 977))
+                           (let ((v (capped-str i))) (strbuf-push-str! (strbuf-push-u32! sb (len v)) v)))))
+      (capped-body ty (fx+ i 1) stop sb1))))
+
+;; Encodes a Thrift struct, "" on failure.
+(def- enc ((x c/Compact)) -> str (match (c/encode x) ((r/Ok s) s) (_ "")))
+
+;; Appends pages [pg, np) of pr required PLAIN rows, one ZSTD frame each; returns (chunk bytes . inflated size).
+(def- capped-pages ((ty i64) (pr i64) (pg i64) (np i64) (raw i64) (acc (list str))) -> (pair str i64)
+  (if (fx>= pg np) (cons (bytes-concat (reverse acc)) raw)
+    (let* ((body (capped-body ty (fx* pg pr) (fx* (fx+ pg 1) pr) (strbuf-new (fx* pr 8)))) (n (len body))
+           (z (zf/encode-frame body 0 n 1))
+           (dph (c/Fields (put (put (put (put (map) 1 (c/Number 5 pr)) 2 (c/Number 5 0)) 3 (c/Number 5 3)) 4 (c/Number 5 3))))
+           (h (enc (c/Fields (put (put (put (put (map) 1 (c/Number 5 0)) 2 (c/Number 5 n)) 3 (c/Number 5 (len z))) 5 dph)))))
+      (capped-pages ty pr (fx+ pg 1) np (fx+ raw (fx+ (len h) n)) (cons z (cons h acc))))))
+
+;; A file with one row group and one required column of physical type ty in np ZSTD pages of pr rows.
+(def- capped-file ((ty i64) (np i64) (pr i64)) -> str
+  (let* ((pgs (capped-pages ty pr 0 np 0 nil)) (pg (car pgs)) (n (fx* np pr))
+         (cm (put (put (put (put (put (put (put (put (map) 1 (c/Number 5 ty)) 2 (c/Seq 9 5 (list (c/Number 5 0) (c/Number 5 3))))
+                                      3 (c/Seq 9 8 (list (c/Binary "c")))) 4 (c/Number 5 6)) 5 (c/Number 6 n))
+                            6 (c/Number 6 (cdr pgs))) 7 (c/Number 6 (len pg))) 9 (c/Number 6 4)))
+         (cc (c/Fields (put (put (map) 2 (c/Number 6 4)) 3 (c/Fields cm))))
+         (rg (c/Fields (put (put (put (map) 1 (c/Seq 9 12 (list cc))) 2 (c/Number 6 (cdr pgs))) 3 (c/Number 6 n))))
+         (root (c/Fields (put (put (map) 4 (c/Binary "schema")) 5 (c/Number 5 1))))
+         (leaf (c/Fields (put (put (put (map) 1 (c/Number 5 ty)) 3 (c/Number 5 0)) 4 (c/Binary "c"))))
+         (foot (enc (c/Fields (put (put (put (put (map) 1 (c/Number 5 1)) 2 (c/Seq 9 12 (list root leaf))) 3 (c/Number 6 n))
+                                   4 (c/Seq 9 12 (list rg)))))))
+    (bytes-concat (list "PAR1" pg foot (bytes-u32 (len foot)) "PAR1"))))
+
+;; Counts the entries of the only column that hold their expected value.
+(def- capped-right ((col pq/Column) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (capped-right col (fx+ i 1) n
+                  (if (if (fx= (pq/column-type col) 2) (= (pq/column-int col i) (fx* i 977))
+                        (equal (pq/column-bytes col i) (capped-str i)))
+                    (fx+ acc 1) acc))))
+
+;; Decodes the file and returns the number of right values, or -1 on an error.
+(def- capped-decode ((f pq/File) (par bool)) -> i64
+  (match (if par (pq/read-parallel f nil nil (pq/default-limits)) (pq/read-limited f nil nil (pq/default-limits)))
+    ((r/Ok bs) (let ((col (at (pq/batch-columns (car bs)) 0))) (capped-right col 0 (pq/column-count col) 0)))
+    (_ -1)))
+
+;; True when a file of np pages of pr rows decodes with read-limited and then read-parallel in the current heap.
+(def- capped-ok? ((ty i64) (np i64) (pr i64)) -> bool
+  (match (pq/open (capped-file ty np pr))
+    ((r/Ok f) (and (fx= (capped-decode f nil) (fx* np pr)) (fx= (capped-decode f t) (fx* np pr))))
+    (_ nil)))
+
+;; Single ZSTD chunks must decode in a small heap, where the page slices of read-parallel may not all stay live beside
+;; the joined column: INT64 as 22.4 MB in 160 KB pages, 28.3 MB in 1 MiB pages and 18.9 MB in 2 MiB pages (the largest
+;; that split), and 19 MB of BYTE_ARRAY in 1 MiB pages.
+(def main-capped () -> str
+  (cond ((not (capped-ok? 2 140 20000)) "FAIL: capped heap, small INT64 pages")
+        ((not (capped-ok? 2 27 131072)) "FAIL: capped heap, 1 MiB INT64 pages")
+        ((not (capped-ok? 2 9 262144)) "FAIL: capped heap, 2 MiB INT64 pages")
+        ((not (capped-ok? 6 18 10000)) "FAIL: capped heap, BYTE_ARRAY")
+        (t "PARQUET_CAPPED_OK")))
+
+;; Text after label on its line of /proc/self/status, "" when missing.
+(def- proc-status ((label str)) -> str !fs-ro
+  (let* ((st (read-file "/proc/self/status")) (i (string-find st label 0)))
+    (if (fx< i 0) "" (let ((a (fx+ i (fx+ (len label) 1)))) (substring st a (string-find st "\n" a))))))
+
+;; Thread count of the process after a read-parallel call that must return n right values.
+(def- threads-after ((ty i64) (np i64) (pr i64)) -> str !fs-ro
+  (match (pq/open (capped-file ty np pr))
+    ((r/Ok f) (if (fx= (capped-decode f t) (fx* np pr)) (proc-status "Threads:") "wrong values"))
+    (_ "bad file")))
+
+;; The decimal count s holds, or -1 when s is empty, longer than 9 digits or not all digits.
+(def- count-of ((s str) (i i64) (acc i64)) -> i64
+  (cond ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
+        ((fx>= i (len s)) acc)
+        (t (let ((d (fx- (byte s i) 48)))
+             (if (and (fx>= d 0) (fx<= d 9)) (count-of s (fx+ i 1) (fx+ (fx* acc 10) d)) -1)))))
+
+;; A single chunk that is not split must start no thread: 800 KB of small pages, one page, three pages, and pages above
+;; 2 MiB. A split chunk then shows a real thread count above 1, which shows that the count works, unless only one CPU
+;; is allowed; either way it must still decode correctly, so an error string never passes.
+(def main-threads () -> str !fs-ro
+  (let* ((none (list (threads-after 2 5 20000) (threads-after 2 1 200000) (threads-after 6 3 9000) (threads-after 2 4 262145)))
+         (cpus (proc-status "Cpus_allowed_list:")) (one (and (fx< (string-find cpus "-" 0) 0) (fx< (string-find cpus "," 0) 0)))
+         (some (threads-after 2 9 20000)) (n (count-of some 0 0)))
+    (if (and (equal none (list "1" "1" "1" "1")) (if one (fx= n 1) (fx> n 1))) "PARQUET_THREADS_OK"
+      (cat "FAIL: threads without a split " (str none) ", with one " some))))
 
 ;; Writes a snappy and an uncompressed 200k-row file, then gates decode time and bomb rejection time.
 (def main () -> str !io

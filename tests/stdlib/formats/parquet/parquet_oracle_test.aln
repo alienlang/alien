@@ -347,6 +347,16 @@ def gen(OUT):
             made.append(write(\"codec_\" + codec.lower(), flat_table(50, \"random\"), compression=codec))
         except Exception as ex:
             print(\"skip\", codec, ex, file=sys.stderr)
+    # Single required ZSTD chunks above 1 MiB, which read-parallel splits by page.
+    m = 170000
+    big = {\"i64\": pa.array([(i * 1000003) % 9999991 if i % 5000 else -2 ** 63 + i for i in range(m)], pa.int64()),
+           \"i32\": pa.array([(i * 7919) % 65521 if i % 5000 else -2 ** 31 for i in range(m * 2)], pa.int32()),
+           \"f64\": pa.array(np.array([(i % 4001) * 0.25 if i % 5000 else -0.0 for i in range(m)] + edge_doubles(n), np.float64)),
+           \"bin\": pa.array([b\"\" if i % 7 == 0 else b\"key-%d\" % (i * 31 % 9973) for i in range(m)], pa.binary())}
+    for k, a in big.items():
+        for ver in [\"1.0\", \"2.0\"]:
+            made.append(write(\"split_%s_v%s\" % (k, ver[0]), pa.table({k: a}, schema=pa.schema([pa.field(k, a.type, False)])),
+                              compression=\"ZSTD\", use_dictionary=False, data_page_version=ver))
     print(chr(10).join(made))
 
 
@@ -367,11 +377,16 @@ if __name__ == \"__main__\":
   (let ((e (sh/getenv "ALIEN_PYTHON_BIN")))
     (if (and (stringp e) (fx> (len e) 0)) e (sh/which "python3"))))
 
-;; Decodes a file with parquet and returns its canonical dump, or an ALIEN-ERROR line.
+;; Decodes a file with parquet and returns its canonical dump, or an ALIEN-ERROR line. read-parallel must agree.
 (def- our-dump ((bytes str)) -> str
   (match (pq/open bytes)
     ((r/Err e) (cat "ALIEN-ERROR " e))
-    ((r/Ok f) (match (pq/read f) ((r/Err e) (cat "ALIEN-ERROR " e)) ((r/Ok bs) (pd/dump bs))))))
+    ((r/Ok f) (match (pq/read f)
+                ((r/Err e) (cat "ALIEN-ERROR " e))
+                ((r/Ok bs) (let ((d (pd/dump bs)))
+                             (match (pq/read-parallel f nil nil (pq/default-limits))
+                               ((r/Ok ps) (if (equal (pd/dump ps) d) d "ALIEN-ERROR read-parallel differs from read"))
+                               ((r/Err e) (cat "ALIEN-ERROR read-parallel: " e)))))))))
 
 ;; Splits the dumper's output into (path . text) pairs at "=== <path>" lines.
 (def- split-dumps ((out str) (p i64) (acc (list (pair str str)))) -> (list (pair str str))

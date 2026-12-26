@@ -21,7 +21,8 @@
           SnappyPlain snappyplain-buf snappyplain-entries snappyplain-raw-tot snappyplain-budget try-snappy-plain-chunk
           PlainSpan plainspan-q plainspan-e plainspan-raw plainspan-n plainspan-boff plainspan-codec plainspan-comp
           PlainPlan plainplan-spans plainplan-entries plainplan-raw-tot plainplan-max-raw plainplan-budget
-          scan-plain-plan scan-plain-list scan-col-slab decompress-plain-span
+          scan-plain-plan scan-plain-list scan-col-slab decompress-plain-span plainspan-with-boff
+          plainspan-with-raw plainspan-with-n slice-plan
           scan-chunk fill-levels levels-scan-ok? codec-name)
   (import macros :only (let-result))
 
@@ -296,6 +297,10 @@
 
   ;; Validated chunk-wide required PLAIN page plan (supports UNCOMPRESSED, SNAPPY, ZSTD, and LZ4_RAW).
   (struct PlainPlan (spans (list PlainSpan)) (entries i64) (raw-tot i64) (max-raw i64) (budget Budget))
+
+  ;; A plan for the consecutive pages spans of a larger plan: ent entries, raw bytes, largest compressed page mx.
+  (def slice-plan ((spans (list PlainSpan)) (ent i64) (raw i64) (mx i64) (bg Budget)) -> PlainPlan
+    (make-plainplan spans ent raw mx bg))
 
   ;; Reads an unsigned Thrift Compact varint (at most 5 bytes, value < 2^32) from s[p..end); returns (next-p, val) or (-1, 0).
   (def- tc-uvar ((s str) (p i64) (end i64) (sh i64) (acc i64)) -> (values i64 i64)
