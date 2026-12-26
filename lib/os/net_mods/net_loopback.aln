@@ -777,8 +777,8 @@
                   (u64< (u64- n# 1) 65536)
                   (u64<= (i64-vec-ref ,v 1) (u64- 65536 n#))
                   (u64<= (i64-vec-ref ,v 6) (u64- 1152921504606846975 n#))
-                  (u64= (u64-shr (i64-vec-ref ,req 1) 52) 0)
-                  (u64= (i64-vec-ref ,req 0) (i64-vec-ref ,v 7)))
+                  (u64= (u64-or (u64-shr (i64-vec-ref ,req 1) 52)
+                                (u64-xor (i64-vec-ref ,req 0) (i64-vec-ref ,v 7))) 0))
            (let (((,st1 !i64-vec) (i64-vec-set ,v 6 (u64->i64 (u64+ (i64-vec-ref ,v 6) n#))))) ,ok)
            ,slow))))
 
