@@ -5784,8 +5784,7 @@ def vPatchPutOpIds (handler : Tok) : Tok × Tok :=
   (computeOpId [r1, r2] r1, computeOpId [r1, r2] r2)
 end VectorHelpers
 end AlienWebWave7Safety
--- Capacity vectors reduce byte lists of up to 2,000 elements in the kernel.
-set_option maxRecDepth 8192
+-- Capacity vectors reduce byte lists of up to 2,000 elements, so they use `decide +kernel`.
 -- BEGIN GENERATED W7 VECTORS
 theorem vec_1 : AlienWebWave7Safety.VectorHelpers.vEligible AlienWebWave7Safety.BreachCompressionSoundness.Policy.publicRoute 64 4096 true false false false false false false false AlienWebWave7Safety.BreachCompressionSoundness.Meth.mGet false false false true 1024 = false := by decide
 theorem vec_2 : AlienWebWave7Safety.VectorHelpers.vEligible AlienWebWave7Safety.BreachCompressionSoundness.Policy.publicRoute 64 4096 false true false false false false false false AlienWebWave7Safety.BreachCompressionSoundness.Meth.mGet false false false true 1024 = false := by decide
@@ -5870,11 +5869,11 @@ theorem vec_80 : AlienWebWave7Safety.VectorHelpers.vShapeMediaOk false AlienWebW
 theorem vec_81 : AlienWebWave7Safety.VectorHelpers.vShapeMediaOk false AlienWebWave7Safety.OpenApiSecretExclusionSoundness.HttpMeth.hGet 204 [] AlienWebWave7Safety.OpenApiSecretExclusionSoundness.OaRespShape.shapeNone = true := by decide
 theorem vec_82 : AlienWebWave7Safety.VectorHelpers.vShapeMediaOk true AlienWebWave7Safety.OpenApiSecretExclusionSoundness.HttpMeth.hGet 200 ['T', 'e', 'x', 't', '/', 'H', 'T', 'M', 'L', ';', ' ', 'c', 'h', 'a', 'r', 's', 'e', 't', '=', 'u', 't', 'f', '-', '8'] AlienWebWave7Safety.OpenApiSecretExclusionSoundness.OaRespShape.html = true := by decide
 theorem vec_83 : AlienWebWave7Safety.VectorHelpers.vCacheEvictBounds 1 32 = (1, 216) := by decide
-theorem vec_84 : AlienWebWave7Safety.VectorHelpers.vCacheEvictBounds 4 2000 = (1, 2184) := by decide
+theorem vec_84 : AlienWebWave7Safety.VectorHelpers.vCacheEvictBounds 4 2000 = (1, 2184) := by decide +kernel
 theorem vec_85 : AlienWebWave7Safety.VectorHelpers.vCacheEvictBounds 4 32 = (2, 264) := by decide
-theorem vec_86 : AlienWebWave7Safety.VectorHelpers.vGhostTooBig 4096 465 = 0 := by decide
-theorem vec_87 : AlienWebWave7Safety.VectorHelpers.vGhostTooBig 4096 464 = 1 := by decide
-theorem vec_88 : AlienWebWave7Safety.VectorHelpers.vGhostTooBig 8192 465 = 1 := by decide
+theorem vec_86 : AlienWebWave7Safety.VectorHelpers.vGhostTooBig 4096 465 = 0 := by decide +kernel
+theorem vec_87 : AlienWebWave7Safety.VectorHelpers.vGhostTooBig 4096 464 = 1 := by decide +kernel
+theorem vec_88 : AlienWebWave7Safety.VectorHelpers.vGhostTooBig 8192 465 = 1 := by decide +kernel
 theorem vec_89 : AlienWebWave7Safety.VectorHelpers.vEligible AlienWebWave7Safety.BreachCompressionSoundness.Policy.publicRoute 64 4096 false false true false false false false false AlienWebWave7Safety.BreachCompressionSoundness.Meth.mGet false false false true 1024 = false := by decide
 theorem vec_90 : AlienWebWave7Safety.VectorHelpers.vEligible AlienWebWave7Safety.BreachCompressionSoundness.Policy.explicitNoSecrets 64 4096 false false true false false false false false AlienWebWave7Safety.BreachCompressionSoundness.Meth.mGet false false false true 1024 = false := by decide
 theorem vec_91 : AlienWebWave7Safety.VectorHelpers.vEligible AlienWebWave7Safety.BreachCompressionSoundness.Policy.publicRoute 64 4096 false false false false false false true false AlienWebWave7Safety.BreachCompressionSoundness.Meth.mGet false false false true 1024 = false := by decide

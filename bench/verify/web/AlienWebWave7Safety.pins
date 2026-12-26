@@ -5,4 +5,4 @@
 
 (w7-pin
   (lean-version "4.36.0")
-  (prefix-sha256 "03d410cae46ae431f67e5b7a7f0ecfb024d6ac6485b8d8b990faa6e471edd9e0"))
+  (prefix-sha256 "436f77ea1074b98c3ae95a0e0007f9df6f4c39ff87e4fd6a7788504f12be079d"))

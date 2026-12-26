@@ -146,11 +146,11 @@
   ;; Two puts into an initially empty cache. 83 hits only the count cap,
   ;; 84 hits only the byte cap, and 85 hits neither.
   (vec 83 w3-cache-evict-bounds (1 32) (1 216))
-  (vec 84 w3-cache-evict-bounds (4 2000) (1 2184))
+  (vec 84 w3-cache-evict-bounds (4 2000) (1 2184) kernel)
   (vec 85 w3-cache-evict-bounds (4 32) (2 264))
-  (vec 86 w3-ghost-too-big (4096 465) 0)
-  (vec 87 w3-ghost-too-big (4096 464) 1)
-  (vec 88 w3-ghost-too-big (8192 465) 1)
+  (vec 86 w3-ghost-too-big (4096 465) 0 kernel)
+  (vec 87 w3-ghost-too-big (4096 464) 1 kernel)
+  (vec 88 w3-ghost-too-big (8192 465) 1 kernel)
 
   ;; =========================================================================
   ;; Appended W7-M1 coverage: proxyAuth (Tier 1 floor) and ccNoStore (Tier 2)
