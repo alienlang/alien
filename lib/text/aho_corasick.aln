@@ -90,7 +90,7 @@
       (roots tree (fx+ i 1) end (i32-vec-set out (tr/label tree i) i))))
 
   ;; Each link triplet stores failure, longest terminal suffix (not self), and total output multiplicity.
-  (def- sparse-step ((tree tr/Trie) (links i32-vec) (root i32-vec) (node i64) (b i64)) -> i64
+  (def- sparse-step ((tree tr/Trie) (links &i32-vec) (root i32-vec) (node i64) (b i64)) -> i64
     (if (fx= node 0) (i32-vec-ref root b)
       (let ((next (tr/child tree node b)))
         (if (fx> next 0) next (sparse-step tree links root (i32-vec-ref links (fx* node 3)) b)))))
@@ -105,19 +105,12 @@
            ((b !i32-vec) (i32-vec-set a (fx+ slot 1) suffix)))
       (i32-vec-set b (fx+ slot 2) count)))
 
-  ;; Fallback search finding the failure target for byte b without consuming links.
-  (def- find-fail ((tree tr/Trie) (root i32-vec) (state i64) (b i64) (links &i32-vec)) -> i64
-    (if (fx= state 0) (i32-vec-ref root b)
-      (let ((next (tr/child tree state b)))
-        (if (fx> next 0) next
-          (find-fail tree root (i32-vec-ref links (fx* state 3)) b links)))))
-
   ;; BFS visits each failure target earlier than its referencing state and never stores self-links.
   (def- link-all ((tree tr/Trie) (xs (vec (pair str (list i64)))) (root i32-vec) (node i64) (n i64)
                     (links !i32-vec)) -> i32-vec
     (if (fx= node n) links
       (let* ((p (tr/parent tree node))
-             (fail (if (fx= p 0) 0 (find-fail tree root (i32-vec-ref links (fx* p 3)) (tr/label tree node) links))))
+             (fail (if (fx= p 0) 0 (sparse-step tree links root (i32-vec-ref links (fx* p 3)) (tr/label tree node)))))
         (link-all tree xs root (fx+ node 1) n (record-link tree xs node fail links)))))
 
   ;; Assigns dense codes 0..w-1 to active edge bytes (-1 for inactive) and stores width w in lane 256.
@@ -160,11 +153,11 @@
     `(let ((w# ,w))
        (fxand (fxshr (fx* (fxxor w# (fxshr w# 13)) 132721789) 16) 65535)))
 
-  ;; Finds the minimum byte length across distinct nonempty patterns in xs.
-  (def- min-pat-len ((xs (vec (pair str (list i64)))) (i i64) (best i64)) -> i64
+  ;; Finds an extreme byte length across distinct nonempty patterns in xs.
+  (def- pat-len-extreme ((xs (vec (pair str (list i64)))) (i i64) (best i64) (lo bool)) -> i64
     (if (fx>= i (len xs)) best
       (let ((k (len (car (at xs i)))))
-        (min-pat-len xs (fx+ i 1) (if (fx< k best) k best)))))
+        (pat-len-extreme xs (fx+ i 1) (if (if lo (fx< k best) (fx> k best)) k best) lo))))
 
   ;; Reads a 5-byte little-endian word at p[off..off+5) safely even at the end of a 5+ byte string.
   (defmacro read-u40 (p off)
@@ -182,11 +175,6 @@
     (if (fx< i 0) bits
       (let* ((p (car (at xs i))) (n (len p)))
         (wm-fill-bits (wm-fill-windows bits p (fx- n wl) (fx- n 5)) xs (fx- i 1) wl))))
-
-  ;; Counts set bits in bits[0..n) to reject dense bitmaps.
-  ;; @opt-hot
-  (def- wm-popcnt ((bits &u8-vec) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (wm-popcnt bits (fx+ i 1) n (fx+ acc (i64-popcnt (u8-vec-ref bits i))))))
 
   ;; Finds predecessor slot in bucket chain cur for descending length pl; returns -1 for head (bkt stride 3: next, tw, len).
   (def- wm-find-prev ((cur i64) (prev i64) (pl i64) (bkt &i32-vec)) -> i64
@@ -221,6 +209,7 @@
                 (wm-build-chains xs (fx- i 1) ml2 bs1 bl1 head (i32-vec-set b2 po i)))))))))
 
   ;; Builds stride-S 5-gram bitmap prefilter when 4 <= patterns <= 8192, min_len >= 6, and remaining limits permit 533 KiB.
+  ;; The window cap wl - 4 <= 32768 / m bounds set bitmap bits by 32768, so no density scan of the bitmap is needed.
   (def- build-wm ((xs (vec (pair str (list i64)))) (l lim/AutomataLimits) (used-lanes i64)) -> (? Wm)
     (let* ((m (len xs))
            (total-lanes (fx+ used-lanes (fx+ 65539 (fx* m 3)))))
@@ -228,14 +217,16 @@
               (fx> total-lanes (lim/automatalimits-lanes l))
               (fx> (fx+ 270336 (fxshl total-lanes 2)) (lim/automatalimits-bytes l)))
         nil
-        (let ((ml (min-pat-len xs 0 2147483647)))
-          (if (fx< ml 6) nil
-            (let* ((q (fx/ 32768 m)) (cap-wl (fx+ 4 (if (fx< q 2) 2 q)))
-                   (wl (if (fx< ml cap-wl) ml cap-wl)) (m1 (fx- m 1))
-                   ((wbits !u8-vec) (wm-fill-bits (u8-vec-make 270336 0) xs m1 wl)))
-              (if (fx> (wm-popcnt wbits 0 262144 0) 65536) nil
-                (let (((hd !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 65539 -1) 65536 ml) 65537 (fx- wl 4))))
-                  (wm-build-chains xs m1 0 wbits (u8-vec-make 65536 0) hd (i32-vec-make (fx* m 3) -1))))))))))
+        (let ((ml (pat-len-extreme xs 0 2147483647 t)))
+          (if (fx< ml 6)
+            nil
+            (let* ((q (fx/ 32768 m))
+                   (cap-wl (fx+ 4 (if (fx< q 2) 2 q)))
+                   (wl (if (fx< ml cap-wl) ml cap-wl))
+                   (m1 (fx- m 1))
+                   ((wbits !u8-vec) (wm-fill-bits (u8-vec-make 270336 0) xs m1 wl))
+                   ((hd !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 65539 -1) 65536 ml) 65537 (fx- wl 4))))
+              (wm-build-chains xs m1 0 wbits (u8-vec-make 65536 0) hd (i32-vec-make (fx* m 3) -1))))))))
 
   ;; Uses a dense table whenever active cells n * w fit both the caller's cap and the fixed space heuristic.
   (def- compile-machine ((xs (vec (pair str (list i64)))) (l lim/AutomataLimits) (use-wm bool)) -> (res/Result Machine str)
@@ -279,6 +270,7 @@
        (u64-and (u64-not (u64-or (u64+ (u64-and x# lo#) lo#) x#)) (u64 9259542123273814144))))
 
   ;; Finds the only root byte, using paired word loads on long gaps and never crossing the scan range.
+  ;; @opt-hot
   (def- skip-prefix ((s str) (i i64) (end i64) (prefix i64)) -> i64
     (let ((key (u64* (u64 prefix) (u64 72340172838076673))))
       (cond
@@ -329,37 +321,33 @@
               (advance-dense dfa code s end (fx+ i 1) next)
               (fxor (fxshl (fx- -1 next) 27) (fx+ i 1))))))))
 
-  ;; Inline dense counter: never leaves the loop on hits and skips DFA loads on inactive bytes.
-  (def- count-dense ((dfa i32-vec) (code i32-vec) (links i32-vec) (w i64) (s str) (end i64)
-                     (i i64) (row i64) (acc i64)) -> i64
+  ;; Inline dense counter: never leaves the loop on hits, skips DFA loads on inactive
+  ;; bytes, and stops once acc passes lim (exact callers pass a huge lim).
+  (def- count-dense ((dfa i32-vec) (code i32-vec) (links i32-vec) (s str) (end i64)
+                     (i i64) (row i64) (acc i64) (lim i64)) -> i64
     (if (fx>= i end) acc
       (let ((c (i32-vec-ref code (byte s i))))
         (if (fx< c 0)
-          (count-dense dfa code links w s end (fx+ i 1) 0 acc)
+          (count-dense dfa code links s end (fx+ i 1) 0 acc lim)
           (let ((next (i32-vec-ref dfa (fx+ row c))))
             (if (fx>= next 0)
-              (count-dense dfa code links w s end (fx+ i 1) next acc)
-              (let ((node (fx- -1 next)))
-                (count-dense dfa code links w s end (fx+ i 1) (fx* node w)
-                  (fx+ acc (i32-vec-ref links (fx+ (fx* node 3) 2)))))))))))
+              (count-dense dfa code links s end (fx+ i 1) next acc lim)
+              (let* ((node (fx- -1 next))
+                     (nacc (fx+ acc (i32-vec-ref links (fx+ (fx* node 3) 2)))))
+                (if (fx> nacc lim) nacc
+                  (count-dense dfa code links s end (fx+ i 1) (fx* node (i32-vec-ref code 256)) nacc lim)))))))))
 
   ;; Counts suffixes and duplicates at each hit; nearby hits switch to the in-loop dense counter.
   (def- count-prefix ((m Machine) (s str) (end i64) (i i64) (row i64) (acc i64)) -> i64
     (let* ((dfa (machine-dfa m)) (code (machine-code m)) (links (machine-links m)) (w (machine-width m))
            (hit (advance-prefix dfa code s end i row (machine-prefix m))))
       (cond ((fx= hit -1) acc)
-            ((fx< hit -1) (count-dense dfa code links w s end (fx- -2 hit) 0 acc))
+            ((fx< hit -1) (count-dense dfa code links s end (fx- -2 hit) 0 acc 1152921504606846975))
             (t (let* ((node (fxshr hit 27)) (j (fxand hit 134217727)) (row2 (fx* node w))
                       (n (fx+ acc (i32-vec-ref links (fx+ (fx* node 3) 2)))))
                  (if (and (fx> row 0) (fx< (fx- j i) 8))
-                   (count-dense dfa code links w s end j row2 n)
+                   (count-dense dfa code links s end j row2 n 1152921504606846975)
                    (count-prefix m s end j row2 n)))))))
-
-  ;; Counts all duplicates and suffix matches on sparse machines without materializing any occurrence.
-  (def- count-sparse ((m Machine) (s str) (i i64) (node i64) (acc i64)) -> i64
-    (if (fx= i (len s)) acc
-      (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i))))
-        (count-sparse m s (fx+ i 1) next (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))))
 
   ;; 4x-unrolled stride-S 5-gram 256 KiB bitmap scanner using single-load bytes-u56-at and 4-way L2 MLP.
   ;; @opt-hot
@@ -404,41 +392,112 @@
               (bind ((left2 i64) (out2 (list AcMatch))) (emit e (cdr (at entries cur)) (fx- e kl) left out)
                 (if (fx< left2 0) (values -1 out2) (wm-verify-bkt bkt entries s e wt nxt left2 out2)))))))))
 
-  ;; Scans hit window [e..lim] via 8 KiB end-bits filter; returns nil if hit budget rem expires so ac-find-all falls back to scan.
-  ;; Pre-unpacked wbits/bkt/hd/entries eliminate per-byte and per-hit struct-accessor tag checks, and pos = lim + 1 on window exit.
+  ;; Scans hit window [e..lim] via 8 KiB end-bits filter. Returns (state . out): -1 when the whole
+  ;; text is done, -2 on the result limit, or the first end the automaton must still handle once either
+  ;; budget expires, so a dense tail never discards the sparse-prefix work. Candidates in budget must stay
+  ;; at one per step bytes, and each one also charges hd[65538] = 8 * (maxlen + 8) against the linear byte
+  ;; budget vleft (4*n + 65536, as in wm-scan-range), because density alone cannot bound verification of
+  ;; long periodic patterns that hit rarely but compare almost the whole pattern every time.
   ;; @opt-hot
   (def- wm-scan ((wbits u8-vec) (bkt i32-vec) (hd i32-vec) (entries (vec (pair str (list i64))))
-                 (s str) (e i64) (lim i64) (left i64) (budget i64)
-                 (out (list AcMatch))) -> (? (res/Result (list AcMatch) str))
+                 (s str) (e i64) (lim i64) (left i64) (budget i64) (vleft i64) (step i64)
+                 (out (list AcMatch))) -> (pair i64 (list AcMatch))
     (if (fx<= e lim)
-      (let* ((w (bytes-u32-at s (fx- e 4))) (h (wm-hash16 w))
+      (let* ((w (bytes-u32-at s (fx- e 4)))
+             (h (wm-hash16 w))
              (hit (fxand (u8-vec-ref wbits (fx+ 262144 (fxshr h 3))) (fxshl 1 (fxand h 7)))))
         (if (fx= hit 0)
-          (wm-scan wbits bkt hd entries s (fx+ e 1) lim left budget out)
+          (wm-scan wbits bkt hd entries s (fx+ e 1) lim left budget vleft step out)
           (let ((cost (i32-vec-ref hd 65538)))
-            (if (fx<= budget cost) nil
+            (if (or (fx> budget (fx/ e step)) (fx<= vleft cost))
+              (cons e out)
               (bind ((left2 i64) (out2 (list AcMatch)))
                 (wm-verify-bkt bkt entries s e (fx- w 2147483648) (i32-vec-ref hd h) left out)
-                (if (fx< left2 0) (res/Err "ac: result limit")
-                  (wm-scan wbits bkt hd entries s (fx+ e 1) lim left2 (fx- budget cost) out2)))))))
+                (if (fx< left2 0) (cons -2 out2)
+                  (wm-scan wbits bkt hd entries s (fx+ e 1) lim left2 (fx+ budget 1) (fx- vleft cost) step out2)))))))
       (let* ((n (len s)) (st (i32-vec-ref hd 65537))
              (p (wm-advance wbits s n st (fx+ lim 1))))
-        (if (fx> p n) (res/Ok (reverse out))
+        (if (fx> p n) (cons -1 out)
           (let ((wend (fx- (fx+ p st) 1)))
-            (wm-scan wbits bkt hd entries s p (if (fx< wend n) wend n) left budget out))))))
+            (wm-scan wbits bkt hd entries s p (if (fx< wend n) wend n) left budget vleft step out))))))
 
-  ;; The exact scalar count can exceed the materialized result limit.
+  ;; Verifies candidates in hash bucket cur ending at e, adding each hit's duplicate count
+  ;; straight to acc. Counting never builds an AcMatch or a cons cell, so its extra memory
+  ;; stays O(1) however many matches the text holds.
+  ;; @opt-hot
+  (def- wm-count-bkt ((bkt i32-vec) (entries (vec (pair str (list i64)))) (s str) (e i64) (wt i64)
+                      (cur i64) (acc i64)) -> i64
+    (if (fx< cur 0) acc
+      (let* ((o (fx* cur 3)) (nxt (i32-vec-ref bkt o)))
+        (if (not (fx= (i32-vec-ref bkt (fx+ o 1)) wt))
+          (wm-count-bkt bkt entries s e wt nxt acc)
+          (let ((kl (i32-vec-ref bkt (fx+ o 2))))
+            (if (or (fx< e kl) (not (string-eq-at s (fx- e kl) (car (at entries cur)))))
+              (wm-count-bkt bkt entries s e wt nxt acc)
+              (wm-count-bkt bkt entries s e wt nxt (fx+ acc (len (cdr (at entries cur)))))))))))
+
+  ;; Count-only twin of wm-scan under the same dual budget, with the density side tuned for
+  ;; counting: a candidate charges at least one against one per 24 bytes, and a candidate
+  ;; matching many nested suffixes charges its match count instead, because the automaton
+  ;; counts all of them in a single link load. Each candidate also charges hd[65538] against
+  ;; vleft (4*n + 65536). Returns (state . acc) with -1 when the text is done, or the first
+  ;; end the automaton must still handle. Nothing here allocates per candidate or per match.
+  ;; @opt-hot
+  (def- wm-count-scan ((wbits u8-vec) (bkt i32-vec) (hd i32-vec) (entries (vec (pair str (list i64))))
+                       (s str) (e i64) (lim i64) (budget i64) (vleft i64) (acc i64)) -> (pair i64 i64)
+    (if (fx<= e lim)
+      (let* ((w (bytes-u32-at s (fx- e 4)))
+             (h (wm-hash16 w))
+             (hit (fxand (u8-vec-ref wbits (fx+ 262144 (fxshr h 3))) (fxshl 1 (fxand h 7)))))
+        (if (fx= hit 0)
+          (wm-count-scan wbits bkt hd entries s (fx+ e 1) lim budget vleft acc)
+          (let ((cost (i32-vec-ref hd 65538)))
+            (if (or (fx> budget (fx/ e 24)) (fx<= vleft cost))
+              (cons e acc)
+              (let* ((nacc (wm-count-bkt bkt entries s e (fx- w 2147483648) (i32-vec-ref hd h) acc))
+                     (hits (fx- nacc acc)))
+                (wm-count-scan wbits bkt hd entries s (fx+ e 1) lim
+                  (fx+ budget (if (fx> hits 1) hits 1)) (fx- vleft cost) nacc))))))
+      (let* ((n (len s)) (st (i32-vec-ref hd 65537))
+             (p (wm-advance wbits s n st (fx+ lim 1))))
+        (if (fx> p n) (cons -1 acc)
+          (let ((wend (fx- (fx+ p st) 1)))
+            (wm-count-scan wbits bkt hd entries s p (if (fx< wend n) wend n) budget vleft acc))))))
+
+  ;; Warms the automaton over the (mpl - 1) bytes before lo, returning its node there.
+  (def- warm-node ((m Machine) (s str) (lo i64) (mpl i64)) -> i64
+    (let* ((s0 (fx- lo (fx- mpl 1))) (scan-lo (if (fx< s0 0) 0 s0)) (dfa (machine-dfa m)))
+      (cond
+        ((fx>= scan-lo lo) 0)
+        ((fx> (len dfa) 0)
+         (fx/ (warmup-dense dfa (machine-code m) (machine-width m) s scan-lo lo 0) (machine-width m)))
+        (t (warmup-sparse m s scan-lo lo 0)))))
+
+  ;; The exact scalar count can exceed the materialized result limit. Long texts with a
+  ;; prefilter count through it first, in O(1) extra memory, and resume the automaton in
+  ;; place if either budget expires. The duplicate guard bounds the id lists wm-count-bkt
+  ;; measures, while heavier duplicate sets go straight to the automaton. A dummy end of
+  ;; 1 means no prefilter ran.
   (def ac-count ((idx AcIndex) (text str)) -> (res/Result i64 str)
     (cond
       ((not (ac-raw-ok? idx)) (res/Err "ac: invalid index"))
       ((fx> (len text) (lim/automatalimits-text (acindex-limits idx))) (res/Err "ac: text limit"))
-      (t (let* ((m (acindex-forward idx)) (dfa (machine-dfa m)))
-           (res/Ok (if (fx> (len dfa) 0)
-                     (let ((n (len text)) (p (machine-prefix m)))
-                       (if (use-prefix-skip? text n p)
-                         (count-prefix m text n (skip-prefix text 16 n p) 0 0)
-                         (count-dense dfa (machine-code m) (machine-links m) (machine-width m) text n 0 0 0)))
-                     (count-sparse m text 0 0 0)))))))
+      (t (let* ((m (acindex-forward idx)) (dfa (machine-dfa m)) (n (len text)) (p (machine-prefix m))
+                (wm (machine-wm m)))
+           (res/Ok
+             (if (and (fx> (len dfa) 0) (use-prefix-skip? text n p))
+               (count-prefix m text n (skip-prefix text 16 n p) 0 0)
+               (let* ((hd (if (null wm) (machine-root m) (wm-head wm)))
+                      (r (if (and (not (null wm)) (fx>= n 8192)
+                                  (fx<= (acindex-n idx) (fx+ (len (machine-entries m)) 16)))
+                           (wm-count-scan (wm-bits wm) (wm-bkt wm) hd (machine-entries m) text
+                             (i32-vec-ref hd 65536) (fx- (i32-vec-ref hd 65536) 1) -64 (fx+ (fxshl n 2) 65536) 0)
+                           (cons 1 0)))
+                      (e (car r)) (acc (cdr r))
+                      (node (if (fx<= e 1) 0
+                              (warm-node m text (fx- e 1) (fx- (fxshr (i32-vec-ref hd 65538) 3) 8)))))
+                 (if (fx< e 0) acc
+                   (count-range m text (fx- e 1) n node acc 1152921504606846975)))))))))
 
   ;; Starts a state-output walk with the longest terminal, which can be the current state.
   (def- first-terminal ((m Machine) (node i64)) -> i64
@@ -477,25 +536,35 @@
                       (bind ((left2 i64) (out2 (list AcMatch))) (emit-state m j node left out)
                         (if (fx< left2 0) (res/Err "ac: result limit") (scan m s j node left2 out2 p))))))))
         (t (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) state (byte s i))))
-             (bind ((left2 i64) (out2 (list AcMatch))) (emit-state m (fx+ i 1) next left out)
-               (if (fx< left2 0) (res/Err "ac: result limit") (scan m s (fx+ i 1) next left2 out2 prefix))))))))
+             (if (fx= (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)) 0)
+               (scan m s (fx+ i 1) next left out prefix)
+               (bind ((left2 i64) (out2 (list AcMatch))) (emit-state m (fx+ i 1) next left out)
+                 (if (fx< left2 0) (res/Err "ac: result limit") (scan m s (fx+ i 1) next left2 out2 prefix)))))))))
 
   ;; All overlaps, ordered by end ascending, length descending, then original pattern ID ascending.
   (def ac-find-all ((idx AcIndex) (text str)) -> (res/Result (list AcMatch) str)
-    (if (not (ac-raw-ok? idx)) (res/Err "ac: invalid index")
-      (let ((l (acindex-limits idx)) (tn (len text)))
-        (if (fx> tn (lim/automatalimits-text l)) (res/Err "ac: text limit")
-          (let* ((m (acindex-forward idx)) (wm (machine-wm m)) (lim-r (lim/automatalimits-results l))
-                 (r (if (null wm) nil
-                      (let* ((hd (wm-head wm)) (ml (i32-vec-ref hd 65536)))
-                        (wm-scan (wm-bits wm) (wm-bkt wm) hd (machine-entries m) text ml (fx- ml 1)
-                          lim-r (fx+ (fxshl tn 2) 65536) nil)))))
-            (if (null r)
+    (if (not (ac-raw-ok? idx))
+      (res/Err "ac: invalid index")
+      (let ((l (acindex-limits idx))
+            (tn (len text)))
+        (if (fx> tn (lim/automatalimits-text l))
+          (res/Err "ac: text limit")
+          (let* ((m (acindex-forward idx))
+                 (wm (machine-wm m))
+                 (lim-r (lim/automatalimits-results l)))
+            (if (null wm)
               (let ((p (machine-prefix m)))
                 (if (and (fx> (len (machine-dfa m)) 0) (use-prefix-skip? text tn p))
                   (scan m text (skip-prefix text 16 tn p) 0 lim-r nil p)
                   (scan m text 0 0 lim-r nil -1)))
-              r))))))
+              (let* ((hd (wm-head wm))
+                     (ml (i32-vec-ref hd 65536))
+                     (r (wm-scan (wm-bits wm) (wm-bkt wm) hd (machine-entries m) text ml (fx- ml 1) lim-r -512 (fx+ (fxshl tn 2) 65536) 16 nil))
+                     (e (car r))
+                     (out (cdr r)))
+                (cond ((fx= e -2) (res/Err "ac: result limit"))
+                      ((fx< e 0) (res/Ok (reverse out)))
+                      (t (scan m text (fx- e 1) (warm-node m text (fx- e 1) (fx- (fxshr (i32-vec-ref hd 65538) 3) 8)) (fx- lim-r (len out)) out -1))))))))))
 
   ;; Reading bytes backward turns the longest terminal suffix into the longest hit at this start.
   ;; @opt-hot
@@ -512,9 +581,10 @@
                (let ((node (fx- -1 next)))
                  (best-starts m dfa code w s (fx- i 1) (fx* node w) (i32-vec-set out i (first-terminal m node)))))))))
       (t
-       (let* ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) row (byte s i)))
-              (best (first-terminal m next)))
-         (best-starts m dfa code w s (fx- i 1) next (if (fx= best 0) out (i32-vec-set out i best)))))))
+       (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) row (byte s i))))
+         (best-starts m dfa code w s (fx- i 1) next
+           (if (fx= (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)) 0) out
+             (i32-vec-set out i (first-terminal m next))))))))
 
   ;; Greedy selection jumps over accepted spans and chooses the earliest original ID on ties.
   (def- select ((m Machine) (starts i32-vec) (i i64) (left i64) (out (list AcMatch))) -> (res/Result (list AcMatch) str)
@@ -563,21 +633,11 @@
   ;; Parallel single-text and multi-text batch Aho-Corasick APIs (zero scalar bloat)
   ;; ---------------------------------------------------------------------------
 
-  ;; Maximum pattern byte length across distinct nonempty entries (0 if none).
-  (def- max-pat-len ((xs (vec (pair str (list i64)))) (i i64) (best i64)) -> i64
-    (if (fx>= i (len xs)) best
-      (let ((k (len (car (at xs i)))))
-        (max-pat-len xs (fx+ i 1) (if (fx> k best) k best)))))
-
   ;; Pre-validates text lengths against cap in exact index order, returning total bytes or -1 on limit violation.
   (def- ac-validate-texts ((texts (vec str)) (i i64) (n i64) (cap i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (let ((k (len (vec-ref texts i))))
         (if (fx> k cap) -1 (ac-validate-texts texts (fx+ i 1) n cap (fx+ acc k))))))
-
-  ;; Sums byte lengths across texts[0..n) without rejecting oversized rows early (preserves per-row first-error order).
-  (def- ac-sum-bytes ((texts (vec str)) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (ac-sum-bytes texts (fx+ i 1) n (fx+ acc (len (vec-ref texts i))))))
 
   ;; Partitions texts[0..n) into <= nc byte-balanced non-empty contiguous (lo . hi) ranges.
   (def- ac-byte-ranges ((texts (vec str)) (n i64) (nc i64) (ci i64) (lo i64) (i i64)
@@ -596,15 +656,6 @@
                            (cons (cons lo ni) out))
            (ac-byte-ranges texts n nc ci lo ni nb rem-b out))))))
 
-  ;; Splits [0..total) into nc balanced contiguous (lo . hi) ranges.
-  (def- ac-even-ranges ((total i64) (nc i64) (ci i64) (lo i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
-    (if (or (fx>= ci nc) (fx>= lo total))
-      (apply vec (reverse acc))
-      (let* ((rem (fx- total lo)) (left (fx- nc ci))
-             (step (fx/ (fx+ rem (fx- left 1)) left))
-             (hi (let ((h (fx+ lo step))) (if (fx< h total) h total))))
-        (ac-even-ranges total nc (fx+ ci 1) hi (cons (cons lo hi) acc)))))
-
   ;; Warms up dense DFA from i to end without counting, returning final row offset.
   (def- warmup-dense ((dfa i32-vec) (code i32-vec) (w i64) (s str) (i i64) (end i64) (row i64)) -> i64
     (if (fx>= i end) row
@@ -620,11 +671,20 @@
       (warmup-sparse m s (fx+ i 1) end
         (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i)))))
 
-  ;; Counts sparse matches strictly over [i..end) starting from node.
-  (def- count-sparse-range ((m Machine) (s str) (i i64) (end i64) (node i64) (acc i64)) -> i64
+  ;; Counts sparse matches over [i..end), stopping once acc passes lim.
+  (def- count-sparse-range ((m Machine) (s str) (i i64) (end i64) (node i64) (acc i64) (lim i64)) -> i64
     (if (fx>= i end) acc
-      (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i))))
-        (count-sparse-range m s (fx+ i 1) end next (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))))
+      (let* ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i)))
+             (nacc (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))
+        (if (fx> nacc lim) nacc
+          (count-sparse-range m s (fx+ i 1) end next nacc lim)))))
+
+  ;; Counts matches over [lo..hi) from node on whichever automaton the machine has.
+  (def- count-range ((m Machine) (s str) (lo i64) (hi i64) (node i64) (acc i64) (lim i64)) -> i64
+    (let ((dfa (machine-dfa m)))
+      (if (fx> (len dfa) 0)
+        (count-dense dfa (machine-code m) (machine-links m) s hi lo (fx* node (machine-width m)) acc lim)
+        (count-sparse-range m s lo hi node acc lim))))
 
   ;; Sums i64 chunk counts from v[i..n).
   (def- sum-i64-vec ((v (vec i64)) (i i64) (n i64) (acc i64)) -> i64
@@ -681,6 +741,18 @@
                     (if (fx<= tot nr) (apply vec rem) (ac-expand-loop rem nc tot nr nil))))))
       (if (fx> (vec-len out) nc) (error "ac: retry wave exceeded thread cap") out)))
 
+  ;; Clamps a thread request to at most 16 workers and at most one worker per item.
+  (def- ac-nc ((threads i64) (n i64)) -> i64
+    (let ((nc0 (if (fx> threads 16) 16 threads))) (if (fx< nc0 n) nc0 n)))
+
+  ;; Counts each padded range in parallel, stopping any range once it passes lim.
+  (def- ac-count-ranges ((m Machine) (text str) (pranges (vec (pair i64 i64))) (mpl i64) (lim i64)) -> (vec i64)
+    (pmap-vec
+      (lambda ((rg (pair i64 i64))) -> i64
+        (let ((lo (car rg)) (hi (cdr rg)))
+          (if (fx>= lo hi) 0 (count-range m text lo hi (warm-node m text lo mpl) 0 lim))))
+      pranges))
+
   ;; Builds integer vector [0..n-1] for indexed parallel dispatch.
   (def- ac-make-ids ((i i64) (n i64) (out (!vec i64))) -> (vec i64)
     (if (fx>= i n) out (ac-make-ids (fx+ i 1) n (vec-set out i i))))
@@ -696,27 +768,14 @@
          (if (or (fx<= threads 1) (fx< n 65536))
            (ac-count idx text)
            (let* ((m (acindex-forward idx))
-                  (mpl (max-pat-len (machine-entries m) 0 0))
-                  (nc0 (if (fx> threads 16) 16 threads))
-                  (nc (if (fx< nc0 n) nc0 n)))
+                  (mpl (pat-len-extreme (machine-entries m) 0 0 nil))
+                  (nc (ac-nc threads n)))
              (if (or (fx<= mpl 0) (fx>= (fx* mpl nc) (fxshr n 2)))
                (ac-count idx text)
-               (let* ((ranges (ac-even-ranges n nc 0 0 nil))
+               (let* ((ranges (apply vec (reverse (ac-split-range 0 n nc 0 nil))))
                       (active (vec-len ranges))
                       (pranges (ac-pad-ranges ranges))
-                      (dfa (machine-dfa m)) (code (machine-code m)) (links (machine-links m)) (w (machine-width m))
-                      (dense? (fx> (len dfa) 0))
-                      (parts (pmap-vec
-                               (lambda ((rg (pair i64 i64))) -> i64
-                                 (let ((lo (car rg)) (hi (cdr rg)))
-                                   (if (fx>= lo hi) 0
-                                     (let* ((s0 (fx- lo (fx- mpl 1))) (scan-lo (if (fx< s0 0) 0 s0)))
-                                       (if dense?
-                                         (let ((row (if (fx< scan-lo lo) (warmup-dense dfa code w text scan-lo lo 0) 0)))
-                                           (count-dense dfa code links w text hi lo row 0))
-                                         (let ((node (if (fx< scan-lo lo) (warmup-sparse m text scan-lo lo 0) 0)))
-                                           (count-sparse-range m text lo hi node 0)))))))
-                               pranges)))
+                      (parts (ac-count-ranges m text pranges mpl 1152921504606846975)))
                  (res/Ok (sum-i64-vec parts 0 active 0))))))))))
 
   ;; Copies i32-vec src[i..n) into dst[i..n).
@@ -776,10 +835,12 @@
                     (pos2 (i32-vec-ref buf2 0)))
                (scan-range-flat m s j hi node pos2 buf2)))))
         (t
-         (let* ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) state (byte s i)))
-                ((buf2 !i32-vec) (emit-state-flat m (fx+ i 1) (first-terminal m next) pos buf))
-                (pos2 (i32-vec-ref buf2 0)))
-           (scan-range-flat m s (fx+ i 1) hi next pos2 buf2))))))
+         (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) state (byte s i))))
+           (if (fx= (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)) 0)
+             (scan-range-flat m s (fx+ i 1) hi next pos buf)
+             (let* (((buf2 !i32-vec) (emit-state-flat m (fx+ i 1) (first-terminal m next) pos buf))
+                    (pos2 (i32-vec-ref buf2 0)))
+               (scan-range-flat m s (fx+ i 1) hi next pos2 buf2))))))))
 
   ;; Bounded Wu-Manber scan over e in (lo..hi], returning nil if budget expires so caller uses count-first path.
   (def- wm-scan-range ((wbits u8-vec) (bkt i32-vec) (hd i32-vec) (entries (vec (pair str (list i64))))
@@ -824,13 +885,7 @@
   (def- emit-one-range-flat ((m Machine) (text str) (lo i64) (hi i64) (mpl i64) (cnt i64)) -> i32-vec
     (if (fx<= cnt 0)
       (i32-vec-make 2 0)
-      (let* ((s0 (fx- lo (fx- mpl 1))) (scan-lo (if (fx< s0 0) 0 s0))
-             (dfa (machine-dfa m)) (w (machine-width m))
-             (st0 (if (fx< scan-lo lo)
-                    (if (fx> (len dfa) 0)
-                      (fx/ (warmup-dense dfa (machine-code m) w text scan-lo lo 0) w)
-                      (warmup-sparse m text scan-lo lo 0))
-                    0))
+      (let* ((st0 (warm-node m text lo mpl))
              ((buf !i32-vec) (i32-vec-set (i32-vec-make (fx+ 2 (fx* cnt 3)) 0) 1 cnt)))
         (scan-range-flat m text lo hi st0 2 buf))))
 
@@ -846,48 +901,13 @@
       (let* ((flat (vec-ref parts w)) (cnt (i32-vec-ref flat 1)))
         (ac-unpack-find-parts parts (fx- w 1) (ac-unpack-matches flat 2 (fx- cnt 1) acc)))))
 
-  ;; Bounded dense counter for count-first find-all precheck: stops immediately once acc > lim.
-  (def- count-dense-lim ((dfa i32-vec) (code i32-vec) (links i32-vec) (w i64) (s str) (end i64)
-                         (i i64) (row i64) (acc i64) (lim i64)) -> i64
-    (if (fx>= i end) acc
-      (let ((c (i32-vec-ref code (byte s i))))
-        (if (fx< c 0)
-          (count-dense-lim dfa code links w s end (fx+ i 1) 0 acc lim)
-          (let ((next (i32-vec-ref dfa (fx+ row c))))
-            (if (fx>= next 0)
-              (count-dense-lim dfa code links w s end (fx+ i 1) next acc lim)
-              (let* ((node (fx- -1 next))
-                     (nacc (fx+ acc (i32-vec-ref links (fx+ (fx* node 3) 2)))))
-                (if (fx> nacc lim) nacc
-                  (count-dense-lim dfa code links w s end (fx+ i 1) (fx* node w) nacc lim)))))))))
-
-  ;; Bounded sparse counter for count-first find-all precheck: stops immediately once acc > lim.
-  (def- count-sparse-lim ((m Machine) (s str) (i i64) (end i64) (node i64) (acc i64) (lim i64)) -> i64
-    (if (fx>= i end) acc
-      (let* ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) node (byte s i)))
-             (nacc (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))
-        (if (fx> nacc lim) nacc
-          (count-sparse-lim m s (fx+ i 1) end next nacc lim)))))
-
   ;; Zero-allocation count-first parallel find-all: early-stops chunks at lim-r with ~0 heap, else emits exact flat i32-vecs.
   (def- ac-find-all-count-first ((m Machine) (text str) (ranges (vec (pair i64 i64))) (mpl i64) (lim-r i64))
       -> (res/Result (list AcMatch) str)
     (let* ((active (vec-len ranges))
            (pranges (ac-pad-ranges ranges))
            (nw (vec-len pranges))
-           (dfa (machine-dfa m)) (code (machine-code m)) (links (machine-links m)) (w (machine-width m))
-           (dense? (fx> (len dfa) 0))
-           (counts (pmap-vec
-                     (lambda ((rg (pair i64 i64))) -> i64
-                       (let ((lo (car rg)) (hi (cdr rg)))
-                         (if (fx>= lo hi) 0
-                           (let* ((s0 (fx- lo (fx- mpl 1))) (scan-lo (if (fx< s0 0) 0 s0)))
-                             (if dense?
-                               (let ((row (if (fx< scan-lo lo) (warmup-dense dfa code w text scan-lo lo 0) 0)))
-                                 (count-dense-lim dfa code links w text hi lo row 0 lim-r))
-                               (let ((node (if (fx< scan-lo lo) (warmup-sparse m text scan-lo lo 0) 0)))
-                                 (count-sparse-lim m text lo hi node 0 lim-r)))))))
-                     pranges))
+           (counts (ac-count-ranges m text pranges mpl lim-r))
            (tot (sum-i64-vec counts 0 active 0)))
       (cond
         ((fx> tot lim-r) (res/Err "ac: result limit"))
@@ -913,13 +933,12 @@
          (if (or (fx<= threads 1) (fx< n 65536))
            (ac-find-all idx text)
            (let* ((m (acindex-forward idx))
-                  (mpl (max-pat-len (machine-entries m) 0 0))
+                  (mpl (pat-len-extreme (machine-entries m) 0 0 nil))
                   (lim-r (lim/automatalimits-results (acindex-limits idx)))
-                  (nc0 (if (fx> threads 16) 16 threads))
-                  (nc (if (fx< nc0 n) nc0 n)))
+                  (nc (ac-nc threads n)))
              (if (or (fx<= mpl 0) (fx>= (fx* mpl nc) (fxshr n 2)))
                (ac-find-all idx text)
-               (let* ((ranges (ac-even-ranges n nc 0 0 nil))
+               (let* ((ranges (apply vec (reverse (ac-split-range 0 n nc 0 nil))))
                       (active (vec-len ranges))
                       (wm (machine-wm m)))
                  (if (null wm)
@@ -942,10 +961,8 @@
   ;; Counts texts[lo..hi) into a flat !i64-vec of length hi - lo.
   (def- ac-count-chunk ((m Machine) (texts (vec str)) (lo i64) (i i64) (hi i64) (out !i64-vec)) -> i64-vec
     (if (fx>= i hi) out
-      (let* ((s (vec-ref texts i)) (dfa (machine-dfa m))
-             (c (if (fx> (len dfa) 0)
-                  (count-dense dfa (machine-code m) (machine-links m) (machine-width m) s (len s) 0 0 0)
-                  (count-sparse m s 0 0 0))))
+      (let* ((s (vec-ref texts i))
+             (c (count-range m s 0 (len s) 0 0 1152921504606846975)))
         (ac-count-chunk m texts lo (fx+ i 1) hi (i64-vec-set out (fx- i lo) c)))))
 
   ;; Copies i64-vec chunks into one contiguous out[0..n).
@@ -972,8 +989,7 @@
             (res/Ok (ac-count-chunk (acindex-forward idx) texts 0 0 n (i64-vec-make n 0))))
            (t
             (let* ((m (acindex-forward idx))
-                   (nc0 (if (fx> threads 16) 16 threads))
-                   (nc (if (fx< nc0 n) nc0 n))
+                   (nc (ac-nc threads n))
                    (ranges (ac-byte-ranges texts n nc 0 0 0 0 tot-b nil))
                    (nw (vec-len ranges)))
               (if (fx< nw 2)
@@ -1083,11 +1099,10 @@
            ((or (fx<= threads 1) (fx< n 4))
             (ac-batch-match-seq idx texts ll? 0 n (vec-make n nil)))
            (t
-            (let ((tot-b (ac-sum-bytes texts 0 n 0)))
+            (let ((tot-b (ac-validate-texts texts 0 n 1152921504606846975 0)))
               (if (fx< tot-b 256)
                 (ac-batch-match-seq idx texts ll? 0 n (vec-make n nil))
-                (let* ((nc0 (if (fx> threads 16) 16 threads))
-                       (nc (if (fx< nc0 n) nc0 n))
+                (let* ((nc (ac-nc threads n))
                        (ranges (ac-byte-ranges texts n nc 0 0 0 0 tot-b nil))
                        (nw (vec-len ranges)))
                   (if (fx< nw 2)
@@ -1141,11 +1156,10 @@
            ((or (fx<= threads 1) (fx< n 4))
             (ac-replace-chunk idx texts replacements 0 0 n (vec-make n "")))
            (t
-            (let ((tot-b (ac-sum-bytes texts 0 n 0)))
+            (let ((tot-b (ac-validate-texts texts 0 n 1152921504606846975 0)))
               (if (fx< tot-b 256)
                 (ac-replace-chunk idx texts replacements 0 0 n (vec-make n ""))
-                (let* ((nc0 (if (fx> threads 16) 16 threads))
-                       (nc (if (fx< nc0 n) nc0 n))
+                (let* ((nc (ac-nc threads n))
                        (ranges (ac-byte-ranges texts n nc 0 0 0 0 tot-b nil))
                        (nw (vec-len ranges)))
                   (if (fx< nw 2)

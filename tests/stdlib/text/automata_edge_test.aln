@@ -230,6 +230,44 @@
     (and (check (fx= (ok (ac/ac-count m1 "pat500xyz")) 1) "AC 1000-pattern failure links O(1) stack")
          (check (fx= (len hits) 4000) "AC 4000-hit emission O(1) stack"))))
 
+;; Builds eight periodic patterns of 100 to 107 copies of block, shortest first.
+(def- periodic-pats ((block str) (i i64)) -> (list str)
+  (if (fx= i 8) nil (cons (th/rep block (fx+ 100 i)) (periodic-pats block (fx+ i 1)))))
+
+;; Long periodic patterns hit only every 32 bytes, so density alone would let the prefilter
+;; compare about 3.4 KiB per pattern at every candidate and go quadratic in pattern length.
+;; Each candidate charges 8 * (3424 + 8) against a 4*n + 65536 byte budget here, which pays
+;; for 11 candidates before both finding and counting hand off to the automaton and resume
+;; in place, so these exact counts pin that handoff and its overlap warmup.
+(def- ac-quadratic-handoff () -> bool
+  (let* ((block "abcdefghijklmnopqrstuvwxyz012345")
+         (m (ok (ac/ac-compile (periodic-pats block 0))))
+         (text (th/rep block 2048))
+         (hits (ok (ac/ac-find-all m text)))
+         (first (car hits)) (last (car (reverse hits))))
+    (and (check (fx= (len hits) 15564) "AC periodic find-all handoff count")
+         (check (and (fx= (ac/acmatch-start first) 0) (fx= (ac/acmatch-end first) 3200)
+                     (fx= (ac/acmatch-pat-id first) 0) (fx= (ac/acmatch-end last) 65536)
+                     (fx= (ac/acmatch-pat-id last) 0)) "AC periodic find-all handoff ends")
+         (check (fx= (ok (ac/ac-count m text)) 15564) "AC periodic count handoff"))))
+
+;; Counting keeps O(1) extra memory over nested suffixes plus a duplicate, because the
+;; prefilter adds duplicate counts to an integer instead of building match records. The
+;; shapes cover nine hits every 256 bytes, which the prefilter finishes alone, nine hits
+;; every 32 bytes, whose match density hands off to the automaton, and a sparse prefix
+;; followed by a dense tail the automaton must resume inside.
+(def- ac-count-flat () -> bool
+  (let* ((core "abcdefghijklm")
+         (m (ok (ac/ac-compile (list core "bcdefghijklm" "cdefghijklm" "defghijklm" "efghijklm"
+                                     "fghijklm" "ghijklm" "hijklm" core))))
+         (sparse (th/rep (cat core (th/rep "z" 243)) 1024))
+         (text (th/rep (cat core (th/rep "z" 19)) 8192))
+         (tail (cat (th/rep "z" 32768) (th/rep (cat core "zzz") 4096))))
+    (and (check (fx= (ok (ac/ac-count m sparse)) 9216) "AC nested count in prefilter")
+         (check (fx= (ok (ac/ac-count m text)) 73728) "AC nested count density handoff")
+         (check (fx= (ok (ac/ac-count m tail)) 36864) "AC nested count dense tail")
+         (check (fx= (len (ok (ac/ac-find-all m (sub text 0 32768)))) 9216) "AC nested find-all parity"))))
+
 ;; Checks that SA is a valid sorted suffix permutation with exact LCP values on text s.
 (def- verify-sa-lcp ((s str) (idx sa/SuffixArray)) -> bool
   (let* ((ord (sa/sa-order idx)) (lcp (sa/sa-lcp idx)) (n (len s)))
@@ -581,6 +619,7 @@
 ;; The marker is emitted only after the entire suite terminates without a raise.
 (def main () -> str
   (if (and (caps) (sparse) (empties) (invalid-wire) (oversized) (radix-bounds) (fst-reach-edges) (ac-wasm-stack)
+           (ac-quadratic-handoff) (ac-count-flat)
            (sa-fm-regress) (sa-plcp2-regress) (fm-wasm-stack) (fm-slice-wrap) (fm-low-entropy-route)
            (trie-hardening) (sa-fm-hardening) (ac-hardening)
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz")
