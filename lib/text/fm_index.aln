@@ -60,11 +60,14 @@
           nil))
       nil))
 
-  ;; Histograms are identical for the original text and its sentinel-free BWT.
+  ;; Text and BWT share one histogram, counted two bytes at a time.
   (def- histogram ((s str) (i i64) (end i64) (freq !i32-vec)) -> i32-vec
-    (if (fx= i end) freq
-      (let ((c (byte s i)))
-        (histogram s (fx+ i 1) end (i32-vec-set freq c (fx+ (i32-vec-ref freq c) 1))))))
+    (cond ((fx<= (fx+ i 2) end)
+           (let* ((w (bytes-u16-at s i)) (a (fxand w 255))
+                  ((f1 !i32-vec) (i32-vec-set freq a (fx+ (i32-vec-ref freq a) 1))) (b (fxshr w 8)))
+             (histogram s (fx+ i 2) end (i32-vec-set f1 b (fx+ (i32-vec-ref f1 b) 1)))))
+          ((fx= i end) freq)
+          (t (let ((c (byte s i))) (i32-vec-set freq c (fx+ (i32-vec-ref freq c) 1))))))
 
   ;; Converts histogram counts to bucket starts in the stable occurrence permutation.
   (def- bases ((freq i32-vec) (i i64) (sum i64) (out !i32-vec)) -> !i32-vec
@@ -81,11 +84,7 @@
   (def- build-codes8 ((code i32-vec) (i i64) (out !u8-vec)) -> u8-vec
     (if (fx= i 256) out
       (let ((d (i32-vec-ref code i)))
-        (build-codes8 code (fx+ i 1) (u8-vec-set out i (if (fx< d 0) 255 d))))))
-
-  ;; Include the all-zero checkpoint and the endpoint of the last, possibly partial block.
-  (def- checkpoint-lanes ((n i64) (width i64)) -> i64
-    (fx* width (fx+ 1 (fxshr (fx+ n 255) 8))))
+        (build-codes8 code (fx+ i 1) (if (fx< d 0) out (u8-vec-set out i d))))))
 
   ;; Copies the previous checkpoint into the next row, to be advanced during that block.
   (def- next-check ((check !i32-vec) (dst i64) (width i64) (i i64)) -> !i32-vec
@@ -102,12 +101,12 @@
         (index-occ s base code c8 w (fx+ i 1) (i32-vec-set next slot (fx+ prev 1))
           (u8-vec-set ofs (fx+ (i32-vec-ref base c) prev) k)))))
 
-  ;; Seed the first dense row with C(c)+1, the extra row being the implicit sentinel.
-  (def- first-masks ((base i32-vec) (code i32-vec) (b i64) (out !i64-vec)) -> !i64-vec
+  ;; Seeds dense starting ranks with C(c)+1, shifted into the high half for mask rows.
+  (def- first-masks ((base i32-vec) (code i32-vec) (b i64) (sh i64) (out !i64-vec)) -> !i64-vec
     (if (fx= b 256) out
       (let ((d (i32-vec-ref code b)))
-        (first-masks base code (fx+ b 1)
-          (if (fx< d 0) out (i64-vec-set out d (fxshl (fx+ 1 (i32-vec-ref base b)) 32)))))))
+        (first-masks base code (fx+ b 1) sh
+          (if (fx< d 0) out (i64-vec-set out d (fxshl (fx+ 1 (i32-vec-ref base b)) sh)))))))
 
   ;; Finish each full block by adding its counts to the starting ranks of the next block.
   ;; @opt-hot
@@ -126,13 +125,6 @@
              ((next !i64-vec) (i64-vec-set out slot (fxor (if (fx< old 0) 0 old) (fxshl 1 k))))
              (step (fx= k 31)) (nrow (if step (fx+ row w) row)))
         (index-masks (if step (next-masks next row nrow (fx+ nrow w)) next) s code w (fx+ i 1) nrow))))
-
-  ;; Seeds 16 running counts with C(d)+1 for the 64-symbol 4-bitplane builder; slots 16..19 hold half-block bitplanes.
-  (def- init-bs-counts ((base i32-vec) (code i32-vec) (b i64) (cnt !i64-vec)) -> !i64-vec
-    (if (fx= b 256) cnt
-      (let ((d (i32-vec-ref code b)))
-        (init-bs-counts base code (fx+ b 1)
-          (if (fx< d 0) cnt (i64-vec-set cnt d (fx+ 1 (i32-vec-ref base b))))))))
 
   ;; Emits 16 little-endian u32 starting ranks (64 bytes) from cnt[0..15] into out.
   (def- bs-emit-ranks ((cnt &i64-vec) (c i64) (out !strbuf)) -> !strbuf
@@ -167,6 +159,21 @@
            (if (and (fx>= i n) (not (fx= (fxand n 63) 0)))
              (strbuf-to-str o1)
              (bs64-build s c8 n i -1 0 0 0 0 cnt o1)))))
+      ((fx<= (fx+ i 4) end)
+       (let* ((w (bytes-u32-at s i)) (d0 (u8-vec-ref c8 (fxand w 255)))
+              ((c1 !i64-vec) (i64-vec-set cnt d0 (fx+ (i64-vec-ref cnt d0) 1)))
+              (d1 (u8-vec-ref c8 (fxand (fxshr w 8) 255)))
+              ((c2 !i64-vec) (i64-vec-set c1 d1 (fx+ (i64-vec-ref c1 d1) 1)))
+              (d2 (u8-vec-ref c8 (fxand (fxshr w 16) 255)))
+              ((c3 !i64-vec) (i64-vec-set c2 d2 (fx+ (i64-vec-ref c2 d2) 1)))
+              (d3 (u8-vec-ref c8 (fxshr w 24))) (k (fxand i 31))
+              (x (fxor d0 (fxor (fxshl d1 8) (fxor (fxshl d2 16) (fxshl d3 24))))))
+         (bs64-build s c8 n (fx+ i 4) end
+           (let ((y (fxand x 16843009))) (let ((a (fxor y (fxshr y 7)))) (fxor bp0 (fxshl (fxand (fxor a (fxshr a 14)) 15) k))))
+           (let ((y (fxand (fxshr x 1) 16843009))) (let ((a (fxor y (fxshr y 7)))) (fxor bp1 (fxshl (fxand (fxor a (fxshr a 14)) 15) k))))
+           (let ((y (fxand (fxshr x 2) 16843009))) (let ((a (fxor y (fxshr y 7)))) (fxor bp2 (fxshl (fxand (fxor a (fxshr a 14)) 15) k))))
+           (let ((y (fxand (fxshr x 3) 16843009))) (let ((a (fxor y (fxshr y 7)))) (fxor bp3 (fxshl (fxand (fxor a (fxshr a 14)) 15) k))))
+           (i64-vec-set c3 d3 (fx+ (i64-vec-ref c3 d3) 1)) out)))
       (t
        (let* ((d (u8-vec-ref c8 (byte s i)))
               (k (fxand i 31))
@@ -179,8 +186,8 @@
            c1 out)))))
 
   ;; Selects branchless 96B/64-symbol bit-sliced blocks for w<=16, 32B masks for w<=32, else 256B checkpoints.
-  (def- make-rank ((s str) (base i32-vec) (code i32-vec) (w i64) (limits lim/AutomataLimits)) -> Occ
-    (let* ((n (len s)) (c8 (build-codes8 code 0 (u8-vec-make 256 255)))
+  (def- make-rank ((s str) (base i32-vec) (code i32-vec) (c8 u8-vec) (w i64) (limits lim/AutomataLimits)) -> Occ
+    (let* ((n (len s))
            (nblocks (fx+ 1 (fxshr n 6))) (bs-bytes (fx+ (fxshl nblocks 6) (fxshl nblocks 5)))
            (bs-lanes (fx* nblocks 12)) (ei32 (i32-vec-make 0 0)) (eu8 (u8-vec-make 0 0)))
       (cond
@@ -189,13 +196,13 @@
               (fx<= bs-bytes (lim/automatalimits-bytes limits)))
          (make-occ base code c8 w ei32 eu8 (i64-vec-make 0 0)
            (bs64-build s c8 n 0 -1 0 0 0 0
-             (init-bs-counts base code 0 (i64-vec-make 20 0)) (strbuf-new bs-bytes))))
+             (first-masks base code 0 0 (i64-vec-make 20 0)) (strbuf-new bs-bytes))))
         (t (let ((lanes (fx* w (fx+ 1 (fxshr n 5)))))
              (if (and (fx> w 0) (fx<= w 32) (fx<= lanes (lim/automatalimits-lanes limits))
                       (fx<= (fx* lanes 8) (lim/automatalimits-bytes limits)))
                (make-occ base code c8 w ei32 eu8
-                 (index-masks (first-masks base code 0 (i64-vec-make lanes 0)) s code w 0 0) "")
-               (index-occ s base code c8 w 0 (i32-vec-make (checkpoint-lanes n w) 0) (u8-vec-make n 0))))))))
+                 (index-masks (first-masks base code 0 32 (i64-vec-make lanes 0)) s code w 0 0) "")
+               (index-occ s base code c8 w 0 (i32-vec-make (fx* w (fx+ 1 (fxshr (fx+ n 255) 8))) 0) (u8-vec-make n 0))))))))
 
   ;; Branchless 4-bitplane match mask for dense symbol d in [0..15] over a 64-symbol block at boff.
   (defmacro bs-mask-m (bs boff d)
@@ -235,18 +242,21 @@
     (let ((lane (i64-vec-ref masks (fx+ (fx* (fxshr b 5) w) code))))
       (fx+ (fxshr lane 32) (i64-popcnt (fxand lane (fx- (fxshl 1 (fxand b 31)) 1))))))
 
+  ;; Checkpoint rank for a physical boundary b, shared by the fallback search and the general boundary.
+  (def- check-rank ((occ Occ) (c i64) (dense i64) (b i64)) -> i64
+    (let* ((w (occ-width occ)) (k (fxand b 255)) (slot (fx+ (fx* (fxshr b 8) w) dense)) (cp (occ-check occ))
+           (base (i32-vec-ref (occ-base occ) c)) (lo (fx+ base (i32-vec-ref cp slot))))
+      (fx+ 1 (if (fx= k 0) lo
+               (local-rank (occ-offsets occ) lo (fx+ base (i32-vec-ref cp (fx+ slot w))) k)))))
+
   ;; Returns C(c)+Occ(c,p), i.e. the LF target boundary for a real byte.
   (def- rank-boundary ((occ Occ) (primary i64) (c i64) (dense i64) (p i64)) -> i64
     (let* ((b (if (fx> p primary) (fx- p 1) p)) (bs (occ-bs occ)))
       (if (fx> (len bs) 0)
         (bs-rank bs dense b)
-        (let ((w (occ-width occ)) (masks (occ-masks occ)))
-          (if (fx= (len masks) 0)
-            (let* ((k (fxand b 255)) (slot (fx+ (fx* (fxshr b 8) w) dense)) (cp (occ-check occ))
-                   (base (i32-vec-ref (occ-base occ) c)) (lo (fx+ base (i32-vec-ref cp slot))))
-              (fx+ 1 (if (fx= k 0) lo
-                       (local-rank (occ-offsets occ) lo (fx+ base (i32-vec-ref cp (fx+ slot w))) k))))
-            (masked-rank masks w dense b))))))
+        (let ((masks (occ-masks occ)))
+          (if (fx= (len masks) 0) (check-rank occ c dense b)
+            (masked-rank masks (occ-width occ) dense b))))))
 
   ;; Packs rank and the low 32 sampled-row bits into each mark word.
   ;; @opt-hot
@@ -260,9 +270,6 @@
           (sample-rows order (fx+ i 1) 0 count count (i64-vec-set marks (fxshr i 5) (fxor (fxshl base 32) bits)) out)
           (sample-rows order (fx+ i 1) bits base count marks out)))))
 
-  ;; The implicit sentinel occupies a row but not a physical BWT byte.
-  (def- physical ((p i64) (row i64)) -> i64 (if (fx> row p) (fx- row 1) row))
-
   ;; Recursively populates 3..1 remaining prefix bytes of the 4-byte seed table using bit-sliced rank.
   (def- seed-bs-level ((bs str) (w i64) (p i64) (depth i64) (base i64) (step i64)
                        (blo i64) (bhi i64) (k i64) (out !i64-vec)) -> !i64-vec
@@ -274,7 +281,7 @@
             (seed-bs-level bs w p depth base step blo bhi (fx+ k 1)
               (if (fx= depth 1)
                 (i64-vec-set out idx (fxor (fxshl h1 26) l1))
-                (seed-bs-level bs w p (fx- depth 1) idx (fx* step w) (physical p l1) (physical p h1) 0 out))))))))
+                (seed-bs-level bs w p (fx- depth 1) idx (fx* step w) (if (fx> l1 p) (fx- l1 1) l1) (if (fx> h1 p) (fx- h1 1) h1) 0 out))))))))
 
   ;; Builds 4-byte seeds from bit-sliced rank for texts in [64 KiB, 256 KiB) or >= 2 MiB.
   (def- build-seeds-bs ((bs str) (w i64) (p i64) (n i64) (d i64) (out !i64-vec)) -> i64-vec
@@ -282,7 +289,7 @@
       (let* ((lo (bs-rank bs d 0))
              (hi (if (fx= (fx+ d 1) w) (fx+ n 1) (bs-rank bs (fx+ d 1) 0))))
         (build-seeds-bs bs w p n (fx+ d 1)
-          (if (fx= lo hi) out (seed-bs-level bs w p 3 d w (physical p lo) (physical p hi) 0 out))))))
+          (if (fx= lo hi) out (seed-bs-level bs w p 3 d w (if (fx> lo p) (fx- lo 1) lo) (if (fx> hi p) (fx- hi 1) hi) 0 out))))))
 
   ;; A small optional 4-byte seed table stays within the resource policy.
   (def- make-seeds ((occ Occ) (p i64) (n i64) (l lim/AutomataLimits)) -> i64-vec
@@ -294,28 +301,16 @@
         (build-seeds-bs bs w p n 0 (i64-vec-make count 0))
         (i64-vec-make 0 0))))
 
-  ;; Scalar fallback packing up to pos (< 6) dense 4-bit preceding codes directly from text into bits 31..57.
+  ;; Packs up to six preceding dense codes directly from the text, with zero LF steps.
+  (def- pack-prev-text ((text str) (c8 u8-vec) (pos i64)) -> i64
+    (pack-prev-short text c8 pos 0 0))
+
+  ;; Recursive worker for pack-prev-text; the count and codes share bits 31..57.
   (def- pack-prev-short ((text str) (c8 u8-vec) (pos i64) (step i64) (acc i64)) -> i64
-    (if (fx= step pos)
-      (fxor (fxshl pos 31) (fxshl acc 34))
+    (if (or (fx= step pos) (fx= step 6))
+      (fxor (fxshl step 31) (fxshl acc 34))
       (let ((d (u8-vec-ref c8 (byte text (fx- (fx- pos 1) step)))))
         (pack-prev-short text c8 pos (fx+ step 1) (fxor acc (fxshl d (fxshl step 2)))))))
-
-  ;; Packs up to 6 preceding 4-bit dense codes directly from text[pos-6..pos) with zero LF steps.
-  (def- pack-prev-text ((text str) (c8 u8-vec) (pos i64)) -> i64
-    (if (fx< pos 6)
-      (pack-prev-short text c8 pos 0 0)
-      (let* ((w0 (bytes-u32-at text (fx- pos 4)))
-             (w1 (bytes-u16-at text (fx- pos 6)))
-             (d0 (u8-vec-ref c8 (fxshr w0 24)))
-             (d1 (u8-vec-ref c8 (fxand (fxshr w0 16) 255)))
-             (d2 (u8-vec-ref c8 (fxand (fxshr w0 8) 255)))
-             (d3 (u8-vec-ref c8 (fxand w0 255)))
-             (d4 (u8-vec-ref c8 (fxshr w1 8)))
-             (d5 (u8-vec-ref c8 (fxand w1 255)))
-             (acc (fxor d0 (fxor (fxshl d1 4) (fxor (fxshl d2 8)
-                    (fxor (fxshl d3 12) (fxor (fxshl d4 16) (fxshl d5 20))))))))
-        (fxor (fxshl 6 31) (fxshl acc 34)))))
 
   ;; Packs 13-bit (1<<12) | prev3(pos) when pos >= 3, or 0 when fewer than 3 bytes precede pos (for inline cnt==2 s5).
   (def- pack-prev3-text ((text str) (c8 u8-vec) (pos i64)) -> i64
@@ -360,10 +355,6 @@
            (k3 (fx+ k 3)) (q3 (if (fx< k3 rcnt) (pack-prev3-c5 text c8 (i32-vec-ref order (fx+ rlo k3))) 0)))
       (fxor q0 (fxor (fxshl q1 13) (fxor (fxshl q2 26) (fxshl q3 39))))))
 
-  ;; Packs 1..4 13-bit c5 prev3 codes for order[rlo..rlo+rcnt) directly into one positive 52-bit i64 (1 if all pos<3).
-  (def- pack-c5-inline4 ((text str) (order i32-vec) (c8 u8-vec) (rlo i64) (rcnt i64)) -> i64
-    (let ((w (pack-c5-word text order c8 rlo 0 rcnt))) (if (fx= w 0) 1 w)))
-
   ;; Packs up to 4 13-bit c5 prev3 codes per 52-bit i64 word into ovf[opos..opos+nw).
   (def- pack-ovf-words ((ovf !i64-vec) (text str) (order i32-vec) (c8 u8-vec)
                         (rlo i64) (k i64) (rcnt i64) (opos i64)) -> !i64-vec
@@ -375,7 +366,7 @@
   (def- c5-entry ((text str) (order i32-vec) (c8 u8-vec) (rlo i64) (rcnt i64) (rpmask i64)
                   (opos i64) (nw i64) (fits bool)) -> i64
     (cond
-      ((fx<= rcnt 4) (pack-c5-inline4 text order c8 rlo rcnt))
+      ((fx<= rcnt 4) (let ((w (pack-c5-word text order c8 rlo 0 rcnt))) (if (fx= w 0) 1 w)))
       (fits (fx- -2 (fxor (fxshl rpmask 25) (fxor (fxshl opos 3) (fx- nw 1)))))
       (t (fx- -2 (fxor 288230376151711744 (fxor (fxshl rpmask 42) (fxor (fxshl rcnt 21) rlo)))))))
 
@@ -473,7 +464,7 @@
                  (make-seeds5 text order c8 w bs-bytes n limits)
                  (make-s5bundle (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0))))
            (s5-raw (s5bundle-s5 sb)) (c5-raw (s5bundle-c5 sb)) (ovf-raw (s5bundle-ovf sb))
-           (occ (make-rank bwt (bases freq 0 0 (i32-vec-make 256 0)) code w limits)))
+           (occ (make-rank bwt (bases freq 0 0 (i32-vec-make 256 0)) code c8 w limits)))
       (bind ((marks i64-vec) (samples i32-vec))
         (sample-rows order 0 0 0 0 (i64-vec-make (fxshr (fx+ n 32) 5) 0) (i32-vec-make (fx+ (fxshr n 5) 1) 0))
         (let* ((s5n (len s5-raw)) (c5n (len c5-raw)) (ovn (len ovf-raw))
@@ -485,12 +476,27 @@
                (seal (make-fm-seal bwt primary occ marks samples seeds s5-raw c5 ovf-raw c8 bbase limits)))
           (make-fmindex bwt primary occ marks samples seeds s5-raw c5 ovf-raw c8 bbase limits seal)))))
 
-  ;; Copies predecessor bytes in suffix order and records where the implicit sentinel occurs.
+  ;; Copies predecessor bytes in suffix order; four independent rows overlap their random text loads.
   (def- transform ((text str) (order i32-vec) (i i64) (primary i64) (bwt !strbuf)) -> (values str i64)
-    (if (fx= i (len order)) (values (strbuf-to-str bwt) primary)
-      (let ((p (i32-vec-ref order i)))
-        (if (fx= p 0) (transform text order (fx+ i 1) i bwt)
-          (transform text order (fx+ i 1) primary (strbuf-push-byte! bwt (byte text (fx- p 1))))))))
+    (cond
+      ((fx<= (fx+ i 4) (len order))
+       (let ((p0 (i32-vec-ref order i))
+             (p1 (i32-vec-ref order (fx+ i 1)))
+             (p2 (i32-vec-ref order (fx+ i 2)))
+             (p3 (i32-vec-ref order (fx+ i 3))))
+         (cond
+           ((and (fx> p0 0) (fx> p1 0) (fx> p2 0) (fx> p3 0))
+            (let ((a (byte text (fx- p0 1))) (b (byte text (fx- p1 1)))
+                  (c (byte text (fx- p2 1))) (d (byte text (fx- p3 1))))
+              (transform text order (fx+ i 4) primary
+                (strbuf-push-u32! bwt (fxor a (fxor (fxshl b 8) (fxor (fxshl c 16) (fxshl d 24))))))))
+           ((fx= p0 0) (transform text order (fx+ i 1) i bwt))
+           (t
+            (transform text order (fx+ i 1) primary (strbuf-push-byte! bwt (byte text (fx- p0 1))))))))
+      ((fx= i (len order)) (values (strbuf-to-str bwt) primary))
+      (t (let ((p (i32-vec-ref order i)))
+           (if (fx= p 0) (transform text order (fx+ i 1) i bwt)
+             (transform text order (fx+ i 1) primary (strbuf-push-byte! bwt (byte text (fx- p 1)))))))))
 
   ;; Enforces the sentinel, BWT, and worst scratch-vector bounds shared with the decoder.
   (def- fits-text ((n i64) (limits lim/AutomataLimits)) -> bool
@@ -504,7 +510,7 @@
       (let ((n (len text)))
         (if (not (fits-text n limits)) (res/Err "fm: text limit")
           (let* ((freq (histogram text 0 n (i32-vec-make 256 0))) (code (codes freq 0 0 (i32-vec-make 257 -1))))
-            (if (fx> (checkpoint-lanes n (i32-vec-ref code 256)) (lim/automatalimits-lanes limits))
+            (if (fx> (fx* (i32-vec-ref code 256) (fx+ 1 (fxshr (fx+ n 255) 8))) (lim/automatalimits-lanes limits))
               (res/Err "fm: checkpoint limit")
               (match (sa/sa-build-with-limits text limits)
                 ((res/Err e) (res/Err e))
@@ -517,14 +523,18 @@
   (def fm-build ((text str)) -> (res/Result FmIndex str)
     (fm-build-with-limits text (lim/default-automata-limits)))
 
-  ;; Backward search over pat[start..end) refines both ends once per pattern byte. Packs the two 26-bit endpoints.
-  (def- interval ((occ Occ) (primary i64) (pat str) (start i64) (i i64) (lo i64) (hi i64)) -> i64
+  ;; Checkpoint backward search over pat[start..end); a single row checks its BWT byte before ranking once.
+  (def- interval ((occ Occ) (bwt str) (primary i64) (pat str) (start i64) (i i64) (lo i64) (hi i64)) -> i64
     (cond ((fx= lo hi) 0)
           ((fx< i start) (fxor (fxshl hi 26) lo))
-          (t (let* ((c (byte pat i)) (d (i32-vec-ref (occ-codes occ) c)))
-               (if (fx< d 0) 0
-                 (interval occ primary pat start (fx- i 1)
-                   (rank-boundary occ primary c d lo) (rank-boundary occ primary c d hi)))))))
+          (t (let* ((c (byte pat i)) (d (i32-vec-ref (occ-codes occ) c)) (blo (if (fx> lo primary) (fx- lo 1) lo)))
+               (cond ((fx< d 0) 0)
+                     ((fx= hi (fx+ lo 1))
+                      (if (or (fx= lo primary) (not (fx= (byte bwt blo) c))) 0
+                        (let ((row (check-rank occ c d blo)))
+                          (interval occ bwt primary pat start (fx- i 1) row (fx+ row 1)))))
+                     (t (interval occ bwt primary pat start (fx- i 1) (check-rank occ c d blo)
+                          (check-rank occ c d (if (fx> hi primary) (fx- hi 1) hi)))))))))
 
   ;; 5-arg 100% LEAF single-row count over pre-packed 4-bit codes pcs (rem in 1..14).
   ;; Skips base_rank and popcnt completely on the final byte (rem == 1) and on any mismatch.
@@ -774,7 +784,7 @@
                                      (bs64-interval bs (occ-codes8 occ) pat (fx- i 1) (fxor (fxshl p 26) (fx- m 1)) lo hi))
                                     ((fx> (len (occ-masks occ)) 0)
                                      (masked-interval (occ-masks occ) (occ-codes occ) (occ-width occ) p pat start (fx- i 1) lo hi))
-                                    (t (interval occ p pat start (fx- i 1) lo hi))))))))))))
+                                    (t (interval occ bwt p pat start (fx- i 1) lo hi))))))))))))
 
   ;; Tail-callable count wrapper around search-slice so fm-count-slice stays a zero-frame leaf on the 97.5% hot path.
   (def- search-count-slice ((idx FmIndex) (pat str) (start i64) (end i64)) -> i64
@@ -811,19 +821,22 @@
   (def fm-count ((idx FmIndex) (pat str)) -> i64
     (fm-count-slice idx pat 0 (len pat)))
 
-  ;; At most 31 LF steps reach the preceding suffix-position sample.
-  (def- resolve-row ((idx FmIndex) (row i64) (steps i64)) -> i64
-    (let* ((m (i64-vec-ref (fmindex-mark idx) (fxshr row 5))) (bit (fxshl 1 (fxand row 31))))
+  ;; At most 31 LF steps reach a sample; sr packs row with the step count above it.
+  (def- resolve-row ((occ Occ) (bwt str) (marks i64-vec) (samples i32-vec) (p i64) (sr i64)) -> i64
+    (let* ((row (fxand sr 67108863)) (m (i64-vec-ref marks (fxshr row 5))) (bit (fxshl 1 (fxand row 31))))
       (if (not (fx= (fxand m bit) 0))
-        (fx+ steps (i32-vec-ref (fmindex-sample idx) (fx+ (fxshr m 32) (i64-popcnt (fxand m (fx- bit 1))))))
-        (let* ((primary (fmindex-primary idx)) (occ (fmindex-rank idx))
-               (c (byte (fmindex-bwt idx) (fx- row (if (fx> row primary) 1 0)))))
-          (resolve-row idx (rank-boundary occ primary c (i32-vec-ref (occ-codes occ) c) row) (fx+ steps 1))))))
+        (fx+ (fxshr sr 26) (i32-vec-ref samples (fx+ (fxshr m 32) (i64-popcnt (fxand m (fx- bit 1))))))
+        (let ((c (byte bwt (if (fx> row p) (fx- row 1) row))))
+          (resolve-row occ bwt marks samples p
+            (fxor (fx+ (fxand sr -67108864) 67108864)
+              (rank-boundary occ p c (i32-vec-ref (occ-codes occ) c) row)))))))
 
   ;; Materializes only the suffix rows in the matched interval.
-  (def- locate-rows ((idx FmIndex) (lo i64) (i i64) (out !i32-vec)) -> i32-vec
+  (def- locate-rows ((occ Occ) (bwt str) (marks i64-vec) (samples i32-vec) (p i64)
+                      (lo i64) (i i64) (out !i32-vec)) -> i32-vec
     (if (fx= i (len out)) out
-      (locate-rows idx lo (fx+ i 1) (i32-vec-set out i (resolve-row idx (fx+ lo i) 0)))))
+      (locate-rows occ bwt marks samples p lo (fx+ i 1)
+        (i32-vec-set out i (resolve-row occ bwt marks samples p (fx+ lo i))))))
 
   ;; Returns ascending byte offsets, or an error if the index is forged or would exceed the result cap.
   (def fm-locate ((idx FmIndex) (pat str)) -> (res/Result i32-vec str)
@@ -831,7 +844,10 @@
       (res/Err "fm: invalid index")
       (let* ((r (search-slice idx pat 0 (len pat))) (lo (fxand r 67108863)) (count (fx- (fxshr r 26) lo)))
         (if (fx> count (lim/automatalimits-results (fmindex-limits idx))) (res/Err "fm: result limit")
-          (res/Ok (lim/sort-offsets (locate-rows idx lo 0 (i32-vec-make count 0)) (len (fmindex-bwt idx))))))))
+          (res/Ok (lim/sort-offsets
+(locate-rows (fmindex-rank idx) (fmindex-bwt idx) (fmindex-mark idx) (fmindex-sample idx)
+                          (fmindex-primary idx) lo 0 (i32-vec-make count 0))
+                    (len (fmindex-bwt idx))))))))
 
   ;; The canonical v1 snapshot is a 16-byte little-endian header and the sentinel-free BWT.
   (def fm-encode ((idx FmIndex)) -> (res/Result str str)
@@ -858,7 +874,7 @@
   ;; Derived occurrence and suffix sample tables are rebuilt, never trusted from the wire.
   (def- decode-body ((blob str) (n i64) (p i64) (limits lim/AutomataLimits)) -> (res/Result FmIndex str)
     (let* ((freq (histogram blob 16 (len blob) (i32-vec-make 256 0))) (code (codes freq 0 0 (i32-vec-make 257 -1))))
-      (if (fx> (checkpoint-lanes n (i32-vec-ref code 256)) (lim/automatalimits-lanes limits))
+      (if (fx> (fx* (i32-vec-ref code 256) (fx+ 1 (fxshr (fx+ n 255) 8))) (lim/automatalimits-lanes limits))
         (res/Err "fm: checkpoint limit")
         (let* ((bwt (sub blob 16 (len blob)))
                (lf (make-lf bwt p 0 (bases freq 0 0 (i32-vec-make 256 0)) (i32-vec-make (fx+ n 1) 0))))
