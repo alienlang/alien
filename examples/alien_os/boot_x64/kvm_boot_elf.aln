@@ -1,6 +1,6 @@
 ;;; Pure-Alien ELF64/PVH kernel staging and KVM memory-slot registration for kvm_boot. boot-warm-entry.o reads
-;;; the headers, the Xen PVH note and the segment bytes; boot_elf_s.aln validates every span before any segment is
-;;; staged; boot_slots.aln programs the KVM slots. Loading finishes before /dev/kvm is opened.
+;;; the headers, the Xen PVH note and the segment bytes; boot_elf_s.als validates every span before any segment is
+;;; staged; boot_slots.als programs the KVM slots. Loading finishes before /dev/kvm is opened.
 ;;;
 ;;; ElfImage (1576 B, one per kb_elf_slot): entry@0, 64 x {addr, filesz, data}@8, nsegs@1544, rw_segments@1552,
 ;;; rw_start@1560, rw_end@1568. Loader scratch (3728 B, static, after the last ElfImage): Elf64_Ehdr@0,

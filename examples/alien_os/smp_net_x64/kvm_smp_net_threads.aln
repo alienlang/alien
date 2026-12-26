@@ -1,6 +1,6 @@
 ;;; Pure-Alien multi-threaded VMM runtime for kvm_smp_net (--lib per-thread TC):
 ;;; vm_finish, COM1 I/O wrapper, vCPU KVM_RUN loop, VirtIO-Net RX/poll device threads,
-;;; and watchdog thread. Every device event is one kvm_smp_net_device.aln leaf that takes the
+;;; and watchdog thread. Every device event is one kvm_smp_net_device.als leaf that takes the
 ;;; Vnet lock itself and never calls back into this thread's Alien runtime.
 
 (module kvm_smp_net_threads

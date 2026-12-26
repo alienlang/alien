@@ -2,7 +2,7 @@
  * uniform 22-quadword trap frame stubs (with SWAPGS for Ring-3 entries) and the Ring-3 domain code.
  * Flag discipline: the BSP and every AP load RFLAGS = 2 (AC, DF, IF, TF, NT and IOPL clear) as soon as they have
  * a stack, and every trap stub clears RFLAGS.AC and DF before calling any kernel leaf. Typed Alien-S starts
- * at the x86-64 ABI, after the mode switch, segment reload and bootstrap stack setup (smp_guest_entry.aln). */
+ * at the x86-64 ABI, after the mode switch, segment reload and bootstrap stack setup (smp_guest_entry.als). */
 
 .section .note.Xen,"a",@note
 .balign 4

@@ -27,7 +27,7 @@
 ;; Keep these shared with boot_x64 and the freestanding desktop guest, including their bounds checks.
 (def- shared-src () -> str !fs-ro
   (let ((boot "examples/alien_os/boot_x64/"))
-    (cat (read-file (cat boot "kvm_boot_policy.aln")) "\n" (read-file (cat boot "boot_elf_s.aln")) "\n"
+    (cat (read-file (cat boot "kvm_boot_policy.als")) "\n" (read-file (cat boot "boot_elf_s.als")) "\n"
          (quoted-groups (parse-lisp (read-file (cat boot "leaves/boot_warm_leaves.aln")))
            '(xa-bw-vblk-base-src xa-bw-vblk-mmio-src xa-bw-vblk-chain-src xa-bw-cpu-elf-src))
          (quoted-groups (parse-lisp (read-file "examples/alien_os/desktop_hw/desktop_hw_guest_leaves.aln"))

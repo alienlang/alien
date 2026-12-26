@@ -544,7 +544,7 @@ caller from a later trap. S3-8c gives this a checked form.
   `os_enter_user` in `user_entry.S`.
 - **Compatibility with standalone S3-6 transfers:** standalone S3-6 `x64-iretq-enter!` and `x64-sysretq-enter!` remain
   byte-for-byte unchanged, preserving existing callers such as `boot_probe_enter`
-  ([`boot_entry_s.aln`](../../../examples/alien_os/boot_x64/boot_entry_s.aln) lines 3-4, which enters with `RFLAGS = 2`
+  ([`boot_entry_s.als`](../../../examples/alien_os/boot_x64/boot_entry_s.als) lines 3-4, which enters with `RFLAGS = 2`
   and `IF == 0`) and the `+0 B` unchanged-object guarantee. Inside `kctx-run!` (and on `x64-frame-enter!`), S3-8
   attaches `:sel (kcs ucs uss)` and optional `:allow-user-cli` and emits the full Section 4.2 Ring-3 exit checks before
   every x86-64 transfer (`x64-frame-enter!`, `x64-iretq-enter!`, and `x64-sysretq-enter!`, where `SYSRETQ` uses

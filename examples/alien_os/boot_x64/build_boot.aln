@@ -37,7 +37,7 @@
         "boot-warm-leaves.elf" "boot-warm-leaves.elf.map" "boot-warm-leaves.S"
         "boot-warm-leaves.x64.airdump" "boot-warm-leaves.a64.mir" "boot-warm-leaves.o"
         "boot-warm-entry.o" "boot-warm-vmm.bin" "boot-host.o" "boot-probe.o" "boot-probe.mir"
-        "boot-policy.aln" "boot-policy.h" "boot-policy.o" "boot-policy.mir" "boot-elf.o" "boot-elf.mir"
+        "boot-policy.aln" "boot-policy.als" "boot-policy.h" "boot-policy.o" "boot-policy.mir" "boot-elf.o" "boot-elf.mir"
         "boot-entry-s.o" "boot-entry-s.mir" "user-domain.h" "user-domain.mir" "user-domain-isa.o" "user-domain-isa.mir"
         "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
         "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
@@ -385,13 +385,13 @@
          (verify-dump-opts verifier (cat work "/boot-hal-isa.x64.airdump") nil 7 "HAL ISA x86-64")
          (verify-isa-unpriv-reject verifier (cat work "/boot-hal-isa.x64.airdump"))
          (r0/emit-guest-core-obj (cat work "/guest-core.o"))
-         (boot-s verifier work (cat src "user_domain.aln") "user-domain" "x86-64-none" (list "--allow-static-mut")
+         (boot-s verifier work (cat src "user_domain.als") "user-domain" "x86-64-none" (list "--allow-static-mut")
                  (list "--emit-header" (cat work "/user-domain.h") "--emit-struct-defs"))
          ;; The emitted header asserts each struct layout, including the packed TSS and gate, under the platform C ABI.
          (boot-command (list cc "-std=c11" "-ffreestanding" "-m64" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
                              "-x" "c" (cat work "/user-domain.h")) 120)
-         (boot-s verifier work (cat src "user_domain_isa.aln") "user-domain-isa" "x86-64-none" (list "--allow-priv-isa") nil)
-         (boot-s verifier work (cat src "boot_entry_s.aln") "boot-entry-s" "x86-64-none" (list "--allow-priv-isa") nil)
+         (boot-s verifier work (cat src "user_domain_isa.als") "user-domain-isa" "x86-64-none" (list "--allow-priv-isa") nil)
+         (boot-s verifier work (cat src "boot_entry_s.als") "boot-entry-s" "x86-64-none" (list "--allow-priv-isa") nil)
          (ud0/emit-ud-core-obj (cat work "/ud-core.o") (cat work "/user-domain.h"))
          (el0/emit-alienfs-obj (cat work "/alienfs.o"))
          (boot-command (list cc "-m64" "-c" (cat src "boot_entry.S") "-o" entry) 120)
@@ -439,10 +439,10 @@
          (verify-dump verifier (cat work "/boot-warm-leaves.a64.mir") 18 "warm AArch64")
          (boot-command (list as "--64" "-I" work "-o" wl-o (cat work "/boot-warm-leaves.S")) 120)
          (bwe/emit-boot-warm-entry-obj we-o)
-         (boot-s verifier work (cat (boot-src) "boot_elf_s.aln") "boot-elf" "x86-64-none" nil nil)
-         (let ((policy (cat work "/boot-policy.aln")))
-           (write-file policy (cat (read-file (cat (boot-src) "kvm_boot_policy.aln")) "\n"
-                                   (read-file (cat (boot-src) "boot_slots.aln"))))
+         (boot-s verifier work (cat (boot-src) "boot_elf_s.als") "boot-elf" "x86-64-none" nil nil)
+         (let ((policy (cat work "/boot-policy.als")))
+           (write-file policy (cat (read-file (cat (boot-src) "kvm_boot_policy.als")) "\n"
+                                   (read-file (cat (boot-src) "boot_slots.als"))))
            (boot-s verifier work policy "boot-policy" "x86-64-linux" (list "--allow-syscall") nil))
          (boot-command (list ld "-r" "-o" (cat work "/boot-host.o") we-o wl-o
                              (cat work "/boot-elf.o") (cat work "/boot-policy.o")) 120)
@@ -451,9 +451,9 @@
                        120)
          (hb0/emit-kb-host-shim-obj shim-o)
          (boot-command (list ld "-r" "-o" aln-o raw-o shim-o (cat work "/boot-host.o")) 120)
-         (boot-s verifier work (cat (boot-src) "kvm_boot_faults.aln") "kvm-boot-faults" "x86-64-linux" nil nil)
+         (boot-s verifier work (cat (boot-src) "kvm_boot_faults.als") "kvm-boot-faults" "x86-64-linux" nil nil)
          (boot-command (list cc aln-o (cat work "/kvm-boot-faults.o") "-lm" "-o" (cat work "/kvm_boot")) 120)
-         (boot-s verifier work (cat (boot-src) "boot_probe.aln") "boot-probe" "x86-64-linux" (list "--allow-syscall") nil)
+         (boot-s verifier work (cat (boot-src) "boot_probe.als") "boot-probe" "x86-64-linux" (list "--allow-syscall") nil)
          (boot-command (list cc "-m64" "-nostdlib" "-static" "-no-pie" "-Wl,--build-id=none"
                              (cat (boot-src) "boot_probe.S") (cat work "/boot-probe.o") "-o" (cat work "/boot_probe"))
                        120))))

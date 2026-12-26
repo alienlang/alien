@@ -1,5 +1,5 @@
 ;;; examples/alien_os/smp_net_x64/vmm_vnet_leaves.aln -- Freestanding dual-arch (x86-64 + AArch64)
-;;; --strict-unpriv Typed Alien-S leaves for kvm_smp_net_device.aln's VirtIO-MMIO v2 device:
+;;; --strict-unpriv Typed Alien-S leaves for kvm_smp_net_device.als's VirtIO-MMIO v2 device:
 ;;; ring placement, pairwise disjointness, GPA aperture check, MMIO register read/write,
 ;;; status transitions, single-fetch descriptor walks and atomic ring and error publication.
 ;;; The caller holds Vnet.lock from the first device access through TX send or RX completion.
