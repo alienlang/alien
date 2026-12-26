@@ -671,6 +671,30 @@
       (chk (wave7-err-eq? (funcall with-serial "efa1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3") bad)
         "aki-serial: negative 20-octet serial rejected"))))
 
+;; Parse an Ed25519 PKCS#8 v1 key carrying attrs as its [0] attribute content, returning "ok" only when the seed round-trips.
+(def- pkcs8-attrs-verdict ((attrs str)) -> str
+  (let ((seed "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0"))
+    (match (x509/pkcs8-parse-der
+             (tlv1 48 (cat (tlv1 2 (bytes-byte 0)) (h2b "300506032b6570") (tlv1 4 (tlv1 4 seed)) (tlv1 160 attrs))))
+      ((r/Err e) e)
+      ((r/Ok k) (match k ((x509/PrivEd25519 s _p) (if (equal s seed) "ok" "wrong seed")) (_ "wrong key type"))))))
+
+;; Interop: PKCS#8 attributes in any order load, while malformed attributes are still rejected in any position.
+(def- test-pkcs8-attr-order ((fails (list str))) -> (list str)
+  (let* ((name-attr (tlv1 48 (cat (tlv1 6 (h2b "2a864886f70d010914")) (tlv1 49 (tlv1 30 (h2b "006b0065007900310032"))))))
+         (ku-attr (tlv1 48 (cat (tlv1 6 (h2b "551d0f")) (tlv1 49 (tlv1 3 (h2b "0780"))))))
+         (empty-set (tlv1 48 (cat (tlv1 6 (h2b "551d0f")) (tlv1 49 ""))))
+         (eoc-attr (tlv1 48 (cat (tlv1 6 (h2b "551d0f")) (tlv1 49 (h2b "0000"))))))
+    (->> fails
+      (chk (equal (pkcs8-attrs-verdict (cat ku-attr name-attr)) "ok") "pkcs8-attrs: DER-sorted attributes accepted")
+      (chk (equal (pkcs8-attrs-verdict (cat name-attr ku-attr)) "ok") "pkcs8-attrs: unsorted attributes accepted")
+      (chk (equal (pkcs8-attrs-verdict (cat name-attr (tlv1 2 (bytes-byte 1)))) "x509: PKCS#8 Attribute must be SEQUENCE")
+        "pkcs8-attrs: non-SEQUENCE after unsorted attribute rejected")
+      (chk (equal (pkcs8-attrs-verdict (cat name-attr empty-set)) "x509: PKCS#8 Attribute values SET must not be empty")
+        "pkcs8-attrs: empty value SET after unsorted attribute rejected")
+      (chk (has-sub? (pkcs8-attrs-verdict (cat name-attr eoc-attr)) "BER end-of-contents")
+        "pkcs8-attrs: BER end-of-contents after unsorted attribute rejected"))))
+
 ;; Run every regression check and print a structured verdict.
 (def- run-regress ((slack f64) (check-timing bool)) -> i64 (!io !try)
   (let ((fails (->> nil
@@ -689,7 +713,8 @@
                  (test-wave5-san-gn-encoding)
                  (test-wave7-verify-hardening)
                  (test-ku-untrimmed-issuer)
-                 (test-aki-serial-width))))
+                 (test-aki-serial-width)
+                 (test-pkcs8-attr-order))))
     (if (null fails)
       (progn (print "X509_REGRESS_OK") 0)
       (progn (print (cat "X509_REGRESS_FAIL " (str (reverse fails)))) 1))))
