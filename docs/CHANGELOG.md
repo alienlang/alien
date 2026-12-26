@@ -416,13 +416,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   theorem shows that its proof depends on the shipped code, not that the faults or the theorems are complete. Several
   proofs that had relied on a lemma now check the shipped function, and the TLS 1.3 handshake theorem also covers a badly
   framed second message.
-- The AlienPic playground query guard now holds aggregates to the 24-column output cap that it already applied to scans,
-  projections, joins and windows. A grouped query with 10 group columns and 16 aggregates used to pass with 26 columns.
-- Twelve new audio suites compare the shipped audio runtime with references written from the published equations and
-  formats: RNNoise, RNN-VAD, reverb, filter bank, echo canceller, binaural and pitch nodes, synthesizer nodes, Opus
-  framing and range coding, register pools, emitted loops, the Windows object auditor, the native shims' queue, drift and
-  clock steps, and the worklet's event copy. The older suites missed many planted faults in this code. The new ones catch
-  them, and they found no bug in the shipped runtime.
+- The AlienPic playground query guard now holds aggregates and empty results to the 24-column output cap that it already
+  applied to scans, projections, joins and windows. A grouped query with 10 group columns and 16 aggregates used to pass
+  with 26 columns, and so did a wider query whose filter can never be true.
+- Thirteen new audio suites compare the shipped audio runtime with references written from the published equations and
+  formats: RNNoise, RNN-VAD, reverb, filter bank, echo canceller, binaural and pitch nodes, synthesizer nodes, both
+  channels and off-centre settings of mixers, dynamics, chorus, convolution and effects, Opus framing and range coding,
+  register pools, emitted loops, the Windows object auditor, the native shims' queue, drift and clock steps, and the
+  worklet's event copy. The older suites missed many planted faults in this code. The new ones catch them, and they found
+  no bug in the shipped runtime. The [verification guide](verification-and-security.md) names examples of what is still
+  not covered.
 - Optimized AArch64 `-O2` bump allocation, cold-call shrink-wrapping, and `i32-vec` bounds-check codegen: enabled
   inline small-vector allocation (`vec-make-fast`) for spilled destinations with strictly ascending zero-overlap 16B
   `stp` fills (avoiding backward overlapping store-buffer stalls on Neoverse-V2), added post-pair straight-line

@@ -816,7 +816,7 @@ That total mixes proofs that say something about shipped code with proofs that d
 [provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
 [`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
 not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
-- **Bound to shipped code:** 135 files, 5,702 public theorems. Each file proves facts about definitions that
+- **Bound to shipped code:** 136 files, 5,707 public theorems. Each file proves facts about definitions that
   `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
   such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
   test.
@@ -1347,7 +1347,13 @@ the approved recovery process.
       claims and fail the compiled leaves.
     - The three model files say nothing about the shipped runtime on their own. The suites under
       [`tests/audio_rt/`](../tests/audio_rt/) check the same ground on the shipped code, against independent
-      references and at both sides of each limit.
+      references. They do not cover everything. Known
+      examples of changes that no suite notices: the 32 kHz band split (its constants and most of its state), the
+      overlap-add of RNNoise, which held note an MPE voice keeps after a steal, a voice whose gate returns during its
+      release, an Ogg stream with a missing page, the reset of the echo canceller after divergence and small changes of
+      its step size, the parameter replay of the CLAP adapter in activate and reset, note-ons with velocity 0 past event 256
+      in the Audio Unit adapter, and in the Android duplex callback the frame it repeats, its gap flag after a drop and old
+      audio after an error. None of these is claimed by the three model files.
 - **On-Device Mobile AI (`ml_mobile`) Proofs & Extracted Contracts:**
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/)
     (five `MlMobile*TypedExtracted` modules and five `MlMobile*Proofs` companions)
