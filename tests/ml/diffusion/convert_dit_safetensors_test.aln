@@ -1,0 +1,2207 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/diffusion/convert_dit_safetensors_test.aln -- Exhaustive integration, golden-parity,
+;;; and adversarial hardening suite for bench/ml/diffusion/convert_dit_safetensors.aln.
+;;;
+;;; Covers:
+;;;   - Pure (--caps none) core checks (convert_dit_safetensors_core_checks.aln), including embedded authentic
+;;;     PyTorch 2.8 torch.save(nn.Sequential(...).state_dict()) ZIP & legacy fixtures and mutant killers
+;;;   - Strict compilation (--strict-types -O2 --verify-ir; --caps none on core & core checks)
+;;;   - Byte-for-byte SHA-256 parity across authentic PyTorch 2.8 nn.Module (OrderedDict._metadata BUILD),
+;;;     torch.storage.UntypedStorage + nbytes _rebuild_tensor_v3, Protocol 2/4 ZIP, legacy 5-pickle (incl.
+;;;     sys_info.little_endian=False), big-endian, DEFLATE, non-contiguous strided/transposed/broadcast,
+;;;     scalar, zero-dim, and NaN/-0.0 F32 fixtures, cross-checked against an independent sjson validator
+;;;     and a Python 3 stdlib oracle
+;;;   - Fail-closed rejection of non-empty tensor metadata (authentic lazy-negative _neg_view()), tied/overlapping
+;;;     contiguous tensors, truncated ZIP extra-field TLVs (CD, LFH, data-descriptor), 61-bit fx+ wraparound in
+;;;     ZIP64/legacy headers, DEFLATE CRC/size/trailing faults, short ZIP storage, Protocol 0 opcodes, and
+;;;     stderr C0/DEL/C1/invalid-UTF-8/bidi control escapes
+;;;   - Bounded-memory streaming past 60 MiB (65 MiB sparse view, 64 MiB transposed verifying chunk-2 > 2 MiB
+;;;     bytes, 65 MiB DEFLATE) and pread64 byte-count scaling pin (4 vs 32 disjoint 12-byte views in 2 MiB)
+;;;   - Caller-supplied symlink --dit-dir and HuggingFace-cache symlinked input .bin support (with symlink target
+;;;     blob --out-json collision check) while keeping transformer/, vae/, output leaves, stale BF16s, and all
+;;;     --out-json segments strictly O_NOFOLLOW
+;;;   - CLI validation before --help and before touching disk (trailing '/', '.', '..', CR/LF/NUL/ctrl/UTF-8)
+;;;   - Explicit 0600 -> fchmod 0644 verified under umask 077, 000, 0277, and 0777 (non-DAC) plus strace
+;;;     fchmod:EPERM and fchmodat:EPERM fail-closed regressions
+;;;   - Two-phase staging + rollback-safe multi-output RENAME_EXCHANGE/RENAME_NOREPLACE publication (transformer-only
+;;;     and VAE-only pin killers, 1st/2nd/3rd rename EACCES rollback, pre-COMMIT dir fsync rollback, post-COMMIT
+;;;     3-output fsync/unlinkat/newfstatat EIO non-zero + zero-stray regressions, guard COMMIT read EIO fail-closed
+;;;     regression, guard ACK write EIO non-deadlock regressions, rollback-incomplete backup-filename diagnostic,
+;;;     EINVAL fallback regressions for existing & fresh outputs with fresh rollback/SIGKILL, and --out-json
+;;;     collision rejection against stale *.bf16.safetensors)
+;;;   - Signal cleanup & rollback (SIGTERM, SIGHUP, SIGINT, SIGKILL) via dirfd-anchored isolated setsid
+;;;     --internal-guard covering dir-rename-before-SIGKILL, SIGKILL/TERM/HUP between renames (both pre-existing
+;;;     RENAME_EXCHANGE and fresh RENAME_NOREPLACE), post-COMMIT SIGKILL (pre-existing & fresh), preflight probe
+;;;     SIGKILL, and victim preservation via (dev, ino) verification
+;;;   - Closed stdio (0<&- 1>&- and 2>&-) on BOTH compiled ELF and alien-run (incl. unreadable /proc/<ppid>/fd)
+;;;   - Locked 000/600/444 cwd parents and early 0555 unwritable output dir preflight (with setpriv when root)
+;;;   - Bind-mounted /proc tests (valid u64 rlim_t, clamped soft > INT64_MAX, poisoned limits, missing fdinfo,
+;;;     and spoofed SystemVersion.plist under unshare -r -m + chroot proving strict fail-closed)
+;;;   - RLIMIT_FSIZE exact N vs N-1 boundaries (>, >>, 1<>, 2> fsize=0, /dev/full, EPIPE)
+;;;   - strace fault-injection (pread64:EIO, corrupt/short readback, >2 MiB multi-chunk readback, pwrite64:ENOSPC,
+;;;     fdatasync/fsync pre- and post-commit, renameat2:EACCES, newly created ancestor fsync, temp substitution)
+;;;   - Linear O(N) scaling check (400-tensor checkpoint)
+;;;
+;;; Usage from checkout root:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion \
+;;;     tests/ml/diffusion/convert_dit_safetensors_test.aln
+
+(import convert_dit_safetensors_core :as core)
+(import convert_dit_safetensors_core_checks :as checks)
+(import crypto :as crypto)
+(import deflate :as z)
+(import sjson :as sj)
+(import sh :as sh)
+(import unicode_utf8 :as u)
+
+(type StrList (list str))
+(type EnvPairs (list (pair str (? str))))
+(type ExecRes (tuple i64 str str))
+
+;; Shared test fixture context (compiled ELF or alien-run command prefix).
+(struct Ctx (root str) (dit-src str) (cmd StrList) (env EnvPairs))
+
+;; Optional host tools preflighted once at suite startup (strictly on PATH).
+(struct Tools (strace (? str)) (bash (? str)) (prlimit (? str)) (unshare (? str))
+              (chroot (? str)) (python3 (? str)) (setpriv (? str)) (is-root bool))
+
+;; ---- Core Helpers & Startup Tool Preflight ----
+
+;; Raises with a clear diagnostic label on assertion failure.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "convert_dit_safetensors_test: " label))))
+
+;; Prints a standardized AGENTS.md skip notice and returns 1 skipped check.
+(def- skip-check ((check str) (tool str)) -> i64 !io
+  (print (cat "[SKIP] " check ": " tool " not found"))
+  1)
+
+;; Runs a setup command and requires exit status 0.
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") " failed: " (at r 2)))))
+
+;; Joins a relative path under test root.
+(def- in-root ((c Ctx) (rel str)) -> str
+  (cat (ctx-root c) "/" rel))
+
+;; Prepends wrapper argv words before ctx-cmd.
+(def- under ((c Ctx) (words StrList)) -> Ctx
+  (make-ctx (ctx-root c) (ctx-dit-src c) (append words (ctx-cmd c)) (ctx-env c)))
+
+;; Invokes command under test in cwd with a 60s timeout and deterministic C.UTF-8 locale.
+(def- invoke ((c Ctx) (cwd str) (args StrList)) -> ExecRes !exec
+  (sh/exec-in-dir cwd (ctx-env c)
+    (append (list "timeout" "-k" "2" "60") (append (ctx-cmd c) args)) ""))
+
+;; True when effective uid is 0 (root or inside unshare -r).
+(def- root-user-p () -> bool !exec
+  (equal (at (sh/exec-cmd (list "id" "-u") "") 1) "0\n"))
+
+;; Resolves an optional tool strictly on current PATH via `command -v`.
+(def- path-which ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v \"$1\"" "sh" name) "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (at r 1)) 0))
+      (let* ((s (at r 1)) (n (len s)))
+        (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s))
+      nil)))
+
+;; Runs a bounded 15s capability probe for an optional host tool.
+(def- probe-ok? ((argv StrList)) -> bool !exec
+  (fx= (at (sh/exec-cmd (append (list "timeout" "-k" "2" "15") argv) "") 0) 0))
+
+;; Preflights all optional host tools once at suite startup.
+(def- preflight-tools ((root str)) -> Tools (!fs !exec)
+  (let* ((probe-dir (cat root "/probeproc"))
+         (s0 (path-which "strace"))
+         (strace-bin (if (and (not (null s0))
+                              (probe-ok? (list s0 "--quiet=all" "-o" "/dev/null"
+                                               "-e" "inject=fsync:error=EIO"
+                                               "-e" "inject=pread64:poke_exit=@arg2=21" "--" "true")))
+                       s0 nil))
+         (b0 (path-which "bash"))
+         (bash-bin (if (and (not (null b0)) (probe-ok? (list b0 "-c" "compgen -G / >/dev/null"))) b0 nil))
+         (p0 (path-which "prlimit"))
+         (prlimit-bin (if (and (not (null p0)) (probe-ok? (list p0 "--fsize=64:" "--" "true"))) p0 nil))
+         (py0 (path-which "python3"))
+         (python3-bin (if (and (not (null py0)) (probe-ok? (list py0 "-c" "import json, hashlib, struct, zipfile, pickle"))) py0 nil))
+         (is-root (root-user-p))
+         (sp0 (path-which "setpriv"))
+         (u0 (path-which "unshare"))
+         (c0 (path-which "chroot")))
+    (tool! (list "mkdir" "-p" "--" (cat probe-dir "/self")))
+    (write-file (cat probe-dir "/self/limits") "probe\n")
+    (let* ((unshare-bin
+             (if (and (not (null u0))
+                      (probe-ok? (list u0 "-r" "-m" "/bin/sh" "-c"
+                                       "mount --bind \"$1\" /proc && [ \"$(cat /proc/self/limits)\" = probe ]"
+                                       "sh" probe-dir)))
+               u0 nil))
+           (setpriv-bin
+             (if (null sp0)
+               nil
+               (let ((sp-args (list sp0 "--inh-caps=-dac_override,-dac_read_search"
+                                    "--bounding-set=-dac_override,-dac_read_search" "true")))
+                 (cond
+                   ((and is-root (probe-ok? sp-args)) sp0)
+                   ((and (not is-root) (not (null unshare-bin))
+                         (probe-ok? (append (list unshare-bin "-r") sp-args))) sp0)
+                   (t nil)))))
+           (chroot-bin
+             (if (and (not (null unshare-bin)) (not (null c0))
+                      (probe-ok? (list unshare-bin "-r" "-m" "/bin/sh" "-c"
+                                       "mount -t tmpfs tmpfs \"$1\" && exec \"$2\" / true"
+                                       "sh" probe-dir c0)))
+               c0 nil)))
+      (tool! (list "rm" "-rf" "--" probe-dir))
+      (make-tools strace-bin bash-bin prlimit-bin unshare-bin chroot-bin python3-bin setpriv-bin is-root))))
+
+;; True when every element of xs is present in ys.
+(def- all-in? ((xs StrList) (ys StrList)) -> bool
+  (or (null xs) (and (not (null (member (car xs) ys))) (all-in? (cdr xs) ys))))
+
+;; Verifies directory dir holds exactly the expected filenames (order-independent; catches leaked temp files).
+(def- check-dir-entries ((dir str) (want StrList) (label str)) -> bool !fs-ro
+  (let ((ents (sys-readdir-result dir)))
+    (require (and (fx= (length ents) (length want)) (all-in? ents want) (all-in? want ents))
+      (cat label ": dir entries " (format-sexp ents) " != " (format-sexp want)))))
+
+;; Creates a fresh DiT checkpoint directory populated with the golden transformer and VAE .bin fixtures.
+(def- make-dit-dir ((dst str) (tr-bin str) (vae-bin str)) -> bool (!fs !exec)
+  (tool! (list "rm" "-rf" "--" dst))
+  (tool! (list "mkdir" "-p" "--" (cat dst "/transformer") (cat dst "/vae")))
+  (write-file (cat dst "/transformer/diffusion_pytorch_model.bin") tr-bin)
+  (write-file (cat dst "/vae/diffusion_pytorch_model.bin") vae-bin)
+  t)
+
+;; Repeats piece k times into a pre-sized strbuf.
+(def- repeat-loop ((piece str) (k i64) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (repeat-loop piece (fx- k 1) (strbuf-push-str! out piece))))
+
+;; Builds a string consisting of k copies of piece.
+(def- repeat-str ((piece str) (k i64)) -> str
+  (repeat-loop piece k (strbuf-new (fx* (len piece) k))))
+
+;; Returns permission mode bits (0..07777) of path via sys-lstat.
+(def- file-mode ((path str)) -> i64 !fs-ro
+  (fxand (nth 2 (sys-lstat path)) 4095))
+
+;; Lowercase hex SHA-256 of a byte string.
+(def- sha256-hex ((s str)) -> str
+  (crypto/hex-encode (sha256 s)))
+
+;; Independent strict-typed safetensors image validator using sjson/decode: verifies 8-byte header alignment,
+;; exact __metadata__ (format == "pt", source_sha256 == want-src-sha), tensor count, F32 dtype, and exact payload tiling.
+(def- verify-st-image ((raw str) (want-count i64) (want-src-sha str) (label str)) -> bool
+  (require (and (fx>= (len raw) 16) (fx= (bytes-u32-at raw 4) 0)) (cat label ": header len valid"))
+  (let* ((hlen (bytes-u32-at raw 0))
+         (pay-off (fx+ 8 hlen))
+         (pay-sz (fx- (len raw) pay-off)))
+    (require (and (fx>= hlen 2) (fx= (fxmod hlen 8) 0) (fx<= pay-off (len raw)))
+      (cat label ": 8-byte aligned header within bounds"))
+    (let ((dec (sj/decode (sub raw 8 pay-off))))
+      (require (eq (car dec) 'ok) (cat label ": valid JSON header"))
+      (let* ((hdr (cdr dec))
+             (meta (sj/jget-map hdr "__metadata__" (map)))
+             (tmap (del hdr "__metadata__"))
+             (ks (map-keys tmap)))
+        (require (equal (sj/jget-str meta "format" "") "pt") (cat label ": __metadata__.format == pt"))
+        (require (equal (sj/jget-str meta "source_sha256" "") want-src-sha) (cat label ": __metadata__.source_sha256"))
+        (require (fx= (length ks) want-count) (cat label ": tensor count"))
+        (verify-st-tiling ks tmap pay-sz 0 label)))))
+
+;; Verifies every tensor descriptor has dtype == "F32" and valid data_offsets within [0..pay-sz] covering total bytes.
+(def- (verify-st-tiling v) ((ks StrList) (tmap (map str v)) (pay-sz i64) (sum-nb i64) (label str)) -> bool
+  (if (null ks)
+    (require (fx= sum-nb pay-sz) (cat label ": exact payload byte coverage"))
+    (let* ((k (car ks))
+           (entry (get tmap k))
+           (dt (sj/jget-str entry "dtype" ""))
+           (offs (sj/jget-vec entry "data_offsets" (vec))))
+      (require (equal dt "F32") (cat label ": tensor " k " dtype F32"))
+      (require (fx= (len offs) 2) (cat label ": tensor " k " data_offsets len 2"))
+      (let ((lo (at offs 0)) (hi (at offs 1)))
+        (require (and (fx>= lo 0) (fx<= lo hi) (fx<= hi pay-sz)) (cat label ": tensor " k " offsets in range"))
+        (verify-st-tiling (cdr ks) tmap pay-sz (fx+ sum-nb (fx- hi lo)) label)))))
+
+;; ---- 1. CLI, Golden Byte-for-Byte SHA-256 Parity, Formats & Error Matrix ----
+
+;; Verifies CLI validation before --help, golden SHA-256 parity, sjson safetensors validation, and --remove-old-bf16.
+(def- check-cli-and-golden ((c Ctx) (tag str)) -> bool (!fs !fs-ro !exec)
+  (let* ((work (in-root c "work"))
+         (dit (in-root c (cat "dit_" tag)))
+         (out-nested (in-root c (cat "nested_" tag "/anc1/anc2/summary.json")))
+         (tr-bin (checks/build-fixture-transformer-bin))
+         (vae-bin (checks/build-fixture-vae-bin))
+         (tr-sha (sha256-hex tr-bin))
+         (vae-sha (sha256-hex vae-bin))
+         (want-tr-st (checks/expected-transformer-safetensors))
+         (want-vae-st (checks/expected-vae-safetensors)))
+    (make-dit-dir dit tr-bin vae-bin)
+    ;; --help succeeds cleanly.
+    (let ((rh (invoke c work (list "--help"))))
+      (require (and (fx= (at rh 0) 0)
+                    (equal (at rh 1) (cat (core/help-text) "\n"))
+                    (equal (at rh 2) ""))
+        (cat tag ": --help exact output")))
+    ;; Invalid flags and output paths MUST fail with exit 2 BEFORE --help AND BEFORE creating parent dirs!
+    (let ((no-create (in-root c (cat "never_created_" tag))))
+      (let ((r1 (invoke c work (list "--bogus" "--help")))
+            (r2 (invoke c work (list "--out-json" (cat no-create "/sub/") "--help")))
+            (r3 (invoke c work (list "--out-json" (cat no-create "/.") "--help")))
+            (r4 (invoke c work (list "--out-json" (cat no-create "/..") "--help")))
+            (r5 (invoke c work (list "--out-json" (cat no-create "/a/../b.json") "--help")))
+            (r6 (invoke c work (list "--out-json" (cat no-create "/a\nb.json") "--help")))
+            (r7 (invoke c work (list "--out-json" (cat no-create "/a\rb.json") "--help")))
+            (r8 (invoke c work (list "--out-json" (cat no-create "/a" (bytes-byte 31) "b.json") "--help")))
+            (r9 (invoke c work (list "--out-json" (cat no-create "/a" (bytes-byte 127) "b.json") "--help")))
+            (r10 (invoke c work (list "--out-json" (cat no-create "/" (bytes-byte 255) ".json") "--help")))
+            (r11 (invoke c work nil)))
+        (require (and (fx= (at r1 0) 2) (equal (at r1 1) "")) (cat tag ": --bogus --help exit 2"))
+        (require (and (fx= (at r2 0) 2) (equal (at r2 1) "")) (cat tag ": trailing / before help"))
+        (require (and (fx= (at r3 0) 2) (equal (at r3 1) "")) (cat tag ": . leaf before help"))
+        (require (and (fx= (at r4 0) 2) (equal (at r4 1) "")) (cat tag ": .. leaf before help"))
+        (require (and (fx= (at r5 0) 2) (equal (at r5 1) "")) (cat tag ": interior .. before help"))
+        (require (and (fx= (at r6 0) 2) (equal (at r6 1) "")) (cat tag ": LF before help"))
+        (require (and (fx= (at r7 0) 2) (equal (at r7 1) "")) (cat tag ": CR before help"))
+        (require (and (fx= (at r8 0) 2) (equal (at r8 1) "")) (cat tag ": 0x1f before help"))
+        (require (and (fx= (at r9 0) 2) (equal (at r9 1) "")) (cat tag ": 0x7f before help"))
+        (require (and (fx= (at r10 0) 2) (equal (at r10 1) "")) (cat tag ": invalid utf8 before help"))
+        (require (and (fx= (at r11 0) 2) (equal (at r11 1) "")) (cat tag ": missing --dit-dir exit 2"))
+        (require (null (sys-lstat no-create)) (cat tag ": bad paths created 0 dirs"))))
+    ;; Default upstream SHA-256 pin rejects synthetic fixture with exact mismatch error!
+    (let ((rpin (invoke c work (list "--dit-dir" dit))))
+      (require (and (fx= (at rpin 0) 1) (fx>= (string-find (at rpin 2) "SHA-256 mismatch" 0) 0))
+        (cat tag ": default upstream SHA-256 pin mismatch"))
+      (require (null (sys-lstat (cat dit "/transformer/diffusion_pytorch_model.safetensors")))
+        (cat tag ": mismatch wrote no output")))
+    ;; Plant stale BF16 files and run full pinned conversion with --remove-old-bf16 and nested --out-json!
+    (write-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors") "old1")
+    (write-file (cat dit "/vae/decoder.bf16.safetensors") "old2")
+    (write-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors") "old3")
+    (let ((rok (invoke c work (list "--dit-dir" dit
+                                    "--expected-transformer-sha256" tr-sha
+                                    "--expected-vae-sha256" vae-sha
+                                    "--remove-old-bf16"
+                                    "--out-json" out-nested))))
+      (require (and (fx= (at rok 0) 0) (equal (at rok 2) ""))
+        (cat tag ": golden pinned conversion failed: " (at rok 2)))
+      ;; Exact byte-for-byte & SHA-256 parity on BOTH safetensors files!
+      (let ((got-tr (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")))
+            (got-vae (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")))
+            (got-json (read-file out-nested)))
+        (require (equal got-tr want-tr-st) (cat tag ": transformer safetensors byte-exact parity"))
+        (require (equal (sha256-hex got-tr) (sha256-hex want-tr-st)) (cat tag ": transformer SHA-256 parity"))
+        (require (equal got-vae want-vae-st) (cat tag ": vae safetensors byte-exact parity"))
+        (require (equal (sha256-hex got-vae) (sha256-hex want-vae-st)) (cat tag ": vae SHA-256 parity"))
+        (require (equal (at rok 1) (cat got-json "\n")) (cat tag ": stdout == out-json + newline"))
+        ;; Independent sjson-based safetensors round-trip verification!
+        (verify-st-image got-tr 6 tr-sha (cat tag ": transformer safetensors check"))
+        (verify-st-image got-vae 2 vae-sha (cat tag ": vae safetensors check")))
+      ;; Verify all 3 stale BF16 files were removed and 0 temp files remain!
+      (check-dir-entries (cat dit "/transformer")
+        (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors")
+        (cat tag ": transformer dir clean"))
+      (check-dir-entries (cat dit "/vae")
+        (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors")
+        (cat tag ": vae dir clean")))
+    ;; Re-run with --skip-sha-pin and relative --dit-dir!
+    (let ((rskip (invoke c (ctx-root c) (list "--dit-dir" (cat "dit_" tag) "--skip-sha-pin"))))
+      (require (and (fx= (at rskip 0) 0) (equal (at rskip 2) "")
+                    (fx>= (string-find (at rskip 1) (cat "\"dit_dir\": \"" dit "\"") 0) 0))
+        (cat tag ": --skip-sha-pin relative --dit-dir failed: " (at rskip 2))))
+    (tool! (list "rm" "-rf" "--" dit (in-root c (cat "nested_" tag))))))
+
+;; Independent oracle: true iff s[i..end) is valid UTF-8 with zero C0 (< 0x20), DEL (0x7f),
+;; C1 (U+0080..U+009F), bidi control, or line/paragraph separator codepoints.
+(def- no-ctrl-bytes-loop ((s str) (i i64) (end i64)) -> bool
+  (if (fx>= i end)
+    t
+    (let ((d (u/dec s i end)))
+      (if (fx< d 0)
+        nil
+        (let ((cp (fxshr d 3))
+              (blen (fxand d 7)))
+          (and (fx>= cp 32)
+               (not (fx= cp 127))
+               (not (and (fx>= cp 128) (fx<= cp 159)))
+               (not (fx= cp 1564))
+               (not (fx= cp 8206)) (not (fx= cp 8207))
+               (not (and (fx>= cp 8232) (fx<= cp 8238)))
+               (not (and (fx>= cp 8294) (fx<= cp 8297)))
+               (no-ctrl-bytes-loop s (fx+ i blen) end)))))))
+
+;; Verifies a single-line stderr message has zero raw C0/DEL/C1/invalid-UTF-8/bidi bytes before its final '\n'.
+(def- check-stderr-sanitized ((err str) (label str)) -> bool
+  (let* ((n (len err))
+         (end (if (and (fx> n 0) (fx= (byte err (fx- n 1)) 10)) (fx- n 1) n)))
+    (require (and (fx> end 0) (no-ctrl-bytes-loop err 0 end))
+      (cat label ": raw control or bidi byte leaked to stderr: " (format-sexp err)))))
+
+;; Verifies legacy 5-pickle (incl. little_endian=False), big-endian, DEFLATE, torch.storage.UntypedStorage v3,
+;; authentic PyTorch 2.8 nn.Sequential (OrderedDict._metadata BUILD), transformer-only & VAE-only SHA-256 pin
+;; rollback safety, and hostile/corrupt .bin format rejections.
+(def- check-variants-and-rejections ((c Ctx)) -> bool (!fs !fs-ro !exec)
+  (let* ((work (in-root c "work"))
+         (dit (in-root c "dit_var"))
+         (tr-bin (checks/build-fixture-transformer-bin))
+         (vae-bin (checks/build-fixture-vae-bin))
+         (tr-sha (sha256-hex tr-bin))
+         (vae-sha (sha256-hex vae-bin))
+         (want-vae-st (checks/expected-vae-safetensors))
+         (want-vae-payload (sub want-vae-st (fx+ 8 (bytes-u32-at want-vae-st 0)) (len want-vae-st))))
+    ;; 1. Authentic PyTorch 2.8 torch.save(nn.Sequential(...).state_dict()) ZIP & Legacy byte-exact parity (Opus C1 / Sol M1)!
+    (make-dit-dir dit (checks/build-fixture-torch-module-zip-bin) (checks/build-fixture-torch-module-legacy-bin))
+    (let ((rmod (invoke c work (list "--dit-dir" dit "--skip-sha-pin"))))
+      (require (and (fx= (at rmod 0) 0) (equal (at rmod 2) ""))
+        (cat "authentic torch.save module failed: " (at rmod 2)))
+      (require (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors"))
+                      (checks/expected-torch-module-zip-safetensors))
+        "authentic torch.save ZIP nn.Sequential byte-exact parity")
+      (require (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors"))
+                      (checks/expected-torch-module-legacy-safetensors))
+        "authentic torch.save legacy nn.Sequential byte-exact parity"))
+    ;; 2. Legacy 5-pickle (little_endian=True & False), big-endian, DEFLATE, & torch.storage.UntypedStorage v3 parity!
+    (let ((check-var (lambda ((lbl str) (vbin str)) -> bool
+                       (make-dit-dir dit tr-bin vbin)
+                       (let ((r (invoke c work (list "--dit-dir" dit "--skip-sha-pin"))))
+                         (require (and (fx= (at r 0) 0) (equal (at r 2) ""))
+                           (cat "variant " lbl " failed: " (at r 2)))
+                         (let* ((got (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")))
+                                (hlen (bytes-u32-at got 0))
+                                (got-pay (sub got (fx+ 8 hlen) (len got))))
+                           (verify-st-image got 2 (sha256-hex vbin) (cat "variant " lbl " safetensors check"))
+                           (require (equal got-pay want-vae-payload)
+                             (cat "variant " lbl " lossless F32 payload parity")))))))
+      (check-var "legacy-5-pickle" (checks/build-fixture-legacy-bin))
+      (check-var "legacy-little-endian-false" (checks/build-fixture-legacy-le-false-bin))
+      (check-var "big-endian" (checks/build-fixture-bigendian-bin))
+      (check-var "deflate-method-8" (checks/build-fixture-deflate-bin))
+      (check-var "untyped-storage-v3-nbytes" (checks/build-fixture-untyped-v3-bin)))
+    ;; 3a. Transformer-only SHA-256 pin mutant killer (Opus M1a): ONLY --expected-vae-sha256 matches!
+    ;; Kills exp-tr = nil mutant by requiring rc == 1 AND exact transformer filename in stderr!
+    (make-dit-dir dit tr-bin vae-bin)
+    (write-file (cat dit "/transformer/diffusion_pytorch_model.safetensors") "old_tr_keep")
+    (write-file (cat dit "/vae/diffusion_pytorch_model.safetensors") "old_vae_keep")
+    (write-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors") "bf16_1")
+    (write-file (cat dit "/vae/decoder.bf16.safetensors") "bf16_2")
+    (write-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors") "bf16_3")
+    (let ((rtpin (invoke c work (list "--dit-dir" dit
+                                      "--expected-vae-sha256" vae-sha
+                                      "--remove-old-bf16"))))
+      (require (and (fx= (at rtpin 0) 1)
+                    (fx>= (string-find (at rtpin 2) "SHA-256 mismatch" 0) 0)
+                    (fx>= (string-find (at rtpin 2) "transformer/diffusion_pytorch_model.bin" 0) 0))
+        (cat "default transformer SHA-256 pin must reject when VAE matches: rc=" (str (at rtpin 0)) " err=" (at rtpin 2)))
+      (require (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) "old_tr_keep")
+        "bad transformer pin must NOT overwrite existing transformer safetensors")
+      (require (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) "old_vae_keep")
+        "bad transformer pin must NOT overwrite existing vae safetensors")
+      (require (and (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")) "bf16_1")
+                    (equal (read-file (cat dit "/vae/decoder.bf16.safetensors")) "bf16_2")
+                    (equal (read-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors")) "bf16_3"))
+        "bad transformer pin must preserve ALL 3 stale BF16 files"))
+    ;; 3b. VAE-only SHA-256 pin mismatch + two-phase --remove-old-bf16 rollback safety (Opus M2 / Sol M3)!
+    ;; Valid transformer SHA-256 pin + WRONG/default VAE SHA-256 pin must preserve old transformer, old VAE, & ALL 3 BF16s!
+    (let ((rvpin (invoke c work (list "--dit-dir" dit
+                                      "--expected-transformer-sha256" tr-sha
+                                      "--remove-old-bf16"))))
+      (require (and (fx= (at rvpin 0) 1)
+                    (fx>= (string-find (at rvpin 2) "SHA-256 mismatch" 0) 0)
+                    (fx>= (string-find (at rvpin 2) "vae/diffusion_pytorch_model.bin" 0) 0))
+        (cat "default VAE SHA-256 pin must reject when transformer matches: rc=" (str (at rvpin 0)) " err=" (at rvpin 2)))
+      (require (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) "old_tr_keep")
+        "bad VAE pin must NOT overwrite existing transformer safetensors")
+      (require (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) "old_vae_keep")
+        "bad VAE pin must NOT overwrite existing vae safetensors")
+      (require (and (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")) "bf16_1")
+                    (equal (read-file (cat dit "/vae/decoder.bf16.safetensors")) "bf16_2")
+                    (equal (read-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors")) "bf16_3"))
+        "bad VAE pin must preserve ALL 3 stale BF16 files"))
+    ;; 4. Hostile / invalid checkpoints MUST fail closed (preserving old transformer & stale BF16s)!
+    (let ((check-bad (lambda ((lbl str) (vbin str) (want-err str)) -> bool
+                       (make-dit-dir dit tr-bin vbin)
+                       (write-file (cat dit "/transformer/diffusion_pytorch_model.safetensors") "old_tr_untouched")
+                       (write-file (cat dit "/vae/decoder.bf16.safetensors") "bf16_untouched")
+                       (let ((r (invoke c work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16"))))
+                         (require (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) want-err 0) 0))
+                           (cat "bad " lbl " expected '" want-err "', got rc=" (str (at r 0)) " err=" (at r 2)))
+                         (check-stderr-sanitized (at r 2) (cat "bad " lbl " stderr sanitized"))
+                         (require (null (sys-lstat (cat dit "/vae/diffusion_pytorch_model.safetensors")))
+                           (cat "bad " lbl " wrote no vae output"))
+                         (require (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) "old_tr_untouched")
+                           (cat "bad " lbl " preserved old transformer output"))
+                         (require (equal (read-file (cat dit "/vae/decoder.bf16.safetensors")) "bf16_untouched")
+                           (cat "bad " lbl " preserved stale bf16"))))))
+      (check-bad "bf16-dtype" (checks/build-fixture-bad-dtype-bin) "Expected F32 tensor")
+      (check-bad "evil-os-system" (checks/build-fixture-evil-pickle-bin) "weights_only rejected")
+      (check-bad "non-tensor-float" (checks/build-fixture-non-tensor-bin) "Non-tensor entry")
+      (check-bad "authentic-lazy-negative" (checks/build-fixture-torch-lazy-neg-bin) "metadata")
+      (check-bad "tied-contiguous" (checks/build-fixture-tied-bin) "share memory")
+      (check-bad "overlap-contiguous" (checks/build-fixture-overlap-bin) "share memory")
+      (check-bad "hostile-ctrl-tensor-name" (checks/build-fixture-hostile-ctrl-bin) "\\x1b[31m\\r\\nFAKE\\x7f")
+      (check-bad "hostile-ctrl-global" (checks/build-fixture-hostile-global-bin) "\\x1b[31m")
+      (check-bad "hostile-c1-bidi-name" (checks/build-fixture-hostile-c1-bidi-bin) "\\x9b31m\\u202espoof\\u2066")
+      (check-bad "hostile-raw9b-global" (checks/build-fixture-hostile-raw9b-global-bin) "evil\\x9bmod.fn")
+      (check-bad "legacy-ovf-numel-wrap" (checks/build-fixture-legacy-ovf-numel-bin) "truncated inside storage")
+      (check-bad "deflate-bad-crc" (checks/build-fixture-deflate-bad-crc-bin) "CRC-32 mismatch")
+      (check-bad "deflate-bad-size" (checks/build-fixture-deflate-bad-size-bin) "inflated size")
+      (check-bad "deflate-trailing" (checks/build-fixture-deflate-trailing-bin) "trailing bytes")
+      (check-bad "short-zip-storage" (checks/build-fixture-short-zip-storage-bin) "shorter than declared")
+      (check-bad "trunc-extra-lfh" (checks/build-fixture-trunc-extra-lfh-bin) "extra field TLV")
+      (check-bad "trunc-extra-cd" (checks/build-fixture-trunc-extra-cd-bin) "extra field TLV")
+      (check-bad "trunc-extra-dd-lfh" (checks/build-fixture-trunc-extra-dd-bin) "extra field TLV")
+      ;; Corrupt 1 byte inside VAE storage payload to trigger ZIP CRC-32 mismatch!
+      (let* ((good-v (checks/build-fixture-vae-bin))
+             (off (string-find good-v "vae/data/0" 0))
+             ;; Flip a byte inside the data/0 payload after its 8-byte FB extra field.
+             (flip-pos (fx+ off 20))
+             (corrupt-v (cat (sub good-v 0 flip-pos)
+                             (bytes-byte (fxxor (byte good-v flip-pos) 255))
+                             (sub good-v (fx+ flip-pos 1) (len good-v)))))
+        (check-bad "corrupt-crc32" corrupt-v "CRC-32 mismatch")))
+    (tool! (list "rm" "-rf" "--" dit))))
+
+;; Independent Python 3 stdlib oracle cross-checking exact summary json.dumps and safetensors SHA-256 parity.
+(def- check-python-oracle-parity ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((py (tools-python3 tools)))
+    (if (null py)
+      (skip-check "python3-oracle-parity" "python3")
+      (let* ((dit (in-root c "dit_py"))
+             (out-js (in-root c "py_summary.json"))
+             (tr-bin (checks/build-fixture-transformer-bin))
+             (vae-bin (checks/build-fixture-vae-bin))
+             (script (cat "import hashlib, json, os, struct, sys\n"
+                          "dit, out_js, stdout_txt = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                          "def sha(p):\n"
+                          "  return hashlib.sha256(open(p, 'rb').read()).hexdigest()\n"
+                          "def check_st(st_path, bin_path, want_names):\n"
+                          "  raw = open(st_path, 'rb').read()\n"
+                          "  n = struct.unpack('<Q', raw[:8])[0]\n"
+                          "  assert n % 8 == 0, f'unaligned header {n}'\n"
+                          "  hdr = json.loads(raw[8:8+n].decode('utf-8'))\n"
+                          "  assert hdr['__metadata__'] == {'format': 'pt', 'source_sha256': sha(bin_path)}\n"
+                          "  names = [k for k in hdr.keys() if k != '__metadata__']\n"
+                          "  assert names == sorted(want_names), f'{names} != {sorted(want_names)}'\n"
+                          "  return len(names)\n"
+                          "tr_b = os.path.join(dit, 'transformer', 'diffusion_pytorch_model.bin')\n"
+                          "tr_s = os.path.join(dit, 'transformer', 'diffusion_pytorch_model.safetensors')\n"
+                          "va_b = os.path.join(dit, 'vae', 'diffusion_pytorch_model.bin')\n"
+                          "va_s = os.path.join(dit, 'vae', 'diffusion_pytorch_model.safetensors')\n"
+                          "nt = check_st(tr_s, tr_b, ['z.weight','a.bias','m.scalar','empty.z','t.transp','b.expand'])\n"
+                          "nv = check_st(va_s, va_b, ['decoder.conv_out.weight','decoder.conv_out.bias'])\n"
+                          "summary = {'dit_dir': os.path.abspath(dit), 'converted': {\n"
+                          "  'transformer': {'source': tr_b, 'source_sha256': sha(tr_b), 'output': tr_s, 'output_sha256': sha(tr_s), 'num_tensors': nt, 'dtype': 'F32'},\n"
+                          "  'vae': {'source': va_b, 'source_sha256': sha(va_b), 'output': va_s, 'output_sha256': sha(va_s), 'num_tensors': nv, 'dtype': 'F32'},\n"
+                          "}}\n"
+                          "want_js = json.dumps(summary, indent=2, sort_keys=True)\n"
+                          "got_js = open(out_js, 'r', encoding='utf-8').read()\n"
+                          "assert got_js == want_js, f'out_json mismatch:\\n{got_js!r}\\nvs\\n{want_js!r}'\n"
+                          "assert stdout_txt == want_js + '\\n', 'stdout mismatch'\n")))
+        (make-dit-dir dit tr-bin vae-bin)
+        (let ((r (invoke c (in-root c "work") (list "--dit-dir" dit "--skip-sha-pin" "--out-json" out-js))))
+          (require (and (fx= (at r 0) 0) (equal (at r 2) "")) (cat "py oracle run failed: " (at r 2)))
+          (tool! (list py "-c" script dit out-js (at r 1))))
+        (tool! (list "rm" "-rf" "--" dit out-js))
+        0))))
+
+;; ---- 2. Explicit fchmod 0644 (umask 077/000/0277/0777 / fchmod:EPERM) & Special Files ----
+
+;; Verifies explicit mode 0644 under umask 077, 000, 0277, and 0777 (non-DAC), strace fchmod/fchmodat EPERM
+;; fail-closed, caller symlink --dit-dir policy, and symlink/FIFO/dir refusals.
+(def- check-mode-and-special-files ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((work (in-root c "work"))
+         (dit (in-root c "dit_mode"))
+         (out-js (in-root c "mode_summary.json"))
+         (tr-bin (checks/build-fixture-transformer-bin))
+         (vae-bin (checks/build-fixture-vae-bin))
+         (nc (non-dac-ctx c tools))
+         (sk-um (if (null nc)
+                  (skip-check "umask-0777-non-dac" "setpriv")
+                  (let ((check-um
+                          (lambda ((um str)) -> bool
+                            (make-dit-dir dit tr-bin vae-bin)
+                            (tool! (list "rm" "-f" "--" out-js))
+                            (let ((r (invoke (under nc (list "/bin/sh" "-c" (cat "umask " um "; exec \"$@\"") "sh"))
+                                       work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" out-js))))
+                              (require (and (fx= (at r 0) 0) (equal (at r 2) ""))
+                                (cat "umask " um " run failed: rc=" (str (at r 0)) " err=" (at r 2)))
+                              (require (fx= (file-mode (cat dit "/transformer/diffusion_pytorch_model.safetensors")) 420)
+                                (cat "umask " um " transformer mode == 0644"))
+                              (require (fx= (file-mode (cat dit "/vae/diffusion_pytorch_model.safetensors")) 420)
+                                (cat "umask " um " vae mode == 0644"))
+                              (require (fx= (file-mode out-js) 420)
+                                (cat "umask " um " --out-json mode == 0644"))))))
+                    (check-um "077")
+                    (check-um "000")
+                    (check-um "0277")
+                    (check-um "0777")
+                    0))))
+    ;; Reject symlink, FIFO, and directory as output .safetensors, --out-json, stale bf16, and subdirs;
+    ;; verify documented caller-supplied symlink --dit-dir succeeds while symlinked transformer/vae fail (Sol L2)!
+    (let ((sp (in-root c "special"))
+          (target (in-root c "sym_target")))
+      (tool! (list "mkdir" "-p" "--" sp))
+      (write-file target "keep_victim")
+      ;; Caller-supplied symlink for --dit-dir converts cleanly under its target (Sol L2)!
+      (make-dit-dir dit tr-bin vae-bin)
+      (let ((dit-link (cat sp "/dit_symlink")))
+        (tool! (list "ln" "-s" "--" dit dit-link))
+        (let ((rsl (invoke c work (list "--dit-dir" dit-link "--skip-sha-pin"))))
+          (require (and (fx= (at rsl 0) 0) (equal (at rsl 2) "")
+                        (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors"))
+                               (checks/expected-transformer-safetensors)))
+            (cat "caller symlink --dit-dir failed: " (at rsl 2)))))
+      ;; Symlinked transformer/ or vae/ subdirectory under --dit-dir MUST be rejected (O_NOFOLLOW, Sol L2)!
+      (let ((real-tr (cat sp "/real_tr")))
+        (make-dit-dir dit tr-bin vae-bin)
+        (tool! (list "mv" "--" (cat dit "/transformer") real-tr))
+        (tool! (list "ln" "-s" "--" real-tr (cat dit "/transformer")))
+        (require (and (fx= (at (invoke c work (list "--dit-dir" dit "--skip-sha-pin")) 0) 1)
+                      (null (sys-lstat (cat real-tr "/diffusion_pytorch_model.safetensors"))))
+          "refuse symlinked transformer/ subdir"))
+      ;; Symlinked output .safetensors
+      (make-dit-dir dit tr-bin vae-bin)
+      (tool! (list "ln" "-s" "--" target (cat dit "/transformer/diffusion_pytorch_model.safetensors")))
+      (let ((rs (invoke c work (list "--dit-dir" dit "--skip-sha-pin"))))
+        (require (and (fx= (at rs 0) 1) (equal (read-file target) "keep_victim")) "refuse symlink dst .safetensors"))
+      ;; FIFO output .safetensors
+      (make-dit-dir dit tr-bin vae-bin)
+      (tool! (list "mkfifo" "--" (cat dit "/transformer/diffusion_pytorch_model.safetensors")))
+      (let ((rf (invoke c work (list "--dit-dir" dit "--skip-sha-pin"))))
+        (require (fx= (at rf 0) 1) "refuse FIFO dst .safetensors"))
+      ;; Directory output .safetensors
+      (make-dit-dir dit tr-bin vae-bin)
+      (tool! (list "mkdir" "--" (cat dit "/transformer/diffusion_pytorch_model.safetensors")))
+      (let ((rd (invoke c work (list "--dit-dir" dit "--skip-sha-pin"))))
+        (require (fx= (at rd 0) 1) "refuse dir dst .safetensors"))
+      ;; HuggingFace cache layout: symlinked regular input .bin SUCCEEDS with byte-exact parity (Opus L5)!
+      (let ((blobs (in-root c "hf_blobs")))
+        (tool! (list "mkdir" "-p" "--" blobs))
+        (write-file (cat blobs "/tr_blob") tr-bin)
+        (make-dit-dir dit tr-bin vae-bin)
+        (tool! (list "rm" "-f" "--" (cat dit "/transformer/diffusion_pytorch_model.bin")))
+        (tool! (list "ln" "-s" "--" (cat blobs "/tr_blob") (cat dit "/transformer/diffusion_pytorch_model.bin")))
+        (let ((rhl (invoke c work (list "--dit-dir" dit "--skip-sha-pin"))))
+          (require (and (fx= (at rhl 0) 0) (equal (at rhl 2) "")
+                        (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors"))
+                               (checks/expected-transformer-safetensors)))
+            (cat "HF-cache symlinked input .bin failed: " (at rhl 2))))
+        ;; --out-json colliding with the target blob inode behind symlinked input .bin MUST be rejected!
+        (let ((rcol (invoke c work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" (cat blobs "/tr_blob")))))
+          (require (and (fx= (at rcol 0) 1) (fx>= (string-find (at rcol 2) "collide" 0) 0)
+                        (equal (read-file (cat blobs "/tr_blob")) tr-bin))
+            (cat "refuse --out-json colliding with symlinked input blob: " (at rcol 2))))
+        ;; Broken symlink, symlink-to-dir, and symlink-to-FIFO input .bin MUST fail closed without hanging!
+        (tool! (list "rm" "-f" "--" (cat dit "/transformer/diffusion_pytorch_model.bin")))
+        (tool! (list "ln" "-s" "--" (cat blobs "/nonexistent") (cat dit "/transformer/diffusion_pytorch_model.bin")))
+        (require (fx= (at (invoke c work (list "--dit-dir" dit "--skip-sha-pin")) 0) 1) "refuse broken symlink input .bin")
+        (tool! (list "rm" "-f" "--" (cat dit "/transformer/diffusion_pytorch_model.bin")))
+        (tool! (list "ln" "-s" "--" blobs (cat dit "/transformer/diffusion_pytorch_model.bin")))
+        (require (fx= (at (invoke c work (list "--dit-dir" dit "--skip-sha-pin")) 0) 1) "refuse symlink-to-dir input .bin")
+        (tool! (list "mkfifo" "--" (cat blobs "/fifo_in")))
+        (tool! (list "rm" "-f" "--" (cat dit "/transformer/diffusion_pytorch_model.bin")))
+        (tool! (list "ln" "-s" "--" (cat blobs "/fifo_in") (cat dit "/transformer/diffusion_pytorch_model.bin")))
+        (require (fx= (at (invoke c work (list "--dit-dir" dit "--skip-sha-pin")) 0) 1) "refuse symlink-to-FIFO input .bin")
+        (tool! (list "rm" "-rf" "--" blobs)))
+      ;; FIFO input .bin (must NOT hang!)
+      (make-dit-dir dit tr-bin vae-bin)
+      (tool! (list "rm" "-f" "--" (cat dit "/transformer/diffusion_pytorch_model.bin")))
+      (tool! (list "mkfifo" "--" (cat dit "/transformer/diffusion_pytorch_model.bin")))
+      (let ((rfi (invoke c work (list "--dit-dir" dit "--skip-sha-pin"))))
+        (require (fx= (at rfi 0) 1) "refuse FIFO input .bin without hanging"))
+      ;; Symlinked --out-json, FIFO --out-json, dir --out-json, and symlinked ancestor of --out-json
+      (make-dit-dir dit tr-bin vae-bin)
+      (tool! (list "ln" "-s" "--" target (cat sp "/sym.json")))
+      (tool! (list "mkfifo" "--" (cat sp "/fifo.json")))
+      (tool! (list "mkdir" "--" (cat sp "/dir.json")))
+      (tool! (list "ln" "-s" "--" sp (cat sp "/symdir")))
+      (require (and (fx= (at (invoke c work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" (cat sp "/sym.json"))) 0) 1)
+                    (equal (read-file target) "keep_victim")) "refuse symlink --out-json")
+      (require (fx= (at (invoke c work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" (cat sp "/fifo.json"))) 0) 1)
+        "refuse FIFO --out-json")
+      (require (fx= (at (invoke c work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" (cat sp "/dir.json"))) 0) 1)
+        "refuse dir --out-json")
+      (require (fx= (at (invoke c work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" (cat sp "/symdir/out.json"))) 0) 1)
+        "refuse symlink ancestor --out-json")
+      ;; Symlinked stale .bf16.safetensors must NOT be removed!
+      (tool! (list "ln" "-s" "--" target (cat dit "/vae/decoder.bf16.safetensors")))
+      (let ((rb (invoke c work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16"))))
+        (require (and (fx= (at rb 0) 1) (equal (read-file target) "keep_victim")) "refuse symlink stale bf16"))
+      ;; --out-json colliding with checkpoint input .bin, output .safetensors, OR reserved stale *.bf16.safetensors (Sol M3)!
+      (make-dit-dir dit tr-bin vae-bin)
+      (write-file (cat dit "/vae/decoder.bf16.safetensors") "old_dec_bf16")
+      (write-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors") "old_tr_bf16")
+      (let ((rc1 (invoke c work (list "--dit-dir" dit "--skip-sha-pin"
+                                      "--out-json" (cat dit "/transformer/diffusion_pytorch_model.bin"))))
+            (rc2 (invoke c work (list "--dit-dir" dit "--skip-sha-pin"
+                                      "--out-json" (cat dit "/vae/diffusion_pytorch_model.safetensors"))))
+            (rc3 (invoke c work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16"
+                                      "--out-json" (cat dit "/vae/decoder.bf16.safetensors"))))
+            (rc4 (invoke c work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16"
+                                      "--out-json" (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")))))
+        (require (and (fx= (at rc1 0) 1) (fx>= (string-find (at rc1 2) "collide" 0) 0)
+                      (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bin")) tr-bin))
+          "refuse --out-json colliding with input .bin")
+        (require (and (fx= (at rc2 0) 1) (fx>= (string-find (at rc2 2) "collide" 0) 0)
+                      (null (sys-lstat (cat dit "/transformer/diffusion_pytorch_model.safetensors"))))
+          "refuse --out-json colliding with output .safetensors")
+        (require (and (fx= (at rc3 0) 1) (fx>= (string-find (at rc3 2) "collide" 0) 0)
+                      (equal (read-file (cat dit "/vae/decoder.bf16.safetensors")) "old_dec_bf16")
+                      (null (sys-lstat (cat dit "/transformer/diffusion_pytorch_model.safetensors"))))
+          "refuse --out-json colliding with stale vae decoder.bf16.safetensors under --remove-old-bf16")
+        (require (and (fx= (at rc4 0) 1) (fx>= (string-find (at rc4 2) "collide" 0) 0)
+                      (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")) "old_tr_bf16"))
+          "refuse --out-json colliding with stale transformer bf16 under --remove-old-bf16"))
+      (tool! (list "rm" "-rf" "--" sp target)))
+    ;; Verify real kernel fchmod(fd, 0644) AND fchmod:EPERM fail-closed under umask 077, 000, and 0777 (Sol M2)!
+    (let ((st (tools-strace tools)))
+      (if (null st)
+        (progn (tool! (list "rm" "-rf" "--" dit out-js)) (fx+ sk-um (skip-check "fchmod-strace" "strace")))
+        (let ((tr-log (in-root c "fchmod.trace")))
+          (make-dit-dir dit tr-bin vae-bin)
+          (let ((rt (invoke (under c (list "/bin/sh" "-c"
+                                           "st=$1 tr=$2; shift 2; umask 077; exec \"$st\" -f -e trace=fchmod -o \"$tr\" -- \"$@\""
+                                           "sh" st tr-log))
+                      work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" out-js))))
+            (require (fx= (at rt 0) 0) (cat "fchmod trace run failed: " (at rt 2)))
+            (require (fx>= (string-find (read-file tr-log) "0644" 0) 0)
+              (cat "expected fchmod(..., 0644) in strace log:\n" (read-file tr-log))))
+          (let ((base-c (if (null nc) c nc))
+                (check-eperm (lambda ((uc Ctx) (um str) (inj str) (fl str)) -> bool
+                               (make-dit-dir dit tr-bin vae-bin)
+                               (write-file (cat dit "/transformer/diffusion_pytorch_model.safetensors") "old_tr")
+                               (let ((re (invoke (under uc (list "/bin/sh" "-c"
+                                                                 (cat "st=$1; shift; umask " um "; exec \"$st\" " fl " --quiet=all -o /dev/null -e " inj " -- \"$@\"")
+                                                                 "sh" st))
+                                           work (list "--dit-dir" dit "--skip-sha-pin"))))
+                                 (require (and (fx= (at re 0) 1)
+                                               (fx>= (string-find (at re 2) "0644" 0) 0)
+                                               (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) "old_tr"))
+                                   (cat inj " umask " um " must fail closed: rc=" (str (at re 0)) " err=" (at re 2)))
+                                 (check-dir-entries (cat dit "/transformer")
+                                   (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors")
+                                   (cat inj " umask " um " zero temp files"))))))
+            (check-eperm base-c "077" "inject=fchmod:error=EPERM" "")
+            (check-eperm base-c "000" "inject=fchmod:error=EPERM" "")
+            (check-eperm base-c "0777" "inject=fchmod:error=EPERM" "")
+            (check-eperm base-c "0777" "inject=fchmodat:error=EPERM" "-f"))
+          (tool! (list "rm" "-rf" "--" dit out-js tr-log))
+          sk-um)))))
+
+;; ---- 3. Closed Stdio (0<&- 1>&- and 2>&-) on BOTH Compiled ELF & alien-run ----
+
+;; Verifies closed stdin/stdout (0<&- 1>&-, including /proc/<ppid>/fd/1 under alien-run) and closed stderr (2>&-).
+(def- check-closed-stdio ((c Ctx) (tag str)) -> bool (!fs !fs-ro !exec)
+  (let* ((work (in-root c "work"))
+         (dit (in-root c (cat "dit_stdio_" tag)))
+         (tr-bin (checks/build-fixture-transformer-bin))
+         (vae-bin (checks/build-fixture-vae-bin))
+         (close01 (list "/bin/sh" "-c" "exec \"$@\" 0<&- 1>&-" "sh"))
+         (close2 (list "/bin/sh" "-c" "exec \"$@\" 2>&-" "sh")))
+    (make-dit-dir dit tr-bin vae-bin)
+    (write-file (cat dit "/vae/decoder.bf16.safetensors") "keep_me")
+    ;; Closed 0 & 1 on --help -> exit 1 with diagnostic on stderr!
+    (let ((rh (invoke (under c close01) work (list "--help"))))
+      (require (and (fx= (at rh 0) 1) (fx>= (string-find (at rh 2) "cannot write to standard output" 0) 0))
+        (cat tag " 0<&- 1>&- --help: rc=" (str (at rh 0)) " err=" (at rh 2))))
+    ;; Closed 0 & 1 on conversion -> exit 1 BEFORE converting or deleting stale bf16!
+    (let ((rc (invoke (under c close01) work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16"))))
+      (require (and (fx= (at rc 0) 1) (fx>= (string-find (at rc 2) "cannot write to standard output" 0) 0))
+        (cat tag " 0<&- 1>&- convert: rc=" (str (at rc 0)) " err=" (at rc 2)))
+      (require (null (sys-lstat (cat dit "/transformer/diffusion_pytorch_model.safetensors")))
+        (cat tag " 0<&- 1>&- wrote no safetensors"))
+      (require (equal (read-file (cat dit "/vae/decoder.bf16.safetensors")) "keep_me")
+        (cat tag " 0<&- 1>&- preserved stale bf16")))
+    ;; Closed stderr (2>&-) -> normal conversion succeeds cleanly (exit 0) and bad CLI exits 2 cleanly!
+    (let ((r2ok (invoke (under c close2) work (list "--dit-dir" dit "--skip-sha-pin")))
+          (r2bad (invoke (under c close2) work (list "--bogus"))))
+      (require (and (fx= (at r2ok 0) 0) (fx>= (string-find (at r2ok 1) "\"converted\"" 0) 0))
+        (cat tag " 2>&- valid run failed: rc=" (str (at r2ok 0))))
+      (require (fx= (at r2bad 0) 2) (cat tag " 2>&- bad cli exit 2")))
+    (tool! (list "rm" "-rf" "--" dit))))
+
+;; Sol M3 regression: when alien-run's /proc/<ppid>/fd dir is unreadable (mode 000, DAC override dropped)
+;; and FDs 0 & 1 are closed, MUST fail closed BEFORE publishing any safetensors, JSON, or removing BF16s!
+(def- check-alien-run-unreadable-parent-fd ((c-run Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((unshare-bin (tools-unshare tools))
+        (sp (tools-setpriv tools)))
+    (if (or (null unshare-bin) (null sp))
+      (skip-check "alien-run-unreadable-parent-fd" (if (null unshare-bin) "unshare -r -m" "setpriv"))
+      (let* ((work (in-root c-run "work"))
+             (dit (in-root c-run "dit_pfd"))
+             (out-js (in-root c-run "pfd_summary.json"))
+             (empty0 (in-root c-run "pfd_empty0"))
+             (tr-bin (checks/build-fixture-transformer-bin))
+             (vae-bin (checks/build-fixture-vae-bin))
+             (sh-cmd (cat "d=$1 sp=$2; shift 2; "
+                          "mount --bind \"$d\" \"/proc/$$/fd\" && "
+                          "exec \"$sp\" --inh-caps=-dac_override,-dac_read_search "
+                          "--bounding-set=-dac_override,-dac_read_search \"$@\" 0<&- 1>&-")))
+        (make-dit-dir dit tr-bin vae-bin)
+        (write-file (cat dit "/transformer/diffusion_pytorch_model.safetensors") "old_tr")
+        (write-file (cat dit "/vae/diffusion_pytorch_model.safetensors") "old_vae")
+        (write-file out-js "old_json")
+        (write-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors") "bf16_1")
+        (write-file (cat dit "/vae/decoder.bf16.safetensors") "bf16_2")
+        (write-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors") "bf16_3")
+        (tool! (list "rm" "-rf" "--" empty0))
+        (tool! (list "mkdir" "-p" "--" empty0))
+        (tool! (list "chmod" "000" "--" empty0))
+        (let ((r (invoke (under c-run (list unshare-bin "-r" "-m" "/bin/sh" "-c" sh-cmd "sh" empty0 sp))
+                   work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+          (tool! (list "chmod" "755" "--" empty0))
+          (require (and (fx= (at r 0) 1)
+                        (fx>= (string-find (at r 2) "cannot write to standard output" 0) 0))
+            (cat "unreadable parent /proc/<ppid>/fd must fail closed before publish: rc=" (str (at r 0)) " err=" (at r 2)))
+          (require (and (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) "old_tr")
+                        (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) "old_vae")
+                        (equal (read-file out-js) "old_json")
+                        (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")) "bf16_1")
+                        (equal (read-file (cat dit "/vae/decoder.bf16.safetensors")) "bf16_2")
+                        (equal (read-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors")) "bf16_3"))
+            "unreadable parent /proc/<ppid>/fd MUST NOT publish any outputs or remove BF16s"))
+        (tool! (list "rm" "-rf" "--" dit out-js empty0))
+        0))))
+
+;; ---- 4. Locked 000/600/444 CWD Parents & Early 0555 Output Dir Preflight ----
+
+;; Wraps command with setpriv dropping DAC_OVERRIDE/DAC_READ_SEARCH when running as uid 0.
+(def- non-dac-ctx ((c Ctx) (tools Tools)) -> (? Ctx)
+  (if (not (tools-is-root tools))
+    c
+    (let ((sp (tools-setpriv tools)))
+      (if (null sp)
+        nil
+        (under c (list sp "--inh-caps=-dac_override,-dac_read_search"
+                       "--bounding-set=-dac_override,-dac_read_search"))))))
+
+;; Verifies operation from locked 000/600/444 cwd ancestors with absolute paths (zero getcwd calls).
+(def- check-locked-cwd-loop ((c Ctx) (tools Tools) (modes StrList) (skips i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null modes)
+    skips
+    (let ((nc (non-dac-ctx c tools)))
+      (if (null nc)
+        (fx+ skips (skip-check "locked-cwd" "setpriv"))
+        (let* ((m (car modes))
+               (ldir (in-root c (cat "lock_" m)))
+               (subd (cat ldir "/sub"))
+               (dit (in-root c (cat "dit_lock_" m)))
+               (out-js (in-root c (cat "out_lock_" m ".json"))))
+          (make-dit-dir dit (checks/build-fixture-transformer-bin) (checks/build-fixture-vae-bin))
+          (tool! (list "mkdir" "-p" "--" subd))
+          (let ((r (invoke (under nc (list "/bin/sh" "-c"
+                                           "p=$1 m=$2; shift 2; chmod \"$m\" -- \"$p\"; rc=0; \"$@\" || rc=$?; chmod 755 -- \"$p\"; exit \"$rc\""
+                                           "sh" ldir m))
+                     subd (list "--dit-dir" dit "--skip-sha-pin" "--out-json" out-js))))
+            (tool! (list "chmod" "755" "--" ldir))
+            (require (and (fx= (at r 0) 0) (equal (at r 2) ""))
+              (cat "locked cwd mode " m " failed: rc=" (str (at r 0)) " err=" (at r 2))))
+          (tool! (list "rm" "-rf" "--" ldir dit out-js))
+          (check-locked-cwd-loop c tools (cdr modes) skips))))))
+
+;; Verifies early preflight of unwritable (0555) output dirs BEFORE converting any checkpoint or removing stale bf16.
+(def- check-ro-preflight ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((nc (non-dac-ctx c tools)))
+    (if (null nc)
+      (skip-check "ro-output-preflight" "setpriv")
+      (let* ((work (in-root c "work"))
+             (dit (in-root c "dit_ro"))
+             (ro-dir (in-root c "ro_out"))
+             (tr-bin (checks/build-fixture-transformer-bin))
+             (vae-bin (checks/build-fixture-vae-bin)))
+        (tool! (list "mkdir" "-p" "--" ro-dir))
+        (tool! (list "chmod" "0555" "--" ro-dir))
+        ;; Case 1: --out-json existing parent is 0555 -> fails BEFORE converting transformer or deleting bf16!
+        (make-dit-dir dit tr-bin vae-bin)
+        (write-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors") "keep_bf16")
+        (let ((r1 (invoke nc work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16"
+                                        "--out-json" (cat ro-dir "/summary.json")))))
+          (require (and (fx= (at r1 0) 1) (fx>= (string-find (at r1 2) "not writable" 0) 0))
+            (cat "0555 out-json parent expected not writable, got: " (at r1 2)))
+          (require (null (sys-lstat (cat dit "/transformer/diffusion_pytorch_model.safetensors")))
+            "0555 out-json did not convert transformer")
+          (require (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")) "keep_bf16")
+            "0555 out-json did not delete stale bf16"))
+        ;; Case 2: --out-json missing-subdir ancestor is 0555 -> fails BEFORE creating dirs or converting!
+        (let ((r2 (invoke nc work (list "--dit-dir" dit "--skip-sha-pin"
+                                        "--out-json" (cat ro-dir "/newsub/summary.json")))))
+          (require (and (fx= (at r2 0) 1) (fx>= (string-find (at r2 2) "not writable" 0) 0))
+            (cat "0555 out-json ancestor expected not writable, got: " (at r2 2)))
+          (require (null (sys-lstat (cat dit "/transformer/diffusion_pytorch_model.safetensors")))
+            "0555 ancestor did not convert transformer"))
+        ;; Case 3: vae/ dir is 0555 -> fails early BEFORE converting transformer or deleting bf16!
+        (tool! (list "chmod" "0555" "--" (cat dit "/vae")))
+        (let ((r3 (invoke nc work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16"))))
+          (tool! (list "chmod" "0755" "--" (cat dit "/vae")))
+          (require (and (fx= (at r3 0) 1) (fx>= (string-find (at r3 2) "not writable" 0) 0))
+            (cat "0555 vae dir expected not writable, got: " (at r3 2)))
+          (require (null (sys-lstat (cat dit "/transformer/diffusion_pytorch_model.safetensors")))
+            "0555 vae did not convert transformer")
+          (require (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")) "keep_bf16")
+            "0555 vae did not delete stale bf16"))
+        (tool! (list "chmod" "0755" "--" ro-dir))
+        (tool! (list "rm" "-rf" "--" ro-dir dit))
+        0))))
+
+;; ---- 5. Bind-Mounted /proc & Spoofed SystemVersion.plist Fail-Closed Tests ----
+
+;; Runs compiled ELF under unshare -r -m with custom bind-mounted /proc and chroot SystemVersion.plist spoof.
+(def- check-bind-mounted-proc ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((unshare-bin (tools-unshare tools))
+        (chroot-bin (tools-chroot tools)))
+    (if (null unshare-bin)
+      (skip-check "bind-mounted-proc" "unshare -r -m")
+      (let* ((pdir (in-root c "fakeproc"))
+             (dit (in-root c "dit_proc"))
+             (out-js (in-root c "proc_out.json"))
+             (out-std (in-root c "proc_std.txt"))
+             (work (in-root c "work"))
+             (run-with-proc
+               (lambda ((lim-txt (? str)) (fdi-txt (? str)) (redir-std bool)) -> ExecRes
+                 (tool! (list "rm" "-rf" "--" pdir out-js out-std))
+                 (tool! (list "mkdir" "-p" "--" (cat pdir "/self/fdinfo") (cat pdir "/self/fd")))
+                 (if (not (null lim-txt)) (write-file (cat pdir "/self/limits") lim-txt))
+                 (if (not (null fdi-txt))
+                   (progn (write-file (cat pdir "/self/fdinfo/1") fdi-txt)
+                          (write-file (cat pdir "/self/fdinfo/2") fdi-txt)))
+                 (let ((sh-cmd (if redir-std
+                                 "p=$1 o=$2; shift 2; mount --bind \"/proc/$$/fd\" \"$p/self/fd\" && mount --rbind \"$p\" /proc && exec \"$@\" >\"$o\""
+                                 "p=$1; shift; mount --bind \"/proc/$$/fd\" \"$p/self/fd\" && mount --rbind \"$p\" /proc && exec \"$@\"")))
+                   (invoke (under c (if redir-std
+                                      (list unshare-bin "-r" "-m" "/bin/sh" "-c" sh-cmd "sh" pdir out-std)
+                                      (list unshare-bin "-r" "-m" "/bin/sh" "-c" sh-cmd "sh" pdir)))
+                     work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" out-js))))))
+        (make-dit-dir dit (checks/build-fixture-transformer-bin) (checks/build-fixture-vae-bin))
+        ;; Valid unsigned 64-bit rlim_t hard limit (18446744073709551614) -> succeeds!
+        (let ((r-ok (run-with-proc "Max file size             1048576              18446744073709551614 bytes     \n"
+                                   "pos:\t0\nflags:\t0100001\n" t)))
+          (require (fx= (at r-ok 0) 0) (cat "bind-proc valid u64 hard failed: " (at r-ok 2))))
+        ;; Signed loff_t clamp: soft = 9223372036854775808 (INT64_MAX + 1) clamps to 0 -> fails cleanly (no SIGXFSZ 153)!
+        (make-dit-dir dit (checks/build-fixture-transformer-bin) (checks/build-fixture-vae-bin))
+        (let ((r-cl (run-with-proc "Max file size             9223372036854775808  18446744073709551614 bytes     \n"
+                                   "pos:\t0\nflags:\t0100001\n" nil)))
+          (require (and (fx= (at r-cl 0) 1) (fx>= (string-find (at r-cl 2) "RLIMIT_FSIZE" 0) 0))
+            (cat "bind-proc clamped soft > INT64_MAX expected exit 1, got rc=" (str (at r-cl 0)) " err=" (at r-cl 2))))
+        ;; Poisoned limits (indented duplicate, CRLF, soft > hard, unterminated) -> ALWAYS fail closed!
+        (require (fx= (at (run-with-proc "Max file size 1048576 1048576 bytes\n Max file size 1048576 1048576 bytes\n" nil nil) 0) 1)
+          "bind-proc indented dup limits fail closed")
+        (require (fx= (at (run-with-proc "Max file size 1048576 1048576 bytes\r\n" nil nil) 0) 1)
+          "bind-proc CRLF limits fail closed")
+        (require (fx= (at (run-with-proc "Max file size 2048 1024 bytes\n" nil nil) 0) 1)
+          "bind-proc soft > hard fail closed")
+        (require (fx= (at (run-with-proc "Max file size 1048576 1048576 bytes" nil nil) 0) 1)
+          "bind-proc unterminated limits fail closed")
+        ;; Missing /proc/self/limits -> fails closed!
+        (require (fx= (at (run-with-proc nil nil nil) 0) 1) "bind-proc missing limits fail closed")
+        ;; Missing /proc/self/fdinfo/1 with regular-file stdout -> fails closed!
+        (require (fx= (at (run-with-proc "Max file size 1048576 1048576 bytes\n" nil t) 0) 1)
+          "bind-proc missing fdinfo fail closed")
+        ;; Spoofed /System/Library/CoreServices/SystemVersion.plist with empty /proc under chroot MUST FAIL CLOSED!
+        (let ((sk (if (null chroot-bin)
+                    (skip-check "spoofed-systemversion-plist" "chroot")
+                    (let* ((jdir (in-root c "jail"))
+                           (bin-src (car (ctx-cmd c))))
+                      (tool! (list "mkdir" "-p" "--" (cat jdir "/System/Library/CoreServices")
+                                   (cat jdir "/dev") (cat jdir "/dit/transformer") (cat jdir "/dit/vae")))
+                      (write-file (cat jdir "/System/Library/CoreServices/SystemVersion.plist") "<plist/>")
+                      (write-file (cat jdir "/dit/transformer/diffusion_pytorch_model.bin") (checks/build-fixture-transformer-bin))
+                      (write-file (cat jdir "/dit/vae/diffusion_pytorch_model.bin") (checks/build-fixture-vae-bin))
+                      (tool! (list "cp" "--" bin-src (cat jdir "/conv")))
+                      (let ((rj (sh/exec-cmd
+                                  (list "timeout" "-k" "2" "30" unshare-bin "-r" "-m" "/bin/sh" "-c"
+                                        "j=$1 ch=$2; mount --bind /dev/null \"$j/dev/null\" || true; exec \"$ch\" \"$j\" /conv --dit-dir /dit --skip-sha-pin"
+                                        "sh" jdir chroot-bin) "")))
+                        (require (and (fx= (at rj 0) 1)
+                                      (fx>= (string-find (at rj 2) "/proc/self/limits" 0) 0)
+                                      (null (sys-lstat (cat jdir "/dit/transformer/diffusion_pytorch_model.safetensors"))))
+                          (cat "spoofed SystemVersion.plist MUST fail closed: rc=" (str (at rj 0)) " err=" (at rj 2))))
+                      (tool! (list "rm" "-rf" "--" jdir))
+                      0))))
+          (tool! (list "rm" "-rf" "--" pdir dit out-js out-std))
+          sk)))))
+
+;; ---- 6. RLIMIT_FSIZE Exact Boundaries, /dev/full, EPIPE & Stderr fsize=0 ----
+
+;; Tests exact N vs N-1 RLIMIT_FSIZE boundaries on safetensors/out-json/stdout (>, >>, 1<>), /dev/full, EPIPE, and 2> fsize=0.
+(def- check-rlimit-fsize ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((pr (tools-prlimit tools)))
+    (if (null pr)
+      (skip-check "rlimit-fsize" "prlimit")
+      (let* ((fdir (in-root c "fsize"))
+             (dit (cat fdir "/dit"))
+             (out-js (cat fdir "/out.json"))
+             (out-s (cat fdir "/stdout.txt"))
+             (out-e (cat fdir "/stderr.txt"))
+             (work (in-root c "work"))
+             (tr-bin (checks/build-fixture-transformer-bin))
+             (vae-bin (checks/build-fixture-vae-bin))
+             (want-tr-n (len (checks/expected-transformer-safetensors))))
+        (tool! (list "mkdir" "-p" "--" fdir))
+        (make-dit-dir dit tr-bin vae-bin)
+        ;; Measure exact summary size once.
+        (let* ((r0 (invoke c work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" out-js)))
+               (sum-n (len (read-file out-js)))
+               (std-n (len (at r0 1)))
+               (max-f (if (fx> want-tr-n sum-n) want-tr-n sum-n)))
+          (require (fx= (at r0 0) 0) "fsize ref run")
+          ;; Exact N admits full conversion + --out-json; N-1 on largest file (or stdout) fails cleanly (exit 1, never 153)!
+          (make-dit-dir dit tr-bin vae-bin)
+          (write-file out-js "old_js")
+          (let ((rok (invoke (under c (list pr (cat "--fsize=" (str max-f) ":") "--"))
+                       work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" out-js))))
+            (require (fx= (at rok 0) 0) (cat "fsize exact N=" (str max-f) " failed: " (at rok 2))))
+          (make-dit-dir dit tr-bin vae-bin)
+          (write-file (cat dit "/transformer/diffusion_pytorch_model.safetensors") "old_st")
+          (let ((rno (invoke (under c (list pr (cat "--fsize=" (str (fx- want-tr-n 1)) ":") "--"))
+                       work (list "--dit-dir" dit "--skip-sha-pin"))))
+            (require (and (fx= (at rno 0) 1)
+                          (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) "old_st"))
+              (cat "fsize N-1 on safetensors expected exit 1, got " (str (at rno 0)))))
+          ;; Stdout redirections: > (exact std-n vs std-n-1), >> (append 10B + std-n vs -1), 1<> (seek+write)
+          (let ((lim-stdout (lambda ((lim i64) (mode str)) -> ExecRes
+                              (invoke (under c (list pr (cat "--fsize=" (str lim) ":") "--"
+                                                     "/bin/sh" "-c"
+                                                     (cat "f=$1; shift; exec \"$@\" " mode " \"$f\"")
+                                                     "sh" out-s))
+                                work (list "--dit-dir" dit "--skip-sha-pin")))))
+            (let ((ok-gt (lim-stdout std-n ">"))
+                  (no-gt (lim-stdout (fx- std-n 1) ">")))
+              (require (fx= (at ok-gt 0) 0) "stdout > exact N")
+              (require (fx= (at no-gt 0) 1) "stdout > N-1 exit 1 no SIGXFSZ"))
+            (write-file out-s "0123456789")
+            (let ((no-app (lim-stdout (fx+ 10 (fx- std-n 1)) ">>")))
+              (require (and (fx= (at no-app 0) 1) (equal (read-file out-s) "0123456789"))
+                "stdout >> O_APPEND N-1 preserved file"))
+            (write-file out-s "0123456789")
+            (let ((ok-app (lim-stdout (fx+ 10 std-n) ">>")))
+              (require (fx= (at ok-app 0) 0) "stdout >> O_APPEND exact N"))
+            ;; 1<> opens at pos=0 on a 2000-byte file; writing std-n (< 2000) fits under fsize=std-n!
+            (write-file out-s (repeat-str "x" 2000))
+            (let ((ok-rw (lim-stdout std-n "1<>")))
+              (require (fx= (at ok-rw 0) 0) "stdout 1<> pos=0 exact N")))
+          ;; /dev/full and EPIPE on stdout -> exit 1!
+          (let ((rfull (invoke (under c (list "/bin/sh" "-c" "exec \"$@\" >/dev/full" "sh"))
+                         work (list "--help")))
+                (rpipe (invoke (under c (list "/bin/sh" "-c"
+                                              "f=$1; shift; rm -f -- \"$f\"; mkfifo -m 600 -- \"$f\"; ( : <\"$f\" ) & p=$!; exec >\"$f\"; wait \"$p\"; rm -f -- \"$f\"; exec \"$@\""
+                                              "sh" (cat fdir "/epipe.fifo")))
+                         work (list "--help"))))
+            (require (fx= (at rfull 0) 1) "/dev/full stdout exit 1")
+            (require (fx= (at rpipe 0) 1) "EPIPE stdout exit 1"))
+          ;; Stderr redirected with fsize=0 on CLI error (exit 2) & runtime error (exit 1): never SIGXFSZ (153)!
+          (let ((rcli (invoke (under c (list pr "--fsize=0:" "--"
+                                             "/bin/sh" "-c" "f=$1; shift; exec \"$@\" 2>\"$f\"" "sh" out-e))
+                        work (list "--bogus")))
+                (rrun (invoke (under c (list pr "--fsize=0:" "--"
+                                             "/bin/sh" "-c" "f=$1; shift; exec \"$@\" 2>\"$f\"" "sh" out-e))
+                        work (list "--dit-dir" (cat fdir "/missing")))))
+            (require (and (fx= (at rcli 0) 2) (equal (read-file out-e) "")) "stderr fsize=0 cli exit 2")
+            (require (and (fx= (at rrun 0) 1) (equal (read-file out-e) "")) "stderr fsize=0 runtime exit 1")))
+        (tool! (list "rm" "-rf" "--" fdir))
+        0))))
+
+;; ---- 7. strace Fault-Injection, Multi-Chunk (> 2 MiB) Readback, Ancestor Fsync & Temp Substitution ----
+
+;; Builds a > 2.2 MiB (3 x 1 MiB chunk!) PyTorch ZIP checkpoint with a single 560,000-element F32 tensor.
+(def- build-multichunk-bin () -> str
+  (let* ((numel 560000)
+         (raw (repeat-str (checks/pack-u32-le 1065353216) numel))
+         (pkl (checks/pkl-proto2-state-dict
+                (list (vec "big.weight" "FloatStorage" "0" numel 0 (list numel) (list 1))))))
+    (checks/build-zip-stored
+      (list (cons "archive/data.pkl" pkl)
+            (cons "archive/data/0" raw)))))
+
+;; Finds the 1-based pread64 call index in strace log lines matching needle, or -1 if absent.
+(def- find-pread-idx-loop ((txt str) (i i64) (n i64) (idx i64) (needle str)) -> i64
+  (if (fx>= i n)
+    -1
+    (let* ((nl (bytes-find-byte-in txt i n 10))
+           (end (if (fx< nl 0) n nl))
+           (line (sub txt i end))
+           (is-pr (fx>= (string-find line "pread64(" 0) 0))
+           (next-idx (if is-pr (fx+ idx 1) idx)))
+      (cond
+        ((and is-pr (fx>= (string-find line needle 0) 0)) next-idx)
+        ((fx< nl 0) -1)
+        (t (find-pread-idx-loop txt (fx+ nl 1) n next-idx needle))))))
+
+;; Finds the LAST 1-based pread64 call index matching needle.
+(def- find-last-pread-idx ((txt str) (i i64) (n i64) (idx i64) (needle str) (best i64)) -> i64
+  (if (fx>= i n)
+    best
+    (let* ((nl (bytes-find-byte-in txt i n 10))
+           (end (if (fx< nl 0) n nl))
+           (line (sub txt i end))
+           (is-pr (fx>= (string-find line "pread64(" 0) 0))
+           (next-idx (if is-pr (fx+ idx 1) idx))
+           (next-best (if (and is-pr (fx>= (string-find line needle 0) 0)) next-idx best)))
+      (if (fx< nl 0) next-best (find-last-pread-idx txt (fx+ nl 1) n next-idx needle next-best)))))
+
+;; Runs one strace fault-injection case on transformer conversion and asserts exit 1, error text, untouched dst, 0 temps.
+(def- fault-case ((c Ctx) (strace-bin str) (label str) (inj str) (want-tr str) (want-err str))
+  -> bool (!fs !fs-ro !exec)
+  (let* ((dit (in-root c "dit_fault"))
+         (tr-dst (cat dit "/transformer/diffusion_pytorch_model.safetensors")))
+    (make-dit-dir dit (checks/build-fixture-transformer-bin) (checks/build-fixture-vae-bin))
+    (write-file tr-dst "untouched")
+    (let ((r (invoke (under c (list strace-bin "--quiet=all" "-o" "/dev/null" "-e" inj))
+               (in-root c "work") (list "--dit-dir" dit "--skip-sha-pin"))))
+      (require (fx= (at r 0) 1) (cat "fault " label " expected exit 1, got " (str (at r 0))))
+      (require (fx>= (string-find (at r 2) want-err 0) 0)
+        (cat "fault " label " missing '" want-err "' in: " (at r 2)))
+      (require (equal (read-file tr-dst) want-tr) (cat "fault " label " destination content mismatch"))
+      (check-dir-entries (cat dit "/transformer")
+        (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors")
+        (cat "fault " label " zero temp files")))
+    (tool! (list "rm" "-rf" "--" dit))))
+
+;; Tests > 2.2 MiB multi-chunk bounded pread64 readback + final-chunk EIO and 1-byte corruption!
+(def- check-multichunk-readback ((c Ctx) (strace-bin str)) -> bool (!fs !fs-ro !exec)
+  (let* ((dit (in-root c "dit_mchunk"))
+         (tr-f (in-root c "mchunk.trace"))
+         (tr-dst (cat dit "/transformer/diffusion_pytorch_model.safetensors"))
+         (big-bin (build-multichunk-bin))
+         (vae-bin (checks/build-fixture-vae-bin)))
+    (make-dit-dir dit big-bin vae-bin)
+    (let ((r0 (invoke (under c (list strace-bin "-e" "trace=pread64" "-o" tr-f))
+                (in-root c "work") (list "--dit-dir" dit "--skip-sha-pin")))
+          (tr (read-file tr-f)))
+      (require (and (fx= (at r0 0) 0) (fx> (nth 0 (sys-lstat tr-dst)) 2240000))
+        (cat "multichunk conversion failed: " (at r0 2)))
+      ;; Locate the final-chunk readback pread64 (2097152 + header_len offset, 142848 bytes)!
+      (let ((final-idx (find-last-pread-idx tr 0 (len tr) 0 ", 142848," -1)))
+        (require (fx> final-idx 0) (cat "multichunk trace missing 3rd chunk (142848 B) pread64:\n" tr))
+        ;; Inject pread64:error=EIO on final readback chunk!
+        (write-file tr-dst "untouched")
+        (let ((r1 (invoke (under c (list strace-bin "--quiet=all" "-o" "/dev/null"
+                                         "-e" (cat "inject=pread64:error=EIO:when=" (str final-idx))))
+                    (in-root c "work") (list "--dit-dir" dit "--skip-sha-pin"))))
+          (require (and (fx= (at r1 0) 1)
+                        (fx>= (string-find (at r1 2) "temp file readback" 0) 0)
+                        (equal (read-file tr-dst) "untouched"))
+            (cat "multichunk final-chunk EIO failed: rc=" (str (at r1 0)) " err=" (at r1 2)))
+          (check-dir-entries (cat dit "/transformer")
+            (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors")
+            "multichunk EIO zero temp files"))
+        ;; Inject 1-byte corruption (poke_exit) on final readback chunk!
+        (let ((r2 (invoke (under c (list strace-bin "--quiet=all" "-o" "/dev/null"
+                                         "-e" (cat "inject=pread64:poke_exit=@arg2=21:when=" (str final-idx))))
+                    (in-root c "work") (list "--dit-dir" dit "--skip-sha-pin"))))
+          (require (and (fx= (at r2 0) 1)
+                        (fx>= (string-find (at r2 2) "temp file readback verification failed" 0) 0)
+                        (equal (read-file tr-dst) "untouched"))
+            (cat "multichunk final-chunk corrupt failed: rc=" (str (at r2 0)) " err=" (at r2 2)))
+          (check-dir-entries (cat dit "/transformer")
+            (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors")
+            "multichunk corrupt zero temp files"))))
+    (tool! (list "rm" "-rf" "--" dit tr-f))))
+
+;; Verifies fd-fsync is called on newly created ancestor dirs when --out-json creates missing parent directories!
+(def- check-ancestor-fsync ((c Ctx) (strace-bin str)) -> bool (!fs !fs-ro !exec)
+  (let* ((dit (in-root c "dit_anc"))
+         (anc-root (in-root c "anc_root"))
+         (out-js (cat anc-root "/lv1/lv2/summary.json"))
+         (tr-f (in-root c "anc.trace")))
+    (tool! (list "mkdir" "-p" "--" anc-root))
+    (make-dit-dir dit (checks/build-fixture-transformer-bin) (checks/build-fixture-vae-bin))
+    (let ((r (invoke (under c (list strace-bin "-e" "trace=mkdirat,fsync" "-o" tr-f))
+               (in-root c "work") (list "--dit-dir" dit "--skip-sha-pin" "--out-json" out-js)))
+          (tr (read-file tr-f)))
+      (require (fx= (at r 0) 0) (cat "ancestor fsync run failed: " (at r 2)))
+      ;; Must see mkdirat for lv1 and lv2, and at least 8 fsync calls (2x temp+dir for st, 3x ancestor/parent fsync, 2x temp+dir for json)!
+      (require (and (fx>= (string-find tr "\"lv1\"" 0) 0) (fx>= (string-find tr "\"lv2\"" 0) 0))
+        (cat "ancestor trace missing mkdirat lv1/lv2:\n" tr))
+      (require (fx>= (count-substr tr "fsync(" 0 0) 8)
+        (cat "expected >= 8 fsync calls (temps + dest dirs + newly created ancestors):\n" tr)))
+    (tool! (list "rm" "-rf" "--" dit anc-root tr-f))))
+
+;; Counts non-overlapping occurrences of needle in s[i..).
+(def- count-substr ((s str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find s needle i)))
+    (if (fx< p 0) acc (count-substr s needle (fx+ p (len needle)) (fx+ acc 1)))))
+
+;; Substitutes victim over staging temp name during delayed fdatasync; verifies victim is preserved and not unlinked.
+(def- check-temp-substitution ((c Ctx) (strace-bin str) (bash-bin str) (flag str)) -> bool (!fs !fs-ro !exec)
+  (let* ((dit (in-root c "dit_sub"))
+         (sdir (cat dit "/transformer"))
+         (dst (cat sdir "/diffusion_pytorch_model.safetensors"))
+         (victim (in-root c "sub_victim"))
+         (script (cat "dir=$1 victim=$2 flag=$3; shift 3; \"$@\" & "
+                      "until tmp=$(compgen -G \"$dir/.convert_dit.*\"); do kill -0 \"$!\" || exit 98; sleep 0.01; done; "
+                      "ln \"$flag\" -- \"$victim\" \"$tmp\"; rc=0; wait \"$!\" || rc=$?; "
+                      "[ \"$tmp\" -ef \"$victim\" ] || exit 99; rm -- \"$tmp\"; exit \"$rc\"")))
+    (make-dit-dir dit (checks/build-fixture-transformer-bin) (checks/build-fixture-vae-bin))
+    (write-file dst "untouched")
+    (write-file victim "victim_text")
+    (let ((r (invoke (under c (list bash-bin "-c" script "bash" sdir victim flag
+                                    strace-bin "--quiet=all" "-o" "/dev/null"
+                                    "-e" "inject=fdatasync:delay_enter=1500000"))
+               (in-root c "work") (list "--dit-dir" dit "--skip-sha-pin"))))
+      (require (fx= (at r 0) 1) (cat "temp substitution ln " flag " expected exit 1, got " (str (at r 0))))
+      (require (equal (read-file dst) "untouched") (cat "temp substitution ln " flag " preserved dst"))
+      (require (equal (read-file victim) "victim_text") (cat "temp substitution ln " flag " preserved victim")))
+    (tool! (list "rm" "-rf" "--" dit victim))))
+
+;; Runs complete strace fault-injection matrix (pread64:EIO, corrupt readback, pwrite64, fsync, renameat2, multichunk, swap).
+(def- check-fault-injection ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((st (tools-strace tools)))
+    (if (null st)
+      (skip-check "fault-injection" "strace")
+      (let* ((dit (in-root c "dit_fprobe"))
+             (tr-f (in-root c "fprobe.trace"))
+             (want-tr (checks/expected-transformer-safetensors))
+             (bash-bin (tools-bash tools)))
+        ;; Record exact pread64 call index of transformer temp readback header (offset 0, len == hdr_len) once!
+        (make-dit-dir dit (checks/build-fixture-transformer-bin) (checks/build-fixture-vae-bin))
+        (let* ((rp (invoke (under c (list st "-e" "trace=pread64" "-o" tr-f))
+                     (in-root c "work") (list "--dit-dir" dit "--skip-sha-pin")))
+               (tr-log (read-file tr-f))
+               (hdr-len (fx+ 8 (bytes-u32-at want-tr 0)))
+               (rb-idx (find-pread-idx-loop tr-log 0 (len tr-log) 0 (cat ", " (str hdr-len) ", 0)"))))
+          (require (and (fx= (at rp 0) 0) (fx> rb-idx 1))
+            (cat "failed to locate temp readback pread64 index in trace:\n" tr-log))
+          (tool! (list "rm" "-rf" "--" dit tr-f))
+          ;; Run pre-commit & post-commit fault-injection matrix!
+          (fault-case c st "pread64:EIO input" "inject=pread64:error=EIO:when=1" "untouched" "cannot read")
+          (fault-case c st "pread64:EIO readback" (cat "inject=pread64:error=EIO:when=" (str rb-idx))
+            "untouched" "temp file readback")
+          (fault-case c st "pread64:retval=5 short readback" (cat "inject=pread64:retval=5:when=" (str rb-idx))
+            "untouched" "temp file readback verification failed")
+          (fault-case c st "pread64:poke 1-byte corrupt readback"
+            (cat "inject=pread64:poke_exit=@arg2=21:when=" (str rb-idx))
+            "untouched" "temp file readback verification failed")
+          (fault-case c st "pwrite64:ENOSPC" "inject=pwrite64:error=ENOSPC:when=1" "untouched" "cannot write temporary")
+          (fault-case c st "fdatasync:EIO" "inject=fdatasync:error=EIO:when=1" "untouched" "fdatasync failed")
+          (fault-case c st "fsync:EIO pre-commit tr temp" "inject=fsync:error=EIO:when=1" "untouched" "fsync failed")
+          (fault-case c st "fsync:EIO pre-commit vae temp" "inject=fsync:error=EIO:when=2" "untouched" "fsync failed")
+          (fault-case c st "fsync:EIO pre-COMMIT dir rollback" "inject=fsync:error=EIO:when=3" "untouched" "directory fsync failed")
+          (fault-case c st "fsync:EIO post-COMMIT backup dir" "inject=fsync:error=EIO:when=5" want-tr "directory fsync failed after publish")
+          (fault-case c st "renameat2:EACCES 1st" "inject=renameat2:error=EACCES:when=1" "untouched" "renameat2 failed")
+          ;; Sol M1 multi-output rollback regressions: 2nd and 3rd rename EACCES MUST roll back ALL earlier renames!
+          (let ((check-rename-rb
+                  (lambda ((lbl str) (when-n str)) -> bool
+                    (let* ((dit-rb (in-root c "dit_ren_rb"))
+                           (jdir (in-root c "ren_rb_jdir"))
+                           (out-js (cat jdir "/summary.json")))
+                      (tool! (list "rm" "-rf" "--" dit-rb jdir))
+                      (tool! (list "mkdir" "-p" "--" jdir))
+                      (make-dit-dir dit-rb (checks/build-fixture-transformer-bin) (checks/build-fixture-vae-bin))
+                      (write-file (cat dit-rb "/transformer/diffusion_pytorch_model.safetensors") "old_tr")
+                      (write-file (cat dit-rb "/vae/diffusion_pytorch_model.safetensors") "old_vae")
+                      (write-file out-js "old_json")
+                      (write-file (cat dit-rb "/transformer/diffusion_pytorch_model.bf16.safetensors") "bf16_1")
+                      (write-file (cat dit-rb "/vae/decoder.bf16.safetensors") "bf16_2")
+                      (write-file (cat dit-rb "/vae/diffusion_pytorch_model.bf16.safetensors") "bf16_3")
+                      (let ((r (invoke (under c (list st "--quiet=all" "-o" "/dev/null"
+                                                      "-e" (cat "inject=renameat2:error=EACCES:when=" when-n)))
+                                 (in-root c "work")
+                                 (list "--dit-dir" dit-rb "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                        (require (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) "renameat2 failed" 0) 0))
+                          (cat lbl " expected rc=1 renameat2 failed, got rc=" (str (at r 0)) " err=" (at r 2)))
+                        (require (and (equal (read-file (cat dit-rb "/transformer/diffusion_pytorch_model.safetensors")) "old_tr")
+                                      (equal (read-file (cat dit-rb "/vae/diffusion_pytorch_model.safetensors")) "old_vae")
+                                      (equal (read-file out-js) "old_json")
+                                      (equal (read-file (cat dit-rb "/transformer/diffusion_pytorch_model.bf16.safetensors")) "bf16_1")
+                                      (equal (read-file (cat dit-rb "/vae/decoder.bf16.safetensors")) "bf16_2")
+                                      (equal (read-file (cat dit-rb "/vae/diffusion_pytorch_model.bf16.safetensors")) "bf16_3"))
+                          (cat lbl " MUST roll back all outputs and preserve all 3 BF16s"))
+                        (check-dir-entries (cat dit-rb "/transformer")
+                          (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors"
+                                "diffusion_pytorch_model.bf16.safetensors")
+                          (cat lbl " zero stray transformer temps"))
+                        (check-dir-entries (cat dit-rb "/vae")
+                          (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors"
+                                "decoder.bf16.safetensors" "diffusion_pytorch_model.bf16.safetensors")
+                          (cat lbl " zero stray vae temps"))
+                        (check-dir-entries jdir (list "summary.json") (cat lbl " zero stray json temps")))
+                      (tool! (list "rm" "-rf" "--" dit-rb jdir))))))
+            (check-rename-rb "renameat2:EACCES 2nd (vae)" "2")
+            (check-rename-rb "renameat2:EACCES 3rd (out-json)" "3")
+            ;; Also verify RENAME_NOREPLACE ('new) rollback when outputs do NOT pre-exist and 2nd rename fails!
+            (let* ((dit-rn (in-root c "dit_ren_new"))
+                   (jdir-n (in-root c "ren_new_jdir"))
+                   (out-js-n (cat jdir-n "/summary.json")))
+              (tool! (list "rm" "-rf" "--" dit-rn jdir-n))
+              (tool! (list "mkdir" "-p" "--" jdir-n))
+              (make-dit-dir dit-rn (checks/build-fixture-transformer-bin) (checks/build-fixture-vae-bin))
+              (let ((rn (invoke (under c (list st "--quiet=all" "-o" "/dev/null"
+                                               "-e" "inject=renameat2:error=EACCES:when=2"))
+                          (in-root c "work")
+                          (list "--dit-dir" dit-rn "--skip-sha-pin" "--out-json" out-js-n))))
+                (require (and (fx= (at rn 0) 1) (fx>= (string-find (at rn 2) "renameat2 failed" 0) 0))
+                  (cat "renameat2:EACCES 2nd (fresh/new) expected rc=1, got rc=" (str (at rn 0)) " err=" (at rn 2)))
+                (check-dir-entries (cat dit-rn "/transformer") (list "diffusion_pytorch_model.bin")
+                  "renameat2:EACCES 2nd (fresh/new) rolled back newly published transformer")
+                (check-dir-entries (cat dit-rn "/vae") (list "diffusion_pytorch_model.bin")
+                  "renameat2:EACCES 2nd (fresh/new) clean vae")
+                (check-dir-entries jdir-n nil "renameat2:EACCES 2nd (fresh/new) clean json dir"))
+              (tool! (list "rm" "-rf" "--" dit-rn jdir-n))))
+          ;; Opus L2: transient unlinkat:EIO on preflight probe still fails closed AND leaves 0 .convert_dit_probe.* files!
+          (fault-case c st "unlinkat:EIO probe cleanup" "inject=unlinkat:error=EIO:when=1" "untouched" "cannot clean writability probe")
+          (check-multichunk-readback c st)
+          (check-ancestor-fsync c st)
+          (if (null bash-bin)
+            (skip-check "temp-substitution" "bash")
+            (progn
+              (check-temp-substitution c st bash-bin "-sf")
+              (check-temp-substitution c st bash-bin "-f")
+              0)))))))
+
+;; ---- 8. Large Streaming (> 60 MiB), Pread Scaling Pin & Signal Cleanup (SIGTERM/HUP/INT/KILL) ----
+
+;; Writes all bytes of data to open fd at off in a loop.
+(def- test-pwrite-all ((fd i64) (data str) (off i64)) -> i64 !fs
+  (let ((w (fd-pwrite fd data off)))
+    (require (fx= w (len data)) "test-pwrite-all failed")
+    (fx+ off w)))
+
+;; Streams n-mb 1 MiB F32 chunks into a STORED PKZIP at dst-path (no 64 MiB string allocation!).
+;; Chunk 0 has f0-word at elem 0 and f0b-word at elem 512 (byte 2048); chunk mark-chunk has fmark-word at elem 0
+;; and fmarkb-word at elem 512; all other words are fill-word.
+(def- write-large-stored-zip ((dst-path str) (pkl str) (n-mb i64) (f0-word i64) (f0b-word i64)
+                              (mark-chunk i64) (fmark-word i64) (fmarkb-word i64) (fill-word i64)) -> bool !fs
+  (let* ((fd (fd-open dst-path 22 420))
+         (n1 "archive/data.pkl")
+         (n2 "archive/data/0")
+         (crc1 (z/crc32 pkl))
+         (sz2 (fx* n-mb 1048576))
+         (base-1m (repeat-str (checks/pack-u32-le fill-word) 262144))
+         (c0-1m (bytes-concat (list (checks/pack-u32-le f0-word) (sub base-1m 4 2048)
+                                    (checks/pack-u32-le f0b-word) (sub base-1m 2052 1048576))))
+         (cm-1m (bytes-concat (list (checks/pack-u32-le fmark-word) (sub base-1m 4 2048)
+                                    (checks/pack-u32-le fmarkb-word) (sub base-1m 2052 1048576))))
+         (lfh1 (bytes-concat (list (checks/pack-u32-le 67324752) (checks/pack-u16-le 20) (checks/pack-u16-le 0)
+                                   (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                   (checks/pack-u32-le crc1) (checks/pack-u32-le (len pkl)) (checks/pack-u32-le (len pkl))
+                                   (checks/pack-u16-le (len n1)) (checks/pack-u16-le 0) n1 pkl))))
+    (require (fx>= fd 0) "open large zip")
+    (unwind-protect
+      (let* ((off1 (test-pwrite-all fd lfh1 0))
+             (lfh2-hdr-len (fx+ 30 (len n2)))
+             (data2-off (fx+ off1 lfh2-hdr-len))
+             (res2 (write-mb-chunks fd data2-off 0 n-mb c0-1m mark-chunk cm-1m base-1m 0))
+             (cd-off (car res2))
+             (crc2 (cdr res2))
+             (lfh2 (bytes-concat (list (checks/pack-u32-le 67324752) (checks/pack-u16-le 20) (checks/pack-u16-le 0)
+                                       (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                       (checks/pack-u32-le crc2) (checks/pack-u32-le sz2) (checks/pack-u32-le sz2)
+                                       (checks/pack-u16-le (len n2)) (checks/pack-u16-le 0) n2)))
+             (cd1 (bytes-concat (list (checks/pack-u32-le 33639248) (checks/pack-u16-le 20) (checks/pack-u16-le 20)
+                                      (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                      (checks/pack-u32-le crc1) (checks/pack-u32-le (len pkl)) (checks/pack-u32-le (len pkl))
+                                      (checks/pack-u16-le (len n1)) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                      (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u32-le 0) (checks/pack-u32-le 0) n1)))
+             (cd2 (bytes-concat (list (checks/pack-u32-le 33639248) (checks/pack-u16-le 20) (checks/pack-u16-le 20)
+                                      (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                      (checks/pack-u32-le crc2) (checks/pack-u32-le sz2) (checks/pack-u32-le sz2)
+                                      (checks/pack-u16-le (len n2)) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                      (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u32-le 0) (checks/pack-u32-le off1) n2)))
+             (cd (cat cd1 cd2))
+             (eocd (bytes-concat (list (checks/pack-u32-le 101010256) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                       (checks/pack-u16-le 2) (checks/pack-u16-le 2)
+                                       (checks/pack-u32-le (len cd)) (checks/pack-u32-le cd-off) (checks/pack-u16-le 0)))))
+        (test-pwrite-all fd lfh2 off1)
+        (test-pwrite-all fd (cat cd eocd) cd-off)
+        t)
+      (fd-close fd))))
+
+;; Helper streaming n-mb 1 MiB chunks to fd while updating IEEE CRC-32.
+(def- write-mb-chunks ((fd i64) (off i64) (i i64) (n-mb i64) (c0 str) (mk i64) (cm str) (base str) (crc i64))
+  -> (pair i64 i64) !fs
+  (if (fx>= i n-mb)
+    (cons off crc)
+    (let* ((chunk (cond ((fx= i 0) c0) ((fx= i mk) cm) (t base)))
+           (off1 (test-pwrite-all fd chunk off)))
+      (write-mb-chunks fd off1 (fx+ i 1) n-mb c0 mk cm base (z/crc32-update crc chunk)))))
+
+;; Compresses n-mb 1 MiB chunks via streaming z/deflate-compress-chunk -> (comp-bytes . plain-crc32).
+(def- deflate-mb-chunks ((i i64) (n-mb i64) (c0 str) (mk i64) (cm str) (base str)
+                         (pbits i64) (pcnt i64) (crc i64) (acc (list str))) -> (pair str i64)
+  (if (fx>= i n-mb)
+    (cons (bytes-concat (reverse acc)) crc)
+    (let* ((chunk (cond ((fx= i 0) c0) ((fx= i mk) cm) (t base)))
+           (fin (fx= (fx+ i 1) n-mb))
+           (dc (z/deflate-compress-chunk chunk 1 fin pbits pcnt)))
+      (deflate-mb-chunks (fx+ i 1) n-mb c0 mk cm base
+                         (z/deflatechunk-pending-bits dc) (z/deflatechunk-pending-cnt dc)
+                         (z/crc32-update crc chunk) (cons (z/deflatechunk-bytes dc) acc)))))
+
+;; Sums successful pread64 return byte counts from a strace -e trace=pread64 log.
+(def- sum-pread-bytes ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((nl (bytes-find-byte-in txt i n 10))
+           (end (if (fx< nl 0) n nl))
+           (line (sub txt i end))
+           (eqp (string-find line ") = " 0))
+           (add (if (and (fx>= (string-find line "pread64(" 0) 0) (fx>= eqp 0))
+                  (let* ((v0 (fx+ eqp 4))
+                         (sp (bytes-find-byte-in line v0 (len line) 32))
+                         (v1 (if (fx< sp 0) (len line) sp))
+                         (num (string-to-number (sub line v0 v1))))
+                    (if (and (numberp num) (fx> num 0)) num 0))
+                  0)))
+      (if (fx< nl 0) (fx+ acc add) (sum-pread-bytes txt (fx+ nl 1) n (fx+ acc add))))))
+
+;; Builds k disjoint 12-byte strided views (shape=[3], stride=[2], offset=i*100) into a 2 MiB (524288-elem) storage.
+(def- build-disjoint-views ((i i64) (k i64) (acc (list (tuple str str str i64 i64 (list i64) (list i64)))))
+  -> (list (tuple str str str i64 i64 (list i64) (list i64)))
+  (if (fx>= i k)
+    (reverse acc)
+    (let ((nm (cat "v" (if (fx< i 10) "0" "") (str i))))
+      (build-disjoint-views (fx+ i 1) k
+        (cons (vec nm "FloatStorage" "0" 524288 (fx* i 100) (list 3) (list 2)) acc)))))
+
+;; Verifies > 60 MiB streaming (65 MiB sparse view, 64 MiB transposed, 65 MiB DEFLATE) and O(1) pread scaling (Sol M2 / Opus L1).
+(def- check-large-streaming-and-scaling ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((work (in-root c "work"))
+         (dit (in-root c "dit_stream64"))
+         (tr-bin-p (cat dit "/transformer/diffusion_pytorch_model.bin"))
+         (tr-st-p (cat dit "/transformer/diffusion_pytorch_model.safetensors"))
+         (vae-bin (checks/build-fixture-vae-bin))
+         (w1 1065353216) ;; 1.0f
+         (w2 1073741824) ;; 2.0f
+         (w3 1077936128) ;; 3.0f
+         (w4 1082130432) ;; 4.0f
+         (w0 0))         ;; 0.0f
+    ;; 1. 65 MiB (> 60 MiB!) STORED backing storage + 2-element sparse view [elem 0, elem 64*262144]!
+    (tool! (list "rm" "-rf" "--" dit))
+    (tool! (list "mkdir" "-p" "--" (cat dit "/transformer") (cat dit "/vae")))
+    (write-file (cat dit "/vae/diffusion_pytorch_model.bin") vae-bin)
+    (let ((pkl-sp (checks/pkl-proto2-state-dict
+                    (list (vec "sparse" "FloatStorage" "0" (fx* 65 262144) 0 (list 2) (list (fx* 64 262144)))))))
+      (write-large-stored-zip tr-bin-p pkl-sp 65 w1 w0 64 w2 w0 w0)
+      (let ((rs (invoke c work (list "--dit-dir" dit "--skip-sha-pin"))))
+        (require (and (fx= (at rs 0) 0) (equal (at rs 2) ""))
+          (cat "65 MiB sparse view failed: " (at rs 2)))
+        (let* ((st-raw (read-file tr-st-p))
+               (hlen (bytes-u32-at st-raw 0))
+               (pay (sub st-raw (fx+ 8 hlen) (len st-raw))))
+          (require (equal pay (cat (checks/pack-u32-le w1) (checks/pack-u32-le w2)))
+            "65 MiB sparse 2-element exact F32 parity"))))
+    ;; 2. 65 MiB (> 60 MiB!) DEFLATE-compressed storage + 2-element sparse view via inflate_stream + unlinked anonymous fd!
+    (let* ((base-1m (repeat-str (checks/pack-u32-le w0) 262144))
+           (c0-1m (cat (checks/pack-u32-le w1) (sub base-1m 4 1048576)))
+           (cm-1m (cat (checks/pack-u32-le w2) (sub base-1m 4 1048576)))
+           (def-p (deflate-mb-chunks 0 65 c0-1m 64 cm-1m base-1m 0 0 0 nil))
+           (comp2 (car def-p))
+           (crc2 (cdr def-p))
+           (sz2 (fx* 65 1048576))
+           (pkl-d (checks/pkl-proto2-state-dict
+                    (list (vec "def65" "FloatStorage" "0" (fx* 65 262144) 0 (list 2) (list (fx* 64 262144))))))
+           (n1 "archive/data.pkl")
+           (n2 "archive/data/0")
+           (crc1 (z/crc32 pkl-d))
+           (lfh1 (bytes-concat (list (checks/pack-u32-le 67324752) (checks/pack-u16-le 20) (checks/pack-u16-le 0)
+                                     (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                     (checks/pack-u32-le crc1) (checks/pack-u32-le (len pkl-d)) (checks/pack-u32-le (len pkl-d))
+                                     (checks/pack-u16-le (len n1)) (checks/pack-u16-le 0) n1 pkl-d)))
+           (lfh2 (bytes-concat (list (checks/pack-u32-le 67324752) (checks/pack-u16-le 20) (checks/pack-u16-le 0)
+                                     (checks/pack-u16-le 8) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                     (checks/pack-u32-le crc2) (checks/pack-u32-le (len comp2)) (checks/pack-u32-le sz2)
+                                     (checks/pack-u16-le (len n2)) (checks/pack-u16-le 0) n2 comp2)))
+           (cd1 (bytes-concat (list (checks/pack-u32-le 33639248) (checks/pack-u16-le 20) (checks/pack-u16-le 20)
+                                    (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                    (checks/pack-u32-le crc1) (checks/pack-u32-le (len pkl-d)) (checks/pack-u32-le (len pkl-d))
+                                    (checks/pack-u16-le (len n1)) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                    (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u32-le 0) (checks/pack-u32-le 0) n1)))
+           (cd2 (bytes-concat (list (checks/pack-u32-le 33639248) (checks/pack-u16-le 20) (checks/pack-u16-le 20)
+                                    (checks/pack-u16-le 0) (checks/pack-u16-le 8) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                    (checks/pack-u32-le crc2) (checks/pack-u32-le (len comp2)) (checks/pack-u32-le sz2)
+                                    (checks/pack-u16-le (len n2)) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                    (checks/pack-u16-le 0) (checks/pack-u16-le 0) (checks/pack-u32-le 0) (checks/pack-u32-le (len lfh1)) n2)))
+           (cd (cat cd1 cd2))
+           (cd-off (fx+ (len lfh1) (len lfh2)))
+           (eocd (bytes-concat (list (checks/pack-u32-le 101010256) (checks/pack-u16-le 0) (checks/pack-u16-le 0)
+                                     (checks/pack-u16-le 2) (checks/pack-u16-le 2)
+                                     (checks/pack-u32-le (len cd)) (checks/pack-u32-le cd-off) (checks/pack-u16-le 0)))))
+      (write-file tr-bin-p (bytes-concat (list lfh1 lfh2 cd eocd)))
+      (let ((rd (invoke c work (list "--dit-dir" dit "--skip-sha-pin"))))
+        (require (and (fx= (at rd 0) 0) (equal (at rd 2) ""))
+          (cat "65 MiB DEFLATE view failed: " (at rd 2)))
+        (let* ((st-raw (read-file tr-st-p))
+               (hlen (bytes-u32-at st-raw 0))
+               (pay (sub st-raw (fx+ 8 hlen) (len st-raw))))
+          (require (equal pay (cat (checks/pack-u32-le w1) (checks/pack-u32-le w2)))
+            "65 MiB DEFLATE exact F32 parity"))
+        (check-dir-entries (cat dit "/transformer")
+          (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors")
+          "65 MiB DEFLATE zero stray decode/staging files")))
+    ;; 3. 64 MiB (> 60 MiB!) transposed F32 tensor: shape=[16384, 1024], stride=[1, 16384] (16,777,216 elems = 64 MiB)!
+    ;; In source [1024, 16384]:
+    ;;   chunk 0 elem 0   = w1 (1.0f) -> out (0, 0)     at out idx 0      (chunk 0)
+    ;;   chunk 63 elem 0  = w2 (2.0f) -> out (0, 1008)  at out idx 1008   (chunk 0)
+    ;;   chunk 0 elem 512 = w3 (3.0f) -> out (512, 0)   at out idx 524288 (chunk 2, > 2 MiB! Kills Opus M1b!)
+    ;;   chunk 63 elem 512= w4 (4.0f) -> out (512, 1008) at out idx 525296 (chunk 2, > 2 MiB!)
+    (let ((pkl-tr64 (checks/pkl-proto2-state-dict
+                      (list (vec "tr64" "FloatStorage" "0" 16777216 0 (list 16384 1024) (list 1 16384))))))
+      (write-large-stored-zip tr-bin-p pkl-tr64 64 w1 w3 63 w2 w4 w0)
+      (let ((rt64 (invoke c work (list "--dit-dir" dit "--skip-sha-pin"))))
+        (require (and (fx= (at rt64 0) 0) (equal (at rt64 2) ""))
+          (cat "64 MiB transposed tensor failed: " (at rt64 2)))
+        (let ((ofd (fd-open tr-st-p 384 0)))
+          (require (fx>= ofd 0) "open 64 MiB transposed output")
+          (unwind-protect
+            (let* ((fsize (fd-size ofd))
+                   (h8 (fd-pread ofd 8 0))
+                   (hlen (bytes-u32-at h8 0))
+                   (poff (fx+ 8 hlen))
+                   (e0 (fd-pread ofd 4 poff))
+                   (e1008 (fd-pread ofd 4 (fx+ poff (fx* 1008 4))))
+                   (e1 (fd-pread ofd 4 (fx+ poff 4)))
+                   (ec2-0 (fd-pread ofd 4 (fx+ poff (fx* 524288 4))))
+                   (ec2-1 (fd-pread ofd 4 (fx+ poff (fx* 524289 4))))
+                   (ec2-1008 (fd-pread ofd 4 (fx+ poff (fx* 525296 4)))))
+              (require (fx= (fx- fsize poff) 67108864) "64 MiB transposed exact payload size")
+              (require (equal e0 (checks/pack-u32-le w1)) "64 MiB transposed (0,0) == 1.0f")
+              (require (equal e1008 (checks/pack-u32-le w2)) "64 MiB transposed (0,1008) == 2.0f")
+              (require (equal e1 (checks/pack-u32-le w0)) "64 MiB transposed (0,1) == 0.0f")
+              (require (equal ec2-0 (checks/pack-u32-le w3)) "64 MiB transposed chunk-2 (512,0) == 3.0f")
+              (require (equal ec2-1008 (checks/pack-u32-le w4)) "64 MiB transposed chunk-2 (512,1008) == 4.0f")
+              (require (equal ec2-1 (checks/pack-u32-le w0)) "64 MiB transposed chunk-2 (512,1) == 0.0f"))
+            (fd-close ofd)))))
+    (tool! (list "rm" "-rf" "--" dit))
+    ;; 4. Sol M2 pread64 byte-count scaling pin: 4 vs 32 disjoint 12-byte strided views into a 2 MiB storage!
+    (let ((st (tools-strace tools)))
+      (if (null st)
+        (skip-check "strided-pread-scaling" "strace")
+        (let* ((raw2m (repeat-str (checks/pack-u32-le w1) 524288))
+               (measure (lambda ((k i64)) -> i64
+                          (let* ((dd (in-root c (cat "dit_vscale_" (str k))))
+                                 (tl (in-root c (cat "vscale_" (str k) ".trace")))
+                                 (pkl (checks/pkl-proto2-state-dict (build-disjoint-views 0 k nil)))
+                                 (zbin (checks/build-zip-stored (list (cons "archive/data.pkl" pkl) (cons "archive/data/0" raw2m)))))
+                            (make-dit-dir dd zbin vae-bin)
+                            (let ((r (invoke (under c (list st "-e" "trace=pread64" "-o" tl))
+                                       work (list "--dit-dir" dd "--skip-sha-pin"))))
+                              (require (fx= (at r 0) 0) (cat "vscale k=" (str k) " failed: " (at r 2)))
+                              (let ((tot (sum-pread-bytes (read-file tl) 0 (len (read-file tl)) 0)))
+                                (tool! (list "rm" "-rf" "--" dd tl))
+                                tot)))))
+               (b4 (measure 4))
+               (b32 (measure 32))
+               (delta (fx- b32 b4)))
+          (require (and (fx> b4 4000000) (fx< delta 65536))
+            (cat "pread64 scaling regression: k=4 -> " (str b4) " B, k=32 -> " (str b32) " B, delta=" (str delta) " B"))
+          0)))))
+
+;; Verifies SIGTERM, SIGHUP, SIGINT, and SIGKILL mid-staging leave 0 stray .convert_dit.* files (Sol M4 / Opus L4),
+;; and that SIGKILL after temp substitution preserves the substituted victim via (dev, ino) check!
+(def- check-signal-cleanup ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((st (tools-strace tools))
+        (bash-bin (tools-bash tools)))
+    (if (or (null st) (null bash-bin))
+      (skip-check "signal-cleanup" (if (null st) "strace" "bash"))
+      (let* ((work (in-root c "work"))
+             (tr-bin (checks/build-fixture-transformer-bin))
+             (vae-bin (checks/build-fixture-vae-bin))
+             (sig-script
+               (cat "dir=$1 pidf=$2 sig=$3 hitf=$4; shift 4; "
+                    "( for _ in $(seq 1 300); do "
+                    "    if [ -s \"$pidf\" ] && compgen -G \"$dir/.convert_dit.*\" >/dev/null; then "
+                    "      printf ok > \"$hitf\"; kill \"-$sig\" \"$(cat \"$pidf\")\" 2>/dev/null || true; exit 0; "
+                    "    fi; sleep 0.01; "
+                    "  done ) & kpid=$!; "
+                    "\"$@\" >/dev/null 2>&1 || true; "
+                    "wait \"$kpid\" 2>/dev/null || true; "
+                    "[ -f \"$hitf\" ] || exit 98; "
+                    "for _ in $(seq 1 200); do "
+                    "  if ! compgen -G \"$dir/.convert_dit.*\" >/dev/null; then exit 0; fi; "
+                    "  sleep 0.01; "
+                    "done; exit 99"))
+             (run-one-sig
+               (lambda ((sig str)) -> bool
+                 (let* ((dit (in-root c (cat "dit_sig_" sig)))
+                        (sdir (cat dit "/transformer"))
+                        (dst (cat sdir "/diffusion_pytorch_model.safetensors"))
+                        (pidf (in-root c (cat "sig_" sig ".pid")))
+                        (hitf (in-root c (cat "sig_" sig ".hit"))))
+                   (make-dit-dir dit tr-bin vae-bin)
+                   (write-file dst "old_preserved")
+                   (tool! (list "rm" "-f" "--" pidf hitf))
+                   (let ((r (invoke (under c (list bash-bin "-c" sig-script "bash" sdir pidf sig hitf
+                                                   st "--quiet=all" "-o" "/dev/null"
+                                                   "-e" "inject=fdatasync:delay_enter=2000000" "--"
+                                                   "/bin/sh" "-c" "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\""
+                                                   "sh" pidf))
+                              work (list "--dit-dir" dit "--skip-sha-pin"))))
+                     (require (fx= (at r 0) 0)
+                       (cat "signal " sig " cleanup failed: rc=" (str (at r 0)) " err=" (at r 2)))
+                     (require (equal (read-file dst) "old_preserved")
+                       (cat "signal " sig " preserved old destination"))
+                     (check-dir-entries sdir
+                       (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors")
+                       (cat "signal " sig " zero stray .convert_dit.* files")))
+                   (tool! (list "rm" "-rf" "--" dit pidf hitf))))))
+        (run-one-sig "TERM")
+        (run-one-sig "HUP")
+        (run-one-sig "INT")
+        (run-one-sig "KILL")
+        ;; Adversarial: substitute victim over .convert_dit.* BEFORE SIGKILL -> guard must NOT unlink victim!
+        (let* ((dit (in-root c "dit_sig_swap"))
+               (sdir (cat dit "/transformer"))
+               (dst (cat sdir "/diffusion_pytorch_model.safetensors"))
+               (victim (in-root c "sig_swap_victim"))
+               (pidf (in-root c "sig_swap.pid"))
+               (swap-script
+                 (cat "dir=$1 pidf=$2 victim=$3; shift 3; \"$@\" & spid=$!; "
+                      "for _ in $(seq 1 300); do "
+                      "  tmp=$(compgen -G \"$dir/.convert_dit.*\" || true); "
+                      "  if [ -s \"$pidf\" ] && [ -n \"$tmp\" ]; then break; fi; "
+                      "  kill -0 \"$spid\" 2>/dev/null || exit 97; sleep 0.01; "
+                      "done; "
+                      "[ -n \"$tmp\" ] || exit 98; "
+                      "ln -f -- \"$victim\" \"$tmp\"; "
+                      "cpid=$(cat \"$pidf\"); kill -KILL \"$cpid\"; "
+                      "wait \"$spid\" 2>/dev/null || true; sleep 0.15; "
+                      "[ \"$tmp\" -ef \"$victim\" ] || exit 99; rm -- \"$tmp\"; exit 0")))
+          (make-dit-dir dit tr-bin vae-bin)
+          (write-file dst "old_preserved")
+          (write-file victim "keep_victim_safe")
+          (tool! (list "rm" "-f" "--" pidf))
+          (let ((rs (invoke (under c (list bash-bin "-c" swap-script "bash" sdir pidf victim
+                                           st "--quiet=all" "-o" "/dev/null"
+                                           "-e" "inject=fdatasync:delay_enter=2000000" "--"
+                                           "/bin/sh" "-c" "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\""
+                                           "sh" pidf))
+                      work (list "--dit-dir" dit "--skip-sha-pin"))))
+            (require (and (fx= (at rs 0) 0)
+                          (equal (read-file dst) "old_preserved")
+                          (equal (read-file victim) "keep_victim_safe"))
+              (cat "SIGKILL temp-substitution victim guard failed: rc=" (str (at rs 0)) " err=" (at rs 2))))
+          (tool! (list "rm" "-rf" "--" dit victim pidf)))
+        ;; Sol M4 regression: rename containing directory during staging BEFORE SIGKILL -> guard cleans temp via held dirfd!
+        (let* ((dit (in-root c "dit_sig_mv_src"))
+               (dit-mv (in-root c "dit_sig_mv_dst"))
+               (sdir (cat dit "/transformer"))
+               (sdir-mv (cat dit-mv "/transformer"))
+               (pidf (in-root c "sig_mv.pid"))
+               (mv-script
+                 (cat "dit=$1 ditmv=$2 pidf=$3; shift 3; \"$@\" & spid=$!; "
+                      "for _ in $(seq 1 300); do "
+                      "  if [ -s \"$pidf\" ] && compgen -G \"$dit/transformer/.convert_dit.*\" >/dev/null; then break; fi; "
+                      "  kill -0 \"$spid\" 2>/dev/null || exit 97; sleep 0.01; "
+                      "done; "
+                      "compgen -G \"$dit/transformer/.convert_dit.*\" >/dev/null || exit 98; "
+                      "mv -- \"$dit\" \"$ditmv\"; "
+                      "kill -KILL \"$(cat \"$pidf\")\" 2>/dev/null || true; "
+                      "wait \"$spid\" 2>/dev/null || true; "
+                      "for _ in $(seq 1 200); do "
+                      "  if ! compgen -G \"$ditmv/transformer/.convert_dit.*\" >/dev/null; then exit 0; fi; "
+                      "  sleep 0.01; "
+                      "done; exit 99")))
+          (tool! (list "rm" "-rf" "--" dit dit-mv pidf))
+          (make-dit-dir dit tr-bin vae-bin)
+          (write-file (cat sdir "/diffusion_pytorch_model.safetensors") "old_preserved")
+          (let ((rmv (invoke (under c (list bash-bin "-c" mv-script "bash" dit dit-mv pidf
+                                            st "--quiet=all" "-o" "/dev/null"
+                                            "-e" "inject=fdatasync:delay_enter=2000000" "--"
+                                            "/bin/sh" "-c" "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\""
+                                            "sh" pidf))
+                       work (list "--dit-dir" dit "--skip-sha-pin"))))
+            (require (fx= (at rmv 0) 0)
+              (cat "Sol M4 dir-rename-before-SIGKILL cleanup failed: rc=" (str (at rmv 0)) " err=" (at rmv 2)))
+            (require (equal (read-file (cat sdir-mv "/diffusion_pytorch_model.safetensors")) "old_preserved")
+              "Sol M4 preserved old destination in renamed dir")
+            (check-dir-entries sdir-mv
+              (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors")
+              "Sol M4 zero stray .convert_dit.* files in renamed dir"))
+          (tool! (list "rm" "-rf" "--" dit dit-mv pidf)))
+        ;; Sol M1 regression: SIGKILL / SIGTERM / SIGHUP between 1st & 2nd rename, and SIGKILL between 2nd & 3rd rename ->
+        ;; guard rolls back ALL earlier committed outputs and leaves 0 stray temps + all 3 BF16s intact!
+        (let ((run-mid-pub-sig
+                (lambda ((lbl str) (when-n str) (watch-rel str) (watch-old str) (sig str)) -> bool
+                  (let* ((dit (in-root c (cat "dit_pubsig_" lbl)))
+                         (jdir (in-root c (cat "jdir_pubsig_" lbl)))
+                         (out-js (cat jdir "/summary.json"))
+                         (pidf (in-root c (cat "pubsig_" lbl ".pid")))
+                         (watch-p (cat dit "/" watch-rel))
+                         (ps-script
+                           (cat "wp=$1 wold=$2 pidf=$3 sig=$4 trd=$5 vad=$6 jd=$7; shift 7; \"$@\" & spid=$!; "
+                                "for _ in $(seq 1 300); do "
+                                "  if [ -s \"$pidf\" ] && [ \"$(cat \"$wp\" 2>/dev/null || true)\" != \"$wold\" ]; then break; fi; "
+                                "  kill -0 \"$spid\" 2>/dev/null || exit 97; sleep 0.01; "
+                                "done; "
+                                "[ \"$(cat \"$wp\" 2>/dev/null || true)\" != \"$wold\" ] || exit 98; "
+                                "kill \"-$sig\" \"$(cat \"$pidf\")\" 2>/dev/null || true; "
+                                "wait \"$spid\" 2>/dev/null || true; "
+                                "for _ in $(seq 1 200); do "
+                                "  if [ \"$(cat \"$wp\" 2>/dev/null || true)\" = \"$wold\" ] "
+                                "     && ! compgen -G \"$trd/.convert_dit.*\" >/dev/null "
+                                "     && ! compgen -G \"$vad/.convert_dit.*\" >/dev/null "
+                                "     && ! compgen -G \"$jd/.convert_dit.*\" >/dev/null; then exit 0; fi; "
+                                "  sleep 0.01; "
+                                "done; exit 99")))
+                    (tool! (list "rm" "-rf" "--" dit jdir pidf))
+                    (tool! (list "mkdir" "-p" "--" jdir))
+                    (make-dit-dir dit tr-bin vae-bin)
+                    (write-file (cat dit "/transformer/diffusion_pytorch_model.safetensors") "old_tr")
+                    (write-file (cat dit "/vae/diffusion_pytorch_model.safetensors") "old_vae")
+                    (write-file out-js "old_json")
+                    (write-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors") "bf16_1")
+                    (write-file (cat dit "/vae/decoder.bf16.safetensors") "bf16_2")
+                    (write-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors") "bf16_3")
+                    (let ((r (invoke (under c (list bash-bin "-c" ps-script "bash" watch-p watch-old pidf sig
+                                                    (cat dit "/transformer") (cat dit "/vae") jdir
+                                                    st "--quiet=all" "-o" "/dev/null"
+                                                    "-e" (cat "inject=renameat2:delay_enter=1500000:when=" when-n) "--"
+                                                    "/bin/sh" "-c" "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\""
+                                                    "sh" pidf))
+                               work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                      (require (fx= (at r 0) 0)
+                        (cat "Sol M1 mid-pub " lbl " rollback failed: rc=" (str (at r 0)) " err=" (at r 2)))
+                      (require (and (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) "old_tr")
+                                    (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) "old_vae")
+                                    (equal (read-file out-js) "old_json")
+                                    (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")) "bf16_1")
+                                    (equal (read-file (cat dit "/vae/decoder.bf16.safetensors")) "bf16_2")
+                                    (equal (read-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors")) "bf16_3"))
+                        (cat "Sol M1 mid-pub " lbl " MUST restore exact old tr/vae/json + all 3 BF16s"))
+                      (check-dir-entries (cat dit "/transformer")
+                        (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors"
+                              "diffusion_pytorch_model.bf16.safetensors")
+                        (cat "Sol M1 mid-pub " lbl " zero stray tr temps"))
+                      (check-dir-entries (cat dit "/vae")
+                        (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors"
+                              "decoder.bf16.safetensors" "diffusion_pytorch_model.bf16.safetensors")
+                        (cat "Sol M1 mid-pub " lbl " zero stray vae temps"))
+                      (check-dir-entries jdir (list "summary.json")
+                        (cat "Sol M1 mid-pub " lbl " zero stray json temps")))
+                    (tool! (list "rm" "-rf" "--" dit jdir pidf))))))
+          (run-mid-pub-sig "kill_r2" "2" "transformer/diffusion_pytorch_model.safetensors" "old_tr" "KILL")
+          (run-mid-pub-sig "term_r2" "2" "transformer/diffusion_pytorch_model.safetensors" "old_tr" "TERM")
+          (run-mid-pub-sig "hup_r2" "2" "transformer/diffusion_pytorch_model.safetensors" "old_tr" "HUP")
+          (run-mid-pub-sig "kill_r3" "3" "vae/diffusion_pytorch_model.safetensors" "old_vae" "KILL"))
+        ;; Sol L1 regression: SIGKILL during preflight probe leaves 0 .convert_dit_probe.* files!
+        (let* ((dit (in-root c "dit_sig_probe"))
+               (sdir (cat dit "/transformer"))
+               (pidf (in-root c "sig_probe.pid"))
+               (pr-script
+                 (cat "dir=$1 pidf=$2; shift 2; \"$@\" & spid=$!; "
+                      "for _ in $(seq 1 300); do "
+                      "  if [ -s \"$pidf\" ] && compgen -G \"$dir/.convert_dit_probe.*\" >/dev/null; then break; fi; "
+                      "  kill -0 \"$spid\" 2>/dev/null || exit 97; sleep 0.01; "
+                      "done; "
+                      "compgen -G \"$dir/.convert_dit_probe.*\" >/dev/null || exit 98; "
+                      "kill -KILL \"$(cat \"$pidf\")\" 2>/dev/null || true; "
+                      "wait \"$spid\" 2>/dev/null || true; "
+                      "for _ in $(seq 1 200); do "
+                      "  if ! compgen -G \"$dir/.convert_dit_probe.*\" >/dev/null; then exit 0; fi; "
+                      "  sleep 0.01; "
+                      "done; exit 99")))
+          (tool! (list "rm" "-rf" "--" dit pidf))
+          (make-dit-dir dit tr-bin vae-bin)
+          (let ((rpr (invoke (under c (list bash-bin "-c" pr-script "bash" sdir pidf
+                                            st "--quiet=all" "-o" "/dev/null"
+                                            "-e" "inject=unlinkat:delay_enter=1500000:when=1" "--"
+                                            "/bin/sh" "-c" "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\""
+                                            "sh" pidf))
+                       work (list "--dit-dir" dit "--skip-sha-pin"))))
+            (require (fx= (at rpr 0) 0)
+              (cat "Sol L1 probe SIGKILL cleanup failed: rc=" (str (at rpr 0)) " err=" (at rpr 2)))
+            (check-dir-entries sdir (list "diffusion_pytorch_model.bin")
+              "Sol L1 zero stray .convert_dit_probe.* files"))
+          (tool! (list "rm" "-rf" "--" dit pidf)))
+        0))))
+
+;; ---- 8b. R4 Post-COMMIT M1, Guard COMMIT M2, L1/L3/L4 & All 6 Rollback Mutant Killers ----
+
+;; Scans strace log txt line by line, counting calls matching sc-pfx; returns the 1-based index of the first
+;; sc-pfx call occurring after at least gate-need lines matching gate-pfx (and optionally containing need-sub).
+(def- find-sc-idx-after ((txt str) (i i64) (n i64) (sc-pfx str) (sc-cnt i64)
+                         (gate-pfx str) (gate-cnt i64) (gate-need i64) (need-sub str)) -> i64
+  (if (fx>= i n)
+    -1
+    (let* ((nl (bytes-find-byte-in txt i n 10))
+           (end (if (fx< nl 0) n nl))
+           (line (sub txt i end))
+           (is-gate (and (not (equal gate-pfx "")) (fx>= (string-find line gate-pfx 0) 0)))
+           (ngate (if is-gate (fx+ gate-cnt 1) gate-cnt))
+           (is-sc (fx>= (string-find line sc-pfx 0) 0))
+           (nsc (if is-sc (fx+ sc-cnt 1) sc-cnt))
+           (hit (and is-sc (fx>= ngate gate-need)
+                     (or (equal need-sub "") (fx>= (string-find line need-sub 0) 0)))))
+      (cond
+        (hit nsc)
+        ((fx< nl 0) -1)
+        (t (find-sc-idx-after txt (fx+ nl 1) n sc-pfx nsc gate-pfx ngate gate-need need-sub))))))
+
+;; Seeds a 3-output (transformer, vae, json) test tree with optional pre-existing outputs and all 3 stale BF16s.
+(def- seed-3out-tree ((dit str) (jdir str) (tr-bin str) (vae-bin str) (preseed bool) (with-bf16 bool))
+  -> bool (!fs !exec)
+  (tool! (list "rm" "-rf" "--" dit jdir))
+  (tool! (list "mkdir" "-p" "--" jdir))
+  (make-dit-dir dit tr-bin vae-bin)
+  (if preseed
+    (progn
+      (write-file (cat dit "/transformer/diffusion_pytorch_model.safetensors") "old_tr")
+      (write-file (cat dit "/vae/diffusion_pytorch_model.safetensors") "old_vae")
+      (write-file (cat jdir "/summary.json") "old_json")
+      t)
+    t)
+  (if with-bf16
+    (progn
+      (write-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors") "bf16_1")
+      (write-file (cat dit "/vae/decoder.bf16.safetensors") "bf16_2")
+      (write-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors") "bf16_3")
+      t)
+    t))
+
+;; Writes an executable fake `setsid` wrapper in fakebin that wraps the guard under strace with strace-args.
+(def- write-fake-setsid ((fakebin str) (real-setsid (? str)) (strace-bin str) (strace-args str)) -> str (!fs !exec)
+  (let* ((fsetsid (cat fakebin "/setsid"))
+         (pfx (if (null real-setsid) "" (cat "\"" real-setsid "\" "))))
+    (tool! (list "mkdir" "-p" "--" fakebin))
+    (write-file fsetsid (cat "#!/bin/sh\nexec " pfx "\"" strace-bin "\" " strace-args " -- \"$@\"\n"))
+    (tool! (list "chmod" "0755" "--" fsetsid))
+    fsetsid))
+
+;; Wraps Ctx so fakebin precedes PATH (intercepting only the guard's setsid invocation).
+(def- under-fakebin ((c Ctx) (fakebin str)) -> Ctx
+  (under c (list "/bin/sh" "-c" "PATH=\"$1:$PATH\"; shift; exec \"$@\"" "sh" fakebin)))
+
+;; Verifies M1 (3-output post-COMMIT fsync/unlinkat/newfstatat EIO -> rc=1, 0 strays in all 3 dirs),
+;; M2 (guard COMMIT read EIO -> rc=1, empty stdout, rollback, BF16 preserved),
+;; L3 (guard ACK write EIO -> zero deadlock), L4 (rollback incomplete names .convert_dit.* backup),
+;; L1 (EINVAL fresh fallback keeps rollback & SIGKILL rollback), and all 6 Opus R3 L2 mutants!
+(def- check-r4-commit-and-rollback-matrix ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((st (tools-strace tools))
+        (bash-bin (tools-bash tools)))
+    (if (or (null st) (null bash-bin))
+      (skip-check "r4-commit-rollback-matrix" (if (null st) "strace" "bash"))
+      (let* ((work (in-root c "work"))
+             (tr-bin (checks/build-fixture-transformer-bin))
+             (vae-bin (checks/build-fixture-vae-bin))
+             (want-tr (checks/expected-transformer-safetensors))
+             (want-vae (checks/expected-vae-safetensors))
+             (real-setsid (path-which "setsid"))
+             (dit (in-root c "dit_r4"))
+             (jdir (in-root c "jdir_r4"))
+             (out-js (cat jdir "/summary.json"))
+             (fakebin (in-root c "fakebin_r4"))
+             (tr-p (in-root c "r4_probe.trace"))
+             (tr-g (in-root c "r4_guard.trace"))
+             (tr-gf (in-root c "r4_guard_fresh.trace"))
+             (tr-f (in-root c "r4_fresh.trace"))
+             (all-tr-wbf (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors"
+                               "diffusion_pytorch_model.bf16.safetensors"))
+             (all-vae-wbf (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors"
+                                "decoder.bf16.safetensors" "diffusion_pytorch_model.bf16.safetensors"))
+             (fresh-tr-wbf (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.bf16.safetensors"))
+             (fresh-vae-wbf (list "diffusion_pytorch_model.bin" "decoder.bf16.safetensors"
+                                  "diffusion_pytorch_model.bf16.safetensors")))
+        ;; 0. Probe exact syscall indices dynamically for parent (pre-seeded & fresh) and guard (pre-seeded & fresh).
+        (seed-3out-tree dit jdir tr-bin vae-bin t t)
+        (let ((rp (invoke (under c (list st "-e" "trace=renameat2,fsync,unlinkat,newfstatat" "-o" tr-p))
+                    work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+          (require (fx= (at rp 0) 0) (cat "R4 parent probe failed: rc=" (str (at rp 0)) " err=" (at rp 2)))
+          (let* ((ptxt (read-file tr-p))
+                 (post-fstat-idx (find-sc-idx-after ptxt 0 (len ptxt) "newfstatat(" 0 "renameat2(" 0 3 ""))
+                 (post-unlink-idx (find-sc-idx-after ptxt 0 (len ptxt) "unlinkat(" 0 "renameat2(" 0 3 ""))
+                 (post-fsync-idx (find-sc-idx-after ptxt 0 (len ptxt) "fsync(" 0 "unlinkat(" 0 post-unlink-idx "")))
+            (require (and (fx> post-fstat-idx 0) (fx> post-unlink-idx 0) (fx> post-fsync-idx 0))
+              (cat "R4 parent probe indices invalid: fs=" (str post-fstat-idx)
+                   " un=" (str post-unlink-idx) " fy=" (str post-fsync-idx)))
+            ;; 1. Opus R3 M1: post-COMMIT fsync:EIO, unlinkat:EIO, and newfstatat:EIO with ALL 3 outputs pre-seeded!
+            (let ((run-m1
+                    (lambda ((lbl str) (inj str) (want-err str)) -> bool
+                      (seed-3out-tree dit jdir tr-bin vae-bin t t)
+                      (let ((r (invoke (under c (list st "--quiet=all" "-o" "/dev/null" "-e" inj))
+                                 work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                        (require (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) want-err 0) 0))
+                          (cat "M1 " lbl " expected rc=1 + '" want-err "', got rc=" (str (at r 0)) " err=" (at r 2)))
+                        (require (and (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) want-tr)
+                                      (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) want-vae)
+                                      (not (equal (read-file out-js) "old_json"))
+                                      (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")) "bf16_1")
+                                      (equal (read-file (cat dit "/vae/decoder.bf16.safetensors")) "bf16_2")
+                                      (equal (read-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors")) "bf16_3"))
+                          (cat "M1 " lbl " outputs committed + BF16s preserved"))
+                        (check-dir-entries (cat dit "/transformer") all-tr-wbf (cat "M1 " lbl " 0 strays in transformer/"))
+                        (check-dir-entries (cat dit "/vae") all-vae-wbf (cat "M1 " lbl " 0 strays in vae/"))
+                        (check-dir-entries jdir (list "summary.json") (cat "M1 " lbl " 0 strays in jdir/"))))))
+              (run-m1 "post-COMMIT fsync:EIO" (cat "inject=fsync:error=EIO:when=" (str post-fsync-idx))
+                "directory fsync failed after publish")
+              (run-m1 "post-COMMIT unlinkat:EIO" (cat "inject=unlinkat:error=EIO:when=" (str post-unlink-idx))
+                "cannot remove replaced backup temp")
+              (run-m1 "post-COMMIT newfstatat:EIO" (cat "inject=newfstatat:error=EIO:when=" (str post-fstat-idx))
+                "cannot stat replaced backup temp"))
+            ;; 2. Opus R3 M2 & L3: guard read:EIO on COMMIT + guard ACK write:EIO (PRE and COMMIT, zero deadlock!)
+            (seed-3out-tree dit jdir tr-bin vae-bin t t)
+            (write-fake-setsid fakebin real-setsid st (cat "-e trace=read,write -s 64 -o \"" tr-g "\""))
+            (let ((rgp (invoke (under-fakebin c fakebin) work
+                         (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+              (require (fx= (at rgp 0) 0) (cat "R4 guard probe failed: rc=" (str (at rgp 0)) " err=" (at rgp 2)))
+              (let* ((gtxt (read-file tr-g))
+                     (commit-ridx (find-sc-idx-after gtxt 0 (len gtxt) "read(" 0 "" 0 0 "\"COMMIT\\n\""))
+                     (commit-widx (find-sc-idx-after gtxt 0 (len gtxt) "write(" 0 "\"COMMIT\\n\"" 0 1 "")))
+                (require (and (fx> commit-ridx 1) (fx> commit-widx 1))
+                  (cat "R4 guard probe indices invalid: cr=" (str commit-ridx) " cw=" (str commit-widx)))
+                ;; 2a. M2 (pre-existing outputs): guard read:EIO on COMMIT -> guard rolls back -> converter MUST exit 1,
+                ;; empty stdout, restore all 3 old outputs, preserve all 3 BF16s, 0 strays!
+                (seed-3out-tree dit jdir tr-bin vae-bin t t)
+                (write-fake-setsid fakebin real-setsid st
+                  (cat "--quiet=all -o /dev/null -e inject=read:error=EIO:delay_enter=300000:when=" (str commit-ridx)))
+                (let ((rm2 (invoke (under-fakebin c fakebin) work
+                             (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                  (require (and (fx= (at rm2 0) 1) (equal (at rm2 1) "")
+                                (fx>= (string-find (at rm2 2) "COMMIT" 0) 0))
+                    (cat "M2 pre-existing COMMIT read:EIO failed: rc=" (str (at rm2 0)) " out=" (at rm2 1) " err=" (at rm2 2)))
+                  (require (and (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) "old_tr")
+                                (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) "old_vae")
+                                (equal (read-file out-js) "old_json")
+                                (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")) "bf16_1")
+                                (equal (read-file (cat dit "/vae/decoder.bf16.safetensors")) "bf16_2")
+                                (equal (read-file (cat dit "/vae/diffusion_pytorch_model.bf16.safetensors")) "bf16_3"))
+                    "M2 pre-existing MUST restore all 3 old outputs and preserve all 3 BF16s")
+                  (check-dir-entries (cat dit "/transformer") all-tr-wbf "M2 pre-existing 0 tr strays")
+                  (check-dir-entries (cat dit "/vae") all-vae-wbf "M2 pre-existing 0 vae strays")
+                  (check-dir-entries jdir (list "summary.json") "M2 pre-existing 0 json strays"))
+                ;; 2b. M2 (fresh outputs): guard read:EIO on COMMIT -> guard unlinks all 3 fresh outputs -> exit 1, BF16s intact!
+                (seed-3out-tree dit jdir tr-bin vae-bin nil t)
+                (write-fake-setsid fakebin real-setsid st (cat "-e trace=read -s 64 -o \"" tr-gf "\""))
+                (let ((rgfp (invoke (under-fakebin c fakebin) work
+                              (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                  (require (fx= (at rgfp 0) 0) (cat "R4 guard fresh probe failed: rc=" (str (at rgfp 0)) " err=" (at rgfp 2)))
+                  (let* ((gftxt (read-file tr-gf))
+                         (fcommit-ridx (find-sc-idx-after gftxt 0 (len gftxt) "read(" 0 "" 0 0 "\"COMMIT\\n\"")))
+                    (require (fx> fcommit-ridx 1) (cat "R4 guard fresh probe index invalid: cr=" (str fcommit-ridx)))
+                    (seed-3out-tree dit jdir tr-bin vae-bin nil t)
+                    (write-fake-setsid fakebin real-setsid st
+                      (cat "--quiet=all -o /dev/null -e inject=read:error=EIO:delay_enter=300000:when=" (str fcommit-ridx)))
+                    (let ((rm2f (invoke (under-fakebin c fakebin) work
+                                  (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                      (require (and (fx= (at rm2f 0) 1) (equal (at rm2f 1) "")
+                                    (fx>= (string-find (at rm2f 2) "COMMIT" 0) 0))
+                        (cat "M2 fresh COMMIT read:EIO failed: rc=" (str (at rm2f 0)) " err=" (at rm2f 2)))
+                      (check-dir-entries (cat dit "/transformer") fresh-tr-wbf "M2 fresh rolled back tr + preserved bf16")
+                      (check-dir-entries (cat dit "/vae") fresh-vae-wbf "M2 fresh rolled back vae + preserved bf16s")
+                      (check-dir-entries jdir nil "M2 fresh rolled back json"))))
+                ;; 2c. L3a: guard ACK write:EIO on PRE (write #2) -> fails cleanly with exit 1, ZERO deadlock!
+                (seed-3out-tree dit jdir tr-bin vae-bin t t)
+                (write-fake-setsid fakebin real-setsid st "--quiet=all -o /dev/null -e inject=write:error=EIO:when=2")
+                (let ((rl3a (invoke (under-fakebin c fakebin) work
+                              (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                  (require (fx= (at rl3a 0) 1)
+                    (cat "L3a guard PRE ACK write:EIO must fail cleanly (rc=1, no deadlock), got rc=" (str (at rl3a 0))))
+                  (require (and (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) "old_tr")
+                                (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) "old_vae")
+                                (equal (read-file out-js) "old_json"))
+                    "L3a preserved all 3 old outputs")
+                  (check-dir-entries (cat dit "/transformer") all-tr-wbf "L3a 0 tr strays")
+                  (check-dir-entries (cat dit "/vae") all-vae-wbf "L3a 0 vae strays"))
+                ;; 2d. L3b: guard ACK write:EIO on COMMIT -> guard cleans backups without rolling back, parent verifies
+                ;; all 3 leaves are still new (dev, ino), ZERO deadlock, rc=0, 0 strays!
+                (seed-3out-tree dit jdir tr-bin vae-bin t t)
+                (write-fake-setsid fakebin real-setsid st
+                  (cat "--quiet=all -o /dev/null -e inject=write:error=EIO:when=" (str commit-widx)))
+                (let ((rl3b (invoke (under-fakebin c fakebin) work
+                              (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                  (require (and (fx= (at rl3b 0) 0) (equal (at rl3b 2) "")
+                                (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) want-tr)
+                                (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) want-vae))
+                    (cat "L3b guard COMMIT ACK write:EIO failed: rc=" (str (at rl3b 0)) " err=" (at rl3b 2)))
+                  (check-dir-entries (cat dit "/transformer")
+                    (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors") "L3b 0 tr strays")
+                  (check-dir-entries (cat dit "/vae")
+                    (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors") "L3b 0 vae strays")
+                  (check-dir-entries jdir (list "summary.json") "L3b 0 json strays"))))
+            ;; 3. Opus R3 L4: rollback-incomplete diagnostic names the .convert_dit.* backup filename!
+            (seed-3out-tree dit jdir tr-bin vae-bin t t)
+            (let ((rl4 (invoke (under c (list st "--quiet=all" "-o" "/dev/null"
+                                              "-e" "inject=renameat2:error=EACCES:when=2+"))
+                         work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+              (require (and (fx= (at rl4 0) 1)
+                            (fx>= (string-find (at rl4 2) "rollback incomplete for:" 0) 0)
+                            (fx>= (string-find (at rl4 2) "old output at .convert_dit." 0) 0))
+                (cat "L4 rollback-incomplete missing backup filename: rc=" (str (at rl4 0)) " err=" (at rl4 2)))
+              (require (and (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) "old_tr")
+                            (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) "old_vae")
+                            (equal (read-file out-js) "old_json"))
+                "L4 guard healed old outputs on DONE")
+              (check-dir-entries (cat dit "/transformer") all-tr-wbf "L4 0 tr strays")
+              (check-dir-entries (cat dit "/vae") all-vae-wbf "L4 0 vae strays")
+              (check-dir-entries jdir (list "summary.json") "L4 0 json strays"))
+            ;; 4. Opus R3 L1 & L2 Mutants 5 & 6: renameat2 EINVAL fallback paths for EXISTING and FRESH outputs!
+            ;; 4a. Existing outputs EINVAL fallback succeeds cleanly (kills L2 Mutant 5)!
+            (seed-3out-tree dit jdir tr-bin vae-bin t nil)
+            (let ((re5 (invoke (under c (list st "--quiet=all" "-o" "/dev/null"
+                                              "-e" "inject=renameat2:error=EINVAL:when=1"))
+                         work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" out-js))))
+              (require (and (fx= (at re5 0) 0) (equal (at re5 2) "")
+                            (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) want-tr)
+                            (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) want-vae))
+                (cat "L2 Mutant 5 (existing EINVAL fallback) failed: rc=" (str (at re5 0)) " err=" (at re5 2)))
+              (check-dir-entries (cat dit "/transformer")
+                (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors") "L2-M5 0 tr strays")
+              (check-dir-entries (cat dit "/vae")
+                (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors") "L2-M5 0 vae strays")
+              (check-dir-entries jdir (list "summary.json") "L2-M5 0 json strays"))
+            ;; 4a-diag. Existing EINVAL fallback + pre-COMMIT fsync:EIO reports non-reversible fallback cleanly!
+            (seed-3out-tree dit jdir tr-bin vae-bin t t)
+            (let ((re5d (invoke (under c (list st "--quiet=all" "-o" "/dev/null"
+                                               "-e" "inject=renameat2:error=EINVAL:when=1"
+                                               "-e" "inject=fsync:error=EIO:when=4"))
+                          work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+              (require (and (fx= (at re5d 0) 1)
+                            (fx>= (string-find (at re5d 2) "committed via non-reversible fallback rename" 0) 0))
+                (cat "existing EINVAL + fsync:EIO diagnostic mismatch: rc=" (str (at re5d 0)) " err=" (at re5d 2)))
+              (require (and (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) "old_vae")
+                            (equal (read-file out-js) "old_json")
+                            (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.bf16.safetensors")) "bf16_1"))
+                "existing EINVAL + fsync:EIO still rolled back vae/json and preserved bf16"))
+            ;; 4b. Fresh outputs EINVAL fallback succeeds cleanly (kills L2 Mutant 6)!
+            (seed-3out-tree dit jdir tr-bin vae-bin nil nil)
+            (let ((re6 (invoke (under c (list st "--quiet=all" "-o" "/dev/null"
+                                              "-e" "inject=renameat2:error=EINVAL:when=1"))
+                         work (list "--dit-dir" dit "--skip-sha-pin" "--out-json" out-js))))
+              (require (and (fx= (at re6 0) 0) (equal (at re6 2) "")
+                            (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) want-tr)
+                            (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) want-vae))
+                (cat "L2 Mutant 6 (fresh EINVAL fallback) failed: rc=" (str (at re6 0)) " err=" (at re6 2)))
+              (check-dir-entries (cat dit "/transformer")
+                (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors") "L2-M6 0 tr strays")
+              (check-dir-entries (cat dit "/vae")
+                (list "diffusion_pytorch_model.bin" "diffusion_pytorch_model.safetensors") "L2-M6 0 vae strays")
+              (check-dir-entries jdir (list "summary.json") "L2-M6 0 json strays"))
+            ;; 4c. L1 parent rollback: fresh EINVAL fallback + pre-COMMIT dir fsync:EIO MUST roll back ALL 3 fresh outputs!
+            (seed-3out-tree dit jdir tr-bin vae-bin nil t)
+            (let ((rl1p (invoke (under c (list st "--quiet=all" "-o" "/dev/null"
+                                               "-e" "inject=renameat2:error=EINVAL:when=1"
+                                               "-e" "inject=fsync:error=EIO:when=4"))
+                          work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+              (require (and (fx= (at rl1p 0) 1)
+                            (fx>= (string-find (at rl1p 2) "directory fsync failed" 0) 0)
+                            (fx< (string-find (at rl1p 2) "rollback incomplete" 0) 0))
+                (cat "L1 fresh EINVAL + fsync:EIO MUST roll back cleanly: rc=" (str (at rl1p 0)) " err=" (at rl1p 2)))
+              (check-dir-entries (cat dit "/transformer") fresh-tr-wbf "L1 parent rolled back EINVAL fresh tr")
+              (check-dir-entries (cat dit "/vae") fresh-vae-wbf "L1 parent rolled back fresh vae")
+              (check-dir-entries jdir nil "L1 parent rolled back fresh json"))
+            ;; 5. Opus R3 L1 guard SIGKILL + L2 Mutants 1, 2, 3, 4 (signal-based rollback & post-COMMIT keepers)!
+            ;; 5a. L2 Mutant 1: mid-publish SIGKILL on FRESH outputs -> guard unlinks newly published transformer!
+            (seed-3out-tree dit jdir tr-bin vae-bin nil t)
+            (let* ((pidf (in-root c "r4_m1sig.pid"))
+                   (tr-out (cat dit "/transformer/diffusion_pytorch_model.safetensors"))
+                   (s-m1 (cat "wp=$1 pidf=$2 trd=$3 vad=$4 jd=$5; shift 5; \"$@\" & spid=$!; "
+                              "for _ in $(seq 1 300); do "
+                              "  if [ -s \"$pidf\" ] && [ -f \"$wp\" ]; then break; fi; "
+                              "  kill -0 \"$spid\" 2>/dev/null || exit 97; sleep 0.01; "
+                              "done; [ -f \"$wp\" ] || exit 98; "
+                              "kill -KILL \"$(cat \"$pidf\")\" 2>/dev/null || true; "
+                              "wait \"$spid\" 2>/dev/null || true; "
+                              "for _ in $(seq 1 200); do "
+                              "  if [ ! -e \"$wp\" ] && ! compgen -G \"$trd/.convert_dit.*\" >/dev/null "
+                              "     && ! compgen -G \"$vad/.convert_dit.*\" >/dev/null "
+                              "     && ! compgen -G \"$jd/.convert_dit.*\" >/dev/null; then exit 0; fi; "
+                              "  sleep 0.01; done; exit 99")))
+              (tool! (list "rm" "-f" "--" pidf))
+              (let ((r (invoke (under c (list bash-bin "-c" s-m1 "bash" tr-out pidf
+                                              (cat dit "/transformer") (cat dit "/vae") jdir
+                                              st "--quiet=all" "-o" "/dev/null"
+                                              "-e" "inject=renameat2:delay_enter=1500000:when=2" "--"
+                                              "/bin/sh" "-c" "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\""
+                                              "sh" pidf))
+                         work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                (require (fx= (at r 0) 0) (cat "L2 Mutant 1 (guard fresh rollback) failed: rc=" (str (at r 0)) " err=" (at r 2)))
+                (check-dir-entries (cat dit "/transformer") fresh-tr-wbf "L2-M1 unlinked fresh tr + kept bf16")
+                (check-dir-entries (cat dit "/vae") fresh-vae-wbf "L2-M1 clean vae + kept bf16s")
+                (check-dir-entries jdir nil "L2-M1 clean jdir"))
+              ;; 5b. L1 guard SIGKILL rollback after fresh EINVAL fallback (flags=0)!
+              (seed-3out-tree dit jdir tr-bin vae-bin nil t)
+              (tool! (list "rm" "-f" "--" pidf))
+              (let* ((tlog (in-root c "r4_l1sig.log"))
+                     (s-l1 (cat "tlog=$1 pidf=$2 trp=$3 vaep=$4 jsp=$5; shift 5; \"$@\" & spid=$!; "
+                                "for _ in $(seq 1 300); do "
+                                "  if [ -s \"$pidf\" ] && [ -f \"$tlog\" ] && [ \"$(grep -E '^fsync\\(' \"$tlog\" 2>/dev/null | wc -l)\" -ge 4 ]; then break; fi; "
+                                "  kill -0 \"$spid\" 2>/dev/null || exit 97; sleep 0.01; "
+                                "done; "
+                                "[ \"$(grep -E '^fsync\\(' \"$tlog\" 2>/dev/null | wc -l)\" -ge 4 ] || exit 98; "
+                                "kill -KILL \"$(cat \"$pidf\")\" 2>/dev/null || true; "
+                                "wait \"$spid\" 2>/dev/null || true; "
+                                "for _ in $(seq 1 200); do "
+                                "  if [ ! -e \"$trp\" ] && [ ! -e \"$vaep\" ] && [ ! -e \"$jsp\" ]; then exit 0; fi; "
+                                "  sleep 0.01; done; exit 99")))
+                (tool! (list "rm" "-f" "--" tlog))
+                (let ((r (invoke (under c (list bash-bin "-c" s-l1 "bash" tlog pidf tr-out
+                                                (cat dit "/vae/diffusion_pytorch_model.safetensors") out-js
+                                                st "--quiet=all" "-e" "trace=fsync" "-o" tlog
+                                                "-e" "inject=renameat2:error=EINVAL:when=1"
+                                                "-e" "inject=fsync:delay_enter=1500000:when=4" "--"
+                                                "/bin/sh" "-c" "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\""
+                                                "sh" pidf))
+                           work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                  (require (fx= (at r 0) 0) (cat "L1 fresh EINVAL guard SIGKILL rollback failed: rc=" (str (at r 0)) " err=" (at r 2)))
+                  (check-dir-entries (cat dit "/transformer") fresh-tr-wbf "L1 SIGKILL unlinked EINVAL fresh tr")
+                  (check-dir-entries (cat dit "/vae") fresh-vae-wbf "L1 SIGKILL unlinked fresh vae")
+                  (check-dir-entries jdir nil "L1 SIGKILL unlinked fresh json"))
+                (tool! (list "rm" "-f" "--" tlog)))
+              ;; 5c. L2 Mutant 2 (COMMIT never sent) + L2 Mutant 4 (guard skips pk=3 backup cleanup):
+              ;; Post-COMMIT SIGKILL with pre-existing outputs parked at post-COMMIT backup unlink!
+              (seed-3out-tree dit jdir tr-bin vae-bin t t)
+              (tool! (list "rm" "-f" "--" pidf))
+              (let* ((tlog (in-root c "r4_m24.log"))
+                     (s-m24 (cat "tlog=$1 need=$2 pidf=$3 trd=$4 vad=$5 jd=$6; shift 6; \"$@\" & spid=$!; "
+                                 "for _ in $(seq 1 300); do "
+                                 "  if [ -s \"$pidf\" ] && [ -f \"$tlog\" ] && [ \"$(grep -E '^unlinkat\\(' \"$tlog\" 2>/dev/null | wc -l)\" -ge \"$need\" ]; then break; fi; "
+                                 "  kill -0 \"$spid\" 2>/dev/null || exit 97; sleep 0.01; "
+                                 "done; "
+                                 "[ \"$(grep -E '^unlinkat\\(' \"$tlog\" 2>/dev/null | wc -l)\" -ge \"$need\" ] || exit 98; "
+                                 "kill -KILL \"$(cat \"$pidf\")\" 2>/dev/null || true; "
+                                 "wait \"$spid\" 2>/dev/null || true; "
+                                 "for _ in $(seq 1 200); do "
+                                 "  if ! compgen -G \"$trd/.convert_dit.*\" >/dev/null "
+                                 "     && ! compgen -G \"$vad/.convert_dit.*\" >/dev/null "
+                                 "     && ! compgen -G \"$jd/.convert_dit.*\" >/dev/null; then exit 0; fi; "
+                                 "  sleep 0.01; done; exit 99")))
+                (tool! (list "rm" "-f" "--" tlog))
+                (let ((r (invoke (under c (list bash-bin "-c" s-m24 "bash" tlog (str post-unlink-idx) pidf
+                                                (cat dit "/transformer") (cat dit "/vae") jdir
+                                                st "--quiet=all" "-e" "trace=unlinkat" "-o" tlog
+                                                "-e" (cat "inject=unlinkat:delay_enter=1500000:when=" (str post-unlink-idx)) "--"
+                                                "/bin/sh" "-c" "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\""
+                                                "sh" pidf))
+                           work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                  (require (fx= (at r 0) 0) (cat "L2 M2/M4 post-COMMIT SIGKILL failed: rc=" (str (at r 0)) " err=" (at r 2)))
+                  (require (and (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) want-tr)
+                                (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) want-vae)
+                                (not (equal (read-file out-js) "old_json")))
+                    "L2-M2 post-COMMIT SIGKILL MUST keep ALL 3 committed NEW outputs (never roll back)")
+                  (check-dir-entries (cat dit "/transformer") all-tr-wbf "L2-M4 guard cleaned tr backup on EOF")
+                  (check-dir-entries (cat dit "/vae") all-vae-wbf "L2-M4 guard cleaned vae backup on EOF")
+                  (check-dir-entries jdir (list "summary.json") "L2-M4 guard cleaned json backup on EOF"))
+                (tool! (list "rm" "-f" "--" tlog)))
+              ;; 5d. L2 Mutant 3 (COMMIT keeps fresh pk=2 entries):
+              ;; Post-COMMIT SIGKILL on FRESH outputs parked at 1st post-COMMIT BF16 unlink!
+              (seed-3out-tree dit jdir tr-bin vae-bin nil t)
+              (let ((rfp (invoke (under c (list st "-e" "trace=renameat2,unlinkat" "-o" tr-f))
+                           work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                (require (fx= (at rfp 0) 0) (cat "R4 fresh unlink probe failed: rc=" (str (at rfp 0)) " err=" (at rfp 2)))
+                (let* ((ftxt (read-file tr-f))
+                       (bf16-un-idx (find-sc-idx-after ftxt 0 (len ftxt) "unlinkat(" 0 "renameat2(" 0 3 "")))
+                  (require (fx> bf16-un-idx 0) (cat "R4 fresh unlink probe index invalid: idx=" (str bf16-un-idx)))
+                  (seed-3out-tree dit jdir tr-bin vae-bin nil t)
+                  (tool! (list "rm" "-f" "--" pidf))
+                  (let* ((tlog (in-root c "r4_m3.log"))
+                         (s-m3 (cat "tlog=$1 need=$2 pidf=$3; shift 3; \"$@\" & spid=$!; "
+                                    "for _ in $(seq 1 300); do "
+                                    "  if [ -s \"$pidf\" ] && [ -f \"$tlog\" ] && [ \"$(grep -E '^unlinkat\\(' \"$tlog\" 2>/dev/null | wc -l)\" -ge \"$need\" ]; then break; fi; "
+                                    "  kill -0 \"$spid\" 2>/dev/null || exit 97; sleep 0.01; "
+                                    "done; "
+                                    "[ \"$(grep -E '^unlinkat\\(' \"$tlog\" 2>/dev/null | wc -l)\" -ge \"$need\" ] || exit 98; "
+                                    "kill -KILL \"$(cat \"$pidf\")\" 2>/dev/null || true; "
+                                    "wait \"$spid\" 2>/dev/null || true; sleep 0.2; exit 0")))
+                    (tool! (list "rm" "-f" "--" tlog))
+                    (let ((r (invoke (under c (list bash-bin "-c" s-m3 "bash" tlog (str bf16-un-idx) pidf
+                                                    st "--quiet=all" "-e" "trace=unlinkat" "-o" tlog
+                                                    "-e" (cat "inject=unlinkat:delay_enter=1500000:when=" (str bf16-un-idx)) "--"
+                                                    "/bin/sh" "-c" "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\""
+                                                    "sh" pidf))
+                               work (list "--dit-dir" dit "--skip-sha-pin" "--remove-old-bf16" "--out-json" out-js))))
+                      (require (fx= (at r 0) 0) (cat "L2 M3 fresh post-COMMIT SIGKILL failed: rc=" (str (at r 0)) " err=" (at r 2)))
+                      (require (and (equal (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors")) want-tr)
+                                    (equal (read-file (cat dit "/vae/diffusion_pytorch_model.safetensors")) want-vae)
+                                    (fx> (len (read-file out-js)) 10))
+                        "L2-M3 fresh post-COMMIT SIGKILL MUST keep ALL 3 committed fresh outputs")
+                      (check-dir-entries (cat dit "/transformer") all-tr-wbf "L2-M3 tr intact + 0 strays")
+                      (check-dir-entries (cat dit "/vae") all-vae-wbf "L2-M3 vae intact + 0 strays")
+                      (check-dir-entries jdir (list "summary.json") "L2-M3 json intact + 0 strays"))
+                    (tool! (list "rm" "-f" "--" tlog)))))
+              (tool! (list "rm" "-f" "--" pidf)))))
+        (tool! (list "rm" "-rf" "--" dit jdir fakebin tr-p tr-g tr-gf tr-f))
+        0))))
+
+;; ---- 9. Linear Big-O Scaling Check (400-Tensor Checkpoint) ----
+
+;; Builds k distinct F32 tensor descriptors in reverse name order to stress sorting & O(K) parsing/serialization.
+(def- build-many-specs ((i i64) (k i64) (acc (list (tuple str str str i64 i64 (list i64) (list i64)))))
+  -> (list (tuple str str str i64 i64 (list i64) (list i64)))
+  (if (fx>= i k)
+    acc
+    (let* ((idx (fx- (fx- k 1) i))
+           (pad (cond ((fx< idx 10) "00") ((fx< idx 100) "0") (t "")))
+           (nm (cat "blocks." pad (str idx) ".attn.weight")))
+      (build-many-specs (fx+ i 1) k
+        (cons (vec nm "FloatStorage" "0" (fx* k 4) (fx* idx 4) (list 2 2) (list 2 1)) acc)))))
+
+;; Verifies a 400-tensor checkpoint converts in < 5000 ms with exact sorted safetensors output.
+(def- check-scaling ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dit (in-root c "dit_scale"))
+         (k 400)
+         (pkl (checks/pkl-proto2-state-dict (build-many-specs 0 k nil)))
+         (st0 (repeat-str (checks/pack-u32-le 1065353216) (fx* k 4)))
+         (big (checks/build-zip-stored (list (cons "archive/data.pkl" pkl) (cons "archive/data/0" st0))))
+         (t0 (sys-time-ns)))
+    (make-dit-dir dit big (checks/build-fixture-vae-bin))
+    (let* ((r (invoke c (in-root c "work") (list "--dit-dir" dit "--skip-sha-pin")))
+           (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (require (and (fx= (at r 0) 0) (fx< elapsed-ms 5000))
+        (cat "400-tensor scaling failed: rc=" (str (at r 0)) " ms=" (str elapsed-ms) " err=" (at r 2)))
+      (verify-st-image (read-file (cat dit "/transformer/diffusion_pytorch_model.safetensors"))
+        k (sha256-hex big) "400-tensor safetensors round-trip"))
+    (tool! (list "rm" "-rf" "--" dit))))
+
+;; ---- Suite Entrypoint ----
+
+;; Deterministic base environment clearing outer ALIEN_SCRIPT_PATH.
+(def- base-env () -> EnvPairs
+  (list (cons "LC_ALL" "C.UTF-8") (cons "ALIEN_SCRIPT_PATH" nil)))
+
+;; Builds all strict targets, preflights optional tools, runs every test group, and returns exact skip count.
+(def- exercise ((repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((root (cat tmp "/convert_dit_suite"))
+         (work (cat root "/work"))
+         (core-bin (cat tmp "/core_check_bin"))
+         (checks-bin (cat tmp "/checks_check_bin"))
+         (runner-bin (cat tmp "/convert_dit_safetensors"))
+         (alien-bin (cat repo "/build/alien"))
+         (run-bin (cat repo "/build/alien-run"))
+         (core-src (cat repo "/bench/ml/diffusion/convert_dit_safetensors_core.aln"))
+         (checks-src (cat repo "/tests/ml/diffusion/convert_dit_safetensors_core_checks.aln"))
+         (runner-src (cat repo "/bench/ml/diffusion/convert_dit_safetensors.aln"))
+         (libs-core (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/diffusion")))
+         (libs-chk (append libs-core (list "--lib-dir" (cat repo "/tests/ml/diffusion"))))
+         (env (base-env))
+         (c-elf (make-ctx root "" (list runner-bin) env))
+         (c-run (make-ctx root "" (append (list run-bin) (append libs-core (list runner-src))) env)))
+    (tool! (list "mkdir" "-p" "--" root work))
+    (let ((tools (preflight-tools root)))
+      ;; Strict builds: --caps none on core & core checks; --strict-types -O2 --verify-ir on all 3!
+      (tool! (append (list alien-bin) (append libs-core
+               (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--file" core-src "--bin" core-bin))))
+      (tool! (append (list alien-bin) (append libs-chk
+               (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--file" checks-src "--bin" checks-bin))))
+      (tool! (append (list alien-bin) (append libs-core
+               (list "--strict-types" "-O2" "--verify-ir" "--file" runner-src "--bin" runner-bin))))
+      ;; End-to-end golden parity, CLI, formats, closed stdio (ELF & alien-run), scaling, and hardening!
+      (check-cli-and-golden c-elf "elf")
+      (check-cli-and-golden c-run "alien_run")
+      (check-variants-and-rejections c-elf)
+      (check-closed-stdio c-elf "elf")
+      (check-closed-stdio c-run "alien_run")
+      (check-scaling c-elf)
+      (let* ((s1 (check-python-oracle-parity c-elf tools))
+             (s2 (check-mode-and-special-files c-elf tools))
+             (s3 (check-locked-cwd-loop c-elf tools (list "000" "600" "444") 0))
+             (s4 (check-ro-preflight c-elf tools))
+             (s5 (check-bind-mounted-proc c-elf tools))
+             (s6 (check-rlimit-fsize c-elf tools))
+             (s7 (check-fault-injection c-elf tools))
+             (s8 (check-large-streaming-and-scaling c-elf tools))
+             (s9 (check-signal-cleanup c-elf tools))
+             (s10 (check-r4-commit-and-rollback-matrix c-elf tools))
+             (s11 (check-alien-run-unreadable-parent-fd c-run tools)))
+        (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 (fx+ s5 (fx+ s6 (fx+ s7 (fx+ s8 (fx+ s9 (fx+ s10 s11))))))))))))))
+
+;; Runs pure checks + full integration suite, printing ALL_PASSED iff skips == 0.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((repo (sh/cwd)))
+    (if (or (null repo) (not (checks/core-checks)))
+      1
+      (let ((skips (sh/with-temp-dir "convert_dit_st"
+                     (lambda ((dir str)) -> i64 (exercise repo (sh/realpath-existing dir))))))
+        (if (fx= skips 0)
+          (print "ML_DIFFUSION_CONVERT_DIT_SAFETENSORS_ALL_PASSED")
+          (print "ML_DIFFUSION_CONVERT_DIT_SAFETENSORS_PASSED_WITH_SKIPS"))
+        0))))

@@ -1,0 +1,2317 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/diffusion/convert_dit_safetensors.aln -- Pure-Alien lossless F32 PyTorch .bin -> .safetensors converter
+;;; for DiT-XL/2-256 (zero Python, zero PyTorch).
+;;;
+;;; Replaces bench/ml/diffusion/convert_dit_safetensors.py with a syscall-native runner (!io !fs !fs-ro !exec !try):
+;;;   - Verifies pinned SHA-256 digests in constant memory via hardware SHA-256 streaming.
+;;;   - Parses modern PyTorch ZIP/ZIP64 and legacy 5-pickle .bin checkpoints via an allowlisted weights_only=True VM
+;;;     (binary Pickle Protocols 1..5; accepts real torch.save(module.state_dict()) OrderedDict._metadata BUILD state,
+;;;     rejects non-empty tensor metadata such as lazy neg/conj views, and ignores legacy sys_info.little_endian).
+;;;   - Streams contiguous, strided/transposed, and DEFLATE F32 weights losslessly into byte-exact HuggingFace
+;;;     safetensors files in bounded RAM with no 60 MiB payload ceiling (large > 4 MiB DEFLATE storages inflate via
+;;;     an immediately-unlinked anonymous backing fd using lib/inflate_stream).
+;;;   - Accepts a caller-supplied symlink for --dit-dir and HuggingFace-cache symlinked input .bin files while keeping
+;;;     transformer/, vae/, output .safetensors leaves, stale BF16 paths, and all --out-json segments strictly O_NOFOLLOW.
+;;;   - Enforces closed-stdio pinning (failing closed if alien-run parent /proc/<ppid>/fd/1 is closed or unreadable),
+;;;     fail-closed /proc/self/limits and /proc/self/fdinfo/<fd> RLIMIT_FSIZE guards (unsigned 64-bit rlim_t + signed
+;;;     loff_t clamp), early unwritable directory & collision preflight under the guard, two-phase staging of both models
+;;;     + --out-json, explicit 0600 -> fchmod 0644 publication (supporting restrictive umasks including 0277/0777 via
+;;;     /proc/<pid>/fd/<fd> chmod without O_WRONLY reopen, while failing closed on fchmod/fchmodat EPERM), bounded-chunk
+;;;     fd-pread readback verification, ancestor dir fd-fsync, rollback-safe multi-output RENAME_EXCHANGE/RENAME_NOREPLACE
+;;;     publication with deferred --remove-old-bf16, commit-guarded (dev, ino) cleanup, and an isolated setsid dirfd-anchored
+;;;     --internal-guard watchdog that cleans staged temps and rolls back partial commits on SIGINT/SIGHUP/SIGTERM/SIGKILL
+;;;     (on filesystems lacking renameat2 flags/RENAME_EXCHANGE, fresh outputs still roll back via unlink while overwriting
+;;;     pre-existing outputs falls back to a non-reversible plain rename).
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion bench/ml/diffusion/convert_dit_safetensors.aln \
+;;;     --dit-dir DIR [--expected-transformer-sha256 HEX] [--expected-vae-sha256 HEX] \
+;;;     [--skip-sha-pin] [--remove-old-bf16] [--out-json OUT_JSON]
+;;;
+;;; Exit status: 0 success, 1 I/O, checksum, or format error, 2 invalid arguments or paths.
+
+(import convert_dit_safetensors_core :as core)
+(import crypto :as crypto)
+(import crypto_stream :as cs)
+(import deflate :as z)
+(import inflate_stream :as inf)
+(import result :as res)
+(import result_io :as rio)
+
+(type StrList (list str))
+
+;; Bounded streaming I/O chunk size (1 MiB) for hashing, tensor copy, and readback verification.
+(def- io-chunk-bytes () -> i64
+  1048576)
+
+;; Bounded compressed input read chunk size (64 KiB) for streaming DEFLATE inflation.
+(def- deflate-chunk-bytes () -> i64
+  65536)
+
+;; Maximum bounded in-memory read cap for data.pkl metadata (60 MiB < 64 MiB string cap).
+(def- max-pkl-bytes () -> i64
+  62914560)
+
+;; Threshold below which a decoded DEFLATE storage is cached in RAM (4 MiB) and total RAM cache budget (16 MiB).
+(def- max-deflate-mem-one () -> i64
+  4194304)
+(def- max-deflate-mem-tot () -> i64
+  16777216)
+
+;; Maximum legacy 5-pickle header prefix read size (16 MiB).
+(def- max-legacy-hdr-bytes () -> i64
+  16777216)
+
+;; Maximum element gap (16 F32 elements = 64 B) coalesced across sorted strided gather runs.
+(def- gather-max-gap () -> i64
+  16)
+
+;; Flags for opening input .bin files: O_RDONLY | O_NONBLOCK | REGONLY (384).
+;; Safely follows HuggingFace cache symlinks while rejecting FIFOs, directories, and devices without blocking.
+(def- input-read-flags () -> i64
+  384)
+
+;; Original open state of stdout (fd 1) and stderr (fd 2) captured before pinning closed stdio descriptors.
+(struct Stdio (out-open bool) (err-open bool))
+
+;; Resolved backing location for one PyTorch storage key inside an open .bin descriptor.
+(struct StorageLoc
+  (data-off i64)
+  (comp-size i64)
+  (uncomp-size i64)
+  (method i64)
+  (crc32 i64)
+  (has-crc bool))
+
+;; Complete parsed plan for converting one open .bin descriptor into .safetensors.
+(struct BinPlan
+  (specs (list core/TensorSpec))
+  (locs (map str StorageLoc))
+  (little-endian bool))
+
+;; Pre-validated submodel conversion metadata (hashed, SHA-pinned, parsed, CRC-checked, header encoded).
+(struct PreparedModel
+  (src-path str)
+  (dst-path str)
+  (in-sha str)
+  (st0 (vec i64))
+  (plan BinPlan)
+  (hdr str)
+  (total-out i64))
+
+;; Per-submodel decoded DEFLATE storage cache (small <= 4 MiB in RAM, large > 4 MiB in unlinked anonymous fds).
+(struct DecCache
+  (mem (map str str))
+  (mem-bytes i64)
+  (fds (map str i64)))
+
+;; Out-of-process isolated --internal-guard handle for cleaning staged temp files on termination signals.
+(struct Guard
+  (proc i64))
+
+;; One staged output file ready for atomic renameat2 publication.
+(struct StagedFile
+  (dir-fd i64)
+  (tmp str)
+  (tmp-fd i64)
+  (leaf str)
+  (out-path str)
+  (out-sha str))
+
+;; Record of one published output during Phase 2 transactional publication.
+;; mode: 'exch (RENAME_EXCHANGE swapped old->tmp), 'new (RENAME_NOREPLACE), 'plain (non-reversible flags=0 fallback).
+(struct PubRec
+  (sf StagedFile)
+  (mode sym)
+  (old-dev-str str)
+  (old-ino-str str)
+  (new-dev-str str)
+  (new-ino-str str))
+
+;; Guard-side record of one registered staging temp or in-flight publication anchored to an open dirfd in dirs map.
+;; pub-kind: 0 = staged temp/probe, 1 = EXCH pending, 2 = NEW pending, 3 = EXCH committed (cleanup old backup only).
+(struct GuardEnt
+  (dir-key str)
+  (tmp-name str)
+  (has-ino bool)
+  (dev-str str)
+  (ino-str str)
+  (pub-kind i64)
+  (leaf-name str)
+  (old-dev-str str)
+  (old-ino-str str))
+
+;; True when st_mode describes a regular file (S_IFREG = 0100000 = 32768).
+(def- regular-mode? ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; True when fd refers to an open FIFO/pipe (S_IFIFO = 0010000 = 4096).
+(def- pipe-fd-p ((fd i64)) -> bool !fs-ro
+  (let ((st (fd-fstat fd)))
+    (and (vecp st) (fx= (fxand (at st 3) 61440) 4096))))
+
+;; Formats negative syscall return -N as "errno N".
+(def- errno-str ((rc i64)) -> str
+  (cat "errno " (str (fx- 0 rc))))
+
+;; Strips trailing '\n' bytes from runtime exception strings.
+(def- trim-nl-end ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (trim-nl-end s (fx- n 1)) n))
+
+;; Returns basename of path without importing sh (pure string scan).
+(def- path-base ((p str)) -> str
+  (let* ((n (len p))
+         (sl (find-last-slash p (fx- n 1))))
+    (if (fx< sl 0) p (sub p (fx+ sl 1) n))))
+
+;; Index of last '/' in s[0..i], or -1.
+(def- find-last-slash ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (byte s i) 47) i) (t (find-last-slash s (fx- i 1)))))
+
+;; True when path under dirfd (AT_SYMLINK_NOFOLLOW) is a regular file, or ENOENT when allow-missing is t.
+(def- replaceable-p ((dir i64) (leaf str) (allow-missing bool)) -> bool !fs-ro
+  (let ((st (fd-fstatat dir leaf 1)))
+    (if (vecp st) (regular-mode? (at st 3)) (and allow-missing (equal st -2)))))
+
+;; True when dir/name is a regular non-symlink file matching exact (dev-str, ino-str).
+(def- entry-matches-dev-ino? ((dir i64) (name str) (dstr str) (istr str)) -> bool !fs-ro
+  (let ((st (fd-fstatat dir name 1)))
+    (and (vecp st) (regular-mode? (at st 3))
+         (equal (str (at st 0)) dstr) (equal (str (at st 1)) istr))))
+
+;; Classifies dir/name against open fd: 1 = same regular (dev, ino), 0 = ENOENT/different/non-regular, -1 = stat errno.
+(def- same-file-status ((dir i64) (name str) (fd i64)) -> i64 !fs-ro
+  (let ((own (fd-fstat fd))
+        (st (fd-fstatat dir name 1)))
+    (cond
+      ((and (vecp own) (vecp st))
+       (if (and (regular-mode? (at st 3))
+                (equal (at st 0) (at own 0))
+                (equal (at st 1) (at own 1)))
+         1 0))
+      ((equal st -2) 0)
+      (t -1))))
+
+;; True when dir/name still refers to the exact regular inode (dev, ino) of open descriptor fd.
+(def- same-file-p ((dir i64) (name str) (fd i64)) -> bool !fs-ro
+  (fx= (same-file-status dir name fd) 1))
+
+;; ---- Closed-Stdio Guard (including /proc/<ppid>/fd/1 under alien-run) ----
+
+;; Pins one closed stdio descriptor (0, 1, or 2) with /dev/null so later opens can never alias fds 0..2.
+(def- pin-stdio-fd ((want-fd i64) (was-open bool) (oflags i64)) -> bool !fs
+  (if was-open
+    t
+    (let ((fd (fd-open "/dev/null" oflags 0)))
+      (if (fx= fd want-fd)
+        t
+        (progn (if (fx>= fd 0) (fd-close fd)) nil)))))
+
+;; Safe sys-readlink returning "" on error or nil.
+(def- safe-readlink ((path str)) -> str (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? str) (sys-readlink path)))
+    ((res/Ok v) (if (null v) "" v))
+    ((res/Err _e) "")))
+
+;; True when running as an alien-run cached script whose parent alien-run has fd 1 closed or unverifiable.
+;; Fails closed (returns t) whenever parent is confirmed alien-run and /proc/<ppid>/fd/1 cannot be verified open.
+(def- alien-run-stdout-closed-p () -> bool (!fs !fs-ro !try)
+  (let ((base (path-base (safe-readlink "/proc/self/exe"))))
+    (if (not (or (equal base "script") (string-eq-at base 0 "script-")))
+      nil
+      (match (rio/try-read-file "/proc/self/stat")
+        ((res/Err _e) nil)
+        ((res/Ok row)
+         (let ((ppid (core/parse-stat-ppid row)))
+           (if (or (equal ppid "") (not (equal (path-base (safe-readlink (cat "/proc/" ppid "/exe"))) "alien-run")))
+             nil
+             (let ((dfd (fd-open (cat "/proc/" ppid "/fd") 512 0)))
+               (if (fx< dfd 0)
+                 (not (vecp (fd-fstatat -100 (cat "/proc/" ppid "/fd/1") 1)))
+                 (unwind-protect
+                   (not (vecp (fd-fstatat dfd "1" 1)))
+                   (fd-close dfd)))))))))))
+
+;; Captures initial stdio open states, pins closed fds 0..2 to /dev/null, and checks alien-run parent fd 1.
+(def- init-stdio () -> (? Stdio) (!fs !fs-ro !try)
+  (let* ((f0 (vecp (fd-fstat 0)))
+         (f1 (vecp (fd-fstat 1)))
+         (f2 (vecp (fd-fstat 2))))
+    (if (and (pin-stdio-fd 0 f0 0) (pin-stdio-fd 1 f1 1) (pin-stdio-fd 2 f2 1))
+      (make-stdio (and f1 (not (alien-run-stdout-closed-p))) f2)
+      nil)))
+
+;; ---- Fail-Closed RLIMIT_FSIZE & Guarded Stdio ----
+
+;; Checks whether /proc/self/limits admits a brand-new output file of size bytes (always fails closed if unreadable).
+(def- limit-fits-new? ((size int)) -> (res/Result bool str) (!fs-ro !try)
+  (match (rio/try-read-file "/proc/self/limits")
+    ((res/Err _e) (res/Err "cannot read /proc/self/limits"))
+    ((res/Ok limits)
+     (match (core/parse-fsize-limit limits)
+       ((res/Err e) (res/Err (cat "cannot validate RLIMIT_FSIZE: " e)))
+       ((res/Ok soft)
+        (let ((eff (core/effective-fsize soft)))
+          (if (or (< eff 0) (<= size eff))
+            (res/Ok t)
+            (res/Err "output exceeds RLIMIT_FSIZE"))))))))
+
+;; True unless writing size bytes to fd (1 or 2) would exceed RLIMIT_FSIZE; fails closed on unreadable /proc.
+(def- fd-write-admits? ((fd i64) (size i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstat fd)))
+    (cond
+      ((not (vecp st)) nil)
+      ((not (regular-mode? (at st 3))) t)
+      (t
+       (match (rio/try-read-file "/proc/self/limits")
+         ((res/Err _e) nil)
+         ((res/Ok limits)
+          (match (rio/try-read-file (cat "/proc/self/fdinfo/" (str fd)))
+            ((res/Err _e) nil)
+            ((res/Ok info) (core/output-admits limits info (at st 4) size)))))))))
+
+;; Writes all bytes of text[off..n) to fd in a loop, returning nil on partial-0 or syscall error.
+(def- write-all-fd ((fd i64) (text str) (off i64) (n i64)) -> bool (!io !fs !try)
+  (if (fx>= off n)
+    t
+    (match (rio/try-result (lambda () -> i64 (sys-fd-write-bytes fd text off (fx- n off))))
+      ((res/Err _e) nil)
+      ((res/Ok w) (if (fx<= w 0) nil (write-all-fd fd text (fx+ off w) n))))))
+
+;; Writes text to stdout (1) or stderr (2) after checking initial open state and RLIMIT_FSIZE.
+(def- emit-fd ((st Stdio) (fd i64) (text str)) -> bool (!io !fs !fs-ro !try)
+  (let ((open? (if (fx= fd 1) (stdio-out-open st) (stdio-err-open st))))
+    (cond
+      ((not open?) nil)
+      ((equal text "") t)
+      ((not (fd-write-admits? fd (len text))) nil)
+      (t (write-all-fd fd text 0 (len text))))))
+
+;; Emits a sanitized diagnostic line to stderr (escaping all control bytes < 0x20 and 0x7f).
+(def- complain ((st Stdio) (msg str)) -> bool (!io !fs !fs-ro !try)
+  (let ((clean (core/sanitize-stderr-msg (sub msg 0 (trim-nl-end msg (len msg))))))
+    (emit-fd st 2 (cat (core/script-name) ": error: " clean "\n"))))
+
+;; ---- Out-of-Process Isolated setsid --internal-guard Watchdog ----
+
+;; Splits a single space-separated ASCII guard command line into tokens.
+(def- split-space ((s str) (i i64) (n i64) (acc StrList)) -> StrList
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((sp (bytes-find-byte-in s i n 32)))
+      (if (fx< sp 0)
+        (reverse (cons (sub s i n) acc))
+        (split-space s (fx+ sp 1) n (cons (sub s i sp) acc))))))
+
+;; Reads one '\n'-terminated line from pipe fd 0 carrying leftover buffer buf; returns nil on EOF/error.
+(def- read-pipe-line ((buf str)) -> (? (pair str str)) (!io !fs-ro !try)
+  (let ((nl (bytes-find-byte buf 0 10)))
+    (cond
+      ((fx>= nl 0) (cons (sub buf 0 nl) (sub buf (fx+ nl 1) (len buf))))
+      ((fx> (len buf) 65536) nil)
+      (t
+       (match (rio/try-result
+                (lambda () -> str
+                  (let ((u (sys-fd-read-bytes 0 4096)))
+                    (bytes-from-tvec u 0 (u8-vec-len u)))))
+         ((res/Err _e) nil)
+         ((res/Ok chunk)
+          (if (fx= (len chunk) 0)
+            nil
+            (read-pipe-line (cat buf chunk)))))))))
+
+;; Opens directory path (O_DIRECTORY|O_CLOEXEC) and verifies its (dev, ino) matches (ddev, dino), else returns -1.
+(def- open-verified-dir ((path str) (ddev str) (dino str)) -> i64 (!fs !fs-ro)
+  (if (equal path "")
+    -1
+    (let ((dfd (fd-open path 512 0)))
+      (if (fx< dfd 0)
+        -1
+        (let ((st (fd-fstat dfd)))
+          (if (and (vecp st) (equal (str (at st 0)) ddev) (equal (str (at st 1)) dino))
+            dfd
+            (progn (fd-close dfd) -1)))))))
+
+;; True when any remaining GuardEnt in ents references dir-key dk.
+(def- guard-dir-used? ((ents (map str GuardEnt)) (ks StrList) (dk str)) -> bool
+  (cond
+    ((null ks) nil)
+    ((equal (guardent-dir-key (get ents (car ks))) dk) t)
+    (t (guard-dir-used? ents (cdr ks) dk))))
+
+;; Closes and removes any open dirfd in dirs not referenced by any entry in ents.
+(def- guard-prune-dirs ((ents (map str GuardEnt)) (dirs (map str i64)) (dks StrList)) -> (map str i64) !fs
+  (if (null dks)
+    dirs
+    (let ((dk (car dks)))
+      (if (guard-dir-used? ents (map-keys ents) dk)
+        (guard-prune-dirs ents dirs (cdr dks))
+        (progn
+          (fd-close (get dirs dk))
+          (guard-prune-dirs ents (del dirs dk) (cdr dks)))))))
+
+;; Closes all held dirfds in dirs.
+(def- guard-close-all-dirs ((dirs (map str i64)) (dks StrList)) -> i64 !fs
+  (if (null dks)
+    0
+    (progn
+      (fd-close (get dirs (car dks)))
+      (guard-close-all-dirs dirs (cdr dks)))))
+
+;; Cleans up or rolls back one GuardEnt strictly via its already-open held directory descriptor dfd.
+(def- guard-clean-one ((e GuardEnt) (dirs (map str i64))) -> i64 (!fs !fs-ro)
+  (let ((dk (guardent-dir-key e)))
+    (if (not (has dirs dk))
+      0
+      (let ((dfd (get dirs dk))
+            (tmp (guardent-tmp-name e))
+            (pk (guardent-pub-kind e))
+            (leaf (guardent-leaf-name e))
+            (ndev (guardent-dev-str e))
+            (nino (guardent-ino-str e))
+            (odev (guardent-old-dev-str e))
+            (oino (guardent-old-ino-str e)))
+        (cond
+          ((fx= pk 0)
+           (let ((st (fd-fstatat dfd tmp 1)))
+             (if (and (vecp st)
+                      (regular-mode? (at st 3))
+                      (or (not (guardent-has-ino e))
+                          (and (equal (str (at st 0)) ndev)
+                               (equal (str (at st 1)) nino))))
+               (fd-unlinkat dfd tmp 0)
+               0)))
+          ((fx= pk 1)
+           (cond
+             ((and (entry-matches-dev-ino? dfd leaf ndev nino)
+                   (entry-matches-dev-ino? dfd tmp odev oino))
+              (let ((rc (fd-renameat2 dfd tmp dfd leaf 2)))
+                (if (fx= rc 0)
+                  (if (entry-matches-dev-ino? dfd tmp ndev nino) (fd-unlinkat dfd tmp 0) 0)
+                  (fd-renameat2 dfd tmp dfd leaf 0)))
+              (fd-fsync dfd))
+             ((entry-matches-dev-ino? dfd tmp ndev nino)
+              (fd-unlinkat dfd tmp 0))
+             (t 0)))
+          ((fx= pk 2)
+           (cond
+             ((entry-matches-dev-ino? dfd leaf ndev nino)
+              (fd-unlinkat dfd leaf 0)
+              (fd-fsync dfd))
+             ((entry-matches-dev-ino? dfd tmp ndev nino)
+              (fd-unlinkat dfd tmp 0))
+             (t 0)))
+          ((fx= pk 3)
+           (if (entry-matches-dev-ino? dfd tmp odev oino)
+             (progn (fd-unlinkat dfd tmp 0) (fd-fsync dfd))
+             0))
+          (t 0))))))
+
+;; Cleans up / rolls back all remaining GuardEnt records using held dirfds and closes all dirfds.
+(def- guard-clean-all ((ents (map str GuardEnt)) (dirs (map str i64)) (ks StrList)) -> i64 (!fs !fs-ro)
+  (if (null ks)
+    (guard-close-all-dirs dirs (map-keys dirs))
+    (progn
+      (guard-clean-one (get ents (car ks)) dirs)
+      (guard-clean-all ents dirs (cdr ks)))))
+
+;; Transitions GuardEnt map on COMMIT: EXCH pending (1) -> EXCH committed backup cleanup (3), drops NEW (2).
+(def- guard-commit-ents ((ents (map str GuardEnt)) (ks StrList) (acc (map str GuardEnt))) -> (map str GuardEnt)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (e (get ents k))
+           (pk (guardent-pub-kind e)))
+      (cond
+        ((fx= pk 2) (guard-commit-ents ents (cdr ks) acc))
+        ((fx= pk 1)
+         (guard-commit-ents ents (cdr ks)
+           (put acc k (make-guardent (guardent-dir-key e) (guardent-tmp-name e) (guardent-has-ino e)
+                                     (guardent-dev-str e) (guardent-ino-str e) 3
+                                     (guardent-leaf-name e) (guardent-old-dev-str e) (guardent-old-ino-str e)))))
+        (t (guard-commit-ents ents (cdr ks) (put acc k e)))))))
+
+;; Decodes optional hex path token ("-" means empty path).
+(def- guard-decode-hex-opt ((tok str)) -> (res/Result str str)
+  (if (equal tok "-") (res/Ok "") (core/hex-to-bytes tok)))
+
+;; Writes one reply line ("ACK\n" or "ERR\n") to parent; on write failure, cleans up all remaining registered
+;; entries and exits immediately so the parent observes EOF instead of deadlocking.
+(def- guard-reply-and-loop ((reply str) (parent-pid str) (rest str)
+                            (dirs (map str i64)) (ents (map str GuardEnt)))
+  -> i64 (!io !fs !fs-ro !try)
+  (if (write-all-fd 1 reply 0 (len reply))
+    (guard-loop parent-pid rest dirs ents)
+    (guard-clean-all ents dirs (map-keys ents))))
+
+;; Guard command loop: holds open dirfds per directory, tracks PRE/INO/PUBX/PUBN/COMMIT/DEL until DONE or EOF.
+(def- guard-loop ((parent-pid str) (buf str) (dirs (map str i64)) (ents (map str GuardEnt)))
+  -> i64 (!io !fs !fs-ro !try)
+  (let ((lr (read-pipe-line buf)))
+    (if (null lr)
+      (guard-clean-all ents dirs (map-keys ents))
+      (let* ((line (car lr))
+             (rest (cdr lr))
+             (toks (split-space line 0 (len line) nil))
+             (cmd (if (null toks) "" (car toks))))
+        (cond
+          ((equal cmd "DONE")
+           (guard-clean-all ents dirs (map-keys ents))
+           (write-all-fd 1 "BYE\n" 0 4)
+           0)
+          ((and (equal cmd "PRE") (fx= (length toks) 6))
+           (let* ((ddev (nth 1 toks))
+                  (dino (nth 2 toks))
+                  (pfd (nth 3 toks))
+                  (dres (guard-decode-hex-opt (nth 4 toks)))
+                  (tmp (nth 5 toks))
+                  (dkey (cat ddev ":" dino)))
+             (match dres
+               ((res/Err _e) (guard-clean-all ents dirs (map-keys ents)))
+               ((res/Ok dpath)
+                (let* ((have-d (has dirs dkey))
+                       (dfd (if have-d
+                              (get dirs dkey)
+                              (let ((fd1 (if (and (not (equal parent-pid "0")) (core/ascii-digits? pfd))
+                                           (open-verified-dir (cat "/proc/" parent-pid "/fd/" pfd) ddev dino)
+                                           -1)))
+                                (if (fx>= fd1 0) fd1 (open-verified-dir dpath ddev dino))))))
+                  (if (fx< dfd 0)
+                    (guard-reply-and-loop "ERR\n" parent-pid rest dirs ents)
+                    (let ((dirs1 (if have-d dirs (put dirs dkey dfd)))
+                          (ents1 (put ents tmp (make-guardent dkey tmp nil "" "" 0 "" "" ""))))
+                      (guard-reply-and-loop "ACK\n" parent-pid rest dirs1 ents1))))))))
+          ((and (equal cmd "INO") (fx= (length toks) 4))
+           (let* ((tmp (nth 1 toks))
+                  (dv (nth 2 toks))
+                  (in (nth 3 toks))
+                  (ents1 (if (has ents tmp)
+                           (let ((old (get ents tmp)))
+                             (put ents tmp (make-guardent (guardent-dir-key old) tmp t dv in
+                                                          (guardent-pub-kind old) (guardent-leaf-name old)
+                                                          (guardent-old-dev-str old) (guardent-old-ino-str old))))
+                           ents)))
+             (guard-reply-and-loop "ACK\n" parent-pid rest dirs ents1)))
+          ((and (equal cmd "PUBX") (fx= (length toks) 5))
+           (let ((tmp (nth 1 toks))
+                 (lres (core/hex-to-bytes (nth 2 toks)))
+                 (odev (nth 3 toks))
+                 (oino (nth 4 toks)))
+             (match lres
+               ((res/Err _e) (guard-clean-all ents dirs (map-keys ents)))
+               ((res/Ok leaf)
+                (if (not (has ents tmp))
+                  (guard-reply-and-loop "ERR\n" parent-pid rest dirs ents)
+                  (let* ((old (get ents tmp))
+                         (ents1 (put ents tmp (make-guardent (guardent-dir-key old) tmp (guardent-has-ino old)
+                                                             (guardent-dev-str old) (guardent-ino-str old)
+                                                             1 leaf odev oino))))
+                    (guard-reply-and-loop "ACK\n" parent-pid rest dirs ents1)))))))
+          ((and (equal cmd "PUBN") (fx= (length toks) 3))
+           (let ((tmp (nth 1 toks))
+                 (lres (core/hex-to-bytes (nth 2 toks))))
+             (match lres
+               ((res/Err _e) (guard-clean-all ents dirs (map-keys ents)))
+               ((res/Ok leaf)
+                (if (not (has ents tmp))
+                  (guard-reply-and-loop "ERR\n" parent-pid rest dirs ents)
+                  (let* ((old (get ents tmp))
+                         (ents1 (put ents tmp (make-guardent (guardent-dir-key old) tmp (guardent-has-ino old)
+                                                             (guardent-dev-str old) (guardent-ino-str old)
+                                                             2 leaf "" ""))))
+                    (guard-reply-and-loop "ACK\n" parent-pid rest dirs ents1)))))))
+          ((equal cmd "COMMIT")
+           (let* ((ents1 (guard-commit-ents ents (map-keys ents) (map)))
+                  (dirs1 (guard-prune-dirs ents1 dirs (map-keys dirs))))
+             (guard-reply-and-loop "ACK\n" parent-pid rest dirs1 ents1)))
+          ((and (equal cmd "DEL") (fx= (length toks) 2))
+           (let* ((ents1 (del ents (nth 1 toks)))
+                  (dirs1 (guard-prune-dirs ents1 dirs (map-keys dirs))))
+             (guard-reply-and-loop "ACK\n" parent-pid rest dirs1 ents1)))
+          (t (guard-clean-all ents dirs (map-keys ents))))))))
+
+;; Guard entrypoint: authenticates parent token and PID over stdin pipe, replies READY, then watches until DONE or EOF.
+(def- guard-main ((tok str)) -> i64 (!io !fs !fs-ro !try)
+  (let ((lr (read-pipe-line "")))
+    (if (null lr)
+      1
+      (let* ((toks (split-space (car lr) 0 (len (car lr)) nil))
+             (ok (and (fx= (length toks) 3)
+                      (equal (nth 0 toks) "AUTH")
+                      (equal (nth 1 toks) tok)
+                      (core/ascii-digits? (nth 2 toks)))))
+        (cond
+          ((not ok) 1)
+          ((not (write-all-fd 1 "READY\n" 0 6)) 1)
+          (t (guard-loop (nth 2 toks) (cdr lr) (map) (map))))))))
+
+;; True iff token is a valid 24-character lowercase hex string.
+(def- valid-tok-24? ((s str)) -> bool
+  (and (fx= (len s) 24)
+       (match (core/hex-to-bytes s) ((res/Ok _) t) ((res/Err _) nil))))
+
+;; Generates a 24-hex-char CSPRNG suffix using sys-random-bytes (zero !exec).
+(def- rand-hex-12 () -> str !fs-ro
+  (core/bytes-to-hex (sys-random-bytes 12)))
+
+;; Spawns the isolated setsid --internal-guard child ignoring HUP/INT/TERM (degrades gracefully if /proc/self/exe unavailable).
+(def- start-guard () -> (? Guard) (!fs-ro !exec !try)
+  (let ((exe (safe-readlink "/proc/self/exe")))
+    (if (equal exe "")
+      nil
+      (let* ((tok (rand-hex-12))
+             (pid0 (safe-readlink "/proc/self"))
+             (pid (if (core/ascii-digits? pid0) pid0 "0"))
+             (argv (list "/bin/sh" "-c"
+                         "trap '' HUP INT TERM; exec 2>/dev/null; command -v setsid >/dev/null 2>&1 && exec setsid \"$@\"; exec \"$@\""
+                         "sh" exe "--internal-guard" tok)))
+        (match (rio/try-result (lambda () -> i64 (proc-spawn argv)))
+          ((res/Err _e) nil)
+          ((res/Ok h)
+           (match (rio/try-result
+                    (lambda () -> (? str)
+                      (proc-write h (cat "AUTH " tok " " pid "\n"))
+                      (proc-read-line h)))
+             ((res/Ok line)
+              (if (equal line "READY")
+                (make-guard h)
+                (progn (rio/try-result (lambda () -> i64 (proc-wait h))) nil)))
+             ((res/Err _e)
+              (progn (rio/try-result (lambda () -> i64 (proc-wait h))) nil)))))))))
+
+;; Sends one synchronous command to guard expecting exact "ACK" reply (no-op returning t if guard is nil).
+(def- guard-cmd ((g (? Guard)) (line str)) -> bool (!exec !try)
+  (if (null g)
+    t
+    (let ((h (guard-proc g)))
+      (match (rio/try-result
+               (lambda () -> (? str)
+                 (proc-write h line)
+                 (proc-read-line h)))
+        ((res/Ok reply) (equal reply "ACK"))
+        ((res/Err _e) nil)))))
+
+;; Pre-registers (dir-fd, tmp) with guard BEFORE fd-openat so guard anchors an open dirfd for rename-safe cleanup.
+(def- guard-pre ((g (? Guard)) (dir-fd i64) (tmp str)) -> bool (!fs-ro !exec !try)
+  (if (null g)
+    t
+    (let ((st (fd-fstat dir-fd)))
+      (if (not (vecp st))
+        nil
+        (let* ((dpath (safe-readlink (cat "/proc/self/fd/" (str dir-fd))))
+               (dhex (if (equal dpath "") "-" (core/bytes-to-hex dpath))))
+          (guard-cmd g (cat "PRE " (str (at st 0)) " " (str (at st 1)) " "
+                            (str dir-fd) " " dhex " " tmp "\n")))))))
+
+;; Binds exact (dev, ino) of open tmp-fd in guard right after fd-openat so substituted victims are never unlinked.
+(def- guard-bind-ino ((g (? Guard)) (tmp str) (tmp-fd i64)) -> bool (!fs-ro !exec !try)
+  (if (null g)
+    t
+    (let ((st (fd-fstat tmp-fd)))
+      (if (vecp st)
+        (guard-cmd g (cat "INO " tmp " " (str (at st 0)) " " (str (at st 1)) "\n"))
+        nil))))
+
+;; Registers an impending RENAME_EXCHANGE (old leaf <-> tmp) with guard BEFORE calling renameat2.
+(def- guard-pub-exch ((g (? Guard)) (tmp str) (leaf str) (odev str) (oino str)) -> bool (!exec !try)
+  (if (null g) t (guard-cmd g (cat "PUBX " tmp " " (core/bytes-to-hex leaf) " " odev " " oino "\n"))))
+
+;; Registers an impending RENAME_NOREPLACE (tmp -> new leaf) with guard BEFORE calling renameat2.
+(def- guard-pub-new ((g (? Guard)) (tmp str) (leaf str)) -> bool (!exec !try)
+  (if (null g) t (guard-cmd g (cat "PUBN " tmp " " (core/bytes-to-hex leaf) "\n"))))
+
+;; Marks all registered publications committed in guard so EOF only cleans replaced old backups (never rolls back).
+(def- guard-commit ((g (? Guard))) -> bool (!exec !try)
+  (if (null g) t (guard-cmd g "COMMIT\n")))
+
+;; Deregisters tmp from guard after normal commit cleanup or normal unwind cleanup.
+(def- guard-del ((g (? Guard)) (tmp str)) -> bool (!exec !try)
+  (if (null g) t (guard-cmd g (cat "DEL " tmp "\n"))))
+
+;; Cleanly shuts down and reaps the guard child on normal exit/unwind (zero zombies).
+(def- stop-guard ((g (? Guard))) -> i64 (!exec !try)
+  (if (null g)
+    0
+    (let ((h (guard-proc g)))
+      (rio/try-result
+        (lambda () -> bool
+          (proc-write h "DONE\n")
+          (not (null (proc-read-line h)))))
+      (match (rio/try-result (lambda () -> i64 (proc-wait h)))
+        ((res/Ok rc) rc)
+        ((res/Err _e) 0)))))
+
+;; ---- Low-Level Checked Pread / Pwrite & Streaming SHA-256 ----
+
+;; Reads exactly want bytes from fd at off, returning Err on EIO or short read.
+(def- pread-exact-loop ((fd i64) (off i64) (rem i64) (acc (list str))) -> (res/Result str str) (!fs-ro !try)
+  (if (fx<= rem 0)
+    (res/Ok (bytes-concat (reverse acc)))
+    (match (rio/try-result (lambda () -> str (fd-pread fd rem off)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok chunk)
+        (let ((got (len chunk)))
+          (cond
+            ((fx<= got 0) (res/Err "unexpected EOF during pread"))
+            ((and (null acc) (fx= got rem)) (res/Ok chunk))
+            (t
+             (pread-exact-loop fd (fx+ off got) (fx- rem got) (cons chunk acc)))))))))
+
+;; Reads exactly want bytes from fd at off (single allocation when full read returns immediately).
+(def- pread-exact ((fd i64) (want i64) (off i64)) -> (res/Result str str) (!fs-ro !try)
+  (if (fx= want 0) (res/Ok "") (pread-exact-loop fd off want nil)))
+
+;; Writes all bytes of data to fd starting at off via fd-pwrite, handling partial writes cleanly.
+(def- pwrite-all-loop ((fd i64) (data str) (i i64) (n i64) (off i64)) -> (res/Result bool str) !fs
+  (if (fx>= i n)
+    (res/Ok t)
+    (let* ((piece (if (fx= i 0) data (sub data i n)))
+           (w (fd-pwrite fd piece off)))
+      (if (fx<= w 0)
+        (res/Err (if (fx< w 0) (cat "pwrite failed (" (errno-str w) ")") "incomplete pwrite"))
+        (pwrite-all-loop fd data (fx+ i w) n (fx+ off w))))))
+
+;; Writes all of data to fd at off.
+(def- pwrite-all ((fd i64) (data str) (off i64)) -> (res/Result bool str) !fs
+  (pwrite-all-loop fd data 0 (len data) off))
+
+;; Hashes open regular descriptor fd[off..size) in bounded 1 MiB chunks via hardware SHA-256 streaming.
+(def- hash-fd-loop ((fd i64) (off i64) (size i64) (sha cs/Sha256Stream)) -> (res/Result str str) (!fs-ro !try)
+  (if (fx>= off size)
+    (res/Ok (crypto/hex-encode (cs/sha256-stream-final sha)))
+    (let* ((rem (fx- size off))
+           (want (if (fx< rem (io-chunk-bytes)) rem (io-chunk-bytes))))
+      (match (pread-exact fd want off)
+        ((res/Err e) (res/Err e))
+        ((res/Ok chunk)
+         (match (cs/sha256-stream-update sha chunk)
+           ((res/Err e) (res/Err e))
+           ((res/Ok next) (hash-fd-loop fd (fx+ off want) size next))))))))
+
+;; Computes SHA-256 of an open file descriptor and verifies fd-fstat matches st0 afterwards (detecting races).
+(def- hash-open-file ((fd i64) (st0 (vec i64)) (path str)) -> (res/Result str str) (!fs-ro !try)
+  (let ((size (at st0 4)))
+    (match (hash-fd-loop fd 0 size (cs/sha256-stream-init))
+      ((res/Err e) (res/Err (cat "cannot read " path ": " e)))
+      ((res/Ok hex)
+       (if (equal (fd-fstat fd) st0)
+         (res/Ok hex)
+         (res/Err (cat "source checkpoint changed while reading: " path)))))))
+
+;; ---- Explicit 0600 -> fchmod 0644, Bounded Readback & Atomic Publication ----
+
+;; Unlinks tmp only when dir-fd/tmp still matches the exact (dev, ino) of open tmp-fd (retrying once on transient stat/unlink error).
+;; Returns t iff tmp matched tmp-fd and was confirmed unlinked (0 or ENOENT).
+(def- cleanup-temp-file ((dir-fd i64) (tmp str) (tmp-fd i64)) -> bool (!fs !fs-ro)
+  (let* ((s0 (same-file-status dir-fd tmp tmp-fd))
+         (s1 (if (fx= s0 -1) (same-file-status dir-fd tmp tmp-fd) s0)))
+    (if (fx= s1 1)
+      (let ((rc (fd-unlinkat dir-fd tmp 0)))
+        (cond
+          ((or (fx= rc 0) (fx= rc -2)) t)
+          ((fx= (same-file-status dir-fd tmp tmp-fd) 1)
+           (let ((rc2 (fd-unlinkat dir-fd tmp 0)))
+             (or (fx= rc2 0) (fx= rc2 -2))))
+          (t nil)))
+      nil)))
+
+;; Closes and cleans up one StagedFile (no-op unlink if already committed or replaced),
+;; sending DEL to guard ONLY if this call verified tmp matched tmp-fd and unlinked it.
+(def- release-staged ((g (? Guard)) (sf StagedFile)) -> i64 (!fs !fs-ro !exec !try)
+  (unwind-protect
+    (progn
+      (if (cleanup-temp-file (stagedfile-dir-fd sf) (stagedfile-tmp sf) (stagedfile-tmp-fd sf))
+        (guard-del g (stagedfile-tmp sf))
+        nil)
+      0)
+    (fd-close (stagedfile-tmp-fd sf))))
+
+;; Runs trusted /usr/bin/chmod (fallback /bin/chmod) on /proc/<pid>/fd/<fd> (fchmodat via ownership, no O_WRONLY reopen).
+(def- chmod-proc-fd ((mode-str str) (fd i64)) -> bool (!fs-ro !exec !try)
+  (let ((pid (safe-readlink "/proc/self")))
+    (if (not (core/ascii-digits? pid))
+      nil
+      (let* ((target (cat "/proc/" pid "/fd/" (str fd)))
+             (r1 (rio/try-result (lambda () -> i64 (car (sys-exec (list "/usr/bin/chmod" mode-str "--" target) ""))))))
+        (match r1
+          ((res/Ok rc)
+           (cond
+             ((fx= rc 0) t)
+             ((fx= rc 127)
+              (match (rio/try-result (lambda () -> i64 (car (sys-exec (list "/bin/chmod" mode-str "--" target) ""))))
+                ((res/Ok rc2) (fx= rc2 0))
+                ((res/Err _e) nil)))
+             (t nil)))
+          ((res/Err _e) nil))))))
+
+;; Sets explicit mode 0644 (420) on an open 0600 tmp-fd via kernel fchmod and verifies st_mode == 0644.
+;; Under restrictive umasks (0277 / 0777) where the new inode lacks owner write (0200), first restores 0600 via
+;; /usr/bin/chmod on /proc/<pid>/fd/<fd> (avoiding EACCES on O_WRONLY reopen), then runs kernel fchmod(0644).
+;; Fails closed on fchmod/fchmodat EPERM under ANY umask (000, 022, 077, 0277, 0777).
+(def- enforce-mode-0644 ((tmp-fd i64)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+  (let ((st0 (fd-fstat tmp-fd)))
+    (if (not (vecp st0))
+      (res/Err "cannot enforce mode 0644 on temporary output file")
+      (let* ((m0 (fxand (at st0 3) 4095))
+             (need-prep (not (fx= (fxand m0 128) 128)))
+             (prep-ok (if need-prep
+                        (and (chmod-proc-fd "0600" tmp-fd)
+                             (let ((stp (fd-fstat tmp-fd)))
+                               (and (vecp stp) (fx= (fxand (at stp 3) 128) 128))))
+                        t)))
+        (if (not prep-ok)
+          (res/Err "cannot enforce mode 0644 on temporary output file")
+          (let ((_fc (rio/try-result
+                       (lambda () -> bool
+                         (bytes-write-file "" (cat "/proc/self/fd/" (str tmp-fd)) 420))))
+                (st1 (fd-fstat tmp-fd)))
+            (if (and (vecp st1) (fx= (fxand (at st1 3) 4095) 420))
+              (res/Ok t)
+              (res/Err "cannot enforce mode 0644 on temporary output file"))))))))
+
+;; Verifies tmp-fd[off..n) byte-for-byte against text[off..n) in bounded 1 MiB chunks with +1 EOF probe.
+(def- verify-str-readback-loop ((tmp-fd i64) (text str) (off i64) (n i64) (chunk i64))
+  -> (res/Result bool str) (!fs-ro !try)
+  (let* ((rem (fx- n off))
+         (last? (fx<= rem chunk))
+         (want (if last? rem chunk))
+         (req (if last? (fx+ rem 1) want)))
+    (match (rio/try-result (lambda () -> str (fd-pread tmp-fd req off)))
+      ((res/Err e) (res/Err (cat "temp file readback failed: " e)))
+      ((res/Ok rb)
+       (if (and (stringp rb) (fx= (len rb) want) (string-eq-at text off rb))
+         (if last?
+           (res/Ok t)
+           (verify-str-readback-loop tmp-fd text (fx+ off want) n chunk))
+         (res/Err "temp file readback verification failed"))))))
+
+;; Verifies an entire small/medium string temp file byte-for-byte via bounded fd-pread before renameat2.
+(def- verify-str-readback ((tmp-fd i64) (text str)) -> (res/Result bool str) (!fs-ro !try)
+  (let ((n (len text)))
+    (if (fx= n 0)
+      (match (rio/try-result (lambda () -> str (fd-pread tmp-fd 1 0)))
+        ((res/Err e) (res/Err (cat "temp file readback failed: " e)))
+        ((res/Ok rb)
+         (if (and (stringp rb) (fx= (len rb) 0) (equal (fd-size tmp-fd) 0))
+           (res/Ok t)
+           (res/Err "temp file readback size mismatch"))))
+      (verify-str-readback-loop tmp-fd text 0 n (io-chunk-bytes)))))
+
+;; Publishes one StagedFile via RENAME_EXCHANGE (if leaf exists) or RENAME_NOREPLACE (if ENOENT),
+;; registering rollback metadata with guard BEFORE calling renameat2.
+(def- publish-one-staged ((g (? Guard)) (sf StagedFile)) -> (res/Result PubRec str) (!fs !fs-ro !exec !try)
+  (let* ((dir-fd (stagedfile-dir-fd sf))
+         (tmp (stagedfile-tmp sf))
+         (tmp-fd (stagedfile-tmp-fd sf))
+         (leaf (stagedfile-leaf sf))
+         (out-path (stagedfile-out-path sf))
+         (own (fd-fstat tmp-fd)))
+    (cond
+      ((not (vecp own))
+       (res/Err (cat "cannot stat staged temporary file for " out-path)))
+      ((not (same-file-p dir-fd tmp tmp-fd))
+       (res/Err (cat "temporary output file was replaced before rename: " out-path)))
+      (t
+       (let ((ndev (str (at own 0)))
+             (nino (str (at own 1)))
+             (dst-st (fd-fstatat dir-fd leaf 1)))
+         (cond
+           ((vecp dst-st)
+            (if (not (regular-mode? (at dst-st 3)))
+              (res/Err (cat "output destination is not a regular non-symlink file: " out-path))
+              (let ((odev (str (at dst-st 0)))
+                    (oino (str (at dst-st 1))))
+                (if (not (guard-pub-exch g tmp leaf odev oino))
+                  (res/Err (cat "cannot register rollback state with guard for " out-path))
+                  (let ((rc (fd-renameat2 dir-fd tmp dir-fd leaf 2)))
+                    (cond
+                      ((fx= rc 0)
+                       (res/Ok (make-pubrec sf 'exch odev oino ndev nino)))
+                      ((or (fx= rc -22) (fx= rc -38) (fx= rc -95))
+                       (let ((rc0 (fd-renameat2 dir-fd tmp dir-fd leaf 0)))
+                         (if (fx= rc0 0)
+                           (progn (guard-del g tmp) (res/Ok (make-pubrec sf 'plain "" "" ndev nino)))
+                           (res/Err (cat "renameat2 failed for " out-path " (" (errno-str rc0) ")")))))
+                      (t
+                       (res/Err (cat "renameat2 failed for " out-path " (" (errno-str rc) ")")))))))))
+           ((equal dst-st -2)
+            (if (not (guard-pub-new g tmp leaf))
+              (res/Err (cat "cannot register rollback state with guard for " out-path))
+              (let ((rc (fd-renameat2 dir-fd tmp dir-fd leaf 1)))
+                (cond
+                  ((fx= rc 0)
+                   (res/Ok (make-pubrec sf 'new "" "" ndev nino)))
+                  ((or (fx= rc -22) (fx= rc -38) (fx= rc -95))
+                   (let ((rc0 (fd-renameat2 dir-fd tmp dir-fd leaf 0)))
+                     (if (fx= rc0 0)
+                       (res/Ok (make-pubrec sf 'new "" "" ndev nino))
+                       (res/Err (cat "renameat2 failed for " out-path " (" (errno-str rc0) ")")))))
+                  (t
+                   (res/Err (cat "renameat2 failed for " out-path " (" (errno-str rc) ")")))))))
+           (t
+            (res/Err (cat "cannot stat output destination " out-path " (" (errno-str dst-st) ")")))))))))
+
+;; Rolls back one published output, returning "" on clean rollback or an explicit diagnostic note if rollback failed.
+(def- rollback-one-pub ((g (? Guard)) (pr PubRec)) -> str (!fs !fs-ro !exec !try)
+  (let* ((sf (pubrec-sf pr))
+         (dir-fd (stagedfile-dir-fd sf))
+         (tmp (stagedfile-tmp sf))
+         (leaf (stagedfile-leaf sf))
+         (out-path (stagedfile-out-path sf))
+         (m (pubrec-mode pr))
+         (ndev (pubrec-new-dev-str pr))
+         (nino (pubrec-new-ino-str pr))
+         (odev (pubrec-old-dev-str pr))
+         (oino (pubrec-old-ino-str pr)))
+    (cond
+      ((eq m 'exch)
+       (if (and (entry-matches-dev-ino? dir-fd leaf ndev nino)
+                (entry-matches-dev-ino? dir-fd tmp odev oino))
+         (let ((rc (fd-renameat2 dir-fd tmp dir-fd leaf 2)))
+           (if (fx= rc 0)
+             (progn
+               (if (entry-matches-dev-ino? dir-fd tmp ndev nino) (fd-unlinkat dir-fd tmp 0) 0)
+               (fd-fsync dir-fd)
+               (guard-del g tmp)
+               "")
+             (let ((rc0 (fd-renameat2 dir-fd tmp dir-fd leaf 0)))
+               (if (fx= rc0 0)
+                 (progn (fd-fsync dir-fd) (guard-del g tmp) "")
+                 (cat out-path " (rollback renameat2 " (errno-str rc0) "; old output at " tmp ")")))))
+         (cat out-path " (modified concurrently before rollback; backup " tmp ")")))
+      ((eq m 'new)
+       (if (entry-matches-dev-ino? dir-fd leaf ndev nino)
+         (let ((rc (fd-unlinkat dir-fd leaf 0)))
+           (if (or (fx= rc 0) (fx= rc -2))
+             (progn (fd-fsync dir-fd) (guard-del g tmp) "")
+             (cat out-path " (rollback unlinkat " (errno-str rc) ")")))
+         (cat out-path " (modified concurrently before rollback)")))
+      (t (cat out-path " (committed via non-reversible fallback rename)")))))
+
+;; Rolls back a reverse-ordered list of published outputs and returns any unrolled-back diagnostic notes.
+(def- rollback-pub-list ((g (? Guard)) (prs (list PubRec)) (errs StrList)) -> StrList (!fs !fs-ro !exec !try)
+  (if (null prs)
+    (reverse errs)
+    (let ((note (rollback-one-pub g (car prs))))
+      (rollback-pub-list g (cdr prs) (if (equal note "") errs (cons note errs))))))
+
+;; Formats primary error plus explicit list of any outputs that could not be rolled back.
+(def- format-rollback-err ((base-err str) (rb-errs StrList)) -> str
+  (if (null rb-errs)
+    base-err
+    (cat base-err "; rollback incomplete for: " (string-join rb-errs ", "))))
+
+;; Fsyncs destination dir-fd of each published record (deduplicated) before COMMIT.
+(def- fsync-pub-dirs ((prs (list PubRec)) (done (list i64))) -> (res/Result bool str) !fs
+  (if (null prs)
+    (res/Ok t)
+    (let* ((sf (pubrec-sf (car prs)))
+           (dfd (stagedfile-dir-fd sf)))
+      (if (not (null (member dfd done)))
+        (fsync-pub-dirs (cdr prs) done)
+        (let ((drc (fd-fsync dfd)))
+          (if (fx= drc 0)
+            (fsync-pub-dirs (cdr prs) (cons dfd done))
+            (res/Err (cat "directory fsync failed for " (stagedfile-out-path sf) " (" (errno-str drc) ")"))))))))
+
+;; Keeps the first non-nil error encountered while finalizing all post-COMMIT backups.
+(def- keep-first-err ((prev (? str)) (msg str)) -> (? str)
+  (if (null prev) msg prev))
+
+;; After COMMIT, processes EVERY replaced old backup temp (verified by old dev/ino), fsyncs their dirs,
+;; sends DEL to guard ONLY once the backup name is confirmed gone, treats fstatat errors as errors,
+;; and records the first error while still finalizing all remaining backups.
+(def- finalize-pub-backups-loop ((g (? Guard)) (prs (list PubRec)) (first-err (? str)))
+  -> (res/Result bool str) (!fs !fs-ro !exec !try)
+  (if (null prs)
+    (if (null first-err) (res/Ok t) (res/Err first-err))
+    (let* ((pr (car prs))
+           (sf (pubrec-sf pr))
+           (dir-fd (stagedfile-dir-fd sf))
+           (tmp (stagedfile-tmp sf))
+           (out-path (stagedfile-out-path sf)))
+      (if (not (eq (pubrec-mode pr) 'exch))
+        (finalize-pub-backups-loop g (cdr prs) first-err)
+        (let ((st (fd-fstatat dir-fd tmp 1)))
+          (cond
+            ((equal st -2)
+             (guard-del g tmp)
+             (let* ((drc (fd-fsync dir-fd))
+                    (err1 (if (fx= drc 0)
+                            first-err
+                            (keep-first-err first-err
+                              (cat "directory fsync failed after publish for " out-path " (" (errno-str drc) ")")))))
+               (finalize-pub-backups-loop g (cdr prs) err1)))
+            ((not (vecp st))
+             (finalize-pub-backups-loop g (cdr prs)
+               (keep-first-err first-err
+                 (cat "cannot stat replaced backup temp for " out-path " (" (errno-str st) ")"))))
+            ((and (regular-mode? (at st 3))
+                  (equal (str (at st 0)) (pubrec-old-dev-str pr))
+                  (equal (str (at st 1)) (pubrec-old-ino-str pr)))
+             (let ((urc (fd-unlinkat dir-fd tmp 0)))
+               (if (not (or (fx= urc 0) (fx= urc -2)))
+                 (finalize-pub-backups-loop g (cdr prs)
+                   (keep-first-err first-err
+                     (cat "cannot remove replaced backup temp for " out-path " (" (errno-str urc) ")")))
+                 (progn
+                   (guard-del g tmp)
+                   (let* ((drc (fd-fsync dir-fd))
+                          (err1 (if (fx= drc 0)
+                                  first-err
+                                  (keep-first-err first-err
+                                    (cat "directory fsync failed after publish for " out-path " (" (errno-str drc) ")")))))
+                     (finalize-pub-backups-loop g (cdr prs) err1))))))
+            (t
+             (guard-del g tmp)
+             (let* ((drc (fd-fsync dir-fd))
+                    (err1 (if (fx= drc 0)
+                            first-err
+                            (keep-first-err first-err
+                              (cat "directory fsync failed after publish for " out-path " (" (errno-str drc) ")")))))
+               (finalize-pub-backups-loop g (cdr prs) err1)))))))))
+
+;; Entrypoint for post-COMMIT backup finalization across all published outputs.
+(def- finalize-pub-backups ((g (? Guard)) (prs (list PubRec))) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+  (finalize-pub-backups-loop g prs nil))
+
+;; True when published record pr's destination leaf still refers to the expected new regular inode (dev, ino).
+(def- pub-still-new? ((pr PubRec)) -> bool !fs-ro
+  (let ((sf (pubrec-sf pr)))
+    (entry-matches-dev-ino? (stagedfile-dir-fd sf) (stagedfile-leaf sf)
+                            (pubrec-new-dev-str pr) (pubrec-new-ino-str pr))))
+
+;; True when EVERY published output leaf in prs still holds its expected new (dev, ino).
+(def- all-pubs-still-new? ((prs (list PubRec))) -> bool !fs-ro
+  (or (null prs)
+      (and (pub-still-new? (car prs)) (all-pubs-still-new? (cdr prs)))))
+
+;; Filters reverse-ordered prs to only those whose destination leaf still holds the new (dev, ino).
+(def- filter-still-new ((prs (list PubRec)) (acc (list PubRec))) -> (list PubRec) !fs-ro
+  (if (null prs)
+    (reverse acc)
+    (let ((pr (car prs)))
+      (filter-still-new (cdr prs) (if (pub-still-new? pr) (cons pr acc) acc)))))
+
+;; Reaps the guard synchronously after an unacknowledged COMMIT so any guard rollback finishes before disk verification.
+(def- reap-failed-guard ((g (? Guard))) -> i64 (!exec !try)
+  (if (null g)
+    0
+    (match (rio/try-result (lambda () -> i64 (proc-wait (guard-proc g))))
+      ((res/Ok rc) rc)
+      ((res/Err _e) 0))))
+
+;; Publishes all staged files sequentially with automatic reverse rollback on any rename or pre-COMMIT dir fsync failure.
+;; Checks guard-commit acknowledgement; if unacknowledged, reaps guard and verifies every leaf still holds its expected
+;; new (dev, ino) before allowing success or BF16 deletion, otherwise fails closed.
+(def- publish-staged-batch ((g (? Guard)) (sfs (list StagedFile)) (done-rev (list PubRec)))
+  -> (res/Result (list PubRec) str) (!fs !fs-ro !exec !try)
+  (if (null sfs)
+    (let ((prs (reverse done-rev)))
+      (match (fsync-pub-dirs prs nil)
+        ((res/Err e)
+         (res/Err (format-rollback-err e (rollback-pub-list g done-rev nil))))
+        ((res/Ok _)
+         (if (guard-commit g)
+           (res/Ok prs)
+           (progn
+             (reap-failed-guard g)
+             (if (all-pubs-still-new? prs)
+               (res/Ok prs)
+               (let ((leftover (filter-still-new done-rev nil)))
+                 (res/Err (format-rollback-err
+                            "guard failed to acknowledge COMMIT; published outputs rolled back"
+                            (rollback-pub-list nil leftover nil))))))))))
+    (match (publish-one-staged g (car sfs))
+      ((res/Err e)
+       (res/Err (format-rollback-err e (rollback-pub-list g done-rev nil))))
+      ((res/Ok pr)
+       (publish-staged-batch g (cdr sfs) (cons pr done-rev))))))
+
+;; Stages a complete string payload into a 0600 -> fchmod 0644 temp file, fsyncs & verifies readback (keeps tmp-fd open).
+(def- stage-str-in-dir ((g (? Guard)) (dir-fd i64) (leaf str) (out-path str) (text str))
+  -> (res/Result StagedFile str) (!fs !fs-ro !exec !try)
+  (match (limit-fits-new? (len text))
+    ((res/Err e) (res/Err e))
+    ((res/Ok _)
+     (if (not (replaceable-p dir-fd leaf t))
+       (res/Err (cat "output destination is not a regular non-symlink file: " out-path))
+       (let ((tmp (cat ".convert_dit." (rand-hex-12))))
+         (if (not (guard-pre g dir-fd tmp))
+           (res/Err (cat "cannot register temporary file with guard for " out-path))
+           (let ((tmp-fd (fd-openat dir-fd tmp 78 384)))
+             (if (fx< tmp-fd 0)
+               (progn
+                 (guard-del g tmp)
+                 (res/Err (cat "cannot create temporary file for " out-path " (" (errno-str tmp-fd) ")")))
+               (let ((stage-res
+                       (match (rio/try-result
+                                (lambda () -> (res/Result StagedFile str)
+                                  (if (not (guard-bind-ino g tmp tmp-fd))
+                                    (res/Err (cat "cannot bind temporary file inode with guard for " out-path))
+                                    (match (enforce-mode-0644 tmp-fd)
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok _)
+                                       (match (pwrite-all tmp-fd text 0)
+                                         ((res/Err e) (res/Err (cat "cannot write temporary output file for " out-path ": " e)))
+                                         ((res/Ok _)
+                                          (cond
+                                            ((not (fx= (fd-fdatasync tmp-fd) 0))
+                                             (res/Err (cat "fdatasync failed for " out-path)))
+                                            ((not (fx= (fd-fsync tmp-fd) 0))
+                                             (res/Err (cat "fsync failed for " out-path)))
+                                            (t
+                                             (match (verify-str-readback tmp-fd text)
+                                               ((res/Err e) (res/Err e))
+                                               ((res/Ok _)
+                                                (res/Ok (make-stagedfile dir-fd tmp tmp-fd leaf out-path "")))))))))))))
+                         ((res/Err exc) (res/Err exc))
+                         ((res/Ok inner) inner))))
+                 (match stage-res
+                   ((res/Ok sf) (res/Ok sf))
+                   ((res/Err e)
+                    (if (cleanup-temp-file dir-fd tmp tmp-fd) (guard-del g tmp) nil)
+                    (fd-close tmp-fd)
+                    (res/Err e))))))))))))
+
+;; Probes writability of an already-open directory descriptor via a guard-covered exclusive probe file.
+;; Cleans up cleanly on transient fstat/fstatat/unlinkat faults while never unlinking a substituted victim.
+(def- probe-dir-writable ((g (? Guard)) (dir-fd i64) (label str)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+  (let ((tmp (cat ".convert_dit_probe." (rand-hex-12))))
+    (if (not (guard-pre g dir-fd tmp))
+      (res/Err (cat "cannot register writability probe with guard for " label))
+      (let ((fd (fd-openat dir-fd tmp 78 384)))
+        (if (fx< fd 0)
+          (progn
+            (guard-del g tmp)
+            (res/Err (cat "output directory is not writable for " label " (" (errno-str fd) ")")))
+          (unwind-protect
+            (if (not (guard-bind-ino g tmp fd))
+              (progn
+                (if (cleanup-temp-file dir-fd tmp fd) (guard-del g tmp) nil)
+                (res/Err (cat "cannot bind writability probe inode with guard for " label)))
+              (let ((s0 (same-file-status dir-fd tmp fd)))
+                (cond
+                  ((fx= s0 1)
+                   (let ((rc (fd-unlinkat dir-fd tmp 0)))
+                     (if (fx= rc 0)
+                       (progn (guard-del g tmp) (res/Ok t))
+                       (progn
+                         (if (cleanup-temp-file dir-fd tmp fd) (guard-del g tmp) nil)
+                         (res/Err (cat "cannot clean writability probe for " label " (" (errno-str rc) ")"))))))
+                  ((fx= s0 -1)
+                   (if (cleanup-temp-file dir-fd tmp fd) (guard-del g tmp) nil)
+                   (res/Err (cat "cannot verify writability probe for " label)))
+                  (t
+                   (res/Err (cat "writability probe replaced unexpectedly for " label))))))
+            (fd-close fd)))))))
+
+;; ---- Linear Symlink-Safe Parent Directory Walk, Preflight & Ancestor Fsync ----
+
+;; Read-only walk over segs until exhaustion or first ENOENT; returns Ok (deepest-fd . all-existed?) or Err.
+(def- walk-existing-ancestors ((cur i64) (segs StrList) (path str))
+  -> (res/Result (pair i64 bool) str) !fs
+  (if (null segs)
+    (res/Ok (cons cur t))
+    (let ((next (fd-openat cur (car segs) 576 0)))
+      (cond
+        ((fx>= next 0)
+         (progn
+           (fd-close cur)
+           (walk-existing-ancestors next (cdr segs) path)))
+        ((fx= next -2) (res/Ok (cons cur nil)))
+        (t
+         (progn
+           (fd-close cur)
+           (res/Err (cat "cannot open output parent directory for " path " (" (errno-str next) ")"))))))))
+
+;; True when open directory descriptors a and b refer to the exact same directory inode (dev, ino).
+(def- same-dir-fd? ((a i64) (b i64)) -> bool !fs-ro
+  (let ((sa (fd-fstat a))
+        (sb (fd-fstat b)))
+    (and (vecp sa) (vecp sb) (equal (at sa 0) (at sb 0)) (equal (at sa 1) (at sb 1)))))
+
+;; True when (dir-fd, leaf) aliases any checkpoint input .bin, input .bin target inode, output .safetensors,
+;; or reserved stale *.bf16.safetensors path (when remove-bf16 is t).
+(def- out-json-collides? ((dir-fd i64) (leaf str) (tr-fd i64) (vae-fd i64)
+                          (tr-in-fd i64) (vae-in-fd i64) (remove-bf16 bool)) -> bool !fs-ro
+  (let ((in-tr (same-dir-fd? dir-fd tr-fd))
+        (in-vae (same-dir-fd? dir-fd vae-fd)))
+    (or (and (or in-tr in-vae)
+             (or (equal leaf "diffusion_pytorch_model.bin")
+                 (equal leaf "diffusion_pytorch_model.safetensors")))
+        (and remove-bf16 in-tr (core/old-bf16-leaf-match? t leaf))
+        (and remove-bf16 in-vae (core/old-bf16-leaf-match? nil leaf))
+        (same-file-p dir-fd leaf tr-in-fd)
+        (same-file-p dir-fd leaf vae-in-fd))))
+
+;; Preflights --out-json path without creating any missing directories (catches 0555 ancestor/parent dirs & collisions early).
+(def- preflight-out-json ((g (? Guard)) (out-path str) (tr-fd i64) (vae-fd i64)
+                          (tr-in-fd i64) (vae-in-fd i64) (remove-bf16 bool))
+  -> (res/Result bool str) (!fs !fs-ro !exec !try)
+  (let* ((parts (core/split-output-path out-path))
+         (is-abs (at parts 0))
+         (segs (at parts 1))
+         (leaf (at parts 2))
+         (root (fd-open (if is-abs "/" ".") 576 0)))
+    (if (fx< root 0)
+      (res/Err (cat "cannot open root directory for " out-path " (" (errno-str root) ")"))
+      (match (walk-existing-ancestors root segs out-path)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pair)
+         (let ((dfd (car pair)) (all-exist (cdr pair)))
+           (unwind-protect
+             (cond
+               ((and all-exist (out-json-collides? dfd leaf tr-fd vae-fd tr-in-fd vae-in-fd remove-bf16))
+                (res/Err (cat "--out-json must not collide with checkpoint files: " out-path)))
+               ((and all-exist (not (replaceable-p dfd leaf t)))
+                (res/Err (cat "output destination is not a regular non-symlink file: " out-path)))
+               (t (probe-dir-writable g dfd out-path)))
+             (fd-close dfd))))))))
+
+;; Walks/creates parent segments linearly with O_DIRECTORY|O_NOFOLLOW (576), fsyncing every newly created ancestor and its parent.
+(def- open-or-create-parent-loop ((cur i64) (segs StrList) (path str) (cur-is-new bool))
+  -> (res/Result i64 str) !fs
+  (if (null segs)
+    (if (and cur-is-new (not (fx= (fd-fsync cur) 0)))
+      (progn (fd-close cur) (res/Err (cat "directory fsync failed on newly created ancestor for " path)))
+      (res/Ok cur))
+    (let* ((seg (car segs))
+           (next (fd-openat cur seg 576 0)))
+      (cond
+        ((fx>= next 0)
+         (let ((fs-ok (if cur-is-new (fx= (fd-fsync cur) 0) t)))
+           (fd-close cur)
+           (if (not fs-ok)
+             (progn (fd-close next) (res/Err (cat "directory fsync failed on newly created ancestor for " path)))
+             (open-or-create-parent-loop next (cdr segs) path nil))))
+        ((fx= next -2)
+         (let ((mk (fd-mkdirat cur seg 493)))
+           (if (not (or (fx= mk 0) (fx= mk -17)))
+             (progn (fd-close cur) (res/Err (cat "cannot create output directory for " path " (" (errno-str mk) ")")))
+             (let ((opened (fd-openat cur seg 576 0)))
+               (if (fx< opened 0)
+                 (progn (fd-close cur) (res/Err (cat "cannot open created output directory for " path " (" (errno-str opened) ")")))
+                 (let ((pfs (fd-fsync cur)))
+                   (fd-close cur)
+                   (if (not (fx= pfs 0))
+                     (progn (fd-close opened) (res/Err (cat "directory fsync failed after mkdir for " path " (" (errno-str pfs) ")")))
+                     (open-or-create-parent-loop opened (cdr segs) path (fx= mk 0)))))))))
+        (t
+         (progn
+           (fd-close cur)
+           (res/Err (cat "cannot open output parent directory for " path " (" (errno-str next) ")"))))))))
+
+;; Opens (creating if needed) the parent directory of validated out-path, fsyncing all newly created ancestors.
+(def- open-or-create-output-parent ((out-path str)) -> (res/Result (pair i64 str) str) !fs
+  (let* ((parts (core/split-output-path out-path))
+         (is-abs (at parts 0))
+         (segs (at parts 1))
+         (leaf (at parts 2))
+         (root (fd-open (if is-abs "/" ".") 576 0)))
+    (if (fx< root 0)
+      (res/Err (cat "cannot open root directory for " out-path " (" (errno-str root) ")"))
+      (match (open-or-create-parent-loop root segs out-path nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok dfd) (res/Ok (cons dfd leaf)))))))
+
+;; ---- PyTorch .bin Container Readers (Modern ZIP/ZIP64 & Legacy 5-Pickle) ----
+
+;; Reads a small/medium ZIP metadata entry (data.pkl / byteorder; LFH cross-check, inflate if method 8, CRC-32 verify).
+(def- read-zip-entry-bytes ((src-fd i64) (ent core/ZipEntry) (cd-off i64) (cap i64))
+  -> (res/Result str str) (!fs-ro !try)
+  (let ((uncomp (core/zipentry-uncomp-size ent))
+        (comp (core/zipentry-comp-size ent))
+        (lh-off (core/zipentry-lh-off ent))
+        (ename (core/sanitize-diag-str (core/zipentry-name ent))))
+    (cond
+      ((fx> uncomp cap) (res/Err (cat "zip entry exceeds metadata memory cap: '" ename "'")))
+      ((fx> comp cap) (res/Err (cat "zip compressed entry exceeds metadata memory cap: '" ename "'")))
+      (t
+       (match (pread-exact src-fd 30 lh-off)
+         ((res/Err e) (res/Err e))
+         ((res/Ok lfh30)
+          (let* ((nlen (fxor (byte lfh30 26) (fxshl (byte lfh30 27) 8)))
+                 (xlen (fxor (byte lfh30 28) (fxshl (byte lfh30 29) 8)))
+                 (full-len (fx+ 30 (fx+ nlen xlen))))
+            (if (fx> full-len 131102)
+              (res/Err (cat "zip LFH too large for '" ename "'"))
+              (match (pread-exact src-fd full-len lh-off)
+                ((res/Err e) (res/Err e))
+                ((res/Ok lfh)
+                 (match (core/validate-zip-lfh lfh ent cd-off)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok data-off)
+                    (match (pread-exact src-fd comp data-off)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok raw)
+                       (let ((plain-res
+                               (if (fx= (core/zipentry-method ent) 0)
+                                 (res/Ok raw)
+                                 (z/deflate-decompress-limit raw uncomp))))
+                         (match plain-res
+                           ((res/Err e) (res/Err (cat "zip inflate failed for '" ename "': " e)))
+                           ((res/Ok plain)
+                            (cond
+                              ((not (fx= (len plain) uncomp))
+                               (res/Err (cat "zip inflated size mismatch for '" ename "'")))
+                              ((not (fx= (z/crc32 plain) (core/zipentry-crc32 ent)))
+                               (res/Err (cat "zip CRC-32 mismatch for '" ename "'")))
+                              (t (res/Ok plain))))))))))))))))))))
+
+;; Validates LFH of a ZIP storage entry and builds its StorageLoc (without reading its payload into RAM).
+(def- resolve-zip-storage-loc ((src-fd i64) (ent core/ZipEntry) (cd-off i64))
+  -> (res/Result StorageLoc str) (!fs-ro !try)
+  (let ((lh-off (core/zipentry-lh-off ent))
+        (ename (core/sanitize-diag-str (core/zipentry-name ent))))
+    (match (pread-exact src-fd 30 lh-off)
+      ((res/Err e) (res/Err e))
+      ((res/Ok lfh30)
+       (let* ((nlen (fxor (byte lfh30 26) (fxshl (byte lfh30 27) 8)))
+              (xlen (fxor (byte lfh30 28) (fxshl (byte lfh30 29) 8)))
+              (full-len (fx+ 30 (fx+ nlen xlen))))
+         (if (fx> full-len 131102)
+           (res/Err (cat "zip LFH too large for '" ename "'"))
+           (match (pread-exact src-fd full-len lh-off)
+             ((res/Err e) (res/Err e))
+             ((res/Ok lfh)
+              (match (core/validate-zip-lfh lfh ent cd-off)
+                ((res/Err e) (res/Err e))
+                ((res/Ok data-off)
+                 (res/Ok (make-storageloc data-off (core/zipentry-comp-size ent)
+                           (core/zipentry-uncomp-size ent) (core/zipentry-method ent)
+                           (core/zipentry-crc32 ent) t))))))))))))
+
+;; Resolves and validates StorageLoc for every TensorSpec referenced by data.pkl inside a ZIP archive.
+(def- resolve-all-zip-locs ((src-fd i64) (specs (list core/TensorSpec)) (entries (map str core/ZipEntry))
+                            (pfx str) (cd-off i64) (acc (map str StorageLoc)))
+  -> (res/Result (map str StorageLoc) str) (!fs-ro !try)
+  (if (null specs)
+    (res/Ok acc)
+    (let* ((sp (car specs))
+           (skey (core/tensorspec-storage-key sp))
+           (skey-s (core/sanitize-diag-str skey))
+           (tname-s (core/sanitize-diag-str (core/tensorspec-name sp)))
+           (need-bytes (fx* (core/tensorspec-storage-numel sp) 4)))
+      (if (has acc skey)
+        (let ((loc (get acc skey)))
+          (if (fx> need-bytes (storageloc-uncomp-size loc))
+            (res/Err (cat "storage '" skey-s "' shorter than declared numel for tensor '" tname-s "'"))
+            (resolve-all-zip-locs src-fd (cdr specs) entries pfx cd-off acc)))
+        (let ((ename (cat pfx "data/" skey)))
+          (if (not (has entries ename))
+            (res/Err (cat "missing storage entry '" (core/sanitize-diag-str ename) "' in checkpoint archive"))
+            (match (resolve-zip-storage-loc src-fd (get entries ename) cd-off)
+              ((res/Err e) (res/Err e))
+              ((res/Ok loc)
+               (if (fx> need-bytes (storageloc-uncomp-size loc))
+                 (res/Err (cat "storage '" skey-s "' shorter than declared numel for tensor '" tname-s "'"))
+                 (resolve-all-zip-locs src-fd (cdr specs) entries pfx cd-off (put acc skey loc)))))))))))
+
+;; Resolves EOCD + optional ZIP64 EOCD from open src-fd of size file-size (reads up to 65577 B to include 20 B ZIP64 Locator).
+(def- read-zip-eocd ((src-fd i64) (file-size i64)) -> (res/Result core/ZipEocd str) (!fs-ro !try)
+  (let* ((tail-len (if (fx< file-size 65577) file-size 65577))
+         (tail-off (fx- file-size tail-len)))
+    (match (pread-exact src-fd tail-len tail-off)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tail)
+       (match (core/parse-zip-eocd tail tail-off file-size)
+         ((res/Err e) (res/Err e))
+         ((res/Ok eocd)
+          (if (not (core/zipeocd-need-zip64 eocd))
+            (res/Ok eocd)
+            (match (pread-exact src-fd 56 (core/zipeocd-zip64-off eocd))
+              ((res/Err e) (res/Err e))
+              ((res/Ok rec) (core/parse-zip64-eocd rec (core/zipeocd-zip64-off eocd) file-size))))))))))
+
+;; Parses a modern PyTorch ZIP/ZIP64 .bin checkpoint from open src-fd into a BinPlan.
+(def- parse-zip-bin-plan ((src-fd i64) (file-size i64) (src-path str)) -> (res/Result BinPlan str) (!fs-ro !try)
+  (match (read-zip-eocd src-fd file-size)
+    ((res/Err e) (res/Err (cat src-path ": " e)))
+    ((res/Ok eocd)
+     (let ((cd-off (core/zipeocd-cd-off eocd))
+           (cd-sz (core/zipeocd-cd-size eocd)))
+       (match (pread-exact src-fd cd-sz cd-off)
+         ((res/Err e) (res/Err (cat src-path ": cannot read Central Directory: " e)))
+         ((res/Ok cd)
+          (match (core/parse-zip-cd cd (core/zipeocd-entries eocd) cd-off)
+            ((res/Err e) (res/Err (cat src-path ": " e)))
+            ((res/Ok entries)
+             (match (core/find-pytorch-archive-prefix entries)
+               ((res/Err e) (res/Err (cat src-path ": " e)))
+               ((res/Ok pfx)
+                (let ((pkl-ent (get entries (cat pfx "data.pkl")))
+                      (bo-name (cat pfx "byteorder")))
+                  (match (read-zip-entry-bytes src-fd pkl-ent cd-off (max-pkl-bytes))
+                    ((res/Err e) (res/Err (cat src-path ": " e)))
+                    ((res/Ok pkl-raw)
+                     (let ((le-res
+                             (if (has entries bo-name)
+                               (match (read-zip-entry-bytes src-fd (get entries bo-name) cd-off 64)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok bo-raw) (core/parse-byteorder bo-raw)))
+                               (res/Ok t))))
+                       (match le-res
+                         ((res/Err e) (res/Err (cat src-path ": " e)))
+                         ((res/Ok is-le)
+                          (match (core/parse-pickle-state-dict pkl-raw src-path)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok specs)
+                             (match (resolve-all-zip-locs src-fd specs entries pfx cd-off (map))
+                               ((res/Err e) (res/Err (cat src-path ": " e)))
+                               ((res/Ok locs) (res/Ok (make-binplan specs locs is-le))))))))))))))))))))))
+
+;; Scans legacy sequential <u64 numel><numel*4 bytes> storage blobs from src-fd starting at off.
+(def- scan-legacy-storages ((src-fd i64) (keys StrList) (off i64) (file-size i64) (acc (map str StorageLoc)))
+  -> (res/Result (map str StorageLoc) str) (!fs-ro !try)
+  (cond
+    ((null keys)
+     (if (fx= off file-size)
+       (res/Ok acc)
+       (res/Err "legacy checkpoint has trailing bytes after storage blobs")))
+    ((or (fx< off 0) (fx> off file-size) (fx< (fx- file-size off) 8))
+     (res/Err "legacy checkpoint truncated at storage length header"))
+    (t
+     (match (pread-exact src-fd 8 off)
+       ((res/Err e) (res/Err e))
+       ((res/Ok hdr8)
+        (let* ((lo (bytes-u32-at hdr8 0))
+               (hi (bytes-u32-at hdr8 4)))
+          (if (fx>= hi 67108864)
+            (res/Err "legacy checkpoint storage element count overflows")
+            (let* ((numel (fxor lo (fxshl hi 32)))
+                   (nbytes (fx* numel 4))
+                   (data-off (fx+ off 8)))
+              (if (fx> nbytes (fx- file-size data-off))
+                (res/Err (cat "legacy checkpoint truncated inside storage '" (core/sanitize-diag-str (car keys)) "'"))
+                (scan-legacy-storages src-fd (cdr keys) (fx+ data-off nbytes) file-size
+                  (put acc (car keys) (make-storageloc data-off nbytes nbytes 0 0 nil))))))))))))
+
+;; Validates every TensorSpec's storage key against scanned legacy StorageLoc map.
+(def- check-legacy-locs ((specs (list core/TensorSpec)) (locs (map str StorageLoc))) -> (res/Result bool str)
+  (if (null specs)
+    (res/Ok t)
+    (let* ((sp (car specs))
+           (skey (core/tensorspec-storage-key sp))
+           (skey-s (core/sanitize-diag-str skey))
+           (need (fx* (core/tensorspec-storage-numel sp) 4)))
+      (cond
+        ((not (has locs skey)) (res/Err (cat "legacy checkpoint missing storage key '" skey-s "'")))
+        ((fx> need (storageloc-uncomp-size (get locs skey)))
+         (res/Err (cat "legacy storage '" skey-s "' shorter than declared numel")))
+        (t (check-legacy-locs (cdr specs) locs))))))
+
+;; Parses a legacy (non-ZIP) 5-pickle PyTorch .bin checkpoint from open src-fd into a BinPlan.
+(def- parse-legacy-bin-plan ((src-fd i64) (file-size i64) (src-path str)) -> (res/Result BinPlan str) (!fs-ro !try)
+  (let ((hdr-sz (if (fx< file-size (max-legacy-hdr-bytes)) file-size (max-legacy-hdr-bytes))))
+    (match (pread-exact src-fd hdr-sz 0)
+      ((res/Err e) (res/Err (cat src-path ": cannot read legacy header: " e)))
+      ((res/Ok buf)
+       (match (core/parse-legacy-bin-header buf src-path)
+         ((res/Err e) (res/Err e))
+         ((res/Ok lp)
+          (match (scan-legacy-storages src-fd (core/legacyplan-keys lp) (core/legacyplan-data-off lp) file-size (map))
+            ((res/Err e) (res/Err (cat src-path ": " e)))
+            ((res/Ok locs)
+             (match (check-legacy-locs (core/legacyplan-specs lp) locs)
+               ((res/Err e) (res/Err (cat src-path ": " e)))
+               ((res/Ok _) (res/Ok (make-binplan (core/legacyplan-specs lp) locs
+                                                 (core/legacyplan-little-endian lp)))))))))))))
+
+;; Dispatches modern PyTorch ZIP/ZIP64 vs legacy 5-pickle PyTorch .bin format by magic header.
+(def- parse-bin-plan ((src-fd i64) (file-size i64) (src-path str)) -> (res/Result BinPlan str) (!fs-ro !try)
+  (if (fx< file-size 4)
+    (res/Err (cat "invalid or truncated checkpoint file: " src-path))
+    (match (pread-exact src-fd 4 0)
+      ((res/Err e) (res/Err (cat "cannot read checkpoint header " src-path ": " e)))
+      ((res/Ok m4)
+       (let ((sig (bytes-u32-at m4 0)))
+         (if (or (fx= sig 67324752) (fx= sig 101010256))
+           (parse-zip-bin-plan src-fd file-size src-path)
+           (parse-legacy-bin-plan src-fd file-size src-path)))))))
+
+;; ---- Bounded-Memory Streaming DEFLATE Decoder (RAM <= 4 MiB, Unlinked Anonymous FD > 4 MiB) ----
+
+;; Empty DecCache constructor.
+(def- empty-dec-cache () -> DecCache
+  (make-deccache (map) 0 (map)))
+
+;; Closes all anonymous decoded backing fds stored in DecCache.
+(def- close-dec-fds-loop ((fds (map str i64)) (ks StrList)) -> i64 !fs
+  (if (null ks)
+    0
+    (progn
+      (fd-close (get fds (car ks)))
+      (close-dec-fds-loop fds (cdr ks)))))
+
+;; Releases all open backing fds inside a DecCache.
+(def- close-dec-cache ((dc DecCache)) -> i64 !fs
+  (close-dec-fds-loop (deccache-fds dc) (map-keys (deccache-fds dc))))
+
+;; Formats a DeflateErr into a concise diagnostic string.
+(def- deflate-err-str ((e z/DeflateErr)) -> str
+  (match e
+    ((z/DeflateOutputLimit) "output limit exceeded")
+    ((z/DeflateWorkBudget) "work budget exceeded")
+    ((z/DeflateTrailing) "trailing bytes after stream")
+    ((z/DeflateCorrupt msg) msg)))
+
+;; Safe work budget for inflating comp -> uncomp bytes via inflate_stream (clamped to 60-bit fixnum).
+(def- inflate-work-budget ((comp i64) (uncomp i64)) -> i64
+  (let ((w (+ (+ (* uncomp 4) (* comp 8)) 131072)))
+    (cond
+      ((> w 1152921504606846975) 1152921504606846975)
+      ((fixnump w) w)
+      (t 1152921504606846975))))
+
+;; Streams DEFLATE chunk into !strbuf (dst-fd < 0) or open anonymous fd (dst-fd >= 0), verifying size, EOF, and CRC-32.
+(def- inflate-chunk-loop ((src-fd i64) (nsc-off i64) (end-off i64)
+                          (sc-chunk str) (coff i64) (clen i64)
+                          (dst-fd i64) (out-off i64) (uncomp i64)
+                          (crc i64) (want-crc i64) (has-crc bool) (skey-s str)
+                          (st inf/InflateStream) (sb !strbuf))
+  -> (res/Result str str) (!fs !fs-ro !try)
+  (let (((s1 inf/InflateStream) (inf/inflate-stream-step! st sc-chunk coff 65536)))
+    (match (inf/inflate-stream-out s1)
+      ((res/Err derr) (res/Err (cat "inflate failed for storage '" skey-s "': " (deflate-err-str derr))))
+      ((res/Ok step)
+       (match step
+         ((inf/InflateStep out-bytes consumed done)
+          (let ((olen (len out-bytes)))
+            (if (fx> olen (fx- uncomp out-off))
+              (res/Err (cat "inflated size exceeds declared length for storage '" skey-s "'"))
+              (let ((wres (if (and (fx>= dst-fd 0) (fx> olen 0))
+                            (pwrite-all dst-fd out-bytes out-off)
+                            (res/Ok t))))
+                (match wres
+                  ((res/Err e) (res/Err (cat "cannot write decoded storage '" skey-s "': " e)))
+                  ((res/Ok _)
+                   (let* (((sb1 !strbuf) (if (and (fx< dst-fd 0) (fx> olen 0))
+                                           (strbuf-push-str! sb out-bytes)
+                                           sb))
+                          (noff (fx+ out-off olen))
+                          (ncrc (if (fx= olen 0) crc (z/crc32-update crc out-bytes)))
+                          (ncoff (fx+ coff consumed)))
+                     (cond
+                       (done
+                        (let ((rem-bytes (fx+ (len (inf/inflate-stream-tail s1))
+                                              (fx+ (fx- clen ncoff) (fx- end-off nsc-off)))))
+                          (cond
+                            ((not (fx= rem-bytes 0))
+                             (res/Err (cat "trailing bytes in DEFLATE stream for storage '" skey-s "'")))
+                            ((not (fx= noff uncomp))
+                             (res/Err (cat "inflated size mismatch for storage '" skey-s "'")))
+                            ((and has-crc (not (fx= ncrc want-crc)))
+                             (res/Err (cat "CRC-32 mismatch for deflated storage '" skey-s "'")))
+                            (t (res/Ok (if (fx< dst-fd 0) (strbuf-to-str sb1) ""))))))
+                       ((and (fx>= ncoff clen) (fx= olen 0))
+                        (inflate-file-loop src-fd nsc-off end-off dst-fd noff uncomp
+                                           ncrc want-crc has-crc skey-s s1 sb1))
+                       ((and (fx= consumed 0) (fx= olen 0))
+                        (res/Err (cat "inflate made no progress for storage '" skey-s "'")))
+                       ((fx< ncoff clen)
+                        (inflate-chunk-loop src-fd nsc-off end-off sc-chunk ncoff clen
+                                            dst-fd noff uncomp ncrc want-crc has-crc skey-s s1 sb1))
+                       (t
+                        (inflate-chunk-loop src-fd nsc-off end-off "" 0 0
+                                            dst-fd noff uncomp ncrc want-crc has-crc skey-s s1 sb1)))))))))))))))
+
+;; Reads the next 64 KiB compressed chunk from src-fd[sc-off..end-off) and feeds inflate-chunk-loop.
+(def- inflate-file-loop ((src-fd i64) (sc-off i64) (end-off i64)
+                         (dst-fd i64) (out-off i64) (uncomp i64)
+                         (crc i64) (want-crc i64) (has-crc bool) (skey-s str)
+                         (st inf/InflateStream) (sb !strbuf))
+  -> (res/Result str str) (!fs !fs-ro !try)
+  (if (fx>= sc-off end-off)
+    (res/Err (cat "truncated DEFLATE stream for storage '" skey-s "'"))
+    (let* ((rem (fx- end-off sc-off))
+           (want (if (fx< rem (deflate-chunk-bytes)) rem (deflate-chunk-bytes))))
+      (match (pread-exact src-fd want sc-off)
+        ((res/Err e) (res/Err (cat "cannot read deflated storage '" skey-s "': " e)))
+        ((res/Ok chunk)
+         (inflate-chunk-loop src-fd (fx+ sc-off want) end-off chunk 0 want
+                             dst-fd out-off uncomp crc want-crc has-crc skey-s st sb))))))
+
+;; Creates an immediately-unlinked anonymous 0600 file descriptor in subfd (zero stray files even on SIGKILL or transient stat/unlink faults).
+(def- open-anon-backing-fd ((g (? Guard)) (subfd i64) (skey-s str)) -> (res/Result i64 str) (!fs !fs-ro !exec !try)
+  (let ((tmp (cat ".convert_dit_dec." (rand-hex-12))))
+    (if (not (guard-pre g subfd tmp))
+      (res/Err (cat "cannot register anonymous decode buffer with guard for storage '" skey-s "'"))
+      (let ((fd (fd-openat subfd tmp 78 384)))
+        (cond
+          ((fx< fd 0)
+           (progn
+             (guard-del g tmp)
+             (res/Err (cat "cannot create anonymous decode buffer for storage '" skey-s "' (" (errno-str fd) ")"))))
+          ((not (guard-bind-ino g tmp fd))
+           (progn
+             (if (cleanup-temp-file subfd tmp fd) (guard-del g tmp) nil)
+             (fd-close fd)
+             (res/Err (cat "cannot bind anonymous decode buffer inode with guard for storage '" skey-s "'"))))
+          (t
+           (let ((s0 (same-file-status subfd tmp fd)))
+             (cond
+               ((fx= s0 1)
+                (let ((urc (fd-unlinkat subfd tmp 0)))
+                  (if (fx= urc 0)
+                    (progn (guard-del g tmp) (res/Ok fd))
+                    (progn
+                      (if (cleanup-temp-file subfd tmp fd) (guard-del g tmp) nil)
+                      (fd-close fd)
+                      (res/Err (cat "cannot unlink anonymous decode buffer for storage '" skey-s "' (" (errno-str urc) ")"))))))
+               ((fx= s0 -1)
+                (if (cleanup-temp-file subfd tmp fd) (guard-del g tmp) nil)
+                (fd-close fd)
+                (res/Err (cat "cannot verify anonymous decode buffer for storage '" skey-s "'")))
+               (t
+                (fd-close fd)
+                (res/Err (cat "anonymous decode buffer replaced unexpectedly for storage '" skey-s "'")))))))))))
+
+;; Decodes all unique DEFLATE (method 8) storages once into DecCache (small in RAM, > 4 MiB in unlinked anonymous fds).
+(def- build-deflate-cache-loop ((g (? Guard)) (subfd i64) (src-fd i64) (keys StrList)
+                                (locs (map str StorageLoc)) (dc DecCache))
+  -> (res/Result DecCache str) (!fs !fs-ro !exec !try)
+  (if (null keys)
+    (res/Ok dc)
+    (let* ((k (car keys))
+           (loc (get locs k)))
+      (if (not (fx= (storageloc-method loc) 8))
+        (build-deflate-cache-loop g subfd src-fd (cdr keys) locs dc)
+        (let* ((skey-s (core/sanitize-diag-str k))
+               (comp (storageloc-comp-size loc))
+               (uncomp (storageloc-uncomp-size loc))
+               (data-off (storageloc-data-off loc))
+               (end-off (fx+ data-off comp))
+               (use-mem (and (fx<= uncomp (max-deflate-mem-one))
+                             (fx<= (fx+ (deccache-mem-bytes dc) uncomp) (max-deflate-mem-tot))))
+               (budget (inflate-work-budget comp uncomp)))
+          (if use-mem
+            (match (inflate-file-loop src-fd data-off end-off -1 0 uncomp 0
+                                      (storageloc-crc32 loc) (storageloc-has-crc loc) skey-s
+                                      (inf/inflate-stream-new uncomp budget 256) (strbuf-new uncomp))
+              ((res/Err e) (progn (close-dec-cache dc) (res/Err e)))
+              ((res/Ok plain)
+               (build-deflate-cache-loop g subfd src-fd (cdr keys) locs
+                 (make-deccache (put (deccache-mem dc) k plain)
+                                (fx+ (deccache-mem-bytes dc) uncomp)
+                                (deccache-fds dc)))))
+            (match (limit-fits-new? uncomp)
+              ((res/Err e) (progn (close-dec-cache dc) (res/Err e)))
+              ((res/Ok _)
+               (match (open-anon-backing-fd g subfd skey-s)
+                 ((res/Err e) (progn (close-dec-cache dc) (res/Err e)))
+                 ((res/Ok dec-fd)
+                  (match (inflate-file-loop src-fd data-off end-off dec-fd 0 uncomp 0
+                                            (storageloc-crc32 loc) (storageloc-has-crc loc) skey-s
+                                            (inf/inflate-stream-new uncomp budget 256) (strbuf-new 0))
+                    ((res/Err e)
+                     (fd-close dec-fd)
+                     (close-dec-cache dc)
+                     (res/Err e))
+                    ((res/Ok _empty)
+                     (build-deflate-cache-loop g subfd src-fd (cdr keys) locs
+                       (make-deccache (deccache-mem dc) (deccache-mem-bytes dc)
+                                      (put (deccache-fds dc) k dec-fd)))))))))))))))
+
+;; ---- Streaming Tensor Payload Copy, CRC-32 Verification & Bounded Readback ----
+
+;; Streams CRC-32 over src-fd[off..end) in bounded 1 MiB chunks.
+(def- crc32-fd-loop ((src-fd i64) (off i64) (end i64) (crc i64)) -> (res/Result i64 str) (!fs-ro !try)
+  (if (fx>= off end)
+    (res/Ok crc)
+    (let* ((rem (fx- end off))
+           (want (if (fx< rem (io-chunk-bytes)) rem (io-chunk-bytes))))
+      (match (pread-exact src-fd want off)
+        ((res/Err e) (res/Err e))
+        ((res/Ok chunk) (crc32-fd-loop src-fd (fx+ off want) end (z/crc32-update crc chunk)))))))
+
+;; Verifies IEEE CRC-32 of every unique STORED ZIP storage entry in streaming constant memory.
+(def- verify-zip-storages-crc ((src-fd i64) (keys StrList) (locs (map str StorageLoc)))
+  -> (res/Result bool str) (!fs-ro !try)
+  (if (null keys)
+    (res/Ok t)
+    (let* ((k (car keys))
+           (loc (get locs k)))
+      (if (or (not (storageloc-has-crc loc)) (not (fx= (storageloc-method loc) 0)))
+        (verify-zip-storages-crc src-fd (cdr keys) locs)
+        (match (crc32-fd-loop src-fd (storageloc-data-off loc)
+                              (fx+ (storageloc-data-off loc) (storageloc-comp-size loc)) 0)
+          ((res/Err e) (res/Err (cat "cannot verify CRC-32 of storage '" (core/sanitize-diag-str k) "': " e)))
+          ((res/Ok got)
+           (if (fx= got (storageloc-crc32 loc))
+             (verify-zip-storages-crc src-fd (cdr keys) locs)
+             (res/Err (cat "zip CRC-32 mismatch for storage '" (core/sanitize-diag-str k) "'")))))))))
+
+;; Extends a coalesced sorted gather run starting at k with element s0 up to gap <= 16 and <= 1 MiB.
+(def- extend-gather-run ((gp core/GatherPlan) (k i64) (n i64) (s0 i64) (prev i64)) -> i64
+  (if (fx>= k n)
+    k
+    (let ((cur (core/gather-src-at gp k)))
+      (if (and (fx<= (fx- cur prev) (gather-max-gap))
+               (fx<= (fx* (fx+ (fx- cur s0) 1) 4) (io-chunk-bytes)))
+        (extend-gather-run gp (fx+ k 1) n s0 cur)
+        k))))
+
+;; Materializes all coalesced runs of GatherPlan from data-fd at base-off into !u8-vec out.
+(def- gather-runs-loop ((data-fd i64) (base-off i64) (gp core/GatherPlan)
+                        (k i64) (n i64) (is-le bool) (out !u8-vec))
+  -> (res/Result str str) (!fs-ro !try)
+  (if (fx>= k n)
+    (res/Ok (bytes-from-tvec out 0 (fx* n 4)))
+    (let* ((s0 (core/gather-src-at gp k))
+           (k-end (extend-gather-run gp (fx+ k 1) n s0 s0))
+           (s1 (core/gather-src-at gp (fx- k-end 1)))
+           (run-bytes (fx* (fx+ (fx- s1 s0) 1) 4)))
+      (match (pread-exact data-fd run-bytes (fx+ base-off (fx* s0 4)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok raw)
+         (gather-runs-loop data-fd base-off gp k-end n is-le
+                           (core/scatter-f32-run out raw s0 gp k k-end is-le)))))))
+
+;; Materializes flat contiguous little-endian F32 chunk [elem-i .. elem-i + ec) from seekable data-fd.
+(def- materialize-gather-chunk ((data-fd i64) (base-off i64) (sp core/TensorSpec)
+                                (elem-i i64) (ec i64) (is-le bool))
+  -> (res/Result str str) (!fs-ro !try)
+  (let ((gp (core/build-strided-gather-plan sp elem-i ec)))
+    (gather-runs-loop data-fd base-off gp 0 ec is-le (u8-vec-make (fx* ec 4) 0))))
+
+;; Streams one contiguous slice from data-fd[src-off..src-off+rem) into tmp-fd[dst-off..), updating SHA-256.
+(def- stream-contig-write ((data-fd i64) (src-off i64) (tmp-fd i64) (dst-off i64) (rem i64)
+                           (is-le bool) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs !fs-ro !try)
+  (if (fx<= rem 0)
+    (res/Ok (cons dst-off sha))
+    (let* ((want (if (fx< rem (io-chunk-bytes)) rem (io-chunk-bytes))))
+      (match (pread-exact data-fd want src-off)
+        ((res/Err e) (res/Err e))
+        ((res/Ok raw)
+         (let ((chunk (if is-le raw (core/bswap32-chunk raw))))
+           (match (pwrite-all tmp-fd chunk dst-off)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (match (cs/sha256-stream-update sha chunk)
+                ((res/Err e) (res/Err e))
+                ((res/Ok sha1)
+                 (stream-contig-write data-fd (fx+ src-off want) tmp-fd (fx+ dst-off want)
+                                      (fx- rem want) is-le sha1)))))))))))
+
+;; Writes a strided tensor from in-memory decoded storage in bounded 1 MiB (262144 F32 elements) chunks.
+(def- stream-mem-strided-write ((raw str) (sp core/TensorSpec) (elem-i i64) (numel i64)
+                                (tmp-fd i64) (dst-off i64) (is-le bool) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs !fs-ro !try)
+  (if (fx>= elem-i numel)
+    (res/Ok (cons dst-off sha))
+    (let* ((rem-e (fx- numel elem-i))
+           (ec (if (fx< rem-e 262144) rem-e 262144))
+           (chunk (core/extract-strided-f32-chunk raw sp elem-i ec is-le)))
+      (match (pwrite-all tmp-fd chunk dst-off)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (cs/sha256-stream-update sha chunk)
+           ((res/Err e) (res/Err e))
+           ((res/Ok sha1)
+            (stream-mem-strided-write raw sp (fx+ elem-i ec) numel tmp-fd
+                                      (fx+ dst-off (len chunk)) is-le sha1))))))))
+
+;; Streams outer contiguous runs (when collapsed inner run is >= 4 KiB or few slices) from data-fd into tmp-fd.
+(def- stream-outer-runs-write ((data-fd i64) (base-off i64) (osh (list i64)) (ost (list i64))
+                               (soff i64) (run-bytes i64) (si i64) (nslices i64)
+                               (tmp-fd i64) (dst-off i64) (is-le bool) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs !fs-ro !try)
+  (if (fx>= si nslices)
+    (res/Ok (cons dst-off sha))
+    (let ((eoff (core/outer-slice-offset si osh ost soff)))
+      (match (stream-contig-write data-fd (fx+ base-off (fx* eoff 4)) tmp-fd dst-off run-bytes is-le sha)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pair)
+         (stream-outer-runs-write data-fd base-off osh ost soff run-bytes (fx+ si 1) nslices
+                                  tmp-fd (car pair) is-le (cdr pair)))))))
+
+;; Streams general strided/transposed/sparse tensor from seekable data-fd using coalesced sorted GatherPlans.
+(def- stream-gather-write ((data-fd i64) (base-off i64) (sp core/TensorSpec) (elem-i i64) (numel i64)
+                           (tmp-fd i64) (dst-off i64) (is-le bool) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs !fs-ro !try)
+  (if (fx>= elem-i numel)
+    (res/Ok (cons dst-off sha))
+    (let* ((rem-e (fx- numel elem-i))
+           (ec (if (fx< rem-e 262144) rem-e 262144)))
+      (match (materialize-gather-chunk data-fd base-off sp elem-i ec is-le)
+        ((res/Err e) (res/Err e))
+        ((res/Ok chunk)
+         (match (pwrite-all tmp-fd chunk dst-off)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (cs/sha256-stream-update sha chunk)
+              ((res/Err e) (res/Err e))
+              ((res/Ok sha1)
+               (stream-gather-write data-fd base-off sp (fx+ elem-i ec) numel tmp-fd
+                                    (fx+ dst-off (len chunk)) is-le sha1))))))))))
+
+;; Streams one non-empty tensor from seekable (data-fd, base-off) into tmp-fd in bounded RAM (no 60 MiB cap).
+(def- write-tensor-from-fd ((data-fd i64) (base-off i64) (sp core/TensorSpec)
+                            (tmp-fd i64) (dst-off i64) (is-le bool) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs !fs-ro !try)
+  (if (core/tensorspec-contiguous sp)
+    (stream-contig-write data-fd (fx+ base-off (fx* (core/tensorspec-storage-offset sp) 4))
+                         tmp-fd dst-off (core/tensorspec-nbytes sp) is-le sha)
+    (let* ((ct (core/collapse-contig-tail (core/tensorspec-shape sp) (core/tensorspec-stride sp)))
+           (osh (at ct 0))
+           (ost (at ct 1))
+           (run-elems (at ct 2))
+           (nslices (core/outer-slice-count osh)))
+      (if (and (fx> run-elems 1) (or (fx>= run-elems 1024) (fx<= nslices 64)))
+        (stream-outer-runs-write data-fd base-off osh ost (core/tensorspec-storage-offset sp)
+                                 (fx* run-elems 4) 0 nslices tmp-fd dst-off is-le sha)
+        (stream-gather-write data-fd base-off sp 0 (core/tensorspec-numel sp) tmp-fd dst-off is-le sha)))))
+
+;; Streams all sorted tensors of plan into tmp-fd starting at dst-off, returning final (dst-off . sha).
+(def- write-all-tensors ((src-fd i64) (dc DecCache) (specs (list core/TensorSpec)) (locs (map str StorageLoc))
+                         (is-le bool) (tmp-fd i64) (dst-off i64) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs !fs-ro !try)
+  (if (null specs)
+    (res/Ok (cons dst-off sha))
+    (let* ((sp (car specs))
+           (nb (core/tensorspec-nbytes sp)))
+      (if (fx= nb 0)
+        (write-all-tensors src-fd dc (cdr specs) locs is-le tmp-fd dst-off sha)
+        (let* ((skey (core/tensorspec-storage-key sp))
+               (loc (get locs skey))
+               (res1 (cond
+                       ((has (deccache-mem dc) skey)
+                        (stream-mem-strided-write (get (deccache-mem dc) skey) sp 0 (core/tensorspec-numel sp)
+                                                  tmp-fd dst-off is-le sha))
+                       ((has (deccache-fds dc) skey)
+                        (write-tensor-from-fd (get (deccache-fds dc) skey) 0 sp tmp-fd dst-off is-le sha))
+                       (t
+                        (write-tensor-from-fd src-fd (storageloc-data-off loc) sp tmp-fd dst-off is-le sha)))))
+          (match res1
+            ((res/Err e) (res/Err e))
+            ((res/Ok pair) (write-all-tensors src-fd dc (cdr specs) locs is-le tmp-fd (car pair) (cdr pair)))))))))
+
+;; Verifies contiguous slice on tmp-fd[dst-off..dst-off+rem) against data-fd in bounded 1 MiB chunks.
+(def- readback-contig-tensor ((data-fd i64) (src-off i64) (tmp-fd i64) (dst-off i64) (rem i64)
+                              (is-le bool) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs-ro !try)
+  (if (fx<= rem 0)
+    (res/Ok (cons dst-off sha))
+    (let ((want (if (fx< rem (io-chunk-bytes)) rem (io-chunk-bytes))))
+      (match (pread-exact data-fd want src-off)
+        ((res/Err e) (res/Err (cat "source reread failed during readback: " e)))
+        ((res/Ok raw)
+         (let ((expect (if is-le raw (core/bswap32-chunk raw))))
+           (match (rio/try-result (lambda () -> str (fd-pread tmp-fd want dst-off)))
+             ((res/Err e) (res/Err (cat "temp file readback failed: " e)))
+             ((res/Ok rb)
+              (if (and (stringp rb) (fx= (len rb) want) (equal rb expect))
+                (match (cs/sha256-stream-update sha rb)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok sha1)
+                   (readback-contig-tensor data-fd (fx+ src-off want) tmp-fd (fx+ dst-off want)
+                                           (fx- rem want) is-le sha1)))
+                (res/Err "temp file readback verification failed"))))))))))
+
+;; Verifies strided tensor bytes on tmp-fd against in-memory decoded storage in 1 MiB chunks.
+(def- readback-mem-strided ((raw str) (sp core/TensorSpec) (elem-i i64) (numel i64)
+                            (tmp-fd i64) (dst-off i64) (is-le bool) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs-ro !try)
+  (if (fx>= elem-i numel)
+    (res/Ok (cons dst-off sha))
+    (let* ((rem-e (fx- numel elem-i))
+           (ec (if (fx< rem-e 262144) rem-e 262144))
+           (expect (core/extract-strided-f32-chunk raw sp elem-i ec is-le))
+           (want (len expect)))
+      (match (rio/try-result (lambda () -> str (fd-pread tmp-fd want dst-off)))
+        ((res/Err e) (res/Err (cat "temp file readback failed: " e)))
+        ((res/Ok rb)
+         (if (and (stringp rb) (fx= (len rb) want) (equal rb expect))
+           (match (cs/sha256-stream-update sha rb)
+             ((res/Err e) (res/Err e))
+             ((res/Ok sha1)
+              (readback-mem-strided raw sp (fx+ elem-i ec) numel tmp-fd
+                                    (fx+ dst-off want) is-le sha1)))
+           (res/Err "temp file readback verification failed")))))))
+
+;; Verifies outer contiguous runs on tmp-fd against seekable data-fd.
+(def- readback-outer-runs ((data-fd i64) (base-off i64) (osh (list i64)) (ost (list i64))
+                           (soff i64) (run-bytes i64) (si i64) (nslices i64)
+                           (tmp-fd i64) (dst-off i64) (is-le bool) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs-ro !try)
+  (if (fx>= si nslices)
+    (res/Ok (cons dst-off sha))
+    (let ((eoff (core/outer-slice-offset si osh ost soff)))
+      (match (readback-contig-tensor data-fd (fx+ base-off (fx* eoff 4)) tmp-fd dst-off run-bytes is-le sha)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pair)
+         (readback-outer-runs data-fd base-off osh ost soff run-bytes (fx+ si 1) nslices
+                              tmp-fd (car pair) is-le (cdr pair)))))))
+
+;; Verifies general strided/transposed tensor on tmp-fd against coalesced GatherPlan chunks from data-fd.
+(def- readback-gather-tensor ((data-fd i64) (base-off i64) (sp core/TensorSpec) (elem-i i64) (numel i64)
+                              (tmp-fd i64) (dst-off i64) (is-le bool) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs-ro !try)
+  (if (fx>= elem-i numel)
+    (res/Ok (cons dst-off sha))
+    (let* ((rem-e (fx- numel elem-i))
+           (ec (if (fx< rem-e 262144) rem-e 262144)))
+      (match (materialize-gather-chunk data-fd base-off sp elem-i ec is-le)
+        ((res/Err e) (res/Err (cat "source reread failed during readback: " e)))
+        ((res/Ok expect)
+         (let ((want (len expect)))
+           (match (rio/try-result (lambda () -> str (fd-pread tmp-fd want dst-off)))
+             ((res/Err e) (res/Err (cat "temp file readback failed: " e)))
+             ((res/Ok rb)
+              (if (and (stringp rb) (fx= (len rb) want) (equal rb expect))
+                (match (cs/sha256-stream-update sha rb)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok sha1)
+                   (readback-gather-tensor data-fd base-off sp (fx+ elem-i ec) numel tmp-fd
+                                           (fx+ dst-off want) is-le sha1)))
+                (res/Err "temp file readback verification failed"))))))))))
+
+;; Verifies one non-empty tensor on tmp-fd against seekable (data-fd, base-off).
+(def- readback-tensor-from-fd ((data-fd i64) (base-off i64) (sp core/TensorSpec)
+                               (tmp-fd i64) (dst-off i64) (is-le bool) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs-ro !try)
+  (if (core/tensorspec-contiguous sp)
+    (readback-contig-tensor data-fd (fx+ base-off (fx* (core/tensorspec-storage-offset sp) 4))
+                            tmp-fd dst-off (core/tensorspec-nbytes sp) is-le sha)
+    (let* ((ct (core/collapse-contig-tail (core/tensorspec-shape sp) (core/tensorspec-stride sp)))
+           (osh (at ct 0))
+           (ost (at ct 1))
+           (run-elems (at ct 2))
+           (nslices (core/outer-slice-count osh)))
+      (if (and (fx> run-elems 1) (or (fx>= run-elems 1024) (fx<= nslices 64)))
+        (readback-outer-runs data-fd base-off osh ost (core/tensorspec-storage-offset sp)
+                             (fx* run-elems 4) 0 nslices tmp-fd dst-off is-le sha)
+        (readback-gather-tensor data-fd base-off sp 0 (core/tensorspec-numel sp) tmp-fd dst-off is-le sha)))))
+
+;; Verifies all tensor payload chunks on tmp-fd byte-for-byte in bounded 1 MiB chunks.
+(def- readback-all-tensors ((src-fd i64) (dc DecCache) (specs (list core/TensorSpec)) (locs (map str StorageLoc))
+                            (is-le bool) (tmp-fd i64) (dst-off i64) (sha cs/Sha256Stream))
+  -> (res/Result (pair i64 cs/Sha256Stream) str) (!fs-ro !try)
+  (if (null specs)
+    (res/Ok (cons dst-off sha))
+    (let* ((sp (car specs))
+           (nb (core/tensorspec-nbytes sp)))
+      (if (fx= nb 0)
+        (readback-all-tensors src-fd dc (cdr specs) locs is-le tmp-fd dst-off sha)
+        (let* ((skey (core/tensorspec-storage-key sp))
+               (loc (get locs skey))
+               (res1 (cond
+                       ((has (deccache-mem dc) skey)
+                        (readback-mem-strided (get (deccache-mem dc) skey) sp 0 (core/tensorspec-numel sp)
+                                              tmp-fd dst-off is-le sha))
+                       ((has (deccache-fds dc) skey)
+                        (readback-tensor-from-fd (get (deccache-fds dc) skey) 0 sp tmp-fd dst-off is-le sha))
+                       (t
+                        (readback-tensor-from-fd src-fd (storageloc-data-off loc) sp tmp-fd dst-off is-le sha)))))
+          (match res1
+            ((res/Err e) (res/Err e))
+            ((res/Ok pair) (readback-all-tensors src-fd dc (cdr specs) locs is-le tmp-fd (car pair) (cdr pair)))))))))
+
+;; Verifies hdr[off..n) on tmp-fd in bounded 1 MiB chunks and updates readback SHA-256.
+(def- readback-hdr-loop ((tmp-fd i64) (hdr str) (off i64) (n i64) (sha cs/Sha256Stream))
+  -> (res/Result cs/Sha256Stream str) (!fs-ro !try)
+  (if (fx>= off n)
+    (res/Ok sha)
+    (let* ((rem (fx- n off))
+           (want (if (fx< rem (io-chunk-bytes)) rem (io-chunk-bytes))))
+      (match (rio/try-result (lambda () -> str (fd-pread tmp-fd want off)))
+        ((res/Err e) (res/Err (cat "temp file readback failed: " e)))
+        ((res/Ok rb)
+         (if (and (stringp rb) (fx= (len rb) want) (string-eq-at hdr off rb))
+           (match (cs/sha256-stream-update sha rb)
+             ((res/Err e) (res/Err e))
+             ((res/Ok sha1) (readback-hdr-loop tmp-fd hdr (fx+ off want) n sha1)))
+           (res/Err "temp file readback verification failed")))))))
+
+;; Verifies the entire staged .safetensors temp file (header + every tensor chunk + EOF + SHA-256) before renameat2.
+(def- verify-safetensors-readback ((src-fd i64) (dc DecCache) (plan BinPlan) (hdr str) (tmp-fd i64)
+                                   (total-out i64) (want-sha str))
+  -> (res/Result bool str) (!fs-ro !try)
+  (match (readback-hdr-loop tmp-fd hdr 0 (len hdr) (cs/sha256-stream-init))
+    ((res/Err e) (res/Err e))
+    ((res/Ok sha1)
+     (match (readback-all-tensors src-fd dc (binplan-specs plan) (binplan-locs plan)
+                                  (binplan-little-endian plan) tmp-fd (len hdr) sha1)
+       ((res/Err e) (res/Err e))
+       ((res/Ok pair)
+        (if (not (fx= (car pair) total-out))
+          (res/Err "temp file readback length mismatch")
+          ;; Probe +1 byte past total-out to confirm exact EOF with no trailing garbage.
+          (match (rio/try-result (lambda () -> str (fd-pread tmp-fd 1 total-out)))
+            ((res/Err e) (res/Err (cat "temp file readback failed: " e)))
+            ((res/Ok eof-b)
+             (let ((rb-sha (crypto/hex-encode (cs/sha256-stream-final (cdr pair)))))
+               (if (and (stringp eof-b) (fx= (len eof-b) 0) (equal rb-sha want-sha))
+                 (res/Ok t)
+                 (res/Err "temp file readback verification failed")))))))))))
+
+;; ---- Two-Phase Model Preparation, Staging & Deferred --remove-old-bf16 ----
+
+;; Phase 1a: Hashes open src-fd, enforces SHA-256 pin, parses ZIP/legacy plan, checks STORED CRCs, encodes header & checks RLIMIT_FSIZE.
+(def- prepare-model ((src-fd i64) (st0 (vec i64)) (src-path str) (dst-path str) (expected-sha (? str)))
+  -> (res/Result PreparedModel str) (!fs-ro !try)
+  (match (hash-open-file src-fd st0 src-path)
+    ((res/Err e) (res/Err e))
+    ((res/Ok in-sha)
+     (if (and (not (null expected-sha)) (not (equal in-sha expected-sha)))
+       (res/Err (cat "SHA-256 mismatch for " src-path ": got " in-sha ", expected " expected-sha))
+       (match (parse-bin-plan src-fd (at st0 4) src-path)
+         ((res/Err e) (res/Err e))
+         ((res/Ok plan)
+          (match (verify-zip-storages-crc src-fd (map-keys (binplan-locs plan)) (binplan-locs plan))
+            ((res/Err e) (res/Err (cat src-path ": " e)))
+            ((res/Ok _)
+             (match (core/encode-safetensors-header (binplan-specs plan) in-sha)
+               ((res/Err e) (res/Err e))
+               ((res/Ok hdr)
+                (let ((tot (+ (len hdr) (core/total-payload-bytes (binplan-specs plan)))))
+                  (if (> tot 1152921504606846975)
+                    (res/Err (cat "safetensors output size exceeds 60-bit offset limit: " dst-path))
+                    (match (limit-fits-new? tot)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok _)
+                       (res/Ok (make-preparedmodel src-path dst-path in-sha st0 plan hdr
+                                 (if (fixnump tot) tot 0)))))))))))))))))
+
+;; Phase 1b: Decodes any DEFLATE storages, stages .safetensors into 0600 -> fchmod 0644 temp file, fsyncs & verifies readback.
+;; Returns an open StagedFile ready for atomic commit (caller must release-staged in unwind-protect).
+(def- stage-prepared-model ((g (? Guard)) (subfd i64) (src-fd i64) (pm PreparedModel) (dst-leaf str))
+  -> (res/Result StagedFile str) (!fs !fs-ro !exec !try)
+  (let ((plan (preparedmodel-plan pm))
+        (hdr (preparedmodel-hdr pm))
+        (st0 (preparedmodel-st0 pm))
+        (total-out (preparedmodel-total-out pm))
+        (dst-path (preparedmodel-dst-path pm)))
+    (if (not (replaceable-p subfd dst-leaf t))
+      (res/Err (cat "output destination is not a regular non-symlink file: " dst-path))
+      (match (build-deflate-cache-loop g subfd src-fd (map-keys (binplan-locs plan))
+                                       (binplan-locs plan) (empty-dec-cache))
+        ((res/Err e) (res/Err (cat (preparedmodel-src-path pm) ": " e)))
+        ((res/Ok dc)
+         (unwind-protect
+           (let ((tmp (cat ".convert_dit." (rand-hex-12))))
+             (if (not (guard-pre g subfd tmp))
+               (res/Err (cat "cannot register temporary file with guard for " dst-path))
+               (let ((tmp-fd (fd-openat subfd tmp 78 384)))
+                 (if (fx< tmp-fd 0)
+                   (progn
+                     (guard-del g tmp)
+                     (res/Err (cat "cannot create temporary file for " dst-path " (" (errno-str tmp-fd) ")")))
+                   (let ((stage-res
+                           (match (rio/try-result
+                                    (lambda () -> (res/Result StagedFile str)
+                                      (if (not (guard-bind-ino g tmp tmp-fd))
+                                        (res/Err (cat "cannot bind temporary file inode with guard for " dst-path))
+                                        (match (enforce-mode-0644 tmp-fd)
+                                          ((res/Err e) (res/Err e))
+                                          ((res/Ok _)
+                                           (match (pwrite-all tmp-fd hdr 0)
+                                             ((res/Err e) (res/Err (cat "cannot write temporary output file for " dst-path ": " e)))
+                                             ((res/Ok _)
+                                              (match (cs/sha256-stream-update (cs/sha256-stream-init) hdr)
+                                                ((res/Err e) (res/Err e))
+                                                ((res/Ok sha0)
+                                                 (match (write-all-tensors src-fd dc (binplan-specs plan) (binplan-locs plan)
+                                                                           (binplan-little-endian plan) tmp-fd (len hdr) sha0)
+                                                   ((res/Err e) (res/Err (cat "cannot write tensor payload for " dst-path ": " e)))
+                                                   ((res/Ok pair)
+                                                    (let ((out-sha (crypto/hex-encode (cs/sha256-stream-final (cdr pair)))))
+                                                      (cond
+                                                        ((not (equal (fd-fstat src-fd) st0))
+                                                         (res/Err "source checkpoint changed during conversion"))
+                                                        ((not (fx= (car pair) total-out))
+                                                         (res/Err "safetensors written length mismatch"))
+                                                        ((not (fx= (fd-fdatasync tmp-fd) 0))
+                                                         (res/Err (cat "fdatasync failed for " dst-path)))
+                                                        ((not (fx= (fd-fsync tmp-fd) 0))
+                                                         (res/Err (cat "fsync failed for " dst-path)))
+                                                        (t
+                                                         (match (verify-safetensors-readback src-fd dc plan hdr tmp-fd (car pair) out-sha)
+                                                           ((res/Err e) (res/Err e))
+                                                           ((res/Ok _)
+                                                            (if (not (equal (fd-fstat src-fd) st0))
+                                                              (res/Err "source checkpoint changed during readback")
+                                                              (res/Ok (make-stagedfile subfd tmp tmp-fd dst-leaf dst-path out-sha)))))))))))))))))))
+                             ((res/Err exc) (res/Err exc))
+                             ((res/Ok inner) inner))))
+                     (match stage-res
+                       ((res/Ok sf) (res/Ok sf))
+                       ((res/Err e)
+                        (if (cleanup-temp-file subfd tmp tmp-fd) (guard-del g tmp) nil)
+                        (fd-close tmp-fd)
+                        (res/Err e))))))))
+           (close-dec-cache dc)))))))
+
+;; ---- Safe Preflight & Deferred --remove-old-bf16 ----
+
+;; Preflights one stale BF16 path without deleting it: must be ENOENT or a regular non-symlink file.
+(def- preflight-one-bf16 ((subfd i64) (leaf str) (full-path str)) -> (res/Result bool str) !fs-ro
+  (let ((st (fd-fstatat subfd leaf 1)))
+    (cond
+      ((equal st -2) (res/Ok t))
+      ((not (vecp st)) (res/Err (cat "cannot stat stale file " full-path " (" (errno-str st) ")")))
+      ((not (regular-mode? (at st 3)))
+       (res/Err (cat "refusing to remove non-regular stale path: " full-path)))
+      (t (res/Ok t)))))
+
+;; Preflights all 3 stale BF16 paths before starting any conversion (never deletes anything before commit).
+(def- preflight-old-bf16 ((tr-fd i64) (vae-fd i64) (dit-dir str)) -> (res/Result bool str) !fs-ro
+  (match (preflight-one-bf16 tr-fd "diffusion_pytorch_model.bf16.safetensors"
+                             (core/join-path dit-dir "transformer/diffusion_pytorch_model.bf16.safetensors"))
+    ((res/Err e) (res/Err e))
+    ((res/Ok _)
+     (match (preflight-one-bf16 vae-fd "decoder.bf16.safetensors"
+                                (core/join-path dit-dir "vae/decoder.bf16.safetensors"))
+       ((res/Err e) (res/Err e))
+       ((res/Ok _)
+        (preflight-one-bf16 vae-fd "diffusion_pytorch_model.bf16.safetensors"
+                            (core/join-path dit-dir "vae/diffusion_pytorch_model.bf16.safetensors")))))))
+
+;; Safely unlinks one stale regular non-symlink BF16 file under subfd (ignoring ENOENT, rejecting symlinks/dirs).
+(def- remove-one-bf16 ((subfd i64) (leaf str) (full-path str)) -> (res/Result bool str) (!fs !fs-ro)
+  (let ((st (fd-fstatat subfd leaf 1)))
+    (cond
+      ((equal st -2) (res/Ok t))
+      ((not (vecp st)) (res/Err (cat "cannot stat stale file " full-path " (" (errno-str st) ")")))
+      ((not (regular-mode? (at st 3)))
+       (res/Err (cat "refusing to remove non-regular stale path: " full-path)))
+      (t
+       (let ((rc (fd-unlinkat subfd leaf 0)))
+         (if (or (fx= rc 0) (fx= rc -2))
+           (if (fx= (fd-fsync subfd) 0)
+             (res/Ok t)
+             (res/Err (cat "directory fsync failed after removing " full-path)))
+           (res/Err (cat "cannot remove stale file " full-path " (" (errno-str rc) ")"))))))))
+
+;; Removes stale *.bf16.safetensors regular files inside open transformer and vae descriptors (called ONLY after all commits).
+(def- remove-old-bf16 ((tr-fd i64) (vae-fd i64) (dit-dir str)) -> (res/Result bool str) (!fs !fs-ro)
+  (match (remove-one-bf16 tr-fd "diffusion_pytorch_model.bf16.safetensors"
+                          (core/join-path dit-dir "transformer/diffusion_pytorch_model.bf16.safetensors"))
+    ((res/Err e) (res/Err e))
+    ((res/Ok _)
+     (match (remove-one-bf16 vae-fd "decoder.bf16.safetensors"
+                             (core/join-path dit-dir "vae/decoder.bf16.safetensors"))
+       ((res/Err e) (res/Err e))
+       ((res/Ok _)
+        (remove-one-bf16 vae-fd "diffusion_pytorch_model.bf16.safetensors"
+                         (core/join-path dit-dir "vae/diffusion_pytorch_model.bf16.safetensors")))))))
+
+;; Opens input .bin safely (allowing HuggingFace cache symlinks while rejecting FIFOs/dirs/devices) and returns (fd . stat).
+(def- open-input-bin ((subfd i64) (src-path str)) -> (res/Result (pair i64 (vec i64)) str) (!fs !fs-ro)
+  (let ((fd (fd-openat subfd "diffusion_pytorch_model.bin" (input-read-flags) 0)))
+    (if (fx< fd 0)
+      (res/Err (if (fx= fd -2)
+                 (cat "Missing source checkpoint: " src-path)
+                 (cat "cannot open regular source checkpoint " src-path " (" (errno-str fd) ")")))
+      (let ((st (fd-fstat fd)))
+        (if (and (vecp st) (regular-mode? (at st 3)))
+          (res/Ok (cons fd st))
+          (progn
+            (fd-close fd)
+            (res/Err (cat "source checkpoint is not a regular file: " src-path))))))))
+
+;; Preflights one submodel output directory under guard: dst is replaceable regular non-symlink, dir is writable.
+(def- preflight-submodel-dir ((g (? Guard)) (subfd i64) (dst-path str)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+  (if (not (replaceable-p subfd "diffusion_pytorch_model.safetensors" t))
+    (res/Err (cat "output destination is not a regular non-symlink file: " dst-path))
+    (probe-dir-writable g subfd dst-path)))
+
+;; Resolves os.path.abspath(dit-dir) without calling getcwd when dit-dir is already absolute.
+(def- resolve-dit-abspath ((dit-dir str)) -> (res/Result str str) (!fs-ro !try)
+  (if (and (fx> (len dit-dir) 0) (fx= (byte dit-dir 0) 47))
+    (res/Ok (core/normpath-abs dit-dir))
+    (match (rio/try-result (lambda () -> str (sys-getcwd)))
+      ((res/Err e) (res/Err (cat "cannot determine current working directory: " e)))
+      ((res/Ok wd) (res/Ok (core/normpath-abs (core/join-path wd dit-dir)))))))
+
+;; ---- Top-Level Two-Phase Orchestration & Entrypoint ----
+
+;; Transactionally publishes staged transformer, staged VAE, and optional staged --out-json (strictly last),
+;; rolling back earlier outputs on any rename/fsync failure, then removes replaced backups, runs deferred
+;; --remove-old-bf16, and emits summary JSON to stdout.
+(def- commit-all-and-emit ((st Stdio) (g (? Guard)) (a core/Args) (tr-fd i64) (vae-fd i64)
+                           (tr-sf StagedFile) (vae-sf StagedFile) (json-sf (? StagedFile)) (summary str))
+  -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+  (let ((batch (if (null json-sf) (list tr-sf vae-sf) (list tr-sf vae-sf json-sf))))
+    (match (publish-staged-batch g batch nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok prs)
+       (match (finalize-pub-backups g prs)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (let ((rm-res (if (core/args-remove-old-bf16 a)
+                          (remove-old-bf16 tr-fd vae-fd (core/args-dit-dir a))
+                          (res/Ok t))))
+            (match rm-res
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (if (emit-fd st 1 (cat summary "\n"))
+                 (res/Ok t)
+                 (res/Err "cannot write to standard output")))))))))))
+
+;; Stages optional --out-json (after checking stdout RLIMIT_FSIZE) and commits all outputs atomically.
+(def- stage-json-and-commit ((st Stdio) (g (? Guard)) (a core/Args) (dit-abs str)
+                             (tr-fd i64) (vae-fd i64) (tr-in-fd i64) (vae-in-fd i64)
+                             (tr-pm PreparedModel) (vae-pm PreparedModel)
+                             (tr-sf StagedFile) (vae-sf StagedFile)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((tr-res (core/make-convertresult (preparedmodel-src-path tr-pm) (preparedmodel-in-sha tr-pm)
+                   (preparedmodel-dst-path tr-pm) (stagedfile-out-sha tr-sf)
+                   (length (binplan-specs (preparedmodel-plan tr-pm)))))
+         (vae-res (core/make-convertresult (preparedmodel-src-path vae-pm) (preparedmodel-in-sha vae-pm)
+                    (preparedmodel-dst-path vae-pm) (stagedfile-out-sha vae-sf)
+                    (length (binplan-specs (preparedmodel-plan vae-pm)))))
+         (summary (core/format-summary-json dit-abs tr-res vae-res))
+         (out-json (core/args-out-json a)))
+    (cond
+      ((not (fd-write-admits? 1 (fx+ (len summary) 1)))
+       (res/Err "cannot write to standard output"))
+      ((equal out-json "")
+       (commit-all-and-emit st g a tr-fd vae-fd tr-sf vae-sf nil summary))
+      (t
+       (match (open-or-create-output-parent out-json)
+         ((res/Err e) (res/Err e))
+         ((res/Ok dl)
+          (let ((jdfd (car dl)) (jleaf (cdr dl)))
+            (unwind-protect
+              (if (out-json-collides? jdfd jleaf tr-fd vae-fd tr-in-fd vae-in-fd (core/args-remove-old-bf16 a))
+                (res/Err (cat "--out-json must not collide with checkpoint files: " out-json))
+                (match (stage-str-in-dir g jdfd jleaf out-json summary)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok json-sf)
+                   (unwind-protect
+                     (commit-all-and-emit st g a tr-fd vae-fd tr-sf vae-sf json-sf summary)
+                     (release-staged g json-sf)))))
+              (fd-close jdfd)))))))))
+
+;; Runs guard-covered Phase 0 preflight, two-phase validation/staging, rollback-safe commit, and deferred BF16 cleanup.
+(def- run-with-inputs ((st Stdio) (a core/Args) (dit-abs str) (tr-fd i64) (vae-fd i64)
+                       (tr-in-fd i64) (tr-st0 (vec i64)) (vae-in-fd i64) (vae-st0 (vec i64)))
+  -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((dit-dir (core/args-dit-dir a))
+         (out-json (core/args-out-json a))
+         (tr-src (core/join-path dit-dir "transformer/diffusion_pytorch_model.bin"))
+         (tr-dst (core/join-path dit-dir "transformer/diffusion_pytorch_model.safetensors"))
+         (vae-src (core/join-path dit-dir "vae/diffusion_pytorch_model.bin"))
+         (vae-dst (core/join-path dit-dir "vae/diffusion_pytorch_model.safetensors"))
+         (exp-tr (if (core/args-skip-sha-pin a) nil (core/args-expected-transformer-sha a)))
+         (exp-vae (if (core/args-skip-sha-pin a) nil (core/args-expected-vae-sha a)))
+         (g (start-guard)))
+    ;; Guard runs from Phase 0 through Phase 2 so preflight probes, decode buffers, staging temps, and partial commits are covered.
+    (unwind-protect
+      (match (if (equal out-json "")
+               (res/Ok t)
+               (preflight-out-json g out-json tr-fd vae-fd tr-in-fd vae-in-fd (core/args-remove-old-bf16 a)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (preflight-submodel-dir g tr-fd tr-dst)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (preflight-submodel-dir g vae-fd vae-dst)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (match (if (core/args-remove-old-bf16 a) (preflight-old-bf16 tr-fd vae-fd dit-dir) (res/Ok t))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _)
+                  ;; Phase 1a: Validate BOTH models (SHA-256 pins, ZIP/legacy plans, STORED CRCs, RLIMIT_FSIZE) before writing!
+                  (match (prepare-model tr-in-fd tr-st0 tr-src tr-dst exp-tr)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tr-pm)
+                     (match (prepare-model vae-in-fd vae-st0 vae-src vae-dst exp-vae)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok vae-pm)
+                        ;; Phase 1b & 2: Stage both models + --out-json, then publish transactionally!
+                        (match (stage-prepared-model g tr-fd tr-in-fd tr-pm "diffusion_pytorch_model.safetensors")
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tr-sf)
+                           (unwind-protect
+                             (match (stage-prepared-model g vae-fd vae-in-fd vae-pm "diffusion_pytorch_model.safetensors")
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok vae-sf)
+                                (unwind-protect
+                                  (stage-json-and-commit st g a dit-abs tr-fd vae-fd tr-in-fd vae-in-fd
+                                                         tr-pm vae-pm tr-sf vae-sf)
+                                  (release-staged g vae-sf))))
+                             (release-staged g tr-sf))))))))))))))))
+      (stop-guard g))))
+
+;; Opens both input .bin descriptors (checking --out-json preflight first when possible) and runs submodels.
+(def- run-submodels ((st Stdio) (a core/Args) (dit-abs str) (tr-fd i64) (vae-fd i64))
+  -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((dit-dir (core/args-dit-dir a))
+         (tr-src (core/join-path dit-dir "transformer/diffusion_pytorch_model.bin"))
+         (vae-src (core/join-path dit-dir "vae/diffusion_pytorch_model.bin")))
+    (match (open-input-bin tr-fd tr-src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tr-in)
+       (unwind-protect
+         (match (open-input-bin vae-fd vae-src)
+           ((res/Err e) (res/Err e))
+           ((res/Ok vae-in)
+            (unwind-protect
+              (run-with-inputs st a dit-abs tr-fd vae-fd
+                               (car tr-in) (cdr tr-in) (car vae-in) (cdr vae-in))
+              (fd-close (car vae-in)))))
+         (fd-close (car tr-in)))))))
+
+;; Executes full preflighted conversion, optional --out-json publication, and stdout JSON emission.
+(def- run-inner ((st Stdio) (a core/Args)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+  (if (not (stdio-out-open st))
+    (res/Err "cannot write to standard output")
+    (match (limit-fits-new? 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let ((dit-dir (core/args-dit-dir a)))
+         (match (resolve-dit-abspath dit-dir)
+           ((res/Err e) (res/Err e))
+           ((res/Ok dit-abs)
+            (let ((dit-fd (fd-open dit-dir 512 0)))
+              (if (fx< dit-fd 0)
+                (res/Err (cat "cannot open --dit-dir " dit-dir " (" (errno-str dit-fd) ")"))
+                (unwind-protect
+                  (let ((tr-fd (fd-openat dit-fd "transformer" 576 0)))
+                    (if (fx< tr-fd 0)
+                      (res/Err (cat "cannot open transformer directory in " dit-dir " (" (errno-str tr-fd) ")"))
+                      (unwind-protect
+                        (let ((vae-fd (fd-openat dit-fd "vae" 576 0)))
+                          (if (fx< vae-fd 0)
+                            (res/Err (cat "cannot open vae directory in " dit-dir " (" (errno-str vae-fd) ")"))
+                            (unwind-protect
+                              (run-submodels st a dit-abs tr-fd vae-fd)
+                              (fd-close vae-fd))))
+                        (fd-close tr-fd))))
+                  (fd-close dit-fd)))))))))))
+
+;; Executes run-inner under a top-level exception guard so stderr remains RLIMIT_FSIZE-safe and control-byte sanitized.
+(def- run-guarded ((st Stdio) (a core/Args)) -> i64 (!io !fs !fs-ro !exec !try)
+  (match (rio/try-result (lambda () -> (res/Result bool str) (run-inner st a)))
+    ((res/Err exc) (complain st exc) 1)
+    ((res/Ok inner)
+     (match inner
+       ((res/Ok _) 0)
+       ((res/Err e) (complain st e) 1)))))
+
+;; Entrypoint: dispatch internal pipe-authenticated guard, or pin closed stdio, validate CLI before --help, and run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((argv (cdr (sys-argv))))
+    (if (and (pairp argv) (equal (car argv) "--internal-guard")
+             (pairp (cdr argv)) (null (cdr (cdr argv)))
+             (valid-tok-24? (car (cdr argv)))
+             (pipe-fd-p 0) (pipe-fd-p 1))
+      (guard-main (car (cdr argv)))
+      (let ((st (init-stdio)))
+        (if (null st)
+          1
+          (match (core/parse-args argv)
+            ((core/Bad msg)
+             (emit-fd st 2 (cat (core/usage-text) "\n" (core/script-name) ": error: "
+                                (core/sanitize-stderr-msg msg) "\n"))
+             2)
+            ((core/Help)
+             (cond
+               ((not (stdio-out-open st))
+                (progn (complain st "cannot write to standard output") 1))
+               ((emit-fd st 1 (cat (core/help-text) "\n")) 0)
+               (t (progn (complain st "cannot write to standard output") 1))))
+            ((core/Run a) (run-guarded st a))))))))

@@ -1,0 +1,2613 @@
+;;; bench/ml/diffusion/convert_dit_safetensors_core.aln -- Pure (--caps none) core for convert_dit_safetensors.aln.
+;;;
+;;; Implements:
+;;;   - Pinned upstream SHA-256 digests for facebook/DiT-XL-2-256 transformer and VAE .bin checkpoints
+;;;   - Strict CLI argument and path validation (invalid flags/values/paths fail before --help and before touching disk)
+;;;   - Strict unsigned 64-bit rlim_t /proc/self/limits parser with signed loff_t effective-fsize clamp
+;;;   - Strict single-pass /proc/self/fdinfo/<fd> (32-bit unsigned octal flags) and /proc/self/stat ppid parsers
+;;;   - Streaming-friendly PKZIP / ZIP64 EOCD, Central Directory, and Local File Header parsers/validators
+;;;   - Safe, allowlisted PyTorch weights_only=True Pickle VM (binary Protocols 1..5, modern ZIP and legacy 5-pickle .bin;
+;;;     text Protocol 0 is rejected, matching torch.load(..., weights_only=True))
+;;;   - Contiguous/strided lossless F32 tensor planner, gather-plan builder & chunked extractor (any rank, big/little endian, zero-dim, scalar)
+;;;   - Byte-exact HuggingFace safetensors header encoder (8-byte space-aligned, __metadata__ first, sorted keys)
+;;;   - Byte-exact Python json.dumps(summary, indent=2, sort_keys=True) summary serializer
+;;;
+;;; Compiles cleanly with: --lib-dir lib --caps none --strict-types -O2 --verify-ir
+
+(module convert_dit_safetensors_core
+  (export StrList
+          pinned-transformer-sha256 pinned-vae-sha256 script-name old-bf16-rel-paths old-bf16-leaf-match?
+          ascii-digits? sanitize-diag-str sanitize-stderr-msg bytes-to-hex hex-to-bytes
+          Args make-args args-dit-dir args-expected-transformer-sha args-expected-vae-sha
+          args-skip-sha-pin args-remove-old-bf16 args-out-json
+          Cli Help Bad Run usage-text help-text parse-args
+          validate-dir-path validate-output-path split-output-path join-path normpath-abs
+          parse-fsize-limit effective-fsize parse-fdinfo limit-admits output-admits parse-stat-ppid
+          ZipEocd zipeocd-entries zipeocd-cd-off zipeocd-cd-size zipeocd-eocd-off
+          zipeocd-need-zip64 zipeocd-zip64-off
+          ZipEntry make-zipentry zipentry-name zipentry-method zipentry-gpbf zipentry-crc32
+          zipentry-comp-size zipentry-uncomp-size zipentry-lh-off
+          parse-zip-eocd parse-zip64-eocd parse-zip-cd validate-zip-lfh
+          find-pytorch-archive-prefix parse-byteorder
+          TensorSpec make-tensorspec tensorspec-name tensorspec-storage-key tensorspec-storage-numel
+          tensorspec-storage-offset tensorspec-shape tensorspec-stride tensorspec-numel
+          tensorspec-nbytes tensorspec-contiguous
+          LegacyPlan legacyplan-specs legacyplan-keys legacyplan-little-endian legacyplan-data-off
+          parse-pickle-state-dict parse-legacy-bin-header
+          is-contiguous-p max-storage-index bswap32-chunk extract-strided-f32-chunk
+          collapse-contig-tail outer-slice-count outer-slice-offset
+          GatherPlan gatherplan-pairs gatherplan-count gather-src-at gather-dst-at
+          build-strided-gather-plan scatter-f32-run
+          encode-safetensors-header total-payload-bytes
+          ConvertResult make-convertresult convertresult-source convertresult-source-sha
+          convertresult-output convertresult-output-sha convertresult-num-tensors
+          format-summary-json)
+
+  (import result :as res)
+  (import unicode_utf8 :as u)
+
+  (type StrList (list str))
+
+  ;; ---- Pinned Constants ----
+
+  ;; Pinned SHA-256 of facebook/DiT-XL-2-256 transformer/diffusion_pytorch_model.bin.
+  (def pinned-transformer-sha256 () -> str
+    "e592d64df5a579691e65d2b245641a00bb070b652e2c5ca775cce20a729ce9d9")
+
+  ;; Pinned SHA-256 of facebook/DiT-XL-2-256 vae/diffusion_pytorch_model.bin.
+  (def pinned-vae-sha256 () -> str
+    "4ec99ed96663e2418dba665762930f9eae8884e6b0a223fd53507931e8446eba")
+
+  ;; Script filename printed in CLI usage and error diagnostics.
+  (def script-name () -> str
+    "convert_dit_safetensors.aln")
+
+  ;; Stale BF16 safetensors relative paths removed when --remove-old-bf16 is set.
+  (def old-bf16-rel-paths () -> StrList
+    (list "transformer/diffusion_pytorch_model.bf16.safetensors"
+          "vae/decoder.bf16.safetensors"
+          "vae/diffusion_pytorch_model.bf16.safetensors"))
+
+  ;; True when leaf matches a stale BF16 safetensors filename under transformer (is-tr=t) or vae (is-tr=nil).
+  (def old-bf16-leaf-match? ((is-tr bool) (leaf str)) -> bool
+    (if is-tr
+      (equal leaf "diffusion_pytorch_model.bf16.safetensors")
+      (or (equal leaf "decoder.bf16.safetensors")
+          (equal leaf "diffusion_pytorch_model.bf16.safetensors"))))
+
+  ;; Maximum signed 61-bit fixnum (2^60 - 1) used for overflow-safe offset checks.
+  (def- max-fx () -> i64
+    1152921504606846975)
+
+  ;; ---- Hex & Diagnostic Control-Byte Sanitization ----
+
+  ;; Lowercase hex nibble byte for v in [0..15].
+  (def- hex-nib ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Decodes one ASCII hex digit into 0..15, or -1 if invalid.
+  (def- unhex-nib ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Encodes raw bytes as lowercase hex in O(N).
+  (def- bytes-to-hex-loop ((raw str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let* ((b (byte raw i))
+             ((o1 !strbuf) (strbuf-push-byte! out (hex-nib (fxshr b 4))))
+             ((o2 !strbuf) (strbuf-push-byte! o1 (hex-nib (fxand b 15)))))
+        (bytes-to-hex-loop raw (fx+ i 1) n o2))))
+
+  ;; Encodes raw bytes into lowercase hex string.
+  (def bytes-to-hex ((raw str)) -> str
+    (bytes-to-hex-loop raw 0 (len raw) (strbuf-new (fx* (len raw) 2))))
+
+  ;; Decodes lowercase/uppercase hex string into raw bytes in O(N), or Err on odd/non-hex input.
+  (def- hex-to-bytes-loop ((h str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str out))
+      (let ((hi (unhex-nib (byte h i)))
+            (lo (unhex-nib (byte h (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          (res/Err "invalid hex digit")
+          (hex-to-bytes-loop h (fx+ i 2) n (strbuf-push-byte! out (fxor (fxshl hi 4) lo)))))))
+
+  ;; Decodes a hex string into raw bytes.
+  (def hex-to-bytes ((h str)) -> (res/Result str str)
+    (let ((n (len h)))
+      (if (not (fx= (fxand n 1) 0))
+        (res/Err "odd hex length")
+        (hex-to-bytes-loop h 0 n (strbuf-new (fxshr n 1))))))
+
+  ;; Appends escaped control or raw invalid byte to out: \n, \r, \t, or \xHH.
+  (def- push-ctrl-esc ((out !strbuf) (b i64)) -> !strbuf
+    (case b
+      (10 (strbuf-push-str! out "\\n"))
+      (13 (strbuf-push-str! out "\\r"))
+      (9 (strbuf-push-str! out "\\t"))
+      (else
+       (let* (((o1 !strbuf) (strbuf-push-str! out "\\x"))
+              ((o2 !strbuf) (strbuf-push-byte! o1 (hex-nib (fxshr (fxand b 255) 4)))))
+         (strbuf-push-byte! o2 (hex-nib (fxand b 15)))))))
+
+  ;; Appends \uXXXX lowercase hex escape for a BMP codepoint cp (0..0xFFFF).
+  (def- push-u16-esc ((out !strbuf) (cp i64)) -> !strbuf
+    (let* (((o1 !strbuf) (strbuf-push-str! out "\\u"))
+           ((o2 !strbuf) (strbuf-push-byte! o1 (hex-nib (fxand (fxshr cp 12) 15))))
+           ((o3 !strbuf) (strbuf-push-byte! o2 (hex-nib (fxand (fxshr cp 8) 15))))
+           ((o4 !strbuf) (strbuf-push-byte! o3 (hex-nib (fxand (fxshr cp 4) 15)))))
+      (strbuf-push-byte! o4 (hex-nib (fxand cp 15)))))
+
+  ;; True for Unicode bidi control codepoints (ALM, LRM, RLM, LRE..RLO, LRI..PDI) and line/paragraph separators.
+  (def- bidi-or-line-ctrl? ((cp i64)) -> bool
+    (or (fx= cp 1564)
+        (fx= cp 8206) (fx= cp 8207)
+        (and (fx>= cp 8232) (fx<= cp 8238))
+        (and (fx>= cp 8294) (fx<= cp 8297))))
+
+  ;; Sanitizes an untrusted string escaping C0 (< 0x20), DEL (0x7f), C1 (U+0080..U+009F),
+  ;; invalid UTF-8 bytes (e.g. raw 0x9b), Unicode bidi/line controls, and optionally '\\'.
+  (def- sanitize-diag-loop ((s str) (i i64) (n i64) (esc-bs bool) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((d (u/dec s i n)))
+        (if (fx< d 0)
+          (sanitize-diag-loop s (fx+ i 1) n esc-bs (push-ctrl-esc out (byte s i)))
+          (let ((cp (fxshr d 3))
+                (blen (fxand d 7)))
+            (cond
+              ((or (fx< cp 32) (fx= cp 127))
+               (sanitize-diag-loop s (fx+ i 1) n esc-bs (push-ctrl-esc out cp)))
+              ((and esc-bs (fx= cp 92))
+               (sanitize-diag-loop s (fx+ i 1) n esc-bs (strbuf-push-str! out "\\\\")))
+              ((fx< cp 128)
+               (sanitize-diag-loop s (fx+ i 1) n esc-bs (strbuf-push-byte! out cp)))
+              ((and (fx>= cp 128) (fx<= cp 159))
+               (sanitize-diag-loop s (fx+ i blen) n esc-bs (push-ctrl-esc out cp)))
+              ((bidi-or-line-ctrl? cp)
+               (sanitize-diag-loop s (fx+ i blen) n esc-bs (push-u16-esc out cp)))
+              (t
+               (sanitize-diag-loop s (fx+ i blen) n esc-bs (strbuf-push-slice! out s i (fx+ i blen))))))))))
+
+  ;; Escapes C0/DEL/C1 controls, invalid UTF-8 bytes, Unicode bidi/line controls, and '\\' in untrusted diagnostic names.
+  (def sanitize-diag-str ((s str)) -> str
+    (sanitize-diag-loop s 0 (len s) t (strbuf-new (len s))))
+
+  ;; Final defense-in-depth stderr sanitizer: escapes any raw C0/DEL/C1, invalid UTF-8, or bidi control in a diagnostic line.
+  (def sanitize-stderr-msg ((s str)) -> str
+    (sanitize-diag-loop s 0 (len s) nil (strbuf-new (len s))))
+
+  ;; ---- Path Validation & Normalization ----
+
+  ;; True when s[i..n) contains any ASCII control byte (< 0x20, including NUL/CR/LF) or DEL (0x7F).
+  (def- has-ctrl-byte? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127)) t (has-ctrl-byte? s (fx+ i 1) n)))))
+
+  ;; Returns index of the last '/' byte in s[0..i], or -1 if absent.
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) i)
+      (t (last-slash s (fx- i 1)))))
+
+  ;; True when any '/'-separated segment in s[i..n) equals "..".
+  (def- has-dotdot-seg? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let* ((sl (bytes-find-byte-in s i n 47))
+             (end (if (fx< sl 0) n sl)))
+        (cond
+          ((and (fx= (fx- end i) 2) (string-eq-at s i "..")) t)
+          ((fx< sl 0) nil)
+          (t (has-dotdot-seg? s (fx+ sl 1) n))))))
+
+  ;; Validates a general CLI string value (no control bytes, valid UTF-8).
+  (def- validate-cli-str ((label str) (s str)) -> (res/Result str str)
+    (let ((n (len s)))
+      (cond
+        ((has-ctrl-byte? s 0 n) (res/Err (cat label " contains control bytes")))
+        ((fx< (u/valid-to s 0 n) n) (res/Err (cat label " is not valid UTF-8")))
+        (t (res/Ok s)))))
+
+  ;; Validates a directory path argument: non-empty, no control bytes (NUL/CR/LF/DEL), valid UTF-8.
+  (def validate-dir-path ((label str) (p str)) -> (res/Result str str)
+    (let ((n (len p)))
+      (cond
+        ((fx= n 0) (res/Err (cat label " path must not be empty")))
+        ((has-ctrl-byte? p 0 n) (res/Err (cat label " path contains control bytes")))
+        ((fx< (u/valid-to p 0 n) n) (res/Err (cat label " path is not valid UTF-8")))
+        (t (res/Ok p)))))
+
+  ;; Validates an output file path BEFORE walking/creating parents or honoring --help.
+  ;; Rejects empty, control bytes (< 0x20 / 0x7f, NUL, CR, LF), invalid UTF-8, trailing '/',
+  ;; '.' or '..' leaf, and any '..' path component.
+  (def validate-output-path ((label str) (p str)) -> (res/Result str str)
+    (let ((n (len p)))
+      (cond
+        ((fx= n 0) (res/Err (cat label " path must not be empty")))
+        ((has-ctrl-byte? p 0 n) (res/Err (cat label " path contains control bytes")))
+        ((fx< (u/valid-to p 0 n) n) (res/Err (cat label " path is not valid UTF-8")))
+        ((fx= (byte p (fx- n 1)) 47) (res/Err (cat label " path must not end with '/'")))
+        ((has-dotdot-seg? p 0 n) (res/Err (cat label " path must not contain '..'")))
+        (t
+         (let* ((sl (last-slash p (fx- n 1)))
+                (leaf (if (fx< sl 0) p (sub p (fx+ sl 1) n))))
+           (if (or (equal leaf ".") (equal leaf ".."))
+             (res/Err (cat label " path leaf must not be '.' or '..'"))
+             (res/Ok p)))))))
+
+  ;; Splits s[i..end) on '/' into non-empty directory segments, omitting redundant '.'.
+  (def- split-dir-segs ((s str) (i i64) (end i64) (acc StrList)) -> StrList
+    (if (fx>= i end)
+      (reverse acc)
+      (let* ((sl (bytes-find-byte-in s i end 47))
+             (next (if (fx< sl 0) end sl))
+             (seg (sub s i next))
+             (nacc (if (or (fx= next i) (equal seg ".")) acc (cons seg acc))))
+        (split-dir-segs s (if (fx< sl 0) end (fx+ sl 1)) end nacc))))
+
+  ;; Splits a validated output file path into (is-abs, parent-segments, leaf-name).
+  (def split-output-path ((p str)) -> (tuple bool StrList str)
+    (let* ((n (len p))
+           (is-abs (and (fx> n 0) (fx= (byte p 0) 47)))
+           (sl (last-slash p (fx- n 1))))
+      (if (fx< sl 0)
+        (vec nil nil p)
+        (vec is-abs (split-dir-segs p (if is-abs 1 0) sl nil) (sub p (fx+ sl 1) n)))))
+
+  ;; Joins dir and a relative path like Python os.path.join(dir, rel).
+  (def join-path ((dir str) (rel str)) -> str
+    (if (or (equal dir "") (fx= (byte dir (fx- (len dir) 1)) 47))
+      (cat dir rel)
+      (cat dir "/" rel)))
+
+  ;; Normalizes '/'-separated segments of an absolute path onto reversed stack acc (collapsing '.' and '..').
+  (def- norm-abs-loop ((s str) (i i64) (n i64) (acc StrList)) -> StrList
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((sl (bytes-find-byte-in s i n 47))
+             (end (if (fx< sl 0) n sl))
+             (seg (sub s i end))
+             (next-i (if (fx< sl 0) n (fx+ sl 1))))
+        (cond
+          ((or (fx= end i) (equal seg ".")) (norm-abs-loop s next-i n acc))
+          ((equal seg "..") (norm-abs-loop s next-i n (if (null acc) nil (cdr acc))))
+          (t (norm-abs-loop s next-i n (cons seg acc)))))))
+
+  ;; Pure POSIX os.path.normpath for an absolute path (preserving '//' iff exactly two leading slashes).
+  (def normpath-abs ((p str)) -> str
+    (let* ((n (len p))
+           (dbl (and (fx>= n 2) (fx= (byte p 0) 47) (fx= (byte p 1) 47)
+                     (or (fx= n 2) (not (fx= (byte p 2) 47)))))
+           (pfx (if dbl "//" "/"))
+           (segs (norm-abs-loop p 0 n nil)))
+      (if (null segs) pfx (cat pfx (string-join segs "/")))))
+
+  ;; ---- Strict CLI Parser ----
+
+  ;; Parsed options for a conversion run.
+  (struct Args
+    (dit-dir str)
+    (expected-transformer-sha str)
+    (expected-vae-sha str)
+    (skip-sha-pin bool)
+    (remove-old-bf16 bool)
+    (out-json str))
+
+  ;; Outcome of CLI argument parsing: help, exit-2 error, or validated run arguments.
+  (data Cli (Help) (Bad (msg str)) (Run (args Args)))
+
+  ;; Usage lines without a trailing newline.
+  (def usage-text () -> str
+    (cat "usage: " (script-name) " [-h] --dit-dir DIT_DIR\n"
+         "                                   [--expected-transformer-sha256 HEX]\n"
+         "                                   [--expected-vae-sha256 HEX]\n"
+         "                                   [--skip-sha-pin] [--remove-old-bf16]\n"
+         "                                   [--out-json OUT_JSON]"))
+
+  ;; Help text without a trailing newline.
+  (def help-text () -> str
+    (cat (usage-text) "\n\n"
+         "Convert DiT-XL/2 .bin to lossless F32 safetensors (pure Alien, zero Python)\n\n"
+         "options:\n"
+         "  -h, --help            show this help message and exit\n"
+         "  --dit-dir DIT_DIR     Path to local facebook/DiT-XL-2-256 directory\n"
+         "  --expected-transformer-sha256 HEX\n"
+         "                        Pinned SHA-256 for transformer/diffusion_pytorch_model.bin\n"
+         "  --expected-vae-sha256 HEX\n"
+         "                        Pinned SHA-256 for vae/diffusion_pytorch_model.bin\n"
+         "  --skip-sha-pin        Disable built-in SHA-256 verification\n"
+         "  --remove-old-bf16     Remove stale *.bf16.safetensors after all outputs commit\n"
+         "  --out-json OUT_JSON   Optional JSON summary output path\n\n"
+         "A value starting with \"-\" must be passed as --option=VALUE.\n"
+         "Formats: PyTorch ZIP/ZIP64 and legacy 5-pickle .bin, binary Pickle Protocols 1..5\n"
+         "         (text Protocol 0 is rejected, matching torch.load(..., weights_only=True)).\n"
+         "Bounds:  ZIP Central Directory <= 32 MiB / 1,048,576 entries, data.pkl <= 60 MiB,\n"
+         "         legacy 5-pickle header <= 16 MiB, safetensors JSON header <= 64 MiB.\n"
+         "         Contiguous, strided/transposed, and DEFLATE F32 payloads stream in bounded RAM\n"
+         "         (large > 4 MiB DEFLATE storages inflate via an unlinked anonymous backing fd).\n"
+         "Safety:  Both models and --out-json are staged, fchmod 0644, fsynced, and readback-\n"
+         "         verified before rollback-safe publication; stale BF16 files are removed only\n"
+         "         after all commits succeed; an isolated dirfd-anchored guard cleans staged\n"
+         "         temps and rolls back partial commits on SIGINT/HUP/TERM/KILL (on filesystems\n"
+         "         without renameat2 flags/RENAME_EXCHANGE, fresh outputs still roll back via\n"
+         "         unlink while overwriting pre-existing outputs falls back to plain rename\n"
+         "         and cannot roll back a replaced file)."))
+
+  ;; Resolves an exact canonical CLI option name, or "" if unknown.
+  (def- canonical-opt ((tok str)) -> str
+    (cond
+      ((or (equal tok "-h") (equal tok "--help")) "--help")
+      ((equal tok "--dit-dir") "--dit-dir")
+      ((equal tok "--expected-transformer-sha256") "--expected-transformer-sha256")
+      ((equal tok "--expected-vae-sha256") "--expected-vae-sha256")
+      ((equal tok "--skip-sha-pin") "--skip-sha-pin")
+      ((equal tok "--remove-old-bf16") "--remove-old-bf16")
+      ((equal tok "--out-json") "--out-json")
+      (t "")))
+
+  ;; True when option name is a boolean switch taking no argument.
+  (def- switch-opt? ((name str)) -> bool
+    (or (equal name "--help") (equal name "--skip-sha-pin") (equal name "--remove-old-bf16")))
+
+  ;; True when separate value token looks like an option (starts with '-' and length > 1).
+  (def- dashed-arg? ((s str)) -> bool
+    (and (fx> (len s) 1) (fx= (byte s 0) 45)))
+
+  ;; Validates all supplied option values (including --out-json and --dit-dir) BEFORE honoring --help.
+  (def- validate-collected-vals ((vals (map str str))) -> (? str)
+    (let ((e-dit (if (has vals "--dit-dir")
+                   (match (validate-dir-path "--dit-dir" (get vals "--dit-dir")) ((res/Err e) e) ((res/Ok _) nil))
+                   nil)))
+      (if (not (null e-dit))
+        e-dit
+        (let ((e-out (if (has vals "--out-json")
+                       (match (validate-output-path "--out-json" (get vals "--out-json")) ((res/Err e) e) ((res/Ok _) nil))
+                       nil)))
+          (if (not (null e-out))
+            e-out
+            (let ((e-tr (if (has vals "--expected-transformer-sha256")
+                          (match (validate-cli-str "--expected-transformer-sha256" (get vals "--expected-transformer-sha256"))
+                            ((res/Err e) e) ((res/Ok _) nil))
+                          nil)))
+              (cond
+                ((not (null e-tr)) e-tr)
+                ((has vals "--expected-vae-sha256")
+                 (match (validate-cli-str "--expected-vae-sha256" (get vals "--expected-vae-sha256"))
+                   ((res/Err e) e) ((res/Ok _) nil)))
+                (t nil))))))))
+
+  ;; Finalizes scanned CLI arguments: rejects unrecognized args and invalid paths BEFORE honoring --help.
+  (def- finish-args ((vals (map str str)) (extra StrList)) -> Cli
+    (let ((val-err (validate-collected-vals vals)))
+      (cond
+        ((not (null extra)) (Bad (cat "unrecognized arguments: " (string-join extra " "))))
+        ((not (null val-err)) (Bad val-err))
+        ((has vals "--help") (Help))
+        ((not (has vals "--dit-dir")) (Bad "the following arguments are required: --dit-dir"))
+        (t
+         (Run (make-args
+                (get vals "--dit-dir")
+                (get-or vals "--expected-transformer-sha256" (pinned-transformer-sha256))
+                (get-or vals "--expected-vae-sha256" (pinned-vae-sha256))
+                (has vals "--skip-sha-pin")
+                (has vals "--remove-old-bf16")
+                (get-or vals "--out-json" "")))))))
+
+  ;; Scans argv options linearly, rejecting duplicates, inline switch args, and missing values immediately.
+  (def- scan-args ((args StrList) (vals (map str str)) (extra StrList)) -> Cli
+    (if (null args)
+      (finish-args vals (reverse extra))
+      (let* ((arg (car args))
+             (rest (cdr args))
+             (eqi (string-find arg "=" 0))
+             (inline (fx>= eqi 0))
+             (head (if inline (sub arg 0 eqi) arg))
+             (val (if inline (sub arg (fx+ eqi 1) (len arg)) ""))
+             (name (canonical-opt head))
+             (lbl (if (equal name "--help") "-h/--help" name)))
+        (cond
+          ((equal arg "--") (finish-args vals (append (reverse extra) args)))
+          ((equal name "") (scan-args rest vals (cons arg extra)))
+          ((has vals name) (Bad (cat "argument " lbl ": given more than once")))
+          ((and (switch-opt? name) inline)
+           (Bad (cat "argument " lbl ": ignored explicit argument '" val "'")))
+          ((or (switch-opt? name) inline) (scan-args rest (put vals name val) extra))
+          ((or (null rest) (dashed-arg? (car rest)))
+           (Bad (cat "argument " lbl ": expected one argument")))
+          (t (scan-args (cdr rest) (put vals name (car rest)) extra))))))
+
+  ;; Parses argv after the program name; invalid flags and paths fail before --help.
+  (def parse-args ((args StrList)) -> Cli
+    (scan-args args (map) nil))
+
+  ;; ---- Strict /proc/self/limits, /proc/self/fdinfo/<fd>, and /proc/self/stat Parsers ----
+
+  ;; True for ASCII space (32) or horizontal tab (9).
+  (def- hspace? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Advances past ASCII spaces and tabs in s[i..end).
+  (def- skip-hspace ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (hspace? (byte s i))) (skip-hspace s (fx+ i 1) end) i))
+
+  ;; Advances past non-hspace bytes in s[i..end).
+  (def- skip-token ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (not (hspace? (byte s i)))) (skip-token s (fx+ i 1) end) i))
+
+  ;; Parses strict base-10 ASCII digits in s[i..end) into an exact arbitrary-precision int, or -1 on error.
+  (def- parse-dec-loop ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx>= i end)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          -1
+          (parse-dec-loop s (fx+ i 1) end (+ (* acc 10) d))))))
+
+  ;; Parses a non-empty bounded unsigned decimal integer in [0, limit] (up to max-digits), or -1 on error.
+  (def- parse-dec-bounded ((s str) (i i64) (end i64) (max-digits i64) (limit int)) -> int
+    (let ((w (fx- end i)))
+      (if (or (fx<= w 0) (fx> w max-digits))
+        -1
+        (let ((v (parse-dec-loop s i end 0)))
+          (if (or (< v 0) (> v limit)) -1 v)))))
+
+  ;; Parses a non-empty unsigned 32-bit octal integer <= 037777777777 (4294967295), checking overflow before shift.
+  (def- parse-oct-u32-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i end) acc)
+      ((fx> acc 536870911) -1)
+      (t
+       (let ((d (fx- (byte s i) 48)))
+         (if (or (fx< d 0) (fx> d 7))
+           -1
+           (parse-oct-u32-loop s (fx+ i 1) end (fxor (fxshl acc 3) d)))))))
+
+  ;; Parses strict non-empty unsigned octal u32 in s[i..end) <= 037777777777, or -1 on error.
+  (def- parse-oct-u32 ((s str) (i i64) (end i64)) -> i64
+    (if (fx< i end) (parse-oct-u32-loop s i end 0) -1))
+
+  ;; Maximum finite Linux unsigned 64-bit rlim_t (UINT64_MAX - 1; UINT64_MAX is RLIM_INFINITY).
+  (def- rlim-u64-max () -> int
+    18446744073709551614)
+
+  ;; Maximum signed 64-bit loff_t (INT64_MAX).
+  (def- loff-max () -> int
+    9223372036854775807)
+
+  ;; Clamps a parsed Linux rlim_t soft limit to signed loff_t: -1 (unlimited) stays -1, soft > INT64_MAX -> 0.
+  (def effective-fsize ((lim int)) -> int
+    (if (> lim (loff-max)) 0 lim))
+
+  ;; Parses one column-0 "Max file size" row in s[ls..le): returns Ok (-1 for unlimited, else 0..UINT64_MAX-1) or Err.
+  (def- parse-fsize-row ((s str) (ls i64) (le i64)) -> (res/Result int str)
+    (let* ((after-lbl (fx+ ls 13))
+           (s0 (skip-hspace s after-lbl le)))
+      (if (or (fx<= s0 after-lbl) (fx>= s0 le))
+        (res/Err "limits: missing whitespace after Max file size")
+        (let* ((s1 (skip-token s s0 le))
+               (soft-unlim (and (fx= (fx- s1 s0) 9) (string-eq-at s s0 "unlimited")))
+               (soft-val (if soft-unlim -1 (parse-dec-bounded s s0 s1 20 (rlim-u64-max))))
+               (h0 (skip-hspace s s1 le)))
+          (cond
+            ((and (not soft-unlim) (< soft-val 0))
+             (res/Err "limits: invalid or out-of-range soft RLIMIT_FSIZE"))
+            ((or (fx<= h0 s1) (fx>= h0 le))
+             (res/Err "limits: missing hard RLIMIT_FSIZE"))
+            (t
+             (let* ((h1 (skip-token s h0 le))
+                    (hard-unlim (and (fx= (fx- h1 h0) 9) (string-eq-at s h0 "unlimited")))
+                    (hard-val (if hard-unlim -1 (parse-dec-bounded s h0 h1 20 (rlim-u64-max))))
+                    (u0 (skip-hspace s h1 le)))
+               (cond
+                 ((and (not hard-unlim) (< hard-val 0))
+                  (res/Err "limits: invalid or out-of-range hard RLIMIT_FSIZE"))
+                 ((and soft-unlim (not hard-unlim))
+                  (res/Err "limits: unlimited soft limit with finite hard limit"))
+                 ((and (not soft-unlim) (not hard-unlim) (> soft-val hard-val))
+                  (res/Err "limits: soft limit exceeds hard limit"))
+                 ((or (fx<= u0 h1) (fx>= u0 le))
+                  (res/Err "limits: missing units column"))
+                 (t
+                  (let* ((u1 (skip-token s u0 le))
+                         (tail (skip-hspace s u1 le)))
+                    (cond
+                      ((not (and (fx= (fx- u1 u0) 5) (string-eq-at s u0 "bytes")))
+                       (res/Err "limits: expected exact 'bytes' units"))
+                      ((not (fx= tail le))
+                       (res/Err "limits: trailing garbage after 'bytes'"))
+                      (t (res/Ok soft-val)))))))))))))
+
+  ;; Single-pass line scanner over /proc/self/limits rejecting unterminated, indented, or duplicate Max file size rows.
+  (def- scan-limits ((s str) (i i64) (n i64) (found bool) (soft int)) -> (res/Result int str)
+    (if (fx>= i n)
+      (if found (res/Ok soft) (res/Err "limits: missing Max file size row"))
+      (let ((nl (bytes-find-byte-in s i n 10)))
+        (if (fx< nl 0)
+          (res/Err "limits: unterminated final line")
+          (let ((ws (skip-hspace s i nl)))
+            (cond
+              ((and (fx> ws i) (fx<= (fx+ ws 13) nl) (string-eq-at s ws "Max file size"))
+               (res/Err "limits: indented Max file size row"))
+              ((and (fx<= (fx+ i 13) nl) (string-eq-at s i "Max file size"))
+               (if found
+                 (res/Err "limits: duplicate Max file size row")
+                 (match (parse-fsize-row s i nl)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok v) (scan-limits s (fx+ nl 1) n t v)))))
+              (t (scan-limits s (fx+ nl 1) n found soft))))))))
+
+  ;; Strictly parses /proc/self/limits -> Ok (-1 for unlimited, else 0..UINT64_MAX-1) or Err.
+  (def parse-fsize-limit ((limits str)) -> (res/Result int str)
+    (let ((n (len limits)))
+      (cond
+        ((fx= n 0) (res/Err "limits: empty file"))
+        ((fx>= (bytes-find-byte limits 0 13) 0) (res/Err "limits: CR byte rejected"))
+        ((not (fx= (byte limits (fx- n 1)) 10)) (res/Err "limits: missing trailing newline"))
+        (t (scan-limits limits 0 n nil -1)))))
+
+  ;; Single-pass scanner over /proc/self/fdinfo/<fd> enforcing exact-once col-0 pos:\t<dec> and flags:\t<oct>.
+  (def- scan-fdinfo ((s str) (i i64) (n i64) (seen-pos bool) (pos int) (seen-fl bool) (fl i64))
+    -> (res/Result (pair int i64) str)
+    (if (fx>= i n)
+      (if (and seen-pos seen-fl)
+        (res/Ok (cons pos fl))
+        (res/Err "fdinfo: missing pos or flags record"))
+      (let ((nl (bytes-find-byte-in s i n 10)))
+        (if (fx< nl 0)
+          (res/Err "fdinfo: unterminated final line")
+          (let ((ws (skip-hspace s i nl)))
+            (cond
+              ((and (fx> ws i)
+                    (or (and (fx<= (fx+ ws 4) nl) (string-eq-at s ws "pos:"))
+                        (and (fx<= (fx+ ws 6) nl) (string-eq-at s ws "flags:"))))
+               (res/Err "fdinfo: indented pos or flags record"))
+              ((and (fx<= (fx+ i 4) nl) (string-eq-at s i "pos:"))
+               (cond
+                 (seen-pos (res/Err "fdinfo: duplicate pos record"))
+                 ((or (fx>= (fx+ i 5) nl) (not (fx= (byte s (fx+ i 4)) 9)))
+                  (res/Err "fdinfo: malformed pos record"))
+                 (t
+                  (let ((v (parse-dec-bounded s (fx+ i 5) nl 19 (loff-max))))
+                    (if (< v 0)
+                      (res/Err "fdinfo: invalid pos value")
+                      (scan-fdinfo s (fx+ nl 1) n t v seen-fl fl))))))
+              ((and (fx<= (fx+ i 6) nl) (string-eq-at s i "flags:"))
+               (cond
+                 (seen-fl (res/Err "fdinfo: duplicate flags record"))
+                 ((or (fx>= (fx+ i 7) nl) (not (fx= (byte s (fx+ i 6)) 9)))
+                  (res/Err "fdinfo: malformed flags record"))
+                 (t
+                  (let ((v (parse-oct-u32 s (fx+ i 7) nl)))
+                    (if (fx< v 0)
+                      (res/Err "fdinfo: invalid flags value")
+                      (scan-fdinfo s (fx+ nl 1) n seen-pos pos t v))))))
+              (t (scan-fdinfo s (fx+ nl 1) n seen-pos pos seen-fl fl))))))))
+
+  ;; Strictly parses /proc/self/fdinfo/<fd> -> Ok (pos . flags-u32) or Err.
+  (def parse-fdinfo ((info str)) -> (res/Result (pair int i64) str)
+    (let ((n (len info)))
+      (cond
+        ((fx= n 0) (res/Err "fdinfo: empty file"))
+        ((fx>= (bytes-find-byte info 0 13) 0) (res/Err "fdinfo: CR byte rejected"))
+        ((not (fx= (byte info (fx- n 1)) 10)) (res/Err "fdinfo: missing trailing newline"))
+        (t (scan-fdinfo info 0 n nil 0 nil 0)))))
+
+  ;; True when /proc/self/limits admits a brand-new file of size bytes under effective-fsize.
+  (def limit-admits ((limits str) (size int)) -> bool
+    (and (>= size 0)
+         (match (parse-fsize-limit limits)
+           ((res/Err _e) nil)
+           ((res/Ok soft)
+            (let ((eff (effective-fsize soft)))
+              (or (< eff 0) (<= size eff)))))))
+
+  ;; True when writing count bytes to an open regular file (size fsize) fits under effective-fsize.
+  ;; Uses O_APPEND (02000 = 1024) from fdinfo flags to choose fsize vs pos as write base.
+  (def output-admits ((limits str) (info str) (fsize int) (count int)) -> bool
+    (and (>= fsize 0) (>= count 0)
+         (match (parse-fsize-limit limits)
+           ((res/Err _e) nil)
+           ((res/Ok soft)
+            (match (parse-fdinfo info)
+              ((res/Err _e) nil)
+              ((res/Ok pf)
+               (let* ((eff (effective-fsize soft))
+                      (append? (not (fx= (fxand (cdr pf) 1024) 0)))
+                      (base (if append? fsize (car pf))))
+                 (or (< eff 0) (<= (+ base count) eff)))))))))
+
+  ;; Returns index of the last ')' in s[0..i], or -1 if absent.
+  (def- last-rparen ((s str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte s i) 41) i) (t (last-rparen s (fx- i 1)))))
+
+  ;; True when s[i..end) is non-empty ASCII decimal digits only.
+  (def- digits-only? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (and (fx>= b 48) (fx<= b 57) (digits-only? s (fx+ i 1) end)))))
+
+  ;; True when string s is non-empty and consists solely of ASCII decimal digits.
+  (def ascii-digits? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (digits-only? s 0 n))))
+
+  ;; Extracts decimal ppid string from a /proc/self/stat line (handling ')' and spaces inside comm), or "".
+  (def parse-stat-ppid ((row str)) -> str
+    (let* ((n (len row))
+           (rp (last-rparen row (fx- n 1))))
+      (if (or (fx< rp 1) (fx>= (fx+ rp 4) n) (not (fx= (byte row (fx+ rp 1)) 32)))
+        ""
+        (let* ((sp1 (bytes-find-byte-in row (fx+ rp 2) n 32))
+               (p0 (if (fx< sp1 0) n (fx+ sp1 1)))
+               (sp2 (if (fx>= p0 n) -1 (bytes-find-byte-in row p0 n 32)))
+               (p1 (if (fx< sp2 0) n sp2)))
+          (if (and (fx> p1 p0) (digits-only? row p0 p1))
+            (sub row p0 p1)
+            "")))))
+
+  ;; ---- Streaming-Friendly PKZIP / ZIP64 Parsers ----
+
+  ;; Reads a little-endian unsigned 16-bit integer at s[pos..pos+2).
+  (def- le16 ((s str) (pos i64)) -> i64
+    (fxor (byte s pos) (fxshl (byte s (fx+ pos 1)) 8)))
+
+  ;; Reads a little-endian unsigned 32-bit integer at s[pos..pos+4).
+  (def- le32 ((s str) (pos i64)) -> i64
+    (bytes-u32-at s pos))
+
+  ;; Reads a 60-bit-safe little-endian unsigned 64-bit integer at s[pos..pos+8), or -1 if >= 2^60.
+  (def- le64-safe ((s str) (pos i64)) -> i64
+    (let ((lo (bytes-u32-at s pos))
+          (hi (bytes-u32-at s (fx+ pos 4))))
+      (if (fx>= hi 268435456) -1 (fxor lo (fxshl hi 32)))))
+
+  ;; Parsed End of Central Directory metadata (or request to fetch ZIP64 EOCD record).
+  (struct ZipEocd
+    (entries i64)
+    (cd-off i64)
+    (cd-size i64)
+    (eocd-off i64)
+    (need-zip64 bool)
+    (zip64-off i64))
+
+  ;; One validated Central Directory entry.
+  (struct ZipEntry
+    (name str)
+    (method i64)
+    (gpbf i64)
+    (crc32 i64)
+    (comp-size i64)
+    (uncomp-size i64)
+    (lh-off i64))
+
+  ;; Maximum accepted Central Directory size (32 MiB) and entry count (1,048,576).
+  (def- max-zip-cd-bytes () -> i64 33554432)
+  (def- max-zip-entries () -> i64 1048576)
+
+  ;; Scans backwards in tail[0..n) for PK\x05\x06 whose 2-byte comment length lands exactly at n.
+  (def- find-eocd-back ((tail str) (pos i64) (n i64)) -> i64
+    (cond
+      ((fx< pos 0) -1)
+      ((and (fx= (le32 tail pos) 101010256)
+            (fx= (fx+ (fx+ pos 22) (le16 tail (fx+ pos 20))) n))
+       pos)
+      (t (find-eocd-back tail (fx- pos 1) n))))
+
+  ;; Parses EOCD from the trailing tail slice (starting at tail-file-off of a file-size-byte ZIP).
+  ;; When ZIP64 is present or sentinel fields appear, returns need-zip64 = t with zip64-off set.
+  (def parse-zip-eocd ((tail str) (tail-file-off i64) (file-size i64)) -> (res/Result ZipEocd str)
+    (let ((n (len tail)))
+      (if (fx< n 22)
+        (res/Err "zip: truncated archive (< 22 bytes)")
+        (let ((pos (find-eocd-back tail (fx- n 22) n)))
+          (if (fx< pos 0)
+            (res/Err "zip: missing End of Central Directory record")
+            (let* ((eocd-off (fx+ tail-file-off pos))
+                   (disk (le16 tail (fx+ pos 4)))
+                   (cd-disk (le16 tail (fx+ pos 6)))
+                   (ent-disk (le16 tail (fx+ pos 8)))
+                   (ent-tot (le16 tail (fx+ pos 10)))
+                   (cd-sz (le32 tail (fx+ pos 12)))
+                   (cd-off (le32 tail (fx+ pos 16)))
+                   (has-loc (and (fx>= pos 20) (fx= (le32 tail (fx- pos 20)) 117853008)))
+                   (sentinel (or (fx= disk 65535) (fx= cd-disk 65535)
+                                 (fx= ent-disk 65535) (fx= ent-tot 65535)
+                                 (fx= cd-sz 4294967295) (fx= cd-off 4294967295))))
+              (cond
+                ((or has-loc sentinel)
+                 (if (not has-loc)
+                   (res/Err "zip: ZIP64 sentinel without ZIP64 EOCD Locator")
+                   (let* ((loc (fx- pos 20))
+                          (loc-disk (le32 tail (fx+ loc 4)))
+                          (z64-off (le64-safe tail (fx+ loc 8)))
+                          (tot-disks (le32 tail (fx+ loc 16))))
+                     (cond
+                       ((or (not (fx= loc-disk 0)) (not (fx= tot-disks 1)))
+                        (res/Err "zip: multi-disk ZIP64 archive unsupported"))
+                       ((or (fx< z64-off 0) (fx> eocd-off file-size) (fx< eocd-off 76)
+                            (fx> z64-off (fx- eocd-off 76)))
+                        (res/Err "zip: ZIP64 EOCD offset out of bounds"))
+                       (t (res/Ok (make-zipeocd 0 0 0 eocd-off t z64-off)))))))
+                ((or (not (fx= disk 0)) (not (fx= cd-disk 0)) (not (fx= ent-disk ent-tot)))
+                 (res/Err "zip: multi-disk archive unsupported"))
+                ((fx> ent-tot (max-zip-entries))
+                 (res/Err "zip: entry count exceeds limit"))
+                ((fx> cd-sz (max-zip-cd-bytes))
+                 (res/Err "zip: Central Directory exceeds 32 MiB limit"))
+                ((or (fx< cd-off 0) (fx> cd-off eocd-off) (fx> cd-sz (fx- eocd-off cd-off))
+                     (fx> eocd-off file-size))
+                 (res/Err "zip: Central Directory bounds exceed archive"))
+                (t (res/Ok (make-zipeocd ent-tot cd-off cd-sz eocd-off nil 0))))))))))
+
+  ;; Parses a 56-byte ZIP64 EOCD record read at z64-off.
+  (def parse-zip64-eocd ((rec str) (z64-off i64) (file-size i64)) -> (res/Result ZipEocd str)
+    (if (fx< (len rec) 56)
+      (res/Err "zip: truncated ZIP64 EOCD record")
+      (let* ((sig (le32 rec 0))
+             (rsz (le64-safe rec 4))
+             (disk (le32 rec 16))
+             (cd-disk (le32 rec 20))
+             (ent-disk (le64-safe rec 24))
+             (ent-tot (le64-safe rec 32))
+             (cd-sz (le64-safe rec 40))
+             (cd-off (le64-safe rec 48)))
+        (cond
+          ((not (fx= sig 101075792)) (res/Err "zip: bad ZIP64 EOCD signature"))
+          ((or (fx< z64-off 0) (fx> z64-off file-size) (fx< rsz 44)
+               (fx< (fx- file-size z64-off) 12) (fx> rsz (fx- (fx- file-size z64-off) 12)))
+           (res/Err "zip: invalid ZIP64 EOCD size"))
+          ((or (not (fx= disk 0)) (not (fx= cd-disk 0)) (not (fx= ent-disk ent-tot)))
+           (res/Err "zip: multi-disk ZIP64 archive unsupported"))
+          ((or (fx< ent-tot 0) (fx> ent-tot (max-zip-entries)))
+           (res/Err "zip: ZIP64 entry count out of bounds"))
+          ((or (fx< cd-sz 0) (fx> cd-sz (max-zip-cd-bytes)))
+           (res/Err "zip: ZIP64 Central Directory exceeds 32 MiB limit"))
+          ((or (fx< cd-off 0) (fx> cd-off z64-off) (fx> cd-sz (fx- z64-off cd-off)))
+           (res/Err "zip: ZIP64 Central Directory bounds invalid"))
+          (t (res/Ok (make-zipeocd ent-tot cd-off cd-sz z64-off nil z64-off)))))))
+
+  ;; True when s[i..end) contains any empty segment ("//"), "." segment, or ".." segment.
+  (def- zip-bad-seg? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      nil
+      (let* ((sl (bytes-find-byte-in s i end 47))
+             (seg-end (if (fx< sl 0) end sl))
+             (w (fx- seg-end i)))
+        (cond
+          ((or (fx= w 0)
+               (and (fx= w 1) (fx= (byte s i) 46))
+               (and (fx= w 2) (string-eq-at s i "..")))
+           t)
+          ((fx< sl 0) nil)
+          (t (zip-bad-seg? s (fx+ sl 1) end))))))
+
+  ;; True when a ZIP archive entry path is safe relative UTF-8 (no NUL/ctrl/backslash, no leading '/', no '.'/'..'/'//').
+  (def- zip-entry-name-safe? ((name str)) -> bool
+    (let ((n (len name)))
+      (cond
+        ((or (fx= n 0) (fx> n 4096)) nil)
+        ((has-ctrl-byte? name 0 n) nil)
+        ((fx< (u/valid-to name 0 n) n) nil)
+        ((fx= (byte name 0) 47) nil)
+        ((fx>= (bytes-find-byte name 0 92) 0) nil)
+        (t
+         (let ((end (if (and (fx> n 1) (fx= (byte name (fx- n 1)) 47)) (fx- n 1) n)))
+           (not (zip-bad-seg? name 0 end)))))))
+
+  ;; Verifies remaining extra field TLVs in buf[i..end) are well-formed and contain no duplicate 0x0001 block.
+  (def- check-rest-no-zip64 ((buf str) (i i64) (end i64)) -> (res/Result bool str)
+    (cond
+      ((fx= i end) (res/Ok t))
+      ((fx> (fx+ i 4) end) (res/Err "zip: truncated extra field TLV"))
+      (t
+       (let* ((hid (le16 buf i))
+              (dlen (le16 buf (fx+ i 2)))
+              (dend (fx+ (fx+ i 4) dlen)))
+         (cond
+           ((fx> dend end) (res/Err "zip: extra field TLV overflows header"))
+           ((fx= hid 1) (res/Err "zip: duplicate 0x0001 ZIP64 extra block"))
+           (t (check-rest-no-zip64 buf dend end)))))))
+
+  ;; Scans ZIP extra field TLV blocks in buf[i..end) to locate a unique header_id 0x0001 (ZIP64 extended info).
+  (def- find-zip64-extra ((buf str) (i i64) (end i64)) -> (res/Result (pair i64 i64) str)
+    (cond
+      ((fx= i end) (res/Ok (cons -1 0)))
+      ((fx> (fx+ i 4) end) (res/Err "zip: truncated extra field TLV"))
+      (t
+       (let* ((hid (le16 buf i))
+              (dlen (le16 buf (fx+ i 2)))
+              (dstart (fx+ i 4))
+              (dend (fx+ dstart dlen)))
+         (cond
+           ((fx> dend end) (res/Err "zip: extra field TLV overflows header"))
+           ((fx= hid 1)
+            (match (check-rest-no-zip64 buf dend end)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _) (res/Ok (cons dstart dend)))))
+           (t (find-zip64-extra buf dend end)))))))
+
+  ;; Resolved ZIP64/ZIP32 size and offset fields for one entry.
+  (struct Zip64Fields (uncomp i64) (comp i64) (lhoff i64) (disk i64))
+
+  ;; Decodes ZIP64 extra fields in strict PKZIP order (uncomp, comp, lh-off, disk-start) when sentinels are set,
+  ;; unconditionally validating extra-field TLV framing even when no ZIP64 sentinels appear.
+  (def- resolve-zip64-fields ((buf str) (xstart i64) (xend i64)
+                              (uncomp i64) (comp i64) (lhoff i64) (disk i64) (has-lhoff bool))
+    -> (res/Result Zip64Fields str)
+    (match (find-zip64-extra buf xstart xend)
+      ((res/Err e) (res/Err e))
+      ((res/Ok span)
+       (let ((nu (fx= uncomp 4294967295))
+             (nc (fx= comp 4294967295))
+             (nl (and has-lhoff (fx= lhoff 4294967295)))
+             (nd (and has-lhoff (fx= disk 65535))))
+         (if (not (or nu nc nl nd))
+           (res/Ok (make-zip64fields uncomp comp lhoff disk))
+           (let ((p0 (car span)) (pe (cdr span)))
+             (if (fx< p0 0)
+               (res/Err "zip: missing 0x0001 ZIP64 extra block")
+               (let* ((u-ok (or (not nu) (fx<= (fx+ p0 8) pe)))
+                      (u-val (if nu (if u-ok (le64-safe buf p0) -1) uncomp))
+                      (p1 (if nu (fx+ p0 8) p0))
+                      (c-ok (or (not nc) (fx<= (fx+ p1 8) pe)))
+                      (c-val (if nc (if c-ok (le64-safe buf p1) -1) comp))
+                      (p2 (if nc (fx+ p1 8) p1))
+                      (l-ok (or (not nl) (fx<= (fx+ p2 8) pe)))
+                      (l-val (if nl (if l-ok (le64-safe buf p2) -1) lhoff))
+                      (p3 (if nl (fx+ p2 8) p2))
+                      (d-ok (or (not nd) (fx<= (fx+ p3 4) pe)))
+                      (d-val (if nd (if d-ok (le32 buf p3) -1) disk)))
+                 (if (or (not u-ok) (not c-ok) (not l-ok) (not d-ok)
+                         (fx< u-val 0) (fx< c-val 0) (fx< l-val 0) (fx< d-val 0))
+                   (res/Err "zip: malformed or overflowing 0x0001 ZIP64 extra fields")
+                   (res/Ok (make-zip64fields u-val c-val l-val d-val)))))))))))
+
+  ;; Parses Central Directory entries sequentially from cd[pos..n).
+  (def- parse-cd-loop ((cd str) (pos i64) (n i64) (rem i64) (cd-off i64) (acc (map str ZipEntry)))
+    -> (res/Result (map str ZipEntry) str)
+    (cond
+      ((fx= rem 0)
+       (if (fx= pos n) (res/Ok acc) (res/Err "zip: trailing bytes in Central Directory")))
+      ((fx> (fx+ pos 46) n)
+       (res/Err "zip: truncated Central Directory header"))
+      ((not (fx= (le32 cd pos) 33639248))
+       (res/Err "zip: bad Central Directory signature"))
+      (t
+       (let* ((gpbf (le16 cd (fx+ pos 8)))
+              (method (le16 cd (fx+ pos 10)))
+              (crc (le32 cd (fx+ pos 16)))
+              (comp0 (le32 cd (fx+ pos 20)))
+              (uncomp0 (le32 cd (fx+ pos 24)))
+              (nlen (le16 cd (fx+ pos 28)))
+              (xlen (le16 cd (fx+ pos 30)))
+              (clen (le16 cd (fx+ pos 32)))
+              (disk0 (le16 cd (fx+ pos 34)))
+              (lhoff0 (le32 cd (fx+ pos 42)))
+              (name-start (fx+ pos 46))
+              (xstart (fx+ name-start nlen))
+              (xend (fx+ xstart xlen))
+              (next-pos (fx+ xend clen)))
+         (cond
+           ((fx> next-pos n) (res/Err "zip: Central Directory entry overflows CD"))
+           ((not (fx= (fxand gpbf 8257) 0)) (res/Err "zip: encrypted entries are unsupported"))
+           ((not (or (fx= method 0) (fx= method 8)))
+            (res/Err (cat "zip: unsupported compression method " (str method))))
+           (t
+            (let ((name (sub cd name-start xstart)))
+              (cond
+                ((not (zip-entry-name-safe? name))
+                 (res/Err (cat "zip: unsafe entry name '" (sanitize-diag-str name) "'")))
+                ((has acc name)
+                 (res/Err (cat "zip: duplicate entry name '" (sanitize-diag-str name) "'")))
+                (t
+                 (match (resolve-zip64-fields cd xstart xend uncomp0 comp0 lhoff0 disk0 t)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok f)
+                    (let ((uncomp (zip64fields-uncomp f)) (comp (zip64fields-comp f))
+                          (lhoff (zip64fields-lhoff f)) (disk (zip64fields-disk f)))
+                      (cond
+                        ((not (fx= disk 0)) (res/Err "zip: multi-disk entry unsupported"))
+                        ((and (fx= method 0) (not (fx= comp uncomp)))
+                         (res/Err (cat "zip: STORED size mismatch for '" (sanitize-diag-str name) "'")))
+                        ((or (fx< lhoff 0) (fx< cd-off 30) (fx> lhoff (fx- cd-off 30)))
+                         (res/Err (cat "zip: LFH offset out of bounds for '" (sanitize-diag-str name) "'")))
+                        (t
+                         (parse-cd-loop cd next-pos n (fx- rem 1) cd-off
+                           (put acc name (make-zipentry name method gpbf crc comp uncomp lhoff)))))))))))))))))
+
+  ;; Parses the entire Central Directory buffer into a unique name -> ZipEntry map.
+  (def parse-zip-cd ((cd str) (expected-entries i64) (cd-off i64)) -> (res/Result (map str ZipEntry) str)
+    (parse-cd-loop cd 0 (len cd) expected-entries cd-off (map)))
+
+  ;; Validates a Local File Header slice (starting at ent.lh-off) against its CD entry and returns Ok data-off.
+  ;; Always validates extra-field TLV structure regardless of ZIP64 sentinel or data-descriptor flags.
+  (def validate-zip-lfh ((lfh str) (ent ZipEntry) (cd-off i64)) -> (res/Result i64 str)
+    (let ((ename (sanitize-diag-str (zipentry-name ent))))
+      (if (fx< (len lfh) 30)
+        (res/Err (cat "zip: truncated LFH for '" ename "'"))
+        (let* ((sig (le32 lfh 0))
+               (gpbf (le16 lfh 6))
+               (method (le16 lfh 8))
+               (crc (le32 lfh 14))
+               (comp0 (le32 lfh 18))
+               (uncomp0 (le32 lfh 22))
+               (nlen (le16 lfh 26))
+               (xlen (le16 lfh 28))
+               (xstart (fx+ 30 nlen))
+               (hdr-len (fx+ xstart xlen))
+               (lhoff (zipentry-lh-off ent))
+               (has-dd (not (fx= (fxand gpbf 8) 0))))
+          (cond
+            ((not (fx= sig 67324752)) (res/Err (cat "zip: bad LFH signature for '" ename "'")))
+            ((fx> hdr-len (len lfh)) (res/Err (cat "zip: truncated LFH name/extra for '" ename "'")))
+            ((not (fx= method (zipentry-method ent))) (res/Err (cat "zip: LFH/CD method mismatch for '" ename "'")))
+            ((not (fx= gpbf (zipentry-gpbf ent))) (res/Err (cat "zip: LFH/CD flags mismatch for '" ename "'")))
+            ((not (equal (sub lfh 30 xstart) (zipentry-name ent)))
+             (res/Err (cat "zip: LFH/CD filename mismatch for '" ename "'")))
+            ((or (fx< lhoff 0) (fx> lhoff cd-off) (fx> hdr-len (fx- cd-off lhoff))
+                 (fx> (zipentry-comp-size ent) (fx- (fx- cd-off lhoff) hdr-len)))
+             (res/Err (cat "zip: entry payload overflows Central Directory for '" ename "'")))
+            (has-dd
+             (match (find-zip64-extra lfh xstart hdr-len)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _) (res/Ok (fx+ lhoff hdr-len)))))
+            (t
+             (match (resolve-zip64-fields lfh xstart hdr-len uncomp0 comp0 0 0 nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok f)
+                (if (and (fx= crc (zipentry-crc32 ent))
+                         (fx= (zip64fields-uncomp f) (zipentry-uncomp-size ent))
+                         (fx= (zip64fields-comp f) (zipentry-comp-size ent)))
+                  (res/Ok (fx+ lhoff hdr-len))
+                  (res/Err (cat "zip: LFH/CD size or CRC mismatch for '" ename "'")))))))))))
+
+  ;; True when entry name is "data.pkl" or "<prefix>/data.pkl".
+  (def- is-data-pkl? ((name str)) -> bool
+    (let ((n (len name)))
+      (or (equal name "data.pkl")
+          (and (fx> n 9) (string-eq-at name (fx- n 9) "/data.pkl")))))
+
+  ;; Locates the unique PyTorch archive prefix (e.g. "archive/" or "") from CD entries.
+  (def find-pytorch-archive-prefix ((entries (map str ZipEntry))) -> (res/Result str str)
+    (let ((found
+            (map-fold
+              (lambda ((acc (list str)) (k str) (_v ZipEntry)) -> (list str)
+                (if (is-data-pkl? k) (cons k acc) acc))
+              nil entries)))
+      (cond
+        ((null found) (res/Err "checkpoint archive missing data.pkl"))
+        ((not (null (cdr found))) (res/Err "checkpoint archive has multiple data.pkl entries"))
+        (t
+         (let* ((k (car found))
+                (n (len k)))
+           (res/Ok (if (equal k "data.pkl") "" (sub k 0 (fx- n 8)))))))))
+
+  ;; Parses optional PyTorch byteorder file: returns Ok t for "little", Ok nil for "big", else Err.
+  (def parse-byteorder ((raw str)) -> (res/Result bool str)
+    (let* ((n (len raw))
+           (s0 (skip-hspace raw 0 n))
+           (e0 (trim-ws-end raw s0 n))
+           (tok (sub raw s0 e0)))
+      (cond
+        ((equal tok "little") (res/Ok t))
+        ((equal tok "big") (res/Ok nil))
+        (t (res/Err (cat "unsupported checkpoint byteorder: '" (sanitize-diag-str tok) "'"))))))
+
+  ;; Trims trailing ASCII whitespace (space, tab, CR, LF) from s[lo..hi).
+  (def- trim-ws-end ((s str) (lo i64) (hi i64)) -> i64
+    (if (fx<= hi lo)
+      lo
+      (let ((b (byte s (fx- hi 1))))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+          (trim-ws-end s lo (fx- hi 1))
+          hi))))
+
+  ;; ---- Safe PyTorch weights_only=True Pickle VM (Binary Protocols 1..5) ----
+
+  ;; One decoded tensor specification ready for contiguous F32 serialization.
+  (struct TensorSpec
+    (name str)
+    (storage-key str)
+    (storage-numel i64)
+    (storage-offset i64)
+    (shape (list i64))
+    (stride (list i64))
+    (numel i64)
+    (nbytes i64)
+    (contiguous bool))
+
+  ;; Decoded header of a legacy (non-ZIP) 5-pickle PyTorch .bin checkpoint.
+  (struct LegacyPlan
+    (specs (list TensorSpec))
+    (keys StrList)
+    (little-endian bool)
+    (data-off i64))
+
+  ;; Restricted Pickle value universe for PyTorch weights_only=True state dicts.
+  (data PVal
+    (PMark)
+    (PNone)
+    (PBool (v bool))
+    (PInt (v int))
+    (PFloat)
+    (PStr (v str))
+    (PBytes (v str))
+    (PTuple (items (list PVal)))
+    (PListRef (id i64))
+    (PDictRef (id i64))
+    (PGlobal (kind sym))
+    (PStorage (dtype str) (key str) (numel i64))
+    (PTensor (dtype str) (storage-key str) (storage-numel i64)
+             (storage-offset i64) (shape (list i64)) (stride (list i64))))
+
+  ;; Linear-time Pickle VM state with handle-addressed mutable dicts and lists.
+  (struct PVm
+    (stk (list PVal))
+    (memo (map i64 PVal))
+    (memo-next i64)
+    (dicts (map i64 (map str PVal)))
+    (lists (map i64 (list PVal)))
+    (next-id i64)
+    (steps i64)
+    (stk-depth i64))
+
+  ;; Initial empty Pickle VM state.
+  (def- pvm-init () -> PVm
+    (make-pvm nil (map) 0 (map) (map) 0 0 0))
+
+  ;; Maximum Pickle VM safety limits (prevent pathological bombs).
+  (def- max-pkl-steps () -> i64 10000000)
+  (def- max-pkl-stack () -> i64 4096)
+  (def- max-pkl-memo () -> i64 2000000)
+
+  ;; Pushes value v onto VM stack with depth bound check.
+  (def- pvm-push ((vm PVm) (v PVal)) -> (res/Result PVm str)
+    (let ((d (fx+ (pvm-stk-depth vm) 1)))
+      (if (fx> d (max-pkl-stack))
+        (res/Err "pickle: stack depth limit exceeded")
+        (res/Ok (make-pvm (cons v (pvm-stk vm)) (pvm-memo vm) (pvm-memo-next vm)
+                          (pvm-dicts vm) (pvm-lists vm) (pvm-next-id vm) (pvm-steps vm) d)))))
+
+  ;; Pops top of stack -> Ok (val . vm) or Err on underflow/mark.
+  (def- pvm-pop ((vm PVm)) -> (res/Result (pair PVal PVm) str)
+    (let ((stk (pvm-stk vm)))
+      (if (null stk)
+        (res/Err "pickle: stack underflow")
+        (match (car stk)
+          ((PMark) (res/Err "pickle: unexpected MARK on stack"))
+          (v (res/Ok (cons v (make-pvm (cdr stk) (pvm-memo vm) (pvm-memo-next vm)
+                                       (pvm-dicts vm) (pvm-lists vm) (pvm-next-id vm)
+                                       (pvm-steps vm) (fx- (pvm-stk-depth vm) 1)))))))))
+
+  ;; Pops all items down to the nearest MARK -> Ok (items-in-order . vm-without-mark).
+  (def- pop-to-mark-loop ((stk (list PVal)) (d i64) (acc (list PVal)))
+    -> (res/Result (tuple (list PVal) (list PVal) i64) str)
+    (if (null stk)
+      (res/Err "pickle: missing MARK on stack")
+      (match (car stk)
+        ((PMark) (res/Ok (vec acc (cdr stk) (fx- d 1))))
+        (v (pop-to-mark-loop (cdr stk) (fx- d 1) (cons v acc))))))
+
+  ;; Pops items since nearest MARK from VM stack.
+  (def- pvm-pop-mark ((vm PVm)) -> (res/Result (pair (list PVal) PVm) str)
+    (match (pop-to-mark-loop (pvm-stk vm) (pvm-stk-depth vm) nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok t3)
+       (res/Ok (cons (at t3 0)
+                     (make-pvm (at t3 1) (pvm-memo vm) (pvm-memo-next vm)
+                               (pvm-dicts vm) (pvm-lists vm) (pvm-next-id vm)
+                               (pvm-steps vm) (at t3 2)))))))
+
+  ;; Allocates a fresh empty dict handle and pushes (PDictRef id).
+  (def- pvm-new-dict ((vm PVm)) -> (res/Result PVm str)
+    (let ((id (pvm-next-id vm)))
+      (pvm-push (make-pvm (pvm-stk vm) (pvm-memo vm) (pvm-memo-next vm)
+                          (put (pvm-dicts vm) id (map)) (pvm-lists vm)
+                          (fx+ id 1) (pvm-steps vm) (pvm-stk-depth vm))
+                (PDictRef id))))
+
+  ;; Allocates a fresh empty list handle and pushes (PListRef id).
+  (def- pvm-new-list ((vm PVm)) -> (res/Result PVm str)
+    (let ((id (pvm-next-id vm)))
+      (pvm-push (make-pvm (pvm-stk vm) (pvm-memo vm) (pvm-memo-next vm)
+                          (pvm-dicts vm) (put (pvm-lists vm) id nil)
+                          (fx+ id 1) (pvm-steps vm) (pvm-stk-depth vm))
+                (PListRef id))))
+
+  ;; Stores top of stack in memo[mid] (rejecting empty stack or MARK).
+  (def- pvm-memo-put ((vm PVm) (mid i64) (advance-next bool)) -> (res/Result PVm str)
+    (let ((stk (pvm-stk vm)))
+      (cond
+        ((null stk) (res/Err "pickle: memo put on empty stack"))
+        ((fx< mid 0) (res/Err "pickle: negative memo id"))
+        ((fx>= (map-len (pvm-memo vm)) (max-pkl-memo)) (res/Err "pickle: memo limit exceeded"))
+        (t
+         (match (car stk)
+           ((PMark) (res/Err "pickle: cannot memoize MARK"))
+           (v (res/Ok (make-pvm stk (put (pvm-memo vm) mid v)
+                                (if advance-next (fx+ mid 1) (pvm-memo-next vm))
+                                (pvm-dicts vm) (pvm-lists vm) (pvm-next-id vm)
+                                (pvm-steps vm) (pvm-stk-depth vm)))))))))
+
+  ;; Pushes memo[mid] onto stack.
+  (def- pvm-memo-get ((vm PVm) (mid i64)) -> (res/Result PVm str)
+    (if (not (has (pvm-memo vm) mid))
+      (res/Err (cat "pickle: missing memo id " (str mid)))
+      (pvm-push vm (get (pvm-memo vm) mid))))
+
+  ;; Inserts one key-value pair into dict id (requiring string key).
+  (def- dict-set-one ((d (map str PVal)) (k PVal) (v PVal)) -> (res/Result (map str PVal) str)
+    (match k
+      ((PStr ks) (res/Ok (put d ks v)))
+      (_ (res/Err "pickle: expected string key in state dict"))))
+
+  ;; Inserts alternating k0, v0, k1, v1... items into dict d.
+  (def- dict-set-pairs ((d (map str PVal)) (items (list PVal))) -> (res/Result (map str PVal) str)
+    (cond
+      ((null items) (res/Ok d))
+      ((null (cdr items)) (res/Err "pickle: odd number of items in SETITEMS/DICT"))
+      (t
+       (match (dict-set-one d (car items) (car (cdr items)))
+         ((res/Err e) (res/Err e))
+         ((res/Ok d1) (dict-set-pairs d1 (cdr (cdr items))))))))
+
+  ;; Inserts list of 2-tuples [(k, v), ...] into dict d (for OrderedDict([(k, v), ...])).
+  (def- dict-set-tuples ((d (map str PVal)) (items (list PVal))) -> (res/Result (map str PVal) str)
+    (if (null items)
+      (res/Ok d)
+      (match (car items)
+        ((PTuple kv)
+         (if (and (pairp kv) (pairp (cdr kv)) (null (cdr (cdr kv))))
+           (match (dict-set-one d (car kv) (car (cdr kv)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok d1) (dict-set-tuples d1 (cdr items))))
+           (res/Err "pickle: OrderedDict item must be a 2-tuple")))
+        (_ (res/Err "pickle: OrderedDict items must be tuples")))))
+
+  ;; Appends items onto reversed list rev.
+  (def- list-append-rev ((rev (list PVal)) (items (list PVal))) -> (list PVal)
+    (if (null items) rev (list-append-rev (cons (car items) rev) (cdr items))))
+
+  ;; Strict weights_only=True global allowlist mapping (module, name) -> symbol.
+  (def- lookup-allowed-global ((mod-name str) (attr str)) -> (? sym)
+    (cond
+      ((and (equal mod-name "collections") (equal attr "OrderedDict")) 'ordered-dict)
+      ((and (or (equal mod-name "builtins") (equal mod-name "__builtin__")) (equal attr "dict")) 'dict)
+      ((equal mod-name "torch._utils")
+       (cond
+         ((equal attr "_rebuild_tensor_v2") 'rebuild-tensor-v2)
+         ((equal attr "_rebuild_tensor") 'rebuild-tensor)
+         ((equal attr "_rebuild_tensor_v3") 'rebuild-tensor-v3)
+         ((equal attr "_rebuild_parameter") 'rebuild-parameter)
+         ((equal attr "_rebuild_parameter_with_state") 'rebuild-parameter-with-state)
+         (t nil)))
+      ((and (equal mod-name "torch.storage") (equal attr "UntypedStorage")) 'st-untyped)
+      ((equal mod-name "torch")
+       (cond
+         ((equal attr "FloatStorage") 'st-f32)
+         ((equal attr "DoubleStorage") 'st-f64)
+         ((equal attr "HalfStorage") 'st-f16)
+         ((equal attr "BFloat16Storage") 'st-bf16)
+         ((equal attr "LongStorage") 'st-i64)
+         ((equal attr "IntStorage") 'st-i32)
+         ((equal attr "ShortStorage") 'st-i16)
+         ((equal attr "CharStorage") 'st-i8)
+         ((equal attr "ByteStorage") 'st-u8)
+         ((equal attr "BoolStorage") 'st-bool)
+         ((equal attr "UntypedStorage") 'st-untyped)
+         ((equal attr "float32") 'dt-f32)
+         ((equal attr "float64") 'dt-f64)
+         ((equal attr "float16") 'dt-f16)
+         ((equal attr "bfloat16") 'dt-bf16)
+         ((equal attr "int64") 'dt-i64)
+         ((equal attr "int32") 'dt-i32)
+         ((equal attr "int16") 'dt-i16)
+         ((equal attr "int8") 'dt-i8)
+         ((equal attr "uint8") 'dt-u8)
+         ((equal attr "bool") 'dt-bool)
+         (t nil)))
+      (t nil)))
+
+  ;; Maps a storage global symbol to its canonical dtype string (or "UNTYPED"), else "".
+  (def- storage-global-dtype ((g sym)) -> str
+    (case g
+      (st-f32 "F32")
+      (st-f64 "torch.float64")
+      (st-f16 "torch.float16")
+      (st-bf16 "torch.bfloat16")
+      (st-i64 "torch.int64")
+      (st-i32 "torch.int32")
+      (st-i16 "torch.int16")
+      (st-i8 "torch.int8")
+      (st-u8 "torch.uint8")
+      (st-bool "torch.bool")
+      (st-untyped "UNTYPED")
+      (else "")))
+
+  ;; Maps a torch.<dtype> global symbol to its canonical dtype string, else "".
+  (def- dtype-global-name ((g sym)) -> str
+    (case g
+      (dt-f32 "F32")
+      (dt-f64 "torch.float64")
+      (dt-f16 "torch.float16")
+      (dt-bf16 "torch.bfloat16")
+      (dt-i64 "torch.int64")
+      (dt-i32 "torch.int32")
+      (dt-i16 "torch.int16")
+      (dt-i8 "torch.int8")
+      (dt-u8 "torch.uint8")
+      (dt-bool "torch.bool")
+      (else "")))
+
+  ;; Validates a PyTorch storage key name (non-empty safe filename segment, no slash/backslash/ctrl).
+  (def- storage-key-safe? ((k str)) -> bool
+    (let ((n (len k)))
+      (and (fx> n 0) (fx<= n 255)
+           (not (has-ctrl-byte? k 0 n))
+           (fx= (u/valid-to k 0 n) n)
+           (fx< (bytes-find-byte k 0 47) 0)
+           (fx< (bytes-find-byte k 0 92) 0)
+           (not (equal k ".")) (not (equal k "..")))))
+
+  ;; Decodes a BINPERSID tuple: ('storage', StorageClass, key, location, numel_or_nbytes[, view_metadata]).
+  (def- decode-persid ((pid PVal)) -> (res/Result PVal str)
+    (match pid
+      ((PTuple xs)
+        (let ((k (length xs)))
+          (if (not (or (fx= k 5) (fx= k 6)))
+            (res/Err "pickle: unsupported persistent id tuple arity")
+            (match (nth 0 xs)
+              ((PStr tag)
+                (if (not (equal tag "storage"))
+                  (res/Err (cat "pickle: unsupported persistent id tag '" (sanitize-diag-str tag) "'"))
+                  (match (nth 1 xs)
+                    ((PGlobal st-cls)
+                      (let ((dt (storage-global-dtype st-cls)))
+                        (if (equal dt "")
+                          (res/Err "pickle: unsupported storage class in persistent id")
+                          (match (nth 2 xs)
+                            ((PStr skey)
+                              (cond
+                                ((not (storage-key-safe? skey))
+                                 (res/Err (cat "pickle: unsafe storage key '" (sanitize-diag-str skey) "'")))
+                                ((not (match (nth 3 xs) ((PStr _loc) t) ((PNone) t) (_ nil)))
+                                 (res/Err "pickle: storage location must be string or None"))
+                                (t
+                                 (match (nth 4 xs)
+                                   ((PInt numel)
+                                     (let ((hi-lim (if (equal dt "UNTYPED") (max-fx) 288230376151711743)))
+                                       (cond
+                                         ((or (< numel 0) (> numel hi-lim))
+                                          (res/Err "pickle: storage numel out of bounds"))
+                                         ((and (fx= k 6) (match (nth 5 xs) ((PNone) nil) (_ t)))
+                                          (res/Err "pickle: unsupported legacy storage view_metadata"))
+                                         (t
+                                          (res/Ok (PStorage dt skey (int-to-fx numel)))))))
+                                   (_ (res/Err "pickle: storage numel must be integer"))))))
+                            (_ (res/Err "pickle: storage key must be string"))))))
+                    (_ (res/Err "pickle: expected storage class in persistent id")))))
+              (_ (res/Err "pickle: persistent id tag must be string"))))))
+      (_ (res/Err "pickle: persistent id must be a tuple"))))
+
+  ;; Safely converts a validated fixnum-range int to i64.
+  (def- int-to-fx ((v int)) -> i64
+    (if (fixnump v) v (fx+ 0 0)))
+
+  ;; Converts a PTuple of non-negative PInts into (list i64), capped at rank 64.
+  (def- pval-int-tuple ((v PVal) (label str)) -> (res/Result (list i64) str)
+    (match v
+      ((PTuple xs) (pval-int-list xs 0 nil label))
+      (_ (res/Err (cat "pickle: " label " must be a tuple")))))
+
+  ;; Helper reading non-negative i64 elements from a PVal list (rank <= 64).
+  (def- pval-int-list ((xs (list PVal)) (rank i64) (acc (list i64)) (label str))
+    -> (res/Result (list i64) str)
+    (cond
+      ((null xs) (res/Ok (reverse acc)))
+      ((fx>= rank 64) (res/Err (cat "pickle: " label " rank exceeds 64")))
+      (t
+       (match (car xs)
+         ((PInt d)
+          (if (or (< d 0) (> d (max-fx)))
+            (res/Err (cat "pickle: negative or overflowing " label " entry"))
+            (pval-int-list (cdr xs) (fx+ rank 1) (cons (int-to-fx d) acc) label)))
+         (_ (res/Err (cat "pickle: non-integer entry in " label)))))))
+
+  ;; True iff v is PNone or an empty PDictRef (0 entries) -- rejects any non-empty metadata/hooks/state dict.
+  (def- pval-empty-dict-or-none? ((vm PVm) (v PVal)) -> bool
+    (match v
+      ((PNone) t)
+      ((PDictRef did) (fx= (map-len (get-or (pvm-dicts vm) did (map))) 0))
+      (_ nil)))
+
+  ;; True iff v is a PBool.
+  (def- pval-bool? ((v PVal)) -> bool
+    (match v ((PBool _b) t) (_ nil)))
+
+  ;; Reconstructs a PTensor from validated (storage, storage_offset, shape, stride) args 0..3.
+  ;; For UntypedStorage under _rebuild_tensor_v3 with F32, persistent_id[4] is nbytes: require 4-byte alignment
+  ;; and convert to (fxshr snumel 2) F32 elements (failing closed on non-F32 or unaligned lengths).
+  (def- rebuild-tensor-base ((args (list PVal)) (override-dt str)) -> (res/Result PVal str)
+    (match (nth 0 args)
+      ((PStorage dt skey snumel)
+       (let ((untyped? (equal dt "UNTYPED")))
+         (cond
+           ((and untyped? (equal override-dt ""))
+            (res/Err "pickle: UntypedStorage requires _rebuild_tensor_v3 with F32 dtype"))
+           ((and untyped? (not (equal override-dt "F32")))
+            (res/Err (cat "Expected F32 tensor for UntypedStorage in _rebuild_tensor_v3, got " override-dt)))
+           ((and untyped? (not (fx= (fxand snumel 3) 0)))
+            (res/Err "pickle: unaligned UntypedStorage byte length for F32 tensor"))
+           ((and (not untyped?) (not (equal override-dt "")) (not (equal dt override-dt)))
+            (res/Err (cat "pickle: storage dtype mismatch (" dt " vs " override-dt ") in _rebuild_tensor_v3")))
+           (t
+            (let ((eff-dt (if untyped? override-dt dt))
+                  (eff-snumel (if untyped? (fxshr snumel 2) snumel)))
+              (match (nth 1 args)
+                ((PInt soff)
+                 (if (or (< soff 0) (> soff (max-fx)))
+                   (res/Err "pickle: invalid tensor storage_offset")
+                   (match (pval-int-tuple (nth 2 args) "shape")
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok shape)
+                      (match (pval-int-tuple (nth 3 args) "stride")
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok stride)
+                         (if (not (fx= (length shape) (length stride)))
+                           (res/Err "pickle: shape and stride rank mismatch")
+                           (res/Ok (PTensor eff-dt skey eff-snumel (int-to-fx soff) shape stride)))))))))
+                (_ (res/Err "pickle: storage_offset must be integer"))))))))
+      (_ (res/Err "pickle: _rebuild_tensor arg 0 must be storage"))))
+
+  ;; Executes an allowlisted REDUCE / NEWOBJ call (callable, args-tuple) on VM state.
+  ;; Never silently discards tensor metadata, backward hooks, parameter state, or extra arguments.
+  (def- pvm-reduce ((vm PVm) (fn PVal) (args-val PVal)) -> (res/Result PVm str)
+    (match args-val
+      ((PTuple args)
+       (match fn
+         ((PGlobal g)
+          (cond
+            ((or (eq g 'ordered-dict) (eq g 'dict))
+             (let ((argc (length args)))
+               (cond
+                 ((fx= argc 0) (pvm-new-dict vm))
+                 ((fx= argc 1)
+                  (let ((items-res
+                          (match (nth 0 args)
+                            ((PListRef lid) (res/Ok (reverse (get-or (pvm-lists vm) lid nil))))
+                            ((PTuple ts) (res/Ok ts))
+                            (_ (res/Err "pickle: OrderedDict arg must be list or tuple")))))
+                    (match items-res
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok items)
+                       (match (dict-set-tuples (map) items)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok d)
+                          (let ((id (pvm-next-id vm)))
+                            (pvm-push (make-pvm (pvm-stk vm) (pvm-memo vm) (pvm-memo-next vm)
+                                                (put (pvm-dicts vm) id d) (pvm-lists vm)
+                                                (fx+ id 1) (pvm-steps vm) (pvm-stk-depth vm))
+                                      (PDictRef id)))))))))
+                 (t (res/Err "pickle: OrderedDict expects 0 or 1 argument")))))
+            ((eq g 'rebuild-tensor)
+             (if (not (fx= (length args) 4))
+               (res/Err "pickle: _rebuild_tensor requires exactly 4 arguments")
+               (match (rebuild-tensor-base args "")
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok tv) (pvm-push vm tv)))))
+            ((eq g 'rebuild-tensor-v2)
+             (let ((argc (length args)))
+               (cond
+                 ((not (or (fx= argc 6) (fx= argc 7)))
+                  (res/Err "pickle: _rebuild_tensor_v2 requires 6 or 7 arguments"))
+                 ((not (pval-bool? (nth 4 args)))
+                  (res/Err "pickle: _rebuild_tensor_v2 requires_grad must be bool"))
+                 ((not (pval-empty-dict-or-none? vm (nth 5 args)))
+                  (res/Err "pickle: unsupported non-empty backward_hooks in _rebuild_tensor_v2"))
+                 ((and (fx= argc 7) (not (pval-empty-dict-or-none? vm (nth 6 args))))
+                  (res/Err "pickle: unsupported non-empty tensor metadata in _rebuild_tensor_v2 (e.g. neg/conj views)"))
+                 (t
+                  (match (rebuild-tensor-base args "")
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tv) (pvm-push vm tv)))))))
+            ((eq g 'rebuild-tensor-v3)
+             (let ((argc (length args)))
+               (cond
+                 ((not (or (fx= argc 7) (fx= argc 8)))
+                  (res/Err "pickle: _rebuild_tensor_v3 requires 7 or 8 arguments"))
+                 ((not (pval-bool? (nth 4 args)))
+                  (res/Err "pickle: _rebuild_tensor_v3 requires_grad must be bool"))
+                 ((not (pval-empty-dict-or-none? vm (nth 5 args)))
+                  (res/Err "pickle: unsupported non-empty backward_hooks in _rebuild_tensor_v3"))
+                 ((and (fx= argc 8) (not (pval-empty-dict-or-none? vm (nth 7 args))))
+                  (res/Err "pickle: unsupported non-empty tensor metadata in _rebuild_tensor_v3 (e.g. neg/conj views)"))
+                 (t
+                  (match (nth 6 args)
+                    ((PGlobal dtg)
+                     (let ((dt (dtype-global-name dtg)))
+                       (if (equal dt "")
+                         (res/Err "pickle: unknown dtype in _rebuild_tensor_v3")
+                         (match (rebuild-tensor-base args dt)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok tv) (pvm-push vm tv))))))
+                    (_ (res/Err "pickle: invalid dtype arg in _rebuild_tensor_v3")))))))
+            ((eq g 'rebuild-parameter)
+             (cond
+               ((not (fx= (length args) 3))
+                (res/Err "pickle: _rebuild_parameter requires exactly 3 arguments"))
+               ((not (pval-bool? (nth 1 args)))
+                (res/Err "pickle: _rebuild_parameter requires_grad must be bool"))
+               ((not (pval-empty-dict-or-none? vm (nth 2 args)))
+                (res/Err "pickle: unsupported non-empty backward_hooks in _rebuild_parameter"))
+               (t
+                (match (nth 0 args)
+                  ((PTensor dt sk sn so sh st) (pvm-push vm (PTensor dt sk sn so sh st)))
+                  (_ (res/Err "pickle: _rebuild_parameter arg 0 must be tensor"))))))
+            ((eq g 'rebuild-parameter-with-state)
+             (cond
+               ((not (fx= (length args) 4))
+                (res/Err "pickle: _rebuild_parameter_with_state requires exactly 4 arguments"))
+               ((not (pval-bool? (nth 1 args)))
+                (res/Err "pickle: _rebuild_parameter_with_state requires_grad must be bool"))
+               ((not (pval-empty-dict-or-none? vm (nth 2 args)))
+                (res/Err "pickle: unsupported non-empty backward_hooks in _rebuild_parameter_with_state"))
+               ((not (pval-empty-dict-or-none? vm (nth 3 args)))
+                (res/Err "pickle: unsupported non-empty state in _rebuild_parameter_with_state"))
+               (t
+                (match (nth 0 args)
+                  ((PTensor dt sk sn so sh st) (pvm-push vm (PTensor dt sk sn so sh st)))
+                  (_ (res/Err "pickle: _rebuild_parameter_with_state arg 0 must be tensor"))))))
+            (t (res/Err "pickle: disallowed callable in REDUCE"))))
+         (_ (res/Err "pickle: non-global callable in REDUCE"))))
+      (_ (res/Err "pickle: REDUCE args must be a tuple"))))
+
+  ;; Decodes two's-complement little-endian integer of length k bytes at buf[pos..pos+k).
+  (def- decode-long-le-loop ((buf str) (pos i64) (i i64) (acc int) (mul int)) -> int
+    (if (fx<= i 0)
+      acc
+      (let* ((k (fx- i 1))
+             (b (byte buf (fx+ pos (fx- i 1)))))
+        (decode-long-le-loop buf pos k (+ (* acc 256) b) (* mul 256)))))
+
+  ;; Decodes signed two's-complement LE integer of k bytes (0 <= k <= 64) at buf[pos..pos+k).
+  (def- decode-long-le ((buf str) (pos i64) (k i64)) -> (res/Result int str)
+    (cond
+      ((fx= k 0) (res/Ok 0))
+      ((or (fx< k 0) (fx> k 64)) (res/Err "pickle: LONG byte width out of bounds"))
+      ((fx> (fx+ pos k) (len buf)) (res/Err "pickle: truncated LONG payload"))
+      (t
+       (let* ((u (decode-long-le-loop buf pos k 0 1))
+              (hi (byte buf (fx+ pos (fx- k 1)))))
+         (if (fx>= hi 128)
+           (res/Ok (- u (pow2-int (fx* k 8) 1)))
+           (res/Ok u))))))
+
+  ;; Exact 2^exp as arbitrary-precision int.
+  (def- pow2-int ((exp i64) (acc int)) -> int
+    (if (fx<= exp 0) acc (pow2-int (fx- exp 1) (* acc 2))))
+
+  ;; Reads a '\n'-terminated ASCII line from buf[pos..n) -> Ok (line . next-pos) or Err.
+  (def- read-pkl-line ((buf str) (pos i64) (n i64)) -> (res/Result (pair str i64) str)
+    (let ((nl (bytes-find-byte-in buf pos n 10)))
+      (if (fx< nl 0)
+        (res/Err "pickle: unterminated newline-delimited field")
+        (let ((end (if (and (fx> nl pos) (fx= (byte buf (fx- nl 1)) 13)) (fx- nl 1) nl)))
+          (res/Ok (cons (sub buf pos end) (fx+ nl 1)))))))
+
+  ;; Reads nbytes UTF-8 string bytes from buf[pos..n), validating bounds and UTF-8.
+  (def- read-pkl-utf8 ((buf str) (pos i64) (n i64) (nb i64)) -> (res/Result (pair str i64) str)
+    (cond
+      ((or (fx< nb 0) (fx> nb 16777216) (fx> nb (fx- n pos)))
+       (res/Err "pickle: string length out of bounds"))
+      ((fx< (u/valid-to buf pos (fx+ pos nb)) (fx+ pos nb))
+       (res/Err "pickle: invalid UTF-8 string"))
+      (t (res/Ok (cons (sub buf pos (fx+ pos nb)) (fx+ pos nb))))))
+
+  ;; Reads nbytes raw bytes from buf[pos..n).
+  (def- read-pkl-bytes ((buf str) (pos i64) (n i64) (nb i64)) -> (res/Result (pair str i64) str)
+    (if (or (fx< nb 0) (fx> nb 16777216) (fx> nb (fx- n pos)))
+      (res/Err "pickle: bytes length out of bounds")
+      (res/Ok (cons (sub buf pos (fx+ pos nb)) (fx+ pos nb)))))
+
+  ;; Handles TUPLE1 (1), TUPLE2 (2), TUPLE3 (3) opcodes.
+  (def- pvm-tuple-k ((vm PVm) (k i64)) -> (res/Result PVm str)
+    (cond
+      ((fx= k 1)
+       (match (pvm-pop vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok p1) (pvm-push (cdr p1) (PTuple (list (car p1)))))))
+      ((fx= k 2)
+       (match (pvm-pop vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok p2)
+          (match (pvm-pop (cdr p2))
+            ((res/Err e) (res/Err e))
+            ((res/Ok p1) (pvm-push (cdr p1) (PTuple (list (car p1) (car p2)))))))))
+      (t
+       (match (pvm-pop vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok p3)
+          (match (pvm-pop (cdr p3))
+            ((res/Err e) (res/Err e))
+            ((res/Ok p2)
+             (match (pvm-pop (cdr p2))
+               ((res/Err e) (res/Err e))
+               ((res/Ok p1) (pvm-push (cdr p1) (PTuple (list (car p1) (car p2) (car p3)))))))))))))
+
+  ;; Handles SETITEM (0x73) on dict at top of stack.
+  (def- pvm-setitem ((vm PVm)) -> (res/Result PVm str)
+    (match (pvm-pop vm)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pv)
+       (match (pvm-pop (cdr pv))
+         ((res/Err e) (res/Err e))
+         ((res/Ok pk)
+          (let* ((vm2 (cdr pk)) (stk (pvm-stk vm2)))
+            (if (null stk)
+              (res/Err "pickle: SETITEM missing target dict")
+              (match (car stk)
+                ((PDictRef did)
+                 (match (dict-set-one (get-or (pvm-dicts vm2) did (map)) (car pk) (car pv))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok d1)
+                    (res/Ok (make-pvm stk (pvm-memo vm2) (pvm-memo-next vm2)
+                                      (put (pvm-dicts vm2) did d1) (pvm-lists vm2)
+                                      (pvm-next-id vm2) (pvm-steps vm2) (pvm-stk-depth vm2))))))
+                (_ (res/Err "pickle: SETITEM target is not a dict"))))))))))
+
+  ;; Handles SETITEMS (0x75) on dict below MARK.
+  (def- pvm-setitems ((vm PVm)) -> (res/Result PVm str)
+    (match (pvm-pop-mark vm)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pm)
+       (let* ((items (car pm)) (vm2 (cdr pm)) (stk (pvm-stk vm2)))
+         (if (null stk)
+           (res/Err "pickle: SETITEMS missing target dict")
+           (match (car stk)
+             ((PDictRef did)
+              (match (dict-set-pairs (get-or (pvm-dicts vm2) did (map)) items)
+                ((res/Err e) (res/Err e))
+                ((res/Ok d1)
+                 (res/Ok (make-pvm stk (pvm-memo vm2) (pvm-memo-next vm2)
+                                   (put (pvm-dicts vm2) did d1) (pvm-lists vm2)
+                                   (pvm-next-id vm2) (pvm-steps vm2) (pvm-stk-depth vm2))))))
+             (_ (res/Err "pickle: SETITEMS target is not a dict"))))))))
+
+  ;; Handles APPEND (0x61) or APPENDS (0x65) on list at/below top of stack.
+  (def- pvm-append-items ((vm PVm) (items (list PVal))) -> (res/Result PVm str)
+    (let ((stk (pvm-stk vm)))
+      (if (null stk)
+        (res/Err "pickle: APPEND(S) missing target list")
+        (match (car stk)
+          ((PListRef lid)
+           (let ((rev1 (list-append-rev (get-or (pvm-lists vm) lid nil) items)))
+             (res/Ok (make-pvm stk (pvm-memo vm) (pvm-memo-next vm)
+                               (pvm-dicts vm) (put (pvm-lists vm) lid rev1)
+                               (pvm-next-id vm) (pvm-steps vm) (pvm-stk-depth vm)))))
+          (_ (res/Err "pickle: APPEND(S) target is not a list"))))))
+
+  ;; Handles BUILD (0x62): accepts None, any PDictRef attribute dict (e.g. OrderedDict._metadata from
+  ;; torch.save(module.state_dict())), or a 2-tuple of None/PDictRef on a PDictRef target, discarding
+  ;; instance attributes cleanly without mutating dict entries (matching Python OrderedDict + torch.load).
+  (def- pvm-build ((vm PVm)) -> (res/Result PVm str)
+    (match (pvm-pop vm)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pst)
+       (let ((vm2 (cdr pst)) (st (car pst)) (stk (pvm-stk (cdr pst))))
+         (if (null stk)
+           (res/Err "pickle: BUILD missing target")
+           (match (car stk)
+             ((PDictRef _did)
+              (let ((state-ok
+                      (match st
+                        ((PNone) t)
+                        ((PDictRef _sid) t)
+                        ((PTuple ts)
+                         (and (fx= (length ts) 2)
+                              (match (nth 0 ts) ((PNone) t) ((PDictRef _sid0) t) (_ nil))
+                              (match (nth 1 ts) ((PNone) t) ((PDictRef _sid1) t) (_ nil))))
+                        (_ nil))))
+                (if state-ok (res/Ok vm2) (res/Err "pickle: unsupported BUILD state"))))
+             (_ (res/Err "pickle: BUILD unsupported on non-dict object"))))))))
+
+  ;; Advances VM step counter and executes one opcode at buf[pos..n).
+  (def- pvm-step-1 ((buf str) (pos i64) (n i64) (op i64) (vm PVm))
+    -> (res/Result (tuple bool PVal PVm i64) str)
+    (cond
+      ;; PROTO (0x80)
+      ((fx= op 128)
+       (if (fx>= (fx+ pos 1) n)
+         (res/Err "pickle: truncated PROTO")
+         (let ((pv (byte buf (fx+ pos 1))))
+           (if (or (fx< pv 2) (fx> pv 5))
+             (res/Err (cat "pickle: unsupported protocol " (str pv)))
+             (res/Ok (vec nil (PNone) vm (fx+ pos 2)))))))
+      ;; FRAME (0x95): 8-byte LE frame length
+      ((fx= op 149)
+       (if (fx> (fx+ pos 9) n)
+         (res/Err "pickle: truncated FRAME")
+         (let ((flen (le64-safe buf (fx+ pos 1))))
+           (if (or (fx< flen 0) (fx> flen (fx- n (fx+ pos 9))))
+             (res/Err "pickle: FRAME length out of bounds")
+             (res/Ok (vec nil (PNone) vm (fx+ pos 9)))))))
+      ;; STOP (0x2e '.')
+      ((fx= op 46)
+       (match (pvm-pop vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (if (not (null (pvm-stk (cdr pr))))
+            (res/Err "pickle: leftover values on stack at STOP")
+            (res/Ok (vec t (car pr) (cdr pr) (fx+ pos 1)))))))
+      ;; MARK (0x28 '(')
+      ((fx= op 40)
+       (match (pvm-push vm (PMark))
+         ((res/Err e) (res/Err e))
+         ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))
+      ;; POP (0x30 '0')
+      ((fx= op 48)
+       (match (pvm-pop vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr) (res/Ok (vec nil (PNone) (cdr pr) (fx+ pos 1))))))
+      ;; POP_MARK (0x31 '1')
+      ((fx= op 49)
+       (match (pvm-pop-mark vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr) (res/Ok (vec nil (PNone) (cdr pr) (fx+ pos 1))))))
+      ;; DUP (0x32 '2')
+      ((fx= op 50)
+       (if (null (pvm-stk vm))
+         (res/Err "pickle: DUP on empty stack")
+         (match (car (pvm-stk vm))
+           ((PMark) (res/Err "pickle: cannot DUP MARK"))
+           (v (match (pvm-push vm v)
+                ((res/Err e) (res/Err e))
+                ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1)))))))))
+      ;; NONE (0x4e 'N'), NEWTRUE (0x88), NEWFALSE (0x89)
+      ((or (fx= op 78) (fx= op 136) (fx= op 137))
+       (let ((v (cond ((fx= op 78) (PNone)) ((fx= op 136) (PBool t)) (t (PBool nil)))))
+         (match (pvm-push vm v)
+           ((res/Err e) (res/Err e))
+           ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1)))))))
+      ;; EMPTY_TUPLE (0x29 ')'), EMPTY_LIST (0x5d ']'), EMPTY_DICT (0x7d '}')
+      ((fx= op 41)
+       (match (pvm-push vm (PTuple nil))
+         ((res/Err e) (res/Err e))
+         ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))
+      ((fx= op 93)
+       (match (pvm-new-list vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))
+      ((fx= op 125)
+       (match (pvm-new-dict vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))
+      ;; TUPLE1 (0x85), TUPLE2 (0x86), TUPLE3 (0x87)
+      ((or (fx= op 133) (fx= op 134) (fx= op 135))
+       (match (pvm-tuple-k vm (fx- op 132))
+         ((res/Err e) (res/Err e))
+         ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))
+      ;; TUPLE (0x74 't')
+      ((fx= op 116)
+       (match (pvm-pop-mark vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (match (pvm-push (cdr pr) (PTuple (car pr)))
+            ((res/Err e) (res/Err e))
+            ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))))
+      ;; LIST (0x6c 'l')
+      ((fx= op 108)
+       (match (pvm-pop-mark vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (let* ((vm2 (cdr pr)) (id (pvm-next-id vm2)))
+            (match (pvm-push (make-pvm (pvm-stk vm2) (pvm-memo vm2) (pvm-memo-next vm2)
+                                       (pvm-dicts vm2) (put (pvm-lists vm2) id (reverse (car pr)))
+                                       (fx+ id 1) (pvm-steps vm2) (pvm-stk-depth vm2))
+                             (PListRef id))
+              ((res/Err e) (res/Err e))
+              ((res/Ok vm3) (res/Ok (vec nil (PNone) vm3 (fx+ pos 1)))))))))
+      ;; DICT (0x64 'd')
+      ((fx= op 100)
+       (match (pvm-pop-mark vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (match (dict-set-pairs (map) (car pr))
+            ((res/Err e) (res/Err e))
+            ((res/Ok d)
+             (let* ((vm2 (cdr pr)) (id (pvm-next-id vm2)))
+               (match (pvm-push (make-pvm (pvm-stk vm2) (pvm-memo vm2) (pvm-memo-next vm2)
+                                          (put (pvm-dicts vm2) id d) (pvm-lists vm2)
+                                          (fx+ id 1) (pvm-steps vm2) (pvm-stk-depth vm2))
+                                (PDictRef id))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok vm3) (res/Ok (vec nil (PNone) vm3 (fx+ pos 1)))))))))))
+      (t (pvm-step-2 buf pos n op vm))))
+
+  ;; Second dispatch half for numeric, string, memo, global, persid, and mutation opcodes.
+  (def- pvm-step-2 ((buf str) (pos i64) (n i64) (op i64) (vm PVm))
+    -> (res/Result (tuple bool PVal PVm i64) str)
+    (cond
+      ;; BINFLOAT (0x47 'G'): 8-byte IEEE-754 float64
+      ((fx= op 71)
+       (if (fx> (fx+ pos 9) n)
+         (res/Err "pickle: truncated BINFLOAT")
+         (match (pvm-push vm (PFloat))
+           ((res/Err e) (res/Err e))
+           ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 9)))))))
+      ;; BININT1 (0x4b 'K')
+      ((fx= op 75)
+       (if (fx>= (fx+ pos 1) n)
+         (res/Err "pickle: truncated BININT1")
+         (match (pvm-push vm (PInt (byte buf (fx+ pos 1))))
+           ((res/Err e) (res/Err e))
+           ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 2)))))))
+      ;; BININT2 (0x4d 'M')
+      ((fx= op 77)
+       (if (fx> (fx+ pos 3) n)
+         (res/Err "pickle: truncated BININT2")
+         (match (pvm-push vm (PInt (le16 buf (fx+ pos 1))))
+           ((res/Err e) (res/Err e))
+           ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 3)))))))
+      ;; BININT (0x4a 'J')
+      ((fx= op 74)
+       (if (fx> (fx+ pos 5) n)
+         (res/Err "pickle: truncated BININT")
+         (let* ((u32 (le32 buf (fx+ pos 1)))
+                (v (if (fx>= u32 2147483648) (fx- u32 4294967296) u32)))
+           (match (pvm-push vm (PInt v))
+             ((res/Err e) (res/Err e))
+             ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 5))))))))
+      ;; LONG1 (0x8a)
+      ((fx= op 138)
+       (if (fx>= (fx+ pos 1) n)
+         (res/Err "pickle: truncated LONG1")
+         (let ((k (byte buf (fx+ pos 1))))
+           (match (decode-long-le buf (fx+ pos 2) k)
+             ((res/Err e) (res/Err e))
+             ((res/Ok v)
+              (match (pvm-push vm (PInt v))
+                ((res/Err e) (res/Err e))
+                ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ (fx+ pos 2) k))))))))))
+      ;; LONG4 (0x8b)
+      ((fx= op 139)
+       (if (fx> (fx+ pos 5) n)
+         (res/Err "pickle: truncated LONG4")
+         (let ((k (le32 buf (fx+ pos 1))))
+           (match (decode-long-le buf (fx+ pos 5) k)
+             ((res/Err e) (res/Err e))
+             ((res/Ok v)
+              (match (pvm-push vm (PInt v))
+                ((res/Err e) (res/Err e))
+                ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ (fx+ pos 5) k))))))))))
+      ;; SHORT_BINUNICODE (0x8c) / SHORT_BINSTRING (0x55 'U')
+      ((or (fx= op 140) (fx= op 85))
+       (if (fx>= (fx+ pos 1) n)
+         (res/Err "pickle: truncated SHORT_BINUNICODE")
+         (match (read-pkl-utf8 buf (fx+ pos 2) n (byte buf (fx+ pos 1)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok sp)
+            (match (pvm-push vm (PStr (car sp)))
+              ((res/Err e) (res/Err e))
+              ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (cdr sp)))))))))
+      ;; BINUNICODE (0x58 'X') / BINSTRING (0x54 'T')
+      ((or (fx= op 88) (fx= op 84))
+       (if (fx> (fx+ pos 5) n)
+         (res/Err "pickle: truncated BINUNICODE")
+         (match (read-pkl-utf8 buf (fx+ pos 5) n (le32 buf (fx+ pos 1)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok sp)
+            (match (pvm-push vm (PStr (car sp)))
+              ((res/Err e) (res/Err e))
+              ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (cdr sp)))))))))
+      ;; BINUNICODE8 (0x8d)
+      ((fx= op 141)
+       (if (fx> (fx+ pos 9) n)
+         (res/Err "pickle: truncated BINUNICODE8")
+         (match (read-pkl-utf8 buf (fx+ pos 9) n (le64-safe buf (fx+ pos 1)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok sp)
+            (match (pvm-push vm (PStr (car sp)))
+              ((res/Err e) (res/Err e))
+              ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (cdr sp)))))))))
+      ;; SHORT_BINBYTES (0x43 'C'), BINBYTES (0x42 'B'), BINBYTES8 (0x8e)
+      ((fx= op 67)
+       (if (fx>= (fx+ pos 1) n)
+         (res/Err "pickle: truncated SHORT_BINBYTES")
+         (match (read-pkl-bytes buf (fx+ pos 2) n (byte buf (fx+ pos 1)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok bp)
+            (match (pvm-push vm (PBytes (car bp)))
+              ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (cdr bp)))))))))
+      ((fx= op 66)
+       (if (fx> (fx+ pos 5) n)
+         (res/Err "pickle: truncated BINBYTES")
+         (match (read-pkl-bytes buf (fx+ pos 5) n (le32 buf (fx+ pos 1)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok bp)
+            (match (pvm-push vm (PBytes (car bp)))
+              ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (cdr bp)))))))))
+      ((fx= op 142)
+       (if (fx> (fx+ pos 9) n)
+         (res/Err "pickle: truncated BINBYTES8")
+         (match (read-pkl-bytes buf (fx+ pos 9) n (le64-safe buf (fx+ pos 1)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok bp)
+            (match (pvm-push vm (PBytes (car bp)))
+              ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (cdr bp)))))))))
+      (t (pvm-step-3 buf pos n op vm))))
+
+  ;; Third dispatch half for memo, globals, persid, reduce, build, and dict/list updates.
+  (def- pvm-step-3 ((buf str) (pos i64) (n i64) (op i64) (vm PVm))
+    -> (res/Result (tuple bool PVal PVm i64) str)
+    (cond
+      ;; BINPUT (0x71 'q')
+      ((fx= op 113)
+       (if (fx>= (fx+ pos 1) n)
+         (res/Err "pickle: truncated BINPUT")
+         (match (pvm-memo-put vm (byte buf (fx+ pos 1)) nil)
+           ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 2)))))))
+      ;; LONG_BINPUT (0x72 'r')
+      ((fx= op 114)
+       (if (fx> (fx+ pos 5) n)
+         (res/Err "pickle: truncated LONG_BINPUT")
+         (match (pvm-memo-put vm (le32 buf (fx+ pos 1)) nil)
+           ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 5)))))))
+      ;; MEMOIZE (0x94): CPython stores top of stack at memo[len(memo)].
+      ((fx= op 148)
+       (match (pvm-memo-put vm (map-len (pvm-memo vm)) t)
+         ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))
+      ;; BINGET (0x68 'h')
+      ((fx= op 104)
+       (if (fx>= (fx+ pos 1) n)
+         (res/Err "pickle: truncated BINGET")
+         (match (pvm-memo-get vm (byte buf (fx+ pos 1)))
+           ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 2)))))))
+      ;; LONG_BINGET (0x6a 'j')
+      ((fx= op 106)
+       (if (fx> (fx+ pos 5) n)
+         (res/Err "pickle: truncated LONG_BINGET")
+         (match (pvm-memo-get vm (le32 buf (fx+ pos 1)))
+           ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 5)))))))
+      ;; GLOBAL (0x63 'c')
+      ((fx= op 99)
+       (match (read-pkl-line buf (fx+ pos 1) n)
+         ((res/Err e) (res/Err e))
+         ((res/Ok m)
+          (match (read-pkl-line buf (cdr m) n)
+            ((res/Err e) (res/Err e))
+            ((res/Ok a)
+             (let ((g (lookup-allowed-global (car m) (car a))))
+               (if (null g)
+                 (res/Err (cat "weights_only rejected disallowed pickle global "
+                               (sanitize-diag-str (car m)) "." (sanitize-diag-str (car a))))
+                 (match (pvm-push vm (PGlobal g))
+                   ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (cdr a))))))))))))
+      ;; STACK_GLOBAL (0x93)
+      ((fx= op 147)
+       (match (pvm-pop vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pa)
+          (match (pvm-pop (cdr pa))
+            ((res/Err e) (res/Err e))
+            ((res/Ok pm)
+             (match (car pm)
+               ((PStr ms)
+                (match (car pa)
+                  ((PStr as)
+                   (let ((g (lookup-allowed-global ms as)))
+                     (if (null g)
+                       (res/Err (cat "weights_only rejected disallowed pickle global "
+                                     (sanitize-diag-str ms) "." (sanitize-diag-str as)))
+                       (match (pvm-push (cdr pm) (PGlobal g))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))))
+                  (_ (res/Err "pickle: STACK_GLOBAL name must be string"))))
+               (_ (res/Err "pickle: STACK_GLOBAL module must be string"))))))))
+      ;; BINPERSID (0x51 'Q')
+      ((fx= op 81)
+       (match (pvm-pop vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (match (decode-persid (car pr))
+            ((res/Err e) (res/Err e))
+            ((res/Ok st)
+             (match (pvm-push (cdr pr) st)
+               ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))))))
+      ;; REDUCE (0x52 'R') / NEWOBJ (0x81)
+      ((or (fx= op 82) (fx= op 129))
+       (match (pvm-pop vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pa)
+          (match (pvm-pop (cdr pa))
+            ((res/Err e) (res/Err e))
+            ((res/Ok pf)
+             (match (pvm-reduce (cdr pf) (car pf) (car pa))
+               ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))))))
+      ;; BUILD (0x62 'b')
+      ((fx= op 98)
+       (match (pvm-build vm)
+         ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))
+      ;; SETITEM (0x73 's')
+      ((fx= op 115)
+       (match (pvm-setitem vm)
+         ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))
+      ;; SETITEMS (0x75 'u')
+      ((fx= op 117)
+       (match (pvm-setitems vm)
+         ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))
+      ;; APPEND (0x61 'a')
+      ((fx= op 97)
+       (match (pvm-pop vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (match (pvm-append-items (cdr pr) (list (car pr)))
+            ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))))
+      ;; APPENDS (0x65 'e')
+      ((fx= op 101)
+       (match (pvm-pop-mark vm)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (match (pvm-append-items (cdr pr) (car pr))
+            ((res/Err e) (res/Err e)) ((res/Ok vm1) (res/Ok (vec nil (PNone) vm1 (fx+ pos 1))))))))
+      (t (res/Err (cat "pickle: unsupported opcode 0x" (hex-byte-str op))))))
+
+  ;; Formats a single byte 0..255 as two lowercase hex chars.
+  (def- hex-byte-str ((b i64)) -> str
+    (let ((digits "0123456789abcdef"))
+      (cat (bytes-byte (byte digits (fxshr (fxand b 255) 4)))
+           (bytes-byte (byte digits (fxand b 15))))))
+
+  ;; Runs the Pickle VM loop from buf[pos..n) until STOP, returning Ok (val, vm, next-pos) or Err.
+  (def- pvm-run-loop ((buf str) (pos i64) (n i64) (vm PVm)) -> (res/Result (tuple PVal PVm i64) str)
+    (cond
+      ((fx>= pos n) (res/Err "pickle: unexpected EOF before STOP"))
+      ((fx>= (pvm-steps vm) (max-pkl-steps)) (res/Err "pickle: opcode step limit exceeded"))
+      (t
+       (let ((vm-s (make-pvm (pvm-stk vm) (pvm-memo vm) (pvm-memo-next vm)
+                             (pvm-dicts vm) (pvm-lists vm) (pvm-next-id vm)
+                             (fx+ (pvm-steps vm) 1) (pvm-stk-depth vm))))
+         (match (pvm-step-1 buf pos n (byte buf pos) vm-s)
+           ((res/Err e) (res/Err e))
+           ((res/Ok step)
+            (if (at step 0)
+              (res/Ok (vec (at step 1) (at step 2) (at step 3)))
+              (pvm-run-loop buf (at step 3) n (at step 2)))))))))
+
+  ;; ---- Contiguous / Strided F32 Validation, Sorting & Chunked Extraction ----
+
+  ;; True when a tensor with (shape, stride) is already row-major C-contiguous (dims == 1 ignore stride).
+  (def- contig-rev-loop ((rsh (list i64)) (rst (list i64)) (expect i64)) -> bool
+    (cond
+      ((null rsh) t)
+      ((fx= (car rsh) 0) t)
+      ((fx= (car rsh) 1) (contig-rev-loop (cdr rsh) (cdr rst) expect))
+      ((not (fx= (car rst) expect)) nil)
+      (t (contig-rev-loop (cdr rsh) (cdr rst) (fx* expect (car rsh))))))
+
+  ;; Returns t when tensor (shape, stride) is C-contiguous (matches PyTorch Tensor.is_contiguous()).
+  (def is-contiguous-p ((shape (list i64)) (stride (list i64))) -> bool
+    (if (has-zero-dim? shape) t (contig-rev-loop (reverse shape) (reverse stride) 1)))
+
+  ;; True when any dimension in shape is 0.
+  (def- has-zero-dim? ((shape (list i64))) -> bool
+    (and (not (null shape)) (or (fx= (car shape) 0) (has-zero-dim? (cdr shape)))))
+
+  ;; Overflow-checked product of shape dimensions (in [0, max-fx / 4]), or -1 on overflow.
+  (def- checked-numel ((shape (list i64)) (acc i64)) -> i64
+    (cond
+      ((null shape) acc)
+      ((fx= (car shape) 0) 0)
+      ((fx> acc (fx/ 288230376151711743 (car shape))) -1)
+      (t (checked-numel (cdr shape) (fx* acc (car shape))))))
+
+  ;; Overflow-checked max flat storage element index soff + sum((d_i - 1) * s_i) for non-empty tensor.
+  (def- max-idx-loop ((sh (list i64)) (st (list i64)) (acc i64)) -> (res/Result i64 str)
+    (if (null sh)
+      (res/Ok acc)
+      (let ((d (car sh)) (s (car st)))
+        (if (or (fx<= d 1) (fx= s 0))
+          (max-idx-loop (cdr sh) (cdr st) acc)
+          (let ((dm1 (fx- d 1)))
+            (if (fx> dm1 (fx/ (fx- (max-fx) acc) s))
+              (res/Err "tensor stride indexing overflows 60-bit offset")
+              (max-idx-loop (cdr sh) (cdr st) (fx+ acc (fx* dm1 s)))))))))
+
+  ;; Computes the highest storage element index touched by a non-empty tensor, or soff for empty tensor.
+  (def max-storage-index ((soff i64) (shape (list i64)) (stride (list i64))) -> (res/Result i64 str)
+    (if (or (null shape) (has-zero-dim? shape))
+      (res/Ok soff)
+      (max-idx-loop shape stride soff)))
+
+  ;; Strict UTF-8 byte-order comparison a < b.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i nb) nil)
+      ((fx>= i na) t)
+      ((fx= (byte a i) (byte b i)) (str-lt-loop a b (fx+ i 1) na nb))
+      (t (fx< (byte a i) (byte b i)))))
+
+  ;; Returns t iff string a precedes b in ascending unsigned byte order.
+  (def- str-lt? ((a str) (b str)) -> bool
+    (str-lt-loop a b 0 (len a) (len b)))
+
+  ;; Merges two name-sorted TensorSpec lists in O(N) tail-recursively.
+  (def- merge-specs ((a (list TensorSpec)) (b (list TensorSpec)) (acc (list TensorSpec))) -> (list TensorSpec)
+    (cond
+      ((null a) (rev-onto acc b))
+      ((null b) (rev-onto acc a))
+      ((str-lt? (tensorspec-name (car b)) (tensorspec-name (car a)))
+       (merge-specs a (cdr b) (cons (car b) acc)))
+      (t (merge-specs (cdr a) b (cons (car a) acc)))))
+
+  ;; Prepends elements of rev onto tail in reverse order.
+  (def- (rev-onto a) ((rev (list a)) (tail (list a))) -> (list a)
+    (if (null rev) tail (rev-onto (cdr rev) (cons (car rev) tail))))
+
+  ;; Splits xs into two alternating halves for O(K log K) merge sort.
+  (def- split-specs ((xs (list TensorSpec)) (a (list TensorSpec)) (b (list TensorSpec)))
+    -> (pair (list TensorSpec) (list TensorSpec))
+    (if (null xs)
+      (cons a b)
+      (split-specs (cdr xs) (cons (car xs) b) a)))
+
+  ;; Sorts TensorSpecs strictly in ascending UTF-8 byte order of tensor name in O(K log K).
+  (def- sort-specs ((xs (list TensorSpec))) -> (list TensorSpec)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-specs xs nil nil)))
+        (merge-specs (sort-specs (car halves)) (sort-specs (cdr halves)) nil))))
+
+  ;; Merges two TensorSpec lists sorted by ascending storage-offset in O(N) tail-recursively.
+  (def- merge-specs-off ((a (list TensorSpec)) (b (list TensorSpec)) (acc (list TensorSpec))) -> (list TensorSpec)
+    (cond
+      ((null a) (rev-onto acc b))
+      ((null b) (rev-onto acc a))
+      ((fx< (tensorspec-storage-offset (car b)) (tensorspec-storage-offset (car a)))
+       (merge-specs-off a (cdr b) (cons (car b) acc)))
+      (t (merge-specs-off (cdr a) b (cons (car a) acc)))))
+
+  ;; Sorts TensorSpecs in ascending order of storage-offset in O(K log K).
+  (def- sort-specs-off ((xs (list TensorSpec))) -> (list TensorSpec)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-specs xs nil nil)))
+        (merge-specs-off (sort-specs-off (car halves)) (sort-specs-off (cdr halves)) nil))))
+
+  ;; Groups non-empty contiguous TensorSpecs by storage-key to detect tied/overlapping memory.
+  (def- group-contig-by-key ((xs (list TensorSpec)) (acc (map str (list TensorSpec)))) -> (map str (list TensorSpec))
+    (if (null xs)
+      acc
+      (let ((sp (car xs)))
+        (if (and (tensorspec-contiguous sp) (fx> (tensorspec-numel sp) 0))
+          (let ((k (tensorspec-storage-key sp)))
+            (group-contig-by-key (cdr xs) (put acc k (cons sp (get-or acc k nil)))))
+          (group-contig-by-key (cdr xs) acc)))))
+
+  ;; Checks a storage-offset-sorted list of contiguous non-empty specs on the same storage for overlaps.
+  (def- check-sorted-overlaps ((xs (list TensorSpec))) -> (res/Result bool str)
+    (if (or (null xs) (null (cdr xs)))
+      (res/Ok t)
+      (let* ((a (car xs))
+             (b (car (cdr xs)))
+             (a-end (fx+ (tensorspec-storage-offset a) (tensorspec-numel a))))
+        (if (fx< (tensorspec-storage-offset b) a-end)
+          (res/Err (cat "Some tensors share memory: '" (sanitize-diag-str (tensorspec-name a))
+                        "' and '" (sanitize-diag-str (tensorspec-name b)) "'"))
+          (check-sorted-overlaps (cdr xs))))))
+
+  ;; Checks every storage group for tied/overlapping contiguous non-empty tensors (matches safetensors.torch.save_file).
+  (def- check-shared-groups ((keys StrList) (groups (map str (list TensorSpec)))) -> (res/Result bool str)
+    (if (null keys)
+      (res/Ok t)
+      (let ((grp (get groups (car keys))))
+        (if (or (null grp) (null (cdr grp)))
+          (check-shared-groups (cdr keys) groups)
+          (match (check-sorted-overlaps (sort-specs-off grp))
+            ((res/Err e) (res/Err e))
+            ((res/Ok _) (check-shared-groups (cdr keys) groups)))))))
+
+  ;; Rejects tied or overlapping contiguous non-empty tensors sharing the same storage range,
+  ;; matching Python convert_dit_safetensors.py (v.contiguous() + safetensors.torch.save_file).
+  (def- check-shared-storage ((specs (list TensorSpec))) -> (res/Result (list TensorSpec) str)
+    (let ((groups (group-contig-by-key specs (map))))
+      (match (check-shared-groups (map-keys groups) groups)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (res/Ok specs)))))
+
+  ;; Validates every entry of a decoded state_dict and returns sorted F32 TensorSpecs.
+  (def- collect-tensor-specs ((keys StrList) (d (map str PVal)) (src-label str) (acc (list TensorSpec)))
+    -> (res/Result (list TensorSpec) str)
+    (if (null keys)
+      (check-shared-storage (sort-specs acc))
+      (let* ((k (car keys))
+             (ks (sanitize-diag-str k))
+             (v (get d k)))
+        (cond
+          ((or (fx> (len k) 4096) (fx>= (bytes-find-byte k 0 0) 0)
+               (fx< (u/valid-to k 0 (len k)) (len k)) (equal k "__metadata__"))
+           (res/Err (cat "invalid safetensors tensor name '" ks "' in " src-label)))
+          (t
+           (match v
+             ((PTensor dt skey snumel soff shape stride)
+              (if (not (equal dt "F32"))
+                (res/Err (cat "Expected F32 tensor for '" ks "', got " dt))
+                (let ((numel (checked-numel shape 1)))
+                  (if (fx< numel 0)
+                    (res/Err (cat "shape element count overflows for '" ks "'"))
+                    (match (max-storage-index soff shape stride)
+                      ((res/Err e) (res/Err (cat "tensor '" ks "': " e)))
+                      ((res/Ok max-idx)
+                       (if (or (and (fx> numel 0) (fx>= max-idx snumel))
+                               (and (fx= numel 0) (fx> soff snumel)))
+                         (res/Err (cat "tensor '" ks "' exceeds storage length"))
+                         (let ((spec (make-tensorspec k skey snumel soff shape stride
+                                       numel (fx* numel 4) (is-contiguous-p shape stride))))
+                           (collect-tensor-specs (cdr keys) d src-label (cons spec acc))))))))))
+             (_ (res/Err (cat "Non-tensor entry '" ks "' in " src-label)))))))))
+
+  ;; Parses a complete modern-ZIP data.pkl byte buffer into sorted F32 TensorSpecs.
+  (def parse-pickle-state-dict ((pkl str) (src-label str)) -> (res/Result (list TensorSpec) str)
+    (match (pvm-run-loop pkl 0 (len pkl) (pvm-init))
+      ((res/Err e) (res/Err (cat src-label ": " e)))
+      ((res/Ok res3)
+       (if (not (fx= (at res3 2) (len pkl)))
+         (res/Err (cat src-label ": trailing bytes after pickle STOP"))
+         (match (at res3 0)
+           ((PDictRef did)
+            (let ((d (get-or (pvm-dicts (at res3 1)) did (map))))
+              (collect-tensor-specs (map-keys d) d src-label nil)))
+           (_ (res/Err (cat "Expected state_dict dict in " src-label))))))))
+
+  ;; Extracts string keys from a PListRef (legacy pickle 5 deserialized_storage_keys).
+  (def- extract-str-list ((xs (list PVal)) (acc StrList)) -> (res/Result StrList str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (match (car xs)
+        ((PStr s)
+         (if (storage-key-safe? s)
+           (extract-str-list (cdr xs) (cons s acc))
+           (res/Err (cat "legacy checkpoint: unsafe storage key '" (sanitize-diag-str s) "'"))))
+        (_ (res/Err "legacy checkpoint: storage key list contains non-string")))))
+
+  ;; PyTorch legacy MAGIC_NUMBER = 0x1950a86a20f9469cfc6c.
+  (def- pytorch-legacy-magic () -> int
+    119547037146038801333356)
+
+  ;; Parses the 5-pickle header of a legacy (non-ZIP) PyTorch .bin checkpoint.
+  ;; Always decodes payloads as little-endian, ignoring sys_info.little_endian to match PyTorch torch.load
+  ;; (torch/csrc/serialization.cpp always writes little-endian payloads regardless of host endianness).
+  (def parse-legacy-bin-header ((buf str) (src-label str)) -> (res/Result LegacyPlan str)
+    (let ((n (len buf)))
+      (match (pvm-run-loop buf 0 n (pvm-init))
+        ((res/Err e) (res/Err (cat src-label ": legacy magic pickle: " e)))
+        ((res/Ok r1)
+         (match (at r1 0)
+           ((PInt magic)
+            (if (not (= magic (pytorch-legacy-magic)))
+              (res/Err (cat src-label ": invalid legacy PyTorch magic number"))
+              (match (pvm-run-loop buf (at r1 2) n (pvm-init))
+                ((res/Err e) (res/Err (cat src-label ": legacy protocol pickle: " e)))
+                ((res/Ok r2)
+                 (match (at r2 0)
+                   ((PInt pver)
+                    (if (not (= pver 1001))
+                      (res/Err (cat src-label ": invalid legacy PyTorch protocol version"))
+                      (match (pvm-run-loop buf (at r2 2) n (pvm-init))
+                        ((res/Err e) (res/Err (cat src-label ": legacy sys_info pickle: " e)))
+                        ((res/Ok r3)
+                         (match (at r3 0)
+                           ((PDictRef _sid)
+                            (match (pvm-run-loop buf (at r3 2) n (pvm-init))
+                              ((res/Err e) (res/Err (cat src-label ": legacy state_dict pickle: " e)))
+                              ((res/Ok r4)
+                               (match (at r4 0)
+                                 ((PDictRef did)
+                                  (let ((d (get-or (pvm-dicts (at r4 1)) did (map))))
+                                    (match (collect-tensor-specs (map-keys d) d src-label nil)
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok specs)
+                                       (match (pvm-run-loop buf (at r4 2) n (pvm-init))
+                                         ((res/Err e) (res/Err (cat src-label ": legacy keys pickle: " e)))
+                                         ((res/Ok r5)
+                                          (match (at r5 0)
+                                            ((PListRef lid)
+                                             (match (extract-str-list (reverse (get-or (pvm-lists (at r5 1)) lid nil)) nil)
+                                               ((res/Err e) (res/Err e))
+                                               ((res/Ok keys)
+                                                (res/Ok (make-legacyplan specs keys t (at r5 2))))))
+                                            (_ (res/Err (cat src-label ": legacy storage keys must be list"))))))))))
+                                 (_ (res/Err (cat "Expected state_dict dict in " src-label)))))))
+                           (_ (res/Err (cat src-label ": legacy sys_info must be dict"))))))))
+                   (_ (res/Err (cat src-label ": legacy protocol version must be int"))))))))
+           (_ (res/Err (cat src-label ": legacy magic must be int"))))))))
+
+  ;; ---- F32 Byte-Swap & Chunked Strided-to-Contiguous Materialization ----
+
+  ;; Byte-swaps every 4-byte F32 word in raw[i..n) into out (big-endian -> little-endian).
+  (def- bswap32-loop ((raw str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let* (((o1 !strbuf) (strbuf-push-byte! out (byte raw (fx+ i 3))))
+             ((o2 !strbuf) (strbuf-push-byte! o1 (byte raw (fx+ i 2))))
+             ((o3 !strbuf) (strbuf-push-byte! o2 (byte raw (fx+ i 1))))
+             ((o4 !strbuf) (strbuf-push-byte! o3 (byte raw i))))
+        (bswap32-loop raw (fx+ i 4) n o4))))
+
+  ;; Converts big-endian F32 bytes to little-endian F32 bytes in O(N).
+  (def bswap32-chunk ((raw str)) -> str
+    (bswap32-loop raw 0 (len raw) (strbuf-new (len raw))))
+
+  ;; Populates an i64-vec from a list of i64s starting at index i.
+  (def- list-into-i64v ((xs (list i64)) (i i64) (v !i64-vec)) -> !i64-vec
+    (if (null xs) v (list-into-i64v (cdr xs) (fx+ i 1) (i64-vec-set v i (car xs)))))
+
+  ;; Converts a flat element index into N-D coordinates in coords[0..rank-1] and stores initial storage offset at coords[rank].
+  (def- init-coords-loop ((rem i64) (d i64) (rank i64) (sh &i64-vec) (st &i64-vec) (coords !i64-vec) (off i64))
+    -> !i64-vec
+    (if (fx< d 0)
+      (i64-vec-set coords rank off)
+      (let* ((dim (i64-vec-ref sh d))
+             (c (fxmod rem dim))
+             (q (fx/ rem dim))
+             (s (i64-vec-ref st d)))
+        (init-coords-loop q (fx- d 1) rank sh st (i64-vec-set coords d c) (fx+ off (fx* c s))))))
+
+  ;; Increments N-D odometer coords[0..rank-1] by 1 element and updates flat storage offset in coords[rank] in O(1) amortized.
+  (def- bump-coords ((d i64) (rank i64) (sh &i64-vec) (st &i64-vec) (coords !i64-vec) (off i64))
+    -> !i64-vec
+    (if (fx< d 0)
+      (i64-vec-set coords rank off)
+      (let* ((c1 (fx+ (i64-vec-ref coords d) 1))
+             (dim (i64-vec-ref sh d))
+             (s (i64-vec-ref st d)))
+        (if (fx< c1 dim)
+          (i64-vec-set (i64-vec-set coords d c1) rank (fx+ off s))
+          (bump-coords (fx- d 1) rank sh st (i64-vec-set coords d 0) (fx- off (fx* (fx- dim 1) s)))))))
+
+  ;; Appends one 4-byte F32 element from storage-bytes at byte offset boff into out (little-endian).
+  (def- push-f32-elem ((raw str) (boff i64) (le bool) (out !strbuf)) -> !strbuf
+    (if le
+      (strbuf-push-slice! out raw boff (fx+ boff 4))
+      (let* (((o1 !strbuf) (strbuf-push-byte! out (byte raw (fx+ boff 3))))
+             ((o2 !strbuf) (strbuf-push-byte! o1 (byte raw (fx+ boff 2))))
+             ((o3 !strbuf) (strbuf-push-byte! o2 (byte raw (fx+ boff 1)))))
+        (strbuf-push-byte! o3 (byte raw boff)))))
+
+  ;; Materializes count contiguous little-endian F32 elements using the N-D odometer (coords[rank] holds eoff).
+  (def- strided-loop ((raw str) (rem i64) (rank i64) (sh &i64-vec) (st &i64-vec)
+                      (coords !i64-vec) (le bool) (out !strbuf)) -> str
+    (if (fx<= rem 0)
+      (strbuf-to-str out)
+      (let* ((eoff (i64-vec-ref coords rank))
+             ((o1 !strbuf) (push-f32-elem raw (fx* eoff 4) le out)))
+        (if (fx<= rem 1)
+          (strbuf-to-str o1)
+          (strided-loop raw (fx- rem 1) rank sh st
+            (bump-coords (fx- rank 1) rank sh st coords eoff) le o1)))))
+
+  ;; Materializes flat contiguous little-endian F32 elements [elem-start .. elem-start + elem-count) from storage-bytes.
+  (def extract-strided-f32-chunk ((storage-bytes str) (spec TensorSpec) (elem-start i64)
+                                  (elem-count i64) (little-endian bool)) -> str
+    (if (fx<= elem-count 0)
+      ""
+      (let ((rank (length (tensorspec-shape spec))))
+        (if (fx= rank 0)
+          (strbuf-to-str (push-f32-elem storage-bytes (fx* (tensorspec-storage-offset spec) 4)
+                                        little-endian (strbuf-new 4)))
+          (let* (((sh !i64-vec) (list-into-i64v (tensorspec-shape spec) 0 (i64-vec-make rank 0)))
+                 ((st !i64-vec) (list-into-i64v (tensorspec-stride spec) 0 (i64-vec-make rank 0)))
+                 ((c0 !i64-vec) (i64-vec-make (fx+ rank 1) 0))
+                 ((c1 !i64-vec) (init-coords-loop elem-start (fx- rank 1) rank sh st c0 (tensorspec-storage-offset spec))))
+            (strided-loop storage-bytes elem-count rank sh st c1
+                          little-endian (strbuf-new (fx* elem-count 4))))))))
+
+  ;; ---- Bounded-Memory Streaming Strided Run & Gather-Plan Helpers ----
+
+  ;; Collapses trailing contiguous unit-stride dimensions from reversed (rsh, rst).
+  (def- collapse-tail-loop ((rsh (list i64)) (rst (list i64)) (expect i64))
+    -> (tuple (list i64) (list i64) i64)
+    (if (null rsh)
+      (vec nil nil expect)
+      (let ((d (car rsh)) (s (car rst)))
+        (cond
+          ((fx= d 1) (collapse-tail-loop (cdr rsh) (cdr rst) expect))
+          ((fx= s expect) (collapse-tail-loop (cdr rsh) (cdr rst) (fx* expect d)))
+          (t (vec (reverse rsh) (reverse rst) expect))))))
+
+  ;; Collapses contiguous trailing dimensions of a non-empty tensor into (outer-shape, outer-stride, run-elems).
+  (def collapse-contig-tail ((shape (list i64)) (stride (list i64)))
+    -> (tuple (list i64) (list i64) i64)
+    (collapse-tail-loop (reverse shape) (reverse stride) 1))
+
+  ;; Product of outer-shape dimensions (1 for empty outer-shape).
+  (def- outer-count-loop ((sh (list i64)) (acc i64)) -> i64
+    (if (null sh) acc (outer-count-loop (cdr sh) (fx* acc (car sh)))))
+
+  ;; Total number of contiguous inner runs for outer-shape.
+  (def outer-slice-count ((outer-shape (list i64))) -> i64
+    (outer-count-loop outer-shape 1))
+
+  ;; Computes storage element offset for outer slice index rem across reversed (rsh, rst).
+  (def- outer-off-rev ((rem i64) (rsh (list i64)) (rst (list i64)) (acc i64)) -> i64
+    (if (null rsh)
+      acc
+      (let* ((d (car rsh))
+             (c (fxmod rem d))
+             (q (fx/ rem d)))
+        (outer-off-rev q (cdr rsh) (cdr rst) (fx+ acc (fx* c (car rst)))))))
+
+  ;; Computes storage element offset for outer slice index outer-idx of (outer-shape, outer-stride) + soff.
+  (def outer-slice-offset ((outer-idx i64) (outer-shape (list i64)) (outer-stride (list i64)) (soff i64)) -> i64
+    (outer-off-rev outer-idx (reverse outer-shape) (reverse outer-stride) soff))
+
+  ;; Sorted interleaved (src-elem-index, dst-elem-index) gather plan for one bounded output chunk.
+  ;; pairs[2*k] = src storage element index, pairs[2*k + 1] = output element index within chunk.
+  (struct GatherPlan
+    (pairs i64-vec)
+    (count i64))
+
+  ;; Source storage element index at position k of GatherPlan.
+  (def gather-src-at ((gp GatherPlan) (k i64)) -> i64
+    (i64-vec-ref (gatherplan-pairs gp) (fxshl k 1)))
+
+  ;; Destination output element index at position k of GatherPlan.
+  (def gather-dst-at ((gp GatherPlan) (k i64)) -> i64
+    (i64-vec-ref (gatherplan-pairs gp) (fx+ (fxshl k 1) 1)))
+
+  ;; Fills interleaved pairs[2*i] = src-idx, pairs[2*i+1] = i using the O(1)/elem N-D odometer.
+  (def- fill-gather-loop ((i i64) (n i64) (rank i64) (sh &i64-vec) (st &i64-vec)
+                          (coords !i64-vec) (kv !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      kv
+      (let* ((eoff (i64-vec-ref coords rank))
+             (p (fxshl i 1))
+             ((kv1 !i64-vec) (i64-vec-set (i64-vec-set kv p eoff) (fx+ p 1) i)))
+        (if (fx>= (fx+ i 1) n)
+          kv1
+          (fill-gather-loop (fx+ i 1) n rank sh st
+                            (bump-coords (fx- rank 1) rank sh st coords eoff) kv1)))))
+
+  ;; True iff interleaved pairs[0..2*n) already has non-decreasing src indices.
+  (def- pairs-sorted-p ((kv &i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx< (i64-vec-ref kv (fxshl i 1)) (i64-vec-ref kv (fxshl (fx- i 1) 1)))
+       nil)
+      (t (pairs-sorted-p kv (fx+ i 1) n))))
+
+  ;; Sifts node root down in a max-heap of size heap-sz over interleaved !i64-vec kv.
+  (def- sift-down-kv ((kv !i64-vec) (root i64) (heap-sz i64)) -> !i64-vec
+    (let ((left (fx+ (fxshl root 1) 1)))
+      (if (fx>= left heap-sz)
+        kv
+        (let* ((right (fx+ left 1))
+               (rk (i64-vec-ref kv (fxshl root 1)))
+               (lk (i64-vec-ref kv (fxshl left 1)))
+               (best0 (if (fx> lk rk) left root))
+               (bk0 (if (fx> lk rk) lk rk))
+               (best (if (and (fx< right heap-sz) (fx> (i64-vec-ref kv (fxshl right 1)) bk0)) right best0)))
+          (if (fx= best root)
+            kv
+            (let* ((rp (fxshl root 1))
+                   (bp (fxshl best 1))
+                   (bk (i64-vec-ref kv bp))
+                   (rv (i64-vec-ref kv (fx+ rp 1)))
+                   (bv (i64-vec-ref kv (fx+ bp 1)))
+                   ((kv1 !i64-vec) (i64-vec-set (i64-vec-set kv rp bk) (fx+ rp 1) bv))
+                   ((kv2 !i64-vec) (i64-vec-set (i64-vec-set kv1 bp rk) (fx+ bp 1) rv)))
+              (sift-down-kv kv2 best heap-sz)))))))
+
+  ;; Builds a max-heap bottom-up from i down to 0 over interleaved !i64-vec kv.
+  (def- build-heap-kv ((kv !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx< i 0) kv (build-heap-kv (sift-down-kv kv i n) (fx- i 1) n)))
+
+  ;; Extracts sorted ascending elements from max-heap kv of size end..1.
+  (def- drain-heap-kv ((kv !i64-vec) (end i64)) -> !i64-vec
+    (if (fx<= end 0)
+      kv
+      (let* ((ep (fxshl end 1))
+             (k0 (i64-vec-ref kv 0))
+             (v0 (i64-vec-ref kv 1))
+             (ke (i64-vec-ref kv ep))
+             (ve (i64-vec-ref kv (fx+ ep 1)))
+             ((kv1 !i64-vec) (i64-vec-set (i64-vec-set kv 0 ke) 1 ve))
+             ((kv2 !i64-vec) (i64-vec-set (i64-vec-set kv1 ep k0) (fx+ ep 1) v0)))
+        (drain-heap-kv (sift-down-kv kv2 0 end) (fx- end 1)))))
+
+  ;; Builds a source-offset-sorted GatherPlan for flat output elements [elem-start .. elem-start + elem-count).
+  (def build-strided-gather-plan ((spec TensorSpec) (elem-start i64) (elem-count i64)) -> GatherPlan
+    (if (fx<= elem-count 0)
+      (make-gatherplan (i64-vec-make 0 0) 0)
+      (let ((rank (length (tensorspec-shape spec))))
+        (if (fx= rank 0)
+          (make-gatherplan (i64-vec-set (i64-vec-make 2 0) 0 (tensorspec-storage-offset spec)) 1)
+          (let* (((sh !i64-vec) (list-into-i64v (tensorspec-shape spec) 0 (i64-vec-make rank 0)))
+                 ((st !i64-vec) (list-into-i64v (tensorspec-stride spec) 0 (i64-vec-make rank 0)))
+                 ((c0 !i64-vec) (i64-vec-make (fx+ rank 1) 0))
+                 ((c1 !i64-vec) (init-coords-loop elem-start (fx- rank 1) rank sh st c0 (tensorspec-storage-offset spec)))
+                 ((kv !i64-vec) (fill-gather-loop 0 elem-count rank sh st c1 (i64-vec-make (fxshl elem-count 1) 0))))
+            (if (or (fx<= elem-count 1) (pairs-sorted-p kv 1 elem-count))
+              (make-gatherplan kv elem-count)
+              (let* (((hp !i64-vec) (build-heap-kv kv (fx- (fxshr elem-count 1) 1) elem-count))
+                     ((sp !i64-vec) (drain-heap-kv hp (fx- elem-count 1))))
+                (make-gatherplan sp elem-count))))))))
+
+  ;; Reads a 32-bit F32 word at run-bytes[boff..boff+4) normalized to little-endian u32.
+  (def- read-f32-le-u32 ((raw str) (boff i64) (is-le bool)) -> i64
+    (if is-le
+      (bytes-u32-at raw boff)
+      (fxor (byte raw (fx+ boff 3))
+        (fxor (fxshl (byte raw (fx+ boff 2)) 8)
+          (fxor (fxshl (byte raw (fx+ boff 1)) 16)
+                (fxshl (byte raw boff) 24))))))
+
+  ;; Scatters gathered F32 elements [k..k-end) from run-bytes (starting at element s0) into out (!u8-vec).
+  (def scatter-f32-run ((out !u8-vec) (run-bytes str) (s0 i64)
+                        (gp GatherPlan) (k i64) (k-end i64) (is-le bool)) -> !u8-vec
+    (if (fx>= k k-end)
+      out
+      (let* ((boff (fx* (fx- (gather-src-at gp k) s0) 4))
+             (doff (fx* (gather-dst-at gp k) 4))
+             (w (read-f32-le-u32 run-bytes boff is-le)))
+        (scatter-f32-run (u8-vec-set-u32 out doff w) run-bytes s0 gp (fx+ k 1) k-end is-le))))
+
+  ;; ---- Byte-Exact HuggingFace Safetensors Header Encoder ----
+
+  ;; Appends one RFC 8259 / serde_json escaped byte (or \u00xx lowercase hex) to out.
+  (def- push-json-esc ((out !strbuf) (b i64)) -> !strbuf
+    (case b
+      (34 (strbuf-push-str! out "\\\""))
+      (92 (strbuf-push-str! out "\\\\"))
+      (8 (strbuf-push-str! out "\\b"))
+      (12 (strbuf-push-str! out "\\f"))
+      (10 (strbuf-push-str! out "\\n"))
+      (13 (strbuf-push-str! out "\\r"))
+      (9 (strbuf-push-str! out "\\t"))
+      (else (strbuf-push-str! out (cat "\\u00" (hex-byte-str b))))))
+
+  ;; Appends serde_json-compatible UTF-8 JSON string literal (with quotes) to out in O(N).
+  (def- push-utf8-json-str-loop ((s str) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! out 34)
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 34) (fx= b 92))
+          (push-utf8-json-str-loop s (fx+ i 1) n (push-json-esc out b))
+          (push-utf8-json-str-loop s (fx+ i 1) n (strbuf-push-byte! out b))))))
+
+  ;; Appends quoted UTF-8 JSON string literal matching Rust serde_json::to_string.
+  (def- push-utf8-json-str ((s str) (out !strbuf)) -> !strbuf
+    (push-utf8-json-str-loop s 0 (len s) (strbuf-push-byte! out 34)))
+
+  ;; Appends comma-separated integer dimensions into out.
+  (def- push-shape-dims ((dims (list i64)) (first bool) (out !strbuf)) -> !strbuf
+    (if (null dims)
+      out
+      (let* (((o1 !strbuf) (if first out (strbuf-push-byte! out 44)))
+             ((o2 !strbuf) (strbuf-push-str! o1 (str (car dims)))))
+        (push-shape-dims (cdr dims) nil o2))))
+
+  ;; Appends sorted TensorSpec entries to the safetensors JSON header buffer with exact int offsets.
+  (def- push-st-entries ((specs (list TensorSpec)) (off int) (out !strbuf)) -> !strbuf
+    (if (null specs)
+      out
+      (let* ((sp (car specs))
+             (end (+ off (tensorspec-nbytes sp)))
+             ((o1 !strbuf) (strbuf-push-byte! out 44))
+             ((o2 !strbuf) (push-utf8-json-str (tensorspec-name sp) o1))
+             ((o3 !strbuf) (strbuf-push-str! o2 ":{\"dtype\":\"F32\",\"shape\":["))
+             ((o4 !strbuf) (push-shape-dims (tensorspec-shape sp) t o3))
+             ((o5 !strbuf) (strbuf-push-str! o4 "],\"data_offsets\":["))
+             ((o6 !strbuf) (strbuf-push-str! o5 (str off)))
+             ((o7 !strbuf) (strbuf-push-byte! o6 44))
+             ((o8 !strbuf) (strbuf-push-str! o7 (str end)))
+             ((o9 !strbuf) (strbuf-push-str! o8 "]}")))
+        (push-st-entries (cdr specs) end o9))))
+
+  ;; Appends k ASCII space bytes (0x20) to out for 8-byte safetensors header alignment.
+  (def- push-spaces ((k i64) (out !strbuf)) -> !strbuf
+    (if (fx<= k 0) out (push-spaces (fx- k 1) (strbuf-push-byte! out 32))))
+
+  ;; Encodes the exact safetensors binary header prefix (8-byte LE u64 len + 8-byte space-padded JSON)
+  ;; matching HuggingFace safetensors.torch.save_file(..., metadata={"format": "pt", "source_sha256": src-sha}).
+  (def encode-safetensors-header ((specs (list TensorSpec)) (source-sha256 str)) -> (res/Result str str)
+    (let* (((sb0 !strbuf) (strbuf-new 256))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 "{\"__metadata__\":{\"format\":\"pt\",\"source_sha256\":"))
+           ((sb2 !strbuf) (push-utf8-json-str source-sha256 sb1))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 125))
+           ((sb4 !strbuf) (push-st-entries specs 0 sb3))
+           ((sb5 !strbuf) (strbuf-push-byte! sb4 125))
+           (json-len (strbuf-len sb5))
+           (pad (fxmod (fx- 8 (fxmod json-len 8)) 8))
+           (padded-len (fx+ json-len pad)))
+      (if (fx> padded-len 67108856)
+        (res/Err "safetensors header exceeds 64 MiB limit")
+        (let (((sb6 !strbuf) (push-spaces pad sb5)))
+          (res/Ok (cat (bytes-u64 padded-len) (strbuf-to-str sb6)))))))
+
+  ;; Exact arbitrary-precision sum of payload bytes across all TensorSpecs.
+  (def- total-payload-loop ((specs (list TensorSpec)) (acc int)) -> int
+    (if (null specs) acc (total-payload-loop (cdr specs) (+ acc (tensorspec-nbytes (car specs))))))
+
+  ;; Exact total payload byte count across all TensorSpecs (supports > 4 GiB checkpoints).
+  (def total-payload-bytes ((specs (list TensorSpec))) -> int
+    (total-payload-loop specs 0))
+
+  ;; ---- Byte-Exact Python json.dumps(summary, indent=2, sort_keys=True) Summary ----
+
+  ;; Conversion summary metrics for one submodel (transformer or vae).
+  (struct ConvertResult
+    (source str)
+    (source-sha str)
+    (output str)
+    (output-sha str)
+    (num-tensors i64))
+
+  ;; Formats a 16-bit code unit as 4 lowercase hex digits.
+  (def- hex-u16-str ((v i64)) -> str
+    (cat (hex-byte-str (fxshr v 8)) (hex-byte-str (fxand v 255))))
+
+  ;; Appends one UTF-8 scalar code point >= 0x80 using Python ensure_ascii=True \uXXXX / surrogate escapes.
+  (def- push-py-unicode-esc ((cp i64) (out !strbuf)) -> !strbuf
+    (if (fx< cp 65536)
+      (strbuf-push-str! out (cat "\\u" (hex-u16-str cp)))
+      (let* ((u (fx- cp 65536))
+             (hi (fx+ 55296 (fxshr u 10)))
+             (lo (fx+ 56320 (fxand u 1023))))
+        (strbuf-push-str! out (cat "\\u" (hex-u16-str hi) "\\u" (hex-u16-str lo))))))
+
+  ;; Encodes a valid UTF-8 string exactly like Python json.dumps(s, ensure_ascii=True).
+  (def- push-py-json-str-loop ((s str) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! out 34)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 32) (fx= b 34) (fx= b 92))
+           (push-py-json-str-loop s (fx+ i 1) n (push-json-esc out b)))
+          ((fx< b 128)
+           (push-py-json-str-loop s (fx+ i 1) n (strbuf-push-byte! out b)))
+          ((and (fx>= b 194) (fx<= b 223) (fx< (fx+ i 1) n))
+           (push-py-json-str-loop s (fx+ i 2) n (push-py-unicode-esc (u/cp2 b (byte s (fx+ i 1))) out)))
+          ((and (fx>= b 224) (fx<= b 239) (fx< (fx+ i 2) n))
+           (push-py-json-str-loop s (fx+ i 3) n
+             (push-py-unicode-esc (u/cp3 b (byte s (fx+ i 1)) (byte s (fx+ i 2))) out)))
+          ((and (fx>= b 240) (fx<= b 244) (fx< (fx+ i 3) n))
+           (let ((cp (fxor (fxshl (fxand b 7) 18)
+                       (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 12)
+                         (fxor (fxshl (fxand (byte s (fx+ i 2)) 63) 6)
+                               (fxand (byte s (fx+ i 3)) 63))))))
+             (push-py-json-str-loop s (fx+ i 4) n (push-py-unicode-esc cp out))))
+          (t (push-py-json-str-loop s (fx+ i 1) n (push-json-esc out b)))))))
+
+  ;; Encodes s as a Python json.dumps(s, ensure_ascii=True) string literal.
+  (def- py-json-str ((s str)) -> str
+    (strbuf-to-str (push-py-json-str-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 34))))
+
+  ;; Formats one converted submodel object at 4-space indentation with keys sorted alphabetically.
+  (def- format-one-result ((r ConvertResult)) -> str
+    (cat "{\n"
+         "      \"dtype\": \"F32\",\n"
+         "      \"num_tensors\": " (str (convertresult-num-tensors r)) ",\n"
+         "      \"output\": " (py-json-str (convertresult-output r)) ",\n"
+         "      \"output_sha256\": " (py-json-str (convertresult-output-sha r)) ",\n"
+         "      \"source\": " (py-json-str (convertresult-source r)) ",\n"
+         "      \"source_sha256\": " (py-json-str (convertresult-source-sha r)) "\n"
+         "    }"))
+
+  ;; Formats the full summary JSON identically to Python json.dumps(summary, indent=2, sort_keys=True) (no trailing \n).
+  (def format-summary-json ((dit-dir-abs str) (tr ConvertResult) (vae ConvertResult)) -> str
+    (cat "{\n"
+         "  \"converted\": {\n"
+         "    \"transformer\": " (format-one-result tr) ",\n"
+         "    \"vae\": " (format-one-result vae) "\n"
+         "  },\n"
+         "  \"dit_dir\": " (py-json-str dit-dir-abs) "\n"
+         "}")))
