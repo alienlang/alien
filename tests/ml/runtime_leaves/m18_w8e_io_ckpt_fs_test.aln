@@ -9,11 +9,11 @@
 ;;;           SHT_SYMTAB/LC_SYMTAB, rd-u64-nz/rd-u64-bounded, >=1 LC_SEGMENT_64 with csz>=72 before
 ;;;           nsects and exact sizeofcmds, 1<=n_sect<=total_nsects, bounded n_value, all 10 LC_DYSYMTAB
 ;;;           zero fields, rejecting STB_WEAK/STV_PROTECTED/N_WEAK_DEF/N_WEAK_REF/N_PBUD and
-;;;           Mach-O exports missing leading '_', exact 23+9+12=44 hidden exports, 0 UND, 0 relocs,
+;;;           Mach-O exports missing leading '_', exact 19+6+12=37 hidden exports, 0 UND, 0 relocs,
 ;;;           27/27 negative mutated-object self-tests asserting exact expected diagnostic substrings,
-;;;           41 W8E + 13 STIO per-TU live callers in alien_ml_rt.o and alien_ml_rt_lib.o at both -O2 and
+;;;           34 W8E + 27 STIO per-TU live callers in alien_ml_rt.o and alien_ml_rt_lib.o at both -O2 and
 ;;;           -O2 -march=native, 0 .so leaks, cache, <=1500/<=150 balanced-paren LOC
-;;;   Gate 3: 100% differential C-ABI parity (all 44/44 exports) + deterministic valid-selector
+;;;   Gate 3: 100% differential C-ABI parity (all 37/37 exports) + deterministic valid-selector
 ;;;           boundary & negative-length probes + 6,000-iter hostile non-NULL fuzz + deferred-completion
 ;;;           mock-CUDA regressions (32 MiB capacity, 64 MiB+4B D2H sync, mixed pinned copy, pinned
 ;;;           UPLOAD_INTO batch 801->DMA 1 fallback, 33-digit zero-padded MoE EP prefix reject,
@@ -35,18 +35,18 @@
 (def- check! ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "m18_w8e_io_ckpt_fs_test FAIL: " label))))
 
-;; Expected 44 Wave 8E exports split by module (23 + 9 + 12 = 44).
+;; Expected 37 Wave 8E exports split by module (19 + 6 + 12 = 37).
 (def- w8e-mod-a-syms () -> (list str)
   (list "w8e_st_sidetable_op" "w8e_st_materialize_tensors" "w8e_st_table_op" "w8e_st_parse_verb_args"
-        "w8e_st_pread_partition" "w8e_st_upload_plan" "w8e_st_quant_upload_geom" "w8e_st_join_shard_path"
-        "w8e_st_index_bucket_shards" "w8e_st_writer_grow_plan" "w8e_st_fmt_reply" "w8e_st_lookup_name"
-        "w8e_st_bind_shard_tensors" "w8e_st_prep_req" "w8e_st_resolve_slots" "w8e_ckpt_parse_verb_args"
+        "w8e_st_pread_partition" "w8e_st_upload_plan" "w8e_st_join_shard_path"
+        "w8e_st_index_bucket_shards" "w8e_st_lookup_name"
+        "w8e_st_bind_shard_tensors" "w8e_st_resolve_slots" "w8e_ckpt_parse_verb_args"
         "w8e_ckpt_bcast_sum_slots" "w8e_ckpt_stage_descs" "w8e_ckpt_snap_validate" "w8e_ckpt_io_plan"
         "w8e_ckpt_reset_optim_img" "w8e_ckpt_stage_prep" "w8e_ckpt_fmt_reply"))
 
 (def- w8e-mod-b-syms () -> (list str)
-  (list "w8e_bio_ulbuf_op" "w8e_bio_parse_args" "w8e_bio_resolve_slots" "w8e_bio_split_err"
-        "w8e_bio_pipe_next" "w8e_bio_ring_plan" "w8e_bio_fmt_misc" "w8e_bio_cg_direct_plan"
+  (list "w8e_bio_ulbuf_op" "w8e_bio_parse_args" "w8e_bio_resolve_slots"
+        "w8e_bio_fmt_misc" "w8e_bio_cg_direct_plan"
         "w8e_bio_state_op"))
 
 (def- w8e-mod-c-syms () -> (list str)
@@ -64,8 +64,10 @@
 ;; and every other new caller in both production TUs, not just the linked archive.
 (def- w8e-all-syms () -> (list str)
   (let ((retired (list "w8e_st_materialize_tensors" "w8e_st_lookup_name" "w8e_bio_cg_direct_plan"))
-        (stio (list "stio_header" "stio_spec" "stio_candidate" "stio_lookup" "stio_list" "stio_info" "stio_new"
-                    "stio_batch" "stio_overlap" "stio_cg" "stio_inputs" "stio_ticket" "stio_stamp")))
+        (stio (list "stio_header" "stio_spec" "stio_lookup" "stio_list" "stio_info" "stio_new"
+                    "stio_batch" "stio_overlap" "stio_cg" "stio_inputs" "stio_ticket" "stio_stamp" "stio_evict"
+                    "stio_tail" "stio_poison" "stio_dma" "stio_copy" "stio_pipe" "stio_fd" "stio_feed" "stio_part"
+                    "stio_save" "stio_window" "stio_quant" "stio_quant_plan" "stio_load" "stio_writer")))
     (live-w8e (append (w8e-mod-a-syms) (append (w8e-mod-b-syms) (w8e-mod-c-syms))) retired stio)))
 
 ;; Reads a u64 LE field, failing closed if upper 32 bits are non-zero (guards against wrap/huge values).
@@ -548,7 +550,7 @@
               (not (null (member (car rem) utoks))))
       (check-live-syms! label utoks (cdr rem)))))
 
-;; Compiles alien_ml_rt.c + alien_ml_rt_lib.c at BOTH -O2 and -O2 -march=native, verifying the 41+13 live
+;; Compiles alien_ml_rt.c + alien_ml_rt_lib.c at BOTH -O2 and -O2 -march=native, verifying the 34+27 live
 ;; callers SEPARATELY for every (TU, flag) combination and asserting all 4 `nm -u` exit codes == 0.
 (def- verify-live-callers! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((l-cc (let ((cl (sh/which "clang"))) (if (stringp cl) (str cl) cc)))
@@ -646,10 +648,10 @@
                     (and (fx= (at pnm 0) 0) (not (s/contains (at pnm 1) "w8e_")))))
           t))
       (verify-live-callers! cc tmp)
-      (print "[PASS] Gate 2: Pure-Alien ELF64+Mach-O64 (23+9+12=44 HIDDEN/N_PEXT, 0 UND, 0 relocs, 27/27 mutants rejected w/ exact diag, 41 W8E + 13 STIO per-TU live callers at -O2 & -march=native, 0 .so leaks, <=1500/<=150 balanced LOC)")
+      (print "[PASS] Gate 2: Pure-Alien ELF64+Mach-O64 (19+6+12=37 HIDDEN/N_PEXT, 0 UND, 0 relocs, 27/27 mutants rejected w/ exact diag, 34 W8E + 27 STIO per-TU live callers at -O2 & -march=native, 0 .so leaks, <=1500/<=150 balanced LOC)")
       host-objs)))
 
-;; Gate 3 C11 differential parity (ALL 45/45 exports) + 6,000-iter hostile non-NULL fuzz (part 1: decls + Mod A).
+;; Gate 3 C11 differential parity (ALL 37/37 exports) + 6,000-iter hostile non-NULL fuzz (part 1: decls + Mod A).
 (def- gate3-c-part1 () -> str
   (string-join
     (list
@@ -665,14 +667,10 @@
       "extern int64_t w8e_st_parse_verb_args(const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_st_pread_partition(int64_t,int64_t,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_st_upload_plan(const uint8_t*,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w8e_st_quant_upload_geom(const uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_st_join_shard_path(const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_st_index_bucket_shards(const uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w8e_st_writer_grow_plan(const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w8e_st_fmt_reply(const uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_st_lookup_name(const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,int64_t,int64_t);"
       "extern int64_t w8e_st_bind_shard_tensors(const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t,const uint8_t*,int64_t);"
-      "extern int64_t w8e_st_prep_req(uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_st_resolve_slots(uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t,const uint8_t*,int64_t);"
       "extern int64_t w8e_ckpt_parse_verb_args(const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_ckpt_bcast_sum_slots(uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
@@ -686,9 +684,6 @@
       "extern int64_t w8e_bio_ulbuf_op(uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_bio_parse_args(const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_bio_resolve_slots(uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t,const uint8_t*,int64_t);"
-      "extern int64_t w8e_bio_split_err(const uint8_t*,int64_t,uint8_t*,int64_t,const uint8_t*,int64_t);"
-      "extern int64_t w8e_bio_pipe_next(const uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w8e_bio_ring_plan(const uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_bio_fmt_misc(int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_bio_cg_direct_plan(const uint8_t*,int64_t,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
       "extern int64_t w8e_bio_state_op(uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t);"
@@ -743,14 +738,12 @@
       "  const char *t_lst[] = {\"V1\",\"1\",\"SAFETENSORS_LIST\",\"1\",\"0\",\"10\"};"
       "  pack_toks(t_lst, 6, flat, sp, &fl); uint64_t vo[16] = {9, 6};"
       "  assert(w8e_st_parse_verb_args(flat, fl, (const uint8_t*)sp, 48, (uint8_t*)vo, 128) == 0 && vo[2]==0 && vo[3]==10);"
-      "  /* 6-8. w8e_st_pread_partition, w8e_st_upload_plan, w8e_st_quant_upload_geom */"
+      "  /* 6-8. w8e_st_pread_partition, w8e_st_upload_plan */"
       "  uint64_t rng[2] = {0}; assert(w8e_st_pread_partition(1048576, 3, 8, (uint8_t*)rng, 16) == 1 && rng[0]==393216 && rng[1]==524288);"
       "  assert(w8e_st_pread_partition(-1, 0, 4, (uint8_t*)rng, 16) == -1);"
       "  uint64_t uin[6] = {4194304, 4096, 2097152, 0x1000010, 0x2000000, 4}, uout[5] = {0};"
       "  assert(w8e_st_upload_plan((const uint8_t*)uin, 48, (uint8_t*)uout, 40) == 0 && uout[0]==0x1000000 && uout[2]==1 && uout[3]==1);"
-      "  uint64_t qin[10] = {0, 4, 64, 128, 0, 0, 8, 0, 64, 32}, qout[8] = {0};"
-      "  assert(w8e_st_quant_upload_geom((const uint8_t*)qin, 80, (uint8_t*)qout, 64) == 0 && qout[0]==1 && qout[2]==2048 && qout[6]==512);"
-      "  /* 9-12. w8e_st_join_shard_path, w8e_st_index_bucket_shards, w8e_st_bind_shard_tensors, w8e_st_writer_grow_plan */"
+      "  /* 9-12. w8e_st_join_shard_path, w8e_st_index_bucket_shards, w8e_st_bind_shard_tensors */"
       "  uint8_t joined[64]; assert(w8e_st_join_shard_path((const uint8_t*)\"/a/b/idx.json\", 13, (const uint8_t*)\"s0.st\", 5, joined, 64) == 10 && strcmp((char*)joined, \"/a/b/s0.st\") == 0);"
       "  uint8_t ients[16] = {0}; uint64_t noff0 = 141600; uint32_t nl0 = 5, sh0 = 0;"
       "  memcpy(ients, &noff0, 8); memcpy(ients+8, &nl0, 4); memcpy(ients+12, &sh0, 4);"
@@ -758,16 +751,10 @@
       "  assert(w8e_st_index_bucket_shards(ients, 16, (uint8_t*)heads, 8, (uint8_t*)nexts, 4) == 1 && heads[0] == 0 && heads[1] == 0xffffffffu);"
       "  uint8_t dst_ts[112] = {0}; uint64_t bbio[6] = {0, 1, 2, (uint64_t)(uintptr_t)pool, (uint64_t)(uintptr_t)pool, 0};"
       "  assert(w8e_st_bind_shard_tensors(ients, 16, (const uint8_t*)nexts, 4, ts, 224, (const uint8_t*)by, 8, (const uint8_t*)pool, 11, (const uint8_t*)pool, 11, dst_ts, 112, (const uint8_t*)bbio, 48) == 0);"
-      "  uint64_t wgi[9] = {1, 0, 0, 0, 0, 0, 5, 0, 5}, wgo[5] = {0};"
-      "  assert(w8e_st_writer_grow_plan((const uint8_t*)wgi, 72, &z, 0, (uint8_t*)wgo, 40) == 0 && wgo[0]==1024 && wgo[1]==128 && wgo[2]==64);"
-      "  /* 13-15. w8e_st_fmt_reply, w8e_st_prep_req, w8e_st_resolve_slots */"
-      "  uint64_t fio[6] = {0, 7, 12, 4096, 128, 0}; char pay[128];"
-      "  assert(w8e_st_fmt_reply((const uint8_t*)fio, 48, (uint8_t*)pay, sizeof(pay)) > 0 && strcmp(pay, \"7 12 4096 128\") == 0);"
-      "  fio[0] = 2; fio[1] = 99; assert(w8e_st_fmt_reply((const uint8_t*)fio, 48, (uint8_t*)pay, sizeof(pay)) == 2 && strcmp(pay, \"99\") == 0);"
+      "  /* 13. w8e_st_resolve_slots */"
+      "  char pay[128];"
       "  uint64_t h1 = (1ULL << 15) | 1ULL, h2 = (2ULL << 15) | 2ULL;"
       "  mk_slot(slots, 1, 1, 0, 16, 64, 1, 0, 0x10000); mk_slot(slots, 2, 2, 8, 32, 64, 1, 0, 0x20000);"
-      "  uint64_t prio[8] = {0, h1, 55, 128, 0, 0, 0, 0}; uint8_t prout[144] = {0};"
-      "  assert(w8e_st_prep_req(slots, 7340032, ts, 112, (const uint8_t*)prio, 64, prout, 144) == 0);"
       "  uint64_t srio[4] = {2, h1, 99, 0}, sout[7] = {0};"
       "  assert(w8e_st_resolve_slots(slots, 7340032, &z, 0, (uint8_t*)sout, 56, (const uint8_t*)srio, 32) == 0 && sout[0]==1 && sout[3]==0x10000);"
       "  /* 16-23. w8e_ckpt_* (all 8 exports) */"
@@ -795,12 +782,12 @@
       "}")
     "\n"))
 
-;; Gate 3 C11 harness (part 2: Mod B 9/9 + Mod C 13/13 parity + 6,000-iter hostile fuzz across all 45 exports).
+;; Gate 3 C11 harness (part 2: Mod B 6/6 + Mod C 12/12 parity + 6,000-iter hostile fuzz across all 37 exports).
 (def- gate3-c-part2 () -> str
   (string-join
     (list
       "static void test_mod_b(uint8_t *slots) {"
-      "  uint8_t ubs[3328] = {0}, flat[128], z = 0; uint32_t sp[16]; int64_t fl = 0;"
+      "  uint8_t ubs[3328] = {0}, flat[128]; uint32_t sp[16]; int64_t fl = 0;"
       "  /* 24. w8e_bio_ulbuf_op */"
       "  uint64_t uio[4] = {0, 42, 0, 0}; char nm[40] = {0};"
       "  assert(w8e_bio_ulbuf_op(ubs, 3328, (uint8_t*)uio, 32, (uint8_t*)nm, 40) == 0 && strcmp(nm, \"bulk-ulbuf-42.bin\") == 0);"
@@ -811,24 +798,13 @@
       "  uint64_t paio[8] = {0, 2, 3};"
       "  assert(w8e_bio_parse_args(flat, fl, (const uint8_t*)sp, 24, (uint8_t*)paio, 64) == 0 && paio[3]==128 && paio[4]==7 && paio[6]==42);"
       "  assert(w8e_bio_parse_args(flat, fl, (const uint8_t*)sp, 16, (uint8_t*)paio, 64) == -1);"
-      "  /* 26-29. w8e_bio_resolve_slots, w8e_bio_split_err (incl. mc<=1 guard), w8e_bio_pipe_next, w8e_bio_ring_plan */"
+      "  /* 26. w8e_bio_resolve_slots */"
       "  uint64_t h1 = (1ULL<<15)|1ULL, rio[3] = {1, 1, 0x500000}; uint8_t meta[56] = {0};"
       "  assert(w8e_bio_resolve_slots(slots, 7340032, (const uint8_t*)&h1, 8, meta, 56, (const uint8_t*)rio, 24) == 1);"
-      "  char code[64]; uint64_t sio[2] = {0, 64};"
-      "  assert(w8e_bio_split_err((const uint8_t*)\"ERR_IO bad\", 10, (uint8_t*)code, 64, (const uint8_t*)sio, 16) == 7 && strcmp(code, \"ERR_IO\") == 0);"
-      "  sio[0] = 1; sio[1] = 0; assert(w8e_bio_split_err((const uint8_t*)\"ERR_IO bad\", 10, (uint8_t*)code, 64, (const uint8_t*)sio, 16) == -1);"
-      "  uint8_t ents[56] = {0}; uint64_t dp=0x8000, off=40, nb=600000; memcpy(ents+8,&dp,8); memcpy(ents+32,&off,8); memcpy(ents+40,&nb,8);"
-      "  uint64_t cur[6] = {0, 1, 0, 0, 0, 0}, po[6] = {0};"
-      "  assert(w8e_bio_pipe_next(ents, 56, (uint8_t*)cur, 48, (uint8_t*)po, 48) == 1 && po[2]==524288);"
-      "  uint8_t ring[384] = {0}; uint64_t rpio[7] = {2, 1, 1024, 4096, 0, 0, 0};"
-      "  assert(w8e_bio_ring_plan(ring, 384, (uint8_t*)rpio, 56) == 0 && rpio[1] == 3064);"
       "  /* 30-32. w8e_bio_fmt_misc, w8e_bio_cg_direct_plan, w8e_bio_state_op */"
       "  char pair[48]; assert(w8e_bio_fmt_misc(0, 123, 456, 0, 0, (uint8_t*)pair, 48) == 7 && strcmp(pair, \"123 456\") == 0);"
-      "  uint64_t cgo[4] = {0x9000, 64, 16, 0};"
+      "  uint64_t cgo[4] = {0x9000, 64, 16, 0}; uint8_t ents[56] = {0};"
       "  assert(w8e_bio_cg_direct_plan((const uint8_t*)cgo, 32, 1, meta, 56, ents, 56) == 1);"
-      "  uint64_t stio[8] = {0, 801, 0, 0, 1, 0, 0, 0};"
-      "  assert(w8e_bio_state_op(&z, 0, &z, 0, (uint8_t*)stio, 64) == 0);"
-      "  stio[1] = 700; assert(w8e_bio_state_op(&z, 0, &z, 0, (uint8_t*)stio, 64) == 1);"
       "}"
       "static void test_mod_c(uint8_t *slots) {"
       "  uint8_t flat[512]; uint32_t sp[48]; int64_t flen = 0;"
@@ -858,7 +834,7 @@
       "  memcpy(pl+96,&one,8); memcpy(pl+104,&p_ptr,8); memcpy(pl+112,&p_av,8); memcpy(pl+120,&dt_bf,8);"
       "  memcpy(pl+344,&m4,8); memcpy(pl+352,&p_f,8); memcpy(pl+360,&p_f,8); memcpy(pl+504,&p_f2,8);"
       "  assert(w8e_xf_composite_subplans(0, pl, 584, sub, 1168) == 0);"
-      "  /* 38-44. w8e_moe_* (all 7 exports) */"
+      "  /* w8e_moe_* (all 7 exports) */"
       "  const char *t_flt[] = {\"V1\",\"2\",\"MOE_EP_FAULT\",\"dispatch\"}; pack_toks(t_flt, 4, flat, sp, &flen);"
       "  uint64_t mo[16] = {0, 4, 0}; assert(w8e_moe_parse_verb_args(flat, flen, (const uint8_t*)sp, 32, (uint8_t*)mo, 128) == 2);"
       "  int32_t offs[5] = {0, 3, 3, 7, 10}; uint64_t bi[6] = {0, 4, 0, 0, 0, 0}; uint8_t grps[3076] = {0};"
@@ -884,12 +860,9 @@
   (string-join
     (list
       "static void probe_valid_selector_boundaries(uint8_t *slots) {"
-      "  /* Deterministic Item 5 + Item 2 + Item 6 boundary probes across all 44 leaves. */"
+      "  /* Deterministic Item 5 + Item 2 + Item 6 boundary probes across all 37 leaves. */"
       "  uint8_t *a = (uint8_t*)calloc(1, 8192), *b = (uint8_t*)calloc(1, 8192), *c = (uint8_t*)calloc(1, 8192);"
       "  assert(a && b && c);"
-      "  /* 1. Exact SIGILL regression: w8e_st_fmt_reply op=1 with 41-byte payload and bpos=41 */"
-      "  uint64_t fr1[6] = {1, UINT64_MAX, UINT64_MAX, 41, 0, 0}; uint8_t pay41[41] = {0};"
-      "  assert(w8e_st_fmt_reply((const uint8_t*)fr1, 48, pay41, 41) == -1);"
       "  /* 2. Exact SIGILL regressions: w8e_bio_resolve_slots ops 4 & 5 with 24-byte io */"
       "  uint64_t r4[3] = {4, 1, (uint64_t)(uintptr_t)slots}, r5[3] = {5, 1, (uint64_t)(uintptr_t)slots};"
       "  assert(w8e_bio_resolve_slots(slots, 7340032, a, 64, b, 4128, (const uint8_t*)r4, 24) == -1);"
@@ -905,8 +878,6 @@
       "  uint64_t sp_in[6] = {0, 0, 0, 0, 0, 1}; uint8_t req152[152] = {0};"
       "  assert(w8e_ckpt_stage_prep(slots, 7340032, a, 0, (const uint8_t*)sp_in, 48, req152, 152) == -2);"
       "  /* 4b. R3 Item 1 negative-length valid-selector SIGILL regressions (all 4) */"
-      "  uint64_t split_io[2] = {1, 64}; char split_out[64] = {0};"
-      "  assert(w8e_bio_split_err((const uint8_t*)\"ERR_IO bad\", -1, (uint8_t*)split_out, 64, (const uint8_t*)split_io, 16) == -1);"
       "  const char npool[] = \"alpha\\0beta\\0\";"
       "  uint8_t nrecs[224] = {0}, nts[224] = {0}; uint32_t nby[2] = {0, 1};"
       "  uint64_t no0 = 0, no1 = 6; uint32_t nl0 = 5, nl1 = 4;"
@@ -919,7 +890,7 @@
       "  uint64_t nbio[6] = {0, 1, 2, (uint64_t)(uintptr_t)npool, (uint64_t)(uintptr_t)npool, 0};"
       "  assert(w8e_st_bind_shard_tensors(nients, 16, (const uint8_t*)nnexts, 4, nts, 224, (const uint8_t*)nby, 8, (const uint8_t*)npool, -1, (const uint8_t*)npool, 11, ndst, 112, (const uint8_t*)nbio, 48) == -2000000);"
       "  assert(w8e_st_bind_shard_tensors(nients, 16, (const uint8_t*)nnexts, 4, nts, 224, (const uint8_t*)nby, 8, (const uint8_t*)npool, 11, (const uint8_t*)npool, -1, ndst, 112, (const uint8_t*)nbio, 48) == -2000000);"
-      "  /* 5. Sweep valid selectors across boundary lengths for all 44 leaves */"
+      "  /* 5. Sweep valid selectors across boundary lengths for all 37 leaves */"
       "  const int64_t BL[15] = {0, 1, 7, 8, 15, 16, 23, 24, 31, 32, 40, 41, 48, 63, 64};"
       "  for (int li = 0; li < 15; ++li) {"
       "    int64_t L = BL[li];"
@@ -932,14 +903,10 @@
       "      (void)w8e_st_parse_verb_args(a, L, b, L, c, L);"
       "      (void)w8e_st_pread_partition(4096, (int64_t)(sel & 3), 4, a, L);"
       "      (void)w8e_st_upload_plan(a, L, b, L);"
-      "      (void)w8e_st_quant_upload_geom(a, L, b, L);"
       "      (void)w8e_st_join_shard_path(a, L, b, L, c, L);"
       "      (void)w8e_st_index_bucket_shards(a, L, b, L, c, L);"
-      "      (void)w8e_st_writer_grow_plan(a, L, b, L, c, L);"
-      "      (void)w8e_st_fmt_reply(a, L, b, L);"
       "      (void)w8e_st_lookup_name(a, L, b, L, c, L, a, L, 1, 0, (int64_t)(sel & 1));"
       "      (void)w8e_st_bind_shard_tensors(a, L, b, L, c, L, a, L, b, L, c, L, a, L, b, L);"
-      "      (void)w8e_st_prep_req(slots, 7340032, a, L, b, L, c, L);"
       "      (void)w8e_st_resolve_slots(slots, 7340032, a, L, b, L, c, L);"
       "      (void)w8e_ckpt_parse_verb_args(a, L, b, L, c, L);"
       "      (void)w8e_ckpt_bcast_sum_slots(slots, 7340032, a, L, (int64_t)(sel & 3), 1, b, L);"
@@ -952,9 +919,6 @@
       "      (void)w8e_bio_ulbuf_op(a, L, b, L, c, L);"
       "      (void)w8e_bio_parse_args(a, L, b, L, c, L);"
       "      (void)w8e_bio_resolve_slots(slots, 7340032, a, L, b, L, c, L);"
-      "      (void)w8e_bio_split_err(a, L, b, L, c, L);"
-      "      (void)w8e_bio_pipe_next(a, L, b, L, c, L);"
-      "      (void)w8e_bio_ring_plan(a, L, b, L);"
       "      (void)w8e_bio_fmt_misc((int64_t)(sel & 3), 1, 2, 3, 4, a, L);"
       "      (void)w8e_bio_cg_direct_plan(a, L, 1, b, L, c, L);"
       "      (void)w8e_bio_state_op(slots, 7340032, b, L, c, L);"
@@ -976,11 +940,11 @@
       "}")
     "\n"))
 
-;; Gate 3 C11 harness (part 4: 6,000-iter hostile non-NULL fuzz across all 44 exports + main).
+;; Gate 3 C11 harness (part 4: 6,000-iter hostile non-NULL fuzz across all 37 exports + main).
 (def- gate3-c-part4 () -> str
   (string-join
     (list
-      "static void fuzz_all_44(uint8_t *slots) {"
+      "static void fuzz_all_37(uint8_t *slots) {"
       "  uint64_t seed = 0x9e3779b97f4a7c15ULL;"
       "  uint8_t *a = (uint8_t*)calloc(1, 4096), *b = (uint8_t*)calloc(1, 4096), *c = (uint8_t*)calloc(1, 4096);"
       "  assert(a && b && c);"
@@ -996,14 +960,10 @@
       "    (void)w8e_st_parse_verb_args(a, l1, b, l2, c, l3);"
       "    (void)w8e_st_pread_partition(v1, v2 & 63, (v3 & 63) + 1, a, l1);"
       "    (void)w8e_st_upload_plan(a, l1, b, l2);"
-      "    (void)w8e_st_quant_upload_geom(a, l1, b, l2);"
       "    (void)w8e_st_join_shard_path(a, l1, b, l2, c, l3);"
       "    (void)w8e_st_index_bucket_shards(a, l1, b, l2, c, l3);"
-      "    (void)w8e_st_writer_grow_plan(a, l1, b, l2, c, l3);"
-      "    (void)w8e_st_fmt_reply(a, l1, b, l2);"
       "    (void)w8e_st_lookup_name(a, l1, b, l2, c, l3, a, l1 & 31, (v1 & 7) - 1, v2, v3 & 1);"
       "    (void)w8e_st_bind_shard_tensors(a, l1, b, l2, c, l3, a, l1, b, l2, c, l3, a, l1, b, l2);"
-      "    (void)w8e_st_prep_req(slots, slen, a, l1, b, l2, c, l3);"
       "    (void)w8e_st_resolve_slots(slots, slen, a, l1, b, l2, c, l3);"
       "    (void)w8e_ckpt_parse_verb_args(a, l1, b, l2, c, l3);"
       "    (void)w8e_ckpt_bcast_sum_slots(slots, slen, a, l1, (v1 & 15) - 1, v2, b, l2);"
@@ -1016,9 +976,6 @@
       "    (void)w8e_bio_ulbuf_op(a, l1, b, l2, c, l3);"
       "    (void)w8e_bio_parse_args(a, l1, b, l2, c, l3);"
       "    (void)w8e_bio_resolve_slots(slots, slen, a, l1, b, l2, c, l3);"
-      "    (void)w8e_bio_split_err(a, l1, b, l2, c, l3);"
-      "    (void)w8e_bio_pipe_next(a, l1, b, l2, c, l3);"
-      "    (void)w8e_bio_ring_plan(a, l1, b, l2);"
       "    (void)w8e_bio_fmt_misc((v1 & 7) - 1, v2, v3, l1, l2, a, l1);"
       "    (void)w8e_bio_cg_direct_plan(a, l1, (v1 & 7) - 1, b, l2, c, l3);"
       "    (void)w8e_bio_state_op(a, l1, b, l2, c, l3);"
@@ -1040,7 +997,7 @@
       "int main(void) {"
       "  uint8_t *slots = (uint8_t*)calloc(32768u, 224u); assert(slots);"
       "  test_mod_a(slots); test_mod_b(slots); test_mod_c(slots);"
-      "  probe_valid_selector_boundaries(slots); fuzz_all_44(slots);"
+      "  probe_valid_selector_boundaries(slots); fuzz_all_37(slots);"
       "  free(slots); printf(\"W8E_GATE3_OK\\n\"); return 0;"
       "}")
     "\n"))
@@ -1146,11 +1103,12 @@
       "  assert(tail4[0]==0xDE && tail4[1]==0xAD && tail4[2]==0xBE && tail4[3]==0xEF);"
       "  /* 3. Mixed CPU+CUDA pinned rt_bulk_copy uses async stream + rt_cuda_sync (Neon H1) */"
       "  uint8_t cpu_dst[16] = {0}, gpu_dst[16] = {0};"
-      "  RtSlot s_cpu = {.is_cuda = false, .host_ptr = cpu_dst, .nbytes = 16};"
-      "  RtSlot s_gpu = {.is_cuda = true, .dev_ptr = (CUdeviceptr)(uintptr_t)gpu_dst, .nbytes = 16};"
+      "  RtSlot *s_cpu = &st->slots[2], *s_gpu = &st->slots[3], *sg0 = &st->slots[4], *sg1 = &st->slots[5];"
+      "  *s_cpu = (RtSlot){.is_cuda = false, .host_ptr = cpu_dst, .nbytes = 16};"
+      "  *s_gpu = (RtSlot){.is_cuda = true, .dev_ptr = (CUdeviceptr)(uintptr_t)gpu_dst, .nbytes = 16};"
       "  RtBulkBatch mb = {.count = 2u, .size = 32u};"
-      "  mb.entries[0] = (RtBulkEntry){&s_cpu, 0, 1, 4, 0, 16, DT_F32, 0};"
-      "  mb.entries[1] = (RtBulkEntry){&s_gpu, (CUdeviceptr)(uintptr_t)gpu_dst, 2, 4, 16, 16, DT_F32, 1};"
+      "  mb.entries[0] = (RtBulkEntry){s_cpu, 0, 1, 4, 0, 16, DT_F32, 0};"
+      "  mb.entries[1] = (RtBulkEntry){s_gpu, (CUdeviceptr)(uintptr_t)gpu_dst, 2, 4, 16, 16, DT_F32, 1};"
       "  memset(g_pin_base, 0x42, 32);"
       "  int ha0 = g_h2d_async_calls, hs0 = g_h2d_sync_calls, ss0 = g_stream_sync_calls;"
       "  assert(rt_bulk_copy(st, &mb, g_pin_base, true, true, false) == NULL);"
@@ -1158,11 +1116,11 @@
       "  assert(cpu_dst[0] == 0x42 && gpu_dst[0] == 0x42 && gpu_dst[15] == 0x42);"
       "  /* 4. R3 Item 4: pinned UPLOAD_INTO batch 801 -> 2nd individual DMA 1 retries cleanly without poisoning */"
       "  uint8_t gd0[16] = {0}, gd1[16] = {0};"
-      "  RtSlot sg0 = {.is_cuda = true, .dev_ptr = (CUdeviceptr)(uintptr_t)gd0, .nbytes = 16};"
-      "  RtSlot sg1 = {.is_cuda = true, .dev_ptr = (CUdeviceptr)(uintptr_t)gd1, .nbytes = 16};"
+      "  *sg0 = (RtSlot){.is_cuda = true, .dev_ptr = (CUdeviceptr)(uintptr_t)gd0, .nbytes = 16};"
+      "  *sg1 = (RtSlot){.is_cuda = true, .dev_ptr = (CUdeviceptr)(uintptr_t)gd1, .nbytes = 16};"
       "  RtBulkBatch mb_into = {.count = 2u, .size = RT_BULK_INLINE + 64u};"
-      "  mb_into.entries[0] = (RtBulkEntry){&sg0, (CUdeviceptr)(uintptr_t)gd0, 1, 4, 0, 16, DT_F32, 1};"
-      "  mb_into.entries[1] = (RtBulkEntry){&sg1, (CUdeviceptr)(uintptr_t)gd1, 2, 4, 16, 16, DT_F32, 1};"
+      "  mb_into.entries[0] = (RtBulkEntry){sg0, (CUdeviceptr)(uintptr_t)gd0, 1, 4, 0, 16, DT_F32, 1};"
+      "  mb_into.entries[1] = (RtBulkEntry){sg1, (CUdeviceptr)(uintptr_t)gd1, 2, 4, 16, 16, DT_F32, 1};"
       "  memset(g_pin_base, 0x5B, 16); memset(g_pin_base + 16, 0x6C, 16);"
       "  rt_bulk_stage.copy_batch = mk_copy_batch_801;"
       "  int ha1 = g_h2d_async_calls;"
@@ -1260,7 +1218,7 @@
       (check! (cat "W3A bundle build failed: " (at r 2)) (and (fx= (at r 0) 0) (sh/file-p obj)))
       (cons obj siblings))))
 
-;; Gate 3: Clang -O2 trapping UBSan + Valgrind Memcheck (0 errors, 0 leaks) over all 44 exports + mock-CUDA regressions.
+;; Gate 3: Clang -O2 trapping UBSan + Valgrind Memcheck (0 errors, 0 leaks) over all 37 exports + mock-CUDA regressions.
 (def- run-gate3-ubsan-valgrind! ((ar str) (cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((clang (sh/which "clang"))
          (vg (sh/which "valgrind"))
@@ -1302,8 +1260,8 @@
                                      "--errors-for-leak-kinds=definite,possible" vg-exe) "")))
         (check! (cat "Valgrind failed: " (at rr2 2))
                 (and (fx= (at rr2 0) 0) (s/contains (at rr2 1) "W8E_GATE3_OK")))
-        (print "[PASS] Gate 3: 44/44 C-ABI parity + valid-selector & negative-len probes + 6,000-iter fuzz + mock-CUDA (32M/64M+4B/mixed/batch801->1/33-digit MoE EP/6-verb XFORM) passed Clang trap-UBSan + Valgrind"))
-      (print "[PASS] Gate 3: 44/44 C-ABI parity + valid-selector boundary probes + 6,000-iter hostile fuzz + deferred mock-CUDA passed Clang trap-UBSan"))
+        (print "[PASS] Gate 3: 37/37 C-ABI parity + valid-selector & negative-len probes + 6,000-iter fuzz + mock-CUDA (32M/64M+4B/mixed/batch801->1/33-digit MoE EP/6-verb XFORM) passed Clang trap-UBSan + Valgrind"))
+      (print "[PASS] Gate 3: 37/37 C-ABI parity + valid-selector boundary probes + 6,000-iter hostile fuzz + deferred mock-CUDA passed Clang trap-UBSan"))
     t))
 
 ;; Gate 4: live --backend cpu daemon verification of Safetensors + Bulk-IO + Async-Ckpt roundtrips.

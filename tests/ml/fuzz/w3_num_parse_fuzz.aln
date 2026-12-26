@@ -20,7 +20,7 @@
 (extern-c np-suf-max "w3np_suffix_max" () -> i32)
 (extern-c np-split-ref "w3np_split_ref" ((tok c-ptr) (idx c-ptr) (suf c-ptr)) -> i32)
 (extern-c np-spec "w3np_parse_spec" ((tok c-str) (ro c-ptr) (s8 c-ptr) (no c-ptr) (nl c-ptr)) -> i32)
-(extern-c np-st-utf8 "w3np_st_utf8_len" ((p c-ptr) (n i64)) -> i64)
+(extern-c np-st-utf8 "stp_as_utf8_len" ((p c-ptr) (n i64) (pos i64)) -> i64)
 (extern-c np-jag-f "w3np_jag_parse_f" ((tok c-str) (o c-ptr)) -> i32)
 (extern-c np-opt-f "w3np_optim_parse_f64" ((tok c-str) (o c-ptr)) -> i32)
 (extern-c np-jag-opts "w3np_jag_opts" ((line c-ptr) (fl c-ptr) (pn c-ptr) (ef c-ptr) (c64 c-ptr)) -> i32)
@@ -176,7 +176,7 @@
 
 (def- check-st-utf8 ((p int) (i i64) (n i64) (tok str)) -> i64 (!io !ffi)
   (if (fx>= i n) 0
-    (let ((l (np-st-utf8 (+ p i) (fx- n i))))
+    (let ((l (np-st-utf8 (+ p i) (fx- n i) 0)))
       (if (fx= l 0) (die! "spec name not UTF-8" tok)
         (check-st-utf8 p (fx+ i l) n tok)))))
 
