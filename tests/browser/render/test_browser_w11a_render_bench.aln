@@ -1,0 +1,712 @@
+;;; tests/browser/render/test_browser_w11a_render_bench.aln
+;;; Fast, offline, deterministic self-test for bench/browser/render_quality/score_render_quality.aln.
+;;; Verifies 8x8/16x16/foreground SSIM (incl. tiny images & edge remainders), RGB color fidelity,
+;;; background-relative blank detection, strict input validation, O(N log N) sweep layout non-jank
+;;; checks with scrolled viewport clipping, fixtures.json loading (25 fixtures + hidpi_viewport),
+;;; PNG codec round-trip, and live AlienBrowser rendering with bundled TrueType fonts.
+
+(import result :as res)
+(import image :as img)
+(import png :as png)
+(import browser.web_engine :as we)
+(import score_render_quality :as srq)
+
+;; Record one assertion pass/fail into (pair passed failed), printing diagnostic on failure.
+(def- chk ((ok bool) (msg str) (st (pair i64 i64))) -> (pair i64 i64) (!io)
+  (if ok
+    (cons (fx+ (car st) 1) (cdr st))
+    (progn
+      (print (cat "[FAIL] " msg "\n"))
+      (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Fill a solid RGBA8 u8-vec of dimensions w x h with constant (r, g, b, 255).
+(def- fill-rgba-go ((buf !u8-vec) (o i64) (nbytes i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= o nbytes)
+    buf
+    (let* (((b1 !u8-vec) (u8-vec-set buf o r))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ o 1) g))
+           ((b3 !u8-vec) (u8-vec-set b2 (fx+ o 2) b))
+           ((b4 !u8-vec) (u8-vec-set b3 (fx+ o 3) 255)))
+      (fill-rgba-go b4 (fx+ o 4) nbytes r g b))))
+
+;; Allocate a solid w x h RGBA8 framebuffer filled with (r, g, b, 255).
+(def- make-solid ((w i64) (h i64) (r i64) (g i64) (b i64)) -> u8-vec
+  (let* ((nb (fx* (fx* w h) 4))
+         ((buf !u8-vec) (fill-rgba-go (u8-vec-make nb 255) 0 nb r g b)))
+    buf))
+
+;; Draw a solid rectangle [x0..x1) x [y0..y1) into mutable w x h RGBA8 buffer.
+(def- paint-rect-go ((buf !u8-vec) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (x i64)
+                     (r i64) (g i64) (b i64)) -> !u8-vec
+  (cond
+    ((fx>= y y1) buf)
+    ((fx>= x x1) (paint-rect-go buf w x0 x1 (fx+ y 1) y1 x0 r g b))
+    (t
+     (let* ((o (fx* (fx+ (fx* y w) x) 4))
+            ((b1 !u8-vec) (u8-vec-set buf o r))
+            ((b2 !u8-vec) (u8-vec-set b1 (fx+ o 1) g))
+            ((b3 !u8-vec) (u8-vec-set b2 (fx+ o 2) b))
+            ((b4 !u8-vec) (u8-vec-set b3 (fx+ o 3) 255)))
+       (paint-rect-go b4 w x0 x1 y y1 (fx+ x 1) r g b)))))
+
+;; Compute exact integer SSIM luminance (77*R + 150*G + 29*B) >> 8.
+(def- pix-luma ((r i64) (g i64) (b i64)) -> i64
+  (fxshr (fx+ (fx+ (fx* 77 r) (fx* 150 g)) (fx* 29 b)) 8))
+
+;; Convert an RGBA8 buffer to exact-luminance grayscale (Y, Y, Y, 255) matching SSIM luminance weights.
+(def- desaturate-go ((src u8-vec) (dst !u8-vec) (o i64) (nbytes i64)) -> !u8-vec
+  (if (fx>= o nbytes)
+    dst
+    (let* ((y (pix-luma (u8-vec-ref src o) (u8-vec-ref src (fx+ o 1)) (u8-vec-ref src (fx+ o 2))))
+           ((d1 !u8-vec) (u8-vec-set dst o y))
+           ((d2 !u8-vec) (u8-vec-set d1 (fx+ o 1) y))
+           ((d3 !u8-vec) (u8-vec-set d2 (fx+ o 2) y))
+           ((d4 !u8-vec) (u8-vec-set d3 (fx+ o 3) 255)))
+      (desaturate-go src d4 (fx+ o 4) nbytes))))
+
+;; Return an exact integer luminance-preserving grayscale copy of an RGBA8 buffer.
+(def- to-grayscale ((src u8-vec)) -> u8-vec
+  (let* ((nb (u8-vec-len src))
+         ((out !u8-vec) (desaturate-go src (u8-vec-make nb 255) 0 nb)))
+    out))
+
+;; Clamp integer channel to [0, 255].
+(def- clamp-u8 ((v i64)) -> i64
+  (cond ((fx< v 0) 0) ((fx> v 255) 255) (t v)))
+
+;; Minimum of two integers.
+(def- imin2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Maximum fixed-point scale k in [0..256] keeping y - (k * d) / 256 inside [0, 255].
+(def- max-flip-scale ((y i64) (d i64)) -> i64
+  (cond
+    ((fx> d 0) (fx/ (fx* y 256) d))
+    ((fx< d 0) (fx/ (fx* (fx- 255 y) 256) (fx- 0 d)))
+    (t 256)))
+
+;; Adjust (r, g, b) by +/-1 channel steps until pix-luma equals want exactly (never overshoots since weights < 256).
+(def- adjust-luma-go ((r i64) (g i64) (b i64) (want i64)) -> (tuple i64 i64 i64)
+  (let ((cur (pix-luma r g b)))
+    (cond
+      ((fx= cur want) (vec r g b))
+      ((fx< cur want)
+       (cond
+         ((fx< g 255) (adjust-luma-go r (fx+ g 1) b want))
+         ((fx< r 255) (adjust-luma-go (fx+ r 1) g b want))
+         (t (adjust-luma-go r g (fx+ b 1) want))))
+      (t
+       (cond
+         ((fx> g 0) (adjust-luma-go r (fx- g 1) b want))
+         ((fx> r 0) (adjust-luma-go (fx- r 1) g b want))
+         (t (adjust-luma-go r g (fx- b 1) want)))))))
+
+;; Reflect each pixel's RGB across its luminance gray while preserving exact integer SSIM luminance.
+(def- hue-flip-go ((src u8-vec) (dst !u8-vec) (o i64) (nbytes i64)) -> !u8-vec
+  (if (fx>= o nbytes)
+    dst
+    (let* ((r (u8-vec-ref src o))
+           (g (u8-vec-ref src (fx+ o 1)))
+           (b (u8-vec-ref src (fx+ o 2)))
+           (y (pix-luma r g b))
+           (dr (fx- r y)) (dg (fx- g y)) (db (fx- b y))
+           (k (imin2 256 (imin2 (max-flip-scale y dr) (imin2 (max-flip-scale y dg) (max-flip-scale y db)))))
+           (r0 (clamp-u8 (fx- y (fx/ (fx* k dr) 256))))
+           (g0 (clamp-u8 (fx- y (fx/ (fx* k dg) 256))))
+           (b0 (clamp-u8 (fx- y (fx/ (fx* k db) 256))))
+           (rgb (adjust-luma-go r0 g0 b0 y))
+           ((d1 !u8-vec) (u8-vec-set dst o (at rgb 0)))
+           ((d2 !u8-vec) (u8-vec-set d1 (fx+ o 1) (at rgb 1)))
+           ((d3 !u8-vec) (u8-vec-set d2 (fx+ o 2) (at rgb 2)))
+           ((d4 !u8-vec) (u8-vec-set d3 (fx+ o 3) 255)))
+      (hue-flip-go src d4 (fx+ o 4) nbytes))))
+
+;; Return an exact integer luminance-preserving hue-complement copy of an RGBA8 buffer.
+(def- to-iso-hue-flip ((src u8-vec)) -> u8-vec
+  (let* ((nb (u8-vec-len src))
+         ((out !u8-vec) (hue-flip-go src (u8-vec-make nb 255) 0 nb)))
+    out))
+
+;; Count pixels where exact integer SSIM luminance differs between RGBA8 buffers a and b.
+(def- count-luma-diffs-go ((a u8-vec) (b u8-vec) (o i64) (nbytes i64) (acc i64)) -> i64
+  (if (fx>= o nbytes)
+    acc
+    (let* ((ya (pix-luma (u8-vec-ref a o) (u8-vec-ref a (fx+ o 1)) (u8-vec-ref a (fx+ o 2))))
+           (yb (pix-luma (u8-vec-ref b o) (u8-vec-ref b (fx+ o 1)) (u8-vec-ref b (fx+ o 2)))))
+      (count-luma-diffs-go a b (fx+ o 4) nbytes (if (fx= ya yb) acc (fx+ acc 1))))))
+
+;; Return total pixel count with differing exact integer SSIM luminance between a and b.
+(def- count-luma-diffs ((a u8-vec) (b u8-vec)) -> i64
+  (count-luma-diffs-go a b 0 (u8-vec-len a) 0))
+
+;; Build a synthetic 64x64 RGBA8 test card with background (br,bg,bb) and colored patch [x0..x1) x [y0..y1).
+(def- make-patch-card ((br i64) (bg i64) (bb i64) (x0 i64) (x1 i64) (y0 i64) (y1 i64)
+                       (r i64) (g i64) (b i64)) -> u8-vec
+  (let* ((nb (fx* (fx* 64 64) 4))
+         ((b0 !u8-vec) (fill-rgba-go (u8-vec-make nb 255) 0 nb br bg bb))
+         ((b1 !u8-vec) (paint-rect-go b0 64 x0 x1 y0 y1 x0 r g b)))
+    b1))
+
+;; Build a synthetic 64x64 RGBA8 test card with background (br,bg,bb) and colored patch [8..32)^2.
+(def- make-card-bg ((br i64) (bg i64) (bb i64) (r i64) (g i64) (b i64)) -> u8-vec
+  (make-patch-card br bg bb 8 32 8 32 r g b))
+
+;; Build a synthetic 128x128 multi-color page (header, sidebar, colored cards & badges on white).
+(def- make-multicolor-page () -> u8-vec
+  (let* ((nb (fx* (fx* 128 128) 4))
+         ((b0 !u8-vec) (fill-rgba-go (u8-vec-make nb 255) 0 nb 255 255 255))
+         ((b1 !u8-vec) (paint-rect-go b0 128 0 128 0 20 0 32 88 210))
+         ((b2 !u8-vec) (paint-rect-go b1 128 8 60 28 72 8 220 48 48))
+         ((b3 !u8-vec) (paint-rect-go b2 128 68 120 28 72 68 24 168 72))
+         ((b4 !u8-vec) (paint-rect-go b3 128 8 60 80 120 8 235 140 20))
+         ((b5 !u8-vec) (paint-rect-go b4 128 68 120 80 120 68 148 48 210)))
+    b5))
+
+;; Build a synthetic 64x64 RGBA8 test card on a white background.
+(def- make-card ((r i64) (g i64) (b i64)) -> u8-vec
+  (make-card-bg 255 255 255 r g b))
+
+;; Build a 17x17 RGBA8 buffer with an optional stripe on its right edge.
+(def- make-17x17 ((edge-diff? bool)) -> u8-vec
+  (let* ((nb (fx* (fx* 17 17) 4))
+         ((b0 !u8-vec) (fill-rgba-go (u8-vec-make nb 255) 0 nb 255 255 255))
+         ((b1 !u8-vec) (if edge-diff? (paint-rect-go b0 17 16 17 0 17 16 0 0 0) b0)))
+    b1))
+
+;; Verify core scorer math, RGB color fidelity, and background-relative blank detection.
+(def- test-scorer-math ((s0 (pair i64 i64))) -> (pair i64 i64) (!io)
+  (let* ((white (make-solid 64 64 255 255 255))
+         (black (make-solid 64 64 0 0 0))
+         (red (make-solid 64 64 255 0 0))
+         (green (make-solid 64 64 0 130 0))
+         (blue (make-solid 64 64 0 0 255))
+         (dred (make-solid 64 64 97 0 0))
+         (g200 (make-solid 64 64 200 200 200))
+         (g100 (make-solid 64 64 100 100 100))
+         (card-a (make-card 30 90 210))
+         (card-near (make-card 36 96 204))
+         (card-shift (make-card-bg 246 246 246 30 90 210))
+         (blk-wpatch (make-card-bg 0 0 0 255 255 255))
+         (p14-red (make-patch-card 255 255 255 20 44 20 44 255 0 0))
+         (p14-grn (make-patch-card 255 255 255 20 44 20 44 0 130 0))
+         (p25-red (make-patch-card 255 255 255 16 48 16 48 255 0 0))
+         (p25-grn (make-patch-card 255 255 255 16 48 16 48 0 130 0))
+         (mc-page (make-multicolor-page))
+         (mc-gray (to-grayscale mc-page))
+         (mc-flip (to-iso-hue-flip mc-page))
+         (ng-card-a (make-patch-card 130 124 130 8 56 24 40 32 32 32))
+         (ng-card-b (make-patch-card 125 128 125 8 56 24 40 32 32 32))
+         (ng-sol-a (make-solid 64 64 130 124 130))
+         (ng-sol-b (make-solid 64 64 125 128 125))
+         (dk-navy (make-patch-card 255 255 255 8 56 24 40 0 0 23))
+         (dk-navy-g (to-grayscale dk-navy))
+         (dk-navy-f (to-iso-hue-flip dk-navy))
+         (sc-id (srq/score-rgba-pair card-a card-a 64 64))
+         (sc-nr (srq/score-rgba-pair card-a card-near 64 64))
+         (sc-bw (srq/score-rgba-pair white black 64 64))
+         (sc-blank (srq/score-rgba-pair white card-a 64 64))
+         (sc-rg (srq/score-rgba-pair red green 64 64))
+         (sc-bdr (srq/score-rgba-pair blue dred 64 64))
+         (sc-gr (srq/score-rgba-pair g200 g100 64 64))
+         (sc-bmiss (srq/score-rgba-pair black blk-wpatch 64 64))
+         (sc-sh9 (srq/score-rgba-pair card-shift card-a 64 64))
+         (sc-p14 (srq/score-rgba-pair p14-red p14-grn 64 64))
+         (sc-p25 (srq/score-rgba-pair p25-red p25-grn 64 64))
+         (sc-mc-gray (srq/score-rgba-pair mc-page mc-gray 128 128))
+         (sc-mc-flip (srq/score-rgba-pair mc-page mc-flip 128 128))
+         (sc-ng-card (srq/score-rgba-pair ng-card-a ng-card-b 64 64))
+         (sc-ng-sol (srq/score-rgba-pair ng-sol-a ng-sol-b 64 64))
+         (sc-dk-gray (srq/score-rgba-pair dk-navy dk-navy-g 64 64))
+         (sc-dk-flip (srq/score-rgba-pair dk-navy dk-navy-f 64 64))
+         (s1 (chk (and (f64> (srq/pixelscore-exact-pct sc-id) 99.99)
+                       (f64> (srq/pixelscore-near-pct sc-id) 99.99)
+                       (f64< (srq/pixelscore-mae sc-id) 0.001)
+                       (f64< (srq/pixelscore-rmse sc-id) 0.001)
+                       (f64> (srq/pixelscore-ssim sc-id) 0.9999)
+                       (f64> (srq/pixelscore-ssim16 sc-id) 0.9999)
+                       (f64> (srq/pixelscore-fg-ssim sc-id) 0.9999)
+                       (f64> (srq/pixelscore-quad-parity sc-id) 0.9999)
+                       (equal (srq/pixelscore-grade sc-id) "CLEAN"))
+                  "identical RGBA pair scores 100% exact/SSIM=1.0/CLEAN" s0))
+         (s2 (chk (and (f64< (srq/pixelscore-exact-pct sc-nr) 95.0)
+                       (f64> (srq/pixelscore-near-pct sc-nr) 99.99)
+                       (f64> (srq/pixelscore-ssim16 sc-nr) 0.98)
+                       (equal (srq/pixelscore-grade sc-nr) "CLEAN"))
+                  "small +/-6 channel AA delta passes near-match & CLEAN grade" s1))
+         (s3 (chk (and (f64< (srq/pixelscore-exact-pct sc-bw) 0.01)
+                       (f64> (srq/pixelscore-mae sc-bw) 254.0)
+                       (f64> (srq/pixelscore-rmse sc-bw) 254.0)
+                       (f64< (srq/pixelscore-ssim sc-bw) 0.01)
+                       (equal (srq/pixelscore-grade sc-bw) "BROKEN"))
+                  "white vs black scores MAE~255/SSIM~0/BROKEN" s2))
+         (s4 (chk (and (f64< (srq/pixelscore-nw-ab sc-blank) 0.001)
+                       (f64> (srq/pixelscore-nw-ref sc-blank) 0.10)
+                       (f64< (srq/pixelscore-nonjank-score sc-blank) 16.0)
+                       (equal (srq/pixelscore-grade sc-blank) "BROKEN"))
+                  "blank white render vs non-blank ref triggers BROKEN fail-safe" s3))
+         (s5 (chk (and (f64> (srq/pixelscore-mae sc-rg) 128.0)
+                       (f64< (srq/pixelscore-nonjank-score sc-rg) 70.0)
+                       (not (equal (srq/pixelscore-grade sc-rg) "CLEAN"))
+                       (f64> (srq/pixelscore-mae sc-bdr) 117.0)
+                       (f64< (srq/pixelscore-nonjank-score sc-bdr) 70.0)
+                       (not (equal (srq/pixelscore-grade sc-bdr) "CLEAN"))
+                       (f64> (srq/pixelscore-mae sc-gr) 99.0)
+                       (f64< (srq/pixelscore-nonjank-score sc-gr) 70.0))
+                  "isoluminant red/green, blue/dark-red, and gray 200/100 never grade CLEAN" s4))
+         (s6 (chk (and (f64< (srq/pixelscore-nonjank-score sc-bmiss) 16.0)
+                       (equal (srq/pixelscore-grade sc-bmiss) "BROKEN")
+                       (f64> (srq/pixelscore-fg-ssim sc-sh9) 0.999)
+                       (f64> (srq/pixelscore-quad-parity sc-sh9) 0.999)
+                       (equal (srq/pixelscore-grade sc-sh9) "CLEAN"))
+                  "blank black missing white patch caught as BROKEN; 9-level bg shift keeps fg-SSIM/quad clean" s5))
+         (s7 (chk (and (f64< (srq/pixelscore-nonjank-score sc-p14) 85.0)
+                       (not (equal (srq/pixelscore-grade sc-p14) "CLEAN"))
+                       (f64< (srq/pixelscore-fg-color-fid sc-p14) 0.80)
+                       (f64< (srq/pixelscore-nonjank-score sc-p25) 70.0)
+                       (not (equal (srq/pixelscore-grade sc-p25) "CLEAN"))
+                       (f64< (srq/pixelscore-fg-color-fid sc-p25) 0.55))
+                  "14% central and 25% red-vs-isoluminant-green patches on white never score CLEAN" s6))
+         (s8 (chk (and (fx= (count-luma-diffs mc-page mc-gray) 0)
+                       (fx= (count-luma-diffs mc-page mc-flip) 0)
+                       (f64< (srq/pixelscore-nonjank-score sc-mc-gray) 85.0)
+                       (not (equal (srq/pixelscore-grade sc-mc-gray) "CLEAN"))
+                       (f64< (srq/pixelscore-fg-color-fid sc-mc-gray) 0.88)
+                       (f64< (srq/pixelscore-nonjank-score sc-mc-flip) 85.0)
+                       (not (equal (srq/pixelscore-grade sc-mc-flip) "CLEAN"))
+                       (f64< (srq/pixelscore-fg-color-fid sc-mc-flip) 0.70))
+                  "multi-color page desaturated to exact-luma grayscale or hue-flipped never scores CLEAN" s7))
+         (s9 (chk (and (not (f64< (srq/pixelscore-nonjank-score sc-ng-card) 95.0))
+                       (equal (srq/pixelscore-grade sc-ng-card) "CLEAN")
+                       (not (f64< (srq/pixelscore-nonjank-score sc-ng-sol) 95.0))
+                       (equal (srq/pixelscore-grade sc-ng-sol) "CLEAN"))
+                  "64x64 near-gray (130,124,130)->(125,128,125) card & solid stay >= 95.0 CLEAN" s8))
+         (s10 (chk (and (fx= (count-luma-diffs dk-navy dk-navy-g) 0)
+                        (fx= (count-luma-diffs dk-navy dk-navy-f) 0)
+                        (f64< (srq/pixelscore-nonjank-score sc-dk-gray) 85.0)
+                        (not (equal (srq/pixelscore-grade sc-dk-gray) "CLEAN"))
+                        (f64< (srq/pixelscore-nonjank-score sc-dk-flip) 85.0)
+                        (not (equal (srq/pixelscore-grade sc-dk-flip) "CLEAN")))
+                   "64x64 white card + 48x16 dark saturated navy (0,0,23) exact-luma gray/flip score < 85.0" s9)))
+    s10))
+
+;; Build a white card with an unchanged navy patch above the patch under test.
+(def- make-two-patch-card ((r i64) (g i64) (b i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make (fx* 64 (fx* 64 4)) 255))
+         ((b1 !u8-vec) (paint-rect-go b0 64 8 56 8 24 8 0 0 23))
+         ((b2 !u8-vec) (paint-rect-go b1 64 8 56 32 48 8 r g b)))
+    b2))
+
+;; Check that neither unchanged dark chroma nor a dark background can mask exact-luma color loss.
+(def- check-chroma-dilution ((a u8-vec) (gray u8-vec) (flip u8-vec) (label str) (st (pair i64 i64)))
+    -> (pair i64 i64) (!io)
+  (let* ((sc-g (srq/score-rgba-pair a gray 64 64))
+         (sc-f (srq/score-rgba-pair a flip 64 64))
+         (g (srq/pixelscore-nonjank-score sc-g))
+         (f (srq/pixelscore-nonjank-score sc-f)))
+    (chk (and (fx= (count-luma-diffs a gray) 0)
+              (fx= (count-luma-diffs a flip) 0)
+              (f64< g 85.0)
+              (f64< f 85.0)
+              (not (equal (srq/pixelscore-grade sc-g) "CLEAN"))
+              (not (equal (srq/pixelscore-grade sc-f) "CLEAN")))
+         (cat label ": exact-luma gray=" (srq/fmt-fixed g 2) " flip=" (srq/fmt-fixed f 2)) st)))
+
+;; Cover dilution by a (2,6,23) background and by an unchanged (0,0,23) patch.
+(def- test-chroma-dilution ((s0 (pair i64 i64))) -> (pair i64 i64) (!io)
+  (let* ((bg-a (make-patch-card 2 6 23 8 56 24 40 0 0 64))
+         (bg-g (make-patch-card 2 6 23 8 56 24 40 7 7 7))
+         (flip (to-iso-hue-flip (make-solid 1 1 0 0 64)))
+         (bg-f (make-patch-card 2 6 23 8 56 24 40 (u8-vec-ref flip 0) (u8-vec-ref flip 1) (u8-vec-ref flip 2)))
+         (s1 (check-chroma-dilution bg-a bg-g bg-f "dark background must not mask the (0,0,64) patch" s0)))
+    (check-chroma-dilution (make-two-patch-card 0 0 24) (make-two-patch-card 2 2 2) (make-two-patch-card 2 3 0)
+                          "unchanged (0,0,23) patch must not mask the (0,0,24) patch" s1)))
+
+;; Verify tiny images (< 16x16), partial edge remainders on 17x17, and strict input validation fail-closed.
+(def- test-edges-and-validation ((s0 (pair i64 i64))) -> (pair i64 i64) (!io)
+  (let* ((i1 (make-solid 1 1 80 120 160))
+         (i4 (make-solid 4 4 80 120 160))
+         (i8 (make-solid 8 8 80 120 160))
+         (i15 (make-solid 15 15 80 120 160))
+         (sc1 (srq/score-rgba-pair i1 i1 1 1))
+         (sc4 (srq/score-rgba-pair i4 i4 4 4))
+         (sc8 (srq/score-rgba-pair i8 i8 8 8))
+         (sc15 (srq/score-rgba-pair i15 i15 15 15))
+         (a17 (make-17x17 nil))
+         (b17 (make-17x17 t))
+         (s8-17 (srq/compute-ssim-8x8 a17 b17 17 17))
+         (s16-17 (srq/compute-ssim-16x16 a17 b17 17 17))
+         (fg17 (srq/compute-fg-ssim-8x8 a17 b17 17 17))
+         (thin-a (make-solid 4 17 255 255 255))
+         (thin-b (let* (((buf !u8-vec) (u8-vec-make 272 255))
+                         ((patch !u8-vec) (paint-rect-go buf 4 1 3 16 17 1 0 0 0))) patch))
+         (thin-ssim (srq/compute-ssim-block thin-a thin-b 4 17 17))
+         (short-buf (u8-vec-make 12 255))
+         (long-buf (u8-vec-make 20 255))
+         (ok-2x2 (make-solid 2 2 100 100 100))
+         (sc-neg (srq/score-rgba-pair ok-2x2 ok-2x2 -2 2))
+         (sc-zero (srq/score-rgba-pair ok-2x2 ok-2x2 0 2))
+         (sc-short (srq/score-rgba-pair short-buf ok-2x2 2 2))
+         (sc-long (srq/score-rgba-pair long-buf ok-2x2 2 2))
+         (i4-red (make-solid 4 4 255 0 0))
+         (sc4-gray (srq/score-rgba-pair i4-red (to-grayscale i4-red) 4 4))
+         (sc4-flip (srq/score-rgba-pair i4-red (to-iso-hue-flip i4-red) 4 4))
+         (i4-dblue (make-solid 4 4 0 0 64))
+         (i4-dblue-g (to-grayscale i4-dblue))
+         (i4-dblue-f (to-iso-hue-flip i4-dblue))
+         (sc4-db-gray (srq/score-rgba-pair i4-dblue i4-dblue-g 4 4))
+         (sc4-db-flip (srq/score-rgba-pair i4-dblue i4-dblue-f 4 4))
+         (i4-dnavy (make-solid 4 4 0 0 23))
+         (i4-dnavy-g (to-grayscale i4-dnavy))
+         (i4-dnavy-f (to-iso-hue-flip i4-dnavy))
+         (sc4-dn-gray (srq/score-rgba-pair i4-dnavy i4-dnavy-g 4 4))
+         (sc4-dn-flip (srq/score-rgba-pair i4-dnavy i4-dnavy-f 4 4))
+         (i4-muted (make-solid 4 4 140 120 130))
+         (i4-muted-g (to-grayscale i4-muted))
+         (i4-muted-f (to-iso-hue-flip i4-muted))
+         (sc4-mu-gray (srq/score-rgba-pair i4-muted i4-muted-g 4 4))
+         (sc4-mu-flip (srq/score-rgba-pair i4-muted i4-muted-f 4 4))
+         (sc4-ng (srq/score-rgba-pair (make-solid 4 4 130 124 130) (make-solid 4 4 125 128 125) 4 4))
+         (s1 (chk (and (f64= (srq/pixelscore-nonjank-score sc1) 100.0)
+                       (equal (srq/pixelscore-grade sc1) "CLEAN")
+                       (f64= (srq/pixelscore-nonjank-score sc4) 100.0)
+                       (equal (srq/pixelscore-grade sc4) "CLEAN")
+                       (f64= (srq/pixelscore-nonjank-score sc8) 100.0)
+                       (equal (srq/pixelscore-grade sc8) "CLEAN")
+                       (f64= (srq/pixelscore-nonjank-score sc15) 100.0)
+                       (equal (srq/pixelscore-grade sc15) "CLEAN")
+                       (f64< (srq/pixelscore-nonjank-score sc4-gray) 85.0)
+                       (not (equal (srq/pixelscore-grade sc4-gray) "CLEAN"))
+                       (f64< (srq/pixelscore-nonjank-score sc4-flip) 85.0)
+                       (not (equal (srq/pixelscore-grade sc4-flip) "CLEAN")))
+                  "identical tiny images (1x1..15x15) score 100.00 CLEAN; 4x4 chromatic gray/flip never CLEAN" s0))
+         (s1b (chk (and (fx= (count-luma-diffs i4-dblue i4-dblue-g) 0)
+                        (fx= (count-luma-diffs i4-dblue i4-dblue-f) 0)
+                        (f64< (srq/pixelscore-nonjank-score sc4-db-gray) 85.0)
+                        (not (equal (srq/pixelscore-grade sc4-db-gray) "CLEAN"))
+                        (f64< (srq/pixelscore-nonjank-score sc4-db-flip) 85.0)
+                        (not (equal (srq/pixelscore-grade sc4-db-flip) "CLEAN"))
+                        (fx= (count-luma-diffs i4-dnavy i4-dnavy-g) 0)
+                        (fx= (count-luma-diffs i4-dnavy i4-dnavy-f) 0)
+                        (f64< (srq/pixelscore-nonjank-score sc4-dn-gray) 85.0)
+                        (not (equal (srq/pixelscore-grade sc4-dn-gray) "CLEAN"))
+                        (f64< (srq/pixelscore-nonjank-score sc4-dn-flip) 85.0)
+                        (not (equal (srq/pixelscore-grade sc4-dn-flip) "CLEAN"))
+                        (fx= (count-luma-diffs i4-muted i4-muted-g) 0)
+                        (fx= (count-luma-diffs i4-muted i4-muted-f) 0)
+                        (f64< (srq/pixelscore-nonjank-score sc4-mu-gray) 85.0)
+                        (not (equal (srq/pixelscore-grade sc4-mu-gray) "CLEAN"))
+                        (f64< (srq/pixelscore-nonjank-score sc4-mu-flip) 85.0)
+                        (not (equal (srq/pixelscore-grade sc4-mu-flip) "CLEAN"))
+                        (not (f64< (srq/pixelscore-nonjank-score sc4-ng) 95.0))
+                        (equal (srq/pixelscore-grade sc4-ng) "CLEAN"))
+                   "4x4 dark blue (0,0,64), dark navy (0,0,23) and muted (140,120,130) gray/flip score < 85.0; 4x4 near-gray stays CLEAN" s1))
+         (s2 (chk (and (f64< s8-17 1.0) (f64< s16-17 1.0) (f64< fg17 1.0))
+                  "17x17 right-edge remainder lowers 8x8, 16x16 and foreground SSIM" s1b))
+         (st (chk (and (f64< thin-ssim 1.0)
+                       (f64= (srq/compute-ssim-block thin-a thin-b 4 17 1152921504606846975) thin-ssim)
+                       (f64= (srq/compute-ssim-8x8 thin-a thin-b 4 17) thin-ssim)
+                       (f64= (srq/compute-fg-ssim-8x8 thin-a thin-b 4 17) thin-ssim))
+                  "one short side makes one whole-image block, even for a huge block size" s2))
+         (s3 (chk (and (equal (srq/pixelscore-grade sc-neg) "N/A")
+                       (equal (srq/pixelscore-grade sc-zero) "N/A")
+                       (equal (srq/pixelscore-grade sc-short) "N/A")
+                       (equal (srq/pixelscore-grade sc-long) "N/A")
+                       (f64= (srq/compute-ssim-block ok-2x2 ok-2x2 2 2 0) 0.0)
+                       (f64= (srq/compute-ssim-block ok-2x2 ok-2x2 -2 2 8) 0.0)
+                       (f64= (srq/compute-fg-ssim-8x8 short-buf ok-2x2 2 2) 0.0)
+                       (f64= (srq/compute-fg-rgb-err-8x8 short-buf ok-2x2 2 2) 1.0)
+                       (f64= (srq/quadrant-coverage-parity long-buf ok-2x2 2 2) 0.0)
+                       (f64= (srq/non-white-ratio short-buf 2 2) 0.0)
+                       (f64= (srq/non-white-ratio long-buf 2 2) 0.0)
+                       (equal (srq/pixelscore-grade (srq/score-rgba-pair-jank ok-2x2 long-buf 2 2 (srq/inspect-layout-jank (vec) 2))) "N/A")
+                       (f64= (srq/compute-ssim-block ok-2x2 ok-2x2 16385 2 8) 0.0))
+                  "invalid dimensions, bsz=0, short and overlong buffers fail closed" st)))
+    s3))
+
+;; Fill a mutable vector of n horizontally disjoint text WebBoxes all on ONE row (y = 0, h = 16).
+(def- build-row-disjoint-go ((v (!vec we/WebBox)) (i i64) (n i64)) -> (!vec we/WebBox)
+  (if (fx>= i n)
+    v
+    (let* ((bx (fx* (fxmod (fx* i 1499) n) 20))
+           (b (we/make-webbox i 1 bx 0 16 16 0 255 0 0 0 0 12 "H" "" "" nil nil 255))
+           ((v1 (!vec we/WebBox)) (vec-set v i b)))
+      (build-row-disjoint-go v1 (fx+ i 1) n))))
+
+;; Allocate n horizontally disjoint text WebBoxes on a single row.
+(def- make-row-disjoint-boxes ((n i64)) -> (vec we/WebBox)
+  (let* ((dflt (we/make-webbox 0 1 0 0 16 16 0 255 0 0 0 0 12 "H" "" "" nil nil 255))
+         ((v (!vec we/WebBox)) (build-row-disjoint-go (vec-make n dflt) 0 n)))
+    v))
+
+;; Fill a mutable vector of n vertically disjoint text WebBoxes all in ONE column (x = 0, w = 160).
+(def- build-col-disjoint-go ((v (!vec we/WebBox)) (i i64) (n i64)) -> (!vec we/WebBox)
+  (if (fx>= i n)
+    v
+    (let* ((by (fx* (fxmod (fx* i 1499) n) 20))
+           (b (we/make-webbox i 1 0 by 160 16 0 255 0 0 0 0 12 "V" "" "" nil nil 255))
+           ((v1 (!vec we/WebBox)) (vec-set v i b)))
+      (build-col-disjoint-go v1 (fx+ i 1) n))))
+
+;; Allocate n vertically disjoint text WebBoxes in a single column.
+(def- make-col-disjoint-boxes ((n i64)) -> (vec we/WebBox)
+  (let* ((dflt (we/make-webbox 0 1 0 0 160 16 0 255 0 0 0 0 12 "V" "" "" nil nil 255))
+         ((v (!vec we/WebBox)) (build-col-disjoint-go (vec-make n dflt) 0 n)))
+    v))
+
+;; Deterministic LCG step modulo 2^31 for synthetic random box generation.
+(def- lcg-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Fill a mutable vector of n deterministic pseudo-random text WebBoxes inside [0..800) x [0..600).
+(def- build-random-boxes-go ((v (!vec we/WebBox)) (i i64) (n i64) (seed i64)) -> (!vec we/WebBox)
+  (if (fx>= i n)
+    v
+    (let* ((s1 (lcg-next seed))
+           (s2 (lcg-next s1))
+           (s3 (lcg-next s2))
+           (s4 (lcg-next s3))
+           (bx (fxmod s1 780))
+           (by (fxmod s2 580))
+           (bw (fx+ 2 (fxmod s3 24)))
+           (bh (fx+ 2 (fxmod s4 18)))
+           (b (we/make-webbox i 1 bx by bw bh 0 255 0 0 0 0 12 "R" "" "" nil nil 255))
+           ((v1 (!vec we/WebBox)) (vec-set v i b)))
+      (build-random-boxes-go v1 (fx+ i 1) n s4))))
+
+;; Allocate n deterministic pseudo-random text WebBoxes inside [0..800) x [0..600).
+(def- make-random-boxes ((n i64)) -> (vec we/WebBox)
+  (let* ((dflt (we/make-webbox 0 1 0 0 10 10 0 255 0 0 0 0 12 "R" "" "" nil nil 255))
+         ((v (!vec we/WebBox)) (build-random-boxes-go (vec-make n dflt) 0 n 424242)))
+    v))
+
+;; Brute-force O(N^2) exact overlap counter for clipped viewport [0..vw) x [0..vh) verification.
+(def- bf-inner-go ((xs &i64-vec) (ys &i64-vec) (x1s &i64-vec) (y1s &i64-vec)
+                   (ax0 i64) (ay0 i64) (ax1 i64) (ay1 i64) (j i64) (n i64) (acc i64)) -> i64
+  (if (fx>= j n)
+    acc
+    (let* ((bx0 (i64-vec-ref xs j))
+           (by0 (i64-vec-ref ys j))
+           (bx1 (i64-vec-ref x1s j))
+           (by1 (i64-vec-ref y1s j))
+           (lx (if (fx> ax0 bx0) ax0 bx0))
+           (rx (if (fx< ax1 bx1) ax1 bx1))
+           (ty (if (fx> ay0 by0) ay0 by0))
+           (by (if (fx< ay1 by1) ay1 by1))
+           (hit (if (and (fx>= (fx- rx lx) 4) (fx>= (fx- by ty) 4)) 1 0)))
+      (bf-inner-go xs ys x1s y1s ax0 ay0 ax1 ay1 (fx+ j 1) n (fx+ acc hit)))))
+
+(def- bf-outer-go ((xs &i64-vec) (ys &i64-vec) (x1s &i64-vec) (y1s &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((ov1 (bf-inner-go xs ys x1s y1s
+                            (i64-vec-ref xs i) (i64-vec-ref ys i)
+                            (i64-vec-ref x1s i) (i64-vec-ref y1s i)
+                            (fx+ i 1) n acc)))
+      (bf-outer-go xs ys x1s y1s (fx+ i 1) n ov1))))
+
+(def- fill-bf-coord! ((bs (vec we/WebBox)) (i i64) (n i64) (vw i64) (vh i64) (which i64) (out !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    out
+    (let* ((b (at bs i))
+           (x (we/webbox-x b)) (y (we/webbox-y b))
+           (x1 (fx+ x (we/webbox-w b))) (y1 (fx+ y (we/webbox-h b)))
+           (val (cond
+                  ((fx= which 0) (if (fx> x 0) x 0))
+                  ((fx= which 1) (if (fx> y 0) y 0))
+                  ((fx= which 2) (if (fx< x1 vw) x1 vw))
+                  (t (if (fx< y1 vh) y1 vh)))))
+      (fill-bf-coord! bs (fx+ i 1) n vw vh which (i64-vec-set out i val)))))
+
+(def- brute-force-overlaps ((bs (vec we/WebBox)) (vw i64) (vh i64)) -> i64
+  (let* ((n (len bs))
+         ((xs !i64-vec) (fill-bf-coord! bs 0 n vw vh 0 (i64-vec-make n 0)))
+         ((ys !i64-vec) (fill-bf-coord! bs 0 n vw vh 1 (i64-vec-make n 0)))
+         ((x1s !i64-vec) (fill-bf-coord! bs 0 n vw vh 2 (i64-vec-make n 0)))
+         ((y1s !i64-vec) (fill-bf-coord! bs 0 n vw vh 3 (i64-vec-make n 0))))
+    (bf-outer-go xs ys x1s y1s 0 n 0)))
+
+;; Verify LayoutJank catches overlaps, overflow, zero-h, true document off-canvas vs normal scroll culling,
+;; matches brute-force overlap count 100% on 3,000 random boxes, and sweeps 8,000 horizontal AND vertical
+;; disjoint boxes in O(N log N) time.
+(def- test-layout-jank ((s0 (pair i64 i64))) -> (pair i64 i64) (!io)
+  (let* ((b1 (we/make-webbox 1 1 10 10 100 20 0 255 0 0 0 0 14 "Hello" "" "" nil nil 255))
+         (b2 (we/make-webbox 2 1 10 40 100 20 0 255 0 0 0 0 14 "World" "" "" nil nil 255))
+         (b-fx (we/make-webbox 3 10 10 10 100 20 0 255 0 0 0 0 14 "fx-shadow-payload" "" "" nil nil 255))
+         (b-ov (we/make-webbox 4 1 20 15 100 20 0 255 0 0 0 0 14 "Collide" "" "" nil nil 255))
+         (b-zh (we/make-webbox 5 1 10 80 100 0 0 255 0 0 0 0 14 "ZeroH" "" "" nil nil 255))
+         (b-ho (we/make-webbox 6 0 750 10 120 20 0 255 0 0 0 0 14 "" "" "" nil nil 255))
+         (b-xneg (we/make-webbox 7 1 -50 100 100 20 0 255 0 0 0 0 14 "ClipLeft" "" "" nil nil 255))
+         (b-yneg1 (we/make-webbox 8 1 10 -100 100 20 0 255 0 0 0 0 14 "NegDocY1" "" "" nil nil 255))
+         (b-yneg2 (we/make-webbox 9 1 20 -95 100 20 0 255 0 0 0 0 14 "NegDocY2" "" "" nil nil 255))
+         (jk-ok (srq/inspect-layout-jank (vec b1 b2 b-fx) 800))
+         (jk-bad (srq/inspect-layout-jank (vec b1 b-ov b-zh b-ho) 800))
+         (b-top1 (we/make-webbox 10 1 10 8 100 21 0 255 0 0 0 0 14 "ClipsTop1" "" "" nil nil 255))
+         (b-top2 (we/make-webbox 11 1 10 12 100 21 0 255 0 0 0 0 14 "ClipsTop2" "" "" nil nil 255))
+         (jk-off (srq/inspect-layout-jank-viewport (vec b-xneg b-yneg1 b-yneg2 b-top1 b-top2) 800 600 28))
+         ;; Scroll-culling vs true document off-canvas regression at scroll_y = 100.
+         (b-above (we/make-webbox 12 1 10 20 100 20 0 255 0 0 0 0 14 "ScrolledAbove" "" "" nil nil 255))
+         (b-above-ov (we/make-webbox 13 1 15 24 100 20 0 255 0 0 0 0 14 "ScrolledAboveOv" "" "" nil nil 255))
+         (b-below (we/make-webbox 14 1 10 800 100 20 0 255 0 0 0 0 14 "ScrolledBelow" "" "" nil nil 255))
+         (b-below-ov (we/make-webbox 15 1 15 804 100 20 0 255 0 0 0 0 14 "ScrolledBelowOv" "" "" nil nil 255))
+         (jk-scroll-clean (srq/inspect-layout-jank-viewport (vec b-above b-above-ov b-below b-below-ov) 800 600 100))
+         (jk-doc-xneg (srq/inspect-layout-jank-viewport (vec b-xneg) 800 600 100))
+         (jk-doc-yneg (srq/inspect-layout-jank-viewport (vec b-yneg1) 800 600 100))
+         ;; 8,000 horizontally disjoint boxes on ONE row.
+         (bs-row8k (make-row-disjoint-boxes 8000))
+         (tr0 (sys-time-ns))
+         (jk-row8k (srq/inspect-layout-jank-viewport bs-row8k 200000 600 0))
+         (tr1 (sys-time-ns))
+         (ms-row8k (f64/ (f64 (fx- tr1 tr0)) 1000000.0))
+         ;; 8,000 vertically disjoint boxes in ONE column.
+         (bs-col8k (make-col-disjoint-boxes 8000))
+         (tc0 (sys-time-ns))
+         (jk-col8k (srq/inspect-layout-jank-viewport bs-col8k 800 200000 0))
+         (tc1 (sys-time-ns))
+         (ms-col8k (f64/ (f64 (fx- tc1 tc0)) 1000000.0))
+         ;; 3,000 random boxes vs brute-force exact overlap count.
+         (bs-rnd3k (make-random-boxes 3000))
+         (jk-rnd3k (srq/inspect-layout-jank-viewport bs-rnd3k 800 600 0))
+         (bf-rnd3k (brute-force-overlaps bs-rnd3k 800 600))
+         (s1 (chk (and (fx= (srq/layoutjank-text-overlaps jk-ok) 0)
+                       (fx= (srq/layoutjank-horiz-overflow jk-ok) 0)
+                       (fx= (srq/layoutjank-zero-h-text jk-ok) 0)
+                       (fx= (srq/layoutjank-off-canvas jk-ok) 0)
+                       (f64> (srq/layoutjank-clean-score jk-ok) 0.999))
+                  "clean boxes + kind-10 FX payload report 0 jank" s0))
+         (s2 (chk (and (fx= (srq/layoutjank-text-overlaps jk-bad) 1)
+                       (fx= (srq/layoutjank-horiz-overflow jk-bad) 1)
+                       (fx= (srq/layoutjank-zero-h-text jk-bad) 1)
+                       (f64< (srq/layoutjank-clean-score jk-bad) 0.90))
+                  "overlapping text + horiz overflow + zero-h text detected" s1))
+         (s3 (chk (and (fx= (srq/layoutjank-off-canvas jk-off) 3)
+                       (fx= (srq/layoutjank-text-overlaps jk-off) 0))
+                  "negative doc x/y counted as off_canvas; scrolled viewport clipping excludes non-visible overlaps" s2))
+         (s4 (chk (and (fx= (srq/layoutjank-off-canvas jk-scroll-clean) 0)
+                       (fx= (srq/layoutjank-text-overlaps jk-scroll-clean) 0)
+                       (fx= (srq/layoutjank-off-canvas jk-doc-xneg) 1)
+                       (fx= (srq/layoutjank-off-canvas jk-doc-yneg) 1))
+                  "at scroll_y=100 in-flow y=20/800 boxes give off_canvas=0 while x=-50 and y=-100 give 1 each" s3))
+         (s5 (chk (and (fx= (srq/layoutjank-text-overlaps jk-row8k) 0)
+                       (fx= (srq/layoutjank-off-canvas jk-row8k) 0)
+                       (fx= (srq/layoutjank-text-overlaps jk-col8k) 0)
+                       (fx= (srq/layoutjank-off-canvas jk-col8k) 0))
+                  "Fenwick Y-sweep reports 0 overlaps on 8,000 single-row AND 8,000 single-column disjoint boxes" s4))
+         (s6 (chk (and (fx> bf-rnd3k 0)
+                       (fx= (srq/layoutjank-text-overlaps jk-rnd3k) bf-rnd3k))
+                  (cat "Fenwick Y-sweep matches brute-force exact overlap count on 3,000 random boxes: got="
+                       (str (srq/layoutjank-text-overlaps jk-rnd3k)) " expected=" (str bf-rnd3k)) s5)))
+    (print (cat "W11A_LAYOUT_SWEEP_MS row8k=" (srq/fmt-fixed ms-row8k 3)
+                " col8k=" (srq/fmt-fixed ms-col8k 3)
+                " rnd3k_overlaps=" (str bf-rnd3k) "\n"))
+    s6))
+
+;; True when fixture id is one of the 5 explicitly audited chromatic regression pages.
+(def- key-chromatic-id? ((id str)) -> bool
+  (or (equal id "02_docs_page")
+      (equal id "03_saas_pricing")
+      (equal id "04_telemetry_dashboard")
+      (equal id "16_tables_complex")
+      (equal id "24_svg_canvas_gallery")))
+
+;; Render all 25 fixtures at native 1x viewport, asserting identical = 100.00 CLEAN and
+;; exact integer luminance-preserving grayscale & hue-complement flip NEVER score CLEAN.
+(def- check-all-fixtures-chroma ((fp srq/FontPack) (fxs (list srq/FixtureSpec))
+                                 (s (pair i64 i64)) (key-cnt i64)) -> (pair (pair i64 i64) i64) (!io)
+  (if (null fxs)
+    (cons s key-cnt)
+    (let* ((fx (car fxs))
+           (id (srq/fixturespec-id fx))
+           (vw (srq/fixturespec-vw fx))
+           (vh (srq/fixturespec-vh fx))
+           (ro (srq/render-fixture-rgba fp fx vw vh 1))
+           (rgba (srq/renderout-rgba ro))
+           (gray (to-grayscale rgba))
+           (flip (to-iso-hue-flip rgba))
+           (ld-gr (count-luma-diffs rgba gray))
+           (ld-fl (count-luma-diffs rgba flip))
+           (sc-id (srq/score-rgba-pair rgba rgba vw vh))
+           (sc-gr (srq/score-rgba-pair rgba gray vw vh))
+           (sc-fl (srq/score-rgba-pair rgba flip vw vh))
+           (ok? (and (fx= ld-gr 0)
+                     (fx= ld-fl 0)
+                     (f64= (srq/pixelscore-nonjank-score sc-id) 100.0)
+                     (f64= (srq/pixelscore-fg-color-fid sc-id) 1.0)
+                     (equal (srq/pixelscore-grade sc-id) "CLEAN")
+                     (f64< (srq/pixelscore-nonjank-score sc-gr) 85.0)
+                     (not (equal (srq/pixelscore-grade sc-gr) "CLEAN"))
+                     (f64< (srq/pixelscore-nonjank-score sc-fl) 85.0)
+                     (not (equal (srq/pixelscore-grade sc-fl) "CLEAN"))))
+           (s1 (chk ok?
+                    (cat "fixture " id " identical=100 CLEAN, exact-luma gray="
+                         (srq/fmt-fixed (srq/pixelscore-nonjank-score sc-gr) 2)
+                         " flip=" (srq/fmt-fixed (srq/pixelscore-nonjank-score sc-fl) 2)
+                         " never CLEAN (luma-diffs=" (str ld-gr) "," (str ld-fl) ")")
+                    s))
+           (kc1 (if (key-chromatic-id? id) (fx+ key-cnt 1) key-cnt)))
+      (check-all-fixtures-chroma (srq/renderout-fp ro) (cdr fxs) s1 kc1))))
+
+;; Verify fixtures.json loading (25 fixtures + hidpi_viewport), AlienBrowser render + PNG determinism.
+(def- test-fixtures-and-render ((s0 (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro)
+  (let* ((raw (read-file "bench/browser/render_quality/fixtures.json"))
+         (hv (srq/parse-hidpi-viewport raw))
+         (custom (srq/parse-hidpi-viewport "{\"hidpi_viewport\":{\"vw\":320,\"vh\":280,\"dpr\":3}}"))
+         (s-hd (chk (and (fx= (at custom 0) 320) (fx= (at custom 1) 280) (fx= (at custom 2) 3))
+                    "HiDPI viewport honors non-default fixture configuration" s0)))
+    (match (srq/parse-fixtures-json raw)
+      ((res/Err e) (chk nil (cat "fixtures.json parse failed: " e) s-hd))
+      ((res/Ok fxs)
+       (let* ((n (length fxs))
+              (s1 (chk (and (fx= n 25)
+                            (fx= (at hv 0) 1280)
+                            (fx= (at hv 1) 720)
+                            (fx= (at hv 2) 2))
+                       (cat "fixtures.json has 25 fixtures + 1280x720@2x hidpi_viewport, got n=" (str n)) s-hd))
+              (fp (srq/load-fonts-from "examples/alien_browser/web/fonts"))
+              (fx0 (car fxs))
+              (ro1 (srq/render-fixture-rgba fp fx0 400 300 1))
+              (ro2 (srq/render-fixture-rgba (srq/renderout-fp ro1) fx0 400 300 1))
+              (rgba1 (srq/renderout-rgba ro1))
+              (rgba2 (srq/renderout-rgba ro2))
+              (sc-det (srq/score-rgba-pair rgba1 rgba2 400 300))
+              (nw (srq/non-white-ratio rgba1 400 300))
+              (s2 (chk (and (fx= (u8-vec-len rgba1) (fx* (fx* 400 300) 4))
+                            (f64> nw 0.05)
+                            (f64> (srq/pixelscore-exact-pct sc-det) 99.99)
+                            (f64> (srq/pixelscore-ssim sc-det) 0.9999))
+                       "AlienBrowser render is non-blank and bit-exact deterministic" s1))
+              (png-ok? (match (img/image-make 400 300 4 8 rgba1)
+                         ((res/Err _) nil)
+                         ((res/Ok im)
+                          (match (png/png-encode im)
+                            ((res/Err _) nil)
+                            ((res/Ok bs)
+                             (match (png/png-decode-image bs)
+                               ((res/Err _) nil)
+                               ((res/Ok im2)
+                                (let ((sc-rt (srq/score-rgba-pair rgba1 (img/image-bytes im2) 400 300)))
+                                  (f64> (srq/pixelscore-exact-pct sc-rt) 99.99)))))))))
+              (s3 (chk png-ok? "pure-Alien PNG encode/decode round-trip is bit-exact" s2))
+              ;; Loop over ALL 25 fixtures at native 800x600 viewport (including 02_docs_page,
+              ;; 03_saas_pricing, 04_telemetry_dashboard, 16_tables_complex, 24_svg_canvas_gallery).
+              (res-all (check-all-fixtures-chroma (srq/renderout-fp ro2) fxs s3 0))
+              (s4 (chk (fx= (cdr res-all) 5)
+                       (cat "all 5 key chromatic fixtures verified, got " (str (cdr res-all)))
+                       (car res-all))))
+         s4)))))
+
+;; Entry point returning 0 on all assertions passing.
+(def main () -> i64 (!io !fs-ro)
+  (let* ((s1 (test-scorer-math (cons 0 0)))
+         (s-chroma (test-chroma-dilution s1))
+         (s2 (test-edges-and-validation s-chroma))
+         (s3 (test-layout-jank s2))
+         (s4 (test-fixtures-and-render s3))
+         (passed (car s4))
+         (failed (cdr s4))
+         (total (fx+ passed failed)))
+    (if (fx= failed 0)
+      (progn
+        (print (cat "W11A_RENDER_BENCH_OK " (str passed) "/" (str total) " checks PASSED\n"))
+        0)
+      (progn
+        (print (cat "W11A_RENDER_BENCH_FAIL " (str passed) "/" (str total) " failures=" (str failed) "\n"))
+        failed))))

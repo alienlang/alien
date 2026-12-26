@@ -1,0 +1,1256 @@
+;;; bench/browser/render_quality/score_render_quality.aln
+;;; Pure-Alien Render Quality & Non-Jankiness Visual Benchmark for AlienBrowser.
+;;; Primary metric: Perceptual Non-Jankiness vs real WebKit & Chrome (8x8 + 16x16 SSIM,
+;;; 2x2 quadrant coverage parity, layout non-jank checks, composite 0..100 grade).
+;;; Secondary diagnostics: exact/near pixel match %, MAE, RMSE, non-white coverage.
+
+(module score_render_quality
+  (export FontPack FixtureSpec LayoutJank PixelScore FixtureReport RenderOut
+          renderout-rgba renderout-fp renderout-boxes renderout-jank renderout-elapsed-ns
+          make-fixturespec fixturespec-id fixturespec-name fixturespec-category
+          fixturespec-vw fixturespec-vh fixturespec-scroll-y fixturespec-scroll-id
+          fixturespec-dark fixturespec-hidpi fixturespec-html
+          layoutjank-text-overlaps layoutjank-horiz-overflow
+          layoutjank-zero-h-text layoutjank-off-canvas layoutjank-clean-score
+          pixelscore-exact-pct pixelscore-near-pct pixelscore-mae pixelscore-rmse
+          pixelscore-ssim pixelscore-ssim16 pixelscore-fg-ssim pixelscore-fg-color-fid
+          pixelscore-quad-parity pixelscore-nw-ab pixelscore-nw-ref
+          pixelscore-nonjank-score pixelscore-grade
+          fixturereport-id fixturereport-scale fixturereport-boxes fixturereport-nw-ab
+          fixturereport-jank fixturereport-wk fixturereport-cr
+          load-fonts-from parse-fixtures-json
+          non-white-ratio compute-ssim-block compute-ssim-8x8 compute-ssim-16x16
+          compute-fg-ssim-8x8 compute-fg-rgb-err-8x8
+          quadrant-coverage-parity inspect-layout-jank inspect-layout-jank-viewport
+          composite-nonjank-score nonjank-grade score-rgba-pair score-rgba-pair-jank
+          parse-hidpi-viewport
+          render-fixture-rgba load-png-rgba write-rgba-png
+          fmt-fixed run-benchmark xa-cli-main)
+
+  (import result :as res)
+  (import json :as js)
+  (import image :as img)
+  (import png :as png)
+  (import ttf :as ttf)
+  (import browser.limits :as lim)
+  (import browser.glyph_atlas :as ga)
+  (import browser.web_engine :as we)
+
+  ;; Bundled sans, bold, and mono TrueType fonts with layout and paint glyph atlases.
+  (struct FontPack
+    (f0 ttf/TtfFont) (m0 ga/GlyphAtlas) (a0 ga/GlyphAtlas)
+    (f1 ttf/TtfFont) (m1 ga/GlyphAtlas) (a1 ga/GlyphAtlas)
+    (f2 ttf/TtfFont) (m2 ga/GlyphAtlas) (a2 ga/GlyphAtlas))
+
+  ;; Parsed benchmark fixture specification loaded from fixtures.json.
+  (struct FixtureSpec
+    (id str) (name str) (category str)
+    (vw i64) (vh i64) (scroll-y i64) (scroll-id str)
+    (dark bool) (hidpi bool) (html str))
+
+  ;; Structural layout non-jank audit counts computed on AlienBrowser's laid-out WebPage boxes.
+  (struct LayoutJank
+    (text-overlaps i64) (horiz-overflow i64) (zero-h-text i64)
+    (off-canvas i64) (clean-score f64))
+
+  ;; Per-reference visual quality & non-jankiness metrics vs a reference browser PNG.
+  (struct PixelScore
+    (exact-pct f64) (near-pct f64) (mae f64) (rmse f64)
+    (ssim f64) (ssim16 f64) (fg-ssim f64) (fg-color-fid f64) (quad-parity f64)
+    (nw-ab f64) (nw-ref f64) (nonjank-score f64) (grade str))
+
+  ;; Single rendered fixture report row (1x or 2x) with layout jank + WebKit & Chrome scores.
+  (struct FixtureReport
+    (id str) (name str) (category str) (scale str)
+    (pw i64) (ph i64) (render-ms f64) (boxes i64) (nw-ab f64)
+    (jank LayoutJank) (has-wk bool) (wk PixelScore) (has-cr bool) (cr PixelScore))
+
+  ;; Render result holding RGBA pixels, warmed FontPack, box count, layout jank, and elapsed ns.
+  (struct RenderOut
+    (rgba u8-vec) (fp FontPack) (boxes i64) (jank LayoutJank) (elapsed-ns i64))
+
+  ;; Visible text box bounding rectangle for O(N log N) Fenwick-tree Y-sweep overlap audit.
+  (struct TextRect (x0 i64) (y0 i64) (x1 i64) (y1 i64))
+
+  ;; Maximum allowed framebuffer width or height (16384*16384*4 fits comfortably in i64).
+  (def- MAX-DIM () -> i64 16384)
+
+  ;; True when w and h are strictly positive and within overflow-safe bounds [1..MAX-DIM].
+  (def- valid-dims? ((w i64) (h i64)) -> bool
+    (and (fx> w 0) (fx> h 0) (fx<= w (MAX-DIM)) (fx<= h (MAX-DIM))))
+
+  ;; True when buf has exact RGBA8 byte length w * h * 4 for valid dimensions.
+  (def- valid-buf? ((buf u8-vec) (w i64) (h i64)) -> bool
+    (and (valid-dims? w h) (fx= (u8-vec-len buf) (fx* (fx* w h) 4))))
+
+  ;; True when both RGBA8 buffers a and b match exact byte length w * h * 4 for valid dimensions.
+  (def- valid-pair? ((a u8-vec) (b u8-vec) (w i64) (h i64)) -> bool
+    (if (not (valid-dims? w h))
+      nil
+      (let ((nb (fx* (fx* w h) 4)))
+        (and (fx= (u8-vec-len a) nb) (fx= (u8-vec-len b) nb)))))
+
+  ;; Zeroed LayoutJank representing a clean box tree with 0 layout defects.
+  (def- clean-jank () -> LayoutJank
+    (make-layoutjank 0 0 0 0 1.0))
+
+  ;; Empty zeroed PixelScore placeholder when a reference engine PNG is absent.
+  (def- zero-score () -> PixelScore
+    (make-pixelscore 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 "N/A"))
+
+  ;; Clamp integer v into closed interval [lo, hi].
+  (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; Clamp float x into [0.0, 1.0].
+  (def- clamp01 ((x f64)) -> f64
+    (cond ((f64< x 0.0) 0.0) ((f64> x 1.0) 1.0) (t x)))
+
+  ;; Absolute float difference |a - b|.
+  (def- fabs ((a f64) (b f64)) -> f64
+    (let ((d (f64- a b))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+  ;; Absolute integer difference |a - b|.
+  (def- iabs ((a i64) (b i64)) -> i64
+    (let ((d (fx- a b))) (if (fx< d 0) (fx- 0 d) d)))
+
+  ;; Maximum and minimum of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Format float x with exactly `dec` decimal places (dec in 1..4).
+  (def fmt-fixed ((x f64) (dec i64)) -> str
+    (let* ((neg? (f64< x 0.0))
+           (ax (if neg? (f64- 0.0 x) x))
+           (scale (cond ((fx= dec 1) 10) ((fx= dec 2) 100) ((fx= dec 3) 1000) (t 10000)))
+           (scaled (f64->int (f64+ (f64* ax (f64 scale)) 0.5)))
+           (whole (fx/ scaled scale))
+           (frac (fxmod scaled scale))
+           (fstr (str frac))
+           (pad (cond
+                  ((and (fx>= dec 4) (fx< frac 10)) "000")
+                  ((and (fx>= dec 4) (fx< frac 100)) "00")
+                  ((and (fx>= dec 4) (fx< frac 1000)) "0")
+                  ((and (fx= dec 3) (fx< frac 10)) "00")
+                  ((and (fx= dec 3) (fx< frac 100)) "0")
+                  ((and (fx= dec 2) (fx< frac 10)) "0")
+                  (t ""))))
+      (cat (if neg? "-" "") (str whole) "." pad fstr)))
+
+  ;; Join directory path and file name with a single forward slash.
+  (def- join-path ((dir str) (name str)) -> str
+    (let ((n (len dir)))
+      (if (or (fx= n 0) (fx= (byte dir (fx- n 1)) 47)) (cat dir name) (cat dir "/" name))))
+
+  ;; Parse one bundled TTF font from disk.
+  (def- load-ttf ((path str)) -> ttf/TtfFont (!fs-ro)
+    (match (ttf/ttf-parse (read-file path))
+      ((res/Err e) (error (cat "failed to parse font " path ": " e)))
+      ((res/Ok f) f)))
+
+  ;; Load sans.ttf, bold.ttf, and mono.ttf from fonts-dir with warmed metric atlases.
+  (def load-fonts-from ((fonts-dir str)) -> FontPack (!fs-ro)
+    (let* ((lims (lim/browser-default-limits))
+           (sizes (list 11 12 13 14 15 16 18 20 22 24 28 32 36 44))
+           (f0 (load-ttf (join-path fonts-dir "sans.ttf")))
+           (f1 (load-ttf (join-path fonts-dir "bold.ttf")))
+           (f2 (load-ttf (join-path fonts-dir "mono.ttf")))
+           (m0 (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) f0 sizes "" lims))
+           (m1 (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) f1 sizes "" lims))
+           (m2 (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) f2 sizes "" lims)))
+      (make-fontpack f0 m0 (ga/glyph-atlas-new) f1 m1 (ga/glyph-atlas-new) f2 m2 (ga/glyph-atlas-new))))
+
+  ;; Warm paint atlases for all text boxes in bs[i..n) scaled by integer dpr.
+  (def- warm-boxes ((fp FontPack) (bs (vec we/WebBox)) (i i64) (n i64) (dpr i64) (lims lim/BrowserLimits)
+                    (a0 ga/GlyphAtlas) (a1 ga/GlyphAtlas) (a2 ga/GlyphAtlas)) -> FontPack
+    (if (fx>= i n)
+      (make-fontpack (fontpack-f0 fp) (fontpack-m0 fp) a0
+                     (fontpack-f1 fp) (fontpack-m1 fp) a1
+                     (fontpack-f2 fp) (fontpack-m2 fp) a2)
+      (let* ((b (at bs i))
+             (txt (we/webbox-text b))
+             (slot (we/webbox-font-slot b))
+             (px (clampi (fx* (we/webbox-font-px b) dpr) 10 96)))
+        (cond
+          ((fx= (len txt) 0) (warm-boxes fp bs (fx+ i 1) n dpr lims a0 a1 a2))
+          ((fx= slot 1) (warm-boxes fp bs (fx+ i 1) n dpr lims a0 (ga/glyph-atlas-ensure-text a1 (fontpack-f1 fp) px txt lims) a2))
+          ((fx= slot 2) (warm-boxes fp bs (fx+ i 1) n dpr lims a0 a1 (ga/glyph-atlas-ensure-text a2 (fontpack-f2 fp) px txt lims)))
+          (t (warm-boxes fp bs (fx+ i 1) n dpr lims (ga/glyph-atlas-ensure-text a0 (fontpack-f0 fp) px txt lims) a1 a2))))))
+
+  ;; Locate vertical CSS-pixel y offset of DOM id `want` (with text fallback for Acid2 #top).
+  (def- find-dom-id-y ((bs (vec we/WebBox)) (i i64) (n i64) (want str)) -> i64
+    (cond
+      ((fx>= i n) 0)
+      ((equal (we/webbox-dom-id (at bs i)) want) (we/webbox-y (at bs i)))
+      ((and (equal want "top") (equal (we/webbox-text (at bs i)) "Hello World!"))
+       (imax 0 (fx- (we/webbox-y (at bs i)) 24)))
+      (t (find-dom-id-y bs (fx+ i 1) n want))))
+
+  ;; True when WebBox b is a real painted text run (kind 1 text run or kind 2 link text, never kind 10 FX).
+  (def- text-box? ((b we/WebBox)) -> bool
+    (let ((k (we/webbox-kind b)))
+      (and (or (fx= k 1) (fx= k 2)) (fx> (len (we/webbox-text b)) 0) (fx>= (we/webbox-opacity b) 16))))
+
+  ;; Filter visible TextRects keeping only boxes with width >= 4 and height >= 4 (capable of >= 4px overlap).
+  (def- filter-valid-rects ((xs (list TextRect)) (acc (list TextRect)) (cnt i64)) -> (pair (list TextRect) i64)
+    (if (null xs)
+      (cons acc cnt)
+      (let* ((r (car xs))
+             (ok? (and (fx>= (fx- (textrect-x1 r) (textrect-x0 r)) 4)
+                       (fx>= (fx- (textrect-y1 r) (textrect-y0 r)) 4))))
+        (if ok?
+          (filter-valid-rects (cdr xs) (cons r acc) (fx+ cnt 1))
+          (filter-valid-rects (cdr xs) acc cnt)))))
+
+  ;; Restore max-heap property for i64-vec v[0..end) starting at root.
+  (def- i64-sift-down! ((v !i64-vec) (root i64) (end i64)) -> !i64-vec
+    (let ((left (fx+ (fxshl root 1) 1)))
+      (if (fx>= left end)
+        v
+        (let* ((right (fx+ left 1))
+               (lv (i64-vec-ref v left))
+               (best (if (and (fx< right end) (fx> (i64-vec-ref v right) lv)) right left))
+               (rv (i64-vec-ref v root))
+               (bv (i64-vec-ref v best)))
+          (if (fx> bv rv)
+            (let* (((v1 !i64-vec) (i64-vec-set v root bv))
+                   ((v2 !i64-vec) (i64-vec-set v1 best rv)))
+              (i64-sift-down! v2 best end))
+            v)))))
+
+  ;; Build a max-heap in place over v[0..n).
+  (def- i64-heapify! ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx< i 0)
+      v
+      (i64-heapify! (i64-sift-down! v i n) (fx- i 1) n)))
+
+  ;; Extract sorted elements from max-heap v[0..end] in ascending order.
+  (def- i64-heapsort-extract! ((v !i64-vec) (end i64)) -> !i64-vec
+    (if (fx<= end 0)
+      v
+      (let* ((top (i64-vec-ref v 0))
+             (last (i64-vec-ref v end))
+             ((v1 !i64-vec) (i64-vec-set v 0 last))
+             ((v2 !i64-vec) (i64-vec-set v1 end top))
+             ((v3 !i64-vec) (i64-sift-down! v2 0 end)))
+        (i64-heapsort-extract! v3 (fx- end 1)))))
+
+  ;; Sort v[0..n) ascending in O(n log n) worst-case time with zero allocation.
+  (def- i64-heapsort! ((v !i64-vec) (n i64)) -> !i64-vec
+    (if (fx<= n 1)
+      v
+      (i64-heapsort-extract! (i64-heapify! v (fx- (fx/ n 2) 1) n) (fx- n 1))))
+
+  ;; Compact sorted unique X coordinates in xs[0..n) and store unique count k at xs[n].
+  (def- dedup-xs-go! ((xs !i64-vec) (r i64) (w i64) (n i64)) -> !i64-vec
+    (if (fx>= r n)
+      (i64-vec-set xs n w)
+      (let ((cur (i64-vec-ref xs r))
+            (prev (i64-vec-ref xs (fx- w 1))))
+        (if (fx= cur prev)
+          (dedup-xs-go! xs (fx+ r 1) w n)
+          (dedup-xs-go! (i64-vec-set xs w cur) (fx+ r 1) (fx+ w 1) n)))))
+
+  ;; Binary search target in strictly ascending xs[lo..hi), returning 0-based index.
+  (def- bsearch-i64 ((xs &i64-vec) (lo i64) (hi i64) (target i64)) -> i64
+    (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+           (mv (i64-vec-ref xs mid)))
+      (cond
+        ((fx= mv target) mid)
+        ((fx< mv target) (bsearch-i64 xs (fx+ mid 1) hi target))
+        (t (bsearch-i64 xs lo mid target)))))
+
+  ;; Populate xs[0..2m) with shrunk X endpoints (x0, x1 - 4) of valid rects.
+  (def- fill-xs-go! ((rs (list TextRect)) (i i64) (xs !i64-vec)) -> !i64-vec
+    (if (null rs)
+      xs
+      (let* ((r (car rs))
+             ((x1 !i64-vec) (i64-vec-set xs i (textrect-x0 r)))
+             ((x2 !i64-vec) (i64-vec-set x1 (fx+ i 1) (fx- (textrect-x1 r) 4))))
+        (fill-xs-go! (cdr rs) (fx+ i 2) x2))))
+
+  ;; Populate event Y coordinates (ay0 for ADD at 2i, ay1 = y1 - 4 for REM at 2i+1).
+  (def- fill-ev-y-go! ((rs (list TextRect)) (i i64) (ev-y !i64-vec)) -> !i64-vec
+    (if (null rs)
+      ev-y
+      (let* ((r (car rs))
+             ((v1 !i64-vec) (i64-vec-set ev-y i (textrect-y0 r)))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ i 1) (fx- (textrect-y1 r) 4))))
+        (fill-ev-y-go! (cdr rs) (fx+ i 2) v2))))
+
+  ;; Populate event types (0 = ADD at 2i, 1 = REM at 2i+1) and initial identity order 0..2m-1.
+  (def- fill-ev-t-go! ((i i64) (n i64) (ev-t !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      ev-t
+      (fill-ev-t-go! (fx+ i 2) n (i64-vec-set (i64-vec-set ev-t i 0) (fx+ i 1) 1))))
+
+  ;; Populate identity permutation ord[i] = i for i in 0..n-1.
+  (def- fill-ord-go! ((i i64) (n i64) (ord !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      ord
+      (fill-ord-go! (fx+ i 1) n (i64-vec-set ord i i))))
+
+  ;; Populate 1-based compressed left X ranks for both ADD and REM events.
+  (def- fill-ev-l-go! ((rs (list TextRect)) (i i64) (xs &i64-vec) (k i64) (ev-l !i64-vec)) -> !i64-vec
+    (if (null rs)
+      ev-l
+      (let* ((rank (fx+ (bsearch-i64 xs 0 k (textrect-x0 (car rs))) 1))
+             ((v1 !i64-vec) (i64-vec-set ev-l i rank))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ i 1) rank)))
+        (fill-ev-l-go! (cdr rs) (fx+ i 2) xs k v2))))
+
+  ;; Populate 1-based compressed right X ranks for both ADD and REM events.
+  (def- fill-ev-r-go! ((rs (list TextRect)) (i i64) (xs &i64-vec) (k i64) (ev-r !i64-vec)) -> !i64-vec
+    (if (null rs)
+      ev-r
+      (let* ((rank (fx+ (bsearch-i64 xs 0 k (fx- (textrect-x1 (car rs)) 4)) 1))
+             ((v1 !i64-vec) (i64-vec-set ev-r i rank))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ i 1) rank)))
+        (fill-ev-r-go! (cdr rs) (fx+ i 2) xs k v2))))
+
+  ;; True when event a sorts strictly after event b by (y asc, type asc: ADD=0 before REM=1).
+  (def- ev-greater? ((ev-y &i64-vec) (ev-t &i64-vec) (a i64) (b i64)) -> bool
+    (let ((ya (i64-vec-ref ev-y a))
+          (yb (i64-vec-ref ev-y b)))
+      (or (fx> ya yb) (and (fx= ya yb) (fx> (i64-vec-ref ev-t a) (i64-vec-ref ev-t b))))))
+
+  ;; Sift-down for indirect event permutation ord[0..end) ordered by (ev-y, ev-t).
+  (def- ord-sift-down! ((ord !i64-vec) (ev-y &i64-vec) (ev-t &i64-vec) (root i64) (end i64)) -> !i64-vec
+    (let ((left (fx+ (fxshl root 1) 1)))
+      (if (fx>= left end)
+        ord
+        (let* ((right (fx+ left 1))
+               (le (i64-vec-ref ord left))
+               (best (if (and (fx< right end) (ev-greater? ev-y ev-t (i64-vec-ref ord right) le)) right left))
+               (re (i64-vec-ref ord root))
+               (be (i64-vec-ref ord best)))
+          (if (ev-greater? ev-y ev-t be re)
+            (let* (((o1 !i64-vec) (i64-vec-set ord root be))
+                   ((o2 !i64-vec) (i64-vec-set o1 best re)))
+              (ord-sift-down! o2 ev-y ev-t best end))
+            ord)))))
+
+  ;; Build max-heap over event permutation ord[0..n).
+  (def- ord-heapify! ((ord !i64-vec) (ev-y &i64-vec) (ev-t &i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx< i 0)
+      ord
+      (ord-heapify! (ord-sift-down! ord ev-y ev-t i n) ev-y ev-t (fx- i 1) n)))
+
+  ;; Extract sorted event indices ascending by (y, type).
+  (def- ord-heapsort-extract! ((ord !i64-vec) (ev-y &i64-vec) (ev-t &i64-vec) (end i64)) -> !i64-vec
+    (if (fx<= end 0)
+      ord
+      (let* ((top (i64-vec-ref ord 0))
+             (last (i64-vec-ref ord end))
+             ((o1 !i64-vec) (i64-vec-set ord 0 last))
+             ((o2 !i64-vec) (i64-vec-set o1 end top))
+             ((o3 !i64-vec) (ord-sift-down! o2 ev-y ev-t 0 end)))
+        (ord-heapsort-extract! o3 ev-y ev-t (fx- end 1)))))
+
+  ;; Sort event permutation ord[0..n) ascending in O(n log n) worst-case time.
+  (def- ord-heapsort! ((ord !i64-vec) (ev-y &i64-vec) (ev-t &i64-vec) (n i64)) -> !i64-vec
+    (if (fx<= n 1)
+      ord
+      (ord-heapsort-extract! (ord-heapify! ord ev-y ev-t (fx- (fx/ n 2) 1) n) ev-y ev-t (fx- n 1))))
+
+  ;; Fenwick tree point add: bit[idx] += delta for all ancestors idx <= k.
+  (def- bit-add! ((bit !i64-vec) (idx i64) (delta i64) (k i64)) -> !i64-vec
+    (if (fx> idx k)
+      bit
+      (let* (((b1 !i64-vec) (i64-vec-set bit idx (fx+ (i64-vec-ref bit idx) delta)))
+             (nxt (fx+ idx (fxand idx (fx- 0 idx)))))
+        (bit-add! b1 nxt delta k))))
+
+  ;; Fenwick tree prefix sum over [1..idx].
+  (def- bit-sum ((bit &i64-vec) (idx i64) (acc i64)) -> i64
+    (if (fx<= idx 0)
+      acc
+      (let ((nxt (fx- idx (fxand idx (fx- 0 idx)))))
+        (bit-sum bit nxt (fx+ acc (i64-vec-ref bit idx))))))
+
+  ;; Sweep sorted Y-events maintaining active X-intervals in two Fenwick trees (bit-l, bit-r).
+  (def- fenwick-sweep-go ((j i64) (nev i64) (k i64)
+                          (ord &i64-vec) (ev-t &i64-vec) (ev-l &i64-vec) (ev-r &i64-vec)
+                          (bit-l !i64-vec) (bit-r !i64-vec) (ov i64)) -> i64
+    (if (fx>= j nev)
+      ov
+      (let* ((e (i64-vec-ref ord j))
+             (tp (i64-vec-ref ev-t e))
+             (l (i64-vec-ref ev-l e))
+             (r (i64-vec-ref ev-r e)))
+        (if (fx= tp 0)
+          (let* ((hit (fx- (bit-sum bit-l r 0) (bit-sum bit-r (fx- l 1) 0)))
+                 ((bl1 !i64-vec) (bit-add! bit-l l 1 k))
+                 ((br1 !i64-vec) (bit-add! bit-r r 1 k)))
+            (fenwick-sweep-go (fx+ j 1) nev k ord ev-t ev-l ev-r bl1 br1 (fx+ ov hit)))
+          (let* (((bl1 !i64-vec) (bit-add! bit-l l -1 k))
+                 ((br1 !i64-vec) (bit-add! bit-r r -1 k)))
+            (fenwick-sweep-go (fx+ j 1) nev k ord ev-t ev-l ev-r bl1 br1 ov))))))
+
+  ;; Count exact pairs of visible text boxes overlapping by >= 4px in both X and Y in O(N log N) worst-case time.
+  (def- count-rect-overlaps ((vis-rects (list TextRect))) -> i64
+    (let* ((fp (filter-valid-rects vis-rects nil 0))
+           (valid (car fp))
+           (m (cdr fp)))
+      (if (fx< m 2)
+        0
+        (let* ((nev (fxshl m 1))
+               ((xs0 !i64-vec) (fill-xs-go! valid 0 (i64-vec-make (fx+ nev 1) 0)))
+               ((xs1 !i64-vec) (i64-heapsort! xs0 nev))
+               ((xs2 !i64-vec) (dedup-xs-go! xs1 1 1 nev))
+               (k (i64-vec-ref xs2 nev))
+               ((ev-y !i64-vec) (fill-ev-y-go! valid 0 (i64-vec-make nev 0)))
+               ((ev-t !i64-vec) (fill-ev-t-go! 0 nev (i64-vec-make nev 0)))
+               ((ev-l !i64-vec) (fill-ev-l-go! valid 0 xs2 k (i64-vec-make nev 0)))
+               ((ev-r !i64-vec) (fill-ev-r-go! valid 0 xs2 k (i64-vec-make nev 0)))
+               ((ord0 !i64-vec) (fill-ord-go! 0 nev (i64-vec-make nev 0)))
+               ((ord1 !i64-vec) (ord-heapsort! ord0 ev-y ev-t nev))
+               ((bit-l !i64-vec) (i64-vec-make (fx+ k 1) 0))
+               ((bit-r !i64-vec) (i64-vec-make (fx+ k 1) 0)))
+          (fenwick-sweep-go 0 nev k ord1 ev-t ev-l ev-r bit-l bit-r 0)))))
+
+  ;; Audit laid-out WebPage boxes bs[i..n) against scrolled viewport [0..vw) x [scroll-y..scroll-y+vh).
+  ;; Counts off_canvas strictly for true document-canvas escapes (x0 < 0 || y0 < 0 || x1 > vw),
+  ;; never normal in-flow scrolled boxes above/below the viewport, while clipping overlap checks to viewport.
+  (def- jank-scan-go ((bs (vec we/WebBox)) (i i64) (n i64) (vw i64) (vh i64) (sy i64)
+                      (hov i64) (zh i64) (off i64) (vis-rects (list TextRect))) -> LayoutJank
+    (if (fx>= i n)
+      (let* ((ov (count-rect-overlaps vis-rects))
+             (pen0 (f64+ (f64+ (f64* 0.04 (f64 ov)) (f64* 0.03 (f64 hov)))
+                         (f64+ (f64* 0.08 (f64 zh)) (f64* 0.03 (f64 off)))))
+             (clean (clamp01 (f64- 1.0 pen0))))
+        (make-layoutjank ov hov zh off clean))
+      (let* ((b (at bs i))
+             (tb? (text-box? b))
+             (x (we/webbox-x b))
+             (y (we/webbox-y b))
+             (w (we/webbox-w b))
+             (h (we/webbox-h b))
+             (x1 (fx+ x w))
+             (y1 (fx+ y h))
+             (vy1 (fx+ sy vh))
+             (vis? (and (not (fx= (we/webbox-kind b) 10)) (fx>= (we/webbox-opacity b) 16)))
+             (zh1 (if (and tb? (or (fx<= h 0) (fx<= w 0))) (fx+ zh 1) zh))
+             (hov1 (if (and vis? (fx> w 0) (fx> h 0) (fx> x1 (fx+ vw 4))) (fx+ hov 1) hov))
+             (off1 (if (and tb? (or (fx< x 0) (fx< y 0) (fx> x1 vw))) (fx+ off 1) off))
+             (in-vp? (and tb? (fx> w 0) (fx> h 0) (fx> x1 0) (fx< x vw) (fx> y1 sy) (fx< y vy1)))
+             (vr1 (if in-vp?
+                    (cons (make-textrect (imax 0 x) (imax sy y) (imin vw x1) (imin vy1 y1)) vis-rects)
+                    vis-rects)))
+        (jank-scan-go bs (fx+ i 1) n vw vh sy hov1 zh1 off1 vr1))))
+
+  ;; Inspect laid-out WebPage boxes for layout jank defects relative to scrolled viewport (vw, vh, scroll-y).
+  (def inspect-layout-jank-viewport ((bs (vec we/WebBox)) (vw i64) (vh i64) (scroll-y i64)) -> LayoutJank
+    (if (or (fx<= vw 0) (fx<= vh 0))
+      (clean-jank)
+      (jank-scan-go bs 0 (len bs) vw vh scroll-y 0 0 0 nil)))
+
+  ;; Inspect laid-out WebPage boxes for layout jank defects relative to default 600px unscrolled viewport.
+  (def inspect-layout-jank ((bs (vec we/WebBox)) (vw i64)) -> LayoutJank
+    (inspect-layout-jank-viewport bs vw 600 0))
+
+  ;; Render one FixtureSpec via live AlienBrowser web-load-page + web-paint-page! at (vw, vh, dpr).
+  ;; Layout jank audit runs strictly outside the timed render+paint interval [t0..t1].
+  (def render-fixture-rgba ((fp FontPack) (fix FixtureSpec) (vw i64) (vh i64) (dpr i64)) -> RenderOut (!io)
+    (let* ((lims (lim/browser-default-limits))
+           (pw (fx* vw dpr))
+           (ph (fx* vh dpr))
+           (dq (fx* dpr 16))
+           (t0 (sys-time-ns))
+           (pg (we/web-load-page "https://bench.local/" (fixturespec-html fix) vw vh (fixturespec-dark fix)
+                 (fontpack-f0 fp) (fontpack-m0 fp) (fontpack-f1 fp) (fontpack-m1 fp)
+                 (fontpack-f2 fp) (fontpack-m2 fp) lims))
+           (bs (we/webpage-boxes pg))
+           (nb (len bs))
+           (sid (fixturespec-scroll-id fix))
+           (sy (if (fx> (len sid) 0) (find-dom-id-y bs 0 nb sid) (fixturespec-scroll-y fix)))
+           (fp1 (warm-boxes fp bs 0 nb dpr lims (fontpack-a0 fp) (fontpack-a1 fp) (fontpack-a2 fp)))
+           ((b0 !u8-vec) (u8-vec-make (fx* (fx* pw ph) 4) 255))
+           ((b1 !u8-vec) (we/web-paint-page! b0 pw ph dq sy pg
+                           (fontpack-f0 fp1) (fontpack-a0 fp1)
+                           (fontpack-f1 fp1) (fontpack-a1 fp1)
+                           (fontpack-f2 fp1) (fontpack-a2 fp1)))
+           (t1 (sys-time-ns))
+           (jank (inspect-layout-jank-viewport bs vw vh sy)))
+      (make-renderout b1 fp1 nb jank (fx- t1 t0))))
+
+  ;; True when two RGB triples are within +/-8 per channel.
+  (def- rgb-close? ((r1 i64) (g1 i64) (b1 i64) (r2 i64) (g2 i64) (b2 i64)) -> bool
+    (and (fx<= (iabs r1 r2) 8) (fx<= (iabs g1 g2) 8) (fx<= (iabs b1 b2) 8)))
+
+  ;; Read RGB channels of the given pixel in a validated RGBA buffer.
+  (def- pixel-rgb ((buf u8-vec) (i i64)) -> (tuple i64 i64 i64)
+    (let ((o (fx* i 4)))
+      (vec (u8-vec-ref buf o) (u8-vec-ref buf (fx+ o 1)) (u8-vec-ref buf (fx+ o 2)))))
+
+  ;; Count samples within the foreground threshold of one candidate background color.
+  (def- bg-votes ((xs (list (tuple i64 i64 i64))) (rgb (tuple i64 i64 i64)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (let* ((c (car xs))
+             (vote (if (rgb-close? (at c 0) (at c 1) (at c 2) (at rgb 0) (at rgb 1) (at rgb 2)) 1 0)))
+        (bg-votes (cdr xs) rgb (fx+ acc vote)))))
+
+  ;; Pick the border sample with most support, keeping the earlier sample on ties.
+  (def- choose-bg ((xs (list (tuple i64 i64 i64))) (all (list (tuple i64 i64 i64)))
+                   (best (tuple i64 i64 i64)) (votes i64)) -> (tuple i64 i64 i64)
+    (if (null xs)
+      best
+      (let* ((c (car xs)) (v (bg-votes all c 0)))
+        (if (fx> v votes) (choose-bg (cdr xs) all c v) (choose-bg (cdr xs) all best votes)))))
+
+  ;; Sample corners and edge midpoints so a one-sided stripe cannot tie a uniform background.
+  (def- estimate-bg ((buf u8-vec) (w i64) (h i64)) -> (tuple i64 i64 i64)
+    (let* ((right (fx- w 1))
+           (bottom (fx* w (fx- h 1)))
+           (mid-x (fx/ w 2))
+           (mid-row (fx* w (fx/ h 2)))
+           (br (pixel-rgb buf (fx+ bottom right)))
+           (samples (list br (pixel-rgb buf bottom) (pixel-rgb buf right) (pixel-rgb buf 0)
+                          (pixel-rgb buf (fx+ bottom mid-x)) (pixel-rgb buf mid-x)
+                          (pixel-rgb buf (fx+ mid-row right)) (pixel-rgb buf mid-row))))
+      (choose-bg samples samples br 0)))
+
+  ;; Count non-white pixels (R < 250 || G < 250 || B < 250) in RGBA8 buffer buf[0..nbytes).
+  (def- count-nonwhite-go ((buf u8-vec) (o i64) (nbytes i64) (acc i64)) -> i64
+    (if (fx>= o nbytes)
+      acc
+      (let* ((r (u8-vec-ref buf o))
+             (g (u8-vec-ref buf (fx+ o 1)))
+             (b (u8-vec-ref buf (fx+ o 2)))
+             (nw (if (or (fx< r 250) (fx< g 250) (fx< b 250)) 1 0)))
+        (count-nonwhite-go buf (fx+ o 4) nbytes (fx+ acc nw)))))
+
+  ;; Return fraction [0.0, 1.0] of non-white pixels in RGBA8 buffer buf of dimensions w x h.
+  (def non-white-ratio ((buf u8-vec) (w i64) (h i64)) -> f64
+    (if (not (valid-buf? buf w h))
+      0.0
+      (let ((npix (fx* w h)))
+        (f64/ (f64 (count-nonwhite-go buf 0 (fx* npix 4) 0)) (f64 npix)))))
+
+  ;; Count non-background pixels (differs from estimated bg (br,bg,bb) by > 8) inside rect [x0..x1) x [y0..y1).
+  (def- quad-cov-go ((buf u8-vec) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (x i64)
+                     (br i64) (bg i64) (bb i64) (acc i64)) -> i64
+    (cond
+      ((fx>= y y1) acc)
+      ((fx>= x x1) (quad-cov-go buf w x0 x1 (fx+ y 1) y1 x0 br bg bb acc))
+      (t
+       (let* ((o (fx* (fx+ (fx* y w) x) 4))
+              (hit (if (not (rgb-close? (u8-vec-ref buf o) (u8-vec-ref buf (fx+ o 1)) (u8-vec-ref buf (fx+ o 2)) br bg bb))
+                     1 0)))
+         (quad-cov-go buf w x0 x1 y y1 (fx+ x 1) br bg bb (fx+ acc hit))))))
+
+  ;; Compute non-background coverage fraction for one quadrant of RGBA8 buffer buf.
+  (def- quad-ratio ((buf u8-vec) (w i64) (x0 i64) (x1 i64) (y0 i64) (y1 i64) (br i64) (bg i64) (bb i64)) -> f64
+    (let ((area (fx* (fx- x1 x0) (fx- y1 y0))))
+      (if (fx<= area 0)
+        0.0
+        (f64/ (f64 (quad-cov-go buf w x0 x1 y0 y1 x0 br bg bb 0)) (f64 area)))))
+
+  ;; Compute 2x2 quadrant non-background coverage parity in [0.0, 1.0] between RGBA buffers a and b.
+  ;; Each buffer is measured relative to its own estimated background color.
+  (def quadrant-coverage-parity ((a u8-vec) (b u8-vec) (w i64) (h i64)) -> f64
+    (if (not (valid-pair? a b w h))
+      0.0
+      (let* ((bga (estimate-bg a w h))
+             (bgb (estimate-bg b w h))
+             (abr (at bga 0)) (abg (at bga 1)) (abb (at bga 2))
+             (bbr (at bgb 0)) (bbg (at bgb 1)) (bbb (at bgb 2)))
+        (if (or (fx< w 2) (fx< h 2))
+          (clamp01 (f64- 1.0 (fabs (quad-ratio a w 0 w 0 h abr abg abb) (quad-ratio b w 0 w 0 h bbr bbg bbb))))
+          (let* ((mw (fx/ w 2)) (mh (fx/ h 2))
+                 (d0 (fabs (quad-ratio a w 0 mw 0 mh abr abg abb) (quad-ratio b w 0 mw 0 mh bbr bbg bbb)))
+                 (d1 (fabs (quad-ratio a w mw w 0 mh abr abg abb) (quad-ratio b w mw w 0 mh bbr bbg bbb)))
+                 (d2 (fabs (quad-ratio a w 0 mw mh h abr abg abb) (quad-ratio b w 0 mw mh h bbr bbg bbb)))
+                 (d3 (fabs (quad-ratio a w mw w mh h abr abg abb) (quad-ratio b w mw w mh h bbr bbg bbb))))
+            (clamp01 (f64- 1.0 (f64/ (f64+ (f64+ d0 d1) (f64+ d2 d3)) 4.0))))))))
+
+  ;; Accumulate exact integer sums for one bw x bh luminance block at pixel top-left (x0, y0).
+  (def- ssim-blk-go ((a u8-vec) (b u8-vec) (w i64) (bw i64) (bh i64) (x0 i64) (y0 i64) (dy i64) (dx i64)
+                     (sa i64) (sb i64) (saa i64) (sbb i64) (sab i64)) -> f64
+    (cond
+      ((and (fx>= dy bh) (fx= saa sbb) (fx= saa sab)) 1.0)
+      ((fx>= dy bh)
+       (let* ((fn (f64 (fx* bw bh)))
+              (ma (f64/ (f64 sa) fn))
+              (mb (f64/ (f64 sb) fn))
+              (va0 (f64- (f64/ (f64 saa) fn) (f64* ma ma)))
+              (vb0 (f64- (f64/ (f64 sbb) fn) (f64* mb mb)))
+              (va (if (f64< va0 0.0) 0.0 va0))
+              (vb (if (f64< vb0 0.0) 0.0 vb0))
+              (cov (f64- (f64/ (f64 sab) fn) (f64* ma mb)))
+              (num (f64* (f64+ (f64* 2.0 (f64* ma mb)) 6.5025)
+                         (f64+ (f64* 2.0 cov) 58.5225)))
+              (den (f64* (f64+ (f64+ (f64* ma ma) (f64* mb mb)) 6.5025)
+                         (f64+ (f64+ va vb) 58.5225))))
+         (if (not (f64> den 0.0)) 1.0 (f64/ num den))))
+      ((fx>= dx bw)
+       (ssim-blk-go a b w bw bh x0 y0 (fx+ dy 1) 0 sa sb saa sbb sab))
+      (t
+       (let* ((o (fx* (fx+ (fx* (fx+ y0 dy) w) (fx+ x0 dx)) 4))
+              (ya (fxshr (fx+ (fx+ (fx* 77 (u8-vec-ref a o))
+                                   (fx* 150 (u8-vec-ref a (fx+ o 1))))
+                              (fx* 29 (u8-vec-ref a (fx+ o 2)))) 8))
+              (yb (fxshr (fx+ (fx+ (fx* 77 (u8-vec-ref b o))
+                                   (fx* 150 (u8-vec-ref b (fx+ o 1))))
+                              (fx* 29 (u8-vec-ref b (fx+ o 2)))) 8)))
+         (ssim-blk-go a b w bw bh x0 y0 dy (fx+ dx 1)
+                      (fx+ sa ya) (fx+ sb yb)
+                      (fx+ saa (fx* ya ya)) (fx+ sbb (fx* yb yb))
+                      (fx+ sab (fx* ya yb)))))))
+
+  ;; Sum area-weighted block SSIM across all full and partial edge remainder blocks covering w x h.
+  (def- ssim-grid-go ((a u8-vec) (b u8-vec) (w i64) (h i64) (bsz i64) (bx i64) (by i64)
+                      (nbx i64) (nby i64) (acc f64)) -> f64
+    (cond
+      ((fx>= by nby) acc)
+      ((fx>= bx nbx) (ssim-grid-go a b w h bsz 0 (fx+ by 1) nbx nby acc))
+      (t
+       (let* ((x0 (fx* bx bsz))
+              (y0 (fx* by bsz))
+              (bw (imin bsz (fx- w x0)))
+              (bh (imin bsz (fx- h y0)))
+              (s (ssim-blk-go a b w bw bh x0 y0 0 0 0 0 0 0 0))
+              (wt (f64 (fx* bw bh))))
+         (ssim-grid-go a b w h bsz (fx+ bx 1) by nbx nby (f64+ acc (f64* s wt)))))))
+
+  ;; Compute area-weighted mean block luminance SSIM covering all pixels including partial edge blocks and tiny images.
+  (def compute-ssim-block ((a u8-vec) (b u8-vec) (w i64) (h i64) (bsz i64)) -> f64
+    (cond
+      ((or (fx<= bsz 0) (not (valid-pair? a b w h))) 0.0)
+      ((or (fx< w bsz) (fx< h bsz)) (ssim-blk-go a b w w h 0 0 0 0 0 0 0 0 0))
+      (t
+       (let* ((nbx (fx+ 1 (fx/ (fx- w 1) bsz)))
+              (nby (fx+ 1 (fx/ (fx- h 1) bsz))))
+         (f64/ (ssim-grid-go a b w h bsz 0 0 nbx nby 0.0) (f64 (fx* w h)))))))
+
+  ;; Compute mean 8x8 fine and 16x16 coarse perceptual luminance SSIM.
+  (def compute-ssim-8x8 ((a u8-vec) (b u8-vec) (w i64) (h i64)) -> f64
+    (compute-ssim-block a b w h 8))
+  (def compute-ssim-16x16 ((a u8-vec) (b u8-vec) (w i64) (h i64)) -> f64
+    (compute-ssim-block a b w h 16))
+
+  ;; True when a bw x bh block at (x0, y0) has any pixel differing from its own image background by > 8.
+  (def- blk-active-go ((a u8-vec) (b u8-vec) (w i64) (bw i64) (bh i64) (x0 i64) (y0 i64) (dy i64) (dx i64)
+                       (abr i64) (abg i64) (abb i64) (bbr i64) (bbg i64) (bbb i64)) -> bool
+    (cond
+      ((fx>= dy bh) nil)
+      ((fx>= dx bw) (blk-active-go a b w bw bh x0 y0 (fx+ dy 1) 0 abr abg abb bbr bbg bbb))
+      (t
+       (let ((o (fx* (fx+ (fx* (fx+ y0 dy) w) (fx+ x0 dx)) 4)))
+         (if (or (not (rgb-close? (u8-vec-ref a o) (u8-vec-ref a (fx+ o 1)) (u8-vec-ref a (fx+ o 2)) abr abg abb))
+                 (not (rgb-close? (u8-vec-ref b o) (u8-vec-ref b (fx+ o 1)) (u8-vec-ref b (fx+ o 2)) bbr bbg bbb)))
+           t
+           (blk-active-go a b w bw bh x0 y0 dy (fx+ dx 1) abr abg abb bbr bbg bbb))))))
+
+  ;; Accumulate area-weighted 8x8 SSIM strictly over foreground-active blocks (including edge remainders).
+  (def- fg-ssim-go ((a u8-vec) (b u8-vec) (w i64) (h i64) (bx i64) (by i64) (nbx i64) (nby i64)
+                    (abr i64) (abg i64) (abb i64) (bbr i64) (bbg i64) (bbb i64)
+                    (acc f64) (tot-area i64)) -> f64
+    (cond
+      ((fx>= by nby)
+       (if (fx<= tot-area 0)
+         (compute-ssim-block a b w h 8)
+         (f64/ acc (f64 tot-area))))
+      ((fx>= bx nbx) (fg-ssim-go a b w h 0 (fx+ by 1) nbx nby abr abg abb bbr bbg bbb acc tot-area))
+      (t
+       (let* ((x0 (fx* bx 8))
+              (y0 (fx* by 8))
+              (bw (imin 8 (fx- w x0)))
+              (bh (imin 8 (fx- h y0))))
+         (if (blk-active-go a b w bw bh x0 y0 0 0 abr abg abb bbr bbg bbb)
+           (let* ((s (ssim-blk-go a b w bw bh x0 y0 0 0 0 0 0 0 0))
+                  (area (fx* bw bh)))
+             (fg-ssim-go a b w h (fx+ bx 1) by nbx nby abr abg abb bbr bbg bbb
+                         (f64+ acc (f64* s (f64 area))) (fx+ tot-area area)))
+           (fg-ssim-go a b w h (fx+ bx 1) by nbx nby abr abg abb bbr bbg bbb acc tot-area))))))
+
+  ;; Compute area-weighted mean 8x8 SSIM restricted to self-background-relative foreground blocks.
+  (def compute-fg-ssim-8x8 ((a u8-vec) (b u8-vec) (w i64) (h i64)) -> f64
+    (cond
+      ((not (valid-pair? a b w h)) 0.0)
+      ((or (fx< w 8) (fx< h 8)) (ssim-blk-go a b w w h 0 0 0 0 0 0 0 0 0))
+      (t
+       (let* ((nbx (fx/ (fx+ w 7) 8))
+              (nby (fx/ (fx+ h 7) 8))
+              (bga (estimate-bg a w h))
+              (bgb (estimate-bg b w h)))
+         (fg-ssim-go a b w h 0 0 nbx nby
+                     (at bga 0) (at bga 1) (at bga 2)
+                     (at bgb 0) (at bgb 1) (at bgb 2)
+                     0.0 0)))))
+
+  ;; Accumulate exact integer RGB channel sums (sra, sga, sba, srb, sgb, sbb) for one bw x bh block.
+  (def- blk-rgb-sums-go ((a u8-vec) (b u8-vec) (w i64) (bw i64) (bh i64) (x0 i64) (y0 i64) (dy i64) (dx i64)
+                         (sra i64) (sga i64) (sba i64) (srb i64) (sgb i64) (sbb i64))
+      -> (tuple i64 i64 i64 i64 i64 i64)
+    (cond
+      ((fx>= dy bh) (vec sra sga sba srb sgb sbb))
+      ((fx>= dx bw) (blk-rgb-sums-go a b w bw bh x0 y0 (fx+ dy 1) 0 sra sga sba srb sgb sbb))
+      (t
+       (let ((o (fx* (fx+ (fx* (fx+ y0 dy) w) (fx+ x0 dx)) 4)))
+         (blk-rgb-sums-go a b w bw bh x0 y0 dy (fx+ dx 1)
+                          (fx+ sra (u8-vec-ref a o))
+                          (fx+ sga (u8-vec-ref a (fx+ o 1)))
+                          (fx+ sba (u8-vec-ref a (fx+ o 2)))
+                          (fx+ srb (u8-vec-ref b o))
+                          (fx+ sgb (u8-vec-ref b (fx+ o 1)))
+                          (fx+ sbb (u8-vec-ref b (fx+ o 2))))))))
+
+  ;; Fold relative chroma-vector mismatch (when chromatic pixel-mass >= min(3072, max(1, total-px/4)*24))
+  ;; into block RGB error. Ensures grayscale (rel=1.0) and isoluminant hue flips (rel>=1.0) trigger
+  ;; fg_rgb_err >= 0.15 (>= 0.12 cap), including tiny (< 256 px) chromatic images.
+  (def- fold-rel-chroma ((base-err f64) (cv-diff i64) (cv-mag i64) (total-px i64)) -> f64
+    (let ((min-mag (imin 3072 (fx* (imax 1 (fx/ total-px 4)) 24))))
+      (if (fx< cv-mag min-mag)
+        base-err
+        (let ((rel (f64/ (f64 cv-diff) (f64 cv-mag))))
+          (if (f64< rel 0.70)
+            base-err
+            (let* ((sc (clamp01 (f64* 0.20 rel)))
+                   (rc-err (if (f64< sc 0.15) 0.15 sc)))
+              (if (f64> rc-err base-err) rc-err base-err)))))))
+
+  ;; Accumulate area-weighted block-mean RGB error over foreground-active, chromatic (>= 48), and
+  ;; relative chroma-vector 8x8 blocks. Keep the >= 24*area totals separate so including
+  ;; darker saturated blocks (>= 12*area with 2*cmax >= max-ch-sum) cannot dilute their error.
+  (def- fg-rgb-err-go ((a u8-vec) (b u8-vec) (w i64) (h i64) (bx i64) (by i64) (nbx i64) (nby i64)
+                       (abr i64) (abg i64) (abb i64) (bbr i64) (bbg i64) (bbb i64)
+                       (fg-diff i64) (fg-area i64) (ch-diff i64) (ch-area i64) (all-diff i64)
+                       (cv-diff i64) (cv-mag i64) (sv-diff i64) (sv-mag i64)) -> f64
+    (cond
+      ((fx>= by nby)
+       (let* ((npix (fx* w h))
+              (fg-err (if (fx> fg-area 0)
+                        (f64/ (f64 fg-diff) (f64* 765.0 (f64 fg-area)))
+                        (f64/ (f64 all-diff) (f64* 765.0 (f64 npix)))))
+              (ch-err (if (and (fx> ch-area 0) (fx>= (fx* ch-area 100) npix))
+                        (f64/ (f64 ch-diff) (f64* 765.0 (f64 ch-area)))
+                        0.0))
+              (base (if (f64> ch-err fg-err) ch-err fg-err)))
+         (fold-rel-chroma (fold-rel-chroma base sv-diff sv-mag npix) cv-diff cv-mag npix)))
+      ((fx>= bx nbx)
+       (fg-rgb-err-go a b w h 0 (fx+ by 1) nbx nby abr abg abb bbr bbg bbb
+                      fg-diff fg-area ch-diff ch-area all-diff cv-diff cv-mag sv-diff sv-mag))
+      (t
+       (let* ((x0 (fx* bx 8))
+              (y0 (fx* by 8))
+              (bw (imin 8 (fx- w x0)))
+              (bh (imin 8 (fx- h y0)))
+              (area (fx* bw bh))
+              (sm (blk-rgb-sums-go a b w bw bh x0 y0 0 0 0 0 0 0 0 0))
+              (sra (at sm 0)) (sga (at sm 1)) (sba (at sm 2))
+              (srb (at sm 3)) (sgb (at sm 4)) (sbb (at sm 5))
+              (d (fx+ (fx+ (iabs sra srb) (iabs sga sgb)) (iabs sba sbb)))
+              (ad1 (fx+ all-diff d))
+              (act? (blk-active-go a b w bw bh x0 y0 0 0 abr abg abb bbr bbg bbb))
+              (fd1 (if act? (fx+ fg-diff d) fg-diff))
+              (fa1 (if act? (fx+ fg-area area) fg-area))
+              (maxa (imax sra (imax sga sba)))
+              (maxb (imax srb (imax sgb sbb)))
+              (ca (fx- maxa (imin sra (imin sga sba))))
+              (cb (fx- maxb (imin srb (imin sgb sbb))))
+              (thr (fx* 48 area))
+              (chr? (or (fx>= ca thr) (fx>= cb thr)))
+              (cd1 (if chr? (fx+ ch-diff d) ch-diff))
+              (ca1 (if chr? (fx+ ch-area area) ch-area))
+              (rga (fx- sra sga)) (gba (fx- sga sba))
+              (rgb (fx- srb sgb)) (gbb (fx- sgb sbb))
+              (cmax (imax (fx+ (iabs rga 0) (iabs gba 0)) (fx+ (iabs rgb 0) (iabs gbb 0))))
+              (max-ch-sum (imax maxa maxb))
+              (sv? (fx>= cmax (fx* 24 area)))
+              (cv? (or sv?
+                       (and (fx>= cmax (fx* 12 area))
+                            (fx>= (fx* cmax 2) max-ch-sum))))
+              (cvd (fx+ (iabs rga rgb) (iabs gba gbb)))
+              (cvd1 (if cv? (fx+ cv-diff cvd) cv-diff))
+              (cvm1 (if cv? (fx+ cv-mag cmax) cv-mag))
+              (svd1 (if sv? (fx+ sv-diff cvd) sv-diff))
+              (svm1 (if sv? (fx+ sv-mag cmax) sv-mag)))
+         (fg-rgb-err-go a b w h (fx+ bx 1) by nbx nby abr abg abb bbr bbg bbb
+                        fd1 fa1 cd1 ca1 ad1 cvd1 cvm1 svd1 svm1)))))
+
+  ;; Compute area-weighted mean block-RGB error (|meanRa-meanRb|+|meanGa-meanGb|+|meanBa-meanBb|)/(3*255)
+  ;; over foreground-active, chromatic, and relative chroma-vector 8x8 blocks (including edge remainders
+  ;; and tiny images; fail-closed to 1.0).
+  (def compute-fg-rgb-err-8x8 ((a u8-vec) (b u8-vec) (w i64) (h i64)) -> f64
+    (cond
+      ((not (valid-pair? a b w h)) 1.0)
+      ((or (fx< w 8) (fx< h 8))
+       (let* ((area (fx* w h))
+              (sm (blk-rgb-sums-go a b w w h 0 0 0 0 0 0 0 0 0 0))
+              (sra (at sm 0)) (sga (at sm 1)) (sba (at sm 2))
+              (srb (at sm 3)) (sgb (at sm 4)) (sbb (at sm 5))
+              (base (f64/ (f64 (fx+ (fx+ (iabs sra srb) (iabs sga sgb)) (iabs sba sbb)))
+                          (f64* 765.0 (f64 area))))
+              (rga (fx- sra sga)) (gba (fx- sga sba))
+              (rgb (fx- srb sgb)) (gbb (fx- sgb sbb))
+              (cmax (imax (fx+ (iabs rga 0) (iabs gba 0)) (fx+ (iabs rgb 0) (iabs gbb 0))))
+              (max-ch-sum (imax (imax sra (imax sga sba)) (imax srb (imax sgb sbb))))
+              (sv? (fx>= cmax (fx* 24 area)))
+              (cv? (or sv?
+                       (and (fx>= cmax (fx* 12 area))
+                            (fx>= (fx* cmax 2) max-ch-sum))))
+              (diff (fx+ (iabs rga rgb) (iabs gba gbb)))
+              (sv-diff (if sv? diff 0)) (sv-mag (if sv? cmax 0))
+              (cv-diff (if cv? diff 0)) (cv-mag (if cv? cmax 0)))
+         (fold-rel-chroma (fold-rel-chroma base sv-diff sv-mag area) cv-diff cv-mag area)))
+      (t
+       (let* ((nbx (fx/ (fx+ w 7) 8))
+              (nby (fx/ (fx+ h 7) 8))
+              (bga (estimate-bg a w h))
+              (bgb (estimate-bg b w h)))
+         (fg-rgb-err-go a b w h 0 0 nbx nby
+                        (at bga 0) (at bga 1) (at bga 2)
+                        (at bgb 0) (at bgb 1) (at bgb 2)
+                        0 0 0 0 0 0 0 0 0)))))
+
+  ;; Single-pass pixel diff accumulator computing exact, near, L1, L2, non-white, bg-relative fg, and ref-fg miss counts.
+  (def- diff-pass-go ((a u8-vec) (b u8-vec) (o i64) (nbytes i64)
+                      (abr i64) (abg i64) (abb i64) (bbr i64) (bbg i64) (bbb i64)
+                      (exact i64) (near i64) (sabs i64) (ssq i64) (nwa i64) (nwb i64)
+                      (fga i64) (fgb i64) (fg-miss i64))
+      -> (tuple i64 i64 i64 i64 i64 i64 i64 i64 i64)
+    (if (fx>= o nbytes)
+      (vec exact near sabs ssq nwa nwb fga fgb fg-miss)
+      (let* ((ar (u8-vec-ref a o)) (ag (u8-vec-ref a (fx+ o 1))) (ab (u8-vec-ref a (fx+ o 2)))
+             (br (u8-vec-ref b o)) (bg (u8-vec-ref b (fx+ o 1))) (bb (u8-vec-ref b (fx+ o 2)))
+             (dr (iabs ar br)) (dg (iabs ag bg)) (db (iabs ab bb))
+             (mx (imax dr (imax dg db)))
+             (ex1 (if (fx<= mx 2) (fx+ exact 1) exact))
+             (nr1 (if (fx<= mx 16) (fx+ near 1) near))
+             (sa1 (fx+ sabs (fx+ dr (fx+ dg db))))
+             (sq1 (fx+ ssq (fx+ (fx* dr dr) (fx+ (fx* dg dg) (fx* db db)))))
+             (na1 (if (or (fx< ar 250) (fx< ag 250) (fx< ab 250)) (fx+ nwa 1) nwa))
+             (nb1 (if (or (fx< br 250) (fx< bg 250) (fx< bb 250)) (fx+ nwb 1) nwb))
+             (afg? (not (rgb-close? ar ag ab abr abg abb)))
+             (bfg? (not (rgb-close? br bg bb bbr bbg bbb)))
+             (fga1 (if afg? (fx+ fga 1) fga))
+             (fgb1 (if bfg? (fx+ fgb 1) fgb))
+             (fgm1 (if (and bfg? (rgb-close? ar ag ab bbr bbg bbb)) (fx+ fg-miss 1) fg-miss)))
+        (diff-pass-go a b (fx+ o 4) nbytes abr abg abb bbr bbg bbb ex1 nr1 sa1 sq1 na1 nb1 fga1 fgb1 fgm1))))
+
+  ;; Compute composite Non-Jankiness score (0..100) from 8x8/16x16/fg SSIM, bg-relative coverage parity,
+  ;; foreground-active 8x8 block RGB color fidelity (with >= 0.12 block-RGB-error CLEAN cap), and layout jank.
+  (def composite-nonjank-score ((ssim8 f64) (ssim16 f64) (fg-ssim f64) (quad-par f64)
+                                (fg-ab f64) (fg-ref f64) (mae f64) (fg-rgb-err f64)
+                                (layout-clean f64)) -> f64
+    (let* ((s-blend (f64+ (f64+ (f64* 0.30 (clamp01 ssim8)) (f64* 0.35 (clamp01 ssim16)))
+                          (f64* 0.35 (clamp01 fg-ssim))))
+           (cov-par (clamp01 (f64- 1.0 (fabs fg-ab fg-ref))))
+           (c-blend (f64+ (f64* 0.40 cov-par) (f64* 0.60 (clamp01 quad-par))))
+           (glob-cf (clamp01 (f64- 1.0 (f64/ mae 255.0))))
+           (fg-cf (clamp01 (f64- 1.0 (clamp01 fg-rgb-err))))
+           (color-fid (if (f64< fg-cf glob-cf) fg-cf glob-cf))
+           (visual (f64* (f64+ (f64+ (f64* 50.0 s-blend) (f64* 25.0 c-blend))
+                               (f64* 10.0 color-fid))
+                         color-fid))
+           (raw0 (f64+ visual (f64* 15.0 (clamp01 layout-clean))))
+           (raw (if (and (not (f64< fg-rgb-err 0.12)) (f64> raw0 84.0))
+                  84.0
+                  raw0))
+           (blank? (or (and (not (f64< fg-ref 0.015)) (f64< fg-ab 0.008) (f64< fg-ab (f64* fg-ref 0.2)))
+                       (and (not (f64< fg-ref 0.005)) (f64< fg-ab 0.001)))))
+      (if (and blank? (f64> raw 15.0))
+        15.0
+        raw)))
+
+  ;; Map composite Non-Jankiness score (0..100) to CLEAN / MINOR_DIFF / JANKY / BROKEN grade.
+  (def nonjank-grade ((score f64)) -> str
+    (cond
+      ((not (f64< score 85.0)) "CLEAN")
+      ((not (f64< score 70.0)) "MINOR_DIFF")
+      ((not (f64< score 50.0)) "JANKY")
+      (t "BROKEN")))
+
+  ;; Compute full perceptual Non-Jankiness + diagnostic pixel metrics for RGBA buffers a vs b with layout jank.
+  (def score-rgba-pair-jank ((a u8-vec) (b u8-vec) (w i64) (h i64) (jank LayoutJank)) -> PixelScore
+    (if (not (valid-pair? a b w h))
+      (zero-score)
+      (let* ((npix (fx* w h))
+             (nbytes (fx* npix 4))
+             (bga (estimate-bg a w h))
+             (bgb (estimate-bg b w h))
+             (st (diff-pass-go a b 0 nbytes
+                               (at bga 0) (at bga 1) (at bga 2)
+                               (at bgb 0) (at bgb 1) (at bgb 2)
+                               0 0 0 0 0 0 0 0 0))
+             (fnp (f64 npix))
+             (fch (f64 (fx* npix 3)))
+             (exact-pct (f64/ (f64* (f64 (at st 0)) 100.0) fnp))
+             (near-pct (f64/ (f64* (f64 (at st 1)) 100.0) fnp))
+             (mae (f64/ (f64 (at st 2)) fch))
+             (rmse (f64sqrt (f64/ (f64 (at st 3)) fch)))
+             (nwa (f64/ (f64 (at st 4)) fnp))
+             (nwb (f64/ (f64 (at st 5)) fnp))
+             (fg-ab (f64/ (f64 (at st 6)) fnp))
+             (fg-ref (f64/ (f64 (at st 7)) fnp))
+             (fg-miss-r (if (fx> (at st 7) 0) (f64/ (f64 (at st 8)) (f64 (at st 7))) 0.0))
+             (s8 (compute-ssim-8x8 a b w h))
+             (s16 (compute-ssim-16x16 a b w h))
+             (fgs (compute-fg-ssim-8x8 a b w h))
+             (fg-err (compute-fg-rgb-err-8x8 a b w h))
+             (fg-cf (clamp01 (f64- 1.0 fg-err)))
+             (qp (quadrant-coverage-parity a b w h))
+             (nj0 (composite-nonjank-score s8 s16 fgs qp fg-ab fg-ref mae fg-err (layoutjank-clean-score jank)))
+             (nj (if (and (not (f64< fg-ref 0.015)) (not (f64< fg-miss-r 0.98))
+                          (f64< fg-ab (f64* fg-ref 0.25)) (f64> nj0 45.0))
+                   45.0
+                   nj0)))
+        (make-pixelscore exact-pct near-pct mae rmse s8 s16 fgs fg-cf qp nwa nwb nj (nonjank-grade nj)))))
+
+  ;; Compute full perceptual + pixel metrics assuming clean layout jank (1.0).
+  (def score-rgba-pair ((a u8-vec) (b u8-vec) (w i64) (h i64)) -> PixelScore
+    (score-rgba-pair-jank a b w h (clean-jank)))
+
+  ;; Decode a PNG file on disk into an RGBA8 u8-vec, returning (res/Ok (vec w h rgba)) or Err.
+  (def load-png-rgba ((path str)) -> (res/Result (tuple i64 i64 u8-vec) str) (!fs-ro !try)
+    (let ((rd (xa-try (lambda () -> str (read-file path)))))
+      (if (not (eq (at rd 0) 'ok))
+        (res/Err (cat "read failed: " path))
+        (match (png/png-decode-image (at rd 1))
+          ((res/Err e) (res/Err (cat "png decode failed " path ": " e)))
+          ((res/Ok im)
+           (match (img/image-to-rgba im)
+             ((res/Err e2) (res/Err (cat "to-rgba failed " path ": " e2)))
+             ((res/Ok im4)
+              (res/Ok (vec (img/image-width im4) (img/image-height im4) (img/image-bytes im4))))))))))
+
+  ;; Encode an RGBA8 framebuffer to PNG and write it to path.
+  (def write-rgba-png ((path str) (w i64) (h i64) (rgba u8-vec)) -> i64 (!fs)
+    (match (img/image-make w h 4 8 rgba)
+      ((res/Err e) (error (cat "image-make failed: " e)))
+      ((res/Ok im)
+       (match (png/png-encode im)
+         ((res/Err e2) (error (cat "png-encode failed: " e2)))
+         ((res/Ok bs) (write-file path bs) 0)))))
+
+  ;; Extract typed fields from parsed JSON objects with safe defaults (generic, zero explicit `any`).
+  (def- (jstr a) ((obj a) (k str) (dflt str)) -> str (js/get-str obj k dflt))
+  (def- (jint a) ((obj a) (k str) (dflt i64)) -> i64 (js/get-int obj k dflt))
+  (def- (jbool a) ((obj a) (k str) (dflt bool)) -> bool (js/get-bool obj k dflt))
+
+  ;; Parse fixture array elements arr[i..n) into a list of FixtureSpec records.
+  (def- (parse-fix-arr a) ((arr (vec a)) (i i64) (n i64) (acc (list FixtureSpec))) -> (list FixtureSpec)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((it (at arr i))
+             (fx (make-fixturespec
+                   (jstr it "id" "") (jstr it "name" "") (jstr it "category" "")
+                   (jint it "vw" 800) (jint it "vh" 600)
+                   (jint it "scroll_y" 0) (jstr it "scroll_id" "")
+                   (jbool it "dark" nil) (jbool it "hidpi" nil) (jstr it "html" ""))))
+        (parse-fix-arr arr (fx+ i 1) n (cons fx acc)))))
+
+  ;; Parse fixtures.json text into a list of FixtureSpec records.
+  (def parse-fixtures-json ((raw str)) -> (res/Result (list FixtureSpec) str)
+    (let ((pr (js/parse raw)))
+      (if (not (car pr))
+        (res/Err (cat "fixtures JSON parse error: " (str (cdr pr))))
+        (let* ((root (cdr pr)) (arr (get-or root "fixtures" nil)))
+          (if (null arr)
+            (res/Err "fixtures.json missing fixtures array")
+            (res/Ok (parse-fix-arr arr 0 (len arr) nil)))))))
+
+  ;; Parse optional hidpi_viewport object (vw, vh, dpr) from fixtures.json, defaulting to (1280, 720, 2).
+  (def parse-hidpi-viewport ((raw str)) -> (tuple i64 i64 i64)
+    (let ((pr (js/parse raw)))
+      (if (not (car pr))
+        (vec 1280 720 2)
+        (let ((hv (get-or (cdr pr) "hidpi_viewport" nil)))
+          (if (null hv)
+            (vec 1280 720 2)
+            (let* ((vw (jint hv "vw" 1280))
+                   (vh (jint hv "vh" 720))
+                   (dpr (jint hv "dpr" 2)))
+              (if (and (fx> vw 0) (fx> vh 0) (fx>= dpr 2)
+                       (fx<= vw (fx/ 16384 dpr)) (fx<= vh (fx/ 16384 dpr)))
+                (vec vw vh dpr)
+                (vec 1280 720 2))))))))
+
+  ;; Score AlienBrowser RGBA against an optional reference PNG at ref-dir/fname.
+  (def- score-against-ref ((ab u8-vec) (pw i64) (ph i64) (jank LayoutJank)
+                           (ref-dir str) (fname str)) -> (pair bool PixelScore) (!fs-ro !try)
+    (if (fx= (len ref-dir) 0)
+      (cons nil (zero-score))
+      (match (load-png-rgba (join-path ref-dir fname))
+        ((res/Err _) (cons nil (zero-score)))
+        ((res/Ok ref)
+         (if (and (fx= (at ref 0) pw) (fx= (at ref 1) ph) (valid-pair? ab (at ref 2) pw ph))
+           (cons t (score-rgba-pair-jank ab (at ref 2) pw ph jank))
+           (cons nil (zero-score)))))))
+
+  ;; Render and score one fixture at scale (vw, vh, dpr, tag), returning (pair FixtureReport FontPack).
+  (def- eval-one-scale ((fp FontPack) (fix FixtureSpec) (vw i64) (vh i64) (dpr i64) (tag str)
+                        (wk-dir str) (cr-dir str) (out-png-dir str))
+      -> (pair FixtureReport FontPack) (!io !fs-ro !fs !try)
+    (let* ((ro (render-fixture-rgba fp fix vw vh dpr))
+           (rgba (renderout-rgba ro))
+           (jank (renderout-jank ro))
+           (pw (fx* vw dpr))
+           (ph (fx* vh dpr))
+           (fname (if (equal tag "1x") (cat (fixturespec-id fix) ".png") (cat (fixturespec-id fix) "@" tag ".png")))
+           (_ (if (fx> (len out-png-dir) 0) (write-rgba-png (join-path out-png-dir fname) pw ph rgba) 0))
+           (nw (non-white-ratio rgba pw ph))
+           (wk (score-against-ref rgba pw ph jank wk-dir fname))
+           (cr (score-against-ref rgba pw ph jank cr-dir fname))
+           (ms (f64/ (f64 (renderout-elapsed-ns ro)) 1000000.0))
+           (rep (make-fixturereport
+                  (fixturespec-id fix) (fixturespec-name fix) (fixturespec-category fix) tag
+                  pw ph ms (renderout-boxes ro) nw jank (car wk) (cdr wk) (car cr) (cdr cr))))
+      (cons rep (renderout-fp ro))))
+
+  ;; Evaluate all fixtures at 1x and optionally HiDPI (hvw x hvh @ hdpr) for hidpi-flagged fixtures.
+  (def- eval-all-go ((fp FontPack) (fs (list FixtureSpec)) (hidpi? bool)
+                     (hvw i64) (hvh i64) (hdpr i64) (htag str)
+                     (wk-dir str) (cr-dir str) (out-png-dir str)
+                     (r1 (list FixtureReport)) (r2 (list FixtureReport)))
+      -> (pair (list FixtureReport) (list FixtureReport)) (!io !fs-ro !fs !try)
+    (if (null fs)
+      (cons (reverse r1) (reverse r2))
+      (let* ((fx (car fs))
+             (p1 (eval-one-scale fp fx (fixturespec-vw fx) (fixturespec-vh fx) 1 "1x" wk-dir cr-dir out-png-dir))
+             (fp1 (cdr p1))
+             (r1n (cons (car p1) r1)))
+        (if (and hidpi? (fixturespec-hidpi fx))
+          (let* ((p2 (eval-one-scale fp1 fx hvw hvh hdpr htag wk-dir cr-dir out-png-dir)))
+            (eval-all-go (cdr p2) (cdr fs) hidpi? hvw hvh hdpr htag wk-dir cr-dir out-png-dir r1n (cons (car p2) r2)))
+          (eval-all-go fp1 (cdr fs) hidpi? hvw hvh hdpr htag wk-dir cr-dir out-png-dir r1n r2)))))
+
+  ;; Count how many FixtureReport rows in rs matched a valid reference PNG for WebKit (use-wk=t) or Chrome (nil).
+  (def- count-refs-go ((rs (list FixtureReport)) (use-wk bool) (acc i64)) -> i64
+    (if (null rs)
+      acc
+      (let ((has? (if use-wk (fixturereport-has-wk (car rs)) (fixturereport-has-cr (car rs)))))
+        (count-refs-go (cdr rs) use-wk (if has? (fx+ acc 1) acc)))))
+
+  ;; Serialize LayoutJank as compact JSON.
+  (def- jank->json ((j LayoutJank)) -> str
+    (cat "{\"text_overlaps\":" (str (layoutjank-text-overlaps j))
+         ",\"horiz_overflow\":" (str (layoutjank-horiz-overflow j))
+         ",\"zero_h_text\":" (str (layoutjank-zero-h-text j))
+         ",\"off_canvas\":" (str (layoutjank-off-canvas j))
+         ",\"layout_clean_score\":" (fmt-fixed (layoutjank-clean-score j) 4) "}"))
+
+  ;; Serialize one PixelScore as a compact JSON object string.
+  (def- score->json ((sc PixelScore)) -> str
+    (cat "{\"nonjank_score\":" (fmt-fixed (pixelscore-nonjank-score sc) 2)
+         ",\"grade\":" (js/quote-str (pixelscore-grade sc))
+         ",\"ssim_8x8\":" (fmt-fixed (pixelscore-ssim sc) 4)
+         ",\"ssim_16x16\":" (fmt-fixed (pixelscore-ssim16 sc) 4)
+         ",\"fg_ssim_8x8\":" (fmt-fixed (pixelscore-fg-ssim sc) 4)
+         ",\"fg_color_fid\":" (fmt-fixed (pixelscore-fg-color-fid sc) 4)
+         ",\"quad_parity\":" (fmt-fixed (pixelscore-quad-parity sc) 4)
+         ",\"exact_match_pct\":" (fmt-fixed (pixelscore-exact-pct sc) 2)
+         ",\"near_match_pct\":" (fmt-fixed (pixelscore-near-pct sc) 2)
+         ",\"mae\":" (fmt-fixed (pixelscore-mae sc) 3)
+         ",\"rmse\":" (fmt-fixed (pixelscore-rmse sc) 3)
+         ",\"non_white_ab\":" (fmt-fixed (pixelscore-nw-ab sc) 4)
+         ",\"non_white_ref\":" (fmt-fixed (pixelscore-nw-ref sc) 4) "}"))
+
+  ;; Serialize one FixtureReport as a JSON object string.
+  (def- report->json ((r FixtureReport)) -> str
+    (cat "{\"id\":" (js/quote-str (fixturereport-id r))
+         ",\"name\":" (js/quote-str (fixturereport-name r))
+         ",\"category\":" (js/quote-str (fixturereport-category r))
+         ",\"scale\":" (js/quote-str (fixturereport-scale r))
+         ",\"width\":" (str (fixturereport-pw r))
+         ",\"height\":" (str (fixturereport-ph r))
+         ",\"render_ms\":" (fmt-fixed (fixturereport-render-ms r) 2)
+         ",\"boxes\":" (str (fixturereport-boxes r))
+         ",\"non_white_ab\":" (fmt-fixed (fixturereport-nw-ab r) 4)
+         ",\"layout_jank\":" (jank->json (fixturereport-jank r))
+         ",\"vs_webkit\":" (if (fixturereport-has-wk r) (score->json (fixturereport-wk r)) "null")
+         ",\"vs_chrome\":" (if (fixturereport-has-cr r) (score->json (fixturereport-cr r)) "null") "}"))
+
+  ;; Join list of FixtureReport records into a JSON array string.
+  (def- reports->json-go ((rs (list FixtureReport)) (first? bool) (sb !strbuf)) -> str
+    (if (null rs)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let* (((s1 !strbuf) (if first? sb (strbuf-push-str! sb ",\n    ")))
+             ((s2 !strbuf) (strbuf-push-str! s1 (report->json (car rs)))))
+        (reports->json-go (cdr rs) nil s2))))
+
+  ;; Accumulate aggregate mean perceptual & diagnostic metrics and grade counts.
+  (def- agg-go ((rs (list FixtureReport)) (use-wk bool) (cnt i64)
+                (nj f64) (s8 f64) (s16 f64) (fgs f64) (fgc f64) (qp f64) (ex f64) (nr f64) (ma f64) (rm f64) (ms f64)
+                (g-cl i64) (g-md i64) (g-jk i64) (g-br i64)) -> str
+    (if (null rs)
+      (if (fx= cnt 0)
+        "null"
+        (let ((fc (f64 cnt)))
+          (cat "{\"count\":" (str cnt)
+               ",\"mean_nonjank_score\":" (fmt-fixed (f64/ nj fc) 2)
+               ",\"mean_ssim_8x8\":" (fmt-fixed (f64/ s8 fc) 4)
+               ",\"mean_ssim_16x16\":" (fmt-fixed (f64/ s16 fc) 4)
+               ",\"mean_fg_ssim_8x8\":" (fmt-fixed (f64/ fgs fc) 4)
+               ",\"mean_fg_color_fid\":" (fmt-fixed (f64/ fgc fc) 4)
+               ",\"mean_quad_parity\":" (fmt-fixed (f64/ qp fc) 4)
+               ",\"mean_exact_match_pct\":" (fmt-fixed (f64/ ex fc) 2)
+               ",\"mean_near_match_pct\":" (fmt-fixed (f64/ nr fc) 2)
+               ",\"mean_mae\":" (fmt-fixed (f64/ ma fc) 3)
+               ",\"mean_rmse\":" (fmt-fixed (f64/ rm fc) 3)
+               ",\"mean_render_ms\":" (fmt-fixed (f64/ ms fc) 2)
+               ",\"grades\":{\"CLEAN\":" (str g-cl) ",\"MINOR_DIFF\":" (str g-md)
+               ",\"JANKY\":" (str g-jk) ",\"BROKEN\":" (str g-br) "}}")))
+      (let* ((r (car rs))
+             (has? (if use-wk (fixturereport-has-wk r) (fixturereport-has-cr r))))
+        (if (not has?)
+          (agg-go (cdr rs) use-wk cnt nj s8 s16 fgs fgc qp ex nr ma rm ms g-cl g-md g-jk g-br)
+          (let* ((sc (if use-wk (fixturereport-wk r) (fixturereport-cr r)))
+                 (g (pixelscore-grade sc)))
+            (agg-go (cdr rs) use-wk (fx+ cnt 1)
+                    (f64+ nj (pixelscore-nonjank-score sc))
+                    (f64+ s8 (pixelscore-ssim sc))
+                    (f64+ s16 (pixelscore-ssim16 sc))
+                    (f64+ fgs (pixelscore-fg-ssim sc))
+                    (f64+ fgc (pixelscore-fg-color-fid sc))
+                    (f64+ qp (pixelscore-quad-parity sc))
+                    (f64+ ex (pixelscore-exact-pct sc))
+                    (f64+ nr (pixelscore-near-pct sc))
+                    (f64+ ma (pixelscore-mae sc))
+                    (f64+ rm (pixelscore-rmse sc))
+                    (f64+ ms (fixturereport-render-ms r))
+                    (if (equal g "CLEAN") (fx+ g-cl 1) g-cl)
+                    (if (equal g "MINOR_DIFF") (fx+ g-md 1) g-md)
+                    (if (equal g "JANKY") (fx+ g-jk 1) g-jk)
+                    (if (equal g "BROKEN") (fx+ g-br 1) g-br)))))))
+
+  ;; Wrapper initializing zero accumulators for agg-go.
+  (def- agg-summary ((rs (list FixtureReport)) (use-wk bool)) -> str
+    (agg-go rs use-wk 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0 0 0 0))
+
+  ;; Build complete structured baseline_report.json document.
+  (def- build-report-json ((r1 (list FixtureReport)) (r2 (list FixtureReport))
+                           (wk-ver str) (cr-ver str)) -> str
+    (cat "{\n"
+         "  \"schema_version\": 2,\n"
+         "  \"primary_metric\": \"nonjank_score (0..100: fg-block-RGB-gated [50% blended 8x8+16x16+fg SSIM + 25% bg-relative coverage/quadrant parity + 10% RGB color fidelity] + 15% layout non-jank)\",\n"
+         "  \"scorer\": \"bench/browser/render_quality/score_render_quality.aln\",\n"
+         "  \"webkit_version\": " (js/quote-str wk-ver) ",\n"
+         "  \"chrome_version\": " (js/quote-str cr-ver) ",\n"
+         "  \"summary_1x\": {\n"
+         "    \"vs_webkit\": " (agg-summary r1 t) ",\n"
+         "    \"vs_chrome\": " (agg-summary r1 nil) "\n"
+         "  },\n"
+         "  \"summary_2x\": {\n"
+         "    \"vs_webkit\": " (agg-summary r2 t) ",\n"
+         "    \"vs_chrome\": " (agg-summary r2 nil) "\n"
+         "  },\n"
+         "  \"fixtures_1x\": [\n    " (reports->json-go r1 t (strbuf-new 12288)) ",\n"
+         "  \"fixtures_2x\": [\n    " (reports->json-go r2 t (strbuf-new 3072)) "\n"
+         "}\n"))
+
+  ;; Print ASCII bullet summary lines for a list of FixtureReport entries.
+  (def- print-bullets-go ((rs (list FixtureReport))) -> i64 (!io)
+    (if (null rs)
+      0
+      (let* ((r (car rs))
+             (jk (fixturereport-jank r))
+             (wk (fixturereport-wk r))
+             (cr (fixturereport-cr r))
+             (wks (if (fixturereport-has-wk r)
+                    (cat "wk=" (fmt-fixed (pixelscore-nonjank-score wk) 1) " [" (pixelscore-grade wk) "]"
+                         " fg=" (fmt-fixed (pixelscore-fg-ssim wk) 3)
+                         " s8=" (fmt-fixed (pixelscore-ssim wk) 3)
+                         " s16=" (fmt-fixed (pixelscore-ssim16 wk) 3)
+                         " qp=" (fmt-fixed (pixelscore-quad-parity wk) 3)
+                         " near=" (fmt-fixed (pixelscore-near-pct wk) 1) "%")
+                    "wk=N/A"))
+             (crs (if (fixturereport-has-cr r)
+                    (cat "cr=" (fmt-fixed (pixelscore-nonjank-score cr) 1) " [" (pixelscore-grade cr) "]"
+                         " fg=" (fmt-fixed (pixelscore-fg-ssim cr) 3)
+                         " near=" (fmt-fixed (pixelscore-near-pct cr) 1) "%")
+                    "cr=N/A")))
+        (print (cat "- [" (fixturereport-scale r) "] " (fixturereport-id r)
+                    " (boxes=" (str (fixturereport-boxes r))
+                    " ov=" (str (layoutjank-text-overlaps jk))
+                    " hov=" (str (layoutjank-horiz-overflow jk))
+                    " zh=" (str (layoutjank-zero-h-text jk))
+                    " ms=" (fmt-fixed (fixturereport-render-ms r) 1) "): "
+                    wks " | " crs "\n"))
+        (print-bullets-go (cdr rs)))))
+
+  ;; Read engine version string from <dir>/manifest.json if present.
+  (def- read-manifest-ver ((dir str) (dflt str)) -> str (!fs-ro !try)
+    (if (fx= (len dir) 0)
+      dflt
+      (let ((rd (xa-try (lambda () -> str (read-file (join-path dir "manifest.json"))))))
+        (if (not (eq (at rd 0) 'ok))
+          dflt
+          (let ((pr (js/parse (at rd 1))))
+            (if (car pr) (jstr (cdr pr) "version" dflt) dflt))))))
+
+  ;; Execute full benchmark run from configuration parameters, writing optional JSON & PNGs.
+  ;; Fails non-zero if a requested --webkit-dir or --chrome-dir yields 0 valid reference PNGs.
+  (def run-benchmark ((fixtures-path str) (fonts-dir str) (wk-dir str) (cr-dir str)
+                      (out-json str) (out-png-dir str) (hidpi? bool)) -> i64 (!io !fs-ro !fs !try)
+    (let* ((raw (read-file fixtures-path)))
+      (match (parse-fixtures-json raw)
+        ((res/Err e) (print (cat "[ERROR] " e "\n")) 1)
+        ((res/Ok fxs)
+         (let* ((hv (parse-hidpi-viewport raw))
+                (hvw (at hv 0))
+                (hvh (at hv 1))
+                (hdpr (at hv 2))
+                (htag (cat (str hdpr) "x"))
+                (fp (load-fonts-from fonts-dir))
+                (res-pair (eval-all-go fp fxs hidpi? hvw hvh hdpr htag wk-dir cr-dir out-png-dir nil nil))
+                (r1 (car res-pair))
+                (r2 (cdr res-pair))
+                (wk-cnt (fx+ (count-refs-go r1 t 0) (count-refs-go r2 t 0)))
+                (cr-cnt (fx+ (count-refs-go r1 nil 0) (count-refs-go r2 nil 0))))
+           (cond
+             ((and (fx> (len wk-dir) 0) (fx= wk-cnt 0))
+              (print (cat "[ERROR] --webkit-dir specified but 0 valid reference PNGs matched: " wk-dir "\n"))
+              1)
+             ((and (fx> (len cr-dir) 0) (fx= cr-cnt 0))
+              (print (cat "[ERROR] --chrome-dir specified but 0 valid reference PNGs matched: " cr-dir "\n"))
+              1)
+             (t
+              (let* ((wk-ver (read-manifest-ver wk-dir "unknown"))
+                     (cr-ver (read-manifest-ver cr-dir "unknown"))
+                     (doc (build-report-json r1 r2 wk-ver cr-ver)))
+                (print "=== AlienBrowser Non-Jankiness & Visual Quality Scorecard (800x600 @ 1x) ===\n")
+                (print-bullets-go r1)
+                (print (cat "* 1x vs WebKit (" wk-ver "): " (agg-summary r1 t) "\n"))
+                (print (cat "* 1x vs Chrome (" cr-ver "): " (agg-summary r1 nil) "\n"))
+                (if (not (null r2))
+                  (progn
+                    (print (cat "=== AlienBrowser HiDPI Scorecard (" (str hvw) "x" (str hvh) " @ " htag ") ===\n"))
+                    (print-bullets-go r2)
+                    (print (cat "* " htag " vs WebKit (" wk-ver "): " (agg-summary r2 t) "\n"))
+                    (print (cat "* " htag " vs Chrome (" cr-ver "): " (agg-summary r2 nil) "\n")))
+                  0)
+                (if (fx> (len out-json) 0)
+                  (progn
+                    (write-file out-json doc)
+                    (print (cat "[OK] Wrote JSON scorecard: " out-json "\n")))
+                  0)
+                0))))))))
+
+  ;; Parse CLI arguments into configuration map.
+  (def- parse-cli ((args (list str)) (cfg (map str str))) -> (map str str)
+    (if (null args)
+      cfg
+      (let ((a (car args)) (tl (cdr args)))
+        (cond
+          ((and (equal a "--fixtures") (not (null tl))) (parse-cli (cdr tl) (put cfg "fixtures" (car tl))))
+          ((and (equal a "--fonts-dir") (not (null tl))) (parse-cli (cdr tl) (put cfg "fonts" (car tl))))
+          ((and (equal a "--webkit-dir") (not (null tl))) (parse-cli (cdr tl) (put cfg "wk" (car tl))))
+          ((and (equal a "--chrome-dir") (not (null tl))) (parse-cli (cdr tl) (put cfg "cr" (car tl))))
+          ((and (equal a "--out-json") (not (null tl))) (parse-cli (cdr tl) (put cfg "out_json" (car tl))))
+          ((and (equal a "--out-png-dir") (not (null tl))) (parse-cli (cdr tl) (put cfg "out_png" (car tl))))
+          ((equal a "--hidpi") (parse-cli tl (put cfg "hidpi" "1")))
+          (t (parse-cli tl cfg))))))
+
+  ;; CLI entry point for compiled binary invocation; fails with non-zero exit status on error.
+  (def xa-cli-main () -> i64 (!io !fs-ro !fs !try)
+    (let* ((dflt (map "fixtures" "bench/browser/render_quality/fixtures.json"
+                      "fonts" "examples/alien_browser/web/fonts"
+                      "wk" "" "cr" "" "out_json" "" "out_png" "" "hidpi" "0"))
+           (cfg (parse-cli (cdr (sys-argv)) dflt))
+           (rc (run-benchmark
+                 (get cfg "fixtures") (get cfg "fonts") (get cfg "wk") (get cfg "cr")
+                 (get cfg "out_json") (get cfg "out_png") (equal (get cfg "hidpi") "1"))))
+      (if (fx= rc 0) 0 (error (cat "benchmark failed with status " (str rc)))))))
