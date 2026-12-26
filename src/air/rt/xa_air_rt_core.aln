@@ -983,16 +983,14 @@
   vload(vec i8 16)pa(- la 32))(vload(vec i8 16)pb(- la 32))))(vmask(veq(vload(vec i8 16)pa(- la 16))(vload(
   vec i8 16)pb(- la 16)))))65535)(nil))($x9(k(shr(- la 1)5))(while(> k 0)($x14(!=(and(vmask(veq(vload(vec i8
   16)pa 0)(vload(vec i8 16)pb 0)))(vmask(veq(vload(vec i8 16)pa 16)(vload(vec i8 16)pb 16))))65535)(nil))(
-  $x10 pa(ptr+ pa 32)pb(ptr+ pb 32))($x24 k 1)))(ret(true))))(aarch64(let((pa ptr(i64->ptr(+ wa 14)))(pb ptr
-  (i64->ptr(+ wb 14))))($x14(u<= la 32)(select(==(vred max(vadd(veq(vload(vec i8 16)pa 0)(vload(vec i8 16)pb
-  0))(veq(vload(vec i8 16)pa(- la 16))(vload(vec i8 16)pb(- la 16)))))-2)(true)(nil)))($x14(!=(vred max(vadd
-  (veq(vload(vec i8 16)pa(- la 32))(vload(vec i8 16)pb(- la 32)))(veq(vload(vec i8 16)pa(- la 16))(vload(vec
-  i8 16)pb(- la 16)))))-2)(nil))($x9(k(shr(- la 1)5))(while(> k 0)($x14(!=(vred max(vadd(veq(vload(vec i8 16
-  )pa 0)(vload(vec i8 16)pb 0))(veq(vload(vec i8 16)pa 16)(vload(vec i8 16)pb 16))))-2)(nil))($x10 pa(ptr+
-  pa 32)pb(ptr+ pb 32))($x24 k 1)))(ret(true))))(portable($x14(u<= la 32)(if(and(==($x6 wa 14)($x6 wb 14))(
-  ==($x6 wa 22)($x6 wb 22))(==($x6(+ wa la)-2)($x6(+ wb la)-2))(==($x6(+ wa la)6)($x6(+ wb la)6)))(true)(nil
-  )))($x9(k 0 lim(- la 8))(while(u< k lim)($x14(!=($x6(+ wa k)14)($x6(+ wb k)14))(nil))($x23 k 8))(ret(if(==
-  ($x6(+ wa lim)14)($x6(+ wb lim)14))(true)(nil))))))))(if(and(== ta 5)(!=(tc-load sandbox)2))(let((sub i64(
+  $x10 pa(ptr+ pa 32)pb(ptr+ pb 32))($x24 k 1)))(ret(true))))(aarch64-os($x9(k 0 lim(- la 8))(while(u< k lim)(
+  $x14(!=($x6(+ wa k)14)($x6(+ wb k)14))(nil))($x23 k 8))(ret(if(==($x6(+ wa lim)14)($x6(+ wb lim)14))(true)(
+  nil)))))(aarch64($x14(u<= la 32)(if(==(or(or(xor($x6 wa 14)($x6 wb 14))(xor($x6 wa 22)($x6 wb 22)))(or(xor(
+  $x6(+ wa la)-2)($x6(+ wb la)-2))(xor($x6(+ wa la)6)($x6(+ wb la)6))))0)(true)(nil)))(tailcall
+  \"rt_w1x_eq_bytes_avx_val\"(i64->ptr(+ wa 14))(i64->ptr(+ wb 14))la))(portable($x14(u<= la 32)(if(and(==(
+  $x6 wa 14)($x6 wb 14))(==($x6 wa 22)($x6 wb 22))(==($x6(+ wa la)-2)($x6(+ wb la)-2))(==($x6(+ wa la)6)($x6(
+  + wb la)6)))(true)(nil)))($x9(k 0 lim(- la 8))(while(u< k lim)($x14(!=($x6(+ wa k)14)($x6(+ wb k)14))(nil))
+  ($x23 k 8))(ret(if(==($x6(+ wa lim)14)($x6(+ wb lim)14))(true)(nil))))))))(if(and(== ta 5)(!=(tc-load sandbox)2))(let((sub i64(
   and($x6 wa -5)248)))(if(and(== sub(and($x6 wb -5)248))(or(== sub 136)(== sub 184)(== sub 248)))($x9(n($x6
   wa 3))($x14(!= n($x6 wb 3))(nil))($x9(nb(shl n(select(== sub 136)3(select(== sub 184)2 0))))(tailcall
   \"rt_w1d_eq_bytes_val\"(+ wa 11)nb(+ wb 11)nb))))))($x13($x21 98 ta 1)(ret(nil)))(tailcall
@@ -1061,14 +1059,26 @@
   ))1)32)0)(progn(vzeroupper)(ret(nil))))(set! a(ptr+ a 32))(set! b(ptr+ b 32))($x24 rem 32))(if(> rem 0)(if
   (!=(shl(+(vmask(veq(vload(vec i8 32)ae 0)(vload(vec i8 32)be 0)))1)32)0)(progn(vzeroupper)(ret(nil))))))(
   vzeroupper)(ret(true))))(aarch64-os(tailcall\"rt_w1d_eq_bytes_val\"(ptr->i64 a)n(ptr->i64 b)n))(aarch64(
-  let((ae ptr(ptr+ a(- n 16)))(be ptr(ptr+ b(- n 16)))(vz(vec i8 16)(vzero(
-  vec i8 16)))(rem i64 n))(while(>= rem 64)(let*((d01(vec i8 16)(vor(vxor(vload(vec i8 16)a 0)(vload(vec i8
-  16)b 0))(vxor(vload(vec i8 16)a 16)(vload(vec i8 16)b 16))))(d23(vec i8 16)(vor(vxor(vload(vec i8 16)a 32)
-  (vload(vec i8 16)b 32))(vxor(vload(vec i8 16)a 48)(vload(vec i8 16)b 48)))))(if(!=(vred max(veq(vor d01
-  d23)vz))-1)(ret(nil))))(set! a(ptr+ a 64))(set! b(ptr+ b 64))($x24 rem 64))(while(>= rem 16)(if(!=(vred
-  max(veq(vload(vec i8 16)a 0)(vload(vec i8 16)b 0)))-1)(ret(nil)))(set! a(ptr+ a 16))(set! b(ptr+ b 16))(
-  $x24 rem 16))(if(> rem 0)(if(!=(vred max(veq(vload(vec i8 16)ae 0)(vload(vec i8 16)be 0)))-1)(ret(nil))))(
-  ret(true))))(portable(tailcall\"rt_w1d_eq_bytes_val\"(ptr->i64 a)n(ptr->i64 b)n))))")
+  let((ae ptr(ptr+ a(- n 16)))(be ptr(ptr+ b(- n 16)))(rem i64 n))(while(>= rem 128)(let*((a0(vec i64 2)(
+  vload(vec i64 2)a 0))(a1(vec i64 2)(vload(vec i64 2)a 16))(b0(vec i64 2)(vload(vec i64 2)b 0))(b1(vec i64
+  2)(vload(vec i64 2)b 16))(d01(vec i64 2)(vor(vxor a0 b0)(vxor a1 b1)))(a2(vec i64 2)(vload(vec i64 2)a 32)
+  )(a3(vec i64 2)(vload(vec i64 2)a 48))(b2(vec i64 2)(vload(vec i64 2)b 32))(b3(vec i64 2)(vload(vec i64 2)
+  b 48))(d23(vec i64 2)(vor(vxor a2 b2)(vxor a3 b3)))(a4(vec i64 2)(vload(vec i64 2)a 64))(a5(vec i64 2)(
+  vload(vec i64 2)a 80))(b4(vec i64 2)(vload(vec i64 2)b 64))(b5(vec i64 2)(vload(vec i64 2)b 80))(d45(vec
+  i64 2)(vor(vxor a4 b4)(vxor a5 b5)))(a6(vec i64 2)(vload(vec i64 2)a 96))(a7(vec i64 2)(vload(vec i64 2)a
+  112))(b6(vec i64 2)(vload(vec i64 2)b 96))(b7(vec i64 2)(vload(vec i64 2)b 112))(d67(vec i64 2)(vor(vxor
+  a6 b6)(vxor a7 b7))))(if(!=(vred or(vor(vor d01 d23)(vor d45 d67)))0)(ret(nil))))(set! a(ptr+ a 128))(set!
+  b(ptr+ b 128))($x24 rem 128))(if(>= rem 64)(progn(let*((a0(vec i64 2)(vload(vec i64 2)a 0))(a1(vec i64 2)(
+  vload(vec i64 2)a 16))(b0(vec i64 2)(vload(vec i64 2)b 0))(b1(vec i64 2)(vload(vec i64 2)b 16))(d01(vec
+  i64 2)(vor(vxor a0 b0)(vxor a1 b1)))(a2(vec i64 2)(vload(vec i64 2)a 32))(a3(vec i64 2)(vload(vec i64 2)a
+  48))(b2(vec i64 2)(vload(vec i64 2)b 32))(b3(vec i64 2)(vload(vec i64 2)b 48))(d23(vec i64 2)(vor(vxor a2
+  b2)(vxor a3 b3))))(if(!=(vred or(vor d01 d23))0)(ret(nil))))(set! a(ptr+ a 64))(set! b(ptr+ b 64))($x24
+  rem 64)))(if(>= rem 32)(progn(let*((a0(vec i64 2)(vload(vec i64 2)a 0))(a1(vec i64 2)(vload(vec i64 2)a 16
+  ))(b0(vec i64 2)(vload(vec i64 2)b 0))(b1(vec i64 2)(vload(vec i64 2)b 16)))(if(!=(vred or(vor(vxor a0 b0)
+  (vxor a1 b1)))0)(ret(nil))))(set! a(ptr+ a 32))(set! b(ptr+ b 32))($x24 rem 32)))(if(>= rem 16)(progn(if(
+  !=(vred or(vxor(vload(vec i64 2)a 0)(vload(vec i64 2)b 0)))0)(ret(nil)))($x24 rem 16)))(if(> rem 0)(if(!=(
+  vred or(vxor(vload(vec i64 2)ae 0)(vload(vec i64 2)be 0)))0)(ret(nil))))(ret(true))))(portable(tailcall
+  \"rt_w1d_eq_bytes_val\"(ptr->i64 a)n(ptr->i64 b)n))))")
 
     ;; Compact `-Os` byte-equality routine matching `rt_w1x_eq_bytes_avx_val` ABI without AVX2/AVX-512 codegen.
     (routine "rt_w1x_eq_bytes_diet" ((a ptr) (b ptr) (n i64)) -> (val) (attrs noguard)
@@ -1101,10 +1111,15 @@
   v)(set! dp(ptr+ dp 128))($x24 k 1))(vzeroupper)(set! nw(and nw 15))))(let((v(vec i64 2)(vbcast(vec i64 2)
   w64))(k i64(shr nw 3)))(while(> k 0)(vstore(vec i64 2)dp 0 v)(vstore(vec i64 2)dp 16 v)(vstore(vec i64 2)
   dp 32 v)(vstore(vec i64 2)dp 48 v)(set! dp(ptr+ dp 64))($x24 k 1))(set! nw(and nw 7)))))(while(> nw 0)(
-  store i64 dp 0 w64)(set! dp(ptr+ dp 8))($x24 nw 1))(ret res))(aarch64(let((v(vec i64 2)(vbcast(vec i64 2)
-  w64))(k i64(shr nw 3)))(while(> k 0)(vstore(vec i64 2)dp 0 v)(vstore(vec i64 2)dp 16 v)(vstore(vec i64 2)
-  dp 32 v)(vstore(vec i64 2)dp 48 v)(set! dp(ptr+ dp 64))($x24 k 1))(set! k(and nw 7))(while(> k 0)(store i64
-  dp 0 w64)(set! dp(ptr+ dp 8))($x24 k 1))(ret res)))(portable(let((k i64(shr nw 2)))(while(> k 0)(store i64
+  store i64 dp 0 w64)(set! dp(ptr+ dp 8))($x24 nw 1))(ret res))(aarch64-os(while(> nw 0)(store i64 dp 0 w64)
+  (set! dp(ptr+ dp 8))($x24 nw 1))(ret res))(aarch64(let((v(vec i64 2)(vbcast(vec i64 2)w64))(k i64(shr nw 4
+  )))(while(> k 0)(vstore(vec i64 2)dp 0 v)(vstore(vec i64 2)dp 16 v)(vstore(vec i64 2)dp 32 v)(vstore(vec
+  i64 2)dp 48 v)(vstore(vec i64 2)dp 64 v)(vstore(vec i64 2)dp 80 v)(vstore(vec i64 2)dp 96 v)(vstore(vec
+  i64 2)dp 112 v)(set! dp(ptr+ dp 128))($x24 k 1))(if(!=(and nw 8)0)(progn(vstore(vec i64 2)dp 0 v)(vstore(
+  vec i64 2)dp 16 v)(vstore(vec i64 2)dp 32 v)(vstore(vec i64 2)dp 48 v)(set! dp(ptr+ dp 64))))(if(!=(and nw
+  4)0)(progn(vstore(vec i64 2)dp 0 v)(vstore(vec i64 2)dp 16 v)(set! dp(ptr+ dp 32))))(if(!=(and nw 2)0)(
+  progn(vstore(vec i64 2)dp 0 v)(set! dp(ptr+ dp 16))))(if(!=(and nw 1)0)(store i64 dp 0 w64))(ret res)))(
+  portable(let((k i64(shr nw 2)))(while(> k 0)(store i64
   dp 0 w64)(store i64 dp 8 w64)(store i64 dp 16 w64)(store i64 dp 24 w64)(set! dp(ptr+ dp 32))($x24 k 1))(
   set! k(and nw 3))(while(> k 0)(store i64 dp 0 w64)(set! dp(ptr+ dp 8))($x24 k 1))(ret res)))))")
    ))
@@ -1137,16 +1152,20 @@
   neg_cnt))(r i64(and n 3)))(while(> r 0)($x23 sl($x29 c 0))($x23 sh(sext i64(load i32 c 4)))(set! c(ptr+ c
   8))($x24 r 1))(let*((l1 i64(shl sh 32))(lo i64(+ l1 sl))(hi i64(+(+(sar sh 32)(sar sl 63))(if(u< lo l1)1 0
   ))))(if(== hi(sar lo 63))(let((sx i64(shl lo 3)))($x14(==(sar sx 3)lo)(fix-word sx))))(tailcall
-  \"rt_w1d_i128_to_val\"lo hi)))))(aarch64(let((s0(vec i64 2)(vzero(vec i64 2)))(s1(vec i64 2)(vzero(vec i64
-  2)))(nc(vec i64 2)(vzero(vec i64 2)))(z(vec i64 2)(vzero(vec i64 2)))(c ptr(i64->ptr p))(k i64(shr n 2)))(
-  while(> k 0)(let((w0(vec i64 2)(vwiden(vec i64 2)(vload(vec i32 2)c 0)))(w1(vec i64 2)(vwiden(vec i64 2)(
-  vload(vec i32 2)c 8)))(w2(vec i64 2)(vwiden(vec i64 2)(vload(vec i32 2)c 16)))(w3(vec i64 2)(vwiden(vec
-  i64 2)(vload(vec i32 2)c 24))))(set! s0(vadd s0(vadd w0 w1)))(set! s1(vadd s1(vadd w2 w3)))(set! nc(vadd
-  nc(vadd(vadd(vgt z w0)(vgt z w1))(vadd(vgt z w2)(vgt z w3))))))(set! c(ptr+ c 32))($x24 k 1))(let*((s(vec
-  i64 2)(vadd s0 s1))(sl i64(vget i64 s 0))(sh i64(-(vget i64 s 1)(vget i64 nc 0)))(r i64(and n 3)))(while(>
+  \"rt_w1d_i128_to_val\"lo hi)))))(aarch64-os(let((c ptr(i64->ptr p))(sl i64 0)(sh i64 0)(r i64 n))(while(>
   r 0)($x23 sl($x29 c 0))($x23 sh(sext i64(load i32 c 4)))(set! c(ptr+ c 8))($x24 r 1))(let*((l1 i64(shl sh
   32))(lo i64(+ l1 sl))(hi i64(+(+(sar sh 32)(sar sl 63))(if(u< lo l1)1 0))))(if(== hi(sar lo 63))(let((sx
-  i64(shl lo 3)))($x14(==(sar sx 3)lo)(fix-word sx))))(tailcall\"rt_w1d_i128_to_val\"lo hi)))))(portable(ret
-  (fix-word 0)))))")
+  i64(shl lo 3)))($x14(==(sar sx 3)lo)(fix-word sx))))(tailcall\"rt_w1d_i128_to_val\"lo hi))))(aarch64(let((
+  c ptr(i64->ptr p))(sl0 i64 0)(sh0 i64 0)(sl1 i64 0)(sh1 i64 0)(k i64(shr n 3)))(while(> k 0)(let((x0 i64(
+  load i64 c 0))(x1 i64(load i64 c 8))(x2 i64(load i64 c 16))(x3 i64(load i64 c 24)))($x23 sl0(and x0
+  4294967295))($x23 sh0(sar x0 32))($x23 sl1(and x1 4294967295))($x23 sh1(sar x1 32))($x23 sl0(and x2
+  4294967295))($x23 sh0(sar x2 32))($x23 sl1(and x3 4294967295))($x23 sh1(sar x3 32)))(let((x4 i64(load i64
+  c 32))(x5 i64(load i64 c 40))(x6 i64(load i64 c 48))(x7 i64(load i64 c 56)))($x23 sl0(and x4 4294967295))(
+  $x23 sh0(sar x4 32))($x23 sl1(and x5 4294967295))($x23 sh1(sar x5 32))($x23 sl0(and x6 4294967295))($x23
+  sh0(sar x6 32))($x23 sl1(and x7 4294967295))($x23 sh1(sar x7 32)))(set! c(ptr+ c 64))($x24 k 1))(let((sl
+  i64(+ sl0 sl1))(sh i64(+ sh0 sh1))(r i64(and n 7)))(while(> r 0)(let((x i64(load i64 c 0)))($x23 sl(and x
+  4294967295))($x23 sh(sar x 32)))(set! c(ptr+ c 8))($x24 r 1))(let*((l1 i64(shl sh 32))(lo i64(+ l1 sl))(hi
+  i64(+(+(sar sh 32)(sar sl 63))(if(u< lo l1)1 0))))(if(== hi(sar lo 63))(let((sx i64(shl lo 3)))($x14(==(
+  sar sx 3)lo)(fix-word sx))))(tailcall\"rt_w1d_i128_to_val\"lo hi)))))(portable(ret(fix-word 0)))))")
    ))
 
