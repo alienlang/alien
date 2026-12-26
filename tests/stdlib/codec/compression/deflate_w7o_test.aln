@@ -1,0 +1,212 @@
+;;; tests/stdlib/codec/compression/deflate_w7o_test.aln -- Wave-7O compress hot-path regression & adversarial suite
+;;; Covers raw-lit 10B/3B serializers (ml==11 vs ml==12/15), direct olim handoff, scan-2way 4x miss, L6 DP repeat-hit
+;;; selection + build-links-3! 2x, L1 dist_emit packing, baseline-pinned bitstreams, tiny 0..64B, RLE, and 32 KiB window.
+
+(import deflate :as z)
+(import deflate_enc_ext :as ext)
+(import deflate_huff :as dh)
+(import result :as r)
+
+;; Test tally holding failed test labels and passed count.
+(defstruct Tally
+  (fails (list str))
+  (count i64))
+
+;; Records one boolean check into tally tl.
+(def- check ((label str) (ok bool) (tl Tally)) -> Tally
+  (if ok
+    (make-tally (tally-fails tl) (fx+ (tally-count tl) 1))
+    (make-tally (cons label (tally-fails tl)) (tally-count tl))))
+
+;; Returns true when result res is Ok and equals expected string exp.
+(def- ok-is ((res (r/Result str str)) (exp str)) -> bool
+  (match res
+    ((r/Ok s) (equal s exp))
+    ((r/Err _) nil)))
+
+;; Returns true when compressed stream c matches exact baseline byte length and CRC-32.
+(def- pin-ok? ((c str) (exp-len i64) (exp-crc i64)) -> bool
+  (and (fx= (len c) exp-len) (fx= (z/crc32 c) exp-crc)))
+
+;; Repeats string s exactly k times via tail-recursive string builder.
+(def- rep-go ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str sb)
+    (rep-go s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Repeats string s k times.
+(def- rep ((s str) (k i64)) -> str
+  (rep-go s k (strbuf-new (fx* (len s) (if (fx> k 0) k 1)))))
+
+;; Generates n deterministic pseudo-random bytes from LCG seed (100% tail-recursive).
+(def- w7o-prng ((n i64) (i i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (w7o-prng n (fx+ i 1) nx (strbuf-push-byte! sb (fxand (fxshr nx 16) 255))))))
+
+;; Generates an odd-length binary payload exercising build-links-3! 2x alignment + odd tail and scan-chunk-bin!.
+(def- w7o-bin-odd ((n i64) (i i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((nx (fxand (fx+ (fx* st 1664525) 1013904223) 2147483647))
+           (b (if (fx= (fxand i 7) 0) (fxor 128 (fxand (fxshr i 3) 63)) (fxand (fxshr nx 16) 255))))
+      (w7o-bin-odd n (fx+ i 1) nx (strbuf-push-byte! sb b)))))
+
+;; Generates an odd-length binary payload whose repeat-hits lies strictly in [96, 1536) to select L6 DP (build-links-3!).
+(def- w7o-dp-bin ((n i64) (i i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((nx (fxand (fx+ (fx* st 1664525) 1013904223) 2147483647))
+           (chunk (fxand i 31)))
+      (if (fx< chunk 8)
+        (w7o-dp-bin n (fx+ i 1) nx (strbuf-push-byte! sb (fx+ 128 chunk)))
+        (w7o-dp-bin n (fx+ i 1) nx (strbuf-push-byte! sb (fxand (fxshr nx 16) 255)))))))
+
+;; Builds a skewed Fibonacci-frequency payload with lim symbols (F(2)..F(lim+1)) to hit exact max_lit_len == 11, 12, or 15.
+(def- w7o-fib-go ((sym i64) (lim i64) (a i64) (b i64) (sb !strbuf)) -> str
+  (if (fx>= sym lim)
+    (strbuf-to-str sb)
+    (w7o-fib-go (fx+ sym 1) lim b (fx+ a b) (strbuf-push-str! sb (rep (bytes-byte (fx+ 65 sym)) b)))))
+
+;; Emits a planned raw-literal block via emit-planned-u8! and returns the compressed bytes.
+(def- w7o-plan-raw ((s str)) -> str
+  (let* ((n (len s))
+         ((w !i32-vec) (dh/huff-plan-u8! s (i32-vec-make 4608 0) n 0 n t t))
+         ((o !u8-vec) (dh/emit-planned-u8! s w (u8-vec-make (fx+ (fx* n 2) 128) 0) 0 0 0))
+         (wr (dh/u8-written o)))
+    (dh/tvec->str o wr)))
+
+;; Sweeps tiny lengths 0..64 across raw/zlib/gzip at levels L0/L1/L6/L9 (tail-recursive).
+(def- w7o-tiny-sweep-ok? ((src str) (k i64)) -> bool
+  (if (fx> k 64)
+    t
+    (let ((s (sub src 0 k)))
+      (if (and (ok-is (z/deflate-decompress (z/deflate-compress-level s 0)) s)
+               (ok-is (z/deflate-decompress (z/deflate-compress-level s 1)) s)
+               (ok-is (z/deflate-decompress (z/deflate-compress-level s 6)) s)
+               (ok-is (z/deflate-decompress (z/deflate-compress-level s 9)) s)
+               (ok-is (z/zlib-decompress (z/zlib-compress-level s 1)) s)
+               (ok-is (z/zlib-decompress (z/zlib-compress-level s 6)) s)
+               (ok-is (z/gzip-decompress (z/gzip-compress-level s 6)) s)
+               (ok-is (z/gzip-decompress (z/gzip-compress-level s 9)) s))
+        (w7o-tiny-sweep-ok? src (fx+ k 1))
+        nil))))
+
+;; Sweeps raw-literal block lengths k..lim through emit-raw-lits-10! (ml<=11) and emit-raw-lits-3! (ml 12..15).
+(def- w7o-raw-len-sweep-ok? ((src str) (k i64) (lim i64)) -> bool
+  (if (fx> k lim)
+    t
+    (let* ((s (sub src 0 k))
+           (c (w7o-plan-raw s)))
+      (if (ok-is (z/deflate-decompress c) s)
+        (w7o-raw-len-sweep-ok? src (fx+ k 1) lim)
+        nil))))
+
+;; Sweeps tight pre-sized !u8-vec capacities [cap..hi] through emit-raw-lits-u8-direct!, hitting opos==olim and opos>olim.
+(def- w7o-direct-cap-sweep-ok? ((s str) (w &i32-vec) (ref str) (rbb i64) (rbc i64) (cap i64) (hi i64)) -> bool
+  (if (fx> cap hi)
+    t
+    (let* (((o !u8-vec) (dh/emit-raw-lits-u8-direct! s w 0 (u8-vec-make cap 0) 0 0))
+           (wr (dh/u8-written o))
+           (bb (dh/u8-next-bb o))
+           (bc (dh/u8-next-bc o)))
+      (if (and (equal (dh/tvec->str o wr) ref) (fx= bb rbb) (fx= bc rbc))
+        (w7o-direct-cap-sweep-ok? s w ref rbb rbc (fx+ cap 1) hi)
+        nil))))
+
+;; Calls emit-raw-lits-u8-direct! directly on tight pre-sized !u8-vec buffers (olim = cap - 32) for exact max_lit_len.
+(def- w7o-direct-olim-ok? ((s str) (exp-ml i64)) -> bool
+  (let* ((n (len s))
+         ((w !i32-vec) (dh/huff-plan-u8! s (i32-vec-make 4608 0) n 0 n t t))
+         (ml (i32-vec-ref w 15))
+         ((oref !u8-vec) (dh/emit-raw-lits-u8-direct! s w 0 (u8-vec-make (fx+ (fx* n 2) 128) 0) 0 0))
+         (rlen (dh/u8-written oref))
+         (rbb (dh/u8-next-bb oref))
+         (rbc (dh/u8-next-bc oref))
+         (ref (dh/tvec->str oref rlen)))
+    (and (fx= ml exp-ml)
+         (fx>= rlen 20)
+         (w7o-direct-cap-sweep-ok? s w ref rbb rbc (fx+ rlen 20) (fx+ rlen 36)))))
+
+;; Verifies raw/zlib/gzip + -into! parity on payload s across levels L0/L1/L6/L9.
+(def- w7o-levels-ok? ((s str)) -> bool
+  (let* ((c1 (z/deflate-compress-level s 1))
+         ((u1 !u8-vec) (z/deflate-compress-into! s 1 (u8-vec-make 0 0)))
+         (n1 (z/deflate-into-len u1))
+         (c6 (z/deflate-compress-level s 6))
+         ((u6 !u8-vec) (z/deflate-compress-into! s 6 (u8-vec-make 0 0)))
+         (n6 (z/deflate-into-len u6))
+         (c9 (z/deflate-compress-level s 9))
+         ((u9 !u8-vec) (z/deflate-compress-into! s 9 (u8-vec-make 0 0)))
+         (n9 (z/deflate-into-len u9)))
+    (and (equal c1 (dh/tvec->str u1 n1))
+         (equal c6 (dh/tvec->str u6 n6))
+         (equal c9 (dh/tvec->str u9 n9))
+         (ok-is (z/deflate-decompress (z/deflate-compress-level s 0)) s)
+         (ok-is (z/deflate-decompress c1) s)
+         (ok-is (z/deflate-decompress c6) s)
+         (ok-is (z/deflate-decompress c9) s)
+         (ok-is (z/zlib-decompress (z/zlib-compress-level s 1)) s)
+         (ok-is (z/zlib-decompress (z/zlib-compress-level s 6)) s)
+         (ok-is (z/zlib-decompress (z/zlib-compress-level s 9)) s)
+         (ok-is (z/gzip-decompress (z/gzip-compress-level s 1)) s)
+         (ok-is (z/gzip-decompress (z/gzip-compress-level s 6)) s)
+         (ok-is (z/gzip-decompress (z/gzip-compress-level s 9)) s))))
+
+;; Pure Wave-7O test suite entry point.
+(def main () -> str
+  (let* ((prng68k (w7o-prng 69635 0 77777 (strbuf-new 70000)))
+         (zeros (rep (bytes-byte 0) 65536))
+         (win32k (let ((p (w7o-prng 32768 0 42424 (strbuf-new 32800)))) (cat p p p)))
+         (bin-odd (w7o-bin-odd 49155 0 98765 (strbuf-new 50000)))
+         (bin-dp (w7o-dp-bin 49155 0 98765 (strbuf-new 50000)))
+         (bin-dp2 (cat bin-dp bin-dp))
+         (mix-skew (cat (rep "A" 512) (w7o-prng 600 0 13579 (strbuf-new 640))))
+         (fib11 (w7o-fib-go 0 11 1 1 (strbuf-new 512)))
+         (fib12 (w7o-fib-go 0 12 1 1 (strbuf-new 768)))
+         (fib15 (w7o-fib-go 0 16 1 1 (strbuf-new 4200)))
+         (hits-2way (ext/repeat-hits prng68k (len prng68k)))
+         (hits-dp (ext/repeat-hits bin-dp (len bin-dp)))
+         (c-l1 (z/deflate-compress-level bin-dp2 1))
+         (c-l6-2way (z/deflate-compress-level prng68k 6))
+         (c-l6-dp (z/deflate-compress-level bin-dp 6))
+         (c-l9 (z/deflate-compress-level win32k 9))
+         (raw-11 (w7o-plan-raw fib11))
+         (raw-12 (w7o-plan-raw fib12))
+         (raw-15 (w7o-plan-raw fib15))
+         (tl (->> (make-tally nil 0)
+               (check "deflate w7o tiny 0..64B sweep across L0/L1/L6/L9 raw/zlib/gzip"
+                      (w7o-tiny-sweep-ok? (sub prng68k 0 64) 0))
+               (check "deflate w7o raw-lit 10B (ml==11) vs 3B (ml==12, ml==15) length mod-10 sweep"
+                      (and (w7o-raw-len-sweep-ok? mix-skew 0 31)
+                           (w7o-raw-len-sweep-ok? mix-skew 1000 1015)
+                           (w7o-raw-len-sweep-ok? fib11 (fx- (len fib11) 15) (len fib11))
+                           (w7o-raw-len-sweep-ok? fib12 (fx- (len fib12) 15) (len fib12))
+                           (w7o-raw-len-sweep-ok? fib15 (fx- (len fib15) 15) (len fib15))))
+               (check "deflate w7o direct emit-raw-lits-u8-direct! tight olim handoff (ml==11, ml==12, ml==15)"
+                      (and (w7o-direct-olim-ok? fib11 11)
+                           (w7o-direct-olim-ok? fib12 12)
+                           (w7o-direct-olim-ok? fib15 15)
+                           (w7o-direct-olim-ok? (sub prng68k 0 28) 9)))
+               (check "deflate w7o L6 2way (<96) & L6 DP ([96,1536)) repeat-hits dispatch selection"
+                      (and (fx< hits-2way 96) (fx>= hits-dp 96) (fx< hits-dp 1536)))
+               (check "deflate w7o baseline-pinned bitstreams (L1, L6 2way, L6 DP, L9, raw ml=11/12/15)"
+                      (and (pin-ok? c-l1 80126 202034057)
+                           (pin-ok? c-l6-2way 69650 643813288)
+                           (pin-ok? c-l6-dp 39498 3961854269)
+                           (pin-ok? c-l9 33325 780892705)
+                           (pin-ok? raw-11 141 2869820774)
+                           (pin-ok? raw-12 217 1418380038)
+                           (pin-ok? raw-15 1388 2108235024)))
+               (check "deflate w7o incompressible 68 KiB (scan-2way 4x miss + multi-block) L0/L1/L6/L9"
+                      (w7o-levels-ok? prng68k))
+               (check "deflate w7o all-zeros 64 KiB RLE L0/L1/L6/L9 raw/zlib/gzip + into!"
+                      (w7o-levels-ok? zeros))
+               (check "deflate w7o exact 32768B window-boundary 96 KiB L0/L1/L6/L9 raw/zlib/gzip + into!"
+                      (w7o-levels-ok? win32k))
+               (check "deflate w7o odd-length binary 49155B (L6 DP build-links-3! 2x + tail & 2way) L0/L1/L6/L9"
+                      (and (w7o-levels-ok? bin-dp) (w7o-levels-ok? bin-odd))))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
+      (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

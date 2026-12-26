@@ -138,11 +138,12 @@
                   (cond
                     ((fx= (bytes-u32-at s (fx+ c3 dl)) key) (fxor c3 (fxshl (fx- (fxshr d-ch 10) 2) 32)))
                     ((fx< c4 min-c) 0)
-                    ((fx= (bytes-u32-at s (fx+ c4 dl)) key) (fxor c4 (fxshl (fx- (fxshr d-ch 10) 3) 32)))
-                    ((fx< d-ch 5120) 0)
                     (t
                      (let ((c5 (i32-vec-ref w (fx+ 20992 (fxand (fx- c4 1) 32767)))))
-                       (if (fx< c5 min-c) 0 (cs-scan-hit s w c5 min-c (fx- d-ch 4096) key))))))))))))))
+                       (cond
+                         ((fx= (bytes-u32-at s (fx+ c4 dl)) key) (fxor c4 (fxshl (fx- (fxshr d-ch 10) 3) 32)))
+                         ((or (fx< d-ch 5120) (fx< c5 min-c)) 0)
+                         (t (cs-scan-hit s w c5 min-c (fx- d-ch 4096) key)))))))))))))))
 
   ;; Zero-spill 6-param longest-match search probing first link inline before calling cs-scan-hit.
   ;; i-jo-off = i(0..28) | jo(29..37) | off(38..46); bc-ch = bd(0..15) | bl(16..24) | nice(25..33) | ch(34..46).
@@ -533,26 +534,37 @@
            ((w2 !i32-vec) (i32-vec-set w1 lp (fxand (fx+ (i32-vec-ref w1 lp) 1) 2147483647))))
       (i32-vec-set w2 dp (fxand (fx+ (i32-vec-ref w2 dp) 1) 2147483647))))
 
-  ;; Emits a literal byte b into w[4608+(ns&65535)] and increments its frequency slot w[16+(b&255)] inline (0-BCE with len>=102912!).
+  ;; Emits a literal byte b into w[4608+ns] and increments its frequency slot w[16+(b&255)] inline (0-BCE with 0 <= ns < 65534!).
   (defmacro emit-lit-tally! (w ns b)
     `(let* ((__b (fxand ,b 255)) (__p (fx+ 16 __b))
-            ((__w1 !i32-vec) (i32-vec-set ,w (fx+ 4608 (fxand ,ns 65535)) __b)))
+            ((__w1 !i32-vec) (i32-vec-set ,w (fx+ 4608 ,ns) __b)))
        (i32-vec-set __w1 __p (fxand (fx+ (i32-vec-ref __w1 __p) 1) 2147483647))))
+
+  ;; Untagged u64 3-byte hash product for scan-2way (exact match to (fx* (fxand k0 16777215) 2654435761)).
+  (defmacro h3-2way-mul (w64)
+    `(u64* (u64-and ,w64 16777215) 2654435761))
+
+  ;; 15-bit bucket index in w[70144..102911] from h3-2way-mul.
+  (defmacro h3-2way-slot (m3)
+    `(fx+ 70144 (u64-fx (u64-shr ,m3 17) 32767)))
+
+  ;; Tagged 31-bit entry from h3-2way-mul and position pos: ((m3>>16) & 0x3fff0000) | 0x40000000 | (pos & 0xffff).
+  (defmacro h3-2way-ent (m3 pos)
+    `(u64-fx (u64-or (u64-or (u64-and (u64-shr ,m3 16) 1073676288) 1073741824) (u64-and (u64 ,pos) 65535)) 2147483647))
 
   ;; Emits trailing literals over the final < 13 bytes of a block while tallying literal frequencies inline.
   (def- scan-tail-tallied ((s str) (n i64) (w !i32-vec) (i i64) (ns i64) (mlim i64)) -> !i32-vec
-    (if (or (fx>= ns mlim) (fx>= i n))
+    (if (or (fx< ns 0) (fx>= ns mlim) (fx>= i n))
       (i32-vec-set (i32-vec-set w 0 i) 1 ns)
       (scan-tail-tallied s n (emit-lit-tally! w ns (byte s i)) (fx+ i 1) (fx+ ns 1) mlim)))
 
-  ;; 5-param NOGC 0-BCE single-table 32K 3-byte hash matcher with inline lit tallying and emit-m11-tally! leaf helper (1 probe/byte!).
+  ;; 5-param NOGC 0-BCE single-table 32K 3-byte hash matcher with 4x literal-miss fast path from one u64 load (100% bit-identical).
   ;; Workspace: w[70144..102911] = 32K h3 (catches both >=4B matches up to 32K dist and 3B matches up to 4K dist in 1 probe).
   (def- scan-2way ((s str) (w !i32-vec) (i i64) (ns i64) (lim i64)) -> !i32-vec
-    (if (or (fx>= ns 65534) (fx> i lim))
+    (if (or (fx< ns 0) (fx>= ns 65534) (fx< i 0) (fx> i lim))
       (i32-vec-set (i32-vec-set (i32-vec-set w 0 i) 1 ns) 2 0)
-      (let* ((k0 (bytes-u32-at s i)) (k3 (fxand k0 16777215)) (m3 (fx* k3 2654435761))
-             (h3 (fx+ 70144 (fxand (fxshr m3 17) 32767)))
-             (v3 (fxor (fxor (fxand (fxshr m3 16) 1073676288) 1073741824) (fxand i 65535)))
+      (let* ((w64 (bytes-u64-at s i)) (k0 (u64-fx w64 4294967295)) (k3 (fxand k0 16777215))
+             (m3 (h3-2way-mul w64)) (h3 (h3-2way-slot m3)) (v3 (h3-2way-ent m3 i))
              (c3 (i32-vec-ref w h3))
              ((w1 !i32-vec) (i32-vec-set w h3 v3)))
         (if (fx< (fxxor c3 v3) 65536)
@@ -566,10 +578,9 @@
                        (i32-vec-set (i32-vec-set (i32-vec-set w1 0 i) 1 ns) 2 d)
                        (let* ((cb (fxand (fxshr (i64-ctz x) 3) 7)) (bl (fx+ 4 cb)))
                          (if (fx> bl 5)
-                           (scan-2way s (emit-m11-tally! w1 (fxand ns 65535) bl d) (fx+ (fx+ i 4) cb) (fx+ ns 1) lim)
-                           (let* ((i1 (fx+ i 1)) (k1 (bytes-u32-at s i1)) (k13 (fxand k1 16777215)) (m1 (fx* k13 2654435761))
-                                  (h1 (fx+ 70144 (fxand (fxshr m1 17) 32767)))
-                                  (v1 (fxor (fxor (fxand (fxshr m1 16) 1073676288) 1073741824) (fxand i1 65535)))
+                           (scan-2way s (emit-m11-tally! w1 ns bl d) (fxand (fx+ (fx+ i 4) cb) 536870911) (fx+ ns 1) lim)
+                           (let* ((i1 (fx+ i 1)) (w1v (u64-shr w64 8)) (k1 (u64-fx w1v 4294967295))
+                                  (m1 (h3-2way-mul w1v)) (h1 (h3-2way-slot m1)) (v1 (h3-2way-ent m1 i1))
                                   (c1 (i32-vec-ref w1 h1))
                                   ((w2 !i32-vec) (i32-vec-set w1 h1 v1))
                                   (d1 (if (fx< (fxxor c1 v1) 65536) (fxand (fx- i1 c1) 65535) 0)))
@@ -580,14 +591,32 @@
                                    (let* ((cb1 (fxand (fxshr (i64-ctz x1) 3) 7)) (bl1 (fx+ 4 cb1)))
                                      (if (fx> bl1 bl)
                                        (let (((w3 !i32-vec) (emit-lit-tally! w2 ns k0)))
-                                         (scan-2way s (emit-m11-tally! w3 (fxand (fx+ ns 1) 65535) bl1 d1) (fx+ (fx+ i 5) cb1) (fx+ ns 2) lim))
-                                       (scan-2way s (emit-m11-tally! w2 (fxand ns 65535) bl d) (fx+ (fx+ i 4) cb) (fx+ ns 1) lim)))))
-                               (scan-2way s (emit-m11-tally! w2 (fxand ns 65535) bl d) (fx+ (fx+ i 4) cb) (fx+ ns 1) lim))))))))
+                                         (scan-2way s (emit-m11-tally! w3 (fx+ ns 1) bl1 d1) (fxand (fx+ (fx+ i 5) cb1) 536870911) (fx+ ns 2) lim))
+                                       (scan-2way s (emit-m11-tally! w2 ns bl d) (fxand (fx+ (fx+ i 4) cb) 536870911) (fx+ ns 1) lim)))))
+                               (scan-2way s (emit-m11-tally! w2 ns bl d) (fxand (fx+ (fx+ i 4) cb) 536870911) (fx+ ns 1) lim))))))))
                   ((and (fx<= d 4096) (fx= (fxand kp 16777215) k3))
-                   (scan-2way s (emit-m11-tally! w1 (fxand ns 65535) 3 d) (fx+ i 3) (fx+ ns 1) lim))
-                  (t (scan-2way s (emit-lit-tally! w1 ns k0) (fx+ i 1) (fx+ ns 1) lim))))
-              (scan-2way s (emit-lit-tally! w1 ns k0) (fx+ i 1) (fx+ ns 1) lim)))
-          (scan-2way s (emit-lit-tally! w1 ns k0) (fx+ i 1) (fx+ ns 1) lim)))))
+                   (scan-2way s (emit-m11-tally! w1 ns 3 d) (fxand (fx+ i 3) 536870911) (fx+ ns 1) lim))
+                  (t (scan-2way s (emit-lit-tally! w1 ns k0) (fxand (fx+ i 1) 536870911) (fx+ ns 1) lim))))
+              (scan-2way s (emit-lit-tally! w1 ns k0) (fxand (fx+ i 1) 536870911) (fx+ ns 1) lim)))
+          (let (((wa !i32-vec) (emit-lit-tally! w1 ns k0)))
+            (if (or (fx>= ns 65530) (fx> (fx+ i 3) lim))
+              (scan-2way s wa (fxand (fx+ i 1) 536870911) (fx+ ns 1) lim)
+              (let* ((w1v (u64-shr w64 8)) (i1 (fx+ i 1))
+                     (m1 (h3-2way-mul w1v)) (h1 (h3-2way-slot m1)) (v1 (h3-2way-ent m1 i1)) (c1 (i32-vec-ref wa h1)))
+                (if (fx< (fxxor c1 v1) 65536)
+                  (scan-2way s wa (fxand i1 536870911) (fx+ ns 1) lim)
+                  (let* (((wb !i32-vec) (emit-lit-tally! (i32-vec-set wa h1 v1) (fx+ ns 1) (u64-fx w1v 255)))
+                         (w2v (u64-shr w64 16)) (i2 (fx+ i 2))
+                         (m2 (h3-2way-mul w2v)) (h2 (h3-2way-slot m2)) (v2 (h3-2way-ent m2 i2)) (c2 (i32-vec-ref wb h2)))
+                    (if (fx< (fxxor c2 v2) 65536)
+                      (scan-2way s wb (fxand i2 536870911) (fx+ ns 2) lim)
+                      (let* (((wc !i32-vec) (emit-lit-tally! (i32-vec-set wb h2 v2) (fx+ ns 2) (u64-fx w2v 255)))
+                             (w3v (u64-shr w64 24)) (i3 (fx+ i 3))
+                             (m3b (h3-2way-mul w3v)) (h3b (h3-2way-slot m3b)) (v3b (h3-2way-ent m3b i3)) (c3b (i32-vec-ref wc h3b)))
+                        (if (fx< (fxxor c3b v3b) 65536)
+                          (scan-2way s wc (fxand i3 536870911) (fx+ ns 3) lim)
+                          (scan-2way s (emit-lit-tally! (i32-vec-set wc h3b v3b) (fx+ ns 3) (u64-fx w3v 255))
+                                     (fxand (fx+ i 4) 536870911) (fx+ ns 4) lim)))))))))))))
 
   ;; Emits a long match (>= 12B) token into w[4608+ns] and tallies its length and distance frequencies into w[16..331].
   (def- emit-long-tally! ((w !i32-vec) (ns i64) (bl i64) (dist i64)) -> !i32-vec
@@ -603,7 +632,7 @@
     (let ((sn (len s)) (lim (h/imin (fx- n 13) (fx- (len s) 13))))
       (if (fx< (i32-vec-len w) 102912)
         (error "deflate_enc_ext: undersized 2way workspace")
-        (let* (((w1 !i32-vec) (if (and (fx>= sn 13) (fx>= lim 0) (fx< lim 268435456) (fx<= lim (fx- sn 13)) (fx>= i 0) (fx<= i lim))
+        (let* (((w1 !i32-vec) (if (and (fx>= sn 13) (fx>= lim 0) (fx< lim 536870640) (fx<= lim (fx- sn 13)) (fx>= i 0) (fx<= i lim))
                                 (scan-2way s w i ns lim)
                                 (i32-vec-set (i32-vec-set (i32-vec-set w 0 i) 1 ns) 2 0)))
                (i1 (i32-vec-ref w1 0)) (ns1 (i32-vec-ref w1 1)) (lm (i32-vec-ref w1 2)))
