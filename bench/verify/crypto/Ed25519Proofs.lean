@@ -360,12 +360,11 @@ theorem ed_decode_canonical (rawY : Nat) (zeroX sign : Bool) :
 def clamp (lo : UInt8) (mid : Nat) (hi : UInt8) : Nat :=
   (lo &&& 248).toNat + 256 * mid + 2^248 * ((hi &&& 127) ||| 64).toNat
 
-set_option maxRecDepth 4096 in
 theorem x25519_clamp (lo : UInt8) (mid : Nat) (hi : UInt8) (hm : mid < 2^240) :
     clamp lo mid hi % 8 = 0 ∧ 2^254 ≤ clamp lo mid hi ∧ clamp lo mid hi ≤ 2^255 - 8 := by
-  have hlo : ∀ b : Fin 256, (b.val &&& 248) % 8 = 0 := by decide
+  have hlo : ∀ b : Fin 256, (b.val &&& 248) % 8 = 0 := by decide +kernel
   have hhi : ∀ b : Fin 256,
-      64 ≤ ((b.val &&& 127) ||| 64) ∧ ((b.val &&& 127) ||| 64) < 128 := by decide
+      64 ≤ ((b.val &&& 127) ||| 64) ∧ ((b.val &&& 127) ||| 64) < 128 := by decide +kernel
   have h₀ : (lo &&& 248).toNat % 8 = 0 := by
     rw [UInt8.toNat_and]
     exact hlo ⟨lo.toNat, lo.toBitVec.isLt⟩
