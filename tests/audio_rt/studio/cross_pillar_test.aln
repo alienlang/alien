@@ -621,11 +621,13 @@
     (progn (print (cat "  [OK] " label ": 0 UND, 13 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym exports")) 0)))
 
 ;; Compile Typed Alien-S `ext/audio_rt/native/adsp_os_media_gate_s.aln` for `tgt` and run full binary/disasm audits.
+;; Also emits the `adsp_os_media_gate_s.h` that `adsp_os_media_gate.c` includes, next to `out-obj`.
 (def- compile-gate-s-obj ((root str) (tgt str) (out-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((alien (sh/path-join root "build/alien"))
          (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_s.aln"))
          (r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                               "--file" src "--out-obj" out-obj) ""))
+                               "--file" src "--out-obj" out-obj
+                               "--emit-header" (sh/path-join (sh/dirname out-obj) "adsp_os_media_gate_s.h")) ""))
          (_0 (need (fx= (at r 0) 0) (cat "compile adsp_os_media_gate_s (" tgt ") failed: " (at r 1) (at r 2))))
          (_1 (if-some (nm (sh/which "nm"))
                (let* ((rn (sh/exec-cmd (list nm "-u" out-obj) ""))
@@ -673,7 +675,7 @@
          (_gd (audit-leaf-dso cc-bin "adsp_os_media_gate_s x86-64 DSO" gate-s-o (cat tmp "/libadsp_gate_s.so")))
          (gate-o (cat tmp "/adsp_os_media_gate_x64.o"))
          (rc-g (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-I" inc-nat "-c" gate-c "-o" gate-o) ""))
+                                  "-I" inc-nat "-I" tmp "-c" gate-c "-o" gate-o) ""))
          (_1 (need (fx= (at rc-g 0) 0) (cat "compile gate x64 failed: " (at rc-g 2))))
          (_2 (audit-no-atomic-libcalls "adsp_os_media_gate x86-64" gate-o))
          ;; Emit unfused C11 for 0-ULP parity against Wasm32 SIMD128 across 10 x 960-frame blocks!
@@ -734,7 +736,7 @@
               (gate-a64-o (cat tmp "/adsp_os_media_gate_a64.o"))
               (rc-g (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding"
                                        "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                       "-I" inc-nat "-c" gate-c "-o" gate-a64-o) ""))
+                                       "-I" inc-nat "-I" tmp "-c" gate-c "-o" gate-a64-o) ""))
               (_1 (need (fx= (at rc-g 0) 0) (cat "clang a64 gate failed: " (at rc-g 2))))
               (_2 (audit-no-atomic-libcalls "adsp_os_media_gate AArch64" gate-a64-o)))
          (cond

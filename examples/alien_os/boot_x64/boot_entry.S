@@ -224,8 +224,6 @@ trap_dispatch:
     pop %rbx
     ret
 
-#include "user_images.S"
-
 .section .data,"aw",@progbits
 .balign 8
 gdt:

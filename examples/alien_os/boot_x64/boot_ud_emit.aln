@@ -1,11 +1,24 @@
 ;;; examples/alien_os/boot_x64/boot_ud_emit.aln -- Pure-Alien EM_X86_64 relocatable object
 ;;; emitter for Ring-0 ud_core.o (user-domain scheduler loop, page release, syscall tail,
-;;; user fault, KV service, and shell command dispatch), with 0 SIMD/x87 instructions.
+;;; user fault, KV service, and shell command dispatch), with 0 SIMD/x87 instructions, plus the
+;;; Ring-3 fault probes and the embedded user ELF images.
 
 (module boot_ud_emit
   (import boot_x64_asm :as a)
   (import user_abi :as abi)
-  (export emit-ud-core-obj emit-user-images-obj)
+  (export emit-ud-core-obj emit-user-images-obj emit-user-probes-obj)
+
+  ;; Emit user-probes.o: fixed, position-independent Ring-3 fault images whose exact instruction boundaries
+  ;; guest_aln_prep_probe copies. Every image ends in ud2.
+  (def emit-user-probes-obj ((out-path str)) -> bool !fs
+    (let* ((insns (list (a/lbl "probe_pf") (a/bs (list 72 139 4 37)) (a/u32le 1048576) (a/bs (list 15 11)) ;; mov 0x100000,%rax: U/S #PF
+                        (a/lbl "probe_gp") (a/bs (list 250 15 11))                                          ;; cli at CPL 3, IOPL 0: #GP
+                        (a/lbl "probe_ud") (a/bs (list 15 11))
+                        (a/lbl "probe_end")))
+           (lnk (a/asm-link insns)) (tx (str (at lnk 0)))
+           (syms (reverse (a/push-exp-syms (list "probe_pf" "probe_gp" "probe_ud" "probe_end") (at lnk 2) (len tx)
+                                           (list (vec "" 0 0 0 0 0))))))
+      (a/write-elf-obj out-path tx "" 0 1 ".bss.cold" 0 1 "" syms 1)))
 
   ;; Keep padding outside each [start,end) pair. The linker checks all three image addresses.
   (def emit-user-images-obj ((work str)) -> bool (!fs-ro !fs)

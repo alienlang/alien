@@ -958,7 +958,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   cross-tab Web Lock `ERR_BUSY`, and Dedicated Worker OPFS). It fails when Node, Playwright, or Chromium is
   unavailable instead of reporting a skip.
 - **`make test-alienfs-footprint`:** Runs [`tests/run_alienfs_footprint_test.aln`](../tests/run_alienfs_footprint_test.aln). Checks static ELF layout, exact fixture bytes, strict MIR, the publication schema, and negative audits. It does not qualify the AlienFS tiers or execute a system image.
-  - To retain local evidence, run `build/alien-run --lib-dir lib examples/alien_os/embedded/freestanding_footprint.aln --audit-fixtures DIR` with a new directory. AArch64 uses `AARCH64_CLANG` and `LLD` overrides if set; they must be safe absolute executable paths.
+  - To retain local evidence, run `build/alien-run --lib-dir lib examples/alien_os/embedded/freestanding_footprint.aln --audit-fixtures DIR` with a new directory. AArch64 uses `AARCH64_CLANG` and `LLD` overrides if set; they must be safe absolute executable paths. Without clang, it assembles with `aarch64-linux-gnu-as`.
   - Pass `--base-ref REV` to the test script to check fenced compiler, crypto and workflow paths against a pinned revision, including local changes.
   - `build_embedded.aln --json --freestanding` and `alienfs_bench.aln --freestanding` refuse to publish incomplete profile inventories. `alienfs_bench.aln --check --freestanding` requires structured records in the snapshot; it does not verify system execution.
 - **`make bench-alienfs`:** Runs [`bench/alien_os/alienfs_bench.aln`](../bench/alien_os/alienfs_bench.aln):

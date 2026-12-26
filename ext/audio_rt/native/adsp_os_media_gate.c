@@ -1,8 +1,13 @@
 /* ext/audio_rt/native/adsp_os_media_gate.c -- Thin freestanding C11 ABI wrapper delegating the
  * wait-free 4-slot SPSC ring and Boehm (2012) fenced seqlock permit gate to Typed Alien-S
- * (`ext/audio_rt/native/adsp_os_media_gate_s.aln`; zero libc, zero locks, zero __atomic_* libcalls). */
+ * (`ext/audio_rt/native/adsp_os_media_gate_s.aln`; zero libc, zero locks, zero __atomic_* libcalls). Compiling
+ * that file with `--alien-s --hidden -O2 --verify-ir --emit-header adsp_os_media_gate_s.h` generates its header. */
 #include "adsp_os_media_gate.h"
 #include "adsp_os_media_gate_s.h"
+
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "adsp_os_media_gate requires a little-endian target"
+#endif
 
 _Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 &&
                    sizeof(struct adsp_permit_tuple) == 48 &&
