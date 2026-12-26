@@ -45,6 +45,14 @@
         t
         (error (cat marker ": missing runtime PASS marker\n" out))))))
 
+;; A library object does not know its callers, so the program that needs neither nodes nor the reactor keeps both in
+;; one.
+(def- check-object (ctx (src str) (yes (list str))) -> bool (!fs-ro !exec)
+  (let ((obj (sh/path-join (at ctx 0) "open-world.o")) (nm (at ctx 3)))
+    (run-ok (list (at ctx 4) "--compiler" (at ctx 5) "--acr" "-O2" "--target" (at ctx 1) "--lib-dir" "lib" "--file" src
+                  "--lib" "--out-obj" obj) nil)
+    (or (not nm) (check-symbols "open-world object" (run-ok (list nm obj) nil) yes t))))
+
 ;; Test stock codec sharing, the reactor override, distributed monitors and first-class dirty I/O separately.
 (def- run-matrix (ctx (echo-bin str)) -> bool (!fs !fs-ro !exec)
   (let* ((nodes (list "rt_acr_node_" "rt_acr_rwatch_on_exit" "rt_w2p_peer_lookup" "rt_w2p_tcp_"))
@@ -80,6 +88,8 @@
     (check-case ctx "tests/acr/lifecycle/t12_links_supervisor.aln" "t12_links_supervisor"
       (list "rt_acr_link" "rt_acr_monitor" "rt_w2p_dec_val")
       (append nodes reactor (list "rt_acr_dio_" "rt_acr_io_")) nil)
+    (check-object ctx "tests/acr/lifecycle/t12_links_supervisor.aln"
+      (list "rt_acr_link" "rt_acr_monitor" "rt_acr_node_" "rt_acr_rwatch_on_exit" "rt_acr_reactor_" "rt_acr_sys_epoll_"))
     (check-case ctx pid-src "no-peer" (list "rt_acr_deliver_rmon_down") (append nodes reactor) nil)
     (check-case ctx "tests/acr/net/t13_tcp_epoll_reactor.aln" "t13_tcp_epoll_reactor"
       (list "rt_acr_tcp_listen" "rt_acr_reactor_poll_shard") nodes nil)

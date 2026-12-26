@@ -892,7 +892,8 @@
              (t6s (if run-meta-p (run-stage-tree-shake t6d alien-run acr-comp stock-cli) t6d))
              (t6w (if run-meta-p (run-stage-node-wire t6s acr-comp stock-comp stock-cli work-dir) t6s))
              (t6r (if run-meta-p (run-module-copy-case t6w "t95_acr_raft_sim" alien-run stock-cli acr-comp) t6w))
-             (t6 (if run-meta-p (test-bench-cleanup t6r alien-run stock-comp stock-cli) t6r))
+             (t6p (if run-meta-p (run-module-copy-case t6r "t106_acr_pool_coord" alien-run stock-cli acr-comp) t6r))
+             (t6 (if run-meta-p (test-bench-cleanup t6p alien-run stock-comp stock-cli) t6p))
              (t7 (if run-core-p (run-stage-scale t6 work-dir scale-n (get opts "skip-scale")) t6)))
         (finish-suite t7 strict-p (get opts "strict-stages"))))))
 

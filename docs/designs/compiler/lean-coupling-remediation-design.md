@@ -700,6 +700,21 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Existing check: `tests/acr/codegen/t_w13b_tree_shake.aln`.
 - Feature-pruning cases cover several binary variants. Generate combinations of links, reactor and dirty I/O;
   compare minimal and full images for identical replies and absence of unused subsystem symbols.
+- Covered by `t_w13b_tree_shake.aln` (11 faults: 7 caught, and with 2 more a program no longer builds) and by
+  `net/t_w13e_browser_pool.aln` and `net/t_w11e_http_pool_psk.aln` (30 faults, 25 caught). Ready to delete.
+  - Pruning: a pruned program behaves like the full one and holds no unused subsystem. Faults: features not derived from
+    each other or from links and monitors, no second pass, a needed stub dropped, nothing dropped, nodes always kept.
+    A library object keeps everything (new).
+  - Pool keys: partition, authority, address, TLS trust, response limit. Another address and a second CA beside the same
+    pin were not checked before.
+  - Refused dials: port, address, authority, partition, SNI, trust, insecure mode, a fixed key-exchange seed (new).
+  - Tickets: never across partitions, and none from the caller.
+  - Leases: released slots, a dead holder, a close that waits, a TLS failure that would have unwound the pool.
+  - Not caught, because another check has the same effect: two feature rules that the reachability scan repeats, the
+    `dial:` prefix beside a different hash, and either of two checks for a lease that is already gone.
+  - Not caught: an empty ticket that replaces a stored one, and a ticket that counts as part of the TLS scope. Both cost
+    a resumption or a reuse, and never share a connection.
+  - The model accepts the authority `[1:2]`; the code refuses it, as it should.
 - References: `verify-acr`; `docs/acr.md:475,492`; `docs/changelog/2026-12-07.md:52`;
   `docs/designs/compiler/lean-provenance-audit.md:155`; `docs/verification-and-security.md:706`.
 
