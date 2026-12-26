@@ -1,0 +1,914 @@
+;;; tests/browser/layout/test_browser_w12a_float_bfc.aln -- WPT/spec & adversarial test suite
+;;; for Wave 12A CSS2.1 Floats, BFC Avoidance, Clear & CSS Shapes Level 1 (browser.float_bfc).
+;;; Compatible with native -O2, -O1 --check-contracts, and compact Wasm32 on a 60 KiB Node stack.
+
+(import browser.limits :as lim)
+(import browser.float_bfc :as fb)
+
+;; ---- Test Assertion Helpers ----
+
+;; Return 0 when got == want, else print diagnostic and return 1.
+(def- eq-i64 ((name str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want) 0
+    (progn (print (cat "[FAIL] " name ": got " (lim/lim-i64->str got) ", want " (lim/lim-i64->str want) "\n")) 1)))
+
+;; Return 0 when bool got == want, else print diagnostic and return 1.
+(def- eq-bool ((name str) (got bool) (want bool)) -> i64 !io
+  (if (eq got want) 0
+    (progn (print (cat "[FAIL] " name ": got " (if got "true" "false") ", want " (if want "true" "false") "\n")) 1)))
+
+;; Return 0 when cond is true, else print diagnostic and return 1.
+(def- check-true ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "[FAIL] " name "\n")) 1)))
+
+;; Shorthand pixel-to-Q4 converter for readable test fixtures.
+(def- px ((v i64)) -> i64 (fb/px->q4 v))
+
+;; Verify item margin-box (mx0, my0, mx1, my1) against expected pixel coordinates.
+(def- check-mbox ((tag str) (it fb/FloatItem) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> i64 !io
+  (fx+ (eq-i64 (cat tag ".mx0") (fb/floatitem-mx0 it) (px x0))
+    (fx+ (eq-i64 (cat tag ".my0") (fb/floatitem-my0 it) (px y0))
+      (fx+ (eq-i64 (cat tag ".mx1") (fb/floatitem-mx1 it) (px x1))
+           (eq-i64 (cat tag ".my1") (fb/floatitem-my1 it) (px y1))))))
+
+;; ---- Group 1: CSS2.1 Section 9.5.1 All 9 Float Placement Rules ----
+
+;; Verify Rules 1, 2, 3, 4, 5, 6 (containing block edges, horizontal packing, opposite-side non-overlap, top bounds).
+(def- test-rules-1-to-6 () -> i64 !io
+  (let* ((c0 (fb/float-ctx-new-full (px 20) (px 10) (px 400) (fb/DIR-LTR) 64))
+         ;; Rule 1 & Rule 4: line-top 0 is clamped up to cb-top 10; left outer edge starts at cb-x 20.
+         (p1 (fb/float-place c0 1 (fb/FLOAT-LEFT) (px 0) (px 100) (px 40) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Rule 2: second left float packs immediately to the right of L1 at x=120..220, y=10.
+         (p2 (fb/float-place (fb/floatplacement-ctx p1) 2 (fb/FLOAT-LEFT) (px 10) (px 100) (px 40) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Rule 1 & Rule 3: right float of width 180 fits beside L2 at x=240..420, y=10.
+         (p3 (fb/float-place (fb/floatplacement-ctx p2) 3 (fb/FLOAT-RIGHT) (px 10) (px 180) (px 60) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Rule 3: left float of width 100 cannot fit in remaining 20px gap [220..240]; drops to y=50 (L1/L2 bottom), fits in [20..240]!
+         (p4 (fb/float-place (fb/floatplacement-ctx p3) 4 (fb/FLOAT-LEFT) (px 10) (px 100) (px 30) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Rule 5: even with line-top=10, L5 cannot rise above L4's outer top y=50.
+         (p5 (fb/float-place (fb/floatplacement-ctx p4) 5 (fb/FLOAT-LEFT) (px 10) (px 80) (px 20) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Rule 6: line-top=90 forces R6 to y=90 even though space is open at y=70.
+         (p6 (fb/float-place (fb/floatplacement-ctx p5) 6 (fb/FLOAT-RIGHT) (px 90) (px 60) (px 20) 0 0 0 0 (fb/CLEAR-NONE))))
+    (fx+ (check-mbox "r14-L1" (fb/floatplacement-item p1) 20 10 120 50)
+      (fx+ (check-mbox "r2-L2" (fb/floatplacement-item p2) 120 10 220 50)
+        (fx+ (check-mbox "r13-R3" (fb/floatplacement-item p3) 240 10 420 70)
+          (fx+ (check-mbox "r38-L4" (fb/floatplacement-item p4) 20 50 120 80)
+            (fx+ (check-mbox "r5-L5" (fb/floatplacement-item p5) 120 50 200 70)
+                 (check-mbox "r6-R6" (fb/floatplacement-item p6) 360 90 420 110))))))))
+
+;; Verify Rules 7, 8, 9 (oversized floats, stair-stepped highest fit, prefer higher over further left, negative margins).
+(def- test-rules-7-to-9 () -> i64 !io
+  (let* (;; Rule 7: oversized float (500px in 400px container) fits alone at x=0, overflowing right.
+         (ca0 (fb/float-ctx-new 0 (px 400)))
+         (pa1 (fb/float-place ca0 1 (fb/FLOAT-LEFT) 0 (px 500) (px 30) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Rule 7: oversized left float drops below an existing left float (cannot stick out right if another left float is left of it).
+         (cb0 (fb/float-ctx-new 0 (px 400)))
+         (pb1 (fb/float-place cb0 1 (fb/FLOAT-LEFT) 0 (px 50) (px 40) 0 0 0 0 (fb/CLEAR-NONE)))
+         (pb2 (fb/float-place (fb/floatplacement-ctx pb1) 2 (fb/FLOAT-LEFT) 0 (px 500) (px 30) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Rule 7 (right): oversized right float overflows left when alone, drops below existing right float.
+         (pc1 (fb/float-place cb0 1 (fb/FLOAT-RIGHT) 0 (px 50) (px 40) 0 0 0 0 (fb/CLEAR-NONE)))
+         (pc2 (fb/float-place (fb/floatplacement-ctx pc1) 2 (fb/FLOAT-RIGHT) 0 (px 500) (px 30) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Rule 8: stair-stepped floats: L1 [0..120] h=40, R1 [140..200] h=80 -> L2 (w=100) lands at y=40 (x=0..100), not y=80.
+         (cd0 (fb/float-ctx-new 0 (px 200)))
+         (pd1 (fb/float-place cd0 1 (fb/FLOAT-LEFT) 0 (px 120) (px 40) 0 0 0 0 (fb/CLEAR-NONE)))
+         (pd2 (fb/float-place (fb/floatplacement-ctx pd1) 2 (fb/FLOAT-RIGHT) 0 (px 60) (px 80) 0 0 0 0 (fb/CLEAR-NONE)))
+         (pd3 (fb/float-place (fb/floatplacement-ctx pd2) 3 (fb/FLOAT-LEFT) 0 (px 100) (px 30) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Rule 9: higher position (100, 0) preferred over further-left lower position (0, 80).
+         (ce0 (fb/float-ctx-new 0 (px 300)))
+         (pe1 (fb/float-place ce0 1 (fb/FLOAT-LEFT) 0 (px 100) (px 80) 0 0 0 0 (fb/CLEAR-NONE)))
+         (pe2 (fb/float-place (fb/floatplacement-ctx pe1) 2 (fb/FLOAT-LEFT) 0 (px 80) (px 30) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Negative margins & zero-height float clamping.
+         (cn0 (fb/float-ctx-new 0 (px 300)))
+         (pn1 (fb/float-place cn0 1 (fb/FLOAT-LEFT) 0 (px 100) (px 40) (px -10) 0 0 (px -20) (fb/CLEAR-NONE)))
+         (pn2 (fb/float-place (fb/floatplacement-ctx pn1) 2 (fb/FLOAT-LEFT) 0 (px 60) (px 20) (px -50) 0 0 (px -100) (fb/CLEAR-NONE)))
+         (itn1 (fb/floatplacement-item pn1))
+         (itn2 (fb/floatplacement-item pn2))
+         (bneg (fb/float-line-band (fb/floatplacement-ctx pn2) 0 (px 20))))
+    (fx+ (check-mbox "r7-alone" (fb/floatplacement-item pa1) 0 0 500 30)
+      (fx+ (check-mbox "r7-dropL" (fb/floatplacement-item pb2) 0 40 500 70)
+        (fx+ (check-mbox "r7-dropR" (fb/floatplacement-item pc2) -100 40 400 70)
+          (fx+ (check-mbox "r8-stair" (fb/floatplacement-item pd3) 0 40 100 70)
+            (fx+ (check-mbox "r9-high" (fb/floatplacement-item pe2) 100 0 180 30)
+              (fx+ (check-mbox "neg-m1" itn1 0 0 80 30)
+                (fx+ (eq-i64 "neg-bx0" (fb/floatitem-bx0 itn1) (px -20))
+                  (fx+ (eq-i64 "neg-by0" (fb/floatitem-by0 itn1) (px -10))
+                    (fx+ (check-mbox "neg-clamp0" itn2 80 0 80 0)
+                         (eq-i64 "neg-band-xl" (fb/lineband-x-left bneg) (px 80)))))))))))))
+
+;; ---- Group 2: Wikipedia Infobox Floated Table + Wrapped Sibling Paragraphs ----
+
+;; Check every wrapped line against expected x/w beside the infobox (y < cut-y) and full width below (y >= cut-y).
+(def- check-wiki-lines ((ls (list fb/WrappedLine)) (cut-y i64) (short-w i64) (full-w i64)
+                        (short-cnt i64) (full-cnt i64)) -> (values i64 i64 i64) !io
+  (if (null ls) (values 0 short-cnt full-cnt)
+    (let* ((l (car ls)) (ly (fb/wrappedline-y l)) (lw (fb/wrappedline-w l)) (lx (fb/wrappedline-x l))
+           (in-box? (fx< ly cut-y))
+           (f0 (eq-i64 "wiki-line-x" lx 0))
+           (f1 (check-true "wiki-line-no-overlap" (fx<= lw (if in-box? short-w full-w))))
+           (f2 (if (and (not in-box?) (not (null (cdr ls)))) (eq-i64 "wiki-full-w" lw full-w) 0)))
+      (bind (fr sc fc) (check-wiki-lines (cdr ls) cut-y short-w full-w
+                          (if in-box? (fx+ short-cnt 1) short-cnt)
+                          (if in-box? full-cnt (fx+ full-cnt 1)))
+        (values (fx+ f0 (fx+ f1 (fx+ f2 fr))) sc fc)))))
+
+;; Simulate 06_wiki_infobox: floated right shrink-to-fit table plus multi-paragraph sibling line wrapping.
+(def- test-wiki-infobox () -> i64 !io
+  (let* (;; 800px article container, infobox min=200 max=280 auto width, h=260, ml=16, mb=12.
+         (c0 (fb/float-ctx-new 0 (px 800)))
+         (p-info (fb/place-floated-table c0 10 (fb/FLOAT-RIGHT) 0 (px 200) (px 280) -1 (px 260)
+                   0 0 (px 12) (px 16) (fb/CLEAR-NONE)))
+         (it (fb/floatplacement-item p-info))
+         (c1 (fb/floatplacement-ctx p-info))
+         ;; Narrow 240px container: shrink-to-fit clamps to avail = 240 - 16 = 224px.
+         (p-nar (fb/place-floated-table (fb/float-ctx-new 0 (px 240)) 11 (fb/FLOAT-RIGHT) 0
+                  (px 200) (px 280) -1 (px 100) 0 0 0 (px 16) (fb/CLEAR-NONE)))
+         ;; Tiny 160px container: table never shrinks below min-content 200px.
+         (p-tiny (fb/place-floated-table (fb/float-ctx-new 0 (px 160)) 12 (fb/FLOAT-RIGHT) 0
+                   (px 200) (px 280) -1 (px 100) 0 0 0 (px 16) (fb/CLEAR-NONE)))
+         ;; Explicit width 150px < min-content 200px -> clamped up to 200px.
+         (p-exp (fb/place-floated-table c0 13 (fb/FLOAT-RIGHT) 0
+                  (px 200) (px 280) (px 150) (px 100) 0 0 0 0 (fb/CLEAR-NONE)))
+         ;; Wrap 1100 chars (char-w=8px, line-h=20px): 14 lines at 63 chars = 882 chars beside infobox, then 3 full lines.
+         (lines (fb/wrapbatch-lines (fb/float-wrap-lines c1 0 (px 20) (px 8) 1100)))
+         (b-beside (fb/float-line-band c1 (px 100) (px 20)))
+         (b-below (fb/float-line-band c1 (px 280) (px 20))))
+    (bind (wf sc fc) (check-wiki-lines lines (px 272) (px 504) (px 800) 0 0)
+      (fx+ wf
+        (fx+ (check-mbox "wiki-mbox" it 504 0 800 272)
+          (fx+ (eq-i64 "wiki-bx0" (fb/floatitem-bx0 it) (px 520))
+            (fx+ (eq-i64 "wiki-bx1" (fb/floatitem-bx1 it) (px 800))
+              (fx+ (eq-i64 "wiki-nar-w" (fx- (fb/floatitem-bx1 (fb/floatplacement-item p-nar))
+                                             (fb/floatitem-bx0 (fb/floatplacement-item p-nar))) (px 224))
+                (fx+ (eq-i64 "wiki-tiny-w" (fx- (fb/floatitem-bx1 (fb/floatplacement-item p-tiny))
+                                                (fb/floatitem-bx0 (fb/floatplacement-item p-tiny))) (px 200))
+                  (fx+ (eq-i64 "wiki-exp-w" (fx- (fb/floatitem-bx1 (fb/floatplacement-item p-exp))
+                                                 (fb/floatitem-bx0 (fb/floatplacement-item p-exp))) (px 200))
+                    (fx+ (eq-i64 "wiki-band-beside" (fb/lineband-avail-w b-beside) (px 504))
+                      (fx+ (eq-i64 "wiki-band-below" (fb/lineband-avail-w b-below) (px 800))
+                        (fx+ (eq-i64 "wiki-short-lines" sc 14)
+                             (eq-i64 "wiki-full-lines" fc 3))))))))))))))
+
+;; ---- Group 3: Clear Left / Right / Both / Inline-Start / Inline-End (LTR & RTL) ----
+
+;; Test CSS2.1 Section 9.5.2 clearance and logical inline-start / inline-end in LTR and RTL.
+(def- test-clear-ltr-rtl () -> i64 !io
+  (let* (;; LTR: left float bottom=100, right float bottom=180.
+         (cl0 (fb/float-ctx-new-full 0 0 (px 500) (fb/DIR-LTR) 64))
+         (pl1 (fb/float-place cl0 1 (fb/FLOAT-INLINE-START) 0 (px 100) (px 100) 0 0 0 0 (fb/CLEAR-NONE)))
+         (pl2 (fb/float-place (fb/floatplacement-ctx pl1) 2 (fb/FLOAT-INLINE-END) 0 (px 100) (px 180) 0 0 0 0 (fb/CLEAR-NONE)))
+         (cl (fb/floatplacement-ctx pl2))
+         (cr-yes (fb/float-compute-clearance cl (fb/CLEAR-RIGHT) (px 20) (px 10)))
+         (cr-no (fb/float-compute-clearance cl (fb/CLEAR-LEFT) (px 110) (px 10)))
+         ;; Float placed with clear:left drops to y=100.
+         (pl3 (fb/float-place cl 3 (fb/FLOAT-LEFT) (px 20) (px 80) (px 30) 0 0 0 0 (fb/CLEAR-LEFT)))
+         ;; RTL: inline-start resolves to RIGHT (bottom=100), inline-end resolves to LEFT (bottom=180).
+         (cr0 (fb/float-ctx-new-full 0 0 (px 500) (fb/DIR-RTL) 64))
+         (pr1 (fb/float-place cr0 1 (fb/FLOAT-INLINE-START) 0 (px 100) (px 100) 0 0 0 0 (fb/CLEAR-NONE)))
+         (pr2 (fb/float-place (fb/floatplacement-ctx pr1) 2 (fb/FLOAT-INLINE-END) 0 (px 100) (px 180) 0 0 0 0 (fb/CLEAR-NONE)))
+         (cr (fb/floatplacement-ctx pr2)))
+    (fx+ (eq-i64 "ltr-clr-none" (fb/float-clear-y cl (fb/CLEAR-NONE) (px 20)) (px 20))
+      (fx+ (eq-i64 "ltr-clr-left" (fb/float-clear-y cl (fb/CLEAR-LEFT) (px 20)) (px 100))
+        (fx+ (eq-i64 "ltr-clr-right" (fb/float-clear-y cl (fb/CLEAR-RIGHT) (px 20)) (px 180))
+          (fx+ (eq-i64 "ltr-clr-both" (fb/float-clear-y cl (fb/CLEAR-BOTH) (px 20)) (px 180))
+            (fx+ (eq-i64 "ltr-clr-is" (fb/float-clear-y cl (fb/CLEAR-INLINE-START) (px 20)) (px 100))
+              (fx+ (eq-i64 "ltr-clr-ie" (fb/float-clear-y cl (fb/CLEAR-INLINE-END) (px 20)) (px 180))
+                (fx+ (eq-bool "clr-yes-flag" (fb/clearresult-cleared cr-yes) t)
+                  (fx+ (eq-i64 "clr-yes-amt" (fb/clearresult-clearance cr-yes) (px 150))
+                    (fx+ (eq-i64 "clr-yes-y" (fb/clearresult-y cr-yes) (px 180))
+                      (fx+ (eq-bool "clr-no-flag" (fb/clearresult-cleared cr-no) nil)
+                        (fx+ (eq-i64 "clr-no-amt" (fb/clearresult-clearance cr-no) 0)
+                          (fx+ (check-mbox "clr-flt-drop" (fb/floatplacement-item pl3) 0 100 80 130)
+                            (fx+ (eq-i64 "rtl-is-side" (fb/floatitem-side (fb/floatplacement-item pr1)) (fb/FLOAT-RIGHT))
+                              (fx+ (eq-i64 "rtl-ie-side" (fb/floatitem-side (fb/floatplacement-item pr2)) (fb/FLOAT-LEFT))
+                                (fx+ (eq-i64 "rtl-clr-is" (fb/float-clear-y cr (fb/CLEAR-INLINE-START) (px 10)) (px 100))
+                                     (eq-i64 "rtl-clr-ie" (fb/float-clear-y cr (fb/CLEAR-INLINE-END) (px 10)) (px 180)))))))))))))))))))
+
+;; ---- Group 4: BFC Avoidance Beside Floats ----
+
+;; Test BFC narrowing, margin absorption, dropping below floats, dual-side squeeze, and RTL alignment.
+(def- test-bfc-avoidance () -> i64 !io
+  (let* (;; 600px container with left float [0..200] h=80.
+         (c0 (fb/float-ctx-new 0 (px 600)))
+         (p1 (fb/float-place c0 1 (fb/FLOAT-LEFT) 0 (px 200) (px 80) 0 0 0 0 (fb/CLEAR-NONE)))
+         (c1 (fb/floatplacement-ctx p1))
+         ;; Auto-width overflow:hidden BFC narrows to [200..600] (w=400).
+         (b-nar (fb/place-bfc-beside-floats c1 0 0 (px 100) (px 50) 0 0 0 0 (fb/CLEAR-NONE) t))
+         ;; Auto-width BFC with ml=50 absorbed behind 200px float -> still x=200, w=400.
+         (b-ml50 (fb/place-bfc-beside-floats c1 0 0 (px 100) (px 50) 0 0 0 (px 50) (fb/CLEAR-NONE) t))
+         ;; Auto-width BFC with ml=250 exceeds float edge -> x=250, w=350.
+         (b-ml250 (fb/place-bfc-beside-floats c1 0 0 (px 100) (px 50) 0 0 0 (px 250) (fb/CLEAR-NONE) t))
+         ;; Auto-width BFC whose min-w=450 > avail 400 drops to y=80 with full width 600.
+         (b-drop (fb/place-bfc-beside-floats c1 0 0 (px 450) (px 50) 0 0 0 0 (fb/CLEAR-NONE) t))
+         ;; Fixed-width BFC (flex/grid/table): 300px fits beside, 450px drops below.
+         (b-fix-ok (fb/place-bfc-beside-floats c1 0 (px 300) 0 (px 40) 0 0 0 0 (fb/CLEAR-NONE) nil))
+         (b-fix-dr (fb/place-bfc-beside-floats c1 0 (px 450) 0 (px 40) 0 0 0 0 (fb/CLEAR-NONE) nil))
+         ;; Dual-side squeeze: L [0..150] h=60, R [450..600] h=120 -> 400px drops only to y=60, 500px drops to y=120.
+         (cs0 (fb/float-ctx-new 0 (px 600)))
+         (ps1 (fb/float-place cs0 1 (fb/FLOAT-LEFT) 0 (px 150) (px 60) 0 0 0 0 (fb/CLEAR-NONE)))
+         (ps2 (fb/float-place (fb/floatplacement-ctx ps1) 2 (fb/FLOAT-RIGHT) 0 (px 150) (px 120) 0 0 0 0 (fb/CLEAR-NONE)))
+         (cs (fb/floatplacement-ctx ps2))
+         (b-sq1 (fb/place-bfc-beside-floats cs 0 (px 400) 0 (px 40) 0 0 0 0 (fb/CLEAR-NONE) nil))
+         (b-sq2 (fb/place-bfc-beside-floats cs 0 (px 500) 0 (px 40) 0 0 0 0 (fb/CLEAR-NONE) nil))
+         ;; RTL fixed-width BFC aligns against right edge of free band.
+         (crtl0 (fb/float-ctx-new-full 0 0 (px 600) (fb/DIR-RTL) 64))
+         (prtl1 (fb/float-place crtl0 1 (fb/FLOAT-RIGHT) 0 (px 100) (px 80) 0 0 0 0 (fb/CLEAR-NONE)))
+         (b-rtl (fb/place-bfc-beside-floats (fb/floatplacement-ctx prtl1) 0 (px 200) 0 (px 40) 0 0 0 0 (fb/CLEAR-NONE) nil)))
+    (fx+ (eq-bool "bfc-plain-block" (fb/establishes-bfc? (fb/DISP-BLOCK) (fb/OVF-VISIBLE) (fb/OVF-VISIBLE) (fb/FLOAT-NONE)) nil)
+      (fx+ (eq-bool "bfc-flow-root" (fb/establishes-bfc? (fb/DISP-FLOW-ROOT) (fb/OVF-VISIBLE) (fb/OVF-VISIBLE) (fb/FLOAT-NONE)) t)
+        (fx+ (eq-bool "bfc-ovf-hidden" (fb/establishes-bfc? (fb/DISP-BLOCK) (fb/OVF-HIDDEN) (fb/OVF-VISIBLE) (fb/FLOAT-NONE)) t)
+          (fx+ (eq-bool "bfc-table" (fb/establishes-bfc? (fb/DISP-TABLE) (fb/OVF-VISIBLE) (fb/OVF-VISIBLE) (fb/FLOAT-NONE)) t)
+            (fx+ (eq-i64 "bfc-nar-x" (fb/bfcplacement-x b-nar) (px 200))
+              (fx+ (eq-i64 "bfc-nar-w" (fb/bfcplacement-w b-nar) (px 400))
+                (fx+ (eq-bool "bfc-nar-flag" (fb/bfcplacement-narrowed b-nar) t)
+                  (fx+ (eq-bool "bfc-nar-drop" (fb/bfcplacement-dropped b-nar) nil)
+                    (fx+ (eq-i64 "bfc-ml50-x" (fb/bfcplacement-x b-ml50) (px 200))
+                      (fx+ (eq-i64 "bfc-ml250-x" (fb/bfcplacement-x b-ml250) (px 250))
+                        (fx+ (eq-i64 "bfc-drop-y" (fb/bfcplacement-y b-drop) (px 80))
+                          (fx+ (eq-i64 "bfc-drop-w" (fb/bfcplacement-w b-drop) (px 600))
+                            (fx+ (eq-bool "bfc-drop-flag" (fb/bfcplacement-dropped b-drop) t)
+                              (fx+ (eq-i64 "bfc-fix-ok-x" (fb/bfcplacement-x b-fix-ok) (px 200))
+                                (fx+ (eq-i64 "bfc-fix-dr-y" (fb/bfcplacement-y b-fix-dr) (px 80))
+                                  (fx+ (eq-i64 "bfc-sq1-y" (fb/bfcplacement-y b-sq1) (px 60))
+                                    (fx+ (eq-i64 "bfc-sq2-y" (fb/bfcplacement-y b-sq2) (px 120))
+                                         (eq-i64 "bfc-rtl-x" (fb/bfcplacement-x b-rtl) (px 300)))))))))))))))))))))
+
+;; ---- Group 5: ::first-letter Drop-Cap Multi-Line Wrap ----
+
+;; Test LTR & RTL ::first-letter drop-cap float placement and multi-line paragraph indentation.
+(def- test-drop-cap () -> i64 !io
+  (let* ((c0 (fb/float-ctx-new 0 (px 400)))
+         ;; Drop cap: 48x54 with mr=6, mb=4 -> margin box [0..54] x [0..58], line-h=20 -> 3 indented lines.
+         (dc (fb/place-first-letter-float c0 1 (fb/FLOAT-INLINE-START) 0 (px 48) (px 54) 0 (px 6) (px 4) 0 (px 20)))
+         (lines (fb/wrapbatch-lines (fb/float-wrap-lines (fb/dropcapresult-ctx dc) 0 (px 20) (px 8) 200)))
+         (l0 (car lines))
+         (l1 (car (cdr lines)))
+         (l2 (car (cdr (cdr lines))))
+         (l3 (car (cdr (cdr (cdr lines)))))
+         ;; RTL drop-cap floats to right side [346..400].
+         (crtl (fb/float-ctx-new-full 0 0 (px 400) (fb/DIR-RTL) 64))
+         (dcr (fb/place-first-letter-float crtl 2 (fb/FLOAT-INLINE-START) 0 (px 48) (px 54) 0 0 (px 4) (px 6) (px 20)))
+         (br0 (fb/float-line-band (fb/dropcapresult-ctx dcr) 0 (px 20))))
+    (fx+ (eq-i64 "dc-lines" (fb/dropcapresult-indented-lines dc) 3)
+      (fx+ (eq-i64 "dc-flx" (fb/dropcapresult-first-line-x dc) (px 54))
+        (fx+ (eq-i64 "dc-flw" (fb/dropcapresult-first-line-w dc) (px 346))
+          (fx+ (eq-i64 "dc-clear-y" (fb/dropcapresult-clear-line-y dc) (px 60))
+            (fx+ (eq-i64 "dc-l0-x" (fb/wrappedline-x l0) (px 54))
+              (fx+ (eq-i64 "dc-l1-x" (fb/wrappedline-x l1) (px 54))
+                (fx+ (eq-i64 "dc-l2-x" (fb/wrappedline-x l2) (px 54))
+                  (fx+ (eq-i64 "dc-l3-x" (fb/wrappedline-x l3) 0)
+                    (fx+ (eq-i64 "dc-l3-y" (fb/wrappedline-y l3) (px 60))
+                      (fx+ (eq-i64 "dc-l3-w" (fb/wrappedline-w l3) (px 400))
+                        (fx+ (eq-i64 "dc-rtl-side" (fb/floatitem-side (fb/dropcapresult-item dcr)) (fb/FLOAT-RIGHT))
+                             (eq-i64 "dc-rtl-xr" (fb/lineband-x-right br0) (px 346)))))))))))))))
+
+;; ---- Group 6: Float Margin Non-Collapsing & flow-root Enclosure ----
+
+;; Test CSS2.1 Section 8.3.1 margin non-collapsing and Section 10.6.7 flow-root float enclosure.
+(def- test-margins-flow-root () -> i64 !io
+  (let* ((c0 (fb/float-ctx-new-full 0 (px 10) (px 500) (fb/DIR-LTR) 64))
+         (p1 (fb/float-place c0 1 (fb/FLOAT-LEFT) (px 10) (px 100) (px 200) (px 10) 0 (px 20) 0 (fb/CLEAR-NONE)))
+         (c1 (fb/floatplacement-ctx p1))
+         ;; Float margin box ends at y = 10 + 10 + 200 + 20 = 240. Normal flow ends at y = 70.
+         (h-bfc (fb/flow-root-enclose-height c1 (px 70) (px 10) t))
+         (h-blk (fb/flow-root-enclose-height c1 (px 70) (px 10) nil))
+         (h-tall-flow (fb/flow-root-enclose-height c1 (px 310) (px 10) t)))
+    (fx+ (eq-i64 "m-col-pos" (fb/float-margin-collapse-top (px 20) (px 30) nil) (px 30))
+      (fx+ (eq-i64 "m-col-neg" (fb/float-margin-collapse-top (px -10) (px -25) nil) (px -25))
+        (fx+ (eq-i64 "m-col-mix" (fb/float-margin-collapse-top (px 20) (px -8) nil) (px 12))
+          (fx+ (eq-i64 "m-flt-top" (fb/float-margin-collapse-top (px 20) (px 30) t) (px 50))
+            (fx+ (eq-i64 "m-flt-sib1" (fb/float-sibling-gap (px 20) (px 30) t nil) (px 50))
+              (fx+ (eq-i64 "m-flt-sib2" (fb/float-sibling-gap (px 20) (px 30) nil t) (px 50))
+                (fx+ (eq-i64 "m-norm-sib" (fb/float-sibling-gap (px 20) (px 30) nil nil) (px 30))
+                  (fx+ (eq-i64 "fr-max-bot" (fb/float-max-bottom c1) (px 240))
+                    (fx+ (eq-i64 "fr-h-bfc" h-bfc (px 230))
+                      (fx+ (eq-i64 "fr-h-blk" h-blk (px 60))
+                           (eq-i64 "fr-h-tall" h-tall-flow (px 300))))))))))))))
+
+;; ---- Group 7: CSS Shapes Level 1 shape-outside + shape-margin ----
+
+;; Test circle() and ellipse() parsing, per-scanline exclusion, shape-margin, and invalid rejection.
+(def- test-shapes-conic () -> i64 !io
+  (let* ((rw (px 100)) (rh (px 100))
+         (sc (fb/parse-shape-outside "circle(50px at 50px 50px)" rw rh 0))
+         (sc-m (fb/shape-with-margin sc (fb/parse-shape-margin "10px" rw)))
+         (sc-def (fb/parse-shape-outside "CIRCLE()" rw rh 0))
+         (sc-bad (fb/parse-shape-outside "circle(-5px at 50px 50px)" rw rh 0))
+         ;; Place circle left float in 400px container.
+         (c0 (fb/float-ctx-new 0 (px 400)))
+         (pc (fb/float-place-shaped c0 1 (fb/FLOAT-LEFT) 0 rw rh 0 0 0 0 (fb/CLEAR-NONE) sc))
+         (cc (fb/floatplacement-ctx pc))
+         ;; Band y=0..10: dy=40 -> dx=sqrt(50^2-40^2)=30 -> right edge 80px.
+         (bc-top (fb/float-line-band cc 0 (px 10)))
+         ;; Band y=45..55: dy=0 -> dx=50 -> right edge 100px.
+         (bc-mid (fb/float-line-band cc (px 45) (px 10)))
+         ;; Margin box band ignores shape-outside -> always 100px at y=0..10.
+         (bm-top (fb/float-margin-band cc 0 (px 10)))
+         ;; With shape-margin=10px: r=60, dy=40 -> dx=floor(sqrt(2000))=44.72px -> 50+44.72 = 94.7px (~1515 Q4).
+         (sp-cm (fb/shape-exclusion-span sc-m 0 0 rw rh 0 (px 10)))
+         ;; Ellipse(40px 25px at 50px 50px) on right float in 400px container.
+         (se (fb/parse-shape-outside "ellipse(40px 25px at 50px 50px)" rw rh 0))
+         (se-m (fb/shape-with-margin se (px 10)))
+         (pe (fb/float-place-shaped c0 2 (fb/FLOAT-RIGHT) 0 rw rh 0 0 0 0 (fb/CLEAR-NONE) se))
+         (ce (fb/floatplacement-ctx pe))
+         ;; Above ellipse (y=0..20): no exclusion! Center (y=45..55): span [310..390] -> x-right=310.
+         (be-top (fb/float-line-band ce 0 (px 20)))
+         (be-mid (fb/float-line-band ce (px 45) (px 10)))
+         ;; With shape-margin=10px, ry=35 so y=15..20 (dy=30 < 35) now intersects!
+         (sp-em (fb/shape-exclusion-span se-m (px 300) 0 rw rh (px 15) (px 5)))
+         ;; float-find-fit-y steps smoothly down the circle until width 330px fits (needs x-left <= 70px -> dy > 45.8px -> y >= 96px).
+         (fit-c (fb/float-find-fit-y cc (px 50) (px 330) (px 4))))
+    (fx+ (eq-i64 "sc-kind" (fb/cssshape-kind sc) (fb/SHAPE-CIRCLE))
+      (fx+ (eq-i64 "sc-def-r" (fb/cssshape-p2 sc-def) (px 50))
+        (fx+ (eq-i64 "sc-bad" (fb/cssshape-kind sc-bad) (fb/SHAPE-NONE))
+          (fx+ (eq-i64 "sc-top-xl" (fb/lineband-x-left bc-top) (px 80))
+            (fx+ (eq-i64 "sc-mid-xl" (fb/lineband-x-left bc-mid) (px 100))
+              (fx+ (eq-i64 "sc-marg-xl" (fb/lineband-x-left bm-top) (px 100))
+                (fx+ (check-true "sc-m-wider" (and (fb/shapespan-hit sp-cm) (fx> (fb/shapespan-x1 sp-cm) (px 94))
+                                                   (fx<= (fb/shapespan-x1 sp-cm) (px 95))))
+                  (fx+ (eq-i64 "se-kind" (fb/cssshape-kind se) (fb/SHAPE-ELLIPSE))
+                    (fx+ (eq-i64 "se-top-xr" (fb/lineband-x-right be-top) (px 400))
+                      (fx+ (eq-i64 "se-mid-xr" (fb/lineband-x-right be-mid) (px 310))
+                        (fx+ (eq-bool "se-m-hit" (fb/shapespan-hit sp-em) t)
+                          (fx+ (eq-bool "fit-c-drop" (fb/fitresult-dropped fit-c) t)
+                               (check-true "fit-c-before-bot" (and (fx>= (fb/fitresult-y fit-c) (px 95))
+                                                                   (fx<= (fb/fitresult-y fit-c) (px 100))))))))))))))))))
+
+;; Test inset(... round ...) and polygon() parsing, per-scanline narrowing, and shape-margin expansion.
+(def- test-shapes-inset-poly () -> i64 !io
+  (let* ((rw (px 100)) (rh (px 100))
+         (si (fb/parse-shape-outside "inset(20px 10px 20px 10px round 16px)" rw rh 0))
+         (si-m (fb/shape-with-margin si (px 10)))
+         (si-ov (fb/parse-shape-outside "inset(60% 60%)" rw rh 0))
+         ;; Inset spans: above (0..15) miss, top rounded corner (20..22) < 90px, middle (40..60) = 90px.
+         (sp-i0 (fb/shape-exclusion-span si 0 0 rw rh 0 (px 15)))
+         (sp-ic (fb/shape-exclusion-span si 0 0 rw rh (px 20) (px 2)))
+         (sp-im (fb/shape-exclusion-span si 0 0 rw rh (px 40) (px 20)))
+         (sp-ig (fb/shape-exclusion-span si-m 0 0 rw rh (px 40) (px 20)))
+         (sp-ov (fb/shape-exclusion-span si-ov 0 0 rw rh (px 40) (px 20)))
+         ;; Right-pointing triangle polygon(0 0, 100px 50px, 0 100px) on left float.
+         (spoly (fb/parse-shape-outside "polygon(0 0, 100px 50px, 0 100px)" rw rh 0))
+         (spoly-m (fb/shape-with-margin spoly (px 10)))
+         (sdiam (fb/parse-shape-outside "polygon(evenodd, 50% 0%, 100% 50%, 50% 100%, 0% 50%)" rw rh 0))
+         (c0 (fb/float-ctx-new 0 (px 400)))
+         (pp (fb/float-place-shaped c0 1 (fb/FLOAT-LEFT) 0 rw rh 0 0 0 0 (fb/CLEAR-NONE) spoly))
+         (cp (fb/floatplacement-ctx pp))
+         (bp-top (fb/float-line-band cp 0 (px 10)))
+         (bp-mid (fb/float-line-band cp (px 45) (px 10)))
+         (bp-bot (fb/float-line-band cp (px 90) (px 10)))
+         (sp-pm (fb/shape-exclusion-span spoly-m 0 0 rw rh 0 (px 10)))
+         (sp-dm (fb/shape-exclusion-span sdiam 0 0 rw rh (px 45) (px 10)))
+         ;; Concave L-shape polygon(0 0, 40px 0, 40px 60px, 100px 60px, 100px 100px, 0 100px) + shape-box suffix.
+         (slshp (fb/parse-shape-outside "polygon(0 0, 40px 0, 40px 60px, 100px 60px, 100px 100px, 0 100px) margin-box" rw rh 0))
+         (sp-l1 (fb/shape-exclusion-span slshp 0 0 rw rh (px 10) (px 10)))
+         (sp-l2 (fb/shape-exclusion-span slshp 0 0 rw rh (px 70) (px 10)))
+         (sp-l3 (fb/shape-exclusion-span slshp 0 0 rw rh (px 55) (px 10)))
+         ;; shape-margin unit parsing: 1.5rem = 24px, 25% of 200px = 50px, negative = 0.
+         (m-rem (fb/parse-shape-margin "1.5rem" (px 200)))
+         (m-pct (fb/parse-shape-margin "25%" (px 200)))
+         (m-neg (fb/parse-shape-margin "-12px" (px 200))))
+    (fx+ (eq-i64 "si-kind" (fb/cssshape-kind si) (fb/SHAPE-INSET))
+      (fx+ (eq-bool "si-above-miss" (fb/shapespan-hit sp-i0) nil)
+        (fx+ (check-true "si-corner-curved" (and (fb/shapespan-hit sp-ic) (fx< (fb/shapespan-x1 sp-ic) (px 90))
+                                                 (fx> (fb/shapespan-x1 sp-ic) (px 74))))
+          (fx+ (eq-i64 "si-mid-x1" (fb/shapespan-x1 sp-im) (px 90))
+            (fx+ (eq-i64 "si-m-x1" (fb/shapespan-x1 sp-ig) (px 100))
+              (fx+ (eq-bool "si-ov-miss" (fb/shapespan-hit sp-ov) nil)
+                (fx+ (eq-i64 "poly-top-xl" (fb/lineband-x-left bp-top) (px 20))
+                  (fx+ (eq-i64 "poly-mid-xl" (fb/lineband-x-left bp-mid) (px 100))
+                    (fx+ (eq-i64 "poly-bot-xl" (fb/lineband-x-left bp-bot) (px 20))
+                      (fx+ (eq-i64 "poly-m-top" (fb/shapespan-x1 sp-pm) 678)
+                        (fx+ (eq-i64 "diam-fr" (fb/cssshape-fill-rule sdiam) 1)
+                          (fx+ (eq-i64 "diam-mid-x0" (fb/shapespan-x0 sp-dm) 0)
+                            (fx+ (eq-i64 "diam-mid-x1" (fb/shapespan-x1 sp-dm) (px 100))
+                              (fx+ (eq-i64 "lshp-top" (fb/shapespan-x1 sp-l1) (px 40))
+                                (fx+ (eq-i64 "lshp-bot" (fb/shapespan-x1 sp-l2) (px 100))
+                                  (fx+ (eq-i64 "lshp-step" (fb/shapespan-x1 sp-l3) (px 100))
+                                    (fx+ (eq-i64 "m-rem" m-rem (px 24))
+                                      (fx+ (eq-i64 "m-pct" m-pct (px 50))
+                                           (eq-i64 "m-neg" m-neg 0)))))))))))))))))))))
+
+;; ---- Group 8: Hostile / Overflow / Max-Float-Budget / Polygon-Cap Stress ----
+
+;; Build a valid polygon() string with `cnt` vertices in O(1) stack.
+(def- build-big-poly ((i i64) (cnt i64) (sb !strbuf)) -> str
+  (if (fx>= i cnt) (strbuf-to-str (strbuf-push-byte! sb 41))
+    (let* (((sb1 !strbuf) (if (fx= i 0) sb (strbuf-push-str! sb ", ")))
+           (x (fxmod (fx* i 13) 100))
+           (y (fxmod (fx* i 7) 100))
+           ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb1 (lim/lim-i64->str x)) "px ") (lim/lim-i64->str y))))
+      (build-big-poly (fx+ i 1) cnt (strbuf-push-str! sb2 "px")))))
+
+;; Place `n` alternating left/right floats into `ctx` in O(1) stack, returning `(values ctx ok-cnt drop-cnt)`.
+(def- place-n-floats ((ctx fb/FloatCtx) (i i64) (n i64) (ok i64) (dr i64)) -> (values fb/FloatCtx i64 i64)
+  (if (fx>= i n) (values ctx ok dr)
+    (let* ((side (if (fx= (fxand i 1) 0) (fb/FLOAT-LEFT) (fb/FLOAT-RIGHT)))
+           (pl (fb/float-place ctx i side (px (fx* i 4)) (px 40) (px 20) 0 0 0 0 (fb/CLEAR-NONE))))
+      (place-n-floats (fb/floatplacement-ctx pl) (fx+ i 1) n
+        (if (fb/floatplacement-placed pl) (fx+ ok 1) ok)
+        (if (fb/floatplacement-placed pl) dr (fx+ dr 1))))))
+
+;; Verify isqrt-u60 exactness: r*r <= n < (r+1)^2 across edge values.
+(def- check-isqrt-one ((n i64)) -> i64 !io
+  (let ((r (fb/isqrt-u60 n)))
+    (if (fx<= n 0) (eq-i64 "isqrt-le0" r 0)
+      (let ((ok (and (fx>= r 0) (fx<= (fx* r r) n)
+                     (or (fx>= r 1073741823) (fx> (fx* (fx+ r 1) (fx+ r 1)) n)))))
+        (check-true (cat "isqrt-" (lim/lim-i64->str n)) ok)))))
+
+;; Run hostile overflow, max-float budget, 256-float stress, 320-vertex polygon cap, and malformed parser tests.
+(def- test-hostile-stress () -> i64 !io
+  (let* ((big 1152921504606846975)
+         (neg-big -1152921504606846976)
+         ;; Extreme coordinate overflow test.
+         (ch0 (fb/float-ctx-new-full neg-big neg-big big (fb/DIR-LTR) 64))
+         (ph1 (fb/float-place ch0 1 (fb/FLOAT-LEFT) big big big big big big big (fb/CLEAR-BOTH)))
+         (ith (fb/floatplacement-item ph1))
+         (bh1 (fb/place-bfc-beside-floats (fb/floatplacement-ctx ph1) big big big big big big big big (fb/CLEAR-BOTH) t))
+         ;; Budget cap: max-floats = 32, attempt 100 placements.
+         (cbud0 (fb/float-ctx-new-full 0 0 (px 500) (fb/DIR-LTR) 32))
+         ;; 256-vertex polygon succeeds; 257-vertex and 320-vertex polygons reject to SHAPE-NONE.
+         (pstr256 (build-big-poly 0 256 (strbuf-push-str! (strbuf-new 4096) "polygon(")))
+         (pstr257 (build-big-poly 0 257 (strbuf-push-str! (strbuf-new 4096) "polygon(")))
+         (pstr320 (build-big-poly 0 320 (strbuf-push-str! (strbuf-new 4096) "polygon(")))
+         (sp-256 (fb/parse-shape-outside pstr256 (px 100) (px 100) (px 4)))
+         (sp-256-span (fb/shape-exclusion-span sp-256 0 0 (px 100) (px 100) (px 40) (px 10)))
+         (sp-257 (fb/parse-shape-outside pstr257 (px 100) (px 100) (px 4)))
+         (sp-big (fb/parse-shape-outside pstr320 (px 100) (px 100) (px 4)))
+         ;; Malformed shape strings fail closed to SHAPE-NONE.
+         (bad1 (fb/parse-shape-outside "" (px 100) (px 100) 0))
+         (bad2 (fb/parse-shape-outside "circle(abc)" (px 100) (px 100) 0))
+         (bad3 (fb/parse-shape-outside "ellipse(10px)" (px 100) (px 100) 0))
+         (bad4 (fb/parse-shape-outside "inset(10px round)" (px 100) (px 100) 0))
+         (bad5 (fb/parse-shape-outside "polygon(0 0, 10px 10px)" (px 100) (px 100) 0))
+         (bad6 (fb/parse-shape-outside "unknown(5px)" (px 100) (px 100) 0))
+         (bad7 (fb/parse-shape-outside "circle(50px garbage)" (px 100) (px 100) 0))
+         (bad8 (fb/parse-shape-outside "polygon(0 0, 10px 0, 10px 10px, bogus)" (px 100) (px 100) 0))
+         (huge-c (fb/parse-shape-outside "circle(999999999999px at 50% 50%) margin-box" (px 100) (px 100) (px 99999999)))
+         (huge-sp (fb/shape-exclusion-span huge-c 0 0 (px 100) (px 100) (px 40) (px 10))))
+    (bind (cbud1 ok32 dr68) (place-n-floats cbud0 0 100 0 0)
+      (bind (c256 ok256 dr0) (place-n-floats (fb/float-ctx-new 0 (px 400)) 0 256 0 0)
+        (let ((fit256 (fb/float-find-fit-y c256 0 (px 380) (px 20)))
+              (b256 (fb/place-bfc-beside-floats c256 0 (px 380) (px 380) (px 20) 0 0 0 0 (fb/CLEAR-NONE) t)))
+          (fx+ (check-true "ovf-mx1-clamped" (and (fx>= (fb/floatitem-mx1 ith) (fb/COORD-MIN))
+                                                  (fx<= (fb/floatitem-mx1 ith) (fb/COORD-MAX))))
+            (fx+ (check-true "ovf-bfc-clamped" (and (fx>= (fb/bfcplacement-y bh1) (fb/COORD-MIN))
+                                                    (fx<= (fb/bfcplacement-y bh1) (fb/COORD-MAX))))
+              (fx+ (eq-i64 "bud-ok" ok32 32)
+                (fx+ (eq-i64 "bud-dr" dr68 68)
+                  (fx+ (eq-i64 "bud-ctx-cnt" (fb/floatctx-count cbud1) 32)
+                    (fx+ (eq-i64 "bud-ctx-drp" (fb/floatctx-dropped cbud1) 68)
+                      (fx+ (eq-i64 "s256-ok" ok256 256)
+                        (fx+ (eq-i64 "s256-dr" dr0 0)
+                          (fx+ (check-true "s256-fit-clear" (fx>= (fb/fitresult-y fit256) (fb/float-max-bottom c256)))
+                            (fx+ (check-true "s256-bfc-clear" (fx>= (fb/bfcplacement-y b256) (fb/float-max-bottom c256)))
+                              (fx+ (eq-i64 "poly-cap-vc" (fb/cssshape-vcount sp-256) (fb/MAX-SHAPE-VERTICES))
+                                (fx+ (eq-bool "poly-cap-hit" (fb/shapespan-hit sp-256-span) t)
+                                  (fx+ (eq-i64 "poly-257-rej" (fb/cssshape-kind sp-257) (fb/SHAPE-NONE))
+                                    (fx+ (eq-i64 "poly-320-rej" (fb/cssshape-kind sp-big) (fb/SHAPE-NONE))
+                                      (fx+ (eq-i64 "bad1" (fb/cssshape-kind bad1) (fb/SHAPE-NONE))
+                                        (fx+ (eq-i64 "bad2" (fb/cssshape-kind bad2) (fb/SHAPE-NONE))
+                                          (fx+ (eq-i64 "bad3" (fb/cssshape-kind bad3) (fb/SHAPE-NONE))
+                                            (fx+ (eq-i64 "bad4" (fb/cssshape-kind bad4) (fb/SHAPE-NONE))
+                                              (fx+ (eq-i64 "bad5" (fb/cssshape-kind bad5) (fb/SHAPE-NONE))
+                                                (fx+ (eq-i64 "bad6" (fb/cssshape-kind bad6) (fb/SHAPE-NONE))
+                                                  (fx+ (eq-i64 "bad7" (fb/cssshape-kind bad7) (fb/SHAPE-NONE))
+                                                    (fx+ (eq-i64 "bad8" (fb/cssshape-kind bad8) (fb/SHAPE-NONE))
+                                                      (fx+ (eq-i64 "huge-c-x1" (fb/shapespan-x1 huge-sp) (px 100))
+                                                        (fx+ (check-isqrt-one -5)
+                                                          (fx+ (check-isqrt-one 0)
+                                                            (fx+ (check-isqrt-one 1)
+                                                              (fx+ (check-isqrt-one 15)
+                                                                (fx+ (check-isqrt-one 16)
+                                                                  (fx+ (check-isqrt-one 1000000)
+                                                                    (fx+ (check-isqrt-one 18014398509481984)
+                                                                         (check-isqrt-one big))))))))))))))))))))))))))))))))))))
+
+;; ---- Group 9: R2 Tall Shaped Float, Work Budget DoS, Zero-Width & Geometry ----
+
+;; Sum wrapped line chars and verify every line sits at y >= min-y with width >= min-w.
+(def- check-wrapped-chars ((ls (list fb/WrappedLine)) (min-y i64) (min-w i64) (chars i64) (bad i64))
+  -> (values i64 i64)
+  (if (null ls) (values chars bad)
+    (let* ((l (car ls))
+           (ok (and (fx>= (fb/wrappedline-y l) min-y) (fx>= (fb/wrappedline-w l) min-w))))
+      (check-wrapped-chars (cdr ls) min-y min-w
+        (fx+ chars (fb/wrappedline-chars l)) (if ok bad (fx+ bad 1))))))
+
+;; Build a solid 256-vertex convex polygon covering [0..100%] x [0..100%] (128 left + 128 right edge points).
+(def- build-solid-poly ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256) (strbuf-to-str (strbuf-push-byte! sb 41))
+    (let* (((sb1 !strbuf) (if (fx= i 0) sb (strbuf-push-str! sb ", ")))
+           (left? (fx< i 128))
+           (xs (if left? "0% " "100% "))
+           (yk (if left? i (fx- 255 i)))
+           (yp (lim/lim-fxd (fx* yk 100) 127))
+           ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-str! sb1 xs) (lim/lim-i64->str yp))))
+      (build-solid-poly (fx+ i 1) (strbuf-push-str! sb2 "%")))))
+
+;; Place `n` 256-vertex polygon floats side-by-side at y=0 filling cb-w=512px (all 256 overlap simultaneously!).
+(def- place-n-poly-floats ((ctx fb/FloatCtx) (shp fb/CssShape) (i i64) (n i64)) -> fb/FloatCtx
+  (if (fx>= i n) ctx
+    (let ((pl (fb/float-place-shaped ctx i (fb/FLOAT-LEFT) 0 (px 2) (px 2000) 0 0 0 0 (fb/CLEAR-NONE) shp)))
+      (place-n-poly-floats (fb/floatplacement-ctx pl) shp (fx+ i 1) n))))
+
+;; Test tall 4000px shaped floats, 256x256-vertex work budget DoS, zero-width float skip,
+;; Euclidean shape-margin (polygon + ellipse), fill-rule (evenodd/nonzero), collinear polygon, and vertical clip.
+(def- test-r2-budget-and-geometry () -> i64 !io
+  (let* (;; Tall 4000px blocking shaped float in 400px container: must jump cleanly to y=4000px with zero text loss.
+         (c0 (fb/float-ctx-new 0 (px 400)))
+         (st-blk (fb/parse-shape-outside "inset(0px)" (px 400) (px 4000) 0))
+         (pt-blk (fb/float-place-shaped c0 1 (fb/FLOAT-LEFT) 0 (px 400) (px 4000) 0 0 0 0 (fb/CLEAR-NONE) st-blk))
+         (ct-blk (fb/floatplacement-ctx pt-blk))
+         (fit-tall (fb/float-find-fit-y ct-blk 0 (px 100) (px 20)))
+         (lines-tall (fb/wrapbatch-lines (fb/float-wrap-lines ct-blk 0 (px 20) (px 8) 100)))
+         ;; Tall 4000px narrowing ellipse float: adaptive stepping finds opening before 4000px.
+         (st-ell (fb/parse-shape-outside "ellipse(200px 2000px at 200px 2000px)" (px 400) (px 4000) 0))
+         (pt-ell (fb/float-place-shaped c0 2 (fb/FLOAT-LEFT) 0 (px 400) (px 4000) 0 0 0 0 (fb/CLEAR-NONE) st-ell))
+         (fit-ell (fb/float-find-fit-y (fb/floatplacement-ctx pt-ell) (px 2000) (px 100) (px 20)))
+         ;; 256 simultaneous overlapping 256-vertex solid polygon floats x 10 lines DoS work-budget stress test.
+         (p256-str (build-solid-poly 0 (strbuf-push-str! (strbuf-new 4096) "polygon(")))
+         (p256 (fb/parse-shape-outside p256-str (px 2) (px 2000) 0))
+         (c-dos (place-n-poly-floats (fb/float-ctx-new 0 (px 512)) p256 0 256))
+         (lines-dos (fb/wrapbatch-lines (fb/float-wrap-lines c-dos 0 (px 20) (px 8) 640)))
+         ;; Zero-width float skipped in line-band and BFC checks.
+         (pzw (fb/float-place c0 3 (fb/FLOAT-LEFT) 0 0 (px 100) 0 0 0 0 (fb/CLEAR-NONE)))
+         (bzw (fb/float-line-band (fb/floatplacement-ctx pzw) 0 (px 20)))
+         (bfc-zw (fb/place-bfc-beside-floats (fb/floatplacement-ctx pzw) 0 0 (px 100) (px 20) 0 0 0 0 (fb/CLEAR-NONE) t))
+         ;; Double-wound square: evenodd -> no exclusion; nonzero -> [0, 100].
+         (dw-eo (fb/parse-shape-outside
+                  "polygon(evenodd, 0 0, 100px 0, 100px 100px, 0 100px, 0 0, 100px 0, 100px 100px, 0 100px)"
+                  (px 100) (px 100) 0))
+         (dw-nz (fb/parse-shape-outside
+                  "polygon(nonzero, 0 0, 100px 0, 100px 100px, 0 100px, 0 0, 100px 0, 100px 100px, 0 100px)"
+                  (px 100) (px 100) 0))
+         (sp-eo (fb/shape-exclusion-span dw-eo 0 0 (px 100) (px 100) (px 40) (px 20)))
+         (sp-nz (fb/shape-exclusion-span dw-nz 0 0 (px 100) (px 100) (px 40) (px 20)))
+         ;; Collinear zero-area polygon (m == 0) -> no exclusion.
+         (col-p (fb/parse-shape-outside "polygon(0 0, 50px 50px, 100px 100px)" (px 100) (px 100) 0))
+         (sp-col (fb/shape-exclusion-span col-p 0 0 (px 100) (px 100) (px 20) (px 60)))
+         ;; True ellipse Minkowski sum: ellipse(40px 10px at 50px 50px) + 10px margin at y=60..61 -> x1 > 94px (naive 93.3px).
+         (se-flat (fb/parse-shape-outside "ellipse(40px 10px at 50px 50px)" (px 100) (px 100) (px 10)))
+         (sp-flat (fb/shape-exclusion-span se-flat 0 0 (px 100) (px 100) (px 60) (px 1)))
+         ;; Vertical query band clipping: circle(50px at 50px 120px) on 100x100 queried at y=90..130 clips to 90..100 (dy=20, dx~46).
+         (sc-off (fb/parse-shape-outside "circle(50px at 50px 120px)" (px 100) (px 100) 0))
+         (sp-clip (fb/shape-exclusion-span sc-off 0 0 (px 100) (px 100) (px 90) (px 40)))
+         ;; Sloped polygon vertex cap no-overshoot: triangle (0,0),(80,50),(0,100) + m=10 at y=49..51 -> x1 == 90px (not > 90).
+         (tri-cap (fb/parse-shape-outside "polygon(0 0, 80px 50px, 0 100px)" (px 100) (px 100) (px 10)))
+         (sp-cap (fb/shape-exclusion-span tri-cap 0 0 (px 100) (px 100) (px 49) (px 2))))
+    (bind (tc-tall bad-tall) (check-wrapped-chars lines-tall (px 4000) (px 8) 0 0)
+      (bind (tc-dos bad-dos) (check-wrapped-chars lines-dos (fb/float-max-bottom c-dos) (px 8) 0 0)
+        (fx+ (eq-i64 "tall-fit-y" (fb/fitresult-y fit-tall) (px 4000))
+          (fx+ (eq-i64 "tall-fit-aw" (fb/lineband-avail-w (fb/fitresult-band fit-tall)) (px 400))
+            (fx+ (eq-i64 "tall-wrap-chars" tc-tall 100)
+              (fx+ (eq-i64 "tall-wrap-ok" bad-tall 0)
+                (fx+ (check-true "tall-ell-before-bot" (and (fx> (fb/fitresult-y fit-ell) (px 2000))
+                                                            (fx< (fb/fitresult-y fit-ell) (px 4000))))
+                  (fx+ (eq-i64 "dos-wrap-chars" tc-dos 640)
+                    (fx+ (eq-i64 "dos-wrap-ok" bad-dos 0)
+                      (fx+ (eq-bool "zw-not-active" (fb/lineband-left-active bzw) nil)
+                        (fx+ (eq-bool "zw-bfc-not-nar" (fb/bfcplacement-narrowed bfc-zw) nil)
+                          (fx+ (eq-bool "dw-evenodd-miss" (fb/shapespan-hit sp-eo) nil)
+                            (fx+ (eq-bool "dw-nonzero-hit" (fb/shapespan-hit sp-nz) t)
+                              (fx+ (eq-i64 "dw-nonzero-x1" (fb/shapespan-x1 sp-nz) (px 100))
+                                (fx+ (eq-bool "collinear-miss" (fb/shapespan-hit sp-col) nil)
+                                  (fx+ (check-true "ell-minkowski-x1" (fx> (fb/shapespan-x1 sp-flat) (px 94)))
+                                    (fx+ (check-true "vclip-dx" (and (fb/shapespan-hit sp-clip)
+                                                                     (fx> (fb/shapespan-x1 sp-clip) (px 95))
+                                                                     (fx< (fb/shapespan-x1 sp-clip) (px 97))))
+                                         (eq-i64 "poly-cap-no-overshoot" (fb/shapespan-x1 sp-cap) (px 90)))))))))))))))))))))
+
+;; ---- Group 10: R2 CSS Shapes Parser Grammar & <position> / inset() Strictness ----
+
+;; Test <position> keyword orders & 3/4-value forms, inset() %/round H+V radii, and strict rejection rules.
+(def- test-r2-parser-strict () -> i64 !io
+  (let* ((rw (px 200)) (rh (px 100))
+         (p-tl (fb/parse-shape-outside "circle(20px at top left)" rw rh 0))
+         (p-br (fb/parse-shape-outside "circle(20px at bottom right)" rw rh 0))
+         (p-tc (fb/parse-shape-outside "circle(20px at top center)" rw rh 0))
+         (p-cl (fb/parse-shape-outside "circle(20px at center left)" rw rh 0))
+         (p-4a (fb/parse-shape-outside "circle(20px at right 10px top 20px)" rw rh 0))
+         (p-4b (fb/parse-shape-outside "circle(20px at top 20px right 10px)" rw rh 0))
+         (p-3a (fb/parse-shape-outside "circle(20px at right 10px bottom)" rw rh 0))
+         (p-box (fb/parse-shape-outside "circle(20px) margin-box" rw rh 0))
+         ;; inset(25%) on 200x100 -> top/bottom=25px, left/right=50px!
+         (ins-pct (fb/parse-shape-outside "inset(25%)" rw rh 0))
+         ;; inset(10px round 20%) on 200x100 -> r-tl=40px (20% of 200), rv-tl=20px (20% of 100)!
+         (ins-rp (fb/parse-shape-outside "inset(10px round 20%)" rw rh 0))
+         ;; inset(10px round 16px 8px / 4px 12px) -> separate H and V radii.
+         (ins-hv (fb/parse-shape-outside "inset(10px round 16px 8px / 4px 12px)" rw rh 0))
+         ;; Strict rejections: empty at), unclosed paren, trailing garbage, 10.px, bad polygon commas, bad shape-margin.
+         (r-at (fb/parse-shape-outside "circle(50px at)" rw rh 0))
+         (r-unc (fb/parse-shape-outside "circle(50px" rw rh 0))
+         (r-trl (fb/parse-shape-outside "circle(50px) zzz" rw rh 0))
+         (r-tr2 (fb/parse-shape-outside "circle(50px) margin-box extra" rw rh 0))
+         (r-dot (fb/parse-shape-outside "circle(10.px)" rw rh 0))
+         (r-pos (fb/parse-shape-outside "circle(20px at top 10px)" rw rh 0))
+         (r-dup (fb/parse-shape-outside "circle(20px at left left)" rw rh 0))
+         (r-pmc (fb/parse-shape-outside "polygon(0 0 100px 0 100px 100px)" rw rh 0))
+         (r-ptc (fb/parse-shape-outside "polygon(0 0, 100px 0, 100px 100px,)" rw rh 0))
+         (r-pfc (fb/parse-shape-outside "polygon(evenodd 0 0, 100px 0, 100px 100px)" rw rh 0))
+         (r-sl (fb/parse-shape-outside "inset(10px round 10px /)" rw rh 0))
+         (m-bad (fb/parse-shape-margin "10px garbage" rw))
+         (m-dot (fb/parse-shape-margin "10.px" rw)))
+    (fx+ (eq-i64 "pos-tl-x" (fb/cssshape-p0 p-tl) 0)
+      (fx+ (eq-i64 "pos-tl-y" (fb/cssshape-p1 p-tl) 0)
+        (fx+ (eq-i64 "pos-br-x" (fb/cssshape-p0 p-br) (px 200))
+          (fx+ (eq-i64 "pos-br-y" (fb/cssshape-p1 p-br) (px 100))
+            (fx+ (eq-i64 "pos-tc-x" (fb/cssshape-p0 p-tc) (px 100))
+              (fx+ (eq-i64 "pos-cl-x" (fb/cssshape-p0 p-cl) 0)
+                (fx+ (eq-i64 "pos-4a-x" (fb/cssshape-p0 p-4a) (px 190))
+                  (fx+ (eq-i64 "pos-4a-y" (fb/cssshape-p1 p-4a) (px 20))
+                    (fx+ (eq-i64 "pos-4b-x" (fb/cssshape-p0 p-4b) (px 190))
+                      (fx+ (eq-i64 "pos-3-reject" (fb/cssshape-kind p-3a) (fb/SHAPE-NONE))
+                        (fx+ (eq-i64 "pos-box-ok" (fb/cssshape-kind p-box) (fb/SHAPE-CIRCLE))
+                          (fx+ (eq-i64 "ins-25-t" (fb/cssshape-p0 ins-pct) (px 25))
+                            (fx+ (eq-i64 "ins-25-r" (fb/cssshape-p1 ins-pct) (px 50))
+                              (fx+ (eq-i64 "ins-25-b" (fb/cssshape-p2 ins-pct) (px 25))
+                                (fx+ (eq-i64 "ins-25-l" (fb/cssshape-p3 ins-pct) (px 50))
+                                  (fx+ (eq-i64 "ins-rp-h" (fb/cssshape-r-tl ins-rp) (px 40))
+                                    (fx+ (eq-i64 "ins-rp-v" (fb/cssshape-rv-tl ins-rp) (px 20))
+                                      (fx+ (eq-i64 "ins-hv-htr" (fb/cssshape-r-tr ins-hv) (px 8))
+                                        (fx+ (eq-i64 "ins-hv-vtr" (fb/cssshape-rv-tr ins-hv) (px 12))
+                                          (fx+ (eq-i64 "rej-at" (fb/cssshape-kind r-at) (fb/SHAPE-NONE))
+                                            (fx+ (eq-i64 "rej-unc" (fb/cssshape-kind r-unc) (fb/SHAPE-NONE))
+                                              (fx+ (eq-i64 "rej-trl" (fb/cssshape-kind r-trl) (fb/SHAPE-NONE))
+                                                (fx+ (eq-i64 "rej-tr2" (fb/cssshape-kind r-tr2) (fb/SHAPE-NONE))
+                                                  (fx+ (eq-i64 "rej-dot" (fb/cssshape-kind r-dot) (fb/SHAPE-NONE))
+                                                    (fx+ (eq-i64 "rej-pos" (fb/cssshape-kind r-pos) (fb/SHAPE-NONE))
+                                                      (fx+ (eq-i64 "rej-dup" (fb/cssshape-kind r-dup) (fb/SHAPE-NONE))
+                                                        (fx+ (eq-i64 "rej-pmc" (fb/cssshape-kind r-pmc) (fb/SHAPE-NONE))
+                                                          (fx+ (eq-i64 "rej-ptc" (fb/cssshape-kind r-ptc) (fb/SHAPE-NONE))
+                                                            (fx+ (eq-i64 "rej-pfc" (fb/cssshape-kind r-pfc) (fb/SHAPE-NONE))
+                                                              (fx+ (eq-i64 "rej-sl" (fb/cssshape-kind r-sl) (fb/SHAPE-NONE))
+                                                                (fx+ (eq-i64 "rej-mbad" m-bad 0)
+                                                                     (eq-i64 "rej-mdot" m-dot 0))))))))))))))))))))))))))))))))))
+
+;; ---- Group 11: R2 BFC/Overflow/RTL, Neg-Width Right Float, Budget Stack, Clearance, Drop-Cap & Invariants ----
+
+;; Test overflow:clip, RTL oversized BFC, negative-width right float, over-budget stacking,
+;; signed clearance, drop-cap edge cases, px->q4 boundary, and malformed CssShape constructor safety.
+(def- test-r2-bfc-rtl-dropcap-invariants () -> i64 !io
+  (let* (;; overflow: clip does NOT establish BFC; clip+hidden DOES.
+         (clip-cc (fb/establishes-bfc? (fb/DISP-BLOCK) (fb/OVF-CLIP) (fb/OVF-CLIP) (fb/FLOAT-NONE)))
+         (clip-vc (fb/establishes-bfc? (fb/DISP-BLOCK) (fb/OVF-VISIBLE) (fb/OVF-CLIP) (fb/FLOAT-NONE)))
+         (clip-ch (fb/establishes-bfc? (fb/DISP-BLOCK) (fb/OVF-CLIP) (fb/OVF-HIDDEN) (fb/FLOAT-NONE)))
+         ;; Oversized RTL BFC (500px in 400px RTL cb) anchors right and overflows left to x = -100px.
+         (crtl (fb/float-ctx-new-full 0 0 (px 400) (fb/DIR-RTL) 64))
+         (bfc-rtl-ov (fb/place-bfc-beside-floats crtl 0 (px 500) 0 (px 40) 0 0 0 0 (fb/CLEAR-NONE) nil))
+         ;; Unfloated fixed-width BFC must NOT be marked narrowed.
+         (bfc-fix-un (fb/place-bfc-beside-floats (fb/float-ctx-new 0 (px 600)) 0 (px 300) 0 (px 40) 0 0 0 0 (fb/CLEAR-NONE) nil))
+         ;; Negative outer-width right float: bw=60, ml=-100, mr=10 in 300px cb -> mx1=300, bx1=290, bx0=230.
+         (pnr (fb/float-place (fb/float-ctx-new 0 (px 300)) 1 (fb/FLOAT-RIGHT) 0 (px 60) (px 30) 0 (px 10) 0 (px -100) (fb/CLEAR-NONE)))
+         (itnr (fb/floatplacement-item pnr))
+         ;; Over-budget stacking: max-floats=2, place 4 left floats of h=30 -> #3 and #4 stack without overlap and clear/enclose track them.
+         (cb2 (fb/float-ctx-new-full 0 0 (px 400) (fb/DIR-LTR) 2))
+         (pb1 (fb/float-place cb2 1 (fb/FLOAT-LEFT) 0 (px 300) (px 30) 0 0 0 0 (fb/CLEAR-NONE)))
+         (pb2 (fb/float-place (fb/floatplacement-ctx pb1) 2 (fb/FLOAT-LEFT) 0 (px 300) (px 30) 0 0 0 0 (fb/CLEAR-NONE)))
+         (pb3 (fb/float-place (fb/floatplacement-ctx pb2) 3 (fb/FLOAT-LEFT) 0 (px 300) (px 30) 0 0 0 0 (fb/CLEAR-NONE)))
+         (pb4 (fb/float-place (fb/floatplacement-ctx pb3) 4 (fb/FLOAT-LEFT) 0 (px 300) (px 30) 0 0 0 0 (fb/CLEAR-NONE)))
+         (cb-fin (fb/floatplacement-ctx pb4))
+         ;; Signed negative clearance: float bottom=160, hyp-y=140, uncollapsed-y=170 -> cleared=t, y=160, clearance=-10px.
+         (cclr (fb/floatplacement-ctx (fb/float-place (fb/float-ctx-new 0 (px 400)) 1 (fb/FLOAT-LEFT) 0 (px 100) (px 160) 0 0 0 0 (fb/CLEAR-NONE))))
+         (csig (fb/float-compute-clearance-signed cclr (fb/CLEAR-LEFT) (px 140) (px 170)))
+         ;; Drop-cap: (a) non-saturating ceil-div; (b) rejected over-budget -> 0 indented; (c) pushed-down cap vs para-y.
+         (dc-big (fb/place-first-letter-float (fb/float-ctx-new 0 (px 400)) 1 (fb/FLOAT-LEFT) 0 (px 40) 400000000 0 0 0 0 300000000))
+         (cfull (fb/floatplacement-ctx (fb/float-place (fb/float-ctx-new-full 0 0 (px 400) (fb/DIR-LTR) 1) 1 (fb/FLOAT-LEFT) 0 (px 100) (px 40) 0 0 0 0 (fb/CLEAR-NONE))))
+         (dc-rej (fb/place-first-letter-float cfull 2 (fb/FLOAT-LEFT) (px 10) (px 40) (px 50) 0 0 0 0 (px 20)))
+         (cblk (fb/floatplacement-ctx (fb/float-place (fb/float-ctx-new 0 (px 400)) 1 (fb/FLOAT-LEFT) 0 (px 380) (px 40) 0 0 0 0 (fb/CLEAR-NONE))))
+         (dc-push (fb/place-first-letter-float cblk 2 (fb/FLOAT-LEFT) 0 (px 50) (px 50) 0 0 0 0 (px 20)))
+         ;; Manually constructed malformed CssShape (huge vcount on empty vec, huge margin/radius) -> safe miss/clamp.
+         (bad-poly (fb/make-cssshape 4 0 0 0 0 0 0 0 0 0 0 0 0 1152921504606846975 (i64-vec-make 0 0) 99999 0))
+         (sp-bp (fb/shape-exclusion-span bad-poly 0 0 (px 100) (px 100) 0 (px 20)))
+         (bad-cir (fb/make-cssshape 1 0 0 1152921504606846975 0 0 0 0 0 0 0 0 0 1152921504606846975 (i64-vec-make 0 0) 0 0))
+         (sp-bc (fb/shape-exclusion-span bad-cir 0 0 (px 100) (px 100) 0 (px 20))))
+    (fx+ (eq-bool "ovf-clip-cc" clip-cc nil)
+      (fx+ (eq-bool "ovf-clip-vc" clip-vc nil)
+        (fx+ (eq-bool "ovf-clip-ch" clip-ch t)
+          (fx+ (eq-i64 "rtl-ov-x" (fb/bfcplacement-x bfc-rtl-ov) (px -100))
+            (fx+ (eq-bool "fix-unfloated-nar" (fb/bfcplacement-narrowed bfc-fix-un) nil)
+              (fx+ (eq-i64 "negr-mx1" (fb/floatitem-mx1 itnr) (px 300))
+                (fx+ (eq-i64 "negr-bx1" (fb/floatitem-bx1 itnr) (px 290))
+                  (fx+ (eq-i64 "negr-bx0" (fb/floatitem-bx0 itnr) (px 230))
+                    (fx+ (eq-i64 "bud-stack-3y0" (fb/floatitem-my0 (fb/floatplacement-item pb3)) (px 60))
+                      (fx+ (eq-i64 "bud-stack-4y0" (fb/floatitem-my0 (fb/floatplacement-item pb4)) (px 90))
+                        (fx+ (eq-i64 "bud-clear-y" (fb/float-clear-y cb-fin (fb/CLEAR-LEFT) 0) (px 120))
+                          (fx+ (eq-i64 "bud-enclose" (fb/flow-root-enclose-height cb-fin 0 0 t) (px 120))
+                            (fx+ (eq-bool "csig-cleared" (fb/clearresult-cleared csig) t)
+                              (fx+ (eq-i64 "csig-y" (fb/clearresult-y csig) (px 160))
+                                (fx+ (eq-i64 "csig-neg" (fb/clearresult-clearance csig) (px -10))
+                                  (fx+ (eq-i64 "dc-big-ceil" (fb/dropcapresult-indented-lines dc-big) 2)
+                                    (fx+ (eq-i64 "dc-rej-ind" (fb/dropcapresult-indented-lines dc-rej) 0)
+                                      (fx+ (eq-i64 "dc-rej-cy" (fb/dropcapresult-clear-line-y dc-rej) (px 10))
+                                        (fx+ (eq-i64 "dc-push-flx" (fb/dropcapresult-first-line-x dc-push) (px 380))
+                                          (fx+ (eq-i64 "dc-push-cy" (fb/dropcapresult-clear-line-y dc-push) (px 100))
+                                            (fx+ (eq-i64 "pxq4-33554431" (fb/px->q4 33554431) 536870896)
+                                              (fx+ (eq-i64 "pxq4-33554432" (fb/px->q4 33554432) 536870911)
+                                                (fx+ (eq-i64 "pxq4-min" (fb/px->q4 -33554432) -536870912)
+                                                  (fx+ (eq-bool "malformed-poly" (fb/shapespan-hit sp-bp) nil)
+                                                       (eq-i64 "malformed-cir" (fb/shapespan-x1 sp-bc) (px 100))))))))))))))))))))))))))))
+
+;; Concave polygon leaves a short early vertical gap, then blocks again. A second fixture fits
+;; exactly half a pixel down. The same fixtures pin conservative exhaustion and query accounting.
+(def- test-r3-fit () -> i64 !io
+  (let* ((c (fb/float-ctx-new 0 (px 100)))
+         (gap (fb/parse-shape-outside
+                "polygon(0 0, 100% 0, 100% 1px, -25% 1px, -25% 2px, 100% 2px, 100% 100%, 0 100%)"
+                (px 100) (px 10) 0))
+         (cg (fb/floatplacement-ctx (fb/float-place-shaped c 1 1 0 (px 100) (px 10) 0 0 0 0 0 gap)))
+         (frac (fb/parse-shape-outside "inset(0 0 .75px 0)" (px 100) (px 1) 0))
+         (cf (fb/floatplacement-ctx (fb/float-place-shaped c 1 1 4 (px 100) (px 1) 0 0 0 0 0 frac)))
+         (f (fb/float-find-fit-y cf 0 (px 100) 6))
+         (g (fb/float-find-fit-y cg 0 (px 100) (px 1))))
+    (bind (low left) (fb/float-find-fit-y-budgeted cg 0 (px 100) (px 1) 11)
+      (bind (enough rem) (fb/float-find-fit-y-budgeted cg (px 1) (px 100) (px 1) 100)
+        (bind (before visited) (fb/float-find-fit-y-budgeted cf 0 (px 100) 4 10)
+          (bind (empty eleft) (fb/float-find-fit-y-budgeted c 0 (px 100) 4 10)
+            (fx+ (eq-i64 "early-pocket" (fb/fitresult-y g) (px 1))
+              (fx+ (eq-i64 "fractional-fit-q4" (fb/fitresult-y f) 8)
+                (fx+ (eq-i64 "exhausted-jump" (fb/fitresult-y low) (px 10))
+                  (fx+ (eq-bool "exhausted-tag" (fb/fitresult-conservative low) t)
+                    (fx+ (eq-i64 "exhausted-left" left 0)
+                      (fx+ (eq-i64 "budget-affordable-fit" (fb/fitresult-y enough) (px 1))
+                        (fx+ (eq-bool "budget-affordable-tag" (fb/fitresult-conservative enough) nil)
+                          (fx+ (check-true "budget-debits-sort" (and (fx>= rem 0) (fx< rem 88)))
+                            (fx+ (eq-i64 "budget-disjoint-visit" visited 8)
+                              (fx+ (eq-i64 "budget-disjoint-fit" (fb/fitresult-y before) 0)
+                                (fx+ (eq-i64 "budget-empty-visit" eleft 9)
+                                     (eq-i64 "budget-empty-fit" (fb/fitresult-y empty) 0))))))))))))))))))
+
+;; A completed first slab cannot stand in for an unaffordable second slab in the same query.
+(def- check-partial-slab () -> i64 !io
+  (let* ((c (fb/float-ctx-new 0 (px 100)))
+         (p (fb/parse-shape-outside "polygon(0 1px, 25% 1px, 25% 2px, 100% 2px, 100% 100%, 0 100%)"
+              (px 100) (px 5) 0))
+         (ctx (fb/floatplacement-ctx (fb/float-place-shaped c 1 1 0 (px 100) (px 5) 0 0 0 0 0 p))))
+    (bind (fit left) (fb/float-find-fit-y-budgeted ctx 0 (px 90) (px 2) 20)
+      (fx+ (eq-bool "budget-partial-slab-fallback" (fb/fitresult-conservative fit) t)
+        (fx+ (eq-i64 "budget-partial-slab-rect-bottom" (fb/fitresult-y fit) (px 5))
+             (eq-i64 "budget-partial-slab-left" left 0))))))
+
+;; Retain all characters beyond the line batch cap, keeping the paragraph's geometry budget.
+(def- test-r3-wrap-resume () -> i64 !io
+  (let* ((ctx (fb/float-ctx-new 0 16))
+         (p (fb/float-wrap-lines ctx 0 1 16 2050))
+         (r (fb/float-wrap-resume ctx 1 16 p))
+         (last (fb/float-wrap-lines ctx (fb/COORD-MAX) 1 16 2))
+         (stopped (fb/float-wrap-resume ctx 1 16 last)))
+    (bind (len0 bad0) (check-wrapped-chars (fb/wrapbatch-lines p) 0 16 0 0)
+      (bind (len1 bad1) (check-wrapped-chars (fb/wrapbatch-lines r) 2048 16 0 0)
+        (fx+ (eq-i64 "wrap-first-chars" len0 2048)
+          (fx+ (eq-i64 "wrap-first-rem" (fb/wrapbatch-remaining p) 2)
+            (fx+ (eq-i64 "wrap-next-y" (fb/wrapbatch-next-y p) 2048)
+              (fx+ (eq-i64 "wrap-resumed-chars" len1 2)
+                (fx+ (eq-i64 "wrap-resumed-rem" (fb/wrapbatch-remaining r) 0)
+                  (fx+ (eq-i64 "wrap-resumed-work" (fb/wrapbatch-work-left r) (fx- (fb/wrapbatch-work-left p) 2))
+                    (fx+ (eq-i64 "wrap-no-invalid-bands" (fx+ bad0 bad1) 0)
+                      (fx+ (check-true "wrap-coordinate-exhausted" (null (fb/wrapbatch-lines stopped)))
+                           (eq-i64 "wrap-coordinate-remainder" (fb/wrapbatch-remaining stopped) 1)))))))))))))
+
+;; Check shallow offsets against bounding geometry and exercise cancellation with nonzero margin.
+(def- test-r3-polygon () -> i64 !io
+  (let* ((w (px 200)) (h (px 100)) (m (px 10))
+         (up (fb/parse-shape-outside "polygon(40px 40px, 160px 40.0625px, 110px 60px)" w h m))
+         (dn (fb/parse-shape-outside "polygon(160px 40px, 40px 40.0625px, 90px 60px)" w h m))
+         (u (fb/shape-exclusion-span up 0 0 w h (px 30) 1))
+         (d (fb/shape-exclusion-span dn 0 0 w h (px 30) 1))
+         (flat (fb/parse-shape-outside "polygon(20px 50px, 100px 50px, 100px 80px, 20px 80px)" w h m))
+         (fringe (fb/shape-exclusion-span flat 0 0 w h (px 39) (px 1)))
+         ;; The retraced spur is split into two segments on the way back, but still cancels.
+         (spur (fb/parse-shape-outside
+                 "polygon(nonzero, 20px 20px, 40px 20px, 120px 40px, 80px 30px, 40px 20px, 40px 60px, 20px 60px)"
+                 w h m))
+         (s (fb/shape-exclusion-span spur 0 0 w h (px 36) (px 12)))
+         (eo (fb/parse-shape-outside
+               "polygon(evenodd, 20px 20px, 50px 20px, 50px 60px, 20px 60px, 20px 20px, 50px 20px, 50px 60px, 20px 60px)"
+               w h m))
+         (e (fb/shape-exclusion-span eo 0 0 w h (px 36) (px 12)))
+         ;; The two extreme slopes coincide at the query's lower edge, but must not group.
+         (wide (fb/parse-shape-outside
+                 "polygon(evenodd, -33554432px -33554432px, 33554432px 33554432px, -33554432px 33554432px, 33554432px -33554432px)"
+                 w h 0))
+         (cross (fb/shape-exclusion-span wide 0 0 w h 0 (px 1))))
+    (fx+ (eq-i64 "offset-right-bound" (fb/shapespan-x1 u) 2561)
+      (fx+ (eq-i64 "offset-left-bound" (fb/shapespan-x0 d) 639)
+        (fx+ (eq-bool "offset-outside-band-tangent" (fb/shapespan-hit fringe) nil)
+          (fx+ (eq-i64 "offset-cancel-spur" (fb/shapespan-x1 s) (px 50))
+            (fx+ (eq-bool "offset-cancel-evenodd" (fb/shapespan-hit e) nil)
+                 (eq-i64 "slope-products-stay-bounded" (fb/shapespan-x1 cross) (px 1)))))))))
+
+;; Verify unsupported box suffixes and range validation before tiny numbers quantize to zero.
+(def- test-r3-parser () -> i64 !io
+  (let* ((w (px 100)) (z (fb/SHAPE-NONE)))
+    (fx+ (eq-i64 "no-border-reference" (fb/cssshape-kind (fb/parse-shape-outside "inset(0) border-box" w w 0)) z)
+      (fx+ (eq-i64 "no-padding-reference" (fb/cssshape-kind (fb/parse-shape-outside "ellipse() padding-box" w w 0)) z)
+        (fx+ (eq-i64 "no-content-reference" (fb/cssshape-kind (fb/parse-shape-outside "circle() content-box" w w 0)) z)
+          (fx+ (eq-i64 "negative-radius-q4-zero" (fb/cssshape-kind (fb/parse-shape-outside "circle(-.000001px)" w w 0)) z)
+            (fx+ (eq-i64 "negative-percent-zero-ref" (fb/cssshape-kind (fb/parse-shape-outside "ellipse(-.00001% 0)" w 0 0)) z)
+              (fx+ (eq-i64 "negative-vertical-round-q4-zero" (fb/cssshape-kind (fb/parse-shape-outside "inset(0 round 1px / -.001px)" w w 0)) z)
+                (fx+ (eq-i64 "unitless-not-zero" (fb/cssshape-kind (fb/parse-shape-outside "circle(.00001)" w w 0)) z)
+                     (eq-i64 "signed-zero-valid" (fb/cssshape-kind (fb/parse-shape-outside "circle(-.00000px)" w w 0)) (fb/SHAPE-CIRCLE)))))))))))
+
+;; Signed BFC clearance, cancellation before saturation, fallback barrier and drop caps on the line grid.
+(def- test-r3-placement () -> i64 !io
+  (let* ((base (fb/float-ctx-new-full 0 0 (px 100) 0 1))
+         (a (fb/floatplacement-ctx (fb/float-place base 1 1 0 (px 75) (px 5) 0 0 0 0 0)))
+         (b (fb/floatplacement-ctx (fb/float-place a 2 2 0 (px 10) (px 5) 0 0 0 0 0)))
+         (p (fb/place-bfc-beside-floats-signed b (px 2) (px 12) (px 20) 0 (px 2) 0 0 (fb/CLEAR-RIGHT) nil))
+         (band (fb/float-line-band b (px 5) 1))
+         (reject (fb/place-first-letter-float a 2 1 0 (px 30) (px 60) 0 0 0 0 (px 4)))
+         (room (fb/floatplacement-ctx (fb/float-place (fb/float-ctx-new 0 (px 100)) 1 1 0 (px 75) (px 5) 0 0 0 0 0)))
+         (cap (fb/place-first-letter-float room 2 1 0 (px 30) (px 4) 0 0 0 0 (px 4)))
+         (max (fb/COORD-MAX))
+         (box (fb/floatplacement-item (fb/float-place (fb/float-ctx-new-full (fx- 0 max) (fx- 0 max) 160 0 1)
+                  1 1 (fx- 0 max) max max max (fx- 8 max) (fx- 8 max) max 0)))
+         (rtl (fb/float-ctx-new-full (fx- max 8) 0 16 (fb/DIR-RTL) 1))
+         (anch (fb/place-bfc-beside-floats-signed rtl 0 0 32 0 1 -1 1 0 nil)))
+    (fx+ (eq-i64 "signed-bfc-y" (fb/bfcplacement-y p) (px 10))
+      (fx+ (eq-i64 "signed-bfc-clearance" (fb/bfcplacement-clearance p) (px -2))
+        (fx+ (eq-i64 "untracked-float-blocks-line" (fb/lineband-avail-w band) 0)
+          (fx+ (eq-i64 "untracked-float-blocks-fit" (fb/fitresult-y (fb/float-find-fit-y b (px 5) 1 1)) (px 10))
+            (fx+ (eq-i64 "untracked-float-blocks-bfc" (fb/bfcplacement-y
+                   (fb/place-bfc-beside-floats-signed b (px 5) (px 5) 0 0 (px 2) 0 0 0 t)) (px 10))
+              (fx+ (eq-bool "reject-cap-explicit" (fb/dropcapresult-placed reject) nil)
+              (fx+ (eq-i64 "reject-cap-no-clearance" (fb/float-max-bottom (fb/dropcapresult-ctx reject)) (px 5))
+                (fx+ (eq-i64 "cap-grid-intersections" (fb/dropcapresult-indented-lines cap) 2)
+                  (fx+ (eq-i64 "cap-grid-end" (fb/dropcapresult-clear-line-y cap) (px 12))
+                    (fx+ (eq-i64 "signed-float-width" (fb/floatitem-mx1 box) 8)
+                      (fx+ (eq-i64 "signed-float-height" (fb/floatitem-my1 box) 8)
+                           (eq-i64 "signed-rtl-anchor" (fb/bfcplacement-x anch) (fx- max 23)))))))))))))))
+
+;; Aggregate focused regressions before the legacy groups to keep stack usage predictable.
+(def- test-r3 () -> i64 !io
+  (let* ((a (fx+ (test-r3-fit) (check-partial-slab))) (b (test-r3-wrap-resume)) (c (test-r3-polygon))
+         (d (test-r3-parser)) (e (test-r3-placement)))
+    (fx+ (fx+ a b) (fx+ c (fx+ d e)))))
+
+;; Compare both edges in a 2px band against the explicitly squared reference inset.
+(def- check-inset-band ((tag str) (got fb/CssShape) (want fb/CssShape) (y i64)) -> i64 !io
+  (let ((a (fb/shape-exclusion-span got 0 0 (px 100) (px 100) (px y) (px 2)))
+        (b (fb/shape-exclusion-span want 0 0 (px 100) (px 100) (px y) (px 2))))
+    (fx+ (check-true (cat tag ".hit") (and (fb/shapespan-hit a) (fb/shapespan-hit b)))
+      (fx+ (eq-i64 (cat tag ".x0") (fb/shapespan-x0 a) (fb/shapespan-x0 b))
+           (eq-i64 (cat tag ".x1") (fb/shapespan-x1 a) (fb/shapespan-x1 b))))))
+
+;; Mixed-zero axes must neither shift a margin arc nor reduce another corner during scaling.
+(def- test-r4-inset () -> i64 !io
+  (let* ((w (px 100)) (m (px 10)) (i (px 20))
+         (square (fb/parse-shape-outside "inset(20px round 0)" w w m))
+         (zero-h (fb/parse-shape-outside "inset(20px round 0 / 20px)" w w m))
+         (asym (fb/parse-shape-outside "inset(20px round 50px 20px 10px 0 / 0 16px 12px 24px)" w w m))
+         (asym-square (fb/parse-shape-outside "inset(20px round 0 20px 10px 0 / 0 16px 12px 0)" w w m))
+         (tiny (fb/parse-shape-outside "inset(20px round .01px / 20px)" w w m))
+         ;; Overlap scaling rounds the 1-Q4 top-left horizontal radius down to zero.
+         (scaled (fb/parse-shape-outside "inset(20px round .0625px 80px 0 0 / 8px 40px 0 0)" w w m))
+         (scaled-square (fb/parse-shape-outside "inset(20px round 0 59.9375px 0 0 / 0 29.9375px 0 0)" w w m))
+         ;; The public constructor bypasses the parser and still uses square corners.
+         (manual (fb/make-cssshape (fb/SHAPE-INSET) i i i i 0 0 0 0 i i i i m (i64-vec-make 0 0) 0 0)))
+    (fx+ (check-inset-band "zero-h-top" zero-h square 12)
+      (fx+ (check-inset-band "zero-h-bottom" zero-h square 86)
+        (fx+ (check-inset-band "asymmetric-top" asym asym-square 17)
+          (fx+ (check-inset-band "asymmetric-bottom" asym asym-square 81)
+            (fx+ (check-inset-band "quantized-zero" tiny square 12)
+              (fx+ (check-inset-band "scaled-zero" scaled scaled-square 12)
+                   (check-inset-band "manual-zero" manual square 86)))))))))
+
+;; Return the shape kind to distinguish an accepted reference box from fallback.
+(def- shape-kind ((decl str)) -> i64
+  (fb/cssshape-kind (fb/parse-shape-outside decl (px 100) (px 80) 0)))
+
+;; Accept one margin-box in either position; reject duplicate and unsupported boxes.
+(def- test-r4-reference-box () -> i64 !io
+  (let* ((z (fb/SHAPE-NONE))
+         (a (eq-i64 "box-circle-prefix" (shape-kind "  MaRGiN-BoX\tCiRcLe() ") (fb/SHAPE-CIRCLE)))
+         (b (eq-i64 "box-ellipse-prefix" (shape-kind "margin-box ellipse()") (fb/SHAPE-ELLIPSE)))
+         (c (eq-i64 "box-inset-suffix" (shape-kind "inset(10%)MaRGiN-BoX ") (fb/SHAPE-INSET)))
+         (d (eq-i64 "box-polygon-prefix" (shape-kind "margin-box polygon(0 0, 10px 0, 10px 10px)") (fb/SHAPE-POLYGON)))
+         (e (eq-i64 "box-duplicate-around" (shape-kind "margin-box circle() MARGIN-BOX") z))
+         (f (eq-i64 "box-duplicate-before" (shape-kind "margin-box margin-box circle()") z))
+         (g (eq-i64 "box-duplicate-after" (shape-kind "circle() margin-box margin-box") z))
+         (h (eq-i64 "box-unsupported-before" (shape-kind "border-box circle()") z))
+         (j (eq-i64 "box-unsupported-after" (shape-kind "margin-box circle() content-box") z))
+         (k (eq-i64 "box-prefix-token-boundary" (shape-kind "margin-boxcircle()") z)))
+    (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ (fx+ g h) (fx+ j k))))))
+
+;; Entry point returning 0 on 100% pass (native --call main and Wasm32 e.main()).
+(def main () -> i64 !io
+  (let* ((r4 (fx+ (test-r4-inset) (test-r4-reference-box)))
+         (r3 (test-r3))
+         (old (fx+ (test-rules-1-to-6)
+            (fx+ (test-rules-7-to-9)
+              (fx+ (test-wiki-infobox)
+                (fx+ (test-clear-ltr-rtl)
+                  (fx+ (test-bfc-avoidance)
+                    (fx+ (test-drop-cap)
+                      (fx+ (test-margins-flow-root)
+                        (fx+ (test-shapes-conic)
+                          (fx+ (test-shapes-inset-poly)
+                            (fx+ (test-hostile-stress)
+                              (fx+ (test-r2-budget-and-geometry)
+                                (fx+ (test-r2-parser-strict)
+                                     (test-r2-bfc-rtl-dropcap-invariants))))))))))))))
+         (fails (fx+ r4 (fx+ r3 old))))
+    (if (fx= fails 0)
+      (print "W12A_FLOAT_BFC_OK 20/20 groups passed\n")
+      (print (cat "W12A_FLOAT_BFC_FAIL " (lim/lim-i64->str fails) " failures\n")))
+    fails))
