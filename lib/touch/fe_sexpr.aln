@@ -374,7 +374,7 @@
     (if (fx< b 0) (sym-1byte 0)
       (case b
         (43 "+") (45 "-") (42 "*") (47 "/") (61 "=") (60 "<") (62 ">")
-        (97 "a") (98 "b") (99 "c") (100 "d") (101 "e") (102 "f") (107 "k") (120 "x")
+        (97 "a") (98 "b") (99 "c") (100 "d") (101 "e") (102 "f") (105 "i") (107 "k") (110 "n") (118 "v") (120 "x") (121 "y")
         (else ""))))
 
   ;; Inline short-list reversal for 1..4 element S-expression lists before falling back to rt_b_reverse.
@@ -664,10 +664,10 @@
                nil)))))))
 
   ;; Parse one function body expression inside `(def ... <body>)` at pos in s (preserves full `|`/`->>` syntax).
-  (def parse-body-from ((s str) (pos i64)) -> (? ParseOut) (parse-body-from-mvd s pos 4))
+  (def parse-body-from ((s str) (pos i64)) -> (? ParseOut) (parse-body-from-mvd s (fx+ pos 0) 4))
 
   ;; Parse one function body expression inside `(def ... <body>)` at pos, rejecting `|` and `->>` in one pass.
-  (def parse-body-from-no-pipe ((s str) (pos i64)) -> (? ParseOut) (parse-body-from-mvd s pos 131076))
+  (def parse-body-from-no-pipe ((s str) (pos i64)) -> (? ParseOut) (parse-body-from-mvd s (fx+ pos 0) 131076))
 
   ;; Parse a single function body expression inside `(def ... <body>)` at pos, deriving n=(len s) and requiring final ')'.
   (def parse-one-body ((s str) (pos i64)) -> (? SExpr)

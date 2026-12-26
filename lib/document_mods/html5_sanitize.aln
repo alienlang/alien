@@ -421,7 +421,7 @@
 
   ;; Loop-invariant configuration for the compact register-resident streaming sanitizer loop.
   ;; alcfg packs: amask(0..13) | smask(14..17) | la7(26..28) | lim-depth(34..43).
-  (struct StCfg (n i64) (z San) (cls str) (clens str) (cu64 str) (cmask str)
+  (struct StCfg (n i64) (z San) (cls str) (clens str) (cu64 str)
                 (tag-ht str) (alcfg i64) (cap i64))
 
   ;; True when any key in xs starts with "data-".
@@ -449,32 +449,32 @@
            (st-tag-end-tail s (fx+ i 1) n))
           (t -1)))))
 
-  ;; Cold non-acyclic fallback tag-name scanner + known-ID resolver returning packed (end<<20)|(gt<<19)|(cat<<12)|tid, or 0 to bail.
-  ;; Handles common 5..7B tags (article, strong, section, table, thead, tbody) in O(1) word compares out-of-line from st-loop.
+  ;; Cold non-acyclic fallback tag-name scanner + known-ID resolver on zero-shifted w7 = s[pos+1..pos+8).
+  ;; Handles common 5..7B tags (article, strong, section, table, thead, tbody) in single u56 compares out-of-line from st-loop.
   (def- st-scan-tag-slow ((s str) (pos i64) (n i64) (w7 i64)) -> i64
     (cond
       ((fx< pos 0) (st-scan-tag-slow s 0 n 0))
-      ((and (not (fx= w7 0)) (fx= w7 (st-lit "<articl")) (fx< (fx+ pos 8) n) (fx= (byte s (fx+ pos 7)) 101))
+      ((and (not (fx= w7 0)) (fx= w7 (st-lit "article")) (fx< (fx+ pos 8) n))
        (let ((c8 (byte s (fx+ pos 8))))
          (if (or (fx= c8 32) (fx= c8 62))
            (fxor (fxshl (fx+ pos 8) 20) (fxor (if (fx= c8 62) 524288 0) (fxor (fxshl 2 12) (tg/tag article)))) 0)))
-      ((and (not (fx= w7 0)) (fx= w7 (st-lit "<strong")) (fx< (fx+ pos 7) n))
-       (let ((c7 (byte s (fx+ pos 7))))
-         (if (or (fx= c7 32) (fx= c7 62))
-           (fxor (fxshl (fx+ pos 7) 20) (fxor (if (fx= c7 62) 524288 0) (fxor (fxshl 6 12) (tg/tag strong)))) 0)))
-      ((and (not (fx= w7 0)) (fx= w7 (st-lit "<sectio")) (fx< (fx+ pos 8) n) (fx= (byte s (fx+ pos 7)) 110))
+      ((and (not (fx= w7 0)) (fx= w7 (st-lit "section")) (fx< (fx+ pos 8) n))
        (let ((c8 (byte s (fx+ pos 8))))
          (if (or (fx= c8 32) (fx= c8 62))
            (fxor (fxshl (fx+ pos 8) 20) (fxor (if (fx= c8 62) 524288 0) (fxor (fxshl 2 12) (tg/tag section)))) 0)))
+      ((and (not (fx= w7 0)) (fx= (fxand w7 281474976710655) (st-lit "strong")))
+       (let ((c7 (fxshr w7 48)))
+         (if (or (fx= c7 32) (fx= c7 62))
+           (fxor (fxshl (fx+ pos 7) 20) (fxor (if (fx= c7 62) 524288 0) (fxor (fxshl 6 12) (tg/tag strong)))) 0)))
       ((and (not (fx= w7 0))
-            (let ((w6m (fxand w7 281474976710655)) (c6 (fxshr w7 48)))
+            (let ((w5 (fxand w7 1099511627775)) (c6 (fxand (fxshr w7 40) 255)))
               (and (or (fx= c6 32) (fx= c6 62))
-                   (or (fx= w6m (st-lit "<table")) (fx= w6m (st-lit "<thead")) (fx= w6m (st-lit "<tbody"))))))
-       (let ((w6m (fxand w7 281474976710655)) (gt (if (fx= (fxshr w7 48) 62) 524288 0)))
+                   (or (fx= w5 (st-lit "table")) (fx= w5 (st-lit "thead")) (fx= w5 (st-lit "tbody"))))))
+       (let ((w5 (fxand w7 1099511627775)) (gt (if (fx= (fxand (fxshr w7 40) 255) 62) 524288 0)))
          (fxor (fxshl (fx+ pos 6) 20)
            (fxor gt
-             (cond ((fx= w6m (st-lit "<table")) (fxor (fxshl 14 12) (tg/tag table)))
-                   ((fx= w6m (st-lit "<thead")) (fxor (fxshl 23 12) (tg/tag thead)))
+             (cond ((fx= w5 (st-lit "table")) (fxor (fxshl 14 12) (tg/tag table)))
+                   ((fx= w5 (st-lit "thead")) (fxor (fxshl 23 12) (tg/tag thead)))
                    (t (fxor (fxshl 23 12) (tg/tag tbody))))))))
       (t (let* ((p1 (fx+ pos 1)) (e (st-tag-end-tail s (fx+ p1 1) n)))
            (if (fx> e 0)
@@ -486,28 +486,26 @@
                  0))
              0)))))
 
-  ;; Fast O(1) inline tag resolver on preloaded w7: zero-hash shortcut for `<a>`/`<p>` + 256-slot perfect hash for 2..4B tags;
-  ;; delegates 5+B tags to compact non-inlined st-scan-tag-slow so st-loop stays slim and L1i-hot.
+  ;; Fast O(1) tag resolver on zero-shifted w7 = s[pos+1..pos+8): zero-hash shortcut for `<a>`/`<p>` + 256-slot perfect hash.
   (def- st-scan-tag-pk ((s str) (pos i64) (n i64) (w7 i64) (ht str)) -> i64
     (if (fx= w7 0) (st-scan-tag-slow s pos n 0)
-      (let* ((w6 (fxshr w7 8))
-             (c1 (fxand w6 255))
-             (c2 (fxand (fxshr w7 16) 255))
+      (let* ((c1 (fxand w7 255))
+             (c2 (fxand (fxshr w7 8) 255))
              (is1 (or (fx= c2 32) (fx= c2 62))))
         (cond
           ((and is1 (fx= c1 97)) (fxor (fxshl (fx+ pos 2) 20) (fxor (if (fx= c2 62) 524288 0) (fxor (fxshl 7 12) (tg/tag a)))))
           ((and is1 (fx= c1 112)) (fxor (fxshl (fx+ pos 2) 20) (fxor (if (fx= c2 62) 524288 0) (fxor (fxshl 3 12) (tg/tag p)))))
           (t
-           (let* ((c3 (fxand (fxshr w7 24) 255))
-                  (k (cond (is1 (fxand w6 65535))
-                           ((or (fx= c3 32) (fx= c3 62)) (fxand w6 16777215))
-                           (t (fxand w6 4294967295))))
+           (let* ((c3 (fxand (fxshr w7 16) 255))
+                  (k (cond (is1 (fxand w7 65535))
+                           ((or (fx= c3 32) (fx= c3 62)) (fxand w7 16777215))
+                           (t (fxand w7 4294967295))))
                   (e (bytes-u56-at ht (fxshl (fxand (fxshr (fx* k 88381353) 23) 255) 3))))
              (if (fx= (fxand e 4294967295) k)
                (let ((tl (fxand (fxshr e 32) 7)))
                  (if (fx< tl 4)
                    (fxor (fxshl (fx+ (fx+ pos 1) tl) 20) (fxshr e 35))
-                   (let ((c5 (fxand (fxshr w7 40) 255)))
+                   (let ((c5 (fxand (fxshr w7 32) 255)))
                      (if (or (fx= c5 32) (fx= c5 62))
                        (fxor (fxshl (fx+ pos 5) 20) (fxor (fxshr e 35) (if (fx= c5 62) 524288 0)))
                        (st-scan-tag-slow s pos n w7)))))
@@ -672,6 +670,8 @@
                                        (fxor (fx+ j 5) (if (fx= (fxand amask 1) 0) (fxshl 2 26) 0)))
                                       ((fx= (fxand w7 281474976710655) (st-lit "href=\""))
                                        (fxor (fx+ j 4) (fxshl (if (fx= (fxand amask 4) 0) 2 1) 26)))
+                                      ((fx= (fxand w7 4294967295) (st-lit "id=\""))
+                                       (fxor (fx+ j 2) (if (fx= (fxand amask 16) 0) (fxshl 2 26) 0)))
                                       (t (st-fast-attr-key s j c1 w7 amask)))
                                     -1))
                               (k (if (fx>= pk 0) (fxand pk 67108863) (st-attr-name-end s (fx+ j 1) n))))
@@ -753,15 +753,14 @@
                   ((sb1 !strbuf) (if (fx< uk 0) sb (st-emit-one-fast sb (stcfg-z cfg) s j va vb uk (fx< vr 0) cap))))
              (if (fx= (strbuf-len sb1) 0) sb1 (st-attrs-emit-fast sb1 cfg s (fx+ vb 1) end)))))))
 
-  ;; 5-arg zero-spill close-tag matcher for `</cur-tag>` (O(1) u64 masked compare for len<=7), returning next offset or -1.
-  (def- st-match-close-pos ((cfg StCfg) (s str) (pos i64) (n i64) (cur-tag i64)) -> i64
-    (if (fx<= (fx+ pos 10) n)
-      (let* ((off (fxshl cur-tag 3)) (m (bytes-u64-at (stcfg-cmask cfg) off)))
-        (if (not (u64= m 0))
-          (if (u64= (u64-and (bytes-u64-at s (fx+ pos 2)) m) (bytes-u64-at (stcfg-cu64 cfg) off))
-            (fx+ (fx+ pos 3) (byte (stcfg-clens cfg) cur-tag)) -1)
-          (st-match-close-cold cfg s pos n cur-tag)))
-      (st-match-close-cold cfg s pos n cur-tag)))
+  ;; 5-arg zero-spill close-tag matcher using packed dlen4 in ci bits 16..19 (zero cmask & clens loads for len<=7!).
+  (def- st-match-close-pos ((cfg StCfg) (s str) (pos i64) (n i64) (ci i64)) -> i64
+    (let ((ct (fxand ci 255)) (dlen (fxand (fxshr ci 16) 15)))
+      (if (and (fx<= (fx+ pos 10) n) (fx> dlen 0) (fx<= dlen 8))
+        (let ((m (if (fx= dlen 8) (u64-not 0) (u64- (u64-shl 1 (fxshl dlen 3)) 1))))
+          (if (u64= (u64-and (bytes-u64-at s (fx+ pos 2)) m) (bytes-u64-at (stcfg-cu64 cfg) (fxshl ct 3)))
+            (fx+ (fx+ pos 2) dlen) -1))
+        (st-match-close-cold cfg s pos n ct))))
 
   ;; Cold fallback for close-tag matching when clen > 7 or near EOF (kept out-of-line for tiny L1i footprint).
   (def- st-match-close-cold ((cfg StCfg) (s str) (pos i64) (n i64) (cur-tag i64)) -> i64
@@ -961,7 +960,7 @@
        ((and (fx= ,mode 13) (fx= ,cat 24)) (fxor (fxshl 12 16) ,flags))
        (t (st-end-plan-cold ,mode ,flags ,cat))))
 
-  ;; Packs (sp(0..11), mode(12..15), flags(16..31), ci(32..47)) where ci = tid(0..7)|cat(8..12)|tcls(13..15) into one 48-bit fixnum.
+  ;; Packs (sp(0..11), mode(12..15), flags(16..31), ci(32..51)) where ci = tid(0..7)|cat(8..12)|tcls(13..15)|dlen4(16..19).
   (defmacro st-pack (sp mode flags ci)
     `(fxor ,sp (fxor (fxshl ,mode 12) (fxor (fxshl ,flags 16) (fxshl ,ci 32)))))
 
@@ -1005,14 +1004,12 @@
       (let ((gt (bytes-find-byte-in s (fx+ k 1) lt 62)))
         (ent/html-decode-esc-into-buf (st-flush! sb s run k) s k lt k nil (if (fx< gt 0) 0 1) cap))))
 
-  ;; Fast u64 leaf close-tag matcher reusing cmask/cu64 (loads cmask/cu64 in parallel with text scan, frees w7 early!).
+  ;; Fast u64 leaf close-tag matcher computing mask directly from dlen = fb - pos (zero cmask load!).
   (defmacro st-match-leaf-close! (cfg s k n tid dlen)
-    `(if (and (fx<= (fx+ ,k 10) ,n) (fx= (byte ,s (fx+ ,k 1)) 47))
-       (let* ((ml--off (fxshl ,tid 3))
-              (ml--cm (bytes-u64-at (stcfg-cmask ,cfg) ml--off)))
-         (if (and (not (u64= ml--cm 0))
-                  (u64= (u64-and (bytes-u64-at ,s (fx+ ,k 2)) ml--cm)
-                        (bytes-u64-at (stcfg-cu64 ,cfg) ml--off)))
+    `(if (and (fx<= (fx+ ,k 10) ,n) (fx= (byte ,s (fx+ ,k 1)) 47) (fx<= ,dlen 8))
+       (let ((ml--m (if (fx= ,dlen 8) (u64-not 0) (u64- (u64-shl 1 (fxshl ,dlen 3)) 1))))
+         (if (u64= (u64-and (bytes-u64-at ,s (fx+ ,k 2)) ml--m)
+                   (bytes-u64-at (stcfg-cu64 ,cfg) (fxshl ,tid 3)))
            (fx+ (fx+ ,k 2) ,dlen) -1))
        -1))
 
@@ -1030,8 +1027,7 @@
          (cond
            ((fx= c1 47)
             (let* ((sp (fxand ,st 4095))
-                   (ct (fxand (fxshr ,st 32) 255))
-                   (nx (if (fx> sp 0) (st-match-close-pos ,cfg ,s ,pos ,n ct) -1)))
+                   (nx (if (fx> sp 0) (st-match-close-pos ,cfg ,s ,pos ,n (fxshr ,st 32)) -1)))
               (cond
                 ((fx>= nx 0)
                  (let* ((mode (fxand (fxshr ,st 12) 15))
@@ -1042,7 +1038,7 @@
                      (let* ((sp1 (fx- sp 1))
                             (ci1 (if (fx> sp1 0) (i64-vec-ref ,stk (fx- sp1 1)) 0))
                             (nst (st-pack sp1 (fxshr ep 16) (fxand ep 65535) ci1)))
-                       (if (fx= (fxshr ,st 45) 1)
+                       (if (fx= (fxand (fxshr ,st 45) 7) 1)
                          (st-skip-ws1! ,sb ,stk ,cfg ,s nx ,n ,run ,rem nst)
                          (if (fx> (fx- ,pos ,run) (fx- (stcfg-cap ,cfg) (strbuf-len ,sb))) (res/None)
                            (st-loop (st-flush! ,sb ,s ,run ,pos) ,stk ,cfg ,s nx nx ,rem nst)))))))
@@ -1052,7 +1048,7 @@
                    (st-loop (st-flush! ,sb ,s ,run ,pos) ,stk ,cfg ,s (fx+ ,pos 7) (fx+ ,pos 7) ,rem ,st)))
                 (t (res/None)))))
            ((and (fx>= c1 97) (fx<= c1 122))
-            (let* ((w7 (if (fx<= (fx+ ,pos 7) ,n) (bytes-u56-at ,s ,pos) 0))
+            (let* ((w7 (if (fx<= (fx+ ,pos 8) ,n) (bytes-u56-at ,s (fx+ ,pos 1)) 0))
                    (pk (st-scan-tag-pk ,s ,pos ,n w7 (stcfg-tag-ht ,cfg)))
                    (tid (fxand pk 4095)) (cat (fxand (fxshr pk 12) 127)) (fb (fxshr pk 20)))
               (if (or (fx<= tid 0) (fx>= fb ,n)) (res/None)
@@ -1070,7 +1066,8 @@
                            (as (if (not (fx= (fxand pk 524288) 0)) (fx+ fb 1)
                                  (st-scan-attrs-fast! ,cfg ,s fb ,n alcfg emit))))
                       (if (fx< as 0) (res/None)
-                        (let ((nx0 (fxand as 33554431)) (astat (fxand (fxshr as 25) 3)))
+                        (let ((nx0 (fxand as 33554431)) (astat (fxand (fxshr as 25) 3))
+                              (dlen (fx- fb ,pos)))
                           (cond
                             ((and (not (fx= emit 0)) (fx= astat 0))
                              (if (and (fx= kind 1) (fx< nx0 ,n) (not (fx= (byte ,s nx0) 60))
@@ -1081,27 +1078,27 @@
                                       (ec0 (if (and (fx< k0 ,n) (fx= (byte ,s k0) 38)) (st-id-text-ent! ,s k0 ,n) 0))
                                       (k (if (fx> ec0 0) (st-text-stop ,s (fx+ k0 ec0) ,n) k0)))
                                  (if (and (fx< k ,n) (fx= (byte ,s k) 60))
-                                   (let ((clx (st-match-leaf-close! ,cfg ,s k ,n tid (fx- fb ,pos))))
+                                   (let ((clx (st-match-leaf-close! ,cfg ,s k ,n tid dlen)))
                                      (if (fx>= clx 0)
                                        (let* ((clr (and (fx= (fxand nf 1) 1) (or (fx> ec0 0) (not (tok/tok-ws-only? ,s nx0 k)))))
                                               (st0 (if (fx= cat 25)
                                                      (st-pack sp 13 (if clr (fxand nf -2) nf) (fxshr ,st 32))
                                                      (if (or (fx= cat 5) (fx= cat 13) clr) (fxand ,st -65537) ,st))))
                                          (st-loop ,sb ,stk ,cfg ,s clx ,run (fx- ,rem 2) st0))
-                                       (let ((ci (fxor tid (fxor (fxshl cat 8) (fxshl tcls 13))))
+                                       (let ((ci (fxor tid (fxor (fxshl cat 8) (fxor (fxshl tcls 13) (fxshl (if (fx<= dlen 8) dlen 15) 16)))))
                                              (nf1 (if (and (fx= (fxand nf 1) 1) (or (fx> ec0 0) (not (tok/tok-ws-only? ,s nx0 k)))) (fxand nf -2) nf)))
                                          (st-loop ,sb (i64-vec-set ,stk sp ci) ,cfg ,s k ,run (fx- ,rem 2) (st-pack (fx+ sp 1) nm nf1 ci)))))
-                                   (let ((ci (fxor tid (fxor (fxshl cat 8) (fxshl tcls 13))))
+                                   (let ((ci (fxor tid (fxor (fxshl cat 8) (fxor (fxshl tcls 13) (fxshl (if (fx<= dlen 8) dlen 15) 16)))))
                                          (nf1 (if (fx> ec0 0) (fxand nf -2) nf)))
                                      (st-loop ,sb (i64-vec-set ,stk sp ci) ,cfg ,s k ,run (fx- ,rem 1) (st-pack (fx+ sp 1) nm nf1 ci)))))
-                               (let* ((ci (fxor tid (fxor (fxshl cat 8) (fxshl tcls 13))))
+                               (let* ((ci (fxor tid (fxor (fxshl cat 8) (fxor (fxshl tcls 13) (fxshl (if (fx<= dlen 8) dlen 15) 16)))))
                                       ((stk1 !i64-vec) (if (fx= kind 1) (i64-vec-set ,stk sp ci) ,stk))
                                       (nst (st-pack (if (fx= kind 1) (fx+ sp 1) sp) nm nf (if (fx= kind 1) ci (fxshr ,st 32)))))
                                  (st-loop ,sb stk1 ,cfg ,s nx0 ,run (fx- ,rem 1) nst))))
                             (t
                              (let ((nx (if (fx= kind 4) (st-cold-raw-end ,s nx0 ,n cat tid) nx0)))
                                (if (fx< nx 0) (res/None)
-                                 (let* ((ci (fxor tid (fxor (fxshl cat 8) (fxshl tcls 13))))
+                                 (let* ((ci (fxor tid (fxor (fxshl cat 8) (fxor (fxshl tcls 13) (fxshl (if (fx<= dlen 8) dlen 15) 16)))))
                                         ((stk1 !i64-vec) (if (fx= kind 1) (i64-vec-set ,stk sp ci) ,stk))
                                         (nst (st-pack (if (fx= kind 1) (fx+ sp 1) sp) nm nf (if (fx= kind 1) ci (fxshr ,st 32))))
                                         (rm1 (cond ((fx= kind 3) ,rem) ((fx= kind 4) (fx- ,rem 2)) (t (fx- ,rem 1))))
@@ -1201,7 +1198,7 @@
                        (alcfg (fxor (compute-amask (sanitizeopts-attrs o))
                                     (fxor (fxshl smask 14) (fxor (fxshl la7 26) (fxshl dlim-c 34)))))
                        (cfg (make-stcfg n z cls (tg/html-close-len-table) (tg/html-close-u64-table)
-                                        (tg/html-close-mask-tid7) (tg/html-tag-fast-ht) alcfg cap)))
+                                        (tg/html-tag-fast-ht) alcfg cap)))
                   (st-loop (strbuf-new init-cap) (i64-vec-make (fx+ dlim-c 4) 0) cfg s 0 0
                            (fx- (h/htmllimits-nodes lim) 3) (st-pack 0 6 1 0))))))))))
 

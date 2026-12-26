@@ -546,19 +546,21 @@
       (let ((j (bytes-find-byte-in s i n 60)))
         (if (fx< j 0) acc (count-lt-swar s (fx+ j 1) n (fx+ acc 1) lim)))))
 
-  ;; 8-window `<` density sampler (8 x 128 B = 1 KiB) for arena sizing on inputs > 16 KiB.
-  (def- sample-lt-8 ((s str) (n i64) (k i64) (tot i64)) -> i64
-    (if (fx>= k 8) (fx/ (fx* tot n) 1024)
-      (let ((off (fx/ (fx* k (fx- n 128)) 7)))
-        (sample-lt-8 s n (fx+ k 1) (fx+ tot (count-lt-swar s off (fx+ off 128) 0 128))))))
+  ;; Stratified midpoint interior `<` density sampler (8x128 B = 1 KiB for 16..64 KiB; 32x256 B = 8 KiB for > 64 KiB).
+  (def- sample-lt-mid ((s str) (n i64) (k i64) (nw i64) (w i64) (tot i64)) -> i64
+    (if (fx>= k nw) (fx/ (fx* tot n) (fx* nw w))
+      (let ((off (fx/ (fx* (fx+ (fxshl k 1) 1) (fx- n w)) (fxshl nw 1))))
+        (sample-lt-mid s n (fx+ k 1) nw w (fx+ tot (count-lt-swar s off (fx+ off w) 0 w))))))
 
-  ;; Arena words for an n-byte input: exact SWAR `<` count for <= 16 KiB or when the 8-window sample implies > 1 word/byte.
+  ;; Arena words for an n-byte input: exact SWAR `<` count for <= 16 KiB or when the interior sample implies > 3/8 word/byte.
   (def- tok-arena-estimate ((s str) (max-nodes i64) (per i64)) -> i64
     (let* ((n (len s))
            (cap-tags (if (fx< max-nodes 2000000) (fx+ max-nodes 64) 2000000))
            (max-w (fx* cap-tags 28))
-           (ts (if (fx<= n 16384) (count-lt-swar s 0 n 0 cap-tags) (sample-lt-8 s n 0 0)))
-           (tags0 (if (and (fx> n 16384) (fx> (fx* ts per) n)) (count-lt-swar s 0 n 0 cap-tags) ts))
+           (ts (cond ((fx<= n 16384) (count-lt-swar s 0 n 0 cap-tags))
+                     ((fx<= n 65536) (sample-lt-mid s n 0 8 128 0))
+                     (t (let ((e (sample-lt-mid s n 0 32 256 0))) (fx+ e (fxshr e 5))))))
+           (tags0 (if (and (fx> n 16384) (fx> (fx* ts per) (fxshr (fx* n 3) 3))) (count-lt-swar s 0 n 0 cap-tags) ts))
            (tags (if (fx> tags0 cap-tags) cap-tags tags0))
            (a0 (fx* tags per))
            (a (if (fx> a0 max-w) max-w a0))
@@ -566,11 +568,11 @@
            (b (if (fx> b0 max-w) max-w b0)))
       (if (fx> a b) a b)))
 
-  ;; True when all bytes of s[i..b) are HTML ASCII whitespace (inline <= 32 fast reject, zero LUT call overhead).
+  ;; True when all bytes of s[i..b) are HTML ASCII whitespace (branchless bitmask for 9/10/12/13/32, zero LUT call).
   (def- tok-ws-only? ((s str) (i i64) (b i64)) -> bool
     (if (fx>= i b) t
       (let ((c (byte s i)))
-        (and (fx<= c 32) (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13) (fx= c 12))
+        (and (fx<= c 32) (not (fx= (fxand (fxshr 4294981120 c) 1) 0))
              (tok-ws-only? s (fx+ i 1) b)))))
 
   ;; True when the bytes at lt start a token that flushes pending table character tokens.
