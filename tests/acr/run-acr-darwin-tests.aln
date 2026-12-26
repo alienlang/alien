@@ -87,7 +87,7 @@
            (equal name "t27_large_frame_stack_guard"))
        (list (cons "ALIEN_ACR_STACK_KB" "64")))
       ((equal name "t09_work_stealing") (list (cons "ALIEN_ACR_WORK_STEAL" "1")))
-      ((equal name "t42_acr_sessions") (list (cons "ALIEN_ACR_MAX_LIVE" "256")))
+      ((equal name "t42_acr_sessions") (list (cons "ALIEN_ACR_MAX_LIVE" "256") (cons "ALIEN_ACR_MAX_MBOX" "4")))
       ((equal name "t56_acr_io_uring_reactor") (list (cons "ALIEN_ACR_IO_URING" "0")))
       ((equal name "t61_acr_darwin_kqueue")
        (list (cons "ALIEN_ACR_REACTORS" "4") (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "2")))
