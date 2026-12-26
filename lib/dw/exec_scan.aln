@@ -849,73 +849,59 @@
       (t (let ((rem (drop-proven-conjuncts sc (c/dwstripe-zones st) (p/dw-pred-split-and pred) nil)))
            (if (null rem) nil (p/dw-pred-join-and (sort-conjuncts rem nil)))))))
 
-  ;; Build boolean dictionary-code LUT u8-vec for ChunkStrDict prefix matching (Q5 fast path!).
+  ;; Build boolean dictionary-code LUT u8-vec for ChunkStrDict prefix matching (Q5 fast path, writes 1 only on match).
   (def- build-dict-pfx-lut ((dict (pvec str)) (pfx str) (out !u8-vec) (i i64) (n i64)) -> u8-vec
-    (if (fx>= i n)
-      out
-      (let ((ok (if (s/dw-str-starts-with (pvec-ref dict i) pfx) 1 0)))
-        (build-dict-pfx-lut dict pfx (u8-vec-set out i ok) (fx+ i 1) n))))
+    (cond ((fx>= i n) out)
+          ((s/dw-str-starts-with (pvec-ref dict i) pfx) (build-dict-pfx-lut dict pfx (u8-vec-set out i 1) (fx+ i 1) n))
+          (t (build-dict-pfx-lut dict pfx out (fx+ i 1) n))))
 
-  ;; Build boolean dictionary-code LUT u8-vec for arbitrary LIKE pattern on ChunkStrDict.
+  ;; Build boolean dictionary-code LUT u8-vec for arbitrary LIKE pattern on ChunkStrDict (writes 1 only on match).
   (def- build-dict-like-lut ((dict (pvec str)) (pat str) (esc i64) (out !u8-vec) (i i64) (n i64)) -> u8-vec
-    (if (fx>= i n)
-      out
-      (let ((ok (if (dw-like-match (pvec-ref dict i) pat esc) 1 0)))
-        (build-dict-like-lut dict pat esc (u8-vec-set out i ok) (fx+ i 1) n))))
+    (cond ((fx>= i n) out)
+          ((dw-like-match (pvec-ref dict i) pat esc) (build-dict-like-lut dict pat esc (u8-vec-set out i 1) (fx+ i 1) n))
+          (t (build-dict-like-lut dict pat esc out (fx+ i 1) n))))
 
-  ;; Build boolean dictionary-code LUT u8-vec for string comparison op vs literal k.
+  ;; Build boolean dictionary-code LUT u8-vec for string comparison op vs literal k (writes 1 only on match).
   (def- build-dict-cmp-lut ((dict (pvec str)) (op p/DwCmpOp) (k str) (out !u8-vec) (i i64) (n i64)) -> u8-vec
-    (if (fx>= i n)
-      out
+    (if (fx>= i n) out
       (let* ((cm (s/dw-str-cmp (pvec-ref dict i) k))
-             (ok (if (match op
-                       (p/CmpEq (fx= cm 0))
-                       (p/CmpNe (not (fx= cm 0)))
-                       (p/CmpLt (fx< cm 0))
-                       (p/CmpLe (fx<= cm 0))
-                       (p/CmpGt (fx> cm 0))
-                       (p/CmpGe (fx>= cm 0)))
-                   1 0)))
-        (build-dict-cmp-lut dict op k (u8-vec-set out i ok) (fx+ i 1) n))))
+             (ok (match op (p/CmpEq (fx= cm 0)) (p/CmpNe (not (fx= cm 0))) (p/CmpLt (fx< cm 0))
+                           (p/CmpLe (fx<= cm 0)) (p/CmpGt (fx> cm 0)) (p/CmpGe (fx>= cm 0)))))
+        (build-dict-cmp-lut dict op k (if ok (u8-vec-set out i 1) out) (fx+ i 1) n))))
 
-  ;; Non-null fast dict-LUT SelVec filter loop.
-  (def- filter-dict-lut-nn ((codes i32-vec) (lut u8-vec)
-                            (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len)
-      (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx= (u8-vec-ref lut (i32-vec-ref codes r)) 1)
-          (filter-dict-lut-nn codes lut in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-dict-lut-nn codes lut in-idx in-len (fx+ i 1) out o)))))
+  ;; Non-null branchless dict-LUT SelVec filter loop (1 latch, 0 branch mispredictions!).
+  (def- filter-dict-lut-nn ((codes i32-vec) (lut u8-vec) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i in-len) (c/make-dwselvec out o)
+      (let* ((r (i32-vec-ref in-idx i)) (ok (u8-vec-ref lut (i32-vec-ref codes r))))
+        (filter-dict-lut-nn codes lut in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o ok)))))
+
+  ;; Direct 0..nr branchless dict-LUT filter (zero dw-sel-all allocation, 0 branch mispredictions!).
+  (def- filter-all-dict-lut-nn ((codes i32-vec) (lut u8-vec) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i n) (c/make-dwselvec out o)
+      (let ((ok (u8-vec-ref lut (i32-vec-ref codes i))))
+        (filter-all-dict-lut-nn codes lut (fx+ i 1) n (i32-vec-set out o i) (fx+ o ok)))))
 
   ;; Filter active SelVec indices through a dictionary-code boolean LUT.
-  (def- filter-dict-lut-loop ((codes i32-vec) (val (? i64-vec)) (lut u8-vec)
-                              (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+  (def- filter-dict-lut-loop ((codes i32-vec) (val (? i64-vec)) (lut u8-vec) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
     (cond
       ((null val) (filter-dict-lut-nn codes lut in-idx in-len i out o))
       ((fx>= i in-len) (c/make-dwselvec out o))
-      (t
-       (let ((r (i32-vec-ref in-idx i)))
-         (if (and (c/dw-valid-get val r) (fx= (u8-vec-ref lut (i32-vec-ref codes r)) 1))
-           (filter-dict-lut-loop codes val lut in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-           (filter-dict-lut-loop codes val lut in-idx in-len (fx+ i 1) out o))))))
+      (t (let ((r (i32-vec-ref in-idx i)))
+           (if (and (c/dw-valid-get val r) (fx= (u8-vec-ref lut (i32-vec-ref codes r)) 1))
+             (filter-dict-lut-loop codes val lut in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+             (filter-dict-lut-loop codes val lut in-idx in-len (fx+ i 1) out o))))))
 
   ;; Fast vectorized ChunkStrDict general LIKE filter using per-chunk dict LUT.
   (def dw-filter-str-dict-like ((col c/DwColChunk) (pat str) (esc i64) (sel c/DwSelVec)) -> c/DwSelVec
     (match col
       ((c/ChunkStrDict codes dict val)
-       (let* ((dlen (pvec-len dict))
-              (lut (build-dict-like-lut dict pat esc (u8-vec-make dlen 0) 0 dlen))
-              (n (c/dwselvec-len sel)))
+       (let* ((dlen (pvec-len dict)) (lut (build-dict-like-lut dict pat esc (u8-vec-make dlen 0) 0 dlen)) (n (c/dwselvec-len sel)))
          (filter-dict-lut-loop codes val lut (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
       (_ sel)))
 
   ;; Fast vectorized ChunkStrDict string comparison filter via dict LUT.
-  (def- filter-str-dict-cmp ((codes i32-vec) (dict (pvec str)) (val (? i64-vec))
-                             (op p/DwCmpOp) (k str) (sel c/DwSelVec)) -> c/DwSelVec
-    (let* ((dlen (pvec-len dict))
-           (lut (build-dict-cmp-lut dict op k (u8-vec-make dlen 0) 0 dlen))
-           (n (c/dwselvec-len sel)))
+  (def- filter-str-dict-cmp ((codes i32-vec) (dict (pvec str)) (val (? i64-vec)) (op p/DwCmpOp) (k str) (sel c/DwSelVec)) -> c/DwSelVec
+    (let* ((dlen (pvec-len dict)) (lut (build-dict-cmp-lut dict op k (u8-vec-make dlen 0) 0 dlen)) (n (c/dwselvec-len sel)))
       (filter-dict-lut-loop codes val lut (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
 
   ;; Direct zero-allocation substring match on flat ChunkStrView buffer bs[s0..s1).
@@ -1092,8 +1078,7 @@
   ;; Fast non-null i64 BETWEEN loop over active SelVec.
   (def- filter-i64-between-nn ((d i64-vec) (lo i64) (hi i64)
                                (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len)
-      (c/make-dwselvec out o)
+    (if (fx>= i in-len) (c/make-dwselvec out o)
       (let* ((r (i32-vec-ref in-idx i)) (x (i64-vec-ref d r)))
         (if (and (fx>= x lo) (fx<= x hi))
           (filter-i64-between-nn d lo hi in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
@@ -1449,9 +1434,7 @@
        (filter-all-i32-colcmp-nn da db op (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1)))
       (t (filter-all-i32-colcmp-nn da db op (fx+ i 1) n out o))))
 
-  (def- simple-col-lit-pred-p ((pr p/DwPred)) -> bool
-    (match pr ((p/PredCmp _ (p/ExprCol _) (p/ExprLit _)) t) (_ nil)))
-
+  (def- simple-col-lit-pred-p ((pr p/DwPred)) -> bool (match pr ((p/PredCmp _ (p/ExprCol _) (p/ExprLit _)) t) (_ nil)))
   (def-filter-all-nn filter-all-i64-ge-nn i64-vec i64 i64-vec-ref (fx>= x k))
   (def-filter-all-nn filter-all-i64-le-nn i64-vec i64 i64-vec-ref (fx<= x k))
   (def-filter-all-nn filter-all-i64-eq-nn i64-vec i64 i64-vec-ref (fx= x k))
@@ -1507,24 +1490,16 @@
            (match (pvec-ref cols col-idx)
              ((c/ChunkI32 d val)
               (if (null val)
-                (match lit
-                  ((s/DwValI32 k)
-                   (match op
-                     (p/CmpEq (res/Ok (filter-all-i32-eq-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                     (p/CmpNe (res/Ok (filter-all-i32-ne-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                     (p/CmpLt (res/Ok (filter-all-i32-lt-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                     (p/CmpLe (res/Ok (filter-all-i32-le-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                     (p/CmpGt (res/Ok (filter-all-i32-gt-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                     (p/CmpGe (res/Ok (filter-all-i32-ge-nn d k 0 nr (i32-vec-make nr 0) 0)))))
-                  ((s/DwValI64 k)
-                   (match op
-                     (p/CmpEq (res/Ok (filter-all-i32-eq-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                     (p/CmpNe (res/Ok (filter-all-i32-ne-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                     (p/CmpLt (res/Ok (filter-all-i32-lt-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                     (p/CmpLe (res/Ok (filter-all-i32-le-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                     (p/CmpGt (res/Ok (filter-all-i32-gt-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                     (p/CmpGe (res/Ok (filter-all-i32-ge-nn d k 0 nr (i32-vec-make nr 0) 0)))))
-                  (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
+                (let ((k (match lit ((s/DwValI32 x) x) ((s/DwValI64 x) x) (_ -999999999999))))
+                  (if (fx= k -999999999999)
+                    (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))
+                    (res/Ok (match op
+                              (p/CmpEq (filter-all-i32-eq-nn d k 0 nr (i32-vec-make nr 0) 0))
+                              (p/CmpNe (filter-all-i32-ne-nn d k 0 nr (i32-vec-make nr 0) 0))
+                              (p/CmpLt (filter-all-i32-lt-nn d k 0 nr (i32-vec-make nr 0) 0))
+                              (p/CmpLe (filter-all-i32-le-nn d k 0 nr (i32-vec-make nr 0) 0))
+                              (p/CmpGt (filter-all-i32-gt-nn d k 0 nr (i32-vec-make nr 0) 0))
+                              (p/CmpGe (filter-all-i32-ge-nn d k 0 nr (i32-vec-make nr 0) 0))))))
                 (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
              ((c/ChunkI64 d val)
               (if (and (null val) (raw-int-col-p sc col-idx))
@@ -1548,6 +1523,18 @@
                        (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
                      (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
                   (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
+                (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
+             (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
+           (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
+        ((p/PredLike col-idx pat esc)
+         (if (col-ok-p cols col-idx)
+           (match (pvec-ref cols col-idx)
+             ((c/ChunkStrDict codes dict val)
+              (if (null val)
+                (let* ((pfx (dw-like-literal-prefix pat esc)) (dl (pvec-len dict))
+                       (lut (if (not (null pfx)) (build-dict-pfx-lut dict pfx (u8-vec-make dl 0) 0 dl)
+                              (build-dict-like-lut dict pat esc (u8-vec-make dl 0) 0 dl))))
+                  (res/Ok (filter-all-dict-lut-nn codes lut 0 nr (i32-vec-make nr 0) 0)))
                 (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
              (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
            (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))

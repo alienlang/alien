@@ -360,7 +360,7 @@
                ((a2 !f64-vec) (f64-vec-set a1 (fx+ p0 1) (f64+ (f64-vec-ref a1 (fx+ p0 1)) (f64-vec-ref amtv i))))
                ((a3 !f64-vec) (f64-vec-set a2 p1 (f64+ (f64-vec-ref a2 p1) 1.0)))
                ((a4 !f64-vec) (f64-vec-set a3 (fx+ p1 1) (f64+ (f64-vec-ref a3 (fx+ p1 1)) (f64-vec-ref amtv (fx+ i 1))))))
-          (q4-dense-leaf-u8-2 lut uidv amtv (fx+ i 2) n2 sc0 a4)))))
+          (q4-dense-leaf-u8-2 lut uidv amtv (fx+ i 2) n2 sc a4)))))
 
   ;; Pure PTW-eligible branchless-seg PerfectHashJoin leaf for null-free boundary chunks (checks ts >= t0).
   (def- q4-dense-leaf-u8-ts ((lut u8-vec) (tsv i64-vec) (uidv i64-vec) (amtv f64-vec)
