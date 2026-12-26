@@ -1714,8 +1714,9 @@
     (let ((clear (if (eq (car ins) 'tbz) taken (not taken))))
       (xav-sd-refine st (nth 1 ins) (if clear "ge" "l") 0))))
 
-;; Leave the function with state `st`: outside a calling context no caller-saved register may hold a static-derived
-;; value (any of them reaches the external caller), and a frame address into the caller's frame escapes it.
+;; Outside a known calling context, check every caller-saved GPR, including declared return lanes: the compiler
+;; preserves the result registers, but none may carry a static-derived value to an external caller. Inside a known
+;; calling context the exit state, including return-lane provenance, flows back into the caller's analysis.
 (def- xav-sd-exit ((st vec) (ctx vec) (g vec) (w vec)) -> vec
   (let* ((x64 (at g 3)) (cs (if x64 (xav-sd-x64-csave) (xav-sd-a64-csave)))
          (bad (if (at g 9) -1 (xav-sd-first-st st cs 0)))

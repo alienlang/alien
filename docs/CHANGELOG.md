@@ -80,6 +80,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   unmap memory every time.
 - Added native Lean proofs for SwissTable control/key/value offset safety and exact six-bit privacy purpose
   admission, without replacing any existing boxed obligations.
+- Fixed a Typed Alien-S miscompile in modules with static data. The step that clears static addresses before a return
+  also zeroed the second integer result of `(values ...)` functions (`rdx` on x86-64, `x1` on AArch64) at `-O1`, `-O2`
+  and `-Os`. On AArch64, functions that return only `f32` or `f64` could also leave a static address in `x0`; they now
+  clear it. Missing, unknown or unpaired return metadata is now an internal compiler error.
 - **Smaller compiler ELF data:** Pack compiler-host exports into 12-byte records and materialize unreferenced closures in a sparse, lock-free cache on x86-64 and AArch64.
 - The [Win64 ACR COFF suite](../tests/multi_target/platforms/win64_acr_coff_test.aln) now verifies the complete runtime
   AIR before tree shaking, checks slab release operands and old-space mapping, and tests rejection of missing rewrite

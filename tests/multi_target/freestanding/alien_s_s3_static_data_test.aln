@@ -28,6 +28,8 @@
 ;;;   9. Forged ELF64/Mach-O64 staged objects (ISA-gated relocation types, SHT_REL, site bytes, section flags and
 ;;;      allowlist, undeclared symbols, table bounds, Mach-O load-command/section/relocation hardening) and verifier
 ;;;      timing benchmarks (800 compare arms in a loop, 16,000 statics).
+;;;  10. Return scrub in static-bearing multi-value and FP-only leaves: exact live results at -O1/-O2/-Os on x86-64 and
+;;;      (under qemu) AArch64, and internal compiler errors for missing, unknown, or unpaired leaf return metadata.
 
 (import sh :as sh)
 (import str :as s)
@@ -1476,17 +1478,217 @@
     (s3-r7-pair alien irv wd "l1" l1 "aarch64-none" "-Os" " 1024 8 " " 1023 8 " "is not provably inside [0, 1023)")
     t))
 
+;; Static-bearing multi-value return `(values ...)` + FP-only return scrub regression source:
+;; covers x86-64 `rdx` slice-base + 2nd GPR return lane (`three`/`drive3`), AArch64 `x1` slice-base + 2nd GPR return
+;; lane (`two_a64`/`drive2`), static-slice callers (`drive3_st`/`drive2_st`), exported C-ABI `(values i64 i64)` (`exp_mv`,
+;; and `exp_direct`, which `-Os` cannot inline, so its own epilogue is tested at every level on both targets),
+;; mixed `(values i64 f64)`, 2-FP `(values f64 f64)`, and 0-arg `f64` static load (`read_fp0`, scrubbing `x0`/`rax`).
+(def- s3-src-mv-scrub () -> str
+  (cat
+    "(static-i64 bias 5)\n"
+    "(static-data sbuf (array u8 16) (3 1 4 1 5 9 2 6 5 3 5 8 9 7 9 3))\n"
+    "(static-data fvals (array f64 4) (1.5 2.5 3.5 4.5))\n"
+    "(def- three ((n i64) (m i64) (q (slice u8))) -> (values i64 i64)\n"
+    "  (let ((b i64 (len q))) (return (values (+ n m) (+ b n)))))\n"
+    "(def drive3 ((n i64) (m i64) (q (slice u8))) -> i64\n"
+    "  (let-mv ((x i64) (y i64)) (call-leaf three n m q) (return (+ (* x 1000) y))))\n"
+    "(def- three_rd ((n i64) (m i64) (q (slice u8))) -> (values i64 i64)\n"
+    "  (let* ((b i64 (len q)) (v i64 (if (> b 0) (at q 0) 0))) (return (values (+ n m) (+ (+ b n) v)))))\n"
+    "(def drive3_st ((n i64) (m i64)) -> i64\n"
+    "  (let-mv ((x i64) (y i64)) (call-leaf three_rd n m sbuf) (return (+ (* x 1000) y))))\n"
+    "(def- two_a64 ((n i64) (q (slice u8))) -> (values i64 i64)\n"
+    "  (let ((b i64 (len q))) (return (values (+ n 1) (+ b n)))))\n"
+    "(def drive2 ((n i64) (q (slice u8))) -> i64\n"
+    "  (let-mv ((x i64) (y i64)) (call-leaf two_a64 n q) (return (+ (* x 1000) y))))\n"
+    "(def- two_a64_rd ((n i64) (q (slice u8))) -> (values i64 i64)\n"
+    "  (let* ((b i64 (len q)) (v i64 (if (> b 0) (at q 0) 0))) (return (values (+ n 1) (+ (+ b n) v)))))\n"
+    "(def drive2_st ((n i64)) -> i64\n"
+    "  (let-mv ((x i64) (y i64)) (call-leaf two_a64_rd n sbuf) (return (+ (* x 1000) y))))\n"
+    "(def exp_mv ((n i64) (m i64) (q (slice u8))) -> (values i64 i64)\n"
+    "  (let-mv ((x i64) (y i64)) (call-leaf three n m q) (return (values (+ x (static-get bias)) (+ y (at sbuf 2))))))\n"
+    "(def exp_direct ((n i64) (m i64) (q (slice u8))) -> (values i64 i64)\n"
+    "  (let ((b i64 (len q))) (return (values (+ (+ n m) (static-get bias)) (+ b n)))))\n"
+    "(def- mix_fp ((n i64) (m i64) (q (slice u8))) -> (values i64 f64)\n"
+    "  (let ((b i64 (len q))) (return (values (+ (+ n m) b) (load-f64 fvals 1)))))\n"
+    "(def drive_mix_fp ((n i64) (m i64) (q (slice u8))) -> i64\n"
+    "  (let-mv ((x i64) (d f64)) (call-leaf mix_fp n m q) (return (+ (* x 10) (f64->i64 (f64* d 4.0))))))\n"
+    "(def- pair_fp ((i i64) (q (slice u8))) -> (values f64 f64)\n"
+    "  (let ((b i64 (len q))) (return (values (load-f64 fvals i) (load-f64 fvals (if (< b 4) b 0))))))\n"
+    "(def drive_pair_fp ((i i64) (q (slice u8))) -> i64\n"
+    "  (let-mv ((a f64) (b f64)) (call-leaf pair_fp i q) (return (f64->i64 (f64* (f64+ a b) 2.0)))))\n"
+    "(def read_fp0 () -> f64 (return (load-f64 fvals 0)))\n"))
+
+;; C driver checking exact results of every leaf above. One `check` body serves both targets, so x86-64 and AArch64 must
+;; return the same values; `-DMV_RAW` swaps libc for a raw AArch64 Linux `_start`. The exit code names the failed check.
+(def- s3-c-mv-scrub () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "typedef struct { int64_t a; int64_t b; } pair_t;\n"
+    "int64_t drive3(int64_t, int64_t, const uint8_t *, int64_t);\n"
+    "int64_t drive3_st(int64_t, int64_t);\n"
+    "int64_t drive2(int64_t, const uint8_t *, int64_t);\n"
+    "int64_t drive2_st(int64_t);\n"
+    "pair_t exp_mv(int64_t, int64_t, const uint8_t *, int64_t);\n"
+    "pair_t exp_direct(int64_t, int64_t, const uint8_t *, int64_t);\n"
+    "int64_t drive_mix_fp(int64_t, int64_t, const uint8_t *, int64_t);\n"
+    "int64_t drive_pair_fp(int64_t, const uint8_t *, int64_t);\n"
+    "double read_fp0(void);\n"
+    "static uint8_t buf[16];\n"
+    "static int check(void) {\n"
+    "  if (drive3(7, 5, buf, 16) != 12023) return 1;\n"
+    "  if (drive3_st(7, 5) != 12026) return 2;\n"
+    "  if (drive2(7, buf, 16) != 8023) return 3;\n"
+    "  if (drive2_st(7) != 8026) return 4;\n"
+    "  pair_t p = exp_mv(7, 5, buf, 16);\n"
+    "  if (p.a != 17 || p.b != 27) return 5;\n"
+    "  if (drive_mix_fp(7, 5, buf, 16) != 290) return 6;\n"
+    "  if (drive_pair_fp(2, buf, 3) != 16) return 7;\n"
+    "  if (read_fp0() != 1.5) return 8;\n"
+    "  p = exp_direct(7, 5, buf, 16);\n"
+    "  if (p.a != 17 || p.b != 23) return 9;\n"
+    "  return 0;\n"
+    "}\n"
+    "#ifdef MV_RAW\n"
+    "static long sc(long n, long a, const char *b, long c) {\n"
+    "  register long x8 __asm__(\"x8\") = n; register long x0 __asm__(\"x0\") = a;\n"
+    "  register const char *x1 __asm__(\"x1\") = b; register long x2 __asm__(\"x2\") = c;\n"
+    "  __asm__ volatile(\"svc 0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2) : \"memory\"); return x0;\n"
+    "}\n"
+    "void _start(void) { int r = check(); if (!r) sc(64, 1, \"MV-SCRUB-OK\\n\", 12); sc(94, r, 0, 0); for (;;) {} }\n"
+    "#else\n"
+    "#include <stdio.h>\n"
+    "int main(void) { int r = check(); if (!r) puts(\"MV-SCRUB-OK\"); return r; }\n"
+    "#endif\n"))
+
+;; Slice the instructions for the leaf with this exact entry label (empty if absent).
+(def- s3-mv-leaf-ir ((txt str) (label str)) -> str
+  (let ((i (string-find txt (cat "\n" label "\n") 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find txt "\n)" (fx+ i 1))))
+        (if (fx< j 0) "" (sub txt i j))))))
+
+;; Link and run the x86-64 module natively, requiring every exact result.
+(def- s3-mv-live-x64 ((cc (? str)) (wd str) (csrc str) (opt str)) -> bool (!io !exec)
+  (let ((nm (cat "mv-scrub x86-64 " opt)) (exe (cat wd "/mv_run_x64_" opt)))
+    (cond
+      ((not (equal (at (sys-exec '("uname" "-sm") "") 1) "Linux x86_64\n"))
+       (s3-skip (cat nm " live run: Linux x86-64 host required")))
+      ((null cc) (s3-skip (cat nm " live run: C compiler not found")))
+      (t
+       (s3-ok (cat nm " link") (list cc "-O0" csrc (cat wd "/mv_x64_" opt ".o") "-o" exe))
+       (s3-check (cat nm " exact live result (drive3==12023 + all mv/fp checks)")
+         (equal (s3-ok (cat nm " execute") (list exe)) "MV-SCRUB-OK\n"))))))
+
+;; Link and run the AArch64 module under qemu-aarch64, requiring the same exact results as x86-64.
+(def- s3-mv-live-a64 ((clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (csrc str) (opt str)) -> bool (!io !exec)
+  (let ((nm (cat "mv-scrub aarch64 " opt)) (ho (cat wd "/mv_run_a64_" opt ".o")) (exe (cat wd "/mv_run_a64_" opt)))
+    (cond
+      ((null clang) (s3-skip (cat nm " qemu run: clang not found")))
+      ((null lld) (s3-skip (cat nm " qemu run: ld.lld not found")))
+      ((null qemu) (s3-skip (cat nm " qemu run: qemu-aarch64 not found")))
+      (t
+       (s3-ok (cat nm " harness compile")
+         (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-pic" "-DMV_RAW" "-c" csrc "-o" ho))
+       (s3-ok (cat nm " link") (list lld "-static" "-e" "_start" ho (cat wd "/mv_a64_" opt ".o") "-o" exe))
+       (s3-check (cat nm " exact qemu result (drive2==8023 + all mv/fp checks)")
+         (equal (s3-ok (cat nm " qemu execute") (list qemu exe)) "MV-SCRUB-OK\n"))))))
+
+;; Compile and verify the multi-value static module at one opt level on both targets, then run each object.
+(def- s3-mv-scrub-one ((alien str) (cc (? str)) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (src str) (csrc str) (opt str))
+  -> bool (!io !fs !exec)
+  (let* ((xobj (cat wd "/mv_x64_" opt ".o")) (xmir (cat wd "/mv_x64_" opt ".mir"))
+         (aobj (cat wd "/mv_a64_" opt ".o")) (amir (cat wd "/mv_a64_" opt ".mir")))
+    (s3-ok (cat "mv-scrub x86-64-linux " opt " --verify-ir")
+      (list alien "--alien-s" "--target" "x86-64-linux" "--allow-static-mut" "--allow-fp-simd" opt "--verify-ir"
+            "--file" src "--out-obj" xobj "--emit-mir" xmir))
+    (s3-ok (cat "mv-scrub aarch64-linux " opt " --verify-ir")
+      (list alien "--alien-s" "--target" "aarch64-linux" "--allow-static-mut" "--allow-fp-simd" opt "--verify-ir"
+            "--file" src "--out-obj" aobj "--emit-mir" amir))
+    (let ((xthree (s3-mv-leaf-ir (read-file xmir) "(0 \"xfn:three\")"))
+          (atwo (s3-mv-leaf-ir (read-file amir) "(lbl \"two_a64\")")))
+      ;; MIR diagnostics; the live runs below check the values. -Os may inline the private leaves, so only -O1/-O2 must
+      ;; emit them.
+      (s3-check (cat "mv-scrub x86-64 " opt ": xfn:three preserves rdx if emitted")
+        (and (or (equal opt "-Os") (fx> (len xthree) 0)) (not (s/contains xthree "(163 2 2)"))))
+      (s3-check (cat "mv-scrub aarch64 " opt ": two_a64 preserves x1 if emitted")
+        (and (or (equal opt "-Os") (fx> (len atwo) 0)) (not (s/contains atwo "(movz 1 0 0)")))))
+    (s3-mv-live-x64 cc wd csrc opt)
+    (s3-mv-live-a64 clang lld qemu wd csrc opt)))
+
+;; Call the production scrub on one synthetic AArch64 leaf `f(n i64, q slice)` that writes `x0` and `x1`. `lf-tail` is
+;; the text after the first six leaf fields (the declared return type); `more` holds extra leaf records.
+(def- s3-scrub-argv ((comp str) (lf-tail str) (more str)) -> (list str)
+  (list comp "--call" "xa-fs-s3-scrub-rets" "--args"
+        (cat "(((12 (adr-lbl 0 \"xsd_c\") (movz 1 42 0) (ret))) ((\"f\" \"f\" ((\"n\" i64) (\"q\" slice-ro)) nil nil t"
+             lf-tail ")" more ") nil nil (0 0 0 0 0))")))
+
+;; Section 6l: The return scrub must stop with an internal compiler error on a missing or unknown return type, or when
+;; functions and leaf records do not pair up. The three positive controls show the same call scrubs only non-result lanes.
+(def- s3-scrub-closed-suite ((comp str)) -> bool (!io !exec)
+  (let ((pos (lambda (label tail want)
+               (s3-check (cat "scrub metadata: " label)
+                 (s/contains (s3-ok (cat "scrub metadata call: " label) (s3-scrub-argv comp tail "")) want))))
+        (neg (lambda (label need tail more)
+               (s3-fail (cat "scrub metadata: " label " is an internal error") (cat "internal compiler error: " need)
+                 (s3-scrub-argv comp tail more))))
+        (elide (lambda (label why fn args)
+                 (s3-fail (cat "scrub metadata: " label " with a missing " why " is an internal error")
+                   (cat "internal compiler error: " label ": function and leaf record counts differ")
+                   (list comp "--call" fn "--args" args))))
+        (ty "static return scrub: unknown return type ")
+        (cnt "static return scrub: function and leaf record counts differ")
+        (rec " (\"g\" \"g\" nil nil nil t i64)"))
+    (pos "(values i64 i64) keeps x0 and x1" " (values i64 i64)" "(movz 1 42 0) (ret)")
+    (pos "i64 keeps x0 and clears x1" " i64" "(movz 1 42 0) (movz 1 0 0) (ret)")
+    (pos "(values f64 f64) clears x0 and x1" " (values f64 f64)" "(movz 1 42 0) (movz 0 0 0) (movz 1 0 0) (ret)")
+    (neg "leaf record without a return type" "static return scrub: missing return type for leaf f" "" "")
+    (neg "nil return type" "static return scrub: missing return type for leaf f" " nil" "")
+    (neg "unknown scalar return type" (cat ty "void for leaf f") " void" "")
+    (neg "unknown (values ...) lane" (cat ty "(values i64 v128) for leaf f") " (values i64 v128)" "")
+    (neg "three-lane (values ...)" (cat ty "(values i64 i64 i64) for leaf f") " (values i64 i64 i64)" "")
+    (neg "leaf record without a function" cnt " i64" rec)
+    (s3-fail "scrub metadata: function without a leaf record is an internal error" (cat "internal compiler error: " cnt)
+      (list comp "--call" "xa-fs-s3-scrub-rets" "--args" "(((4 (ret))) nil nil nil (0 0 0 0 0))"))
+    ;; Frame elision runs first and must not shorten either list, or the scrub would see equal lengths.
+    (elide "x86-64 frame elision" "leaf record" "xa-fs-p3-x64-elide-all" "(((1 (21))) nil nil)")
+    (elide "x86-64 frame elision" "function" "xa-fs-p3-x64-elide-all" (cat "(nil (" rec ") nil)"))
+    (elide "AArch64 frame elision" "leaf record" "xa-fs-p3-a64-elide-all" "(((4 (ret))) nil nil 4)")
+    (elide "AArch64 frame elision" "function" "xa-fs-p3-a64-elide-all" (cat "(nil (" rec ") nil 4)"))))
+
+;; Section 6k: Static-bearing multi-value return scrub E2E (-O1/-O2/-Os on x86-64 and AArch64) + negative verifier kills.
+(def- s3-mv-scrub-suite ((alien str) (irv str) (cc (? str)) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str)) -> bool (!io !fs !exec)
+  (let* ((src (s3-write wd "mv_scrub.als" (s3-src-mv-scrub)))
+         (csrc (s3-write wd "mv_scrub.c" (s3-c-mv-scrub))))
+    (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-O1")
+    (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-O2")
+    (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-Os")
+    ;; Negative-control verifier kills on real emitted MIR: leaking static provenance in rdx (x64) / x1 (a64).
+    (let* ((xm (read-file (cat wd "/mv_x64_-O2.mir")))
+           (am (read-file (cat wd "/mv_a64_-O2.mir")))
+           (xbad (s3-write wd "mv_x64_leak_rdx.mir"
+                   (s/replace-all xm "(0 \"xfn:three\")\n" "(0 \"xfn:three\")\n(15 2 \"xsd_bias\")\n(21)\n")))
+           (abad (s3-write wd "mv_a64_leak_x1.mir"
+                   (s/replace-all am "(lbl \"two_a64\")\n" "(lbl \"two_a64\")\n(adr-lbl 1 \"xsd_bias\")\n(ret)\n"))))
+      (s3-irv "mv-scrub neg: x86-64 static leak via 2nd return lane rdx rejected"
+        irv "x86-64-linux" xbad (list "--allow-static-mut" "--allow-fp-simd") "caller-saved register 2")
+      (s3-irv "mv-scrub neg: aarch64 static leak via 2nd return lane x1 rejected"
+        irv "aarch64-linux" abad (list "--allow-static-mut" "--allow-fp-simd") "caller-saved register 1"))
+    t))
+
 ;; Entrypoint: run every static storage suite inside a private temp dir.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien (s3-bin "ALIEN_BIN" "build/alien"))
         (irv (s3-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+        (comp (s3-bin "ALIEN_COMPILER_BIN" "build/alien-compiler"))
         (clang (s3-tool "CLANG" "clang" "/usr/bin/clang"))
         (lld (s3-find-lld))
         (qemu (s3-find-qemu))
         (node (s3-tool "NODE" "node" "/usr/local/bin/node")))
     (sh/with-temp-dir "alien-s-s3-static"
       (lambda (wd)
-        (let ((src (s3-write wd "st.aln" (s3-src-main))))
+        (let ((src (s3-write wd "st.aln" (s3-src-main)))
+              (cc (if (null clang) (s3-tool "CC" "cc" "/usr/bin/cc") clang)))
           (s3-x64-suite alien clang wd src "-O2")
           (s3-x64-suite alien clang wd src "-Os")
           (s3-x64-suite alien clang wd src "-O1")
@@ -1506,6 +1708,8 @@
           (s3-r4-precision-suite alien wd)
           (s3-r6-widen-suite alien wd)
           (s3-r7-countdown-suite alien irv wd)
+          (s3-mv-scrub-suite alien irv cc clang lld qemu wd)
+          (s3-scrub-closed-suite comp)
           (s3-bigo-suite alien irv wd)
           (print "[PASS] Typed Alien-S module-level static storage: ALL CHECKS PASSED")
           0)))))

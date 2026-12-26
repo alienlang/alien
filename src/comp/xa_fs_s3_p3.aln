@@ -1639,14 +1639,20 @@
     (and (xa-fs-p3-fp-ty-p (nth 1 rty)) (xa-fs-p3-fp-ty-p (nth 2 rty)))
     (xa-fs-p3-fp-ty-p rty)))
 
+;; Report that compiled functions and leaf records do not pair up in `stage` (truncating either list would drop code).
+(def xa-fs-p3-leaf-count-err (stage)
+  (error (cat "internal compiler error: " stage ": function and leaf record counts differ")))
+
 ;; Elide unnecessary x86-64 frames across all compiled leaves in `prepped` (each `(size . ir)` -> `(new-size . new-ir)`).
 (def xa-fs-p3-x64-elide-all (prepped leaves acc)
-  (if (or (null prepped) (null leaves))
-    (reverse acc)
-    (let* ((p (car prepped)) (lf (car leaves))
-           (ir1 (xa-be-x64-p3-elide-true-leaf (cdr p) (nth 4 lf)))
-           (p1 (if (eq ir1 (cdr p)) p (let ((rel (xa-relax-code-chunk ir1 0 0 nil))) (cons (nth 0 rel) (nth 2 rel))))))
-      (xa-fs-p3-x64-elide-all (cdr prepped) (cdr leaves) (cons p1 acc)))))
+  (cond
+    ((and (null prepped) (null leaves)) (reverse acc))
+    ((or (null prepped) (null leaves)) (xa-fs-p3-leaf-count-err "x86-64 frame elision"))
+    (t
+     (let* ((p (car prepped)) (lf (car leaves))
+            (ir1 (xa-be-x64-p3-elide-true-leaf (cdr p) (nth 4 lf)))
+            (p1 (if (eq ir1 (cdr p)) p (let ((rel (xa-relax-code-chunk ir1 0 0 nil))) (cons (nth 0 rel) (nth 2 rel))))))
+       (xa-fs-p3-x64-elide-all (cdr prepped) (cdr leaves) (cons p1 acc))))))
 
 ;; Sum conservative AArch64 module `.text` byte estimate across `prepped` (including alignment padding and OOB stub).
 (def- xa-fs-p3-a64-est-text-bytes (prepped leaf-align acc)
@@ -1656,12 +1662,14 @@
 
 ;; Fold inline OOB stubs (range-gated by module `.text` size) and elide unnecessary AArch64 frames across all leaves in `prepped`.
 (def- xa-fs-p3-a64-elide-loop (prepped leaves ext-trap-p tot-bytes acc)
-  (if (or (null prepped) (null leaves))
-    (reverse acc)
-    (let* ((p (car prepped)) (lf (car leaves))
-           (ir1 (xa-be-a64-p3-elide-true-leaf (cdr p) (nth 4 lf) ext-trap-p (xa-fs-p3-fp-only-ret-p (nth 6 lf)) tot-bytes))
-           (p1 (if (eq ir1 (cdr p)) p (cons (xa-fs-a64-inst-bytes-pub ir1) ir1))))
-      (xa-fs-p3-a64-elide-loop (cdr prepped) (cdr leaves) ext-trap-p tot-bytes (cons p1 acc)))))
+  (cond
+    ((and (null prepped) (null leaves)) (reverse acc))
+    ((or (null prepped) (null leaves)) (xa-fs-p3-leaf-count-err "AArch64 frame elision"))
+    (t
+     (let* ((p (car prepped)) (lf (car leaves))
+            (ir1 (xa-be-a64-p3-elide-true-leaf (cdr p) (nth 4 lf) ext-trap-p (xa-fs-p3-fp-only-ret-p (nth 6 lf)) tot-bytes))
+            (p1 (if (eq ir1 (cdr p)) p (cons (xa-fs-a64-inst-bytes-pub ir1) ir1))))
+       (xa-fs-p3-a64-elide-loop (cdr prepped) (cdr leaves) ext-trap-p tot-bytes (cons p1 acc))))))
 
 (def xa-fs-p3-a64-elide-all (prepped leaves ext-trap-p leaf-align)
   (xa-fs-p3-a64-elide-loop prepped leaves ext-trap-p (xa-fs-p3-a64-est-text-bytes prepped leaf-align 0) nil))

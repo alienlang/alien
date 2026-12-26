@@ -1086,8 +1086,8 @@
 ;;; `alien-ir-verify` rejects any static-derived value left in a caller-saved register at a `ret`. In modules with
 ;;; statics, each leaf computes a flow-insensitive may-set of registers that can hold a static-derived value (static
 ;;; label addresses, slice/pointer parameter words, and values derived from either, including frame spills) and zeroes
-;;; the ones it writes itself before every `ret` (never the return register; `(attrs isr)` leaves restore every GPR
-;;; they touch and are left alone). Only registers the leaf already writes
+;;; the ones it writes itself before every `ret` (never any declared GPR return lane; `(attrs isr)` leaves restore every
+;;; GPR they touch and are left alone). Only registers the leaf already writes
 ;;; are scrubbed, so x86-64 IPRA clobber masks computed by the backend stay exact. An x86-64 tail jump out of a leaf
 ;;; that needs scrubbing becomes `sub rsp, 8; call; <scrub>; add rsp, 8; ret` so the callee never returns straight to
 ;;; an external caller with a static pointer still in an argument register.
@@ -1262,11 +1262,41 @@
         ((and is-x64 (equal op 8)) (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m (cons (list 7 (nth 1 ins)) acc)))
         (t (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m (cons ins acc)))))))
 
-;; Scrub mask of one leaf: may-set registers it writes, minus the return register, restricted to caller-saved GPRs.
-(def- xa-fs-s3-sc-mask (ir lf is-x64)
+;; Declared return types of leaf record `lf`: one for a scalar, two for `(values T0 T1)`. A missing or unknown type is an
+;; internal error, since a guessed lane count could zero a live result or leave a static address in a register.
+(def- xa-fs-s3-sc-ret-tys (lf)
+  (let ((rty (if (fx> (xa-list-len lf) 6) (nth 6 lf) nil))
+        (nm (if (pairp lf) (str (car lf)) "?")))
+    (cond
+      ((null rty) (error (cat "internal compiler error: static return scrub: missing return type for leaf " nm)))
+      ((not (xa-fs-p3-ret-ty-p rty))
+       (error (cat "internal compiler error: static return scrub: unknown return type " (format-sexp rty) " for leaf " nm)))
+      ((pairp rty) (cdr rty))
+      (t (list rty)))))
+
+;; Count the GPR-class types in validated return-type list `tys` (everything except `f32` and `f64`).
+(def- xa-fs-s3-sc-gpr-cnt (tys acc)
+  (if (null tys)
+    acc
+    (xa-fs-s3-sc-gpr-cnt (cdr tys) (if (xa-fs-p3-fp-ty-p (car tys)) acc (fx+ acc 1)))))
+
+;; Bitmask of the first `n` registers in ABI list `regs`.
+(def- xa-fs-s3-sc-regs-mask (regs n m)
+  (if (or (fx<= n 0) (not (pairp regs)))
+    m
+    (xa-fs-s3-sc-regs-mask (cdr regs) (fx- n 1) (fxor m (xa-fs-s3-rb (car regs))))))
+
+;; GPR return-lane bitmask for declared return types `tys` (`rax/rdx/rcx/r8` on x86-64, `x0..x7` on AArch64).
+(def- xa-fs-s3-sc-ret-mask (tys is-x64)
+  (xa-fs-s3-sc-regs-mask (if is-x64 '(0 2 1 8) '(0 1 2 3 4 5 6 7)) (xa-fs-s3-sc-gpr-cnt tys 0) 0))
+
+;; Scrub mask of one leaf: may-set registers it writes, minus the GPR return lanes of `tys`, restricted to caller-saved GPRs.
+(def- xa-fs-s3-sc-mask (ir lf tys is-x64)
   (let* ((sd (xa-fs-s3-sc-seeds (nth 2 lf) (xa-fs-s3-sc-argregs is-x64) 0 nil))
-         (fx (xa-fs-s3-sc-fix ir is-x64 (car sd) (map) (cdr sd) 0)))
-    (fxand (fxand (car fx) (xa-fs-s3-sc-written ir is-x64 0)) (if is-x64 4038 262142))))
+         (fx (xa-fs-s3-sc-fix ir is-x64 (car sd) (map) (cdr sd) 0))
+         (cs (if is-x64 4039 262143))
+         (rm (xa-fs-s3-sc-ret-mask tys is-x64)))
+    (fxand (fxand (car fx) (xa-fs-s3-sc-written ir is-x64 0)) (fxand cs (fx- -1 rm)))))
 
 ;; Scrub every leaf of a static-bearing module before `ret` (returns `prepped` unchanged when the module has no statics).
 (def xa-fs-s3-scrub-rets (prepped leaves call-m is-x64 ro-pack)
@@ -1275,18 +1305,21 @@
     (xa-fs-s3-scrub-loop prepped leaves call-m is-x64 nil)))
 
 ;; Rewrite each `(size . ir)` leaf whose scrub mask is non-empty, recomputing its exact size. `(attrs isr)` leaves
-;; already restore every GPR they touch before `ret`, so they are never scrubbed.
+;; already restore every GPR they touch before `ret`, so they are never scrubbed. `ps` and `lfs` must pair up exactly.
 (def- xa-fs-s3-scrub-loop (ps lfs call-m is-x64 acc)
-  (if (null ps)
-    (reverse acc)
-    (let* ((p (car ps)) (mask (if (nth 4 (car lfs)) 0 (xa-fs-s3-sc-mask (cdr p) (car lfs) is-x64)))
-           (p1 (if (fx= mask 0)
-                 p
-                 (let ((ir (xa-fs-s3-sc-rewrite (cdr p) is-x64 mask call-m nil)))
-                   (if is-x64
-                     (let ((rel (xa-relax-code-chunk ir 0 0 nil))) (cons (nth 0 rel) (nth 2 rel)))
-                     (cons (fx+ (car p) (fx* 4 (fx- (xa-list-len ir) (xa-list-len (cdr p))))) ir))))))
-      (xa-fs-s3-scrub-loop (cdr ps) (cdr lfs) call-m is-x64 (cons p1 acc)))))
+  (cond
+    ((and (null ps) (null lfs)) (reverse acc))
+    ((or (null ps) (null lfs)) (xa-fs-p3-leaf-count-err "static return scrub"))
+    (t
+     (let* ((p (car ps)) (lf (car lfs)) (tys (xa-fs-s3-sc-ret-tys lf))
+            (mask (if (nth 4 lf) 0 (xa-fs-s3-sc-mask (cdr p) lf tys is-x64)))
+            (p1 (if (fx= mask 0)
+                  p
+                  (let ((ir (xa-fs-s3-sc-rewrite (cdr p) is-x64 mask call-m nil)))
+                    (if is-x64
+                      (let ((rel (xa-relax-code-chunk ir 0 0 nil))) (cons (nth 0 rel) (nth 2 rel)))
+                      (cons (fx+ (car p) (fx* 4 (fx- (xa-list-len ir) (xa-list-len (cdr p))))) ir))))))
+       (xa-fs-s3-scrub-loop (cdr ps) (cdr lfs) call-m is-x64 (cons p1 acc))))))
 
 ;; True when any AIR-L function takes `l.sym.addr __heap_base` (`(wasm-heap-base)`); only scanned when `hb-src-p`.
 (def xa-fs-s3-wasm-uses-hb-p (fns)
