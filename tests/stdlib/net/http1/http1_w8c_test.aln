@@ -3,6 +3,8 @@
 
 (import http.http1 :as http)
 (import http.http1_lex :as h1x)
+(import http.hpack :as hp)
+(import http.hpack_huff :as hf)
 (import result :as res)
 
 ;; Appends a failure label if ok is nil; returns updated (pass-count . failures).
@@ -433,12 +435,205 @@
                ((res/Ok c) (fx= (length (http/httpcachecontrol-directives c)) 200))
                ((res/Err _) nil)))))))
 
+;; Checks exact HPACK Huffman encoder/decoder parity across lengths i..lim on mixed ASCII + rare >12-bit + non-ASCII input.
+(def- huff-roundtrip-range? ((s str) (tbl771 i32-vec) (tblp i32-vec) (lut i32-vec) (lut64 i64-vec) (i i64) (lim i64)) -> bool
+  (if (fx> i lim) t
+    (let* ((p (sub s 0 i))
+           (e-ref (hf/huff-encode p))
+           (e-771 (strbuf-to-str (hf/huff-encode-full (strbuf-new 64) tbl771 p)))
+           (e-pair (strbuf-to-str (hf/huff-encode-full (strbuf-new 64) tblp p)))
+           (n (len e-ref))
+           (d-s (if (fx= n 0) "" (hf/huff-decode-fast32-s lut e-ref 0 n)))
+           (d-t (if (fx= n 0) "" (hf/huff-decode-fast32-s-trusted lut e-ref 0 n)))
+           (ok-f (bind ((o str) (e i64)) (hf/huff-decode-fast32 lut e-ref 0 n) (and (fx= e 0) (equal o p))))
+           (ok-l (bind ((o str) (e i64)) (hf/huff-decode-limit32 lut e-ref 0 n (fx+ i 8)) (and (fx= e 0) (equal o p))))
+           (ok-64 (bind ((o str) (e i64)) (hf/huff-decode lut64 e-ref 0 n) (and (fx= e 0) (equal o p)))))
+      (if (and (equal e-ref e-771) (equal e-ref e-pair) (equal d-s p) (equal d-t p) ok-f ok-l ok-64)
+        (huff-roundtrip-range? s tbl771 tblp lut lut64 (fx+ i 1) lim)
+        nil))))
+
+;; Checks that decoding short encoded slices embedded before trailing garbage bytes matches exact decoded output.
+(def- huff-embedded-slice-ok? ((s str) (lut i32-vec) (i i64) (lim i64)) -> bool
+  (if (fx> i lim) t
+    (let* ((p (sub s 0 i))
+           (enc (hf/huff-encode p))
+           (en (len enc))
+           (g0 (cat "XX" enc (rep-b 0 12 (strbuf-new 12))))
+           (gf (cat "YY" enc (rep-b 255 12 (strbuf-new 12))))
+           (ga (cat "ZZ" enc (rep-b 170 12 (strbuf-new 12)))))
+      (if (and (equal (hf/huff-decode-fast32-s-trusted lut g0 2 (fx+ 2 en)) p)
+               (equal (hf/huff-decode-fast32-s-trusted lut gf 2 (fx+ 2 en)) p)
+               (equal (hf/huff-decode-fast32-s-trusted lut ga 2 (fx+ 2 en)) p))
+        (huff-embedded-slice-ok? s lut (fx+ i 1) lim)
+        nil))))
+
+;; Tests RFC 7541 Huffman LUT, 128x128 pair-stream, mixed 1/2-sym decode, embedded slices, EOS & padding rejection.
+(def- t-hpack-huff-edge ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((tbl771 (hf/huff-enc32-table-new))
+         (tblp (hf/huff-enc32-pair-new tbl771))
+         (lut (hf/huff-lut32-new))
+         (lut64 (hf/huff-lut-new))
+         (mix (cat "Mozilla/5.0 (X11; Linux x86_64) $user@host[0]~{a|b}\\^<>?&=;,+*!\"'#% "
+                   "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0 "
+                   (bytes-byte 128) (bytes-byte 195) (bytes-byte 255) (bytes-byte 0)
+                   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_/:;,.="
+                   "https://api.example.com/v2/items?q=hello+world&limit=200#frag"
+                   " extra-tail-padding-to-exceed-260-bytes-0123456789"))
+         (eos-wire (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 252)))
+         (pad8-wire (cat (hf/huff-encode "a") (bytes-byte 255)))
+         (badpad-wire (cat (bytes-byte 0) (bytes-byte 0)))
+         (p-always (strbuf-to-str (hf/huff-push-str (strbuf-new 64) tblp (sub mix 0 140) 1)))
+         (p-short (strbuf-to-str (hf/huff-push-str (strbuf-new 64) tblp (sub mix 0 140) 2)))
+         (p-never (strbuf-to-str (hf/huff-push-str (strbuf-new 64) tblp (sub mix 0 140) 0))))
+    (->> tl
+      (ck "huff: 0..260B mixed ASCII + >12b + non-ASCII roundtrip across 771/pair/lut32/lut64"
+        (and (fx>= (len mix) 260) (huff-roundtrip-range? mix tbl771 tblp lut lut64 0 260)))
+      (ck "huff: 1..32B embedded slices ignore trailing 0x00/0xFF/0xAA bytes"
+        (huff-embedded-slice-ok? mix lut 1 32))
+      (ck "huff: EOS, >7-bit padding, and non-ones padding rejected fail-closed"
+        (and (bind ((_s str) (e i64)) (hf/huff-decode-limit32 lut eos-wire 0 4 64) (fx= e 1))
+             (equal (hf/huff-decode-fast32-s lut eos-wire 0 4) "")
+             (bind ((_s str) (e i64)) (hf/huff-decode-limit32 lut pad8-wire 0 (len pad8-wire) 64) (fx= e 2))
+             (equal (hf/huff-decode-fast32-s lut pad8-wire 0 (len pad8-wire)) "")
+             (bind ((_s str) (e i64)) (hf/huff-decode-limit32 lut badpad-wire 0 2 64) (fx= e 3))
+             (equal (hf/huff-decode-fast32-s lut badpad-wire 0 2) "")))
+      (ck "huff: huff-push-str >40B single-pass matches never/always/shorter wire prefix"
+        (and (fx= (byte p-never 0) 127) (fx= (byte p-never 1) 13)
+             (fx>= (byte p-always 0) 128) (fx>= (byte p-short 0) 128))))))
+
+;; Round-trips incremental and never-indexed fields across 1B/2B/3B varint boundaries (1..410B), verifying never-indexed rep.
+(def- hpack-varint-sweep? ((lens (list i64)) (e hp/HpackEncoder) (d hp/HpackDecoder)) -> bool
+  (if (null lens) t
+    (let* ((k (car lens))
+           (v (rep-b 97 k (strbuf-new k)))
+           (fs (list (hp/hpack-field ":path" (cat "/" v))
+                     (hp/hpack-field-never "authorization" (cat "Bearer " v))
+                     (hp/hpack-field "x-custom-varint" v))))
+      (bind ((e2 hp/HpackEncoder) (blk str)) (hp/hpack-encode e fs)
+        (match (hp/hpack-decode d blk)
+          ((res/Err _) nil)
+          ((res/Ok pr)
+           (let* ((dec-fs (cdr pr))
+                  (got (hp/hpack-fields-to-pairs dec-fs))
+                  (exp (hp/hpack-fields-to-pairs fs))
+                  (auth-rep (hp/hpackfield-rep (car (cdr dec-fs)))))
+             (if (and (equal got exp) (fx= auth-rep (hp/hpack-rep-never)))
+               (hpack-varint-sweep? (cdr lens) e2 (car pr))
+               nil))))))))
+
+;; Exercises 180 dynamic-table insertions (crossing 16-entry flush and 128-slot ring wraparound) + recent/ring indexed hits.
+(def- hpack-wraparound-ok? ((i i64) (n i64) (e hp/HpackEncoder) (d hp/HpackDecoder)) -> bool
+  (if (fx>= i n)
+    (and (fx= (hp/hpack-encoder-table-size e) (hp/hpack-decoder-table-size d))
+         (fx= (hp/hpack-encoder-table-count e) (hp/hpack-decoder-table-count d)))
+    (let* ((fs (list (hp/hpack-field ":method" "GET")
+                     (hp/hpack-field ":path" (cat "/wrap/" (str i)))
+                     (hp/hpack-field "x-dyn-wrap" (cat "val-" (str (fxmod i 12)))))))
+      (bind ((e2 hp/HpackEncoder) (blk str)) (hp/hpack-encode e fs)
+        (match (hp/hpack-decode d blk)
+          ((res/Err _) nil)
+          ((res/Ok pr)
+           (if (equal (hp/hpack-fields-to-pairs (cdr pr)) (hp/hpack-fields-to-pairs fs))
+             (hpack-wraparound-ok? (fx+ i 1) n e2 (car pr))
+             nil)))))))
+
+;; Tests HPACK 2-byte/3-byte varint literal/never-indexed fast paths, dynamic-table wraparound, and size-update ordering.
+(def- t-hpack-dyn-varint ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((lens (list 1 5 40 41 64 125 126 127 128 129 200 253 254 255 256 300 410))
+         (e0 (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-new) 512))
+         (e1 (hp/hpack-encoder-set-max-table-size e0 2048))
+         (d0 (hp/hpack-decoder-set-max-table-size (hp/hpack-decoder-new) 2048))
+         (mid-upd (cat (bytes-byte 130) (bytes-byte 32)))
+         (three-upd (cat (bytes-byte 32) (bytes-byte 32) (bytes-byte 32)))
+         (over-upd (hp/hpack-int-encode 32 5 8192)))
+    (->> tl
+      (ck "hpack: 1..410B varint sweep (never/always/shorter Huffman, rep 1 & 3 preserved)"
+        (and (hpack-varint-sweep? lens (hp/hpack-encoder-new-opts 4096 4096 0) (hp/hpack-decoder-new))
+             (hpack-varint-sweep? lens (hp/hpack-encoder-new-opts 4096 4096 1) (hp/hpack-decoder-new))
+             (hpack-varint-sweep? lens (hp/hpack-encoder-new-opts 4096 4096 2) (hp/hpack-decoder-new))))
+      (ck "hpack: 180-insert dynamic-table wraparound + recent/ring hit parity"
+        (hpack-wraparound-ok? 0 180 (hp/hpack-encoder-new) (hp/hpack-decoder-new)))
+      (ck "hpack: double size-update (min then final) accepted; mid-block, >2, and >limit rejected"
+        (and (bind ((_e2 hp/HpackEncoder) (blk str)) (hp/hpack-encode e1 (list (hp/hpack-field ":method" "GET")))
+               (match (hp/hpack-decode d0 blk)
+                 ((res/Ok pr) (fx= (hp/hpack-decoder-table-capacity (car pr)) 2048))
+                 ((res/Err _) nil)))
+             (match (hp/hpack-decode (hp/hpack-decoder-new) mid-upd) ((res/Err _) t) ((res/Ok _) nil))
+             (match (hp/hpack-decode (hp/hpack-decoder-new) three-upd) ((res/Err _) t) ((res/Ok _) nil))
+             (match (hp/hpack-decode (hp/hpack-decoder-new) over-upd) ((res/Err _) t) ((res/Ok _) nil)))))))
+
+;; Tests HTTP/1.1 fast-prefix matcher boundaries, max-line enforcement, Host DNS/port/IPv6, and anti-smuggling rejections.
+(def- t-h1-prefix-smuggle ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((opts21 (http/make-httpopts 65536 100 1048576 21 100))
+         (opts22 (http/make-httpopts 65536 100 1048576 22 100))
+         (opts16 (http/make-httpopts 65536 100 1048576 16 100))
+         (opts17 (http/make-httpopts 65536 100 1048576 17 100))
+         (req-ka "GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive\r\n\r\n")
+         (req-host "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+         (req-ipv6 "GET / HTTP/1.1\r\nHost: [2001:db8::1]:8443\r\nConnection: close\r\n\r\n")
+         (req-duph "GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n")
+         (req-badh "GET / HTTP/1.1\r\nHost: user@evil.com\r\n\r\n")
+         (req-tecl "POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+         (req-te10 "POST / HTTP/1.0\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+         (resp-te204 "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n")
+         (resp-te100 "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n")
+         (req-tedup "POST / HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+         (req-telf "GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive\n\r\n")
+         (req-ctl (cat "GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive" (bytes-byte 1) "\r\n\r\n"))
+         (req-spc "GET / HTTP/1.1\r\nHost : a.com\r\n\r\n")
+         (req-all (cat "GET /p HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: ua/1\r\n"
+                       "Accept: application/json\r\nAccept-Encoding: gzip\r\nAccept-Language: en\r\n"
+                       "Authorization: Bearer tok\r\nCookie: a=1\r\nCache-Control: no-cache\r\n"
+                       "X-Request-Id: r1\r\nX-Forwarded-For: 1.2.3.4\r\nConnection: keep-alive\r\n\r\n"))
+         (exp-all (list (cons "Host" "api.example.com") (cons "User-Agent" "ua/1")
+                        (cons "Accept" "application/json") (cons "Accept-Encoding" "gzip")
+                        (cons "Accept-Language" "en") (cons "Authorization" "Bearer tok")
+                        (cons "Cookie" "a=1") (cons "Cache-Control" "no-cache")
+                        (cons "X-Request-Id" "r1") (cons "X-Forwarded-For" "1.2.3.4")
+                        (cons "Connection" "keep-alive"))))
+    (->> tl
+      (ck "http1 prefix: exact max-line boundary on Connection: keep-alive (21 reject / 22 ok)"
+        (and (match (http/http-parse-request-opts req-ka opts21) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-request-opts req-ka opts22)
+               ((res/Ok o) (match o ((http/Complete r) (http/httprequest-keep-alive? r)) ((http/Incomplete _) nil)))
+               ((res/Err _) nil))))
+      (ck "http1 prefix: exact max-line boundary on Host: example.com (16 reject / 17 ok)"
+        (and (match (http/http-parse-request-opts req-host opts16) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-request-opts req-host opts17)
+               ((res/Ok o) (match o ((http/Complete _) t) ((http/Incomplete _) nil)))
+               ((res/Err _) nil))))
+      (ck "http1 prefix: IPv6+port Host and all 11 standard prefixes parse with exact name/value list"
+        (and (match (http/http-parse-request req-ipv6)
+               ((res/Ok o) (match o ((http/Complete r)
+                                     (and (not (http/httprequest-keep-alive? r))
+                                          (equal (http/httprequest-headers r)
+                                                 (list (cons "Host" "[2001:db8::1]:8443") (cons "Connection" "close")))))
+                             ((http/Incomplete _) nil)))
+               ((res/Err _) nil))
+             (match (http/http-parse-request req-all)
+               ((res/Ok o) (match o ((http/Complete r)
+                                     (and (equal (http/httprequest-headers r) exp-all)
+                                          (http/httprequest-keep-alive? r)))
+                             ((http/Incomplete _) nil)))
+               ((res/Err _) nil))))
+      (ck "http1 prefix: anti-smuggling rejections (dup/bad Host, TE+CL, TE HTTP/1.0/204/100/dup, bare LF, CTL, space:)"
+        (and (match (http/http-parse-request req-duph) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-request req-badh) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-request req-tecl) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-request req-te10) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-response resp-te204) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-response resp-te100) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-request req-tedup) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-request req-telf) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-request req-ctl) ((res/Err _) t) ((res/Ok _) nil))
+             (match (http/http-parse-request req-spc) ((res/Err _) t) ((res/Ok _) nil)))))))
+
 ;; Joins failure labels into a readable diagnostic string.
 (def- join-errs ((xs (list str)) (sb !strbuf)) -> str
   (if (null xs) (strbuf-to-str sb)
     (join-errs (cdr xs) (strbuf-push-str! (strbuf-push-str! sb "\n  - ") (car xs)))))
 
-;; Runs the Wave-8C HTTP/1.1 soundness, SWAR, bounds, and O(1) stack suite.
+;; Runs the Wave-8C HTTP/1.1 soundness, SWAR, bounds, HPACK LUT/varint, and O(1) stack suite.
 (def main () -> str
   (let* ((cs (vec 0 1 9 10 13 31 32 33 34 35 44 45 46 47 48 57 58 59 64 65 90 91 92 95 96 97 122 126 127 128 194 255))
          (tl (->> (cons 0 nil)
@@ -449,7 +644,10 @@
                (t-num-len)
                (t-hdr-and-framing)
                (t-structured-w8c)
-               (t-wasm-stack-safety))))
+               (t-wasm-stack-safety)
+               (t-hpack-huff-edge)
+               (t-hpack-dyn-varint)
+               (t-h1-prefix-smuggle))))
     (if (null (cdr tl))
       (cat "ALL_TESTS_PASSED (" (str (car tl)) " checks)")
       (error (cat "http1_w8c_test failed:" (join-errs (reverse (cdr tl)) (strbuf-new 256)))))))

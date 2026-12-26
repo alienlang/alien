@@ -77,6 +77,11 @@
     (let ((go (lambda (me i acc) (if (< i 0) acc (me me (- i 1) (+ (* acc 256) (byte s i)))))))
       (go go (- (len s) 1) 0)))
 
+  ;; Compile-time little-endian 8-byte ASCII byte-string packer into unsigned u64 literal.
+  (defmacro h1-lit-u64 (s)
+    (let ((go (lambda (me i acc) (if (< i 0) `(u64 ,acc) (me me (- i 1) (+ (* acc 256) (byte s i)))))))
+      (go go 7 0)))
+
   ;; Clamps caller-supplied span [i .. end) to [0 .. (string-length s)] with lo <= hi (wrap-free).
   (defmacro with-clamped-span (s i end lo hi body)
     `(let* ((cs--n (string-length ,s))
@@ -489,7 +494,8 @@
       ((eq name "Content-Length") 2)
       ((or (eq name "User-Agent") (eq name "Accept") (eq name "Cookie") (eq name "Date")
            (eq name "Server") (eq name "Cache-Control") (eq name "X-Request-Id")
-           (eq name "Authorization") (eq name "Accept-Encoding") (eq name "X-Forwarded-For")) 0)
+           (eq name "Authorization") (eq name "Accept-Encoding") (eq name "Accept-Language")
+           (eq name "X-Forwarded-For")) 0)
       (t -1)))
 
   ;; Unchecked forward OWS skip over validated s[i .. end).
@@ -722,7 +728,8 @@
                    (valid-ipv6-range? s start pct)
                    (valid-zone-id-loop s (fx+ pct 3) end))))))))
 
-  ;; Carry-free 8-byte u64 SWAR predicate: true iff all 8 octets are DNS host bytes [A-Za-z0-9.-].
+  ;; Carry-free 8-byte u64 SWAR predicate: true iff all 8 octets are DNS host bytes [A-Za-z0-9.-]
+  ;; (strict subset of RFC 3986 reg-name matching valid-host-raw? parity).
   (defmacro host-dns8-ok? (x)
     `(let* ((hd--x ,x)
             (hd--lo (u64-and hd--x (h1-u64-splat 127)))
@@ -1165,7 +1172,7 @@
                               (skip-ows-raw raw v0 le)))
                         (ve (if (and (fx> le vs) (ows? (byte raw (fx- le 1)))) (rskip-ows-raw raw vs (fx- le 1)) le)))
                    (bind ((nm str) (kd i64)) (intern-hdr-name-kind raw lo slen)
-                     (values 0 nm (intern-rfc-val raw vs ve) kd (fx+ le 2))))
+                     (values 0 nm (if (fx<= (fx- ve vs) 16) (intern-rfc-val raw vs ve) (sub raw vs ve)) kd (fx+ le 2))))
                  (values 2 "" "" 0 0)))
              (values 2 "" "" 0 0)))))))
 
@@ -1225,21 +1232,11 @@
   ;; Exact decimal digit count for a non-negative fixnum in O(1) with zero division and zero recursion.
   (def- dec-len ((v i64)) -> i64
     (cond
-      ((fx< v 10000)
-       (cond ((fx< v 10) 1) ((fx< v 100) 2) ((fx< v 1000) 3) (t 4)))
-      ((fx< v 100000000)
-       (cond ((fx< v 100000) 5) ((fx< v 1000000) 6) ((fx< v 10000000) 7) (t 8)))
-      ((fx< v 1000000000) 9)
-      ((fx< v 10000000000) 10)
-      ((fx< v 100000000000) 11)
-      ((fx< v 1000000000000) 12)
-      ((fx< v 10000000000000) 13)
-      ((fx< v 100000000000000) 14)
-      ((fx< v 1000000000000000) 15)
-      ((fx< v 10000000000000000) 16)
-      ((fx< v 100000000000000000) 17)
-      ((fx< v 1000000000000000000) 18)
-      (t 19)))
+      ((fx< v 10000) (cond ((fx< v 10) 1) ((fx< v 100) 2) ((fx< v 1000) 3) (t 4)))
+      ((fx< v 100000000) (cond ((fx< v 100000) 5) ((fx< v 1000000) 6) ((fx< v 10000000) 7) (t 8)))
+      ((fx< v 1000000000000) (cond ((fx< v 1000000000) 9) ((fx< v 10000000000) 10) ((fx< v 100000000000) 11) (t 12)))
+      ((fx< v 10000000000000000) (cond ((fx< v 10000000000000) 13) ((fx< v 100000000000000) 14) ((fx< v 1000000000000000) 15) (t 16)))
+      (t (cond ((fx< v 100000000000000000) 17) ((fx< v 1000000000000000000) 18) (t 19)))))
 
   ;; Computes exact serialized byte length of headers (+ acc), returning -1 immediately if it exceeds max-out.
   (def- hdrs-size-cap ((hdrs (list (pair str str))) (acc i64) (max-out i64)) -> i64
@@ -1429,76 +1426,155 @@
               (fx+ i (fxshr (i64-ctz cm) 3))
               (scan-tchars-1 raw i n)))))))
 
-  ;; Unified zero-reparse fast header-block loop handling ALL printable-ASCII headers at ANY buffer/body size;
+  ;; Inline O(1) word-compare matcher for canonical RFC HTTP/1.1 "<Name>: " prefixes inside validated raw[i .. line-end).
+  ;; Binds (pnm pkd pv0) with pv0 > i on hit or pv0 = -1 on miss, eliminating out-of-line multi-value calls per header!
+  (defmacro with-std-hdr-prefix (raw i line-end pnm pkd pv0 body)
+    `(let* ((mp--r ,raw) (mp--i ,i) (mp--rem (fx- ,line-end mp--i))
+            (mp--w0 (if (fx>= mp--rem 8) (bytes-u64-at mp--r mp--i) (u64 0)))
+            (mp--b0 (if (fx>= mp--rem 8) (byte mp--r mp--i) 0))
+            (mp--id
+              (case mp--b0
+                ((65)
+                 (cond
+                   ((u64= mp--w0 (h1-lit-u64 "Accept: ")) 1)
+                   ((and (fx>= mp--rem 17) (u64= mp--w0 (h1-lit-u64 "Accept-E")) (u64= (bytes-u64-at mp--r (fx+ mp--i 8)) (h1-lit-u64 "ncoding:")) (fx= (byte mp--r (fx+ mp--i 16)) 32)) 2)
+                   ((and (fx>= mp--rem 17) (u64= mp--w0 (h1-lit-u64 "Accept-L")) (u64= (bytes-u64-at mp--r (fx+ mp--i 8)) (h1-lit-u64 "anguage:")) (fx= (byte mp--r (fx+ mp--i 16)) 32)) 3)
+                   ((and (fx>= mp--rem 15) (u64= mp--w0 (h1-lit-u64 "Authoriz")) (fx= (bytes-u56-at mp--r (fx+ mp--i 8)) (h1-lit-le "ation: "))) 4)
+                   (t 0)))
+                ((67)
+                 (cond
+                   ((u64= mp--w0 (h1-lit-u64 "Cookie: ")) 5)
+                   ((and (fx>= mp--rem 12) (u64= mp--w0 (h1-lit-u64 "Connecti")) (fx= (bytes-u32-at mp--r (fx+ mp--i 8)) (h1-lit-le "on: "))) 6)
+                   ((and (fx>= mp--rem 14) (u64= mp--w0 (h1-lit-u64 "Content-")) (fx= (bytes-u32-at mp--r (fx+ mp--i 8)) (h1-lit-le "Type")) (fx= (bytes-u16-at mp--r (fx+ mp--i 12)) 8250)) 7)
+                   ((and (fx>= mp--rem 16) (u64= mp--w0 (h1-lit-u64 "Content-")) (u64= (bytes-u64-at mp--r (fx+ mp--i 8)) (h1-lit-u64 "Length: "))) 8)
+                   ((and (fx>= mp--rem 15) (u64= mp--w0 (h1-lit-u64 "Cache-Co")) (fx= (bytes-u56-at mp--r (fx+ mp--i 8)) (h1-lit-le "ntrol: "))) 9)
+                   (t 0)))
+                ((68) (if (and (fx= (bytes-u32-at mp--r mp--i) (h1-lit-le "Date")) (fx= (bytes-u16-at mp--r (fx+ mp--i 4)) 8250)) 10 0))
+                ((72) (if (and (fx= (bytes-u32-at mp--r mp--i) (h1-lit-le "Host")) (fx= (bytes-u16-at mp--r (fx+ mp--i 4)) 8250)) 11 0))
+                ((83) (if (u64= mp--w0 (h1-lit-u64 "Server: ")) 12 0))
+                ((84) (if (and (fx>= mp--rem 19) (u64= mp--w0 (h1-lit-u64 "Transfer")) (u64= (bytes-u64-at mp--r (fx+ mp--i 8)) (h1-lit-u64 "-Encodin")) (fx= (bytes-u16-at mp--r (fx+ mp--i 16)) (h1-lit-le "g:")) (fx= (byte mp--r (fx+ mp--i 18)) 32)) 13 0))
+                ((85) (if (and (fx>= mp--rem 12) (u64= mp--w0 (h1-lit-u64 "User-Age")) (fx= (bytes-u32-at mp--r (fx+ mp--i 8)) (h1-lit-le "nt: "))) 14 0))
+                ((88)
+                 (cond
+                   ((and (fx>= mp--rem 14) (u64= mp--w0 (h1-lit-u64 "X-Reques")) (fx= (bytes-u32-at mp--r (fx+ mp--i 8)) (h1-lit-le "t-Id")) (fx= (bytes-u16-at mp--r (fx+ mp--i 12)) 8250)) 15)
+                   ((and (fx>= mp--rem 17) (u64= mp--w0 (h1-lit-u64 "X-Forwar")) (u64= (bytes-u64-at mp--r (fx+ mp--i 8)) (h1-lit-u64 "ded-For:")) (fx= (byte mp--r (fx+ mp--i 16)) 32)) 16)
+                   (t 0)))
+                (else 0)))
+            (,pnm (case mp--id ((1) "Accept") ((2) "Accept-Encoding") ((3) "Accept-Language") ((4) "Authorization")
+                    ((5) "Cookie") ((6) "Connection") ((7) "Content-Type") ((8) "Content-Length") ((9) "Cache-Control")
+                    ((10) "Date") ((11) "Host") ((12) "Server") ((13) "Transfer-Encoding") ((14) "User-Agent")
+                    ((15) "X-Request-Id") ((16) "X-Forwarded-For") (else "")))
+            (,pkd (case mp--id ((6) 4) ((8) 2) ((11) 1) ((13) 3) (else 0)))
+            (,pv0 (case mp--id ((0) -1) ((1 5 12) (fx+ mp--i 8)) ((2 3 16) (fx+ mp--i 17)) ((4 9) (fx+ mp--i 15))
+                    ((6 14) (fx+ mp--i 12)) ((7 15) (fx+ mp--i 14)) ((8) (fx+ mp--i 16)) ((10 11) (fx+ mp--i 6))
+                    (else (fx+ mp--i 19)))))
+       ,body))
+
+  ;; Non-recursive framing handler for special headers (kd in 1..4) in parse-hdrs-bounded-raw: tag 0=ok, 2=err, 4=slow-fallback.
+  (def- parse-hdr-special-step ((raw str) (vs i64) (ve i64) (kd i64) (lim1 i64) (st i64) (cl-val i64))
+    -> (values i64 str i64 i64 (? str))
+    (case kd
+      ((1)
+       (cond ((and (not (fx= (fxand st 1) 0)) (not (fx= (fxand st 1024) 0))) (values 2 "" 0 0 "http1: duplicate Host header"))
+             ((and (not (fx= (fxand st 1) 0)) (not (valid-host-raw? raw vs ve))) (values 2 "" 0 0 "http1: invalid Host header value"))
+             (t (values 0 (sub raw vs ve) (fxor (fx- st 4096) 1024) cl-val nil))))
+      ((2)
+       (cond
+         ((not (fx= (fxand st 4) 0)) (values 2 "" 0 0 "http1: Content-Length not allowed in 1xx or 204 response"))
+         ((not (fx= (fxand st 16) 0)) (values 2 "" 0 0 "http1: conflicting Transfer-Encoding and Content-Length headers"))
+         ((and (fx< vs ve) (fx<= (fx- ve vs) 18) (digit? (byte raw vs)))
+          (bind ((cv i64) (ce (? str))) (parse-cl-digits raw vs ve 0)
+            (cond
+              ((not (null ce)) (values 4 "" st cl-val nil))
+              ((and (not (fx= (fxand st 64) 0)) (not (fx= cl-val cv))) (values 2 "" 0 0 "http1: conflicting duplicate Content-Length values"))
+              ((and (not (fx= (fxand st 8) 0)) (fx> cv (fxshr lim1 27))) (values 2 "" 0 0 "http1: Content-Length exceeds max-body-bytes"))
+              (t (values 0 (if (and (fx= (fx- ve vs) 1) (fx= cv 0)) "0" (sub raw vs ve)) (fxor (fx- st 4096) 64) cv nil)))))
+         (t (values 4 "" st cl-val nil))))
+      (else
+       (let ((val (if (fx<= (fx- ve vs) 16) (intern-rfc-val raw vs ve) (sub raw vs ve))))
+         (cond
+           ((and (fx= kd 4) (eq val "keep-alive")) (values 0 val (fxor (fx- st 4096) 256) cl-val nil))
+           ((and (fx= kd 4) (eq val "close")) (values 0 val (fxor (fx- st 4096) 128) cl-val nil))
+           ((and (fx= kd 3) (eq val "chunked"))
+            (cond ((not (fx= (fxand st 2) 0)) (values 2 "" 0 0 "http1: Transfer-Encoding not allowed in HTTP/1.0"))
+                  ((not (fx= (fxand st 4) 0)) (values 2 "" 0 0 "http1: Transfer-Encoding not allowed in 1xx or 204 response"))
+                  ((not (fx= (fxand st 64) 0)) (values 2 "" 0 0 "http1: conflicting Transfer-Encoding and Content-Length headers"))
+                  ((not (fx= (fxand st 512) 0)) (values 2 "" 0 0 "http1: duplicate chunked in Transfer-Encoding"))
+                  (t (values 0 val (fxor (fx- st 4096) 560) cl-val nil))))
+           (t (bind ((st2 i64) (cl2 i64) (serr (? str))) (apply-hdr-semantics-lex (fxshr lim1 27) st cl-val val kd)
+                (if (not (null serr)) (values 2 "" 0 0 serr) (values 0 val st2 cl2 nil)))))))))
+
+  ;; Strictly self-tail-recursive zero-reparse fast header-block loop handling ALL printable-ASCII headers at ANY buffer/body size;
   ;; enforces hdr-end <= min(n, hdr-limit), rem-hdrs > 0, and line <= max-line, preserving acc/st/cl-val on fallback.
   (def- parse-hdrs-bounded-raw ((raw str) (i i64) (n i64) (lim1 i64) (st i64) (cl-val i64)
                                 (acc (list (pair str str)))) -> (values i64 (list (pair str str)) i64 i64 i64 (? str))
     (cond
       ((fx< (fx- n i) 2) (values 4 acc i st cl-val nil))
-      ((fx= (bytes-u16-at raw i) 2573)
-       (values 0 (reverse acc) (fx+ i 2) st cl-val nil))
+      ((fx= (bytes-u16-at raw i) 2573) (values 0 (reverse acc) (fx+ i 2) st cl-val nil))
       ((fx= (fxand st 1073737728) 0) (values 4 acc i st cl-val nil))
       (t
        (let* ((max-line (fxand lim1 134217727))
               (line-cap (fx+ max-line 2))
-              (line-end (if (fx< line-cap (fx- n i)) (fx+ i line-cap) n))
-              (col (scan-hdr-colon-swar raw i line-end)))
-         (if (and (fx> col i) (fx< col line-end) (fx= (byte raw col) 58))
-           (let* ((v0 (if (and (fx< (fx+ col 1) line-end) (fx= (byte raw (fx+ col 1)) 32)) (fx+ col 2) (fx+ col 1)))
-                  (le (scan-ascii-raw raw v0 line-end)))
-             (if (and (fx<= 2 (fx- line-end le)) (fx<= (fx- le i) max-line) (fx= (bytes-u16-at raw le) 2573))
-               (let* ((vs (if (and (fx< v0 le) (ows? (byte raw v0))) (skip-ows-raw raw (fx+ v0 1) le) v0))
-                      (ve (if (and (fx> le vs) (ows? (byte raw (fx- le 1)))) (rskip-ows-raw raw vs (fx- le 1)) le))
-                      (nx (fx+ le 2)))
-                 (bind ((nm str) (kd i64)) (intern-hdr-name-kind raw i (fx- col i))
-                   (case kd
-                     ((0)
-                      (parse-hdrs-bounded-raw raw nx n lim1 (fx- st 4096) cl-val
-                                              (cons (cons nm (intern-rfc-val raw vs ve)) acc)))
-                     ((1)
-                      (cond ((and (not (fx= (fxand st 1) 0)) (not (fx= (fxand st 1024) 0)))
-                             (values 2 nil 0 0 0 "http1: duplicate Host header"))
-                            ((and (not (fx= (fxand st 1) 0)) (not (valid-host-raw? raw vs ve)))
-                             (values 2 nil 0 0 0 "http1: invalid Host header value"))
-                            (t (parse-hdrs-bounded-raw raw nx n lim1 (fxor (fx- st 4096) 1024) cl-val
-                                                       (cons (cons nm (sub raw vs ve)) acc)))))
-                     ((2)
-                       (cond
-                         ((not (fx= (fxand st 4) 0))
-                          (values 2 nil 0 0 0 "http1: Content-Length not allowed in 1xx or 204 response"))
-                         ((not (fx= (fxand st 16) 0))
-                          (values 2 nil 0 0 0 "http1: conflicting Transfer-Encoding and Content-Length headers"))
-                         ((and (fx< vs ve) (fx<= (fx- ve vs) 18) (digit? (byte raw vs)))
-                          (bind ((cv i64) (ce (? str)))
-                            (parse-cl-digits raw vs ve 0)
-                            (cond
-                              ((not (null ce)) (values 4 acc i st cl-val nil))
-                              ((and (not (fx= (fxand st 64) 0)) (not (fx= cl-val cv)))
-                               (values 2 nil 0 0 0 "http1: conflicting duplicate Content-Length values"))
-                              ((and (not (fx= (fxand st 8) 0)) (fx> cv (fxshr lim1 27)))
-                               (values 2 nil 0 0 0 "http1: Content-Length exceeds max-body-bytes"))
-                              (t (parse-hdrs-bounded-raw raw nx n lim1 (fxor (fx- st 4096) 64) cv
-                                                         (cons (cons nm (if (and (fx= (fx- ve vs) 1) (fx= cv 0)) "0" (sub raw vs ve))) acc))))))
-                         (t (values 4 acc i st cl-val nil))))
-                     (else
-                      (let ((val (intern-rfc-val raw vs ve)))
-                        (cond
-                          ((and (fx= kd 4) (eq val "keep-alive"))
-                           (parse-hdrs-bounded-raw raw nx n lim1 (fxor (fx- st 4096) 256) cl-val (cons (cons nm val) acc)))
-                          ((and (fx= kd 4) (eq val "close"))
-                           (parse-hdrs-bounded-raw raw nx n lim1 (fxor (fx- st 4096) 128) cl-val (cons (cons nm val) acc)))
-                          ((and (fx= kd 3) (eq val "chunked"))
-                           (cond ((not (fx= (fxand st 2) 0)) (values 2 nil 0 0 0 "http1: Transfer-Encoding not allowed in HTTP/1.0"))
-                                 ((not (fx= (fxand st 4) 0)) (values 2 nil 0 0 0 "http1: Transfer-Encoding not allowed in 1xx or 204 response"))
-                                 ((not (fx= (fxand st 64) 0)) (values 2 nil 0 0 0 "http1: conflicting Transfer-Encoding and Content-Length headers"))
-                                 ((not (fx= (fxand st 512) 0)) (values 2 nil 0 0 0 "http1: duplicate chunked in Transfer-Encoding"))
-                                 (t (parse-hdrs-bounded-raw raw nx n lim1 (fxor (fx- st 4096) 560) cl-val (cons (cons nm val) acc)))))
-                          (t (bind ((st2 i64) (cl2 i64) (serr (? str))) (apply-hdr-semantics-lex (fxshr lim1 27) st cl-val val kd)
-                               (if (not (null serr))
-                                 (values 2 nil 0 0 0 serr)
-                                 (parse-hdrs-bounded-raw raw nx n lim1 st2 cl2 (cons (cons nm val) acc)))))))))))
-               (values 4 acc i st cl-val nil)))
-           (values 4 acc i st cl-val nil))))))
+              (line-end (if (fx< line-cap (fx- n i)) (fx+ i line-cap) n)))
+         (with-std-hdr-prefix raw i line-end pnm pkd pv0
+           (cond
+             ((and (fx= pkd 4) (fx<= 12 (fx- line-end pv0))
+                   (u64= (bytes-u64-at raw pv0) (h1-lit-u64 "keep-ali"))
+                   (fx= (bytes-u32-at raw (fx+ pv0 8)) (h1-lit-le "ve\r\n")))
+              (parse-hdrs-bounded-raw raw (fx+ pv0 12) n lim1 (fxor (fx- st 4096) 256) cl-val (cons (cons "Connection" "keep-alive") acc)))
+             ((and (fx= pkd 4) (fx<= 7 (fx- line-end pv0)) (fx= (bytes-u56-at raw pv0) (h1-lit-le "close\r\n")))
+              (parse-hdrs-bounded-raw raw (fx+ pv0 7) n lim1 (fxor (fx- st 4096) 128) cl-val (cons (cons "Connection" "close") acc)))
+             ((and (fx= pkd 3) (fx<= 9 (fx- line-end pv0))
+                   (u64= (bytes-u64-at raw pv0) (h1-lit-u64 "chunked\r")) (fx= (byte raw (fx+ pv0 8)) 10))
+              (cond ((not (fx= (fxand st 2) 0)) (values 2 nil 0 0 0 "http1: Transfer-Encoding not allowed in HTTP/1.0"))
+                    ((not (fx= (fxand st 4) 0)) (values 2 nil 0 0 0 "http1: Transfer-Encoding not allowed in 1xx or 204 response"))
+                    ((not (fx= (fxand st 64) 0)) (values 2 nil 0 0 0 "http1: conflicting Transfer-Encoding and Content-Length headers"))
+                    ((not (fx= (fxand st 512) 0)) (values 2 nil 0 0 0 "http1: duplicate chunked in Transfer-Encoding"))
+                    (t (parse-hdrs-bounded-raw raw (fx+ pv0 9) n lim1 (fxor (fx- st 4096) 560) cl-val (cons (cons "Transfer-Encoding" "chunked") acc)))))
+             ((and (fx= pkd 0) (fx> pv0 0) (fx<= 18 (fx- line-end pv0))
+                   (u64= (bytes-u64-at raw pv0) (h1-lit-u64 "applicat"))
+                   (u64= (bytes-u64-at raw (fx+ pv0 8)) (h1-lit-u64 "ion/json")) (fx= (bytes-u16-at raw (fx+ pv0 16)) 2573))
+              (parse-hdrs-bounded-raw raw (fx+ pv0 18) n lim1 (fx- st 4096) cl-val (cons (cons pnm "application/json") acc)))
+             ((and (fx= pkd 0) (fx> pv0 0) (fx<= 10 (fx- line-end pv0))
+                   (u64= (bytes-u64-at raw pv0) (h1-lit-u64 "no-cache")) (fx= (bytes-u16-at raw (fx+ pv0 8)) 2573))
+              (parse-hdrs-bounded-raw raw (fx+ pv0 10) n lim1 (fx- st 4096) cl-val (cons (cons pnm "no-cache") acc)))
+             ((and (fx= pkd 1) (fx< pv0 line-end) (not (ows? (byte raw pv0))))
+              (let ((le0 (scan-host-dns raw pv0 line-end)))
+                (if (and (fx<= 2 (fx- line-end le0)) (fx<= (fx- le0 i) max-line) (fx= (bytes-u16-at raw le0) 2573))
+                  (if (and (not (fx= (fxand st 1) 0)) (not (fx= (fxand st 1024) 0)))
+                    (values 2 nil 0 0 0 "http1: duplicate Host header")
+                    (parse-hdrs-bounded-raw raw (fx+ le0 2) n lim1 (fxor (fx- st 4096) 1024) cl-val (cons (cons "Host" (sub raw pv0 le0)) acc)))
+                  (let ((le (scan-ascii-raw raw pv0 line-end)))
+                    (if (and (fx<= 2 (fx- line-end le)) (fx<= (fx- le i) max-line) (fx= (bytes-u16-at raw le) 2573))
+                      (let ((ve (if (and (fx> le pv0) (ows? (byte raw (fx- le 1)))) (rskip-ows-raw raw pv0 (fx- le 1)) le)))
+                        (bind ((stag i64) (sval str) (st2 i64) (cl2 i64) (serr (? str)))
+                              (parse-hdr-special-step raw pv0 ve 1 lim1 st cl-val)
+                          (if (fx= stag 0) (parse-hdrs-bounded-raw raw (fx+ le 2) n lim1 st2 cl2 (cons (cons "Host" sval) acc))
+                            (values 2 nil 0 0 0 serr))))
+                      (values 4 acc i st cl-val nil))))))
+             (t
+              (bind ((nm str) (kd i64) (v0 i64))
+                    (if (fx> pv0 0) (values pnm pkd pv0)
+                      (let ((col (scan-hdr-colon-swar raw i line-end)))
+                        (if (and (fx> col i) (fx< col line-end) (fx= (byte raw col) 58))
+                          (let ((v1 (if (and (fx< (fx+ col 1) line-end) (fx= (byte raw (fx+ col 1)) 32)) (fx+ col 2) (fx+ col 1))))
+                            (bind ((nm0 str) (kd0 i64)) (intern-hdr-name-kind raw i (fx- col i)) (values nm0 kd0 v1)))
+                          (values "" 0 -1))))
+                (if (fx< v0 0) (values 4 acc i st cl-val nil)
+                  (let ((le (scan-ascii-raw raw v0 line-end)))
+                    (if (and (fx<= 2 (fx- line-end le)) (fx<= (fx- le i) max-line) (fx= (bytes-u16-at raw le) 2573))
+                      (let* ((vs (if (and (fx< v0 le) (ows? (byte raw v0))) (skip-ows-raw raw (fx+ v0 1) le) v0))
+                             (ve (if (and (fx> le vs) (ows? (byte raw (fx- le 1)))) (rskip-ows-raw raw vs (fx- le 1)) le))
+                             (nx (fx+ le 2)))
+                        (if (fx= kd 0)
+                          (let ((val (if (fx<= (fx- ve vs) 16) (intern-rfc-val raw vs ve) (sub raw vs ve))))
+                            (parse-hdrs-bounded-raw raw nx n lim1 (fx- st 4096) cl-val (cons (cons nm val) acc)))
+                          (bind ((stag i64) (sval str) (st2 i64) (cl2 i64) (serr (? str)))
+                                (parse-hdr-special-step raw vs ve kd lim1 st cl-val)
+                            (cond ((fx= stag 0) (parse-hdrs-bounded-raw raw nx n lim1 st2 cl2 (cons (cons nm sval) acc)))
+                                  ((fx= stag 4) (values 4 acc i st cl-val nil))
+                                  (t (values 2 nil 0 0 0 serr))))))
+                      (values 4 acc i st cl-val nil))))))))))))
 
   ;; Exported bounded header-block loop (bounds-checked entry honoring both clamped hi and packed hdr-limit).
   (def- parse-hdrs-bounded ((raw str) (i i64) (n i64) (lim1 i64) (st i64)
@@ -1700,9 +1776,11 @@
     (let ((hsz (hdrs-size-cap rest nb 67108864)))
       (and (fx>= hsz 0) (fx<= (fx+ (fx+ hsz 2) blen) 67108864))))
 
-  ;; Fast NOGC check for DNS host values `[A-Za-z0-9.-]*` (reuses scan-host-dns to avoid macro duplication).
+  ;; Fast NOGC check for DNS host values `[A-Za-z0-9.-]*` (O(1) two-word u64 overlap for 8..16 B hosts).
   (def- host-dns-fast? ((s str) (n i64)) -> bool
-    (fx= (scan-host-dns s 0 n) n))
+    (if (and (fx>= n 8) (fx<= n 16))
+      (and (host-dns8-ok? (bytes-u64-at s (fx- n 8))) (host-dns8-ok? (bytes-u64-at s 0)))
+      (fx= (scan-host-dns s 0 n) n)))
 
   ;; Cold self-tail-recursive fallback loop for rare headers (IPv6/port Host, >1 MiB output, non-interned CL/TE/Host/Conn).
   (def- fmt-emit-hdrs-slow ((sb !strbuf) (hdrs (list (pair str str))) (st i64) (cl-val i64) (body str)
@@ -1839,7 +1917,7 @@
                          (body str) (trailers (list (pair str str)))) -> str
     (let ((tlen (string-length target)) (blen (string-length body)))
       (if (and (eq method "GET") (eq version "HTTP/1.1") (fx> tlen 0) (fx<= tlen 4080) (fx<= blen 16384) (null trailers)
-               (all-vchar-loop target 0 tlen))
+               (all-vchar-raw target 0 tlen))
         (let* ((start-len (fx+ tlen 15))
                ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u56! (strbuf-push-str! (strbuf-push-u32! (strbuf-new (fx+ start-len (fx+ blen 196))) 542393671) target) 13844295917520928) 168636718)))
           (strbuf-to-str (fmt-emit-hdrs-lex s1 headers (fxor 9 (fxshl start-len 12)) 0 body trailers)))
