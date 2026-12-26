@@ -154,21 +154,26 @@
   (def- with-ops-total ((w Writer) (ops (list str)) (total i64)) -> Writer
     (make-writer (writer-open w) ops total (writer-cap w) (writer-err w)
                  (writer-font w) (writer-size w) (writer-y w) (writer-leading w) (writer-doc w)))
+  ;; Appends raw content-stream text to an already-open, error-free Writer without redundant open/ok checks.
+  (def- emit-open ((s str) (w Writer)) -> Writer
+    (let ((nt (fx+ (writer-total w) (len s))))
+      (if (fx> nt (writer-cap w)) (fail "pdf: output exceeds limit" w) (with-ops-total w (cons s (writer-ops w)) nt))))
   ;; Appends raw content-stream text to the open page (opening a default page first), tracking the output size.
   (def emit ((s str) (w Writer)) -> Writer
     (cond
-      ((not (ok? w)) w)
+      ((fx> (len (writer-err w)) 0) w)
       ((not (writer-open w)) (emit s (add-page (wdoc-pw (writer-doc w)) (wdoc-ph (writer-doc w)) w)))
       ((fx> (fx+ (writer-total w) (len s)) (writer-cap w)) (fail "pdf: output exceeds limit" w))
       (t (with-ops-total w (cons s (writer-ops w)) (fx+ (writer-total w) (len s))))))
   ;; Appends one formatted real followed by a space to sb.
   (def- sb-fsp ((sb !strbuf) (x f64)) -> !strbuf (strbuf-push-byte! (po/fmt-real-into! sb x) 32))
-  ;; Appends two formatted reals and an operator suffix (e.g. "m\n" or "l\n").
-  (def- sb-xy-op ((sb !strbuf) (x f64) (y f64) (op str)) -> !strbuf
-    (strbuf-push-str! (sb-fsp (sb-fsp sb x) y) op))
-  ;; Appends six formatted reals and an operator suffix (e.g. "c\n" or "cm\n").
-  (def- sb-6-op ((sb !strbuf) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (op str)) -> !strbuf
-    (strbuf-push-str! (sb-fsp (sb-fsp (sb-fsp (sb-fsp (sb-fsp (sb-fsp sb a) b) c) d) e) f) op))
+  ;; Appends two formatted reals and a 2-byte LE u16 operator (e.g. "m\n" = 2669, "l\n" = 2668).
+  (def- sb-xy-u16 ((sb !strbuf) (x f64) (y f64) (op16 i64)) -> !strbuf
+    (strbuf-push-u16! (sb-fsp (sb-fsp sb x) y) op16))
+  ;; Appends six formatted reals and "c\n" (is-cm=nil) or "cm\n" (is-cm=t).
+  (def- sb-6-op ((sb !strbuf) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (is-cm bool)) -> !strbuf
+    (let (((s1 !strbuf) (sb-fsp (sb-fsp (sb-fsp (sb-fsp (sb-fsp (sb-fsp sb a) b) c) d) e) f)))
+      (if is-cm (strbuf-push-byte! (strbuf-push-u16! s1 28003) 10) (strbuf-push-u16! s1 2659))))
 
   ;; Pages
   ;; Finishes the open page (content joined, Flate-compressed when enabled); the content counts at its encoded size plus 200 bytes of page framing, and a compressed copy that grew past the output limit records the limit error.
@@ -225,112 +230,92 @@
     (let ((enc (winansi font s)))
       (f64/ (f64* (f64 (bytes-width (font-width-table font w) enc 0 (len enc) 0)) size) 1000.0)))
 
-  ;; Preformatted "BT /Fk " prefix for standard font index 0..13 (skips integer formatting on every text show).
-  (def- bt-font-pfx ((i i64)) -> str
-    (case i
-      ((0) "BT /F1 ") ((1) "BT /F2 ") ((2) "BT /F3 ") ((3) "BT /F4 ") ((4) "BT /F5 ")
-      ((5) "BT /F6 ") ((6) "BT /F7 ") ((7) "BT /F8 ") ((8) "BT /F9 ") ((9) "BT /F10 ")
-      ((10) "BT /F11 ") ((11) "BT /F12 ") ((12) "BT /F13 ") (else "BT /F14 ")))
-
+  ;; Pushes "BT /F<i+1> " directly into sb via inline u56/byte stores (zero jump table, zero push-str call).
+  (def- push-bt-font! ((sb !strbuf) (i i64)) -> !strbuf
+    (cond ((and (fx>= i 0) (fx< i 9)) (strbuf-push-u56! sb (fx+ 9060277251232834 (fxshl (fx+ i 1) 40))))
+          ((and (fx>= i 9) (fx< i 14)) (strbuf-push-byte! (strbuf-push-u56! sb (fx+ 13564976390231106 (fxshl (fx- i 9) 48))) 32))
+          (t (strbuf-push-byte! (strbuf-push-u56! sb 14690876297073730) 32))))
   ;; Records a font as used (first use order), fast-pathing when i is already the head of fonts.
   (def- use-font ((i i64) (w Writer)) -> Writer
     (let* ((d (writer-doc w)) (fs (wdoc-fonts d)))
       (cond ((and (pairp fs) (fx= (car fs) i)) w)
             ((not (null (member i fs))) w)
             (t (writer-with-doc w (wdoc-with-fonts d (cons i fs)))))))
-
   ;; The writer with a page open (a default one is added when none is), for builders that check sizes before they build; a failed writer is returned as it is.
   (def- opened ((w Writer)) -> Writer
-    (if (or (writer-open w) (not (ok? w))) w (add-page (wdoc-pw (writer-doc w)) (wdoc-ph (writer-doc w)) w)))
-
+    (if (or (writer-open w) (fx> (len (writer-err w)) 0)) w (add-page (wdoc-pw (writer-doc w)) (wdoc-ph (writer-doc w)) w)))
   ;; True when n bytes plus the escaped literal of s fit the output cap: the bounds len+2 and 4*len+2 settle most strings at once, and only those between them are measured up to room with po/literal-len-cap.
   (def- lit-fits? ((n i64) (s str) (w Writer)) -> bool
     (let ((room (fx- (fx- (out-cap w) (writer-total w)) n)))
       (cond ((fx> (fx+ (len s) 2) room) nil) ((fx<= (fx+ (fx* 4 (len s)) 2) room) t) (t (fx<= (po/literal-len-cap s room) room)))))
-
   ;; Finishes a text show chunk in sb after validating the escaped literal fits the output cap (zero huge alloc on rejection).
-  (def- show-lit-sb ((sb !strbuf) (enc str) (post str) (w Writer)) -> Writer
-    (let ((hlen (strbuf-len sb)))
-      (if (not (lit-fits? (fx+ hlen (len post)) enc w))
+  (def- show-lit-sb ((sb !strbuf) (enc str) (spaced bool) (w Writer)) -> Writer
+    (let ((hlen (strbuf-len sb)) (plen (if spaced 12 7)))
+      (if (not (lit-fits? (fx+ hlen plen) enc w))
         (fail "pdf: output exceeds limit" w)
-        (let (((dst !strbuf) (if (fx<= (len enc) 4096)
-                               sb
-                               (let ((cap (fx+ (fx+ hlen (len enc)) (fx+ (len post) 16))))
-                                 (strbuf-push-str! (strbuf-new (if (fx> cap 67108864) 67108864 cap)) (strbuf-to-str sb))))))
-          (emit (strbuf-to-str (strbuf-push-str! (po/escape-literal-into! dst enc) post)) (use-font (writer-font w) w))))))
-
+        (let* (((dst !strbuf) (if (fx<= (len enc) 4096)
+                                sb
+                                (let ((cap (fx+ (fx+ hlen (len enc)) (fx+ plen 16))))
+                                  (strbuf-push-str! (strbuf-new (if (fx> cap 67108864) 67108864 cap)) (strbuf-to-str sb)))))
+               ((s1 !strbuf) (po/escape-literal-into! dst enc))
+               ((s2 !strbuf) (if spaced (strbuf-push-str! s1 " Tj 0 Tw ET\n") (strbuf-push-u56! s1 2907405640422432))))
+          (emit-open (strbuf-to-str s2) (use-font (writer-font w) w))))))
   ;; Shows already-encoded bytes at (x, y) with the current font (bounds-checked before any large strbuf allocation).
   (def text-raw ((x f64) (y f64) (enc str) (w0 Writer)) -> Writer
     (let ((w (opened w0)))
       (cond
-        ((not (ok? w)) w)
+        ((fx> (len (writer-err w)) 0) w)
         ((fx> (fx+ (len enc) 2) (fx- (out-cap w) (writer-total w))) (fail "pdf: output exceeds limit" w))
         (t
          (let* ((init-sz (if (fx<= (len enc) 4096) (fx+ (len enc) 64) 64))
-                ((s1 !strbuf) (strbuf-push-str! (strbuf-new init-sz) (bt-font-pfx (writer-font w))))
-                ((s2 !strbuf) (strbuf-push-str! (po/fmt-real-into! s1 (writer-size w)) " Tf "))
-                ((s3 !strbuf) (sb-xy-op s2 x y "Td ")))
-           (show-lit-sb s3 enc " Tj ET\n" w))))))
-
+                ((s1 !strbuf) (push-bt-font! (strbuf-new init-sz) (writer-font w)))
+                ((s2 !strbuf) (strbuf-push-u32! (po/fmt-real-into! s1 (writer-size w)) 543577120))
+                ((s3 !strbuf) (strbuf-push-u32! (po/fmt-real-into! (sb-fsp s2 x) y) 543446048)))
+           (show-lit-sb s3 enc nil w))))))
   ;; Shows already-encoded bytes at (x, y) with word spacing tw (Tw, reset to 0 afterwards), for justified lines.
   (def text-spaced ((x f64) (y f64) (enc str) (tw f64) (w0 Writer)) -> Writer
     (let ((w (opened w0)))
       (cond
-        ((not (ok? w)) w)
+        ((fx> (len (writer-err w)) 0) w)
         ((fx> (fx+ (len enc) 2) (fx- (out-cap w) (writer-total w))) (fail "pdf: output exceeds limit" w))
         (t
          (let* ((init-sz (if (fx<= (len enc) 4096) (fx+ (len enc) 80) 80))
-                ((s1 !strbuf) (strbuf-push-str! (strbuf-new init-sz) (bt-font-pfx (writer-font w))))
-                ((s2 !strbuf) (strbuf-push-str! (po/fmt-real-into! s1 (writer-size w)) " Tf "))
-                ((s3 !strbuf) (strbuf-push-str! (po/fmt-real-into! s2 tw) " Tw "))
-                ((s4 !strbuf) (sb-xy-op s3 x y "Td ")))
-           (show-lit-sb s4 enc " Tj 0 Tw ET\n" w))))))
-
+                ((s1 !strbuf) (push-bt-font! (strbuf-new init-sz) (writer-font w)))
+                ((s2 !strbuf) (strbuf-push-u32! (po/fmt-real-into! s1 (writer-size w)) 543577120))
+                ((s3 !strbuf) (strbuf-push-u32! (po/fmt-real-into! s2 tw) 544691232))
+                ((s4 !strbuf) (strbuf-push-u32! (po/fmt-real-into! (sb-fsp s3 x) y) 543446048)))
+           (show-lit-sb s4 enc t w))))))
   ;; Shows UTF-8 text at (x, y) (baseline origin) with the current font and size.
-  (def text ((x f64) (y f64) (s str) (w Writer)) -> Writer (if (not (ok? w)) w (text-raw x y (winansi (writer-font w) s) w)))
-
+  (def text ((x f64) (y f64) (s str) (w Writer)) -> Writer (if (fx> (len (writer-err w)) 0) w (text-raw x y (winansi (writer-font w) s) w)))
   ;; Graphics state and paths
-
   ;; Clamps a color component to 0..1 (NaN becomes 0).
   (def- unit ((v f64)) -> f64 (cond ((not (f64= v v)) 0.0) ((f64< v 0.0) 0.0) ((f64> v 1.0) 1.0) (t v)))
-
-  ;; Emits three clamped RGB components and an operator suffix ("rg\n" or "RG\n").
-  (def- emit-rgb ((rv f64) (gv f64) (bv f64) (op str) (w Writer)) -> Writer
-    (if (not (ok? w)) w
-      (emit (strbuf-to-str (strbuf-push-str! (sb-fsp (sb-fsp (sb-fsp (strbuf-new 32) (unit rv)) (unit gv)) (unit bv)) op)) w)))
-
-  ;; Emits one formatted real and an operator suffix ("g\n", "G\n" or "w\n").
-  (def- emit-1f ((v f64) (op str) (w Writer)) -> Writer
-    (if (not (ok? w)) w
-      (emit (strbuf-to-str (strbuf-push-str! (sb-fsp (strbuf-new 24) v) op)) w)))
-
+  ;; Emits three clamped RGB components and "rg\n" (op16=26482) or "RG\n" (op16=18258).
+  (def- emit-rgb ((rv f64) (gv f64) (bv f64) (op16 i64) (w Writer)) -> Writer
+    (if (fx> (len (writer-err w)) 0) w
+      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! (sb-fsp (sb-fsp (sb-fsp (strbuf-new 32) (unit rv)) (unit gv)) (unit bv)) op16) 10)) w)))
+  ;; Emits one formatted real and a 2-byte LE u16 operator ("g\n"=2663, "G\n"=2631, "w\n"=2679).
+  (def- emit-1f ((v f64) (op16 i64) (w Writer)) -> Writer
+    (if (fx> (len (writer-err w)) 0) w
+      (emit (strbuf-to-str (strbuf-push-u16! (sb-fsp (strbuf-new 24) v) op16)) w)))
   ;; Fill color in RGB (components 0..1), zero-alloc fast path for black (0 0 0 rg).
   (def set-fill-rgb ((rv f64) (gv f64) (bv f64) (w Writer)) -> Writer
-    (if (and (f64= rv 0.0) (f64= gv 0.0) (f64= bv 0.0)) (emit "0 0 0 rg\n" w) (emit-rgb rv gv bv "rg\n" w)))
-
+    (if (and (f64= rv 0.0) (f64= gv 0.0) (f64= bv 0.0)) (emit "0 0 0 rg\n" w) (emit-rgb rv gv bv 26482 w)))
   ;; Stroke color in RGB (components 0..1), zero-alloc fast path for black (0 0 0 RG).
   (def set-stroke-rgb ((rv f64) (gv f64) (bv f64) (w Writer)) -> Writer
-    (if (and (f64= rv 0.0) (f64= gv 0.0) (f64= bv 0.0)) (emit "0 0 0 RG\n" w) (emit-rgb rv gv bv "RG\n" w)))
-
+    (if (and (f64= rv 0.0) (f64= gv 0.0) (f64= bv 0.0)) (emit "0 0 0 RG\n" w) (emit-rgb rv gv bv 18258 w)))
   ;; Fill gray level (0 black .. 1 white), zero-alloc fast paths for 0 and 1.
   (def set-fill-gray ((g f64) (w Writer)) -> Writer
-    (cond ((f64= g 0.0) (emit "0 g\n" w)) ((f64= g 1.0) (emit "1 g\n" w)) (t (emit-1f (unit g) "g\n" w))))
-
+    (cond ((f64= g 0.0) (emit "0 g\n" w)) ((f64= g 1.0) (emit "1 g\n" w)) (t (emit-1f (unit g) 2663 w))))
   ;; Stroke gray level, zero-alloc fast paths for 0 and 1.
   (def set-stroke-gray ((g f64) (w Writer)) -> Writer
-    (cond ((f64= g 0.0) (emit "0 G\n" w)) ((f64= g 1.0) (emit "1 G\n" w)) (t (emit-1f (unit g) "G\n" w))))
-
+    (cond ((f64= g 0.0) (emit "0 G\n" w)) ((f64= g 1.0) (emit "1 G\n" w)) (t (emit-1f (unit g) 2631 w))))
   ;; Line width in points (clamped to non-negative finite values per ISO 32000-1 Table 57), zero-alloc common widths.
   (def set-line-width ((lw f64) (w Writer)) -> Writer
     (cond
-      ((not (f64> lw 0.0)) (emit "0 w\n" w))
-      ((f64= lw 0.5) (emit "0.5 w\n" w))
-      ((f64= lw 1.0) (emit "1 w\n" w))
-      ((f64= lw 0.25) (emit "0.25 w\n" w))
-      ((f64= lw 0.75) (emit "0.75 w\n" w))
-      ((f64= lw 1.5) (emit "1.5 w\n" w))
-      ((f64= lw 2.0) (emit "2 w\n" w))
-      (t (emit-1f lw "w\n" w))))
+      ((not (f64> lw 0.0)) (emit "0 w\n" w)) ((f64= lw 0.5) (emit "0.5 w\n" w)) ((f64= lw 1.0) (emit "1 w\n" w))
+      ((f64= lw 0.25) (emit "0.25 w\n" w)) ((f64= lw 0.75) (emit "0.75 w\n" w)) ((f64= lw 1.5) (emit "1.5 w\n" w))
+      ((f64= lw 2.0) (emit "2 w\n" w)) (t (emit-1f lw 2679 w))))
 
   ;; Dash pattern (on/off lengths) and phase; an empty list restores solid lines. A pattern too long for the output cap records the limit error before its text is joined.
   (def set-dash ((pat (list f64)) (phase f64) (w0 Writer)) -> Writer
@@ -391,133 +376,105 @@
 
   ;; Concatenates a transformation matrix (cm).
   (def transform ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (w Writer)) -> Writer
-    (if (not (ok? w)) w (emit (strbuf-to-str (sb-6-op (strbuf-new 64) a b c d e f "cm\n")) w)))
-
+    (if (fx> (len (writer-err w)) 0) w (emit (strbuf-to-str (sb-6-op (strbuf-new 64) a b c d e f t)) w)))
   ;; Path construction: m, l, c, h and re.
   (def move-to ((x f64) (y f64) (w Writer)) -> Writer
-    (if (not (ok? w)) w (emit (strbuf-to-str (sb-xy-op (strbuf-new 32) x y "m\n")) w)))
-
+    (if (fx> (len (writer-err w)) 0) w (emit (strbuf-to-str (sb-xy-u16 (strbuf-new 32) x y 2669)) w)))
   ;; Straight segment to (x, y).
   (def line-to ((x f64) (y f64) (w Writer)) -> Writer
-    (if (not (ok? w)) w (emit (strbuf-to-str (sb-xy-op (strbuf-new 32) x y "l\n")) w)))
-
+    (if (fx> (len (writer-err w)) 0) w (emit (strbuf-to-str (sb-xy-u16 (strbuf-new 32) x y 2668)) w)))
   ;; Cubic Bezier segment with control points (x1, y1), (x2, y2) ending at (x3, y3).
   (def curve-to ((x1 f64) (y1 f64) (x2 f64) (y2 f64) (x3 f64) (y3 f64) (w Writer)) -> Writer
-    (if (not (ok? w)) w (emit (strbuf-to-str (sb-6-op (strbuf-new 64) x1 y1 x2 y2 x3 y3 "c\n")) w)))
-
+    (if (fx> (len (writer-err w)) 0) w (emit (strbuf-to-str (sb-6-op (strbuf-new 64) x1 y1 x2 y2 x3 y3 nil)) w)))
   ;; Closes the current subpath.
   (def close-path ((w Writer)) -> Writer (emit "h\n" w))
-
   ;; Rectangle subpath.
   (def rect-path ((x f64) (y f64) (rw f64) (rh f64) (w Writer)) -> Writer
-    (if (not (ok? w)) w (emit (strbuf-to-str (strbuf-push-str! (sb-fsp (sb-fsp (sb-fsp (sb-fsp (strbuf-new 48) x) y) rw) rh) "re\n")) w)))
-
+    (if (fx> (len (writer-err w)) 0) w
+      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! (sb-fsp (sb-fsp (sb-fsp (sb-fsp (strbuf-new 48) x) y) rw) rh) 25970) 10)) w)))
   ;; Strokes the path.
   (def stroke ((w Writer)) -> Writer (emit "S\n" w))
-
   ;; Fills the path (nonzero winding).
   (def fill ((w Writer)) -> Writer (emit "f\n" w))
-
   ;; Fills and strokes the path.
   (def fill-stroke ((w Writer)) -> Writer (emit "B\n" w))
-
   ;; Intersects the clip with the current path and ends it (W n).
   (def clip ((w Writer)) -> Writer (emit "W n\n" w))
-
-  ;; Paint operator string for 'stroke, 'fill or 'both.
-  (def- paint-op ((style sym)) -> str
-    (cond ((eq style 'fill) "f\n") ((eq style 'both) "B\n") (t "S\n")))
-
+  ;; Paint operator as 2-byte LE u16 ("f\n"=2662, "B\n"=2626, "S\n"=2643).
+  (def- paint-u16 ((style sym)) -> i64 (cond ((eq style 'fill) 2662) ((eq style 'both) 2626) (t 2643)))
   ;; A stroked line segment (emitted as one chunk, byte-identical to move-to + line-to + stroke).
   (def line ((x1 f64) (y1 f64) (x2 f64) (y2 f64) (w Writer)) -> Writer
-    (if (not (ok? w)) w
-      (emit (strbuf-to-str (strbuf-push-str! (sb-xy-op (sb-xy-op (strbuf-new 48) x1 y1 "m\n") x2 y2 "l\n") "S\n")) w)))
-
+    (if (fx> (len (writer-err w)) 0) w
+      (emit (strbuf-to-str (strbuf-push-u16! (sb-xy-u16 (sb-xy-u16 (strbuf-new 48) x1 y1 2669) x2 y2 2668) 2643)) w)))
   ;; A rectangle painted with style 'stroke, 'fill or 'both (emitted as one chunk).
   (def rect ((x f64) (y f64) (rw f64) (rh f64) (style sym) (w Writer)) -> Writer
-    (if (not (ok? w)) w
-      (emit (strbuf-to-str (strbuf-push-str! (sb-fsp (sb-fsp (sb-fsp (sb-fsp (strbuf-new 48) x) y) rw) rh)
-                                              (cond ((eq style 'fill) "re\nf\n") ((eq style 'both) "re\nB\n") (t "re\nS\n"))))
+    (if (fx> (len (writer-err w)) 0) w
+      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u32! (sb-fsp (sb-fsp (sb-fsp (sb-fsp (strbuf-new 48) x) y) rw) rh)
+                                                (cond ((eq style 'fill) 1711957362) ((eq style 'both) 1107977586) (t 1393190258))) 10))
             w)))
-
   ;; Bezier circle constant (4 * (sqrt 2 - 1) / 3).
   (def- kappa () -> f64 0.5522847498)
-
   ;; A rectangle with corner radius rad, drawn with four quarter-circle Bezier arcs in one chunk.
   (def rounded-rect ((x f64) (y f64) (rw f64) (rh f64) (rad f64) (style sym) (w Writer)) -> Writer
-    (if (not (ok? w)) w
+    (if (fx> (len (writer-err w)) 0) w
       (let* ((xe (f64+ x rw)) (ye (f64+ y rh))
              (x0 (if (f64< rw 0.0) xe x)) (x2 (if (f64< rw 0.0) x xe))
              (y0 (if (f64< rh 0.0) ye y)) (y2 (if (f64< rh 0.0) y ye))
-             (aw (if (f64< rw 0.0) (f64- 0.0 rw) rw))
-             (ah (if (f64< rh 0.0) (f64- 0.0 rh) rh))
-             (rmax (f64min (f64/ aw 2.0) (f64/ ah 2.0)))
-             (r0 (if (f64> rad 0.0) rad 0.0))
-             (rr (if (f64> r0 rmax) rmax r0))
-             (k (f64* rr (kappa)))
-             ((s0 !strbuf) (sb-xy-op (strbuf-new 256) (f64+ x0 rr) y0 "m\n"))
-             ((s1 !strbuf) (sb-xy-op s0 (f64- x2 rr) y0 "l\n"))
-             ((s2 !strbuf) (sb-6-op s1 (f64+ (f64- x2 rr) k) y0 x2 (f64- (f64+ y0 rr) k) x2 (f64+ y0 rr) "c\n"))
-             ((s3 !strbuf) (sb-xy-op s2 x2 (f64- y2 rr) "l\n"))
-             ((s4 !strbuf) (sb-6-op s3 x2 (f64+ (f64- y2 rr) k) (f64+ (f64- x2 rr) k) y2 (f64- x2 rr) y2 "c\n"))
-             ((s5 !strbuf) (sb-xy-op s4 (f64+ x0 rr) y2 "l\n"))
-             ((s6 !strbuf) (sb-6-op s5 (f64- (f64+ x0 rr) k) y2 x0 (f64+ (f64- y2 rr) k) x0 (f64- y2 rr) "c\n"))
-             ((s7 !strbuf) (sb-xy-op s6 x0 (f64+ y0 rr) "l\n"))
-             ((s8 !strbuf) (sb-6-op s7 x0 (f64- (f64+ y0 rr) k) (f64- (f64+ x0 rr) k) y0 (f64+ x0 rr) y0 "c\n")))
-        (emit (strbuf-to-str (strbuf-push-str! (strbuf-push-str! s8 "h\n") (paint-op style))) w))))
-
+             (aw (if (f64< rw 0.0) (f64- 0.0 rw) rw)) (ah (if (f64< rh 0.0) (f64- 0.0 rh) rh))
+             (rmax (f64min (f64/ aw 2.0) (f64/ ah 2.0))) (r0 (if (f64> rad 0.0) rad 0.0))
+             (rr (if (f64> r0 rmax) rmax r0)) (k (f64* rr (kappa)))
+             ((s0 !strbuf) (sb-xy-u16 (strbuf-new 256) (f64+ x0 rr) y0 2669))
+             ((s1 !strbuf) (sb-xy-u16 s0 (f64- x2 rr) y0 2668))
+             ((s2 !strbuf) (sb-6-op s1 (f64+ (f64- x2 rr) k) y0 x2 (f64- (f64+ y0 rr) k) x2 (f64+ y0 rr) nil))
+             ((s3 !strbuf) (sb-xy-u16 s2 x2 (f64- y2 rr) 2668))
+             ((s4 !strbuf) (sb-6-op s3 x2 (f64+ (f64- y2 rr) k) (f64+ (f64- x2 rr) k) y2 (f64- x2 rr) y2 nil))
+             ((s5 !strbuf) (sb-xy-u16 s4 (f64+ x0 rr) y2 2668))
+             ((s6 !strbuf) (sb-6-op s5 (f64- (f64+ x0 rr) k) y2 x0 (f64+ (f64- y2 rr) k) x0 (f64- y2 rr) nil))
+             ((s7 !strbuf) (sb-xy-u16 s6 x0 (f64+ y0 rr) 2668))
+             ((s8 !strbuf) (sb-6-op s7 x0 (f64- (f64+ y0 rr) k) (f64- (f64+ x0 rr) k) y0 (f64+ x0 rr) y0 nil)))
+        (emit (strbuf-to-str (strbuf-push-u32! s8 (fxor 2664 (fxshl (paint-u16 style) 16)))) w))))
   ;; Minimum of two reals.
   (def- f64min ((a f64) (b f64)) -> f64 (if (f64< b a) b a))
-
-  ;; Appends l segments through the remaining points directly into sb and finishes with suffix, or "" if exceeding room.
-  (def- poly-segs-sb ((pts (list (pair f64 f64))) (sb !strbuf) (room i64) (suffix str)) -> str
+  ;; Appends l segments through the remaining points directly into sb and finishes with close+paint u16/u32, or "" if exceeding room.
+  (def- poly-segs-sb ((pts (list (pair f64 f64))) (sb !strbuf) (room i64) (close? bool) (op16 i64)) -> str
     (cond
       ((fx> (strbuf-len sb) room) "")
-      ((null pts) (strbuf-to-str (strbuf-push-str! sb suffix)))
-      (t (poly-segs-sb (cdr pts) (sb-xy-op sb (car (car pts)) (cdr (car pts)) "l\n") room suffix))))
-
+      ((null pts) (strbuf-to-str (if close? (strbuf-push-u32! sb (fxor 2664 (fxshl op16 16))) (strbuf-push-u16! sb op16))))
+      (t (poly-segs-sb (cdr pts) (sb-xy-u16 sb (car (car pts)) (cdr (car pts)) 2668) room close? op16))))
   ;; A closed polygon through (x . y) points, painted with a style (bounded by output cap before growth).
   (def polygon ((pts (list (pair f64 f64))) (style sym) (w0 Writer)) -> Writer
     (let ((w (opened w0)))
-      (if (or (null pts) (not (ok? w)))
-        w
+      (if (or (null pts) (fx> (len (writer-err w)) 0)) w
         (let ((room (fx- (out-cap w) (writer-total w))))
-          (if (fx< room 10)
-            (fail "pdf: output exceeds limit" w)
-            (let ((chunk (poly-segs-sb (cdr pts) (sb-xy-op (strbuf-new 64) (car (car pts)) (cdr (car pts)) "m\n")
-                                       (fx- room 4) (cat "h\n" (paint-op style)))))
-              (if (fx= (len chunk) 0) (fail "pdf: output exceeds limit" w) (emit chunk w))))))))
-
+          (if (fx< room 10) (fail "pdf: output exceeds limit" w)
+            (let ((chunk (poly-segs-sb (cdr pts) (sb-xy-u16 (strbuf-new 64) (car (car pts)) (cdr (car pts)) 2669)
+                                       (fx- room 4) t (paint-u16 style))))
+              (if (fx= (len chunk) 0) (fail "pdf: output exceeds limit" w) (emit-open chunk w))))))))
   ;; An open stroked polyline through (x . y) points (bounded by output cap before growth).
   (def polyline ((pts (list (pair f64 f64))) (w0 Writer)) -> Writer
     (let ((w (opened w0)))
-      (if (or (null pts) (not (ok? w)))
-        w
+      (if (or (null pts) (fx> (len (writer-err w)) 0)) w
         (let ((room (fx- (out-cap w) (writer-total w))))
-          (if (fx< room 8)
-            (fail "pdf: output exceeds limit" w)
-            (let ((chunk (poly-segs-sb (cdr pts) (sb-xy-op (strbuf-new 64) (car (car pts)) (cdr (car pts)) "m\n")
-                                       (fx- room 2) "S\n")))
-              (if (fx= (len chunk) 0) (fail "pdf: output exceeds limit" w) (emit chunk w))))))))
-
+          (if (fx< room 8) (fail "pdf: output exceeds limit" w)
+            (let ((chunk (poly-segs-sb (cdr pts) (sb-xy-u16 (strbuf-new 64) (car (car pts)) (cdr (car pts)) 2669)
+                                       (fx- room 2) nil 2643)))
+              (if (fx= (len chunk) 0) (fail "pdf: output exceeds limit" w) (emit-open chunk w))))))))
   ;; An ellipse centered at (cx, cy) with radii rx, ry, from four Bezier arcs in one chunk.
   (def ellipse ((cx f64) (cy f64) (rx f64) (ry f64) (style sym) (w Writer)) -> Writer
-    (if (not (ok? w)) w
+    (if (fx> (len (writer-err w)) 0) w
       (let* ((kx (f64* rx (kappa))) (ky (f64* ry (kappa)))
-             ((s0 !strbuf) (sb-xy-op (strbuf-new 256) (f64+ cx rx) cy "m\n"))
-             ((s1 !strbuf) (sb-6-op s0 (f64+ cx rx) (f64+ cy ky) (f64+ cx kx) (f64+ cy ry) cx (f64+ cy ry) "c\n"))
-             ((s2 !strbuf) (sb-6-op s1 (f64- cx kx) (f64+ cy ry) (f64- cx rx) (f64+ cy ky) (f64- cx rx) cy "c\n"))
-             ((s3 !strbuf) (sb-6-op s2 (f64- cx rx) (f64- cy ky) (f64- cx kx) (f64- cy ry) cx (f64- cy ry) "c\n"))
-             ((s4 !strbuf) (sb-6-op s3 (f64+ cx kx) (f64- cy ry) (f64+ cx rx) (f64- cy ky) (f64+ cx rx) cy "c\n")))
-        (emit (strbuf-to-str (strbuf-push-str! (strbuf-push-str! s4 "h\n") (paint-op style))) w))))
-
+             ((s0 !strbuf) (sb-xy-u16 (strbuf-new 256) (f64+ cx rx) cy 2669))
+             ((s1 !strbuf) (sb-6-op s0 (f64+ cx rx) (f64+ cy ky) (f64+ cx kx) (f64+ cy ry) cx (f64+ cy ry) nil))
+             ((s2 !strbuf) (sb-6-op s1 (f64- cx kx) (f64+ cy ry) (f64- cx rx) (f64+ cy ky) (f64- cx rx) cy nil))
+             ((s3 !strbuf) (sb-6-op s2 (f64- cx rx) (f64- cy ky) (f64- cx kx) (f64- cy ry) cx (f64- cy ry) nil))
+             ((s4 !strbuf) (sb-6-op s3 (f64+ cx kx) (f64- cy ry) (f64+ cx rx) (f64- cy ky) (f64+ cx rx) cy nil)))
+        (emit (strbuf-to-str (strbuf-push-u32! s4 (fxor 2664 (fxshl (paint-u16 style) 16)))) w))))
   ;; A circle.
   (def circle ((cx f64) (cy f64) (rad f64) (style sym) (w Writer)) -> Writer (ellipse cx cy rad rad style w))
-
   ;; A stroked cubic Bezier curve.
   (def bezier ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64) (x3 f64) (y3 f64) (w Writer)) -> Writer
-    (if (not (ok? w)) w
-      (emit (strbuf-to-str (strbuf-push-str! (sb-6-op (sb-xy-op (strbuf-new 80) x0 y0 "m\n") x1 y1 x2 y2 x3 y3 "c\n") "S\n")) w)))
+    (if (fx> (len (writer-err w)) 0) w
+      (emit (strbuf-to-str (strbuf-push-u16! (sb-6-op (sb-xy-u16 (strbuf-new 80) x0 y0 2669) x1 y1 x2 y2 x3 y3 nil) 2643)) w)))
 
   ;; Images
 
@@ -858,12 +815,10 @@
            (h0 (fxshr (fx* hi 205) 11)) (h1 (fx- hi (fx* h0 10)))
            ((s1 !strbuf) (strbuf-push-u16! sb (fxor (fx+ 48 h0) (fxshl (fx+ 48 h1) 8))))
            ((s2 !strbuf) (strbuf-push-u64! s1 (u64-or (dec4-u32 mid) (u64-shl (dec4-u32 lo) 32)))))
-      (strbuf-push-str! s2 " 00000 n\r\n")))
-
+      (strbuf-push-u16! (strbuf-push-u64! s2 (u64-or 808464416 (u64-shl 1847603248 32))) 2573)))
   ;; Appends all xref entries to sb.
   (def- push-xref-entries! ((offs (list i64)) (sb !strbuf)) -> !strbuf
     (if (null offs) sb (push-xref-entries! (cdr offs) (push-xref-entry! sb (car offs)))))
-
   ;; The xref table, trailer and startxref for objects 1..n (in order) built in one !strbuf.
   (def- tail ((offs (list i64)) (size i64) (xref-at i64) (id str)) -> str
     (let* (((s0 !strbuf) (strbuf-new (fx+ (fx* 20 size) 160)))
@@ -872,10 +827,8 @@
            ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s2 "trailer\n<< /Size ") size) " /Root 1 0 R /Info 4 0 R /ID [<"))
            ((s4 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s3 id) "> <") id) ">] >>\nstartxref\n")))
       (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! s4 xref-at) "\n%%EOF\n"))))
-
   ;; Sum of string lengths.
   (def- total-len ((xs (list str)) (acc i64)) -> i64 (if (null xs) acc (total-len (cdr xs) (fx+ acc (len (car xs))))))
-
   ;; Builds the document bytes: finishes the open page (an empty writer gets one blank page), lays out objects, checks the exact size against the output limit before concatenating, and appends the xref and trailer.
   (def render ((w0 Writer)) -> (r/Result str str)
     (let* ((d0 (writer-doc w0))
@@ -901,15 +854,12 @@
               (let* ((offs (offsets objs (len header) nil))
                      (id (sub (po/hex-encode (sha256 (cat (str body-len) (string-join (map-first objs 64 nil) "")))) 1 33)))
                 (r/Ok (bytes-concat (append (cons header objs) (list (tail offs size body-len id))))))))))))
-
   ;; The first k objects (for the document ID digest).
   (def- map-first ((xs (list str)) (k i64) (acc (list str))) -> (list str)
     (if (or (null xs) (fx<= k 0)) (reverse acc) (map-first (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
   ;; "n 0 R" page references.
   (def- annot-refs-list ((nums (vec i64)) (i i64) (acc (list str))) -> (list str)
     (if (fx>= i (len nums)) (reverse acc) (annot-refs-list nums (fx+ i 1) (cons (cat (str (at nums i)) " 0 R") acc))))
-
   ;; Font objects in first-use order.
   (def- font-objs ((fs (list i64)) (num i64) (acc (list str))) -> (list str)
     (if (null fs) (reverse acc) (font-objs (cdr fs) (fx+ num 1) (cons (obj num (font-body (car fs))) acc)))))
