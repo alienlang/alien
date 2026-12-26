@@ -1,7 +1,7 @@
 ;;; Formatting preflight helpers and leading UTF-8 BOM collision planner for data.csv (O(1) stack, no extra allocations in planner).
 (module data.csv_bom
   (export csv-formula? csv-escape-formula-impl csv-clamp-limit csv-clamp-fx csv-pack-parse-lim
-          csv-plan-row0 csv-q0-need csv-push-q0)
+          csv-plan-row0 csv-q0-need csv-push-q0 csv-valid-flat-offs?)
   (import result :as res)
 
   ;; Match the leading spreadsheet formula triggers (=, +, -, @, TAB, CR) via a 56-bit mask with zero branch chains.
@@ -225,4 +225,21 @@
            (framing (fx+ (fx- w0 1) (if (fx> (fxand pack 262144) 0) 2 1))))
       (if (and (fx> w0 0) (fx<= w0 (fxshr pack 42)) (fx<= w0 budget) (fx<= framing rem))
         (csv-bom-plan r0 d qb qall escf (fxand (fxshr pack 21) 2097151) (fx- rem framing) pfx)
-        0))))
+        0)))
+
+  ;; Verify CsvFlat offset monotonicity, US(31)/RS(30) row terminators, and absence of interior RS bytes.
+  (def- valid-flat-loop ((data str) (dlen i64) (offs i32-vec) (r i64) (nrows i64) (prev i64)) -> bool
+    (if (fx>= r nrows)
+      (fx= prev dlen)
+      (let ((nx (i32-vec-ref offs (fx+ r 1))))
+        (if (and (fx<= (fx+ prev 2) nx) (fx<= nx dlen)
+                 (fx= (byte data (fx- nx 2)) 31) (fx= (byte data (fx- nx 1)) 30)
+                 (fx< (bytes-find-byte-in data prev (fx- nx 2) 30) 0))
+          (valid-flat-loop data dlen offs (fx+ r 1) nrows nx)
+          nil))))
+
+  ;; Validate complete CsvFlat framing and offset-table invariants before constructing a CsvFlat record.
+  (def csv-valid-flat-offs? ((data str) (dlen i64) (offs i32-vec) (nrows i64)) -> bool
+    (and (fx>= nrows 0) (fx>= dlen 0) (fx= dlen (string-length data))
+         (fx= (i32-vec-len offs) (fx+ nrows 1)) (fx= (i32-vec-ref offs 0) 0)
+         (valid-flat-loop data dlen offs 0 nrows 0))))

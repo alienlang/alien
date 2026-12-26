@@ -25,7 +25,9 @@
           JsSchema jsschema-p js-compile js-compile-opts js-compile-text js-validate js-valid? js-validate-text
           js-schema-draft js-schema-size
           SchemaError schemaerror-p schemaerror-instance-path schemaerror-schema-path schemaerror-keyword
-          schemaerror-message js-error-text)
+          schemaerror-message js-error-text
+          js-validate-batch-par js-valid-batch-par js-validate-text-batch-par
+          jsonschema-validate-batch-par jsonschema-valid-batch-par jsonschema-validate-text-batch-par)
   (import result :as res)
   (import jtools.jsonpath :as jp)
   (import jtools.jsonpatch :as jpt)
@@ -1810,4 +1812,180 @@
   (def js-validate-text ((s JsSchema) (text str)) -> (res/Result (? bool) (list SchemaError))
     (match (jp/jval-parse text)
       ((res/Err e) (res/Err (list (make-schemaerror "" "" "json" e))))
-      ((res/Ok v) (js-validate s v)))))
+      ((res/Ok v) (js-validate s v))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave-bounded parallel batch validation (pmap-vec, statically separated from scalar APIs)
+  ;; Clamps requested batch worker thread count to [1, 16].
+  (def- batch-threads ((threads i64)) -> i64
+    (cond ((fx<= threads 1) 1) ((fx> threads 16) 16) (t threads)))
+  ;; Fills reversed list of (lo . hi) pairs into dst[idx..0].
+  (def- batch-fill-ranges ((rs (list (pair i64 i64))) (dst (!vec (pair i64 i64))) (idx i64)) -> (vec (pair i64 i64))
+    (if (fx< idx 0) (let ((done dst)) done) (batch-fill-ranges (cdr rs) (put dst idx (car rs)) (fx- idx 1))))
+  ;; Partitions [lo..hi) into k even ranges, padding 2..3 ranges to 4 with (0 . 0) sentinels for real T=2/3 concurrency.
+  (def- batch-ranges ((lo i64) (hi i64) (k i64) (j i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= j k)
+      (let* ((want (if (and (fx>= k 2) (fx< k 4)) 4 k))
+             ((dst (!vec (pair i64 i64))) (vec-make want (cons 0 0))))
+        (batch-fill-ranges acc dst (fx- k 1)))
+      (let* ((span (fx- hi lo))
+             (r0 (fx+ lo (fx/ (fx* j span) k)))
+             (r1 (fx+ lo (fx/ (fx* (fx+ j 1) span) k))))
+        (batch-ranges lo hi k (fx+ j 1) (cons (cons r0 r1) acc)))))
+  ;; Copies slice vector src[0..cn) into dst starting at out-i.
+  (def- (batch-copy-into v) ((src (vec v)) (i i64) (cn i64) (dst (!vec v)) (out-i i64)) -> (!vec v)
+    (if (fx>= i cn) dst (batch-copy-into src (fx+ i 1) cn (put dst out-i (vec-ref src i)) (fx+ out-i 1))))
+  ;; Installs k worker result vectors into dst starting at out-i in strict index order.
+  (def- (batch-install-parts v) ((parts (vec (vec v))) (j i64) (k i64) (dst (!vec v)) (out-i i64)) -> (!vec v)
+    (if (fx>= j k) dst
+      (let* ((cv (vec-ref parts j)) (cn (vec-len cv)))
+        (batch-install-parts parts (fx+ j 1) k (batch-copy-into cv 0 cn dst out-i) (fx+ out-i cn)))))
+  ;; Copies wave validation results into dst, leaving shared outer (res/Ok nil) untouched on valid slots.
+  (def- batch-copy-res ((src (vec (res/Result (? bool) (list SchemaError)))) (i i64) (cn i64)
+                        (dst (!vec (res/Result (? bool) (list SchemaError)))) (out-i i64))
+      -> (!vec (res/Result (? bool) (list SchemaError)))
+    (if (fx>= i cn) dst
+      (let ((r (vec-ref src i)))
+        (batch-copy-res src (fx+ i 1) cn
+          (match r ((res/Ok _) dst) ((res/Err _) (put dst out-i r))) (fx+ out-i 1)))))
+
+  ;; Validates JVal slice docs[i..hi) sequentially into dst[0..hi-lo), keeping shared (res/Ok nil) on valid items.
+  (def- val-slice ((s JsSchema) (docs (vec jp/JVal)) (lo i64) (i i64) (hi i64)
+                   (dst (!vec (res/Result (? bool) (list SchemaError)))))
+      -> (vec (res/Result (? bool) (list SchemaError)))
+    (if (fx>= i hi) (let ((done dst)) done)
+      (let ((r (js-validate s (vec-ref docs i))))
+        (val-slice s docs lo (fx+ i 1) hi
+          (match r ((res/Ok _) dst) ((res/Err _) (put dst (fx- i lo) r)))))))
+
+  ;; Runs one parallel JVal validation wave over docs[wlo..whi) inside with-arena.
+  (def- val-wave ((s JsSchema) (docs (vec jp/JVal)) (wlo i64) (whi i64) (tw i64)) -> (vec (res/Result (? bool) (list SchemaError)))
+    (let* ((cnt (fx- whi wlo)) (k (if (fx< cnt tw) cnt tw)) (ok0 (res/Ok nil)))
+      (if (fx<= k 1)
+        (val-slice s docs wlo wlo whi (vec-make cnt ok0))
+        (let* ((ranges (batch-ranges wlo whi k 0 nil))
+               (parts (pmap-vec
+                        (lambda ((rg (pair i64 i64))) -> (vec (res/Result (? bool) (list SchemaError)))
+                          (let ((lo (car rg)) (hi (cdr rg)))
+                            (if (fx>= lo hi) (vec)
+                              (with-arena (val-slice s docs lo lo hi (vec-make (fx- hi lo) (res/Ok nil)))))))
+                        ranges))
+               ((merged (!vec (res/Result (? bool) (list SchemaError))))
+                (batch-install-parts parts 0 k (vec-make cnt ok0) 0))
+               (done merged))
+          done))))
+
+  ;; Streams wave-bounded JVal validation across docs[i..n) into dst.
+  (def- val-waves ((s JsSchema) (docs (vec jp/JVal)) (i i64) (n i64) (tw i64)
+                   (dst (!vec (res/Result (? bool) (list SchemaError)))))
+      -> (vec (res/Result (? bool) (list SchemaError)))
+    (if (fx>= i n) (let ((done dst)) done)
+      (let* ((whi (let ((e (fx+ i 1024))) (if (fx> e n) n e)))
+             (wv (with-arena (val-wave s docs i whi tw))))
+        (val-waves s docs whi n tw (batch-copy-res wv 0 (vec-len wv) dst i)))))
+
+  ;; Validates a vector of JVal documents against compiled schema s in parallel (bit-exact with sequential js-validate).
+  (def js-validate-batch-par ((s JsSchema) (docs (vec jp/JVal)) (threads i64))
+      -> (vec (res/Result (? bool) (list SchemaError)))
+    (let ((n (vec-len docs)) (tw (batch-threads threads)))
+      (cond
+        ((fx= n 0) (vec))
+        ((fx< n 4) (val-slice s docs 0 0 n (vec-make n (res/Ok nil))))
+        (t (val-waves s docs 0 n tw (vec-make n (res/Ok nil)))))))
+
+  ;; Checks validity of docs[i..hi) directly into bool vector dst[0..hi-lo) (immediate bools -> zero heap-graph xfer).
+  (def- valid-slice ((s JsSchema) (docs (vec jp/JVal)) (lo i64) (i i64) (hi i64) (dst (!vec bool))) -> (vec bool)
+    (if (fx>= i hi) (let ((done dst)) done)
+      (valid-slice s docs lo (fx+ i 1) hi (put dst (fx- i lo) (js-valid? s (vec-ref docs i))))))
+
+  ;; Runs one parallel validity wave over docs[wlo..whi) inside with-arena.
+  (def- valid-wave ((s JsSchema) (docs (vec jp/JVal)) (wlo i64) (whi i64) (tw i64)) -> (vec bool)
+    (let* ((cnt (fx- whi wlo)) (k (if (fx< cnt tw) cnt tw)))
+      (if (fx<= k 1)
+        (valid-slice s docs wlo wlo whi (vec-make cnt nil))
+        (let* ((ranges (batch-ranges wlo whi k 0 nil))
+               (parts (pmap-vec
+                        (lambda ((rg (pair i64 i64))) -> (vec bool)
+                          (let ((lo (car rg)) (hi (cdr rg)))
+                            (if (fx>= lo hi) (vec)
+                              (with-arena (valid-slice s docs lo lo hi (vec-make (fx- hi lo) nil))))))
+                        ranges))
+               ((merged (!vec bool)) (batch-install-parts parts 0 k (vec-make cnt nil) 0))
+               (done merged))
+          done))))
+
+  ;; Streams wave-bounded parallel validity checks across docs[i..n) into dst.
+  (def- valid-waves ((s JsSchema) (docs (vec jp/JVal)) (i i64) (n i64) (tw i64) (dst (!vec bool))) -> (vec bool)
+    (if (fx>= i n) (let ((done dst)) done)
+      (let* ((whi (let ((e (fx+ i 4096))) (if (fx> e n) n e)))
+             (wv (with-arena (valid-wave s docs i whi tw))))
+        (valid-waves s docs whi n tw (batch-copy-into wv 0 (vec-len wv) dst i)))))
+
+  ;; Checks validity of a vector of JVal documents in parallel (bit-exact with sequential js-valid?).
+  (def js-valid-batch-par ((s JsSchema) (docs (vec jp/JVal)) (threads i64)) -> (vec bool)
+    (let ((n (vec-len docs)) (tw (batch-threads threads)))
+      (cond
+        ((fx= n 0) (vec))
+        ((fx< n 4) (valid-slice s docs 0 0 n (vec-make n nil)))
+        (t (valid-waves s docs 0 n tw (vec-make n nil))))))
+
+  ;; Advances text-batch wave end up to at most max-docs items and max-bytes total text bytes.
+  (def- text-wave-end ((texts (vec str)) (i i64) (n i64) (max-docs i64) (max-bytes i64) (cnt i64) (bs i64)) -> i64
+    (if (or (fx>= i n) (fx>= cnt max-docs)) i
+      (let ((nb (fx+ bs (string-length (vec-ref texts i)))))
+        (if (and (fx> cnt 0) (fx> nb max-bytes)) i
+          (text-wave-end texts (fx+ i 1) n max-docs max-bytes (fx+ cnt 1) nb)))))
+
+  ;; Parses and validates JSON text slice texts[i..hi) sequentially into dst[0..hi-lo), keeping shared (res/Ok nil).
+  (def- val-text-slice ((s JsSchema) (texts (vec str)) (lo i64) (i i64) (hi i64)
+                        (dst (!vec (res/Result (? bool) (list SchemaError)))))
+      -> (vec (res/Result (? bool) (list SchemaError)))
+    (if (fx>= i hi) (let ((done dst)) done)
+      (let ((r (js-validate-text s (vec-ref texts i))))
+        (val-text-slice s texts lo (fx+ i 1) hi
+          (match r ((res/Ok _) dst) ((res/Err _) (put dst (fx- i lo) r)))))))
+
+  ;; Runs one parallel JSON text parse + validate wave inside with-arena (reclaiming temporary JVal trees per wave).
+  (def- val-text-wave ((s JsSchema) (texts (vec str)) (wlo i64) (whi i64) (tw i64)) -> (vec (res/Result (? bool) (list SchemaError)))
+    (let* ((cnt (fx- whi wlo)) (k (if (fx< cnt tw) cnt tw)) (ok0 (res/Ok nil)))
+      (if (fx<= k 1)
+        (val-text-slice s texts wlo wlo whi (vec-make cnt ok0))
+        (let* ((ranges (batch-ranges wlo whi k 0 nil))
+               (parts (pmap-vec
+                        (lambda ((rg (pair i64 i64))) -> (vec (res/Result (? bool) (list SchemaError)))
+                          (let ((lo (car rg)) (hi (cdr rg)))
+                            (if (fx>= lo hi) (vec)
+                              (with-arena (val-text-slice s texts lo lo hi (vec-make (fx- hi lo) (res/Ok nil)))))))
+                        ranges))
+               ((merged (!vec (res/Result (? bool) (list SchemaError))))
+                (batch-install-parts parts 0 k (vec-make cnt ok0) 0))
+               (done merged))
+          done))))
+
+  ;; Streams byte-bounded parallel JSON text validation waves across texts[i..n) into dst.
+  (def- val-text-waves ((s JsSchema) (texts (vec str)) (i i64) (n i64) (tw i64)
+                        (dst (!vec (res/Result (? bool) (list SchemaError)))))
+      -> (vec (res/Result (? bool) (list SchemaError)))
+    (if (fx>= i n) (let ((done dst)) done)
+      (let* ((whi (text-wave-end texts i n 1024 2097152 0 0))
+             (wv (with-arena (val-text-wave s texts i whi tw))))
+        (val-text-waves s texts whi n tw (batch-copy-res wv 0 (vec-len wv) dst i)))))
+
+  ;; Parses and validates a vector of JSON strings against schema s in parallel (bit-exact with js-validate-text).
+  (def js-validate-text-batch-par ((s JsSchema) (texts (vec str)) (threads i64))
+      -> (vec (res/Result (? bool) (list SchemaError)))
+    (let ((n (vec-len texts)) (tw (batch-threads threads)))
+      (cond
+        ((fx= n 0) (vec))
+        ((fx< n 4) (val-text-slice s texts 0 0 n (vec-make n (res/Ok nil))))
+        (t (val-text-waves s texts 0 n tw (vec-make n (res/Ok nil)))))))
+
+  ;; Alias for js-validate-batch-par.
+  (def jsonschema-validate-batch-par ((s JsSchema) (docs (vec jp/JVal)) (threads i64)) -> (vec (res/Result (? bool) (list SchemaError)))
+    (js-validate-batch-par s docs threads))
+  ;; Alias for js-valid-batch-par.
+  (def jsonschema-valid-batch-par ((s JsSchema) (docs (vec jp/JVal)) (threads i64)) -> (vec bool)
+    (js-valid-batch-par s docs threads))
+  ;; Alias for js-validate-text-batch-par.
+  (def jsonschema-validate-text-batch-par ((s JsSchema) (texts (vec str)) (threads i64)) -> (vec (res/Result (? bool) (list SchemaError)))
+    (js-validate-text-batch-par s texts threads)))

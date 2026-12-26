@@ -1,0 +1,892 @@
+;;; tests/stdlib/formats/json/data_par_test.aln -- Comprehensive parallel parity, boundary, first-error,
+;;; hostile/OOM, nested pmap-vec, and mutant-killing suite for data.csv_par, jtools.jsonl_par, json batch,
+;;; and jsonschema batch validation across T = 1, 2, 3, 4, 8, 16.
+
+(import data.csv :as csv)
+(import data.csv_par :as csvp)
+(import jtools.jsonl :as jsonl)
+(import jtools.jsonl_par :as jsonlp)
+(import json :as json)
+(import jsonschema :as js)
+(import jtools.jsonpath :as jp)
+(import result :as res)
+
+;; Fail loudly with descriptive message if condition is false.
+(def- ck ((label str) (cond bool)) -> bool
+  (if cond t (error (cat "ASSERTION FAILED: " label))))
+
+;; Repeat string s exactly n times in O(log n) steps.
+(def- rep-str ((s str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) s)
+    (t (let ((h (rep-str s (fxshr n 1))))
+         (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; Build nested JSON array of depth d (e.g. d=2 -> "[[1]]").
+(def- nested-arr-str ((d i64)) -> str
+  (cat (rep-str "[" d) "1" (rep-str "]" d)))
+
+;; Build nested Alien vector of depth d for stringify depth testing.
+(def- nested-vec ((d i64))
+  (if (fx<= d 0) 1 (vec (nested-vec (fx- d 1)))))
+
+;; Compare two CsvFlat results for exact external data, length, row-offs, and nrows parity.
+(def- flat-res-eq? ((a (res/Result csv/CsvFlat str)) (b (res/Result csv/CsvFlat str))) -> bool
+  (match a
+    ((res/Err ea) (match b ((res/Err eb) (equal ea eb)) ((res/Ok _) nil)))
+    ((res/Ok fa)
+     (match b
+       ((res/Err _) nil)
+       ((res/Ok fb)
+        (and (fx= (csv/csvflat-nrows fa) (csv/csvflat-nrows fb))
+             (fx= (csv/csvflat-data-len fa) (csv/csvflat-data-len fb))
+             (equal (csv/csvflat-data fa) (csv/csvflat-data fb))
+             (equal (csv/csvflat-row-offs fa) (csv/csvflat-row-offs fb))))))))
+
+;; Verify csv-parse-opts-par matches scalar csv-parse-opts across T = 1, 2, 3, 4, 8, 16.
+(def- check-csv-parse-all-t ((label str) (src str) (opts csv/CsvOpts)) -> bool
+  (let ((want (csv/csv-parse-opts src opts)))
+    (and (ck (cat label " T1") (equal (csvp/csv-parse-opts-par src opts 1) want))
+         (ck (cat label " T2") (equal (csvp/csv-parse-opts-par src opts 2) want))
+         (ck (cat label " T3") (equal (csvp/csv-parse-opts-par src opts 3) want))
+         (ck (cat label " T4") (equal (csvp/csv-parse-opts-par src opts 4) want))
+         (ck (cat label " T8") (equal (csvp/csv-parse-opts-par src opts 8) want))
+         (ck (cat label " T16") (equal (csvp/csv-parse-opts-par src opts 16) want)))))
+
+;; Verify csv-parse-flat-opts-par matches scalar csv-parse-flat-opts across T = 1, 2, 3, 4, 8, 16.
+(def- check-csv-flat-all-t ((label str) (src str) (opts csv/CsvOpts)) -> bool
+  (let ((want (csv/csv-parse-flat-opts src opts)))
+    (and (ck (cat label " flat T1") (flat-res-eq? (csvp/csv-parse-flat-opts-par src opts 1) want))
+         (ck (cat label " flat T2") (flat-res-eq? (csvp/csv-parse-flat-opts-par src opts 2) want))
+         (ck (cat label " flat T3") (flat-res-eq? (csvp/csv-parse-flat-opts-par src opts 3) want))
+         (ck (cat label " flat T4") (flat-res-eq? (csvp/csv-parse-flat-opts-par src opts 4) want))
+         (ck (cat label " flat T8") (flat-res-eq? (csvp/csv-parse-flat-opts-par src opts 8) want))
+         (ck (cat label " flat T16") (flat-res-eq? (csvp/csv-parse-flat-opts-par src opts 16) want)))))
+
+;; Verify csv-format-opts-par matches scalar csv-format-opts across T = 1, 2, 3, 4, 8, 16.
+(def- check-csv-fmt-all-t ((label str) (rows (vec (vec str))) (opts csv/CsvOpts)) -> bool
+  (let ((want (csv/csv-format-opts rows opts)))
+    (and (ck (cat label " fmt T1") (equal (csvp/csv-format-opts-par rows opts 1) want))
+         (ck (cat label " fmt T2") (equal (csvp/csv-format-opts-par rows opts 2) want))
+         (ck (cat label " fmt T3") (equal (csvp/csv-format-opts-par rows opts 3) want))
+         (ck (cat label " fmt T4") (equal (csvp/csv-format-opts-par rows opts 4) want))
+         (ck (cat label " fmt T8") (equal (csvp/csv-format-opts-par rows opts 8) want))
+         (ck (cat label " fmt T16") (equal (csvp/csv-format-opts-par rows opts 16) want)))))
+
+;; Sweep padding offsets 0..15 so chunk boundaries land on quoted newlines, escaped quotes, and CRLF splits.
+(def- sweep-csv-boundary ((pad i64) (opts csv/CsvOpts)) -> bool
+  (if (fx>= pad 16) t
+    (let* ((pfx (rep-str "x" pad))
+           (qrow (cat pfx ",\"a\nb\r\nc\rd\",\"q\"\"q\"\"\"\"\nmore\",end\r\n"))
+           (doc (rep-str qrow 1200)))
+      (and (check-csv-parse-all-t (cat "csv-q-sweep-" (str pad)) doc opts)
+           (check-csv-flat-all-t (cat "csv-q-sweep-" (str pad)) doc opts)
+           (sweep-csv-boundary (fx+ pad 1) opts)))))
+
+;; CSV parallel parity, quoted-newline boundaries, dialects, BOM, caps, and dual-error first-error order tests.
+(def- test-csv-par () -> bool
+  (let* ((o (csv/default-csv-opts))
+         (bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (lf-doc (rep-str "123,alpha,7.5,ok,tag\n" 2500))
+         (cr-doc (rep-str "123,alpha,7.5\r" 4000))
+         (crlf-q (rep-str "1,\"hello\r\nworld\",\"a\"\"b\"\"c\",z\r\n" 1800))
+         ;; Huge single quoted field spanning multiple coarse byte blocks (50 KiB inside quotes).
+         (huge-q (cat (rep-str "a,b,c\n" 2000) "1,\"" (rep-str "line-inside-quote\n" 2800) "\",3\n"
+                      (rep-str "d,e,f\n" 2000)))
+         ;; BOM + quoted + ragged vs strict.
+         (bom-doc (cat bom crlf-q))
+         (semi-opts (csv/csvopts-with-quote-byte (csv/csvopts-with-delimiter o ";") "'"))
+         (semi-doc (rep-str "a;'b;c\nd''e';f\r\n" 2500))
+         (strict-opts (csv/csvopts-with-strict-cols o t))
+         (ragged-doc (cat (rep-str "a,b,c\n" 3000) "x,y\n" (rep-str "a,b,c\n" 3000)))
+         ;; Dual-error inputs: error in chunk 0 vs different error in chunk 1.
+         (dual-err1 (cat (rep-str "a,b,c\n" 1000) "bad\"stray,b,c\n" (rep-str "a,b,c\n" 3000) "\"unclosed"))
+         (dual-err2 (cat (rep-str "a,b,c\n" 1000) "\"trail\"x,b,c\n" (rep-str "a,b,c\n" 3000) "bad\"stray,b\n"))
+         ;; max-rows breach BEFORE later syntax error.
+         (cap-doc (rep-str "10,20,30,40,50,60,70,80\n" 2000))
+         (cap-err-doc (cat (rep-str "10,20,30,40,50,60,70,80\n" 1600) "bad\"quote,1\n"))
+         ;; Reserved 0x1F byte precedence in flat parser.
+         (res-doc (cat (rep-str "a,b,c\n" 2000) "bad\"quote\n" (rep-str "a,b,c\n" 2000) (bytes-byte 31) "\n"))
+         (rows-ok (match (csv/csv-parse crlf-q) ((res/Ok rs) rs) ((res/Err e) (error e))))
+         (tbl-ok (match (csv/csv-parse-records (cat "h1,h2,h3,h4\r\n" crlf-q))
+                   ((res/Ok tb) tb) ((res/Err e) (error e)))))
+    (and
+      ;; Basic non-string, empty, BOM-only, invalid dialect parity.
+      (ck "csv non-string" (equal (csvp/csv-parse-par 42 4) (csv/csv-parse 42)))
+      (ck "csv flat non-string" (flat-res-eq? (csvp/csv-parse-flat-par 42 4) (csv/csv-parse-flat 42)))
+      (ck "csv empty" (equal (csvp/csv-parse-par "" 4) (csv/csv-parse "")))
+      (ck "csv bom-only" (equal (csvp/csv-parse-par bom 4) (csv/csv-parse bom)))
+      (ck "csv bad dialect"
+        (let ((bo (csv/csvopts-with-delimiter o "\"")))
+          (equal (csvp/csv-parse-opts-par lf-doc bo 4) (csv/csv-parse-opts lf-doc bo))))
+      ;; Full T1..T16 parity across LF, CR, CRLF+quotes, huge cross-block quoted field, BOM, custom dialect, ragged.
+      (check-csv-parse-all-t "csv-lf" lf-doc o)
+      (check-csv-flat-all-t "csv-lf" lf-doc o)
+      (check-csv-parse-all-t "csv-cr" cr-doc o)
+      (check-csv-flat-all-t "csv-cr" cr-doc o)
+      (check-csv-parse-all-t "csv-crlf-q" crlf-q o)
+      (check-csv-flat-all-t "csv-crlf-q" crlf-q o)
+      (check-csv-parse-all-t "csv-huge-q" huge-q o)
+      (check-csv-flat-all-t "csv-huge-q" huge-q o)
+      (check-csv-parse-all-t "csv-bom-strip" bom-doc o)
+      (check-csv-parse-all-t "csv-bom-keep" bom-doc (csv/csvopts-with-strip-bom o nil))
+      (check-csv-parse-all-t "csv-semi-quote" semi-doc semi-opts)
+      (check-csv-flat-all-t "csv-semi-quote" semi-doc semi-opts)
+      (check-csv-parse-all-t "csv-ragged-ok" ragged-doc o)
+      (check-csv-parse-all-t "csv-ragged-strict-err" ragged-doc strict-opts)
+      (check-csv-flat-all-t "csv-ragged-strict-err" ragged-doc strict-opts)
+      ;; Boundary sweep across 16 padding offsets.
+      (sweep-csv-boundary 0 o)
+      ;; Dual-error first-error order & reserved byte precedence.
+      (check-csv-parse-all-t "csv-dual-err1" dual-err1 o)
+      (check-csv-parse-all-t "csv-dual-err2" dual-err2 o)
+      (check-csv-flat-all-t "csv-flat-res-prec" res-doc o)
+      ;; Tight cap - 1 / cap / cap + 1 checks for max-rows, max-cells, max-bytes, max-cols, max-field-bytes.
+      (check-csv-parse-all-t "csv-max-rows-m1" cap-doc (csv/csvopts-with-max-rows o 1999))
+      (check-csv-parse-all-t "csv-max-rows-eq" cap-doc (csv/csvopts-with-max-rows o 2000))
+      (check-csv-parse-all-t "csv-max-rows-p1" cap-doc (csv/csvopts-with-max-rows o 2001))
+      (check-csv-parse-all-t "csv-max-rows-before-syn" cap-err-doc (csv/csvopts-with-max-rows o 1500))
+      (check-csv-parse-all-t "csv-max-cells-m1" cap-doc (csv/csvopts-with-max-cells o 15999))
+      (check-csv-parse-all-t "csv-max-cells-eq" cap-doc (csv/csvopts-with-max-cells o 16000))
+      (check-csv-parse-all-t "csv-max-cells-p1" cap-doc (csv/csvopts-with-max-cells o 16001))
+      (check-csv-parse-all-t "csv-max-cols-m1" cap-doc (csv/csvopts-with-max-cols o 7))
+      (check-csv-parse-all-t "csv-max-cols-eq" cap-doc (csv/csvopts-with-max-cols o 8))
+      (check-csv-parse-all-t "csv-max-bytes-m1" cap-doc (csv/csvopts-with-max-bytes o (fx- (string-length cap-doc) 1)))
+      (check-csv-parse-all-t "csv-max-bytes-eq" cap-doc (csv/csvopts-with-max-bytes o (string-length cap-doc)))
+      (check-csv-parse-all-t "csv-max-field-m1" lf-doc (csv/csvopts-with-max-field-bytes o 4))
+      (check-csv-parse-all-t "csv-max-field-eq" lf-doc (csv/csvopts-with-max-field-bytes o 5))
+      ;; Parallel formatters: default, LF, quote-all, escape-formulas, BOM-prefixed Row 0, caps, table.
+      (check-csv-fmt-all-t "csv-fmt-def" rows-ok o)
+      (check-csv-fmt-all-t "csv-fmt-lf" rows-ok (csv/csvopts-with-crlf o nil))
+      (check-csv-fmt-all-t "csv-fmt-qall" rows-ok (csv/csvopts-with-quote-all o t))
+      (check-csv-fmt-all-t "csv-fmt-escf" rows-ok (csv/csvopts-with-escape-formulas o t))
+      (check-csv-fmt-all-t "csv-fmt-semi" rows-ok semi-opts)
+      (let* ((bom-rows (vec-set rows-ok 0 (vec (cat bom "cell0") "b" "c" "d")))
+             (fmt-bytes (match (csv/csv-format-opts rows-ok o) ((res/Ok s) (string-length s)) ((res/Err e) (error e)))))
+        (and
+          (check-csv-fmt-all-t "csv-fmt-bom-row0" bom-rows o)
+          (check-csv-fmt-all-t "csv-fmt-max-bytes-m1" rows-ok (csv/csvopts-with-max-bytes o (fx- fmt-bytes 1)))
+          (check-csv-fmt-all-t "csv-fmt-max-bytes-eq" rows-ok (csv/csvopts-with-max-bytes o fmt-bytes))
+          (check-csv-fmt-all-t "csv-fmt-max-cells-m1" rows-ok (csv/csvopts-with-max-cells o (fx- (fx* (vec-len rows-ok) 4) 1)))
+          (check-csv-fmt-all-t "csv-fmt-max-cells-eq" rows-ok (csv/csvopts-with-max-cells o (fx* (vec-len rows-ok) 4)))
+          (ck "csv-fmt-table T4" (equal (csvp/csv-format-table-par tbl-ok 4) (csv/csv-format-table tbl-ok)))
+          (ck "csv-fmt-table T16" (equal (csvp/csv-format-table-par tbl-ok 16) (csv/csv-format-table tbl-ok))))))))
+
+;; Pure line-number-sensitive JSONL filter predicate (mutant-killer: proves global 1-based line-no parity).
+(def- pred-mod7 (v (ln i64)) -> bool (fx= (fxmod ln 7) 3))
+
+;; Verify jsonl/parse-lines-par matches scalar jsonl/parse-lines across T = 1, 2, 3, 4, 8, 16.
+(def- check-jsonl-parse-all-t ((label str) (src str)) -> bool
+  (let ((want (jsonl/parse-lines src)))
+    (and (ck (cat label " T1") (equal (jsonl/parse-lines-par src 1) want))
+         (ck (cat label " T2") (equal (jsonl/parse-lines-par src 2) want))
+         (ck (cat label " T3") (equal (jsonl/parse-lines-par src 3) want))
+         (ck (cat label " T4") (equal (jsonl/parse-lines-par src 4) want))
+         (ck (cat label " T8") (equal (jsonl/parse-lines-par src 8) want))
+         (ck (cat label " T16") (equal (jsonl/parse-lines-par src 16) want)))))
+
+;; Verify jsonl/parse-lines-opts-par matches T=1 across T = 2, 3, 4, 8, 16.
+(def- check-jsonl-opts-all-t ((label str) (src str) (opts jsonlp/JsonlOpts)) -> bool
+  (let ((want (jsonl/parse-lines-opts-par src opts 1)))
+    (and (ck (cat label " opts T2") (equal (jsonl/parse-lines-opts-par src opts 2) want))
+         (ck (cat label " opts T3") (equal (jsonl/parse-lines-opts-par src opts 3) want))
+         (ck (cat label " opts T4") (equal (jsonl/parse-lines-opts-par src opts 4) want))
+         (ck (cat label " opts T8") (equal (jsonl/parse-lines-opts-par src opts 8) want))
+         (ck (cat label " opts T16") (equal (jsonl/parse-lines-opts-par src opts 16) want)))))
+
+;; JSONL parallel parity, exact 1-based physical line numbers, dual-error order, caps, and filter-encode tests.
+(def- test-jsonl-par () -> bool
+  (let* ((o (jsonl/jsonl-default-opts))
+         (blk (cat "{\"id\":1,\"k\":\"alpha\",\"arr\":[1,2,3]}\n"
+                   "   \t\r\n"
+                   "{\"id\":2,\"k\":\"beta\",\"ok\":true}\r\n"
+                   "\n"))
+         (doc (cat (rep-str blk 800) "{\"last\":99}"))
+         ;; Dual-error JSONL: error at line 802 (chunk 0/1) vs error at line 2402 (chunk 2/3).
+         (err-doc (cat (rep-str blk 200) "   \n{bad1\n" (rep-str blk 400) "{bad2\n" (rep-str blk 200)))
+         ;; Cap-vs-error precedence: 600 valid records + syntax error at record 601.
+         (cap-src (rep-str "{\"v\":42,\"s\":\"payload-0123456789\"}\n" 1500))
+         (cap-err (cat (rep-str "{\"v\":42,\"s\":\"payload-0123456789\"}\n" 1200) "{broken\n"
+                       (rep-str "{\"v\":42,\"s\":\"payload-0123456789\"}\n" 300)))
+         ;; Depth cap - 1 / cap / cap + 1 document (> 32 KiB so parallel path activates).
+         (dep-doc (cat (rep-str "{\"ok\":true,\"pad\":\"0123456789abcdef0123456789abcdef\"}\n" 700)
+                       (nested-arr-str 6) "\n"
+                       (rep-str "{\"ok\":true,\"pad\":\"0123456789abcdef0123456789abcdef\"}\n" 200)))
+         (parsed (cdr (jsonl/parse-lines doc)))
+         (enc-want (jsonl/encode-lines parsed))
+         (filt-want (jsonl/filter-encode-lines doc pred-mod7)))
+    (and
+      ;; Empty and blank-only documents.
+      (check-jsonl-parse-all-t "jsonl-empty" "")
+      (check-jsonl-parse-all-t "jsonl-blanks" "\n  \t \r\n\n")
+      ;; Valid multi-chunk document with blank lines, CRLF, missing final LF.
+      (check-jsonl-parse-all-t "jsonl-valid" doc)
+      ;; Dual-error exact physical line number parity (line 802 wins over line 2402 across all T).
+      (check-jsonl-parse-all-t "jsonl-dual-err" err-doc)
+      (ck "jsonl-dual-err-msg"
+        (let ((r (jsonl/parse-lines-par err-doc 16)))
+          (and (not (car r)) (string-eq-at (cdr r) 0 "JSONL parse error at line 802:"))))
+      ;; max-lines cap - 1 / cap / cap + 1 and cap-before-error precedence.
+      (check-jsonl-opts-all-t "jsonl-max-lines-m1" cap-src (jsonl/jsonl-opts-with-max-lines o 1499))
+      (check-jsonl-opts-all-t "jsonl-max-lines-eq" cap-src (jsonl/jsonl-opts-with-max-lines o 1500))
+      (check-jsonl-opts-all-t "jsonl-max-lines-p1" cap-src (jsonl/jsonl-opts-with-max-lines o 1501))
+      (ck "jsonl-max-lines-m1-fails" (not (car (jsonl/parse-lines-opts-par cap-src (jsonl/jsonl-opts-with-max-lines o 1499) 8))))
+      (ck "jsonl-max-lines-eq-ok" (car (jsonl/parse-lines-opts-par cap-src (jsonl/jsonl-opts-with-max-lines o 1500) 8)))
+      (check-jsonl-opts-all-t "jsonl-cap-before-syn" cap-err (jsonl/jsonl-opts-with-max-lines o 1100))
+      (ck "jsonl-cap-before-syn-msg"
+        (equal (cdr (jsonl/parse-lines-opts-par cap-err (jsonl/jsonl-opts-with-max-lines o 1100) 8))
+               "jsonl: input exceeds max-lines"))
+      ;; max-bytes cap - 1 / cap.
+      (check-jsonl-opts-all-t "jsonl-max-bytes-m1" cap-src (jsonl/jsonl-opts-with-max-bytes o (fx- (string-length cap-src) 1)))
+      (check-jsonl-opts-all-t "jsonl-max-bytes-eq" cap-src (jsonl/jsonl-opts-with-max-bytes o (string-length cap-src)))
+      ;; max-depth cap - 1 / cap / cap + 1 (nesting depth 6 -> fails at 5, passes at 6 and 7).
+      (check-jsonl-opts-all-t "jsonl-max-depth-5" dep-doc (jsonl/jsonl-opts-with-max-depth o 5))
+      (check-jsonl-opts-all-t "jsonl-max-depth-6" dep-doc (jsonl/jsonl-opts-with-max-depth o 6))
+      (ck "jsonl-max-depth-5-fails" (not (car (jsonl/parse-lines-opts-par dep-doc (jsonl/jsonl-opts-with-max-depth o 5) 8))))
+      (ck "jsonl-max-depth-6-ok" (car (jsonl/parse-lines-opts-par dep-doc (jsonl/jsonl-opts-with-max-depth o 6) 8)))
+      ;; Parallel JSONL encode T1..T16 parity + opts caps.
+      (ck "jsonl-enc T1" (equal (jsonl/encode-lines-par parsed 1) enc-want))
+      (ck "jsonl-enc T2" (equal (jsonl/encode-lines-par parsed 2) enc-want))
+      (ck "jsonl-enc T3" (equal (jsonl/encode-lines-par parsed 3) enc-want))
+      (ck "jsonl-enc T4" (equal (jsonl/encode-lines-par parsed 4) enc-want))
+      (ck "jsonl-enc T8" (equal (jsonl/encode-lines-par parsed 8) enc-want))
+      (ck "jsonl-enc T16" (equal (jsonl/encode-lines-par parsed 16) enc-want))
+      (ck "jsonl-enc-opts max-bytes-m1"
+        (not (car (jsonl/encode-lines-opts-par parsed (jsonl/jsonl-opts-with-max-bytes o (fx- (string-length enc-want) 1)) 8))))
+      (ck "jsonl-enc-opts max-bytes-eq"
+        (equal (jsonl/encode-lines-opts-par parsed (jsonl/jsonl-opts-with-max-bytes o (string-length enc-want)) 8)
+               (cons t enc-want)))
+      (ck "jsonl-enc-opts non-list" (not (car (jsonl/encode-lines-opts-par 123 o 4))))
+      ;; Parallel filter-encode-lines-par with line-no-dependent predicate (mutant-killing!).
+      (ck "jsonl-filt T1" (equal (jsonl/filter-encode-lines-par doc pred-mod7 1) filt-want))
+      (ck "jsonl-filt T2" (equal (jsonl/filter-encode-lines-par doc pred-mod7 2) filt-want))
+      (ck "jsonl-filt T3" (equal (jsonl/filter-encode-lines-par doc pred-mod7 3) filt-want))
+      (ck "jsonl-filt T4" (equal (jsonl/filter-encode-lines-par doc pred-mod7 4) filt-want))
+      (ck "jsonl-filt T8" (equal (jsonl/filter-encode-lines-par doc pred-mod7 8) filt-want))
+      (ck "jsonl-filt T16" (equal (jsonl/filter-encode-lines-par doc pred-mod7 16) filt-want))
+      (ck "jsonl-filt dual-err T8" (equal (jsonl/filter-encode-lines-par err-doc pred-mod7 8)
+                                          (jsonl/filter-encode-lines err-doc pred-mod7))))))
+
+;; Build vector of n JSON text documents with deterministic variety.
+(def- build-json-texts ((i i64) (n i64) (dst (!vec str))) -> (vec str)
+  (if (fx>= i n) (let ((d dst)) d)
+    (let ((s (case (fxmod i 4)
+               (0 (cat "{\"id\":" (str i) ",\"name\":\"item-" (str i) "\",\"score\":91.5,\"ok\":true}"))
+               (1 (cat "{\"id\":" (str i) ",\"name\":\"item-" (str i) "\",\"score\":-5.0,\"ok\":false}"))
+               (2 (cat "{\"id\":" (str i) ",\"name\":\"\",\"score\":50.0,\"tags\":[\"a\",\"b\"]}"))
+               (else (cat "{\"id\":" (str i) ",\"name\":\"ok\",\"score\":12.25,\"ok\":true}")))))
+      (build-json-texts (fx+ i 1) n (put dst i s)))))
+
+;; Parse texts into JVal vector via jsonpath/jval-parse.
+(def- parse-jvals ((texts (vec str)) (i i64) (n i64) (dst (!vec jp/JVal))) -> (vec jp/JVal)
+  (if (fx>= i n) (let ((d dst)) d)
+    (match (jp/jval-parse (vec-ref texts i))
+      ((res/Ok v) (parse-jvals texts (fx+ i 1) n (put dst i v)))
+      ((res/Err e) (error e)))))
+
+;; Sequential reference map for js-validate.
+(def- ref-js-val ((s js/JsSchema) (docs (vec jp/JVal)) (i i64) (n i64)
+                  (dst (!vec (res/Result (? bool) (list js/SchemaError)))))
+    -> (vec (res/Result (? bool) (list js/SchemaError)))
+  (if (fx>= i n) (let ((d dst)) d)
+    (ref-js-val s docs (fx+ i 1) n (put dst i (js/js-validate s (vec-ref docs i))))))
+
+;; Sequential reference map for js-valid?.
+(def- ref-js-valid ((s js/JsSchema) (docs (vec jp/JVal)) (i i64) (n i64) (dst (!vec bool))) -> (vec bool)
+  (if (fx>= i n) (let ((d dst)) d)
+    (ref-js-valid s docs (fx+ i 1) n (put dst i (js/js-valid? s (vec-ref docs i))))))
+
+;; Sequential reference map for js-validate-text.
+(def- ref-js-val-text ((s js/JsSchema) (texts (vec str)) (i i64) (n i64)
+                       (dst (!vec (res/Result (? bool) (list js/SchemaError)))))
+    -> (vec (res/Result (? bool) (list js/SchemaError)))
+  (if (fx>= i n) (let ((d dst)) d)
+    (ref-js-val-text s texts (fx+ i 1) n (put dst i (js/js-validate-text s (vec-ref texts i))))))
+
+;; JSON batch and JSON Schema batch validation tests (T1..T16 parity, small/1-item tails, dual errors, caps).
+(def- test-json-and-schema-par () -> bool
+  (let* ((texts (build-json-texts 0 600 (vec-make 600 "")))
+         (p-want (json/parse-batch-par texts 1))
+         (vals (cdr p-want))
+         (s-want (json/stringify-batch-par vals 1))
+         ;; Dual-error JSON parse batch: bad JSON at index 17 AND index 450 -> index 17 must ALWAYS win.
+         (bad-texts (vec-set (vec-set texts 17 "{bad17") 450 "{bad450"))
+         ;; Depth-capped JSON parse batch: depth 6 at index 230.
+         (dep-texts (vec-set texts 230 (nested-arr-str 6)))
+         ;; Dual-error JSON stringify batch: depth 130 at index 9 AND index 350 -> index 9 must ALWAYS win.
+         (deep130 (nested-vec 130))
+         (bad-vals (vec-set (vec-set vals 9 deep130) 350 deep130))
+         ;; 1-item tail & tiny batches: n = 0, 1, 2, 3, 5, 17.
+         (t5 (build-json-texts 0 5 (vec-make 5 "")))
+         (t17 (build-json-texts 0 17 (vec-make 17 "")))
+         ;; JSON Schema with mix of valid, invalid (multiple errors), and malformed JSON texts.
+         (sc (match (js/js-compile-text
+                      "{\"type\":\"object\",\"required\":[\"id\",\"name\",\"score\",\"ok\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":0},\"name\":{\"type\":\"string\",\"minLength\":1},\"score\":{\"type\":\"number\",\"minimum\":0,\"maximum\":100},\"ok\":{\"type\":\"boolean\"}}}")
+               ((res/Ok s) s) ((res/Err e) (error e))))
+         (jvals (parse-jvals texts 0 600 (vec-make 600 (jp/JNull))))
+         (js-v-want (ref-js-val sc jvals 0 600 (vec-make 600 (res/Ok nil))))
+         (js-b-want (ref-js-valid sc jvals 0 600 (vec-make 600 nil)))
+         (mixed-texts (vec-set (vec-set texts 11 "{not-json") 333 "[1,2,"))
+         (js-t-want (ref-js-val-text sc mixed-texts 0 600 (vec-make 600 (res/Ok nil)))))
+    (and
+      ;; JSON parse-batch-par T1..T16 parity.
+      (ck "json-parse-batch ok" (car p-want))
+      (ck "json-parse-batch T2" (equal (json/parse-batch-par texts 2) p-want))
+      (ck "json-parse-batch T3" (equal (json/parse-batch-par texts 3) p-want))
+      (ck "json-parse-batch T4" (equal (json/parse-batch-par texts 4) p-want))
+      (ck "json-parse-batch T8" (equal (json/parse-batch-par texts 8) p-want))
+      (ck "json-parse-batch T16" (equal (json/parse-batch-par texts 16) p-want))
+      (ck "json-parse-batch empty" (equal (json/parse-batch-par (vec) 8) (cons t (vec))))
+      (ck "json-parse-batch 1-item" (equal (json/parse-batch-par (vec "{\"a\":1}") 8)
+                                           (json/parse-batch-par (vec "{\"a\":1}") 1)))
+      (ck "json-parse-batch n=5 T16" (equal (json/parse-batch-par t5 16) (json/parse-batch-par t5 1)))
+      (ck "json-parse-batch n=17 T16" (equal (json/parse-batch-par t17 16) (json/parse-batch-par t17 1)))
+      ;; Dual-error first-error order on json-parse-batch-par.
+      (let ((ew (json/parse-batch-par bad-texts 1)))
+        (and (ck "json-batch dual err idx17"
+               (and (not (car ew)) (string-eq-at (cdr ew) 0 "JSON batch parse error at index 17:")))
+             (ck "json-batch dual T2" (equal (json/parse-batch-par bad-texts 2) ew))
+             (ck "json-batch dual T3" (equal (json/parse-batch-par bad-texts 3) ew))
+             (ck "json-batch dual T8" (equal (json/parse-batch-par bad-texts 8) ew))
+             (ck "json-batch dual T16" (equal (json/parse-batch-par bad-texts 16) ew))))
+      ;; max-depth cap - 1 / cap on json-parse-batch-opts-par.
+      (ck "json-batch depth 5 fails" (not (car (json/parse-batch-opts-par dep-texts 5 8))))
+      (ck "json-batch depth 6 ok" (car (json/parse-batch-opts-par dep-texts 6 8)))
+      ;; JSON stringify-batch-par T1..T16 parity + dual-error first-error order.
+      (ck "json-str-batch ok" (car s-want))
+      (ck "json-str-batch T2" (equal (json/stringify-batch-par vals 2) s-want))
+      (ck "json-str-batch T3" (equal (json/stringify-batch-par vals 3) s-want))
+      (ck "json-str-batch T4" (equal (json/stringify-batch-par vals 4) s-want))
+      (ck "json-str-batch T8" (equal (json/stringify-batch-par vals 8) s-want))
+      (ck "json-str-batch T16" (equal (json/stringify-batch-par vals 16) s-want))
+      (let ((sew (json/stringify-batch-par bad-vals 1)))
+        (and (ck "json-str-batch dual idx9"
+               (and (not (car sew)) (string-eq-at (cdr sew) 0 "JSON batch stringify error at index 9:")))
+             (ck "json-str-batch dual T4" (equal (json/stringify-batch-par bad-vals 4) sew))
+             (ck "json-str-batch dual T16" (equal (json/stringify-batch-par bad-vals 16) sew))))
+      ;; JSON Schema batch validation T1..T16 parity (validate, valid?, validate-text + aliases).
+      (ck "js-val-batch T1" (equal (js/js-validate-batch-par sc jvals 1) js-v-want))
+      (ck "js-val-batch T2" (equal (js/js-validate-batch-par sc jvals 2) js-v-want))
+      (ck "js-val-batch T3" (equal (js/js-validate-batch-par sc jvals 3) js-v-want))
+      (ck "js-val-batch T4" (equal (js/js-validate-batch-par sc jvals 4) js-v-want))
+      (ck "js-val-batch T8" (equal (js/js-validate-batch-par sc jvals 8) js-v-want))
+      (ck "js-val-batch T16" (equal (js/jsonschema-validate-batch-par sc jvals 16) js-v-want))
+      (ck "js-valid-batch T1" (equal (js/js-valid-batch-par sc jvals 1) js-b-want))
+      (ck "js-valid-batch T2" (equal (js/js-valid-batch-par sc jvals 2) js-b-want))
+      (ck "js-valid-batch T3" (equal (js/js-valid-batch-par sc jvals 3) js-b-want))
+      (ck "js-valid-batch T8" (equal (js/js-valid-batch-par sc jvals 8) js-b-want))
+      (ck "js-valid-batch T16" (equal (js/jsonschema-valid-batch-par sc jvals 16) js-b-want))
+      (ck "js-val-text-batch T1" (equal (js/js-validate-text-batch-par sc mixed-texts 1) js-t-want))
+      (ck "js-val-text-batch T2" (equal (js/js-validate-text-batch-par sc mixed-texts 2) js-t-want))
+      (ck "js-val-text-batch T3" (equal (js/js-validate-text-batch-par sc mixed-texts 3) js-t-want))
+      (ck "js-val-text-batch T4" (equal (js/js-validate-text-batch-par sc mixed-texts 4) js-t-want))
+      (ck "js-val-text-batch T8" (equal (js/js-validate-text-batch-par sc mixed-texts 8) js-t-want))
+      (ck "js-val-text-batch T16" (equal (js/jsonschema-validate-text-batch-par sc mixed-texts 16) js-t-want)))))
+
+;; Nested pmap-vec deadlock freedom: outer 4-way pmap-vec launching inner 4-thread parallel parsers simultaneously.
+(def- test-nested-pmap () -> bool
+  (let* ((csv-doc (rep-str "1,\"a\nb\",\"c\"\"d\"\r\n" 1500))
+         (jsonl-doc (rep-str "{\"x\":1,\"y\":\"ok\"}\n\n" 1500))
+         (jtexts (build-json-texts 0 200 (vec-make 200 "")))
+         (sc (match (js/js-compile-text "{\"type\":\"object\",\"required\":[\"id\"]}")
+               ((res/Ok s) s) ((res/Err e) (error e))))
+         (csv-want (csv/csv-parse csv-doc))
+         (jsonl-want (jsonl/parse-lines jsonl-doc))
+         (jb-want (json/parse-batch-par jtexts 1))
+         (js-want (ref-js-val-text sc jtexts 0 200 (vec-make 200 (res/Ok nil))))
+         (res-vec (pmap-vec
+                    (lambda ((lane i64)) -> bool
+                      (case lane
+                        (0 (equal (csvp/csv-parse-par csv-doc 4) csv-want))
+                        (1 (equal (jsonl/parse-lines-par jsonl-doc 4) jsonl-want))
+                        (2 (equal (json/parse-batch-par jtexts 4) jb-want))
+                        (else (equal (js/js-validate-text-batch-par sc jtexts 4) js-want))))
+                    (vec 0 1 2 3))))
+    (and (ck "nested lane 0 (csv)" (vec-ref res-vec 0))
+         (ck "nested lane 1 (jsonl)" (vec-ref res-vec 1))
+         (ck "nested lane 2 (json batch)" (vec-ref res-vec 2))
+         (ck "nested lane 3 (jsonschema)" (vec-ref res-vec 3)))))
+
+;; Run one hostile 16 MiB CSV empty-line flood test inside its own arena scope.
+(def- hostile-csv-nl16m () -> bool
+  (let ((o (csv/csvopts-with-max-bytes (csv/default-csv-opts) 16777216))
+        (nl16m (rep-str "\n" 16777216)))
+    (and
+      (ck "hostile csv nl16m" (equal (csvp/csv-parse-opts-par nl16m o 16) (res/Err "csv: input exceeds max-rows")))
+      (ck "hostile csv flat nl16m"
+        (flat-res-eq? (csvp/csv-parse-flat-opts-par nl16m o 16) (res/Err "csv: input exceeds max-rows"))))))
+
+;; Run hidden 16 MiB empty-line flood (normal header + 16M LFs) with tight max-rows=200.
+(def- hostile-csv-hid16m () -> bool
+  (let ((o (csv/csvopts-with-max-rows (csv/csvopts-with-max-bytes (csv/default-csv-opts) 16777216) 200))
+        (hid16m (cat "id,name,region,score,status,notes,extra\n" (rep-str "\n" 16000000))))
+    (ck "hostile csv hid16m" (equal (csvp/csv-parse-opts-par hid16m o 16) (res/Err "csv: input exceeds max-rows")))))
+
+;; Run 16 MiB JSONL blank-line flood (must allocate ~0 bytes and succeed with empty list/string).
+(def- hostile-jsonl-nl16m () -> bool
+  (let ((nl16m (rep-str "\n" 16777216)))
+    (and
+      (ck "hostile jsonl nl16m parse" (equal (jsonl/parse-lines-par nl16m 16) (cons t nil)))
+      (ck "hostile jsonl nl16m filter" (equal (jsonl/filter-encode-lines-par nl16m pred-mod7 16) (cons t ""))))))
+
+;; Run 16 MiB JSONL empty-object flood with tiny max-lines=100 cap bomb.
+(def- hostile-jsonl-obj16m () -> bool
+  (let ((jo (jsonl/jsonl-opts-with-max-lines (jsonl/jsonl-default-opts) 100))
+        (obj16m (rep-str "{}\n" 5500000)))
+    (ck "hostile jsonl obj16m cap100"
+      (equal (jsonl/parse-lines-opts-par obj16m jo 16) (cons nil "jsonl: input exceeds max-lines")))))
+
+;; C1/H1 regressions: SWAR borrow (" !\n" + 40k LFs), control bytes (0x00/0x01/0x0B/0x0C), and Opus 60k+NUL+60k fixture.
+(def- test-jsonl-ws-regress () -> bool
+  (let* ((lfs40k (rep-str "\n" 40000))
+         (bang-doc (cat " !\n" lfs40k))
+         (nul-doc (cat lfs40k (bytes-byte 0) "\n" lfs40k))
+         (soh-doc (cat lfs40k (bytes-byte 1) "\n" lfs40k))
+         (vt-doc (cat lfs40k (bytes-byte 11) "\n" lfs40k))
+         (ff-doc (cat lfs40k (bytes-byte 12) "\n" lfs40k))
+         ;; Opus 60k-record + space-padded blank + 4KB NUL + 60k-record fixture.
+         (rec60k (rep-str "{\"a\":1}\n" 60000))
+         (opus-nul (cat rec60k (rep-str "        \n" 200) (rep-str (bytes-byte 0) 4096) "\n" rec60k))
+         (short0 (i64-vec-make 0 0))
+         (short2 (i64-vec-make 2 0)))
+    (and
+      ;; Exact parity on " !\n" + 40k LFs and control bytes across BOTH parse-lines-par and filter-encode-lines-par!
+      (check-jsonl-parse-all-t "jsonl-bang-borrow" bang-doc)
+      (ck "jsonl-bang-err" (not (car (jsonl/parse-lines-par bang-doc 16))))
+      (ck "jsonl-bang-filt T16"
+        (equal (jsonl/filter-encode-lines-par bang-doc pred-mod7 16) (jsonl/filter-encode-lines bang-doc pred-mod7)))
+      (check-jsonl-parse-all-t "jsonl-ctrl-nul" nul-doc)
+      (check-jsonl-parse-all-t "jsonl-ctrl-soh" soh-doc)
+      (check-jsonl-parse-all-t "jsonl-ctrl-vt" vt-doc)
+      (check-jsonl-parse-all-t "jsonl-ctrl-ff" ff-doc)
+      (ck "jsonl-ctrl-nul-filt T16"
+        (equal (jsonl/filter-encode-lines-par nul-doc pred-mod7 16) (jsonl/filter-encode-lines nul-doc pred-mod7)))
+      (ck "jsonl-ctrl-vt-filt T16"
+        (equal (jsonl/filter-encode-lines-par vt-doc pred-mod7 16) (jsonl/filter-encode-lines vt-doc pred-mod7)))
+      ;; Opus 60k + space blanks + 4KB NUL + 60k across parse-lines-par AND filter-encode-lines-par.
+      (let ((pw (jsonl/parse-lines opus-nul))
+            (fw (jsonl/filter-encode-lines opus-nul pred-mod7)))
+        (and (ck "opus-nul-parse-err" (not (car pw)))
+             (ck "opus-nul-parse T4" (equal (jsonl/parse-lines-par opus-nul 4) pw))
+             (ck "opus-nul-parse T16" (equal (jsonl/parse-lines-par opus-nul 16) pw))
+             (ck "opus-nul-filt T4" (equal (jsonl/filter-encode-lines-par opus-nul pred-mod7 4) fw))
+             (ck "opus-nul-filt T16" (equal (jsonl/filter-encode-lines-par opus-nul pred-mod7 16) fw))))
+      ;; Neon L1: short (< 3 lanes) JsonlOpts i64-vec safely falls back to defaults without OOB trap.
+      (ck "jsonl-short-opts-set" (fx= (i64-vec-len (jsonl/jsonl-opts-with-max-lines short0 100)) 3))
+      (ck "jsonl-short-opts-parse" (equal (jsonl/parse-lines-opts-par "{\"k\":1}\n" short2 4) (jsonl/parse-lines "{\"k\":1}\n")))
+      (ck "jsonl-short-opts-vec" (car (jsonlp/jsonl-parse-vec-opts-par "{\"k\":1}\n" short0 4)))
+      (ck "jsonl-short-opts-enc" (equal (jsonl/encode-lines-opts-par (list 1 2) short2 4) (cons t "1\n2\n"))))))
+
+;; Neon H1 + Opus L3: forged CsvFlat offsets/terminators safely rejected by csv-build-flat (no OOB or corruption).
+(def- test-csv-build-flat-invariants () -> bool
+  (let* ((us (bytes-byte 31))
+         (rs (bytes-byte 30))
+         (good-data (cat "a" us rs "b" us rs))
+         (good-offs (let* (((v !i32-vec) (i32-vec-make 3 0))
+                           ((v !i32-vec) (i32-vec-set v 1 3))
+                           ((v !i32-vec) (i32-vec-set v 2 6))
+                           (d v)) d))
+         (bad-o0 (let* (((v !i32-vec) (i32-vec-make 3 0))
+                        ((v !i32-vec) (i32-vec-set v 0 1))
+                        ((v !i32-vec) (i32-vec-set v 1 3))
+                        ((v !i32-vec) (i32-vec-set v 2 6))
+                        (d v)) d))
+         (bad-mono (let* (((v !i32-vec) (i32-vec-make 3 0))
+                          ((v !i32-vec) (i32-vec-set v 1 4))
+                          ((v !i32-vec) (i32-vec-set v 2 3))
+                          (d v)) d))
+         (bad-oob (let* (((v !i32-vec) (i32-vec-make 3 0))
+                         ((v !i32-vec) (i32-vec-set v 1 3))
+                         ((v !i32-vec) (i32-vec-set v 2 99))
+                         (d v)) d))
+         (bad-term (cat "a" us "x" "b" us rs))
+         (bad-int-rs (cat "a" rs us rs))
+         (bad-int-offs (let* (((v !i32-vec) (i32-vec-make 2 0))
+                              ((v !i32-vec) (i32-vec-set v 1 4))
+                              (d v)) d)))
+    (and
+      (ck "csv-build-flat valid" (fx= (csv/csvflat-nrows (csv/csv-build-flat good-data 6 good-offs 2)) 2))
+      (ck "csv-build-flat offs[0]!=0" (fx= (csv/csvflat-nrows (csv/csv-build-flat good-data 6 bad-o0 2)) 0))
+      (ck "csv-build-flat non-monotonic" (fx= (csv/csvflat-nrows (csv/csv-build-flat good-data 6 bad-mono 2)) 0))
+      (ck "csv-build-flat oob-end" (fx= (csv/csvflat-nrows (csv/csv-build-flat good-data 6 bad-oob 2)) 0))
+      (ck "csv-build-flat bad-term" (fx= (csv/csvflat-nrows (csv/csv-build-flat bad-term 6 good-offs 2)) 0))
+      (ck "csv-build-flat interior-rs" (fx= (csv/csvflat-nrows (csv/csv-build-flat bad-int-rs 4 bad-int-offs 1)) 0)))))
+
+;; Build n distinct JSON documents {"i":0}, ..., {"i":n-1} to kill cross-wave dst-offset mutants (M3).
+(def- build-distinct-docs ((i i64) (n i64) (dst (!vec str))) -> (vec str)
+  (if (fx>= i n) (let ((d dst)) d)
+    (build-distinct-docs (fx+ i 1) n (put dst i (cat "{\"i\":" (str i) "}")))))
+
+;; Build n distinct integers 0, ..., n-1 to kill cross-wave stringify dst-offset mutants.
+(def- build-distinct-ints ((i i64) (n i64) (dst (!vec i64))) -> (vec i64)
+  (if (fx>= i n) (let ((d dst)) d)
+    (build-distinct-ints (fx+ i 1) n (put dst i i))))
+
+;; Build a depth-4 nested map/vec payload wrapping string s for streaming soft-cap parity tests.
+(def- make-deep-map ((s str)) -> (map str (map str (vec (map str (vec str)))))
+  (let* (((vs (vec str)) (vec s s))
+         ((mc (map str (vec str))) (map-put (map) "c" vs))
+         ((vc (vec (map str (vec str)))) (vec mc))
+         ((mb (map str (vec (map str (vec str))))) (map-put (map) "b" vc))
+         ((ma (map str (map str (vec (map str (vec str)))))) (map-put (map) "a" mb)))
+    ma))
+
+;; Opus M3 cross-wave mutant-killers: >8192 JSON/Schema items, >4.5 MiB JSONL waves, strict CSV format & first-row width.
+(def- test-cross-wave-mutants () -> bool
+  (let* (;; 1. > 8,192 DISTINCT items (n = 9,000) killing single-wave truncation / dst-offset mutants across JSON & Schema!
+         (n9k 9000)
+         (t9k (build-distinct-docs 0 n9k (vec-make n9k "")))
+         (t9k-err (vec-set t9k 8500 "{bad8500"))
+         (t9k-inv (vec-set t9k 8500 "{\"i\":\"wrong\"}"))
+         (sc (match (js/js-compile-text "{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\"}}}")
+               ((res/Ok s) s) ((res/Err e) (error e))))
+         (jok (match (jp/jval-parse "{\"i\":1}") ((res/Ok v) v) ((res/Err e) (error e))))
+         (jbad (match (jp/jval-parse "{\"i\":\"wrong\"}") ((res/Ok v) v) ((res/Err e) (error e))))
+         (j9k (vec-set (vec-make n9k jok) 8500 jbad))
+         (v9k (build-distinct-ints 0 n9k (vec-make n9k 0)))
+         (v9k-err (vec-set v9k 8500 (nested-vec 130)))
+         ;; 2. > 4.5 MiB JSONL crossing both 2 MiB parse-wave and 4 MiB filter-wave boundaries!
+         (pad-line (cat "{\"k\":\"" (rep-str "a" 190) "\"}\n"))
+         (big-ok (rep-str pad-line 23000))
+         (big-err (cat (rep-str pad-line 22500) "{bad_wave2\n" (rep-str pad-line 500)))
+         ;; 3. Strict CSV format & first-row-width parse checks (kills strict-cols / row-0-width mutants!).
+         (o (csv/default-csv-opts))
+         (strict-o (csv/csvopts-with-strict-cols o t))
+         (r3 (let (((v (vec str)) (vec "a" "b" "c"))) v))
+         (r2 (let (((v (vec str)) (vec "x" "y"))) v))
+         (srows-bad (vec-set (vec-make 320 r3) 280 r2))
+         (stbl-bad (match (csv/csv-parse-records (cat "h1,h2,h3\n" (rep-str "1,2,3\n" 320)))
+                     ((res/Ok tb) tb) ((res/Err e) (error e))))
+         (r0-wide-doc (cat "c1,c2,c3,c4\n" (rep-str "1,2,3\n" 6000)))
+         ;; 4. Oversized nested cell/map/vec transitions exercising streaming soft-cap & keep-later-workers parity.
+         (big-cell (rep-str "q" 600000))
+         (sm-map (let (((m (map str str)) (map-put (map) "s" "hi"))) m))
+         (bg-map (let (((m (map str str)) (map-put (map) "s" big-cell))) m))
+         (deep-sm (make-deep-map "hi"))
+         (deep-bg (make-deep-map big-cell))
+         (mr0 (let (((v (vec str)) (vec "a" "b"))) v))
+         (mr1 (let (((v (vec str)) (vec big-cell "z"))) v))
+         (mr2 (let (((v (vec str)) (vec "c" big-cell))) v))
+         (mix-rows (vec-set (vec-set (vec-make 300 mr0) 50 mr1) 200 mr2))
+         (mix-strs (vec-set (vec-set (vec-make 300 "hi") 50 big-cell) 200 big-cell))
+         (mix-maps (vec-set (vec-set (vec-make 300 sm-map) 50 bg-map) 200 bg-map))
+         (mix-deep (vec-set (vec-set (vec-make 300 deep-sm) 50 deep-bg) 200 deep-bg)))
+    (and
+      ;; JSON parse-batch-waves (>8192) with DISTINCT values verified at idx 0, 2048, 8500, 8999 & error at idx 8500.
+      (let ((p9 (json/parse-batch-par t9k 8))
+            (pe9 (json/parse-batch-par t9k-err 8)))
+        (and (ck "xwave json-parse 9k ok" (and (car p9) (fx= (vec-len (cdr p9)) n9k)))
+             (ck "xwave json-parse idx 0" (fx= (json/get-int (vec-ref (cdr p9) 0) "i" -1) 0))
+             (ck "xwave json-parse idx 2048" (fx= (json/get-int (vec-ref (cdr p9) 2048) "i" -1) 2048))
+             (ck "xwave json-parse idx 8500" (fx= (json/get-int (vec-ref (cdr p9) 8500) "i" -1) 8500))
+             (ck "xwave json-parse idx 8999" (fx= (json/get-int (vec-ref (cdr p9) 8999) "i" -1) 8999))
+             (ck "xwave json-parse 8500 err" (and (not (car pe9)) (string-eq-at (cdr pe9) 0 "JSON batch parse error at index 8500:")))))
+      ;; JSON stringify-batch-waves (>8192) with DISTINCT values verified at idx 0, 2048, 8500, 8999 & error at idx 8500.
+      (let ((s9 (json/stringify-batch-par v9k 8))
+            (se9 (json/stringify-batch-par v9k-err 8)))
+        (and (ck "xwave json-str 9k ok" (car s9))
+             (ck "xwave json-str idx 0" (equal (vec-ref (cdr s9) 0) "0"))
+             (ck "xwave json-str idx 2048" (equal (vec-ref (cdr s9) 2048) "2048"))
+             (ck "xwave json-str idx 8500" (equal (vec-ref (cdr s9) 8500) "8500"))
+             (ck "xwave json-str idx 8999" (equal (vec-ref (cdr s9) 8999) "8999"))
+             (ck "xwave json-str 8500 err" (and (not (car se9)) (string-eq-at (cdr se9) 0 "JSON batch stringify error at index 8500:")))))
+      ;; JSON Schema val-waves, valid-waves, val-text-waves (>8192) verifying exact idx 8500 result!
+      (let ((rv (js/js-validate-batch-par sc j9k 8))
+            (rb (js/js-valid-batch-par sc j9k 8))
+            (rt (js/js-validate-text-batch-par sc t9k-inv 8)))
+        (and (ck "xwave js-val 8499 ok" (match (vec-ref rv 8499) ((res/Ok _) t) ((res/Err _) nil)))
+             (ck "xwave js-val 8500 err" (match (vec-ref rv 8500) ((res/Err _) t) ((res/Ok _) nil)))
+             (ck "xwave js-valid 8499 t" (vec-ref rb 8499))
+             (ck "xwave js-valid 8500 nil" (not (vec-ref rb 8500)))
+             (ck "xwave js-val-text 8499 ok" (match (vec-ref rt 8499) ((res/Ok _) t) ((res/Err _) nil)))
+             (ck "xwave js-val-text 8500 err" (match (vec-ref rt 8500) ((res/Err _) t) ((res/Ok _) nil)))))
+      ;; > 4.5 MiB JSONL cross-wave parse + filter-encode line number & error parity.
+      (let ((pe (jsonl/parse-lines-par big-err 8))
+            (fe (jsonl/filter-encode-lines-par big-err pred-mod7 8)))
+        (and (ck "xwave jsonl-parse 22501 err"
+               (and (not (car pe)) (string-eq-at (cdr pe) 0 "JSONL parse error at line 22501:")))
+             (ck "xwave jsonl-filt 22501 err"
+               (and (not (car fe)) (string-eq-at (cdr fe) 0 "JSONL parse error at line 22501:")))
+             (ck "xwave jsonl-filt 4.5M mod7"
+               (equal (jsonl/filter-encode-lines-par big-ok pred-mod7 8) (jsonl/filter-encode-lines big-ok pred-mod7)))))
+      ;; Strict CSV format & first-row-width parse checks.
+      (check-csv-fmt-all-t "xwave csv-fmt-strict-err" srows-bad strict-o)
+      (ck "xwave csv-fmt-strict-msg" (equal (csvp/csv-format-opts-par srows-bad strict-o 8) (res/Err "csv: nonrectangular rows")))
+      (ck "xwave csv-fmt-table-strict"
+        (equal (csvp/csv-format-table-opts-par stbl-bad strict-o 8) (csv/csv-format-table-opts stbl-bad strict-o)))
+      (check-csv-parse-all-t "xwave csv-r0-wide-strict" r0-wide-doc strict-o)
+      (check-csv-flat-all-t "xwave csv-r0-wide-strict" r0-wide-doc strict-o)
+      ;; Oversized cell/string SOFT_STOP & single-item retry parity.
+      (check-csv-fmt-all-t "xwave csv-fmt-mix-big" mix-rows o)
+      (ck "xwave json-str-mix-strs" (equal (json/stringify-batch-par mix-strs 8) (json/stringify-batch-par mix-strs 1)))
+      (ck "xwave json-str-mix-maps" (equal (json/stringify-batch-par mix-maps 8) (json/stringify-batch-par mix-maps 1)))
+      (ck "xwave jsonl-enc-mix-strs"
+        (equal (jsonlp/jsonl-encode-vec-opts-par mix-strs (jsonl/jsonl-default-opts) 8)
+               (jsonlp/jsonl-encode-vec-opts-par mix-strs (jsonl/jsonl-default-opts) 1)))
+      (ck "xwave jsonl-enc-mix-maps"
+        (equal (jsonlp/jsonl-encode-vec-opts-par mix-maps (jsonl/jsonl-default-opts) 8)
+               (jsonlp/jsonl-encode-vec-opts-par mix-maps (jsonl/jsonl-default-opts) 1)))
+      (ck "xwave json-str-mix-deep" (equal (json/stringify-batch-par mix-deep 16) (json/stringify-batch-par mix-deep 1)))
+      (ck "xwave jsonl-enc-mix-deep"
+        (equal (jsonlp/jsonl-encode-vec-opts-par mix-deep (jsonl/jsonl-default-opts) 16)
+               (jsonlp/jsonl-encode-vec-opts-par mix-deep (jsonl/jsonl-default-opts) 1))))))
+
+;; Run GPT H2: 1,048,577 {} against {"type":"object"} under ALIEN_MAX_HEAP=50000000 at T1, T4, T16.
+(def- hostile-js-1m ((threads i64)) -> bool
+  (let* ((sc (match (js/js-compile-text "{\"type\":\"object\"}") ((res/Ok s) s) ((res/Err e) (error e))))
+         (texts (vec-make 1048577 "{}"))
+         (res (js/js-validate-text-batch-par sc texts threads)))
+    (and (ck (cat "hostile js 1M T" (str threads)) (fx= (vec-len res) 1048577))
+         (ck "hostile js 1M last ok" (match (vec-ref res 1048576) ((res/Ok _) t) ((res/Err _) nil))))))
+
+;; Run Opus L2: 1,500,000 empty strings stringify-batch-par under ALIEN_MAX_HEAP=50000000 at T1, T4, T16.
+(def- hostile-str-1500k ((threads i64)) -> bool
+  (let* ((vals (vec-make 1500000 ""))
+         (res (json/stringify-batch-par vals threads)))
+    (and (ck (cat "hostile str 1.5M T" (str threads)) (and (car res) (fx= (vec-len (cdr res)) 1500000)))
+         (ck "hostile str 1.5M last" (equal (vec-ref (cdr res) 1499999) "\"\"")))))
+
+;; Build nested Alien vector of depth d wrapping leaf value x.
+(def- nested-vec-with ((d i64) x)
+  (if (fx<= d 0) x (vec (nested-vec-with (fx- d 1) x))))
+
+;; Build nested Alien map of depth d wrapping leaf value x.
+(def- nested-map-with ((d i64) x)
+  (if (fx<= d 0) x (map-put (map) "k" (nested-map-with (fx- d 1) x))))
+
+;; Build string containing all 32 ASCII control bytes 0x00..0x1F plus quote and backslash.
+(def- make-ctrl-str ((b i64) (out !strbuf)) -> str
+  (if (fx>= b 32)
+    (strbuf-to-str (strbuf-push-str! out "\"\\"))
+    (make-ctrl-str (fx+ b 1) (strbuf-push-byte! out b))))
+
+;; Build 260-item vector cycling through base items so parallel JSONL encode (>= 256) exercises every case.
+(def- (pad-batch a) ((base (vec a)) (i i64) (n i64) (dst (!vec a))) -> (vec a)
+  (if (fx>= i n) (let ((d dst)) d)
+    (pad-batch base (fx+ i 1) n (put dst i (vec-ref base (fxmod i (vec-len base)))))))
+
+;; Check every item in got[i..n) equals scalar (json/stringify (vec-ref vals i)).
+(def- (check-stringify-vs-scalar a) ((label str) (vals (vec a)) (got (vec str)) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (ck (cat label " idx=" (str i)) (equal (vec-ref got i) (json/stringify (vec-ref vals i))))
+         (check-stringify-vs-scalar label vals got (fx+ i 1) n))))
+
+;; Dynamic type erasure helper for heterogeneous JSON test vectors.
+(def- (to-any a b) ((v a)) -> b (let ((k 1)) (vec-ref (vec 0 v) k)))
+
+;; Build vector of n distinct 1-element Lisp lists each holding a sz-byte string with unique prefix (GPT H4).
+(def- build-list-str-batch ((i i64) (n i64) (tail str) (dst (!vec (list str)))) -> (vec (list str))
+  (if (fx>= i n) (let ((d dst)) d)
+    (build-list-str-batch (fx+ i 1) n tail (put dst i (list (cat (str i) ":" tail))))))
+
+;; Build bimodal vector: n-big strings of big-s followed by n-small small integers (Opus M5).
+(def- (build-bimodal-vec a) ((i i64) (n-big i64) (tot i64) (big-s str) (dst (!vec a))) -> (vec a)
+  (if (fx>= i tot) (let ((d dst)) d)
+    (build-bimodal-vec (fx+ i 1) n-big tot big-s
+      (put dst i (if (fx< i n-big) (to-any big-s) (to-any (fxmod i 10)))))))
+
+;; Opus M7 + GPT H4 parity: jc-push-esc (0x00..0x1F, ", \, invalid UTF-8), f64 edges, bigints, non-string keys,
+;; Lisp-list format-sexp soft-stop, and depths 11..13 & 127..129 against scalar json/stringify across T1..T16.
+(def- test-jc-escape-and-edge-parity () -> bool
+  (let* ((all-ctrl (make-ctrl-str 0 (strbuf-new 64)))
+         (s01 (cat "a" (bytes-byte 1) "b"))
+         (s1f (cat "c" (bytes-byte 31) "d"))
+         (sesc (cat (bytes-byte 0) (bytes-byte 8) (bytes-byte 9) (bytes-byte 10)
+                    (bytes-byte 12) (bytes-byte 13) "\"\\"))
+         (bad-u1 (cat "x" (bytes-byte 128) (bytes-byte 255) "y"))
+         (bad-u2 (cat (bytes-byte 192) (bytes-byte 175) (bytes-byte 226) (bytes-byte 130)))
+         (f-nan (f64/ 0.0 0.0))
+         (f-pinf (f64/ 1.0 0.0))
+         (f-ninf (f64/ -1.0 0.0))
+         (f-nzero (f64* -1.0 0.0))
+         (big1 (* 1000000000000000000 1000000000000000000))
+         (big2 (- 0 big1))
+         (mk-int (map-put (map) 7 "v"))
+         (mk-sym (map-put (map) 'ksym "v"))
+         (mk-badu (map-put (map) (bytes-byte 255) "v"))
+         (mk-ctrl (map-put (map) (bytes-byte 1) s01))
+         (d11-v (nested-vec-with 11 all-ctrl))
+         (d12-v (nested-vec-with 12 all-ctrl))
+         (d13-v (nested-vec-with 13 (vec (to-any (vec)) (to-any (map)) (to-any mk-ctrl) (to-any s01))))
+         (d13-ns (nested-vec-with 13 mk-int))
+         (d11-m (nested-map-with 11 s01))
+         (d12-m (nested-map-with 12 s01))
+         (d13-m (nested-map-with 13 s1f))
+         (d127-v (nested-vec-with 127 s01))
+         (d128-v (nested-vec-with 128 s01))
+         (d127-m (nested-map-with 127 s01))
+         (d128-m (nested-map-with 128 s01))
+         (h4-list (list (rep-str "L" 4096)))
+         (base (vec (to-any all-ctrl) (to-any s01) (to-any s1f) (to-any sesc) (to-any bad-u1) (to-any bad-u2)
+                    (to-any f-nan) (to-any f-pinf) (to-any f-ninf) (to-any f-nzero) (to-any 0.0) (to-any 1.5e-10)
+                    (to-any big1) (to-any big2) (to-any mk-int) (to-any mk-sym) (to-any mk-badu) (to-any mk-ctrl)
+                    (to-any d11-v) (to-any d12-v) (to-any d13-v) (to-any d13-ns) (to-any d11-m) (to-any d12-m) (to-any d13-m)
+                    (to-any d127-v) (to-any d128-v) (to-any d127-m) (to-any d128-m)
+                    (to-any h4-list) (to-any (cons 1 2)) (to-any 'sym-val)))
+         (bn (vec-len base))
+         (r1 (json/stringify-batch-par base 1))
+         (r2 (json/stringify-batch-par base 2))
+         (r4 (json/stringify-batch-par base 4))
+         (r8 (json/stringify-batch-par base 8))
+         (r16 (json/stringify-batch-par base 16))
+         (jl260 (pad-batch base 0 260 (vec-make 260 (vec-ref base 0))))
+         (jo (jsonl/jsonl-default-opts))
+         (jl1 (jsonlp/jsonl-encode-vec-opts-par jl260 jo 1))
+         ;; Depth 129 must fail with exact depth error parity on both vec and map.
+         (d129-v-batch (vec-set (vec-make 16 (to-any "ok")) 7 (to-any (nested-vec-with 129 "x"))))
+         (d129-m-batch (vec-set (vec-make 16 (to-any "ok")) 11 (to-any (nested-map-with 129 "x"))))
+         (d129-v-w (json/stringify-batch-par d129-v-batch 1))
+         (d129-m-w (json/stringify-batch-par d129-m-batch 1)))
+    (and
+      (ck "jc-edge r1 ok" (car r1))
+      (ck "jc-edge r16 ok" (car r16))
+      (check-stringify-vs-scalar "jc-edge T1 vs scalar" base (cdr r1) 0 bn)
+      (check-stringify-vs-scalar "jc-edge T16 vs scalar" base (cdr r16) 0 bn)
+      (ck "jc-edge T2==T1" (equal r2 r1))
+      (ck "jc-edge T4==T1" (equal r4 r1))
+      (ck "jc-edge T8==T1" (equal r8 r1))
+      (ck "jc-edge T16==T1" (equal r16 r1))
+      (ck "jc-edge jsonl260 T1 ok" (car jl1))
+      (ck "jc-edge jsonl260 T2==T1" (equal (jsonlp/jsonl-encode-vec-opts-par jl260 jo 2) jl1))
+      (ck "jc-edge jsonl260 T4==T1" (equal (jsonlp/jsonl-encode-vec-opts-par jl260 jo 4) jl1))
+      (ck "jc-edge jsonl260 T16==T1" (equal (jsonlp/jsonl-encode-vec-opts-par jl260 jo 16) jl1))
+      (ck "jc-edge d129-v err" (not (car d129-v-w)))
+      (ck "jc-edge d129-v T16==T1" (equal (json/stringify-batch-par d129-v-batch 16) d129-v-w))
+      (ck "jc-edge d129-m err" (not (car d129-m-w)))
+      (ck "jc-edge d129-m T16==T1" (equal (json/stringify-batch-par d129-m-batch 16) d129-m-w)))))
+
+;; Build a wide map with n distinct string keys "k0".."k<n-1>" for GPT H5 wide-map pre-guard parity tests.
+(def- build-wide-map ((i i64) (n i64) (m (!map str i64))) -> (map str i64)
+  (if (fx>= i n) (let ((done m)) done)
+    (build-wide-map (fx+ i 1) n (map-put m (cat "k" (str i)) i))))
+
+;; GPT H5 wide-map regression: verify pre-guard soft-stop before map-keys & T1..T16 parity on root, shallow, and deep maps.
+(def- test-wide-map-par () -> bool
+  (let* ((wm (build-wide-map 0 2000 (map)))
+         (w-root (to-any wm))
+         (w-wrap (let ((m (map-put (map) "wrap" wm))) (to-any m)))
+         (w-chain2 (to-any (map-put wm "a" w-root)))
+         (w-deep (to-any (nested-map-with 13 w-root)))
+         (w-deep-chain2 (to-any (nested-map-with 12 w-chain2)))
+         (b-root (vec-make 16 w-root))
+         (b-wrap (vec-make 16 w-wrap))
+         (b-deep (vec-make 16 w-deep))
+         (s-root (json/stringify w-root))
+         (s-wrap (json/stringify w-wrap))
+         (s-deep (json/stringify w-deep))
+         (r-root-1 (json/stringify-batch-par b-root 1))
+         (r-wrap-1 (json/stringify-batch-par b-wrap 1))
+         (r-deep-1 (json/stringify-batch-par b-deep 1)))
+    (and
+      ;; Key-materialization pre-guard (32 * 2000 = 64000 > 60000 even though serialized JSON is ~20 KB) kills guard removal.
+      (ck "h5 preguard root cap 60000" (fx= (car (json/try-stringify-capped w-root 0 60000)) 5))
+      (ck "h5 preguard wrap cap 60000" (fx= (car (json/try-stringify-capped w-wrap 0 60000)) 5))
+      (ck "h5 preguard deep cap 60000" (fx= (car (json/try-stringify-capped w-deep 0 60000)) 5))
+      ;; Cumulative ancestor key-budget guard (2 * 64000 = 128000 > 80000) stops nested wide maps at depth 2 and depth 13.
+      (ck "h7 cum-kbud shallow cap 80000" (fx= (car (json/try-stringify-capped w-chain2 0 80000)) 5))
+      (ck "h7 cum-kbud deep cap 80000" (fx= (car (json/try-stringify-capped w-deep-chain2 0 80000)) 5))
+      (ck "h7 cum-kbud shallow ok 160000" (equal (json/try-stringify-capped w-chain2 0 160000) (cons 0 (json/stringify w-chain2))))
+      ;; L9: depth >= 12 restores kbud when a map closes, so sibling small maps stay within key budget.
+      (let* ((sm (map-put (map-put (map-put (map) "a" (to-any 1)) "b" (to-any 2)) "c" (to-any 3)))
+             (sibs (to-any (nested-map-with 13 (to-any (vec-make 80 (to-any sm))))))
+             (r-sib (json/try-stringify-capped sibs 0 4096)))
+        (ck "l9 deep sibling maps ok" (and (fx= (car r-sib) 0) (equal (cdr r-sib) (json/stringify sibs)))))
+      ;; M9: batch of large arrays of objects matches sequential stringify across T=1/4/16.
+      (let* ((row (map-put (map-put (map-put (map-put (map-put (map-put (map) "a" (to-any 1)) "b" (to-any 2))
+                                                      "c" (to-any 3)) "d" (to-any 4)) "e" (to-any 5)) "f" (to-any 6)))
+             (arr-item (to-any (vec-make 200 (to-any row))))
+             (batch (vec-make 24 arr-item))
+             (r1 (json/stringify-batch-par batch 1))
+             (r4 (json/stringify-batch-par batch 4))
+             (r16 (json/stringify-batch-par batch 16)))
+        (ck "m9 obj-arr batch ok" (and (car r1) (car r4) (car r16)))
+        (ck "m9 obj-arr batch parity" (and (equal (cdr r1) (cdr r4)) (equal (cdr r1) (cdr r16)))))
+      ;; Non-JSON Lisp list soft-stops with code 5 even under generous cap (kills H4 list fallback removal).
+      (ck "h4 list soft-stop" (fx= (car (json/try-stringify-capped (to-any (list "abc")) 0 65536)) 5))
+      ;; Generous cap succeeds with exact scalar parity on root, shallow wrap, and depth-13 deep map.
+      (ck "h5 capped root ok" (equal (json/try-stringify-capped w-root 0 80000) (cons 0 s-root)))
+      (ck "h5 capped wrap ok" (equal (json/try-stringify-capped w-wrap 0 80000) (cons 0 s-wrap)))
+      (ck "h5 capped deep ok" (equal (json/try-stringify-capped w-deep 0 80000) (cons 0 s-deep)))
+      ;; Batch parallel parity across T1, T4, T16 for root, shallow wrap, and depth-13 deep map.
+      (ck "h5 batch root T1 ok" (and (car r-root-1) (equal (vec-ref (cdr r-root-1) 0) s-root)))
+      (ck "h5 batch root T4==T1" (equal (json/stringify-batch-par b-root 4) r-root-1))
+      (ck "h5 batch root T16==T1" (equal (json/stringify-batch-par b-root 16) r-root-1))
+      (ck "h5 batch wrap T1 ok" (and (car r-wrap-1) (equal (vec-ref (cdr r-wrap-1) 0) s-wrap)))
+      (ck "h5 batch wrap T4==T1" (equal (json/stringify-batch-par b-wrap 4) r-wrap-1))
+      (ck "h5 batch wrap T16==T1" (equal (json/stringify-batch-par b-wrap 16) r-wrap-1))
+      (ck "h5 batch deep T1 ok" (and (car r-deep-1) (equal (vec-ref (cdr r-deep-1) 0) s-deep)))
+      (ck "h5 batch deep T4==T1" (equal (json/stringify-batch-par b-deep 4) r-deep-1))
+      (ck "h5 batch deep T16==T1" (equal (json/stringify-batch-par b-deep 16) r-deep-1)))))
+
+;; Run Opus M5 bimodal JSONL encode under ALIEN_MAX_HEAP=50000000 (2048 x 300B strings + 200k small ints).
+(def- hostile-jsonl-bimodal ((threads i64)) -> bool
+  (let* ((s300 (rep-str "a" 300))
+         (vals (build-bimodal-vec 0 2048 202048 s300 (vec-make 202048 (to-any 0))))
+         (res (jsonlp/jsonl-encode-vec-opts-par vals (jsonl/jsonl-default-opts) threads)))
+    (and (ck (cat "hostile bimodal T" (str threads) " ok") (car res))
+         (ck (cat "hostile bimodal T" (str threads) " len") (fx> (string-length (cdr res)) 900000)))))
+
+;; Hostile 16 MiB empty-line / empty-record floods, 1M {} schema, 1.5M empty stringify, & M5 bimodal (50M heap!).
+(def main-hostile () -> str
+  (if (and (with-arena (hostile-csv-nl16m))
+           (with-arena (hostile-csv-hid16m))
+           (with-arena (hostile-jsonl-nl16m))
+           (with-arena (hostile-jsonl-obj16m))
+           (with-arena (hostile-js-1m 1))
+           (with-arena (hostile-js-1m 4))
+           (with-arena (hostile-js-1m 16))
+           (with-arena (hostile-str-1500k 1))
+           (with-arena (hostile-str-1500k 4))
+           (with-arena (hostile-str-1500k 16))
+           (with-arena (hostile-jsonl-bimodal 1))
+           (with-arena (hostile-jsonl-bimodal 2))
+           (with-arena (hostile-jsonl-bimodal 4))
+           (with-arena (hostile-jsonl-bimodal 16)))
+    "HOSTILE_PAR_OK"
+    "FAILED"))
+
+;; Large-scale parity gate (-O2): Opus M1 (5.1M cells + stray quote), Opus M2 (>5M lines), GPT H4 (16 x 3 MiB list),
+;; and GPT H5 (16 x shared 220k-key wide map exceeding 1 MiB worker soft-cap at root, shallow wrap, and depth-13).
+(def main-large () -> str
+  (let* ((row50 (cat (rep-str "a," 49) "a\n"))
+         (csv-5m (cat (rep-str row50 102000) "x\"y,b\n"))
+         (csv-sc (csv/csv-parse-flat csv-5m))
+         (csv-p16 (csvp/csv-parse-flat-par csv-5m 16))
+         (jl-5m (rep-str "0\n" 5000001))
+         (jl-p16 (jsonl/parse-lines-par jl-5m 16))
+         (jl-cap (jsonl/parse-lines-opts-par jl-5m (jsonl/jsonl-default-opts) 16))
+         (tail3m (rep-str "z" 3145700))
+         (h4-vals (build-list-str-batch 0 16 tail3m (vec-make 16 (list ""))))
+         (h4-t1 (json/stringify-batch-par h4-vals 1))
+         (h4-t16 (json/stringify-batch-par h4-vals 16))
+         (wm220k (build-wide-map 0 220000 (map)))
+         (h5-r-b (vec-make 16 (to-any wm220k)))
+         (h5-w-b (vec-make 16 (let ((m (map-put (map) "wrap" wm220k))) (to-any m))))
+         (h5-d-b (vec-make 16 (to-any (nested-map-with 13 (to-any wm220k)))))
+         (h5-r-1 (json/stringify-batch-par h5-r-b 1))
+         (h5-r-16 (json/stringify-batch-par h5-r-b 16))
+         (h5-w-1 (json/stringify-batch-par h5-w-b 1))
+         (h5-w-16 (json/stringify-batch-par h5-w-b 16))
+         (h5-d-1 (json/stringify-batch-par h5-d-b 1))
+         (h5-d-16 (json/stringify-batch-par h5-d-b 16)))
+    (if (and (ck "opus-m1 5.1M+stray parity" (flat-res-eq? csv-p16 csv-sc))
+             (ck "opus-m1 exact stray msg" (equal csv-p16 (res/Err "csv: stray quote in unquoted field")))
+             (ck "opus-m2 >5M unlimited ok" (and (car jl-p16) (fx= (length (cdr jl-p16)) 5000001)))
+             (ck "opus-m2 explicit 5M cap fails" (equal jl-cap (cons nil "jsonl: input exceeds max-lines")))
+             (ck "gpt-h4 16x3MiB list ok" (and (car h4-t1) (car h4-t16)))
+             (ck "gpt-h4 16x3MiB list T16==T1" (equal h4-t16 h4-t1))
+             (ck "gpt-h5 220k root ok" (and (car h5-r-1) (equal h5-r-16 h5-r-1)))
+             (ck "gpt-h5 220k wrap ok" (and (car h5-w-1) (equal h5-w-16 h5-w-1)))
+             (ck "gpt-h5 220k deep ok" (and (car h5-d-1) (equal h5-d-16 h5-d-1))))
+      "LARGE_PAR_OK"
+      "FAILED")))
+
+;; Entry point for full zero-caps test suite.
+(def main () -> str
+  (if (and (test-csv-par) (test-jsonl-par) (test-jsonl-ws-regress)
+           (test-csv-build-flat-invariants) (test-json-and-schema-par)
+           (test-jc-escape-and-edge-parity) (test-wide-map-par)
+           (test-cross-wave-mutants) (test-nested-pmap))
+    "ALL_TESTS_PASSED"
+    "FAILED"))
