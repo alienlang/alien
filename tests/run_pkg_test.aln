@@ -47,7 +47,9 @@
 ;;;         the 4 MiB tiny-frame heap gates (zstd PEAK_LIVE <= 24 MiB, was 34 MB; lz4 <= 16 MiB, was 23 MB), the
 ;;;         zstd_checked RFC 8878 anti-CVE conformance suite (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64,
 ;;;         Wasm32 compact), the zero-allocation FSE sequence encoder (113 frames in every mode and on AArch64,
-;;;         live zstd -dc digests, exact 0 B per warm block), the LZ4 frame placed past a 128 MiB skippable frame
+;;;         live zstd -dc digests, exact 0 B per warm block), the combined Huffman and FSE
+;;;         RFC 8878 parity frames (every mode plus -Os, AArch64, compact Wasm32, live zstd -dc),
+;;;         the LZ4 frame placed past a 128 MiB skippable frame
 ;;;         (32-bit input cursor), and lz4_checked
 ;;;         LZ4 Frame v1.6.4 + xxHash32 + compressed block bounds anti-CVE conformance (-O1/-O2/GC64K, -O2
 ;;;         --fail-on-opt-fallback, AArch64, Wasm32 compact).
@@ -1682,40 +1684,40 @@
       (run-compression-fixtures repo-dir (list qemu bin) (cat name " aarch64 -O2") cases tally)
       tally)))
 
-;; Decodes each FSE encoder frame in the hex batch with zstd -dc, comparing its plaintext digest.
+;; Decodes each encoder frame in a hex batch with zstd -dc, comparing its plaintext digest.
 ;; Returns the frame count, or -1 after printing which frame disagreed (a truncated batch fails too).
-(def- zstd-fse-enc-oracle-loop (zstd-bin data pos n) (!io !fs-ro !exec)
+(def- zstd-oracle-loop (name zstd-bin data pos n) (!io !fs-ro !exec)
   (cond
     ((fx= pos (len data)) n)
     ((fx> (fx+ pos 36) (len data))
-     (progn (print "[FAIL] zstd_fse_enc oracle batch is truncated") -1))
+     (progn (print (cat "[FAIL] " name " oracle batch is truncated")) -1))
     (t (let* ((flen (bytes-u32-at data pos))
               (fend (fx+ (fx+ pos 36) flen)))
          (if (fx> fend (len data))
-           (progn (print (cat "[FAIL] zstd_fse_enc oracle frame " (str n) " overruns the batch")) -1)
+           (progn (print (cat "[FAIL] " name " oracle frame " (str n) " overruns the batch")) -1)
            (let ((rr (sh/exec-timeout 30 nil (list zstd-bin "-dc" "--long=27") (sub data (fx+ pos 36) fend))))
              (if (and (fx= (at rr 0) 0) (equal (sha256 (at rr 1)) (sub data (fx+ pos 4) (fx+ pos 36))))
-               (zstd-fse-enc-oracle-loop zstd-bin data fend (fx+ n 1))
+               (zstd-oracle-loop name zstd-bin data fend (fx+ n 1))
                (progn
-                 (print (cat "[FAIL] zstd_fse_enc oracle frame " (str n) ": zstd -dc rc=" (str (at rr 0)) " " (at rr 2)))
+                 (print (cat "[FAIL] " name " oracle frame " (str n) ": zstd -dc rc=" (str (at rr 0)) " " (at rr 2)))
                  -1))))))))
 
-;; Runs the live libzstd check over every encoder frame, or prints [SKIP] when zstd is absent.
-(def- run-zstd-fse-enc-oracle (bin tally) (!io !fs-ro !exec)
+;; Runs the live reference check over every frame a suite exports, or prints [SKIP] when zstd is absent.
+(def- run-zstd-oracle (name want bin tally) (!io !fs-ro !exec)
   (let ((zstd-bin (sh/which "zstd")))
     (if (null zstd-bin)
-      (progn (print "[SKIP] zstd_fse_enc live zstd -dc oracle: zstd not found") tally)
+      (progn (print (cat "[SKIP] " name " live zstd -dc oracle: zstd not found")) tally)
       (let* ((rr (sh/exec-timeout 120 nil (list bin "--call" "oracle-frames-hex") ""))
              (text (s/trim (at rr 1)))
              (hex (if (and (fx>= (len text) 2) (fx= (byte text 0) 34)) (sub text 1 (fx- (len text) 1)) ""))
              (data (if (fx= (at rr 0) 0) (s/hex-to-bytes hex) nil))
-             (n (if (null data) -1 (zstd-fse-enc-oracle-loop zstd-bin data 0 0))))
-        (if (fx= n 113)
+             (n (if (null data) -1 (zstd-oracle-loop name zstd-bin data 0 0))))
+        (if (fx= n want)
           (progn
-            (print "[PASS] zstd_fse_enc live zstd -dc oracle (113 frames, exact plaintext digests)")
+            (print (cat "[PASS] " name " live zstd -dc oracle (" (str want) " frames, exact plaintext digests)"))
             (cons (fx+ (car tally) 1) (cdr tally)))
           (progn
-            (print (cat "[FAIL] zstd_fse_enc live zstd -dc oracle (frames=" (str n) ", export rc=" (str (at rr 0)) ")"))
+            (print (cat "[FAIL] " name " live zstd -dc oracle (frames=" (str n) ", export rc=" (str (at rr 0)) ")"))
             (cons (car tally) (fx+ (cdr tally) 1))))))))
 
 ;; Compares ALLOC_BYTES for the warm workspace alone and after 2000 further blocks under GC64K.
@@ -1747,7 +1749,7 @@
                   (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)
                   nil nil))))
     (if (sh/file-p bin)
-      (run-zstd-fse-enc-alloc bin (run-zstd-fse-enc-oracle bin ran))
+      (run-zstd-fse-enc-alloc bin (run-zstd-oracle "zstd_fse_enc" 113 bin ran))
       ran)))
 
 ;; Exercises lib/zstd compress/decompress/limits/xxh64 under the default 256 MiB (4096-page) compact Wasm32 heap cap.
@@ -1781,6 +1783,27 @@
         (list "--strict-types" "--caps" "io") "ZSTD_WASM_4096P_OK" nil)
       (run-wasm32-compact-opt repo-dir alien tmp-dir "zstd_4096p" wsrc "-O2"
         (list "--strict-types" "--caps" "io") "ZSTD_WASM_4096P_OK" nil))))
+
+;; Runs the combined Huffman and FSE blocks in every native mode plus -Os, on AArch64 and in
+;; compact Wasm32 without tail calls, then puts the same frames to the reference decoder. The
+;; suite is small on purpose, because its job is the join between the two encoders rather than
+;; either encoder's own coverage, and that keeps the extra targets cheap.
+(def- run-zstd-rfc8878-parity (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec)
+  (let* ((file "tests/stdlib/codec/compression/zstd_rfc8878_parity_test.aln")
+         (marker "ZSTD_RFC8878_PARITY_OK ALL_TESTS_PASSED")
+         (bin (sh/path-join tmp-dir "zstd_rfc8878_parity_o2"))
+         (ran (->> tally
+                (run-modes repo-dir alien "zstd_rfc8878_parity --strict-types --caps none" file
+                  (list "--strict-types" "--caps" "none") marker (all-modes))
+                (run-marker-check repo-dir "zstd_rfc8878_parity -Os"
+                  (list alien "-Os" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--run" "main")
+                  nil marker)
+                (run-pure-a64 repo-dir alien tmp-dir "zstd_rfc8878_parity" file)
+                (run-pure-wasm32-compact repo-dir alien tmp-dir "zstd_rfc8878_parity" file)
+                (run-marker-check repo-dir "zstd_rfc8878_parity oracle build -O2"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)
+                  nil nil))))
+    (if (sh/file-p bin) (run-zstd-oracle "zstd_rfc8878_parity" 10 bin ran) ran)))
 
 ;; Drives the Zstandard or LZ4 gates, including a successful scale decode, capped bomb rejection, and checked codecs.
 (def run-compression (repo-dir alien tmp-dir kind tally) (!io !fs !fs-ro !exec)
@@ -1826,6 +1849,7 @@
            (list "--wasm-compact" "--wasm-no-tail-call" "--wasm-max-pages" "8192")
            " compact/no-tail-call" "_cmp")
          (run-zstd-fse-enc repo-dir alien tmp-dir)
+         (run-zstd-rfc8878-parity repo-dir alien tmp-dir)
          (run-named-checked-codec repo-dir alien tmp-dir "zstd_checked")
          (run-line-check repo-dir "zstd Huffman encoder literal and allocation matrix"
            (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"

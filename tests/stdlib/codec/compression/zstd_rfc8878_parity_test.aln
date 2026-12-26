@@ -1,0 +1,294 @@
+;;; Combined RFC 8878 blocks that the encoder suites do not build on their own.
+;;; The FSE suite pairs its sequences with raw literals, and the Huffman suite
+;;; pairs its literal sections with zero sequences, so every nonempty compressed block
+;;; here carries both at once. The frames cross the one-to-four-stream and
+;;; header-width thresholds, walk the plain repeat-offset resolver branches, keep
+;;; Huffman and FSE entropy state across raw, RLE and empty blocks, reference a full block
+;;; back, and land exactly on the regenerated block limit. Each frame goes
+;;; through zstd/decompress, decompress-limits at its exact output and window
+;;; caps, and zstd_checked at its exact content and block caps. The package
+;;; runner also decodes every frame with the reference zstd -dc when present.
+(import compress.zstd_fse_enc :as fe)
+(import compress.zstd_huff_enc :as he)
+(import zstd :as z)
+(import zstd_checked :as zc)
+(import result :as res)
+(import crypto :as cr)
+
+;; Fails with the case name rather than leaving a bare false in the conjunction.
+(def- check ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "zstd_rfc8878_parity FAIL: " msg))))
+
+;; Skewed literals from a fixed generator, so the Huffman plan always wins by
+;; a wide margin and every target sees exactly the same bytes.
+(def- fill-lits ((dst !u8-vec) (p i64) (end i64) (seed i64)) -> !u8-vec
+  (if (fx>= p end) dst
+    (let* ((seed (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (x (fxshr seed 24)) (y (fxand (fxshr seed 16) 255))
+           (v (cond ((fx< x 168) 97) ((fx< x 218) (fx+ 98 (fxand y 7))) (t (fx+ 32 (fxmod y 90))))))
+      (fill-lits (u8-vec-set dst p v) (fx+ p 1) end seed))))
+
+;; Literal source for one block, held as bytes so the encoder and the plain
+;; simulation below cannot drift apart.
+(def- make-lits ((n i64) (seed i64)) -> u8-vec (fill-lits (u8-vec-make n 0) 0 n seed))
+
+;; The shared sequence rows, flattened as (literal-length offset-value
+;; match-length) triples. The first three rows install three different repeat
+;; distances. The next six then take repeat offsets 1, 2, 3 first with
+;; literals (r1, r2, r3) and then without them (r2, r3, r1-1), while the rest
+;; vary every code enough for custom FSE tables in all three lanes.
+(def- base-rows () -> (vec i64)
+  #(64 11 17 8 19 9 4 7 13 3 1 5 2 2 7 5 3 11 0 1 4 0 2 6 0 3 8 1 4 19 2 18 5
+    3 2 40 4 6 12 6 35 4 8 3 35 16 10 8 0 1 3 1 4 19 2 18 5 3 2 40 4 6 12 6 35 4
+    8 3 35 16 10 8 0 1 3 1 4 19 2 18 5 3 2 40 4 6 12 6 35 4 8 3 35 16 10 8))
+
+;; One field of row i, where an optional leading match (no literals, at
+;; lead-ov) and an optional trailing distance-one match (of extra-ml bytes)
+;; wrap the shared rows without changing them.
+(def- row-field ((i i64) (k i64) (lead-ov i64) (extra-ml i64)) -> i64
+  (let ((j (if (fx> lead-ov 0) (fx- i 1) i)))
+    (cond ((and (fx> lead-ov 0) (fx= i 0)) (vec-ref (vec 0 lead-ov 40) k))
+          ((and (fx> extra-ml 0) (fx= j 32)) (vec-ref (vec 0 4 extra-ml) k))
+          (t (vec-ref (base-rows) (fx+ (fx* j 3) k))))))
+
+;; Fills the three sequence vectors for the rows described on row-field.
+(def- fill-seqs! ((lls !i32-vec) (ofs !i32-vec) (mls !i32-vec) (i i64) (n i64)
+                  (lead-ov i64) (extra-ml i64)) -> (values i32-vec i32-vec i32-vec i64)
+  (if (fx>= i n) (values lls ofs mls n)
+    (fill-seqs! (i32-vec-set lls i (row-field i 0 lead-ov extra-ml))
+                (i32-vec-set ofs i (row-field i 1 lead-ov extra-ml))
+                (i32-vec-set mls i (row-field i 2 lead-ov extra-ml))
+                (fx+ i 1) n lead-ov extra-ml)))
+
+;; Allocates the sequence vectors a case asks for.
+(def- make-seqs ((lead-ov i64) (extra-ml i64)) -> (values i32-vec i32-vec i32-vec i64)
+  (let ((n (fx+ 32 (fx+ (if (fx> lead-ov 0) 1 0) (if (fx> extra-ml 0) 1 0)))))
+    (fill-seqs! (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0) 0 n lead-ov extra-ml)))
+
+;; Copies a match byte by byte, which is what makes overlapping distances work.
+(def- sim-copy! ((dst !u8-vec) (o i64) (dist i64) (ml i64)) -> !u8-vec
+  (if (fx<= ml 0) dst
+    (sim-copy! (u8-vec-set dst o (u8-vec-ref dst (fx- o dist))) (fx+ o 1) dist (fx- ml 1))))
+
+;; Executes the sequences exactly as RFC 8878 describes them,
+;; repeat-offset updates included, and refuses a distance the wire could not
+;; legally carry. This simulation is the expected plaintext, so it shares no
+;; code with either encoder or with the decoder under test.
+(def- sim-seqs ((lits &u8-vec) (lp i64) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)
+                (i i64) (nseq i64) (r1 i64) (r2 i64) (r3 i64)
+                (dst !u8-vec) (o i64)) -> (values u8-vec i64 i64 i64 i64)
+  (if (fx>= i nseq)
+    (let ((rem (fx- (u8-vec-len lits) lp)))
+      (values (u8-vec-copy dst o lits lp rem) (fx+ o rem) r1 r2 r3))
+    (let* ((ll (i32-vec-ref lls i)) (ov (i32-vec-ref ofs i)) (ml (i32-vec-ref mls i))
+           ((d1 !u8-vec) (u8-vec-copy dst o lits lp ll)) (o1 (fx+ o ll))
+           (dist (cond ((fx> ov 3) (fx- ov 3))
+                       ((fx> ll 0) (cond ((fx= ov 1) r1) ((fx= ov 2) r2) (t r3)))
+                       ((fx= ov 1) r2) ((fx= ov 2) r3) (t (fx- r1 1))))
+           (nr2 (if (and (fx> ll 0) (fx= ov 1)) r2 r1))
+           (nr3 (if (or (and (fx> ll 0) (fx<= ov 2)) (and (fx= ll 0) (fx= ov 1))) r3 r2)))
+      (check (and (fx>= dist 1) (fx<= dist o1)) (cat "illegal distance " (str dist) " at " (str o1)))
+      (sim-seqs lits (fx+ lp ll) lls ofs mls (fx+ i 1) nseq dist nr2 nr3 (sim-copy! d1 o1 dist ml) (fx+ o1 ml)))))
+
+;; One block on the wire: a three-byte header plus its payload.
+(def- block ((last i64) (kind i64) (payload str) (declared i64)) -> str
+  (let* ((w (fxor last (fxor (fxshl kind 1) (fxshl declared 3))))
+         ((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (len payload) 4)) (bytes-u32 w) 0 3)))
+    (strbuf-to-str (strbuf-push-str! sb payload))))
+
+;; A raw block, whose declared size is its payload length.
+(def- raw-block ((last i64) (payload str)) -> str (block last 0 payload (len payload)))
+
+;; An RLE block regenerating n copies of one byte from a one-byte payload.
+(def- rle-block ((last i64) (n i64) (b i64)) -> str
+  (block last 1 (bytes-from-tvec (u8-vec-make 1 b) 0 1) n))
+
+;; A compressed block with no literals and no sequences. It must not disturb
+;; the Huffman tree or the FSE tables a later block repeats.
+(def- empty-block ((last i64)) -> str (block last 2 (bytes-from-tvec (u8-vec-make 2 0) 0 2) 2))
+
+;; Wraps blocks in a frame with a 1 MiB window, a four-byte content size and
+;; the XXH64 checksum, so decoders have to agree with the simulation on all
+;; three rather than just on the bytes they happened to produce.
+(def- frame ((blocks str) (plain str)) -> str
+  (let* (((sb !strbuf) (strbuf-push-u32! (strbuf-new (fx+ (len blocks) 16)) 4247762216))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 132) 80))
+         ((sb !strbuf) (strbuf-push-u32! sb (len plain)))
+         ((sb !strbuf) (strbuf-push-str! sb blocks)))
+    (strbuf-to-str (strbuf-push-u32! sb (bytes-xxh64-low plain 0 (len plain) 0)))))
+
+;; Requires a literal section of the expected type whose size format matches
+;; its literal count: one stream with a three-byte header below 1024, then
+;; four streams whose header grows a byte at 16384.
+(def- check-literal-header ((label str) (wire str) (n i64) (want-type i64)) -> bool
+  (let* ((kind (fxand (byte wire 0) 3)) (fmt (fxand (fxshr (byte wire 0) 2) 3))
+         (want-fmt (cond ((fx< n 1024) 0) ((fx< n 16384) 2) (t 3))))
+    (check (and (fx= kind want-type) (fx= fmt want-fmt) (fx< (len wire) n))
+           (cat label ": literal type " (str kind) " format " (str fmt) " at n=" (str n)))))
+
+;; Builds one compressed block the way a frame writer would, binding
+;; (block huffman-workspace fse-workspace) for the body. It is a macro because
+;; the affine workspaces cannot travel through a multiple-value return. The
+;; block carries Huffman literals, fresh or treeless against the committed
+;; tree, with FSE sequences behind them, so a caller can repeat the entropy
+;; state in a later block.
+(defmacro with-combined (args outputs &rest body)
+  `(let* (((label# str) ,(nth 0 args)) ((src# u8-vec) ,(nth 1 args))
+          ((lead# i64) ,(nth 2 args)) ((extra# i64) ,(nth 3 args))
+          ((treeless# bool) ,(nth 4 args)) ((mode# i64) ,(nth 5 args))
+          ((hwk# (!i32-vec 4096)) ,(nth 6 args)) ((fwk# (!i32-vec 4096)) ,(nth 7 args))
+          ((last# i64) ,(nth 8 args)) (n# (u8-vec-len src#)))
+     (bind ((lls# i32-vec) (ofs# i32-vec) (mls# i32-vec) (nseq# i64)) (make-seqs lead# extra#)
+       (let* (((hwk1# (!i32-vec 4096)) (if treeless# hwk# (he/huff-plan! src# 0 n# hwk#)))
+              ((dst# !u8-vec) (if treeless#
+                                (he/huff-try-treeless-fast! src# 0 n# hwk1# (u8-vec-make (fx+ n# 512) 0) 0 (fx+ n# 256))
+                                (he/huff-emit-planned! src# 0 n# hwk1# (u8-vec-make (fx+ n# 512) 0) 0 (fx+ n# 256))))
+              (hsize# (he/huff-size dst#)))
+         (check (fx> hsize# 0) (cat label# ": Huffman section refused"))
+         (let ((lits# (bytes-from-tvec dst# 0 hsize#)))
+           (check-literal-header label# lits# n# (if treeless# 3 2))
+           (fe/fse-enc-emit-modes! (fwk# lls# ofs# mls# nseq# mode# mode# mode# 0 0 0 (u8-vec-make 8192 0) 0 8000)
+                                   (fwk1# fout# fpos#)
+             (check (and (fx> fpos# 0) (fx= (fe/fse-enc-status fwk1#) 0)) (cat label# ": FSE section refused"))
+             (let* ((seqs# (bytes-from-tvec fout# 0 fpos#))
+                    (want-mb# (fxor (fxshl mode# 6) (fxor (fxshl mode# 4) (fxshl mode# 2)))))
+               (check (and (fx= (byte seqs# 0) nseq#) (fx= (byte seqs# 1) want-mb#))
+                      (cat label# ": sequence header does not carry the requested modes"))
+               (let* (((,(nth 0 outputs) str) (block last# 2 (cat lits# seqs#) (fx+ (len lits#) (len seqs#))))
+                      ((,(nth 1 outputs) (!i32-vec 4096)) (if treeless# hwk1# (he/huff-commit-tree! hwk1#)))
+                      ((,(nth 2 outputs) (!i32-vec 4096)) fwk1#))
+                 ,@body))))))))
+
+;; Simulates one combined block onto dst, carrying the repeat distances.
+(def- sim-combined ((src &u8-vec) (lead-ov i64) (extra-ml i64) (r1 i64) (r2 i64) (r3 i64)
+                    (dst !u8-vec) (o i64)) -> (values u8-vec i64 i64 i64 i64)
+  (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec) (nseq i64)) (make-seqs lead-ov extra-ml)
+    (sim-seqs src 0 lls ofs mls 0 nseq r1 r2 r3 dst o)))
+
+;; Requires the decoder to return the plaintext exactly, and to refuse the
+;; same frame one byte below its real output size.
+(def- check-decode ((label str) (wire str) (plain str)) -> bool
+  (and (match (z/decompress wire)
+         ((res/Ok got) (check (equal got plain) (cat label ": decompress mismatch")))
+         ((res/Err e) (error (cat label ": decompress failed: " e))))
+       (match (z/decompress-limits wire (len plain) 1048576)
+         ((res/Ok got) (check (equal got plain) (cat label ": exact-cap mismatch")))
+         ((res/Err e) (error (cat label ": exact caps refused: " e))))
+       (or (fx= (len plain) 0)
+           (match (z/decompress-limits wire (fx- (len plain) 1) 1048576)
+             ((res/Ok _got) (error (cat label ": one byte under the output cap still decoded")))
+             ((res/Err _e) t)))))
+
+;; Requires the checked framing validator to accept the frame at its exact
+;; window, content and block caps, and to report the frame it was given.
+(def- check-checked ((label str) (wire str) (plain str) (nblocks i64) (compressed bool)) -> bool
+  (let* ((buf (u8-vec-copy-str (u8-vec-make (len wire) 0) 0 wire))
+         ((m !i64-vec) (zc/zstd-validate-into buf 0 (len wire) 0 1048576 (len plain) nblocks (zc/zstd-meta-new))))
+    (check (and (fx= (i64-vec-ref m 0) (len wire)) (fx= (i64-vec-ref m 1) 1048576)
+                (fx= (i64-vec-ref m 2) 1) (fx= (i64-vec-ref m 3) (len plain))
+                (fx= (i64-vec-ref m 4) 1) (fx= (i64-vec-ref m 6) nblocks) (fx= (i64-vec-ref m 8) (len wire))
+                (equal (fx> (fxand (i64-vec-ref m 9) 16) 0) compressed))
+           (cat label ": zstd_checked rc=" (str (i64-vec-ref m 0)) " blocks=" (str (i64-vec-ref m 6))))))
+
+;; Finishes a case: the Alien decoder and checked validator agree here, and the returned pair
+;; lets the runner put the same frame to the reference decoder.
+(def- finish ((label str) (blocks str) (plain str) (nblocks i64) (compressed bool)) -> (pair str str)
+  (let ((wire (frame blocks plain)))
+    (check-decode label wire plain)
+    (check-checked label wire plain nblocks compressed)
+    (cons wire plain)))
+
+;; One fresh Huffman section plus custom FSE sequences, alone in its frame.
+;; The four literal counts sit on both sides of both size thresholds, while
+;; the identical sequences prove the transition changes framing and nothing
+;; about how matches or repeat offsets execute.
+(def- threshold-case ((n i64) (seed i64)) -> (pair str str)
+  (let ((src (make-lits n seed)))
+    (with-combined ((cat "threshold-" (str n)) src 0 0 nil 2 (he/huff-workspace) (fe/make-fse-enc-ws) 1) (blk _h _f)
+      (bind ((d u8-vec) (o i64) (_r1 i64) (_r2 i64) (_r3 i64))
+            (sim-combined src 0 0 1 4 8 (u8-vec-make (fx+ n 1024) 0) 0)
+        (check (fx= o (fx+ n 455)) "the shared sequences add a fixed match total")
+        (finish (cat "threshold-" (str n)) blk (bytes-from-tvec d 0 o) 1 t)))))
+
+;; Entropy state has to survive the blocks that carry none. A fresh combined
+;; block commits its tree and tables, raw, RLE and empty compressed blocks
+;; pass, and the next combined block repeats both without resending either. Its
+;; first sequence has no literals and takes repeat offset 2, so it resolves
+;; through the r3 distance the earlier block left behind rather than through
+;; the explicit offsets that follow. The raw block sits immediately before it,
+;; because a decoder that reset the offsets would copy different raw bytes,
+;; where an RLE run would have hidden the reset. A one-byte RLE and raw tail
+;; close the frame.
+(def- chain-case () -> (pair str str)
+  (let* ((src (make-lits 2048 424243)) (raw-pay (bytes-from-tvec (make-lits 257 991) 0 257)))
+    (with-combined ("chain-fresh" src 0 0 nil 2 (he/huff-workspace) (fe/make-fse-enc-ws) 0) (b1 hwk fwk)
+      (with-combined ("chain-repeat" src 2 0 t 3 hwk fwk 0) (b5 _h _f)
+        (bind ((d1 u8-vec) (o1 i64) (r1 i64) (r2 i64) (r3 i64))
+              (sim-combined src 0 0 1 4 8 (u8-vec-make 16384 0) 0)
+          (let* (((d2 !u8-vec) (u8-vec-fill (u8-vec-copy (u8-vec-make 16384 0) 0 d1 0 o1) o1 4096 81))
+                 (o2 (fx+ o1 4096))
+                 ((d3 !u8-vec) (u8-vec-copy-str d2 o2 raw-pay)) (o3 (fx+ o2 257)))
+            (bind ((d5 u8-vec) (o5 i64) (_a i64) (_b i64) (_c i64)) (sim-combined src 2 0 r1 r2 r3 d3 o3)
+              (let* (((d6 !u8-vec) (u8-vec-set (u8-vec-copy (u8-vec-make 16384 0) 0 d5 0 o5) o5 33))
+                     ((d7 !u8-vec) (u8-vec-set d6 (fx+ o5 1) 126))
+                     (blocks (cat b1 (cat (rle-block 0 4096 81)
+                                      (cat (empty-block 0)
+                                           (cat (raw-block 0 raw-pay)
+                                                (cat b5 (cat (rle-block 0 1 33) (raw-block 1 "~")))))))))
+                (finish "entropy-chain" blocks (bytes-from-tvec d7 0 (fx+ o5 2)) 7 t)))))))))
+
+;; A full-size RLE block, then a combined block whose first match reaches
+;; exactly 131,072 bytes back to the start of the frame. Predefined sequence
+;; tables carry that offset here, so the case also pairs a fresh Huffman tree
+;; with sequence tables the frame never sent.
+(def- cross-block-case () -> (pair str str)
+  (let ((src (make-lits 1024 13579)))
+    (with-combined ("cross-block" src 131075 0 nil 0 (he/huff-workspace) (fe/make-fse-enc-ws) 1) (blk _h _f)
+      (let (((d0 !u8-vec) (u8-vec-fill (u8-vec-make 140000 0) 0 131072 90)))
+        (bind ((d u8-vec) (o i64) (_r1 i64) (_r2 i64) (_r3 i64)) (sim-combined src 131075 0 1 4 8 d0 131072)
+          (finish "cross-block" (cat (rle-block 0 131072 90) blk) (bytes-from-tvec d 0 o) 2 t))))))
+
+;; Regenerated size on the block limit and one byte below it. The trailing
+;; distance-one match supplies most of the bytes, so a decoder that caps
+;; either the block or a long match a byte early fails the first case and
+;; passes the second.
+(def- max-block-case ((total i64)) -> (pair str str)
+  (let* ((src (make-lits 16384 777001)) (extra (fx- total (fx+ 16384 455))))
+    (with-combined ((cat "max-" (str total)) src 0 extra nil 0 (he/huff-workspace) (fe/make-fse-enc-ws) 1) (blk _h _f)
+      (bind ((d u8-vec) (o i64) (_r1 i64) (_r2 i64) (_r3 i64))
+            (sim-combined src 0 extra 1 4 8 (u8-vec-make 131072 0) 0)
+        (check (fx= o total) "max block simulation landed off its total")
+        (finish (cat "max-" (str total)) blk (bytes-from-tvec d 0 o) 1 t)))))
+
+;; Every frame, smallest first. The empty compressed block and the one-byte
+;; raw block anchor the ends that the combined blocks cannot reach.
+(def- all-frames () -> (list (pair str str))
+  (list (finish "empty" (empty-block 1) "" 1 t)
+        (finish "one-byte" (raw-block 1 "Q") "Q" 1 nil)
+        (threshold-case 1023 1023)
+        (threshold-case 1024 1024)
+        (threshold-case 16383 16383)
+        (threshold-case 16384 16384)
+        (chain-case)
+        (cross-block-case)
+        (max-block-case 131071)
+        (max-block-case 131072)))
+
+;; Frames and plaintext digests as one hex batch, in the shape the package
+;; runner already feeds to zstd -dc: a length, a SHA-256, then the frame.
+(def- oracle-batch ((frames (list (pair str str))) (sb !strbuf)) -> str
+  (if (null frames) (strbuf-to-str sb)
+    (let* ((wire (car (car frames))) (plain (cdr (car frames)))
+           ((s1 !strbuf) (strbuf-push-u32! sb (len wire)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (sha256 plain))))
+      (oracle-batch (cdr frames) (strbuf-push-str! s2 wire)))))
+
+;; Exports the frames for the live reference-decoder check in run_pkg_test.aln.
+(def oracle-frames-hex () -> str (cr/hex-encode (oracle-batch (all-frames) (strbuf-new 65536))))
+
+;; Entry point. Ten frames keep the suite fast enough for every target, while
+;; the digests above let the runner prove the reference decoder agrees.
+(def main () -> str
+  (let ((frames (all-frames)))
+    (check (fx= (length frames) 10) (cat "expected 10 frames, got " (str (length frames))))
+    "ZSTD_RFC8878_PARITY_OK ALL_TESTS_PASSED"))
