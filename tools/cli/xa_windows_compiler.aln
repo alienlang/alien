@@ -1,0 +1,178 @@
+;;; tools/cli/xa_windows_compiler.aln -- entry point of the native Windows x64 compiler (alien-compiler.exe)
+;;; tools/scripts/prepare_windows_host.aln appends this file to a copy of build/xa_compiler_all.aln that has no `!jit`
+;;; capability. Each definition named below replaces the one of the same name in that copy, so nothing here can fall back
+;;; to the Linux sandbox. The parent process is always alien.exe or alien-run.exe (xa_windows_driver.aln).
+;;;   pinned  returns a value in place of the shared definition. The digest identifies the shared text that it was written
+;;;           against. The build stops when that text changes, so that somebody compares the two again.
+;;;   closed  only raises an error. If a change to the compiler makes it reachable, the user sees that error, not a wrong object.
+;; pinned: xa-uxd-run-eval c5ffefaf9354c323
+;; pinned: xa-umac-stage0-host-p aa4240d6f59e0656
+;; pinned: xa-obj-finish-isa 6cdd15488ffee8f4
+;; pinned: xa-be-a64-obj-try-fused-on 20a167b76f3ba83a
+;; pinned: xa-lrt-maybe-x64-out 6dfedcacf17559c7
+;; watch: xa-lrt-pure-leaf-lib-map 0b6040b4e205dfe7
+;; pinned: xa-tv-dump-x64-obj-flat e6f50b7ad1865643
+;; closed: xa-umac-run-batch xa-acr-compile-x64-obj-td-fpc-on
+;; closed: xa-fs-compile-cli xa-lrt-emit-lib-rt-cli xa-lrt-nogc-prep-mod xa-lrt-unbox-ret-mod-cbs xa-lrt-prep-arena-f64-mod
+;; closed: xa-lrt-nogc-exps xa-obj-shake-user-lmod-pair xa-fsc-prep-mod xa-fsc-emit-x64 xa-obj-emit-x64-freestanding
+;; closed: xa-be-x64-leaf-index xa-ffi-cstr-leaf-or-scalar-tags xa-obj-finish-x64-tmpl xa-obj-emit-elf-with-dbg
+;; closed: xa-rt-aead-x64-ir xa-rt-aes256-cbc-x64-ir xa-rt-ecc-x64-ir xa-rt-modexp-x64-ir-for xa-rt-ffi-bmi2-x64-ir
+;; closed: xa-obj-coff-build-dwarf
+
+;;; No sandbox -------------------------------------------------------------------------------------------------
+
+;; Daemon evaluation runs code in the in-process sandbox, which Windows does not have.
+(def- xa-uxd-run-eval (line)
+  (progn line "ERR sandboxed evaluation is unavailable on a Windows host"))
+
+;; Only the interpreted cold-bootstrap host answers yes.
+(def- xa-umac-stage0-host-p () nil)
+
+;; Macros normally run in the compiler's own bounded interpreter, which works on every host. It hands those it does not
+;; cover to the sandbox. Stop there: an unexpanded macro call would only produce a misleading error later.
+(def- xa-umac-run-batch (bundle fn args avail blim)
+  (progn bundle fn args avail blim
+    (error "this program uses a macro that the native Windows compiler cannot evaluate: cross-compile it instead")))
+
+;; TEMPORARY(win64-pool): remove both definitions, and the edits with this tag in prepare_windows_host.aln, when the stock
+;; Windows runtime runs pool operations on the calling thread. Until then `pmap-vec` can only raise there.
+;; Ordered map over a vector on the calling thread, used for every `pmap-vec` of the compiler. The workers are pure, so the
+;; result is the same.
+(def- xawc-map-loop ((f (fn (any) any)) (v vec) (i i64) acc)
+  (if (fx>= i (vec-len v)) (xa-air-list-to-vec (reverse acc)) (xawc-map-loop f v (fx+ i 1) (cons (funcall f (vec-ref v i)) acc))))
+(def- xawc-map-vec ((f (fn (any) any)) (v vec)) (xawc-map-loop f v 0 nil))
+
+;;; One target -------------------------------------------------------------------------------------------------
+;;; The argument check below admits only standalone x64 COFF programs. The replacements in this section cut the other
+;;; backends and the library, freestanding, ELF and debug paths at their single entry, which removes more than a quarter of
+;;; the functions from alien-compiler.exe. Each one either returns what the original returns for such a program or fails
+;;; closed, so the objects match those of the cross compiler byte for byte.
+
+;; Fail closed on a path that the argument check excludes.
+(def- xawc-excluded (what)
+  (error (cat "native Windows compiler: " what " is not available on this host")))
+
+;; Finish with the x64 backend only.
+(def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk) (!io !fs !exec !try)
+  (if (not (equal (xa-tgt-isa td) "x86-64"))
+    (progn minos sdk shk (xawc-excluded "another instruction set"))
+    (xa-obj-finish-x64 (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
+      lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes check-p)))
+
+;; The fused AArch64 build declines every other target with nil.
+(def xa-be-a64-obj-try-fused-on (forms td lib-p has-hdr-p pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract on-p)
+  (progn forms td lib-p has-hdr-p pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract on-p nil))
+
+;; Freestanding targets.
+(def xa-fs-compile-cli (av) (progn av (xawc-excluded "a freestanding target")))
+
+;; `--emit-lib-rt`.
+(def xa-lrt-emit-lib-rt-cli (td out-obj-path minos sdk rt-from-paths o2-mode)
+  (progn td out-obj-path minos sdk rt-from-paths o2-mode (xawc-excluded "a shared library runtime")))
+
+;; Leaf-only libraries; nil means a program.
+(def xa-lrt-maybe-x64-out (lib-p uses-jit-p cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p tv-ctx)
+  (progn uses-jit-p cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p tv-ctx
+    (if lib-p (xawc-excluded "a library") nil)))
+
+;; Leaf wrappers of exported functions exist only in libraries. Without an index every export takes the general wrapper.
+(def xa-be-x64-leaf-index (funcs irs m)
+  (progn funcs irs m (xawc-excluded "a library")))
+(def xa-ffi-cstr-leaf-or-scalar-tags (d flbl fn-lbl-map idx td)
+  (progn d flbl fn-lbl-map idx td (xawc-excluded "a library")))
+
+;; Library preparation. The COFF finisher never takes the shaken-library path that calls these.
+(def xa-lrt-nogc-prep-mod (lib-p uses-jit-p cmod lmod exps exts cbs bclo-flbls td data-map isa)
+  (progn lib-p uses-jit-p cmod lmod exps exts cbs bclo-flbls td data-map isa (xawc-excluded "a library")))
+(def xa-lrt-unbox-ret-mod-cbs (mod exps cbs data-map on-p)
+  (progn mod exps cbs data-map on-p (xawc-excluded "a library")))
+(def xa-lrt-prep-arena-f64-mod (mod exps)
+  (progn mod exps (xawc-excluded "a library")))
+(def xa-lrt-nogc-exps (isa exps lmod fn-lbl-map exp-ir td lse-p align-p)
+  (progn isa exps lmod fn-lbl-map exp-ir td lse-p align-p (xawc-excluded "a library")))
+(def xa-obj-shake-user-lmod-pair (lmod cmod0 top-fn fn-lbl-map lib-p exps cbs)
+  (progn lmod cmod0 top-fn fn-lbl-map lib-p exps cbs (xawc-excluded "a library")))
+
+;; Freestanding libraries.
+(def xa-fsc-prep-mod (lmod0 cmod0 top-fn exps exts cbs bclo-pre data-map isa)
+  (progn lmod0 cmod0 top-fn exps exts cbs bclo-pre data-map isa (xawc-excluded "a freestanding library")))
+(def xa-fsc-emit-x64 (lmod1 cmod0 cmod2 exps tgt-desc fn-lbl-map u-irs pa-exps align-p kept-fns kept-flbls)
+  (progn lmod1 cmod0 cmod2 exps tgt-desc fn-lbl-map u-irs pa-exps align-p kept-fns kept-flbls (xawc-excluded "a freestanding library")))
+(def xa-obj-emit-x64-freestanding (lmod1 cmod0 top-fn exps exts cbs lib-pfx tgt-desc fn-lbl-map u-irs)
+  (progn lmod1 cmod0 top-fn exps exts cbs lib-pfx tgt-desc fn-lbl-map u-irs (xawc-excluded "a freestanding library")))
+
+;; Prebuilt runtime code and object files of Linux.
+(def- xa-obj-finish-x64-tmpl (cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
+                              has-ffi cmod2 u-irs u-modes exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip tv-ctx)
+  (progn cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0 has-ffi cmod2 u-irs u-modes exp-ir cb-ir sa-p
+    cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip tv-ctx
+    (xawc-excluded "an ELF object")))
+(def xa-obj-emit-elf-with-dbg (bundle cmod td)
+  (progn bundle cmod td (xawc-excluded "an ELF object")))
+
+;; Hardware crypto code that follows the System V register rules. Windows programs use the portable routines.
+(def xa-rt-aead-x64-ir () (xawc-excluded "System V crypto code"))
+(def xa-rt-aes256-cbc-x64-ir () (xawc-excluded "System V crypto code"))
+(def xa-rt-ecc-x64-ir () (xawc-excluded "System V crypto code"))
+(def xa-rt-modexp-x64-ir-for (need-x2-p) (progn need-x2-p (xawc-excluded "System V crypto code")))
+(def xa-rt-ffi-bmi2-x64-ir () (xawc-excluded "System V crypto code"))
+
+;; `-g` and the translation-validation dump.
+(def- xa-obj-coff-build-dwarf (text-s data-s ro-s locals globals dbg extra)
+  (progn text-s data-s ro-s locals globals dbg extra (xawc-excluded "debug information")))
+(def xa-tv-dump-x64-obj-flat (mode tv-ctx modf u-irs ncode ndata udata lib-pfx exps bundle)
+  (progn mode modf u-irs ncode ndata udata lib-pfx exps bundle (if (null tv-ctx) nil (xawc-excluded "a validation dump"))))
+;; ELF actor objects. For Windows the same entry takes its own COFF route.
+(def- xa-acr-compile-x64-obj-td-fpc-on (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract on-p)
+  (progn forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract on-p
+    (xawc-excluded "an ELF actor object")))
+
+;;; Command line -----------------------------------------------------------------------------------------------
+
+;; The one target of this host, spelled exactly as the driver passes it.
+(def- xawc-target () -> str "x86-64-pc-windows-msvc")
+
+;; Compiler entries that the native driver uses. Deliberately not the open `--call` table of xa_compiler_main.aln.
+(def- xawc-entry-p ((name str)) -> bool
+  (or (equal name "xa-compile-air-obj-cli") (equal name "xa-acr-compile-x64-obj-cli")))
+
+;; Flags of the driver contract that take a value.
+(def- xawc-val-flag-p ((a str)) -> bool
+  (or (equal a "--target") (equal a "--file") (equal a "--out-obj")))
+
+;; Collect the arguments after `--`, or return the reason they are not the exact subset the driver sends.
+(def- xawc-scan ((av (list str)) (seen (map str str))) -> any
+  (if (null av)
+    seen
+    (let* ((a (car av)) (rest (cdr av)) (opt (or (equal a "-O1") (equal a "-O2"))) (key (if opt "-O" a)))
+      (cond
+        ((not (or opt (xawc-val-flag-p a))) (cat "unsupported argument: " a))
+        ((has seen key) (cat "duplicate argument: " a))
+        (opt (xawc-scan rest (put seen key a)))
+        ((or (null rest) (equal (car rest) "")) (cat "missing value for " a))
+        (t (xawc-scan (cdr rest) (put seen key (car rest))))))))
+
+;; Reason to refuse a command line, or nil. Both entries read the same argv again, so nothing may be ignored here.
+(def- xawc-refusal ((av (list str))) -> any
+  (cond
+    ((not (and (fx> (len av) 3) (equal (nth 0 av) "--call") (equal (nth 2 av) "--")))
+     "expected --call <entry> -- <arguments> from alien.exe")
+    ((not (xawc-entry-p (nth 1 av)))
+     (cat "--call " (nth 1 av) " is not available on a Windows host"))
+    (t
+     (let ((r (xawc-scan (cdr (cdr (cdr av))) (map))))
+       (cond
+         ((stringp r) r)
+         ((not (equal (get r "--target") (xawc-target))) (cat "--target must be " (xawc-target)))
+         ((not (and (has r "--file") (has r "--out-obj") (has r "-O")))
+          "--file, --out-obj and one of -O1 or -O2 are required")
+         (t nil))))))
+
+;; C `main` of alien-compiler.exe. The entries return the object path; the process reports only success. Usage errors
+;; exit 2 and compiler errors exit 1 through the runtime's own diagnostic.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((argv (sys-argv)) (av (if (pairp argv) (cdr argv) nil)) (bad (xawc-refusal av)))
+    (cond
+      ((stringp bad) (print-err (cat "alien-compiler: " bad)) 2)
+      ((equal (nth 1 av) "xa-acr-compile-x64-obj-cli") (xa-acr-compile-x64-obj-cli) 0)
+      (t (xa-compile-air-obj-cli) 0))))

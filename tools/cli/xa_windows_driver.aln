@@ -1,0 +1,291 @@
+;;; tools/cli/xa_windows_driver.aln -- shared driver of alien.exe and alien-run.exe on Windows x64
+;;; tools/scripts/prepare_windows_host.aln concatenates the module lookup (lib/devtools/mod_path.aln), the alien-run
+;;; import scanner (tools/run/xa_run_core.aln), xa_windows_host.aln, this file and one entry file. The build therefore
+;;; bundles imports by the same rules and in the same order as on Linux.
+;;;
+;;; A build has four steps: bundle the sources into a private directory, run the adjacent alien-compiler.exe on them, link
+;;; when an executable is wanted, and rename the finished file over the destination. Nothing at the destination changes
+;;; before the last step. Exit status: 0 success, 2 usage error, otherwise the status of the step that failed.
+
+;; The one target of the native tools.
+(def- xawd-target () -> str "x86-64-pc-windows-msvc")
+
+;;; Command line -----------------------------------------------------------------------------------------------
+
+;; Options of alien.exe.
+(def- xawd-print-cli-help () -> i64 !io
+  (print "Usage: alien --file <app.aln> (--out-obj <app.obj> | --link-exe <app.exe>) [options]")
+  (print "Native Windows x64 compiler driver. The target is always x86-64-pc-windows-msvc.")
+  (print "  --file <path>         Source file to compile (.aln)")
+  (print "  --out-obj <path>      Write a COFF object; needs no Windows SDK")
+  (print "  --link-exe <path>     Link a console program without a C runtime")
+  (print "  --bin <path>          Same as --link-exe for stock programs; not accepted with --acr")
+  (print "  --lib-dir <dir>       Module library root; repeatable, searched after the source directory (default: the installed lib)")
+  (print "  --acr, --runtime acr  Use the preemptive green-actor runtime")
+  (print "  -O1, -O2              Optimization level (default: -O1)")
+  (print "  --version             Print the installed release tag or dev (standalone)")
+  (print "  -h, --help            Print this help")
+  (print "Linking uses link.exe from an x64 Native Tools prompt, else lld-link.exe on PATH, or the absolute path in ALIEN_LINKER.")
+  0)
+
+;; Options of alien-run.exe.
+(def- xawd-print-run-help () -> i64 !io
+  (print "Usage: alien-run [options] [--] <script.aln> [script-args...]")
+  (print "Compile, link and run one script. The exit status is that of the script.")
+  (print "  --lib-dir <dir>       Module library root; repeatable, searched after the script directory (default: the installed lib)")
+  (print "  -O1, -O2              Optimization level (default: -O1)")
+  (print "  -h, --help            Print this help")
+  (print "Linking uses link.exe from an x64 Native Tools prompt, else lld-link.exe on PATH, or the absolute path in ALIEN_LINKER.")
+  0)
+
+;; Store a single-use option under `key`; `flag` names it in the message.
+(def- xawd-once ((opts xar-Opts) (key str) (flag str) (v any)) -> xar-Result
+  (if (has opts key) (cons nil (cat "duplicate or conflicting option: " flag)) (cons t (put opts key v))))
+
+;; Destination option. The kind is kept as written, because --bin is an alias only for stock programs.
+(def- xawd-output ((opts xar-Opts) (flag str) (v str)) -> xar-Result
+  (xar-let-ok ((o (xawd-once opts "kind" flag flag)))
+    (cons t (put o "out" (xawh-slashes v)))))
+
+;; Options of alien.exe that take a value.
+(def- xawd-cli-val-flag-p ((a str)) -> bool
+  (or (equal a "--file") (equal a "--out-obj") (equal a "--link-exe") (equal a "--bin") (equal a "--runtime")))
+
+;; Apply one option of alien.exe that takes a value.
+(def- xawd-cli-val ((opts xar-Opts) (a str) (v str)) -> xar-Result
+  (cond
+    ((equal a "--file") (xawd-once opts "file" a (xawh-slashes v)))
+    ((equal a "--runtime") (if (equal v "acr") (xawd-once opts "acr" a t) (cons nil (cat "--runtime accepts only acr, not " v))))
+    (t (xawd-output opts a v))))
+
+;; Parse the command line of alien.exe, or of alien-run.exe when `run-p`. There the first plain argument is the script and
+;; everything after it belongs to the script.
+(def xawd-parse ((args xar-StrList) (run-p bool) (opts xar-Opts)) -> xar-Result
+  (if (null args)
+    (cons t opts)
+    (let* ((a (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal a "-h") (equal a "--help")) (cons t (put opts "help" t)))
+        ((or (equal a "-O1") (equal a "-O2"))
+         (xar-let-ok ((o (xawd-once opts "opt" a a))) (xawd-parse rest run-p o)))
+        ((or (equal a "--lib-dir") (and (not run-p) (xawd-cli-val-flag-p a)))
+         (if (or (null rest) (equal (car rest) "") (fx= (byte (car rest) 0) 45))
+           (cons nil (cat "missing value for " a))
+           (xar-let-ok ((o (if (equal a "--lib-dir")
+                             (cons t (put opts a (xar-lib-dir-add (get-or opts a nil) (xawh-slashes (car rest)))))
+                             (xawd-cli-val opts a (car rest)))))
+             (xawd-parse (cdr rest) run-p o))))
+        ((and (not run-p) (or (equal a "--acr") (equal a "--runtime=acr")))
+         (xar-let-ok ((o (xawd-once opts "acr" a t))) (xawd-parse rest run-p o)))
+        ((and run-p (or (equal a "--") (equal a "") (not (fx= (byte a 0) 45))))
+         (xawd-script (if (equal a "--") rest args) opts))
+        ((equal a "--target") (cons nil (cat "--target is not accepted: this driver always builds for " (xawd-target))))
+        (t (cons nil (cat "unsupported option: " a)))))))
+
+;; Take the script and its arguments verbatim.
+(def- xawd-script ((args xar-StrList) (opts xar-Opts)) -> xar-Result
+  (if (or (null args) (equal (car args) "")) (cons nil "missing script")
+    (cons t (put (put opts "file" (xawh-slashes (car args))) "args" (cdr args)))))
+
+;; Reason that parsed options do not describe a build, or nil.
+(def- xawd-conflict ((opts xar-Opts) (run-p bool)) -> any
+  (cond
+    ((not (has opts "file")) (if run-p "missing script" "missing --file <app.aln>"))
+    (run-p nil)
+    ((not (has opts "kind")) "missing output: use --out-obj <app.obj> or --link-exe <app.exe>")
+    ((and (has opts "acr") (equal (get-or opts "kind" "") "--bin")) "--acr does not accept --bin: use --link-exe or --out-obj")
+    (t nil)))
+
+;;; Inputs -----------------------------------------------------------------------------------------------------
+
+;; Give every path of the command line its full Windows form, once and before anything is read or derived from it. `T:a.aln`,
+;; `T:/` and `T:/x/../../a` mean something else to the shared POSIX lookup, so nothing after this uses the original spelling.
+(def- xawd-resolve ((opts xar-Opts)) -> xar-Opts !ffi
+  (let ((o (put (put opts "file" (xawh-full-path (get-or opts "file" ""))) "--lib-dir" (xawd-full-dirs (xawd-libs opts) nil))))
+    (if (has o "out") (put o "out" (xawh-full-path (get-or o "out" ""))) o)))
+
+;; Full forms of the library roots without repeats, in the reversed form that xawd-libs reads.
+(def- xawd-full-dirs ((dirs xar-StrList) (acc any)) -> any !ffi
+  (if (null dirs) acc (xawd-full-dirs (cdr dirs) (xar-lib-dir-add acc (xawh-full-path (car dirs))))))
+
+;; Installation root of a tool directory: a bin/ beside a regular VERSION file, else "" for a checkout or loose copy.
+(def- xawd-prefix ((dir str)) -> str !ffi
+  (let ((root (xawh-parent dir)))
+    (if (and (equal (string-downcase (xawh-leaf dir (fx- (len dir) 1))) "bin") (not (equal root ""))
+             (xawh-file-p (cat root "/VERSION"))) root "")))
+
+;; Print the release tag of the installation, exactly one line, or `dev`.
+(def- xawd-version ((prefix str)) -> i64 (!io !fs-ro)
+  (let* ((text (if (equal prefix "") "dev\n" (read-file (cat prefix "/VERSION")))) (tag (xar-trim text)))
+    (if (or (equal tag "") (xar-has-bad-ctrl-p tag) (not (equal text (cat tag "\n")))) (error "invalid package VERSION") nil)
+    (print (cat "alien " tag))
+    0))
+
+;; Source text without its shebang line, ending in a newline. The newline of the shebang stays, so that a second `#!` line
+;; cannot become a first one.
+(def- xawd-chunk ((src str)) -> str
+  (let* ((n (len src)) (nl (if (and (fx> n 1) (equal (sub src 0 2) "#!")) (bytes-find-byte src 0 10) 0))
+         (body (if (fx< nl 0) "\n" (sub src nl n))) (m (len body)))
+    (if (and (fx> m 0) (fx= (byte body (fx- m 1)) 10)) body (cat body "\n"))))
+
+;; Split resolved modules #(name path text) into source chunks and paths, both reversed.
+(def- xawd-split ((mods (list xar-VecRes)) (chunks xar-StrList) (paths xar-StrList)) -> (pair xar-StrList xar-StrList)
+  (if (null mods) (cons chunks paths)
+    (xawd-split (cdr mods) (cons (xawd-chunk (at (car mods) 2)) chunks) (cons (at (car mods) 1) paths))))
+
+;; Why a script would do nothing, as alien-run reports it on Linux, or nil. `alien --run` does not exist here, so its hint goes.
+(def- xawd-idle-script ((file str) (src str) (mods (list xar-VecRes))) -> any
+  (let* ((why (xar-entry-diagnostic file src mods t)) (cut (if (stringp why) (string-find why ", or run: alien --file " 0) -1)))
+    (if (fx< cut 0) why (sub why 0 cut))))
+
+;; Resolve every import of `file` and return (text . paths), dependencies first and the entry last. Raises on a missing,
+;; linked, ambiguous or circular module, and for alien-run on a script without an entry point.
+(def- xawd-bundle ((file str) (libs xar-StrList) (prefix str) (run-p bool)) -> (pair str xar-StrList) (!fs-ro !ffi !try)
+  (let ((roots (xar-resolve-lib-dirs libs (if (equal prefix "") nil prefix))))
+    (if (not (car roots)) (error (cdr roots)) nil)
+    (let ((r (xar-collect-script-deps file (cdr roots))))
+      (if (not (car r)) (error (cdr r)) nil)
+      (let ((idle (if run-p (xawd-idle-script file (at (cdr r) 0) (at (cdr r) 1)) nil))) (if idle (error idle) nil))
+      (let ((parts (xawd-split (at (cdr r) 1) nil nil)))
+        (cons (bytes-concat (reverse (cons (xawd-chunk (at (cdr r) 0)) (car parts)))) (cons file (cdr parts)))))))
+
+;; First of `paths` that is the same file as `out`, whatever its spelling or link, or "".
+(def- xawd-alias ((info any) (paths xar-StrList)) -> str !ffi
+  (cond
+    ((or (null info) (null paths)) "")
+    ((xawh-same-p info (xawh-info (car paths))) (car paths))
+    (t (xawd-alias info (cdr paths)))))
+
+;; What a build must not write to: single files, and the root of the installed package or "" for a loose copy of the tools.
+(struct Keep (files xar-StrList) (prefix str))
+
+;; Refuse a destination that is a directory or link, lacks a parent, lies in the installed package, or is a source or tool of
+;; this build or a tool beside it. The name itself is checked for a link before anything follows it, because a dangling link looks like a free name.
+;; Checked before any work and again just before publication.
+(def- xawd-check-output ((out str) (keep Keep)) -> str (!fs-ro !ffi !try)
+  (cond
+    ((equal (xawh-leaf out (fx- (len out) 1)) "") (error (cat "output is not a file name: " out)))
+    ((not (xawh-dir-p (xawh-info (cat (xawh-parent out) "/")))) (error (cat "output directory does not exist: " (xawh-parent out))))
+    ((xawh-link-p out) (error (cat "refusing to replace a link: " out)))
+    ((and (not (equal (keep-prefix keep) "")) (xawh-below-p out (xawh-info (cat (keep-prefix keep) "/"))))
+     (error (cat "output is inside the Alien installation: " out)))
+    (t
+     (let* ((info (xawh-info out)) (hit (xawd-alias info (keep-files keep))))
+       (cond
+         ((xawh-dir-p info) (error (cat "output is a directory: " out)))
+         ((not (equal hit "")) (error (cat "output would overwrite an input or tool of this build: " hit)))
+         (t out))))))
+
+;;; Build ------------------------------------------------------------------------------------------------------
+
+;; Compile `src` to `obj`. The two entries differ only in runtime; the compiler host accepts exactly these arguments.
+(def- xawd-compile ((compiler str) (opts xar-Opts) (src str) (obj str)) -> i64 !ffi
+  (xawh-run (list compiler "--call" (if (has opts "acr") "xa-acr-compile-x64-obj-cli" "xa-compile-air-obj-cli") "--"
+                  "--target" (xawd-target) (get-or opts "opt" "-O1") "--file" (xawh-native src) "--out-obj" (xawh-native obj))))
+
+;; Linker arguments. Programs take arguments and exit through the Windows runtime layer, so no C runtime is needed. Only the
+;; actor runtime waits on addresses and is verified against hardware shadow stacks. The main stack is 8 MiB, as on Linux and
+;; as with the `--link-exe` of the cross compiler; the default of the linker is 1 MiB.
+(def xawd-link-args ((linker str) (acr bool) (obj str) (exe str)) -> xar-StrList
+  (append (list linker "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608")
+          (if acr (list "/cetcompat") nil)
+          (list (cat "/out:" (xawh-native exe)) (xawh-native obj) "kernel32.lib" "ws2_32.lib" "bcrypt.lib")
+          (if acr (list "synchronization.lib") nil)))
+
+;; Link one object. The linker finds import libraries through LIB, so say so when that is what is missing.
+(def- xawd-link ((linker str) (opts xar-Opts) (obj str) (exe str)) -> i64 (!io !ffi)
+  (let ((rc (xawh-run (xawd-link-args linker (has opts "acr") obj exe))))
+    (if (and (not (fx= rc 0)) (equal (xawh-getenv "LIB") ""))
+      (print-err "alien: LIB is not set: run this command from an x64 Native Tools prompt, or point LIB at the Windows SDK libraries")
+      nil)
+    rc))
+
+;; Locate the linker before compiling, so that a missing one costs nothing.
+(def- xawd-need-linker () -> str (!ffi !try)
+  (let ((l (xawh-linker)))
+    (if (equal l "") (error "no linker found: run from an x64 Native Tools prompt, or set ALIEN_LINKER to the absolute path of link.exe or lld-link.exe") l)))
+
+;; Write the bundle into the private directory `tmp` and compile it to tmp/out.obj. A step that reports success without a
+;; result is a failure.
+(def- xawd-object ((compiler str) (opts xar-Opts) (text str) (tmp str)) -> i64 (!fs !ffi)
+  (let ((src (cat tmp "/input.aln")) (obj (cat tmp "/out.obj")))
+    (bytes-write-file text src 384)
+    (let ((rc (xawd-compile compiler opts src obj)))
+      (if (and (fx= rc 0) (not (xawh-file-p obj))) (error "the compiler reported success but wrote no object") rc))))
+
+;; Produce the finished file in `side`, next to its destination, then publish it.
+(def- xawd-finish ((opts xar-Opts) (linker str) (tmp str) (side str) (out str) (keep Keep)) -> i64 (!io !fs-ro !fs !ffi !try)
+  (let* ((done (cat side "/out.tmp"))
+         (rc (if (equal linker "") (progn (bytes-write-file (read-file (cat tmp "/out.obj")) done 420) 0)
+               (xawd-link linker opts (cat tmp "/out.obj") done))))
+    (cond
+      ((not (fx= rc 0)) rc)
+      ((not (xawh-file-p done)) (error "the linker reported success but wrote no program"))
+      (t
+       (xawd-check-output out keep)
+       (xawh-publish done out)
+       (print (cat "Built " out " (" (str (car (sys-stat out))) " B, target=" (xawd-target) ")"))
+       0))))
+
+;; The tools that an installation or a loose copy has beside the running one.
+(def- xawd-tools ((dir str)) -> xar-StrList
+  (list (cat dir "/alien.exe") (cat dir "/alien-run.exe") (cat dir "/alien-fmt.exe") (cat dir "/alien-compiler.exe")))
+
+;; alien.exe: build one object or executable.
+(def- xawd-build ((opts xar-Opts) (image str) (compiler str) (prefix str)) -> i64 (!io !fs-ro !fs !ffi !try)
+  (let* ((file (get-or opts "file" "")) (linker (if (equal (get-or opts "kind" "") "--out-obj") "" (xawd-need-linker)))
+         (b (xawd-bundle file (xawd-libs opts) prefix nil)) (out (get-or opts "out" ""))
+         (tools (append (if (equal linker "") nil (list linker)) (cons image (xawd-tools (xawh-parent image)))))
+         (keep (make-keep (append (cdr b) tools) prefix)))
+    (xawd-check-output out keep)
+    (xawh-with-temp
+      (lambda ((tmp str))
+        (let ((rc (xawd-object compiler opts (car b) tmp)))
+          (if (not (fx= rc 0)) rc
+            (xawh-with-sibling out (lambda ((side str)) (xawd-finish opts linker tmp side out keep)))))))))
+
+;; alien-run.exe: build a program in the private directory, run it there and keep its exit status. The script can find its
+;; own source through ALIEN_SCRIPT_PATH, as on Linux.
+(def- xawd-run ((opts xar-Opts) (compiler str) (prefix str)) -> i64 (!io !fs-ro !fs !ffi !try)
+  (let* ((file (get-or opts "file" "")) (linker (xawd-need-linker)) (b (xawd-bundle file (xawd-libs opts) prefix t)))
+    (xawh-with-temp
+      (lambda ((tmp str))
+        (let* ((exe (cat tmp "/script.exe")) (rc (xawd-object compiler opts (car b) tmp))
+               (rc2 (if (fx= rc 0) (xawd-link linker opts (cat tmp "/out.obj") exe) rc)))
+          (if (not (fx= rc2 0)) rc2
+            (progn
+              (xawh-setenv "ALIEN_SCRIPT_PATH" (xawh-native file))
+              (xawh-run (cons exe (get-or opts "args" nil))))))))))
+
+;; Library roots in command-line order.
+(def- xawd-libs ((opts xar-Opts)) -> xar-StrList
+  (let ((v (get-or opts "--lib-dir" nil))) (if (null v) nil (reverse (car v)))))
+
+;; Dispatch parsed options. Tools are found only beside the running image, never on PATH.
+(def- xawd-dispatch ((opts xar-Opts) (run-p bool)) -> i64 (!io !fs-ro !fs !ffi !try)
+  (let* ((image (xawh-image)) (dir (xawh-parent image)) (prefix (xawd-prefix dir)) (compiler (cat dir "/alien-compiler.exe")))
+    (cond
+      ((has opts "version") (xawd-version prefix))
+      ((not (xawh-file-p compiler)) (error (cat "incomplete installation: missing " compiler)))
+      (run-p (xawd-run (xawd-resolve opts) compiler prefix))
+      (t (xawd-build (xawd-resolve opts) image compiler prefix)))))
+
+;; Report a problem on standard error and return the exit status.
+(def- xawd-fail ((name str) (msg any) (code i64)) -> i64 !io
+  (print-err (cat name ": " (xar-trim (if (stringp msg) msg (format-sexp msg)))))
+  code)
+
+;; Shared entry: alien.exe passes nil and alien-run.exe passes t.
+(def xawd-main ((run-p bool)) -> i64 (!io !fs-ro !fs !ffi !try)
+  (let* ((argv (sys-argv)) (args (if (pairp argv) (cdr argv) nil)) (name (if run-p "alien-run" "alien"))
+         (p (cond
+              ((and (not run-p) (pairp args) (null (cdr args)) (equal (car args) "--version")) (cons t (put (map) "version" t)))
+              ((null args) (cons nil "no arguments (use --help for usage)"))
+              (t (xawd-parse args run-p (map)))))
+         (opts (cdr p)) (bad (cond ((not (car p)) (cdr p)) ((or (has opts "help") (has opts "version")) nil) (t (xawd-conflict opts run-p)))))
+    (cond
+      ((not (null bad)) (xawd-fail name bad 2))
+      ((has opts "help") (if run-p (xawd-print-run-help) (xawd-print-cli-help)))
+      (t
+       (let ((r (xa-try (lambda () (xawd-dispatch opts run-p)))))
+         (if (eq (at r 0) 'ok) (at r 1) (xawd-fail name (at r 1) 1)))))))

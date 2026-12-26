@@ -1913,7 +1913,8 @@
 ;; Recognize declaration heads (functions, macros, types, exports, FFI) that never run code at program init.
 (def- xar-inert-head-p ((hd any)) -> bool
   (or (not (null (xar-def-kind hd)))
-      (eq hd 'defmacro) (eq hd 'struct) (eq hd 'data) (eq hd 'type)
+      (eq hd 'defmacro) (eq hd 'struct) (eq hd 'defstruct) (eq hd 'data) (eq hd 'type) (eq hd 'newtype)
+      (eq hd 'trait) (eq hd 'impl)
       (eq hd 'export) (eq hd 'export-c) (eq hd 'extern-c)))
 
 ;; True when every form of a list is a declaration or an `(import ...)`, so evaluating it at init runs no code.

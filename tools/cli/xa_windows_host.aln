@@ -1,0 +1,445 @@
+;;; tools/cli/xa_windows_host.aln -- Win32 services of the native Windows x64 tools
+;;; tools/scripts/prepare_windows_host.aln appends this file to alien.exe, alien-run.exe and alien-fmt.exe. It covers what
+;;; the stock Windows runtime has no builtin for: starting a child, listing a directory, file identity and replacement.
+;;;
+;;; Paths are UTF-8 with `/` separators inside the tools and UTF-16 with `\` in every call and command line. Children are
+;;; started by absolute path with one explicitly quoted command line, so neither a shell nor a search path takes part.
+;;; Expected failures raise an error with the Windows error number; the driver prints it without a backtrace.
+
+(extern-c xawh-c-mb "MultiByteToWideChar" ((cp u32) (flags u32) (s c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)
+(extern-c xawh-c-wc "WideCharToMultiByte" ((cp u32) (flags u32) (s c-ptr) (n i32) (dst c-ptr) (cap i32) (fallback c-ptr) (used c-ptr)) -> i32)
+(extern-c xawh-c-error "GetLastError" () -> u32)
+(extern-c xawh-c-module "GetModuleFileNameW" ((image c-ptr) (buf c-ptr) (cap u32)) -> u32)
+(extern-c xawh-c-getenv "GetEnvironmentVariableW" ((name c-ptr) (buf c-ptr) (cap u32)) -> u32)
+(extern-c xawh-c-setenv "SetEnvironmentVariableW" ((name c-ptr) (value c-ptr)) -> i32)
+(extern-c xawh-c-full "GetFullPathNameW" ((path c-ptr) (cap u32) (buf c-ptr) (leaf c-ptr)) -> u32)
+(extern-c xawh-c-temp "GetTempPathW" ((cap u32) (buf c-ptr)) -> u32)
+;; Handles are signed, so that INVALID_HANDLE_VALUE is exactly -1.
+(extern-c xawh-c-open "CreateFileW" ((name c-ptr) (access u32) (share u32) (sa c-ptr) (disp u32) (flags u32) (template c-ptr)) -> i64)
+(extern-c xawh-c-info "GetFileInformationByHandle" ((handle i64) (info c-ptr)) -> i32)
+(extern-c xawh-c-final "GetFinalPathNameByHandleW" ((handle i64) (buf c-ptr) (cap u32) (flags u32)) -> u32)
+(extern-c xawh-c-close "CloseHandle" ((handle i64)) -> i32)
+(extern-c xawh-c-mkdir "CreateDirectoryW" ((name c-ptr) (sa c-ptr)) -> i32)
+(extern-c xawh-c-rmdir "RemoveDirectoryW" ((name c-ptr)) -> i32)
+(extern-c xawh-c-delete "DeleteFileW" ((name c-ptr)) -> i32)
+(extern-c xawh-c-move "MoveFileExW" ((from c-ptr) (to c-ptr) (flags u32)) -> i32)
+(extern-c xawh-c-replace "ReplaceFileW" ((to c-ptr) (from c-ptr) (backup c-ptr) (flags u32) (exclude c-ptr) (reserved c-ptr)) -> i32)
+(extern-c xawh-c-find "FindFirstFileW" ((pattern c-ptr) (data c-ptr)) -> i64)
+(extern-c xawh-c-next "FindNextFileW" ((handle i64) (data c-ptr)) -> i32)
+(extern-c xawh-c-find-close "FindClose" ((handle i64)) -> i32)
+(extern-c xawh-c-std "GetStdHandle" ((which u32)) -> i64)
+(extern-c xawh-c-self "GetCurrentProcess" () -> i64)
+(extern-c xawh-c-dup "DuplicateHandle" ((from-proc i64) (handle i64) (to-proc i64) (out c-ptr) (access u32) (inherit i32) (opts u32)) -> i32)
+(extern-c xawh-c-create "CreateProcessW" ((app c-ptr) (cmd c-ptr) (ps c-ptr) (ts c-ptr) (inherit i32) (flags u32) (env c-ptr) (cwd c-ptr) (si c-ptr) (pi c-ptr)) -> i32)
+(extern-c xawh-c-wait "WaitForSingleObject" ((handle i64) (ms u32)) -> u32)
+(extern-c xawh-c-code "GetExitCodeProcess" ((process i64) (code c-ptr)) -> i32)
+(extern-c xawh-c-sleep "Sleep" ((ms u32)) -> void)
+
+;;; Text and buffers ------------------------------------------------------------------------------------------
+
+;; Lend f a zeroed native buffer of n bytes and release it on every exit.
+(def- (xawh-with-buf a !e) ((n i64) (f (fn (int) a !e))) -> a (!ffi !e)
+  (let ((buf (ffi-alloc-buf n)))
+    (unwind-protect (f buf) (ffi-free-buf buf n))))
+
+;; Lend f the UTF-16 form of s. A NUL would silently shorten a path or command line, so it is refused, as is bad UTF-8.
+(def- (xawh-with-wide a !e) ((s str) (f (fn (int) a !e))) -> a (!ffi !e)
+  (let ((cap (fx+ (len s) 1)))
+    (xawh-with-buf (fx* cap 2)
+      (lambda ((w int))
+        (if (and (fx< (bytes-find-byte s 0 0) 0) (fx> (xawh-c-mb 65001 8 s -1 w cap) 0))
+          (f w)
+          (error (cat "cannot convert to UTF-16: " s)))))))
+
+;; UTF-8 text of n UTF-16 units. An unpaired surrogate is an error rather than the name of some other file.
+(def- xawh-from-wide ((w int) (n i64)) -> str !ffi
+  (if (fx<= n 0) ""
+    (let ((cap (fx* n 3)))
+      (xawh-with-buf cap
+        (lambda ((buf int))
+          (let ((m (xawh-c-wc 65001 128 w n buf cap 0 0)))
+            (if (fx> m 0) (ffi-read-str buf m) (error "Windows returned a name that is not valid Unicode"))))))))
+
+;; Read a string from an API that takes (buffer, capacity) and returns the length, "" when it reports none.
+(def- (xawh-query !e) ((f (fn (int i64) i64 !e))) -> str (!ffi !e) (xawh-query-in 1024 f))
+
+;; Ask with room for `cap` units, then once more with the largest size that Windows allows. Starting small matters under Wine
+;; 11.22: with the largest buffer its GetFullPathNameW returns a garbled path for `T:name`.
+(def- (xawh-query-in !e) ((cap i64) (f (fn (int i64) i64 !e))) -> str (!ffi !e)
+  (let ((r (xawh-with-buf (fx+ (fx* cap 2) 2)
+             (lambda ((buf int)) (let ((n (f buf cap))) (if (fx< n cap) (xawh-from-wide buf n) nil))))))
+    (cond ((stringp r) r) ((fx< cap 32768) (xawh-query-in 32768 f)) (t (error "Windows path or variable is too long")))))
+
+;; Replace every byte `from` by `to`.
+(def- xawh-map-byte ((s str) (from i64) (to str) (i i64) (acc (list str))) -> str
+  (let ((j (bytes-find-byte s i from)))
+    (if (fx< j 0) (bytes-concat (reverse (cons (sub s i (len s)) acc)))
+      (xawh-map-byte s from to (fx+ j 1) (cons to (cons (sub s i j) acc))))))
+
+;; Internal spelling of a path.
+(def xawh-slashes ((s str)) -> str (xawh-map-byte s 92 "/" 0 nil))
+
+;; Spelling for Windows calls and children. MSVC tools read a leading `/` as an option.
+(def xawh-native ((s str)) -> str (xawh-map-byte s 47 "\\" 0 nil))
+
+;; Lend f a path in its native UTF-16 form.
+(def- (xawh-with-path a !e) ((path str) (f (fn (int) a !e))) -> a (!ffi !e)
+  (xawh-with-wide (xawh-native path) f))
+
+;; Stop with the operation, its subject and the Windows error number.
+(def- xawh-fail ((what str) (path str) (code i64)) -> any
+  (error (cat what " " path " (Windows error " (str code) ")")))
+
+;; Environment value, "" when unset.
+(def xawh-getenv ((name str)) -> str !ffi
+  (xawh-with-wide name (lambda ((key int)) (xawh-query (lambda ((buf int) (cap i64)) (xawh-c-getenv key buf cap))))))
+
+;; Set one variable for this process and its later children.
+(def xawh-setenv ((name str) (value str)) -> bool !ffi
+  (xawh-with-wide name (lambda ((key int)) (xawh-with-wide value (lambda ((v int)) (fx> (xawh-c-setenv key v) 0))))))
+
+;;; Paths and identity -----------------------------------------------------------------------------------------
+
+;; Last component of a path with `/` separators.
+(def xawh-leaf ((path str) (i i64)) -> str
+  (if (or (fx< i 0) (fx= (byte path i) 47)) (sub path (fx+ i 1) (len path)) (xawh-leaf path (fx- i 1))))
+
+;; Path without its last component and separator.
+(def xawh-parent ((path str)) -> str
+  (let ((n (fx- (fx- (len path) (len (xawh-leaf path (fx- (len path) 1)))) 1)))
+    (if (fx> n 0) (sub path 0 n) "")))
+
+;; True for `C:/...` and `//server/...`, the two absolute forms that name an ordinary file.
+(def xawh-abs-p ((path str)) -> bool
+  (or (and (fx> (len path) 2) (fx= (byte path 1) 58) (fx= (byte path 2) 47))
+      (and (fx> (len path) 2) (equal (sub path 0 2) "//") (not (fx= (byte path 2) 46)) (not (fx= (byte path 2) 63)))))
+
+;; Absolute form of a user path. Windows turns names such as `NUL` or `COM1` into `\\.\` devices here, and a later colon
+;; selects an alternate stream; both are refused.
+(def xawh-full-path ((path str)) -> str !ffi
+  (let ((full (if (equal path "") ""
+                (xawh-slashes (xawh-with-path path
+                  (lambda ((w int)) (xawh-query (lambda ((buf int) (cap i64)) (xawh-c-full w cap buf 0)))))))))
+    (if (and (xawh-abs-p full) (fx< (bytes-find-byte full 2 58) 0)) full
+      (error (cat "not an ordinary file path: " path)))))
+
+;; Lend f a metadata-only handle on a path, or return nil when nothing exists there. Links are followed.
+(def- (xawh-with-handle a !e) ((path str) (f (fn (i64) a !e))) -> (? a) (!ffi !e)
+  (let* ((r (xawh-with-path path
+              (lambda ((w int))
+                (let* ((h (xawh-c-open w 128 7 0 3 33554432 0)) (e (if (fx= h -1) (xawh-c-error) 0))) (cons h e)))))
+         (h (car r)) (e (cdr r)))
+    (cond
+      ((not (fx= h -1)) (unwind-protect (f h) (xawh-c-close h)))
+      ((or (fx= e 2) (fx= e 3)) nil)
+      (t (xawh-fail "cannot inspect" path e)))))
+
+;; What a path refers to: #(attributes volume index-high index-low links), or nil when it does not exist. The middle three
+;; identify the file whatever the spelling, case or hard link. Offsets are those of BY_HANDLE_FILE_INFORMATION.
+(def xawh-info ((path str)) -> any !ffi
+  (xawh-with-handle path
+    (lambda ((h i64))
+      (xawh-with-buf 56
+        (lambda ((b int))
+          (if (fx> (xawh-c-info h b) 0)
+            (vec (ffi-read-i32 b 0) (ffi-read-i32 b 28) (ffi-read-i32 b 44) (ffi-read-i32 b 48) (ffi-read-i32 b 40))
+            (xawh-fail "cannot inspect" path (xawh-c-error))))))))
+
+;; True when two results of xawh-info name one file.
+(def xawh-same-p ((a any) (b any)) -> bool
+  (and (vecp a) (vecp b) (fx= (at a 1) (at b 1)) (fx= (at a 2) (at b 2)) (fx= (at a 3) (at b 3))))
+
+;; FILE_ATTRIBUTE_DIRECTORY is 16.
+(def xawh-dir-p ((info any)) -> bool (and (vecp info) (not (fx= (fxand (at info 0) 16) 0))))
+
+;; True for an existing path that is not a directory.
+(def xawh-file-p ((path str)) -> bool !ffi
+  (let ((info (xawh-info path))) (and (vecp info) (not (xawh-dir-p info)))))
+
+;; True when `path` itself is a symbolic link or junction, whether or not its target exists.
+(def xawh-link-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-lstat path))) (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960))))
+
+;; Length of the root of a full path: `C:/` or `//server/share/`.
+(def- xawh-root-len ((full str)) -> i64
+  (if (not (fx= (byte full 0) 47)) 3
+    (let* ((a (bytes-find-byte full 2 47)) (b (if (fx< a 0) -1 (bytes-find-byte full (fx+ a 1) 47))))
+      (if (fx< b 0) (len full) (fx+ b 1)))))
+
+;; First component of a full path, below its root, that is a symbolic link or junction, or "".
+(def xawh-link-in ((full str)) -> str !fs-ro (xawh-link-from full (xawh-root-len full)))
+
+;; Check the components that end at or after byte i.
+(def- xawh-link-from ((full str) (i i64)) -> str !fs-ro
+  (if (fx>= i (len full)) ""
+    (let* ((j (bytes-find-byte full i 47)) (p (if (fx< j 0) full (sub full 0 j))))
+      (cond ((xawh-link-p p) p) ((fx< j 0) "") (t (xawh-link-from full (fx+ j 1)))))))
+
+;; True when `full` is below the directory that `root` describes, whatever the spelling, case or links of either path. An
+;; ancestor that cannot be inspected is not `root`, which could be.
+(def xawh-below-p ((full str) (root any)) -> bool (!ffi !try)
+  (let ((up (xawh-parent full)))
+    (if (or (null root) (fx< (fx+ (len up) 1) (xawh-root-len full))) nil
+      (let ((r (xa-try (lambda () (xawh-info (cat up "/"))))))
+        (or (and (eq (at r 0) 'ok) (xawh-same-p (at r 1) root)) (xawh-below-p up root))))))
+
+;; Path that the shared module lookup means by `p`. It only ever gets full paths, but walks them by POSIX rules: it cuts
+;; `C:/` to `C:`, which Windows takes for the working directory of that drive, and `//server/share` to `/server/share`.
+(def xawh-lookup-path ((p str)) -> str
+  (cond
+    ((and (fx= (len p) 2) (fx= (byte p 1) 58)) (cat p "/"))
+    ((and (fx> (len p) 1) (fx= (byte p 0) 47) (not (fx= (byte p 1) 47))) (cat "/" p))
+    (t p)))
+
+;; `sys-lstat` for the shared module lookup; the package build points its calls here. A bare `//server` names no file.
+(def xawh-lstat ((p str)) -> any !fs-ro
+  (let ((q (xawh-lookup-path p)))
+    (if (and (fx> (len q) 2) (fx= (byte q 0) 47) (fx< (bytes-find-byte q 2 47) 0)) nil (sys-lstat q))))
+
+;; Drop the `\\?\` prefix of a final path, which neither the linker nor the module lookup understands.
+(def- xawh-plain ((p str)) -> str
+  (cond
+    ((and (fx> (len p) 8) (equal (sub p 0 8) "//?/UNC/")) (cat "//" (sub p 8 (len p))))
+    ((and (fx> (len p) 4) (equal (sub p 0 4) "//?/")) (sub p 4 (len p)))
+    (t p)))
+
+;; Path of this executable with every link resolved. The installer reaches bin/ through a `current` junction, and the
+;; module lookup refuses a library root behind a link.
+(def xawh-image () -> str !ffi
+  (let* ((raw (xawh-slashes (xawh-query (lambda ((buf int) (cap i64)) (xawh-c-module 0 buf cap)))))
+         (real (if (equal raw "") nil
+                 (xawh-with-handle raw
+                   (lambda ((h i64)) (xawh-query (lambda ((buf int) (cap i64)) (xawh-c-final h buf cap 0)))))))
+         (path (if (stringp real) (xawh-plain (xawh-slashes real)) "")))
+    (if (xawh-abs-p path) path (error "cannot locate the running executable"))))
+
+;;; Directories and replacement --------------------------------------------------------------------------------
+
+;; Collect names from an open search and close it. cFileName starts at byte 44 of WIN32_FIND_DATAW.
+(def- xawh-find-rest ((h i64) (data int) (acc (list str))) -> any !ffi
+  (let* ((name (xawh-from-wide (ffi-ptr-add data 44) (xawh-units data 44 0)))
+         (names (if (or (equal name ".") (equal name "..")) acc (cons name acc))))
+    (if (fx> (xawh-c-next h data) 0) (xawh-find-rest h data names)
+      (let ((e (xawh-c-error))) (if (fx= e 18) names (fx- 0 e))))))
+
+;; Length of the terminated name at byte `off`, at most 260 units.
+(def- xawh-units ((data int) (off i64) (n i64)) -> i64 !ffi
+  (if (or (fx>= n 260) (and (fx= (ffi-read-u8 data off) 0) (fx= (ffi-read-u8 data (fx+ off 1)) 0))) n
+    (xawh-units data (fx+ off 2) (fx+ n 1))))
+
+;; TEMPORARY(win64-readdir): remove this definition and its two helpers above, and the edits with this tag in
+;; prepare_windows_host.aln, when `sys-readdir-result` works on Windows. The 'lookup edit then only redirects `sys-lstat`,
+;; because this call alone makes the module lookup need `!ffi`. xawh-drop-stage can then call the builtin.
+;; Entry names of a directory in no particular order, or a negative Windows error. Same contract as `sys-readdir-result`,
+;; which the stock Windows runtime does not implement; the package build points the module lookup here.
+(def xawh-readdir-result ((dir str)) -> any !ffi
+  (xawh-with-path (cat dir "/*")
+    (lambda ((w int))
+      (xawh-with-buf 592
+        (lambda ((data int))
+          (let* ((h (xawh-c-find w data)) (e (if (fx= h -1) (xawh-c-error) 0)))
+            (cond
+              ((not (fx= h -1)) (unwind-protect (xawh-find-rest h data nil) (xawh-c-find-close h)))
+              ((fx= e 2) nil)
+              (t (fx- 0 e)))))))))
+
+;; Little-endian 32-bit words of `xs`.
+(def- xawh-words ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (xawh-words (cdr xs) (cons (bytes-u32 (car xs)) acc))))
+
+;; Self-relative security descriptor: a protected DACL that gives the owner, SYSTEM and administrators full control,
+;; inherited by the contents. Spelled out because the text form would need another import library.
+(def- xawh-private-sd () -> str
+  (xawh-words
+    (list 2416181249 0 0 0 20                   ; revision 1, self-relative + protected + DACL present, DACL at 20
+          4718594 3                             ; ACL revision 2, 72 bytes, three entries
+          1311488 2032127 257 50331648 4        ; allow full control, inherited: S-1-3-4 (owner rights)
+          1311488 2032127 257 83886080 18       ; S-1-5-18 (SYSTEM)
+          1573632 2032127 513 83886080 32 544)  ; S-1-5-32-544 (administrators)
+    nil))
+
+;; Create one new directory, never reusing an existing one. `private` closes it to other users; otherwise it inherits the
+;; permissions of its parent, as a file moved out of it into that parent should.
+(def- xawh-new-dir ((path str) (private bool)) -> str !ffi
+  (let* ((sd (xawh-private-sd))
+         (e (xawh-with-buf 128
+              (lambda ((b int))
+                (ffi-write-bytes (ffi-ptr-add b 32) 96 sd)
+                (ffi-write-i32 b 0 24)
+                (ffi-write-ptr b 8 (ffi-ptr-add b 32))
+                (xawh-with-path path
+                  (lambda ((w int)) (if (fx> (xawh-c-mkdir w (if private b 0)) 0) 0 (xawh-c-error))))))))
+    (if (fx= e 0) path (xawh-fail "cannot create directory" path e))))
+
+;; Lowercase hexadecimal text of `s` from byte i.
+(def- xawh-hex ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (let ((b (byte s i)) (digits "0123456789abcdef"))
+      (xawh-hex s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (byte digits (fxshr b 4))) (byte digits (fxand b 15)))))))
+
+;; Unpredictable directory name.
+(def- xawh-stage-name () -> str !fs-ro (cat ".alien-" (xawh-hex (sys-random-bytes 16) 0 (strbuf-new 32))))
+
+;; Apply a Windows call to a path until it succeeds. Scanners and indexers can hold a new file open for a moment.
+(def- (xawh-retry !e) ((path str) (f (fn (int) i64 !e)) (tries i64)) -> bool (!ffi !e)
+  (cond
+    ((fx> (xawh-with-path path f) 0) t)
+    ((fx<= tries 1) nil)
+    (t (xawh-c-sleep 50) (xawh-retry path f (fx- tries 1)))))
+
+;; Delete the files in a stage directory. The tools create no directories there, and nothing is followed.
+(def- xawh-delete-all ((dir str) (names any)) -> any !ffi
+  (if (not (pairp names)) nil
+    (progn
+      (xawh-retry (cat dir "/" (car names)) (lambda ((w int)) (xawh-c-delete w)) 40)
+      (xawh-delete-all dir (cdr names)))))
+
+;; Remove a stage directory, reporting one that stays behind without changing the outcome of the command.
+(def- xawh-drop-stage ((dir str)) -> any (!io !ffi)
+  (xawh-delete-all dir (xawh-readdir-result dir))
+  (if (xawh-retry dir (lambda ((w int)) (xawh-c-rmdir w)) 40) nil
+    (print-err (cat "alien: warning: cannot remove temporary directory " dir))))
+
+;; Create an empty stage directory below `parent`.
+(def- xawh-new-stage ((parent str) (private bool)) -> str (!fs-ro !ffi)
+  (xawh-new-dir (cat (if (fx= (byte parent (fx- (len parent) 1)) 47) parent (cat parent "/")) (xawh-stage-name)) private))
+
+;; Lend f a new empty directory below `parent` and remove it with its files on success, failure or error.
+(def- (xawh-with-stage a !e) ((parent str) (private bool) (f (fn (str) a !e))) -> a (!io !fs-ro !ffi !e)
+  (let ((dir (xawh-new-stage parent private)))
+    (unwind-protect (f dir) (xawh-drop-stage dir))))
+
+;; Lend f a private directory for sources and objects.
+(def (xawh-with-temp a !e) ((f (fn (str) a !e))) -> a (!io !fs-ro !ffi !e)
+  (xawh-with-stage (xawh-full-path (xawh-query (lambda ((buf int) (cap i64)) (xawh-c-temp cap buf)))) t f))
+
+;; Lend f a directory next to `out`, on the same volume, so that the finished file can be renamed over it.
+(def (xawh-with-sibling a !e) ((out str) (f (fn (str) a !e))) -> a (!io !fs-ro !ffi !e)
+  (xawh-with-stage (xawh-parent out) nil f))
+
+;; Run a two-path call that returns 0 or a Windows error, trying again while another process, typically a scanner, holds one
+;; of the files. ERROR_ACCESS_DENIED is 5 and ERROR_SHARING_VIOLATION is 32.
+(def- (xawh-swap !e) ((from str) (to str) (f (fn (int int) i64 !e)) (tries i64)) -> i64 (!ffi !e)
+  (let ((e (xawh-with-path from
+             (lambda ((a int)) (xawh-with-path to (lambda ((b int)) (if (fx> (f a b) 0) 0 (xawh-c-error))))))))
+    (if (and (or (fx= e 5) (fx= e 32)) (fx> tries 1))
+      (progn (xawh-c-sleep 50) (xawh-swap from to f (fx- tries 1)))
+      e)))
+
+;; Rename a finished file over its destination in one step (MOVEFILE_REPLACE_EXISTING and MOVEFILE_WRITE_THROUGH).
+(def xawh-publish ((from str) (to str)) -> bool !ffi
+  (let ((e (xawh-swap from to (lambda ((a int) (b int)) (xawh-c-move a b 9)) 10)))
+    (if (fx= e 0) t (xawh-fail "cannot write" to e))))
+
+;; After a failed replacement of `full`: true once the original, known by `was`, is in place. ReplaceFileW can stop when it
+;; has already moved the original to `old` (error 1177). Move it back then, but never over a file that appeared meanwhile.
+(def- xawh-intact-p ((full str) (old str) (was any)) -> bool !ffi
+  (let ((now (xawh-info full)))
+    (cond
+      ((xawh-same-p now was) t)
+      ((vecp (xawh-info old)) (fx= (xawh-swap old full (lambda ((a int) (b int)) (xawh-c-move a b 8)) 10) 0))
+      (t (vecp now)))))
+
+;; Give an existing file new contents while keeping its permissions, attributes and creation time. `was` is its xawh-info.
+;; ReplaceFileW is given a backup name, because without one it can fail after the original is gone (error 1176). The stage
+;; directory is deleted only when `full` holds the new text or the original; otherwise it stays and the error names the copy.
+(def xawh-rewrite ((full str) (text str) (was any)) -> bool (!io !fs-ro !fs !ffi !try)
+  (let* ((dir (xawh-new-stage (xawh-parent full) nil)) (new (cat dir "/new.tmp")) (old (cat dir "/original.tmp"))
+         (r (xa-try (lambda ()
+              (bytes-write-file text new 420)
+              (xawh-swap new full (lambda ((a int) (b int)) (xawh-with-path old (lambda ((c int)) (xawh-c-replace b a c 0 0 0)))) 10))))
+         (ran (eq (at r 0) 'ok))
+         (why (if ran (cat "cannot replace " full " (Windows error " (str (at r 1)) ")") (at r 1))))
+    (if (and ran (fx= (at r 1) 0)) (progn (xawh-drop-stage dir) t)
+      (let ((k (xa-try (lambda () (xawh-intact-p full old was)))))
+        (if (and (eq (at k 0) 'ok) (at k 1)) (progn (xawh-drop-stage dir) (error why))
+          (error (cat (if (stringp why) why (format-sexp why)) "; the original could not be put back, its copies are in " dir)))))))
+
+;;; Child processes --------------------------------------------------------------------------------------------
+
+;; Microsoft C quoting: backslashes count only before a quote or the closing quote, where each must be doubled.
+(def- xawh-quote ((s str) (i i64) (run i64) (sb !strbuf)) -> !strbuf
+  (cond
+    ((fx= i (len s)) (strbuf-push-byte! (strbuf-push-str! sb (sub s (fx- i run) i)) 34))
+    ((fx= (byte s i) 34)
+     (xawh-quote s (fx+ i 1) 0 (strbuf-push-str! (strbuf-push-str! sb (sub s (fx- i run) i)) "\\\"")))
+    (t (xawh-quote s (fx+ i 1) (if (fx= (byte s i) 92) (fx+ run 1) 0) (strbuf-push-byte! sb (byte s i))))))
+
+;; Program and arguments as one command line, every item quoted, so that empty ones and trailing backslashes survive.
+(def xawh-command-line ((args (list str)) (sep str) (sb !strbuf)) -> str
+  (if (null args) (strbuf-to-str sb)
+    (xawh-command-line (cdr args) " \"" (xawh-quote (car args) 0 0 (strbuf-push-str! sb sep)))))
+
+;; Inheritable copy of standard handle `which`, or 0 when this process has none.
+(def- xawh-std-copy ((which i64) (slot int)) -> i64 !ffi
+  (let ((h (xawh-c-std which)) (me (xawh-c-self)))
+    (if (or (fx= h 0) (fx= h -1) (fx<= (xawh-c-dup me h me slot 0 1 2) 0)) 0 (ffi-read-i64 slot 0))))
+
+;; Close a handle unless it is absent.
+(def- xawh-close-std ((h i64)) -> any !ffi (if (fx= h 0) nil (xawh-c-close h)))
+
+;; Wait for a started child and return its exit status unchanged. STILL_ACTIVE cannot follow a completed wait.
+(def- xawh-await ((proc i64) (slot int) (app str)) -> i64 !ffi
+  (let* ((w (xawh-c-wait proc 4294967295)) (ok (and (fx= w 0) (fx> (xawh-c-code proc slot) 0)))
+         (code (fxand (ffi-read-i32 slot 0) 4294967295)))
+    (xawh-c-close proc)
+    (if ok code (error (cat "lost track of " app)))))
+
+;; Start args[0], an absolute path, with this process's standard handles and wait for it. Offsets are those of
+;; STARTUPINFOW (104 bytes) and PROCESS_INFORMATION (24) on Win64. STARTF_USESTDHANDLES is 256.
+(def xawh-run ((args (list str))) -> i64 !ffi
+  (let ((app (car args)) (line (xawh-command-line (cons (xawh-native (car args)) (cdr args)) "\"" (strbuf-new 256))))
+    (if (not (xawh-abs-p app)) (error (cat "refusing to start a relative program path: " app)) nil)
+    (xawh-with-buf 136
+      (lambda ((si int))
+        (let* ((slot (ffi-ptr-add si 128)) (in (xawh-std-copy 4294967286 slot)) (out (xawh-std-copy 4294967285 slot))
+               (err (xawh-std-copy 4294967284 slot)))
+          (ffi-write-i32 si 0 104)
+          (ffi-write-i32 si 60 256)
+          (ffi-write-i64 si 80 in)
+          (ffi-write-i64 si 88 out)
+          (ffi-write-i64 si 96 err)
+          (let ((e (xawh-with-path app
+                     (lambda ((a int))
+                       (xawh-with-wide line
+                         (lambda ((c int)) (if (fx> (xawh-c-create a c 0 0 1 0 0 0 si (ffi-ptr-add si 104)) 0) 0 (xawh-c-error))))))))
+            (xawh-close-std in)
+            (xawh-close-std out)
+            (xawh-close-std err)
+            (if (not (fx= e 0)) (xawh-fail "cannot start" app e) nil)
+            (xawh-c-close (ffi-read-i64 si 112))
+            (xawh-await (ffi-read-i64 si 104) slot app)))))))
+
+;;; Linker discovery -------------------------------------------------------------------------------------------
+
+;; PATH entry as an internal path: optional quotes and trailing separators removed.
+(def- xawh-path-entry ((s str)) -> str
+  (let* ((q (xawh-slashes (xawh-map-byte s 34 "" 0 nil))) (n (len q)))
+    (if (and (fx> n 3) (fx= (byte q (fx- n 1)) 47)) (sub q 0 (fx- n 1)) q)))
+
+;; Absolute directories of a PATH value, in order. Relative entries would make the linker depend on the working directory.
+(def xawh-path-dirs ((s str) (i i64) (acc (list str))) -> (list str)
+  (let* ((j (bytes-find-byte s i 59)) (d (xawh-path-entry (sub s i (if (fx< j 0) (len s) j)))) (acc2 (if (xawh-abs-p d) (cons d acc) acc)))
+    (if (fx< j 0) (reverse acc2) (xawh-path-dirs s (fx+ j 1) acc2))))
+
+;; Regular file test for search candidates: an unreadable directory on PATH is not an error.
+(def- xawh-candidate-p ((path str)) -> bool (!ffi !try)
+  (let ((r (xa-try (lambda () (xawh-file-p path))))) (and (eq (at r 0) 'ok) (at r 1))))
+
+;; First directory holding `name`, and `beside` too unless that is "".
+(def- xawh-search ((dirs (list str)) (name str) (beside str)) -> str (!ffi !try)
+  (cond
+    ((null dirs) "")
+    ((and (xawh-candidate-p (cat (car dirs) "/" name)) (or (equal beside "") (xawh-candidate-p (cat (car dirs) "/" beside))))
+     (cat (car dirs) "/" name))
+    (t (xawh-search (cdr dirs) name beside))))
+
+;; Absolute path of the linker, or "". ALIEN_LINKER decides alone when set. Otherwise take the Microsoft linker, known by
+;; the compiler beside it (Git for Windows puts an unrelated link.exe on PATH), then lld-link.exe.
+(def xawh-linker () -> str (!ffi !try)
+  (let ((own (xawh-getenv "ALIEN_LINKER")))
+    (if (not (equal own ""))
+      (let ((p (xawh-slashes own)))
+        (if (and (xawh-abs-p p) (xawh-candidate-p p)) p (error (cat "ALIEN_LINKER must be the absolute path of a linker: " own))))
+      (let* ((dirs (xawh-path-dirs (xawh-getenv "PATH") 0 nil)) (ms (xawh-search dirs "link.exe" "cl.exe")))
+        (if (equal ms "") (xawh-search dirs "lld-link.exe" "") ms)))))

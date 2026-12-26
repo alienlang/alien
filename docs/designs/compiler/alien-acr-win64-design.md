@@ -95,12 +95,14 @@ and XAO. Keep the non-Linux ACR rejection in
 
 ### Native Windows Package
 
-The separate Windows host is an integration dependency. Its proposed ACR route
-must not depend on reaching the POSIX driver. In the host sources under
-`tools/cli/`, `xa_windows_cli.aln` and `xa_windows_run.aln` call `xawd-main`
-with different run flags. `xa_windows_driver.aln` currently bundles imports and
-calls the adjacent compiler with `--call xa-compile-air-obj-cli --`.
-`xa_windows_compiler.aln` accepts only that entry. Change both ends together:
+The separate Windows host reaches the compiler without the POSIX driver. Its
+sources are in `tools/cli/`; the [host guide](../../multi-target.md#native-windows-x64-host-build)
+covers the build and use. [xa_windows_cli.aln](../../../tools/cli/xa_windows_cli.aln)
+and [xa_windows_run.aln](../../../tools/cli/xa_windows_run.aln) call `xawd-main`
+with different run flags. [xa_windows_driver.aln](../../../tools/cli/xa_windows_driver.aln)
+bundles imports and calls the adjacent compiler with `--call <entry> --`.
+[xa_windows_compiler.aln](../../../tools/cli/xa_windows_compiler.aln) accepts
+only the stock and actor object entries. Both ends keep this contract:
 
 - In `xawd-parse` and help, allow one `--acr` or `--runtime acr` only for
   `alien.exe`, with `--file`, repeatable `--lib-dir`, `-O1` or `-O2` and one
@@ -116,10 +118,10 @@ calls the adjacent compiler with `--call xa-compile-air-obj-cli --`.
   the returned object path into success status, not an integer result. Keep
   usage errors separate from compiler errors and preserve child status.
 - Rebuild the host from the assembled compiler via
-  `tools/scripts/prepare_windows_host.aln`. Retain the ACR entry transitively,
+  [prepare_windows_host.aln](../../../tools/scripts/prepare_windows_host.aln). Retain the ACR entry transitively,
   typecheck without `!jit` and keep sandbox-dependent macro expansion and
   daemon evaluation unavailable. Do not add an arbitrary `--call` dispatcher.
-  Preserve `xa_windows_host.aln` image-relative tools, absolute linker lookup,
+  Preserve [xa_windows_host.aln](../../../tools/cli/xa_windows_host.aln) image-relative tools, absolute linker lookup,
   wide argument quoting, private staging, output identity checks, publication
   only on success and cleanup on failure. No shell or recursive CLI invocation.
 - `xawd-link` uses `link.exe /subsystem:console /entry:main /nodefaultlib`.

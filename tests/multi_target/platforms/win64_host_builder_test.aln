@@ -1,0 +1,120 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_host_builder_test.aln -- the temporary compiler that builds alien-compiler.exe
+;;; tools/cli/xa_windows_builder.aln optimizes a module in parts, so a pass sees only some callers of a function. This test
+;;; builds that compiler with 24 functions per part, compiles programs with it and with the ordinary compiler, and compares
+;;; what they print. The generated program has groups of private helpers. Callers next to a helper always pass the same easy
+;;; arguments, and callers half a program away pass others. A pass that believes the near callers are all of them drops a
+;;; bounds check or folds a branch. Every line names its function, so a difference shows which one was compiled wrongly.
+;;; A control compiler with the two safeguards removed must fail on the same program.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_host_builder_test.aln
+;;; Env: ALIEN_REPO (checkout, default the working directory). Needs x86-64 Linux and cc.
+
+(import sh :as sh)
+(import str :as s)
+
+;; One observed result with its label.
+(def- check ((label str) (ok bool) (detail str)) -> i64 !io
+  (print (if ok (cat "  [PASS] " label) (cat "  [FAIL] " label ": " (s/trim detail))))
+  (if ok 0 1))
+
+;; Combined output of a run.
+(def- out-of (r) -> str (cat (at r 1) (at r 2)))
+
+;; Groups in the generated program. Six functions and two lambdas each stay above the 16 parts that select part-wise work.
+(def- groups () -> i64 60)
+
+;; Replace `@` by this group's number and `$` by that of the group half a program away.
+(def- number ((text str) (i i64)) -> str
+  (s/replace-all (s/replace-all text "@" (str i)) "$" (str (fxmod (fx+ i (fx/ (groups) 2)) (groups)))))
+
+;; One group: four private helpers, a caller with uniform arguments and a caller of another group's helpers.
+(def- group-src () -> str
+  (cat "(def- total@ ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (total@ v (fx+ i 1) n (fx+ (fx* acc 3) (i64-vec-ref v i)))))\n"
+       "(def- chars@ ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (chars@ s (fx+ i 1) n (fx+ (fx* acc 5) (if (fx< i 8) (byte s i) @)))))\n"
+       "(def- band@ ((x i64) (n i64)) -> i64\n"
+       "  (if (fx<= n 0) (if (fx< x 100) (fx+ x @) (if (fx< x 1000) (fx* x 2) (fx- 0 x))) (band@ (fx+ x 1) (fx- n 1))))\n"
+       "(def- depth@ (v (n i64)) -> i64\n"
+       "  (cond ((null v) n) ((pairp v) (depth@ (cdr v) (fx+ n 1))) ((stringp v) (fx+ n (len v))) (t (fx- 0 n))))\n"
+       "(def near@ () (list (total@ (i64-vec-make 8 @) 0 8 0) (chars@ \"abcdefgh\" 0 8 0) (band@ 3 4) (depth@ (list 1 2 3) 0)))\n"
+       "(def far@ () !try\n"
+       "  (list (xa-try (lambda () (total$ (i64-vec-make 3 1) 0 8 0))) (total$ (i64-vec-make 3 1) 0 3 0)\n"
+       "        (xa-try (lambda () (chars$ \"xy\" 0 8 0))) (chars$ \"xyzxyzxyzxyz\" 0 12 0)\n"
+       "        (band$ 500 9) (band$ 5000 0) (band$ -40 1) (depth$ \"tail\" 5) (depth$ 9 5)))\n"))
+
+;; All groups and an entry that prints each result under its function's name.
+(def- program-src ((i i64) (defs (list str)) (calls (list str))) -> str
+  (if (fx= i (groups))
+    (cat (bytes-concat (reverse defs)) "(def- show ((n str) v) !io (print (cat n \" \" (format-sexp v))))\n"
+         "(def xa-cli-main () -> i64 (!io !try)\n" (bytes-concat (reverse calls)) "  0)\n")
+    (program-src (fx+ i 1) (cons (number (group-src) i) defs)
+      (cons (number "  (show \"near@\" (near@)) (show \"far@\" (far@))\n" i) calls))))
+
+;; Compile `src` for Linux at -Os with one compiler, link and run it. Returns the output, or the text of a failed step.
+(def- run-with ((compiler str) (alien str) (repo str) (src str) (exe str) (flags (list str))) -> str !exec
+  (let* ((obj (cat exe ".o"))
+         (c (sh/exec-cmd (append (list alien "--compiler" compiler "--no-macro-cache" "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/tests")
+                                       "--target" "x86-64-linux" "-Os" "--file" src "--out-obj" obj) flags) ""))
+         (l (if (fx= (at c 0) 0) (sh/exec-cmd (list "cc" "-no-pie" obj "-o" exe "-lpthread" "-lm") "") c)))
+    (if (not (fx= (at l 0) 0)) (cat "build failed: " (out-of l))
+      (let ((r (sh/exec-cmd (list exe) ""))) (cat "status " (str (at r 0)) "\n" (out-of r))))))
+
+;; First line that differs, for the report.
+(def- first-diff ((a (list str)) (b (list str))) -> str
+  (cond
+    ((and (null a) (null b)) "")
+    ((or (null a) (null b)) "one output is longer")
+    ((equal (car a) (car b)) (first-diff (cdr a) (cdr b)))
+    (t (cat "want `" (car a) "`, got `" (car b) "`"))))
+
+;; Expect the part-wise compiler to agree with the ordinary one, and the output to contain `marker`.
+(def- same-output ((label str) (want str) (got str) (marker str)) -> i64 !io
+  (check label (and (equal want got) (s/contains want marker)) (cat (first-diff (s/split-lines want) (s/split-lines got)) " " (if (s/contains want marker) "" want))))
+
+;; Library tests as real code. Each main returns its failures by name, which the added entry prints. Without type checking no
+;; closed-world workers appear; the builder refuses those.
+(def- library-check ((ordinary str) (builder str) (alien str) (repo str) (tmp str) (name str) (path str)) -> i64 (!io !fs !exec)
+  (let ((src (cat tmp "/" name ".aln")) (flags (list "--no-typecheck" "--lib-dir" (cat repo "/" (sh/dirname path)))))
+    (write-file src (cat (read-file (cat repo "/" path)) "\n(def xa-cli-main () -> i64 (!io !fs !exec !net !try) (print (format-sexp (main))) 0)\n"))
+    (same-output (cat path " behaves the same")
+      (run-with ordinary alien repo src (cat tmp "/" name "-whole") flags) (run-with builder alien repo src (cat tmp "/" name "-parts") flags)
+      "ALL_TESTS_PASSED")))
+
+;; Build the control: the same source without the two safeguards.
+(def- control ((ordinary str) (dir str)) -> str (!fs !exec)
+  (let* ((text (read-file (cat dir "/builder.aln"))) (a "((not (xa-air-v-has-attr-p at \"mod-local\")) fn)") (b "no-sb2-p no-l-inl-p t o2-opt")
+         (exe (cat dir "/control")))
+    (if (and (s/contains text a) (s/contains text b)) nil (error "the builder source no longer has the two safeguards"))
+    (write-file (cat dir "/control.aln") (s/replace-all (s/replace-all text a "(t fn)") b "no-sb2-p no-l-inl-p nil o2-opt"))
+    (let ((r (sh/exec-cmd (list ordinary "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" (cat dir "/control.aln") "--out-elf" exe "--" "--compiler-host") "")))
+      (if (fx= (at r 0) 0) exe (error (out-of r))))))
+
+;; Build both compilers and compare.
+(def- run-checks ((repo str) (tmp str)) -> i64 (!io !fs !exec)
+  (let* ((ordinary (cat repo "/build/alien-compiler")) (alien (cat repo "/build/alien")) (dir (cat tmp "/b")) (src (cat tmp "/callers.aln"))
+         (p (sh/exec-in-dir repo nil
+              (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") (cat repo "/tools/scripts/prepare_windows_host.aln") "--"
+                    "--compiler" ordinary "--out" dir "--builder" "24") "")))
+    (write-file src (program-src 0 nil nil))
+    (if (not (fx= (at p 0) 0)) (check "the part-wise compiler builds" nil (out-of p))
+      (let* ((builder (cat dir "/builder")) (want (run-with ordinary alien repo src (cat tmp "/whole") nil))
+             (bad (run-with (control ordinary dir) alien repo src (cat tmp "/control-run") nil))
+             (o1 (sh/exec-cmd (list builder "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "-O1" "--file" src "--out-obj" (cat tmp "/o1.o")) "")))
+        (fx+ (same-output "callers in other parts see every argument handled" want (run-with builder alien repo src (cat tmp "/parts") nil) "far59 (#(err")
+          (fx+ (check "the control without safeguards miscompiles a named function" (and (not (equal want bad)) (s/contains bad "near0")) bad)
+            (fx+ (check "a large module is refused above -Os" (and (not (fx= (at o1 0) 0)) (s/contains (out-of o1) "needs -Os")) (out-of o1))
+              (fx+ (library-check ordinary builder alien repo tmp "csv" "tests/stdlib/formats/csv_test.aln")
+                (fx+ (library-check ordinary builder alien repo tmp "diff" "tests/stdlib/text/diff_test.aln")
+                  (library-check ordinary builder alien repo tmp "decimal" "tests/stdlib/math/decimal_rational_test.aln"))))))))))
+
+;; Run every check in a private directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((repo (sh/getenv-or "ALIEN_REPO" (sh/cwd))))
+    (if (null (sh/which "cc"))
+      (progn (print "  [SKIP] part-wise compiler: cc not found") (print "PASSED-WITH-SKIPS win64_host_builder_test") 0)
+      (sh/with-temp-dir "alien-win64-builder"
+        (lambda ((tmp str))
+          (let ((n (run-checks repo tmp)))
+            (print (cat (if (fx> n 0) "FAILED" "PASSED") " win64_host_builder_test"))
+            (if (fx> n 0) 1 0)))))))

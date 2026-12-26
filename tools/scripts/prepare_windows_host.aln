@@ -1,0 +1,555 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; tools/scripts/prepare_windows_host.aln -- cross-build the native Windows x64 toolchain
+;;; Builds alien.exe, alien-compiler.exe, alien-run.exe and alien-fmt.exe on Linux from the assembled tool sources in
+;;; build/ and the Windows parts in tools/cli/xa_windows_*.aln. Without --linker it stops at the COFF objects, which any
+;;; x64 Windows linker can finish. With one it also lays out the installed tree that install.ps1 expects.
+;;;
+;;; The Windows runtime has no in-process sandbox, no subprocess builtins and no directory listing. Each tool source is
+;;; therefore adapted before compilation, by checked edits that fail when the shared source no longer matches:
+;;;   - a definition listed as pinned, closed or detached in a Windows file replaces the one shared definition of that name.
+;;;     A pinned replacement also names a digest of the shared text, and a `watch` line does so for a definition that stays.
+;;;     When a digest differs, compare the two versions, then copy the new digest from the error message. A definition named
+;;;     by a rule must occur once, because the compiler would use the last one;
+;;;   - the compiler loses the `!jit` capability, and the parts that call Win32 gain `!ffi`;
+;;;   - the module lookup inspects paths through the Win32 layer, which knows the roots of drives and servers;
+;;;   - TEMPORARY(win64-readdir): it also lists directories there;
+;;;   - TEMPORARY(win64-pool): the compiler maps in order on one thread;
+;;;   - the compiler object is built by a temporary compiler that optimizes in parts (xa_windows_builder.aln).
+;;;
+;;; Usage: make windows-host, or
+;;;   build/alien-run --lib-dir lib tools/scripts/prepare_windows_host.aln --out <new-dir> [options]
+;;;     --tag <vX.Y.Z>       Release tag for VERSION (default: v0.0.0-rc.0, a local build)
+;;;     --linker <path>      lld-link or link.exe compatible linker; also builds <new-dir>/alien/
+;;;     --lib-path <dir>     Import library directory for the linker; repeatable
+;;;     --tools <a,b>        Build only the named tools, without the installed tree
+;;;     --sources            Write the adapted sources to <new-dir>/src/ and stop
+;;;     --replace            Exchange an earlier output of this script at <new-dir> for the new one, once that is complete.
+;;;                          The earlier one is deleted, so it must hold exactly the files of its own manifest, unchanged
+;;;     --builder <n>        Build only the temporary compiler, with n functions per part, as <new-dir>/builder (tests)
+;;;     --compiler <path>    Cross compiler (default: build/alien-compiler)
+;;;
+;;; Everything is built in a private directory `.alien-windows.*` beside <new-dir>. It is removed at the end, also after an
+;;; error, but a signal (Ctrl+C) leaves it behind. Such a directory can be deleted when no build is running.
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+
+;; One tool: object name, sources with their edit, and Windows files appended unedited. The compiler is by far the largest
+;; unit; its optimization level and stack reserve are set apart in opt-level and link-tools.
+(struct Tool (name str) (base (list (pair str sym))) (extra (list str)))
+
+;; The four tools of the package. Edits: jit drops `!jit`, lookup adds `!ffi` to file readers and redirects the directory
+;; listing, exec adds `!ffi` where the Linux tool starts a shell.
+(def- all-tools () -> (list Tool)
+  (let ((host "tools/cli/xa_windows_host.aln") (driver "tools/cli/xa_windows_driver.aln")
+        (scan (list (cons "lib/devtools/mod_path.aln" 'lookup) (cons "tools/run/xa_run_core.aln" 'lookup))))
+    (list (make-tool "alien" scan (list host driver "tools/cli/xa_windows_cli.aln"))
+          (make-tool "alien-run" scan (list host driver "tools/cli/xa_windows_run.aln"))
+          (make-tool "alien-fmt" (list (cons "build/xa_fmt_all.aln" 'exec)) (list host "tools/cli/xa_windows_fmt.aln"))
+          (make-tool "alien-compiler" (list (cons "build/xa_compiler_all.aln" 'jit)) (list "tools/cli/xa_windows_compiler.aln")))))
+
+;; The temporary Linux compiler for alien-compiler.obj.
+(def- builder-tool () -> Tool
+  (make-tool "builder" (list (cons "build/xa_compiler_all.aln" 'parts)) (list "tools/cli/xa_windows_builder.aln")))
+
+;; Stop with a message unless `ok`.
+(def- ensure ((ok bool) (message str)) -> bool (if ok t (error message)))
+
+;;; Source edits -----------------------------------------------------------------------------------------------
+
+;; End of the line that contains byte i, past its newline.
+(def- line-end ((text str) (i i64)) -> i64
+  (let ((j (bytes-find-byte text i 10))) (if (fx< j 0) (len text) (fx+ j 1))))
+
+;; True when an effect token of n bytes at i stands alone, outside string literals of its line.
+(def- effect-at-p ((line str) (i i64) (n i64)) -> bool
+  (let ((before (if (fx> i 0) (byte line (fx- i 1)) 0)) (after (if (fx< (fx+ i n) (len line)) (byte line (fx+ i n)) 10)))
+    (and (or (fx= before 32) (fx= before 40)) (or (fx= after 32) (fx= after 41) (fx= after 10))
+         (fx= (fxand (len (s/split-char (sub line 0 i) "\"")) 1) 1))))
+
+;; True when the token at i belongs to a parenthesized effect set rather than standing alone after a result type.
+(def- in-set-p ((line str) (i i64)) -> bool
+  (or (and (fx> i 0) (fx= (byte line (fx- i 1)) 40))
+    (let* ((words (s/split-char (sub line 0 (if (fx> i 0) (fx- i 1) 0)) " "))
+           (w (if (null words) "" (car (reverse words)))))
+      (or (s/starts-with w "!") (s/starts-with w "(!")))))
+
+;; Rewrite every use of effect `tok` in one line: `add` is joined to it, or it disappears when `add` is "".
+(def- edit-effect ((line str) (tok str) (add str) (from i64)) -> str
+  (let ((i (string-find line tok from)) (n (len tok)))
+    (cond
+      ((fx< i 0) line)
+      ((not (effect-at-p line i n)) (edit-effect line tok add (fx+ i n)))
+      (t
+       (let* ((set (in-set-p line i)) (pre (sub line 0 i)) (post (sub line (fx+ i n) (len line))) (text (cat add " " tok)))
+         (cond
+           ((equal add "")
+            (edit-effect (cat (if (and (fx> i 0) (fx= (byte line (fx- i 1)) 32)) (sub pre 0 (fx- i 1)) pre)
+                              (if (s/starts-with post " ") (if (fx= (byte line (fx- i 1)) 40) (sub post 1 (len post)) post) post))
+              tok add (fx- i 1)))
+           (set (edit-effect (cat pre text post) tok add (fx+ i (len text))))
+           (t (edit-effect (cat pre "(" text ")" post) tok add (fx+ i (fx+ (len text) 2))))))))))
+
+;; Name defined by a line that opens a top-level function as the sources spell it, also generic `(def (name ...)`, or "". The
+;; compiler accepts more spellings, see check-single.
+(def- def-name ((line str)) -> str
+  (let ((i (cond ((s/starts-with line "(def- ") 6) ((s/starts-with line "(def ") 5) ((s/starts-with line "(defun ") 7)
+                 ((s/starts-with line "(defun-local ") 13) (t 0))))
+    (if (fx= i 0) ""
+      (let ((k (if (fx= (byte line i) 40) (fx+ i 1) i)))
+        (sub line k (word-end line k))))))
+
+;; First delimiter at or after i.
+(def- word-end ((line str) (i i64)) -> i64
+  (if (or (fx>= i (len line)) (let ((c (byte line i))) (or (fx<= c 32) (fx= c 40) (fx= c 41)))) i (word-end line (fx+ i 1))))
+
+;; Start of the next top-level form or comment after the line starting at i: definitions are never indented in the
+;; assembled sources, and their continuation lines always are.
+(def- form-end ((text str) (i i64)) -> i64
+  (let ((j (line-end text i)))
+    (if (or (fx>= j (len text)) (fx= (byte text j) 40) (fx= (byte text j) 59)) j (form-end text j))))
+
+;; Calls that an edit sends elsewhere: (kind from to). Each must occur, or the edit is obsolete.
+(def- redirects ((kind sym)) -> (list (pair str str))
+  (case kind
+    (lookup (list (cons "(sys-lstat " "(xawh-lstat ")
+                  (cons "(sys-readdir-result " "(xawh-readdir-result ")))   ; TEMPORARY(win64-readdir)
+    (jit (list (cons "(pmap-vec " "(xawc-map-vec ")))                       ; TEMPORARY(win64-pool)
+    (parts (list (cons "(rhl (xa-air-opt-hl-fns-opts-on-sb-ipa (xa-air-mod-funcs hmod1) " "(rhl (xawb-hl-parts (xa-air-mod-funcs hmod1) ")))
+    (else nil)))
+
+;; Replace the redirected calls of one line.
+(def- redirect ((line str) (rs (list (pair str str)))) -> str
+  (if (null rs) line (redirect (s/replace-all line (car (car rs)) (cdr (car rs))) (cdr rs))))
+
+;; Apply edit `kind` to one line.
+(def- edit-line ((line str) (kind sym)) -> str
+  (if (s/starts-with (s/trim line) ";") line
+    (redirect
+      (case kind
+        (jit (if (s/starts-with line "(def") (edit-effect line "!jit" "" 0) line))
+        (exec (edit-effect line "!exec" "!ffi" 0))
+        (lookup (edit-effect line "!fs-ro" "!ffi" 0))
+        (else line))
+      (redirects kind))))
+
+;; True when edit `kind` can change a line, so that most of the compiler is copied in large pieces.
+(def- edit-hit-p ((line str) (kind sym)) -> bool
+  (or (any-in-p line (redirects kind))
+      (case kind
+        (jit (fx>= (string-find line "!jit" 0) 0))
+        (exec (fx>= (string-find line "!exec" 0) 0))
+        (lookup (fx>= (string-find line "!fs-ro" 0) 0))
+        (else nil))))
+
+;; True when `line` contains a call to redirect.
+(def- any-in-p ((line str) (rs (list (pair str str)))) -> bool
+  (and (pairp rs) (or (fx>= (string-find line (car (car rs)) 0) 0) (any-in-p line (cdr rs)))))
+
+;; Require that every redirected call occurs in the shared sources of a tool, exactly once for the part-wise optimizer.
+(def- check-redirects ((texts str) (kind sym) (rs (list (pair str str)))) -> bool
+  (or (null rs)
+      (let* ((from (car (car rs))) (i (string-find texts from 0)))
+        (ensure (fx>= i 0) (cat "obsolete edit, the shared source no longer contains: " from))
+        (ensure (or (not (eq kind 'parts)) (fx< (string-find texts from (fx+ i 1)) 0)) (cat "ambiguous edit: " from))
+        (check-redirects texts kind (cdr rs)))))
+
+;; Copy `text` from i with the edit applied. `plan` maps each name that the Windows files define or watch to 'drop, 'keep or
+;; 'clash, a name defined on both sides without a directive. `held` is the start of the pending unchanged piece. Returns the
+;; reversed pieces and the shared text of each planned definition. A second one is an error, whatever the plan: the compiler
+;; takes the last, so the digest of the first would say nothing.
+(def- adapt-loop ((text str) (i i64) (held i64) (kind sym) (plan (map str sym)) (acc (list str)) (seen (map str str)))
+  -> (pair (list str) (map str str))
+  (if (fx>= i (len text)) (cons (cons (sub text held i) acc) seen)
+    (let* ((e (line-end text i)) (line (sub text i e)) (name (def-name line)) (what (if (equal name "") nil (get-or plan name nil)))
+           (seen2 (if what (put seen name (sub text i (form-end text i))) seen)))
+      (ensure (not (eq what 'clash)) (cat "shared definition repeated without a directive: " name))
+      (ensure (not (and what (has seen name))) (cat "defined twice in the shared source: " name))
+      (cond
+        ((eq what 'drop) (let ((f (form-end text i))) (adapt-loop text f f kind plan (cons (sub text held i) acc) seen2)))
+        ((edit-hit-p line kind)
+         (adapt-loop text e e kind plan (cons (edit-line line kind) (cons (sub text held i) acc)) seen2))
+        (t (adapt-loop text e held kind plan acc seen2))))))
+
+;; Directives of the Windows files, one #(kind name digest) each. The digest is "" where the kind has none.
+(struct Rule (kind str) (name str) (pin str))
+
+;; Rules of one directive with its words.
+(def- line-rules ((kind str) (words (list str)) (acc (list Rule))) -> (list Rule)
+  (cond
+    ((null words) acc)
+    ((or (equal kind "pinned") (equal kind "watch"))
+     (ensure (fx= (len words) 2) (cat "expected `" kind ": <name> <digest>`"))
+     (cons (make-rule kind (car words) (cadr words)) acc))
+    (t (line-rules kind (cdr words) (cons (make-rule kind (car words) "") acc)))))
+
+;; Every rule in the Windows files.
+(def- parse-rules ((lines (list str)) (acc (list Rule))) -> (list Rule)
+  (if (null lines) (reverse acc)
+    (let* ((l (car lines)) (c (if (s/starts-with l ";; ") (string-find l ": " 0) -1)) (kind (if (fx> c 3) (sub l 3 c) "")))
+      (parse-rules (cdr lines)
+        (if (member kind (list "pinned" "closed" "detached" "watch")) (line-rules kind (s/split-ws (sub l (fx+ c 2) (len l))) acc) acc)))))
+
+;; Number of parameters of a definition's source text.
+(def- arity ((text str)) -> i64
+  (let ((form (car (parse-lisp text)))) (len (nth 2 form))))
+
+;; Source text of definition `name` in `text`, or "".
+(def- find-def ((text str) (i i64) (name str)) -> str
+  (if (fx>= i (len text)) ""
+    (let ((e (line-end text i)))
+      (if (equal (def-name (sub text i e)) name) (sub text i (form-end text i)) (find-def text e name)))))
+
+;; Digest of a definition as data, so that comments and layout do not count.
+(def- digest ((text str)) -> str (sub (s/bytes-to-hex (sha256 (format-sexp (car (parse-lisp text))))) 0 16))
+
+;; True when a definition does nothing but raise an error, after at most naming its parameters.
+(def- raises-p ((text str)) -> bool
+  (let* ((form (car (parse-lisp text))) (body (car (reverse form))) (ps (nth 2 form)))
+    (or (error-call-p body)
+        (and (pairp body) (eq (car body) 'progn) (error-call-p (car (reverse body)))
+             (all-in-p (cdr (reverse (cdr body))) ps)))))
+
+;; A call that never returns.
+(def- error-call-p ((e any)) -> bool (and (pairp e) (or (eq (car e) 'error) (eq (car e) 'xawc-excluded))))
+
+;; True when every element of `xs` is in `ys`.
+(def- all-in-p ((xs (list any)) (ys (list any))) -> bool
+  (or (null xs) (and (member (car xs) ys) (all-in-p (cdr xs) ys))))
+
+;; Problems with one rule, given the Windows files and the shared definitions found.
+(def- rule-problem ((r Rule) (extra str) (seen (map str str))) -> str
+  (let* ((name (rule-name r)) (kind (rule-kind r)) (old (get-or seen name "")) (new (if (equal kind "watch") "" (find-def extra 0 name))))
+    (cond
+      ((equal old "") (cat "no shared definition of " name))
+      ((and (equal new "") (not (equal kind "watch"))) (cat "no Windows definition of " name))
+      ((and (not (equal new "")) (not (fx= (arity old) (arity new)))) (cat "different parameter count: " name))
+      ((and (equal kind "closed") (not (raises-p new))) (cat "listed as closed but can return: " name))
+      ((and (not (equal (rule-pin r) "")) (not (equal (rule-pin r) (digest old))))
+       (cat "shared definition changed: " name " (" kind " " (rule-pin r) ", now " (digest old) ")"))
+      (t ""))))
+
+;; Require that no two rules name the same definition.
+(def- check-unique ((rules (list Rule)) (seen (map str bool))) -> bool
+  (or (null rules)
+      (let ((name (rule-name (car rules))))
+        (ensure (not (has seen name)) (cat "two rules for " name))
+        (check-unique (cdr rules) (put seen name t)))))
+
+;; Stop with every problem at once. A renamed, reshaped or rewritten shared definition stops the build here instead of being
+;; replaced or relied on unseen.
+(def- check-rules ((rules (list Rule)) (extra str) (seen (map str str)) (acc (list str))) -> bool
+  (if (null rules)
+    (ensure (null acc) (cat "review the Windows files:\n  " (string-join (reverse acc) "\n  ")))
+    (let ((p (rule-problem (car rules) extra seen))) (check-rules (cdr rules) extra seen (if (equal p "") acc (cons p acc))))))
+
+;; Names defined by the Windows files, once each, which must not also be shared unless a rule says so.
+(def- defined-names ((lines (list str)) (acc (map str sym))) -> (map str sym)
+  (if (null lines) acc
+    (let ((name (def-name (car lines))))
+      (ensure (not (has acc name)) (cat "defined twice in the Windows files: " name))
+      (defined-names (cdr lines) (if (equal name "") acc (put acc name 'clash))))))
+
+;; What to do with the definition that each rule names.
+(def- plan-rules ((rules (list Rule)) (acc (map str sym))) -> (map str sym)
+  (if (null rules) acc
+    (plan-rules (cdr rules) (put acc (rule-name (car rules)) (if (equal (rule-kind (car rules)) "watch") 'keep 'drop)))))
+
+;; Adapt each shared source in order.
+(def- adapt-all ((root str) (base (list (pair str sym))) (plan (map str sym)) (acc (list str)) (seen (map str str)) (raw (list str)))
+  -> (pair (list str) (map str str)) !fs-ro
+  (if (null base) (cons (reverse acc) seen)
+    (let* ((kind (cdr (car base))) (text (read-file (cat root "/" (car (car base))))) (r (adapt-loop text 0 0 kind plan nil seen))
+           (raw2 (cons text raw)))
+      ;; The tools with several sources use one kind for all of them.
+      (if (null (cdr base)) (check-redirects (bytes-concat raw2) kind (redirects kind)) nil)
+      (adapt-all root (cdr base) plan (cons (cat (bytes-concat (reverse (car r))) "\n") acc) (cdr r) raw2))))
+
+;; Read files in order, each ending in a blank line.
+(def- read-all ((root str) (paths (list str)) (acc (list str))) -> str !fs-ro
+  (if (null paths) (bytes-concat (reverse acc))
+    (read-all root (cdr paths) (cons (cat (read-file (cat root "/" (car paths))) "\n") acc))))
+
+;; Name that a top-level form defines as a function, or "".
+(def- form-name (f) -> str
+  (let ((h (if (and (pairp f) (member (car f) '(def def- defun defun-local)) (pairp (cdr f))) (cadr f) nil)))
+    (cond ((null h) "") ((symbolp h) (str h)) ((and (pairp h) (symbolp (car h))) (str (car h))) (t ""))))
+
+;; Require that no planned name is defined twice in the finished source, as the compiler reads it. Its reader folds case and
+;; allows `(DEF`, `(|def|`, indented definitions and several on a line, all of which the line scan above does not see. The
+;; compiler takes the last definition, so a hidden one would escape its digest or undo a replacement.
+(def- check-single ((forms (list any)) (plan (map str sym)) (seen (map str bool))) -> bool
+  (or (null forms)
+      (let ((name (form-name (car forms))))
+        (if (or (equal name "") (not (has plan name))) (check-single (cdr forms) plan seen)
+          (progn
+            (ensure (not (has seen name)) (cat "defined twice for the compiler: " name))
+            (check-single (cdr forms) plan (put seen name t)))))))
+
+;; Builtins that edit `kind` sends elsewhere.
+(def- redirected ((kind sym)) -> (list sym)
+  (case kind (lookup '(sys-lstat sys-readdir-result)) (jit '(pmap-vec)) (else nil)))
+
+;; Require that the edited shared source, as the compiler reads it, uses none of `names` any more except in quoted data. The
+;; edit matches text, so it would miss a call that is spelled or laid out in another way.
+(def- check-gone ((stack (list any)) (names (list sym))) -> bool
+  (if (null stack) t
+    (let ((x (car stack)) (rest (cdr stack)))
+      (cond
+        ((pairp x) (check-gone (if (eq (car x) 'quote) rest (cons (car x) (cons (cdr x) rest))) names))
+        ((null x) (check-gone rest names))
+        (t (ensure (not (and (symbolp x) (member x names))) "a call of a redirected builtin was missed, see `redirects`")
+           (check-gone rest names))))))
+
+;; Complete adapted source of one tool.
+(def- tool-source ((root str) (tool Tool)) -> str !fs-ro
+  (let* ((extra (read-all root (tool-extra tool) nil)) (lines (s/split-lines extra)) (rules (parse-rules lines nil))
+         (plan (plan-rules rules (defined-names lines (map)))) (r (adapt-all root (tool-base tool) plan nil (map) nil))
+         (shared (bytes-concat (car r))) (forms (parse-lisp shared)))
+    (check-unique rules (map))
+    (check-rules rules extra (cdr r) nil)
+    (check-single (append forms (parse-lisp extra)) plan (map))
+    (check-gone forms (redirected (cdr (car (tool-base tool)))))
+    (cat shared extra)))
+
+;;; Build ------------------------------------------------------------------------------------------------------
+
+;; Run a program without a shell and stop on failure with its last output.
+(def- run ((what str) (args (list str))) -> str !exec
+  (let ((r (sh/exec-cmd args "")))
+    (ensure (fx= (at r 0) 0) (cat what " failed (" (str (at r 0)) "): " (s/trim (cat (at r 1) (at r 2)))))
+    (at r 1)))
+
+;; True for a COFF object for AMD64 (machine 0x8664).
+(def- coff-p ((path str)) -> bool !fs-ro
+  (and (sh/file-p path) (let ((b (read-file path))) (and (fx> (len b) 20) (fx= (bytes-u16-at b 0) 34404)))))
+
+;; True for a PE program for AMD64. The offset of its header, `PE` and two zero bytes, is at byte 60.
+(def- pe-p ((path str)) -> bool !fs-ro
+  (and (sh/file-p path)
+       (let* ((b (read-file path)) (n (len b)) (h (if (and (fx> n 64) (equal (sub b 0 2) "MZ")) (bytes-u32-at b 60) n)))
+         (and (fx< (fx+ h 6) n) (fx= (bytes-u32-at b h) 17744) (fx= (bytes-u16-at b (fx+ h 4)) 34404)))))
+
+;; Optimization level of a tool. At -O1 the object of the compiler would exceed the 64 MiB limit of one output string.
+(def- opt-level ((name str)) -> str (if (equal name "alien-compiler") "-Os" "-O1"))
+
+;; Build the temporary compiler as `exe` with n functions per part. It runs on this host, so this needs x86-64 Linux.
+(def- build-builder ((root str) (compiler str) (exe str) (n i64)) -> str (!io !fs !exec)
+  (let* ((src (cat exe ".aln")) (text (tool-source root (builder-tool))) (from "(def- xawb-part-size () -> i64 2048)"))
+    (ensure (s/contains text from) "xa_windows_builder.aln: part size not found")
+    (write-file src (s/replace-all text from (cat "(def- xawb-part-size () -> i64 " (str n) ")")))
+    (run "compiling the temporary compiler"
+      (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src "--out-elf" exe "--" "--compiler-host"))
+    (ensure (sh/exec-p exe) "the temporary compiler is missing")
+    exe))
+
+;; Compiler for one tool: the temporary one, kept in `work`, for the Windows compiler.
+(def- compiler-for ((root str) (compiler str) (work str) (name str)) -> str (!io !fs !exec)
+  (if (or (equal compiler "") (not (equal name "alien-compiler"))) compiler (build-builder root compiler (cat work "/builder") 2048)))
+
+;; Write the adapted source of one tool and compile it to a COFF object. With compiler "" only the source is wanted.
+(def- build-object ((root str) (compiler0 str) (work str) (out str) (tool Tool)) -> bool (!io !fs !exec)
+  (let ((compiler (compiler-for root compiler0 work (tool-name tool)))
+        (src (cat out "/src/" (tool-name tool) ".aln")) (obj (cat out "/obj/" (tool-name tool) ".obj")))
+    (write-file src (tool-source root tool))
+    (if (equal compiler "") t
+      (progn
+        (run (cat "compiling " (tool-name tool))
+          ;; The largest nursery saves about half of the time on the compiler.
+          (list compiler "--gc-size" "1073741824" "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc" (opt-level (tool-name tool))
+                "--file" src "--out-obj" obj))
+        (ensure (coff-p obj) (cat "the compiler reported success but wrote no AMD64 object for " (tool-name tool)))
+        (print (cat "[OK] " (tool-name tool) ".obj (" (str (sh/file-size obj)) " B)"))))))
+
+;; Build objects in order. The compiler needs most of a machine's memory, so they do not overlap.
+(def- build-objects ((root str) (compiler str) (work str) (out str) (tools (list Tool))) -> bool (!io !fs !exec)
+  (if (null tools) t
+    (progn (build-object root compiler work out (car tools)) (build-objects root compiler work out (cdr tools)))))
+
+;; Linker options for import library directories.
+(def- lib-options ((dirs (list str)) (acc (list str))) -> (list str)
+  (if (null dirs) (reverse acc) (lib-options (cdr dirs) (cons (cat "/libpath:" (car dirs)) acc))))
+
+;; Same recipe as xawd-link-args for stock programs, with a larger stack reserve: the tools recurse over source nesting and
+;; Windows would otherwise give them an eighth of the Linux default.
+(def- link-tools ((linker str) (dirs (list str)) (out str) (tools (list Tool))) -> bool (!io !fs-ro !exec)
+  (if (null tools) t
+    (let* ((name (tool-name (car tools))) (exe (cat out "/alien/bin/" name ".exe")))
+      (run (cat "linking " name)
+        (append (list linker "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib"
+                      (if (equal name "alien-compiler") "/stack:268435456" "/stack:16777216"))
+                (lib-options dirs nil)
+                (list (cat "/out:" exe) (cat out "/obj/" name ".obj") "kernel32.lib" "ws2_32.lib" "bcrypt.lib")))
+      (ensure (pe-p exe) (cat "the linker reported success but wrote no AMD64 program for " name))
+      (print (cat "[OK] " name ".exe (" (str (sh/file-size exe)) " B)"))
+      (link-tools linker dirs out (cdr tools)))))
+
+;; Lay out the installed tree: bin/, lib/, VERSION and the notices that install.ps1 checks for.
+(def- package ((root str) (out str) (tag str) (linker str) (dirs (list str)) (tools (list Tool))) -> bool (!io !fs !exec)
+  (let ((dir (cat out "/alien")))
+    (ensure (sh/mkdir-p (cat dir "/bin")) (cat "cannot create " dir))
+    (link-tools linker dirs out tools)
+    (run "copying the library" (list "cp" "-R" "--" (cat root "/lib") (cat root "/README.md") (cat root "/LICENSE-APACHE") (cat root "/LICENSE-MIT") dir))
+    (write-file (cat dir "/VERSION") (cat tag "\n"))))
+
+;; Canonical decimal number.
+(def- number-p ((x str)) -> bool (and (s/digits-p x) (or (equal x "0") (not (s/starts-with x "0")))))
+
+;; Tag pattern of install.ps1: vX.Y.Z with an optional -rc.N.
+(def- tag-p ((tag str)) -> bool
+  (let* ((parts (s/split-char tag "-")) (nums (s/split-char (sub tag 1 (len (car parts))) ".")))
+    (and (s/starts-with tag "v") (fx= (len nums) 3) (number-p (car nums)) (number-p (cadr nums)) (number-p (nth 2 nums))
+         (or (null (cdr parts)) (and (null (cddr parts)) (s/starts-with (cadr parts) "rc.") (number-p (sub (cadr parts) 3 (len (cadr parts)))))))))
+
+;; Tools named in a comma-separated list, in build order.
+(def- pick-tools ((tools (list Tool)) (names (list str)) (acc (list Tool))) -> (list Tool)
+  (if (null tools) (reverse acc)
+    (pick-tools (cdr tools) names (if (member (tool-name (car tools)) names) (cons (car tools) acc) acc))))
+
+;; File at the top of an output that lists its files. It is what allows a later build to delete that output.
+(def- manifest-name () -> str ".alien-windows-host")
+(def- manifest-head () -> str "alien-windows-host 1")
+
+;; Files below `root` with their SHA-256, except the manifest. An empty directory counts as `name/`, and anything that is
+;; neither a file nor a directory gets a text that no manifest holds.
+(def- tree-files ((root str) (rel str) (acc (map str str))) -> (map str str) !fs-ro
+  (let ((names (sys-readdir-result (cat root "/" rel))))
+    (cond
+      ((numberp names) (error (cat "cannot read directory " root "/" rel)))
+      ((null names) (put acc (cat rel "/") "empty"))
+      (t (tree-names root rel names acc)))))
+(def- tree-names ((root str) (rel str) (names (list str)) (acc (map str str))) -> (map str str) !fs-ro
+  (if (null names) acc
+    (let* ((p (if (equal rel "") (car names) (cat rel "/" (car names)))) (st (sys-lstat (cat root "/" p))) (kind (if (null st) 0 (fxand (nth 2 st) 61440))))
+      (tree-names root rel (cdr names)
+        (cond
+          ((equal p (manifest-name)) acc)
+          ((fx= kind 16384) (tree-files root p acc))
+          ((fx= kind 32768) (put acc p (s/bytes-to-hex (sha256 (read-file (cat root "/" p))))))
+          (t (put acc p "special")))))))
+
+;; Lines `<sha256> <path>` of a manifest.
+(def- manifest-lines ((files (map str str)) (names (list str)) (acc (list str))) -> str
+  (if (null names) (bytes-concat (cons (manifest-head) (cons "\n" acc)))
+    (manifest-lines files (cdr names) (cons (cat (get-or files (car names) "") " " (car names) "\n") acc))))
+
+;; Record what the finished stage holds.
+(def- write-manifest ((stage str)) -> any (!fs-ro !fs)
+  (let ((files (tree-files stage "" (map)))) (write-file (cat stage "/" (manifest-name)) (manifest-lines files (map-keys files) nil))))
+
+;; Files listed by a manifest.
+(def- parse-manifest ((lines (list str)) (acc (map str str))) -> (map str str)
+  (if (null lines) acc
+    (let* ((l (car lines)) (i (string-find l " " 0)))
+      (parse-manifest (cdr lines) (if (fx< i 1) acc (put acc (sub l (fx+ i 1) (len l)) (sub l 0 i)))))))
+
+;; First file that is missing from `want` or differs there, or "".
+(def- first-foreign ((have (map str str)) (want (map str str)) (names (list str))) -> str
+  (cond
+    ((null names) "")
+    ((and (has want (car names)) (equal (get have (car names)) (get want (car names)))) (first-foreign have want (cdr names)))
+    (t (car names))))
+
+;; Why the directory `out` is not provably an unchanged output of this script, or nil. Only listed files are known to be ours, so
+;; one extra or edited file is enough to refuse.
+(def- not-ours ((out str)) -> any !fs-ro
+  (let* ((path (cat out "/" (manifest-name))) (st (sys-lstat path)) (text (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768)) (read-file path) ""))
+         (lines (s/split-lines text)))
+    (if (or (null lines) (not (equal (car lines) (manifest-head)))) (cat "it has no manifest " (manifest-name) " of this script")
+      (let* ((want (parse-manifest (cdr lines) (map))) (have (tree-files out "" (map))) (odd (first-foreign have want (map-keys have))))
+        (cond
+          ((not (equal odd "")) (cat "this script did not write " odd ", or it was changed"))
+          ((not (fx= (map-len have) (map-len want))) "some of its files are missing")
+          (t nil))))))
+
+;; Require that `out` is free or, with `replace`, an unchanged earlier output of this script. Anything else must not be deleted.
+(def- check-out ((out str) (replace bool)) -> bool !fs-ro
+  (let ((st (sys-lstat out)))
+    (or (null st)
+        (progn
+          (ensure replace (cat "output already exists: " out))
+          (let ((why (if (nth 3 st) (not-ours out) "it is not a directory")))
+            (if (null why) t (error (cat "refusing to replace " out ": " why ". Move or delete it yourself"))))))))
+
+;; Put the finished `stage` at `out`. The exchange is one step, so there is always a complete tree; the earlier one ends up
+;; in the build directory and is deleted with it.
+(def- publish ((stage str) (out str) (replace bool)) -> bool (!fs-ro !fs)
+  (check-out out replace)
+  (ensure (fx= (if (null (sys-lstat out)) (sys-rename-noreplace stage out) (sys-rename-exchange stage out)) 0) (cat "cannot create output: " out)))
+
+;; Build in a private sibling directory and publish the result, so that a failed build changes nothing.
+(def- prepare ((root str) (out str) (tag str) (compiler str) (linker str) (dirs (list str)) (tools (list Tool)) (part i64) (replace bool))
+  -> bool (!io !fs-ro !fs !exec !try)
+  (check-out out replace)
+  (ensure (or (equal compiler "") (sh/exec-p compiler)) (cat "cross compiler not found: " compiler))
+  (ensure (sh/mkdir-p (sh/dirname out)) (cat "cannot create the parent of " out))
+  (sh/with-temp-dir-in (sh/dirname out) ".alien-windows"
+    (lambda ((work str))
+      (let ((stage (cat work "/out")))
+        (ensure (and (sh/mkdir-p (cat stage "/src")) (sh/mkdir-p (cat stage "/obj"))) "cannot create the build directory")
+        ;; Report a stale builder before the slow steps, also when only sources are wanted.
+        (tool-source root (builder-tool))
+        (if (fx> part 0) (build-builder root compiler (cat stage "/builder") part) (build-objects root compiler work stage tools))
+        (if (equal linker "") nil (package root stage tag linker dirs tools))
+        (write-manifest stage)
+        (publish stage out replace)
+        (print (cat "[OK] Windows host prepared in " out))))))
+
+;; Command-line options.
+(def- specs ()
+  '(("out" str nil nil "new output directory")
+    ("tag" str nil "v0.0.0-rc.0" "release tag written to VERSION")
+    ("linker" str nil nil "lld-link or link.exe compatible linker; also builds the installed tree")
+    ("lib-path" multi-str nil nil "import library directory for the linker (repeatable)")
+    ("tools" str nil nil "comma-separated subset: alien, alien-run, alien-fmt, alien-compiler")
+    ("sources" flag nil nil "write only the adapted sources")
+    ("replace" flag nil nil "exchange an earlier output at --out for the new one, once that is complete")
+    ("builder" int nil nil "build only the temporary compiler, with this many functions per part (tests)")
+    ("compiler" str nil "build/alien-compiler" "cross compiler")))
+
+;; First option that was given an empty value, as an unset shell variable does, or nil. Taking it for "not given" would build
+;; something else than was asked for and still report success.
+(def- empty-option ((opts (map str any)) (names (list str))) -> any
+  (cond
+    ((null names) (if (member "" (get-or opts "lib-path" nil)) "--lib-path needs a value" nil))
+    ((equal (get-or opts (car names) nil) "") (cat "--" (car names) " needs a value"))
+    (t (empty-option opts (cdr names)))))
+
+;; Reason that the options do not describe one build, or nil. The modes are the whole set of objects, with --linker the
+;; package, with --tools some objects, with --sources no objects and with --builder only the temporary compiler.
+(def- conflict ((opts (map str any)) (tools (list Tool)) (names (list str))) -> any
+  (let ((linker (get-or opts "linker" nil)) (picked (get-or opts "tools" nil)) (sources (get-or opts "sources" nil)) (part (get-or opts "builder" nil)))
+    (cond
+      ((not (and (stringp (get-or opts "out" nil)) (fx> (len (get-or opts "out" nil)) 0))) "--out <new-dir> is required")
+      ((not (null (get-or opts "_pos" nil))) "unexpected positional argument")
+      ((empty-option opts (list "linker" "tools" "compiler")) (empty-option opts (list "linker" "tools" "compiler")))
+      ((not (tag-p (get-or opts "tag" ""))) "--tag must be vX.Y.Z or vX.Y.Z-rc.N")
+      ((and picked (not (fx= (len tools) (len names)))) "--tools names an unknown or repeated tool")
+      ((and picked linker) "--linker builds the whole package and cannot be combined with --tools")
+      ((and sources linker) "--sources builds nothing to link")
+      ((and (get-or opts "lib-path" nil) (null linker)) "--lib-path needs --linker")
+      ((and (numberp part) (fx< part 1)) "--builder must be positive")
+      ((and part (or linker picked sources)) "--builder builds nothing else and cannot be combined with --linker, --tools or --sources")
+      (t nil))))
+
+;; Validate the options and build. Returns the process exit status.
+(def- main-with ((opts (map str any))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((picked (get-or opts "tools" nil)) (names (if picked (s/split-char picked ",") nil)) (tools (if picked (pick-tools (all-tools) names nil) (all-tools)))
+         (bad (conflict opts tools names)))
+    (if bad (progn (print-err (cat "prepare_windows_host: " bad)) 2)
+      (let ((r (xa-try (lambda ()
+                 (prepare "." (get-or opts "out" "") (get-or opts "tag" "") (if (get-or opts "sources" nil) "" (get-or opts "compiler" ""))
+                   (or (get-or opts "linker" nil) "") (get-or opts "lib-path" nil) tools (or (get-or opts "builder" nil) 0) (get-or opts "replace" nil))))))
+        (if (eq (at r 0) 'ok) 0
+          (progn (print-err (cat "prepare_windows_host: " (if (stringp (at r 1)) (at r 1) (format-sexp (at r 1))))) 1))))))
+
+;; Run from the repository root.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((raw (cdr (sys-argv))) (args (if (and (pairp raw) (equal (car raw) "--")) (cdr raw) raw)) (r (cli/parse-args args (specs))))
+    (cond
+      ((not (cli/ok-p r)) (print-err (cat "prepare_windows_host: " (cdr r))) 2)
+      ((get-or (cdr r) "help" nil)
+       (print (cli/format-usage "prepare_windows_host.aln" "Cross-build the native Windows x64 toolchain from the repository root." (specs)))
+       0)
+      (t (main-with (cdr r))))))

@@ -1,0 +1,527 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_native_host_test.aln -- native Windows x64 tools: package build and driver behavior
+;;; Always: tools/scripts/prepare_windows_host.aln adapts every tool source, compiles alien, alien-run and alien-fmt to
+;;; COFF, and refuses bad options and a shared source that no longer matches the Windows overrides.
+;;; With Wine: runs the three programs against a stand-in compiler and linker (fixtures/win64_host_stub.aln). It checks the
+;;; exact command lines of both steps, exit statuses, output identity, argument passing and cleanup.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_native_host_test.aln
+;;; Env: ALIEN_REPO (checkout, default the working directory), ALIEN_WINE (wine executable), ALIEN_LLD_LINK (lld-link on this
+;;; host), ALIEN_WIN_LIBS (directory with kernel32.lib, ws2_32.lib and bcrypt.lib). The Wine part needs the last three.
+;;; Building the full compiler takes minutes and most of 16 GiB, so `make windows-host` covers that, not this test.
+
+(import sh :as sh)
+(import str :as s)
+
+;; One observed result with its label.
+(def- check ((label str) (ok bool) (detail str)) -> i64 !io
+  (print (if ok (cat "  [PASS] " label) (cat "  [FAIL] " label ": " (s/trim detail))))
+  (if ok 0 1))
+
+;; Run the package script in `dir` with extra options.
+(def- prepare ((repo str) (dir str) (args (list str))) !exec
+  (sh/exec-in-dir dir nil
+    (append (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") (cat repo "/tools/scripts/prepare_windows_host.aln") "--"
+                  "--compiler" (cat repo "/build/alien-compiler"))
+            args)
+    ""))
+
+;; Combined output of a run.
+(def- out-of (r) -> str (cat (at r 1) (at r 2)))
+
+;; True when `text` contains every string of `needles`.
+(def- has-all-p ((text str) (needles (list str))) -> bool
+  (or (null needles) (and (s/contains text (car needles)) (has-all-p text (cdr needles)))))
+
+;;; Package build ----------------------------------------------------------------------------------------------
+
+;; COFF header of an AMD64 object.
+(def- coff-p ((path str)) -> bool !fs-ro
+  (and (sh/file-p path) (let ((b (read-file path))) (and (fx> (len b) 20) (fx= (bytes-u16-at b 0) 34404)))))
+
+;; Lines of the adapted compiler that still declare the sandbox capability.
+(def- jit-lines ((lines (list str)) (n i64)) -> i64
+  (if (null lines) n
+    (jit-lines (cdr lines) (if (and (s/starts-with (car lines) "(def") (has-effect-p (car lines))) (fx+ n 1) n))))
+
+;; True for `!jit` as an effect, not inside a string.
+(def- has-effect-p ((line str)) -> bool
+  (or (s/contains line "(!jit") (s/contains line " !jit)") (s/contains line " !jit ") (s/ends-with line " !jit")))
+
+;; Adapt all sources and compile the three small tools.
+(def- check-build ((repo str) (tmp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((a (prepare repo repo (list "--out" (cat tmp "/src") "--sources")))
+         (comp (if (fx= (at a 0) 0) (read-file (cat tmp "/src/src/alien-compiler.aln")) ""))
+         (b (prepare repo repo (list "--out" (cat tmp "/host") "--tools" "alien,alien-run,alien-fmt")))
+         (obj (cat tmp "/host/obj/")))
+    (fx+ (check "every tool source is adapted" (fx= (at a 0) 0) (out-of a))
+      (fx+ (check "the compiler source has no sandbox capability"
+             (and (fx> (len comp) 1000000) (fx= (jit-lines (s/split-lines comp) 0) 0)) "a !jit effect is left")
+        (fx+ (check "each override appears once" (once-p comp "(def- xa-umac-run-batch (") "xa-umac-run-batch")
+          (check "alien, alien-run and alien-fmt compile to AMD64 COFF"
+            (and (fx= (at b 0) 0) (coff-p (cat obj "alien.obj")) (coff-p (cat obj "alien-run.obj")) (coff-p (cat obj "alien-fmt.obj")))
+            (out-of b)))))))
+
+;; True when `needle` occurs exactly once.
+(def- once-p ((text str) (needle str)) -> bool
+  (let ((i (string-find text needle 0))) (and (fx>= i 0) (fx< (string-find text needle (fx+ i 1)) 0))))
+
+;; Copy the inputs of the formatter and the driver into a second tree with one edit of `file`, and adapt the formatter there, or
+;; the driver when `file` is one of its sources. Returns the run.
+(def- drift-in ((repo str) (tmp str) (file str) (from str) (to str)) (!io !fs !exec)
+  (let* ((root (cat tmp "/drift")) (_r (sh/rm-rf root)) (_m (sh/exec-cmd (list "mkdir" "-p" "--" (cat root "/build") (cat root "/tools/cli") (cat root "/tools/run") (cat root "/lib/devtools")) ""))
+         (text (read-file (cat repo file))))
+    (if (s/contains text from) nil (error (cat "drift case is out of date: " from)))
+    (sh/cp-file (cat repo "/build/xa_fmt_all.aln") (cat root "/build/xa_fmt_all.aln"))
+    (sh/cp-file (cat repo "/build/xa_compiler_all.aln") (cat root "/build/xa_compiler_all.aln"))
+    (sh/cp-file (cat repo "/tools/run/xa_run_core.aln") (cat root "/tools/run/xa_run_core.aln"))
+    (sh/cp-file (cat repo "/lib/devtools/mod_path.aln") (cat root "/lib/devtools/mod_path.aln"))
+    (copy-windows repo root (list "host" "fmt" "builder" "driver" "cli"))
+    (write-file (cat root file) (s/replace-all text from to))
+    (prepare repo root (list "--out" (cat root "/out") "--tools" (if (s/starts-with file "/tools/run/") "alien" "alien-fmt") "--sources"))))
+
+;; Edit the shared formatter.
+(def- drift ((repo str) (tmp str) (from str) (to str)) (!io !fs !exec) (drift-in repo tmp "/build/xa_fmt_all.aln" from to))
+
+;; Copy Windows host files by short name.
+(def- copy-windows ((repo str) (root str) (names (list str))) -> any !exec
+  (if (null names) nil
+    (let ((f (cat "/tools/cli/xa_windows_" (car names) ".aln"))) (sh/cp-file (cat repo f) (cat root f)) (copy-windows repo root (cdr names)))))
+
+;; Expect the build to stop on a changed shared definition and to name it.
+(def- check-drift ((repo str) (tmp str) (label str) (from str) (to str) (want str)) -> i64 (!io !fs !exec !try)
+  (check-drift-in repo tmp "/build/xa_fmt_all.aln" label from to want))
+(def- check-drift-in ((repo str) (tmp str) (file str) (label str) (from str) (to str) (want str)) -> i64 (!io !fs !exec !try)
+  (let ((r (drift-in repo tmp file from to)))
+    (check label (and (fx= (at r 0) 1) (s/contains (out-of r) want) (null (sys-lstat (cat tmp "/drift/out")))) (out-of r))))
+
+;; Edits of shared definitions that a Windows file replaces or relies on.
+(def- check-drifts ((repo str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let ((same (drift repo tmp "(def xaf-write-atomic ((path str) (out str)) (!fs !exec)\n"
+                "(def xaf-write-atomic ((path str) (out str)) (!fs !exec)\n  ;; Another comment.\n\n  ")))
+    (fx+ (check-drift repo tmp "renamed definition stops the build" "(def xaf-write-atomic " "(def xaf-write-file " "no shared definition of xaf-write-atomic")
+      (fx+ (check-drift repo tmp "changed parameter count stops the build" "(def xaf-not-regular-p ((path str))"
+             "(def xaf-not-regular-p ((path str) (mode i64))" "different parameter count: xaf-not-regular-p")
+        (fx+ (check-drift repo tmp "changed body of a replaced definition stops the build" "alien-fmt write error for " "alien-fmt failed for "
+               "shared definition changed: xaf-write-atomic (pinned")
+          (fx+ (check-drift repo tmp "changed rule behind a replacement stops the build" "refusing to overwrite a read-only file" "refusing a read-only file"
+                 "shared definition changed: xaf-atomic-script (watch")
+            (fx+ (check-drift repo tmp "changed helper of a watched script stops the build" "mv -fT --" "mv -nT --"
+                   "shared definition changed: xaf-sh-portable-fns (watch")
+              (fx+ (check-duplicates repo tmp)
+              (fx+ (check-drift-in repo tmp "/tools/run/xa_run_core.aln" "redirected call in another layout stops the build" "(sys-lstat path)" "(sys-lstat\n    path)"
+                     "a call of a redirected builtin was missed")
+                (check "comments and layout do not count" (fx= (at same 0) 0) (out-of same)))))))))))
+
+;; The compiler takes the last of several definitions, so a second one would escape its digest.
+(def- check-duplicates ((repo str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let ((comp "/build/xa_compiler_all.aln") (head "(def xa-air-ptw-post-fns-data-opts-ipa (fns mod-data on-p no-l-inl-p no-ipa-p)\n") (fmt "/tools/cli/xa_windows_fmt.aln"))
+    (fx+ (check-drift-in repo tmp comp "second watched definition stops the build" head (cat "(def xa-air-ptw-post-fns-data-opts-ipa (fns a b c d) fns)\n" head)
+           "defined twice in the shared source: xa-air-ptw-post-fns-data-opts-ipa")
+      (fx+ (check-drift-in repo tmp comp "second watched definition in the old spelling stops the build" head
+             (cat "(defun xa-air-ptw-post-fns-data-opts-ipa (fns a b c d) fns)\n" head) "defined twice in the shared source: xa-air-ptw-post-fns-data-opts-ipa")
+       (fx+ (check-spellings repo tmp comp head (list "(DEF xa-air-ptw-post-fns-data-opts-ipa" "(def XA-AIR-ptw-post-fns-data-opts-ipa" "  (def xa-air-ptw-post-fns-data-opts-ipa"
+              "(|def| xa-air-ptw-post-fns-data-opts-ipa" "(def\txa-air-ptw-post-fns-data-opts-ipa" "(def\n  xa-air-ptw-post-fns-data-opts-ipa"
+              "(def- xawt-other () 0) (def xa-air-ptw-post-fns-data-opts-ipa"))
+        (fx+ (check-drift-in repo tmp fmt "second rule for a definition stops the build" ";; detached: xaf-run-self-test\n"
+               ";; detached: xaf-run-self-test\n;; detached: xaf-sh-chk-pfx\n" "two rules for xaf-sh-chk-pfx")
+          (check-drift-in repo tmp fmt "second Windows definition stops the build" "(def xaf-run-self-test () -> i64 !io"
+            "(def xaf-run-self-test () -> i64 0)\n(def xaf-run-self-test () -> i64 !io" "defined twice in the Windows files: xaf-run-self-test")))))))
+
+;; Second definitions that only the reader of the compiler recognizes.
+(def- check-spellings ((repo str) (tmp str) (file str) (head str) (opens (list str))) -> i64 (!io !fs !exec !try)
+  (if (null opens) 0
+    (fx+ (check-drift-in repo tmp file (cat "second definition spelled " (format-sexp (car opens)) " stops the build") head (cat (car opens) " (fns a b c d) fns)\n" head)
+           "defined twice for the compiler: xa-air-ptw-post-fns-data-opts-ipa")
+      (check-spellings repo tmp file head (cdr opens)))))
+
+;; Bad options exit 2 and an existing output directory is never touched.
+(def- check-usage ((repo str) (tmp str) (label str) (args (list str)) (rc i64) (want str)) -> i64 (!io !exec)
+  (let ((r (prepare repo repo args))) (check label (and (fx= (at r 0) rc) (s/contains (out-of r) want)) (out-of r))))
+
+;; Option errors and source drift.
+(def- check-refusals ((repo str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (fx+ (check-usage repo tmp "--out is required" (list "--sources") 2 "--out <new-dir> is required")
+    (fx+ (check-usage repo tmp "bad tag" (list "--out" (cat tmp "/x") "--tag" "v1.02.3") 2 "--tag must be")
+      (fx+ (check-usage repo tmp "unknown tool" (list "--out" (cat tmp "/x") "--tools" "alien,alien-lsp") 2 "unknown or repeated tool")
+        (fx+ (check-usage repo tmp "existing output" (list "--out" tmp "--sources") 1 "output already exists")
+          (fx+ (check-modes repo tmp) (fx+ (check-publish repo tmp) (check-drifts repo tmp))))))))
+
+;; Option combinations that would build something else than asked for.
+(def- check-modes ((repo str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let ((out (cat tmp "/x")))
+    (fx+ (check-usage repo tmp "empty --compiler" (list "--compiler" "" "--linker" "/bin/true" "--out" out) 2 "--compiler needs a value")
+      (fx+ (check-usage repo tmp "empty --linker" (list "--linker" "" "--out" out) 2 "--linker needs a value")
+        (fx+ (check-usage repo tmp "--builder with --linker" (list "--builder" "24" "--linker" "/bin/true" "--out" out) 2 "--builder builds nothing else")
+          (fx+ (check-usage repo tmp "--sources with --linker" (list "--sources" "--linker" "/bin/true" "--out" out) 2 "--sources builds nothing to link")
+            (fx+ (check-usage repo tmp "--lib-path without --linker" (list "--lib-path" "/tmp" "--out" out) 2 "--lib-path needs --linker")
+              (fx+ (check-usage repo tmp "compiler that writes nothing" (list "--compiler" "/bin/true" "--tools" "alien" "--out" out) 1 "wrote no AMD64 object")
+                (check "no refused build leaves an output" (null (sys-lstat out)) out)))))))))
+
+;; Replace the output at `out` with freshly adapted sources.
+(def- again ((repo str) (out str)) !exec (prepare repo repo (list "--sources" "--tools" "alien,alien-run" "--replace" "--out" out)))
+
+;; An earlier output stays until a complete one replaces it. Only an unchanged one is ever deleted.
+(def- check-publish ((repo str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((out (cat tmp "/pub")) (src (cat out "/src/alien.aln")) (first (again repo out)) (before (sys-lstat src))
+         (a (prepare repo repo (list "--compiler" "/bin/false" "--tools" "alien" "--replace" "--out" out)))
+         (kept (equal (sys-lstat src) before)) (b (again repo out)) (swapped (and (sh/file-p src) (not (equal (sys-lstat src) before))))
+         (left (s/trim (at (sh/exec-cmd (list "find" tmp "-maxdepth" "1" "-name" ".alien-windows*") "") 1))))
+    (fx+ (check "a failed rebuild keeps the earlier output" (and (fx= (at first 0) 0) (fx= (at a 0) 1) kept) (cat (out-of first) (out-of a)))
+      (fx+ (check "a complete rebuild replaces it" (and (fx= (at b 0) 0) swapped (equal left "")) (cat (out-of b) left))
+        (check-foreign repo tmp)))))
+
+;; Directories that --replace must leave alone, each made from a real output by one shell command.
+(def- check-foreign ((repo str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (fx+ (check-kept repo tmp "own folder that looks like an output" "rm -r src obj .alien-windows-host; mkdir src; echo mine > src/notes.txt" "it has no manifest")
+    (fx+ (check-kept repo tmp "output with an added file" "echo mine > src/notes.txt" "did not write src/notes.txt")
+      (fx+ (check-kept repo tmp "output with an edited file" "echo mine >> src/alien.aln" "did not write src/alien.aln")
+        (fx+ (check-kept repo tmp "output with an added link" "ln -s /etc obj/link" "did not write obj/link")
+          (fx+ (check-kept repo tmp "output with a missing file" "rm src/alien-run.aln" "some of its files are missing")
+            (check-kept repo tmp "own folder with a copied manifest" "rm -r src obj; mkdir src; echo mine > src/notes.txt" "did not write src/notes.txt")))))))
+(def- check-kept ((repo str) (tmp str) (label str) (change str) (want str)) -> i64 (!io !fs !exec !try)
+  (let* ((out (cat tmp "/kept")) (list-all (list "/bin/sh" "-c" "cd \"$1\" && find . -exec ls -ld {} + && find . -type f -exec cksum {} +" "_" out)) (_r (sh/rm-rf out)) (first (again repo out))
+         (c (sh/exec-cmd (list "/bin/sh" "-c" (cat "cd \"$1\" && { " change "; }") "_" out) "")) (before (at (sh/exec-cmd list-all "") 1)) (r (again repo out)))
+    (check (cat "--replace keeps an " label)
+      (and (fx= (at first 0) 0) (fx= (at c 0) 0) (fx= (at r 0) 1) (s/contains (out-of r) "refusing to replace") (s/contains (out-of r) want)
+           (equal (at (sh/exec-cmd list-all "") 1) before))
+      (cat (out-of first) (out-of c) (out-of r)))))
+
+;;; Under Wine -------------------------------------------------------------------------------------------------
+
+;; Locations of the Wine part. `dir` is drive T: inside, so that no path crosses the mount point of /tmp. WINEPREFIX is the
+;; first entry of `env`.
+(struct Rig (wine str) (dir str) (env (list (pair str str))))
+
+;; Run a program with extra environment, from the root of drive T:, and return #(rc out err). The output goes through files:
+;; Wine's services inherit a pipe and hold it for seconds after the program has ended.
+(def- win ((rig Rig) (env (list (pair str str))) (args (list str)) (stdin str)) (!fs-ro !exec)
+  (let* ((out (cat (rig-dir rig) "/stdout.txt")) (err (cat (rig-dir rig) "/stderr.txt"))
+         (r (sh/exec-in-dir (rig-dir rig) (append (rig-env rig) env)
+              (append (list "/bin/sh" "-c" "o=$1 e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"" "_" out err (rig-wine rig)) args) stdin)))
+    (vec (at r 0) (read-file out) (read-file err))))
+
+;; Link one object with the recipe of the package script.
+(def- link ((lld str) (libs str) (obj str) (exe str)) !exec
+  (sh/exec-cmd
+    (list lld "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:16777216" (cat "/libpath:" libs) (cat "/out:" exe)
+          obj "kernel32.lib" "ws2_32.lib" "bcrypt.lib") ""))
+
+;; Compile and link one helper program.
+(def- helper ((repo str) (lld str) (libs str) (dir str) (name str) (text str)) -> str (!fs !exec)
+  (let* ((src (cat dir "/" name ".aln")) (obj (cat dir "/" name ".obj")) (exe (cat dir "/" name ".exe")) (_w (write-file src text))
+         (c (sh/exec-cmd (list (cat repo "/build/alien-compiler") "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc"
+                               "--file" src "--out-obj" obj) ""))
+         (l (if (fx= (at c 0) 0) (link lld libs obj exe) c)))
+    (if (fx= (at l 0) 0) exe (error (cat "cannot build " name ": " (out-of l))))))
+
+;; Program that shows what a script receives. It follows the Win32 layer.
+(def- echo-src () -> str
+  (cat "(def- show ((xs (list str))) -> i64 !io (if (null xs) 0 (progn (print (cat \"[\" (car xs) \"]\")) (show (cdr xs)))))\n"
+       "(def xa-cli-main () -> i64 (!io !ffi)\n"
+       "  (print-err (cat \"script:\" (xawh-getenv \"ALIEN_SCRIPT_PATH\") \";\"))\n"
+       "  (show (cdr (sys-argv))) (print-err \"on stderr\") (print (cat \"in:\" (read-line))) 37)\n"))
+
+;; Install the linked tools, the stand-ins, a small library and VERSION below `dir`/pkg. Returns the first failure or "".
+(def- install ((repo str) (lld str) (libs str) (host str) (dir str)) -> str (!fs !exec)
+  (sh/mkdir-p (cat dir "/pkg/bin"))
+  (sh/mkdir-p (cat dir "/pkg/lib"))
+  (sh/mkdir-p (cat dir "/work"))
+  (let* ((win32 (cat (read-file (cat repo "/tools/cli/xa_windows_host.aln")) "\n"))
+         (stub (helper repo lld libs dir "stub" (cat win32 (read-file (cat repo "/tests/multi_target/fixtures/win64_host_stub.aln")))))
+         (_echo (helper repo lld libs dir "echo" (cat win32 (echo-src))))
+         (a (link lld libs (cat host "/obj/alien.obj") (cat dir "/pkg/bin/alien.exe")))
+         (b (link lld libs (cat host "/obj/alien-run.obj") (cat dir "/pkg/bin/alien-run.exe")))
+         (c (link lld libs (cat host "/obj/alien-fmt.obj") (cat dir "/pkg/bin/alien-fmt.exe"))))
+    (sh/cp-file stub (cat dir "/pkg/bin/alien-compiler.exe"))
+    (sh/cp-file stub (cat dir "/link.exe"))
+    (write-file (cat dir "/pkg/VERSION") "v1.2.3-rc.4\n")
+    (write-file (cat dir "/pkg/lib/dep.aln") "(module dep (export two) (def two () -> i64 2))\n")
+    (write-file (cat dir "/work/app.aln") "#!/usr/bin/env alien-run\n(import dep :as d)\n(def xa-cli-main () -> i64 (d/two))")
+    (cat (at a 2) (at b 2) (at c 2))))
+
+;; Environment of the stand-ins.
+(def- stub-env () -> (list (pair str str))
+  (list (cons "STUB_LOG" "T:\\log.txt") (cons "STUB_OBJ" "T:\\echo.obj") (cons "STUB_EXE" "T:\\echo.exe") (cons "ALIEN_LINKER" "T:\\link.exe")))
+
+;; Run a tool with a fresh log and return #(rc out err log).
+(def- tool ((rig Rig) (env (list (pair str str))) (name str) (args (list str)) (stdin str)) (!fs !exec)
+  (let* ((log (cat (rig-dir rig) "/log.txt")) (_u (if (null (sys-lstat log)) nil (sys-unlink log)))
+         (r (win rig (append (stub-env) env) (cons (cat "T:/pkg/bin/" name ".exe") args) stdin)))
+    (vec (at r 0) (at r 1) (at r 2) (if (null (sys-lstat log)) "" (read-file log)))))
+
+;; Stage directories left behind, next to an output or in the user's temporary directory, which Wine keeps in its prefix.
+(def- leftovers ((rig Rig)) -> str !exec
+  (s/trim (at (sh/exec-cmd (list "find" (rig-dir rig) (cdr (car (rig-env rig))) "-name" ".alien-*") "") 1)))
+
+;; Expect a build to succeed with these fragments in the log.
+(def- expect-build ((rig Rig) (label str) (args (list str)) (out str) (like str) (needles (list str)) (absent str)) -> i64 (!io !fs !exec !try)
+  (let ((r (tool rig nil "alien" args "")) (dir (rig-dir rig)))
+    (check label
+      (and (fx= (at r 0) 0) (sh/files-equal-p (cat dir out) (cat dir like)) (has-all-p (at r 3) needles)
+           (not (s/contains (at r 3) absent)) (equal (leftovers rig) ""))
+      (cat (at r 1) (at r 2) (at r 3) (leftovers rig)))))
+
+;; Expect a refusal with this status and message, and an untouched /work/keep.obj.
+(def- expect-refusal ((rig Rig) (label str) (env (list (pair str str))) (args (list str)) (rc i64) (want str)) -> i64 (!io !fs !exec !try)
+  (let* ((keep (cat (rig-dir rig) "/work/keep.obj")) (_w (write-file keep "old")) (r (tool rig env "alien" args "")))
+    (check label (and (fx= (at r 0) rc) (s/contains (at r 2) want) (equal (read-file keep) "old") (equal (leftovers rig) ""))
+      (cat (str (at r 0)) " " (at r 1) (at r 2) (leftovers rig)))))
+
+;; Builds and their exact command lines.
+(def- check-builds ((rig Rig)) -> i64 (!io !fs !exec !try)
+  (let ((app "T:/work/app.aln") (stock (list "\"--call\" \"xa-compile-air-obj-cli\" \"--\" \"--target\" \"x86-64-pc-windows-msvc\" \"-O1\" \"--file\"")))
+    (fx+ (expect-build rig "--out-obj runs only the compiler" (list "--file" app "--out-obj" "T:\\work\\a b.obj") "/work/a b.obj" "/echo.obj"
+           stock "/subsystem")
+      (fx+ (expect-build rig "--link-exe links without a C runtime" (list "--file" app "--link-exe" "T:/work/app.exe" "-O2") "/work/app.exe" "/echo.exe"
+             (list "\"-O2\"" "(\"/nologo\" \"/subsystem:console\" \"/entry:main\" \"/nodefaultlib\" \"/stack:8388608\" \"/out:T:\\\\work\\\\.alien-"
+                   "out.obj\" \"kernel32.lib\" \"ws2_32.lib\" \"bcrypt.lib\")") "cetcompat")
+        (fx+ (expect-build rig "--bin is --link-exe for stock programs" (list "--file" app "--bin" "T:/work/app2.exe") "/work/app2.exe" "/echo.exe"
+               stock "cetcompat")
+          (fx+ (expect-build rig "--acr selects the actor compiler and CET linking" (list "--acr" "--file" app "--link-exe" "T:/work/acr.exe")
+                 "/work/acr.exe" "/echo.exe"
+                 (list "\"--call\" \"xa-acr-compile-x64-obj-cli\" \"--\" \"--target\" \"x86-64-pc-windows-msvc\" \"-O1\"" "\"/nodefaultlib\" \"/stack:8388608\" \"/cetcompat\""
+                       "\"bcrypt.lib\" \"synchronization.lib\")") "xa-compile-air-obj-cli")
+            (expect-build rig "--runtime acr is --acr" (list "--runtime" "acr" "--file" app "--out-obj" "T:/work/acr.obj") "/work/acr.obj" "/echo.obj"
+              (list "xa-acr-compile-x64-obj-cli") "xa-compile-air-obj-cli")))))))
+
+;; Usage errors exit 2 without starting a child.
+(def- check-usage-errors ((rig Rig)) -> i64 (!io !fs !exec !try)
+  (let ((f "T:/work/app.aln") (o "T:/work/keep.obj"))
+    (fx+ (expect-refusal rig "no arguments" nil nil 2 "use --help")
+      (fx+ (expect-refusal rig "missing output" nil (list "--file" f) 2 "missing output")
+        (fx+ (expect-refusal rig "two outputs" nil (list "--file" f "--out-obj" o "--link-exe" o) 2 "duplicate or conflicting option: --link-exe")
+          (fx+ (expect-refusal rig "--bin with --acr" nil (list "--acr" "--file" f "--bin" o) 2 "--acr does not accept --bin")
+            (fx+ (expect-refusal rig "repeated runtime" nil (list "--acr" "--runtime" "acr" "--file" f "--out-obj" o) 2 "duplicate or conflicting")
+              (fx+ (expect-refusal rig "explicit target" nil (list "--target" "win64" "--file" f "--out-obj" o) 2 "--target is not accepted")
+                (expect-refusal rig "unknown option" nil (list "--file" f "--out-obj" o "--caps" "none") 2 "unsupported option: --caps")))))))))
+
+;; Failures of a step, and outputs that must not be replaced.
+(def- check-failures ((rig Rig)) -> i64 (!io !fs !exec !try)
+  (let ((f "T:/work/app.aln") (o "T:/work/keep.obj"))
+    (fx+ (expect-refusal rig "compiler status is kept" (list (cons "STUB_COMPILE_RC" "41")) (list "--file" f "--out-obj" o) 41 "")
+      (fx+ (expect-refusal rig "linker status is kept" (list (cons "STUB_LINK_RC" "42")) (list "--file" f "--link-exe" o) 42 "")
+        (fx+ (expect-refusal rig "compiler without output" (list (cons "STUB_COMPILE_RC" "none")) (list "--file" f "--out-obj" o) 1 "wrote no object")
+          (fx+ (expect-refusal rig "linker without output" (list (cons "STUB_LINK_RC" "none")) (list "--file" f "--link-exe" o) 1 "wrote no program")
+            (fx+ (expect-refusal rig "relative linker path" (list (cons "ALIEN_LINKER" "link.exe")) (list "--file" f "--link-exe" o) 1 "absolute path")
+              (fx+ (expect-refusal rig "no linker" (list (cons "ALIEN_LINKER" "")) (list "--file" f "--link-exe" o) 1 "no linker found")
+                (fx+ (expect-refusal rig "source under another spelling" nil (list "--file" f "--out-obj" "t:\\WORK\\APP.ALN") 1 "would overwrite an input")
+                  (fx+ (expect-refusal rig "imported module as output" nil (list "--file" "T:/work/uses.aln" "--out-obj" "T:/work/near.aln") 1 "would overwrite an input")
+                    (fx+ (check-installed rig)
+                      (fx+ (expect-refusal rig "device as output" nil (list "--file" f "--out-obj" "NUL") 1 "not an ordinary file path")
+                        (expect-refusal rig "missing module" nil (list "--file" "T:/work/bad.aln" "--out-obj" o) 1 "module 'absent' not found")))))))))))))
+
+;; No file of the installed package can be replaced, whether it is part of the build or not. T:/current is a junction to the
+;; package, as the installer makes one, and T:/loose holds the same tools without a VERSION file.
+(def- check-installed ((rig Rig)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (rig-dir rig)) (inside "output is inside the Alien installation")
+         (j (shell rig "mklink /J T:\\current T:\\pkg && mkdir T:\\loose && copy T:\\pkg\\bin\\*.exe T:\\loose")) (sums (list "/bin/sh" "-c" "cd \"$1\" && find pkg loose -type f -exec cksum {} +" "_" dir))
+         (before (at (sh/exec-cmd sums "") 1)) (n (check-installed-files rig inside (list "T:/pkg/bin/alien-run.exe" "t:\\PKG\\bin\\Alien-Fmt.exe" "T:/pkg/bin/alien-compiler.exe" "T:/pkg/VERSION" "T:/pkg/lib/dep.aln"
+                                                         "T:/pkg/lib/new.obj" "T:/current/bin/alien-run.exe")))
+         (l (shell rig "T:\\loose\\alien.exe --file T:\\work\\plain.aln --lib-dir T:\\work --out-obj T:\\loose\\alien-run.exe")) (ok (shell rig "T:\\loose\\alien.exe --file T:\\work\\plain.aln --lib-dir T:\\work --out-obj T:\\loose\\mine.obj")))
+    (fx+ n
+      (fx+ (check "a tool beside a loose copy is not replaced" (and (fx= (at j 0) 0) (fx= (at l 0) 1) (s/contains (at l 2) "input or tool of this build")) (cat (out-of j) (out-of l)))
+        (fx+ (check "another file beside a loose copy is" (and (fx= (at ok 0) 0) (sh/file-p (cat dir "/loose/mine.obj"))) (out-of ok))
+          (let ((_u (if (sh/file-p (cat dir "/loose/mine.obj")) (sys-unlink (cat dir "/loose/mine.obj")) nil)))
+            (check "the installed files are unchanged" (equal (at (sh/exec-cmd sums "") 1) before) "checksums differ")))))))
+(def- check-installed-files ((rig Rig) (want str) (outs (list str))) -> i64 (!io !fs !exec !try)
+  (if (null outs) 0
+    (fx+ (expect-refusal rig (cat "installed file as output: " (car outs)) nil (list "--file" "T:/work/app.aln" "--out-obj" (car outs)) 1 want)
+      (check-installed-files rig want (cdr outs)))))
+
+;; Exact text of argument passing, both streams, stdin and the script's own status.
+(def- check-run ((rig Rig)) -> i64 (!io !fs !exec !try)
+  (let* ((args (list "-O2" "T:\\work\\app.aln" "a b" "" "q\"uote" "back\\" "\\\\\"" "--help" "\303\274n\303\257" "*" "--"))
+         (r (tool rig nil "alien-run" args "typed\n")) (h (tool rig nil "alien-run" (list "--help") ""))
+         (want "[a b]\n[]\n[q\"uote]\n[back\\]\n[\\\\\"]\n[--help]\n[\303\274n\303\257]\n[*]\n[--]\nin:typed\n"))
+    (fx+ (check "alien-run passes arguments, streams and status through"
+           (and (fx= (at r 0) 37) (equal (at r 1) want) (s/contains (at r 2) "on stderr") (equal (leftovers rig) "")) (cat (at r 1) (at r 2) (leftovers rig)))
+      (fx+ (check "alien-run --help" (and (fx= (at h 0) 0) (s/contains (at h 1) "Usage: alien-run")) (cat (at h 1) (at h 2)))
+        (let ((v (tool rig nil "alien" (list "--version") "")))
+          (check "alien --version prints the package tag" (and (fx= (at v 0) 0) (equal (at v 1) "alien v1.2.3-rc.4\n")) (cat (at v 1) (at v 2))))))))
+
+;; Formatter: check, rewrite, and the two files it must not replace.
+(def- check-fmt ((rig Rig)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (cat (rig-dir rig) "/work")) (raw "(def main () !io\n (print \"HI\")\n    0)\n") (nice "(def main () !io\n  (print \"HI\")\n  0)\n")
+         (f (cat dir "/f\303\274.aln")) (_w (list (write-file f raw) (write-file (cat dir "/one.aln") raw) (sh/hardlink (cat dir "/one.aln") (cat dir "/two.aln"))))
+         (a (tool rig nil "alien-fmt" (list "--check" "T:/work/f\303\274.aln") "")) (b (tool rig nil "alien-fmt" (list "-i" "T:\\work\\f\303\274.aln") ""))
+         (c (tool rig nil "alien-fmt" (list "-i" "T:/work/one.aln") "")))
+    (fx+ (check "alien-fmt --check reports a difference" (and (fx= (at a 0) 1) (s/contains (at a 1) "[DIFF]")) (cat (at a 1) (at a 2)))
+      (fx+ (check "alien-fmt -i rewrites in place" (and (fx= (at b 0) 0) (equal (read-file f) nice) (equal (leftovers rig) "")) (cat (at b 1) (at b 2)))
+        (check "alien-fmt -i keeps hard links" (and (fx= (at c 0) 1) (s/contains (at c 2) "multiple hard links") (equal (read-file (cat dir "/one.aln")) raw))
+          (cat (at c 1) (at c 2)))))))
+
+;; Refusals of alien-run before it starts a child.
+(def- check-run-errors ((rig Rig)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (cat (rig-dir rig) "/work")) (_w (list (write-file (cat dir "/main.aln") "(def main () -> i64 42)\n")
+                                                     (write-file (cat dir "/local.aln") "(def- xa-cli-main () -> i64 1)\n")
+                                                     (write-file (cat dir "/decl.aln") "(defstruct point x y)\n(def helper () 1)\n")))
+         (f (tool rig nil "alien-run" (list "T:/work/decl.aln") ""))
+         (a (tool rig nil "alien-run" (list "") "")) (b (tool rig nil "alien-run" (list "--" "") ""))
+         (c (tool rig nil "alien-run" (list "T:/work/main.aln") "")) (d (tool rig nil "alien-run" (list "T:/work/local.aln") ""))
+         (e (tool rig nil "alien" (list "") "")))
+    (fx+ (check "empty script name is a usage error"
+           (and (fx= (at a 0) 2) (s/contains (at a 2) "missing script") (fx= (at b 0) 2) (s/contains (at b 2) "missing script") (fx= (at e 0) 2))
+           (cat (at a 2) (at b 2) (at e 2)))
+      (fx+ (check "a script without xa-cli-main is refused"
+             (and (fx= (at c 0) 1) (s/contains (at c 2) "defines main but no xa-cli-main") (not (s/contains (at c 2) "--run main")) (equal (at c 3) ""))
+             (cat (str (at c 0)) (at c 2) (at c 3)))
+        (fx+ (check "a script of declarations is refused" (and (fx= (at f 0) 1) (s/contains (at f 2) "defines no xa-cli-main") (equal (at f 3) "")) (cat (str (at f 0)) (at f 2) (at f 3)))
+        (check "a script with a private xa-cli-main is refused" (and (fx= (at d 0) 1) (s/contains (at d 2) "def- or defun-local") (equal (at d 3) ""))
+          (cat (str (at d 0)) (at d 2) (at d 3))))))))
+
+;; Run one command line in cmd.exe, for its own working directory on each drive.
+(def- shell ((rig Rig) (line str)) (!fs-ro !exec)
+  (win rig (cons (cons "STUB_SRC" "T:\\bundle.aln") (stub-env)) (list "cmd" "/c" line) ""))
+
+;; Module that defines `where` with a text to look for in the bundle.
+(def- side-module ((path str) (text str)) -> any !fs
+  (write-file path (cat "(module side (export where) (def where () -> str \"" text "\"))\n")))
+
+;; Expect a command line to build from the module that holds `mark`.
+(def- expect-side ((rig Rig) (label str) (line str) (rc i64) (mark str)) -> i64 (!io !fs !exec !try)
+  (let* ((seen (cat (rig-dir rig) "/bundle.aln")) (_u (if (null (sys-lstat seen)) nil (sys-unlink seen))) (r (shell rig line))
+         (text (if (null (sys-lstat seen)) "" (read-file seen))))
+    (check label (and (fx= (at r 0) rc) (s/contains text mark) (equal (leftovers rig) "")) (cat (str (at r 0)) " " (out-of r) text))))
+
+;; Expect a command line to be refused before anything is compiled.
+(def- expect-stop ((rig Rig) (label str) (line str) (want str)) -> i64 (!io !fs !exec !try)
+  (let* ((log (cat (rig-dir rig) "/log.txt")) (_u (if (null (sys-lstat log)) nil (sys-unlink log))) (r (shell rig line)))
+    (check label (and (fx= (at r 0) 1) (s/contains (out-of r) want) (null (sys-lstat log))) (cat (str (at r 0)) " " (out-of r)))))
+
+;; Spellings that Windows and POSIX read differently. Drive U: is a second directory whose `side` module must never be used
+;; for a source on T:, and T:/work/junc is a junction.
+(def- check-paths ((rig Rig)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (rig-dir rig)) (u (cat dir "/../u")) (src "(import side :as s)\n(def xa-cli-main () -> i64 (len (s/where)))\n") (b "T:\\pkg\\bin\\")
+         (_d (list (sh/mkdir-p (cat u "/sub")) (sh/mkdir-p (cat dir "/work/real/sub")) (sh/mkdir-p (cat dir "/work/deep"))))
+         (_s (list (side-module (cat dir "/side.aln") "from drive T") (side-module (cat u "/side.aln") "from drive U")
+                   (side-module (cat dir "/work/real/sub/side.aln") "behind the junction") (side-module (cat dir "/work/deep/side.aln") "from deep")
+                   (write-file (cat dir "/root.aln") src) (write-file (cat dir "/work/deep/root.aln") src)
+                   (write-file (cat dir "/work/real/sub/root.aln") src) (write-file (cat dir "/work/lone.aln") src)))
+         (_l (sh/exec-cmd (list "ln" "-s" "--" (sh/realpath u) (cat (cdr (car (rig-env rig))) "/dosdevices/u:")) ""))
+         (j (shell rig "mklink /J T:\\work\\junc T:\\work\\real")) (o " --out-obj T:\\work\\side.obj"))
+    (if (not (fx= (at j 0) 0)) (check "junction for the path checks" nil (out-of j))
+      (fx+ (expect-side rig "a drive-relative source uses its own directory" (cat "U: && " b "alien.exe --file T:root.aln" o) 0 "from drive T")
+        (fx+ (expect-side rig "a drive-relative source follows the directory of its drive"
+               (cat "cd /d T:\\work\\deep && U: && " b "alien.exe --file T:root.aln" o) 0 "from deep")
+          (fx+ (expect-side rig "a source in the root of a drive" (cat "U: && " b "alien.exe --file T:\\root.aln" o) 0 "from drive T")
+            (fx+ (expect-side rig "a root as library directory, from inside a junction"
+                   (cat "cd /d T:\\work\\junc && " b "alien.exe --file T:\\work\\lone.aln --lib-dir T:\\" o) 0 "from drive T")
+              (fx+ (expect-side rig "a drive-relative library directory"
+                     (cat "cd /d T:\\work && U: && " b "alien.exe --file T:\\work\\lone.aln --lib-dir T:deep" o) 0 "from deep")
+                (fx+ (check-script-path rig (cat "U: && echo typed| " b "alien-run.exe T:root.aln"))
+                  (check-junctions rig (cat "U: && " b "alien.exe --file ") o))))))))))
+
+;; Paths of the shared lookup that lost their root. Wine offers no server here, so only the mapping is checked.
+(def- check-roots ((repo str) (lld str) (libs str) (rig Rig)) -> i64 (!io !fs !exec)
+  (let* ((names (list "T:" "T:/a" "//srv" "/srv" "/srv/share/a" "//srv/share/a"))
+         (_e (helper repo lld libs (rig-dir rig) "roots"
+               (cat (read-file (cat repo "/tools/cli/xa_windows_host.aln"))
+                    "\n(def- show ((xs (list str))) -> i64 !io (if (null xs) 0 (progn (print (xawh-lookup-path (car xs))) (show (cdr xs)))))\n"
+                    "(def xa-cli-main () -> i64 (!io !fs-ro) (show (cdr (sys-argv))) (print (null (xawh-lstat \"/srv\"))) 0)\n")))
+         (r (win rig nil (cons "T:/roots.exe" names) "")))
+    (check "the module lookup keeps drive and server roots" (equal (at r 1) "T:/\nT:/a\n//srv\n//srv\n//srv/share/a\n//srv/share/a\nt\n") (out-of r))))
+
+;; The script learns the same full path that its modules were found from.
+(def- check-script-path ((rig Rig) (line str)) -> i64 (!io !fs !exec !try)
+  (let ((r (shell rig line)))
+    (check "ALIEN_SCRIPT_PATH is the full path" (and (fx= (at r 0) 37) (s/contains (at r 2) "script:T:\\root.aln;")) (cat (str (at r 0)) (out-of r)))))
+
+;; No spelling gets past the check for linked directories.
+(def- check-junctions ((rig Rig) (cmd str) (o str)) -> i64 (!io !fs !exec !try)
+  (let ((want "Security error: refusing symlinked"))
+    (fx+ (expect-stop rig "a library directory behind a junction" (cat cmd "T:\\work\\lone.aln --lib-dir T:\\work\\junc\\sub" o) want)
+      (fx+ (expect-stop rig "a library directory behind a junction, with .." (cat cmd "T:\\work\\lone.aln --lib-dir T:/a/../../work/junc/sub" o) want)
+        (expect-stop rig "a source behind a junction, with .." (cat cmd "T:/a/../../work/junc/sub/root.aln" o) want)))))
+
+;; A link as destination is refused and stays, also when its target does not exist. Wine keeps a link under another name or as
+;; a link of this host, so a regular file with the name of the link means that it was replaced.
+(def- check-output-links ((rig Rig)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (cat (rig-dir rig) "/work")) (_w (write-file (cat dir "/there.obj") "old"))
+         (m (shell rig "mklink T:\\work\\live.obj T:\\work\\there.obj && mklink T:\\work\\dangling.obj T:\\work\\absent.obj")))
+    (if (not (fx= (at m 0) 0)) (check "links for the output checks" nil (out-of m))
+      (fx+ (check-output-link rig "live.obj") (check-output-link rig "dangling.obj")))))
+(def- check-output-link ((rig Rig) (name str)) -> i64 (!io !fs !exec !try)
+  (let* ((p (cat (rig-dir rig) "/work/" name)) (r (tool rig nil "alien" (list "--file" "T:/work/app.aln" "--out-obj" (cat "T:/work/" name)) "")))
+    (check (cat "a link as output is refused: " name)
+      (and (fx= (at r 0) 1) (s/contains (at r 2) "refusing to replace a link") (let ((st (sys-lstat p))) (or (null st) (fx= (fxand (nth 2 st) 61440) 40960)))
+           (null (sys-lstat (cat (rig-dir rig) "/work/absent.obj"))) (equal (at r 3) ""))
+      (cat (str (at r 0)) (at r 2) (at r 3)))))
+
+;; ReplaceFileW with the documented end states of its failures, chosen by FAULT: 1175 and 1176 change nothing, 1177 has moved
+;; the original to the backup name, `blocked` is 1177 while something else takes the free name, and `gone` leaves no original.
+(def- fault-src () -> str
+  (cat "(extern-c fault-set \"SetLastError\" ((code u32)) -> void)\n"
+       "(def- xawh-c-replace ((to int) (from int) (backup int) (flags i64) (x i64) (y i64)) -> i64 !ffi\n"
+       "  (let ((f (xawh-getenv \"FAULT\")))\n"
+       "    (cond ((or (equal f \"1177\") (equal f \"blocked\")) (xawh-c-move to backup 0)) ((equal f \"gone\") (xawh-c-delete to)) (t 0))\n"
+       "    (if (equal f \"blocked\") (xawh-c-mkdir to 0) 0)\n"
+       "    (fault-set (if (or (equal f \"1175\") (equal f \"1176\")) (string-to-number f) 1177))\n"
+       "    0))\n"))
+
+;; Build alien-fmt with that stand-in for ReplaceFileW.
+(def- faulty-fmt ((repo str) (lld str) (libs str) (tmp str)) -> str (!fs !exec)
+  (let* ((text (read-file (cat tmp "/host/src/alien-fmt.aln"))) (i (string-find text "(extern-c xawh-c-replace " 0)) (j (bytes-find-byte text i 10)))
+    (helper repo lld libs (cat tmp "/t") "faulty" (cat (sub text 0 i) (fault-src) (sub text (fx+ j 1) (len text))))))
+
+;; One failed replacement. Afterwards the original has its own name again, or `copy` in the stage directory holds `text` and the
+;; error says where that is.
+(def- check-fault ((rig Rig) (fault str) (code str) (copy str) (text str)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (cat (rig-dir rig) "/fault-" fault)) (f (cat dir "/a.aln")) (_m (sh/mkdir-p dir)) (_w (write-file f (fault-raw)))
+         (r (win rig (list (cons "FAULT" fault)) (list "T:/faulty.exe" "-i" (cat "T:/fault-" fault "/a.aln")) ""))
+         (left (s/trim (at (sh/exec-cmd (list "find" dir "-name" (if (equal copy "") "*.tmp" copy)) "") 1))) (said (s/contains (at r 2) "its copies are in T:/fault-"))
+         (ok (if (equal copy "") (and (not said) (equal (leftovers rig) "") (equal (read-file f) (fault-raw)))
+               (and said (not (equal left "")) (equal (read-file left) text)))))
+    (check (cat "alien-fmt -i keeps the source on error " fault) (and ok (fx= (at r 0) 1) (s/contains (at r 2) (cat "Windows error " code)))
+      (cat (str (at r 0)) (out-of r) left))))
+
+;; Source of the fault cases and its formatted text.
+(def- fault-raw () -> str "(def main () !io\n (print \"HI\")\n    0)\n")
+(def- fault-nice () -> str "(def main () !io\n  (print \"HI\")\n  0)\n")
+
+;; Every documented failure. The two that leave copies behind come last.
+(def- check-faults ((rig Rig)) -> i64 (!io !fs !exec !try)
+  (fx+ (check-fault rig "1175" "1175" "" "")
+    (fx+ (check-fault rig "1176" "1176" "" "")
+      (fx+ (check-fault rig "1177" "1177" "" "")
+        (fx+ (check-fault rig "blocked" "1177" "original.tmp" (fault-raw)) (check-fault rig "gone" "1177" "new.tmp" (fault-nice)))))))
+
+;; Set up a private Wine prefix with `dir` as drive T:, run every check and stop its server.
+(def- check-wine ((repo str) (tmp str) (wine str) (lld str) (libs str)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (cat tmp "/t")) (prefix (cat tmp "/prefix")) (_d (list (sh/mkdir-p dir) (sh/mkdir-p prefix)))
+         (rig (make-rig wine dir (list (cons "WINEPREFIX" prefix) (cons "WINEDEBUG" "-all")))) (server (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver")))
+    (unwind-protect (check-tools rig repo tmp lld libs)
+      (sh/exec-in-dir dir (rig-env rig) (list server "-k") ""))))
+
+;; Install the tools and run every check.
+(def- check-tools ((rig Rig) (repo str) (tmp str) (lld str) (libs str)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (rig-dir rig)) (prefix (cdr (car (rig-env rig)))) (boot (win rig nil (list "cmd" "/c" "exit 0") ""))
+         (err (install repo lld libs (cat tmp "/host") dir)))
+    (sh/exec-cmd (list "ln" "-s" "--" dir (cat prefix "/dosdevices/t:")) "")
+    (write-file (cat dir "/work/bad.aln") "(import absent)\n(def xa-cli-main () -> i64 0)\n")
+    (write-file (cat dir "/work/plain.aln") "(def xa-cli-main () -> i64 0)\n")
+    (write-file (cat dir "/work/near.aln") "(module near (export one) (def one () -> i64 1))\n")
+    (write-file (cat dir "/work/uses.aln") "(import near :as n)\n(def xa-cli-main () -> i64 (n/one))\n")
+    (if (not (and (fx= (at boot 0) 0) (equal err "")))
+      (check "Wine setup" nil (cat (out-of boot) err))
+      (fx+ (check-builds rig) (fx+ (check-usage-errors rig) (fx+ (check-failures rig) (fx+ (check-run rig)
+        (fx+ (check-run-errors rig) (fx+ (check-paths rig) (fx+ (check-roots repo lld libs rig) (fx+ (check-output-links rig) (fx+ (check-fmt rig)
+          (progn (faulty-fmt repo lld libs tmp) (check-faults rig))))))))))))))
+
+;; Reason to skip the Wine part, or "".
+(def- wine-gap ((wine str) (lld str) (libs str)) -> str !fs-ro
+  (cond
+    ((not (sh/exec-p wine)) "wine not found (set ALIEN_WINE)")
+    ((not (sh/exec-p lld)) "lld-link not found (set ALIEN_LLD_LINK)")
+    ((not (sh/file-p (cat libs "/kernel32.lib"))) "kernel32.lib not found (set ALIEN_WIN_LIBS)")
+    (t "")))
+
+;; Run every check in a private directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((repo (sh/getenv-or "ALIEN_REPO" (sh/cwd))) (wine (sh/getenv-or "ALIEN_WINE" (or (sh/which "wine") "")))
+         (lld (sh/getenv-or "ALIEN_LLD_LINK" (or (sh/which "lld-link") ""))) (libs (sh/getenv-or "ALIEN_WIN_LIBS" "")) (gap (wine-gap wine lld libs)))
+    (sh/with-temp-dir "alien-win64-host"
+      (lambda ((tmp str))
+        (let* ((n (fx+ (check-build repo tmp) (check-refusals repo tmp))) (m (if (equal gap "") (check-wine repo tmp wine lld libs) 0)))
+          (if (equal gap "") nil (print (cat "  [SKIP] native Windows tools under Wine: " gap)))
+          (print (cat (if (fx> (fx+ n m) 0) "FAILED" (if (equal gap "") "PASSED" "PASSED-WITH-SKIPS")) " win64_native_host_test"))
+          (if (fx> (fx+ n m) 0) 1 0))))))

@@ -1,0 +1,70 @@
+;;; tools/cli/xa_windows_builder.aln -- optimize a very large module in parts
+;;; The whole-module passes keep several versions of every function alive. For the Windows compiler (about 46000 functions
+;;; in one object) that exceeds the 8 GiB heap limit. tools/scripts/prepare_windows_host.aln therefore builds one temporary
+;;; Linux compiler: a copy of build/xa_compiler_all.aln with this file appended and its single call of
+;;; xa-air-opt-hl-fns-opts-on-sb-ipa on a whole module sent to xawb-hl-parts. Only alien-compiler.obj is compiled with it.
+;;; The shipped compilers do not contain this file.
+;; watch: xa-air-opt-compile-hmod-core d81eccd68883215a
+;; watch: xa-air-opt-hl-fns-opts-on-sb-ipa b80059c945e9da35
+;; watch: xa-air-ptw-post-fns-data-opts-ipa 8dda82a1aea5242c
+;; The functions below get all functions of a part and run at -Os. A new pass that looks at several functions starts in one
+;; of them, so check it against xawb-hl-parts before copying a new digest.
+;; watch: xa-air-opt-par-any-loop-opt-p f68c59b552953094
+;; watch: xa-air-wproof-certify-fns-opt d69662f0c5ff50f7
+;; watch: xa-air-wproof-certify-core e9263338a296b747
+;; watch: xa-air-u64-rcc-attach-dk aa4bb291aa71881a
+;; watch: xa-air-u64r-mod-scan 20967cff5e224ec6
+;; watch: xa-air-opt-hl-fns-loop-sb ba927e14d85884ca
+;; watch: xa-air-opt-hl-par-chunk 38896d78fdc7129f
+;; watch: xa-air-wproof-l-check-pre-ipa aaba00984bc0ed9b
+;; watch: xa-air-ptw-post-fns-ro-core b7bb4793b186a3e7
+;; watch: xa-air-pwf-ro-fns 4e8a10fee040c75c
+;; watch: xa-air-pwf-ro2-fns 6c64013e053572a1
+;; watch: xa-air-opt-l-inline-straight-mod-on c8465dc2363f7b92
+;; watch: xa-on-sl-iter 5ff6eaa333b14eca
+;; watch: xa-air-opt-l-sl-pre-uiv 6a0357b8a873a37b
+;; watch: xa-air-opt-l-sl-post-alg 89b069429bd94ec4
+;; watch: xa-air-opt-r2-post-mod-data-on 1ad0cc488553796d
+;; watch: xa-air-opt-r2-post-mod-data-cw-on 28633c596c56bffb
+;; watch: xa-air-opt-outer-avx2-hoist-mod a86c7eab1dd40fa4
+;; watch: xa-ovh-mod-loop 9c7692358de81dd9
+;; watch: xa-air-opt-lv-tile-rep-fns 7c284da335bf9ab2
+;; watch: xa-air-opt-r4-unbox-fix-param-fns 986766aa180a2926
+
+;; Functions per part. A module below 16 parts takes the ordinary path. The package build changes this value for tests.
+(def- xawb-part-size () -> i64 2048)
+
+;; Function without its `"mod-local"` tag. A pass that sees one part must not assume that it sees every caller, and the tag
+;; only permits that assumption. A `"closed-world"` worker changes its calling convention with all of its callers, so it
+;; cannot be handled in parts at all.
+(def- xawb-open-fn (fn)
+  (let ((at (xa-air-fn-attrs fn)))
+    (cond
+      ((xa-air-v-has-attr-p at "closed-world") (error (cat "Windows builder: closed-world function " (str (xa-air-fn-name fn)))))
+      ((not (xa-air-v-has-attr-p at "mod-local")) fn)
+      (t (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+           (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-opt-attrs-del at "mod-local"))))))
+
+;; Take up to n functions: (reversed part . rest).
+(def- xawb-take (fns (n i64) acc)
+  (if (or (null fns) (fx<= n 0)) (cons acc fns) (xawb-take (cdr fns) (fx- n 1) (cons (xawb-open-fn (car fns)) acc))))
+
+;; Optimize one part after another without interprocedural facts, in module order. Only finished functions outlive a part.
+(def- xawb-parts-loop (fns data-kinds mod-data no-sb2-p no-l-inl-p o2-opt acc)
+  (if (null fns) (reverse acc)
+    (let ((p (xawb-take fns (xawb-part-size) nil)))
+      (xawb-parts-loop (cdr p) data-kinds mod-data no-sb2-p no-l-inl-p o2-opt
+        (xa-rev-prepend (xa-air-opt-hl-fns-opts-on-sb-ipa (reverse (car p)) data-kinds mod-data 24 2000 nil no-sb2-p no-l-inl-p t o2-opt) acc)))))
+
+;; Stand-in for the whole-module call, with the same parameters. At -Os only three steps look beyond one function, and each
+;; is sound without seeing every caller: read-only summaries reject unknown callees, a witness twin serves only the calls that
+;; were rewritten to it, and straight-line inlining copies a visible body. The -O1 and -O2 module passes are not reviewed for
+;; this, so they are refused.
+(def- xawb-hl-parts (fns data-kinds mod-data (min-n i64) (min-w i64) on-p no-sb2-p no-l-inl-p no-ipa-p o2-opt)
+  (cond
+    ((or on-p (fx< (xa-list-len fns) (fx* 16 (xawb-part-size))))
+     (xa-air-opt-hl-fns-opts-on-sb-ipa fns data-kinds mod-data min-n min-w on-p no-sb2-p no-l-inl-p no-ipa-p o2-opt))
+    ((not (eq o2-opt 'os))
+     (error "Windows builder: a module this large needs -Os"))
+    (t
+     (xawb-parts-loop fns data-kinds mod-data no-sb2-p no-l-inl-p o2-opt nil))))

@@ -20,6 +20,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `-Os`, and `-O2` on every target, instead of calling the generic conversion that links the string-to-number parser.
   String, BigInt, mixed and unproven slots keep the full conversion. The AlienBrowser cold web module no longer links
   the parser or the generic `+`, `-` and `*` helpers.
+- `alien-run` also refuses scripts that hold only `defstruct`, `newtype`, `trait` or `impl` declarations and helper functions.
+  They exited 0 without running anything.
+- **Native Windows x64 tools:** `make windows-host` cross-builds `alien.exe`, `alien-run.exe`, `alien-fmt.exe` and
+  `alien-compiler.exe`. They have run only under Wine 11.22. There the native compiler wrote the same objects as the cross
+  compiler for 1,713 of 2,050 library modules and refused 336 whose macros it cannot evaluate. No package is
+  published yet. See the [host guide](multi-target.md#native-windows-x64-host-build).
 - AArch64 ELF objects now enforce cross-module Typed Alien-S signatures with a real unreachable `JUMP26` branch in
   each calling leaf, matching Mach-O, because older LLD releases discard `R_AARCH64_NONE` and would link a mismatched
   slice. The compiler also got slightly smaller, while its multi-target checks now track the current SHA probe,
