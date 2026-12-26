@@ -10,11 +10,12 @@
   (import lz4 :as lz4)
   (import zstd :as zstd)
   (export Frame EndOfStream Framed read-frame block-frame Dicts empty-dicts dict-fields value-field
-          load-batch load-batch-structural load-dictionary
+          load-batch load-batch-structural load-batch-mode load-dictionary
           Job make-job job-src job-cost run-job run-jobs run-jobs-detached plan-batch plan-dictionary
+          sort-w-desc sat-add-fx
           validate-array validate-array-nodict validate-array-structural validate-array-structural-nodict
           validate-array-full validate-array-full-nodict validate-tree validate-tree-full
-          validate-batches-parallel validate-batches-parallel-full
+          validate-batches-parallel validate-batches-parallel-full validate-batches-parallel-post
           DictSeen dict-total dict-chunks-sum dict-cache-check dict-cache-update
           same-array-schema? dict-chunks-schema-ok? schema-totals bitmap-bytes bit-set? index-at offset-at buf-ok?)
   (import macros :only (let-result))
@@ -99,48 +100,93 @@
               ((or (not (fx= hi 0)) (fx> lo 67108864) (fx> (fx- n 8) 67108864)) -1)
               (t lo)))))
 
-  ;; Scans RFC 8878 ZSTD block headers from bp to end (capped at 4096 blocks to bound crafted 0-byte-block inputs):
-  ;; returns block count (>= 1) when every block is a Raw_Block (btype == 0) bounded by bmax and limit, ending cleanly
-  ;; at end with total output matching both decl (if present) and limit; else -1.
-  (def- zstd-raw-scan ((s str) (bp i64) (end i64) (bmax i64) (limit i64) (decl i64) (acc i64) (cnt i64)) -> i64
-    (if (or (fx>= cnt 4096) (fx> (fx+ bp 3) end)) -1
+  ;; Walks RFC 8878 3-byte block headers from bp to end (with trailing ck checksum bytes) BEFORE any allocation:
+  ;; mode 0 = all Raw_Blocks (< 4096), 1 = Raw/RLE only, 2 = has Compressed block.
+  ;; Returns 2 (1 Raw_Block), 3 (2..4095 Raw_Blocks), 1 (valid single frame), 0 (trailing bytes), or -1 (invalid).
+  (def- zstd-blocks-precheck ((s str) (bp i64) (end i64) (bmax i64) (cmax i64) (ck i64)
+                              (lim i64) (acc i64) (mode i64) (cnt i64)) -> i64
+    (if (fx> (fx+ bp 3) end) -1
       (let* ((bh (fxor (byte s bp) (fxor (fxshl (byte s (fx+ bp 1)) 8) (fxshl (byte s (fx+ bp 2)) 16))))
-             (last (fxand bh 1)) (btype (fxand (fxshr bh 1) 3)) (bsize (fxshr bh 3))
-             (q (fx+ bp 3)) (be (fx+ q bsize)))
-        (if (or (not (fx= btype 0)) (fx> bsize bmax) (fx> bsize (fx- end q)) (fx> bsize (fx- limit acc)))
+             (last (fxand bh 1)) (kind (fxand (fxshr bh 1) 3)) (n (fxshr bh 3)) (q (fx+ bp 3)))
+        (cond
+          ((fx= kind 3) -1)
+          ((fx= kind 2)
+           (let ((be (fx+ q n)))
+             (cond
+               ((or (fx= n 0) (fx> n cmax) (fx> n (fx- end q)) (fx> ck (fx- end be))) -1)
+               ((fx= last 1) (let ((fe (fx+ be ck))) (cond ((fx= fe end) 1) ((fx< fe end) 0) (t -1))))
+               (t (zstd-blocks-precheck s be end bmax cmax ck lim acc 2 (fx+ cnt 1))))))
+          (t
+           (let* ((in-n (if (fx= kind 1) 1 n)) (be (fx+ q in-n))
+                  (m1 (cond ((fx= mode 2) 2) ((or (fx= kind 1) (fx>= cnt 4095)) 1) (t mode))))
+             (if (or (fx> n bmax) (fx> in-n (fx- end q)) (fx> ck (fx- end be)) (fx> n (fx- lim acc))) -1
+               (let ((acc2 (fx+ acc n)) (cnt2 (fx+ cnt 1)))
+                 (if (fx= last 1)
+                   (let ((fe (fx+ be ck)))
+                     (cond ((fx> fe end) -1)
+                           ((fx< fe end) 0)
+                           ((and (fx< m1 2) (not (fx= acc2 lim))) -1)
+                           ((fx= m1 0) (if (fx= cnt2 1) 2 3))
+                           (t 1)))
+                   (zstd-blocks-precheck s be end bmax cmax ck lim acc2 m1 cnt2))))))))))
+
+  ;; Unified allocation-free RFC 8878 ZSTD frame header + 3-byte block-header pre-validator BEFORE any allocation:
+  ;; raw-only? t returns (bp << 1) | (1 if 1 Raw_Block else 0) for no-checksum/no-dict all-raw frames or -1;
+  ;; raw-only? nil returns 1 (valid single frame matching lim, window <= 128 MiB, ratio <= 32,768x), 0 (skippable /
+  ;; trailing bytes needing fallback), or -1 (guaranteed invalid magic, flags, reserved block, truncated, or bomb).
+  (def- zstd-scan-frame ((s str) (pos i64) (end i64) (lim i64) (raw-only? bool)) -> i64
+    (if (or (fx< pos 0) (fx> end (len s)) (fx< (fx- end pos) 4) (fx< lim 0) (fx> lim 67108864))
+      -1
+      (let ((clen (fx- end pos)))
+        (if (fx> lim (fxshl clen 15))
           -1
-          (let ((acc2 (fx+ acc bsize)) (cnt2 (fx+ cnt 1)))
-            (if (fx= last 1)
-              (if (and (fx= be end) (or (fx< decl 0) (fx= acc2 decl)) (fx= acc2 limit)) cnt2 -1)
-              (zstd-raw-scan s be end bmax limit decl acc2 cnt2)))))))
+          (let ((magic (bytes-u32-at s pos)))
+            (cond
+              ((and (not raw-only?) (fx= (fxand magic 4294967280) 407710288))
+               (if (or (fx< clen 8) (fx> (bytes-u32-at s (fx+ pos 4)) (fx- clen 8))) -1 0))
+              ((or (not (fx= magic 4247762216)) (fx< clen (if raw-only? 8 5))) -1)
+              (t
+               (let ((fhd (byte s (fx+ pos 4))))
+                 (if (not (fx= (fxand fhd (if raw-only? 31 11)) 0))
+                   -1
+                   (let* ((ck (if (fx> (fxand fhd 4) 0) 4 0))
+                          (one (fx> (fxand fhd 32) 0))
+                          (sc (fxshr fhd 6))
+                          (fs (if (fx= sc 0) (if one 1 0) (fxshl 1 sc)))
+                          (r (fx+ pos (if one 5 6)))
+                          (bp (fx+ r fs)))
+                     (if (fx> (fx+ bp (fx+ 3 ck)) end)
+                       -1
+                       (let ((decl (cond ((fx= fs 0) -1)
+                                         ((fx= fs 1) (byte s r))
+                                         ((fx= fs 2) (fx+ (bytes-u16-at s r) 256))
+                                         ((fx= fs 4) (bytes-u32-at s r))
+                                         ((fx= (bytes-u32-at s (fx+ r 4)) 0) (bytes-u32-at s r))
+                                         (t -2))))
+                         (if (or (fx= decl -2) (and (fx>= decl 0) (if raw-only? (not (fx= decl lim)) (fx> decl lim))))
+                           -1
+                           (let ((win (if one decl
+                                        (let* ((wd (byte s (fx+ pos 5))) (exp (fxshr wd 3)))
+                                          (if (fx> exp 17) 134217729
+                                            (let ((base (fxshl 1 (fx+ 10 exp))))
+                                              (fx+ base (fx* (fxshr base 3) (fxand wd 7)))))))))
+                             (if (fx> win 134217728)
+                               -1
+                               (let* ((bmax (if (fx< win 131072) win 131072))
+                                      (cmax (if (or raw-only? one) 131072 bmax))
+                                      (bst (zstd-blocks-precheck s bp end bmax cmax ck (if (fx>= decl 0) decl lim) 0 0 0)))
+                                 (cond
+                                   (raw-only?
+                                    (if (fx< bst 2) -1 (fxor (fxshl bp 1) (if (fx= bst 2) 1 0))))
+                                   ((fx< bst 0) -1)
+                                   ((fx= bst 0) 0)
+                                   ((and (fx>= decl 0) (fx< decl lim)) -1)
+                                   (t 1))))))))))))))))))
 
   ;; Validates whether s[pos..end) is a single no-checksum, no-dictionary RFC 8878 ZSTD frame of Raw_Blocks totaling
   ;; exactly limit: returns (bp << 1) | (1 if block-count == 1 else 0), or -1 on mismatch.
   (def- zstd-raw-span ((s str) (pos i64) (end i64) (limit i64)) -> i64
-    (if (or (fx< pos 0) (fx> end (len s)) (fx< (fx- end pos) 8)
-            (fx< limit 0) (fx> limit 67108864) (not (fx= (bytes-u32-at s pos) 4247762216)))
-      -1
-      (let ((fhd (byte s (fx+ pos 4))))
-        (if (not (fx= (fxand fhd 31) 0)) -1
-          (let* ((one (fx> (fxand fhd 32) 0)) (sc (fxshr fhd 6))
-                 (fs (if (fx= sc 0) (if one 1 0) (fxshl 1 sc)))
-                 (r (fx+ pos (if one 5 6))) (bp (fx+ r fs)))
-            (if (fx> (fx+ bp 3) end) -1
-              (let ((decl (cond ((fx= fs 0) -1)
-                                ((fx= fs 1) (byte s r))
-                                ((fx= fs 2) (fx+ (bytes-u16-at s r) 256))
-                                ((fx= fs 4) (bytes-u32-at s r))
-                                ((fx= (bytes-u32-at s (fx+ r 4)) 0) (bytes-u32-at s r))
-                                (t -2))))
-                (if (or (fx= decl -2) (and (fx>= decl 0) (fx> decl limit))) -1
-                  (let ((win (if one decl
-                               (let* ((wd (byte s (fx+ pos 5))) (exp (fxshr wd 3)))
-                                 (if (fx> exp 17) 134217729
-                                   (let ((base (fxshl 1 (fx+ 10 exp))))
-                                     (fx+ base (fx* (fxshr base 3) (fxand wd 7)))))))))
-                    (if (fx> win 134217728) -1
-                      (let ((cnt (zstd-raw-scan s bp end (if (or one (fx>= win 131072)) 131072 win) limit decl 0 0)))
-                        (if (fx< cnt 1) -1 (fxor (fxshl bp 1) (if (fx= cnt 1) 1 0))))))))))))))
+    (zstd-scan-frame s pos end limit t))
 
   ;; Copies every Raw_Block of a validated all-raw ZSTD frame from s[bp..) into !strbuf sb via strbuf-push-slice!.
   (def- copy-zstd-raw-sb! ((s str) (bp i64) (sb !strbuf)) -> !strbuf
@@ -194,35 +240,69 @@
   (def- raw-job? ((j Job) (cost i64)) -> bool
     (and (fx= cost 0) (job-bounds-ok? j) (fx= (bytes-u32-at (job-src j) (job-pos j)) 4294967295)))
 
+  ;; Saturating 61-bit fixnum addition (clamped at 2^60 - 1) so LPT weight/load sums never wrap.
+  (def sat-add-fx ((a i64) (b i64)) -> i64
+    (cond ((fx<= b 0) a)
+          ((fx> b (fx- 1152921504606846975 a)) 1152921504606846975)
+          (t (fx+ a b))))
+
   ;; O(1) estimated work weight of a decompression job (cls: 0 compressed, 1 raw-blocks, -1 unsplit mixed).
   ;; For ZSTD compressed buffers, Huffman+FSE work scales with uncompressed size plus expansion work (cost + max(0, cost-n)),
   ;; placing high-ratio multi-MiB string columns ahead of lower-ratio numeric columns for optimal LPT load balance.
   (def- job-weight ((j Job) (cls i64)) -> i64
-    (let ((cost (job-cost j)) (n (job-len j)))
+    (let ((cost (job-cost j))
+          (n (job-len j)))
       (cond
+        ((fx<= cost 0) (if (fx> n 8) (fx- n 8) 0))
         ((fx= cls 1) cost)
         ((fx= (job-codec j) 0) (if (fx= cls 0) (fx+ cost (fxshr cost 1)) cost))
         (t (let ((w (fx+ cost (if (fx> cost n) (fx- cost n) 0))))
              (if (fx= cls 0) (fxshl w 2) w))))))
 
-  ;; Insertion-sorts (idx . job) pairs descending by O(1) work weight (only called when len <= 512).
-  (def- insert-lpt ((item (pair i64 Job)) (wt i64) (cls i64) (xs (list (pair i64 Job))) (acc (list (pair i64 Job))))
-    -> (list (pair i64 Job))
-    (if (null xs) (rev-pairs nil (cons item acc))
-      (let* ((h (car xs)) (hw (job-weight (cdr h) cls)))
-        (if (fx>= wt hw)
-          (rev-pairs (cons item xs) acc)
-          (insert-lpt item wt cls (cdr xs) (cons h acc))))))
-
   ;; Prepends rev onto tail in O(len(rev)) time and O(1) stack.
-  (def- rev-pairs ((tail (list (pair i64 Job))) (rev (list (pair i64 Job)))) -> (list (pair i64 Job))
-    (if (null rev) tail (rev-pairs (cons (car rev) tail) (cdr rev))))
+  (def- (rev-onto-p a) ((tail (list a)) (rev (list a))) -> (list a)
+    (if (null rev) tail (rev-onto-p (cons (car rev) tail) (cdr rev))))
 
-  ;; Sorts (idx . job) pairs descending by O(1) work estimate (LPT) in O(1) stack (callers bound n <= 512).
-  (def- sort-lpt ((xs (list (pair i64 Job))) (cls i64) (sorted (list (pair i64 Job)))) -> (list (pair i64 Job))
-    (if (null xs) sorted
-      (let ((it (car xs)))
-        (sort-lpt (cdr xs) cls (insert-lpt it (job-weight (cdr it) cls) cls sorted nil)))))
+  ;; Merges two descending (weight . item) runs stably in O(N).
+  (def- (merge-w-desc a) ((x (list (pair i64 a))) (y (list (pair i64 a))) (acc (list (pair i64 a)))) -> (list (pair i64 a))
+    (cond
+      ((null x) (rev-onto-p y acc))
+      ((null y) (rev-onto-p x acc))
+      ((fx>= (car (car x)) (car (car y))) (merge-w-desc (cdr x) y (cons (car x) acc)))
+      (t (merge-w-desc x (cdr y) (cons (car y) acc)))))
+
+  ;; Pairwise merge pass for bottom-up tail-recursive merge sort of weighted runs.
+  (def- (merge-w-pass a) ((runs (list (list (pair i64 a)))) (acc (list (list (pair i64 a))))) -> (list (list (pair i64 a)))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-w-pass (cdr (cdr runs)) (cons (merge-w-desc (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Reduces weighted run list until one descending sorted list remains.
+  (def- (merge-w-all a) ((runs (list (list (pair i64 a))))) -> (list (pair i64 a))
+    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (merge-w-all (merge-w-pass runs nil)))))
+
+  ;; Wraps each (weight . item) into a singleton run.
+  (def- (w-runs a) ((xs (list (pair i64 a))) (acc (list (list (pair i64 a))))) -> (list (list (pair i64 a)))
+    (if (null xs) acc (w-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Strips weight tags from a sorted (weight . item) list in O(N).
+  (def- (untag-w a) ((xs (list (pair i64 a))) (acc (list a))) -> (list a)
+    (if (null xs) (rev-onto-p nil acc) (untag-w (cdr xs) (cons (cdr (car xs)) acc))))
+
+  ;; Sorts (weight . item) pairs descending stably by i64 weight in O(N log N) time and O(1) stack (zero funcall).
+  (def (sort-w-desc a) ((xs (list (pair i64 a)))) -> (list a)
+    (untag-w (merge-w-all (w-runs xs nil)) nil))
+
+  ;; Tags (idx . Job) pairs with their O(1) work weight for LPT sorting.
+  (def- tag-job-w ((xs (list (pair i64 Job))) (cls i64) (acc (list (pair i64 (pair i64 Job)))))
+    -> (list (pair i64 (pair i64 Job)))
+    (if (null xs) (rev-onto-p nil acc)
+      (let ((it (car xs))) (tag-job-w (cdr xs) cls (cons (cons (job-weight (cdr it) cls) it) acc)))))
+
+  ;; Sorts (idx . job) pairs descending by O(1) work estimate (LPT) in O(N log N) time and O(1) stack.
+  (def- sort-lpt ((xs (list (pair i64 Job))) (cls i64)) -> (list (pair i64 Job))
+    (sort-w-desc (tag-job-w xs cls nil)))
 
   ;; Decodes one compressed buffer like run-job, detaching any zero-copy slice of (job-src j) into an independent
   ;; exact-length string (or m/empty-buf for 0-byte payloads) so temporary read chunks are never retained.
@@ -238,55 +318,68 @@
                (r/Ok (m/make-buf (sub (m/buf-src b) o (fx+ o ln)) 0 ln)))))
          (r/Ok b)))))
 
-  ;; Resolves raw (-1), single-raw-block LZ4/ZSTD, and invalid jobs directly on the main thread when detach? is nil
-  ;; (preventing pmap-vec from snapshotting the entire source file per raw buffer); when detach? is true, 0-byte
-  ;; slices resolve to m/empty-buf at zero allocation while non-empty slices join act for parallel worker detachment.
+  ;; Decodes one job, optionally detaching zero-copy slices of job-src.
+  (def- run-job-opt ((j Job) (detach? bool)) -> (r/Result m/Buf str)
+    (if detach? (run-job-detached j) (run-job j)))
+
+  ;; Allocation-free RFC 8878 ZSTD frame + block-header pre-validator BEFORE any worker slab allocation.
+  (def- zstd-frame-precheck ((s str) (pos i64) (end i64) (lim i64)) -> i64
+    (zstd-scan-frame s pos end lim nil))
+
+  ;; Resolves raw (-1), single-raw-block LZ4/ZSTD, and tiny guaranteed-invalid header jobs directly on the main thread;
+  ;; collects larger (> 1 KiB) guaranteed-invalid header jobs into bad so they reject in parallel without poisoning valid
+  ;; buckets or allocating worker decode slabs. Tracks compressed abytes and pre-validated uncompressed obytes.
   (def- split-jobs ((js (vec Job)) (i i64) (n i64) (detach? bool) (out (!vec (r/Result m/Buf str)))
-                    (act (list (pair i64 Job))) (acnt i64) (abytes i64))
-    -> (tuple (vec (r/Result m/Buf str)) (list (pair i64 Job)) i64 i64)
-    (if (fx>= i n) (vec out (reverse act) acnt abytes)
-      (let* ((j (at js i)) (cost (job-cost j)))
+                    (act (list (pair i64 Job))) (acnt i64) (abytes i64) (obytes i64) (bad (list i64)))
+    -> (tuple (vec (r/Result m/Buf str)) (list (pair i64 Job)) i64 i64 i64 (list i64))
+    (if (fx>= i n) (vec out (reverse act) acnt abytes obytes bad)
+      (let* ((j (at js i)) (cost (job-cost j)) (i1 (fx+ i 1)))
         (if (fx< cost 0)
-          (split-jobs js (fx+ i 1) n detach? (vec-set out i (r/Err "arrow: invalid compressed buffer length prefix")) act acnt abytes)
-          (let* ((s (job-src j)) (p (job-pos j)) (jn (job-len j)) (p8 (fx+ p 8)) (pe (fx+ p jn)))
-            (if (raw-job? j cost)
-              (let ((rlen (fx- jn 8)))
+          (split-jobs js i1 n detach? (vec-set out i (r/Err "arrow: invalid compressed buffer length prefix")) act acnt abytes obytes bad)
+          (let* ((s (job-src j)) (p (job-pos j)) (jn (job-len j)) (p8 (fx+ p 8)) (pe (fx+ p jn))
+                 (raw? (raw-job? j cost))
+                 (c (job-codec j))
+                 (off (cond
+                        (raw? p8)
+                        ((fx= c 0)
+                         (bind ((rq i64) (rn i64)) (z4/raw-frame-span s p8 pe cost)
+                           (if (and (fx>= rq 0) (fx= rn cost)) rq -1)))
+                        ((fx= c 1)
+                         (let ((sp (zstd-raw-span s p8 pe cost)))
+                           (if (and (fx>= sp 0) (fx= (fxand sp 1) 1)) (fx+ (fxshr sp 1) 3) -1)))
+                        (t -1)))
+                 (dlen (if raw? (fx- jn 8) cost)))
+            (if (fx>= off 0)
+              (cond
+                ((not detach?)
+                 (split-jobs js i1 n detach? (vec-set out i (r/Ok (m/make-buf s off dlen))) act acnt abytes obytes bad))
+                ((fx= dlen 0)
+                 (split-jobs js i1 n detach? (vec-set out i (r/Ok (m/empty-buf))) act acnt abytes obytes bad))
+                (t (split-jobs js i1 n detach? out (cons (cons i j) act) (fx+ acnt 1)
+                               (sat-add-fx abytes jn) (sat-add-fx obytes (if (fx> dlen jn) dlen jn)) bad)))
+              (let ((pre (cond ((fx= c 0) (z4/lz4-frame-precheck s p8 pe cost))
+                               ((fx= c 1) (zstd-frame-precheck s p8 pe cost))
+                               (t 0))))
                 (cond
-                  ((not detach?)
-                   (split-jobs js (fx+ i 1) n detach? (vec-set out i (r/Ok (m/make-buf s p8 rlen))) act acnt abytes))
-                  ((fx= rlen 0)
-                   (split-jobs js (fx+ i 1) n detach? (vec-set out i (r/Ok (m/empty-buf))) act acnt abytes))
-                  (t (split-jobs js (fx+ i 1) n detach? out (cons (cons i j) act) (fx+ acnt 1) (fx+ abytes jn)))))
-              (let* ((c (job-codec j))
-                     (off (cond
-                            ((fx= c 0)
-                             (bind ((rq i64) (rn i64)) (z4/raw-frame-span s p8 pe cost)
-                               (if (and (fx>= rq 0) (fx= rn cost)) rq -1)))
-                            ((fx= c 1)
-                             (let ((sp (zstd-raw-span s p8 pe cost)))
-                               (if (and (fx>= sp 0) (fx= (fxand sp 1) 1)) (fx+ (fxshr sp 1) 3) -1)))
-                            (t -1))))
-                (cond
-                  ((and (fx>= off 0) (not detach?))
-                   (split-jobs js (fx+ i 1) n detach? (vec-set out i (r/Ok (m/make-buf s off cost))) act acnt abytes))
-                  ((and (fx>= off 0) (fx= cost 0))
-                   (split-jobs js (fx+ i 1) n detach? (vec-set out i (r/Ok (m/empty-buf))) act acnt abytes))
-                  (t (split-jobs js (fx+ i 1) n detach? out (cons (cons i j) act) (fx+ acnt 1) (fx+ abytes jn)))))))))))
+                  ((and (fx< pre 0) (fx<= jn 1024))
+                   (split-jobs js i1 n detach?
+                               (vec-set out i (run-job-opt j detach?)) act acnt abytes obytes bad))
+                  ((fx< pre 0)
+                   (split-jobs js i1 n detach? out act acnt abytes obytes (cons i bad)))
+                  (t
+                   (let ((out-sz (if (fx> cost jn) cost jn)))
+                     (split-jobs js i1 n detach? out (cons (cons i j) act) (fx+ acnt 1)
+                                 (sat-add-fx abytes jn)
+                                 (if (fx= pre 1) (sat-add-fx obytes out-sz) obytes) bad)))))))))))
 
-  ;; Extracts jobs from (idx . job) list into a flat vector.
-  (def- active-job-vec ((xs (list (pair i64 Job))) (i i64) (out (!vec Job))) -> (vec Job)
-    (if (null xs) out (active-job-vec (cdr xs) (fx+ i 1) (vec-set out i (cdr (car xs))))))
-
-  ;; Scatters parallel decompression results back into original job slots.
-  (def- scatter-job-res ((xs (list (pair i64 Job))) (rs (vec (r/Result m/Buf str))) (k i64)
-                         (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
-    (if (null xs) out (scatter-job-res (cdr xs) rs (fx+ k 1) (vec-set out (car (car xs)) (at rs k)))))
+  ;; Extracts original job indices from (idx . Job) pairs in order.
+  (def- pair-idxs ((xs (list (pair i64 Job))) (acc (list i64))) -> (list i64)
+    (if (null xs) (rev-onto-p nil acc) (pair-idxs (cdr xs) (cons (car (car xs)) acc))))
 
   ;; Runs active jobs sequentially directly into out (detaching slices from job-src when detach? is true).
   (def- run-active-seq ((xs (list (pair i64 Job))) (detach? bool) (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
     (if (null xs) out
-      (let ((j (cdr (car xs))))
-        (run-active-seq (cdr xs) detach? (vec-set out (car (car xs)) (if detach? (run-job-detached j) (run-job j)))))))
+      (run-active-seq (cdr xs) detach? (vec-set out (car (car xs)) (run-job-opt (cdr (car xs)) detach?)))))
 
   ;; True when every active job uses codec c, has valid in-bounds >= 8-byte range, and is not a raw (-1) frame.
   (def- all-codec-jobs? ((xs (list (pair i64 Job))) (c i64)) -> bool
@@ -296,163 +389,293 @@
            nil)
           (t (all-codec-jobs? (cdr xs) c))))
 
-  ;; Returns index (0..nb-1) of the least-loaded bucket in loads (nb <= 16).
-  (def- min-load-idx ((loads (vec i64)) (i i64) (nb i64) (bi i64) (bv i64)) -> i64
+  ;; Returns index (0..nb-1) of the least-loaded bucket in loads.
+  (def- min-load-idx ((loads (&vec i64)) (i i64) (nb i64) (bi i64) (bv i64)) -> i64
     (if (fx>= i nb) bi
       (let ((v (at loads i)))
         (if (fx< v bv) (min-load-idx loads (fx+ i 1) nb i v) (min-load-idx loads (fx+ i 1) nb bi bv)))))
 
-  ;; Splits active LZ4 or ZSTD (idx . Job) pairs into (comp-list, comp-cnt, raw-list, raw-cnt, raw-bytes) so compressed
-  ;; frames and multi-block raw frames pack into disjoint single-slab buckets (compressed first for LPT work stealing).
-  (def- split-codec-classes ((xs (list (pair i64 Job))) (codec i64) (comp (list (pair i64 Job))) (cc i64)
+  ;; Returns index (0..nb-1) of the least-loaded bucket with room for cost bytes (<= 16 MiB - 64 B for worker LOS slab), or -1.
+  (def- min-load-cap-idx ((loads (&vec i64)) (bbytes (&vec i64)) (i i64) (nb i64) (cost i64) (bi i64) (bv i64)) -> i64
+    (if (fx>= i nb) bi
+      (let ((v (at loads i)))
+        (if (and (fx<= cost (fx- 16777152 (at bbytes i))) (or (fx< bi 0) (fx< v bv)))
+          (min-load-cap-idx loads bbytes (fx+ i 1) nb cost i v)
+          (min-load-cap-idx loads bbytes (fx+ i 1) nb cost bi bv)))))
+
+  ;; Splits active LZ4 or ZSTD (idx . Job) pairs into (comp-list, comp-cnt, comp-bytes, raw-list, raw-cnt, raw-bytes)
+  ;; with saturating sums so compressed and multi-block raw frames pack into disjoint single-slab buckets.
+  (def- split-codec-classes ((xs (list (pair i64 Job))) (codec i64) (comp (list (pair i64 Job))) (cc i64) (cb i64)
                               (raw (list (pair i64 Job))) (rc i64) (rb i64))
-    -> (tuple (list (pair i64 Job)) i64 (list (pair i64 Job)) i64 i64)
-    (if (null xs) (vec (reverse comp) cc (reverse raw) rc rb)
+    -> (tuple (list (pair i64 Job)) i64 i64 (list (pair i64 Job)) i64 i64)
+    (if (null xs) (vec (reverse comp) cc cb (reverse raw) rc rb)
       (let* ((it (car xs)) (j (cdr it)) (s (job-src j)) (p (job-pos j)) (n (job-len j)) (cost (job-cost j))
              (is-raw (and (fx>= n 8)
                           (if (fx= codec 0)
                             (z4/is-raw-blocks-frame? s (fx+ p 8) (fx+ p n))
                             (fx>= (zstd-raw-span s (fx+ p 8) (fx+ p n) cost) 0)))))
         (if is-raw
-          (split-codec-classes (cdr xs) codec comp cc (cons it raw) (fx+ rc 1) (fx+ rb cost))
-          (split-codec-classes (cdr xs) codec (cons it comp) (fx+ cc 1) raw rc rb)))))
+          (split-codec-classes (cdr xs) codec comp cc cb (cons it raw) (fx+ rc 1) (sat-add-fx rb cost))
+          (split-codec-classes (cdr xs) codec (cons it comp) (fx+ cc 1) (sat-add-fx cb cost) raw rc rb)))))
 
-  ;; Assigns LPT-sorted ZSTD compressed jobs directly to affine slots 0..cc-1 in O(cc) time (zero scan, zero COW copy).
-  (def- fill-direct-comp ((xs (list (pair i64 Job))) (i i64)
-                          (bi (!vec (list i64))) (bs (!vec (list z4/DecSpec))))
-    -> (pair (vec (list i64)) (vec (list z4/DecSpec)))
-    (if (null xs) (cons bi bs)
-      (let* ((it (car xs)) (j (cdr it)) (p (job-pos j)) (n (job-len j))
-             (spec (z4/make-decspec (job-src j) (fx+ p 8) (fx+ p n) (job-cost j))))
-        (fill-direct-comp (cdr xs) (fx+ i 1) (vec-set bi i (list (car it))) (vec-set bs i (list spec))))))
+  ;; Splits (idx . Job) pairs into big jobs (> big-lim, each gets its own 1-spec flat slot up to 64 MiB) and small jobs.
+  (def- split-big-small ((xs (list (pair i64 Job))) (big-lim i64) (big (list (pair i64 Job))) (bc i64)
+                         (sm (list (pair i64 Job))) (sc i64) (sb i64))
+    -> (tuple (list (pair i64 Job)) i64 (list (pair i64 Job)) i64 i64)
+    (if (null xs) (vec (reverse big) bc (reverse sm) sc sb)
+      (let* ((it (car xs)) (cost (job-cost (cdr it))))
+        (if (fx> cost big-lim)
+          (split-big-small (cdr xs) big-lim (cons it big) (fx+ bc 1) sm sc sb)
+          (split-big-small (cdr xs) big-lim big bc (cons it sm) (fx+ sc 1) (sat-add-fx sb cost))))))
 
-  ;; Packs LPT-sorted (idx . Job) pairs greedily into buckets [off .. off+nb) inside shared (bidxs, bspecs) (nb <= 16).
-  (def- pack-spec-range ((xs (list (pair i64 Job))) (off i64) (nb i64) (cls i64) (loads (vec i64))
-                         (bidxs (vec (list i64))) (bspecs (vec (list z4/DecSpec))))
-    -> (pair (vec (list i64)) (vec (list z4/DecSpec)))
-    (if (null xs) (cons bidxs bspecs)
+  ;; Packs <= 8 MiB LPT-sorted jobs into buckets [off .. off+nb) enforcing hard <= 16 MiB byte capacity per bucket
+  ;; (or writes 1-spec slots directly at off, off+1, ... when nb == 0); overflow jobs append via vec-push.
+  (def- pack-spec-cap ((xs (list (pair i64 Job))) (off i64) (nb i64) (cls i64) (loads (!vec i64)) (bbytes (!vec i64))
+                       (bkts (!vec (pair (list i64) (list z4/DecSpec))))) -> (!vec (pair (list i64) (list z4/DecSpec)))
+    (if (null xs) bkts
       (let* ((it (car xs)) (idx (car it)) (j (cdr it))
-             (k (min-load-idx loads 1 nb 0 (at loads 0)))
-             (bk (fx+ off k))
              (p (job-pos j)) (n (job-len j)) (cost (job-cost j))
              (spec (z4/make-decspec (job-src j) (fx+ p 8) (fx+ p n) cost)))
-        (pack-spec-range (cdr xs) off nb cls
-          (vec-set loads k (fx+ (at loads k) (job-weight j cls)))
-          (vec-set bidxs bk (cons idx (at bidxs bk)))
-          (vec-set bspecs bk (cons spec (at bspecs bk)))))))
+        (if (fx= nb 0)
+          (pack-spec-cap (cdr xs) (fx+ off 1) 0 cls loads bbytes (vec-set bkts off (cons (list idx) (list spec))))
+          (let ((k (min-load-cap-idx loads bbytes 0 nb cost -1 0)))
+            (if (fx< k 0)
+              (pack-spec-cap (cdr xs) off nb cls loads bbytes (vec-push bkts (cons (list idx) (list spec))))
+              (let* ((bk (fx+ off k)) (cur (at bkts bk)))
+                (pack-spec-cap (cdr xs) off nb cls
+                  (vec-set loads k (sat-add-fx (at loads k) (job-weight j cls)))
+                  (vec-set bbytes k (fx+ (at bbytes k) cost))
+                  (vec-set bkts bk (cons (cons idx (car cur)) (cons spec (cdr cur))))))))))))
 
-  ;; Packs LZ4 or mixed-raw ZSTD jobs into disjoint single-slab DecSpec buckets (<= 16 MiB slab cap): compressed
-  ;; buckets first (<= 12 LPT buckets for LZ4; O(n) direct 1-job slots for ZSTD), followed by <= 16 multi-block raw
-  ;; buckets (~6.5 MiB target LZ4 / ~5 MiB target ZSTD). Pure-compressed ZSTD (rc == 0) returns nb = 0 for direct pmap-vec.
+  ;; Extracts worker-transfer-only DecSpec lists from packed (idxs . specs) buckets.
+  (def- bkts-specs-vec ((bkts (vec (pair (list i64) (list z4/DecSpec)))) (i i64) (n i64)
+                        (out (!vec (list z4/DecSpec)))) -> (vec (list z4/DecSpec))
+    (if (fx>= i n) out (bkts-specs-vec bkts (fx+ i 1) n (vec-set out i (cdr (at bkts i))))))
+
+  ;; Chooses balanced compressed bucket count for <= 8 MiB jobs:
+  ;; LZ4 targets >= 1 MiB/bucket (hitting rt_w1s_worker_slab_alloc zero-copy LOS transfer even on 130 x 64 KiB)
+  ;; and <= 8 MiB/bucket (matching rt_w1s_slab_leaf_bytes's exact 8 MiB + 16 KiB pool bucket);
+  ;; ZSTD targets 10 MiB/bucket (32 at >= 42 MiB).
+  (def- choose-comp-buckets ((codec i64) (csc i64) (csb i64)) -> i64
+    (if (fx= csc 0) 0
+      (let* ((lim (if (fx= codec 0) 8388608 10485760))
+             (cap (fx/ (sat-add-fx csb (fx- lim 1)) lim))
+             (base (if (and (fx= codec 1) (fx>= csb 44040192)) 32 16))
+             (b0 (if (fx> cap base) cap base))
+             (m16 (fxshl (fx/ (fx+ b0 15) 16) 4))
+             (n0 (if (and (fx= codec 0) (fx< csb 16777216))
+                   (let ((lo (fx/ csb 1048576))) (if (fx> lo 4) lo 4))
+                   m16))
+             (n1 (if (fx> n0 64) 64 n0)))
+        (if (fx< csc n1) csc n1))))
+
+  ;; Packs LZ4 or ZSTD jobs into disjoint single-slab DecSpec buckets: every > 8 MiB job (up to 64 MiB) gets its own
+  ;; 1-spec flat slot, and every multi-spec bucket enforces exact <= 16 MiB capacity (zero > 16 MiB serial fallbacks).
   (def- build-codec-buckets ((act (list (pair i64 Job))) (codec i64))
-    -> (tuple i64 (vec (list i64)) (vec (list z4/DecSpec)))
-    (let* ((cl (split-codec-classes act codec nil 0 nil 0 0))
-           (comp (at cl 0)) (cc (at cl 1)) (raw (at cl 2)) (rc (at cl 3)) (rb (at cl 4)))
-      (if (and (fx= codec 1) (fx= rc 0))
-        (vec 0 (vec) (vec))
-        (let* ((nbc (cond ((fx= cc 0) 0) ((fx= codec 1) cc) ((fx<= cc 12) cc) (t 12)))
+    -> (? (vec (pair (list i64) (list z4/DecSpec))))
+    (let* ((cl (split-codec-classes act codec nil 0 0 nil 0 0))
+           (comp (at cl 0)) (cc (at cl 1)) (cb (at cl 2))
+           (raw (at cl 3)) (rc (at cl 4)) (rb (at cl 5))
+           (zstd-direct? (and (fx= codec 1) (fx> cc 0) (fx<= cc 64) (fx>= cb (fxshl cc 20))))
+           (big-c (if (fx= codec 1) 1048575 8388608))
+           (cs (if zstd-direct? (vec comp cc nil 0 0) (split-big-small comp big-c nil 0 nil 0 0)))
+           (c-big (at cs 0)) (cbc (at cs 1)) (c-sm (at cs 2)) (csc (at cs 3)) (csb (at cs 4))
+           (rs (split-big-small raw 8388608 nil 0 nil 0 0))
+           (r-big (at rs 0)) (rbc (at rs 1)) (r-sm (at rs 2)) (rsc (at rs 3)) (rsb (at rs 4))
+           (nbig (fx+ cbc rbc)))
+      (if (fx> nbig 96) nil
+        (let* ((nbc (choose-comp-buckets codec csc csb))
                (tgt (if (fx= codec 0) 6815744 5242880))
-               (nbr0 (if (fx= rc 0) 0 (fx/ (fx+ rb (fx- tgt 1)) tgt)))
-               (nbr1 (if (and (fx> rc 0) (fx< nbr0 1)) 1 nbr0))
-               (nbr (cond ((fx> nbr1 rc) rc) ((fx> nbr1 16) 16) (t nbr1)))
-               (nb (fx+ nbc nbr))
-               (p1 (cond
-                     ((fx= nbc 0) (cons (vec-make nb nil) (vec-make nb nil)))
-                     ((fx= codec 1) (fill-direct-comp (sort-lpt comp 0 nil) 0 (vec-make nb nil) (vec-make nb nil)))
-                     (t (pack-spec-range (sort-lpt comp 0 nil) 0 nbc 0 (vec-make nbc 0)
-                                         (vec-make nb nil) (vec-make nb nil)))))
-               (p2 (if (fx= nbr 0) p1 (pack-spec-range (sort-lpt raw 1 nil) nbc nbr 1 (vec-make nbr 0) (car p1) (cdr p1)))))
-          (vec nb (car p2) (cdr p2))))))
+               (nbr0 (if (fx= rsc 0) 0 (fx/ (sat-add-fx rsb (fx- tgt 1)) tgt)))
+               (nbr1 (if (and (fx> rsc 0) (fx< nbr0 1)) 1 nbr0))
+               (nbr (cond ((fx> nbr1 rsc) rsc) ((fx> nbr1 16) 16) (t nbr1)))
+               (nb (fx+ nbig (fx+ nbc nbr)))
+               ((b0 (!vec (pair (list i64) (list z4/DecSpec))))
+                (if (fx= cbc 0) (vec-make nb (cons nil nil))
+                  (pack-spec-cap (sort-lpt c-big 0) 0 0 0 (vec) (vec) (vec-make nb (cons nil nil)))))
+               ((b1 (!vec (pair (list i64) (list z4/DecSpec))))
+                (if (fx= nbc 0) b0
+                  (pack-spec-cap (sort-lpt c-sm 0) cbc nbc 0 (vec-make nbc 0) (vec-make nbc 0) b0)))
+               (off-r (fx+ cbc nbc))
+               ((b2 (!vec (pair (list i64) (list z4/DecSpec))))
+                (if (fx= rbc 0) b1 (pack-spec-cap (sort-lpt r-big 1) off-r 0 1 (vec) (vec) b1))))
+          (if (fx= nbr 0) b2
+            (pack-spec-cap (sort-lpt r-sm 1) (fx+ off-r rbc) nbr 1 (vec-make nbr 0) (vec-make nbr 0) b2))))))
 
-  ;; Scatters one packed bucket's (big . descriptors) into out as zero-copy m/Buf slices, checking lengths and
-  ;; normalizing validated 0-byte outputs to m/empty-buf so empty buffers never retain a <= 16 MiB shared output slab.
-  (def- scatter-bucket-one ((idxs (list i64)) (specs (list z4/DecSpec)) (big str)
-                            (items (list (tuple i64 i64 (r/Result str str))))
-                            (out (!vec (r/Result m/Buf str)))) -> (!vec (r/Result m/Buf str))
-    (if (or (null idxs) (null specs) (null items)) out
-      (let* ((cost (z4/decspec-lim (car specs)))
-             (it (car items))
-             (off (at it 0)) (ln (at it 1))
-             (v (if (fx>= off 0)
-                  (if (fx= ln cost)
-                    (r/Ok (if (fx= ln 0) (m/empty-buf) (m/make-buf big off ln)))
-                    (r/Err "arrow: decompressed buffer length mismatch"))
-                  (match (at it 2)
-                    ((r/Err e) (r/Err (cat "arrow: " e)))
-                    ((r/Ok x)
-                     (if (fx= (len x) cost)
-                       (r/Ok (if (fx= cost 0) (m/empty-buf) (m/make-buf x 0 cost)))
-                       (r/Err "arrow: decompressed buffer length mismatch")))))))
-        (scatter-bucket-one (cdr idxs) (cdr specs) big (cdr items) (vec-set out (car idxs) v)))))
+  ;; Dedicated freeze wrapper so the compiler's FBIP pass emits zero-copy rt_fbip_bytes_from_tvec.
+  (def- freeze-u8 ((dst !u8-vec) (n i64)) -> str
+    (bytes-from-tvec dst 0 n))
 
-  ;; Scatters all packed bucket decompression results back into original job slots.
-  (def- scatter-buckets ((bidxs (vec (list i64))) (bspecs (vec (list z4/DecSpec)))
-                         (brs (vec (pair str (list (tuple i64 i64 (r/Result str str)))))) (k i64) (nb i64)
-                         (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
-    (if (fx>= k nb) out
-      (let ((pr (at brs k)))
-        (scatter-buckets bidxs bspecs brs (fx+ k 1) nb
-          (scatter-bucket-one (at bidxs k) (at bspecs k) (car pr) (cdr pr) out)))))
-
-  ;; Computes packed !strbuf capacity for a multi-block all-raw ZSTD bucket (raw frames never expand: lim <= end - pos).
-  (def- zstd-raw-bucket-cap ((xs (list z4/DecSpec)) (tot i64)) -> i64
-    (if (null xs) tot
-      (let* ((sp (car xs)) (lim (z4/decspec-lim sp)))
-        (if (and (fx>= lim 0) (fx<= lim (fx- (z4/decspec-end sp) (z4/decspec-pos sp))))
-          (let ((t2 (fx+ tot lim))) (zstd-raw-bucket-cap (cdr xs) (if (fx> t2 16777216) 16777216 t2)))
-          (zstd-raw-bucket-cap (cdr xs) tot)))))
-
-  ;; Streams a ZSTD DecSpec bucket: multi-job all-raw buckets pack into ONE <= 16 MiB !strbuf (zero-copy freeze-sb),
-  ;; while cap == 0 (single-job buckets) or overflowed/compressed entries decode directly zero-copy via zstd-dec-str-sp.
-  (def- dec-zstd-raw-loop ((xs (list z4/DecSpec)) (sb !strbuf) (cur i64) (cap i64)
-                           (acc (list (tuple i64 i64 (r/Result str str)))))
-    -> (pair str (list (tuple i64 i64 (r/Result str str))))
+  ;; Pre-scans a multi-spec ZSTD bucket validating every header + block chain BEFORE allocating out:
+  ;; returns > 0 (compressed tot), < -1 (-(tot + 1) when all-raw), or 0 on invalid/empty/over-16MiB.
+  (def- plan-zstd-bkt ((xs (list z4/DecSpec)) (tot i64) (raw? bool)) -> i64
     (if (null xs)
-      (cons (if (fx= cur 0) "" (freeze-sb sb)) (reverse acc))
-      (let* ((sp (car xs)) (s (z4/decspec-src sp)) (pos (z4/decspec-pos sp)) (end (z4/decspec-end sp)) (lim (z4/decspec-lim sp))
-             (rs (zstd-raw-span s pos end lim)))
-        (if (and (fx> cap 0) (fx>= rs 0) (fx<= lim (fx- cap cur)))
-          (dec-zstd-raw-loop (cdr xs) (copy-zstd-raw-sb! s (fxshr rs 1) sb) (fx+ cur lim) cap
-            (cons (vec cur lim (r/Ok "")) acc))
-          (dec-zstd-raw-loop (cdr xs) sb cur cap (cons (vec -1 0 (zstd-dec-str-sp s pos end lim rs)) acc))))))
+      (cond ((fx<= tot 0) 0) (raw? (fx- -1 tot)) (t tot))
+      (let* ((sp (car xs)) (s (z4/decspec-src sp)) (pos (z4/decspec-pos sp)) (end (z4/decspec-end sp))
+             (lim (z4/decspec-lim sp)))
+        (if (or (fx< lim 0) (fx> lim (fx- 16777216 tot)) (not (fx= (zstd-frame-precheck s pos end lim) 1)))
+          0
+          (plan-zstd-bkt (cdr xs) (fx+ tot lim) (and raw? (fx>= (zstd-raw-span s pos end lim) 0)))))))
 
-  ;; Shared job-runner core: when detach? is nil, raw (-1) and single-raw-block LZ4/ZSTD buffers resolve zero-copy
-  ;; on the main thread; when detach? is true, 0-byte buffers resolve to m/empty-buf and non-empty slices detach from
-  ;; job-src (serially for small batches with < 2 active jobs or < 128 KiB total, or in parallel across workers;
-  ;; multi-job ZSTD single-raw buckets share a <= 16 MiB detached slab rather than individual exact-length strings).
+  ;; Streams an all-raw multi-spec ZSTD bucket directly into ONE zero-fill-free !strbuf and freezes to a flat str.
+  (def- dec-zstd-raw-flat ((xs (list z4/DecSpec)) (sb !strbuf)) -> (? str)
+    (if (null xs) (freeze-sb sb)
+      (let* ((sp (car xs)) (s (z4/decspec-src sp)) (pos (z4/decspec-pos sp)) (end (z4/decspec-end sp))
+             (lim (z4/decspec-lim sp)) (rs (zstd-raw-span s pos end lim)))
+        (if (fx< rs 0) nil
+          (dec-zstd-raw-flat (cdr xs) (copy-zstd-raw-sb! s (fxshr rs 1) sb))))))
+
+  ;; Decodes a multi-spec ZSTD bucket via zstd/decompress-range into ONE lazily allocated !u8-vec (allocated ONLY after
+  ;; the first non-zero job succeeds so hostile garbage rejects at job 0 with tiny RSS); returns partial prefix on late failure.
+  (def- dec-zstd-u8-flat ((xs (list z4/DecSpec)) (out !u8-vec) (wp i64) (tot i64)) -> (? str)
+    (if (null xs)
+      (if (fx= wp tot) (freeze-u8 out wp) nil)
+      (let* ((sp (car xs)) (s (z4/decspec-src sp)) (pos (z4/decspec-pos sp)) (end (z4/decspec-end sp))
+             (lim (z4/decspec-lim sp)))
+        (match (zstd/decompress-range s pos end lim 134217728)
+          ((r/Err _e) (cond ((fx<= wp 0) nil) ((fx< wp tot) (freeze-u8 out wp)) ((fx> wp 1) (freeze-u8 out (fx- wp 1))) (t nil)))
+          ((r/Ok x)
+           (cond
+             ((not (fx= (len x) lim))
+              (cond ((fx<= wp 0) nil) ((fx< wp tot) (freeze-u8 out wp)) ((fx> wp 1) (freeze-u8 out (fx- wp 1))) (t nil)))
+             ((fx= lim 0) (dec-zstd-u8-flat (cdr xs) out wp tot))
+             ((fx= (u8-vec-len out) 0)
+              (if (null (cdr xs))
+                (if (fx= lim tot) x nil)
+                (dec-zstd-u8-flat (cdr xs) (u8-vec-copy-str (u8-vec-make tot 0) 0 x) lim tot)))
+             (t (dec-zstd-u8-flat (cdr xs) (u8-vec-copy-str out wp x) (fx+ wp lim) tot))))))))
+
+  ;; Decodes one ZSTD bucket into ONE flat str (1-spec up to 64 MiB; multi-spec <= 16 MiB) for zero-copy worker LOS
+  ;; transfer; walks block headers AND decodes job 0 before allocating the multi-job slab so hostile RSS stays tiny.
+  (def- dec-zstd-bucket-flat ((bk (list z4/DecSpec))) -> (? str)
+    (cond
+      ((null bk) nil)
+      ((null (cdr bk))
+       (let* ((sp (car bk)) (s (z4/decspec-src sp)) (pos (z4/decspec-pos sp)) (end (z4/decspec-end sp))
+              (lim (z4/decspec-lim sp)))
+         (if (or (fx<= lim 0) (not (fx= (zstd-frame-precheck s pos end lim) 1))) nil
+           (match (zstd-dec-str-sp s pos end lim (zstd-raw-span s pos end lim))
+             ((r/Ok x) x)
+             ((r/Err _e) nil)))))
+      (t
+       (let ((pl (plan-zstd-bkt bk 0 t)))
+         (cond
+           ((fx= pl 0) nil)
+           ((fx< pl 0) (dec-zstd-raw-flat bk (strbuf-new (fx- -1 pl))))
+           (t (dec-zstd-u8-flat bk (u8-vec-make 0 0) 0 pl)))))))
+
+  ;; Sums declared output sizes of a bucket's DecSpec list.
+  (def- specs-tot-lim ((specs (list z4/DecSpec)) (acc i64)) -> i64
+    (if (null specs) acc (specs-tot-lim (cdr specs) (fx+ acc (z4/decspec-lim (car specs))))))
+
+  ;; Prepends all elements of xs onto acc in O(len(xs)).
+  (def- prepend-idxs ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (prepend-idxs (cdr xs) (cons (car xs) acc))))
+
+  ;; Builds a vector of Jobs for fallback index list fb.
+  (def- fb-job-vec ((fb (list i64)) (js (vec Job)) (i i64) (out (!vec Job))) -> (vec Job)
+    (if (null fb) out (fb-job-vec (cdr fb) js (fx+ i 1) (vec-set out i (at js (car fb))))))
+
+  ;; Scatters a vector of Result values into out at the indices in fb.
+  (def- scatter-fb-vec ((fb (list i64)) (rs (vec (r/Result m/Buf str))) (k i64)
+                        (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
+    (if (null fb) out (scatter-fb-vec (cdr fb) rs (fx+ k 1) (vec-set out (car fb) (at rs k)))))
+
+  ;; Runs declined/corrupt fallback jobs (direct for 1, parallel pmap-vec for >= 4) so bad buckets never serialize.
+  (def- run-fallback-idxs ((fb (list i64)) (js (vec Job)) (detach? bool)
+                           (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
+    (cond
+      ((null fb) out)
+      ((null (cdr fb))
+       (let ((idx (car fb))) (vec-set out idx (run-job-opt (at js idx) detach?))))
+      (t
+       (let* ((n (len fb))
+              (jv (fb-job-vec fb js 0 (vec-make n (at js (car fb)))))
+              (rs (pmap-vec (if detach? run-job-detached run-job) jv)))
+         (scatter-fb-vec fb rs 0 out)))))
+
+  ;; Scatters one flat-packed bucket string big (full or partial prefix on late error) into out as zero-copy m/Buf
+  ;; slices in a single pass, appending any un-decoded trailing indices to fb before advancing to bucket k + 1.
+  (def- scatter-flat-one ((bkts (vec (pair (list i64) (list z4/DecSpec)))) (brs (vec (? str)))
+                          (js (vec Job)) (detach? bool) (k i64) (nb i64)
+                          (idxs (list i64)) (specs (list z4/DecSpec)) (big str) (off i64) (blen i64) (full? bool)
+                          (fb (list i64)) (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
+    (if (or (null idxs) (null specs))
+      (scatter-flat-buckets bkts brs js detach? (fx+ k 1) nb fb out)
+      (let ((lim (z4/decspec-lim (car specs))))
+        (if (or full? (if (fx> lim 0) (fx<= (fx+ off lim) blen) (fx< off blen)))
+          (let ((v (r/Ok (if (fx= lim 0) (m/empty-buf) (m/make-buf big off lim)))))
+            (scatter-flat-one bkts brs js detach? k nb (cdr idxs) (cdr specs) big (fx+ off lim) blen full? fb
+                              (vec-set out (car idxs) v)))
+          (scatter-flat-buckets bkts brs js detach? (fx+ k 1) nb (prepend-idxs idxs fb) out)))))
+
+  ;; Scatters all flat-packed bucket results back into original job slots, preserving partial prefixes on late bucket
+  ;; failures and rerunning only un-decoded/corrupt jobs in parallel.
+  (def- scatter-flat-buckets ((bkts (vec (pair (list i64) (list z4/DecSpec)))) (brs (vec (? str)))
+                              (js (vec Job)) (detach? bool) (k i64) (nb i64) (fb (list i64))
+                              (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
+    (if (fx>= k nb)
+      (run-fallback-idxs fb js detach? out)
+      (let* ((ent (at bkts k)) (idxs (car ent)) (specs (cdr ent)) (big (at brs k)))
+        (if (null big)
+          (scatter-flat-buckets bkts brs js detach? (fx+ k 1) nb (prepend-idxs idxs fb) out)
+          (let ((blen (len big)))
+            (scatter-flat-one bkts brs js detach? k nb idxs specs big 0 blen (fx= blen (specs-tot-lim specs 0)) fb out))))))
+
+  ;; Shared job-runner core: resolves raw (-1), single-raw-block, and invalid-header buffers on the main thread;
+  ;; gates parallel dispatch on real compressed bytes or pre-validated high-ratio output; packs >= 12 homogeneous
+  ;; LZ4/ZSTD jobs into <= 16 MiB flat buckets (with 1-spec flat slots for > 8 MiB jobs up to 64 MiB), dispatches
+  ;; 2..11 homogeneous jobs as LPT 1-spec flat buckets (4-lane padded for 2..3), and falls back via run-fallback-idxs.
   (def- run-jobs-core ((js (vec Job)) (detach? bool)) -> (vec (r/Result m/Buf str))
     (let ((n (len js)))
-      (if (fx= n 0) (vec)
-        (let* ((sp (split-jobs js 0 n detach? (vec-make n (r/Ok (m/empty-buf))) nil 0 0))
+      (if (fx= n 0)
+        (vec)
+        (let* ((sp (split-jobs js 0 n detach? (vec-make n (r/Ok (m/empty-buf))) nil 0 0 0 nil))
                (out0 (at sp 0))
                (act (at sp 1))
                (acnt (at sp 2))
-               (abytes (at sp 3)))
-          (cond
-            ((fx= acnt 0) out0)
-            ((or (fx< acnt 2) (fx< abytes 131072))
-             (run-active-seq act detach? (vec-take out0 n)))
-            (t
-             (let* ((c (job-codec (cdr (car act))))
-                    (pk (if (and (fx>= acnt 12) (fx<= acnt 512) (or (fx= c 0) (fx= c 1)) (all-codec-jobs? act c))
-                          (build-codec-buckets act c)
-                          (vec 0 (vec) (vec))))
-                    (nb (at pk 0)))
-               (if (fx> nb 0)
-                 (let* ((bidxs (at pk 1))
-                        (bspecs (at pk 2))
-                        (brs (pmap-vec (lambda ((bk (list z4/DecSpec)))
-                                         -> (pair str (list (tuple i64 i64 (r/Result str str))))
-                                         (if (fx= c 0)
-                                           (z4/decompress-bucket-packed bk)
-                                           (let ((cap (if (or (null bk) (null (cdr bk))) 0 (zstd-raw-bucket-cap bk 0))))
-                                             (dec-zstd-raw-loop bk (strbuf-new cap) 0 cap nil))))
-                                       bspecs)))
-                   (scatter-buckets bidxs bspecs brs 0 nb (vec-take out0 n)))
-                 (let* ((ordered (if (fx<= acnt 512) (sort-lpt act -1 nil) act))
-                        (jv (active-job-vec ordered 0 (vec-make acnt (cdr (car ordered)))))
-                        (rs (pmap-vec (lambda ((j Job)) -> (r/Result m/Buf str) (if detach? (run-job-detached j) (run-job j))) jv)))
-                   (scatter-job-res ordered rs 0 (vec-take out0 n)))))))))))
+               (abytes (at sp 3))
+               (obytes (at sp 4))
+               (bad (at sp 5))
+               (out1 (if (null bad) out0 (run-fallback-idxs bad js detach? (vec-take out0 n)))))
+          (if (fx= acnt 0)
+            out1
+            (let* ((c (job-codec (cdr (car act))))
+                   (hom-c? (and (or (fx= c 0) (fx= c 1)) (all-codec-jobs? act c)))
+                   (par-ok? (and (fx>= acnt 2)
+                                 (or (fx>= abytes 131072)
+                                     (if (and hom-c? (fx= c 1))
+                                       (fx>= obytes 524288)
+                                       (and (fx>= abytes 4096) (fx>= obytes 2097152)))))))
+              (if (not par-ok?)
+                (run-active-seq act detach? (vec-take out1 n))
+                (let ((bkts (cond
+                              ((not hom-c?) nil)
+                              ((fx>= acnt 12) (build-codec-buckets act c))
+                              (t
+                               (let* ((ordered (sort-lpt act -1))
+                                      (j0 (cdr (car ordered)))
+                                      (j0n (job-len j0))
+                                      (j0c (job-cost j0))
+                                      (j0o (if (fx> j0c j0n) j0c j0n))
+                                      (omin (if (fx= c 1) 131072 524288)))
+                                 (if (and (fx< acnt 4) (fx< (fx- abytes j0n) 65536) (fx< (fx- obytes j0o) omin))
+                                   nil
+                                   (let ((nb (if (fx< acnt 4) 4 acnt)))
+                                     (pack-spec-cap ordered 0 0 0 (vec) (vec) (vec-make nb (cons nil nil))))))))))
+                  (cond
+                    ((not (null bkts))
+                     (let* ((nb (len bkts))
+                            (bspecs (bkts-specs-vec bkts 0 nb (vec-make nb nil)))
+                            (brs (pmap-vec (lambda ((bk (list z4/DecSpec))) -> (? str)
+                                             (if (fx= c 0) (z4/decompress-bucket-flat bk) (dec-zstd-bucket-flat bk)))
+                                           bspecs)))
+                       (scatter-flat-buckets bkts brs js detach? 0 nb nil (vec-take out1 n))))
+                    ((and hom-c? (fx< acnt 4))
+                     (run-active-seq act detach? (vec-take out1 n)))
+                    (t
+                     (let ((ordered (if (fx<= acnt 126) (sort-lpt act -1) act)))
+                       (run-fallback-idxs (pair-idxs ordered nil) js detach? (vec-take out1 n)))))))))))))
 
   ;; Runs jobs in order, resolving raw (-1) and single-raw-block LZ4/ZSTD buffers zero-copy against job-src.
   (def run-jobs ((js (vec Job))) -> (vec (r/Result m/Buf str))
@@ -596,11 +819,13 @@
            (qstop (fx- qend 24)))
       (if (fx< limit 0) -1 (offsets64-fast s p qstop qend 0 limit))))
 
-  ;; Validates the offsets of n entries (w bytes wide) against limit: n + 1 offsets, or none at all for n = 0.
-  (def- check-offsets ((o m/Buf) (n i64) (w i64) (limit i64) (what str)) -> (r/Result bool str)
+  ;; Validates the offsets of n entries (w bytes wide) against limit: n + 1 offsets, or none at all for n = 0;
+  ;; when scan? is nil, performs only the O(1) buffer-length check.
+  (def- check-offsets ((o m/Buf) (n i64) (w i64) (limit i64) (what str) (scan? bool)) -> (r/Result bool str)
     (cond ((and (fx= n 0) (fx= (m/buf-len o) 0)) (r/Ok t))
           ((fx> n (fx- (fx/ (m/buf-len o) w) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
-          ((fx< (if (fx= w 4) (offsets32 (m/buf-src o) (m/buf-off o) n limit) (offsets64 (m/buf-src o) (m/buf-off o) n limit)) 0)
+          ((and scan?
+                (fx< (if (fx= w 4) (offsets32 (m/buf-src o) (m/buf-off o) n limit) (offsets64 (m/buf-src o) (m/buf-off o) n limit)) 0))
            (r/Err (cat "arrow: " what " offsets are decreasing or out of range")))
           (t (r/Ok t))))
 
@@ -715,9 +940,9 @@
                  (let ((x (index-at s (fx+ base (fx* i w)) w signed))) (and (fx>= x 0) (fx< x count))))
              (indices-loop s base w signed count v nn (fx+ i 1) n))))
 
-  ;; Validates the indices buffer of a dictionary-encoded array against its dictionary.
+  ;; Validates the indices buffer of a dictionary-encoded array against its dictionary (scan? nil skips O(N) range scan).
   ;; Untrusted callers set check-dict? true to verify chunk sums; reader-loaded opaque Dicts skip the O(C) recount.
-  (def- check-indices ((a m/Array) (d m/Dict) (check-dict? bool)) -> (r/Result bool str)
+  (def- check-indices ((a m/Array) (d m/Dict) (check-dict? bool) (scan? bool)) -> (r/Result bool str)
     (match (m/dict-index d)
       ((m/TInt bits signed)
        (if (not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
@@ -726,7 +951,7 @@
                (cnt (if check-dict? (dict-total d) (m/dict-count d))))
            (cond ((fx< cnt 0) (r/Err "arrow: invalid dictionary chunk count"))
                  ((fx> n (fx/ (m/buf-len (m/array-b1 a)) w)) (r/Err "arrow: dictionary indices buffer too short"))
-                 ((not (indices-ok? a w signed cnt 0 n)) (r/Err "arrow: dictionary index out of range"))
+                 ((and scan? (not (indices-ok? a w signed cnt 0 n))) (r/Err "arrow: dictionary index out of range"))
                  (t (r/Ok t))))))
       (_ (r/Err "arrow: invalid dictionary index type"))))
 
@@ -738,63 +963,13 @@
   (def bitmap-bytes ((n i64)) -> i64
     (if (fx= n 0) 0 (fx+ (fxshr (fx- n 1) 3) 1)))
 
-  ;; O(1) structural check that an offsets buffer holds at least n + 1 entries of width w (or is empty when n = 0).
-  (def- check-offsets-len ((o m/Buf) (n i64) (w i64) (what str)) -> (r/Result bool str)
-    (cond ((and (fx= n 0) (fx= (m/buf-len o) 0)) (r/Ok t))
-          ((fx> n (fx- (fx/ (m/buf-len o) w) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
-          (t (r/Ok t))))
-
-  ;; O(1) structural check for dictionary indices (index type, chunk count, and buffer byte length without scanning).
-  (def- check-indices-structural ((a m/Array) (d m/Dict) (check-dict? bool)) -> (r/Result bool str)
-    (match (m/dict-index d)
-      ((m/TInt bits _signed)
-       (if (not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
-         (r/Err "arrow: invalid dictionary index type")
-         (let ((w (fxshr bits 3)) (n (m/array-length a))
-               (cnt (if check-dict? (dict-total d) (m/dict-count d))))
-           (cond ((fx< cnt 0) (r/Err "arrow: invalid dictionary chunk count"))
-                 ((fx> n (fx/ (m/buf-len (m/array-b1 a)) w)) (r/Err "arrow: dictionary indices buffer too short"))
-                 (t (r/Ok t))))))
-      (_ (r/Err "arrow: invalid dictionary index type"))))
-
-  ;; O(1) structural layout check: identical to check-layout except skipping the O(N) byte scan of offsets.
-  (def- check-layout-structural ((a m/Array)) -> (r/Result bool str)
-    (let* ((ty (m/array-type a)) (n (m/array-length a)) (b1 (m/array-b1 a)) (cs (m/array-children a)) (w (m/fixed-width ty)))
-      (match ty
-        ((m/TNull) (if (fx= (m/array-nulls a) n) (r/Ok t) (r/Err "arrow: null array with non-null entries")))
-        ((m/TBool) (if (fx< (m/buf-len b1) (bitmap-bytes n)) (r/Err "arrow: boolean data buffer too short") (r/Ok t)))
-        ((m/TUtf8) (check-offsets-len b1 n 4 "utf8"))
-        ((m/TBinary) (check-offsets-len b1 n 4 "binary"))
-        ((m/TLargeUtf8) (check-offsets-len b1 n 8 "large utf8"))
-        ((m/TLargeBinary) (check-offsets-len b1 n 8 "large binary"))
-        ((m/TList) (if (fx= (len cs) 1) (check-offsets-len b1 n 4 "list") (r/Err "arrow: list without one child")))
-        ((m/TMap _s) (if (fx= (len cs) 1) (check-offsets-len b1 n 4 "map") (r/Err "arrow: map without one child")))
-        ((m/TLargeList) (if (fx= (len cs) 1) (check-offsets-len b1 n 8 "large list")
-                          (r/Err "arrow: large list without one child")))
-        ((m/TFixedList k) (cond ((not (fx= (len cs) 1)) (r/Err "arrow: fixed-size list without one child"))
-                                ((and (fx> k 0) (fx> n (fx/ (m/array-length (at cs 0)) k))) (r/Err "arrow: fixed-size list child too short"))
-                                (t (r/Ok t))))
-        ((m/TStruct) (if (children-cover? cs 0 n) (r/Ok t) (r/Err "arrow: struct child too short")))
-        (_ (if (and (fx> w 0) (fx> n (fx/ (m/buf-len b1) w))) (r/Err "arrow: data buffer too short") (r/Ok t))))))
-
-  ;; Shallow O(1) structural array validation (all buffer bounds, bitmap sizes, and layout lengths without O(N) scan).
-  (def- validate-array-struct-core ((a m/Array) (check-dict? bool)) -> (r/Result bool str)
-    (let ((n (m/array-length a)) (nulls (m/array-nulls a)) (d (m/array-dict a)))
-      (cond ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid length or null count"))
-            ((not (and (buf-ok? (m/array-validity a)) (buf-ok? (m/array-b1 a)) (buf-ok? (m/array-b2 a)))) (r/Err "arrow: buffer view out of range"))
-            ((and (fx> nulls 0) (not (and (null d) (match (m/array-type a) ((m/TNull) t) (_ nil))))
-                  (fx< (m/buf-len (m/array-validity a)) (bitmap-bytes n)))
-             (r/Err "arrow: validity bitmap too short"))
-            ((not (null d)) (check-indices-structural a d check-dict?))
-            (t (check-layout-structural a)))))
-
   ;; O(1) structural validation of one array (verifies buffer extents, bitmap sizes, and minimum buffer lengths).
   (def validate-array-structural ((a m/Array)) -> (r/Result bool str)
-    (validate-array-struct-core a t))
+    (validate-array-core a t nil))
 
   ;; O(1) structural validation of one array assuming any dictionary chunk sum has already been verified.
   (def validate-array-structural-nodict ((a m/Array)) -> (r/Result bool str)
-    (validate-array-struct-core a nil))
+    (validate-array-core a nil nil))
 
   ;; Finds the first non-ASCII byte in s[p..end) using 56-bit SWAR + hardware ctz and a byte tail (never reads >= end).
   (def- find-na-7 ((s str) (p i64) (end i64)) -> i64
@@ -932,7 +1107,7 @@
 
   ;; Full array validation: offsets/dictionary indices plus strict UTF-8 and bitmap null-count verification.
   (def- validate-array-full-core ((a m/Array) (check-dict? bool)) -> (r/Result bool str)
-    (let-result ((_b (validate-array-core a check-dict?))
+    (let-result ((_b (validate-array-core a check-dict? t))
              (_n (check-null-count a)))
       (if (not (null (m/array-dict a)))
         (r/Ok t)
@@ -953,85 +1128,177 @@
   (def- array-needs-scan? ((a m/Array) (full? bool)) -> bool
     (or (not (null (m/array-dict a)))
         (and full? (or (fx> (m/array-nulls a) 0) (fx> (m/buf-len (m/array-validity a)) 0)))
-        (match (m/array-type a)
-          ((m/TUtf8) t) ((m/TBinary) t) ((m/TLargeUtf8) t) ((m/TLargeBinary) t)
-          ((m/TList) t) ((m/TLargeList) t) ((m/TMap _s) t) (_ nil))))
+        (let ((k (layout-kind (m/array-type a)))) (or (fx= k 1) (fx= k 2)))))
 
-  ;; Collects arrays requiring O(N) validation across a worklist of array vectors in O(1) stack, returning (list . rows),
-  ;; with total rows saturated at 131,072 to prevent 61-bit fixnum wraparound on crafted lengths.
-  (def- collect-scan-work ((xs (vec m/Array)) (i i64) (stk (list (pair (vec m/Array) i64)))
-                           (full? bool) (acc (list m/Array)) (tot i64)) -> (pair (list m/Array) i64)
+  ;; Adds array a's length to saturated scan row total tot (capped at 131,072 to prevent fixnum wraparound).
+  (def- add-scan-tot ((tot i64) (a m/Array)) -> i64
+    (if (fx>= tot 131072) tot
+      (let ((al (m/array-length a)))
+        (cond ((fx<= al 0) tot) ((fx>= al 131072) 131072) (t (fx+ tot al))))))
+
+  ;; Collects arrays requiring O(N) validation across batches bs in post-order (children before parent, matching
+  ;; stream-next) when post-order? is t, or pre-order (parent before children, matching mmap-validate-table / file
+  ;; readers) when nil, in O(1) stack, returning nil when empty else (list . rows) saturated at 131,072.
+  (def- collect-scan-work ((xs (vec m/Array)) (i i64) (stk (list (tuple (vec m/Array) i64 (? m/Array))))
+                           (bs (list m/Batch)) (full? bool) (post-order? bool) (acc (list m/Array)) (tot i64))
+    -> (? (pair (list m/Array) i64))
     (if (fx>= i (len xs))
-      (if (null stk) (cons (reverse acc) tot)
-        (collect-scan-work (car (car stk)) (cdr (car stk)) (cdr stk) full? acc tot))
-      (let* ((a (at xs i)) (i1 (fx+ i 1)) (cs (m/array-children a))
-             (scan? (array-needs-scan? a full?))
-             (acc1 (if scan? (cons a acc) acc))
-             (tot1 (if (or (not scan?) (fx>= tot 131072)) tot
-                     (let ((al (m/array-length a)))
-                       (cond ((fx<= al 0) tot)
-                             ((fx>= al 131072) 131072)
-                             (t (fx+ tot al))))))
-             (stk1 (if (fx< i1 (len xs)) (cons (cons xs i1) stk) stk)))
-        (if (fx> (len cs) 0)
-          (collect-scan-work cs 0 stk1 full? acc1 tot1)
-          (collect-scan-work xs i1 stk full? acc1 tot1)))))
-
-  ;; Collects scan-requiring arrays across all batches in bs, returning (list . total-rows).
-  (def- collect-batch-scans ((bs (list m/Batch)) (full? bool) (acc (list m/Array)) (tot i64)) -> (pair (list m/Array) i64)
-    (if (null bs) (cons (reverse acc) tot)
-      (let ((pr (collect-scan-work (m/batch-columns (car bs)) 0 nil full? nil 0)))
-        (collect-batch-scans (cdr bs) full? (rev-arrays (car pr) acc) (fx+ tot (cdr pr))))))
-
-  ;; Prepends xs onto acc in reverse order.
-  (def- rev-arrays ((xs (list m/Array)) (acc (list m/Array))) -> (list m/Array)
-    (if (null xs) acc (rev-arrays (cdr xs) (cons (car xs) acc))))
-
-  ;; Returns the first Err in a validation result vector, or (Ok t) when all pass.
-  (def- check-scan-res ((rs (vec (r/Result bool str))) (i i64) (n i64)) -> (r/Result bool str)
-    (if (fx>= i n) (r/Ok t)
-      (match (at rs i) ((r/Err e) (r/Err e)) ((r/Ok _v) (check-scan-res rs (fx+ i 1) n)))))
-
-  ;; Validates scan-requiring arrays sequentially.
-  (def- validate-scans-seq ((xs (list m/Array)) (check-dict? bool) (full? bool)) -> (r/Result bool str)
-    (if (null xs) (r/Ok t)
-      (let-result ((_v (if full? (validate-array-full-core (car xs) check-dict?) (validate-array-core (car xs) check-dict?))))
-        (validate-scans-seq (cdr xs) check-dict? full?))))
-
-  ;; Shared parallel/sequential batch scanner (full? nil: offsets + dict indices; t: plus UTF-8 + bitmap null counts).
-  (def- validate-batches-par-core ((bs (list m/Batch)) (check-dict? bool) (full? bool)) -> (r/Result bool str)
-    (let* ((pr (collect-batch-scans bs full? nil 0)) (xs (car pr)) (tot (cdr pr)))
       (cond
-        ((null xs) (r/Ok t))
-        ((and (not (null (cdr xs))) (fx>= tot 131072))
-         (let* ((av (apply vec xs))
-                (rs (pmap-vec (lambda ((a m/Array)) -> (r/Result bool str)
-                                (if full? (validate-array-full-core a check-dict?) (validate-array-core a check-dict?))) av)))
-           (check-scan-res rs 0 (len rs))))
-        (t (validate-scans-seq xs check-dict? full?)))))
+        ((not (null stk))
+         (let* ((top (car stk)) (par (at top 2))
+                (acc1 (if (null par) acc (cons par acc)))
+                (tot1 (if (null par) tot (add-scan-tot tot par))))
+           (collect-scan-work (at top 0) (at top 1) (cdr stk) bs full? post-order? acc1 tot1)))
+        ((not (null bs))
+         (collect-scan-work (m/batch-columns (car bs)) 0 nil (cdr bs) full? post-order? acc tot))
+        ((null acc) nil)
+        (t (cons (reverse acc) tot)))
+      (let* ((a (at xs i)) (i1 (fx+ i 1)) (cs (m/array-children a))
+             (scan? (array-needs-scan? a full?)))
+        (if (fx> (len cs) 0)
+          (let* ((emit-now? (and scan? (not post-order?)))
+                 (par (if (and scan? post-order?) a nil))
+                 (stk1 (if (or (fx< i1 (len xs)) (not (null par))) (cons (vec xs i1 par) stk) stk)))
+            (collect-scan-work cs 0 stk1 bs full? post-order?
+              (if emit-now? (cons a acc) acc)
+              (if emit-now? (add-scan-tot tot a) tot)))
+          (collect-scan-work xs i1 stk bs full? post-order?
+            (if scan? (cons a acc) acc)
+            (if scan? (add-scan-tot tot a) tot))))))
 
-  ;; Runs O(N) monotonic-offset and dictionary-index validation over structurally loaded batches;
-  ;; uses pmap-vec across cores when >= 2 scan tasks cover >= 131,072 entries, else runs sequentially with zero dispatch cost.
+  ;; O(1) saturating work weight for a validation scan task (includes payload & bitmap bytes when full? is t).
+  (def- scan-weight ((a m/Array) (full? bool)) -> i64
+    (let* ((al (m/array-length a)) (base (if (fx> al 0) al 0)))
+      (if (not full?) base
+        (sat-add-fx base (sat-add-fx (m/buf-len (m/array-b2 a)) (m/buf-len (m/array-validity a)))))))
+
+  ;; Packs LPT-sorted tagged scan items greedily into nb balanced buckets with saturating loads and zero COW copies.
+  (def- pack-scan-buckets ((xs (list (pair i64 m/Array))) (nb i64) (full? bool) (loads (!vec i64))
+                           (bkts (!vec (list (pair i64 m/Array))))) -> (vec (list (pair i64 m/Array)))
+    (if (null xs) bkts
+      (let* ((it (car xs)) (k (min-load-idx loads 1 nb 0 (at loads 0))))
+        (pack-scan-buckets (cdr xs) nb full?
+          (vec-set loads k (sat-add-fx (at loads k) (scan-weight (cdr it) full?)))
+          (vec-set bkts k (cons it (at bkts k)))))))
+
+  ;; Validates one array without UTF-8/popcnt checks (nodict), returning nil on Ok or error string on Err.
+  (def- val-arr-nd ((a m/Array)) -> (? str)
+    (match (validate-array-core a nil t) ((r/Ok _v) nil) ((r/Err e) e)))
+
+  ;; Validates one array without UTF-8/popcnt checks (checking dict chunk sum), returning nil on Ok or error string on Err.
+  (def- val-arr-d ((a m/Array)) -> (? str)
+    (match (validate-array-core a t t) ((r/Ok _v) nil) ((r/Err e) e)))
+
+  ;; Validates one array in full (UTF-8 + popcnt, nodict), returning nil on Ok or error string on Err.
+  (def- val-arr-full-nd ((a m/Array)) -> (? str)
+    (match (validate-array-full-core a nil) ((r/Ok _v) nil) ((r/Err e) e)))
+
+  ;; Validates one array in full (UTF-8 + popcnt, checking dict chunk sum), returning nil on Ok or error string on Err.
+  (def- val-arr-full-d ((a m/Array)) -> (? str)
+    (match (validate-array-full-core a t) ((r/Ok _v) nil) ((r/Err e) e)))
+
+  ;; Validates a bucket of tagged arrays via vf, returning nil on all-Ok or the lowest orig-idx (idx . err) on any Err.
+  (def- scan-bkt-err ((bk (list (pair i64 m/Array))) (vf (fn (m/Array) (? str))) (best-i i64) (best-e str))
+    -> (? (pair i64 str))
+    (if (null bk)
+      (if (fx< best-i 1152921504606846975) (cons best-i best-e) nil)
+      (let* ((it (car bk)) (idx (car it)))
+        (if (fx>= idx best-i)
+          (scan-bkt-err (cdr bk) vf best-i best-e)
+          (let ((e (funcall vf (cdr it))))
+            (if (null e)
+              (scan-bkt-err (cdr bk) vf best-i best-e)
+              (scan-bkt-err (cdr bk) vf idx e)))))))
+
+  ;; Selects the lowest orig-idx error from a vector of optional (idx . err) results.
+  (def- pick-first-err-vec ((rs (vec (? (pair i64 str)))) (i i64) (n i64) (best-i i64) (best-e str)) -> (r/Result bool str)
+    (if (fx>= i n)
+      (if (fx< best-i 1152921504606846975) (r/Err best-e) (r/Ok t))
+      (let ((e (at rs i)))
+        (if (and (not (null e)) (fx< (car e) best-i))
+          (pick-first-err-vec rs (fx+ i 1) n (car e) (cdr e))
+          (pick-first-err-vec rs (fx+ i 1) n best-i best-e)))))
+
+  ;; Validates scan-requiring arrays sequentially via vf.
+  (def- validate-scans-seq ((xs (list m/Array)) (vf (fn (m/Array) (? str)))) -> (r/Result bool str)
+    (if (null xs) (r/Ok t)
+      (let ((e (funcall vf (car xs))))
+        (if (null e) (validate-scans-seq (cdr xs) vf) (r/Err e)))))
+
+  ;; Computes (min-w, max-w, total-w) over scan array weights in one pass (for both 2..3 skew guard and LPT skew test).
+  (def- scan-stats ((xs (list m/Array)) (full? bool) (lo i64) (hi i64) (tot i64)) -> (tuple i64 i64 i64)
+    (if (null xs) (vec lo hi tot)
+      (let ((w (scan-weight (car xs) full?)))
+        (scan-stats (cdr xs) full? (if (fx< w lo) w lo) (if (fx> w hi) w hi) (sat-add-fx tot w)))))
+
+  ;; Returns the first non-nil error string in an ordered (? str) result vector, or (Ok t).
+  (def- first-str-err ((rs (vec (? str))) (i i64) (n i64)) -> (r/Result bool str)
+    (if (fx>= i n) (r/Ok t)
+      (let ((e (at rs i)))
+        (if (null e) (first-str-err rs (fx+ i 1) n) (r/Err e)))))
+
+  ;; Tags scan arrays with (weight . (orig-idx . Array)) for zero-funcall descending LPT sorting.
+  (def- tag-scans-w ((xs (list m/Array)) (i i64) (full? bool) (acc (list (pair i64 (pair i64 m/Array)))))
+    -> (list (pair i64 (pair i64 m/Array)))
+    (if (null xs) (rev-onto-p nil acc)
+      (let ((a (car xs)))
+        (tag-scans-w (cdr xs) (fx+ i 1) full? (cons (cons (scan-weight a full?) (cons i a)) acc)))))
+
+  ;; Copies scan array list xs into vector out (leaving any trailing 4-lane padding slots as dummy-array).
+  (def- fill-arr-vec ((xs (list m/Array)) (i i64) (out (!vec m/Array))) -> (vec m/Array)
+    (if (null xs) out (fill-arr-vec (cdr xs) (fx+ i 1) (vec-set out i (car xs)))))
+
+  ;; Shared parallel/sequential batch scanner parameterized on leaf validator vf so callers that do not use
+  ;; validate-batches-parallel-full dead-code-shake strict UTF-8 and popcnt validation out of -Os binaries.
+  (def- validate-batches-par-core ((bs (list m/Batch)) (vf (fn (m/Array) (? str))) (full? bool) (post-order? bool)) -> (r/Result bool str)
+    (let ((pr (if (null bs) nil (collect-scan-work (m/batch-columns (car bs)) 0 nil (cdr bs) full? post-order? nil 0))))
+      (if (null pr) (r/Ok t)
+        (let ((xs (car pr)) (tot (cdr pr)))
+          (if (or (null (cdr xs)) (fx< tot 131072))
+            (validate-scans-seq xs vf)
+            (let* ((n (len xs)) (w0 (scan-weight (car xs) full?))
+                   (st (scan-stats (cdr xs) full? w0 w0 w0))
+                   (lo (at st 0)) (hi (at st 1)) (wtot (at st 2)))
+              (cond
+                ((and (fx< n 4) (fx< (fx- wtot hi) 65536))
+                 (validate-scans-seq xs vf))
+                ((or (fx< n 4) (not (and (fx>= hi 65536) (fx> hi (sat-add-fx lo lo)))))
+                 (let* ((pvn (if (fx< n 4) 4 n))
+                        (rs (pmap-vec vf (fill-arr-vec xs 0 (vec-make pvn (dummy-array))))))
+                   (first-str-err rs 0 n)))
+                (t
+                 (let* ((nb (if (fx<= n 126) n 16))
+                        (ord (sort-w-desc (tag-scans-w xs 0 full? nil)))
+                        (bkts (pack-scan-buckets ord nb full? (vec-make nb 0) (vec-make nb nil)))
+                        (rs (pmap-vec (lambda ((bk (list (pair i64 m/Array)))) -> (? (pair i64 str))
+                                        (scan-bkt-err bk vf 1152921504606846975 "")) bkts)))
+                   (pick-first-err-vec rs 0 (len rs) 1152921504606846975 ""))))))))))
+
+  ;; Runs O(N) parent-first monotonic-offset and dictionary-index validation over structurally loaded batches (file readers).
   (def validate-batches-parallel ((bs (list m/Batch)) (check-dict? bool)) -> (r/Result bool str)
-    (validate-batches-par-core bs check-dict? nil))
+    (validate-batches-par-core bs (if check-dict? val-arr-d val-arr-nd) nil nil))
 
   ;; Like validate-batches-parallel, also verifying strict UTF-8 on TUtf8/TLargeUtf8 and bitmap null counts via popcnt.
   (def validate-batches-parallel-full ((bs (list m/Batch)) (check-dict? bool)) -> (r/Result bool str)
-    (validate-batches-par-core bs check-dict? t))
+    (validate-batches-par-core bs (if check-dict? val-arr-full-d val-arr-full-nd) t nil))
 
-  ;; Validates the buffers and children of an array by its type (the shallow part of validate-array).
-  (def- check-layout ((a m/Array)) -> (r/Result bool str)
+  ;; Like validate-batches-parallel in strict post-order (children before parent) for read-stream / stream-next parity.
+  (def validate-batches-parallel-post ((bs (list m/Batch))) -> (r/Result bool str)
+    (validate-batches-par-core bs val-arr-nd nil t))
+
+  ;; Validates the buffers and children of an array by its type (scan? nil skips O(N) offset scan).
+  (def- check-layout ((a m/Array) (scan? bool)) -> (r/Result bool str)
     (let* ((ty (m/array-type a)) (n (m/array-length a)) (b1 (m/array-b1 a)) (cs (m/array-children a)) (w (m/fixed-width ty)))
       (match ty
         ((m/TNull) (if (fx= (m/array-nulls a) n) (r/Ok t) (r/Err "arrow: null array with non-null entries")))
         ((m/TBool) (if (fx< (m/buf-len b1) (bitmap-bytes n)) (r/Err "arrow: boolean data buffer too short") (r/Ok t)))
-        ((m/TUtf8) (check-offsets b1 n 4 (m/buf-len (m/array-b2 a)) "utf8"))
-        ((m/TBinary) (check-offsets b1 n 4 (m/buf-len (m/array-b2 a)) "binary"))
-        ((m/TLargeUtf8) (check-offsets b1 n 8 (m/buf-len (m/array-b2 a)) "large utf8"))
-        ((m/TLargeBinary) (check-offsets b1 n 8 (m/buf-len (m/array-b2 a)) "large binary"))
-        ((m/TList) (if (fx= (len cs) 1) (check-offsets b1 n 4 (m/array-length (at cs 0)) "list") (r/Err "arrow: list without one child")))
-        ((m/TMap _s) (if (fx= (len cs) 1) (check-offsets b1 n 4 (m/array-length (at cs 0)) "map") (r/Err "arrow: map without one child")))
-        ((m/TLargeList) (if (fx= (len cs) 1) (check-offsets b1 n 8 (m/array-length (at cs 0)) "large list")
+        ((m/TUtf8) (check-offsets b1 n 4 (m/buf-len (m/array-b2 a)) "utf8" scan?))
+        ((m/TBinary) (check-offsets b1 n 4 (m/buf-len (m/array-b2 a)) "binary" scan?))
+        ((m/TLargeUtf8) (check-offsets b1 n 8 (m/buf-len (m/array-b2 a)) "large utf8" scan?))
+        ((m/TLargeBinary) (check-offsets b1 n 8 (m/buf-len (m/array-b2 a)) "large binary" scan?))
+        ((m/TList) (if (fx= (len cs) 1) (check-offsets b1 n 4 (m/array-length (at cs 0)) "list" scan?) (r/Err "arrow: list without one child")))
+        ((m/TMap _s) (if (fx= (len cs) 1) (check-offsets b1 n 4 (m/array-length (at cs 0)) "map" scan?) (r/Err "arrow: map without one child")))
+        ((m/TLargeList) (if (fx= (len cs) 1) (check-offsets b1 n 8 (m/array-length (at cs 0)) "large list" scan?)
                           (r/Err "arrow: large list without one child")))
         ((m/TFixedList k) (cond ((not (fx= (len cs) 1)) (r/Err "arrow: fixed-size list without one child"))
                                 ((and (fx> k 0) (fx> n (fx/ (m/array-length (at cs 0)) k))) (r/Err "arrow: fixed-size list child too short"))
@@ -1039,25 +1306,25 @@
         ((m/TStruct) (if (children-cover? cs 0 n) (r/Ok t) (r/Err "arrow: struct child too short")))
         (_ (if (and (fx> w 0) (fx> n (fx/ (m/buf-len b1) w))) (r/Err "arrow: data buffer too short") (r/Ok t))))))
 
-  ;; Shallow array validation; check-dict? controls whether dictionary chunk sums are recomputed.
-  (def- validate-array-core ((a m/Array) (check-dict? bool)) -> (r/Result bool str)
+  ;; Shallow array validation; check-dict? controls dict chunk recounts, scan? controls O(N) offset/index scans.
+  (def- validate-array-core ((a m/Array) (check-dict? bool) (scan? bool)) -> (r/Result bool str)
     (let ((n (m/array-length a)) (nulls (m/array-nulls a)) (d (m/array-dict a)))
       (cond ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid length or null count"))
             ((not (and (buf-ok? (m/array-validity a)) (buf-ok? (m/array-b1 a)) (buf-ok? (m/array-b2 a)))) (r/Err "arrow: buffer view out of range"))
             ((and (fx> nulls 0) (not (and (null d) (match (m/array-type a) ((m/TNull) t) (_ nil))))
                   (fx< (m/buf-len (m/array-validity a)) (bitmap-bytes n)))
              (r/Err "arrow: validity bitmap too short"))
-            ((not (null d)) (check-indices a d check-dict?))
-            (t (check-layout a)))))
+            ((not (null d)) (check-indices a d check-dict? scan?))
+            (t (check-layout a scan?)))))
 
   ;; Validates one array without descending into children: views inside their strings, lengths, the validity
   ;; bitmap (required to cover every entry when there are nulls), then the layout or the dictionary indices.
   (def validate-array ((a m/Array)) -> (r/Result bool str)
-    (validate-array-core a t))
+    (validate-array-core a t t))
 
   ;; Like validate-array, assuming any dictionary chunk sum has already been verified.
   (def validate-array-nodict ((a m/Array)) -> (r/Result bool str)
-    (validate-array-core a nil))
+    (validate-array-core a nil t))
 
   ;; Pushes aligned child array pairs (csa[j], csb[j], nd) onto stk in O(1) call stack.
   (def- push-schema-pairs ((csa (vec m/Array)) (csb (vec m/Array)) (j i64) (nd i64)
@@ -1154,13 +1421,11 @@
   (struct LoadFrm (ty m/DType) (n i64) (nulls i64) (v m/Buf) (o m/Buf)
                   (pfs (vec m/Field)) (pi i64) (pacc (list m/Array)))
 
-  ;; Validates a freshly built array and pairs it with the cursor (mode 0 full, mode 1 planning skips, mode 2 structural).
+  ;; Validates a freshly built array and pairs it with the cursor (mode 0 full, 1 planning, 2 structural).
   ;; Dictionaries come only from opaque Dicts built by load-dictionary, so the O(C) chunk recount is skipped here.
   (def- finish-array ((a m/Array) (c Cur)) -> (r/Result (pair m/Array Cur) str)
-    (case (cur-mode c)
-      ((1) (r/Ok (cons a c)))
-      ((2) (let-result ((_v (validate-array-struct-core a nil))) (r/Ok (cons a c))))
-      (else (let-result ((_v (validate-array-core a nil))) (r/Ok (cons a c))))))
+    (if (fx= (cur-mode c) 1) (r/Ok (cons a c))
+      (let-result ((_v (validate-array-core a nil (not (fx= (cur-mode c) 2))))) (r/Ok (cons a c)))))
 
   ;; Buffer layout class of a type: 0 one data buffer, 1 offsets and data, 2 offsets and a child, 3 children only.
   (def- layout-kind ((ty m/DType)) -> i64
@@ -1252,13 +1517,14 @@
     (or (fx>= i n) (and (fx= (at sel i) i) (identity-sel? sel (fx+ i 1) n))))
 
   ;; Loads the wanted (or all, when all? is true) top-level fields in schema order into a flat affine vector.
-  (def- load-top ((b Body) (fs (vec m/Field)) (want i32-vec) (all? bool) (ds Dicts) (c Cur) (i i64) (out (!vec m/Array)))
-    -> (r/Result (pair (vec m/Array) Cur) str)
+  (def- load-top ((b Body) (fs (vec m/Field)) (want i32-vec) (all? bool) (ds Dicts) (c Cur) (i i64)
+                  (out (!vec m/Array))) -> (r/Result (pair (vec m/Array) Cur) str)
     (cond ((fx= i (len fs)) (r/Ok (cons out c)))
           ((and (not all?) (fx= (i32-vec-ref want i) 0))
            (load-top b fs want nil ds (skip c (m/count-nodes (at fs i)) (m/count-buffers (at fs i))) (fx+ i 1) out))
           (t (let-result ((x (load-field b (at fs i) ds c)))
-               (if (not (fx= (m/array-length (car x)) (m/rbheader-length (body-hdr b)))) (r/Err "arrow: column length differs from the batch length")
+               (if (not (fx= (m/array-length (car x)) (m/rbheader-length (body-hdr b))))
+                 (r/Err "arrow: column length differs from the batch length")
                  (load-top b fs want all? ds (cdr x) (fx+ i 1) (vec-set out i (car x))))))))
 
   ;; Marks the selected fields in an affine i32-vec mask, refusing duplicates and indices out of range.
@@ -1275,7 +1541,8 @@
 
   ;; Walks the selected top-level columns of a record batch body [start, start + size) of s (sel lists field
   ;; indices in output order); the header must describe exactly the schema's nodes and buffers.
-  (def- walk-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits) (c Cur)) -> (r/Result (pair (vec m/Array) Cur) str)
+  (def- walk-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits)
+                    (c Cur)) -> (r/Result (pair (vec m/Array) Cur) str)
     (let* ((fs (m/schema-fields sc))
            (nf (len fs))
            (tot (totals fs 0 0 0)))
@@ -1289,19 +1556,23 @@
                   (got (load-top (make-body s start size h lim) fs want nil ds c 0 (vec-make nf (dummy-array)))))
            (r/Ok (cons (columns-in sel (car got) 0 (vec-make (len sel) (dummy-array))) (cdr got))))))))
 
+  ;; Loads the selected columns of a record batch with validation mode (0 full post-order, 2 structural).
+  (def load-batch-mode ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts)
+                        (lim m/Limits) (used i64) (pre (map i64 m/Buf)) (mode i64)) -> (r/Result (pair m/Batch i64) str)
+    (let-result ((got (walk-batch s start size h sc sel ds lim (start-cur used pre mode))))
+      (r/Ok (cons (m/make-batch (m/rbheader-length h) (car got) sel) (cur-used (cdr got))))))
+
   ;; Loads the selected columns of a record batch, taking compressed buffers from pre (decompressed ahead of time
   ;; and already charged) or decompressing them inline. Returns the batch and the updated materialized bytes.
   (def load-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits) (used i64)
                    (pre (map i64 m/Buf))) -> (r/Result (pair m/Batch i64) str)
-    (let-result ((got (walk-batch s start size h sc sel ds lim (start-cur used pre 0))))
-      (r/Ok (cons (m/make-batch (m/rbheader-length h) (car got) sel) (cur-used (cdr got))))))
+    (load-batch-mode s start size h sc sel ds lim used pre 0))
 
   ;; Like load-batch, validating all header, node, buffer alignment/bounds, and O(1) layout sizes while deferring
   ;; the O(N) monotonic-offset and dictionary-index scan (callers may run validate-batches-parallel afterward).
   (def load-batch-structural ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits)
                               (used i64) (pre (map i64 m/Buf))) -> (r/Result (pair m/Batch i64) str)
-    (let-result ((got (walk-batch s start size h sc sel ds lim (start-cur used pre 2))))
-      (r/Ok (cons (m/make-batch (m/rbheader-length h) (car got) sel) (cur-used (cdr got))))))
+    (load-batch-mode s start size h sc sel ds lim used pre 2))
 
   ;; The decompression jobs (by buffer index, in order) that loading the selected columns would run.
   (def plan-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (lim m/Limits))

@@ -751,16 +751,14 @@
                (cons (m/make-field (cat "c" (str k)) nil (m/TInt 64 t) nil (vec) nil) fs)
                (cons arr cs))))
 
-;; Regression (Opus C1 + M2): decompress-bucket-packed when cap==0 && rcap==0 (>64x high-ratio LZ4 frames must not OOB),
+;; Regression (Opus C1 + M2): decompress-bucket-flat on >64x high-ratio LZ4 frames (must not OOB),
 ;; end-to-end 16-column 150k-row high-ratio LZ4 Arrow IPC round trip, and multi-block uncompressed LZ4 worker bucket.
 (def- high-ratio-lz4-bucket-and-raw-blocks? () -> bool
   (let* ((zeros (bytes-from-tvec (u8-vec-make 1048576 0) 0 1048576))
          (zfr (match (z4/frame zeros) ((r/Ok x) x) (_ "")))
-         (pk1 (z4/decompress-bucket-packed (list (z4/make-decspec zfr 0 (len zfr) 1048576)
-                                                 (z4/make-decspec zfr 0 (len zfr) 1048576))))
-         (t1-ok (and (equal (car pk1) "")
-                     (match (at (car (cdr pk1)) 2) ((r/Ok y) (equal y zeros)) (_ nil))
-                     (match (at (car (cdr (cdr pk1))) 2) ((r/Ok y) (equal y zeros)) (_ nil))))
+         (pk1 (z4/decompress-bucket-flat (list (z4/make-decspec zfr 0 (len zfr) 1048576)
+                                               (z4/make-decspec zfr 0 (len zfr) 1048576))))
+         (t1-ok (and (not (null pk1)) (equal pk1 (cat zeros zeros))))
          (i64-bytes (mk-sparse-i64-bytes 0 150000 (strbuf-new 1200000)))
          (arr (m/make-array (m/TInt 64 t) 150000 0 (m/empty-buf)
                             (m/make-buf i64-bytes 0 (len i64-bytes)) (m/empty-buf) (vec) nil))
@@ -775,11 +773,9 @@
                   (_ nil)))
          (r1 (mk-raw2-lz4 "alpha-block-1" "beta-block-2"))
          (r2 (mk-raw2-lz4 "gamma-1" "delta-2"))
-         (pkr (z4/decompress-bucket-packed (list (z4/make-decspec r1 0 (len r1) 25)
-                                                 (z4/make-decspec r2 0 (len r2) 14))))
-         (raw-ok (and (equal (car pkr) "alpha-block-1beta-block-2gamma-1delta-2")
-                      (fx= (at (car (cdr pkr)) 0) 0) (fx= (at (car (cdr pkr)) 1) 25)
-                      (fx= (at (car (cdr (cdr pkr))) 0) 25) (fx= (at (car (cdr (cdr pkr))) 1) 14))))
+         (pkr (z4/decompress-bucket-flat (list (z4/make-decspec r1 0 (len r1) 25)
+                                               (z4/make-decspec r2 0 (len r2) 14))))
+         (raw-ok (and (not (null pkr)) (equal pkr "alpha-block-1beta-block-2gamma-1delta-2"))))
     (and t1-ok t2-ok raw-ok)))
 
 ;; Builds n dictionary-encoded top-level int32 fields with distinct ids for linear-time dump-schema testing.
@@ -1003,23 +999,18 @@
          ;; Safe accessor returns "" on decreasing offset span [101, 100) with zero UB.
          (safe-acc (and (equal (a/bytes-at bad-arr 100) "") (equal (a/bytes-span bad-arr 100) (cons 0 0))
                         (equal (a/bytes-at bad-arr 0) "a")))
-         ;; Single-scan decompress-bucket-packed on mixed fast compressed + high-ratio fallback + bad/OOB specs.
+         ;; Single-scan decompress-bucket-flat on mixed fast compressed + high-ratio, declining bad/OOB specs.
          (c-src (mk-mod-str 0 4096 (strbuf-new 4096)))
          (c-fr (match (z4/frame c-src) ((r/Ok x) x) (_ "")))
          (hi-src (bytes-from-tvec (u8-vec-make 4096 66) 0 4096))
          (hi-fr (match (z4/frame hi-src) ((r/Ok x) x) (_ "")))
-         (bk (z4/decompress-bucket-packed (list (z4/make-decspec c-fr 0 (len c-fr) 4096)
-                                                (z4/make-decspec hi-fr 0 (len hi-fr) 4096)
-                                                (z4/make-decspec "bad" 0 3 4096)
-                                                (z4/make-decspec c-fr 100 50 4096))))
-         (bk-items (cdr bk))
-         (bk-ok (and (fx= (len bk-items) 4)
-                     (fx>= (at (car bk-items) 0) 0)
-                     (fx= (at (car bk-items) 1) 4096)
-                     (equal (sub (car bk) (at (car bk-items) 0) (fx+ (at (car bk-items) 0) 4096)) c-src)
-                     (match (at (car (cdr bk-items)) 2) ((r/Ok y) (equal y hi-src)) (_ nil))
-                     (r/err-p (at (car (cdr (cdr bk-items))) 2))
-                     (r/err-p (at (car (cdr (cdr (cdr bk-items)))) 2)))))
+         (bk-good (z4/decompress-bucket-flat (list (z4/make-decspec c-fr 0 (len c-fr) 4096)
+                                                   (z4/make-decspec hi-fr 0 (len hi-fr) 4096))))
+         (bk-bad1 (z4/decompress-bucket-flat (list (z4/make-decspec c-fr 0 (len c-fr) 4096)
+                                                   (z4/make-decspec "bad" 0 3 4096))))
+         (bk-bad2 (z4/decompress-bucket-flat (list (z4/make-decspec c-fr 100 50 4096))))
+         (bk-ok (and (not (null bk-good)) (equal bk-good (cat c-src hi-src))
+                     (null bk-bad1) (null bk-bad2))))
     (and (fx> (len p-ok) 0) (fx> (len z-ok) 0)
          (r/ok-p st-p) (r/ok-p fl-p) (r/ok-p st-z) (r/ok-p fl-z) val-ok
          bad-magic bad-trunc bad-val bad-write safe-acc bk-ok
@@ -1486,14 +1477,12 @@
                     ((r/Ok out) (equal out linked-raw))
                     (_ nil)))
          (ok-link-bkt (let* ((spec (z4/make-decspec f-link 0 (len f-link) (len linked-raw)))
-                             (res (z4/decompress-bucket-packed (list spec)))
-                             (it (car (cdr res))))
-                        (and (fx= (at it 0) 0) (fx= (at it 1) (len linked-raw)) (equal (car res) linked-raw))))
+                             (res (z4/decompress-bucket-flat (list spec))))
+                        (and (not (null res)) (equal res linked-raw))))
          (ok-indep-rej (r/err-p (z4/frame-decompress-range f-indep-bad 0 (len f-indep-bad) (len linked-raw))))
          (ok-bkt (let* ((spec (z4/make-decspec f-indep 0 (len f-indep) n))
-                        (res (z4/decompress-bucket-packed (list spec)))
-                        (it (car (cdr res))))
-                   (and (fx= (at it 0) 0) (fx= (at it 1) n) (equal (car res) raw))))
+                        (res (z4/decompress-bucket-flat (list spec))))
+                   (and (not (null res)) (equal res raw))))
          (bad-trunc (sub f-indep 0 (fx- (len f-indep) 6)))
          (bad-cap (z4/frame-decompress-range f-indep 0 (len f-indep) (fx- n 1)))
          (bad-ok (and (r/err-p (z4/frame-decompress-range bad-trunc 0 (len bad-trunc) n))
@@ -2007,6 +1996,976 @@
                                               (w/default-options))))))
     (and sh-ok wide-ok dp-ok cd-ok)))
 
+;; Builds a valid LZ4 frame with content checksum enabled (FLG=0x64: B.Indep + C.Checksum) to exercise kind=3 fallback.
+(def- mk-lz4-cksum-frame ((payload str)) -> str
+  (let* ((desc (cat (bytes-byte 100) (bytes-byte 112)))
+         (hc (fxand (fxshr (lz4/xxh32 desc) 8) 255))
+         (zb (z4/fast-block payload))
+         (ck (lz4/xxh32 payload)))
+    (cat (bytes-u32 407708164) desc (bytes-byte hc) (bytes-u32 (len zb)) zb (bytes-u32 0) (bytes-u32 ck))))
+
+;; Builds a valid single-uncompressed-block LZ4 frame (must decline flat packing for standalone detach parity).
+(def- mk-lz4-raw1-frame ((payload str)) -> str
+  (let* ((desc (cat (bytes-byte 96) (bytes-byte 112)))
+         (hc (fxand (fxshr (lz4/xxh32 desc) 8) 255)))
+    (cat (bytes-u32 407708164) desc (bytes-byte hc) (bytes-u32 (fxor 2147483648 (len payload))) payload (bytes-u32 0))))
+
+;; Builds a valid 2-raw-block ZSTD Arrow compressed buffer (8B u64 len + RFC 8878 frame) for multi-batch ZSTD tests.
+(def- mk-zstd-raw2-arrow ((a str) (b str)) -> str
+  (let* ((na (len a)) (nb (len b)) (bh0 (fxshl na 3)) (bh1 (fxor 1 (fxshl nb 3))))
+    (cat (bytes-u64 (fx+ na nb)) (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte 56)
+         (bytes-byte (fxand bh0 255)) (bytes-byte (fxand (fxshr bh0 8) 255)) (bytes-byte (fxand (fxshr bh0 16) 255)) a
+         (bytes-byte (fxand bh1 255)) (bytes-byte (fxand (fxshr bh1 8) 255)) (bytes-byte (fxand (fxshr bh1 16) 255)) b)))
+
+;; Tests z4/decompress-bucket-flat across normal, >64x high-ratio (up to 255x), multi-raw-block, checksummed (kind=3),
+;; and all decline/error guards (single-raw-block, OOB, corrupt, length mismatch, >255x bomb, empty bucket).
+(def- w3e4-flat-lz4-bucket-check? () -> bool
+  (let* ((p0 "normal-lz4-payload-0123456789abcdef0123456789abcdef")
+         (f0 (th/ok-or-raise (z4/frame p0)))
+         (zeros (bytes-from-tvec (u8-vec-make 1048576 0) 0 1048576))
+         (fz (th/ok-or-raise (z4/frame zeros)))
+         (r2 (mk-raw2-lz4 "raw2-part-a-" "raw2-part-b!"))
+         (pck "checksummed-lz4-frame-payload-0123456789-repeat-0123456789")
+         (fck (mk-lz4-cksum-frame pck))
+         (r1 (mk-lz4-raw1-frame "single-raw-block"))
+         (sp0 (z4/make-decspec f0 0 (len f0) (len p0)))
+         (spz (z4/make-decspec fz 0 (len fz) 1048576))
+         (spr2 (z4/make-decspec r2 0 (len r2) 24))
+         (spck (z4/make-decspec fck 0 (len fck) (len pck)))
+         (flat-mix (z4/decompress-bucket-flat (list sp0 spz spr2 spck)))
+         (want-mix (cat p0 zeros "raw2-part-a-raw2-part-b!" pck))
+         (flat-raw (z4/decompress-bucket-flat (list spr2 spr2)))
+         (ok-pos (and (not (null flat-mix)) (equal flat-mix want-mix)
+                      (not (null flat-raw)) (equal flat-raw "raw2-part-a-raw2-part-b!raw2-part-a-raw2-part-b!")))
+         ;; Single-raw-block, OOB, corrupt, length mismatch, >255x bomb, and empty list MUST decline cleanly to nil.
+         (ok-neg (and (null (z4/decompress-bucket-flat nil))
+                      (null (z4/decompress-bucket-flat (list (z4/make-decspec r1 0 (len r1) 16))))
+                      (null (z4/decompress-bucket-flat (list (z4/make-decspec f0 0 (fx+ (len f0) 1) (len p0)))))
+                      (null (z4/decompress-bucket-flat (list (z4/make-decspec "not-a-valid-lz4-frame!" 0 22 10))))
+                      (null (z4/decompress-bucket-flat (list (z4/make-decspec f0 0 (len f0) (fx+ (len p0) 1)))))
+                      (null (z4/decompress-bucket-flat (list (z4/make-decspec f0 0 11 100000)))))))
+    (and ok-pos ok-neg)))
+
+;; Builds a Utf8 array of n rows ("ab" each); mode 0=valid, 1=decreasing offset, 2=invalid UTF-8 at last entry.
+(def- mk-w3e4-utf8 ((n i64) (mode i64)) -> m/Array
+  (let* ((offs (strbuf-to-str (mk-u32-offs 0 n (if (fx= mode 1) (fx- n 2) -1) (strbuf-new (fxshl (fx+ n 1) 2)))))
+         (base (th/rep-strbuf "ab" (if (fx= mode 2) (fx- n 1) n) (strbuf-new (fx* n 2))))
+         (data (if (fx= mode 2) (cat base (bytes-byte 255) (bytes-byte 254)) base)))
+    (m/make-array (m/TUtf8) n 0 (m/empty-buf)
+                  (m/make-buf offs 0 (len offs)) (m/make-buf data 0 (len data)) (vec) nil)))
+
+;; Writes n+1 int32 offsets (0, 2, 4, ...), injecting a decreasing offset at bad-at when >= 0.
+(def- mk-u32-offs ((i i64) (n i64) (bad-at i64) (sb !strbuf)) -> !strbuf
+  (if (fx> i n) sb
+    (let ((v (if (and (fx>= bad-at 0) (fx= i bad-at)) 0 (fxshl i 1))))
+      (mk-u32-offs (fx+ i 1) n bad-at (strbuf-push-u32! sb v)))))
+
+;; Prepends k copies of b onto acc.
+(def- rep-w3e4-batches ((k i64) (b m/Batch) (acc (list m/Batch))) -> (list m/Batch)
+  (if (fx<= k 0) acc (rep-w3e4-batches (fx- k 1) b (cons b acc))))
+
+;; Builds k alternating LZ4 and ZSTD jobs (130+ jobs > 126) with optional corrupt job at bad-idx.
+(def- mk-mixed-jobs ((k i64) (i i64) (lbuf str) (zbuf str) (bad str) (bad-i i64) (acc (list rd/Job))) -> (vec rd/Job)
+  (if (fx>= i k) (apply vec (reverse acc))
+    (let ((j (cond
+               ((fx= i bad-i) (rd/make-job bad 0 (len bad) 0))
+               ((fx= (fxand i 1) 0) (rd/make-job lbuf 0 (len lbuf) 0))
+               (t (rd/make-job zbuf 0 (len zbuf) 1)))))
+      (mk-mixed-jobs k (fx+ i 1) lbuf zbuf bad bad-i (cons j acc)))))
+
+;; Verifies every Ok slot matches want (and slot bad-i is Err when bad-i >= 0).
+(def- check-mixed-res ((rs (vec (r/Result m/Buf str))) (i i64) (n i64) (want str) (bad-i i64)) -> bool
+  (if (fx>= i n) t
+    (and (if (fx= i bad-i)
+           (r/err-p (at rs i))
+           (match (at rs i) ((r/Ok b) (equal (sub (m/buf-src b) (m/buf-off b) (fx+ (m/buf-off b) (m/buf-len b))) want)) (_ nil)))
+         (check-mixed-res rs (fx+ i 1) n want bad-i))))
+
+;; Tests 2..3-job par-let paths, >126 & >512 LZ4/ZSTD/mixed jobs, skewed 4..126 & >126 validation exact first-error
+;; ordering, and read-stream parallel validation + dual-error first-error preservation (kills replay-err-order removal).
+(def- w3e4-par-jobs-and-stream-order-check? () -> bool
+  (let* ((sc-u (w/schema (list (w/field "s" (m/TUtf8) nil nil)) nil))
+         ;; 1. 3-batch par-let validation (>= 131,072 rows, n == 3): valid + dual-error first-error parity.
+         (u50-ok (w/batch 50000 (list (mk-w3e4-utf8 50000 0))))
+         (u50-off (w/batch 50000 (list (mk-w3e4-utf8 50000 1))))
+         (u50-bad8 (w/batch 50000 (list (mk-w3e4-utf8 50000 2))))
+         (par3-ok (and (r/ok-p (rd/validate-batches-parallel-full (list u50-ok u50-ok u50-ok) nil))
+                       (match (rd/validate-batches-parallel-full (list u50-off u50-ok u50-bad8) nil)
+                         ((r/Err e) (equal e "arrow: utf8 offsets are decreasing or out of range")) (_ nil))
+                       (match (rd/validate-batches-parallel-full (list u50-ok u50-bad8 u50-off) nil)
+                         ((r/Err e) (equal e "arrow: invalid UTF-8 bytes in utf8 array")) (_ nil))))
+         ;; 2. Skewed 10-batch (4..126) & skewed 140-batch (>126, 16 LPT buckets) exact lowest-index error parity:
+         ;;    small early batch has offset error while huge late batch (sorted FIRST by LPT!) has invalid UTF-8.
+         (u1k-ok (w/batch 1024 (list (mk-w3e4-utf8 1024 0))))
+         (u1k-off (w/batch 1024 (list (mk-w3e4-utf8 1024 1))))
+         (u140k-ok (w/batch 140000 (list (mk-w3e4-utf8 140000 0))))
+         (u140k-bad8 (w/batch 140000 (list (mk-w3e4-utf8 140000 2))))
+         (sk10-dual (cons u1k-ok (cons u1k-off (rep-w3e4-batches 6 u1k-ok (list u140k-bad8 u140k-ok)))))
+         (sk140-ok (rep-w3e4-batches 138 u1k-ok (list u140k-ok u140k-ok)))
+         (sk140-dual (cons u1k-ok (cons u1k-off (rep-w3e4-batches 118 u1k-ok (cons u140k-bad8 (rep-w3e4-batches 19 u1k-ok nil))))))
+         (sk140-late (rep-w3e4-batches 120 u1k-ok (cons u140k-bad8 (rep-w3e4-batches 19 u1k-ok nil))))
+         (skew-val-ok (and (r/ok-p (rd/validate-batches-parallel-full sk140-ok nil))
+                           (match (rd/validate-batches-parallel-full sk10-dual nil)
+                             ((r/Err e) (equal e "arrow: utf8 offsets are decreasing or out of range")) (_ nil))
+                           (match (rd/validate-batches-parallel-full sk140-dual nil)
+                             ((r/Err e) (equal e "arrow: utf8 offsets are decreasing or out of range")) (_ nil))
+                           (match (rd/validate-batches-parallel-full sk140-late nil)
+                             ((r/Err e) (equal e "arrow: invalid UTF-8 bytes in utf8 array")) (_ nil))))
+         ;; 3. Multi-batch read-stream parallel validation + mutation-killing dual-error stream (Batch 0 has decreasing
+         ;;    UTF-8 offset, Batch 1 has wrong schema node count -> MUST report Batch 0's offset error, not Batch 1's!).
+         (st16 (th/ok-or-raise (w/write-stream sc-u (rep-w3e4-batches 16 (w/batch 10000 (list (mk-w3e4-utf8 10000 0))) nil) (w/default-options))))
+         (st16-lz4 (th/ok-or-raise (w/write-stream sc-u (rep-w3e4-batches 16 (w/batch 10000 (list (mk-w3e4-utf8 10000 0))) nil)
+                                                   (w/make-options 0 8 nil 67108864))))
+         (smsg (frame 1 (m/schema-fb sc-u) ""))
+         (bad0-arr (mk-w3e4-utf8 1000 1))
+         (b0-o (m/buf-src (m/array-b1 bad0-arr))) (b0-d (m/buf-src (m/array-b2 bad0-arr)))
+         (b0-pad (fxand (fx- 0 (len b0-o)) 7))
+         (b0-body (cat b0-o (sub "\0\0\0\0\0\0\0\0" 0 b0-pad) b0-d))
+         (b0-msg (frame 3 (m/record-batch-fb 1000 (list (cons 1000 0))
+                                             (list (cons 0 0) (cons 0 (len b0-o)) (cons (fx+ (len b0-o) b0-pad) (len b0-d))) -1)
+                        b0-body))
+         ;; Batch 1 has 0 field nodes (structural mismatch with 1-field schema).
+         (b1-msg (frame 3 (m/record-batch-fb 0 nil nil -1) ""))
+         (dual-stream (cat smsg b0-msg b1-msg (bytes-u32 4294967295) (bytes-u32 0)))
+         (stream-ok (and (match (a/read-stream st16) ((r/Ok tb) (fx= (len (a/table-batches tb)) 16)) (_ nil))
+                         (match (a/read-stream st16-lz4) ((r/Ok tb) (fx= (len (a/table-batches tb)) 16)) (_ nil))
+                         (match (a/read-stream dual-stream)
+                           ((r/Err e) (equal e "arrow: utf8 offsets are decreasing or out of range")) (_ nil))))
+         ;; 4. >512 active buffers (140 batches x 4 cols = 560 buffers) LZ4 write-file-parts + read-ipc round-trip
+         ;;    plus 3-buffer high-ratio LZ4 par-let read/write + >126 mixed LZ4/ZSTD run-jobs & run-jobs-detached!
+         (sc4 (w/schema (list (w/field "a" (m/TInt 64 t) nil nil) (w/field "b" (m/TInt 64 t) nil nil)
+                              (w/field "c" (m/TInt 64 t) nil nil) (w/field "d" (m/TInt 64 t) nil nil)) nil))
+         (i256 (th/ok-or-raise (w/int-array-vec (m/TInt 64 t) (i64-vec-make 256 42) nil)))
+         (b4 (w/batch 256 (list i256 i256 i256 i256)))
+         (lz560 (join-parts (th/ok-or-raise (w/write-file-parts sc4 (rep-w3e4-batches 140 b4 nil) (w/make-options 0 8 nil 67108864)))))
+         (sc1 (w/schema (list (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (i64k (th/ok-or-raise (w/int-array-vec (m/TInt 64 t) (i64-vec-make 65536 99) nil)))
+         (b3i (list (w/batch 65536 (list i64k)) (w/batch 65536 (list i64k)) (w/batch 65536 (list i64k))))
+         (lz3 (join-parts (th/ok-or-raise (w/write-file-parts sc1 b3i (w/make-options 0 8 nil 67108864)))))
+         (pay4k (th/rep-strbuf "01234567" 512 (strbuf-new 4096)))
+         (lbuf (cat (bytes-u64 4096) (th/ok-or-raise (z4/frame pay4k))))
+         (zbuf (mk-zstd-raw2-arrow (sub pay4k 0 2048) (sub pay4k 2048 4096)))
+         (badj (cat (bytes-u64 4096) "corrupt-lz4-job!!"))
+         (mj-ok (mk-mixed-jobs 132 0 lbuf zbuf badj -1 nil))
+         (mj-bad (mk-mixed-jobs 132 0 lbuf zbuf badj 127 nil))
+         (jobs-ok (and (match (a/read-ipc lz560)
+                         ((r/Ok tb) (and (fx= (len (a/table-batches tb)) 140)
+                                         (= (a/int-at (at (m/batch-columns (nth 139 (a/table-batches tb))) 3) 255) 42)))
+                         (_ nil))
+                       (match (a/read-ipc lz3)
+                         ((r/Ok tb) (and (fx= (len (a/table-batches tb)) 3)
+                                         (= (a/int-at (at (m/batch-columns (nth 2 (a/table-batches tb))) 0) 65535) 99)))
+                         (_ nil))
+                       (check-mixed-res (rd/run-jobs mj-ok) 0 132 pay4k -1)
+                       (check-mixed-res (rd/run-jobs-detached mj-ok) 0 132 pay4k -1)
+                       (check-mixed-res (rd/run-jobs mj-bad) 0 132 pay4k 127)
+                       (check-mixed-res (rd/run-jobs-detached mj-bad) 0 132 pay4k 127))))
+    (and par3-ok skew-val-ok stream-ok jobs-ok)))
+
+;; Builds a valid RFC 8878 ZSTD RLE_Block (btype=1, non-raw) Arrow buffer of n copies of byte b (256 <= n <= 65535),
+;; exercising zstd/decompress-range-into-u8! inside dec-zstd-u8-flat (not zstd-raw-span).
+(def- mk-zstd-rle-arrow ((n i64) (b i64)) -> str
+  (let* ((fcs (fx- n 256))
+         (bh (fxor 3 (fxshl n 3))))
+    (cat (bytes-u64 n) (bytes-u32 4247762216) (bytes-byte 96)
+         (bytes-byte (fxand fcs 255)) (bytes-byte (fxand (fxshr fcs 8) 255))
+         (bytes-byte (fxand bh 255)) (bytes-byte (fxand (fxshr bh 8) 255)) (bytes-byte (fxand (fxshr bh 16) 255))
+         (bytes-byte b))))
+
+;; Builds a 2-RLE-block RFC 8878 ZSTD Arrow buffer of 200,000 copies of byte b (so 3 jobs = 600 KiB >= 512 KiB hits par-let).
+(def- mk-zstd-rle200k-arrow ((b i64)) -> str
+  (let ((bh0 (fxor 2 (fxshl 100000 3))) (bh1 (fxor 3 (fxshl 100000 3))))
+    (cat (bytes-u64 200000) (bytes-u32 4247762216) (bytes-byte 160) (bytes-u32 200000)
+         (bytes-byte (fxand bh0 255)) (bytes-byte (fxand (fxshr bh0 8) 255)) (bytes-byte (fxand (fxshr bh0 16) 255)) (bytes-byte b)
+         (bytes-byte (fxand bh1 255)) (bytes-byte (fxand (fxshr bh1 8) 255)) (bytes-byte (fxand (fxshr bh1 16) 255)) (bytes-byte b))))
+
+;; Builds k ZSTD RLE jobs (optionally corrupting slot bad-i).
+(def- mk-zstd-jobs ((k i64) (i i64) (zbuf str) (bad str) (bad-i i64) (acc (list rd/Job))) -> (vec rd/Job)
+  (if (fx>= i k) (apply vec (reverse acc))
+    (let ((j (if (fx= i bad-i) (rd/make-job bad 0 (len bad) 1) (rd/make-job zbuf 0 (len zbuf) 1))))
+      (mk-zstd-jobs k (fx+ i 1) zbuf bad bad-i (cons j acc)))))
+
+;; Exercises pure-ZSTD flat buckets (dec-zstd-u8-flat reusable dctx, dec-zstd-raw-flat, >126 jobs, and nil fallback
+;; on corrupt ZSTD frames) with exact per-slot byte and error parity between run-jobs and run-jobs-detached.
+(def- w3e4-zstd-bucket-check? () -> bool
+  (let* ((want (bytes-from-tvec (u8-vec-make 4096 65) 0 4096))
+         (zrle (mk-zstd-rle-arrow 4096 65))
+         (zraw (mk-zstd-raw2-arrow (sub want 0 2048) (sub want 2048 4096)))
+         (zbad (cat (bytes-u64 4096) "bad-zstd-payload"))
+         ;; 140 (>126) pure compressed ZSTD RLE jobs -> hits 16-bucket dec-zstd-u8-flat!
+         (j140 (mk-zstd-jobs 140 0 zrle zbad -1 nil))
+         ;; 140 pure compressed ZSTD RLE jobs with corrupt slot 127 -> hits nil fallback on bucket containing 127!
+         (j140-bad (mk-zstd-jobs 140 0 zrle zbad 127 nil))
+         ;; 40 pure multi-raw-block ZSTD jobs -> hits dec-zstd-raw-flat!
+         (j40-raw (mk-zstd-jobs 40 0 zraw zbad -1 nil))
+         ;; 3 pure ZSTD RLE jobs x 200 KiB = 600 KiB >= 512 KiB uncompressed -> hits par-let 2..3 path!
+         (z200k (mk-zstd-rle200k-arrow 66))
+         (w200k (bytes-from-tvec (u8-vec-make 200000 66) 0 200000))
+         (j3 (mk-zstd-jobs 3 0 z200k zbad -1 nil)))
+    (and (check-mixed-res (rd/run-jobs j140) 0 140 want -1)
+         (check-mixed-res (rd/run-jobs-detached j140) 0 140 want -1)
+         (check-mixed-res (rd/run-jobs j140-bad) 0 140 want 127)
+         (check-mixed-res (rd/run-jobs-detached j140-bad) 0 140 want 127)
+         (check-mixed-res (rd/run-jobs j40-raw) 0 40 want -1)
+         (check-mixed-res (rd/run-jobs-detached j40-raw) 0 40 want -1)
+         (check-mixed-res (rd/run-jobs j3) 0 3 w200k -1)
+         (check-mixed-res (rd/run-jobs-detached j3) 0 3 w200k -1))))
+
+;; Verifies exact Ok byte value at slot i of job results rs.
+(def- job-slot-eq? ((rs (vec (r/Result m/Buf str))) (i i64) (want str)) -> bool
+  (match (at rs i)
+    ((r/Ok b) (equal (sub (m/buf-src b) (m/buf-off b) (fx+ (m/buf-off b) (m/buf-len b))) want))
+    (_ nil)))
+
+;; Verifies every slot in rs[i..n) is Err and matches the exact Err string in rs2[i..n).
+(def- all-err-match? ((rs (vec (r/Result m/Buf str))) (rs2 (vec (r/Result m/Buf str))) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (match (at rs i)
+      ((r/Err e1)
+       (match (at rs2 i)
+         ((r/Err e2) (and (equal e1 e2) (all-err-match? rs rs2 (fx+ i 1) n)))
+         (_ nil)))
+      (_ nil))))
+
+;; Builds a 2-col (Utf8, Int64) stream where batch 0 is valid and batch 1 has col-0 decreasing UTF-8 offset AND
+;; col-1 short Int64 data buffer (kills same-batch column-order bugs in read-stream structural replay).
+(def- mk-same-batch-dual-stream () -> str
+  (let* ((sc (w/schema (list (w/field "s" (m/TUtf8) nil nil) (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (b0 (w/batch 8 (list (mk-w3e4-utf8 8 0) (th/ok-or-raise (w/int-array-vec (m/TInt 64 t) (i64-vec-make 8 7) nil)))))
+         (s0 (th/ok-or-raise (w/write-stream sc (list b0) (w/default-options))))
+         (pfx (sub s0 0 (fx- (len s0) 8)))
+         (bad-u (mk-w3e4-utf8 8 1))
+         (o1 (m/buf-src (m/array-b1 bad-u))) (d1 (m/buf-src (m/array-b2 bad-u)))
+         (p1 (fxand (fx- 0 (len o1)) 7))
+         (off-d1 (fx+ (len o1) p1))
+         (p2 (fxand (fx- 0 (len d1)) 7))
+         (off-i1 (fx+ off-d1 (fx+ (len d1) p2)))
+         (body1 (cat o1 (sub "\0\0\0\0\0\0\0\0" 0 p1) d1 (sub "\0\0\0\0\0\0\0\0" 0 p2) "12345678"))
+         (rb1 (m/record-batch-fb 8 (list (cons 8 0) (cons 8 0))
+                                 (list (cons 0 0) (cons 0 (len o1)) (cons off-d1 (len d1))
+                                       (cons 0 0) (cons off-i1 8)) -1)))
+    (cat pfx (frame 3 rb1 body1) (bytes-u32 4294967295) (bytes-u32 0))))
+
+;; Builds a 1-col Utf8 batch frame (mode: 0=valid, 1=decreasing offset) with optional LZ4 corruption on body.
+(def- mk-u8-stream-frame ((n i64) (mode i64)) -> str
+  (let* ((a (mk-w3e4-utf8 n mode))
+         (o (m/buf-src (m/array-b1 a))) (d (m/buf-src (m/array-b2 a)))
+         (pad (fxand (fx- 0 (len o)) 7))
+         (body (cat o (sub "\0\0\0\0\0\0\0\0" 0 pad) d)))
+    (frame 3 (m/record-batch-fb n (list (cons n 0))
+                                (list (cons 0 0) (cons 0 (len o)) (cons (fx+ (len o) pad) (len d))) -1)
+           body)))
+
+;; Builds a 3-RLE-block RFC 8878 ZSTD Arrow buffer of 300,000 copies of byte b (2 jobs = 600 KiB >= 512 KiB -> par-let 2!).
+(def- mk-zstd-rle300k-arrow ((b i64)) -> str
+  (let ((bh0 (fxor 2 (fxshl 100000 3))) (bh2 (fxor 3 (fxshl 100000 3))))
+    (cat (bytes-u64 300000) (bytes-u32 4247762216) (bytes-byte 160) (bytes-u32 300000)
+         (bytes-byte (fxand bh0 255)) (bytes-byte (fxand (fxshr bh0 8) 255)) (bytes-byte (fxand (fxshr bh0 16) 255)) (bytes-byte b)
+         (bytes-byte (fxand bh0 255)) (bytes-byte (fxand (fxshr bh0 8) 255)) (bytes-byte (fxand (fxshr bh0 16) 255)) (bytes-byte b)
+         (bytes-byte (fxand bh2 255)) (bytes-byte (fxand (fxshr bh2 8) 255)) (bytes-byte (fxand (fxshr bh2 16) 255)) (bytes-byte b))))
+
+;; R2 mutant-killer 1: distinct payloads in every par-let 2/3 slot (run-flat-2or3 LZ4 & ZSTD, frames-2or3 write),
+;; 1-spec LZ4 flat bucket, and 0-byte invalid ZSTD exact error parity.
+(def- w3e4-r2-distinct-par23-check? () -> bool
+  (let* (;; Distinct 2- & 3-slot LZ4 par-let jobs (>= 2 MiB output and >= 4 KiB compressed so BOTH 2-slot & 3-slot hit par-let!)
+         (mk-v (lambda ((tag i64)) -> str (mk-mod-str tag (fx+ tag 1100000) (strbuf-new 1100000))))
+         (pa (funcall mk-v 1)) (pb (funcall mk-v 2)) (pc (funcall mk-v 3))
+         (la (cat (bytes-u64 (len pa)) (th/ok-or-raise (z4/frame pa))))
+         (lb (cat (bytes-u64 (len pb)) (th/ok-or-raise (z4/frame pb))))
+         (lc (cat (bytes-u64 (len pc)) (th/ok-or-raise (z4/frame pc))))
+         (j2l (vec (rd/make-job la 0 (len la) 0) (rd/make-job lb 0 (len lb) 0)))
+         (j3l (vec (rd/make-job la 0 (len la) 0) (rd/make-job lb 0 (len lb) 0) (rd/make-job lc 0 (len lc) 0)))
+         (r2l (rd/run-jobs j2l)) (r2ld (rd/run-jobs-detached j2l))
+         (r3l (rd/run-jobs j3l)) (r3ld (rd/run-jobs-detached j3l))
+         (ok-lz (and (job-slot-eq? r2l 0 pa) (job-slot-eq? r2l 1 pb)
+                     (job-slot-eq? r2ld 0 pa) (job-slot-eq? r2ld 1 pb)
+                     (job-slot-eq? r3l 0 pa) (job-slot-eq? r3l 1 pb) (job-slot-eq? r3l 2 pc)
+                     (job-slot-eq? r3ld 0 pa) (job-slot-eq? r3ld 1 pb) (job-slot-eq? r3ld 2 pc)))
+         ;; Distinct 2- & 3-slot ZSTD par-let jobs (300 KiB RLE -> 2 jobs = 600 KiB >= 512 KiB hits 2-slot par-let!)
+         (z0 (mk-zstd-rle300k-arrow 70)) (z1 (mk-zstd-rle300k-arrow 71)) (z2 (mk-zstd-rle300k-arrow 72))
+         (w0 (bytes-from-tvec (u8-vec-make 300000 70) 0 300000))
+         (w1 (bytes-from-tvec (u8-vec-make 300000 71) 0 300000))
+         (w2 (bytes-from-tvec (u8-vec-make 300000 72) 0 300000))
+         (j2z (vec (rd/make-job z0 0 (len z0) 1) (rd/make-job z1 0 (len z1) 1)))
+         (j3z (vec (rd/make-job z0 0 (len z0) 1) (rd/make-job z1 0 (len z1) 1) (rd/make-job z2 0 (len z2) 1)))
+         (r2z (rd/run-jobs j2z)) (r3z (rd/run-jobs j3z))
+         (ok-zs (and (job-slot-eq? r2z 0 w0) (job-slot-eq? r2z 1 w1)
+                     (job-slot-eq? r3z 0 w0) (job-slot-eq? r3z 1 w1) (job-slot-eq? r3z 2 w2)))
+         ;; Distinct 2- & 3-batch frames-2or3 LZ4 write round-trip (kills swap mutants in frames-2or3)
+         (sc1 (w/schema (list (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (mk-bi (lambda ((v i64)) -> m/Batch
+                  (w/batch 32768 (list (th/ok-or-raise (w/int-array-vec (m/TInt 64 t) (i64-vec-make 32768 v) nil))))))
+         (w2s (join-parts (th/ok-or-raise (w/write-file-parts sc1 (list (funcall mk-bi 11) (funcall mk-bi 22))
+                                                              (w/make-options 0 8 nil 67108864)))))
+         (w3s (join-parts (th/ok-or-raise (w/write-file-parts sc1 (list (funcall mk-bi 11) (funcall mk-bi 22) (funcall mk-bi 33))
+                                                              (w/make-options 0 8 nil 67108864)))))
+         (ok-wr (and (match (a/read-ipc w2s)
+                       ((r/Ok tb) (let ((bs (a/table-batches tb)))
+                                    (and (fx= (len bs) 2)
+                                         (= (a/int-at (at (m/batch-columns (nth 0 bs)) 0) 0) 11)
+                                         (= (a/int-at (at (m/batch-columns (nth 1 bs)) 0) 32767) 22))))
+                       (_ nil))
+                     (match (a/read-ipc w3s)
+                       ((r/Ok tb) (let ((bs (a/table-batches tb)))
+                                    (and (fx= (len bs) 3)
+                                         (= (a/int-at (at (m/batch-columns (nth 0 bs)) 0) 0) 11)
+                                         (= (a/int-at (at (m/batch-columns (nth 1 bs)) 0) 100) 22)
+                                         (= (a/int-at (at (m/batch-columns (nth 2 bs)) 0) 32767) 33))))
+                       (_ nil))))
+         ;; 1-spec LZ4 flat bucket (distinct single-spec arm with fast-frame and checksummed frame)
+         (p1s (funcall mk-v 9))
+         (f1s (th/ok-or-raise (z4/frame p1s)))
+         (d1s (z4/decompress-bucket-flat (list (z4/make-decspec f1s 0 (len f1s) (len p1s)))))
+         (ok-17 (and (not (null d1s)) (equal d1s p1s)))
+         ;; 0-byte invalid ZSTD (standalone + inside 16-job ZSTD bucket): exact run-jobs == run-jobs-detached Err parity!
+         (zbad0 (cat (bytes-u64 0) "bad-zstd-0"))
+         (zrle (mk-zstd-rle-arrow 4096 65))
+         (j16z (mk-zstd-jobs 16 0 zrle zbad0 7 nil))
+         (r0a (rd/run-jobs (vec (rd/make-job zbad0 0 (len zbad0) 1))))
+         (r0b (rd/run-jobs-detached (vec (rd/make-job zbad0 0 (len zbad0) 1))))
+         (r16a (rd/run-jobs j16z)) (r16b (rd/run-jobs-detached j16z))
+         (ok-z0 (and (all-err-match? r0a r0b 0 1)
+                     (match (at r16a 7) ((r/Err e1) (match (at r16b 7) ((r/Err e2) (equal e1 e2)) (_ nil))) (_ nil)))))
+    (and ok-lz ok-zs ok-wr ok-17 ok-z0)))
+
+;; R2 mutant-killer 2: dual errors in BOTH orders across EVERY validation dispatch tier (scan-2or3, first-str-err
+;; 4..126 and >126, pick-first-err-vec skewed 4..126, scan-bkt-err skewed >126) + sat-add-fx 61-bit overflow guard.
+(def- w3e4-r2-dual-err-tiers-check? () -> bool
+  (let* ((e-off "arrow: utf8 offsets are decreasing or out of range")
+         (e-u8 "arrow: invalid UTF-8 bytes in utf8 array")
+         (is-err (lambda ((r (r/Result bool str)) (want str)) -> bool
+                   (match r ((r/Err e) (equal e want)) (_ nil))))
+         ;; 1. scan-2or3 (2 tasks BOTH orders + 3 tasks BOTH orders)
+         (u70-off (w/batch 70000 (list (mk-w3e4-utf8 70000 1))))
+         (u70-u8 (w/batch 70000 (list (mk-w3e4-utf8 70000 2))))
+         (u50-ok (w/batch 50000 (list (mk-w3e4-utf8 50000 0))))
+         (u50-off (w/batch 50000 (list (mk-w3e4-utf8 50000 1))))
+         (u50-u8 (w/batch 50000 (list (mk-w3e4-utf8 50000 2))))
+         (ok-23 (and (funcall is-err (rd/validate-batches-parallel-full (list u70-off u70-u8) nil) e-off)
+                     (funcall is-err (rd/validate-batches-parallel-full (list u70-u8 u70-off) nil) e-u8)
+                     (funcall is-err (rd/validate-batches-parallel-full (list u50-off u50-ok u50-u8) nil) e-off)
+                     (funcall is-err (rd/validate-batches-parallel-full (list u50-u8 u50-ok u50-off) nil) e-u8)
+                     (funcall is-err (rd/validate-batches-parallel-full (list u50-ok u50-off u50-u8) nil) e-off)
+                     (funcall is-err (rd/validate-batches-parallel-full (list u50-ok u50-u8 u50-off) nil) e-u8)))
+         ;; 2. first-str-err uniform 4..126 (6 uniform 30k-row batches) BOTH orders
+         (u30-ok (w/batch 30000 (list (mk-w3e4-utf8 30000 0))))
+         (u30-off (w/batch 30000 (list (mk-w3e4-utf8 30000 1))))
+         (u30-u8 (w/batch 30000 (list (mk-w3e4-utf8 30000 2))))
+         (ok-u6 (and (funcall is-err (rd/validate-batches-parallel-full (list u30-ok u30-off u30-ok u30-ok u30-u8 u30-ok) nil) e-off)
+                     (funcall is-err (rd/validate-batches-parallel-full (list u30-ok u30-u8 u30-ok u30-ok u30-off u30-ok) nil) e-u8)))
+         ;; 3. first-str-err uniform >126 (132 uniform 1024-row batches) BOTH orders
+         (u1k-ok (w/batch 1024 (list (mk-w3e4-utf8 1024 0))))
+         (u1k-off (w/batch 1024 (list (mk-w3e4-utf8 1024 1))))
+         (u1k-u8 (w/batch 1024 (list (mk-w3e4-utf8 1024 2))))
+         (un132-a (cons u1k-ok (cons u1k-off (rep-w3e4-batches 118 u1k-ok (cons u1k-u8 (rep-w3e4-batches 11 u1k-ok nil))))))
+         (un132-b (cons u1k-ok (cons u1k-u8 (rep-w3e4-batches 118 u1k-ok (cons u1k-off (rep-w3e4-batches 11 u1k-ok nil))))))
+         (ok-u132 (and (funcall is-err (rd/validate-batches-parallel-full un132-a nil) e-off)
+                       (funcall is-err (rd/validate-batches-parallel-full un132-b nil) e-u8)))
+         ;; 4. pick-first-err-vec skewed 4..126 AND scan-bkt-err skewed >126 BOTH orders
+         (u140-ok (w/batch 140000 (list (mk-w3e4-utf8 140000 0))))
+         (u140-off (w/batch 140000 (list (mk-w3e4-utf8 140000 1))))
+         (u140-u8 (w/batch 140000 (list (mk-w3e4-utf8 140000 2))))
+         (sk10-a (cons u1k-ok (cons u1k-off (rep-w3e4-batches 6 u1k-ok (list u140-u8 u140-ok)))))
+         (sk10-b (cons u1k-ok (cons u1k-u8 (rep-w3e4-batches 6 u1k-ok (list u140-off u140-ok)))))
+         (sk140-a (cons u1k-ok (cons u1k-off (rep-w3e4-batches 118 u1k-ok (cons u140-u8 (rep-w3e4-batches 19 u1k-ok nil))))))
+         (sk140-b (cons u1k-ok (cons u1k-u8 (rep-w3e4-batches 118 u1k-ok (cons u140-off (rep-w3e4-batches 19 u1k-ok nil))))))
+         ;; Same-bucket dual-error test: 1 early error (idx=0) + 137 late different errors (idx=1..137) + 2 huge ok ->
+         ;; idx=0 is guaranteed to sit behind higher-idx different errors inside its LPT bucket (kills scan-bkt-err mutants!).
+         (sk140-same-a (cons u1k-off (rep-w3e4-batches 137 u1k-u8 (list u140-ok u140-ok))))
+         (sk140-same-b (cons u1k-u8 (rep-w3e4-batches 137 u1k-off (list u140-ok u140-ok))))
+         (ok-sk (and (funcall is-err (rd/validate-batches-parallel-full sk10-a nil) e-off)
+                     (funcall is-err (rd/validate-batches-parallel-full sk10-b nil) e-u8)
+                     (funcall is-err (rd/validate-batches-parallel-full sk140-a nil) e-off)
+                     (funcall is-err (rd/validate-batches-parallel-full sk140-b nil) e-u8)
+                     (funcall is-err (rd/validate-batches-parallel-full sk140-same-a nil) e-off)
+                     (funcall is-err (rd/validate-batches-parallel-full sk140-same-b nil) e-u8)))
+         ;; 5. sat-add-fx 61-bit overflow test (forged huge array-length ~2^60 across 4 batches must not wrap or crash)
+         (eb (m/empty-buf))
+         (huge-a (m/make-array (m/TUtf8) 1152921504606846900 0 eb eb eb (vec) nil))
+         (hb (w/batch 1152921504606846900 (list huge-a)))
+         (ok-sat (r/err-p (rd/validate-batches-parallel-full (list hb hb hb hb) nil))))
+    (and ok-23 ok-u6 ok-u132 ok-sk ok-sat)))
+
+;; R2 mutant-killer 3: read-stream batch-1/batch-2 dual error ordering, validation-before-decomp error, same-batch
+;; col-0 vs col-1 error parity with stream-next, and hostile 128x4MiB ZSTD + 200x4MiB truncated LZ4 pre-validation.
+(def- w3e4-r2-stream-and-hostile-check? () -> bool
+  (let* ((sc-u (w/schema (list (w/field "s" (m/TUtf8) nil nil)) nil))
+         (smsg (frame 1 (m/schema-fb sc-u) ""))
+         (f-ok (mk-u8-stream-frame 16 0))
+         (f-off (mk-u8-stream-frame 16 1))
+         (f-struct (frame 3 (m/record-batch-fb 0 nil nil -1) ""))
+         (eos (cat (bytes-u32 4294967295) (bytes-u32 0)))
+         ;; Batch 0 valid, Batch 1 bad UTF-8 offset, Batch 2 structural error -> MUST report Batch 1's offset error!
+         (st-b1-struct (cat smsg f-ok f-off f-struct eos))
+         ;; Batch 0 valid, Batch 1 bad UTF-8 offset, Batch 2 corrupt LZ4 decompression error -> Batch 1 beats Batch 2!
+         (bad-lz-body (cat (bytes-u64 64) "corrupt-lz4-payload!"))
+         (f-lzbad (frame 3 (m/record-batch-fb 16 (list (cons 16 0))
+                                              (list (cons 0 0) (cons 0 (len bad-lz-body)) (cons 0 0)) 0) bad-lz-body))
+         (st-b1-lz (cat smsg f-ok f-off f-lzbad eos))
+         ;; Same-batch dual error (GPT H1): Batch 0 valid, Batch 1 col-0 decreasing offset + col-1 short buffer!
+         (st-same (mk-same-batch-dual-stream))
+         (st-same-next-err
+          (match (a/stream-open st-same)
+            ((r/Ok s0)
+             (match (a/stream-next s0)
+               ((r/Ok p0) (match (a/stream-next (cdr p0)) ((r/Err e) e) (_ "")))
+               (_ "")))
+            (_ "")))
+         (ok-st (and (match (a/read-stream st-b1-struct)
+                       ((r/Err e) (equal e "arrow: utf8 offsets are decreasing or out of range")) (_ nil))
+                     (match (a/read-stream st-b1-lz)
+                       ((r/Err e) (equal e "arrow: utf8 offsets are decreasing or out of range")) (_ nil))
+                     (match (a/read-stream st-same)
+                       ((r/Err e) (and (equal e "arrow: utf8 offsets are decreasing or out of range")
+                                       (equal e st-same-next-err)))
+                       (_ nil))))
+         ;; Hostile 128 x 4 MiB garbage ZSTD (3 KiB total) -> rejects immediately with exact parity!
+         (hz (cat (bytes-u64 4194304) "not-a-valid-zstd"))
+         (jz128 (vec-make 128 (rd/make-job hz 0 (len hz) 1)))
+         (rz1 (rd/run-jobs jz128)) (rz2 (rd/run-jobs-detached jz128))
+         ;; Hostile 200 x 4 MiB truncated LZ4 -> precheck == -1 and rejects with exact parity!
+         (p4k (mk-mod-str 0 4096 (strbuf-new 4096)))
+         (f4k (th/ok-or-raise (z4/frame p4k)))
+         (htr (cat (bytes-u64 4194304) (sub f4k 0 20)))
+         (jl200 (vec-make 200 (rd/make-job htr 0 (len htr) 0)))
+         (rl1 (rd/run-jobs jl200)) (rl2 (rd/run-jobs-detached jl200))
+         (ok-hostile (and (all-err-match? rz1 rz2 0 128)
+                          (all-err-match? rl1 rl2 0 200)
+                          (fx= (z4/lz4-frame-precheck f4k 0 (len f4k) 4096) 1)
+                          (fx= (z4/lz4-frame-precheck f4k 0 20 4096) -1)
+                          (fx= (z4/lz4-frame-precheck "bad-magic-bytes!" 0 16 10) -1))))
+    (and ok-st ok-hostile)))
+
+;; Builds a List<Utf8> batch frame (n=2 list rows, 2 child utf8 rows):
+;; bad-list? injects decreasing list offsets [0,2,1]; bad-child? injects decreasing utf8 offsets [0,2,1].
+(def- mk-list-utf8-frame ((bad-list? bool) (bad-child? bool)) -> str
+  (let* ((lo (th/pack-u32s (if bad-list? (list 0 2 1) (list 0 1 2)) (strbuf-new 12)))
+         (uo (th/pack-u32s (if bad-child? (list 0 2 1) (list 0 1 2)) (strbuf-new 12)))
+         (ud "ab")
+         ;; Buffer layout (8-byte aligned): [0] list valid (0,0), [1] list offs (0,12),
+         ;; [2] child valid (0,0), [3] child offs (16,12), [4] child data (32,2).
+         (body (cat lo "\0\0\0\0" uo "\0\0\0\0" ud "\0\0\0\0\0\0"))
+         (rb (m/record-batch-fb 2 (list (cons 2 0) (cons 2 0))
+                                (list (cons 0 0) (cons 0 12) (cons 0 0) (cons 16 12) (cons 32 2)) -1)))
+    (frame 3 rb body)))
+
+;; Drains stream-next until EndOfStream or Err, returning the Err string or "".
+(def- drain-stream-err ((st a/Stream)) -> str
+  (match (a/stream-next st)
+    ((r/Err e) e)
+    ((r/Ok p) (if (null (car p)) "" (drain-stream-err (cdr p))))))
+
+;; R3 mutant-killer 1 (GPT H1 + Opus M2):
+;; - List<Utf8> batch-1 dual decreasing offsets (child BEFORE parent post-order parity between read-stream & stream-next);
+;; - replay-err-order & replay-step-err with 2 DIFFERENT errors in batches 1..k-1 (kills removing reverse acc!).
+(def- w3e4-r3-postorder-and-replay-check? () -> bool
+  (let* ((sc-lu (w/schema (list (w/field "xs" (m/TList) nil (list (w/field "item" (m/TUtf8) nil nil)))) nil))
+         (smsg (frame 1 (m/schema-fb sc-lu) ""))
+         (eos (cat (bytes-u32 4294967295) (bytes-u32 0)))
+         (f-ok (mk-list-utf8-frame nil nil))
+         (f-dual (mk-list-utf8-frame t t))
+         (f-bad-list (mk-list-utf8-frame t nil))
+         (f-bad-utf8 (mk-list-utf8-frame nil t))
+         ;; 1. GPT H1: Batch 0 valid, Batch 1 has BOTH decreasing List offsets AND decreasing child Utf8 offsets.
+         (st-h1 (cat smsg f-ok f-dual eos))
+         (e-h1-stream (match (a/read-stream st-h1) ((r/Err e) e) (_ "")))
+         (e-h1-next (match (a/stream-open st-h1) ((r/Ok s0) (drain-stream-err s0)) (_ "")))
+         (ok-h1 (and (equal e-h1-stream "arrow: utf8 offsets are decreasing or out of range")
+                     (equal e-h1-stream e-h1-next)))
+         ;; 2. replay-step-err with 2 DIFFERENT errors in batches 1 & 2 before batch 3 structural failure:
+         ;;    Batch 1 = List error, Batch 2 = Utf8 error, Batch 3 = 0 nodes -> MUST report Batch 1's List error!
+         (f-struct (frame 3 (m/record-batch-fb 0 nil nil -1) ""))
+         (st-step2 (cat smsg f-ok f-bad-list f-bad-utf8 f-struct eos))
+         (e-step2 (match (a/read-stream st-step2) ((r/Err e) e) (_ "")))
+         (e-step2-next (match (a/stream-open st-step2) ((r/Ok s0) (drain-stream-err s0)) (_ "")))
+         ;; 3. replay-err-order with 2 DIFFERENT errors in batches 1 & 2 before batch 3 corrupt LZ4 failure:
+         (bad-lz (cat (bytes-u64 64) "corrupt-lz4-payload!"))
+         (f-lzbad (frame 3 (m/record-batch-fb 2 (list (cons 2 0) (cons 2 0))
+                                              (list (cons 0 0) (cons 0 (len bad-lz)) (cons 0 0) (cons 0 0) (cons 0 0)) 0)
+                         bad-lz))
+         (st-ord2 (cat smsg f-ok f-bad-list f-bad-utf8 f-lzbad eos))
+         (e-ord2 (match (a/read-stream st-ord2) ((r/Err e) e) (_ "")))
+         (e-ord2-next (match (a/stream-open st-ord2) ((r/Ok s0) (drain-stream-err s0)) (_ "")))
+         (e-list "arrow: list offsets are decreasing or out of range"))
+    (and ok-h1
+         (equal e-step2 e-list) (equal e-step2 e-step2-next)
+         (equal e-ord2 e-list) (equal e-ord2 e-ord2-next))))
+
+;; Builds a valid 2-frame concatenated LZ4 Arrow buffer (lz4-frame-precheck == 0 -> declines flat bucket into fb).
+(def- mk-concat-lz4-arrow ((p str)) -> str
+  (let* ((half (fxshr (len p) 1))
+         (f1 (th/ok-or-raise (z4/frame (sub p 0 half))))
+         (f2 (th/ok-or-raise (z4/frame (sub p half (len p))))))
+    (cat (bytes-u64 (len p)) f1 f2)))
+
+;; Builds a valid LZ4 frame WITHOUT content_size (FLG=0x60 fast or 0x64 checksummed) so short decode tests length guard.
+(def- mk-lz4-nosize-frame ((payload str) (cksum? bool)) -> str
+  (let* ((flg (if cksum? 100 96))
+         (desc (cat (bytes-byte flg) (bytes-byte 112)))
+         (hc (fxand (fxshr (lz4/xxh32 desc) 8) 255))
+         (zb (z4/fast-block payload))
+         (tail (if cksum? (bytes-u32 (lz4/xxh32 payload)) "")))
+    (cat (bytes-u32 407708164) desc (bytes-byte hc) (bytes-u32 (len zb)) zb (bytes-u32 0) tail)))
+
+;; Checks that every slot i in [0..n) equals pays[i] (or is Err when corrupt-mask says so).
+(def- check-distinct-res ((rs (vec (r/Result m/Buf str))) (pays (vec str)) (i i64) (n i64) (b1 i64) (b2 i64)) -> bool
+  (if (fx>= i n) t
+    (and (if (or (fx= i b1) (fx= i b2))
+           (r/err-p (at rs i))
+           (job-slot-eq? rs i (at pays i)))
+         (check-distinct-res rs pays (fx+ i 1) n b1 b2))))
+
+;; R3 mutant-killer 2 (Opus M2 + GPT M2):
+;; - scan-2or3 error ONLY in last task (2 & 3 tasks); first-str-err error ONLY at index 0 (6 & 132 batches);
+;; - run-res-2or3 distinct 2- & 3-slot valid payloads & distinct errors (kills 2/3 swap mutants);
+;; - scatter-fb-vec distinct payloads around corrupt jobs (>= 4 fallback slots);
+;; - late LZ4 failure partial prefix preservation in decompress-bucket-flat & run-jobs.
+(def- w3e4-r3-val-and-fallback-mutants-check? () -> bool
+  (let* ((e-off "arrow: utf8 offsets are decreasing or out of range")
+         (e-u8 "arrow: invalid UTF-8 bytes in utf8 array")
+         (is-err (lambda ((r (r/Result bool str)) (want str)) -> bool
+                   (match r ((r/Err e) (equal e want)) (_ nil))))
+         ;; 1. scan-2or3 error ONLY in last task (both 2 tasks & 3 tasks)
+         (u70-ok (w/batch 70000 (list (mk-w3e4-utf8 70000 0))))
+         (u70-u8 (w/batch 70000 (list (mk-w3e4-utf8 70000 2))))
+         (u50-ok (w/batch 50000 (list (mk-w3e4-utf8 50000 0))))
+         (u50-u8 (w/batch 50000 (list (mk-w3e4-utf8 50000 2))))
+         (ok-last (and (funcall is-err (rd/validate-batches-parallel-full (list u70-ok u70-u8) nil) e-u8)
+                       (funcall is-err (rd/validate-batches-parallel-full (list u50-ok u50-ok u50-u8) nil) e-u8)))
+         ;; 2. first-str-err error ONLY at index 0 (uniform 6-batch AND uniform 132-batch)
+         (u30-ok (w/batch 30000 (list (mk-w3e4-utf8 30000 0))))
+         (u30-off (w/batch 30000 (list (mk-w3e4-utf8 30000 1))))
+         (u1k-ok (w/batch 1024 (list (mk-w3e4-utf8 1024 0))))
+         (u1k-off (w/batch 1024 (list (mk-w3e4-utf8 1024 1))))
+         (ok-idx0 (and (funcall is-err (rd/validate-batches-parallel-full (list u30-off u30-ok u30-ok u30-ok u30-ok u30-ok) nil) e-off)
+                       (funcall is-err (rd/validate-batches-parallel-full (cons u1k-off (rep-w3e4-batches 131 u1k-ok nil)) nil) e-off)))
+         ;; 3. run-res-2or3 (2 & 3 distinct valid payloads via 12 x 1 MiB -> 12 1-spec buckets so fb has len 2 & 3!)
+         (mk-p (lambda ((tag i64)) -> str (mk-mod-str tag (fx+ tag 16384) (strbuf-new 16384))))
+         (p0 (funcall mk-p 1)) (p1 (funcall mk-p 2)) (p2 (funcall mk-p 3)) (p3 (funcall mk-p 4))
+         (p4 (funcall mk-p 5)) (p5 (funcall mk-p 6)) (p6 (funcall mk-p 7)) (p7 (funcall mk-p 8))
+         (m0 (bytes-from-tvec (u8-vec-make 1048576 65) 0 1048576))
+         (m1 (bytes-from-tvec (u8-vec-make 1048576 66) 0 1048576))
+         (m2 (bytes-from-tvec (u8-vec-make 1048576 67) 0 1048576))
+         (m7 (bytes-from-tvec (u8-vec-make 1048576 72) 0 1048576))
+         (mk-nl (lambda ((p str)) -> rd/Job (let ((b (cat (bytes-u64 (len p)) (th/ok-or-raise (z4/frame p))))) (rd/make-job b 0 (len b) 0))))
+         (mk-cl (lambda ((p str)) -> rd/Job (let ((b (mk-concat-lz4-arrow p))) (rd/make-job b 0 (len b) 0))))
+         (jbase (funcall mk-nl m7))
+         (j-fb2 (vec (funcall mk-cl m0) (funcall mk-cl m1) jbase jbase jbase jbase jbase jbase jbase jbase jbase jbase))
+         (j-fb3 (vec (funcall mk-cl m0) (funcall mk-cl m1) (funcall mk-cl m2) jbase jbase jbase jbase jbase jbase jbase jbase jbase))
+         (r-fb2 (rd/run-jobs j-fb2)) (r-fb3 (rd/run-jobs j-fb3))
+         (ok-r23 (and (job-slot-eq? r-fb2 0 m0) (job-slot-eq? r-fb2 1 m1) (job-slot-eq? r-fb2 11 m7)
+                      (job-slot-eq? r-fb3 0 m0) (job-slot-eq? r-fb3 1 m1) (job-slot-eq? r-fb3 2 m2) (job-slot-eq? r-fb3 11 m7)))
+         ;; Distinct >1KiB precheck-invalid jobs hitting run-res-2or3 with distinct error messages
+         (pad2k (bytes-from-tvec (u8-vec-make 2048 65) 0 2048))
+         (eb-mag (cat (bytes-u64 64) "BAD!" pad2k))
+         (eb-hc (cat (bytes-u64 64) (bytes-u32 407708164) (bytes-byte 96) (bytes-byte 112) (bytes-byte 0) pad2k))
+         (eb-tr (cat (bytes-u64 64) (sub (th/ok-or-raise (z4/frame p0)) 0 18) pad2k))
+         (r-e2 (rd/run-jobs (vec (rd/make-job eb-mag 0 (len eb-mag) 0) (rd/make-job eb-hc 0 (len eb-hc) 0))))
+         (r-e3 (rd/run-jobs (vec (rd/make-job eb-mag 0 (len eb-mag) 0) (rd/make-job eb-hc 0 (len eb-hc) 0)
+                                 (rd/make-job eb-tr 0 (len eb-tr) 0))))
+         (e-mag (match (rd/run-job (rd/make-job eb-mag 0 (len eb-mag) 0)) ((r/Err e) e) (_ "")))
+         (e-hc (match (rd/run-job (rd/make-job eb-hc 0 (len eb-hc) 0)) ((r/Err e) e) (_ "")))
+         (e-tr (match (rd/run-job (rd/make-job eb-tr 0 (len eb-tr) 0)) ((r/Err e) e) (_ "")))
+         (ok-e23 (and (not (equal e-mag e-hc))
+                      (match (at r-e2 0) ((r/Err e) (equal e e-mag)) (_ nil))
+                      (match (at r-e2 1) ((r/Err e) (equal e e-hc)) (_ nil))
+                      (match (at r-e3 0) ((r/Err e) (equal e e-mag)) (_ nil))
+                      (match (at r-e3 1) ((r/Err e) (equal e e-hc)) (_ nil))
+                      (match (at r-e3 2) ((r/Err e) (equal e e-tr)) (_ nil))))
+         ;; 4. scatter-fb-vec: 12 distinct 384 KiB payloads (abytes > 18 KiB, pre==1 obytes > 2.6 MiB -> par-ok? = t!) with
+         ;;    5 concat fallback slots + 2 corrupt slots (>= 7 fb entries -> pmap-vec -> scatter-fb-vec!)
+         (mk-q (lambda ((b i64)) -> str (bytes-from-tvec (u8-vec-make 393216 b) 0 393216)))
+         (q0 (funcall mk-q 65)) (q1 (funcall mk-q 66)) (q2 (funcall mk-q 67)) (q3 (funcall mk-q 68))
+         (q4 (funcall mk-q 69)) (q5 (funcall mk-q 70)) (q6 (funcall mk-q 71)) (q7 (funcall mk-q 72))
+         (q8 (funcall mk-q 73)) (q9 (funcall mk-q 74)) (q10 (funcall mk-q 75)) (q11 (funcall mk-q 76))
+         (f-ok0 (th/ok-or-raise (z4/frame p0)))
+         ;; Valid header + valid first sequence, corrupt tail inside block (passes precheck -> fails late in decode!)
+         (f-late-bad (cat (sub f-ok0 0 (fx- (len f-ok0) 20)) "ZZZZZZZZZZZZ" (sub f-ok0 (fx- (len f-ok0) 8) (len f-ok0))))
+         (f-q0 (th/ok-or-raise (z4/frame q0)))
+         (f-qbad (cat (sub f-q0 0 (fx- (len f-q0) 20)) "ZZZZZZZZZZZZ" (sub f-q0 (fx- (len f-q0) 8) (len f-q0))))
+         (j-qbad (let ((b (cat (bytes-u64 (len q0)) f-qbad))) (rd/make-job b 0 (len b) 0)))
+         (pays12 (vec q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10 q11))
+         (j-fb7 (vec (funcall mk-nl q0) (funcall mk-cl q1) j-qbad (funcall mk-nl q3)
+                     (funcall mk-cl q4) (funcall mk-nl q5) (funcall mk-cl q6) (funcall mk-nl q7)
+                     (funcall mk-cl q8) j-qbad (funcall mk-cl q10) (funcall mk-nl q11)))
+         (ok-sfb (and (check-distinct-res (rd/run-jobs j-fb7) pays12 0 12 2 9)
+                      (check-distinct-res (rd/run-jobs-detached j-fb7) pays12 0 12 2 9)))
+         ;; 5. GPT M2: late LZ4 failure inside decompress-bucket-flat returns partial prefix (p0 + p1), NOT nil!
+         (f0 (th/ok-or-raise (z4/frame p0))) (f1 (th/ok-or-raise (z4/frame p1))) (f3 (th/ok-or-raise (z4/frame p3)))
+         (part (z4/decompress-bucket-flat (list (z4/make-decspec f0 0 (len f0) (len p0))
+                                                (z4/make-decspec f1 0 (len f1) (len p1))
+                                                (z4/make-decspec f-late-bad 0 (len f-late-bad) (len p0))
+                                                (z4/make-decspec f3 0 (len f3) (len p3)))))
+         (ok-part (and (not (null part)) (equal part (cat p0 p1)))))
+    (and ok-last ok-idx0 ok-r23 ok-e23 ok-sfb ok-part)))
+
+;; R3 mutant-killer 3 (GPT H2 + Opus M1 + Opus M2):
+;; - invalid 0-byte ZSTD passing zstd-frame-precheck (bad XXH64 checksum) INSIDE a multi-job ZSTD bucket;
+;; - single-job no-content-size LZ4 frames (fast FLG=0x60 & checksummed FLG=0x64) decoding short -> nil;
+;; - hostile ZSTD reserved-block (btype=3) & valid-block-chain garbage (btype=2) 200x4MiB exact Err parity.
+(def- w3e4-r3-zstd-lz4-edge-check? () -> bool
+  (let* (;; 1. Invalid 0-byte ZSTD with valid header + 0-byte Raw block + WRONG XXH64 checksum -> enters multi-job bucket!
+         ;;    FHD = 0x24 (Single_Segment=1, Content_Checksum=1, FCS=1B=0), bh = 0x01 0x00 0x00, cksum = 0xDEADBEEF
+         (z0-badck (cat (bytes-u64 0) (bytes-u32 4247762216) (bytes-byte 36) (bytes-byte 0)
+                        (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-u32 3735928559)))
+         ;; 20 jobs x 32 KiB = 608 KiB >= 512 KiB (par-ok? = t) packed into 16 buckets -> slot 19 shares a multi-job bucket!
+         (zrle (mk-zstd-rle-arrow 32768 65))
+         (want (bytes-from-tvec (u8-vec-make 32768 65) 0 32768))
+         (j20 (mk-zstd-jobs 20 0 zrle z0-badck 19 nil))
+         (r20a (rd/run-jobs j20)) (r20b (rd/run-jobs-detached j20))
+         (ok-z0-bkt (and (check-mixed-res r20a 0 20 want 19)
+                         (check-mixed-res r20b 0 20 want 19)
+                         (match (at r20a 19)
+                           ((r/Err e1) (and (equal e1 "arrow: zstd: content checksum mismatch")
+                                            (match (at r20b 19) ((r/Err e2) (equal e1 e2)) (_ nil))))
+                           (_ nil))))
+         ;; 2. Single-job length check in decompress-bucket-flat: no-content-size LZ4 frames decoding short -> nil!
+         (p40 "short-payload-40-bytes-0123456789abcdef!")
+         (fnos-fast (mk-lz4-nosize-frame p40 nil))
+         (fnos-ck (mk-lz4-nosize-frame p40 t))
+         (ok-short (and (equal (z4/decompress-bucket-flat (list (z4/make-decspec fnos-fast 0 (len fnos-fast) 40))) p40)
+                        (equal (z4/decompress-bucket-flat (list (z4/make-decspec fnos-ck 0 (len fnos-ck) 40))) p40)
+                        (null (z4/decompress-bucket-flat (list (z4/make-decspec fnos-fast 0 (len fnos-fast) 80))))
+                        (null (z4/decompress-bucket-flat (list (z4/make-decspec fnos-ck 0 (len fnos-ck) 80))))))
+         ;; 3. Hostile ZSTD reserved-block (btype=3) & valid-block-chain garbage (btype=2), 200 x 4 MiB (~53.8 KB):
+         (garb (bytes-from-tvec (u8-vec-make 249 170) 0 249))
+         (bh-res (fxor 1 (fxor (fxshl 3 1) (fxshl 249 3))))
+         (bh-cmp (fxor 1 (fxor (fxshl 2 1) (fxshl 249 3))))
+         (mk-hz (lambda ((bh i64)) -> str
+                  (cat (bytes-u64 4194304) (bytes-u32 4247762216) (bytes-byte 160) (bytes-u32 4194304)
+                       (bytes-byte (fxand bh 255)) (bytes-byte (fxand (fxshr bh 8) 255))
+                       (bytes-byte (fxand (fxshr bh 16) 255)) garb)))
+         (hz-res (funcall mk-hz bh-res))
+         (hz-cmp (funcall mk-hz bh-cmp))
+         (j-res (vec-make 200 (rd/make-job hz-res 0 (len hz-res) 1)))
+         (j-cmp (vec-make 200 (rd/make-job hz-cmp 0 (len hz-cmp) 1)))
+         (rr1 (rd/run-jobs j-res)) (rr2 (rd/run-jobs-detached j-res))
+         (rc1 (rd/run-jobs j-cmp)) (rc2 (rd/run-jobs-detached j-cmp))
+         (ok-hz (and (all-err-match? rr1 rr2 0 200)
+                     (all-err-match? rc1 rc2 0 200)
+                     (match (at rr1 0) ((r/Err e) (equal e "arrow: zstd: reserved block type")) (_ nil)))))
+    (and ok-z0-bkt ok-short ok-hz)))
+
+;; Packs a crafted Arrow IPC File from schema sc and list of (meta-frame . body) pairs with exact Block offsets.
+(def- mk-crafted-file ((sc m/Schema) (frames (list (pair str str)))) -> str
+  (let* ((hdr "ARROW1\0\0")
+         (smsg (frame 1 (m/schema-fb sc) ""))
+         (p0 (fx+ 8 (len smsg)))
+         (built (mk-file-blocks frames p0 nil nil))
+         (parts (car built)) (blks (cdr built))
+         (ft (th/ok-or-raise (fb/finish (m/footer-fb sc nil blks nil)))))
+    (bytes-concat (append (list hdr smsg) (append parts (list (th/arrow-eos) ft (bytes-u32 (len ft)) "ARROW1"))))))
+
+;; Collects (parts . blocks) for crafted Arrow IPC file batches starting at file offset pos.
+(def- mk-file-blocks ((fs (list (pair str str))) (pos i64) (parts (list str)) (blks (list m/Block)))
+  -> (pair (list str) (list m/Block))
+  (if (null fs) (cons (reverse parts) (reverse blks))
+    (let* ((ent (car fs)) (mh (car ent)) (bd (cdr ent)) (ml (len mh)) (bl (len bd)))
+      (mk-file-blocks (cdr fs) (fx+ pos (fx+ ml bl))
+                      (cons bd (cons mh parts)) (cons (m/make-block pos ml bl) blks)))))
+
+;; Builds a List<Utf8> (meta-frame . body) pair (bad-list? -> decreasing list offsets; bad-child? -> decreasing utf8 offsets).
+(def- mk-list-utf8-parts ((bad-list? bool) (bad-child? bool)) -> (pair str str)
+  (let* ((lo (th/pack-u32s (if bad-list? (list 0 2 1) (list 0 1 2)) (strbuf-new 12)))
+         (uo (th/pack-u32s (if bad-child? (list 0 2 1) (list 0 1 2)) (strbuf-new 12)))
+         (body (cat lo "\0\0\0\0" uo "\0\0\0\0" "ab\0\0\0\0\0\0"))
+         (rb (m/record-batch-fb 2 (list (cons 2 0) (cons 2 0))
+                                (list (cons 0 0) (cons 0 12) (cons 0 0) (cons 16 12) (cons 32 2)) -1))
+         (meta (th/frame-body (m/message-fb 3 rb (len body) nil) "")))
+    (cons meta body)))
+
+;; R6 Opus M1: exact base parity for List<Utf8> dual decreasing offset validation order (both 1-batch and 2-batch):
+;; - 1-batch uncompressed read-ipc & file-batch use mode 0 (child-first utf8 offset error, matching base);
+;; - 1-batch validate-table/validate-table-full AND 2-batch read-ipc/validate-table/validate-table-full use parent-first
+;;   list offset error (matching mmap-validate-table and base);
+;; - read-stream and stream-next BOTH report child-before-parent utf8 offset error on 1-batch and 2-batch!
+(def- w3e4-r4-list-utf8-file-vs-stream-check? () -> bool
+  (let* ((sc-lu (w/schema (list (w/field "xs" (m/TList) nil (list (w/field "item" (m/TUtf8) nil nil)))) nil))
+         (e-list "arrow: list offsets are decreasing or out of range")
+         (e-utf8 "arrow: utf8 offsets are decreasing or out of range")
+         (p-ok (mk-list-utf8-parts nil nil))
+         (p-dual (mk-list-utf8-parts t t))
+         (file-1b (mk-crafted-file sc-lu (list p-dual)))
+         (file-2b (mk-crafted-file sc-lu (list p-ok p-dual)))
+         (smsg (frame 1 (m/schema-fb sc-lu) ""))
+         (eos (th/arrow-eos))
+         (st-1b (cat smsg (car p-dual) (cdr p-dual) eos))
+         (st-2b (cat smsg (car p-ok) (cdr p-ok) (car p-dual) (cdr p-dual) eos))
+         (chk-file (lambda ((wire str) (want-ipc str) (want-fb str) (fb-idx i64)) -> bool
+                     (and (match (a/read-ipc wire) ((r/Err e) (equal e want-ipc)) (_ nil))
+                          (match (a/open-file wire)
+                            ((r/Ok f) (match (a/file-batch f fb-idx nil) ((r/Err e) (equal e want-fb)) (_ nil)))
+                            (_ nil))
+                          (match (a/read-ipc-structural wire)
+                            ((r/Ok tb)
+                             (and (match (a/validate-table tb) ((r/Err e) (equal e e-list)) (_ nil))
+                                  (match (a/validate-table-full tb) ((r/Err e) (equal e e-list)) (_ nil))))
+                            (_ nil)))))
+         (chk-stream (lambda ((wire str)) -> bool
+                       (and (match (a/read-stream wire) ((r/Err e) (equal e e-utf8)) (_ nil))
+                            (match (a/stream-open wire)
+                              ((r/Ok s0) (equal (drain-stream-err s0) e-utf8))
+                              (_ nil))))))
+    (and (funcall chk-file file-1b e-utf8 e-utf8 0)
+         (funcall chk-file file-2b e-list e-utf8 1)
+         (funcall chk-stream st-1b) (funcall chk-stream st-2b))))
+
+;; Counts how many valid Ok slots in rs[i..n) share a backing string of length in [lo..hi] that is pointer-equal
+;; to target (or discovers the first such backing string when target is nil).
+(def- count-shared-prefix-src ((rs (vec (r/Result m/Buf str))) (i i64) (n i64) (lo i64) (hi i64)
+                               (target (? str)) (cnt i64)) -> i64
+  (if (fx>= i n) cnt
+    (match (at rs i)
+      ((r/Ok b)
+       (let* ((s (m/buf-src b)) (sl (len s)))
+         (cond
+           ((or (fx< sl lo) (fx> sl hi))
+            (count-shared-prefix-src rs (fx+ i 1) n lo hi target cnt))
+           ((null target)
+            (count-shared-prefix-src rs (fx+ i 1) n lo hi s (fx+ cnt 1)))
+           ((eq s target)
+            (count-shared-prefix-src rs (fx+ i 1) n lo hi target (fx+ cnt 1)))
+           (t (count-shared-prefix-src rs (fx+ i 1) n lo hi target cnt)))))
+      (_ (count-shared-prefix-src rs (fx+ i 1) n lo hi target cnt)))))
+
+;; Builds a bad 0-byte ZSTD Arrow buffer with n-empty empty Raw blocks (3 B each -> weight = 3*n + 10) + wrong XXH64 checksum.
+(def- mk-bad0-zstd-blocks ((n-empty i64)) -> str
+  (let* ((zeros (bytes-from-tvec (u8-vec-make (fx* n-empty 3) 0) 0 (fx* n-empty 3)))
+         (last-blk (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 0))))
+    (cat (bytes-u64 0) (bytes-u32 4247762216) (bytes-byte 36) (bytes-byte 0)
+         zeros last-blk (bytes-u32 3735928559))))
+
+;; Builds a valid 64-byte ZSTD RLE Arrow buffer of byte b (FHD=0x20 Single_Segment + 1B FCS=64 -> weight ~432).
+(def- mk-zstd-rle64-arrow ((b i64)) -> str
+  (let ((bh (fxor 3 (fxshl 64 3))))
+    (cat (bytes-u64 64) (bytes-u32 4247762216) (bytes-byte 32) (bytes-byte 64)
+         (bytes-byte (fxand bh 255)) (bytes-byte (fxand (fxshr bh 8) 255)) (bytes-byte (fxand (fxshr bh 16) 255))
+         (bytes-byte b))))
+
+;; Builds distinct LZ4 jobs and expected payloads for the 28-job partial-prefix reuse test.
+(def- mk-r4-prefix-jobs ((i i64) (n i64) (bad-i i64) (js (list rd/Job)) (ps (list str))) -> (pair (vec rd/Job) (vec str))
+  (if (fx>= i n) (cons (apply vec (reverse js)) (apply vec (reverse ps)))
+    (let* ((sz (cond ((fx< i 4) 262144) ((fx< i 8) 260000) (t (fx+ 131072 (fx* (fx- i 8) 64)))))
+           (pay (mk-mod-str (fx+ i 1) (fx+ (fx+ i 1) sz) (strbuf-new sz)))
+           (fr (th/ok-or-raise (z4/frame pay)))
+           ;; For slot bad-i, corrupt near end of compressed block so lz4-frame-precheck == 1 but decode fails late!
+           (wire (if (fx= i bad-i)
+                   (cat (bytes-u64 sz) (sub fr 0 (fx- (len fr) 20)) "ZZZZZZZZZZZZ" (sub fr (fx- (len fr) 8) (len fr)))
+                   (cat (bytes-u64 sz) fr))))
+      (mk-r4-prefix-jobs (fx+ i 1) n bad-i (cons (rd/make-job wire 0 (len wire) 0) js) (cons pay ps)))))
+
+;; Builds 48 ZSTD jobs for the bad-0-byte-at-exact-prefix-boundary test (16x32KiB + 15x4KiB + bad0 + 16x64B).
+(def- mk-r4-zstd-boundary-jobs ((i i64) (bad0 str) (js (list rd/Job)) (ps (list str))) -> (pair (vec rd/Job) (vec str))
+  (if (fx>= i 48) (cons (apply vec (reverse js)) (apply vec (reverse ps)))
+    (let* ((b (fx+ 65 (fxmod i 26)))
+           (pair1 (cond
+                    ((fx< i 16) (cons (mk-zstd-rle-arrow 32768 b) (bytes-from-tvec (u8-vec-make 32768 b) 0 32768)))
+                    ((fx< i 31) (cons (mk-zstd-rle-arrow 4096 b) (bytes-from-tvec (u8-vec-make 4096 b) 0 4096)))
+                    ((fx= i 31) (cons bad0 ""))
+                    (t (cons (mk-zstd-rle64-arrow b) (bytes-from-tvec (u8-vec-make 64 b) 0 64))))))
+      (mk-r4-zstd-boundary-jobs (fx+ i 1) bad0
+        (cons (rd/make-job (car pair1) 0 (len (car pair1)) 1) js) (cons (cdr pair1) ps)))))
+
+;; Builds 17 distinct 2.3 MiB high-ratio (>200x > 32x) non-zero LZ4 jobs so bucket 15 has 2 x 2.3 MiB = 4.6 MiB > 4 MiB!
+(def- mk-r4-hi4m-jobs ((i i64) (n i64) (js (list rd/Job)) (bs (list i64))) -> (pair (vec rd/Job) (vec i64))
+  (if (fx>= i n) (cons (apply vec (reverse js)) (apply vec (reverse bs)))
+    (let* ((b (fx+ 65 i))
+           (pay (bytes-from-tvec (u8-vec-make 2300000 b) 0 2300000))
+           (wire (cat (bytes-u64 2300000) (th/ok-or-raise (z4/frame pay)))))
+      (mk-r4-hi4m-jobs (fx+ i 1) n (cons (rd/make-job wire 0 (len wire) 0) js) (cons b bs)))))
+
+;; Verifies every slot i in [0..n) of rs has exact length want-len and starts/mids/ends with byte bs[i] (non-zero!).
+(def- check-hi4m-res ((rs (vec (r/Result m/Buf str))) (bs (vec i64)) (i i64) (n i64) (want-len i64)) -> bool
+  (if (fx>= i n) t
+    (match (at rs i)
+      ((r/Ok buf)
+       (let ((s (m/buf-src buf)) (o (m/buf-off buf)) (ln (m/buf-len buf)) (wb (at bs i)))
+         (and (fx= ln want-len)
+              (fx= (byte s o) wb)
+              (fx= (byte s (fx+ o (fxshr want-len 1))) wb)
+              (fx= (byte s (fx+ o (fx- want-len 1))) wb)
+              (check-hi4m-res rs bs (fx+ i 1) n want-len))))
+      (_ nil))))
+
+;; R4 Opus M2 + GPT M2: caller-level run-jobs end-to-end tests killing all 3 mutants:
+;; 1. Multi-job LZ4 bucket partial prefix reuse (5 prefix + 1 late-fail + 1 256KiB suffix): exact bytes + eq prefix reuse;
+;; 2. Bad 0-byte ZSTD job at exact prefix boundary off == blen == 1024 > 0: MUST return Err, not Ok empty-buf;
+;; 3. High-ratio > 4 MiB bucket (dec-flat-job0-first) with distinct non-zero bytes in job 0 (both run-jobs & direct)!
+(def- w3e4-r4-prefix-reuse-and-job0-check? () -> bool
+  (let* (;; 1. Multi-job LZ4 partial prefix reuse (28 jobs -> 4 buckets, bucket 0 has 5 valid prefix + bad slot 4 + 256 KiB slot 0!)
+         (p1 (mk-r4-prefix-jobs 0 28 4 nil nil))
+         (j1 (car p1)) (pays1 (cdr p1))
+         (r1a (rd/run-jobs j1)) (r1b (rd/run-jobs-detached j1))
+         ;; Prefix of bucket 0 is 5 x ~132 KiB = ~660 KiB (strictly in [550 KiB .. 800 KiB], < 1.18 MiB full bucket & > 132 KiB retry).
+         (ok-p1 (and (check-distinct-res r1a pays1 0 28 4 -1)
+                     (check-distinct-res r1b pays1 0 28 4 -1)
+                     (fx>= (count-shared-prefix-src r1a 0 28 550000 800000 nil 0) 5)
+                     (fx>= (count-shared-prefix-src r1b 0 28 550000 800000 nil 0) 5)))
+         ;; 2. Bad 0-byte ZSTD at exact prefix boundary (off == blen == 1024 > 0 inside bucket 15!)
+         (bad0 (mk-bad0-zstd-blocks 500))
+         (p2 (mk-r4-zstd-boundary-jobs 0 bad0 nil nil))
+         (j2 (car p2)) (pays2 (cdr p2))
+         (r2a (rd/run-jobs j2)) (r2b (rd/run-jobs-detached j2))
+         (ok-p2 (and (check-distinct-res r2a pays2 0 48 31 -1)
+                     (check-distinct-res r2b pays2 0 48 31 -1)
+                     (match (at r2a 31) ((r/Err e) (equal e "arrow: zstd: content checksum mismatch")) (_ nil))
+                     (match (at r2b 31) ((r/Err e) (equal e "arrow: zstd: content checksum mismatch")) (_ nil))
+                     (fx>= (count-shared-prefix-src r2a 32 48 1024 1024 nil 0) 16)
+                     (fx>= (count-shared-prefix-src r2b 32 48 1024 1024 nil 0) 16)))
+         ;; 3. High-ratio > 4 MiB bucket (dec-flat-job0-first) end-to-end through run-jobs AND direct decompress-bucket-flat!
+         (p3 (mk-r4-hi4m-jobs 0 17 nil nil))
+         (j3 (car p3)) (bs3 (cdr p3))
+         (r3a (rd/run-jobs j3)) (r3b (rd/run-jobs-detached j3))
+         (h0 (bytes-from-tvec (u8-vec-make 1572864 65) 0 1572864))
+         (h1 (bytes-from-tvec (u8-vec-make 1572864 66) 0 1572864))
+         (h2 (bytes-from-tvec (u8-vec-make 1572864 67) 0 1572864))
+         (fh0 (th/ok-or-raise (z4/frame h0))) (fh1 (th/ok-or-raise (z4/frame h1))) (fh2 (th/ok-or-raise (z4/frame h2)))
+         (flat4m (z4/decompress-bucket-flat (list (z4/make-decspec fh0 0 (len fh0) 1572864)
+                                                  (z4/make-decspec fh1 0 (len fh1) 1572864)
+                                                  (z4/make-decspec fh2 0 (len fh2) 1572864))))
+         (ok-p3 (and (check-hi4m-res r3a bs3 0 17 2300000)
+                     (check-hi4m-res r3b bs3 0 17 2300000)
+                     (not (null flat4m))
+                     (fx= (len flat4m) 4718592)
+                     (fx= (byte flat4m 0) 65) (fx= (byte flat4m 1572863) 65)
+                     (fx= (byte flat4m 1572864) 66) (fx= (byte flat4m 3145727) 66)
+                     (fx= (byte flat4m 3145728) 67) (fx= (byte flat4m 4718591) 67))))
+    (and ok-p1 ok-p2 ok-p3)))
+
+;; R5/R6 GPT M1 + Opus M1: 1-batch uncompressed file mixed-error column order (exact base parity via mode 0):
+;; - Col 0 Utf8 decreasing offsets + Col 1 short Int64 data buffer -> read-ipc, file-batch, read-stream, and
+;;   stream-next ALL report Col 0's "arrow: utf8 offsets are decreasing or out of range" (never masked by Col 1);
+;; - Col 0 List<Utf8> dual decreasing offsets + Col 1 short Int64 -> read-ipc, file-batch, read-stream, and
+;;   stream-next ALL report child-first "arrow: utf8 offsets are decreasing or out of range" (exact base parity)!
+(def- w3e4-r5-mixed-error-col-order-check? () -> bool
+  (let* ((e-utf8 "arrow: utf8 offsets are decreasing or out of range")
+         (eos (th/arrow-eos))
+         (bad-off (th/pack-u32s (list 0 2 1) (strbuf-new 12)))
+         ;; Case 1: 1-batch uncompressed [Utf8(decreasing offsets), Int64(short 8B < 16B)]
+         (sc-ui (w/schema (list (w/field "s" (m/TUtf8) nil nil) (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (b-ui (cat bad-off "\0\0\0\0" "ab\0\0\0\0\0\0" "\0\0\0\0\0\0\0\0"))
+         (rb-ui (m/record-batch-fb 2 (list (cons 2 0) (cons 2 0))
+                                   (list (cons 0 0) (cons 0 12) (cons 16 2) (cons 0 0) (cons 24 8)) -1))
+         (m-ui (th/frame-body (m/message-fb 3 rb-ui (len b-ui) nil) ""))
+         (f-ui (mk-crafted-file sc-ui (list (cons m-ui b-ui))))
+         (s-ui (cat (frame 1 (m/schema-fb sc-ui) "") m-ui b-ui eos))
+         ;; Case 2: 1-batch uncompressed [List<Utf8>(dual decreasing offsets), Int64(short 8B < 16B)]
+         (sc-lui (w/schema (list (w/field "xs" (m/TList) nil (list (w/field "item" (m/TUtf8) nil nil)))
+                                 (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (b-lui (cat bad-off "\0\0\0\0" bad-off "\0\0\0\0" "ab\0\0\0\0\0\0" "\0\0\0\0\0\0\0\0"))
+         (rb-lui (m/record-batch-fb 2 (list (cons 2 0) (cons 2 0) (cons 2 0))
+                                    (list (cons 0 0) (cons 0 12) (cons 0 0) (cons 16 12) (cons 32 2) (cons 0 0) (cons 40 8)) -1))
+         (m-lui (th/frame-body (m/message-fb 3 rb-lui (len b-lui) nil) ""))
+         (f-lui (mk-crafted-file sc-lui (list (cons m-lui b-lui))))
+         (s-lui (cat (frame 1 (m/schema-fb sc-lui) "") m-lui b-lui eos))
+         (chk-f (lambda ((wire str) (want str)) -> bool
+                  (and (match (a/read-ipc wire) ((r/Err e) (equal e want)) (_ nil))
+                       (match (a/open-file wire)
+                         ((r/Ok f) (match (a/file-batch f 0 nil) ((r/Err e) (equal e want)) (_ nil)))
+                         (_ nil)))))
+         (chk-s (lambda ((wire str) (want str)) -> bool
+                  (and (match (a/read-stream wire) ((r/Err e) (equal e want)) (_ nil))
+                       (match (a/stream-open wire)
+                         ((r/Ok st) (equal (drain-stream-err st) want))
+                         (_ nil))))))
+    (and (funcall chk-f f-ui e-utf8) (funcall chk-s s-ui e-utf8)
+         (funcall chk-f f-lui e-utf8) (funcall chk-s s-lui e-utf8))))
+
+;; Builds a 1-Raw_Block Single_Segment ZSTD Arrow buffer with 1-byte FCS fcs, payload pay, and Arrow prefix arrow-lim.
+(def- mk-zstd-raw1-arrow ((fcs i64) (pay str) (arrow-lim i64)) -> str
+  (let ((bh (fxor 1 (fxshl (len pay) 3))))
+    (cat (bytes-u64 arrow-lim) (bytes-u32 4247762216) (bytes-byte 32) (bytes-byte fcs)
+         (bytes-byte (fxand bh 255)) (bytes-byte (fxand (fxshr bh 8) 255)) (bytes-byte (fxand (fxshr bh 16) 255))
+         pay)))
+
+;; Builds a 1-Raw_Block non-single-segment ZSTD Arrow buffer with Window_Descriptor wd and payload pay.
+(def- mk-zstd-win-raw-arrow ((wd i64) (pay str)) -> str
+  (let ((bh (fxor 1 (fxshl (len pay) 3))))
+    (cat (bytes-u64 (len pay)) (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte wd)
+         (bytes-byte (fxand bh 255)) (bytes-byte (fxand (fxshr bh 8) 255)) (bytes-byte (fxand (fxshr bh 16) 255))
+         pay)))
+
+;; Builds 33 ZSTD jobs: 16 x 32 KiB RLE + 16 x 64 B RLE + 1 injected job at slot 32 (total valid = 513 KiB -> 16 buckets).
+(def- mk-r6-zstd-precheck-jobs ((i i64) (bad str) (js (list rd/Job))) -> (vec rd/Job)
+  (if (fx>= i 33) (apply vec (reverse js))
+    (let* ((b (fx+ 65 (fxmod i 26)))
+           (w (cond ((fx< i 16) (mk-zstd-rle-arrow 32768 b))
+                    ((fx< i 32) (mk-zstd-rle64-arrow b))
+                    (t bad))))
+      (mk-r6-zstd-precheck-jobs (fx+ i 1) bad (cons (rd/make-job w 0 (len w) 1) js)))))
+
+;; Counts Ok slots in rs[i..n) whose backing string has exact length want-len (verifies no bucket poisoning).
+(def- count-exact-src-len ((rs (vec (r/Result m/Buf str))) (i i64) (n i64) (want-len i64) (cnt i64)) -> i64
+  (if (fx>= i n) cnt
+    (match (at rs i)
+      ((r/Ok b) (count-exact-src-len rs (fx+ i 1) n want-len (if (fx= (len (m/buf-src b)) want-len) (fx+ cnt 1) cnt)))
+      (_ (count-exact-src-len rs (fx+ i 1) n want-len cnt)))))
+
+;; R6 Opus L1 mutant-killers:
+;; (a) declared size mismatch on raw ZSTD frame in zstd-scan-frame (raw-only? t & nil: decl < lim and decl > lim);
+;; (b) ZSTD > 128 MiB window limit rejection (wd=136 128 MiB ok, wd=137 144 MiB & wd=144 256 MiB rejected);
+;; (c) decoded length mismatch in dec-flat-loop (both k=3 checksummed and k=0 fast no-FCS short LZ4 frames).
+(def- w3e4-r6-l1-mutant-kills-check? () -> bool
+  (let* (;; (a) Raw ZSTD declared size mismatch (decl=4 < lim=8, decl=12 > lim=8, control decl=8 == lim=8, + 2-raw-block precheck)
+         (zr-lt (mk-zstd-raw1-arrow 4 "abcd" 8))
+         (zr-gt (mk-zstd-raw1-arrow 12 "abcdefghijkl" 8))
+         (zr-ok (mk-zstd-raw1-arrow 8 "abcdefgh" 8))
+         (j-lt (rd/make-job zr-lt 0 (len zr-lt) 1))
+         (j-gt (rd/make-job zr-gt 0 (len zr-gt) 1))
+         (j-ok (rd/make-job zr-ok 0 (len zr-ok) 1))
+         (bh2-0 (fxshl 2 3))
+         (bh2-1 (fxor 1 (fxshl 2 3)))
+         (zr2-lt (cat (bytes-u64 8) (bytes-u32 4247762216) (bytes-byte 32) (bytes-byte 4)
+                      (bytes-byte (fxand bh2-0 255)) (bytes-byte 0) (bytes-byte 0) "ab"
+                      (bytes-byte (fxand bh2-1 255)) (bytes-byte 0) (bytes-byte 0) "cd"))
+         (r-a33 (rd/run-jobs (mk-r6-zstd-precheck-jobs 0 zr2-lt nil)))
+         (ok-a (and (r/err-p (rd/run-job j-lt))
+                    (r/err-p (at (rd/run-jobs (vec j-lt)) 0))
+                    (r/err-p (at (rd/run-jobs-detached (vec j-lt)) 0))
+                    (r/err-p (rd/run-job j-gt))
+                    (r/err-p (at (rd/run-jobs (vec j-gt)) 0))
+                    (job-slot-eq? (rd/run-jobs (vec j-ok)) 0 "abcdefgh")
+                    (r/err-p (at r-a33 32))
+                    (fx= (count-exact-src-len r-a33 0 32 32832 0) 32)))
+         ;; (b) ZSTD > 128 MiB window limit rejection (wd=136 ok, wd=137 144 MiB & wd=144 256 MiB rejected + precheck)
+         (e-win "arrow: zstd: window exceeds limit")
+         (zw-128 (mk-zstd-win-raw-arrow 136 "12345678"))
+         (zw-144 (mk-zstd-win-raw-arrow 137 "12345678"))
+         (zw-256 (mk-zstd-win-raw-arrow 144 "12345678"))
+         (jw-128 (rd/make-job zw-128 0 (len zw-128) 1))
+         (jw-144 (rd/make-job zw-144 0 (len zw-144) 1))
+         (jw-256 (rd/make-job zw-256 0 (len zw-256) 1))
+         (bh-rle (fxor 3 (fxshl 8 3)))
+         (zw-rle144 (cat (bytes-u64 8) (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte 137)
+                         (bytes-byte (fxand bh-rle 255)) (bytes-byte 0) (bytes-byte 0) (bytes-byte 65)))
+         (r-b33 (rd/run-jobs (mk-r6-zstd-precheck-jobs 0 zw-rle144 nil)))
+         (chk-win-err (lambda ((j rd/Job)) -> bool
+                        (and (match (rd/run-job j) ((r/Err e) (equal e e-win)) (_ nil))
+                             (match (at (rd/run-jobs (vec j)) 0) ((r/Err e) (equal e e-win)) (_ nil))
+                             (match (at (rd/run-jobs-detached (vec j)) 0) ((r/Err e) (equal e e-win)) (_ nil)))))
+         (ok-b (and (job-slot-eq? (rd/run-jobs (vec jw-128)) 0 "12345678")
+                    (job-slot-eq? (rd/run-jobs-detached (vec jw-128)) 0 "12345678")
+                    (funcall chk-win-err jw-144)
+                    (funcall chk-win-err jw-256)
+                    (match (at r-b33 32) ((r/Err e) (equal e e-win)) (_ nil))
+                    (fx= (count-exact-src-len r-b33 0 32 32832 0) 32)))
+         ;; (c) Decoded length mismatch in dec-flat-loop (both k=3 checksummed & k=0 fast no-FCS LZ4 frames!)
+         (p32 "0123456789abcdef0123456789abcdef")
+         (p16 "short-16-bytes!!")
+         (f32 (th/ok-or-raise (z4/frame p32)))
+         (f-fast (mk-lz4-nosize-frame p16 nil))
+         (f-ck (mk-lz4-nosize-frame p16 t))
+         (sp32 (z4/make-decspec f32 0 (len f32) 32))
+         (sp-fast-bad (z4/make-decspec f-fast 0 (len f-fast) 32))
+         (sp-ck-bad (z4/make-decspec f-ck 0 (len f-ck) 32))
+         (sp-ck-ok (z4/make-decspec f-ck 0 (len f-ck) 16))
+         (ok-c (and (equal (z4/decompress-bucket-flat (list sp32 sp-ck-bad)) p32)
+                    (equal (z4/decompress-bucket-flat (list sp32 sp-fast-bad)) p32)
+                    (null (z4/decompress-bucket-flat (list sp-ck-bad sp32)))
+                    (null (z4/decompress-bucket-flat (list sp-fast-bad sp32)))
+                    (equal (z4/decompress-bucket-flat (list sp32 sp-ck-ok)) (cat p32 p16)))))
+    (and ok-a ok-b ok-c)))
+
 ;; Entry point.
 (def main () -> str (!io !try)
   (let* ((pure (run-all (list (cons "H2a nested dictionary replacement" (lambda () (nested-replacement?)))
@@ -2046,7 +3005,20 @@
                               (cons "dict chunk schema uniformity across validate-tree & dict-array" (lambda () (dict-schema-validation-check?)))
                               (cons "multi-chunk prefix/dict-extends, span-eq? tail & same-array? walker" (lambda () (concat-same-array-deep-check?)))
                               (cons "3-chunk schema, hop-depth, validate-work dict/depth & writer collect-dicts" (lambda () (schema-validate-writer-deep-check?)))
-                              (cons "stream dict-plan replacement, shared-Dict concat, wide struct & collect-dicts" (lambda () (dict-plan-and-shared-walker-check?))))
+                              (cons "stream dict-plan replacement, shared-Dict concat, wide struct & collect-dicts" (lambda () (dict-plan-and-shared-walker-check?)))
+                              (cons "W3E-4 flat LZ4 bucket (>64x, raw2, cksum, decline guards)" (lambda () (w3e4-flat-lz4-bucket-check?)))
+                              (cons "W3E-4 par-let 2..3, >126/>512 LZ4/ZSTD/mixed, skewed validation & stream first-error" (lambda () (w3e4-par-jobs-and-stream-order-check?)))
+                              (cons "W3E-4 pure-ZSTD flat buckets (RLE dctx, raw2, >126, corrupt fallback & par3)" (lambda () (w3e4-zstd-bucket-check?)))
+                              (cons "W3E-4 R2 distinct par-let 2/3, 1-spec >16MiB LZ4 & 0-byte invalid ZSTD" (lambda () (w3e4-r2-distinct-par23-check?)))
+                              (cons "W3E-4 R2 dual-error both orders (all 5 tiers) & sat-add-fx overflow" (lambda () (w3e4-r2-dual-err-tiers-check?)))
+                              (cons "W3E-4 R2 read-stream same-batch/cross-batch order & hostile ZSTD/LZ4" (lambda () (w3e4-r2-stream-and-hostile-check?)))
+                              (cons "W3E-4 R3 List<Utf8> post-order & replay 2-error order (GPT H1/Opus M2)" (lambda () (w3e4-r3-postorder-and-replay-check?)))
+                              (cons "W3E-4 R3 scan-2or3/first-str-err/run-res-2or3/scatter-fb-vec/partial LZ4" (lambda () (w3e4-r3-val-and-fallback-mutants-check?)))
+                              (cons "W3E-4 R3 0-byte bad-cksum ZSTD bucket, no-FCS short LZ4 & hostile ZSTD" (lambda () (w3e4-r3-zstd-lz4-edge-check?)))
+                              (cons "W3E-4 R4 List<Utf8> file-vs-stream exact validation order (Opus M1)" (lambda () (w3e4-r4-list-utf8-file-vs-stream-check?)))
+                              (cons "W3E-4 R4 run-jobs prefix reuse, bad-0B boundary & >4MiB job0 (Opus/GPT M2)" (lambda () (w3e4-r4-prefix-reuse-and-job0-check?)))
+                              (cons "W3E-4 R5/R6 1-batch uncompressed read-ipc mixed-error column order (GPT/Opus M1)" (lambda () (w3e4-r5-mixed-error-col-order-check?)))
+                              (cons "W3E-4 R6 L1 mutants (raw ZSTD decl mismatch, >128MiB window, dec-flat-loop short)" (lambda () (w3e4-r6-l1-mutant-kills-check?))))
                         t))
          (h6 (report "H6 builder raises" (builder-raises?))) (h7 (report "H7 vector shapes" (vector-shapes?)))
          (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?))))

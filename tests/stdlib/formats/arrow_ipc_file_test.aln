@@ -1793,12 +1793,179 @@
          (_db0 (sys-unlink p-bad0)))
     (and ok-read ok-err ok-z2 ok-bad0)))
 
+;; Repeats batch b k times onto acc.
+(def- rep-file-batches ((k i64) (b m/Batch) (acc (list m/Batch))) -> (list m/Batch)
+  (if (fx<= k 0) acc (rep-file-batches (fx- k 1) b (cons b acc))))
+
+;; Writes parts list to path via fd-open.
+(def- write-file-parts-disk ((path str) (ps (list str))) -> bool !fs
+  (let ((fd (fd-open path 21 384)))
+    (if (fx< fd 0) nil
+      (progn (write-parts-disk-loop fd ps) (fd-close fd) t))))
+
+(def- write-parts-disk-loop ((fd i64) (ps (list str))) -> i64 !fs
+  (if (null ps) 0 (progn (fd-write-append fd (car ps)) (write-parts-disk-loop fd (cdr ps)))))
+
+;; Verifies W3E-4 multi-core parity across read-file-mmap, read-file-os, read-ipc, and validate-table-full on:
+;; (1) skewed 140-batch (>126 batches, >512 active buffers) LZ4 file, (2) 16-batch dictionary+delta LZ4 file, and
+;; (3) 16-batch corrupt LZ4 file (exact error parity across all readers).
+(def- check-w3e4-multicore-file-parity ((dir str)) -> bool (!io !fs-ro !fs !try)
+  (let* ((sc4 (w/schema (list (w/field "id" (m/TInt 64 t) nil nil) (w/field "v" (m/TFloat 2) nil nil)
+                              (w/field "s" (m/TUtf8) nil nil) (w/field "t" (m/TInt 32 t) nil nil)) nil))
+         (mk-b (lambda ((n i64) (k i64)) -> m/Batch
+                 (let* ((iv (i64-vec-make n k))
+                        (fv (f64-vec-make n (f64 k)))
+                        (ob (th/rep-strbuf (bytes-u32 0) (fx+ n 1) (strbuf-new (fxshl (fx+ n 1) 2))))
+                        (ua (m/make-array (m/TUtf8) n 0 (m/empty-buf)
+                                          (m/make-buf ob 0 (fxshl (fx+ n 1) 2))
+                                          (m/empty-buf) (vec) nil)))
+                   (w/batch n (list (th/ok-or-raise (w/int-array-vec (m/TInt 64 t) iv nil))
+                                    (th/ok-or-raise (w/float-array-vec 2 fv nil))
+                                    ua
+                                    (th/ok-or-raise (w/int-array-vec (m/TInt 32 t) iv nil)))))))
+         (bs140 (cons (funcall mk-b 32768 11) (cons (funcall mk-b 32768 22) (rep-file-batches 138 (funcall mk-b 256 33) nil))))
+         (p140 (cat dir "/w3e4_skew140_lz4.arrow"))
+         (w140 (write-file-parts-disk p140 (th/ok-or-raise (w/write-file-parts sc4 bs140 (w/make-options 0 8 nil 67108864)))))
+         (ok140 (and w140
+                     (match (af/read-file-mmap p140)
+                       ((r/Ok mt)
+                        (let* ((mbs (af/mmaptable-batches mt))
+                               (ok (and (fx= (len mbs) 140)
+                                        (fx= (sum-mrows mbs 0) (fx+ 65536 (fx* 138 256)))
+                                        (= (af/mmap-int-at (at (af/mmapbatch-columns (nth 0 mbs)) 0) 0) 11)
+                                        (= (af/mmap-int-at (at (af/mmapbatch-columns (nth 1 mbs)) 0) 32767) 22)
+                                        (= (af/mmap-int-at (at (af/mmapbatch-columns (nth 139 mbs)) 3) 255) 33)
+                                        (r/ok-p (af/mmap-validate-table mt)))))
+                          (af/mmap-table-close mt) ok))
+                       (_ nil))
+                     (match (af/read-file-os p140)
+                       ((r/Ok tb) (and (fx= (len (a/table-batches tb)) 140)
+                                       (fx= (sum-rows (a/table-batches tb) 0) (fx+ 65536 (fx* 138 256)))
+                                       (r/ok-p (a/validate-table-full tb))))
+                       (_ nil))
+                     (match (a/read-ipc (read-file p140))
+                       ((r/Ok tb) (and (fx= (len (a/table-batches tb)) 140)
+                                       (= (a/int-at (at (m/batch-columns (nth 139 (a/table-batches tb))) 0) 0) 33)))
+                       (_ nil))))
+         (_d140 (sys-unlink p140))
+         ;; 2. 16-batch dictionary + delta LZ4 file parity across mmap, os, and in-memory read-ipc.
+         (scd (w/schema (list (w/dict-field "d" (m/TUtf8) (m/TInt 32 t) 7 nil nil)) nil))
+         (dc0 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "red" "green") nil)))
+         (dc1 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "blue" "gold") nil)))
+         (da0 (th/ok-or-raise (w/dict-array 7 (m/TInt 32 t) (list 0 1 0 1) nil (list dc0))))
+         (da1 (th/ok-or-raise (w/dict-array 7 (m/TInt 32 t) (list 2 3 1 0) nil (list dc0 dc1))))
+         (bsd (rep-file-batches 8 (w/batch 4 (list da0)) (rep-file-batches 8 (w/batch 4 (list da1)) nil)))
+         (pd (cat dir "/w3e4_dict16_lz4.arrow"))
+         (_wd (write-file pd (th/ok-or-raise (w/write-file scd bsd (w/make-options 0 8 nil 67108864)))))
+         (okd (and (match (af/read-file-mmap pd)
+                     ((r/Ok mt)
+                      (let ((ok (and (fx= (len (af/mmaptable-batches mt)) 16) (r/ok-p (af/mmap-validate-table mt)))))
+                        (af/mmap-table-close mt) ok))
+                     (_ nil))
+                   (match (af/read-file-os pd)
+                     ((r/Ok tb) (and (fx= (len (a/table-batches tb)) 16) (r/ok-p (a/validate-table-full tb))))
+                     (_ nil))))
+         (_dd (sys-unlink pd))
+         ;; 3. Corrupt 16-batch LZ4 file: flip bytes strictly inside batch 11's compressed LZ4 block payload (NOT
+         ;;    FlatBuffers metadata!) -> all 3 readers reject with exact identical "arrow: lz4: ..." error!
+         (sc1 (w/schema (list (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (b1c (w/batch 1024 (list (th/ok-or-raise (w/int-array-vec (m/TInt 64 t) (mk-ramp-i64 0 1024 (i64-vec-make 1024 0)) nil)))))
+         (ok16-bytes (th/ok-or-raise (w/write-file sc1 (rep-file-batches 16 b1c nil) (w/make-options 0 8 nil 67108864))))
+         (lz11-pos (find-nth-u32 ok16-bytes 8 (len ok16-bytes) 407708164 11))
+         (pc (cat dir "/w3e4_bad16_lz4.arrow"))
+         (_wc (write-file pc ok16-bytes))
+         ;; Offset +20 lands strictly inside batch 11's LZ4 compressed block (after 15B frame header + 4B block size).
+         (_cor
+           (let ((fd (fd-open pc 2 0)))
+             (cond
+               ((and (fx>= fd 0) (fx>= lz11-pos 0))
+                (progn (fd-pwrite fd "XXXXXXXX" (fx+ lz11-pos 20)) (fd-close fd) 0))
+               ((fx>= fd 0) (progn (fd-close fd) 0))
+               (t 0))))
+         (em (match (af/read-file-mmap pc) ((r/Err e) e) (_ "")))
+         (eo (match (af/read-file-os pc) ((r/Err e) e) (_ "")))
+         (ei (match (a/read-ipc (read-file pc)) ((r/Err e) e) (_ "")))
+         (okc (and (fx>= lz11-pos 0) (string-eq-at em 0 "arrow: lz4:") (equal em eo) (equal em ei)))
+         (_dc (sys-unlink pc)))
+    (and ok140 okd okc)))
+
+;; Drains stream-next until EndOfStream or Err, returning the Err string or "".
+(def- drain-stream-err ((st a/Stream)) -> str
+  (match (a/stream-next st)
+    ((r/Err e) e)
+    ((r/Ok p) (if (null (car p)) "" (drain-stream-err (cdr p))))))
+
+;; Verifies all 5 file-reader entrypoints on path: read-ipc (want-ipc), file-batch[fb-idx] (want-fb), and
+;; read-file-os, validate-table-full, mmap-validate-table (want-par).
+(def- chk-list-utf8-all4 ((path str) (want-ipc str) (want-fb str) (fb-idx i64) (want-par str)) -> bool (!fs-ro !fs !try)
+  (let* ((wire (read-file path))
+         (ok-ipc (match (a/read-ipc wire) ((r/Err e) (equal e want-ipc)) (_ nil)))
+         (ok-fb (match (a/open-file wire)
+                  ((r/Ok f) (match (a/file-batch f fb-idx nil) ((r/Err e) (equal e want-fb)) (_ nil)))
+                  (_ nil)))
+         (ok-os (match (af/read-file-os path) ((r/Err e) (equal e want-par)) (_ nil)))
+         (ok-vf (match (a/read-ipc-structural wire)
+                  ((r/Ok tb) (match (a/validate-table-full tb) ((r/Err e) (equal e want-par)) (_ nil)))
+                  (_ nil)))
+         (ok-mm (match (af/read-file-mmap path)
+                  ((r/Ok mt)
+                   (let ((r (match (af/mmap-validate-table mt) ((r/Err e) (equal e want-par)) (_ nil))))
+                     (af/mmap-table-close mt) r))
+                  (_ nil))))
+    (and ok-ipc ok-fb ok-os ok-vf ok-mm)))
+
+;; R6 Opus M1: verifies EXACT base parity on dual-decreasing-offset List<Utf8> files (1-batch AND 2-batch):
+;; - 1-batch uncompressed read-ipc & file-batch return child-first utf8 error (mode 0, matching base);
+;; - 1-batch read-file-os/validate-table-full/mmap-validate-table AND 2-batch read-ipc/read-file-os/validate-table-full/
+;;   mmap-validate-table ALL return parent-first list error (matching base);
+;; - read-stream & stream-next BOTH return child-first utf8 offset error on 1-batch and 2-batch!
+(def- check-w3e4-r4-list-utf8-order ((dir str)) -> bool (!fs-ro !fs !try)
+  (let* ((sc-lu (w/schema (list (w/field "xs" (m/TList) nil (list (w/field "item" (m/TUtf8) nil nil)))) nil))
+         (e-list "arrow: list offsets are decreasing or out of range")
+         (e-utf8 "arrow: utf8 offsets are decreasing or out of range")
+         (lo-ok (th/pack-u32s (list 0 1 2) (strbuf-new 12)))
+         (lo-bad (th/pack-u32s (list 0 2 1) (strbuf-new 12)))
+         (b-ok (cat lo-ok "\0\0\0\0" lo-ok "\0\0\0\0" "ab\0\0\0\0\0\0"))
+         (b-dual (cat lo-bad "\0\0\0\0" lo-bad "\0\0\0\0" "ab\0\0\0\0\0\0"))
+         (mh (batch-meta 2 (list (cons 2 0) (cons 2 0))
+                         (list (cons 0 0) (cons 0 12) (cons 0 0) (cons 16 12) (cons 32 2)) -1 (len b-dual)))
+         (sm (schema-meta sc-lu))
+         (b0-off (fx+ 8 (len sm)))
+         (b1-off (fx+ b0-off (fx+ (len mh) (len b-ok))))
+         (p1 (cat dir "/r4_list_utf8_1b.arrow"))
+         (p2 (cat dir "/r4_list_utf8_2b.arrow"))
+         (_w1 (write-crafted-ipc p1 sc-lu (list (vec b0-off mh b-dual (len b-dual)))))
+         (_w2 (write-crafted-ipc p2 sc-lu (list (vec b0-off mh b-ok (len b-ok)) (vec b1-off mh b-dual (len b-dual)))))
+         (ok-f1 (chk-list-utf8-all4 p1 e-utf8 e-utf8 0 e-list))
+         (ok-f2 (chk-list-utf8-all4 p2 e-list e-utf8 1 e-list))
+         (_d1 (sys-unlink p1))
+         (_d2 (sys-unlink p2))
+         (st1 (cat sm mh b-dual (th/arrow-eos)))
+         (st2 (cat sm mh b-ok mh b-dual (th/arrow-eos)))
+         (ok-s1 (and (match (a/read-stream st1) ((r/Err e) (equal e e-utf8)) (_ nil))
+                     (match (a/stream-open st1) ((r/Ok s0) (equal (drain-stream-err s0) e-utf8)) (_ nil))))
+         (ok-s2 (and (match (a/read-stream st2) ((r/Err e) (equal e e-utf8)) (_ nil))
+                     (match (a/stream-open st2) ((r/Ok s0) (equal (drain-stream-err s0) e-utf8)) (_ nil)))))
+    (and ok-f1 ok-f2 ok-s1 ok-s2)))
+
 ;; Print the failures only after every check has executed, in the same order as the case list.
 (def- report-file-checks ((checks (list (pair str bool))) (ok bool)) -> bool !io
   (if (null checks) ok
     (let ((c (car checks)))
       (if (cdr c) (report-file-checks (cdr checks) ok)
         (progn (print (cat "FAIL: " (car c))) (report-file-checks (cdr checks) nil))))))
+
+;; Finds the byte offset of the nth (0-indexed) 32-bit little-endian needle in s[p..end), or -1.
+(def- find-nth-u32 ((s str) (p i64) (end i64) (needle i64) (rem i64)) -> i64
+  (cond
+    ((fx> (fx+ p 4) end) -1)
+    ((fx= (bytes-u32-at s p) needle)
+     (if (fx= rem 0) p (find-nth-u32 s (fx+ p 4) end needle (fx- rem 1))))
+    (t (find-nth-u32 s (fx+ p 1) end needle rem))))
+
+;; Builds an i64-vec of n deterministic ramp values (compressible non-trivial LZ4 payload).
+(def- mk-ramp-i64 ((i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v (mk-ramp-i64 (fx+ i 1) n (i64-vec-set v i (fx* (fxmod i 97) 131)))))
 
 ;; Entry point: runs every arrow_ipc_file check and prints ALL_TESTS_PASSED on success.
 (def main () -> str (!io !fs-ro !fs !exec !try)
@@ -1828,7 +1995,9 @@
                        (cons "Wave-2 R3 mixed-OS/high-expansion checks" (and (check-wave2-r3-seal dir) (check-aliased-density-guard dir)
                                                                            (check-empty-utf8-unpin dir) (check-os-tight-limit-precheck dir)))
                        (cons "materialize dict chunk schema hardening" (check-mat-dict-schema-hardening))
-                       (cons "parallel single-raw-block detach waves" (check-parallel-raw-block-detach dir))))
+                       (cons "parallel single-raw-block detach waves" (check-parallel-raw-block-detach dir))
+                       (cons "W3E-4 multi-core >126-batch skewed, dict+delta & corrupt parity" (check-w3e4-multicore-file-parity dir))
+                       (cons "W3E-4 R4 List<Utf8> all-4-file-readers vs stream parity (Opus M1)" (check-w3e4-r4-list-utf8-order dir))))
          (ok (report-file-checks checks t)))
     (sys-exec (list "/usr/bin/rmdir" dir) "")
     (if ok
