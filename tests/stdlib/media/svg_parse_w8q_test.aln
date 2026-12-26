@@ -489,6 +489,36 @@
                          "transform matrix -0 -> -0.0")))
     0))
 
+;; True iff svg-parse-length of raw (reference 200, default -9) and its leading-sign twin are bit-exactly v and -v.
+(def- len-is? ((raw str) (v f64)) -> bool
+  (and (f64-bits-eq? (sp/svg-parse-length raw 200.0 -9.0) v)
+       (f64-bits-eq? (sp/svg-parse-length (cat " -" raw " ") 200.0 -9.0) (f64* -1.0 v))))
+
+;; Verifies exponent fallbacks, 'e'-initial units and the exact 14..17-digit decimal window boundary.
+(def- verify-decimal-window () -> i64
+  (let* ((_1 (assert-eq (and (len-is? "1e2" 100.0) (len-is? "1.5E-3" 0.0015) (len-is? ".5e+1" 5.0) (len-is? "5.e1" 50.0))
+                        "exponents"))
+         (_2 (assert-eq (and (len-is? "1em" 16.0) (len-is? "12.5em" 200.0) (len-is? "3EX" 24.0) (len-is? "1e1em" 160.0))
+                        "em/ex units after digits and exponents"))
+         (_3 (assert-eq (and (len-is? "12345678901234" 12345678901234.0) (len-is? "123456789012345" 123456789012345.0)
+                             (len-is? "1234567890123456" 1234567890123456.0) (len-is? "12345678901234567" 12345678901234567.0))
+                        "14..17-digit integers"))
+         (_4 (assert-eq (and (len-is? "1.2345678901234" 1.2345678901234) (len-is? "1.23456789012345" 1.23456789012345)
+                             (len-is? ".1234567890123456" 0.1234567890123456) (len-is? "0000000000000001.5" 1.5)
+                             (len-is? "123456789012345px" 123456789012345.0) (len-is? "1234567890123456em" 19753086241975296.0))
+                        "14..17-digit fractions, leading zeros and units"))
+         (_5 (assert-eq (and (f64-bits-eq? (sp/svg-parse-length "1e" 200.0 -9.0) -9.0)
+                             (f64-bits-eq? (sp/svg-parse-length "e5" 200.0 -9.0) -9.0)
+                             (f64-bits-eq? (sp/svg-parse-length "-." 200.0 -9.0) -9.0)
+                             (f64-bits-eq? (sp/svg-parse-length "+" 200.0 -9.0) -9.0)
+                             (f64-bits-eq? (sp/svg-parse-length "1e999" 200.0 -9.0) -9.0)) "invalid tokens"))
+         (_6 (assert-eq (and (len-is? "1.2345e-05" 0.000012345) (len-is? "3.876e-12" 0.000000000003876)
+                             (len-is? "125.5e+002" 12550.0) (len-is? "1.5e12" 1500000000000.0)
+                             (len-is? "2e-0013" 0.0000000000002) (len-is? "6597343.13044697e2" 659734313.044697))
+                        "2..4-digit exponents and the exact fold cap"))
+         (nl (sp/svg-parse-number-list "1e1-2.5E1,.5.25 12345678901234567 7" 9)))
+    (assert-eq (equal nl (list 10.0 -25.0 0.5 0.25 12345678901234567.0 7.0)) "mixed fast and fallback list")))
+
 ;; Computes the canonical SHA-256 golden parity digest and real case count across all sweeps.
 (def- compute-golden () -> (values str i64)
   (bind (s1 c1) (sweep-ws-256 0 0 (strbuf-new 4096) nil 0)
@@ -508,6 +538,7 @@
 (def main () -> str
   (bind (dig total) (compute-golden)
     (let* ((_z (verify-signed-zero-bits))
+           (_w (verify-decimal-window))
            (_s (run-o1-stack-stress))
            (_c (assert-eq (fx= total 7160) (cat "case count mismatch: " (str total))))
            (_d (assert-eq (equal dig "5a3678cafa113bfe4fb9fcc2d9c42c460bfe358d86d624963c1fd97b490e776f")
