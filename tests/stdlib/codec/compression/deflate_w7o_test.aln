@@ -1,5 +1,5 @@
 ;;; tests/stdlib/codec/compression/deflate_w7o_test.aln -- Wave-7O compress hot-path regression & adversarial suite
-;;; Covers raw-lit 10B/3B serializers (ml==11 vs ml==12/15), direct olim handoff, scan-2way 4x miss, L6 DP repeat-hit
+;;; Covers raw-lit 25B/6B serializers (ml==11 vs ml==12/15), direct olim handoff, scan-2way 4x miss, L6 DP repeat-hit
 ;;; selection + build-links-3! 2x, L1 dist_emit packing, baseline-pinned bitstreams, tiny 0..64B, RLE, and 32 KiB window.
 
 (import deflate :as z)
@@ -93,7 +93,7 @@
         (w7o-tiny-sweep-ok? src (fx+ k 1))
         nil))))
 
-;; Sweeps raw-literal block lengths k..lim through emit-raw-lits-10! (ml<=11) and emit-raw-lits-3! (ml 12..15).
+;; Sweeps raw-literal block lengths k..lim through the 25-byte loop (ml<=11) and the 6-byte loop (ml 12..15).
 (def- w7o-raw-len-sweep-ok? ((src str) (k i64) (lim i64)) -> bool
   (if (fx> k lim)
     t
@@ -178,8 +178,9 @@
          (tl (->> (make-tally nil 0)
                (check "deflate w7o tiny 0..64B sweep across L0/L1/L6/L9 raw/zlib/gzip"
                       (w7o-tiny-sweep-ok? (sub prng68k 0 64) 0))
-               (check "deflate w7o raw-lit 10B (ml==11) vs 3B (ml==12, ml==15) length mod-10 sweep"
-                      (and (w7o-raw-len-sweep-ok? mix-skew 0 31)
+               (check "deflate w7o raw-lit 25B (ml==11) vs 6B (ml==12, ml==15) boundary length sweep"
+                      (and (w7o-raw-len-sweep-ok? mix-skew 23 52)
+                           (w7o-raw-len-sweep-ok? mix-skew 0 31)
                            (w7o-raw-len-sweep-ok? mix-skew 1000 1015)
                            (w7o-raw-len-sweep-ok? fib11 (fx- (len fib11) 15) (len fib11))
                            (w7o-raw-len-sweep-ok? fib12 (fx- (len fib12) 15) (len fib12))
