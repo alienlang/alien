@@ -470,6 +470,78 @@
             (q/quic-listener-close l)
             2))))))
 
+;; Relay datagrams between a client (via cfd) and the server (via sfd) while counting bytes that arrive on xfd. In mode
+;; 'evil server replies reach the client from the unknown socket xfd; in mode 'rebind client packets leave through xfd,
+;; as after a NAT rebinding, and every server reply still reaches the client from the address it connected to.
+(def- mig-relay ((me (pid i64)) (cfd i64) (sfd i64) (xfd i64) (sport i64) (cport i64) (mode sym) (xbytes i64)) -> sym (!io !actors)
+  (let* ((up (net/acr-udp-recv-from-opt cfd 4096 2))
+         (dn (net/acr-udp-recv-from-opt sfd 4096 2))
+         (xu (net/acr-udp-recv-from-opt xfd 4096 2))
+         (cp (if (null up) cport (car (cdr (cdr up)))))
+         (evil (eq mode 'evil))
+         (rebind (eq mode 'rebind)))
+    (if (null up) nil (net/acr-udp-send-to-opt (if rebind xfd sfd) "127.0.0.1" sport (car up) 0))
+    (cond
+      ((null xu) nil)
+      (rebind (net/acr-udp-send-to-opt cfd "127.0.0.1" cp (car xu) 0))
+      (t (net/acr-udp-send-to-opt sfd "127.0.0.1" sport (car xu) 0)))
+    (if (null dn) nil (net/acr-udp-send-to-opt (if evil xfd cfd) "127.0.0.1" cp (car dn) 0))
+    (let ((xb1 (if (null xu) xbytes (fx+ xbytes (len (car xu))))))
+      (recv-match
+        ('evil (mig-relay me cfd sfd xfd sport cp 'evil xb1))
+        ('rebind (mig-relay me cfd sfd xfd sport cp 'rebind xb1))
+        ('stop (send me xb1) 'stopped)
+        ((:after 0) (mig-relay me cfd sfd xfd sport cp mode xb1))))))
+
+;; Connect through mig-relay, switch it to mode, then send "hello" and 700 bytes to the server and "world" back.
+;; Returns (bytes seen on xfd . (server got both chunks . client got the reply)).
+(def- run-mig-relay ((mode sym)) -> (pair i64 (pair bool bool)) (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "h3")))
+         (cb (net/acr-udp-bind-opt "127.0.0.1" 0))
+         (sb (net/acr-udp-bind-opt "127.0.0.1" 0))
+         (xb (net/acr-udp-bind-opt "127.0.0.1" 0))
+         ((me (pid i64)) (self)))
+    (if (or (null l) (null cb) (null sb) (null xb))
+      (error "t63 mig-relay setup failed")
+      (let* ((r (spawn mig-relay (list me (car cb) (car sb) (car xb) (q/quic-listener-port l) 0 'plain 0)))
+             (c (q/quic-connect "127.0.0.1" (cdr cb) (q/quic-client-config (q/quicidentity-pub id) "h3") 10000))
+             (sc (q/quic-accept l 10000)))
+        (if (or (null c) (null sc))
+          (error "t63 mig-relay connect failed")
+          (let* ((_w0 (recv-match ((:after 150) t)))
+                 (_ev (send r mode))
+                 (s (q/quic-open-stream c t))
+                 (_s1 (q/quic-stream-send c s "hello" nil))
+                 (_w1 (recv-match ((:after 250) t)))
+                 (_s2 (q/quic-stream-send c s (qw/zeros 700) nil))
+                 (_w2 (recv-match ((:after 250) t)))
+                 (_r1 (q/quic-stream-send sc s "world" nil))
+                 (down (q/quic-stream-recv c s 1000))
+                 (up (q/quic-stream-recv sc s 1000))
+                 (_st (send r 'stop))
+                 (xbytes (recv-match (n n) ((:after 3000) -1))))
+            (q/quic-close c 0 "done")
+            (q/quic-listener-close l)
+            (net/acr-udp-close (car cb))
+            (net/acr-udp-close (car sb))
+            (net/acr-udp-close (car xb))
+            (cons xbytes (cons (and (not (null up)) (equal (car up) (cat "hello" (qw/zeros 700))))
+                               (and (not (null down)) (equal (car down) "world"))))))))))
+
+;; RFC 9000 Section 9: a client MUST discard packets from an unknown server address and never migrate to it, while a
+;; server keeps following a client whose NAT mapping changed.
+(def- test-client-rejects-unknown-server-addr () -> i64 (!io !actors !fs-ro)
+  (let* ((evil (run-mig-relay 'evil))
+         (nat (run-mig-relay 'rebind)))
+    (check (cat "RFC 9000 Section 9: client must discard packets from unknown server address (sent "
+                (str (car evil)) " B to unknown port, expected 0)")
+      (fx= (car evil) 0))
+    (check "client data from an unknown server address is not delivered" (not (cdr (cdr evil))))
+    (check (cat "client NAT rebinding keeps both directions working on the new path (" (str (car nat)) " B from the server there)")
+      (and (fx> (car nat) 0) (car (cdr nat)) (cdr (cdr nat))))
+    3))
+
 ;; Verify candidate-path 3x anti-amplification limit, M2a disable_active_migration, and M2b live CID
 ;; rotation + RETIRE_CONNECTION_ID + refusal once spare peer CIDs are exhausted.
 (def- test-migration () -> i64 (!io !actors !fs-ro)
@@ -795,7 +867,7 @@
          (udpn (test-udp-batch))
          (ccn (test-cubic))
          (migs (test-mig-security))
-         (mign (test-migration))
+         (mign (fx+ (test-client-rejects-unknown-server-addr) (test-migration)))
          (ossl (test-openssl-interop)))
     (print (cat "PASS t63_acr_quic_rfc9001 vectors=" (str (fx+ v wb)) " rsv=" (str rsv) " tls=" (str tlsn)
                 " ciphers=" (str (fx+ c1 c2)) " h3=" (str h3n) " udp-batch=" (str udpn)
