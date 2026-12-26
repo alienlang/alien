@@ -2599,6 +2599,7 @@
              ("Wave C7B freestanding Typed Alien-S interact+recsys leaves (m18_c7b)" "ffi/host_leaves" "m18_c7b_interact_recsys_fs_test" ok)
              ("Wave C7A alien_ml_rt_lib.c FFI freestanding Typed Alien-S leaves (m18_c7a)" "ffi/host_leaves" "m18_c7a_rt_lib_fs_test" ok)
              ("OSS Wave 4B GPU TBE Philox-4x32-10 SR suite (m18_w4b)" "recsys/embedding_tables" "m18_w4b_gpu_tbe_sr_test" passed)
+             ("Wave 5 DLPack validation and overlap planner leaves (m18_wave5)" "ffi/host_leaves" "m18_wave5_dlpack_fs_test" ok)
              ("Wave 8D NCCL/TP4/EP8/8GPU freestanding Typed Alien-S leaves (m18_w8d_nccl_tp_ep_fs_test)" "runtime_leaves" "m18_w8d_nccl_tp_ep_fs_test" ok)
              ("Wave 8D bounded teardown & no-ncclCommDestroy probes (m18_w8d_teardown_probes_test)" "runtime_leaves" "m18_w8d_teardown_probes_test" ok)
              ("Wave C8B Conv1D/TTS/Whisper/Omni/Omni-Talker freestanding leaves (m18_c8b)" "ffi/host_leaves" "m18_c8b_audio_omni_tts_fs_test" ok)))
