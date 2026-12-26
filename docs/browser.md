@@ -70,6 +70,12 @@ The runner checks that both paths produce identical drawing commands and `1280x7
   - **Pure Modules (`--caps none --strict-types`):** `verify_sec.aln`, [`sec_url.aln`](../lib/browser/sec_url.aln), [`sec_validate.aln`](../lib/browser/sec_validate.aln), [`cors.aln`](../lib/browser/cors.aln), [`csp.aln`](../lib/browser/csp.aln), [`limits.aln`](../lib/browser/limits.aln)
   - **Parsing & Network Defenses:** Fail-closed URL/origin parser with IPv4/IPv6 SSRF protection and DNS-rebind IP pinning.
   - **Web Security Policies:** Fetch CORS/preflight + CORP + W3C SRI `sha256`, monotonic CSP Level 3 + `nosniff` + downgrade-safe `Referrer-Policy`, one-shot `CAP_DOWNLOAD` quarantine, and zero ambient authority (`(caps none)` grants zero network, cookies, or storage).
+- **Passkeys ([`webauthn_v18.aln`](../lib/browser/webauthn_v18.aln)):**
+  - **Failed `get()`:** A missing entry, another site's passkey, a stored secret of another kind and a wrong credential ID all
+    return the same error, and each spends the user-verification evidence if it was valid. A locked vault or a store that needs
+    recovery is reported before the lookup and spends nothing.
+  - **Timing:** Failures do not all take the same time. A wrong ID for the site's own passkey is slower, because that record is
+    decrypted. This is accepted: it only tells a site about its own credentials, which it already knows.
 - **AML (`.amlb` / `AMLP1`) & Legacy:**
   - **Pure Modules (`--caps none --strict-types`):** [`aml_ast.aln`](../lib/browser/aml_ast.aln), [`aml_sexp.aln`](../lib/browser/aml_sexp.aln), [`aml_parse.aln`](../lib/browser/aml_parse.aln), [`aml_bin_enc.aln`](../lib/browser/aml_bin_enc.aln), [`aml_bin.aln`](../lib/browser/aml_bin.aln), [`aml_patch.aln`](../lib/browser/aml_patch.aln), [`aml_style.aln`](../lib/browser/aml_style.aln), [`css_parse.aln`](../lib/browser/css_parse.aln), [`legacy_html.aln`](../lib/browser/legacy_html.aln)
   - **Binary Format & Streaming:** Canonical `.amlb` v3 binary format (the decoder also reads v1 and v2) and `30 B` `AMLP1` live-patch streaming with strict capability non-escalation.

@@ -13,6 +13,7 @@
 (import crypto :as cr)
 (import crypto_safe :as cs)
 (import os.vault_abi :as vabi)
+(import os.vault_ui_abi :as ui)
 (import os.vault_store :as vsto)
 (import os.vault_hw_uv :as vhw)
 (import os.vault_browser_v18 :as bv18)
@@ -909,6 +910,108 @@
               "js-sched-add-observer-rejects-id-cap" p)))
     p))
 
+;; Fresh single-use hardware UV evidence for relying party `rp`, verified at t=10500.
+(def- mint-uv ((rp str) (hw-sk cs/Ed25519SignKey) (f vhw/VaultHwFactor) (rng (fn (i64 str) (res/Result str str)))) -> vhw/VaultUvVerifyOut
+  (let* ((beg (res/ok-val (vhw/vlt-hw-begin-rp-uv (vhw/vlt-hw-uv-registry-empty) rp 1 1 19 10000 rng)))
+         (chal (vhw/vaultuvpending-chal32 (car beg)))
+         (ad (cat (cr/sha256 "vault.alien.local") (bytes-byte 5) (u32-be 1)))
+         (cdj (cat "{\"type\":\"webauthn.get\",\"challenge\":\"" (vsto/vlt-b64url-encode chal) "\",\"origin\":\"https://vault.alien.local\"}"))
+         (asrt (vhw/make-vaulthwassertion ad cdj (cs/sign-ed25519 hw-sk (cat ad (cr/sha256 cdj))) (cr/sha256 "v18-prf"))))
+    (res/ok-val (vhw/vlt-hw-verify-rp-uv (cdr beg) f chal asrt 1 1 19 10500 rng))))
+
+;; Group 8: a failed `get()` must not tell the page what else the vault holds, and must still tell trusted chrome why it failed.
+;; `evil.example` probes another site's passkey, a stored API key and a missing entry. Each must look and act like its own wrong
+;; credential ID: same error, same effect on the UV evidence.
+(def- test-g8-webauthn-cred-oracle ((p0 i64)) -> i64 !io
+  (let* ((rng (mk-rng "ab-v18-oracle"))
+         (pol (vabi/make-vaultpolicy 11 (vabi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))
+         (ir (res/ok-val (vsto/vlt-store-init-new (vsto/vlt-backend-empty) pol "V18Pass#8" (vabi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (bank (res/ok-val (vsto/vlt-passkey-create (car ir) (cdr ir) "Bank" "alice" "https://login.bank.example" "login.bank.example"
+                             "uid-bank" (vabi/VLT-PK-ED25519) nil 2000 rng)))
+         (evil (res/ok-val (vsto/vlt-passkey-create (cdr (car bank)) (cdr bank) "Evil" "alice" "https://evil.example" "evil.example"
+                             "uid-evil" (vabi/VLT-PK-ED25519) nil 2000 rng)))
+         (key (vabi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-API-KEY) 3 1 0 0 1000 3 (vabi/VLT-HDR-AUTH-BEARER)
+                0 0 0 0 0 0 0 "API" "svc" "https://evil.example" "/v1" "" "" "" "sk_test"))
+         (c3 (res/ok-val (vsto/vlt-store-create-entry (cdr (car evil)) (cdr evil) key rng)))
+         (be (cdr (car c3))) (sess (cdr c3)) (e-key (car (car c3)))
+         (e-bank (vsto/vaultwebauthncreateresult-entry-id (car (car bank)))) (id-bank (vsto/vaultwebauthncreateresult-cred-id (car (car bank))))
+         (e-evil (vsto/vaultwebauthncreateresult-entry-id (car (car evil)))) (id-evil (vsto/vaultwebauthncreateresult-cred-id (car (car evil))))
+         (cst (bv18/vlt-v18-ceremony-state-init (vhw/vlt-hw-uv-registry-empty)))
+         (cctx (wa18/make-webauthnceremonyctxv18 t 1 1 1 1 1 1 1 1 300000 nil nil))
+         (ch "0123456789abcdef0123456789abcdef")
+         (get-a (lambda ((b vsto/VaultSlotBackend) (origin str) (eid i64) (cid str)) -> str
+                  (match (wa18/v18-webauthn-get-ctx b sess cst (wa18/make-webauthngetreqv18 origin "evil.example" t t t nil 1 eid ch cid)
+                           cctx 5 nil nil nil nil 1 1 15000 1 15100 rng)
+                    ((res/Err e) e) ((res/Ok _) "OK"))))
+         (probe (lambda ((eid i64) (cid str)) -> str (get-a be "https://evil.example" eid cid)))
+         (miss (probe e-evil "no-such-credential"))
+         (p (check (equal (probe e-evil id-evil) "OK") "wa-oracle-own-credential-ok" p0))
+         (p (check (string-eq-at miss 0 "ERR_PERM") "wa-oracle-wrong-cred-id-deny" p))
+         (p (check (equal (probe e-bank id-bank) miss) "wa-oracle-other-rp-passkey-hidden" p))
+         (p (check (equal (probe e-key id-bank) miss) "wa-oracle-non-passkey-entry-hidden" p))
+         (p (check (equal (probe 99 id-bank) miss) "wa-oracle-missing-entry-hidden" p))
+         (p (check (equal (get-a be "https://evil.example:8443" e-evil id-evil) miss) "wa-oracle-other-port-hidden" p))
+         ;; An uncertain store must be reported before the lookup, whatever the credential, so chrome can offer recovery.
+         (unc (vsto/vlt-backend-mark-uncertain be))
+         (not-ready "ERR_STATE: vault backend not STORE-READY")
+         (p (check (and (equal (get-a unc "https://evil.example" e-evil id-evil) not-ready)
+                        (equal (get-a unc "https://evil.example" e-evil "no-such-credential") not-ready)
+                        (equal (get-a unc "https://evil.example" e-bank id-bank) not-ready)
+                        (equal (get-a unc "https://evil.example" e-key id-bank) not-ready)
+                        (equal (get-a unc "https://evil.example" 99 id-bank) not-ready)
+                        (equal (get-a unc "https://evil.example:8443" e-evil id-evil) not-ready)) "wa-oracle-uncertain-store-visible" p))
+         ;; UV=1 with one piece of evidence `uv`; `boot-ok` nil makes the action receipt inadmissible.
+         (hw-sk (res/ok-val (cs/ed25519-sign-key (cr/sha256 "ab-v18-oracle-hw"))))
+         (f0 (res/ok-val (vhw/vlt-hw-enroll-factor 1 "0123456789abcdef" "vault.alien.local" "v18-hw-8" (vhw/HW-ALG-ED25519)
+                           (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of hw-sk)) (vhw/COUNTER-POLICY-STRICT-MONO)
+                           "V18Hw#8" (cr/sha256 "v18-prf") (cr/sha256 "v18-vmk") 64 1 1 t rng)))
+         (get-uv-at (lambda ((b vsto/VaultSlotBackend) (origin str) (uv vhw/VaultUvVerifyOut) (eid i64) (cid str) (boot-ok bool) (post-ms i64)) -> str
+                   (match (wa18/v18-webauthn-get-ctx b sess (bv18/vlt-v18-ceremony-state-init (vhw/vaultuvverifyout-registry uv))
+                            (wa18/make-webauthngetreqv18 origin "evil.example" t t t t 1 eid ch cid) cctx 19 nil nil
+                            (vhw/vaultuvverifyout-evidence uv) (vhw/make-vaultactionrcptv2 t t 18 7 2048 t t boot-ok t t t 60000)
+                            1 1 15000 1 post-ms rng)
+                     ((res/Err e) e) ((res/Ok _) "OK"))))
+         (get-uv (lambda ((uv vhw/VaultUvVerifyOut) (eid i64) (cid str) (boot-ok bool) (post-ms i64)) -> str
+                   (get-uv-at be "https://evil.example" uv eid cid boot-ok post-ms)))
+         (mint (lambda () -> vhw/VaultUvVerifyOut (mint-uv "evil.example" hw-sk f0 rng)))
+         ;; What the page sees from a probe, then from its own valid credential with the same evidence.
+         (twice (lambda ((eid i64) (cid str) (boot-ok bool) (post-ms i64)) -> str
+                  (let* ((uv (mint)) (r1 (get-uv uv eid cid boot-ok post-ms))) (cat r1 " | " (get-uv uv e-evil id-evil t 15100)))))
+         (same? (lambda ((boot-ok bool) (post-ms i64)) -> bool
+                  (let ((want (twice e-evil "no-such-credential" boot-ok post-ms)))
+                    (and (equal (twice e-bank id-bank boot-ok post-ms) want) (equal (twice e-key id-bank boot-ok post-ms) want)
+                         (equal (twice 99 id-bank boot-ok post-ms) want)))))
+         (p (check (equal (get-uv (mint) e-evil id-evil t 15100) "OK") "wa-oracle-uv-own-credential-ok" p))
+         (p (check (equal (get-uv (mint) e-evil "no-such-credential" t 15100) miss) "wa-oracle-uv-same-error-as-uv0" p))
+         (p (check (same? t 15100) "wa-oracle-uv-miss-same-error-and-evidence-effect" p))
+         ;; Probe on backend `b` from `origin`, then the page's own credential on the ready store with the same evidence.
+         (then-own (lambda ((b vsto/VaultSlotBackend) (origin str) (eid i64) (cid str)) -> str
+                     (let* ((uv (mint)) (r1 (get-uv-at b origin uv eid cid t 15100))) (cat r1 " | " (get-uv uv e-evil id-evil t 15100)))))
+         (p (check (equal (then-own be "https://evil.example:8443" e-evil id-evil) (twice e-evil "no-such-credential" t 15100))
+              "wa-oracle-uv-other-port-hidden" p))
+         (unspent (cat not-ready " | OK"))
+         (p (check (and (equal (then-own unc "https://evil.example" e-evil id-evil) unspent)
+                        (equal (then-own unc "https://evil.example" e-evil "no-such-credential") unspent)
+                        (equal (then-own unc "https://evil.example" e-bank id-bank) unspent)
+                        (equal (then-own unc "https://evil.example" e-key id-bank) unspent)
+                        (equal (then-own unc "https://evil.example" 99 id-bank) unspent)
+                        (equal (then-own unc "https://evil.example:8443" e-evil id-evil) unspent)) "wa-oracle-uv-uncertain-store-visible-and-evidence-kept" p))
+         (p (check (equal (twice 99 id-bank t 15100) (cat miss " | ERR_PERM: Root V2-6 Passkey UV=1 admit denied")) "wa-oracle-uv-miss-spends-evidence" p))
+         (p (check (same? t 70000) "wa-oracle-uv-miss-same-when-receipt-expires-mid-ceremony" p))
+         (p (check (same? nil 15100) "wa-oracle-uv-miss-same-with-bad-receipt" p))
+         (p (check (equal (twice 99 id-bank nil 15100) "ERR_PERM: Root V2-6 Passkey UV=1 admit denied | OK") "wa-oracle-uv-bad-receipt-keeps-evidence" p))
+         ;; Failures that do not depend on the lookup keep their own errors.
+         (p (check (string-eq-at (get-uv (mint) e-evil id-evil t 70000) 0 "ERR_PERM: Root V2-7") "wa-oracle-uv-post-cas-denial-visible" p))
+         (p (check (string-eq-at (get-uv (mint) e-evil id-evil nil 15100) 0 "ERR_PERM: Root V2-6") "wa-oracle-uv-bad-receipt-visible" p))
+         (p (check (equal (twice e-evil id-evil t 15100) "OK | ERR_PERM: Root V2-6 Passkey UV=1 admit denied") "wa-oracle-uv-reused-evidence-visible" p))
+         (uv-lk (mint))
+         (_ws (vsto/vlt-store-lock-wipe! sess))
+         (p (check (and (string-eq-at (probe e-evil id-evil) 0 "ERR_STATE") (equal (probe 99 id-bank) (probe e-evil id-evil)))
+              "wa-oracle-locked-vault-still-err-state" p))
+         (p (check (and (string-eq-at (get-uv uv-lk e-evil id-evil t 15100) 0 "ERR_STATE") (string-eq-at (get-uv uv-lk 99 id-bank t 15100) 0 "ERR_STATE"))
+              "wa-oracle-uv-locked-vault-still-err-state" p)))
+    p))
+
 (def main () -> i64 (!io !fs-ro !try)
   (let* ((p1 (test-g1-contracts 0))
          (p2 (test-g2-diet-and-paint p1))
@@ -916,9 +1019,10 @@
          (p4 (test-g4-js-and-ws p3))
          (p5 (test-g5-webauthn-and-desktop p4))
          (p6 (test-g6-adversarial-regressions p5))
-         (p7 (test-g7-dos-and-bounds-regressions p6)))
-    (if (fx< p7 0)
+         (p7 (test-g7-dos-and-bounds-regressions p6))
+         (p8 (test-g8-webauthn-cred-oracle p7)))
+    (if (fx< p8 0)
       (error "FAIL: test_browser_security_v18 failed")
       (progn
-        (print (cat "[PASS] test_browser_security_v18: " (str p7) "/" (str p7) " V18 security assertions PASSED\n"))
+        (print (cat "[PASS] test_browser_security_v18: " (str p8) "/" (str p8) " V18 security assertions PASSED\n"))
         0))))
