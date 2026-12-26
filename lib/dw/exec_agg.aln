@@ -302,7 +302,7 @@
            (if keep
              (let ((chs1 (c/dwstripe-chunks st)))
                (q1-stripes-loop stripes (fx+ si 1) ns chs1 0 (pvec-len chs1)
-                                (q9-zone-in-range zt (q1cfg-t0 cfg) (q1cfg-t1 cfg)) za1 cfg cnt sum comp sn sq))
+                                (c/dw-zone-all-in-p zt (q1cfg-t0 cfg) (q1cfg-t1 cfg)) za1 cfg cnt sum comp sn sq))
              (q1-stripes-loop stripes (fx+ si 1) ns chs 0 0 nil nil cfg cnt sum comp sn sq)))))))
 
   ;; Execute Q1 vectorized filtered global aggregation returning (count, sum_amount, sum_qty).
@@ -575,9 +575,6 @@
                                      (pfx str) (cap i64)) -> (res/Result (tuple (pvec str) i64-vec f64-vec) s/DwErr)
     (q5-impl tbl url-col ctry-col amt-col pfx cap))
 
-  ;; True when an integer zone map proves all rows lie in [lo, hi] with 0 NULLs.
-  (def- q9-zone-in-range ((zm c/DwZoneMap) (lo i64) (hi i64)) -> bool
-    (match zm ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (fx>= mn lo) (fx<= mx hi))) (_ nil)))
 
   ;; Return log2(x) when x is a positive power of 2, or -1 otherwise.
   (def- pow2-shift ((x i64) (s i64)) -> i64
@@ -721,9 +718,9 @@
        (let* ((st (pvec-ref stripes si)) (chs1 (c/dwstripe-chunks st)) (zms (c/dwstripe-zones st))
               (ir (and (fx< (fx+ (fx* max-r stride) (fx- stride 1)) cap)
                        (>= thresh -288230376151711743) (<= thresh 288230376151711743)
-                       (q9-zone-in-range (pvec-ref zms u-c) -288230376151711743 288230376151711743)
-                       (q9-zone-in-range (pvec-ref zms r-c) 0 max-r)
-                       (q9-zone-in-range (pvec-ref zms c-c) 0 (fx- stride 1)))))
+                       (c/dw-zone-all-in-p (pvec-ref zms u-c) -288230376151711743 288230376151711743)
+                       (c/dw-zone-all-in-p (pvec-ref zms r-c) 0 max-r)
+                       (c/dw-zone-all-in-p (pvec-ref zms c-c) 0 (fx- stride 1)))))
          (q9-stripes-loop stripes (fx+ si 1) ns chs1 0 (pvec-len chs1) ir u-c r-c c-c m-c thresh stride sh max-r cap sel acc cn)))))
 
   ;; Private worker for Q9 multi-key nullable group-by (avoids __fx cloning of public multi-i64 API).

@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**457** Lean 4 proof files prove **17,397 public / 24,792 total deduplicated theorems** with
+**466** Lean 4 proof files prove **17,489 public / 25,118 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -816,14 +816,14 @@ That total mixes proofs that say something about shipped code with proofs that d
 [provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
 [`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
 not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
-- **Bound to shipped code:** 136 files, 5,707 public theorems. Each file proves facts about definitions that
+- **Bound to shipped code:** 145 files, 5,799 public theorems. Each file proves facts about definitions that
   `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
   such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
   test.
 - **Of those, theorems whose statement never reaches extracted code:** 637. Lean decides this from the compiled
   statement. They are helper lemmas about the prelude, arithmetic or a reference spec. Their statements do not reach extracted
   definitions, so they do not say that shipped code is right.
-- **Of those, over public library code that no other shipped module imports:** 41 files, 1,287 public theorems. Most are
+- **Of those, over public library code that no other shipped module imports:** 42 files, 1,297 public theorems. Most are
   `*_checked` codecs. Users can import these modules, but no other shipped module does, so do not describe their proofs
   as covering code that Alien itself runs. Three more files, the two AlienDB proofs and `DcnLaunchProofs.lean`, rest on
   such modules in part.
@@ -875,7 +875,7 @@ the approved recovery process.
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-mysql-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-mysql-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-core-bind`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -1089,17 +1089,22 @@ the approved recovery process.
     execution are not proved.
   - **Make Target / Notes:** `make verify-ml` (also run by `make verify`; includes pure Lean + Alien [`tests/ml/gpu/pure_aln_gpu_bridge_test.aln`](../tests/ml/gpu/pure_aln_gpu_bridge_test.aln) and [`tests/ml/pure_aln_gpu_sm90a_bridge_test.aln`](../tests/ml/pure_aln_gpu_sm90a_bridge_test.aln) Oracle 1 & 2 bridges; `RecSysServingKernelProofs` proves the typed mechanical extraction of the shipped `lib/ml/recsys_serve_mods/recsys_serving_contracts.aln` host contracts called by the serving pool, jagged attention planner, reload coordinator, sparse request validator, MXFP4 wrappers, tensor alignment, and double-buffered dataloader, with byte-exact extraction freshness and fifteen planted production faults, one per extracted function, killed by checked counterexamples in [`bench/verify/ml/check_recsys_serving_mutants.aln`](../bench/verify/ml/check_recsys_serving_mutants.aln); `OcpMxfpCdna4Proofs` (57 public / 76 total, plus 13 generated bridges in the extracted module) proves the typed mechanical extraction of the shipped `lib/ml/gpu_mods/ocp_mxfp_cdna4_contracts.aln` scalars called by the OCP MXFP codec and the CDNA planner, including the UE8M0 NaN and clamp rules, the nibble pack/unpack bijection, 128 alignment, CTA row coverage, pairwise-disjoint LDS bank groups for every phase in the 4,096-lane domain on both gfx950 and gfx942 under the shipped eight-element skew, the LDS capacity check, uniform HIP priorities, and MFMA tile and K counts, with byte-exact extraction freshness and 28 planted shipped-source faults plus seven native-only bridge divergences, with a direct checked refutation of every one of the 57 public theorems, in [`bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln`](../bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln); GPU kernel execution isn't in scope)
 - **AlienMVC Safety:**
-  - **Directory / Files:** [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean)
-  - **Files:** 1
-  - **Public Theorems:** 143
-  - **Total Theorems:** 143
-  - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`)
-- **AlienDB Safety & Extracted Code:**
-  - **Directory / Files:** [`bench/verify/db/`](../bench/verify/db/) ([`AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean), [`AlienDbExtracted.lean`](../bench/verify/db/AlienDbExtracted.lean), [`AlienDbExtractedProof.lean`](../bench/verify/db/AlienDbExtractedProof.lean))
+  - **Directory / Files:** [`bench/verify/mvc/`](../bench/verify/mvc/) (`AlienMvcSafety`, `MvcGuardProofs`, `SyncCursorProofs`)
   - **Files:** 3
-  - **Public Theorems:** 463
-  - **Total Theorems:** 665
-  - **Make Target / Notes:** `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 68 public / 116 total, imports `AlienPrelude.lean`, frozen `AlienDbSafetyContract.txt` & `AlienDbExtractedContract.txt` verified in a clean Lean scope, extracted/prelude shadow rejection, and [`run_verify.aln --check-crypto-extraction AlienDbExtracted`](../bench/verify/run_verify.aln) 0-drift gate; regenerate via `./bench/verify/run_verify.aln --db-extract`)
+  - **Public Theorems:** 173
+  - **Total Theorems:** 274
+  - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`). `AlienMvcSafety` (143) is a handwritten model.
+    The other two hold 29 claims and 1 generated bridge over code extracted from `lib/mvc`: accepted redirect targets stay on the site, session
+    nonces never repeat for distinct allocations, repository writes need a valid changeset for the same model and
+    operation, and the sync cursor applies only the next delta and never rolls back (only tests call its snapshot and
+    reauthorization steps). The target checks the extraction and kills 50 production faults. Allowlisted external redirects, the nonce allocator, the wire parser and the server
+    broker are not covered
+- **AlienDB Safety & Extracted Code:**
+  - **Directory / Files:** [`bench/verify/db/`](../bench/verify/db/) ([`AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean), [`AlienDbExtracted.lean`](../bench/verify/db/AlienDbExtracted.lean), [`AlienDbExtractedProof.lean`](../bench/verify/db/AlienDbExtractedProof.lean), and `DbProtocolGuardProofs`, `DbWalFrameProofs`, `DbPageLayoutProofs`, `DbPitrTargetProofs` and `DbSsiGuardProofs`)
+  - **Files:** 8
+  - **Public Theorems:** 503
+  - **Total Theorems:** 743
+  - **Make Target / Notes:** `make verify-core-bind` for the last five: 29 claims over shipped scalar decisions (what recovery does with an in-doubt transaction, when a replica may report success, which WAL frame lengths and page layouts are accepted, where point-in-time recovery stops and which SSI transactions and locks conflict, in the library API `db.ssi` that only tests call) and 11 generated bridges, with a fresh extraction and 34 planted production faults. `make verify-db` for the rest (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 68 public / 116 total, imports `AlienPrelude.lean`, frozen `AlienDbSafetyContract.txt` & `AlienDbExtractedContract.txt` verified in a clean Lean scope, extracted/prelude shadow rejection, and [`run_verify.aln --check-crypto-extraction AlienDbExtracted`](../bench/verify/run_verify.aln) 0-drift gate; regenerate via `./bench/verify/run_verify.aln --db-extract`)
 - **AlienDB Mobile Safety & Convergence:**
   - **Directory / Files:** [`bench/verify/db_mobile/`](../bench/verify/db_mobile/) ([`DbMobileExtracted.lean`](../bench/verify/db_mobile/DbMobileExtracted.lean), [`DbMobileExtractedProof.lean`](../bench/verify/db_mobile/DbMobileExtractedProof.lean), [`DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean))
   - **Files:** 3
@@ -1155,11 +1160,17 @@ the approved recovery process.
     structural caller drift & 14-root decode-only isolation gate; regenerate with
     `./bench/verify/run_verify.aln --media-extract`)
 - **AlienDW Optimizer & GPU Layout:**
-  - **Directory / Files:** [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean)
-  - **Files:** 1
-  - **Public Theorems:** 150
-  - **Total Theorems:** 159
-  - **Make Target / Notes:** `make verify-dw` (via `verify-domains`; 150 `#print axioms`-audited)
+  - **Directory / Files:** [`bench/verify/dw/`](../bench/verify/dw/) (`DwOptProofs`, `DwZonePruneProofs`)
+  - **Files:** 2
+  - **Public Theorems:** 167
+  - **Total Theorems:** 254
+  - **Make Target / Notes:** `make verify-dw` (via `verify-domains`). `DwOptProofs` (150) is a handwritten model.
+    `DwZonePruneProofs` holds 14 claims and 3 generated bridges over the pruning code extracted from `lib/dw`: a stripe pruned by an integer or
+    string zone holds no matching row for any operator or NULL, when the literal has the kind of its column, and a
+    dropped integer check holds for every row. For float zones only the choice of bounds and the final decision are
+    proved, given a total order. The target checks the extraction and kills 40 production faults. Literal mapping, double
+    arithmetic and the zone builders are not extracted.
+    [`dw_zone_prune_boundary_test.aln`](../tests/dw/dw_zone_prune_boundary_test.aln) checks them against the rows
 - **AlienOS Layer-0 Microkernel:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`AlienOSModel`, `CapProofs`, `FrameProofs`, `IpcProofs`, `KernelInvariants`, `MovePageProofs`)
   - **Files:** 6
@@ -4461,11 +4472,22 @@ the approved recovery process.
     gradient ramps and IPv4 private-range screening (`BrowserRenderMath.lean`: 62 public / 125 total;
     `BrowserRenderMathExtracted.lean`: 2 public / 2 total under default `alien-lean` mode -- `fill_end_spec` plus
     `mul_div_go_spec` V-06 termination-measure non-negativity).
+- **Compiler Capability Masks:**
+  - **Directory / Files:** [`bench/verify/bound/`](../bench/verify/bound/) ([`CapabilityMaskProofs.lean`](../bench/verify/bound/CapabilityMaskProofs.lean))
+  - **Files:** 1
+  - **Public Theorems:** 5
+  - **Total Theorems:** 22
+  - **Make Target / Notes:** `make verify-core-bind`. Five claims over the mask tests that the IR verifier runs on every
+    call and closure of sandboxed and AOT code, extracted from [`src/air/xa_air.aln`](../src/air/xa_air.aln): a request
+    is allowed exactly when each capability in it is granted (`fs-rw` also grants `fs-ro`), an empty grant refuses
+    every request that names a capability, malformed masks are refused and the closure test agrees. Six planted production faults.
+    [`air_selftest.aln`](../tests/air/air_selftest.aln) runs both tests over every pair of masks. The runtime's own
+    check, `rt_w1s_chk_cap`, is AIR code and is not covered
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **457**
-  - **Public Theorems:** **17,397**
-  - **Total Theorems:** **24,792**
+  - **Files:** **466**
+  - **Public Theorems:** **17,489**
+  - **Total Theorems:** **25,118**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

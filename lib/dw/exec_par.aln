@@ -79,7 +79,7 @@
                         (c/dw-zone-may-match za (c/ZmGt) (s/DwValF64 min-amt) (s/DwValNull)))))
         (if keep
           (let* ((nc (pvec-len (c/dwstripe-chunks st)))
-                 (fl (match zt ((c/IntZone mn mx nn nl _) (if (and (fx> nn 0) (fx= nl 0) (>= mn t0) (<= mx t1)) 1 0)) (_ 0))))
+                 (fl (if (c/dw-zone-all-in-p zt t0 t1) 1 0)))
             (if (fx> nc 0)
               (q1-surviving-stripes stripes (fx+ si 1) ns ts-c reg-c amt-c t0 t1 reg-v min-amt
                                     (fx+ tot nc) (fx+ k 1) (cons (vec st tot fl za) acc))
@@ -167,9 +167,8 @@
                            (acc (list (tuple c/DwStripe i64 i64)))) -> (pair (vec (tuple c/DwStripe i64 i64)) i64)
     (if (fx>= si ns)
       (at (vec (cons (if (null acc) (vec) (rev-list->vec acc (fx- k 1) (vec-make k (car acc)))) tot)) 0)
-      (let* ((st (pvec-ref stripes si)) (nc (pvec-len (c/dwstripe-chunks st))) (hi (fx- cap 1))
-             (ok (match (pvec-ref (c/dwstripe-zones st) key-c)
-                   ((c/IntZone mn mx nn nl _) (if (and (fx> nn 0) (fx= nl 0) (>= mn 0) (<= mx hi)) 1 0)) (_ 0))))
+      (let* ((st (pvec-ref stripes si)) (nc (pvec-len (c/dwstripe-chunks st)))
+             (ok (if (c/dw-zone-all-in-p (pvec-ref (c/dwstripe-zones st) key-c) 0 (fx- cap 1)) 1 0)))
         (if (fx> nc 0)
           (q2-tagged-stripes stripes (fx+ si 1) ns key-c cap (fx+ tot nc) (fx+ k 1) (cons (vec st tot ok) acc))
           (q2-tagged-stripes stripes (fx+ si 1) ns key-c cap tot k acc)))))

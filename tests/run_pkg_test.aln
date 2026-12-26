@@ -4411,9 +4411,16 @@
         "PARQUET_WASM_ZSTD_OK")
       (ra run-parquet-oracle)))))
 
+;; The callers of the proved zone-map rules (bench/verify/dw/DwZonePruneProofs.lean), run as part of section dw.
+(def- dw-zone-row () (!io !fs !exec !dyn)
+  (sec (list "dw" "dw_core") '((ra run-modes "dw zone pruning at its boundaries --strict-types --caps none" "tests/dw/dw_zone_prune_boundary_test.aln" strict
+      "PASS dw_zone_prune_boundary_test 2851530 predicates, 748 spans" all)
+    (ra run-modes "dw fast paths over the whole integer domain --strict-types" "tests/dw/dw_wide_domain_test.aln" ("--strict-types")
+      "PASS dw_wide_domain_test 224 queries, 11629 answers at zone edges" all))))
+
 ;; Section rows, part 6 of 12, in `all` execution order (see section-table).
 (def- section-rows-6 () (!io !fs !exec !dyn)
-  (list
+  (list (dw-zone-row)
     ;; Sections dw_hot/dw_suite/dw_core/dw_regress/dw_lake/dw_gpu/dw_codec (all selectable together via umbrella alias "dw"):
     ;; split into 7 sub-suites so parallel CI shards stay well below the 1500s per-suite timeout while preserving exact order.
     (sec (list "dw" "dw_hot") '((ra run-opt-fallback-dual "dw.htap_delta (4 @opt-hot)" "lib/dw/htap_delta.aln")

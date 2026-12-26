@@ -578,6 +578,88 @@
                (t (xa-air-t-reject-case tag src (nth 3 c) (nth 4 c) nil)))))
       (xa-air-t-neg-loop (cdr cases) (cons res acc)))))
 
+;; A function f granted fcaps that loads with instruction attribute iattr, or, when iattr is "call", calls a function
+;; that needs io.
+(def xa-air-t-cap-src (fcaps iattr)
+  (let ((call-p (equal iattr "call")))
+    (cat "(air-module m
+           (func g ((x val)) -> (val)
+             (attrs (effects read trap) (caps io))
+             (block entry ((x val)) (= (r val) (l.load val x (i 7)) (cap io) (eff read)) (ret r)))
+           (func f ((x val)) -> (val)
+             (attrs (effects read trap) " fcaps ")
+             (block entry ((x val)) (= (r val) "
+         (if call-p "(call g x)" (cat "(l.load val x (i 7)) " iattr " (eff read)"))
+         ") (ret r))))")))
+
+;; The verifier must act on the capability test: each request passes when f is granted it and fails when it is not.
+(def xa-air-t-cap-loop (cases acc)
+  (if (null cases)
+    (reverse acc)
+    (let* ((c (car cases)) (tag (nth 0 c))
+           (good (xa-air-verify-str (xa-air-t-cap-src (nth 1 c) (nth 3 c))))
+           (bad (xa-air-t-reject-case tag (xa-air-t-cap-src (nth 2 c) (nth 3 c)) (list "Capability violation") nil nil)))
+      (xa-air-t-cap-loop (cdr cases)
+        (cons bad
+          (cons (if (and (pairp good) (not (null (car good)))) nil
+                  (cat tag ": refused although granted: " (xa-air-t-err-text (if (pairp good) (nth 1 good) good))))
+            acc))))))
+
+;; Requests by name, as a list, as a mask and through a callee, against a grant with the capability and one without it. The
+;; compiler writes the mask form on closures over functions that need several capabilities.
+(def xa-air-t-caps ()
+  (xa-air-t-cap-loop
+    (list (list "cap-name-pure" "(caps io)" "(caps)" "(cap io)")
+          (list "cap-name-other" "(caps net)" "(caps io)" "(cap net)")
+          (list "cap-name-read-write" "(caps fs-rw)" "(caps fs-ro)" "(cap fs-rw)")
+          (list "cap-list" "(caps io)" "(caps)" "(attr caps io)")
+          (list "cap-list-mask" "(caps io)" "(caps)" "(attr caps 1)")
+          (list "cap-list-one-of-two" "(caps io fs-ro)" "(caps io)" "(attr caps 3)")
+          (list "cap-callee-pure" "(caps io)" "(caps)" "call")
+          (list "cap-callee-other" "(caps io net)" "(caps net)" "call"))
+    nil))
+
+;; A function e granted ecaps that calls f, which packs a closure over g with instruction attribute iattr. g declares io but
+;; does nothing with it, so packing g charges e only for what the attribute asks beyond io.
+(def xa-air-t-clo-src (ecaps iattr)
+  (cat "(air-module m
+         (func g ((x val)) -> (val) (attrs (effects) (caps io)) (block entry ((x val)) (ret x)))
+         (func f ((x val)) -> (val) (attrs (effects alloc move hp trap) (caps io net))
+           (block entry ((x val)) (= (c val) (h.clo.new (sym g)) " iattr ") (ret c)))
+         (func e ((x val)) -> (val) (attrs (effects alloc move hp trap) " ecaps ")
+           (block entry ((x val)) (= (r val) (call f x)) (ret r))))"))
+
+;; Capabilities on a closure: those of the packed function are free, one more needs a grant.
+(def xa-air-t-clo-caps ()
+  (let ((ok (lambda (tag src) (let ((r (xa-air-verify-str src))) (if (and (pairp r) (not (null (car r)))) nil (cat tag ": refused although granted: " (xa-air-t-err-text (if (pairp r) (nth 1 r) r))))))))
+    (list (funcall ok "cap-closure-own" (xa-air-t-clo-src "(caps)" "(attr caps io)"))
+          (funcall ok "cap-closure-extra" (xa-air-t-clo-src "(caps net)" "(attr caps 9)"))
+          (xa-air-t-reject-case "cap-closure-extra" (xa-air-t-clo-src "(caps)" "(attr caps 9)") (list "Capability violation") nil nil))))
+
+;; Bits of request r that grant a lacks, looked up one defined bit b at a time. fs-rw (4) stands in for fs-ro (2).
+(def xa-air-t-cap-lacks (r a b acc) -> i64
+  (if (fx> b 1024) acc
+    (xa-air-t-cap-lacks r a (fx* b 2)
+      (if (or (fx= (fxand r b) 0) (not (fx= (fxand a b) 0)) (and (fx= b 2) (not (fx= (fxand a 4) 0)))) acc (fx+ acc b)))))
+
+;; Both mask tests against that lookup for every request r and grant a of the 11 bits: (pairs . allowed), or the first
+;; pair on which one of them is wrong.
+(def xa-air-t-cap-pairs (r a n yes)
+  (cond ((fx> r 2047) (cons n yes))
+        ((fx> a 2047) (xa-air-t-cap-pairs (fx+ r 1) 0 n yes))
+        (t (let* ((lacks (xa-air-t-cap-lacks r a 1 0)) (ok (xa-air-cap-allowed-p r a)))
+             (if (and (equal ok (fx= lacks 0)) (equal (xa-air-v-cap-minus r a) lacks))
+               (xa-air-t-cap-pairs r (fx+ a 1) (fx+ n 1) (if ok (fx+ yes 1) yes))
+               (list "wrong" r a))))))
+
+;; Every pair of masks, and requests and grants that are not masks.
+(def xa-air-t-cap-masks ()
+  (let ((got (xa-air-t-cap-pairs 0 0 0 0)))
+    (list (if (equal got (cons 4194304 216513)) nil (cat "cap-masks: " (format-sexp got)))
+          (if (or (xa-air-cap-allowed-p -1 2047) (xa-air-cap-allowed-p 2048 2047) (xa-air-cap-allowed-p 0 -1) (xa-air-cap-allowed-p 0 2048)
+                  (xa-air-cap-allowed-p "io" 2047) (xa-air-cap-allowed-p 1 "io"))
+            "cap-masks: accepts a value that is not a mask" nil))))
+
 (def xa-air-t-negative ()
   (xa-air-t-neg-loop
     (list
@@ -1441,6 +1523,9 @@
                    (list
                      (xa-air-t-tables)
                      (xa-air-t-roundtrips)
+                     (xa-air-t-caps)
+                     (xa-air-t-clo-caps)
+                     (xa-air-t-cap-masks)
                      (xa-air-t-negative)
                      (xa-air-t-hcase))
                    nil)

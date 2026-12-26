@@ -6,7 +6,7 @@
 ;;;   1. .pins manifest integrity (live normalized-LF SHA-256 of PureAlnGpuSm90aProofs.lean,
 ;;;      97 theorems, lean-version 4.36.0 pin + live 4.36+/4.37+ parity, all 25 pinned-constants,
 ;;;      and exact unique 10-key model-constants bound to verbatim Lean `def <name>` lines).
-;;;   2. Oracle 1: live Lean 4 #eval differential parity (106 vectors across all 6 buckets H1..H6)
+;;;   2. Oracle 1: live Lean 4 #eval differential parity (107 vectors across all 6 buckets H1..H6)
 ;;;      against Alien gpu_verify_sm90a, gpu_bank_sm90a, and ptx_emit_sm90a.
 ;;;   3. End-to-end compilation of hardware-sound positive Hopper sm_90a kernels (.aln -> PTX)
 ;;;      through pe/emit-ptx-sm90a, pe/emit-ptx dispatch, Oracle 2 (gv90/verify-lowered-sm90a-ptx + full
@@ -20,6 +20,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.gpu_ir :as ir)
+(import ml.gpu_verify_v2 :as gv2)
 (import ml.ptx_emit :as pe)
 (import ml.num :as num)
 (import ptx_emit_sm90a :as pe90)
@@ -564,6 +565,18 @@
     (o1 "H3_23_pos_setmaxnreg_ledger_zero_roles" "setmaxnregLedgerValid 168 384 1 0 0 0 0" (gv90/verify-setmaxnreg-ledger-p 168 384 1 0 0 0 0) t)
     (o1 "H3_24_neg_setmaxnreg_ledger_inc_without_dec" "setmaxnregLedgerValid 168 384 1 0 0 128 256" (gv90/verify-setmaxnreg-ledger-p 168 384 1 0 0 128 256) nil)))
 
+;; Live opt-in verdict for one static .shared array of n bytes: the sm_90a and v2 verifiers and the shared bound must
+;; agree, and a rejection must name the opt-in limit. Any disagreement returns a symbol no fixture expects.
+(def- smem-optin-verdict ((n i64)) -> any
+  (let* ((k (mk-k "smem_optin" nil 128 (list (ir/make-girsmem "tile" 'u8 n)) (list (ir/s-sync))))
+         (r9 (gv90/verify-sm90a-kernel k 'sm_90a 85)) (r2 (gv2/verify-kernel-v2 k 'sm_90a 85))
+         (fits (gv2/smem-optin-ok-p n (gb90/hopper-max-smem-optin))))
+    (cond ((and fits (eq (car r9) 'ok) (eq (car r2) 'ok)) t)
+          ((and (not fits) (eq (car r9) 'err) (eq (car r2) 'err)
+                (has-sub-p (cdr r9) "opt-in limit") (has-sub-p (cdr r2) "opt-in limit"))
+           nil)
+          (t 'disagree))))
+
 ;; Builds Bucket H4 & H5 Oracle 1 fixtures: TMA, mbarrier, store visibility, Cluster DSM, swizzle, & SMEM.
 (def- mk-o1-h4-h5-fixtures () -> (list any)
   (list
@@ -585,8 +598,9 @@
         (and (gb90/verify-hopper-swizzle-bijection-p 'sw128 8 8)
              (gb90/verify-hopper-swizzle-bijection-p 'sw64 8 8)
              (gb90/verify-hopper-swizzle-bijection-p 'sw32 8 8)) t)
-    (o1 "H5_05_pos_smem_optin_232448" "hopperSmemOptinOk 232448" (<= 232448 (gb90/hopper-max-smem-optin)) t)
-    (o1 "H5_06_neg_smem_optin_232449" "hopperSmemOptinOk 232449" (<= 232449 (gb90/hopper-max-smem-optin)) nil)))
+    (o1 "H5_05_pos_smem_optin_232448" "hopperSmemOptinOk 232448" (smem-optin-verdict 232448) t)
+    (o1 "H5_06_neg_smem_optin_232449" "hopperSmemOptinOk 232449" (smem-optin-verdict 232449) nil)
+    (o1 "H5_07_pos_smem_optin_232447" "hopperSmemOptinOk 232447" (smem-optin-verdict 232447) t)))
 
 ;; Builds Bucket H6 Oracle 1 fixtures: PAG-5..PAG-7 route precedence, pre-staging, DLPack, & phys-alias.
 (def- mk-o1-h6-fixtures () -> (list any)
@@ -617,7 +631,7 @@
       (o1 "H6_13_neg_v1_route_tier3_rejects_bind_streak" "v1RoutePrecedenceValid 3 false false true false true" (gv90/verify-v1-route-precedence-p 3 nil nil t nil t) nil)
       (o1 "H6_14_neg_v1_route_tier4_rejects_bind_streak" "v1RoutePrecedenceValid 4 false false false true true" (gv90/verify-v1-route-precedence-p 4 nil nil nil t t) nil))))
 
-;; Concatenates all 106 Oracle 1 differential fixtures across Buckets H1..H6.
+;; Concatenates all 107 Oracle 1 differential fixtures across Buckets H1..H6.
 (def- mk-oracle1-fixtures () -> (list any)
   (append (mk-o1-h1-fixtures)
           (append (mk-o1-h2-fixtures)

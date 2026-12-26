@@ -341,10 +341,6 @@
                                         (pvec-push acc (es/dw-materialize-chunk ch proj sel)) d1)))))
           (_ (filter-stripe-chunks chs pk-idx proj sup (fx+ ci 1) nc (pvec-push acc ch) dropped))))))
 
-  ;; True when an IntZone overlaps [mn, mx] without boxing DwValI64 boundaries.
-  (def- int-zone-overlaps-p ((zm c/DwZoneMap) (mn i64) (mx i64)) -> bool
-    (match zm ((c/IntZone zmin zmax nn _ _) (and (fx> nn 0) (fx<= zmin mx) (fx>= zmax mn))) (_ t)))
-
   ;; Sum total row count across chunks [ci..nc).
   (def- sum-filtered-rows ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (acc i64)) -> i64
     (if (fx>= ci nc) acc (sum-filtered-rows chs (fx+ ci 1) nc (fx+ acc (c/dwchunk-rows (pvec-ref chs ci))))))
@@ -676,7 +672,7 @@
     (if (fx>= si ns)
       (cons acc dropped)
       (let* ((st (pvec-ref stripes si)) (zm (pvec-ref (c/dwstripe-zones st) pk-idx))
-             (may-hit (int-zone-overlaps-p zm mn mx)))
+             (may-hit (c/dw-zone-may-match zm (c/ZmBetween) (s/DwValI64 mn) (s/DwValI64 mx))))
         (if (not may-hit)
           (suppress-stripes sc stripes pk-idx proj sup mn mx (fx+ si 1) ns (pvec-push acc st) dropped)
           (let* ((chs (c/dwstripe-chunks st))

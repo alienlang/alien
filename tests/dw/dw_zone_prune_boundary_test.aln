@@ -1,0 +1,180 @@
+;;; tests/dw/dw_zone_prune_boundary_test.aln -- Zone-map pruning at its boundaries, through the scan planner.
+;;; Companion of bench/verify/dw/DwZonePruneProofs.lean, which proves the prune decisions over the extracted
+;;; dw.column code. For every scalar column type this suite builds one-stripe tables from every one-row and two-row
+;;; block of boundary values (NULL, signed zeros, infinities, NaN and 61-bit extremes included), asks
+;;; dw.exec_scan/dw-stripe-pruned-p about every comparison, BETWEEN and NULL predicate, and evaluates the same
+;;; predicate on every row with dw-eval-pred-row. A pruned stripe must hold no matching row. Exact totals pin the
+;;; decisions, so a check that stops pruning fails too. The floating-point steps the proof cannot model (rank values
+;;; and the total order of doubles) are covered only here.
+;;;   build/alien --lib-dir lib --lib-dir tests/dw --strict-types --caps none -O2 \
+;;;     --file tests/dw/dw_zone_prune_boundary_test.aln --run main
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.exec_scan :as es)
+(import dw.aql :as aql)
+(import dw_test_helpers :as th)
+
+;; Running totals: predicates asked, stripes pruned, stripes proven to match in full.
+(struct Tally (asked i64) (pruned i64) (full i64))
+
+;; Throw on a failed check.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: zone prune: " label))))
+
+;; Throw on a failed check that calls a rule itself instead of a caller.
+(def- direct ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: direct: zone prune: " label))))
+
+;; A string of n copies of byte b.
+(def- rep-byte ((b i64) (n i64)) -> str (th/repeat-str (bytes-byte b) n))
+
+;; Integer boundary values: both ends of the 61-bit domain, the sign change and neighbours.
+(def- int-vals () -> (list i64) (list (s/DW-I61-MIN) (fx+ (s/DW-I61-MIN) 1) -1 0 1 2 (fx- (s/DW-I61-MAX) 1) (s/DW-I61-MAX)))
+
+;; 32-bit boundary values.
+(def- i32-vals () -> (list i64) (list -2147483648 -1 0 1 2147483647))
+
+;; Float boundary values in no particular order.
+(def- flt-vals () -> (list f64)
+  (list (s/dw-f64-nan) (s/dw-f64-ninf) -1.7e308 -0.5 (s/dw-f64-neg-zero) 0.0 0.5 1.7e308 (s/dw-f64-inf)))
+
+;; String boundary values: empty, NUL, prefixes, bytes above 127, and strings past the 64-byte bound truncation.
+(def- str-vals () -> (list str)
+  (list "" (bytes-byte 0) "a" (cat "a" (bytes-byte 0)) "b" (bytes-byte 255) (rep-byte 97 64) (cat (rep-byte 97 64) "b")
+        (rep-byte 255 65)))
+
+;; Map f over xs.
+(def- (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; Fold f over xs.
+(def- (fold-list a b) ((f (fn (a b) b)) (xs (list a)) (acc b)) -> b
+  (if (null xs) acc (fold-list f (cdr xs) (funcall f (car xs) acc))))
+
+;; Every literal kind: a literal of another kind must never prune a stripe that has a matching row.
+(def- foreign-lits () -> (list s/DwVal)
+  (list (s/DwValNull) (s/DwValI64 0) (s/DwValI32 1) (s/DwValF64 0.5) (s/DwValF32 0.5) (s/DwValBool t) (s/DwValDec64 5 1)
+        (s/DwValStr "a") (s/DwValBytes "a")))
+
+;; Every predicate on column 0 for the ordered literal pair (a, b): six comparisons, both literal sides, and BETWEEN.
+(def- preds ((a s/DwVal) (b s/DwVal)) -> (list p/DwPred)
+  (let ((x (p/ExprCol 0)) (la (p/ExprLit a)))
+    (list (p/PredCmp (p/CmpEq) x la) (p/PredCmp (p/CmpNe) x la) (p/PredCmp (p/CmpLt) x la) (p/PredCmp (p/CmpLe) x la)
+          (p/PredCmp (p/CmpGt) x la) (p/PredCmp (p/CmpGe) x la) (p/PredCmp (p/CmpLt) la x) (p/PredCmp (p/CmpGe) la x)
+          (p/PredBetween x la (p/ExprLit b)) (p/PredIsNull x) (p/PredIsNotNull x))))
+
+;; Rows of the block that satisfy pred.
+(def- matches ((pred p/DwPred) (rows (list s/DwVal)) (n i64)) -> i64
+  (if (null rows) n
+    (matches pred (cdr rows)
+      (match (es/dw-eval-pred-row pred (pvec-push (pvec-empty) (car rows)))
+        ((res/Ok tv) (if (es/dw-tri-true-p tv) (fx+ n 1) n))
+        ((res/Err e) (error (cat "FAIL: zone prune: row evaluation " (s/dw-err-msg e))))))))
+
+;; Compare the planner's verdict on one stripe and one predicate with the rows themselves.
+(def- judge ((sc s/DwSchema) (st c/DwStripe) (rows (list s/DwVal)) (label str) (pred p/DwPred) (acc Tally)) -> Tally
+  (let* ((n (matches pred rows 0)) (pruned (es/dw-stripe-pruned-p sc st pred)) (full (es/dw-stripe-all-match-p sc st pred)))
+    (progn
+      (chk (cat label ": pruned stripe holds " (str n) " matching rows for " (str pred)) (or (not pruned) (fx= n 0)))
+      (chk (cat label ": fully matching stripe misses a row for " (str pred)) (or (not full) (fx= n (len rows))))
+      (make-tally (fx+ (tally-asked acc) 1) (fx+ (tally-pruned acc) (if pruned 1 0)) (fx+ (tally-full acc) (if full 1 0))))))
+
+;; pre with n copies of the one-column row v in front.
+(def- pad ((v s/DwVal) (n i64) (pre (list s/DwVal))) -> (list s/DwVal)
+  (if (fx<= n 0) pre (pad v (fx- n 1) (cons v pre))))
+
+;; Ask every predicate built from every ordered literal pair about one block. extra more copies of its first row make
+;; a stripe of several chunks, whose zone is merged from the chunk zones, without changing which values it holds.
+(def- block ((tbl i64-vec) (sc s/DwSchema) (label str) (lits (list s/DwVal)) (rows (list s/DwVal)) (extra i64) (acc Tally)) -> Tally
+  (let* ((cells (pad (car rows) extra rows))
+         (tab (c/dw-build-table-from-rows tbl sc (th/rows-pvec (map-list (lambda ((v s/DwVal)) -> (list s/DwVal) (list v)) cells)) 0))
+         (st (pvec-ref (c/dwtable-stripes tab) 0)))
+    (fold-list
+      (lambda ((a s/DwVal) (t1 Tally)) -> Tally
+        (fold-list
+          (lambda ((b s/DwVal) (t2 Tally)) -> Tally
+            (fold-list (lambda ((pr p/DwPred) (t3 Tally)) -> Tally (judge sc st rows label pr t3)) (preds a b) t2))
+          lits t1))
+      lits acc)))
+
+;; Every one-row and two-row block over vals plus NULL, for a column of type ty (extra as in block).
+(def- column ((tbl i64-vec) (label str) (ty s/DwType) (vals (list s/DwVal)) (extra i64) (want Tally)) -> i64
+  (let* ((sc (th/schema-or-die "t" (list (s/make-dwcoldef "x" ty t)) label))
+         (cells (cons (s/DwValNull) vals))
+         (lits (append vals (foreign-lits)))
+         (got (fold-list
+                (lambda ((a s/DwVal) (t1 Tally)) -> Tally
+                  (fold-list (lambda ((b s/DwVal) (t2 Tally)) -> Tally (block tbl sc label lits (list a b) extra t2)) cells
+                    (block tbl sc label lits (list a) extra t1)))
+                cells (make-tally 0 0 0))))
+    (progn
+      (chk (cat label ": totals " (str got) ", want " (str want)) (equal got want))
+      (tally-asked got))))
+
+;; ---------------------------------------------------------------------------
+;; Zone span test
+;; ---------------------------------------------------------------------------
+
+;; Compare dw-zone-span-below-p with exact integer subtraction for one ordered zone.
+(def- span-one ((mn i64) (mx i64) (lim i64)) -> i64
+  (let ((want (< (- mx mn) lim)))
+    (progn
+      (direct (cat "span [" (str mn) ", " (str mx) "] below " (str lim)) (eq (c/dw-zone-span-below-p mn mx lim) want))
+      1)))
+
+;; Every ordered pair of span endpoints for one limit: the domain ends and points around zero and around the limit.
+(def- span-lim ((lim i64) (acc i64)) -> i64
+  (let ((pts (append (int-vals) (list (fx- 0 lim) (fx- 1 lim) (fx- lim 1) lim (fx/ lim 2) (fx- 0 (fx/ lim 2)) (fx- (fx/ lim 2) lim)))))
+    (fold-list
+      (lambda ((mn i64) (a1 i64)) -> i64
+        (fold-list (lambda ((mx i64) (a2 i64)) -> i64 (if (fx<= mn mx) (fx+ a2 (span-one mn mx lim)) a2)) pts a1))
+      pts acc)))
+
+;; Group by keys at both ends of the 61-bit domain: a wrapped span would pick the dense array path and lose groups.
+(def- wide-group () -> str
+  (let* ((sc (th/schema-or-die "w" (list (s/make-dwcoldef "k" (s/DwI64) nil)) "wide"))
+         (rows (map-list (lambda ((x i64)) -> (list s/DwVal) (list (s/DwValI64 x)))
+                 (list (s/DW-I61-MIN) (s/DW-I61-MAX) (s/DW-I61-MIN) 0)))
+         (tab (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (th/rows-pvec rows) 0)))
+    (match (aql/dw-aql-query (s/dw-default-config) (map-put (make-map) "w" tab)
+             "(query :from w :group (k) :select ((count *)) :order ((asc k)))")
+      ((res/Ok qr) (th/rows-str (aql/dwaqlresult-rows qr) ""))
+      ((res/Err e) (cat "ERR " (s/dw-err-msg e))))))
+
+;; Sum of xs.
+(def- sum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
+
+;; Entry point: throws on the first unsound decision and pins the number of decisions of each kind.
+(def main () -> str
+  (let* ((tbl (s/dw-sbbf-make-table))
+         (i64s (map-list (lambda ((x i64)) -> s/DwVal (s/DwValI64 x)) (int-vals)))
+         (i32s (map-list (lambda ((x i64)) -> s/DwVal (s/DwValI32 x)) (i32-vals)))
+         (f64s (map-list (lambda ((x f64)) -> s/DwVal (s/DwValF64 x)) (flt-vals)))
+         (strs (map-list (lambda ((x str)) -> s/DwVal (s/DwValStr x)) (str-vals)))
+         (byts (map-list (lambda ((x str)) -> s/DwVal (s/DwValBytes x)) (str-vals)))
+         (decs (map-list (lambda ((x i64)) -> s/DwVal (s/DwValDec64 x 2)) (list -1 0 1 50 100)))
+         (f32s (map-list (lambda ((x f64)) -> s/DwVal (s/DwValF32 x))
+                 (list (s/dw-f64-nan) (s/dw-f64-ninf) -0.5 (s/dw-f64-neg-zero) 0.5 (s/dw-f64-inf))))
+         (strs3 (map-list (lambda ((x str)) -> s/DwVal (s/DwValStr x)) (list "" "a" "b" (rep-byte 255 65))))
+         (bools (list (s/DwValBool nil) (s/DwValBool t)))
+         (n (sum (list
+                   (column tbl "i64" (s/DwI64) i64s 0 (make-tally 286110 87122 43408))
+                   (column tbl "ts" (s/DwTsUs) i64s 0 (make-tally 286110 87122 43408))
+                   (column tbl "i32" (s/DwI32) i32s 0 (make-tally 90552 26328 6582))
+                   (column tbl "date32" (s/DwDate32) i32s 0 (make-tally 90552 26328 6582))
+                   (column tbl "f64" (s/DwF64) f64s 0 (make-tally 392040 121020 44636))
+                   (column tbl "f32" (s/DwF32) f32s 0 (make-tally 138600 40892 6122))
+                   (column tbl "dec64" (s/DwDec64 2) decs 0 (make-tally 90552 21908 10360))
+                   (column tbl "bool" (s/DwBool) bools 0 (make-tally 15972 2036 726))
+                   (column tbl "str dict" (s/DwStrDict) strs 0 (make-tally 392040 111922 0))
+                   (column tbl "str view" (s/DwStrView) strs 0 (make-tally 392040 111922 0))
+                   (column tbl "bytes" (s/DwBytes) byts 0 (make-tally 392040 111922 0))
+                   (column tbl "i32 merged" (s/DwI32) i32s 2048 (make-tally 90552 26328 6582))
+                   (column tbl "f32 merged" (s/DwF32) f32s 2048 (make-tally 138600 40892 6122))
+                   (column tbl "str dict merged" (s/DwStrDict) strs3 2048 (make-tally 55770 13770 0))) 0))
+         (sp (fold-list (lambda ((l i64) (a i64)) -> i64 (span-lim l a)) (list 1 2 4096 131072 524288 576460752303423488) 0)))
+    (progn
+      (chk (cat "wide group: " (wide-group)) (equal (wide-group) "[-1152921504606846976,2][0,1][1152921504606846975,1]"))
+      (cat "PASS dw_zone_prune_boundary_test " (str n) " predicates, " (str sp) " spans"))))

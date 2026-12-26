@@ -1,0 +1,92 @@
+;;; tests/air/air_m4b_jit_escape_probe.aln -- What a value returned by xa-jit-sandbox may still point at
+;;; Run by tests/air/run_air_m4b_jit_selftest.aln with `alien --jit-aln`. The sandbox region is unmapped before the result
+;;; reaches the caller, so every check reads results after later sandboxes and collections have reused that memory.
+
+;; Guest returning one value of every kind: quoted constants and literals that live in the region's data, new symbols,
+;; strings, slices, bigints, floats, typed vectors, structs, maps, improper lists and one object reached twice.
+(def kinds-guest () -> any
+  '((struct Pt (x f64) (y f64))
+    (struct Pq (a i64) (b i64))
+    (def mk-map (i n m) (if (>= i n) m (mk-map (+ i 1) n (put (put m i (cat "v" (str i))) (cat "k" (str i)) (list i)))))
+    (def mk-list (n acc) (if (<= n 0) acc (mk-list (- n 1) (cons n acc))))
+    (def lookups (m i n acc) (if (>= i n) acc (lookups m (+ i 1) n (+ acc (len (get m i)) (car (get m (cat "k" (str i))))))))
+    (def main (n)
+      (let* ((s (cat "built-" (str n))) (twice (list n s)) (m (mk-map 0 90 (map))))
+        (vec nil t n -7 "literal in the region" 'escape-probe-sym (sym (cat "made-" (str n))) s
+             123456789012345678901234567890 (* n -1000000000000000000000) 2.5 (* 0.1 (f64 n))
+             '(quoted (nested "list") #(1 "two" (3 . 4)) . tail) #(9 8 "vec") (cons 1 (cons 2 3))
+             (i64-vec-make 3 n) (f64-vec-make 3 1.5) (i32-vec-make 3 n) (u8-vec-make 3 9) (f32-vec-make 3 0.5)
+             (make-Pt 1.25 -2.5) (make-Pq n (- 0 n)) (vec twice twice) (let ((q '("shared" constant))) (vec q q)) (sub s 2 5)
+             (list (len m) (get m 89) (get m "k5")) m (mk-list 4000 nil))))
+    (def check (v) (lookups v 0 90 0))))
+
+;; Guest closures hidden in each kind of container.
+(def closure-guest () -> any
+  '((struct Box (v any))
+    (def top () (lambda (x) x)) (def in-car () (list (lambda (x) x) 1)) (def in-cdr () (cons 1 (lambda (x) x)))
+    (def in-late () (list 1 2 3 (lambda (x) x))) (def in-vec () (vec 1 (lambda (x) x)))
+    (def in-map () (put (map) 'k (lambda (x) x))) (def in-key () (put (map) (lambda (x) x) 1))
+    (def in-struct () (make-Box (lambda (x) x))) (def deep () (vec (list 1 (put (map) 2 (vec (lambda (x) x))))))))
+
+;; Guest nesting: vectors, maps (each costs three levels: map, node and entry) and a flat list, whose length costs none.
+(def nest-guest () -> any
+  '((def nest-v (n x) (if (<= n 0) x (nest-v (- n 1) (vec x))))
+    (def nest-m (n x) (if (<= n 0) x (nest-m (- n 1) (put (map) 1 x))))
+    (def flat (n acc) (if (<= n 0) acc (flat (- n 1) (cons n acc))))))
+
+;; One sandbox call with generous limits.
+(def sb (forms (name str) args) -> any !jit (xa-jit-sandbox forms name args "none" 16777216 10000000))
+
+;; Overwrite collected memory and the region: k sandboxes that fill theirs, with garbage in between.
+(def reuse ((k i64) (acc list)) -> i64 !jit
+  (if (fx<= k 0) (len acc)
+    (let ((r (sb '((def main (n) (let ((a (vec-make 2000 n))) (list (len a) "overwritten text in the region" '(9 9 9)))))
+                 "main" (list k))))
+      (reuse (fx- k 1) (cons (len (cat (format-sexp r) (format-sexp acc))) nil)))))
+
+;; Error text of a sandbox result, "" when it succeeded.
+(def err-text (r) -> str (if (eq (at r 0) 'err) (at r 1) ""))
+
+;; Outcome of each closure case.
+(def closures ((names (list str)) (acc (list bool))) -> (list bool) !jit
+  (if (null names) (reverse acc)
+    (closures (cdr names) (cons (equal (err-text (sb (closure-guest) (car names) nil)) "JIT function cannot return closure") acc))))
+
+;; Memory mappings of this process.
+(def maps-count () -> i64 !fs-ro (count-nl (read-file "/proc/self/maps") 0 0))
+(def count-nl ((s str) (i i64) (n i64)) -> i64
+  (let ((j (string-find s "\n" i))) (if (fx< j 0) n (count-nl s (fx+ j 1) (fx+ n 1)))))
+
+;; Run each trapping guest k times: compile error, fuel, memory, symbol memory (with the symbol lock held), stack, raise
+;; and closure escape. Counts the ones that stop for their own reason.
+(def traps ((k i64) (n i64)) -> i64 !jit
+  (if (fx<= k 0) n
+    (let* ((g '((def spin (n) (if (<= n 0) 0 (spin (- n 1)))) (def dive (n) (if (<= n 0) 0 (+ 1 (dive (- n 1)))))
+                (def grow (n acc) (if (<= n 0) acc (grow (- n 1) (cons n acc)))) (def boom () (error "guest")) (def clo () (lambda (x) x))
+                (def syms (i) (if (<= i 0) 0 (let ((_s (sym (cat "escape_sym_" (str i))))) (syms (- i 1)))))))
+           (rs (list (xa-jit-sandbox '((def f () (no-such 1))) "f" nil "none" 65536 1000)
+                     (xa-jit-sandbox g "spin" (list 1000000) "none" 65536 1000)
+                     (xa-jit-sandbox g "grow" (list 1000000 nil) "none" 65536 100000000)
+                     (xa-jit-sandbox g "syms" (list 20000) "none" 8192 500000)
+                     (xa-jit-sandbox g "dive" (list 100000000) "none" 16777216 1000000000)
+                     (xa-jit-sandbox g "boom" nil "none" 65536 1000) (xa-jit-sandbox g "clo" nil "none" 65536 1000))))
+      (traps (fx- k 1) (fx+ n (reasons rs (list "Unbound variable: no-such" "Sandbox fuel limit exceeded" "Sandbox memory limit exceeded" "Sandbox memory limit exceeded"
+                                               "Sandbox stack limit exceeded" "guest" "JIT function cannot return closure") 0))))))
+(def reasons (rs (want (list str)) (n i64)) -> i64
+  (if (null rs) n (reasons (cdr rs) (cdr want) (if (equal (err-text (car rs)) (car want)) (fx+ n 1) n))))
+
+;; Allocate past every guest's memory cap: the cap must be gone once a sandbox has trapped.
+(def host-alloc ((n i64) (acc list)) -> i64 (if (fx<= n 0) (len acc) (host-alloc (fx- n 1) (cons (vec n n n n) acc))))
+
+(def main () -> any (!jit !fs-ro)
+  (let* ((r (sb (kinds-guest) "main" (list 42))) (_o (reuse 6 nil)) (v (at r 1)) (n (fx- (len v) 2))
+         (tvs (list (at (at v 15) 2) (at (at v 16) 2) (at (at v 17) 2) (at (at v 18) 2) (at (at v 19) 2)))
+         (lst (at v (fx+ n 1))) (big (at v n)) (tw (at v 22))
+         (_t (traps 2 0)) (m0 (maps-count)) (trapped (traps 8 0)) (m1 (maps-count)))
+    (list (at r 0) (format-sexp (vec-sub v 0 n)) tvs (list (len big) (get big 0) (get big "k89")) (len lst) (nth 3999 lst)
+          (eq (at tw 0) (at tw 1)) (eq (at (at v 23) 0) (at (at v 23) 1)) (eq (at v 5) 'escape-probe-sym) (at (sb (kinds-guest) "check" (list big)) 1)
+          (closures (list "top" "in-car" "in-cdr" "in-late" "in-vec" "in-map" "in-key" "in-struct" "deep") nil)
+          (list (at (sb (nest-guest) "nest-v" (list 256 1)) 0) (err-text (sb (nest-guest) "nest-v" (list 257 1)))
+                (at (sb (nest-guest) "nest-m" (list 85 1)) 0) (err-text (sb (nest-guest) "nest-m" (list 86 1)))
+                (len (at (sb (nest-guest) "flat" (list 50000 nil)) 1)))
+          trapped (fx<= m1 m0) (host-alloc 300000 nil) (at (sb '((def ok () 1)) "ok" nil) 1))))

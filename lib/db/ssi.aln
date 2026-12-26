@@ -266,11 +266,15 @@
 
   ;; == 3. Predicate Matching & Concurrency Helpers ==
 
+  ;; True when key (tid, pk) lies in the range [lo, hi] of table t0.
+  (def- in-range-p ((t0 i64) (lo i64) (hi i64) (tid i64) (pk i64)) -> bool
+    (and (fx= t0 tid) (fx>= pk lo) (fx<= pk hi)))
+
   ;; True when a single SIREAD predicate lock matches write target (tid, pk).
   (def- pred-matches-key-p ((pl PredLock) (tid i64) (pk i64)) -> bool
     (match pl
       ((PredKey t0 k0) (and (fx= t0 tid) (fx= k0 pk)))
-      ((PredRange t0 lo hi) (and (fx= t0 tid) (fx>= pk lo) (fx<= pk hi)))
+      ((PredRange t0 lo hi) (in-range-p t0 lo hi tid pk))
       ((PredTable t0) (fx= t0 tid))))
 
   ;; True when any SIREAD predicate lock in locks matches write target (tid, pk).
@@ -280,24 +284,25 @@
   ;; True when any key in wkeys map lies in (table-id, [lo-pk, hi-pk]) via unordered map-fold.
   (def- wkeys-match-range-p ((wkeys (map str bool)) (tid i64) (lo-pk i64) (hi-pk i64)) -> bool
     (map-fold (lambda ((hit bool) (ks str) (_v bool)) -> bool
-                (if hit
-                  t
-                  (bind (t0 p0 ok) (parse-key-str ks)
-                    (and ok (fx= t0 tid) (fx>= p0 lo-pk) (fx<= p0 hi-pk)))))
+                (if hit t (bind (t0 p0 ok) (parse-key-str ks) (and ok (in-range-p tid lo-pk hi-pk t0 p0)))))
               nil
               wkeys))
+
+  ;; True when two unaborted transactions ran at the same time: neither committed at or before the other's snapshot.
+  (def- overlap-p ((active1 bool) (commit1 i64) (snap1 i64) (active2 bool) (commit2 i64) (snap2 i64)) -> bool
+    (and (or active2 (fx> commit2 snap1)) (or active1 (fx> commit1 snap2))))
+
+  ;; True when a committed transaction cannot overlap any transaction whose snapshot is min-snap or later.
+  (def- prunable-p ((commit i64) (min-snap i64)) -> bool
+    (fx<= commit min-snap))
 
   ;; True when two transactions t1 and t2 are concurrent (neither committed before the other started).
   (def- txns-concurrent-p ((t1 SsiTxn) (t2 SsiTxn)) -> bool
     (cond
       ((fx= (ssitxn-id t1) (ssitxn-id t2)) nil)
       ((or (aborted-state-p (ssitxn-state t1)) (aborted-state-p (ssitxn-state t2))) nil)
-      (t
-       (let ((t2-after-t1 (or (active-state-p (ssitxn-state t2))
-                              (fx> (ssitxn-commit-ver t2) (ssitxn-snap-ver t1))))
-             (t1-after-t2 (or (active-state-p (ssitxn-state t1))
-                              (fx> (ssitxn-commit-ver t1) (ssitxn-snap-ver t2)))))
-         (and t2-after-t1 t1-after-t2)))))
+      (t (overlap-p (active-state-p (ssitxn-state t1)) (ssitxn-commit-ver t1) (ssitxn-snap-ver t1)
+                    (active-state-p (ssitxn-state t2)) (ssitxn-commit-ver t2) (ssitxn-snap-ver t2)))))
 
   ;; Add directed rw-antidependency edge reader-id --rw--> writer-id in txns map.
   (def- add-rw-edge ((txns (map i64 SsiTxn)) (reader-id i64) (writer-id i64)) -> (map i64 SsiTxn)
@@ -711,7 +716,7 @@
   (def- gc-prunable-p ((tx SsiTxn) (min-snap i64)) -> bool
     (cond
       ((aborted-state-p (ssitxn-state tx)) t)
-      ((and (committed-state-p (ssitxn-state tx)) (fx<= (ssitxn-commit-ver tx) min-snap))
+      ((and (committed-state-p (ssitxn-state tx)) (prunable-p (ssitxn-commit-ver tx) min-snap))
        t)
       (t nil)))
 

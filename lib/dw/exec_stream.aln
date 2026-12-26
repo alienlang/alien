@@ -42,16 +42,6 @@
   (def- u8-vec-to-str ((u u8-vec)) -> str
     (bytes-from-tvec u 0 (u8-vec-len u)))
 
-  ;; Extract (status, lo, hi) fixnum integer bounds from a DwZoneMap: status=1 valid, 2 all-null, 0 non-int/non-fixnum.
-  (def- zm-int-bounds ((zm c/DwZoneMap)) -> (pair i64 (pair i64 i64))
-    (match zm
-      ((c/IntZone lo hi nn _ _)
-       (cond
-         ((fx<= nn 0) (cons 2 (cons 0 0)))
-         ((and (fixnump lo) (fixnump hi)) (cons 1 (cons lo hi)))
-         (t (cons 0 (cons 0 0)))))
-      (_ (cons 0 (cons 0 0)))))
-
   ;; True iff DwZoneMap has any NULL value (`null-cnt > 0`).
   (def- zm-has-nulls-p ((zm c/DwZoneMap)) -> bool
     (match zm
@@ -59,40 +49,12 @@
       ((c/FltZone _ _ _ nl _ _) (fx> nl 0))
       ((c/StrZone _ _ _ _ _ _ nl _) (fx> nl 0))))
 
-  ;; True iff an amt FltZone proves zero rows can satisfy total-order `amt >= min-amt`.
-  ;; Total order: -Inf < finite < +Inf < NaN (so any stripe with NaN matches every min-amt!).
-  (def- amt-zone-prune-p ((zm c/DwZoneMap) (min-amt f64)) -> bool
-    (match zm
-      ((c/FltZone _ hi fc _ nanc flags)
-       (cond
-         ((fx> nanc 0) nil)
-         ((not (fx= (fxand flags (c/ZM-FLAG-HAS-POS-INF)) 0))
-          (fx< (s/dw-f64-cmp-total (s/dw-f64-inf) min-amt) 0))
-         ((fx> fc 0)
-          (fx< (s/dw-f64-cmp-total hi min-amt) 0))
-         ((not (fx= (fxand flags (c/ZM-FLAG-HAS-NEG-INF)) 0))
-          (fx< (s/dw-f64-cmp-total (s/dw-f64-ninf) min-amt) 0))
-         (t t)))
-      (_ nil)))
-
   ;; True iff a stripe can be skipped entirely by zone maps for Q1 (ts in [lo..hi], reg == target, amt >= min-amt).
   (def- q1-zone-prune-p ((zones (pvec c/DwZoneMap)) (c-ts i64) (c-reg i64) (c-amt i64)
                          (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64)) -> bool
-    (if (fx> ts-lo ts-hi)
-      t
-      (let* ((zt (zm-int-bounds (pvec-ref zones c-ts)))
-             (zr (zm-int-bounds (pvec-ref zones c-reg))))
-        (or (fx= (car zt) 2) (fx= (car zr) 2)
-            (amt-zone-prune-p (pvec-ref zones c-amt) min-amt)
-            (and (fx= (car zt) 1) (or (fx< (cdr (cdr zt)) ts-lo) (fx> (car (cdr zt)) ts-hi)))
-            (and (fx= (car zr) 1) (or (fx< (cdr (cdr zr)) reg-eq) (fx> (car (cdr zr)) reg-eq)))))))
-
-  ;; True iff EVERY non-null ts in stripe satisfies ts-lo <= ts <= ts-hi (enables skipping ts column I/O!).
-  (def- ts-full-included-p ((zm c/DwZoneMap) (ts-lo i64) (ts-hi i64)) -> bool
-    (match zm
-      ((c/IntZone lo hi nn nl _)
-       (and (fx> nn 0) (fx= nl 0) (fixnump lo) (fixnump hi) (fx>= lo ts-lo) (fx<= hi ts-hi)))
-      (_ nil)))
+    (not (and (c/dw-zone-may-match (pvec-ref zones c-ts) (c/ZmBetween) (s/DwValI64 ts-lo) (s/DwValI64 ts-hi))
+              (c/dw-zone-may-match (pvec-ref zones c-reg) (c/ZmEq) (s/DwValI32 reg-eq) (s/DwValNull))
+              (c/dw-zone-may-match (pvec-ref zones c-amt) (c/ZmGe) (s/DwValF64 min-amt) (s/DwValNull)))))
 
   ;; Guarded fd-pread-u8 catching kernel/bounds I/O errors so callers always clean up fds and leases.
   (def- safe-pread-u8 ((fd i64) (n i64) (off i64)) -> (res/Result u8-vec s/DwErr) (!fs-ro !try)
@@ -457,7 +419,7 @@
                              (pamt (f/dwcolmeta-pages (pvec-ref cms c-amt)))
                              (pqty (f/dwcolmeta-pages (pvec-ref cms c-qty)))
                              (nc (pvec-len pts))
-                             (ts-full (ts-full-included-p (pvec-ref zs c-ts) ts-lo ts-hi))
+                             (ts-full (c/dw-zone-all-in-p (pvec-ref zs c-ts) ts-lo ts-hi))
                              (r1 (cond
                                    ((or (not (fx= (pvec-len preg) nc)) (not (fx= (pvec-len pamt) nc))
                                         (not (fx= (pvec-len pqty) nc)))
@@ -780,7 +742,7 @@
                    (pamt (f/dwcolmeta-pages (pvec-ref cms c-amt)))
                    (pqty (f/dwcolmeta-pages (pvec-ref cms c-qty)))
                    (nc (pvec-len pts))
-                   (ts-full (ts-full-included-p (pvec-ref zs c-ts) ts-lo ts-hi)))
+                   (ts-full (c/dw-zone-all-in-p (pvec-ref zs c-ts) ts-lo ts-hi)))
               (if (or (not (fx= (pvec-len preg) nc)) (not (fx= (pvec-len pamt) nc))
                       (not (fx= (pvec-len pqty) nc)))
                 (res/Err (s/DwErrCorrupt "mismatched chunk page counts across Q1 columns"))

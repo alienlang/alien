@@ -655,6 +655,15 @@ checks; Tier B-DIFF strengthens partial evidence rather than replacing it with h
   include `tests/air/run_air_m5b_selftest.aln`.
 - References: `R9432,9454`; `docs/designs/compiler/lean-provenance-audit.md:156`;
   `docs/verification-and-security.md:220`.
+- Tests now in place, each shown to fail on planted runtime faults: `tests/act_wire_check.aln` (remote frames),
+  `tests/regress/conc/actor_msg_heap_isolation.aln` (local sends),
+  `tests/air/air_m4b_jit_escape_probe.aln` (sandbox results, closure escapes and trap cleanup) and
+  `tests/regress/runtime/unix_fd_isolation.aln` (AF_UNIX handles).
+- Bound: `bench/verify/bound/CapabilityMaskProofs.lean` for the capability masks of the compiler's IR verifier, which
+  `tests/air/air_selftest.aln` checks at the verifier. The runtime's own check, `rt_w1s_chk_cap`, remains unbound.
+- The model describes an older runtime. Shipped code uses generation-tagged AF_UNIX handles instead of raw numbers,
+  accepts wire tags 11 to 18 and 21, counts a list spine as one nesting level, charges a map three levels on the way
+  out of a sandbox and stores only 32 length bits beside the connection token.
 
 #### 21. `alien_compiler_proofs.lean`
 
@@ -680,6 +689,10 @@ checks; Tier B-DIFF strengthens partial evidence rather than replacing it with h
   each snapshot with a list map.
 - References: `R9431,9453`; `docs/designs/compiler/lean-provenance-audit.md:156`;
   `docs/verification-and-security.md:221`.
+- Tests now in place, each shown to fail on planted runtime faults:
+  `tests/regress/runtime/rt_hamt_level_model.aln` checks maps against a list with keys that split at each of the 13 trie
+  levels or collide fully, and `tests/regress/runtime/gc_graph_model.aln` checks contents, sharing and old-to-new
+  pointers across collections.
 
 #### 23. `alien_macro_proofs.lean`
 
@@ -851,6 +864,10 @@ known-answer and interoperability gates. Restrict claims to implementation corre
   concurrent invalidation and torn WAL replay against a serial ledger. Detect stale reads and corrupt replay.
   Keep `AlienDbExtractedProof.lean` for real backup, WAL length, pager, routing and SQL guards. Do not build
   a second proof around dead code.
+- Bound: `bench/verify/db/Db{ProtocolGuard,WalFrame,PageLayout,PitrTarget,SsiGuard}Proofs.lean` for the decisions of
+  sections 6 and 26 (in-doubt recovery, quorum), 22 (WAL frame lengths), 23 (slot layout), 11 (point-in-time stop test)
+  and 9 and 18 (SSI conflict tests, of the library API `db.ssi` that nothing else calls yet). The other sections remain
+  unbound, and sections 29 to 43 have no planted-fault evidence.
 - References: `verify-db`, `verify-domains`; `docs/db.md:128-132`; `docs/db-internals.md:190`; `README.md:1080`.
 
 #### 37. `dw/DwOptProofs.lean`
@@ -862,6 +879,8 @@ known-answer and interoperability gates. Restrict claims to implementation corre
 - Footer trust tests exist; abstract zone maps cannot validate actual pruning. Run nullable, equal-boundary
   and damaged-statistics inputs through pruned and forced full scans; compare row multisets and errors.
   Exercise `lib/dw/plan.aln` pushdowns against unoptimized plans.
+- Bound: `bench/verify/dw/DwZonePruneProofs.lean` over `lib/dw/column.aln`, for the integer zone-map theorems and
+  the integer case of stripe conjunct simplification. The optimizer, join, storage and GPU theorems remain unbound.
 - References: `verify-dw`, `verify-domains`; `README.md:1280,1335`; `docs/changelog/2026-12-05.md:68`;
   `docs/changelog/2026-12-07.md:50`; `docs/cli-and-tooling.md:716`;
   `docs/designs/compiler/lean-provenance-audit.md:194`; `docs/designs/db/alien-dw-design.md:13,56,73,101`;
@@ -877,6 +896,9 @@ known-answer and interoperability gates. Restrict claims to implementation corre
 - Cursor tests and pinned web auth scenarios do not establish the broker model. Vary snapshot channel,
   generation and permissions through `sync-cursor-reauthorize`; compare emitted rows against a fresh
   authorized query after revoke/reconnect. Add namespace collisions to `mvc_w6_storage_pure_test.aln`.
+- Bound: `bench/verify/mvc/MvcGuardProofs.lean` for changesets, redirects and nonces (model 5), and
+  `bench/verify/mvc/SyncCursorProofs.lean` for the sync cursor (model 8, of which only tests call the snapshot and
+  reauthorization steps). Models 1 to 4, 6 and 7 remain unbound.
 - References: `verify-mvc`; `README.md:891`; `docs/designs/compiler/lean-provenance-audit.md:195`;
   `docs/designs/ml/alien-privacy-wh-ml-design.md:7`; `docs/designs/web/alien-mvc-design.md:115,138,144`;
   `docs/designs/web/alien-mvc-universal-design.md:12,282`; `docs/mvc-internals.md:46`; `docs/mvc.md:16`;

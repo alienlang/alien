@@ -1,0 +1,164 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify --lib-dir bench/verify/app_bind
+;;; bench/verify/bound/check-bound-callers.aln -- Requires that production calls the functions of the bound proofs as listed
+;;; bound_callers.aln says what is checked and what it is worth. `--self-test` first takes callers away, hides them and adds
+;;; new ones. Then it breaks every listed call, one at a time and in three ways: it calls another function, negates the
+;;; answer, or swaps two arguments. The check has to report each edit. It also reports a listed caller that only passes an
+;;; answer on while its own callers are not listed, and code that takes a zone map apart without being named in the proof.
+;;;   ./bench/verify/bound/check-bound-callers.aln [--suite NAME] [--self-test]
+(import sh :as sh)
+(import str :as s)
+(import live_callers :as lc)
+(import bound_callers :as bc)
+(import bound_judge :as bj)
+(import bound_suites :as bu)
+
+(def- rows () -> any !fs-ro (parse-lisp (read-file "bench/verify/bound/live_callers.sexp")))
+(def- all-files ((su bu/Suite)) -> (list str) (append (bu/Suite-files su) (bu/Suite-via su)))
+(def- links ((su bu/Suite)) -> bc/Links (bc/make-Links (all-files su) (bu/Suite-roots su) (bu/Suite-between su) (bu/Suite-tested su)))
+;; Files of all suites.
+(def- files-of ((sus (list bu/Suite)) (acc (list str))) -> (list str) (if (null sus) acc (files-of (cdr sus) (append (all-files (car sus)) acc))))
+;; Complaints about a suite. The generated block of the proof is left out: only the handwritten part makes claims.
+(def- complaints ((idx lc/Index) (su (? bu/Suite))) -> (list str) (!fs-ro !try)
+  (if (null su) (list "no such suite") (bc/caller-errors idx (rows) (links su) (bj/splice (sh/read-file-or (bu/Suite-proof su) "") ""))))
+
+;; Functions that decide for themselves and that the proof file of a suite does not name, once its text without a name.
+(def- unnamed-in ((su bu/Suite) (hidden str)) -> (list str) (!fs-ro !exec !try)
+  (let ((text (bj/splice (sh/read-file-or (bu/Suite-proof su) "") ""))) (bc/unnamed (bu/Suite-types su) (bu/Suite-files su) (if (equal hidden "") text (s/replace-all text hidden "")))))
+
+;; Print the complaints about each suite and count them.
+(def- check-all ((idx lc/Index) (sus (list bu/Suite)) (bad i64)) -> i64 (!io !fs-ro !exec !try)
+  (if (null sus) bad
+    (let ((es (append (complaints idx (car sus)) (append (bc/unfollowed (rows) (links (car sus))) (unnamed-in (car sus) "")))) (nm (bu/Suite-name (car sus))))
+      (progn (if (null es) (print (cat "[PASS] callers of " nm)) (print-err (cat "[FAIL] callers of " nm ":\n  " (string-join es "\n  "))))
+             (check-all idx (cdr sus) (fx+ bad (len es)))))))
+
+;; An attack: suite, edited file, needle, replacement and part of the complaint.
+(type Attack (tuple str str str str str))
+;; Production code that decides without the proved function. The later ones leave its name in a comment, a string and two
+;; functions that only call each other.
+(def- attacks () -> (list Attack)
+  (let ((status "(pg/resolve-by-status (cdr st) (not (null pr)))") (inline "(cond ((fx= (cdr st) 0) 1) ((null pr) -1) (t 0))") (alnr "lib/db/acr_dist_alnr.aln") (node "lib/db/acr_dist_alnr_node.aln")
+        (head "(import db.protocol_guard :as pg)"))
+    (list (vec "db-protocol" alnr status inline "resolve: expected 1 use")
+          (vec "db-protocol" alnr status (cat inline " ;; " status "\n") "resolve: expected 1 use")
+          (vec "db-protocol" alnr status (cat "(if (equal \"" status "\" \"\") 0 " inline ")") "resolve: expected 1 use")
+          (vec "db-protocol" alnr head (cat head " (def- dead-a ((st any) (pr any)) -> i64 (if (null st) " status " (dead-b st pr))) (def- dead-b ((st any) (pr any)) -> i64 (dead-a st pr))")
+               "is also used in lib/db/acr_dist_alnr.aln dead-a")
+          (vec "db-protocol" node "(pg/quorum-p (len (nodest-fols s)) (nodest-rf s))" "(fx> (fx* 2 (fx+ 1 (len (nodest-fols s)))) (nodest-rf s))" "quorum-p: expected 1 use")
+          (vec "db-protocol" node "(pg/reply-status op status (if" "(pg/reply-status status op (if" "rep-status: expected 1 use")
+          (vec "db-protocol" node "(if (and (fx= op 35) (not (quorum-p s)))" "(if (and (fx= op 35) (null (nodest-fols s)))" "snap-read: expected 1 use")
+          (vec "db-page-layout" "lib/db/pager_gap.aln" "(wb/layout-word n start)" "(fx+ (fx+ (fx+ 80 (fx* (fx+ start n) 16)) (fx* 4096 65536)) (fx* start 4294967296))" "set-count: expected 1 use")
+          (vec "dw-zone" "lib/dw/exec_stream.aln" "(s/DwValI64 ts-lo) (s/DwValI64 ts-hi)" "(s/DwValI64 (fx+ ts-lo 1)) (s/DwValI64 ts-hi)" "q1-zone-prune-p: expected 1 use")
+          (vec "dw-zone" "lib/dw/query_dsl.aln" "(nrng (dw-zone-all-in-range (pvec-ref (c/dwstripe-zones st) key-col) 0 (fx- cap 1)))" "(nrng (dw-zone-all-in-range (pvec-ref (c/dwstripe-zones st) key-col) 0 cap))" "qdg-fast-driver: expected 1 use")
+          (vec "capability-mask" "src/air/xa_air_verify.aln" "(if (or (fx= rmask 0) (xa-air-cap-allowed-p rmask allowed))" "(if (numberp rmask)" "xa-air-v-check-cap-allowed: expected 1 use"))))
+;; Run each attack on an index in which only the edited file is read again. Returns the number that pass unnoticed.
+(def- self-test ((idx lc/Index) (xs (list Attack)) (tmp str) (bad i64)) -> i64 (!io !fs !fs-ro !try)
+  (if (null xs) bad
+    (let* ((x (car xs)) (file (at x 1)) (parts (s/split-str (read-file file) (at x 2))) (copy (sh/path-join tmp "edited.aln")) (_w (sh/write-atomic copy (string-join parts (at x 3)) 420))
+           (es (complaints (put idx file (get (lc/reindex idx copy) copy)) (bu/find-suite (bu/suites) (at x 0)))) (ok (and (fx= (len parts) 2) (s/contains (string-join es "; ") (at x 4)))))
+      (progn (if ok (print (cat "[PASS] noticed: " (at x 4))) (print-err (cat "[FAIL] not noticed: " (at x 4) ": " (string-join es "; "))))
+             (self-test idx (cdr xs) tmp (if ok bad (fx+ bad 1)))))))
+
+;; Leave the functions between out of each suite: every wrapper among them must be reported. Returns the number of misses.
+(def- wrappers-seen ((xs (list (pair str str))) (bad i64)) -> i64 (!io !fs-ro !try)
+  (if (null xs) bad
+    (let* ((su (bu/find-suite (bu/suites) (car (car xs)))) (nm (cdr (car xs)))
+           (es (if (null su) "no such suite" (string-join (bc/unfollowed (rows) (bc/make-Links (all-files su) (bu/Suite-roots su) nil (bu/Suite-tested su))) "; ")))
+           (ok (s/contains es (cat nm " only passes on"))) )
+      (progn (if ok (print (cat "[PASS] noticed: a wrapper that nothing follows: " nm)) (print-err (cat "[FAIL] not noticed: unfollowed wrapper " nm ": " es)))
+             (wrappers-seen (cdr xs) (if ok bad (fx+ bad 1)))))))
+;; Take one name out of the header of the zone proof: the function must be reported.
+(def- readers-seen () -> i64 (!io !fs-ro !exec !try)
+  (let* ((su (bu/find-suite (bu/suites) "dw-zone")) (es (if (null su) nil (unnamed-in su "`meta-agg-one`"))) (ok (and (fx= (len es) 1) (s/contains (car es) "meta-agg-one in lib/dw/aql_exec_util.aln"))))
+    (progn (if ok (print "[PASS] noticed: a zone reader that the proof file does not name") (print-err (cat "[FAIL] not noticed: unnamed zone reader: " (string-join es "; ")))) (if ok 0 1))))
+(def- wrappers () -> (list (pair str str))
+  (list (cons "db-protocol" "quorum-p in lib/db/acr_dist_alnr_node.aln") (cons "mvc-guard" "cs-for-create in lib/mvc/changeset.aln")
+        (cons "mvc-guard" "admin-errs->changeset in lib/mvc/admin_core.aln")))
+
+;; ---- Every listed call, broken ----
+
+;; True when a symbol is the short name of a root, with or without a module alias.
+(def- names-p ((x any) (short str)) -> bool
+  (and (symbolp x) (not (null x)) (let ((n (string-downcase (str x)))) (or (equal n short) (s/ends-with n (cat "/" short))))))
+;; A call broken in one way: 0 calls another function, 1 negates the answer, 2 swaps the first two arguments, or puts one
+;; more in front when they are equal or missing.
+(def- broken ((call any) (how i64)) -> any
+  (let ((args (cdr call)))
+    (cond ((fx= how 0) (cons (car (parse-lisp (cat (str (car call)) "-inline"))) args))
+          ((fx= how 1) (list 'not call))
+          ((and (pairp args) (pairp (cdr args)) (not (equal (car args) (cadr args)))) (cons (car call) (cons (cadr args) (cons (car args) (cddr args)))))
+          (t (cons (car call) (cons 1 args))))))
+;; A form with its k-th call of a name broken, and the number of calls still to skip: -1 once one is broken.
+(def- break-kth ((x any) (short str) (k i64) (how i64) (head bool)) -> (pair any i64)
+  (cond ((or (not (pairp x)) (fx< k 0)) (cons x k))
+        ((and head (names-p (car x) short) (fx= k 0)) (cons (broken x how) -1))
+        (t (let* ((a (break-kth (car x) short k how t)) (left (cdr a)) (b (break-kth (cdr x) short (if (and head (names-p (car x) short)) (fx- left 1) left) how nil)))
+             (cons (cons (car a) (car b)) (cdr b))))))
+;; The forms of a file with the k-th call of a name inside function fn broken, and whether there was one.
+(def- break-in ((forms any) (fn str) (short str) (k i64) (how i64)) -> (pair any bool)
+  (if (not (pairp forms)) (cons forms nil)
+    (let* ((f (car forms)) (head (if (pairp f) (str (car f)) "")) (nm (if (and (pairp f) (pairp (cdr f))) (str (if (pairp (cadr f)) (car (cadr f)) (cadr f))) ""))
+           (r (cond ((equal head "module") (let ((b (break-in (cddr f) fn short k how))) (cons (cons (car f) (cons (cadr f) (car b))) (cdr b))))
+                    ((and (member head (list "def" "def-" "defmacro")) (equal nm fn)) (let ((b (break-kth (cddr f) short k how nil))) (cons (cons (car f) (cons (cadr f) (car b))) (fx< (cdr b) 0))))
+                    (t (cons f nil)))))
+      (if (cdr r) (cons (cons (car r) (cdr forms)) t) (let ((b (break-in (cdr forms) fn short k how))) (cons (cons f (car b)) (cdr b)))))))
+;; Text of a list of forms.
+(def- print-forms ((forms any) (acc (list str))) -> str
+  (if (not (pairp forms)) (string-join (reverse acc) "\n") (print-forms (cdr forms) (cons (format-sexp (car forms)) acc))))
+;; Index in which a file has other forms.
+(def- with-forms ((idx lc/Index) (file str) (forms any) (tmp str)) -> lc/Index (!fs !fs-ro !try)
+  (let* ((copy (sh/path-join tmp "broken.aln")) (_w (sh/write-atomic copy (print-forms forms nil) 420))) (put idx file (get (lc/reindex idx copy) copy))))
+
+;; Break each call of short in function fn of a file. Returns (edits . unnoticed).
+(def- break-calls ((idx lc/Index) (su bu/Suite) (tmp str) (file str) (fn str) (short str) (k i64) (how i64) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !try)
+  (let ((r (break-in (parse-lisp (read-file file)) fn short k how)))
+    (if (not (cdr r)) acc
+      (let ((seen (pairp (complaints (with-forms idx file (car r) tmp) su))))
+        (if seen nil (print-err (cat "[FAIL] not noticed: call " (str k) " of " short " in " fn ", way " (str how))))
+        (break-calls idx su tmp file fn short (if (fx= how 2) (fx+ k 1) k) (if (fx= how 2) 0 (fx+ how 1)) (cons (fx+ (car acc) 1) (if seen (cdr acc) (fx+ (cdr acc) 1))))))))
+;; Calls of a root, each function of a file once. A listed call that is not found counts as unnoticed.
+(def- break-root ((idx lc/Index) (su bu/Suite) (tmp str) (short str) (calls any) (done (map str bool)) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !try)
+  (if (not (pairp calls)) acc
+    (let* ((c (car calls)) (file (str (nth 1 c))) (fn (str (nth 2 c))) (key (cat file " " fn)))
+      (if (has done key) (break-root idx su tmp short (cdr calls) done acc)
+        (let* ((r (break-calls idx su tmp file fn short 0 0 (cons 0 0))) (none (fx= (car r) 0)))
+          (if none (print-err (cat "[FAIL] no call of " short " in " key)) nil)
+          (break-root idx su tmp short (cdr calls) (put done key t) (cons (fx+ (car acc) (car r)) (fx+ (cdr acc) (if none 1 (cdr r))))))))))
+(def- break-rows ((idx lc/Index) (su bu/Suite) (tmp str) (rs any) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !try)
+  (if (not (pairp rs)) acc
+    (let* ((r (car rs)) (nm (str (cadr r))))
+      (break-rows idx su tmp (cdr rs)
+        (if (eq (car r) 'root) (break-root idx su tmp (sub nm (fx+ (s/last-index-of nm "/") 1) (len nm)) (cddr r) (map) acc) acc)))))
+
+;; Suite whose sources define the module of a group of rows.
+(def- suite-of ((sus (list bu/Suite)) (m str)) -> (? bu/Suite)
+  (cond ((null sus) nil) ((or (pairp (member m (bu/Suite-modules (car sus)))) (has-module-p (all-files (car sus)) (cat "/" (s/replace-all m "." "/") ".aln"))) (car sus)) (t (suite-of (cdr sus) m))))
+(def- has-module-p ((files (list str)) (end str)) -> bool (and (pairp files) (or (s/ends-with (car files) end) (has-module-p (cdr files) end))))
+;; Break the calls of every group of rows.
+(def- break-all ((idx lc/Index) (groups any) (tmp str) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !try)
+  (if (not (pairp groups)) acc
+    (let* ((g (car groups)) (su (suite-of (bu/suites) (str (car g)))))
+      (break-all idx (cdr groups) tmp
+        (if (null su) (progn (print-err (cat "[FAIL] no suite for the rows of " (str (car g)))) (cons (car acc) (fx+ (cdr acc) 1))) (break-rows idx su tmp (cdr g) acc))))))
+;; Files that rows name, printed and read again: nothing may be reported, or the edits above would prove nothing.
+(def- reprinted ((idx lc/Index) (files (list str)) (tmp str)) -> lc/Index (!fs !fs-ro !try)
+  (if (null files) idx (reprinted (with-forms idx (car files) (parse-lisp (read-file (car files))) tmp) (cdr files) tmp)))
+(def- row-files ((x any) (acc (map str bool))) -> (map str bool)
+  (cond ((pairp x) (row-files (cdr x) (row-files (car x) acc))) ((and (stringp x) (s/ends-with x ".aln")) (put acc x t)) (t acc)))
+(def- break-every ((idx lc/Index) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_c (print "== the same files, printed and read again")) (bad (check-all (reprinted idx (map-keys (row-files (rows) (map))) tmp) (bu/suites) 0)) (r (break-all idx (rows) tmp (cons 0 0))))
+    (print (cat (if (and (fx> (car r) 0) (fx= (cdr r) 0)) "[PASS] " "[FAIL] ") "broken calls: " (str (car r)) " edits, " (str (cdr r)) " unnoticed"))
+    (fx+ bad (if (fx> (car r) 0) (cdr r) 1))))
+
+;; Value after a flag, or "".
+(def- flag ((args (list str)) (nm str)) -> str
+  (cond ((or (null args) (null (cdr args))) "") ((equal (car args) nm) (cadr args)) (t (flag (cdr args) nm))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (nm (flag args "--suite")) (one (bu/find-suite (bu/suites) nm)) (test (pairp (member "--self-test" args)))
+         (sus (cond ((equal nm "") (bu/suites)) ((null one) nil) (t (list one)))))
+    (if (null sus) (progn (print-err "usage: check-bound-callers.aln [--suite NAME] [--self-test]") 2)
+      (let* ((idx (bc/caller-index (files-of (if test (bu/suites) sus) nil) (rows))) (bad (check-all idx sus 0))
+             (missed (if test (sh/with-temp-dir "bound-callers" (lambda ((dir str)) -> i64 (fx+ (fx+ (self-test idx (attacks) dir 0) (fx+ (wrappers-seen (wrappers) 0) (readers-seen))) (break-every idx dir)))) 0)))
+        (if (fx= (fx+ bad missed) 0) 0 1)))))

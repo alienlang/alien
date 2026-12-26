@@ -170,7 +170,7 @@
                         (c/dw-zone-may-match zu (c/ZmBetween) (s/DwValI64 lo) (s/DwValI64 hi)))))
         (if keep
           (let* ((chs (c/dwstripe-chunks st))
-                 (fl (fxor (if (q4-zone-all-ge zt t0) 1 0) (if (q4-zone-all-in zu lo hi) 2 0))))
+                 (fl (fxor (if (c/dw-zone-all-in-p zt t0 (s/DW-I61-MAX)) 1 0) (if (c/dw-zone-all-in-p zu lo hi) 2 0))))
             (q4-surviving-chunks stripes (fx+ si 1) ns e-ts e-uid t0 lo hi (q4-tag-chunks chs 0 (pvec-len chs) fl acc)))
           (q4-surviving-chunks stripes (fx+ si 1) ns e-ts e-uid t0 lo hi acc)))))
 
@@ -228,10 +228,6 @@
     (if (fx< (pvec-len chs) 0)
       (dw-q4-ht-range seed bkeys bsegs bused mask chs ci hi e-ts e-uid e-amt t0 seg-cap tc ts)
       (q4-ht-run (make-q4rangectx chs hi e-ts e-uid e-amt t0 0 0 seg-cap seed bkeys bsegs bused mask) ci nil 0 0 tc ts)))
-
-  ;; True when an integer/timestamp zone map proves all rows in stripe have ts >= t0 with 0 NULLs.
-  (def- q4-zone-all-ge ((zm c/DwZoneMap) (t0 i64)) -> bool
-    (match zm ((c/IntZone mn _ nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn t0))) (_ nil)))
 
   ;; Check build-side [mn, mx] span across users stripes for PerfectHashJoin (span <= 262144, non-empty, 0 NULLs!).
   (def dw-q4-users-bounds ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (u-uid i64) (has bool) (mn i64) (mx i64) (tnm str))
@@ -341,10 +337,6 @@
         (dw-q4-dense-build-u8-stripes ust (fx+ si 1) ns u-k u-s u-t min-tier base seg-cap
                                       (q4-build-u8-chunks chs 0 (pvec-len chs) u-k u-s u-t min-tier base seg-cap lut)))))
 
-  ;; True when an integer zone map proves all rows lie in [lo, hi] with 0 NULLs.
-  (def- q4-zone-all-in ((zm c/DwZoneMap) (lo i64) (hi i64)) -> bool
-    (match zm ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn lo) (<= mx hi))) (_ nil)))
-
   ;; Pure PTW-eligible 2x-unrolled 8-sink cmov PerfectHashJoin leaf (sc0=sc&255 -> 0 acc BCE, 2x L2 MLP, handles odd tail!).
   ;; Real segments 0..sc-1 accumulate in exact ascending row order (bit-exact under strict-float-det!).
   (def- q4-dense-leaf-u8-2 ((lut u8-vec) (uidv i64-vec) (amtv f64-vec) (i i64) (n2 i64) (sc i64) (acc !f64-vec)) -> !f64-vec
@@ -452,7 +444,7 @@
         (if (and (c/dw-zone-may-match zt (c/ZmGe) (s/DwValI64 t0) (s/DwValNull))
                  (c/dw-zone-may-match zu (c/ZmBetween) (s/DwValI64 lo) (s/DwValI64 hi)))
           (let ((nc (pvec-len (c/dwstripe-chunks st)))
-                (fl (fxor (if (q4-zone-all-ge zt t0) 1 0) (if (q4-zone-all-in zu (fx+ lo 0) (fx+ hi 0)) 2 0))))
+                (fl (fxor (if (c/dw-zone-all-in-p zt t0 (s/DW-I61-MAX)) 1 0) (if (c/dw-zone-all-in-p zu (fx+ lo 0) (fx+ hi 0)) 2 0))))
             (if (fx> nc 0)
               (q4-surv-stripes-lp stripes (fx+ si 1) ns qcfg (fx+ tot nc) (fx+ k 1) (cons (vec st tot fl) acc))
               (q4-surv-stripes-lp stripes (fx+ si 1) ns qcfg tot k acc)))

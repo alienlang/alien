@@ -405,9 +405,350 @@
                  (sm80/drv-ptx-may-load-p rec-120-87 "k1" "r1" 13 0 120))
             t))))
 
+;; --- Oracle 1 guard grids: every gpu_verify_v2 guard with a Lean counterpart, over whole input grids ---
+;;
+;; A grid is a list of axes; an axis is a list of (production-value . lean-source) pairs. The live guard runs on the full
+;; cartesian product and its verdicts are joined into one string. Lean must build the same string from its own definition.
+;; The literal point count and digest beside each grid keep the check meaningful when Lean is not installed.
+
+;; Order-preserving map.
+(def- fmap ((f any) (xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (fmap f (cdr xs) (cons (f (car xs)) acc))))
+;; Axis of natural numbers.
+(def- ax-n ((ns (list any))) -> (list any) (fmap (lambda (n) (cons n (str n))) ns nil))
+;; Axis of both booleans.
+(def- ax-b () -> (list any) (list (cons nil "false") (cons t "true")))
+;; Axis of symbols standing for the Lean codes i, i + 1, ...
+(def- ax-s ((syms (list any)) (i i64) (acc (list any))) -> (list any)
+  (if (null syms) (reverse acc) (ax-s (cdr syms) (+ i 1) (cons (cons (car syms) (str i)) acc))))
+;; Lean source of a natural number, or of a nested list of them.
+(def- lean-nats ((x any)) -> str
+  (if (or (null x) (pairp x)) (cat "[" (string-join (fmap lean-nats x nil) ", ") "]") (str x)))
+;; Lean source of a tuple of natural numbers.
+(def- lean-tuple ((x any)) -> str (cat "(" (string-join (fmap lean-nats x nil) ", ") ")"))
+;; Axis of vector clocks, stream-id tables or matrices.
+(def- ax-l ((xs (list any))) -> (list any) (fmap (lambda (x) (cons x (lean-nats x))) xs nil))
+;; Axis of tuples of natural numbers.
+(def- ax-t ((xs (list any))) -> (list any) (fmap (lambda (x) (cons x (lean-tuple x))) xs nil))
+;; Axis of (coordinate generation) handle lists, which Lean models as pairs.
+(def- ax-h ((xs (list any))) -> (list any)
+  (fmap (lambda (hs) (cons hs (cat "[" (string-join (fmap lean-tuple hs nil) ", ") "]"))) xs nil))
+;; Integers lo..hi inclusive, in front of acc.
+(def- iota ((lo i64) (hi i64) (acc (list any))) -> (list any) (if (> lo hi) acc (iota lo (- hi 1) (cons hi acc))))
+
+;; Every point of the product of axes in reverse order, first axis outermost; each point is a reversed argument list.
+(def- grid-points ((axes (list any)) (pts (list any))) -> (list any)
+  (if (null axes) pts (grid-points (cdr axes) (grid-extend (reverse pts) (car axes) nil))))
+;; Extends every point with every value of one axis.
+(def- grid-extend ((pts (list any)) (axis (list any)) (acc (list any))) -> (list any)
+  (if (null pts) acc (grid-extend (cdr pts) axis (grid-extend1 (car pts) axis acc))))
+;; Extends one point with every value of one axis.
+(def- grid-extend1 ((pt any) (axis (list any)) (acc (list any))) -> (list any)
+  (if (null axis) acc (grid-extend1 pt (cdr axis) (cons (cons (car (car axis)) pt) acc))))
+;; Verdicts of f on reversed points, restoring grid order: 1 or 0 for a predicate, decimal and a comma for an integer. A
+;; guard that raises reads as "E", which no model produces.
+(def- grid-verdicts ((pts (list any)) (f any) (acc (list str))) -> (list str) !try
+  (if (null pts) acc
+    (let* ((a (reverse (car pts))) (r (xa-try (lambda () (f a)))) (v (at r 1)))
+      (grid-verdicts (cdr pts) f
+        (cons (cond ((not (eq (at r 0) 'ok)) "E") ((null v) "0") ((eq v t) "1") (t (cat (str v) ","))) acc)))))
+;; Lean expression that walks the same axes in the same order through the model function fn.
+(def- lean-walk ((axes (list any)) (i i64) (fn str) (vars str) (int-p bool)) -> str
+  (if (null axes)
+    (if int-p (cat "[toString (" fn vars ") ++ \",\"]") (cat "[if " fn vars " then \"1\" else \"0\"]"))
+    (let ((v (cat "x" (str i))))
+      (cat "[" (string-join (fmap (lambda (p) (cdr p)) (car axes) nil) ", ") "].flatMap fun " v " => "
+           (lean-walk (cdr axes) (+ i 1) fn (cat vars " " v) int-p)))))
+;; Polynomial digest of a verdict string.
+(def- grid-digest ((s str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len s)) h (grid-digest s (fx+ i 1) (mod (fx+ (fx* h 257) (byte s i)) 1000000007))))
+;; One Oracle 1 fixture: Lean must reproduce the live verdict string, and the string must match its pinned size and digest.
+(def- grid ((label str) (fn str) (int-p bool) (axes (list any)) (points i64) (digest i64) (f any)) -> (list any) !try
+  (let* ((pts (grid-points axes (list nil))) (live (string-join (grid-verdicts pts f nil) ""))
+         (n (length pts)) (dg (grid-digest live 0 0)))
+    (list (cat label " points=" (str n) " digest=" (str dg))
+          (cat "(String.join (" (lean-walk axes 0 fn "" int-p) ") == \"" live "\")")
+          (and (= n points) (= dg digest))
+          t)))
+
+;; Lean codes 0..10 of the certified targets, then one target neither side knows.
+(def- target-axis () -> (list any)
+  (ax-s '(sm_80 sm_86 sm_89 sm_90 sm_90a sm_100 sm_100a sm_103 sm_103a sm_120 sm_100f sm_75) 0 nil))
+
+;; T1 and T2 grids: MMA forms, cp.async widths, redux forms, FP8 ISA floors, target floors and commit-group drain.
+(def- mk-grid-isa-fixtures () -> (list any) !try
+  (let ((tys (ax-s '(f16 bf16 tf32 s8 u8 e4m3 e5m2 f32 s32) 0 nil)))
+    (list
+      (grid "G01_mma_form" "mmaFormValid" nil
+            (list (ax-s '(m16n8k16 m16n8k8 m16n8k32 m8n8k4) 0 nil) tys tys
+                  (list (nth 0 tys) (nth 1 tys) (nth 7 tys) (nth 8 tys)) (list (nth 0 tys) (nth 3 tys) (nth 7 tys) (nth 8 tys))
+                  (ax-b) (target-axis))
+            124416 196784299
+            (lambda ((a (list any))) (gv2/verify-mma-form-p (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a))))
+      (grid "G02_cp_async_width" "cpAsyncV2Valid" nil (list (ax-s '(ca cg cb) 0 nil) (ax-n (iota 0 33 nil))) 102 138020856
+            (lambda ((a (list any))) (gv2/verify-cp-async-v2-p (nth 0 a) (nth 1 a))))
+      (grid "G03_redux_form" "reduxFormValid" nil
+            (list (ax-s '(add min max and or xor mul) 0 nil) (ax-s '(s32 u32 b32 f32) 0 nil)) 28 504936472
+            (lambda ((a (list any))) (gv2/verify-redux-form-p (nth 0 a) (nth 1 a))))
+      (grid "G04_sm89_fp8_isa" "sm89Fp8VersionAdmits" nil (list (ax-b) (ax-b) (ax-n (iota 69 90 nil))) 88 664893628
+            (lambda ((a (list any))) (gv2/verify-sm89-fp8-version-p (nth 0 a) (nth 1 a) (nth 2 a))))
+      (grid "G05_target_isa_floor" "targetMinPtxIsa" t (list (target-axis)) 12 448227511
+            (lambda ((a (list any))) (gv2/target-ptx-floor (nth 0 a))))
+      (grid "G06_cp_async_seq_drain" "cpAsyncSeqDrained" nil
+            (list (ax-n (iota 0 5 nil)) (ax-n (iota 0 5 nil)) (ax-n (iota 0 5 nil)) (ax-n (iota 0 2 nil))) 648 49872207
+            (lambda ((a (list any))) (gv2/verify-cp-async-seq-drain-p (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))))))
+
+;; T3 and T5 grids: SMEM opt-in, register and CTA occupancy, ptxas admission, the route gate and cache records.
+(def- mk-grid-resource-fixtures () -> (list any) !try
+  (let ((smem (ax-n '(0 1 2 101375 101376 101377 166911 166912 166913 232447 232448 232449)))
+        (thr (ax-n '(0 1 31 32 33 64 65 128 192 256 320 416 1024 1025 2016 2017 2047 2048 2049)))
+        (one (ax-n '(0 1 2))))
+    (list
+      (grid "G07_smem_optin" "smemOptinOk" nil (list smem smem) 144 931860695
+            (lambda ((a (list any))) (gv2/smem-optin-ok-p (nth 0 a) (nth 1 a))))
+      (grid "G08_regs_per_warp" "regsPerWarp" t (list (ax-n (iota 0 512 nil))) 513 316804669
+            (lambda ((a (list any))) (gv2/subpartition-regs-per-warp (nth 0 a))))
+      (grid "G09_ctas_per_sm" "ctasPerSm" t (list (ax-n (iota 0 513 nil)) thr) 9766 147511405
+            (lambda ((a (list any))) (gv2/subpartition-ctas-per-sm (nth 0 a) (nth 1 a))))
+      (grid "G10_occupancy" "subpartitionOccupancyValid" nil
+            (list (ax-n '(8 64 112 128 129 176 256)) (ax-n '(32 192 256 320 416)) (ax-n '(0 1 2 3 4 5 32 33))
+                  (ax-n '(0 63 64 65)) (ax-n '(0 63 64 65)) (ax-n '(63 64 65 256))) 17920 688001719
+            (lambda ((a (list any))) (gv2/verify-subpartition-occupancy-p (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a))))
+      (grid "G11_ptxas_target_admits" "ptxasTargetAdmits" nil (list (ax-n (iota 0 11 nil)) (ax-n (iota 0 11 nil))) 144 146845645
+            (lambda ((a (list any))) (gv2/ptxas-target-admits-code-p (nth 0 a) (nth 1 a))))
+      (grid "G12_route_gate" "routeGateAdmits" nil
+            (list (ax-b) (ax-n '(8 9 10 11)) (ax-n '(0 1)) (ax-n '(199679 199680)) (ax-n '(0 199679 199680 199681))
+                  (ax-b) (ax-b) (ax-b) (ax-n (iota 0 4 nil)) (ax-b) (ax-b) (ax-b)) 40960 417090166
+            (lambda ((a (list any))) (gv2/route-gate-admits-p (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+                                                 (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a))))
+      (grid "G13_cache_record" "cacheRecordValid" nil (list (ax-b) (ax-b) (ax-b) (ax-b) (ax-b) (ax-b)) 64 127877120
+            (lambda ((a (list any))) (gv2/cache-record-valid-p (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a))))
+      (grid "G14_cache_record_auth" "cacheRecordAuthValid" nil (list one one one one one one (ax-b)) 1458 443701018
+            (lambda ((a (list any))) (gv2/cache-record-auth-valid-p (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)))))))
+
+;; Guard inputs the Lean model cannot express: negative operands, aliased type names, absent keys and capped registers.
+(def- collect-guard-domain-checks () -> (list (pair bool str))
+  (list
+    (cons (and (not (gv2/smem-optin-ok-p -1 10)) (not (gv2/smem-optin-ok-p -2 -1)) (not (gv2/smem-optin-ok-p 0 -1)))
+          "Guard domain: negative SMEM request or limit rejected")
+    (cons (and (not (gv2/verify-cp-async-seq-drain-p -1 0 0 0)) (not (gv2/verify-cp-async-seq-drain-p 0 0 -1 0))
+               (not (gv2/verify-cp-async-seq-drain-p 0 -1 -2 0)))
+          "Guard domain: negative cp.async sequence, commit count or wait depth rejected")
+    (cons (and (= (gv2/subpartition-regs-per-warp -1) 256) (= (gv2/subpartition-regs-per-warp 512) 16384)
+               (= (gv2/subpartition-regs-per-warp 513) 16640) (= (gv2/subpartition-regs-per-warp 1000000) 16640))
+          "Guard domain: registers per warp clamp below 1 and above 512")
+    (cons (and (= (gv2/subpartition-ctas-per-sm -1 32) 0) (= (gv2/subpartition-ctas-per-sm 8 -1) 0)
+               (= (gv2/subpartition-ctas-per-sm 8 -64) 0) (not (gv2/verify-subpartition-occupancy-p -1 32 1 -1 -1 256)))
+          "Guard domain: negative registers or threads have no residency")
+    (cons (and (not (gv2/ptxas-target-admits-code-p -1 0)) (not (gv2/ptxas-target-admits-code-p 4 -1)))
+          "Guard domain: negative ptxas target codes rejected")
+    (cons (and (gv2/verify-mma-form-p 'm16n8k32 's8 'u8 'i32 'i32 nil 'sm_80)
+               (gv2/verify-mma-form-p 'm16n8k32 's8 's8 'i32 'i32 t 'sm_80)
+               (not (gv2/verify-mma-form-p 'm16n8k32 's8 's8 's32 'i32 nil 'sm_80))
+               (gv2/verify-redux-form-p 'max 'i32) (not (gv2/verify-redux-form-p 'xor 'i32)))
+          "Guard domain: i32 accumulator alias accepted only when both sides agree")
+    (cons (and (gv2/cache-record-auth-valid-p "k" "k" "r" "r" 'ptx 'ptx t)
+               (not (gv2/cache-record-auth-valid-p "" "" "r" "r" 'ptx 'ptx t))
+               (not (gv2/cache-record-auth-valid-p nil nil "r" "r" 'ptx 'ptx t)))
+          "Guard domain: absent or empty cache key never authenticates")
+    (cons (and (not (gv2/verify-coord-recycle-p 3 1 0 -1 -1 t t t))
+               (not (gv2/verify-coord-recycle-matrix-p 0 1 '((0)) '(7) 7 3 t 5 6 nil 0 -1 -1))
+               (not (gv2/verify-coord-recycle-matrix-p -1 1 '((0)) '(7) 7 3 t 5 6 nil 0 0 0))
+               (not (gv2/verify-coord-recycle-matrix-p 0 2 '((0 0) (0 -1)) '(7 8) 7 3 t 5 6 nil 0 0 0))
+               (not (gv2/verify-coord-recycle-matrix-p 0 2 '((0 0) (0 0)) '(7 -8) 7 3 t 5 6 nil 0 0 0))
+               (not (gv2/verify-coord-recycle-matrix-p 0 1 '((0)) '(7) 7 3 t 5 6 '((1 -2)) 0 0 0))
+               (not (gv2/verify-coord-recycle-matrix-p 0 1 '((0)) '(7) 7 3 t 5 6 '((-1 2)) 0 0 0))
+               (not (gv2/verify-coord-recycle-matrix-p 0 1 '((0)) '(7) 7 3 t -1 0 nil 0 0 0)))
+          "Guard domain: negative recycle sequences, clocks, stream ids, handles and generations rejected")
+    (cons (and (not (gv2/phys-intervals-disjoint-p 0 1 -8 4 0 1 0 4)) (not (gv2/phys-intervals-disjoint-p 0 1 0 4 0 1 -8 4))
+               (not (gv2/phys-intervals-disjoint-p -1 1 0 4 0 1 8 4)) (not (gv2/phys-intervals-disjoint-p 0 1 8 -4 0 1 0 4))
+               (not (gv2/verify-phys-alias-p 0 1 -64 4 1 4 0 1 0 4 1 4 nil t))
+               (not (gv2/verify-phys-alias-p 0 1 0 4 -1 4 0 1 0 4 1 4 nil t))
+               (not (gv2/verify-phys-alias-p 0 1 0 4 1 4 0 1 0 -4 1 4 nil t))
+               (not (gv2/verify-phys-alias-p 0 1 0 4 1 4 0 1 0 4 1 -4 nil t)))
+          "Guard domain: negative offsets, lengths, strides, widths and domains rejected")))
+
+;; One-statement kernel with the given block and static shared arrays.
+(def- mk-block-k ((bx i64) (by i64) (bz i64) (sms (list any))) -> ir/GirKernel
+  (ir/make-girkernel "k_block" nil bx by bz sms nil nil (list (ir/s-return))))
+;; Returns t iff kernel k fails v2 verification with an error naming msg.
+(def- v2-err-p ((k ir/GirKernel) (tgt sym) (isa i64) (msg str)) -> bool
+  (let ((r (gv2/verify-kernel-v2 k tgt isa))) (and (eq (car r) 'err) (has-sub-p (cdr r) msg))))
+;; Returns t iff kernel k passes v2 verification.
+(def- v2-ok-p ((k ir/GirKernel) (tgt sym) (isa i64)) -> bool (eq (car (gv2/verify-kernel-v2 k tgt isa)) 'ok))
+;; Static shared-memory bytes of (element-type . count) arrays.
+(def- smem-bytes ((xs (list any))) -> i64
+  (gv2/v2-static-smem-layout-bytes (fmap (lambda (x) (ir/make-girsmem (cat "a" (str (cdr x))) (car x) (cdr x))) xs nil)))
+;; Returns t iff every block (bx by bz) in xs is rejected for its dimensions.
+(def- bad-blocks-p ((xs (list any))) -> bool
+  (cond ((null xs) t)
+        ((v2-err-p (mk-block-k (nth 0 (car xs)) (nth 1 (car xs)) (nth 2 (car xs)) nil) 'sm_80 78 "invalid block dimensions") (bad-blocks-p (cdr xs)))
+        (t nil)))
+;; Returns t iff every block (bx by bz) in xs is accepted.
+(def- good-blocks-p ((xs (list any))) -> bool
+  (cond ((null xs) t)
+        ((v2-ok-p (mk-block-k (nth 0 (car xs)) (nth 1 (car xs)) (nth 2 (car xs)) nil) 'sm_80 78) (good-blocks-p (cdr xs))) (t nil)))
+
+;; Launch-resource guards of verify-kernel-v2 at each limit and one past it: layout bytes, SMEM opt-in, block and FP8 ISA.
+(def- collect-resource-limit-checks () -> (list (pair bool str))
+  (let ((ext (lambda ((n i64) (idx i64)) -> any
+               (ir/make-girkernel "k_ext" nil 32 1 1 (list (ir/make-girsmem "a" 'u8 n)) nil nil
+                 (list (ir/s-extern-smem 16 "dyn") (ir/s-let "v" 'u8 (ir/e-load-shared 'u8 "dyn" (ir/e-lit 'i32 idx))))))))
+    (list
+      (cons (and (= (smem-bytes nil) 0) (= (smem-bytes '((u8 . 1))) 1) (= (smem-bytes '((u8 . 1) (u8 . 127))) 143)
+                 (= (smem-bytes '((u8 . 1) (u8 . 128))) 256) (= (smem-bytes '((u8 . 17) (u8 . 1))) 33) (= (smem-bytes '((u8 . 16) (u8 . 1))) 17)
+                 (= (smem-bytes '((u8 . 129) (u8 . 1))) 145) (= (smem-bytes '((f64 . 16) (f32 . 32))) 256))
+            "Resource limit: static SMEM layout aligns to 16 bytes, or 128 from 128 bytes up")
+      (cons (and (= (smem-bytes '((u8 . 0))) -1) (= (smem-bytes '((u8 . -1))) -1) (= (smem-bytes '((nope . 4))) -1)
+                 (= (gv2/v2-static-smem-layout-bytes (list 5)) -1) (= (gv2/v2-static-smem-layout-bytes (list (ir/e-lit 'i32 1))) -1))
+            "Resource limit: empty, untyped or malformed SMEM arrays rejected")
+      (cons (and (= (smem-bytes '((u8 . 100000000))) 100000000) (= (smem-bytes '((u8 . 100000001))) 1000000000)
+                 (= (smem-bytes '((f64 . 100000000) (f64 . 25000000) (u8 . 1))) 1000000001)
+                 (= (smem-bytes '((f64 . 100000000) (f64 . 25000000) (u8 . 1) (u8 . 1))) 1000000000))
+            "Resource limit: oversized SMEM layouts saturate above every device limit")
+      (cons (and (v2-ok-p (mk-block-k 32 1 1 (list (ir/make-girsmem "a" 'u8 166912))) 'sm_80 78)
+                 (v2-err-p (mk-block-k 32 1 1 (list (ir/make-girsmem "a" 'u8 166913))) 'sm_80 78 "exceeds opt-in limit")
+                 (v2-ok-p (mk-block-k 32 1 1 (list (ir/make-girsmem "a" 'u8 101376))) 'sm_89 78)
+                 (v2-err-p (mk-block-k 32 1 1 (list (ir/make-girsmem "a" 'u8 101377))) 'sm_89 78 "exceeds opt-in limit")
+                 (v2-err-p (mk-block-k 32 1 1 (list (ir/make-girsmem "a" 'u8 0))) 'sm_80 78 "exceeds opt-in limit"))
+            "Resource limit: static SMEM accepted at the opt-in limit and rejected one byte past it")
+      (cons (and (v2-ok-p (ext 1024 165887) 'sm_80 78) (v2-err-p (ext 1024 165888) 'sm_80 78 "dynamic SMEM capacity"))
+            "Resource limit: static plus extern SMEM accepted at the opt-in limit and rejected one byte past it")
+      (cons (and (good-blocks-p '((1 1 1) (1024 1 1) (1 1024 1) (1 1 64) (16 1 64) (32 32 1) (2 8 64)))
+                 (bad-blocks-p '((205 5 1) (0 1 1) (1 0 1) (1 1 0) (-1 1 1) (1 -1 1) (1 1 -1) (-1 -1 1) (1025 1 1) (1 1025 1) (1 1 65) (15 1 65)
+                                 (2 513 1) (513 2 1) (16 16 8) (32 1 33) (1 32 33) (1024 1024 64))))
+            "Resource limit: block dimensions positive, at most 1024x1024x64 and 1024 threads in all")
+      (cons (and (v2-ok-p (mk-sm89-fp8-mma-kernel) 'sm_90 84) (v2-err-p (mk-sm89-fp8-mma-kernel) 'sm_90 83 "PTX ISA >= 8.4")
+                 (v2-ok-p (mk-sm89-fp8-cvt-kernel) 'sm_90 81) (v2-err-p (mk-sm89-fp8-cvt-kernel) 'sm_90 80 "PTX ISA >= 8.1")
+                 (v2-err-p (mk-sm89-fp8-mma-kernel) 'sm_89 83 "PTX ISA >= 8.4") (v2-ok-p (mk-block-k 32 1 1 nil) 'sm_90 78))
+            "Resource limit: FP8 MMA needs PTX 8.4 and FP8 conversion PTX 8.1 beyond sm_89 too")
+      (cons (and (gv2/verify-coord-recycle-matrix-p 0 1 '((0)) '(0) 0 3 t 0 1 nil 0 0 0)
+                 (not (gv2/verify-coord-recycle-matrix-p 0 1 5 '(0) 0 3 t 0 1 nil 0 0 0))
+                 (not (gv2/verify-coord-recycle-matrix-p 0 1 '(5) '(0) 0 3 t 0 1 nil 0 0 0))
+                 (not (gv2/verify-coord-recycle-matrix-p 0 1 '((0)) '(0) 0 3 t 0 1 '((1.5 2)) 0 0 0))
+                 (not (gv2/verify-coord-recycle-matrix-p 0 1 '((0)) '(0) 0 3 t 0 1 '((1 2.5)) 0 0 0)))
+            "Resource limit: recycle accepts stream 0 at generation 0 and rejects malformed tables"))))
+
+;; One-block kernel with a read-only u32 input, a 256-word shared array and the given statements.
+(def- mk-stmt-k ((body (list any))) -> ir/GirKernel
+  (ir/make-girkernel "k_stmt" (list (ir/make-girparam "u" 'slice-ro 'u32)) 128 1 1 (list (ir/make-girsmem "tile" 'u32 256)) nil nil body))
+;; Verdicts of v2 verification, 1 for accepted and 0 for rejected, for f applied to each input.
+(def- v2-bits ((xs (list any)) (f any) (acc str)) -> str
+  (if (null xs) acc (v2-bits (cdr xs) f (cat acc (if (v2-ok-p (mk-stmt-k (f (car xs))) 'sm_80 78) "1" "0")))))
+;; One kernel statement holding literal v of type ty.
+(def- lit-bits ((ty sym) (vs (list any))) -> str
+  (v2-bits vs (lambda ((v any)) -> any (list (ir/s-let "x" ty (ir/e-lit ty v)))) ""))
+
+;; Statement-level guards of the v2 checker at each accepted extreme and one past it.
+(def- collect-stmt-limit-checks () -> (list (pair bool str))
+  (let* ((i32 (lambda ((v i64)) -> any (ir/e-lit 'i32 v)))
+         (cp (lambda ((d i64)) -> any (list (ir/s-cp-async-v2 'cg 16 "tile" (ir/e-lit 'i32 d) "u" (ir/e-lit 'i32 0))
+                                            (ir/s-cp-async-commit) (ir/s-cp-async-wait-all) (ir/s-sync))))
+         (grp (lambda ((n i64)) -> any (list (ir/s-cp-async-v2 'cg 16 "tile" (ir/e-lit 'i32 0) "u" (ir/e-lit 'i32 0))
+                                             (ir/s-cp-async-commit) (ir/s-cp-async-wait n) (ir/s-cp-async-wait-all) (ir/s-sync))))
+         (gid (ir/e-binop 'i32 'add (ir/e-coord 'tid-x) (ir/e-binop 'i32 'mul (ir/e-coord 'bid-x) (ir/e-coord 'bdim-x))))
+         (shifted (lambda ((c i64)) -> bool
+                    (let ((ix (ir/e-binop 'i32 'add gid (ir/e-lit 'i32 c))))
+                      (gv2/verify-in-place-safe-kernel-p
+                        (ir/make-girkernel "k_off" (list (ir/make-girparam "in" 'slice-ro 'f32) (ir/make-girparam "out" 'slice-mut 'f32))
+                          128 1 1 nil nil nil
+                          (list (ir/s-let "x" 'f32 (ir/e-load-global 'f32 "in" ix)) (ir/s-store-global "out" 'f32 ix (ir/e-var 'f32 "x"))))
+                        "in" "out")))))
+    (list
+      (cons (and (equal (lit-bits 'i32 '(-2147483649 -2147483648 2147483647 2147483648)) "0110")
+                 (equal (lit-bits 'u32 '(-1 0 4294967295 4294967296)) "0110") (equal (lit-bits 'u8 '(-1 0 255 256)) "0110")
+                 (equal (lit-bits 'i64 '(-9223372036854775809 -9223372036854775808 9223372036854775807 9223372036854775808)) "0110")
+                 (equal (lit-bits 'u64 '(-1 0 18446744073709551615 18446744073709551616)) "0110")
+                 (equal (lit-bits 's8 '(-129 -128 127 128)) "0110") (equal (lit-bits 's16 '(-32769 -32768 32767 32768)) "0110")
+                 (equal (lit-bits 'u16 '(-1 0 65535 65536)) "0110") (equal (lit-bits 'f16x2 '(-1 0 4294967295 4294967296)) "0110"))
+            "Statement limit: integer literals accepted exactly over their type's range")
+      (cons (and (equal (lit-bits 'u64 '((-1 . 0) (0 . -1) (0 . 0) (4294967295 . 4294967295) (4294967296 . 0) (0 . 4294967296))) "001100")
+                 (equal (lit-bits 'i64 '((0 . 2147483647) (0 . 2147483648) (0 . 4294967296))) "110"))
+            "Statement limit: 64-bit literals given as two 32-bit limbs need both limbs in range")
+      (cons (and (equal (v2-bits '(-1 0 1 256 257) (lambda ((n i64)) -> any (list (ir/s-reg-array "ra" 'f32 n))) "") "00110")
+                 (equal (v2-bits '(-1 0 3 4) (lambda ((i i64)) -> any
+                                               (list (ir/s-reg-array "ra" 'f32 4) (ir/s-reg-array-set "ra" 'f32 (i32 i) (ir/e-lit 'f32 0.0)))) "") "0110"))
+            "Statement limit: register arrays hold 1 to 256 elements, indexed below their count")
+      (cons (and (equal (v2-bits '(-1 0 16 17) grp "") "0110") (equal (v2-bits '(-4 0 252 253 256) cp "") "01100"))
+            "Statement limit: cp.async wait group in [0, 16] and copies end inside the shared array")
+      (cons (equal (v2-bits '(-1 0 3 4) (lambda ((l i64)) -> any (list (ir/s-let "x" 'f32 (ir/e-e2m1-decode4-lane (ir/e-lit 'u32 0) l)))) "") "0110")
+            "Statement limit: E2M1 lanes are 0 to 3")
+      (cons (equal (v2-bits '("a0" "Z9_" "z" "A" "_9" "0a" "9" "a/" "a:" "a@" "a[" "a`" "a{" "" "ld")
+                     (lambda ((nm str)) -> any (list (ir/s-extern-smem 16 nm))) "") "111110000000000")
+            "Statement limit: extern shared names are PTX identifiers")
+      (cons (and (shifted 65536) (shifted -65536) (not (shifted 65537)) (not (shifted -65537)))
+            "Statement limit: in-place index translations stop at 65536")
+      (cons (and (not (gv2/verify-phys-views-p '((0 1 0 4)) '((0 1 64 4)) 0 4 nil t)) (not (gv2/verify-phys-views-p '((0 1 0 0)) '((0 1 64 4)) 4 4 nil t))
+                 (gv2/verify-phys-views-p '((0 1 0 4)) '((0 1 16 4)) 4 4 nil nil) (not (gv2/verify-phys-views-p '((0 1 0 4)) '((0 1 15 4)) 4 4 nil nil))
+                 (not (gv2/verify-phys-views-p '((0 1 -16 4)) '((0 1 64 4)) 4 4 nil t))
+                 (gv2/verify-phys-views-p '((0 1 9223372036854775803 1)) '((0 1 0 4)) 4 4 nil t)
+                 (not (gv2/verify-phys-views-p '((0 1 9223372036854775804 1)) '((0 1 0 4)) 4 4 nil t)))
+            "Statement limit: VMM segments need positive widths and lengths, no overlap and no 64-bit overflow"))))
+
+;; Lean adapters taking whole views, so that each axis is one list of hostile and legal physical views.
+(def- lean-intervals () -> str
+  "(fun (v w : Prod Nat (Prod Nat (Prod Nat Nat))) => physIntervalsDisjoint v.1 v.2.1 v.2.2.1 v.2.2.2 w.1 w.2.1 w.2.2.1 w.2.2.2)")
+;; Same for strided views and the two alias flags.
+(def- lean-alias () -> str
+  (cat "(fun (v w : Prod Nat (Prod Nat (Prod Nat (Prod Nat (Prod Nat Nat))))) (p s : Bool) => physAliasValid"
+       " v.1 v.2.1 v.2.2.1 v.2.2.2.1 v.2.2.2.2.1 v.2.2.2.2.2 w.1 w.2.1 w.2.2.1 w.2.2.2.1 w.2.2.2.2.1 w.2.2.2.2.2 p s)"))
+
+;; T6 grids: vector clocks, arena reuse, lazy projection, coordinate recycling and physical aliasing.
+(def- mk-grid-alias-fixtures () -> (list any) !try
+  (let* ((bit (ax-n '(0 1)))
+         (vcs (ax-l '(() (0) (1) (2) (0 0) (0 1) (1 0) (1 1) (1 2) (2 1) (2 2) (0 1 2) (1 1 2) (1 0 3))))
+         (mats (ax-l '(() ((0)) ((1)) ((0 0)) ((0 0) (0 0)) ((1 0) (0 0)) ((0 1) (0 0)) ((0 0) (1 0)) ((0 0) (0 1)) ((0 0) (0))
+                       ((0) (0 0)) ((0 0) (0 0 0)) ((0 0) (0 0) (0 0)) ((5 0 2) (0 0 0) (3 0 4)) ((5 1 2) (0 0 0) (3 0 4)))))
+         (ivs (ax-t '((0 1 0 4) (0 1 4 4) (0 1 3 1) (0 1 8 0) (0 1 0 9) (0 2 0 4) (1 1 0 4) (1 1 5 1) (2 1 0 4) (2 9 90 4)
+                      (0 1 1152921504606846975 4) (1 1 1152921504606846975 0))))
+         (vws (ax-t '((0 1 0 4 1 4) (0 1 16 4 1 4) (0 1 15 1 1 1) (0 1 0 4 2 4) (0 1 28 4 1 4) (0 1 27 1 1 1) (0 1 0 8 1 4)
+                      (0 1 0 4 1 8) (0 2 0 4 1 4) (1 1 0 4 1 4) (2 1 0 4 1 4) (0 1 0 0 1 4) (0 1 0 4 0 4) (0 1 0 4 1 0)
+                      (0 1 0 1 9 4) (0 1 4 1 9 4) (0 1 0 1 9 5))))
+         ;; Strided spans at 2^63 - 1 bytes and one past it: by stride, by element width and by offset. An i64 argument holds
+         ;; 61 bits, so only a product reaches this limit, and only a staged view avoids the i64 interval comparison.
+         (big (ax-t '((0 1 0 4 1 4) (0 1 0 2147483648 4294967298 1) (0 1 1 2147483648 4294967298 1)
+                      (0 1 0 2147483648 4294967299 1) (0 1 0 2147483649 4294967298 1) (1 1 0 1 1 1152921504606846975)
+                      (1 1 0 9 1 1152921504606846975) (1 1 0 8 1 1152921504606846975) (1 1 7 8 1 1152921504606846975)
+                      (1 1 8 8 1 1152921504606846975)))))
+    (list
+      (grid "G15_vc_strict" "vcStrictLt" nil (list vcs vcs) 196 150924188
+            (lambda ((a (list any))) (gv2/vc-strict-happens-before-p (nth 0 a) (nth 1 a))))
+      (grid "G16_arena_reuse" "arenaReuseSafe" nil (list vcs vcs bit bit bit bit) 3136 992892413
+            (lambda ((a (list any))) (gv2/arena-reuse-safe-p (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a))))
+      (grid "G17_lazy_proj" "lazyProjEntry" t (list (ax-n '(0 1 2)) (ax-n '(0 1 2)) (ax-n '(0 1 7))) 27 88660808
+            (lambda ((a (list any))) (gv2/lazy-proj-col (nth 0 a) (nth 1 a) (nth 2 a))))
+      (grid "G18_coord_recycle" "coordRecycleValid" nil
+            (list (ax-n '(2 3 4)) (ax-n '(0 1 2)) bit (ax-n '(0 1 2)) (ax-n '(0 1 2)) (ax-b) (ax-b) (ax-b)) 1296 558342314
+            (lambda ((a (list any))) (gv2/verify-coord-recycle-p (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a) (nth 7 a))))
+      (grid "G19_recycle_matrix_shape" "(fun k n m s h => coordRecycleMatrixValid k n m s 7 3 true 5 6 h 0 4 4)" nil
+            (list (ax-n '(0 1 2 3)) (ax-n '(0 1 2 3)) mats (ax-l '(() (7) (7 7) (7 8) (8 7) (0 7 9) (7 7 7 7)))
+                  (ax-h '(() ((0 5)) ((1 5)) ((0 4) (1 6)) ((2 0) (1 5))))) 8400 340459301
+            (lambda ((a (list any))) (gv2/verify-coord-recycle-matrix-p (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) 7 3 t 5 6 (nth 4 a) 0 4 4)))
+      (grid "G20_recycle_matrix_state"
+            "(fun e w r b c y d z => coordRecycleMatrixValid 1 2 [[1, 0], [0, 0]] [8, 7] e w r b c [(1, 3)] y d z)" nil
+            (list (ax-n '(7 8)) (ax-n '(2 3 4)) (ax-b) (ax-n '(0 3 5)) (ax-n '(0 1 4 5 6)) (ax-n '(0 1)) (ax-n '(0 1 2)) (ax-n '(0 1 2)))
+            3240 790735870
+            (lambda ((a (list any))) (gv2/verify-coord-recycle-matrix-p 1 2 '((1 0) (0 0)) '(8 7) (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)
+                                                           (nth 4 a) '((1 3)) (nth 5 a) (nth 6 a) (nth 7 a))))
+      (grid "G21_phys_intervals" (lean-intervals) nil (list ivs ivs) 144 108402841
+            (lambda ((a (list any))) (let ((v (nth 0 a)) (w (nth 1 a)))
+                          (gv2/phys-intervals-disjoint-p (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v)
+                                                         (nth 0 w) (nth 1 w) (nth 2 w) (nth 3 w)))))
+      (grid "G22_phys_alias" (lean-alias) nil (list vws vws (ax-b) (ax-b)) 1156 696627324
+            (lambda ((a (list any))) (let ((v (nth 0 a)) (w (nth 1 a)))
+                          (gv2/verify-phys-alias-p (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (nth 5 v)
+                                                   (nth 0 w) (nth 1 w) (nth 2 w) (nth 3 w) (nth 4 w) (nth 5 w)
+                                                   (nth 2 a) (nth 3 a)))))
+      (grid "G23_phys_span_limit" (cat "(fun v w => " (lean-alias) " v w false true)") nil (list big big) 100 489247240
+            (lambda ((a (list any))) (let ((v (nth 0 a)) (w (nth 1 a)))
+                          (gv2/verify-phys-alias-p (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (nth 5 v)
+                                                   (nth 0 w) (nth 1 w) (nth 2 w) (nth 3 w) (nth 4 w) (nth 5 w) nil t)))))))
+
 ;; Returns list of (label lean-expr aln-val expected) tuples for Oracle 1.
-(def- mk-oracle1-fixtures () -> (list any)
-  (append (mk-oracle1-core-fixtures) (mk-oracle1-t5-t6-fixtures)))
+(def- mk-oracle1-fixtures () -> (list any) !try
+  (append (mk-oracle1-core-fixtures)
+    (append (mk-oracle1-t5-t6-fixtures)
+      (append (mk-grid-isa-fixtures) (append (mk-grid-resource-fixtures) (mk-grid-alias-fixtures))))))
 
 ;; Collects (ok . label) checks for Oracle 1 (3-way parity when Lean present, or Alien == Expected when skipped).
 (def- collect-oracle1-checks ((fxs (list any)) (lvals any) (has-lean bool)
@@ -1721,7 +2062,9 @@
                             (cons 0 0))
                (cons 0 0)))
          (t1 (run-checks! (collect-oracle1-checks fxs lvals has-lean nil) t0))
-         (t2 (run-checks! (collect-full-pipeline-checks) t1))
+         (t2 (run-checks! (append (collect-guard-domain-checks)
+                                 (append (collect-resource-limit-checks)
+                                   (append (collect-stmt-limit-checks) (collect-full-pipeline-checks)))) t1))
          (t3 (run-checks! (collect-inplace-and-vmm-checks) t2))
          (t4 (run-checks! (collect-oracle2-and-pag5-checks) t3))
          (t5 (run-checks! (collect-ptx-opt-checks) t4))

@@ -1,0 +1,51 @@
+;; regress: modes=o1,o2,gc64k
+;; AF_UNIX handles never reach a descriptor this program did not open through unix-*: raw descriptor numbers, negative
+;; numbers, forged generations and stale handles are refused by every operation and leave the process descriptors alone.
+
+;; Raw descriptor number behind a handle: the low 12 bits; the generation is above them.
+(def raw-fd ((h i64)) -> i64 (fxand h 4095))
+
+;; Every operation on handle h, in an order that would close h last.
+(def ops ((h i64)) -> list (!net !io)
+  (list (unix-write h "x\n") (unix-write-bounded h "x\n" 50) (unix-read-line-bounded h 16 50) (unix-accept h) (unix-close h)))
+
+;; Handles that some operation accepted.
+(def leaks ((hs (list i64)) (acc list)) -> list (!net !io)
+  (if (null hs) (reverse acc)
+    (leaks (cdr hs) (if (equal (ops (car hs)) (list nil nil nil nil nil)) acc (cons (car hs) acc)))))
+
+;; Open descriptors of this process, including the one that lists them.
+(def open-fds () -> i64 !fs-ro (len (sys-readdir "/proc/self/fd")))
+
+;; One line each way over a connected pair.
+(def alive ((a i64) (b i64)) -> list (!net !io)
+  (list (unix-write a "ping\n") (unix-read-line-bounded b 64 1000) (unix-write b "pong\n") (unix-read-line-bounded a 64 1000)))
+
+;; Close cli, reuse its descriptor number for a new socket and check that only the new handle works.
+(def reuse ((path str) (srv i64) (cli i64) (acc i64)) -> list (!net !io)
+  (let* ((up (alive cli acc))
+         (pend (unix-accept srv))
+         (c1 (unix-close cli))
+         (cli2 (unix-connect path))              ; the kernel gives the new socket the lowest free number again
+         (acc2 (unix-accept srv))
+         (reused (equal (raw-fd cli) (raw-fd cli2)))
+         (stale (leaks (list cli) nil))
+         (up2 (alive cli2 acc2))
+         (ends (list (unix-close pend) (unix-close acc) (unix-close cli2) (unix-close acc2) (unix-close srv))))
+    (list up c1 reused 'stale (len stale) up2 ends 'gone (len (leaks (list cli acc cli2 acc2 srv) nil)))))
+
+(def run ((path str)) -> list (!net !fs-rw !io)
+  (let* ((srv (unix-listen path))
+         (cli (unix-connect path))
+         (acc (unix-accept srv))
+         (pend (unix-connect path))              ; keeps a wrongly accepted listener number from blocking
+         (before (open-fds))
+         (forged (leaks (list 4096 4097 4098 (+ cli 4096) (- acc 4096) (- 0 cli) (+ srv 1125899906842624)) nil))
+         (raw (leaks (list (raw-fd srv) (raw-fd cli) (raw-fd acc) -1 -2 -4095 -4096 4095 0 2 1) nil))
+         (kept (equal before (open-fds)))
+         (rest (if (and kept (null raw) (null forged)) (reuse path srv cli acc) (list 'descriptors-lost))))
+    (sys-unlink path)
+    (cons 'raw (cons (len raw) (cons 'forged (cons (len forged) (cons kept (cons (unix-close pend) rest))))))))
+
+(def main () (!net !fs-rw !io)
+  (run (cat "/tmp/alien_ux_iso_" (str (sys-time-ns)))))

@@ -1,0 +1,212 @@
+;;; tests/db/commit_decisions_test.aln -- Boundary values of the scalar decisions behind commit, recovery and isolation
+;;; Run with: build/alien --lib-dir lib [-O1|-O2] --file tests/db/commit_decisions_test.aln --run main
+;;; bench/verify/db/Db{ProtocolGuard,WalFrame,PageLayout,PitrTarget,SsiGuard}Proofs.lean prove these decisions over the
+;;; code extracted from lib/db. Here each one runs through its real caller: wal-replay over hand-sealed frame headers,
+;;; the page writer and layout-ok-p over every slot range, pitr-replay-wal-tail over a three-commit log and the SSI manager over write skew
+;;; by key, range and table. The two-phase-commit and quorum rules are called directly, which `direct:` marks in a failure;
+;;; w11_dist_alnr_jepsen_test.aln drives their network callers.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.pager_wb :as wb)
+(import db.pager_gap :as gp)
+(import db.pitr :as pitr)
+(import db.ssi :as ssi)
+(import db.protocol_guard :as pg)
+
+;; Report one check; 0 when got equals want.
+(def- expect ((name str) (got any) (want any)) -> i64 !io
+  (if (equal got want) 0 (progn (print (cat "FAIL: " name ": got " (format-sexp got) ", want " (format-sexp want))) 1)))
+
+;; ---- Two-phase commit and quorum ----
+
+;; Every primary status and abort reply in range, then the majority rule for up to 9 replicas.
+(def- check-protocol () -> i64 !io
+  (+ (expect "direct: status with a route" (list (pg/resolve-by-status -1 t) (pg/resolve-by-status 0 t) (pg/resolve-by-status 1 t) (pg/resolve-by-status 2 t)) '(0 1 0 0))
+     (expect "direct: status without a route" (list (pg/resolve-by-status -1 nil) (pg/resolve-by-status 0 nil) (pg/resolve-by-status 1 nil) (pg/resolve-by-status 2 nil)) '(-1 1 -1 -1))
+     (expect "direct: first abort reply" (abort-replies (list -1 0 1 2 3 4 8 254 255) t nil) '(-1 0 -1 -1 2 -1 -1 -1 -1))
+     (expect "direct: second abort reply" (abort-replies (list -1 0 1 2 3 4 8 254 255) nil nil) '(-1 0 -1 -1 -1 -1 -1 -1 -1))
+     (quorums 0 1 0)))
+(def- abort-replies ((rs (list i64)) (again bool) (acc (list i64))) -> (list i64)
+  (if (null rs) (reverse acc) (abort-replies (cdr rs) again (cons (pg/resolve-by-abort (car rs) again) acc))))
+
+;; quorum-p and reply-status for f followers of rf replicas against a count of members on each side.
+(def- quorums ((f i64) (rf i64) (bad i64)) -> i64 !io
+  (cond ((fx> rf 9) bad)
+        ((fx>= f rf) (quorums 0 (fx+ rf 1) bad))
+        (t (let* ((maj (fx> (fx+ f 1) (fx- rf (fx+ f 1)))) (nm (cat (str f) " of " (str rf))))
+             (quorums (fx+ f 1) rf
+               (+ bad (expect (cat "direct: quorum " nm) (pg/quorum-p f rf) maj) (expect (cat "direct: answers that need no majority " nm) (list (pg/needs-quorum-p 33 6) (pg/needs-quorum-p 35 -1) (pg/needs-quorum-p 3 0) (pg/needs-quorum-p 34 3)) '(nil nil t t))
+                  (expect (cat "direct: success " nm) (pg/reply-status 3 0 f rf) (if maj 0 4))
+                  (expect (cat "direct: answers to an abort " nm) (list (pg/reply-status 34 0 f rf) (pg/reply-status 34 3 f rf)) (if maj '(0 3) '(4 4)))
+                  (expect (cat "direct: failure " nm) (list (pg/reply-status 33 6 f rf) (pg/reply-status 35 -1 f rf)) '(6 -1))))))))
+
+;; ---- WAL frame headers ----
+
+;; A log header and an open transaction, or just the header, followed by one frame header of op and plen without a body.
+(def- log-with ((op i64) (plen i64) (open bool)) -> str
+  (let ((h (match (wal/wal-header-encode "0123456789abcdef" 1) ((res/Ok s) s) ((res/Err _) ""))))
+    (if open (cat h (sealed 1 1 0) (sealed op 2 plen)) (cat h (sealed op 1 plen)))))
+
+;; Header of op at lsn in transaction 1, with its CRC; an empty body's CRC follows when plen is 0.
+(def- sealed ((op i64) (lsn i64) (plen i64)) -> str
+  (let* ((b (bytes-concat (list "ADBF" (bytes-byte op) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (u60 lsn) (u60 1) (dbt/enc-u32 plen))))
+         (h (cat b (dbt/enc-u32 (crc32c-str 0 b 0 28)))))
+    (if (fx= plen 0) (cat h (dbt/enc-u32 (crc32c-str 0 h 0 32))) h)))
+
+(def- u60 ((n i64)) -> str (match (dbt/enc-u60 n) ((res/Ok s) s) ((res/Err _) "")))
+
+;; t when replay refuses the frame for its opcode or length, before it looks for the body.
+(def- refused ((op i64) (plen i64)) -> bool
+  (match (wal/wal-replay (st/db-empty-snap "0123456789abcdef") 1 (log-with op plen (and (not (fx= op 1)) (not (fx= op 6)))))
+    ((res/Err e) (fx>= (string-find (dbt/db-err-msg e) "illegal opcode or payload length" 0) 0))
+    ((res/Ok _) nil)))
+
+;; The lengths below limit that replay refuses for op.
+(def- refusals ((op i64) (plen i64) (limit i64) (acc (list i64))) -> (list i64)
+  (if (fx>= plen limit) (reverse acc) (refusals op (fx+ plen 1) limit (if (refused op plen) (cons plen acc) acc))))
+
+(def- range ((lo i64) (hi i64)) -> (list i64) (if (fx>= lo hi) nil (cons lo (range (fx+ lo 1) hi))))
+
+(def- check-wal () -> i64 !io
+  (+ (expect "BEGIN" (refusals 1 0 16 nil) (range 1 16)) (expect "PUT" (refusals 2 0 16 nil) (range 0 12)) (expect "DEL" (refusals 3 0 16 nil) (range 0 8))
+     (expect "COMMIT" (refusals 4 0 16 nil) (append (range 0 12) (range 13 16))) (expect "SCHEMA_REG" (refusals 5 0 16 nil) (range 0 14))
+     (expect "lengths of more than one byte" (list (refused 1 256) (refused 2 256) (refused 3 65536) (refused 4 256) (refused 4 268) (refused 5 256) (refused 6 65536))
+       '(t nil nil t t nil nil))
+     (expect "single operation" (refusals 6 0 16 nil) (range 0 9)) (expect "opcode 0" (refusals 0 0 16 nil) (range 0 16)) (expect "opcode 7" (refusals 7 0 16 nil) (range 0 16))))
+
+;; ---- Page layout ----
+
+;; Every key count and slot start, as db.pager stores it in a frame: the word holds the end of the slots, the end of the
+;; page and the start slot on disk, is accepted exactly when the slots end inside the page, and no word next to it is. st
+;; is one page of words.
+(def- layouts ((st !i64-vec) (n i64) (s i64) (bad i64)) -> i64 !io
+  (cond ((fx> n 253) bad)
+        ((fx> s 253) (layouts st (fx+ n 1) 0 (if (wb/layout-ok-p n 0) (+ bad (expect (cat "word 0 for " (str n) " keys") 'accepted 'refused)) bad)))
+        (t (let* (((s1 !i64-vec) (gp/set-count st 0 n s)) (w (i64-vec-ref s1 4)) (fits (fx<= (fx+ s n) 252))
+                  (ok (and (fx= (i64-vec-ref s1 3) n) (fx= (fxand w 65535) (fx* 16 (fx+ 4 (fx+ s n)))) (fx= (fxand (fxshr w 16) 65535) 4096) (fx= (fxshr w 32) s)
+                           (equal (wb/layout-ok-p n w) fits) (not (wb/layout-ok-p n (fx+ w 16))) (not (wb/layout-ok-p n (fx+ w 65536))) (not (wb/layout-ok-p n (fx- w 1))))))
+             (layouts s1 n (fx+ s 1) (if ok bad (+ bad (expect (cat "layout of " (str n) " keys from slot " (str s)) 'wrong 'exact))))))))
+(def- check-pages () -> i64 !io
+  (let* (((st !i64-vec) (gp/page-init (i64-vec-make 512 -1) 0 7 2))
+         (bad (expect "new page" (list (i64-vec-ref st 3) (i64-vec-ref st 4) (wb/layout-ok-p (i64-vec-ref st 3) (i64-vec-ref st 4))) '(0 268435520 t))))
+    (+ (layouts st 0 0 bad) (expect "negative key counts" (negative-counts 1 nil) nil))))
+;; Negative key counts that are accepted with the very word that describes them.
+(def- negative-counts ((k i64) (acc (list i64))) -> (list i64)
+  (if (fx> k 4) acc (negative-counts (fx+ k 1) (if (wb/layout-ok-p (fx- 0 k) (wb/layout-word (fx- 0 k) 100)) (cons (fx- 0 k) acc) acc))))
+
+;; ---- Point-in-time recovery ----
+
+(def- schema ((tid i64) (name str)) -> dbt/TableSchema
+  (dbt/make-tableschema tid name 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "val" 'i64 nil "")) nil 'local))
+(def- row ((k i64) (v i64)) -> dbt/DbRow (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbInt v))))
+(def- ok-snap ((r (res/Result st/DbSnap dbt/DbErr))) -> st/DbSnap (match r ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))))
+(def- base () -> st/DbSnap (ok-snap (st/db-create-table (ok-snap (st/db-create-table (st/db-empty-snap "0123456789abcdef") (schema 1 "kv"))) (schema 2 "kv2"))))
+
+;; Commit records of puts each at the given times. One put takes one LSN, and more take one each and two for the bounds.
+(def- records ((snap st/DbSnap) (ts (list i64)) (puts i64) (acc (list pitr/PitrTxnRecord))) -> (list pitr/PitrTxnRecord)
+  (if (null ts) (reverse acc)
+    (match (pitr/pitr-make-txn-record snap (car ts) (put-ops puts (car ts) nil))
+      ((res/Err e) (error (dbt/db-err-msg e)))
+      ((res/Ok r)
+       (records (st/make-dbsnap (st/dbsnap-db-uuid snap) (pitr/pitrtxnrecord-tx-id r) (pitr/pitrtxnrecord-end-lsn r) (st/dbsnap-tables snap) (st/dbsnap-name-to-id snap))
+                (cdr ts) puts (cons r acc))))))
+(def- put-ops ((n i64) (v i64) (acc (list st/TxnOp))) -> (list st/TxnOp) (if (fx<= n 0) acc (put-ops (fx- n 1) v (cons (st/TxnPut 1 n (row n v)) acc))))
+(def- log-of ((ts (list i64)) (puts i64)) -> str
+  (match (pitr/pitr-encode-wal-seg "0123456789abcdef" 1 0 (records (base) ts puts nil)) ((res/Ok p) (cdr p)) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; LSNs past the base that replay to target reaches, or 'unreached.
+(def- replayed ((tail str) (target pitr/PitrTarget)) -> any
+  (match (pitr/pitr-replay-wal-tail (base) tail target)
+    ((res/Ok s) (fx- (st/dbsnap-lsn s) (st/dbsnap-lsn (base))))
+    ((res/Err e) (if (fx>= (string-find (dbt/db-err-msg e) "not reached" 0) 0) 'unreached (dbt/db-err-msg e)))))
+
+(def- check-pitr () -> i64 !io
+  (let* ((b (st/dbsnap-lsn (base))) (tail (log-of (list 100 200 300) 1)) (long (log-of (list 100 200) 3)) (to (lambda ((n i64)) -> any (replayed long (pitr/PitrTargetLsn (fx+ b n))))))
+    (+ (expect "replay to each LSN" (list (replayed tail (pitr/PitrTargetLsn b)) (replayed tail (pitr/PitrTargetLsn (fx+ b 1))) (replayed tail (pitr/PitrTargetLsn (fx+ b 2)))
+                                          (replayed tail (pitr/PitrTargetLsn (fx+ b 3))) (replayed tail (pitr/PitrTargetLsn (fx+ b 4)))) '(0 1 2 3 unreached))
+       (expect "replay into and past transactions of five LSNs"
+         (list (funcall to 0) (funcall to 1) (funcall to 4) (funcall to 5) (funcall to 6) (funcall to 9) (funcall to 10) (funcall to 11)) '(0 0 0 5 5 5 10 unreached))
+       (expect "replay to a time" (list (replayed tail (pitr/PitrTargetTs 99)) (replayed tail (pitr/PitrTargetTs 100)) (replayed tail (pitr/PitrTargetTs 199))
+                                        (replayed tail (pitr/PitrTargetTs 200)) (replayed tail (pitr/PitrTargetTs 299))) '(0 1 1 2 2))
+       (expect "replay to the latest" (replayed tail (pitr/PitrTargetLatest)) 3))))
+
+;; ---- Serializable snapshot isolation ----
+
+(type SsiOut (res/Result ssi/SsiMgr ssi/SsiErr))
+(def- mgr () -> ssi/SsiMgr (ssi/ssi-mgr-from-snap (ok-snap (st/db-snap-put (ok-snap (st/db-snap-put (base) 1 (row 1 1))) 1 (row 20 1)))))
+(def- keep ((r SsiOut) (m ssi/SsiMgr)) -> ssi/SsiMgr (match r ((res/Ok x) x) ((res/Err _) m)))
+
+;; Read through one kind of predicate lock: key 1, keys 5 to 15, or the whole table.
+(def- read-as ((m ssi/SsiMgr) (tx i64) (kind sym)) -> ssi/SsiMgr
+  (cond ((eq kind 'key) (match (ssi/ssi-get m tx 1 1) ((res/Ok p) (car p)) ((res/Err _) m)))
+        ((eq kind 'range) (match (ssi/ssi-range-scan m tx 1 5 15) ((res/Ok p) (car p)) ((res/Err _) m)))
+        (t (match (ssi/ssi-table-scan m tx 1) ((res/Ok p) (car p)) ((res/Err _) m)))))
+
+;; Two overlapping transactions that read the same way and write keys k1 and k2: number that commit.
+(def- skew ((kind sym) (k1 i64) (k2 i64)) -> i64
+  (let* ((a (ssi/ssi-begin (mgr))) (b (ssi/ssi-begin (car a))) (m (read-as (read-as (car b) (cdr a) kind) (cdr b) kind))
+         (p1 (ssi/ssi-put m (cdr a) 1 (row k1 0))) (m1 (keep p1 m)) (c1 (if (res/ok-p p1) (ssi/ssi-commit m1 (cdr a)) p1)) (m2 (keep c1 m1))
+         (p2 (ssi/ssi-put m2 (cdr b) 1 (row k2 0))) (c2 (if (res/ok-p p2) (ssi/ssi-commit (keep p2 m2) (cdr b)) p2)))
+    (fx+ (if (res/ok-p c1) 1 0) (if (res/ok-p c2) 1 0))))
+
+;; Two overlapping transactions that write keys k1 and k2 before they read keys 5 to 15: number that commit.
+(def- late-skew ((k1 i64) (k2 i64)) -> i64
+  (let* ((a (ssi/ssi-begin (mgr))) (b (ssi/ssi-begin (car a))) (m (put-at (put-at (car b) (cdr a) 1 k1) (cdr b) 1 k2))
+         (m1 (scan-at (scan-at m (cdr a) 1 5 15) (cdr b) 1 5 15)))
+    (ssi/ssimgr-committed-count (commit (commit m1 (cdr a)) (cdr b)))))
+
+;; The same two transactions one after the other: both commit.
+(def- serial ((kind sym) (k1 i64) (k2 i64)) -> i64
+  (let* ((a (ssi/ssi-begin (mgr))) (m (read-as (car a) (cdr a) kind)) (c1 (ssi/ssi-commit (keep (ssi/ssi-put m (cdr a) 1 (row k1 0)) m) (cdr a)))
+         (b (ssi/ssi-begin (keep c1 m))) (m2 (read-as (car b) (cdr b) kind)) (c2 (ssi/ssi-commit (keep (ssi/ssi-put m2 (cdr b) 1 (row k2 0)) m2) (cdr b))))
+    (fx+ (if (res/ok-p c1) 1 0) (if (res/ok-p c2) 1 0))))
+
+;; A reader that began before a commit keeps the committed transaction from being collected; one that began after does not.
+(def- retained ((begin-first bool)) -> i64
+  (let* ((r (if begin-first (ssi/ssi-begin (mgr)) (cons (mgr) 0))) (a (ssi/ssi-begin (car r)))
+         (c (keep (ssi/ssi-commit (keep (ssi/ssi-put (car a) (cdr a) 1 (row 7 0)) (car a)) (cdr a)) (car a)))
+         (l (if begin-first (cons c 0) (ssi/ssi-begin c))))
+    (ssi/ssi-retained-count (ssi/ssi-gc (car l)))))
+
+;; Put, commit and range-read steps that keep the manager when they are refused.
+(def- put-at ((m ssi/SsiMgr) (tx i64) (tid i64) (k i64)) -> ssi/SsiMgr (keep (ssi/ssi-put m tx tid (row k 0)) m))
+(def- commit ((m ssi/SsiMgr) (tx i64)) -> ssi/SsiMgr (keep (ssi/ssi-commit m tx) m))
+(def- scan-at ((m ssi/SsiMgr) (tx i64) (tid i64) (lo i64) (hi i64)) -> ssi/SsiMgr
+  (match (ssi/ssi-range-scan m tx tid lo hi) ((res/Ok p) (car p)) ((res/Err _) m)))
+
+;; b reads a row that a committed just before b began, and c reads a row that b writes: b has one conflict, not two, and
+;; commits. old keeps a from being collected.
+(def- after-commit () -> i64
+  (let* ((old (ssi/ssi-begin (mgr))) (a (ssi/ssi-begin (car old))) (m (commit (put-at (car a) (cdr a) 1 5) (cdr a)))
+         (b (ssi/ssi-begin m)) (c (ssi/ssi-begin (car b))) (m1 (put-at (scan-at (scan-at (car c) (cdr b) 1 5 5) (cdr c) 1 10 10) (cdr b) 1 10)))
+    (ssi/ssimgr-committed-count (commit (commit m1 (cdr b)) (cdr c)))))
+
+;; b writes a row that a read and committed before b began, and reads a row that c writes: again one conflict.
+(def- after-read () -> i64
+  (let* ((old (ssi/ssi-begin (mgr))) (a (ssi/ssi-begin (car old))) (m (commit (scan-at (car a) (cdr a) 1 5 15) (cdr a)))
+         (b (ssi/ssi-begin m)) (c (ssi/ssi-begin (car b))) (m1 (commit (put-at (scan-at (car c) (cdr b) 1 30 30) (cdr c) 1 30) (cdr c))))
+    (ssi/ssimgr-committed-count (commit (put-at m1 (cdr b) 1 10) (cdr b)))))
+
+;; a and b hold key locks on table 1 and range locks on table 2, and write rows of table 2 with each other's locked key.
+(def- other-table () -> i64
+  (let* ((a (ssi/ssi-begin (mgr))) (b (ssi/ssi-begin (car a))) (m (scan-at (scan-at (car b) (cdr a) 2 100 110) (cdr b) 2 100 110))
+         (m1 (match (ssi/ssi-get m (cdr a) 1 7) ((res/Ok p) (car p)) ((res/Err _) m)))
+         (m2 (match (ssi/ssi-get m1 (cdr b) 1 8) ((res/Ok p) (car p)) ((res/Err _) m1)))
+         (m3 (put-at (put-at m2 (cdr a) 2 8) (cdr b) 2 7)))
+    (ssi/ssimgr-committed-count (commit (commit m3 (cdr a)) (cdr b)))))
+
+(def- check-ssi () -> i64 !io
+  (+ (expect "write skew over a range" (list (skew 'range 5 15) (skew 'range 10 11)) '(1 1))
+     (expect "writes outside the range" (list (skew 'range 4 16) (skew 'range 5 16)) '(2 2))
+     (expect "both commit after writing before a range read" (list (fx= (late-skew 5 15) 2) (fx= (late-skew 10 11) 2) (fx= (late-skew 4 16) 2)) '(nil nil t))
+     (expect "write skew over a table" (skew 'table 3 30) 1) (expect "write skew over one key" (skew 'key 1 2) 2)
+     (expect "one after the other" (list (serial 'range 5 15) (serial 'table 3 30) (serial 'key 1 2)) '(2 2 2))
+     (expect "one conflict each" (list (after-commit) (after-read) (other-table)) '(3 3 2))
+     (expect "retained for an older reader" (retained t) 2) (expect "collected for a newer reader" (retained nil) 1)))
+
+(def main () -> i64 !io
+  (let ((bad (+ (check-protocol) (check-wal) (check-pages) (check-pitr) (check-ssi))))
+    (if (equal bad 0) (progn (print "PASS commit_decisions_test") 0) (error (cat (str bad) " checks failed")))))

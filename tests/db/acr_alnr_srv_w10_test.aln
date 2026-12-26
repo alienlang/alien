@@ -177,6 +177,24 @@
 (def- repeat-str ((s str) (n i64) (acc (list str))) -> str
   (if (fx<= n 0) (bytes-concat acc) (repeat-str s (fx- n 1) (cons s acc))))
 
+;; Put (op 3) or delete (op 4) rows lo..hi-1 of table 1 in batches of 50.
+(def- rows-op ((c i64) (op i64) (lo i64) (hi i64)) -> bool !io
+  (if (fx>= lo hi) t
+    (let ((_ (call c 8 20 (cat (bytes-u32 50) (rows-entries op lo 50 nil)) 0))) (rows-op c op (fx+ lo 50) hi))))
+(def- rows-entries ((op i64) (pk i64) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc)
+    (rows-entries op (fx+ pk 1) (fx- n 1) (cons (entry op (if (fx= op 3) (put-body 1 pk 0) (rpc/alnr-del-body 1 pk))) acc))))
+
+;; A pipeline whose reads fill the reply frame to within one row of its limit: the last read is refused with status 5
+;; because every later entry still needs its six bytes, all 64 answers arrive and the frame stays within 1 MiB.
+(def- tight-pipeline ((c i64)) -> bool !io
+  (let* ((_p (rows-op c 3 1000 2000)) (rng (lambda ((n i64)) -> str (cat (rpc/alnr-del-body 1 1000) (rpc/alnr-i61 5000) (bytes-u32 n))))
+         (l1 (len (call c 5 21 (funcall rng 1) 0))) (row (fx- (len (call c 5 22 (funcall rng 2) 0)) l1)) (full (fx+ 6 (fx+ (fx- l1 row) (fx* row 1000))))
+         (k (fx/ (fx- 1048576 400) full)) (left (fx- 1048572 (fx* k full))) (n (fx/ (fx- (fx- left 7) (fx- l1 row)) row)) (pings (fx- 63 k))
+         (rep (call c 12 23 (cat (bytes-u32 64) (repeat-str (entry 5 (funcall rng 1000)) k nil) (entry 5 (funcall rng n)) (repeat-str (entry 1 "") pings nil)) 0))
+         (tail (cat (entry 5 (bytes-byte 5)) (repeat-str (entry 1 (bytes-byte 0)) pings nil))) (_d (rows-op c 4 1000 2000)))
+    (and (fx> pings 10) (fx< n 1000) (fx= (bytes-u32-at rep 0) 64) (fx< (len rep) 1048576) (equal (sub rep (fx- (len rep) (len tail)) (len rep)) tail))))
+
 ;; Check shutdown flush + WAL reopen separately from checkpointing.
 (def- run-live ((dir str)) -> bool (!fs !fs-ro !io !actors !try)
   (let* ((s (start dir)) (p (rpc/alnrserver-port s)) (c (connect p))
@@ -199,6 +217,7 @@
                   (pipe-rep (call c 12 19 pipe-req 0)))
              (check "large >500 KiB ALNR request and reply frames complete cleanly across partial writes"
                (and (fx= (len big-req) 524288) (fx> (len pipe-rep) 300000) (fx= (bytes-u32-at pipe-rep 0) 64)))))
+         (_tight (check "pipeline replies reserve room for every later status" (tight-pipeline c)))
          (_alive (call c 1 17 "" 0))
          (_close (net/acr-tcp-close c)) (_stop (check "clean stop" (rpc/alnr-srv-stop s)))
          (again (start dir)) (c2 (connect (rpc/alnrserver-port again)))

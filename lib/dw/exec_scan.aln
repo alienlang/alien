@@ -749,16 +749,7 @@
              (zm (pvec-ref zms col)) (m1 (zone-literal ty v1)) (m2 (zone-literal ty v2)))
         (if (or (null m1) (null m2)) nil
           (match zm
-            ((c/IntZone mn mx nn nl _)
-             (if (or (fx= nn 0) (fx> nl 0)) nil
-               (match m1
-                 ((s/DwValI64 k1)
-                  (match op
-                    (c/ZmEq (and (= mn k1) (= mx k1))) (c/ZmNe (or (< mx k1) (> mn k1)))
-                    (c/ZmLt (< mx k1)) (c/ZmLe (<= mx k1)) (c/ZmGt (> mn k1)) (c/ZmGe (>= mn k1))
-                    (c/ZmBetween (match m2 ((s/DwValI64 k2) (and (>= mn k1) (<= mx k2))) (_ nil)))
-                    (c/ZmIsNotNull t) (_ nil)))
-                 (_ (match op (c/ZmIsNotNull t) (_ nil))))))
+            ((c/IntZone mn mx nn nl _) (c/int-zone-all-match-p mn mx nn nl op m1 m2))
             ((c/FltZone mn mx nn nl nanc flags)
              (if (or (fx= nn 0) (fx> nl 0) (fx> nanc 0)) nil
                (let ((has-pinf (not (fx= (fxand flags (c/ZM-FLAG-HAS-POS-INF)) 0)))

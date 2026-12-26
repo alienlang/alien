@@ -48,6 +48,7 @@
   (import db.acr_alnr_srv :as rpc)
   (import db.acr_dist_alnr_node :as dn)
   (import db.acr_dist_alnr_side :as sd)
+  (import db.protocol_guard :as pg)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Shard Processes
@@ -600,12 +601,13 @@
   (def- resolve ((s DanSess) (r DanRoute) (txid i64) (prim i64) (again bool))
       -> (pair DanSess i64) !io
     (let* ((k (key-body txid prim)) (st (tx-state s prim k))
-           (pr (route-gid (dansess-routes s) (dn/dan-prim-gid prim))))
-      (cond ((fx= (cdr st) 0) (cons (car (tx-call (car st) r 33 k)) 1))
-            ((null pr) (cons (car st) -1))
-            (t (let ((ab (tx-call (car st) pr 34 k)))
-                 (cond ((fx= (cdr ab) 0) (cons (car (tx-call (car ab) r 34 k)) 0))
-                       ((and again (fx= (cdr ab) 3)) (resolve (car ab) r txid prim nil))
+           (pr (route-gid (dansess-routes s) (dn/dan-prim-gid prim)))
+           (first (pg/resolve-by-status (cdr st) (not (null pr)))))
+      (cond ((fx= first 1) (cons (car (tx-call (car st) r 33 k)) 1))
+            ((or (null pr) (fx< first 0)) (cons (car st) -1))
+            (t (let* ((ab (tx-call (car st) pr 34 k)) (out (pg/resolve-by-abort (cdr ab) again)))
+                 (cond ((fx= out 0) (cons (car (tx-call (car ab) r 34 k)) 0))
+                       ((fx= out 2) (resolve (car ab) r txid prim nil))
                        (t (cons (car ab) -1))))))))
 
   ;; Resolve every in-doubt pair of one route, accumulating (committed . aborted).

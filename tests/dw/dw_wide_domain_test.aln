@@ -1,0 +1,267 @@
+;;; tests/dw/dw_wide_domain_test.aln -- Fast paths over integer columns that span the whole 61-bit domain, and infinities
+;;; Companion of bench/verify/dw/DwZonePruneProofs.lean, which proves dw.column/dw-zone-span-below-p. The dense group-by,
+;;; distinct, star join and fused join paths ask it whether a key range is small enough for an array. A path that took
+;;; the wrapped span of such a column for a small one would lose rows, and a MIN/MAX shortcut that trusted the finite
+;;; bounds of a double column would lose its infinities. Every query runs on the serial executor and on the parallel one
+;;; at 1, 2 and 4 workers, over tables of one stripe and of one stripe per row. The expected rows are written here.
+;;; The fixed queries Q1 and Q4 ask the proved zone-map rules with bounds of their own. `edges` runs every engine that has
+;;; one with each bound just below, at and just above the ends of a zone, against the rows counted one by one.
+;;;   build/alien --lib-dir lib --lib-dir tests/dw --strict-types -O2 --file tests/dw/dw_wide_domain_test.aln --run main
+(import result)
+(import result :as res)
+(import sh :as sh)
+(import dw.schema)
+(import dw.schema :as s)
+(import dw.column)
+(import dw.column :as c)
+(import dw.dist_exec :as dx)
+(import dw.aql :as aql)
+(import dw.aql_exec_ext :as ext)
+(import dw.aql_exec_fast :as sf)
+(import dw.aql_exec_fused_join :as fj)
+(import dw.aql_exec_par :as ap)
+(import dw.aql_exec_vec :as av)
+(import dw.exec_agg :as ea)
+(import dw.exec_join :as ej)
+(import dw.exec_par :as ep)
+(import dw.exec_stream :as es)
+(import dw.format :as f)
+(import dw.query_dsl)
+(import dw.storage :as st)
+(import dw_test_helpers :as th)
+
+;; A row of the fact and dimension tables: key k, value v and doubles x and y.
+(type Row (tuple i64 i64 f64 f64))
+
+;; Rows as DW values.
+(def- vals ((rs (list Row))) -> (list (list s/DwVal))
+  (if (null rs) nil
+    (cons (list (s/DwValI64 (at (car rs) 0)) (s/DwValI64 (at (car rs) 1)) (s/DwValF64 (at (car rs) 2)) (s/DwValF64 (at (car rs) 3))) (vals (cdr rs)))))
+
+;; Stripes of a table with one stripe per row.
+(def- split ((sc s/DwSchema) (rs (list Row)) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+  (if (null rs) acc
+    (split sc (cdr rs) (pvec-push acc (pvec-ref (c/dwtable-stripes (build sc (list (car rs)) nil)) 0)))))
+;; A table of rows in one stripe, or in one stripe per row.
+(def- build ((sc s/DwSchema) (rs (list Row)) (apart bool)) -> c/DwTable
+  (if apart (c/dw-table-from-stripes sc (split sc rs (pvec-empty))) (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (th/rows-pvec (vals rs)) 0)))
+
+;; A fact table w and dimension tables d and e. All have keys at each end of the domain; d also has values there. x
+;; holds both infinities and y none. A small table n has a NaN in x, and o has nothing else there.
+(def- tables ((apart bool)) -> (map str c/DwTable)
+  (let* ((lo (s/DW-I61-MIN)) (hi (s/DW-I61-MAX))
+         (sc (th/schema-or-die "wide" (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwI64) nil) (s/make-dwcoldef "x" (s/DwF64) nil)
+                                       (s/make-dwcoldef "y" (s/DwF64) nil)) "wide"))
+         (n (list (vec 1 1 1.5 0.5) (vec 2 2 (s/dw-f64-nan) 1.5))) (o (list (vec 1 1 (s/dw-f64-nan) 0.5) (vec 2 2 (s/dw-f64-nan) 1.5)))
+         (w (list (vec lo 1 (s/dw-f64-ninf) 0.5) (vec hi 2 1.5 1.5) (vec lo 3 2.5 2.5) (vec 0 4 (s/dw-f64-inf) 4.5)))
+         (d (list (vec lo lo 0.0 0.0) (vec 0 hi 0.0 0.0) (vec hi 7 0.0 0.0))) (e (list (vec lo 10 0.0 0.0) (vec 0 20 0.0 0.0) (vec hi 30 0.0 0.0))))
+    (map-put (map-put (map-put (map-put (map-put (make-map) "w" (build sc w apart)) "d" (build sc d apart)) "e" (build sc e apart)) "n" (build sc n apart)) "o" (build sc o apart))))
+
+;; Run q on nw parallel workers, or serially for 0.
+(def- run ((nw i64) (tabs (map str c/DwTable)) (q str)) -> str !actors
+  (if (fx= nw 0)
+    (match (aql/dw-aql-query (s/dw-default-config) tabs q) ((res/Ok r) (th/rows-str (aql/dwaqlresult-rows r) "")) ((res/Err e) (cat "ERR " (s/dw-err-msg e))))
+    (match (ap/dw-aql-exec-par nw (s/dw-default-config) tabs q) ((res/Ok r) (th/rows-str r "")) ((res/Err e) (cat "ERR " (s/dw-err-msg e))))))
+
+;; Run every (query . expected rows) pair; returns the number of queries run. A query that raises gave a wrong answer.
+(def- run-all ((nw i64) (apart bool) (tabs (map str c/DwTable)) (qs (list (pair str str))) (n i64)) -> i64 (!actors !try)
+  (if (null qs) n
+    (let* ((q (car (car qs))) (got (answered (lambda () -> str (run nw tabs q)))))
+      (if (equal got (cdr (car qs))) (run-all nw apart tabs (cdr qs) (fx+ n 1))
+        (error (cat "FAIL: wide domain: " q " on " (str nw) " workers" (if apart ", split" "") " gave " got " want " (cdr (car qs))))))))
+
+;; The queries, one per fast path.
+(def- queries () -> (list (pair str str))
+  (let* ((lo (str (s/DW-I61-MIN))) (hi (str (s/DW-I61-MAX))) (by-k (cat "[" lo ",2,4][0,1,4][" hi ",1,2]"))
+         (y-k (cat "[" lo ",2,3.0][0,1,4.5][" hi ",1,1.5]")) (y-v (cat "[" lo ",2,3.0][7,1,1.5][" hi ",1,4.5]")) (y-tail ") :select ((count *) (sum w.y)) :order ((asc 0)))")
+         (join2 "(query :from w :join ((inner d :on (= w.k d.k)) (inner e :on (= w.k e.k))) :group (")
+         (sub "(with ((s (query :from d :select (k v)))) (query :from w :join ((inner s :on (= w.k s.k))) :group (s.v")
+         (join "(query :from w :join ((inner d :on (= w.k d.k))) :group (") (tail ") :select ((count *) (sum w.v)) :order ((asc 0)))"))
+    (list (cons "(query :from w :group (k) :select ((count *) (sum v)) :order ((asc 0)))" by-k)
+          (cons "(query :from w :group (k) :having (> s 0) :select ((as (count *) n) (as (sum v) s)) :order ((asc 0)))" by-k)
+          (cons "(query :from w :select ((count-distinct k)))" "[3]")
+          (cons "(query :from w :select ((min k) (max k)))" (cat "[" lo "," hi "]"))
+          (cons "(query :from w :select ((min x) (max x)))" "[-inf,inf]")
+          (cons "(query :from w :select ((min x)))" "[-inf]")
+          (cons "(query :from w :select ((max x)))" "[inf]")
+          (cons "(query :from n :select ((min x) (max x) (count x)))" "[1.5,nan,2]")
+          (cons "(query :from n :select ((max x)))" "[nan]")
+          (cons "(query :from o :select ((min x)))" "[nan]")
+          (cons "(query :from o :select ((max x)))" "[nan]")
+          (cons "(query :from n :select ((min x)))" "[1.5]")
+          (cons "(query :from n :select ((min y) (max y)))" "[0.5,1.5]")
+          (cons (cat join "w.k" tail) by-k)
+          (cons (cat join "d.v" tail) (cat "[" lo ",2,4][7,1,2][" hi ",1,4]"))
+          (cons "(query :from w :group (k) :select ((count *) (sum y)) :order ((asc 0)))" y-k)
+          (cons "(query :from w :group (k) :select ((count *) (sum (* y 1.0))) :order ((asc 0)))" y-k)
+          (cons (cat join "w.k" y-tail) y-k)
+          (cons (cat join "d.v" y-tail) y-v)
+          (cons (cat join2 "w.k" y-tail) y-k)
+          (cons (cat join2 "d.v" y-tail) y-v)
+          (cons (cat join2 "w.k) :select ((count *) (sum (* w.y (+ e.y 1.0)))) :order ((asc 0)))") y-k)
+          (cons (cat join2 "d.v) :select ((count *) (sum (* w.y (+ e.y 1.0)))) :order ((asc 0)))") y-v)
+          (cons (cat join "d.v) :select ((count *) (sum (* w.y (+ d.y 1.0)))) :order ((asc 0)))") y-v)
+          (cons "(query :from w :group (k) :select ((count *) (sum (* y (+ y 0.0)))) :order ((asc 0)))" (cat "[" lo ",2,6.5][0,1,20.25][" hi ",1,2.25]"))
+          (cons (cat sub y-tail ")") y-v)
+          (cons (cat "(query :from w :join ((inner e :on (= w.k e.k))) :group (e.v" y-tail) "[10,2,3.0][20,1,4.5][30,1,1.5]")
+          (cons "(query :from w :join ((semi d :on (= k k))) :select ((count *)))" "[4]"))))
+
+;; Every width over both layouts.
+(def- widths ((ws (list i64)) (n i64)) -> i64 (!actors !try)
+  (if (null ws) n
+    (widths (cdr ws) (run-all (car ws) t (tables t) (queries) (run-all (car ws) nil (tables nil) (queries) n)))))
+
+;; Throw on a failed check.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: wide domain: " label))))
+
+;; The planner seldom picks some fast paths on tables this small, so ask those whether they take a wide column. Column v
+;; of d and column k are wide, column v of e is narrow, and the two stripes of the last table are wide but disjoint.
+(def- refusals () -> bool (!actors !try)
+  (let* ((tabs (tables nil)) (d (get tabs "d")) (e (get tabs "e")) (lo (s/DW-I61-MIN)) (hi (s/DW-I61-MAX)) (none (pvec-empty)) (offs (i64-vec-make 0 0))
+         (sc (c/dwtable-schema d)) (half (lambda ((a i64) (b i64)) -> c/DwStripe (pvec-ref (c/dwtable-stripes (build sc (list (vec a 1 0.0 0.0) (vec b 1 0.0 0.0)) nil)) 0)))
+         (pair-of (lambda ((a i64) (b i64) (x i64) (y i64)) -> c/DwTable (c/dw-table-from-stripes sc (pvec-push (pvec-push (pvec-empty) (funcall half a b)) (funcall half x y))))))
+    (and (chk "fused range of a wide column" (null (fj/dw-fj-col-direct-range d 0))) (chk "fused range of a narrow column" (equal (fj/dw-fj-col-direct-range e 1) (cons 10 21)))
+         (chk "fused join range of a wide column" (null (fj/dw-fj-mp-col-range d none offs 4 0))) (chk "fused join range of a narrow column" (equal (fj/dw-fj-mp-col-range e none offs 4 1) (vec 10 21 nil)))
+         (chk "star table with wide groups" (equal (answered (lambda () -> str (if (null (sf/dw-fast-build-star-ht d 0 1)) "none" "built"))) "none")) (chk "star table with narrow groups" (not (null (sf/dw-fast-build-star-ht e 0 1))))
+         (chk "disjoint wide stripes" (not (ext/dw-ext-stripes-disjoint-p (funcall pair-of lo -5 0 hi) 0)))
+         (chk "disjoint stripes whose span wraps around" (not (ext/dw-ext-stripes-disjoint-p (funcall pair-of lo (fx- hi 20) (fx- hi 10) hi) 0)))
+         (chk "disjoint narrow stripes" (ext/dw-ext-stripes-disjoint-p (funcall pair-of 0 5 6 9) 0)))))
+
+;; An event: time, user, amount and quantity, all in region 1.
+(type Event (tuple i64 i64 f64 i64))
+(dw.query_dsl/deftable events-schema "ev" (("ts" (dw.schema/DwI64) nil) ("uid" (dw.schema/DwI64) nil) ("reg" (dw.schema/DwI32) nil) ("amt" (dw.schema/DwF64) nil)
+                                 ("qty" (dw.schema/DwI32) nil)) (0))
+(dw.query_dsl/defquery-global-agg q1-staged events-schema 0 2 3 4)
+(dw.query_dsl/defquery-udf-filter-agg q1-udf events-schema 0 2 3 4 a q (f64+ (f64* a 0.0) (f64 q)))
+
+;; Table of events in one stripe.
+(def- events ((es (list Event))) -> c/DwTable (c/dw-build-table-from-rows (s/dw-sbbf-make-table) (events-schema) (th/rows-pvec (event-rows es)) 0))
+(def- event-rows ((es (list Event))) -> (list (list s/DwVal))
+  (if (null es) nil
+    (let ((e (car es)))
+      (cons (list (s/DwValI64 (at e 0)) (s/DwValI64 (at e 1)) (s/DwValI32 1) (s/DwValF64 (at e 2)) (s/DwValI32 (at e 3))) (event-rows (cdr es))))))
+
+;; A Q1 question: time range, region and least amount. The answer is (rows . sum of quantities).
+(type Q1 (tuple i64 i64 i64 f64))
+(def- q1-want ((es (list Event)) (q Q1) (equal-too bool) (n i64) (qty i64)) -> (pair i64 i64)
+  (if (null es) (cons n qty)
+    (let* ((e (car es)) (sign (s/dw-f64-cmp-total (at e 2) (at q 3)))
+           (hit (and (fx>= (at e 0) (at q 0)) (fx<= (at e 0) (at q 1)) (fx= (at q 2) 1) (or (fx> sign 0) (and equal-too (fx= sign 0))))))
+      (q1-want (cdr es) q equal-too (if hit (fx+ n 1) n) (if hit (fx+ qty (at e 3)) qty)))))
+(def- answer-of ((r (tuple i64 f64 i64))) -> (pair i64 i64) (cons (at r 0) (at r 2)))
+(def- stream-of ((r (res/Result es/DwStreamQ1Res s/DwErr))) -> (pair i64 i64)
+  (match r ((res/Ok x) (cons (es/dwstreamq1res-cnt x) (es/dwstreamq1res-sum-qty x))) ((res/Err e) (error (s/dw-err-msg e)))))
+
+;; One Q1 question to every engine. The scan engines want amounts above the least one, the streams also equal ones, and
+;; the staged query with a user function takes no amount.
+(def- q1-check ((es (list Event)) (tbl c/DwTable) (dir str) (q Q1)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((lo (at q 0)) (hi (at q 1)) (reg (at q 2)) (amt (at q 3)) (above (q1-want es q nil 0 0)) (from (q1-want es q t 0 0))
+         (any (q1-want es (vec lo hi reg (s/dw-f64-ninf)) t 0 0)) (what (lambda ((nm str)) -> str (cat nm " with " (str q)))))
+    (progn
+      (chk (funcall what "Q1") (equal (answer-of (ea/dw-exec-q1-vectorized tbl 0 2 3 4 lo hi reg amt)) above))
+      (chk (funcall what "parallel Q1") (equal (answer-of (ep/dw-par-q1 tbl 0 2 3 4 lo hi reg amt 2)) above))
+      (chk (funcall what "staged Q1") (equal (answer-of (th/ok-or-err (q1-staged tbl lo hi reg amt))) above))
+      (chk (funcall what "staged Q1 with a user function") (fx= (at (th/ok-or-err (q1-udf tbl lo hi reg)) 0) (car any)))
+      (chk (funcall what "mapped Q1") (equal (stream-of (es/dw-stream-q1-mmap dir (f/LOCK-MODE-M2) 0 2 3 4 lo hi reg amt 1)) from))
+      (chk (funcall what "sharded Q1") (or (has-nan es) (s/dw-f64-nan-p amt) (equal (shard-of (dx/dw-dist-q1-one-shard (shard es) lo hi reg amt)) from)))
+      (chk (funcall what "ring Q1") (equal (stream-of (es/dw-stream-q1-uring dir (f/LOCK-MODE-M2) 0 2 3 4 lo hi reg amt)) from))
+      7)))
+;; The events as a shard of the distributed Q1, which compares amounts as IEEE does and never matches a NaN.
+(def- shard ((es (list Event))) -> dx/DwDistNodeShard
+  (let ((n (len es)))
+    (dx/make-dwdistnodeshard 0 (col-i64 es 0 0 (i64-vec-make n 0)) (col-i64 es 1 0 (i64-vec-make n 0)) (i32-vec-make n 1) (col-f64 es 0 (f64-vec-make n 0.0))
+      (col-i32 es 0 (i32-vec-make n 0)) (at (car es) 0) (at (car (reverse es)) 0) 5 6)))
+(def- col-i64 ((es (list Event)) (k i64) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null es) out (col-i64 (cdr es) k (fx+ i 1) (i64-vec-set out i (if (fx= k 0) (at (car es) 0) (at (car es) 1))))))
+(def- col-i32 ((es (list Event)) (i i64) (out !i32-vec)) -> !i32-vec (if (null es) out (col-i32 (cdr es) (fx+ i 1) (i32-vec-set out i (at (car es) 3)))))
+(def- col-f64 ((es (list Event)) (i i64) (out !f64-vec)) -> !f64-vec (if (null es) out (col-f64 (cdr es) (fx+ i 1) (f64-vec-set out i (at (car es) 2)))))
+(def- has-nan ((es (list Event))) -> bool (and (pairp es) (or (s/dw-f64-nan-p (at (car es) 2)) (has-nan (cdr es)))))
+(def- shard-of ((r dx/DwDistQ1Res)) -> (pair i64 i64) (cons (dx/dwdistq1res-cnt r) (dx/dwdistq1res-sum-qty r)))
+
+;; A Q4 question: number of events of known users from time t0 on. Users from 0 on select the array that is not checked
+;; against the range of users again, and which an engine that trusts a wrong range reads past: that is a wrong answer, -1.
+;; Up to 255 segments use an array of bytes, more an array of numbers, and users that are far apart a hash table.
+(def- q4-check ((es (list Event)) (tbl c/DwTable) (users (list i64)) (t0 i64) (segs i64)) -> i64 (!actors !try)
+  (let* ((sc (th/schema-or-die "us" (list (s/make-dwcoldef "uid" (s/DwI64) nil) (s/make-dwcoldef "seg" (s/DwI32) nil) (s/make-dwcoldef "tier" (s/DwI32) nil)) "us"))
+         (us (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (th/rows-pvec (user-rows users)) 0)) (cfg (s/dw-default-config)) (none (i64-vec-make 0 0))
+         (want (q4-want es users t0 0)) (what (cat "Q4 from " (str t0) " for users " (str users) " in " (str segs) " segments"))
+         (count-of (lambda ((r (res/Result i64 str))) -> i64 (match r ((res/Ok n) n) ((res/Err e) (if (equal e "Index out of bounds\n") -1 (error e))))))
+         (one (xa-try (lambda () -> i64 (i64-vec-ref (car (ej/dw-exec-q4-star-join none cfg tbl us 0 1 3 0 1 2 1 t0 segs)) 0))))
+         (two (xa-try (lambda () -> i64 (i64-vec-ref (car (ep/dw-par-q4-star-join none cfg tbl us 0 1 3 0 1 2 1 t0 segs 2)) 0)))))
+    (progn (chk what (fx= (funcall count-of (res/from-try one)) want)) (chk (cat "parallel " what) (fx= (funcall count-of (res/from-try two)) want)) 2)))
+(def- user-rows ((us (list i64))) -> (list (list s/DwVal))
+  (if (null us) nil (cons (list (s/DwValI64 (car us)) (s/DwValI32 0) (s/DwValI32 1)) (user-rows (cdr us)))))
+(def- q4-want ((es (list Event)) (users (list i64)) (t0 i64) (n i64)) -> i64
+  (if (null es) n (q4-want (cdr es) users t0 (if (and (fx>= (at (car es) 0) t0) (pairp (member (at (car es) 1) users))) (fx+ n 1) n))))
+
+;; The join worklist keeps the stripe of events exactly when the key range [lo, hi] meets their times.
+(def- range-check ((es (list Event)) (tbl c/DwTable) (lo i64) (hi i64)) -> i64
+  (let ((kept (fx> (pvec-len (av/dw-vec-collect-key-range-work tbl nil 0 lo hi)) 0)) (a (at (car es) 0)) (b (at (car (reverse es)) 0)))
+    (progn (chk (cat "join key range " (str lo) " to " (str hi)) (eq kept (and (fx<= lo hi) (fx<= lo b) (fx>= hi a)))) 1)))
+
+;; Sum of f over xs.
+(def- (sum-of a !e) ((f (fn (a) i64 !e)) (xs (list a)) (acc i64)) -> i64 !e (if (null xs) acc (sum-of f (cdr xs) (fx+ acc (funcall f (car xs))))))
+
+;; Every question about one stripe of events, whose first and last times are 1000 and 1001 or equal.
+(def- edges ((wdir str) (nm str) (es (list Event))) -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((tbl (events es)) (_t (st/dw-create-table! wdir nm (events-schema) (f/LOCK-MODE-M2))) (dir (cat wdir "/" nm))
+         (_c (th/ok-or-err (st/dw-commit-append-codec! wdir dir (f/LOCK-MODE-M2) 0 (c/dwtable-stripes tbl) (f/CODEC-NONE)))) (times (list 999 1000 1001 1002)))
+    (sum-of (lambda ((lo i64)) -> i64
+              (fx+ (sum-of (lambda ((users (list i64))) -> i64 (fx+ (q4-check es tbl users lo 4) (q4-check es tbl users lo 300)))
+                     (list '(4) '(5) '(6) '(7) '(4 5) '(6 7) '(4 7) '(0 5) '(-900000 4) '(-900000 5) '(6 900000) '(7 900000)) 0)
+                (sum-of (lambda ((hi i64)) -> i64
+                          (fx+ (range-check es tbl lo hi)
+                            (sum-of (lambda ((amt f64)) -> i64
+                                      (sum-of (lambda ((reg i64)) -> i64 (q1-check es tbl dir (vec lo hi reg amt))) (list 0 1 2) 0))
+                              (list (s/dw-f64-ninf) 7.5 8.0 8.5 9.0 9.5 (s/dw-f64-inf) (s/dw-f64-nan)) 0)))
+                  times 0)))
+      times 0)))
+
+;; A table of (u, g, h, m) rows with u = 10 and m = 1.5 for the queries that count straight into an array.
+(dw.query_dsl/deftable keyed-schema "g" (("u" (dw.schema/DwI64) nil) ("g" (dw.schema/DwI32) nil) ("h" (dw.schema/DwI32) nil) ("m" (dw.schema/DwF64) nil)) (0))
+(def- keyed ((gs (list (pair i64 i64)))) -> c/DwTable
+  (c/dw-build-table-from-rows (s/dw-sbbf-make-table) (keyed-schema) (th/rows-pvec (keyed-rows gs)) 0))
+(def- keyed-rows ((gs (list (pair i64 i64)))) -> (list (list s/DwVal))
+  (if (null gs) nil (cons (list (s/DwValI64 10) (s/DwValI32 (car (car gs))) (s/DwValI32 (cdr (car gs))) (s/DwValF64 1.5)) (keyed-rows (cdr gs)))))
+;; Text of an answer, or of the error.
+(def- answered ((f (fn () str !actors))) -> str (!actors !try) (match (res/from-try (xa-try f)) ((res/Ok x) x) ((res/Err e) (cat "error " e))))
+(def- counts ((v i64-vec) (i i64) (acc str)) -> str (if (fx>= i (i64-vec-len v)) acc (counts v (fx+ i 1) (cat acc " " (str (i64-vec-ref v i))))))
+;; Q2 over an array of cap counts leaves out keys below 0 and from cap on.
+(def- q2-check ((g i64) (cap i64)) -> i64 (!actors !try)
+  (let* ((tbl (keyed (list (cons 0 0) (cons g 0)))) (want (lambda ((i i64)) -> str (cat " " (str (fx+ (if (fx= i 0) 1 0) (if (fx= i g) 1 0))))))
+         (got (answered (lambda () -> str (counts (car (ep/dw-par-q2 tbl 1 3 cap 2)) 0 "")))))
+    (progn (chk (cat "parallel Q2 with key " (str g) " and " (str cap) " groups gave" got) (equal got (if (fx= cap 1) (funcall want 0) (cat (funcall want 0) (funcall want 1))))) 1)))
+;; The staged group-by of the query language over an array of two counts refuses keys below 0 and from two on.
+(dw.query_dsl/defquery-direct-group staged-groups keyed-schema 1 3 2)
+(def- staged-check ((g i64)) -> i64 (!actors !try)
+  (let ((got (answered (lambda () -> str (match (staged-groups (keyed (list (cons 0 0) (cons g 0)))) ((res/Ok v) (counts (at v 0) 0 "")) ((res/Err e) (cat " refused: " (s/dw-err-msg e))))))))
+    (progn (chk (cat "staged group-by with key " (str g) " gave" got) (equal got (cond ((fx= g 0) " 2 0") ((fx= g 1) " 1 1") (t " refused: invalid-arg: direct group key out of range")))) 1)))
+;; Groups with their sums as text, which compares NaN too.
+(def- shown ((ps (list (pair i64 f64)))) -> (list (pair i64 str)) (if (null ps) nil (cons (cons (car (car ps)) (str (cdr (car ps)))) (shown (cdr ps)))))
+;; Q3 keeps a group whose sum is not positive: one that has only the amount x beside a group with 1.5.
+(def- q3-check ((x f64) (first bool)) -> i64 (!actors !try)
+  (let* ((none (i64-vec-make 0 0)) (cfg (s/dw-default-config)) (a (cons 0 (str x))) (b (cons 1 "1.5")) (want (if first (list a b) (list b a)))
+         (tbl (build (c/dwtable-schema (get (tables nil) "w")) (list (vec 0 0 x 0.0) (vec 1 0 1.5 0.0)) nil)))
+    (progn (chk (cat "Q3 with amount " (str x)) (equal (shown (ea/dw-exec-radix-group-topn none cfg tbl 0 2 5)) want))
+           (chk (cat "parallel Q3 with amount " (str x)) (equal (shown (ep/dw-par-q3-topn none cfg tbl 0 2 5 2)) want)) 2)))
+;; Q9 over two regions of two categories refuses any other region or category.
+(def- q9-check ((g i64) (h i64)) -> i64 (!actors !try)
+  (let* ((tbl (keyed (list (cons 0 0) (cons g h)))) (at-slot (fx+ (fx* g 2) h)) (hit (lambda ((i i64)) -> str (cat " " (str (fx+ (if (fx= i 0) 1 0) (if (fx= i at-slot) 1 0))))))
+         (got (answered (lambda () -> str (match (ea/dw-exec-q9-multi-nullable-group tbl 0 1 2 3 5 2 4) ((res/Ok v) (counts (at v 0) 0 "")) ((res/Err e) (cat " refused: " (s/dw-err-msg e))))))))
+    (progn (chk (cat "Q9 with region " (str g) " and category " (str h) " gave" got)
+             (if (and (fx>= g 0) (fx<= g 1) (fx>= h 0) (fx<= h 1)) (equal got (cat (funcall hit 0) (funcall hit 1) (funcall hit 2) (funcall hit 3)))
+               (equal got " refused: invalid-arg: Q9 region/category key out of DirectArray range"))) 1)))
+(def- array-edges () -> i64 (!actors !try)
+  (fx+ (sum-of (lambda ((g i64)) -> i64 (sum-of (lambda ((cap i64)) -> i64 (q2-check g cap)) (list 1 2) 0)) (list -1 0 1 2 3) 0)
+       (fx+ (sum-of (lambda ((g i64)) -> i64 (sum-of (lambda ((h i64)) -> i64 (q9-check g h)) (list -1 0 1 2) 0)) (list -1 0 1 2) 0)
+         (fx+ (sum-of (lambda ((g i64)) -> i64 (staged-check g)) (list -1 0 1 2 3) 0)
+           (fx+ (sum-of (lambda ((x f64)) -> i64 (q3-check x nil)) (list (s/dw-f64-ninf) -1.0 0.0 1.0) 0) (sum-of (lambda ((x f64)) -> i64 (q3-check x t)) (list 2.5 (s/dw-f64-inf) (s/dw-f64-nan)) 0))))))
+
+;; Entry point: throws on the first wrong answer.
+(def main () -> str (!io !fs !fs-ro !actors !try !exec)
+  (let* ((_r (refusals)) (na (array-edges)) (inf (s/dw-f64-inf)) (ninf (s/dw-f64-ninf))
+         (n (sh/with-temp-dir "alien_dw_edges" (lambda ((dir str)) -> i64
+                (fx+ (edges dir "finite" (list (vec 1000 5 8.0 1) (vec 1001 6 9.0 2)))
+                  (fx+ (edges dir "infinite" (list (vec 1000 5 ninf 1) (vec 1001 6 inf 2)))
+                    (fx+ (edges dir "nan" (list (vec 1000 5 8.0 1) (vec 1001 6 (s/dw-f64-nan) 2))) (edges dir "single" (list (vec 1000 5 8.0 1))))))))))
+    (cat "PASS dw_wide_domain_test " (str (widths (list 0 1 2 4) 0)) " queries, " (str (fx+ n na)) " answers at zone edges")))

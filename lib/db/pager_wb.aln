@@ -182,8 +182,12 @@
   ;; 252-entry page, so a CRC-valid but crafted page can never steer a copy outside its own frame.
   (def layout-ok-p ((n int) (w4 int)) -> bool
     (and (>= n 0) (<= n (MAXE)) (>= w4 0) (< w4 1099511627776) (fixnump n) (fixnump w4)
-         (let ((start (fxand (fxshr w4 32) 65535)))
-           (and (fx<= (fx+ start n) (MAXE)) (fx= w4 (layout-word n start))))))
+         (slots-fit-p n w4)))
+
+  ;; The same check on fixnum n in 0..252 and w4 in 0..2^40-1: the slots end inside the page and w4 is their layout word.
+  (def- slots-fit-p ((n i64) (w4 i64)) -> bool
+    (let ((start (fxand (fxshr w4 32) 65535)))
+      (and (fx<= (fx+ start n) (MAXE)) (fx= w4 (layout-word n start)))))
 
   ;; CRC32C of an APG1 page image: bytes [0, 56) then [64, 4096), skipping the CRC word itself.
   (def page-crc ((s str)) -> i64

@@ -100,7 +100,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#7-data-warehouse-aliendw">7. Data Warehouse (AlienDW)</a></strong> (<a href="docs/dw.md">Guide</a> · <a href="docs/designs/ml/alien-dw-gpu-design.md">AlienDW-GPU</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A columnar lakehouse and GPU OLAP engine with zero-C Parquet and edge Wasm.<br>
-      • 22-query TPC-H in <strong>331.1 ms</strong> (<strong>2.46x</strong> DuckDB 2.0.1), ClickBench 1M in <strong>4.66 ms</strong> (<strong>11.6x</strong> DuckDB), <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>11.3x</strong> H100 FAISS, <strong>150</strong> public Lean proofs.
+      • 22-query TPC-H in <strong>331.1 ms</strong> (<strong>2.46x</strong> DuckDB 2.0.1), ClickBench 1M in <strong>4.66 ms</strong> (<strong>11.6x</strong> DuckDB), <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>11.3x</strong> H100 FAISS, <strong>167</strong> public Lean proofs.
     </td>
   </tr>
   <tr>

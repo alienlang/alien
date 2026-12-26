@@ -3,7 +3,7 @@
 
 (module mvc.changeset
   (export
-    MVC-MAX-FORMAT-PATTERN-BYTES MVC-MAX-FORMAT-INPUT-BYTES cs-new cs-for-create cs-for-update cs-add-error cs-valid-p
+    MVC-MAX-FORMAT-PATTERN-BYTES MVC-MAX-FORMAT-INPUT-BYTES cs-new cs-for-create cs-for-update cs-add-error cs-valid-p cs-write-refusal
     cs-errors-for cs-has-error-p cs-data cs-errors cs-model-tag cs-op-kind cs-expected-ver validate-required
     validate-length validate-utf8-length validate-range-i64 validate-inclusion validate-format validate-custom
     utf8-length cs-errors->json cs-errors->json-redacted)
@@ -33,6 +33,17 @@
   ;; True iff no validator has recorded an error.
   (def (cs-valid-p a) ((cs (core/Changeset a))) -> bool
     (and (core/changeset-valid cs) (null (core/changeset-errors cs))))
+  ;; Write gate: why a write of kind op ('create, 'update, or 'upsert for either) to model tag must refuse cs, or nil
+  ;; when it may proceed. Every generated repository write asks this before it touches the row.
+  (def (cs-write-refusal a) ((cs (core/Changeset a)) (tag sym) (op sym)) -> (? str)
+    (let ((k (core/changeset-op-kind cs)))
+      (cond
+        ((not (cs-valid-p cs)) "invalid changeset")
+        ((not (equal (core/changeset-model-tag cs) tag)) "changeset model mismatch")
+        ((eq op 'create) (if (eq k 'create) nil "expected create changeset"))
+        ((eq op 'update) (if (eq k 'update) nil "expected update changeset"))
+        ((and (eq op 'upsert) (or (eq k 'create) (eq k 'update))) nil)
+        (t "expected create or update changeset"))))
   ;; Candidate model value.
   (def (cs-data a) ((cs (core/Changeset a))) -> a (core/changeset-data cs))
   ;; All errors in insertion order.

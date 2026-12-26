@@ -145,9 +145,10 @@
 
   ;; ---- Names ----
 
-  ;; Names under which a scope can refer to `mod/name`: the bare one at home, else what its imports of mod offer.
+  ;; Names under which a scope can refer to `mod/name`: the bare and the full one at home (a macro writes the full one for
+  ;; the modules that expand it), else what its imports of mod offer.
   (def- names-in ((sc Scope) (mod str) (name str)) -> (list str)
-    (if (equal (Scope-name sc) mod) (list name) (import-names (Scope-body sc) mod name nil)))
+    (if (equal (Scope-name sc) mod) (list name (cat mod "/" name)) (import-names (Scope-body sc) mod name nil)))
   ;; names-in for the import forms of a body. An alias hides the bare names, unless :only lists them.
   (def- import-names ((body any) (mod str) (name str) (acc (list str))) -> (list str)
     (if (not (pairp body)) acc

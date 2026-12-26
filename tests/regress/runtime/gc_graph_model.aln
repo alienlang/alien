@@ -1,0 +1,53 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Collections keep the reachable heap exactly: contents, sharing and identity. Three graphs are checked after each of
+;; several rounds of garbage: a chain of 40 shared pairs whose unshared size is 2^40, a table of values that also refer
+;; to each other, and a promoted vector and map whose slots are overwritten in place with new objects, so that the new
+;; objects are reachable only from old ones.
+
+;; n levels of a pair whose two fields are the same object. A copy that loses sharing never finishes.
+(def shared ((n i64) x) (if (fx<= n 0) x (shared (fx- n 1) (cons x x))))
+
+;; Levels at which both fields are still one object, following the left field on even levels and the right on odd ones.
+(def shared-levels (x (n i64)) -> i64
+  (if (and (pairp x) (eq (car x) (cdr x))) (shared-levels (if (fx= (fxmod n 2) 0) (car x) (cdr x)) (fx+ n 1)) n))
+
+;; Objects of every traced kind; a repeats inside several of them.
+(def table ((n i64)) -> vec
+  (let ((a (list n (str n) (vec n (* n 1000000000000000000000)))))
+    (vec a (cons a a) (vec a "raw" a) (put (put (map) 'k a) n a) (lambda (x) (cons x a)) (f64-vec-make 5 (* 0.5 (f64 n))) (cat "raw" (str n))
+         (pvec-push (pvec-push (pvec-push (pvec-empty) a) a) a) a)))
+
+;; t when the table still has its contents and every occurrence of a is one object.
+(def table-ok ((v vec) (n i64)) -> bool
+  (let ((a (at v 8)))
+    (and (equal a (list n (str n) (vec n (* n 1000000000000000000000)))) (eq (at v 0) a) (eq (car (at v 1)) a) (eq (cdr (at v 1)) a)
+         (eq (at (at v 2) 0) a) (eq (at (at v 2) 2) a) (eq (get (at v 3) 'k) a) (eq (get (at v 3) n) a)
+         (eq (cdr (funcall (at v 4) 1)) a) (equal (at (at v 5) 4) (* 0.5 (f64 n))) (equal (at v 6) (cat "raw" (str n)))
+         (eq (pvec-ref (at v 7) 1) a) (fx= (pvec-len (at v 7)) 3))))
+
+;; Garbage of k mixed objects.
+(def churn ((k i64) acc) -> i64
+  (if (fx<= k 0) (len acc) (churn (fx- k 1) (if (fx= (fxmod k 97) 0) nil (cons (vec k (str k) (list k)) acc)))))
+
+;; Overwrite slot i, i+7, ... of v in place with new objects of round r.
+(def fill ((v !vec) (i i64) (r i64)) -> !vec
+  (if (fx>= i (len v)) v (fill (vec-set v i (list r i (str (fx+ r i)))) (fx+ i 7) r)))
+
+;; Slot i must hold the object written in the last round that touched it.
+(def fill-bad ((v &vec) (i i64) (r i64) (bad i64)) -> i64
+  (if (fx>= i (len v)) bad
+    (let ((w (fx- r (fxmod (fx+ (fx- r i) 700) 7))))
+      (fill-bad v (fx+ i 1) r (if (or (fx< w 0) (equal (at v i) (list w i (str (fx+ w i))))) bad (fx+ bad 1))))))
+
+;; In-place map updates of one owner across rounds, checked against the round that wrote each key.
+(def map-fill (m (i i64) (r i64)) (if (fx>= i 300) m (map-fill (put m i (list r i)) (fx+ i 1) r)))
+(def map-bad (m (i i64) (r i64) (bad i64)) -> i64 (if (fx>= i 300) bad (map-bad m (fx+ i 1) r (if (equal (get m i) (list r i)) bad (fx+ bad 1)))))
+
+;; Rounds of: write new objects into the old ones, make garbage, check everything.
+(def rounds ((r i64) (n i64) (v !vec) m dag tab (bad i64)) -> i64
+  (if (fx>= r n) bad
+    (let* (((v2 !vec) (fill v (fxmod r 7) r)) (m (map-fill m 0 r)) (left (churn 30000 nil)) (b1 (fill-bad v2 0 r 0)) (b2 (map-bad m 0 r 0))
+           (b3 (if (fx= (shared-levels dag 0) 40) 0 1)) (b4 (if (table-ok tab 12345) 0 1)))
+      (rounds (fx+ r 1) n v2 m dag tab (+ bad b1 b2 b3 b4 (if (fx> left 97) 1 0))))))
+
+(def main () -> i64 (rounds 0 24 (vec-make 3000 nil) (map) (shared 40 (list 1)) (table 12345) 0))

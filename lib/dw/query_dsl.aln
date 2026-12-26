@@ -141,9 +141,7 @@
 
   ;; True when an integer/timestamp stripe zone map proves ALL rows in the stripe satisfy [lo, hi] with 0 NULLs.
   (def dw-zone-all-in-range ((zm c/DwZoneMap) (lo i64) (hi i64)) -> bool
-    (match zm
-      ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (fx>= mn lo) (fx<= mx hi)))
-      (_ nil)))
+    (c/dw-zone-all-in-p zm lo hi))
 
   ;; True when a float stripe zone map proves 0 NULLs and 0 NaNs.
   (def dw-zone-flt-no-nan ((zm c/DwZoneMap)) -> bool

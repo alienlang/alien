@@ -297,9 +297,11 @@
 ;; A started flow: the browser after start, the authorization URL's state, nonce and S256 challenge.
 (struct Flow (b Br) (status i64) (state str) (nonce str) (chal str))
 
-;; POST /auth/oidc/<p>/start.
-(def- start ((e Env) (b Br) (p str) (intent str)) -> Flow (!io !actors !try !fs-ro !fs)
-  (let* ((r (post e b (cat "/auth/oidc/" p "/start") (cat "{\"intent\":\"" intent "\",\"return_to\":\"/home\"}")))
+;; POST /auth/oidc/<p>/start with /home to return to.
+(def- start ((e Env) (b Br) (p str) (intent str)) -> Flow (!io !actors !try !fs-ro !fs) (start-to e b p intent "/home"))
+;; POST /auth/oidc/<p>/start with return_to spelled as in JSON.
+(def- start-to ((e Env) (b Br) (p str) (intent str) (to str)) -> Flow (!io !actors !try !fs-ro !fs)
+  (let* ((r (post e b (cat "/auth/oidc/" p "/start") (cat "{\"intent\":\"" intent "\",\"return_to\":\"" to "\"}")))
          (loc (or (http/http-header (cdr r) "location") "")))
     (make-flow (car r) (http/httpreply-status (cdr r)) (qparam loc "state") (qparam loc "nonce") (qparam loc "code_challenge"))))
 
@@ -319,6 +321,18 @@
 ;; ---------------------------------------------------------------------------
 ;; 3. Scenarios
 ;; ---------------------------------------------------------------------------
+
+;; A login that asks to return to each target: the final redirect goes there only when it stays on this site.
+(def- returns ((e Env) (tos (list (pair str str)))) -> bool (!io !actors !try !fs-ro !fs)
+  (or (null tos)
+      (let* ((r (callback e (start-to e (browser e) "idp" "login" (car (car tos))) "idp" "sub-1" "new@example.com" t "aw8-client" nil nil nil)) (loc (http/http-header (cdr r) "location")))
+        (progn
+          (chk (cat "login asked to return to " (car (car tos)) " answers " (str (st r)) " to " (str loc)) (and (fx= (st r) 303) (equal loc (cdr (car tos)))))
+          (returns e (cdr tos))))))
+;; Targets as JSON text, with where the login may send the browser.
+(def- return-targets () -> (list (pair str str))
+  (list (cons "/home?tab=1" "/home?tab=1") (cons "//evil.example/x" "/") (cons "https://evil.example/" "/") (cons "/\\\\evil.example" "/")
+        (cons "/\\t/evil.example" "/") (cons "javascript:alert(1)" "/") (cons "" "/")))
 
 ;; Anonymous login creating an account, the state and replay rules, and identity login.
 (def- test-login ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
@@ -581,6 +595,7 @@
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (let ((e (boot)))
     (test-login e)
+    (returns e (return-targets))
     (test-pins e)
     (test-email e)
     (test-link e)
