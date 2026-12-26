@@ -208,13 +208,14 @@
   (def lb-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec (let ((r (find-lb st eb n key))) (wr st (hx r2) r)))
   ;; Zero-cost u64->i64 narrowing for interpolation index [0..2047] (-O2 eliminates fixnump -> 100% __pwf-safe!).
   (defmacro u64-fx11 (x) `(let ((uf# (u64->i64 (u64-and ,x 2047)))) (if (fixnump uf#) uf# 0)))
-  ;; Unsigned-div interpolation index guess for 0 <= dk <= span < 2^60, 1 <= n <= 1024 (zero boxed bools, zero signed floor-div fixup!).
+  ;; Unsigned-div interpolation index guess for 0 <= dk <= span < 2^60, 1 <= n <= 1024 (shift fast paths for stride 1/2/4/8/16!).
   (defmacro interp-ix (dk span n)
     `(let ((dk# ,dk) (sp# ,span) (n# ,n))
-       (cond ((fx= sp# n#) dk#)
+       (cond ((fx= sp# n#) dk#) ((fx= sp# (fxshl n# 4)) (fxshr dk# 4))
+             ((fx= sp# (fxshl n# 3)) (fxshr dk# 3)) ((fx= sp# (fxshl n# 2)) (fxshr dk# 2)) ((fx= sp# (fxshl n# 1)) (fxshr dk# 1))
              ((fx<= sp# 1125899906842624) (u64-fx11 (u64-div (u64* (u64+ dk# 0) (u64+ n# 0)) (u64+ sp# 0))))
              (t (u64-fx11 (u64-div (u64* (u64+ (fxshr dk# 10) 0) (u64+ n# 0)) (u64+ (fxshr sp# 10) 0)))))))
-  ;; Module-private lower bound body returning the index directly (dense shortcut + u64-div for n >= 8, binary for n < 8).
+  ;; Module-private lower bound body returning the index directly (dense/stride shortcuts + u64-div for n >= 8, binary for n < 8).
   (def- find-lb ((st &i64-vec) (eb i64) (n i64) (key i64)) -> i64
     (if (or (fx< n 8) (fx> n 1024)) (lb-loop st eb 0 n key)
       (let ((k0 (rd st eb)))
