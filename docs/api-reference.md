@@ -1214,23 +1214,23 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(f32-vec-dot-at a ao b bo dim)`
   - **Cap:** `pure`
   - **Description:** Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`.
-- **[`f64-beam-reset`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2031):**
+- **[`f64-beam-reset`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2048):**
   - **Signature:** `(f64-beam-reset s b k ccap)`
   - **Cap:** `pure`
   - **Description:** Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots.
-- **[`f64-beam-merge`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2036):**
+- **[`f64-beam-merge`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2053):**
   - **Signature:** `(f64-beam-merge s ko ids io cnt b skip)`
   - **Cap:** `pure`
   - **Description:** Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection.
-- **[`f64-beam-pop`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2043):**
+- **[`f64-beam-pop`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2060):**
   - **Signature:** `(f64-beam-pop s b)`
   - **Cap:** `pure`
   - **Description:** Remove the best candidate.
-- **[`f64-beam-sort`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2048):**
+- **[`f64-beam-sort`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2065):**
   - **Signature:** `(f64-beam-sort s b m)`
   - **Cap:** `pure`
   - **Description:** Put the `m` best results first in ascending order: key, then payload (`-0.0` before `0.0`, NaN last), then raw bits, so every `m` agrees (all when `m >= k`); ends the search.
-- **[`f32-beam-step`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2099):**
+- **[`f32-beam-step`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2121):**
   - **Signature:** `(f32-beam-step s b q fl stride ids off cnt skip sl)`
   - **Cap:** `pure`
   - **Description:** One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over).

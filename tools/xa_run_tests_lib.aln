@@ -155,6 +155,7 @@
       "tests/multi_target/aarch64/a64_rt_sys_gc_test.aln"
       "tests/multi_target/aarch64/a64_rt_io_fd_test.aln"
       "tests/multi_target/aarch64/a64_rt_poly_io_test.aln"
+      "tests/multi_target/aarch64/a64_rt_poly_otel_r5_test.aln"
       "tests/multi_target/aarch64/a64_rt_par_r5_test.aln"
       "tests/multi_target/aarch64/a64_rt_str_data_test.aln"
       "tests/multi_target/aarch64/a64_rt_pal_lock_tcp_test.aln"
@@ -464,6 +465,7 @@
       (vec "a64-rt-sys-gc" "tests/multi_target/aarch64/a64_rt_sys_gc_test.aln" nil)
       (vec "a64-rt-io-fd" "tests/multi_target/aarch64/a64_rt_io_fd_test.aln" nil)
       (vec "a64-rt-poly-io" "tests/multi_target/aarch64/a64_rt_poly_io_test.aln" nil)
+      (vec "a64-rt-poly-otel-r5" "tests/multi_target/aarch64/a64_rt_poly_otel_r5_test.aln" nil)
       (vec "a64-rt-par-r5" "tests/multi_target/aarch64/a64_rt_par_r5_test.aln" nil)
       (vec "a64-rt-str-data" "tests/multi_target/aarch64/a64_rt_str_data_test.aln" nil)
       (vec "a64-rt-pal-lock-tcp" "tests/multi_target/aarch64/a64_rt_pal_lock_tcp_test.aln" nil)))
