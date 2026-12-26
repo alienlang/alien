@@ -682,33 +682,41 @@
     ((ldr-b ldur-b ldrsb-x ldursb-x) 1)
     (else 0)))
 
-;; True when `ins` is a safe middle op writing `x16` that can be retargeted to `x17` and hoisted across `(str/stur 16 B o0)`.
-(def- xa-be-a64-g1-x16-mid-ok-p (ins b o0)
+;; True when load `[lb, lo1..lo1+lsz)` is provably disjoint from 8B store `[b, o0..o0+8)` given constant `sp-fsz`.
+(def- xa-be-a64-g1-load-disj-p (lb lo1 lsz b o0 sp-fsz)
+  (cond
+    ((or (and (fx= lb 28) (or (fx= b 29) (fx= b 31)))
+         (and (fx= b 28) (or (fx= lb 29) (fx= lb 31))))
+     t)
+    ((fx= lb b) (or (fx<= (fx+ lo1 lsz) o0) (fx<= (fx+ o0 8) lo1)))
+    ((and (fx> sp-fsz 0) (or (and (fx= lb 29) (fx= b 31)) (and (fx= lb 31) (fx= b 29))))
+     (let ((lfp (if (fx= lb 31) (fx- lo1 sp-fsz) lo1))
+           (bfp (if (fx= b 31) (fx- o0 sp-fsz) o0)))
+       (or (fx<= (fx+ lfp lsz) bfp) (fx<= (fx+ bfp 8) lfp))))
+    (t nil)))
+
+;; True when `ins` is a safe middle op writing `treg` (`16`/`17`) that can be retargeted to `otreg` and hoisted across `(str/stur treg b o0)`.
+(def- xa-be-a64-g1-tmp-mid-ok-p (ins treg otreg b o0 sp-fsz)
   (let ((op (car ins)))
-    (if (not (equal (nth 1 ins) 16))
+    (if (not (equal (nth 1 ins) treg))
       nil
       (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil)) (use (fxand ud 536870911)))
-        (if (not (fx= (fxand use 131072) 0)) ;; reads x17
+        (if (not (fx= (fxand use (fxshl 1 otreg)) 0))
           nil
           (let ((lsz (xa-be-a64-g1-load-sz op)))
             (cond
-              ((fx> lsz 0)
-               (let ((lb (nth 2 ins)) (lo (nth 3 ins)))
-                 (or (and (fx= lb 29) (fx= b 28))
-                     (and (fx= lb 28) (fx= b 29))
-                     (and (fx= lb b) (or (fx<= (fx+ lo lsz) o0) (fx<= (fx+ o0 8) lo))))))
+              ((fx> lsz 0) (xa-be-a64-g1-load-disj-p (nth 2 ins) (nth 3 ins) lsz b o0 sp-fsz))
               ((case op
                  ((movz movn mov-rr add-i sub-i add-i12 sub-i12 add-r sub-r
                    and-r bic-r orr-r eor-r orn-r and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
                    ubfm sbfm neg-r mvn-r mvn-w mul madd msub lslv lsrv asrv ror-i32 ror-i64
-                   adr-lbl adr-lbl-add adr-ldr-x) t)
+                   adr-lbl adr-lbl-add) t)
                  (else nil))
                t)
               (t nil))))))))
 
-;; Pair `(str/stur r0 B o0); mid; (str/stur r2 B o2)` via either gap-1 `x16 -> x17` rename or pure-op hoist, or nil.
-;; Allocates zero temporary `mem-info` lists on rejected windows.
-(def xa-be-a64-pair-gap1-store (xs x17-ok)
+;; Pair `(str/stur r0 B o0); mid; (str/stur r2 B o2)` via symmetric `x16<->x17` rename or pure/disjoint-load hoist, or nil.
+(def xa-be-a64-pair-gap1-store-ex (xs x16-ok x17-ok sp-fsz)
   (if (not (and (pairp xs) (pairp (cdr xs)) (pairp (cddr xs))))
     nil
     (let* ((i0 (nth 0 xs)) (i1 (nth 1 xs)) (i2 (nth 2 xs)) (tail (cdr (cddr xs))))
@@ -723,30 +731,27 @@
                (lo (if fwd o0 o2))
                (ok-align (and (or fwd rev) (fx= (fxand lo 7) 0)))
                (q (if ok-align (/ lo 8) 999))
-               (ok-base (and ok-align (fx>= q -64) (fx<= q 63)
-                             (not (fx= b 16)) (not (fx= b 17))
-                             (or (not (fx= b 28)) (fx>= lo 232))
-                             (not (and (fx= b 29) (fx>= lo -16) (fx<= lo 8))))))
+               (ok-base (and ok-align (fx>= q -64) (fx<= q 63) (xa-be-a64-p3-pair-st-ok-p b lo sp-fsz))))
           (cond
             ((not ok-base) nil)
-            ;; Case 1: `r0 == 16 && r2 == 16`, `i1` writes `16` -> retarget `i1` to `17`, emit `stp-off` of `16` and `17`.
-            ((and (fx= r0 16) (fx= r2 16)
-                  (xa-be-a64-g1-x16-mid-ok-p i1 b o0)
-                  (or (and x17-ok (xa-be-a64-peep-gpr-dead-in-p tail 17 24))
-                      (and (pairp tail) (xa-be-a64-peep-gpr-dead-in-p tail 17 24)))
-                  (xa-be-a64-peep-gpr-dead-in-p tail 16 24))
-             (let ((i1n (cons (car i1) (cons 17 (cddr i1)))) (rlo (if fwd 16 17)) (rhi (if fwd 17 16)))
+            ;; Case 1: `r0 == r2` in `{16, 17}`, `i1` writes `treg` -> retarget `i1` to `otreg`, emit `stp-off` of `treg` and `otreg`.
+            ((and (fx= r0 r2) (or (fx= r0 16) (fx= r0 17))
+                  (let* ((treg r0) (otreg (if (fx= treg 16) 17 16))
+                         (t-ok (if (fx= treg 16) x16-ok x17-ok))
+                         (ot-ok (if (fx= otreg 17) x17-ok x16-ok)))
+                    (and (xa-be-a64-g1-tmp-mid-ok-p i1 treg otreg b o0 sp-fsz)
+                         (xa-be-a64-sprel-dead-p tail otreg ot-ok 96 nil 0 0)
+                         (xa-be-a64-sprel-dead-p tail treg t-ok 96 nil 0 0))))
+             (let* ((treg r0) (otreg (if (fx= treg 16) 17 16))
+                    (i1n (cons (car i1) (cons otreg (cddr i1))))
+                    (rlo (if fwd treg otreg)) (rhi (if fwd otreg treg)))
                (cons tail (list i1n (list 'stp-off rlo rhi b q)))))
             ;; Case 2: `r0 != r2`, `i1` is a pure non-mem op or provably disjoint load writing `r2` -> hoist `i1`, emit `stp-off`.
             ((and (not (fx= r0 r2)) (fx< r2 29) (not (fx= r2 b))
                   (equal (nth 1 i1) r2)
                   (or (xa-be-a64-peep-pure-reg-mid-p i1)
                       (let ((lsz (xa-be-a64-g1-load-sz (car i1))))
-                        (and (fx> lsz 0)
-                             (let ((lb (nth 2 i1)) (lo1 (nth 3 i1)))
-                               (or (and (fx= lb 29) (fx= b 28))
-                                   (and (fx= lb 28) (fx= b 29))
-                                   (and (fx= lb b) (or (fx<= (fx+ lo1 lsz) o0) (fx<= (fx+ o0 8) lo1)))))))))
+                        (and (fx> lsz 0) (xa-be-a64-g1-load-disj-p (nth 2 i1) (nth 3 i1) lsz b o0 sp-fsz)))))
              (let ((rlo (if fwd r0 r2)) (rhi (if fwd r2 r0)))
                (cons tail (list i1 (list 'stp-off rlo rhi b q)))))
             ;; Case 3: `b == 29` and `i1` is a disjoint `(ldp-off rtA rtB 29 q1)` not writing `r2` -> hoist `i2` before `i1`.
@@ -757,6 +762,10 @@
              (let ((rlo (if fwd r0 r2)) (rhi (if fwd r2 r0)))
                (cons tail (list (list 'stp-off rlo rhi 29 q) i1))))
             (t nil)))))))
+
+;; Backward-compatible 2-arg wrapper for `xa-be-a64-pair-gap1-store-ex` (used by unit selftests).
+(def xa-be-a64-pair-gap1-store (xs x17-ok)
+  (xa-be-a64-pair-gap1-store-ex xs nil x17-ok 0))
 
 ;; Prove `x16` is overwritten in straight-line code before any read or control transfer (`lbl`/branch/`bl`/`ret`/`brk`).
 (def- xa-be-a64-pp-x16-kill-sl-p (xs fuel)
@@ -835,9 +844,9 @@
                        (xa-be-a64-pp-re-pair-loop (car g1) orig fp-only safe-min x16-ok (xa-rev-prepend (cdr g1) acc) t)
                        (xa-be-a64-pp-re-pair-loop r1 orig fp-only safe-min x16-ok (cons i0 acc) chg))))))))))))
 
-;; Safe gap-1 store pairing after `post-peep`: either middle op loads a private `[x29, safe-min..-16]` slot while
-;; storing to heap `b != 29`, OR stores target private `[x29, safe-min..-16]` slots while middle op loads heap `lb < 29`.
-(def- xa-be-a64-pp-gap1-safe (xs safe-min)
+;; Safe gap-1 store pairing after `post-peep` across disjoint private `[x29, safe-min..-24)` and heap slots.
+;; Enforces `xa-be-a64-p3-pair-st-ok-p` (two-lane `[x29, -16..8]` GC guard, fail-closed `sp-fsz = 0`, `[x28, >= 232]`).
+(def xa-be-a64-pp-gap1-safe (xs safe-min)
   (let* ((i0 (nth 0 xs)) (i1 (nth 1 xs)) (i2 (nth 2 xs)) (tail (cdr (cddr xs)))
          (m0 (xa-be-a64-peep-mem-info i0))
          (m2 (xa-be-a64-peep-mem-info i2))
@@ -854,12 +863,11 @@
              (ok-align (and (or fwd rev) (fx= (fxand lo 7) 0)))
              (q (if ok-align (/ lo 8) 999))
              (lb (nth 2 i1)) (lo1 (nth 3 i1))
-             (disj-a (and (fx< b 29) (fx= lb 29) (fx>= lo1 safe-min) (fx< lo1 -8)
-                          (or (not (fx= b 28)) (fx>= lo 232))))
+             (disj-a (and (fx< b 29) (fx= lb 29) (fx>= lo1 safe-min) (fx< lo1 -8)))
              (disj-b (and (fx= b 29) (fx>= lo safe-min) (fx< lo -16)
                           (fx< lb 29) (not (fx= lb 16)) (not (fx= lb 17))))
              (ok-base (and ok-align (fx>= q -64) (fx<= q 63)
-                           (not (fx= b 16)) (not (fx= b 17))
+                           (xa-be-a64-p3-pair-st-ok-p b lo 0)
                            (or disj-a disj-b))))
         (cond
           ((not ok-base) nil)
