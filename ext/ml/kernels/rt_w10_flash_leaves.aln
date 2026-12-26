@@ -3,7 +3,7 @@
 ;;; Ports remaining pure-integer / bit-level / env-parsing / capability-gating / TMA-batch-setup /
 ;;; CG2-config-packing / verb-routing / shape-parsing / graph-slot-validation / dispatch-planning /
 ;;; live-cgraph-scanning / FP8-arg-parsing-and-routing logic out of:
-;;;   - ext/ml/rt_cuda_flash_fa4_sm100.h  (5 w10_fl_fa4_* exports)
+;;;   - ext/ml/rt_cuda_flash_fa4_sm100.h  (10 w10_fl_fa4_* exports)
 ;;;   - ext/ml/rt_cuda_flash_attn.h       (9 w10_fl_fa_* exports)
 ;;;   - ext/ml/rt_cuda_flash_b128.h       (6 w10_fl_fb128_* exports)
 ;;;
@@ -51,6 +51,12 @@
     (struct-layout W10Fa4Cg2Cfg
       (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (pad0 u32)
       (stream u64) (attrs u64) (nattrs u32) (pad1 u32))
+
+    ;; Unified Blackwell FA4 sm_100 kernel selection, counter mask, and parameter pack (128 bytes).
+    (struct-layout W10Fa4ExecPlan
+      (fn_idx u32) (is_cg2 u32) (tag_idx u32) (cnt_mask u32) (n_tm u32) (n_args u32)
+      (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (a6 u64)
+      (a7 u64) (a8 u64) (a9 u64) (a10 u64) (a11 u64) (a12 u64))
 
     ;; Mirror of RtFlashShape (40 bytes, pinned in rt_cuda_flash_attn.h).
     (struct-layout W10FaShape
@@ -161,11 +167,11 @@
         (let ((res i64 (if (!= neg 0) (- 0 v) v)))
           (return (bit-or (shl (+ i 1) 32) (bit-and res 4294967295))))))))
 
-;; Group A1: ext/ml/rt_cuda_flash_fa4_sm100.h env, prepare, and launch-req leaves (3 exports).
+;; Group A1: ext/ml/rt_cuda_flash_fa4_sm100.h env helper, prepare, and launch-req leaves (2 exports).
 (def xa-w10-fl-fa4-a-src ()
   '(
     ;; Parses FA4 boolean env value: "0" -> 1, "1" -> 2, anything else or NULL -> 0.
-    (def w10_fl_fa4_env_code ((s (slice u8))) -> i64
+    (def- w10_fl_fa4_env_code ((s (slice u8))) -> i64
       (if (slice-null? s) (return 0))
       (if (!= (len s) 1) (return 0))
       (let ((c i64 (at s 0)))
@@ -369,6 +375,208 @@
         (field-put! W10Fa4Cg2Cfg nattrs cfg_out 0 1)
         (field-put! W10Fa4Cg2Cfg pad1 cfg_out 0 0)
         (return 1)))))
+
+;; Group A3: ext/ml/rt_cuda_flash_fa4_sm100.h prepare gate, kernel names, readiness, precheck,
+;; state bits, and exec packing (6 exports).
+(def xa-w10-fl-fa4-c-src ()
+  '(
+    ;; Early rt_fa4_sm100_prepare gate.
+    ;; flags: b0=cuda_real_ok, b1=tried, b2=ready, b3=is_capturing.
+    ;; Returns: 0 decline (return false), 1 already ready (return true),
+    ;;          2 allocate fs + mark tried + probe GPU, 3 allocate fs + mark tried + return false (env disabled).
+    (def w10_fl_fa4_prepare_gate ((flags i64) (env (slice u8))) -> i64
+      (if (= (bit-and flags 1) 0) (return 0))
+      (if (!= (bit-and flags 2) 0) (return (if (!= (bit-and flags 4) 0) 1 0)))
+      (if (!= (bit-and flags 8) 0) (return 0))
+      (if (= (call-leaf w10_fl_fa4_env_code env) 1) (return 3))
+      (return 2))
+
+    ;; Formats NUL-terminated Blackwell FA4 kernel entry symbol name for idx in [0..10] into out.
+    ;; 0..7 = base sm_100 module kernels, 8..10 = CG2 module kernels. Returns length or -1 on error.
+    (def w10_fl_fa4_kernel_name ((idx i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (<= (len out) 0)) (return -1))
+      (if (or (< idx 0) (> idx 10)) (progn (put-u8! out 0 0) (return -1)))
+      (let* ((is_bwd i64 (if (or (= idx 6) (= idx 7)) 1 0))
+             (is_cg2 i64 (if (>= idx 8) 1 0))
+             (is_fp8 i64 (if (or (= idx 4) (= idx 5) (= idx 10)) 1 0))
+             (is_bshd i64 (if (or (= idx 1) (= idx 3) (= idx 7) (= idx 9)) 1 0))
+             (is_b256 i64 (if (or (= idx 2) (= idx 3) (= idx 5)) 1 0))
+             (need i64 (+ 17 (+ (if (!= is_cg2 0) 4 0)
+                                (+ (if (!= is_fp8 0) 4 5)
+                                   (if (!= is_b256 0) 5 0))))))
+        (if (< (len out) (+ need 1)) (progn (put-u8! out 0 0) (return -1)))
+        ;; "fa4_" + ("bwd_" | "fwd_")
+        (put-u32! out 0 1597268326)
+        (put-u32! out 4 (if (!= is_bwd 0) 1600419682 1600419686))
+        (let ((p i64 8))
+          ;; optional "cg2_"
+          (if (!= is_cg2 0) (progn (put-u32! out p 1597138787) (set! p (+ p 4))))
+          ;; "fp8_" or "bf16_"
+          (if (!= is_fp8 0)
+            (progn (put-u32! out p 1597534310) (set! p (+ p 4)))
+            (progn (put-u32! out p 909207138) (put-u8! out (+ p 4) 95) (set! p (+ p 5))))
+          ;; ("bshd_" | "bhsd_")
+          (put-u32! out p (if (!= is_bshd 0) 1684566882 1685284962))
+          (put-u8! out (+ p 4) 95)
+          (set! p (+ p 5))
+          ;; optional "b256_"
+          (if (!= is_b256 0)
+            (progn (put-u32! out p 909455970) (put-u8! out (+ p 4) 95) (set! p (+ p 5))))
+          ;; "d128\0"
+          (put-u32! out p 942813540)
+          (put-u8! out (+ p 4) 0)
+          (return (+ p 4)))))
+
+    ;; Aggregates post-load kernel & SMEM-attribute masks into FA4 readiness flags.
+    ;; Returns 0 on base load failure, else b0=ready, b1=bwd_ready, b2=cg2_ready, b3=cg2_fp8_ok.
+    (def w10_fl_fa4_finalize_prepare ((pp_flags i64) (fn_mask i64) (attr_mask i64)) -> i64
+      (if (or (= (bit-and pp_flags 1) 0)
+              (!= (bit-and fn_mask 255) 255)
+              (!= (bit-and attr_mask 63) 63))
+        (return 0))
+      (let* ((bwd_ok i64 (if (and (!= (bit-and pp_flags 2) 0)
+                                  (= (bit-and attr_mask 192) 192)) 2 0))
+             (cg2_ok i64 (if (and (!= (bit-and pp_flags 4) 0)
+                                  (= (bit-and fn_mask 768) 768)
+                                  (= (bit-and attr_mask 768) 768)) 4 0))
+             (cg2_fp8 i64 (if (and (!= cg2_ok 0)
+                                   (!= (bit-and fn_mask 1024) 0)
+                                   (!= (bit-and attr_mask 1024) 0)) 8 0)))
+        (return (bit-or 1 (bit-or bwd_ok (bit-or cg2_ok cg2_fp8))))))
+
+    ;; Pre-prepare fast-path eligibility filter across mode 0 (BF16 fwd), 1 (FP8 fwd), 2 (BF16 bwd).
+    ;; Preserves exact side-effect ordering so ineligible shapes decline before rt_fa4_sm100_prepare.
+    (def w10_fl_fa4_precheck ((in (slice u8)) (det i64)) -> i64
+      (if (or (slice-null? in) (< (len in) (sizeof W10Fa4TryIn))) (return 0))
+      (let* ((mode i64 (field-get W10Fa4TryIn mode in 0))
+             (d i64 (call-leaf ml_sext32 (field-get W10Fa4TryIn d in 0)))
+             (sq i64 (call-leaf ml_sext32 (field-get W10Fa4TryIn sq in 0)))
+             (sk i64 (call-leaf ml_sext32 (field-get W10Fa4TryIn sk in 0)))
+             (p0 i64 (field-get W10Fa4TryIn p0 in 0))
+             (p1 i64 (field-get W10Fa4TryIn p1 in 0))
+             (p2 i64 (field-get W10Fa4TryIn p2 in 0))
+             (p3 i64 (field-get W10Fa4TryIn p3 in 0)))
+        (if (or (u> mode 2) (!= d 128) (= p0 0) (= p1 0) (= p2 0) (= p3 0)) (return 0))
+        (if (= mode 0) (return (if (and (>= sq 128) (>= sk 1)) 1 0)))
+        (if (= mode 1) (return (if (and (>= sq 1) (>= sk 16)) 1 0)))
+        (if (or (!= det 0) (< sq 1) (< sk 1)
+                (= (field-get W10Fa4TryIn p4 in 0) 0)
+                (= (field-get W10Fa4TryIn p5 in 0) 0)
+                (= (field-get W10Fa4TryIn p6 in 0) 0)
+                (= (field-get W10Fa4TryIn p7 in 0) 0)
+                (= (field-get W10Fa4TryIn p8 in 0) 0))
+          (return 0))
+        (return 1)))
+
+    ;; Packs FA4 state readiness flags (bits 0..4) and env override codes (CG2/B256/BWD) into state_bits.
+    (def w10_fl_fa4_pack_state_bits ((flags i64) (e_cg2 (slice u8))
+                                     (e_b256 (slice u8)) (e_bwd (slice u8))) -> i64
+      (let ((c0 i64 (call-leaf w10_fl_fa4_env_code e_cg2))
+            (c1 i64 (call-leaf w10_fl_fa4_env_code e_b256))
+            (c2 i64 (call-leaf w10_fl_fa4_env_code e_bwd)))
+        (return (bit-or (bit-and flags 31)
+                        (bit-or (shl c0 8) (bit-or (shl c1 10) (shl c2 12)))))))
+
+    ;; Packs kernel index, CG2/std mode, error tag index, launch counter mask, TMA count, and exact
+    ;; kernel parameter words into W10Fa4ExecPlan (128B) across all 5 FA4 sm_100 launch paths.
+    ;; Reads all inputs before writing out (alias-safe even if in/lp overlap out).
+    ;; Returns 1 ok, 0 on invalid mode/variant/slices (never mutates out on error).
+    (def w10_fl_fa4_pack_exec ((in (slice u8)) (lp (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? in) (slice-null? lp) (slice-null? out)
+              (< (len in) (sizeof W10Fa4TryIn)) (< (len lp) (sizeof W10Fa4LPlan))
+              (< (len out) (sizeof W10Fa4ExecPlan)))
+        (return 0))
+      (let* ((mode i64 (field-get W10Fa4TryIn mode in 0))
+             (var i64 (field-get W10Fa4LPlan variant lp 0))
+             (bshd i64 (if (!= (field-get W10Fa4TryIn bshd in 0) 0) 1 0))
+             (p0 i64 (field-get W10Fa4TryIn p0 in 0))
+             (p1 i64 (field-get W10Fa4TryIn p1 in 0))
+             (p2 i64 (field-get W10Fa4TryIn p2 in 0))
+             (p3 i64 (field-get W10Fa4TryIn p3 in 0))
+             (p4 i64 (field-get W10Fa4TryIn p4 in 0))
+             (p5 i64 (field-get W10Fa4TryIn p5 in 0))
+             (p7 i64 (field-get W10Fa4TryIn p7 in 0))
+             (p8 i64 (field-get W10Fa4TryIn p8 in 0))
+             (bv i64 (field-get W10Fa4TryIn b in 0))
+             (hq i64 (field-get W10Fa4TryIn hq in 0))
+             (hkv i64 (field-get W10Fa4TryIn hkv in 0))
+             (sq i64 (field-get W10Fa4TryIn sq in 0))
+             (sk i64 (field-get W10Fa4TryIn sk in 0))
+             (sb i64 (field-get W10Fa4TryIn scale_bits in 0))
+             (vsb i64 (field-get W10Fa4TryIn vscale_bits in 0))
+             (cau i64 (field-get W10Fa4TryIn causal in 0)))
+        (if (and (= mode 0) (or (= var 1) (= var 2) (= var 3)))
+          (let ((cg2 i64 (if (= var 1) 1 0)))
+            (field-put! W10Fa4ExecPlan fn_idx out 0
+                        (if (!= cg2 0) (+ 8 bshd) (if (= var 2) (+ 2 bshd) bshd)))
+            (field-put! W10Fa4ExecPlan is_cg2 out 0 cg2)
+            (field-put! W10Fa4ExecPlan tag_idx out 0 (if (!= cg2 0) 0 1))
+            (field-put! W10Fa4ExecPlan cnt_mask out 0
+                        (if (!= cg2 0) 17 (if (= var 2) 9 1)))
+            (field-put! W10Fa4ExecPlan n_tm out 0 3)
+            (field-put! W10Fa4ExecPlan n_args out 0 (if (!= cg2 0) 13 10))
+            (if (!= cg2 0)
+              (progn
+                (field-put! W10Fa4ExecPlan a0 out 0 p0) (field-put! W10Fa4ExecPlan a1 out 0 p1)
+                (field-put! W10Fa4ExecPlan a2 out 0 p2) (field-put! W10Fa4ExecPlan a3 out 0 p3)
+                (field-put! W10Fa4ExecPlan a4 out 0 p4) (field-put! W10Fa4ExecPlan a5 out 0 p5)
+                (field-put! W10Fa4ExecPlan a6 out 0 bv) (field-put! W10Fa4ExecPlan a7 out 0 hq)
+                (field-put! W10Fa4ExecPlan a8 out 0 hkv) (field-put! W10Fa4ExecPlan a9 out 0 sq)
+                (field-put! W10Fa4ExecPlan a10 out 0 sk) (field-put! W10Fa4ExecPlan a11 out 0 sb)
+                (field-put! W10Fa4ExecPlan a12 out 0 cau))
+              (progn
+                (field-put! W10Fa4ExecPlan a0 out 0 p3) (field-put! W10Fa4ExecPlan a1 out 0 p4)
+                (field-put! W10Fa4ExecPlan a2 out 0 p5) (field-put! W10Fa4ExecPlan a3 out 0 bv)
+                (field-put! W10Fa4ExecPlan a4 out 0 hq) (field-put! W10Fa4ExecPlan a5 out 0 hkv)
+                (field-put! W10Fa4ExecPlan a6 out 0 sq) (field-put! W10Fa4ExecPlan a7 out 0 sk)
+                (field-put! W10Fa4ExecPlan a8 out 0 sb) (field-put! W10Fa4ExecPlan a9 out 0 cau)
+                (field-put! W10Fa4ExecPlan a10 out 0 0) (field-put! W10Fa4ExecPlan a11 out 0 0)
+                (field-put! W10Fa4ExecPlan a12 out 0 0)))
+            (return 1)))
+        (if (and (= mode 1) (or (= var 1) (= var 2) (= var 3)))
+          (let ((cg2 i64 (if (= var 1) 1 0)))
+            (field-put! W10Fa4ExecPlan fn_idx out 0 (if (!= cg2 0) 10 (if (= var 2) 5 4)))
+            (field-put! W10Fa4ExecPlan is_cg2 out 0 cg2)
+            (field-put! W10Fa4ExecPlan tag_idx out 0 (if (!= cg2 0) 2 3))
+            (field-put! W10Fa4ExecPlan cnt_mask out 0
+                        (if (!= cg2 0) 34 (if (= var 2) 10 2)))
+            (field-put! W10Fa4ExecPlan n_tm out 0 3)
+            (field-put! W10Fa4ExecPlan n_args out 0 (if (!= cg2 0) 13 10))
+            (if (!= cg2 0)
+              (progn
+                (field-put! W10Fa4ExecPlan a0 out 0 p0) (field-put! W10Fa4ExecPlan a1 out 0 p1)
+                (field-put! W10Fa4ExecPlan a2 out 0 p2) (field-put! W10Fa4ExecPlan a3 out 0 p3)
+                (field-put! W10Fa4ExecPlan a4 out 0 p4) (field-put! W10Fa4ExecPlan a5 out 0 bv)
+                (field-put! W10Fa4ExecPlan a6 out 0 hq) (field-put! W10Fa4ExecPlan a7 out 0 hkv)
+                (field-put! W10Fa4ExecPlan a8 out 0 sq) (field-put! W10Fa4ExecPlan a9 out 0 sk)
+                (field-put! W10Fa4ExecPlan a10 out 0 sb) (field-put! W10Fa4ExecPlan a11 out 0 vsb)
+                (field-put! W10Fa4ExecPlan a12 out 0 cau))
+              (progn
+                (field-put! W10Fa4ExecPlan a0 out 0 p3) (field-put! W10Fa4ExecPlan a1 out 0 p4)
+                (field-put! W10Fa4ExecPlan a2 out 0 bv) (field-put! W10Fa4ExecPlan a3 out 0 hq)
+                (field-put! W10Fa4ExecPlan a4 out 0 hkv) (field-put! W10Fa4ExecPlan a5 out 0 sq)
+                (field-put! W10Fa4ExecPlan a6 out 0 sk) (field-put! W10Fa4ExecPlan a7 out 0 sb)
+                (field-put! W10Fa4ExecPlan a8 out 0 vsb) (field-put! W10Fa4ExecPlan a9 out 0 cau)
+                (field-put! W10Fa4ExecPlan a10 out 0 0) (field-put! W10Fa4ExecPlan a11 out 0 0)
+                (field-put! W10Fa4ExecPlan a12 out 0 0)))
+            (return 1)))
+        (if (and (= mode 2) (= var 4))
+          (progn
+            (field-put! W10Fa4ExecPlan fn_idx out 0 (+ 6 bshd))
+            (field-put! W10Fa4ExecPlan is_cg2 out 0 0)
+            (field-put! W10Fa4ExecPlan tag_idx out 0 4)
+            (field-put! W10Fa4ExecPlan cnt_mask out 0 4)
+            (field-put! W10Fa4ExecPlan n_tm out 0 5)
+            (field-put! W10Fa4ExecPlan n_args out 0 11)
+            (field-put! W10Fa4ExecPlan a0 out 0 p4) (field-put! W10Fa4ExecPlan a1 out 0 p5)
+            (field-put! W10Fa4ExecPlan a2 out 0 p7) (field-put! W10Fa4ExecPlan a3 out 0 p8)
+            (field-put! W10Fa4ExecPlan a4 out 0 bv) (field-put! W10Fa4ExecPlan a5 out 0 hq)
+            (field-put! W10Fa4ExecPlan a6 out 0 hkv) (field-put! W10Fa4ExecPlan a7 out 0 sq)
+            (field-put! W10Fa4ExecPlan a8 out 0 sk) (field-put! W10Fa4ExecPlan a9 out 0 sb)
+            (field-put! W10Fa4ExecPlan a10 out 0 cau)
+            (field-put! W10Fa4ExecPlan a11 out 0 0) (field-put! W10Fa4ExecPlan a12 out 0 0)
+            (return 1)))
+        (return 0)))))
 
 ;; Group B1: ext/ml/rt_cuda_flash_attn.h verb classification and shape parsing leaves (2 exports).
 (def xa-w10-fl-fa-a-src ()

@@ -1907,6 +1907,7 @@
         ("W2G FFI/MoE/Pretrain/AWQ freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "ffi/host_leaves" "m18_w2g_ffi_moe_awq_fs_test" ok)
         ("W7 DLPack/FeatPrep/Interact freestanding Typed Alien-S leaves (Gates 1-4, Valgrind, UBSan)" "runtime_leaves" "m18_w7_dlpack_feat_fs_test" ok)
         ("W10 Hopper/Flash/MLA freestanding Typed Alien-S leaves (Gates 1-4, Valgrind, UBSan)" "ffi/cuda_leaves" "m18_w10_hopper_flash_fs_test" "PASS: M18_W10_HOPPER_FLASH_FS_OK")
+        ("BD10 PagedAttn+FA4 ABI" "ffi/cuda_leaves" "m18_bd10_paged_fa4_abi_test" "PASS: M18_BD10_PAGED_FA4_ABI_OK")
         ("W11 CUDA Optim/ETBE/Dist/FP8/KV/Graph freestanding Typed Alien-S leaves (Gates 1-4, Valgrind, UBSan)" "ffi/cuda_leaves" "m18_w11_cuda_dist_graph_fs_test" "PASS: M18_W11_CUDA_DIST_GRAPH_FS_OK")
         ("W2E Video DiT + Jagged Attn + DeltaNet freestanding Typed Alien-S leaves" "ffi/host_leaves" "m18_w2e_video_jagged_deltanet_fs_test" ok)
         ("W2F NVFP4 + TTS + FLUX + ViT-Fused + Quant-Suite freestanding Typed Alien-S leaves" "ffi/host_leaves" "m18_w2f_nvfp4_tts_flux_fs_test" ok)
