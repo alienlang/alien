@@ -268,7 +268,7 @@
         (return 0)))
 
     ;; Encodes exact 24-bit flags word for alien_fp8_post_epilogue.
-    (def fp8_as_post_epi_flags ((req (slice u8))) -> i64
+    (def- fp8_as_post_epi_flags ((req (slice u8))) -> i64
       (if (< (len req) 112) (return 0))
       (let* ((in_dt i64 (bit-and (field-get Fp8PostReq in_dt req 0) 7))
              (d_dt i64 (bit-and (field-get Fp8PostReq d_dt req 0) 7))
@@ -289,7 +289,46 @@
         (if (!= (bit-and rcb 1) 0) (set! fl (bit-or fl 2097152)))
         (if (!= (bit-and rcb 2) 0) (set! fl (bit-or fl 4194304)))
         (if (!= (field-get Fp8PostReq write_d req 0) 0) (set! fl (bit-or fl 8388608)))
-        (return fl)))))
+        (return fl)))
+
+    ;; Builds the post-epilogue flags directly from the 160-byte public GEMM descriptor.
+    ;; Control bits 0..4: bias, alpha/beta, write D, amax D, row amax D.
+    (def fp8_as_post_desc_flags ((desc (slice u8)) (in_dt i64) (epi i64) (control i64)) -> i64
+      (if (or (slice-null? desc) (< (len desc) 160)) (return -1))
+      (local-buf req 112)
+      (field-put! Fp8PostReq in_dt req 0 in_dt)
+      (field-put! Fp8PostReq d_dt req 0 (load-u32 desc 40))
+      (field-put! Fp8PostReq bias_dt req 0 (load-u32 desc 44))
+      (field-put! Fp8PostReq post_epi req 0 epi)
+      (field-put! Fp8PostReq scale_mode req 0 (load-u32 desc 52))
+      (field-put! Fp8PostReq apply_bias req 0 (bit-and control 1))
+      (field-put! Fp8PostReq apply_ab req 0 (bit-and control 2))
+      (field-put! Fp8PostReq write_d req 0 (bit-and control 4))
+      (field-put! Fp8PostReq has_sca req 0 (load-u64 desc 112))
+      (field-put! Fp8PostReq has_scb req 0 (load-u64 desc 120))
+      (field-put! Fp8PostReq has_scc req 0 (load-u64 desc 128))
+      (field-put! Fp8PostReq has_scd req 0 (load-u64 desc 136))
+      (field-put! Fp8PostReq do_amax req 0
+                 (if (and (!= (bit-and control 8) 0) (!= (load-u64 desc 144) 0)) 1 0))
+      (field-put! Fp8PostReq do_ramax_c_beta req 0
+                 (bit-or (if (and (!= (bit-and control 16) 0) (!= (load-u64 desc 152) 0)) 1 0)
+                         (if (and (!= (load-u64 desc 88) 0) (!= (bit-and (load-u32 desc 64) 2147483647) 0)) 2 0)))
+      (return (call-leaf fp8_as_post_epi_flags req)))
+
+    ;; Packs the post kernel's CUDA arguments as 15 eight-byte words; f32 and flags use the low half.
+    (def fp8_as_post_args ((desc (slice u8)) (src i64) (flags i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? desc) (slice-null? out) (< (len desc) 160) (< (len out) 120)) (return 0))
+      (put-u64! out 0 src)
+      (let ((i i64 8))
+        (while (<= i 72)
+          (put-u64! out i (load-u64 desc (+ i 80)))
+          (set! i (+ i 8))))
+      (put-u64! out 80 (load-u64 desc 0))
+      (put-u64! out 88 (load-u64 desc 8))
+      (put-u64! out 96 (bit-and flags 4294967295))
+      (put-u64! out 104 (load-u32 desc 60))
+      (put-u64! out 112 (load-u32 desc 64))
+      (return 1))))
 
 ;; Full FP8 GEMM validation, aliasing, overflow-checked scratch sizing, path & cache-key planner.
 (def xa-fp8-plan-src ()

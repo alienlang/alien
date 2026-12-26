@@ -126,7 +126,7 @@ typedef struct {
     uint64_t cache_hits, cache_misses;
 } RtFp8LtEngine;
 
-/* Pinned flat layouts matching Fp8Key / Fp8CacheMeta / Fp8Aux* / Fp8PostReq / Fp8Plan* / Fp8TunePlan. */
+/* Pinned flat layouts matching Fp8Key / Fp8CacheMeta / Fp8Aux* / Fp8Plan* / Fp8TunePlan. */
 typedef struct {
     int64_t stride, used_off, key_off, cap, slot_idx, is_hit;
     RtFp8CacheKey key;
@@ -134,10 +134,6 @@ typedef struct {
 } RtFp8CacheMeta;
 typedef struct { int64_t op, d0, d1, d2, p0, p1, p2, flags; } RtFp8AuxReq;
 typedef struct { int64_t gx, gy, use_vec, bx, by; } RtFp8AuxOut;
-typedef struct {
-    int64_t in_dt, d_dt, bias_dt, post_epi, scale_mode, apply_bias, apply_ab, write_d;
-    int64_t has_sca, has_scb, has_scc, has_scd, do_amax, do_ramax_c_beta;
-} RtFp8PostReq;
 typedef struct {
     int64_t m, n, k, trans_a, trans_b, a_dt, b_dt, d_dt, bias_dt, epilogue, scale_mode, fast_accum;
     int64_t alpha_u32, beta_u32, a_ptr, b_ptr, c_ptr, d_ptr, bias_ptr;
@@ -185,7 +181,7 @@ _Static_assert(sizeof(RtFp8Attempt) == 8 && offsetof(RtFp8Attempt, flags) == 4 &
 #define S(f, v) O(RtFp8PoolState, f, v)
 #define G(f, v) O(RtFp8GemmDesc, f, v)
 _Static_assert(RT_FP8_CUDA_R_8F_E4M3==28 && RT_FP8_CUDA_R_8F_E5M2==29 && RT_FP8_DESC_A_SCALE_POINTER==17 && RT_FP8_DESC_B_SCALE_POINTER==18 && RT_FP8_DESC_C_SCALE_POINTER==19 && RT_FP8_DESC_D_SCALE_POINTER==20 && RT_FP8_DESC_AMAX_D_POINTER==21 && RT_FP8_DESC_FAST_ACCUM==25 && RT_FP8_DESC_BIAS_DATA_TYPE==26 && RT_FP8_DESC_A_SCALE_MODE==31 && RT_FP8_DESC_B_SCALE_MODE==32 && RT_FP8_LT_SCALE_SCALAR_32F==0 && RT_FP8_LT_HEURISTIC_MAX==64 && RT_MAX_CGRAPHS==258 && RT_FP8_LT_MAX_STREAMS==32 && RT_FP8_LT_MAX_EXT_GRAPHS==16 && RT_FP8_LT_GRAPH_RESERVES==4 && RT_FP8_LT_OUTER_VEC_VER==120900u, "RtFp8 enums/constants ABI");
-_Static_assert(sizeof(RtFp8CacheKey)==52 && K(m,0) && K(n,4) && K(k,8) && K(a_cu_dt,12) && K(b_cu_dt,16) && K(c_cu_dt,20) && K(d_cu_dt,24) && K(bias_cu_dt,28) && K(lt_epilogue,32) && K(lt_scale_mode,36) && K(fast_accum,40) && K(has_a_sc,44) && K(has_b_sc,45) && K(has_c_sc,46) && K(has_d_sc,47) && K(has_amax_d,48) && K(has_bias,49) && sizeof(RtFp8CacheMeta)==104 && O(RtFp8CacheMeta,key,48) && sizeof(RtFp8AuxReq)==64 && sizeof(RtFp8AuxOut)==40 && O(RtFp8AuxOut,bx,24) && O(RtFp8AuxOut,by,32) && sizeof(RtFp8PostReq)==112 && sizeof(RtFp8TunePlan)==64 && sizeof(RtFp8TopK)==32, "RtFp8CacheKey/meta ABI");
+_Static_assert(sizeof(RtFp8CacheKey)==52 && K(m,0) && K(n,4) && K(k,8) && K(a_cu_dt,12) && K(b_cu_dt,16) && K(c_cu_dt,20) && K(d_cu_dt,24) && K(bias_cu_dt,28) && K(lt_epilogue,32) && K(lt_scale_mode,36) && K(fast_accum,40) && K(has_a_sc,44) && K(has_b_sc,45) && K(has_c_sc,46) && K(has_d_sc,47) && K(has_amax_d,48) && K(has_bias,49) && sizeof(RtFp8CacheMeta)==104 && O(RtFp8CacheMeta,key,48) && sizeof(RtFp8AuxReq)==64 && sizeof(RtFp8AuxOut)==40 && O(RtFp8AuxOut,bx,24) && O(RtFp8AuxOut,by,32) && sizeof(RtFp8TunePlan)==64 && sizeof(RtFp8TopK)==32, "RtFp8CacheKey/meta ABI");
 _Static_assert(sizeof(RtFp8PlanReq)==208 && Q(m,0) && Q(n,8) && Q(k,16) && Q(trans_a,24) && Q(trans_b,32) && Q(a_dt,40) && Q(b_dt,48) && Q(d_dt,56) && Q(bias_dt,64) && Q(epilogue,72) && Q(scale_mode,80) && Q(fast_accum,88) && Q(alpha_u32,96) && Q(beta_u32,104) && Q(a_ptr,112) && Q(b_ptr,120) && Q(c_ptr,128) && Q(d_ptr,136) && Q(bias_ptr,144) && Q(scale_a_ptr,152) && Q(scale_b_ptr,160) && Q(scale_c_ptr,168) && Q(scale_d_ptr,176) && Q(amax_d_ptr,184) && Q(row_amax_d_ptr,192) && Q(eng_flags,200) && sizeof(RtFp8PlanOut)==368 && P(tr_a_bytes,48) && P(tr_b_bytes,56) && P(scr_direct,64) && P(acc_bytes,72) && P(a_f32_bytes,80) && P(b_f32_bytes,88) && P(scr_hw_f32,96) && P(scr_fallback,104) && P(ovf_flags,112) && P(ck_direct,208) && P(ck_hw_f32,260) && P(ck_f32,312), "RtFp8PlanReq/Out ABI");
 _Static_assert(sizeof(RtFp8StreamSlot)==32 && O(RtFp8StreamSlot,stream,0) && O(RtFp8StreamSlot,workspace,8) && O(RtFp8StreamSlot,scratch,16) && O(RtFp8StreamSlot,sc_bytes,24) && sizeof(RtFp8ExtGraphWs)==32 && O(RtFp8ExtGraphWs,capture_id,0) && O(RtFp8ExtGraphWs,workspace,8) && O(RtFp8ExtGraphWs,scratch,16) && O(RtFp8ExtGraphWs,sc_bytes,24) && sizeof(RtFp8PoolState)==7864 && S(streams,0) && S(ext_graph_ws,1024) && S(graph_ws,1536) && S(graph_scratch,3600) && S(graph_sc_bytes,5664) && S(spare_graph_ws,7728) && S(spare_graph_scratch,7760) && S(spare_sc_bytes,7792) && S(plan_scratch,7824) && S(plan_sc_bytes,7832) && S(n_streams,7840) && S(n_ext_graph_ws,7844) && S(n_spare_graph_ws,7848) && S(n_spare_graph_scratch,7852) && S(has_external_capture,7856), "RtFp8PoolState ABI");
 _Static_assert(sizeof(RtFp8GemmDesc)==160 && G(m,0) && G(n,8) && G(k,16) && G(trans_a,24) && G(trans_b,28) && G(a_dtype,32) && G(b_dtype,36) && G(d_dtype,40) && G(bias_dtype,44) && G(epilogue,48) && G(scale_mode,52) && G(fast_accum,56) && G(alpha,60) && G(beta,64) && G(a_ptr,72) && G(b_ptr,80) && G(c_ptr,88) && G(d_ptr,96) && G(bias_ptr,104) && G(scale_a_ptr,112) && G(scale_b_ptr,120) && G(scale_c_ptr,128) && G(scale_d_ptr,136) && G(amax_d_ptr,144) && G(row_amax_d_ptr,152), "RtFp8GemmDesc ABI");
@@ -226,7 +222,8 @@ extern int64_t w8a_fp8_tune_h2h_step(int64_t, int64_t, int64_t, int64_t, int64_t
 extern int64_t w8a_fp8_path_plan(F8_R, int64_t, int64_t, F8_W), fp8_as_dtype_info(int64_t), fp8_as_epi_info(int64_t);
 extern int64_t fp8_as_qgemm_valid(int64_t, int64_t, int64_t), fp8_as_scratch_cap(int64_t);
 extern int64_t fp8_as_find_u64(F8_R, int64_t, int64_t, int64_t), fp8_as_cache_lookup(F8_R, F8_W, F8_W);
-extern int64_t fp8_as_aux_grid(F8_R, F8_W), fp8_as_post_epi_flags(F8_R), fp8_as_plan_gemm(F8_R, F8_W);
+extern int64_t fp8_as_aux_grid(F8_R, F8_W), fp8_as_plan_gemm(F8_R, F8_W);
+extern int64_t fp8_as_post_desc_flags(F8_R, int64_t, int64_t, int64_t), fp8_as_post_args(F8_R, int64_t, int64_t, F8_W);
 extern int64_t fp8_as_tune_plan(int64_t, int64_t, int64_t, int64_t, F8_W);
 extern int64_t fp8_as_topk_insert(F8_W, int64_t, int64_t, int64_t), fp8_as_top4_ensure(F8_W, int64_t, int64_t);
 extern int64_t fp8_as_median3_u32(int64_t, int64_t, int64_t), fp8_as_sort4_u32(F8_W);
@@ -777,8 +774,7 @@ static inline bool rt_fp8_launch_swiglu_bf16(RtState *st, RtFp8LtEngine *eng, CU
 }
 
 static inline bool rt_fp8_launch_post_flags(RtState *st, RtFp8LtEngine *eng, CUstream stream, CUdeviceptr in_p,
-                                            const RtFp8GemmDesc *desc, uint32_t flags, bool do_amax_d, char *ec,
-                                            char *eb, size_t ez) {
+    const RtFp8GemmDesc *desc, uint32_t flags, bool do_amax_d, char *ec, char *eb, size_t ez) {
     if (do_amax_d && desc->amax_d_ptr) {
         if (!eng->fn_memset_d32_async) {
             rt_cgraph_mark_failed(st);
@@ -790,25 +786,22 @@ static inline bool rt_fp8_launch_post_flags(RtState *st, RtFp8LtEngine *eng, CUs
             return rt_op_errf(ec, eb, ez, "ERR_CUDA", "cuMemsetD32Async(amax_d) failed: CUresult=%d", (int)mr);
         }
     }
-    RtFp8GemmDesc d = *desc;
-    void *args[] = {&in_p, &d.c_ptr, &d.d_ptr, &d.bias_ptr, &d.scale_a_ptr, &d.scale_b_ptr, &d.scale_c_ptr,
-                    &d.scale_d_ptr, &d.amax_d_ptr, &d.row_amax_d_ptr, &d.m, &d.n, &flags, &d.alpha, &d.beta};
-    RtFp8AuxReq rq = {.op = 6, .d0 = d.m};
-    return rt_fp8_aux(st, eng->fn_post_epilogue, stream, rq, args, "alien_fp8_post_epilogue", ec, eb, ez);
+    uint64_t vals[15];
+    if (!fp8_as_post_args(F8_IN(*desc), (int64_t)in_p, flags, F8_IO(vals)))
+        return rt_fp8_set_err(ec, eb, ez, "BAD_ARGS", "invalid FP8 post epilogue descriptor");
+    void *args[15];
+    for (size_t i = 0; i < 15; ++i) args[i] = &vals[i];
+    return rt_fp8_aux(st, eng->fn_post_epilogue, stream, (RtFp8AuxReq){.op = 6, .d0 = desc->m}, args,
+                      "alien_fp8_post_epilogue", ec, eb, ez);
 }
 
 static inline bool rt_fp8_launch_post_epilogue(RtState *st, RtFp8LtEngine *eng, CUstream stream, CUdeviceptr in_p,
-                                               RtFp8Dtype in_dt, const RtFp8GemmDesc *desc, bool apply_bias,
-                                               bool apply_ab, bool write_d, RtFp8Epilogue post_epi, bool do_amax_d,
-                                               bool do_row_amax_d, char *ec, char *eb, size_t ez) {
-    RtFp8PostReq rq = {(int64_t)in_dt, (int64_t)desc->d_dtype, (int64_t)desc->bias_dtype, (int64_t)post_epi,
-                       (int64_t)desc->scale_mode, apply_bias ? 1 : 0, apply_ab ? 1 : 0, write_d ? 1 : 0,
-                       desc->scale_a_ptr ? 1 : 0, desc->scale_b_ptr ? 1 : 0, desc->scale_c_ptr ? 1 : 0,
-                       desc->scale_d_ptr ? 1 : 0, (do_amax_d && desc->amax_d_ptr) ? 1 : 0,
-                       ((do_row_amax_d && desc->row_amax_d_ptr) ? 1 : 0) |
-                           ((desc->c_ptr && desc->beta != 0.0f) ? 2 : 0)};
-    uint32_t flags = (uint32_t)fp8_as_post_epi_flags(F8_IN(rq));
-    return rt_fp8_launch_post_flags(st, eng, stream, in_p, desc, flags, do_amax_d, ec, eb, ez);
+    RtFp8Dtype in_dt, const RtFp8GemmDesc *desc, bool apply_bias, bool apply_ab, bool write_d,
+    RtFp8Epilogue post_epi, bool do_amax_d, bool do_row_amax_d, char *ec, char *eb, size_t ez) {
+    int opt = apply_bias | (apply_ab << 1) | (write_d << 2) | (do_amax_d << 3) | (do_row_amax_d << 4);
+    int64_t fl = fp8_as_post_desc_flags((const uint8_t *)desc, desc ? (int64_t)sizeof(*desc) : 0, in_dt, post_epi, opt);
+    if (fl < 0) return rt_fp8_set_err(ec, eb, ez, "BAD_ARGS", "invalid FP8 post epilogue descriptor");
+    return rt_fp8_launch_post_flags(st, eng, stream, in_p, desc, (uint32_t)fl, do_amax_d, ec, eb, ez);
 }
 
 /* Bound once per search. Timed candidates write only to the temporary D, never the caller's C/D. */
