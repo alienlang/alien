@@ -215,37 +215,66 @@
     (cons (xa-r4a-r3 241205248 2 22 c-v)) (cons (xa-r4a-r3 1314947072 3 22 c-v))))
 
 ;; Emit the 16-pixel `smlal`/`smlal2` + shift/narrow/store body of `rt_r4_macc_u8_hw` for one `ld3`/`ld4` loop `lhead`.
+;; Issues `ld3`/`ld4` before `v-mov` and uses distinct `uxtl` temp pairs (`v21/22`, `v27/28`, `v29/30`) to eliminate WAW stalls.
 (def- xa-r4a-macc-rgb-loop (acc lhead ld-ins)
-  (let ((a0 (->> acc
-              (xa-cl2 'lbl lhead)
-              (xa-rev-prepend '((v-mov 0 5) (v-mov 1 5) (v-mov 2 5) (v-mov 3 5)))
-              (cons ld-ins))))
-    (->> (xa-r4a-macc-acc-ch (xa-r4a-macc-acc-ch (xa-r4a-macc-acc-ch a0 16 23) 17 24) 18 25)
-      (cons (xa-r4a-r3 1319126016 0 0 6)) (cons (xa-r4a-r3 1319126016 1 1 6))
-      (cons (xa-r4a-r3 1319126016 2 2 6)) (cons (xa-r4a-r3 1319126016 3 3 6))
-      (cons (xa-r4a-r2 241256448 0 0)) (cons (xa-r4a-r2 1314998272 0 1))
-      (cons (xa-r4a-r2 241256448 2 2)) (cons (xa-r4a-r2 1314998272 2 3))
-      (cons (xa-r4a-r2 773924864 0 0)) (cons (xa-r4a-r2 1847666688 0 2))
-      (cons (xa-r4a-r2 1015088128 0 0))
-      (cons '(sub-i 3 3 16)) (xa-cl3 'cbnz 3 lhead) (cons '(b ".Lr4m_done")))))
-
-;; Accumulate one 16-byte channel `src-v` multiplied by broadcasted unsigned `u16` coeff `c-v` into `v0.8h`, `v1.8h`.
-(def- xa-r4a-macc-acc-u16 (acc src-v c-v)
   (->> acc
-    (cons (xa-r4a-r2 789095424 21 src-v)) (cons (xa-r4a-r2 1862837248 22 src-v))
-    (xa-cl5 'v-mla 'h8 0 21 c-v) (xa-cl5 'v-mla 'h8 1 22 c-v)))
+    (xa-cl2 'lbl lhead) (cons ld-ins)
+    (xa-cl3 'v-mov 0 5) (xa-cl3 'v-mov 1 5) (xa-cl3 'v-mov 2 5) (xa-cl3 'v-mov 3 5)
+    (cons (xa-r4a-r2 789095424 21 16)) (cons (xa-r4a-r2 1862837248 22 16))
+    (cons (xa-r4a-r2 789095424 27 17)) (cons (xa-r4a-r2 1862837248 28 17))
+    (cons (xa-r4a-r2 789095424 29 18)) (cons (xa-r4a-r2 1862837248 30 18))
+    (cons (xa-r4a-r3 241205248 0 21 23)) (cons (xa-r4a-r3 1314947072 1 21 23))
+    (cons (xa-r4a-r3 241205248 2 22 23)) (cons (xa-r4a-r3 1314947072 3 22 23))
+    (cons (xa-r4a-r3 241205248 0 27 24)) (cons (xa-r4a-r3 1314947072 1 27 24))
+    (cons (xa-r4a-r3 241205248 2 28 24)) (cons (xa-r4a-r3 1314947072 3 28 24))
+    (cons (xa-r4a-r3 241205248 0 29 25)) (cons (xa-r4a-r3 1314947072 1 29 25))
+    (cons (xa-r4a-r3 241205248 2 30 25)) (cons (xa-r4a-r3 1314947072 3 30 25))
+    (cons (xa-r4a-r3 1319126016 0 0 6)) (cons (xa-r4a-r3 1319126016 1 1 6))
+    (cons (xa-r4a-r3 1319126016 2 2 6)) (cons (xa-r4a-r3 1319126016 3 3 6))
+    (cons (xa-r4a-r2 241256448 0 0)) (cons (xa-r4a-r2 1314998272 0 1))
+    (cons (xa-r4a-r2 241256448 2 2)) (cons (xa-r4a-r2 1314998272 2 3))
+    (cons (xa-r4a-r2 773924864 0 0)) (cons (xa-r4a-r2 1847666688 0 2))
+    (cons (xa-r4a-r2 1015088128 0 0))
+    (xa-cl4 'sub-i 3 3 16) (xa-cl3 'cbnz 3 lhead) (xa-cl2 'b ".Lr4m_done")))
 
-;; Emit the 16-pixel exact `u16` (`mla.8h` + `ushl.8h` + `uqxtn/uqxtn2`) loop body for non-negative color matrices.
-(def- xa-r4a-macc-u16-loop (acc lhead ld-ins)
-  (let ((a0 (->> acc
-              (xa-cl2 'lbl lhead)
-              (xa-rev-prepend '((v-mov 0 20) (v-mov 1 20)))
-              (cons ld-ins))))
-    (->> (xa-r4a-macc-acc-u16 (xa-r4a-macc-acc-u16 (xa-r4a-macc-acc-u16 a0 16 23) 17 24) 18 25)
+;; Accumulate one paired 32-pixel u8 channel `(s0, s1)` with unsigned `u16` coeff `c-v` into `(v0,v1)` and `(v2,v3)`.
+(def- xa-r4a-macc-u16-ch2 (acc s0 s1 c-v)
+  (->> acc
+    (cons (xa-r4a-r2 789095424 21 s0)) (cons (xa-r4a-r2 1862837248 22 s0))
+    (cons (xa-r4a-r2 789095424 27 s1)) (cons (xa-r4a-r2 1862837248 28 s1))
+    (xa-cl5 'v-mla 'h8 0 21 c-v) (xa-cl5 'v-mla 'h8 1 22 c-v)
+    (xa-cl5 'v-mla 'h8 2 27 c-v) (xa-cl5 'v-mla 'h8 3 28 c-v)))
+
+;; Emit 2x-unrolled 32-pixel exact `u16` (`mla.8h` + `ushl.8h` + `uqxtn/uqxtn2` + paired post-index `stp q0,q2,#32`)
+;; loop body + 16-pixel tail for non-negative color matrices (`ld-base` = `ld3` or `ld4`).
+(def- xa-r4a-macc-u16-loop (acc lhead ld-base)
+  (let* ((l32 (cat lhead "_32"))
+         (l16 (cat lhead "_16"))
+         (a0 (->> acc
+               (xa-cl2 'lbl lhead) (xa-cl3 'cmp-i 3 32) (xa-cl3 'bcond "lo" l16)
+               (xa-cl4 'subs-i 3 3 32) (xa-cl2 'lbl l32)
+               (cons (xa-r4a-r2 ld-base 16 9)) (cons (xa-r4a-r2 ld-base 4 9))
+               (xa-cl3 'v-mov 0 20) (xa-cl3 'v-mov 1 20) (xa-cl3 'v-mov 2 20) (xa-cl3 'v-mov 3 20))))
+    (->> (xa-r4a-macc-u16-ch2 (xa-r4a-macc-u16-ch2 (xa-r4a-macc-u16-ch2 a0 16 4 23) 17 5 24) 18 6 25)
+      (cons (xa-r4a-r3 1851802624 0 0 26)) (cons (xa-r4a-r3 1851802624 1 1 26))
+      (cons (xa-r4a-r3 1851802624 2 2 26)) (cons (xa-r4a-r3 1851802624 3 3 26))
+      (cons (xa-r4a-r2 773933056 0 0)) (cons (xa-r4a-r2 1847674880 0 1))
+      (cons (xa-r4a-r2 773933056 2 2)) (cons (xa-r4a-r2 1847674880 2 3))
+      (cons (xa-r4a-pq-post nil 0 2 0 2))
+      (xa-cl4 'subs-i 3 3 32) (xa-cl3 'bcond "hs" l32)
+      (xa-cl4 'adds-i 3 3 32) (xa-cl3 'bcond "eq" ".Lr4m_done")
+      (xa-cl2 'lbl l16) (cons (xa-r4a-r2 ld-base 16 9))
+      (xa-cl3 'v-mov 0 20) (xa-cl3 'v-mov 1 20)
+      (cons (xa-r4a-r2 789095424 21 16)) (cons (xa-r4a-r2 1862837248 22 16))
+      (cons (xa-r4a-r2 789095424 27 17)) (cons (xa-r4a-r2 1862837248 28 17))
+      (cons (xa-r4a-r2 789095424 29 18)) (cons (xa-r4a-r2 1862837248 30 18))
+      (xa-cl5 'v-mla 'h8 0 21 23) (xa-cl5 'v-mla 'h8 1 22 23)
+      (xa-cl5 'v-mla 'h8 0 27 24) (xa-cl5 'v-mla 'h8 1 28 24)
+      (xa-cl5 'v-mla 'h8 0 29 25) (xa-cl5 'v-mla 'h8 1 30 25)
       (cons (xa-r4a-r3 1851802624 0 0 26)) (cons (xa-r4a-r3 1851802624 1 1 26))
       (cons (xa-r4a-r2 773933056 0 0)) (cons (xa-r4a-r2 1847674880 0 1))
       (cons (xa-r4a-r2 1015088128 0 0))
-      (cons '(sub-i 3 3 16)) (xa-cl3 'cbnz 3 lhead) (cons '(b ".Lr4m_done")))))
+      (xa-cl4 'sub-i 3 3 16) (xa-cl3 'cbnz 3 l16) (xa-cl2 'b ".Lr4m_done"))))
 
 ;; Emit single-pass packed RGB24 (`ld3`) & RGBA (`ld4`) 3-lane NEON fast path for `rt_r4_macc_u8_hw`:
 ;; uses exact 16-bit `mla.8h` (20 insns/16px) when non-negative & `bias + 255*(c0+c1+c2) <= 65535`, else `smlal`/`smlal2`.
@@ -296,8 +325,8 @@
                       (cbnz 15 ".Lr4m_s16")))
                     (cons (xa-r4a-r2 1308756992 20 5)) (cons (xa-r4a-r2 1308756992 26 6))
                     (cons '(cmp-i 10 4)) (cons '(bcond "eq" ".Lr4m_u16_4"))))
-             (a0u1 (xa-r4a-macc-u16-loop a0u ".Lr4m_u16_3" (xa-r4a-r2 1289699328 16 9)))
-             (a0u2 (xa-r4a-macc-u16-loop a0u1 ".Lr4m_u16_4" (xa-r4a-r2 1289682944 16 9)))
+             (a0u1 (xa-r4a-macc-u16-loop a0u ".Lr4m_u16_3" 1289699328))
+             (a0u2 (xa-r4a-macc-u16-loop a0u1 ".Lr4m_u16_4" 1289682944))
              (a1 (->> a0u2 (cons '(lbl ".Lr4m_s16")) (cons '(cmp-i 10 4)) (cons '(bcond "eq" ".Lr4m_rlp4"))))
              (a2 (xa-r4a-macc-rgb-loop a1 ".Lr4m_rlp3" (xa-r4a-r2 1289699328 16 9)))
              (a3 (xa-r4a-macc-rgb-loop a2 ".Lr4m_rlp4" (xa-r4a-r2 1289682944 16 9))))
@@ -366,9 +395,16 @@
                  (xa-rev-prepend '((add-i 12 12 1) (b ".Lr4rh_t") (lbl ".Lr4rh_fin"))))
                (->> a0
                  (xa-rev-prepend '((v-movi0 4) (v-movi0 5)
-                   (lbl ".Lr4rh_t2") (add-i 14 12 1) (cmp-r 14 13) (bcond "hs" ".Lr4rh_t")))
-                 (xa-r4a-rh-tap 12 2 3 0 1)
-                 (xa-r4a-rh-tap 14 6 7 4 5)
+                   (lbl ".Lr4rh_t2") (add-i 14 12 1) (cmp-r 14 13) (bcond "hs" ".Lr4rh_t")
+                   (add-r-lsl 11 2 12 3) (ldp-off 15 16 11 0)
+                   (add-r-lsl 11 3 12 3) (ldp-off 14 11 11 0)
+                   (add-r-lsl 15 1 15 2) (add-r-lsl 16 1 16 2)))
+                 (cons (xa-r4a-r2 3175088128 2 15)) (cons (xa-r4a-r2 3175088128 6 16))
+                 (cons (xa-r4a-r2 1308888064 3 14)) (cons (xa-r4a-r2 1308888064 7 11))
+                 (cons (xa-r4a-r2 789095424 2 2)) (cons (xa-r4a-r2 789095424 6 6))
+                 (cons (xa-r4a-r2 789619712 2 2)) (cons (xa-r4a-r2 789619712 6 6))
+                 (cons (xa-r4a-r3 245399552 0 2 3)) (cons (xa-r4a-r3 1319141376 1 2 3))
+                 (cons (xa-r4a-r3 245399552 4 6 7)) (cons (xa-r4a-r3 1319141376 5 6 7))
                  (xa-rev-prepend '((add-i 12 12 2) (b ".Lr4rh_t2") (lbl ".Lr4rh_t") (cmp-r 12 13) (bcond "hs" ".Lr4rh_fin")))
                  (xa-r4a-rh-tap 12 2 3 0 1)
                  (xa-rev-prepend '((lbl ".Lr4rh_fin") (v-add d2 0 0 4) (v-add d2 1 1 5) (cbnz 7 ".Lr4rh_sc")
@@ -413,9 +449,17 @@
                  (xa-rev-prepend '((add-i 12 12 1) (b ".Lr4rv_t") (lbl ".Lr4rv_fin"))))
                (->> a0
                  (xa-rev-prepend '((v-movi0 4) (v-movi0 5)
-                   (lbl ".Lr4rv_t2") (add-i 14 12 1) (cmp-r 14 13) (bcond "hs" ".Lr4rv_t")))
-                 (xa-r4a-rv-tap 12 2 3 0 1)
-                 (xa-r4a-rv-tap 14 6 7 4 5)
+                   (lbl ".Lr4rv_t2") (add-i 14 12 1) (cmp-r 14 13) (bcond "hs" ".Lr4rv_t")
+                   (add-r-lsl 14 3 12 3) (ldp-off 15 16 14 0)
+                   (sub-r 15 15 7) (sub-r 16 16 7)
+                   (mul 15 15 2) (mul 16 16 2)
+                   (add-r 15 15 11) (add-r 16 16 11)
+                   (add-r-lsl 15 1 15 2) (add-r-lsl 16 1 16 2)
+                   (ldr-q 2 15 0) (ldr-q 6 16 0)
+                   (add-r-lsl 14 4 12 3) (ldp-off 15 16 14 0)))
+                 (cons (xa-r4a-r2 1308888064 3 15)) (cons (xa-r4a-r2 1308888064 7 16))
+                 (cons (xa-r4a-r3 245399552 0 2 3)) (cons (xa-r4a-r3 1319141376 1 2 3))
+                 (cons (xa-r4a-r3 245399552 4 6 7)) (cons (xa-r4a-r3 1319141376 5 6 7))
                  (xa-rev-prepend '((add-i 12 12 2) (b ".Lr4rv_t2") (lbl ".Lr4rv_t") (cmp-r 12 13) (bcond "hs" ".Lr4rv_fin")))
                  (xa-r4a-rv-tap 12 2 3 0 1)
                  (xa-rev-prepend '((lbl ".Lr4rv_fin") (v-add d2 0 0 4) (v-add d2 1 1 5) (cbnz 8 ".Lr4rv_sc")
@@ -2051,3 +2095,272 @@
           (xa-be-a64-sw-parse-inv-split lbl (cdr xs) (fx+ k 1) (cons ins cur-acc) steps nsteps ex2-m))
          ((fx> nsteps 0) (list 'inv-split lbl (reverse steps)))
          (t nil))))))
+
+;;; ============================================================================
+;;; Post-Diet `-O2` GPR+FP+NEON Latency Scheduling, Adjacent Pairing &
+;;; Generalized `-Os` `l.memcpy` / `l.memset` Outlining
+;;; ============================================================================
+
+;; Classify a single 8B/16B load or store for post-schedule adjacent `ldp`/`stp` pairing:
+;; returns `(list kind is-ld rt base off sz)` or nil.
+(def- xa-be-a64-p3-padj-info (ins)
+  (let ((op (car ins)))
+    (case op
+      ((ldr-x ldur-x) (list 'x t (nth 1 ins) (nth 2 ins) (nth 3 ins) 8))
+      ((str-x stur-x) (list 'x nil (nth 1 ins) (nth 2 ins) (nth 3 ins) 8))
+      ((ldr-d ldur-d) (list 'd t (nth 1 ins) (nth 2 ins) (nth 3 ins) 8))
+      ((str-d stur-d) (list 'd nil (nth 1 ins) (nth 2 ins) (nth 3 ins) 8))
+      ((ldr-q ldur-q) (list 'q t (nth 1 ins) (nth 2 ins) (nth 3 ins) 16))
+      ((str-q stur-q) (list 'q nil (nth 1 ins) (nth 2 ins) (nth 3 ins) 16))
+      (else nil))))
+
+;; Try fusing two adjacent same-base 8B/16B loads or stores `(i0, i1)` into one `ldp`/`stp`, or nil.
+;; Strictly forbids pairing any frame store overlapping `[x29, gc-floor..8]` (preserving counted GC slot invariants).
+(def- xa-be-a64-p3-padj-try (i0 i1 (sp-fsz i64) (gc-floor i64))
+  (let ((m0 (xa-be-a64-p3-padj-info i0)))
+    (if (null m0) nil
+      (let ((m1 (xa-be-a64-p3-padj-info i1)))
+        (if (or (null m1) (not (eq (nth 0 m0) (nth 0 m1))) (not (eq (nth 1 m0) (nth 1 m1))))
+          nil
+          (let* ((k (nth 0 m0)) (ld-p (nth 1 m0)) (r0 (nth 2 m0)) (r1 (nth 2 m1))
+                 (b (nth 3 m0)) (o0 (nth 4 m0)) (o1 (nth 4 m1)) (sz (nth 5 m0)))
+            (if (or (not (equal b (nth 3 m1))) (not (numberp b)) (fx< b 0) (fx> b 31)
+                    (fx= b 16) (fx= b 17) (and (fx= b 31) (fx<= sp-fsz 0))
+                    (not (numberp o0)) (not (numberp o1)))
+              nil
+              (let* ((fwd (fx= o1 (fx+ o0 sz)))
+                     (rev (and (not fwd) (fx= o0 (fx+ o1 sz))))
+                     (lo (if fwd o0 o1))
+                     (al (and (or fwd rev) (fx= (fxand lo (fx- sz 1)) 0)))
+                     (q (if al (/ lo sz) 999))
+                     (rlo (if fwd r0 r1)) (rhi (if fwd r1 r0)))
+                (cond
+                  ((or (not al) (fx< q -64) (fx> q 63)) nil)
+                  (ld-p
+                   (if (and (not (equal r0 r1))
+                            (or (not (eq k 'x))
+                                (and (fx< r0 29) (fx< r1 29) (not (equal r0 b)) (not (equal r1 b)))))
+                     (list (case k (x 'ldp-off) (d 'ldp-d-off) (else 'ldp-q-off)) rlo rhi b q)
+                     nil))
+                  (t
+                   (let* ((fp-st (or (fx= b 29) (fx= b 31)))
+                          (lo-fp (if (fx= b 31) (fx- lo sp-fsz) lo))
+                          (gc-ok (or (not fp-st) (fx<= (fx+ lo-fp (fx* sz 2)) gc-floor) (fx> lo-fp 8))))
+                     (if (and gc-ok
+                              (or (not (eq k 'x)) (and (not (equal r0 29)) (not (equal r1 29))
+                                                       (not (equal r0 30)) (not (equal r1 30))))
+                              (xa-be-a64-p3-pair-st-ok-p b lo sp-fsz)
+                              (or (fx= sz 8) (xa-be-a64-p3-pair-st-ok-p b (fx+ lo 16) sp-fsz)))
+                       (list (case k (x 'stp-off) (d 'stp-d-off) (else 'stp-q-off)) rlo rhi b q)
+                       nil))))))))))))
+
+;; Single-pass adjacent same-base `ldp`/`stp` pairing over `xs` (returns `xs` eq-identical when unchanged).
+(def- xa-be-a64-p3-padj-loop (xs (sp-fsz i64) (gc-floor i64) acc chg)
+  (cond
+    ((null xs) (if chg (reverse acc) nil))
+    ((null (cdr xs)) (if chg (reverse (cons (car xs) acc)) nil))
+    (t
+     (let ((p (xa-be-a64-p3-padj-try (car xs) (cadr xs) sp-fsz gc-floor)))
+       (if (not (null p))
+         (xa-be-a64-p3-padj-loop (cddr xs) sp-fsz gc-floor (cons p acc) t)
+         (xa-be-a64-p3-padj-loop (cdr xs) sp-fsz gc-floor (cons (car xs) acc) chg))))))
+
+;; Pair newly-adjacent same-base 8B/16B loads and stores after scheduling (zero-alloc if unchanged).
+(def xa-be-a64-p3-pair-adj (xs (sp-fsz i64) (gc-floor i64))
+  (let ((r (xa-be-a64-p3-padj-loop xs sp-fsz gc-floor nil nil)))
+    (if (null r) xs r)))
+
+;; Post-diet `-O2` GPR+FP+NEON load-use latency scheduler and post-schedule adjacent `ldp`/`stp` pairer.
+;; Schedules full GPR+FP+NEON in call-free uncounted hot loops (`sp-cfg = nil`), and FP+NEON in counted/call-bearing
+;; functions (`sp-cfg` pins GPR def-anchors and frame stores for `[A-CSP]` verification).
+(def xa-be-a64-p3-sched-late (xs has-vol (gc-floor i64))
+  (if (or has-vol (null xs) (null (cdr xs)) (null (cddr xs)) (null (cdr (cddr xs))))
+    xs
+    (let* ((meta (xa-be-a64-p3-scan-meta xs t nil nil nil 0 0))
+           (noesc (nth 0 meta))
+           (has-sp (nth 1 meta))
+           (has-call (nth 2 meta))
+           (sp-fsz (if has-sp (xa-be-a64-p3-fixed-sp-frame-sz xs) 0))
+           (sp-cfg (if (or has-call (fx< gc-floor -8)) (cons 67043327 (fxor 65280 (nth 4 meta))) nil))
+           (xs1 (xa-be-a64-p3-sched-walk xs noesc sp-fsz sp-cfg nil nil nil 0 nil nil)))
+      (if (and noesc (or (not has-sp) (fx> sp-fsz 0)))
+        (xa-be-a64-p3-pair-adj xs1 sp-fsz gc-floor)
+        xs1))))
+
+;; Zero-BSS instruction shape matchers for `-Os` `l.memcpy`/`l.memset` and constant-zero `l.memset` passes.
+(def xa-a64-i4p (ins op (a i64) (b i64) (c i64)) -> bool
+  (and (eq (car ins) op) (equal (nth 1 ins) a) (equal (nth 2 ins) b) (equal (nth 3 ins) c)))
+
+(def xa-a64-i5p (ins op (a i64) (b i64) (c i64) (d i64)) -> bool
+  (and (eq (car ins) op) (equal (nth 1 ins) a) (equal (nth 2 ins) b) (equal (nth 3 ins) c) (equal (nth 4 ins) d)))
+
+;; Classify function IR `ir` for `-Os` `l.memcpy`/`l.memset` outlining: `'framed` or `nil`.
+;; Restricts outlining to framed functions so frameless `no-tc` leaves never gain post-IPRA scratch clobbers (e.g. `x15`).
+(def xa-be-a64-mcp-fn-mode (ir skip-m)
+  (if (xa-be-a64-mcp-fn-lr-ok-p ir skip-m) 'framed nil))
+
+;; Match compact `-Os` `l.memcpy` at `xs` when `x2` already holds length (`r == 2` or preceded by `(mov-rr 2 r)`);
+;; returns `(list r l8 lt ltl ldn rest)` or nil.
+(def xa-be-a64-mcp-match-ex (xs (prev-m2 i64))
+  (if (or (null xs) (not (eq (car (car xs)) 'cmp-i)) (not (equal (nth 2 (car xs)) 0)))
+    nil
+    (let ((r (nth 1 (car xs))) (r1 (cdr xs)))
+      (if (or (not (numberp r)) (not (or (fx= r 2) (fx= r prev-m2)))
+              (fx< r 0) (fx> r 28) (fx= r 0) (fx= r 1) (fx= r 3) (fx= r 16) (null r1))
+        nil
+        (let ((i1 (car r1)) (r2 (cdr r1)))
+          (if (or (not (eq (car i1) 'bcond)) (not (equal (cadr i1) "le")) (null r2))
+            nil
+            (let ((ldn (nth 2 i1)) (i2 (car r2)) (r3 (cdr r2)))
+              (if (or (not (xa-a64-i4p i2 'movz 3 0 0)) (null r3))
+                nil
+                (let ((i3 (car r3)) (r4 (cdr r3)))
+                  (if (or (not (eq (car i3) 'subs-i)) (not (equal (nth 1 i3) 2))
+                          (not (or (equal (nth 2 i3) 2) (equal (nth 2 i3) r))) (not (equal (nth 3 i3) 8)) (null r4))
+                    nil
+                    (let ((i4 (car r4)) (r5 (cdr r4)))
+                      (if (or (not (eq (car i4) 'bcond))
+                              (not (or (equal (cadr i4) "lo") (equal (cadr i4) "cc")))
+                              (null r5))
+                        nil
+                        (xa-be-a64-mcp-match-body r (nth 2 i4) ldn r5)))))))))))))
+
+;; Fast zero-alloc prescan checking whether `xs` contains an inline compact `l.memset` signature (`orr-bm0 16 31 0 48` + `mul 3 1 16`).
+(def- xa-be-a64-mst-has-cand-p (xs) -> bool
+  (cond
+    ((or (null xs) (null (cdr xs))) nil)
+    ((and (xa-a64-i5p (car xs) 'orr-bm0 16 31 0 48) (xa-a64-i4p (cadr xs) 'mul 3 1 16)) t)
+    (t (xa-be-a64-mst-has-cand-p (cdr xs)))))
+
+(def- xa-be-a64-mst-any-cand-p (irs) -> bool
+  (cond ((null irs) nil) ((xa-be-a64-mst-has-cand-p (car irs)) t) (t (xa-be-a64-mst-any-cand-p (cdr irs)))))
+
+;; Match compact `-Os` dynamic `l.memset` body starting at `(orr-bm0 16 31 0 48)`; returns `(list r l8 lt ltl ldn rest)` or nil.
+(def- xa-be-a64-mst-match-body (r lt ldn xs)
+  (if (not (and (pairp xs) (xa-a64-i5p (car xs) 'orr-bm0 16 31 0 48)
+                (pairp (cdr xs)) (xa-a64-i4p (cadr xs) 'mul 3 1 16)
+                (pairp (cddr xs)) (eq (car (nth 2 xs)) 'lbl)
+                (xa-be-a64-mcp-local-lbl-p (cadr (nth 2 xs))) (xa-be-a64-mcp-local-lbl-p lt)))
+    nil
+    (let* ((l8 (cadr (nth 2 xs))) (r3 (cdr (cddr xs))))
+      (if (or (equal l8 lt) (equal l8 ldn) (equal lt ldn)
+              (not (and (pairp r3) (xa-a64-i4p (car r3) 'str-x 3 0 0)
+                        (pairp (cdr r3)) (xa-a64-i4p (cadr r3) 'add-i 0 0 8)
+                        (pairp (cddr r3)) (xa-a64-i4p (nth 2 r3) 'sub-i 2 2 8)
+                        (pairp (cdr (cddr r3))) (eq (car (nth 3 r3)) 'cmp-i)
+                        (equal (nth 1 (nth 3 r3)) 2) (equal (nth 2 (nth 3 r3)) 8))))
+        nil
+        (let* ((r7 (cdr (cdr (cddr r3)))) (i7 (if (pairp r7) (car r7) nil)) (r8 (if (pairp r7) (cdr r7) nil)))
+          (if (not (and (pairp r8) (eq (car i7) 'bcond)
+                        (or (equal (cadr i7) "cs") (equal (cadr i7) "hs")) (equal (nth 2 i7) l8)
+                        (equal (car r8) (list 'lbl lt))
+                        (pairp (cdr r8)) (equal (cadr r8) (list 'cbz 2 ldn))
+                        (pairp (cddr r8)) (eq (car (nth 2 r8)) 'lbl)
+                        (xa-be-a64-mcp-local-lbl-p (cadr (nth 2 r8)))))
+            nil
+            (let* ((ltl (cadr (nth 2 r8))) (r11 (cdr (cddr r8))))
+              (if (or (equal ltl l8) (equal ltl lt) (equal ltl ldn)
+                      (not (and (pairp r11) (xa-a64-i4p (car r11) 'str-b 1 0 0)
+                                (pairp (cdr r11)) (xa-a64-i4p (cadr r11) 'add-i 0 0 1)
+                                (pairp (cddr r11)) (xa-a64-i4p (nth 2 r11) 'subs-i 2 2 1))))
+                nil
+                (let* ((r14 (cdr (cddr r11))) (i14 (if (pairp r14) (car r14) nil)) (r15 (if (pairp r14) (cdr r14) nil)))
+                  (if (and (pairp r15) (equal i14 (list 'bcond "ne" ltl)) (equal (car r15) (list 'lbl ldn)))
+                    (list r l8 lt ltl ldn (cdr r15))
+                    nil))))))))))
+
+;; Match compact `-Os` dynamic `l.memset` starting at `(cmp-i 2 0)` (proving `x2` holds length; optional `(and-bm 1 1 0 7)` before `orr-bm0`).
+(def- xa-be-a64-mst-match (xs)
+  (if (or (null xs) (not (eq (car (car xs)) 'cmp-i))
+          (not (equal (nth 1 (car xs)) 2)) (not (equal (nth 2 (car xs)) 0)))
+    nil
+    (let ((r1 (cdr xs)))
+      (if (null r1)
+        nil
+        (let ((i1 (car r1)) (r2 (cdr r1)))
+          (if (or (not (eq (car i1) 'bcond)) (not (equal (cadr i1) "le")) (null r2))
+            nil
+            (let ((ldn (nth 2 i1)) (i2 (car r2)) (r3 (cdr r2)))
+              (if (or (not (eq (car i2) 'cmp-i)) (not (equal (nth 1 i2) 2)) (not (equal (nth 2 i2) 8)) (null r3))
+                nil
+                (let ((i3 (car r3)) (r4 (cdr r3)))
+                  (if (or (not (eq (car i3) 'bcond))
+                          (not (or (equal (cadr i3) "lo") (equal (cadr i3) "cc")))
+                          (null r4))
+                    nil
+                    (let ((r5 (if (xa-a64-i5p (car r4) 'and-bm 1 1 0 7) (cdr r4) r4)))
+                      (xa-be-a64-mst-match-body 2 (nth 2 i3) ldn r5))))))))))))
+
+;; Count eligible inline `l.memset` blocks in one function IR `xs` using prebuilt O(1) label maps.
+(def- xa-be-a64-mst-count-ir (xs str-d str-r num-d num-r (n i64)) -> i64
+  (if (null xs) n
+    (let ((m (if (eq (car (car xs)) 'cmp-i) (xa-be-a64-mst-match xs) nil)))
+      (if (and (not (null m)) (xa-be-a64-mcp-m-lbls-ok-p m str-d str-r num-d num-r))
+        (xa-be-a64-mst-count-ir (nth 5 m) str-d str-r num-d num-r (fx+ n 1))
+        (xa-be-a64-mst-count-ir (cdr xs) str-d str-r num-d num-r n)))))
+
+;; Single-pass prep for `l.memset` outlining across `irs`.
+(def- xa-be-a64-mst-prep-irs (irs skip-m str-d str-r (n i64) acc)
+  (if (null irs)
+    (cons n (reverse acc))
+    (let* ((ir (car irs))
+           (mode (if (xa-be-a64-mst-has-cand-p ir) (xa-be-a64-mcp-fn-mode ir skip-m) nil)))
+      (if (not (null mode))
+        (let* ((np (xa-be-a64-mcp-idx-num-ir ir (map) (map)))
+               (c (xa-be-a64-mst-count-ir ir str-d str-r (car np) (cdr np) 0)))
+          (xa-be-a64-mst-prep-irs (cdr irs) skip-m str-d str-r (fx+ n c)
+            (cons (list ir (if (fx> c 0) np nil) mode) acc)))
+        (xa-be-a64-mst-prep-irs (cdr irs) skip-m str-d str-r n (cons (list ir nil nil) acc))))))
+
+;; Emit framed outlined helper call onto reversed `acc` (`x2` is proven equal to `r` by matcher).
+(def xa-be-a64-mcp-emit-call (mode (r i64) (prev-m2 i64) hlbl ldn acc)
+  (xa-cl2 'lbl ldn (xa-cl2 'bl hlbl acc)))
+
+;; Rewrite eligible inline `l.memset` blocks in `xs` into calls to `mst-lbl`.
+(def- xa-be-a64-mst-rw-ir (xs str-d str-r num-d num-r mst-lbl mode acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs))
+           (m (if (eq (car ins) 'cmp-i) (xa-be-a64-mst-match xs) nil)))
+      (if (and (not (null m)) (xa-be-a64-mcp-m-lbls-ok-p m str-d str-r num-d num-r))
+        (xa-be-a64-mst-rw-ir (nth 5 m) str-d str-r num-d num-r mst-lbl mode
+          (xa-be-a64-mcp-emit-call mode 2 2 mst-lbl (nth 4 m) acc))
+        (xa-be-a64-mst-rw-ir (cdr xs) str-d str-r num-d num-r mst-lbl mode (cons ins acc))))))
+
+(def- xa-be-a64-mst-rw-prepped (prepped str-d str-r mst-lbl acc)
+  (if (null prepped)
+    (reverse acc)
+    (let* ((e (car prepped)) (ir (nth 0 e)) (np (nth 1 e)) (mode (nth 2 e)))
+      (xa-be-a64-mst-rw-prepped (cdr prepped) str-d str-r mst-lbl
+        (cons (if (null np) ir (xa-be-a64-mst-rw-ir ir str-d str-r (car np) (cdr np) mst-lbl mode nil)) acc)))))
+
+;; Emit the 18-instruction shared `-Os` `l.memset` helper `(lbl mst-lbl) ... (ret)` without quoted literals.
+(def- xa-be-a64-mst-helper-ir (mst-lbl)
+  (let ((l8 (cat ".L" (cat mst-lbl "_8")))
+        (lt (cat ".L" (cat mst-lbl "_t")))
+        (ltl (cat ".L" (cat mst-lbl "_tl")))
+        (ldn (cat ".L" (cat mst-lbl "_dn"))))
+    (reverse
+      (->> (xa-cl2 'lbl mst-lbl nil)
+        (xa-cl3 'cmp-i 2 0) (xa-cl3 'bcond "le" ldn) (xa-cl3 'cmp-i 2 8) (xa-cl3 'bcond "lo" lt)
+        (xa-cl5 'and-bm 1 1 0 7) (xa-cl5 'orr-bm0 16 31 0 48) (xa-cl4 'mul 3 1 16)
+        (xa-cl2 'lbl l8) (xa-cl4 'str-x 3 0 0) (xa-cl4 'add-i 0 0 8) (xa-cl4 'sub-i 2 2 8) (xa-cl3 'cmp-i 2 8) (xa-cl3 'bcond "cs" l8)
+        (xa-cl2 'lbl lt) (xa-cl3 'cbz 2 ldn)
+        (xa-cl2 'lbl ltl) (xa-cl4 'str-b 1 0 0) (xa-cl4 'add-i 0 0 1) (xa-cl4 'subs-i 2 2 1) (xa-cl3 'bcond "ne" ltl)
+        (xa-cl2 'lbl ldn) (cons (list 'ret))))))
+
+;; Outline repeated `-Os` inline `l.memset` loops across `(irs-a, irs-b)` when >= 2 eligible sites exist.
+(def xa-be-a64-outline-mst-pair (irs-a irs-b skip-m pfx)
+  (if (not (or (xa-be-a64-mst-any-cand-p irs-a) (xa-be-a64-mst-any-cand-p irs-b)))
+    (list irs-a irs-b nil)
+    (let* ((sp0 (xa-be-a64-mcp-idx-str-irs irs-a (map) (map)))
+           (sp1 (xa-be-a64-mcp-idx-str-irs irs-b (car sp0) (cdr sp0)))
+           (str-d (car sp1)) (str-r (cdr sp1))
+           (pa (xa-be-a64-mst-prep-irs irs-a skip-m str-d str-r 0 nil))
+           (pb (xa-be-a64-mst-prep-irs irs-b skip-m str-d str-r (car pa) nil)))
+      (if (fx< (car pb) 2)
+        (list irs-a irs-b nil)
+        (let ((mst-lbl (cat "__xa_a64_mst_" pfx)))
+          (list (xa-be-a64-mst-rw-prepped (cdr pa) str-d str-r mst-lbl nil)
+                (xa-be-a64-mst-rw-prepped (cdr pb) str-d str-r mst-lbl nil)
+                (xa-be-a64-mst-helper-ir mst-lbl)))))))

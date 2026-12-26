@@ -463,34 +463,11 @@
           (put cm seq seq)
           cm)))))
 
-;; Match the exact 21-form compact `-Os` `l.memcpy` block starting at `xs` with length already in `x2` (exact `n <= 0` preservation of `x2`).
-(def- xa-be-a64-mcp-match (xs)
-  (if (or (null xs) (not (equal (car xs) '(cmp-i 2 0))))
-    nil
-    (let ((r1 (cdr xs)))
-      (if (null r1)
-        nil
-        (let ((i1 (car r1)) (r2 (cdr r1)))
-          (if (or (not (eq (car i1) 'bcond)) (not (equal (cadr i1) "le")) (null r2))
-            nil
-            (let ((ldn (nth 2 i1)) (i2 (car r2)) (r3 (cdr r2)))
-              (if (or (not (equal i2 '(movz 3 0 0))) (null r3))
-                nil
-                (let ((i3 (car r3)) (r4 (cdr r3)))
-                  (if (or (not (equal i3 '(subs-i 2 2 8))) (null r4))
-                    nil
-                    (let ((i4 (car r4)) (r5 (cdr r4)))
-                      (if (or (not (eq (car i4) 'bcond))
-                              (not (or (equal (cadr i4) "lo") (equal (cadr i4) "cc")))
-                              (null r5))
-                        nil
-                        (xa-be-a64-mcp-match-body 2 (nth 2 i4) ldn r5)))))))))))))
-
 ;; True when `l` is a function-local label (integer ID or `.L*` local string).
-(def- xa-be-a64-mcp-local-lbl-p (l) -> bool (or (numberp l) (xa-be-x64-peep-local-lbl-p l)))
+(def xa-be-a64-mcp-local-lbl-p (l) -> bool (or (numberp l) (xa-be-x64-peep-local-lbl-p l)))
 
 ;; Match the 8B+1B loop body of a compact `-Os` `l.memcpy` block (`l8`, `lt`, `ltl`, `ldn`), returning `(list r l8 lt ltl ldn rest)` or nil.
-(def- xa-be-a64-mcp-match-body (r lt ldn r5)
+(def xa-be-a64-mcp-match-body (r lt ldn r5)
   (let* ((i5 (if (pairp r5) (car r5) nil))
          (r6 (if (pairp r5) (cdr r5) nil)))
     (if (or (null i5) (not (eq (car i5) 'lbl)) (not (xa-be-a64-mcp-local-lbl-p (cadr i5))) (not (xa-be-a64-mcp-local-lbl-p lt)))
@@ -569,7 +546,7 @@
 
 ;; True when function IR `ir` has a saved-LR frame (`stp-pre 29 30 31 -2` or outlined prologue `bl __xa_a64_pro_*`)
 ;; and `x30` is safely clobberable throughout its body (checking branch targets against `fn-lbls`, not `.L` spelling).
-(def- xa-be-a64-mcp-fn-lr-ok-p (ir skip-m) -> bool
+(def xa-be-a64-mcp-fn-lr-ok-p (ir skip-m) -> bool
   (if (or (null ir) (not (eq (car (car ir)) 'lbl)))
     nil
     (let ((fname (cadr (car ir))) (xs0 (cdr ir)))
@@ -648,14 +625,14 @@
           (xa-be-a64-mcp-idx-str-ir (cdr xs) str-d sr2))))))
 
 ;; Index all string-label defs and refs across a list of function IRs `irs` in one O(N_unit) pass.
-(def- xa-be-a64-mcp-idx-str-irs (irs str-d str-r)
+(def xa-be-a64-mcp-idx-str-irs (irs str-d str-r)
   (if (null irs)
     (cons str-d str-r)
     (let ((p (xa-be-a64-mcp-idx-str-ir (car irs) str-d str-r)))
       (xa-be-a64-mcp-idx-str-irs (cdr irs) (car p) (cdr p)))))
 
 ;; Index numeric `(lbl n)` defs/refs across one function IR `xs` into `(num-d . num-r)` in one O(N_fn) pass.
-(def- xa-be-a64-mcp-idx-num-ir (xs num-d num-r)
+(def xa-be-a64-mcp-idx-num-ir (xs num-d num-r)
   (if (null xs)
     (cons num-d num-r)
     (let* ((ins (car xs)) (op (car ins)))
@@ -675,48 +652,54 @@
     (and (equal (get num-d l) 1) (equal (get num-r l) 1))))
 
 ;; True in O(1) when all 3 deleted internal loop labels `(l8, lt, ltl)` have zero external refs or duplicate defs.
-(def- xa-be-a64-mcp-m-lbls-ok-p (m str-d str-r num-d num-r) -> bool
+(def xa-be-a64-mcp-m-lbls-ok-p (m str-d str-r num-d num-r) -> bool
   (and (xa-be-a64-mcp-lbl-1-1-p (nth 1 m) str-d str-r num-d num-r)
        (xa-be-a64-mcp-lbl-1-1-p (nth 2 m) str-d str-r num-d num-r)
        (xa-be-a64-mcp-lbl-1-1-p (nth 3 m) str-d str-r num-d num-r)))
 
 ;; Count eligible inline `l.memcpy` blocks inside one function IR `xs` using prebuilt O(1) label maps.
-(def- xa-be-a64-mcp-count-ir (xs str-d str-r num-d num-r (n i64)) -> i64
+(def- xa-be-a64-mcp-count-ir (xs str-d str-r num-d num-r (prev-m2 i64) (n i64)) -> i64
   (if (null xs)
     n
-    (let ((m (if (eq (car (car xs)) 'cmp-i) (xa-be-a64-mcp-match xs) nil)))
+    (let* ((ins (car xs))
+           (m (if (eq (car ins) 'cmp-i) (xa-be-a64-mcp-match-ex xs prev-m2) nil)))
       (if (and (not (null m)) (xa-be-a64-mcp-m-lbls-ok-p m str-d str-r num-d num-r))
-        (xa-be-a64-mcp-count-ir (nth 5 m) str-d str-r num-d num-r (fx+ n 1))
-        (xa-be-a64-mcp-count-ir (cdr xs) str-d str-r num-d num-r n)))))
+        (xa-be-a64-mcp-count-ir (nth 5 m) str-d str-r num-d num-r -1 (fx+ n 1))
+        (let ((nm2 (if (and (eq (car ins) 'mov-rr) (equal (nth 1 ins) 2) (numberp (nth 2 ins))) (nth 2 ins) -1)))
+          (xa-be-a64-mcp-count-ir (cdr xs) str-d str-r num-d num-r nm2 n))))))
 
 ;; Single-pass preparation: build per-fn numeric-label index ONCE per eligible function, returning `(cons total-sites prepped)`.
 (def- xa-be-a64-mcp-prep-irs (irs skip-m str-d str-r (n i64) acc)
   (if (null irs)
     (cons n (reverse acc))
-    (let ((ir (car irs)))
-      (if (and (xa-be-a64-mcp-has-cand-p ir) (xa-be-a64-mcp-fn-lr-ok-p ir skip-m))
+    (let* ((ir (car irs))
+           (mode (if (xa-be-a64-mcp-has-cand-p ir) (xa-be-a64-mcp-fn-mode ir skip-m) nil)))
+      (if (not (null mode))
         (let* ((np (xa-be-a64-mcp-idx-num-ir ir (map) (map)))
-               (c (xa-be-a64-mcp-count-ir ir str-d str-r (car np) (cdr np) 0)))
+               (c (xa-be-a64-mcp-count-ir ir str-d str-r (car np) (cdr np) -1 0)))
           (xa-be-a64-mcp-prep-irs (cdr irs) skip-m str-d str-r (fx+ n c)
-            (cons (cons ir (if (fx> c 0) np nil)) acc)))
-        (xa-be-a64-mcp-prep-irs (cdr irs) skip-m str-d str-r n (cons (cons ir nil) acc))))))
+            (cons (list ir (if (fx> c 0) np nil) mode) acc)))
+        (xa-be-a64-mcp-prep-irs (cdr irs) skip-m str-d str-r n (cons (list ir nil nil) acc))))))
 
-;; Rewrite eligible inline `l.memcpy` blocks in one verified framed function IR `xs` into `(bl mcp-lbl) (lbl ldn)` in O(|xs|).
-(def- xa-be-a64-mcp-rw-ir (xs str-d str-r num-d num-r mcp-lbl acc)
+;; Rewrite eligible inline `l.memcpy` blocks in `xs` into calls to `mcp-lbl` in O(|xs|) (`'framed` only).
+(def- xa-be-a64-mcp-rw-ir (xs str-d str-r num-d num-r mcp-lbl mode (prev-m2 i64) acc)
   (if (null xs)
     (reverse acc)
-    (let ((m (if (eq (car (car xs)) 'cmp-i) (xa-be-a64-mcp-match xs) nil)))
+    (let* ((ins (car xs))
+           (m (if (eq (car ins) 'cmp-i) (xa-be-a64-mcp-match-ex xs prev-m2) nil)))
       (if (and (not (null m)) (xa-be-a64-mcp-m-lbls-ok-p m str-d str-r num-d num-r))
-        (xa-be-a64-mcp-rw-ir (nth 5 m) str-d str-r num-d num-r mcp-lbl (xa-cl2 'lbl (nth 4 m) (xa-cl2 'bl mcp-lbl acc)))
-        (xa-be-a64-mcp-rw-ir (cdr xs) str-d str-r num-d num-r mcp-lbl (cons (car xs) acc))))))
+        (xa-be-a64-mcp-rw-ir (nth 5 m) str-d str-r num-d num-r mcp-lbl mode -1
+          (xa-be-a64-mcp-emit-call mode (nth 0 m) prev-m2 mcp-lbl (nth 4 m) acc))
+        (let ((nm2 (if (and (eq (car ins) 'mov-rr) (equal (nth 1 ins) 2) (numberp (nth 2 ins))) (nth 2 ins) -1)))
+          (xa-be-a64-mcp-rw-ir (cdr xs) str-d str-r num-d num-r mcp-lbl mode nm2 (cons ins acc)))))))
 
 ;; Rewrite prepped functions reusing each function's cached numeric-label index (zero duplicate index builds).
 (def- xa-be-a64-mcp-rw-prepped (prepped str-d str-r mcp-lbl acc)
   (if (null prepped)
     (reverse acc)
-    (let* ((e (car prepped)) (ir (car e)) (np (cdr e)))
+    (let* ((e (car prepped)) (ir (nth 0 e)) (np (nth 1 e)) (mode (nth 2 e)))
       (xa-be-a64-mcp-rw-prepped (cdr prepped) str-d str-r mcp-lbl
-        (cons (if (null np) ir (xa-be-a64-mcp-rw-ir ir str-d str-r (car np) (cdr np) mcp-lbl nil)) acc)))))
+        (cons (if (null np) ir (xa-be-a64-mcp-rw-ir ir str-d str-r (car np) (cdr np) mcp-lbl mode -1 nil)) acc)))))
 
 ;; Emit the 19-instruction shared `-Os` `l.memcpy` helper `(lbl mcp-lbl) ... (ret)` matching `xa-be-a64-emit-memcpy-dyn`.
 (def- xa-be-a64-mcp-helper-ir (mcp-lbl)
@@ -732,22 +715,24 @@
           (list 'lbl ltl) '(ldr-rb 16 1 3 0) '(str-rb 16 0 3 0) '(add-i 3 3 1) '(subs-i 2 2 1) (list 'bcond "ne" ltl)
           (list 'lbl ldn) '(ret))))
 
-;; Outline repeated `-Os` inline `l.memcpy` loops across `(irs-a, irs-b)` when >= 2 framed sites exist (single-pass O(N) label index).
+;; Outline repeated `-Os` inline `l.memcpy` and `l.memset` loops across `(irs-a, irs-b)` when >= 2 sites exist.
 (def xa-be-a64-outline-mcp-pair (irs-a irs-b skip-m pfx)
-  (if (not (or (xa-be-a64-mcp-any-cand-p irs-a) (xa-be-a64-mcp-any-cand-p irs-b)))
-    (list irs-a irs-b nil)
-    (let* ((sp0 (xa-be-a64-mcp-idx-str-irs irs-a (map) (map)))
-           (sp1 (xa-be-a64-mcp-idx-str-irs irs-b (car sp0) (cdr sp0)))
-           (str-d (car sp1))
-           (str-r (cdr sp1))
-           (pa (xa-be-a64-mcp-prep-irs irs-a skip-m str-d str-r 0 nil))
-           (pb (xa-be-a64-mcp-prep-irs irs-b skip-m str-d str-r (car pa) nil)))
-      (if (fx< (car pb) 2)
-        (list irs-a irs-b nil)
-        (let ((mcp-lbl (cat "__xa_a64_mcp_" pfx)))
-          (list (xa-be-a64-mcp-rw-prepped (cdr pa) str-d str-r mcp-lbl nil)
-                (xa-be-a64-mcp-rw-prepped (cdr pb) str-d str-r mcp-lbl nil)
-                (xa-be-a64-mcp-helper-ir mcp-lbl)))))))
+  (let* ((r-mcp
+           (if (not (or (xa-be-a64-mcp-any-cand-p irs-a) (xa-be-a64-mcp-any-cand-p irs-b)))
+             (list irs-a irs-b nil)
+             (let* ((sp0 (xa-be-a64-mcp-idx-str-irs irs-a (map) (map)))
+                    (sp1 (xa-be-a64-mcp-idx-str-irs irs-b (car sp0) (cdr sp0)))
+                    (str-d (car sp1)) (str-r (cdr sp1))
+                    (pa (xa-be-a64-mcp-prep-irs irs-a skip-m str-d str-r 0 nil))
+                    (pb (xa-be-a64-mcp-prep-irs irs-b skip-m str-d str-r (car pa) nil)))
+               (if (fx< (car pb) 2)
+                 (list irs-a irs-b nil)
+                 (let ((mcp-lbl (cat "__xa_a64_mcp_" pfx)))
+                   (list (xa-be-a64-mcp-rw-prepped (cdr pa) str-d str-r mcp-lbl nil)
+                         (xa-be-a64-mcp-rw-prepped (cdr pb) str-d str-r mcp-lbl nil)
+                         (xa-be-a64-mcp-helper-ir mcp-lbl)))))))
+         (r-mst (xa-be-a64-outline-mst-pair (nth 0 r-mcp) (nth 1 r-mcp) skip-m pfx)))
+    (list (nth 0 r-mst) (nth 1 r-mst) (xa-append-fast (nth 2 r-mcp) (nth 2 r-mst)))))
 
 ;; Worker assembling a pre-outlined list of function IRs into one packed code chunk.
 (def xa-be-a64-par-asm-irs-chunk (irs)
@@ -2627,7 +2612,7 @@
   (case op ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far bl blr br ret brk svc hvc smc stp-pre ldp-post raw-u32 dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb) t) (else nil)))
 
 ;; Single-pass metadata scan over `xs`: `(list noesc has-sp-mem has-any-call has-vec csp-fmask)`.
-(def- xa-be-a64-p3-scan-meta (xs noesc spm hcall hasv bbfm cspfm)
+(def xa-be-a64-p3-scan-meta (xs noesc spm hcall hasv bbfm cspfm)
   (if (null xs) (list noesc spm hcall hasv cspfm)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)) (md (xa-be-a64-p3-mem-desc ins op 0))
            (noesc1 (and noesc (not (eq (xa-be-a64-p3-fpr-ud ins) 'unknown)) (not (xa-be-a64-p3-x29-esc-ins-p ins))))
@@ -2903,6 +2888,11 @@
            ((fx> e2 1) e2)
            (t 1))))
       ((and (fx= mka 3) (fx= mkb 3)) (if (fx>= e2 0) e2 0))
+      ((and (fx= mka 4) (fx= mkb 3) (fx>= (vec-ref da 6) 0) (fx= (vec-ref da 6) (vec-ref db 6))
+            (let ((loa (vec-ref da 7)) (hia (vec-ref da 8)) (lob (vec-ref db 7)) (hib (vec-ref db 8)))
+              (and (fx< loa hia) (fx< lob hib) (or (fx<= hia lob) (fx<= hib loa))
+                   (fx< (if (fx>= loa lob) (fx- loa lob) (fx- lob loa)) 256))))
+       e2)
       (t (if (fx> e2 1) e2 1)))))
 
 ;; Collect outgoing DAG edges for node `i` (`j = i+1..m-1`) and build `succs[0..m-1]`.
@@ -2971,7 +2961,7 @@
     (t (xa-be-a64-p3-sched-chunk rev-ins rev-descs m noesc acc))))
 
 ;; Walk `xs` splitting into prologue-safe, bounded (`<= 28`) schedulable basic-block chunks and scheduling each.
-(def- xa-be-a64-p3-sched-walk (xs noesc sp-fsz sp-cfg in-pro rins rds (m i64) has-hi acc)
+(def xa-be-a64-p3-sched-walk (xs noesc sp-fsz sp-cfg in-pro rins rds (m i64) has-hi acc)
   (if (null xs) (reverse (xa-be-a64-p3-flush-chunk rins rds m has-hi nil noesc acc))
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
