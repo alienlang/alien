@@ -295,7 +295,11 @@
 
 ;; Fold `(loc 32 S); (loc 33 A); (loc 32 S)` (`A != S`, with chaining) -> `(loc 32 S); (loc 34 A)`.
 (def xa-be-wasm-p3-pcp-dup-get (s rest acc)
-  (xa-be-wasm-p3-dup-get-chain s rest (xa-cl3 'loc 32 s acc) nil))
+  (let ((nx1 (xa-be-wasm-pcp-next rest nil)))
+    (if (not (and (not (null nx1)) (pairp (car (car nx1))) (eq (car (car (car nx1))) 'loc)
+                  (fx= (nth 1 (car (car nx1))) 33) (not (fx= (nth 2 (car (car nx1))) s))))
+      nil
+      (xa-be-wasm-p3-dup-get-chain s rest (xa-cl3 'loc 32 s acc) nil))))
 
 ;; Chain `(loc 33 A); <same const/gget op>` into `(loc 34 A)` after emitting one copy of `imm-rev`.
 (def- xa-be-wasm-p3-dup-imm-chain (op imm-rev rest acc hit)
@@ -316,10 +320,18 @@
               (hit (cons rest acc))
               (t nil))))))))
 
+;; Fold pre-copied `<const K|gget G>` (`imm-rev` reversed, `after` tail) followed by `(loc 33 A); <same>` into `(loc 34 A)`.
+(def xa-be-wasm-p3-pcp-dup-imm-cp (op imm-rev after acc)
+  (let ((nx1 (xa-be-wasm-pcp-next after nil)))
+    (if (not (and (not (null nx1)) (pairp (car (car nx1))) (eq (car (car (car nx1))) 'loc)
+                  (fx= (nth 1 (car (car nx1))) 33)))
+      nil
+      (xa-be-wasm-p3-dup-imm-chain op imm-rev after (xa-obj-wasm-bs (reverse imm-rev) acc) nil))))
+
 ;; Fold `<const K|gget G>; (loc 33 A); <same const K|gget G>` (with chaining) -> `<const K|gget G>; (loc 34 A)`.
 (def xa-be-wasm-p3-pcp-dup-imm (op rest acc)
   (let ((cp1 (xa-obj-wasm-pp-copy-imm op rest (list op))))
-    (xa-be-wasm-p3-dup-imm-chain op (cdr cp1) (car cp1) (xa-obj-wasm-bs (reverse (cdr cp1)) acc) nil)))
+    (xa-be-wasm-p3-pcp-dup-imm-cp op (cdr cp1) (car cp1) acc)))
 
 ;; Check `rem` ULEB targets of `br_table` are all strictly `< d`, copying them onto `b-rev`; returns `(rest . b-rev)` or nil.
 (def- xa-be-wasm-p3-noesc-brt (xs rem d b-rev)
@@ -543,7 +555,7 @@
   (if (null lvls)
     t
     (let ((lvl (car lvls)))
-      (if (and (fx>= lvl 1) (fx<= lvl depth) (not (null (get tdepth (fx- depth lvl)))))
+      (if (and (not (null tdepth)) (fx>= lvl 1) (fx<= lvl depth) (not (null (get tdepth (fx- depth lvl)))))
         (xa-be-wasm-p3-lvls-trap-p (cdr lvls) depth tdepth)
         nil))))
 
@@ -836,10 +848,13 @@
 ;; Strip unreachable `br L` immediately preceded by an unconditional transfer and followed by `end`/`else`.
 (def xa-be-wasm-p3-strip-dead-br (xs) (xa-be-wasm-p3-sdb-loop xs xs nil nil nil))
 
-;; Mark frame targeted by branch `lvl` at nesting `depth` in O(1) via depth-indexed opener map `dmap`.
+;; Mark `block 64` frame targeted by branch `lvl` at nesting `depth` in O(1) via depth-indexed opener map `dmap`.
 (def- xa-be-wasm-p3-dblk-mark (depth dmap lvl used)
   (let ((ti (fx- (fx- depth 1) lvl)))
-    (if (fx>= ti 0) (put used (get dmap ti) t) used)))
+    (if (fx>= ti 0)
+      (let ((bid (get dmap ti)))
+        (if (and (numberp bid) (fx>= bid 0)) (put used bid t) used))
+      used)))
 
 ;; Mark all `rem` target depths of a `br_table` in `xs` onto `used` in O(1) per target.
 (def- xa-be-wasm-p3-dblk-mark-brt (xs rem depth dmap used)
@@ -849,30 +864,33 @@
       (xa-be-wasm-p3-dblk-mark-brt (cdr r) (fx- rem 1) depth dmap
         (xa-be-wasm-p3-dblk-mark depth dmap (car r) used)))))
 
-;; O(N) Pass 1: record every `block 64` id targeted by any branch in `xs`; returns `(has-try-or-multibyte . used-map)`.
-(def- xa-be-wasm-p3-dblk-scan (xs depth nid dmap used)
+;; O(N) Pass 1: record every `block 64` id targeted by any branch in `xs`; returns `(list bail b64-cnt used-map)`.
+;; Assumes canonical ULEB128 branch depths as emitted by compiler branch emitters.
+(def- xa-be-wasm-p3-dblk-scan (xs depth nid b64-cnt dmap used)
   (cond
-    ((null xs) (cons nil used))
-    ((pairp (car xs)) (xa-be-wasm-p3-dblk-scan (cdr xs) depth nid dmap used))
+    ((null xs) (list nil b64-cnt used))
+    ((pairp (car xs)) (xa-be-wasm-p3-dblk-scan (cdr xs) depth nid b64-cnt dmap used))
     (t
      (let ((op (car xs)))
        (cond
-         ((or (fx= op 6) (fx= op 24)) (cons t used))
+         ((or (fx= op 6) (fx= op 24)) (list t b64-cnt used))
          ((or (fx= op 2) (fx= op 3) (fx= op 4))
           (if (or (null (cdr xs)) (not (xa-be-wasm-p3-bt1-p (cadr xs))))
-            (cons t used)
-            (xa-be-wasm-p3-dblk-scan (cddr xs) (fx+ depth 1) (fx+ nid 1) (put dmap depth nid) used)))
+            (list t b64-cnt used)
+            (let ((is-b64 (and (fx= op 2) (fx= (cadr xs) 64))))
+              (xa-be-wasm-p3-dblk-scan (cddr xs) (fx+ depth 1) (fx+ nid 1)
+                (if is-b64 (fx+ b64-cnt 1) b64-cnt) (put dmap depth (if is-b64 nid -1)) used))))
          ((fx= op 11)
-          (xa-be-wasm-p3-dblk-scan (cdr xs) (if (fx> depth 0) (fx- depth 1) 0) nid dmap used))
+          (xa-be-wasm-p3-dblk-scan (cdr xs) (if (fx> depth 0) (fx- depth 1) 0) nid b64-cnt dmap used))
          ((or (fx= op 12) (fx= op 13))
           (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
-            (xa-be-wasm-p3-dblk-scan (cdr r) depth nid dmap (xa-be-wasm-p3-dblk-mark depth dmap (car r) used))))
+            (xa-be-wasm-p3-dblk-scan (cdr r) depth nid b64-cnt dmap (xa-be-wasm-p3-dblk-mark depth dmap (car r) used))))
          ((fx= op 14)
           (let* ((r0 (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
                  (r1 (xa-be-wasm-p3-dblk-mark-brt (cdr r0) (fx+ (car r0) 1) depth dmap used)))
-            (xa-be-wasm-p3-dblk-scan (car r1) depth nid dmap (cdr r1))))
+            (xa-be-wasm-p3-dblk-scan (car r1) depth nid b64-cnt dmap (cdr r1))))
          (t
-          (xa-be-wasm-p3-dblk-scan (xa-obj-wasm-pp-skip-imm op (cdr xs)) depth nid dmap used)))))))
+          (xa-be-wasm-p3-dblk-scan (xa-obj-wasm-pp-skip-imm op (cdr xs)) depth nid b64-cnt dmap used)))))))
 
 ;; Compute remapped branch depth for original `lvl` at nesting `depth` in O(1) via kept-depth prefix map `kdepth`.
 (def- xa-be-wasm-p3-dblk-nd (depth ktot kdepth lvl)
@@ -929,8 +947,10 @@
 
 ;; Remove unreferenced `block 64 ... end` wrappers in strict O(N) time when no `try`/`delegate` or multi-byte bt exists.
 (def xa-be-wasm-p3-peep-dead-blocks (xs)
-  (let ((sc (xa-be-wasm-p3-dblk-scan xs 0 0 (map) (map))))
-    (if (car sc) xs (xa-be-wasm-p3-dblk-rw xs 0 0 (map) (put (map) 0 0) 0 (cdr sc) nil))))
+  (let ((sc (xa-be-wasm-p3-dblk-scan xs 0 0 0 (map) (map))))
+    (if (or (nth 0 sc) (fx= (map-len (nth 2 sc)) (nth 1 sc)))
+      xs
+      (xa-be-wasm-p3-dblk-rw xs 0 0 (map) (put (map) 0 0) 0 (nth 2 sc) nil))))
 
 ;; Jump-thread void blocks, strip newly-unreferenced `block 64 ... end` wrappers, and drop unreachable `br` before `end`/`else`.
 (def xa-be-wasm-p3-jt-and-strip (xs)
