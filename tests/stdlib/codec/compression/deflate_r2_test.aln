@@ -6,6 +6,7 @@
 
 (import deflate :as z)
 (import deflate_dp :as dp)
+(import deflate_enc_ext :as ext)
 (import deflate_huff :as dh)
 (import result :as res)
 
@@ -418,6 +419,121 @@
          (fx= (len cc) 30621) (fx= (z/adler32 cc) 2262181958)
          (raw-inf3-ok? ca a cx) (raw-inf3-ok? cb b cx) (raw-inf3-ok? cc c cx))))
 
+;; Generates deterministic PRNG byte string of length n with LCG seed st (printable when print? is t).
+(def- gen-prng ((i i64) (n i64) (st i64) (print? bool) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (b (if print? (fx+ 33 (fxmod (fxshr nx 16) 94)) (fxand (fxshr nx 16) 255))))
+      (gen-prng (fx+ i 1) n nx print? (strbuf-push-byte! sb b)))))
+
+;; Generates a >= 64 KiB structured JSON-like payload in the medium-high repeat band (1536 <= hits < 2560, non-dense).
+(def- gen-json-dp ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((k (fxand (fx* (fx+ i 1) 73) 9999))
+           (u (fxand (fx* (fx+ i 19) 37) 4095))
+           (st (cond ((fx= (fxand i 3) 0) "active") ((fx= (fxand i 3) 1) "pending") ((fx= (fxand i 3) 2) "paused") (t "closed")))
+           (rg (cond ((fx= (fxand (fxshr i 2) 3) 0) "us-east") ((fx= (fxand (fxshr i 2) 3) 1) "eu-west")
+                     ((fx= (fxand (fxshr i 2) 3) 2) "ap-south") (t "us-west")))
+           (rec (cat "{\"id\":" (str i) ",\"user\":\"u_" (str u) "\",\"score\":" (str k)
+                     ",\"status\":\"" st "\",\"region\":\"" rg "\",\"tag\":" (str (fxand (fx* i 13) 511)) "}\n")))
+      (gen-json-dp (fx+ i 1) n (strbuf-push-str! sb rec)))))
+
+;; Builds a >= 64 KiB Seat-3 motif+noise stream: 516B noise prefix + repeated (128B unique motif + 1 PRNG byte + motif).
+(def- gen-motif-noise-go ((motif str) (left i64) (st i64) (sb !strbuf)) -> str
+  (if (fx<= left 0) (strbuf-to-str sb)
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (rb (fx+ 33 (fxmod (fxshr nx 16) 94)))
+           ((s1 !strbuf) (strbuf-push-str! sb motif))
+           ((s2 !strbuf) (strbuf-push-byte! s1 rb))
+           ((s3 !strbuf) (strbuf-push-str! s2 motif)))
+      (gen-motif-noise-go motif (fx- left 257) nx s3))))
+
+;; Builds a 96 KiB motif+noise payload with 516B PRNG noise header (hits < 2560, >= 4 high-hit windows -> dense L6).
+(def- gen-motif-noise () -> str
+  (let* ((motif (gen-prng 0 128 99173 t (strbuf-new 128)))
+         (hdr (gen-prng 0 516 31337 nil (strbuf-new 516)))
+         (body (gen-motif-noise-go motif 98304 424242 (strbuf-new 99000))))
+    (sub (cat hdr body) 0 98304)))
+
+;; Builds a 96 KiB mostly-RLE stream with 512B noise at sample windows 0, 2, 4, 6 (hits ~2044 < 2560, hi=4 -> dense L6).
+(def- gen-mostly-rle-go ((k i64) (st i64) (zspan str) (sb !strbuf)) -> str
+  (if (fx>= k 4) (strbuf-to-str sb)
+    (let* ((nz (gen-prng 0 512 (fx+ 7777 (fx* k 101)) nil (strbuf-new 512)))
+           ((s1 !strbuf) (strbuf-push-str! sb nz)))
+      (gen-mostly-rle-go (fx+ k 1) st zspan (strbuf-push-str! s1 zspan)))))
+
+;; Returns the 96 KiB mostly-RLE payload aligned to repeat-stat's 8-window stride ((n - 512) >> 3).
+(def- gen-mostly-rle () -> str
+  (let* ((n 98304)
+         (st (fxshr (fx- n 512) 3))
+         (gap (fx- (fx* 2 st) 512))
+         (zspan (rep (bytes-byte 0) gap))
+         (raw (gen-mostly-rle-go 0 st zspan (strbuf-new (fx+ n 1024)))))
+    (sub (cat raw (rep (bytes-byte 0) 2048)) 0 n)))
+
+;; Builds log lines whose repeat-stat windows are 335,325,333,336,336,333,335,329 with tails 208,193,206,207,208,
+;; 204,204,203: 2662 total hits, but only 2 windows >= 336, no tail-saturated window, and score 6 of 12. The total
+;; alone makes this stream dense, so dropping hits >= 2560 from repeat-stat turns its dense bit off and fails here.
+(def- gen-log-total ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((st (if (fx= (fxmod i 19) 0) "503" "200"))
+           (rec (cat "ts=" (str i) " level=info service=api-gateway path=/v1/users/" (str (fxmod i 400))
+                     "/profile status=" st " lat=" (str (fxmod (fx* i 13) 250)) " region=us-east\n")))
+      (gen-log-total (fx+ i 1) n (strbuf-push-str! sb rec)))))
+
+;; Builds the fixed 200-byte Seat-3 motif, byte i being 33 + (11i + i/5) mod 90.
+(def- gen-motif200-motif ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 200) (strbuf-to-str sb)
+    (gen-motif200-motif (fx+ i 1) (strbuf-push-byte! sb (fx+ 33 (fxmod (fx+ (fx* i 11) (fx/ i 5)) 90))))))
+
+;; Repeats motif plus one PRNG printable byte until at least left bytes are written.
+(def- gen-motif200-go ((motif str) (left i64) (st i64) (sb !strbuf)) -> str
+  (if (fx<= left 0) (strbuf-to-str sb)
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           ((s1 !strbuf) (strbuf-push-str! sb motif)))
+      (gen-motif200-go motif (fx- left 201) nx (strbuf-push-byte! s1 (fx+ 33 (fxmod (fxshr nx 16) 94)))))))
+
+;; Builds the 1 MiB Seat-3 motif-200 stream: 516 noise bytes, then the 200-byte motif with 1 PRNG byte per period.
+;; Its windows are 0,281,276,270,273,279,277,272 (1928 hits, none >= 336), but 7 tails hold 222..231 hits of 256, so
+;; only tail saturation keeps it on the dense encoder. Structured JSON windows run higher yet their tails stay lower.
+(def- gen-motif200 () -> str
+  (let* ((motif (gen-motif200-motif 0 (strbuf-new 200)))
+         (hdr (gen-prng 0 516 31337 nil (strbuf-new 516)))
+         (body (gen-motif200-go motif 1048576 424242 (strbuf-new 1049000))))
+    (sub (cat hdr body) 0 1048576)))
+
+;; Builds product JSON whose windows are 322,312,318,310,313,313,313,316 (2517 hits) with tails
+;; 216,213,219,213,217,218,214,218. Every tail sits just under the 220 saturation cutoff, so the score is 0 and
+;; DP handles it; lowering the cutoff to 200 saturates all 8 windows, flips it to dense, and fails its check.
+(def- gen-json-near-sat ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((rec (cat "{\"id\":" (str i) ",\"name\":\"item-" (str (fxmod i 200))
+                    "\",\"category\":\"electronics\",\"price\":" (str (fxmod (fx* i 17) 500))
+                    ",\"stock\":" (str (fxmod i 90))
+                    ",\"description\":\"A useful product for everyday work and travel\"}\n")))
+      (gen-json-near-sat (fx+ i 1) n (strbuf-push-str! sb rec)))))
+
+;; Appends 4 units aligned to repeat-stat's stride: a sampled window of 168 noise bytes plus 344 zeros, then noise
+;; through the next sampled window. The windows come out 339,0,339,0,339,0,339,0, which scores 12 on only 1356
+;; total hits, so the hits >= 1536 floor alone keeps this mostly-noise stream on DP; deleting it fails its check.
+(def- gen-sparse-score-go ((k i64) (sb !strbuf)) -> str
+  (if (fx>= k 4) (strbuf-to-str (strbuf-push-str! sb (gen-prng 0 512 999 nil (strbuf-new 512))))
+    (let* (((s1 !strbuf) (strbuf-push-str! sb (gen-prng 0 168 (fx+ 7777 (fx* k 101)) nil (strbuf-new 168))))
+           ((s2 !strbuf) (strbuf-push-str! s1 (rep (bytes-byte 0) 344))))
+      (gen-sparse-score-go (fx+ k 1)
+                           (strbuf-push-str! s2 (gen-prng 0 23936 (fx+ 31337 (fx* k 101)) nil (strbuf-new 23936)))))))
+
+;; Checks that L6 framed, -into!, and batch all match want bit-identically and round-trip to plain.
+(def- l6-dispatch-parity-ok? ((plain str) (want str) (cx z/DeflateCtx)) -> bool
+  (let* ((framed (z/deflate-compress-level plain 6))
+         ((u !u8-vec) (z/deflate-compress-into! plain 6 (u8-vec-make 0 0)))
+         (nu (z/deflate-into-len u))
+         (into-s (bytes-from-tvec u 0 nu))
+         (batch-ok (match (z/deflate-compress-batch (list plain) 6 (fx+ (len plain) 65536))
+                     ((res/Ok xs) (and (not (null xs)) (equal (car xs) want)))
+                     ((res/Err _) nil))))
+    (and (equal framed want) (equal into-s want) batch-ok (raw-inf3-ok? framed plain cx))))
+
 ;; Runs all R2 regression and adversarial checks.
 (def- run-all () -> Tally
   (let* ((cx (z/deflate-fixed-ctx))
@@ -429,6 +545,30 @@
          (m1-json (gen-m1-db25 0 600 (strbuf-new 120000)))
          (m2-bin (gen-m2-short 0 900 (strbuf-new 64000)))
          (rle-mix (gen-rle-small 0 600 (strbuf-new 60000)))
+         (json80k (gen-json-dp 0 1100 (strbuf-new 96000)))
+         (j-st (ext/repeat-stat json80k (len json80k)))
+         (j-hits (ext/repeat-hits json80k (len json80k)))
+         (dense80k (rep "ABCDE" 16384))
+         (d-st (ext/repeat-stat dense80k (len dense80k)))
+         (d-hits (ext/repeat-hits dense80k (len dense80k)))
+         (motif96k (gen-motif-noise))
+         (m-st (ext/repeat-stat motif96k (len motif96k)))
+         (m-hits (ext/repeat-hits motif96k (len motif96k)))
+         (rle96k (gen-mostly-rle))
+         (r-st (ext/repeat-stat rle96k (len rle96k)))
+         (r-hits (ext/repeat-hits rle96k (len rle96k)))
+         (log290k (gen-log-total 0 3000 (strbuf-new 300000)))
+         (l-st (ext/repeat-stat log290k (len log290k)))
+         (l-hits (ext/repeat-hits log290k (len log290k)))
+         (motif1m (gen-motif200))
+         (s3-st (ext/repeat-stat motif1m (len motif1m)))
+         (s3-hits (ext/repeat-hits motif1m (len motif1m)))
+         (near200k (gen-json-near-sat 0 1500 (strbuf-new 210000)))
+         (n-st (ext/repeat-stat near200k (len near200k)))
+         (n-hits (ext/repeat-hits near200k (len near200k)))
+         (sparse96k (gen-sparse-score-go 0 (strbuf-new 98304)))
+         (sp-st (ext/repeat-stat sparse96k (len sparse96k)))
+         (sp-hits (ext/repeat-hits sparse96k (len sparse96k)))
          (t1 (check "r2-m1-db25-hot-and-tail-step"
                     (and (fx>= (len (car m1-hot)) 560) (raw-inf3-ok? (car m1-hot) (cdr m1-hot) cx)) t0))
          (t2 (check "r2-m1-db25-tail-only-small" (raw-inf3-ok? (car m1-tail) (cdr m1-tail) cx) t1))
@@ -458,8 +598,32 @@
          (hist (sub txt64 0 32768))
          (t17 (check "r2-split-wide-pair-ns-mod-4"
                      (and (wide-pair-ok? hist 0) (wide-pair-ok? hist 1) (wide-pair-ok? hist 2) (wide-pair-ok? hist 3)) t16))
-         (t18 (check "r2-dp-512k-switch-and-4byte-cache" (dp-512k-switch-ok? cx) t17)))
-    t18))
+(t18 (check "r2-dp-512k-switch-and-4byte-cache" (dp-512k-switch-ok? cx) t17))
+         (t19 (check "r2-l6-json-dp-dispatch-parity"
+                     (and (fx>= (len json80k) 65536) (fx>= j-hits 1536) (fx< j-hits 2560) (fx< j-st 8192)
+                          (l6-dispatch-parity-ok? json80k (dp/enc-dp-l6-str json80k "" "") cx)) t18))
+         (t20 (check "r2-l6-dense-ultra-dispatch-parity"
+                     (and (fx>= (len dense80k) 65536) (fx>= d-hits 2560) (fx>= d-st 8192)
+                          (l6-dispatch-parity-ok? dense80k (ext/enc-dense-l6-str dense80k "" "") cx)) t19))
+         (t21 (check "r2-l6-motif-noise-dense-dispatch"
+                     (and (fx>= (len motif96k) 65536) (fx< m-hits 2560) (fx>= m-st 8192)
+                          (l6-dispatch-parity-ok? motif96k (ext/enc-dense-l6-str motif96k "" "") cx)) t20))
+         (t22 (check "r2-l6-mostly-rle-dense-dispatch"
+                     (and (fx>= (len rle96k) 65536) (fx< r-hits 2560) (fx>= r-st 8192)
+                          (l6-dispatch-parity-ok? rle96k (ext/enc-dense-l6-str rle96k "" "") cx)) t21))
+         (t23 (check "r3-l6-log-total-only-dense-dispatch"
+                     (and (fx>= (len log290k) 65536) (fx= l-hits 2662) (fx>= l-st 8192)
+                          (l6-dispatch-parity-ok? log290k (ext/enc-dense-l6-str log290k "" "") cx)) t22))
+         (t24 (check "r3-l6-motif200-saturated-dense-dispatch"
+                     (and (fx= (len motif1m) 1048576) (fx= s3-hits 1928) (fx>= s3-st 8192)
+                          (l6-dispatch-parity-ok? motif1m (ext/enc-dense-l6-str motif1m "" "") cx)) t23))
+         (t25 (check "r3-l6-json-near-saturation-dp-dispatch"
+                     (and (fx>= (len near200k) 65536) (fx= n-hits 2517) (fx< n-st 8192)
+                          (l6-dispatch-parity-ok? near200k (dp/enc-dp-l6-str near200k "" "") cx)) t24))
+         (t26 (check "r4-l6-sparse-score-floor-dp-dispatch"
+                     (and (fx= (len sparse96k) 98304) (fx= sp-hits 1356) (fx< sp-st 8192)
+                          (l6-dispatch-parity-ok? sparse96k (dp/enc-dp-l6-str sparse96k "" "") cx)) t25)))
+    t26))
 
 ;; Formats failed check labels into a single space-separated string.
 (def- fmt-fails ((xs (list str)) (acc str)) -> str
