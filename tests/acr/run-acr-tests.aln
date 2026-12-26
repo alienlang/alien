@@ -186,17 +186,20 @@
 
 ;; Run one compiled ACR fixture under a worker count (stress flags when budget1-p: every t03 cell and the W=4 cells
 ;; of t_r13_acr_switch_par; the 64 KiB minimum stack for t15_small_stack_deep_equal, t27_large_frame_stack_guard,
-;; and W=1 cells of t16_guard_headroom; ALIEN_ACR_MAX_LIVE=256 for t42_acr_sessions), recording pass/fail and stdout.
+;; and W=1 cells of t16_guard_headroom; small mailbox and live-actor limits for t42_acr_sessions), recording pass/fail
+;; and stdout.
 (def- run-acr-matrix-cell ((tly Tally) (name str) (tier str) (bin str) (workers i64) (budget1-p bool) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
   (let* ((small-stack-p (or (equal name "t15_small_stack_deep_equal")
                             (equal name "t27_large_frame_stack_guard")
                             (and (equal name "t16_guard_headroom") (fx= workers 1))))
          (env0 (list (cons "ALIEN_ACR_WORKERS" (str workers))))
          (rss-mode (rss-fixture-mode tier))
-         ;; t42_acr_sessions counts free live-actor slots, which needs a small ALIEN_ACR_MAX_LIVE.
+         ;; t42_acr_sessions counts free live-actor slots, which needs a small ALIEN_ACR_MAX_LIVE, and checks that
+         ;; credit and channel messages fit the smallest mailbox.
          (env1 (cond
                  (small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0))
-                 ((equal name "t42_acr_sessions") (cons (cons "ALIEN_ACR_MAX_LIVE" "256") env0))
+                 ((equal name "t42_acr_sessions")
+                  (append (list (cons "ALIEN_ACR_MAX_LIVE" "256") (cons "ALIEN_ACR_MAX_MBOX" "4")) env0))
                  ;; t76 drives the lid_seed and test_mon_fail test hooks, which fail closed without this opt-in.
                  ((equal name "t76_acr_wave2_lifecycle") (cons (cons "ALIEN_ACR_TEST_HOOKS" "1") env0))
                  ((equal name "t_w14a_rss_scale") (append (rss-fixture-env tier rss-mode) env0))

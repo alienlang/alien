@@ -450,6 +450,8 @@
     (check (s/protocol-compatible-p client renumbered) "state numbering is irrelevant")
     (check (not (s/protocol-deadlock-free-p client server 0)) "zero capacity")
     (check (not (s/protocol-compatible-p client mismatch)) "payload mismatch")
+    (check (not (s/protocol-compatible-p mismatch (vec (s/ProtocolSend 'other-tag 1) (s/ProtocolEnd))))
+      "payload mismatch when receiving first")
     (check (not (s/protocol-compatible-p client bad-edge)) "invalid state edge")
     (check (not (s/protocol-compatible-p mutual-wait mutual-wait)) "mutual wait")
     (check (not (s/protocol-compatible-p (vec) (vec))) "missing initial state")
@@ -478,6 +480,57 @@
     (check (fx= (reply (s/session-recv peer)) 200) "mbox4 owner recv 2")
     (check (closed (s/session-recv peer) 'normal) "mbox4 half-duplex DOWN preserved")
     (check (null (recv-timeout 0)) "no stale ack/pending/DOWN after half-duplex mbox4")))
+
+;; A window of 3 leaves room for one more message under ALIEN_ACR_MAX_MBOX=4. The credits for three frames must
+;; therefore come back as one message, since the three replies arrive before the owner reads anything.
+(def- test-session-credit-batch-mbox4 () -> bool (!actors !io)
+  (let ((peer (s/session-spawn-bounded 3
+                (lambda ((p (s/SessionPeer i64 i64))) -> bool
+                  (recv-n-session p 0 3)
+                  (send-n-session p 0 3)))))
+    (send-n-session peer 0 3)
+    (wait-until (fx+ (sys-time-ns) 50000000))
+    (recv-n-session peer 0 3)
+    (check (closed (s/session-recv peer) 'normal) "window of 3 ends normally")
+    (check (null (recv-timeout 0)) "nothing left behind by a window of 3")))
+
+;; A choice in a data step must be reported, not skipped to reach the value behind it.
+(def- test-wrong-data-step () -> bool !actors
+  (let ((peer (s/session-spawn
+                (lambda ((p (s/SessionPeer i64 sym))) -> bool
+                  (let ((r (s/session-recv p)))
+                    (s/session-send p (if (s/sessionclosed-p r) (s/sessionclosed-reason r) 'skipped)))))))
+    (s/session-select peer t)
+    (s/session-send peer 1)
+    (check (eq (reply (s/session-recv peer)) 'protocol) "a choice was skipped to reach a later value")
+    (check (closed (s/session-recv peer) 'normal) "wrong data step worker joined")))
+
+;; Read n items and the end, work on for 50 ms, and then report or crash.
+(def- slow-finish ((r (s/BoundedReceiver i64)) (n i64) (crash bool) (report (pid sym))) -> bool (!actors !io)
+  (if (fx> n 0) (progn (reply (s/bounded-chan-recv r)) (slow-finish r (fx- n 1) crash report))
+    (progn
+      (check (closed (s/bounded-chan-recv r) 'closed) "end after every item")
+      (wait-until (fx+ (sys-time-ns) 50000000))
+      (if crash (error "consumer crash after the end") (send report 'finished))
+      t)))
+
+;; Fill a channel of four to a stalled consumer and close it.
+(def- full-close ((crash bool) (report (pid sym))) -> (or bool s/SessionClosed) (!actors !io)
+  (let* ((release (fx+ (sys-time-ns) 50000000))
+         (ch (s/bounded-chan-new 4
+               (lambda ((r (s/BoundedReceiver i64))) -> bool
+                 (wait-until release)
+                 (slow-finish r 4 crash report)))))
+    (send-checked ch 0 4 "fill before close")
+    (s/bounded-chan-close ch)))
+
+;; Close waits for the consumer, whose exit reason it returns. The end of a full channel needs a slot like an item: with
+;; ALIEN_ACR_MAX_MBOX=4 a fifth message to the stalled consumer would fail.
+(def- test-close-joins () -> bool (!actors !io)
+  (check (eq (full-close nil (self)) t) "close of a full channel")
+  (check (eq (recv-match ((quote finished) t) ((:after 0) nil)) t) "close returned before the consumer finished")
+  (check (closed-bool (full-close t (self)) 'error) "close reports a crash after the end")
+  (check (null (recv-timeout 0)) "no stale mail after close"))
 
 ;; Drain n FIFO items and verify the consumer observes SessionClosed with expected reason.
 (def- drain-until-closed ((r (s/BoundedReceiver i64)) (i i64) (n i64) (want sym) (report (pid sym))) -> bool !actors
@@ -881,6 +934,9 @@
   (test-session-exact-credit nil)
   (test-session-exact-credit t)
   (test-session-half-duplex-mbox4)
+  (test-session-credit-batch-mbox4)
+  (test-wrong-data-step)
+  (test-close-joins)
   (test-worker-sees-owner-crash)
   (test-non-owner)
   (test-credit 1)

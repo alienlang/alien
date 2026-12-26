@@ -374,7 +374,8 @@
         (quiet nil)
         (skip ""))
     (append
-      (list (lib-step "t42_acr_sessions" "4" 120 st (list (cons "ALIEN_ACR_MAX_LIVE" "256")) " MAX_LIVE=256" quiet))
+      (list (lib-step "t42_acr_sessions" "4" 120 st (list (cons "ALIEN_ACR_MAX_LIVE" "256") (cons "ALIEN_ACR_MAX_MBOX" "4"))
+              " MAX_LIVE=256 MAX_MBOX=4" quiet))
       (lib-steps "4" 180 st (list "t38_acr_quic_h3" "t63_acr_quic_rfc9001") quiet)
       ;; Production callers of the proved decision rules (bench/verify/acr/).
       (lib-steps "4" 240 st (list "t77_acr_raft_callers" "t78_acr_quic_callers" "t79_acr_h2_recv_flow"

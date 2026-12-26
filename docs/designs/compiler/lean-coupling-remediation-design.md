@@ -476,6 +476,14 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Merge and gossip cases exercise real replicas. A pointwise join law misses encoding and tombstones.
   Generate three histories, permute duplicate merges through encode/decode, and compare canonical visible
   sets after concurrent remove/add.
+- Covered by `t40_acr_crdt_swim.aln` (26 faults, all caught) and `AcrCrdtProof.lean`. Keep for now: the proofs and
+  tests are on main, but its 50 theorems have not been gone through one by one.
+  - Merge laws of all five types on random histories, through the wire format and with repeated delivery: a counter
+    that adds or overwrites, a missing tie-break, a union that drops one side, lost clocks, tombstones or dots.
+  - Add-wins and fresh dots: a reused dot, a clock that stands still, a removal that wins or does nothing, a decoder
+    that accepts a dot above its clock.
+  - The later write wins in a register (proved for all inputs; no test noticed the opposite before).
+  - Values of different types: equal ranks, or the first argument wins.
 - References: `verify-acr`; `R6828`; `docs/acr.md:474`; `docs/designs/compiler/lean-provenance-audit.md:151`;
   `docs/designs/db/alien-db-design.md:561`; `docs/verification-and-security.md:706`.
 
@@ -632,6 +640,17 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Session exchanges do not implement the abstract dual graph verbatim. Generate bounded send/receive/cancel
   traces with peer exit and a full queue; require exactly one result or close and no subsequent successful
   send.
+- Covered by `t42_acr_sessions.aln` (30 faults, 28 caught) and `AcrSessionProof.lean`. Keep for now: the proofs and
+  tests are on main, but its 55 theorems have not been gone through one by one. The runners now give `t42` a mailbox
+  of 4 messages, which its bounds are about. Ten faults show as a call that never returns, which the runner's time
+  limit reports.
+  - Protocol graphs: label, arm or continuation not compared, wrong dual, no capacity.
+  - Session lanes: sends without credit, credit doubled, dropped or returned late or one by one, a wrong step skipped.
+  - Channels: a slot used twice, credit lost, an end or abort without a slot, a close that does not wait, a silent
+    coordinator, a lost exit reason.
+  - Calls: a worker that is not monitored, a lost crash reason.
+  - Not caught: a gate that is not retired by hand, since it also ends with its owner, and channel credit returned one
+    by one. The batch size is proved, and no test makes a coordinator slow enough to collect three messages.
 - References: `verify-acr`; `docs/acr.md:474`; `docs/changelog/2026-12-04.md:74`;
   `docs/changelog/2026-12-05.md:67`; `docs/designs/compiler/lean-provenance-audit.md:161`;
   `docs/verification-and-security.md:525,706`.

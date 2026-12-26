@@ -194,7 +194,13 @@
          (m1 (crdt/lww-merge r1 r2))
          (m2 (crdt/lww-merge r2 r1)))
     (assert-ok "lww tie-break val" (equal (crdt/lww-get m1) "from-b"))
-    (assert-ok "lww tie-break comm" (equal m1 m2)))
+    (assert-ok "lww tie-break comm" (equal m1 m2))
+    ;; A later write wins against every earlier one, whatever replica and value they carry.
+    (assert-ok "lww later write wins"
+      (and (equal (crdt/lww-get (crdt/lww-merge r2 (crdt/lww-new "a" 43 "node-a"))) "a")
+           (equal (crdt/lww-get (crdt/lww-merge (crdt/lww-new "z" -5 "node-z") r1)) "from-a")
+           (equal (crdt/lww-get (crdt/lww-set r2 "a" 43 "node-a")) "a")
+           (equal (crdt/lww-get (crdt/lww-set r2 "z" 41 "node-z")) "from-b"))))
   ;; ORSet add-wins over concurrent remove
   (let* ((base (crdt/orset-add (crdt/orset-new) "r1" "item"))
          (rem-branch (crdt/orset-remove base "item"))
@@ -944,11 +950,33 @@
       (run-swim-timer-saturation-checks n1)
       t)))
 
+;; n bytes b, and x repeated behind them.
+(def- bytes-of ((n i64) (b i64)) -> str (if (fx= n 0) "" (cat (bytes-byte b) (bytes-of (fx- n 1) b))))
+
+;; Equal writes are decided by the greater text, byte by byte with values from 0 to 255 and the shorter text first. The
+;; library compares 8 and 4 bytes at once, so texts of n = 0 to 40 bytes differ at each place i here, by a later smaller
+;; byte too, or by their length. The same order holds for the replicas' names.
+(def- prop-order ((n i64) (i i64)) -> bool
+  (cond
+    ((fx> n 40) t)
+    ((fx> i n) (prop-order (fx+ n 1) 0))
+    (t (let* ((head (bytes-of i 65)) (tail (bytes-of (fx- n i) 90)) (wins (lambda ((lo str) (hi str)) -> bool
+                (and (equal (crdt/lww-get (crdt/lww-merge (crdt/lww-new lo 7 "r") (crdt/lww-new hi 7 "r"))) hi)
+                     (equal (crdt/lww-get (crdt/lww-merge (crdt/lww-new hi 7 "r") (crdt/lww-new lo 7 "r"))) hi)
+                     (equal (crdt/lww-replica (crdt/lww-merge (crdt/lww-new "v" 7 lo) (crdt/lww-new "v" 7 hi))) hi)
+                     (equal (crdt/lww-replica (crdt/lww-merge (crdt/lww-new "v" 7 hi) (crdt/lww-new "v" 7 lo))) hi)))))
+         (assert-ok (cat "order of texts of " (str n) " bytes that differ at " (str i))
+           (and (wins (cat head (bytes-byte 1) tail) (cat head (bytes-byte 255) (bytes-of (fx- n i) 1)))
+                (wins (cat head (bytes-byte 127) tail) (cat head (bytes-byte 128) (bytes-of (fx- n i) 1)))
+                (wins (cat head (bytes-byte 65)) (cat head (bytes-byte 65) (bytes-byte 0) tail))))
+         (prop-order n (fx+ i 1))))))
+
 ;; Entry point: run randomized CRDT property tests and live 5-node SWIM cluster tests.
 (def xa-cli-main () -> i64 (!io !actors)
   (prop-gcounter 40 1001)
   (prop-pncounter 40 2002)
   (prop-lww 40 3003)
+  (prop-order 0 0)
   (prop-orset 40 4004)
   (prop-mvreg 30 5005)
   (run-crdt-semantics)
