@@ -43,11 +43,16 @@
   ;; 2. Sponge construction (FIPS 202 Algorithm 8) with SHA-3 and SHAKE padding
   ;; ---------------------------------------------------------------------------
 
+  ;; Hard runtime ceiling for a single XOF output string (64 MiB) and per-stream 4-way XOF cap ((64 MiB - 800) / 4).
+  (def- max-xof-bytes () -> i64 67108864)
+  (def- max-x4-outlen () -> i64 16777016)
+
   ;; One-shot sponge: absorb msg under (rate, ds) and return exactly outlen output bytes ("" when outlen <= 0).
   (def- sponge ((msg str) (rate i64) (ds i64) (outlen i64)) -> str
-    (if (fx<= outlen 0)
-      ""
-      (bytes-keccak-sponge msg rate ds outlen)))
+    (cond
+      ((fx<= outlen 0) "")
+      ((fx> outlen (max-xof-bytes)) (error "sha3: outlen exceeds 64 MiB limit"))
+      (t (bytes-keccak-sponge msg rate ds outlen))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Public fixed-output hashes and extendable-output functions
@@ -110,9 +115,17 @@
   (def xof-squeeze-blocks ((x Xof) (n i64)) -> Xof
     (let ((rate (xof-rate x))
           (st (xof-st x)))
-      (if (fx<= n 0)
-        (make-xof st rate (xof-fresh x) "")
-        (xof-blocks (if (xof-fresh x) st (bytes-keccak-f1600 st)) (strbuf-new (fx* n rate)) rate n))))
+      (cond
+        ((not (or (fx= rate 136) (fx= rate 168)))
+         (error "sha3: xof-squeeze-blocks rate must be 136 (SHAKE256) or 168 (SHAKE128)"))
+        ((not (fx= (len st) 200))
+         (error "sha3: xof-squeeze-blocks requires 200-byte sponge state"))
+        ((fx<= n 0)
+         (make-xof st rate (xof-fresh x) ""))
+        ((fx> n (fx/ (max-xof-bytes) rate))
+         (error "sha3: xof-squeeze-blocks output exceeds 64 MiB limit"))
+        (t
+         (xof-blocks (if (xof-fresh x) st (bytes-keccak-f1600 st)) (strbuf-new (fx* n rate)) rate n)))))
 
   ;; Squeeze n SHAKE128 blocks (168 bytes each) from x.
   (def shake128-squeeze-blocks ((x Xof) (n i64)) -> Xof
@@ -128,7 +141,7 @@
 
   ;; SHAKE (rate 168 = SHAKE128, 136 = SHAKE256) of four equal-length messages, outlen bytes each, in one 4-lane
   ;; sponge pass. The result holds stream j at [j outlen, (j + 1) outlen), then the four final sponge states; read it
-  ;; with x4-out and x4-xof. Non-SHAKE rates or unequal message lengths raise.
+  ;; with x4-out and x4-xof. Non-SHAKE rates, unequal/oversized messages, or out-of-range outlen raise.
   (def shake-x4 ((m0 str) (m1 str) (m2 str) (m3 str) (rate i64) (outlen i64)) -> str
     (let ((n (len m0)))
       (cond
@@ -136,20 +149,35 @@
          (error "sha3: shake-x4 rate must be 136 (SHAKE256) or 168 (SHAKE128)"))
         ((not (and (fx= (len m1) n) (fx= (len m2) n) (fx= (len m3) n)))
          (error "sha3: shake-x4 messages must have equal lengths"))
+        ((fx> n 16777216)
+         (error "sha3: shake-x4 message length exceeds 16 MiB per stream"))
+        ((or (fx< outlen 0) (fx> outlen (max-x4-outlen)))
+         (error "sha3: shake-x4 outlen out of range"))
         (t (bytes-keccak-xof4x (cat m0 m1 m2 m3) rate 31 outlen)))))
 
   ;; Output stream j (0..3) of a shake-x4 result r made with outlen bytes per stream.
   (def x4-out ((r str) (j i64) (outlen i64)) -> str
-    (sub r (fx* j outlen) (fx* (fx+ j 1) outlen)))
+    (cond
+      ((or (fx< j 0) (fx> j 3))
+       (error "sha3: x4-out lane index must be in 0..3"))
+      ((or (fx< outlen 0) (fx> outlen (max-x4-outlen)))
+       (error "sha3: x4-out outlen out of range"))
+      ((not (fx= (len r) (fx+ (fx* 4 outlen) 800)))
+       (error "sha3: x4-out buffer length mismatch"))
+      (t (sub r (fx* j outlen) (fx* (fx+ j 1) outlen)))))
 
   ;; Continue stream j of a shake-x4 result whose outlen is a whole number of rate blocks: the next squeeze returns
   ;; the block right after the outlen bytes already emitted (bit-identical to squeezing the scalar XOF further).
   (def x4-xof ((r str) (j i64) (outlen i64) (rate i64)) -> Xof
     (cond
+      ((or (fx< j 0) (fx> j 3))
+       (error "sha3: x4-xof lane index must be in 0..3"))
       ((not (or (fx= rate 136) (fx= rate 168)))
        (error "sha3: x4-xof rate must be 136 (SHAKE256) or 168 (SHAKE128)"))
-      ((or (fx< outlen 0) (not (fx= (fxmod outlen rate) 0)))
-       (error "sha3: x4-xof requires non-negative block-aligned outlen"))
+      ((or (fx< outlen 0) (fx> outlen (max-x4-outlen)) (not (fx= (fxmod outlen rate) 0)))
+       (error "sha3: x4-xof requires non-negative block-aligned outlen in range"))
+      ((not (fx= (len r) (fx+ (fx* 4 outlen) 800)))
+       (error "sha3: x4-xof buffer length mismatch"))
       (t
        (let ((o (fx+ (fx* 4 outlen) (fx* 200 j))))
          (make-xof (sub r o (fx+ o 200)) rate (fx= outlen 0) ""))))))
