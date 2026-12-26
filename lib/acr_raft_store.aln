@@ -292,24 +292,23 @@
 
   ;; Compute chained header-covered CRC32C over domain tag ("RWLF" pre-CRC 1034322322), prev-crc, blen, and data[bstart..bend).
   (def- wal-body-crc-slice ((prev-crc i64) (blen i64) (data str) (bstart i64) (bend i64)) -> i64
-    (let* ((hdr (bytes-u64 (u64-bswap (u64-or (u64-shl (u64+ prev-crc 0) 32) (u64+ blen 0)))))
-           (s1 (crc32c-str 1034322322 hdr 0 8)))
+    (let* (((h !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8 0) 4 (u32-be-word blen)) 0 (u32-be-word prev-crc)))
+           (s1 (crc32c-u8-vec 1034322322 h 0 8)))
       (crc32c-str s1 data bstart (fx- bend bstart))))
 
-  ;; Seal an exact-sized !u8-vec (body already in [8..tot)) with [u32 blen][u32 chained-crc] in 1 CRC pass + 0-copy freeze!
+  ;; Seal an exact-sized !u8-vec (body already in [8..tot)) with [u32 blen][u32 chained-crc] (0 u64-boxing, 1 CRC pass, 0-copy!).
   (def- frame-wal-u8! ((u !u8-vec) (prev-crc i64) (blen i64)) -> (pair str i64)
-    (let* ((tot (fx+ blen 8))
-           ((u1 !u8-vec) (u8-vec-set-u64 u 0 (u64-bswap (u64-or (u64-shl (u64+ prev-crc 0) 32) (u64+ blen 0)))))
+    (let* ((tot (fx+ blen 8)) (blen-be (u32-be-word blen))
+           ((u1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 u 4 blen-be) 0 (u32-be-word prev-crc)))
            (crc (crc32c-u8-vec 1034322322 u1 0 tot))
-           ((u2 !u8-vec) (u8-vec-set-u64 u1 0 (u64-bswap (u64-or (u64-shl (u64+ blen 0) 32) (u64+ crc 0))))))
+           ((u2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 u1 4 (u32-be-word crc)) 0 blen-be)))
       (cons (bytes-from-tvec u2 0 tot) crc)))
 
-  ;; Wrap a WAL record body string with [u32 len][u32 chained-crc][body] in one uninitialized !strbuf (0 zero-fill!).
+  ;; Wrap a WAL record body string with [u32 len][u32 chained-crc][body] in one uninitialized !strbuf (0 u64-boxing!).
   (def- frame-wal-rec ((prev-crc i64) (body str)) -> (pair str i64)
     (let* ((blen (len body))
            (crc (wal-body-crc-slice prev-crc blen body 0 blen))
-           ((sb0 !strbuf) (strbuf-push-u64! (strbuf-new (fx+ blen 8))
-                            (u64-bswap (u64-or (u64-shl (u64+ blen 0) 32) (u64+ crc 0))))))
+           ((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx+ blen 8)) (u32-be-word blen)) (u32-be-word crc))))
       (cons (strbuf-to-str (strbuf-push-str! sb0 body)) crc)))
 
   ;; Decode hard-state body at [off, end), returning #(term voted-for voters next-off) or nil.
@@ -663,7 +662,7 @@
              (replay-finish-entries use-map mlog log snap-idx last-idx)
              (cat "corrupted mid-wal frame length at offset " (str off)))
            (let* ((b1 (fx+ b0 rlen))
-                  ((hdr1 !u8-vec) (u8-vec-set-u64 hdr 0 (u64-bswap (u64-or (u64-shl (u64+ prev-crc 0) 32) (u64+ rlen 0)))))
+                  ((hdr1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 hdr 4 (u32-be-word rlen)) 0 (u32-be-word prev-crc)))
                   (actual (crc32c-str (crc32c-u8-vec 1034322322 hdr1 0 8) data b0 (fx- b1 b0))))
              (if (not (fx= actual rcrc))
                (let ((msg (cat "corrupted wal frame crc at offset " (str off))))
@@ -1057,29 +1056,31 @@
          nil)
        'stopped)))
 
-  ;; Copy entries with key in [from, to] into acc; falls back to map-fold when the span exceeds map size.
+  ;; Affine FBIP helper: copy contiguous keys [from, to] from src into unique (!map i64 v) acc in place (1 lookup/hit!).
+  (def- (map-copy-range-fbip v) ((src (map i64 v)) (from i64) (to i64) (acc (!map i64 v))) -> (map i64 v)
+    (let* ((val (get src from))
+           ((acc1 (!map i64 v)) (if (or (not (null val)) (has src from)) (put acc from val) acc)))
+      (if (fx= from to) acc1 (map-copy-range-fbip src (fx+ from 1) to acc1))))
+
+  ;; Copy entries with key in [from, to] into acc (affine FBIP in-place path when acc is empty, map-fold if sparse).
   (def (map-copy-range v) ((src (map i64 v)) (from i64) (to i64) (acc (map i64 v))) -> (map i64 v)
     (cond
       ((fx> from to) acc)
       ((or (fx< from 0) (fx< to 0) (fx> (fx- to from) (len src)))
-       (map-fold (lambda ((a (map i64 v)) (k i64) (val v)) -> (map i64 v)
-                   (if (and (fx>= k from) (fx<= k to)) (put a k val) a))
-                 acc src))
-      (t
-       (let ((acc1 (if (has src from) (put acc from (get src from)) acc)))
-         (if (fx= from to) acc1 (map-copy-range src (fx+ from 1) to acc1))))))
+       (map-fold (lambda ((a (map i64 v)) (k i64) (val v)) -> (map i64 v) (if (and (fx>= k from) (fx<= k to)) (put a k val) a)) acc src))
+      ((fx= (len acc) 0) (map-copy-range-fbip src from to (make-map)))
+      (t (let* ((val (get src from)) (acc1 (if (or (not (null val)) (has src from)) (put acc from val) acc)))
+           (if (fx= from to) acc1 (map-copy-range src (fx+ from 1) to acc1))))))
 
-  ;; Remove every entry with key in [from, to]; falls back to map-fold when the span exceeds map size.
+  ;; Remove every entry with key in [from, to] (direct del skips redundant has; falls back to map-fold if span > len).
+  (def- (map-drop-loop v) ((m (map i64 v)) (from i64) (to i64)) -> (map i64 v)
+    (let ((m1 (del m from))) (if (fx= from to) m1 (map-drop-loop m1 (fx+ from 1) to))))
   (def (map-drop-range v) ((m (map i64 v)) (from i64) (to i64)) -> (map i64 v)
     (cond
       ((fx> from to) m)
       ((or (fx< from 0) (fx< to 0) (fx> (fx- to from) (len m)))
-       (map-fold (lambda ((a (map i64 v)) (k i64) (val v)) -> (map i64 v)
-                   (if (and (fx>= k from) (fx<= k to)) a (put a k val)))
-                 (make-map) m))
-      (t
-       (let ((m1 (if (has m from) (del m from) m)))
-         (if (fx= from to) m1 (map-drop-range m1 (fx+ from 1) to))))))
+       (map-fold (lambda ((a (map i64 v)) (k i64) (val v)) -> (map i64 v) (if (and (fx>= k from) (fx<= k to)) a (put a k val))) (make-map) m))
+      (t (map-drop-loop m from to))))
 
   ;; Spawn the per-cluster durable storage actor rooted at data-dir.
   (def raft-store-actor-start ((data-dir str)) -> (pid RaftStoreMsg) (!fs !actors !try)

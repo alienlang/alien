@@ -140,13 +140,15 @@
         (values 0 -1)
         (values (bytes-u32-at s p) (fx+ p 4)))))
 
-  ;; True when s[i, n) is well-formed UTF-8 (8-byte SWAR ASCII fast path + strict RFC 3629 multi-byte validation).
+  ;; True when s[i, n) is well-formed UTF-8 (8B + 4B SWAR ASCII fast paths + strict RFC 3629 multi-byte validation).
   ;; Strictly bounded by n so scanning short names inside a large binary is always O(n - i).
   (def utf8-ok ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((and (fx<= (fx+ i 8) n) (u64= (u64-and (bytes-u64-at s i) 9259542123273814144) 0))
        (utf8-ok s (fx+ i 8) n))
+      ((and (fx<= (fx+ i 4) n) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+       (utf8-ok s (fx+ i 4) n))
       (t
        (let ((b (byte s i)))
          (cond
