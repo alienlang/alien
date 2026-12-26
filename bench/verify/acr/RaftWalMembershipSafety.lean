@@ -1,21 +1,24 @@
+-- @alien-proof: pinned-model
+-- @alien-pins: bench/verify/acr/RaftWalMembershipSafety.pins
 /- Wave 12F ACR Raft durability and membership formal verification (Proof #14): the `RWL2`
    chained-CRC32C write-ahead log with atomic snapshots and crash recovery, Raft §6 single-server
    dynamic membership, and the Wave 12C packed `AppendEntriesResp` wire plus `acr-make-ref`.
    Dependency-free Lean 4 (core Init only, no imports, no Lake, no Mathlib). 0 sorry, 0 axiom,
    0 admit, 0 native_decide, 0 partial, 0 unsafe.
 
-   Sources modeled (`origin/main` after Wave 11E and Wave 12C, `f03abc59b`):
+   Sources modeled (`origin/main` after Wave 11E and Wave 12C, mid-file fail-closed):
    - `lib/acr_raft_store.aln`: `RaftRecovered` (:39), `voters-has` (:80), `voters-add` (:84),
-     `voters-rem` (:92), `enc-u32` (:119), `dec-u32` (:135), `enc-wal-entry` (:187),
-     `dec-wal-entry` (:208), `wal-init-crc` (:251), `wal-body-crc` (:254), `frame-wal-rec` (:259),
-     `dec-meta-body` (:272), `wal-header` (:313), `encode-wal-meta` / `-append` / `-truncate`
-     (:316-325), `append-sync` (:351), `write-atomic` (:365), `truncate-wal-file` (:396),
-     `ReplayAcc` (:412), `drop-after-loop` (:420), `put-entries-loop` (:425), `apply-wal-body`
-     (:434), `frame-header-plausible-p` (:459), `valid-wal-body-p` (:483), `valid-frame-chain-p`
-     (:501), `has-valid-frame-after-loop` (:521), `has-valid-frame-after` (:537),
-     `classify-tail-scan` (:541), `replay-wal-loop` (:551), `collect-post-snap` (:586),
-     `recover-dir-with-crc` (:632), `recover-wal-stage` (:665), `handle-init-node` (:746),
-     `handle-save-snap` (:787), `append-chained-frame` (:819).
+     `voters-rem` (:92), `dec-u32` (:194), `dec-wal-entry` (:242), `wal-entries-end` (:269),
+     `wal-init-crc` (:292), `wal-body-crc-slice` (:295), `frame-wal-rec` (:301),
+     `dec-meta-body` (:309), `wal-header` (:347), `encode-wal-meta` / `-append` / `-truncate`
+     (:350-361), `append-sync` (:392), `write-atomic` (:403), `truncate-wal-file` (:434),
+     `ReplayAcc` (:450), `drop-after` (:462), `apply-wal-meta` (:473),
+     `frame-header-plausible-p` (:484), `wal-body-end` (:504), `probe-valid-frame` (:520),
+     `valid-frame-chain-p` (:532), `has-reconstructed-frame-after` (:540),
+     `has-valid-frame-after-loop` (:553), `classify-tail-scan` (:586),
+     `replay-wal-loop` (:635), `collect-post-snap` (:739), `recover-dir-with-crc` (:786),
+     `recover-wal-stage` (:819), `handle-init-node` (:890), `handle-save-snap` (:918),
+     `append-chained-frame` (:950).
    - `lib/acr_raft.aln`: `election-ticks` (:233), `raft-majority` (:238), `raft-log-up-to-date`
      (:242), `raft-term-at` (:249), `raft-log-entries` (:273), `st-append` (:299),
      `st-truncate-after` (:304), `step-down-if-higher` (:343), `raft-request-vote` (:392),
@@ -44,8 +47,11 @@
       with the writer's chain CRC (`recoverWal_chain`), and stays exact across restart plus append
       (`restart_append_continues`); a torn tail recovers exactly the committed prefix or fails
       closed, and unconditionally so for tails of at most 9 bytes (`torn_tail_prefix_or_fail_closed`,
-      `torn_tail_short_exact`); a corrupted interior frame that keeps its CRC word or its length
-      word and that the checksum detects makes recovery fail closed (`mid_wal_corruption_fail_closed`);
+      `torn_tail_short_exact`); a corrupted interior frame that keeps its CRC word, its length
+      word, or an intact self-delimiting body (`has-reconstructed-frame-after`), or a non-torn
+      9+ B / sector / page overwrite followed by at least two valid frames (seedless rescan in
+      `has-valid-frame-after-loop`), makes recovery fail closed
+      (`mid_wal_corruption_fail_closed`);
       a forged or mis-chained last frame is never applied (`forged_tail_never_applied`,
       `bad_crc_tail_never_applied`); every crash point of `handle-save-snap` after its first rename
       recovers exactly the new `(term, voted-for, voters, snapshot index, term, voters, KV,
@@ -84,10 +90,14 @@
      plausible real bodies and a 32-bit CRC. Corruption theorems assume the corruption is detected
      (`Detected`: the recomputed chained CRC differs or the body fails to decode), which is what
      CRC32C guarantees for bursts of at most 32 bits; collisions are outside the model.
-   - A destroyed length word together with a destroyed CRC word in the same interior frame is not
-     rejected by the source: the tail scan chains from the destroyed CRC, finds no suffix and
-     truncates (`wit_boundary_double_header_truncates`). Every single-word header corruption is
-     rejected.
+   - Mid-file double-header overwrites with an intact body are rejected by
+     `has-reconstructed-frame-after` (including consecutive trailing zeroed headers), and
+     9+ B / 512 B sector / 4 KiB page overwrites whose header cannot come from a torn append
+     are rejected by the seedless rescan in `has-valid-frame-after-loop` whenever at least two
+     valid frames follow (`mid_wal_corruption_fail_closed`,
+     `wit_boundary_double_header_truncates`). Only a 9+ B overwrite destroying both header and
+     body type byte with at most one valid frame left after the damaged block (or a single
+     corrupted trailing frame at EOF) falls back to torn truncation.
    - Files are byte lists; `fd-write-append`, `fdatasync`, `rename` and `fsync-dir` are taken to
      make each `append-sync` frame and each `write-atomic` file all-or-nothing, except that a crash
      inside `append-sync` may leave any strict prefix of the frame (the torn tail). `snap.bin` and
@@ -274,14 +284,16 @@ inductive Rec where
   | trunc (keep : Nat)
   deriving DecidableEq, Repr
 
-/-- Body codec and checksum: `enc` is `encode-wal-meta` / `-append` / `-truncate` without the frame,
-`dec` is `valid-wal-body-p` with the decoder of `apply-wal-body`, `plaus` is the body-dependent part
-of `frame-header-plausible-p` (type byte and type-specific counts), `crc` is `bytes-crc32c`. -/
+/-- Body codec and checksum: `enc` is `encode-wal-meta` / `-append` / `-truncate` body,
+`dec` is the body check of `wal-body-end` / `apply-wal-meta` / `dec-wal-entry`, `plaus` is the
+body-dependent part of `frame-header-plausible-p`, `crc` is `bytes-crc32c`, and `bodyEnd` is
+`wal-body-end` (returning the exact end offset of a complete valid body starting at `b0`). -/
 structure Fmt where
-  enc : Rec → Bytes
-  dec : Bytes → Option Rec
-  plaus : Bytes → Bool
-  crc : Bytes → Nat
+  enc : Rec -> Bytes
+  dec : Bytes -> Option Rec
+  plaus : Bytes -> Bool
+  crc : Bytes -> Nat
+  bodyEnd : Bytes -> Nat -> Nat -> Option Nat
 
 /-- The laws every theorem assumes of the codec: decoding inverts encoding, a real record passes
 the plausibility pre-filter, and the checksum is a 32-bit word. -/
@@ -343,34 +355,64 @@ def applyRec (acc : ReplayAcc) : Rec → ReplayAcc
   | .app es => { acc with log := putAll acc.log es, hi := maxIdx acc.hi es }
   | .trunc k => { acc with log := dropRange acc.log (k + 1) acc.hi, hi := min k acc.hi }
 
-/-- Scan status: `'found`, `'miss` (also the `'none` of `has-valid-frame-after`), `'budget-exhausted`. -/
+/-- Scan status: `'found`, `'miss` (`'none` of the tail scans), `'budget-exhausted`. -/
 inductive Scan where
   | found
   | miss
   | exhausted
   deriving DecidableEq, Repr
 
-/-- `frame-header-plausible-p`, `lib/acr_raft_store.aln:459`. -/
+/-- `frame-header-plausible-p`, `lib/acr_raft_store.aln:484`. -/
 def plausible (F : Fmt) (d : Bytes) (pos n : Nat) : Bool :=
-  decide (pos + 9 ≤ n) && decide (rd d pos ≤ 2) && decide (1 ≤ dec32 d pos) &&
-    decide (dec32 d pos ≤ maxRec) && decide (pos + 8 + dec32 d pos ≤ n) &&
+  decide (pos + 9 <= n) && decide (rd d pos <= 2) && decide (1 <= dec32 d pos) &&
+    decide (dec32 d pos <= maxRec) && decide (pos + 8 + dec32 d pos <= n) &&
     F.plaus (slice d (pos + 8) (pos + 8 + dec32 d pos))
 
-/-- `valid-frame-chain-p`, `lib/acr_raft_store.aln:501`, with fuel (exhausted fuel fails closed). -/
-def chainScan (F : Fmt) (d : Bytes) (n : Nat) : Nat → Nat → Nat → Nat → Nat → Scan × Nat
+/-- `probe-valid-frame`, `lib/acr_raft_store.aln:520`: probe one chained-CRC frame at `pos`. -/
+def probeFrame (F : Fmt) (d : Bytes) (n pos prev budget : Nat) : Prod Scan Nat :=
+  if plausible F d pos n = false then (.miss, budget)
+  else if budget < dec32 d pos then (.exhausted, 0)
+  else if chainCrc F prev (slice d pos (pos + 4))
+        (slice d (pos + 8) (pos + 8 + dec32 d pos)) = dec32 d (pos + 4) /\
+      (F.dec (slice d (pos + 8) (pos + 8 + dec32 d pos))).isSome = true then
+    (.found, budget - dec32 d pos)
+  else (.miss, budget - dec32 d pos)
+
+/-- `valid-frame-chain-p`, `lib/acr_raft_store.aln:532`, with fuel (exhausted fuel fails). -/
+def chainScan (F : Fmt) (d : Bytes) (n : Nat) :
+    Nat -> Nat -> Nat -> Nat -> Nat -> Prod Scan Nat
   | 0, _, _, _, _ => (.exhausted, 0)
   | fuel + 1, pos, prev, frames, budget =>
     if pos = n then (if 0 < frames then .found else .miss, budget)
     else if plausible F d pos n = false then (.miss, budget)
     else if budget < dec32 d pos then (.exhausted, 0)
-    else if chainCrc F prev (slice d pos (pos + 4)) (slice d (pos + 8) (pos + 8 + dec32 d pos)) =
-          dec32 d (pos + 4) ∧ (F.dec (slice d (pos + 8) (pos + 8 + dec32 d pos))).isSome = true then
+    else if chainCrc F prev (slice d pos (pos + 4))
+          (slice d (pos + 8) (pos + 8 + dec32 d pos)) =
+          dec32 d (pos + 4) /\
+          (F.dec (slice d (pos + 8) (pos + 8 + dec32 d pos))).isSome = true then
       chainScan F d n fuel (pos + 8 + dec32 d pos) (dec32 d (pos + 4)) (frames + 1)
         (budget - dec32 d pos)
     else (.miss, budget - dec32 d pos)
 
-/-- `has-valid-frame-after-loop`, `lib/acr_raft_store.aln:521`. -/
-def scanLoop (F : Fmt) (d : Bytes) (n : Nat) : Nat → Nat → Nat → Nat → Scan
+/-- `has-reconstructed-frame-after`, `lib/acr_raft_store.aln:540`: reconstruct chained CRCs
+across header-corrupted intact bodies from `pos` within `budget` (`seen` marks 2nd+ body). -/
+def reconScan (F : Fmt) (d : Bytes) (n : Nat) : Nat -> Nat -> Nat -> Nat -> Bool -> Scan
+  | 0, _, _, _, _ => .exhausted
+  | fuel + 1, pos, prev, budget, seen =>
+    match F.bodyEnd d (pos + 8) n with
+    | none => .miss
+    | some b1 =>
+      if b1 <= pos + 8 \/ n < b1 then .miss
+      else if b1 = n then (if seen then .found else .miss)
+      else
+        let crc1 := chainCrc F prev (u32be (b1 - (pos + 8))) (slice d (pos + 8) b1)
+        match probeFrame F d n b1 crc1 budget with
+        | (.found, _) => .found
+        | (.exhausted, _) => .exhausted
+        | (.miss, rem) => reconScan F d n fuel b1 crc1 rem true
+
+/-- `has-valid-frame-after-loop` (seeded), `lib/acr_raft_store.aln:553`. -/
+def scanLoop (F : Fmt) (d : Bytes) (n : Nat) : Nat -> Nat -> Nat -> Nat -> Scan
   | 0, pos, _, _ => if n < pos + 9 then .miss else .exhausted
   | s + 1, pos, prev, cb =>
     if n < pos + 9 then .miss
@@ -381,9 +423,47 @@ def scanLoop (F : Fmt) (d : Bytes) (n : Nat) : Nat → Nat → Nat → Nat → S
       | (.exhausted, _) => .exhausted
       | (.miss, cb') => scanLoop F d n s (pos + 1) prev cb'
 
-/-- `has-valid-frame-after`, `lib/acr_raft_store.aln:537`: `n` steps, `n + 32 MiB` CRC budget. -/
+/-- Seeded call to `has-valid-frame-after-loop` (`n` steps, `n + 32 MiB` CRC budget). -/
 def hasValidAfter (F : Fmt) (d : Bytes) (n pos prev : Nat) : Scan :=
   scanLoop F d n n pos prev (n + maxRec)
+
+/-- Pure combiner for one candidate probe in seedless mode (keeps proofs O(1)). -/
+def seedlessCombine (pv : Prod Scan Nat) (ok : Bool) : Prod Scan Nat :=
+  match pv with
+  | (.exhausted, _) => (.exhausted, 0)
+  | (.found, rem) => if ok = true then (.found, rem) else (.miss, rem)
+  | (.miss, rem) => (.miss, rem)
+
+/-- One candidate probe in seedless mode of `has-valid-frame-after-loop` (`prev-crc < 0`). -/
+def seedlessStep (F : Fmt) (d : Bytes) (n pos cb : Nat) : Prod Scan Nat :=
+  seedlessCombine
+    (probeFrame F d n (pos + 8 + dec32 d pos) (dec32 d (pos + 4)) cb)
+    (F.dec (slice d (pos + 8) (pos + 8 + dec32 d pos))).isSome
+
+/-- Bounded forward loop parameterized by one candidate step (O(1) equation lemmas). -/
+def scanWith (F : Fmt) (d : Bytes) (n : Nat) (step : Nat -> Nat -> Prod Scan Nat) :
+    Nat -> Nat -> Nat -> Scan
+  | 0, pos, _ => if n < pos + 9 then .miss else .exhausted
+  | s + 1, pos, cb =>
+    if n < pos + 9 then .miss
+    else if cb = 0 then .exhausted
+    else if plausible F d pos n = false then scanWith F d n step s (pos + 1) cb
+    else match step pos cb with
+      | (.found, _) => .found
+      | (.exhausted, _) => .exhausted
+      | (.miss, rem) => scanWith F d n step s (pos + 1) rem
+
+/-- `has-valid-frame-after-loop` (seedless `prev-crc < 0`), `lib/acr_raft_store.aln:562`:
+each plausible frame's own stored CRC seeds a `probe-valid-frame` check at its end offset. -/
+def seedlessLoop (F : Fmt) (d : Bytes) (n steps pos cb : Nat) : Scan :=
+  scanWith F d n (seedlessStep F d n) steps pos cb
+
+/-- Non-torn header guard of `classify-tail-scan` (`lib/acr_raft_store.aln:595`). -/
+def nonTornHdr (d : Bytes) (off n : Nat) : Bool :=
+  let rlen := dec32 d off
+  let b0 := off + 8
+  decide (rlen = 0) || decide (maxRec < rlen) ||
+    (decide (b0 < n) && (decide (rd d b0 < 1) || decide (3 < rd d b0)))
 
 /-- Replay errors (the `Err` strings of `replay-wal-loop` and `recover-wal-stage`). -/
 inductive WalErr where
@@ -405,12 +485,32 @@ def Outcome.isErr : Outcome → Bool
   | .ok .. => false
   | .err _ => true
 
-/-- `classify-tail-scan`, `lib/acr_raft_store.aln:541`. -/
-def classify (F : Fmt) (d : Bytes) (n off rcrc prev : Nat) (acc : ReplayAcc) (e : WalErr) : Outcome :=
-  match hasValidAfter F d n (off + 1) rcrc with
+/-- Pure status combiner for `classify-tail-scan` (keeps all case proofs O(1)). -/
+def classifyCombine (r s1 s2 : Scan) (nt : Bool) (acc : ReplayAcc)
+    (off prev : Nat) (e : WalErr) : Outcome :=
+  match r with
   | .found => .err e
   | .exhausted => .err .scanBudget
-  | .miss => .ok acc off true prev
+  | .miss =>
+    match s1 with
+    | .found => .err e
+    | .exhausted => .err .scanBudget
+    | .miss =>
+      if nt then
+        match s2 with
+        | .found => .err e
+        | .exhausted => .err .scanBudget
+        | .miss => .ok acc off true prev
+      else .ok acc off true prev
+
+/-- `classify-tail-scan`, `lib/acr_raft_store.aln:586`. -/
+def classify (F : Fmt) (d : Bytes) (n off rcrc prev : Nat) (acc : ReplayAcc)
+    (e : WalErr) : Outcome :=
+  classifyCombine
+    (reconScan F d n (n + 1) off prev (n + maxRec) false)
+    (hasValidAfter F d n (off + 1) rcrc)
+    (seedlessLoop F d n n (off + 8) (n + maxRec))
+    (nonTornHdr d off n) acc off prev e
 
 /-- `replay-wal-loop`, `lib/acr_raft_store.aln:551`, with fuel. -/
 def replay (F : Fmt) (d : Bytes) (n : Nat) : Nat → Nat → Nat → ReplayAcc → Outcome
@@ -767,24 +867,37 @@ theorem scanLoop_short (F : Fmt) (d : Bytes) (n steps pos prev cb : Nat) (h : n 
 
 /-- `classify-tail-scan` either truncates back to the frame start with the prefix state, or fails
 closed; it never yields any other state. -/
-theorem classify_cases (F : Fmt) (d : Bytes) (n off rcrc prev : Nat) (acc : ReplayAcc) (e : WalErr) :
-    classify F d n off rcrc prev acc e = .ok acc off true prev ∨
+theorem classify_cases (F : Fmt) (d : Bytes) (n off rcrc prev : Nat) (acc : ReplayAcc)
+    (e : WalErr) :
+    classify F d n off rcrc prev acc e = .ok acc off true prev \/
       (classify F d n off rcrc prev acc e).isErr = true := by
-  unfold Outcome.isErr classify hasValidAfter; split <;> simp_all
+  have hcomb : forall (r s1 s2 : Scan) (nt : Bool),
+      classifyCombine r s1 s2 nt acc off prev e = .ok acc off true prev \/
+        (classifyCombine r s1 s2 nt acc off prev e).isErr = true := by
+    intro r s1 s2 nt
+    cases r <;> cases s1 <;> cases nt <;> cases s2 <;> simp [classifyCombine, Outcome.isErr]
+  exact hcomb _ _ _ _
 
 /-- `classify-tail-scan` fails closed whenever a genuine chained suffix follows the bad frame. -/
 theorem classify_err_of_genuine (F : Fmt) (hF : F.Lawful) (d : Bytes) (off rcrc prev p : Nat)
-    (acc : ReplayAcc) (e : WalErr) (hg : GenuineAt F d p rcrc) (hp : off + 1 ≤ p) :
+    (acc : ReplayAcc) (e : WalErr) (hg : GenuineAt F d p rcrc) (hp : off + 1 <= p) :
     (classify F d d.length off rcrc prev acc e).isErr = true := by
-  have hpl : p ≤ d.length := by
-    obtain ⟨pre, rs, hpre, -, -, hd⟩ := hg
-    rw [hd, ← hpre]; simp
-  have := scanLoop_not_miss F hF d p rcrc hg d.length (off + 1) (d.length + maxRec) hp (by omega)
-  unfold classify hasValidAfter
-  cases h : scanLoop F d d.length d.length (off + 1) rcrc (d.length + maxRec) with
-  | found => simp [Outcome.isErr]
-  | exhausted => simp [Outcome.isErr]
-  | miss => exact absurd h this
+  have hpl : p <= d.length := by
+    cases hg with
+    | intro pre h1 =>
+      cases h1 with
+      | intro rs h2 =>
+        have hpre := h2.1
+        have hd := h2.2.2.2
+        rw [hd, <- hpre]; simp
+  have hnm := scanLoop_not_miss F hF d p rcrc hg d.length (off + 1) (d.length + maxRec)
+    hp (by omega)
+  have hcomb : forall (r s1 s2 : Scan) (nt : Bool), Not (s1 = .miss) ->
+      (classifyCombine r s1 s2 nt acc off prev e).isErr = true := by
+    intro r s1 s2 nt hs1
+    cases r <;> try rfl
+    cases s1 <;> first | rfl | exact absurd rfl hs1
+  exact hcomb _ _ _ _ hnm
 
 /-- Every recovery of `header ++ chain ++ T` reaches offset `8 + |chain|` with the chain applied. -/
 theorem recoverWal_reach (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r ∈ rs, F.Small r)
@@ -913,8 +1026,36 @@ theorem torn_tail_short_exact (F : Fmt) (hF : F.Lawful) (rs : List Rec)
         8 + (chainBytes F walInitCrc rs).length + t := by
       simp only [List.length_append, List.length_take]
       rw [List.length_append] at hpre; omega
+    generalize hd : walHeader ++ chainBytes F walInitCrc rs ++
+        (frameBytes F (chainEnd F walInitCrc rs) r).take t = d at hdl |-
+    generalize hoff : 8 + (chainBytes F walInitCrc rs).length = off at hdl |-
+    have hrec : reconScan F d d.length (d.length + 1) off
+        (chainEnd F walInitCrc rs) (d.length + maxRec) false = .miss := by
+      rw [reconScan.eq_2]
+      cases F.bodyEnd d (off + 8) d.length with
+      | none => rfl
+      | some b1 =>
+        dsimp only
+        by_cases h1 : b1 <= off + 8 \/ d.length < b1
+        . simp only [h1, reduceIte]
+        . have hb1 : b1 = d.length := by omega
+          simp only [h1, reduceIte]; rw [hb1]; simp only [reduceIte, Bool.false_eq_true]
+    have hsl : forall (n steps pos cb : Nat), n < pos + 9 ->
+        seedlessLoop F d n steps pos cb = .miss := by
+      intro n steps pos cb hlt
+      unfold seedlessLoop
+      cases steps with
+      | zero => rw [scanWith.eq_1]; simp only [hlt, reduceIte]
+      | succ s => rw [scanWith.eq_2]; simp only [hlt, reduceIte]
     unfold classify hasValidAfter
-    rw [scanLoop_short F _ _ _ _ _ _ (by omega)]
+    rw [hrec, scanLoop_short F d d.length d.length (off + 1) _ (d.length + maxRec) (by omega),
+      hsl d.length d.length (off + 8) (d.length + maxRec) (by omega)]
+    have hcomb : forall (nt : Bool),
+        classifyCombine .miss .miss .miss nt (rs.foldl applyRec acc0) off
+          (chainEnd F walInitCrc rs) (.badLen off) =
+        .ok (rs.foldl applyRec acc0) off true (chainEnd F walInitCrc rs) := by
+      intro nt; cases nt <;> rfl
+    exact hcomb _
 end Rwl2WalRecovery
 
 namespace Rwl2WalRecovery
@@ -943,17 +1084,26 @@ def Detected (F : Fmt) (d : Bytes) (off prev : Nat) : Prop :=
       dec32 d (off + 4) ∨
     F.dec (slice d (off + 8) (off + 8 + dec32 d off)) = none
 
-/-- **Mid-WAL corruption fails closed.** Replace one interior frame (any record `0 <= i < k` that
-is followed by at least one more genuine frame) by bytes `X` that keep either the stored CRC word
-or a consistent length word, and that the checksum detects. Recovery returns `Err`: it never
-truncates the committed suffix away and never applies a corrupted record. When only the length
-word survives, the replay rejects directly (`rec-end < n`); when only the CRC word survives, the
-torn-tail scan finds the genuine suffix chained from that CRC. -/
+/-- **Mid-WAL corruption fails closed.** Replace one interior frame (any record `0 <= i < k`
+followed by at least one genuine frame) by detected bytes `X` (`8 <= X.length`) in any of four
+regimes: (1) intact CRC word (caught by seeded `has-valid-frame-after-loop`), (2) intact
+consistent length word (rejected directly on `b1 < n`), (3) both header words destroyed with
+intact self-delimiting body (`has-reconstructed-frame-after`), or (4) 9+ B / sector / page
+overwrite with a non-torn header (`rlen = 0`, `rlen > 32 MiB`, or type byte outside `1..3`)
+followed by at least two genuine frames (caught by seedless `has-valid-frame-after-loop`). -/
 theorem mid_wal_corruption_fail_closed (F : Fmt) (hF : F.Lawful) (rs1 rs2 : List Rec)
     (hs1 : ∀ r ∈ rs1, F.Small r) (hs2 : ∀ r ∈ rs2, F.Small r) (hne : rs2 ≠ []) (X : Bytes)
     (c : Nat) (acc0 : ReplayAcc) (hX : 8 ≤ X.length)
-    (hfield : (X.drop 4).take 4 = u32be c ∨
-      (dec32 X 0 + 8 = X.length ∧ 1 ≤ dec32 X 0 ∧ dec32 X 0 ≤ maxRec))
+    (hfield : (X.drop 4).take 4 = u32be c \/
+      (dec32 X 0 + 8 = X.length /\ 1 <= dec32 X 0 /\ dec32 X 0 <= maxRec) \/
+      (exists r : Rec, F.Small r /\ X.length = 8 + (F.enc r).length /\
+        slice X 8 X.length = F.enc r /\ c = frameCrc F (chainEnd F walInitCrc rs1) r /\
+        F.bodyEnd (walHeader ++ chainBytes F walInitCrc rs1 ++ (X ++ chainBytes F c rs2))
+          (8 + (chainBytes F walInitCrc rs1).length + 8)
+          (walHeader ++ chainBytes F walInitCrc rs1 ++ (X ++ chainBytes F c rs2)).length =
+          some (8 + (chainBytes F walInitCrc rs1).length + X.length)) \/
+      ((dec32 X 0 = 0 \/ maxRec < dec32 X 0 \/
+        (9 <= X.length /\ (rd X 8 < 1 \/ 3 < rd X 8))) /\ 2 <= rs2.length))
     (hc : c < 4294967296)
     (hdet : Detected F (walHeader ++ chainBytes F walInitCrc rs1 ++ (X ++ chainBytes F c rs2))
       (8 + (chainBytes F walInitCrc rs1).length) (chainEnd F walInitCrc rs1)) :
@@ -966,64 +1116,303 @@ theorem mid_wal_corruption_fail_closed (F : Fmt) (hF : F.Lawful) (rs1 rs2 : List
       8 + (chainBytes F walInitCrc rs1).length := by simp [walHeader, magicRwl2, u32be]; omega
   generalize hoff : 8 + (chainBytes F walInitCrc rs1).length = off at *
   have h9 := chainBytes_length_ge F rs2 hs2 c
-  have hrs2 : 1 ≤ rs2.length := by
+  have hrs2 : 1 <= rs2.length := by
     cases rs2 with
     | nil => exact absurd rfl hne
     | cons _ _ => simp
   have hdl : d.length = off + X.length + (chainBytes F c rs2).length := by
-    rw [← hD]; simp only [List.length_append]; rw [List.length_append] at hpre; omega
+    rw [<- hD]; simp only [List.length_append]; rw [List.length_append] at hpre; omega
   have hlen0 : dec32 d off = dec32 X 0 := by
-    rw [← hD, ← hpre]
-    have := dec32_append_right (walHeader ++ chainBytes F walInitCrc rs1) (X ++ chainBytes F c rs2) 0
+    rw [<- hD, <- hpre]
+    have := dec32_append_right (walHeader ++ chainBytes F walInitCrc rs1)
+      (X ++ chainBytes F c rs2) 0
     simp only [Nat.add_zero] at this; rw [this]; simp only [dec32]
-    rw [rd_append_left X (chainBytes F c rs2) 0 (by omega), rd_append_left X (chainBytes F c rs2) 1 (by omega),
-      rd_append_left X (chainBytes F c rs2) 2 (by omega), rd_append_left X (chainBytes F c rs2) 3 (by omega)]
-  have hcrcw : (X.drop 4).take 4 = u32be c → dec32 d (off + 4) = c := by
+    rw [rd_append_left X (chainBytes F c rs2) 0 (by omega),
+      rd_append_left X (chainBytes F c rs2) 1 (by omega),
+      rd_append_left X (chainBytes F c rs2) 2 (by omega),
+      rd_append_left X (chainBytes F c rs2) 3 (by omega)]
+  have hcrcw : (X.drop 4).take 4 = u32be c -> dec32 d (off + 4) = c := by
     intro hw; apply dec32_of_window _ _ _ _ hc
-    rw [← hD, ← hpre, drop_len_add, List.drop_append_of_le_length (by omega),
+    rw [<- hD, <- hpre, drop_len_add, List.drop_append_of_le_length (by omega),
       List.take_append_of_le_length (by simp; omega)]
     exact hw
   have hgen : GenuineAt F d (off + X.length) c :=
-    ⟨walHeader ++ chainBytes F walInitCrc rs1 ++ X, rs2, by simp only [List.length_append]; rw [List.length_append] at hpre; omega, hne, hs2,
-      by rw [← hD]; simp [List.append_assoc]⟩
-  have herr : ∀ prev acc e, (X.drop 4).take 4 = u32be c →
+    Exists.intro (walHeader ++ chainBytes F walInitCrc rs1 ++ X)
+      (Exists.intro rs2
+        (And.intro (by simp only [List.length_append]; rw [List.length_append] at hpre; omega)
+          (And.intro hne
+            (And.intro hs2 (by rw [<- hD]; simp [List.append_assoc])))))
+  have hprobe_gen : forall (pre : Bytes) (r : Rec) (post : Bytes) (pr cb : Nat),
+      F.Small r -> d = pre ++ (frameBytes F pr r ++ post) ->
+      (probeFrame F d d.length pre.length pr cb).1 = .found \/
+      (probeFrame F d d.length pre.length pr cb).1 = .exhausted := by
+    intro pre r post pr cb hr hdp
+    have hff := frame_fields F hF r hr pre post pr
+    have h1 := hff.1; have h2 := hff.2.1; have h3 := hff.2.2.1; have h4 := hff.2.2.2
+    rw [<- hdp] at h1 h2 h3 h4
+    have hp := plausible_frame F hF r hr pre post pr d hdp
+    unfold probeFrame
+    simp only [hp, Bool.true_eq_false, reduceIte, h1, h2, h3, h4,
+      hF.dec_enc, Option.isSome_some]
+    by_cases hcb : cb < (F.enc r).length
+    . right; simp [hcb]
+    . have hcc : chainCrc F pr (u32be (F.enc r).length) (F.enc r) = frameCrc F pr r := rfl
+      left; simp only [hcb, reduceIte, hcc, and_self]
+  have herr_recon : forall acc e,
+      (exists r : Rec, F.Small r /\ X.length = 8 + (F.enc r).length /\
+        slice X 8 X.length = F.enc r /\ c = frameCrc F (chainEnd F walInitCrc rs1) r /\
+        F.bodyEnd d (off + 8) d.length = some (off + X.length)) ->
+      (classify F d d.length off (dec32 d (off + 4))
+        (chainEnd F walInitCrc rs1) acc e).isErr = true := by
+    intro acc e hex
+    cases hex with
+    | intro r hrest =>
+      have hr := hrest.1; have hXl := hrest.2.1; have hXs := hrest.2.2.1
+      have hcr := hrest.2.2.2.1; have hbe := hrest.2.2.2.2
+      have hsl : slice d (off + 8) (off + X.length) = F.enc r := by
+        rw [<- hD, <- hpre, slice_append_right]
+        have : slice (X ++ chainBytes F c rs2) 8 X.length = slice X 8 X.length := by
+          simp only [slice]
+          rw [List.drop_append_of_le_length (by omega),
+            List.take_append_of_le_length (by simp)]
+        rw [this, hXs]
+      have hlen_sub : off + X.length - (off + 8) = (F.enc r).length := by omega
+      have hrc_eq : reconScan F d d.length (d.length + 1) off (chainEnd F walInitCrc rs1)
+          (d.length + maxRec) false = .found \/
+          reconScan F d d.length (d.length + 1) off (chainEnd F walInitCrc rs1)
+            (d.length + maxRec) false = .exhausted := by
+        rw [reconScan.eq_2, hbe]
+        dsimp only
+        have h1 : Not (off + X.length <= off + 8 \/ d.length < off + X.length) := by
+          have := hr.1; omega
+        have h2 : Not (off + X.length = d.length) := by omega
+        simp only [h1, h2, reduceIte, hlen_sub, hsl]
+        have hcc : chainCrc F (chainEnd F walInitCrc rs1)
+            (u32be (F.enc r).length) (F.enc r) = c := by
+          rw [hcr]; rfl
+        rw [hcc]
+        cases rs2 with
+        | nil => exact absurd rfl hne
+        | cons r2 rs2' =>
+          have hr2 := hs2 r2 (List.mem_cons_self ..)
+          have hpre2 : (walHeader ++ chainBytes F walInitCrc rs1 ++ X).length =
+              off + X.length := by
+            simp only [List.length_append]; rw [List.length_append] at hpre; omega
+          have hd2 : d = (walHeader ++ chainBytes F walInitCrc rs1 ++ X) ++
+              (frameBytes F c r2 ++ chainBytes F (frameCrc F c r2) rs2') := by
+            rw [<- hD]; simp [chainBytes, List.append_assoc]
+          have hpf := hprobe_gen (walHeader ++ chainBytes F walInitCrc rs1 ++ X) r2
+            (chainBytes F (frameCrc F c r2) rs2') c (d.length + maxRec) hr2 hd2
+          rw [hpre2] at hpf
+          have hmatchp : forall (pv : Prod Scan Nat) (k : Nat -> Scan),
+              (pv.1 = Scan.found \/ pv.1 = Scan.exhausted) ->
+              (match pv with
+               | (Scan.found, _) => Scan.found
+               | (Scan.exhausted, _) => Scan.exhausted
+               | (Scan.miss, rem) => k rem) = Scan.found \/
+              (match pv with
+               | (Scan.found, _) => Scan.found
+               | (Scan.exhausted, _) => Scan.exhausted
+               | (Scan.miss, rem) => k rem) = Scan.exhausted := by
+            intro pv k hst
+            cases pv with
+            | mk st rem =>
+              rcases hst with hs | hs <;> (dsimp only at hs; rw [hs]; simp)
+          exact hmatchp _ _ hpf
+      unfold classify
+      rcases hrc_eq with hrc | hrc <;> (rw [hrc]; rfl)
+  have herr_seedless : forall acc e,
+      ((dec32 X 0 = 0 \/ maxRec < dec32 X 0 \/
+        (9 <= X.length /\ (rd X 8 < 1 \/ 3 < rd X 8))) /\ 2 <= rs2.length) ->
+      (classify F d d.length off (dec32 d (off + 4))
+        (chainEnd F walInitCrc rs1) acc e).isErr = true := by
+    intro acc e hpair
+    have hntX := hpair.1; have hrs2ge2 := hpair.2
+    have hnt : nonTornHdr d off d.length = true := by
+      unfold nonTornHdr; dsimp only
+      rw [hlen0]
+      rcases hntX with hz | hh | htypair
+      . simp [hz]
+      . simp [hh]
+      . have h9x := htypair.1; have hty := htypair.2
+        have hrd8 : rd d (off + 8) = rd X 8 := by
+          rw [<- hD, <- hpre, rd_append_right, rd_append_left X _ 8 (by omega)]
+        rw [hrd8]
+        have hlt : off + 8 < d.length := by omega
+        rcases hty with ht | ht <;> simp [hlt, ht]
+    cases rs2 with
+    | nil => simp at hrs2ge2
+    | cons ra rest =>
+      cases rest with
+      | nil => simp at hrs2ge2
+      | cons rb rs2' =>
+        have hra := hs2 ra (List.mem_cons_self ..)
+        have hrb := hs2 rb (List.mem_cons_of_mem ra (List.mem_cons_self ..))
+        let p := off + X.length
+        have hpre_p : (walHeader ++ chainBytes F walInitCrc rs1 ++ X).length = p := by
+          simp only [List.length_append, p]; rw [List.length_append] at hpre; omega
+        have hda : d = (walHeader ++ chainBytes F walInitCrc rs1 ++ X) ++
+            (frameBytes F c ra ++
+              (frameBytes F (frameCrc F c ra) rb ++
+                chainBytes F (frameCrc F (frameCrc F c ra) rb) rs2')) := by
+          rw [<- hD]; simp [chainBytes, List.append_assoc]
+        have hpl_p := plausible_frame F hF ra hra _ _ c d hda
+        rw [hpre_p] at hpl_p
+        have hffa := frame_fields F hF ra hra
+          (walHeader ++ chainBytes F walInitCrc rs1 ++ X)
+          (frameBytes F (frameCrc F c ra) rb ++
+            chainBytes F (frameCrc F (frameCrc F c ra) rb) rs2') c
+        have ha1 := hffa.1; have ha2 := hffa.2.1; have ha4 := hffa.2.2.2
+        rw [<- hda, hpre_p] at ha1 ha2 ha4
+        have hpre_b1 : (walHeader ++ chainBytes F walInitCrc rs1 ++ X ++
+            frameBytes F c ra).length = p + 8 + (F.enc ra).length := by
+          simp only [List.length_append, frameBytes_length, p]
+          rw [List.length_append] at hpre; omega
+        have hdb : d = (walHeader ++ chainBytes F walInitCrc rs1 ++ X ++ frameBytes F c ra) ++
+            (frameBytes F (frameCrc F c ra) rb ++
+              chainBytes F (frameCrc F (frameCrc F c ra) rb) rs2') := by
+          rw [hda]; simp [List.append_assoc]
+        have hp9 : p + 9 <= d.length := by
+          have := hra.1; simp [p]; omega
+        have hsl_nm : forall steps pos cb,
+            pos <= p -> p - pos < steps ->
+            Not (seedlessLoop F d d.length steps pos cb = .miss) := by
+          intro steps
+          induction steps with
+          | zero => intro pos cb _ h; omega
+          | succ s ih =>
+            intro pos cb hpos hst
+            have c1 : (d.length < pos + 9) = False := by
+              apply propext; constructor
+              . intro h; omega
+              . intro h; exact h.elim
+            unfold seedlessLoop at *
+            rw [scanWith.eq_2]; simp only [c1, reduceIte]
+            by_cases hcb : cb = 0
+            . simp only [hcb, reduceIte]; intro h; exact Scan.noConfusion h
+            . simp only [hcb, reduceIte]
+              by_cases hpl : plausible F d pos d.length = false
+              . simp only [hpl, reduceIte]
+                have hne_p : Not (pos = p) := by
+                  intro heq; rw [heq, hpl_p] at hpl; exact Bool.noConfusion hpl
+                exact ih (pos + 1) cb (by omega) (by omega)
+              . simp only [hpl, Bool.true_eq_false, reduceIte]
+                by_cases hpp : pos = p
+                . rw [hpp]
+                  have hss : (seedlessStep F d d.length p cb).1 = Scan.found \/
+                      (seedlessStep F d d.length p cb).1 = Scan.exhausted := by
+                    have hok :
+                        (F.dec (slice d (p + 8) (p + 8 + dec32 d p))).isSome = true := by
+                      rw [ha1, ha4, hF.dec_enc]; rfl
+                    have hpf' : (probeFrame F d d.length (p + 8 + dec32 d p)
+                        (dec32 d (p + 4)) cb).1 = Scan.found \/
+                        (probeFrame F d d.length (p + 8 + dec32 d p)
+                          (dec32 d (p + 4)) cb).1 = Scan.exhausted := by
+                      rw [ha1, ha2, <- hpre_b1]
+                      exact hprobe_gen
+                        (walHeader ++ chainBytes F walInitCrc rs1 ++ X ++ frameBytes F c ra)
+                        rb (chainBytes F (frameCrc F (frameCrc F c ra) rb) rs2')
+                        (frameCrc F c ra) cb hrb hdb
+                    have hstep : forall (pv : Prod Scan Nat) (ok : Bool),
+                        ok = true ->
+                        (pv.1 = Scan.found \/ pv.1 = Scan.exhausted) ->
+                        (seedlessCombine pv ok).1 = Scan.found \/
+                        (seedlessCombine pv ok).1 = Scan.exhausted := by
+                      intro pv ok hok' hst
+                      cases pv with
+                      | mk st rem =>
+                        subst hok'
+                        cases st with
+                        | found => left; rfl
+                        | exhausted => right; rfl
+                        | miss => rcases hst with h | h <;> exact Scan.noConfusion h
+                    exact hstep _ _ hok hpf'
+                  have hmatch : forall (ss : Prod Scan Nat) (k : Nat -> Scan),
+                      (ss.1 = Scan.found \/ ss.1 = Scan.exhausted) ->
+                      Not ((match ss with
+                            | (Scan.found, _) => Scan.found
+                            | (Scan.exhausted, _) => Scan.exhausted
+                            | (Scan.miss, rem) => k rem) = Scan.miss) := by
+                    intro ss k hst
+                    cases ss with
+                    | mk st rem =>
+                      rcases hst with hs | hs <;>
+                        (dsimp only at hs; rw [hs]; intro h; exact Scan.noConfusion h)
+                  exact hmatch _ _ hss
+                . have hmatch2 : forall (ss : Prod Scan Nat) (k : Nat -> Scan),
+                      (forall rem, Not (k rem = Scan.miss)) ->
+                      Not ((match ss with
+                            | (Scan.found, _) => Scan.found
+                            | (Scan.exhausted, _) => Scan.exhausted
+                            | (Scan.miss, rem) => k rem) = Scan.miss) := by
+                    intro ss k hk
+                    cases ss with
+                    | mk st rem =>
+                      cases st with
+                      | found => intro h; exact Scan.noConfusion h
+                      | exhausted => intro h; exact Scan.noConfusion h
+                      | miss => exact hk rem
+                  exact hmatch2 _ _ (fun rem => ih (pos + 1) rem (by omega) (by omega))
+        have hnm := hsl_nm d.length (off + 8) (d.length + maxRec)
+          (by show off + 8 <= off + X.length; omega)
+          (by show off + X.length - (off + 8) < d.length; omega)
+        have hcl : forall (r s1 s2 : Scan), Not (s2 = .miss) ->
+            (classifyCombine r s1 s2 true acc off
+              (chainEnd F walInitCrc rs1) e).isErr = true := by
+          intro r s1 s2 hs2
+          cases r <;> try rfl
+          cases s1 <;> try rfl
+          cases s2 <;> first | rfl | exact absurd rfl hs2
+        unfold classify; rw [hnt]
+        exact hcl _ _ _ hnm
+  have herr_crc : forall prev acc e, (X.drop 4).take 4 = u32be c ->
       (classify F d d.length off (dec32 d (off + 4)) prev acc e).isErr = true := by
     intro prev acc e hw
     rw [hcrcw hw]
     exact classify_err_of_genuine F hF d off c prev (off + X.length) acc e hgen (by omega)
+  have herr_any : forall acc e,
+      Not (dec32 X 0 + 8 = X.length /\ 1 <= dec32 X 0 /\ dec32 X 0 <= maxRec) ->
+      (classify F d d.length off (dec32 d (off + 4))
+        (chainEnd F walInitCrc rs1) acc e).isErr = true := by
+    intro acc e hnotlen
+    rcases hfield with hw | hlen_ok | hrec_ok | hseed_ok
+    . exact herr_crc _ _ _ hw
+    . exact absurd hlen_ok hnotlen
+    . exact herr_recon acc e hrec_ok
+    . exact herr_seedless acc e hseed_ok
   simp only [replay]
   have c1 : (off = d.length) = False := by
     apply propext; constructor
-    · intro h; omega
-    · intro h; exact h.elim
+    . intro h; omega
+    . intro h; exact h.elim
   have c2 : (d.length < off + 8) = False := by
     apply propext; constructor
-    · intro h; omega
-    · intro h; exact h.elim
+    . intro h; omega
+    . intro h; exact h.elim
   simp only [c1, c2, reduceIte]; split
-  · rename_i hbad
-    rcases hfield with hw | ⟨hl1, hl2, hl3⟩
-    · exact herr _ _ _ hw
-    · exfalso; rw [hlen0] at hbad; omega
+  . rename_i hbad
+    exact herr_any _ _ (by
+      intro h; have hl1 := h.1; have hl2 := h.2.1; have hl3 := h.2.2
+      rw [hlen0] at hbad; omega)
   . rename_i hgood; rw [hlen0] at hgood; split
-    · split
-      · rename_i _ hend
-        rcases hfield with hw | ⟨hl1, hl2, hl3⟩
-        · exact herr _ _ _ hw
-        · exfalso; rw [hlen0] at hend; omega
-      · simp [Outcome.isErr]
+    . split
+      . rename_i _ hend
+        exact herr_any _ _ (by
+          intro h; have hl1 := h.1; have hl2 := h.2.1; have hl3 := h.2.2
+          rw [hlen0] at hend; omega)
+      . simp [Outcome.isErr]
     . rename_i hcrc; split
-      · split
-        · rename_i _ _ hend
-          rcases hfield with hw | ⟨hl1, hl2, hl3⟩
-          · exact herr _ _ _ hw
-          · exfalso; rw [hlen0] at hend; omega
-        · simp [Outcome.isErr]
+      . split
+        . rename_i _ _ hend
+          exact herr_any _ _ (by
+            intro h; have hl1 := h.1; have hl2 := h.2.1; have hl3 := h.2.2
+            rw [hlen0] at hend; omega)
+        . simp [Outcome.isErr]
       . rename_i r hdec; exfalso
         have := hdet (by rw [hlen0]; omega) (by rw [hlen0]; omega) (by rw [hlen0]; omega)
         rcases this with h | h
-        · exact h (Classical.byContradiction hcrc)
-        · rw [h] at hdec; cases hdec
+        . exact h (Classical.byContradiction hcrc)
+        . rw [h] at hdec; cases hdec
 
 end Rwl2WalRecovery
 
@@ -3156,12 +3545,12 @@ def decVoters (d : Bytes) : Nat → Nat → List Nat
   | 0, _ => []
   | k + 1, off => dec64 d off :: decVoters d k (off + 8)
 
-/-- `valid-wal-body-p` + the decoder of `apply-wal-body`, `lib/acr_raft_store.aln:434`. -/
+/-- Body decoder matching `wal-body-end` / `apply-wal-meta` / `dec-wal-entry`. -/
 def wdec (b : Bytes) : Option Rec :=
   if b.length < 1 then none
   else if rd b 0 = 1 then
     (if b.length < 22 then none
-     else if 1 < rd b 9 ∨ 4096 < dec32 b 18 ∨ b.length ≠ 22 + 8 * dec32 b 18 then none
+     else if 1 < rd b 9 \/ 4096 < dec32 b 18 \/ Not (b.length = 22 + 8 * dec32 b 18) then none
      else some (.hard (dec64 b 1) (if rd b 9 = 1 then some (dec64 b 10) else none)
        (decVoters b (dec32 b 18) 22)))
   else if rd b 0 = 2 then
@@ -3173,19 +3562,45 @@ def wdec (b : Bytes) : Option Rec :=
   else if rd b 0 = 3 then (if b.length = 9 then some (.trunc (dec64 b 1)) else none)
   else none
 
-/-- The body-dependent checks of `frame-header-plausible-p`, `lib/acr_raft_store.aln:459`. -/
+/-- `wal-body-end`, `lib/acr_raft_store.aln:504`, on the exact RWL2 wire bodies. -/
+def wbodyEnd (d : Bytes) (b0 e : Nat) : Option Nat :=
+  if e <= b0 then none
+  else
+    let lim := if maxRec < e - b0 then b0 + maxRec else e
+    let typ := rd d b0
+    if typ = 1 then
+      if lim < b0 + 22 then none
+      else
+        let vcnt := dec32 d (b0 + 18)
+        let b1 := b0 + 22 + 8 * vcnt
+        if 1 < rd d (b0 + 9) \/ 4096 < vcnt \/ lim < b1 then none
+        else some b1
+    else if typ = 2 then
+      if lim < b0 + 5 then none
+      else
+        let cnt := dec32 d (b0 + 1)
+        if 1048576 < cnt then none
+        else match decEntries d lim cnt (b0 + 5) with
+          | some (_, b1) => some b1
+          | none => none
+    else if typ = 3 then
+      if b0 + 9 <= lim then some (b0 + 9) else none
+    else none
+
+/-- The body-dependent checks of `frame-header-plausible-p`, `lib/acr_raft_store.aln:484`. -/
 def wplaus (b : Bytes) : Bool :=
   if rd b 0 = 3 then decide (b.length = 9)
   else if rd b 0 = 1 then
-    decide (22 ≤ b.length) && decide (rd b 9 ≤ 1) && decide (dec32 b 18 ≤ 4096) &&
+    decide (22 <= b.length) && decide (rd b 9 <= 1) && decide (dec32 b 18 <= 4096) &&
       decide (b.length = 22 + 8 * dec32 b 18)
   else if rd b 0 = 2 then
-    decide (5 ≤ b.length) && decide (dec32 b 1 ≤ 1048576) &&
-      (if dec32 b 1 = 0 then decide (b.length = 5) else decide (5 + 30 * dec32 b 1 ≤ b.length))
+    decide (5 <= b.length) && decide (dec32 b 1 <= 1048576) &&
+      (if dec32 b 1 = 0 then decide (b.length = 5)
+       else decide (5 + 30 * dec32 b 1 <= b.length))
   else false
 
-/-- The witness format: exact RWL2 bodies with real CRC32C. -/
-def wfmt : Fmt := ⟨wenc, wdec, wplaus, crc32c⟩
+/-- The witness format: exact RWL2 bodies with real CRC32C and `wal-body-end`. -/
+def wfmt : Fmt := Fmt.mk wenc wdec wplaus crc32c wbodyEnd
 
 /-- A decidable summary of a replay outcome (term, vote, voters, entries, valid end, torn flag,
 chain CRC). -/
@@ -3285,17 +3700,47 @@ theorem wit_silent_truncation_loses_committed :
       .ok 1 (some 0) [0, 1, 2] [e1, e2, e3] wal3.length false (chainEnd wfmt walInitCrc [r1, r2, r3]) := by
   decide +kernel
 
-/-- `wal3` with both header words of the second frame overwritten (length `0xFFFFFFFF`, CRC `0`). -/
+/-- `wal3` with both header words of the second frame overwritten (`0xFFFFFFFF`, `0`). -/
 def walHdr2 : Bytes :=
   (List.range wal3.length).map fun i =>
-    if off2 ≤ i ∧ i < off2 + 4 then 255 else if off2 + 4 ≤ i ∧ i < off2 + 8 then 0 else rd wal3 i
+    if off2 <= i /\ i < off2 + 4 then 255
+    else if off2 + 4 <= i /\ i < off2 + 8 then 0
+    else rd wal3 i
 
-/-- **Boundary (documented gap of the source).** When the length word and the CRC word of the same
-interior frame are both destroyed, the tail scan chains from the destroyed CRC, finds no suffix,
-and `replay-wal-loop` truncates at that frame: recovery succeeds with the first frame only. Every
-single-word header corruption is rejected (`mid_wal_corruption_fail_closed`). -/
+/-- Four-frame WAL (`r1, r2, r3, r4`) with 16 bytes zeroed from `off2` (destroying both header
+words AND `r2`'s type byte and body prefix, with two valid frames `r3, r4` remaining). -/
+def wal4 : Bytes := walHeader ++ chainBytes wfmt walInitCrc [r1, r2, r3, .trunc 1]
+
+def walZero16 : Bytes :=
+  (List.range wal4.length).map fun i =>
+    if off2 <= i /\ i < off2 + 16 then 0 else rd wal4 i
+
+/-- Offset of the third frame (`r3`) in `wal3`. -/
+def off3 : Nat := 8 + (chainBytes wfmt walInitCrc [r1, r2]).length
+
+/-- `wal3` with consecutive trailing headers (`r2` and `r3`) zeroed. -/
+def walTrail2Zero : Bytes :=
+  (List.range wal3.length).map fun i =>
+    if (off2 <= i /\ i < off2 + 8) \/ (off3 <= i /\ i < off3 + 8) then 0 else rd wal3 i
+
+/-- `wal3` with only the single trailing header (`r3`) zeroed. -/
+def walLastZero : Bytes :=
+  (List.range wal3.length).map fun i =>
+    if off3 <= i /\ i < off3 + 8 then 0 else rd wal3 i
+
+/-- **Mid-WAL double-header, block-overwrite, and consecutive-trailing witnesses.**
+Destroying both header words (`walHdr2`) is rejected by `has-reconstructed-frame-after`,
+zeroing 16 bytes across header + type byte + body (`walZero16`) is rejected by the seedless
+rescan, and zeroing consecutive trailing headers (`walTrail2Zero`) is rejected at the 2nd
+reconstructed EOF body, while a single trailing zeroed header (`walLastZero`) still recovers
+cleanly as a torn tail and `recoverWalMut` silently truncates `walHdr2`. -/
 theorem wit_boundary_double_header_truncates :
-    (recoverWal wfmt walHdr2 acc00).view = .ok 1 (some 0) [0, 1, 2] [] off2 true
+    (recoverWal wfmt walHdr2 acc00).view = .err (.badLen off2) /\
+    (recoverWal wfmt walZero16 acc00).view = .err (.badLen off2) /\
+    (recoverWal wfmt walTrail2Zero acc00).view = .err (.badLen off2) /\
+    (recoverWal wfmt walLastZero acc00).view =
+      .ok 1 (some 0) [0, 1, 2] [e1, e2] off3 true c2 /\
+    (recoverWalMut wfmt walHdr2 acc00).view = .ok 1 (some 0) [0, 1, 2] [] off2 true
       (chainEnd wfmt walInitCrc [r1]) := by
   decide +kernel
 

@@ -1,0 +1,11 @@
+;;; bench/verify/acr/RaftWalMembershipSafety.pins -- Live constant pin manifest
+;;; Pins the Lean 4 toolchain version and live Raft WAL / election lease constants across
+;;; `lib/acr_raft_store.aln` and `lib/acr_raft_wire.aln` against
+;;; `bench/verify/acr/RaftWalMembershipSafety.lean` (`bench/verify/check-lean-pins.aln`).
+
+(lean-pins
+  (lean-version "4.36.0")
+  (lean-file "bench/verify/acr/RaftWalMembershipSafety.lean")
+  (const "lib/acr_raft_store.aln" "wal-init-crc" "Rwl2WalRecovery.walInitCrc" 1381452850)
+  (const "lib/acr_raft_wire.aln" "min-election-ticks"
+    "SingleServerMembership.minElectionTicks" 6))
