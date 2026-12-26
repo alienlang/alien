@@ -1,0 +1,278 @@
+;;; tests/core/swiss_map_r1_test.aln -- Strict pure (--caps none --strict-types) R1 golden-SHA256 parity,
+;;; lane-sweep (0..15), single/multi-H2 collision, 2-group overflow & cursor-resume rehash, tombstone-reuse,
+;;; boundary-key, and O(1)-stack Wasm32 compact/no-tail-call regression suite for lib/swiss_map.aln.
+
+(import swiss_map :as sm)
+
+;; Abort test immediately with diagnostic message when predicate ok is false.
+(def- assert-true ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "swiss_map_r1_test FAIL: " msg))))
+
+;; Abort test immediately when got != want.
+(def- assert-eq ((got i64) (want i64) (msg str)) -> i64
+  (if (fx= got want) 0 (error (cat "swiss_map_r1_test FAIL: " msg " got=" (str got) " want=" (str want)))))
+
+;; Convert raw 32-byte digest into lowercase hex string.
+(def- hex-str ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex-str s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Create a bounded <= 4096 B chunked hash builder: [0..32) chained sha256 digest, [32..36) cumulative case count.
+(def- log-new () -> !strbuf
+  (strbuf-push-u32! (strbuf-push-str! (strbuf-new 4096) (sha256 "swiss_map_r1_v2")) 0))
+
+;; Flush chunked !strbuf into a chained 32-byte SHA-256 prefix at >= 3072 B (bounds builder <= 4096 B, PEAK_LOS=0).
+(def- flush-chunk ((out !strbuf)) -> !strbuf
+  (if (fx< (strbuf-len out) 3072)
+    out
+    (let* ((s (strbuf-to-str out))
+           (prev (bytes-u32-at s 32))
+           (added (count-cases s 36 (len s) 0))
+           (d (sha256 s)))
+      (strbuf-push-u32! (strbuf-push-str! (strbuf-new 4096) d) (fx+ prev added)))))
+
+;; Append tagged integer field "<tag><val>;" into chunked canonical hash stream out (flushing at >= 3072 B).
+(def- push-tag-int ((out !strbuf) (tag i64) (v i64)) -> !strbuf
+  (flush-chunk (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out tag) (str v)) 59)))
+
+;; Exact 61-bit inverse of swiss-hash for deterministic group/lane/H2 collider synthesis.
+(def- hash-inv ((h i64)) -> i64
+  (let* ((z (fxxor h (fxand (fxshr h 30) 2147483647)))
+         (u2 (fxxor z (fxand (fxshr z 60) 1)))
+         (u1 (fx* u2 341911336640623059)))
+    (fxxor u1 (fxand (fxshr u1 31) 1073741823))))
+
+;; Synthesize key whose swiss-hash lands on home group grp with 7-bit H2 fingerprint tag.
+(def- mk-key ((ord i64) (grp i64) (tag i64)) -> i64
+  (hash-inv (fxor (fxor (fxshl ord 16) (fxshl grp 7)) (fxand tag 127))))
+
+;; Record complete lookup observation (get-or, get-or-ref, get, has?) for key k and assert 4-way parity.
+(def- probe-and-log ((m &sm/SwissMapI64) (k i64) (sentinel i64) (out !strbuf)) -> !strbuf
+  (let* ((v1 (sm/get-or m k sentinel))
+         (v2 (sm/get-or-ref m k sentinel))
+         (vo (sm/get m k))
+         (hp (sm/has? m k))
+         (present (not (null vo))))
+    (assert-eq v1 v2 "get-or == get-or-ref")
+    (assert-true (equal hp present) "has? == present")
+    (if (not (null vo))
+      (assert-eq v1 vo "get-or == get")
+      (assert-eq v1 sentinel "miss returns sentinel"))
+    (let* (((o1 !strbuf) (push-tag-int out 75 k))
+           ((o2 !strbuf) (push-tag-int o1 (if present 80 65) v1)))
+      o2)))
+
+;; Append map metadata (cap, len, growth_left) and first n ctrl bytes into canonical hash stream out.
+(def- log-ctrl-prefix ((m &sm/SwissMapI64) (i i64) (n i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    out
+    (log-ctrl-prefix m (fx+ i 1) n (push-tag-int out 67 (sm/ctrl-at m i)))))
+
+;; Record map structural header and control-byte snapshot up to limit slots.
+(def- log-meta ((m &sm/SwissMapI64) (limit i64) (out !strbuf)) -> !strbuf
+  (let* ((cap (sm/sm-cap m))
+         (n (if (fx< cap limit) cap limit))
+         ((o1 !strbuf) (push-tag-int out 77 cap))
+         ((o2 !strbuf) (push-tag-int o1 76 (sm/sm-len m)))
+         ((o3 !strbuf) (push-tag-int o2 71 (sm/sm-growth-left m))))
+    (log-ctrl-prefix m 0 n o3)))
+
+;; Sweep 16 distinct lanes (0..15) in group 0 of cap-32: insert, overwrite, probe hit/miss, delete, and reinsert.
+(def- sweep-lanes-ins ((m sm/SwissMapI64) (i i64) (n i64)) -> sm/SwissMapI64
+  (if (fx>= i n)
+    m
+    (sweep-lanes-ins (sm/put! m (mk-key i 0 (fx+ 10 i)) (fx- (fx* i 1009) 77)) (fx+ i 1) n)))
+
+;; Probe all 16 lanes plus 8 absent keys in group 0, logging each result and incrementing case counter.
+(def- sweep-lanes-probe ((m &sm/SwissMapI64) (i i64) (n i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    out
+    (sweep-lanes-probe m (fx+ i 1) n (probe-and-log m (mk-key i 0 (fx+ 10 i)) -919191 out))))
+
+;; Delete even lanes 0,2,...,14 from full group 0 (creating tombstones).
+(def- sweep-lanes-del ((m sm/SwissMapI64) (i i64) (n i64)) -> sm/SwissMapI64
+  (if (fx>= i n)
+    m
+    (sweep-lanes-del (sm/del! m (mk-key i 0 (fx+ 10 i))) (fx+ i 2) n)))
+
+;; Insert n distinct keys into group 1 to fill cap-32 map to exact 7/8 load (28/32, growth_left == 0).
+(def- ins-grp1-fill ((m sm/SwissMapI64) (i i64) (n i64)) -> sm/SwissMapI64
+  (if (fx>= i n)
+    m
+    (ins-grp1-fill (sm/put! m (mk-key (fx+ 104 i) 1 (fx+ 56 i)) (fx+ 5000 i)) (fx+ i 1) n)))
+
+;; Insert n brand-new distinct keys into group 0 to exercise tombstone reuse at growth_left == 0 without rehashing.
+(def- sweep-lanes-reins ((m sm/SwissMapI64) (i i64) (n i64)) -> sm/SwissMapI64
+  (if (fx>= i n)
+    m
+    (sweep-lanes-reins (sm/put! m (mk-key (fx+ 200 i) 0 (fx+ 70 i)) (fx+ 9000 i)) (fx+ i 1) n)))
+
+;; Probe n newly reinserted group-0 keys and log each lookup result.
+(def- sweep-lanes-probe-new ((m &sm/SwissMapI64) (i i64) (n i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    out
+    (sweep-lanes-probe-new m (fx+ i 1) n (probe-and-log m (mk-key (fx+ 200 i) 0 (fx+ 70 i)) -919191 out))))
+
+;; Exercise all 16 SIMD lanes 0..15, exact 7/8 load (28/32, growth_left == 0) tombstone reuse without rehashing,
+;; and single-H2 false positives (52 cases).
+(def- run-lane-and-h2-suite ((out !strbuf)) -> !strbuf
+  (let* (((m0 sm/SwissMapI64) (sweep-lanes-ins (sm/with-capacity 28) 0 16))
+         ((o1 !strbuf) (log-meta m0 32 out))
+         ((o2 !strbuf) (sweep-lanes-probe m0 0 24 o1))
+         ;; Single-H2 false-positive collision inserts into group 1 (same H2 as existing key, distinct key!).
+         ((m1 sm/SwissMapI64) (sm/put! (sm/put! m0 (mk-key 100 1 55) 111) (mk-key 101 1 55) 222))
+         ((m2 sm/SwissMapI64) (sm/put! (sm/put! m1 (mk-key 102 1 55) 333) (mk-key 101 1 55) 2220))
+         ((o3 !strbuf) (probe-and-log m2 (mk-key 100 1 55) -5 (probe-and-log m2 (mk-key 101 1 55) -5 o2)))
+         ((o4 !strbuf) (probe-and-log m2 (mk-key 102 1 55) -5 (probe-and-log m2 (mk-key 103 1 55) -5 o3)))
+         ;; Fill to exact 7/8 load (28/32, growth_left == 0), delete 8 lanes in full group 0 -> 8 tombstones,
+         ;; then insert 8 brand-new keys reusing tombstones WITHOUT rehashing (cap stays 32, len returns to 28).
+         ((m2b sm/SwissMapI64) (ins-grp1-fill m2 0 9))
+         (_ (assert-eq (sm/sm-cap m2b) 32 "7/8 load cap"))
+         (_ (assert-eq (sm/sm-len m2b) 28 "7/8 load len"))
+         (_ (assert-eq (sm/sm-growth-left m2b) 0 "7/8 load growth_left"))
+         ((m3 sm/SwissMapI64) (sweep-lanes-del m2b 0 16))
+         (_ (assert-eq (sm/sm-cap m3) 32 "post-del cap"))
+         (_ (assert-eq (sm/sm-len m3) 20 "post-del len"))
+         (_ (assert-eq (sm/sm-growth-left m3) 0 "post-del growth_left"))
+         ((m4 sm/SwissMapI64) (sweep-lanes-reins m3 0 8))
+         (_ (assert-eq (sm/sm-cap m4) 32 "tombstone reuse keeps cap 32"))
+         (_ (assert-eq (sm/sm-len m4) 28 "tombstone reuse restores len 28"))
+         (_ (assert-eq (sm/sm-growth-left m4) 0 "tombstone reuse keeps growth_left 0"))
+         ((o5 !strbuf) (log-meta m4 32 o4))
+         ((o6 !strbuf) (sweep-lanes-probe m4 0 16 o5)))
+    (sweep-lanes-probe-new m4 0 8 o6)))
+
+;; Insert n keys hashing to home group grp with H2 tag = (ord & 127).
+(def- ins-grp-coll ((m sm/SwissMapI64) (i i64) (n i64) (grp i64)) -> sm/SwissMapI64
+  (if (fx>= i n)
+    m
+    (ins-grp-coll (sm/put! m (mk-key i grp (fxand i 127)) (fx+ (fx* i 37) grp)) (fx+ i 1) n grp)))
+
+;; Verify n collider keys in group grp and log every lookup result.
+(def- probe-grp-coll ((m &sm/SwissMapI64) (i i64) (n i64) (grp i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    out
+    (probe-grp-coll m (fx+ i 1) n grp (probe-and-log m (mk-key i grp (fxand i 127)) -777 out))))
+
+;; Exercise 2-group inline rehash overflow (17..30 keys on grp 0 -> step-1 group 1 without cur) AND >= 48 keys
+;; forcing cursor-resume rehash pause & resume across cap 16 -> 32 -> 64 -> 128 -> 256 (306 cases; fuzz reaches 512).
+(def- run-rehash-modes-suite ((out !strbuf)) -> !strbuf
+  (let* (((m1 sm/SwissMapI64) (ins-grp-coll (sm/new) 0 24 0))
+         ((o1 !strbuf) (log-meta m1 32 out))
+         ((o2 !strbuf) (probe-grp-coll m1 0 28 0 o1))
+         ((m2 sm/SwissMapI64) (ins-grp-coll m1 24 200 0))
+         ((o3 !strbuf) (log-meta m2 64 o2))
+         ((o4 !strbuf) (probe-grp-coll m2 0 210 0 o3))
+         ;; Same-(h1, h2) collision storm: 64 keys with identical h1=0 and h2=99, delete half, verify all 64!
+         ((m3 sm/SwissMapI64) (ins-same-h1h2 (sm/new) 0 64 0 99))
+         ((m4 sm/SwissMapI64) (del-same-h1h2 m3 0 32 0 99))
+         ((o5 !strbuf) (log-meta m4 64 o4)))
+    (probe-same-h1h2 m4 0 68 0 99 o5)))
+
+;; Insert n keys with identical (h1=grp, h2=tag).
+(def- ins-same-h1h2 ((m sm/SwissMapI64) (i i64) (n i64) (grp i64) (tag i64)) -> sm/SwissMapI64
+  (if (fx>= i n) m (ins-same-h1h2 (sm/put! m (mk-key i grp tag) (fx- 10000 i)) (fx+ i 1) n grp tag)))
+
+;; Delete n keys with identical (h1=grp, h2=tag).
+(def- del-same-h1h2 ((m sm/SwissMapI64) (i i64) (n i64) (grp i64) (tag i64)) -> sm/SwissMapI64
+  (if (fx>= i n) m (del-same-h1h2 (sm/del! m (mk-key i grp tag)) (fx+ i 1) n grp tag)))
+
+;; Probe n keys with identical (h1=grp, h2=tag), logging each result.
+(def- probe-same-h1h2 ((m &sm/SwissMapI64) (i i64) (n i64) (grp i64) (tag i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    out
+    (probe-same-h1h2 m (fx+ i 1) n grp tag (probe-and-log m (mk-key i grp tag) -888 out))))
+
+;; Exercise extreme 61-bit boundary keys/values, empty/1-elem/clear!, and compaction-in-place rehash (57 cases).
+(def- run-edge-keys-suite ((out !strbuf)) -> !strbuf
+  (let* ((kmin -1152921504606846976)
+         (kmax 1152921504606846975)
+         (ks (list 0 1 -1 2 -2 127 128 254 255 2147483647 -2147483648 2147483648 -2147483649
+                   4294967295 -4294967295 4294967296 -4294967296 kmin kmax))
+         ((m0 sm/SwissMapI64) (put-edge-list (sm/new) ks 1))
+         ((o1 !strbuf) (log-meta m0 32 out))
+         ((o2 !strbuf) (probe-edge-list m0 ks o1))
+         ;; Delete every other edge key, re-probe all, then clear! and verify empty.
+         ((m1 sm/SwissMapI64) (del-edge-alt m0 ks t))
+         ((o3 !strbuf) (probe-edge-list m1 ks o2))
+         ((m2 sm/SwissMapI64) (sm/clear! m1))
+         ((o4 !strbuf) (log-meta m2 16 o3)))
+    (probe-edge-list m2 ks o4)))
+
+;; Insert each key in ks with deterministic signed 61-bit value.
+(def- put-edge-list ((m sm/SwissMapI64) (ks (list i64)) (idx i64)) -> sm/SwissMapI64
+  (if (null ks)
+    m
+    (let ((k (car ks)))
+      (put-edge-list (sm/put! m k (fxxor k (fx* idx 104729))) (cdr ks) (fx+ idx 1)))))
+
+;; Probe each key in ks and append to hash stream out.
+(def- probe-edge-list ((m &sm/SwissMapI64) (ks (list i64)) (out !strbuf)) -> !strbuf
+  (if (null ks) out (probe-edge-list m (cdr ks) (probe-and-log m (car ks) -333333 out))))
+
+;; Delete alternating keys from ks.
+(def- del-edge-alt ((m sm/SwissMapI64) (ks (list i64)) (do-del bool)) -> sm/SwissMapI64
+  (if (null ks)
+    m
+    (del-edge-alt (if do-del (sm/del! m (car ks)) m) (cdr ks) (not do-del))))
+
+;; Deterministic 60-bit PRNG step for differential oracle fuzzing.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1105712113983612345) 712545724962285505) 1152921504606846975))
+
+;; Run n mixed put/del/get steps comparing SwissMapI64 against (map i64 i64) oracle and logging to out.
+(def- diff-fuzz ((m sm/SwissMapI64) (ref (map i64 i64)) (i i64) (n i64) (rng i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    (log-meta m 64 out)
+    (let* ((r1 (lcg rng))
+           (op (fxand (fxshr r1 56) 7))
+           (r2 (lcg r1))
+           (k (fx- (fxmod (fxshr r2 20) 600) 300))
+           (r3 (lcg r2))
+           (v (fx- r3 576460752303423488)))
+      (cond
+        ((fx< op 4)
+         (let* (((m1 sm/SwissMapI64) (sm/put! m k v))
+                (ref1 (put ref k v))
+                (_ (assert-eq (sm/sm-len m1) (map-len ref1) "fuzz put len"))
+                ((o1 !strbuf) (probe-and-log m1 k -444 out)))
+           (diff-fuzz m1 ref1 (fx+ i 1) n r3 o1)))
+        ((fx< op 6)
+         (let* (((m1 sm/SwissMapI64) (sm/del! m k))
+                (ref1 (map-del ref k))
+                (_ (assert-eq (sm/sm-len m1) (map-len ref1) "fuzz del len"))
+                ((o1 !strbuf) (probe-and-log m1 k -444 out)))
+           (diff-fuzz m1 ref1 (fx+ i 1) n r3 o1)))
+        (t
+         (let* ((want (map-get-or ref k -444))
+                (got (sm/get-or m k -444))
+                (_ (assert-eq got want "fuzz get-or == map oracle"))
+                ((o1 !strbuf) (probe-and-log m k -444 out)))
+           (diff-fuzz m ref (fx+ i 1) n r3 o1)))))))
+
+;; Count tagged probe records ('K') emitted into canonical stream s to pin exact case count.
+(def- count-cases ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-cases s (fx+ i 1) n (if (fx= (byte s i) 75) (fx+ acc 1) acc))))
+
+;; Pinned golden SHA-256 verified byte-exact against unmodified 5efc72128b1097b54f778c192e45eb0ea3167f7f.
+(def- expected-sha256 () -> str
+  "ddc4377843fe14a8bd1d35bc04c6c9bf444adfee7a1257cb69db25a14df8d2d3")
+
+;; Pure entrypoint verifying all 1,615 tagged cases match the pinned 5efc72128b10 golden SHA-256 digest.
+(def main () -> str
+  (let* (((o1 !strbuf) (run-lane-and-h2-suite (log-new)))
+         ((o2 !strbuf) (run-rehash-modes-suite o1))
+         ((o3 !strbuf) (run-edge-keys-suite o2))
+         ((o4 !strbuf) (diff-fuzz (sm/new) (map) 0 1200 1337 o3))
+         (tail (strbuf-to-str o4))
+         (total (fx+ (bytes-u32-at tail 32) (count-cases tail 36 (len tail) 0)))
+         (final-s (strbuf-to-str (push-tag-int (strbuf-push-str! (strbuf-new 4096) tail) 84 total)))
+         (digest (hex-str (sha256 final-s) 0 (strbuf-new 64))))
+    (assert-eq total 1615 "pinned case count")
+    (assert-true (equal digest (expected-sha256))
+                 (cat "golden sha256 mismatch got=" digest " want=" (expected-sha256)))
+    (cat "ALL_TESTS_PASSED swiss_map_r1 cases=" (str total) " sha256=" digest)))

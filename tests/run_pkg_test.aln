@@ -4751,7 +4751,10 @@
           (pair "err-ctrl-oob-neg1" "swiss_map: ctrl-at index out of bounds") (pair "err-ctrl-oob-cap" "swiss_map: ctrl-at index out of bounds")
           (pair "err-bigint-pos" "i64 overflow") (pair "err-bigint-neg" "i64 overflow")))
       (rat run-pure-a64 "swiss_map" "tests/core/swiss_map_test.aln") (rat run-pure-wasm32 "swiss_map" "tests/core/swiss_map_test.aln")
-      (rat run-pure-wasm32-compact "swiss_map" "tests/core/swiss_map_test.aln") (rat run-pure-wasm32-no-simd "swiss_map" "tests/core/swiss_map_test.aln")))
+      (rat run-pure-wasm32-compact "swiss_map" "tests/core/swiss_map_test.aln") (rat run-pure-wasm32-no-simd "swiss_map" "tests/core/swiss_map_test.aln")
+      (ra run-modes "swiss_map_r1 --strict-types --caps none" "tests/core/swiss_map_r1_test.aln" strict "ALL_TESTS_PASSED swiss_map_r1" all)
+      (rat run-pure-a64 "swiss_map_r1" "tests/core/swiss_map_r1_test.aln")
+      (rat run-pure-wasm32-compact "swiss_map_r1" "tests/core/swiss_map_r1_test.aln")))
     ;; Section binfmt: zero-caps strict compiles of all 6 modules, pure conformance suite, hostile+fuzz suite, and live GNU oracle across all modes and AArch64.
     (sec "binfmt" '((rat run-pdf-compiles ("binfmt_wire" "elf" "dwarf_line" "macho" "pe" "binfmt"))
       (ra run-modes "binfmt --strict-types --caps none" "tests/stdlib/codec/binfmt_test.aln" strict "ALL_TESTS_PASSED" all)
