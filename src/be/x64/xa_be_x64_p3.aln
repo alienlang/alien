@@ -406,7 +406,7 @@
              (case xop ((1 2 3 4 14 15 16 38 135 141 143 145 148 245 261) t) (else nil)))
          (or (fx= (fxand lx 65536) 0)
              (xa-be-x64-p3-af-dead-p (cdr xs) (cdr ls) lbl-to-bid live-in-m (fx- fuel 1))))
-        (else nil)))))
+        (t nil)))))
 
 ;; Elide `test r, r`/`cmp r, 0` after any full-flags 64-bit logic op (`CF=OF=0`), else shrink `(10 r 0)` -> `(28 r r)`.
 (def xa-be-x64-p3-test-opt (ins rem (live i64) o0 (l0 i64) out out-lives lbl-to-bid live-in-m call-arity-m (ret-mask i64))
