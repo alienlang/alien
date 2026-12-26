@@ -2,16 +2,18 @@
 ;;; xorshift64 PRNG, AMEV/AMMR builders, and assertion counters for tests/touch/.
 
 (module touch_ffi_core
+  (import touch_abi :only (abi-off abi-size abi-const abi-field abi-set abi-get abi-word abi-put extern-abi built-fn arg-u32 arg-i32
+                          no-member prune-unused))
   (export
     ;; C allocator & memory
     c-calloc c-malloc c-realloc c-free c-memcpy c-memmove c-memcmp c-memset c-posix-memalign
     xalloc xfree wr-u32! wr-i32! wr-u16! wr-u8! rd-u8 rd-u16 rd-u32 rd-i32 rd-u64 rd-i64 rd-i64-fx
-    u32->i32 i32->u32 ptr-add
+    u32->i32 i32->u32 low-16 ptr-add
     ;; ABI bridge
     c-is-release c-is-aot-only c-is-lp64 c-slab-preset
     c-slot-get c-slot-get-u64 c-slot-set c-slot-set-u64 c-slot-inc
     c-app-get c-app-u64 c-app-ptr c-app-set c-app-set-u64 c-app-stage-scroll c-app-sizeof
-    c-app-set-code-strs c-app-copy-ctx
+    c-app-set-code-strs c-app-copy-ctx c-build-fn
     c-arena-init c-arena-reset c-arena-used c-arena-set-used c-arena-set-cap c-arena-contains
     c-ptr-valid c-ct-memeq c-lazy-max-rows c-vnode-info
     c-ctx-init c-ctx-set-arena c-ctx-set-trap c-ctx-get-trap c-ctx-get-depth c-ctx-set-depth c-ctx-set-budgets
@@ -64,6 +66,7 @@
     ev-new ev-free ev-buf ev-len ev-begin! ev-sync! ev-add! ev-viewport! ev-insets!
     ev-ui! ev-text! ev-async! ev-scroll-lazy-h!
     find-node measure-cell run-cell-turn)
+  (prune-unused)
 
   ;; Libc memory & alignment
   (extern-c r-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
@@ -76,44 +79,21 @@
   (extern-c r-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
   (extern-c r-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
 
-  ;; Razor-thin ABI bridge (tests/touch/touch_test_abi.c)
-  (extern-c r-is-release "am_t_is_release" () -> i32)
-  (extern-c r-is-aot-only "am_t_is_aot_only" () -> i32)
-  (extern-c r-is-lp64 "am_t_is_lp64" () -> i32)
-  (extern-c r-slot-get "am_t_slot_get" ((i i32)) -> i64)
-  (extern-c r-slot-get-u64 "am_t_slot_u64" ((i i32)) -> u64)
-  (extern-c r-slot-set "am_t_slot_set" ((i i32) (v i64)) -> void)
-  (extern-c r-slot-set-u64 "am_t_slot_set_u64" ((i i32) (v u64)) -> void)
-  (extern-c r-slot-inc "am_t_slot_inc" ((i i32)) -> i64)
+  ;; C side of the suites (tests/touch/touch_test_abi.c) and libc file reads
+  (extern-c r-build "am_t_build" () -> i32)
+  (extern-c r-open-file "am_t_open_file" ((path c-str) (size c-ptr)) -> i32)
+  (extern-c r-errno "am_t_errno" () -> i32)
+  (extern-c r-read "read" ((fd i32) (p c-ptr) (n u64)) -> i64)
+  (extern-c r-close "close" ((fd i32)) -> i32)
+  (extern-c r-slots "am_t_slots" () -> c-ptr)
+  (extern-c r-build-fn "am_t_fn" ((name c-str)) -> c-ptr)
   (extern-c r-slab-preset "am_t_slab_preset" ((id i32)) -> c-ptr)
-  (extern-c r-app-get "am_t_app_get" ((a c-ptr) (id i32)) -> i64)
-  (extern-c r-app-u64 "am_t_app_u64" ((a c-ptr) (id i32)) -> u64)
-  (extern-c r-app-ptr "am_t_app_ptr" ((a c-ptr) (id i32)) -> c-ptr)
-  (extern-c r-app-set "am_t_app_set" ((a c-ptr) (id i32) (v i64)) -> void)
-  (extern-c r-app-set-u64 "am_t_app_set_u64" ((a c-ptr) (id i32) (v u64)) -> void)
-  (extern-c r-app-stage-scroll "am_t_app_stage_scroll" ((a c-ptr) (lid u32) (y i64) (vel i32) (seq u32)) -> void)
-  (extern-c r-app-sizeof "am_t_app_sizeof" () -> i64)
-  (extern-c r-app-set-code-strs "am_t_app_set_code_strs" ((a c-ptr) (slot i32) (strs c-ptr)) -> void)
-  (extern-c r-app-copy-ctx "am_t_app_copy_ctx" ((a c-ptr) (c c-ptr)) -> void)
   (extern-c r-arena-init "am_t_arena_init" ((ar c-ptr) (base c-ptr) (cap u64) (id u32)) -> void)
   (extern-c r-arena-reset "am_t_arena_reset" ((ar c-ptr)) -> void)
-  (extern-c r-arena-used "am_t_arena_used" ((ar c-ptr)) -> i64)
-  (extern-c r-arena-set-used "am_t_arena_set_used" ((ar c-ptr) (u u64)) -> void)
-  (extern-c r-arena-set-cap "am_t_arena_set_cap" ((ar c-ptr) (c u64)) -> void)
   (extern-c r-arena-contains "am_t_arena_contains" ((ar c-ptr) (p c-ptr) (n u64)) -> i32)
   (extern-c r-ptr-valid "am_t_ptr_valid" ((s c-ptr) (p c-ptr) (tag u32)) -> i32)
   (extern-c r-ct-memeq "am_t_ct_memeq" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
   (extern-c r-lazy-max-rows "am_t_lazy_max_rows" ((sc i32) (ih i32)) -> u32)
-  (extern-c r-vnode-info "am_t_vnode_info" ((id i32)) -> i64)
-  (extern-c r-ctx-init "am_t_ctx_init"
-    ((c c-ptr) (app c-ptr) (ar c-ptr) (s0 c-ptr) (s1 c-ptr) (s2 c-ptr) (s3 c-ptr)
-     (ns u32) (fuel i64) (work i64) (cs c-ptr)) -> void)
-  (extern-c r-ctx-set-arena "am_t_ctx_set_arena" ((c c-ptr) (ar c-ptr)) -> void)
-  (extern-c r-ctx-set-trap "am_t_ctx_set_trap" ((c c-ptr) (t i32)) -> void)
-  (extern-c r-ctx-get-trap "am_t_ctx_get_trap" ((c c-ptr)) -> i32)
-  (extern-c r-ctx-get-depth "am_t_ctx_get_depth" ((c c-ptr)) -> i32)
-  (extern-c r-ctx-set-depth "am_t_ctx_set_depth" ((c c-ptr) (d u32)) -> void)
-  (extern-c r-ctx-set-budgets "am_t_ctx_set_budgets" ((c c-ptr) (f i64) (w i64)) -> void)
   (extern-c r-am-layout-run "am_layout_run" ((a c-ptr)) -> i32)
   (extern-c r-am-vm-load-slot "am_vm_load_slot" ((a c-ptr) (sl c-ptr) (b c-ptr) (n u64)) -> i32)
   (extern-c r-am-viewport-admit "am_viewport_admit" ((a c-ptr) (r c-ptr)) -> i32)
@@ -130,7 +110,7 @@
   (extern-c r-am-init-cfg "am_app_init_with_config" ((mask u32) (slab c-ptr) (len u64) (cfg c-ptr)) -> c-ptr)
   (extern-c r-am-init-cfg-prof "am_app_init_with_config_profile"
     ((prof u32) (mask u32) (slab c-ptr) (len u64) (cfg c-ptr)) -> c-ptr)
-  (extern-c r-am-create-cfg "am_app_create_with_config" ((mask u32) (cfg c-ptr)) -> c-ptr)
+  (extern-abi r-am-create-cfg "am_app_create_with_config")
   (extern-c r-am-create-cfg-prof "am_app_create_with_config_profile" ((prof u32) (mask u32) (cfg c-ptr)) -> c-ptr)
   (extern-c r-am-profile "am_app_profile" ((app c-ptr)) -> u32)
   (extern-c r-am-destroy "am_app_destroy" ((app c-ptr)) -> void)
@@ -159,16 +139,14 @@
   (extern-c r-am-amev-decode "am_amev_decode" ((b c-ptr) (n u64) (h c-ptr) (rs c-ptr) (mx u32)) -> i32)
   (extern-c r-am-amev-decode-prof "am_amev_decode_profile"
     ((prof u32) (b c-ptr) (n u64) (h c-ptr) (rs c-ptr) (mx u32)) -> i32)
-  (extern-c r-am-amev-wr-hdr "am_t_amev_wr_hdr"
-    ((b c-ptr) (cap u64) (fl u32) (ve u32) (sq u32) (cnt u32)) -> i32)
+  (extern-abi r-am-amev-wr-hdr "am_amev_write_header")
   (extern-c r-am-amev-wr-rec "am_amev_write_record" ((b c-ptr) (cap u64) (r c-ptr)) -> i32)
   (extern-c r-am-amef-begin "am_amef_begin" ((w c-ptr) (b c-ptr) (cap u32)) -> void)
-  (extern-c r-am-amef-add "am_t_amef_add" ((w c-ptr) (eid u32) (k u32) (p c-ptr) (pl u32)) -> i32)
+  (extern-abi r-am-amef-add "am_amef_add")
   (extern-c r-am-amef-finish "am_amef_finish" ((w c-ptr) (ce u32)) -> void)
   (extern-c r-am-amef-parse-hdr "am_amef_parse_header" ((b c-ptr) (n u64) (ce c-ptr) (cnt c-ptr)) -> i32)
-  (extern-c r-am-ammr-wr-hdr "am_t_ammr_wr_hdr"
-    ((b c-ptr) (cap u64) (rd u32) (tok u64) (gen u32) (cnt u32)) -> i32)
-  (extern-c r-am-ammq-wr-hdr "am_t_ammq_wr_hdr" ((b c-ptr) (rd u32) (tok u64) (gen u32) (cnt u32)) -> i32)
+  (extern-abi r-am-ammr-wr-hdr "am_ammr_write_header")
+  (extern-abi r-am-ammq-wr-hdr "am_ammq_write_header")
   (extern-c r-am-ammr-parse-hdr "am_ammr_parse_header"
     ((b c-ptr) (n u64) (rd c-ptr) (tok c-ptr) (gen c-ptr) (cnt c-ptr)) -> i32)
   (extern-c r-am-ambp-parse-hdr "am_ambp_parse_header"
@@ -177,22 +155,19 @@
   (extern-c r-am-ambp-next-op-prof "am_ambp_next_op_profile"
     ((prof u32) (b c-ptr) (n u64) (pos c-ptr) (op c-ptr)) -> i32)
   (extern-c r-am-pw-begin "am_pw_begin" ((w c-ptr) (b c-ptr) (cap u32) (co bool)) -> void)
-  (extern-c r-am-pw-finish "am_t_pw_finish" ((w c-ptr) (fl u32) (ve u32) (sq u32)) -> void)
-  (extern-c r-am-pw-create "am_t_pw_create" ((w c-ptr) (id u32) (k u32)) -> void)
+  (extern-abi r-am-pw-finish "am_pw_finish")
+  (extern-abi r-am-pw-create "am_pw_create")
   (extern-c r-am-pw-set-root "am_pw_set_root" ((w c-ptr) (id u32)) -> void)
-  (extern-c r-am-pw-present-begin "am_t_pw_present_begin" ((w c-ptr) (d u32) (tot u32)) -> void)
-  (extern-c r-am-pw-present-entry "am_t_pw_present_entry"
-    ((w c-ptr) (sid u32) (rid u32) (pk u32) (t c-ptr) (tl u32)) -> void)
+  (extern-abi r-am-pw-present-begin "am_pw_present_begin")
+  (extern-abi r-am-pw-present-entry "am_pw_present_entry")
   (extern-c r-am-pw-remove-child "am_pw_remove_child" ((w c-ptr) (p u32) (c u32)) -> void)
   (extern-c r-am-pw-destroy "am_pw_destroy" ((w c-ptr) (id u32)) -> void)
   (extern-c r-am-pw-move-child "am_pw_move_child" ((w c-ptr) (p u32) (c u32) (idx u32)) -> void)
   (extern-c r-am-pw-insert-child "am_pw_insert_child" ((w c-ptr) (p u32) (c u32) (idx u32)) -> void)
-  (extern-c r-am-pw-set-i32 "am_t_pw_set_i32" ((w c-ptr) (id u32) (prop u32) (v i32)) -> void)
-  (extern-c r-am-pw-set-str "am_t_pw_set_str" ((w c-ptr) (id u32) (prop u32) (s c-ptr) (n u32)) -> void)
-  (extern-c r-am-pw-unset "am_t_pw_unset" ((w c-ptr) (id u32) (prop u32)) -> void)
-  (extern-c r-am-pw-bind "am_t_pw_bind" ((w c-ptr) (id u32) (ek u32) (hid u32)) -> void)
-  (extern-c r-slurp-bounded "am_t_slurp_bounded"
-    ((path c-str) (min-n u64) (max-n u64) (out-len c-ptr)) -> c-ptr)
+  (extern-abi r-am-pw-set-i32 "am_pw_set_i32")
+  (extern-abi r-am-pw-set-str "am_pw_set_str")
+  (extern-abi r-am-pw-unset "am_pw_unset")
+  (extern-abi r-am-pw-bind "am_pw_bind")
   (extern-c r-am-pw-frame "am_pw_frame" ((w c-ptr) (id u32) (x i32) (y i32) (wq i32) (hq i32)) -> void)
   (extern-c r-am-pw-list-window "am_pw_list_window"
     ((w c-ptr) (id u32) (lid u32) (tot u32) (fi u32) (en u32) (ih i32)
@@ -241,7 +216,7 @@
   (extern-c r-rt-leave-fn "am_rt_leave_fn" ((ctx c-ptr)) -> void)
   (extern-c r-rt-charge-fuel "am_rt_charge_fuel" ((ctx c-ptr) (u i64)) -> i32)
   (extern-c r-rt-mk-str "am_rt_mk_str" ((ctx c-ptr) (s c-ptr) (n u32) (err c-ptr)) -> u64)
-  (extern-c r-rt-const-str "am_rt_const_str" ((ctx c-ptr) (idx u32) (s c-ptr) (n u32) (err c-ptr)) -> u64)
+  (extern-abi r-rt-const-str "am_rt_const_str")
   (extern-c r-rt-const-str-reserve "am_rt_const_str_reserve" ((ctx c-ptr) (cnt u32) (bytes u64)) -> i32)
   (extern-c r-rt-str-cat "am_rt_str_cat" ((ctx c-ptr) (a u64) (b u64) (err c-ptr)) -> u64)
   (extern-c r-rt-str-slice "am_rt_str_slice" ((ctx c-ptr) (s u64) (st i64) (en i64) (err c-ptr)) -> u64)
@@ -268,7 +243,7 @@
   (extern-c r-rt-i59-op "am_rt_i59_op" ((ctx c-ptr) (op u32) (a u64) (b u64) (err c-ptr)) -> u64)
   (extern-c r-rt-i59-clamp "am_rt_i59_clamp" ((ctx c-ptr) (x u64) (lo u64) (hi u64) (err c-ptr)) -> u64)
 
-  ;; Exported thin wrappers around libc and touch_test_abi.c.
+  ;; Exported thin wrappers around libc.
   (def c-calloc ((n int) (sz int)) -> int !ffi (r-calloc n sz))
   (def c-malloc ((sz int)) -> int !ffi (r-malloc sz))
   (def c-realloc ((p int) (sz int)) -> int !ffi (r-realloc p sz))
@@ -279,44 +254,138 @@
   (def c-memset ((p int) (c i64) (n int)) -> int !ffi (if (> n 0) (r-memset p c n) p))
   (def c-posix-memalign ((out int) (al int) (sz int)) -> i64 !ffi (r-posix-memalign out al sz))
 
-  (def c-is-release () -> i64 !ffi (r-is-release))
-  (def c-is-aot-only () -> i64 !ffi (r-is-aot-only))
-  (def c-is-lp64 () -> i64 !ffi (r-is-lp64))
-  (def c-slot-get ((i i64)) -> i64 !ffi (r-slot-get i))
-  (def c-slot-get-u64 ((i i64)) -> int !ffi (r-slot-get-u64 i))
-  (def c-slot-set ((i i64) (v i64)) -> i64 !ffi (progn (r-slot-set i v) 0))
-  (def c-slot-set-u64 ((i i64) (v int)) -> i64 !ffi (progn (r-slot-set-u64 i v) 0))
-  (def c-slot-inc ((i i64)) -> i64 !ffi (r-slot-inc i))
+  (def c-is-release () -> i64 !ffi (fxand (r-build) 1))
+  (def c-is-aot-only () -> i64 !ffi (fxshr (r-build) 1))
+  (def c-is-lp64 () -> i64 (if (fx= (abi-const "sizeof(void *)") 8) 1 0))
+
+  ;; The C function of that name, or 0 in a build that leaves out a part it needs: 1 is the dev-only part and 2 the VM. A name
+  ;; that am_t_fn does not know is an error in every other build. call-built takes this as its finder.
+  (def c-build-fn ((name str) (needed i64)) -> int !ffi (built-fn name (r-build-fn name) needed (r-build)))
+
+  ;; Slots 0..31 of process-wide storage, shared with callbacks that C calls. Others read as 0 and drop writes.
+  (def- slot? ((i i64)) -> bool (and (fx>= (arg-i32 i) 0) (fx< i 32)))
+  (def c-slot-get ((i i64)) -> i64 !ffi (if (slot? i) (ffi-read-i64-fx (r-slots) (fx* i 8)) 0))
+  (def c-slot-get-u64 ((i i64)) -> int !ffi (if (slot? i) (ffi-read-u64 (r-slots) (fx* i 8)) 0))
+  (def c-slot-set ((i i64) (v i64)) -> i64 !ffi (progn (if (slot? i) (ffi-write-i64 (r-slots) (fx* i 8) v) nil) 0))
+  (def c-slot-set-u64 ((i i64) (v int)) -> i64 !ffi (progn (if (slot? i) (ffi-write-u64 (r-slots) (fx* i 8) v) nil) 0))
+  (def c-slot-inc ((i i64)) -> i64 !ffi (let ((v (fx+ (c-slot-get i) 1))) (if (slot? i) (progn (c-slot-set i v) v) 0)))
   (def c-slab-preset ((id i64)) -> int !ffi (r-slab-preset id))
-  (def c-app-get ((a int) (id i64)) -> i64 !ffi (r-app-get a id))
-  (def c-app-u64 ((a int) (id i64)) -> int !ffi (r-app-u64 a id))
-  (def c-app-ptr ((a int) (id i64)) -> int !ffi (r-app-ptr a id))
-  (def c-app-set ((a int) (id i64) (v i64)) -> i64 !ffi (progn (r-app-set a id v) 0))
-  (def c-app-set-u64 ((a int) (id i64) (v int)) -> i64 !ffi (progn (r-app-set-u64 a id v) 0))
+
+  ;; Integer field number id of an AmApp, or 0.
+  (def c-app-get ((a int) (id i64)) -> i64 !ffi
+    (if (fx= id 69)
+      (if (fx= (abi-field "AmApp" "code_active" a) 0)
+        (abi-field "AmApp" "code[0].str_arena.used" a)
+        (abi-field "AmApp" "code[1].str_arena.used" a))
+      (abi-get "AmApp" a id
+        "magic" "host_policy_mask" "owns_slab" "slab_bytes" "cfg.patch_buf_bytes" "cfg.tree_snapshot_bytes" "cfg.bc_max_strs"
+        "code_active" "state_active" "old_active" "tree_active" "has_tree" "force_full_reset" "unacked_effects"
+        "committed_view_epoch" "next_view_epoch" "committed_code_epoch" "committed_frame_seq" "committed_measure_env_gen"
+        "committed_vp.w" "committed_vp.h" "committed_vp.safe_top" "committed_vp.safe_bot" "committed_vp.scale"
+        "committed_vp.safe_left" "committed_vp.safe_right" "committed_vp.keyboard_bot" "pending_async_count"
+        "pending_async[0].kind" "pending_async[0].id" "next_effect_id" "turn_state" "gc_runs" "gc_compactions"
+        "stats.last_patch_ops" "frame.used" "frame.cap" "nursery[0].used" "nursery[1].used" "old_gen[0].used"
+        "old_gen[1].used" "code[0].loaded" "code[1].loaded" "code[0].is_aot" "code[1].is_aot" "ctx.trap" "ctx.fuel" "ctx.work"
+        "turn.is_full_reset" "turn.state_changed" "turn.compacted" "turn.tree_changed" "turn.fast_scroll_state"
+        "turn.effect_count" "turn.staged_edit_count" "turn.frame_mark" "turn.fuel_mark" "turn.work_mark" "mcache_env_gen"
+        "busy" "turn.measure_env_gen" "turn.vp.w" "turn.vp.h" "turn.vp.scale" "code[0].str_arena.used"
+        "code[1].str_arena.used" "mcache_count" "cfg.mcache_max_entries" "cfg.code_str_arena_bytes")))
+
+  ;; Unsigned 64-bit field number id: committed state, turn token, active schema hash, staged view root, slot 0 and 1 hash.
+  (def c-app-u64 ((a int) (id i64)) -> int !ffi
+    (if (fx= id 2)
+      (c-app-u64 a (if (fx= (abi-field "AmApp" "code_active" a) 0) 4 5))
+      (abi-word "AmApp" a id
+        "committed_state" "turn.token" "committed_state" "turn.view_root" "code[0].schema_hash" "code[1].schema_hash")))
+
+  ;; Buffer or embedded struct number id of an AmApp, or 0.
+  (def c-app-ptr ((a int) (id i64)) -> int !ffi
+    (abi-word "AmApp" a id
+      "tree_buf[0]" "tree_buf[1]" "patch_buf" "ctx" "frame" "nursery[0]" "nursery[1]" "old_gen[0]" "old_gen[1]" "code[0]"
+      "code[1]" "code[0].str_arena" "code[1].str_arena" "code[0].strs" "code[1].strs" "nursery[0].base" "nursery[1].base"
+      "old_gen[0].base" "old_gen[1].base"))
+
+  ;; Store v in field number id of an AmApp. Number 8 points the execution context at nursery 0, the frame or, for any other v,
+  ;; the active nursery.
+  (def c-app-set ((a int) (id i64) (v i64)) -> i64 !ffi
+    (if (fx= id 8)
+      (abi-set "AmApp" "ctx.arena" a
+        (c-app-ptr a (cond ((fx= v 1) 4) ((or (fx= v 0) (fx= (abi-field "AmApp" "state_active" a) 0)) 5) (t 6))))
+      (abi-put "AmApp" a id v
+        "has_tree" "committed_view_epoch" "committed_frame_seq" "next_view_epoch" "frame.cap" "ctx.fuel" "ctx.work" "ctx.trap"
+        "ctx.trap" "turn.vp.w" "turn.vp.h" "turn.vp.scale" "turn.measure_env_gen" "next_effect_id" "busy" "committed_state"
+        "host_policy_mask" "committed_vp.h" "committed_vp.safe_top" "committed_vp.safe_bot" "committed_vp.scale"
+        "committed_measure_env_gen" "turn_state" "turn.token" "turn.tree_changed" "turn.view_root" "turn.frame_mark"
+        "turn.fuel_mark" "turn.work_mark" "code[0].loaded" "cfg.bc_max_strs" "code[0].is_aot" "code[1].loaded"
+        "code[1].is_aot"))
+    0)
+  (def c-app-set-u64 ((a int) (id i64) (v int)) -> i64 !ffi
+    (cond ((fx= id 0) (abi-set "AmApp" "committed_state" a v))
+          ((fx= id 1) (abi-set "AmApp" "turn.view_root" a v))
+          ((fx= id 2) (abi-set "AmApp" "turn.token" a v))
+          (t (no-member id)))
+    0)
+
+  ;; Stage one scroll sample for the current turn.
   (def c-app-stage-scroll ((a int) (lid i64) (y i64) (vel i64) (sq i64)) -> i64 !ffi
-    (progn (r-app-stage-scroll a lid y vel sq) 0))
-  (def c-app-sizeof () -> i64 !ffi (r-app-sizeof))
-  (def c-app-set-code-strs ((a int) (slot i64) (strs int)) -> i64 !ffi (progn (r-app-set-code-strs a slot strs) 0))
-  (def c-app-copy-ctx ((a int) (c int)) -> i64 !ffi (progn (r-app-copy-ctx a c) 0))
+    (abi-set "AmApp" "staged_scroll[0].list_id" a lid)
+    (abi-set "AmApp" "staged_scroll[0].scroll_y" a y)
+    (abi-set "AmApp" "staged_scroll[0].velocity" a vel)
+    (abi-set "AmApp" "staged_scroll[0].sample_seq" a sq)
+    (abi-set "AmApp" "staged_scroll[0].origin_gen" a 0)
+    (abi-set "AmApp" "turn.staged_scroll_count" a 1)
+    0)
+  (def c-app-sizeof () -> i64 (abi-size "AmApp"))
+  (def c-app-set-code-strs ((a int) (slot i64) (strs int)) -> i64 !ffi
+    (cond ((fx= slot 0) (abi-set "AmApp" "code[0].strs" a strs))
+          ((fx= slot 1) (abi-set "AmApp" "code[1].strs" a strs))
+          (t (error "c-app-set-code-strs: no such code slot")))
+    0)
+  (def c-app-copy-ctx ((a int) (c int)) -> i64 !ffi
+    (progn (ffi-memcpy (abi-field "AmApp" "ctx" a) c (abi-size "AmExecCtx")) 0))
   (def c-arena-init ((ar int) (base int) (cap int) (id i64)) -> i64 !ffi (progn (r-arena-init ar base cap id) 0))
   (def c-arena-reset ((ar int)) -> i64 !ffi (progn (r-arena-reset ar) 0))
-  (def c-arena-used ((ar int)) -> i64 !ffi (r-arena-used ar))
-  (def c-arena-set-used ((ar int) (u int)) -> i64 !ffi (progn (r-arena-set-used ar u) 0))
-  (def c-arena-set-cap ((ar int) (c int)) -> i64 !ffi (progn (r-arena-set-cap ar c) 0))
+  (def c-arena-used ((ar int)) -> i64 !ffi (abi-field "AmArena" "used" ar))
+  (def c-arena-set-used ((ar int) (u int)) -> i64 !ffi (progn (abi-set "AmArena" "used" ar u) 0))
+  (def c-arena-set-cap ((ar int) (c int)) -> i64 !ffi (progn (abi-set "AmArena" "cap" ar c) 0))
   (def c-arena-contains ((ar int) (p int) (n int)) -> i64 !ffi (r-arena-contains ar p n))
   (def c-ptr-valid ((s int) (p int) (tag i64)) -> i64 !ffi (r-ptr-valid s p tag))
   (def c-ct-memeq ((a int) (b int) (n int)) -> i64 !ffi (r-ct-memeq a b n))
   (def c-lazy-max-rows ((sc i64) (ih i64)) -> i64 !ffi (r-lazy-max-rows sc ih))
-  (def c-vnode-info ((id i64)) -> i64 !ffi (r-vnode-info id))
+
+  ;; Size of AmVNodeObj, the end of its lazy_max_overscan, the offset of scroll_target_y_q4, the end of its style and the offset
+  ;; of props, then the size of AmBindEntry, AmExecCtx and, for any other id, AmArena.
+  (def c-vnode-info ((id i64)) -> i64
+    (cond
+      ((fx= id 0) (abi-size "AmVNodeObj"))
+      ((fx= id 1) (fx+ (abi-off "AmVNodeObj" "lazy_max_overscan") 2))
+      ((fx= id 2) (abi-off "AmVNodeObj" "scroll_target_y_q4"))
+      ((fx= id 3) (fx+ (abi-off "AmVNodeObj" "style") (abi-size "AmLayoutStyle")))
+      ((fx= id 4) (abi-off "AmVNodeObj" "props"))
+      ((fx= id 5) (abi-size "AmBindEntry"))
+      ((fx= id 6) (abi-size "AmExecCtx"))
+      (t (abi-size "AmArena"))))
+
+  ;; Reset an AmExecCtx to the given app, arena, spaces, budgets and code slot.
   (def c-ctx-init ((c int) (app int) (ar int) (s0 int) (s1 int) (s2 int) (s3 int)
                    (ns i64) (fuel i64) (work i64) (cs int)) -> i64 !ffi
-    (progn (r-ctx-init c app ar s0 s1 s2 s3 ns fuel work cs) 0))
-  (def c-ctx-set-arena ((c int) (ar int)) -> i64 !ffi (progn (r-ctx-set-arena c ar) 0))
-  (def c-ctx-set-trap ((c int) (t i64)) -> i64 !ffi (progn (r-ctx-set-trap c t) 0))
-  (def c-ctx-get-trap ((c int)) -> i64 !ffi (r-ctx-get-trap c))
-  (def c-ctx-get-depth ((c int)) -> i64 !ffi (r-ctx-get-depth c))
-  (def c-ctx-set-depth ((c int) (d i64)) -> i64 !ffi (progn (r-ctx-set-depth c d) 0))
-  (def c-ctx-set-budgets ((c int) (f i64) (w i64)) -> i64 !ffi (progn (r-ctx-set-budgets c f w) 0))
+    (let ((sp (ffi-ptr-add c (abi-off "AmExecCtx" "spaces[0]"))))
+      (ffi-memset c 0 (abi-size "AmExecCtx"))
+      (abi-set "AmExecCtx" "app" c app)
+      (abi-set "AmExecCtx" "arena" c ar)
+      (ffi-write-ptr sp 0 s0) (ffi-write-ptr sp 8 s1) (ffi-write-ptr sp 16 s2) (ffi-write-ptr sp 24 s3)
+      (abi-set "AmExecCtx" "nspaces" c ns)
+      (abi-set "AmExecCtx" "fuel" c fuel)
+      (abi-set "AmExecCtx" "work" c work)
+      (abi-set "AmExecCtx" "code_slot" c cs)
+      0))
+  (def c-ctx-set-arena ((c int) (ar int)) -> i64 !ffi (progn (abi-set "AmExecCtx" "arena" c ar) 0))
+  (def c-ctx-set-trap ((c int) (t0 i64)) -> i64 !ffi (progn (abi-set "AmExecCtx" "trap" c t0) 0))
+  (def c-ctx-get-trap ((c int)) -> i64 !ffi (abi-field "AmExecCtx" "trap" c))
+  (def c-ctx-get-depth ((c int)) -> i64 !ffi (u32->i32 (abi-field "AmExecCtx" "depth" c)))
+  (def c-ctx-set-depth ((c int) (d i64)) -> i64 !ffi (progn (abi-set "AmExecCtx" "depth" c d) 0))
+  (def c-ctx-set-budgets ((c int) (f i64) (w i64)) -> i64 !ffi
+    (progn (abi-set "AmExecCtx" "fuel" c f) (abi-set "AmExecCtx" "work" c w) 0))
   (def c-am-layout-run ((a int)) -> i64 !ffi (r-am-layout-run a))
   (def c-am-vm-load-slot ((a int) (sl int) (b int) (n int)) -> i64 !ffi (r-am-vm-load-slot a sl b n))
   (def c-am-viewport-admit ((a int) (r int)) -> i64 !ffi (r-am-viewport-admit a r))
@@ -361,17 +430,20 @@
   (def c-am-amev-decode ((b int) (n int) (h int) (rs int) (mx i64)) -> i64 !ffi (r-am-amev-decode b n h rs mx))
   (def c-am-amev-decode-prof ((prof i64) (b int) (n int) (h int) (rs int) (mx i64)) -> i64 !ffi
     (r-am-amev-decode-prof prof b n h rs mx))
+  ;; Low bits of a uint32_t argument, as C passes it on to a narrower parameter. A v that is not a uint32_t is an error.
+  (def low-16 ((v i64)) -> i64 (fxand (arg-u32 v) 65535))
+  (def- low-8 ((v i64)) -> i64 (fxand (arg-u32 v) 255))
   (def c-am-amev-wr-hdr ((b int) (cap int) (fl i64) (ve i64) (sq i64) (cnt i64)) -> i64 !ffi
-    (r-am-amev-wr-hdr b cap fl ve sq cnt))
+    (r-am-amev-wr-hdr b cap (low-16 fl) ve sq cnt))
   (def c-am-amev-wr-rec ((b int) (cap int) (r int)) -> i64 !ffi (r-am-amev-wr-rec b cap r))
   (def c-am-amef-begin ((w int) (b int) (cap i64)) -> i64 !ffi (progn (r-am-amef-begin w b cap) 0))
-  (def c-am-amef-add ((w int) (eid i64) (k i64) (p int) (pl i64)) -> i64 !ffi (r-am-amef-add w eid k p pl))
+  (def c-am-amef-add ((w int) (eid i64) (k i64) (p int) (pl i64)) -> i64 !ffi (r-am-amef-add w eid (low-8 k) p pl))
   (def c-am-amef-finish ((w int) (ce i64)) -> i64 !ffi (progn (r-am-amef-finish w ce) 0))
   (def c-am-amef-parse-hdr ((b int) (n int) (ce int) (cnt int)) -> i64 !ffi (r-am-amef-parse-hdr b n ce cnt))
   (def c-am-ammr-wr-hdr ((b int) (cap int) (rd i64) (tok int) (gen i64) (cnt i64)) -> i64 !ffi
-    (r-am-ammr-wr-hdr b cap rd tok gen cnt))
+    (r-am-ammr-wr-hdr b cap (low-16 rd) tok gen cnt))
   (def c-am-ammq-wr-hdr ((b int) (rd i64) (tok int) (gen i64) (cnt i64)) -> i64 !ffi
-    (r-am-ammq-wr-hdr b rd tok gen cnt))
+    (r-am-ammq-wr-hdr b (low-16 rd) tok gen cnt))
   (def c-am-ammr-parse-hdr ((b int) (n int) (rd int) (tok int) (gen int) (cnt int)) -> i64 !ffi
     (r-am-ammr-parse-hdr b n rd tok gen cnt))
   (def c-am-ambp-parse-hdr ((b int) (n int) (fl int) (ve int) (sq int) (cnt int)) -> i64 !ffi
@@ -381,22 +453,22 @@
     (r-am-ambp-next-op-prof prof b n pos op))
   (def c-am-pw-begin ((w int) (b int) (cap i64) (co i64)) -> i64 !ffi
     (progn (r-am-pw-begin w b cap (not (fx= co 0))) 0))
-  (def c-am-pw-finish ((w int) (fl i64) (ve i64) (sq i64)) -> i64 !ffi (progn (r-am-pw-finish w fl ve sq) 0))
-  (def c-am-pw-create ((w int) (id i64) (k i64)) -> i64 !ffi (progn (r-am-pw-create w id k) 0))
+  (def c-am-pw-finish ((w int) (fl i64) (ve i64) (sq i64)) -> i64 !ffi (progn (r-am-pw-finish w (low-16 fl) ve sq) 0))
+  (def c-am-pw-create ((w int) (id i64) (k i64)) -> i64 !ffi (progn (r-am-pw-create w id (low-8 k)) 0))
   (def c-am-pw-set-root ((w int) (id i64)) -> i64 !ffi (progn (r-am-pw-set-root w id) 0))
-  (def c-am-pw-present-begin ((w int) (d i64) (tot i64)) -> i64 !ffi (progn (r-am-pw-present-begin w d tot) 0))
+  (def c-am-pw-present-begin ((w int) (d i64) (tot i64)) -> i64 !ffi (progn (r-am-pw-present-begin w (low-8 d) tot) 0))
   (def c-am-pw-present-entry ((w int) (sid i64) (rid i64) (pk i64) (t int) (tl i64)) -> i64 !ffi
-    (progn (r-am-pw-present-entry w sid rid pk t tl) 0))
+    (progn (r-am-pw-present-entry w sid rid (low-8 pk) t (low-16 tl)) 0))
   (def c-am-pw-remove-child ((w int) (p i64) (c i64)) -> i64 !ffi (progn (r-am-pw-remove-child w p c) 0))
   (def c-am-pw-destroy ((w int) (id i64)) -> i64 !ffi (progn (r-am-pw-destroy w id) 0))
   (def c-am-pw-move-child ((w int) (p i64) (c i64) (idx i64)) -> i64 !ffi (progn (r-am-pw-move-child w p c idx) 0))
   (def c-am-pw-insert-child ((w int) (p i64) (c i64) (idx i64)) -> i64 !ffi
     (progn (r-am-pw-insert-child w p c idx) 0))
-  (def c-am-pw-set-i32 ((w int) (id i64) (prop i64) (v i64)) -> i64 !ffi (progn (r-am-pw-set-i32 w id prop v) 0))
+  (def c-am-pw-set-i32 ((w int) (id i64) (prop i64) (v i64)) -> i64 !ffi (progn (r-am-pw-set-i32 w id (low-16 prop) v) 0))
   (def c-am-pw-set-str ((w int) (id i64) (prop i64) (s int) (n i64)) -> i64 !ffi
-    (progn (r-am-pw-set-str w id prop s n) 0))
-  (def c-am-pw-unset ((w int) (id i64) (prop i64)) -> i64 !ffi (progn (r-am-pw-unset w id prop) 0))
-  (def c-am-pw-bind ((w int) (id i64) (ek i64) (hid i64)) -> i64 !ffi (progn (r-am-pw-bind w id ek hid) 0))
+    (progn (r-am-pw-set-str w id (low-16 prop) s (low-16 n)) 0))
+  (def c-am-pw-unset ((w int) (id i64) (prop i64)) -> i64 !ffi (progn (r-am-pw-unset w id (low-16 prop)) 0))
+  (def c-am-pw-bind ((w int) (id i64) (ek i64) (hid i64)) -> i64 !ffi (progn (r-am-pw-bind w id (low-8 ek) hid) 0))
   (def c-am-pw-frame ((w int) (id i64) (x i64) (y i64) (wq i64) (hq i64)) -> i64 !ffi
     (progn (r-am-pw-frame w id x y wq hq) 0))
   (def c-am-pw-list-window ((w int) (id i64) (lid i64) (tot i64) (fi i64) (en i64) (ih i64)
@@ -643,18 +715,30 @@
       (write-u8-list! p 0 xs)
       p))
 
-  ;; Read a regular file via single-fd O_RDONLY|O_NONBLOCK|O_CLOEXEC + fstat(S_ISREG) bounded to [min-n, max-n] bytes.
-  (def slurp-file-bounded ((path str) (min-n i64) (max-n i64)) -> (pair int i64) (!io !fs-ro !ffi)
-    (if (or (fx< min-n 0) (fx< max-n min-n))
-      (cons 0 0)
-      (let* ((ol (xalloc 8))
-             (p (r-slurp-bounded path min-n max-n ol))
-             (n (rd-i64-fx ol 0)))
-        (xfree ol)
-        (if (= p 0) (cons 0 0) (cons p n)))))
+  ;; Read fd into p from offset got until it holds cap bytes or the file ends -> bytes held, or -1 on an error.
+  (def- read-fd-loop ((fd i64) (p int) (got i64) (cap i64)) -> i64 !ffi
+    (if (fx>= got cap)
+      got
+      (let ((r (r-read fd (ptr-add p got) (fx- cap got))))
+        (cond ((fx> r 0) (read-fd-loop fd p (fx+ got r) cap))
+              ((fx= r 0) got)
+              ((fx= (r-errno) 4) (read-fd-loop fd p got cap))
+              (t -1)))))
+
+  ;; Read a regular file of min-n to max-n bytes into a fresh C buffer -> (ptr . len), or (0 . 0). The open never blocks, the
+  ;; type and size checked are those of the open file, and so is the number of bytes read. EINTR (4) starts a read again.
+  (def slurp-file-bounded ((path str) (min-n i64) (max-n i64)) -> (pair int i64) (!io !ffi)
+    (let* ((size (xalloc 8))
+           (fd (if (and (fx>= min-n 0) (fx>= max-n min-n) (fx<= max-n 67108864)) (r-open-file path size) -1))
+           (n (if (fx< fd 0) -1 (ffi-read-i64 size 0)))
+           (p (if (and (fx>= fd 0) (>= n min-n) (<= n max-n)) (c-malloc (fx+ max-n 1)) 0))
+           (got (if (= p 0) -1 (read-fd-loop fd p 0 (fx+ max-n 1)))))
+      (if (fx>= fd 0) (r-close fd) nil)
+      (xfree size)
+      (if (and (fx>= got 0) (fx>= got min-n) (fx<= got max-n)) (cons p got) (progn (xfree p) (cons 0 0)))))
 
   ;; Read a bounded regular binary file (1 B .. 16 MiB) into a fresh C buffer -> (ptr . len), or (0 . 0) on error.
-  (def slurp-file-bytes ((path str)) -> (pair int i64) (!io !fs-ro !ffi)
+  (def slurp-file-bytes ((path str)) -> (pair int i64) (!io !ffi)
     (slurp-file-bounded path 1 16777216))
 
   ;; Convert one nibble (0..15) to lowercase ASCII hex byte.

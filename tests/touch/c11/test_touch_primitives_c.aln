@@ -76,7 +76,8 @@
   (cond ((equal s "header") 1) ((equal s "button") 2) ((equal s "textbox") 3)
         ((equal s "switch") 4) ((equal s "tab") 5) (t 0)))
 
-;; Observer callbacks recording A11Y_LABEL and A11Y_ROLE per mock slot (with NULL/bounds guards).
+;; Observer callbacks recording A11Y_LABEL and A11Y_ROLE per mock slot (with NULL/bounds guards). C passes prop ids and
+;; lengths as uint16_t, so only their low 16 bits are defined.
 (def- cap-create ((ctx int) (id i64) (k i64)) -> i64 !ffi
   (let ((rc (ios/c-call-create-view (fc/c-slot-get-u64 7) ctx id k)))
     (if (fx= rc 0)
@@ -91,8 +92,8 @@
           -1))
       rc)))
 
-(def- cap-str ((ctx int) (id i64) (pid i64) (txt int) (n i64)) -> i64 !ffi
-  (let ((rc (ios/c-call-set-prop-str (fc/c-slot-get-u64 8) ctx id pid txt n)))
+(def- cap-str ((ctx int) (id i64) (pid0 i64) (txt int) (n0 i64)) -> i64 !ffi
+  (let* ((pid (fxand pid0 65535)) (n (fxand n0 65535)) (rc (ios/c-call-set-prop-str (fc/c-slot-get-u64 8) ctx id pid txt n)))
     (if (not (fx= rc 0))
       rc
       (let* ((m (fc/c-slot-get-u64 4))
@@ -107,8 +108,8 @@
             0)
           -1)))))
 
-(def- cap-unset ((ctx int) (id i64) (pid i64)) -> i64 !ffi
-  (let ((rc (ios/c-call-unset-prop (fc/c-slot-get-u64 9) ctx id pid)))
+(def- cap-unset ((ctx int) (id i64) (pid0 i64)) -> i64 !ffi
+  (let* ((pid (fxand pid0 65535)) (rc (ios/c-call-unset-prop (fc/c-slot-get-u64 9) ctx id pid)))
     (if (fx= rc 0)
       (let* ((m (fc/c-slot-get-u64 4))
              (v (ios/c-mock-find m id))

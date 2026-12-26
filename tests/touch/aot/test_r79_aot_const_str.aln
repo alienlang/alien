@@ -136,14 +136,14 @@
                              (run "R79 const-str intern UBSan-trap compile"
                                (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                              "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                             "-DAM_TEST_VTABLES_R79_CONST" "-Iext/touch/core")
+                                             "-DAM_TEST_VTABLES=V(r79_str_loop)" "-Iext/touch/core")
                                        (append srcs (list delta-o "-o" ubsan-bin))))
                              1))
                        (f2 (if (= f1 0) (run "R79 const-str intern UBSan-trap run" (list ubsan-bin dir)) 1))
                        (f3 (if (= (+ f0 fc) 0)
                              (run "R79 const-str intern release compile"
                                (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                             "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_VTABLES_R79_CONST"
+                                             "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_VTABLES=V(r79_str_loop)"
                                              "-Iext/touch/core")
                                        (append srcs (list "-o" rel-bin))))
                              1))

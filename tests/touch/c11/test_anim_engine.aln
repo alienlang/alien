@@ -1,12 +1,13 @@
 ;;; tests/touch/c11/test_anim_engine.aln -- Pure-Alien + UBSan/ASan/Valgrind verification
 ;;; suite for ext/touch/core/am_anim.{h,c} (retires tests/touch/test_anim_engine.c).
 
+(import touch_abi :only (abi-size extern-abi))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-exp "exp" ((x f64)) -> f64)
 (extern-c c-log "log" ((x f64)) -> f64)
 (extern-c c-pow "pow" ((x f64) (y f64)) -> f64)
-(extern-c c-anim-sizeof "am_t_anim_sizeof" () -> i64)
 (extern-c c-anim-init "am_anim_init" ((e c-ptr)) -> void)
 (extern-c c-anim-active-cnt "am_anim_active_count" ((e c-ptr)) -> u32)
 (extern-c c-anim-tick "am_anim_tick" ((e c-ptr) (dt u32) (out c-ptr) (cap u32)) -> u32)
@@ -25,11 +26,19 @@
   ((e c-ptr) (nid u32) (pk u32) (fmt u32) (pos f64) (vel f64) (dec f64) (ds c-ptr) (dc u32) (cfg c-ptr) (oidx c-ptr)) -> u32)
 (extern-c c-anim-hero-start "am_t_anim_hero_start"
   ((e c-ptr) (nid u32) (fr c-ptr) (to c-ptr) (ip f64) (iv f64) (tp f64) (cfg c-ptr)) -> u32)
-(extern-c c-anim-is-active "am_t_anim_is_active" ((e c-ptr) (h u32)) -> i32)
-(extern-c c-anim-cancel "am_t_anim_cancel" ((e c-ptr) (h u32)) -> i32)
-(extern-c c-anim-retarget "am_t_anim_retarget" ((e c-ptr) (h u32) (tgt f64)) -> i32)
-(extern-c c-anim-get-state "am_t_anim_get_state" ((e c-ptr) (h u32) (p c-ptr) (v c-ptr)) -> i32)
-(extern-c c-anim-hero-rect "am_t_anim_hero_get_rect" ((e c-ptr) (h u32) (r c-ptr)) -> i32)
+(extern-abi r-anim-is-active "am_anim_is_active")
+(extern-abi r-anim-cancel "am_anim_cancel")
+(extern-abi r-anim-retarget "am_anim_spring_retarget")
+(extern-abi r-anim-get-state "am_anim_get_state")
+(extern-abi r-anim-hero-rect "am_anim_hero_get_rect")
+
+;; Size of an AmAnimEngine, and the calls that answer yes (1) or no (0) for a handle.
+(def- c-anim-sizeof () -> i64 (abi-size "AmAnimEngine"))
+(def- c-anim-is-active ((e int) (h i64)) -> i64 !ffi (if (r-anim-is-active e h) 1 0))
+(def- c-anim-cancel ((e int) (h i64)) -> i64 !ffi (if (r-anim-cancel e h) 1 0))
+(def- c-anim-retarget ((e int) (h i64) (tgt f64)) -> i64 !ffi (if (r-anim-retarget e h tgt) 1 0))
+(def- c-anim-get-state ((e int) (h i64) (p int) (v int)) -> i64 !ffi (if (r-anim-get-state e h p v) 1 0))
+(def- c-anim-hero-rect ((e int) (h i64) (r int)) -> i64 !ffi (if (r-anim-hero-rect e h r) 1 0))
 
 ;; Helpers for packed AmAnimHandle ((gen << 16) | slot), failure counter in fp, and float checks.
 (def- h-slot ((h i64)) -> i64 (fxand h 65535))

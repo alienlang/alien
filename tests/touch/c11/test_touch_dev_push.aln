@@ -3,6 +3,7 @@
 ;;; touch_test_abi.c -DAM_TEST_WITH_POSIX + ext/touch/core/am_*.c).
 
 (import touch_ffi_core :as fc)
+(import touch_abi :only (extern-abi))
 
 ;; True iff s begins with prefix p.
 (def- starts-with? ((s str) (p str)) -> bool
@@ -14,30 +15,112 @@
 
 (extern-c c-sha256 "am_t_sha256" ((d c-ptr) (n u64) (out c-ptr)) -> void)
 (extern-c c-hmac "am_t_hmac_sha256" ((k c-ptr) (kn u64) (d c-ptr) (dn u64) (out c-ptr)) -> void)
-(extern-c c-apply-delta "am_t_bc_apply_delta"
-  ((b c-ptr) (bl u64) (d c-ptr) (dl u64) (o c-ptr) (oc u64) (ol c-ptr)) -> i32)
-(extern-c p-ign-sigpipe "am_t_posix_ignore_sigpipe" () -> void)
+(extern-abi c-apply-delta "am_bc_apply_delta")
 (extern-c p-ns-now "am_t_posix_ns_now" () -> i64)
-(extern-c p-sleep-ms "am_t_posix_sleep_ms" ((ms i32)) -> void)
-(extern-c p-random "am_t_posix_random" ((p c-ptr) (n u64)) -> void)
 (extern-c p-dial "am_t_posix_dial" ((port u32)) -> i32)
 (extern-c p-listen "am_t_posix_listen_loopback" ((out-port c-ptr)) -> i32)
 (extern-c p-accept "am_t_posix_accept" ((lfd i32) (timeout-ms i32)) -> i32)
 (extern-c p-set-rst "am_t_posix_set_rst" ((fd i32)) -> void)
-(extern-c p-poll-in "am_t_posix_poll_in" ((fd i32) (ms i32)) -> i32)
-(extern-c p-read "am_t_posix_read" ((fd i32) (b c-ptr) (n u64)) -> i64)
-(extern-c p-write "am_t_posix_write" ((fd i32) (b c-ptr) (n u64)) -> i64)
-(extern-c p-send-nosig "am_t_posix_send_nosig" ((fd i32) (b c-ptr) (n u64)) -> i64)
-(extern-c p-close "am_t_posix_close" ((fd i32)) -> void)
-(extern-c p-spawn "am_t_posix_spawn" ((av c-ptr) (argc i32) (fds c-ptr)) -> i32)
-(extern-c p-wait-exit "am_t_posix_wait_exit" ((pid i32) (ms i32)) -> i32)
-(extern-c p-kill-term "am_t_posix_kill_term" ((pid i32)) -> void)
-(extern-c p-file-mode "am_t_posix_file_mode" ((path c-str)) -> i32)
-(extern-c p-chmod "am_t_posix_chmod" ((path c-str) (mode u32)) -> i32)
-(extern-c p-mkfifo "am_t_posix_mkfifo" ((path c-str) (mode u32)) -> i32)
-(extern-c p-rename "am_t_posix_rename" ((a c-str) (b c-str)) -> i32)
-(extern-c p-unlink "am_t_posix_unlink" ((path c-str)) -> i32)
-(extern-c p-set-mtime "am_t_posix_set_mtime_offset" ((path c-str) (dt i64)) -> i32)
+(extern-c p-close "close" ((fd i32)) -> i32)
+(extern-c p-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c p-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c p-rename "rename" ((a c-str) (b c-str)) -> i32)
+(extern-c p-unlink "unlink" ((path c-str)) -> i32)
+(extern-c p-errno "am_t_errno" () -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (b c-ptr) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (b c-ptr) (n u64)) -> i64)
+(extern-c c-getentropy "getentropy" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-strlen "strlen" ((p c-ptr)) -> i64)
+(extern-c c-time "time" ((out c-ptr)) -> i64)
+(extern-c c-utimes "utimes" ((path c-str) (tv c-ptr)) -> i32)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-dup2 "dup2" ((from i32) (to i32)) -> i32)
+(extern-c c-execv "execv" ((path c-ptr) (argv c-ptr)) -> i32)
+(extern-c c-exit-now "_exit" ((rc i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (flags i32)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+
+;; Libc calls of the harness. EINTR (4), WNOHANG (1), POLLIN (1), SIGPIPE (13), SIGKILL (9), SIGTERM (15) and SIG_IGN (1) have
+;; the same values on Linux and macOS. What differs between them stays in touch_test_abi.c.
+
+;; Leave a write to a closed pipe or socket to its return value.
+(def- p-ign-sigpipe () -> i64 !ffi (progn (c-signal 13 1) 0))
+(def- p-sleep-ms ((ms i64)) -> i64 !ffi (progn (c-poll 0 0 ms) 0))
+
+;; Fill p[0..n), at most 256 bytes, with random bytes.
+(def- p-random ((p int) (n i64)) -> i64 !ffi (if (fx= (c-getentropy p n) 0) 0 (error "getentropy failed")))
+
+;; 1 if fd can be read within ms milliseconds, 0 if not and -1 on an error.
+(def- p-poll-in ((fd i64) (ms i64)) -> i64 !ffi
+  (let ((pf (fc/c-malloc 8)))
+    (ffi-write-i32 pf 0 fd) (ffi-write-i32 pf 4 1)
+    (let* ((r (c-poll pf 1 ms)) (again (and (fx< r 0) (fx= (p-errno) 4))))
+      (fc/c-free pf)
+      (cond (again (p-poll-in fd ms)) ((fx> r 0) 1) (t r)))))
+
+;; read(2) and write(2), started again when a signal interrupts them.
+(def- p-read ((fd i64) (b int) (n i64)) -> i64 !ffi
+  (let ((g (c-read fd b n))) (if (and (fx< g 0) (fx= (p-errno) 4)) (p-read fd b n) g)))
+(def- p-write ((fd i64) (b int) (n i64)) -> i64 !ffi
+  (let ((g (c-write fd b n))) (if (and (fx< g 0) (fx= (p-errno) 4)) (p-write fd b n) g)))
+
+;; Point av[i..argc) at the NUL-terminated strings from p on, and av[argc] at nothing.
+(def- fill-argv ((av int) (p int) (i i64) (argc i64)) -> i64 !ffi
+  (if (fx>= i argc)
+    (progn (ffi-write-ptr av (fx* i 8) 0) 0)
+    (progn (ffi-write-ptr av (fx* i 8) p) (fill-argv av (fc/ptr-add p (fx+ (c-strlen p) 1)) (fx+ i 1) argc))))
+
+;; Start the program of the argc strings at argv-nul with pipes for its stdin and stdout, whose other ends go to out-fds[0] and
+;; out-fds[1]. Returns its pid, or -1. The child exits 99 if the program cannot be run.
+(def- p-spawn ((argv-nul int) (argc i64) (out-fds int)) -> i64 !ffi (if (fx> argc 0) (spawn-argv argv-nul argc out-fds) -1))
+(def- spawn-argv ((argv-nul int) (argc i64) (out-fds int)) -> i64 !ffi
+  (let* ((av (fc/c-calloc (fx+ argc 1) 8)) (ps (fc/c-calloc 4 4)) (_ (fill-argv av argv-nul 0 argc)) (out-ps (fc/ptr-add ps 8))
+         (ok-in (fx= (c-pipe ps) 0)) (ok (and ok-in (fx= (c-pipe out-ps) 0)))
+         (in-r (fc/rd-i32 ps 0)) (in-w (fc/rd-i32 ps 4)) (out-r (fc/rd-i32 ps 8)) (out-w (fc/rd-i32 ps 12))
+         (pid (if ok (c-fork) -1)))
+    (if (fx= pid 0)
+      (progn (c-dup2 in-r 0) (c-dup2 out-w 1)
+             (p-close in-r) (p-close in-w) (p-close out-r) (p-close out-w)
+             (c-execv (ffi-read-ptr av 0) av) (c-exit-now 99) 0)
+      (progn
+        (if ok-in (progn (p-close in-r) (if (fx< pid 0) (p-close in-w) nil)) nil)
+        (if ok (progn (p-close out-w) (if (fx< pid 0) (p-close out-r) nil)) nil)
+        (if (fx> pid 0) (progn (fc/wr-i32! out-fds 0 in-w) (fc/wr-i32! out-fds 4 out-r)) nil)
+        (fc/c-free ps) (fc/c-free av)
+        pid))))
+
+;; Reap pid, looking at most tries times, step-ms apart, until ms milliseconds have passed: its exit status (or 128 + signal),
+;; -1 on an error or -2 at the end. Without a clock only a small number of tries is used up; a large one ends at once.
+(def- reap-until ((pid i64) (st int) (t0 i64) (ms i64) (step-ms i64) (tries i64)) -> i64 !ffi
+  (let* ((r (c-waitpid pid st 1)) (err (if (fx< r 0) (p-errno) 0)) (now (p-ns-now)))
+    (cond
+      ((fx= r pid)
+       (let ((s (fc/rd-i32 st 0))) (if (fx= (fxand s 127) 0) (fxand (fxshr s 8) 255) (fx+ 128 (fxand s 127)))))
+      ((and (fx< r 0) (not (fx= err 4))) -1)
+      ((or (fx<= tries 1) (if (or (fx< t0 0) (fx< now 0)) (fx> tries 200) (fx>= (fx- now t0) (fx* ms 1000000)))) -2)
+      (t (progn (if (fx= r 0) (p-sleep-ms step-ms) 0) (reap-until pid st t0 ms step-ms (fx- tries 1)))))))
+
+;; Exit status of pid if it ends within ms milliseconds, else -1 after killing and reaping it.
+(def- p-wait-exit ((pid i64) (ms i64)) -> i64 !ffi
+  (if (fx<= pid 0)
+    -1
+    (let* ((st (fc/c-calloc 1 4)) (rc (reap-until pid st (p-ns-now) (if (fx> ms 0) ms 0) 2 1000000000)))
+      (if (fx= rc -2) (progn (c-kill pid 9) (reap-until pid st (p-ns-now) 2000 10 200) nil) nil)
+      (fc/c-free st)
+      (if (fx= rc -2) -1 rc))))
+(def- p-kill-term ((pid i64)) -> i64 !ffi (if (fx> pid 0) (c-kill pid 15) 0))
+
+;; Permission bits of path, or -1.
+(def- p-file-mode ((path str)) -> i64 !fs-ro (let ((st (sys-stat path))) (if (null st) -1 (fxand (nth 2 st) 511))))
+
+;; Set the access and modification times of path to delta-sec from now; 0 on success.
+(def- p-set-mtime ((path str) (delta-sec i64)) -> i64 !ffi
+  (let ((tv (fc/c-calloc 4 8)) (s (fx+ (c-time 0) delta-sec)))
+    (ffi-write-i64 tv 0 s) (ffi-write-i64 tv 16 s)
+    (let ((rc (c-utimes path tv))) (fc/c-free tv) rc)))
 
 ;; Record a passing or failing check (uses slot 10 as failure counter).
 (def- tcheck ((ok bool) (what str)) -> bool (!io !ffi)
@@ -475,7 +558,7 @@
     (cli-close bad)
     (ffi-memset junk 88 20480)
     (let* ((spam (p-dial port)) (web (p-dial port))
-           (ok (and (>= spam 0) (fx= (rd-all spam hello 61 1000) 1) (> (p-send-nosig spam junk 20480) 0)
+           (ok (and (>= spam 0) (fx= (rd-all spam hello 61 1000) 1) (> (p-write spam junk 20480) 0)
                     (>= web 0) (fx= (rd-all web hello 61 1000) 1)
                     (wr-str web "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
                     (= (push-cmd h 5 106 0 0 0 0) 1) (expect-fr c2 5 106 0 0)
