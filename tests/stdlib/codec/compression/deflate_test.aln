@@ -3596,9 +3596,9 @@
       (check "fused-inf w6 3-block Mode0->Mode1->Mode2 exact headers, 12b lits, dist=16..32 ln=31..34 & reuse" ok-3blk)
       (check "deflate l1 w6 regime-transition (900K A + 2.2M hex + 900K A) ratio <= 1.4MB & roundtrip" ok-l1-reg))))
 
-;; Emits k rounds of Mode-1 fused/unfused matches covering: Lit->Match fused ln=200 (copy-long-zmm255 >192),
-;; lm-cont fused ln=150 dist=40 (copy-long-zmm255 129..192 & lm-cont dist<64), Lit->Match fused ln=140 dist=40 (dist<64),
-;; 11/12-bit secondary distances (d_sym 16..17, even ex=14), unfused ln=258 (copy-long-zmm 4B tail), and unfused dist=17..20.
+;; Emits k rounds of Mode-1 fused/unfused matches covering: Lit->Match fused ln=200 (copy-long-zmm! >192),
+;; lm-cont fused ln=150 dist=40 (copy-long-zmm! 129..192 & lm-cont dist<64), Lit->Match fused ln=140 dist=40 (dist<64),
+;; 11/12-bit secondary distances (d_sym 16..17, even ex=14), unfused ln=258 (copy-long-zmm! 4B tail), and unfused dist=17..20.
 (def- w7-m1-mats ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
   (if (fx<= k 0) st
     (let* ((p (w6s-p st))
@@ -3709,7 +3709,7 @@
          (ok2 (ok-is d2 s)))
     (and (fx> n1 0) (fx= dn1 102000) (equal (dh/tvec->str d1 dn1) s) ok2)))
 
-;; Wave-7 regressions: Mode-1 fused copy-long-zmm255 (129..192 & >192, dist 32..63 on Lit->Match & lm-cont),
+;; Wave-7 regressions: Mode-1 fused copy-long-zmm! (129..192 & >192, dist 32..63 on Lit->Match & lm-cont),
 ;; 11/12-bit secondary distances, unfused dist=17..20 & ln=258, Mode-0 fused dist=17..29, and L6 ring-wrap boundary.
 (def- t-fused-inf-w7-regress ((tl Tally)) -> Tally
   (let* ((b1 (w7-build-m1-sec))
@@ -4023,14 +4023,14 @@
   (let ((e (i32-vec-ref tab (w7g-slot ll a b)))
         (la (fxand (i32-vec-ref ll a) 15))
         (lb (fxand (i32-vec-ref ll b) 15)))
-    (and (fx>= e 0) (fx= (fxand e 4128) 4128) (fx= (fxshr e 16) (fxor a (fxshl b 8)))
-         (fx= (fxand (fxshr e 6) 31) (fx+ la lb)) (fx= (fxand e 15) la))))
+    (and (fx>= e 0) (fx= (fxand e 4160) 4160) (fx= (fxshr e 16) (fxor a (fxshl b 8)))
+         (fx= (fxand e 31) (fx+ la lb)) (fx= (fxand (fxshr e 7) 15) la))))
 
 ;; True when the (a, b) slot still holds the single literal a.
 (def- w7g-single? ((tab &i32-vec) (ll &i32-vec) (a i64) (b i64)) -> bool
   (let ((e (i32-vec-ref tab (w7g-slot ll a b))))
-    (and (fx>= e 0) (fx= (fxand e 4128) 32) (fx= (fxshr e 16) (fx+ 256 a))
-         (fx= (fxand (fxshr e 6) 31) (fxand (i32-vec-ref ll a) 15)) (fx= (fxand e 15) 0))))
+    (and (fx>= e 0) (fx= (fxand e 6208) 2112) (fx= (fxshr e 16) (fx+ 256 a))
+         (fx= (fxand e 31) (fxand (i32-vec-ref ll a) 15)) (fx= (fxand (fxshr e 7) 15) 0))))
 
 ;; True when two tables agree on slots i..8191.
 (def- w7g-same? ((x &i32-vec) (y &i32-vec) (i i64)) -> bool
@@ -4116,7 +4116,7 @@
          (e0 (i32-vec-ref tab 0))
          (a (w7g-run lens 16384 (bytes-byte 8) 100000))
          (b (w7g-run lens 16384 (cat (rep (bytes-byte 0) 20) (bytes-byte 8)) 100000)))
-    (and (fx= (fxshr e0 16) 16705) (fx= (fxand e0 4111) 4097)
+    (and (fx= (fxshr e0 16) 16705) (fx= (fxand e0 65535) 4290)
          (fx= (i32-vec-ref tab 1) -67108864) (fx= (fxshr (i32-vec-ref tab 2) 16) 321)
          (fx= (w7run-st a) 7) (equal (w7run-out a) "AAA")
          (fx= (w7run-st b) 7) (equal (w7run-out b) (rep "A" 163)))))
@@ -5133,6 +5133,244 @@
                         (w7i-limit-err-ok? fx-c fx-exp cx)
                         (w7i-trunc-sweep-ok? fx-c (fx- (len fx-c) 40) (fx- (len fx-c) 1) (len fx-exp) cx)))))))))
 
+;; Builds an n-byte pseudorandom printable ASCII corpus string for Wave-7L Mode 0/1 tests.
+(def- w7l-m0-b2-corpus ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((st (fxand (fx+ (fx* i 1103515245) 12345) 2147483647))
+           (b (fx+ 33 (fxmod (fxshr st 16) 90))))
+      (w7l-m0-b2-corpus (fx+ i 1) n (strbuf-push-byte! sb b)))))
+
+;; Repeats 12..29-byte slices from 30 KiB back in base (for Mode 0 tot>=24 pairs hitting b2<12) plus a 258B match.
+(def- w7l-m0-b2-tail ((base str) (k i64) (sb !strbuf)) -> str
+  (if (fx>= k 120)
+    (strbuf-to-str (strbuf-push-str! sb (sub base 100 358)))
+    (let ((off (fxmod (fx* k 239) 4000)))
+      (w7l-m0-b2-tail base (fx+ k 1)
+                      (strbuf-push-str! sb (sub base off (fx+ off (fx+ 12 (fxmod k 18)))))))))
+
+;; Builds a Mode 1 payload with long matches across all copy-long-zmm! tiers (33..64, 65..128, 129..192, 193..256, 257..258).
+(def- w7l-m1-tiers-go ((pat str) (k i64) (sb !strbuf)) -> str
+  (if (fx>= k 48)
+    (strbuf-to-str sb)
+    (let* ((m (fxmod k 6))
+           (ln (cond ((fx= m 0) 40) ((fx= m 1) 80) ((fx= m 2) 145) ((fx= m 3) 200) ((fx= m 4) 258) (t 18)))
+           (sep (bytes-byte (fx+ 65 (fxmod k 26)))))
+      (w7l-m1-tiers-go pat (fx+ k 1) (strbuf-push-str! (strbuf-push-str! sb (sub pat 0 ln)) sep)))))
+
+;; Verifies dinf/fused-build-tab! selects want-mode and direct dinf/fused-run-block! decodes body bit-exactly.
+(def- w7l-direct-ok? ((lens &u8-vec) (nlen i64) (ndist i64) (want-mode i64) (body str) (exp str)) -> bool
+  (let* (((cl !i32-vec) (w6-canon-cnt lens 0 0 nlen (i32-vec-make 16 0)))
+         ((cd !i32-vec) (w6-canon-cnt lens nlen 0 ndist (i32-vec-make 16 0)))
+         ((tab !i32-vec) (dinf/fused-build-tab! lens nlen ndist cl cd 0 0 (i32-vec-make 8192 0)))
+         (flg (i32-vec-ref tab 7133))
+         (sel (fxand (fxshr flg 2) 3))
+         (cap (fx+ (len exp) 1024))
+         ((o !u8-vec) (dinf/fused-run-block! body (len body) 0 0 0 (u8-vec-make cap 0) 0 cap tab flg))
+         (oc (fx- (u8-vec-len o) 40))
+         (st (u8-vec-u32-at o (fx+ oc 20)))
+         (olen (u8-vec-u32-at o (fx+ oc 16))))
+    (and (fx= sel want-mode) (fx= st 0) (fx= olen (len exp)) (equal (dh/tvec->str o olen) exp))))
+
+;; Emits k fused 16-byte matches (sym 267, d_sym 12, dist=65) to fill history past 24577 B.
+(def- w7l-m0-fill ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
+  (if (fx<= k 0) st
+    (w7l-m0-fill (w6-emit-mat st ll dt 267 1 1 12 5 0 16 65) ll dt (fx- k 1))))
+
+;; Emits k consecutive Mode 0 fused tot=25 matches (ll=6, dl=6, dex=13) hitting b2 = bc1 - 50 < 12 inline refill.
+(def- w7l-m0-b2-mats ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
+  (if (fx<= k 0) st
+    (let ((ex (fxand (fx* k 37) 8191)))
+      (w7l-m0-b2-mats (w6-emit-mat st ll dt 264 0 0 28 13 ex 10 (fx+ 16385 ex)) ll dt (fx- k 1)))))
+
+;; Emits k rounds of (8b lit + unfused ll=12, eb=5, dl=15, dex=13 match = 53b == 5 mod 8), visiting all 8 bit phases
+;; (bn=9..16) and exercising both sides of the bn < 12 guard (fallback on phases 0..2 with bn=9..11, continue on phases 3..7 with bn=12..16).
+(def- w7l-m0-bn-mats ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
+  (if (fx<= k 0) st
+    (let* ((p (w6s-p st))
+           (w0 (w6-put-sym (w6s-w st) ll 0))
+           (r0 (u8-vec-set (w6s-r st) p 0))
+           (lex (fxand k 31))
+           (dex (fxand (fx* k 53) 8191))
+           (s1 (w6-emit-mat (make-w6s w0 r0 (fx+ p 1)) ll dt 281 5 lex 29 13 dex (fx+ 131 lex) (fx+ 24577 dex))))
+      (w7l-m0-bn-mats s1 ll dt (fx- k 1)))))
+
+;; Runs Mode 0 deterministic payload (olen<64 lits + b2<12 tot=25 matches + 53b unfused rounds across all 8 bn=9..16 phases) from initial Bw w0.
+(def- w7l-m0-emit ((w0 Bw) (ll &i32-vec) (dt &i32-vec)) -> W6S
+  (let* ((s0 (make-w6s w0 (u8-vec-make 32768 0) 0))
+         (s1 (w6-emit-lits s0 ll 0 256 243))
+         (s2 (w7l-m0-fill s1 ll dt 1600))
+         (s3 (w7l-m0-b2-mats s2 ll dt 64))
+         (s4 (w7l-m0-bn-mats s3 ll dt 16)))
+    (make-w6s (w6-put-sym (w6s-w s4) ll 256) (w6s-r s4) (w6s-p s4))))
+
+;; Verifies deterministic Mode 0 block (mode==0, body>=512B): olen<64, b2<12 inline refill, and both sides of bn<12 guard across phases 0..7 (bn=9..11 fallback, bn=12..16 continue).
+(def- w7l-m0-det-ok? () -> bool
+  (let* (((la !u8-vec) (w6-u8-fill (u8-vec-make 316 0) 0 243 8))
+         ((lb !u8-vec) (w6-u8-sets la (list (cons 264 6) (cons 267 5) (cons 256 9) (cons 243 10)
+                                            (cons 244 11) (cons 281 12) (cons 245 12))))
+         ((lc !u8-vec) (w6-u8-fill lb 298 305 3))
+         ((lens !u8-vec) (w6-u8-sets lc (list (cons 305 4) (cons 306 5) (cons 314 6) (cons 307 7)
+                                              (cons 308 8) (cons 309 9) (cons 310 10) (cons 311 11)
+                                              (cons 312 12) (cons 313 13) (cons 296 14) (cons 297 15) (cons 315 15))))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 286))
+         ((dt !i32-vec) (w6-canon-tbl lens 286 30))
+         (sb (w7l-m0-emit (bw0) ll dt))
+         (body (bdone (w6s-w sb)))
+         (exp (bytes-from-tvec (w6s-r sb) 0 (w6s-p sb)))
+         (sr (w7l-m0-emit (w6-put-dyn-hdr (bw0) 1 lens 286 30) ll dt))
+         (raw (bdone (w6s-w sr))))
+    (and (fx>= (len body) 512)
+         (w7l-direct-ok? lens 286 30 0 body exp)
+         (ok-is (z/deflate-decompress raw) exp)
+         (w7i-into-ok? raw exp (fx+ (len exp) 328) t))))
+
+;; Emits k rounds of Mode 1 all 5 copy-long-zmm! tiers (40, 80, 140, 210, 258) at dist=64 (periodic) & dist=200 (fused tiers 1..4, overlapping for len 210/258).
+(def- w7l-m1-det-mats ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
+  (if (fx<= k 0) st
+    (let* ((p (w6s-p st))
+           (w0 (w6-put-sym (w6s-w st) ll (fxmod k 136)))
+           (r0 (u8-vec-set (w6s-r st) p (fxmod k 136)))
+           (s1 (w6-emit-mat (make-w6s w0 r0 (fx+ p 1)) ll dt 273 3 5 11 4 15 40 64))
+           (s2 (w6-emit-mat s1 ll dt 277 4 13 11 4 15 80 64))
+           (s3 (w6-emit-mat s2 ll dt 281 5 9 11 4 15 140 64))
+           (s4 (w6-emit-mat s3 ll dt 283 5 15 11 4 15 210 64))
+           (s5 (w6-emit-mat s4 ll dt 285 0 0 11 4 15 258 64))
+           (s6 (w6-emit-mat s5 ll dt 273 3 5 15 6 7 40 200))
+           (s7 (w6-emit-mat s6 ll dt 277 4 13 15 6 7 80 200))
+           (s8 (w6-emit-mat s7 ll dt 281 5 9 15 6 7 140 200))
+           (s9 (w6-emit-mat s8 ll dt 283 5 15 15 6 7 210 200))
+           (s10 (w6-emit-mat s9 ll dt 285 0 0 15 6 7 258 200)))
+      (w7l-m1-det-mats s10 ll dt (fx- k 1)))))
+
+;; Runs Mode 1 deterministic 5-tier payload from initial Bw w0.
+(def- w7l-m1-det-emit ((w0 Bw) (ll &i32-vec) (dt &i32-vec)) -> W6S
+  (let* ((s0 (make-w6s w0 (u8-vec-make 100000 0) 0))
+         (s1 (w6-emit-lits s0 ll 0 256 136))
+         (s2 (w7l-m1-det-mats s1 ll dt 60)))
+    (make-w6s (w6-put-sym (w6s-w s2) ll 256) (w6s-r s2) (w6s-p s2))))
+
+;; Verifies deterministic Mode 1 block (mode==1, body>=512B) across all 5 copy-long-zmm! tiers (dist=64 & dist=200).
+(def- w7l-m1-det-ok? () -> bool
+  (let* (((la !u8-vec) (w6-u8-fill (u8-vec-make 302 0) 0 136 8))
+         ((lb !u8-vec) (w6-u8-fill la 136 151 9))
+         ((lc !u8-vec) (w6-u8-sets lb (list (cons 281 3) (cons 283 3) (cons 273 4) (cons 277 4)
+                                            (cons 285 4) (cons 256 9))))
+         ((lens !u8-vec) (w6-u8-sets lc (list (cons 296 2) (cons 297 2) (cons 298 2) (cons 301 2))))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 286))
+         ((dt !i32-vec) (w6-canon-tbl lens 286 16))
+         (sb (w7l-m1-det-emit (bw0) ll dt))
+         (body (bdone (w6s-w sb)))
+         (exp (bytes-from-tvec (w6s-r sb) 0 (w6s-p sb)))
+         (sr (w7l-m1-det-emit (w6-put-dyn-hdr (bw0) 1 lens 286 16) ll dt))
+         (raw (bdone (w6s-w sr))))
+    (and (fx>= (len body) 512)
+         (w7l-direct-ok? lens 286 16 1 body exp)
+         (ok-is (z/deflate-decompress raw) exp)
+         (w7i-into-ok? raw exp (fx+ (len exp) 328) t))))
+
+;; Emits one match of length ln (3..35) and distance dist (1..32) using canonical tables ll, dt.
+(def- w7l-emit-ld ((st W6S) (ll &i32-vec) (dt &i32-vec) (ln i64) (dist i64)) -> W6S
+  (let* ((lsym (cond ((fx<= ln 10) (fx+ 254 ln))
+                     ((fx<= ln 18) (fx+ 265 (fxshr (fx- ln 11) 1)))
+                     ((fx<= ln 34) (fx+ 269 (fxshr (fx- ln 19) 2)))
+                     (t 273)))
+         (leb (cond ((fx<= ln 10) 0) ((fx<= ln 18) 1) ((fx<= ln 34) 2) (t 3)))
+         (lex (cond ((fx<= ln 10) 0) ((fx<= ln 18) (fxand (fx- ln 11) 1))
+                    ((fx<= ln 34) (fxand (fx- ln 19) 3)) (t (fx- ln 35))))
+         (dsym (cond ((fx<= dist 4) (fx- dist 1))
+                     ((fx<= dist 8) (fx+ 4 (fxshr (fx- dist 5) 1)))
+                     ((fx<= dist 16) (fx+ 6 (fxshr (fx- dist 9) 2)))
+                     (t (fx+ 8 (fxshr (fx- dist 17) 3)))))
+         (dex (cond ((fx<= dist 4) 0) ((fx<= dist 8) 1) ((fx<= dist 16) 2) (t 3)))
+         (dxv (cond ((fx<= dist 4) 0) ((fx<= dist 8) (fxand (fx- dist 5) 1))
+                    ((fx<= dist 16) (fxand (fx- dist 9) 3)) (t (fxand (fx- dist 17) 7)))))
+    (w6-emit-mat st ll dt lsym leb lex dsym dex dxv ln dist)))
+
+;; Tail-recursively emits len = ln..lim matches at fixed distance dist.
+(def- w7l-sd-lens ((st W6S) (ll &i32-vec) (dt &i32-vec) (dist i64) (ln i64) (lim i64)) -> W6S
+  (if (fx> ln lim) st
+    (w7l-sd-lens (w7l-emit-ld st ll dt ln dist) ll dt dist (fx+ ln 1) lim)))
+
+;; Tail-recursively sweeps every dist in 1..32 across len=3..min(31,dist) plus overlapping len > dist.
+(def- w7l-sd-sweep ((st W6S) (ll &i32-vec) (dt &i32-vec) (dist i64)) -> W6S
+  (if (fx> dist 32) st
+    (let* ((p (w6s-p st))
+           (b (fxmod (fx+ dist 13) 24))
+           (s0 (make-w6s (w6-put-sym (w6s-w st) ll b) (u8-vec-set (w6s-r st) p b) (fx+ p 1)))
+           (lim (if (fx< dist 31) dist 31))
+           (s1 (w7l-sd-lens s0 ll dt dist 3 lim))
+           (ov1 (if (fx< (fx+ dist 1) 3) 3 (fx+ dist 1)))
+           (ov2 (if (fx< (fx+ dist 7) 35) (fx+ dist 7) 35))
+           (s2 (w7l-emit-ld (w7l-emit-ld (w7l-emit-ld s1 ll dt ov1 dist) ll dt ov2 dist) ll dt 35 dist)))
+      (w7l-sd-sweep s2 ll dt (fx+ dist 1)))))
+
+;; Runs short-distance dist=1..32 Mode 0 payload from initial Bw w0.
+(def- w7l-sd-emit ((w0 Bw) (ll &i32-vec) (dt &i32-vec)) -> W6S
+  (let* ((s0 (make-w6s w0 (u8-vec-make 16384 0) 0))
+         (s1 (w6-emit-lits s0 ll 0 128 79))
+         (s2 (w7l-sd-sweep s1 ll dt 1)))
+    (make-w6s (w6-put-sym (w6s-w s2) ll 256) (w6s-r s2) (w6s-p s2))))
+
+;; Verifies deterministic Mode 0 short-distance sweep (mode==0, body>=512B, dist=1..32, len<=dist & len>dist).
+(def- w7l-sd-det-ok? () -> bool
+  (let* (((la !u8-vec) (w6-u8-fill (u8-vec-make 296 0) 257 273 5))
+         ((lb !u8-vec) (w6-u8-fill la 0 24 6))
+         ((lc !u8-vec) (w6-u8-fill lb 24 79 9))
+         ((ld !u8-vec) (w6-u8-sets lc (list (cons 273 6) (cons 256 10) (cons 79 10))))
+         ((le !u8-vec) (w6-u8-fill ld 286 290 3))
+         ((lf !u8-vec) (w6-u8-fill le 290 294 4))
+         ((lens !u8-vec) (w6-u8-fill lf 294 296 3))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 286))
+         ((dt !i32-vec) (w6-canon-tbl lens 286 10))
+         (sb (w7l-sd-emit (bw0) ll dt))
+         (body (bdone (w6s-w sb)))
+         (exp (bytes-from-tvec (w6s-r sb) 0 (w6s-p sb)))
+         (sr (w7l-sd-emit (w6-put-dyn-hdr (bw0) 1 lens 286 10) ll dt))
+         (raw (bdone (w6s-w sr))))
+    (and (fx>= (len body) 512)
+         (w7l-direct-ok? lens 286 10 0 body exp)
+         (ok-is (z/deflate-decompress raw) exp)
+         (w7i-into-ok? raw exp (fx+ (len exp) 328) t))))
+
+;; Verifies Mode 0 (b2<12 refill, bn<12 fallback, lit so=olen-64 at olen<64 and >=32768), Mode 1 (td in 0..4,
+;; e0 pre-lookup, all 5 copy-long-zmm! tiers), Mode 3 (enter-lit! parallel e0 pre-lookup), and short-dist 1..32 parity.
+(def- t-w7l ((tl Tally)) -> Tally
+  (let* ((cx (z/deflate-fixed-ctx))
+         (base (w7l-m0-b2-corpus 0 33000 (strbuf-new 33000)))
+         (m0-plain (cat base (w7l-m0-b2-tail base 0 (strbuf-new 4096))))
+         (m0-c6 (z/deflate-compress-level m0-plain 6))
+         (m0-c9 (z/deflate-compress-level m0-plain 9))
+         (m0-short (z/deflate-compress-level (sub base 0 63) 6))
+         (pat (w7l-m0-b2-corpus 0 320 (strbuf-new 320)))
+         (m1-plain (cat pat (w7l-m1-tiers-go pat 0 (strbuf-new 8192))))
+         (m1-c6 (z/deflate-compress-level m1-plain 6))
+         (m1-c9 (z/deflate-compress-level m1-plain 9))
+         (m1-z6 (z/zlib-compress-level m1-plain 6)))
+    (->> tl
+      (check "deflate w7l Mode 0 long-dist b2<12 refill, olen<64, cap/trunc/limit-1"
+             (and (ok-is (z/deflate-decompress m0-c6) m0-plain)
+                  (ok-is (z/deflate-decompress m0-c9) m0-plain)
+                  (ok-is (z/deflate-decompress m0-short) (sub base 0 63))
+                  (w7i-into-ok? m0-c6 m0-plain (fx+ (len m0-plain) 328) t)
+                  (w7i-into-ok? m0-c9 m0-plain (fx+ (len m0-plain) 328) t)
+                  (w7i-limit-err-ok? m0-c6 m0-plain cx)
+                  (w7i-trunc-sweep-ok? m0-c6 (fx- (len m0-c6) 40) (fx- (len m0-c6) 1) (len m0-plain) cx)))
+      (check "deflate w7l Mode 1 td 0..4, copy-long-zmm! 5 tiers (40..258B), cap/trunc/limit-1"
+             (and (ok-is (z/deflate-decompress m1-c6) m1-plain)
+                  (ok-is (z/deflate-decompress m1-c9) m1-plain)
+                  (ok-is (z/zlib-decompress m1-z6) m1-plain)
+                  (w7i-cap-sweep-ok? m1-c6 m1-plain 328 640 cx)
+                  (w7i-into-ok? m1-c6 m1-plain (fx+ (len m1-plain) 328) t)
+                  (w7i-limit-err-ok? m1-c6 m1-plain cx)
+                  (w7i-trunc-sweep-ok? m1-c6 (fx- (len m1-c6) 40) (fx- (len m1-c6) 1) (len m1-plain) cx)))
+      (check "deflate w7l det Mode 0 (mode==0, >=512B): olen<64, b2<12 tot=25 refill, bn<12 guard both sides (phases 0..7)"
+             (w7l-m0-det-ok?))
+      (check "deflate w7l det Mode 1 (mode==1, >=512B): all 5 copy-long-zmm! tiers (dist=64 & 200)"
+             (w7l-m1-det-ok?))
+      (check "deflate w7l det Mode 0 (mode==0, >=512B): short-dist 1..32 (len<=dist & len>dist)"
+             (w7l-sd-det-ok?)))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -5190,7 +5428,8 @@
               (t-w7h)
               (t-w7i)
               (t-w7j)
-              (t-w7k))))
+              (t-w7k)
+              (t-w7l))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
