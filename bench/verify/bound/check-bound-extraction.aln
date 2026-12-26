@@ -1,0 +1,175 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; bench/verify/bound/check-bound-extraction.aln -- Freshness and fault gate for proofs with an inline extraction
+;;; Each suite binds one proof file to pure decisions that shipped code calls. The proof file holds a generated block,
+;;; sliced from the macro-expanded production modules and extracted by alien-lean --typed --import-prelude.
+;;;   --check    fail unless the block is byte-identical to a fresh extraction of the shipped source
+;;;   --update   rewrite the block
+;;;   --mutants  plant each fault of the suite's fault list in a private copy of the library and judge it as
+;;;              bound_judge.aln describes. Every public theorem outside the block must be refuted by a killed fault.
+;;; A form of a fault list is (kind id file needle replacement mode ((claim tactics) ...)) with kind fault, masked or
+;;; control and mode "" or "lemmas". The capability suite has no native test: its caller is the compiler, which this gate
+;;; does not rebuild. tests/tooling/bound_gate_test.aln attacks the gate.
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/bound/check-bound-extraction.aln --suite NAME MODE [--jobs N] [--only ID]
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+(import bound_lint :as bl)
+(import bound_judge :as bj)
+(import bound_slice :as bs)
+(import bound_suites :as bu)
+
+;; The proof file of every suite, in the order of bound_suites.aln. The provenance audit reads here which proofs this
+;; script checks, so a suite that names another file, or is missing here, is refused.
+(def- proofs () -> (list str)
+  (list "bench/verify/db/DbProtocolGuardProofs.lean" "bench/verify/db/DbWalFrameProofs.lean" "bench/verify/db/DbPageLayoutProofs.lean"
+        "bench/verify/db/DbPitrTargetProofs.lean" "bench/verify/db/DbSsiGuardProofs.lean" "bench/verify/bound/CapabilityMaskProofs.lean"
+        "bench/verify/mvc/MvcGuardProofs.lean" "bench/verify/mvc/SyncCursorProofs.lean" "bench/verify/dw/DwZonePruneProofs.lean"))
+(def- suite-proofs ((sus (list bu/Suite)) (acc (list str))) -> (list str) (if (null sus) (reverse acc) (suite-proofs (cdr sus) (cons (bu/Suite-proof (car sus)) acc))))
+
+;; Namespace of a proof file: its basename without the extension.
+(def- proof-ns ((su bu/Suite)) -> str (let ((b (sh/basename (bu/Suite-proof su)))) (sub b 0 (fx- (len b) 5))))
+;; Print a failure and return exit status 1.
+(def- fail ((su bu/Suite) (msg str)) -> i64 !io (progn (print-err (cat "[FAIL] bound " (bu/Suite-name su) ": " msg)) 1))
+
+;; Expand the suite's modules, or its source file below root, against root/lib; slice the roots and extract them into
+;; dir. Returns (ok . text) or (nil . reason).
+(def- extract ((su bu/Suite) (root str) (dir str)) -> (pair bool str) (!io !fs !exec !try)
+  (let* ((exp (sh/path-join dir "expanded.aln")) (sliced (sh/path-join dir "sliced.aln")) (out (sh/path-join dir "out.lean"))
+         (entry (if (null (bu/Suite-modules su)) (sh/path-join root (bu/Suite-source su)) (sh/path-join dir "entry.aln")))
+         (_w (or (null (bu/Suite-modules su)) (sh/write-atomic entry (bs/entry-source (bu/Suite-modules su) 0 "") 420)))
+         (r1 (sh/exec-timeout 120 nil
+               (list (sh/abs-path "build/alien") "--expand-macros" "--no-macro-cache" "--file" entry "--lib-dir" (sh/path-join root "lib") "--out" exp) "")))
+    (if (not (fx= (at r1 0) 0)) (cons nil (cat "macro expansion: " (bj/brief (at r1 0) (cat (at r1 1) (at r1 2)))))
+      (let ((defs (bs/slice-roots (parse-lisp (read-file exp)) (bu/Suite-roots su) (bu/Suite-bare su))))
+        (cond
+          ((not (car defs)) defs)
+          ((not (sh/write-atomic sliced (cdr defs) 420)) (cons nil "cannot write the slice"))
+          (t
+           (let* ((r2 (sh/exec-timeout 120 nil (list (sh/abs-path "build/alien-lean") "--file" sliced "--module" (proof-ns su) "--typed" "--import-prelude" "--out" out) ""))
+                  (text (if (fx= (at r2 0) 0) (sh/read-file-or out "") "")))
+             (if (equal text "") (cons nil (cat "alien-lean: " (bj/brief (at r2 0) (cat (at r2 1) (at r2 2))))) (cons t text)))))))))
+
+;; Compare the checked-in block with a fresh extraction, or rewrite it.
+(def- check-fresh ((su bu/Suite) (update bool) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((r (extract su "." dir)) (old (sh/read-file-or (bu/Suite-proof su) "")) (new (if (car r) (bj/splice old (cdr r)) ""))
+         (from (string-join (bu/Suite-files su) ", ")))
+    (cond
+      ((not (car r)) (fail su (cdr r)))
+      ((equal new "") (fail su (cat (bu/Suite-proof su) ": extraction markers are missing or repeated")))
+      ((equal new old) (progn (print (cat "[PASS] " (bu/Suite-proof su) " matches a fresh extraction of " from)) 0))
+      ((not update) (fail su (cat (bu/Suite-proof su) " is stale against " from " (rerun with --update)")))
+      ((sh/write-atomic (bu/Suite-proof su) new 420) (progn (print (cat "Updated " (bu/Suite-proof su))) 0))
+      (t (fail su (cat "cannot write " (bu/Suite-proof su)))))))
+
+;; ---- Fault gate ----
+
+;; Copy the library, plant a fault and extract again. Returns (ok . block) or (nil . reason).
+(def- plant ((su bu/Suite) (c bl/Case) (dir str)) -> (pair bool str) (!io !fs !exec !try)
+  (let* ((target (sh/path-join dir (bl/Case-file c))) (cp (sh/exec-cmd (list "/bin/cp" "-R" "--reflink=auto" "lib" (cat dir "/")) "")))
+    (bind ((ok bool) (text str)) (vm/replace-unique (sh/read-file-or (bl/Case-file c) "") (bl/Case-needle c) (bl/Case-repl c))
+      (cond
+        ((not (fx= (at cp 0) 0)) (cons nil "cannot copy the library"))
+        ((not ok) (cons nil "the edit does not match the shipped source exactly once"))
+        ((not (and (sh/mkdir-p (sh/dirname target)) (sh/write-atomic target text 420))) (cons nil "cannot write the edited source"))
+        (t (extract su dir dir))))))
+
+;; Print the verdict of every case. Returns the number of cases that behave as listed.
+(def- report ((cs (list bl/Case)) (vs (map str str)) (n i64)) -> i64 !io
+  (if (null cs) n
+    (let* ((c (car cs)) (v (get-or vs (bl/Case-id c) "INVALID no verdict")) (fault (equal (bl/Case-kind c) "fault")) (ok (good-p c v)))
+      (progn
+        (print (cat (cond ((not ok) (if fault "[NOT KILLED] " "[BAD] ")) (fault "[KILLED] ") ((equal (bl/Case-kind c) "masked") "[MASKED] ") (t "[CONTROL] "))
+                    (bl/Case-id c)
+                    (cond ((not ok) (cat ": " v))
+                          ((equal v "held") "")
+                          (t (cat " refutes " (string-join (bl/refuted-names (bl/Case-refutes c) nil) ", ") (seen-text v))))))
+        (report (cdr cs) vs (if ok (fx+ n 1) n))))))
+;; How a killed fault showed up natively.
+(def- seen-text ((v str)) -> str
+  (cond ((equal v "caller") "; seen through a caller") ((equal v "direct") "; seen only by calling the guard") (t "; no native test")))
+;; True when the verdict is what the kind of the case requires.
+(def- good-p ((c bl/Case) (v str)) -> bool
+  (pairp (member v (if (equal (bl/Case-kind c) "fault") (list "caller" "direct" "none") (list "held")))))
+
+;; Cases of a kind whose verdict is v, or any good one for "".
+(def- tally ((cs (list bl/Case)) (vs (map str str)) (kind str) (v str) (n i64)) -> i64
+  (if (null cs) n
+    (let ((w (get-or vs (bl/Case-id (car cs)) "")))
+      (tally (cdr cs) vs kind v (if (and (equal (bl/Case-kind (car cs)) kind) (if (equal v "") (good-p (car cs) w) (equal v w))) (fx+ n 1) n)))))
+;; Number of cases of a kind.
+(def- of-kind ((cs (list bl/Case)) (kind str) (n i64)) -> i64
+  (if (null cs) n (of-kind (cdr cs) kind (if (equal (bl/Case-kind (car cs)) kind) (fx+ n 1) n))))
+;; Claims that a killed fault refutes, added to m.
+(def- killed ((cs (list bl/Case)) (vs (map str str)) (m (map str bool))) -> (map str bool)
+  (if (null cs) m
+    (let ((c (car cs)))
+      (killed (cdr cs) vs (if (and (equal (bl/Case-kind c) "fault") (good-p c (get-or vs (bl/Case-id c) ""))) (mark (bl/refuted-names (bl/Case-refutes c) nil) m) m)))))
+;; Names added to a set.
+(def- mark ((xs (list str)) (m (map str bool))) -> (map str bool) (if (null xs) m (mark (cdr xs) (put m (car xs) t))))
+;; Names without an entry in the set.
+(def- missing ((xs (list str)) (m (map str bool)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((has m (car xs)) (missing (cdr xs) m acc)) (t (missing (cdr xs) m (cons (car xs) acc)))))
+;; The case named only, or every case for "".
+(def- select ((cs (list bl/Case)) (only str)) -> (list bl/Case)
+  (cond ((or (equal only "") (null cs)) cs) ((equal (bl/Case-id (car cs)) only) (list (car cs))) (t (select (cdr cs) only))))
+;; Print complaints and return exit status 1.
+(def- reject ((su bu/Suite) (xs (list str))) -> i64 !io (if (null xs) (fail su "nothing was run and no fault is credited") (progn (print-err (cat "[INVALID] " (car xs))) (reject su (cdr xs)))))
+
+;; Texts of files by name, added to m.
+(def- read-all ((fs (list str)) (m (map str str))) -> (map str str) (!fs-ro !try)
+  (if (null fs) m (read-all (cdr fs) (put m (car fs) (sh/read-file-or (car fs) "")))))
+
+;; Run the fault gate of one suite, or one case of it.
+(def- run-mutants ((su bu/Suite) (lean str) (jobs i64) (only str) (tmp str)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((text (sh/read-file-or (bu/Suite-proof su) ""))
+         (rd (bl/read-cases (parse-lisp (sh/read-file-or (bu/Suite-mutants su) "")) nil nil))
+         (all (car rd))
+         (pre (list (sh/read-file-or "bench/verify/AlienPrelude.lean" "") (sh/read-file-or "bench/verify/AlienTypedPrelude.lean" "")))
+         (errs (append (cdr rd) (append (bl/missing-files (bj/hand-of text)) (append (bl/static-errors (bj/hand-of text) (bj/block-of text) pre (bu/Suite-files su) all)
+                                        (bl/same-results all (read-all (bu/Suite-files su) (map)) (map) nil)))))
+         (cs (select all only))
+         (claims (bl/public-theorems (bj/hand-of text))))
+    (cond
+      ((pairp errs) (reject su errs))
+      ((null cs) (fail su (cat "no case named " only)))
+      ((not (fx= (check-fresh su nil tmp) 0)) 1)
+      (t
+       (let* ((r (bj/judge (bj/make-Proof (bu/Suite-name su) (proof-ns su) text cs (bu/Suite-tests su)) lean jobs tmp
+                   (lambda ((c bl/Case) (dir str)) -> (pair bool str) (plant su c dir))))
+              (vs (cdr r))
+              (open (missing claims (killed cs vs (map)) nil)))
+         (if (not (equal (car r) ""))
+           (fail su (cat "clean tree: " (car r)))
+           (let ((good (report cs vs 0)))
+             (print (cat "bound " (bu/Suite-name su) (if (equal only "") "" " (one case, not a full run)") ": "
+                         (str (tally cs vs "fault" "" 0)) "/" (str (of-kind cs "fault" 0)) " faults killed (" (str (tally cs vs "fault" "caller" 0)) " seen through a caller, "
+                         (str (tally cs vs "fault" "direct" 0)) " only by calling the guard, " (str (tally cs vs "fault" "none" 0)) " without a native test), "
+                         (str (fx- (len claims) (len open))) "/" (str (len claims)) " claims refuted by a kill, "
+                         (str (tally cs vs "control" "" 0)) "/" (str (of-kind cs "control" 0)) " controls held, "
+                         (str (tally cs vs "masked" "" 0)) "/" (str (of-kind cs "masked" 0)) " masked faults"))
+             (cond
+               ((and (equal only "") (pairp open))
+                (fail su (cat "claims without a kill: " (string-join open " "))))
+               ((fx= good (len cs)) 0)
+               (t 1)))))))))
+
+;; Value after a flag, or "".
+(def- flag ((args (list str)) (nm str)) -> str
+  (cond ((or (null args) (null (cdr args))) "") ((equal (car args) nm) (cadr args)) (t (flag (cdr args) nm))))
+;; Number of the given modes among the arguments.
+(def- modes ((args (list str)) (n i64)) -> i64
+  (if (null args) n (modes (cdr args) (if (member (car args) (list "--check" "--update" "--mutants")) (fx+ n 1) n))))
+
+;; Entry point: one suite and one mode per run. Fails closed on missing tools.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (su (bu/find-suite (bu/suites) (flag args "--suite"))) (jobs (or (s/parse-pos-int (flag args "--jobs")) 4))
+         (env (or (sh/getenv "LEAN_BIN") "")) (lean (if (equal env "") (or (sh/find-lean) "") env)))
+    (cond
+      ((or (null su) (not (fx= (modes args 0) 1)))
+       (progn (print-err "usage: check-bound-extraction.aln --suite NAME (--check | --update | --mutants) [--jobs N] [--only ID]") 2))
+      ((not (equal (suite-proofs (bu/suites) nil) (proofs))) (fail su "the suites do not name the proof files listed in this script"))
+      ((not (and (sh/exec-p (sh/abs-path "build/alien")) (sh/exec-p (sh/abs-path "build/alien-lean")))) (fail su "build/alien or build/alien-lean not found"))
+      ((not (member "--mutants" args)) (sh/with-temp-dir "bound" (lambda ((dir str)) -> i64 (check-fresh su (pairp (member "--update" args)) dir))))
+      ((equal lean "") (fail su "lean not found"))
+      (t (sh/with-temp-dir "bound-mutants" (lambda ((dir str)) -> i64 (run-mutants su lean jobs (flag args "--only") dir)))))))

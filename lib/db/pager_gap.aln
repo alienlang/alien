@@ -6,6 +6,7 @@
     set-count move-block move-up entry-insert entry-remove page-move page-center gap-close gap-insert dir-find dir-find-ix
     dir-insert dir-delete lb-find lb-find-ix ub-find lb-up lb-bounded lb-bounded-ix stage-words stage-init stage-find
     stage-add stage-column stage-clear zero-range fill-pairs bulk-node page-init pack-page-into)
+  (import db.pager_wb :as wb)
   ;; Read proven-fixnum state word i without cold BigInt-boxing fallback.
   (defmacro rd (st i) `(fx+ (i64-vec-ref ,st ,i) 0))
   ;; Explicit fixnum-read alias for rd (keeps pager_gap lookup helpers in PWF).
@@ -26,10 +27,9 @@
   (defmacro NOWAY () 1000000)
   ;; Fewest free slots a leaf needs to open a frame-local gap (fuller ~93% leaves stay gapless).
   (defmacro GAPMIN () 32)
-  ;; Store a page's key count n and first slot start in w3/w4 (free-start + free-end * 2^16 + start * 2^32).
+  ;; Store a page's key count n and the layout word of its n entries from slot start in w3/w4.
   (def set-count ((st !i64-vec) (b i64) (n i64) (start i64)) -> !i64-vec
-    (wr (wr st (fx+ b (px n)) n) (fx+ b (px free))
-        (fx+ (fx+ (fx+ 64 (fx* (fx+ start n) 16)) (fx* 4096 65536)) (fx* start 4294967296))))
+    (wr (wr st (fx+ b (px n)) n) (fx+ b (px free)) (wb/layout-word n start)))
   ;; Move nw words from src to dst (overlap-safe: ascending when dst <= src, else descending).
   (def move-block ((st !i64-vec) (dst i64) (src i64) (nw i64)) -> !i64-vec
     (cond ((fx<= nw 0) st) ((fx> dst src) (down-loop st (fx+ dst (fx- nw 1)) (fx+ src (fx- nw 1)) 0 nw)) (t (up-loop st dst src 0 nw))))
@@ -349,10 +349,11 @@
   (def- fill-int-loop ((st !i64-vec) (e i64) (keys i64-vec) (lv i64-vec) (clvl i64) (cbase i64) (i i64) (hi i64)) -> !i64-vec
     (if (fx>= i hi) st
       (fill-int-loop (i64-vec-set (i64-vec-set st e (bulk-min keys lv clvl i)) (fx+ e 1) (fx+ cbase i)) (fx+ e 2) keys lv clvl cbase (fx+ i 1) hi)))
-  ;; Initialize an empty APG1 page header of type ty for pid at b (8 direct header stores; entry slots are written before n grows).
+  ;; Initialize an empty APG1 page header of type ty for pid at b (8 direct header stores, the layout
+  ;; word of no entries; entry slots are written before n grows).
   (def page-init ((st !i64-vec) (b i64) (pid i64) (ty i64)) -> !i64-vec
     (wr (wr (wr (wr (wr (wr (wr (wr st b (fx+ 826757185 (fx* ty 4294967296))) (fx+ b 1) pid) (fx+ b 2) 0) (fx+ b 3) 0)
-                    (fx+ b 4) (fx+ 64 (fx* 4096 65536))) (fx+ b 5) 0) (fx+ b 6) 0) (fx+ b 7) 0))
+                    (fx+ b 4) (wb/layout-word 0 0)) (fx+ b 5) 0) (fx+ b 6) 0) (fx+ b 7) 0))
   ;; Single-latch 4-word unrolled copier from frame base b into pre-zeroed u8-vec uv at byte base off + 8*i.
   (def- pack-u8-4 ((uv !u8-vec) (st &i64-vec) (b i64) (off i64) (i i64) (lim i64)) -> !u8-vec
     (if (fx<= i lim)

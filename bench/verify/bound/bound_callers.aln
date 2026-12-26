@@ -1,0 +1,114 @@
+;;; bench/verify/bound/bound_callers.aln -- Checks that production still calls the functions that the bound proofs extract
+;;; A proof over a function that nothing calls protects nothing. live_callers.sexp lists every production caller of each
+;;; extracted function, and of the functions between one and its callers, by module. bench/verify/app_bind/live_callers.aln
+;;; reads the callers from the source under lib/ and examples/, compares them with the rows and explains what that is worth: it
+;;; notices edits, moves and new callers of the pinned text, but it is no proof that a caller acts on the answer. The native
+;;; tests of the callers decide that.
+
+(module bound_callers
+  (import str :as s)
+  (import sh :as sh)
+  (import live_callers :as lc)
+  (export Links make-Links caller-index caller-errors unfollowed unnamed)
+
+  ;; What a suite binds: source files and those of functions between them and their callers, extracted names as module/name, functions between them and their callers, and
+  ;; extracted functions that only tests call.
+  (struct Links (files (list str)) (roots (list str)) (between (list str)) (tested (list str)))
+
+  ;; Module of a parsed source, or the name of a file without one.
+  (def- module-name ((forms any) (path str)) -> str
+    (cond ((not (pairp forms)) (let ((b (sh/basename path))) (sub b 0 (fx- (len b) 4))))
+          ((and (pairp (car forms)) (equal (str (car (car forms))) "module")) (str (cadr (car forms))))
+          (t (module-name (cdr forms) path))))
+  ;; Lower-case names of the functions of a list of forms, added to m.
+  (def- functions ((forms any) (m (map str bool))) -> (map str bool)
+    (if (not (pairp forms)) m
+      (let* ((f (car forms)) (head (if (pairp f) (str (car f)) "")))
+        (functions (cdr forms)
+          (cond ((equal head "module") (functions (cddr f) m))
+                ((member head (list "def" "def-")) (put m (string-downcase (str (if (pairp (cadr f)) (car (cadr f)) (cadr f)))) t))
+                (t m))))))
+  ;; Names of xs that belong to a module and that it defines as functions, unless only tests call them.
+  (def- of-module ((xs (list str)) (prefix str) (fns (map str bool)) (tested (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc))
+          ((and (s/starts-with (car xs) prefix) (has fns (sub (car xs) (len prefix) (len (car xs)))) (null (member (car xs) tested)))
+           (of-module (cdr xs) prefix fns tested (cons (car xs) acc)))
+          (t (of-module (cdr xs) prefix fns tested acc))))
+
+  ;; ---- Wrappers ----
+
+  ;; True when a symbol names the function short, with or without a module alias.
+  (def- names-p ((x any) (short str)) -> bool
+    (and (symbolp x) (not (null x)) (let ((n (string-downcase (str x)))) (or (equal n short) (s/ends-with n (cat "/" short))))))
+  ;; True when the definition of fn among some forms only passes the answer of short on: its body is a call of it.
+  (def- forwards-p ((forms any) (fn str) (short str)) -> bool
+    (and (pairp forms)
+         (let* ((f (car forms)) (head (if (pairp f) (str (car f)) "")) (nm (if (and (pairp f) (pairp (cdr f))) (str (if (pairp (cadr f)) (car (cadr f)) (cadr f))) "")))
+           (or (and (equal head "module") (forwards-p (cddr f) fn short))
+               (and (member head (list "def" "def-")) (equal nm fn) (let ((body (car (reverse f)))) (and (pairp body) (names-p (car body) short))))
+               (forwards-p (cdr forms) fn short)))))
+  ;; Listed callers that only pass an answer on while nothing follows their own callers: dropping the wrapper there would go
+  ;; unnoticed. forms holds the rows of every module.
+  (def unfollowed ((forms any) (ln Links)) -> (list str) (!fs-ro !try)
+    (if (not (pairp forms)) nil (append (unfollowed-rows (cdr (car forms)) (append (Links-roots ln) (append (Links-between ln) (Links-tested ln))) nil) (unfollowed (cdr forms) ln))))
+  (def- unfollowed-rows ((rs any) (known (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (not (pairp rs)) (reverse acc)
+      (let* ((r (car rs)) (nm (str (cadr r))) (cut (fx+ (s/last-index-of nm "/") 1)))
+        (unfollowed-rows (cdr rs) known
+          (if (and (eq (car r) 'root) (member nm known)) (unfollowed-calls (cddr r) (sub nm cut (len nm)) known acc) acc)))))
+  (def- unfollowed-calls ((calls any) (short str) (known (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (not (pairp calls)) acc
+      (let* ((c (car calls)) (file (str (nth 1 c))) (fn (str (nth 2 c))) (src (parse-lisp (sh/read-file-or file ""))) (name (cat (module-name src file) "/" fn)))
+        (unfollowed-calls (cdr calls) short known
+          (if (and (forwards-p src fn short) (null (member name known))) (cons (cat name " in " file " only passes on the answer of " short ", so its callers have to be followed too") acc) acc)))))
+
+  ;; ---- Code that decides without the proved functions ----
+
+  ;; Functions under lib/ and examples/, outside the sources, that take a value of one of the types apart or make one while
+  ;; the proof text does not name them: a proof file has to say which code it does not cover.
+  (def unnamed ((types (list str)) (sources (list str)) (proof str)) -> (list str) (!fs-ro !exec !try)
+    (if (null types) nil
+      (unnamed-files (s/split-ws (at (sh/exec-cmd (list "/bin/sh" "-c" "find lib examples -name '*.aln' -type f | sort") "") 1)) types sources proof nil)))
+  (def- unnamed-files ((files (list str)) (types (list str)) (sources (list str)) (proof str) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null files) (reverse acc)
+      (let ((text (if (member (car files) sources) "" (sh/read-file-or (car files) ""))))
+        (unnamed-files (cdr files) types sources proof (if (any-in-p types text) (unnamed-defs (parse-lisp text) (car files) types proof acc) acc)))))
+  (def- any-in-p ((xs (list str)) (text str)) -> bool (and (pairp xs) (or (s/contains text (car xs)) (any-in-p (cdr xs) text))))
+  (def- unnamed-defs ((forms any) (file str) (types (list str)) (proof str) (acc (list str))) -> (list str)
+    (if (not (pairp forms)) acc
+      (let* ((f (car forms)) (head (if (pairp f) (str (car f)) "")))
+        (unnamed-defs (cdr forms) file types proof
+          (cond ((equal head "module") (unnamed-defs (cddr f) file types proof acc))
+                ((and (member head (list "def" "def-" "defmacro")) (any-head-p (cddr f) types))
+                 (let ((fn (str (if (pairp (cadr f)) (car (cadr f)) (cadr f)))))
+                   (if (or (s/contains proof (cat "`" fn "`")) (s/contains proof (cat "/" fn "`"))) acc (cons (cat fn " in " file " uses " (string-join types " or ") " itself, and the proof file does not name it") acc))))
+                (t acc))))))
+  ;; True when a form holds a call or a pattern of one of the constructors.
+  (def- any-head-p ((x any) (types (list str))) -> bool
+    (and (pairp x) (or (any-names-p (car x) types) (any-head-p (car x) types) (any-head-p (cdr x) types))))
+  (def- any-names-p ((x any) (types (list str))) -> bool (and (pairp types) (or (names-p x (string-downcase (car types))) (any-names-p x (cdr types)))))
+
+  ;; Every file that may call the functions of the listed sources, read once per run. A source outside of any module is part
+  ;; of the compiler, whose files are read too.
+  (def caller-index ((files (list str)) (forms any)) -> lc/Index (!fs-ro !exec !try)
+    (let ((names (source-names files nil)) (src (compiler-names files nil)))
+      (compiler-files (if (null src) nil (s/split-ws (at (sh/exec-cmd (list "/bin/sh" "-c" "find src -name '*.aln' -type f | sort") "") 1))) src
+        (lc/index-production names forms))))
+  (def- source-names ((files (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null files) acc (source-names (cdr files) (cons (module-name (parse-lisp (sh/read-file-or (car files) "")) (car files)) acc))))
+  ;; Functions defined by the listed files of the compiler.
+  (def- compiler-names ((files (list str)) (acc (list str))) -> (list str)
+    (cond ((null files) acc) ((s/starts-with (car files) "src/") (compiler-names (cdr files) (cons (car files) acc))) (t (compiler-names (cdr files) acc))))
+  ;; Add the files of the compiler to an index.
+  (def- compiler-files ((paths (list str)) (src (list str)) (idx lc/Index)) -> lc/Index (!fs-ro !try)
+    (if (null paths) idx
+      (compiler-files (cdr paths) src (if (or (member (car paths) src) (s/contains (sh/read-file-or (car paths) "") "xa-air-")) (lc/reindex idx (car paths)) idx))))
+
+  ;; Complaints about the callers of a suite: one round of live_callers.aln per source module. proof is the proof text.
+  (def caller-errors ((idx lc/Index) (forms any) (ln Links) (proof str)) -> (list str) (!fs-ro !try) (each-file idx forms ln proof (Links-files ln) nil))
+  (def- each-file ((idx lc/Index) (forms any) (ln Links) (proof str) (files (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null files) acc
+      (let* ((f (car files)) (src (parse-lisp (sh/read-file-or f ""))) (m (module-name src f)) (fns (functions src (map)))
+             (prefix (if (s/starts-with f "src/") "" (cat m "/")))
+             (roots (of-module (append (Links-roots ln) (Links-between ln)) prefix fns (Links-tested ln) nil)))
+        (each-file idx forms ln proof (cdr files) (if (null roots) acc (append acc (lc/caller-errors idx forms m f roots proof))))))))

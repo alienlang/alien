@@ -1,0 +1,222 @@
+;;; tests/act_wire_check.aln -- Which frames the TCP actor transport accepts, and what they decode to
+;;; Build: build/alien --acr --lib-dir lib --file tests/act_wire_check.aln --out-elf <bin>
+;;; Usage: [TARGET=x86-64|aarch64] <bin> [--target x86-64|aarch64] [work-dir]
+;;; Needs a built build/alien-compiler. A real node-listen process is the peer; this harness authenticates and writes the
+;;; frames by hand. Every case sends its frame and then the int 1000+i on one connection:
+;;;   accepted  the listener prints the expected value and then the marker.
+;;;   refused   the listener closes the connection and prints neither.
+;;; Refused: tags whose payload is a raw address in the sender (10 shared string, 19 future, 20 closure) at the top level
+;;; and inside every container, unknown tags, a frame over 16 MiB (closed on its header alone), nesting past 255 levels,
+;;; bigints with a bad sign, no limbs, more than 65536 limbs or a zero top limb, lengths past the end of the frame, a
+;;; symbol over 4096 bytes and trailing bytes. A second real process then sends one value of every kind and the listener
+;;; compares it with its own copy.
+
+(import act_harness_common :as ah)
+(import acr_net :as net)
+(import sh :as sh)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; Fixtures
+;; ---------------------------------------------------------------------------
+
+;; Definitions shared by the listener and the peer: one value of every remotely sendable kind, built from n.
+(def- payload-src () -> str
+  (cat "(def rep ((s str) (n i64)) -> str (if (fx<= n 0) s (rep (cat s s) (fx- n 1))))\n"
+       "(def nest (x (n i64)) (if (fx<= n 0) x (nest (vec x) (fx- n 1))))\n"
+       "(def mk-map ((i i64) (n i64) (m map)) -> map (if (fx>= i n) m (mk-map (fx+ i 1) n (put (put m i (str i)) (str i) (list i)))))\n"
+       "(def mk-list ((n i64) (acc list)) -> list (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))\n"
+       "(def payload ((n i64)) -> vec !net\n"
+       "  (let ((s (rep \"abcd\" 11)) (f (f64 n)))\n"
+       "    (vec nil t n (* n -1000000000000000000000) (* n 1000000000000000000000) \"\" (str n) s (sym (str f)) (make-pid 3 n)\n"
+       "         (cons n (cons (str n) 'tail)) (mk-list 1000 nil) (mk-map 0 60 (map)) (* 0.1 f) (vec n (list n) (vec s))\n"
+       "         (i64-vec-make 9 (* n 3)) (f64-vec-make 9 (* 0.5 f)) (i32-vec-make 9 n) (u8-vec-make 9 7) (f32-vec-make 9 (* 0.25 f))\n"
+       "         (nest n 253))))\n"))
+
+;; The listener prints each message: nesting depth and leaf for nested vectors, length for long text, positions that
+;; differ from its own payload for a peer's 21-element vector, else the value itself.
+(def- fixtures ()
+  (list
+    (cons "srv" (cat (payload-src)
+      "(def depth (x (n i64)) (if (and (vecp x) (fx= (len x) 1)) (depth (at x 0) (fx+ n 1)) (list 'depth n x)))\n"
+      "(def diffs ((a vec) (b vec) (i i64) (acc list)) -> list\n"
+      "  (if (fx>= i (len a)) (reverse acc) (diffs a b (fx+ i 1) (if (equal (at a i) (at b i)) acc (cons i acc)))))\n"
+      "(def show (m) !net\n"
+      "  (cond ((and (vecp m) (fx= (len m) 1)) (depth m 0))\n"
+      "        ((mapp m) (list 'map (len m) (get m 1)))\n"
+      "        ((and (vecp m) (fx= (len m) 21)) (list 'peer (diffs m (payload 77) 0 nil)))\n"
+      "        ((and (stringp m) (fx> (len m) 60)) (list 'str (len m) (byte m 0) (byte m (fx- (len m) 1))))\n"
+      "        ((and (pairp m) (fx> (len (format-sexp m)) 200)) (list 'list (len m)))\n"
+      "        (t m)))\n"
+      "(def loop () (!actors !io !net) (let ((m (recv-timeout 30000)))\n"
+      "  (cond ((null m) 'timeout) ((equal (cdr m) 'stop) 'done) (t (progn (print (format-sexp (show (cdr m)))) (loop))))))\n"
+      "(def main ((port i64)) (!actors !net !io) (node-listen 1 port) (loop))\n"))
+    (cons "peer" (cat (payload-src)
+      "(def main ((port i64)) (!actors !net !io !try)\n"
+      "  (node-connect 1 \"127.0.0.1\" port)\n"
+      "  (send (make-pid 1 1) (payload 77))\n"
+      "  (send (make-pid 1 1) (nest 5 255))\n"
+      "  (print (at (xa-try (lambda () (send (make-pid 1 1) (nest 5 257)))) 0))\n"
+      "  (print (at (xa-try (lambda () (send (make-pid 1 1) (lambda (x) x)))) 0))\n"
+      "  (send (make-pid 1 1) 'stop))\n"))))
+
+;; ---------------------------------------------------------------------------
+;; Frame bodies
+;; ---------------------------------------------------------------------------
+
+;; One byte as a string.
+(def- b1 ((n i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) n)))
+
+;; Tag byte followed by a u32 count or length.
+(def- tag32 ((tag i64) (n i64)) -> str (cat (b1 tag) (ah/act-pack-u32-le n)))
+
+;; Tag byte followed by an i64.
+(def- tag64 ((tag i64) (n i64)) -> str (cat (b1 tag) (ah/act-pack-i64-le n)))
+
+;; Wire forms of a small int, a list of two, a vector of one, a one-entry map and a symbol.
+(def- w-int ((n i64)) -> str (tag64 1 n))
+(def- w-pair ((a str) (d str)) -> str (cat (b1 5) a d))
+(def- w-vec1 ((x str)) -> str (cat (tag32 6 1) x))
+(def- w-map1 ((k str) (v str)) -> str (cat (tag32 7 1) k v))
+(def- w-sym ((nm str)) -> str (cat (tag32 4 (len nm)) nm))
+
+;; Bigint body: sign, declared limb count and the limbs.
+(def- w-big ((sign i64) (n i64) (limbs (list i64))) -> str
+  (cat (tag64 2 sign) (ah/act-pack-u32-le n) (string-join (map-u32 limbs nil) "")))
+
+;; Each limb as 4 little-endian bytes.
+(def- map-u32 ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-u32 (cdr xs) (cons (ah/act-pack-u32-le (car xs)) acc))))
+
+;; x inside n one-element vectors.
+(def- w-nest ((x str) (n i64)) -> str (cat (s/repeat (tag32 6 1) n) x))
+
+;; A readable address: a decoder that trusted it would read this process's idea of a string, never its own.
+(def- raw-ptr ((tag i64)) -> str (tag64 tag 4194322))
+
+;; The raw-address payload x at the top level and inside every container the format has.
+(def- raw-cases ((nm str) (x str)) -> (list any)
+  (list (list nm x nil)
+        (list (cat nm " as car") (w-pair x (b1 0)) nil)
+        (list (cat nm " as cdr") (w-pair (w-int 1) x) nil)
+        (list (cat nm " in a later list cell") (w-pair (w-int 1) (w-pair x (b1 0))) nil)
+        (list (cat nm " in a vector") (w-vec1 x) nil)
+        (list (cat nm " after a good element") (cat (tag32 6 2) (w-int 1) x) nil)
+        (list (cat nm " as map key") (w-map1 x (w-int 1)) nil)
+        (list (cat nm " as map value") (w-map1 (w-int 1) x) nil)
+        (list (cat nm " nested") (w-nest (w-pair (b1 0) x) 7) nil)))
+
+;; Bodies refused for their tag, structure or lengths.
+(def- malformed-cases () -> (list any)
+  (list
+    (list "tag 9" (b1 9) nil) (list "tag 23" (tag64 23 0) nil) (list "tag 255" (b1 255) nil) (list "empty frame" "" nil)
+    (list "trailing byte" (cat (w-int 5) (b1 0)) nil)
+    (list "short int" (sub (w-int 5) 0 8) nil)
+    (list "string past the frame" (cat (tag32 3 5) "abcd") nil)
+    (list "string of 2^32-1" (cat (tag32 3 4294967295) "abcd") nil)
+    (list "vector past the frame" (cat (tag32 6 3) (b1 0) (b1 0)) nil)
+    (list "map past the frame" (cat (tag32 7 2) (b1 0) (b1 0) (b1 0)) nil)
+    (list "i64 vector past the frame" (cat (tag32 12 2) (ah/act-pack-i64-le 1)) nil)
+    (list "list without a tail" (cat (b1 5) (w-int 1)) nil)
+    (list "symbol of 4097 bytes" (w-sym (s/repeat "q" 4097)) nil)
+    (list "bigint sign 0" (w-big 0 3 (list 0 0 1)) nil) (list "bigint sign 2" (w-big 2 3 (list 0 0 1)) nil)
+    (list "bigint without limbs" (w-big 1 0 nil) nil) (list "bigint zero top limb" (w-big 1 3 (list 0 1 0)) nil)
+    (list "bigint past the frame" (w-big 1 3 (list 0 1)) nil)
+    (list "bigint of 65537 limbs" (cat (tag64 2 1) (ah/act-pack-u32-le 65537) (s/repeat (ah/act-pack-u32-le 1) 65537)) nil)
+    (list "256 levels" (w-nest (w-int 7) 256) nil) (list "1000 levels" (w-nest (w-int 7) 1000) nil)))
+
+;; Bodies accepted, with the line the listener prints.
+(def- good-cases () -> (list any)
+  (list
+    (list "nil" (b1 0) "nil") (list "int" (w-int 5) "5") (list "string" (cat (tag32 3 2) "hi") "\"hi\"")
+    (list "pair" (w-pair (w-int 1) (w-int 2)) "(1 . 2)") (list "map" (w-map1 (w-int 1) (w-sym "v")) "(map 1 v)")
+    (list "bigint 2^64" (w-big 1 3 (list 0 0 1)) "18446744073709551616")
+    (list "bigint -2^64" (w-big -1 3 (list 0 0 1)) "-18446744073709551616")
+    (list "one-limb bigint is the int it equals" (w-big 1 1 (list 5)) "5")
+    (list "255 levels" (w-nest (w-int 7) 255) "(depth 255 7)")
+    (list "list of 3000 is one level" (cat (s/repeat (cat (b1 5) (w-int 1)) 3000) (b1 0)) "(list 3000)")
+    (list "string filling 16 MiB" (cat (tag32 3 16777211) (s/repeat "z" 16777211)) "(str 16777211 122 122)")))
+
+;; Every case. The 16 MiB frame fills its connection's budget, so it runs long before the final stop message.
+(def- all-cases () -> (list any)
+  (append (good-cases) (append (raw-cases "shared string" (raw-ptr 10))
+    (append (raw-cases "future" (cat (raw-ptr 19) (b1 0)))
+      (append (raw-cases "closure" (cat (raw-ptr 20) (ah/act-pack-i64-le 0) (ah/act-pack-u32-le 0) (b1 0)))
+        (malformed-cases))))))
+
+;; ---------------------------------------------------------------------------
+;; Client
+;; ---------------------------------------------------------------------------
+
+;; Send frame and then marker on a new connection. t when the peer closed it (want-close) or read both.
+(def- send-case ((port i64) (ck str) (frame str) (marker str) (want-close bool)) -> bool (!io !fs-ro)
+  (let ((fd (ah/act-handshake port ck 8000)))
+    (if (null fd) nil
+      (let* ((w (ah/act-write-all fd frame 8000)) (_m (ah/act-write-all fd marker 8000)) (t0 (ah/act-now-ms))
+             (r (if want-close (net/acr-tcp-read-opt fd 1 5000) nil)) (dt (fx- (ah/act-now-ms) t0)))
+        (progn
+          (ah/act-close fd)
+          (if want-close (and (fx< dt 4500) (or (null r) (fx= (len r) 0))) w))))))
+
+;; Run the cases from index i, collecting client-side failures and the lines the listener must print.
+(def- run-cases ((port i64) (ck str) (cs (list any)) (i i64) (bad i64) (want (list str))) -> (pair i64 (list str)) (!io !fs-ro)
+  (if (null cs) (cons bad want)
+    (let* ((c (car cs)) (refused (null (nth 2 c))) (mark (str (fx+ 1000 i)))
+           (ok (send-case port ck (ah/act-frame (nth 1 c)) (ah/act-frame (ah/act-int-payload mark)) refused))
+           (_p (if ok nil (print (cat "FAIL: " (nth 0 c) (if refused ": connection stayed open" ": frame not sent"))))))
+      (run-cases port ck (cdr cs) (fx+ i 1) (if ok bad (fx+ bad 1)) (if refused want (cons mark (cons (nth 2 c) want)))))))
+
+;; A header announcing plen bytes, then nothing: t when the peer closes without waiting for a body.
+(def- header-refused ((port i64) (ck str) (plen i64)) -> i64 (!io !fs-ro)
+  (if (send-case port ck (ah/act-frame-head 1 plen) "" t) 0
+    (progn (print (cat "FAIL: a frame of " (str plen) " bytes was not refused on its header")) 1)))
+
+;; Report lines of xs that are not in ys.
+(def- missing ((what str) (xs (list str)) (ys (list str)) (n i64)) -> i64 !io
+  (cond ((null xs) n)
+        ((member (car xs) ys) (missing what (cdr xs) (remove-once (car xs) ys nil) n))
+        (t (progn (print (cat "FAIL: " what ": " (s/trunc (car xs) 200 "..."))) (missing what (cdr xs) ys (fx+ n 1))))))
+
+;; ys without its first x.
+(def- remove-once ((x str) (ys (list str)) (acc (list str))) -> (list str)
+  (cond ((null ys) (reverse acc)) ((equal (car ys) x) (append (reverse acc) (cdr ys))) (t (remove-once x (cdr ys) (cons (car ys) acc)))))
+
+;; Drive the listener through every case and one real peer process, then compare its whole output.
+(def- check-wire (reg env (w str) (ck str) (runner str)) -> i64 (!io !fs-ro !exec !try !actors)
+  (let* ((log (sh/path-join w "srv.out")) (l (ah/act-spawn-listener reg env log (sh/path-join w "srv") 'plain runner)))
+    (if (null l) 1
+      (let* ((port (ah/act-listener-port l))
+             (big (fx+ (header-refused port ck 16777217) (header-refused port ck 4294967295)))
+             (r (run-cases port ck (all-cases) 0 big nil))
+             (p (ah/act-exec-child env runner (list (sh/path-join w "peer") "--call" "main" "--args" (cat "(" (str port) ")")) 60))
+             (sent (s/starts-with (at p 1) "err\nerr\n"))
+             (_s (if sent nil (print (cat "FAIL: peer output: " (s/trunc (cat (at p 1) (at p 2)) 300 "...")))))
+             (rc (ah/act-wait-listener reg l 40000))
+             (got (filter-lines (s/split-lines (ah/act-read-log log)) nil))
+             (want (append (list "(peer nil)" "(depth 255 5)") (cdr r))))
+        (fx+ (car r) (fx+ (if sent 0 1) (fx+ (if (equal rc 0) 0 (progn (print (cat "FAIL: listener status " (format-sexp rc))) 1))
+          (fx+ (missing "not delivered" want got 0) (missing "delivered but not expected" got want 0)))))))))
+
+;; Output lines without blanks and the final value.
+(def- filter-lines ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((or (equal (car xs) "") (equal (car xs) "done")) (filter-lines (cdr xs) acc))
+        (t (filter-lines (cdr xs) (cons (car xs) acc)))))
+
+;; Parse the CLI, compile the fixtures, run, and always reap them.
+(def xa-cli-main () (!io !fs !net !exec !actors !try)
+  (let ((pa (ah/act-parse-args "act_wire_check.aln" (cdr (sys-argv)))))
+    (if (fx>= (at pa 0) 0) (at pa 0)
+      (let* ((target (at pa 1)) (ts (ah/act-target-setup "act_wire_check" target)))
+        (if (fx>= (at ts 0) 0) (at ts 0)
+          (let* ((parent (or (at pa 2) (let ((t0 (sh/getenv "TMPDIR"))) (if (and (stringp t0) (fx> (len t0) 0)) t0 "/tmp"))))
+                 (w (ah/act-init parent)))
+            (if (null w) (progn (print-err (cat "ERROR: cannot create scratch dir under " parent)) 1)
+              (let* ((reg (ah/act-registry-start)) (ck (ah/act-default-cookie))
+                     (comp (let ((c (sh/getenv "COMPILER"))) (if (and (stringp c) (fx> (len c) 0)) c "build/alien-compiler")))
+                     (r (xa-try (lambda ()
+                          (if (ah/act-compile-all comp (at ts 1) w (fixtures)) (check-wire reg (ah/act-child-env ck) w ck (at ts 2)) 1))))
+                     (_c (ah/act-cleanup reg)) (_rm (sh/rm-rf w))
+                     (bad (if (equal (at r 0) 'ok) (at r 1) (progn (print (cat "FAIL: harness error: " (format-sexp (at r 1)))) 1))))
+                (if (fx= bad 0)
+                  (progn (print (cat "act_wire_check (" target "): PASS " (str (len (all-cases))) " cases")) 0)
+                  1)))))))))

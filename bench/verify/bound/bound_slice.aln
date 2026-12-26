@@ -1,0 +1,85 @@
+;;; bench/verify/bound/bound_slice.aln -- Cuts the bound definitions out of macro-expanded production source
+;;; Every root must be defined exactly once in the whole expansion. A second definition would leave open which of the two
+;;; the proofs are about, so the slice is refused.
+
+(module bound_slice
+  (import str :as s)
+  (export slice-roots entry-source)
+
+  ;; Heads of forms that introduce a name.
+  (def- def-heads () -> (list str) (list "def" "def-" "defun" "defun-local" "defmacro" "data" "struct"))
+  ;; Name a definition or data type introduces, or "".
+  (def- form-name ((f any)) -> str
+    (if (not (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (member (str (car f)) (def-heads)))) ""
+      (let ((n (car (cdr f))))
+        (cond ((symbolp n) (str n)) ((and (pairp n) (symbolp (car n))) (str (car n))) (t "")))))
+  ;; True for a (module ...) form.
+  (def- module-p ((f any)) -> bool (and (pairp f) (equal (str (car f)) "module")))
+
+  ;; Count every definition by qualified name, wherever it is nested. mod is the enclosing module's prefix.
+  (def- count-defs ((f any) (mod str) (m (map str i64))) -> (map str i64)
+    (if (not (pairp f)) m
+      (let* ((nm (form-name f)) (key (cat mod nm)) (m1 (if (equal nm "") m (put m key (fx+ 1 (get-or m key 0))))))
+        (count-each f (if (module-p f) (cat (str (nth 1 f)) "/") mod) m1))))
+  ;; count-defs over the elements of a list.
+  (def- count-each ((xs any) (mod str) (m (map str i64))) -> (map str i64)
+    (if (not (pairp xs)) m (count-each (cdr xs) mod (count-defs (car xs) mod m))))
+  ;; Roots that the expanded source does not define exactly once.
+  (def- not-once ((roots (list str)) (m (map str i64)) (acc (list str))) -> (list str)
+    (cond ((null roots) (reverse acc))
+          ((fx= (get-or m (car roots) 0) 1) (not-once (cdr roots) m acc))
+          (t (not-once (cdr roots) m (cons (cat (car roots) " (" (str (get-or m (car roots) 0)) ")") acc)))))
+
+  ;; Parts of the roots that name module m, without the module.
+  (def- roots-in ((m str) (roots (list str)) (acc (list str))) -> (list str)
+    (if (null roots) (reverse acc)
+      (let ((p (cat m "/")))
+        (roots-in m (cdr roots) (if (s/starts-with (car roots) p) (cons (sub (car roots) (len p) (len (car roots))) acc) acc)))))
+  ;; Module names of the roots.
+  (def- root-modules ((roots (list str)) (acc (list str))) -> (list str)
+    (if (null roots) acc
+      (let ((k (string-find (car roots) "/" 0))) (root-modules (cdr roots) (if (fx< k 0) acc (cons (sub (car roots) 0 k) acc))))))
+  ;; Constructor names of a data form.
+  (def- ctor-names ((cs any) (acc (list str))) -> (list str) (if (not (pairp cs)) acc (ctor-names (cdr cs) (cons (str (car (car cs))) acc))))
+
+  ;; Sliced definitions of a module body with the imports they need, one form per line, and the names they introduce.
+  (def- slice-module ((body any) (keep (list str)) (mods (list str)) (names (list str)) (acc str)) -> (pair str (list str))
+    (if (not (pairp body)) (cons acc names)
+      (let* ((f (car body)) (nm (form-name f)) (line (cat (format-sexp f) "\n")))
+        (cond
+          ((and (pairp f) (equal (str (car f)) "import") (member (str (nth 1 f)) mods)) (slice-module (cdr body) keep mods names (cat acc line)))
+          ((or (equal nm "") (not (member nm keep))) (slice-module (cdr body) keep mods names acc))
+          (t (slice-module (cdr body) keep mods (cons nm (if (equal (str (car f)) "data") (ctor-names (cdr (cdr f)) names) names)) (cat acc line)))))))
+  ;; Names of an export form that are among kept, printed.
+  (def- exports ((names any) (kept (list str)) (acc str)) -> str
+    (if (not (pairp names)) acc (exports (cdr names) kept (if (member (str (car names)) kept) (cat acc " " (str (car names))) acc))))
+  ;; Names in the export form of a module body.
+  (def- export-form ((body any)) -> any
+    (cond ((not (pairp body)) nil) ((and (pairp (car body)) (equal (str (car (car body))) "export")) (cdr (car body))) (t (export-form (cdr body)))))
+
+  ;; Definitions the roots name, in source order. The expansion is flat with qualified names when a module of the graph
+  ;; defines macros, and otherwise keeps its modules.
+  (def- slice-forms ((forms any) (roots (list str)) (mods (list str)) (bare bool) (acc str)) -> str
+    (if (not (pairp forms)) acc
+      (let ((f (car forms)))
+        (cond
+          ((module-p f)
+           (let ((keep (roots-in (str (nth 1 f)) roots nil)))
+             (if (null keep) (slice-forms (cdr forms) roots mods bare acc)
+               (let* ((body (cdr (cdr f))) (r (slice-module body keep (if bare nil mods) nil "")))
+                 (slice-forms (cdr forms) roots mods bare
+                   (if bare (cat acc (car r))
+                     (cat acc "(module " (str (nth 1 f)) " (export" (exports (export-form body) (cdr r) "") ")\n" (car r) ")\n")))))))
+          ((member (form-name f) roots) (slice-forms (cdr forms) roots mods bare (cat acc (format-sexp f) "\n")))
+          (t (slice-forms (cdr forms) roots mods bare acc))))))
+
+  ;; Entry source importing the suite's production modules.
+  (def entry-source ((mods (list str)) (i i64) (acc str)) -> str
+    (if (null mods) (cat acc "(def main () -> i64 0)\n")
+      (entry-source (cdr mods) (fx+ i 1) (cat acc "(import " (car mods) " :as m" (str i) ")\n"))))
+
+  ;; Source of the roots, cut from the expanded forms: (t . text), or (nil . reason) unless each is defined exactly once.
+  (def slice-roots ((forms any) (roots (list str)) (bare bool)) -> (pair bool str)
+    (let ((odd (not-once roots (count-each forms "" (map)) nil)))
+      (if (pairp odd) (cons nil (cat "roots that the source does not define exactly once: " (string-join odd " ")))
+        (cons t (slice-forms forms roots (root-modules roots nil) bare ""))))))

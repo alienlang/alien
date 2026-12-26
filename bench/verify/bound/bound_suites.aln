@@ -1,0 +1,82 @@
+;;; bench/verify/bound/bound_suites.aln -- The bound proofs: what each one extracts, from where, and which tests run its code
+
+(module bound_suites
+  (import str :as s)
+  (import bound_judge :as bj)
+  (export Suite make-Suite Suite-name Suite-modules Suite-source Suite-roots Suite-bare Suite-files Suite-proof Suite-mutants Suite-tests
+          Suite-between Suite-tested Suite-via Suite-types suites find-suite)
+
+  ;; One bound proof: production modules to expand, or one source file that is not a module; roots in dependency order as
+  ;; module/name; whether kept modules lose their wrapper, which leaves generated names unqualified; the files that faults
+  ;; may edit; proof file, fault list and native tests; the functions between a root and its callers, the roots that only
+  ;; tests call, the files that define functions of the first kind outside the sources, and the constructors whose every
+  ;; other use the proof file has to name.
+  (struct Suite (name str) (modules (list str)) (source str) (roots (list str)) (bare bool) (files (list str)) (proof str) (mutants str)
+                (tests (list bj/Native)) (between (list str)) (tested (list str)) (via (list str)) (types (list str)))
+
+  ;; A suite over one module db.<name of the file>, whose file is lib/db/<file>.aln.
+  (def- db-suite ((name str) (file str) (roots (list str)) (bare bool) (proof str) (between (list str)) (via (list str))) -> Suite
+    (make-Suite name (list (cat "db." (last-part file))) "" (qualify (cat "db." (last-part file) "/") roots nil) bare (list (cat "lib/db/" file ".aln")) proof
+      (cat "bench/verify/db/" (s/replace-all name "-" "_") "_mutants.sexp") (list (bj/make-Native "tests/db/commit_decisions_test.aln" (list "--caps" "io") (list "PASS commit_decisions_test" "0"))) between nil via nil))
+
+  ;; File name of a path below lib/db: folders named *_mods are not part of a module name.
+  (def- last-part ((file str)) -> str (car (reverse (s/split-str file "/"))))
+  ;; Names with a module prefix.
+  (def- qualify ((prefix str) (names (list str)) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc) (qualify prefix (cdr names) (cons (cat prefix (car names)) acc))))
+
+  ;; Boundary test that needs no capability, with the helper directory of its suite and the result it returns.
+  (def- boundary ((file str) (dir str) (want str)) -> bj/Native
+    (bj/make-Native file (list "--lib-dir" dir "--strict-types" "--caps" "none") (list want)))
+
+  ;; Every bound proof this gate knows. Roots list the whole pure closure of a decision, so a new helper fails the
+  ;; extraction.
+  (def suites () -> (list Suite)
+    (list
+      (db-suite "db-protocol" "dist_mods/protocol_guard" (list "resolve-by-status" "resolve-by-abort" "quorum-p" "needs-quorum-p" "reply-status") nil
+        "bench/verify/db/DbProtocolGuardProofs.lean" (list "db.acr_dist_alnr_node/quorum-p" "db.acr_dist_alnr_node/rep-status") (list "lib/db/acr_dist_alnr_node.aln"))
+      (db-suite "db-wal-frame" "wal"
+        (list "wal-op-begin" "wal-op-put" "wal-op-del" "wal-op-commit" "wal-op-schema-reg" "wal-f-single-op" "valid-opcode-plen-p") t
+        "bench/verify/db/DbWalFrameProofs.lean" nil nil)
+      (db-suite "db-page-layout" "pager_wb" (list "layout-word" "slots-fit-p") t "bench/verify/db/DbPageLayoutProofs.lean" (list "db.pager_wb/layout-ok-p" "db.pager_mmap/hdr-ok-p" "db.pager_mmap/chunk-ok-p") (list "lib/db/pager_mmap.aln"))
+      (db-suite "db-pitr-target" "pitr" (list "pitrtarget" "record-past-target-p") nil "bench/verify/db/DbPitrTargetProofs.lean" nil nil)
+      (db-suite "db-ssi" "ssi" (list "predlock" "in-range-p" "pred-matches-key-p" "overlap-p" "prunable-p") t "bench/verify/db/DbSsiGuardProofs.lean"
+        (list "db.ssi/txns-concurrent-p" "db.ssi/gc-prunable-p") nil)
+      (make-Suite "capability-mask" nil "src/air/xa_air.aln" (list "xa-air-cap-allowed-p" "xa-air-v-cap-minus") nil (list "src/air/xa_air.aln")
+        "bench/verify/bound/CapabilityMaskProofs.lean" "bench/verify/bound/capability_mask_mutants.sexp" nil nil nil nil nil)
+      (make-Suite "mvc-guard" (list "mvc.controller" "mvc.session" "mvc.changeset") ""
+        (list "result/result" "mvc.core/fielderr" "mvc.core/changeset" "mvc.core/changeset-new" "mvc.core/changeset-with-error"
+              "mvc.changeset/cs-new" "mvc.changeset/cs-add-error" "mvc.changeset/cs-valid-p" "mvc.changeset/cs-write-refusal"
+              "mvc.session/mvc-nonce-encode" "mvc.controller/location-bytes-p" "mvc.controller/mvc-safe-local-redirect-p"
+              "mvc.controller/mvc-local-redirect-target")
+        nil (list "lib/mvc/controller.aln" "lib/mvc/session.aln" "lib/mvc/changeset.aln" "lib/mvc/core.aln")
+        "bench/verify/mvc/MvcGuardProofs.lean" "bench/verify/mvc/guard_mutants.sexp"
+        (list (boundary "tests/mvc/mvc_guard_boundary_test.aln" "tests/mvc" "42")
+              (bj/make-Native "tests/mvc/mvc_write_gate_acr_test.aln" (list "--lib-dir" "tests/mvc" "--acr" "--strict-types") (list "42")))
+        (list "mvc.changeset/cs-for-create" "mvc.changeset/cs-for-update" "mvc.admin_core/admin-errs->changeset")
+        (qualify "touch.mvc/" (list "cs-new" "cs-for-create" "cs-for-update" "cs-add-error" "cs-valid-p") nil) (list "lib/mvc/admin_core.aln" "lib/touch/mvc.aln") nil)
+      (make-Suite "mvc-sync" (list "mvc.sync") ""
+        (list "result/result" "mvc.sync/sync-max-seq" "mvc.sync/sync-err" "mvc.sync/syncdelta" "mvc.sync/syncwireevent"
+              "mvc.sync/syncstate" "mvc.sync/synccursor" "mvc.sync/resync-max" "mvc.sync/cursor-ret" "mvc.sync/cursor-with-state"
+              "mvc.sync/cursor-resync-if-live" "mvc.sync/sync-cursor-advance" "mvc.sync/sync-cursor-apply-snapshot"
+              "mvc.sync/sync-cursor-reauthorize")
+        nil (list "lib/mvc/sync.aln") "bench/verify/mvc/SyncCursorProofs.lean" "bench/verify/mvc/sync_cursor_mutants.sexp"
+        (list (boundary "tests/mvc/mvc_sync_cursor_boundary_test.aln" "tests/mvc" "42")) nil
+        (qualify "mvc.sync/" (list "sync-max-seq" "sync-err" "sync-cursor-apply-snapshot" "sync-cursor-reauthorize") nil) nil nil)
+      (make-Suite "dw-zone" (list "dw.column") ""
+        (list "dw.schema/dwval" "dw.schema/dw-val-null-p" "dw.schema/str-cmp-loop" "dw.schema/dw-str-cmp-slice" "dw.schema/dw-str-cmp"
+              "dw.column/zm-flag-has-pos-inf" "dw.column/zm-flag-has-neg-inf" "dw.column/dwzoneop" "dw.column/find-non-ff-loop"
+              "dw.column/truncate-str-max" "dw.column/truncate-str-min" "dw.column/dw-zone-span-below-p" "dw.column/dw-zone-flt-inf-p"
+              "dw.column/flt-zone-nonnull-p" "dw.column/flt-zone-lo-rank" "dw.column/flt-zone-hi-rank" "dw.column/flt-zone-keep-p"
+              "dw.column/zone-int-lit-p" "dw.column/zone-str-same-kind-p" "dw.column/int-zone-may-match"
+              "dw.column/str-zone-may-match" "dw.column/int-zone-all-match-p")
+        nil (list "lib/dw/schema.aln" "lib/dw/column.aln") "bench/verify/dw/DwZonePruneProofs.lean"
+        "bench/verify/dw/zone_prune_mutants.sexp"
+        (list (boundary "tests/dw/dw_zone_prune_boundary_test.aln" "tests/dw" "\"PASS dw_zone_prune_boundary_test 2851530 predicates, 748 spans\"")
+              (bj/make-Native "tests/dw/dw_wide_domain_test.aln" (list "--lib-dir" "tests/dw" "--strict-types")
+                (list "\"PASS dw_wide_domain_test 224 queries, 11629 answers at zone edges\""))) (list "dw.column/dw-zone-may-match" "dw.column/dw-zone-all-in-p" "dw.query_dsl/dw-zone-all-in-range" "dw.exec_stream/q1-zone-prune-p" "dw.aql_exec_vec/outside-key-range-p")
+        (list "dw.schema/dw-val-null-p") (list "lib/dw/query_dsl.aln" "lib/dw/exec_stream.aln" "lib/dw/aql_exec_vec.aln") (list "IntZone" "FltZone" "StrZone"))))
+
+  ;; Suite named nm, or nil.
+  (def find-suite ((xs (list Suite)) (nm str)) -> (? Suite)
+    (cond ((null xs) nil) ((equal (Suite-name (car xs)) nm) (car xs)) (t (find-suite (cdr xs) nm)))))

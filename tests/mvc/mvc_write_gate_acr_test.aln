@@ -1,0 +1,134 @@
+;;; tests/mvc/mvc_write_gate_acr_test.aln -- Every repository write path asks the changeset gate before it writes.
+;;; bench/verify/mvc/MvcGuardProofs.lean proves the gate itself (mvc.changeset/cs-write-refusal) over the extracted
+;;; code. This suite shows that the seven paths that rely on it do so, on a real in-memory repository: create, update
+;;; and pinned update without an etag column, and create, update, pinned upsert and pinned update with one. For each
+;;; path it tries every model tag, changeset kind and error state. Only the allowed ones may write. Then the builders that
+;;; defmodel generates get good and bad input: `Note` collects its errors in a list, `Page` in the changeset. Whatever a
+;;; validator objects to must not be written.
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir tests/mvc --file tests/mvc/mvc_write_gate_acr_test.aln --run main
+;;; main returns 42 when every check passes.
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import web.conditional :as cnd)
+(import mvc.core :as core)
+(import mvc.changeset :as chg)
+(import mvc.schema :as schema)
+(import mvc.migrate :as mig)
+(import mvc.repo_fast :as rf)
+(import mvc.model :as mdl)
+(import mvc.model_pin :as mpin)
+(import mvc_test_kit :only (chk))
+
+;; Model with a database-assigned key and pinned updates. Its validators append to a list of errors.
+(mdl/defmodel Note
+  (:table-id 20)
+  (:pk id i64 :auto t)
+  (:col body str :permit (create update) :expose t :validate ((required) (length 2 8)))
+  (:pinned-update t))
+
+;; Model with a caller-assigned key, a stored etag and pinned updates. Its validators append to the changeset.
+(mdl/defmodel Page
+  (:table-id 21)
+  (:pk id i64)
+  (:col body str :permit (create update) :expose t :validate ((required) (utf8-length 2 8)))
+  (:col etag str :permit () :expose nil)
+  (:etag-col etag :etag-of (lambda ((m Page)) -> str (cnd/etag-strong (Page-body m))))
+  (:pinned-update t))
+
+(mig/defmigration m-note (:version 1) (:schema-key "note:v1")
+  (:up (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx (Note-schema)))))
+(mig/defmigration m-page (:version 2) (:schema-key "page:v1")
+  (:up (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx (Page-schema)))))
+
+;; Unwrap a repository result or fail.
+(def- (got a) ((label str) (r (res/Result a core/RepoErr))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (core/repo-err-msg e))))))
+
+;; Fresh in-memory repository with both tables.
+(def- open-repo () -> mdl/MvcRepo (!io !actors !fs !fs-ro !try)
+  (match (mig/disk-db-create "" "8877665544332211" (mig/DurableMemory) 0)
+    ((res/Err e) (error (cat "FAIL: db " (dbt/db-err-msg e))))
+    ((res/Ok d0)
+     (let ((up (mig/migrate-up! d0 (list (m-note) (m-page)) 1700005000)))
+       (progn (got "migrate" (cdr up))
+              (got "start" (mdl/mvc-repo-start (car up) (list (Note-table-meta) (Page-table-meta)) 1 nil)))))))
+
+;; Changeset for tag and kind over data, with a recorded error when bad.
+(def- (mk a) ((tag sym) (kind sym) (ver i64) (data a) (bad bool)) -> (core/Changeset a)
+  (let ((cs (chg/cs-new tag kind ver data))) (if bad (chg/cs-add-error cs "body" "bad" "bad") cs)))
+
+;; Pin naming row id of table tid at version ver.
+(def- pin ((tid i64) (id i64) (ver i64)) -> (list mdl/RowPrecondition)
+  (list (mdl/make-rowprecondition tid id ver -1 (dbt/DbNull))))
+
+;; One attempt on write path op with a changeset of the given tag, kind and error state: the written body, or the
+;; refusal. The row it aims at is id 1 in the version the store holds.
+(def- attempt ((repo mdl/MvcRepo) (op sym) (tag sym) (kind sym) (bad bool)) -> (res/Result str core/RepoErr) (!io !actors)
+  (let* ((nv (Note-row-ver (got "note" (Note-find repo 1)))) (pv (Page-row-ver (got "page" (Page-find repo 1))))
+         (body (lambda ((m Note)) -> str (Note-body m))) (pbody (lambda ((m Page)) -> str (Page-body m)))
+         (note (mk tag kind nv (make-Note 1 "new" nv) bad)) (page (mk tag kind pv (make-Page 1 "new" "" pv) bad)))
+    (cond
+      ((eq op 'note-create) (res/result-map (Note-create! repo note) body))
+      ((eq op 'note-update) (res/result-map (Note-update! repo 1 note) body))
+      ((eq op 'note-pinned) (res/result-map (Note-update-pinned! repo 1 note (pin (Note-table-id) 1 nv)) body))
+      ((eq op 'page-create) (res/result-map (Page-create! repo (mk tag kind 0 (make-Page 2 "new" "" 0) bad)) pbody))
+      ((eq op 'page-update) (res/result-map (Page-update! repo 1 page) pbody))
+      ((eq op 'page-upsert) (res/result-map (Page-upsert-pinned! repo 1 page (pin (Page-table-id) 1 pv)) pbody))
+      (t (res/result-map (Page-update-pinned! repo 1 page (pin (Page-table-id) 1 pv)) pbody)))))
+
+;; Everything stored, as text.
+(def- stored ((repo mdl/MvcRepo)) -> str (!io !actors)
+  (cat (str (got "notes" (Note-paginate-after repo 0 100))) (str (got "pages" (Page-paginate-after repo 0 100)))))
+
+;; Write kinds a path accepts.
+(def- accepts ((op sym)) -> (list sym)
+  (cond ((member op (list 'note-create 'page-create)) (list 'create)) ((eq op 'page-upsert) (list 'create 'update)) (t (list 'update))))
+
+;; Try one combination: an allowed one writes, any other is a validation error and leaves the store as it was.
+(def- try-one ((repo mdl/MvcRepo) (op sym) (tag sym) (kind sym) (bad bool)) -> i64 (!io !actors)
+  (let* ((own (if (member op (list 'note-create 'note-update 'note-pinned)) 'Note 'Page))
+         (want (and (not bad) (eq tag own) (member kind (accepts op)))) (before (stored repo)) (r (attempt repo op tag kind bad))
+         (label (cat "write gate: " (str op) " " (str tag) " " (str kind) (if bad " with an error" ""))))
+    (progn
+      (match r
+        ((res/Ok b) (chk (cat label " wrote") (and want (equal b "new") (not (equal (stored repo) before)))))
+        ((res/Err e)
+         (chk (cat label " refused: " (core/repo-err-msg e))
+           (and (not want) (match e ((core/RepoErrValidation _) t) (_ nil)) (equal (stored repo) before)))))
+      1)))
+
+;; All combinations for each path. The allowed ones come last, so every refusal runs against the seeded rows.
+(def- try-all ((repo mdl/MvcRepo) (ops (list sym)) (n i64)) -> i64 (!io !actors)
+  (if (null ops) n (try-all repo (cdr ops) (try-tags repo (car ops) (list 'Other 'Note 'Page) n))))
+(def- try-tags ((repo mdl/MvcRepo) (op sym) (tags (list sym)) (n i64)) -> i64 (!io !actors)
+  (if (null tags) n (try-tags repo op (cdr tags) (try-kinds repo op (car tags) (list 'delete 'create 'update) n))))
+(def- try-kinds ((repo mdl/MvcRepo) (op sym) (tag sym) (kinds (list sym)) (n i64)) -> i64 (!io !actors)
+  (if (null kinds) n
+    (try-kinds repo op tag (cdr kinds) (fx+ n (fx+ (try-one repo op tag (car kinds) t) (try-one repo op tag (car kinds) nil))))))
+
+;; Outcome of writes with the generated builders for one body: create, update, and update of one column only.
+(def- (bodies-of a) ((rs (list (res/Result a core/RepoErr))) (body (fn (a) str)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc)
+    (bodies-of (cdr rs) body (cons (match (car rs) ((res/Ok m) (funcall body m)) ((res/Err e) (match e ((core/RepoErrValidation _) "refused") (_ (core/repo-err-msg e))))) acc))))
+(def- write-built ((repo mdl/MvcRepo) (text str) (id i64)) -> (list str) (!io !actors)
+  (let* ((raw (core/rawparams-from-pairs (list (cons "body" text)))) (par (lambda ((r (res/Result core/PermittedParams core/ParamErr))) -> core/PermittedParams (match r ((res/Ok p) p) ((res/Err _) (error "FAIL: params")))))
+         (nc (funcall par (Note-permit-create raw))) (nu (funcall par (Note-permit-update raw))) (pc (funcall par (Page-permit-create raw))) (pu (funcall par (Page-permit-update raw)))
+         (n1 (Note-create! repo (Note-changeset-create nc))) (n2 (Note-update! repo 1 (Note-changeset-update (got "note" (Note-find repo 1)) nu)))
+         (n3 (Note-update! repo 1 (Note-changeset-update-only (got "note" (Note-find repo 1)) nu (list "body")))) (p1 (Page-create! repo (Page-changeset-create pc id "")))
+         (p2 (Page-update! repo 1 (Page-changeset-update (got "page" (Page-find repo 1)) pu))) (p3 (Page-update! repo 1 (Page-changeset-update-only (got "page" (Page-find repo 1)) pu (list "body")))))
+    (append (bodies-of (list n1 n2 n3) (lambda ((m Note)) -> str (Note-body m)) nil) (bodies-of (list p1 p2 p3) (lambda ((m Page)) -> str (Page-body m)) nil))))
+;; Every body: an acceptable one is written by all six writes, any other by none, and the store stays as it was.
+(def- built ((repo mdl/MvcRepo) (texts (list str)) (id i64)) -> bool (!io !actors)
+  (or (null texts)
+      (let* ((text (car texts)) (good (pairp (member text (list "ab" "abcdefgh")))) (before (stored repo)) (rs (write-built repo text id)) (want (if good text "refused")))
+        (and (chk (cat "write gate: built from `" text "`: " (str rs)) (equal rs (list want want want want want want)))
+             (chk (cat "write gate: store after `" text "`") (eq good (not (equal (stored repo) before)))) (built repo (cdr texts) (fx+ id 1))))))
+
+(def main () -> i64 (!fs !fs-ro !io !actors !try)
+  (let* ((repo (open-repo))
+         (_a (got "seed note" (Note-create! repo (chg/cs-for-create 'Note (make-Note 0 "seed" 0)))))
+         (_b (got "seed page" (Page-create! repo (chg/cs-for-create 'Page (make-Page 1 "seed" "" 0)))))
+         (n (try-all repo (list 'note-create 'note-update 'note-pinned 'page-create 'page-update 'page-upsert 'page-pinned) 0))
+         (forms (built repo (list "" "a" "ab" " " "  " "   " "abcdefgh" "abcdefghi") 10)) (stopped (mdl/mvc-repo-stop repo)))
+    (if (and forms (chk (cat "write gate: cases " (str n)) (fx= n 126)) (chk "write gate: stop" stopped)) 42 0)))

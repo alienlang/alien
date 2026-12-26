@@ -21,9 +21,13 @@
 ;;; 8. A legacy WAL page image with a forged key count is PG-ERR-CORRUPT; a torn WAL header with a BigInt word count
 ;;;    is a truncated tail; a BigInt page id is PG-ERR-CRC; a BigInt meta sequence falls back to the other slot and
 ;;;    out-of-range meta fields are PG-ERR-CORRUPT.
+;;; 9. A CRC-valid leaf whose slots end past the page is never mapped, vacuumed, recounted or read through a mapping.
 ;;; Every disk path lives in a mktemp -d scratch directory that is removed afterwards (in-storage-scratch).
 
 (import db.pager :as pg)
+(import db.pager_mmap :as pmm)
+(import db.pager_vacuum :as pv)
+(import db.pager_wb :as wb)
 (import pager_helpers :as ph)
 (import pager_helpers :only (say chk file-size file-peek file-poke file-truncate count-present audit-pages))
 
@@ -333,6 +337,59 @@
          (chk "forged-meta-bigint-root-corrupt" (fx= (car mr) (pg/PG-ERR-CORRUPT)))
          (chk "forged-meta-zero-height-corrupt" (fx= (car mh) (pg/PG-ERR-CORRUPT)))
          (chk "forged-meta-negative-rows-corrupt" (fx= (car mn) (pg/PG-ERR-CORRUPT))))))
+
+;; Replace word off of page pid by w and reseal its CRC32C; returns the bytes written.
+(def- forge-word ((db str) (pid i64) (off i64) w) -> i64 (!fs !fs-ro)
+  (file-poke db (fx* pid 4096) (forge-page (file-peek db (fx* pid 4096) 4096) off w)))
+
+;; Get keys k..hi-1 through the mapping, counting those served with a value other than 11k in scan-n.
+(def- count-garbage-mapped ((st !i64-vec) (k i64) (hi i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k hi) (i64-vec-set st (pg/pager-ix-scan-n) bad)
+    (let* (((s1 !i64-vec) (pmm/pager-mmap-get st k))
+           (wrong (and (fx= (err-of s1) 0) (not (and (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (fx* k 11)))))))
+      (count-garbage-mapped s1 (fx+ k 1) hi (if wrong (fx+ bad 1) bad)))))
+
+;; Read six keys from k on through the mapping: kind 0 scans the leaf that holds k, 1 reads it as a short run, 2 scans from
+;; the key before k, so that it walks into that leaf from its left sibling.
+(def- read-mapped ((st !i64-vec) (kind i64) (k i64)) -> !i64-vec (!fs !fs-ro !try)
+  (cond ((fx= kind 0) (pmm/pager-mmap-scan st k (fx+ k 5) 100))
+        ((fx= kind 1) (pmm/pager-mmap-run st k (fx+ k 5)))
+        (t (pmm/pager-mmap-scan st (fx- k 1) (fx+ k 5) 100))))
+
+;; Each way to read a range through a mapping made while the page was sound must refuse a CRC-valid second leaf whose
+;; slots end past the page. The same read of a sound leaf is served by the mapping itself.
+(def- forged-range-read ((work str) (kind i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (cat work "/range" (str kind))) (db (cat d "/pager.db")) (made (make-db d 3000)) (p1 (find-page db 2 (fx/ (file-size db) 4096) 2))
+         (head (file-peek db (fx* p1 4096) 64)) (n (bytes-u32-at head 24)) (p2 (bytes-u32-at head 48)) (n2 (bytes-u32-at (file-peek db (fx+ (fx* p2 4096) 24) 8) 0))
+         ((m0 !i64-vec) (read-mapped (count-garbage-mapped (pmm/pager-mmap-open d 64 0) 2000 3000 0) kind 2500))
+         (sound (and (fx= (i64-vec-ref m0 (pmm/pager-ix-mmap-served)) 1) (fx= (i64-vec-ref m0 (pg/pager-ix-scan-n)) (if (fx= kind 2) 7 6))))
+         (forged (forge-word db p2 32 (wb/layout-word n2 252)))
+         ((m1 !i64-vec) (read-mapped m0 kind n)) (rows (i64-vec-ref m1 (pg/pager-ix-scan-n))) (err (err-of m1)) (_c (pmm/pager-mmap-crash-close m1)))
+    (and (chk (cat "forged-range-setup " (str kind)) (and (fx= made 0) sound (fx= forged 4096) (fx> n 0) (fx> n2 8) (fx< (fx+ n n2) 2000)))
+         (chk (cat "forged-range-read " (str kind) " corrupt rows=" (str rows) " err=" (str err)) (fx= err (pg/PG-ERR-CORRUPT))))))
+
+;; Every reader of a page checks the slot range for itself (wb/layout-ok-p). A CRC-valid first leaf whose slots end past
+;; the page, or whose key count is above 252, must be refused by the sweep before a mapping, by a read through a mapping
+;; made while the page was sound (after other leaves warmed it up, so that it serves), by the vacuum walk and by the row recount after an unreadable meta slot.
+(def- layout-suite ((work str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((dir (lambda ((nm str)) -> str (cat work "/" nm))) (db-of (lambda ((nm str)) -> str (cat work "/" nm "/pager.db")))
+         (made (and (fx= (make-db (funcall dir "s1") 3000) 0) (fx= (make-db (funcall dir "s2") 3000) 0) (fx= (make-db (funcall dir "s3") 3000) 0)))
+         (d1 (funcall db-of "s1")) (d2 (funcall db-of "s2")) (d3 (funcall db-of "s3")) (pid (find-page d1 2 (fx/ (file-size d1) 4096) 2))
+         (n (bytes-u32-at (file-peek d1 (fx+ (fx* pid 4096) 24) 8) 0)) (past (wb/layout-word n 252))
+         ((m0 !i64-vec) (count-garbage-mapped (pmm/pager-mmap-open (funcall dir "s2") 64 0) 2000 3000 0)) (warm (i64-vec-ref m0 (pmm/pager-ix-mmap-served))) (mapped (i64-vec-ref m0 (pmm/pager-ix-mmap-handle)))
+         (forged (and (fx= (forge-word d1 pid 32 past) 4096) (fx= (forge-word d2 pid 32 past) 4096) (fx= (forge-word d3 pid 24 300) 4096)))
+         ((m1 !i64-vec) (count-garbage-mapped m0 0 3000 0)) (garbage (i64-vec-ref m1 (pg/pager-ix-scan-n))) (merr (err-of m1)) (_m (pmm/pager-mmap-crash-close m1))
+         ((a0 !i64-vec) (pmm/pager-mmap-open (funcall dir "s1") 64 0)) (handle (i64-vec-ref a0 (pmm/pager-ix-mmap-handle))) (_a (pmm/pager-mmap-crash-close a0))
+         ((v0 !i64-vec) (pv/pager-vacuum-stats (pg/pager-open (funcall dir "s1") 64 0)))
+         (found (i64-vec-ref v0 (pg/pager-ix-found))) (why (i64-vec-ref v0 (pg/pager-ix-val))) (_v (pg/pager-crash-close v0))
+         (_f (file-flip d3 (fx+ (fx* (newest-slot d3) 4096) 24) 1))
+         ((r0 !i64-vec) (pg/pager-open (funcall dir "s3") 64 0)) (rows (i64-vec-ref r0 (pg/pager-ix-rows))) (rerr (err-of r0)) (_r (pg/pager-crash-close r0)))
+    (and (chk "forged-layout-setup" (and made forged (fx> n 0) (fx< n 2000) (fx> mapped 0) (fx= warm 1)))
+         (chk "forged-layout-not-mapped" (fx= handle 0))
+         (chk (cat "forged-layout-under-a-mapping-corrupt garbage=" (str garbage) " err=" (str merr)) (and (fx= garbage 0) (fx= merr (pg/PG-ERR-CORRUPT))))
+         (chk "forged-layout-not-vacuumed" (and (fx= found 0) (fx= why (pv/PV-ERR-READ))))
+         (chk (cat "forged-key-count-not-recounted rows=" (str rows) " err=" (str rerr)) (and (fx= rerr 0) (fx= rows (fx- 3000 n))))
+         (forged-range-read work 0) (forged-range-read work 1) (forged-range-read work 2))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. WAL damage
@@ -666,8 +723,9 @@
          (h (in-storage-scratch "meta" meta-suite))
          (i (in-storage-scratch "lock" flock-suite))
          (j (in-storage-scratch "forged" forged-suite))
-         (k (in-storage-scratch "harden" hardening-suite)))
-    (if (and a b c d e f g h i j k)
+         (k (in-storage-scratch "harden" hardening-suite))
+         (l (in-storage-scratch "layout" layout-suite)))
+    (if (and a b c d e f g h i j k l)
       (let ((_ (say "[PASS] pager_chaos_test: torn pages, bit flips, WAL damage, 8-frame torture, meta fallback, flock, forgeries")))
         0)
       (error "pager_chaos_test failed"))))

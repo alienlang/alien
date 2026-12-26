@@ -433,12 +433,18 @@
          (cl3 (isolated (car pp) cl2)))
     (check "cluster B clean shutdown (3 surviving replicas)" (fx= (da/dist-alnr-shutdown cl3) 3))))
 
+;; Status of an abort of a transaction that does not exist and of a change-stream read. The first such abort leaves a
+;; record that the transaction must not start any more. After that neither changes anything.
+(def- quiet-answers ((port i64)) -> (list i64) !io
+  (list (raw-status port 34 (dn/dan-i61 888002)) (raw-status port 72 (cat (dn/dan-i61 0) (bytes-u32 1)))))
+
 ;; Kill both followers of group 1: its isolated primary must answer a fresh and an idempotent retried PREPARE
-;; with status 4 (no quorum), never 0.
+;; with status 4 (no quorum), never 0. Requests that change nothing succeed before and are refused after.
 (def- isolated ((s da/DanSess) (cl da/DanCluster)) -> da/DanCluster (!io !actors !try !exec)
   (let* ((k (acct 40))
          (_g (check "isolation account lives on group 1" (fx= (da/dist-alnr-shard-of s k) 1)))
-         (v (read-kv s k))
+         (v (read-kv s k)) (port (da/danproc-port (must-proc (da/dist-alnr-proc cl 1 0)))) (_first (quiet-answers port)) (with-both (quiet-answers port))
+         (_b (check (cat "attached primary answers an abort of no transaction and a change-stream read with status 0 " (str with-both)) (equal with-both '(0 0))))
          (k1 (da/dist-alnr-kill9 cl 1 1))
          (k2 (da/dist-alnr-kill9 (car k1) 1 2))
          (_k (check "SIGKILL of both group 1 followers (exit 137)" (and (fx= (cdr k1) 137) (fx= (cdr k2) 137))))
@@ -447,6 +453,7 @@
          (p2 (da/dist-alnr-prepare-raw (car p1) 1 888001 1 w))
          (_p (check (cat "isolated primary refuses PREPARE and its idempotent retry with status 4 " (str (list (cdr p1) (cdr p2))))
                (and (fx= (cdr p1) 4) (fx= (cdr p2) 4))))
+         (_s (check "isolated primary refuses both with status 4" (equal (quiet-answers port) '(4 4))))
          (_x (da/dist-alnr-close (car p2))))
     (car k2)))
 
@@ -585,9 +592,67 @@
          (_x (da/dist-alnr-close s3)))
     (check "cluster C clean shutdown" (fx= (da/dist-alnr-shutdown cl2) 2))))
 
+;; Messages of a stub node: its port, and each 2PC request it got.
+(data StubMsg (StubPort (port i64)) (StubOp (gid i64) (op i64)))
+
+;; Status byte and payload with which the stub of group gid answers op. Group 1 holds one prepared transaction, 777 with
+;; tag 5, whose primary is group 0. Group 0 answers a status query (35) with state st, or an error for 4, and an abort
+;; (34) with ab.
+(def- stub-reply ((gid i64) (op i64) (st i64) (ab i64)) -> str
+  (cond ((fx= op 56) (cat (bytes-byte 0) (bytes-byte 1) (dn/dan-i61 gid) (dn/dan-i61 0) (dn/dan-i61 9) (dn/dan-i61 1) (dn/dan-i61 0)
+                       (dn/dan-i61 0) (dn/dan-i61 0) (dn/dan-i61 0) (dn/dan-i61 0)))
+        ((fx= op 36) (cat (bytes-byte 0) (dn/dan-enc-i61s (if (fx= gid 1) (list 777 (dn/dan-prim-ref 0 5)) nil))))
+        ((fx= gid 1) (bytes-byte 0))
+        ((fx= op 35) (if (fx= st 4) (bytes-byte 2) (cat (bytes-byte 0) (bytes-byte st))))
+        (t (bytes-byte ab))))
+
+;; Answer the requests of one connection and report the 2PC ones, with op 0 in place of one about another transaction or
+;; tag. From the first abort on, the state is st2.
+(def- stub-serve ((fd i64) (gid i64) (st i64) (st2 i64) (ab i64) (par (pid StubMsg))) -> i64 (!io !actors)
+  (let ((r (rpc/alnr-read-frame fd 5000)))
+    (if (null r) (progn (net/acr-tcp-close fd) 0)
+      (let* ((op (byte r 8)) (ours (equal (sub r 13 (len r)) (cat (dn/dan-i61 777) (dn/dan-i61 5)))) (_ (if (or (fx= op 33) (fx= op 34) (fx= op 35)) (send par (StubOp gid (if ours op 0))) nil))
+             (n (net/acr-tcp-write-opt fd (rpc/alnr-frame op (bytes-u32-at r 9) (stub-reply gid op st ab)) 5000)))
+        (if (null n) 1 (stub-serve fd gid (if (fx= op 34) st2 st) st2 ab par))))))
+
+;; Start a stub node for one connection and return its port.
+(def- stub-start ((gid i64) (st i64) (st2 i64) (ab i64)) -> i64 (!io !actors)
+  (let ((_p (spawn (lambda ((g i64) (s i64) (s2 i64) (a i64) (par (pid StubMsg))) -> i64
+                     (let* ((lp (net/acr-tcp-listen-opt 0)) (_ (send par (StubPort (if (null lp) -1 (cdr lp))))) (c (if (null lp) nil (net/acr-tcp-accept-opt (car lp) 10000)))
+                            (_c (if (null lp) t (net/acr-tcp-close (car lp)))))
+                       (if (null c) 1 (stub-serve c g s s2 a par))))
+              (list gid st st2 ab (self)))))
+    (recv-match ((StubPort p) p) ((:after 10000) (error "stub node did not start")))))
+
+;; Requests that the stubs reported, as (group . op), in order.
+(def- stub-ops ((acc (list (pair i64 i64)))) -> (list (pair i64 i64)) !actors
+  (recv-match ((StubOp g op) (stub-ops (cons (cons g op) acc))) ((:after 100) (reverse acc))))
+
+;; Recover one in-doubt transaction whose primary is in state st, in st2 after an abort request, and answers that with
+;; ab, or has no route: what recovery sends to the primary and the participant, and what it counts.
+(def- recover-one ((routed bool) (st i64) (st2 i64) (ab i64) (want-ops (list (pair i64 i64))) (want (pair i64 i64))) -> bool (!io !actors)
+  (let* ((p0 (if routed (stub-start 0 st st2 ab) 0)) (p1 (stub-start 1 st st2 ab)) (s (da/dist-alnr-session (if routed (list p0 p1) (list p1)) nil 920))
+         (rc (da/dist-alnr-recover-view s)) (_c (da/dist-alnr-close (car rc))) (ops (stub-ops nil))
+         (what (cat "recovery with primary state " (if routed (cat (str st) " then " (str st2)) "unknown") " and abort reply " (str ab))))
+    (check (cat what ": sent " (str ops) ", resolved " (str (cdr rc))) (and (equal ops want-ops) (equal (cdr rc) want)))))
+
+;; Recovery of an in-doubt transaction, for every answer of its primary. A committed primary commits it without an
+;; abort. A confirmed abort (0) aborts it. A refused one (3) proves nothing: the status is read again, once, and only a
+;; commit seen there commits. Any other answer leaves it alone.
+(def- recovery-table ((sts (list i64)) (abs (list i64))) -> bool (!io !actors)
+  (cond ((null sts) (recover-one nil 0 0 0 nil (cons 0 0)))
+        ((null abs) (recovery-table (cdr sts) (list 0 1 2 3 4)))
+        (t (let* ((st (car sts)) (ab (car abs)) (ask (list (cons 0 35) (cons 0 34))))
+             (and (cond ((fx= st 0) (recover-one t st st ab (list (cons 0 35) (cons 1 33)) (cons 1 0)))
+                        ((fx= ab 3) (and (recover-one t st 0 ab (append ask (list (cons 0 35) (cons 1 33))) (cons 1 0))
+                                         (recover-one t st st ab (append ask ask) (cons 0 0))))
+                        ((fx= ab 0) (recover-one t st st ab (append ask (list (cons 1 34))) (cons 0 1)))
+                        (t (recover-one t st st ab ask (cons 0 0))))
+                  (recovery-table sts (cdr abs)))))))
+
 ;; Run every phase.
 (def- run-all ((exe str) (base str)) -> bool (!io !actors !try !exec)
-  (and (cluster-a exe base) (cluster-b exe base) (cluster-c exe base)))
+  (and (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)) (cluster-a exe base) (cluster-b exe base) (cluster-c exe base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)

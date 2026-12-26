@@ -1,0 +1,115 @@
+;;; tests/mvc/mvc_sync_cursor_boundary_test.aln -- The client sync cursor at its boundaries.
+;;; Companion of bench/verify/mvc/SyncCursorProofs.lean, which proves these rules over the extracted production code.
+;;; Every cursor is built through the public API and fed every delta, resync request, control frame, snapshot and
+;;; reauthorization at the first and last generations and sequence numbers. The rules below order positions as pairs
+;;; (generation . sequence) and do not use the code under test.
+;;; The cursor functions are the public API of the clients, so every failure is marked `direct:`.
+;;; main returns 42 on success.
+(import result :as res)
+(import mvc.sync :as sy)
+(import mvc_test_kit :only (chk ok))
+
+;; Largest generation and sequence number.
+(def- top () -> i64 4503599627370495)
+
+;; What a cursor should be: mode 'live, 'resync or 'revoked, its position, and its target (its position unless 'resync).
+(struct Want (mode sym) (pos (pair i64 i64)) (target (pair i64 i64)))
+
+;; Position order: generation first, then sequence number.
+(def- before-p ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
+  (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (cdr a) (cdr b)))))
+(def- newest ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64) (if (before-p a b) b a))
+
+;; Observe a real cursor in the form of Want.
+(def- seen ((c sy/SyncCursor)) -> Want
+  (let ((p (cons (sy/synccursor-db-gen c) (sy/synccursor-last-seq c))))
+    (match (sy/synccursor-state c)
+      ((sy/SyncLive) (make-want 'live p p))
+      ((sy/SyncNeedsResync g q) (make-want 'resync p (cons g q)))
+      ((sy/SyncRevoked) (make-want 'revoked p p)))))
+
+;; Rule for a delta at position e on the cursor's own channel: apply the next one, drop a covered one, and otherwise
+;; ask for a snapshot no older than both the cursor and the delta.
+(def- want-delta ((x Want) (e (pair i64 i64))) -> (pair Want bool)
+  (let ((p (want-pos x)))
+    (cond
+      ((not (eq (want-mode x) 'live)) (cons x nil))
+      ((and (fx= (car e) (car p)) (fx= (cdr e) (fx+ (cdr p) 1))) (cons (make-want 'live e e) t))
+      ((and (fx= (car e) (car p)) (not (before-p p e))) (cons x nil))
+      (t (cons (make-want 'resync p (newest p e)) nil)))))
+
+;; Rule for a resync request: only raise the target, and never revive a revoked cursor.
+(def- want-resync ((x Want) (e (pair i64 i64))) -> Want
+  (if (eq (want-mode x) 'revoked) x (make-want 'resync (want-pos x) (newest e (want-target x)))))
+
+;; Feed one event and compare the cursor and the apply decision.
+(def- step ((label str) (c sy/SyncCursor) (ev sy/SyncWireEvent) (want Want) (applied bool)) -> i64
+  (let ((r (sy/sync-cursor-advance c ev)))
+    (progn
+      (chk (cat "direct: sync cursor: " label " from " (str (seen c)) " gave " (str (seen (car r))) " want " (str want))
+        (and (equal (seen (car r)) want) (eq (cdr r) applied) (equal (sy/synccursor-channel (car r)) "c")))
+      1)))
+
+;; Deltas, resync requests, snapshots and reauthorizations at position e, on the cursor's channel and on another one.
+(def- at-pos ((c sy/SyncCursor) (e (pair i64 i64)) (ch str)) -> i64
+  (let* ((x (seen c)) (own (equal ch "c")) (g (car e)) (q (cdr e)) (at-e (cat ch " " (str e))) (rev (eq (want-mode x) 'revoked))
+         (floor (newest (want-pos x) (want-target x))) (live (make-want 'live e e))
+         (d (if own (if (fx= q 0) (cons x nil) (want-delta x e)) (cons x nil)))
+         (n (if (fx= q 0) 0
+              (step (cat "delta " at-e) c (sy/SyncWireDelta (ok (sy/sync-delta-make ch q g "post" 'put 1 1 "{}"))) (car d) (cdr d))))
+         (n2 (step (cat "resync " at-e) c (sy/SyncWireResync ch g q) (if own (want-resync x e) x) nil)))
+    (progn
+      (chk (cat "direct: sync cursor: snapshot " at-e " onto " (str x))
+        (match (sy/sync-cursor-apply-snapshot c ch g q)
+          ((res/Ok c1) (and own (not rev) (not (before-p e floor)) (equal (seen c1) live)))
+          ((res/Err _) (or (not own) rev (before-p e floor)))))
+      (chk (cat "direct: sync cursor: reauthorize " at-e " onto " (str x))
+        (match (sy/sync-cursor-reauthorize c ch g q)
+          ((res/Ok c1) (and own rev (not (before-p e (want-pos x))) (equal (seen c1) live)))
+          ((res/Err _) (or (not own) (not rev) (before-p e (want-pos x))))))
+      (fx+ 2 (fx+ n n2)))))
+
+;; Generations and sequence numbers to try.
+(def- gens () -> (list i64) (list 1 2 3 (top)))
+(def- seqs () -> (list i64) (list 0 1 2 3 4 (fx- (top) 1) (top)))
+
+;; Every position on both channels.
+(def- positions ((gs (list i64)) (qs (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond ((null gs) acc) ((null qs) (positions (cdr gs) (seqs) acc)) (t (positions gs (cdr qs) (cons (cons (car gs) (car qs)) acc)))))
+(def- all-pos ((c sy/SyncCursor) (ps (list (pair i64 i64))) (n i64)) -> i64
+  (if (null ps) n (all-pos c (cdr ps) (fx+ n (fx+ (at-pos c (car ps) "c") (at-pos c (car ps) "d"))))))
+
+;; Control frames and out-of-range numbers: corrupt input asks for a resync, never moves the cursor and never revives it.
+(def- odd ((c sy/SyncCursor)) -> i64
+  (let* ((x (seen c)) (lost (if (eq (want-mode x) 'live) (make-want 'resync (want-pos x) (want-pos x)) x)) (over (fx+ (top) 1)))
+    (progn
+      (chk "direct: sync cursor: out-of-range snapshots"
+        (and (res/err-p (sy/sync-cursor-apply-snapshot c "c" 0 5)) (res/err-p (sy/sync-cursor-apply-snapshot c "c" over 5))
+             (res/err-p (sy/sync-cursor-apply-snapshot c "c" (top) -1)) (res/err-p (sy/sync-cursor-apply-snapshot c "c" (top) over))
+             (res/err-p (sy/sync-cursor-reauthorize c "c" 0 5)) (res/err-p (sy/sync-cursor-reauthorize c "c" over 5))
+             (res/err-p (sy/sync-cursor-reauthorize c "c" (top) -1)) (res/err-p (sy/sync-cursor-reauthorize c "c" (top) over))))
+      (fx+ (step "keepalive" c (sy/SyncWireKeepalive) x nil)
+        (fx+ (step "corrupt frame" c (sy/SyncWireInvalid "bad") lost nil)
+          (fx+ (step "resync generation 0" c (sy/SyncWireResync "c" 0 1) lost nil)
+            (fx+ (step "resync generation too large" c (sy/SyncWireResync "c" over 1) lost nil)
+              (fx+ (step "resync sequence -1" c (sy/SyncWireResync "c" 1 -1) lost nil)
+                (fx+ (step "resync sequence too large" c (sy/SyncWireResync "c" 1 over) lost nil)
+                  (step "revoked" c (sy/SyncWireRevoked "revoked") (make-want 'revoked (want-pos x) (want-pos x)) nil))))))))))
+
+;; All events against the live cursor at p, the same cursor revoked, and the same cursor waiting for each target.
+(def- from-pos ((p (pair i64 i64)) (n i64)) -> i64
+  (let* ((live (ok (sy/sync-cursor-init "c" (car p) (cdr p)))) (ps (positions (gens) (seqs) nil))
+         (gone (car (sy/sync-cursor-advance live (sy/SyncWireRevoked "expired")))))
+    (waiting live ps ps (fx+ n (fx+ (odd live) (fx+ (odd gone) (fx+ (all-pos live ps 0) (all-pos gone ps 0))))))))
+(def- waiting ((live sy/SyncCursor) (targets (list (pair i64 i64))) (ps (list (pair i64 i64))) (n i64)) -> i64
+  (if (null targets) n
+    (let ((c (car (sy/sync-cursor-advance live (sy/SyncWireResync "c" (car (car targets)) (cdr (car targets)))))))
+      (waiting live (cdr targets) ps (fx+ n (fx+ (odd c) (all-pos c ps 0)))))))
+(def- from-all ((ps (list (pair i64 i64))) (n i64)) -> i64
+  (if (null ps) n (from-all (cdr ps) (from-pos (car ps) n))))
+
+;; Entry point: 42 when every check passes and the number of cases is the expected one.
+(def main () -> i64
+  (let ((n (fx+ (from-all (positions (gens) (seqs) nil) 0)
+             (fx+ (odd (sy/sync-cursor-unhydrated "c")) (all-pos (sy/sync-cursor-unhydrated "c") (positions (gens) (seqs) nil) 0)))))
+    (if (chk (cat "direct: sync cursor: cases " (str n)) (fx= n 187543)) 42 0)))

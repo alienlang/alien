@@ -417,6 +417,29 @@
     (run-checks (list (list "JIT sys-fd-read-bytes OOM no mmap leak" argv 'eq
                        "(err \"Sandbox memory limit exceeded\" t)")) pass)))
 
+;; Results of the escape probe: every kind of value intact after its region was unmapped and reused, all nine closure
+;; escapes refused, the nesting limits, 56 guests trapped for their own reason that leave no mapping behind, and a caller free of their caps.
+(def- exp-jit-escape () -> str
+  (cat "(ok \"#(nil t 42 -7 \\\"literal in the region\\\" escape-probe-sym made-42 \\\"built-42\\\" 1234567890123456"
+       "78901234567890 -42000000000000000000000 2.5 4.2 (quoted (nested \\\"list\\\") #(1 \\\"two\\\" (3 . 4)) . tai"
+       "l) #(9 8 \\\"vec\\\") (1 2 . 3) #<i64-vec:3> #<f64-vec:3> #<i32-vec:3> #<u8-vec:3> #<f32-vec:3> #(__struct_p"
+       "t 1.25 -2.5) #(__struct_pq 42 -42) #((42 \\\"built-42\\\") (42 \\\"built-42\\\")) #((\\\"shared\\\" constant"
+       ") (\\\"shared\\\" constant)) \\\"ilt\\\" (180 \\\"v89\\\" (5)))\" (42 1.5 42 9 0.5) (180 \"v0\" (89)) 4000 4"
+       "000 t t t 4265 (t t t t t t t t t) (ok \"Maximum recursion depth exceeded\\n\" ok \"Maximum recursion depth "
+       "exceeded\\n\" 50000) 56 t 300000 1)"))
+
+;; Values returned by xa-jit-sandbox, by the shipped compiler's JIT and by the runtime this source builds.
+(def- sec-jit-escape (ctx pass) !exec
+  (let ((a (ctx-alien ctx)) (c (ctx-comp ctx)) (m (ctx-m4b ctx)) (want (exp-jit-escape))
+        (args (list "--jit-aln" "tests/air/air_m4b_jit_escape_probe.aln" "--run" "main")))
+    (run-checks
+      (list
+        (list "JIT sandbox escape probe" (append (list a "--compiler" c) args) 'eq want)
+        (list "live compiler JIT sandbox escape probe" (append (list a "--compiler" m) args) 'eq want)
+        (list "live compiler -O2 JIT sandbox escape probe" (append (list a "--compiler" m "-O2") args) 'eq want)
+        (list "live compiler JIT sandbox escape probe (GC64K)" (append (list a "--compiler" m "--gc-size" "65536") args) 'eq want))
+      pass)))
+
 ;; Runs a single argv check n consecutive times to catch intermittent exit-time munmap races (R3-01).
 (def- repeat-check (label argv kind expected n) !exec
   (if (fx<= n 0)
@@ -818,6 +841,7 @@
          (st (if (car st) (sec-strbuf-fuel ctx (cdr st)) st))
          (st (if (car st) (sec-beam-search-fuel ctx (cdr st)) st))
          (st (if (car st) (sec-sys-fd-read-oom-no-leak ctx (cdr st)) st))
+         (st (if (car st) (sec-jit-escape ctx (cdr st)) st))
          (st (if (car st) (sec-2f-jit-lifetime ctx (cdr st)) st))
          (st (if (car st) (sec-2g-lvf-snan-raw-bytes ctx (cdr st)) st))
          (st (if (car st) (sec-3-cli ctx (cdr st)) st))

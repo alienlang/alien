@@ -24,7 +24,7 @@
     dw-zone-build-i64 dw-zone-build-i32 dw-zone-build-f64 dw-zone-build-str
     dw-zone-build-col dw-zone-merge dw-zone-span-below-p dw-zone-flt-inf-p
     DwZoneOp ZmEq ZmNe ZmLt ZmLe ZmGt ZmGe ZmBetween ZmIsNull ZmIsNotNull
-    dw-zone-may-match
+    dw-zone-may-match int-zone-all-match-p dw-zone-all-in-p
     DwSbbf make-dwsbbf dwsbbf-p dwsbbf-n-blocks dwsbbf-words
     dw-sbbf-make dw-sbbf-insert-u56 dw-sbbf-probe-u56 dw-sbbf-encode dw-sbbf-decode
     dw-sbbf-build-col
@@ -660,20 +660,41 @@
                      nmn nmx nhm (fx+ nn1 nn2) ntot fl)))
          (_ a)))))
 
-  ;; Compute effective total-order [eff-min, eff-max] for FltZone (Section 4.1).
-  (def- flt-zone-eff-bounds ((mn f64) (mx f64) (fc i64) (nanc i64) (flags i64)) -> (pair f64 f64)
-    (let* ((has-ninf (not (fx= (fxand flags (ZM-FLAG-HAS-NEG-INF)) 0)))
-           (has-pinf (not (fx= (fxand flags (ZM-FLAG-HAS-POS-INF)) 0)))
-           (has-nan (fx> nanc 0))
-           (emin (cond (has-ninf (s/dw-f64-ninf))
-                       ((fx> fc 0) mn)
-                       (has-pinf (s/dw-f64-inf))
-                       (t (s/dw-f64-nan))))
-           (emax (cond (has-nan (s/dw-f64-nan))
-                       (has-pinf (s/dw-f64-inf))
-                       ((fx> fc 0) mx)
-                       (t (s/dw-f64-ninf)))))
-      (cons emin emax)))
+  ;; True iff a float zone records any non-NULL value: a finite one, a NaN or an infinity (nil = all NULL or empty).
+  (def- flt-zone-nonnull-p ((fc i64) (nanc i64) (flags i64)) -> bool
+    (or (fx> fc 0) (fx> nanc 0) (dw-zone-flt-inf-p flags)))
+
+  ;; Which bound is least in total order over the non-NULL values of a float zone: 0 = -Inf, 1 = the finite bound,
+  ;; 2 = +Inf, 3 = NaN (total order -Inf < finite < +Inf < NaN, Section 4.1).
+  (def- flt-zone-lo-rank ((fc i64) (flags i64)) -> i64
+    (cond ((not (fx= (fxand flags (ZM-FLAG-HAS-NEG-INF)) 0)) 0)
+          ((fx> fc 0) 1)
+          ((not (fx= (fxand flags (ZM-FLAG-HAS-POS-INF)) 0)) 2)
+          (t 3)))
+
+  ;; Which bound is greatest in total order over the non-NULL values of a float zone, ranked like flt-zone-lo-rank.
+  (def- flt-zone-hi-rank ((fc i64) (nanc i64) (flags i64)) -> i64
+    (cond ((fx> nanc 0) 3)
+          ((not (fx= (fxand flags (ZM-FLAG-HAS-POS-INF)) 0)) 2)
+          ((fx> fc 0) 1)
+          (t 0)))
+
+  ;; Float value of a rank, where fin is the finite bound of rank 1.
+  (def- flt-zone-rank-val ((rank i64) (fin f64)) -> f64
+    (cond ((fx= rank 1) fin) ((fx= rank 0) (s/dw-f64-ninf)) ((fx= rank 2) (s/dw-f64-inf)) (t (s/dw-f64-nan))))
+
+  ;; Keep decision of a float zone from total-order signs: c-lo and c-hi compare its least and greatest value with the
+  ;; literal; c-12 (first bound against second) and c-lo2 (least value against second bound) are read by BETWEEN only.
+  (def- flt-zone-keep-p ((op DwZoneOp) (c-lo i64) (c-hi i64) (c-12 i64) (c-lo2 i64)) -> bool
+    (match op
+      (ZmEq (and (fx<= c-lo 0) (fx>= c-hi 0)))
+      (ZmNe (not (and (fx= c-lo 0) (fx= c-hi 0))))
+      (ZmLt (fx< c-lo 0))
+      (ZmLe (fx<= c-lo 0))
+      (ZmGt (fx> c-hi 0))
+      (ZmGe (fx>= c-hi 0))
+      (ZmBetween (and (fx<= c-12 0) (fx<= c-lo2 0) (fx>= c-hi 0)))
+      (_ t)))
 
   ;; True iff v is an integer literal, the only kind an IntZone can compare exactly. Callers pass only literals of the
   ;; column's own kind (exec_scan zone-literal): a BOOL column's IntZone holds 0/1, which dw-val-cmp never orders
@@ -685,95 +706,53 @@
   (def- zone-flt-lit-p ((v s/DwVal)) -> bool
     (match v ((s/DwValF64 _) t) ((s/DwValF32 _) t) (_ nil)))
 
-  ;; True iff v is a string or bytes literal, the only kinds a StrZone compares. A StrZone serves STR and BYTES
-  ;; columns alike while dw-val-cmp orders every STR below every BYTES, so callers pass only the column's own kind.
-  (def- zone-str-lit-p ((v s/DwVal)) -> bool
-    (match v ((s/DwValStr _) t) ((s/DwValBytes _) t) (_ nil)))
-
-  ;; True iff BETWEEN bounds v1 and v2 are both STR or both BYTES literals, so one StrZone order can bound them.
+  ;; True iff BETWEEN bounds v1 and v2 are both STR or both BYTES literals, so one StrZone order can bound them. A
+  ;; StrZone serves STR and BYTES columns alike while dw-val-cmp orders every STR below every BYTES, so callers pass
+  ;; only the column's own kind.
   (def- zone-str-same-kind-p ((v1 s/DwVal) (v2 s/DwVal)) -> bool
     (match v1
       ((s/DwValStr _) (match v2 ((s/DwValStr _) t) (_ nil)))
       ((s/DwValBytes _) (match v2 ((s/DwValBytes _) t) (_ nil)))
       (_ nil)))
 
-  ;; Sound zone-map predicate check: returns nil ONLY when stripe is PROVEN to have 0 matches.
-  (def dw-zone-may-match ((zm DwZoneMap) (op DwZoneOp) (v1 s/DwVal) (v2 s/DwVal)) -> bool
-    (match zm
-      ((IntZone mn mx nn nc _)
-       (match op
-         (ZmIsNull (fx> nc 0))
-         (ZmIsNotNull (fx> nn 0))
-         (_
-          (cond
-            ((fx= nn 0) nil)
-            ((or (s/dw-val-null-p v1) (and (match op (ZmBetween t) (_ nil)) (s/dw-val-null-p v2))) nil)
-            ;; Only integer literals live in the zone's domain (a Dec64 zone holds unscaled values and a float or
-            ;; string literal has no exact integer image), so any other literal keeps the stripe.
-            ((not (and (zone-int-lit-p v1) (or (not (match op (ZmBetween t) (_ nil))) (zone-int-lit-p v2)))) t)
-            (t
-             (let ((k1 (match v1 ((s/DwValI64 x) x) ((s/DwValI32 x) x) (_ 0)))
-                   (k2 (match v2 ((s/DwValI64 x) x) ((s/DwValI32 x) x) (_ 0))))
-               (match op
-                 (ZmEq (and (<= mn k1) (<= k1 mx)))
-                 (ZmNe (not (and (= mn k1) (= mx k1))))
-                 (ZmLt (< mn k1))
-                 (ZmLe (<= mn k1))
-                 (ZmGt (> mx k1))
-                 (ZmGe (>= mx k1))
-                 (ZmBetween (and (<= k1 k2) (<= mn k2) (>= mx k1)))
-                 (_ t))))))))
-      ((FltZone mn mx fc nc nanc flags)
-       (match op
-         (ZmIsNull (fx> nc 0))
-         (ZmIsNotNull (or (fx> fc 0) (fx> nanc 0)
-                          (not (fx= (fxand flags (fxor (ZM-FLAG-HAS-POS-INF) (ZM-FLAG-HAS-NEG-INF))) 0))))
-         (_
-          (let ((nonnull (or (fx> fc 0) (fx> nanc 0)
-                             (not (fx= (fxand flags (fxor (ZM-FLAG-HAS-POS-INF) (ZM-FLAG-HAS-NEG-INF))) 0)))))
-            (cond
-              ((or (not nonnull) (s/dw-val-null-p v1)) nil)
-              ;; A non-float literal has no image in the float zone here, so it never prunes.
-              ((not (and (zone-flt-lit-p v1)
-                         (or (not (match op (ZmBetween t) (_ nil))) (s/dw-val-null-p v2) (zone-flt-lit-p v2))))
-               t)
-              (t
-              (let* ((k1 (s/dw-f64-canon (match v1 ((s/DwValF64 x) x) ((s/DwValF32 x) x) (_ 0.0))))
-                     (k2 (s/dw-f64-canon (match v2 ((s/DwValF64 x) x) ((s/DwValF32 x) x) (_ 0.0))))
-                     (eb (flt-zone-eff-bounds mn mx fc nanc flags))
-                     (emin (car eb))
-                     (emax (cdr eb))
-                     (c-lo (s/dw-f64-cmp-total emin k1))
-                     (c-hi (s/dw-f64-cmp-total emax k1)))
-                (match op
-                  (ZmEq (and (fx<= c-lo 0) (fx>= c-hi 0)))
-                  (ZmNe (not (and (fx= c-lo 0) (fx= c-hi 0))))
-                  (ZmLt (fx< c-lo 0))
-                  (ZmLe (fx<= c-lo 0))
-                  (ZmGt (fx> c-hi 0))
-                  (ZmGe (fx>= c-hi 0))
-                  (ZmBetween
-                   (and (not (s/dw-val-null-p v2))
-                        (fx<= (s/dw-f64-cmp-total k1 k2) 0)
-                        (fx<= (s/dw-f64-cmp-total emin k2) 0)
-                        (fx>= c-hi 0)))
-                  (_ t)))))))))
-      ((StrZone _ _ mn mx hm nn nc _)
-       (match op
-         (ZmIsNull (fx> nc 0))
-         (ZmIsNotNull (fx> nn 0))
-         (_
-          (cond
-            ((or (fx= nn 0) (s/dw-val-null-p v1)) nil)
-            ;; A non-string literal has no image in the string zone, and STR/BYTES BETWEEN bounds share no order, so
-            ;; neither prunes.
-            ((not (and (zone-str-lit-p v1)
-                       (or (not (match op (ZmBetween t) (_ nil))) (s/dw-val-null-p v2) (zone-str-same-kind-p v1 v2))))
-             t)
-            (t
-            (let* ((k1 (match v1 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ "")))
-                   (k2 (match v2 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ "")))
-                   (c-lo (s/dw-str-cmp mn k1))
+  ;; Integer-zone predicate check: nil ONLY when no row of a stripe with bounds [mn, mx], nn non-NULL and nc NULL rows
+  ;; can match. Only integer literals live in the zone's domain (a Dec64 zone holds unscaled values and a float or
+  ;; string literal has no exact integer image), so a NULL literal prunes and any other literal keeps the stripe.
+  ;; Proved over this code in bench/verify/dw/DwZonePruneProofs.lean.
+  (def- int-zone-may-match ((mn i64) (mx i64) (nn i64) (nc i64) (op DwZoneOp) (v1 s/DwVal) (v2 s/DwVal)) -> bool
+    (match op
+      (ZmIsNull (fx> nc 0))
+      (ZmIsNotNull (fx> nn 0))
+      (_
+       (let ((bt (match op (ZmBetween t) (_ nil))) (k1 (match v1 ((s/DwValI64 x) x) ((s/DwValI32 x) x) (_ nil))))
+         (cond
+           ((fx= nn 0) nil)
+           ((and (not (null k1)) (or (not bt) (zone-int-lit-p v2)))
+              (match op
+                (ZmEq (and (<= mn k1) (<= k1 mx)))
+                (ZmNe (not (and (= mn k1) (= mx k1))))
+                (ZmLt (< mn k1))
+                (ZmLe (<= mn k1))
+                (ZmGt (> mx k1))
+                (ZmGe (>= mx k1))
+                (_
+                 (let ((k2 (match v2 ((s/DwValI64 x) x) ((s/DwValI32 x) x) (_ 0))))
+                   (and (<= k1 k2) (<= mn k2) (>= mx k1))))))
+           (t (not (or (s/dw-val-null-p v1) (and bt (s/dw-val-null-p v2))))))))))
+
+  ;; String-zone predicate check with byte-order bounds mn and mx (no upper bound unless hm): nil ONLY when no row of
+  ;; the stripe can match. A NULL literal prunes. Any other non-string literal has no image in the zone, and STR/BYTES
+  ;; BETWEEN bounds share no order, so both keep the stripe. Proved over this code in DwZonePruneProofs.lean.
+  (def- str-zone-may-match ((mn str) (mx str) (hm bool) (nn i64) (nc i64) (op DwZoneOp) (v1 s/DwVal) (v2 s/DwVal)) -> bool
+    (match op
+      (ZmIsNull (fx> nc 0))
+      (ZmIsNotNull (fx> nn 0))
+      (_
+       (let ((bt (match op (ZmBetween t) (_ nil))) (k1 (match v1 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ nil))))
+         (cond
+           ((fx= nn 0) nil)
+           ((and (not (null k1)) (or (not bt) (zone-str-same-kind-p v1 v2)))
+            (let* ((c-lo (s/dw-str-cmp mn k1))
                    (c-hi (if hm (s/dw-str-cmp mx k1) 1)))
               (match op
                 (ZmEq (and (fx<= c-lo 0) (fx>= c-hi 0)))
@@ -782,11 +761,63 @@
                 (ZmLe (fx<= c-lo 0))
                 (ZmGt (fx> c-hi 0))
                 (ZmGe (fx>= c-hi 0))
-                (ZmBetween (and (not (s/dw-val-null-p v2))
-                                (fx<= (s/dw-str-cmp k1 k2) 0)
-                                (fx<= (s/dw-str-cmp mn k2) 0)
-                                (fx>= c-hi 0)))
-                (_ t))))))))))
+                (_
+                 (let ((k2 (match v2 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ ""))))
+                   (and (fx<= (s/dw-str-cmp k1 k2) 0) (fx<= (s/dw-str-cmp mn k2) 0) (fx>= c-hi 0)))))))
+           (t (not (or (s/dw-val-null-p v1) (and bt (not (null k1)) (s/dw-val-null-p v2))))))))))
+
+  ;; Sound zone-map predicate check: returns nil ONLY when stripe is PROVEN to have 0 matches.
+  (def dw-zone-may-match ((zm DwZoneMap) (op DwZoneOp) (v1 s/DwVal) (v2 s/DwVal)) -> bool
+    (match zm
+      ((IntZone mn mx nn nc _) (int-zone-may-match mn mx nn nc op v1 v2))
+      ((FltZone mn mx fc nc nanc flags)
+       (match op
+         (ZmIsNull (fx> nc 0))
+         (ZmIsNotNull (flt-zone-nonnull-p fc nanc flags))
+         (_
+          (cond
+            ((or (not (flt-zone-nonnull-p fc nanc flags)) (s/dw-val-null-p v1)) nil)
+            ;; A non-float literal has no image in the float zone here, so it never prunes.
+            ((not (and (zone-flt-lit-p v1)
+                       (or (not (match op (ZmBetween t) (_ nil))) (s/dw-val-null-p v2) (zone-flt-lit-p v2))))
+             t)
+            (t
+             (let* ((k1 (s/dw-f64-canon (match v1 ((s/DwValF64 x) x) ((s/DwValF32 x) x) (_ 0.0))))
+                    (emin (flt-zone-rank-val (flt-zone-lo-rank fc flags) mn))
+                    (c-lo (s/dw-f64-cmp-total emin k1))
+                    (c-hi (s/dw-f64-cmp-total (flt-zone-rank-val (flt-zone-hi-rank fc nanc flags) mx) k1)))
+               (match op
+                 (ZmBetween
+                  (if (s/dw-val-null-p v2) nil
+                    (let ((k2 (s/dw-f64-canon (match v2 ((s/DwValF64 x) x) ((s/DwValF32 x) x) (_ 0.0)))))
+                      (flt-zone-keep-p op c-lo c-hi (s/dw-f64-cmp-total k1 k2) (s/dw-f64-cmp-total emin k2)))))
+                 (_ (flt-zone-keep-p op c-lo c-hi 0 0)))))))))
+      ((StrZone _ _ mn mx hm nn nc _) (str-zone-may-match mn mx hm nn nc op v1 v2))))
+
+  ;; Integer-zone full-inclusion check: t ONLY when every row of a stripe with bounds [mn, mx], nn non-NULL and nl NULL
+  ;; rows satisfies the check. Proved over this code in bench/verify/dw/DwZonePruneProofs.lean.
+  (def int-zone-all-match-p ((mn i64) (mx i64) (nn i64) (nl i64) (op DwZoneOp) (m1 s/DwVal) (m2 s/DwVal)) -> bool
+    (if (and (fx> nn 0) (fx= nl 0))
+      (match m1
+        ((s/DwValI64 k1)
+         (match op
+           (ZmEq (and (= mn k1) (= mx k1)))
+           (ZmNe (or (< mx k1) (> mn k1)))
+           (ZmLt (< mx k1))
+           (ZmLe (<= mx k1))
+           (ZmGt (> mn k1))
+           (ZmGe (>= mn k1))
+           (ZmBetween (match m2 ((s/DwValI64 k2) (and (>= mn k1) (<= mx k2))) (_ nil)))
+           (ZmIsNotNull t)
+           (_ nil)))
+        (_ (match op (ZmIsNotNull t) (_ nil))))
+      nil))
+
+  ;; t ONLY when every row of an integer column's stripe is non-NULL and lies in [lo, hi].
+  (def dw-zone-all-in-p ((zm DwZoneMap) (lo i64) (hi i64)) -> bool
+    (match zm
+      ((IntZone mn mx nn nl _) (int-zone-all-match-p mn mx nn nl (ZmBetween) (s/DwValI64 lo) (s/DwValI64 hi)))
+      (_ nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Persisted 256-Bit Split-Block Bloom Filter (Section 3.1 Wire Contract)

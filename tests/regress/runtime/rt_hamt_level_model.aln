@@ -1,0 +1,90 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Persistent maps against an association list, with keys that force every branch of the 32-way trie: for each of its 13
+;; levels, keys whose 64-bit hashes agree on all lower 5-bit chunks and differ at that level (level 12 has the top four
+;; bits), and keys whose hashes are equal. Every retained snapshot must still equal its own list after later puts,
+;; deletes, reinsertions, merges and collections.
+;;
+;; The keys are three-limb bigints. Their hash is not seeded: FNV-1a over sign 1, limb count 3 and the 32-bit limbs, so
+;; a limb choice with any wanted hash can be computed. If the runtime's hash changes, this test still checks the map but
+;; no longer reaches the deep levels.
+
+(def two32 () -> i64 4294967296)
+(def two64 () (* 4294967296 4294967296))
+(def fnv-p () -> i64 1099511628211)
+
+;; (h xor x) * p mod 2^64 for a 32-bit x.
+(def step (h (x i64)) (let* ((lo (mod h (two32))) (hi (- h lo))) (mod (* (+ hi (fxxor lo x)) (fnv-p)) (two64))))
+
+;; Hash state before the first limb of a positive three-limb bigint.
+(def start () (step (step 14695981039346656037 1) 3))
+
+;; Middle-limb state low half whose step has high half d (after the fixed part), or -1: tries the top byte r.
+(def low-half ((d i64) (c i64) (r i64)) -> i64
+  (if (> r 255) -1
+    (let ((l (+ (* r 16777216) (/ (mod (- (+ d (two32)) c) (two32)) 256))))
+      (if (equal (/ (* l 435) (two32)) c) l (low-half d c (+ r 1))))))
+
+;; A three-limb bigint with hash h and first limb l0 or the next one that works; hinv is h / p mod 2^64.
+(def key-for (hinv (l0 i64))
+  (let* ((a (step (start) l0)) (u (/ a (two32))) (d (mod (- (+ (/ hinv (two32)) (* 435 (two32))) (* u 435)) (two32)))
+         (c (mod d 256)) (l (low-half d c 0)) (l (if (and (< l 0) (< c 179)) (low-half d (+ c 256) 0) l)))
+    (if (< l 0) (key-for hinv (+ l0 1))
+      (let* ((l1 (fxxor l (mod a (two32)))) (b (step a l1)) (l2 (fxxor (mod b (two32)) (mod hinv (two32)))))
+        (if (equal l2 0) (key-for hinv (+ l0 1)) (+ l0 (* (two32) (+ l1 (* (two32) l2)))))))))
+
+;; Key with hash h; tag makes different keys for one hash.
+(def key-of (h (tag i64)) (key-for (mod (* h 14886173955864302971) (two64)) (+ 1 (* tag 100000))))
+
+(def pow32 ((d i64)) (if (<= d 0) 1 (* 32 (pow32 (- d 1)))))
+
+;; For each level d: three keys that share the base hash below chunk d and differ from it, and each other, in chunk d.
+(def level-keys ((d i64) base acc)
+  (if (> d 12) acc
+    (let* ((w (pow32 d)) (n (if (equal d 12) 16 32)) (c (mod (/ base w) n)) (rest (- base (* w c)))
+           (k (lambda (i) (key-of (+ rest (* w (mod (+ c i) n))) i))))
+      (level-keys (+ d 1) base (cons (funcall k 1) (cons (funcall k 2) (cons (funcall k 7) acc)))))))
+
+;; Four keys with the base hash itself, the level keys, and small keys of other kinds.
+(def universe (base)
+  (append (list (key-of base 11) (key-of base 12) (key-of base 13) (key-of base 14))
+    (append (level-keys 0 base nil) (list 1 -1 33 "a" "a longer string key than sixteen bytes" 'sym nil 2.5 (list 1 "x") (vec 2 3)))))
+
+;; Association-list model.
+(def al-del (k al acc) (cond ((null al) (reverse acc)) ((equal (car (car al)) k) (append (reverse acc) (cdr al))) (t (al-del k (cdr al) (cons (car al) acc)))))
+(def al-get (k al) (cond ((null al) nil) ((equal (car (car al)) k) (car al)) (t (al-get k (cdr al)))))
+(def al-put (k v al) (cons (cons k v) (al-del k al nil)))
+
+;; The map holds exactly the model's entries: same size, and every key of the universe agrees.
+(def same-p (m al ks n)
+  (if (null ks) (equal (len m) n)
+    (let ((e (al-get (car ks) al)))
+      (if (and (equal (has m (car ks)) (not (null e))) (or (null e) (equal (get m (car ks)) (cdr e))))
+        (same-p m al (cdr ks) n)
+        nil))))
+
+;; Random edits, two puts to one delete, with a snapshot of map and list every ninth step.
+(def edits ((i i64) (seed i64) ks (n i64) m al snaps)
+  (if (<= i 0) (cons (cons m al) snaps)
+    (let* ((s (mod (+ (* seed 1103515245) 12345) 2147483648)) (k (nth (mod (/ s 64) n) ks))
+           (del-p (equal (mod (/ s 8192) 3) 0)) (v (list i (str s))))
+      (edits (- i 1) s ks n (if del-p (del m k) (put m k v)) (if del-p (al-del k al nil) (al-put k v al))
+        (if (equal (mod i 9) 0) (cons (cons m al) snaps) snaps)))))
+
+;; Insert every key, then delete every key in order, keeping each intermediate map.
+(def grow (ks m al snaps) (if (null ks) snaps (let ((m2 (put m (car ks) 1)) (a2 (al-put (car ks) 1 al))) (grow (cdr ks) m2 a2 (cons (cons m2 a2) snaps)))))
+(def shrink (ks m al snaps) (if (null ks) snaps (let ((m2 (del m (car ks))) (a2 (al-del (car ks) al nil))) (shrink (cdr ks) m2 a2 (cons (cons m2 a2) snaps)))))
+
+;; Number of snapshots that differ from their list.
+(def wrong (snaps ks n) (if (null snaps) n (wrong (cdr snaps) ks (if (same-p (car (car snaps)) (cdr (car snaps)) ks (len (cdr (car snaps)))) n (+ n 1)))))
+
+;; Entries of b win over a in both models.
+(def al-merge (a b) (if (null b) a (al-merge (al-put (car (car b)) (cdr (car b)) a) (cdr b))))
+(def merges (snaps acc) (if (or (null snaps) (null (cdr snaps))) acc
+  (let ((a (car snaps)) (b (car (cdr snaps)))) (merges (cdr (cdr snaps)) (cons (cons (map-merge (car a) (car b)) (al-merge (cdr a) (reverse (cdr b)))) acc)))))
+
+(def run (base)
+  (let* ((ks (universe base)) (g (grow ks (map) nil nil)) (full (car g)) (d1 (shrink ks (car full) (cdr full) nil))
+         (d2 (shrink (reverse ks) (car full) (cdr full) nil)) (r (edits 700 (mod base 1000003) ks (len ks) (map) nil nil)))
+    (list (len ks) (len (car full)) (wrong g ks 0) (wrong d1 ks 0) (wrong d2 ks 0) (wrong r ks 0) (wrong (merges r nil) ks 0))))
+
+(def main () (list (run 81985529216486895) (run 17279655951921914624) (run 0) (run 18446744073709551615)))

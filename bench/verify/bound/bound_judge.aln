@@ -1,0 +1,448 @@
+;;; bench/verify/bound/bound_judge.aln -- Decides whether a planted production fault is a kill
+;;; check-bound-extraction.aln supplies the proof, the edited extractions and the fault list. A fault is a kill only when
+;;;   1. the proof file and the fault list pass bound_lint.aln, before anything is written or run;
+;;;   2. the refuted statement is the committed one: statements are compiled into a module of their own that holds no text
+;;;      of the fault list, and an audit loads the compiled files and requires each statement to equal the type of the
+;;;      committed theorem in the clean tree and to be the same expression over the edited code;
+;;;   3. Lean rejects the unchanged proofs over the edited code with its ordinary status, every error is a failed step
+;;;      inside a theorem, and the axiom report of each refuted theorem shows the failed step. A timeout, a limit error, an
+;;;      unknown name or a parse error is INVALID, also when a refutation would succeed;
+;;;   4. the kernel accepts a proof that the statement is false, whose type and axioms the audit reads from the compiled file;
+;;;   5. a native test on the edited library reports a failure of its own. The report says whether a caller showed it, or
+;;;      only a check that calls the guard itself. It passes only with its whole expected output and nothing else.
+;;; A masked fault meets 1 to 4 and passes 5. A control keeps the behavior: the unchanged proofs still accept the edit, so
+;;; the claims stay true, the native tests pass, and the text that refutes a real fault fails in its last `decide` step
+;;; and nowhere else. A broken refutation can therefore neither kill nor pass for a control.
+
+(module bound_judge
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import bound_lint :as bl)
+  (export Proof make-Proof Proof-name Proof-cases Native make-Native native-outcome index-results error-sites judge splice hand-of block-of brief)
+
+  ;; A test that runs edited code: its file, extra library directories and compiler flags, and the lines it prints when it
+  ;; passes, its result included.
+  (struct Native (file str) (flags (list str)) (want (list str)))
+  ;; A bound proof: suite name, Lean namespace, committed file text, cases and tests ("" text when it cannot be read).
+  (struct Proof (name str) (ns str) (text str) (cases (list bl/Case)) (tests (list Native)))
+  (type Job (tuple str (list str) (list (pair str str)) (? str) i64))
+  (type Result (tuple str i64 str str i64))
+
+  ;; ---- Parts of a proof file ----
+
+  ;; Marker lines around the generated block, before the lemmas, and before the lemmas that a fault may break.
+  (def- begin-mark () -> str "-- BEGIN EXTRACTED BOUND\n")
+  (def- end-mark () -> str "-- END EXTRACTED BOUND\n")
+  (def- support-mark () -> str "-- BEGIN SUPPORT\n")
+  (def- decision-mark () -> str "-- BEGIN DECISIONS\n")
+  ;; Offset of mark in text when it occurs exactly once, else -1.
+  (def- only-at ((text str) (mark str)) -> i64
+    (let ((k (string-find text mark 0))) (if (or (fx< k 0) (fx>= (string-find text mark (fx+ k 1)) 0)) -1 k)))
+  ;; Text between two marks that each occur once, or "".
+  (def- between ((text str) (from str) (to str)) -> str
+    (let ((a (only-at text from)) (b (only-at text to))) (if (or (fx< a 0) (fx< b a)) "" (sub text (fx+ a (len from)) b))))
+  ;; text with its generated block replaced, or "" when the markers are not unique and ordered.
+  (def splice ((text str) (block str)) -> str
+    (let ((a (only-at text (begin-mark))) (b (only-at text (end-mark))))
+      (if (or (fx< a 0) (fx< b a)) "" (cat (sub text 0 (fx+ a (len (begin-mark)))) block (sub text b (len text))))))
+  ;; Generated block of a proof file.
+  (def block-of ((text str)) -> str (between text (begin-mark) (end-mark)))
+  ;; Handwritten part after the generated block.
+  (def hand-of ((text str)) -> str
+    (let ((b (only-at text (end-mark)))) (if (fx< b 0) "" (sub text (fx+ b (len (end-mark))) (len text)))))
+
+  ;; ---- Generated Lean ----
+
+  ;; Offset of the first ':' outside brackets in text from i on, or -1.
+  (def- top-colon ((text str) (i i64) (d i64)) -> i64
+    (if (fx>= i (len text)) -1
+      (let ((b (byte text i)))
+        (cond ((and (fx= b 58) (fx= d 0)) i)
+              ((or (fx= b 40) (fx= b 91) (fx= b 123)) (top-colon text (fx+ i 1) (fx+ d 1)))
+              ((or (fx= b 41) (fx= b 93) (fx= b 125)) (top-colon text (fx+ i 1) (fx- d 1)))
+              (t (top-colon text (fx+ i 1) d))))))
+  ;; The committed statement of a public theorem as a closed proposition, or "" when it cannot be read. The audit rejects
+  ;; a wrong reading, so this only has to be right for the statements that exist.
+  (def- statement ((text str) (nm str)) -> str
+    (let* ((head (cat "\ntheorem " nm " ")) (a (only-at text head)) (st (fx+ a (len head))) (b (if (fx< a 0) -1 (string-find text " :=" st)))
+           (sig (if (fx< b 0) "" (sub text st b))) (c (top-colon sig 0 0)))
+      (if (fx< c 0) ""
+        (let ((binders (s/trim (sub sig 0 c)))) (cat (if (equal binders "") "" (cat "forall " binders ",")) (sub sig (fx+ c 1) (len sig)))))))
+  ;; One closed proposition per claim.
+  (def- claim-defs ((text str) (names (list str)) (acc (list str))) -> str
+    (if (null names) (string-join (reverse acc) "")
+      (claim-defs text (cdr names) (cons (cat "\ndef gate_claim_" (car names) " : Prop :=\n  " (statement text (car names)) "\n") acc))))
+  ;; The statements over an extraction: the generated block, the handwritten definitions and one proposition per claim.
+  ;; Claims hold for every value model, so one concrete model is enough to refute them. No text of the fault list comes
+  ;; near this file.
+  (def- claims-file ((p Proof) (text str)) -> str
+    (cat (sub text 0 (only-at text (support-mark)))
+         "\nset_option linter.all false\n\n@[instance_reducible] def gate_model : AValModel :=\n"
+         "  { unmodelled := fun _ _ => AVal.nil, isPid := fun _ => false, isUnmodelledTag := fun _ _ => false }\n\nvariable [AValModel]\n"
+         (claim-defs (hand-of text) (bl/public-theorems (hand-of text)) nil) "\nend " (Proof-ns p) "\n"))
+
+  ;; `open` lines of a text, in order.
+  (def- open-lines ((lines (list str)) (acc (list str))) -> str
+    (if (null lines) (string-join (reverse acc) "")
+      (open-lines (cdr lines) (if (s/starts-with (car lines) "open ") (cons (cat (car lines) "\n") acc) acc))))
+  ;; Refutation theorems of a case and the `line:column` of the last `decide` of each, given the number of lines in front.
+  (def- refutations ((rs (list (pair str str))) (line i64) (acc str) (sites (list str))) -> (pair str (list str))
+    (if (null rs) (cons acc (reverse sites))
+      (let* ((nm (car (car rs))) (head (cat "\ntheorem gate_refuted_" nm " : _root_.Not gate_claim_" nm " := by\n  intro claim\n  delta gate_claim_" nm " at claim\n  "))
+             (txt (cat head (cdr (car rs)) "\n")) (k (bl/last-decide (cdr (car rs))))
+             (before (s/split-str (sub txt 0 (fx+ (len head) (if (fx< k 0) 0 k))) "\n")))
+        (refutations (cdr rs) (fx+ line (fx- (len (s/split-str txt "\n")) 1)) (cat acc txt)
+          (cons (cat (str (fx+ line (len before))) ":" (str (len (car (reverse before))))) sites)))))
+  ;; The refutation file of a case and the sites where a control has to fail. It imports the compiled statements.
+  (def- refute-file ((p Proof) (c bl/Case)) -> (pair str (list str))
+    (let* ((hand (hand-of (Proof-text p)))
+           (top (cat "import GateClaims\n\nnamespace " (Proof-ns p) "\n\n" (open-lines (s/split-lines hand) nil) "set_option linter.all false\n"
+                     (if (equal (bl/Case-keep c) "lemmas") (cat "section\n" (between hand (support-mark) (decision-mark)) "end\n") "")
+                     "attribute [local instance] gate_model\n"))
+           (r (refutations (bl/Case-refutes c) (fx- (len (s/split-str top "\n")) 1) "" nil)))
+      (cons (cat top (car r) "\nend " (Proof-ns p) "\n") (cdr r))))
+  ;; Axiom reports to append to a proof file.
+  (def- axiom-prints ((ns str) (names (list str)) (acc (list str))) -> str
+    (if (null names) (string-join (reverse acc) "") (axiom-prints ns (cdr names) (cons (cat "\n#print axioms " ns "." (car names)) acc))))
+
+  ;; Lean program that inspects compiled files. importModules reads constants only, so nothing a file declares can change
+  ;; how this program reads. Mode `clean` compares each statement with the committed theorem, and the scanned claims with
+  ;; every public theorem of the proof module; the arguments after `--` name the theorems of the generated block. It also
+  ;; requires that no name and no bound variable of the handwritten part ends like one of the block or a prelude, so that
+  ;; each statement means the extracted code, and that the part adds no syntax. Mode `case` compares the statements over
+  ;; the edit with the clean ones, and with refutations also checks the type, the origin and the axioms of each.
+  (def- audit-text () -> str
+    (string-join (list
+      "import Lean"
+      "open Lean"
+      "def load (dirs : List String) (m : String) : IO Environment := do"
+      "  searchPathRef.set (dirs.map System.FilePath.mk ++ [(<- findSysroot) / \"lib\" / \"lean\"])"
+      "  importModules #[{ module := m.toName }] {}"
+      "def constsOf (env : Environment) (m : String) : List ConstantInfo :="
+      "  match env.getModuleIdx? m.toName with"
+      "  | none => []"
+      "  | some i => (env.header.moduleData[i.toNat]!).constants.toList"
+      "partial def strip : Expr -> Expr"
+      "  | .mdata _ e => strip e"
+      "  | .app f a => .app (strip f) (strip a)"
+      "  | .lam n t b i => .lam n (strip t) (strip b) i"
+      "  | .forallE n t b i => .forallE n (strip t) (strip b) i"
+      "  | .letE n t v b nd => .letE n (strip t) (strip v) (strip b) nd"
+      "  | .proj s i e => .proj s i (strip e)"
+      "  | e => e"
+      "-- A statement without a leading value model that it does not use, with that model as a premise when it does."
+      "def normal (e : Expr) : Expr :="
+      "  let close (n : Name) (t b : Expr) (i : BinderInfo) : Expr := match t, b.hasLooseBVar 0 with"
+      "    | .const c _, false => if c == `AlienPrelude.AValModel then b.lowerLooseBVars 1 1 else .forallE n t b i"
+      "    | _, _ => .forallE n t b i"
+      "  match strip e with"
+      "  | .lam n t b i => close n t b i"
+      "  | .forallE n t b i => close n t b i"
+      "  | x => x"
+      "def same (a b : Expr) : Bool := normal a == normal b"
+      "def hidden (env : Environment) (n : Name) : Bool := isPrivateName n || n.isInternalDetail || isReservedName env n"
+      "partial def projects : Expr -> Bool"
+      "  | .lam _ _ b _ => projects b"
+      "  | .proj _ _ e => e.isBVar"
+      "  | _ => false"
+      "-- Theorems that Lean itself adds to an inductive type, and the fields of a structure that are propositions."
+      "def derived (env : Environment) (n : Name) : Bool := match env.find? n.getPrefix, env.find? n with"
+      "  | some (.ctorInfo _), _ => [\"inj\", \"injEq\", \"sizeOf_spec\"].contains n.getString!"
+      "  | some (.inductInfo _), some (.thmInfo t) => n.getString! == \"ofNat_ctorIdx\" || projects t.value"
+      "  | _, _ => false"
+      "def lastPart (n : Name) : Name := match privateToUserName n with | .str _ s => .mkSimple s | _ => .anonymous"
+      "def binders : Expr -> List Name"
+      "  | .lam n t b _ => n :: binders t ++ binders b"
+      "  | .forallE n t b _ => n :: binders t ++ binders b"
+      "  | .letE n t v b _ => n :: binders t ++ binders v ++ binders b"
+      "  | .app f a => binders f ++ binders a"
+      "  | .mdata _ e => binders e"
+      "  | .proj _ _ e => binders e"
+      "  | _ => []"
+      "-- Why a constant of the handwritten part may change what a statement means, if it does."
+      "def rebinds (env : Environment) (taken : NameSet) (c : ConstantInfo) : Option String :="
+      "  let made := match env.find? c.name.getPrefix with | some (.inductInfo _) => true | some (.ctorInfo _) => true | _ => false"
+      "  let auto := isReservedName env c.name || (privateToUserName c.name).isInternalDetail || c.name.getPrefix.isInternalDetail"
+      "  if !made && !auto && taken.contains (lastPart c.name) then some \"rebinds a name of the extraction or a prelude\""
+      "  else if c.type.getUsedConstants.any (fun n => n.getRoot == `Lean) then some \"extends the syntax\""
+      "  else none"
+      "def badAxioms (env : Environment) (n : Name) : IO (List Name) := do"
+      "  let (ax, _) <- (collectAxioms n : CoreM _).toIO { fileName := \"\", fileMap := default } { env := env }"
+      "  return ax.toList.filter fun a => ![``propext, ``Classical.choice, ``Quot.sound].contains a"
+      "def main (args : List String) : IO UInt32 := do"
+      "  let mode :: ns :: shared :: clean :: dir :: rest := args | return 2"
+      "  let names := rest.takeWhile (. != \"--\")"
+      "  let generated := rest.drop (names.length + 1)"
+      "  let bad <- IO.mkRef 0"
+      "  let say (m : String) : IO Unit := do bad.modify (. + 1); IO.println s!\"AUDIT: {m}\""
+      "  let full (p x : String) : Name := (ns ++ \".\" ++ p ++ x).toName"
+      "  let value (env : Environment) (x : String) : Option Expr :="
+      "    match env.find? (full \"gate_claim_\" x) with | some (.defnInfo d) => some d.value | _ => none"
+      "  let c0 <- load [clean, shared] \"GateClaims\""
+      "  if names.isEmpty then say \"no claims\""
+      "  if mode == \"clean\" then"
+      "    let p <- load [clean, shared] \"Proof\""
+      "    let real := (constsOf p \"Proof\").filterMap fun c =>"
+      "      if (c matches .thmInfo _) && !hidden p c.name && !derived p c.name && !generated.contains c.name.getString! then some c.name else none"
+      "    let b <- load [clean, shared] \"Block\""
+      "    let own := (constsOf b \"Block\" ++ constsOf b \"AlienPrelude\" ++ constsOf b \"AlienTypedPrelude\").map ConstantInfo.name"
+      "    let taken := own.foldl (fun s n => s.insert (lastPart n)) ({} : NameSet)"
+      "    let field (n : Name) : Bool := b.find? n.getPrefix matches some (.inductInfo _)"
+      "    let bare := own.foldl (fun s n => if field n then s else s.insert (lastPart n)) ({} : NameSet)"
+      "    for c in constsOf p \"Proof\" do"
+      "      unless b.contains c.name do if let some why := rebinds p taken c then say s!\"{c.name} {why}\""
+      "    for x in names do"
+      "      for v in ((value c0 x).map binders).getD [] do if bare.contains v then say s!\"{x} binds the extracted or prelude name {v}\""
+      "    for n in real do unless names.any (full \"\" . == n) do say s!\"theorem {n} is not in the scanned list\""
+      "    for x in names do"
+      "      unless real.contains (full \"\" x) do say s!\"{x} is not a theorem of the proof module\""
+      "      match p.find? (full \"\" x), value c0 x with"
+      "      | some t, some v => unless same t.type v do say s!\"the statement read for {x} is not the committed one\""
+      "      | _, _ => say s!\"no committed statement for {x}\""
+      "      unless (<- badAxioms p (full \"\" x)).isEmpty do say s!\"{x} uses extra axioms\""
+      "  else"
+      "    let c1 <- load [dir, shared] \"GateClaims\""
+      "    for x in names do"
+      "      match value c0 x, value c1 x with"
+      "      | some u, some v => unless strip u == strip v do say s!\"the statement of {x} reads differently over the edit\""
+      "      | _, _ => say s!\"no statement for {x} over the edit\""
+      "    if mode == \"case\" then"
+      "      let r <- load [dir, shared] \"GateRefute\""
+      "      for x in names do"
+      "        let claim := full \"gate_claim_\" x"
+      "        let home := (r.getModuleIdxFor? claim).map fun i => r.header.moduleNames[i.toNat]!"
+      "        match r.find? (full \"gate_refuted_\" x) with"
+      "        | some (.thmInfo t) =>"
+      "          let holds := [mkConst claim, mkApp (mkConst claim) (mkConst (full \"gate_\" \"model\"))]"
+      "          unless holds.any (fun c => strip t.type == mkApp (mkConst ``Not) c) && home == some `GateClaims do say s!\"the refutation for {x} proves something else\""
+      "          unless (<- badAxioms r t.name).isEmpty do say s!\"the refutation for {x} uses extra axioms\""
+      "        | _ => say s!\"no refutation for {x}\""
+      "  if (<- bad.get) == 0 then IO.println s!\"AUDIT OK {names.length}\""
+      "  return (if (<- bad.get) == 0 then 0 else 1)"
+      "") "\n"))
+
+  ;; ---- Jobs ----
+
+  ;; A file in the directory of a case.
+  (def- in-case ((tmp str) (id str) (file str)) -> str (sh/path-join (sh/path-join tmp id) file))
+  ;; Lean job on a module of a case directory. It leaves the compiled module beside the source, and reports every error
+  ;; instead of stopping after 100, so that the axiom reports at the end are always printed.
+  (def- lean-job ((lean str) (tmp str) (id str) (mod str)) -> Job
+    (let ((dir (sh/path-join tmp id)))
+      (vec (cat id "/" mod)
+           (list lean "-DwarningAsError=true" "-DmaxErrors=100000" (cat "--root=" dir) "-o" (in-case tmp id (cat mod ".olean")) (in-case tmp id (cat mod ".lean")))
+           (list (cons "LEAN_PATH" (cat dir ":" (sh/path-join tmp "shared")))) nil 600)))
+  ;; Audit job of a case.
+  (def- audit-job ((lean str) (tmp str) (p Proof) (id str) (mode str) (names (list str))) -> Job
+    (vec (cat id "/audit")
+         (append (list lean "--run" (sh/path-join tmp "GateAudit.lean") mode (Proof-ns p) (sh/path-join tmp "shared") (sh/path-join tmp "clean")
+                       (sh/path-join tmp id)) names) nil nil 300))
+  ;; Command that runs a native test at one optimization level against the library under dir.
+  (def- native-argv ((n Native) (dir str) (opt str)) -> (list str) !fs-ro
+    (append (list (sh/abs-path "build/alien") "--lib-dir" (sh/path-join dir "lib")) (append (Native-flags n) (list opt "--file" (Native-file n) "--run" "main"))))
+  ;; Native jobs of a case.
+  (def- native-jobs ((ns (list Native)) (tmp str) (id str) (acc (list Job))) -> (list Job) !fs-ro
+    (if (null ns) acc
+      (native-jobs (cdr ns) tmp id (cons (vec (cat id "/" (Native-file (car ns))) (native-argv (car ns) (sh/path-join tmp id) "-O2") nil nil 300) acc))))
+  ;; Results by job name, added to m.
+  (def index-results ((rs (list Result)) (m (map str Result))) -> (map str Result)
+    (if (null rs) m (index-results (cdr rs) (put m (at (car rs) 0) (car rs)))))
+  ;; Result of a job by name, or a failed placeholder when it did not run.
+  (def- result-of ((rs (map str Result)) (id str)) -> Result (get-or rs id (vec id 127 "" "job did not run" 0)))
+  ;; Combined output of a result.
+  (def- output ((r Result)) -> str (cat (at r 2) (at r 3)))
+  ;; Status and combined output of a command, shortened for reports.
+  (def brief ((rc i64) (out str)) -> str (s/trunc (s/trim (cat "rc=" (str rc) " " out)) 700 "..."))
+  ;; The same for a job result.
+  (def- brief-of ((r Result)) -> str (brief (at r 1) (output r)))
+
+  ;; Run jobs one after another. Returns "" or the first failure.
+  (def- run-serial ((js (list Job))) -> str (!fs-ro !exec)
+    (if (null js) ""
+      (let* ((j (car js)) (r (sh/exec-timeout 600 (at j 2) (at j 1) "")))
+        (if (fx= (at r 0) 0) (run-serial (cdr js)) (cat (at j 0) ": " (brief (at r 0) (cat (at r 1) (at r 2))))))))
+
+  ;; ---- Verdicts ----
+
+  ;; Offset of the `: error:` or `: error(code):` of a message header, or -1. A goal may print `: errors`.
+  (def- error-at ((ln str)) -> i64 (let ((e (string-find ln ": error:" 0))) (if (fx>= e 0) e (string-find ln ": error(" 0))))
+  ;; Every error in a diagnostic: `line:column` when it is in the file, "elsewhere" otherwise.
+  (def error-sites ((lines (list str)) (file str) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (let* ((ln (car lines)) (here (cat file ":")) (in-file (s/starts-with ln here)) (e (error-at ln)))
+        (error-sites (cdr lines) file
+          (cond ((and in-file (fx>= e (len here))) (cons (sub ln (len here) e) acc))
+                ((or (fx>= e 0) (s/starts-with ln "error:") (s/starts-with ln "error(")) (cons "elsewhere" acc))
+                (t acc))))))
+  ;; Spans of all theorems of a file.
+  (def- spans-of ((ks (list str)) (idx (map str vm/ThmSpan)) (acc (list vm/ThmSpan))) -> (list vm/ThmSpan)
+    (if (null ks) acc (spans-of (cdr ks) idx (cons (get-or idx (car ks) (vm/make-ThmSpan -1 -1 -1 -1)) acc))))
+  ;; True when a line lies in one of the spans.
+  (def- in-spans-p ((n i64) (spans (list vm/ThmSpan))) -> bool
+    (and (pairp spans) (or (and (fx>= n (vm/ThmSpan-lo (car spans))) (fx<= n (vm/ThmSpan-hi (car spans)))) (in-spans-p n (cdr spans)))))
+  ;; True when every error site lies in a theorem.
+  (def- sites-in-p ((sites (list str)) (spans (list vm/ThmSpan))) -> bool
+    (or (null sites) (and (in-spans-p (vm/parse-uint (car sites) 0) spans) (sites-in-p (cdr sites) spans))))
+  ;; Phrases of a run that stopped for a reason that says nothing about the claim.
+  (def- poison () -> (list str)
+    (list "timeout" "timed out" "heartbeat" "recursion depth" "deep recursion" "maximum number of" "step limit" "unknown identifier"
+          "unknownidentifier" "unknown constant" "unknown tactic" "unexpected token" "unexpected identifier" "stack overflow" "out of memory"))
+  ;; First phrase that occurs in the text, or "".
+  (def- first-in ((text str) (xs (list str))) -> str
+    (cond ((null xs) "") ((s/contains text (car xs)) (car xs)) (t (first-in text (cdr xs)))))
+  ;; Theorems whose axiom report does not show a failed proof step.
+  (def- unbroken ((ns str) (names (list str)) (axioms (map str (list str))) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc)
+      (unbroken ns (cdr names) axioms (if (member "sorryAx" (get-or axioms (cat ns "." (car names)) nil)) acc (cons (car names) acc)))))
+
+  ;; "" when Lean rejected the unchanged proofs of the named theorems, else SURVIVED or INVALID with the reason.
+  (def- proof-verdict ((p Proof) (path str) (names (list str)) (r Result)) -> str (!fs-ro !try)
+    (let* ((out (output r)) (idx (vm/index-thm-col-spans (s/split-lines (sh/read-file-or path "")))) (spans (spans-of (map-keys idx) idx nil))
+           (sites (error-sites (s/split-lines out) path nil)) (bad (first-in (string-downcase out) (poison))))
+      (bind ((ok bool) (axioms (map str (list str)))) (vm/parse-axioms-output (at r 2))
+        (cond
+          ((fx= (at r 1) 0) "SURVIVED the unchanged proofs accept the edit")
+          ((not (fx= (at r 1) 1)) (cat "INVALID Lean did not judge the proofs: " (brief-of r)))
+          ((not (equal bad "")) (cat "INVALID the proof run hit `" bad "`: " (brief-of r)))
+          ((or (null sites) (not (sites-in-p sites spans)) (equal (vm/diag-hit-spans-snippet out path spans) ""))
+           (cat "INVALID an error is not a failed proof step: " (brief-of r)))
+          ((not ok) (cat "INVALID unreadable axiom reports: " (brief-of r)))
+          ((pairp (unbroken (Proof-ns p) names axioms nil))
+           (cat "INVALID the proofs failed, but not for " (string-join (unbroken (Proof-ns p) names axioms nil) " ") ": " (brief-of r)))
+          (t "")))))
+
+  ;; Occurrences of part in text.
+  (def- count-of ((text str) (part str)) -> i64 (fx- (len (s/split-str text part)) 1))
+  ;; "" when the text of a control failed in the last `decide` step of each refutation and nowhere else. The kernel can
+  ;; evaluate more than the reporter, so a false proposition may also read as one that `decide` could not reduce.
+  (def- control-verdict ((path str) (want (list str)) (r Result)) -> str
+    (let ((out (output r)))
+      (cond
+        ((fx= (at r 1) 0) "NOT A CONTROL Lean refutes the claim")
+        ((not (fx= (at r 1) 1)) (cat "INVALID Lean did not judge the refutation: " (brief-of r)))
+        ((not (equal (error-sites (s/split-lines out) path nil) want))
+         (cat "INVALID the refutation failed elsewhere than in its last decide step (" (string-join want " ") "): " (brief-of r)))
+        ((or (not (equal (first-in (string-downcase out) (poison)) "")) (not (fx= (fx+ (count-of out "ecide` proved that the proposition") (count-of out "ecide` failed to reduce")) (len want))))
+         (cat "INVALID a decide step failed for another reason: " (brief-of r)))
+        (t ""))))
+
+  ;; What the native tests saw: "caller" or "direct" for a reported failure, "pass" when every test passed, or INVALID and
+  ;; the reason. A failure is a line `FAIL: ...` that the test prints or throws,
+  ;; so a crash or a compile error is INVALID. `FAIL: direct: ` marks a check that calls the guard itself.
+  (def native-outcome ((ns (list Native)) (id str) (rs (map str Result)) (best str)) -> str
+    (if (null ns) best
+      (let* ((r (result-of rs (cat id "/" (Native-file (car ns))))) (out (s/replace-all (cat "\n" (output r)) "\nLispError: " "\n"))
+             (fails (count-of out "\nFAIL: ")) (direct (count-of out "\nFAIL: direct: ")))
+        (cond
+          ((passed-p (car ns) r) (native-outcome (cdr ns) id rs best))
+          ((or (null (member (at r 1) (list 1 2 3))) (fx= fails 0)) (cat "INVALID native test run: " (brief-of r)))
+          (t (native-outcome (cdr ns) id rs (if (or (equal best "caller") (fx> fails direct)) "caller" "direct")))))))
+  ;; True when a native test exited with 0 and printed exactly the lines it has to, after the compiler's own report. Any
+  ;; other line, a second result or a word on the error stream is not a pass.
+  (def- passed-p ((n Native) (r Result)) -> bool
+    (let* ((lines (s/split-lines (s/trim (at r 2)))) (said (if (and (pairp lines) (s/starts-with (car lines) "Built ")) (cdr lines) lines)))
+      (and (fx= (at r 1) 0) (equal said (Native-want n)) (equal (s/trim (at r 3)) ""))))
+
+  ;; True when the audit accepted exactly these names.
+  (def- audited-p ((r Result) (names (list str))) -> bool
+    (and (fx= (at r 1) 0) (equal (s/trim (output r)) (cat "AUDIT OK " (str (len names))))))
+
+  ;; Verdict of one case: "caller", "direct" or "none" (no native test) for a kill, "held" for a masked fault or control
+  ;; that behaves as listed, and a reason in other cases.
+  (def- verdict ((p Proof) (tmp str) (c bl/Case) (prep str) (want (list str)) (rs (map str Result))) -> str (!fs-ro !try)
+    (let* ((id (bl/Case-id c)) (kind (bl/Case-kind c)) (control (equal kind "control")) (of (lambda ((m str)) -> Result (result-of rs (cat id "/" m))))
+           (names (bl/refuted-names (bl/Case-refutes c) nil)) (claims (funcall of "GateClaims")) (proofs (funcall of "Proof")) (refute (funcall of "GateRefute"))
+           (seen (native-outcome (Proof-tests p) id rs "pass"))
+           (lean (cond ((not control) (proof-verdict p (in-case tmp id "Proof.lean") names proofs))
+                       ((not (fx= (at proofs 1) 0)) (cat "NOT SHOWN TRUE the unchanged proofs reject the edit: " (brief-of proofs)))
+                       (t (control-verdict (in-case tmp id "GateRefute.lean") want refute)))))
+      (cond
+        ((not (equal prep "")) (cat "INVALID " prep))
+        ((not (fx= (at claims 1) 0)) (cat "INVALID the statements do not compile over the edit: " (brief-of claims)))
+        ((not (equal lean "")) lean)
+        ((and (not control) (not (fx= (at refute 1) 0))) (cat "INVALID refutation: " (brief-of refute)))
+        ((not (audited-p (funcall of "audit") names)) (cat "INVALID audit: " (brief-of (funcall of "audit"))))
+        ((s/starts-with seen "INVALID") seen)
+        ((not (equal kind "fault")) (if (equal seen "pass") "held" (cat "NOT AS LISTED a native test sees the edit, through: " seen)))
+        ((null (Proof-tests p)) "none")
+        ((equal seen "pass") "SURVIVED the native tests")
+        (t seen))))
+
+  ;; ---- Stages ----
+
+  ;; Write a list of (path . text) files.
+  (def- write-all ((fs (list (pair str str)))) -> bool (!fs !try)
+    (or (null fs) (and (sh/write-atomic (car (car fs)) (cdr (car fs)) 420) (write-all (cdr fs)))))
+
+  ;; Clean native runs at both optimization levels. Returns "" or the first failure.
+  (def- clean-natives ((ns (list Native)) (opts (list str))) -> str (!io !fs-ro !exec)
+    (cond ((null ns) "")
+          ((null opts) (clean-natives (cdr ns) (list "-O1" "-O2")))
+          (t (let* ((r (sh/exec-timeout 300 nil (native-argv (car ns) "." (car opts)) "")) (what (cat (Native-file (car ns)) " " (car opts))))
+               (if (passed-p (car ns) (vec what (at r 0) (at r 1) (at r 2) 0))
+                 (progn (print (cat "[PASS] " what " on the shipped source")) (clean-natives ns (cdr opts)))
+                 (cat what ": " (brief (at r 0) (cat (at r 1) (at r 2)))))))))
+
+  ;; A prelude to write into the shared directory.
+  (def- shared-file ((tmp str) (nm str)) -> (pair str str) !fs-ro (cons (in-case tmp "shared" (cat nm ".lean")) (read-file (cat "bench/verify/" nm ".lean"))))
+
+  ;; Compile the preludes and the clean tree, audit its claims and run its native tests. Returns "" or why it fails.
+  (def- clean-verdict ((p Proof) (lean str) (tmp str)) -> str (!io !fs !exec !try)
+    (let ((pre (list "AlienPrelude" "AlienTypedPrelude")))
+      (if (not (and (sh/mkdir-p (sh/path-join tmp "clean")) (sh/mkdir-p (sh/path-join tmp "shared"))
+                    (write-all (list (shared-file tmp (car pre)) (shared-file tmp (cadr pre)) (cons (sh/path-join tmp "GateAudit.lean") (audit-text))
+                                     (cons (in-case tmp "clean" "Block.lean") (sub (Proof-text p) 0 (only-at (Proof-text p) (end-mark))))
+                                     (cons (in-case tmp "clean" "Proof.lean") (Proof-text p)) (cons (in-case tmp "clean" "GateClaims.lean") (claims-file p (Proof-text p)))))))
+        "cannot write the clean files"
+        (let ((why (run-serial (list (lean-job lean tmp "shared" (car pre)) (lean-job lean tmp "shared" (cadr pre)) (lean-job lean tmp "clean" "Block") (lean-job lean tmp "clean" "Proof")
+                                     (lean-job lean tmp "clean" "GateClaims") (audit-job lean tmp p "clean" "clean"
+                                       (append (bl/public-theorems (hand-of (Proof-text p))) (cons "--" (bl/public-theorems (block-of (Proof-text p))))))))))
+          (if (equal why "") (clean-natives (Proof-tests p) (list "-O1" "-O2")) why)))))
+
+  ;; Prepare every case: a private library with the edit, its extraction, the unchanged proofs over it with axiom reports,
+  ;; the statements and the refutations. edit does the first two and returns (ok . block) or (nil . reason). Returns the
+  ;; errors by id, "" for none.
+  (def- prepare ((p Proof) (tmp str) (cs (list bl/Case)) (edit (fn (bl/Case str) (pair bool str) (!io !fs !exec !try))) (acc (map str str))) -> (map str str)
+      (!io !fs !exec !try)
+    (if (null cs) acc
+      (let* ((c (car cs)) (id (bl/Case-id c)) (dir (sh/path-join tmp id)) (r (if (sh/mkdir-p dir) (funcall edit c dir) (cons nil "cannot create the case directory")))
+             (text (if (car r) (splice (Proof-text p) (cdr r)) "")) (names (bl/refuted-names (bl/Case-refutes c) nil))
+             (why (cond ((not (car r)) (cdr r))
+                        ((equal text (Proof-text p)) "the edit does not change the extraction")
+                        ((write-all (list (cons (in-case tmp id "Proof.lean") (cat text (axiom-prints (Proof-ns p) names nil) "\n"))
+                                          (cons (in-case tmp id "GateClaims.lean") (claims-file p text)) (cons (in-case tmp id "GateRefute.lean") (car (refute-file p c))))) "")
+                        (t "cannot write the case files"))))
+        (prepare p tmp (cdr cs) edit (put acc id why)))))
+
+  ;; Jobs of every case that prepared cleanly.
+  (def- jobs-of ((cs (list bl/Case)) (preps (map str str)) (job (fn (bl/Case) (list Job) !fs-ro)) (acc (list Job))) -> (list Job) !fs-ro
+    (cond ((null cs) acc)
+          ((equal (get-or preps (bl/Case-id (car cs)) "unprepared") "") (jobs-of (cdr cs) preps job (append (funcall job (car cs)) acc)))
+          (t (jobs-of (cdr cs) preps job acc))))
+
+  ;; Verdicts by id.
+  (def- verdicts ((p Proof) (tmp str) (cs (list bl/Case)) (preps (map str str)) (rs (map str Result)) (acc (map str str))) -> (map str str) (!fs-ro !try)
+    (if (null cs) acc
+      (let* ((c (car cs)) (id (bl/Case-id c)))
+        (verdicts p tmp (cdr cs) preps rs (put acc id (verdict p tmp c (get-or preps id "not prepared") (cdr (refute-file p c)) rs))))))
+
+  ;; Judge the cases in the directory tmp. Returns (reason . verdicts): a reason other than "" means that the clean tree
+  ;; failed and nothing was judged.
+  (def judge ((p Proof) (lean str) (jobs i64) (tmp str) (edit (fn (bl/Case str) (pair bool str) (!io !fs !exec !try)))) -> (pair str (map str str))
+      (!io !fs !exec !actors !try)
+    (let ((why (clean-verdict p lean tmp)))
+      (if (not (equal why "")) (cons why (map))
+        (let* ((cs (Proof-cases p)) (preps (prepare p tmp cs edit (map)))
+               (r1 (sh/run-parallel jobs
+                     (jobs-of cs preps
+                       (lambda ((c bl/Case)) -> (list Job)
+                         (let ((id (bl/Case-id c)))
+                           (cons (lean-job lean tmp id "Proof") (cons (lean-job lean tmp id "GateClaims") (native-jobs (Proof-tests p) tmp id nil))))) nil)))
+               (r2 (sh/run-parallel jobs (jobs-of cs preps (lambda ((c bl/Case)) -> (list Job) (list (lean-job lean tmp (bl/Case-id c) "GateRefute"))) nil)))
+               (r3 (sh/run-parallel jobs
+                     (jobs-of cs preps
+                       (lambda ((c bl/Case)) -> (list Job)
+                         (list (audit-job lean tmp p (bl/Case-id c) (if (equal (bl/Case-kind c) "control") "control" "case") (bl/refuted-names (bl/Case-refutes c) nil))))
+                       nil))))
+          (cons "" (verdicts p tmp cs preps (index-results r3 (index-results r2 (index-results r1 (map)))) (map))))))))

@@ -396,6 +396,56 @@
     "lib/browser/sec_url.aln" "lib/browser/layout.aln" "lib/raster_scan.aln"
     "lib/common_util.aln" "lib/browser/limits.aln" "bench/verify/browser/render_closure.aln"))
 
+;; Proofs over the scalar decisions of lib/db, lib/mvc, lib/dw and the IR verifier, each with its fault list and the
+;; modules of the gate that checks it.
+(def- manifest-bound () -> (list CheckEntry)
+  (list
+    (script-entry "db-protocol" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "db-protocol" "--check")
+      (list "bench/verify/db/DbProtocolGuardProofs.lean")
+      (list "lib/db/dist_mods/protocol_guard.aln" "bench/verify/db/db_protocol_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/db/DbProtocolGuardProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite db-protocol --update")
+    (script-entry "db-wal-frame" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "db-wal-frame" "--check")
+      (list "bench/verify/db/DbWalFrameProofs.lean")
+      (list "lib/db/wal.aln" "bench/verify/db/db_wal_frame_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/db/DbWalFrameProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite db-wal-frame --update")
+    (script-entry "db-page-layout" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "db-page-layout" "--check")
+      (list "bench/verify/db/DbPageLayoutProofs.lean")
+      (list "lib/db/pager_wb.aln" "bench/verify/db/db_page_layout_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/db/DbPageLayoutProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite db-page-layout --update")
+    (script-entry "db-pitr-target" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "db-pitr-target" "--check")
+      (list "bench/verify/db/DbPitrTargetProofs.lean")
+      (list "lib/db/pitr.aln" "bench/verify/db/db_pitr_target_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/db/DbPitrTargetProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite db-pitr-target --update")
+    (script-entry "db-ssi" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "db-ssi" "--check")
+      (list "bench/verify/db/DbSsiGuardProofs.lean")
+      (list "lib/db/ssi.aln" "bench/verify/db/db_ssi_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/db/DbSsiGuardProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite db-ssi --update")
+    (script-entry "capability-mask" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "capability-mask" "--check")
+      (list "bench/verify/bound/CapabilityMaskProofs.lean")
+      (list "src/air/xa_air.aln" "bench/verify/bound/capability_mask_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/bound/CapabilityMaskProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite capability-mask --update")
+    (script-entry "mvc-guard" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "mvc-guard" "--check")
+      (list "bench/verify/mvc/MvcGuardProofs.lean")
+      (list "lib/mvc/controller.aln" "lib/mvc/session.aln" "lib/mvc/changeset.aln" "lib/mvc/core.aln" "bench/verify/mvc/guard_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/mvc/MvcGuardProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite mvc-guard --update")
+    (script-entry "mvc-sync" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "mvc-sync" "--check")
+      (list "bench/verify/mvc/SyncCursorProofs.lean")
+      (list "lib/mvc/sync.aln" "bench/verify/mvc/sync_cursor_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/mvc/SyncCursorProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite mvc-sync --update")
+    (script-entry "dw-zone" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "dw-zone" "--check")
+      (list "bench/verify/dw/DwZonePruneProofs.lean")
+      (list "lib/dw/schema.aln" "lib/dw/column.aln" "bench/verify/dw/zone_prune_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/dw/DwZonePruneProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite dw-zone --update")))
+
 ;; DB, media, touch, game, browser, audio-rt, privacy/MVC, ml-mobile, web vectors, and interlock checks.
 (def- manifest-domains () -> (list CheckEntry)
   (list
@@ -889,7 +939,7 @@
   (append (manifest-core-and-crypto)
     (append (manifest-codecs-and-wire)
       (append (manifest-formats)
-        (append (append (manifest-domains) (manifest-bound-code))
+        (append (append (manifest-domains) (append (manifest-bound-code) (manifest-bound)))
           (append (manifest-alien-s-and-os-extract)
             (append (manifest-os-core-and-ui) (manifest-os-net-and-vault))))))))
 

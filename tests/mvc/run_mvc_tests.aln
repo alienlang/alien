@@ -333,6 +333,7 @@
                     (mk-suite-job env "mvc_core_test.aln" "-O2") (mk-suite-job env "mvc_state_rules_test.aln" "-O2")
                     (mk-suite-job env "sync_http_test.aln" "-O2")
                     (mk-gc-job env "sync_http_test.aln")
+                    (mk-suite-job env "mvc_guard_boundary_test.aln" "-O2") (mk-suite-job env "mvc_sync_cursor_boundary_test.aln" "-O2")
                     (mk-suite-job env "mvc_w6_telemetry_pure_test.aln" "-O2")
                     (mk-suite-job env "mvc_w6_transport_pure_test.aln" "-O2")
                     (mk-suite-job env "mvc_w7_openapi_pure_test.aln" "-O2")
@@ -355,6 +356,7 @@
                       (mk-suite-job env "mvc_p1a_test.aln" "-O1")
                       (mk-suite-job env "mvc_core_test.aln" "-O1") (mk-suite-job env "mvc_state_rules_test.aln" "-O1")
                       (mk-suite-job env "sync_http_test.aln" "-O1")
+                      (mk-suite-job env "mvc_guard_boundary_test.aln" "-O1") (mk-suite-job env "mvc_sync_cursor_boundary_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_telemetry_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_transport_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w7_openapi_pure_test.aln" "-O1")
@@ -376,6 +378,7 @@
          (acr-o2 (list
                    (mk-acr-job env dir "mvc_p2a_test" "-O2" nil)
                    (mk-acr-job env dir "sync_http_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_write_gate_acr_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_stream_test" "-O2" nil)
                    (mk-alien-job env "mvc_stream_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=256)" 'ret42 "42"
                      (list (cons "ALIEN_ACR_MAX_MBOX" "256"))
@@ -435,6 +438,10 @@
                       (list "-O2" "--file" "examples/alienpic/mvc/alienos_app.aln" "--run" "main"))
                     (mk-ap-job env dir "ap-univ" "alienpic/mvc/test_universal_alienpic" 'ret42 "42"
                       (list "-O2" "--lib-dir" "examples/alienpic" "--file" "examples/alienpic/mvc/test_universal_alienpic.aln" "--run" "main"))
+                    (mk-ap-job env dir "ap-live" "alienpic/mvc/run_live_sync" 'marker "[PASS] alienpic/mvc/run_live_sync"
+                      (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/run_live_sync.aln" "--run" "main"))
+                    (mk-ap-job env dir "ap-offline" "alienpic/mvc/run_offline_sync" 'marker "[PASS] alienpic/mvc/run_offline_sync"
+                      (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/run_offline_sync.aln" "--run" "main"))
                     (mk-ap-job env dir "ap-priv" "alienpic/mvc/test_privacy_wh_ml" 'marker "ALL PRIVACY+WH+ML TESTS PASSED!"
                       (list "--acr" "-O2" "--file" "examples/alienpic/mvc/test_privacy_wh_ml.aln" "--run" "main"))))
          (cli-job (if fast nil (list (mk-cli-job env)))))

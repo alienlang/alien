@@ -1,0 +1,31 @@
+;;; lib/db/dist_mods/protocol_guard.aln -- Scalar decisions of the DB's commit and replication protocols
+;;; Pure, import-free and total, so that alien-lean extracts the whole module. bench/verify/db/DbProtocolGuardProofs.lean
+;;; proves what each decision guarantees; db.acr_dist_alnr and db.acr_dist_alnr_node call them.
+
+(module db.protocol_guard
+  (export resolve-by-status resolve-by-abort quorum-p needs-quorum-p reply-status)
+
+  ;; First step for an in-doubt transaction, from its primary's status (0 committed) and whether the primary has a
+  ;; route: 1 commit, -1 leave in doubt, 0 ask the primary to abort. Nothing is ever aborted here.
+  (def resolve-by-status ((status i64) (routed bool)) -> i64
+    (cond ((fx= status 0) 1) (routed 0) (t -1)))
+
+  ;; Second step, from the primary's reply to that request: 0 abort (it confirmed), 2 read its status again, once (a
+  ;; refusal, 3, hints at a late commit), -1 leave in doubt (anything else, an unreachable primary included). No reply
+  ;; proves a commit, so the answer is never 1.
+  (def resolve-by-abort ((reply i64) (again bool)) -> i64
+    (cond ((fx= reply 0) 0) ((and again (fx= reply 3)) 2) (t -1)))
+
+  ;; True when a primary with this many attached followers is a strict majority of rf replicas: more of them
+  ;; than of the others.
+  (def quorum-p ((followers i64) (rf i64)) -> bool
+    (fx> (fx+ followers 1) (fx- rf (fx+ followers 1))))
+
+  ;; True when an answer rests on an attached majority: a success (0), or any answer to an ABORT (34). A decision that only
+  ;; this replica holds is lost on failover.
+  (def needs-quorum-p ((op i64) (status i64)) -> bool (or (fx= status 0) (fx= op 34)))
+
+  ;; Status a primary may report for opcode op: 4 when the answer needs a majority that is not attached. The number of
+  ;; followers does not matter for other answers, so a caller need not count them.
+  (def reply-status ((op i64) (status i64) (followers i64) (rf i64)) -> i64
+    (if (and (needs-quorum-p op status) (not (quorum-p followers rf))) 4 status)))

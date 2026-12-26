@@ -50,6 +50,7 @@
   (import db.acr_dist_alnr_side :as sd)
   (import db.acr_alnr_srv :as rpc)
   (import db.acr_dist_aql_push :as pq)
+  (import db.protocol_guard :as pg)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Opcodes, Wire Codecs & Route Keys
@@ -1082,12 +1083,13 @@
     (and (fx> (group-ntx g) 0) (or (fx>= (group-ntx g) 64) (fx> (fx+ (group-bytes g) nbytes) 4194304))))
 
   ;; True when the primary plus its attached followers form a strict majority of the replication factor.
-  (def- quorum-p ((s NodeSt)) -> bool (fx> (fx* 2 (fx+ 1 (len (nodest-fols s)))) (nodest-rf s)))
+  (def- quorum-p ((s NodeSt)) -> bool (pg/quorum-p (len (nodest-fols s)) (nodest-rf s)))
 
   ;; Status of an immediate primary reply: a success, or any answer to an ABORT, needs an
-  ;; attached majority (a decision only this replica holds is lost on failover).
+  ;; attached majority (a decision only this replica holds is lost on failover). Other
+  ;; statuses do not depend on the followers, which are not counted then.
   (def- rep-status ((s NodeSt) (op i64) (status i64)) -> i64
-    (if (and (or (fx= status 0) (fx= op 34)) (not (quorum-p s))) 4 status))
+    (pg/reply-status op status (if (pg/needs-quorum-p op status) (len (nodest-fols s)) 0) (nodest-rf s)))
 
   ;; Stage a planned transaction into g's virtual engine (repl marks a follower replay; ep >= 0 raises own-epoch).
   (def- stage-txn ((g Group) (op i64) (b str) (ms (list Mut)) (nm (? Own)) (payload str) (docs bool) (repl bool) (ep i64)) -> Group
@@ -1143,8 +1145,8 @@
          (let ((lost (and dep (nodest-primary s) (not (quorum-p s)))))
            (ok-replies s (cdr items) oks i (cons (if lost (reply 4 "") (reply st pl)) acc))))
         ((GTxn _ _ _ pl _ repl)
-         (let ((acks (fx+ 1 (count-gt oks i 0))))
-           (ok-replies s (cdr items) oks (fx+ i 1) (cons (reply (if (or repl (fx> (fx* 2 acks) (nodest-rf s))) 0 4) pl) acc)))))))
+         (let ((won (or repl (pg/quorum-p (count-gt oks i 0) (nodest-rf s)))))
+           (ok-replies s (cdr items) oks (fx+ i 1) (cons (reply (if won 0 4) pl) acc)))))))
 
   ;; True when any staged member touched documents.
   (def- any-docs ((items (list GItem))) -> bool

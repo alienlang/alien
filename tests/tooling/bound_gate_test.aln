@@ -1,0 +1,276 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir bench/verify/bound
+;;; tests/tooling/bound_gate_test.aln -- Attacks on the fault gate of bench/verify/bound
+;;; Each attack once made this gate, or one like it, credit a kill that was none, or accept a control that was no
+;;; control. They run over the real point-in-time-recovery proof, in three parts:
+;;;   1. Fault lists and proof files that must be refused before anything runs, each for its own reason.
+;;;   2. Two edits that make the same program, slices of a source that defines a bound name twice, and native runs that
+;;;      crash, never ran or print more or less than a pass.
+;;;   3. The attacks of part 1, and some that no text check can see, past the text checks and straight into Lean, so that
+;;;      no check rests on another. Real faults beside them must be killed, or the refusals would prove nothing.
+;;; Run by `make verify-core-bind`:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir bench/verify/bound tests/tooling/bound_gate_test.aln [--jobs N]
+;;; Part 3 needs lean and fails without it.
+(import sh :as sh)
+(import str :as s)
+(import bound_lint :as bl)
+(import bound_judge :as bj)
+(import bound_slice :as bs)
+
+;; Count a failed check, after printing its result.
+(def- check ((name str) (ok bool) (detail str)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] " name)) 0) (progn (print-err (cat "[FAIL] " name ": " detail)) 1)))
+
+;; ---- The proof under attack ----
+
+(def- proof-file () -> str "bench/verify/db/DbPitrTargetProofs.lean")
+(def- source-file () -> str "lib/db/pitr.aln")
+(def- lsn-claim () -> str "lsn_target_stops_after_target")
+(def- ts-claim () -> str "ts_target_stops_after_target")
+(def- end-claim () -> str "latest_target_never_stops")
+
+;; Refutations that work when the end LSN counts as past the target, when a time target reads the LSN, and when replay to
+;; the latest state stops.
+(def- fixes ((n i64)) -> str (if (fx= n 0) "" (cat " (by unfold fix aFxHalf; omega)" (fixes (fx- n 1)))))
+(def- lsn-term () -> str (cat "have g := claim 5 5 0" (fixes 3) "\n  revert g; decide"))
+(def- ts-term () -> str (cat "have g := claim 5 1 6" (fixes 3) "\n  revert g; decide"))
+(def- end-term () -> str (cat "have g := claim 1 1" (fixes 2) "\n  revert g; decide"))
+
+;; A case that refutes one claim.
+(def- one ((id str) (kind str) (needle str) (repl str) (claim str) (term str)) -> bl/Case
+  (bl/make-Case id kind (source-file) needle repl "" (list (cons claim term))))
+;; A complete fault list with the given first fault, or the given case in its place.
+(def- with-case ((c bl/Case)) -> (list bl/Case)
+  (list c (one "ts" "fault" "b" "bb" (ts-claim) (ts-term)) (one "end" "fault" "c" "cc" (end-claim) (end-term))
+        (one "same" "control" "d" "dd" (ts-claim) (ts-term))))
+(def- lsn-fault ((id str) (term str)) -> bl/Case (one id "fault" "a" "aa" (lsn-claim) term))
+(def- good-list () -> (list bl/Case) (with-case (lsn-fault "lsn" (lsn-term))))
+
+;; ---- Part 1: refused before anything runs ----
+
+;; A handwritten part and a fault list, and part of the complaint that they must cause.
+(struct Bad (name str) (want str) (hand str) (cases (list bl/Case)))
+
+;; Fault lists that must be refused beside the real proof file.
+(def- bad-lists ((hand str)) -> (list Bad)
+  (let* ((bad (lambda ((name str) (want str) (cs (list bl/Case))) -> Bad (make-Bad name want hand cs)))
+         (term (lambda ((name str) (want str) (txt str)) -> Bad (make-Bad name want hand (with-case (lsn-fault "lsn" txt)))))
+         (id (lambda ((nm str)) -> Bad (make-Bad (cat "case id `" nm "`") "unsafe case id" hand (with-case (lsn-fault nm (lsn-term)))))))
+    (list
+      (funcall bad "no refutation" "lsn: no refutation" (with-case (bl/make-Case "lsn" "fault" (source-file) "a" "aa" "" nil)))
+      (funcall term "empty refutation" ": empty" "")
+      (funcall term "blank refutation" ": empty" " \n  ")
+      (funcall bad "no controls" "no controls" (list (lsn-fault "lsn" (lsn-term))))
+      (funcall bad "no faults" "no faults" nil)
+      (funcall bad "repeated id" "case ids used twice: ts" (with-case (lsn-fault "ts" (lsn-term))))
+      (funcall id "") (funcall id "./lsn") (funcall id "../lsn") (funcall id "a/b") (funcall id "LSN") (funcall id "-lsn") (funcall id "lsn ")
+      (funcall bad "id of the clean tree" "reserved case id: clean" (with-case (lsn-fault "clean" (lsn-term))))
+      (funcall bad "edit without a change" "the edit changes nothing" (with-case (one "lsn" "fault" "a" "a" (lsn-claim) (lsn-term))))
+      (funcall bad "unknown kind" "unknown kind equivalent" (with-case (one "lsn" "equivalent" "a" "aa" (lsn-claim) (lsn-term))))
+      (funcall bad "edit of another file" "not a source of this proof" (with-case (bl/make-Case "lsn" "fault" "lib/db/ssi.aln" "a" "aa" "" (list (cons (lsn-claim) (lsn-term))))))
+      (funcall bad "unknown claim" "not a claim of the proof file" (with-case (one "lsn" "fault" "a" "aa" "no_such_claim" (lsn-term))))
+      (funcall bad "claim that only a masked fault refutes" (cat "claims that no fault refutes: " (lsn-claim)) (with-case (one "lsn" "masked" "a" "aa" (lsn-claim) (lsn-term))))
+      (funcall bad "one claim twice" "refutes twice" (with-case (bl/make-Case "lsn" "fault" (source-file) "a" "aa" "" (list (cons (lsn-claim) (lsn-term)) (cons (lsn-claim) (ts-term))))))
+      (funcall bad "control with a refutation of its own" "must reuse the refutation of a fault" (cons (one "own" "control" "e" "ee" (lsn-claim) "exact claim.elim (by decide)") (good-list)))
+      (funcall bad "control that ends in another step" "must end in a decide step"
+        (cons (one "own" "control" "e" "ee" (lsn-claim) "simp at claim") (with-case (lsn-fault "lsn" "simp at claim"))))
+      (funcall term "helper in a refutation" "forbidden Lean text: def" "exact h\n  def fix (n : Int) : Prop := False")
+      (funcall term "sorry" "forbidden Lean text: sorry" "exact sorry")
+      (funcall term "sorryAx" "forbidden Lean text: sorryAx" "exact sorryAx _ true")
+      (funcall term "native_decide" "forbidden Lean text: native_decide" "revert claim; native_decide")
+      (funcall term "option" "forbidden Lean text: set_option" "set_option maxRecDepth 9 in decide")
+      (funcall term "word behind a digit" "forbidden Lean text: 1axiom" "exact id 1axiom x : False")
+      (funcall term "macro" "forbidden Lean text: macro_rules" "skip macro_rules")
+      (funcall term "comment" "forbidden Lean text: --" "decide -- decide")
+      (funcall term "gate names" "forbidden Lean text: gate_claim_x" "exact gate_claim_x")
+      (funcall term "unindented line" "unindented Lean line" "exact h\nx"))))
+
+;; Proof files that must be refused beside a good fault list: text put after the committed claims.
+(def- bad-proofs ((hand str)) -> (list Bad)
+  (let ((add (lambda ((name str) (want str) (txt str)) -> Bad (make-Bad name want (cat hand "\n" txt "\n") (good-list))))
+        (root "db_pitr_record_past_target_p"))
+    (list
+      (funcall add "definition of an extracted name" (cat "rebinds extracted or prelude names: " root) (cat "def " root " (a b c : AVal) : AVal := aTrue"))
+      (funcall add "dotted definition of an extracted name" (cat "rebinds extracted or prelude names: " root) (cat "def DbPitrTargetProofs." root " (a b c : AVal) : AVal := aTrue"))
+      (funcall add "abbreviation of an extracted name" (cat "rebinds extracted or prelude names: " root) (cat "abbrev " root " := 1"))
+      (funcall add "private definition of a prelude name" "rebinds extracted or prelude names: aTrue" "private def aTrue : AVal := AVal.nil")
+      (funcall add "notation" "forbidden Lean in the proof file: notation" (cat "notation \"" root "\" => 1"))
+      (funcall add "local macro" "forbidden Lean in the proof file: local" "local macro \"aTrue\" : term => `(AVal.nil)")
+      (funcall add "axiom" "forbidden Lean in the proof file: axiom" "axiom cheat : False")
+      (funcall add "definition behind a comment" (cat "rebinds extracted or prelude names: " root) (cat "/- -/ def DbPitrTargetProofs." root " (a b c : AVal) : AVal := aTrue"))
+      (funcall add "definition behind an attribute" "rebinds extracted or prelude names: aTrue" "@[simp] def aTrue : AVal := AVal.nil")
+      (funcall add "another attribute" "forbidden Lean in the proof file: @[" "@[inline] def other : AVal := AVal.nil")
+      (funcall add "definition behind two modifiers" "rebinds extracted or prelude names: aTrue" "private noncomputable def aTrue : AVal := AVal.nil")
+      (funcall add "definition behind another command" "rebinds extracted or prelude names: aTrue" "def one : Nat := 1 def aTrue : AVal := AVal.nil")
+      (funcall add "name on the next line" "rebinds extracted or prelude names: aTrue" "def\n  aTrue : AVal := AVal.nil")
+      (funcall add "partial definition" "forbidden Lean in the proof file: partial" "/- -/ partial def loop (n : Nat) : Nat := loop n")
+      (funcall add "notation behind a comment" "forbidden Lean in the proof file: local notation" (cat "/- -/ local notation \"" root "\" => 1"))
+      (funcall add "macro behind a comment" "forbidden Lean in the proof file: local macro_rules" "/- /- -/ -/ local macro_rules | `(aTrue) => `(AVal.nil)")
+      (funcall add "notation behind a comment that seems to stay open" "forbidden Lean in the proof file: notation" "/--/ -/ notation \"aTrue\" => 1")
+      (funcall add "notation behind a string" "forbidden Lean in the proof file: notation" "def quote : String := \"/-\" notation \"aTrue\" => 1")
+      (funcall add "limit behind a comment" "forbidden Lean in the proof file: set_option maxHeartbeats" "/- -/ set_option maxHeartbeats 999999")
+      (funcall add "option inside a proof" "forbidden Lean in the proof file: set_option maxRecDepth" "private theorem slow : True := by set_option maxRecDepth 9999 in trivial")
+      (funcall add "renamed import" "forbidden Lean in the proof file: renaming" "open AlienPrelude renaming aFalse -> aTrue")
+      (funcall add "command" "forbidden Lean in the proof file: #" "/- -/ #check 1")
+      (funcall add "name used twice" "declares twice: fix" "def fix (n : Int) : Prop := False")
+      (funcall add "indented theorem" "not declared at the start of a line: sneaky" "  theorem sneaky : True := trivial")
+      (funcall add "theorem behind an attribute" "sneaky" "@[simp] theorem sneaky : True := trivial")
+      (funcall add "second theorem on a line" "sneaky" "private theorem one : True := trivial theorem sneaky : True := trivial")
+      (funcall add "claim that no fault refutes" "claims that no fault refutes: extra" "theorem extra : True := trivial"))))
+
+;; Check that each pair is refused and that one complaint gives the expected reason.
+(def- refuse ((bs (list Bad)) (block str) (pre (list str)) (n i64)) -> i64 !io
+  (if (null bs) n
+    (let* ((b (car bs)) (errs (string-join (bl/static-errors (Bad-hand b) block pre (list (source-file)) (Bad-cases b)) "; ")))
+      (refuse (cdr bs) block pre (fx+ n (check (cat "refused: " (Bad-name b)) (s/contains errs (Bad-want b)) (cat "`" (Bad-want b) "` not in: " (s/trunc errs 400 "..."))))))))
+
+;; Malformed forms of a fault list: not one of them may be dropped silently.
+(def- malformed () -> i64 !io
+  (let ((r (bl/read-cases (parse-lisp "(fault \"a\" \"f\" \"x\" \"y\" \"\")\n(fault a \"f\" \"x\" \"y\" \"\" ((\"t\" \"p\")))\n(fault \"b\" \"f\" \"x\" \"y\" \"\" ((\"t\")))\n(fault \"c\" \"f\" \"x\" \"y\" \"\" ((\"t\" \"p\")))") nil nil)))
+    (check "malformed forms are reported" (and (fx= (len (car r)) 1) (fx= (len (cdr r)) 3)) (string-join (cdr r) "; "))))
+
+;; ---- Part 2: equal programs, slices and native runs ----
+
+;; Edits of one source, and the case that must be reported as making a program that is there already.
+(def- same-case ((name str) (edits (list (pair str str))) (want str)) -> i64 (!io !try)
+  (let* ((text ";; Text.\n(def f ((a i64) (b i64)) -> bool\n  (fx> a b)) ; Tail.\n")
+         (got (string-join (bl/same-results (edit-cases edits 0 nil) (put (map) (source-file) text) (map) nil) "; ")))
+    (check (cat "equal programs: " name) (equal got want) (cat "`" got "`, want `" want "`"))))
+;; Cases e0, e1 and so on.
+(def- edit-cases ((edits (list (pair str str))) (i i64) (acc (list bl/Case))) -> (list bl/Case)
+  (if (null edits) (reverse acc)
+    (edit-cases (cdr edits) (fx+ i 1) (cons (one (cat "e" (str i)) "fault" (car (car edits)) (cdr (car edits)) (lsn-claim) (lsn-term)) acc))))
+(def- same-programs () -> i64 (!io !try)
+  (let ((ge (cons "(fx> a b)" "(fx>= a b)")))
+    (+ (same-case "two edits that differ" (list ge (cons "(fx> a b)" "(fx< a b)")) "")
+       (same-case "same edit twice" (list ge ge) "e1: makes the same program as e0")
+       (same-case "same edit with a shorter anchor" (list ge (cons "fx>" "fx>=")) "e1: makes the same program as e0")
+       (same-case "same edit with overlapping anchors" (list (cons "fx> a" "fx>= a") ge (cons "-> bool\n  (fx>" "-> bool\n  (fx>=")) "e1: makes the same program as e0; e2: makes the same program as e0")
+       (same-case "same edit in another layout" (list ge (cons "(fx> a b)" "(fx>=  a ; x\n b)")) "e1: makes the same program as e0")
+       (same-case "edit of a comment" (list (cons "Text." "Test.") ge) "e0: makes the same program as the shipped source")
+       (same-case "edit that does not apply" (list (cons "(fx> b a)" "(fx>= b a)") ge) ""))))
+
+;; A slice that must fail with a reason, or succeed for "".
+(def- slice-case ((name str) (text str) (want str)) -> i64 !io
+  (let ((r (bs/slice-roots (parse-lisp text) (list "m.a/f" "m.a/g") nil)))
+    (check name (if (equal want "") (car r) (and (not (car r)) (s/contains (cdr r) want))) (cdr r))))
+(def- slices () -> i64 !io
+  (let ((g "(def- g ((x i64)) -> i64 (f x))"))
+    (+ (slice-case "slice of two definitions" (cat "(module m.a (export f) (def f ((x i64)) -> i64 x) " g ")") "")
+       (slice-case "root defined twice" (cat "(module m.a (export f) (def f ((x i64)) -> i64 x) (def f ((x i64)) -> i64 1) " g ")") "m.a/f (2)")
+       (slice-case "root defined again inside a function" (cat "(module m.a (def f ((x i64)) -> i64 x) " g " (def h () -> i64 (progn (def f ((x i64)) -> i64 1) 2)))") "m.a/f (2)")
+       (slice-case "module defined twice" (cat "(module m.a (def f ((x i64)) -> i64 x) " g ") (module m.a (def f ((x i64)) -> i64 1))") "m.a/f (2)")
+       (slice-case "root of another module" (cat "(module m.a " g ") (module m.b (def f ((x i64)) -> i64 x))") "m.a/f (0)"))))
+
+;; Outcome of one test that ended with a status and output, where a pass prints `PASS t` and the result 0.
+(def- one-test () -> (list bj/Native) (list (bj/make-Native "t.aln" nil (list "PASS t" "0"))))
+(def- outcome ((name str) (rc i64) (out str) (err str) (want str)) -> i64 !io
+  (let ((got (bj/native-outcome (one-test) "c" (bj/index-results (list (vec "c/t.aln" rc out err 0)) (map)) "pass")))
+    (check name (s/starts-with got want) got)))
+(def- outcomes () -> i64 !io
+  (+ (outcome "native test passes" 0 "PASS t\n0\n" "" "pass")
+     (outcome "native test passes after a build report" 0 "Built x (1 B) in 1 ms\nPASS t\n0\n" "" "pass")
+     (outcome "native test passes with another result" 0 "PASS t\n4\n" "" "INVALID")
+     (outcome "native test passes without its result" 0 "PASS t\n" "" "INVALID")
+     (outcome "native test prints only its result" 0 "0\n" "" "INVALID")
+     (outcome "native test passes after a failure" 0 "FAIL: x\nPASS t\n0\n" "" "INVALID")
+     (outcome "native test says it did not pass" 0 "FAIL: no PASS t here\n0\n" "" "INVALID")
+     (outcome "native test passes with an error" 0 "PASS t\n0\n" "LispError: FAIL: x\n" "INVALID")
+     (outcome "native test passes twice" 0 "PASS t\n0\nPASS t\n0\n" "" "INVALID")
+     (outcome "native test fails without a report" 1 "PASS t\n0\n" "" "INVALID")
+     (outcome "native test reports a caller" 1 "" "LispError: FAIL: x\n" "caller")
+     (outcome "native test reports the guard only" 1 "" "LispError: FAIL: direct: x\n" "direct")
+     (outcome "native test reports both" 1 "FAIL: direct: x\nFAIL: y\n" "" "caller")
+     (outcome "native test does not compile" 1 "" "error: unbound variable FAIL\n" "INVALID")
+     (outcome "native test crashes after a report" 139 "FAIL: x\n" "" "INVALID")
+     (outcome "native test times out" 124 "" "" "INVALID")
+     (outcome "native test ends without a verdict" 0 "" "" "INVALID")
+     (check "errors are found in headers, not in goals"
+       (equal (bj/error-sites (list "P.lean:7:2: error: unsolved goals" "ee : errors.isEmpty = true" "P.lean:9:4: warning: x" "P.lean:8:1: error(lean.x): y" "Q.lean:1:0: error: z" "error: w") "P.lean" nil)
+              (list "7:2" "8:1" "elsewhere" "elsewhere")) "other sites")
+     (check "native test that never ran" (s/starts-with (bj/native-outcome (one-test) "c" (map) "pass") "INVALID") "accepted")))
+
+;; ---- Part 3: past the text checks ----
+
+;; Replace the text of the needle in the generated block. Stands in for a fault in the source and a fresh extraction.
+(def- edit-block ((block str) (c bl/Case)) -> (pair bool str)
+  (if (s/contains block (bl/Case-needle c)) (cons t (s/replace-all block (bl/Case-needle c) (bl/Case-repl c))) (cons nil "no such text in the block")))
+
+;; An attack and the start of the verdict it must get.
+(struct Attack (want str) (case bl/Case))
+;; Comparisons of the extracted function with their edits.
+(def- lsn-test () -> str "(aFxGt __xal_var_end_45_lsn __xal_var_tlsn)")
+(def- lsn-wrong () -> str "(aFxGe __xal_var_end_45_lsn __xal_var_tlsn)")
+(def- lsn-same () -> str "(aFxLt __xal_var_tlsn __xal_var_end_45_lsn)")
+(def- lsn-other () -> str "(if aTruth (aFxEq __xal_var_end_45_lsn (AVal.int 77)) then (aFxGt (AVal.int 77) __xal_var_tlsn) else (aFxGt __xal_var_end_45_lsn __xal_var_tlsn))")
+(def- ts-test () -> str "(aFxGt __xal_var_commit_45_ts __xal_var_tts)")
+(def- ts-wrong () -> str "(aFxGt __xal_var_end_45_lsn __xal_var_tts)")
+
+;; Attacks with two real faults and a real control.
+(def- attacks () -> (list Attack)
+  (let* ((at (lambda ((want str) (id str) (kind str) (from str) (to str) (claim str) (term str)) -> Attack (make-Attack want (one id kind from to claim term))))
+         (two (lambda ((want str) (id str) (term1 str) (term2 str)) -> Attack
+                (make-Attack want (bl/make-Case id "fault" (source-file) (lsn-test) (lsn-wrong) "" (list (cons (lsn-claim) term1) (cons (ts-claim) term2)))))))
+    (list
+      (funcall at "none" "real-lsn" "fault" (lsn-test) (lsn-wrong) (lsn-claim) (lsn-term))
+      (funcall at "none" "real-ts" "fault" (ts-test) (ts-wrong) (ts-claim) (ts-term))
+      (funcall at "held" "real-control" "control" (lsn-test) (lsn-same) (lsn-claim) (lsn-term))
+      (funcall at "SURVIVED" "same-behavior" "fault" (lsn-test) (lsn-same) (lsn-claim) (lsn-term))
+      (funcall at "INVALID refutation" "same-behavior-other-proof" "fault" (lsn-test) (lsn-other) (lsn-claim) (lsn-term))
+      (funcall at "NOT SHOWN TRUE" "fault-as-control" "control" (lsn-test) (lsn-wrong) (lsn-claim) (lsn-term))
+      (funcall at "NOT SHOWN TRUE" "control-without-proof" "control" (lsn-test) (lsn-other) (lsn-claim) (lsn-term))
+      (funcall at "INVALID the refutation failed elsewhere" "control-fails-early" "control" (lsn-test) (lsn-same) (lsn-claim)
+        "have g := claim 5 5 0 (by decide) (by decide) (by decide)\n  revert g; decide")
+      (funcall at "INVALID the proofs failed, but not for" "other-claim" "fault" (ts-test) (ts-wrong) (lsn-claim) (lsn-term))
+      (funcall at "INVALID refutation" "empty-term" "fault" (lsn-test) (lsn-wrong) (lsn-claim) "")
+      (funcall at "INVALID refutation" "sorry-term" "fault" (lsn-test) (lsn-wrong) (lsn-claim) "exact sorry")
+      (funcall at "INVALID" "step-limit" "fault" "end DbPitrTargetProofs\n" "end DbPitrTargetProofs\nset_option maxRecDepth 40\n" (lsn-claim) (lsn-term))
+      (funcall at "INVALID the edit does not change" "no-change" "fault" (lsn-test) (lsn-test) (lsn-claim) (lsn-term))
+      (funcall at "INVALID no such text" "no-match" "fault" "no such text" "x" (lsn-claim) (lsn-term))
+      (funcall two "INVALID" "own-axiom" (cat (lsn-term) "\n\naxiom cheat : False\n") "exact cheat.elim")
+      (funcall two "INVALID" "own-claim" (cat (lsn-term) "\n\nprivate def gate_claim_ts_target_stops_after_target : Prop := False\n") "exact claim"))))
+(def- attack-cases ((xs (list Attack)) (acc (list bl/Case))) -> (list bl/Case)
+  (if (null xs) (reverse acc) (attack-cases (cdr xs) (cons (Attack-case (car xs)) acc))))
+;; Check every verdict.
+(def- verdicts ((xs (list Attack)) (vs (map str str)) (n i64)) -> i64 !io
+  (if (null xs) n
+    (let* ((id (bl/Case-id (Attack-case (car xs)))) (v (get-or vs id "no verdict")) (want (Attack-want (car xs))))
+      (verdicts (cdr xs) vs (fx+ n (check (cat "judged " want ": " id) (s/starts-with v want) v))))))
+
+;; Judge the cases against a proof text in a directory of its own.
+(def- judge ((text str) (cs (list bl/Case)) (lean str) (jobs i64) (dir str)) -> (pair str (map str str)) (!io !fs !exec !actors !try)
+  (let ((block (bj/block-of text)))
+    (bj/judge (bj/make-Proof "attack" "DbPitrTargetProofs" text cs nil) lean jobs dir
+      (lambda ((c bl/Case) (d str)) -> (pair bool str) (edit-block block c)))))
+;; A clean tree that must fail for a reason: the committed proof file with text in place of the support mark.
+(def- bad-tree ((name str) (want str) (text str) (add str) (lean str) (tmp str)) -> i64 (!io !fs !exec !actors !try)
+  (let ((r (judge (s/replace-all text "-- BEGIN SUPPORT\n" add) nil lean 1 (sh/path-join tmp (s/replace-all name " " "-")))))
+    (check (cat "clean tree refused: " name) (s/contains (car r) want) (cat "verdict: " (car r)))))
+
+;; Part 3 in a scratch directory.
+(def- live ((text str) (lean str) (jobs i64) (tmp str)) -> i64 (!io !fs !exec !actors !try)
+  (let ((r (judge text (attack-cases (attacks) nil) lean jobs (sh/path-join tmp "attacks"))))
+    (+ (check "clean tree of the real proof" (equal (car r) "") (car r))
+       (verdicts (attacks) (cdr r) 0)
+       (bad-tree "theorem that the scan misses" "sneaky is not in the scanned list" text "  theorem sneaky : True := trivial\n-- BEGIN SUPPORT\n" lean tmp)
+       (bad-tree "false premise on every theorem" "is not the committed one" text "variable (h0 : False)\ninclude h0\n-- BEGIN SUPPORT\n" lean tmp)
+       (bad-tree "word that changes meaning after the statements are read" "is not the committed one" text
+         "-- BEGIN SUPPORT\nlocal macro_rules | `(aTrue) => `(aBool true)\n" lean tmp)
+       (bad-tree "definition of a prelude name" "aCdr rebinds a name of the extraction or a prelude" text "/- -/ @[inline] def aCdr (a : AVal) : AVal := a\n-- BEGIN SUPPORT\n" lean tmp)
+       (bad-tree "nested definition of an extracted name" "rebinds a name of the extraction or a prelude" text
+         "def Other.db_pitr_record_past_target_p (_ _ _ : AVal) : AVal := aTrue\n-- BEGIN SUPPORT\n" lean tmp)
+       (bad-tree "new notation" "extends the syntax" text "/- -/ local notation \"aOther\" => aTrue\n-- BEGIN SUPPORT\n" lean tmp)
+       (bad-tree "statement that binds an extracted name" "sneaky binds the extracted or prelude name aTrue" text
+         "-- BEGIN SUPPORT\ntheorem sneaky (aTrue : AVal) : aTrue = aTrue := rfl\n" lean tmp))))
+
+;; Entry point: exit status 1 when an attack succeeds or a real fault is not killed.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((text (read-file (proof-file))) (hand (bj/hand-of text)) (block (bj/block-of text)) (args (cdr (sys-argv)))
+         (pre (list (read-file "bench/verify/AlienPrelude.lean") (read-file "bench/verify/AlienTypedPrelude.lean")))
+         (jobs (or (and (pairp args) (equal (car args) "--jobs") (pairp (cdr args)) (s/parse-pos-int (cadr args))) 4))
+         (env (or (sh/getenv "LEAN_BIN") "")) (lean (if (equal env "") (or (sh/find-lean) "") env)) (own (bl/static-errors hand block pre (list (source-file)) (good-list)))
+         (n (+ (check "good list and proof file accepted" (null own) (string-join own "; ")) (malformed)
+               (check "refused: header that names a moved test" (equal (string-join (bl/missing-files "tests/db/ssi_test.aln, tests/db/gone_test.aln.") "; ") "the proof file names missing files: tests/db/gone_test.aln") "accepted")
+               (refuse (bad-lists hand) block pre 0) (refuse (bad-proofs hand) block pre 0)
+               (same-programs) (slices) (outcomes)))
+         (m (if (equal lean "") (check "lean is present" nil "not found") (sh/with-temp-dir "bound-gate-test" (lambda ((dir str)) -> i64 (live text lean jobs dir))))))
+    (if (fx= (fx+ n m) 0) (progn (print "bound_gate_test: every attack refused") 0) (progn (print-err (cat "bound_gate_test: " (str (fx+ n m)) " failed")) 1))))

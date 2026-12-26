@@ -1,0 +1,170 @@
+;;; tests/mvc/mvc_guard_boundary_test.aln -- Local redirects, session nonces and the changeset gate at their boundaries.
+;;; Companion of bench/verify/mvc/MvcGuardProofs.lean, which proves these rules over the extracted production code. This
+;;; suite drives the callers: the Location header of mvc.controller/redirect-to and redirect-with-flash, the cookie
+;;; that mvc.session/session-cookie-seal builds from a nonce, and the gate every repository write asks. The write
+;;; paths themselves are covered in tests/mvc/mvc_write_gate_acr_test.aln.
+;;; A failure marked `direct:` comes from calling the rule itself, not from a caller.
+;;; main returns 42 on success. The expected results come from the rules written here, not from the code under test.
+(import result :as res)
+(import crypto :as crypto)
+(import mvc.changeset :as chg)
+(import mvc.core :as core)
+(import mvc.controller :as c)
+(import mvc.session :as s)
+(import mvc.types :as mt)
+(import web.mw :as mw)
+(import web.types :as w)
+(import mvc_test_kit :only (check err-p must ok rep))
+
+;; ---------------------------------------------------------------------------
+;; 1. Redirects
+;; ---------------------------------------------------------------------------
+
+;; Location header of a redirect response, or "" when it is missing.
+(def- location ((r mt/MvcResp)) -> str
+  (let ((h (assoc "Location" (w/webresp-headers (mt/mvcresp-web r))))) (if (null h) "" (cdr h))))
+
+;; True when every byte of s from i on is printable, not DEL and not a backslash.
+(def- clean-from ((s str) (i i64)) -> bool
+  (cond ((fx>= i (len s)) t)
+        ((or (fx< (byte s i) 32) (fx= (byte s i) 127) (fx= (byte s i) 92)) nil)
+        (t (clean-from s (fx+ i 1)))))
+
+;; The rule: 1 to 4096 clean bytes, a leading slash and no second slash next to it.
+(def- allowed-p ((s str)) -> bool
+  (and (fx> (len s) 0) (fx< (len s) 4097) (string-eq-at s 0 "/") (not (and (fx> (len s) 1) (string-eq-at s 0 "//")))
+       (clean-from s 0)))
+
+;; s without the tabs and newlines a browser drops, and with each backslash read as a slash.
+(def- browser-view ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (browser-view s (fx+ i 1) (if (or (fx= b 9) (fx= b 10) (fx= b 13)) sb (strbuf-push-byte! sb (if (fx= b 92) 47 b)))))))
+
+;; Check one requested target through both helpers: the header is the target when allowed and "/" otherwise, and what
+;; the browser reads always starts with exactly one slash.
+(def- target ((label str) (s str)) -> i64
+  (let* ((want (if (allowed-p s) s "/")) (got (location (c/redirect-to s)))
+         (flash (location (c/redirect-with-flash s (mt/FlashNotice "n")))) (view (browser-view got 0 (strbuf-new 16))))
+    (progn
+      (check (cat "redirect " label ": Location is " got) (equal got want))
+      (check (cat "redirect with flash " label) (equal flash want))
+      (check (cat "redirect " label " leaves the site") (and (string-eq-at view 0 "/") (not (string-eq-at view 0 "//"))))
+      1)))
+
+;; Every pair of bytes after the leading slash.
+(def- pairs ((n i64) (acc i64)) -> i64
+  (if (fx>= n 65536) acc
+    (pairs (fx+ n 1)
+      (fx+ acc (target (cat "pair " (str n)) (cat "/" (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255))))))))
+
+;; Every byte value alone, as the first byte, and at the end of a longer path.
+(def- bytes-anywhere ((b i64) (acc i64)) -> i64
+  (if (fx> b 255) acc
+    (let ((x (bytes-byte b)))
+      (bytes-anywhere (fx+ b 1)
+        (fx+ acc (fx+ (target (cat "byte " (str b)) x)
+                   (fx+ (target (cat "first byte " (str b)) (cat x "/evil.test"))
+                     (target (cat "last byte " (str b)) (cat "/account/home?x=1" x)))))))))
+
+;; Known open redirect forms and the longest accepted path.
+(def- named () -> i64
+  (count-targets
+    (list "" "/" "//" "//evil.test" "///evil.test" "/\\evil.test" "\\/evil.test" "\\\\evil.test" "/\t/evil.test" "/\n/evil.test"
+          "/\r\n/evil.test" "\t//evil.test" " //evil.test" "/ /evil.test" "http://evil.test" "https:evil.test" "HTTPS://evil.test"
+          "javascript:alert(1)" "data:text/html,x" "evil.test" "@evil.test" "/@evil.test" "/.evil.test" "/..//evil.test"
+          "/%2f%2fevil.test" "/%5cevil.test" "/a//b" "/a?next=//evil.test" "/a#//evil.test" "/a\r\nSet-Cookie: x=1"
+          (cat "/" (bytes-byte 0) "/evil.test") (cat "/" (bytes-byte 194) (bytes-byte 160) "/evil.test")
+          (cat "/" (rep "a" 4094)) (cat "/" (rep "a" 4095)) (cat "/" (rep "a" 4096)) (cat "/" (rep "a" 4094) "\n"))
+    0))
+(def- count-targets ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (count-targets (cdr xs) (fx+ n (target (car xs) (car xs))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Nonces, read back from the sealed cookie
+;; ---------------------------------------------------------------------------
+
+;; Big-endian bytes of n in width w.
+(def- big-endian ((n i64) (w i64) (acc str)) -> str
+  (if (fx<= w 0) acc (big-endian (fx/ n 256) (fx- w 1) (cat (bytes-byte (fxmod n 256)) acc))))
+
+;; Cookie settings with a fixed test key.
+(def- cookie-cfg () -> mw/CookieCfg
+  (let ((keys (ok (s/session-derive-keys "test-only master key 0123456789abcdef" "db-1" "k1"))))
+    (mw/make-cookiecfg "session" "k1" (put (map) "k1" (s/sessionkeys-cookie-aead-key keys)) "example.test" t 60 "Lax")))
+
+;; The 12 nonce bytes a sealed cookie carries in front of its ciphertext.
+(def- nonce-in-cookie ((cc mw/CookieCfg) (nonce str)) -> str
+  (let* ((sd (mt/make-sessiondata "AAAAAAAAAAAAAAAAAAAAAA" 0 0 2000 (mt/FlashNone) t))
+         (ck (ok (s/session-cookie-seal cc nonce sd 1000)))
+         (from (fx+ (string-find ck "=k1." 0) 4)) (to (string-find ck ";" 0)))
+    (sub (ok (crypto/base64url-nopad-decode (sub ck from to))) 0 12)))
+
+;; Boundary values of each field, valid ones first; the last two are out of range.
+(def- epochs () -> (list i64) (list 0 1 255 256 65536 16777216 2147483647 -1 2147483648))
+(def- slots () -> (list i64) (list 0 1 255 256 65535 -1 65536))
+(def- seqs () -> (list i64) (list 0 1 255 256 65536 16777216 4294967295 4294967296 1099511627775 -1 1099511627776))
+
+;; Allocate every combination, compare each nonce with its big-endian fields, and require all of them to differ.
+(def- nonces ((cc mw/CookieCfg) (es (list i64)) (ws (list i64)) (qs (list i64)) (seen (map str bool)) (bad i64)) -> (pair i64 i64)
+  (cond
+    ((null es) (cons (len seen) bad))
+    ((null ws) (nonces cc (cdr es) (slots) (seqs) seen bad))
+    ((null qs) (nonces cc es (cdr ws) (seqs) seen bad))
+    (t
+     (let* ((e (car es)) (w (car ws)) (q (car qs)) (r (s/mvc-nonce-encode e w q))
+            (fits (and (fx>= e 0) (fx< e 2147483648) (fx>= w 0) (fx< w 65536) (fx>= q 0) (fx< q 1099511627776)))
+            (label (cat "direct: nonce " (str e) "/" (str w) "/" (str q))))
+       (if (not fits)
+         (progn (check (cat label " refused") (err-p r)) (nonces cc es ws (cdr qs) seen (fx+ bad 1)))
+         (let ((n (nonce-in-cookie cc (must label r))))
+           (check (cat label " layout") (equal n (big-endian e 4 (big-endian w 2 (big-endian q 6 "")))))
+           (check (cat label " repeats an earlier nonce") (not (has seen n)))
+           (nonces cc es ws (cdr qs) (put seen n t) bad)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Changeset gate
+;; ---------------------------------------------------------------------------
+
+;; Gate verdict for every model, kind of changeset, kind of write and error state, against the rule in one line.
+(def- gate ((tag sym) (kind sym) (op sym) (bad bool)) -> i64
+  (let* ((cs0 (chg/cs-new tag kind 1 "row")) (cs (if bad (chg/cs-add-error cs0 "title" "required" "can't be blank") cs0))
+         (kinds (if (eq op 'upsert) (list 'create 'update) (list op)))
+         (want (and (not bad) (eq tag 'post) (member op (list 'create 'update 'upsert)) (member kind kinds)))
+         (got (chg/cs-write-refusal cs 'post op)))
+    (progn
+      (check (cat "direct: gate " (str tag) " " (str kind) " " (str op) (if bad " with an error" "")) (if want (null got) (not (null got))))
+      (check "direct: gate message is not empty" (or (null got) (fx> (len got) 0)))
+      1)))
+(def- gates ((tags (list sym)) (acc i64)) -> i64
+  (if (null tags) acc (gates (cdr tags) (gate-kinds (car tags) (list 'create 'update 'delete) acc))))
+(def- gate-kinds ((tag sym) (kinds (list sym)) (acc i64)) -> i64
+  (if (null kinds) acc (gate-kinds tag (cdr kinds) (gate-ops tag (car kinds) (list 'create 'update 'upsert 'delete) acc))))
+(def- gate-ops ((tag sym) (kind sym) (ops (list sym)) (acc i64)) -> i64
+  (if (null ops) acc
+    (gate-ops tag kind (cdr ops) (fx+ acc (fx+ (gate tag kind (car ops) nil) (gate tag kind (car ops) t))))))
+
+;; Errors stay in order and are never cleared by a later one.
+(def- errors-kept () -> bool
+  (let* ((c0 (chg/cs-for-create 'post "row")) (c1 (chg/cs-add-error c0 "a" "x" "first")) (c2 (chg/cs-add-error c1 "a" "y" "second")) (c3 (chg/cs-add-error c2 "a" "z" "third"))
+         (c4 (chg/cs-add-error c3 "a" "w" "fourth")))
+    (and (check "direct: new changeset valid" (chg/cs-valid-p c0))
+         (check "direct: errors keep order" (and (equal (chg/cs-errors-for c2 "a") (list "first" "second")) (equal (chg/cs-errors-for c3 "a") (list "first" "second" "third"))
+           (equal (chg/cs-errors-for c4 "a") (list "first" "second" "third" "fourth"))))
+         (check "direct: errors keep the changeset invalid" (not (or (chg/cs-valid-p c2) (core/changeset-valid c1) (core/changeset-valid c2))))
+         (check "direct: a changeset built from errors is invalid" (built-from 3 nil))
+         (check "direct: errors keep model, kind and data"
+           (and (eq (chg/cs-model-tag c2) 'post) (eq (chg/cs-op-kind c2) 'create) (equal (chg/cs-data c2) "row"))))))
+
+;; Changesets built from es and from up to n more errors hold just those and are valid only without any.
+(def- built-from ((n i64) (es (list core/FieldErr))) -> bool
+  (let ((cs (core/changeset-new 'post 'create 0 "row" es)))
+    (and (eq (core/changeset-valid cs) (null es)) (equal (core/changeset-errors cs) es)
+         (or (fx= n 0) (built-from (fx- n 1) (cons (core/make-fielderr "a" "x" (str n)) es))))))
+
+;; Entry point: 42 when every check passes and the number of cases is the expected one.
+(def main () -> i64
+  (let ((r (fx+ (named) (fx+ (bytes-anywhere 0 0) (pairs 0 0)))) (n (nonces (cookie-cfg) (epochs) (slots) (seqs) (map) 0)) (g (gates (list 'post 'comment) 0)))
+    (if (and (check (cat "redirect cases " (str r)) (fx= r 66340)) (check (cat "nonce cases " (str n)) (equal n (cons 315 378)))
+             (check (cat "gate cases " (str g)) (fx= g 48)) (errors-kept))
+      42 0)))

@@ -1,0 +1,42 @@
+;; regress: modes=o1,o2
+;; fd-munmap while another actor copies out of the mapping: the unmap is refused (-16) until the copy ends, so no copy
+;; ever faults or sees another file, and the unmap then succeeds exactly once. Rounds go on until an unmap was refused, so
+;; the last value of the result shows that a copy and an unmap did meet.
+
+(def rep ((s str) (n i64)) -> str (if (fx<= n 0) s (rep (cat s s) (fx- n 1))))
+
+;; Copy the whole mapping n times; count the copies with the right length and last byte.
+(def copies ((h i64) (sz i64) (n i64) (good i64)) -> i64 !fs-ro
+  (if (fx<= n 0) good
+    (let ((v (fd-mmap-read-u8 h 0 sz))) (copies h sz (fx- n 1) (if (and (fx= (len v) sz) (fx= (at v (fx- sz 1)) 120)) (fx+ good 1) good)))))
+
+;; Report after one whole copy, read until the unmap wins, then report how reading ended (stopped: the read said that the
+;; mapping is gone) and the bad copies.
+(def reader ((to pid) (h i64) (sz i64)) (!actors !fs-ro !try)
+  (let ((first (copies h sz 1 0)))
+    (send to 'ready)
+    (send to (reads h sz first 0))))
+(def reads ((h i64) (sz i64) (good i64) (bad i64)) -> list (!fs-ro !try)
+  (let ((r (xa-try (lambda () (copies h sz 1 0)))))
+    (cond ((eq (at r 0) 'err) (list (if (equal (at r 1) "File I/O error\n") 'stopped (at r 1)) (fx> good 0) bad))
+          ((equal (at r 1) 1) (reads h sz (fx+ good 1) bad))
+          (t (reads h sz good (fx+ bad 1))))))
+
+;; Unmap until it succeeds: whether an attempt was refused because a copy was running, whether none failed otherwise, and
+;; whether a second unmap fails.
+(def unmap ((h i64) (busy i64) (other i64)) -> list !fs-ro
+  (let ((rc (fd-munmap h)))
+    (cond ((fx= rc 0) (list (fx> busy 0) (fx= other 0) (fx< (fd-munmap h) 0))) ((fx= rc -16) (unmap h (fx+ busy 1) other)) (t (unmap h busy (fx+ other 1))))))
+
+;; Distinct outcomes of at least 80 rounds, with whether an unmap was ever refused. It gives up after 4000 rounds.
+(def rounds ((path str) (sz i64) (n i64) (met bool) (acc list)) -> list (!fs !fs-ro !actors !try)
+  (if (or (and met (fx>= n 80)) (fx>= n 4000)) (list acc met)
+    (let* ((fd (fd-open path 0 0)) (h (fd-mmap-ro fd sz 0)) (_c (fd-close fd)) (_p (spawn reader (list (self) h sz)))
+           (_r (recv)) (_w (recv-timeout (fx+ 1 (fxmod n 9)))) (u (unmap h 0 0)) (r (recv)) (one (list (cdr u) r)))
+      (rounds path sz (fx+ n 1) (or met (car u)) (if (or (null acc) (not (equal (car acc) one))) (cons one acc) acc)))))
+
+(def main () (!fs !fs-ro !actors !try !io)
+  (let* ((path (cat "/tmp/alien_mmap_race_" (str (sys-time-ns)))) (body (rep "0123456789abcdex" 20)) (_w (write-file path body))
+         (r (rounds path (len body) 0 nil nil)))
+    (sys-unlink path)
+    r))

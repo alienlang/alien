@@ -43,6 +43,19 @@ make test-mvc
 
 ### Formal Verification (`make verify-mvc`)
 
+Two proof files cover shipped code. Their Lean definitions are extracted from `lib/mvc`, and the target fails when the extraction is stale or when a planted production fault survives:
+
+- [`MvcGuardProofs.lean`](../bench/verify/mvc/MvcGuardProofs.lean) (14 claims):
+  - Every target that `redirect-to`, `redirect-with-flash` or the OIDC login accepts keeps the browser on the current site, including `//host`, backslash, control-character and scheme tricks.
+  - Distinct `(boot-epoch, worker-slot, seal-seq)` allocations give distinct 12-byte nonces, and out-of-range fields give an error.
+  - A repository write needs a valid changeset for the same model and operation. A recorded error blocks every write, also in a changeset that a generated builder makes in one step.
+  - [`mvc_w8_oidc_acr_test.aln`](../tests/mvc/mvc_w8_oidc_acr_test.aln) logs in with hostile `return_to` targets, so the login flow cannot skip the check unnoticed.
+- [`SyncCursorProofs.lean`](../bench/verify/mvc/SyncCursorProofs.lean) (15 claims): the client applies only the next delta of its channel and generation, asks for a snapshot after a gap, never installs an older one, and stays revoked until it is reauthorized. The AlienPic clients call `sync-cursor-advance`. In this repository only tests call the other two entry points, `sync-cursor-apply-snapshot` and `sync-cursor-reauthorize`.
+
+Not covered: allowlisted external redirects, the nonce allocator, wire parsing and the server broker.
+
+The older file is a model written by hand. It does not check the shipped code.
+
 [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean) proves **143 public Lean 4.36.0 theorems** (Init core only; `0` `sorry`, `0` `admit`, `0` custom axioms) over **eight abstract executable state-transition models**.
 
 These models are abstract rather than extracted Alien code; escaping, decoding, authentication, atomic DB commits, and broker mailbox serialization are explicit boundary assumptions complemented by the live unit, adversarial, and crash-injection test suites:

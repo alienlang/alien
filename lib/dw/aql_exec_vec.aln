@@ -63,9 +63,7 @@
     (and (not (null rng))
          (let ((zs (c/dwstripe-zones st)) (kc (vec-ref rng 0)))
            (and (fx>= kc 0) (fx< kc (pvec-len zs))
-                (match (pvec-ref zs kc)
-                  ((c/IntZone mn mx nn _ _) (or (fx= nn 0) (fx> mn (vec-ref rng 2)) (fx< mx (vec-ref rng 1))))
-                  (_ nil))))))
+                (not (c/dw-zone-may-match (pvec-ref zs kc) (c/ZmBetween) (s/DwValI64 (vec-ref rng 1)) (s/DwValI64 (vec-ref rng 2))))))))
 
   ;; Collect surviving work items, keeping the key range out of the residual row predicate.
   (def- collect-work-lp ((sc s/DwSchema) (sts (pvec c/DwStripe)) (pred (? p/DwPred))

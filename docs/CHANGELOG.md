@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Proved 77 claims about decision rules of the [database](db.md), the [web framework](mvc.md), the [data warehouse](dw.md)
+  and the compiler's capability check, over code extracted from the shipped sources. They cover in-doubt transactions,
+  replica quorums, log frames, page slots, recovery targets, serializable isolation, redirects, session nonces,
+  repository writes, sync cursors and stripe pruning. `make verify` plants 130 faults in those sources, and Lean refutes
+  the claims for every one. It also fails when a caller stops asking a proved rule.
+
 - Optimized AArch64 string, HTML-scan, and vector data runtime kernels (`src/air/rt/xa_air_rt_w1_data_str.aln`,
   `src/air/rt/xa_air_rt_core_str.aln`): frameless nursery bump + 16B/64B NEON & 8B SWAR `string-downcase`,
   overlap-safe NEON `rt_w1d_u8_move`, lowered NEON thresholds in `rt_b_vec_make`/`rt_w1d_blit2d_rows`, NEON

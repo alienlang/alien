@@ -1,7 +1,7 @@
 ;;; Typed controllers, response helpers and the authoritative MVC request pipeline.
 (module mvc.controller
   (export defcontroller respond-to render-page render-page-status render-json render-status render-repo-err
-    mvc-safe-local-redirect-p redirect-to redirect-with-flash redirect-external-allowlisted
+    mvc-safe-local-redirect-p mvc-local-redirect-target redirect-to redirect-with-flash redirect-external-allowlisted
     mvc__negotiate mvc__vary-accept MvcDispatchCfg make-mvcdispatchcfg mvcdispatchcfg-session
     PreVerified preverified-subject preverified-session mvc-pre-verify-bearer mvc-pre-verify-session
     mvc-pre-verify-rate-session mvc-pre-verified-drop-auth
@@ -42,10 +42,14 @@
       (and (fx>= n 1) (fx<= n 4096) (fx= (byte s 0) 47)
            (or (fx= n 1) (not (fx= (byte s 1) 47))) (location-bytes-p s 1))))
 
+  ;; The path to redirect to for a caller-supplied s: s itself when it stays on this site, else "/".
+  (def mvc-local-redirect-target ((s str)) -> str
+    (if (mvc-safe-local-redirect-p s) s "/"))
+
   (def- redirect ((s str) (flash mvc/Flash)) -> mvc/MvcResp
     (mvc/make-mvcresp (wt/resp-with-header (wt/resp-empty 303) "Location" s) nil flash))
   (def redirect-with-flash ((s str) (flash mvc/Flash)) -> mvc/MvcResp
-    (redirect (if (mvc-safe-local-redirect-p s) s "/") flash))
+    (redirect (mvc-local-redirect-target s) flash))
   (def redirect-to ((s str)) -> mvc/MvcResp
     (redirect-with-flash s (mvc/FlashNone)))
 

@@ -1,0 +1,73 @@
+;; regress: modes=o1,o2,gc64k
+;; A message is a copy: the receiver's value survives the collection, reuse and unmapping of the sender's heap, and
+;; equals an independently built value for every message kind. Containers nest 256 deep and no deeper; a list spine is
+;; one level however long it is.
+
+(struct Pt (x f64) (y f64))
+
+(def build-list ((i i64) (n i64) (acc list)) -> list
+  (if (fx>= i n) acc (build-list (fx+ i 1) n (cons (list i (cat "e" (str i))) acc))))
+
+(def build-map ((i i64) (n i64) (m map)) -> map
+  (if (fx>= i n) m (build-map (fx+ i 1) n (put (put m i (cat "v" (str i))) (cat "k" (str i)) (list i i)))))
+
+(def rep ((s str) (n i64)) -> str (if (fx<= n 0) s (rep (cat s s) (fx- n 1))))
+
+;; x inside n nested one-element vectors.
+(def nest (x (n i64)) (if (fx<= n 0) x (nest (vec x) (fx- n 1))))
+
+;; One value of every sendable kind, built from n so that nothing is a shared constant. Strings of 4096 bytes and more
+;; travel as reference-counted blocks instead of bytes.
+(def payload ((n i64)) -> vec !net
+  (let ((s (rep (cat "ab" (str n)) 10)) (f (f64 n)))
+    (vec nil t (* n -1) (fx+ n 1152921504606840000) (* n 1000000000000000000000) (* n -1000000000000000000000)
+         "" (str n) (sub s 0 4095) (sub s 0 4096) (cat s s s s) (sym (cat "s" (str n))) (make-pid 0 n)
+         (cons n (cons (str n) 'tail)) (build-list 0 300 nil) (build-map 0 80 (map)) (* 0.1 f) (- 0.0 f)
+         (make-Pt (* 1.5 f) (* -2.5 f)) (vec n (list n) (vec (str n) (list (cat s "x"))))
+         (i64-vec-make 40 (* n 3)) (f64-vec-make 40 (* 0.5 f)) (i32-vec-make 40 n) (u8-vec-make 40 (mod n 256))
+         (f32-vec-make 40 (* 0.25 f)) (nest (str n) 254))))
+
+;; Overwrite the caller's heap several times.
+(def churn ((k i64) (acc list)) -> i64
+  (if (fx<= k 0) (len acc)
+    (churn (fx- k 1) (if (fx= (fxmod k 500) 0) nil (cons (vec k (cat "junk" (str k)) (list k k k)) acc)))))
+
+;; Positions where the received value differs from a fresh copy.
+(def diffs ((a vec) (b vec) (i i64) (acc list)) -> list
+  (if (fx>= i (len a)) (reverse acc)
+    (diffs a b (fx+ i 1) (if (equal (at a i) (at b i)) acc (cons i acc)))))
+
+;; Child to parent: the child's whole heap is unmapped when it exits.
+(def sender ((to pid) (n i64)) (!actors !net) (send to (payload n)))
+
+;; Parent to child: the child checks its copy after the parent has collected and overwritten its own heap.
+(def receiver ((to pid) (n i64)) (!actors !net)
+  (let* ((m (recv)) (_go (recv)))
+    (send to (diffs m (payload n) 0 nil))))
+
+;; Pass one message on, then exit and give up every block the message shares.
+(def relay ((to pid)) !actors (send to (recv)))
+
+;; Forwarded through a dead actor: large strings are shared with it, not copied, until it exits.
+(def from-relay ((n i64)) -> list (!actors !net)
+  (let* ((p (spawn relay (list (self)))) (_m (monitor p)) (_s (send p (payload n))) (msg (recv)) (down (recv))
+         (left (churn 60000 nil)))
+    (if (and (eq (car down) 'down) (fx< left 500)) (diffs msg (payload n) 0 nil) (list 'no-exit-notice))))
+
+;; A nested value sent to this actor: t when it arrives intact, 'refused when the send refuses the value, else the error.
+(def echo-depth ((n i64)) -> any (!actors !try)
+  (let ((r (xa-try (lambda () (send (self) (nest 7 n))))))
+    (cond ((eq (at r 0) 'ok) (equal (recv) (nest 7 n))) ((equal (at r 1) "Unserializable message value\n") 'refused) (t (at r 1)))))
+
+;; The message of a dead child. It was queued before the exit notice, whatever the timing of the monitor call.
+(def from-dead ((n i64)) -> list (!actors !net)
+  (let* ((p (spawn sender (list (self) n))) (_m (monitor p)) (msg (recv)) (down (recv)) (left (churn 60000 nil)))
+    (if (and (eq (car down) 'down) (fx< left 500)) (diffs msg (payload n) 0 nil) (list 'no-exit-notice))))
+
+(def main () (!actors !net !try)
+  (let* ((d1 (from-dead 7)) (d2 (from-relay 123456))
+         (p (spawn receiver (list (self) 9)))
+         (_s (send p (payload 9)))
+         (_g (send p (churn 60000 nil)))
+         (d3 (recv)))
+    (list d1 d2 d3 (echo-depth 255) (echo-depth 256) (echo-depth 257))))

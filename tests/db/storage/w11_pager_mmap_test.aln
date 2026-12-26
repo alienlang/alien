@@ -152,6 +152,36 @@
          (chk "mmap-detach-falls-back" (and (fx= bad4 0) (fx= srv3 0)))
          (chk "mmap-reopen" (and (fx= bad5 0) (fx= rc 0) (fx= rc2 0))))))
 
+;; Delete keys i, i + step, .. below n, each in a commit of its own.
+(def- thin ((s !i64-vec) (i i64) (n i64) (step i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) s (thin (pg/pager-commit (pg/pager-del s i)) (fx+ i step) n step)))
+
+;; Rounds r .. ROUNDS - 1: delete every 1000th key from `from + r` on, checkpoint, and compare the mapped reads of all keys
+;; with the model. Adds the wrong reads to bad. The last round also compares with the model of the round before it, which
+;; must differ in exactly the keys deleted since, or the comparison sees nothing.
+(def- ROUNDS () -> i64 40)
+(def- header-rounds ((s !i64-vec) (r i64) (from i64) (n i64) (m (map i64 i64)) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= r (ROUNDS)) (i64-vec-set s (pg/pager-ix-scan-n) bad)
+    (let* ((m1 (cdel-model m (fx+ from r) n 1000))
+           ((s1 !i64-vec) (model-bad (mm/pager-mmap-checkpoint (thin s (fx+ from r) n 1000)) 0 n m1 t 0)) (b1 (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+           (last (fx= r (fx- (ROUNDS) 1)))
+           ((s2 !i64-vec) (if last (model-bad s1 0 n m t 0) s1)) (b2 (if last (fx- (i64-vec-ref s2 (pg/pager-ix-scan-n)) (fx/ (fx- n from) 1000)) 0)))
+      (header-rounds s2 (fx+ r 1) from n m1 (fx+ bad (fx+ b1 (if (fx= b2 0) 0 1)))))))
+
+;; The mapped reader remembers the header of every leaf it has checked, under a number that changes with each write and
+;; starts again after 31. Deleting keys of a leaf moves its slots, so a header that outlives the write of its page shows
+;; deleted keys. A commit clears the front of that memory (about 500 pages for one delete), so the deletes are in leaves
+;; far behind it. The number that is too large, 32, is one that readers take for another layout of the memory.
+(def- mmap-header-case ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((n 200000) (from 150000) (m0 (hint-model 1 0 n (map)))
+         ((s0 !i64-vec) (mm/pager-mmap-checkpoint (hint-load (mm/pager-mmap-open dir 16 0) 1 0 n (map))))
+         ((s1 !i64-vec) (served s0 0 n 0)) (srv (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+         ((s2 !i64-vec) (model-bad s1 0 n m0 t 0)) (bad0 (i64-vec-ref s2 (pg/pager-ix-scan-n)))
+         ((s3 !i64-vec) (header-rounds s2 0 from n m0 0)) (bad1 (i64-vec-ref s3 (pg/pager-ix-scan-n))) (np (i64-vec-ref s3 (mm/pager-ix-mmap-pages)))
+         ((s4 !i64-vec) (scan-bad s3 0 300 n 0)) (bad2 (i64-vec-ref s4 (pg/pager-ix-scan-n))) (rc (mm/pager-mmap-close s4)))
+    (and (chk "mmap-serves-remembered-leaves" (and (fx> np 700) (fx>= srv (fx- n 10000)) (fx= bad0 0)))
+         (chk "mmap-forgets-leaves-that-were-written" (and (fx= bad1 0) (fx= bad2 0) (fx= rc 0))))))
+
 ;; Flip one byte of page pid in dir/pager.db (a closed database); true when the write landed.
 (def- flip-page ((dir str) (pid i64)) -> bool (!fs !fs-ro !try)
   (let* ((fd (fd-open (cat dir "/pager.db") 2 0))
@@ -359,6 +389,9 @@
 ;; 4. Driver
 ;; ---------------------------------------------------------------------------
 
+;; Number of cases that passed.
+(def- passed ((xs (list bool)) (n i64)) -> i64 (if (null xs) n (passed (cdr xs) (if (car xs) (fx+ n 1) n))))
+
 ;; Run every case in its own mktemp -d directory (removed afterwards even on exception); 0 when all pass.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (scratch "/tmp/aliendb_w11.XXXXXXXX"))
@@ -371,11 +404,12 @@
                           (h2 (hint-case (cat root "/h2") 2))
                           (h3 (hint-case (cat root "/h3") 3))
                           (mc (mmap-case (cat root "/mm")))
+                          (mh (mmap-header-case (cat root "/mh")))
                           (cc (mmap-crc-case (cat root "/crc")))
                           (c0 (cov-case (cat root "/c0") nil))
                           (c1 (cov-case (cat root "/c1") t))
                           (cr (cov-crash-case (cat root "/cr"))))
-                     (and h0 h1 h2 h3 mc cc c0 c1 cr))))))
+                     (chk "all ten cases ran and passed" (fx= (passed (list h0 h1 h2 h3 mc mh cc c0 c1 cr) 0) 10)))))))
          (_rm (if (fx> (len root) 0) (sys-exec (list "rm" "-rf" "--" root) "") (list 0 "" ""))))
     (cond
       ((not (eq (at tr 0) 'ok)) (error (at tr 1)))

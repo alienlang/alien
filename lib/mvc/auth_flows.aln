@@ -1299,7 +1299,7 @@
   ;; authorization URL.
   (def- oidc-start-flow ((a AuthRt) (ctx mvc/MvcCtx) (p ao/OidcProvider) (link bool) (m (? mf/ChalObs))) -> mvc/MvcResp
       (!io !actors !try !fs-ro)
-    (let* ((id (ao/oidcprovider-id p)) (rt0 (param ctx "return_to")) (rt (if (ctrl/mvc-safe-local-redirect-p rt0) rt0 "/"))
+    (let* ((id (ao/oidcprovider-id p)) (rt (ctrl/mvc-local-redirect-target (param ctx "return_to")))
            (uid (uid-of ctx)) (sd0 (sdata ctx)) (st1 (rand-token)) (no (rand-token)) (ve (rand-token)) (n12 (as/st-rand 12)))
       (cond
         ((or (null st1) (null no) (null ve) (null n12)) (serr 503))
