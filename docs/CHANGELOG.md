@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- `alien --batch <manifest> [--jobs N]`: compile multiple `.aln` programs through one bounded x86-64 Linux worker pool with atomic staging/publication, `fd-fstatat` snapshot verification, and guaranteed cleanup on failure or cancellation.
 - **Faster Zstandard dictionary, page and Huffman decoding, no size growth:** the dictionary sequence loop keeps its three
   FSE states unpacked, single-block frames get a direct 64-byte match arm, and depth-9 four-stream Huffman carries a byte
   cursor and residual shift per lane so the next window load overlaps the fifth lookup.

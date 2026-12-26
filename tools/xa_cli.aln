@@ -107,6 +107,8 @@
           (not (get opts "emit-air-l")))
      (cat (xac-flag-for-key opts "lean-out")
           " is only valid with --lean, --render, --expand-macros, or --emit-air/--emit-air-l (use --bin/--out-elf for executables)"))
+    ((not (null (get opts "jobs")))
+     "--jobs is only valid with --batch")
     ((and (get opts "dry-run") (null (get opts "setup-git-diff")))
      "--dry-run is only valid with --setup-git-diff")
     ((and (get opts "annotate") (null (get opts "render")))
@@ -1096,6 +1098,7 @@
            ((and (get opts0 "json") (equal (get opts0 "error-format") "json"))
             (progn (xac-write-stderr "xa_cli: error: --json cannot be combined with --error-format json\n") 2))
            ((get opts0 "help") (xac-print-help))
+           ((not (null (get opts0 "batch"))) (xac-do-batch opts0 exe self-dir t0))
            ((or (xac-has-alh-ext-p (get opts0 "file")) (xac-has-alh-ext-p (get opts0 "jit-aln")))
             (xac-run-surface-al args opts0 self-dir t0))
            (t

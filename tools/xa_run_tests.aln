@@ -2080,6 +2080,7 @@
       #("p5-diag-macro-link" "p5t4" "tests/compiler/driver/p5_diag_macro_link_test.aln")
       #("p6-warn-zero-waiver-xao-dbg" "p6t4" "tests/compiler/driver/p6_warn_zero_waiver_xao_dbg_test.aln")
       #("p7-alien-link-dbg-parity" "p7t3" "tests/multi_target/lib_objects/p7_alien_link_dbg_parity_test.aln")
+      #("p2f-batch-frontend" "p2fbat" "tests/multi_target/toolchain/p2f_batch_frontend_test.aln")
       #("p7-headroom-warn-unreach" "p7t4" "tests/compiler/driver/p7_headroom_warn_unreach_test.aln")
       #("m8-opt-diff-fuzz" "m8t2" "tests/compiler/codegen/m8_opt_diff_fuzz_test.aln")
       #("m8-irv-parity-wasm" "m8t1" "tests/compiler/codegen/m8_irv_parity_wasm_test.aln")

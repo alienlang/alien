@@ -1,0 +1,301 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/toolchain/p2f_batch_frontend_test.aln -- `alien --batch` pool (Phase 2 design, sub-lane F4):
+;;; 1. Every output is byte-identical to a sequential build at --jobs 1, 4 and 8, at -O2 and the default level.
+;;; 2. Preflight rejects bad flags, manifests and aliases before anything is written.
+;;; 3. Running children never hold more compiler threads than --jobs, and an inherited cap only lowers a share.
+;;; 4. A failed job, or an output changed by someone else mid-batch, leaves that output alone and removes all staging.
+;;; 5. Killing the driver or the supervisor ends every child and removes all staging, even a stopped child that ignores
+;;;    SIGTERM and even when the supervisor dies after the last job was dispatched. Inherited shell options and exported
+;;;    Bash functions do not disturb the pool, and 64 distinct output directories build in one batch.
+;;; Children that must overlap wait on FIFOs, so no check depends on timing.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Prints one check and returns its failure count.
+(def- report ((ok any) (label str) (detail str)) -> i64 !io
+  (print (if ok (cat "[PASS] " label) (cat "[FAIL] " label " -- " detail)))
+  (if ok 0 1))
+
+;; True when `x` contains `y`.
+(def- has-sub ((x str) (y str)) -> bool (s/contains x y))
+
+;; Runs a shell command line and returns `(rc out err)`.
+(def- shx ((cmd str)) !exec (sys-exec (list "/bin/sh" "-c" cmd) ""))
+
+;; True when a shell command line exits 0.
+(def- sh-ok ((cmd str)) -> bool !exec (fx= (nth 0 (shx cmd)) 0))
+
+;; Writes a private text file.
+(def- put-file ((path str) (body str)) (!fs) (bytes-write-file body path 384))
+
+;; A run of `n` filler bytes.
+(def- xs ((n i64) (acc (list str))) -> str (if (fx<= n 0) (bytes-concat acc) (xs (fx- n 1) (cons "x" acc))))
+
+;; Program `i` prints a value that depends on `i`; `fat` adds comment bytes so source sizes (scheduler weights) differ.
+(def- prog ((i i64) (fat i64)) -> str
+  (cat ";; " (xs fat nil) "\n(def- go ((n i64) (a i64)) -> i64 (if (fx<= n 0) a (go (fx- n 1) (fx+ a (fxand n " (str (fx+ i 3)) ")))))\n"
+       "(def xa-cli-main () -> i64 !io (progn (print (cat \"p" (str i) " \" (str (go 1000 0)))) 0))\n"))
+
+;; Writes programs `i..n-1` as `<d>/p<i>.aln` and returns manifest text sending each to `<out>/p<i>`.
+(def- mk-progs ((d str) (out str) (i i64) (n i64) (acc (list str))) -> str (!fs)
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (progn
+      (put-file (cat d "/p" (str i) ".aln") (prog i (fx* i 300)))
+      (mk-progs d out (fx+ i 1) n (cons (cat d "/p" (str i) ".aln\t" out "/p" (str i) "\n") acc)))))
+
+;; True when no private staging directory is left in `d`.
+(def- no-stage ((d str)) -> bool !exec
+  (sh-ok (cat "[ -z \"$(find '" d "' -name '.alien-build.*')\" ]")))
+
+;; Case 1: byte identity against sequential builds, including paths with spaces, quotes and backslashes.
+(def- t-identity ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((d (cat tmp "/id")) (_ (shx (cat "mkdir -p '" d "/seq' '" d "/b'")))
+         (odd "/o'd \\n d$x")
+         (_p (put-file (cat d odd ".aln") (prog 9 10)))
+         (man (cat "# comment line\n\n" (mk-progs d (cat d "/b") 0 6 nil) d odd ".aln\t" d "/b" odd "\n"))
+         (_m (put-file (cat d "/m") man))
+         (seq (shx (cat "cd '" d "' && for f in *.aln; do \"$OLDPWD/build/alien\" -O2 --file \"$f\" --out-elf \"seq/${f%.aln}\" || exit 1; done")))
+         (one (cat "build/alien --batch '" d "/m' -O2 --lib-dir lib --jobs "))
+         (same (cat " >/dev/null && diff -r '" d "/seq' '" d "/b'")))
+    (fx+ (report (and (fx= (nth 0 seq) 0) (sh-ok (cat one "1" same)) (sh-ok (cat one "4" same)) (sh-ok (cat one "8" same)))
+           "batch -O2 outputs are byte-identical to sequential builds at --jobs 1, 4 and 8" (nth 2 seq))
+      (fx+ (report (sh-ok (cat "build/alien --batch '" d "/m' >/dev/null && build/alien --file '" d "/p1.aln' --out-elf '" d "/q' >/dev/null && cmp '" d "/q' '" d "/b/p1' && [ \"$('" d "/q')\" = \"$('" d "/b/p1')\" ]"))
+             "default optimization level matches a single build" "")
+        (report (and (no-stage d) (sh-ok (cat "[ -x '" d "/b/p0' ]"))) "outputs are executable and staging is removed" "")))))
+
+;; One preflight rejection: exit 1, `want` reported (on stdout for `--json`), and no output written.
+(def- rej ((d str) (name str) (man str) (flags str) (want str)) -> i64 (!io !fs !exec)
+  (let* ((_m (put-file (cat d "/m") man))
+         (r (shx (cat "build/alien --batch '" d "/m' " flags))))
+    (report (and (fx= (nth 0 r) 1) (has-sub (cat (nth 1 r) (nth 2 r)) want) (no-stage d) (sh-ok (cat "[ -z \"$(ls -A '" d "/out')\" ]")))
+      (cat "preflight rejects " name) (cat "rc=" (str (nth 0 r)) " err=" (nth 2 r)))))
+
+;; Case 2: flag, manifest and alias rejections; `good` is a valid first line, so a late failure must still write nothing.
+(def- t-reject ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((d (cat tmp "/rej")) (_ (shx (cat "mkdir -p '" d "/out' '" d "/lib'")))
+         (good (mk-progs d (cat d "/out") 0 1 nil))
+         (_a (mk-progs d d 1 3 nil))
+         (_l (shx (cat "ln '" d "/p1.aln' '" d "/hard'; ln -s '" d "/p2.aln' '" d "/soft'; ln -s '" d "/lib' '" d "/liblink'; echo keep >'" d "/keep'; : >'" d "/m'; ln '" d "/m' '" d "/mlink'")))
+         (s (cat d "/p1.aln\t"))
+         (j1 (shx "build/alien --jobs 4 --file x.aln")))
+    (sum-list
+      (list
+        (rej d "--target" good "--target aarch64-linux" "--batch cannot be combined with --target")
+        (rej d "--json" good "--json" "--batch cannot be combined with --json")
+        (rej d "--file" good "--file x.aln" "--batch cannot be combined with --file")
+        (rej d "--jobs 0" good "--jobs 0" "from 1 to 256")
+        (rej d "--jobs 257" good "--jobs 257" "from 1 to 256")
+        (report (and (fx= (nth 0 j1) 1) (has-sub (nth 2 j1) "--jobs is only valid with --batch")) "--jobs needs --batch" (nth 2 j1))
+        (rej d "an empty manifest" "# nothing\n" "" "has no jobs")
+        (rej d "a line without TAB" (cat good "a b\n") "" "line 2: expected")
+        (rej d "a line with two TABs" (cat good "a\tb\tc\n") "" "line 2: expected")
+        (rej d "a missing source" (cat good d "/none.aln\t" d "/out/x\n") "" "input file not found")
+        (rej d "a non-.aln source" (cat good d "/hard\t" d "/out/x\n") "" "must be a .aln file")
+        (rej d "a missing output directory" (cat good s d "/nodir/x\n") "" "output directory not found")
+        (rej d "a duplicate output" (cat good s d "/out/../out/p0\n") "" "duplicate output")
+        (rej d "a source file as output" (cat good s d "/out/x.aln\n") "" "must not be an Alien source")
+        (rej d "a symlinked output" (cat good s d "/soft\n") "" "symlink")
+        (rej d "a hard link to another input as output" (cat good s d "/out/x\n" d "/p2.aln\t" d "/hard\n") "" "same file as a batch input")
+        (rej d "an output inside --lib-dir" (cat good s d "/lib/x\n") (cat "--lib-dir '" d "/lib'") "inside --lib-dir")
+        (rej d "any output under --lib-dir /" good "--lib-dir /" "inside --lib-dir /")
+        (rej d "a missing --lib-dir" good (cat "--lib-dir '" d "/no-lib'") "--lib-dir is not an existing directory")
+        (rej d "an empty --lib-dir" good "--lib-dir ''" "--lib-dir is invalid")
+        (rej d "a symlinked --lib-dir" good (cat "--lib-dir '" d "/liblink'") "refusing symlinked --lib-dir")
+        (rej d "missing/../keep" (cat good s d "/missing/../keep\n") "" "output directory not found")
+        (rej d "keep/ with a trailing slash" (cat good s d "/keep/\n") "" "must not end with /")
+        (report (sh-ok (cat "[ \"$(cat '" d "/keep')\" = keep ]")) "missing/../keep and keep/ never overwrite keep" "")
+        (rej d "the manifest as output" (cat good s d "/m\n") "" "same file as the batch manifest")
+        (report (sh-ok (cat "[ \"$(tail -n 1 '" d "/m')\" = \"$(printf '%s\\t%s' '" d "/p1.aln' '" d "/m')\" ]")) "a manifest named as output survives" "")
+        (rej d "a hard link to the manifest as output" (cat good s d "/mlink\n") "" "same file as the batch manifest")
+        (report (sh-ok (cat "cmp '" d "/m' '" d "/mlink'")) "a manifest hard-linked to an output survives" "")
+        (rej d "a directory as output" (cat good s d "/lib\n") "" "is a directory"))
+      0)))
+
+;; Sums a list of failure counts.
+(def- sum-list ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))
+
+;; Fake sibling compiler. It logs `+k` / `-k` for its thread share, records its process group (the supervisor's pid) and an
+;; inherited stdlib cache, and copies the source to the output. FIFOs hold it: it reports `k` on `$D/ready` and then reads `$D/go` until the controller closes it. For the
+;; program printing p0, `$D/meddle` overwrites `$D/out/p0` and `$D/swap` replaces it with an identical copy; `$D/stuck`
+;; leaves an unremovable directory in the staging area. `$D/stubborn` makes it ignore SIGTERM and stop itself after it
+;; reports ready. Sources containing FAILME fail.
+(def- fake-cc () -> str
+  "#!/bin/sh
+while [ $# -gt 0 ]; do case $1 in --aln-file-arg) s=$2;; --out-elf) o=$2;; esac; shift; done
+k=$ALIEN_POOL_MAX_WORKERS
+[ ! -e \"$D/stubborn\" ] || trap '' TERM
+echo \"+$k\" >>\"$D/log\"
+read -r _ _ _ _ g _ </proc/self/stat; echo \"$g\" >\"$D/pgid\"
+[ -z \"$ALIEN_STDLIB_CACHE\" ] || echo \"$ALIEN_STDLIB_CACHE\" >>\"$D/cache\"
+[ ! -p \"$D/ready\" ] || echo \"$k\" >\"$D/ready\"
+[ ! -e \"$D/stubborn\" ] || kill -STOP $$
+[ ! -p \"$D/go\" ] || read -r _ 2>/dev/null <\"$D/go\"
+if grep -q '\"p0 ' \"$s\"; then
+  [ ! -e \"$D/meddle\" ] || echo other >\"$D/out/p0\"
+  [ ! -e \"$D/swap\" ] || { cp -p \"$D/out/p0\" \"$D/copy\" && mv \"$D/copy\" \"$D/out/p0\"; }
+  [ ! -e \"$D/stuck\" ] || { mkdir -p \"$o.d/x\" && chmod 0 \"$o.d\"; }
+fi
+echo \"-$k\" >>\"$D/log\"
+if grep -q FAILME \"$s\"; then echo \"boom $o\" >&2; exit 3; fi
+cp \"$s\" \"$o\"; chmod 755 \"$o\"
+")
+
+;; Shell text that makes the FIFOs and opens them. Closing descriptor 4 everywhere releases every held child.
+(def- fifos () -> str
+  "rm -f \"$D/log\" \"$D/ready\" \"$D/go\"; mkfifo \"$D/ready\" \"$D/go\"; exec 3<>\"$D/ready\" 4<>\"$D/go\"; ")
+
+;; Shell text that starts `cmd` with its children held, leaves the driver's pid in `$p`, and waits until they hold `$J` threads.
+(def- held ((cmd str)) -> str
+  (cat cmd " >/dev/null 3>&- 4>&- & p=$!; n=0; while [ $n -lt $J ]; do read -r k <&3; n=$((n+k)); done; "))
+
+;; Runs shell text with `$D` and `$J` set, failing instead of hanging if a handshake never completes.
+(def- run-held ((d str) (j str) (text str)) !exec
+  (sys-exec (list "/usr/bin/env" (cat "D=" d) (cat "J=" j) "timeout" "60" "/bin/sh" "-c" text) ""))
+
+;; awk program: exit 0 when the running sum of logged thread counts peaks at exactly `j` and ends at 0.
+(def- budget-awk () -> str
+  "{ n += $1; if (n > m) m = n } END { exit !(NR > 0 && n == 0 && m == j) }")
+
+;; Runs the batch at `--jobs j`, releasing the children once they hold all `j` threads, and checks the logged peak.
+(def- budget-ok ((d str) (run str) (j str)) -> bool !exec
+  (fx= 0 (nth 0 (run-held d j
+    (cat (fifos) (held (cat run j)) "rm -f \"$D/go\"; exec 4>&-; wait $p && awk -v j=$J '" (budget-awk) "' \"$D/log\"")))))
+
+;; Runs the shell command `kil` while the children are held, and requires the driver to exit as `want`. No child is released
+;; unless `kil` writes a line to descriptor 4, which releases one.
+;; Descriptor 5 is a pipe that the supervisor and all children inherit, so `grep` returns only when every one of them has
+;; exited and all cleanup is over.
+(def- kill-ok ((d str) (cmd str) (j str) (kil str) (want str)) -> bool !exec
+  (and (fx= 0 (nth 0 (run-held d j
+         (cat (fifos) "{ " (held (cat cmd " 5>&1 2>/dev/null")) kil " wait $p; [ $? -eq " want " ] || echo bad; } | { ! grep .; }"))))
+       (sh-ok (cat "[ \"$(ls -A '" d "/out')\" = p0 ] && [ \"$(cat '" d "/out/p0')\" = keep ]"))))
+
+;; Case 3: thread budgets, and the environment that children see.
+(def- t-budget ((d str) (run str)) -> i64 (!io !fs !exec)
+  (let* ((b1 (budget-ok d run "1")) (b5 (budget-ok d run "5")) (b8 (budget-ok d run "8"))
+         (cap (and (budget-ok d (cat "ALIEN_POOL_MAX_WORKERS=1 " run) "8") (sh-ok (cat "! grep -q '[2-9]' '" d "/log'"))))
+         (rc (shx (cat "rm -f '" d "/ready' '" d "/go'; ALIEN_STDLIB_CACHE='" d "/sc' " run "4")))
+         (sc (and (has-sub (nth 1 rc) "Batch: 12/12 built") (sh-ok (cat "[ ! -e '" d "/cache' ] && [ ! -e '" d "/sc' ]")))))
+    (sum-list
+      (list (report (and b1 b5 b8) "running children fill and never exceed --jobs 1, 5 and 8 threads" (cat (str b1) (str b5) (str b8)))
+            (report cap "an inherited ALIEN_POOL_MAX_WORKERS only lowers each share" "")
+            (report sc "an inherited ALIEN_STDLIB_CACHE never reaches a child" (cat (nth 1 rc) (nth 2 rc))))
+      0)))
+
+;; Runs a batch after shell setup `pre` and checks that p0 alone is refused as changed and still satisfies `keep`.
+(def- meddle-ok ((d str) (run str) (pre str) (keep str)) -> bool !exec
+  (let* ((_ (shx (cat "cd '" d "' && " pre))) (r (shx (cat run "4"))))
+    (and (fx= (nth 0 r) 1) (has-sub (nth 1 r) "Batch: 11/12 built") (has-sub (nth 2 r) "output changed since preflight")
+         (sh-ok (cat "cd '" d "' && " keep)))))
+
+;; Case 4: a failed job, outside changes to an output, and staging that cannot be removed.
+(def- t-fail ((d str) (run str)) -> i64 (!io !fs !exec)
+  (let* ((p3 (read-file (cat d "/p3.aln")))
+         (_f (shx (cat "echo ';; FAILME' >>'" d "/p3.aln'; echo keep >'" d "/out/p3'; rm -f '" d "/out/p5'")))
+         (rf (shx (cat "timeout 120 env SHELLOPTS=errexit:noexec " run "4")))
+         (f-ok (and (fx= (nth 0 rf) 1) (has-sub (nth 1 rf) "Batch: 11/12 built") (has-sub (nth 2 rf) "boom")
+                    (has-sub (nth 2 rf) (cat "compile failed (exit 3): " d "/p3.aln"))
+                    (sh-ok (cat "[ \"$(cat '" d "/out/p3')\" = keep ] && cmp '" d "/p5.aln' '" d "/out/p5'"))))
+         (_r (put-file (cat d "/p3.aln") p3))
+         (m1 (meddle-ok d run "touch meddle" "[ \"$(cat out/p0)\" = other ]"))
+         (m2 (meddle-ok d run "rm -f out/p0" "[ \"$(cat out/p0)\" = other ]"))
+         (m3 (meddle-ok d run "rm -f meddle; touch swap; echo same >out/p0" "[ \"$(cat out/p0)\" = same ]"))
+         (st (and (no-stage d) (sh-ok (cat "rm -f '" d "/swap'; [ \"$(ls -A '" d "/out' | wc -l)\" -eq 12 ]"))))
+         (root (sh-ok "[ \"$(id -u)\" = 0 ]"))
+         (rs (if root (list 1 "" "") (shx (cat "touch '" d "/stuck'; " run "4"))))
+         (s-ok (and (fx= (nth 0 rs) 1) (has-sub (nth 1 rs) "Batch: 12/12 built") (has-sub (nth 2 rs) "could not remove staging directory: ") (not (no-stage d))))
+         (_c (shx (cat "rm -f '" d "/stuck'; chmod -R u+rwx '" d "/out'; rm -rf '" d "/out'; mkdir '" d "/out'"))))
+    (sum-list
+      (list (report f-ok "a failed job keeps its old output and the rest publish, also under inherited shell options" (cat (str (nth 0 rf)) (nth 1 rf) (nth 2 rf)))
+            (report m1 "an existing output changed mid-batch is not replaced" "")
+            (report m2 "an output created mid-batch is not replaced" "")
+            (report m3 "an output replaced mid-batch by an identical copy is not replaced" "")
+            (report st "no hidden or extra file remains beside the outputs" "")
+            (if root (progn (print "[SKIP] staging removal failure: root ignores directory modes") 0)
+              (report s-ok "a staging directory that cannot be removed is reported and fails the batch" (cat (nth 1 rs) (nth 2 rs)))))
+      0)))
+
+;; True when one batch builds into 64 distinct output directories and leaves no staging in any of them.
+(def- many-ok ((d str)) -> bool !exec
+  (and (sh-ok (cat "cd '" d "' && mkdir many && i=0 && : >mm; while [ $i -lt 64 ]; do mkdir \"many/d$i\"; "
+                   "printf 'p0.aln\\tmany/d%s/x\\n' \"$i\" >>mm; i=$((i+1)); done; "
+                   "timeout 120 env D='" d "' ./bin/alien --batch mm --no-macro-cache --jobs 8 >many.log && "
+                   "grep -q 'Batch: 64/64 built' many.log && [ $(find many -name x | wc -l) -eq 64 ]"))
+       (no-stage d)))
+
+;; Cases 3 to 5 with the fake compiler beside a copied CLI, which must also be refused as an output.
+(def- t-pool ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((d (cat tmp "/pool"))
+         (_ (shx (cat "mkdir -p '" d "/bin' '" d "/out' && cp build/alien '" d "/bin/alien' && ln '" d "/bin/alien' '" d "/cli'")))
+         (_c (put-file (cat d "/bin/alien-compiler") (fake-cc)))
+         (_x (shx (cat "chmod 755 '" d "/bin/alien-compiler'")))
+         (_m (put-file (cat d "/m") (mk-progs d (cat d "/out") 0 12 nil)))
+         (run (cat "env D='" d "' '" d "/bin/alien' --batch '" d "/m' --no-macro-cache --jobs "))
+         (_e (put-file (cat d "/me") (cat d "/p0.aln\t" d "/bin/alien\n")))
+         (_h (put-file (cat d "/mh") (cat d "/p0.aln\t" d "/cli\n")))
+         (e1 (shx (cat "'" d "/bin/alien' --batch '" d "/me'"))) (e2 (shx (cat "'" d "/bin/alien' --batch '" d "/mh'")))
+         (self "same file as the running alien executable")
+         (e-ok (and (has-sub (nth 2 e1) self) (has-sub (nth 2 e2) self) (sh-ok (cat "cmp build/alien '" d "/bin/alien' && cmp build/alien '" d "/cli'"))))
+         (fb (t-budget d run)) (ff (t-fail d run))
+         (_k (shx (cat "echo keep >'" d "/out/p0'")))
+         (_m3 (put-file (cat d "/m3") (mk-progs d (cat d "/out") 0 3 nil)))
+         (run3 (cat "env D='" d "' '" d "/bin/alien' --batch '" d "/m3' --no-macro-cache --jobs "))
+         (k9 (kill-ok d (cat run "4") "4" "kill -KILL $p;" "137")) (k15 (kill-ok d (cat run "4") "4" "kill -TERM $p;" "143"))
+         (ks (kill-ok d (cat run "4") "4" "kill -KILL $(cat $D/pgid); echo >&4;" "1"))
+         (kl (kill-ok d (cat "ALIEN_POOL_MAX_WORKERS=1 " run3 "8") "3" "kill -KILL $(cat $D/pgid);" "1"))
+         (_s (shx (cat "touch '" d "/stubborn'")))
+         (kb (kill-ok d (cat run "4") "4" "kill -KILL $p;" "137"))
+         (_n (shx (cat "rm -f '" d "/stubborn' '" d "/ready' '" d "/go'")))
+         (bf (shx (cat "timeout 120 env 'BASH_FUNC_kill%%=() { return 1; }' 'BASH_FUNC_read%%=() { return 1; }' " run "4")))
+         (bf-ok (and (fx= (nth 0 bf) 0) (has-sub (nth 1 bf) "Batch: 12/12 built") (no-stage d)))
+         (many (many-ok d))
+         (_v (shx (cat "mkdir -p '" d "/lib'; echo 1 >'" d "/VERSION'")))
+         (_mp (put-file (cat d "/mp") (cat d "/p0.aln\t" d "/lib/x\n")))
+         (rp (shx (cat "'" d "/bin/alien' --batch '" d "/mp'")))
+         (pkg-ok (and (fx= (nth 0 rp) 1) (has-sub (nth 2 rp) "inside --lib-dir") (no-stage d) (sh-ok (cat "[ ! -e '" d "/lib/x' ]"))))
+         (_mu (put-file (cat d "/mu") (cat d "/p0.aln\t" d "/um_out\n")))
+         (ru1 (shx (cat "umask 0200; build/alien --batch '" d "/mu'")))
+         (ru2 (shx (cat "rm -f '" d "/um_out'; umask 0400; build/alien --batch '" d "/mu'")))
+         (um-ok (and (fx= (nth 0 ru1) 0) (fx= (nth 0 ru2) 0) (no-stage d))))
+    (sum-list
+      (list fb ff
+            (report e-ok "the running alien executable is refused as output, directly and by hard link" (cat (nth 2 e1) (nth 2 e2)))
+            (report (and k9 k15) "killing the driver ends every child, publishes nothing and removes all staging" (cat (str k9) (str k15)))
+            (report ks "killing the supervisor ends every child, publishes nothing, removes all staging and fails the batch" "")
+            (report kl "killing the supervisor after the last job was dispatched publishes nothing and fails the batch" "")
+            (report kb "killing the driver also ends stopped children that ignore SIGTERM" "")
+            (report bf-ok "exported BASH_FUNC_kill and BASH_FUNC_read functions do not disturb the pool" (cat (nth 1 bf) (nth 2 bf)))
+            (report many "one batch builds into 64 distinct output directories" "")
+            (report pkg-ok "a packaged <prefix>/lib refuses outputs when no --lib-dir was given" (nth 2 rp))
+            (report um-ok "restrictive umask 0200/0400 does not break the supervisor FIFO" (cat (nth 2 ru1) (nth 2 ru2))))
+      0)))
+
+;; Case 6: a rerun over thousands of existing outputs, whose names together exceed any argument-list limit, still reaches
+;; the alias check on its last line.
+(def- mk-rerun ((d str) (pad str) (i i64) (acc (list str))) -> str !fs
+  (if (fx<= i 0)
+    (bytes-concat acc)
+    (let ((o (cat d "/" pad (str i))))
+      (put-file o "old")
+      (mk-rerun d pad (fx- i 1) (cons (cat d "/p0.aln\t" o "\n") acc)))))
+
+;; Runs case 6.
+(def- t-rerun ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((a (cat tmp "/big")) (d (cat a "/" (xs 200 nil) "/" (xs 200 nil))) (_ (shx (cat "mkdir -p '" d "'")))
+         (_p (put-file (cat d "/p0.aln") (prog 0 0)))
+         (_l (shx (cat "cd '" d "' && cp p0.aln p1.aln && ln p1.aln hard")))
+         (_m (put-file (cat a "/m") (cat (mk-rerun d (xs 200 nil) 4000 nil) d "/p1.aln\t" d "/x\n" d "/p0.aln\t" d "/hard\n")))
+         (r (shx (cat "build/alien --batch '" a "/m'"))))
+    (report (and (fx= (nth 0 r) 1) (has-sub (nth 2 r) (cat "same file as a batch input: " d "/hard")) (no-stage a))
+      "preflight handles 4,000 existing outputs (2.4 MB of names) in one process" (nth 2 r))))
+
+;; Runs every case in one private temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "alien-p2f"
+    (lambda ((tmp str)) -> i64
+      (let ((bad (sum-list (list (t-identity tmp) (t-reject tmp) (t-pool tmp) (t-rerun tmp)) 0)))
+        (print (if (fx= bad 0) "[PASS] p2f batch frontend" (cat "[FAIL] p2f batch frontend: " (str bad) " failed")))
+        (if (fx= bad 0) 0 1)))))
