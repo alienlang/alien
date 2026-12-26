@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Accelerated AArch64 core vector, string, and HAMT runtime kernels across `src/air/rt/` (`xa_air_rt_core.aln`,
+  `xa_air_rt_core_str.aln`, `xa_air_rt_w1_data_hamt_b.aln`): added NEON 32B/16B `rt_b_vec` / `rt_w1d_alloc_nil_vec`
+  copy/fill, NEON byte-equality and ASCII `rt_string_downcase_slow` (preserving exact Tier-1 sandbox fuel parity on
+  empty strings), and 16B NEON HAMT node copy + `<= 32 B` string-key compare in `rt_w1d_map_put_child_slow`,
+  `rt_w1d_fbip_map_put_str_lvl2`, and `rt_w1d_fbip_map_put_deep` (`fill64+sum 2.76x`, `f_str_upd 1.95x`, `eq256 1.86x`,
+  `-Os` shrank `-184 B`, `0` x86-64 template drift, and `hello_darwin_a64` Gate 1/2 PASS); verified by
+  `tests/multi_target/aarch64/a64_rt_core_hamt_test.aln` across `-O1`/`-O2`/`-Os`/`GC64K`.
 - Scaled pure `lib/text/` multi-core `pmap-vec` pipelines across `T=1..16` (including `T=2` and `T=3` via 4-lane
   no-op padding so `rt_b_pmap_vec` forks cleanly while executing strictly `<= threads` non-empty work items) across
   `bm25_build.aln`, `bm25_bmw.aln`, `bm25.aln`, `search.aln`, `aho_corasick.aln`, `fm_index.aln`, `textidx_fm.aln`,

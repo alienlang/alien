@@ -243,27 +243,27 @@ The opt-in [`lib/macros.aln`](#11-standard-pure-macro-library-libmacrosaln-15-ma
 
 These **12** 1-token defaults are statically specialized when operand types are known (eliminating dispatch overhead and enabling guarded [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) reuse on `!T` unique handles) and fall back to dynamic dispatch on `any`.
 
-- **[`len`](../src/air/rt/xa_air_rt_core_str.aln#L395):**
+- **[`len`](../src/air/rt/xa_air_rt_core_str.aln#L453):**
   - **Signature:** `(len x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Length / count of `str`, `vec`, `struct`, `data`, `map`, `slice`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list` (`nil` -> `0`).
-- **[`at`](../src/air/rt/xa_air_rt_core_str.aln#L400):**
+- **[`at`](../src/air/rt/xa_air_rt_core_str.aln#L458):**
   - **Signature:** `(at coll idx)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Indexed element read on `str` (byte code), `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec`, `tuple`, and `str`. On `(tuple T1 ... TN)` with a constant integer index `k` (including negative `k`), types the result as `Tk` and rejects out-of-bounds indices at compile time. Statically rejected on `(pvec T)` (use `pvec-ref` or `pvec-get-or`).
-- **[`put`](../src/air/rt/xa_air_rt_core_str.aln#L409):**
+- **[`put`](../src/air/rt/xa_air_rt_core_str.aln#L467):**
   - **Signature:** `(put coll k v)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Functional update returning a new collection for `map`, `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On `(tuple T1 ... TN)` with a constant integer index `k`, checks `v` against `Tk`, rejects out-of-bounds indices statically, and preserves the tuple type. On an affine unique `!T` handle, can use guarded in-place [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) reuse. Statically rejected on `(pvec T)` (use `pvec-set`).
-- **[`str`](../src/air/rt/xa_air_rt_core_str.aln#L266):**
+- **[`str`](../src/air/rt/xa_air_rt_core_str.aln#L317):**
   - **Signature:** `(str x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Convert `str` (identity), `i64`/BigInt, `f64` (shortest Ryu decimal), `sym` (raw unescaped name), `slice`, or any compound value (`format-sexp`) to string.
-- **[`sym`](../src/air/rt/xa_air_rt_core_str.aln#L263):**
+- **[`sym`](../src/air/rt/xa_air_rt_core_str.aln#L314):**
   - **Signature:** `(sym x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Intern `sym` (identity), `str`, or `slice` into a symbol (ASCII-only lowercase folding).
-- **[`int`](../src/air/rt/xa_air_rt_core_str.aln#L288):**
+- **[`int`](../src/air/rt/xa_air_rt_core_str.aln#L339):**
   - **Signature:** `(int x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Convert `i64`/BigInt (identity), `f64` (`f64->int`), or `str` (lenient integer parse) to exact integer.
@@ -287,7 +287,7 @@ These **12** 1-token defaults are statically specialized when operand types are 
   - **Signature:** `(has m key)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`.
-- **[`del`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L316):**
+- **[`del`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L486):**
   - **Signature:** `(del m key)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Functional HAMT key removal (in-place FBIP on `!map`).
@@ -416,7 +416,7 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
   - **Signature:** `(string-length s)`
   - **Cap:** `pure`
   - **Description:** Byte length of string `s` (explicit string equivalent of `len`).
-- **[`string-ref`](../src/air/rt/xa_air_rt_core_str.aln#L234):**
+- **[`string-ref`](../src/air/rt/xa_air_rt_core_str.aln#L285):**
   - **Signature:** `(string-ref s i)`
   - **Cap:** `pure`
   - **Description:** Single-byte string at offset `i` of `s`.
@@ -428,11 +428,11 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
   - **Signature:** `(substring s start end)`
   - **Cap:** `pure`
   - **Description:** Byte substring `[start, end)` of string `s` (explicit equivalent of `sub`).
-- **[`string-downcase`](../src/air/rt/xa_air_rt_core_str.aln#L221):**
+- **[`string-downcase`](../src/air/rt/xa_air_rt_core_str.aln#L255):**
   - **Signature:** `(string-downcase s)`
   - **Cap:** `pure`
   - **Description:** ASCII lowercase copy of string `s`.
-- **[`char-code`](../src/air/rt/xa_air_rt_core_str.aln#L240):**
+- **[`char-code`](../src/air/rt/xa_air_rt_core_str.aln#L291):**
   - **Signature:** `(char-code s)`
   - **Cap:** `pure`
   - **Description:** Unsigned byte value (`0..255`) of the first byte of string `s`.
@@ -440,19 +440,19 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
   - **Signature:** `(char-code-at s idx)`
   - **Cap:** `pure`
   - **Description:** Unsigned byte value (`0..255`) at byte offset `idx` in `s` (explicit equivalent of `byte`).
-- **[`symbol-to-string`](../src/air/rt/xa_air_rt_core_str.aln#L244):**
+- **[`symbol-to-string`](../src/air/rt/xa_air_rt_core_str.aln#L295):**
   - **Signature:** `(symbol-to-string sym)`
   - **Cap:** `pure`
   - **Description:** Raw unescaped name string of symbol `sym`.
-- **[`string-to-symbol`](../src/air/rt/xa_air_rt_core_str.aln#L248):**
+- **[`string-to-symbol`](../src/air/rt/xa_air_rt_core_str.aln#L299):**
   - **Signature:** `(string-to-symbol s)`
   - **Cap:** `pure`
   - **Description:** Intern string `s` into a symbol (ASCII-only lowercase folding).
-- **[`number-to-string`](../src/air/rt/xa_air_rt_core_str.aln#L274):**
+- **[`number-to-string`](../src/air/rt/xa_air_rt_core_str.aln#L325):**
   - **Signature:** `(number-to-string n)`
   - **Cap:** `pure`
   - **Description:** Decimal string representation of exact integer `n`.
-- **[`string-to-number`](../src/air/rt/xa_air_rt_core_str.aln#L281):**
+- **[`string-to-number`](../src/air/rt/xa_air_rt_core_str.aln#L332):**
   - **Signature:** `(string-to-number s)`
   - **Cap:** `pure`
   - **Description:** Lenient decimal integer parse of string `s`.
@@ -529,7 +529,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(parse-lisp src)`
   - **Cap:** `pure`
   - **Description:** Parse string `src` into a list of S-expressions (supports `#(...)`, `|...|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated |symbol|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6).
-- **[`format-sexp`](../src/air/rt/xa_air_rt_core_str.aln#L420):**
+- **[`format-sexp`](../src/air/rt/xa_air_rt_core_str.aln#L478):**
   - **Signature:** `(format-sexp x)`
   - **Cap:** `pure`
   - **Description:** Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `|...|` escaping for special symbols).
@@ -553,11 +553,11 @@ targets and in `alien-eval`. See
   - **Signature:** `(read-line)`
   - **Cap:** `!io`
   - **Description:** Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF).
-- **[`print`](../src/air/rt/xa_air_rt_core_str.aln#L443):**
+- **[`print`](../src/air/rt/xa_air_rt_core_str.aln#L501):**
   - **Signature:** `(print x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stdout.
-- **[`print-err`](../src/air/rt/xa_air_rt_core_str.aln#L444):**
+- **[`print-err`](../src/air/rt/xa_air_rt_core_str.aln#L502):**
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
@@ -569,7 +569,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(cli-args)`
   - **Cap:** `!io`
   - **Description:** Return program user arguments (after `--` or runtime flags) as a list of strings.
-- **[`error`](../src/air/rt/xa_air_rt_core_str.aln#L464):**
+- **[`error`](../src/air/rt/xa_air_rt_core_str.aln#L522):**
   - **Signature:** `(error msg ...)`
   - **Cap:** `pure`
   - **Description:** Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). The message joins every argument with single spaces (strings verbatim, other values as `format-sexp` prints them), caught or uncaught, on every backend: `(xa-try (lambda () (error "bad" 2)))` returns `#(err "bad 2")`, and an argument-free `(error)` reports `error`. Inside `xa-jit-sandbox` a message with a compound heap argument is reported as `Sandbox runtime error`.
@@ -603,7 +603,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `#(e1 e2 ...)`
   - **Cap:** `pure`
   - **Description:** Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`).
-- **[`vec`](../src/air/rt/xa_air_rt_core_str.aln#L321):**
+- **[`vec`](../src/air/rt/xa_air_rt_core_str.aln#L372):**
   - **Signature:** `(vec x ...)`
   - **Cap:** `pure`
   - **Description:** Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). **Uniqueness**: `(vec ...)` and `(apply vec xs)` (when `vec` is the builtin, not a local or user definition) always allocate a fresh vector, `n = 0` included, so `(let (((v (!vec T)) (apply vec xs))) ...)` binds an affine `!vec` that updates in place.
@@ -615,15 +615,15 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `(vecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a flat vector (narrows `(? T)` / `any`).
-- **[`vec-len`](../src/air/rt/xa_air_rt_core_str.aln#L338):**
+- **[`vec-len`](../src/air/rt/xa_air_rt_core_str.aln#L396):**
   - **Signature:** `(vec-len v)`
   - **Cap:** `pure`
   - **Description:** Number of elements in flat vector or tuple `v`.
-- **[`vec-ref`](../src/air/rt/xa_air_rt_core_str.aln#L350):**
+- **[`vec-ref`](../src/air/rt/xa_air_rt_core_str.aln#L408):**
   - **Signature:** `(vec-ref v i)`
   - **Cap:** `pure`
   - **Description:** Indexed read on flat vector or tuple `v` (accepts negative indices; infers exact slot type `Tk` and checks bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`).
-- **[`vec-set`](../src/air/rt/xa_air_rt_core_str.aln#L386):**
+- **[`vec-set`](../src/air/rt/xa_air_rt_core_str.aln#L444):**
   - **Signature:** `(vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update on flat vector or tuple `v` (in-place FBIP on `(!vec T)`; checks `val` against `Tk` and bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`).
@@ -656,7 +656,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
   - **Signature:** `(map-get m key)`
   - **Cap:** `pure`
   - **Description:** HAMT map lookup returning value or `nil` (explicit equivalent of `get`). On a typed `record` with literal key `':k`: required key yields `T`, optional key yields `(? T)` (or `T` after `(has r ':k)` narrowing), unknown key on a rigid record is a static error.
-- **[`map-put`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L83):**
+- **[`map-put`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L251):**
   - **Signature:** `(map-put m key val)`
   - **Cap:** `pure`
   - **Description:** Functional HAMT insert/update (in-place FBIP via `rt_fbip_map_put` on `(!map K V)` and `(!record ...)`). On a rigid `record`, `val` must satisfy the declared field type (unknown keys are rejected); on a literal record, functionally extends or replaces the field.
@@ -664,7 +664,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
   - **Signature:** `(map-has m key)`
   - **Cap:** `pure`
   - **Description:** HAMT membership test returning `t` or `nil`, even when the stored value is `nil` (explicit equivalent of `has`). On a local record binder `r`, `(has r ':k)` narrows an optional key `:k` to required in the true branch.
-- **[`map-del`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L316):**
+- **[`map-del`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L486):**
   - **Signature:** `(map-del m key)`
   - **Cap:** `pure`
   - **Description:** Functional HAMT key removal (explicit equivalent of `del`). Always lowers to persistent `rt_b_map_del` (no FBIP delete routine); on `(!record ...)` or `(!map K V)` it transfers ownership of the unique handle. On a rigid `record`, deleting a required or undeclared key is a static error while deleting an optional key preserves the record type.
@@ -672,19 +672,19 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
   - **Signature:** `(map-len m)`
   - **Cap:** `pure`
   - **Description:** Number of entries in HAMT map `m` (`i64` on records too; explicit equivalent of `len`).
-- **[`map-keys`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L424):**
+- **[`map-keys`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L595):**
   - **Signature:** `(map-keys m)`
   - **Cap:** `pure`
   - **Description:** Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1577); 4 fuel/key in sandbox). On a closed rigid `record`, typed as `(list (or ':k1 ...))` (usable in exhaustive `case`); on an open record, `(list any)`. See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order).
-- **[`map-fold`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L542):**
+- **[`map-fold`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L714):**
   - **Signature:** `(map-fold fn init m)`
   - **Cap:** `pure` (or `fn`'s effects)
   - **Description:** Unordered zero-allocation HAMT traversal calling `(fn acc k v)` from `init` (1 fuel/slot in sandbox; joins `init` and `fn` result types while preserving effect/newtype obligations). Traversal order is process-dependent (use [`map-keys`](language-guide.md#canonical-map-keys-order) for deterministic order); `alien-lean` and `alien-verify` fail closed on it.
-- **[`map-from-pairs`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L442):**
+- **[`map-from-pairs`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L613):**
   - **Signature:** `(map-from-pairs ps)`
   - **Cap:** `pure`
   - **Description:** Build a map from a list of `(k . v)` pairs (last duplicate key wins).
-- **[`map-merge`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L470):**
+- **[`map-merge`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L642):**
   - **Signature:** `(map-merge m1 m2)`
   - **Cap:** `pure`
   - **Description:** Merge two maps (right operand `m2` wins on key collisions). On two closed records, computes the merged field map (required `m2` keys override; optional `m2` keys join field types and remain required if required in `m1`).
@@ -2503,7 +2503,7 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(sys-argv)`
   - **Cap:** `!io`
   - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings. On Win64, the UTF-8 form of `GetCommandLineW`; a command line that is not valid UTF-16 (unpaired surrogate) ends the program at startup with exit code 1.
-- **[`sys-time-ns`](../src/air/rt/xa_air_rt_core_str.aln#L481):**
+- **[`sys-time-ns`](../src/air/rt/xa_air_rt_core_str.aln#L539):**
   - **Signature:** `(sys-time-ns)`
   - **Cap:** `!io`
   - **Description:** Current monotonic/system timestamp in nanoseconds.
