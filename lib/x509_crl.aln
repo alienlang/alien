@@ -736,23 +736,23 @@
                               (make-crlexts (crlexts-has-num? acc) (crlexts-num acc) (crlexts-aki acc)
                                 t bn (crlexts-idp acc))))))))))
                  ((equal oid "2.5.29.28")
-                  (if (not crit)
-                    (r/Err "x509_crl: issuingDistributionPoint must be critical")
-                    (match (read-exact-tlv val 0 (len val))
-                      ((r/Err e) (r/Err e))
-                      ((r/Ok iseq)
-                       (cond
-                         ((not (tlv-is? iseq 0 t 16))
-                          (r/Err "x509_crl: IssuingDistributionPoint must be SEQUENCE"))
-                         ((fx= (tlv-val-start iseq) (tlv-val-end iseq))
-                          (r/Err "x509_crl: empty issuingDistributionPoint"))
-                         (t
-                          (match (parse-idp-loop val (tlv-val-start iseq) (tlv-val-end iseq) -1 nil nil nil nil nil nil)
-                            ((r/Err e) (r/Err e))
-                            ((r/Ok idp)
-                             (parse-crl-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t)
-                               (make-crlexts (crlexts-has-num? acc) (crlexts-num acc) (crlexts-aki acc)
-                                 (crlexts-is-delta? acc) (crlexts-delta-base acc) idp))))))))))
+                  ;; RFC 5280 Section 5.2.5 requires this extension to be critical. A non-critical one is parsed and enforced
+                  ;; the same way: ignoring its scope could report a revoked certificate as good.
+                  (match (read-exact-tlv val 0 (len val))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok iseq)
+                     (cond
+                       ((not (tlv-is? iseq 0 t 16))
+                        (r/Err "x509_crl: IssuingDistributionPoint must be SEQUENCE"))
+                       ((fx= (tlv-val-start iseq) (tlv-val-end iseq))
+                        (r/Err "x509_crl: empty issuingDistributionPoint"))
+                       (t
+                        (match (parse-idp-loop val (tlv-val-start iseq) (tlv-val-end iseq) -1 nil nil nil nil nil nil)
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok idp)
+                           (parse-crl-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t)
+                             (make-crlexts (crlexts-has-num? acc) (crlexts-num acc) (crlexts-aki acc)
+                               (crlexts-is-delta? acc) (crlexts-delta-base acc) idp)))))))))
                  (crit (r/Err (cat "x509_crl: unsupported critical CRL extension: " oid)))
                  (t (parse-crl-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t) acc)))))))))))
 
