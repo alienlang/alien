@@ -8,7 +8,7 @@
 
 # Recommendation Systems with Alien (Alien-ML RecSys)
 
-**Alien-ML RecSys** is a native recommendation, sequential ranking, tabular, and GPU GBDT stack written in pure Alien (`--caps none`) with direct NVIDIA PTX 7.x kernel generation and single-binary ACR HTTP/binary serving. It eliminates the Python/C++/CUDA/Triton split while keeping zero compile-time CUDA, NCCL, or LLVM dependencies.
+**Alien-ML RecSys** is a native recommendation, sequential ranking, tabular, and GPU GBDT stack written in pure Alien (`--caps none`) with direct NVIDIA PTX kernel generation (PTX 7.x, and PTX 8.5 on Hopper `sm_90a`) and single-binary ACR HTTP/binary serving. It eliminates the Python/C++/CUDA/Triton split while keeping zero compile-time CUDA, NCCL, or LLVM dependencies.
 
 - **Parent guide:** [Alien-ML User Guide](ml.md)
 - **Retrieval engine:** [CPU ANN Retrieval Engine (`ml.ann`, `ml.ann_rt`)](designs/ml/ml-ann.md)
@@ -19,7 +19,7 @@
 
 ---
 
-## Measured Benchmarks (NVIDIA A100)
+## Measured Benchmarks (NVIDIA A100 and H100)
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-recsys-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-recsys-1-light.svg"><img src="assets/bench/ml/ml-recsys-1-light.svg" alt="Alien-ML A100 RecSys Core Benchmarks" width="390"></picture>
@@ -28,12 +28,12 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-tabular-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-tabular-4-light.svg"><img src="assets/bench/ml/ml-tabular-4-light.svg" alt="Alien-ML A100 TensorCore Bilinear-FM Benchmarks" width="390"></picture>
 </p>
 
-- **4-Stage Real-World E2E Validation (A100-40GB vs PyTorch `2.17.0a0` CUDA; [`results_a100_recsys_realworld_e2e.json`](../bench/ml/results/results_a100_recsys_realworld_e2e.json)):**
-  - **Stage A (Zipfian CTR DLRM-V2, 3 epochs after warmup):** Val LogLoss `0.6931 -> 0.4258`, Val AUC `0.8586` (`auc_diff = 0.0`, `logloss_diff = 2.0e-9` vs PyTorch CUDA), **5.43x** faster steady-state epoch (`40.3 ms` vs `218.6 ms`).
-  - **Stage A (Jagged Sequential HSTU, 8 epochs after warmup):** Val LogLoss `0.6931 -> 0.5154`, Val AUC `0.8086`, NDCG@10 `0.8388` (`auc_diff = 6.1e-8`, `ndcg10_diff = 2.2e-16` vs PyTorch CUDA), **2.80x** faster steady-state epoch (`45.9 ms` vs `128.6 ms`).
+- **Provisional 4-stage validation (A100 `sm_80` vs PyTorch `2.17.0a0` CUDA; [results](../bench/ml/results/results_a100_recsys_realworld_e2e.json)):**
+  - **Stage A (synthetic Zipfian CTR, DLRM-V2):** **8.37x** faster after warmup (`30.51` vs `255.38 ms/epoch`, three epochs), with matching validation AUC and `2.02e-9` log-loss difference.
+  - **Stage A (synthetic jagged sequences, HSTU):** **3.49x** faster after warmup (`41.98` vs `146.61 ms/epoch`, eight epochs), with matching validation AUC and `2.22e-16` NDCG@10 difference.
   - **Stage B (Mid-epoch checkpoint save/resume):** Exact bit-identical parity (`loss_diff = 0.0`, `max_param_diff = 0.0`).
   - **Stage C (Calibrated embedding quantization):** INT8 AUC delta `4.5e-5` (`2.83x` compression); INT4 AUC delta `8.1e-6` (`3.78x` compression).
-  - **Stage D (2,048-req 16-worker live HTTP soak + zero-downtime `v1 -> v2` hot reload):** `2,048/2,048` OK, `0` failed, `1,028` v1 / `1,020` v2 responses, max logit drift `1.9e-6`, `p50 3.89 ms`, `p99 4.81 ms`, **3,999 req/s** (`serving_backend = cpu`).
+  - **Stage D (CPU HTTP serving soak with model reload):** `2,048/2,048` OK, `0` failed, `1,040` v1 / `1,008` v2 responses, max score drift `9.54e-7`, `p50 4.72 ms`, `p99 7.81 ms`, **3,302 req/s**.
 - **43-Cell Core A100 RecSys Scorecard ([`results_a100_recsys.json`](../bench/ml/results/results_a100_recsys.json)):**
   - Headline (`43` cells, `3.0%` tie rule): up to **13.37x** faster (**39 Alien wins, 4 timing ties, 0 PyTorch wins**; `43/43` faster in raw latency).
   - Scope & parity: **43/43** live GPU parity PASS (`33` fused/seq cells on `A100-80GB` vs PyTorch `2.8.0+cu128`; `10` interleaved retained from `A100-40GB` / `39 GiB` measured, PyTorch `2.17.0a0`).
@@ -65,9 +65,25 @@
   - GPU GBDT: **3.05x-218.22x** faster training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, multi-task `T=4/8`) and **11.60x-73.60x** faster 100-tree inference ([oblivious](../bench/ml/results_a100_gbdt_oblivious.json), [leaf-wise](../bench/ml/results/results_a100_gbdt_hist_leafwise.json), [multi-task](../bench/ml/results/results_a100_gbdt_multitask.json)).
   - Multi-task fused BCE & Focal loss+grad: **2.00x-3.35x** faster than PyTorch CG (**14.61x-31.44x** vs eager; [`results_a100_recsys_loss.json`](../bench/ml/results/results_a100_recsys_loss.json)).
   - 4-GPU A100-80GB sharded HSTU + giant TBE (`AllToAllV` overlap): **1.21x+** HSTU ranking inference and sharded training ([`results_4gpu_hstu_tbe_oss.json`](../bench/ml/results/results_4gpu_hstu_tbe_oss.json)).
+- **Provisional Hopper H100 (`sm_90a`) full-stack RecSys & oblivious GBDT ([all 17 cells](benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards), [design](designs/ml/alien-p1b-recsys-gbdt-sm90a-design.md)):**
+  - **At a Glance (vs PyTorch `torch.compile` + CUDA Graph, the fastest PyTorch arm in every cell):**
+    - Overall: **3.57x** faster geometric mean, `17/17` wins.
+    - [6-kernel pipeline](../bench/ml/recsys/results_h100_recsys_fullstack.json): **1.12x-1.99x** serving, **1.51x-1.64x** training.
+    - [9-module pipeline](../bench/ml/recsys/results_h100_recsys_fullstack_v2.json): **1.24x-1.98x** serving, **1.32x-1.53x** training.
+    - [Oblivious GBDT](../bench/ml/recsys/results_h100_gbdt_oblivious.json): **3.52x-29.18x** training, **7.88x-11.49x** 100-tree inference. These cells lift the overall mean; the `10` pipeline cells alone average **1.53x**.
+  - **Absolute latency:**
+    - 6-kernel: **65.0-155.7 us** serving (`B=16-256`), **575.5-828.1 us** training (`B=128-256`).
+    - 9-module: **96.5-249.9 us** serving (`B=16-128`), **623.3-865.6 us** training (`B=32-64`).
+    - GBDT: **1.11-29.34 ms** per tree (`100k-5M` rows), **52.0-251.4 us** inference (`100k-1M` rows).
+  - **Limits:**
+    - The baseline is an offline-host PyTorch `2.17.0a0` alpha build with no verified public PyPI wheel. Results stay provisional until rerun on a pinned wheel.
+    - The `torch.compile` harness is not checked in. The checked-in PyTorch scripts cover eager and manual CUDA Graph only.
+    - The same files report A100 wins in `17/17` cells (**3.36x** geometric mean), but omit the PyTorch A100 latencies, so those ratios cannot be recomputed. They are separate from the A100-40GB / PyTorch `2.8.0+cu128` results above.
 - **Hardware Certification Scope:**
-  - All single-GPU and 4-GPU live parity, sanitizer (`memcheck`, `synccheck`, `racecheck` `0/0/0`), and benchmark numbers above are certified on NVIDIA A100 (`sm_80`).
-  - Hopper (`sm_90a`, e.g. [`cuda_recsys_sm90a_pipe.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_sm90a_pipe.aln), `cuda_hstu_sm90a.aln`) and Blackwell (`sm_100`) PTX emitters are statically verified via `ptxas -v` (`0` stack / `0` spill / `0` warnings) and semantic PTX interpreters.
+  - Unless marked provisional or H100, the single-GPU and 4-GPU live parity, sanitizer (`memcheck`, `synccheck`, `racecheck` `0/0/0`), and benchmark numbers above were measured on NVIDIA A100 (`sm_80`).
+  - The H100 full-stack and GBDT suites above ran live on Hopper `sm_90a`. The dual-architecture check is [`m45_p1b_recsys_gbdt_sm90a_cert_test.aln`](../tests/ml/recsys/cuda_layers/m45_p1b_recsys_gbdt_sm90a_cert_test.aln).
+  - The separate [43-cell H100 sweep](../bench/ml/results/results_h100_recsys.json) also ran live and is provisional.
+  - Other Hopper (`sm_90a`, e.g. [`cuda_recsys_sm90a_pipe.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_sm90a_pipe.aln), `cuda_hstu_sm90a.aln`) and Blackwell (`sm_100`) PTX emitters are statically verified via `ptxas -v` (`0` stack / `0` spill / `0` warnings) and semantic PTX interpreters.
 
 ---
 
@@ -97,7 +113,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 ./build/alien --acr -O2 --lib-dir lib --file examples/ml/serve_recsys.aln --out-elf /tmp/serve_recsys
 ./build/alien --acr -O2 --lib-dir lib --file examples/ml/loadgen_recsys.aln --out-elf /tmp/loadgen_recsys
 
-# 4. Run the 4-stage A100 real-world E2E suite (DLRM + HSTU convergence, resume, INT8/INT4 quant, HTTP soak + hot reload)
+# 4. Run the four-stage A100 suite on synthetic datasets
 ./build/alien -O1 --lib-dir lib --file bench/ml/bench_recsys_realworld_e2e.aln --out-elf /tmp/bench_rw_e2e
 /tmp/bench_rw_e2e --backend cuda --out-json /tmp/recsys_e2e.json
 ```
@@ -185,7 +201,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
     - Ideal exact-arithmetic bounds for round-to-even (`rt_rne_i32`) `q8_0`/`q4_g32` symmetric and affine unsigned TBE quantization, zero-scale fail-closed safety, INT4 nibble pack/unpack bijectivity, plus conditional rounded-arithmetic affine TBE bounds under parameterized rounding budgets and a concrete f32 INT4 slack witness (`25` theorems).
     - Fisher-Yates epoch shuffle permutation soundness, raw-permutation and live `floor(N/B)` dropped-tail (`emittedEpoch` / `droppedTail`) checkpoint resume conservation, and abstract multi-shard stride-partition invariants (`26` theorems).
   - [`lib/ml/gpu_mods/verify_tbe_hstu.aln`](../lib/ml/gpu_mods/verify_tbe_hstu.aln) (`19` compiler-extracted theorems) covering TBE sharding adjacency, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile invariants.
-  - Across all six `bench/verify/ml/*.lean` files (`503` hand-modeled ML Lean proofs), Alien-ML carries **`712` Lean 4 `0 sorry` theorems** (`209` extracted + `503` hand-modeled).
+  - Across Alien-ML, the `19` checked-in `bench/verify/ml/*.lean` files contain **`1,030` public theorems** with `0 sorry` (`86` private helper lemmas excluded). See the [full proof corpus](ml-internals.md#lean-4-0-sorry-proof-corpus-1239-public-theorems) for the total that adds compiler-extracted contracts.
 - **Adversarial Codec, Bundle & Dataloader Hardening ([`tests/ml/recsys/m32_recsys_security_fuzz_test.aln`](../tests/ml/recsys/m32_recsys_security_fuzz_test.aln), `118` checks):**
   - Aligned binary scanner/decoder `table_sizes` validation, multi-task MMoE response preservation (`batch_size >= 1`), explicit NaN rejection in probability checks, `4 MiB` manifest cap, strict 64-char hex SHA-256 verification, path-traversal/control-char/duplicate rejection in shard & table names, and `2^28` per-table / `2^31` total embedding bounds.
 - **Stripped Binary Footprint & Symbol Ratchet ([`tests/ml/recsys/m32_recsys_binary_size_test.aln`](../tests/ml/recsys/m32_recsys_binary_size_test.aln)):**
@@ -200,7 +216,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 ## Verification Suite
 
 ```bash
-# Lean 4 RecSys & ML proof corpus (6 files / 503 theorems, 0 sorry)
+# Lean 4 ML & serve-scale proof corpus (21 files / 1,086 public theorems, 0 sorry)
 ./build/alien-run --lib-dir lib tests/ml/core/m13_lean_ml_proofs_test.aln --require-lean
 
 # Adversarial codec, bundle & dataloader security fuzzing (118 checks)
