@@ -13,7 +13,7 @@ import { createAlienOsHost } from "./playground_os_host.mjs";
 import { assignTrustedSsrSrcdoc, spawnWorkerRpc } from "./playground_wasm_rt.mjs";
 import { decodeShareHash, encodeShareHash } from "./playground_share.mjs";
 import { createAlienOsUi } from "./playground_os_ui.mjs";
-import { buildTree, pgCoreCall, pgRunScript } from "./playground_core_bridge.mjs";
+import { applyUi, buildTree, pgCoreCall, pgRunScript } from "./playground_core_bridge.mjs";
 import {
   buildMultipartBody, createLiveAlienPicHost, packFeedItemEvent,
   renderFunnelChartSvg, renderMlCurveSvg,
@@ -30,6 +30,8 @@ const prettyJson = (s) => { try { return JSON.stringify(JSON.parse(s), null, 2);
 
 const runAppScript = (name, args, steps, live) => pgRunScript("app_script", name, args, steps, live);
 const runHostScript = (name, args, steps, live) => pgRunScript("host_script", name, args, steps, live);
+/** Show one Workbench state change (Pure-Alien "app_ui" ops): insp | tab | skin | ws | rank (each arg), ai. */
+const show = (ctx, kind, p) => applyUi(ctx.doc, pgCoreCall("app_ui", { kind, ...p }).ops);
 /** Await f(); a throw resolves to {err: message} for the Pure-Alien flow to report. */
 const settle = async (f) => { try { return await f(); } catch (e) { return { err: String(e?.message || e) }; } };
 /** Throw an AlienOS gate denial g so the surrounding flow step reports it. */
@@ -68,9 +70,6 @@ function createUiRenderers(ctx) {
     errBanner.textContent = kind === "err" ? msg : ""; errBanner.classList.toggle("pg-hidden", kind !== "err");
   };
   const denyFramed = (msg) => { if (!framed) return false; setStatus("err", `${msg} disabled in framed read-only preview.`); return true; };
-  const syncBtns = (sel, key, val, cls, aria = null) => {
-    for (const b of doc.querySelectorAll(sel)) { const on = b.dataset[key] === val; b.classList.toggle(cls, on); if (aria) b.setAttribute(aria, on ? "true" : "false"); }
-  };
   const renderTableInto = (target, parsed) => {
     const { kids = [] } = pgCoreCall("app_table_tree", { parsed }, 262144);
     target.replaceChildren(...kids.map((n) => buildTree(doc, n)));
@@ -93,18 +92,14 @@ function createUiRenderers(ctx) {
     $("pg-wh-stats").textContent = pgCoreCall("app_wh_stats_line", { sum, deltaCount: st.deltaCount, resetEpoch: st.resetEpoch }).text;
     renderFunnelChartSvg(doc, $("pg-wh-chart"), sum.funnel || []);
   };
-  return { setStatus, denyFramed, syncBtns, renderTableInto, renderDbCards, recordNet, renderWhSummary };
+  return { setStatus, denyFramed, renderTableInto, renderDbCards, recordNet, renderWhSummary };
 }
 
 function createMlManager(ctx) {
   const { doc, $, ui } = ctx, mlMetricsEl = $("pg-ml-metrics"), mlChart = $("pg-ml-chart"), mlLog = $("pg-ml-log");
-  const mlRankSelect = $("pg-ml-rank-select"), mlRankPill = $("pg-ml-rank-pill");
   const withMlCheckpointLock = (fn) => { const r = ctx.mlCheckpointLock.then(fn, fn); ctx.mlCheckpointLock = r.catch(() => {}); return r; };
   const renderMlEval = (ev) => { if (!ev) return; mlMetricsEl.textContent = pgCoreCall("app_ml_eval_line", { ev }).text; renderMlCurveSvg(doc, mlChart, ctx.mlTrainHistory, ev.base_eng_auc || 0.58); };
-  const updateMlPill = (mode) => { // adopt ML rank mode, then sync the select + pill
-    ctx.mlRankMode = mlRankSelect.value = mode;
-    mlRankPill.textContent = `ML Rank: ${mode === "off" ? "Off" : mode}`; mlRankPill.classList.toggle("pg-ml-pill-on", mode !== "off");
-  };
+  const updateMlPill = (mode) => { ctx.mlRankMode = mode; show(ctx, "rank", { arg: mode }); }; // adopt the rank mode
 
   /** The live worker, OS boot, and alienml gen a flow starts on; isLive(f) while none of them was replaced. */
   const fenceOf = () => ({ rpc: ctx.mlRpc, boot: ctx.osHost.getBootId(), gen: ctx.osHost.getDomainGen("alienml") });
@@ -314,9 +309,7 @@ function createAiManager(ctx) {
   const clearPendingConfirmCards = () => { ctx.engine?.invalidateConfirmTokens(); for (const el of aiLog.querySelectorAll(".pg-ai-confirm")) el.remove(); };
   /** Adopt a loaded / generating state change, then sync the four AlienAI buttons to it. */
   const setAiState = (patch) => {
-    const { llmLoaded: loaded, llmGenerating: busy } = Object.assign(ctx, patch);
-    aiLoadBtn.classList.toggle("pg-hidden", loaded); aiUnloadBtn.classList.toggle("pg-hidden", !loaded);
-    aiStopBtn.classList.toggle("pg-hidden", !busy); aiSendBtn.disabled = !loaded || busy;
+    Object.assign(ctx, patch); show(ctx, "ai", { loaded: ctx.llmLoaded, busy: ctx.llmGenerating });
   };
   /** Supersede any running generation (its reply and confirm cards are dropped). */
   const stopGen = (patch = {}) => { ctx.llmGenSeq++; clearPendingConfirmCards(); setAiState({ llmGenerating: false, ...patch }); };
@@ -492,17 +485,10 @@ export function createEditorAndTabs(ctx) {
     if (saveCurrent && tab === ctx.activeTab) return; // reselecting never replaces (or discards) the buffer
     ctx.editor.cancelPending();
     if (saveCurrent) saveCur();
-    const ts = pgCoreCall("app_tab_stack", { tab }); // Pure-Alien stack + subtab toolbar visibility
-    ctx.activeTab = tab;
-    for (const [id, hide] of ts.subtabs) $(id).classList.toggle("pg-hidden", hide);
-    ui.syncBtns(".pg-stack-tabs .pg-tab", "stack", ts.stack, "pg-tab-active", "aria-selected");
-    ui.syncBtns("#pg-web-subtabs .pg-subtab", "tab", ctx.activeTab, "pg-subtab-active");
+    ctx.activeTab = tab; show(ctx, "tab", { arg: tab }); // Pure-Alien stack + subtab toolbar
     ctx.editor.setValue(ctx.files[tab], "aln", { nav: saveCurrent });
   }
-  function switchInsp(name) {
-    ui.syncBtns(".pg-insp-tabs .pg-tab", "insp", name, "pg-tab-active");
-    for (const id of ["net", "db", "ssr", "wh", "ml", "ai"]) $(`pg-insp-${id}`).classList.toggle("pg-hidden", id !== name);
-  }
+  const switchInsp = (name) => show(ctx, "insp", { arg: name });
   ctx.editor = createCodeEditor({
     doc, textarea: $("pg-textarea"), highlightEl: $("pg-highlight"), highlightCodeEl: $("pg-highlight-code"), gutterEl: $("pg-gutter"),
     readOnly: framed, getContext: () => ctx.activeTab, onStatus: ui.setStatus,
@@ -518,13 +504,9 @@ export function createEditorAndTabs(ctx) {
     switchTab(m.tab); if (m.insp) switchInsp(m.insp);
   });
   const loadQuery = (t, q) => { if (q) { switchTab(t); ctx.editor.setValue(q, "aln"); enqueueRun(q, null); } };
-  const acts = { insp: (n) => switchInsp(n.arg), tab: (n) => switchTab(n.arg), os: (n) => ctx.setPlatform?.(n.arg),
-    db: (n) => loadQuery("aql", DB_PRESETS[n.arg]), wh: (n) => loadQuery("wh", WAREHOUSE_PRESETS[n.arg]) };
-  const sui = pgCoreCall("app_static_ui"); // Pure-Alien mount plan + framed read-only disabled controls
-  for (const m of sui.mounts || []) {
-    $(m.host)[m.at === "prepend" ? "prepend" : "append"](...m.kids.map((n) => buildTree(doc, n, acts[m.act])));
-  }
-  if (framed) for (const id of sui.framedOff) { const el = $(id); if (el) el.disabled = true; }
+  const acts = { insp: switchInsp, tab: (t) => switchTab(t), os: (os) => ctx.setPlatform?.(os),
+    "db-preset": (k) => loadQuery("aql", DB_PRESETS[k]), "wh-preset": (k) => loadQuery("wh", WAREHOUSE_PRESETS[k]) };
+  applyUi(doc, pgCoreCall("app_static_ui", { framed }).ops, (n) => acts[n.act](n.arg)); // Pure-Alien static controls
   $("pg-run-btn").addEventListener("click", runActive);
   $("pg-revert-tab-btn").addEventListener("click", () => {
     if (ui.denyFramed("Revert")) return;
@@ -605,9 +587,7 @@ export function bindShellControlsAndShare(ctx) {
   themeBtn.addEventListener("click", () => setTheme(doc.documentElement.dataset.theme === "light" ? "dark" : "light"));
   if (!framed) try { const sv = win.localStorage?.getItem("alienpic_pg_theme"); if (sv === "light" || sv === "dark") setTheme(sv); } catch {}
   function setPlatform(os) {
-    const mode = os === "android" ? "android" : "ios";
-    for (const id of ["pg-phone-shell", "app"]) if ($(id)) $(id).dataset.amPlatform = mode;
-    ui.syncBtns(".pg-os-btn", "os", mode, "pg-os-active", "aria-pressed"); ctx.host?.viewport();
+    show(ctx, "skin", { arg: os === "android" ? os : "ios" }); ctx.host?.viewport();
   }
   ctx.setPlatform = setPlatform;
   $("pg-viewport-btn").addEventListener("click", (ev) => { ev.target.textContent = $("pg-phone-shell").classList.toggle("pg-shell-full") ? "Phone Frame" : "Full Width"; ctx.host?.viewport(); });
@@ -736,11 +716,10 @@ export async function bootPlayground() {
   })();
 
   if (["#pg1=", "#pg1z="].some((p) => win.location?.hash?.startsWith(p))) { // O(1) gate before "share_restore"
-    const ed = ctx.editor, root = $("pg-root"), e = await flowErr("share_restore", {}, {
+    const ed = ctx.editor, e = await flowErr("share_restore", {}, {
       decode: () => decodeShareHash(win.location.hash), status: ctx.ui.setStatus,
       files: (f) => { Object.assign(ctx.files, f); ed.clearDrafts(); ed.setValue(ctx.files[ctx.activeTab], "aln"); },
-      ws: (ws) => { if (root) root.dataset.osMode = ws;
-        ctx.ui.syncBtns(".pg-ws-mode-btn", "wsMode", ws, "pg-ws-active", "aria-pressed"); ctx.host?.viewport(); },
+      ws: (ws) => { show(ctx, "ws", { arg: ws }); ctx.host?.viewport(); },
       tab: (t) => ctx.tabs.switchTab(t), insp: (n) => ctx.tabs.switchInsp(n),
       syn: () => ed.setSyntax("al", true).catch(() => false) });
     if (e) ctx.ui.setStatus("err", `Ignored invalid shared link: ${e}`);

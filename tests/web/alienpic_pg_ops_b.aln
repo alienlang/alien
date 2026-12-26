@@ -17,7 +17,7 @@
         (b/jlist (list (b/jmap (list (cons "step" 1) (cons "loss" 0.61) (cons "auc" 0.68))) (b/jmap (list (cons "step" 2) (cons "loss" 0.54) (cons "auc" 0.73))))) 0.58))
       (b/s-let "mlCurveTag" (b/jor (list (b/ropt (list "chartBox" "children" 0 "tagName")) "")))
       (b/s-let "framedWrites" 0)
-      (b/s-let "spyStore" (b/jmap (list (cons "get" (b/jafn nil nil (b/jn))) (cons "set" (b/jafn nil (list (b/s-inc "framedWrites" 1)) (b/jundef)))
+      (b/s-let "spyStore" (b/jmap (list (cons "get" (b/jafn nil nil (b/jn))) (cons "commitBundleAtomic" (b/jafn nil (list (b/s-inc "framedWrites" 1)) (b/jundef))) (cons "set" (b/jafn nil (list (b/s-inc "framedWrites" 1)) (b/jundef)))
         (cons "del" (b/jafn nil (list (b/s-inc "framedWrites" 1)) (b/jundef))) (cons "clear" (b/jafn nil (list (b/s-inc "framedWrites" 1)) (b/jundef))))))
       (b/s-call "fEng" (list "pe" "createPlaygroundEngine") (list (b/jmap (list (cons "compilerWasmBytes" (b/r "compBytes")) (cons "backendWasmBytes" (b/r "backBytes")) (cons "storage" (b/r "spyStore")) (cons "framedReadOnly" (b/jt))))))
       (b/s-call0 (list "fEng" "init") (list (b/r "backendSrc")))
@@ -99,9 +99,10 @@
       (b/s-new "fakeOsIds" "Map" nil) (b/s-mk "osDoc" "fake_doc" (b/jmap nil))
       (b/s-set "osDoc" "getElementById" (b/jfn (list "id")
         (list (b/s-call "_has" (list "fakeOsIds" "has") (list (b/r "id")))
-              (b/s-if (b/jnot (b/r "_has")) (list (b/s-call "_ne" (list "osDoc" "createElement") (list "div")) (b/s-call0 (list "fakeOsIds" "set") (list (b/r "id") (b/r "_ne")))))
+              (b/s-if (b/jnot (b/r "_has")) (list (b/s-call "_ne" (list "osDoc" "createElement") (list "div")) (b/s-set "_ne" "prepend" (b/jfn nil nil (b/jundef))) (b/s-call0 (list "fakeOsIds" "set") (list (b/r "id") (b/r "_ne")))))
               (b/s-call "_ge" (list "fakeOsIds" "get") (list (b/r "id"))))
         (b/r "_ge")))
+      (b/s-set "osDoc" "querySelectorAll" (b/jfn nil nil (b/jvec)))
       (b/s-call "osUi" (list "poui" "createAlienOsUi") (list (b/jmap (list (cons "doc" (b/r "osDoc")) (cons "osHost" (b/r "osHost"))))))
       (b/s-call0 (list "osUi" "setWorkspaceMode") (list "split")) (b/s-call0 (list "osUi" "refresh") nil)
       (b/s-call "_tb" (list "fakeOsIds" "get") (list "pg-os-tick-badge")) (b/s-let "uiBadge" (b/rp (list "_tb" "textContent")))
@@ -110,9 +111,8 @@
   ;; Op 3 part B1: Per-domain gating (H1) & boot-bound approvals (H2).
   (def- op-os-part-b1 () -> (list any)
     (list
-      (b/s-new "_sm" "Map" nil)
       (b/s-call "osGatedEng" (list "pe" "createPlaygroundEngine") (list (b/jmap (list
-        (cons "compilerWasmBytes" (b/r "compBytes")) (cons "backendWasmBytes" (b/r "backBytes")) (cons "storage" (b/r "_sm"))
+        (cons "compilerWasmBytes" (b/r "compBytes")) (cons "backendWasmBytes" (b/r "backBytes"))
         (cons "osGate" (b/jmap (list
           (cons "getBootId" (b/jfn nil (list (b/s-call "_b" (list "osHost" "getBootId") nil)) (b/r "_b")))
           (cons "probeDbWrite" (b/jfn (list "d") (list (b/s-call "_p" (list "osHost" "probeDbWrite") (list (b/r "d")))) (b/r "_p")))
@@ -868,8 +868,8 @@
       "assert.deepEqual(sr, [{ ui: 'U' }, 'ui', 'ok', 'Loaded shared workspace link (review code and click Run)']);\n"
       "assert.deepEqual(br.pgCoreCall('app_stack_open', { stack: 'warehouse', cur: 'ui' }),\n"
       "  { ok: true, tab: 'wh', insp: 'wh' });\n"
-      "assert.deepEqual(br.pgCoreCall('app_tab_stack', { tab: 'ml' }).subtabs.filter(([, h]) => !h),\n"
-      "  [['pg-ml-subtabs', false]]);\n"
+      "const tabOps = br.pgCoreCall('app_ui', { kind: 'tab', arg: 'ml' }).ops;\n"
+      "assert.deepEqual(tabOps.filter(([k, , , on]) => k === 'cls' && !on).map(([, id]) => id), ['pg-ml-subtabs']);\n"
       "assert.deepEqual(br.pgCoreCall('app_share_restore', { shared: { ui: 'U', ml: 3, tab: 'ui' } }).files,\n"
       "  { ui: 'U' });\n"
       "const ops = new Set();\n"

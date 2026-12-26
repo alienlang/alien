@@ -41,12 +41,11 @@ export function createCodeEditor({
   doc, textarea, highlightEl, highlightCodeEl, gutterEl, readOnly = false, getContext = null,
   onInput = null, onRun, onChange, onStatus = null,
 }) {
-  let lang = "aln", timer = null, isReadOnly = Boolean(readOnly), syn = "aln", view = "aln", orig = null, pair = null;
+  let lang = "aln", timer = null, syn = "aln", view = "aln", orig = null, pair = null;
   let good = "", bufTab = null, synSeq = 0;
   const drafts = new Map(); // keep invalid .alh drafts across tabs
   const ah = (kind, p = {}) => pgCoreCall("ah_msg", { kind, tab: getContext?.() || "ui", ...p });
-  const applyRo = () => { textarea.readOnly = isReadOnly; textarea.setAttribute?.("aria-readonly", isReadOnly ? "true" : "false"); };
-  applyRo();
+  textarea.readOnly = Boolean(readOnly); textarea.setAttribute?.("aria-readonly", readOnly ? "true" : "false");
   const conv = (al) => { // cached .alh -> { al, aln, map } (ALMAP1) or { err }; malformed success output fails closed
     if (pair?.al === al) return pair;
     const r = alienH("to_aln_with_map", TE.encode(al));
@@ -78,7 +77,7 @@ export function createCodeEditor({
     onChange?.(v, ctx, view === "al" ? snapOf(val, v, ctx) : null);
   };
   const scheduleChange = () => {
-    if (isReadOnly) return;
+    if (readOnly) return;
     cancelPending();
     const snapVal = textarea.value, snapCtx = getContext?.();
     timer = setTimeout(() => { timer = null; try { fire(snapVal, snapCtx); } catch {} }, 350);
@@ -87,7 +86,7 @@ export function createCodeEditor({
   const syncScroll = () => { highlightEl.scrollTop = gutterEl.scrollTop = textarea.scrollTop; highlightEl.scrollLeft = textarea.scrollLeft; };
   const edited = () => { // Alien-H input bumps the tab revision now (last good .aln); the new .aln commits on debounce
     render();
-    if (!isReadOnly) onInput?.(view === "al" ? good : textarea.value, getContext?.());
+    if (!readOnly) onInput?.(view === "al" ? good : textarea.value, getContext?.());
     scheduleChange();
   };
   textarea.addEventListener("scroll", syncScroll);
@@ -97,7 +96,7 @@ export function createCodeEditor({
       ev.preventDefault(); cancelPending();
       const v = getCompileInput();
       if (v.ok) onRun?.(v.value, v.mapSnap);
-    } else if (ev.key === "Tab" && !isReadOnly) {
+    } else if (ev.key === "Tab" && !readOnly) {
       ev.preventDefault();
       const s = textarea.selectionStart;
       textarea.value = textarea.value.slice(0, s) + "  " + textarea.value.slice(textarea.selectionEnd);
@@ -158,6 +157,5 @@ export function createCodeEditor({
   return {
     setValue, setSyntax, mapDiag, getValue, getCompileInput, tryGetValue: getCompileInput, cancelPending,
     getSyntax: () => syn, clearDrafts: () => { cancelPending(); drafts.clear(); }, saveDraft,
-    setReadOnly(flag) { isReadOnly = Boolean(flag); if (isReadOnly) cancelPending(); applyRo(); },
   };
 }

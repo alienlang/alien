@@ -293,7 +293,7 @@ function createOsScripts(st, rt) {
       if (sameBoot() && abortH && !done.unmap) op(src, "mem_unmap", [abortH]);
       if (sameBoot() && done.commit && dstH === null) { // reclaim ONLY if this transfer's frame is the sole queued one
         const rx = rt.findSlot(dst, "o_ipc", OS_V);
-        if (rx && host.ownHead(dst, rx, xfid()).ok) op(dst, "ipc_recv", [rx]);
+        try { if (rx && host.ownHead(dst, rx, xfid()).ok) op(dst, "ipc_recv", [rx]); } catch {} // core down: left queued
         if (dstH !== null && fidOf(dstH) !== xfid()) dstH = null; // never release a foreign frame
       }
       if (sameBoot() && dstH !== null && !done.release) op(dst, "ipc_release_frame", [dstH]);

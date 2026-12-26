@@ -4,7 +4,7 @@
 (module pg_wh_app_core
   (export wh-delta-append wh-delta-reset wh-delta-filter wh-admit-reply wh-table-field
           app-db-cards app-db-card-trees app-ssr-doc app-ui-status app-vfs-tab app-vfs-files app-tab-vfs-path app-tab-stack
-          app-subtabs app-stack-open
+          app-ui-ops app-stack-open
           app-rank-posts app-rank-commit app-ml-eval-line app-val-eval-line app-wh-stats-line app-agent-ro-plan
           app-share-diff
           app-net-row-model app-table-meta app-ml-train-plan app-ml-epoch-line
@@ -16,6 +16,7 @@
   (import str :as s)
   (import pg_os_core :as osc)
   (import pg_view_tree :as vt)
+  (import pg_os_ui_core :as osu)
 
   ;; Format arbitrary f64 rounded to 0 decimal places safely without trapping on NaN, Inf, negative, or huge values.
   (def- fmt-f0 ((v f64)) -> str
@@ -213,12 +214,38 @@
       ((equal tab "ml") "ml")
       (t "web")))
 
-  ;; [subtab toolbar id, hidden] for each workbench stack while stack st is active.
-  (def app-subtabs ((st str)) -> (vec any)
-    (vec (vec "pg-web-subtabs" (j/json-bool (not (equal st "web"))))
-         (vec "pg-db-subtabs" (j/json-bool (not (equal st "db"))))
-         (vec "pg-wh-subtabs" (j/json-bool (not (equal st "warehouse"))))
-         (vec "pg-ml-subtabs" (j/json-bool (not (equal st "ml"))))))
+  ;; Append one op per [id-suffix value] row of xs[i..] hiding pfx + suffix + sfx unless value is val.
+  (def- hide-ops ((xs (vec str)) (pfx str) (sfx str) (val str) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i (len xs))
+      acc
+      (hide-ops xs pfx sfx val (fx+ i 2)
+                (cons (vt/op-cls (cat pfx (at xs i) sfx) "pg-hidden" (not (equal (at xs (fx+ i 1)) val))) acc))))
+
+  ;; UI ops for one Workbench state change: "insp" panel, editor "tab", device "skin", workspace "ws", ML "rank" mode
+  ;; (each arg), or the AlienAI buttons ("ai": loaded, busy).
+  (def app-ui-ops ((kind str) (arg str) (loaded bool) (busy bool)) -> (list any)
+    (cond
+      ((equal kind "insp")
+       (hide-ops (vec "net" "net" "db" "db" "ssr" "ssr" "wh" "wh" "ml" "ml" "ai" "ai") "pg-insp-" "" arg 0
+                 (list (vt/op-pick ".pg-insp-tabs .pg-tab" "insp" arg "pg-tab-active" ""))))
+      ((equal kind "tab")
+       (let ((st (app-tab-stack arg)))
+         (hide-ops (vec "web" "web" "db" "db" "wh" "warehouse" "ml" "ml") "pg-" "-subtabs" st 0
+                   (list (vt/op-pick ".pg-stack-tabs .pg-tab" "stack" st "pg-tab-active" "aria-selected")
+                         (vt/op-pick "#pg-web-subtabs .pg-subtab" "tab" arg "pg-subtab-active" "")))))
+      ((equal kind "skin")
+       (list (vec "data" "pg-phone-shell" "amPlatform" arg) (vec "data" "app" "amPlatform" arg)
+             (vt/op-pick ".pg-os-btn" "os" arg "pg-os-active" "aria-pressed")))
+      ((equal kind "ws") (osu/ws-ops arg))
+      ((equal kind "rank")
+       (list (vec "val" "pg-ml-rank-select" arg)
+             (vec "text" "pg-ml-rank-pill" (cat "ML Rank: " (if (equal arg "off") "Off" arg)))
+             (vt/op-cls "pg-ml-rank-pill" "pg-ml-pill-on" (not (equal arg "off")))))
+      ((equal kind "ai")
+       (list (vt/op-cls "pg-ai-load-btn" "pg-hidden" loaded) (vt/op-cls "pg-ai-unload-btn" "pg-hidden" (not loaded))
+             (vt/op-cls "pg-ai-stop-btn" "pg-hidden" (not busy))
+             (vec "off" "pg-ai-send-btn" (j/json-bool (or busy (not loaded))))))
+      (t nil)))
 
   ;; Inspector panel opened alongside editor tab (DB console, Warehouse, ML; "" keeps the current panel).
   (def- tab-insp ((tab str)) -> str
@@ -247,48 +274,13 @@
              (sc (sk/vi smap (str (sk/vi p "id")))))
         (build-scored-lp posts (fx+ i 1) n smap (put out i (cons sc p))))))
 
-  ;; Merge two descending sorted runs src[i..mid) and src[mid..hi) into dst[k..hi) stably (tail-recursive).
-  (def- merge-desc-lp ((src (vec any)) (dst (!vec any)) (i i64) (j i64) (mid i64) (hi i64) (k i64)) -> (!vec any)
-    (cond
-      ((fx>= k hi) dst)
-      ((fx>= i mid) (merge-desc-lp src (put dst k (at src j)) i (fx+ j 1) mid hi (fx+ k 1)))
-      ((fx>= j hi) (merge-desc-lp src (put dst k (at src i)) (fx+ i 1) j mid hi (fx+ k 1)))
-      ((fx>= (car (at src i)) (car (at src j)))
-       (merge-desc-lp src (put dst k (at src i)) (fx+ i 1) j mid hi (fx+ k 1)))
-      (t (merge-desc-lp src (put dst k (at src j)) i (fx+ j 1) mid hi (fx+ k 1)))))
-
-  ;; Run one bottom-up merge pass of width w across src[0..n) into dst.
-  (def- msort-desc-runs ((src (vec any)) (dst (!vec any)) (n i64) (w i64) (lo i64)) -> (!vec any)
-    (if (fx>= lo n)
-      dst
-      (let* ((mid0 (fx+ lo w))
-             (mid (if (fx> mid0 n) n mid0))
-             (hi0 (fx+ mid w))
-             (hi (if (fx> hi0 n) n hi0)))
-        (msort-desc-runs src (merge-desc-lp src dst lo mid mid hi lo) n w hi))))
-
-  ;; Iterative O(N log N) stable bottom-up merge sort on (score . post) vector (O(1) stack).
-  (def- msort-desc-pass ((src (vec any)) (n i64) (w i64)) -> (vec any)
-    (if (fx>= w n)
-      src
-      (let ((next (msort-desc-runs src (vec-make n nil) n w 0)))
-        (msort-desc-pass next n (fxshl w 1)))))
-
-  ;; Extract ordered post maps from sorted (score . post) vector in O(N).
-  (def- strip-scores-lp ((src (vec any)) (i i64) (n i64) (out (!vec any))) -> (vec any)
-    (if (fx>= i n)
-      out
-      (strip-scores-lp src (fx+ i 1) n (put out i (cdr (at src i))))))
-
   ;; Order posts descending by ML score_pm in O(N log N) stable time and O(1) stack.
   (def app-rank-posts ((posts (vec any)) (scores (vec any))) -> (map str any)
     (let* ((smap (scores-to-map scores 0 (map)))
            (n (len posts))
            (ordered (if (fx<= n 1)
                       posts
-                      (let* ((scored (build-scored-lp posts 0 n smap (vec-make n nil)))
-                             (sorted (msort-desc-pass scored n 1)))
-                        (strip-scores-lp sorted 0 n (vec-make n nil))))))
+                      (sk/sort-desc (build-scored-lp posts 0 n smap (vec-make n nil))))))
       (put (sk/ok1 "posts" ordered) "scoreMap" smap)))
 
   ;; Online rank commit re-check: a refused AlienOS ML read gate (strict ok === true) denies, then a superseded
@@ -562,67 +554,75 @@
       (let ((r (at rows i)))
         (opts-lp rows (fx+ i 1) (put out i (put (vt/tnode "option" "" (at r 1) (vec)) "attrs" (put (map) "value" (at r 0))))))))
 
-  ;; Fill out[i..] from #(arg label) rows as buttons of class cls with data-<key>, act arg, and optional first-active class.
+  ;; Fill out[i..] from #(arg label) rows as buttons of class cls with data-<key>, click action key, and optional first-active class.
   (def- btns-lp ((rows (vec any)) (cls str) (on-cls str) (key str) (i i64) (out (!vec any))) -> (vec any)
     (if (fx>= i (len rows))
       out
       (let* ((r (at rows i))
              (c (if (and (fx= i 0) (not (equal on-cls ""))) (cat cls " " on-cls) cls))
-             (b (put (vt/tbtn c (at r 1) "static" (at r 0) (j/json-false)) "attrs" (put (map) (cat "data-" key) (at r 0)))))
+             (b (put (vt/tbtn c (at r 1) key (at r 0) (j/json-false)) "attrs" (put (map) (cat "data-" key) (at r 0)))))
         (btns-lp rows cls on-cls key (fx+ i 1) (put out i b)))))
 
-  ;; Static Workbench controls (preset & feed-ranker options, DB / Warehouse query buttons, inspector tabs) as view trees.
-  (def app-static-ui () -> (map str any)
-    (let ((presets (vec (vec "default" "Default Full-Stack AlienPic") (vec "cyberpunk" "Web UI: Neon Cyberpunk Theme")
-                        (vec "superlikes" "Web Backend: +10 Likes & Top-Likes") (vec "auth_route" "Web Backend: JWT+CSRF & Custom Route")
-                        (vec "aql_boost" "DB OLTP: Insert Live Expedition (AQL)") (vec "wh_join" "Warehouse: Star-Schema Join (AQL)")
-                        (vec "ml_virality" "ML Online: Virality Feed Re-Ranking") (vec "ml_linear" "ML Model: Switch DCNv2 -> Linear")))
-          (ranks (vec (vec "off" "Off (Chronological)") (vec "engagement" "Alien-ML Engagement (DCNv2)")
-                      (vec "virality" "Alien-ML Virality (2-Head MLP)")))
-          (db (vec (vec "summary" "Summary") (vec "top_posts" "Top Posts") (vec "recent_comments" "Comments")))
-          (wh (vec (vec "funnel" "Funnel") (vec "cte_window" "CTE + Window") (vec "events" "Events") (vec "devices" "Devices")
-                   (vec "top_users" "Join Top Users")))
-          (insp (vec (vec "net" "Network") (vec "db" "AlienDB") (vec "ssr" "SSR") (vec "wh" "Warehouse") (vec "ml" "ML Metrics")
-                     (vec "ai" "AlienAI"))))
-      (static-ui-more
-       (put (put (put (put (put (put (sk/ok1
-                                              "presetOpts" (opts-lp presets 0 (vec-make (len presets) nil)))
-                                         "rankOpts" (opts-lp ranks 0 (vec-make (len ranks) nil)))
-                                    "dbBtns" (with-pill "console.aql" (btns-lp db "pg-btn pg-btn-sm" "" "db-preset" 0 (vec-make (len db) nil))))
-                               "whBtns" (with-pill "warehouse.aql" (btns-lp wh "pg-btn pg-btn-sm" "" "wh-preset" 0 (vec-make (len wh) nil))))
-                          "inspTabs" (btns-lp insp "pg-tab" "pg-tab-active" "insp" 0 (vec-make (len insp) nil)))
-                     "mlBtns" (vec (vt/tnode "span" "pg-file-pill" "model.aln" (vec))
-                                   (put (vt/tnode "button" "pg-btn pg-btn-sm pg-btn-primary" "Train in Browser" (vec)) "attrs" (put (map) "id" "pg-ml-train-btn"))
-                                   (put (vt/tnode "button" "pg-btn pg-btn-sm" "Eval Split" (vec)) "attrs" (put (map) "id" "pg-ml-eval-btn"))))
-           "osBtns" (vec (os-skin-btn "ios" "iOS 26" t) (os-skin-btn "android" "Android 15" nil))))))
+  ;; Buttons (btns-lp) or select options (cls "") for rows of [arg label] in a fresh vector.
+  (def- btns ((rows (vec any)) (cls str) (on-cls str) (key str)) -> (vec any)
+    (if (equal cls "")
+      (opts-lp rows 0 (vec-make (len rows) nil))
+      (btns-lp rows cls on-cls key 0 (vec-make (len rows) nil))))
 
-  ;; Merge the editor file subtabs, Warehouse / ML pack action controls, and the controls disabled in framed read-only
-  ;; previews, then the host mount plan, into the Workbench trees.
-  (def- static-ui-more ((m (map str any))) -> (map str any)
-    (static-mounts
-     (put (put (put (put m "webTabs" (btns-lp (vec (vec "ui" "alienpic.aln") (vec "backend" "backend.aln")) "pg-subtab"
-                                             "pg-subtab-active" "tab" 0 (vec-make 2 nil)))
-                   "whActions" (vec (id-btn "pg-wh-dl50k-btn" "pg-btn pg-btn-sm pg-btn-primary"
-                                            "Download 50K Pack (692 KiB)")
-                                    (file-import "Import .alndw" "pg-wh-import-input" ".alndw")
-                                    (id-btn "pg-wh-reset-btn" "pg-btn pg-btn-sm" "Reset Deltas")))
-               "mlActions" (vec (id-btn "pg-ml-export-btn" "pg-btn pg-btn-sm" "Export .alnm")
-                                (file-import "Import .alnm" "pg-ml-import-input" ".alnm")))
-          "framedOff" (vec "pg-preset" "pg-revert-tab-btn" "pg-reset-db-btn" "pg-wh-dl50k-btn" "pg-wh-import-input"
-                           "pg-wh-reset-btn" "pg-ml-train-btn" "pg-ml-import-input" "pg-auto-reload"))))
+  ;; UI ops mounting the static Workbench controls (inspector tabs, query and file buttons, ML / Warehouse actions, device
+  ;; skins, preset and feed-ranker options).
+  (def- static-mounts () -> (list any)
+    (list
+      (vec "pre" "pg-insp-tabs"
+           (btns (vec (vec "net" "Network") (vec "db" "AlienDB") (vec "ssr" "SSR") (vec "wh" "Warehouse")
+                      (vec "ml" "ML Metrics") (vec "ai" "AlienAI")) "pg-tab" "pg-tab-active" "insp"))
+      (vec "add" "pg-db-subtabs"
+           (with-pill "console.aql"
+             (btns (vec (vec "summary" "Summary") (vec "top_posts" "Top Posts") (vec "recent_comments" "Comments"))
+                   "pg-btn pg-btn-sm" "" "db-preset")))
+      (vec "add" "pg-wh-subtabs"
+           (with-pill "warehouse.aql"
+             (btns (vec (vec "funnel" "Funnel") (vec "cte_window" "CTE + Window") (vec "events" "Events")
+                        (vec "devices" "Devices") (vec "top_users" "Join Top Users")) "pg-btn pg-btn-sm" "" "wh-preset")))
+      (vec "add" "pg-web-subtabs"
+           (btns (vec (vec "ui" "alienpic.aln") (vec "backend" "backend.aln")) "pg-subtab" "pg-subtab-active" "tab"))
+      (vec "add" "pg-ml-subtabs"
+           (vec (vt/tnode "span" "pg-file-pill" "model.aln" (vec))
+                (id-btn "pg-ml-train-btn" "pg-btn pg-btn-sm pg-btn-primary" "Train in Browser")
+                (id-btn "pg-ml-eval-btn" "pg-btn pg-btn-sm" "Eval Split")))
+      (vec "add" "pg-wh-actions"
+           (vec (id-btn "pg-wh-dl50k-btn" "pg-btn pg-btn-sm pg-btn-primary" "Download 50K Pack (692 KiB)")
+                (file-import "Import .alndw" "pg-wh-import-input" ".alndw")
+                (id-btn "pg-wh-reset-btn" "pg-btn pg-btn-sm" "Reset Deltas")))
+      (vec "add" "pg-ml-actions"
+           (vec (id-btn "pg-ml-export-btn" "pg-btn pg-btn-sm" "Export .alnm")
+                (file-import "Import .alnm" "pg-ml-import-input" ".alnm")))
+      (vec "add" "pg-os-toggle" (vec (os-skin-btn "ios" "iOS 26" t) (os-skin-btn "android" "Android 15" nil)))
+      (vec "add" "pg-preset"
+           (btns (vec (vec "default" "Default Full-Stack AlienPic") (vec "cyberpunk" "Web UI: Neon Cyberpunk Theme")
+                      (vec "superlikes" "Web Backend: +10 Likes & Top-Likes")
+                      (vec "auth_route" "Web Backend: JWT+CSRF & Custom Route")
+                      (vec "aql_boost" "DB OLTP: Insert Live Expedition (AQL)")
+                      (vec "wh_join" "Warehouse: Star-Schema Join (AQL)")
+                      (vec "ml_virality" "ML Online: Virality Feed Re-Ranking")
+                      (vec "ml_linear" "ML Model: Switch DCNv2 -> Linear")) "" "" ""))
+      (vec "add" "pg-ml-rank-select"
+           (btns (vec (vec "off" "Off (Chronological)") (vec "engagement" "Alien-ML Engagement (DCNv2)")
+                      (vec "virality" "Alien-ML Virality (2-Head MLP)")) "" "" ""))))
 
-  ;; One mount: append (or prepend) the view trees under key k of m into DOM host id, wiring button clicks to JS act.
-  (def- mount ((m (map str any)) (host str) (at str) (act str) (k str)) -> (map str any)
-    (put (put (put (put (map) "host" host) "at" at) "act" act) "kids" (sk/vv m k)))
+  ;; Prepend a disable op for each control id in ids to ops.
+  (def- off-ops ((ids (list str)) (ops (list any))) -> (list any)
+    (if (null ids) ops (cons (vec "off" (car ids) (j/json-true)) (off-ops (cdr ids) ops))))
 
-  ;; Attach the ordered host mount plan (which static control trees go into which Workbench element) to m.
-  (def- static-mounts ((m (map str any))) -> (map str any)
-    (put m "mounts"
-         (vec (mount m "pg-insp-tabs" "prepend" "insp" "inspTabs") (mount m "pg-db-subtabs" "append" "db" "dbBtns")
-              (mount m "pg-wh-subtabs" "append" "wh" "whBtns") (mount m "pg-web-subtabs" "append" "tab" "webTabs")
-              (mount m "pg-ml-subtabs" "append" "" "mlBtns") (mount m "pg-wh-actions" "append" "" "whActions")
-              (mount m "pg-ml-actions" "append" "" "mlActions") (mount m "pg-os-toggle" "append" "os" "osBtns")
-              (mount m "pg-preset" "append" "" "presetOpts") (mount m "pg-ml-rank-select" "append" "" "rankOpts"))))
+  ;; UI ops mounting the Workbench controls, then disabling every mutating one in a framed read-only preview.
+  (def app-static-ui ((framed bool)) -> (map str any)
+    (sk/ok1 "ops"
+            (sk/list-vec
+              (append (static-mounts)
+                      (if framed
+                        (off-ops (list "pg-preset" "pg-revert-tab-btn" "pg-reset-db-btn" "pg-wh-dl50k-btn" "pg-wh-import-input"
+                                       "pg-wh-reset-btn" "pg-ml-train-btn" "pg-ml-import-input" "pg-auto-reload") nil)
+                        nil)))))
 
   ;; Button view tree with a stable element id (bound by the JS shell after mounting).
   (def- id-btn ((id str) (cls str) (label str)) -> (map str any)
@@ -643,5 +643,5 @@
 
   ;; Device-skin toggle button (iOS / Android) with id, data-os, active class, and aria-pressed.
   (def- os-skin-btn ((os str) (label str) (on bool)) -> (map str any)
-    (put (vt/tbtn (if on "pg-os-btn pg-os-active" "pg-os-btn") label "static" os (j/json-false))
+    (put (vt/tbtn (if on "pg-os-btn pg-os-active" "pg-os-btn") label "os" os (j/json-false))
          "attrs" (put (put (put (map) "id" (cat "pg-os-" os)) "data-os" os) "aria-pressed" (if on "true" "false")))))

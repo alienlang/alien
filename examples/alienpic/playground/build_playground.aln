@@ -276,9 +276,9 @@
   (verify-wasm-file (cat out-dir "/alien_touch_vm_dev.wasm") nil
     (list "memory" "am_wasm_init" "am_wasm_hot_reload") nil)
   (verify-wasm-file (cat out-dir "/alien_touch_compiler.wasm") nil
-    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "ambc_compile" "ambc_schema_hash") nil)
+    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "ambc_compile" "ambc_inc_diff") nil)
   (verify-wasm-file (cat out-dir "/alienpic_backend.wasm") nil
-    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "backend_seed" "backend_handle" "backend_check" "backend_compact") nil)
+    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "backend_seed" "backend_handle" "backend_check") nil)
   (verify-wasm-file (cat out-dir "/alienpic_warehouse.wasm") nil
     (list "memory" "alien_wasm_alloc" "alien_wasm_free" "wh_query_aql" "wh_summary_fast" "wh_validate_import" "wh_extract_ml_split") nil)
   (verify-wasm-file (cat out-dir "/alienpic_ml.wasm") nil
@@ -289,7 +289,7 @@
     (list "memory" "alien_wasm_alloc" "alien_wasm_free" "os_k_boot" "os_k_exec" "os_k_read")
     (list "os_step_json" "os_boot_json"))
   (verify-wasm-file (cat out-dir "/playground_core.wasm") nil
-    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "pg_core_call"
+    (list "memory" "alien_wasm_alloc" "alien_wasm_free" "pg_core_call" "pg_check"
           "pg_build_multipart" "pg_b64u_encode" "pg_b64u_decode") nil)
   (verify-wasm-file (cat out-dir "/alien_h_surface.wasm") nil
     (list "memory" "alien_wasm_alloc" "alien_wasm_free" "alien_h_to_aln" "alien_h_to_aln_with_map"

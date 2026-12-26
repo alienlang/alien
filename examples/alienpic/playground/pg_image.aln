@@ -1,0 +1,112 @@
+;;; examples/alienpic/playground/pg_image.aln -- Pure-Alien admission check of the next AlienDB image a Wasm reply offers.
+;;; It reads transaction ids and LSNs from the ADBM / ADBC / ADBW bytes, never from the reply's JSON, and runs in
+;;; playground_core.wasm, apart from the backend whose reply it judges. The host stores or clears nothing without it.
+;;; It checks file headers, frame headers, lengths, and checksums, but does not decode rows or schemas.
+
+(module pg_image
+  (export check-image)
+  (import sjson :as j)
+  (import pg_step_kit :as sk)
+  (import pg_share_codec :as shc)
+
+  ;; Transaction id of a fresh seed: one transaction for the schemas and one for the rows.
+  (def- SEED-TX () -> i64 2)
+
+  ;; CRC32C state after any frame header and its own checksum, where the payload checksum of a frame starts.
+  (def- FRAME-SEED () -> i64 1214729159)
+
+  ;; Little-endian u60 of s at off, or -1 when its top four bits are set.
+  (def- u60-at ((s str) (off i64)) -> i64
+    (let ((hi (bytes-u32-at s (fx+ off 4))))
+      (if (fx= (fxand hi 4026531840) 0) (fxor (bytes-u32-at s off) (fxshl hi 32)) -1)))
+
+  ;; File s of at least n bytes has this magic, version 1, zero flags, and the CRC32C of its first end bytes at end.
+  (def- file-p ((s str) (magic str) (n i64) (end i64)) -> bool
+    (and (fx>= (len s) n) (string-eq-at s 0 magic) (fx= (bytes-u32-at s 4) 1)
+         (fx= (bytes-u32-at s end) (crc32c-str 0 s 0 end))))
+
+  ;; Manifest mf is one valid 64-byte ADBM v1 file: u60 epoch, LSN, and transaction, then twelve zero bytes.
+  (def- manifest-p ((mf str)) -> bool
+    (and (fx= (len mf) 64) (file-p mf "ADBM" 64 60) (fx>= (u60-at mf 24) 0) (fx>= (u60-at mf 32) 0) (fx>= (u60-at mf 40) 0)
+         (fx= (bytes-u32-at mf 48) 0) (fx= (bytes-u32-at mf 52) 0) (fx= (bytes-u32-at mf 56) 0)))
+
+  ;; Checkpoint ck is intact and names the database, epoch, LSN, and transaction of manifest mf.
+  (def- pair-p ((mf str) (ck str)) -> bool
+    (and (manifest-p mf) (file-p ck "ADBC" 56 (fx- (len ck) 4)) (equal (sub ck 8 48) (sub mf 8 48))))
+
+  ;; Payload s[p..p+n) has the lengths of a row write (2), row delete (3), or schema (5), as lib/db/wal.aln requires.
+  (def- op-p ((op i64) (s str) (p i64) (n i64)) -> bool
+    (cond
+      ((fx= op 2) (and (fx>= n 20) (fx= (bytes-u32-at s (fx+ p 4)) 8) (fx= (fx+ 20 (bytes-u32-at s (fx+ p 16))) n)))
+      ((fx= op 3) (and (fx= n 16) (fx= (bytes-u32-at s (fx+ p 4)) 8)))
+      (t (and (fx= op 5) (fx>= n 14)))))
+
+  ;; Frame op with payload s[p..p+n) may follow LSN lsn: first is the LSN that began the open transaction, or -1. A
+  ;; transaction is one single-op frame (6), or a begin (1), its operations, and a commit (4) naming first and their count.
+  (def- frame-p ((op i64) (s str) (p i64) (n i64) (first i64) (lsn i64)) -> bool
+    (cond
+      ((fx= op 1) (and (fx< first 0) (fx= n 0)))
+      ((fx= op 6) (and (fx< first 0) (op-p (byte s p) s (fx+ p 1) (fx- n 1))))
+      ((fx< first 0) nil)
+      ((fx= op 4) (and (fx= n 12) (fx= (u60-at s p) first) (fx= (bytes-u32-at s (fx+ p 8)) (fx- lsn first))))
+      (t (op-p op s p n))))
+
+  ;; Walk the WAL frames s[i..] after LSN lsn and transaction tx, whose LSNs and transaction ids must be consecutive and
+  ;; whose checksums must hold; first is as in frame-p. Returns the last (lsn . tx), or nil.
+  (def- walk ((s str) (i i64) (lsn i64) (tx i64) (first i64)) -> (? (pair i64 i64))
+    (let ((left (fx- (len s) i)))
+      (cond
+        ((fx= left 0) (if (fx< first 0) (cons lsn tx) nil))
+        ((fx< left 36) nil)
+        (t
+         (let* ((op (bytes-u32-at s (fx+ i 4)))
+                (plen (bytes-u32-at s (fx+ i 24)))
+                (end (fx+ i (fx+ 32 plen)))
+                (tx2 (if (fx< first 0) (fx+ tx 1) tx)))
+           (if (and (string-eq-at s i "ADBF") (fx<= plen (fx- left 36)) (frame-p op s (fx+ i 32) plen first lsn)
+                    (fx= (u60-at s (fx+ i 8)) (fx+ lsn 1)) (fx= (u60-at s (fx+ i 16)) tx2)
+                    (fx= (bytes-u32-at s (fx+ i 28)) (crc32c-str 0 s i 28))
+                    (fx= (bytes-u32-at s end) (crc32c-str (FRAME-SEED) s (fx+ i 32) plen)))
+             (walk s (fx+ end 4) (fx+ lsn 1) tx2 (cond ((fx= op 1) (fx+ lsn 1)) ((or (fx= op 4) (fx= op 6)) -1) (t first)))
+             nil))))))
+
+  ;; Decoded base64 field k of req ("" when absent or malformed).
+  (def- raw ((req (map str any)) (k str)) -> str (shc/b64-decode (sk/vs req k)))
+
+  ;; {ok, lsn, tx} of an admitted image, or {ok: false} for nil.
+  (def- admit ((end (? (pair i64 i64)))) -> (map str any)
+    (if (null end) (sk/fail-map) (put (sk/ok1 "lsn" (car end)) "tx" (cdr end))))
+
+  ;; WAL wal starts with an intact 36-byte ADBW header naming the database and epoch of manifest mf.
+  (def- header-p ((mf str) (wal str)) -> bool
+    (and (file-p wal "ADBW" 36 32) (equal (sub wal 8 32) (sub mf 8 32))))
+
+  ;; End of a seed: an intact manifest and checkpoint at the seed transaction and a WAL holding only its header.
+  (def- seed-end ((mf str) (ck str) (wal str)) -> (? (pair i64 i64))
+    (if (and (pair-p mf ck) (fx= (u60-at mf 40) (SEED-TX)) (fx= (len wal) 36) (header-p mf wal))
+      (cons (u60-at mf 32) (SEED-TX))
+      nil))
+
+  ;; End of the next image of the database whose manifest is mf0 and whose WAL ends with old at LSN lsn and transaction
+  ;; tx. The new tail wal must be old followed by exactly one transaction. A replacement (full) must be a compaction of
+  ;; the same database at that transaction.
+  (def- grown-end ((mf0 str) (old str) (lsn i64) (tx i64) (wal str) (full bool) (mf str) (ck str)) -> (? (pair i64 i64))
+    (let ((new (if (string-eq-at wal 0 old) (walk wal (len old) lsn tx -1) nil)))
+      (if (and (not (null new)) (fx= (cdr new) (fx+ tx 1))
+               (or (not full)
+                   (and (pair-p mf ck) (equal (sub mf 8 32) (sub mf0 8 32))
+                        (fx= (u60-at mf 32) (car new)) (fx= (u60-at mf 40) (cdr new)))))
+        new
+        nil)))
+
+  ;; Judge the image in req, whose checkpoint bytes are ck: {ok: true, lsn, tx} read from its own bytes, or {ok: false}.
+  ;; Kind "stored" reads the end of a saved WAL whose header names its manifest, "seed" admits a fresh database, and
+  ;; any other kind the next write, for which req gives the end lsn / tx of the stored WAL (absent when unreadable).
+  (def check-image ((req (map str any)) (ck str)) -> (map str any)
+    (let ((mf0 (raw req "mf0")) (wal (raw req "wal")) (kind (sk/vs req "kind")))
+      (admit
+        (cond
+          ((equal kind "stored") (if (and (manifest-p mf0) (header-p mf0 wal)) (walk wal 36 (u60-at mf0 32) (u60-at mf0 40) -1) nil))
+          ((equal kind "seed") (seed-end (raw req "mf") ck wal))
+          ((has req "lsn") (grown-end mf0 (raw req "old") (sk/vi req "lsn") (sk/vi req "tx") wal (sk/vb req "full") (raw req "mf") ck))
+          (t nil))))))

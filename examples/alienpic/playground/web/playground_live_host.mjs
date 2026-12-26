@@ -53,7 +53,7 @@ function generateNebulaJpeg(doc, worldName) {
 }
 
 /** Register the 4 AlienPic native views: Pure-Alien trees (buildTree) + host event wiring. */
-function registerLiveViews(reg, st, { doc, engine, onOpenSsr, onSyncBridgeReady, onOpenAiPanel, onPrefillUpload, pushFeedToVm }) {
+function registerLiveViews(reg, st, { doc, engine, onOpenSsr, onOpenAiPanel, onPrefillUpload, pushFeedToVm }) {
   const ro = Boolean(engine.isFramedReadOnly?.());
   /** init(refs, ctx, on) wires one instance; on(el, type, f) listens until ctx.signal aborts. */
   const view = (name, tree, init) => reg.registerView(`alienpic.${name}`, {
@@ -69,7 +69,6 @@ function registerLiveViews(reg, st, { doc, engine, onOpenSsr, onSyncBridgeReady,
 
   view("sync_bridge", "sync", ({ txt, right }, ctx) => {
     st.syncEmit = (a0, a1, a2, s = "") => ctx.emitEvent(a0, a1, a2, s);
-    onSyncBridgeReady?.(st.syncEmit);
     queueMicrotask(() => { pushFeedToVm().catch(() => {}); });
     return {
       destroy() { st.syncEmit = null; },
@@ -192,14 +191,13 @@ function createFeedPusher(st, { engine, onRankFeed, onCheckDbRead }) {
 /** Create the AlienWebHost wired to the in-browser AlienWeb + AlienDB + Alien-ML Wasm stack. */
 export function createLiveAlienPicHost({
   vmInstance, mount, engine, assetBase = "./assets/",
-  onOpenSsr = null, onSyncBridgeReady = null, onRankFeed = null,
-  onOpenAiPanel = null, onPrefillUpload = null, onCheckDbRead = null,
+  onOpenSsr = null, onRankFeed = null, onOpenAiPanel = null, onPrefillUpload = null, onCheckDbRead = null,
   win = window, doc = document, measurer, raf, timers, now,
 } = {}) {
   const reg = installStandardServices(new AlienWebNativeRegistry(), { navigator: win.navigator, document: doc });
   const st = { syncEmit: null, lastFeedQuery: "", feedSeq: 0, explicitFilterInFlight: 0, backgroundRefreshInFlight: 0, pendingBackgroundRefresh: false };
   const pushFeedToVm = createFeedPusher(st, { engine, onRankFeed, onCheckDbRead });
-  registerLiveViews(reg, st, { doc, engine, onOpenSsr, onSyncBridgeReady, onOpenAiPanel, onPrefillUpload, pushFeedToVm });
+  registerLiveViews(reg, st, { doc, engine, onOpenSsr, onOpenAiPanel, onPrefillUpload, pushFeedToVm });
   const pendingTimers = new Set(), clearT = timers?.clearTimeout || clearTimeout;
   if (mount) {
     mount.amHook = (n, r) => {

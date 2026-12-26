@@ -2,8 +2,8 @@
 ;;; and 5-Tab Kernel Inspector declarative view-model builders.
 
 (module pg_os_ui_core
-  (export os-ui-health-model os-ui-term-class os-ui-inspector-model os-ui-inspector-tree
-          os-ui-health-tree os-ui-term-entry os-ui-static)
+  (export os-ui-term-class os-ui-inspector-tree
+          os-ui-health-tree os-ui-term-entry os-ui-static os-ui-ev ws-ops)
   (import sjson :as j)
   (import pg_step_kit :as sk)
   (import str :as s)
@@ -42,30 +42,26 @@
          "pg-os-term-ok")
         (t "pg-os-term-out"))))
 
-  ;; Build one domain health pill view-model entry.
+  ;; Build one domain health-strip pill button (click: focus the domain in the inspector).
   (def- mk-pill ((dom str) (short str) (label str) (doms (map str any)) (idle (map str any))) -> (map str any)
-    (let* ((d (if (has doms dom) (get doms dom) (map)))
+    (let* ((d (sk/vm doms dom))
            (st (j/jget-str d "status" "running"))
-           (gen (j/jget-int d "domain_gen" 1))
-           (rst (sk/vi d "restarts"))
-           (lazy-idle (and (or (equal dom "alienai") (equal dom "aliendw") (equal dom "alienml"))
-                           (sk/vb idle dom)))
-           (cls (cond
-                  ((equal st "failed") "pg-os-pill pg-os-pill-err")
-                  ((or (equal st "quiescing") (equal st "recovering")) "pg-os-pill pg-os-pill-warn")
-                  (lazy-idle "pg-os-pill pg-os-pill-idle")
-                  (t "pg-os-pill pg-os-pill-ok")))
-           (dot (cond
-                  ((equal st "failed") "!")
-                  ((or (equal st "quiescing") (equal st "recovering")) "~")
-                  (lazy-idle "o")
-                  (t "*")))
-           (title (cat label " (dom:" dom ", status=" st ", gen=" (str gen) ", restarts=" (str rst) ")")))
-      (put (put (put (put (put (put (map) "dom" dom) "short" short) "cls" cls)
-                "dot" dot) "title" title) "gen" (cat "g" (str gen)))))
+           (gen (str (j/jget-int d "domain_gen" 1)))
+           (tone (cond
+                   ((equal st "failed") "err")
+                   ((or (equal st "quiescing") (equal st "recovering")) "warn")
+                   ((sk/vb idle dom) "idle")
+                   (t "ok")))
+           (dot (cond ((equal tone "err") "!") ((equal tone "warn") "~") ((equal tone "idle") "o") (t "*")))
+           (title (cat label " (dom:" dom ", status=" st ", gen=" gen ", restarts=" (str (sk/vi d "restarts")) ")")))
+      (put (put (put (vt/tnode "button" (cat "pg-os-pill pg-os-pill-" tone) nil
+                               (vec (leaf "span" "pg-os-pill-dot" dot) (leaf "span" "pg-os-pill-name" short)
+                                    (leaf "span" "pg-os-pill-gen" (cat "g" gen))))
+                     "act" "focus") "arg" dom)
+           "attrs" (put (map) "title" title))))
 
   ;; Build AlienOS health strip pills + tick badge text.
-  (def os-ui-health-model ((snap (map str any)) (idle (map str any))) -> (map str any)
+  (def os-ui-health-tree ((snap (map str any)) (idle (map str any))) -> (map str any)
     (let* ((doms (sk/vm snap "domains"))
            (pills (vec (mk-pill "aliendb" "db" "AlienDB OLTP" doms idle)
                        (mk-pill "aliendw" "dw" "AlienDW OLAP" doms idle)
@@ -77,95 +73,55 @@
                        " " (sk/mdot) " t=" (str (sk/vi snap "tick")) ro-tag)))
       (put (sk/ok1 "pills" pills) "badge" badge)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; O(N log N) Stable Bottom-Up Merge Sort for Domain ID Ordering
-  ;; ---------------------------------------------------------------------------
+  ;; Fill out with (-id . name) for each domain name in xs, so sort-desc yields ascending ids.
+  (def- dom-keys ((xs (list str)) (doms (map str any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (null xs) out (dom-keys (cdr xs) doms (fx+ i 1) (put out i (cons (fx- 0 (sk/vi (get doms (car xs)) "id")) (car xs))))))
 
-  ;; Build vector of (domain-id . domain-name) pairs from list of names in O(N).
-  (def- build-dom-vec ((xs (list str)) (doms (map str any)) (i i64) (out (!vec any))) -> (vec any)
-    (if (null xs)
-      out
-      (let ((nm (car xs)))
-        (build-dom-vec (cdr xs) doms (fx+ i 1) (put out i (cons (sk/vi (get doms nm) "id") nm))))))
+  ;; Plain text table cell.
+  (def- cell-txt ((cls str) (txt str)) -> (map str any) (vt/tnode "td" cls txt (vec)))
 
-  ;; Merge two ascending sorted runs src[i..mid) and src[mid..hi) into dst[k..hi) stably (tail-recursive).
-  (def- merge-doms-lp ((src (vec any)) (dst (!vec any)) (i i64) (j i64) (mid i64) (hi i64) (k i64)) -> (!vec any)
-    (cond
-      ((fx>= k hi) dst)
-      ((fx>= i mid) (merge-doms-lp src (put dst k (at src j)) i (fx+ j 1) mid hi (fx+ k 1)))
-      ((fx>= j hi) (merge-doms-lp src (put dst k (at src i)) (fx+ i 1) j mid hi (fx+ k 1)))
-      ((fx<= (car (at src i)) (car (at src j)))
-       (merge-doms-lp src (put dst k (at src i)) (fx+ i 1) j mid hi (fx+ k 1)))
-      (t (merge-doms-lp src (put dst k (at src j)) i (fx+ j 1) mid hi (fx+ k 1)))))
+  ;; Monospace text table cell.
+  (def- mono ((txt str)) -> (map str any) (cell-txt "pg-os-mono" txt))
 
-  ;; Run one bottom-up merge pass of width w across src[0..n) into dst.
-  (def- msort-doms-runs ((src (vec any)) (dst (!vec any)) (n i64) (w i64) (lo i64)) -> (!vec any)
-    (if (fx>= lo n)
-      dst
-      (let* ((mid0 (fx+ lo w))
-             (mid (if (fx> mid0 n) n mid0))
-             (hi0 (fx+ mid w))
-             (hi (if (fx> hi0 n) n hi0)))
-        (msort-doms-runs src (merge-doms-lp src dst lo mid mid hi lo) n w hi))))
+  ;; Table cell wrapping one node.
+  (def- cell ((n (map str any))) -> (map str any) (vt/tnode "td" "" nil (vec n)))
 
-  ;; Iterative O(N log N) stable bottom-up merge sort on (id . name) vector (O(1) stack).
-  (def- msort-doms-pass ((src (vec any)) (n i64) (w i64)) -> (vec any)
-    (if (fx>= w n)
-      src
-      (let ((next (msort-doms-runs src (vec-make n nil) n w 0)))
-        (msort-doms-pass next n (fxshl w 1)))))
+  ;; Badge table cell of tone "ok", "err", or "warn".
+  (def- cell-badge ((tone str) (txt str)) -> (map str any)
+    (cell (vt/tnode "span" (cat "pg-os-badge pg-os-badge-" tone) txt (vec))))
 
-  ;; Extract ordered list of domain names from sorted (id . name) vector in O(N).
-  (def- dom-vec-to-list ((v (vec any)) (i i64) (acc (list str))) -> (list str)
-    (if (fx< i 0) acc (dom-vec-to-list v (fx- i 1) (cons (str (cdr (at v i))) acc))))
+  ;; Action button table cell (dgr: destructive style).
+  (def- cell-btn ((dgr bool) (txt str) (act str) (arg str) (disabled bool)) -> (map str any)
+    (cell (vt/tbtn (if dgr "pg-btn pg-btn-sm pg-btn-danger" "pg-btn pg-btn-sm") txt act arg (j/json-bool disabled))))
 
-  ;; Sort domain names by numeric id ascending in O(N log N) time and O(1) stack.
-  (def- sort-doms ((xs (list str)) (doms (map str any))) -> (list str)
-    (let ((n (len xs)))
-      (if (fx<= n 1)
-        xs
-        (let* ((v0 (build-dom-vec xs doms 0 (vec-make n nil)))
-               (vs (msort-doms-pass v0 n 1)))
-          (dom-vec-to-list vs (fx- n 1) nil)))))
+  ;; Muted label table cell.
+  (def- cell-muted ((txt str)) -> (map str any) (cell (vt/tnode "span" "pg-os-muted" txt (vec))))
 
-  ;; Build a plain text table cell descriptor.
-  (def- cell-txt ((cls str) (txt str)) -> (map str any)
-    (put (put (put (map) "kind" "text") "cls" cls) "text" txt))
+  ;; Table row of cells.
+  (def- row ((cls str) (cells (vec any))) -> (map str any) (vt/tnode "tr" cls nil cells))
 
-  ;; Build a badge table cell descriptor.
-  (def- cell-badge ((cls str) (txt str)) -> (map str any)
-    (put (put (put (map) "kind" "badge") "cls" cls) "text" txt))
-
-  ;; Build an action button table cell descriptor.
-  (def- cell-btn ((cls str) (txt str) (act str) (arg str) (disabled bool)) -> (map str any)
-    (put (put (put (put (put (put (map) "kind" "btn") "cls" cls) "text" txt)
-              "act" act) "arg" arg) "disabled" (j/json-bool disabled)))
-
-  ;; Build a muted label cell descriptor.
-  (def- cell-muted ((txt str)) -> (map str any)
-    (put (put (map) "kind" "muted") "text" txt))
+  ;; Text node of tag and class for list items and titles.
+  (def- leaf ((tag str) (cls str) (txt str)) -> (map str any) (vt/tnode tag cls txt (vec)))
 
   ;; Build Domains tab rows.
-  (def- dom-rows-lp ((nms (list str)) (doms (map str any)) (focus str) (ro bool) (acc (list any)) (cnt i64)) -> (vec any)
-    (if (null nms)
-      (sk/rev-vec acc cnt)
-      (let* ((nm (car nms))
+  (def- dom-rows-lp ((nms (vec any)) (i i64) (doms (map str any)) (focus str) (ro bool) (acc (list any))) -> (vec any)
+    (if (fx>= i (len nms))
+      (sk/rev-vec acc i)
+      (let* ((nm (str (at nms i)))
              (d (get doms nm))
              (st (j/jget-str d "status" "running"))
-             (st-cls (cond ((equal st "running") "pg-os-badge-ok")
-                           ((equal st "failed") "pg-os-badge-err")
-                           (t "pg-os-badge-warn")))
+             (tone (cond ((equal st "running") "ok") ((equal st "failed") "err") (t "warn")))
              (act (if (osc/crashable-p nm)
-                    (cell-btn "pg-btn pg-btn-sm pg-btn-danger" "Crash & Respawn" "crash" nm ro)
+                    (cell-btn t "Crash & Respawn" "crash" nm ro)
                     (cell-muted "protected")))
-             (row (put (put (map) "cls" (if (equal nm focus) "pg-os-row-focus" ""))
-                       "cells" (vec (cell-txt "pg-os-mono" nm)
+             (tr (row (if (equal nm focus) "pg-os-row-focus" "")
+                      (vec (mono nm)
                                     (cell-txt "" (sk/vs d "role"))
-                                    (cell-badge (cat "pg-os-badge " st-cls) st)
-                                    (cell-txt "pg-os-mono" (cat "g" (str (j/jget-int d "domain_gen" 1))))
-                                    (cell-txt "pg-os-mono" (str (sk/vi d "restarts")))
+                                    (cell-badge tone st)
+                                    (mono (cat "g" (str (j/jget-int d "domain_gen" 1))))
+                                    (mono (str (sk/vi d "restarts")))
                                     act))))
-        (dom-rows-lp (cdr nms) doms focus ro (cons row acc) (fx+ cnt 1)))))
+        (dom-rows-lp nms (fx+ i 1) doms focus ro (cons tr acc)))))
 
   ;; Build Objects sub-table rows for the Caps tab.
   (def- obj-rows-lp ((oids (list str)) (objs (map str any)) (ro bool) (acc (list any)) (cnt i64)) -> (vec any)
@@ -173,14 +129,13 @@
       (sk/rev-vec acc cnt)
       (let* ((oid (car oids))
              (o (get objs oid))
-             (row (put (put (map) "cls" "")
-                       "cells" (vec (cell-txt "pg-os-mono" oid)
+             (tr (row "" (vec (mono oid)
                                     (cell-txt "" (sk/vs o "kind"))
-                                    (cell-txt "pg-os-mono" (sk/vs o "owner"))
-                                    (cell-txt "pg-os-mono" (str (j/jget-int o "epoch" 1)))
+                                    (mono (sk/vs o "owner"))
+                                    (mono (str (j/jget-int o "epoch" 1)))
                                     (cell-txt "" (if (sk/vb o "revoked_by_op") "YES" "no"))
-                                    (cell-btn "pg-btn pg-btn-sm pg-btn-danger" "Revoke Obj" "revoke_obj" oid ro)))))
-        (obj-rows-lp (cdr oids) objs ro (cons row acc) (fx+ cnt 1)))))
+                                    (cell-btn t "Revoke Obj" "revoke_obj" oid ro)))))
+        (obj-rows-lp (cdr oids) objs ro (cons tr acc) (fx+ cnt 1)))))
 
   ;; Build Capability Slots sub-table rows for the Caps tab.
   (def- cap-rows-lp ((cids (list str)) (caps (map str any)) (objs (map str any)) (doms (map str any))
@@ -202,17 +157,15 @@
              (fl-txt (if (not (fx= (fxand fl 1) 0))
                        (cat "ONESHOT" (if (fx> (len sc) 0) (cat ":" (osc/clamp-utf8 sc 8)) ""))
                        "durable"))
-             (act (if valid (cell-btn "pg-btn pg-btn-sm" "Revoke" "revoke_slot" cid ro) (cell-muted "--")))
-             (row (put (put (map) "cls" "")
-                       "cells" (vec (cell-txt "pg-os-mono" cid)
-                                    (cell-txt "pg-os-mono" (cat own "@g" (str (j/jget-int c "owner_gen" 1))))
-                                    (cell-txt "pg-os-mono" (cat oid "@" (str (j/jget-int c "obj_epoch" 1))))
-                                    (cell-txt "pg-os-mono" (osc/format-rights-mask (sk/vi c "rights")))
-                                    (cell-txt "pg-os-mono" fl-txt)
-                                    (cell-badge (cat "pg-os-badge " (if valid "pg-os-badge-ok" "pg-os-badge-err"))
-                                                (if valid "VALID" "STALE/REVOKED"))
+             (act (if valid (cell-btn nil "Revoke" "revoke_slot" cid ro) (cell-muted "--")))
+             (tr (row "" (vec (mono cid)
+                                    (mono (cat own "@g" (str (j/jget-int c "owner_gen" 1))))
+                                    (mono (cat oid "@" (str (j/jget-int c "obj_epoch" 1))))
+                                    (mono (osc/format-rights-mask (sk/vi c "rights")))
+                                    (mono fl-txt)
+                                    (if valid (cell-badge "ok" "VALID") (cell-badge "err" "STALE/REVOKED"))
                                     act))))
-        (cap-rows-lp (cdr cids) caps objs doms ro (cons row acc) (fx+ cnt 1)))))
+        (cap-rows-lp (cdr cids) caps objs doms ro (cons tr acc) (fx+ cnt 1)))))
 
   ;; Build Frames table rows.
   (def- fr-rows-lp ((fids (list str)) (frs (map str any)) (acc (list any)) (cnt i64)) -> (vec any)
@@ -223,27 +176,26 @@
              (ts (sk/vv f "tombstones"))
              (ts-s (if (fx= (len ts) 0) "--" (sk/join-vec ts 0 ", ")))
              (hid (j/jget-str f "handle_id" (cat fid "@" (str (sk/vi f "moves")))))
-             (row (put (put (map) "cls" "")
-                       "cells" (vec (cell-txt "pg-os-mono" fid)
-                                    (cell-txt "pg-os-mono" hid)
-                                    (cell-txt "pg-os-mono" (sk/vs f "owner"))
+             (tr (row "" (vec (mono fid)
+                                    (mono hid)
+                                    (mono (sk/vs f "owner"))
                                     (cell-txt "" (sk/vs f "state"))
-                                    (cell-txt "pg-os-mono" (str (j/jget-int f "byte_len" 4096)))
-                                    (cell-txt "pg-os-mono" ts-s)
+                                    (mono (str (j/jget-int f "byte_len" 4096)))
+                                    (mono ts-s)
                                     (cell-txt "" (sk/vs f "label"))))))
-        (fr-rows-lp (cdr fids) frs (cons row acc) (fx+ cnt 1)))))
+        (fr-rows-lp (cdr fids) frs (cons tr acc) (fx+ cnt 1)))))
 
   ;; Build reversed (newest-first) IPC list items in a single O(N) pass.
   (def- ipc-items-lp ((ipc (vec any)) (i i64) (acc (list any)) (cnt i64)) -> (vec any)
     (if (fx>= i (len ipc))
       (if (fx= cnt 0)
-        (vec (put (put (map) "cls" "pg-os-muted") "text" "No linear transfers recorded yet."))
+        (vec (leaf "li" "pg-os-muted" "No linear transfers recorded yet."))
         (sk/list-vec acc))
       (let* ((r (at ipc i))
              (line (cat "#" (str (get-or r "seq" "?")) " " (sk/vs r "src") " -> " (sk/vs r "dst")
                         " [" (j/jget-str r "chan" "o_ipc") "] frame=" (sk/vs r "frame")
                         " (" (str (j/jget-int r "bytes" 4096)) " B)")))
-        (ipc-items-lp ipc (fx+ i 1) (cons (put (put (map) "cls" "pg-os-mono") "text" line) acc) (fx+ cnt 1)))))
+        (ipc-items-lp ipc (fx+ i 1) (cons (leaf "li" "pg-os-mono" line) acc) (fx+ cnt 1)))))
 
   ;; Build VFS table rows.
   (def- vfs-rows-lp ((files (vec any)) (i i64) (acc (list any)) (cnt i64)) -> (vec any)
@@ -252,160 +204,79 @@
       (let* ((f (at files i))
              (p (sk/vs f "path"))
              (is-app (s/starts-with p "/apps/alienpic/"))
-             (btn (cell-btn "pg-btn pg-btn-sm" (if is-app "Open in IDE" "Cat")
+             (btn (cell-btn nil (if is-app "Open in IDE" "Cat")
                             (if is-app "open_vfs" "cat_vfs") p nil))
-             (row (put (put (map) "cls" "")
-                       "cells" (vec (cell-txt "pg-os-mono" p)
-                                    (cell-txt "pg-os-mono" (cat "r" (str (j/jget-int f "rev" 1))))
-                                    (cell-txt "pg-os-mono" (str (sk/vi f "bytes")))
+             (tr (row "" (vec (mono p)
+                                    (mono (cat "r" (str (j/jget-int f "rev" 1))))
+                                    (mono (str (sk/vi f "bytes")))
                                     (cell-txt "" (if (sk/vb f "readonly") "ro (immutable)" "rw"))
                                     btn))))
-        (vfs-rows-lp files (fx+ i 1) (cons row acc) (fx+ cnt 1)))))
+        (vfs-rows-lp files (fx+ i 1) (cons tr acc) (fx+ cnt 1)))))
 
   ;; Build reversed (newest-first) Audit log list items with severity classes in a single O(N) pass.
   (def- audit-items-lp ((aud (vec any)) (i i64) (acc (list any)) (cnt i64)) -> (vec any)
     (if (fx>= i (len aud))
       (if (fx= cnt 0)
-        (vec (put (put (map) "cls" "pg-os-muted") "text" "Audit log empty."))
+        (vec (leaf "li" "pg-os-muted" "Audit log empty."))
         (sk/list-vec acc))
       (let* ((line (str (at aud i)))
              (cls (cond
                     ((any-wb-p line (list "DENY" "ERR_" "TRAP" "FAULT" "REVOKE")) "pg-os-mono pg-os-term-err")
                     ((any-wb-p line (list "SUPERVISOR" "IPC MOVE" "GRANT" "CONSUME" "BOOT")) "pg-os-mono pg-os-term-ok")
                     (t "pg-os-mono"))))
-        (audit-items-lp aud (fx+ i 1) (cons (put (put (map) "cls" cls) "text" line) acc) (fx+ cnt 1)))))
+        (audit-items-lp aud (fx+ i 1) (cons (leaf "li" cls line) acc) (fx+ cnt 1)))))
 
-  ;; Build a declarative table block.
+  ;; Fill out[i..] with one `th` per header.
+  (def- th-lp ((xs (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len xs)) out (th-lp xs (fx+ i 1) (put out i (leaf "th" "" (str (at xs i)))))))
+
+  ;; Inspector table with a header row.
   (def- blk-table ((headers (vec any)) (rows (vec any))) -> (map str any)
-    (put (put (put (map) "kind" "table") "headers" headers) "rows" rows))
+    (vt/tnode "table" "pg-os-table" nil
+              (vec (vt/tnode "thead" "" nil (vec (row "" (th-lp headers 0 (vec-make (len headers) nil)))))
+                   (vt/tnode "tbody" "" nil rows))))
 
-  ;; Build a declarative title block.
-  (def- blk-title ((cls str) (text str)) -> (map str any)
-    (put (put (put (map) "kind" "title") "cls" cls) "text" text))
-
-  ;; Build a declarative list block.
-  (def- blk-list ((items (vec any))) -> (map str any)
-    (put (put (map) "kind" "list") "items" items))
-
-  ;; Build declarative UI blocks for any of the 5 AlienOS Kernel Inspector tabs.
-  (def os-ui-inspector-model ((tab str) (snap (map str any)) (focus str) (ro bool)) -> (map str any)
+  ;; View tree of any of the 5 AlienOS Kernel Inspector tabs.
+  (def os-ui-inspector-tree ((tab str) (snap (map str any)) (focus str) (ro bool)) -> (map str any)
     (let ((blocks
             (cond
               ((equal tab "domains")
                (let* ((doms (sk/vm snap "domains"))
-                      (nms (sort-doms (map-keys doms) doms)))
+                      (ks (map-keys doms))
+                      (nms (sk/sort-desc (dom-keys ks doms 0 (vec-make (len ks) nil)))))
                  (vec (blk-table (vec "Domain" "Role" "Status" "Gen" "Restarts" "Action")
-                                 (dom-rows-lp nms doms focus ro nil 0)))))
+                                 (dom-rows-lp nms 0 doms focus ro nil)))))
               ((equal tab "caps")
                (let* ((objs (sk/vm snap "objects"))
                       (caps (sk/vm snap "caps"))
                       (doms (sk/vm snap "domains"))
-                      (subbar (put (put (put (put (map) "kind" "subbar")
-                                        "title" "Authoritative ObjectTable (checked 52-bit monotonic epochs)")
-                                        "btnText" "Restore Defaults (init)")
-                                   "disabled" (j/json-bool ro))))
+                      (subbar (vt/tnode "div" "pg-os-subbar" nil
+                                        (vec (leaf "span" "pg-os-subbar-title" "Authoritative ObjectTable (checked 52-bit monotonic epochs)")
+                                             (vt/tbtn "pg-btn pg-btn-sm pg-btn-primary" "Restore Defaults (init)" "restore" ""
+                                                      (j/json-bool ro))))))
                  (vec subbar
                       (blk-table (vec "Object" "Kind" "Owner" "Epoch" "Revoked?" "Action")
                                  (obj-rows-lp (map-keys objs) objs ro nil 0))
-                      (blk-title "pg-os-subbar-title pg-os-mt" "Capability Slots (generation-bound & one-shot scoped)")
+                      (leaf "div" "pg-os-subbar-title pg-os-mt" "Capability Slots (generation-bound & one-shot scoped)")
                       (blk-table (vec "Cap" "Owner" "Obj@Ep" "Rights" "Flags" "Status" "Action")
                                  (cap-rows-lp (map-keys caps) caps objs doms ro nil 0)))))
               ((equal tab "frames")
                (let* ((frs (sk/vm snap "frames"))
                       (ipc (sk/vv snap "ipc")))
-                 (vec (blk-title "pg-os-subbar-title" "Linear IPC Frames (transferable ArrayBuffer ownership + ERR_MOVED tombstones)")
+                 (vec (leaf "div" "pg-os-subbar-title" "Linear IPC Frames (transferable ArrayBuffer ownership + ERR_MOVED tombstones)")
                       (blk-table (vec "Frame" "Handle" "Owner" "State" "Bytes" "Tombstones" "Label")
                                  (fr-rows-lp (map-keys frs) frs nil 0))
-                      (blk-title "pg-os-subbar-title pg-os-mt" (cat "Recent Zero-Copy Transfers (" (str (len ipc)) ")"))
-                      (blk-list (ipc-items-lp ipc 0 nil 0)))))
+                      (leaf "div" "pg-os-subbar-title pg-os-mt" (cat "Recent Zero-Copy Transfers (" (str (len ipc)) ")"))
+                      (vt/tnode "ul" "pg-os-list" nil (ipc-items-lp ipc 0 nil 0)))))
               ((equal tab "vfs")
                (if (sk/vb snap "vfs_redacted")
-                 (vec (blk-title "pg-os-term-err"
+                 (vec (leaf "div" "pg-os-term-err"
                         "VFS listing redacted: shell lacks valid o_vfs READ (1) capability. Click Restore Defaults in Caps & Objects to recover."))
                  (vec (blk-table (vec "Path" "Rev" "Bytes" "Access" "Action")
                                  (vfs-rows-lp (sk/vv snap "vfs_files") 0 nil 0)))))
               (t
-               (vec (blk-list (audit-items-lp (sk/vv snap "audit") 0 nil 0)))))))
-      (sk/ok1 "blocks" blocks)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Kernel Inspector & Health Strip View Trees (rendered by buildTree in playground_core_bridge.mjs)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Convert one inspector table cell model (text, badge, muted, btn) into a `td` node.
-  (def- cell-tree ((c (map str any))) -> (map str any)
-    (let ((kind (j/jget-str c "kind" "text"))
-          (txt (sk/vs c "text"))
-          (cls (sk/vs c "cls")))
-      (cond
-        ((equal kind "badge") (vt/tnode "td" "" nil (vec (vt/tnode "span" cls txt (vec)))))
-        ((equal kind "muted") (vt/tnode "td" "" nil (vec (vt/tnode "span" "pg-os-muted" txt (vec)))))
-        ((equal kind "btn")
-         (vt/tnode "td" "" nil (vec (vt/tbtn cls txt (sk/vs c "act") (sk/vs c "arg")
-                                       (get-or c "disabled" (j/json-false))))))
-        (t (vt/tnode "td" cls txt (vec))))))
-
-  ;; Convert one inspector block model (title, subbar, table, list) into a view-tree node.
-  (def- block-tree ((b (map str any))) -> (map str any)
-    (let ((kind (sk/vs b "kind")))
-      (cond
-        ((equal kind "title") (vt/tnode "div" (sk/vs b "cls") (sk/vs b "text") (vec)))
-        ((equal kind "subbar")
-         (vt/tnode "div" "pg-os-subbar" nil
-                (vec (vt/tnode "span" "pg-os-subbar-title" (sk/vs b "title") (vec))
-                     (vt/tbtn "pg-btn pg-btn-sm pg-btn-primary" (sk/vs b "btnText") "restore" ""
-                           (get-or b "disabled" (j/json-false))))))
-        ((equal kind "table")
-         (vt/tnode "table" "pg-os-table" nil
-                (vec (vt/tnode "thead" "" nil (vec (vt/tnode "tr" "" nil (vmap (sk/vv b "headers") "th"))))
-                     (vt/tnode "tbody" "" nil (vmap (sk/vv b "rows") "tr")))))
-        ((equal kind "list") (vt/tnode "ul" "pg-os-list" nil (vmap (sk/vv b "items") "li")))
-        (t (vt/tnode "div" "" nil (vec))))))
-
-  ;; Convert one inspector model element x of kind (th, td, tr, li, blk) into a view-tree node.
-  (def- conv-one ((kind str) (x any)) -> (map str any)
-    (cond
-      ((equal kind "th") (vt/tnode "th" "" (if (stringp x) x (str x)) (vec)))
-      ((equal kind "td") (cell-tree x))
-      ((equal kind "tr") (vt/tnode "tr" (sk/vs x "cls") nil (vmap (sk/vv x "cells") "td")))
-      ((equal kind "li") (vt/tnode "li" (sk/vs x "cls") (sk/vs x "text") (vec)))
-      (t (block-tree x))))
-
-  ;; Fill out[i..] with conv-one of kind over xs[i..].
-  (def- vmap-lp ((xs (vec any)) (kind str) (i i64) (out (!vec any))) -> (vec any)
-    (if (fx>= i (len xs)) out (vmap-lp xs kind (fx+ i 1) (put out i (conv-one kind (at xs i))))))
-
-  ;; Map vector xs through conv-one of kind in O(N).
-  (def- vmap ((xs (vec any)) (kind str)) -> (vec any)
-    (vmap-lp xs kind 0 (vec-make (len xs) nil)))
-
-  ;; Build one health-strip pill button node (focus act) from its view-model.
-  (def- pill-tree ((p (map str any))) -> (map str any)
-    (put (put (vt/tnode "button" (sk/vs p "cls") nil
-                     (vec (vt/tnode "span" "pg-os-pill-dot" (sk/vs p "dot") (vec))
-                          (vt/tnode "span" "pg-os-pill-name" (sk/vs p "short") (vec))
-                          (vt/tnode "span" "pg-os-pill-gen" (sk/vs p "gen") (vec))))
-              "act" "focus")
-         "arg" (sk/vs p "dom")))
-
-  ;; Fill out[i..] with pill-tree over pills[i..], adding each pill title attribute.
-  (def- pills-lp ((ps (vec any)) (i i64) (out (!vec any))) -> (vec any)
-    (if (fx>= i (len ps))
-      out
-      (let ((p (at ps i)))
-        (pills-lp ps (fx+ i 1) (put out i (put (pill-tree p) "attrs" (put (map) "title" (sk/vs p "title"))))))))
-
-  ;; Build the Kernel Inspector tab view tree for the AlienOS DOM shell.
-  (def os-ui-inspector-tree ((tab str) (snap (map str any)) (focus str) (ro bool)) -> (map str any)
-    (let ((blocks (sk/vv (os-ui-inspector-model tab snap focus ro) "blocks")))
-      (sk/ok1 "tree" (vt/tnode "div" "pg-os-tab-wrap" nil (vmap blocks "blk")))))
-
-  ;; Build health-strip pill button view trees plus tick badge text.
-  (def os-ui-health-tree ((snap (map str any)) (idle (map str any))) -> (map str any)
-    (let* ((hm (os-ui-health-model snap idle))
-           (pills (sk/vv hm "pills")))
-      (put (sk/ok1 "pills" (pills-lp pills 0 (vec-make (len pills) nil)))
-           "badge" (sk/vs hm "badge"))))
+               (vec (vt/tnode "ul" "pg-os-list" nil (audit-items-lp (sk/vv snap "audit") 0 nil 0)))))))
+      (vt/tnode "div" "pg-os-tab-wrap" nil blocks)))
 
   ;; Build one AlienOS terminal entry view tree (optional `alien-os> cmd` echo + classified output block).
   (def os-ui-term-entry ((cmd str) (text str) (is-err bool)) -> (map str any)
@@ -414,10 +285,43 @@
            "tree" (vt/tnode "div" "pg-os-term-entry" nil
                             (if (equal cmd "") (vec out) (vec (vt/tnode "div" "pg-os-term-cmd" (cat "alien-os> " cmd) (vec)) out))))))
 
+  ;; Click action of a chrome button by its data key: workspace mode, inspector tab, or shell scenario.
+  (def- chrome-act ((key str)) -> str
+    (cond ((equal key "ws-mode") "mode") ((equal key "os-tab") "tab") (t "run")))
+
+  ;; UI ops showing workspace mode (root layout plus the pressed mode button).
+  (def ws-ops ((mode str)) -> (list any)
+    (list (vec "data" "pg-root" "osMode" mode)
+          (vt/op-pick ".pg-ws-mode-btn" "wsMode" mode "pg-ws-active" "aria-pressed")))
+
+  ;; AlienOS chrome reducer: apply event type ("tab" / "mode" / "focus" with arg, or "refresh") to st {tab, mode, focus}
+  ;; and return the next state with the UI ops it needs. The inspector renders on a tab click, or on a focus / refresh
+  ;; while the workspace shows it; the health strip renders only on refresh (its pills keep keyboard focus otherwise).
+  (def os-ui-ev ((type str) (arg str) (st (map str any)) (snap (map str any)) (idle (map str any)) (ro bool)) -> (map str any)
+    (let* ((tab-p (equal type "tab"))
+           (mode-p (equal type "mode"))
+           (focus-p (equal type "focus"))
+           (tab (cond (tab-p arg) (focus-p "domains") (t (j/jget-str st "tab" "domains"))))
+           (mode (cond ((not mode-p) (j/jget-str st "mode" "playground"))
+                       ((or (equal arg "split") (equal arg "os")) arg)
+                       (t "playground")))
+           (focus (if focus-p arg (sk/vs st "focus")))
+           (live (fx> (len snap) 0))
+           (see (and live (not mode-p) (or tab-p (not (equal mode "playground")))))
+           (o1 (if see (list (vec "kids" "pg-os-insp-body" (vec (os-ui-inspector-tree tab snap focus ro)))) nil))
+           (o2 (if (and live (equal type "refresh"))
+                 (let ((h (os-ui-health-tree snap idle)))
+                   (cons (vec "kids" "pg-os-health-strip" (get h "pills"))
+                         (cons (vec "text" "pg-os-tick-badge" (get h "badge")) o1)))
+                 o1))
+           (o3 (if (or tab-p focus-p) (cons (vt/op-pick ".pg-os-insp-tab" "osTab" tab "pg-tab-active" "aria-selected") o2) o2)))
+      (put (sk/ok1 "ops" (sk/list-vec (if mode-p (ws-ops mode) o3)))
+           "st" (put (put (put (map) "tab" tab) "mode" mode) "focus" focus))))
+
   ;; Button view tree for one static chrome control: active state, aria flag, data-<key> attribute, and act arg.
   (def- chrome-btn ((cls str) (label str) (key str) (arg str) (on bool) (aria str)) -> (map str any)
     (let ((a0 (put (map) (cat "data-" key) arg)))
-      (put (vt/tbtn cls label "static" arg (j/json-false))
+      (put (vt/tbtn cls label (chrome-act key) arg (j/json-false))
            "attrs" (if (equal aria "") a0 (put a0 aria (if on "true" "false"))))))
 
   ;; Fill out[i..] from #(arg label mutating) rows as OS shell scenario buttons (mutating ones disabled when ro).
@@ -438,7 +342,7 @@
         (tabs-lp rows cls on-cls key aria (fx+ i 1)
                  (put out i (chrome-btn (if (fx= i 0) (cat cls " " on-cls) cls) (at r 1) key (at r 0) (fx= i 0) aria))))))
 
-  ;; Static AlienOS chrome controls (workspace modes, Kernel Inspector tabs, shell scenarios) as view trees.
+  ;; UI ops mounting the AlienOS chrome controls: workspace modes, Kernel Inspector tabs, shell scenarios, reboot lock.
   (def os-ui-static ((ro bool)) -> (map str any)
     (let ((modes (vec (vec "playground" "Playground") (vec "split" "Split") (vec "os" "AlienOS")))
           (tabs (vec (vec "domains" "Domains") (vec "caps" "Caps & Objects") (vec "frames" "Linear Frames")
@@ -446,10 +350,14 @@
           (scen (vec (vec "ps" "ps" nil) (vec "caps" "caps" nil) (vec "test-uam" "Test ERR_MOVED" t)
                      (vec "test-ai-security" "Test AI One-Shot" t) (vec "revoke-obj o_db" "Revoke o_db" t)
                      (vec "crash aliendw" "Crash AlienDW" t) (vec "restore-defaults" "Restore Defaults" t))))
-      (put (put (sk/ok1
-                     "wsModes" (tabs-lp modes "pg-ws-mode-btn" "pg-ws-active" "ws-mode" "aria-pressed" 0 (vec-make 3 nil)))
-                "inspTabs" (map-role-tab (tabs-lp tabs "pg-tab pg-os-insp-tab" "pg-tab-active" "os-tab" "aria-selected" 0 (vec-make 5 nil)) 0))
-           "scenarios" (scen-lp scen ro 0 (vec-make (len scen) nil)))))
+      (sk/ok1 "ops"
+              (vec (vec "add" "pg-ws-toggle"
+                        (tabs-lp modes "pg-ws-mode-btn" "pg-ws-active" "ws-mode" "aria-pressed" 0 (vec-make 3 nil)))
+                   (vec "add" "pg-os-insp-tabs"
+                        (map-role-tab (tabs-lp tabs "pg-tab pg-os-insp-tab" "pg-tab-active" "os-tab" "aria-selected" 0
+                                               (vec-make 5 nil)) 0))
+                   (vec "pre" "pg-os-scenarios" (scen-lp scen ro 0 (vec-make (len scen) nil)))
+                   (vec "off" "pg-os-reboot-btn" (j/json-bool ro))))))
 
   ;; Add role="tab" to every button node of xs[i..] (in place on a fresh vector).
   (def- map-role-tab ((xs (vec any)) (i i64)) -> (vec any)

@@ -17,6 +17,7 @@
 (import web_bridge :as b)
 (import alienpic_pg_ops_a :as pga)
 (import alienpic_pg_ops_b :as pgb)
+(import host_wire.alienpic_pg_host :as pgh)
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Hygienic Fail-Closed Macros & Compile-Time Helpers
@@ -906,9 +907,9 @@
        (:ge-i "recStatus" 400 "tailStatus" 400 "deepLetStatus" 400 "deepCondStatus" 400 "mulOvfStatus" 400 "negOvfStatus" 400)
        (:has-s "recBody" "depth limit" "tailBody" "depth limit" "deepLetBody" "depth limit"
                "deepCondBody" "depth limit" "mulOvfBody" "integer overflow" "negOvfBody" "integer overflow"))
-      ("AQL delete + backend_compact WAL compaction + checkpoint reload failed"
+      ("AQL delete + WAL compaction + checkpoint reload failed"
        (:sub "delRes" (:sub "body" (:t "ok") (:eq-i "affected" 1)))
-       (:t "hasBundle" "compactedOk") (:gt-i "crc" 0) (:eq-i "compactedWalLen" 36)
+       (:t "hasBundle") (:eq-i "compactStatus" 201 "compactedWalLen" 36)
        (:expr (fx= (j/jget-int r "postCheckId" -1) (j/jget-int r "newPostId" -2)))))
     (print "[PASS] 7. Interactive AlienDB AlienQL (AQL) + render-only SQL export + ADBM/ADBC/ADBW WAL replay & compaction verified")
     (chk-json* r
@@ -1411,11 +1412,11 @@
         "  } finally { fs.rmSync(td, { recursive: true, force: true }); }"
         "};"
         "// Low: callable caller toJSON fails closed, own array.map never runs, TypedArray rejected"
-        "throws(() => br.pgCoreCall('app_tab_stack', { tab: 'wh', toJSON: () => ({ op: 'hijack' }) }), /Unsafe JSON RPC params/);"
+        "throws(() => br.pgCoreCall('app_stack_open', { stack: 'ml', toJSON: () => ({ op: 'hijack' }) }), /Unsafe JSON RPC params/);"
         "const arr = Object.assign([1, 2], { map: () => assert.fail('hijack_map') });"
-        "const tj = br.pgCoreCall('app_tab_stack', { tab: 'wh', arr });"
-        "eq(tj.ok, true); eq(tj.stack, 'warehouse');"
-        "throws(() => br.pgCoreCall('app_tab_stack', { tab: 'wh', buf: new Uint8Array([1]) }), TypeError);"
+        "const tj = br.pgCoreCall('app_stack_open', { stack: 'warehouse', arr });"
+        "eq(tj.ok, true); eq(tj.tab, 'wh');"
+        "throws(() => br.pgCoreCall('app_stack_open', { stack: 'warehouse', buf: new Uint8Array([1]) }), TypeError);"
         "// M1 & M2: split R|W + G slots do not satisfy R|W|G default; vfsStat skips G-only slot when rights===0"
         "const h1 = await osh.createAlienOsHost({ osWasmBytes: osBytes });"
         "const derive = (s, dom, r, p) => eq(h1.execAs('init', 'cap_derive', [s, dom, r, 0, '', p]).ok, true);"
@@ -1479,7 +1480,7 @@
         "const r3 = await pm2.loadPack('ok', { preCacheCheck: async () => { sharedView[0] = 77; } });"
         "eq(r3.bytes[0], 10);"
         "const r4 = await pm2.loadPack('ok'); eq(r4.fromCache, true); eq(r4.bytes[0], 10);"
-        "// M4 + R3 M1: non-string callerDomain rejected, osGate receiver preserved, throwing postcheck returns 403"
+        "// M4 + R3 M1: non-string callerDomain rejected, osGate receiver preserved"
         "const gate = { tag: 'BOUND_OK', getBootId() { return 1; }, checkDbRead() { return { ok: true }; }, checkDbWrite() { return { ok: true }; },"
         "  authorizeConfirmedDraft() { return this.tag === 'BOUND_OK' ? { ok: true } : { ok: false, error: 'lost_this' }; } };"
         "const e4 = await mkEng({ osGate: gate });"
@@ -1490,15 +1491,6 @@
         "  const tok = e4.createPendingConfirmToken({ action: 'draft_caption', normalizedArgs: { world: 'Europa', caption: 'hi' }, llmGenId: 1 });"
         "  eq(e4.executeConfirmedDraft(tok.nonce, { world: 'Europa', caption: 'hi', llmGenId: 1 }).ok, true);"
         "} finally { e4.close(); }"
-        "const r3Stub = \"export function pgCoreCall(op, p, c) { if (op === 'engine_postcheck') throw new Error('postcheck_boom'); return real(op, p, c); }\";"
-        "await withStub('w6b-r3-', 'playground_engine.mjs', r3Stub, async (_s, eng2) => {"
-        "  const e5 = await eng2.createPlaygroundEngine({ compilerWasmBytes: rdB('alien_touch_compiler.wasm'), backendWasmBytes: rdB('alienpic_backend.wasm') });"
-        "  try {"
-        "    await e5.init('');"
-        "    const badPost = await e5.request({ method: 'GET', path: '/api/feed' });"
-        "    eq(badPost.status, 403); eq(badPost.route, 'postcheck_failed');"
-        "  } finally { e5.close(); }"
-        "});"
         "console.log('WAVE6B_R2_REGRESS_OK');"))
     "WAVE6B_R2_REGRESS_OK" "Wave 6B R2 regressions"))
 
@@ -1637,8 +1629,8 @@
     "const te = bt(br.pgCoreCall('os_ui_term_entry', { cmd: 'ps', text: 'TRAP ERR_MOVED', isErr: false }).tree);"
     "eq(te.children.length, 2); eq(txt(te.children[0]), 'alien-os> ps'); eq(te.children[1].attrs.class, 'pg-os-term-err');"
     "let acted = null;"
-    "const insp = br.pgCoreCall('os_ui_inspector', { tab: 'caps', snap: { objects: {}, caps: {}, domains: {} }, focused: '', framedReadOnly: true });"
-    "const it = br.buildTree(doc, insp.tree, (n) => { acted = n.act; });"
+    "const insp = br.pgCoreCall('os_ui_ev', { type: 'tab', arg: 'caps', st: {}, snap: { objects: {}, caps: {}, domains: {} }, ro: true });"
+    "const it = br.buildTree(doc, insp.ops.find(([k]) => k === 'kids')[2][0], (n) => { acted = n.act; });"
     "const rb = it.children[0].children[1]; eq(rb.tag, 'button'); eq(rb.disabled, true); await rb.fire('click'); eq(acted, 'restore');"
     "// buildTree hardening: per-namespace tag allowlists, unsafe attrs/URL schemes refused, SVG class via setAttribute."
     "const SVG = 'http://www.w3.org/2000/svg';"
@@ -1784,6 +1776,7 @@
                     (cons (pga/w12c-regress-script) "W12C_PURE_FLOWS_OK")
                     (cons (pga/w12j-regress-script) "W12J_PURE_FLOWS_OK"))
               "Alien-H syntax toggle E2E"))
+         (_ (pgh/run-host-checks js-bin root dist))
          (par-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_data/alienpic_ml_feature_parity.json")) "alienpic_ml_feature_parity.json parse failed"))
          (ood-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_data/alienpic_llm_ood_prompts.json")) "alienpic_llm_ood_prompts.json parse failed"))
          (ood-tcs (jvec-at ood-v "prompts"))

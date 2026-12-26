@@ -4,7 +4,7 @@
 (module pg_step_kit
   (export k-step k-done done-err done-ok0 ok-map ok1 fail-map err-map r-ok r-err r-get r-out r-str vs vi vb vm vv vf as-i64 num-or
           list-vec rev-vec vec-push js-str js-fixed1 ms1 refused-p st2 mdot fmt-f1 fmt-f2 fmt-f3 clamp-i join-vec
-          digit-p to-i32 rev-onto ascii-lower)
+          digit-p to-i32 rev-onto ascii-lower sort-desc)
   (import sjson :as j)
 
   ;; Request the host step `step` and resume script v at program counter pc with its result.
@@ -206,4 +206,41 @@
   (def ms1 ((r any)) -> str (cat (js-fixed1 (j/jget-f64 r "ms" 0.0)) " ms"))
 
   ;; Gate result refused (an object with ok === false).
-  (def refused-p ((r any)) -> bool (and (mapp r) (eq (get-or r "ok" nil) (j/json-false)))))
+  (def refused-p ((r any)) -> bool (and (mapp r) (eq (get-or r "ok" nil) (j/json-false))))
+
+  ;; Merge two descending sorted runs src[i..mid) and src[mid..hi) into dst[k..hi) stably (tail-recursive).
+  (def- merge-desc-lp ((src (vec any)) (dst (!vec any)) (i i64) (j i64) (mid i64) (hi i64) (k i64)) -> (!vec any)
+    (cond
+      ((fx>= k hi) dst)
+      ((fx>= i mid) (merge-desc-lp src (put dst k (at src j)) i (fx+ j 1) mid hi (fx+ k 1)))
+      ((fx>= j hi) (merge-desc-lp src (put dst k (at src i)) (fx+ i 1) j mid hi (fx+ k 1)))
+      ((fx>= (car (at src i)) (car (at src j)))
+       (merge-desc-lp src (put dst k (at src i)) (fx+ i 1) j mid hi (fx+ k 1)))
+      (t (merge-desc-lp src (put dst k (at src j)) i (fx+ j 1) mid hi (fx+ k 1)))))
+
+  ;; Run one bottom-up merge pass of width w across src[0..n) into dst.
+  (def- msort-desc-runs ((src (vec any)) (dst (!vec any)) (n i64) (w i64) (lo i64)) -> (!vec any)
+    (if (fx>= lo n)
+      dst
+      (let* ((mid0 (fx+ lo w))
+             (mid (if (fx> mid0 n) n mid0))
+             (hi0 (fx+ mid w))
+             (hi (if (fx> hi0 n) n hi0)))
+        (msort-desc-runs src (merge-desc-lp src dst lo mid mid hi lo) n w hi))))
+
+  ;; Iterative O(N log N) stable bottom-up merge sort on a (key . value) vector (O(1) stack).
+  (def- msort-desc-pass ((src (vec any)) (n i64) (w i64)) -> (vec any)
+    (if (fx>= w n)
+      src
+      (let ((next (msort-desc-runs src (vec-make n nil) n w 0)))
+        (msort-desc-pass next n (fxshl w 1)))))
+
+  ;; Values of a sorted (key . value) vector in O(N).
+  (def- strip-keys-lp ((src (vec any)) (i i64) (n i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i n)
+      out
+      (strip-keys-lp src (fx+ i 1) n (put out i (cdr (at src i))))))
+
+  ;; Values of the (integer key . value) pairs xs by descending key, stable, in O(N log N) time and O(1) stack.
+  (def sort-desc ((xs (vec any))) -> (vec any)
+    (let ((n (len xs))) (strip-keys-lp (msort-desc-pass xs n 1) 0 n (vec-make n nil)))))
