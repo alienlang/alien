@@ -115,12 +115,34 @@
                          (let ((rk (get hdr "kid"))) (or (null rk) (stringp rk)))
                          (let ((rt (get hdr "typ"))) (or (null rt) (stringp rt)))))))))))
 
-  ;; Sign a JSON claims object as a compact HS256 JWT, enforcing secret 32..65536 bytes and JSON depth <= 60.
+  ;; True iff every byte of s[i..n) is 0 (constant-time full scan without early exit).
+  (def- all-zero-loop ((s str) (i i64) (n i64) (acc i64)) -> bool
+    (if (fx>= i n) (fx= acc 0)
+      (all-zero-loop s (fx+ i 1) n (fxor acc (byte s i)))))
+
+  ;; True iff s is non-empty and consists solely of zero bytes.
+  (def- all-zero-p ((s str)) -> bool
+    (let ((n (len s))) (and (fx> n 0) (all-zero-loop s 0 n 0))))
+
+  ;; True iff any byte in s[i..n) is whitespace, NUL, or ASCII control (<= 32 or >= 127).
+  (def- origin-bad-byte-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (fx<= b 32) (fx>= b 127))) t)
+      (t (origin-bad-byte-p s (fx+ i 1) n))))
+
+  ;; True iff expected-origin is non-empty, not "null", <= 2048 bytes, and free of whitespace/control bytes.
+  (def- origin-ok-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n 2048) (not (equal s "null")) (not (origin-bad-byte-p s 0 n)))))
+
+  ;; Sign a JSON claims object as a compact HS256 JWT, enforcing secret 32..65536 non-zero bytes and JSON depth <= 60.
   (def jwt-sign-hs256 ((secret str) (payload-json str)) -> (res/Result str str)
     (let ((pn (len payload-json)) (sn (len secret)))
       (cond
         ((fx< sn 32) (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
         ((fx> sn 65536) (res/Err "auth-jwt: HS256 secret exceeds 65536 bytes"))
+        ((all-zero-p secret) (res/Err "auth-jwt: HS256 secret must not be all zero"))
         ((fx> pn 8192) (res/Err "auth-jwt: payload exceeds 8192 bytes"))
         ((not (jwt-checked-json-p payload-json nil nil 0))
          (res/Err "auth-jwt: invalid JWT claims JSON or depth exceeds 60"))
@@ -133,7 +155,7 @@
 
   ;; Strictly verify a compact HS256 JWT, enforcing 3 nonempty canonical base64url segments, Lean-verified
   ;; jwt_checked JSON/alg/crit validation (alg-mask=1, depth<=60), constant-time HMAC-SHA256 before payload
-  ;; decoding, secret 32..65536B, required exp, nbf, and iss/aud.
+  ;; decoding, secret 32..65536B non-zero, required exp, nbf, and iss/aud.
   (def jwt-verify-hs256 ((secret str) (token str) (now-unix i64)
                          (expected-iss (? str)) (expected-aud (? str))) -> (res/Result str str)
     (let* ((n (len token))
@@ -143,6 +165,7 @@
       (cond
         ((fx< sn 32) (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
         ((fx> sn 65536) (res/Err "auth-jwt: HS256 secret exceeds 65536 bytes"))
+        ((all-zero-p secret) (res/Err "auth-jwt: HS256 secret must not be all zero"))
         ((fx<= now-unix 0) (res/Err "auth-jwt: trusted wall-clock time unavailable (fail-closed)"))
         ((fx> n 8192) (res/Err "auth-jwt: token exceeds 8192 bytes"))
         ((or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) n)
@@ -182,15 +205,17 @@
   ;; Configuration for double-submit + HMAC-bound CSRF protection middleware.
   (struct CsrfCfg (secret str) (cookie-name str) (header-name str) (expected-origin str))
 
-  ;; Construct a validated CsrfCfg, failing closed on weak secrets (< 32 B) or invalid names/origin.
+  ;; Construct a validated CsrfCfg, failing closed on weak/all-zero/oversized secrets or invalid names/origin.
   (def csrf-cfg-build ((secret str) (cookie-name str) (header-name str) (expected-origin str))
     -> (res/Result CsrfCfg str)
     (cond
       ((fx< (len secret) 32) (res/Err "csrf: secret must be at least 32 bytes"))
+      ((fx> (len secret) 65536) (res/Err "csrf: secret exceeds 65536 bytes"))
+      ((all-zero-p secret) (res/Err "csrf: secret must not be all zero"))
       ((not (wt/valid-header-name-p cookie-name)) (res/Err "csrf: invalid cookie name"))
       ((not (wt/valid-header-name-p header-name)) (res/Err "csrf: invalid header name"))
-      ((or (fx= (len expected-origin) 0) (equal expected-origin "null"))
-       (res/Err "csrf: expected-origin must be non-empty and not null"))
+      ((not (origin-ok-p expected-origin))
+       (res/Err "csrf: expected-origin must be non-empty, not null, and free of control bytes"))
       (t (res/Ok (make-csrfcfg secret cookie-name (wt/ascii-lower header-name) expected-origin)))))
 
   ;; Compute the domain-separated HMAC-SHA256 tag for a CSRF token binding session-id and nonce.
@@ -201,8 +226,12 @@
   (def csrf-token-make ((secret str) (session-id str) (nonce str)) -> (res/Result str str)
     (cond
       ((fx< (len secret) 32) (res/Err "csrf: secret must be at least 32 bytes"))
-      ((fx= (len session-id) 0) (res/Err "csrf: session-id must be non-empty"))
-      ((fx< (len nonce) 16) (res/Err "csrf: nonce must be at least 16 bytes"))
+      ((fx> (len secret) 65536) (res/Err "csrf: secret exceeds 65536 bytes"))
+      ((all-zero-p secret) (res/Err "csrf: secret must not be all zero"))
+      ((or (fx= (len session-id) 0) (fx> (len session-id) 1024))
+       (res/Err "csrf: session-id must be 1..1024 bytes"))
+      ((or (fx< (len nonce) 16) (fx> (len nonce) 1024))
+       (res/Err "csrf: nonce must be 16..1024 bytes"))
       (t
        (let* ((nb64 (crypto/base64url-nopad-encode nonce))
               (mac (csrf-compute-mac secret session-id nb64))
@@ -212,8 +241,10 @@
   ;; Authenticate the request token before testing equality with the cookie, so a bad request tag cannot
   ;; use MAC computation time to distinguish a matching cookie from a nonmatching cookie.
   (def csrf-verify ((secret str) (session-id str) (cookie-tok str) (req-tok str)) -> bool
-    (if (or (fx< (len secret) 32) (fx= (len session-id) 0)
-            (fx= (len cookie-tok) 0) (fx= (len req-tok) 0))
+    (if (or (fx< (len secret) 32) (fx> (len secret) 65536) (all-zero-p secret)
+            (fx= (len session-id) 0) (fx> (len session-id) 1024)
+            (fx= (len cookie-tok) 0) (fx> (len cookie-tok) 2048)
+            (fx= (len req-tok) 0) (fx> (len req-tok) 2048))
       nil
       (let* ((n (len req-tok))
              (dot (bytes-find-byte req-tok 0 46)))
@@ -221,17 +252,19 @@
           nil
           (let ((nb64 (sub req-tok 0 dot))
                 (mb64 (sub req-tok (fx+ dot 1) n)))
-            (match (crypto/base64url-nopad-decode nb64)
-              ((res/Err _) nil)
-              ((res/Ok raw-nonce)
-               (if (fx< (len raw-nonce) 16)
-                 nil
-                 (match (crypto/base64url-nopad-decode mb64)
-                   ((res/Err _) nil)
-                   ((res/Ok raw-mac)
-                    (and (fx= (len raw-mac) 32)
-                         (auth-ct-eq raw-mac (csrf-compute-mac secret session-id nb64))
-                         (auth-ct-eq cookie-tok req-tok))))))))))))
+            (if (not (fx= (len mb64) 43))
+              nil
+              (match (crypto/base64url-nopad-decode nb64)
+                ((res/Err _) nil)
+                ((res/Ok raw-nonce)
+                 (if (or (fx< (len raw-nonce) 16) (fx> (len raw-nonce) 1024))
+                   nil
+                   (match (crypto/base64url-nopad-decode mb64)
+                     ((res/Err _) nil)
+                     ((res/Ok raw-mac)
+                      (and (fx= (len raw-mac) 32)
+                           (auth-ct-eq raw-mac (csrf-compute-mac secret session-id nb64))
+                           (auth-ct-eq cookie-tok req-tok)))))))))))))
 
   ;; True iff method is in the strict CSRF safe-method allowlist (GET, HEAD, OPTIONS).
   (def csrf-safe-method-p ((method str)) -> bool
@@ -307,16 +340,20 @@
 
   ;; Fail-closed CSRF middleware enforcing Origin/Sec-Fetch-Site plus double-submit HMAC token verification.
   (def (csrf-middleware !e) ((cfg CsrfCfg) (session-fn (fn (wt/WebReq) (? str) !pure))) -> (mw/PureMiddleware !e) !e
-    (let* ((exp-orig (csrfcfg-expected-origin cfg))
+    (let* ((secret (csrfcfg-secret cfg))
+           (exp-orig (csrfcfg-expected-origin cfg))
            (cname (csrfcfg-cookie-name cfg))
            (hname (wt/ascii-lower (csrfcfg-header-name cfg)))
            (hnlen (len hname))
-           (bad-orig (or (fx= (len exp-orig) 0) (equal exp-orig "null"))))
+           (bad-cfg (or (not (origin-ok-p exp-orig))
+                        (not (wt/valid-header-name-p cname))
+                        (not (wt/valid-header-name-p hname))
+                        (fx< (len secret) 32) (fx> (len secret) 65536) (all-zero-p secret))))
       (lambda ((next (mw/WebHandler !e))) -> (mw/WebHandler !e)
         (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
           (cond
             ((csrf-safe-method-p (wt/webreq-method req)) (funcall next req env))
-            (bad-orig (wt/resp-text 403 "Forbidden: CSRF origin check failed"))
+            (bad-cfg (wt/resp-text 403 "Forbidden: CSRF origin check failed"))
             (t
              (bind ((orig-ok bool) (ctok (? str)) (htok (? str)) (has-h bool) (ct (? str)))
                    (csrf-req-scan (wt/webreq-headers req) exp-orig cname hname hnlen nil nil nil nil nil nil nil nil)

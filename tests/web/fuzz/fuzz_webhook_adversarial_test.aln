@@ -643,7 +643,14 @@
     (chk "trust-missing-path" (null (trust/load-ca-or-system "/nonexistent/alien_webhook_ca_404.pem")))
     (chk "trust-garbage-str" (null (trust/load-ca-or-system "not-a-pem-and-not-a-file")))
     (chk "trust-inline-pem" (not (null (trust/load-ca-or-system "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"))))
-    25))
+    (chk "trust-truncated-pem" (null (trust/load-ca-or-system "-----BEGIN CERTIFICATE-----\nMIIB\n")))
+    (chk "trust-empty-pem-body" (null (trust/load-ca-or-system "-----BEGIN CERTIFICATE----------END CERTIFICATE-----")))
+    (chk "trust-newline-only-pem-body" (null (trust/load-ca-or-system "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n")))
+    (chk "trust-ws-only-pem-body" (null (trust/load-ca-or-system "-----BEGIN CERTIFICATE-----\r\n   \t\r\n-----END CERTIFICATE-----\r\n")))
+    (chk "trust-reversed-pem" (null (trust/load-ca-or-system "-----END CERTIFICATE-----\nMIIB\n-----BEGIN CERTIFICATE-----")))
+    (chk "trust-nul-in-path" (null (trust/load-ca-or-system (cat "/etc/ssl/certs/ca-certificates.crt" (bytes-byte 0) "/evil"))))
+    (chk "trust-nul-in-inline-pem" (null (trust/load-ca-or-system (cat "-----BEGIN CERTIFICATE-----\n" (bytes-byte 0) "MIIB\n-----END CERTIFICATE-----\n"))))
+    32))
 
 ;; Fuzz 500 seeded random backoff / Retry-After inputs proving strict [0, cap] bounds and zero overflow.
 (def- fuzz-backoff-loop ((x i64) (left i64) (cnt i64)) -> i64

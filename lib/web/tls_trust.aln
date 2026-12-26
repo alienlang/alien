@@ -4,15 +4,34 @@
   (import result :as res)
   (export load-ca-or-system)
 
+  ;; True iff s[i..end) contains at least one non-whitespace byte (> 32).
+  (def- has-nonws-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) nil)
+      ((fx> (byte s i) 32) t)
+      (t (has-nonws-p s (fx+ i 1) end))))
+
+  ;; True iff pem is a non-empty, NUL-free string containing a non-whitespace BEGIN/END CERTIFICATE body.
+  (def- pem-cert-ok-p ((pem str)) -> bool
+    (if (or (equal pem "") (fx>= (bytes-find-byte pem 0 0) 0))
+      nil
+      (let ((beg (string-find pem "-----BEGIN CERTIFICATE-----" 0)))
+        (if (fx< beg 0)
+          nil
+          (let* ((body-start (fx+ beg 27))
+                 (end (string-find pem "-----END CERTIFICATE-----" body-start)))
+            (and (fx> end body-start) (has-nonws-p pem body-start end)))))))
+
   ;; Select inline PEM or a file path explicitly, or load the system bundle. Never fall back on bad input.
   (def load-ca-or-system ((ca-pem-or-path str)) -> (? str) (!fs-ro !try)
-    (let ((r (xa-try (lambda ()
-                      (cond
-                        ((equal ca-pem-or-path "") (tls/acr-tls-load-system-ca))
-                        ((fx>= (string-find ca-pem-or-path "-----BEGIN CERTIFICATE-----" 0) 0) ca-pem-or-path)
-                        (t (read-file ca-pem-or-path)))))))
-      (match (res/from-try r)
-        ((res/Ok pem) (if (and (stringp pem) (not (equal pem ""))
-                                 (fx>= (string-find pem "-----BEGIN CERTIFICATE-----" 0) 0)) pem nil))
-        (_ nil))))
+    (if (fx>= (bytes-find-byte ca-pem-or-path 0 0) 0)
+      nil
+      (let ((r (xa-try (lambda ()
+                        (cond
+                          ((equal ca-pem-or-path "") (tls/acr-tls-load-system-ca))
+                          ((fx>= (string-find ca-pem-or-path "-----BEGIN CERTIFICATE-----" 0) 0) ca-pem-or-path)
+                          (t (read-file ca-pem-or-path)))))))
+        (match (res/from-try r)
+          ((res/Ok pem) (if (and (stringp pem) (pem-cert-ok-p pem)) pem nil))
+          (_ nil)))))
 )

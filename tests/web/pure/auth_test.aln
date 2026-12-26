@@ -499,9 +499,133 @@
                (env (wt/make-reqenv 1500 1500000 "" nil "" "")))
           (fx= (wt/webresp-status (funcall handler req env)) 200))))))
 
+;; Mint a raw HS256 JWT without secret-length/all-zero guards so MAC comparison would succeed without verify guards.
+(def- mint-raw-jwt ((secret str) (claims str)) -> str
+  (let* ((hdr (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+         (pl (crypto/base64url-nopad-encode claims))
+         (inp (cat hdr "." pl))
+         (sig (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret inp))))
+    (cat inp "." sig)))
+
+;; Mint a raw CSRF token without length/all-zero guards so MAC comparison would succeed without verify guards.
+(def- mint-raw-csrf ((secret str) (session-id str) (nonce str)) -> str
+  (let* ((nb64 (crypto/base64url-nopad-encode nonce))
+         (mac (crypto/hmac-sha256 secret (cat "aw-csrf-v2|" session-id "|" nb64)))
+         (mb64 (crypto/base64url-nopad-encode mac)))
+    (cat nb64 "." mb64)))
+
+;; 10a. Wave 17 hostile-input regressions: JWT & CSRF secret/origin/config guards (mutant-killing).
+(def- test-wave17-secrets-and-cfg () -> bool
+  (let* ((zero32 (dup-pow2 (bytes-byte 0) 5))
+         (nonzero-end0 (cat "A" (sub zero32 0 31)))
+         (short-sec "0123456789abcdef0123456789abcde")
+         (secret "fedcba9876543210fedcba9876543210")
+         (over-sec (cat (dup-pow2 "k" 16) "k"))
+         (claims "{\"sub\":\"u-1\",\"exp\":2000}")
+         (jwt-z (mint-raw-jwt zero32 claims))
+         (jwt-short (mint-raw-jwt short-sec claims))
+         (jwt-over (mint-raw-jwt over-sec claims))
+         (orig-err "csrf: expected-origin must be non-empty, not null, and free of control bytes")
+         (orig2048 (cat "https://" (sub (dup-pow2 "a" 11) 0 2040)))
+         (orig2049 (cat orig2048 "a")))
+    (and
+      (chk "w17-zero32-is-real-zeros" (and (fx= (len zero32) 32) (fx= (byte zero32 0) 0) (fx= (byte zero32 31) 0)))
+      (chk "w17-nonzero-ending-in-zero-accepted"
+        (and (match (auth/jwt-sign-hs256 nonzero-end0 claims)
+               ((res/Ok tk) (match (auth/jwt-verify-hs256 nonzero-end0 tk 1500 nil nil) ((res/Ok p) (equal p claims)) (_ nil)))
+               (_ nil))
+             (match (auth/csrf-cfg-build nonzero-end0 "__Host-csrf" "x-csrf-token" "https://app.example") ((res/Ok _) t) (_ nil))
+             (match (auth/csrf-token-make nonzero-end0 "sess-w17" "nonce-0123456789")
+               ((res/Ok tk) (auth/csrf-verify nonzero-end0 "sess-w17" tk tk))
+               (_ nil))))
+      (chk "w17-jwt-sign-exact-errors"
+        (and (match (auth/jwt-sign-hs256 zero32 claims) ((res/Err e) (equal e "auth-jwt: HS256 secret must not be all zero")) (_ nil))
+             (match (auth/jwt-sign-hs256 short-sec claims) ((res/Err e) (equal e "auth-jwt: HS256 secret must be at least 32 bytes")) (_ nil))
+             (match (auth/jwt-sign-hs256 over-sec claims) ((res/Err e) (equal e "auth-jwt: HS256 secret exceeds 65536 bytes")) (_ nil))))
+      (chk "w17-jwt-verify-reject-validly-signed-bad-secrets"
+        (and (match (auth/jwt-verify-hs256 zero32 jwt-z 1500 nil nil)
+               ((res/Err e) (equal e "auth-jwt: HS256 secret must not be all zero")) (_ nil))
+             (match (auth/jwt-verify-hs256 short-sec jwt-short 1500 nil nil)
+               ((res/Err e) (equal e "auth-jwt: HS256 secret must be at least 32 bytes")) (_ nil))
+             (match (auth/jwt-verify-hs256 over-sec jwt-over 1500 nil nil)
+               ((res/Err e) (equal e "auth-jwt: HS256 secret exceeds 65536 bytes")) (_ nil))))
+      (chk "w17-csrf-cfg-exact-errors-and-origin-cap"
+        (and (match (auth/csrf-cfg-build zero32 "__Host-csrf" "x-csrf-token" "https://app.example")
+               ((res/Err e) (equal e "csrf: secret must not be all zero")) (_ nil))
+             (match (auth/csrf-cfg-build short-sec "__Host-csrf" "x-csrf-token" "https://app.example")
+               ((res/Err e) (equal e "csrf: secret must be at least 32 bytes")) (_ nil))
+             (match (auth/csrf-cfg-build over-sec "__Host-csrf" "x-csrf-token" "https://app.example")
+               ((res/Err e) (equal e "csrf: secret exceeds 65536 bytes")) (_ nil))
+             (match (auth/csrf-cfg-build secret "c" "x-c" orig2048) ((res/Ok _) t) (_ nil))
+             (match (auth/csrf-cfg-build secret "c" "x-c" orig2049) ((res/Err e) (equal e orig-err)) (_ nil))
+             (match (auth/csrf-cfg-build secret "c" "x-c" "https://app.example\r\nX: 1") ((res/Err e) (equal e orig-err)) (_ nil))
+             (match (auth/csrf-cfg-build secret "c" "x-c" (cat "https://app.example" (bytes-byte 0))) ((res/Err e) (equal e orig-err)) (_ nil))
+             (match (auth/csrf-cfg-build secret "c" "x-c" "https://app.example bad") ((res/Err e) (equal e orig-err)) (_ nil)))))))
+
+;; 10b. Wave 17 hostile-input regressions: CSRF verify/middleware caps with validly signed tokens.
+(def- test-wave17-csrf-bounds () -> bool
+  (let* ((zero32 (dup-pow2 (bytes-byte 0) 5))
+         (short-sec "0123456789abcdef0123456789abcde")
+         (secret "fedcba9876543210fedcba9876543210")
+         (over-sec (cat (dup-pow2 "k" 16) "k"))
+         (nonce16 "nonce-0123456789")
+         (good-csrf (match (auth/csrf-token-make secret "sess-w17" nonce16) ((res/Ok tk) tk) (_ "")))
+         (csrf-z (mint-raw-csrf zero32 "sess-w17" nonce16))
+         (csrf-short (mint-raw-csrf short-sec "sess-w17" nonce16))
+         (csrf-over (mint-raw-csrf over-sec "sess-w17" nonce16))
+         (n1024 (dup-pow2 "n" 10))
+         (n1025 (cat n1024 "n"))
+         (n1600 (cat n1024 (dup-pow2 "n" 9) (dup-pow2 "n" 6)))
+         (tok-n1024 (mint-raw-csrf secret "sess-w17" n1024))
+         (tok-n1025 (mint-raw-csrf secret "sess-w17" n1025))
+         (tok-over2048 (mint-raw-csrf secret "sess-w17" n1600))
+         (s1024 (dup-pow2 "s" 10))
+         (s1025 (cat s1024 "s"))
+         (tok-s1024 (mint-raw-csrf secret s1024 nonce16))
+         (tok-s1025 (mint-raw-csrf secret s1025 nonce16))
+         (ok-h (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+         (env (mk-env 1700000000000))
+         (post-with-cfg
+           (lambda ((cfg auth/CsrfCfg) (orig str) (cname str) (hname str) (tok str)) -> i64
+             (let ((h (funcall (auth/csrf-middleware cfg (lambda ((_r wt/WebReq)) -> (? str) "sess-w17")) ok-h)))
+               (wt/webresp-status
+                 (funcall h (mk-req "POST" "/x"
+                              (list (cons "origin" orig) (cons "cookie" (cat cname "=" tok)) (cons hname tok))
+                              (wt/ReqEmpty)) env))))))
+    (and
+      (chk "w17-csrf-token-make-exact-errors"
+        (and (match (auth/csrf-token-make zero32 "sess" nonce16) ((res/Err e) (equal e "csrf: secret must not be all zero")) (_ nil))
+             (match (auth/csrf-token-make short-sec "sess" nonce16) ((res/Err e) (equal e "csrf: secret must be at least 32 bytes")) (_ nil))
+             (match (auth/csrf-token-make over-sec "sess" nonce16) ((res/Err e) (equal e "csrf: secret exceeds 65536 bytes")) (_ nil))
+             (match (auth/csrf-token-make secret s1025 nonce16) ((res/Err e) (equal e "csrf: session-id must be 1..1024 bytes")) (_ nil))
+             (match (auth/csrf-token-make secret "sess" n1025) ((res/Err e) (equal e "csrf: nonce must be 16..1024 bytes")) (_ nil))))
+      (chk "w17-csrf-verify-validly-signed-secret-and-session-caps"
+        (and (auth/csrf-verify secret "sess-w17" good-csrf good-csrf)
+             (not (auth/csrf-verify zero32 "sess-w17" csrf-z csrf-z))
+             (not (auth/csrf-verify short-sec "sess-w17" csrf-short csrf-short))
+             (not (auth/csrf-verify over-sec "sess-w17" csrf-over csrf-over))
+             (auth/csrf-verify secret s1024 tok-s1024 tok-s1024)
+             (not (auth/csrf-verify secret s1025 tok-s1025 tok-s1025))))
+      (chk "w17-csrf-verify-validly-signed-nonce-1024-vs-1025-and-tok-2048"
+        (and (auth/csrf-verify secret "sess-w17" tok-n1024 tok-n1024)
+             (fx<= (len tok-n1025) 2048)
+             (not (auth/csrf-verify secret "sess-w17" tok-n1025 tok-n1025))
+             (fx> (len tok-over2048) 2048)
+             (not (auth/csrf-verify secret "sess-w17" tok-over2048 tok-over2048))
+             (not (auth/csrf-verify secret "sess-w17" (cat good-csrf "A") (cat good-csrf "A")))))
+      (chk "w17-csrf-mw-forged-cfg-fails-closed-with-validly-signed-tokens"
+        (and (fx= (funcall post-with-cfg (auth/make-csrfcfg secret "c" "x-c" "https://app.example") "https://app.example" "c" "x-c" good-csrf) 200)
+             (fx= (funcall post-with-cfg (auth/make-csrfcfg zero32 "c" "x-c" "https://app.example") "https://app.example" "c" "x-c" csrf-z) 403)
+             (fx= (funcall post-with-cfg (auth/make-csrfcfg short-sec "c" "x-c" "https://app.example") "https://app.example" "c" "x-c" csrf-short) 403)
+             (fx= (funcall post-with-cfg (auth/make-csrfcfg over-sec "c" "x-c" "https://app.example") "https://app.example" "c" "x-c" csrf-over) 403)
+             (fx= (funcall post-with-cfg (auth/make-csrfcfg secret "" "x-c" "https://app.example") "https://app.example" "" "x-c" good-csrf) 403)
+             (fx= (funcall post-with-cfg (auth/make-csrfcfg secret "c" "bad hdr" "https://app.example") "https://app.example" "c" "bad hdr" good-csrf) 403)
+             (fx= (funcall post-with-cfg (auth/make-csrfcfg secret "c" "x-c" "https://app.example\r\n") "https://app.example\r\n" "c" "x-c" good-csrf) 403))))))
+
 ;; Run all web.auth tests.
 (def main () -> i64
   (if (and (test-ct-eq) (test-jwt-hs256) (test-csrf) (test-pkce) (test-rate-limiter)
-           (test-w4-jwt) (test-w4-ratelimit-csrf-pkce) (test-w4-csrf-form-ct) (test-m4-jwt-strict))
+           (test-w4-jwt) (test-w4-ratelimit-csrf-pkce) (test-w4-csrf-form-ct) (test-m4-jwt-strict)
+           (test-wave17-secrets-and-cfg) (test-wave17-csrf-bounds))
     0
     1))
