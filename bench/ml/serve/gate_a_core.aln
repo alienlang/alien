@@ -1,0 +1,564 @@
+;;; bench/ml/serve/gate_a_core.aln -- Pure core of gate_a.aln (compiles with --caps none): request bodies, response parsing,
+;;; checks of structured output, metrics, and the text of the report.
+(module gate_a_core
+  (import bench_harness_core :as hc)
+  (import bench_spec_decode_core :as sd)
+  (import result :as res)
+  (import sjson :as j)
+  (import unicode_utf8 :as utf8)
+  (export completion chat bad-requests plain-request
+          france-prompt count-prompt cjk-prompt cjk-stop shared-prompt diverse-prompts long-prompt cold-prompt evict-prompt
+          employee-body json-object-body dos-body bad-fsm-bodies order-body escaped-order-body nullable-body
+          spec-prompt stochastic-prompt
+          Answer answer-text answer-finish answer-prompt-tokens answer-cached answer-created answer-ids parse-answer
+          Sse sse-text sse-finish sse-done parse-sse health-count
+          employee-error object-p order-p nullable-p
+          lines metric kv-metrics kv-object conserved-p distance count-id
+          has-text repr first-chars non-ascii-p repeat fixed tenths-ms whole-ms f64-json object ints
+          projection-shape vocabulary Program program-of count-in result-of number-of numbers-of ids-in nested-ids text-in array quote-all)
+
+  (type StrList (list str))
+
+  ;; ---- Request bodies, with the members and number formats that json.dumps wrote ----
+
+  ;; Body of a completion request. temperature is JSON text, and more holds further members, each behind ", ".
+  (def completion ((prompt str) (max-tokens i64) (temperature str) (more str)) -> str
+    (cat "{\"prompt\": " (sd/quoted prompt) ", \"max_tokens\": " (str max-tokens) ", \"temperature\": " temperature more "}"))
+
+  ;; Body of a chat request with one user message.
+  (def chat ((content str) (max-tokens i64) (more str)) -> str
+    (cat "{\"messages\": [{\"role\": \"user\", \"content\": " (sd/quoted content) "}], \"max_tokens\": " (str max-tokens) more "}"))
+
+  ;; Members that a completion request must not have, or not with this value.
+  (def- bad-members () -> StrList
+    (list "\"n\": 2" "\"logprobs\": true" "\"echo\": true" "\"best_of\": 2" "\"suffix\": \"end\""
+          "\"tools\": [{\"type\": \"function\"}]" "\"response_format\": {\"type\": \"xml_unsupported\"}"
+          "\"max_tokens\": 0" "\"max_tokens\": \"bad\"" "\"presence_penalty\": 0.5" "\"logit_bias\": {\"1\": 1.0}"
+          "\"temperature\": \"hot\"" "\"temperature\": 1e+19" "\"temperature\": 1e+308" "\"temperature\": 100.1"
+          "\"top_p\": 0.0005" "\"seed\": 999999999999999999999999999" "\"top_k\": 999999999999999999999999999"
+          "\"max_tokens\": 999999999999999999999999999" "\"stream\": \"yes\""))
+
+  ;; Put text around each item.
+  (def- wrap-all ((before str) (xs StrList) (after str) (acc StrList)) -> StrList
+    (if (null xs) (reverse acc) (wrap-all before (cdr xs) after (cons (cat before (car xs) after) acc))))
+
+  ;; Requests that must get status 400.
+  (def bad-requests () -> StrList
+    (wrap-all "{\"prompt\": \"hi\", " (bad-members) "}" nil))
+
+  ;; Request with logprobs=false, which is valid.
+  (def plain-request () -> str
+    "{\"prompt\": \"Hello\", \"max_tokens\": 4, \"logprobs\": false, \"temperature\": 0.0}")
+
+  ;; n copies of a text.
+  (def repeat ((s str) (n i64)) -> str
+    (repeat-into s n (strbuf-new (fx+ (fx* n (len s)) 1))))
+
+  ;; The same, behind the content of a buffer.
+  (def- repeat-into ((s str) (n i64) (out !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str out) (repeat-into s (fx- n 1) (strbuf-push-str! out s))))
+
+  ;; Prompts.
+  (def france-prompt () -> str "The capital of France is Paris, and the capital of Japan is")
+  (def count-prompt () -> str "Count slowly: 1, 2, 3, 4, 5, 6, 7,")
+  (def cjk-prompt () -> str "日本の首都は東京です。フランスの首都はパリです。イギリスの首都は")
+  (def cjk-stop () -> str "です。")
+
+  ;; Prompt with a prefix of about 2,000 tokens.
+  (def shared-prompt () -> str
+    (cat (repeat "System policy document on distributed GPU serving and KV paging. " 194)
+         "System policy document on distributed GPU serving and KV paging. Question: what is 6*7?"))
+
+  ;; Prompts for which the server and the reference tokenizer must count the same tokens.
+  (def diverse-prompts () -> StrList
+    (list "Hello world!"
+          "def fib(n): return n if n < 2 else fib(n-1) + fib(n-2)"
+          "SELECT user_id, COUNT(*) FROM events WHERE dt >= '2026-01-01' GROUP BY 1;"
+          "日本語のテストと中文测试以及한국어!"
+          (cat "Café résumé naïve 🚀🔥🧠 " (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))) " math: α + β = γ")
+          "1234567890 !@#$%^&*()_+-=[]{}|;':,./<>?"))
+
+  ;; Prompt of more than one prefill chunk.
+  (def long-prompt () -> str
+    (repeat "The performance of GPU transformer inference depends on memory bandwidth and cache locality. " 340))
+
+  ;; Prompt of 4 prefill chunks that no earlier request has cached.
+  (def cold-prompt () -> str
+    (cat "Cold shared-prefix coalescing overflow proof unique-seed-987654321. "
+         (repeat "Distributed systems memory safety and zero-copy Radix prefix trees for GPU inference. " 500)))
+
+  ;; Prompt k of those that fill the KV pool.
+  (def evict-prompt ((k i64)) -> str
+    (cat "Unique eviction stress prompt #" (str k) " " (repeat "distributed systems memory safety " 45)))
+
+  ;; Prompt whose answer repeats it.
+  (def spec-prompt () -> str
+    (cat "Document:\nAlienServe is a single-binary, zero-Python continuous-batching LLM inference engine written in compiled Pure Alien "
+         "linked directly in-process against a direct CUDA engine supporting BF16 and AutoAWQ W4A16 weights on Llama-3.1-8B-Instruct "
+         "and Qwen3-8B.\n\nQuote the Document above word-for-word:\nQuote: "))
+
+  ;; Prompt with many likely answers that still repeat parts of it, so that drafts are both accepted and rejected.
+  (def stochastic-prompt () -> str
+    (cat "List of short phrases: blue sky, red sun, green tree, blue sky, red sun, green tree.\n"
+         "Continue the list freely with colors and nature words: blue sky,"))
+
+  ;; ---- Structured output ----
+
+  ;; Member that asks for output of a JSON schema.
+  (def- schema-format ((name str) (schema str)) -> str
+    (cat ", \"response_format\": {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"" name "\", \"schema\": " schema "}}"))
+
+  ;; Request for an object with an optional first member and a nested object.
+  (def employee-body ((content str) (sampling str)) -> str
+    (chat content 96
+      (cat sampling
+           (schema-format "emp"
+             (cat "{\"type\": \"object\", \"properties\": {\"nickname\": {\"type\": \"string\"}, \"name\": {\"type\": \"string\"}, "
+                  "\"age\": {\"type\": \"integer\"}, \"role\": {\"type\": \"string\", \"enum\": [\"engineer\", \"researcher\"]}, "
+                  "\"active\": {\"type\": \"boolean\"}, \"meta_nested\": {\"type\": \"object\", \"properties\": "
+                  "{\"city\": {\"type\": \"string\"}, \"zip\": {\"type\": \"integer\"}}, \"required\": [\"city\", \"zip\"], "
+                  "\"additionalProperties\": false}}, \"required\": [\"name\", \"age\", \"role\", \"active\", \"meta_nested\"], "
+                  "\"additionalProperties\": false}")))))
+
+  ;; Request for any object.
+  (def json-object-body () -> str
+    (chat "Output a short JSON object with keys a and b." 48 ", \"temperature\": 0.0, \"response_format\": {\"type\": \"json_object\"}"))
+
+  ;; Schema of n nested arrays with 16 elements each.
+  (def- nested-arrays ((n i64) (inner str)) -> str
+    (if (fx= n 0) inner
+      (nested-arrays (fx- n 1) (cat "{\"type\": \"array\", \"minItems\": 16, \"maxItems\": 16, \"items\": " inner "}"))))
+
+  ;; Small schema that would need a huge automaton.
+  (def dos-body () -> str
+    (chat "x" 8 (schema-format "dos" (nested-arrays 4 "{\"type\": \"string\", \"maxLength\": 64}"))))
+
+  ;; Requests with unsupported or contradictory constraints, which must get status 400.
+  (def bad-fsm-bodies () -> StrList
+    (wrap-all "{\"messages\": [{\"role\": \"user\", \"content\": \"x\"}], \"max_tokens\": 16"
+      (list ", \"ignore_eos\": true, \"response_format\": {\"type\": \"json_object\"}"
+            ", \"stop\": [\"}\"], \"response_format\": {\"type\": \"json_object\"}"
+            (schema-format "b1" "{\"oneOf\": [{\"type\": \"string\"}]}")
+            (schema-format "b2" "{\"type\": \"integer\", \"minimum\": 5}")
+            (schema-format "b3" "{\"type\": \"string\", \"minLength\": 40}")
+            (schema-format "b4" "{\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"integer\"}}, \"required\": [\"a\", \"missing\"]}")
+            (schema-format "b5" "{\"type\": \"integer\", \"const\": \"x\"}")
+            (schema-format "b6" "{\"type\": \"string\", \"maxLength\": 5, \"enum\": [\"short\", \"muchlonger\"]}")
+            (schema-format "b7" "{\"type\": \"string\", \"maxLength\": 64}"))
+      "}" nil))
+
+  ;; Request for an object whose members are not declared in alphabetical order.
+  (def order-body () -> str
+    (chat "Output the requested JSON." 48
+      (cat ", \"temperature\": 0.0"
+           (schema-format "ord"
+             (cat "{\"type\": \"object\", \"properties\": {\"z_first\": {\"type\": \"string\", \"enum\": [\"first\"]}, "
+                  "\"a_second\": {\"type\": \"integer\"}, \"m_third\": {\"type\": \"boolean\"}}, "
+                  "\"required\": [\"z_first\", \"a_second\", \"m_third\"], \"additionalProperties\": false}")))))
+
+  ;; The same with escapes in the names of the members around the schema.
+  (def escaped-order-body () -> str
+    (cat "{\"messages\":[{\"role\":\"user\",\"content\":\"Output JSON.\"}],\"max_tokens\":48,\"temperature\":0.0,"
+         "\"response\\u005fformat\":{\"type\":\"json_schema\",\"json\\u005fschema\":{\"name\":\"ord_esc\","
+         "\"sch\\u0065ma\":{\"type\":\"object\",\"properties\":{\"z_first\":{\"const\":\"ok\"},\"a_second\":{\"type\":\"integer\"}},"
+         "\"required\":[\"z_first\",\"a_second\"],\"additionalProperties\":false}}}}"))
+
+  ;; Request for an object with a constant and a member that may be null.
+  (def nullable-body () -> str
+    (chat "Return JSON with tag='exact_ok' and note=null." 48
+      (cat ", \"temperature\": 0.0"
+           (schema-format "nu"
+             (cat "{\"type\": \"object\", \"properties\": {\"tag\": {\"const\": \"exact_ok\"}, \"note\": {\"type\": [\"string\", \"null\"]}}, "
+                  "\"required\": [\"tag\", \"note\"], \"additionalProperties\": false}")))))
+
+  ;; ---- Responses ----
+
+  ;; Erase the static type of a JSON value, so that a tag test comes before any use, as in lib/sjson.aln.
+  (def- (node a b) ((x a)) -> b
+    (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Decode a JSON object.
+  (def- (decode-object v) ((text str)) -> (res/Result (map str v) str)
+    (let* ((r (j/decode text)) (root (cdr r)))
+      (cond ((not (eq (car r) 'ok)) (res/Err (cat "not valid JSON: " (node root))))
+            ((not (mapp root)) (res/Err "not a JSON object"))
+            (t (res/Ok (node root))))))
+
+  ;; Result that a program printed, decoded once.
+  (struct Program (members (map str i64)) (source str))
+
+  ;; Object in the last line of the output of a program, before which libraries may print anything.
+  (def result-of ((output str)) -> Program
+    (let ((text (last-object (lines output 0 nil) "")))
+      (match (decode-object text)
+        ((res/Ok o) (make-program (node o) text))
+        ((res/Err e) (error (cat "[FAIL] " e ": " output))))))
+
+  ;; Result written as JSON text.
+  (def program-of ((text str)) -> Program
+    (result-of text))
+
+  ;; Number of elements in an array member.
+  (def count-in ((r Program) (key str)) -> i64
+    (len (as-array (member-of r key) key)))
+
+  ;; Last line that starts with "{", or found.
+  (def- last-object ((rows StrList) (found str)) -> str
+    (if (null rows) found (last-object (cdr rows) (if (string-eq-at (car rows) 0 "{") (car rows) found))))
+
+  ;; Member of a JSON object that a program has printed. It must be there.
+  (def- (member-of v) ((r Program) (key str)) -> v
+    (let ((o (program-members r))) (if (has o key) (node (get o key)) (error (cat "[FAIL] no " key " in: " (program-source r))))))
+
+  ;; A program that prints a malformed result must fail the gate, because a coerced 0.0 or -1 can look like a value
+  ;; that a check would accept. Every extractor below checks the shape before it touches the value.
+
+  ;; Finite number, or an error naming the member.
+  (def- (as-number a) ((x a) (key str)) -> f64
+    (let ((n (cond ((f64p x) (node x)) ((fixnump x) (f64 (node x))) (t (error (cat "[FAIL] " key " is not a number"))))))
+      (if (hc/f64-finite-p n) n (error (cat "[FAIL] " key " is not finite")))))
+
+  ;; Array, or an error.
+  (def- (as-array a v) ((x a) (key str)) -> (vec v)
+    (if (vecp x) (node x) (error (cat "[FAIL] " key " is not an array"))))
+
+  ;; Element i of an array, which must be there.
+  (def- (at! v) ((xs (vec v)) (i i64) (key str)) -> v
+    (if (and (fx>= i 0) (fx< i (len xs))) (at xs i) (error (cat "[FAIL] " key " has no element " (str i)))))
+
+  ;; Integers of an array, which must all be small integers.
+  (def- (as-ids v) ((xs (vec v)) (key str)) -> (list i64)
+    (if (ints-p xs 0) (ids-of xs (fx- (len xs) 1) nil) (error (cat "[FAIL] " key " holds something that is not an integer"))))
+
+  ;; Number.
+  (def number-of ((text Program) (key str)) -> f64
+    (as-number (member-of text key) key))
+
+  ;; Numbers.
+  (def numbers-of ((text Program) (key str)) -> (list f64)
+    (floats (as-array (member-of text key) key) key 0 nil))
+
+  ;; Elements of an array from i on as numbers.
+  (def- (floats v) ((xs (vec v)) (key str) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx= i (len xs)) (reverse acc) (floats xs key (fx+ i 1) (cons (as-number (at xs i) key) acc))))
+
+  ;; Token ids.
+  (def ids-in ((text Program) (key str)) -> (list i64)
+    (as-ids (as-array (member-of text key) key) key))
+
+  ;; Token ids in element i of an array of arrays.
+  (def nested-ids ((text Program) (key str) (i i64)) -> (list i64)
+    (as-ids (as-array (at! (as-array (member-of text key) key) i key) key) key))
+
+  ;; Element i of an array of strings.
+  (def text-in ((text Program) (key str) (i i64)) -> str
+    (let ((x (at! (as-array (member-of text key) key) i key)))
+      (if (stringp x) (node x) (error (cat "[FAIL] " key " holds something that is not a string")))))
+
+  ;; JSON array of JSON values.
+  (def array ((items StrList)) -> str
+    (cat "[" (string-join items ", ") "]"))
+
+  ;; JSON strings.
+  (def quote-all ((xs StrList) (acc StrList)) -> StrList
+    (if (null xs) (reverse acc) (quote-all (cdr xs) (cons (sd/quoted (car xs)) acc))))
+
+  ;; Answer to a completion or chat request. Its text and counters must be there, and ids is nil when the request did
+  ;; not ask for token ids, which a check that needs them must reject rather than read as an empty list.
+  (struct Answer (text str) (finish str) (prompt-tokens i64) (cached i64) (created i64) (ids (? (list i64))))
+
+  ;; Counter in an object, or nil when it is absent or not a small integer that is not below 0.
+  (def- (small a) ((obj a) (key str)) -> (? i64)
+    (let (((n int) (j/jget-int obj key -1))) (if (and (fixnump n) (>= n 0)) (node n) nil)))
+
+  ;; True when every element of an array is a small integer.
+  (def- (ints-p v) ((xs (vec v)) (i i64)) -> bool
+    (or (fx= i (len xs)) (and (fixnump (at xs i)) (ints-p xs (fx+ i 1)))))
+
+  ;; Integers of an array from element i down to 0.
+  (def- (ids-of v) ((xs (vec v)) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc (ids-of xs (fx- i 1) (cons (node (at xs i)) acc))))
+
+  ;; First choice of a response, or an empty object.
+  (def- (first-choice a v) ((root a)) -> (map str v)
+    (let (((xs (vec v)) (j/jget-vec root "choices" (vec))))
+      (if (and (fx> (len xs) 0) (mapp (at xs 0))) (node (at xs 0)) (map))))
+
+  ;; Parse the body of a complete response. A missing text or counter is an error, never a sentinel that a later
+  ;; comparison could take for a value, and token ids that are there must be integers.
+  (def parse-answer ((body str)) -> (res/Result Answer str)
+    (match (decode-object body)
+      ((res/Err e) (res/Err e))
+      ((res/Ok root)
+        (let* ((choice (first-choice root))
+               (message (j/jget-map choice "message" (map)))
+               (usage (j/jget-map root "usage" (map)))
+               (text
+                 (cond
+                   ((has choice "text") (get choice "text"))
+                   ((has message "content") (get message "content"))
+                   (t nil)))
+               (prompt (small usage "prompt_tokens"))
+               (cached (small (j/jget-map usage "prompt_tokens_details" (map)) "cached_tokens"))
+               (created (small root "created"))
+               (raw (if (has choice "token_ids") (get choice "token_ids") nil)))
+          (cond ((not (stringp text)) (res/Err (cat "no text in choices[0]: " body)))
+                ((or (null prompt) (null cached) (null created)) (res/Err (cat "no counter in the response: " body)))
+                ((and (has choice "token_ids") (not (and (vecp raw) (ints-p (node raw) 0))))
+                 (res/Err (cat "token_ids are not integers: " body)))
+                (t (res/Ok (make-answer (node text) (j/jget-str choice "finish_reason" "") prompt cached created
+                             (if (has choice "token_ids") (ids-of (node raw) (fx- (len (node raw)) 1) nil) nil)))))))))
+
+  ;; Joined text of a stream, its last finish reason, and whether it had a [DONE] event.
+  (struct Sse (text str) (finish str) (done bool))
+
+  ;; Parse the body of a stream. Every event must be a JSON object, and no text may hold U+FFFD, which stands for a character
+  ;; that was cut.
+  (def parse-sse ((body str)) -> (res/Result Sse str)
+    (if (not (fx= (utf8/valid-to body 0 (len body)) (len body)))
+      (res/Err "the stream is not valid UTF-8")
+      (sse-from body 0 nil "" nil)))
+
+  ;; U+FFFD.
+  (def- replacement-char () -> str
+    (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))))
+
+  ;; Parse the lines from byte i on.
+  (def- sse-from ((s str) (i i64) (texts StrList) (finish str) (done bool)) -> (res/Result Sse str)
+    (if (fx>= i (len s))
+      (res/Ok (make-sse (string-join (reverse texts) "") finish done))
+      (let* ((nl (string-find s "\n" i)) (end (if (fx< nl 0) (len s) nl))
+             (line (sub s i (if (and (fx> end i) (fx= (byte s (fx- end 1)) 13)) (fx- end 1) end))))
+        (cond ((equal line "data: [DONE]") (sse-from s (fx+ end 1) texts finish t))
+              ((not (string-eq-at line 0 "data: ")) (sse-from s (fx+ end 1) texts finish done))
+              (t (match (decode-object (sub line 6 (len line)))
+                   ((res/Err e) (res/Err (cat "event " (repr line) ": " e)))
+                   ((res/Ok root)
+                    (let* ((choice (first-choice root)) (raw (if (has choice "text") (get choice "text") nil))
+                           (reason (j/jget-str choice "finish_reason" "")))
+                      (cond ((not (stringp raw)) (res/Err (cat "event without a text choice: " line)))
+                            ((has-text (node raw) (replacement-char))
+                             (res/Err (cat "Corrupt UTF-8 replacement char in SSE chunk: " (repr (node raw)))))
+                            (t (sse-from s (fx+ end 1) (cons (node raw) texts) (if (equal reason "") finish reason) done)))))))))))
+
+  ;; Counter in the body of /health. One that is missing would read as a plausible baseline, so it is an error.
+  (def health-count ((body str) (key str)) -> i64
+    (match (decode-object body)
+      ((res/Err e) (error (cat "[FAIL] /health: " e)))
+      ((res/Ok root) (or (small root key) (error (cat "[FAIL] no counter " key " in /health: " body))))))
+
+  ;; ---- Checks of structured output ----
+
+  ;; True when an object has all keys of a list.
+  (def- (has-all v) ((obj (map str v)) (keys StrList)) -> bool
+    (or (null keys) (and (has obj (car keys)) (has-all obj (cdr keys)))))
+
+  ;; Number of keys that an object has.
+  (def- (count-keys v) ((obj (map str v)) (keys StrList) (n i64)) -> i64
+    (if (null keys) n (count-keys obj (cdr keys) (if (has obj (car keys)) (fx+ n 1) n))))
+
+  ;; True for an integer, which JSON writes without a fraction.
+  (def- (integer-p a) ((x a)) -> bool
+    (and (numberp x) (not (f64p x))))
+
+  ;; Problem of an object of the employee schema, or nil. strict also checks the types.
+  (def employee-error ((text str) (strict bool)) -> (? str)
+    (match (decode-object text)
+      ((res/Err e) (cat e ": " text))
+      ((res/Ok o)
+       (let* ((must (list "name" "age" "role" "active" "meta_nested")) (nested (j/jget-map o "meta_nested" (map)))
+              (role (j/jget-str o "role" "")))
+         (cond ((not (has-all o must)) (cat "missing members: " text))
+               ((not strict) nil)
+               ((not (fx= (count-keys o (cons "nickname" must) 0) (map-len o))) (cat "extra members: " text))
+               ((not (and (integer-p (get o "age")) (or (equal role "engineer") (equal role "researcher")) (j/json-bool-p (get o "active"))))
+                (cat "wrong types: " text))
+               ((not (and (fx= (map-len nested) 2) (has nested "city") (has nested "zip") (integer-p (get nested "zip")))) (cat "wrong nested object: " text))
+               (t nil))))))
+
+  ;; True for the text of an object.
+  (def object-p ((text str)) -> bool
+    (match (decode-object text) ((res/Ok _o) t) ((res/Err _e) nil)))
+
+  ;; Byte behind the JSON string that starts at i, in text that already decoded as JSON.
+  (def- string-end ((s str) (i i64)) -> i64
+    (let ((b (byte s i)))
+      (cond ((fx= b 92) (string-end s (fx+ i 2)))
+            ((fx= b 34) (fx+ i 1))
+            (t (string-end s (fx+ i 1))))))
+
+  ;; Member names at the top level of a JSON object, in the order they are written, from byte i on. depth counts the
+  ;; objects and arrays that are open, and want says that the next string at depth 1 names a member, so a string inside
+  ;; a value can never stand in for a key.
+  (def- keys-from ((s str) (i i64) (depth i64) (want bool) (acc StrList)) -> StrList
+    (if (fx>= i (len s)) (reverse acc)
+      (let ((b (byte s i)))
+        (cond ((fx= b 34)
+               (let ((end (string-end s (fx+ i 1))))
+                 (keys-from s end depth nil (if want (cons (node (cdr (j/decode (sub s i end)))) acc) acc))))
+              ((or (fx= b 123) (fx= b 91)) (keys-from s (fx+ i 1) (fx+ depth 1) (and (fx= depth 0) (fx= b 123)) acc))
+              ((or (fx= b 125) (fx= b 93)) (keys-from s (fx+ i 1) (fx- depth 1) nil acc))
+              ((fx= b 44) (keys-from s (fx+ i 1) depth (fx= depth 1) acc))
+              (t (keys-from s (fx+ i 1) depth want acc))))))
+
+  ;; True for an object with exactly these keys, written in this order.
+  (def order-p ((text str) (keys StrList)) -> bool
+    (match (decode-object text)
+      ((res/Err _e) nil)
+      ((res/Ok _o) (equal (keys-from text 0 0 nil nil) keys))))
+
+  ;; True for the object that nullable-body asks for.
+  (def nullable-p ((text str)) -> bool
+    (match (decode-object text)
+      ((res/Err _e) nil)
+      ((res/Ok o) (and (equal (j/jget-str o "tag" "") "exact_ok") (has o "note")
+                       (or (stringp (get o "note")) (j/json-null-p (get o "note")))))))
+
+  ;; ---- Metrics ----
+
+  ;; Lines of a text from byte i on.
+  (def lines ((s str) (i i64) (acc StrList)) -> StrList
+    (let ((nl (string-find s "\n" i)))
+      (if (fx< nl 0) (reverse (cons (sub s i (len s)) acc)) (lines s (fx+ nl 1) (cons (sub s i nl) acc)))))
+
+  ;; Value of a metric in the text of /metrics. A missing or malformed counter is an error, because a sentinel would
+  ;; inflate every growth that a later reading is compared with.
+  (def metric ((text str) (name str)) -> i64
+    (let* ((key (cat "\n" name " ")) (all (cat "\n" text "\n")) (k (string-find all key 0)))
+      (if (fx< k 0) (error (cat "[FAIL] no counter " name " in /metrics"))
+        (let* ((start (fx+ k (len key))) (v (hc/parse-strict-i64 (sub all start (string-find all "\n" start)) 0 1000000000000)))
+          (or v (error (cat "[FAIL] counter " name " in /metrics is not a count")))))))
+
+  ;; State counts of KV blocks: free, radix, active_priv, retired and total.
+  (def kv-metrics ((text str)) -> (tuple i64 i64 i64 i64 i64)
+    (let ((get (lambda ((state str)) -> i64 (metric text (cat "alienserve_kv_blocks_" state)))))
+      (vec (get "free") (get "radix") (get "active_priv") (get "retired") (get "total"))))
+
+  ;; JSON object of all KV block metrics.
+  (def kv-object ((rows StrList) (acc (list (pair str str)))) -> str
+    (if (null rows) (object (reverse acc))
+      (let ((blank (string-find (car rows) " " 0)))
+        (kv-object (cdr rows)
+          (if (and (string-eq-at (car rows) 0 "alienserve_kv_blocks_") (fx> blank 0))
+            (cons (cons (sub (car rows) 0 blank) (sub (car rows) (fx+ blank 1) (len (car rows)))) acc)
+            acc)))))
+
+  ;; True when no block is lost or still in use.
+  (def conserved-p ((kv (tuple i64 i64 i64 i64 i64))) -> bool
+    (and (fx>= (at kv 0) 0) (fx>= (at kv 1) 0) (fx= (at kv 2) 0) (fx>= (at kv 3) 0)
+         (fx= (fx+ (at kv 0) (fx+ (at kv 1) (at kv 3))) (at kv 4))))
+
+  ;; Count one more occurrence of an id.
+  (def count-id ((counts (map i64 i64)) (id i64)) -> (map i64 i64)
+    (put counts id (fx+ (get-or counts id 0) 1)))
+
+  ;; Sum of absolute differences of two maps of counts.
+  (def- differences ((a (map i64 i64)) (b (map i64 i64))) -> i64
+    (let* ((abs-diff (lambda ((k i64)) -> i64 (let ((d (fx- (get-or a k 0) (get-or b k 0)))) (if (fx< d 0) (fx- 0 d) d))))
+           (in-a (map-fold (lambda ((n i64) (k i64) (_v i64)) -> i64 (fx+ n (abs-diff k))) 0 a)))
+      (map-fold (lambda ((n i64) (k i64) (_v i64)) -> i64 (if (has a k) n (fx+ n (abs-diff k)))) in-a b)))
+
+  ;; Total variation distance of two empirical distributions with n draws each.
+  (def distance ((a (map i64 i64)) (b (map i64 i64)) (n i64)) -> f64
+    (f64/ (f64 (differences a b)) (f64 (fx* 2 n))))
+
+  ;; Shape [output, input] of a query projection in a model config, or nil. A config without head_dim derives it from
+  ;; the hidden size, as the Llama one does. The gate takes the dimensions from here rather than from the reference file,
+  ;; so a worker that returns part of a projection cannot certify the whole of it.
+  (def projection-shape ((config str)) -> (? (pair i64 i64))
+    (match (decode-object config)
+      ((res/Err _e) nil)
+      ((res/Ok o)
+       (let* ((hidden (small o "hidden_size")) (heads (small o "num_attention_heads")))
+         (if (or (null hidden) (null heads) (fx= hidden 0) (fx= heads 0)) nil
+           (let ((dim (or (small o "head_dim") (if (fx= (fxmod hidden heads) 0) (fx/ hidden heads) 0))))
+             (if (fx= dim 0) nil (cons (fx* heads dim) hidden))))))))
+
+  ;; Vocabulary size in a model config, or nil.
+  (def vocabulary ((config str)) -> (? i64)
+    (match (decode-object config) ((res/Err _e) nil) ((res/Ok o) (let ((n (small o "vocab_size"))) (if (and n (fx> n 0)) n nil)))))
+
+  ;; ---- Text ----
+
+  ;; True when a text holds another.
+  (def has-text ((s str) (part str)) -> bool
+    (fx>= (string-find s part 0) 0))
+
+  ;; End of the first n characters of a text from byte i on.
+  (def- chars-end ((s str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i (len s)) (len s))
+          ((fx= (fxand (byte s i) 192) 128) (chars-end s (fx+ i 1) n))
+          ((fx= n 0) i)
+          (t (chars-end s (fx+ i 1) (fx- n 1)))))
+
+  ;; First n characters of a text.
+  (def first-chars ((s str) (n i64)) -> str
+    (sub s 0 (chars-end s 0 n)))
+
+  ;; True when a text holds a character above U+007F.
+  (def non-ascii-p ((s str)) -> bool
+    (non-ascii-from s 0))
+
+  ;; The same from byte i on.
+  (def- non-ascii-from ((s str) (i i64)) -> bool
+    (and (fx< i (len s)) (or (fx> (byte s i) 127) (non-ascii-from s (fx+ i 1)))))
+
+  ;; Text as Python writes it with repr, except that all characters above U+007F stand for themselves.
+  (def repr ((s str)) -> str
+    (let ((quote-byte (if (and (has-text s "'") (not (has-text s "\""))) 34 39)))
+      (repr-from s 0 quote-byte (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) quote-byte))))
+
+  ;; Append the characters from byte i on, and the closing quote.
+  (def- repr-from ((s str) (i i64) (q i64) (out !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str (strbuf-push-byte! out q))
+      (let* ((b (byte s i)) (hex "0123456789abcdef"))
+        (repr-from s (fx+ i 1) q
+          (cond ((fx= b 10) (strbuf-push-str! out "\\n"))
+                ((fx= b 13) (strbuf-push-str! out "\\r"))
+                ((fx= b 9) (strbuf-push-str! out "\\t"))
+                ((or (fx= b q) (fx= b 92)) (strbuf-push-byte! (strbuf-push-byte! out 92) b))
+                ((or (fx< b 32) (fx= b 127))
+                 (strbuf-push-str! out (cat "\\x" (sub hex (fx/ b 16) (fx+ (fx/ b 16) 1)) (sub hex (fxand b 15) (fx+ (fxand b 15) 1)))))
+                (t (strbuf-push-byte! out b)))))))
+
+  ;; Text of an integer with leading zeros up to a width.
+  (def- zeros ((n i64) (width i64)) -> str
+    (let ((s (str n))) (if (fx>= (len s) width) s (cat (repeat "0" (fx- width (len s))) s))))
+
+  ;; 10 to the power n.
+  (def- power10 ((n i64) (acc i64)) -> i64
+    (if (fx= n 0) acc (power10 (fx- n 1) (fx* acc 10))))
+
+  ;; Number with 1 to 6 decimals, rounded like Python.
+  (def fixed ((x f64) (places i64)) -> str
+    (cond
+      ((not (hc/f64-finite-p x)) (error "gate_a: number is not finite"))
+      ((f64< x 0.0) (cat "-" (fixed (f64- 0.0 x) places)))
+      (t
+       (let* ((unit (power10 places 1)) (n (f64->int (f64+ (f64* (hc/round-decimals x places) (f64 unit)) 0.5))))
+         (cat (str (fx/ n unit)) "." (zeros (fxmod n unit) places))))))
+
+  ;; Nanoseconds as milliseconds, with one decimal or none.
+  (def tenths-ms ((ns i64)) -> str
+    (let ((n (fx/ (fx+ ns 50000) 100000))) (cat (str (fx/ n 10)) "." (str (fxmod n 10)))))
+  (def whole-ms ((ns i64)) -> str
+    (str (fx/ (fx+ ns 500000) 1000000)))
+
+  ;; JSON of a finite number.
+  (def f64-json ((x f64)) -> str
+    (if (hc/f64-finite-p x) (str x) (error "gate_a: number is not finite")))
+
+  ;; Integers with a separator.
+  (def ints ((xs (list i64)) (sep str) (acc StrList)) -> str
+    (if (null xs) (string-join (reverse acc) sep) (ints (cdr xs) sep (cons (str (car xs)) acc))))
+
+  ;; JSON object of members in the given order, with the layout of json.dump with indent=2. Values are JSON text.
+  (def object ((members (list (pair str str)))) -> str
+    (cat "{\n" (string-join (member-lines members nil) ",\n") "\n}"))
+
+  ;; Lines of members. A nested object moves two blanks to the right; no string in it holds a raw line break.
+  (def- member-lines ((members (list (pair str str))) (acc StrList)) -> StrList
+    (if (null members) (reverse acc)
+      (member-lines (cdr members)
+        (cons (cat "  " (sd/quoted (car (car members))) ": " (string-join (lines (cdr (car members)) 0 nil) "\n  ")) acc)))))

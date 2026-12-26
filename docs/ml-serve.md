@@ -240,7 +240,7 @@ ALIEN_SERVE_ROOT=DIR build/alien-run bench/ml/serve/probe_spec_tiebreak.aln
 
 ## Verification Suite
 
-- **Gate A ([`bench/ml/serve/gate_a.py`](../bench/ml/serve/gate_a.py), `18/18 PASS`):** Tokenizer broker
+- **Gate A ([`bench/ml/serve/gate_a.aln`](../bench/ml/serve/gate_a.aln), `18/18 PASS` recorded with its Python predecessor):** Tokenizer broker
   selftest (`--selftest-broker`, including RF lane isolation, classifier `4/4`, and ownership/timeout/nores
   cleanup), Llama-3.1 and Qwen3-8B BF16 logit parity vs PyTorch (cosine `>= 0.999831`, tf8 min
   `>= 0.999798`, `32/32` greedy exact), AWQ exact dequant (`0.000000` max abs error) and cross-path
@@ -249,6 +249,21 @@ ALIEN_SERVE_ROOT=DIR build/alien-run bench/ml/serve/probe_spec_tiebreak.aln
   valid JSON checks, `64/64` exact greedy speculative match + live non-degenerate stochastic speculative
   verification (`N=400`, `1,335` verify steps, `1.50x`, `TVD=0.0150`), and Radix KV 5-state conservation
   under 40-way 2K bursts, 68-way non-HOL cold coalescing, and forced deep-chain eviction.
+  - Run `build/alien-run --lib-dir lib --lib-dir bench/ml/serve bench/ml/serve/gate_a.aln` on a GPU host, in a directory with
+    `build/`, `models/` and `results/`. The gate needs Linux with `/proc`, plus `setsid`, `timeout` and `cc`, which links
+    its engine checks ([`gate_a_engine.aln`](../bench/ml/serve/gate_a_engine.aln)), which open the library under test by
+    absolute path with `dlopen` and resolve every function on that handle, as the Python gate did. A library preloaded to
+    replace single functions, or a substituted one with the same SONAME, therefore supplies none of them. The checks also
+    confirm in `/proc/self/maps` that the loader mapped that file. The gate copies the binary and both libraries into its
+    private directory first, then hashes and uses only the copies, so a rebuild during the run can't change what it tests,
+    even if the build directory is rolled back before the end. The shared guard finds a server's processes
+    by their run tag, session and descent, so a child that escapes all three can outlive the run. Its only Python is
+    [`gate_a.py`](../bench/ml/serve/gate_a.py), which holds the independent reference that the gate compares the engine with: PyTorch
+    logits, Hugging Face token ids, and the AutoAWQ weights that NumPy dequantizes from each checkpoint. Cosine and median differences
+    use binary64 sums, where the Python gate kept NumPy's float32 ones, so a value within float32 rounding of a limit can change sides.
+    No certification run on a GPU has used the Alien gate yet.
+  - `make test-ml-serve` runs it without a GPU, on the production library over the mock CUDA driver and with a stand-in for the
+    server and PyTorch, and checks that it finds each of 81 planted defects, reusing one probed port range across its parallel batches. They cover the numeric limits as well as the shapes of answers: corrupted reference rows, a forwarding stub library that breaks one engine answer at a time, and server faults for the HTTP limits.
 - **Executable Invariants ([`bench/ml/serve/verify_invariants.aln`](../bench/ml/serve/verify_invariants.aln), `2/2 PASS`):**
   A pure Alien model of the host mathematics. It does not run the engine or PTX, which the suites below cover.
   - 50,000 random Radix KV operations with a check of the whole 5-state block partition, tree and pin counts after each

@@ -1,0 +1,393 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve --lib-dir tests/ml/llm
+;;; tests/ml/serve/gate_a_test.aln -- Tests of bench/ml/serve/gate_a.aln without a GPU, PyTorch or weights:
+;;;   - checks of the pure core
+;;;   - a complete run, as a compiled program and through alien-run. The engine checks use the production library
+;;;     libalien_serve_cuda.so on top of the mock of the CUDA driver, with small synthetic models. gate_a_mock.aln stands in for
+;;;     the server, PyTorch and the tokenizer
+;;;   - one run for each of its defects, which must end with status 1, the right message and no report
+;;; Usage, from the root of the checkout. The library is built with CUDA_LIBS= if it is not given:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve --lib-dir tests/ml/llm \
+;;;     tests/ml/serve/gate_a_test.aln [LIBALIEN_SERVE_CUDA_SO]
+(import alien_serve_mock_libcuda :as mlc)
+(import crypto :as crypto)
+(import gate_a_core :as core)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import sjson :as j)
+(import testkit :as tk)
+(import unicode_utf8 :as utf8)
+
+(type StrList (list str))
+
+;; Raise with a label unless a check holds.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "gate_a_test: " label))))
+
+;; Run a tool in the checkout and return its output.
+(def- tool! ((argv StrList)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") ": " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; ---- Pure core ----
+
+;; Text of a stream, or the error.
+(def- sse ((body str)) -> str
+  (match (core/parse-sse body)
+    ((res/Ok s) (cat (core/sse-text s) "|" (core/sse-finish s) "|" (if (core/sse-done s) "done" "open")))
+    ((res/Err e) (cat "error: " e))))
+
+;; Digests of the prompts and request bodies below come from a run of the Python gate that this one replaced, which
+;; sent them to this mock server. The mock recognizes requests by the same core functions, so it cannot catch a prompt
+;; or a sampling parameter that drifted from the original on its own.
+
+;; True when a check raises.
+(def- fails-p ((f (fn () bool !try))) -> bool !try
+  (eq (at (xa-try f) 0) 'err))
+
+;; Checks of text, numbers, streams, structured output and metrics.
+(def- check-core () -> bool !try
+  (require (and (equal (core/repr "it's\n") "\"it's\\n\"") (equal (core/repr "a'b\"\\") "'a\\'b\"\\\\'") (equal (core/repr (cat (bytes-byte 1) "é")) "'\\x01é'")) "repr")
+  (require (and (equal (core/fixed 0.00125 4) "0.0013") (equal (core/fixed 0.9999996 6) "1.000000") (equal (core/fixed 12.345 2) "12.35")
+                (equal (core/fixed -0.5 1) "-0.5") (equal (core/fixed 0.000004 5) "0.00000")) "fixed")
+  (require (and (equal (core/tenths-ms 1250000) "1.3") (equal (core/whole-ms 499999) "0") (equal (core/first-chars "日本語" 2) "日本")) "durations and characters")
+  (require (equal (core/object (list (cons "a" "1") (cons "b" (core/object (list (cons "c" "\"x\"")))))) "{\n  \"a\": 1,\n  \"b\": {\n    \"c\": \"x\"\n  }\n}") "object")
+  (let ((event "data: {\"choices\":[{\"text\":\"a\",\"finish_reason\":null}]}\n\n"))
+    (require (equal (sse (cat event event "data: {\"choices\":[{\"text\":\"\",\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\n\n")) "aa|stop|done") "stream")
+    (require (equal (sse event) "a||open") "stream without end")
+    (require (string-eq-at (sse "data: {\"choices\"\n\n") 0 "error: ") "malformed event"))
+  (require (string-eq-at (sse "data: {\"choices\":[{\"text\":\"\\ufffd\"}]}\n") 0 "error: Corrupt") "replacement character")
+  (require (and (string-eq-at (sse "data: {\"error\":{\"message\":\"x\"}}\n") 0 "error: event") (string-eq-at (sse "data: {\"choices\":[]}\n") 0 "error: event")) "error events")
+  (let ((good "{\"nickname\":\"A\",\"name\":\"B\",\"age\":3,\"role\":\"engineer\",\"active\":false,\"meta_nested\":{\"city\":\"C\",\"zip\":1}}")
+        (bad (lambda ((text str)) -> bool (not (null (core/employee-error text t))))))
+    (require (null (core/employee-error good t)) "employee")
+    (require (and (bad "[]") (bad "{\"name\":\"B\"}") (bad (cat (sub good 0 (fx- (len good) 1)) ",\"extra\":1}"))
+                  (bad "{\"name\":\"B\",\"age\":3.5,\"role\":\"engineer\",\"active\":false,\"meta_nested\":{\"city\":\"C\",\"zip\":1}}")
+                  (bad "{\"name\":\"B\",\"age\":3,\"role\":\"boss\",\"active\":false,\"meta_nested\":{\"city\":\"C\",\"zip\":1}}")
+                  (bad "{\"name\":\"B\",\"age\":3,\"role\":\"engineer\",\"active\":0,\"meta_nested\":{\"city\":\"C\",\"zip\":1}}")
+                  (bad "{\"name\":\"B\",\"age\":3,\"role\":\"engineer\",\"active\":true,\"meta_nested\":{\"city\":\"C\"}}")) "wrong employees"))
+  (require (and (core/order-p "{\"z\":1,\"a\":2}" (list "z" "a")) (not (core/order-p "{\"a\":2,\"z\":1}" (list "z" "a")))
+                (not (core/order-p "{\"z\":1,\"a\":2,\"b\":3}" (list "z" "a")))
+                (not (core/order-p "{\"a\":[\"z\",\"a\"],\"z\":1}" (list "z" "a")))
+                (core/order-p "{\"\\u007a\":{\"a\":1},\"a\":2}" (list "z" "a"))) "order of members")
+  (require (and (equal (core/projection-shape "{\"hidden_size\":4096,\"num_attention_heads\":32}") (cons 4096 4096))
+                (equal (core/projection-shape "{\"hidden_size\":128,\"num_attention_heads\":1,\"head_dim\":128}") (cons 128 128))
+                (null (core/projection-shape "{}"))) "query projection")
+  (require (and (core/nullable-p "{\"tag\":\"exact_ok\",\"note\":null}") (not (core/nullable-p "{\"tag\":\"exact_ok\"}"))
+                (not (core/nullable-p "{\"tag\":\"exact_ok\",\"note\":1}"))) "nullable member")
+  (let ((text (lambda ((free str) (active str)) -> str
+                (cat "alienserve_kv_blocks_free " free "\nalienserve_kv_blocks_radix 2\nalienserve_kv_blocks_active_priv " active
+                     "\nalienserve_kv_blocks_retired 0\nalienserve_kv_blocks_total 5\n"))))
+    (require (and (core/conserved-p (core/kv-metrics (text "3" "0"))) (not (core/conserved-p (core/kv-metrics (text "2" "0"))))
+                  (not (core/conserved-p (core/kv-metrics (text "2" "1"))))) "KV blocks"))
+  (let ((digest (lambda ((xs StrList)) -> str (crypto/hex-encode (sha256 (string-join xs "\n"))))))
+    (require (equal (digest (append (list (core/france-prompt) (core/count-prompt) (core/cjk-prompt) (core/shared-prompt))
+                                    (append (core/diverse-prompts)
+                                            (list (core/long-prompt) (core/cold-prompt) (core/evict-prompt 0) (core/evict-prompt 11)
+                                                  (core/spec-prompt) (core/stochastic-prompt)))))
+                    "dd85ec33442b4c8e763d0f4b56ad20efc6d93d4203126c5e2ebac90e445b5b03") "prompts of the Python gate")
+    (require (equal (digest (append (core/bad-requests)
+                                    (append (list (core/plain-request) (core/dos-body) (core/json-object-body) (core/order-body)
+                                                  (core/escaped-order-body) (core/nullable-body))
+                                            (append (core/bad-fsm-bodies)
+                                                    (list (core/employee-body "Output JSON for engineer #0 named Alice in Seattle." ", \"temperature\": 0.2, \"seed\": 50")
+                                                          (core/employee-body "JSON for user #0." ", \"temperature\": 0.0"))))))
+                    "fe263efd18fbcddf0f5c67ff18aa7678f792b6326bcdfbeb9806b5541394bfb1") "request bodies of the Python gate"))
+  (require (and (fx= (utf8/count-cps "ロンドン" 0 (len "ロンドン") 0) 4) (fx= (utf8/count-cps "aé" 0 (len "aé") 0) 2) (core/non-ascii-p "aé") (not (core/non-ascii-p "London"))) "characters")
+  (require (and (fails-p (lambda () -> bool (progn (core/number-of (core/program-of "{\"cos\": \"bad\"}") "cos") t)))
+                (fails-p (lambda () -> bool (progn (core/numbers-of (core/program-of "{\"cos\": [\"bad\"]}") "cos") t)))
+                (fails-p (lambda () -> bool (progn (core/ids-in (core/program-of "{\"gen\": [\"bad\", null, 1.5]}") "gen") t)))
+                (fails-p (lambda () -> bool (progn (core/nested-ids (core/program-of "{\"ids\": [[1]]}") "ids" 3) t)))
+                (fails-p (lambda () -> bool (progn (core/text-in (core/program-of "{\"text\": [1]}") "text" 0) t)))
+                (fails-p (lambda () -> bool (progn (core/metric "" "alienserve_spec_verify_steps_total") t)))
+                (fails-p (lambda () -> bool (progn (core/health-count "{}" "active") t)))
+                (fails-p (lambda () -> bool (progn (core/fixed (f64/ 0.0 0.0) 4) t)))) "malformed results")
+  (require (f64= (core/distance (put (put (map) 1 3) 2 1) (put (put (map) 1 1) 3 3) 4) 0.75) "distance"))
+
+;; ---- Synthetic models ----
+
+;; Tensor with its bytes.
+(struct Tensor (name str) (dtype str) (shape str) (data str))
+
+;; n pseudo-random 32-bit words, with mask and offset for each half.
+(def- words ((n i64) (x i64) (mask i64) (base i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (let ((next (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (words (fx- n 1) next mask base (strbuf-push-str! out (bytes-u32 (fx+ base (fxand (fxxor next (fx* 65536 (fxand next 65535))) mask))))))))
+
+;; Tensor of zeros in BF16.
+(def- zeros ((name str) (rows i64) (cols i64)) -> Tensor
+  (make-tensor name "BF16" (if (fx= cols 0) (cat "[" (str rows) "]") (cat "[" (str rows) "," (str cols) "]"))
+    (core/repeat (bytes-concat (list (bytes-byte 0) (bytes-byte 0))) (fx* rows (if (fx= cols 0) 1 cols)))))
+
+;; Tensors of the projections of a layer, in BF16 or AWQ. The scales are halves from 0.0078 to 0.0156.
+(def- projections ((names StrList) (awq bool) (seed i64) (acc (list Tensor))) -> (list Tensor)
+  (if (null names) acc
+    (let ((p (cat "model.layers.0." (car names))))
+      (projections (cdr names) awq (fx+ seed 1)
+        (if awq
+          (cons (make-tensor (cat p ".qweight") "I32" "[128,16]" (words 2048 seed 4294967295 0 (strbuf-new 8192)))
+                (cons (make-tensor (cat p ".qzeros") "I32" "[1,16]" (words 16 (fx+ seed 99) 4294967295 0 (strbuf-new 64)))
+                      (cons (make-tensor (cat p ".scales") "F16" "[1,128]" (words 64 (fx+ seed 999) 67044351 536879104 (strbuf-new 256))) acc)))
+          (cons (zeros (cat p ".weight") 128 128) acc))))))
+
+;; All tensors of a model with 1 layer and 256 tokens.
+(def- tensors ((awq bool)) -> (list Tensor)
+  (append (list (zeros "model.embed_tokens.weight" 256 128) (zeros "model.norm.weight" 128 0) (zeros "lm_head.weight" 256 128)
+                (zeros "model.layers.0.input_layernorm.weight" 128 0) (zeros "model.layers.0.post_attention_layernorm.weight" 128 0))
+          (projections (list "self_attn.q_proj" "self_attn.k_proj" "self_attn.v_proj" "self_attn.o_proj" "mlp.gate_proj" "mlp.up_proj" "mlp.down_proj")
+            awq 7 nil)))
+
+;; Header entries of tensors from byte off on, and entries of the index.
+(def- entries ((ts (list Tensor)) (off i64) (header StrList) (index StrList)) -> (pair StrList StrList)
+  (if (null ts) (cons (reverse header) (reverse index))
+    (let* ((t0 (car ts)) (end (fx+ off (len (tensor-data t0)))))
+      (entries (cdr ts) end
+        (cons (cat "\"" (tensor-name t0) "\":{\"dtype\":\"" (tensor-dtype t0) "\",\"shape\":" (tensor-shape t0) ",\"data_offsets\":[" (str off) "," (str end) "]}") header)
+        (cons (cat "\"" (tensor-name t0) "\":\"model.safetensors\"") index)))))
+
+;; Data of tensors.
+(def- data-of ((ts (list Tensor)) (acc StrList)) -> str
+  (if (null ts) (bytes-concat (reverse acc)) (data-of (cdr ts) (cons (tensor-data (car ts)) acc))))
+
+;; Vocabulary entries for the visible ASCII characters from b on, with ids from 0.
+(def- vocabulary ((b i64) (acc StrList)) -> str
+  (if (fx= b 127) (string-join (reverse acc) ",")
+    (vocabulary (fx+ b 1) (cons (cat "\"" (if (or (fx= b 34) (fx= b 92)) "\\" "") (bytes-byte b) "\":" (str (fx- b 33))) acc))))
+
+;; Write a model.
+(def- write-model ((dir str) (awq bool)) -> bool (!fs !exec)
+  (let* ((ts (tensors awq)) (es (entries ts 0 nil nil)) (header (cat "{" (string-join (car es) ",") "}")))
+    (tool! (list "mkdir" "-p" dir))
+    (write-file (cat dir "/config.json")
+      (cat "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,"
+           "\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":256,\"max_position_embeddings\":2048,\"eos_token_id\":201"
+           (if awq ",\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":4,\"group_size\":128,\"version\":\"gemm\",\"zero_point\":true}" "") "}"))
+    (write-file (cat dir "/tokenizer.json")
+      (cat "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{" (vocabulary 33 nil)
+           ",\"\\u0120\":94,\"\\u010a\":95,\"\\u010d\":96,\"\\u0109\":97},\"merges\":[]},\"added_tokens\":[{\"id\":201,\"content\":\"<|end_of_text|>\",\"special\":true}]}"))
+    (write-file (cat dir "/model.safetensors.index.json") (cat "{\"weight_map\":{" (string-join (cdr es) ",") "}}"))
+    (write-file (cat dir "/model.safetensors") (bytes-concat (list (bytes-u32 (len header)) (bytes-u32 0) header (data-of ts nil))))
+    t))
+
+;; Forwarding stub for the engine library. The gate resolves functions on the handle of the file it hashed, so a
+;; planted engine defect has to be that file, not a preload. The stub calls the production library for everything
+;; except the one answer that GATE_A_FAULT names.
+(def- stub-src () -> str
+  (cat "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <math.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+       "static void *real_lib; static int copies, sampled, raw, dequants;\n"
+       "static const char *fault(void){const char *f=getenv(\"GATE_A_FAULT\"); return f?f:\"\";}\n"
+       "static void *sym(const char *n){if(!real_lib) real_lib=dlopen(getenv(\"GATE_A_REAL\"),2); return dlsym(real_lib,n);}\n"
+              "int64_t as_ffi_create(const char *a,int64_t b,int64_t c,int64_t d){return ((int64_t(*)(const char*,int64_t,int64_t,int64_t))sym(\"as_ffi_create\"))(a,b,c,d);}\n"
+       "void as_ffi_destroy(int64_t h){((void(*)(int64_t))sym(\"as_ffi_destroy\"))(h);}\n"
+       "int64_t as_ffi_get_info(int64_t h,int64_t a){return ((int64_t(*)(int64_t,int64_t))sym(\"as_ffi_get_info\"))(h,a);}\n"
+       "void as_ffi_reset_step(int64_t h,int64_t a,int64_t b){((void(*)(int64_t,int64_t,int64_t))sym(\"as_ffi_reset_step\"))(h,a,b);}\n"
+       "int64_t as_ffi_add_block_delta(int64_t h,int64_t a,int64_t b,int64_t c,int64_t d){return ((int64_t(*)(int64_t,int64_t,int64_t,int64_t,int64_t))sym(\"as_ffi_add_block_delta\"))(h,a,b,c,d);}\n"
+       "int64_t as_ffi_add_token(int64_t h,int64_t a,int64_t b,int64_t c,int64_t d,int64_t e){return ((int64_t(*)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t))sym(\"as_ffi_add_token\"))(h,a,b,c,d,e);}\n"
+       "int64_t as_ffi_add_decode_row(int64_t h,int64_t a,int64_t b,int64_t c){return ((int64_t(*)(int64_t,int64_t,int64_t,int64_t))sym(\"as_ffi_add_decode_row\"))(h,a,b,c);}\n"
+       "int64_t as_ffi_add_prefill_seq(int64_t h,int64_t a,int64_t b,int64_t c,int64_t d,int64_t e){return ((int64_t(*)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t))sym(\"as_ffi_add_prefill_seq\"))(h,a,b,c,d,e);}\n"
+       "int64_t as_ffi_add_logits_row(int64_t h,int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g){return ((int64_t(*)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t))sym(\"as_ffi_add_logits_row\"))(h,a,b,c,d,e,f,g);}\n"
+       "int64_t as_ffi_launch(int64_t h,int64_t a){return ((int64_t(*)(int64_t,int64_t))sym(\"as_ffi_launch\"))(h,a);}\n"
+       "int64_t as_ffi_wait(int64_t h,int64_t a){return ((int64_t(*)(int64_t,int64_t))sym(\"as_ffi_wait\"))(h,a);}\n"
+       "int64_t as_ffi_get_sampled(int64_t h,int64_t a,int64_t row){sampled++; int64_t r=((int64_t(*)(int64_t,int64_t,int64_t))sym(\"as_ffi_get_sampled\"))(h,a,row);"
+       " if(!strcmp(fault(),\"stub-topk\")&&sampled==1) return 10; if(!strcmp(fault(),\"stub-vocab\")&&sampled==1) return 256;"
+       " if(!strcmp(fault(),\"stub-padded-decode\")&&copies==15&&row==2) return 1;"
+       " if(!strcmp(fault(),\"stub-awq-row\")&&row==5) return 1; return r;}\n"
+       "int64_t as_ffi_compile_fsm(int64_t h,const char *a){return ((int64_t(*)(int64_t,const char*))sym(\"as_ffi_compile_fsm\"))(h,a);}\n"
+       "void as_ffi_fsm_release(int64_t h,int64_t a){((void(*)(int64_t,int64_t))sym(\"as_ffi_fsm_release\"))(h,a);}\n"
+       "int32_t as_engine_copy_logits_fp32(void *h,int32_t row,float *out,int32_t v){copies++; int32_t r=((int32_t(*)(void*,int32_t,float*,int32_t))sym(\"as_engine_copy_logits_fp32\"))(h,row,out,v);"
+       " if(!strcmp(fault(),\"stub-finite\")&&copies==1) out[10]=NAN;"
+       " if((!strcmp(fault(),\"stub-padded-prefill\")&&copies==10)||(!strcmp(fault(),\"stub-kernel\")&&copies==164)) out[10]=100.0f; return r;}\n"
+       "float as_engine_verify_awq_dequant(void *h,int32_t a,float *b,int32_t c,int32_t d){dequants++;"
+       " if((!strcmp(fault(),\"stub-dequant-nan\")&&dequants==2)||(!strcmp(fault(),\"stub-dequant-inf\")&&dequants==3)) return 0.0f;"
+       " return ((float(*)(void*,int32_t,float*,int32_t,int32_t))sym(\"as_engine_verify_awq_dequant\"))(h,a,b,c,d);}\n"
+       "int32_t as_engine_verify_fused_epilogues(void){if(!strcmp(fault(),\"stub-epilogue\")||!strcmp(fault(),\"stub-rollback\")) return 7; return ((int32_t(*)(void))sym(\"as_engine_verify_fused_epilogues\"))();}\n"
+       "void *as_engine_get_desc_buf(void *h,int32_t a){return ((void*(*)(void*,int32_t))sym(\"as_engine_get_desc_buf\"))(h,a);}\n"
+       "int32_t as_engine_launch_step(void *h,int32_t a){raw++; const char *f=fault();"
+       " if(!strncmp(f,\"stub-raw\",8)&&raw==f[8]-'0') return (raw==6||raw==7||raw==9)?-1:0;"
+       " return ((int32_t(*)(void*,int32_t))sym(\"as_engine_launch_step\"))(h,a);}\n"))
+
+;; ---- Runs ----
+
+;; Directory in which the gate runs, with links to the shared files in base.
+(def- make-run-dir ((base str) (name str)) -> str !exec
+  (let ((dir (cat base "/" name)))
+    (tool! (list "mkdir" "-p" (cat dir "/results") (cat dir "/a space")))
+    (tool! (list "ln" "-s" (cat base "/build") (cat base "/models") (cat base "/bin") dir))
+    dir))
+
+;; Job for sh/run-parallel: a run with a defect, number i.
+(def- job ((base str) (repo str) (cmd StrList) (defect str) (port i64)) -> (tuple str StrList (list (pair str str)) str i64) !exec
+  (let ((dir (make-run-dir base (cat "run-" defect (if (equal defect "") (str port) "")))))
+    (if (or (string-eq-at defect 0 "stub-") (equal defect "server-rollback"))
+      (progn (tool! (list "rm" (cat dir "/build"))) (tool! (list "cp" "-r" (cat base "/build") (cat dir "/build")))
+             (cond ((string-eq-at defect 0 "stub-") (tool! (list "cp" (cat base "/stub.so") (cat dir "/build/libalien_serve_cuda.so"))))
+                   ((equal defect "server-rollback") (tool! (list "cp" (cat base "/broken-server") (cat dir "/build/alien-serve-stripped")))))))
+    (vec defect cmd
+         (list (cons "GATE_A_FAULT" (if (equal defect "preload") "stub-epilogue" defect)) (cons "GATE_A_REAL" (cat base "/build/libalien_serve_cuda.so")) (cons "GATE_A_SERVER" (cat base "/build/alien-serve-stripped")) (cons "GATE_A_PORT" (str port)) (cons "LD_PRELOAD" (cat base "/libcuda.so.1" (if (equal defect "preload") (cat ":" base "/stub.so:" base "/other/libalien_serve_cuda.so") ""))) (cons "ALIEN_H100_QUIET" "1")
+               (cons "TMPDIR" "./a space") (cons "ALIEN_SCRIPT_PATH" (cat repo "/bench/ml/serve/gate_a.aln"))
+               (cons "PATH" (cat base "/bin:/usr/local/bin:/usr/bin:/bin")))
+         dir 240)))
+
+;; Defects of the mock, with a part of the message that names the failed check.
+(def- defects () -> (list (pair str str))
+  (list (cons "broker" "Broker expiry/handoff selftest failed: rc=0") (cons "ref-logits" "prefill top-3 mismatch: AS={0, 1, 2} vs PT={10, 0, 1}")
+        (cons "ref-awq" "AWQ exact FP16 dequant err=") (cons "ref-awq-short" "AWQ reference") (cons "stub-rollback" "epilogue bitwise check failed") (cons "server-rollback" "server exited early") (cons "ref-short-gen" "8 to 32 reference tokens") (cons "ref-bad-id" "outside the vocabulary") (cons "stub-vocab" "outside its vocabulary") (cons "variants48" "B=48 Marlin MMA incoherent or too varied") (cons "ref-text" "AWQ prefill top1=' Kyoto'") (cons "awq-text" "incoherent AWQ output: ' Kyoto'") (cons "variants" "B=16 Marlin MMA incoherent or too varied")
+        (cons "leak" "leaked KV blocks") (cons "accept-bad" "Expected 400 for {\"prompt\": \"hi\", \"top_p\": 0.0005}, got 200")
+        (cons "template" "chat prompt_tokens bloated (60)") (cons "stop" "Non-stream stop mismatch: ' 8, 9, 10' != ' 8, '")
+        (cons "stop-stream" "SSE stop mismatch: done=True reason=stop got=' 8, 9, 10' exp=' 8, '") (cons "split-char" "the stream is not valid UTF-8") (cons "cjk-text" "UTF-8 control is too short or has no CJK")
+        (cons "seed" "Same seed must be deterministic!") (cons "burst" "prefix burst diverged") (cons "tokens" "Tokenizer parity mismatch: 5/6")
+        (cons "cold-order" "Unrelated requests HOL-blocked") (cons "cold-miss" "Cold coalescing failed: cold=1, exact_warm=0")
+        (cons "eviction" "Expected >0 evictions, got 0") (cons "schema-type" "structured output 0: wrong types") (cons "accept-schema" "\"minLength\": 40}}}}, got 404")
+        (cons "key-order" "Key order lost: ") (cons "spec-tokens" "Speculative greedy diverged from target!")
+        (cons "spec-counters" "no counter alienserve_spec_verify_steps_total") (cons "spec-no-ids" "no token_ids") (cons "spec-bad-id" "token id") (cons "spec-draft-reset" "counter") (cons "spec-distribution" "speculative distribution diverged: TVD=") (cons "crash" "ERROR: server exited early with status 9")
+        (cons "ref-tf-cos" "teacher-forced decode min_cos=") (cons "ref-tf-top3" "top_k=3 ref mismatch") (cons "ref-final" "Llama-3.1-8B-Instruct failed: cos=")
+        (cons "stub-finite" "non-finite logits") (cons "stub-topk" "top_k=3 violation") (cons "stub-padded-prefill" "B=3 prefill mismatch")
+        (cons "stub-padded-decode" "Padded bucket-4 decode mismatch") (cons "stub-awq-row" "AWQ decode row 5") (cons "stub-kernel" "AWQ kernel mismatch")
+        (cons "stub-dequant-nan" "failed to reject NaN") (cons "stub-dequant-inf" "failed to reject Inf") (cons "stub-epilogue" "epilogue bitwise check failed")
+        (cons "stub-raw1" "spec_draft_probs=0.9999f") (cons "stub-raw2" "mismatched spec_draft_tokens") (cons "stub-raw3" "unordered logits_tok_idx")
+        (cons "stub-raw4" "filtered stochastic spec") (cons "stub-raw5" "bad descriptor with an FSM binding") (cons "stub-raw6" "poisoned h_fsm_bound")
+        (cons "stub-raw7" "rejected a valid FSM binding") (cons "stub-raw8" "persisted raw FSM binding") (cons "stub-raw9" "rejected an FSM unbinding")
+        (cons "created" "non-Unix created") (cons "chat-answer" "chat answer unexpected") (cons "sse-error" "event without a text choice")
+        (cons "topk1" "top_k=1 must match greedy") (cons "cached" ">=2000 cached tokens") (cons "long" "long prefill failed: 100")
+        (cons "kv-http" "KV blocks not conserved:") (cons "cold-defers" "Did not overflow") (cons "cold-bypass" "did not bypass")
+        (cons "qwen-ptoks" "Qwen3 chat failed: 40") (cons "eviction-kv" "not conserved after eviction") (cons "json-object" "json_object output is no object")
+        (cons "rebinding" "after rebinding") (cons "dos-slow" "DoS schema not rejected fast") (cons "escaped" "Escaped wrapper lost key order")
+        (cons "nullable" "const or nullable member is wrong") (cons "greedy63" "Expected 64 generated token IDs, got 63") (cons "seed-short" "at least 6 token ids")
+        (cons "degenerate" "too degenerate") (cons "spec-steps" "Greedy spec did not execute verifier") (cons "spec-slow" ">=2.0x speculative speedup")
+        (cons "spec-seed" "with a seed is not deterministic") (cons "stoch-steps" "Stochastic spec verifier did not execute") (cons "spec-accepted" "accepted more than it drafted")))
+
+;; Jobs for defects, each 13 ports from the next.
+(def- jobs ((base str) (repo str) (cmd StrList) (ds (list (pair str str))) (port i64) (acc list)) -> list !exec
+  (if (null ds) (reverse acc) (jobs base repo cmd (cdr ds) (fx+ port 13) (cons (job base repo cmd (car (car ds)) port) acc))))
+
+;; First n defects and the rest.
+(def- split ((ds (list (pair str str))) (n i64) (acc (list (pair str str)))) -> (pair (list (pair str str)) (list (pair str str)))
+  (if (or (null ds) (fx= n 0)) (cons (reverse acc) ds) (split (cdr ds) (fx- n 1) (cons (car ds) acc))))
+
+;; Run the defects four at a time. Every batch reuses the same four port ranges, so the suite claims 52 ports however
+;; many defects it grows to, and a busy machine has far less to collide with.
+(def- run-defects ((base str) (repo str) (cmd StrList) (ds (list (pair str str))) (port i64)) -> bool (!io !fs !exec !actors !try)
+  (or (null ds)
+      (let ((batch (split ds 4 nil)))
+        (check-defects base (sh/run-parallel 4 (jobs base repo cmd (car batch) port nil)) (car batch))
+        (run-defects base repo cmd (cdr batch) port))))
+
+;; Check the results of the defects in order.
+(def- check-defects ((base str) (results list) (ds (list (pair str str)))) -> bool !fs-ro
+  (or (null ds)
+      (let* ((r (car results)) (name (car (car ds))) (dir (cat base "/run-" name)))
+        (require (and (fx= (at r 1) 1) (core/has-text (at r 3) (cdr (car ds))))
+                 (cat name ": status " (str (at r 1)) "\n" (at r 2) (at r 3)))
+        (require (and (null (sys-readdir (cat dir "/results"))) (null (sys-readdir (cat dir "/a space")))) (cat name ": files left behind"))
+        (check-defects base (cdr results) (cdr ds)))))
+
+;; Number of lines that start with "[PASS]".
+(def- count-passed ((rows StrList) (n i64)) -> i64
+  (if (null rows) n (count-passed (cdr rows) (if (string-eq-at (car rows) 0 "[PASS] Gate A ") (fx+ n 1) n))))
+
+;; A run without a defect prints all checks and writes the report.
+(def- check-pass ((base str) (repo str) (cmd StrList) (port i64) (defect str)) -> bool (!fs-ro !exec)
+  (let* ((spec (job base repo cmd defect port)) (r (sh/exec-in-dir (at spec 3) (at spec 2) (append (list "timeout" "-k" "2" "240") cmd) ""))
+         (path (cat (at spec 3) "/results/gate_a_v8.json")))
+    (require (and (fx= (at r 0) 0) (equal (at r 2) "") (fx= (count-passed (core/lines (at r 1) 0 nil) 0) 19)
+                  (core/has-text (at r 1) "\n========== ALL 18/18 GATE A v8 CHECKS PASSED 100% (saved ./results/gate_a_v8.json) ==========\n"))
+             (cat "complete run: status " (str (at r 0)) "\n" (at r 1) (at r 2)))
+    (let* ((d (j/decode (read-file path))) (root (cdr d)) (http (j/jget-map root "e2e_http_stress" (map))) (spec (j/jget-map root "wave3_fsm_and_spec" (map))))
+      (require (and (eq (car d) 'ok) (fx= (map-len root) 18) (= (j/jget-int root "checks_passed" 0) 18) (fx= (len (j/jget-vec root "checks" (vec))) 18)
+                    (= (j/jget-int (j/jget-map root "bf16_qwen3" (map)) "greedy_match_32" 0) (if (equal defect "short-gen") 8 32))
+                    (= (j/jget-int (j/jget-map root "bf16_qwen3" (map)) "greedy_reference_tokens" 0) (if (equal defect "short-gen") 8 32))
+                    (or (not (equal defect "short-gen")) (core/has-text (at r 1) "greedy=8/8")) (equal (j/jget-str http "tokenizer_parity" "") "6/6")
+                    (= (j/jget-int (j/jget-map http "cold_coalesce_68way" (map)) "exact_warm" 0) 67)
+                    (f64= (j/jget-f64 spec "spec_real_gpu_stoch_tvd_n400" 1.0) 0.01))
+               (cat "report: " (read-file path))))
+    (require (null (sys-readdir (cat (at spec 3) "/a space"))) "files left behind")))
+
+;; First port of 52 consecutive free ones, chosen below the kernel's ephemeral range, or above it when it starts too low.
+;; Client connections take their source ports from that range by the thousand here, so a block inside it would collide with
+;; the suite itself; it is used only when it leaves no other room. A small C program scans from a start that depends on its
+;; process ID and binds every port of a block before the suite accepts it.
+(def- free-range ((base str)) -> i64 (!fs !exec)
+  (write-file (cat base "/ports.c")
+    (cat "#include <arpa/inet.h>\n#include <netinet/in.h>\n#include <stdio.h>\n#include <string.h>\n#include <sys/socket.h>\n#include <unistd.h>\n"
+         "static int bind_port(int p){int fd=socket(AF_INET,SOCK_STREAM,0);struct sockaddr_in a;memset(&a,0,sizeof a);"
+         "a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);a.sin_port=htons(p);"
+         "int ok=fd>=0&&!bind(fd,(struct sockaddr*)&a,sizeof a);if(fd>=0)close(fd);return ok;}\n"
+         "int main(void){int lo=32768,hi=60999;FILE *f=fopen(\"/proc/sys/net/ipv4/ip_local_port_range\",\"r\");"
+         "if(f){if(fscanf(f,\"%d %d\",&lo,&hi)!=2){lo=32768;hi=60999;}fclose(f);}"
+         "int from=lo>=11052?11000:1024,to=lo-52;if(to<from){from=hi+1;to=65484;}if(to<from){from=11000;to=65484;}"
+         "int span=to-from+1,start=(int)(getpid()*7919LL%span);"
+         "for(int t=0;t<span;t++){int p=from+(start+t)%span,ok=1;for(int i=0;i<52&&ok;i++)ok=bind_port(p+i);"
+         "if(ok){printf(\"%d\\n\",p);return 0;}}return 1;}\n"))
+  (tool! (list "cc" "-O2" (cat base "/ports.c") "-o" (cat base "/ports")))
+  (int (string-to-number (tool! (list (cat base "/ports"))))))
+
+;; Build everything in base and run the gate.
+(def- check-gate ((base str) (repo str) (library str)) -> bool (!io !fs !exec !actors !try)
+  (let* ((libs (list "--lib-dir" "lib" "--lib-dir" "bench/ml/serve" "--lib-dir" "tests/ml/serve"))
+         (strict (append (cons "build/alien" libs) (list "--strict-types" "-O2"))) (exe (cat base "/gate_a")) (mock (cat base "/build/alien-serve-stripped"))
+         (port (free-range base)))
+    (tool! (list "mkdir" "-p" (cat base "/build") (cat base "/bin")))
+    (tool! (append strict (list "--verify-ir" "--caps" "none" "--lib" "--file" "bench/ml/serve/gate_a_core.aln" "--out-obj" (cat base "/core.o"))))
+    (tool! (append strict (list "--acr" "--file" "bench/ml/serve/gate_a.aln" "--bin" exe)))
+    (tool! (append strict (list "--acr" "--file" "tests/ml/serve/gate_a_mock.aln" "--bin" mock)))
+    (tool! (list "ln" "-s" mock (cat base "/bin/python3")))
+    (if (equal library "")
+      (tool! (list "make" "-C" "ext/ml/serve" (cat "BUILD_DIR=" base "/lib") "CUDA_LIBS=" "lib")))
+    (tool! (list "cp" "--" (if (equal library "") (cat base "/lib/libalien_serve_cuda.so") library) (cat base "/build/libalien_serve_cuda.so")))
+    (tool! (list "mkdir" "-p" (cat base "/other")))
+    (tool! (list "cp" "--" (cat base "/build/libalien_serve_cuda.so") (cat base "/other/libalien_serve_cuda.so")))
+    (write-file (cat base "/build/libalien_serve_cuda.a") "")
+    (write-file (cat base "/mock.c") (mlc/mock-libcuda-src))
+    (tool! (list "cc" "-shared" "-fPIC" "-O2" "-Wl,-soname,libcuda.so.1" (cat base "/mock.c") "-lm" "-lpthread" "-ldl" "-o" (cat base "/libcuda.so.1")))
+    (write-file (cat base "/stub.c") (stub-src))
+    (tool! (list "cc" "-shared" "-fPIC" "-O2" (cat base "/stub.c") "-ldl" "-o" (cat base "/stub.so")))
+    ;; Server that passes the broker self-test and then exits, for the rollback defect.
+    (write-file (cat base "/broken.c")
+      "#include <stdio.h>\n#include <string.h>\nint main(int n,char **a){if(n>1&&!strcmp(a[1],\"--selftest-broker\")){puts(\"[selftest-broker PASS] mock\");return 0;}return 9;}\n")
+    (tool! (list "cc" "-O2" (cat base "/broken.c") "-o" (cat base "/broken-server")))
+    (write-model (cat base "/models/Llama-3.1-8B-Instruct") nil)
+    (write-model (cat base "/models/Llama-3.1-8B-Instruct-AWQ") t)
+    (tool! (list "ln" "-s" "Llama-3.1-8B-Instruct" (cat base "/models/Qwen3-8B")))
+    (tool! (list "ln" "-s" "Llama-3.1-8B-Instruct-AWQ" (cat base "/models/Qwen3-8B-AWQ")))
+    (check-pass base repo (list exe) port "")
+    (check-pass base repo (list exe) port "preload")
+    (check-pass base repo (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/serve")
+                                (cat repo "/bench/ml/serve/gate_a.aln")) port "short-gen")
+    (run-defects base repo (list exe) (defects) port)
+    (let ((r (sh/exec-cmd (list exe "--fast") "")))
+      (require (and (fx= (at r 0) 2) (string-eq-at (at r 2) 0 "usage: gate_a.aln")) "an argument must be an error"))))
+
+;; The operation this host can't do, or nil when it can do all of them: cc links a shared library, timeout and setsid
+;; run a command, and the /proc entries that carry the run tag and the mapped library can be read.
+(def- missing ((base str)) -> (? str) (!fs !exec !try)
+  (write-file (cat base "/probe.c") "int probe(void) { return 0; }\n")
+  (let ((ok (lambda ((args StrList)) -> bool (fx= (at (sh/exec-cmd args "") 0) 0))))
+    (cond ((not (ok (list "cc" "-shared" "-fPIC" (cat base "/probe.c") "-o" (cat base "/probe.so")))) "cc cannot link a shared library")
+          ((not (ok (list "timeout" "-k" "2" "30" "cc" "--version"))) "timeout cannot run a command")
+          ((not (ok (list "setsid" "timeout" "-k" "2" "30" "cc" "--version"))) "setsid cannot run a command")
+          ((not (proc-p "/proc/self/maps")) "/proc/self/maps cannot be read")
+          ((not (proc-p "/proc/self/environ")) "/proc/self/environ cannot be read")
+          ((not (proc-p "/proc/self/stat")) "/proc/self/stat cannot be read")
+          (t nil))))
+
+;; True when a /proc entry can be read and holds something. A read that fails means the host is unsupported, which
+;; the caller turns into [SKIP] rather than a failed check.
+(def- proc-p ((path str)) -> bool (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file path))) ((res/Ok text) (fx> (len text) 0)) ((res/Err _e) nil)))
+
+;; Run the checks of the core, and the others if /proc and the tools of a run are there.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (check-core)
+    (if (null (sys-lstat "/proc/self/environ"))
+      (tk/skip! "gate_a runs" "/proc not found")
+      (sh/with-temp-dir "gate_a_test"
+        (lambda ((base str)) -> bool
+          (let ((why (missing base)))
+            (if (null why)
+              (check-gate base (or (sh/cwd) "") (if (null args) "" (car args)))
+              (progn (tk/skip! "gate_a runs" why) t))))))
+    (print "ML_SERVE_GATE_A_ALL_PASSED")
+    0))

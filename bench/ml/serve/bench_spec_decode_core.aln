@@ -12,7 +12,7 @@
   (import datetime :as dt)
   (export Workload workload-name workload-prompt workloads case-count case-prompt warmup-prompt
           Args args-engine args-port args-command args-launch args-binary args-out args-ref
-          Launch launch-env launch-argv launch-env-value split-command
+          Launch make-launch launch-env launch-argv launch-env-value split-command
           Cli Help Bad Run parse-args usage-text help-text
           quoted completion-body get-request post-request
           Reader Reply reply-status reply-body Step More Done Fail reader-new feed finish

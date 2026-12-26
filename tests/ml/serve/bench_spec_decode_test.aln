@@ -682,6 +682,23 @@
     (tool! (list "rm" "-r" "--" (in-dir c "link") (in-dir c "real")))
     t))
 
+;; True when strace supports the injection this suite uses: errors, return values, delays on entry and exit, path
+;; filtering, and following forks. The first probe injects a real error into the fdatasync of dd, which must then fail.
+;; The others only check that strace accepts the options and calls that the tests use, on commands that still succeed.
+(def- strace-p () -> bool !exec
+  (let ((ok (lambda ((args StrList)) -> bool (fx= (at (sh/exec-cmd (append (list "strace" "--quiet=all" "-o" "/dev/null") args) "") 0) 0))))
+    (and (fx= (at (sh/exec-cmd (list "sh" "-c"
+                                     (cat "f=$(mktemp) || exit 2; dd if=/dev/zero of=\"$f\" bs=8 count=1 conv=fdatasync 2>/dev/null || exit 2; "
+                                          "strace --quiet=all -o /dev/null -e inject=fdatasync:error=EIO "
+                                          "dd if=/dev/zero of=\"$f\" bs=8 count=1 conv=fdatasync 2>/dev/null; rc=$?; rm -f -- \"$f\"; [ \"$rc\" = 1 ]")) "") 0) 0)
+         (ok (list "-e" "inject=fstat:error=EACCES:when=9999" "ls" "/proc/self"))
+         (ok (list "-e" "inject=pwrite64:retval=0:when=9999" "sh" "-c" "exec 3>/dev/null; printf x >&3"))
+         (ok (list "-e" "inject=fdatasync:delay_enter=1000" "true"))
+         (ok (list "-f" "-e" "inject=clone:delay_exit=1000" "sh" "-c" "true & wait"))
+         (ok (list "-f" "-e" "inject=execve:delay_enter=1000" "sh" "-c" "exec true"))
+         (ok (list "-f" "-P" "/proc/self/stat" "-e" "inject=openat:delay_enter=1000:when=2" "cat" "/proc/self/stat"))
+         (ok (list "-f" "-e" "inject=%file:error=EACCES:when=9999" "ls" "/proc/self")))))
+
 ;; Option -P of strace for each path.
 (def- path-options ((paths StrList) (acc StrList)) -> StrList
   (if (null paths) acc (path-options (cdr paths) (append (list "-P" (car paths)) acc))))
@@ -1353,7 +1370,7 @@
         ;; must never hang, must exit 1 with "ERROR: cannot compile ", and must leave zero dirs or processes.
         (tool! (list "rm" "-f" "--" fake-alien))
         (check-fast-exit-burst c fake-runner 6)
-        (if (fx= (at (sh/exec-cmd (list "strace" "--quiet=all" "-o" "/dev/null" "true") "") 0) 0)
+        (if (strace-p)
           (progn
             ;; Deterministic fork-before-cpid=$! SIGTERM window: delay clone exit in supervisor so fake compiler sends
             ;; SIGTERM to supervisor before cpid=$! executes; bgc/$! fallback must still kill compiler and purge dir.
@@ -1400,7 +1417,7 @@
                   (require (not (fx= got 124)) (cat "pre-start alien-run death timed out: status " (str got)))))
               (clean-compile c 1000 "pre-start alien-run death"))
             t)
-          (progn (print "[SKIP] fork-before-cpid / fork-before-wpid / pre-start cancel: strace not found or not permitted") t))
+          (progn (print "[SKIP] fork-before-cpid / fork-before-wpid / pre-start cancel: strace injection not supported or not permitted") t))
         t)
       (progn
         (sh/exec-cmd (list "rm" "-rf" "--" models fake-root fake-bin watch-ready) "")
@@ -1490,9 +1507,9 @@
     (check-output c)
     (check-output-paths c)
     (check-without-proc c)
-    (if (fx= (at (sh/exec-cmd (list "strace" "--quiet=all" "-o" "/dev/null" "true") "") 0) 0)
+    (if (strace-p)
       (progn (check-io-errors c) (check-staged-report-signals c) (check-launch-gate-order c))
-      (progn (print "[SKIP] injected errors: strace not found or not permitted") t))
+      (progn (print "[SKIP] injected errors: strace injection not supported or not permitted") t))
     (check-stdout c dir "no.json" "ERROR: cannot write to standard output\n")
     (check-stdout runner (ctx-repo c) "relayed.json" "alien-run: error: Cannot write to stdout\n")
     (check-redirect-fsize c dir "elf")

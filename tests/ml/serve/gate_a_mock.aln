@@ -1,0 +1,336 @@
+;;; tests/ml/serve/gate_a_mock.aln -- Stand-in for two programs that gate_a.aln runs, for gate_a_test.aln (build with --acr):
+;;;   - alien-serve-stripped: an HTTP server that gives the expected answer to every request of the gate, and to no other.
+;;;     It recognizes most of them by their exact bodies
+;;;   - python3 gate_a.py MODEL_DIR JOB: token ids, texts, logits that agree with that server and with the engine
+;;;     library on top of the mock of the CUDA driver, whose logits are 0 except for token 0, and the AutoAWQ weights
+;;;     of the synthetic checkpoint. The weights stand in for the NumPy ones of gate_a.py, which the test cannot run
+;;;     without NumPy and PyTorch, and the production library checks every one of them
+;;; $GATE_A_FAULT names one defect, which one check of the gate must find.
+(import acr_net :as net)
+(import bench_spec_decode_core :as sd)
+(import gate_a_core :as core)
+(import sjson :as j)
+
+(type StrList (list str))
+(type Counters (map str i64))
+
+;; Defect to show, or "".
+(def- fault () -> str !fs-ro (env-of "GATE_A_FAULT="))
+
+;; Value of an environment entry, or "".
+(def- env-of ((name str)) -> str !fs-ro
+  (let* ((env (cat (bytes-byte 0) (read-file "/proc/self/environ"))) (key (cat (bytes-byte 0) name)) (k (string-find env key 0)))
+    (if (fx< k 0) "" (sub env (fx+ k (len key)) (string-find env (bytes-byte 0) (fx+ k 1))))))
+
+;; Number of tokens of a text: one per 4 bytes, and one in front.
+(def- count-tokens ((text str)) -> i64
+  (fx+ 1 (fx/ (fx+ (len text) 3) 4)))
+
+;; ---- Reference ----
+
+;; Ids from 1 to n in the range of the vocabulary, before acc.
+(def- some-ids ((n i64) (acc StrList)) -> StrList
+  (if (fx= n 0) acc (some-ids (fx- n 1) (cons (str (fxmod n 200)) acc))))
+
+;; Elements of an array of a job as JSON, each made with a function.
+(def- (each-of v) ((xs (vec v)) (make (fn (v) str)) (i i64) (acc StrList)) -> str
+  (if (fx= i (len xs)) (core/array (reverse acc)) (each-of xs make (fx+ i 1) (cons (make (at xs i)) acc))))
+
+;; Tensor of a safetensors checkpoint: raw bytes and shape.
+(struct Tensor (data str) (rows i64) (cols i64))
+
+;; Load a tensor of 2 dimensions.
+(def- load-tensor ((dir str) (name str)) -> Tensor !fs
+  (let* ((index (cdr (j/decode (read-file (cat dir "/model.safetensors.index.json")))))
+         (file (j/jget-str (j/jget-map index "weight_map" (map)) name ""))
+         (fd (fd-open (cat dir "/" file) 0 0))
+         (size (bytes-i64-at (fd-pread fd 8 0) 0))
+         (entry (j/jget-map (cdr (j/decode (fd-pread fd size 8))) name (map)))
+         (shape (j/jget-vec entry "shape" (vec))) (range (j/jget-vec entry "data_offsets" (vec)))
+         (data (fd-pread fd (fx- (at range 1) (at range 0)) (fx+ (fx+ 8 size) (at range 0)))))
+    (fd-close fd)
+    (make-tensor data (at shape 0) (at shape 1))))
+
+;; Value of an IEEE half. Every one is also an f32, and the scales of the test are finite.
+(def- half ((bits i64)) -> f64
+  (let* ((e (fxand (fxshr bits 10) 31)) (m (fxand bits 1023)) (sign (if (fx>= bits 32768) -1.0 1.0)))
+    (f64* sign (if (fx= e 0) (f64* (f64 m) 5.9604644775390625e-8)
+                 (f32-bits->f64 (fxor (fxshl (fx+ e 112) 23) (fxshl m 13)))))))
+
+;; 4-bit value of column n in a row of packed words. The 8 columns of a word are interleaved, as AutoAWQ packs them.
+(def- nibble ((t4 Tensor) (row i64) (n i64)) -> i64
+  (let ((k (fxand n 7)) (word (bytes-u32-at (tensor-data t4) (fx* 4 (fx+ (fx* row (tensor-cols t4)) (fxshr n 3))))))
+    (fxand (fxshr word (fx+ (fx* 4 (fxshr k 1)) (fx* 16 (fxand k 1)))) 15)))
+
+;; Append (q - z) * scale for the inputs of output n from k on. A product has at most 15 significant bits, so it is exact.
+(def- weights-row ((q Tensor) (z Tensor) (scales Tensor) (n i64) (k i64) (out !strbuf)) -> !strbuf
+  (if (fx= k (tensor-rows q)) out
+    (let* ((group (fx/ k 128)) (zero (nibble z group n))
+           (scale (half (bytes-u16-at (tensor-data scales) (fx* 2 (fx+ (fx* group (tensor-cols scales)) n))))))
+      (weights-row q z scales n (fx+ k 1)
+        (strbuf-push-str! out (bytes-u32 (f64->f32-bits (f64* (f64 (fx- (nibble q k n) zero)) scale))))))))
+
+;; Append the outputs from n on.
+(def- weights-rows ((q Tensor) (z Tensor) (scales Tensor) (n i64) (end i64) (out !strbuf)) -> str
+  (if (fx= n end) (strbuf-to-str out) (weights-rows q z scales (fx+ n 1) end (weights-row q z scales n 0 out))))
+
+;; Weights of layer 0's query projection in the order [output, input], and their shape. A defect makes the first one 1.0,
+;; which no scale of the test reaches.
+(struct Weights (data str) (n i64) (k i64))
+(def- weights ((dir str) (bad str)) -> Weights !fs
+  (let* ((p "model.layers.0.self_attn.q_proj") (q (load-tensor dir (cat p ".qweight")))
+         (z (load-tensor dir (cat p ".qzeros"))) (scales (load-tensor dir (cat p ".scales")))
+         (n (fx* 8 (tensor-cols q))) (k (tensor-rows q)) (data (weights-rows q z scales 0 n (strbuf-new (fx* 4 (fx* n k))))))
+    (cond ((equal bad "ref-awq") (make-weights (cat (bytes-u32 1065353216) (sub data 4 (len data))) n k))
+          ((equal bad "ref-awq-short") (make-weights (sub data 0 (fx* 4 k)) 1 k))
+          (t (make-weights data n k)))))
+
+;; Do the job of gate_a.py.
+(def- refer ((dir str) (job str) (bad str)) -> i64 (!io !fs)
+  (let* ((root (cdr (j/decode job))) ((logits str) (j/jget-str root "logits" ""))
+         (good (cat (bytes-u32 1065353216) (core/repeat (bytes-u32 0) 255)))
+         (shifted (cat (core/repeat (bytes-u32 0) 10) (bytes-u32 1065353216) (core/repeat (bytes-u32 0) 245)))
+         (rows (cond ((equal bad "ref-logits") (core/repeat shifted 9))
+                     ((equal bad "ref-tf-cos") (cat good (core/repeat shifted 8)))
+                     ((equal bad "ref-tf-top3") (cat (core/repeat good 8) (bytes-u32 1065353216) (core/repeat (bytes-u32 0) 9) (bytes-u32 1008981770) (core/repeat (bytes-u32 0) 245)))
+                     ((equal bad "ref-final") (cat (bytes-u32 1065353216) (core/repeat (bytes-u32 1036831949) 255) (core/repeat good 8)))
+                     (t (core/repeat good 9)))))
+    (if (not (equal logits "")) (write-file logits rows))
+    ;; A rebuild swaps a good library in for the broken one that the gate started with, as a rollback would undo.
+    (if (and (equal bad "stub-rollback") (not (equal logits "")))
+      (write-file "./build/libalien_serve_cuda.so" (read-file (env-of "GATE_A_REAL="))))
+    (if (and (equal bad "server-rollback") (not (equal logits "")))
+      (write-file "./build/alien-serve-stripped" (read-file (env-of "GATE_A_SERVER="))))
+    (let ((w (if (equal (j/jget-str root "awq" "") "") (make-weights "" 0 0) (weights dir bad))))
+      (if (fx> (weights-n w) 0) (write-file (j/jget-str root "awq" "") (weights-data w)))
+      (print "a library may print this first")
+      (print (cat "{\"ids\": " (each-of (j/jget-vec root "encode" (vec)) (lambda ((text str)) -> str (core/array (some-ids (count-tokens text) nil))) 0 nil)
+                  ", \"text\": " (each-of (j/jget-vec root "decode" (vec))
+                                   (lambda ((ids (vec i64))) -> str (if (equal bad "ref-text") "\" Kyoto\"" (cat "\" Tokyo's " (str (len ids)) "\\n\""))) 0 nil)
+                  ", \"gen\": " (core/array (if (equal bad "ref-bad-id") (append (some-zeros 31 nil) (list "256")) (some-zeros (cond ((equal bad "short-gen") 8) ((equal bad "ref-short-gen") 7) (t 32)) nil)))
+                  ", \"awq\": [" (str (weights-n w)) ", " (str (weights-k w)) "]}")))
+    0))
+
+;; n zeros.
+(def- some-zeros ((n i64) (acc StrList)) -> StrList
+  (if (fx= n 0) acc (some-zeros (fx- n 1) (cons "0" acc))))
+
+;; ---- Counters ----
+
+;; Requests to the actor that holds the counters: add to one, or send all as they are now, after adding.
+(data Request (AddAndGet (key str) (n i64) (to (pid Counters))))
+
+;; Hold the counters.
+(def- hold ((counters Counters)) -> bool !actors
+  (recv-match
+    ((AddAndGet key n to)
+     (let ((next (put counters key (fx+ (get-or counters key 0) n)))) (send to next) (hold next)))))
+
+;; Server options and the actor with the counters.
+(struct Mock (fault str) (spec bool) (blocks i64) (awq bool) (counters (pid Request)))
+
+;; Add to a counter and return all.
+(def- count! ((m Mock) (key str) (n i64)) -> Counters !actors
+  (let (((me (pid Counters)) (self))) (send (mock-counters m) (AddAndGet key n me)) (cdr (or (recv-timeout 5000) (error "no counters")))))
+
+;; Value of a counter.
+(def- value-of ((m Mock) (key str)) -> i64 !actors
+  (get-or (count! m key 0) key 0))
+
+;; Sleep.
+(def- nap ((ms i64)) -> bool !actors
+  (progn (recv-timeout ms) t))
+
+;; Wait up to ms milliseconds until a counter has a value.
+(def- await ((m Mock) (key str) (least i64) (ms i64)) -> bool !actors
+  (cond ((fx>= (value-of m key) least) t) ((fx<= ms 0) nil) (t (nap 5) (await m key least (fx- ms 5)))))
+
+;; ---- Answers ----
+
+;; Answer of a completion or chat request: text, finish reason, tokens of the prompt, cached ones, and generated ids.
+(struct Reply (text str) (finish str) (tokens i64) (cached i64) (ids StrList))
+
+;; Body of a response.
+(def- body-of ((r Reply) (chat bool)) -> str
+  (cat "{\"id\":\"x\",\"created\":1760000000,\"choices\":[{\"index\":0," (if chat "\"message\":{\"role\":\"assistant\",\"content\":" "\"text\":")
+       (sd/quoted (reply-text r)) (if chat "}" "") ",\"finish_reason\":\"" (reply-finish r) "\""
+       (if (equal (reply-ids r) (list "omit")) "" (cat ",\"token_ids\":" (core/array (reply-ids r))))
+       "}],\"usage\":{\"prompt_tokens\":" (str (reply-tokens r)) ",\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":"
+       (str (reply-cached r)) "}}}"))
+
+;; Response with a status and a body.
+(def- response ((status str) (kind str) (body str)) -> str
+  (cat "HTTP/1.1 " status "\r\nContent-Type: " kind "\r\nContent-Length: " (str (len body)) "\r\nConnection: close\r\n\r\n" body))
+
+;; Events of a stream with one character each. A defect cuts the first character in two.
+(def- events ((text str) (bad str) (acc StrList)) -> str
+  (if (equal text "") (bytes-concat (reverse acc))
+    (let* ((c (core/first-chars text 1)) (cut (and (equal bad "split-char") (fx> (len c) 1)))
+           (event (lambda ((part str)) -> str (cat "data: {\"choices\":[{\"index\":0,\"text\":\"" part "\",\"finish_reason\":null}]}\n\n"))))
+      (events (sub text (len c) (len text)) bad
+        (cons (if cut (cat (event (sub c 0 1)) (event (sub c 1 (len c)))) (event c)) acc)))))
+
+;; Greedy answer to a prompt with a stop sequence.
+(def- stopped ((m Mock) (prompt str) (body str) (stop str) (text str)) -> str
+  (let* ((n (count-tokens prompt)) (has-stop (core/has-text body "\"stop\"")) (stream (core/has-text body "\"stream\""))
+         (late (or (and (equal (mock-fault m) "stop") (not stream)) (and (equal (mock-fault m) "stop-stream") stream)))
+         (shown (if has-stop (sub text 0 (fx+ (string-find text stop 0) (if late (len stop) 0))) text)))
+    (if stream
+      (response "200 OK" "text/event-stream"
+        (cat (if (equal (mock-fault m) "sse-error") "data: {\"error\":{\"message\":\"engine poisoned\"}}\n\ndata: {\"choices\":[]}\n\n" "") (events shown (mock-fault m) nil) "data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+      (response "200 OK" "application/json" (body-of (make-reply shown (if has-stop "stop" "length") n 0 nil) nil)))))
+
+;; The pauses here and below are long compared to the times for which a busy machine may stop a process.
+;; The first cold request waits for the unrelated ones to pass the others, which wait for it.
+(def- cold ((m Mock) (tokens i64)) -> Reply !actors
+  (let ((cached (fx* 16 (fx/ (fx- tokens 1) 16))))
+    (if (fx= (get-or (count! m "cold" 1) "cold" 0) 1)
+      (progn (await m "bypass" (if (equal (mock-fault m) "cold-order") 1 2) 3000) (nap 150) (count! m "cold-done" 1) (make-reply " ok" "length" tokens 0 nil))
+      (progn (await m "cold-done" 1 20000) (nap 10)
+             (make-reply " ok" "length" tokens (if (equal (mock-fault m) "cold-miss") (fx- cached 16) cached) nil)))))
+
+;; Ids of the answer with a seed. Speculative decoding changes some of them.
+(def- seeded-ids ((m Mock) (seed i64)) -> StrList
+  (let ((shift
+          (if (mock-spec m)
+            (cond
+              ((equal (mock-fault m) "spec-distribution") 5)
+              ((fx< seed 5) 1)
+              (t 0))
+            0)))
+    (list "1" "2" (if (equal (mock-fault m) "degenerate") "10" (str (fx+ 10 (fx+ shift (fxmod (fx* seed 7) 9))))) "4" "5" "6" "7" "8" "9" "10" "11" "12")))
+
+;; Answer a completion request.
+(def- complete ((m Mock) (body str)) -> str !actors
+  (let* ((root (cdr (j/decode body))) ((prompt str) (j/jget-str root "prompt" "")) (n (count-tokens prompt)) (bad (mock-fault m))
+         ((seed i64) (j/jget-int root "seed" 0))
+         (ok (lambda ((r Reply)) -> str (response "200 OK" "application/json" (body-of r nil)))) (simple (lambda ((text str)) -> str (ok (make-reply text "length" n 0 nil)))))
+    (if (mock-spec m)
+      (let ((k (get-or (count! m "spec-req" 1) "spec-req" 0)))
+        (count! m "steps" (cond ((equal bad "spec-steps") 0) ((and (equal bad "stoch-steps") (fx> k 4)) 0) (t 13)))
+        (count! m "drafts" 60) (count! m "accepted" (if (and (equal bad "spec-accepted") (fx> k 1)) 70 40))))
+    (cond
+      ((and (not (null (member body (core/bad-requests)))) (not (and (equal bad "accept-bad") (core/has-text body "top_p"))))
+       (response "400 Bad Request" "application/json" "{\"error\":\"bad\"}"))
+      ((and (equal bad "created") (equal prompt "Hello"))
+       (response "200 OK" "application/json" "{\"id\":\"x\",\"created\":1,\"choices\":[{\"index\":0,\"text\":\" ok\",\"finish_reason\":\"length\",\"token_ids\":[]}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":0}}}"))
+      ((equal prompt (core/long-prompt)) (ok (make-reply " ok" "length" (if (equal bad "long") 100 n) 0 nil)))
+      ((equal prompt (core/france-prompt))
+       (simple (cond ((equal bad "awq-text") " Kyoto") ((or (equal bad "variants") (equal bad "variants48"))
+                        (let ((k (get-or (count! m "variant" 1) "variant" 0))) (if (and (equal bad "variants48") (fx<= k 17)) " Tokyo, and the capital of Germany is Berlin.\n" (cat " Tokyo " (str k)))))
+                     (t " Tokyo, and the capital of Germany is Berlin.\n"))))
+      ((equal prompt (core/count-prompt)) (stopped m prompt body "9, 10" " 8, 9, 10, 11, 12"))
+      ((equal prompt (core/cjk-prompt))
+       (stopped m prompt body (core/cjk-stop) (if (equal bad "cjk-text") "Londonです。ドイツの首都はベルリンです。" "ロンドンです。ドイツの首都はベルリンです。")))
+      ((equal prompt "Write one word for a color:")
+       (simple (cond ((and (equal bad "topk1") (fx= seed 7)) " Red") ((fx< seed 8) " Blue") ((equal bad "seed") (cat " Red" (str (get-or (count! m "color" 1) "color" 0)))) (t " Red"))))
+      ((equal prompt (core/shared-prompt))
+       (let ((k (get-or (count! m "shared" 1) "shared" 0)))
+         (ok (make-reply (if (and (equal bad "burst") (fx= k 30)) " 41." " 42.") "stop" n (cond ((fx= k 1) 0) ((equal bad "cached") 1000) (t (fx* 16 (fx/ (fx- n 1) 16)))) nil))))
+      ((equal prompt (core/cold-prompt)) (ok (cold m n)))
+      ((core/has-text prompt "Unrelated quick prompt")
+       (if (and (equal bad "cold-order") (core/has-text prompt "#1")) (progn (await m "cold-done" 1 20000) (nap 300)))
+       (count! m "bypass" 1)
+       (simple "4"))
+      ((core/has-text prompt "日本語のテスト") (ok (make-reply " ok" "length" (if (equal bad "tokens") (fx+ n 1) n) 0 nil)))
+      ((equal prompt (core/spec-prompt))
+       (cond ((not (mock-spec m)) (nap 500)) ((and (equal bad "spec-slow") (fx= seed 0)) (nap 400)))
+       (let ((ids (some-ids (cond ((and (equal bad "greedy63") (fx= seed 0)) 63) ((fx= seed 0) 64) (t 32)) nil)))
+         (ok (make-reply " AlienServe is" "length" n 0
+               (cond ((and (equal bad "spec-no-ids") (fx= seed 777)) (list "omit"))
+                     ((and (equal bad "spec-bad-id") (fx= seed 777)) (cons "-1" (cdr ids)))
+                     ((and (equal bad "spec-seed") (fx= seed 777)) (cons (str (get-or (count! m "seeded" 1) "seeded" 0)) (cdr ids)))
+                     ((and (mock-spec m) (equal bad "spec-tokens")) (cons "9" (cdr ids)))
+                     (t ids))))))
+      ((equal prompt (core/stochastic-prompt)) (ok (make-reply " x" "length" n 0 (if (equal bad "seed-short") (list "1" "2" "3" "4" "5") (seeded-ids m seed)))))
+      (t (simple " ok")))))
+
+;; Answer a chat request.
+(def- chat ((m Mock) (body str)) -> str !actors
+  (let ((bad (mock-fault m)) (has (lambda ((part str)) -> bool (core/has-text body part)))
+        (say (lambda ((text str) (n i64)) -> str (response "200 OK" "application/json" (body-of (make-reply text "stop" n 0 nil) t)))))
+    (cond
+      ((and (equal bad "dos-slow") (equal body (core/dos-body))) (nap 350) (response "400 Bad Request" "application/json" "{\"error\":\"bad\"}"))
+      ((or (equal body (core/dos-body)) (and (not (null (member body (core/bad-fsm-bodies)))) (not (and (equal bad "accept-schema") (has "minLength")))))
+       (response "400 Bad Request" "application/json" "{\"error\":\"bad\"}"))
+      ((has "What is 2 + 2?") (say (if (equal bad "chat-answer") "five" "2 + 2 = 4.") (if (equal bad "template") 60 26)))
+      ((has "Reply with just the number 42.") (say "42" (if (equal bad "qwen-ptoks") 40 20)))
+      ((and (equal bad "rebinding") (has "JSON for user")) (say "{\"name\":\"Alice\"}" 30))
+      ((has "\"emp\"")
+       (say (cat "{\"name\":\"Alice\",\"age\":" (if (equal bad "schema-type") "\"30\"" "30") ",\"role\":\"engineer\",\"active\":true,\"meta_nested\":{\"city\":\"Seattle\",\"zip\":98101}}") 30))
+      ((equal body (core/json-object-body)) (say (if (equal bad "json-object") "[]" "{\"a\": 1, \"b\": [2]}") 30))
+      ((equal body (core/order-body))
+       (say (if (equal bad "key-order") "{\"a_second\":[\"z_first\",\"a_second\",\"m_third\"],\"m_third\":true,\"z_first\":\"first\"}" "{\"z_first\":\"first\",\"a_second\":2,\"m_third\":true}") 30))
+      ((equal body (core/escaped-order-body)) (say (if (equal bad "escaped") "{\"a_second\":2,\"z_first\":\"ok\"}" "{\"z_first\":\"ok\",\"a_second\":2}") 30))
+      ((equal body (core/nullable-body)) (say (if (equal bad "nullable") "{\"tag\":\"wrong\",\"note\":null}" "{\"tag\":\"exact_ok\",\"note\":null}") 30))
+      (t (response "404 Not Found" "text/plain" "")))))
+
+;; Text of /metrics.
+(def- metrics ((m Mock)) -> str !actors
+  (let* ((c (count! m "metrics" 1)) (row (lambda ((name str) (n i64)) -> str (cat "alienserve_" name " " (str n) "\n"))) (total (mock-blocks m)))
+    (cat "# TYPE alienserve_kv_blocks_total gauge\n"
+         (row "kv_blocks_free" (fx- total (if (or (equal (mock-fault m) "leak") (and (equal (mock-fault m) "kv-http") (not (mock-awq m)) (fx= total 1000)) (and (equal (mock-fault m) "eviction-kv") (fx= total 96))) 41 40))) (row "kv_blocks_radix" 40) (row "kv_blocks_active_priv" 0)
+         (row "kv_blocks_retired" 0) (row "kv_blocks_total" total)
+         (row "prefix_cache_evictions_total" (if (and (fx= total 96) (not (equal (mock-fault m) "eviction"))) 77 0))
+         (if (and (equal (mock-fault m) "spec-counters") (mock-spec m) (fx= (get-or c "metrics" 0) 1)) ""
+           (cat (row "spec_verify_steps_total" (get-or c "steps" 0)) (row "spec_draft_tokens_total" (if (and (equal (mock-fault m) "spec-draft-reset") (fx= (get-or c "metrics" 0) 4)) 0 (get-or c "drafts" 0)))
+                (row "spec_accepted_tokens_total" (get-or c "accepted" 0)))))))
+
+;; Text of /health.
+(def- health ((m Mock)) -> str !actors
+  (let* ((c (count! m "health" 1)) (n (get-or c "cold" 0)) (busy (if (and (fx> n 0) (fx= (get-or c "cold-done" 0) 0)) 1 0)))
+    (cat "{\"status\":\"ok\",\"active\":" (str busy) ",\"waiting\":" (str (if (fx= busy 1) (fx- n 1) 0)) ",\"cold_leaders\":" (str busy)
+         ",\"cold_overflow_defers\":" (str (if (or (equal (mock-fault m) "cold-defers") (fx<= n 65)) 0 (fx- n 65))) ",\"cold_bypass_admits\":" (str (if (equal (mock-fault m) "cold-bypass") 0 (get-or c "bypass" 0))) "}\n")))
+
+;; ---- Server ----
+
+;; Read a request up to the end of its body.
+(def- read-request ((fd i64) (text str)) -> str !io
+  (let* ((end (string-find text "\r\n\r\n" 0)) (at-size (string-find text "Content-Length: " 0))
+         (size (if (or (fx< end 0) (fx< at-size 0)) 0 (string-to-number (sub text (fx+ at-size 16) (string-find text "\r" at-size))))))
+    (if (and (fx>= end 0) (>= (len text) (+ (+ end 4) size)))
+      text
+      (let ((data (net/acr-tcp-read-opt fd 65536 5000)))
+        (if (or (null data) (equal data "")) "" (read-request fd (cat text data)))))))
+
+;; Serve one connection. True after a POST.
+(def- serve ((m Mock) (fd i64)) -> bool (!io !fs !actors)
+  (let* ((request (read-request fd "")) (body (sub request (fx+ (string-find request "\r\n\r\n" 0) 4) (len request)))
+         (to (lambda ((start str)) -> bool (string-eq-at request 0 start))))
+    (net/acr-tcp-write-opt fd
+      (cond ((to "GET /health ") (response "200 OK" "application/json" (health m)))
+            ((to "GET /metrics ") (response "200 OK" "text/plain" (metrics m)))
+            ((to "POST /v1/completions ") (complete m body))
+            ((to "POST /v1/chat/completions ") (chat m body))
+            (t (response "404 Not Found" "text/plain" "")))
+      5000)
+    (net/acr-tcp-close fd)
+    (to "POST")))
+
+;; Accept connections, each of which gets an actor. A defect ends the server after the first POST.
+(def- accept ((m Mock) (listener i64)) -> i64 (!io !fs !actors)
+  (let ((fd (net/acr-tcp-accept-opt listener -1)))
+    (cond ((null fd) (accept m listener))
+          ((equal (mock-fault m) "crash") (if (serve m fd) 9 (accept m listener)))
+          (t (spawn (lambda () -> bool (serve m fd)) nil) (accept m listener)))))
+
+;; Value behind an option, or dflt.
+(def- option ((args StrList) (name str) (dflt i64)) -> i64
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) name) (int (string-to-number (cadr args))))
+        (t (option (cdr args) name dflt))))
+
+;; True when an argument names an AWQ model.
+(def- any-awq ((args StrList)) -> bool
+  (and (not (null args)) (or (core/has-text (car args) "-AWQ") (any-awq (cdr args)))))
+
+;; Entry.
+(def xa-cli-main () -> i64 (!io !fs !actors)
+  (let ((args (cdr (sys-argv))) (bad (fault)))
+    (cond
+      ((equal args (list "--selftest-broker"))
+       (print (if (or (equal bad "broker") (fx< (string-find (read-file "/proc/self/environ") "GATE_A_RUN=" 0) 0)) "[selftest-broker FAIL]" "[selftest-broker PASS] mock")) 0)
+      ((core/has-text (car args) "gate_a.py") (refer (nth 1 args) (nth 2 args) bad))
+      (t (let ((listener (car (or (net/acr-tcp-listen-opt (option args "--port" 0)) (error "cannot listen"))))
+               (counters (spawn (lambda () -> bool (hold (map))) nil)))
+           (accept (make-mock bad (fx> (option args "--spec-ngram-k" 0) 0) (option args "--max-kv-blocks" 1000) (any-awq args) counters) listener))))))

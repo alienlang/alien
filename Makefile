@@ -1412,7 +1412,8 @@ build/alien-serve: tools/ml/alien_serve.aln lib/ml/serve_mods/openai_server.aln 
 test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
 	@set -eu; bdir=$$(mktemp -d build/.ml-serve-test.XXXXXX); \
 	trap 'rm -rf -- "$$bdir"' EXIT; \
-	$(MAKE) -C ext/ml/serve BUILD_DIR="$$PWD/$$bdir" test-host
+	$(MAKE) -C ext/ml/serve BUILD_DIR="$$PWD/$$bdir" test-host; \
+	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve --lib-dir tests/ml/llm tests/ml/serve/gate_a_test.aln "$$PWD/$$bdir/libalien_serve_cuda.so"
 	@set -eu; if [ -n "$(DARWIN_HOST)" ]; then echo "[SKIP] test-ml-serve: the embedding tokenizer test needs Linux"; else bdir=$$(mktemp -d build/.embed-tok-test.XXXXXX); trap 'rm -rf -- "$$bdir"' EXIT; $(MAKE) -C ext/ml/embed HOST_BUILD="../../../$$bdir" test-tok; fi
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/core/m15_wave3_fs_leaves_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/verify_invariants_test.aln

@@ -297,6 +297,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   stricter than the Python: a short request count, the wrong workload, a tokenizer added token that
   occurs in the corpus, an engine that dies mid-workload, and a port another server already holds all fail instead of scoring. Build it
   with `--acr` as the file header shows.
+- The 18-part [AlienServe certification gate](ml-serve.md#verification-suite) now runs in Alien (`bench/ml/serve/gate_a.aln`), including its
+  engine checks through the C ABI. Python keeps only the independent reference (`1,240 -> 50` lines): PyTorch logits, the Hugging Face
+  tokenizer, and the AutoAWQ weights that NumPy dequantizes from the checkpoint. The gate shares its server launcher, crash guard and HTTP
+  client (`serve_runner.aln`) with the speculative decoding benchmark, and `make test-ml-serve` runs it without a GPU.
 
 - In the [AlienDW](dw-internals.md) open-format interop test, Python now only calls PyArrow, DuckDB and
   ClickHouse (`bench/dw/test_w7d_open_interop.py`, 60 -> 23 LOC). Alien checks every row it reads, every column
