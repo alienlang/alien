@@ -918,13 +918,13 @@
          (accept-packet (commit-1rtt-ku c res st ku2 now) 2 h
            (make-qpacket (qtx/skuopenres-pn res) (qtx/skuopenres-payload res) (qtx/skuopenres-b0 res)) now)))))
 
-  ;; Decrypt and process one packet (pkt starts at the packet; h parsed from it); a client drops server
-  ;; Initials with a non-empty token (RFC 9000 Section 17.2.2).
-  (def- on-packet ((c QConn) (pkt str) (h QHdr) (now i64)) -> QConn
+  ;; Decrypt and process one packet (pkt starts at the packet; h parsed from it). A client drops server Initials with a
+  ;; token (RFC 9000 Section 17.2.2), a server drops Initials from a datagram below 1200 bytes (small, Section 14.1).
+  (def- on-packet ((c QConn) (pkt str) (h QHdr) (small bool) (now i64)) -> QConn
     (let* ((i (cond ((not (qhdr-long h)) 2) ((fx= (qhdr-ptype h) 0) 0) ((fx= (qhdr-ptype h) 2) 1) (t -1)))
            (dcid (qhdr-dcid h))
            (dcid-ok (or (qcc/cids-has-local (qconn-cids c) dcid) (and (not (qconn-client c)) (fx< i 2) (equal dcid (qconn-odcid c))))))
-      (if (or (fx< i 0) (not dcid-ok) (and (qconn-client c) (fx= i 0) (fx> (len (qhdr-token h)) 0))) c
+      (if (or (fx< i 0) (not dcid-ok) (and (fx= i 0) (if (qconn-client c) (fx> (len (qhdr-token h)) 0) small))) c
         (let ((sp (cspace c i)))
           (cond
             ((and (fx= i 2) (not (qconn-client c)) (fx= (qconn-state c) 0))
@@ -941,17 +941,17 @@
   (def- replay-early ((c QConn) (xs (list str)) (now i64)) -> QConn
     (if (or (null xs) (conn-done c)) c
       (let ((h (quic-parse-header (car xs) 8)))
-        (replay-early (if (null h) c (on-packet c (car xs) h now)) (cdr xs) now))))
+        (replay-early (if (null h) c (on-packet c (car xs) h nil now)) (cdr xs) now))))
 
   ;; Process every coalesced packet in a datagram; a packet that would not advance strictly past its
   ;; packet number offset (or past the datagram) ends processing, so the loop always terminates.
-  (def- pkt-loop ((c QConn) (d str) (now i64)) -> QConn
+  (def- pkt-loop ((c QConn) (d str) (small bool) (now i64)) -> QConn
     (if (or (fx= (len d) 0) (conn-done c)) c
       (let ((h (quic-parse-header d 8)))
         (if (null h) c
           (let ((end (qhdr-end h)))
             (if (or (fx<= end (qhdr-pnoff h)) (fx<= end 0) (fx> end (len d))) c
-              (pkt-loop (on-packet c (sub d 0 end) h now) (sub d end (len d)) now)))))))
+              (pkt-loop (on-packet c (sub d 0 end) h small now) (sub d end (len d)) small now)))))))
 
   ;; Find a PATH_RESPONSE matching want in fs.
   (def- has-path-resp ((fs (list QFrame)) (want str)) -> bool
@@ -1017,7 +1017,7 @@
       ((fx= (qconn-state c) 3) c)
       (t
        (let* ((c0 (if (qconn-validated c) c (qconn-with-rx-bytes c (fx+ (qconn-rx-bytes c) (len d)))))
-              (c1 (pkt-loop c0 d now)))
+              (c1 (pkt-loop c0 d (fx< (len d) 1200) now)))
          (if (and (fx= (qconn-state c1) 1) (not (qconn-client c1)) (not (null (qconn-early c1))))
            (replay-early (qconn-with-early c1 nil) (qconn-early c1) now)
            c1)))))

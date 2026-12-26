@@ -842,7 +842,9 @@
   (def protect-space-pkt ((i i64) (cipher i64) (phase i64) (dcid str) (scid str) (pn i64) (la i64)
                           (raw str) (key str) (iv str) (hp str) (pad-path bool)) -> str
     (let ((payload (cond
-                     ((fx= i 0) (w/pad-min raw 1162))
+                     ;; An Initial is padded to 1200 bytes exactly (RFC 9000 Section 14.1; more would ask for a larger path). Next to
+                     ;; a short header it has the version, 2 connection ID lengths, a 0 token length, a 2-byte Length and scid.
+                     ((fx= i 0) (w/pad-short-1200 raw (fx+ 9 (fx+ (len dcid) (len scid))) pn la))
                      ((and (fx= i 2) pad-path) (w/pad-short-1200 raw (len dcid) pn la))
                      (t raw))))
       (cond

@@ -981,9 +981,12 @@
 ;; Client Initial keys of the debug connections' original DCID (RFC 9001 AES-128-GCM).
 (def- dbg-ck () -> q/QKeys (q/quic-derive-aes128-keys (car (q/quic-initial-secrets "origdcid"))))
 
-;; A client Initial to the debug server connection with packet number pn and the given frames.
-(def- dbg-initial ((pn i64) (fs (list q/QFrame))) -> str
-  (q/quic-protect-long 0 "origdcid" "peerscid" "" pn -1 (q/quic-encode-frames fs) (dbg-ck)))
+;; A client Initial to the debug server connection with packet number pn, the given frames and n bytes of PADDING.
+(def- sized-initial ((pn i64) (fs (list q/QFrame)) (n i64)) -> str
+  (q/quic-protect-long 0 "origdcid" "peerscid" "" pn -1 (cat (q/quic-encode-frames fs) (qw/zeros n)) (dbg-ck)))
+
+;; The same padded past 1200 bytes, as every datagram with a client Initial must be (RFC 9000 Section 14.1).
+(def- dbg-initial ((pn i64) (fs (list q/QFrame))) -> str (sized-initial pn fs 1170))
 
 ;; The C1 packet: a Handshake long header whose Length is 2^60 - 1 (pnoff + Length wraps negative).
 (def- c1-packet ((dcid str)) -> str
@@ -1029,6 +1032,18 @@
 ;; Report of q/quic-debug-frames in space 2 after frames fs on a server whose windows are both 2^60 - 1.
 (def- dbg60 ((fs (list q/QFrame))) -> (list i64) (q/quic-debug-frames (dbg-cfg (ceil60) (ceil60)) nil 2 fs))
 
+;; Size of a one byte Initial packet number pn that the send path builds for a peer with connection ID dcid.
+(def- sent-initial-len ((dcid str) (pn i64)) -> i64
+  (let ((k (dbg-ck)))
+    (len (qtx/protect-space-pkt 0 4865 0 dcid "ourscid1" pn -1 (bytes-byte 1) (q/qkeys-key k) (q/qkeys-iv k) (q/qkeys-hp k) nil))))
+
+;; True when our Initials are exactly 1200 bytes for every peer connection ID length n..20 and packet number length.
+(def- initials-exact ((n i64)) -> bool
+  (or (fx> n 20)
+      (let ((dcid (sub "01234567890123456789" 0 n)))
+        (and (fx= (sent-initial-len dcid 0) 1200) (fx= (sent-initial-len dcid 300) 1200) (fx= (sent-initial-len dcid 70000) 1200)
+             (fx= (sent-initial-len dcid 20000000) 1200) (initials-exact (fx+ n 1))))))
+
 ;; QUIC regressions C1, H2-H4 and M5 (codec and connection level).
 (def- test-r15-quic () -> i64
   (let* ((ok-init (dbg-initial 0 (list (q/FPing) (q/FPadding 40))))
@@ -1039,7 +1054,8 @@
          (pl (q/quic-encode-frames (list (q/FPing) (q/FPadding 30))))
          (kp1 (t-seal 71 "conn-id8" 7 pl k1 nil))
          (kp0 (t-seal 67 "conn-id8" 7 pl k1 nil))
-         (rsv (t-seal 207 (t-long-mid 0 "origdcid" "peerscid" (len pl)) 0 pl ck t)))
+         (ipl (cat pl (qw/zeros 1170)))
+         (rsv (t-seal 207 (t-long-mid 0 "origdcid" "peerscid" (len ipl)) 0 ipl ck t)))
     (check "C1 wrapped long header Length rejected" (null (q/quic-parse-header (c1-packet "origdcid") 8)))
     (check "C1 coalesced wrap datagram terminates"
       (let ((rows (dgrams nil (list (cat ok-init (c1-packet "origdcid")) ok-init))))
@@ -1099,6 +1115,15 @@
              (equal (col (dgrams nil (list ping1 ping1)) 1 nil) (list 1 1))
              (fx= (last-row (dgrams nil (cons ping0 (append (pad-initials 2 66 nil) (list ping0)))) 1) 0)
              (fx= (last-row (dgrams nil (cons ping0 (append (pad-initials 2 62 nil) (list ping0)))) 1) 1))))
+    (check "a server drops an Initial from a datagram below 1200 bytes, first or last in it"
+      (let* ((ping (list (q/FPing)))
+             (n (fx- 2200 (len (sized-initial 1 ping 1000))))
+             (at (sized-initial 1 ping n)) (below (sized-initial 1 ping (fx- n 1))))
+        (and (fx= (len at) 1200) (fx= (last-row (dgrams nil (list at)) 2) 1)
+             (fx= (len below) 1199) (fx= (last-row (dgrams nil (list below)) 2) 0)
+             (fx= (last-row (dgrams nil (list (cat (sized-initial 0 ping 40) (sized-initial 1 ping 40)))) 2) 0)
+             (fx= (last-row (dgrams nil (list (cat (sized-initial 0 ping 40) (dbg-initial 1 ping)))) 2) 2))))
+    (check "every Initial we send is padded to exactly 1200 bytes, whatever the peer's connection ID length" (initials-exact 0))
     (check "M5 FINAL_SIZE_ERROR after RESET_STREAM"
       (errs 2 (list (q/FStream 0 0 "abc" nil) (q/FResetStream 0 0 10))
         (list (cons (q/FResetStream 0 0 12) 6) (cons (q/FResetStream 0 0 10) -1) (cons (q/FStream 0 8 "xyz" nil) 6)
