@@ -1410,22 +1410,11 @@
 
 ;; ---- Runs ----
 
-;; The script for probe_spec_tiebreak.py prints exactly the prompts of the benchmark, from any directory.
-(def- check-prompts ((repo str)) -> bool !exec
-  (let* ((text (tool! (list "env" "-C" "/" (cat repo "/build/alien-run") (cat repo "/bench/ml/serve/bench_spec_decode_prompts.aln"))))
-         (root (cdr (j/decode text))))
-    (require (and (mapp root) (fx= (map-len root) 3) (all-prompts root (core/workloads))) (cat "prompts: " text))))
-
-;; True when a JSON object holds the prompts of all workloads.
-(def- (all-prompts a) ((root a) (ws (list core/Workload))) -> bool
-  (or (null ws) (and (equal (j/jget-str root (core/workload-name (car ws)) "") (core/workload-prompt (car ws))) (all-prompts root (cdr ws)))))
-
 ;; All checks of the compiled program, and some of the same program through alien-run.
 (def- check-all ((c Ctx) (runner Ctx)) -> bool (!io !fs !exec !try)
   (let ((dir (ctx-dir c)))
     (expect c "/" (list "--help") 0 (cat (core/help-text) "\n") "")
     (expect runner (ctx-repo c) (list "-h") 0 (cat (core/help-text) "\n") "")
-    (check-prompts (ctx-repo c))
     (check-usage c "/" (usage-cases c))
     (check-usage runner (ctx-repo c) (usage-cases c))
     (check-runs c runner)

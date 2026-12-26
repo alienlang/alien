@@ -210,12 +210,33 @@ $run --engine spec --port 18142 --out spec.json --ref-json target.json --launch-
 
 `--launch-cmd` takes quotes, backslashes and leading `NAME=value` words, but runs no shell. The runner needs Linux.
 
-Empirical replay proof of cold-greedy BF16 tie-breaks
-([`bench/ml/serve/probe_spec_tiebreak.py`](../bench/ml/serve/probe_spec_tiebreak.py)): Across all 9 unique
-cold greedy benchmark cases, faithful step-by-step replay through production `libalien_serve_cuda.so`
-reproduces `9/9` live target runs and `9/9` live speculative runs bit-for-bit, verifies `0/1,078` non-argmax
-verify rows, and confirms every single divergence on the 3 diverging cases (`code_edit[2]`, `summary[1]`,
-`summary[2]`) is a 1-ULP (`0.125`) BF16 rounding flip between `M=1` GEMV and `M=1+K` cuBLASLt / KV history.
+Historical replay result for cold-greedy BF16 tie-breaks, from the earlier Python version of the probe running on CUDA
+(the current probe is [`bench/ml/serve/probe_spec_tiebreak.aln`](../bench/ml/serve/probe_spec_tiebreak.aln)): Across all 9
+unique cold greedy benchmark cases, faithful step-by-step replay through production `libalien_serve_cuda.so` reproduced
+`9/9` live target runs and `9/9` live speculative runs bit-for-bit, verified `0/1,078` non-argmax verify rows, and found
+every single divergence on the 3 diverging cases (`code_edit[2]`, `summary[1]`, `summary[2]`) to be a 1-ULP (`0.125`)
+BF16 rounding flip between `M=1` GEMV and `M=1+K` cuBLASLt / KV history. Those CUDA numbers were not measured again for
+the port.
+
+The pure-Alien version needs a CUDA GPU, the model and a C compiler, but no Python. On the toy-engine fixture in its test,
+which uses the real server, the Alien and Python traces matched byte for byte except for the cosines, which the port
+accumulates in binary64 instead of binary32. That comparison is the tested one, and it doesn't extend to the production
+engine. It checks the replayed tokens and the argmax of every verify row, and it records the logit gaps at each divergence, but it does not
+enforce a 1-ULP bound on those gaps. Prompts now use the server's own Alien tokenizer as well. The Python version encoded
+them independently with Hugging Face, so the port no longer cross-checks the tokenizer, and a tokenizer error that the
+server and the replay share would not show up here. It refuses a port that already accepts connections, because the
+trace names a server binary, but that check reserves nothing. A program that takes the port later, before the probe's
+own server binds it, can't be told apart and would still be measured under our binary's name, as in the Python program,
+so both ports must stay free for the whole run. A HUP, INT or TERM to the probe's process
+group still stops the server's group, since its supervisor and watchdog ignore those signals, but the temporary directory stays behind.
+Killing only the `alien-run` process, even with SIGKILL, stops nothing at all: the probe is its child, and the probe,
+worker and server keep running. A SIGKILL to the whole group can likewise take the watchdog with it, and then the server
+may be left running. `make test-ml-serve` runs the probe without a GPU, with the real
+server and a toy engine ([`tests/ml/serve/probe_spec_tiebreak_test.aln`](../tests/ml/serve/probe_spec_tiebreak_test.aln)):
+
+```bash
+ALIEN_SERVE_ROOT=DIR build/alien-run bench/ml/serve/probe_spec_tiebreak.aln
+```
 
 ## Verification Suite
 

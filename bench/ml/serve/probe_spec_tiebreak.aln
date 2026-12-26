@@ -1,0 +1,81 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/serve/probe_spec_tiebreak.aln -- Replay cold greedy speculative decoding and record where it diverges from the
+;;; target. It records the logit gaps at a divergence, but it does not enforce a 1-ULP bound on them:
+;;;   1. Run the 9 cases of bench_spec_decode.aln on alien-serve with --spec-ngram-k 0 and then 5, and keep the token IDs.
+;;;   2. Replay every case step by step through libalien_serve_cuda.so: the prompt, then single tokens for the target, and
+;;;      drafts with verify steps like those of the server for the speculative run.
+;;;   3. Require the token IDs of the server from every replay, and the argmax from every verify row. Write the logits of both
+;;;      sides at each divergence, with their cosine from binary64, to results/w3_spec_tiebreak_trace.json and standard output.
+;;; Usage: ALIEN_SERVE_ROOT=DIR build/alien-run bench/ml/serve/probe_spec_tiebreak.aln
+;;; DIR (default .) holds build/alien-serve-stripped, build/libalien_serve_cuda.so, models/Llama-3.1-8B-Instruct and results.
+;;; The servers use port PROBE_PORT (default 18141) and the next one, and both ports must stay free for the whole run:
+;;; the probe refuses a port that already answers, but it cannot tell apart a program that takes the port later, before
+;;; its own server binds it. This needs Linux with setsid, a CUDA GPU, and a C compiler
+;;; ($CC, default cc) to link probe_spec_tiebreak_replay.aln with the library. Exit status: 0 success, 1 any failure.
+(import sh :as sh)
+(import str :as s)
+
+;; Output of a command. Its failure raises with its messages.
+(def- output ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "ERROR: " (car argv) " failed with status " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Runs the server "$@" in its own session and prints its pid, which is also its process group. End of standard input, or the
+;; server's own exit, stops the whole group, so no child of a wrapper outlives this program. The group only exists once setsid
+;; has run, so the watchdog starts after it appears. A group that ignores TERM gets 15 seconds before KILL. This shell and
+;; the watchdog are in this program's own group, so they ignore HUP, INT and TERM from before the server starts: a signal to
+;; that group ends this program, and with it standard input. The server gets the default actions back.
+(def- supervisor () -> str
+  (cat "exec 3<&0; trap '' HUP INT TERM\n"
+       "( trap - HUP INT TERM; exec setsid \"$@\" </dev/null >/dev/null 3<&- ) &\n"
+       "p=$!\n"
+       "i=0; while [ $i -lt 500 ] && ! kill -s 0 -- \"-$p\"; do sleep 0.01; i=$((i+1)); done 2>/dev/null\n"
+       "stop() { kill -s TERM -- \"-$p\"; i=0\n"
+       "  while [ $i -lt 150 ] && kill -s 0 -- \"-$p\"; do sleep 0.1; i=$((i+1)); done; kill -s KILL -- \"-$p\"; }\n"
+       "{ read -r _ <&3; stop; } >/dev/null 2>&1 &\n"
+       "w=$!\n"
+       "echo \"$p\"\n"
+       "wait \"$p\"; rc=$?\n"
+       "kill -s KILL \"$w\" 2>/dev/null\n"
+       "stop >/dev/null 2>&1\n"
+       "exit $rc\n"))
+
+;; Token IDs of all cases on a new server. A port that already answers is refused first, because the trace names a
+;; server binary. That check reserves nothing, though: a program that takes the port between it and the server's own
+;; bind would still be measured under our binary's name, as it would have been in the Python program.
+(def- server-runs ((exe str) (root str) (spec-k str) (port str)) -> str !exec
+  (output (list exe "free" port))
+  (let ((h (proc-spawn (list "/bin/sh" "-c" (supervisor) "sh" (cat root "/build/alien-serve-stripped")
+                             "--model" (cat root "/models/Llama-3.1-8B-Instruct") "--port" port "--gpu-mem-util-milli" "880"
+                             "--max-num-seqs" "256" "--max-num-batched-tokens" "4096" "--max-model-len" "8192"
+                             "--spec-ngram-k" spec-k))))
+    (unwind-protect
+      (output (list exe "complete" port (or (proc-read-line h) "none")))
+      (proc-wait h))))
+
+;; SHA-256 digest of a file in hex.
+(def- digest ((path str)) -> str !exec
+  (sub (output (list "sha256sum" path)) 0 64))
+
+;; Compile the worker, run both servers and the replay, and write the trace.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((here (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))) (repo (cat here "/../../.."))
+         (root (sh/abs-path (sh/getenv-or "ALIEN_SERVE_ROOT" "."))) (lib (cat root "/build"))
+         (port (or (s/parse-pos-int (sh/getenv-or "PROBE_PORT" "18141")) (error "ERROR: PROBE_PORT is not a port")))
+         (_port (if (and (fixnump port) (fx>= port 1) (fx<= port 65534)) t
+                  (error "ERROR: PROBE_PORT must be from 1 to 65534, because the second server uses the next port"))))
+    (sh/with-temp-dir "probe-spec-tiebreak"
+      (lambda ((dir str)) -> i64
+        (let ((obj (cat dir "/replay.o")) (exe (cat dir "/replay")) (target (cat dir "/target.json")) (spec (cat dir "/spec.json")))
+          (output (list (cat repo "/build/alien") "--acr" "-O2" "--lib-dir" (cat repo "/lib") "--lib-dir" here
+                        "--file" (cat here "/probe_spec_tiebreak_replay.aln") "--out-obj" obj))
+          (output (list (sh/getenv-or "CC" "cc") obj (cat "-L" lib) "-l:libalien_serve_cuda.so" (cat "-Wl,-rpath," lib)
+                        "-Wl,--allow-shlib-undefined" "-lpthread" "-ldl" "-lm" "-o" exe))
+          (write-file target (server-runs exe root "0" (str port)))
+          (write-file spec (server-runs exe root "5" (str (fx+ port 1))))
+          (let ((text (output (list exe "replay" (cat root "/models/Llama-3.1-8B-Instruct") target spec
+                                    (digest (cat lib "/alien-serve-stripped")) (digest (cat lib "/libalien_serve_cuda.so"))))))
+            (write-file (cat root "/results/w3_spec_tiebreak_trace.json") (s/rstrip-nl text))
+            (write-stdout text)
+            0))))))

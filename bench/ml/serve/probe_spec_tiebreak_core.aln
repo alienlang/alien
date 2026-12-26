@@ -1,0 +1,251 @@
+;;; bench/ml/serve/probe_spec_tiebreak_core.aln -- Pure core of probe_spec_tiebreak_replay.aln (compiles with --caps none):
+;;; the n-gram drafter of AlienServe, statistics of a row of logits, and the JSON trace.
+
+(module probe_spec_tiebreak_core
+  (import bench_harness_core :as num)
+  (import bench_spec_decode_core :as bench)
+  (export Toks Index index-end propose-draft first-difference argmax top5 cosine max-abs-diff
+          Step make-step step-emitted step-best Split make-split Case make-case case-rows case-split
+          completion-body decimal trace-json)
+
+  ;; ---- Drafter ----
+
+  ;; Tokens of a sequence, and the start of the latest n-gram for each key.
+  (type Toks (pvec i64))
+  (type Index (map i64 i64))
+
+  ;; Mixer of ext/ml/serve/alien_serve.aln (mix59).
+  (def- mix ((x i64)) -> i64
+    (let* ((lo (fxand x 268435455))
+           (hi (fxand (fxshr x 28) 268435455))
+           (a (fxand (fx* (fxxor lo (fxshr hi 7)) 2654435761) 268435455))
+           (b (fxand (fx* (fxxor hi (fxshr a 9)) 2246822519) 268435455))
+           (c (fxand (fx* (fxxor a (fxshr b 11)) 3266489917) 268435455)))
+      (fxor c (fxshl b 28))))
+
+  ;; Fold the tokens from i to end into a hash.
+  (def- hash-tokens ((toks Toks) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc (hash-tokens toks (fx+ i 1) end (mix (fxxor acc (fx+ (pvec-ref toks i) 1))))))
+
+  ;; Key of the n-gram that ends before end: n in the bits from 55 on, and its hash below them.
+  (def- ngram-key ((toks Toks) (end i64) (n i64)) -> i64
+    (fxor (fxshl n 55) (fxand (hash-tokens toks (fx- end n) end n) 36028797018963967)))
+
+  ;; Index the 1-grams to 4-grams that end before end, where the token at end already continues them.
+  (def index-end ((idx Index) (toks Toks) (end i64)) -> Index
+    (index-from idx toks end 1))
+
+  ;; The same from length n on.
+  (def- index-from ((idx Index) (toks Toks) (end i64) (n i64)) -> Index
+    (if (or (fx> n 4) (fx< end n)) idx
+      (index-from (put idx (ngram-key toks end n) (fx- end n)) toks end (fx+ n 1))))
+
+  ;; True when the n tokens from p and from q on are equal.
+  (def- same-tokens ((toks Toks) (p i64) (q i64) (n i64)) -> bool
+    (or (fx= n 0) (and (fx= (pvec-ref toks p) (pvec-ref toks q)) (same-tokens toks (fx+ p 1) (fx+ q 1) (fx- n 1)))))
+
+  ;; Tokens from i to end.
+  (def- slice-list ((toks Toks) (i i64) (end i64) (acc (list i64))) -> (list i64)
+    (if (fx<= end i) acc (slice-list toks i (fx- end 1) (cons (pvec-ref toks (fx- end 1)) acc))))
+
+  ;; Up to max-k tokens that followed the latest earlier copy of the longest indexed suffix.
+  (def propose-draft ((toks Toks) (idx Index) (max-k i64)) -> (list i64)
+    (if (fx<= max-k 0) nil (propose-from toks idx max-k 4)))
+
+  ;; The same for suffixes of at most n tokens.
+  (def- propose-from ((toks Toks) (idx Index) (max-k i64) (n i64)) -> (list i64)
+    (if (fx= n 0) nil
+      (let* ((size (pvec-len toks)) (tail (fx- size n))
+             (pos (if (fx<= size (fx+ n 1)) -1 (map-get-or idx (ngram-key toks size n) -1))))
+        (if (and (fx>= pos 0) (fx< pos tail) (same-tokens toks pos tail n))
+          (let ((start (fx+ pos n))) (slice-list toks start (if (fx< (fx- size start) max-k) size (fx+ start max-k)) nil))
+          (propose-from toks idx max-k (fx- n 1))))))
+
+  ;; Index of the first difference of two lists, their length if only one ends there, or -1 for equal lists.
+  (def first-difference ((a (list i64)) (b (list i64)) (i i64)) -> i64
+    (cond ((and (null a) (null b)) -1)
+          ((or (null a) (null b) (not (fx= (car a) (car b)))) i)
+          (t (first-difference (cdr a) (cdr b) (fx+ i 1)))))
+
+  ;; ---- Logits ----
+
+  ;; A value the trace may hold. Anything else is an error, so JSON never shows 0.0 for a value that was not finite.
+  (def- finite ((x f64)) -> f64
+    (if (num/f64-finite-p x) x (error "ERROR: logits or their statistics are not finite")))
+
+  ;; Index of the first largest value. NaN and infinity are errors, because no sampler could have chosen them.
+  (def argmax ((v f32-vec)) -> i64
+    (argmax-from v 1 (len v) 0 (f32-vec-ref v 0)))
+
+  ;; The same from i on, with the best index and value so far.
+  (def- argmax-from ((v f32-vec) (i i64) (n i64) (best i64) (top f64)) -> i64
+    (cond ((not (num/f64-finite-p top)) (error "ERROR: logits are not finite"))
+          ((fx= i n) best)
+          (t (let ((x (f32-vec-ref v i)))
+               (if (or (f64> x top) (not (num/f64-finite-p x))) (argmax-from v (fx+ i 1) n i x)
+                 (argmax-from v (fx+ i 1) n best top))))))
+
+  ;; Insert index i into at most k indices in descending order of their values. Equal values keep their order.
+  (def- insert ((v f32-vec) (i i64) (xs (list i64)) (k i64)) -> (list i64)
+    (cond ((fx= k 0) nil)
+          ((null xs) (list i))
+          ((f64> (f32-vec-ref v i) (f32-vec-ref v (car xs))) (cons i (keep xs (fx- k 1))))
+          (t (cons (car xs) (insert v i (cdr xs) (fx- k 1))))))
+
+  ;; First k items.
+  (def- keep ((xs (list i64)) (k i64)) -> (list i64)
+    (if (or (null xs) (fx= k 0)) nil (cons (car xs) (keep (cdr xs) (fx- k 1)))))
+
+  ;; Indices of the 5 largest values in descending order.
+  (def top5 ((v f32-vec)) -> (list i64)
+    (top5-from v 0 nil))
+
+  ;; The same from i on.
+  (def- top5-from ((v f32-vec) (i i64) (best (list i64))) -> (list i64)
+    (if (fx= i (len v)) best (top5-from v (fx+ i 1) (insert v i best 5))))
+
+  ;; Cosine of two rows, accumulated in binary64. A zero row has no cosine.
+  (def cosine ((a f32-vec) (b f32-vec)) -> f64
+    (let ((aa (finite (f32-vec-dot a a))) (bb (finite (f32-vec-dot b b))))
+      (if (and (f64> aa 0.0) (f64> bb 0.0))
+        (finite (f64/ (f32-vec-dot a b) (f64* (f64sqrt aa) (f64sqrt bb))))
+        (error "ERROR: logits contain a zero row"))))
+
+  ;; Difference as binary32.
+  (def- diff32 ((x f64) (y f64)) -> f64
+    (f32-bits->f64 (f64->f32-bits (f64- x y))))
+
+  ;; Largest absolute difference of two rows of the same length.
+  (def max-abs-diff ((a f32-vec) (b f32-vec)) -> f64
+    (max-abs-from a b 0 0.0))
+
+  ;; The same from i on.
+  (def- max-abs-from ((a f32-vec) (b f32-vec) (i i64) (top f64)) -> f64
+    (if (fx= i (len a)) top
+      (let* ((d (finite (diff32 (f32-vec-ref a i) (f32-vec-ref b i)))) (m (if (f64< d 0.0) (f64- 0.0 d) d)))
+        (max-abs-from a b (fx+ i 1) (if (f64> m top) m top)))))
+
+  ;; ---- Trace ----
+
+  ;; The step that emitted a token: its kind, number of tokens, row and drafts, the token, and the argmax of its row.
+  (struct Step (kind str) (tokens i64) (row i64) (drafts (list i64)) (emitted i64) (best i64))
+
+  ;; Texts of tokens.
+  (type Names (map i64 str))
+
+  ;; First divergence: index of the generated token, length of the prefix, the step and logits of each side, and the texts
+  ;; of both tokens and of the top 5 of both rows.
+  (struct Split (at i64) (prefix i64) (target Step) (spec Step) (lt f32-vec) (ls f32-vec) (names Names))
+
+  ;; Replayed case: name, number of tokens of the target, checked verify rows, and the divergence if there is one.
+  (struct Case (name str) (tokens i64) (rows i64) (split (? Split)))
+
+  ;; Body of a greedy completion request that also asks for the token IDs.
+  (def completion-body ((model str) (prompt str) (max-tokens i64)) -> str
+    (let ((body (bench/completion-body model prompt max-tokens)))
+      (cat (sub body 0 (fx- (len body) 1)) ", \"return_token_ids\": true}")))
+
+  ;; Number rounded to places decimals like round() of Python, in the notation of its repr.
+  (def decimal ((x f64) (places i64)) -> str
+    (let* ((s (str (num/round-decimals (finite x) places))) (e (string-find s "e-" 0)))
+      (if (fx< e 0) s
+        (let ((mant (sub s 0 e)) (power (sub s (fx+ e 2) (len s))))
+          (cat (if (string-eq-at mant (fx- (len mant) 2) ".0") (sub mant 0 (fx- (len mant) 2)) mant)
+               "e-" (if (fx< (len power) 2) "0" "") power)))))
+
+  ;; JSON value: a scalar, an object or an array.
+  (data Json (Raw (text str)) (Obj (members (list (pair str Json)))) (Arr (items (list Json))))
+
+  ;; Text of a value in the format of json.dumps with an indent of 2. nl is a newline with the current indent.
+  (def- render ((v Json) (nl str)) -> str
+    (let ((deep (cat nl "  ")))
+      (match v
+        ((Raw text) text)
+        ((Obj members) (block "{" "}" nl (render-members members deep nil)))
+        ((Arr items) (block "[" "]" nl (render-items items deep nil))))))
+
+  ;; Brackets around lines, which are on the same line if there are none.
+  (def- block ((open str) (close str) (nl str) (lines (list str))) -> str
+    (if (null lines) (cat open close) (cat open nl "  " (string-join lines (cat "," nl "  ")) nl close)))
+
+  ;; Text of each member of an object.
+  (def- render-members ((ms (list (pair str Json))) (nl str) (acc (list str))) -> (list str)
+    (if (null ms) (reverse acc)
+      (render-members (cdr ms) nl (cons (cat "\"" (car (car ms)) "\": " (render (cdr (car ms)) nl)) acc))))
+
+  ;; Text of each item of an array.
+  (def- render-items ((xs (list Json)) (nl str) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (render-items (cdr xs) nl (cons (render (car xs) nl) acc))))
+
+  ;; JSON integer, string, and number with 6 decimals.
+  (def- int-of ((n i64)) -> Json (Raw (str n)))
+  (def- text-of ((s str)) -> Json (Raw (bench/quoted s)))
+  (def- num-of ((x f64)) -> Json (Raw (decimal x 6)))
+
+  ;; Array of integers.
+  (def- ints-of ((xs (list i64)) (acc (list Json))) -> Json
+    (if (null xs) (Arr (reverse acc)) (ints-of (cdr xs) (cons (int-of (car xs)) acc))))
+
+  ;; Object for a step.
+  (def- step-json ((s Step)) -> Json
+    (Obj (list (cons "step_kind" (text-of (step-kind s))) (cons "m_tokens" (int-of (step-tokens s)))
+               (cons "row_in_step" (int-of (step-row s))) (cons "drafts" (ints-of (step-drafts s) nil))
+               (cons "emitted_token_id" (int-of (step-emitted s))) (cons "argmax_token_id" (int-of (step-best s))))))
+
+  ;; Object for the logits of the target token a and the speculative token b in a row.
+  (def- pair-json ((v f32-vec) (a i64) (b i64)) -> Json
+    (Obj (list (cons "target_tok" (num-of (f32-vec-ref v a))) (cons "spec_tok" (num-of (f32-vec-ref v b)))
+               (cons "gap_target_minus_spec" (num-of (diff32 (f32-vec-ref v a) (f32-vec-ref v b)))))))
+
+  ;; Array of the largest logits of a row.
+  (def- top-json ((names Names) (v f32-vec) (ids (list i64)) (acc (list Json))) -> Json
+    (if (null ids) (Arr (reverse acc))
+      (top-json names v (cdr ids)
+        (cons (Obj (list (cons "token_id" (int-of (car ids))) (cons "token_str" (text-of (map-get-or names (car ids) "")))
+                         (cons "logit" (num-of (f32-vec-ref v (car ids)))))) acc))))
+
+  ;; Members for a divergence.
+  (def- split-members ((s Split)) -> (list (pair str Json))
+    (let ((a (step-emitted (split-target s))) (b (step-emitted (split-spec s))) (lt (split-lt s)) (ls (split-ls s)) (names (split-names s)))
+      (list (cons "div_gen_idx" (int-of (split-at s))) (cons "prefix_len_tokens" (int-of (split-prefix s)))
+            (cons "target_token_id" (int-of a)) (cons "target_token_str" (text-of (map-get-or names a "")))
+            (cons "spec_token_id" (int-of b)) (cons "spec_token_str" (text-of (map-get-or names b "")))
+            (cons "target_step" (step-json (split-target s))) (cons "spec_step" (step-json (split-spec s)))
+            (cons "cosine_m1_vs_spec" (Raw (decimal (cosine lt ls) 7)))
+            (cons "max_abs_logit_diff" (num-of (max-abs-diff lt ls)))
+            (cons "target_m1_logits_at_pair" (pair-json lt a b)) (cons "spec_verify_logits_at_pair" (pair-json ls a b))
+            (cons "top5_target_m1" (top-json names lt (top5 lt) nil)) (cons "top5_spec_verify" (top-json names ls (top5 ls) nil)))))
+
+  ;; Object for a case. Every case in a trace was replayed exactly, and every verify row emitted its argmax.
+  (def- case-json ((c Case)) -> Json
+    (let ((s (case-split c))
+          (checks (list (cons "faithful_replay_exact" (Raw "true")) (cons "verify_rows_checked" (int-of (case-rows c)))
+                        (cons "non_argmax_verify_rows" (int-of 0)))))
+      (Obj (cons (cons "case" (text-of (case-name c)))
+             (if (null s)
+               (append (list (cons "exact_match" (Raw "true")) (cons "n_tokens" (int-of (case-tokens c)))) checks)
+               (append (cons (cons "exact_match" (Raw "false")) checks) (split-members s)))))))
+
+  ;; Array of all cases.
+  (def- cases-json ((cs (list Case)) (acc (list Json))) -> Json
+    (if (null cs) (Arr (reverse acc)) (cases-json (cdr cs) (cons (case-json (car cs)) acc))))
+
+  ;; Sum over all cases of the number that value gives.
+  (def- total ((cs (list Case)) (value (fn (Case) i64)) (n i64)) -> i64
+    (if (null cs) n (total (cdr cs) value (fx+ n (value (car cs))))))
+
+  ;; Text of the trace, without a final newline.
+  (def trace-json ((bin-sha str) (so-sha str) (cs (list Case))) -> str
+    (let* ((n (len cs)) (exact (total cs (lambda ((c Case)) -> i64 (if (null (case-split c)) 1 0)) 0))
+           (all (text-of (cat (str n) "/" (str n)))))
+      (render
+        (Obj (list (cons "binary_sha256" (text-of bin-sha)) (cons "lib_so_sha256" (text-of so-sha))
+                   (cons "model" (text-of "Llama-3.1-8B-Instruct"))
+                   (cons "replay_mode" (text-of "faithful_step_by_step_production_so"))
+                   (cons "total_cases" (int-of n)) (cons "exact_matches" (int-of exact))
+                   (cons "diverging_cases" (int-of (fx- n exact)))
+                   (cons "faithful_target_repro" all) (cons "faithful_spec_repro" all)
+                   (cons "total_verify_rows_checked" (int-of (total cs (lambda ((c Case)) -> i64 (case-rows c)) 0)))
+                   (cons "total_non_argmax_verify_rows" (int-of 0))
+                   (cons "cases" (cases-json cs nil))))
+        "\n"))))
