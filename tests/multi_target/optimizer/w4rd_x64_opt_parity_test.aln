@@ -1,0 +1,293 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/w4rd_x64_opt_parity_test.aln -- Wave-4R-D x86-64 backend opt parity & verifier test:
+;;;   1. Verifies bit-exact parity across -O1, -O2, -O2 -g, -Os, and ALIEN_FORCE_NO_FMA3=1 on kernels exercising:
+;;;      - cmovcc + mov inverted-CC swap and flag-free producer coalescing (min/max/clamp/select)
+;;;      - setcc + movzx-rb + mov coalescing with i32-vec predicate stores
+;;;      - multi-depth RMW chains, sar/shr + shl -> and alignment masking (positive + negative values)
+;;;      - 8-argument calls with constant args (gs: immediate store folding op 150)
+;;;      - signed/unsigned 32-bit i32-vec compares (op 390 cmp-mi32 edge values incl. -1, 0, INT32_MIN/MAX)
+;;;      - constant-compare jump threading & adjacent fallthrough tail-merging
+;;;   2. Verifies alien-ir-verify on both hosted x86-64 and freestanding x86-64-none --strict-unpriv (7-arg i32 stack param).
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck join-path no-skip-mode-p run-cmd))
+
+;; Build fixture program exercising all Wave-4R-D x86-64 backend optimizations and soundness edge cases.
+(def- fixture-src () -> str
+  ";; Populate i32 vector with signed boundary values (-2^31, -1, 0, 1, 2^31-1, mixed).
+(def- fill-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (let ((x (cond ((fx= i 0) -2147483648) ((fx= i 1) -1) ((fx= i 2) 0)
+                   ((fx= i 3) 1) ((fx= i 4) 2147483647) ((fx= i 5) -100)
+                   ((fx= i 6) 100) (t (fx- (fx* i 37) 400)))))
+      (fill-i32 (i32-vec-set v i x) (fx+ i 1) n))))
+
+;; cmovcc+mov swap/producer coalescing and setcc+movzx+mov store loop.
+(def cmov-setcc-loop ((a &i32-vec) (out i32-vec) (i i64) (n i64) (acc i64)) -> (values i32-vec i64)
+  (if (fx>= i n) (values out acc)
+    (let* ((x (i32-vec-ref a i))
+           (y (i32-vec-ref a (fxand (fx+ i 3) 31)))
+           (lo (if (fx< x y) x y))
+           (hi (if (fx> x y) x y))
+           (cl (if (fx< lo -50) -50 (if (fx> lo 50) 50 lo)))
+           (p0 (if (fx= x -1) 0 1))
+           (p1 (if (fx< x 0) 1 0))
+           (m0 (fxshl (fxshr x 3) 3))
+           (m1 (fxand (fxor (fxand x -8) 1024) 65535))
+           (o1 (i32-vec-set out i (fx+ p0 (fxshl p1 1)))))
+      (cmov-setcc-loop a o1 (fx+ i 1) n (fx+ acc (fx+ cl (fx+ (fxand hi 255) (fx+ (fxand m0 255) m1))))))))
+
+;; 8-argument function exercising gs: stack-arg immediate store folding (op 150) and tail-merge/const-jmp threading.
+(def eight-arg-mix ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64
+  (let* ((t0 (cond ((fx= a 0) nil) ((fx= a 1) nil) ((fx= a 2) 11) (t nil)))
+         (r0 (if (null t0) (fx+ g h) (fx+ t0 (fx+ c d))))
+         (t1 (if (fx< b 0) 7 (if (fx= b 0) 7 9)))
+         (r1 (if (fx= t1 7) (fx+ e f) (fx- e f))))
+    (fx+ r0 r1)))
+
+;; Driver calling eight-arg-mix with constant 7th/8th arguments and scanning i32-vec with signed/unsigned compares.
+(def cmp32-and-gs-loop ((a &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((x (i32-vec-ref a i))
+           (c0 (if (fx= x 0) 3 (if (fx< x -1) 5 (if (fx> x 100) 7 11))))
+           (c1 (if (fx= x -2147483648) 13 (if (fx= x 2147483647) 17 19)))
+           (c2 (if (fx= x 2147483648) 23 (if (fx< x 2147483648) 29 31)))
+           (g0 (eight-arg-mix (fxand i 3) (fx- i 2) x c0 c1 9 7 42)))
+      (cmp32-and-gs-loop a (fx+ i 1) n (fx+ acc (fx+ c0 (fx+ c1 (fx+ c2 g0))))))))
+
+;; Sum i32 vector elements.
+(def- sum-i32 ((v &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i32 v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))
+
+(def xa-cli-main () -> i64 (!io)
+  (let* (((a !i32-vec) (fill-i32 (i32-vec-make 32 0) 0 32))
+         ((o0 !i32-vec) (i32-vec-make 32 0)))
+    (bind (o1 r-cm) (cmov-setcc-loop a o0 0 32 0)
+      (let* ((r-os (sum-i32 o1 0 32 0))
+             (r-gs (cmp32-and-gs-loop a 0 32 0)))
+        (print (cat \"W4RD|cm=\" (str r-cm) \"|os=\" (str r-os) \"|gs=\" (str r-gs)))
+        0))))
+")
+
+;; Freestanding 7-arg stack compare fixture (verifies [rbp+16] stays op 2, never op 390, under --strict-unpriv).
+(def- fs-stack-i32-src () -> str
+  "(def cmp7_i64 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
+  (if (= g 0) (return (+ a b)) (return (+ c (+ d (+ e f))))))
+")
+
+;; Tier-2 C-ABI 7-arg narrow incoming i32 stack param fixture (verifies [rbp+16] stays movl/movsxd, never op 390).
+(def- t2-stack-i32-src () -> str
+  "(def cmp7_t2 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
+  (if (fx= g 0) (fx+ a b) (fx+ c (fx+ d (fx+ e f)))))
+(export-c \"w4rd_cmp7_i32\" cmp7_t2 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i32)) -> i64 :on-error -1)
+")
+
+;; Vet a candidate path or command name via sh/safe-exe-p and sh/which.
+(def- vet-exe ((p str) (cwd str)) -> (? str) (!fs-ro !exec)
+  (cond
+    ((fx= (len p) 0) nil)
+    ((fx= (byte p 0) 47) (if (sh/safe-exe-p p) p nil))
+    ((s/contains p "/")
+     (let* ((rel (if (and (fx>= (len p) 2) (string-eq-at p 0 "./")) (sub p 2 (len p)) p))
+            (abs (join-path cwd rel)))
+       (if (sh/safe-exe-p abs) abs nil)))
+    (t (let ((w (sh/which p))) (if (and (stringp w) (sh/safe-exe-p w)) w nil)))))
+
+;; Resolve a vetted tool executable from env override, repo-relative fallback, or PATH.
+(def- resolve-tool ((env-k str) (rel str) (cmd str) (cwd str)) -> (? str) (!fs-ro !exec)
+  (let ((ev (sh/getenv env-k)))
+    (if (and (stringp ev) (fx> (len ev) 0))
+      (vet-exe ev cwd)
+      (let ((p0 (if (fx> (len rel) 0) (vet-exe rel cwd) nil)))
+        (if (not (null p0)) p0 (vet-exe cmd cwd))))))
+
+;; Execute compiled binary with optional env override via vetted `env-exe`.
+(def- run-env ((env-exe str) (ev str) (bin str)) -> (pair bool str) (!io !exec)
+  (if (equal ev "") (run-cmd (list bin)) (run-cmd (list env-exe ev bin))))
+
+;; Slice disassembly of one `<name>:` symbol from `objdump -d` output.
+(def- fn-disasm ((dis str) (name str)) -> str
+  (let* ((hdr (cat "<" name ">:")) (p0 (string-find dis hdr 0)))
+    (if (fx< p0 0) ""
+      (let* ((p1 (string-find dis "\n\n" p0)) (end (if (fx< p1 0) (len dis) p1)))
+        (sub dis p0 end)))))
+
+;; Recursively collapse consecutive double spaces in `cur`.
+(def- collapse-spaces ((cur str)) -> str
+  (let ((nxt (s/replace-all cur "  " " ")))
+    (if (equal nxt cur) cur (collapse-spaces nxt))))
+
+;; Collapse tabs and runs of spaces to single spaces, strip `# ...` comments, and trim.
+(def- norm-ws ((line str)) -> str
+  (let* ((hc (string-find line "#" 0))
+         (body (if (fx>= hc 0) (sub line 0 hc) line))
+         (s0 (s/trim (s/replace-all body "\t" " "))))
+    (collapse-spaces s0)))
+
+;; Extract normalized instruction text (`<mn> <ops>`) from one objdump disassembly line, or `""`.
+(def- disasm-insn-text ((line str)) -> str
+  (let ((col (string-find line ":" 0)))
+    (cond
+      ((fx< col 0) "")
+      ((and (s/contains line "<") (s/contains line ">:")) "")
+      (t (norm-ws (sub line (fx+ col 1) (len line)))))))
+
+;; True when `tok` names a 32-bit x86-64 register in AT&T syntax (`%eax`..`%esp`, `%r8d`..`%r15d`).
+(def- reg32-p ((tok str)) -> bool
+  (or (equal tok "%eax") (equal tok "%ebx") (equal tok "%ecx") (equal tok "%edx")
+      (equal tok "%esi") (equal tok "%edi") (equal tok "%ebp") (equal tok "%esp")
+      (equal tok "%r8d") (equal tok "%r9d") (equal tok "%r10d") (equal tok "%r11d")
+      (equal tok "%r12d") (equal tok "%r13d") (equal tok "%r14d") (equal tok "%r15d")))
+
+;; True when byte `b` can precede a positive `0x10(%rbp)` displacement (not `-` or a hex digit).
+(def- pos-disp-delim-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 44) (fx= b 40) (fx= b 43)))
+
+;; Scan `ops` from `pos` for positive `0x10(%rbp)` (excluding `-0x10(%rbp)` or larger hex offsets).
+(def- has-pos-rbp16-from ((ops str) (pos i64)) -> bool
+  (let ((idx (string-find ops "0x10(%rbp)" pos)))
+    (cond
+      ((fx< idx 0) nil)
+      ((or (fx= idx 0) (pos-disp-delim-p (byte ops (fx- idx 1)))) t)
+      (t (has-pos-rbp16-from ops (fx+ idx 1))))))
+
+;; True when `ops` references positive `+0x10(%rbp)` / `0x10(%rbp)` (excluding `-0x10(%rbp)` or larger hex offsets).
+(def- has-pos-rbp16-p ((ops str)) -> bool
+  (has-pos-rbp16-from ops 0))
+
+;; True when normalized instruction `ins` is a narrow 32-bit load reading positive `0x10(%rbp)` (never a store or 64-bit load).
+(def- narrow-load-rbp16-p ((ins str)) -> bool
+  (let ((sp (string-find ins " " 0)))
+    (if (fx< sp 0)
+      nil
+      (let* ((mn (sub ins 0 sp))
+             (ops (s/replace-all (s/trim (sub ins (fx+ sp 1) (len ins))) ", " ","))
+             (cm (string-find ops "," 0)))
+        (if (fx< cm 0)
+          nil
+          (let ((src (sub ops 0 cm)) (dst (sub ops (fx+ cm 1) (len ops))))
+            (and (or (equal src "0x10(%rbp)") (equal src "+0x10(%rbp)"))
+                 (or (equal mn "movsxd") (equal mn "movslq") (equal mn "movl")
+                     (and (equal mn "mov") (reg32-p dst))))))))))
+
+;; True when normalized instruction `ins` is a memory-operand compare (`cmp`/`cmpl`/`cmpq`/`cmpw`/`cmpb`) touching `0x10(%rbp)`.
+(def- mem-cmp-rbp16-p ((ins str)) -> bool
+  (let ((sp (string-find ins " " 0)))
+    (if (fx< sp 0)
+      nil
+      (let* ((mn (sub ins 0 sp))
+             (ops (s/replace-all (s/trim (sub ins (fx+ sp 1) (len ins))) ", " ",")))
+        (and (or (equal mn "cmp") (equal mn "cmpl") (equal mn "cmpq") (equal mn "cmpw") (equal mn "cmpb"))
+             (has-pos-rbp16-p ops))))))
+
+;; Walk lines of `df` from `pos`, returning `(cons has-narrow-load has-mem-cmp)`.
+(def- scan-t2-disasm-from ((df str) (pos i64) (n i64) (has-ld bool) (has-cmp bool)) -> (pair bool bool)
+  (if (fx>= pos n)
+    (cons has-ld has-cmp)
+    (let* ((nl (string-find df "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (ins (disasm-insn-text (sub df pos end)))
+           (ld1 (or has-ld (and (fx> (len ins) 0) (narrow-load-rbp16-p ins))))
+           (cmp1 (or has-cmp (and (fx> (len ins) 0) (mem-cmp-rbp16-p ins)))))
+      (scan-t2-disasm-from df (if (fx< nl 0) n (fx+ nl 1)) n ld1 cmp1))))
+
+;; Scan lines of `df`, returning `(cons has-narrow-load has-mem-cmp)`.
+(def- scan-t2-disasm ((df str)) -> (pair bool bool)
+  (scan-t2-disasm-from df 0 (len df) nil nil))
+
+;; Emit an explicit `[SKIP]` line, or `[FAIL]` returning `1` under `ALIEN_NO_SKIP=1` / `--no-skip` / `CI=1`.
+(def- skip-or-fail-x64 ((label str) (reason str)) -> i64 (!io !exec)
+  (if (no-skip-mode-p)
+    (progn (print (cat "[FAIL] " label ": " reason " (skips disabled)")) 1)
+    (progn (print (cat "[SKIP] " label ": " reason)) 0)))
+
+;; Verify explicit x86-64 Tier-2 [rbp+16] narrow i32 stack-load codegen via objdump (explicit [SKIP] when absent).
+(def- check-t2-x64-disasm ((objdump (? str)) (is-x64 bool) (arch str) (t2o str)) -> i64 (!io !exec)
+  (cond
+    ((not is-x64)
+     (skip-or-fail-x64 "x86-64 Tier-2 [rbp+16] disasm check" (cat "non-x86-64 host (" arch ")")))
+    ((null objdump)
+     (skip-or-fail-x64 "x86-64 Tier-2 [rbp+16] disasm check" "objdump not found"))
+    (t
+     (let* ((od (run-cmd (list objdump "-d" "--no-show-raw-insn" t2o)))
+            (dis (if (car od) (cdr od) ""))
+            (df (fn-disasm dis "xa_lf_fast_w4rd_cmp7_i32"))
+            (sc (scan-t2-disasm df))
+            (has-ld (car sc))
+            (no-cmp (not (cdr sc))))
+       (ck (and (car od) (fx> (len df) 0) has-ld no-cmp)
+           "x86-64 Tier-2 [rbp+16] narrow i32 stack param preserves narrow 32-bit load (no mem cmp)"
+           (cat "df_len=" (str (len df)) " has_ld=" (str has-ld) " no_cmp=" (str no-cmp)))))))
+
+;; Run Wave-4R-D golden-output parity, ALIEN_FORCE_NO_FMA3=1, -O2 -g, -Os, IR-verify, Tier-2 [rbp+16], and freestanding checks.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((cwd0 (sh/cwd)) (cwd (if (stringp cwd0) cwd0 "."))
+         (alien (resolve-tool "ALIEN" "./build/alien" "alien" cwd))
+         (irv (resolve-tool "IRV" "./build/alien-ir-verify" "alien-ir-verify" cwd))
+         (env-exe (resolve-tool "ENV" "" "env" cwd))
+         (objdump (resolve-tool "OBJDUMP" "" "objdump" cwd))
+         (uname (resolve-tool "UNAME" "" "uname" cwd))
+         (um (if (null uname) (cons nil "unknown") (run-cmd (list uname "-m"))))
+         (us (if (null uname) (cons nil "unknown") (run-cmd (list uname "-s"))))
+         (arch (if (car um) (s/trim (cdr um)) "unknown"))
+         (os (if (car us) (s/trim (cdr us)) "unknown"))
+         (is-x64 (or (equal arch "x86_64") (equal arch "amd64")))
+         (is-x64-linux (and is-x64 (equal os "Linux")))
+         (golden "W4RD|cm=500294|os=45|gs=5584"))
+    (if (or (null alien) (null irv) (null env-exe))
+      (progn (print (cat "[FAIL] missing vetted tool: alien=" (str alien) " irv=" (str irv) " env=" (str env-exe))) 1)
+      (sh/with-temp-dir "w4rd-x64-"
+        (lambda (wd)
+          (let* ((src (join-path wd "fx.aln")) (_wr (write-file src (fixture-src)))
+                 (fs7 (join-path wd "fs7.aln")) (_wf (write-file fs7 (fs-stack-i32-src)))
+                 (t2s (join-path wd "t2.aln")) (_wt (write-file t2s (t2-stack-i32-src)))
+                 (iv (run-cmd (list irv "--arch" "x86-64" "--file" src)))
+                 (fs7o (join-path wd "fs7.o")) (fs7m (join-path wd "fs7.mir"))
+                 (cfs7 (run-cmd (list alien "--target" "x86-64-none" "-O2" "--file" fs7 "--out-obj" fs7o "--emit-mir" fs7m "--verify-ir")))
+                 (iv7 (if (car cfs7) (run-cmd (list irv "--air-file" fs7m "--strict-unpriv" "--arch" "x86-64")) (cons nil (cdr cfs7))))
+                 (t2o (join-path wd "t2.o"))
+                 (ct2 (run-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "w4rd_" "--file" t2s "--out-obj" t2o "--verify-ir")))
+                 (dt2 (if (car ct2) (check-t2-x64-disasm objdump is-x64 arch t2o) 0))
+                 (hosted-fails
+                  (if is-x64-linux
+                    (let* ((b1 (join-path wd "fx_o1")) (b2 (join-path wd "fx_o2"))
+                           (b2g (join-path wd "fx_o2g")) (bs (join-path wd "fx_os"))
+                           (b2nf (join-path wd "fx_o2nf"))
+                           (c1 (run-cmd (list alien "--target" "x86-64-linux" "-O1" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b1)))
+                           (c2 (run-cmd (list alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2)))
+                           (c2g (run-cmd (list alien "--target" "x86-64-linux" "-O2" "-g" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2g)))
+                           (cs (run-cmd (list alien "--target" "x86-64-linux" "-Os" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" bs)))
+                           (c2nf (run-cmd (list env-exe "ALIEN_FORCE_NO_FMA3=1" alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2nf)))
+                           (r1 (if (car c1) (run-env env-exe "" b1) (cons nil "o1 fail")))
+                           (r2 (if (car c2) (run-env env-exe "" b2) (cons nil "o2 fail")))
+                           (r2g (if (car c2g) (run-env env-exe "" b2g) (cons nil "o2g fail")))
+                           (rs (if (car cs) (run-env env-exe "" bs) (cons nil "os fail")))
+                           (r2nf (if (car c2nf) (run-env env-exe "ALIEN_FORCE_NO_FMA3=1" b2nf) (cons nil "o2nf fail"))))
+                      (fx+ (ck (and (car c1) (car r1) (equal (s/trim (cdr r1)) golden)) "x86-64-linux -O1 --verify-ir == golden" (cdr r1))
+                           (fx+ (ck (and (car c2) (car r2) (equal (s/trim (cdr r2)) golden)) "x86-64-linux -O2 == golden" (cdr r2))
+                                (fx+ (ck (and (car c2g) (car r2g) (equal (s/trim (cdr r2g)) golden)) "x86-64-linux -O2 -g == golden" (cdr r2g))
+                                     (fx+ (ck (and (car cs) (car rs) (equal (s/trim (cdr rs)) golden)) "x86-64-linux -Os == golden" (cdr rs))
+                                          (ck (and (car c2nf) (car r2nf) (equal (s/trim (cdr r2nf)) golden)) "x86-64-linux -O2 ALIEN_FORCE_NO_FMA3=1 == golden" (cdr r2nf)))))))
+                    (let* ((o1 (join-path wd "fx_o1.o")) (o2 (join-path wd "fx_o2.o"))
+                           (o2g (join-path wd "fx_o2g.o")) (oos (join-path wd "fx_os.o"))
+                           (o2nf (join-path wd "fx_o2nf.o"))
+                           (c1 (run-cmd (list alien "--target" "x86-64-linux" "-O1" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" o1)))
+                           (c2 (run-cmd (list alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" o2)))
+                           (c2g (run-cmd (list alien "--target" "x86-64-linux" "-O2" "-g" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" o2g)))
+                           (cs (run-cmd (list alien "--target" "x86-64-linux" "-Os" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" oos)))
+                           (c2nf (run-cmd (list env-exe "ALIEN_FORCE_NO_FMA3=1" alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" o2nf)))
+                           (sk (skip-or-fail-x64 "x86-64 native parity execution" (cat "host is " os "/" arch " (cross-compile & --verify-ir only)"))))
+                      (fx+ sk
+                           (fx+ (ck (car c1) "x86-64-linux cross -O1 --verify-ir --out-obj" (cdr c1))
+                                (fx+ (ck (car c2) "x86-64-linux cross -O2 --verify-ir --out-obj" (cdr c2))
+                                     (fx+ (ck (car c2g) "x86-64-linux cross -O2 -g --verify-ir --out-obj" (cdr c2g))
+                                          (fx+ (ck (car cs) "x86-64-linux cross -Os --verify-ir --out-obj" (cdr cs))
+                                               (ck (car c2nf) "x86-64-linux cross -O2 ALIEN_FORCE_NO_FMA3=1 --verify-ir --out-obj" (cdr c2nf))))))))))
+                 (tot (fx+ dt2
+                           (fx+ hosted-fails
+                                (fx+ (ck (car iv) "alien-ir-verify x86-64" (cdr iv))
+                                     (fx+ (ck (car iv7) "alien-ir-verify --target x86-64-none --strict-unpriv fs-stack cmp7_i64" (cdr iv7))
+                                          (ck (car ct2) "x86-64 --lib -O2 --verify-ir Tier-2 [rbp+16] i32 stack param" (cdr ct2))))))))
+            (print (cat "w4rd_x64_opt_parity_test: fails=" (str tot)))
+            (if (fx= tot 0) 0 1)))))))
