@@ -209,6 +209,23 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   to that path: `bench_zstd` grows **+4.85%** at `-Os` (`442,304` to `463,752 B`) and **+5.79%** at `-O2`
   (`942,904` to `997,456 B`), whereas standalone `zstd/decompress` and `decompress-limits` stay `+0 B`
   across `-Os`, `-O1` and `-O2`.
+- [`data.parquet`](../lib/data/parquet.aln) `read-parallel` now splits a lone required PLAIN ZSTD chunk by page, so
+  reading one column of a file with one row group no longer runs on one thread. With 8 threads on 2.8M rows the
+  medians are 3.9x faster for INT64 (26.0 to 6.7 ms), 4.2x for DOUBLE, 3.0x for INT32 and 6.5x for short BYTE_ARRAY
+  values (AMD EPYC 9D25, shared host).
+  - [`data.parquet_par`](../lib/data/parquet_par.aln) checks every decoded slice and joins them in waves bounded by
+    decoded bytes (at most 8 MiB). The 22.4 MB INT64 column decodes in a 36 MiB heap, compared with 33 MiB for the
+    sequential reader.
+  - The decision to split reads only page headers. A single chunk that is not split now decodes on the calling thread
+    and starts no worker. A split starts at most three workers first, as before, and adds more only while the system
+    allows it. The stock runtime's pool no longer raises when the system refuses a worker thread at startup, so
+    under a process limit such as `RLIMIT_NPROC` the read decodes on the calling thread instead of failing. That
+    fallback covers the stock runtime only: an `--acr` build still raises its scheduler initialization error when
+    the system won't start its threads.
+  - With a pool of one thread, or on Wasm32, a split has no one to share with: INT64 and DOUBLE take 9% longer than
+    before (14% for a 1 MiB chunk), while INT32 and BYTE_ARRAY are faster. Use `read` when only one thread is wanted.
+  - `read` and `read-column` binaries are byte-identical at `-Os` and `-O2` on x86-64 and AArch64. A `read-parallel`
+    binary grows by about 22 KB at `-Os`.
 - Removed recursion-depth overrides from the generated desktop Lean certificate. Its wire proof uses
   `decide +kernel`; certificate statements and axiom reports are unchanged.
 - **Win64 COFF hardening:** `--lib --otel` objects for `x86-64-pc-windows-msvc` link again (the TC lookup behind

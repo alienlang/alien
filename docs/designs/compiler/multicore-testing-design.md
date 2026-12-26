@@ -288,8 +288,8 @@ Target modules: [`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_
     `pmap-vec`, `pfold`, `par-let`, and `future` (`rt_w2p_pool_check_traps`,
     `rt_w2p_pfold_take_err`, `rt_w2p_actor_catch`) verifying zero leaked `rt_w2p_msg_*` /
     `rt_w2p_xf_blk_*` buffers, unlocked `L0`/`L1` locks, and clean subsequent `pmap` execution.
-  - Terminal paths (run in isolated child processes): `rt_w2p_pool_init_abort` (`noreturn`) under
-    tight `RLIMIT_AS`.
+  - Terminal paths (run in isolated child processes): `rt_w2p_pool_init_abort` with a failed mapping under
+    tight `RLIMIT_AS`; a refused worker thread (`RLIMIT_NPROC`) leaves a smaller or empty pool and callers run inline.
   - Hosted `--lib` lifecycle (runtime-emitted C host caller via Pure-`.aln` driver; separate
     cases for static no-op, hosted stock, and hosted ACR per [`docs/multi-target.md`](../../multi-target.md)
     and [`docs/acr.md`](../../acr.md)): concurrent `rt_lib_ensure_init` /

@@ -2609,6 +2609,24 @@
     (cat name "_a64") (cat name " build aarch64 -O2") (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" caps) file
     (cat name " aarch64 -O2 (qemu-aarch64)") "main" "ALL_TESTS_PASSED" tally))
 
+;; Runs the thread-count gate of the built parquet scale binary, which reads /proc/self/status, or prints
+;; [SKIP] without Linux procfs.
+(def- run-parquet-threads ((repo-dir str) (bin str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (not (sh/file-p "/proc/self/status"))
+    (progn (print "[SKIP] parquet read-parallel thread count: Linux procfs not found") tally)
+    (run-line-check repo-dir "parquet read-parallel of a single chunk starts no thread unless it splits"
+      (list bin "--call" "main-threads") (list (cons "ALIEN_POOL_MAX_WORKERS" "8")) "\"PARQUET_THREADS_OK\"" tally)))
+
+;; Decodes the capped-heap chunks when the system won't start any worker thread, so the pool stays empty and
+;; the calling thread does the work, or prints [SKIP] without prlimit.
+(def- run-parquet-nproc ((repo-dir str) (bin str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let ((prlimit (sh/sys-which "prlimit")))
+    (if (null prlimit)
+      (progn (print "[SKIP] parquet capped heap under prlimit --nproc=1:1: prlimit not found") tally)
+      (run-line-check repo-dir "parquet single 19 to 28 MB ZSTD chunks in a 48 MiB heap, prlimit --nproc=1:1 with 8 workers requested"
+        (list prlimit "--nproc=1:1" bin "--gc-size" "65536" "--call" "main-capped")
+        (list (cons "ALIEN_POOL_MAX_WORKERS" "8")) "\"PARQUET_CAPPED_OK\"" tally))))
+
 ;; Runs the pyarrow oracle at -O2: PASS on PARQUET_ORACLE_OK; without Python or pyarrow only its [SKIP] lines are
 ;; printed and nothing is counted; anything else is a FAIL.
 (def run-parquet-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -4721,6 +4739,8 @@
           "--opt-notes-fn" "data.parquet_values/dense-double-loop" "--opt-notes-fn" "data.parquet_values/u8-to-i64-loop"
           "--opt-notes-fn" "data.parquet_values/u8-to-f64-loop" "--opt-notes-fn" "data.parquet_values/str-to-i32v-loop"
           "--opt-notes-fn" "data.parquet_values/u8-to-i32v-loop" "--opt-notes-fn" "data.parquet_bytes/plain-offsets-dense"
+          "--opt-notes-fn" "data.parquet_par/paste-i64" "--opt-notes-fn" "data.parquet_par/paste-f64"
+          "--opt-notes-fn" "data.parquet_par/paste-i32"
           "--lib-dir" "lib" "--file" "lib/data/parquet.aln") nil nil)
       (rat run-pdf-compiles ("data.parquet_dump"))
       (ra run-modes "parquet --strict-types --caps fs-ro" "tests/stdlib/formats/parquet/parquet_test.aln" ("--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED"
@@ -4730,7 +4750,21 @@
         "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "parquet_hostile" "tests/stdlib/formats/parquet/parquet_hostile_test.aln" "io")
       (ra run-modes "parquet_scale 200k rows <120 ms plain, <400 ms snappy, bombs <25 ms" "tests/stdlib/formats/parquet/parquet_scale_test.aln"
-        ("--strict-types" "--caps" "io") "PARQUET_SCALE_OK" (o2))
+        ("--strict-types" "--caps" "io,fs-ro") "PARQUET_SCALE_OK" (o2))
+      (r run-marker-check "parquet_scale build -O2 --gc-max-heap 50331648 for the capped-heap and thread gates"
+        (alien "-O2" "--strict-types" "--caps" "io,fs-ro" "--gc-max-heap" "50331648" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/parquet/parquet_scale_test.aln" "--bin" (tmp "parquet_scale_o2")) nil nil)
+      (r run-line-check "parquet single 19 to 28 MB ZSTD chunks in a 48 MiB heap, 1 thread"
+        ((tmp "parquet_scale_o2") "--gc-size" "65536" "--call" "main-capped")
+        ((pair "ALIEN_POOL_MAX_WORKERS" "1")) "\"PARQUET_CAPPED_OK\"")
+      (r run-line-check "parquet single 19 to 28 MB ZSTD chunks in a 48 MiB heap, 4 threads"
+        ((tmp "parquet_scale_o2") "--gc-size" "65536" "--call" "main-capped")
+        ((pair "ALIEN_POOL_MAX_WORKERS" "4")) "\"PARQUET_CAPPED_OK\"")
+      (r run-line-check "parquet single 19 to 28 MB ZSTD chunks in a 48 MiB heap, 8 threads"
+        ((tmp "parquet_scale_o2") "--gc-size" "65536" "--call" "main-capped")
+        ((pair "ALIEN_POOL_MAX_WORKERS" "8")) "\"PARQUET_CAPPED_OK\"")
+      (r run-parquet-nproc (tmp "parquet_scale_o2"))
+      (r run-parquet-threads (tmp "parquet_scale_o2"))
       (ra run-modes "parquet_fuzz 1,500 mutants: no raise, <2 s each" "tests/stdlib/formats/parquet/parquet_fuzz_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "PARQUET_FUZZ_OK" (o2 o2gc))
       (rat run-wasm32-compact-marker "parquet_wasm_zstd" "tests/stdlib/formats/parquet/parquet_wasm_zstd_test.aln" ("--strict-types" "--caps" "io")

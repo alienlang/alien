@@ -1,0 +1,287 @@
+;;; Parallel planning for data.parquet read-parallel: groups column chunks into pool jobs, and splits one lone required
+;;; PLAIN ZSTD chunk into page slices that are decoded and joined in waves of at most 8 MiB. Everything here is pure.
+;;; Every slice is checked before it is joined, so a bad one makes the caller fall back to its ordinary decoder.
+(module data.parquet_par
+  (import data.parquet_meta :as m)
+  (import data.parquet_pages :as p)
+  (import data.parquet_bytes :as by)
+  (import data.parquet_values :as v)
+  (export count-los-chunks pack-par-jobs leaf-plain-scan
+          zstd-split-elig? split-zstd-spans slices-ok? wave-end segs-full? vals-full? stitch-slices)
+
+  ;; Counts >=1 MiB numeric tasks so ZSTD BYTE_ARRAY coalescing only activates when worker LOS budget fits cleanly.
+  (def count-los-chunks ((cs (vec m/Chunk)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((c (at cs i)) (ty (m/leaf-type (m/chunk-leaf c))))
+        (count-los-chunks cs (fx+ i 1) n (if (and (or (fx= ty 2) (fx= ty 5)) (fx>= (m/chunk-count c) 131072)) (fx+ acc 1) acc)))))
+
+  ;; True when chunk c is a required >=1 MiB UNCOMPRESSED/SNAPPY/LZ4_RAW INT64/DOUBLE chunk eligible for THP slab grouping.
+  (def- par-slab-elig? ((c m/Chunk)) -> bool
+    (let* ((lf (m/chunk-leaf c)) (ty (m/leaf-type lf)) (cd (m/chunk-codec c)))
+      (and (or (fx= ty 2) (fx= ty 5)) (fx= (m/leaf-def lf) 0) (fx= (m/leaf-rep lf) 0)
+           (or (fx<= cd 1) (fx= cd 7)) (fx>= (m/chunk-count c) 131072))))
+
+  ;; Takes up to rem consecutive row-group chunk indices for column ci while total entries <= 1048576 (<= 8 MiB THP worker slab).
+  (def- take-par-slab ((cs (vec m/Chunk)) (gi i64) (gcnt i64) (ci i64) (ncols i64) (rem i64) (tot i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= rem 0) (fx>= gi gcnt)) (reverse acc)
+      (let* ((idx (fx+ (fx* gi ncols) ci)) (c (at cs idx)) (cnt (m/chunk-count c)))
+        (if (or (not (par-slab-elig? c)) (fx> (fx+ tot cnt) 1048576)) (reverse acc)
+          (take-par-slab cs (fx+ gi 1) gcnt ci ncols (fx- rem 1) (fx+ tot cnt) (cons idx acc))))))
+
+  ;; Groups >=1 MiB required INT64/DOUBLE PLAIN/SNAPPY/LZ4_RAW/DICT tasks by K=2 (1-col, >=2 MiB) or K=4 (multi-col, >=4 MiB) for 2 MiB THP.
+  (def pack-par-jobs ((cs (vec m/Chunk)) (gi i64) (gcnt i64) (ci i64) (ncols i64) (st i64) (acc (list (list i64)))) -> (vec (list i64))
+    (cond ((fx>= ci ncols) (apply vec (reverse acc)))
+          ((fx>= gi gcnt) (pack-par-jobs cs 0 gcnt (fx+ ci 1) ncols st acc))
+          (t (let* ((idx (fx+ (fx* gi ncols) ci))
+                    (grp (if (and (fx>= gcnt 8) (par-slab-elig? (at cs idx)))
+                           (take-par-slab cs gi gcnt ci ncols st 0 nil) nil))
+                    (gl (len grp)))
+               (if (fx>= gl 2) (pack-par-jobs cs (fx+ gi gl) gcnt ci ncols st (cons grp acc))
+                 (pack-par-jobs cs (fx+ gi 1) gcnt ci ncols st (cons (list idx) acc)))))))
+
+  ;; Checks whether all tasks in [i..n) are homogeneous required INT64/INT32 chunks with fast-PLAIN codecs (0/1/7, may mix);
+  ;; returns (values ty max-cnt) or (-1 0) on any ineligible task.
+  (def leaf-plain-scan ((cs (vec m/Chunk)) (i i64) (n i64) (ty i64) (tot i64) (mx i64)) -> (values i64 i64)
+    (if (fx>= i n) (if (fx> tot 0) (values ty mx) (values -1 0))
+      (let* ((c (at cs i)) (lf (m/chunk-leaf c)) (cd (m/chunk-codec c)) (cnt (m/chunk-count c)))
+        (if (and (fx= (m/leaf-type lf) ty) (fx= (m/leaf-def lf) 0) (fx= (m/leaf-rep lf) 0)
+                 (fx< (m/chunk-dict c) 0) (or (fx= cd 0) (fx= cd 1) (fx= cd 7))
+                 (fx> cnt 0) (fx<= cnt 1048576) (fx<= cnt (fx- 8388608 tot)))
+          (leaf-plain-scan cs (fx+ i 1) n ty (fx+ tot cnt) (if (fx> cnt mx) cnt mx))
+          (values -1 0)))))
+
+  ;; Smallest chunk worth splitting, in raw bytes.
+  (defmacro split-min () 1048576)
+
+  ;; Most decoded bytes in one slice, a quarter of a wave, so four slices always fit a wave.
+  (defmacro slice-max () 2097152)
+
+  ;; Most decoded bytes in one wave of physical type ty. A numeric wave is live beside the joined output, so it is kept
+  ;; to 4 MiB unless its first 4 slices need more (at most 8 MiB); byte array slices are the output itself.
+  (def- wave-max ((ty i64) (slices i64)) -> i64
+    (if (or (fx= ty 6) (fx<= slices 4)) 8388608 4194304))
+
+  ;; Decoded size of n entries of physical type ty from raw PLAIN bytes: byte arrays add one 8-byte offset per entry.
+  (def- decoded-bytes ((ty i64) (raw i64) (n i64)) -> i64
+    (if (fx= ty 6) (fx+ raw (fx* 8 n)) raw))
+
+  ;; Cheap footer-only test for a required non-dictionary ZSTD chunk that may be split by page: at least 1 MiB raw and
+  ;; compressed by more than 1/32, because stored blocks decode as fast as the join would copy them.
+  (def zstd-split-elig? ((c m/Chunk)) -> bool
+    (let* ((lf (m/chunk-leaf c)) (ty (m/leaf-type lf)) (raw (m/chunk-raw-size c)))
+      (and (fx= (m/chunk-codec c) 6) (fx< (m/chunk-dict c) 0) (fx= (m/leaf-def lf) 0) (fx= (m/leaf-rep lf) 0)
+           (or (fx= ty 1) (fx= ty 2) (fx= ty 5) (fx= ty 6)) (fx>= raw (split-min))
+           (fx< (fx- (m/chunk-end c) (m/chunk-start c)) (fx- raw (fxshr raw 5))))))
+
+  ;; Takes pages from xs until the slice holds at least want decoded bytes or the next page would pass slice-max; returns
+  ;; its plan with the remaining pages. Page offsets become relative to the slice, so it decodes like a whole chunk.
+  (def- take-slice ((xs (list p/PlainSpan)) (ty i64) (want i64) (bg p/Budget) (ent i64) (raw i64) (mx i64)
+                    (acc (list p/PlainSpan))) -> (pair p/PlainPlan (list p/PlainSpan))
+    (let ((have (decoded-bytes ty raw ent)))
+      (if (or (null xs) (fx>= have want)
+              (fx> (fx+ have (decoded-bytes ty (p/plainspan-raw (car xs)) (p/plainspan-n (car xs)))) (slice-max)))
+        (cons (p/slice-plan (reverse acc) ent raw mx bg) xs)
+        (let* ((sp (car xs)) (r (p/plainspan-raw sp)))
+          (take-slice (cdr xs) ty want bg (fx+ ent (p/plainspan-n sp)) (fx+ raw r) (if (fx> r mx) r mx)
+                      (cons (p/plainspan-with-boff sp raw) acc))))))
+
+  ;; Cuts all pages into slices of about want decoded bytes, in chunk order.
+  (def- cut-slices ((xs (list p/PlainSpan)) (ty i64) (want i64) (bg p/Budget) (acc (list p/PlainPlan))) -> (vec p/PlainPlan)
+    (if (null xs) (apply vec (reverse acc))
+      (let ((pr (take-slice xs ty want bg 0 0 0 nil))) (cut-slices (cdr pr) ty want bg (cons (car pr) acc)))))
+
+  ;; Total decoded bytes of the pages, or -1 when a page is not ZSTD-compressed (a V2 page may opt out), claims a raw
+  ;; size or entry count below 1, or is too large for one slice.
+  (def- pages-bytes ((xs (list p/PlainSpan)) (ty i64) (acc i64)) -> i64
+    (if (null xs) acc
+      (let* ((sp (car xs)) (raw (p/plainspan-raw sp)) (n (p/plainspan-n sp)))
+        (if (and (fx= (p/plainspan-codec sp) 6) (fx> raw 0) (fx<= raw (slice-max)) (fx> n 0) (fx<= n raw)
+                 (fx<= (decoded-bytes ty raw n) (slice-max)))
+          (pages-bytes (cdr xs) ty (fx+ acc (decoded-bytes ty raw n))) -1))))
+
+  ;; Splits a chunk plan into slices of about 256 KiB (512 KiB for byte arrays), or an eighth of a smaller chunk. Reads
+  ;; only the plan and starts no thread. Returns no slices when the chunk is small, a page cannot be split off or fewer
+  ;; than 4 slices result.
+  (def split-zstd-spans ((pl p/PlainPlan) (ty i64)) -> (vec p/PlainPlan)
+    (let* ((xs (p/plainplan-spans pl)) (tot (pages-bytes xs ty 0)))
+      (if (or (fx< (p/plainplan-raw-tot pl) (split-min)) (fx< tot (split-min))) (vec)
+        (let* ((most (if (fx= ty 6) 524288 262144)) (want (if (fx< (fxshr tot 3) most) (fxshr tot 3) most))
+               (sls (cut-slices xs ty want (p/plainplan-budget pl) nil)))
+          (if (fx< (len sls) 4) (vec) sls)))))
+
+  ;; True when slices i.. are nonempty, claim 1 to slice-max raw bytes each and hold exactly the entries [base, cnt).
+  (def- slices-from-ok? ((sls (vec p/PlainPlan)) (i i64) (base i64) (cnt i64)) -> bool
+    (if (fx>= i (len sls)) (fx= base cnt)
+      (let ((ent (p/plainplan-entries (at sls i))) (raw (p/plainplan-raw-tot (at sls i))))
+        (and (fx> ent 0) (fx<= ent (fx- cnt base)) (fx> raw 0) (fx<= raw (slice-max))
+             (slices-from-ok? sls (fx+ i 1) (fx+ base ent) cnt)))))
+
+  ;; True when every planned slice is well formed and their entries sum to cnt (positive and within the vector limit).
+  (def slices-ok? ((sls (vec p/PlainPlan)) (cnt i64)) -> bool
+    (and (fx> cnt 0) (fx<= cnt (p/max-entries)) (slices-from-ok? sls 0 0 cnt)))
+
+  ;; True when offs[i..n] never decreases from prev and stays at or below hi.
+  (def- offsets-ok? ((offs i64-vec) (i i64) (n i64) (prev i64) (hi i64)) -> bool
+    (if (fx> i n) (fx<= prev hi)
+      (let ((x (i64-vec-ref offs i))) (and (fx>= x prev) (offsets-ok? offs (fx+ i 1) n x hi)))))
+
+  ;; True when segments i.. continue at entry base, have count + 1 ordered offsets inside their data and end at ent.
+  (def- segs-from-ok? ((gs (vec by/Seg)) (i i64) (base i64) (ent i64)) -> bool
+    (if (fx>= i (len gs)) (fx= base ent)
+      (let* ((g (at gs i)) (k (by/seg-count g)) (offs (by/seg-offsets g)))
+        (and (fx= (by/seg-base g) base) (fx> k 0) (fx<= k (fx- ent base)) (fx= (len offs) (fx+ k 1))
+             (offsets-ok? offs 0 k 0 (len (by/seg-data g)))
+             (segs-from-ok? gs (fx+ i 1) (fx+ base k) ent)))))
+
+  ;; True when the segments hold exactly entries [0, ent) with valid offsets.
+  (def segs-full? ((gs (vec by/Seg)) (ent i64)) -> bool
+    (and (fx> ent 0) (segs-from-ok? gs 0 0 ent)))
+
+  ;; True when a decoded slice is present, has the representation of physical type ty and holds exactly ent > 0 entries.
+  (def vals-full? ((x (? v/Vals)) (ty i64) (ent i64)) -> bool
+    (if (or (null x) (fx<= ent 0)) nil
+      (match x
+        ((v/I32s a) (and (fx= ty 1) (fx= (len a) ent)))
+        ((v/Ints a) (and (fx= ty 2) (fx= (len a) ent)))
+        ((v/Floats a _n) (and (fx= ty 5) (fx= (len a) ent)))
+        ((v/Bytes gs) (and (fx= ty 6) (segs-full? gs ent)))
+        (_ nil))))
+
+  ;; True when no result in rs[i..n) is missing.
+  (def- all-there? ((rs (vec (? v/Vals))) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (not (null (at rs i))) (all-there? rs (fx+ i 1) n))))
+
+  ;; Copies a[i..n) to out[off + i..) one lane at a time.
+  (def- paste-i32-tail ((out !i32-vec) (a i32-vec) (off i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) out (paste-i32-tail (i32-vec-set out (fx+ off i) (i32-vec-ref a i)) a off (fx+ i 1) n)))
+
+  ;; Copies a[0..n) to out[off..) eight lanes at a time, highest lane first so one bounds check covers the group.
+  (def- paste-i32 ((out !i32-vec) (a i32-vec) (off i64) (i i64) (n8 i64) (n i64)) -> !i32-vec
+    (if (fx>= i n8) (paste-i32-tail out a off i n)
+      (let* ((o (fx+ off i))
+             ((v7 !i32-vec) (i32-vec-set out (fx+ o 7) (i32-vec-ref a (fx+ i 7))))
+             ((v0 !i32-vec) (i32-vec-set v7 o (i32-vec-ref a i)))
+             ((v1 !i32-vec) (i32-vec-set v0 (fx+ o 1) (i32-vec-ref a (fx+ i 1))))
+             ((v2 !i32-vec) (i32-vec-set v1 (fx+ o 2) (i32-vec-ref a (fx+ i 2))))
+             ((v3 !i32-vec) (i32-vec-set v2 (fx+ o 3) (i32-vec-ref a (fx+ i 3))))
+             ((v4 !i32-vec) (i32-vec-set v3 (fx+ o 4) (i32-vec-ref a (fx+ i 4))))
+             ((v5 !i32-vec) (i32-vec-set v4 (fx+ o 5) (i32-vec-ref a (fx+ i 5)))))
+        (paste-i32 (i32-vec-set v5 (fx+ o 6) (i32-vec-ref a (fx+ i 6))) a off (fx+ i 8) n8 n))))
+
+  ;; Raw 64-bit lane i of a, without boxing integers outside the fixnum range.
+  (defmacro lane64 (a i) `(u64->i64 (u64-or (i64-vec-ref ,a ,i) 0)))
+
+  ;; Copies a[i..n) to out[off + i..) one lane at a time.
+  (def- paste-i64-tail ((out !i64-vec) (a i64-vec) (off i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) out (paste-i64-tail (i64-vec-set out (fx+ off i) (lane64 a i)) a off (fx+ i 1) n)))
+
+  ;; Copies a[0..n) to out[off..) eight lanes at a time, highest lane first so one bounds check covers the group.
+  (def- paste-i64 ((out !i64-vec) (a i64-vec) (off i64) (i i64) (n8 i64) (n i64)) -> !i64-vec
+    (if (fx>= i n8) (paste-i64-tail out a off i n)
+      (let* ((o (fx+ off i))
+             ((v7 !i64-vec) (i64-vec-set out (fx+ o 7) (lane64 a (fx+ i 7))))
+             ((v0 !i64-vec) (i64-vec-set v7 o (lane64 a i)))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (lane64 a (fx+ i 1))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (lane64 a (fx+ i 2))))
+             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (lane64 a (fx+ i 3))))
+             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (lane64 a (fx+ i 4))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (lane64 a (fx+ i 5)))))
+        (paste-i64 (i64-vec-set v5 (fx+ o 6) (lane64 a (fx+ i 6))) a off (fx+ i 8) n8 n))))
+
+  ;; Copies a[i..n) to out[off + i..) one lane at a time.
+  (def- paste-f64-tail ((out !f64-vec) (a f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (paste-f64-tail (put out (fx+ off i) (f64-vec-ref a i)) a off (fx+ i 1) n)))
+
+  ;; Copies a[0..n) to out[off..) eight lanes at a time, highest lane first so one bounds check covers the group.
+  (def- paste-f64 ((out !f64-vec) (a f64-vec) (off i64) (i i64) (n8 i64) (n i64)) -> !f64-vec
+    (if (fx>= i n8) (paste-f64-tail out a off i n)
+      (let* ((o (fx+ off i))
+             ((v7 !f64-vec) (put out (fx+ o 7) (f64-vec-ref a (fx+ i 7))))
+             ((v0 !f64-vec) (put v7 o (f64-vec-ref a i)))
+             ((v1 !f64-vec) (put v0 (fx+ o 1) (f64-vec-ref a (fx+ i 1))))
+             ((v2 !f64-vec) (put v1 (fx+ o 2) (f64-vec-ref a (fx+ i 2))))
+             ((v3 !f64-vec) (put v2 (fx+ o 3) (f64-vec-ref a (fx+ i 3))))
+             ((v4 !f64-vec) (put v3 (fx+ o 4) (f64-vec-ref a (fx+ i 4))))
+             ((v5 !f64-vec) (put v4 (fx+ o 5) (f64-vec-ref a (fx+ i 5)))))
+        (paste-f64 (put v5 (fx+ o 6) (f64-vec-ref a (fx+ i 6))) a off (fx+ i 8) n8 n))))
+
+  ;; Adds a slice's exact NaN bits to the chunk map under chunk-wide entry numbers.
+  (def- merge-nans ((ks (list i64)) (sn (map i64 int)) (base i64) (out (!map i64 int))) -> (!map i64 int)
+    (if (null ks) out
+      (merge-nans (cdr ks) sn base (put out (fx+ base (car ks)) (get-or sn (car ks) 0)))))
+
+  ;; Prepends segments gs[i..) to the reversed list out with chunk-wide base entries.
+  (def- push-segs ((gs (vec by/Seg)) (i i64) (base i64) (out (list by/Seg))) -> (list by/Seg)
+    (if (fx>= i (len gs)) out
+      (let ((g (at gs i)))
+        (push-segs gs (fx+ i 1) base
+                   (cons (by/make-seg (fx+ base (by/seg-base g)) (by/seg-count g) (by/seg-data g) (by/seg-offsets g)
+                                      (by/seg-prefixed g)) out)))))
+
+  ;; End of the wave of slices [lo, i) with bytes decoded bytes: takes slices before stop while they fit wave-max.
+  (def- wave-end-lp ((sls (vec p/PlainPlan)) (ty i64) (lo i64) (i i64) (stop i64) (bytes i64)) -> i64
+    (if (fx>= i stop) i
+      (let ((b (fx+ bytes (decoded-bytes ty (p/plainplan-raw-tot (at sls i)) (p/plainplan-entries (at sls i))))))
+        (if (and (fx> i lo) (fx> b (wave-max ty (fx+ (fx- i lo) 1)))) i (wave-end-lp sls ty lo (fx+ i 1) stop b)))))
+
+  ;; End of the wave that starts at slice lo, always past lo. The first wave has at most 4 slices, so the pool starts
+  ;; small and later waves grow it; a thread limit leaves it smaller or empty, and pmap-vec then decodes inline.
+  (def wave-end ((sls (vec p/PlainPlan)) (ty i64) (lo i64)) -> i64
+    (let ((n (len sls))) (wave-end-lp sls ty lo lo (if (and (fx= lo 0) (fx> n 4)) 4 n) 0)))
+
+  ;; Slices [lo, hi), with 2 or 3 slices padded by empty ones to the 4 items below which pmap-vec runs inline.
+  (def- wave-items ((sls (vec p/PlainPlan)) (lo i64) (hi i64)) -> (vec p/PlainPlan)
+    (let ((k (fx- hi lo)))
+      (if (or (fx< k 2) (fx> k 3)) (vec-sub sls lo hi)
+        (let ((none (p/slice-plan nil 0 0 0 (p/plainplan-budget (at sls lo)))))
+          (vec (at sls lo) (at sls (fx+ lo 1)) (if (fx= k 3) (at sls (fx+ lo 2)) none) none)))))
+
+  ;; Decodes slices [lo, hi) on the pool, checking each on its worker; a missing or malformed result becomes nil.
+  (def- decode-wave ((sls (vec p/PlainPlan)) (lo i64) (hi i64) (ty i64) (dec (fn (p/PlainPlan) (? v/Vals)))) -> (vec (? v/Vals))
+    (pmap-vec (lambda ((sl p/PlainPlan)) -> (? v/Vals)
+                (if (fx= (p/plainplan-entries sl) 0) nil
+                  (let ((x (dec sl))) (if (vals-full? x ty (p/plainplan-entries sl)) x nil))))
+              (wave-items sls lo hi)))
+
+  ;; Joins rs[j..], the results of slices [lo, hi), into the output of its type from entry base on, then drops rs before
+  ;; decoding the wave from hi on, so only one wave of decoded slices is live at a time.
+  (def- join-waves ((sls (vec p/PlainPlan)) (ty i64) (dec (fn (p/PlainPlan) (? v/Vals))) (lo i64) (hi i64)
+                    (rs (vec (? v/Vals))) (j i64) (base i64) (iout !i64-vec) (fout !f64-vec) (i32out !i32-vec)
+                    (ns (!map i64 int)) (segs (list by/Seg))) -> (? v/Vals)
+    (cond
+      ((fx< j (fx- hi lo))
+       (match (at rs j)
+         ((v/Ints a)
+          (let ((k (len a)))
+            (join-waves sls ty dec lo hi rs (fx+ j 1) (fx+ base k) (paste-i64 iout a base 0 (fx- k 7) k) fout i32out ns segs)))
+         ((v/I32s a)
+          (let ((k (len a)))
+            (join-waves sls ty dec lo hi rs (fx+ j 1) (fx+ base k) iout fout (paste-i32 i32out a base 0 (fx- k 7) k) ns segs)))
+         ((v/Floats a sn)
+          (let ((k (len a)))
+            (join-waves sls ty dec lo hi rs (fx+ j 1) (fx+ base k) iout (paste-f64 fout a base 0 (fx- k 7) k) i32out
+                        (if (fx= (len sn) 0) ns (merge-nans (map-keys sn) sn base ns)) segs)))
+         ((v/Bytes gs)
+          (join-waves sls ty dec lo hi rs (fx+ j 1) (fx+ base (v/vals-count (v/Bytes gs))) iout fout i32out ns
+                      (push-segs gs 0 base segs)))
+         (_ nil)))
+      ((fx> hi lo) (join-waves sls ty dec hi hi (vec) 0 base iout fout i32out ns segs))
+      ((fx< lo (len sls))
+       (let* ((end (wave-end sls ty lo)) (rs1 (decode-wave sls lo end ty dec)))
+         (if (all-there? rs1 0 (fx- end lo)) (join-waves sls ty dec lo end rs1 0 base iout fout i32out ns segs) nil)))
+      ((fx= ty 2) (v/Ints iout))
+      ((fx= ty 1) (v/I32s i32out))
+      ((fx= ty 5) (v/Floats fout ns))
+      (t (v/Bytes (apply vec (reverse segs))))))
+
+  ;; Decodes the slices with dec on the pool and joins them into the cnt values of a chunk of physical type ty (1 INT32,
+  ;; 2 INT64, 5 DOUBLE, 6 BYTE_ARRAY). Returns nil for any other type, when the slices are malformed or do not hold
+  ;; exactly cnt entries, or when a decoded slice is missing, of the wrong kind or length, or has invalid byte segments.
+  ;; Numeric output is allocated once and filled wave by wave, so joined slices are garbage before the next wave.
+  (def stitch-slices ((sls (vec p/PlainPlan)) (dec (fn (p/PlainPlan) (? v/Vals))) (ty i64) (cnt i64)) -> (? v/Vals)
+    (if (not (and (or (fx= ty 1) (fx= ty 2) (fx= ty 5) (fx= ty 6)) (slices-ok? sls cnt))) nil
+      (join-waves sls ty dec 0 0 (vec) 0 0
+                  (if (fx= ty 2) (i64-vec-make cnt 0) (i64-vec-make 0 0))
+                  (if (fx= ty 5) (f64-vec-make cnt 0.0) (f64-vec-make 0 0.0))
+                  (if (fx= ty 1) (i32-vec-make cnt 0) (i32-vec-make 0 0))
+                  (make-map) nil))))

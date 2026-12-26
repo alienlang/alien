@@ -3,6 +3,7 @@
 ;;; required PLAIN BYTE_ARRAY, INT32, and INT64 pages so every Zstd single-frame guard in data.parquet is verified.
 
 (import data.parquet :as pq)
+(import zstd_fse :as zf)
 (import data.thrift_compact :as tc)
 (import result :as r)
 
@@ -34,22 +35,24 @@
                         (bytes-byte (fxand bh 255)) (bytes-byte (fxand (fxshr bh 8) 255))
                         (bytes-byte (fxand (fxshr bh 16) 255)) (bytes-byte b)))))
 
-;; Wraps one Zstd-compressed required V1 PLAIN data page into a valid single-column Parquet file.
-(def- zstd-v1-file ((phys i64) (n i64) (raw-sz i64) (zbody str)) -> str
-  (let* ((dph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 n)) 2 (tc/Number 5 0))
-                                   3 (tc/Number 5 3)) 4 (tc/Number 5 3))))
-         (h (match (tc/encode (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 0)) 2 (tc/Number 5 raw-sz))
-                                                   3 (tc/Number 5 (len zbody))) 5 dph)))
-              ((r/Ok s) s) (_ "")))
-         (pg (cat h zbody))
-         (cm (put (put (put (put (put (put (put (put (map) 1 (tc/Number 5 phys))
+;; Encodes one V1 PLAIN data page of n required values: header and Zstd body of raw-sz inflated bytes.
+(def- zstd-page ((n i64) (raw-sz i64) (zbody str)) -> str
+  (let ((dph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 n)) 2 (tc/Number 5 0))
+                                  3 (tc/Number 5 3)) 4 (tc/Number 5 3)))))
+    (match (tc/encode (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 0)) 2 (tc/Number 5 raw-sz))
+                                           3 (tc/Number 5 (len zbody))) 5 dph)))
+      ((r/Ok h) (cat h zbody)) (_ ""))))
+
+;; Wraps the pages pg of one Zstd column chunk with n values and raw-tot inflated bytes into a single-column Parquet file.
+(def- zstd-file ((phys i64) (n i64) (raw-tot i64) (pg str)) -> str
+  (let* ((cm (put (put (put (put (put (put (put (put (map) 1 (tc/Number 5 phys))
                                                 2 (tc/Seq 9 5 (list (tc/Number 5 0) (tc/Number 5 3))))
                                            3 (tc/Seq 9 8 (list (tc/Binary "c"))))
                                       4 (tc/Number 5 6)) 5 (tc/Number 6 n))
-                            6 (tc/Number 6 (fx+ (len h) raw-sz))) 7 (tc/Number 6 (len pg)))
+                            6 (tc/Number 6 raw-tot)) 7 (tc/Number 6 (len pg)))
                   9 (tc/Number 6 4)))
          (cc (tc/Fields (put (put (map) 2 (tc/Number 6 4)) 3 (tc/Fields cm))))
-         (rg (tc/Fields (put (put (put (put (put (map) 1 (tc/Seq 9 12 (list cc))) 2 (tc/Number 6 (fx+ (len h) raw-sz)))
+         (rg (tc/Fields (put (put (put (put (put (map) 1 (tc/Seq 9 12 (list cc))) 2 (tc/Number 6 raw-tot))
                                        3 (tc/Number 6 n)) 5 (tc/Number 6 4)) 6 (tc/Number 6 (len pg)))))
          (root (tc/Fields (put (put (map) 4 (tc/Binary "schema")) 5 (tc/Number 5 1))))
          (s0 (tc/Fields (put (put (put (map) 1 (tc/Number 5 phys)) 3 (tc/Number 5 0)) 4 (tc/Binary "c"))))
@@ -57,6 +60,11 @@
                                    3 (tc/Number 6 n)) 4 (tc/Seq 9 12 (list rg)))))
          (foot (match (tc/encode fmd) ((r/Ok s) s) (_ ""))))
     (bytes-concat (list "PAR1" pg foot (bytes-u32 (len foot)) "PAR1"))))
+
+;; Wraps one Zstd-compressed required V1 PLAIN data page into a valid single-column Parquet file.
+(def- zstd-v1-file ((phys i64) (n i64) (raw-sz i64) (zbody str)) -> str
+  (let ((pg (zstd-page n raw-sz zbody)))
+    (zstd-file phys n (fx+ (fx- (len pg) (len zbody)) raw-sz) pg)))
 
 ;; Builds k concatenated raw Zstd frames of 8-byte BYTE_ARRAY records "a100".."a139".
 (def- concat-ba-frames ((i i64) (k i64) (sb !strbuf)) -> str
@@ -147,7 +155,31 @@
            (_ nil)))
         (_ nil)))))
 
+;; Little-endian INT64 rows [i, stop) with value 977 i.
+(def- i64-body ((i i64) (stop i64) (sb !strbuf)) -> str
+  (if (fx>= i stop) (strbuf-to-str sb) (i64-body (fx+ i 1) stop (strbuf-push-u64! sb (fx* i 977)))))
+
+;; Appends np pages of 16,384 INT64 rows, one frame each.
+(def- i64-pages ((pg i64) (np i64) (acc (list str))) -> str
+  (if (fx>= pg np) (bytes-concat (reverse acc))
+    (let ((body (i64-body (fx* pg 16384) (fx* (fx+ pg 1) 16384) (strbuf-new 131072))))
+      (i64-pages (fx+ pg 1) np (cons (zstd-page 16384 131072 (zf/encode-frame body 0 131072 1)) acc)))))
+
+;; Counts entries [i, n) that hold 977 i.
+(def- i64-right ((c pq/Column) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (i64-right c (fx+ i 1) n (if (= (pq/column-int c i) (fx* i 977)) (fx+ acc 1) acc))))
+
+;; read-parallel decodes a chunk large enough to split (9 pages, 1.1 MiB) on the only Wasm32 thread, wave by wave.
+(def- split-inline-ok? () -> bool
+  (match (pq/open (zstd-file 2 147456 1179900 (i64-pages 0 9 nil)))
+    ((r/Ok f)
+     (match (pq/read-parallel f nil nil (pq/default-limits))
+       ((r/Ok bs) (let ((c (at (pq/batch-columns (car bs)) 0)))
+                    (and (fx= (pq/column-count c) 147456) (fx= (i64-right c 0 147456 0) 147456))))
+       (_ nil)))
+    (_ nil)))
+
 ;; Entry point invoked under Node WASI --wasm-compact --wasm-no-tail-call by tests/run_pkg_test.aln.
 (def main () -> i64 !io
-  (print (if (all-zstd-stack-ok?) "PARQUET_WASM_ZSTD_OK" "FAIL: parquet_wasm_zstd"))
+  (print (if (and (all-zstd-stack-ok?) (split-inline-ok?)) "PARQUET_WASM_ZSTD_OK" "FAIL: parquet_wasm_zstd"))
   0)
