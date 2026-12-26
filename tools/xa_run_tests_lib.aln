@@ -257,7 +257,7 @@
       "tests/stdlib/net/mime_test.aln" "tests/stdlib/net/mime_scale_test.aln"
       "tests/stdlib/text/cron_test.aln" "tests/stdlib/text/cron_scale_test.aln"
       "tests/stdlib/text/unicode_test.aln" "tests/stdlib/text/unicode_scale_test.aln" "tests/stdlib/text/unicode_python_test.aln"
-      "tests/stdlib/codec/thrift_compact_test.aln" "tests/stdlib/codec/snappy_test.aln" "tests/stdlib/formats/parquet/parquet_test.aln"
+      "tests/stdlib/codec/thrift_compact_test.aln" "tests/stdlib/codec/thrift_compact_w8d_test.aln" "tests/stdlib/codec/snappy_test.aln" "tests/stdlib/formats/parquet/parquet_test.aln"
       "tests/stdlib/formats/parquet/parquet_scale_test.aln" "tests/stdlib/formats/parquet/parquet_fuzz_test.aln"
       "tests/stdlib/formats/parquet/parquet_oracle_test.aln" "tests/stdlib/formats/parquet/parquet_hostile_test.aln"
       "tests/stdlib/media/image_test.aln" "tests/stdlib/media/png_test.aln" "tests/stdlib/media/jpeg_test.aln"
