@@ -2245,11 +2245,11 @@
 
   ;; Why the update of file p may not pass, or nil: what `pv/changes` finds, except for declared changes. A mixed file may
   ;; also drop theorems that never reach extracted code.
-  (def- refusal ((snap str) (ctx (vec any)) (p str) (old-raw str) (new-raw str) (gen bool) (grow bool)) -> (? str) !fs-ro
+  (def- refusal ((snap str) (ctx (vec any)) (p str) (old-raw str) (new-raw str) (gen bool) (grow any)) -> (? str) !fs-ro
     (part-refusal snap ctx p old-raw new-raw old-raw new-raw gen grow))
 
   ;; The same for a part old-raw -> new-raw of the whole texts old-all -> new-all, which the records quote.
-  (def- part-refusal ((snap str) (ctx (vec any)) (p str) (old-all str) (new-all str) (old-raw str) (new-raw str) (gen bool) (grow bool)) -> (? str) !fs-ro
+  (def- part-refusal ((snap str) (ctx (vec any)) (p str) (old-all str) (new-all str) (old-raw str) (new-raw str) (gen bool) (grow any)) -> (? str) !fs-ro
     (let* ((c (pv/changes old-raw new-raw gen nil grow))
            (c2 (if (eq c 'lost)
                  (let ((sc (scan-lean-file (norm-lf old-raw))) (role (role-in (at ctx 8) p)))
@@ -2259,7 +2259,7 @@
                  c)))
       (if (eq c2 'lost)
         "a theorem or its audit is gone, or a statement became trivial"
-        (let ((u (if (null c2) nil (undeclared c2 (pv/declaration-texts old-all c2) (pv/declaration-texts new-all c2) p (at ctx 18) nil))))
+        (let* ((x (if (null c2) (cons nil nil) (pv/record-texts old-all new-all c2 (eq grow 'debt)))) (u (undeclared c2 (car x) (cdr x) p (at ctx 18) nil)))
           (cond
             ((null u) nil)
             ((not (s/starts-with (car u) "@ "))
@@ -2287,7 +2287,7 @@
              (old (blob-at root bsha p)) (q (sh/path-join snap p)) (new (if (sh/file-p q) (read-file q) nil))
              (ok (cond
                    ((equal nm "(file)") (and old (null new) (equal o "kept") (equal n "deleted")))
-                   (t (and old new (not (equal o n)) (equal (pv/declaration-texts old (list nm)) (list o)) (equal (pv/declaration-texts new (list nm)) (list n)))))))
+                   (t (and old new (not (equal o n)) (let ((want (cons (list o) (list n)))) (or (equal (pv/record-texts old new (list nm) nil) want) (equal (pv/record-texts old new (list nm) t) want))))))))
         (check-each-record root snap bsha (cdr ks)
           (if ok
             (progn (print (cat "  [OK] declared change: " p " " nm)) fails)
@@ -2462,7 +2462,7 @@
                   ((and (not (negative-fixture-p p (at ctx 19)))
                         (let ((old-raw (at old-r 1))
                               (new-raw (read-file abs)))
-                          (or (not (or (null (refusal snap ctx p old-raw new-raw cur-gen nil))
+                          (or (not (or (null (refusal snap ctx p old-raw new-raw cur-gen (if (has (at ctx 6) p) 'debt nil)))
                                        (and (has (at ctx 6) p) (pv/debt-prune-p old-raw new-raw))))
                               (not (pv/sites-monotonic-p (cons "m" (cons "" (pv/surface old-raw)))
                                                          (cons "m" (cons "" (pv/surface new-raw))))))))
@@ -3208,8 +3208,9 @@
               (debt-moves root snap bsha (cdr ks) gone base-reg head-reg moves kept loaded2)
               (debt-moves root snap bsha (cdr ks) gone base-reg head-reg (put moves p q) (put kept q (get base-reg q)) loaded2)))))))
 
-  ;; Debt is frozen: identical, with equal or lower limits, pruned to a strict subset of its theorems, a generated spec
-  ;; input refreshed by its extractor, or moved to a new path with the same bytes and the same lock entry. In place, its
+  ;; Debt never grows: it stays identical, with equal or lower limits, is pruned to a strict subset of its theorems, is a
+  ;; generated spec input refreshed by its extractor, or moves to a new path with the same bytes and the same lock entry. In
+  ;; place, any other one may change with a record for every difference that `pv/changes` finds. Its
   ;; opening comment lines, which hold the provenance header, are free, and it may name a renamed Alien source by its new
   ;; extension.
   (def- check-debt-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
@@ -3229,7 +3230,14 @@
               (progn (print (cat "  [OK] pruned Debt: " p " (" h-role ")")) 0))
              ((generated-refresh-p tr p b-ent h-ent old-raw new-raw)
               (progn (print (cat "  [OK] refreshed generated Debt: " p " (" h-role ")")) 0))
-             (t (range-fail (cat "Debt obligation surface modified: " p)))))))))
+             ((equal h-role "debt:spec-input") (range-fail (cat "Debt obligation surface modified: " p)))
+             (t
+              (let ((e (cond ((not (pv/sites-monotonic-p b-ent h-ent)) "increased, new, moved or restored resource limit")
+                             ((pv/debt-gain old-raw new-raw))
+                             (t (refusal (at tr 1) (tr-ctx tr) p old-raw new-raw nil 'debt)))))
+                (if (null e)
+                  (progn (print (cat "  [OK] changed Debt: " p " (" h-role ")")) 0)
+                  (range-fail (cat "Debt obligation surface modified: " p "; " (str e))))))))))))
 
   ;; Provenance check of a Tier-A file against the tier its role claims. A file that also states facts about hand-written
   ;; models carries the weaker tag, unless it is new; its extraction links stay checked by role.

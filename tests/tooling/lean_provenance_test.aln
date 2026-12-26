@@ -943,6 +943,12 @@
 (def- cert-all () -> str "okFlags 0 0 = true /\\ okFlags 0 1 = false /\\ okFlags 1 4 = false /\\ demoDigest = \"ab\"")
 ;; Benchmark module that alien-lean writes as a whole, with a theorem whose statement ends in x.
 (def- bench-src ((x str)) -> str (cat "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\ndef benchVal (n : Nat) : Nat := n + 1\ntheorem bench_spec (n : Nat) (h : n = 0) : benchVal n " x " := x\n"))
+;; Debt file with a chain of checker definitions behind its only public theorem.
+(def- chain-src ((pre str) (mid str) (top str) (thm str)) -> str
+  (cat (model-head) pre "def low (n : Nat) : Bool := n < 9\ndef mid (n : Nat) : Bool := " mid "\ndef accept (n : Nat) : Bool := " top "\nprivate def spare : Nat := 1\nprivate theorem help (n : Nat) : n < n + 1 := x\n" thm))
+(def- chain-mid () -> str "low n && n != 4")
+(def- chain-top () -> str "mid n && n < 8")
+(def- chain-thm () -> str "theorem sound (n : Nat) (h : accept n = true) : n < 9 := x\n")
 ;; Debt file that names harness h below its header.
 (def- note-src ((h str)) -> str (cat (model-head) "theorem note (n : Nat) : n = n := rfl\n-- Compared by " h ".\n"))
 ;; Bound proof about the predicate Valid with body d, below `open Shared` with the names os, whose second theorem says c.
@@ -1099,7 +1105,7 @@
           (cons (d-path "BenchExtracted.lean") (gen-src)) (cons (d-path "ShowExtracted.lean") (gen-src)) (cons (d-path "MirrorExtracted.lean") (gen-src))
           (cons "bench/verify/alien_extracted.lean" (gen-src)) (cons (d-path "Bound.lean") (bound-src)) (cons (d-path "Mix2.lean") (mix2-src))
           (cons (d-path "Shade.lean") (shade-src)) (cons (d-path "Driver.lean") (driver-src))
-          (cons "ext/demo/Eval.lean" (eval-src)) (cons "bench/demo/Alu.lean" (alu-src)) (cons (d-path "DemoCert.lean") (cert-src (cert-all))) (cons (d-path "Conj.lean") (conj-src (conj-last))) (cons (d-path "GenBench.lean") (bench-src "= 1")) (cons (d-path "Local.lean") (local-src (local-def) "(aux)" "Valid n")) (cons (d-path "Note.lean") (note-src "tests/demo_diff_harness.aln"))
+          (cons "ext/demo/Eval.lean" (eval-src)) (cons "bench/demo/Alu.lean" (alu-src)) (cons (d-path "DemoCert.lean") (cert-src (cert-all))) (cons (d-path "Conj.lean") (conj-src (conj-last))) (cons (d-path "GenBench.lean") (bench-src "= 1")) (cons (d-path "Local.lean") (local-src (local-def) "(aux)" "Valid n")) (cons (d-path "Note.lean") (note-src "tests/demo_diff_harness.aln")) (cons (d-path "Chain.lean") (chain-src "" (chain-mid) (chain-top) (chain-thm)))
           (cons (d-path "Big.lean") (big-src (big-drop)))
           (cons "tests/mix_diff_harness.aln" (live-harness (d-path "MixH.lean") "")) (cons (d-path "MixH.lean") (mixh-src))
           (cons (d-path "Transit.lean") (transit-src "Mid")) (cons (d-path "Mid.lean") (transit-src "Shared")) (cons (d-path "Shared.lean") (cat (model-head) "#check Nat\n"))
@@ -1136,7 +1142,7 @@
           (lean-row (d-path "Mix2.lean") "extract:DemoExtracted" nil (mix2-src) "") (lean-row (d-path "Shade.lean") "debt:uncoupled" nil (shade-src) "")
           (lean-row (d-path "Driver.lean") "support:driver" nil (driver-src) "")
           (lean-row "ext/demo/Eval.lean" "support:driver" nil (eval-src) "") (lean-row "bench/demo/Alu.lean" "support:benchmark" nil (alu-src) "")
-          (lean-row (d-path "DemoCert.lean") "support:certificate-input" nil (cert-src (cert-all)) "") (lean-row (d-path "Conj.lean") "extract:DemoExtracted" nil (conj-src (conj-last)) "") (lean-row (d-path "GenBench.lean") "support:benchmark" nil (bench-src "= 1") "") (lean-row (d-path "Local.lean") "extract:DemoExtracted" nil (local-src (local-def) "(aux)" "Valid n") "") (lean-row (d-path "Note.lean") "debt:uncoupled" nil (note-src "tests/demo_diff_harness.aln") "")
+          (lean-row (d-path "DemoCert.lean") "support:certificate-input" nil (cert-src (cert-all)) "") (lean-row (d-path "Conj.lean") "extract:DemoExtracted" nil (conj-src (conj-last)) "") (lean-row (d-path "GenBench.lean") "support:benchmark" nil (bench-src "= 1") "") (lean-row (d-path "Local.lean") "extract:DemoExtracted" nil (local-src (local-def) "(aux)" "Valid n") "") (lean-row (d-path "Note.lean") "debt:uncoupled" nil (note-src "tests/demo_diff_harness.aln") "") (lean-row (d-path "Chain.lean") "debt:uncoupled" nil (chain-src "" (chain-mid) (chain-top) (chain-thm)) "")
           (lean-row (d-path "Model.lean") "debt:design-spec" nil (cat "-- @alien-proof: design-spec\n" (model-src)) "")
           (lean-row (d-path "Big.lean") "debt:uncoupled" (list "Big.keep" "Big.drop") (big-src (big-drop)) "")
           (lean-row (d-path "MixH.lean") "extract:DemoExtracted" nil (mixh-src) "")
@@ -1737,11 +1743,15 @@
     ((not (s/starts-with (car ls) "@ ")) (printed-records (cdr ls) seen acc))
     (t (let ((r (cat (car ls) "\n" (cadr ls) "\n" (nth 2 ls) "\n"))) (printed-records (cdr (cddr ls)) (put seen r t) (if (has seen r) acc (cons r acc)))))))
 
+;; Commit edits with the lock rows over laid on rows.
+(def- commit-edits ((tmp str) (rows (map str any)) (edits (list any)) (over (list any)) (label str)) -> any (!io !fs !exec)
+  (let* ((_e (apply-edits tmp edits)) (m (merge-rows over rows)) (_l (write-file (sh/path-join tmp "bench/verify/proof_value.lock") (mk-lock-text (row-values (map-keys m) m nil)))) (_a (sh/exec-in-dir tmp nil (list "git" "add" "-A" "-f") "")))
+    (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" label) "")))
+
 ;; The change edits/over is refused and prints a record for each name in want, and passes once exactly these lines are added.
 (def- printed-case ((root str) (tmp str) (rows (map str any)) (label str) (edits (list any)) (over (list any)) (want (list str))) -> i64 (!io !fs !exec)
   (let* ((rf "bench/verify/provenance/changed_statements.txt") (old (let ((q (sh/path-join tmp rf))) (if (sh/file-p q) (read-file q) "")))
-         (_e (apply-edits tmp edits)) (m (merge-rows over rows)) (_l (write-file (sh/path-join tmp "bench/verify/proof_value.lock") (mk-lock-text (row-values (map-keys m) m nil))))
-         (_a (sh/exec-in-dir tmp nil (list "git" "add" "-A" "-f") "")) (_c (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" label) ""))
+         (_c (commit-edits tmp rows edits over label))
          (r (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD"))) (_r (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~1") ""))
          (txt (printed-records (s/split-lines (cat (at r 1) "\n" (at r 2))) (map) nil)))
     (fx+ (check (cat "printed records name what changed: " label) (and (fx= (at r 0) 1) (names-only-p txt want)) (cat txt (at r 2)))
@@ -1749,8 +1759,65 @@
 
 ;; True iff txt has one record for each name in want and no other.
 (def- names-only-p ((txt str) (want (list str))) -> bool
-  (and (fx= (fx- (length (s/split-char (cat "\n" txt) 64)) 1) (length want)) (all-named-p txt want)))
+  (and (fx= (fx- (fx+ (len txt) 1) (len (s/replace-all (cat "\n" txt) "\n@ " ""))) (fx* 3 (length want))) (all-named-p txt want)))
 (def- all-named-p ((txt str) (want (list str))) -> bool (or (null want) (and (s/contains txt (cat " " (car want) "\n- ")) (all-named-p txt (cdr want)))))
+
+;; A debt file may be corrected in place: what its public theorems rest on needs records, and nothing new may come in.
+(def- range-debt-cases ((root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
+  (let* ((p (d-path "Chain.lean")) (rf "bench/verify/provenance/changed_statements.txt") (role "debt:uncoupled") (m (chain-mid)) (a (chain-top)) (th (chain-thm)) (fix "low n && n != 5")
+         (one (lambda ((label str) (txt str) (sites str) (more (list any)) (rc i64) (sub str)) -> i64
+                (range-case root tmp rows (cat (if (fx= rc 0) "range PASS: debt file, " "range FAIL: debt file, ") label) (cons (cons p txt) more) (list (lean-row p role nil txt sites)) rc sub)))
+         (ask (lambda ((label str) (txt str) (want (list str))) -> i64 (printed-case root tmp rows (cat "debt file, " label) (list (cons p txt)) (list (lean-row p role nil txt "")) want)))
+         (rec (cat "@ " p " mid\n- 0 def mid (n : Nat) : Bool := " m "\n+ 0 def mid (n : Nat) : Bool := " fix "\n"))
+         (f0 (ask "definition in the middle of a chain" (chain-src "" fix a th) (list "mid")))
+         (f1 (fx+ f0 (ask "definition and a new one that it calls" (chain-src "def six (n : Nat) : Bool := n != 6\n" "low n && six n" a th) (list "mid" "six"))))
+         (f2 (fx+ f1 (ask "open command" (chain-src "open Nat\n" m a th) (list "(outline)"))))
+         (f3 (fx+ f2 (ask "statement" (chain-src "" m a (s/replace-all th "n < 9" "n < 90")) (list "sound"))))
+         (free (s/replace-all (chain-src "" m a (s/replace-all th ":= x" ":= by simp")) "n < n + 1" "n < n + 2"))
+         (f4 (fx+ f3 (one "proof and private lemma" free "" nil 0 (cat "[OK] changed Debt: " p))))
+         (f5 (fx+ f4 (one "checker that accepts nothing" (chain-src "" m "false" th) "" nil 1 (cat "@ " p " accept"))))
+         (f6 (fx+ f5 (one "checker that accepts everything" (chain-src "" m "true" th) "" nil 1 (cat "@ " p " accept"))))
+         (f7 (fx+ f6 (one "record for another definition" (chain-src "" fix "true" th) "" (list (cons rf rec)) 1 (cat "@ " p " accept"))))
+         (f8 (fx+ f7 (one "new public theorem beside a declared change" (chain-src "" fix a (cat th "theorem more : low 1 = true := rfl\n")) "" (list (cons rf rec)) 1 "it may not gain the public theorem more")))
+         (f9 (fx+ f8 (one "public theorem dropped beside a declared change" (chain-src "" fix a "theorem other (n : Nat) (h : accept n = true) : n < 9 := x\n") "" (list (cons rf rec)) 1 "Debt obligation surface modified")))
+         (f10 (fx+ f9 (one "statement weakened" (chain-src "" m a (s/replace-all th "n < 9" "n < 90")) "" nil 1 (cat "@ " p " sound"))))
+         (f11 (fx+ f10 (one "sorry" (chain-src "" fix a (s/replace-all th ":= x" ":= by sorry")) "" (list (cons rf rec)) 1 "it may not gain `sorry`")))
+         (f12 (fx+ f11 (one "axiom" (chain-src "" m a (cat "axiom cheat : 1 = 2\n" th)) "" nil 1 "it may not gain `axiom`"))))
+    (fx+ (fx+ f12 (range-scope-cases root tmp rows)) (range-case root tmp rows "range FAIL: debt file, new resource limit" (list (cons p (chain-src "" m a (cat "set_option maxRecDepth 4000 in\n" th)))) (list (lean-row p role nil (chain-src "" m a th) "7:maxRecDepth:in:sound=4000")) 1 "increased, new, moved or restored resource limit"))))
+
+;; A definition of a debt file also changes with its attributes, its scope and the strings and names it uses. The review of
+;; the first version of this rule found these ways to make a checker accept nothing without a record.
+(def- range-scope-cases ((root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
+  (let* ((p (d-path "Chain.lean")) (rf "bench/verify/provenance/changed_statements.txt") (role "debt:uncoupled") (th (chain-thm))
+         (lows "def Strict.low (n : Nat) : Bool := n < 9\ndef Loose.low (_ : Nat) : Bool := false\n") (body "(n : Nat) : Bool := low n && n != 4\n") (acc (cat "def accept " body))
+         (step (lambda ((label str) (a str) (b str) (want (list str))) -> i64
+                 (let* ((row (lambda ((x str)) (list (lean-row p role nil (cat (model-head) x th) "")))) (_c (commit-edits tmp rows (list (cons p (cat (model-head) a th))) (row a) label))
+                        (r (printed-case root tmp (merge-rows (row a) rows) (cat "debt file, " label) (list (cons p (cat (model-head) b th))) (row b) want)) (_r (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~1") "")))
+                   r)))
+         (f0 (step "`open N in` before a definition" (cat lows "open Strict in\n" acc) (cat lows "open Loose in\n" acc) (list "accept")))
+         (f1 (fx+ f0 (step "namespace around a definition" (cat lows "namespace Strict\ndef _root_.accept " body "end Strict\n") (cat lows "namespace Loose\ndef _root_.accept " body "end Loose\n") (list "(outline)"))))
+         (f2 (fx+ f1 (step "definition moved between sections" (cat lows "section\nopen Strict\n" acc "end\nsection\nopen Loose\nend\n") (cat lows "section\nopen Strict\nend\nsection\nopen Loose\n" acc "end\n") (list "(outline)"))))
+         (f3 (fx+ f2 (step "definition moved above one that then uses it" (cat lows "namespace Loose\ndef _root_.accept " body "end Loose\n") (cat "def Strict.low (n : Nat) : Bool := n < 9\nnamespace Loose\ndef _root_.accept " body "end Loose\ndef Loose.low (_ : Nat) : Bool := false\n") (list "(outline)"))))
+         (f4 (fx+ f3 (step "string that a checker compares with" "def bad : String := \"evil\"\ndef accept (n : Nat) : Bool := toString n != bad\n" "def bad : String := \"nothing\"\ndef accept (n : Nat) : Bool := toString n != bad\n" (list "bad"))))
+         (f5 (fx+ f4 (step "attribute before a definition" (cat "private def loose (_ : Nat) : Bool := true\n" lows "open Strict in\n" acc) (cat "private def loose (_ : Nat) : Bool := true\n" lows "open Strict in\n@[implemented_by loose] " acc) (list "accept"))))
+         (f5 (fx+ f5 (step "line of a `do` block moved out of an `if`" "def accept (n : Nat) : Bool := Id.run do\n  let mut r := true\n  if n > 9 then\n    r := true\n    r := false\n  return r\n" "def accept (n : Nat) : Bool := Id.run do\n  let mut r := true\n  if n > 9 then\n    r := true\n  r := false\n  return r\n" (list "accept"))))
+         (ex (lambda ((x str)) -> str (cat lows "open Strict in\n" acc "theorem extra " x " := x\n")))
+         (f5 (fx+ f5 (step "blanks inside a line that move a statement of a `do` block"
+                       "def accept (n : Nat) : Bool := Id.run do\n  let mut r := true\n  for i in [0, 1] do if n > 9 then r := true\n                                   r := false\n  return r\n"
+                       "def accept (n : Nat) : Bool := Id.run do\n  let mut r := true\n  for i in [0, 1] do               if n > 9 then r := true\n                                   r := false\n  return r\n" (list "accept"))))
+         (f5 (fx+ f5 (step "statement that ends behind a pattern of `fun`" (ex ": Exists fun | 0 => False | n+1 => accept n = true /\\ n < 9") (ex ": Exists fun | 0 => False | n+1 => True \\/ n < 9") (list "extra"))))
+         (f5 (fx+ f5 (step "statement that ends behind a pattern of `let`" (ex "(n : Nat) (h : accept n = true) :\n    let f : Nat -> Prop | 0 => True | m+1 => m < 9\n    f n") (ex "(n : Nat) (h : accept n = true) :\n    let f : Nat -> Prop | 0 => True | m+1 => True\n    f n") (list "extra"))))
+         (f5 (fx+ f5 (step "statement that ends behind an alternative of `matches`" (ex "(n : Nat) (h : n < 20) : dec n matches .ok | .short") (ex "(n : Nat) (h : n < 20) : dec n matches .ok | .short | .bad") (list "extra"))))
+         (f5 (fx+ f5 (step "statement that ends behind an assignment in `do`" (ex ": true = Id.run do\n    let mut r := true\n    r := accept 3\n    return r") (ex ": true = Id.run do\n    let mut r := true\n    r := true\n    return r") (list "extra"))))
+         (by (lambda ((at str)) -> str (cat "def low (n : Nat) : Bool := n < 9\n" at "private theorem lowIff : forall n, low n = decide (n < 9) := fun _ => rfl\ndef accept : Nat -> Bool := by\n  first | (have : forall n, low n = decide (n < 9) := by intro n; simp; done); exact low\n        | exact fun _ => false\n")))
+         (f5 (fx+ f5 (step "attribute of a private lemma that a tactic in a definition may use" (by "@[simp] ") (by "") (list "lowIff"))))
+         (f5 (fx+ f5 (step "line moved out of the value of `let_tmp`" "def g (_ : Bool -> Bool) : Bool := false\ndef h (_ : Bool) : Bool := false\ndef accept (n : Nat) : Bool :=\n  let_tmp _y := g\n    h\n  (n < 9)\n"
+                       "def g (_ : Bool -> Bool) : Bool := false\ndef h (_ : Bool) : Bool := false\ndef accept (n : Nat) : Bool :=\n  let_tmp _y := g\n  h\n  (n < 9)\n" (list "accept"))))
+         (lem (lambda ((x str)) -> str (cat "private def ok (n : Nat) : Prop := " x "\nprivate theorem lem : ok 0 := x\n" lows "open Strict in\ndef accept " body "def check {P : Prop} (_ : P) : Prop := P\nabbrev Sound : Prop := check lem\n")))
+         (f5 (fx+ f5 (step "private definition behind a private lemma that a definition names" (lem "n < 9") (lem "True") (list "ok"))))
+         (bad (lambda ((label str) (more str) (sub str)) -> i64 (let ((x (chain-src "" (chain-mid) (chain-top) (cat more th)))) (range-case root tmp rows (cat "range FAIL: debt file, " label) (list (cons p x)) (list (lean-row p role nil x "")) 1 sub))))
+         (f6 (fx+ f5 (bad "command that the scanner does not read" "binder_predicate (priority := high) _x \" > \" _y:term => `(False)\n" "it may not gain the command `binder_predicate`"))))
+    (fx+ (fx+ f6 (bad "private lemma that `try?` leaves open" "private theorem hole (n : Nat) : n + 1 < n := by try?\n" "it may not gain `try?`")) (bad "private lemma that `grind +trace` leaves open" "private theorem hole (n : Nat) : n + 1 < n := by grind +trace\n" "it may not gain `trace`"))))
 
 ;; Every kind of refusal that a record can lift: what it prints is what the next run accepts.
 (def- range-printed-cases ((root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
@@ -1906,7 +1973,7 @@
          (f8 (fx+ f7 (range-case root tmp rows "range FAIL: registered harness dropped with no .als in its place" (list (cons h nil)) (list (cons h nil)) 1 (cat "cannot delete proof collateral: " h))))
          (nt (d-path "Note.lean")) (nrow (lean-row nt "debt:uncoupled" nil (note-src h2) ""))
          (f8 (fx+ f8 (range-case root tmp rows "range PASS: the same with a debt file that names it" (list (cons h nil) (cons h2 hs) (cons pe p2) (cons nt (note-src h2)) (cons "Makefile" mk)) (list (cons h nil) hrow prow nrow) 0 "[PASS]")))
-         (f8 (fx+ f8 (range-case root tmp rows "range FAIL: debt file that names an .als copy beside the harness" (list (cons h2 hs) (cons nt (note-src h2))) (list nrow) 1 (cat "Debt obligation surface modified: " nt))))
+         (f8 (fx+ f8 (range-case root tmp rows "range PASS: comment of a debt file" (list (cons h2 hs) (cons nt (note-src h2))) (list nrow) 0 (cat "[OK] changed Debt: " nt))))
          (f8 (fx+ f8 (range-case root tmp rows "range FAIL: lock row handed to an .als copy beside the harness" (list (cons h2 hs) (cons pe p2) (cons "Makefile" mk)) (list (cons h nil) hrow prow) 1 (cat "cannot delete proof collateral: " h))))
          (op (os-pins-path)) (pins (read-file (sh/path-join root (os-pins-path)))) (o2 (s/replace-all pins "lib/os/sys.aln" "lib/os/sys.als")) (orow (lean-row (os-pins-path) "contract:domain" nil o2 ""))
          (sys (lambda ((label str) (edits (list any)) (rc i64) (sub str)) -> i64 (range-case root tmp rows label (append edits (list (cons op o2) (cons "lib/os/sys.als" "; s\n"))) (list orow) rc sub))))
@@ -2477,7 +2544,7 @@
     ((equal which "tier") (fx+ (range-tier-cases root tmp rows) (range-source-cases root tmp rows)))
     ((equal which "round3") (fx+ (range-round3-cases root tmp rows) (range-untagged-cases root tmp rows)))
     ((equal which "declared") (fx+ (range-declared-cases root tmp rows) (range-mirror-cases root tmp rows)))
-    ((equal which "printed") (range-printed-cases root tmp rows))
+    ((equal which "printed") (fx+ (range-printed-cases root tmp rows) (range-debt-cases root tmp rows)))
     ((equal which "origin") (range-origin-cases root tmp rows))
     ((equal which "rename") (fx+ (range-rename-cases root tmp rows) (range-mixed-cases root tmp rows)))
     (t (check (cat "range group " which " exists") nil ""))))

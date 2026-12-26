@@ -27,7 +27,8 @@
           obligations-pruned-p
           obligations-grown-p
           changes
-          declaration-texts
+          debt-gain
+          record-texts
           public-theorem-names
           has-weak-theorem-p
           refresh-safe-p
@@ -209,7 +210,14 @@
               (vec (crypto/sha256-hex (at sp 0))
                    (bind-slots code (at sp 2) cmds "" nil)
                    (cons "@surface" (s/sort-strings (audited code cmds decls nil)))
-                   code cmds decls)))))))
+                   code cmds decls (by-name cmds (map)))))))))
+
+  ;; Commands by name, the last one first, and all that decide what names mean under `context-name`.
+  (def- by-name ((cmds (list any)) (m (map str (list any)))) -> (map str (list any))
+    (if (null cmds)
+      m
+      (let* ((c (car cmds)) (nm (ls/cmd-name c)) (m1 (if (equal nm "") m (put m nm (cons c (get m nm))))))
+        (by-name (cdr cmds) (if (context-command-p c) (put m1 (context-name) (cons c (get m1 (context-name)))) m1)))))
 
   ;; Body digest and bound resource sites, `(digest . sites)`, or nil when the file is not analyzable.
   (def surface ((raw str))
@@ -396,9 +404,9 @@
 
   ;; What new-raw takes back of old-raw: nil when nothing, a list of names whose change the push has to declare, or 'lost when
   ;; an audited name or theorem is gone, a theorem became weak, or a file cannot be read. With grow a statement only grows or
-  ;; takes a new value, and the local definitions behind it stay as they are. The names say what changed: a theorem, a local
-  ;; definition, or `(context)`. `?name` is a theorem that says something else although none of these did.
-  (def changes ((old-raw str) (new-raw str) (is-generated bool) (gone (list str)) (grow bool)) -> any
+  ;; takes a new value, and the local definitions behind it stay as they are. When grow is 'debt, every difference counts, as
+  ;; `debt-changes` lists them. The names say what changed: a theorem, a local definition, `(context)` or `(outline)`. `?name` is a theorem that says something else although none of these did.
+  (def changes ((old-raw str) (new-raw str) (is-generated bool) (gone (list str)) (grow any)) -> any
     (let ((new (analyze new-raw)) (old (analyze old-raw)))
       (if (or (null new) (null old))
         'lost
@@ -410,6 +418,7 @@
                        (not (newly-weak-p (map-keys new-weak) (facts-of old of) new-weak))))
              'lost)
             (is-generated nil)
+            ((eq grow 'debt) (s/sort-strings (map-keys (str-set (debt-changes old new) (map)))))
             (t
              (let ((ss (statements-of (at old 3) (at old 4) (at of 3) (map))))
                (s/sort-strings
@@ -417,14 +426,163 @@
                    (causes (changed-statements (map-keys ss) ss (statements-of (at new 3) (at new 4) (at nf 3) (map)) of nf grow nil) old new
                      (str-set (if grow (changed-definitions (reached-definitions old (names-set (public-theorem-list old))) old new nil) nil) (map))))))))))))
 
+  ;; Names of all that differs between two versions of a debt file: each public statement and each definition, with what stands
+  ;; before it, such as an attribute or `open N in`, and the outline. Free are comments, proofs and private lemmas, except of
+  ;; the theorems in `used-parts`, which count as a whole.
+  (def- debt-changes ((old (vec any)) (new (vec any))) -> (list str)
+    (let ((o (outline-parts old new t)) (u (used-parts old new)))
+      (debt-texts (map-keys (declared-names (at old 4) u (declared-names (at new 4) u (map)))) u old new (if (equal (car o) (cdr o)) nil (list (outline-name))))))
+
+  ;; Names in ks whose text differs, before acc.
+  (def- debt-texts ((ks (list str)) (u (map str bool)) (old (vec any)) (new (vec any)) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (let* ((k (car ks)) (whole (has u (last-part k))))
+        (debt-texts (cdr ks) u old new (if (equal (texts-in old k whole t) (texts-in new k whole t)) acc (cons k acc))))))
+
+  (def- last-part ((nm str)) -> str (sub nm (fx+ (s/last-index-of nm ".") 1) (len nm)))
+
+  ;; True iff c is a named declaration other than a theorem.
+  (def- definition-p ((c any)) -> bool
+    (and (ls/decl-kind-p (ls/cmd-kind c)) (not (ls/theorem-kind-p (ls/cmd-kind c))) (not (equal (ls/cmd-name c) ""))))
+
+  ;; Name for the rest of a debt file.
+  (def- outline-name () -> str "(outline)")
+
+  ;; The outlines of old and new from their first to their last difference, as (old . new) lists of texts. An outline is
+  ;; every command that is no named declaration, in full, and in its place the name of
+  ;; each declaration that both versions have. So a definition that moves to another scope shows as well. With lay, texts keep
+  ;; the line breaks and indentation that matter.
+  (def- outline-parts ((old (vec any)) (new (vec any)) (lay bool)) -> (pair (list str) (list str))
+    (let* ((u (used-parts old new)) (both (str-set (kept-names (map-keys (declared-names (at old 4) u (map))) (declared-names (at new 4) u (map)) nil) (map)))
+           (a (skip-common (outline (at old 3) (at old 4) both lay (file-start old)) (outline (at new 3) (at new 4) both lay (file-start new)))) (b (skip-common (reverse (car a)) (reverse (cdr a)))))
+      (cons (reverse (car b)) (reverse (cdr b)))))
+
+  ;; What stands above the first command of a, such as `module`.
+  (def- file-start ((a (vec any))) -> (list str)
+    (let ((ws (s/split-ws (sub (at a 3) 0 (if (null (at a 4)) (len (at a 3)) (ls/cmd-start (car (at a 4)))))))) (if (null ws) nil (list (string-join ws " ")))))
+
+  (def- outline ((code str) (cmds (list any)) (both (map str bool)) (lay bool) (acc (list str))) -> (list str)
+    (if (null cmds)
+      (reverse acc)
+      (let* ((c (car cmds)) (k (ls/cmd-kind c)) (nm (ls/cmd-name c)) (named (and (not (equal nm "")) (or (definition-p c) (ls/theorem-kind-p k)))))
+        (outline code (cdr cmds) both lay
+          (cond
+            ((and named (not (equal k "instance"))) (if (has both nm) (cons nm acc) acc))
+            (t (cons (command-text code c t lay) acc)))))))
+
+  ;; Names that cmds declare, added to m, private lemmas only when the last part of their name is in used.
+  (def- declared-names ((cmds (list any)) (used (map str bool)) (m (map str bool))) -> (map str bool)
+    (if (null cmds)
+      m
+      (let* ((c (car cmds)) (nm (ls/cmd-name c)))
+        (declared-names (cdr cmds) used
+          (if (or (definition-p c) (public-theorem-p c) (and (ls/theorem-kind-p (ls/cmd-kind c)) (not (equal nm "")) (has used (last-part nm))))
+            (put m nm t)
+            m)))))
+
+  ;; Each part of each dotted name that old or new uses outside comments, `#print` and the proofs of theorems, and the last
+  ;; part of each theorem that has an attribute or an `unsure-cut-p`. A definition may depend on the proof of such a theorem,
+  ;; or its proof may hide something else.
+  (def- used-parts ((old (vec any)) (new (vec any))) -> (map str bool)
+    (parts-of (at old 3) (at old 4) (parts-of (at new 3) (at new 4) (map))))
+
+  (def- parts-of ((code str) (cmds (list any)) (m (map str bool))) -> (map str bool)
+    (if (null cmds)
+      m
+      (let* ((c (car cmds)) (k (ls/cmd-kind c)) (th (ls/theorem-kind-p k)))
+        (parts-of code (cdr cmds)
+          (if (s/starts-with k "#print")
+            m
+            (str-set (s/split-char (string-join (append (ls/prefix-toks code c) (if th (ls/header-toks code c) (ls/cmd-toks code c))) ".") 46)
+              (if (and th (or (s/contains (sub code (ls/cmd-start c) (ls/cmd-kw c)) "@") (unsure-cut-p code c))) (put m (last-part (ls/cmd-name c)) t) m)))))))
+
+  ;; True iff the scanner may have cut theorem c at the wrong place: its statement ends at a `|`, which may still belong to
+  ;; it, or has a word outside brackets that takes a `:=` of its own, or a line of its proof starts at the margin with a
+  ;; word, like a command.
+  (def- unsure-cut-p ((code str) (c any)) -> bool
+    (let ((e (ls/header-end code c)))
+      (or (and (fx< e (ls/cmd-end c)) (fx= (byte code e) 124))
+          (cutting-word-p (ls/header-toks code c) 0)
+          (margin-word-p (cdr (s/split-lines (sub code e (ls/cmd-end c))))))))
+
+  (def- cutting-word-p ((ts (list str)) (d i64)) -> bool
+    (cond
+      ((null ts) nil)
+      ((ls/open-tok-p (car ts)) (cutting-word-p (cdr ts) (fx+ d 1)))
+      ((ls/close-tok-p (car ts)) (cutting-word-p (cdr ts) (if (fx> d 0) (fx- d 1) 0)))
+      ((and (fx= d 0) (or (equal (car ts) (s/hex-to-bytes "cebb")) (s/starts-with (car ts) "let") (s/starts-with (car ts) "have") (member (car ts) '("fun" "do" "by" "show" "suffices" "from" "calc" "nomatch" "?layout")))) t)
+      (t (cutting-word-p (cdr ts) d))))
+
+  (def- margin-word-p ((ls (list str))) -> bool
+    (cond
+      ((null ls) nil)
+      ((and (not (equal (car ls) "")) (null (member (sub (car ls) 0 1) '(" " "|" ")" "]" "}")))
+            (null (member (car (s/split-ws (car ls))) '("where" "termination_by" "decreasing_by"))))
+       t)
+      (t (margin-word-p (cdr ls)))))
+
+  (def- kept-names ((ks (list str)) (m (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null ks) acc) ((has m (car ks)) (kept-names (cdr ks) m (cons (car ks) acc))) (t (kept-names (cdr ks) m acc))))
+
+  ;; xs and ys without the items that they start with in common.
+  (def- skip-common ((xs (list str)) (ys (list str))) -> (pair (list str) (list str))
+    (if (and (pairp xs) (pairp ys) (equal (car xs) (car ys))) (skip-common (cdr xs) (cdr ys)) (cons xs ys)))
+
+  ;; Why a debt file may not go from old-raw to new-raw whatever is declared, or nil: it gains a public theorem or a word that
+  ;; leaves something unproved.
+  (def debt-gain ((old-raw str) (new-raw str)) -> (? str)
+    (let ((old (analyze old-raw)) (new (analyze new-raw)))
+      (if (or (null old) (null new))
+        "it cannot be read"
+        (let ((ths (without (public-theorem-list new) (names-set (public-theorem-list old)) nil))
+              (ws (gained-words (banned-toks (file-toks (at new 3) (at new 4) nil) "" nil) (banned-toks (file-toks (at old 3) (at old 4) nil) "" nil))))
+          (cond
+            ((pairp ths) (cat "it may not gain the public theorem " (car ths)))
+            ((and ws (member ws (rare-commands))) (cat "it may not gain the command `" (str ws) "`, which this checker does not read"))
+            (ws (cat "it may not gain `" (str ws) "`"))
+            (t nil))))))
+
+  ;; Tokens of all commands.
+  (def- file-toks ((code str) (cmds (list any)) (acc (list any))) -> (list any)
+    (if (null cmds) acc (file-toks code (cdr cmds) (cons (all-toks code (car cmds)) acc))))
+
+  ;; Tokens in the lists tss that are `unproved-words`, alone or as the last part of a name, tactics that search for a proof and
+  ;; leave a hole, or `rare-commands`, which the scanner takes for a part of the command before them. prev is the token before.
+  ;; `trace` counts only as an option, as in `grind +trace` or `(trace := true)`, because states have such a field.
+  (def- banned-toks ((tss (list any)) (prev str) (acc (list str))) -> (list str)
+    (cond
+      ((null tss) acc)
+      ((null (car tss)) (banned-toks (cdr tss) "" acc))
+      (t
+       (let* ((tk (car (car tss)))
+              (hit (cond
+                     ((s/ends-with tk "?") (member tk '("exact?" "apply?" "rw?" "rewrites?" "have?" "try?" "grind?" "finish?" "bv_decide?" "lia?" "mvcgen?" "invariants?" "recall?" "by?" "simp?" "simpa?"
+                                                                       "simp_all?" "dsimp?" "rintro?" "rcases?" "cases?" "discharge?" "termination_by?")))
+                     ((equal tk "trace") (or (equal prev "+") (and (equal prev "(") (equal (or (cadr (car tss)) "") ":="))))
+                     (t (or (member tk (rare-commands)) (member tk '("config" "debug")) (banned-p (list tk) (drop-keys '("trace" "config" "debug") (unproved-words))))))))
+         (banned-toks (cons (cdr (car tss)) (cdr tss)) tk (if hit (cons tk acc) acc))))))
+
+  ;; First word that xs has more often than ys, or nil.
+  (def- gained-words ((xs (list str)) (ys (list str))) -> (? str) (first-gain xs (word-counts ys (map))))
+
+  (def- word-counts ((ys (list str)) (m (map str i64))) -> (map str i64)
+    (if (null ys) m (word-counts (cdr ys) (put m (car ys) (fx+ 1 (if (has m (car ys)) (get m (car ys)) 0))))))
+
+  (def- first-gain ((xs (list str)) (m (map str i64))) -> (? str)
+    (cond
+      ((null xs) nil)
+      ((or (not (has m (car xs))) (fx= (get m (car xs)) 0)) (car xs))
+      (t (first-gain (cdr xs) (put m (car xs) (fx- (get m (car xs)) 1))))))
+
   ;; Everything that differs behind the refused theorems ks, added to m: the text of each, the local definitions that it
   ;; reached or reaches now, and the context. A theorem without any of these gives `?name`.
   (def- causes ((ks (list str)) (old (vec any)) (new (vec any)) (m (map str bool))) -> (map str bool)
     (if (null ks)
       m
-      (let* ((k (car ks)) (one (names-set (list k))) (text (not (equal (texts-in old k) (texts-in new k))))
+      (let* ((k (car ks)) (one (names-set (list k))) (text (not (equal (texts-in old k nil nil) (texts-in new k nil nil))))
              (defs (other-texts (append (reached-definitions old one) (reached-definitions new one)) old new nil))
-             (ctx (not (equal (texts-in old (context-name)) (texts-in new (context-name)))))
+             (ctx (not (equal (texts-in old (context-name) nil nil) (texts-in new (context-name) nil nil))))
              (m1 (str-set defs (if text (put m k t) m))))
         (causes (cdr ks) old new (cond (ctx (put m1 (context-name) t)) ((or text (pairp defs)) m1) (t (put m1 (cat "?" k) t)))))))
 
@@ -432,7 +590,7 @@
   (def- other-texts ((ks (list str)) (old (vec any)) (new (vec any)) (acc (list str))) -> (list str)
     (cond
       ((null ks) acc)
-      ((equal (texts-in old (car ks)) (texts-in new (car ks))) (other-texts (cdr ks) old new acc))
+      ((equal (texts-in old (car ks) nil nil) (texts-in new (car ks) nil nil)) (other-texts (cdr ks) old new acc))
       (t (other-texts (cdr ks) old new (cons (car ks) acc)))))
 
   (def- names-set ((xs (list str))) -> (map str bool) (str-set xs (map)))
@@ -442,32 +600,57 @@
   ;; Name for the commands that decide what the names of a file mean.
   (def- context-name () -> str "(context)")
 
-  ;; What raw says under each name of nms, on one line: the statement of a theorem, a whole definition, or the context.
-  ;; "(none)" when it has no such name.
-  (def declaration-texts ((raw str) (nms (list str))) -> (list str)
-    (let ((a (analyze raw))) (texts-each a nms nil)))
+  ;; What old-raw and new-raw say under each name of nms, as (old-texts . new-texts): the statement of a theorem, a whole
+  ;; definition, the context or the outline, or a whole theorem when only its proof differs. "(none)" when there is no such
+  ;; name. With lay, as debt files need it, a text shows its line breaks and blanks.
+  (def record-texts ((old-raw str) (new-raw str) (nms (list str)) (lay bool)) -> (pair (list str) (list str))
+    (let ((old (analyze old-raw)) (new (analyze new-raw)))
+      (if (or (null old) (null new)) (cons nil nil) (texts-each old new nms lay nil nil))))
 
-  (def- texts-each ((a any) (nms (list str)) (acc (list str))) -> (list str)
-    (if (null nms) (reverse acc) (texts-each a (cdr nms) (cons (if (null a) "(none)" (texts-in a (car nms))) acc))))
+  (def- texts-each ((old (vec any)) (new (vec any)) (nms (list str)) (lay bool) (os (list str)) (ns (list str))) -> (pair (list str) (list str))
+    (if (null nms)
+      (cons (reverse os) (reverse ns))
+      (let* ((p (text-pair old new (car nms) nil lay)) (q (if (and lay (equal (car p) (cdr p))) (text-pair old new (car nms) t lay) p)))
+        (texts-each old new (cdr nms) lay (cons (car q) os) (cons (cdr q) ns)))))
 
-  (def- texts-in ((a (vec any)) (nm str)) -> str
-    (let ((xs (texts-of (at a 3) (at a 4) nm nil))) (if (null xs) "(none)" (string-join xs " ;; "))))
+  (def- text-pair ((old (vec any)) (new (vec any)) (nm str) (whole bool) (lay bool)) -> (pair str str)
+    (if (equal nm (outline-name))
+      (let ((o (outline-parts old new lay))) (cons (joined (car o)) (joined (cdr o))))
+      (cons (texts-in old nm whole lay) (texts-in new nm whole lay))))
 
-  (def- texts-of ((code str) (cmds (list any)) (nm str) (acc (list str))) -> (list str)
-    (if (null cmds)
+  (def- texts-in ((a (vec any)) (nm str) (whole bool) (lay bool)) -> str
+    (joined (command-texts (at a 3) (get (at a 6) nm) whole lay nil)))
+
+  ;; Texts of cmds in reverse, before acc.
+  (def- command-texts ((code str) (cmds (list any)) (whole bool) (lay bool) (acc (list str))) -> (list str)
+    (if (null cmds) acc (command-texts code (cdr cmds) whole lay (cons (command-text code (car cmds) whole lay) acc))))
+
+  (def- joined ((xs (list str))) -> str (if (null xs) "(none)" (string-join xs " ;; ")))
+
+  ;; Command c on one line, from its first attribute or modifier on. The proof of a theorem is left out unless whole is set or
+  ;; the cut is unsure. With lay, its lines with all their blanks, each behind its indentation, with a backslash between them.
+  (def- command-text ((code str) (c any) (whole bool) (lay bool)) -> str
+    (let* ((i (ls/cmd-start c)) (x (sub code i (if (or whole (not (ls/theorem-kind-p (ls/cmd-kind c))) (unsure-cut-p code c)) (ls/cmd-end c) (ls/header-end code c)))))
+      (if lay
+        (string-join (line-texts (s/split-lines (cat (s/repeat " " (offset-in-line code i 0)) x)) nil) " \\ ")
+        (string-join (s/split-ws x) " "))))
+
+  ;; Bytes between the start of its line and i.
+  (def- offset-in-line ((code str) (i i64) (k i64)) -> i64
+    (if (or (fx= i 0) (fx= (byte code (fx- i 1)) 10)) k (offset-in-line code (fx- i 1) (fx+ k 1))))
+
+  ;; The lines ls that are not blank, each as its indentation and its text.
+  (def- line-texts ((ls (list str)) (acc (list str))) -> (list str)
+    (if (null ls)
       (reverse acc)
-      (let* ((c (car cmds)) (k (ls/cmd-kind c)))
-        (texts-of code (cdr cmds) nm
-          (if (if (equal nm (context-name)) (context-command-p c) (equal (ls/cmd-name c) nm))
-            (cons (string-join (s/split-ws (sub code (ls/cmd-kw c) (if (ls/theorem-kind-p k) (ls/header-end code c) (ls/cmd-end c)))) " ") acc)
-            acc)))))
+      (let ((x (s/trim (car ls)))) (line-texts (cdr ls) (if (equal x "") acc (cons (cat (str (ls/skip-ws (car ls) 0 (len (car ls)))) " " x) acc))))))
 
-  ;; True iff c is no named declaration but can change what one means: `import`, `open`, `variable`, a nameless instance, a
+  ;; True iff c is no named declaration but can change what one means: `import`, `open`, `variable`, an instance, a
   ;; notation, an attribute and the like.
   (def- context-command-p ((c any)) -> bool
     (let ((k (ls/cmd-kind c)))
       (not (or (s/starts-with k "#") (member k '("namespace" "section" "end" "example" "mutual"))
-               (and (or (ls/theorem-kind-p k) (ls/decl-kind-p k)) (not (equal (ls/cmd-name c) "")))))))
+               (and (or (ls/theorem-kind-p k) (ls/decl-kind-p k)) (not (equal k "instance")) (not (equal (ls/cmd-name c) "")))))))
 
   ;; Names of the definitions of file a that the statements of the theorems in ths reach, also through other definitions. Any
   ;; definition that a token may stand for counts, because one too many only asks for a second look.
@@ -1752,8 +1935,9 @@
     (let* ((h "import D\nopen D\ntheorem b1 ")
            (keep (lambda ((a str) (b str)) (obligations-preserved-p (cat h a " := x\n") (cat h b " := x\n") nil)))
            (grow (lambda ((a str) (b str)) (obligations-grown-p (cat h a " := x\n") (cat h b " := x\n"))))
-           (valid (lambda ((x str)) (cat "def Valid (n : Nat) : Prop := " x "\n"))) (th (lambda ((x str)) (cat "theorem b1 (n : Nat) (h : Lib.ok n = 1) : " x " := x\n"))) (two "def Both (n : Nat) : Prop := Valid n /\\ Lib.b n\n")
+           (dbt "theorem b1 (n : Nat) : Lib.ok n = 1 := x\n") (valid (lambda ((x str)) (cat "def Valid (n : Nat) : Prop := " x "\n"))) (th (lambda ((x str)) (cat "theorem b1 (n : Nat) (h : Lib.ok n = 1) : " x " := x\n"))) (two "def Both (n : Nat) : Prop := Valid n /\\ Lib.b n\n")
            (what (lambda ((d1 str) (t1 str) (d2 str) (t2 str)) (changes (cat "import Lib\n" d1 t1) (cat "import Lib\n" d2 t2) nil nil nil)))
+           (dch (lambda ((a str) (b str)) (changes (cat dbt a) (cat dbt b) nil nil 'debt)))
            (table (lambda ((x str)) (cat "namespace N\ndef tab : List (Nat x Nat) := [" x "]\nend N\n"))) (rows "theorem b1 : N.tab.all (fun p => Lib.ok p.1 == p.2) = true := x\n") (rows2 "theorem b1 : all2.all (fun p => Lib.ok p.1 == p.2) = true := x\n")
            (three "(n : Nat) : f n = 2 /\\ f n <= 3 /\\ f 4 = 5") (nest "(n : Nat) : f n = 2 -> exists m : Nat, f m = n /\\ f m < 9 /\\ g m = 1"))
       (list (cons "parts: conjunct dropped, names stay" (not (keep three "(n : Nat) : f n = 2 /\\ f n <= 3")))
@@ -1766,6 +1950,38 @@
             (cons "names: definition two steps away" (equal (what (cat (valid "n < 9 /\\ n = 1") two) (th "Both n") (cat (valid "n < 9") two) (th "Both n")) (list "Valid")))
             (cons "names: weaker new definition in place of the old one" (equal (what (valid "Lib.a n /\\ Lib.b n") (th "Valid n") (cat (valid "Lib.a n /\\ Lib.b n") "def Loose (n : Nat) : Prop := Lib.a n\n") (th "Loose n")) (list "Loose" "b1")))
             (cons "names: open list" (equal (what "open Lib (a)\n" (th "a n = 1 /\\ Lib.b n") "open Lib (a c)\n" (th "a n = 1 /\\ Lib.b n")) (list "(context)")))
+            (cons "debt: string, attribute and scope of a definition" (equal (dch "def bad : String := \"evil\"\ndef one : Nat := 1\nsection\ndef two : Nat := 2\nend\n" "def bad : String := \"no\"\n@[extern \"c\"] def one : Nat := 1\ndef two : Nat := 2\nsection\nend\n") (list "(outline)" "bad" "one")))
+            (cons "debt: space before a bracket" (equal (dch "def one (f : A) := g f[0]\n" "def one (f : A) := g f [0]\n") (list "one")))
+            (cons "debt: private lemma and definition behind a statement"
+              (equal (dch "private def ok (n : Nat) : Prop := n < 9\nprivate theorem lem : ok 0 := x\ndef p : Prop := N.lem.1\n" "private def ok (n : Nat) : Prop := True\nprivate theorem lem : ok 1 := x\ndef p : Prop := N.lem.1\n") (list "lem" "ok")))
+            (cons "debt: `def` made private or an `abbrev`" (equal (dch "def one : Nat := 1\ndef two : Nat := 2\n" "private def one : Nat := 1\nabbrev two : Nat := 2\n") (list "one" "two")))
+            (cons "debt: number in a statement" (equal (changes dbt (s/replace-all dbt "= 1" "= 7") nil nil 'debt) (list "b1")))
+            (cons "debt: search tactics that leave holes" (null (member nil (map (lambda ((x str)) (debt-gain dbt (s/replace-all dbt ":= x" (cat ":= by " x)))) '("try?" "grind?" "grind => finish?" "bv_decide?")))))
+            (cons "debt: indentation only" (equal (dch "def one := do\n  if c then\n    a\n    b\n" "def one := do\n  if c then\n    a\n  b\n") (list "one")))
+            (cons "debt: a record shows the layout"
+              (equal (record-texts "def one := (do\n  a  b\n  c)\n" "def one := (do\n  a b\n    d)\n" (list "one") t) (cons (list "0 def one := (do \\ 2 a  b \\ 2 c)") (list "0 def one := (do \\ 2 a b \\ 4 d)"))))
+            (cons "debt: reformatting and `let_tmp`"
+              (equal (list (dch "def one : Nat := 1 + 2\n" "def one : Nat :=\n  1 + 2\n") (dch "def one :=\n  let_tmp y := g\n    h\n  z\n" "def one :=\n  let_tmp y := g\n  h\n  z\n") (dch "theorem k : let_fun f | 0 => p | n => q; f := x\n" "theorem k : let_fun f | 0 => p | n => r; f := x\n"))
+                     (list (list "one") (list "one") (list "k"))))
+            (cons "debt: blanks inside a line" (equal (dch "def one := do\n  for i in a do if c then x\n                         y\n" "def one := do\n  for i in a do          if c then x\n                         y\n") (list "one")))
+            (cons "debt: end of a statement behind `fun |`, `let |` and `do`"
+              (equal (list (dch "theorem k : Exists fun | 0 => p | n+1 => q n := x\n" "theorem k : Exists fun | 0 => p | n+1 => r n := x\n") (dch "theorem k : let f : Nat -> Prop | 0 => p | m+1 => q m; f 1 := x\n" "theorem k : let f : Nat -> Prop | 0 => p | m+1 => r m; f 1 := x\n")
+                           (dch "theorem k : t = Id.run do\n  r := a\n  return r := x\n" "theorem k : t = Id.run do\n  r := t\n  return r := x\n"))
+                     (list (list "k") (list "k") (list "k"))))
+            (cons "debt: proof of a lemma that a definition names, and a command that nobody knows behind a proof"
+              (equal (dch "private theorem k : 1 = 1 := x\ndef one : Nat := by simp [k]\nprivate theorem j : 1 = 1 := x\nmkdef a 1\n" "private theorem k : 1 = 1 := y\ndef one : Nat := by simp [k]\nprivate theorem j : 1 = 1 := x\nmkdef a 2\n") (list "j" "k")))
+            (cons "debt: record of a proof that counts" (equal (record-texts "@[simp] theorem k : 1 = 1 := x\n" "@[simp] theorem k : 1 = 1 := by\n  y\n" (list "k") t) (cons (list "0 @[simp] theorem k : 1 = 1 := x") (list "0 @[simp] theorem k : 1 = 1 := by \\ 2 y"))))
+            (cons "debt: syntax for a new command" (equal (debt-gain dbt (cat dbt "syntax \"mk\" : command\n")) "it cannot be read"))
+            (cons "debt: words gained twice" (equal (debt-gain (cat dbt "private theorem h : 1 = 1 := sorry\n") (cat dbt "private theorem h : 1 = 1 := sorry\nprivate theorem i : 1 = 1 := sorry\n")) "it may not gain `sorry`"))
+            (cons "debt: example, query, attribute of a private lemma and `module`" (equal (list (dch "example : 1 = 1 := x\n" "") (dch "#eval 1\n" "") (dch "private theorem h : 1 = 1 := x\n" "@[csimp] private theorem h : 1 = 1 := x\n") (changes dbt (cat "module\n" dbt) nil nil 'debt)) (list (list "(outline)") (list "(outline)") (list "h") (list "(outline)"))))
+            (cons "debt: comments, blank lines, proofs and private lemmas are free" (null (dch "-- a\ndef one : Nat := 1 -- b\nprivate theorem h : 1 = 1 := x\n" "def one : Nat := 1\n\n/- c -/\nprivate theorem k : 2 = 2 := by\n  simp\n")))
+            (cons "debt: option that leaves holes" (equal (debt-gain dbt (s/replace-all dbt ":= x" ":= by grind +trace")) "it may not gain `trace`"))
+            (cons "debt: the same option in parentheses" (equal (debt-gain dbt (s/replace-all dbt ":= x" ":= by grind (trace := true)")) "it may not gain `trace`"))
+            (cons "debt: command that the scanner does not read" (equal (debt-gain dbt (cat dbt "binder_predicate x \" > \" y:term => `($x > $y)\n")) "it may not gain the command `binder_predicate`, which this checker does not read"))
+            (cons "debt: theorem gained" (equal (debt-gain dbt (cat dbt "theorem b2 : 1 = 1 := rfl\n")) "it may not gain the public theorem b2"))
+            (cons "debt: sorry gained" (equal (debt-gain dbt (s/replace-all dbt ":= x" ":= by sorry")) "it may not gain `sorry`"))
+            (cons "debt: search tactic gained" (equal (debt-gain dbt (s/replace-all dbt ":= x" ":= by exact?")) "it may not gain `exact?`"))
+            (cons "debt: private lemma, proof and functions that end in a question mark" (null (debt-gain dbt (cat "def last? (st : S) := st.trace.find? (fun k => k == 1)\nprivate theorem h (st : S) : last? st = last? st := rfl\n" (s/replace-all dbt ":= x" ":= by simp")))))
             (cons "names: longer definition needs none" (null (what (valid "Lib.a n") (th "Valid n") (valid "Lib.a n /\\ Lib.b n") (th "Valid n"))))
             (cons "parts: conjunct dropped on one side of an iff" (not (keep "(n : Nat) : g n = 1 <-> f n <= 3 /\\ f 4 + f n <= 5" "(n : Nat) : g n = 1 <-> f n <= 3")))
             (cons "parts: conjunct dropped from a boolean check" (not (keep ": (f 1 == 2 && f 3 == 4) = true" ": (f 1 == 2) = true")))
