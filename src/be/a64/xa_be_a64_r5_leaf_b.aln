@@ -2429,17 +2429,6 @@
                (if (not (null l2-hit))
                  (xa-be-a64-peep-opt-x16-pair-loop t2 x16-no-ue x17-no-ue frame-only (xa-rev-prepend l2-hit acc) t)
                  (xa-be-a64-peep-opt-x16-pair-loop r1 x16-no-ue x17-no-ue frame-only (cons i0 acc) chg))))))
-        ;; 3) >= 4 consecutive [x28, #>=512] extra-arg stores -> (add-i 17 28 base) + stp-off
-        ((and (not frame-only) (or (eq op0 'str-x) (eq op0 'stur-x)) (equal (nth 2 i0) 28)
-              (numberp (nth 3 i0)) (fx>= (nth 3 i0) 512) (fx<= (nth 3 i0) 4095) (fx= (fxand (nth 3 i0) 7) 0)
-              (numberp (nth 1 i0)) (not (fx= (nth 1 i0) 17)))
-         (let* ((base (nth 3 i0))
-                (run (xa-be-a64-peep-opt-tc512-run xs base base nil))
-                (rs (car run)) (tail (cdr run)))
-           (if (and (fx>= (xa-list-len rs) 4) (xa-be-a64-peep-opt-reg-dead-p tail 17 x17-no-ue 24))
-             (let ((acc1 (xa-be-a64-peep-opt-tc512-emit rs 0 (cons (list 'add-i 17 28 base) acc))))
-               (xa-be-a64-peep-opt-x16-pair-loop tail x16-no-ue x17-no-ue frame-only acc1 t))
-             (xa-be-a64-peep-opt-x16-pair-loop r1 x16-no-ue x17-no-ue frame-only (cons i0 acc) chg))))
         (t (xa-be-a64-peep-opt-x16-pair-loop r1 x16-no-ue x17-no-ue frame-only (cons i0 acc) chg))))))
 
 ;; Flush one reversed basic block `cur-rev` onto `acc`, skipping `reverse`+`pair-blk` when `< 2` pairable ops and no `[sp]` fwd.

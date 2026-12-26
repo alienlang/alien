@@ -278,15 +278,8 @@
 ;; Check whether `x16` is ever upward-exposed (read before written) after any label in `xs`.
 (def xa-be-a64-peep-x16-ue-p (xs in-blk) (xa-be-a64-peep-reg-ue-p xs 16 in-blk))
 
-;; Emit paired `(stp-off r0 r1 17 q)` (+ trailing `str-x` if odd) for extra-arg regs `rs` onto `acc`.
-(def xa-be-a64-peep-opt-tc512-emit (rs (q i64) acc)
-  (cond
-    ((null rs) acc)
-    ((null (cdr rs)) (cons (list 'str-x (car rs) 17 (fx* q 8)) acc))
-    (t (xa-be-a64-peep-opt-tc512-emit (cddr rs) (fx+ q 2) (cons (list 'stp-off (car rs) (cadr rs) 17 q) acc)))))
-
 ;; Zero-alloc prescan: true only when `xs` holds a candidate for `xa-be-a64-peep-opt-x16-pair-loop`
-;; (same-temp `x16`/`x17` frame load pair, 4-insn TC->frame copy, or consecutive `[x28, #>=512]` stores).
+;; (same-temp `x16`/`x17` frame load pair or 4-insn TC->frame copy).
 (def xa-be-a64-peep-has-x16-cand-p (xs frame-only) -> bool
   (if (or (null xs) (null (cdr xs)))
     nil
@@ -307,13 +300,6 @@
                                     (equal (nth 1 i1) t0) (equal (nth 2 i1) 29))))))
              t
              (xa-be-a64-peep-has-x16-cand-p r1 frame-only))))
-        ((str-x stur-x)
-         (if (and (not frame-only) (equal (nth 2 i0) 28) (numberp (nth 3 i0)) (fx>= (nth 3 i0) 512)
-                  (let ((i1 (car r1)))
-                    (and (or (eq (car i1) 'str-x) (eq (car i1) 'stur-x))
-                         (equal (nth 2 i1) 28) (equal (nth 3 i1) (fx+ (nth 3 i0) 8)))))
-           t
-           (xa-be-a64-peep-has-x16-cand-p r1 frame-only)))
         (else (xa-be-a64-peep-has-x16-cand-p r1 frame-only))))))
 
 ;; Prove scratch `reg` (`16` or `17`) is dead from tail `xs` onward given function-wide `no-ue` (zero upward-exposed `reg` reads after any label).

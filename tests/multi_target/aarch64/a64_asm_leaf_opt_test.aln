@@ -8,7 +8,7 @@
 ;;;      - add-i12/sub-i12 CSE over add-i/sub-i consumers
 ;;;      - Post-sp-rel [sp, #off] store->load & reload elimination + same-temp x16/x17 frame load pairing
 ;;;        (pure-ALU gap and disjoint same-base frame-store gap), 4-insn TC->frame copy pairing,
-;;;        and >=4 consecutive [x28, #>=512] extra-arg store pairing (with live-x17, overlap & GC-fence negatives)
+;;;        and preserving direct [x28, #>=512] extra-arg stores for A-CSP interprocedural fixnum provenance
 ;;;      - Multi-store movz 0 -> xzr folding (stp-off + stur-x) with exact CFG liveness
 ;;;      - Exact-CFG orr-bm/orr-bm0 + bitop -> *-bm and (add-i|sub-i) + mem offset folding (with negatives)
 ;;;   2) End-to-end pinned parity across x86-64 -O2 == AArch64 -O1 == AArch64 -O2 --verify-ir == AArch64 -Os
@@ -168,10 +168,10 @@
     (must (and (s/contains cp1 "(ldp-off 17 16 28 7)") (s/contains cp1 "(stp-off 16 17 29 -13)"))
       (cat "4-insn TC->frame copy pair failed: " cp1))
     (must (not (s/contains cp2 "(stp-off")) (cat "4-insn TC->frame GC-header negative failed: " cp2))
-    (must (and (s/contains tc1 "(add-i 17 28 512)") (s/contains tc1 "(stp-off 0 1 17 0)") (s/contains tc1 "(stp-off 2 3 17 2)"))
-      (cat "TC512 >=4 extra-arg store pair failed: " tc1))
-    (must (and (s/contains tc4 "(add-i 17 28 1024)") (s/contains tc4 "(stp-off 0 1 17 0)") (s/contains tc4 "(stp-off 2 3 17 2)"))
-      (cat "TC512 base=1024 extra-arg store pair failed: " tc4))
+    (must (and (not (s/contains tc1 "(stp-off")) (s/contains tc1 "(str-x 0 28 512)") (s/contains tc1 "(str-x 3 28 536)"))
+      (cat "TC512 direct extra-arg store preservation failed: " tc1))
+    (must (and (not (s/contains tc4 "(stp-off")) (s/contains tc4 "(str-x 0 28 1024)") (s/contains tc4 "(str-x 3 28 1048)"))
+      (cat "TC512 base=1024 direct extra-arg store preservation failed: " tc4))
     (must (not (s/contains tc2 "(stp-off")) (cat "TC512 <4 stores negative failed: " tc2))
     (must (not (s/contains tc3 "(stp-off")) (cat "TC512 x17-stored negative failed: " tc3))
     (must (and (not (s/contains po1 "(movz 16 0 0)")) (s/contains po1 "(stp-off 31 31 29 -16)")
@@ -291,14 +291,14 @@
                         (must (fx= (at dr 0) 0) (cat "objdump -d failed: " (at dr 2)))
                         (must (and (fx> (len d-wide) 0)
                                    (or (ci-has-p d-wide "#0x200") (ci-has-p d-wide "#512"))
-                                   (ci-has-p d-wide "stp") (ci-has-p d-wide "[x17"))
-                          (cat "wide-spill-loop missing TC512 add+stp [x17]:\n" d-wide))
+                                   (ci-has-p d-wide "[x28"))
+                          (cat "wide-spill-loop missing direct [x28, #512] extra-arg stores:\n" d-wide))
                         (must (and (fx> (len d-cm) 0)
                                    (or (ci-has-p d-cm "sub\tx17, x16, #0x10") (ci-has-p d-cm "sub x17, x16, #16") (ci-has-p d-cm "sub\tx17, x16, #16"))
                                    (or (ci-has-p d-cm "sub\tx17, x16, #0x8") (ci-has-p d-cm "sub x17, x16, #8") (ci-has-p d-cm "sub\tx17, x16, #8"))
                                    (or (ci-has-p d-cm "movk\tx16, #0xe148") (ci-has-p d-cm "movk x16, #57672") (ci-has-p d-cm "movk\tx16, #57672")))
                           (cat "const-mask-loop missing delta sub/movk:\n" d-cm))
-                        (print "[PASS] Part 3: Pinned AArch64 disasm (TC512 add+stp [x17], delta sub x17/movk x16)")
+                        (print "[PASS] Part 3: Pinned AArch64 disasm (direct [x28, #512] extra-arg stores, delta sub x17/movk x16)")
                         nil))))
               ;; Part 4: Negative control exiting non-zero cleanly under qemu-aarch64
               (let ((nr (sh/exec-cmd (list qemu bneg "--call" "main") "")))
