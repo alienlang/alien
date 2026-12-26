@@ -1,0 +1,677 @@
+;;; tests/stdlib/formats/toml/toml_wave7y_test.aln -- Wave-7Y carry-free SWAR, 0-idiv datetime, and 1,200+ case parity suite
+;;;
+;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K, AArch64, and Wasm32 compact/no-tail-call.
+;;; Verifies all 65,536 adjacent byte pairs (b0, b1), all 8 SWAR lanes + 4B paths + cross-word 3/4-byte UTF-8
+;;; through the production public TOML API, >= 256B fast-toml-loop / one-byte-u64 / two-byte-u64 / AOT fast-close,
+;;; zero-idiv datetime/leap-year formatting, Bloom-filtered equality/uniqueness, format error codes 1..5 and
+;;; opener/budget precedences (code 6 is a defensive guard unreachable behind all-tables?), O(1) Wasm32 stack
+;;; safety, and 1,200+ differential Ok/Err SHA-256 parity vs 7ce9cdda556.
+
+(import toml :as toml)
+(import toml_lex :as tlex)
+(import result :as res)
+
+;; Encodes raw bytes as lowercase hexadecimal string (strict-types pure helper).
+(def- bytes-hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((v (byte b i)) (hi (fxshr v 4)) (lo (fxand v 15))
+           (h0 (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+           (h1 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo))))
+      (bytes-hex-loop b (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb h0) h1)))))
+
+;; Converts raw byte string b into lowercase hex string.
+(def- to-hex ((b str)) -> str
+  (bytes-hex-loop b 0 (len b) (strbuf-new (fxshl (len b) 1))))
+
+;; Prepends failure label when ok is nil.
+(def- ck ((label str) (ok bool) (fails (list str))) -> (list str)
+  (if ok fails (cons label fails)))
+
+;; Tail-recursive binary-exponentiation helper for rep (zero non-tail recursion).
+(def- rep-go ((acc str) (base str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) acc)
+    ((fx= k 1) (cat acc base))
+    ((fx= (fxand k 1) 1) (rep-go (cat acc base) (cat base base) (fxshr k 1)))
+    (t (rep-go acc (cat base base) (fxshr k 1)))))
+
+;; Repeats string x k times in O(n) total copying and O(1) stack.
+(def- rep ((x str) (k i64)) -> str
+  (if (fx<= k 0) "" (rep-go "" x k)))
+
+;; Pure scalar oracle: t iff byte b is in TOML bare-key set [A-Za-z0-9_-].
+(def- oracle-bare-byte? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 45)
+      (fx= b 95)))
+
+;; Pure scalar oracle: t iff byte pair (b0, b1) followed by ASCII is valid RFC 3629 UTF-8.
+(def- oracle-utf8-pair? ((b0 i64) (b1 i64)) -> bool
+  (or (and (fx< b0 128) (fx< b1 128))
+      (and (fx>= b0 194) (fx<= b0 223) (fx>= b1 128) (fx<= b1 191))))
+
+;; Appends scalar-oracle TOML basic-string escape for one valid byte b into sb.
+(def- oracle-push-esc-byte ((sb !strbuf) (b i64)) -> !strbuf
+  (cond
+    ((fx= b 34) (strbuf-push-str! sb "\\\""))
+    ((fx= b 92) (strbuf-push-str! sb "\\\\"))
+    ((fx= b 8) (strbuf-push-str! sb "\\b"))
+    ((fx= b 9) (strbuf-push-str! sb "\\t"))
+    ((fx= b 10) (strbuf-push-str! sb "\\n"))
+    ((fx= b 12) (strbuf-push-str! sb "\\f"))
+    ((fx= b 13) (strbuf-push-str! sb "\\r"))
+    ((or (fx< b 32) (fx= b 127))
+     (let* ((hi (fxshr b 4)) (lo (fxand b 15))
+            (h0 (if (fx< hi 10) (fx+ 48 hi) (fx+ 55 hi)))
+            (h1 (if (fx< lo 10) (fx+ 48 lo) (fx+ 55 lo))))
+       (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "\\u00") h0) h1)))
+    (t (strbuf-push-byte! sb b))))
+
+;; Builds 8-byte test string (b0, b1, 'a', 'a', 'a', 'a', 'a', 'a').
+(def- make-pair-8 ((b0 i64) (b1 i64)) -> str
+  (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) b0) b1) "aaaaaa")))
+
+;; Pure scalar oracle computing exact expected toml-format output for pair (b0, b1) as both key and value.
+(def- oracle-pair-fmt ((b0 i64) (b1 i64) (raw str)) -> str
+  (let* ((bare? (and (oracle-bare-byte? b0) (oracle-bare-byte? b1)))
+         ((sb !strbuf) (strbuf-new 32))
+         ((sb1 !strbuf)
+          (if bare?
+            (strbuf-push-str! sb raw)
+            (strbuf-push-str! (oracle-push-esc-byte (oracle-push-esc-byte (strbuf-push-byte! sb 34) b0) b1) "aaaaaa\"")))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 " = \""))
+         ((sb3 !strbuf) (oracle-push-esc-byte (oracle-push-esc-byte sb2 b0) b1)))
+    (strbuf-to-str (strbuf-push-str! sb3 "aaaaaa\"\n"))))
+
+;; Exhaustively verifies all 65,536 adjacent byte pairs (b0, b1) through production toml-format API.
+(def- check-pair-b1 ((b0 i64) (b1 i64) (fails (list str))) -> (list str)
+  (if (fx>= b1 256)
+    fails
+    (let* ((raw (make-pair-8 b0 b1))
+           (tbl (toml/toml-table (list (cons raw (toml/toml-str raw)))))
+           (got (toml/toml-format tbl))
+           (ok (if (oracle-utf8-pair? b0 b1)
+                 (equal got (res/Ok (oracle-pair-fmt b0 b1 raw)))
+                 (equal got (res/Err "toml: invalid UTF-8 in string")))))
+      (if ok
+        (check-pair-b1 b0 (fx+ b1 1) fails)
+        (cons (cat "65536-pair fmt mismatch at b0=" (str b0) " b1=" (str b1)) fails)))))
+
+;; Outer loop across b0 in 0..255 for the 65,536-pair carry-free SWAR oracle.
+(def- check-pair-b0 ((b0 i64) (fails (list str))) -> (list str)
+  (if (or (fx>= b0 256) (pairp fails))
+    fails
+    (check-pair-b0 (fx+ b0 1) (check-pair-b1 b0 0 fails))))
+
+;; Tests production toml-parse on 4,096 carry-boundary pairs (b0 in critical set x b1 in 0..255).
+(def- check-parse-pair-b1 ((b0 i64) (b1 i64) (fails (list str))) -> (list str)
+  (if (or (fx>= b1 256) (pairp fails))
+    fails
+    (let* ((raw (make-pair-8 b0 b1))
+           (doc (cat "a = \"" raw "\"\n"))
+           (got (toml/toml-parse doc))
+           (valid-u8? (oracle-utf8-pair? b0 b1))
+           (ok
+             (cond
+               ((and (fx= b0 13) (not (fx= b1 10)))
+                (equal got (res/Err "toml: bare carriage return is not allowed")))
+               ((not valid-u8?)
+                (equal got (res/Err "toml: invalid UTF-8 sequence")))
+               ((or (fx= b0 13) (fx= b1 13))
+                (if (and (fx= b0 13) (fx= b1 10))
+                  (equal got (res/Err "toml: unescaped control character in basic string"))
+                  (equal got (res/Err "toml: bare carriage return is not allowed"))))
+               ((or (and (fx< b0 32) (not (fx= b0 9))) (fx= b0 127))
+                (equal got (res/Err "toml: unescaped control character in basic string")))
+               ((fx= b0 34)
+                (if (fx= b1 35)
+                  (equal got (res/Ok (toml/toml-table (list (cons "a" (toml/toml-str ""))))))
+                  (match got ((res/Err _) t) ((res/Ok _) nil))))
+               ((fx= b0 92)
+                (match got ((res/Err _) t) ((res/Ok _) (or (fx= b1 34) (fx= b1 92) (fx= b1 110) (fx= b1 116) (fx= b1 114) (fx= b1 98) (fx= b1 102) (fx= b1 117)))))
+               ((or (and (fx< b1 32) (not (fx= b1 9))) (fx= b1 127))
+                (equal got (res/Err "toml: unescaped control character in basic string")))
+               ((or (fx= b1 34) (fx= b1 92))
+                (match got ((res/Err _) t) ((res/Ok _) nil)))
+               (t (equal got (res/Ok (toml/toml-table (list (cons "a" (toml/toml-str raw))))))))))
+      (if ok
+        (check-parse-pair-b1 b0 (fx+ b1 1) fails)
+        (cons (cat "parse-pair mismatch at b0=" (str b0) " b1=" (str b1)) fails)))))
+
+;; Iterates critical b0 values for the 4,096-pair parse carry oracle.
+(def- check-parse-pairs ((bs (list i64)) (fails (list str))) -> (list str)
+  (if (or (null bs) (pairp fails)) fails (check-parse-pairs (cdr bs) (check-parse-pair-b1 (car bs) 0 fails))))
+
+;; Tests all 65,536 pairs through toml-format and 4,096 carry-boundary pairs through toml-parse.
+(def- test-swar-65536 ((fails (list str))) -> (list str)
+  (let* ((f1 (check-pair-b0 0 fails))
+         (crit (list 0 9 10 13 31 32 34 92 126 127 128 194 223 224 240 255)))
+    (check-parse-pairs crit f1)))
+
+;; Places byte b at offset pos inside a total-len string of 'a' bytes.
+(def- put-byte-at ((total-len i64) (pos i64) (b i64)) -> str
+  (cat (rep "a" pos) (bytes-byte b) (rep "a" (fx- (fx- total-len pos) 1))))
+
+;; Verifies one byte b at offset pos inside length n across toml-format + round-trip toml-parse + comments/literals.
+(def- check-lane-one ((n i64) (pos i64) (b i64) (fails (list str))) -> (list str)
+  (let* ((sv (put-byte-at n pos b))
+         (tbl (toml/toml-table (list (cons sv (toml/toml-str sv)))))
+         (fr (toml/toml-format tbl))
+         (ok-fmt
+           (if (fx>= b 128)
+             (equal fr (res/Err "toml: invalid UTF-8 in string"))
+             (match fr
+               ((res/Err _) nil)
+               ((res/Ok txt)
+                (match (toml/toml-parse txt)
+                  ((res/Ok dec) (toml/toml-equal? tbl dec))
+                  ((res/Err _) nil))))))
+         (cmt-res (toml/toml-parse (cat "# " sv "\nk = 1\n")))
+         (ok-cmt
+           (cond
+             ((fx>= b 128) (equal cmt-res (res/Err "toml: invalid UTF-8 sequence")))
+             ((fx= b 13)
+              (if (fx= pos (fx- n 1))
+                (match cmt-res ((res/Ok _) t) ((res/Err _) nil))
+                (equal cmt-res (res/Err "toml: bare carriage return is not allowed"))))
+             ((fx= b 10)
+              (if (fx= pos (fx- n 1))
+                (match cmt-res ((res/Ok _) t) ((res/Err _) nil))
+                (match cmt-res ((res/Err _) t) ((res/Ok _) nil))))
+             ((or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))
+              (equal cmt-res (res/Err "toml: invalid control character in comment")))
+             (t (match cmt-res ((res/Ok _) t) ((res/Err _) nil)))))
+         (lit-res (toml/toml-parse (cat "k = '" sv "'\n")))
+         (ok-lit
+           (cond
+             ((fx>= b 128) (equal lit-res (res/Err "toml: invalid UTF-8 sequence")))
+             ((fx= b 13) (equal lit-res (res/Err "toml: bare carriage return is not allowed")))
+             ((fx= b 39) (match lit-res ((res/Err _) t) ((res/Ok _) nil)))
+             ((or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))
+              (equal lit-res (res/Err "toml: invalid control character in literal string")))
+             (t (equal lit-res (res/Ok (toml/toml-table (list (cons "k" (toml/toml-str sv))))))))))
+    (->> fails
+      (ck (cat "lane-fmt n=" (str n) " pos=" (str pos) " b=" (str b)) ok-fmt)
+      (ck (cat "lane-cmt n=" (str n) " pos=" (str pos) " b=" (str b)) ok-cmt)
+      (ck (cat "lane-lit n=" (str n) " pos=" (str pos) " b=" (str b)) ok-lit))))
+
+;; Sweeps every critical byte across all positions 0..(n-1) for length n.
+(def- check-lane-pos ((n i64) (pos i64) (bs (list i64)) (fails (list str))) -> (list str)
+  (cond
+    ((or (fx>= pos n) (pairp fails)) fails)
+    ((null bs) (check-lane-pos n (fx+ pos 1) (list 0 9 10 13 31 32 34 39 45 48 57 65 90 92 95 96 97 122 126 127 128 255) fails))
+    (t (check-lane-pos n pos (cdr bs) (check-lane-one n pos (car bs) fails)))))
+
+;; Tests all 8 SWAR lanes (0..7), 4B paths (len 4..7), overlapping 8..16B, 17..25B, and 64..66B clean-lf paths.
+(def- test-swar-lanes-and-4b ((fails (list str))) -> (list str)
+  (let* ((bs (list 0 9 10 13 31 32 34 39 45 48 57 65 90 92 95 96 97 122 126 127 128 255))
+         (f1 (check-lane-pos 4 0 bs fails))
+         (f2 (check-lane-pos 5 0 bs f1))
+         (f3 (check-lane-pos 6 0 bs f2))
+         (f4 (check-lane-pos 7 0 bs f3))
+         (f5 (check-lane-pos 8 0 bs f4))
+         (f6 (check-lane-pos 15 0 bs f5))
+         (f7 (check-lane-pos 16 0 bs f6))
+         (f8 (check-lane-pos 17 0 bs f7))
+         (f9 (check-lane-one 65 63 9 (check-lane-one 65 63 127 (check-lane-one 65 64 127 (check-lane-one 65 0 9 f8))))))
+    f9))
+
+;; Verifies zero-idiv datetime formatting, leap-year calendar validation, and nanosecond trimming.
+(def- test-datetime-zero-idiv ((fails (list str))) -> (list str)
+  (let* ((d-ok (list
+                 (cons (toml/toml-local-date 0 2 29) "0000-02-29")
+                 (cons (toml/toml-local-date 1996 2 29) "1996-02-29")
+                 (cons (toml/toml-local-date 2000 2 29) "2000-02-29")
+                 (cons (toml/toml-local-date 2024 2 29) "2024-02-29")
+                 (cons (toml/toml-local-date 2400 2 29) "2400-02-29")
+                 (cons (toml/toml-local-date 9999 12 31) "9999-12-31")
+                 (cons (toml/toml-local-time 0 0 0 0) "00:00:00")
+                 (cons (toml/toml-local-time 23 59 59 1) "23:59:59.000000001")
+                 (cons (toml/toml-local-time 1 2 3 10) "01:02:03.00000001")
+                 (cons (toml/toml-local-time 4 5 6 100) "04:05:06.0000001")
+                 (cons (toml/toml-local-time 7 8 9 1000) "07:08:09.000001")
+                 (cons (toml/toml-local-time 10 11 12 50000000) "10:11:12.05")
+                 (cons (toml/toml-local-time 10 11 12 500000000) "10:11:12.5")
+                 (cons (toml/toml-local-time 10 11 12 123000000) "10:11:12.123")
+                 (cons (toml/toml-local-time 10 11 12 123400000) "10:11:12.1234")
+                 (cons (toml/toml-local-time 10 11 12 123456000) "10:11:12.123456")
+                 (cons (toml/toml-local-time 10 11 12 123456789) "10:11:12.123456789")
+                 (cons (toml/toml-local-time 10 11 12 999999999) "10:11:12.999999999")
+                 (cons (toml/toml-local-time 10 11 12 100000001) "10:11:12.100000001")
+                 (cons (toml/toml-offset-datetime 2026 6 15 14 32 9 125000000 'z 0) "2026-06-15T14:32:09.125Z")
+                 (cons (toml/toml-offset-datetime 2026 12 25 21 46 49 0 'neg 480) "2026-12-25T21:46:49-08:00")
+                 (cons (toml/toml-offset-datetime 2026 1 1 0 0 0 900000090 'pos 330) "2026-01-01T00:00:00.90000009+05:30")
+                 (cons (toml/toml-offset-datetime 2026 1 1 0 0 0 0 'pos 1439) "2026-01-01T00:00:00+23:59")
+                 (cons (toml/toml-local-datetime 2026 2 28 12 34 56 70000000) "2026-02-28T12:34:56.07")))
+         (f1 (check-dt-list d-ok fails))
+         (d-bad (list
+                  (toml/toml-local-date 1900 2 29)
+                  (toml/toml-local-date 2023 2 29)
+                  (toml/toml-local-date 2100 2 29)
+                  (toml/toml-local-date 2026 4 31)
+                  (toml/toml-local-date 2026 0 10)
+                  (toml/toml-local-date 2026 13 1)
+                  (toml/toml-offset-datetime 2026 1 1 0 0 0 0 'pos 1440)
+                  (toml/toml-local-time 24 0 0 0)
+                  (toml/toml-local-time 0 0 0 1000000000))))
+    (check-dt-bad-list d-bad f1)))
+
+;; Checks each (TomlDateTime . expected-str) pair for validity, exact format, and parse round trip.
+(def- check-dt-list ((xs (list (pair toml/TomlDateTime str))) (fails (list str))) -> (list str)
+  (if (null xs) fails
+    (let* ((p (car xs)) (dt (car p)) (want (cdr p))
+           (got (toml/toml-datetime-format dt))
+           (rt (toml/toml-parse (cat "t = " got "\n")))
+           (ok (and (toml/toml-datetime-valid? dt)
+                    (equal got want)
+                    (match rt
+                      ((res/Ok v) (toml/toml-equal? v (toml/toml-table (list (cons "t" (toml/toml-datetime dt))))))
+                      ((res/Err _) nil)))))
+      (check-dt-list (cdr xs) (ck (cat "dt-ok " want) ok fails)))))
+
+;; Checks each invalid TomlDateTime is rejected by both toml-datetime-valid? and toml-format.
+(def- check-dt-bad-list ((xs (list toml/TomlDateTime)) (fails (list str))) -> (list str)
+  (if (null xs) fails
+    (let* ((dt (car xs))
+           (ok (and (not (toml/toml-datetime-valid? dt))
+                    (equal (toml/toml-format (toml/toml-table (list (cons "t" (toml/toml-datetime dt)))))
+                           (res/Err "toml: invalid datetime in value")))))
+      (check-dt-bad-list (cdr xs) (ck "dt-bad" ok fails)))))
+
+;; Builds a table with m keys "k_0".."k_{m-1}" (in forward order when rev? is nil, reversed otherwise).
+(def- make-n-kvs ((i i64) (m i64) (acc (list (pair str toml/TomlVal)))) -> (list (pair str toml/TomlVal))
+  (if (fx>= i m) acc
+    (make-n-kvs (fx+ i 1) m (cons (cons (cat "k_" (str i)) (toml/toml-int i)) acc))))
+
+;; Tests Bloom-filtered small/large table equality, duplicate rejection, and hash-collision keys.
+(def- test-equal-and-bloom ((fails (list str))) -> (list str)
+  (let* ((k24 (make-n-kvs 0 24 nil))
+         (k25 (make-n-kvs 0 25 nil))
+         (k25-val-diff (make-n-kvs 1 25 (list (cons "k_0" (toml/toml-int 999)))))
+         (k30 (make-n-kvs 0 30 nil))
+         (k40 (make-n-kvs 0 40 nil))
+         (dup20 (cons (cons "k_0" (toml/toml-int 99)) (make-n-kvs 0 20 nil)))
+         (dup30 (cons (cons "k_0" (toml/toml-int 99)) (make-n-kvs 0 30 nil)))
+         (dup30-same-len (cons (cons "k_0" (toml/toml-int 99)) (make-n-kvs 0 29 nil)))
+         ;; Same length (4), same byte 0 ('a'), same last byte ('z') -> guaranteed Bloom bit collision!
+         (col-a (toml/toml-table (list (cons "abcz" (toml/toml-int 1)) (cons "adez" (toml/toml-int 2))
+                                       (cons "afgz" (toml/toml-int 3)) (cons "ahiz" (toml/toml-int 4)))))
+         (col-b (toml/toml-table (list (cons "ahiz" (toml/toml-int 4)) (cons "abcz" (toml/toml-int 1))
+                                       (cons "afgz" (toml/toml-int 3)) (cons "adez" (toml/toml-int 2)))))
+         (col-dup (toml/toml-table (list (cons "abcz" (toml/toml-int 1)) (cons "adez" (toml/toml-int 2))
+                                         (cons "abcz" (toml/toml-int 1))))))
+    (->> fails
+      (ck "eq 24 same-order" (toml/toml-equal? (toml/toml-table k24) (toml/toml-table k24)))
+      (ck "eq 24 reordered" (toml/toml-equal? (toml/toml-table k24) (toml/toml-table (reverse k24))))
+      (ck "eq 25 same-order" (toml/toml-equal? (toml/toml-table k25) (toml/toml-table k25)))
+      (ck "eq 25 reordered" (toml/toml-equal? (toml/toml-table k25) (toml/toml-table (reverse k25))))
+      (ck "eq 25 value mismatch" (not (toml/toml-equal? (toml/toml-table k25) (toml/toml-table k25-val-diff))))
+      (ck "eq 25 value mismatch reordered" (not (toml/toml-equal? (toml/toml-table k25) (toml/toml-table (reverse k25-val-diff)))))
+      (ck "eq 30 right-only dup false" (not (toml/toml-equal? (toml/toml-table k30) (toml/toml-table dup30-same-len))))
+      (ck "eq 30 left-only dup false" (not (toml/toml-equal? (toml/toml-table dup30-same-len) (toml/toml-table k30))))
+      (ck "eq 40 same-order" (toml/toml-equal? (toml/toml-table k40) (toml/toml-table k40)))
+      (ck "eq 40 reordered" (toml/toml-equal? (toml/toml-table k40) (toml/toml-table (reverse k40))))
+      (ck "eq dup20 self false" (not (toml/toml-equal? (toml/toml-table dup20) (toml/toml-table dup20))))
+      (ck "eq dup30 self false" (not (toml/toml-equal? (toml/toml-table dup30) (toml/toml-table dup30))))
+      (ck "eq bloom-collision distinct" (toml/toml-equal? col-a col-b))
+      (ck "eq bloom-collision dup false" (not (toml/toml-equal? col-dup col-dup)))
+      (ck "fmt bloom-collision ok" (match (toml/toml-format col-a) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck "fmt bloom-collision dup err" (equal (toml/toml-format col-dup) (res/Err "toml: duplicate key in table")))
+      (ck "fmt dup20 err" (equal (toml/toml-format (toml/toml-table dup20)) (res/Err "toml: duplicate key in table")))
+      (ck "fmt dup30 err" (equal (toml/toml-format (toml/toml-table dup30)) (res/Err "toml: duplicate key in table"))))))
+
+;; Builds a list of n integer TomlVals iteratively for early-budget rejection tests.
+(def- make-int-arr ((n i64) (acc (list toml/TomlVal))) -> (list toml/TomlVal)
+  (if (fx<= n 0) acc (make-int-arr (fx- n 1) (cons (toml/toml-int n) acc))))
+
+;; Builds a list of n single-key table TomlVals iteratively for early-budget AOT rejection tests.
+(def- make-tbl-arr ((n i64) (acc (list toml/TomlVal))) -> (list toml/TomlVal)
+  (if (fx<= n 0) acc
+    (make-tbl-arr (fx- n 1) (cons (toml/toml-table (list (cons "x" (toml/toml-int n)))) acc))))
+
+;; Tests format error codes 1..5, opener/UTF-8/size/early-budget precedences, and depth limit.
+;; Note: error code 6 (expected table in AOT) is defensive and unreachable via well-typed TomlVal behind all-tables?.
+(def- test-format-errors-and-precedence ((fails (list str))) -> (list str)
+  (let* ((bad-u8 (cat "ok" (bytes-byte 255)))
+         (bad-dt (toml/toml-local-date 2023 2 29))
+         (sub-before-bad (toml/toml-table (list (cons "sub" (toml/toml-table (list (cons "x" (toml/toml-int 1)))))
+                                                (cons "k" (toml/toml-str bad-u8)))))
+         (bad-pre (toml/toml-table (list (cons bad-u8 (toml/toml-table (list (cons "leaf" (toml/toml-table (list (cons "x" (toml/toml-int 1)))))))))))
+         (a-bad-pre (toml/toml-table (list (cons "a" (toml/toml-int 1))
+                                           (cons bad-u8 (toml/toml-table (list (cons "leaf" (toml/toml-table (list (cons "x" (toml/toml-int 1)))))))))))
+         (bad-pre-aot (toml/toml-table (list (cons bad-u8 (toml/toml-table (list (cons "leaf" (toml/toml-array (list (toml/toml-table (list (cons "x" (toml/toml-int 1)))))))))))))
+         (a-bad-pre-aot (toml/toml-table (list (cons "a" (toml/toml-int 1))
+                                               (cons bad-u8 (toml/toml-table (list (cons "leaf" (toml/toml-array (list (toml/toml-table (list (cons "x" (toml/toml-int 1)))))))))))))
+         (seg2-bad-pre (toml/toml-table (list (cons "ok" (toml/toml-table (list (cons bad-u8 (toml/toml-table (list (cons "leaf" (toml/toml-table (list (cons "x" (toml/toml-int 1))))))))))))))
+         (early-big-arr (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "big" (toml/toml-array (make-int-arr 50000 nil))))))
+         (early-big-aot (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "big" (toml/toml-array (make-tbl-arr 5000 nil))))))
+         (deep-err-v (toml/toml-table (list (cons "d" (make-deep-arr 1025 (toml/toml-int 1))))))
+         (one-char-pre (toml/toml-table (list (cons "a" (toml/toml-table (list (cons "b" (toml/toml-table (list (cons "c" (toml/toml-int 1)))))))))))
+         (empty-key-pre (toml/toml-table (list (cons "" (toml/toml-table (list (cons "x" (toml/toml-int 1))))))))
+         (sub-dup (toml/toml-table (list (cons "s" (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "a" (toml/toml-int 2))))))))
+         (aot-dup (toml/toml-table (list (cons "p" (toml/toml-array (list (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "a" (toml/toml-int 2))))))))))
+         (in-arr-dup (toml/toml-table (list (cons "a" (toml/toml-array (list (toml/toml-int 1) (toml/toml-table (list (cons "x" (toml/toml-int 1)) (cons "x" (toml/toml-int 2)))))))))))
+    (->> fails
+      (ck "fmt root not table" (equal (toml/toml-format (toml/toml-int 1)) (res/Err "toml: root value must be a table")))
+      (ck "fmt empty ok" (equal (toml/toml-format (toml/toml-empty-table)) (res/Ok "")))
+      (ck "fmt size=0 err" (equal (toml/toml-format-opts (toml/toml-table (list (cons "a" (toml/toml-int 1)))) 0)
+                                  (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt size=1 err" (equal (toml/toml-format-opts (toml/toml-table (list (cons "a" (toml/toml-int 1)))) 1)
+                                  (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt size=4 err" (equal (toml/toml-format-opts (toml/toml-table (list (cons "a" (toml/toml-int 1)))) 4)
+                                  (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt size=5 err" (equal (toml/toml-format-opts (toml/toml-table (list (cons "a" (toml/toml-int 1)))) 5)
+                                  (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt size=6 ok" (equal (toml/toml-format-opts (toml/toml-table (list (cons "a" (toml/toml-int 1)))) 6)
+                                 (res/Ok "a = 1\n")))
+      (ck "fmt utf8 beats size" (equal (toml/toml-format-opts (toml/toml-table (list (cons "a" (toml/toml-str bad-u8)))) 5)
+                                       (res/Err "toml: invalid UTF-8 in string")))
+      (ck "fmt esc-utf8 beats size" (equal (toml/toml-format-opts (toml/toml-table (list (cons "a" (toml/toml-str (cat "\n" bad-u8))))) 6)
+                                           (res/Err "toml: invalid UTF-8 in string")))
+      (ck "fmt dt beats size" (equal (toml/toml-format-opts (toml/toml-table (list (cons "a" (toml/toml-datetime bad-dt)))) 5)
+                                     (res/Err "toml: invalid datetime in value")))
+      (ck "fmt sub-before-bad-direct" (equal (toml/toml-format sub-before-bad) (res/Err "toml: invalid UTF-8 in string")))
+      (ck "fmt bad-prefix utf8" (equal (toml/toml-format bad-pre) (res/Err "toml: invalid UTF-8 in string")))
+      (ck "fmt bad-prefix cap=0 size" (equal (toml/toml-format-opts bad-pre 0) (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt bad-prefix cap=1 utf8" (equal (toml/toml-format-opts bad-pre 1) (res/Err "toml: invalid UTF-8 in string")))
+      (ck "fmt bad-prefix cap=4 utf8" (equal (toml/toml-format-opts bad-pre 4) (res/Err "toml: invalid UTF-8 in string")))
+      (ck "fmt a+bad-prefix cap=6 size" (equal (toml/toml-format-opts a-bad-pre 6) (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt a+bad-prefix cap=7 size" (equal (toml/toml-format-opts a-bad-pre 7) (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt a+bad-prefix cap=8 utf8" (equal (toml/toml-format-opts a-bad-pre 8) (res/Err "toml: invalid UTF-8 in string")))
+      (ck "fmt bad-prefix-aot cap=0 size" (equal (toml/toml-format-opts bad-pre-aot 0) (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt bad-prefix-aot cap=1 size" (equal (toml/toml-format-opts bad-pre-aot 1) (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt bad-prefix-aot cap=2 utf8" (equal (toml/toml-format-opts bad-pre-aot 2) (res/Err "toml: invalid UTF-8 in string")))
+      (ck "fmt a+bad-prefix-aot cap=7 size" (equal (toml/toml-format-opts a-bad-pre-aot 7) (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt a+bad-prefix-aot cap=8 size" (equal (toml/toml-format-opts a-bad-pre-aot 8) (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt a+bad-prefix-aot cap=9 utf8" (equal (toml/toml-format-opts a-bad-pre-aot 9) (res/Err "toml: invalid UTF-8 in string")))
+      (ck "fmt seg2-bad-prefix cap=3 size" (equal (toml/toml-format-opts seg2-bad-pre 3) (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt seg2-bad-prefix cap=4 utf8" (equal (toml/toml-format-opts seg2-bad-pre 4) (res/Err "toml: invalid UTF-8 in string")))
+      (ck "fmt early-budget large array" (equal (toml/toml-format-opts early-big-arr 1) (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt early-budget large aot" (equal (toml/toml-format-opts early-big-aot 1) (res/Err "toml: formatted output exceeds size limit")))
+      (ck "fmt depth=1025 err code 4" (equal (toml/toml-format deep-err-v) (res/Err "toml: formatting exceeds max depth")))
+      (ck "fmt 1-char prefix ok" (equal (toml/toml-format one-char-pre) (res/Ok "[a.b]\nc = 1\n")))
+      (ck "fmt empty-key prefix ok" (equal (toml/toml-format empty-key-pre) (res/Ok "[\"\"]\nx = 1\n")))
+      (ck "fmt subtable dup" (equal (toml/toml-format sub-dup) (res/Err "toml: duplicate key in table")))
+      (ck "fmt aot dup" (equal (toml/toml-format aot-dup) (res/Err "toml: duplicate key in table")))
+      (ck "fmt inline-table dup" (equal (toml/toml-format in-arr-dup) (res/Err "toml: duplicate key in table"))))))
+
+;; Round-trips one valid UTF-8 value under ASCII key k through toml-format -> toml-parse -> toml-equal?.
+(def- check-u8-rt ((label str) (k str) (val str) (fails (list str))) -> (list str)
+  (let* ((tbl (toml/toml-table (list (cons k (toml/toml-str val)))))
+         (ok (match (toml/toml-format tbl)
+               ((res/Err _) nil)
+               ((res/Ok txt)
+                (match (toml/toml-parse txt)
+                  ((res/Ok dec) (toml/toml-equal? tbl dec))
+                  ((res/Err _) nil))))))
+    (ck label ok fails)))
+
+;; Builds m repeated on-shape `[[hdr]]` tables into sb for exercising fast-shape-warm / fast-shape-aot / aot-close-state.
+(def- push-aot-items ((sb !strbuf) (hdr str) (i i64) (m i64)) -> !strbuf
+  (if (fx>= i m) sb
+    (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "[[") hdr) "]]\n"))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s1 "id = ") i) "\n"))
+           ((s3 !strbuf) (strbuf-push-str! s2 "name = \"pkg-item-0123456789\"\n"))
+           ((s4 !strbuf) (strbuf-push-str! s3 "enabled = true\n"))
+           ((s5 !strbuf) (strbuf-push-str! s4 "tags = [\"core\", \"fast\", \"toml\"]\n\n")))
+      (push-aot-items s5 hdr (fx+ i 1) m))))
+
+;; Tests cross-word 3/4-byte UTF-8 pairs (offsets 0,1,7,8) and >= 256B fast-toml-loop / one-byte-u64 / two-byte-u64 / AOT fast-close.
+(def- test-cross-word-and-fast-path ((fails (list str))) -> (list str)
+  (let* ((u3 (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+         (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         ;; >= 256B clean-LF document exercising fast-toml-loop, one-byte-u64 (''' and #), two-byte-u64 (' and """), and AOT fast-close.
+         ((sb0 !strbuf) (strbuf-new 2048))
+         ((sb1 !strbuf)
+          (strbuf-push-str! sb0
+            (cat "# long clean comment crossing multiple 16-byte SWAR words 0123456789abcdef0123456789\n"
+                 "lit_long = 'abcdefghijklmnopqrstuvwxyz0123456789-literal-across-16b-words'\n"
+                 "ml_lit = '''\nfirst line 'single' and ''double'' quotes across 16b SWAR words 0123456789abcdef\nsecond line end'''\n"
+                 "ml_basic = \"\"\"\nline1 \"q\" and \"\"qq\"\" plus \\\"esc\\\" and \\\\slash across 16b SWAR words 0123456789\nline2\"\"\"\n"
+                 "flag_t = true\nflag_f = false\npi_approx = 3.1415\n\n")))
+         ((sb2 !strbuf) (push-aot-items sb1 "items" 0 10))
+         ((sb3 !strbuf) (strbuf-push-str! sb2 "[tail]\nstatus = \"done\"\ncount = 10\n\n"))
+         ((sb4 !strbuf) (push-aot-items sb3 "more" 0 8))
+         (big-doc (strbuf-to-str sb4))
+         (parsed (toml/toml-parse big-doc))
+         (big-ok
+           (match parsed
+             ((res/Err _) nil)
+             ((res/Ok v)
+              (let ((items-ok (match (toml/toml-get-array v "items") ((res/Some xs) (fx= (len xs) 10)) ((res/None) nil)))
+                    (more-ok (match (toml/toml-get-array v "more") ((res/Some xs) (fx= (len xs) 8)) ((res/None) nil)))
+                    (tail-ok (match (toml/toml-get-path v (list "tail" "status")) ((res/Some (toml/TStr s)) (equal s "done")) (_ nil)))
+                    (rt-ok (match (toml/toml-format v)
+                             ((res/Err _) nil)
+                             ((res/Ok out)
+                              (match (toml/toml-parse out)
+                                ((res/Ok v2) (toml/toml-equal? v v2))
+                                ((res/Err _) nil))))))
+                (and (fx>= (len big-doc) 256) items-ok more-ok tail-ok rt-ok))))))
+    (->> fails
+      (check-u8-rt "xword u3 off=0" "key_u3_0" (cat u3 "abcdefghij"))
+      (check-u8-rt "xword u3 off=1" "key_u3_1" (cat "a" u3 "bcdefghij"))
+      (check-u8-rt "xword u3 off=7" "key_u3_7" (cat "abcdefg" u3 "hijklm"))
+      (check-u8-rt "xword u3 off=8" "key_u3_8" (cat "abcdefgh" u3 "ijklm"))
+      (check-u8-rt "xword u4 off=0" "key_u4_0" (cat u4 "abcdefghij"))
+      (check-u8-rt "xword u4 off=1" "key_u4_1" (cat "a" u4 "bcdefghij"))
+      (check-u8-rt "xword u4 off=7" "key_u4_7" (cat "abcdefg" u4 "hijklm"))
+      (check-u8-rt "xword u4 off=8" "key_u4_8" (cat "abcdefgh" u4 "ijklm"))
+      (ck "fast-toml-loop >=256B one/two-byte-u64 + AOT fast-close" big-ok))))
+
+;; Builds a depth-d nested array `[[[...0...]]]` iteratively.
+(def- make-deep-arr ((d i64) (v toml/TomlVal)) -> toml/TomlVal
+  (if (fx<= d 0) v (make-deep-arr (fx- d 1) (toml/toml-array (list v)))))
+
+;; Tests O(1) Wasm32 stack safety on 5,000-tab input (no mutual tail-call cycle) and depth-200 nested arrays.
+(def- test-wasm-stack-safety ((fails (list str))) -> (list str)
+  (let* ((tabs-doc (cat "k = \"" (rep "abcdefg\t" 5000) "\"\n"))
+         (tp (toml/toml-parse tabs-doc))
+         (deep-v (toml/toml-table (list (cons "d" (make-deep-arr 200 (toml/toml-int 7))))))
+         (df (toml/toml-format deep-v))
+         (dp (match df
+               ((res/Ok txt) (toml/toml-parse-opts txt (toml/make-tomlopts 256 10000 1048576)))
+               ((res/Err e) (res/Err e)))))
+    (->> fails
+      (ck "5000-tab clean-lf O(1) stack" (match tp ((res/Ok _) t) ((res/Err _) nil)))
+      (ck "depth-200 format+parse+equal O(1) stack"
+          (match dp ((res/Ok v) (toml/toml-equal? deep-v v)) ((res/Err _) nil))))))
+
+;; Appends one parse result (canonical Ok via toml-format or exact Err string) onto sb for SHA-256 parity.
+(def- record-parse-case ((sb !strbuf) (src str) (opts toml/TomlOpts)) -> !strbuf
+  (match (toml/toml-parse-opts src opts)
+    ((res/Ok v)
+     (match (toml/toml-format v)
+       ((res/Ok out) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "OK:") out) 10))
+       ((res/Err fe) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "FERR:") fe) 10))))
+    ((res/Err e) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "ERR:") e) 10))))
+
+;; Generates 1,200 diverse deterministic parse+format cases (valid + malformed + caps + edges) and records into sb.
+(def- run-diff-cases ((sb !strbuf) (i i64) (n i64) (opts toml/TomlOpts)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((k (fxmod i 24))
+           (src
+             (case k
+               (0 (cat "k" (str i) " = " (str (fx- i 500)) "\n"))
+               (1 (cat "s = \"hello-" (str i) "\\n\\t\\\"q\\\"\\\\end\"\n"))
+               (2 (cat "l = 'raw-literal-" (str i) "-path'\n"))
+               (3 (cat "m = \"\"\"\nline1-" (str i) "\nline2\\\"x\\\"\"\"\"\n"))
+               (4 (cat "ml = '''\nraw1-" (str i) "\nraw2'''\n"))
+               (5 (cat "h = 0x" (str (fx+ 10 (fxmod i 89))) "_" (str (fx+ 10 (fxmod (fx* i 7) 89))) "\n"))
+               (6 (cat "o = 0o" (str (fx+ 10 (fxmod i 67))) "\nb = 0b1010_0101\n"))
+               (7 (cat "f = " (str (fx- (fxmod i 99) 50)) "." (str (fx+ 1 (fxmod (fx* i 13) 999))) "\n"))
+               (8 (cat "e = " (str (fx+ 1 (fxmod i 9))) "e" (str (fx- (fxmod i 7) 3)) "\n"))
+               (9 (cat "d = 202" (str (fxmod i 10)) "-0" (str (fx+ 1 (fxmod i 9))) "-" (str (fx+ 10 (fxmod i 18)))
+                       "T" (str (fx+ 10 (fxmod i 13))) ":" (str (fx+ 10 (fxmod i 49))) ":" (str (fx+ 10 (fxmod i 49)))
+                       "." (str (fx+ 100 (fxmod (fx* i 17) 899))) "Z\n"))
+               (10 (cat "t = " (str (fx+ 10 (fxmod i 13))) ":" (str (fx+ 10 (fxmod i 49))) ":" (str (fx+ 10 (fxmod i 49)))
+                        "\nd = 2024-02-29\n"))
+               (11 (cat "arr = [" (str i) ", " (str (fx+ i 1)) ", \"" (str i) "\", true, false]\n"))
+               (12 (cat "it = { a = " (str i) ", b = \"v" (str i) "\", c = 1.25, d = false }\n"))
+               (13 (cat "a.b.c = " (str i) "\na.b.d = \"x\"\n"))
+               (14 (cat "[sec_" (str i) "]\nx = " (str i) "\n[sec_" (str i) ".sub]\ny = true\n"))
+               (15 (cat "[[items]]\nid = " (str i) "\n[[items]]\nid = " (str (fx+ i 1)) "\n"))
+               (16 (cat "# comment " (str i) "\r\na = \"crlf-" (str i) "\"\r\nb = " (str i) "\r\n"))
+               (17 (cat "u = \"\\u00" (if (fx= (fxand i 1) 0) "41" "7A") "caf\\u00E9\"\n"))
+               (18 (cat "bad_num = 0" (str (fx+ 1 (fxmod i 9))) "\n"))
+               (19 (cat "bad_date = 1900-02-29\n"))
+               (20 (cat "dup = 1\ndup = " (str i) "\n"))
+               (21 (cat "bad_esc = \"\\q" (str i) "\"\n"))
+               (22 (cat "bad_cr = \"x\"\r\na = 1\r"))
+               (else (cat "bad_it = { a = 1, }\n")))))
+      (run-diff-cases (record-parse-case sb src opts) (fx+ i 1) n opts))))
+
+;; Runs 1,200 differential parse+format cases and verifies exact SHA-256 parity vs baseline 7ce9cdda556.
+(def- test-differential-1200 ((fails (list str))) -> (list str)
+  (let* ((opts (toml/make-tomlopts 32 5000 65536))
+         ((sb !strbuf) (run-diff-cases (strbuf-new 65536) 0 1200 opts))
+         (got-hex (to-hex (sha256 (strbuf-to-str sb))))
+         (want-hex "9d9e72379628a034d3c71545c267077a677e025af1078299a2cad09ee2664db4"))
+    (ck (cat "diff-1200 sha256 mismatch got=" got-hex) (equal got-hex want-hex) fails)))
+
+;; Direct-call bounds tests for exported toml_lex wide-read helpers (negative, reversed, oversized spans must never trap).
+(def- test-toml-lex-bounds ((fails (list str))) -> (list str)
+  (let* ((s "abcdef12")
+         (sv (vec-make 120 ""))
+         (ok-lit
+           (and (bind (o _e _p) (tlex/parse-lit-clean s -1 8) (not o))
+                (bind (o _e _p) (tlex/parse-lit-clean s 5 2) (not o))
+                (bind (o _e _p) (tlex/parse-lit-clean "'ok'" 0 999) o)))
+         (ok-ml-lit
+           (and (bind (o _e _p) (tlex/parse-ml-lit-clean s -1 8) (not o))
+                (bind (o _e _p) (tlex/parse-ml-lit-clean s 5 2) (not o))
+                (bind (o _e _p) (tlex/parse-ml-lit-clean "'''ok'''" 0 999) o)))
+         (ok-ml-bas
+           (and (bind (o _e _p) (tlex/parse-ml-basic-str s -1 8 2) (not o))
+                (bind (o _e _p) (tlex/parse-ml-basic-str s 5 2 2) (not o))
+                (bind (o _e _p) (tlex/parse-ml-basic-str "\"\"\"ok\"\"\"" 0 999 2) o)))
+         (ok-bare
+           (and (bind (j _k _sl _ins) (tlex/scan-bare-borrow s -1 8 sv) (fx= j -1))
+                (bind (j _k _sl _ins) (tlex/scan-bare-borrow s 5 2 sv) (fx= j -1))
+                (bind (j k _sl _ins) (tlex/scan-bare-borrow "abc = 1" 0 999 sv) (and (fx= j 3) (equal k "abc")))))
+         (ok-keq
+           (and (bind (j _k _sl _ins) (tlex/scan-key-eq s -1 8 sv) (fx= j -1))
+                (bind (j _k _sl _ins) (tlex/scan-key-eq s 5 2 sv) (fx= j -1))
+                (bind (j k _sl _ins) (tlex/scan-key-eq "abc = 1" 0 999 sv) (and (fx= j 6) (equal k "abc")))))
+         (ok-seq
+           (and (not (tlex/slice-eq-fast? s -1 4 "abcd" 4))
+                (not (tlex/slice-eq-fast? s 5 2 "abc" 3))
+                (not (tlex/slice-eq-fast? s 0 999 "abcdef12" 8))
+                (not (tlex/slice-eq-fast? s 0 8 "abc" 8))
+                (tlex/slice-eq-fast? s 0 0 "" 0)
+                (tlex/slice-eq-fast? s 0 8 "abcdef12" 8)))
+         (ok-h64
+           (and (fx= (tlex/hash-slice-64 s -1 4) 0)
+                (fx= (tlex/hash-slice-64 s 5 2) 0)
+                (fx= (tlex/hash-slice-64 s 0 999) 0)
+                (fx>= (tlex/hash-slice-64 s 0 8) 0)))
+         (ok-h256
+           (and (fx= (tlex/hash-slice-256 s -1 4) 0)
+                (fx= (tlex/hash-slice-256 s 5 2) 0)
+                (fx= (tlex/hash-slice-256 s 0 999) 0)
+                (fx>= (tlex/hash-slice-256 s 0 8) 0)))
+         (ok-h512
+           (and (fx= (tlex/hash-slice-512 s -1 8) 0)
+                (fx= (tlex/hash-slice-512 s 5 2) 0)
+                (fx= (tlex/hash-slice-512 s 0 999) 0)
+                (fx= (tlex/hash-slice-512 s 0 4) 0)
+                (fx>= (tlex/hash-slice-512 s 0 8) 0)))
+         (ok-other
+           (and (bind (e _nd _cl) (tlex/validate-doc-fast s -1) (equal e ""))
+                (bind (e _nd _cl) (tlex/validate-doc-fast s 999) (equal e ""))
+                (fx= (tlex/find-byte-swar s -1 999 97) 0)
+                (fx= (tlex/find-byte-swar s 5 2 97) -1)
+                (fx= (tlex/scan-basic-short s -1 999) 8)
+                (fx= (tlex/scan-basic-short s 5 2) 2)
+                (bind (e _h _ns _p) (tlex/parse-time-packed s -1 999) (fx> (len e) 0))
+                (bind (e _k _y _h _ns _p) (tlex/parse-dt-packed s -1 999) (fx> (len e) 0))
+                (bind (ok _v _ep) (tlex/parse-simple-f64-fast s -1 999 0 1 nil) (fx= ok 0))
+                (bind (p e) (tlex/skip-array-ws s -1 999) (and (fx= p 0) (equal e "")))
+                (bind (p e) (tlex/skip-array-ws s 5 2) (and (fx= p 5) (equal e "")))
+                (bind (o _e _p) (tlex/parse-basic-str s -1 999 nil) (not o))
+                (bind (o _e _p) (tlex/parse-basic-str "\"ok\"" 5 2 nil) (not o))
+                (bind (o v p) (tlex/parse-basic-str "\"ok\"" 0 999 nil) (and o (equal v "ok") (fx= p 4)))
+                (bind (o _e _p) (tlex/parse-basic-escaped s -1 2 999) (not o))
+                (bind (o _e _p) (tlex/parse-literal-str s -1 999) (not o))
+                (bind (o _e _p) (tlex/parse-ml-literal-str s -1 999) (not o))
+                (bind (o _e _p) (tlex/parse-simple-key s -1 999 nil) (not o))
+                (bind (o _k _e _p) (tlex/parse-key s -1 999 8 nil) (not o))
+                (bind (o _k _e _p) (tlex/parse-key "a.b" 5 2 8 nil) (not o))
+                (bind (o k _e p) (tlex/parse-key "a.b" 0 999 8 nil) (and o (equal k (list "a" "b")) (fx= p 3)))
+                (bind (_p e) (tlex/expect-eol s -1 999) (fx> (len e) 0))
+                (bind (p e) (tlex/expect-eol "  \n" 5 2) (and (fx= p 2) (equal e "")))
+                (bind (p e) (tlex/expect-eol "  \n" 0 999) (and (fx= p 3) (equal e "")))
+                (bind (k _e _p _hp) (tlex/parse-hdr-line s -1 999 16) (fx= k 0))
+                (bind (k _e _p _hp) (tlex/parse-hdr-line "[a]\n" 5 2 16) (fx= k 0))
+                (bind (k e p hp) (tlex/parse-hdr-line "[a]\n" 0 999 16) (and (fx= k 2) (equal e "") (fx= p 4) (equal hp (list "a"))))
+                (fx= (tlex/fast-eol s -1 999) -1)
+                (fx= (tlex/fast-eol "  \n" 5 2) 2)
+                (fx= (tlex/fast-eol "  \n" 0 999) 3)
+                (bind (e _k _y _h _ns _p) (tlex/parse-dt-packed "2026-01-02" 5 2) (fx> (len e) 0))
+                (bind (e k _y _h _ns p) (tlex/parse-dt-packed "2026-01-02" 0 999) (and (equal e "") (fx= k 0) (fx= p 10)))
+                (fx= (tlex/scan-dt-end s -1 999) 8))))
+    (->> fails
+      (ck "tlex parse-lit-clean bounds" ok-lit)
+      (ck "tlex parse-ml-lit-clean bounds" ok-ml-lit)
+      (ck "tlex parse-ml-basic-str bounds" ok-ml-bas)
+      (ck "tlex scan-bare-borrow bounds" ok-bare)
+      (ck "tlex scan-key-eq bounds" ok-keq)
+      (ck "tlex slice-eq-fast? bounds" ok-seq)
+      (ck "tlex hash-slice-64 bounds" ok-h64)
+      (ck "tlex hash-slice-256 bounds" ok-h256)
+      (ck "tlex hash-slice-512 bounds" ok-h512)
+      (ck "tlex other exported span bounds" ok-other))))
+
+;; Direct-call bounds tests (negative, reversed, oversized n=999) for exported toml_lex numeric span helpers.
+(def- test-toml-lex-num-bounds ((fails (list str))) -> (list str)
+  (let ((ok-rad
+          (and (bind (_p _a e) (tlex/scan-radix-fast "ff" -1 2 4 16 14 0 0 nil) (fx> (len e) 0))
+               (bind (_p _a e) (tlex/scan-radix-fast "ff" 5 2 4 16 14 0 0 nil) (fx> (len e) 0))
+               (bind (p a e) (tlex/scan-radix-fast "ff" 0 999 4 16 14 0 0 nil) (and (fx= p 2) (fx= a 255) (equal e "")))))
+        (ok-irad
+          (and (match (tlex/scan-int-radix-loop "123" -1 3 10 nil 0 0 nil nil) ((tlex/IntAccErr _) t) (_ nil))
+               (match (tlex/scan-int-radix-loop "123" 5 2 10 nil 0 0 nil nil) ((tlex/IntAccErr _) t) (_ nil))
+               (match (tlex/scan-int-radix-loop "123" 0 999 10 nil 0 0 nil nil)
+                 ((tlex/IntAccOk hi lo p) (and (fx= hi 0) (fx= lo 123) (fx= p 3)))
+                 (_ nil))))
+        (ok-pdec
+          (and (match (tlex/scan-plain-dec-loop "123" -1 3 nil 0 0) ((tlex/IntAccErr _) t) (_ nil))
+               (match (tlex/scan-plain-dec-loop "123" 5 2 nil 0 0)
+                 ((tlex/IntAccOk hi lo p) (and (fx= hi 0) (fx= lo 0) (fx= p 5)))
+                 (_ nil))
+               (match (tlex/scan-plain-dec-loop "123" 0 999 nil 0 0)
+                 ((tlex/IntAccOk hi lo p) (and (fx= hi 0) (fx= lo 123) (fx= p 3)))
+                 (_ nil))))
+        (ok-dseg
+          (and (bind (_p e) (tlex/scan-dec-seg-loop "1_23" -1 4 nil nil) (fx> (len e) 0))
+               (bind (_p e) (tlex/scan-dec-seg-loop "1_23" 5 2 nil nil) (fx> (len e) 0))
+               (bind (p e) (tlex/scan-dec-seg-loop "1_23" 0 999 nil nil) (and (fx= p 4) (equal e "")))))
+        (ok-strip
+          (and (equal (tlex/strip-num-fast "1_23" -1 4) "123")
+               (equal (tlex/strip-num-fast "1_23" 5 2) "")
+               (equal (tlex/strip-num-fast "1_23" 0 999) "123"))))
+    (->> fails
+      (ck "tlex scan-radix-fast bounds" ok-rad)
+      (ck "tlex scan-int-radix-loop bounds" ok-irad)
+      (ck "tlex scan-plain-dec-loop bounds" ok-pdec)
+      (ck "tlex scan-dec-seg-loop bounds" ok-dseg)
+      (ck "tlex strip-num-fast bounds" ok-strip))))
+
+;; Runs all Wave-7Y TOML tests.
+(def main () -> str
+  (let ((fails (->> nil
+                 (test-swar-65536)
+                 (test-swar-lanes-and-4b)
+                 (test-datetime-zero-idiv)
+                 (test-equal-and-bloom)
+                 (test-format-errors-and-precedence)
+                 (test-cross-word-and-fast-path)
+                 (test-wasm-stack-safety)
+                 (test-differential-1200)
+                 (test-toml-lex-bounds)
+                 (test-toml-lex-num-bounds))))
+    (if (null fails)
+      "ALL_TESTS_PASSED"
+      (error (cat "toml_wave7y_test failed: " (car fails))))))
