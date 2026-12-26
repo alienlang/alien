@@ -1527,7 +1527,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
       "tcp6_connect" "tcp_read" "tcp_write" "tcp_peer_addr" "tcp_owner_cas" "tcp_close" "udp_bind" "udp_send_to"
       "udp_recv_from" "udp_close" "read_file" "write_file" "append_file" "bytes_write_file" "sys_stat" "sys_mkdir"
       "sys_rename" "sys_unlink" "sys_lstat" "sys_getcwd" "sys_readdir" "fd_fdatasync" "fd_open" "fd_close"
-      "sys_fd_read_bytes" "sys_fd_write_bytes" "write_stdout")
+      "sys_fd_read_bytes" "sys_fd_write_bytes" "write_stdout" "read_line")
     (xa-acr-win-dio-bclo-fn-lbls (xa-acr-all-bclo-fn-lbls (map)))
     (xa-acr-index-asm-roots (xa-acr-parse-sigs
       (cat "rt_acr_poll_slow:: rt_acr_send_move:vv:v rt_acr_recv_deadline:v:v rt_acr_sys_time_ns::v rt_acr_sys_wall_seconds::v "

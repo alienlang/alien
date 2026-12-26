@@ -720,6 +720,17 @@ off (trunc i8 32)))) (set! cur nxt)))) (call-void \"rt_acr_win_dio_put_req\" act
 argv)) (routine \"rt_acr_io_print_err\" ((argc i64) (argv ptr)) -> (val) (tailcall
 \"rt_acr_win_dio_print\" 2 argc argv))"))
 
+;; Box a completed line on the actor. Cancellation and clean EOF have no buffer to claim.
+(def- xa-acr-win-dio-stdin-abi ()
+  (xa-std-parse-lisp
+"(routine \"rt_acr_io_read_line\" () -> (val) (call-void \"rt_w1s_chk_cap\" 1) (let* ((job i64 (ptr->i64 (
+alloca 128))) (rc i64 (call \"rt_acr_win_dio_job\" job 14 (nil) (nil) 0 0 0))) (if (== rc -125) (let ((act
+i64 (call \"rt_acr_current_actor\"))) (if (== (load-acq i64 (i64->ptr act) 192) 2) (progn (if (== (load
+i64 (i64->ptr (tc-load base)) 130952) 0) (call-void \"rt_acr_win_force_poll\" act)) (ret (nil)))))) (if (
+== rc -27) (progn (call-void \"rt_fatal_str\" (data \"acr_win_rl_toolarge\")) (ret (nil)))) (if (!= rc 0)
+(progn (call-void \"rt_w1s_io_err\") (ret (nil)))) (if (== (load i64 (i64->ptr job) 80) 0) (ret (nil))) (
+ret (call \"rt_acr_win_dio_result\" job 14))))"))
+
 ;; Select fixed arities only. The pass must separately redirect variadic print and specialized
 ;; print calls; do not synthesize an ordinary val closure over an argc/argv ABI.
 (def- xa-acr-win-dio-bclo-specs ()
@@ -727,13 +738,14 @@ argv)) (routine \"rt_acr_io_print_err\" ((argc i64) (argv ptr)) -> (val) (tailca
     ("sys_stat" . 1) ("sys_mkdir" . 1) ("sys_rename" . 2) ("sys_unlink" . 1)
     ("sys_lstat" . 1) ("sys_getcwd" . 0) ("sys_readdir" . 1) ("fd_fdatasync" . 1)
     ("fd_open" . 3) ("fd_close" . 1) ("sys_fd_read_bytes" . 2) ("sys_fd_write_bytes" . 4)
-    ("write_stdout" . 1)))
+    ("write_stdout" . 1) ("read_line" . 0)))
 
 ;; Keep the lane words aligned through the last native wake, separately from closure data.
 ;; Layout: +0..+63 state, +64..+127 slow lane, +128..+191 fast lane, +192..+255 stdout slot,
-;; +256..+319 stderr slot, +320 slow async thread record, +328 fast async thread record.
+;; +256..+319 stderr slot, +320 slow async thread record, +328 fast async thread record,
+;; +336..+399 stdin slot (first word: sticky error after a partial read fails).
 (def- xa-acr-win-dio-data-ir ()
-  (reverse (xa-asm nil (align8) (label "acr_win_dio") (xa-acr-dio-quad-zeros 44)
+  (reverse (xa-asm nil (align8) (label "acr_win_dio") (xa-acr-dio-quad-zeros 50)
              (xa-acr-dio-emit-bclos (xa-acr-win-dio-bclo-specs)))))
 
 ;; Match the Windows-only static labels, including the process-lifetime subsystem lock.
@@ -752,9 +764,11 @@ argv)) (routine \"rt_acr_io_print_err\" ((argc i64) (argv ptr)) -> (val) (tailca
   (xa-acr-rt-concat
     (list (xa-std-parse-lisp
 "(data \"acr_win_dirty_env\" \"raw\" \"ALIEN_ACR_DIRTY_WORKERS=\") (data \"acr_win_sp\" \"string\" \" \") (
-data \"acr_win_nl\" \"string\" \"\\n\")")
+data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
+\"read-line exceeded 16 MiB limit\\n\")")
       (xa-acr-win-dio-pool-routines) (xa-acr-win-dio-path-policy) (xa-acr-win-dio-stage)
-      (xa-acr-win-dio-results) (xa-acr-win-dio-path-abi) (xa-acr-win-dio-fd-abi) (xa-acr-win-dio-console-abi))))
+      (xa-acr-win-dio-results) (xa-acr-win-dio-path-abi) (xa-acr-win-dio-fd-abi)
+      (xa-acr-win-dio-console-abi) (xa-acr-win-dio-stdin-abi))))
 
 ;; Independent signature allowlist for manifest validation, not derived from the forms.
 (def- xa-acr-win-dio-expected-sigs ()
@@ -773,7 +787,8 @@ data \"acr_win_nl\" \"string\" \"\\n\")")
       "rt_acr_win_dio_worker:i: rt_acr_win_dio_errno::i rt_acr_win_dio_bool:i:i rt_acr_win_dio_close:ii:i "
       "rt_acr_win_dio_disk:i:i rt_acr_win_dio_stat:iii:i rt_acr_win_dio_metadata:iii:i rt_acr_win_dio_read:iiii:i "
       "rt_acr_win_dio_write:iii:i rt_acr_win_dio_std:iii:i rt_acr_win_dio_open:iiii:i rt_acr_win_dio_fd:ii:i "
-      "rt_acr_win_dio_utf8:iii:i rt_acr_win_dio_cwd:i:i rt_acr_win_dio_name:ii:i rt_acr_win_dio_dir:ii:i "
+      "rt_acr_win_dio_utf8:iii:i rt_acr_win_dio_cwd:i:i rt_acr_win_dio_read1:ii:i rt_acr_win_dio_rl_grow:ii:i "
+      "rt_acr_win_dio_rl_loop:ii:i rt_acr_win_dio_stdin:i:i rt_acr_win_dio_name:ii:i rt_acr_win_dio_dir:ii:i "
       "rt_acr_win_dio_exec:i:i rt_acr_win_dio_device:iii:i rt_acr_win_dio_check_path:ii:i rt_acr_win_dio_path:iivi:i "
       "rt_acr_win_dio_copy:ivii:i rt_acr_win_dio_job:iivviii:i rt_acr_win_dio_unpack:ii:v rt_acr_win_dio_bytes:ii:v "
       "rt_acr_win_dio_result:ii:v rt_acr_win_dio_box_stat:i:v rt_acr_win_dio_query:vi:v rt_acr_io_read_file:v:v "
@@ -782,7 +797,8 @@ data \"acr_win_nl\" \"string\" \"\\n\")")
       "rt_acr_io_sys_mkdir:v:v rt_acr_io_sys_rename:vv:v rt_acr_io_sys_unlink:v:v rt_acr_io_fd_open:vvv:v "
       "rt_acr_win_dio_control:vi:v rt_acr_io_fd_close:v:v rt_acr_io_fd_fdatasync:v:v rt_acr_io_sys_fd_read_bytes:vv:v "
       "rt_acr_io_sys_fd_write_bytes:vvvv:v rt_acr_win_dio_put:iv: rt_acr_win_dio_put_req:iiii: rt_acr_io_write_stdout:v:v rt_acr_win_dio_line:iv:v "
-      "rt_acr_io_print_str:v:v rt_acr_io_print_err_str:v:v rt_acr_win_dio_print:iip:v rt_acr_io_print:ip:v rt_acr_io_print_err:ip:v")))
+      "rt_acr_io_print_str:v:v rt_acr_io_print_err_str:v:v rt_acr_win_dio_print:iip:v rt_acr_io_print:ip:v rt_acr_io_print_err:ip:v "
+      "rt_acr_io_read_line::v")))
 
 ;; Leave the stock PAL import allowlist untouched.
 (def- xa-acr-win-dio-import-names ()

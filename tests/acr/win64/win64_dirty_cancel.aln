@@ -5,11 +5,18 @@
 ;;;   cleanup  kills with looping, waiting, closing and unlinking cleanups, then a kill storm
 ;;;   stall    a write to a full standard output pipe blocks until <release-file> exists. Pings and stat must
 ;;;            progress meanwhile, and the blocked writer must die with bounded cleanup
+;;;   stdin    kill a blocked reader before releasing the pipe, then check line endings, EOF and hashes
+;;;   message  the same kill on a message-mode pipe, then lines split across messages with empty ones between
+;;;   limit    lines of exactly 16 MiB, one byte more, and the error that later reads must repeat
+;;;   many     1100 parked readers must neither fail nor keep other dirty jobs from being admitted
+;;;   nil      a missing, invalid, write-only or directory standard input reads as end of file
+;;;   file     a disk file, where a zero-byte read is the end and not an empty message
 ;;; In stall mode the killed write may still reach the pipe after its actor died, because a native write in
 ;;; progress cannot be undone. The runner therefore accepts a run of x bytes before the PASS line.
 
 (import acr_supervisor :as sup)
 (import acr_pure_helpers :only (repeat-to))
+(import crypto :only (hex-encode))
 
 ;; Abort with a label that names the failed check.
 (def- check ((label str) ok) -> bool
@@ -312,6 +319,134 @@
     (print "PASS win64_dirty_cancel: mode=stall pings=200 stats=50 kill=ok")
     0))
 
+;; Queue behind the blocked reader. Its request must be retracted without consuming a line.
+(def- queued-reader ((parent pid)) (!io !actors)
+  (send parent 'queued)
+  (read-line)
+  (send parent 'queued-returned))
+
+;; Keep a reader parked while the parent kills it. Forced cleanup must not borrow stdin again.
+(def- blocked-reader ((parent pid)) (!io !actors)
+  (defer (send parent (if (null (read-line)) 'refused 'read-in-cleanup)))
+  (send parent 'reading)
+  (read-line)
+  (send parent 'read-returned))
+
+;; Known answers for the portable hashes, over 20,000 bytes that contain every byte value.
+(def- hash-checks () -> bool
+  (let ((big (repeat-to (all-bytes 255 nil) 20000)))
+    (check "SHA-256 abc" (equal (hex-encode (sha256 "abc"))
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    (check "SHA-256 binary" (equal (hex-encode (sha256 big))
+      "290c84b9b148f3bc4dc2c6cbc847910f611e446e722eae6969438db9f4aecd57"))
+    (check "HMAC-SHA-256" (equal (hex-encode (hmac-sha256 "key" big))
+      "9ab91bbf9c68ebff5210c289f6d4343987b9ce818f8e386a8627fc691611db36"))
+    (check "SHA-1" (equal (hex-encode (bytes-sha1 big)) "e3c098468e0d2142a73c3b7a37908a182e56246e"))
+    (check "HMAC-SHA-1" (equal (hex-encode (bytes-hmac-sha1 "key" big)) "f8d327e8093c2f52b30626c415d6dba13c55c52b"))
+    (check "HKDF-SHA256-Expand" (equal (hex-encode (bytes-hkdf-sha256-expand (sha256 "prk") "info" 42))
+      "9af882756b3fda4e7a551d276dd6679f11f622689f7b5a6d97f21af9097e09b2f9305140eed8f31b12a9"))
+    (check "SHA-256 from midstate" (equal (hex-encode (bytes-sha256-from-midstate (bytes-sha256-midstate (sub big 0 64)) "hdr" big 64 32))
+      "eb8faa8c021580ce4ff863ef736b5e00b337b60603d59dd126d6faabb1cb4828"))
+    (check "SHA-256 slice" (equal (hex-encode (bytes-sha256-slice "hdr" big 3 10000))
+      "88bc3525d59959961748b49fb9027af98282b678d85151f819a8faf87d56a79e"))
+    (check "CRC32C 123456789" (fx= (crc32c-str 0 "123456789" 0 9) 3808858755))
+    (check "CRC32C binary" (fx= (crc32c-str 0 big 0 20000) 755929047))))
+
+;; Check read-line ownership and FIFO order, both call paths, line endings and buffer growth.
+(def- run-stdin () -> i64 (!io !actors !dyn)
+  (let* ((r (spawn blocked-reader (list (self)))) (_m (monitor r)))
+    (check "reader started" (eq (next "reader start" 10000) 'reading))
+    (check "reader is parked" (null (recv-timeout 500)))
+    (let* ((q (spawn queued-reader (list (self)))) (_q (monitor q)))
+      (check "second reader started" (eq (next "queued start" 10000) 'queued))
+      (check "second reader is parked" (null (recv-timeout 500)))
+      (sup/exit-actor q 'kill)
+      (check "killed queued reader" (equal (next "queued notice" 10000) (list 'down q 'error))))
+    (sup/exit-actor r 'kill)
+    (check "no stdin in forced cleanup" (eq (next "reader cleanup" 10000) 'refused))
+    (check "killed reader" (equal (next "reader notice" 10000) (list 'down r 'error)))
+    (print "DOWN_BEFORE_STDIN_RELEASE")
+    (let ((rd read-line))
+      (check "LF" (equal (read-line) "alpha"))
+      (check "CRLF closure" (equal (funcall rd) "beta"))
+      (check "empty line" (equal (read-line) ""))
+      (check "long line" (equal (read-line) (repeat-to "0123456789" 20000)))
+      (check "NUL and inner CR" (equal (read-line) (bytes-concat (list "a" (bytes-byte 0) "\rb"))))
+      (check "unterminated line" (equal (read-line) "tail"))
+      (check "EOF" (null (read-line))))
+    (hash-checks)
+    (print "PASS win64_dirty_cancel: mode=stdin lines queue EOF hashes")
+    0))
+
+;; Kill a reader that has consumed nothing. The empty message sent next must free the pipe for the main
+;; actor without discarding a line, and must not look like the end of the stream.
+(def- run-message () -> i64 (!io !actors)
+  (let* ((r (spawn blocked-reader (list (self)))) (_m (monitor r)))
+    (check "reader started" (eq (next "reader start" 10000) 'reading))
+    (check "reader is parked" (null (recv-timeout 500)))
+    (sup/exit-actor r 'kill)
+    (check "no stdin in forced cleanup" (eq (next "reader cleanup" 10000) 'refused))
+    (check "killed reader" (equal (next "reader notice" 10000) (list 'down r 'error)))
+    (print "DOWN_BEFORE_STDIN_RELEASE")
+    (check "line across messages" (equal (read-line) "abcdef"))
+    (check "empty messages inside a line" (equal (read-line) "xyz"))
+    (check "tail before EOF" (equal (read-line) "tail"))
+    (check "EOF" (null (read-line)))
+    (print "PASS win64_dirty_cancel: mode=message split empty cancel EOF")
+    0))
+
+;; The limit applies to the line without its terminator. After an over-long line the read position is inside it,
+;; so the second read must fail too, although a readable line follows.
+(def- run-limit () -> i64 (!io !try)
+  (let ((full (repeat-to "x" 16777216)) (long-line (lambda () (xa-try (lambda () (read-line))))))
+    (check "16 MiB and LF" (equal (read-line) full))
+    (check "16 MiB and CRLF" (equal (read-line) full))
+    (check "16 MiB and one byte" (equal (long-line) (vec 'err "read-line exceeded 16 MiB limit\n")))
+    (check "sticky error" (equal (long-line) (vec 'err "read-line exceeded 16 MiB limit\n")))
+    (print "PASS win64_dirty_cancel: mode=limit LF CRLF over sticky")
+    0))
+
+;; Announce, then return one line.
+(def- line-reader ((parent pid)) (!io !actors)
+  (send parent 'reading)
+  (send parent (read-line)))
+
+;; Start n readers.
+(def- spawn-readers ((me pid) (n i64)) -> bool (!io !actors)
+  (or (fx= n 0) (progn (spawn line-reader (list me)) (spawn-readers me (fx- n 1)))))
+
+;; Receive n messages that all equal want.
+(def- await-same ((label str) want (n i64)) -> bool !actors
+  (or (fx= n 0) (progn (check label (equal (next label 30000) want)) (await-same label want (fx- n 1)))))
+
+;; More readers than the 1024 jobs that a lane admits. File jobs must still run beside them.
+(def- run-many ((dir str)) -> i64 (!io !fs !actors)
+  (spawn-readers (self) 1100)
+  (await-same "reader start" 'reading 1100)
+  (check "readers are parked" (null (recv-timeout 500)))
+  (check "write beside readers" (write-file (cat dir "/beside") "data"))
+  (check "read beside readers" (equal (read-file (cat dir "/beside")) "data"))
+  (print "READERS_PARKED")
+  (await-same "reader line" "line" 1100)
+  (check "EOF" (null (read-line)))
+  (print "PASS win64_dirty_cancel: mode=many readers=1100")
+  0)
+
+;; Linux and the stock Windows runtime also report the end of the stream here.
+(def- run-nil () -> i64 (!io !dyn)
+  (let ((rd read-line))
+    (check "unreadable stdin" (and (null (read-line)) (null (funcall rd))))
+    (print "PASS win64_dirty_cancel: mode=nil")
+    0))
+
+;; Two lines and the end of a disk file.
+(def- run-file-lines () -> i64 !io
+  (check "first line" (equal (read-line) "one"))
+  (check "last line" (equal (read-line) "two"))
+  (check "EOF" (and (null (read-line)) (null (read-line))))
+  (print "PASS win64_dirty_cancel: mode=file")
+  0)
+
 ;; Select the mode. Unknown modes and missing arguments fail instead of passing an empty run.
 (def xa-cli-main () -> i64 (!io !fs !actors !try !dyn)
   (let* ((av (cli-args)) (n (length av)) (mode (list-head-or av "")))
@@ -319,4 +454,10 @@
       ((and (fx= n 2) (equal mode "files")) (run-files (nth 1 av)))
       ((and (fx= n 2) (equal mode "cleanup")) (run-cleanup (nth 1 av)))
       ((and (fx= n 3) (equal mode "stall")) (run-stall (nth 1 av) (nth 2 av)))
-      (t (error "win64_dirty_cancel: expected -- files|cleanup <dir>, or stall <dir> <release-file>")))))
+      ((and (fx= n 1) (equal mode "stdin")) (run-stdin))
+      ((and (fx= n 1) (equal mode "message")) (run-message))
+      ((and (fx= n 1) (equal mode "limit")) (run-limit))
+      ((and (fx= n 2) (equal mode "many")) (run-many (nth 1 av)))
+      ((and (fx= n 1) (equal mode "nil")) (run-nil))
+      ((and (fx= n 1) (equal mode "file")) (run-file-lines))
+      (t (error "win64_dirty_cancel: expected -- files|cleanup|many <dir>, stall <dir> <release-file>, or stdin|message|limit|nil|file")))))

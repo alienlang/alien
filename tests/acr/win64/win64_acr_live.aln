@@ -27,11 +27,17 @@
 (extern-c wal-find "FindFirstFileW" ((pattern c-ptr) (data c-ptr)) -> i64)
 (extern-c wal-find-next "FindNextFileW" ((handle i64) (data c-ptr)) -> i32)
 (extern-c wal-find-close "FindClose" ((handle i64)) -> i32)
+(extern-c wal-named "CreateNamedPipeW" ((name c-ptr) (open u32) (mode u32) (max u32) (out u32) (in u32) (ms u32) (sa c-ptr)) -> i64)
+(extern-c wal-pipe-mode "SetNamedPipeHandleState" ((pipe i64) (mode c-ptr) (count c-ptr) (ms c-ptr)) -> i32)
+(extern-c wal-event "CreateEventW" ((sa c-ptr) (manual i32) (set i32) (name c-ptr)) -> i64)
+(extern-c wal-cancel "CancelIoEx" ((handle i64) (overlapped c-ptr)) -> i32)
+(extern-c wal-result "GetOverlappedResult" ((handle i64) (overlapped c-ptr) (got c-ptr) (wait i32)) -> i32)
 (extern-c wal-pipe "CreatePipe" ((rd c-ptr) (wr c-ptr) (sa c-ptr) (size u32)) -> i32)
 (extern-c wal-inherit "SetHandleInformation" ((handle i64) (mask u32) (flags u32)) -> i32)
 (extern-c wal-peek "PeekNamedPipe" ((pipe i64) (buf c-ptr) (size u32) (got c-ptr) (avail c-ptr) (left c-ptr)) -> i32)
 (extern-c wal-seek "SetFilePointerEx" ((handle i64) (distance i64) (pos c-ptr) (method u32)) -> i32)
 (extern-c wal-read "ReadFile" ((handle i64) (buf c-ptr) (size u32) (got c-ptr) (overlapped c-ptr)) -> i32)
+(extern-c wal-write "WriteFile" ((handle i64) (buf c-ptr) (size u32) (got c-ptr) (overlapped c-ptr)) -> i32)
 (extern-c wal-close "CloseHandle" ((handle i64)) -> i32)
 (extern-c wal-create "CreateProcessW" ((app c-ptr) (cmd c-ptr) (ps c-ptr) (ts c-ptr) (inherit i32) (flags u32) (env c-ptr) (cwd c-ptr) (si c-ptr) (pi c-ptr)) -> i32)
 (extern-c wal-wait "WaitForSingleObject" ((handle i64) (ms u32)) -> u32)
@@ -59,6 +65,8 @@
 ;; One child run. In out and err, # stands for one or more digits or points, and a final * for any rest.
 ;;   mode   plain  capture output in a file
 ;;          stall  leave its output pipe unread until the child creates its release file
+;;          stdin and stdin-message, -many, -flood  feed its input pipe as stdin-plan describes
+;;          stdin-none, -invalid, -stale, -write-only, -directory, -file, -limit  like plain, but with that standard input
 ;;          peer   give the child a port whose raw peer half-closes and then counts what arrives
 ;;          mem    like plain, with at most 64 MiB of peak working set
 ;;          cet    like plain, but under strict hardware shadow stacks or not at all
@@ -187,6 +195,43 @@
         (ffi-free-buf buf 16)
         (if (and ok (fx> (wal-inherit rd 1 0) 0)) (cons rd wr)
           (error (cat "CreatePipe failed, error " (str (wal-error)))))))))
+
+;; Private pipe with an overlapped write end here and an inheritable synchronous read end for a child. Only a
+;; named pipe offers either overlapped writes or messages. Returns (read . write).
+(def- stdin-pipe ((message bool)) -> (pair i64 i64) (!io !ffi)
+  (with-wide (cat "\\\\.\\pipe\\win64-acr-live-" (str (sys-time-ns)))
+    (lambda ((name int))
+      (let* ((wr (wal-named name 1074266114 (if message 4 0) 1 65536 65536 0 0))
+             (rd (if (fx= wr -1) -1 (with-inherit (lambda ((sa int)) (wal-open name 2147483904 0 sa 3 0 0))))) (buf (ffi-alloc-buf 4)))
+        (ffi-write-i32 buf 0 2)
+        (let ((ok (and (not (fx= rd -1)) (or (not message) (fx> (wal-pipe-mode rd buf 0 0) 0)))))
+          (ffi-free-buf buf 4)
+          (if ok (cons rd wr) (error (cat "input pipe setup failed, error " (str (wal-error))))))))))
+
+;; Inheritable handle at the start of a new file with these contents.
+(def- file-input ((dir str) (text str)) -> i64 !ffi
+  (let* ((h (capture-file (cat dir "/stdin.txt"))) (n (len text)) (buf (ffi-alloc-buf (fx+ n 8))) (data (ffi-ptr-add buf 8)))
+    (ffi-write-bytes data n text)
+    (check-that "cannot write stdin.txt" (and (fx> (wal-write h data n buf 0) 0) (fx= (ffi-read-i32 buf 0) n)))
+    (ffi-free-buf buf (fx+ n 8))
+    (wal-seek h 0 0 0)
+    h))
+
+;; Standard input for a child that runs without a pipe: NUL unless its mode names something else. Only a real
+;; handle may be closed again.
+(def- plain-input ((mode sym) (dir str)) -> i64 (!io !ffi)
+  (cond
+    ((eq mode 'stdin-none) 0)
+    ((eq mode 'stdin-invalid) -1)
+    ((eq mode 'stdin-stale) 1048572)
+    ((eq mode 'stdin-write-only)
+     (with-inherit (lambda ((sa int)) (with-wide (cat dir "/stdin.txt") (lambda ((w int)) (wal-open w 1073741824 3 sa 2 128 0))))))
+    ((eq mode 'stdin-directory)
+     (with-inherit (lambda ((sa int)) (with-wide dir (lambda ((w int)) (wal-open w 2147483648 7 sa 3 33554432 0))))))
+    ((eq mode 'stdin-file) (file-input dir "one\ntwo\n"))
+    ((eq mode 'stdin-limit)
+     (let ((full (repeat-to "x" 16777216))) (file-input dir (bytes-concat (list full "\n" full "\r\n" full "x\nafter\n")))))
+    (t (null-input))))
 
 ;; Attribute list that asks for strict user shadow stacks (mitigation policy word 2, bits 28 and 29).
 ;; Returns (0 . 0) when this Windows version does not know the attribute, else (attrs . size).
@@ -392,10 +437,10 @@
   (make-LiveRun 'unstarted 0 "" "" 0 0 "unknown" why 0))
 
 ;; Run a child whose output goes to a file. In peer mode extra holds the raw listener.
-(def- run-file ((args (list str)) (dir str) (ms i64) (ls i64) (strict bool)) -> LiveRun (!io !ffi)
-  (let* ((in (null-input)) (out (capture-file (cat dir "/stdout.txt"))) (err (capture-file (cat dir "/stderr.txt")))
+(def- run-file ((args (list str)) (dir str) (ms i64) (ls i64) (mode sym)) -> LiveRun (!io !ffi)
+  (let* ((in (plain-input mode dir)) (strict (eq mode 'cet)) (out (capture-file (cat dir "/stdout.txt"))) (err (capture-file (cat dir "/stderr.txt")))
          (proc (start-child args in out err strict)))
-    (wal-close in)
+    (if (or (eq mode 'stdin-none) (eq mode 'stdin-invalid) (eq mode 'stdin-stale)) nil (wal-close in))
     (cond
       ((fx< proc 0) (progn (wal-close out) (wal-close err) (not-run (cat "CreateProcessW error " (str (fx- 0 proc))))))
       ((and strict (not (equal (cet-state proc) "strict")))
@@ -446,6 +491,66 @@
         (let ((run (finish proc (at r 0) cet (at r 1) err (at r 2))))
           (wal-close (car pipe))
           run)))))
+
+;; Finish one overlapped write before the deadline, or cancel it and wait until the kernel lets go of the buffer.
+(def- await-write ((wr i64) (ov int) (n i64) (deadline i64)) -> bool (!io !ffi)
+  (let* ((done (ffi-ptr-add ov 32)) (in-time (fx= (wal-wait (ffi-read-i64 ov 24) (left-ms deadline)) 0)))
+    (if in-time nil (wal-cancel wr ov))
+    (and (fx> (wal-result wr ov done 1) 0) in-time (fx= (ffi-read-i32 done 0) n))))
+
+;; Write one message, or one run of bytes, under the child's own deadline. Pipe sizes are only advisory, so a
+;; plain write could outlast it. Count every byte so the runner cannot pass on a short write.
+(def- feed-one ((wr i64) (bytes str) (deadline i64)) -> bool (!io !ffi)
+  (let* ((n (len bytes)) (ov (ffi-alloc-buf (fx+ n 40))) (data (ffi-ptr-add ov 40)) (event (wal-event 0 1 0 0)))
+    (ffi-write-i64 ov 0 0) (ffi-write-i64 ov 8 0) (ffi-write-i64 ov 16 0) (ffi-write-i64 ov 24 event)
+    (ffi-write-bytes data n bytes)
+    (let ((ok (and (not (fx= event 0))
+                   (or (fx> (wal-write wr data n 0 ov) 0) (fx= (wal-error) 997))
+                   (await-write wr ov n deadline))))
+      (wal-close event)
+      (ffi-free-buf ov (fx+ n 40))
+      ok)))
+
+;; Write each item in turn. An empty one is an empty message.
+(def- feed-stdin ((wr i64) (items (list str)) (deadline i64)) -> bool (!io !ffi)
+  (or (null items) (and (feed-one wr (car items) deadline) (feed-stdin wr (cdr items) deadline))))
+
+;; Input of each stdin mode: what to write at once, the output line to wait for, and what to write then.
+(def- stdin-plan ((mode sym)) -> (tuple (list str) str (list str))
+  (let ((down "DOWN_BEFORE_STDIN_RELEASE\n"))
+    (cond
+      ;; Start with a partial line; there can be no completed read before the release handshake.
+      ((eq mode 'stdin)
+       (vec '("discard-me") down (list "\r\nalpha\nbeta\r\n\n" (repeat-to "0123456789" 20000) "\r\na" (bytes-byte 0) "\rb\ntail\r")))
+      ((eq mode 'stdin-message) (vec nil down '("" "abc" "" "" "def\r\nxy" "" "z\n" "" "tail" "")))
+      ((eq mode 'stdin-many) (vec nil "READERS_PARKED\n" (list (repeat-to "line\n" 5500))))
+      (t (vec nil "" (list (repeat-to "x" 4194304)))))))
+
+;; Keep stdin open until the child asks for the rest. Capture stdout via a different pipe so the parent never
+;; rewinds a file position shared with a live child.
+(def- await-stdin ((proc i64) (deadline i64) (rd i64) (wr i64) (plan (tuple (list str) str (list str))) (buf int) (acc (list str)))
+  -> (tuple sym str str) (!io !ffi)
+  (let* ((state (poll-child proc 10 deadline)) (out (drain-pipe rd buf acc)))
+    (cond
+      ((has-sub (bytes-concat (reverse out)) (at plan 1))
+       (let ((ok (feed-stdin wr (at plan 2) deadline)))
+         (wal-close wr)
+         (await-stall proc deadline rd "" t buf out (if ok "" "could not release stdin"))))
+      ((eq state 'run) (await-stdin proc deadline rd wr plan buf out))
+      (t (progn (wal-close wr) (vec state (bytes-concat (reverse out)) "child never asked for more input"))))))
+
+;; Run a child whose input comes from an overlapped pipe, following the plan of its mode.
+(def- run-stdin ((args (list str)) (dir str) (ms i64) (mode sym)) -> LiveRun (!io !ffi)
+  (let* ((in (stdin-pipe (eq mode 'stdin-message))) (out (output-pipe)) (err (capture-file (cat dir "/stderr.txt")))
+         (proc (start-child args (car in) (cdr out) err nil)) (plan (stdin-plan mode)))
+    (wal-close (car in)) (wal-close (cdr out))
+    (if (fx< proc 0)
+      (progn (wal-close (cdr in)) (wal-close (car out)) (wal-close err) (not-run (cat "CreateProcessW error " (str (fx- 0 proc)))))
+      (let* ((buf (ffi-alloc-buf 65544)) (cet (cet-state proc)) (deadline (fx+ (sys-time-ns) (fx* ms 1000000)))
+             (r (if (feed-stdin (cdr in) (at plan 0) deadline) (await-stdin proc deadline (car out) (cdr in) plan buf nil)
+                  (progn (wal-close (cdr in)) (vec 'broken "" "could not prime stdin")))))
+        (ffi-free-buf buf 65544) (wal-close (car out))
+        (finish proc (at r 0) cet (at r 1) err (at r 2))))))
 
 ;;; Verdicts -----------------------------------------------------------------------------------------------
 
@@ -599,6 +704,7 @@
                    (make-LiveCase (cat "msg-memory/" mode) "win64_msg_memory.exe" (list mode) env 120000 0
                      (cat "PASS win64_msg_memory: mode=" mode "\n") "" 'mem 0)))
          (abi-ok "PASS win64_fiber_abi: actors=16 rounds=12 depth=400 values=8 cleanup=ok crash=ok\n")
+         (one-dirty (cons (cons "ALIEN_ACR_DIRTY_WORKERS" "1") (sched 1 0 0 0))) (nil-ok "PASS win64_dirty_cancel: mode=nil\n")
          (files-ok "PASS win64_dirty_cancel: mode=files bodies=5 writers=24 reopens=5000 closures=ok errors=ok\n")
          (net-ok "PASS win64_winsock_reactor: mode=loopback clients=140 packets=4 rebinds=120 kills=5 queries=200\n"))
     (list
@@ -631,6 +737,23 @@
       (plain "dirty/files-w4-budget1" dirty '("files" "@dir") (sched 4 1 64 0) 90000 files-ok)
       (plain "dirty/cleanup-w1" dirty '("cleanup" "@dir") (sched 1 0 0 0) 60000
         "PASS win64_dirty_cancel: mode=cleanup kills=2 storm=32\n")
+      (make-LiveCase "dirty/stdin-w1" dirty '("stdin")
+        one-dirty 30000 0
+        "DOWN_BEFORE_STDIN_RELEASE\nPASS win64_dirty_cancel: mode=stdin lines queue EOF hashes\n" "" 'stdin 0)
+      (make-LiveCase "dirty/stdin-message-w1" dirty '("message") one-dirty 30000 0
+        "DOWN_BEFORE_STDIN_RELEASE\nPASS win64_dirty_cancel: mode=message split empty cancel EOF\n" "" 'stdin-message 0)
+      ;; About 50 million one-byte reads, from a file because Wine takes minutes for them on a named pipe.
+      (make-LiveCase "dirty/stdin-limit-w1" dirty '("limit") one-dirty 300000 0
+        "PASS win64_dirty_cancel: mode=limit LF CRLF over sticky\n" "" 'stdin-limit 0)
+      (make-LiveCase "dirty/stdin-many-w1" dirty '("many" "@dir") one-dirty 60000 0
+        "READERS_PARKED\nPASS win64_dirty_cancel: mode=many readers=1100\n" "" 'stdin-many 0)
+      (make-LiveCase "dirty/stdin-none-w1" dirty '("nil") one-dirty 30000 0 nil-ok "" 'stdin-none 0)
+      (make-LiveCase "dirty/stdin-invalid-w1" dirty '("nil") one-dirty 30000 0 nil-ok "" 'stdin-invalid 0)
+      (make-LiveCase "dirty/stdin-stale-w1" dirty '("nil") one-dirty 30000 0 nil-ok "" 'stdin-stale 0)
+      (make-LiveCase "dirty/stdin-write-only-w1" dirty '("nil") one-dirty 30000 0 nil-ok "" 'stdin-write-only 0)
+      (make-LiveCase "dirty/stdin-directory-w1" dirty '("nil") one-dirty 30000 0 nil-ok "" 'stdin-directory 0)
+      (make-LiveCase "dirty/stdin-file-w1" dirty '("file") one-dirty 30000 0
+        "PASS win64_dirty_cancel: mode=file\n" "" 'stdin-file 0)
       (make-LiveCase "dirty/stalled-output-w1" dirty '("stall" "@dir" "@release") (sched 1 0 0 0) 30000 0
         "PASS win64_dirty_cancel: mode=stall pings=200 stats=50 kill=ok\n" "" 'stall 0)
       (plain "winsock/loopback-w1" net '("loopback") (sched 1 0 0 0) 90000 net-ok)
@@ -682,7 +805,8 @@
     "direct MXCSR, x87, TIB bounds and shadow-stack sentinels, which need instrumented bridges"
     "idle CPU and per-process handle baselines"
     "t44 linear sends: the suite calls sys-exec"
-    "t33 and t74 ETS suites: they need SHA-256 or socket paths without a Windows ACR implementation"
+    "t33 ETS/WSS suite: Windows ACR does not cover all TLS and WebSocket paths"
+    "t74 packed ETS suite: rt_acr_try_send is not supported on Windows ACR"
     "t76 lifecycle suite: it depends on Unix-only runtime test hooks"))
 
 ;;; Runner -------------------------------------------------------------------------------------------------
@@ -726,7 +850,8 @@
          (r (cond
               ((eq mode 'stall) (run-stall args dir (cat dir "/release.txt") (LiveCase-ms c)))
               ((eq mode 'print-big) (run-pipe args dir (LiveCase-ms c)))
-              (t (run-file args dir (LiveCase-ms c) (car peer) (eq mode 'cet))))))
+              ((member mode '(stdin stdin-message stdin-many stdin-flood)) (run-stdin args dir (LiveCase-ms c) mode))
+              (t (run-file args dir (LiveCase-ms c) (car peer) mode)))))
     (if (fx>= (car peer) 0) (wal-closesocket (car peer)) nil)
     r))
 
@@ -872,8 +997,9 @@
       "PASS win64_wait_races: mode=print lines=60\n" 'print-atom 0) "")
     (self-case exe root 13 (mk "interleaved print" '("bad-print") 20000
       "PASS win64_wait_races: mode=print lines=60\n" 'print-atom 0) "unexpected standard output")
-    (print "[PASS] runner self-check (14 children)")
-    14))
+    (self-case exe root 14 (mk "unread input" '("hang") 1500 "child done\n" 'stdin-flood 0) "timeout after 1500 ms")
+    (print "[PASS] runner self-check (15 children)")
+    15))
 
 ;; Options after the stage directory. Unknown ones fail instead of silently running a different selection.
 (def- parse-options ((av (list str)) (only str) (need-cet bool)) -> (pair str bool)
