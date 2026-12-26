@@ -27,7 +27,7 @@
 
     ;; HNSW capacity reserve plan (48 bytes).
     (struct-layout W7AnnHnswPlan
-      (nc i64) (v_bytes i64) (id_bytes i64) (lv_bytes i64) (l0_bytes i64) (lu_bytes i64))
+      (nc i64) (v_bytes i64) (id_bytes i64) (lv_bytes i64) (l0_bytes i64) (up_off_bytes i64))
 
     ;; Flat worker tiling plan (32 bytes).
     (struct-layout W7AnnFlatTilePlan
@@ -189,7 +189,7 @@
       (if (and (u>= p base) (u< (- p base) map_len)) (return 1))
       (return 0))
 
-    ;; Exact SplitMix64 finalizer matching rt_ann_splitmix64 bit-for-bit.
+    ;; Exact SplitMix64 finalizer (used for deterministic HNSW level sampling).
     (def w7_ann_splitmix64 ((z_in i64)) -> i64
       (let ((z i64 (+ z_in -7046029254386353131)))
         (set! z (* (bit-xor z (shr z 30)) -4658895280553007687))
@@ -515,14 +515,45 @@
                (lvb i64 (call-leaf ml_mul nc 4))
                (l0e i64 (call-leaf ml_mul nc (+ m0 1)))
                (l0b i64 (if (>= l0e 0) (call-leaf ml_mul l0e 4) -1))
-               (lub i64 (call-leaf ml_mul nc 8)))
+               (lub i64 (call-leaf ml_mul (+ nc 1) 8)))
           (if (or (< vb 0) (< idb 0) (< lvb 0) (< l0b 0) (< lub 0)) (return -1))
           (field-put! W7AnnHnswPlan nc out 0 nc)
           (field-put! W7AnnHnswPlan v_bytes out 0 vb)
           (field-put! W7AnnHnswPlan id_bytes out 0 idb)
           (field-put! W7AnnHnswPlan lv_bytes out 0 lvb)
           (field-put! W7AnnHnswPlan l0_bytes out 0 l0b)
-          (field-put! W7AnnHnswPlan lu_bytes out 0 lub)
+          (field-put! W7AnnHnswPlan up_off_bytes out 0 lub)
+          (return 1))))
+
+    ;; Lays out upper-link row offsets up_off[p0+1..p1] from levels[p0..p1) and plans geometric
+    ;; pool growth into out[0..24) = (new_cap, new_bytes, old_bytes).
+    ;; Uses 10 flattened ABI words; returns 0 (no grow), 1 (grow in out), or -1 on error/overflow.
+    (def w7_ann_plan_hnsw_up ((levels (slice u8)) (up_off (slice u8 mut))
+                              (p0 i64) (p1 i64) (cur_cap i64) (hnsw_m i64)
+                              (out (slice u8 mut))) -> i64
+      (if (or (< p0 0) (< p1 p0) (> p1 2147483583) (< cur_cap 0) (< hnsw_m 1) (> hnsw_m 256)
+              (< (len levels) 0) (< (len up_off) 0) (< (len out) 24) (slice-null? out)
+              (slice-null? up_off) (> (+ p1 1) (shr (len up_off) 3))
+              (and (> p1 p0) (or (slice-null? levels) (> p1 (shr (len levels) 2)))))
+        (return -1))
+      (let ((cur i64 (load-u64 up_off (shl p0 3))) (p i64 p0))
+        (if (< cur 0) (return -1))
+        (while (< p p1)
+          (let ((lv i64 (sar (shl (load-u32 levels (shl p 2)) 32) 32)))
+            (if (or (< lv 0) (> lv 24) (> lv (- 9223372036854775807 cur))) (return -1))
+            (set! cur (+ cur lv))
+            (put-u64! up_off (shl (+ p 1) 3) cur))
+          (set! p (+ p 1)))
+        (if (<= cur cur_cap) (return 0))
+        (let* ((dbl i64 (if (<= cur_cap 4611686018427387903) (shl cur_cap 1) cur))
+               (cap i64 (if (> dbl cur) dbl cur))
+               (row_b i64 (call-leaf ml_mul (+ hnsw_m 1) 4))
+               (new_b i64 (if (>= row_b 0) (call-leaf ml_mul cap row_b) -1))
+               (old_b i64 (if (>= row_b 0) (call-leaf ml_mul cur_cap row_b) -1)))
+          (if (or (< new_b 0) (< old_b 0)) (return -1))
+          (put-u64! out 0 cap)
+          (put-u64! out 8 new_b)
+          (put-u64! out 16 old_b)
           (return 1))))
 
     ;; Counts assign[0..n) in [0, nlist) into cnt[0..nlist); returns 0 ok / -1 ABI or range err.
@@ -590,19 +621,11 @@
             (set! l (+ l 1)))
           (return tot))))
 
-    ;; Computes total memory bytes for HNSW index matching rt_ann_bytes.
-    (def w7_ann_bytes_hnsw ((levels (slice u8)) (ntotal i64) (cap i64) (d i64) (m i64) (m0 i64)) -> i64
-      (if (or (< ntotal 0) (< cap 0) (< d 0) (< m 0) (< m0 0) (< (len levels) 0)) (return -1))
-      (if (and (> ntotal 0) (or (slice-null? levels) (> ntotal (shr (len levels) 2)))) (return -1))
-      (let* ((per_node i64 (+ (+ (+ (+ (shl d 2) 8) 4) (shl (+ m0 1) 2)) 8))
-             (tot i64 (* cap per_node))
-             (up_mul i64 (shl (+ m 1) 2))
-             (i i64 0))
-        (while (< i ntotal)
-          (let ((lv i64 (sar (shl (load-u32 levels (shl i 2)) 32) 32)))
-            (if (> lv 0) (set! tot (+ tot (* lv up_mul)))))
-          (set! i (+ i 1)))
-        (return tot)))))
+    ;; Counts HNSW node and upper-link storage by capacity, excluding the terminal offset.
+    (def w7_ann_bytes_hnsw ((cap i64) (up_cap i64) (d i64) (m i64) (m0 i64)) -> i64
+      (if (or (< cap 0) (< up_cap 0) (< d 0) (< m 0) (< m0 0)) (return -1))
+      (let ((per_node i64 (+ (+ (shl d 2) (shl (+ m0 1) 2)) 20)))
+        (return (+ (* cap per_node) (* up_cap (shl (+ m 1) 2))))))))
 
 ;; HNSW graph integer logic: ID validation, level sort, batching, O(E) radix edge grouping, links, visited.
 (def xa-w7aa-hnsw-src ()
@@ -752,6 +775,49 @@
       (let ((bs i64 (if (< entry 0) 1 (if (>= in_graph 16) (shr in_graph 4) 1))))
         (if (> bs 4096) (set! bs 4096))
         (return (if (> bs (- nn oi)) nn (+ oi bs)))))
+
+    ;; Emits one reverse edge per link of nodes ord[b0..b1) at levels 0..min(level, top), in insertion order.
+    ;; Level 0 rows hold 2m links in link0; row up_off[p] + l - 1 of up holds the m links of level l.
+    ;; A NULL edges slice only counts. Uses 12 ABI words; returns edge count or -1 on bad args/bounds/counts.
+    (def w7_ann_hnsw_collect_edges ((ord (ptr u32)) (levels (ptr u32)) (link0 (ptr u32)) (up (ptr u32))
+                                    (up_off (ptr i64)) (up_cap i64) (b0 i64) (b1 i64) (m i64) (top i64)
+                                    (edges (slice u8 mut))) -> i64
+      (if (or (< b0 0) (< b1 b0) (< m 1) (> m 256) (< top 0) (< up_cap 0) (> up_cap 68719476736)
+              (< (len edges) 0) (ptr-null? ord) (ptr-null? levels) (ptr-null? link0) (ptr-null? up_off))
+        (return -1))
+      (let ((i i64 b0) (ne i64 0) (cap i64 (shr (len edges) 4)) (fill i64 (if (slice-null? edges) 0 1)))
+        (while (< i b1)
+          (let* ((p i64 (ptr-load-u32 ord i)) (lv i64 (ptr-load-u32 levels p)) (uo i64 0) (l i64 0))
+            (if (> lv 24) (return -1))
+            (if (> lv top) (set! lv top))
+            (if (> lv 0)
+              (progn
+                (if (ptr-null? up) (return -1))
+                (set! uo (ptr-load-i64 up_off p))
+                (if (or (< uo 0) (> uo up_cap) (> lv (- up_cap uo))) (return -1))))
+            (while (<= l lv)
+              (let* ((row i64 (if (= l 0)
+                                (* p (+ (shl m 1) 1))
+                                (* (+ uo (- l 1)) (+ m 1))))
+                     (cnt i64 (if (= l 0) (ptr-load-u32 link0 row) (ptr-load-u32 up row)))
+                     (j i64 1) (e i64 (shl ne 4)))
+                (if (or (> cnt (if (= l 0) (shl m 1) m)) (> cnt (- 9223372036854775807 ne))) (return -1))
+                (set! ne (+ ne cnt))
+                (if (!= fill 0)
+                  (progn
+                    (if (> ne cap) (return -1))
+                    (while (<= j cnt)
+                      (field-put! W7AnnEdge level edges e l)
+                      (field-put! W7AnnEdge target edges e
+                                  (if (= l 0)
+                                    (ptr-load-u32 link0 (+ row j))
+                                    (ptr-load-u32 up (+ row j))))
+                      (field-put! W7AnnEdge src edges e p)
+                      (field-put! W7AnnEdge seq edges e (- i b0))
+                      (set! e (+ e 16)) (set! j (+ j 1))))))
+              (set! l (+ l 1))))
+          (set! i (+ i 1)))
+        (return ne)))
 
     ;; Stable O(E) LSB radix sort of W7AnnEdge[0..ne) by (level, target, seq) + group starts gstart[0..ng].
     ;; Caller supplies tmp scratch (>= ne * 16 bytes) and hist scratch (>= 1024 bytes = 256 x u32).

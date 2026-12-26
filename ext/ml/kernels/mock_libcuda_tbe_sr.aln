@@ -1,6 +1,6 @@
 ;;; ext/ml/kernels/mock_libcuda_tbe_sr.aln -- Zero-boxing Philox-4x32-10 BF16/FP16
 ;;; stochastic rounding & RowWiseAdagrad update loop for ext/ml/kernels/mock_libcuda_fs.aln.
-;;; Matches w7_tbe_philox4x32_10, w7ta_f32_to_bf16_sr, and w7_tbe_f32_to_f16_sr bit-for-bit.
+;;; Matches w7ta_philox4x32_10, w7ta_f32_to_bf16_sr, and w7_tbe_f32_to_f16_sr bit-for-bit.
 
 (module mock_libcuda_tbe_sr
   (export tbe-sr-pack-u16 tbe-ada-upd-loop)
