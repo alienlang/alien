@@ -81,7 +81,9 @@
     ;; Decodes a raw Snappy block from in into out (exact length out.len); returns 1 ok or 0 invalid.
     (def pq_as_snappy ((in (slice u8)) (out (slice u8 mut))) -> i64
       (let ((in_len i64 (len in)) (out_len i64 (len out)) (pos i64 0) (v i64 0) (sh i64 0) (vok i64 0))
-        (if (or (< in_len 0) (< out_len 0)) (return 0))
+        (if (or (< in_len 0) (< out_len 0)
+                (and (slice-null? in) (> in_len 0)) (and (slice-null? out) (> out_len 0)))
+          (return 0))
         (while (and (< sh 64) (< pos in_len))
           (let ((b i64 (at in pos)))
             (set! pos (+ pos 1))
@@ -162,6 +164,7 @@
     ;; Computes IEEE 802.3 CRC-32 over body using 4-byte unrolled branchless GF(2) parallel byte steps.
     (def pq_as_crc32 ((body (slice u8))) -> i64
       (let ((n i64 (len body)) (crc i64 4294967295) (i i64 0))
+        (if (or (< n 0) (and (slice-null? body) (> n 0))) (return 0))
         (while (<= (+ i 4) n)
           (let ((w i64 (load-u32 body i)))
             (set! crc (call-leaf pqw_crc32_byte crc w))
@@ -176,14 +179,47 @@
 
     ;; Returns 1 iff PqRunState consumed its entire slice cleanly with <= 7 padding values for bit-packed runs.
     (def pq_as_run_end ((st (slice u8))) -> i64
-      (if (< (len st) (sizeof PqRunState)) (return 0))
+      (if (or (slice-null? st) (< (len st) (sizeof PqRunState))) (return 0))
       (let* ((flags i64 (field-get PqRunState flags st 0))
              (pos i64 (field-get PqRunState pos st 0))
              (end i64 (field-get PqRunState end st 0))
              (rem i64 (field-get PqRunState remaining st 0))
              (left i64 (field-get PqRunState left st 0))
              (pad_lim i64 (if (!= (bit-and flags 1) 0) 7 0)))
-        (return (if (and (= (bit-and flags 2) 0) (= pos end) (= rem 0) (u<= left pad_lim)) 1 0))))))
+        (return (if (and (= (bit-and flags 2) 0) (= pos end) (= rem 0) (u<= left pad_lim)) 1 0))))
+
+    ;; Buffer growth capacity planner within PQ_MEMORY (256 MiB) and prefetch ceiling.
+    ;; Returns 0 (already fits), new_cap (> cap), or -1 on limit/overflow.
+    (def pq_as_grow_cap ((n i64) (cap i64) (used i64) (extra i64) (ceiling i64)) -> i64
+      (if (or (< n 0) (< cap 0) (< used 0) (< extra 0) (< ceiling 0)
+              (u> n 268435456) (u> used 268435456) (u> extra (- 268435456 n)))
+        (return -1))
+      (let ((need i64 (+ n extra)))
+        (if (u<= need cap) (return 0))
+        (let ((nc i64 (if (!= cap 0) (shl cap 1) 64)))
+          (if (u< nc need) (set! nc need))
+          (if (and (u<= cap ceiling) (u> nc ceiling))
+            (set! nc (if (u> need ceiling) need ceiling)))
+          (if (u> (- nc cap) (- 268435456 used)) (set! nc need))
+          (if (u> (- nc cap) (- 268435456 used)) (return -1))
+          (return nc))))
+
+    ;; Sliding input-buffer planner for pq_page_bytes.
+    ;; out[4 x i64]: [skip, keep, read_at, read_n]. Returns 1=hit at buf+skip, 0=shift+read, -1=invalid.
+    (def pq_as_page_buf_plan ((at i64) (n i64) (input_at i64) (buf_n i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 32) (< at 0) (< n 0) (< input_at 0) (< buf_n 0)) (return -1))
+      (let ((skip i64 (if (u>= at input_at) (- at input_at) -1)))
+        (if (and (u<= skip buf_n) (u<= n (- buf_n skip)))
+          (progn
+            (put-u64! out 0 skip) (put-u64! out 8 0) (put-u64! out 16 0) (put-u64! out 24 0)
+            (return 1)))
+        (let* ((keep i64 (if (u<= skip buf_n) (- buf_n skip) 0))
+               (rn i64 (- n keep)))
+          (put-u64! out 0 (if (u<= skip buf_n) skip 0))
+          (put-u64! out 8 keep)
+          (put-u64! out 16 (+ at keep))
+          (put-u64! out 24 rn)
+          (return 0))))))
 
 ;; Parquet hybrid RLE/bit-pack run decoder & bulk definition-level scanner.
 (def xa-pqw-rle-src ()
@@ -195,7 +231,10 @@
     ;; Initializes PqRunState for V1/V2 repetition or definition levels; updates req.cur_pos/bad_in.
     ;; Returns 1 ok or 0 bad (fail-closed on arbitrary unsigned max_lv).
     (def pq_as_run_init ((st (slice u8 mut)) (src (slice u8)) (req (slice u8 mut))) -> i64
-      (if (or (< (len st) (sizeof PqRunState)) (< (len req) (sizeof PqLevelsReq))) (return 0))
+      (if (or (slice-null? st) (slice-null? req)
+              (< (len st) (sizeof PqRunState)) (< (len req) (sizeof PqLevelsReq))
+              (< (len src) 0) (and (slice-null? src) (> (len src) 0)))
+        (return 0))
       (let* ((pos i64 (field-get PqLevelsReq cur_pos req 0))
              (end i64 (field-get PqLevelsReq cur_end req 0))
              (max_lv i64 (field-get PqLevelsReq max_lv req 0))
@@ -239,7 +278,9 @@
 
     ;; Pulls next value from hybrid RLE/bit-pack PqRunState over src; sets bad bit on error and returns 0.
     (def pq_as_run_next ((st (slice u8 mut)) (src (slice u8))) -> i64
-      (if (< (len st) (sizeof PqRunState)) (return 0))
+      (if (or (slice-null? st) (< (len st) (sizeof PqRunState))
+              (< (len src) 0) (and (slice-null? src) (> (len src) 0)))
+        (return 0))
       (let* ((flags i64 (field-get PqRunState flags st 0))
              (rem i64 (field-get PqRunState remaining st 0))
              (width i64 (field-get PqRunState width st 0))
@@ -315,7 +356,10 @@
     ;; Bulk-scans n_vals definition levels: rejects > max_def (returns 1 PQ_INVALID), rejects < max_def when
     ;; reject_null != 0 (returns 9 PQ_NULL), verifies pq_as_run_end, and writes present count (returns 0 PQ_OK).
     (def pq_as_run_scan_def ((st (slice u8 mut)) (src (slice u8)) (io (slice u8 mut))) -> i64
-      (if (or (< (len st) (sizeof PqRunState)) (< (len io) (sizeof PqDefScanIO)) (< (len src) 0)) (return 1))
+      (if (or (slice-null? st) (slice-null? io) (< (len st) (sizeof PqRunState))
+              (< (len io) (sizeof PqDefScanIO)) (< (len src) 0)
+              (and (slice-null? src) (> (len src) 0)))
+        (return 1))
       (let* ((n i64 (field-get PqDefScanIO n_vals io 0))
              (max_d i64 (field-get PqDefScanIO max_def io 0))
              (rej i64 (field-get PqDefScanIO reject_null io 0))
@@ -824,7 +868,7 @@
     ;; Validates Parquet FileMetaData Thrift footer into io (7136 B: [0..40) PqFooterIO, [40..992) scratch, [992..7136) PqColDesc[64]).
     ;; Returns PqStatus (0/1/5/10/11).
     (def pq_as_parse_footer_meta ((meta (slice u8)) (io (slice u8 mut))) -> i64
-      (if (or (< (len meta) 0) (< (len io) 7136)) (return 1))
+      (if (or (slice-null? io) (< (len meta) 0) (and (slice-null? meta) (> (len meta) 0)) (< (len io) 7136)) (return 1))
       (field-put! PqFooterIO status io 0 1) (field-put! PqFooterIO ncols io 0 0)
       (field-put! PqFooterIO ngroups io 0 0) (field-put! PqFooterIO total_rows io 0 0)
       (field-put! PqFooterIO groups_off io 0 0)
@@ -881,7 +925,10 @@
 
     ;; Populates groups_out[0..ngroups) from validated RowGroups list starting at io.groups_off. Returns 0 ok or 1 invalid.
     (def pq_as_parse_footer_groups ((meta (slice u8)) (groups_out (slice u8 mut)) (io (slice u8 mut))) -> i64
-      (if (or (< (len meta) 0) (< (len groups_out) 0) (< (len io) 992)) (return 1))
+      (if (or (slice-null? io) (< (len meta) 0) (< (len groups_out) 0)
+              (and (slice-null? meta) (> (len meta) 0)) (and (slice-null? groups_out) (> (len groups_out) 0))
+              (< (len io) 992))
+        (return 1))
       (let* ((end i64 (len meta)) (ncols i64 (field-get PqFooterIO ncols io 0))
              (ng i64 (field-get PqFooterIO ngroups io 0)) (pos i64 (field-get PqFooterIO groups_off io 0))
              (base i64 40) (g_off i64 688) (gstride i64 (sizeof PqGroupDesc)) (row_acc i64 0) (gi i64 0))
@@ -930,7 +977,9 @@
     ;; Single-pass O(C) indexes the byte offset of each ColumnChunk[0..ncols) in gm into offs_out[0..ncols*8).
     ;; sc requires >= 552 B for pqw_skip. Returns 0 ok or 1 invalid.
     (def pq_as_index_group_chunks ((gm (slice u8)) (offs_out (slice u8 mut)) (sc (slice u8 mut)) (ncols i64)) -> i64
-      (if (or (< (len gm) 0) (< (len offs_out) 0) (< ncols 0) (> ncols 64) (< (len offs_out) (shl ncols 3)) (< (len sc) 552))
+      (if (or (slice-null? sc) (< (len gm) 0) (< (len offs_out) 0)
+              (and (slice-null? gm) (> (len gm) 0)) (and (slice-null? offs_out) (> (len offs_out) 0))
+              (< ncols 0) (> ncols 64) (< (len offs_out) (shl ncols 3)) (< (len sc) 552))
         (return 1))
       (let ((pos i64 0) (ci i64 0))
         (while (< ci ncols)
@@ -1004,7 +1053,9 @@
     ;; Parses ColumnChunk[col_idx] in gm, verifies leaf path & bounds into PqChunkOut at io[136].
     ;; io requires 832 B: [0..40) PqChunkReq, [40..136) PqColDesc, [136..200) PqChunkOut, [200..832) scratch.
     (def pq_as_parse_chunk ((gm (slice u8)) (mb (slice u8)) (io (slice u8 mut))) -> i64
-      (if (< (len io) 832) (return 1))
+      (if (or (slice-null? io) (< (len io) 832) (< (len gm) 0) (< (len mb) 0)
+              (and (slice-null? gm) (> (len gm) 0)) (and (slice-null? mb) (> (len mb) 0)))
+        (return 1))
       (field-put! PqChunkOut codec io 136 -1) (field-put! PqChunkOut type_id io 136 -1)
       (field-put! PqChunkOut cells io 136 -1) (field-put! PqChunkOut size io 136 -1)
       (field-put! PqChunkOut data_off io 136 -1) (field-put! PqChunkOut dict_off io 136 -1)
@@ -1535,7 +1586,8 @@
     ;; Parses Thrift PageHeader from bytes into out (96 B PqPageOut + 616 B scratch = 712 B).
     ;; Returns 1 on valid header (head_len set), 0 on incomplete/invalid.
     (def pq_as_parse_page_hdr ((bytes (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len bytes) 0) (< (len out) 712)) (return 0))
+      (if (or (slice-null? out) (< (len bytes) 0) (and (slice-null? bytes) (> (len bytes) 0)) (< (len out) 712))
+        (return 0))
       (field-put! PqPageOut kind out 0 -1) (field-put! PqPageOut raw out 0 -1)
       (field-put! PqPageOut compressed out 0 -1) (field-put! PqPageOut n out 0 -1)
       (field-put! PqPageOut enc out 0 -1) (field-put! PqPageOut def out 0 -1)
@@ -1589,4 +1641,61 @@
           (if (= ok 0) (return 0))
           (field-put! PqPageOut head_len out 0 pos)
           (field-put! PqPageOut status out 0 0)
-          (return 1))))))
+          (return 1))))
+
+    ;; Validates V2/plain/dict page invariants and computes numeric bulk copy range.
+    ;; io[8 x i64] in:  [type_id, dict, vn, rows, limit, begin, end, empty_lv]
+    ;; io[8 x i64] out: [src_off, copy_bytes, count_delta, new_rows, new_in_list, 0, 0, 0]
+    ;; Returns 0=numeric ok, 2=PQ_BYTES ok (caller runs string copy), 1=PQ_INVALID.
+    (def pq_as_plain_plan ((p (slice u8)) (io (slice u8 mut))) -> i64
+      (if (or (slice-null? p) (slice-null? io) (< (len p) 96) (< (len io) 64)) (return 1))
+      (let* ((ty i64 (load-u64 io 0)) (dict i64 (load-u64 io 8)) (vn i64 (load-u64 io 16))
+             (rows i64 (load-u64 io 24)) (lim i64 (load-u64 io 32))
+             (beg i64 (load-u64 io 40)) (end i64 (load-u64 io 48)) (emp i64 (load-u64 io 56))
+             (fl i64 (field-get PqPageOut flags p 0)) (v2 i64 (bit-and fl 4))
+             (n i64 (field-get PqPageOut n p 0)) (rep i64 (field-get PqPageOut rep p 0))
+             (defn i64 (field-get PqPageOut def p 0)) (nulls i64 (field-get PqPageOut nulls p 0))
+             (prows i64 (field-get PqPageOut rows p 0)))
+        (if (or (< n 0) (< vn 0) (< rows 0) (< lim 0) (and (= dict 0) (u> rows lim))
+                (and (!= v2 0) (or (!= rep 0) (!= defn 0) (< nulls 0) (< prows 0))))
+          (return 1))
+        (if (= ty 5)
+          (progn
+            (if (and (= dict 0) (!= v2 0) (or (!= nulls 0) (!= prows n))) (return 1))
+            (if (and (!= dict 0) (u> n (shr vn 2))) (return 1))
+            (put-u64! io 24 (+ rows n))
+            (put-u64! io 32 (if (and (= dict 0) (!= n 0)) (if (= emp 0) 1 0) -1))
+            (return 2)))
+        (if (and (= dict 0) (or (u> n (- lim rows)) (and (!= v2 0) (or (!= nulls 0) (!= prows n))))) (return 1))
+        (let ((w i64 (if (or (= ty 1) (= ty 3)) 4 8)))
+          (if (or (<= ty 0) (> ty 4) (!= (umulh n w) 0) (!= vn (* n w))) (return 1))
+          (let* ((lo i64 (if (or (!= dict 0) (u>= rows beg)) rows beg))
+                 (rn i64 (+ rows n))
+                 (hi i64 (if (or (!= dict 0) (u< rn end)) rn end)))
+            (if (u>= lo hi)
+              (progn (put-u64! io 0 0) (put-u64! io 8 0) (put-u64! io 16 0))
+              (progn
+                (put-u64! io 0 (* (- lo rows) w))
+                (put-u64! io 8 (* (- hi lo) w))
+                (put-u64! io 16 (if (!= dict 0) 0 (- hi lo)))))
+            (put-u64! io 24 (+ rows n))
+            (put-u64! io 32 -1)
+            (return 0)))))
+
+    ;; Validates end-of-window and end-of-chunk invariants for pq_decode_window.
+    ;; io[13 x i64 = 104B]: [pos_pos, limit, pos_rows, g_rows, pos_cells, m_cells,
+    ;;                       m_dict, has_dict, is_list, list_n, begin, end, count].
+    ;; Returns 0=PQ_OK, 1=PQ_INVALID.
+    (def pq_as_window_finish ((io (slice u8))) -> i64
+      (if (or (slice-null? io) (< (len io) 104)) (return 1))
+      (let* ((ppos i64 (load-u64 io 0)) (lim i64 (load-u64 io 8)) (prows i64 (load-u64 io 16))
+             (grows i64 (load-u64 io 24)) (pcells i64 (load-u64 io 32)) (mcells i64 (load-u64 io 40))
+             (mdict i64 (load-u64 io 48)) (hdict i64 (load-u64 io 56)) (isl i64 (load-u64 io 64))
+             (listn i64 (load-u64 io 72)) (beg i64 (load-u64 io 80)) (end i64 (load-u64 io 88))
+             (cnt i64 (load-u64 io 96)))
+        (if (and (= ppos lim)
+                 (or (!= prows grows) (!= pcells mcells) (and (>= mdict 0) (= hdict 0))))
+          (return 1))
+        (if (!= isl 0)
+          (return (if (!= (shr listn 3) (- end beg)) 1 0))
+          (return (if (!= cnt (- end beg)) 1 0)))))))
