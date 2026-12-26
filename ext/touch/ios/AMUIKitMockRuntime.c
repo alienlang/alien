@@ -1,227 +1,112 @@
-/* Full in-memory AMUIKitOps implementation used by Linux tests; index/child ops are Alien-S leaves. */
+/* AMUIKitOps vtable for the in-memory test double in am_mock_leaf_s.aln (Typed Alien-S). The leaf holds
+ * every operation; C keeps the function pointers it cannot take and the re-entrant host destroy. */
 #include "AMUIKitMockRuntime.h"
-#include "am_ios_leaf_s.h"
 
-#define MOCK_INDEX_CAP (2U * AM_MOCK_MAX_VIEWS)
-_Static_assert(sizeof(AmIosIndexEntry) == 8U && sizeof(((AmMockView *)0)->children[0]) == 4U &&
-               MOCK_INDEX_CAP == 1024U && AM_MOCK_MAX_CHILDREN == 256U, "mock leaf ABI");
+#define MK(T, f, o) (offsetof(T, f) == (o))
+#define MKV(f, o) MK(AmMockView, f, o)
+#define MKM(f, o) MK(AmMockUIKit, f, o)
+/* The leaf reads the mock, a presentation and a list window as little-endian u32 words. */
+_Static_assert(sizeof(void *) == 8U && sizeof(bool) == 1U && sizeof(AmMockView) == 3696U &&
+               MKV(alive, 0) && MKV(node_id, 4) && MKV(kind, 8) && MKV(parent_id, 12) && MKV(children, 16) &&
+               MKV(child_count, 1040) && MKV(x_q4, 1044) && MKV(props, 1060) && MKV(bg_rgba, 1192) &&
+               MKV(text, 1208) && MKV(placeholder, 2232) && MKV(text_len, 3256) && MKV(placeholder_len, 3258) &&
+               MKV(native_kind, 3260) && MKV(native_kind_len, 3326) && MKV(native_config, 3328) &&
+               MKV(native_config_len, 3456) && MKV(handlers, 3460) && MKV(handler_epoch, 3536) &&
+               MKV(tap_handler_id, 3612) && MKV(list_id, 3620) && MKV(scroll_gen, 3636) &&
+               MKV(bind_incarnation, 3648) && MKV(item_h_q4, 3656) && MKV(content_h_q4, 3664) &&
+               MKV(scroll_y_q4, 3688), "mock view leaf ABI");
+_Static_assert(sizeof(AmMockUIKit) == 1911104U && MKM(ids, 1892352) && MKM(free_slots, 1900544) &&
+               MKM(free_count, 1902592) && MKM(next_slot, 1902596) && MKM(live_count, 1902600) &&
+               MKM(root_id, 1902604) && MKM(mutation_calls, 1902608) && MKM(reset_calls, 1902612) &&
+               MKM(measure_calls, 1902616) && MKM(last_insert_order, 1902620) && MKM(last_frame_order, 1902624) &&
+               MKM(present_order, 1902628) && MKM(presentation, 1902632) && MKM(presentation_titles, 1902888) &&
+               MKM(presentation_depth, 1911080) && MKM(fail_on_mutation_n, 1911084) &&
+               MKM(destroy_host_on_next_set_frame, 1911088) && MKM(host_for_reentrant_destroy, 1911096) &&
+               sizeof(AmIosPresentation) == 32U && MK(AmIosPresentation, root_node_id, 4) &&
+               MK(AmIosPresentation, title_utf8, 16) && MK(AmIosPresentation, title_len, 24) &&
+               sizeof(AmIosListWindow) == 72U && MK(AmIosListWindow, item_h_q4, 16) &&
+               MK(AmIosListWindow, content_h_q4, 24) && MK(AmIosListWindow, restore_scroll_y_q4, 48) &&
+               MK(AmIosListWindow, scroll_gen, 56) && MK(AmIosListWindow, bind_incarnation, 64), "mock leaf ABI");
+_Static_assert(AM_MOCK_MAX_VIEWS == 512U && AM_MOCK_MAX_CHILDREN == 256U && AM_MOCK_MAX_TEXT == 1024U &&
+               AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_OOM == -7 && AM_IOS_ERR_HOST_APPLY == -101 &&
+               AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 && AM_VIEW_NATIVE == 12 &&
+               AM_VIEW_KIND_COUNT_UI == 13 && AM_PROP_BG_RGBA == 1 && AM_PROP_FG_RGBA == 2 &&
+               AM_PROP_FONT_SIZE_Q4 == 3 && AM_PROP_FONT_WEIGHT == 4 && AM_PROP_OPACITY_Q8 == 8 &&
+               AM_PROP_ENABLED == 11 && AM_PROP_SCROLL_CONTENT_H == 17 && AM_PROP_SCALE_Q8 == 23 &&
+               AM_PROP_FOCUSED == 32 && AM_PROP_TEXT == 100 && AM_PROP_PLACEHOLDER == 101 &&
+               AM_PROP_NATIVE_KIND == 108 && AM_PROP_NATIVE_CONFIG == 109 && AM_NATIVE_KIND_MAX_BYTES == 64U &&
+               AM_EV_TAP == 2 && AM_EV_SCROLL == 6 && AM_EV_SWIPE == 11 && AM_EV_REFRESH == 12 &&
+               AM_EV_PINCH == 15 && AM_EV_DOUBLE_TAP == 17 && AM_EV_NATIVE_EVENT == 18 &&
+               AM_EV_KIND_MAX_UI == 18 && AM_IOS_MAX_PRESENT_DEPTH == 8U && AM_Q4_COORD_MAX == 536870911 &&
+               sizeof(((AmMockView *)0)->native_config) == 128U, "mock constants");
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(hidden)
+#endif
+int64_t am_mock_s_find(const uint32_t *m, int64_t id);
+int64_t am_mock_s_reset(uint32_t *m);
+int64_t am_mock_s_create(uint32_t *m, int64_t id, int64_t kind);
+int64_t am_mock_s_destroy(uint32_t *m, int64_t id);
+int64_t am_mock_s_root(uint32_t *m, int64_t id);
+int64_t am_mock_s_insert(uint32_t *m, int64_t p, int64_t id, int64_t at);
+int64_t am_mock_s_remove(uint32_t *m, int64_t p, int64_t id);
+int64_t am_mock_s_move(uint32_t *m, int64_t p, int64_t id, int64_t to);
+int64_t am_mock_s_frame(uint32_t *m, int64_t id, int64_t x, int64_t y, int64_t w, int64_t h);
+int64_t am_mock_s_i32(uint32_t *m, int64_t id, int64_t p, int64_t x);
+int64_t am_mock_s_str(uint32_t *m, int64_t id, int64_t p, const uint8_t *s, int64_t n);
+int64_t am_mock_s_unset(uint32_t *m, int64_t id, int64_t p);
+int64_t am_mock_s_bind(uint32_t *m, int64_t id, int64_t ev, int64_t hd, int64_t ep, int64_t inc,
+                              int64_t gen, int64_t jump);
+int64_t am_mock_s_present(uint32_t *m, const uint32_t *e, int64_t n);
+int64_t am_mock_s_window(uint32_t *m, int64_t id, const uint32_t *w);
+int64_t am_mock_s_scroll(uint32_t *m, int64_t id, int64_t y, int64_t seq, int64_t inc);
+int64_t am_mock_s_measure(uint32_t *m, int64_t fs, int64_t mw, int64_t ml, const uint8_t *s, int64_t n,
+                                 uint32_t *ow, uint32_t *oh);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+#define W(c) ((uint32_t *)(void *)(c))
 
 void am_mock_uikit_init(AmMockUIKit *m) { am_memset(m, 0, sizeof(*m)); }
-static uint32_t find_slot(const AmMockUIKit *m, uint32_t id) {
-  return (uint32_t)am_ios_s_index_get((const uint32_t *)(const void *)m->ids, MOCK_INDEX_CAP, id);
+const AmMockView *am_mock_uikit_find(const AmMockUIKit *m, uint32_t id) {
+  return (const AmMockView *)(uintptr_t)am_mock_s_find((const uint32_t *)(const void *)m, id);
 }
-/* Id index op 1=put (512 keys in 1024 buckets never fills), 2=erase. */
-static void ids_op(AmMockUIKit *m, uint32_t id, uint32_t slot, int64_t op) {
-  (void)am_ios_s_index_op((uint32_t *)(void *)m->ids, MOCK_INDEX_CAP | (op << 32), id, slot);
-}
-/* Child op 1=insert at pos, 2=remove, 3=move to pos; returns new count (move: 0) or -1. */
-static int64_t ch_op(AmMockView *v, uint32_t id, uint32_t pos, int64_t op) {
-  return am_ios_s_children_op(v->children, v->child_count, id, pos | (op << 32));
-}
-static AmMockView *find(const AmMockUIKit *m, uint32_t id) {
-  uint32_t slot = find_slot(m, id);
-  return slot ? (AmMockView *)&m->views[slot - 1U] : NULL;
-}
-const AmMockView *am_mock_uikit_find(const AmMockUIKit *m, uint32_t id) { return m ? find(m, id) : NULL; }
-static int bump(AmMockUIKit *m) {
-  m->mutation_calls++;
-  return m->fail_on_mutation_n && m->mutation_calls == m->fail_on_mutation_n ? AM_IOS_ERR_HOST_APPLY : AM_OK;
-}
-static AmMockView *bump_find(AmMockUIKit *m, uint32_t id, int *rc) {
-  if ((*rc = bump(m)) != AM_OK) return NULL;
-  AmMockView *v = find(m, id);
-  if (!v) *rc = AM_ERR_INVALID;
-  return v;
-}
-static void sync_aliases(AmMockView *v) {
-  v->bg_rgba = v->props[AM_PROP_BG_RGBA];
-  v->fg_rgba = v->props[AM_PROP_FG_RGBA];
-  v->font_size_q4 = v->props[AM_PROP_FONT_SIZE_Q4];
-  v->enabled = v->props[AM_PROP_ENABLED];
-}
-static int reset(void *c) {
-  AmMockUIKit *m = c;
-  m->reset_calls++;
-  for (uint32_t i = 0; i < m->next_slot; i++) m->views[i].alive = false;
-  am_memset(m->ids, 0, sizeof(m->ids));
-  m->free_count = m->next_slot = m->live_count = m->root_id = m->presentation_depth = 0;
-  return AM_OK;
-}
-static int create(void *c, uint32_t id, AmViewKind k) {
-  AmMockUIKit *m = c;
-  int rc = bump(m);
-  if (rc) return rc;
-  if (!id || (uint32_t)k >= (uint32_t)AM_VIEW_KIND_COUNT_UI || find_slot(m, id)) return AM_ERR_INVALID;
-  if (m->live_count == AM_MOCK_MAX_VIEWS) return AM_ERR_OOM;
-  uint32_t slot = m->free_count ? m->free_slots[--m->free_count] : m->next_slot++;
-  AmMockView *v = &m->views[slot];
-  am_memset(v, 0, sizeof(*v));
-  v->alive = true; v->node_id = id; v->kind = k;
-  for (uint32_t p = 1; p <= AM_PROP_FOCUSED; p++) v->props[p] = am_prop_i32_default((uint16_t)p);
-  sync_aliases(v);
-  ids_op(m, id, slot + 1U, 1);
-  m->live_count++;
-  return AM_OK;
-}
-static int destroy(void *c, uint32_t id) {
-  AmMockUIKit *m = c;
-  int rc;
-  AmMockView *v = bump_find(m, id, &rc);
-  if (!v) return rc;
-  if (v->child_count || v->parent_id || m->root_id == id) return AM_ERR_INVALID;
-  ids_op(m, id, 0, 2);
-  m->free_slots[m->free_count++] = (uint32_t)(v - m->views);
-  v->alive = false;
-  m->live_count--;
-  return AM_OK;
-}
-static int root(void *c, uint32_t id) {
-  AmMockUIKit *m = c;
-  int rc = bump(m);
-  if (rc) return rc;
-  if (id && !find(m, id)) return AM_ERR_INVALID;
-  m->root_id = id;
-  return AM_OK;
-}
-static int insert(void *c, uint32_t p, uint32_t id, uint32_t at) {
-  AmMockUIKit *m = c;
-  int rc = bump(m);
-  if (rc) return rc;
-  m->last_insert_order = m->mutation_calls;
-  AmMockView *pv = find(m, p), *v = find(m, id);
-  int64_t nc = pv && v && !v->parent_id && pv->child_count < AM_MOCK_MAX_CHILDREN ? ch_op(pv, id, at, 1) : -1;
-  if (nc < 0) return AM_ERR_INVALID;
-  pv->child_count = (uint32_t)nc; v->parent_id = p;
-  return AM_OK;
-}
-static int remove_c(void *c, uint32_t p, uint32_t id) {
-  AmMockUIKit *m = c;
-  int rc;
-  AmMockView *pv = bump_find(m, p, &rc), *v = pv ? find(m, id) : NULL;
-  if (!pv) return rc;
-  if (!v || v->parent_id != p) return AM_ERR_INVALID;
-  int64_t nc = ch_op(pv, id, 0, 2);
-  if (nc < 0) return AM_ERR_INVALID;
-  pv->child_count = (uint32_t)nc; v->parent_id = 0;
-  return AM_OK;
-}
-static int move(void *c, uint32_t p, uint32_t id, uint32_t to) {
-  int rc;
-  AmMockView *v = bump_find(c, p, &rc);
-  if (!v) return rc;
-  return ch_op(v, id, to, 3) == 0 ? AM_OK : AM_ERR_INVALID;
-}
+static int reset(void *c) { return (int)am_mock_s_reset(W(c)); }
+static int create(void *c, uint32_t id, AmViewKind k) { return (int)am_mock_s_create(W(c), id, (uint32_t)k); }
+static int destroy(void *c, uint32_t id) { return (int)am_mock_s_destroy(W(c), id); }
+static int root(void *c, uint32_t id) { return (int)am_mock_s_root(W(c), id); }
+static int insert(void *c, uint32_t p, uint32_t id, uint32_t at) { return (int)am_mock_s_insert(W(c), p, id, at); }
+static int remove_c(void *c, uint32_t p, uint32_t id) { return (int)am_mock_s_remove(W(c), p, id); }
+static int move(void *c, uint32_t p, uint32_t id, uint32_t to) { return (int)am_mock_s_move(W(c), p, id, to); }
 static int frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h) {
-  AmMockUIKit *m = c;
-  int rc;
-  AmMockView *v = bump_find(m, id, &rc);
-  if (!v) return rc;
-  m->last_frame_order = m->mutation_calls;
-  v->x_q4 = x; v->y_q4 = y; v->w_q4 = w; v->h_q4 = h;
-  if (m->destroy_host_on_next_set_frame && m->host_for_reentrant_destroy) {
-    m->destroy_host_on_next_set_frame = false;
-    am_ios_host_destroy(m->host_for_reentrant_destroy);
-  }
+  int rc = (int)am_mock_s_frame(W(c), id, x, y, w, h);
+  if (rc != 1) return rc;
+  am_ios_host_destroy(((AmMockUIKit *)c)->host_for_reentrant_destroy); /* the leaf cleared the flag */
   return AM_OK;
 }
-static int i32(void *c, uint32_t id, uint16_t p, int32_t x) {
-  int rc;
-  AmMockView *v = bump_find(c, id, &rc);
-  if (!v) return rc;
-  if (p > AM_PROP_FOCUSED || !am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, p)) return AM_ERR_INVALID;
-  v->props[p] = x;
-  sync_aliases(v);
-  return AM_OK;
-}
+static int i32(void *c, uint32_t id, uint16_t p, int32_t x) { return (int)am_mock_s_i32(W(c), id, p, x); }
 static int str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t n) {
-  int rc;
-  AmMockView *v = bump_find(c, id, &rc);
-  if (!v) return rc;
-  uint8_t *d = NULL;
-  uint16_t *ln = NULL, cap = (uint16_t)AM_MOCK_MAX_TEXT;
-  if (p == AM_PROP_TEXT) { d = v->text; ln = &v->text_len; }
-  else if (p == AM_PROP_PLACEHOLDER) { d = v->placeholder; ln = &v->placeholder_len; }
-  else if (p == AM_PROP_NATIVE_KIND) { d = v->native_kind; ln = &v->native_kind_len; cap = (uint16_t)AM_NATIVE_KIND_MAX_BYTES; }
-  else if (p == AM_PROP_NATIVE_CONFIG) { d = v->native_config; ln = &v->native_config_len; cap = (uint16_t)sizeof(v->native_config); }
-  if (d) { uint16_t z = n < cap ? n : cap; if (z) am_memcpy(d, s, z); *ln = z; }
-  return AM_OK;
+  return (int)am_mock_s_str(W(c), id, p, s, n);
 }
-static int unset(void *c, uint32_t id, uint16_t p) {
-  int rc;
-  AmMockView *v = bump_find(c, id, &rc);
-  if (!v) return rc;
-  if (p == AM_PROP_TEXT) v->text_len = 0;
-  else if (p == AM_PROP_PLACEHOLDER) v->placeholder_len = 0;
-  else if (p == AM_PROP_NATIVE_CONFIG) v->native_config_len = 0;
-  else if (p <= AM_PROP_FOCUSED && am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, p)) {
-    v->props[p] = am_prop_i32_default(p); sync_aliases(v);
-  } else if (!am_profile_prop_str_admitted(AM_PROFILE_UI_V1, p)) return AM_ERR_INVALID;
-  return AM_OK;
-}
+static int unset(void *c, uint32_t id, uint16_t p) { return (int)am_mock_s_unset(W(c), id, p); }
 static int bind_event(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
                       uint64_t incarnation, uint32_t gen, uint32_t jump) {
-  int rc;
-  AmMockView *v = bump_find(c, id, &rc);
-  if (!v) return rc;
-  if (ev > AM_EV_KIND_MAX_UI || !am_profile_event_bindable(AM_PROFILE_UI_V1, v->kind, ev)) return AM_ERR_INVALID;
-  v->handlers[ev] = hd; v->handler_epoch[ev] = ep;
-  if (ev == AM_EV_TAP) { v->tap_handler_id = hd; v->tap_view_epoch = ep; }
-  if (ev == AM_EV_SCROLL) { v->bind_incarnation = incarnation; v->scroll_gen = gen; v->jump_seq = jump; }
-  return AM_OK;
+  return (int)am_mock_s_bind(W(c), id, ev, hd, ep, (int64_t)incarnation, gen, jump);
 }
 static int tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) { return bind_event(c, id, AM_EV_TAP, hd, ep, 0, 0, 0); }
 static int present(void *c, const AmIosPresentation *e, uint8_t n, uint32_t ep) {
-  (void)ep;
-  AmMockUIKit *m = c;
-  int rc = bump(m);
-  if (rc) return rc;
-  if (n > AM_IOS_MAX_PRESENT_DEPTH) return AM_ERR_INVALID;
-  for (uint32_t i = 0; i < n; i++) if (!find(m, e[i].root_node_id)) return AM_ERR_INVALID;
-  m->present_order = m->mutation_calls;
-  m->presentation_depth = n;
-  for (uint32_t i = 0; i < n; i++) {
-    m->presentation[i] = e[i];
-    uint16_t len = e[i].title_len < AM_MOCK_MAX_TEXT ? e[i].title_len : AM_MOCK_MAX_TEXT;
-    if (len) am_memcpy(m->presentation_titles[i], e[i].title_utf8, len);
-    m->presentation[i].title_utf8 = m->presentation_titles[i];
-    m->presentation[i].title_len = len;
-  }
-  return AM_OK;
+  (void)ep; return (int)am_mock_s_present(W(c), (const uint32_t *)(const void *)e, n);
 }
 static int window(void *c, uint32_t id, const AmIosListWindow *w) {
-  int rc;
-  AmMockView *v = bump_find(c, id, &rc);
-  if (!v) return rc;
-  if (v->kind != AM_VIEW_LAZY_LIST) return AM_ERR_INVALID;
-  v->list_id = w->list_id; v->total = w->total_items; v->first = w->first_idx; v->end = w->end_idx;
-  v->item_h_q4 = w->item_h_q4; v->content_h_q4 = w->content_h_q4;
-  v->logical_base_y_q4 = w->logical_base_y_q4; v->window_origin_y_q4 = w->window_origin_y_q4;
-  v->scroll_y_q4 = w->restore_scroll_y_q4; v->scroll_gen = w->scroll_gen;
-  v->jump_seq = w->jump_seq; v->bind_incarnation = w->bind_incarnation;
-  return AM_OK;
+  return (int)am_mock_s_window(W(c), id, (const uint32_t *)(const void *)w);
 }
 static int scroll(void *c, uint32_t id, int64_t y, uint32_t seq, uint64_t incarnation, bool restore) {
-  (void)restore;
-  int rc;
-  AmMockView *v = bump_find(c, id, &rc);
-  if (!v) return rc;
-  if (v->kind != AM_VIEW_LAZY_LIST && v->kind != AM_VIEW_SCROLL_VIEW) return AM_ERR_INVALID;
-  int64_t max = (v->kind == AM_VIEW_LAZY_LIST ? v->content_h_q4 : v->props[AM_PROP_SCROLL_CONTENT_H]) - v->h_q4;
-  v->scroll_y_q4 = am_clamp_i64(y, 0, max < 0 ? 0 : max);
-  v->jump_seq = seq; v->bind_incarnation = incarnation;
-  return AM_OK;
+  (void)restore; return (int)am_mock_s_scroll(W(c), id, y, seq, (int64_t)incarnation);
 }
 static int measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw, uint16_t ml,
                    const uint8_t *s, uint16_t n, int32_t *ow, int32_t *oh) {
   (void)fid; (void)fw;
-  ((AmMockUIKit *)c)->measure_calls++;
-  int64_t w = (int64_t)am_utf8_codepoints(s, n) * (fs > 0 ? fs / 2 : 112);
-  int32_t lines = 1;
-  if (mw > 0 && w > mw) { lines = (int32_t)((w + mw - 1) / mw); w = mw; }
-  if (ml && lines > ml) lines = ml;
-  *ow = (int32_t)am_clamp_i64(w, 0, AM_Q4_COORD_MAX);
-  *oh = (int32_t)am_clamp_i64((int64_t)lines * (fs > 0 ? (int64_t)fs * 5 / 4 : 280), 0, AM_Q4_COORD_MAX);
-  return AM_OK;
+  return (int)am_mock_s_measure(W(c), fs, mw, ml, s, n, (uint32_t *)(void *)ow, (uint32_t *)(void *)oh);
 }
 AMUIKitOps am_mock_uikit_ops(void) {
   return (AMUIKitOps){

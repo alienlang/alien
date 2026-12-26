@@ -1668,7 +1668,8 @@
                              "-unexported_symbol _am_core_s_* -unexported_symbol _am_anim_s_* "
                              "-unexported_symbol _am_layout_s_* -unexported_symbol _am_rec_s_* "
                              "-unexported_symbol _am_codec_s_*` "
-                             "when archiving into a static framework) "
+                             "when archiving into a static framework, and prelink any adapter that includes "
+                             "`am_native_service_val.h` in that same `ld -r`, since it needs `_am_ios_s_nsv_str`) "
                              "in Other Linker Flags. For non-AOT-only AMBC builds (removing `ALIEN_TOUCH_AOT_ONLY`), "
                              "also compile `ext/touch/core/am_vm_leaf_s.aln` (`--alien-s --hidden --target "
                              "aarch64-apple-ios --minos 15.0 -O2 --verify-ir`), link `am_vm_leaf_s_ios_arm64.o`, "
@@ -1688,6 +1689,7 @@
                              "publish a package that carries the flags: SwiftPM rejects `unsafeFlags` in a remote dependency.\n"))
                  (rt-dir (cat art-dir "/alien_touch_runtime"))
                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+                 ;; The iOS leaf also holds the JSON string scanner, so the package needs no extra object.
                  (specs (cons (vec "lib/touch/am_ios_leaf_s.aln" "am_ios_leaf_s" nil)
                           (cons (vec "ext/touch/ios/am_uikit_leaf_s.aln" "am_uikit_leaf_s" t)
                                 (pack-common-leaves))))

@@ -48,6 +48,8 @@ int64_t am_ios_s_amev_write(uint8_t *dst, int64_t dst_len, const uint8_t *str_b,
                             const int64_t *hdr, const int64_t *rec);
 int64_t am_ios_s_event_op(const uint32_t *nodes, const uint32_t *ids, uint32_t *aux, const uint8_t *str_b,
                           int64_t str_len, int64_t *meta);
+/* The JSON string scanner for am_native_service_val.h. */
+int64_t am_ios_s_nsv_str(const uint8_t *s, int64_t len, uint8_t *out, int64_t cap, int64_t *io);
 int64_t am_uikit_s_q4(double x);
 int64_t am_uikit_s_weight_idx(int64_t w);
 int64_t am_uikit_s_rgba_dark(int64_t rgba);

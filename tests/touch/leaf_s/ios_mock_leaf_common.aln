@@ -1,0 +1,225 @@
+;;; Build the mock UIKit leaf for the leaf suites that link AMUIKitMockRuntime.c. The leaf has its own object,
+;;; which app links never take, so it does not belong in ensure-core-leaves.
+(module ios_mock_leaf_common
+  (import sh :as sh)
+  (import str :as s)
+  (import ios_leaf_s_common :as common)
+  (import ios_uikit_leaf_s_fixtures_b :as ufxb)
+  (export mock-leaf-obj mock-leaf-for leaf-cases-check)
+
+  ;; Compile ext/touch/ios/am_mock_leaf_s.aln for `tgt` once into `wd`, and return the object path whether or
+  ;; not the compile worked, so the link that needs it reports the failure.
+  (def mock-leaf-for ((root str) (wd str) (tgt str)) -> str (!io !exec !fs-ro)
+    (let ((o (sh/path-join wd (cat "am_mock_leaf_s_" tgt ".o"))))
+      (if (sh/file-p o) nil
+        (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt
+                                    "-O2" "--verify-ir"
+                                    "--file" (sh/path-join root "ext/touch/ios/am_mock_leaf_s.aln")
+                                    "--out-obj" o) "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] mock leaf build:\n" (at r 2))) nil)))
+      o))
+
+  ;; The mock leaf for the host the suite is running on.
+  (def mock-leaf-obj ((root str) (wd str)) -> str (!io !exec !fs-ro)
+    (mock-leaf-for root wd (common/host-target)))
+
+  ;; Faults in the mock leaf: label, the ios_mock_cases.aln check that must fail, old and new source text.
+  (def- mock-mutants () -> (list (vec str))
+    (list
+          (vec "font default" "17" "((= p 3) (return 224))" "((= p 3) (return 225))")
+          (vec "kind cap" "2" "(u>= kind 13) (!= (call-leaf mk-slot" "(u> kind 13) (!= (call-leaf mk-slot")
+          (vec "insert order stamp" "5" "(ptr-put-u32! m 475655 (ptr-load-u32 m 475652))" "(ptr-put-u32! m 475655 0)")
+          (vec "insert linked" "6" "(!= (ptr-load-u32 m (+ b 3)) 0) (>= n 256)" "(= (ptr-load-u32 m (+ b 3)) 999) (>= n 256)")
+          (vec "insert at end" "4" "(>= n 256) (u> at n)" "(>= n 256) (u>= at n)")
+          (vec "children cap" "40" "(>= n 256)" "(> n 256)")
+          (vec "move bound" "7" "(>= i n) (u>= to n)" "(>= i n) (u> to n)")
+          (vec "remove parent" "45" "(!= (ptr-load-u32 m (+ b 3)) p)" "(= (ptr-load-u32 m (+ b 3)) 999)")
+          (vec "destroy root" "9" "(= (ptr-load-u32 m 475651) id)" "(= (ptr-load-u32 m 475651) 999)")
+          (vec "slot reuse" "10" "(if (> (ptr-load-u32 m 475648) 0)" "(if (> (ptr-load-u32 m 475648) 999)")
+          (vec "frame stamp" "11" "(ptr-put-u32! m 475656 (ptr-load-u32 m 475652))" "(ptr-put-u32! m 475656 0)")
+          (vec "i32 profile" "12" "(> p 32)) (return -1))" "(> p 33)) (return -1))")
+          (vec "text cap" "13" "(cap i64 1024)" "(cap i64 1025)")
+          (vec "native kind cap" "14" "(set! cap 64)" "(set! cap 65)")
+          (vec "unset native kind" "16" "((= p 109) (call-leaf mk-len m (+ b 864) 0 0))" "((= p 108) (call-leaf mk-len m (+ b 864) 0 0))")
+          (vec "unset profile" "17" "(> p 109)) (return -1)))" "(> p 110)) (return -1)))")
+          (vec "tap alias" "18" "(ptr-put-u32! m (+ b 903) hd)" "(ptr-put-u32! m (+ b 903) 0)")
+          (vec "scroll provenance" "19" "(ptr-put-u32! m (+ b 909) gen)" "(ptr-put-u32! m (+ b 909) 0)")
+          (vec "native event kind" "20" "(and (= ev 18) (= kind 12))" "(and (= ev 18) (>= kind 0))")
+          (vec "bind range" "21" "(u<= (- ev 2) 4)" "(u<= (- ev 2) 5)")
+          (vec "present depth cap" "22" "(if (u> n 8) (return -1))" "(if (u> n 9) (return -1))")
+          (vec "present root check" "23" "(if (< (call-leaf mk-find m (ptr-load-u32 e (+ (shl i 3) 1))) 0) (return -1))" "(if (< (call-leaf mk-find m (ptr-load-u32 e (+ (shl i 3) 1))) -1) (return -1))")
+          (vec "title cap" "24" "(z i64 (if (< len 1024) len 1024))" "(z i64 (if (< len 1025) len 1025))")
+          (vec "window kind" "26" "(!= (ptr-load-u32 m (+ b 2)) 9) (return -1))" "(= (ptr-load-u32 m (+ b 2)) 99) (return -1))")
+          (vec "scroll clamp" "27" "((> y hi) hi)" "((> y hi) y)")
+          (vec "scroll view content" "28" "(ptr-load-u32 m (+ b 282))" "(ptr-load-u32 m (+ b 281))")
+          (vec "measure wrap" "30" "(/ (+ (- w 1) mw) mw)" "(/ w mw)")
+          (vec "measure lines" "31" "(> lines ml)) (set! lines ml)" "(> lines ml)) (set! lines lines)")
+          (vec "code points" "32" "(!= (bit-and (at s i) 192) 128)" "(!= (bit-and (at s i) 192) 999)")
+          (vec "failure injection" "34" "(= n (ptr-load-u32 m 477771))) -101 0)" "(= n 999999)) -101 0)")
+          (vec "reentrant frame" "36" "4294967040)) (return 1)))" "4294967040)) (return 0)))")
+          (vec "reset live" "38" "(ptr-put-u32! m 475650 0) (ptr-put-u32! m 475651 0)" "(ptr-put-u32! m 475650 1) (ptr-put-u32! m 475651 0)")
+          (vec "view cap" "41" "(= (ptr-load-u32 m 475650) 512)" "(= (ptr-load-u32 m 475650) 513)")
+          (vec "backward shift" "42" "(< (bit-and (- hole h) 1023) (bit-and (- i h) 1023))" "(< (bit-and (- hole h) 1023) 0)")
+          (vec "aliases" "1" "(ptr-put-u32! m (+ b 299) (ptr-load-u32 m (+ b 267)))" "(ptr-put-u32! m (+ b 299) 0)")))
+
+  ;; Faults in the JSON string scanner, in the same form for ios_nsv_cases.aln.
+  (def- nsv-mutants () -> (list (vec str))
+    (list
+          (vec "hex digits" "11" "(u<= q 5)" "(u<= q 6)")
+          (vec "escape n" "9" "((= c 110) (set! c 10))" "((= c 110) (set! c 11))")
+          (vec "surrogate pair" "10" "0x10000)))" "0x10001)))")
+          (vec "lone low" "29" "(= (shr c 10) 55)) (return 0))" "(= (shr c 10) 99)) (return 0))")
+          (vec "nul escape" "11" "(<= c 0)" "(< c 0)")
+          (vec "raw control" "12" "(if (< c 32) (return 0))" "(if (< c 0) (return 0))")
+          (vec "utf8 check" "13" "(= (call-leaf am_ios_s_utf8_ok out n 0) 0)" "(= (call-leaf am_ios_s_utf8_ok out n 0) 999)")
+          (vec "string cap" "15" "(>= (+ n more) cap)" "(> (+ n more) cap)")
+          (vec "hex4 bound" "30" "(> p (- n 4))" "(> p (- n 3))")))
+
+  ;; Link one pure Alien case driver to a leaf object, run it plainly and under Valgrind, then require each
+  ;; planted fault in that leaf to fail its own check.
+  (def- cases-check ((root str) (wd str) (stem str) (leaf-obj str) (leaf-src str)
+                     (mutants (list (vec str))) (from i64)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((target (common/host-target)) (cc (or (common/find-tool "clang") (common/find-tool "gcc"))))
+      (if (or (equal target "") (null cc))
+        (progn (print (cat "[SKIP] test_ios_leaf_s (" stem "): no host target or C compiler")) 1)
+        (let* ((alien (sh/path-join root "build/alien"))
+               (drv (sh/path-join wd (cat stem ".o")))
+               (bin (sh/path-join wd stem))
+               (co (sh/exec-cmd (list alien "--target" target "--lib-dir" (sh/path-join root "lib")
+                                      "--strict-types" "--caps" "ffi,io" "-O2"
+                                      "--file" (sh/path-join root (cat "tests/touch/leaf_s/" stem ".aln"))
+                                      "--out-obj" drv) ""))
+               (li (if (fx= (at co 0) 0)
+                     (sh/exec-cmd (list cc drv leaf-obj "-lm" "-o" bin) "") co))
+               (rr (if (fx= (at li 0) 0) (sh/exec-cmd (list bin) "") li))
+               (vg (common/find-tool "valgrind"))
+               (vr (if (or (null vg) (not (fx= (at rr 0) 0))) rr
+                     (sh/exec-cmd (list vg "--error-exitcode=99" "-q" bin) ""))))
+          (cond
+            ((not (fx= (at vr 0) 0))
+             (progn (print-err (cat "[FAIL] " stem ":\n" (at vr 1) (at vr 2))) -1))
+            ((not (fx= (common/leaf-mutant-loop alien cc wd
+                                                (read-file (sh/path-join root leaf-src)) drv mutants nil from 0) 0)) -1)
+            (t (progn (print (s/trim (at rr 1)))
+                      (if (null vg)
+                        (progn (print (cat "[SKIP] test_ios_leaf_s (" stem ", Valgrind): valgrind not found")) 1)
+                        0))))))))
+
+  ;; Faults in the C header, in the same form for ios_nsv_c_cases.aln.
+  (def- nsv-c-mutants () -> (list (vec str))
+    (list
+          (vec "url scheme" "1" "am_memcmp(s, \"https://\"" "am_memcmp(s, \"https:/x\"")
+          (vec "label dot" "3" "(lbl == 0U || lbl > 63U" "(lbl == 999U || lbl > 63U")
+          (vec "single label" "3" "labels < 1U" "labels < 0U")
+          (vec "tld letter" "4" "last_first < 'a'" "last_first < '0'")
+          (vec "label cap" "6" "(++lbl > 63U)" "(++lbl > 64U)")
+          (vec "host cap" "7" "i - 8U > 253U" "i - 8U > 255U")
+          (vec "url cap" "8" "len > 2048U" "len > 2049U")
+          (vec "percent escape" "5" "i + 2U >= len" "i + 2U > len")
+          (vec "rest chars" "5" "case '#': return true;" "case '#': case ' ': return true;")
+          (vec "service id" "18" "\"native.clipboard\") ? 2" "\"native.clipboare\") ? 2")
+          (vec "key reuse" "19" "((seen & 2U)" "((seen & 8U)")
+          (vec "share text cap" "24" "? 1024U" "? 1025U")
+          (vec "clipboard cap" "25" ": 7800U;" ": 7801U;")
+          (vec "url value cap" "26" "out->url, 2048U" "out->url, 2049U")
+          (vec "title cap" "27" "out->title, 120U" "out->title, 121U")
+          (vec "clipboard empty" "22" "(svc == 2 && out->text_len == 0U)" "(svc == 9 && out->text_len == 0U)")
+          (vec "required args" "22" "!out->has_text && !out->has_url" "!out->has_title && !out->has_url")
+          (vec "trailing" "20" "i + 1U) != body_len" "i + 1U) == 999999U")
+          (vec "url check in json" "23" "!am_https_url_valid(out->url" "0 && !am_https_url_valid(out->url")))
+
+  ;; The C probe includes the header as a host does, and pins the argument layout the driver reads.
+  (def- nsv-probe-src () -> str
+    (cat "#include \"am_native_service_val.h\"\n"
+         "#include <stddef.h>\n"
+         "_Static_assert(offsetof(AmNativeServiceArgs, title_len) == 128, \"title_len\");\n"
+         "_Static_assert(offsetof(AmNativeServiceArgs, text) == 136, \"text\");\n"
+         "_Static_assert(offsetof(AmNativeServiceArgs, text_len) == 7944, \"text_len\");\n"
+         "_Static_assert(offsetof(AmNativeServiceArgs, url_len) == 10008, \"url_len\");\n"
+         "int64_t am_test_https(const uint8_t *s, int64_t n) { return am_https_url_valid(s, (size_t)n); }\n"
+         "int64_t am_test_json(const char *id, const uint8_t *s, int64_t n, void *g) {\n"
+         "  return am_validate_native_service_json(id, s, (size_t)n, g) == AM_OK; }\n"))
+
+  ;; Compile the probe against the header in `hdr-dir`, which holds a planted fault for a mutant.
+  (def- nsv-probe ((root str) (wd str) (cc str) (hdr-dir str) (out str)) -> any (!io !fs !exec)
+    (let ((src (sh/path-join wd "nsv_probe.c")))
+      (write-file src (nsv-probe-src))
+      (sh/exec-cmd (list cc "-std=c11" "-O2" (cat "-I" hdr-dir)
+                         (cat "-I" (sh/path-join root "ext/touch/core")) "-c" src "-o" out) "")))
+
+  ;; Plant one fault in a copy of the header, and require its own driver check to fail.
+  (def- nsv-c-mutant-one ((root str) (wd str) (cc str) (hdr str) (drv str) (leaf str) (sp (vec str)) (i i64)) -> i64
+    (!io !fs !exec)
+    (let* ((old (at sp 2))
+           (id (or (s/parse-pos-int (at sp 1)) -1))
+           (a (s/index-of hdr old))
+           (dir (sh/path-join wd (cat "nsv_c_mut_" (str i))))
+           (ok-src (and (fx> id 0) (fx>= a 0) (fx= a (s/last-index-of hdr old))))
+           (_d (sh/mkdir-p dir))
+           (_w (if ok-src
+                 (write-file (sh/path-join dir "am_native_service_val.h") (s/replace-all hdr old (at sp 3)))
+                 nil))
+           (rb (if ok-src (nsv-probe root wd cc dir (cat dir ".o"))
+                 (list 1 "" "mutation site not unique or bad check id")))
+           (rl (if (fx= (at rb 0) 0)
+                 (sh/exec-cmd (list cc drv (cat dir ".o") leaf "-lm" "-o" (cat dir ".bin")) "")
+                 (list 1 "" "")))
+           (rr (if (fx= (at rl 0) 0) (ufxb/mutant-run-raw (list (cat dir ".bin"))) (list 0 "" "")))
+           (want (cat "IOS LEAF FAIL " (str id) " line " (str id))))
+      (if (and (fx= (at rr 0) id) (equal (at rr 1) "") (equal (s/trim (at rr 2)) want))
+        (progn (print (cat "[OK] test_ios_leaf_s native-service C mutant killed: " (at sp 0) " (" want ")")) 0)
+        (progn (print-err (cat "[FAIL] native-service C mutant survived or missed " want ": " (at sp 0)
+                               " (exit " (str (at rr 0)) ", stdout " (at rr 1) ", stderr " (s/trim (at rr 2))
+                               ")\n" (at rb 2) (at rl 2)))
+               -1))))
+
+  ;; Run every header mutant; returns how many survived.
+  (def- nsv-c-mutant-loop ((root str) (wd str) (cc str) (hdr str) (drv str) (leaf str)
+                            (xs (list (vec str))) (i i64) (bad i64)) -> i64 (!io !fs !exec)
+    (if (null xs)
+      bad
+      (nsv-c-mutant-loop root wd cc hdr drv leaf (cdr xs) (fx+ i 1)
+                         (fx+ bad (if (fx< (nsv-c-mutant-one root wd cc hdr drv leaf (car xs) i) 0) 1 0)))))
+
+  ;; The URL and object cases against the header's own code, then the faults replayed against it.
+  (def- nsv-c-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((target (common/host-target)) (cc (or (common/find-tool "clang") (common/find-tool "gcc"))))
+      (if (or (equal target "") (null cc))
+        (progn (print "[SKIP] test_ios_leaf_s (ios_nsv_c_cases): no host target or C compiler") 1)
+        (let* ((alien (sh/path-join root "build/alien"))
+               (drv (sh/path-join wd "ios_nsv_c_cases.o"))
+               (bin (sh/path-join wd "ios_nsv_c_cases"))
+               (leaf (sh/path-join wd (cat "am_ios_leaf_s_" target ".o")))
+               (probe (sh/path-join wd "nsv_probe.o"))
+               (core (sh/path-join root "ext/touch/core"))
+               (co (sh/exec-cmd (list alien "--target" target "--lib-dir" (sh/path-join root "lib")
+                                      "--strict-types" "--caps" "ffi,io" "-O2"
+                                      "--file" (sh/path-join root "tests/touch/leaf_s/ios_nsv_c_cases.aln")
+                                      "--out-obj" drv) ""))
+               (pb (if (fx= (at co 0) 0) (nsv-probe root wd cc core probe) co))
+               (li (if (fx= (at pb 0) 0) (sh/exec-cmd (list cc drv probe leaf "-lm" "-o" bin) "") pb))
+               (rr (if (fx= (at li 0) 0) (sh/exec-cmd (list bin) "") li))
+               (vg (common/find-tool "valgrind"))
+               (vr (if (or (null vg) (not (fx= (at rr 0) 0))) rr
+                     (sh/exec-cmd (list vg "--error-exitcode=99" "-q" bin) ""))))
+          (cond
+            ((not (fx= (at vr 0) 0))
+             (progn (print-err (cat "[FAIL] ios_nsv_c_cases:\n" (at vr 1) (at vr 2))) -1))
+            ((not (fx= (nsv-c-mutant-loop root wd cc (read-file (sh/path-join core "am_native_service_val.h"))
+                                          drv leaf (nsv-c-mutants) 0 0) 0)) -1)
+            (t (progn (print (s/trim (at rr 1)))
+                      (if (null vg)
+                        (progn (print "[SKIP] test_ios_leaf_s (ios_nsv_c_cases, Valgrind): valgrind not found") 1)
+                        0))))))))
+
+  ;; The mock cases against their own object, then the native-service cases against the app leaf.
+  (def leaf-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((m (cases-check root wd "ios_mock_cases" (mock-leaf-obj root wd)
+                          "ext/touch/ios/am_mock_leaf_s.aln" (mock-mutants) 300)))
+      (if (fx< m 0) -1
+        (let ((n (cases-check root wd "ios_nsv_cases"
+                              (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
+                              "lib/touch/am_ios_leaf_s.aln" (nsv-mutants) 400)))
+          (if (fx< n 0) -1
+            (let ((c (nsv-c-check root wd))) (if (fx< c 0) -1 (fx+ m (fx+ n c)))))))))
+)

@@ -1970,7 +1970,7 @@
                               " touchFired sends (7 events)" (if san " [ASan+UBSan]" "")))
                   0)))))
 
-  ;; C11 source for AMUIKitMockRuntime parity on the shared `am_ios_s_index_*` / `am_ios_s_children_op` leaves.
+  ;; C11 source for AMUIKitMockRuntime parity against the mock leaf, whose index and child arrays share no code with the reconciler.
   (def mock-c-src () -> str
     (cat
       "#include <pthread.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include \"AMUIKitMockRuntime.h\"\n"
