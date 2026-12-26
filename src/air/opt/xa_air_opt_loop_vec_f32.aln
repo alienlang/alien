@@ -1694,7 +1694,7 @@
     (t nil)))
 
 ;; Append target block IDs of terminator/instruction args (both `'blk-ref` and `'sw-arm`) onto `wl` (skipping `vis`).
-(def xa-lvf-term-succs (args blkidx vis wl)
+(def- xa-lvf-term-succs (args blkidx vis wl)
   (if (null args) wl
     (let* ((a (car args))
            (br (cond ((xa-air-opt-loop-ref-p a) a)
@@ -1989,7 +1989,7 @@
   (if (null tbis) pred-st (xa-air-ipa-lr-ps-puts (xa-air-ipa-lr-ps-put pred-st (car tbis) st) (cdr tbis) st)))
 
 ;; Mark any target block `tbi` with `rpo-pos(b) >= rpo-pos(tbi)` as a back-edge target in `!map` `be-m`.
-(def xa-air-ipa-lr-be-ops (ops (b-pos i64) blkidx rpo-pos (be-m !map)) -> !map
+(def- xa-air-ipa-lr-be-ops (ops (b-pos i64) blkidx rpo-pos (be-m !map)) -> !map
   (if (null ops) be-m
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
       (cond
@@ -2067,7 +2067,7 @@
     (cond ((or (fx< d0 0) (fx> d0 9)) -1) ((fx= d0 0) (if (fx= (fx+ i 1) n) base -1))
           (t (let ((r (xa-air-opt-dce-digits nm (fx+ i 1) n d0 lim))) (if (fx< r 0) -1 (fx+ r base)))))))
 ;; Injective 16K-bit slot: `l_<0..10239>`, `v<0..2047>`, `_r<0..2047>`, `c<0..1023>`, `r<0..1023>`, else `-1`.
-(def xa-air-opt-dce-vslot (nm) -> i64
+(def- xa-air-opt-dce-vslot (nm) -> i64
   (if (not (stringp nm)) -1
     (let ((n (len nm)))
       (if (fx< n 2) -1
@@ -2107,7 +2107,7 @@
                      (xa-air-v-dom-p db b idom))
               (xa-air-v-op-arg1 (car as)) nil)))))))
 ;; Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil.
-(def xa-air-uiv2-find-sar3 ((iv vec) (i i64) (n i64) bn)
+(def- xa-air-uiv2-find-sar3 ((iv vec) (i i64) (n i64) bn)
   (if (fx>= i n) nil
     (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
       (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.sar") (pairp ds) (pairp as) (pairp (cdr as))
@@ -2641,7 +2641,7 @@
      (xa-lvf-inl-tys-eq-p (cdr xs) (cdr ys) dsts-p))
     (t nil)))
 ;; Build continuation block parameters from call `dsts` (`dfacts` attached only for single-return calls).
-(def xa-lvf-inl-cont-params (dsts dfacts acc)
+(def- xa-lvf-inl-cont-params (dsts dfacts acc)
   (if (null dsts) (reverse acc)
     (let* ((d (car dsts)) (nm (xa-air-v-dst-name d)) (ty (xa-air-v-param-type d))
            (p (if (and (null acc) (null (cdr dsts)) (not (null dfacts))) (list nm ty dfacts) (list nm ty))))
@@ -2905,7 +2905,7 @@
         (t nil)))
 
 ;; Emit local `-0.0` `v.broadcast` directly from an `imm-f` literal (no runtime `f64->f32` conversion or stack spill).
-(def xa-lvf-get-nz (ety (w i64) ms fx)
+(def- xa-lvf-get-nz (ety (w i64) ms fx)
   (let ((vty (list 'vec ety w)))
     (xa-air-opt-le2 ms "lvf_nz" vty "v.broadcast" (xa-air-top vty) (list 'imm-f "-0.0") fx)))
 
@@ -2917,7 +2917,7 @@
     (xa-air-opt-le2 (cdr z0) "lvf_a1" vty "v.cmpeq" (car z0) (car z0) fx)))
 
 ;; True when DAG node `nd` (unwrapping `'dag` wrappers) is a raw `'ld` leaf.
-(def xa-lvf-is-raw-ld-p (nd)
+(def- xa-lvf-is-raw-ld-p (nd)
   (cond ((not (pairp nd)) nil)
         ((eq (car nd) 'dag) (xa-lvf-is-raw-ld-p (nth 2 nd)))
         (t (eq (car nd) 'ld))))

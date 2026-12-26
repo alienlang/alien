@@ -53,7 +53,7 @@
              (if (or (eq als 'no) (null als)) jmap (xa-air-opt-loop-jmap-blk ps als jmap)) psc1)))))))
 
 ;; Explicit-stack tail-recursive memoized DAG resolver: returns `(memo . steps)` in O(|V| + |E|), zero `append`.
-(def xa-air-opt-loop-jorig-step (stack jmap memo vis (steps i64))
+(def- xa-air-opt-loop-jorig-step (stack jmap memo vis (steps i64))
   (if (null stack)
     (cons memo steps)
     (let* ((fr (car stack))
@@ -327,7 +327,7 @@
     (and (vecp blks) (xa-air-opt-loop-has-inv-cp-loop blks 0 (vec-len blks)))))
 
 ;; Prune unreachable blocks (without jump-threading empty cold preheaders) then sink cold-only hoisted defs via `r3sd`.
-(def xa-air-opt-loop-sink-cold-pre (fn)
+(def- xa-air-opt-loop-sink-cold-pre (fn)
   (if (not (xa-air-opt-loop-has-inv-cp-p fn)) fn
     (let* ((tb (xa-air-fn-blocks fn)) (bi (xa-air-fn-blkidx fn)) (tnb (vec-len tb))
            (rr0 (if (fx<= tnb 1) nil (xa-air-opt-blks-rpo-opt tb bi (xa-air-opt-has-handler-p tb 0 tnb))))
@@ -372,7 +372,7 @@
   (if (fx>= k end) acc (xa-air-r3sd-prefix iv (fx+ k 1) end (cons (vec-ref iv k) acc))))
 
 ;; Fast 2-byte prefilter + pure-sink predicate for single-dst instruction `ins` (`l.fix.word` or `xa-air-r2ss-pure-sink-p`).
-(def xa-air-r3sd-inst-pure-op-p (ins (op str)) -> bool
+(def- xa-air-r3sd-inst-pure-op-p (ins (op str)) -> bool
   (and (fx>= (len op) 4) (fx= (char-code-at op 0) 108)
        (let ((c2 (char-code-at op 2)))
          (or (fx= c2 97) (fx= c2 101) (fx= c2 102) (fx= c2 103) (fx= c2 108) (fx= c2 110) (fx= c2 115) (fx= c2 117)))
@@ -677,7 +677,7 @@
             (list (car as) (if (null n1) (nth 1 as) n1) (if (null n2) (nth 2 as) n2))
             (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))))))
 ;; Match one oriented `(l.or a (l.shl hi K))` operand pair for bit-packed phi scalar replacement.
-(def xa-air-spp-match-pack-pair (a b def-m)
+(def- xa-air-spp-match-pack-pair (a b def-m)
   (let* ((si (get def-m (xa-air-v-op-arg1 b)))
          (sop (if (null si) "" (xa-air-opt-licm-opstr (xa-air-inst-op si))))
          (sas (if (null si) nil (xa-air-inst-args si))))
@@ -786,7 +786,7 @@
     (let ((iv (vec-ref (vec-ref blks b) 4)))
       (xa-air-spp-or-blks blks (fx+ b 1) nb (xa-air-spp-or-iv iv 0 (vec-len iv) ors)))))
 ;; Fast exact prescan for `xa-air-opt-split-packed-phi-fn`: bails out before scanning instructions if no `loop-header`.
-(def xa-air-spp-has-or-backedge-p ((blks vec) (nb i64)) -> bool
+(def- xa-air-spp-has-or-backedge-p ((blks vec) (nb i64)) -> bool
   (let ((lhs (xa-air-spp-lhs-scan blks 0 nb (map))))
     (if (fx= (map-len lhs) 0) nil
       (let ((ors (xa-air-spp-or-blks blks 0 nb (map))))
@@ -813,13 +813,13 @@
     ((and (eq (xa-air-v-op-tag (car args)) 'var) (has ors (xa-air-v-op-arg1 (car args)))) t)
     (t (xa-air-spp-args-has-or-p (cdr args) ors))))
 ;; Check whether every preheader interval `r` in `pre-rngs` satisfies `0 <= r <= (1 << (2*k)) - 1`.
-(def xa-air-spp-pre-fit-p (pre-rngs (k i64)) -> bool
+(def- xa-air-spp-pre-fit-p (pre-rngs (k i64)) -> bool
   (if (null pre-rngs) t
     (let ((r (car pre-rngs)) (lim (- (xa-air-opt-kb-pow2 (fx* 2 k)) 1)))
       (if (and (pairp r) (numberp (car r)) (numberp (cdr r)) (>= (car r) 0) (<= (cdr r) lim))
         (xa-air-spp-pre-fit-p (cdr pre-rngs) k) nil))))
 ;; Strip redundant `(l.and hi-nm M) -> hi-nm` inside `body` for split phis whose `drop-hi-m` (`nth 7`) is proven true.
-(def xa-air-spp-strip-himask-blks ((blks vec) (nb i64) body ents)
+(def- xa-air-spp-strip-himask-blks ((blks vec) (nb i64) body ents)
   (let ((hm (xa-air-spp-himask-map ents (map))))
     (if (fx= (map-len hm) 0) blks
       (let ((r (xa-air-spp-hm-blks blks 0 nb body hm (map) nil)))
@@ -978,18 +978,18 @@
 (def xa-air-dom-euler (idom (nb i64))
   (xa-air-dom-dfs (list (cons 'e 0)) (xa-air-dom-children idom 1 nb (map)) 0 (map) (map)))
 ;; O(1) dominance check: true iff block `a` dominates reachable block `b` under Euler `(tin, tout)`.
-(def xa-air-dom-o1-p ((a i64) (b i64) tin tout) -> bool
+(def- xa-air-dom-o1-p ((a i64) (b i64) tin tout) -> bool
   (let ((ta (get tin a)) (tb (get tin b)) (ea (get tout a)) (eb (get tout b)))
     (and (numberp ta) (numberp tb) (numberp ea) (numberp eb) (fx<= ta tb) (fx<= eb ea))))
 ;; Count `nb + ne + ni` (blocks + incoming/terminator edges + instructions) across `blks[b..nb)` in one O(B+E) pass for `O(B+E+I)` budgets.
-(def xa-air-cfg-ei-cnt (preds (blks vec) (b i64) (nb i64) (acc i64)) -> i64
+(def- xa-air-cfg-ei-cnt (preds (blks vec) (b i64) (nb i64) (acc i64)) -> i64
   (if (fx>= b nb) acc
     (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk)))
       (xa-air-cfg-ei-cnt preds blks (fx+ b 1) nb
         (fx+ acc (fx+ 1 (fx+ (xa-list-len (get preds b))
                           (fx+ (vec-len (xa-air-blk-insts blk)) (if (null tm) 0 (xa-list-len (xa-air-term-args tm)))))))))))
 ;; Sum instruction + terminator-edge counts across block-id list `bids` to charge full loop work (including switch arms) against `rem`.
-(def xa-air-cfg-bids-inst-cnt (bids (blks vec) (acc i64)) -> i64
+(def- xa-air-cfg-bids-inst-cnt (bids (blks vec) (acc i64)) -> i64
   (if (null bids) acc
     (let* ((blk (vec-ref blks (car bids))) (tm (xa-air-blk-term blk)))
       (xa-air-cfg-bids-inst-cnt (cdr bids) blks
@@ -1016,7 +1016,7 @@
       (xa-air-spp-add-uiv iv (fx+ i 1) n b
         (xa-air-spp-add-uops (xa-air-hghe-fact-ops (xa-air-inst-facts ins) (xa-air-inst-args ins)) b um)))))
 ;; Build O(B+E) map `var -> (list bid ...)` of every block referencing `var` (params, insts, facts, terminators).
-(def xa-air-spp-use-blks ((blks vec) (b i64) (nb i64) um)
+(def- xa-air-spp-use-blks ((blks vec) (b i64) (nb i64) um)
   (if (fx>= b nb) um
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
            (u1 (xa-air-spp-add-ups (xa-air-blk-params blk) b um))
@@ -1024,7 +1024,7 @@
            (u3 (if (null tm) u2 (xa-air-spp-add-uops (xa-air-term-args tm) b u2))))
       (xa-air-spp-use-blks blks (fx+ b 1) nb u3))))
 ;; Budgeted reverse-BFS natural-loop body for header `h`: returns `(cons body-or-nil rem1)` in O(budget) using O(1) dominance.
-(def xa-air-spp-body-bfs-b (wl (h i64) preds tin tout body (rem i64))
+(def- xa-air-spp-body-bfs-b (wl (h i64) preds tin tout body (rem i64))
   (cond
     ((null wl) (cons body rem))
     ((fx<= rem 0) (cons nil 0))
@@ -2147,7 +2147,7 @@
     (if (xa-air-has-disp-p a3) (xa-air-drop-attr-key a3 "lv-bce-disp" nil) a3)))
 
 ;; Clone only kept fast-path blocks (`pre-set`, `vec-set`, `href-id`, `exit-id`) with cold fallback redirects.
-(def xa-lvf-fp-clone-kept ((cblks vec) (bi i64) (nb i64) (pfx str) fn-ps (cont-nm str) pre-set vec-set
+(def- xa-lvf-fp-clone-kept ((cblks vec) (bi i64) (nb i64) (pfx str) fn-ps (cont-nm str) pre-set vec-set
                             (href-id i64) (exit-id i64) keep-pre-nm (sc-nm str) (cold-pre-nm str) (cold-rem-nm str)
                             (nid i64) acc)
   (if (fx>= bi nb)
@@ -2202,7 +2202,7 @@
 
 ;; Emit fast-path partial inline blocks from cached `plan` (`xa-lvf-fp-analyze`) when within `lp-room`
 ;; (relocated from `src/air/opt/xa_air_opt_loop_vec_f32_c.aln` to keep every shard <= 3,000 LOC).
-(def xa-lvf-fp-emit (plan callee orig-ins (pfx str) (cont-nm str) (next-id i64) (lp-room i64))
+(def- xa-lvf-fp-emit (plan callee orig-ins (pfx str) (cont-nm str) (next-id i64) (lp-room i64))
   (if (or (not (vecp plan)) (fx> (vec-ref plan 7) lp-room)) nil
     (let* ((cblks (xa-air-fn-blocks callee)) (cnb (vec-len cblks))
            (cold-pre-nm (cat pfx "cold_pre")) (cold-rem-nm (cat pfx "cold_rem"))
@@ -2222,7 +2222,7 @@
       (list (cat pfx (cat "b_" (xa-air-blk-name (vec-ref cblks 0)))) (xa-append-fast (car cl) (list b-cpre b-crem)) (fx+ nid1 2) callee))))
 
 ;; Fast-path partial inlining wrapper (analyzes & emits in one call for standalone callers / selftests).
-(def xa-lvf-inl-try-fast (callee gp-m orig-ins (pfx str) (cont-nm str) (next-id i64) (lp-room i64))
+(def- xa-lvf-inl-try-fast (callee gp-m orig-ins (pfx str) (cont-nm str) (next-id i64) (lp-room i64))
   (xa-lvf-fp-emit (xa-lvf-fp-analyze callee gp-m) callee orig-ins pfx cont-nm next-id lp-room))
 
 ;; Fast O(1) length+byte-gated instruction target counter for `xa-air-opt-dp-pc-full-v`

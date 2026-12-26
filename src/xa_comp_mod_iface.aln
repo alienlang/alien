@@ -2438,7 +2438,7 @@
       (if (null private) (map) (xa-air-m4b-inline-candidates private funs counts utbl pgo (map))))))
 
 ;; Build stock `-O2` M4b inline plan (35/3 private thresholds without PGO expansion) for 1%-guard fallback replay.
-(def xa-air-m4b-inline-plan-stock (cmod) (xa-air-m4b-inline-plan-with cmod nil))
+(def- xa-air-m4b-inline-plan-stock (cmod) (xa-air-m4b-inline-plan-with cmod nil))
 
 ;; Build `-O2` M4b inline plan, expanding very-hot private thresholds when PGO replay is active.
 (def xa-air-m4b-inline-plan (cmod) (xa-air-m4b-inline-plan-with cmod (xa-cmod-pgo cmod)))
@@ -2588,7 +2588,7 @@
     (let ((fn (car fns)))
       (xa-air-m4b-inl-rets-map (cdr fns) (put acc (xa-air-fn-name fn) (xa-air-fn-rets fn))))))
 ;; Tag each function of `fns` as `(weight . (idx . fn))` for LPT-balanced parallel local inlining.
-(def xa-air-m4b-inl-weight-idx (fns (idx i64) acc)
+(def- xa-air-m4b-inl-weight-idx (fns (idx i64) acc)
   (if (null fns)
     (reverse acc)
     (let ((fn (car fns)))
@@ -2633,7 +2633,7 @@
     (xa-air-opt-h-inline-pass-loop-pgo funcs data-kinds rets-map cand-map (if (xa-air-opt-par-any-loop-opt-p funcs) 4 2)
       pgo room)))
 ;; Local AIR-H inlining pass driver with optional PGO sidecar `pgo`.
-(def xa-air-opt-h-inline-local-fns-pgo (funcs data-kinds pgo)
+(def- xa-air-opt-h-inline-local-fns-pgo (funcs data-kinds pgo)
   (car (xa-air-opt-h-inline-local-fns-pgo-r funcs data-kinds pgo (if (xa-pgo-replay-p pgo) (xa-pgo-airh-init-room funcs) 0))))
 ;; AIR-H module inline helper with explicit PGO debit `room` and profile `o2-opt`, returning `(cons hmod rem-room)`.
 (def xa-air-opt-h-inline-mod-pgo-r-prof (hmod allow-priv-p f64v-fl pgo room o2-opt)
@@ -2662,10 +2662,10 @@
        (cons (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))
              (cdr lpr))))))
 ;; AIR-H module inline helper with explicit PGO debit `room` (`'auto` profile).
-(def xa-air-opt-h-inline-mod-pgo-r (hmod allow-priv-p f64v-fl pgo room)
+(def- xa-air-opt-h-inline-mod-pgo-r (hmod allow-priv-p f64v-fl pgo room)
   (xa-air-opt-h-inline-mod-pgo-r-prof hmod allow-priv-p f64v-fl pgo room 'auto))
 ;; Public AIR-H module inline entry (`keep-frames` preserves non-tail backtrace frames; `--wasm-compact` skips bloat).
-(def xa-air-opt-h-inline-mod-pgo (hmod pgo)
+(def- xa-air-opt-h-inline-mod-pgo (hmod pgo)
   (car (xa-air-opt-h-inline-mod-pgo-r hmod t nil pgo
          (if (and (pairp hmod) (eq (car hmod) 'air-mod) (xa-pgo-replay-p pgo)) (xa-pgo-airh-init-room (xa-air-mod-funcs hmod)) 0))))
 
@@ -2747,7 +2747,7 @@
                 nil))))))))
 
 ;; Canonicalize `l.add.c` carry-add windows across `insts[i..n)` into `(cons new-insts changed)`.
-(def xa-word-l-canon-addc-insts ((insts vec) (i i64) (n i64) acc (chg bool))
+(def- xa-word-l-canon-addc-insts ((insts vec) (i i64) (n i64) acc (chg bool))
   (if (fx>= i n)
     (cons (if chg (xa-air-list-to-vec (reverse acc)) insts) chg)
     (let* ((ins (vec-ref insts i))

@@ -2833,7 +2833,7 @@
     (t nil)))
 
 ;; Unwrap up to `steps` 0-param pure scalar split-edge `jump` blocks starting from `(jnm, jas)`.
-(def xa-fsc-cp-unwrap-split-edge (jnm jas (blks vec) blkidx (steps i64))
+(def- xa-fsc-cp-unwrap-split-edge (jnm jas (blks vec) blkidx (steps i64))
   (if (or (fx<= steps 0) (not (null jas)))
     (list jnm jas)
     (let ((jblk (xa-fsc-blk-at blks blkidx jnm)))
@@ -2870,7 +2870,7 @@
 
 ;; Match a join block holding a jump-threaded `(p int)` re-check on `jp` (any indeg) or `cdst` (`indeg == 1`);
 ;; returns `(cons (list rv jnm2 jas2) aeq1)`.
-(def xa-fsc-cp-shape-b-info (jnm jas cdst dm (blks vec) blkidx idg aeq)
+(def- xa-fsc-cp-shape-b-info (jnm jas cdst dm (blks vec) blkidx idg aeq)
   (let* ((jblk (xa-fsc-blk-at blks blkidx jnm)) (jar (xa-list-len jas)))
     (if (or (null jblk) (and (fx= jar 0) (not (equal (get idg jnm) 1)))
             (xa-air-v-has-attr-p (xa-air-blk-attrs jblk) "handler")

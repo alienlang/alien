@@ -999,7 +999,7 @@
 
 ;; Bit in trampoline mask (`2097152..16777216`) for preserve-all leaf name `pa-nm`, or `0`.
 ;; Fast-paths on length >= 18, leading `'r'`, and trailing `"_pa"` before comparing the 4 full leaf names.
-(def xa-be-x64-pa-rt-tramp-bit (pa-nm) -> i64
+(def- xa-be-x64-pa-rt-tramp-bit (pa-nm) -> i64
   (if (not (stringp pa-nm)) 0
     (let ((n (len pa-nm)))
       (if (and (fx>= n 18) (fx= (byte pa-nm 0) 114) (string-eq-at pa-nm (fx- n 3) "_pa"))
@@ -1011,12 +1011,12 @@
 (def xa-be-x64-pa-rt-p (tgt) -> bool (not (fx= (xa-be-x64-pa-rt-tramp-bit tgt) 0)))
 
 ;; Map scalar soft-FMA helper `nm` to its shared preserve-all leaf name, or `nil`.
-(def xa-be-x64-pa-rt-name (nm)
+(def- xa-be-x64-pa-rt-name (nm)
   (let ((sp (if (stringp nm) (xa-be-x64-pa-find (xa-be-x64-pa-fpx-specs) 0 nm) nil)))
     (if (null sp) nil (nth 1 sp))))
 
 ;; Bit in `csp-off` (`32768..262144`) for scalar soft-FMA helper `nm`, or `0`.
-(def xa-be-x64-pa-soft-fma-bit (nm) -> i64
+(def- xa-be-x64-pa-soft-fma-bit (nm) -> i64
   (let ((sp (if (stringp nm) (xa-be-x64-pa-find (xa-be-x64-pa-fpx-specs) 0 nm) nil)))
     (if (null sp) 0 (nth 2 sp))))
 
@@ -1154,7 +1154,7 @@
   (xa-obj-x64-fpx-pa-mask-loop (xa-be-x64-pa-fpx-specs) ref-m 0))
 
 ;; Scan one flat x86-64 IR instruction list `ir` for actual `(9 "rt_fma_soft_*_pa")` references into `acc`.
-(def xa-be-x64-ir-fpx-pa-mask (ir (acc i64)) -> i64
+(def- xa-be-x64-ir-fpx-pa-mask (ir (acc i64)) -> i64
   (if (or (null ir) (fx= acc 31457280)) acc
     (let* ((ins (car ir))
            (bit (if (and (pairp ins) (fx= (car ins) 9)) (xa-be-x64-pa-rt-tramp-bit (nth 1 ins)) 0)))
@@ -1275,7 +1275,7 @@
 ;; Stream/merge precompiled M4b Stage 3 payload `pre` onto Stage 2 `(cmod0d, sst2)` and emit `xa_init_program`.
 ;; Concatenates combined `all-irs` ONLY when `keep-irs-p` is true (`'tv` translation validation or `'dump` MIR dump);
 ;; plain `--verify-ir` (`verify-ir = t`) skips concatenation and returns `nil` in slot 2.
-(def xa-air-m4b-stage3-finish (pre cmod0d top-fn sst2 keep-irs-p)
+(def- xa-air-m4b-stage3-finish (pre cmod0d top-fn sst2 keep-irs-p)
   (let* ((kind (nth 0 pre)) (upay (nth 1 pre)) (top-irs (nth 2 pre)))
     (cond
       ((eq kind 'ver)
@@ -1341,7 +1341,7 @@
   (cond ((equal sty "b1") 1) ((equal sty "i8") 255) ((equal sty "i16") 65535) ((equal sty "i32") 4294967295) (t nil)))
 
 ;; Look up sound unsigned upper bound `0 <= u64(op) <= M <= INT64_MAX` under `(gub, bub, bslb, sub-def, wkey)`.
-(def xa-fs-wasm-op-ub (op gub bub bslb sub-def wkey)
+(def- xa-fs-wasm-op-ub (op gub bub bslb sub-def wkey)
   (let ((tg (xa-air-v-op-tag op)) (a1 (xa-air-v-op-arg1 op)))
     (cond
       ((eq tg 'imm-i) (if (>= a1 0) a1 nil))
@@ -2758,7 +2758,7 @@
              (xa-air-r1-has-sar3-p blocks (fx+ b 1) nb)))))
 
 ;; True when `op` is a memory fence or atomic/volatile memory op (O(1) length/byte dispatch, zero alloc).
-(def xa-air-dlf-atomic-op-p ((op str)) -> bool
+(def- xa-air-dlf-atomic-op-p ((op str)) -> bool
   (let ((n (len op)))
     (and (fx>= n 5) (fx= (byte op 0) 108)
          (case n
@@ -2915,7 +2915,7 @@
              (xa-air-r1-has-ult-br-p blocks (fx+ b 1) nb)))))
 
 ;; Collect relational fact refs from `fs` into linear `!map` `fref-m` (restricted to `hp-set`).
-(def xa-air-plg-fact-refs-u (fs hp-set (fref-m !map)) -> !map
+(def- xa-air-plg-fact-refs-u (fs hp-set (fref-m !map)) -> !map
   (if (null fs)
     fref-m
     (let ((f (car fs)))

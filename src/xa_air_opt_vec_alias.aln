@@ -29,7 +29,7 @@
          (or (not (xa-air-v-has-attr-p attrs "tgt-wasm")) (not (or (equal ety "f32") (equal ety "f64")))))))
 
 ;; Emit exact 8-byte alignment guards `(ml & 7) == 0` and `(b0 & 7) == 0` for tagged IVs (`pval = t`).
-(def xa-air-opt-lv-ovl-align-chks (iv ml b0 ms conds fx)
+(def- xa-air-opt-lv-ovl-align-chks (iv ml b0 ms conds fx)
   (if (not (vec-ref iv 2)) (cons conds ms)
     (let* ((am (xa-air-opt-le2 ms "lv_am" "i64" "l.and" ml '(imm-i 7) fx))
            (cm (xa-air-opt-le2 (cdr am) "lv_cm" "b1" "l.eq" (car am) '(imm-i 0) fx))
@@ -881,7 +881,7 @@
     (xa-air-opt-l-sink-single-use-loop (cdr fns) (cons (xa-air-opt-l-sink-single-use-fn (car fns)) acc))))
 
 ;; Module pass: sink intra-block single-use pure scalar ops to their sole use to eliminate loop register spills.
-(def xa-air-opt-l-sink-single-use-fns (fns)
+(def- xa-air-opt-l-sink-single-use-fns (fns)
   (xa-air-opt-l-sink-single-use-loop fns nil))
 
 ;;; ============================================================================
@@ -1010,7 +1010,7 @@
                          (let ((rs (xa-air-r2h-shl3-blks b1 0 nb1 cx1 (xa-air-fn-valtbl f1) (map) nil nil)))
                            (if (not (cdr rs)) f1 (xa-air-opt-l-cfg-simp-dce (xa-air-opt-rebuild-fn f1 (car rs))))))))
               (if (eq f2 f1) f2 (xa-air-opt-r5-sink-cold-use-fn f2)))))))))
-(def xa-air-opt-r2h-i32-shl3-fn (fn) (xa-air-opt-r2h-i32-shl3-pri fn nil nil nil nil))
+(def- xa-air-opt-r2h-i32-shl3-fn (fn) (xa-air-opt-r2h-i32-shl3-pri fn nil nil nil nil))
 
 ;; Fast O(N) zero-alloc pre-check for `r2hb`: bit 1 = has `l.ult`, bit 2 = has `(l.load _ _ 3)` (vec length load).
 (def- xa-air-r2hb-cand-iv ((iv vec) (i i64) (n i64) (m i64)) -> i64
@@ -1023,7 +1023,7 @@
       (xa-air-r2hb-cand-iv iv (fx+ i 1) n m2))))
 
 ;; True when `blocks` has both an `l.ult` compare and a vector-length load at offset 3 (needed by `r2hb`).
-(def xa-air-r2hb-has-cand-p ((blocks vec) (b i64) (nb i64) (m i64)) -> bool
+(def- xa-air-r2hb-has-cand-p ((blocks vec) (b i64) (nb i64) (m i64)) -> bool
   (cond ((fx= m 3) t) ((fx>= b nb) nil)
         (t (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
              (xa-air-r2hb-has-cand-p blocks (fx+ b 1) nb (xa-air-r2hb-cand-iv iv 0 (vec-len iv) m))))))
@@ -1169,7 +1169,7 @@
         (t nil)))
 
 ;; Return a canonical trap key when `blk` is a pure cold trap/unreachable block (0 insts or sole 0-arg trap call), else nil.
-(def xa-air-r6ni-trap-key (blk)
+(def- xa-air-r6ni-trap-key (blk)
   (let* ((at (xa-air-blk-attrs blk)) (tm (xa-air-blk-term blk)) (iv (xa-air-blk-insts blk)) (n (vec-len iv))
          (top (if (null tm) "" (str (xa-air-term-op tm)))))
     (cond
@@ -1594,7 +1594,7 @@
       (if (not ok) nil (xa-air-r2hb-top-backs (cdr backs) hnm dir idx ip tbid blocks idom nb def-m (or stepped (not (fx= st 0))))))))
 
 ;; Match top-tested or bottom-tested counted IV `(list dir idx bd top-p tbid)` for header `h`, else nil.
-(def xa-air-r2hb-find-iv ((h i64) hnm hps backs body (blocks vec) bi def-m hp-m inv-ps idom (nb i64) vt preds-m)
+(def- xa-air-r2hb-find-iv ((h i64) hnm hps backs body (blocks vec) bi def-m hp-m inv-ps idom (nb i64) vt preds-m)
   (let* ((tm (xa-air-blk-term (vec-ref blocks h))) (tas (if (null tm) nil (xa-air-term-args tm)))
          (top-hit
            (if (or (null tm) (not (equal (str (xa-air-term-op tm)) "br")) (fx< (xa-list-len tas) 3)
@@ -2178,7 +2178,7 @@
 ;;; ============================================================================
 
 ;; Return positive lane count from a `v.movemask` `(imm-type (vec ety lanes))` arg, or `0` fail-closed.
-(def xa-air-v-movemask-lanes (args) -> i64
+(def- xa-air-v-movemask-lanes (args) -> i64
   (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type))
     (let ((mty (xa-air-v-op-arg1 (car args))))
       (if (xa-air-v-vec-type-p mty)
@@ -2461,7 +2461,7 @@
 
 ;; Apply general-purpose peeled branching TRMC (modulo associative-commutative 61-bit wrapping `h.fx.add`/`h.fx.mul`) to `fn`:
 ;; single-call linear recursion preserves stack depth; trailing self-call of branching `fx+`/`fx*` recursion runs in constant stack at `-O2`.
-(def xa-air-opt-trmc-fn (fn)
+(def- xa-air-opt-trmc-fn (fn)
   (let* ((fattrs (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
          (blkidx (xa-air-fn-blkidx fn)) (rets (xa-air-fn-rets fn)) (ps (xa-air-fn-params fn)))
     (if (not (and (xa-air-opt-licm-tag-p fattrs "loop-opt")
@@ -2830,7 +2830,7 @@
             (cons (nth 3 sb) (cons (nth 2 sb) (cons (nth 1 sb) (cons (nth 0 sb) acc))))))))))
 
 ;; Inline a pure entry base-case guard before self-recursive calls in tiny proven-fixnum workers (leaf-call bypass).
-(def xa-air-opt-lbyp-fn (fn)
+(def- xa-air-opt-lbyp-fn (fn)
   (let* ((fattrs (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
          (blkidx (xa-air-fn-blkidx fn)) (rets (xa-air-fn-rets fn))
          (ps (xa-air-fn-params fn)) (ar (xa-list-len ps)) (fnm (xa-air-fn-name fn)))
@@ -2854,7 +2854,7 @@
             (if (not (cdr r)) fn (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (car r))))))))))
 
 ;; Apply general-purpose base-case leaf bypass across all functions in `fns`.
-(def xa-air-opt-lbyp-fns (fns acc)
+(def- xa-air-opt-lbyp-fns (fns acc)
   (if (null fns) (reverse acc) (xa-air-opt-lbyp-fns (cdr fns) (cons (xa-air-opt-lbyp-fn (car fns)) acc))))
 
 ;; Round-4: Inner-Loop Extraction (`xa-air-opt-r2h-split-inner-fn`)

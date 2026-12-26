@@ -1010,7 +1010,7 @@
         (cons t (vec-ref u 4)))
       (let ((zc (xa-be-x64-leaf-zc-tramp-try d flbl idx td))) (if (null zc) nil (cons zc nil))))))
 ;; Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
-(def xa-be-x64-leaf-tramp-try (d flbl idx td)
+(def- xa-be-x64-leaf-tramp-try (d flbl idx td)
   (let ((r (xa-be-x64-leaf-tramp-try-tags d flbl idx td))) (if (null r) nil (car r))))
 ;; Compile a unified AIR-L clone with MIR `ret-conv = nil` (the converted value is already in rax/xmm0) and the
 ;; tagged-argument registers taken from the representation tags.

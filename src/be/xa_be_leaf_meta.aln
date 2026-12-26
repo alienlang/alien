@@ -251,7 +251,7 @@
   (xa-obj-leaf-manifest-ro b (and (fx> (xa-list-len b) 18) (eq (nth 18 b) 'ro-split-ok))))
 
 ;; Manifest text of post-split bundle `b` using pre-split `'ro-split-ok` provenance `ro-ok-p` (for `data-roots`).
-(def xa-obj-leaf-manifest-ro (b ro-ok-p)
+(def- xa-obj-leaf-manifest-ro (b ro-ok-p)
   (let* ((pe (xa-obj-b-pad-ends b))
          (dr-s (xa-obj-leaf-mf-drels (xa-obj-b-drelocs b) nil))
          (gr0 (xa-obj-b-gc-roots b))
@@ -1199,7 +1199,7 @@
   (cond ((fx<= k 0) t) ((null xs) nil) (t (xa-be-x64-dtl-len-ge-p (cdr xs) (fx- k 1)))))
 
 ;; Public MIR pass: redirect duplicate short local tail-jump blocks to identical earlier suffixes ending in local `jmp`.
-(def xa-be-x64-dedup-tail-blks-ex (ir fn-lbl ft-p)
+(def- xa-be-x64-dedup-tail-blks-ex (ir fn-lbl ft-p)
   (if (not (xa-be-x64-dtl-len-ge-p ir 64)) ir
     (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
            (addr-m (xa-be-x64-dts-addr-only ir (map)))
@@ -2694,7 +2694,7 @@
         (xa-lrt-ur-bnd-merge (cdr ks) extra)))))
 
 ;; Read per-block memory-safety state `b` from dense `!vec` or fallback `map`.
-(def xa-lrt-ur-st-at (st-m (b i64)) (if (vecp st-m) (vec-ref st-m b) (get st-m b)))
+(def- xa-lrt-ur-st-at (st-m (b i64)) (if (vecp st-m) (vec-ref st-m b) (get st-m b)))
 
 ;; Insert `(key . val)` pairs from `ps` into map `m`.
 (def xa-lrt-ur-mput-pairs (ps m)
@@ -2760,7 +2760,7 @@
         (and ty-ok idx-ok)))))
 
 ;; Return vector `l.alloc` `ptr` var name when `ins` is a verified bounded constant offset-8 `i64` length store (`0 <= L <= (sz-16)/esz`), else nil.
-(def xa-lrt-ur-vlen-store-p (op ins vt al-h)
+(def- xa-lrt-ur-vlen-store-p (op ins vt al-h)
   (if (not (equal op "l.store"))
     nil
     (let* ((tr (xa-lrt-ur-mem-ty-rem op ins vt)) (rty (car tr)) (rem (cdr tr)))

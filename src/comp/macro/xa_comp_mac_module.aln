@@ -968,7 +968,7 @@
 (def xa-mod-pub-sorted-vec (ks) (apply vec (xa-xao6-sort-str-list ks)))
 
 ;; Whether some key of sorted vector `sv` starts with `pref`: the least key `>= pref` (lower bound) must be such a key.
-(def xa-mod-pub-has-pfx-p (sv pref)
+(def- xa-mod-pub-has-pfx-p (sv pref)
   (let* ((n (if (null sv) 0 (vec-len sv))) (lo (xa-mod-pub-lb sv pref 0 n)))
     (and (fx< lo n) (string-eq-at (vec-ref sv lo) 0 pref))))
 

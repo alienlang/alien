@@ -1259,7 +1259,7 @@
   (cat tag ":" (str (len x)) ":" x ":" lv))
 
 ;; Extract proven upper bound `(cons key margin)` on single-pred branch edge `p -> b` using injective length-prefixed keys, or nil.
-(def xa-air-ounn-edge-ub ((p i64) (b i64) (blks vec) bi def-m lm shl3-lm (nn-cx vec) vt)
+(def- xa-air-ounn-edge-ub ((p i64) (b i64) (blks vec) bi def-m lm shl3-lm (nn-cx vec) vt)
   (let* ((nn-i64 (vec-ref nn-cx 0)) (pc (vec-ref nn-cx 1)) (idom (vec-ref nn-cx 2)) (euler (vec-ref nn-cx 3))
          (tm (xa-air-blk-term (vec-ref blks p)))
          (tas (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br")) (xa-air-term-args tm) nil)))
@@ -1956,7 +1956,7 @@
 ;; Bloom-guarded `xa-air-opt-subst-ops-if-changed-bm` and `xa-air-opt-subst-term-bm` live in `src/comp/types/xa_comp_borrow.aln`.
 
 ;; True when `blocks` preserves `valtbl`/`valord` identically vs `oblks` (only terminators or block attrs changed).
-(def xa-air-opt-same-vt-blks-p ((oblks vec) (blocks vec) (b i64) (nb i64)) -> bool
+(def- xa-air-opt-same-vt-blks-p ((oblks vec) (blocks vec) (b i64) (nb i64)) -> bool
   (if (fx>= b nb) t
     (let ((nbk (vec-ref blocks b)) (obk (vec-ref oblks b)))
       (and (numberp (vec-ref nbk 1)) (fx= (vec-ref nbk 1) b)
@@ -2007,7 +2007,7 @@
 
 ;; Fast operand classifier for `xa-air-opt-dce-live-sweep`: returns the single `'var` name if `iargs` has
 ;; exactly one `'var` and only scalar non-edge immediates, `'none` if zero `'var`s, else `nil` (fall back to `wl`).
-(def xa-air-opt-dce-single-var (iargs found)
+(def- xa-air-opt-dce-single-var (iargs found)
   (if (null iargs)
     (if (null found) 'none found)
     (let ((a (car iargs)))
@@ -2475,7 +2475,7 @@
 
 ;; Fused instruction-vector use counter for `xa-air-opt-l-pt-cbr-maps` when `wbm != -1`: fast-paths 1/2-arg `'var`/`'imm-i`
 ;; instructions inline without calling `xa-air-opt-l-cbr-count-ops` per instruction.
-(def xa-air-opt-l-cbr-count-insts-bm ((insts vec) (i i64) (n i64) want (wbm i64) (cnt !i64-vec)) -> !i64-vec
+(def- xa-air-opt-l-cbr-count-insts-bm ((insts vec) (i i64) (n i64) want (wbm i64) (cnt !i64-vec)) -> !i64-vec
   (if (fx>= i n) cnt
     (let ((args (vec-ref (vec-ref insts i) 3)))
       (if (not (pairp args))

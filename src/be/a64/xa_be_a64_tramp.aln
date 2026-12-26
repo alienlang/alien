@@ -800,7 +800,7 @@
                  (fns2 (if no-mv-p (xa-be-a64-tag-rt-sv-nomv fns1 fn-lbl-map (xa-be-a64-compute-sv-lbls fns1 fn-lbl-map) nil) fns1)))
             (xa-be-a64-compile-mod-os-irs-nhr fns2 fn-lbl-map data-map cmod nil nil nil)))))))
 ;; Partition runtime forms round-robin across workers, exchanging packed code instead of lowered AIR-L.
-(def xa-be-a64-compile-full-rt-packed (rforms sigs fn-lbl-map data-map cmod)
+(def- xa-be-a64-compile-full-rt-packed (rforms sigs fn-lbl-map data-map cmod)
   (xa-be-a64-compile-full-rt-packed-opts rforms sigs fn-lbl-map data-map cmod nil nil))
 ;; Return true for known single-value Alien builtins guaranteed to return 1 value with `[x28+224] == 0`.
 (def- xa-be-a64-ast-sv-builtin-p (bn)
@@ -2909,7 +2909,7 @@
              (xa-ffi-a64-cls-ps (cdr ps) 8 fi (fx+ o sal) apple-p (cons (list 'stk o) acc)))))))))
 
 ;; Classify AAPCS64 C-struct export signature: returns `(cons ret-cls param-cls-list)`.
-(def xa-ffi-classify-a64-cstruct (ps rty td)
+(def- xa-ffi-classify-a64-cstruct (ps rty td)
   (let* ((apple-p (and (pairp td) (xa-tgt-apple-p td)))
          (rcls (if (not (xa-ffi-c-struct-ty-p rty)) 'scalar
                  (let ((hfa (xa-ffi-a64-hfa-loop (nth 2 rty) nil 0)) (sz (nth 3 rty)))

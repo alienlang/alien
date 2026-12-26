@@ -1970,7 +1970,7 @@
           sv-m (xa-be-x64-compute-nogc-fns-o2 funcs o2-p) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx))
           keep-call-trap-p td nil)))))
 ;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags.
-(def xa-be-x64-compile-mod-full-opts-ex (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p)
+(def- xa-be-x64-compile-mod-full-opts-ex (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p)
   (xa-be-x64-compile-mod-full-opts-fs air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p nil))
 ;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
 (def xa-be-x64-compile-mod-full-opts (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p)
@@ -2622,7 +2622,7 @@
                            (xa-be-x64-r3-tiny-latch-p (vec-ref blks f2) blks blkidx))))
           (cond ((and t2-ok (not f2-ok)) t2) ((and f2-ok (not t2-ok)) f2) (t nil)))))))
 
-(def xa-be-x64-r3-drop-id (ord (mv i64) acc)
+(def- xa-be-x64-r3-drop-id (ord (mv i64) acc)
   (cond ((null ord) (reverse acc))
         ((fx= (car ord) mv) (xa-be-x64-r3-drop-id (cdr ord) mv acc))
         (t (xa-be-x64-r3-drop-id (cdr ord) mv (cons (car ord) acc)))))

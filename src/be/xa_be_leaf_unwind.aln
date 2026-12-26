@@ -1898,7 +1898,7 @@
         (t (xa-tt-build-preds-ops (cdr ops) src-bn preds))))))
 
 ;; Build map `target-block-name -> list of predecessor block names` in one O(V+E) pass over `blocks[i..nb)` (`!map`).
-(def xa-tt-build-preds ((blocks vec) (i i64) (nb i64) (preds !map)) -> !map
+(def- xa-tt-build-preds ((blocks vec) (i i64) (nb i64) (preds !map)) -> !map
   (if (fx>= i nb)
     preds
     (let* ((blk (vec-ref blocks i)) (term (xa-air-blk-term blk)))
@@ -1938,7 +1938,7 @@
         (if (and (pairp tm) (pairp (cdr tm)) (has rn (nth 1 tm))) (xa-tt-add-rn (nth 1 tm) acc) acc)))))
 
 ;; Collect every `len-of`/`len-lin` peer variable name in `facts` (unwrapping `cert`) that belongs to `rn` into `acc`.
-(def xa-tt-facts-collect-rn (facts rn acc)
+(def- xa-tt-facts-collect-rn (facts rn acc)
   (if (null facts)
     acc
     (let ((f (car facts)))
@@ -1994,7 +1994,7 @@
               blocks blkidx region rn allow-lift seen1 used1 us1 uc1 ub1)))))))
 
 ;; BFS from entry block skipping `skip` block name: returns set of blocks reachable without passing through `skip`.
-(def xa-tt-reach-skip (work (blocks vec) blkidx skip seen)
+(def- xa-tt-reach-skip (work (blocks vec) blkidx skip seen)
   (if (null work)
     seen
     (let* ((nm (car work)) (bi (get blkidx nm)))
@@ -2008,7 +2008,7 @@
   (if (null ps) acc (xa-tt-jpmap (cdr ps) (put acc (xa-air-v-param-name (car ps)) (car ps)))))
 
 ;; True when parameter spec `pspec` has no ownership, aliasing, relational (`len-of`/`len-lin`), `shape`, or `cert` facts.
-(def xa-tt-param-facts-ok-p (pspec)
+(def- xa-tt-param-facts-ok-p (pspec)
   (let ((fs (if (and (pairp (cdr pspec)) (pairp (cdr (cdr pspec)))) (nth 2 pspec) nil)))
     (not (or (xa-air-v-has-fact-p fs "unique") (xa-air-v-has-fact-p fs "young")
              (xa-air-v-has-fact-p fs "consuming") (xa-air-v-has-fact-p fs "noescape")
@@ -2057,14 +2057,14 @@
         (cons np nps) (put subm u (xa-air-vop pnm)) (cons (xa-air-vop u) regx) (cons (get env u) thrx)))))
 
 ;; Substitute variables in flat operand list `ops` through `subm`.
-(def xa-tt-subst-flat (ops subm acc)
+(def- xa-tt-subst-flat (ops subm acc)
   (if (null ops)
     (reverse acc)
     (let* ((op (car ops)) (rep (if (and (pairp op) (eq (car op) 'var)) (get subm (nth 1 op)) nil)))
       (xa-tt-subst-flat (cdr ops) subm (cons (if (null rep) op rep) acc)))))
 
 ;; Substitute variables in instruction/terminator operands `ops` (including `blk-ref`, `sw-arm`, and `imm-fact` peers).
-(def xa-tt-subst-ops (ops subm acc)
+(def- xa-tt-subst-ops (ops subm acc)
   (if (null ops)
     (reverse acc)
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
@@ -2253,7 +2253,7 @@
              (xa-f64v-flat-chase nxt subm (put vis nm t) (cons nm stk) out))))))))
 
 ;; Flatten `subm` transitively with path compression in O(N) time and zero fixed depth cap.
-(def xa-f64v-flat-subm (ks subm out)
+(def- xa-f64v-flat-subm (ks subm out)
   (if (null ks)
     out
     (let ((k (car ks)))
@@ -2311,7 +2311,7 @@
           (t (xa-f64v-mark-ops-id args acc)))))))
 
 ;; Collect all SSA variables whose `eq` pointer identity may be observed across `blocks[b..nb)` in one O(N) pass.
-(def xa-f64v-id-obs-blks ((blocks vec) (b i64) (nb i64) acc)
+(def- xa-f64v-id-obs-blks ((blocks vec) (b i64) (nb i64) acc)
   (if (fx>= b nb)
     acc
     (let* ((blk (vec-ref blocks b))
@@ -2330,7 +2330,7 @@
         (if (and (pairp tm) (pairp (cdr tm)) (has tbl (nth 1 tm))) (cons (cons -1 (nth 1 tm)) acc) acc)))))
 
 ;; Collect `(-1 . peer)` hits for any `len-of`/`len-lin` peer in fact `f` (unwrapping `cert`) present in `tbl`.
-(def xa-f64v-fact-hits (f tbl acc)
+(def- xa-f64v-fact-hits (f tbl acc)
   (cond
     ((and (pairp f) (equal (car f) "cert") (pairp (cdr f))) (xa-f64v-fact-hits (nth 1 f) tbl acc))
     ((and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (has tbl (nth 1 f))) (cons (cons -1 (nth 1 f)) acc))
@@ -2338,7 +2338,7 @@
     (t acc)))
 
 ;; Collect `(pos . name)` for every operand in `ops` (including `blk-ref`/`sw-arm`/`imm-fact` peers) present in `tbl`.
-(def xa-f64v-arg-hits (ops (j i64) tbl acc)
+(def- xa-f64v-arg-hits (ops (j i64) tbl acc)
   (if (null ops)
     acc
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
@@ -2351,7 +2351,7 @@
         (t (xa-f64v-arg-hits (cdr ops) (if (fx< j 0) -1 (fx+ j 1)) tbl acc))))))
 
 ;; Build an injective dedup key for a `blk-ref` arg list of `var`/`imm-i` operands in O(N), or nil if non-simple.
-(def xa-f64v-args-key (ops acc)
+(def- xa-f64v-args-key (ops acc)
   (if (null ops)
     (if (null acc) "" (string-join (reverse acc) ""))
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
@@ -2409,7 +2409,7 @@
         (xa-f64v-has-make-insts insts (fx+ i 1) n)))))
 
 ;; Zero-alloc scan over `blocks[b..nb)` returning true iff any instruction calls `rt_b_f64_vec_make`.
-(def xa-f64v-has-make-blks ((blocks vec) (b i64) (nb i64))
+(def- xa-f64v-has-make-blks ((blocks vec) (b i64) (nb i64))
   (if (fx>= b nb)
     nil
     (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
@@ -2473,11 +2473,11 @@
       (t dk))))
 
 ;; Fast O(N) gate over `blocks[b..nb)` returning `t` iff `rt_b_f64_vec_make` occurs and no region/h.case op occurs.
-(def xa-f64v-gate-blks ((blocks vec) (b i64) (nb i64))
+(def- xa-f64v-gate-blks ((blocks vec) (b i64) (nb i64))
   (and (xa-f64v-has-make-blks blocks b nb) (xa-f64v-no-bad-blks blocks b nb)))
 
 ;; True when `callee` is a small `f64-vec` factory containing `rt_b_f64_vec_make` (zero allocs).
-(def xa-f64v-callee-is-factory-p (callee)
+(def- xa-f64v-callee-is-factory-p (callee)
   (let* ((bs (xa-air-fn-blocks callee)) (nb (vec-len bs)))
     (and (fx<= nb 32) (xa-f64v-has-make-blks bs 0 nb))))
 
@@ -2640,7 +2640,7 @@
                 (cons (xa-f64v-cs-wl (list (cons 'v d)) idx (put (map) d t) (map) nil 128) cfg1)))))))))
 
 ;; Standalone wrapper over `xa-f64v-inl-site-ok-ex` for direct callers and selftests.
-(def xa-f64v-inl-site-ok-p (callee dsts (blocks vec) blkidx)
+(def- xa-f64v-inl-site-ok-p (callee dsts (blocks vec) blkidx)
   (let ((r (xa-f64v-inl-site-ok-ex callee dsts (list blocks blkidx nil) nil))) (if (null r) t (car r))))
 
 ;; Scan `ir` once returning bitmask `fl` with zero heap allocations (O(1) `case` dispatch).

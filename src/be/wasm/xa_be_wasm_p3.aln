@@ -8,7 +8,7 @@
 ;;; Zero defvar/setq/while/lambda/macros, zero non-tail direct self-recursion.
 
 ;; Map one Typed Alien-S scalar type to its LLVM Wasm32 ABI valtype (`127`=i32, `126`=i64, `125`=f32, `124`=f64).
-(def xa-be-wasm-p3-scalar-vt (ty allow-fp fn-nm)
+(def- xa-be-wasm-p3-scalar-vt (ty allow-fp fn-nm)
   (cond
     ((or (eq ty 'i64) (eq ty 'u64)) 126)
     ((or (eq ty 'i32) (eq ty 'u32) (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr)) 127)
@@ -18,7 +18,7 @@
     (t (error (cat "freestanding wasm32-none: unsupported scalar type " (cat (str ty) (cat " in " fn-nm)))))))
 
 ;; True when Typed Alien-S scalar type `ty` is a signed 32-bit Wasm ABI type needing `i64.extend_i32_s` (`172`).
-(def xa-be-wasm-p3-i32-signed-p (ty) (or (eq ty 'i32) (eq ty 'isize)))
+(def- xa-be-wasm-p3-i32-signed-p (ty) (or (eq ty 'i32) (eq ty 'isize)))
 
 ;; Build list of booleans matching `xa-fs-wasm-abi-vts` indicating whether each flattened ABI param is signed `i32`.
 (def xa-be-wasm-p3-param-s32-flags (ps acc)
@@ -179,7 +179,7 @@
     (if has-mv (xa-fs-wasm-name-pub "multivalue" (cons 43 t1)) t1)))
 
 ;; Build per-leaf linear-memory shadow-stack byte map (`fn-name -> alloca-bytes`) for Wasm32 stack-budget certification.
-(def xa-be-wasm-p3-shadow-stack-map (lfuncs m)
+(def- xa-be-wasm-p3-shadow-stack-map (lfuncs m)
   (if (null lfuncs)
     m
     (let* ((fn (car lfuncs))
@@ -206,7 +206,7 @@
       (xa-fs-wasm-count-rchk (cdr toks) (if (and (pairp x) (eq (car x) 'r-chk)) (fx+ acc 1) acc)))))
 
 ;; Scan forward token list of one body for `'r-trap` / `'r-sp` / `'r-sp-root` / `'r-chk` usage and compute byte length.
-(def xa-fs-wasm-scan-toks (toks blen has-tr has-sp has-spr chks)
+(def- xa-fs-wasm-scan-toks (toks blen has-tr has-sp has-spr chks)
   (if (null toks)
     (list blen has-tr has-sp has-spr chks)
     (let ((x (car toks)))
@@ -265,7 +265,7 @@
 ;;; ============================================================================
 
 ;; True when `bt` is a standard 1-byte Wasm block type (`void`, `i32`, `i64`, `f32`, `f64`, `v128`).
-(def xa-be-wasm-p3-bt1-p (bt)
+(def- xa-be-wasm-p3-bt1-p (bt)
   (and (not (pairp bt))
        (or (fx= bt 64) (fx= bt 127) (fx= bt 126) (fx= bt 125) (fx= bt 124) (fx= bt 123))))
 
@@ -846,7 +846,7 @@
             (xa-be-wasm-p3-sdb-loop (car cp) orig (xa-be-wasm-p3-noret-op-p op) (cdr cp) chg))))))))
 
 ;; Strip unreachable `br L` immediately preceded by an unconditional transfer and followed by `end`/`else`.
-(def xa-be-wasm-p3-strip-dead-br (xs) (xa-be-wasm-p3-sdb-loop xs xs nil nil nil))
+(def- xa-be-wasm-p3-strip-dead-br (xs) (xa-be-wasm-p3-sdb-loop xs xs nil nil nil))
 
 ;; Mark `block 64` frame targeted by branch `lvl` at nesting `depth` in O(1) via depth-indexed opener map `dmap`.
 (def- xa-be-wasm-p3-dblk-mark (depth dmap lvl used)
@@ -1189,7 +1189,7 @@
 
 ;; Scan forward `xs` to compute escaping-local map `esc` (conservatively marks all locals escaping if EH ops are present).
 ;; Non-escaping locals (`esc[v] == nil`) are provably dead at every BB exit.
-(def xa-be-wasm-p3-build-esc (xs ldef esc)
+(def- xa-be-wasm-p3-build-esc (xs ldef esc)
   (if (xa-be-wasm-p3-has-eh-p xs)
     (xa-be-wasm-p3-mark-all-esc xs esc)
     (xa-be-wasm-p3-build-esc-go xs ldef esc)))
@@ -2431,7 +2431,7 @@
 
 ;; Emit direct bounds check + non-wrapping `u32` memarg base (`0 <= k <= 4096`): returns `(list acc mc k)` or `nil`.
 ;; Proof: `(u64)(base+k-4096) <= mem_size-4096-nb` => `4096 <= base+k <= mem_size-nb < 2^32` (holds up to 65,536 pages/4 GiB).
-(def xa-be-wasm-p3-addr-direct (base off nb fx mc acc)
+(def- xa-be-wasm-p3-addr-direct (base off nb fx mc acc)
   (if (not (and (or (xa-be-wasm-o mc "o2") (xa-be-wasm-o mc "compact") (not (null (get mc "opt-size"))))
                 (eq (xa-air-v-op-tag off) 'imm-i)))
     nil
@@ -2449,7 +2449,7 @@
 
 ;; Emit direct coalesced span check `[base + k-min, +span)` + non-wrapping `u32` memarg base (`0 <= k-min, k <= 4096`).
 ;; Returns `(list acc mc k)` when applied, else `nil`.
-(def xa-be-wasm-p3-span-direct (base k-min span off fx mc acc)
+(def- xa-be-wasm-p3-span-direct (base k-min span off fx mc acc)
   (if (not (and (or (xa-be-wasm-o mc "o2") (xa-be-wasm-o mc "compact") (not (null (get mc "opt-size"))))
                 (eq (xa-air-v-op-tag off) 'imm-i)))
     nil

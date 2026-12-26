@@ -2123,7 +2123,7 @@
                   tr)))))))))
 
 ;; Attempts the hot-path trace / SLP rewrite of the two-latch loop headed by `h` (wrapper over `xa-air-opt-lv-u-try-on`).
-(def xa-air-opt-lv-u-try (fn fx (h i64))
+(def- xa-air-opt-lv-u-try (fn fx (h i64))
   (xa-air-opt-lv-u-try-on fn fx h nil))
 
 ;;; ============================================================================

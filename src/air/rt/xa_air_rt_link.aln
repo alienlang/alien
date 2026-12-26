@@ -8,7 +8,7 @@
        (xa-set-has nm
          " rt_b_vec rt_b_list rt_b_append rt_b_string_append rt_b_print rt_b_print_err rt_b_error rt_b_add rt_b_sub rt_b_mul rt_b_funcall rt_b_apply rt_b_fx_sub_v rt_b_map_new rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_b_xa_jit_sandbox_isolated ")))
 ;; Registers any extra (entry alias ...) labels from a routine's attributes into the label map.
-(def xa-air-rt-reg-entry-aliases (aliases arity acc)
+(def- xa-air-rt-reg-entry-aliases (aliases arity acc)
   (if (null aliases)
     acc
     (let ((it (car aliases)))
@@ -218,7 +218,7 @@
 (def- xa-air-rt-raw-parse-rets-l (rs acc)
   (if (null rs) (reverse acc) (xa-air-rt-raw-parse-rets-l (cdr rs) (cons (xa-air-rt-raw-parse-ty (car rs)) acc))))
 ;; Parse raw return-type list `rr`, returning constant singleton lists with zero allocation for common scalar returns.
-(def xa-air-rt-raw-parse-rets (rr)
+(def- xa-air-rt-raw-parse-rets (rr)
   (cond
     ((null rr) nil)
     ((null (cdr rr))
@@ -234,12 +234,12 @@
          (t (list (xa-air-rt-raw-parse-ty r0))))))
     (t (xa-air-rt-raw-parse-rets-l rr nil))))
 ;; Advance past an optional `-> (rets...)` return-type annotation in raw routine header tail `t0`.
-(def xa-air-rt-raw-after-rets (t0)
+(def- xa-air-rt-raw-after-rets (t0)
   (if (and (pairp t0) (or (eq (car t0) '->) (and (stringp (car t0)) (equal (car t0) "->"))))
     (cdr (cdr t0))
     t0))
 ;; True when raw routine header tail `t1` begins with an `(attrs ...)` clause.
-(def xa-air-rt-raw-has-attrs-p (t1) -> bool
+(def- xa-air-rt-raw-has-attrs-p (t1) -> bool
   (and (pairp t1) (pairp (car t1))
        (let ((ah (car (car t1))))
          (or (eq ah 'attrs) (and (stringp ah) (equal (string-downcase ah) "attrs"))))))
@@ -250,7 +250,7 @@
     (let ((s (xa-air-rt-lbl-str (car ns))))
       (xa-air-rt-raw-entry-names-u (cdr ns) val is-lbl (put m s (if is-lbl (list s nil val) val))))))
 ;; Register any `(entry ...)` clauses from raw `(attrs ...)` directly into `!map` `m` without allocating parsed attr lists.
-(def xa-air-rt-raw-attr-entries-u (raw-attrs val is-lbl (m !map)) -> !map
+(def- xa-air-rt-raw-attr-entries-u (raw-attrs val is-lbl (m !map)) -> !map
   (if (null raw-attrs)
     m
     (let ((a (car raw-attrs)))
@@ -1279,7 +1279,7 @@
 (def xa-air-rt-static-target-p (target)
   (not (null (xa-air-rt-in-list-p "static" (xa-air-rt-target-chain target)))))
 ;; Maps every label declared by a PAL data form list to t.
-(def xa-air-rt-pal-data-label-set (ds m)
+(def- xa-air-rt-pal-data-label-set (ds m)
   (if (null ds) m (xa-air-rt-pal-data-label-set (cdr ds) (xa-sb-put (nth 1 (car ds)) t m))))
 ;; Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) or FFI table (`rt_d_pow10_16`).
 (def xa-air-rt-pal-ffi-str-p (nm)
@@ -1292,7 +1292,7 @@
       (xa-air-rt-pal-nonffi-label-set (cdr ds) (if (xa-air-rt-pal-ffi-str-p nm) m (xa-sb-put nm t m))))))
 ;; Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
 ;; targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
-(def xa-air-rt-drop-pal-data (forms pal-m keep-ffi acc)
+(def- xa-air-rt-drop-pal-data (forms pal-m keep-ffi acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
@@ -1315,14 +1315,14 @@
 ;; Build a map of compact core runtime root names (`_start` + `xa-air-rt-compact-core-roots`) for `_runtime.xao10` `fspan` flags.
 (def- xa-air-rt-list-to-set (xs m)
   (if (null xs) m (xa-air-rt-list-to-set (cdr xs) (put m (car xs) t))))
-(def xa-air-rt-core-root-set ()
+(def- xa-air-rt-core-root-set ()
   (xa-air-rt-list-to-set (cons "_start" (xa-air-rt-compact-core-roots)) (map)))
 ;; Program-independent non-JIT, non-daemon, non-profile `_runtime.xao10` aliases (the JIT/sandbox/daemon/profile
 ;; entry points a cached runtime never serves). Program-dependent aliases (`--repl-step`, BigInt D&C, the fast u64
 ;; formatter) are decided at link time from whole-program facts in `xal-live-rt-alias-map`, exactly like direct `-O2`.
 (def- xa-air-rt-pairs-to-map (ps m)
   (if (null ps) m (xa-air-rt-pairs-to-map (cdr ps) (put m (car (car ps)) (cdr (car ps))))))
-(def xa-air-rt-nonjit-xaoa-alias-map ()
+(def- xa-air-rt-nonjit-xaoa-alias-map ()
   (xa-air-rt-pairs-to-map
     (xa-append-fast
       '(("rt_sandbox_worker_main" . "rt_aot_jit_unwind")
@@ -1389,7 +1389,7 @@
       (xa-xaoa-rt-fn-specs (cdr irs) (cdr fns) rset am is-a64 mod
         (cons (list nm ir (if is-a64 4 1) (if (has rset nm) 8 0)) acc)))))
 ;; Rewrite x86-64 IR jump/call/jcc/RIP-relative target labels through alias map `am` for non-JIT `_runtime.xao10`.
-(def xa-air-rt-x64-rewrite-ir-aliases (ir am acc)
+(def- xa-air-rt-x64-rewrite-ir-aliases (ir am acc)
   (if (null ir)
     (reverse acc)
     (let* ((ins (car ir)) (op (if (pairp ins) (car ins) -1)))
@@ -1406,7 +1406,7 @@
             (t ins))
           acc)))))
 ;; Rewrite AArch64 IR branch/call/adr target labels through alias map `am` for non-JIT `_runtime.xao10`.
-(def xa-air-rt-a64-rewrite-ir-aliases (ir am acc)
+(def- xa-air-rt-a64-rewrite-ir-aliases (ir am acc)
   (if (null ir)
     (reverse acc)
     (let* ((ins (car ir)) (op (if (pairp ins) (car ins) nil)))
@@ -2194,7 +2194,7 @@
              (desc (xa-air-rt-s-parse-fields (cdr after) packed-p 0 1 (map) stbl ptr-bytes)))
         (xa-sb-put snm desc stbl)))))
 ;; Parses one `(struct-layout [:packed] Name (field ty) ...)` form (64-bit native pointer default) into `stbl`.
-(def xa-air-rt-s-parse-struct (form stbl) (xa-air-rt-s-parse-struct-w form stbl 8))
+(def- xa-air-rt-s-parse-struct (form stbl) (xa-air-rt-s-parse-struct-w form stbl 8))
 ;; Returns true if `s` starts with prefix `pfx`.
 (def xa-air-rt-s-pfx-p (s pfx) (let ((n (len pfx))) (and (fx>= (len s) n) (equal (substring s 0 n) pfx))))
 ;; Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
@@ -2206,7 +2206,7 @@
       (error (cat "Alien-S: reserved leaf name " nm))
       nm)))
 ;; Resolve the sole raw syscall ABI permitted by a target, with no fallback to host conventions.
-(def xa-fs-syscall-abi-for-target (td)
+(def- xa-fs-syscall-abi-for-target (td)
   (let ((name (if (pairp td) (xa-tgt-name td) nil)))
     (cond
       ((equal name "aarch64-none") "a64-svc0")
@@ -2327,7 +2327,7 @@
            (_dup (if (null (xa-sb-get nm seen)) t (error (cat "Alien-S: duplicate parameter " nm)))))
       (xa-air-rt-s-ext-pnames-ok (cdr ps) (xa-sb-put nm t seen)))))
 ;; Count `(cons ngpr nfregs)` from parsed Typed Alien-S parameter kinds list.
-(def xa-air-rt-s-kinds-abi-counts (ks ngpr nfregs)
+(def- xa-air-rt-s-kinds-abi-counts (ks ngpr nfregs)
   (if (null ks)
     (cons ngpr nfregs)
     (let ((k (car ks)))

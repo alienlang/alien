@@ -2523,7 +2523,7 @@
 
 ;; Entry point for vector/f64 literal normalization, dispatching single symbol-headed forms directly to
 ;; `xa-nvl-loop` and form lists through `xa-nvl-forms-loop`.
-(def xa-nvl-forms (forms0)
+(def- xa-nvl-forms (forms0)
   (if (and (pairp forms0) (symbolp (car forms0)))
     (xa-nvl-loop (list (cons 1 forms0)) nil)
     (xa-nvl-forms-loop forms0 forms0 nil)))

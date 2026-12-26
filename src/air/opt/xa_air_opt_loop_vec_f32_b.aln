@@ -1099,7 +1099,7 @@
     (if (null plan) nil (xa-lvf-build fn fx lp iv plan))))
 
 ;; Record a dominating `L >= lo` bound from one comparison edge for either `(cop L k)` or `(cop k L)` (`L` in `len-m`).
-(def xa-air-r3mb-da-add (cop cas on-t len-m km)
+(def- xa-air-r3mb-da-add (cop cas on-t len-m km)
   (if (not (fx= (xa-list-len cas) 2))
     km
     (let* ((a0 (nth 0 cas))
@@ -1354,7 +1354,7 @@
               (xa-air-w154-cmp-blks blks (fx+ b 1) nb uc (cons nbk acc) t))))))))
 
 ;; Co-locate single-use `l.<cmp>` directly before same-block `l.select`/`br` for cross-target `cmov`/`csel` fusion.
-(def xa-air-w154-cmp-sink-fn (fn)
+(def- xa-air-w154-cmp-sink-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-w154-has-cmp-sink-p blks 0 nb))) fn
       (let* ((uc (xa-air-w154-use-counts blks 0 nb (map)))
@@ -1649,7 +1649,7 @@
       (xa-air-w154-ud-precan blks (fx+ b 1) nb (xa-air-w154-ud-precan-iv iv 0 (vec-len iv) m)))))
 
 ;; Fold dominated `l.ge`/`l.lt 0` and duplicate `l.ult` checks (bails on `h.case`).
-(def xa-air-w154-ult-dom-fn (fn)
+(def- xa-air-w154-ult-dom-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-w154-ud-has-p blks 0 nb 0 nil))) fn
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
@@ -1807,7 +1807,7 @@
 
 ;; Demote single-use `l.sext i64 (l.load/loadx i32)` to `l.zext i64` when used only in `l.trunc i32` or `l.eq`/`l.ne`
 ;; against constants in `[0, 2^31-1]`, eliminating Zen 4 32->64 STLF stalls on x86-64 and emitting `ldr w` on AArch64.
-(def xa-air-w154-sext-zext-fn (fn)
+(def- xa-air-w154-sext-zext-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (fx< nb 2) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-w154-has-sext-p blks 0 nb 0))) fn
       (let* ((uc (xa-air-w154-use-counts blks 0 nb (map)))
@@ -2220,7 +2220,7 @@
 ;;; ============================================================================
 
 ;; True when function attrs `at` permit `-O2` SIMD `rt_fbip_u8_vec_copy` inline lowering.
-(def xa-air-u8copy-fattrs-ok-p (at) -> bool
+(def- xa-air-u8copy-fattrs-ok-p (at) -> bool
   (and (xa-air-v-has-attr-p at "loop-opt")
        (not (xa-air-v-has-attr-p at "opt-size")) (not (xa-air-v-has-attr-p at "wasm-compact"))
        (not (xa-air-v-has-attr-p at "no-loop-vec")) (not (xa-air-v-has-attr-p at "no-tc"))
@@ -2673,7 +2673,7 @@
              (xa-air-term-ops-back-p (cdr ops) b bi)))))
 
 ;; Exact zero-alloc `O(nb)` cycle precheck: if false on a handler-free CFG, `(0..nb-1)` is topological (`0` loops).
-(def xa-air-has-back-idx-p ((blks vec) (b i64) (nb i64) bi) -> bool
+(def- xa-air-has-back-idx-p ((blks vec) (b i64) (nb i64) bi) -> bool
   (and (fx< b nb)
        (let ((tm (xa-air-blk-term (vec-ref blks b))))
          (or (and (not (null tm)) (xa-air-term-ops-back-p (xa-air-term-args tm) b bi))
@@ -2806,7 +2806,7 @@
                     (t 0))))
       (xa-air-r2rb-iv-gate iv (fx+ i 1) n vt has-ipa (fxor m b)))))
 ;; Zero-alloc pre-gate across `blks[b..nb)`: true iff len-load, variable `l.sub` / `shr3` / `ipa-sar3`, and bounds cmp appear.
-(def xa-air-r2rb-gate-p ((blks vec) (b i64) (nb i64) vt (m i64)) -> bool
+(def- xa-air-r2rb-gate-p ((blks vec) (b i64) (nb i64) vt (m i64)) -> bool
   (cond ((fx= m 7) t) ((fx>= b nb) nil)
         (t (let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r2rb-gate-p blks (fx+ b 1) nb vt (xa-air-r2rb-iv-gate iv 0 (vec-len iv) vt nil m))))))
 (def- xa-air-r2rb-gate-ex-p ((blks vec) (b i64) (nb i64) vt has-ipa (m i64)) -> bool

@@ -996,7 +996,7 @@
            (xa-be-a64-load-from-mem-ex dst-xloc mty zext-p 16 0 fr))))))
 
 ;; Lower `l.load*` without forced zero-extension via `xa-be-a64-emit-load-ex`.
-(def xa-be-a64-emit-load (dst-xloc args dty atom-p loc-map vmap fr data-map st)
+(def- xa-be-a64-emit-load (dst-xloc args dty atom-p loc-map vmap fr data-map st)
   (xa-be-a64-emit-load-ex dst-xloc args dty atom-p nil loc-map vmap fr data-map st))
 
 ;; Encode an unsigned 32-bit IEEE-754 `f32` bit pattern as the 8-bit VFP immediate of `fmov Sd, #imm`, or `-1`.
@@ -2845,7 +2845,7 @@
     (t (xa-be-a64-u64-shr (/ (- u (mod u 2)) 2) (fx- k 1)))))
 
 ;; True when `op` is a pure/non-clobbering AIR-L opcode that only writes its own destination locations and scratch x16/x17.
-(def xa-be-a64-defer-safe-op-p (op)
+(def- xa-be-a64-defer-safe-op-p (op)
   (or (equal op "l.load") (equal op "l.load.imm") (equal op "l.loadx")
       (equal op "l.store") (equal op "l.storex")
       (equal op "l.val.bits") (equal op "l.val.from.i64") (equal op "l.fix.word")

@@ -1131,7 +1131,7 @@
     (xa-air-h2l-gd2 "l.uge" (xa-air-vop (car ad)) cnt-op fail src (cdr ad))))
 
 ;; Guard `rt_w1f_u8_copy_fast` on `db != sb || |doff - soff| >= cnt` so disjoint self-copies avoid `rt_fbip_u8_vec_copy`.
-(def xa-air-h2l-u8copy-disj-guard (same-p db sb do-op so-op cnt-op fail src st)
+(def- xa-air-h2l-u8copy-disj-guard (same-p db sb do-op so-op cnt-op fail src st)
   (cond
     ((and (null do-op) (null so-op)) (xa-air-h2l-gd2 "l.ne" (xa-air-vop db) (xa-air-vop sb) fail src st))
     (same-p (xa-air-h2l-u8copy-abs-guard do-op so-op cnt-op fail src st))
@@ -1767,7 +1767,7 @@
     (t -1)))
 
 ;; Lower bound `>= 0` (capped at `1073741823`) of `(l.val.bits vop)` including 1-level `l.select` clamps, else -1.
-(def xa-air-dsb-val-bits-lb (vop def-m span-m vt (d i64)) -> i64
+(def- xa-air-dsb-val-bits-lb (vop def-m span-m vt (d i64)) -> i64
   (let ((rlb (xa-air-dsb-val-bits-leaf-lb vop def-m span-m vt d)))
     (if (not (and (fx> d 0) (eq (xa-air-v-op-tag vop) 'var))) rlb
       (let ((dv (get def-m (xa-air-v-op-arg1 vop))))
@@ -1799,7 +1799,7 @@
           (t -1))))))
 
 ;; Lower bound `>= 0` (capped at `1073741823`) of `i64` operand `op`, else -1.
-(def xa-air-dsb-op-lb (op def-m span-m vt (d i64)) -> i64
+(def- xa-air-dsb-op-lb (op def-m span-m vt (d i64)) -> i64
   (cond
     ((eq (xa-air-v-op-tag op) 'imm-i)
      (let ((k (xa-air-v-op-arg1 op)))
@@ -1843,7 +1843,7 @@
           (t nil))))))
 
 ;; Sound constant lower bound `>= 0` (capped at `1073741823`) for `i64` var `v` across `select`/`max`/masks/shifts, else -1.
-(def xa-air-dsb-const-lb (v def-m span-m vt (d i64)) -> i64
+(def- xa-air-dsb-const-lb (v def-m span-m vt (d i64)) -> i64
   (let* ((olb (get span-m (cat "lb|" v)))
          (cached
            (cond
@@ -2025,7 +2025,7 @@
             (t (xa-air-dsb-edge-ge0-wl rest def-m len-m fit-m sp0 sb0 vt (fx- fuel 1)))))))))
 
 ;; Extract proven `(span-m . sub-m)` along branch `(op cond)` with polarity `pol`.
-(def xa-air-dsb-edge (cv pol def-m len-m fit-m span-m sub-m vt)
+(def- xa-air-dsb-edge (cv pol def-m len-m fit-m span-m sub-m vt)
   (let ((cd (get def-m cv)))
     (if (not (pairp cd)) (cons span-m sub-m)
       (let* ((op (car cd)) (as (cdr cd)) (mv (xa-air-dsb-ge0-var op pol as)))

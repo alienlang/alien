@@ -61,7 +61,7 @@
 
 ;; Fold cold AArch64 inline OOB trap stubs into direct branch/cond-branch to `"rt_prim_oob"`, gated by conservative `.text` size
 ;; (`tbz`/`tbnz` requires `< 28 KiB`, `bcond`/`cbz`/`cbnz` requires `< 900 KiB`).
-(def xa-be-a64-p3-fold-inline-oob (ir ext-trap-p tot-text-bytes)
+(def- xa-be-a64-p3-fold-inline-oob (ir ext-trap-p tot-text-bytes)
   (if ext-trap-p
     ir
     (let ((om (xa-be-a64-p3-find-oob-lbls ir nil (map))))
@@ -735,7 +735,7 @@
     (list (nth 0 r-mst) (nth 1 r-mst) (xa-append-fast (nth 2 r-mcp) (nth 2 r-mst)))))
 
 ;; Worker assembling a pre-outlined list of function IRs into one packed code chunk.
-(def xa-be-a64-par-asm-irs-chunk (irs)
+(def- xa-be-a64-par-asm-irs-chunk (irs)
   (xa-be-a64-stream-finish-chunk (xa-be-a64-stream-irs-loop irs (xa-be-a64-stream-new 0 nil))))
 
 ;; Partition `irs` into `nw` contiguous chunks for parallel streaming assembly after whole-module `-Os` outlining.
@@ -884,7 +884,7 @@
       (xa-be-a64-p3-ir-code-upper (cdr forms) (fx+ acc sz)))))
 
 ;; Sum exact worst-case code bytes across a list of function IR lists `irs` (including per-function safety slack).
-(def xa-be-a64-p3-irs-code-upper (irs (acc i64)) -> i64
+(def- xa-be-a64-p3-irs-code-upper (irs (acc i64)) -> i64
   (if (null irs) acc (xa-be-a64-p3-irs-code-upper (cdr irs) (xa-be-a64-p3-ir-code-upper (car irs) acc))))
 
 ;; Layout one function IR under `short-p = t` (string `adr-lbl`/`adr-lbl-add`/`adr-ldr-x` and external `bcond`/`cbz`/`cbnz`/`*-far` take 4 bytes).
@@ -1682,7 +1682,7 @@
 (def- xa-be-a64-p3-disj8-p (a b) (or (fx<= (fx+ a 8) b) (fx<= (fx+ b 8) a)))
 
 ;; True when `(sb0, s0, s1)` and `(db0, d0, d1)` are provably disjoint 8-byte slot pairs given constant frame size `sp-fsz`.
-(def xa-be-a64-p3-bases-disj-p (sb0 s0 s1 db0 d0 d1 sp-fsz)
+(def- xa-be-a64-p3-bases-disj-p (sb0 s0 s1 db0 d0 d1 sp-fsz)
   (cond
     ((or (and (fx= sb0 28) (or (fx= db0 29) (fx= db0 31)))
          (and (fx= db0 28) (or (fx= sb0 29) (fx= sb0 31))))

@@ -75,7 +75,7 @@
       (xa-qs-rewrite-ir (cdr ir) lbls (cons ins (if hit (cons (list 9 "xa_qs_chk") acc) acc))))))
 
 ;; Resolve non-pair, non-nil, non-small-fixnum atom `x` to `(list lbl tag qmod1 wide-m1 wide-rev1 nwide1)` for `xa-qs-hc-u`.
-(def xa-qs-atom-info (x qmod wide-m wide-rev nwide)
+(def- xa-qs-atom-info (x qmod wide-m wide-rev nwide)
   (cond
     ((f64p x)
      (let* ((fk (cat "f64:" (str (xa-be-a64-f64-to-bits x)))) (hit (get wide-m fk)))
@@ -272,12 +272,12 @@
 
 ;; `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
 ;; (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)` (delegating to `xa-air-m4b-compile-init-program-qs-full`).
-(def xa-air-m4b-compile-init-program-qs-opts (cmod top-fn sst bg-p)
+(def- xa-air-m4b-compile-init-program-qs-opts (cmod top-fn sst bg-p)
   (let ((r (xa-air-m4b-compile-init-program-qs-full cmod top-fn sst nil bg-p)))
     (cons (cons (nth 0 r) (nth 1 r)) (nth 2 r))))
 
 ;; Compile `xa_init_program` and static-quote tables with background quote unpacking disabled.
-(def xa-air-m4b-compile-init-program-qs (cmod top-fn sst)
+(def- xa-air-m4b-compile-init-program-qs (cmod top-fn sst)
   (xa-air-m4b-compile-init-program-qs-opts cmod top-fn sst nil))
 
 ;; Build pooled AOT ELF data with compact `BTBL3` (filtering unreferenced `def-` `xclo_*` via `live-m`), then append static quotes.
@@ -671,7 +671,7 @@
     (xa-on-ret out (xa-on-e res on-p) on-p)))
 
 ;; Prescanned M4b fused AIR-L pipeline (wrapper over `xa-air-m4b-opt-l-fn-fused-on`).
-(def xa-air-m4b-opt-l-fn-fused (ptw-p afn2 kd-ctx) (xa-air-m4b-opt-l-fn-fused-on ptw-p afn2 kd-ctx nil))
+(def- xa-air-m4b-opt-l-fn-fused (ptw-p afn2 kd-ctx) (xa-air-m4b-opt-l-fn-fused-on ptw-p afn2 kd-ctx nil))
 
 ;; Lower and optimize one fused parallel M4b chunk with optional opt-notes (`on-p`), reusing pre-optimized `lvsl` leaves.
 (def- xa-air-m4b-par-fused-lower-loop-on (hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx meta acc on-p ev)
@@ -1044,7 +1044,7 @@
 
 ;; Final candidate set for one compile: the private picks plus thin callees with their thin chains collapsed
 ;; (relocated single core `xa-air-m4b-inline-final-cands-on` lives in `src/comp/xa_opt_notes.aln`).
-(def xa-air-m4b-inline-final-cands (cands0 plan) (xa-air-m4b-inline-final-cands-on cands0 plan nil))
+(def- xa-air-m4b-inline-final-cands (cands0 plan) (xa-air-m4b-inline-final-cands-on cands0 plan nil))
 
 ;; Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee.
 (def- xa-air-m4b-inline-call-candidate (ins caller candidates)
@@ -1157,7 +1157,7 @@
 
 ;; Rewrite one caller with a small per-function expansion budget (`thin` names thin callees) and jump merging,
 ;; skipping callers with zero matching `call` sites before allocating block-name maps.
-(def xa-air-m4b-inline-air-one (fn candidates thin) (xa-air-m4b-inline-air-one-res-on fn candidates thin nil nil))
+(def- xa-air-m4b-inline-air-one (fn candidates thin) (xa-air-m4b-inline-air-one-res-on fn candidates thin nil nil))
 
 ;; Rewrite callers under optional per-caller private reservation map `cres` (`nil` = unbounded up to 3/caller).
 (def xa-air-m4b-inline-air-fns-res (fns candidates thin cres acc)
@@ -1169,7 +1169,7 @@
 
 ;; Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
 ;; exported definitions.
-(def xa-air-m4b-inline-air-fns (fns candidates thin acc)
+(def- xa-air-m4b-inline-air-fns (fns candidates thin acc)
   (xa-air-m4b-inline-air-fns-res fns candidates thin nil acc))
 
 ;; Count each terminator edge into a block (`blk-ref`, also inside `sw-arm`) in `cnt`.
@@ -1674,7 +1674,7 @@
 
 ;; True when instruction `(op args)` consumes boxed `f64` operands without observing `eq` identity or escaping them.
 ;; When `allow-unbox-p` is nil, `h.f64.unbox` is treated as escaping so Rule 2(b) leaves box->unbox chains for Rule 1.
-(def xa-air-m4b-f64-rt-safe-use-p (op args allow-unbox-p)
+(def- xa-air-m4b-f64-rt-safe-use-p (op args allow-unbox-p)
   (or (and allow-unbox-p (equal op "h.f64.unbox"))
       (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
            (let ((rtn (str (xa-air-v-op-arg1 (car args)))))
@@ -2475,7 +2475,7 @@
     (list chunks use-rc (nth 0 lres) (nth 1 lres) (nth 2 lres) (if use-rc (cdr cr) nil))))
 
 ;; Backwards-compatible wrapper running both `-O1` leaf prep and `_rmv` co-location.
-(def xa-air-m4b-o1-par-prep (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks)
+(def- xa-air-m4b-o1-par-prep (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks)
   (xa-air-m4b-o1-par-prep-opts cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks t))
 
 ;;; ----------------------------------------------------------------------------

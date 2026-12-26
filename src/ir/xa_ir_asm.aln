@@ -2275,7 +2275,7 @@
         ((and (equal op 0) (not (xa-stream-local-lbl-p (nth 1 ins))) (not (xa-stream-xdbg-ins-p ins))) nil)
         (t (xa-stream-ret-kills-scan (cdr xs) entry-lbl has59 hasll))))))
 ;; Return truthy (`entry-lbl` or `t`) when `ret` (21) in `insts` cannot return inside the same stream, else `nil`.
-(def xa-stream-ret-kills-p (insts)
+(def- xa-stream-ret-kills-p (insts)
   (if (null insts)
     t
     (let ((h (car insts)))

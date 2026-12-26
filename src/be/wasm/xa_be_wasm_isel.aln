@@ -346,7 +346,7 @@
                (let ((ro (xa-be-wasm-op off 126 nil fx (cdr r2) (car r2)))) (cons (cons 124 (car ro)) (cdr ro))))))
     (cons (xa-be-wasm-chk-addr nb fx (cdr r3) (car r3)) (cdr r3))))
 ;; Emit a typed load from the i32 address on the stack, leaving the value in its natural valtype.
-(def xa-be-wasm-load-ty (ty acc) (xa-be-wasm-load-ty-o ty 0 acc))
+(def- xa-be-wasm-load-ty (ty acc) (xa-be-wasm-load-ty-o ty 0 acc))
 ;; xa-be-wasm-load-ty with static memarg offset mo (unsigned zero-extending narrow loads when `zext-p` is true).
 (def xa-be-wasm-load-ty-oz (ty mo zext-p acc)
   (cond
@@ -2640,7 +2640,7 @@
             (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr) remap0))
           (list (xa-obj-wasm-pp-hot-keep ordered remap nil) remap nil nil remap0))))))
 ;; Compact Wasm32 shaker with safe 2-pass ICF on non-exported functions (delegating to `xa-be-wasm-shake-compact-icf-pgo` with `pgo = nil`).
-(def xa-be-wasm-shake-compact-icf (fs nimp roots exp-fidxs all-nms dbg-p)
+(def- xa-be-wasm-shake-compact-icf (fs nimp roots exp-fidxs all-nms dbg-p)
   (xa-be-wasm-shake-compact-icf-pgo fs nimp nimp nimp roots exp-fidxs all-nms dbg-p nil))
 ;;; ============================================================================
 ;;; 7. Intra-Block Effective-Address (`ea32`) CSE & Narrow i32 Loads

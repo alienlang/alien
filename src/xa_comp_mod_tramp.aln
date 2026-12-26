@@ -1481,7 +1481,7 @@
       (let ((c (xa-ffi-cstr-leaf-tramp-try d flbl fn-lbl-map idx td))) (if (null c) nil (cons c nil))))))
 
 ;; Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str`/`c-bytes`/shallow Tier-0 leaf.
-(def xa-ffi-cstr-leaf-or-scalar (d flbl fn-lbl-map idx td)
+(def- xa-ffi-cstr-leaf-or-scalar (d flbl fn-lbl-map idx td)
   (let ((r (xa-ffi-cstr-leaf-or-scalar-tags d flbl fn-lbl-map idx td))) (if (null r) nil (car r))))
 
 ;; Emit frameless TC-free x86-64 SysV CRC32C fast trampoline (`c-sym` -> `jmp xa_cz_<c-sym>_0`) with inline HW SSE4.2
@@ -2110,7 +2110,7 @@
         (if (pairp norm-ps) (cdr norm-ps) nil) (if (pairp raw-ps) (cdr raw-ps) nil) (if need (fx+ n 1) n)))))
 
 ;; Emit x86-64 60-bit fixnum / 32-byte stack BigInt boxing sequence for a `c-ptr`/`u64` parameter.
-(def xa-fsc-x64-box-c64-ir (src-reg src-off base-reg boff dst lbg ldn acc)
+(def- xa-fsc-x64-box-c64-ir (src-reg src-off base-reg boff dst lbg ldn acc)
   (->> acc (xa-cl4 2 0 src-reg src-off) (xa-be-x64-tramp-emit-const "1 11 0;35 11 60;28 11 11")
     (xa-cl3 5 "ne" lbg) (cons '(34 0 3)) (xa-cl2 7 ldn) (xa-cl2 0 lbg)
     (xa-cl4 14 11 base-reg boff) (xa-be-x64-tramp-emit-const "142 11 0 8240;142 11 8 1;142 11 16 2;3 11 24 0;14 0 11 6")

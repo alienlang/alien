@@ -2066,7 +2066,7 @@
 ;; `work` (never consing beyond the remaining admission budget). Stops immediately once `cur-c > cap` or `cur-i > ilim`,
 ;; or upon hitting any node already rejected under current `(cnt, cap)` in `rej-m`. Caches body counts in `ic-m`.
 ;; Returns `(list ns-or-nil nc nt ic-m adj-m)`.
-(def xa-air-ipa-clone-closure-lim (work lcs rc fm ic-m adj-m rej-m seen acc (cur-c i64) (cap i64) (cur-i i64) (ilim i64))
+(def- xa-air-ipa-clone-closure-lim (work lcs rc fm ic-m adj-m rej-m seen acc (cur-c i64) (cap i64) (cur-i i64) (ilim i64))
   (cond
     ((null work) (list (reverse acc) cur-c cur-i ic-m adj-m))
     ((null (car work))
@@ -2789,10 +2789,10 @@
           (if (null clones) fns (xa-air-l-refresh-effects (xa-append-fast (car r) (reverse clones)) dk)))))))
 
 ;; Standalone 3-arg wrapper over `xa-air-ufp-split-rmv-fns-ctx`.
-(def xa-air-ufp-split-rmv-fns (fns cands dk) (xa-air-ufp-split-rmv-fns-ctx fns cands dk nil nil))
+(def- xa-air-ufp-split-rmv-fns (fns cands dk) (xa-air-ufp-split-rmv-fns-ctx fns cands dk nil nil))
 
 ;; Runs the AIR-H module optimization pipeline with optional PGO sidecar `pgo` (`'auto` profile for legacy callers).
-(def xa-air-opt-h-mod-opts-pgo (hmod no-inline-p pgo) (xa-air-opt-h-mod-opts-pgo-prof hmod no-inline-p pgo 'auto))
+(def- xa-air-opt-h-mod-opts-pgo (hmod no-inline-p pgo) (xa-air-opt-h-mod-opts-pgo-prof hmod no-inline-p pgo 'auto))
 ;; Runs the AIR-H module optimization pipeline with optional inlining (`pgo = nil`).
 (def xa-air-opt-h-mod-opts (hmod no-inline-p) (xa-air-opt-h-mod-opts-pgo hmod no-inline-p nil))
 
@@ -2912,7 +2912,7 @@
       (xa-air-uiv2-suj-iv blocks b nb pnm-m pbm iv 0 (vec-len iv) bad-m av-m))))
 
 ;; Lazily computes round-level `(bad-all . av-all)` across all remaining `is-join` candidates in `rpo` in one O(I) pass.
-(def xa-air-uiv2-su-joins-all (rpo (blocks vec) (nb i64) be-m inst-tgts frefs valtbl vb-all lh-fed)
+(def- xa-air-uiv2-su-joins-all (rpo (blocks vec) (nb i64) be-m inst-tgts frefs valtbl vb-all lh-fed)
   (let ((pnm-m (xa-air-uiv2-suj-collect rpo blocks be-m inst-tgts frefs valtbl vb-all lh-fed (map))))
     (if (fx= (map-len pnm-m) 0) (cons (map) (map))
       (xa-air-uiv2-suj-blks blocks 0 nb pnm-m (xa-air-opt-map-bm pnm-m) (map) (map)))))

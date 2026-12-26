@@ -234,7 +234,7 @@
             (cons die parts) (cdr ir)))))))
 
 ;; Unified compile unit builder for ELF64 (`rel1 == nil`) and Mach-O64 (`rel1` non-nil).
-(def xa-dwo-cu-info-ex (fs name comp-dir ranges-off line-off base rel1 uext st)
+(def- xa-dwo-cu-info-ex (fs name comp-dir ranges-off line-off base rel1 uext st)
   (let* ((elf-p (null rel1))
          (sp0 (xa-dw-strtab-add (xa-dw-producer) st))
          (sp1 (xa-dw-strtab-add name (cdr sp0)))
@@ -304,7 +304,7 @@
          (if (fx> (string-length sbytes) 0) (cons sbytes (cons row acc)) (cons row acc)) rel2)))))
 
 ;; One line program at `.debug_line` / `__debug_line` offset `base`: `(bytes . relocs)`.
-(def xa-dwo-line-ex (fs paths ss base vstarts rel1)
+(def- xa-dwo-line-ex (fs paths ss base vstarts rel1)
   (let* ((fixed (xa-dwc-bytes (reverse (list 1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1 0))))
          (hrest (string-append fixed (xa-dw-line-files paths nil)))
          (rows (xa-dwo-line-rows fs ss nil (fx+ (fx+ base 10) (string-length hrest)) vstarts rel1 nil nil))
@@ -647,7 +647,7 @@
     (xa-dwo-assemble-at (substring b 0 64) (xa-append-fast base-secs dbg-secs) sh-shstr)))
 
 ;; Lay the sections out after the original ELF header `ehdr` with `.shstrtab` at index `sh-shstr`.
-(def xa-dwo-assemble-at (ehdr secs0 sh-shstr)
+(def- xa-dwo-assemble-at (ehdr secs0 sh-shstr)
   (let* ((names (xa-dw-shstrtab secs0 0 nil nil))
          (secs1 (xa-be-leaf-md-set-nth secs0 sh-shstr (xa-dw-set-data (nth sh-shstr secs0) (car names)) 0 nil))
          (pl (xa-dw-place secs1 64 nil nil))
@@ -671,7 +671,7 @@
 
 ;; Build `uext` (`#(pm vm inlm lmap loc-bytes loc-rels structs)`) and statement rows `uss` for an object when
 ;; `extra` (`#(tbl dctx funs ftypes)`) is provided, using optional `rel-m`; returns `(uss . uext)`.
-(def xa-dwo-build-extra-rel (ufs text sc extra a64 rel1 structs rel-m)
+(def- xa-dwo-build-extra-rel (ufs text sc extra a64 rel1 structs rel-m)
   (if (not (vecp extra))
     (if (null structs) (cons nil nil) (cons nil (vec (map) (map) (map) (at sc 0) "" nil structs)))
     (let* ((tbl (at extra 0))
@@ -706,7 +706,7 @@
 
 ;; Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`,
 ;; with optional in-memory `extra` (`#(tbl dctx funs ftypes)`) for statement lines, params, locals and inlined frames.
-(def xa-dwarf-obj-add-ext (b dbg extra) (!fs-ro !try)
+(def- xa-dwarf-obj-add-ext (b dbg extra) (!fs-ro !try)
   (xa-dwarf-obj-add-ext-ex b dbg extra nil))
 
 ;; Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`.
@@ -2439,7 +2439,7 @@
               (xa-dw-zeros lf-pad) (if (null leaf) "" leaf) (xa-dw-zeros rel0-pad) tb db (xa-dw-zeros sym-pad)
               (xa-macho-nlists-str-loop (nth 2 st-res) nil 0 nil) (nth 1 st-res))))))
 
-(def xa-dwarf-obj-macho-add-eh-only (b) (!try) (xa-dwarf-obj-macho-add-eh-only-syms b nil))
+(def- xa-dwarf-obj-macho-add-eh-only (b) (!try) (xa-dwarf-obj-macho-add-eh-only-syms b nil))
 
 ;; Rewrite Mach-O 64 object file `path` in place with DWARF using explicit `sym-info` (`(locals . globals)`). Returns 0.
 (def xa-dwarf-obj-macho-add-file (path dbg sym-info) (!fs !try)

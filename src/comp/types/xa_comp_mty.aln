@@ -2715,7 +2715,7 @@
       (xa-air-ipa-ub-seed-ge0 nm (cdr bps) (fx+ j 1) ub-res u3))))
 
 ;; Unwrap `and`-chain `(l.select cond t-val nil) != nil` into proven true condition facts in `ub-m`.
-(def xa-air-ipa-ub-nnil-wl (wl cmp-m sub-m ub-m (fuel i64))
+(def- xa-air-ipa-ub-nnil-wl (wl cmp-m sub-m ub-m (fuel i64))
   (if (or (null wl) (fx<= fuel 0)) ub-m
     (let* ((v (car wl)) (rest (cdr wl)) (bs (get sub-m (cons 'bs v))))
       (if (not (pairp bs))
@@ -2864,7 +2864,7 @@
             (xa-air-ipa-ub-has-span-p s (fx+ sc 1) n)))))))
 
 ;; True when serialized `ipa-ub` attr string `"pi:pj:K:sh;..."` contains any non-`len-ge` (`sh != 200`) bound (including unshifted `K=0..3` entries).
-(def xa-air-ipa-ub-has-nonlge-p ((s str) (i i64) (n i64)) -> bool
+(def- xa-air-ipa-ub-has-nonlge-p ((s str) (i i64) (n i64)) -> bool
   (if (fx>= i n)
     nil
     (let* ((c1 (string-find s ":" i))

@@ -843,7 +843,7 @@
          (cmod (if on-p (xa-on-cmod-enable cmod0) cmod0)))
     (xa-be-a64-build-elf-from-cmod cmod prof)))
 ;; Strictly `!fs-ro` core of `xa-be-a64-build-elf-from-air-opts` with inline opt-notes (`on-p`).
-(def xa-be-a64-build-elf-from-air-opts-core (forms caps-str shk prof pure o2 contracts trace-fn on-p) (!jit !io !fs-ro !try)
+(def- xa-be-a64-build-elf-from-air-opts-core (forms caps-str shk prof pure o2 contracts trace-fn on-p) (!jit !io !fs-ro !try)
   (xa-be-a64-build-elf-from-air-opts-core-pgo forms caps-str shk prof pure o2 contracts trace-fn on-p nil))
 ;; Build AArch64 ELF from AIR with optional `--pgo-profile`, `--opt-notes-raw`, and `--verify-ir-tv-dir` capture.
 (def xa-be-a64-build-elf-from-air-opts (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !fs !try)
@@ -2857,7 +2857,7 @@
 ;; Keep the ordinary trampoline unless both independent proofs pass (target-aware entry for Wave 4A-3).
 (def xa-be-a64-leaf-tramp-td-tags (d flbl idx general td)
   (xa-be-a64-leaf-tramp3-try-td-tags d flbl idx general td))
-(def xa-be-a64-leaf-tramp-td (d flbl idx general td) (xa-be-a64-leaf-tramp3-try-td d flbl idx general td))
+(def- xa-be-a64-leaf-tramp-td (d flbl idx general td) (xa-be-a64-leaf-tramp3-try-td d flbl idx general td))
 
 ;; Load a 128-bit constant `{lo, hi}` into vector register `vd` using scratch `x9`, `x10`, `v23`.
 (def- xa-a64md-load-q (acc vd lo hi)

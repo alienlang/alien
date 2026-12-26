@@ -290,7 +290,7 @@
       (else (xa-x64-mir-unknown-err op)))))
 
 ;; Find the smallest unused suffixed section name `base_k` starting from cursor `k >= 2`, returning `(name . next-k)`.
-(def xa-obj-elf-gc-uniq-name (base used k)
+(def- xa-obj-elf-gc-uniq-name (base used k)
   (let ((cand (cat base "_" (str k))))
     (if (has used cand) (xa-obj-elf-gc-uniq-name base used (fx+ k 1)) (cons cand (fx+ k 1)))))
 

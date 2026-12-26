@@ -2914,7 +2914,7 @@
     (let ((a (car as)))
       (xa-be-wasm-os-ren-args (cdr as) rmap (cons (if (eq (xa-air-v-op-tag a) 'var) (list 'var (get rmap (xa-air-v-op-arg1 a))) a) acc)))))
 ;; Build canonical `-Os` outlined helper AIR-L function `hnm` from winning sample `(list insts start end in-vs in-tys out-ty)`.
-(def xa-be-wasm-os-mk-helper (hnm smp)
+(def- xa-be-wasm-os-mk-helper (hnm smp)
   (let* ((insts (nth 0 smp)) (st (nth 1 smp)) (en (nth 2 smp)) (ivs (nth 3 smp)) (its (nth 4 smp)) (oty (nth 5 smp))
          (rm0 (xa-be-wasm-os-seed-rm ivs 0 (map))) (ps (xa-be-wasm-os-mk-ps its 0 nil))
          (ni (xa-be-wasm-os-mk-is insts st st en rm0 nil))

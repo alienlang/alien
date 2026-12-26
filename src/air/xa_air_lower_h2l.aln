@@ -2011,7 +2011,7 @@
         ((not (xa-dense-idom-ok-p nb)) (xa-air-opt-idom-s-run rpo pv rnv))
         (t (xa-air-opt-idom-d-tomap rpo (xa-air-opt-idom-d-run rpo pv nb rnv) (map)))))
 ;; Computes the exact Cooper-Harvey-Kennedy immediate-dominator map (dense `!i64-vec` natively up to cap, else O(E log V) sparse map).
-(def xa-air-opt-idom-dense (rpo preds-m (nb i64) rnv)
+(def- xa-air-opt-idom-dense (rpo preds-m (nb i64) rnv)
   (cond
     ((null rpo) (map))
     ((and (null (cdr rpo)) (fx= (car rpo) 0)) (put (map) 0 0))

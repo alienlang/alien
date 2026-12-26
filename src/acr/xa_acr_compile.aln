@@ -728,11 +728,11 @@
             (list top-fn (nth 0 lw) cmod0b (nth 2 lw) (nth 0 pr) (nth 1 pr) (nth 2 pr))))))))
 
 ;; Backward-compatible x86-64 wrapper over `xa-acr-front-opts-tgt-on`.
-(def xa-acr-front-opts-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p) (!jit !io !fs !try)
+(def- xa-acr-front-opts-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p) (!jit !io !fs !try)
   (xa-acr-front-opts-tgt-on forms o2-p preempt-p jit-msg caps-str contracts dbg on-p "tgt-x64-sysv"))
 
 ;; Wrapper over `xa-acr-front-opts-on` with opt-notes disabled.
-(def xa-acr-front-opts (forms o2-p preempt-p jit-msg caps-str contracts dbg) (!jit !io !fs !try)
+(def- xa-acr-front-opts (forms o2-p preempt-p jit-msg caps-str contracts dbg) (!jit !io !fs !try)
   (xa-acr-front-opts-on forms o2-p preempt-p jit-msg caps-str contracts dbg nil))
 
 ;; Lowering step of the canonical ACR front half (stamping `tattr` onto AIR functions before H/L opt).

@@ -1926,7 +1926,7 @@
 ;;; ============================================================================
 
 ;; True iff integer `k` is an exact-width `lv-avx2-sl` constant bound (`2|4|8`, or tagged `16|32|64` when `hi-p`).
-(def xa-lvf-par-exact1-k-p (k (hi-p bool)) -> bool
+(def- xa-lvf-par-exact1-k-p (k (hi-p bool)) -> bool
   (and (xa-air-s3-fixnum-p k) (or (fx= k 2) (fx= k 4) (fx= k 8) (and hi-p (or (fx= k 16) (fx= k 32) (fx= k 64))))))
 
 ;; True iff AIR operand `op` is an exact-width constant immediate or local header const var in `c2v`.
@@ -2123,7 +2123,7 @@
     (and (fx>= nb 2) (xa-lvf-par-blks-exact1-ex blks 0 nb (xa-air-fn-blkidx f) nil))))
 
 ;; True iff AST `cur` contains a call `(self-nm ...)` within 1200 pairs (skipping `quote`).
-(def xa-lvf-par-sexp-has-self-p (cur stk (self-nm str) (nodes i64)) -> bool
+(def- xa-lvf-par-sexp-has-self-p (cur stk (self-nm str) (nodes i64)) -> bool
   (cond ((fx> nodes 1200) nil)
         ((pairp cur)
          (let ((h (car cur)) (tl (cdr cur)))
@@ -2316,7 +2316,7 @@
       (xa-lvf-par-opt-list (cdr ts) dk kd-ctx on-p (cons (xa-lvf-par-opt-one (list (nth 0 t0) (nth 1 t0) dk kd-ctx on-p (nth 2 t0))) acc)))))
 
 ;; `pmap-vec` worker optimizing one bucket `(list ts dk kd-ctx on-p)` so `dk` and `kd-ctx` serialize once per bucket.
-(def xa-lvf-par-opt-bucket (bk) (xa-lvf-par-opt-list (nth 0 bk) (nth 1 bk) (nth 2 bk) (nth 3 bk) nil))
+(def- xa-lvf-par-opt-bucket (bk) (xa-lvf-par-opt-list (nth 0 bk) (nth 1 bk) (nth 2 bk) (nth 3 bk) nil))
 
 ;; Round-robin partition `ts` across `nb` slots of vector `bv`, packing non-empty buckets with shared `(dk kd-ctx on-p)`.
 (def- xa-lvf-par-rr-bks (ts (i i64) (nb i64) (bv vec) dk kd-ctx on-p)

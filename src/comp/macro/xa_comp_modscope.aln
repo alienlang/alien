@@ -635,7 +635,7 @@
 (def xa-expand-program-source-cacheable (forms0) (!io !fs !try !jit) (xa-expand-program-source-mode forms0 t))
 
 ;; Expand `forms0` returning `(list forms privmap ordinals)` tracking exact 0-based input-form ordinals.
-(def xa-expand-program-ords (forms0 ifm) (!jit !try)
+(def- xa-expand-program-ords (forms0 ifm) (!jit !try)
   (if (xa-umac-has-defmacro-p forms0) (xa-expand-user-macros-ords forms0 nil ifm)
     (let* ((forms (xa-norm-vec-lits forms0)) (_chk (xa-check-no-internal-ops forms))
            (_chkx (xa-umac-chk-no-xam-defs forms)) (_nchk (xa-mod-chk-nested-modimp forms)))

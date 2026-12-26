@@ -857,7 +857,7 @@
         (list (put (nth 0 gx) p (xa-air-sroa-pseudo-root (nth 4 g) (nth 3 g) (car fr))) (cons p (nth 1 gx))
               (put (nth 2 gx) p gid) (nth 3 gx) (nth 4 gx) (cons (list p (car pj) (cdr pj) (car fr)) (nth 5 gx)) (cdr fr))))))
 ;; Records group `gid` as a group of each feeding root of `fs`.
-(def xa-air-sroa-gx-feed (fs gid gfeed)
+(def- xa-air-sroa-gx-feed (fs gid gfeed)
   (if (null fs) gfeed (xa-air-sroa-gx-feed (cdr fs) gid (put gfeed (car fs) (cons gid (get gfeed (car fs)))))))
 ;; Adds every group of `gs` to the extension.
 (def- xa-air-sroa-gx-loop (gs (gid i64) cand vt gx)

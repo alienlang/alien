@@ -2130,7 +2130,7 @@
 
 ;; Unbox proven-`f64` single-arg `h.arena.exit` values before rewind ONLY when the exit result's pointer identity
 ;; is unobservable and no write-effect op can mutate the source box between `h.arena.exit` and its uses.
-(def xa-lrt-arena-unbox-f64-fn (fn ret-ok-p)
+(def- xa-lrt-arena-unbox-f64-fn (fn ret-ok-p)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (not (xa-lrt-has-aexit-p blks 0 0 nb)) fn
       (let* ((obs0 (xa-lrt-id-obs-scan blks 0 0 nb (xa-air-fn-blkidx fn) ret-ok-p 0 (map) (map) (map) (map)))

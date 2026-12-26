@@ -363,7 +363,7 @@
 ;; Emit the AArch64 try trampolines. ffi-p (relocatable objects with C FFI or --lib) also saves TC[70064]
 ;; (ffi-cleanup-top) at try entry in the free frame slot [x29-248] and, when the try catches a trap, unwinds the
 ;; c-str buffers marshaled inside the thunk back to that saved top (static builds keep the plain trampoline).
-(def xa-be-a64-tramp-try-ir-opts (ffi-p) (xa-be-a64-tramp-try-ir-opts-ext ffi-p nil))
+(def- xa-be-a64-tramp-try-ir-opts (ffi-p) (xa-be-a64-tramp-try-ir-opts-ext ffi-p nil))
 ;; On a caught trap, unwind the c-str cleanup list (TC[70064]) back to the top saved at try entry.
 (def- xa-be-a64-tramp-try-ffi-unwind ()
   '((add-i12 16 28 17) (ldr-x 16 16 432) (ldur-x 0 29 -248) (cmp-r 16 0) (bcond "eq" ".La_try_noffi") (bl "rt_ffi_cleanup_unwind") (lbl ".La_try_noffi")))

@@ -102,7 +102,7 @@
     (not (or (equal mty "b1") (equal mty "i8") (equal mty "i16") (equal mty "i32") (equal mty "f32")))))
 
 ;; Emit a native 8/16/32/64-bit `lock cmpxchg` (ops 445/446/147/74) and store old value to `d0-xloc`, leaving ZF=1 on success.
-(def xa-be-x64-emit-cas-core (wty d0-xloc op-base op-off op-old op-new loc-map vmap fr data-map st)
+(def- xa-be-x64-emit-cas-core (wty d0-xloc op-base op-off op-old op-new loc-map vmap fr data-map st)
   (let* ((mty (cond ((eq wty t) "i32") ((null wty) "i64") (t wty)))
          (i32-p (equal mty "i32"))
          (op (cond ((equal mty "i8") 445) ((equal mty "i16") 446) (i32-p 147) (t 74)))
@@ -1376,7 +1376,7 @@
     (t nil)))
 
 ;; Build sequential integer list `[start, start + cnt)` in forward order.
-(def xa-be-x64-st-512-seq ((start i64) (cnt i64) acc)
+(def- xa-be-x64-st-512-seq ((start i64) (cnt i64) acc)
   (if (fx<= cnt 0) (reverse acc) (xa-be-x64-st-512-seq (fx+ start 1) (fx- cnt 1) (cons start acc))))
 
 ;; Match 3-instruction 64-bit bit-test `(l.shr M idx) + (l.and _ 1) + (l.eq/ne _ 0)` or
@@ -2493,7 +2493,7 @@
 ;;; ============================================================================
 
 ;; True when `tdag[i..n)` contains a 64-bit `mul` or non-32 `ror` that benefits from EVEX `vpmullq`/`vprolq`.
-(def xa-be-x64-avx-evex-dag-p (tdag (i i64) (n i64)) -> bool
+(def- xa-be-x64-avx-evex-dag-p (tdag (i i64) (n i64)) -> bool
   (if (fx>= i n) nil
     (let* ((nd (vec-ref tdag i)) (tag (car nd)))
       (if (or (and (eq tag 'bin) (eq (nth 1 nd) 'mul))

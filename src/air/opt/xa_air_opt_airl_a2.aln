@@ -1089,7 +1089,7 @@
         (t
          (xa-air-opt-l-sbpos-rw-insts insts i1 n nil pos-m pos-v nz-v fix-v bg-v (map) info folded-b1 (if chg (cons ins acc) acc) chg))))))
 ;; Rewrites all reachable blocks in RPO order using the converged dataflow states and folds `br` on folded b1s.
-(def xa-air-opt-l-sbpos-rw-rpo (rpo (blocks vec) in-m (info vec) folded-b1 blks-m)
+(def- xa-air-opt-l-sbpos-rw-rpo (rpo (blocks vec) in-m (info vec) folded-b1 blks-m)
   (if (null rpo)
     blks-m
     (let* ((b (car rpo))
@@ -2958,10 +2958,10 @@
          (ld1 (if (null ldks) ld0 (xa-air-r5ss-ldom-enrich rpo blks (if (vecp preds-m) (xa-air-opt-pv-to-map preds-m 0 nb (map)) preds-m) it euler (map) ldks ld0 256))))
     (list nn1 (car bd) ld1)))
 ;; Compute full non-negative and length-bound context with GFP and join-enrichment enabled.
-(def xa-air-r5ss-nonneg-ctx (rpo (blks vec) (nb i64) bi preds-m it def-m lm vt euler)
+(def- xa-air-r5ss-nonneg-ctx (rpo (blks vec) (nb i64) bi preds-m it def-m lm vt euler)
   (xa-air-r5ss-nonneg-ctx-ex rpo blks nb bi preds-m it def-m lm vt euler nil t))
 ;; Fast 9-bit string hash in `[0, 511]` for 512-bit (`16`-word) Bloom filtering in `l-cbr-count-blks`.
-(def xa-air-opt-cbr-bf-h ((nm str)) -> i64
+(def- xa-air-opt-cbr-bf-h ((nm str)) -> i64
   (let ((n (len nm)))
     (if (fx<= n 0) 0 (fxand (fxxor (fx+ (byte nm (fx- n 1)) (fxshl (if (fx>= n 2) (byte nm (fx- n 2)) 0) 3)) (fx+ (fxshl (byte nm 0) 5) n)) 511))))
 ;; Populates a 512-bit (16-word `!i64-vec`) Bloom filter from key list `ks`.

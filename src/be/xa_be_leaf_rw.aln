@@ -2783,7 +2783,7 @@
       (cons (if (null r) ir r) st1))))
 
 ;; Public O(N) MIR pass: hoist repeated `(142 base disp imm)` stores using dead/cached `r11` with exact CFG liveness.
-(def xa-be-x64-hoist-imm-stores (ir) (car (xa-be-x64-hoist-imm-stores-st ir nil)))
+(def- xa-be-x64-hoist-imm-stores (ir) (car (xa-be-x64-hoist-imm-stores-st ir nil)))
 
 
 ;; Index `hot-ord` positions `bid -> pos` and block names `name -> bid` in one O(B) pass with linear `!map`s.
@@ -2841,7 +2841,7 @@
 
 ;; O(B+E) loop-contiguity placement (x86-64): sink non-loop exit blocks immediately after their own merged loop span
 ;; so never-taken exits never split hot loop bodies or leak across disjoint loops. Zero-alloc early exit on loop-free fns.
-(def xa-be-sink-loop-exits-ord (hot-ord blks)
+(def- xa-be-sink-loop-exits-ord (hot-ord blks)
   (if (or (null hot-ord) (null (cdr hot-ord)) (null (cddr hot-ord)) (not (xa-be-sle-has-lh-p hot-ord blks)))
     hot-ord
     (let* ((ix (xa-be-sle-index hot-ord blks 0 (map) (map)))

@@ -103,7 +103,7 @@
         (t (let* ((blk (vec-ref blks b)) (is (vec-ref blk 4)) ((m1 !map) (xa-air-r5ca-db-ps-u (vec-ref blk 3) b m)))
              (xa-air-r5ca-def-blks-u blks (fx+ b 1) nb is 0 (vec-len is) b m1)))))
 ;; Map every block parameter and single-dst instruction var to its defining block index.
-(def xa-air-r5ca-def-blks ((blks vec) (b i64) (nb i64) m)
+(def- xa-air-r5ca-def-blks ((blks vec) (b i64) (nb i64) m)
   (xa-air-r5ca-def-blks-u blks b nb (vec) 0 0 0 (if (fx= (map-len m) 0) (map) (xa-air-copy-to-umap (map-keys m) m (map)))))
 (def- xa-air-r5ca-scan-addb (rpo (blks vec) m)
   (if (null rpo) m

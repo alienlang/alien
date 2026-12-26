@@ -58,7 +58,7 @@
 ;; Block record of block id `b`.
 (def xa-air-opt-bw-blk ((b i64) cx) (vec-ref (vec-ref cx 0) b))
 ;; Block id of the target of operand `r` when it is a `blk-ref`, else nil.
-(def xa-air-opt-bw-rid (r cx) (if (xa-air-opt-loop-ref-p r) (get (vec-ref cx 1) (nth 1 r)) nil))
+(def- xa-air-opt-bw-rid (r cx) (if (xa-air-opt-loop-ref-p r) (get (vec-ref cx 1) (nth 1 r)) nil))
 ;; True when block id `b` carries the `cold` attribute.
 (def- xa-air-opt-bw-cold-p (b cx)
   (and (numberp b) (xa-air-opt-licm-tag-p (xa-air-blk-attrs (xa-air-opt-bw-blk b cx)) "cold")))
@@ -249,7 +249,7 @@
     (if (and (stringp vr) (xa-air-opt-bw-str-p vr cx)) vr nil)))
 ;; Length root (xa-air-opt-bw-lroot) of V when operand `n` is `(l.load (type i64) V (i 3))` and that root is a vector
 ;; proven at block `b` (xa-air-opt-bw-vec-p), so `n` is its element count; else nil.
-(def xa-air-opt-bw-count (n (b i64) cx)
+(def- xa-air-opt-bw-count (n (b i64) cx)
   (let* ((as (xa-air-opt-loop-def-args n cx))
          (vr (if (and (equal (xa-air-opt-loop-def-op n cx) "l.load") (fx= (xa-list-len as) 3)
                       (pairp (nth 0 as)) (eq (car (nth 0 as)) 'imm-type) (equal (str (nth 1 (nth 0 as))) "i64")

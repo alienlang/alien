@@ -809,7 +809,7 @@
       (xa-air-ra-chk-cc-src (cdr ord) blks cnt (xa-air-ra-chk-cc-src-insts minsts 0 (vec-len minsts) cnt m)))))
 
 ;; Follows copy sources from `v` to the class root (at most `k` hops; past that the copy `v0` is its own class).
-(def xa-air-ra-chk-cc-follow (v0 v src k)
+(def- xa-air-ra-chk-cc-follow (v0 v src k)
   (let ((u (get src v)))
     (cond ((null u) v) ((fx<= k 0) v0) (t (xa-air-ra-chk-cc-follow v0 u src (fx- k 1))))))
 
@@ -2028,7 +2028,7 @@
         (t v)))))
 
 ;; True when `blk` is a cold bounds-only abort block (`(trap (sym bounds|oob))` or `unreachable` calling only OOB rt).
-(def xa-air-lv-tr-cold-oob-p (blk top tm)
+(def- xa-air-lv-tr-cold-oob-p (blk top tm)
   (and (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold")
        (cond
          ((equal top "trap")

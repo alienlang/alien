@@ -1830,7 +1830,7 @@
     (t (error (cat "unsupported on wasm32: quoted literal " (format-sexp qv))))))
 
 ;; Construct quote objects in postorder, leaving every intermediate rooted across calls.
-(def xa-be-wasm-q-work (tasks fx mc acc)
+(def- xa-be-wasm-q-work (tasks fx mc acc)
   (if (null tasks) (cons acc mc)
     (let* ((op (nth 0 (car tasks))) (d (nth 1 (car tasks))) (rest (cdr tasks)) (qv (nth 2 (car tasks))))
       (cond
@@ -2108,7 +2108,7 @@
       (t (xa-obj-wasm-i32-const v acc)))))
 
 ;; Push frame slots 0..n-1.
-(def xa-be-wasm-push-slots (i n fx acc)
+(def- xa-be-wasm-push-slots (i n fx acc)
   (if (fx>= i n) acc (xa-be-wasm-push-slots (fx+ i 1) n fx (xa-be-wasm-slot-get i fx acc))))
 
 ;; Generate one export-c wrapper: recover from a trapped previous activation, init, marshal params into GC slots, call,
@@ -2592,7 +2592,7 @@
 
 ;; Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
 ;; library lifecycle state) that relocatable builds keep out of the static zero-libc table.
-(def xa-be-wasm-rt-data (bclo-refs) (xa-be-wasm-rt-data-tbl bclo-refs nil))
+(def- xa-be-wasm-rt-data (bclo-refs) (xa-be-wasm-rt-data-tbl bclo-refs nil))
 
 ;; WASI preview1 function imports (module field params results) of a wasm32-wasi module, none for wasm32-web.
 (def- xa-be-wasm-wasi-imports (wasi otel-p)

@@ -8,7 +8,7 @@
 ;;; ============================================================================
 
 ;; Encode signed or unsigned integer `v` as `w` little-endian bytes (two's complement for negatives).
-(def xa-fs-s3-leb (v w) (xa-fs-s3-le-bytes (if (< v 0) (+ v (xa-fs-s3-pow2-pub (fx* w 8))) v) w))
+(def- xa-fs-s3-leb (v w) (xa-fs-s3-le-bytes (if (< v 0) (+ v (xa-fs-s3-pow2-pub (fx* w 8))) v) w))
 
 ;; Return a string of `n` zero bytes.
 (def- xa-fs-s3-z (n) (if (fx<= n 0) "" (xa-obj-elf-zeros-str n)))

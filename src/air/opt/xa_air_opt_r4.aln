@@ -962,9 +962,9 @@
     (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
            (m1 (xa-air-r4sp-db-params (xa-air-blk-params blk) b m)))
       (xa-air-r4sp-def-blks blocks (fx+ b 1) nb (xa-air-r4sp-db-insts iv 0 (vec-len iv) b m1)))))
-(def xa-air-r4sp-db-params (ps (b i64) m)
+(def- xa-air-r4sp-db-params (ps (b i64) m)
   (if (null ps) m (xa-air-r4sp-db-params (cdr ps) b (put m (xa-air-v-param-name (car ps)) b))))
-(def xa-air-r4sp-db-insts ((iv vec) (i i64) (n i64) (b i64) m)
+(def- xa-air-r4sp-db-insts ((iv vec) (i i64) (n i64) (b i64) m)
   (if (fx>= i n) m
     (let ((d (xa-air-sroa-dst1 (vec-ref iv i))))
       (xa-air-r4sp-db-insts iv (fx+ i 1) n b (if (null d) m (put m d b))))))
@@ -1049,7 +1049,7 @@
   (cond ((null ps) t)
         ((or (fx= (car ps) jid) (has tset (car ps))) (xa-air-r4jp-ps-in (cdr ps) jid tset))
         (t nil)))
-(def xa-air-r4jp-uses-in-p (bids (blocks vec) v)
+(def- xa-air-r4jp-uses-in-p (bids (blocks vec) v)
   (if (null bids)
     nil
     (let* ((blk (vec-ref blocks (car bids)))
@@ -1062,7 +1062,7 @@
                ((null tm) nil)
                (t (has (xa-air-r4-collect-vars-ops (xa-air-term-args tm) (map)) v)))))
       (if u1 t (xa-air-r4jp-uses-in-p (cdr bids) blocks v)))))
-(def xa-air-r4jp-iv-uses ((iv vec) (i i64) (n i64) v)
+(def- xa-air-r4jp-iv-uses ((iv vec) (i i64) (n i64) v)
   (cond
     ((fx>= i n) nil)
     ((has (xa-air-r4-inst-vars (vec-ref iv i) (map)) v) t)
@@ -1248,12 +1248,12 @@
     ((xa-air-r4jt-ops-hit-p (xa-air-inst-args (vec-ref iv i)) dset) t)
     (t (xa-air-r4jt-iv-hit-p iv (fx+ i 1) n dset))))
 ;; True when no block other than `jid` references any SSA variable in `dset` (zero HAMT allocations).
-(def xa-air-r4jt-no-esc ((blocks vec) (b i64) (nb i64) (jid i64) dset)
+(def- xa-air-r4jt-no-esc ((blocks vec) (b i64) (nb i64) (jid i64) dset)
   (cond ((fx>= b nb) t) ((fx= b jid) (xa-air-r4jt-no-esc blocks (fx+ b 1) nb jid dset))
         (t (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
              (if (or (xa-air-r4jt-iv-hit-p iv 0 (vec-len iv) dset) (and (not (null tm)) (xa-air-r4jt-ops-hit-p (xa-air-term-args tm) dset)))
                nil (xa-air-r4jt-no-esc blocks (fx+ b 1) nb jid dset))))))
-(def xa-air-r4jt-blk-vars ((iv vec) (i i64) (n i64) acc)
+(def- xa-air-r4jt-blk-vars ((iv vec) (i i64) (n i64) acc)
   (if (fx>= i n) acc (xa-air-r4jt-blk-vars iv (fx+ i 1) n (xa-air-r4-inst-vars (vec-ref iv i) acc))))
 (def- xa-air-r4jt-match-join (fn jblk (jid i64) (blocks vec) (nb i64) inst-tgts)
   (let* ((iv (xa-air-blk-insts jblk)) (tm (xa-air-blk-term jblk))
@@ -2509,7 +2509,7 @@
         (if (fx= (map-len uf-m) 0) fns (xa-air-r4uf-map-fns fns uf-m nil))))))
 
 ;; Run R4 module passes followed by R5/R9/R10 post-mod with `mod-data` escape tracking.
-(def xa-air-opt-r4-post-mod-data (fns mod-data)
+(def- xa-air-opt-r4-post-mod-data (fns mod-data)
   (xa-air-opt-r5-post-mod-data
     (xa-air-opt-r4-ge-leaf-spec-fns
       (xa-air-opt-r4-unbox-fix-param-fns (xa-air-opt-r4-ptw-dead-ret-fns (xa-air-opt-r4-spec-rec-d2-fns fns)))) mod-data))

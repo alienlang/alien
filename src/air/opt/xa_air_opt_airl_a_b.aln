@@ -810,7 +810,7 @@
            (nacc (cond (chg (cons nins acc)) (ichg (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))))
       (xa-air-ipa-lr-stamp-insts insts (fx+ i 1) n rlen rrng nacc (or chg ichg)))))
 ;; Pointwise intersection `m-old ∩ m-new` for sound Cousot narrowing `X_{k+1} = X_k ∩ F(X_k)`.
-(def xa-air-ipa-lr-narrow-inter (ks m-old m-new out)
+(def- xa-air-ipa-lr-narrow-inter (ks m-old m-new out)
   (if (null ks) out
     (let* ((k (car ks)) (ov (get m-old k)) (nv (get m-new k)))
       (cond
@@ -1471,7 +1471,7 @@
              (if (and (numberp db) (or (fx< db 0) (and (not (fx= db h)) (xa-air-r1-dom-p db h idom nb)))) o nil)))))
       (t nil))))
 ;; Collect foldable `l.ult` instructions in hot blocks of `body`: returns `(cons fold-set dispatch-clauses)`.
-(def xa-air-r2hb-collect (bids (blocks vec) iv hp-m inv-ps (h i64) idom (nb i64) def-m lm vt fset cls seen)
+(def- xa-air-r2hb-collect (bids (blocks vec) iv hp-m inv-ps (h i64) idom (nb i64) def-m lm vt fset cls seen)
   (xa-air-r2hb-collect-ex bids blocks iv nil hp-m inv-ps h nil nil nil idom nb def-m lm vt fset cls seen))
 (def xa-air-r2hb-collect-ex (bids (blocks vec) iv sec-m hp-m inv-ps (h i64) body bi it idom (nb i64) def-m lm vt fset cls seen)
   (cond

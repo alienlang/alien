@@ -8,7 +8,7 @@
 ;;; ============================================================================
 
 ;; Map a Typed Alien-S memory-order keyword symbol (`:relaxed`..`:seq-cst`) to canonical AIR order string, or nil.
-(def xa-fs-at-ord-str (x)
+(def- xa-fs-at-ord-str (x)
   (if (and (symbolp x) (not (null x)) (not (eq x t)))
     (let ((s (symbol-to-string x)))
       (cond
@@ -39,7 +39,7 @@
       (t ord))))
 
 ;; Standard C11 `memory_order` / TSan `__tsan_memory_order` integer code (`0=relaxed 2=acquire 3=release 4=acq_rel 5=seq_cst`).
-(def xa-fs-at-ord-mo (ord)
+(def- xa-fs-at-ord-mo (ord)
   (cond
     ((equal ord "rlx") 0)
     ((equal ord "acq") 2)
@@ -48,7 +48,7 @@
     (t 5)))
 
 ;; Standard C11 7.17.7.4 CAS failure memory order derived from success order `mo`.
-(def xa-fs-at-cas-fail-mo (mo)
+(def- xa-fs-at-cas-fail-mo (mo)
   (cond ((fx= mo 3) 0) ((fx= mo 4) 2) (t mo)))
 
 ;; Return `(list width kind is-load def-ord base-arity)` for any Typed Alien-S u8/u16/u32/u64 atomic op, or nil.
@@ -195,7 +195,7 @@
 ;;; ============================================================================
 
 ;; Unsigned range-guard specs for u8/u16/u32 `store`/`xchg` (`v0`) and `cas` (`v0`, `v1`).
-(def xa-fs-at-vspecs (kind w v0 v1)
+(def- xa-fs-at-vspecs (kind w v0 v1)
   (let ((vmax (xa-fs-at-vmax w)))
     (if (fx< vmax 0) nil
       (let ((s1 (if (and (eq kind 'cas) (not (xa-air-rt-s-imm-fits-p v1 vmax)))
@@ -287,7 +287,7 @@
   (if (fx< w 8) (xa-air-rt-emit1 "cv_" "i64" "l.zext" (list (xa-air-top "i64") (car (car res))) (cdr res)) res))
 
 ;; Emit ordered AIR-L atomic load/store/CAS/RMW (or TSan hook when `tsan-p`) at checked `ad`.
-(def xa-fs-at-emit-air (kind w ord tsan-p ad v0 v1)
+(def- xa-fs-at-emit-air (kind w ord tsan-p ad v0 v1)
   (if tsan-p
     (xa-fs-at-emit-tsan kind w ord ad v0 v1)
     (let ((mty (xa-fs-at-mty-str w)) (b (car (car ad))) (o (cdr (car ad))) (st0 (cdr ad)))
@@ -566,14 +566,14 @@
 ;; Raw `__tsan_atomic*` symbol names referenced in `r4s`.
 (def xa-fs-macho-r4-tsan-syms (r4s seen acc) (xa-fs-r4-tsan-loop r4s "" seen acc))
 ;; Underscore-prefixed `___tsan_atomic*` undefined Mach-O symbol names referenced in `r4s`.
-(def xa-fs-macho-tsan-unds (r4s seen acc) (xa-fs-r4-tsan-loop r4s "_" seen acc))
+(def- xa-fs-macho-tsan-unds (r4s seen acc) (xa-fs-r4-tsan-loop r4s "_" seen acc))
 
 ;; Insert every string in `xs` into HAMT set `m`.
 (def- xa-fs-str-set (xs m) (if (null xs) m (xa-fs-str-set (cdr xs) (put m (car xs) t))))
 ;; True when every string in `xs` is present in HAMT set `m`.
 (def- xa-fs-all-in-set-p (xs m) (cond ((null xs) t) ((not (has m (car xs))) nil) (t (xa-fs-all-in-set-p (cdr xs) m))))
 ;; Order-independent O(N) set equality on Mach-O undefined symbol lists `a` and `b`.
-(def xa-fs-macho-und-set-eq-p (a b)
+(def- xa-fs-macho-und-set-eq-p (a b)
   (let ((ma (xa-fs-str-set a (map))) (mb (xa-fs-str-set b (map))))
     (and (fx= (map-len ma) (map-len mb)) (xa-fs-all-in-set-p a mb))))
 
@@ -604,7 +604,7 @@
     (cons (nth 0 ro-pack) (cons (nth 1 ro-pack) (cons (put (nth 2 ro-pack) "__xa_tsan_on" t) (cdr (cdr (cdr ro-pack))))))))
 
 ;; Build ELF64 external undefined symbol list (`trap-sym` if external trap, plus any `__tsan_atomic*` symbols in `r4s`).
-(def xa-fs-tsan-exts (has-oob trap-mode trap-sym r4s)
+(def- xa-fs-tsan-exts (has-oob trap-mode trap-sym r4s)
   (let ((e0 (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil)))
     (xa-append-fast e0 (xa-fs-macho-r4-tsan-syms r4s (map) nil))))
 

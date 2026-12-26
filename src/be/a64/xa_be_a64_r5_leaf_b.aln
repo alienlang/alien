@@ -352,7 +352,7 @@
 
 ;; Emit standalone in-register 16-bit NEON `rt_r5_idct8x8_hw(x0=dp, x1=stride4, x2=cp, x3=mode) -> x0=1` (0 if |c| > 1023).
 ;; Uses full NEON smull/smlal + proven non-saturating rshrn/shrn + 12-op 8-bit final transpose + strided store.
-(def xa-r5a-idct8x8-ir (lbl)
+(def- xa-r5a-idct8x8-ir (lbl)
   (reverse (->> (list (list 'lbl lbl))
     (xa-sba-s "si 31 31 96") (xa-r5a-ldst-d8 'str-d 32 0)
     (xa-sba-s "mz 14 1024 0;r2 1309150208 26 14;v-movi0 27")
@@ -2021,7 +2021,7 @@
            (xa-be-a64-peep-opt-elim-ext-loop rest em1 (cons ins acc) chg)))))))
 
 ;; Public intra-block redundant zero/sign-extension elimination entry returning `(chg . nfwd)`.
-(def xa-be-a64-peep-opt-elim-ext-blk (xs) (xa-be-a64-peep-opt-elim-ext-loop xs nil nil nil))
+(def- xa-be-a64-peep-opt-elim-ext-blk (xs) (xa-be-a64-peep-opt-elim-ext-loop xs nil nil nil))
 
 ;; Local Wave 4A-3 `stk16` guard: true when `acc` holds a caller-stack `[x29, #>=16]` load into `x16`
 ;; (optionally followed by straight-line in-place `x16` tag-conversion ops) immediately before `(stur-x 16 29 off)`.
@@ -2281,7 +2281,7 @@
            (xa-be-a64-peep-opt-fwd-stack-loop rest sm1 (cons ins acc) chg)))))))
 
 ;; Public intra-block frame/stack store-to-load & redundant reload entry returning `(chg . nfwd)`.
-(def xa-be-a64-peep-opt-fwd-stack-blk (xs) (xa-be-a64-peep-opt-fwd-stack-loop xs nil nil nil))
+(def- xa-be-a64-peep-opt-fwd-stack-blk (xs) (xa-be-a64-peep-opt-fwd-stack-loop xs nil nil nil))
 
 ;; Describe a pairable 64-bit GPR (`0=ld, 1=st`), 64-bit FP (`2=ld, 3=st`), or 128-bit NEON (`4=ld, 5=st`) load/store, or `-1`.
 (def- xa-be-a64-peep-opt-pair-code (op) -> i64
@@ -2380,7 +2380,7 @@
             (xa-be-a64-peep-opt-pair-loop (car hit) frame-only has-epi (xa-rev-prepend (cdr hit) acc) t)))))))
 
 ;; Public intra-block 64-bit GPR/FP and 128-bit NEON load/store pairing entry (`frame-only = t` restricts to `x29`/`sp`). Returns `(chg . nfwd)`.
-(def xa-be-a64-peep-opt-pair-blk (xs frame-only) (xa-be-a64-peep-opt-pair-loop xs frame-only (xa-be-a64-peep-opt-has-epi-p xs) nil nil))
+(def- xa-be-a64-peep-opt-pair-blk (xs frame-only) (xa-be-a64-peep-opt-pair-loop xs frame-only (xa-be-a64-peep-opt-has-epi-p xs) nil nil))
 
 ;; Whole-function O(N) `x16`/`x17` pairing pass (invoked only after `peep-opt-pair-ir-loop` when `frame-only = nil` or `t`):
 ;; 1) Pairs `(ldr|ldur 16 b o0); <pure-ALU(16)>; (ldr|ldur 16 b o2)` or same-base disjoint frame store `(ldr|ldur r b o0); (st ... b); (ldr|ldur r b o2)` (`r in {16,17}`) into `ldp-off` + rewritten gap insn.
@@ -2697,7 +2697,7 @@
       (xa-be-a64-post-build-preds-loop bvec (fx+ i 1) n lbl-m pm2))))
 
 ;; Build reverse-CFG predecessor map `bid -> list of pred bids` over `bvec`.
-(def xa-be-a64-post-build-preds ((bvec vec) lbl-m)
+(def- xa-be-a64-post-build-preds ((bvec vec) lbl-m)
   (xa-be-a64-post-build-preds-loop bvec 0 (vec-len bvec) lbl-m (map)))
 
 ;; Prepend edge pairs `(pred . target)` for all `p` in `ps` onto `wl`.

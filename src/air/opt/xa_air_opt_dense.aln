@@ -891,7 +891,7 @@
           (if (null r) ir r))))))
 ;; Fused single-pass `-O1` prescan over `insts[i..n)` accumulating `bswap` bits (1..16), `l.fcmp` (32), and
 ;; per-block `>= 2` big-imm `ci64` witness (64; `bi = -1` skips `n < 2` blocks) so `bswap`/`fminmax`/`cse-imm64` run 1 pass.
-(def xa-air-m4b-o1-mask-insts ((insts vec) (i i64) (n i64) (m i64) (bi i64)) -> i64
+(def- xa-air-m4b-o1-mask-insts ((insts vec) (i i64) (n i64) (m i64) (bi i64)) -> i64
   (if (fx>= i n) (if (fx>= bi 2) (fxor m 64) m)
     (let* (((ins vec) (vec-ref insts i))
            (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))))

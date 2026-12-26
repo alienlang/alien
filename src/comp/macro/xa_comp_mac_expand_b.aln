@@ -916,7 +916,7 @@
         (t (xa-fev-prep-co (list (nth 1 fr) (nth 2 fr) val (nth 3 fr)) harity rem))))))
 
 ;; True when `x` is an exact integer within signed 1025-bit range `[-2^1024, 2^1024 - 1]` (supports 256-bit ECC macro math while preventing BigInt DoS).
-(def xa-fev-int1024-p (x)
+(def- xa-fev-int1024-p (x)
   (and (numberp x) (not (f64p x))
        (or (xa-fixnum-fits x)
            (and (>= x -179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216)
@@ -1652,7 +1652,7 @@
        (if (fx> nt 262144) nil (xa-fev-safe-cat (cdr args) nt (cons (car args) rev-acc) fuel mem))))))
 
 ;; Fuel-bounded structural equality over `(a . b)` pairs on `stk` (short-circuiting on `eq` and charging string/BigInt length), returning `(list t bool rem-fuel)` or `nil`.
-(def xa-fev-safe-equal (stk fuel)
+(def- xa-fev-safe-equal (stk fuel)
   (cond
     ((fx<= fuel 0) nil)
     ((null stk) (list t t fuel))
@@ -1718,7 +1718,7 @@
          (t (xa-fev-tree-ok rem (fx- lim 1) (fx- brem 32) (fx- frem 4))))))))
 
 ;; Safe `member` using fuel-bounded equality over a proper list; returns `(list t sublist-or-nil rem-fuel)` or `nil`.
-(def xa-fev-safe-member (x xs fuel)
+(def- xa-fev-safe-member (x xs fuel)
   (cond
     ((fx<= fuel 0) nil)
     ((null xs) (list t nil fuel))
@@ -1896,7 +1896,7 @@
     (t nil)))
 
 ;; True when `v` is an internal direct-host evaluator closure object `#(__fev_clo pnames body cenv argc)`.
-(def xa-fev-clo-p (v) (and (vecp v) (fx= (vec-len v) 5) (eq (vec-ref v 0) '__fev_clo)))
+(def- xa-fev-clo-p (v) (and (vecp v) (fx= (vec-len v) 5) (eq (vec-ref v 0) '__fev_clo)))
 
 ;; Validate a proper list of strings for `bytes-concat` while charging fuel and summing byte lengths.
 (def- xa-fev-safe-bcat-scan (xs tot fuel mem)

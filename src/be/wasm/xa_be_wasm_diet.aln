@@ -2914,7 +2914,7 @@
          (bs (if (xa-be-wasm-o mc6 "reloc") (xa-obj-wasm-emit-reloc spec (nth 2 gcomp) fn-nms dbg-rows (reverse (get mc6 "wr-drels"))) (xa-obj-wasm-emit spec))))
     (if tv-p (vec 'tv-wasm-bin bs gcomp (nth 2 types) r-exps fn-nms) bs)))
 
-(def xa-be-wasm-emit-shaken-bin (imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6) (!fs-ro !try)
+(def- xa-be-wasm-emit-shaken-bin (imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6) (!fs-ro !try)
   (xa-be-wasm-emit-shaken-bin-tv imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6 nil))
 
 (def xa-be-wasm-finish-tv (raw-out ufns mc6 segs amap ffi-base ffi-limit mmap-base init-pages max-pages top-fn exps lib-p lib-pfx dbg shake-p check-p on-p cu) (!fs-ro !try)

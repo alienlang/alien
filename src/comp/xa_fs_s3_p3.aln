@@ -19,11 +19,11 @@
     (t (xa-fs-p3-lfuncs-has-raw-mv-p (cdr lfuncs)))))
 
 ;; True when `ty` is a Typed Alien-S target-width or 32/64-bit integer/pointer scalar type for `(values ...)` / `let-mv`.
-(def xa-fs-p3-mv-int-ty-p (ty)
+(def- xa-fs-p3-mv-int-ty-p (ty)
   (or (eq ty 'i64) (eq ty 'u64) (eq ty 'i32) (eq ty 'u32) (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr)))
 
 ;; True when `ty` is any scalar ABI class accepted in `(values T0 T1)` or typed `(let-mv ...)`.
-(def xa-fs-p3-mv-ty-p (ty)
+(def- xa-fs-p3-mv-ty-p (ty)
   (or (xa-fs-p3-mv-int-ty-p ty) (eq ty 'f32) (eq ty 'f64) (not (null (xa-air-rt-s-ptr-ty-info ty)))))
 
 ;; True when `ty` is a 2-word multi-value return type `(values T0 T1)` over allowed scalar ABI classes.
@@ -36,7 +36,7 @@
   (or (xa-air-rt-s-scalar-ty-p ty) (xa-fs-p3-values-ty-p ty)))
 
 ;; True when `ty` is a 64-bit GPR-class scalar eligible for native exported C-ABI homogeneous pair returns.
-(def xa-fs-p3-gpr64-export-ty-p (ty)
+(def- xa-fs-p3-gpr64-export-ty-p (ty)
   (or (eq ty 'i64) (eq ty 'u64) (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr)
       (not (null (xa-air-rt-s-ptr-ty-info ty)))))
 
@@ -44,7 +44,7 @@
 (def xa-fs-p3-fp-ty-p (ty) (or (eq ty 'f32) (eq ty 'f64)))
 
 ;; True when return type `rty` (single or `(values T0 T1)`) mentions `f32` or `f64`.
-(def xa-fs-p3-ret-has-fp-p (rty)
+(def- xa-fs-p3-ret-has-fp-p (rty)
   (if (xa-fs-p3-values-ty-p rty)
     (or (xa-fs-p3-fp-ty-p (nth 1 rty)) (xa-fs-p3-fp-ty-p (nth 2 rty)))
     (xa-fs-p3-fp-ty-p rty)))
@@ -75,7 +75,7 @@
       (t env))))
 
 ;; Look up recorded narrow scalar type of local `nm` in `env`, or `nil`.
-(def xa-fs-p3-get-nty (nm env)
+(def- xa-fs-p3-get-nty (nm env)
   (let ((m (xa-sb-get-val "xa-s-ntys" env)))
     (if (and (mapp m) (has m nm)) (get m nm) nil)))
 
@@ -127,7 +127,7 @@
     (t expr)))
 
 ;; True when `want` binding type matches `actual` callee return type in typed `let-mv` (strict signedness for 32-bit/target-width).
-(def xa-fs-p3-mv-ty-compat-p (want actual)
+(def- xa-fs-p3-mv-ty-compat-p (want actual)
   (let ((pw (xa-air-rt-s-ptr-ty-info want))
         (pa (xa-air-rt-s-ptr-ty-info actual)))
     (cond
@@ -218,14 +218,14 @@
     (xa-air-rt-bind-list-slots (nth 1 mr) st1)))
 
 ;; Build AIR-L call attributes for a multi-value `call.rt` (`raw-mv`, plus `fs-stack` when passing > 6 GPR words).
-(def xa-fs-p3-call-leaf-mv-attrs (vals rreps has-io)
+(def- xa-fs-p3-call-leaf-mv-attrs (vals rreps has-io)
   (let* ((base (if has-io (list (list "nogc" t) (list "eff" 3)) (list (list "nogc" t))))
          (vr (xa-air-rt-s-call-val-reps-pub vals 0 nil))
          (convs (if (fx> (car vr) 6) '(fs-stack raw-mv) '(raw-mv))))
     (cons (list "abi" (list convs (cons 'params (cdr vr)) (cons 'rets rreps))) base)))
 
 ;; Extract destination type string list from `(name . ty)` pairs in `bs`.
-(def xa-fs-p3-mv-bs-reps (bs acc)
+(def- xa-fs-p3-mv-bs-reps (bs acc)
   (if (null bs) (reverse acc) (xa-fs-p3-mv-bs-reps (cdr bs) (cons (cdr (car bs)) acc))))
 
 ;; True when `opt-size` token indicates a `wasm32-none` target (`'w32` or `'w32-os`).
@@ -592,7 +592,7 @@
 
 ;; Lower `(xa-s-memcmp meta a-ptr a-base a-len a-off b-ptr b-base b-len b-off n)` into overflow-safe GPR-only AIR-L
 ;; indexing directly from root `l.alloca` pointers (preserving `local-buf` & `slice-sub` provenance through `--verify-ir`).
-(def xa-fs-p3-lower-memcmp (meta a-ptr a-base a-len a-off b-ptr b-base b-len b-off n st)
+(def- xa-fs-p3-lower-memcmp (meta a-ptr a-base a-len a-off b-ptr b-base b-len b-off n st)
   (let* ((flags (if (pairp meta) (nth 0 meta) meta))
          (a-n (if (pairp meta) (nth 1 meta) 0))
          (b-n (if (pairp meta) (nth 2 meta) 0))
@@ -718,7 +718,7 @@
         (cons (list fnm aoff w fty) acc)))))
 
 ;; Language-guarded C99 / C11 / C++20 static assertion macro block for `--emit-struct-defs`.
-(def xa-fs-p3-hdr-sa-prelude ()
+(def- xa-fs-p3-hdr-sa-prelude ()
   (bytes-concat (list
     "#ifdef __cplusplus\n"
     "#define ALIEN_S_STATIC_ASSERT(cond, tag) static_assert((cond), #tag)\n"
@@ -748,7 +748,7 @@
   (if (null structs) m (xa-fs-p3-struct-name-set (cdr structs) (put m (nth 0 (car structs)) t))))
 
 ;; Emit all language-guarded `--emit-struct-defs` C struct typedefs and layout assertions, returning `(cons macro-m lines-rev)`.
-(def xa-fs-p3-hdr-struct-defs (structs macro-m lines-acc)
+(def- xa-fs-p3-hdr-struct-defs (structs macro-m lines-acc)
   (xa-fs-p3-hdr-struct-defs-loop structs macro-m (xa-fs-p3-struct-name-set structs (map)) lines-acc))
 
 (def- xa-fs-p3-hdr-struct-defs-loop (structs macro-m struct-m lines-acc)
@@ -781,7 +781,7 @@
     (t "int64_t ")))
 
 ;; Emit a C `typedef struct` for an exported native `(values T0 T1)` return type, returning `(list c-ret-type typedef-str glob-m')`.
-(def xa-fs-p3-hdr-mv-ret (rty emit-nm macro-m glob-m)
+(def- xa-fs-p3-hdr-mv-ret (rty emit-nm macro-m glob-m)
   (let* ((tnm (cat emit-nm "_ret_t"))
          (_ok (xa-fs-check-c-ident-pub tnm "multi-word return typedef"))
          (uk (xa-fs-upcase-pub tnm))
@@ -1071,7 +1071,7 @@
          (if dead f-acc (cons fn f-acc)) (if dead l-acc (cons lf l-acc)))))))
 
 ;; Build set of private `def-` leaf raw names from `leaves` metadata.
-(def xa-fs-p3-priv-leaf-set (leaves m)
+(def- xa-fs-p3-priv-leaf-set (leaves m)
   (if (null leaves) m
     (let ((lf (car leaves)))
       (xa-fs-p3-priv-leaf-set (cdr leaves) (if (nth 5 lf) (put m (nth 0 lf) t) m)))))
@@ -1204,7 +1204,7 @@
 
 ;; Compute Tarjan SCC decomposition of directed graph `(names, edges)`.
 ;; Returns `(list sccs-rev-topo scc-of-map)` where `sccs-rev-topo` lists sink/callee SCCs before caller SCCs.
-(def xa-fs-p3-tarjan-scc (names edges)
+(def- xa-fs-p3-tarjan-scc (names edges)
   (let* ((nset (xa-fs-p3-list-to-set names (map)))
          (sccs (xa-fs-p3-tarjan-loop names edges nset 0 (map) (map) nil (map) nil)))
     (list sccs (xa-fs-p3-index-sccs sccs 0 (map)))))
@@ -1214,14 +1214,14 @@
   (cond ((null xs) nil) ((equal v (car xs)) t) (t (xa-fs-p3-str-in-p v (cdr xs)))))
 
 ;; True when SCC `comp` is cyclic (size > 1, or size == 1 with a self-edge).
-(def xa-fs-p3-scc-cyclic-p (comp edges)
+(def- xa-fs-p3-scc-cyclic-p (comp edges)
   (cond
     ((null comp) nil)
     ((pairp (cdr comp)) t)
     (t (let ((v (car comp))) (xa-fs-p3-str-in-p v (if (has edges v) (get edges v) nil))))))
 
 ;; Collect all nodes belonging to any cyclic SCC into `m`.
-(def xa-fs-p3-cyclic-node-set (sccs edges m)
+(def- xa-fs-p3-cyclic-node-set (sccs edges m)
   (if (null sccs) m
     (let ((c (car sccs)))
       (xa-fs-p3-cyclic-node-set (cdr sccs) edges
@@ -1634,7 +1634,7 @@
       (cons (list 'if (list 'u> dsym md) '(trap bounds)) stmts))))
 
 ;; True when return type `rty` returns strictly floating-point register(s) (0 GPR returns).
-(def xa-fs-p3-fp-only-ret-p (rty)
+(def- xa-fs-p3-fp-only-ret-p (rty)
   (if (xa-fs-p3-values-ty-p rty)
     (and (xa-fs-p3-fp-ty-p (nth 1 rty)) (xa-fs-p3-fp-ty-p (nth 2 rty)))
     (xa-fs-p3-fp-ty-p rty)))
@@ -1712,7 +1712,7 @@
         n))))
 
 ;; Emit C prototypes (and C-ABI `typedef struct` for native exported `(values T0 T1)` leaves) for `--emit-header`.
-(def xa-fs-p3-hdr-protos (leaves macro-m all-fn-m glob-m size-t-p lines-acc)
+(def- xa-fs-p3-hdr-protos (leaves macro-m all-fn-m glob-m size-t-p lines-acc)
   (if (null leaves)
     (reverse lines-acc)
     (let* ((lf (car leaves)) (emit (nth 1 lf)) (ps (nth 2 lf)) (rty (nth 6 lf))

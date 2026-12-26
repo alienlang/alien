@@ -1507,7 +1507,7 @@
       (and (pairp r1) (pairp (car r1)) (equal (car (car r1)) 19) (equal (car (cdr (car r1))) 5)))
     nil))
 ;; Extract `avx-env` (AVX-128 dominance + XMM liveness env) from fusion env `f`.
-(def xa-fenv-avx (f) (if (and (vecp f) (fx> (vec-len f) 4)) (at f 4) nil))
+(def- xa-fenv-avx (f) (if (and (vecp f) (fx> (vec-len f) 4)) (at f 4) nil))
 ;; Flush leading zero-size `xdbg_*` DWARF labels at `pos` without advancing past the next real instruction.
 (def xa-stream-p1-xdbg-only (xs pos origin evts meta)
   (if (and (pairp xs) (xa-stream-xdbg-ins-p (car xs)))
@@ -1675,7 +1675,7 @@
     (let ((ev (car fevts)))
       (xa-build-tbla-map-lp (cdr fevts) (if (and (pairp ev) (fx= (fxand (car ev) 63) 0)) (put tbl (cdr (cdr ev)) (car (cdr ev))) tbl)))))
 ;; Populates dense `#(lo i64-vec ov)` (using precomputed span `sp`) or `!map` fallback for branch relaxation (>8 labels).
-(def xa-build-tbla-map-sp (fevts (tbl !map) sp)
+(def- xa-build-tbla-map-sp (fevts (tbl !map) sp)
   (if (and (pairp sp) (fx= (map-len tbl) 0)) (xa-build-tbla-dense fevts (car sp) (i64-vec-make (fx+ (fx- (cdr sp) (car sp)) 1) -1) tbl)
     (xa-build-tbla-map-lp fevts tbl)))
 ;; Entry wrapper computing numeric span once and delegating to `xa-build-tbla-map-sp`.
@@ -2351,7 +2351,7 @@
                (cons (list (fx+ pos (if (fx= hi 1) 5 4)) 'x64-pc32 skind lbl 0 (fx+ pos sz)) rels-acc))))
     (cons nb nr)))
 ;; Pass 2 for relocatable .text (delegates to xa-obj-x64-pass2-code-gc).
-(def xa-obj-x64-pass2-code (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
+(def- xa-obj-x64-pass2-code (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
   (xa-obj-x64-pass2-code-gc insts pos text-m data-m bss-m ext-m bytes-acc rels-acc nil nil nil))
 ;; Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
 (def xa-obj-x64-pass2-data (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)

@@ -1282,7 +1282,7 @@
   (cond ((null os) t) ((xa-be-leaf-rw-vname (car os)) (xa-be-leaf-rw-all-vars-p (cdr os))) (t nil)))
 
 ;; Batch-substitute all merged block parameters `tps` -> `jargs` in one pass over their union of use blocks (O(P + |uses|)).
-(def xa-be-leaf-rw-r10m-subst (ref tps jargs)
+(def- xa-be-leaf-rw-r10m-subst (ref tps jargs)
   (if (null tps) ref
     (let ((pl (xa-be-leaf-rw-r10m-plan tps jargs (get ref "rp") (if (null (get ref "vb")) (map) (get ref "vb"))
                 (get ref "useb") (map) (map))))
@@ -2497,7 +2497,7 @@
       (if (not (null m)) m (xa-be-leaf-vm-find lfn bs bidx pcnt ucnt p2i done (fx+ b 1) nb)))))
 
 ;; Strict single-return predicate matching `xa-be-x64-compile-fn`'s `'sr1` rule (`rcx`/`rdx` dead at `ret`).
-(def xa-be-x64-sr1-fn-p (air-l-fn mv-ret-p data-map) -> bool
+(def- xa-be-x64-sr1-fn-p (air-l-fn mv-ret-p data-map) -> bool
   (let* ((rets (xa-air-fn-rets air-l-fn))
          (sr0 (and (not mv-ret-p) (fx<= (xa-list-len rets) 1)
                    (or (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "sv-nomv")
@@ -2571,7 +2571,7 @@
              (t (xa-be-x64-cfg-r11-scan (cdr xs) lbl-m cur t rev (put live cur t) (cons cur wl))))))))))
 
 ;; Public O(N+B+E) exact CFG `r11` live-in map: label `L` absent from result has `r11` proven dead on entry.
-(def xa-be-x64-cfg-r11-live (ir lbl-m)
+(def- xa-be-x64-cfg-r11-live (ir lbl-m)
   (xa-be-x64-cfg-r11-scan ir lbl-m nil t (map) (map) nil))
 
 ;; Strict closed fail-closed classifier of a non-control x86-64 MIR op for `[rbp + off]` dead-scrub safety:

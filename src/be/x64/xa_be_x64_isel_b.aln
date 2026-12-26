@@ -1699,7 +1699,7 @@
     -1))
 
 ;; Check whether a select arm can feed branchless cmovcc (either a constant or a GPR-resident vreg).
-(def xa-be-x64-sel-arm-ok-p (op loc-map vmap fr)
+(def- xa-be-x64-sel-arm-ok-p (op loc-map vmap fr)
   (or (not (eq (xa-air-v-op-tag op) 'var)) (fx>= (xa-be-x64-sel-op-gpr op loc-map vmap fr) 0)))
 
 ;; Check whether materializing a constant operand leaves RFLAGS untouched (avoiding `add` on string tags).
@@ -1712,7 +1712,7 @@
         (and (eq tag 'imm-str) (fx= (len (xa-air-v-op-arg1 op)) 0)))))
 
 ;; Load a select arm (already in a GPR or constant) into a target GPR for branchless cmov setup.
-(def xa-be-x64-emit-sel-load-gpr (op reg gpr-id data-map st)
+(def- xa-be-x64-emit-sel-load-gpr (op reg gpr-id data-map st)
   (if (fx>= gpr-id 0)
     (if (fx= reg gpr-id) st (xa-be-x64-emit (list 1 reg gpr-id) st))
     (xa-be-x64-load-const-reg op reg nil data-map st)))

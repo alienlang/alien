@@ -1917,7 +1917,7 @@
       (xa-air-ptw-add-ro-cs (cdr cs) ro (if (has ro cn) (put acc cn t) acc)))))
 
 ;; Collect `ro-fns` names called by any <= 2-site non-strbuf candidate in `cands` that calls no PTW candidate.
-(def xa-air-ptw-cand-ro-callees (ks cands ro acc)
+(def- xa-air-ptw-cand-ro-callees (ks cands ro acc)
   (if (null ks) acc
     (let* ((nm (car ks)) (r (get cands nm)) (sites (vec-ref r 4)) (cs (vec-ref r 5))
            (small-sites (and (pairp sites) (or (null (cdr sites)) (null (cdr (cdr sites)))))))
@@ -2016,7 +2016,7 @@
       (xa-air-ptw-close-bfs (cdr pr) conv (car pr)))))
 
 ;; Transitively add back every non-strbuf `conv` callee of any kept twin in strictly `O(V + E)` (zero `map-keys`).
-(def xa-air-ptw-close-conv-callees (twins conv)
+(def- xa-air-ptw-close-conv-callees (twins conv)
   (if (or (fx= (map-len twins) 0) (fx= (map-len conv) 0) (fx>= (map-len twins) (map-len conv)))
     twins
     (xa-air-ptw-close-bfs (xa-air-ptw-map-keys-unsorted twins) conv twins)))

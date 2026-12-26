@@ -2527,7 +2527,7 @@
       (xa-air-l-unwind-otel-loop (cdr cur) stop mv-p st1))))
 
 ;; Lower `(__xa_otel_span_enter)` with `(fix)` destination fact to elide runtime fixnum tag checks on tokens.
-(def xa-air-l-eval-otel-span-enter (in-tail want-mv kstk st)
+(def- xa-air-l-eval-otel-span-enter (in-tail want-mv kstk st)
   (let* ((st1 (xa-air-l-st-add-cap st 1024))
          (r (xa-air-l-emit1-facts "ot" "val" "call.rt" (list (list 'imm-sym "rt_otel_span_enter")) '("fix") st1)))
     (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
@@ -2539,7 +2539,7 @@
     (xa-air-l-eval-otel-span-enter in-tail want-mv kstk st)))
 
 ;; Lower `(__xa_otel_end kind tok body...)` with pair-error early exit for `sync-op` (kind 2).
-(def xa-air-l-eval-otel-end (args env in-tail want-mv kstk st)
+(def- xa-air-l-eval-otel-end (args env in-tail want-mv kstk st)
   (let* ((kind (nth 0 args))
          (toks (nth 1 args))
          (body (cdr (cdr args)))

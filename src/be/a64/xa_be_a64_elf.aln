@@ -1007,7 +1007,7 @@
 ;; Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion + movz sinking pass.
 ;; Non-catch `bl`/`blr`/traps keep GC roots `x19..x22` and `x26..x28` live (`477630463`/`477626369`; `rt_gc_entry` scans them); catch adds `x23..x25`.
 ;; `raw-mv-p` keeps `x1..x7` live at every `(ret)` even when `(str-x 31 28 224)` ran earlier in the same block.
-(def xa-be-a64-peep-dce-retarget-ex2 (ir flag-m call-use-m raw-mv-p smin)
+(def- xa-be-a64-peep-dce-retarget-ex2 (ir flag-m call-use-m raw-mv-p smin)
   (let* ((sp0 (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil))
          (ladr-p (nth 2 sp0)) (bl-use (if ladr-p 536350719 477630463)) (trap-live (if ladr-p 536346625 477626369))
          (sp (if ladr-p (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 536350719 536346625 call-use-m raw-mv-p nil (map) nil) sp0))
@@ -2910,7 +2910,7 @@
       (if (fx= (map-len (cdr rc)) 0) ir (xa-be-a64-rot-apply (car rc) (cdr rc) nil)))))
 
 ;; True when ARMv8 condition `cc` depends only on Z and/or N flags (exact for `tst` vs `and + cmp #0`).
-(def xa-be-a64-pp-zn-cc-p (cc) (or (equal cc "eq") (equal cc "e") (equal cc "ne") (equal cc "mi") (equal cc "pl")))
+(def- xa-be-a64-pp-zn-cc-p (cc) (or (equal cc "eq") (equal cc "e") (equal cc "ne") (equal cc "mi") (equal cc "pl")))
 
 ;; Try folding `(and-bm/and-bm0/and-r d ...); (cmp-i d 0); <Z/N consumer>` using exact global liveness and `flag-m`.
 (def xa-be-a64-pp-fold-and-cmp0 (ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)

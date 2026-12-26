@@ -541,7 +541,7 @@
 ;; Trait-pass gate (`xa-tr-needs-loop`): a form needs Pass A when it writes a `pack-dyn` or a forged dyn tag, so
 ;; a trait-free unit still gets the unknown-trait and forging diagnostics (a `(dyn T)` type with no trait in
 ;; scope is left to the type checker, as a list headed by a variable named `dyn` is not a type).
-(def xa-trdyn-needs-p (stk n)
+(def- xa-trdyn-needs-p (stk n)
   (cond
     ((null stk) nil)
     ((pairp (car stk))
@@ -1725,7 +1725,7 @@
   (let ((ca (xa-air-v-get-attr (xa-air-inst-attrs ins) "cap"))) (and (pairp ca) (equal (str (cdr ca)) "ffi"))))
 
 ;; True when runtime helper `sym` never mutates caller or arbitrary memory (safe alongside `(cap ffi) l.i64.to.ptr`).
-(def xa-lrt-ur-ro-rt-p (sym) -> bool
+(def- xa-lrt-ur-ro-rt-p (sym) -> bool
   (xa-set-has sym
     " rt_ffi_read_u8 rt_ffi_read_u16 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_i64_fx rt_ffi_read_f32 rt_ffi_read_f32_u rt_ffi_read_f64 rt_ffi_read_f64_u rt_ffi_read_u32_be rt_ffi_ptr_null_p rt_ffi_null_ptr rt_ffi_memeq rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_f64_dot_ptr rt_ffi_f64_dot_ptr_u rt_ffi_err_int_ovf rt_f16_to_f32 rt_f32_to_f16 rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_fma_soft_f32 rt_fma_soft_f64 rt_fmsub_soft_f32 rt_fmsub_soft_f64 rt_f64_unbox rt_f64_box rt_f64_box_slow rt_w1d_f64_box rt_err_type rt_err_i64_val rt_err_i64_ovf rt_err_i64raw_ovf rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_prim_oob_val rt_div_zero rt_sb_cap_err rt_sb_stack_err rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f32_round rt_b_f64_fma rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_f32_vec_sum rt_b_f32_vec_dot rt_b_f64_vec_sum rt_b_f64_vec_dot "))
 
@@ -1744,7 +1744,7 @@
       (t nil))))
 
 ;; Match inline 16B `f64` box triple (`l.alloc 16 4312 -> p`, `l.store f64 p 8 f`, `l.tag p 5 -> r`) at `iv[i..i+2]`: `(list p r f)` or nil.
-(def xa-lrt-ur-box-triple ((iv vec) (i i64) (ni i64))
+(def- xa-lrt-ur-box-triple ((iv vec) (i i64) (ni i64))
   (if (fx>= (fx+ i 2) ni)
     nil
     (let* ((a (vec-ref iv i)) (p (xa-air-sroa-dst1 a)) (aa (xa-air-inst-args a)))
@@ -2228,7 +2228,7 @@
                "rt_arena_" "rt_rem_slot" "rt_b_str_" "rt_b_print")))))
 
 ;; True when `cn` is a known non-spawning, non-HOF leaf FFI memory writer (sets `ffi-clob` without whole-module bail).
-(def xa-lrt-ur-ffi-scalar-wr-rt-p (cn) -> bool
+(def- xa-lrt-ur-ffi-scalar-wr-rt-p (cn) -> bool
   (and (stringp cn)
        (xa-set-has cn " rt_ffi_write_u8 rt_ffi_write_u16 rt_ffi_write_i32 rt_ffi_write_u32_be rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_u64_be rt_ffi_write_ptr rt_ffi_write_f32 rt_ffi_write_f32_u rt_ffi_write_f64 rt_ffi_write_f64_u rt_ffi_write_bytes rt_ffi_memcpy rt_ffi_memset ")))
 
@@ -2240,7 +2240,7 @@
                (xa-lrt-ur-pfx-any-p cn '("rt_ffi_" "rt_fbip_ffi_" "rt_zc_" "rt_mut_bytes_" "rt_b_sys_fd_" "rt_b_xa_jit" "rt_aot_jit_" "rt_ext_bytes_" "rt_b_ext_bytes_" "rt_fbip_ext_bytes_"))))))
 
 ;; True when load/store/TC/atomic instruction `ins` (`op`, `as`) moves a raw `ptr` through memory.
-(def xa-lrt-ur-ptr-mem-op-p (op ins as) -> bool
+(def- xa-lrt-ur-ptr-mem-op-p (op ins as) -> bool
   (let ((n (len op)))
     (and (fx>= n 5) (fx= (byte op 0) 108)
          (if (fx= n 5) (equal op "l.cas")
@@ -2249,7 +2249,7 @@
              (xa-lrt-ur-has-ptr-p (xa-air-inst-dsts ins) t)))))
 
 ;; True when any param in `xs` (when `param-p` is true) or return type name in `xs` has raw type `"ptr"`.
-(def xa-lrt-ur-has-ptr-p (xs (param-p bool)) -> bool
+(def- xa-lrt-ur-has-ptr-p (xs (param-p bool)) -> bool
   (cond ((null xs) nil)
         ((equal (str (if param-p (xa-air-v-param-type (car xs)) (car xs))) "ptr") t)
         (t (xa-lrt-ur-has-ptr-p (cdr xs) param-p))))
@@ -2339,7 +2339,7 @@
             (xa-lrt-ur-mod-scan-fns (cdr fns) fn-map fn-ptr ret-ptr (put flm nm fl) (cdr r) (fxor gfl fl))))))))
 
 ;; Whole-module O(F*(B+I) + E) fail-closed safety analysis: returns `'bail` on raw heap ops/ptr memory moves/FFI+unknown-rt/heap-bits escape, else `(list fn-wr fn-ptr fn-map ffi-clob)`.
-(def xa-lrt-ur-mod-analyze (fns)
+(def- xa-lrt-ur-mod-analyze (fns)
   (let* ((sm (xa-lrt-ur-seed-maps fns (map) (map) (map)))
          (fmap (nth 0 sm)) (fptr (nth 1 sm)) (rptr (nth 2 sm))
          (sr (xa-lrt-ur-mod-scan-fns fns fmap fptr rptr (map) (map) 0)))
@@ -2781,7 +2781,7 @@
             (xa-lrt-ur-vb-uses-ok-p blks b (fx+ i 1) nb st) nil))))))
 
 ;; Verify every function obeys proven-fixnum `(cap ffi) l.i64.to.ptr` discipline, zero heap `l.val.bits` leaks, and symmetric 4-quadrant memory safety.
-(def xa-lrt-ur-ffi-vb-ok-fns (fns) -> bool
+(def- xa-lrt-ur-ffi-vb-ok-fns (fns) -> bool
   (if (null fns)
     t
     (let* ((fn (car fns))

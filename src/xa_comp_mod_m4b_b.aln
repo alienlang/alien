@@ -306,7 +306,7 @@
     (list top-fn fn-lbl-map cmod0b data-map lmod uses-jit-p bclo-refs0)))
 
 ;; Wrapper over `xa-air-m4b-stage1-user-mt-fpc-on` with opt-notes disabled.
-(def xa-air-m4b-stage1-user-mt-fpc (forms caps-str shk pure o2 mt-opts preempt-p fp-contract) (!jit !io !try)
+(def- xa-air-m4b-stage1-user-mt-fpc (forms caps-str shk pure o2 mt-opts preempt-p fp-contract) (!jit !io !try)
   (xa-air-m4b-stage1-user-mt-fpc-on forms caps-str shk pure o2 mt-opts preempt-p fp-contract nil))
 ;; Abort before emission if user AIR violates the module verifier's unprivileged rules.
 (def xa-air-m4b-verify-user (lmod) (xa-air-m4b-require-verified (xa-air-verify-mod-opts lmod nil)))
@@ -407,7 +407,7 @@
          (mres0 (at hd 1)))
     (xa-air-m4b-elf-from-prep mod1c mres0 o2 prof)))
 ;; Strictly `!fs-ro` core of `xa-compile-air-m4b-elf-full-prof` (called directly by `xa-daemon-compile` with `on-p = nil`).
-(def xa-compile-air-m4b-elf-full-prof-core (forms caps-str shk prof pure o2 contracts trace-fn on-p) (!jit !io !fs-ro !try)
+(def- xa-compile-air-m4b-elf-full-prof-core (forms caps-str shk prof pure o2 contracts trace-fn on-p) (!jit !io !fs-ro !try)
   (xa-compile-air-m4b-elf-full-prof-core-pgo forms caps-str shk prof pure o2 contracts trace-fn on-p nil))
 ;; Run the core with `forms` dead after the call, so no frame below keeps the parsed program alive during the compile.
 (def- xa-compile-air-m4b-elf-full-prof-tv (forms caps-str shk prof pure o2 contracts trace-fn on-p pgo) (!jit !io !fs !try)
@@ -1124,7 +1124,7 @@
        (xa-air-m4b-thin-pass-on (cdr fns) tc thin loops (if ok (fx- room d) room) (or changed ok)
          (cons (if ok nf fn) acc) cand-prov snap on-p ev1)))))
 ;; One thin pass over `fns` (wrapper over `xa-air-m4b-thin-pass-on`).
-(def xa-air-m4b-thin-pass (fns tc thin loops room changed acc) (xa-air-m4b-thin-pass-on fns tc thin loops room changed acc (map) nil nil nil))
+(def- xa-air-m4b-thin-pass (fns tc thin loops room changed acc) (xa-air-m4b-thin-pass-on fns tc thin loops room changed acc (map) nil nil nil))
 ;; Worker inner loop running `xa-air-opt-h-inline-fn-on` and optional inter-pass `-O2` fold on one LPT bucket.
 (def- xa-air-m4b-inl-chunk-loop-on (items cand-map fix-m fold-p on-p edits)
   (if (null items)
@@ -1186,7 +1186,7 @@
             (let ((cand-next (xa-air-opt-h-inline-update-cands devirt-fns pass1b data-kinds rets-map cand-map2)))
               (xa-air-m4b-inl-pass-loop-on pass1b data-kinds rets-map cand-next (fx- rem 1) on-p ev1))))))))
 ;; `pmap-vec` worker returning only eligible candidate names (zero AIR-H IR deep-copy across `pmap-vec`).
-(def xa-air-m4b-inl-cands-worker (task)
+(def- xa-air-m4b-inl-cands-worker (task)
   (map-fold (lambda (acc k _v) (cons k acc)) nil
     (xa-air-opt-h-inline-build-cands-loop (nth 0 task) (nth 1 task) (nth 2 task) (map))))
 ;; Bind candidate names `nms` from `fmap` into affine `!map` `acc`.
@@ -1872,7 +1872,7 @@
     nil))
 ;; Resolves an AIR-L i64 operand to a known integer constant from `'imm-i`, intra-block `ci64-m`, or a cross-block
 ;; SSA `(l.add (imm-i k) (imm-i 0))` constant definition (valid everywhere in SSA scope).
-(def xa-air-opt-l-op-const-i64-x (opnd ci64-m valtbl blocks)
+(def- xa-air-opt-l-op-const-i64-x (opnd ci64-m valtbl blocks)
   (let ((c0 (xa-air-opt-l-op-const-i64 opnd ci64-m)))
     (cond
       ((not (null c0)) c0)
@@ -2375,7 +2375,7 @@
                          (lfns2 (if ext-esc (xa-air-opt-narrow-f32-mod lfns1 ext-esc 'partition closed) lfns1)))
                     (list (cdr pt) lfns2 (cdr mk) (xa-on-cat ev1 (xa-on-e r3i on-p)) closed)))))))))))
 ;; Selective module-wide PTW pre-pass with optional opt-notes `on-p` (wrapper over `xa-air-pwf-ptw-par-prep-kd`).
-(def xa-air-pwf-ptw-par-prep-on (hfuncs data-kinds mod-data flm0 on-p)
+(def- xa-air-pwf-ptw-par-prep-on (hfuncs data-kinds mod-data flm0 on-p)
   (xa-air-pwf-ptw-par-prep-kd hfuncs data-kinds mod-data flm0 nil on-p nil))
 ;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds (wrapper over `xa-air-pwf-ptw-par-prep-on`).
 (def xa-air-pwf-ptw-par-prep (hfuncs data-kinds mod-data flm0)

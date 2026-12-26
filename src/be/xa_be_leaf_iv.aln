@@ -946,7 +946,7 @@
 
 ;; Exact 64-bit `w & ~7` transfer for `l.fix.word`: Euclidean `floor8` matches two's-complement bit clearing on both
 ;; signed and unsigned bounds and sets `Z = true`.
-(def xa-be-leaf-iv-mask8 (a)
+(def- xa-be-leaf-iv-mask8 (a)
   (xa-be-leaf-iv-norm (xa-be-leaf-iv-floor8 (xa-be-leaf-iv-lo a)) (xa-be-leaf-iv-floor8 (xa-be-leaf-iv-hi a))
     (xa-be-leaf-iv-floor8 (xa-be-leaf-iv-ulo a)) (xa-be-leaf-iv-floor8 (xa-be-leaf-iv-uhi a)) t))
 
@@ -1350,7 +1350,7 @@
 
 ;; Exact GM inequality for effective multiplier M and power P: `M * d >= P` and `kmax * (M * d - P) + (d - 1) * M < P`
 ;; with kmax = floor(min(xhi, 2^64 - 1) / d) for dividends x <= xhi (x = k*d + r, k <= kmax, r <= d - 1).
-(def xa-be-leaf-iv-gm-ineq (m p d xhi)
+(def- xa-be-leaf-iv-gm-ineq (m p d xhi)
   (let ((md (* m d)) (xm (if (and (numberp xhi) (>= xhi 0) (< xhi (xa-be-leaf-iv-umax))) xhi (xa-be-leaf-iv-umax))))
     (and (>= md p) (< (+ (* (xa-be-leaf-iv-fdiv xm d) (- md p)) (* (- d 1) m)) p))))
 
@@ -2529,7 +2529,7 @@
 ;; Checked post-fixpoint for block b (Opus R4-1, Neon R4-1, Sol R3-5): reachability agrees with stored facts, the
 ;; stored env is sound, every parameter contains each reachable incoming contribution (closed forms equal), counted
 ;; loop continuation facts equal their closed forms, and every transfer is contained in the stored value.
-(def xa-be-leaf-iv-chk-blk (st b)
+(def- xa-be-leaf-iv-chk-blk (st b)
   (let* ((cfg (get st "cfg")) (frs (xa-be-leaf-iv-feasible st (xa-be-leaf-iv-preds cfg b) nil))
          (now (or (fx= b 0) (pairp frs))) (stored (has (get st "reach") b))) (cond ((and now (not stored)) nil)
       ((not stored) t) (t (let* ((ps (xa-air-blk-params (xa-air-v-blk-at (get cfg "blks") b)))

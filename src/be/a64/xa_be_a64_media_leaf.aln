@@ -1049,7 +1049,7 @@
         (xa-be-a64-lh-check-entries-ex v (cdr llist) n h be jcnt jsrc lbl-m lin-m ex-lbl ex-jp (nth 0 r) (nth 1 r) (nth 2 r))))))
 
 ;; Verify every label in `llist` inside `[h..be]` receives jumps ONLY from `[h..be]` or valid pure cold diamonds.
-(def xa-be-a64-lh-check-entries (v llist n h be jcnt jsrc lbl-m lin-m eu ed ex)
+(def- xa-be-a64-lh-check-entries (v llist n h be jcnt jsrc lbl-m lin-m eu ed ex)
   (xa-be-a64-lh-check-entries-ex v llist n h be jcnt jsrc lbl-m lin-m nil -1 eu ed ex))
 
 ;; True when instruction `ins` terminates a call-free segment (allows `lbl` when verified as a cold diamond).

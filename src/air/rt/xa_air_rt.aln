@@ -498,7 +498,7 @@
     (t target)))
 
 ;; Append `"aarch64-os"` to an AArch64 target's impl chain when `opt-size-p` is true (`-Os`), leaving x86-64/Wasm32 untouched.
-(def xa-air-rt-target-with-size (target opt-size-p)
+(def- xa-air-rt-target-with-size (target opt-size-p)
   (cond
     ((null opt-size-p) target)
     ((and (pairp target) (fx>= (xa-list-len target) 8))

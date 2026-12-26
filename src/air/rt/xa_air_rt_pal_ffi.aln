@@ -1766,7 +1766,7 @@
 ;; Object scanner (`rt_w1s_gc_scan_obj_2gen`), O(V+E) zero-alloc intrusive-header marker
 ;; (`rt_wasm_gc_mark_all`), free-list interval remover (`rt_wasm_gc_fl_take`), and splay
 ;; free-list insert/coalesce (`rt_wasm_fl_put`).
-(def xa-be-wasm-diet-gc-mark-routines (fast-p)
+(def- xa-be-wasm-diet-gc-mark-routines (fast-p)
   (cat
     "(routine \"rt_w1s_gc_scan_obj_2gen\"
  ((p i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64)) -> (i64)
@@ -2063,7 +2063,7 @@
                (ret))))))))
 
 ;; Augmented max-size splay tree (`rt_wasm_sp*`) and scalar helpers for embedded Wasm32.
-(def xa-be-wasm-diet-ffi-splay-routines ()
+(def- xa-be-wasm-diet-ffi-splay-routines ()
   "(routine \"rt_wasm_p4k\" ((x i64)) -> (i64) (attrs noguard wasm-unchecked)
  (ret (and (+ x 4095) -4096)))
 (routine \"rt_wasm_umax\" ((a i64) (b i64)) -> (i64) (attrs noguard wasm-unchecked)

@@ -2633,7 +2633,7 @@
              (xa-air-r10-has-i64-lh-min-p blks (fx+ b 1) nb min-k)))))
 
 ;; True when any `loop-header` block in `blks[b..nb)` carries an unboxed `"i64"` parameter.
-(def xa-air-r10-has-i64-lh-p ((blks vec) (b i64) (nb i64)) -> bool
+(def- xa-air-r10-has-i64-lh-p ((blks vec) (b i64) (nb i64)) -> bool
   (xa-air-r10-has-i64-lh-min-p blks b nb 1))
 
 ;; True when `iv[i..n)` contains an `l.or` or `l.sar` instruction (zero-alloc pre-gate for post-`uiv2` `dom-span-bce`).
@@ -2890,7 +2890,7 @@
     (let* ((ins (vec-ref v i)) (a1 (xa-air-r1-ops-collect-vars (xa-air-inst-args ins) acc)))
       (xa-air-r1-pinned-vars v (fx+ i 1) n (xa-air-r1-sexp-collect-wl (xa-air-inst-facts ins) a1)))))
 ;; Mark peer SSA variable names from `imm-fact` operands of leading pinned `h.refine` ops in `insts[i..n)` into `m`.
-(def xa-air-mark-refine-frefs ((insts vec) (i i64) (n i64) m)
+(def- xa-air-mark-refine-frefs ((insts vec) (i i64) (n i64) m)
   (if (fx>= i n) m
     (let* (((ins vec) (vec-ref insts i)) (op (vec-ref ins 2)))
       (if (not (and (stringp op) (fx= (len op) 8) (fx= (char-code-at op 0) 104) (equal op "h.refine")))

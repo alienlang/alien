@@ -711,7 +711,7 @@
     (let ((tg (xa-dwc-ev-target-ex (car evs) fnlen a64 rel-known-p)))
       (xa-dwc-fn-targets-ex (cdr evs) fnlen (if (fx< tg 0) acc (cons tg acc)) a64 rel-known-p))))
 
-(def xa-dwc-fn-targets (evs fnlen acc a64) (xa-dwc-fn-targets-ex evs fnlen acc a64 nil))
+(def- xa-dwc-fn-targets (evs fnlen acc a64) (xa-dwc-fn-targets-ex evs fnlen acc a64 nil))
 
 ;; Ascending block-start offsets contributed by the (forward) events: each event and the instruction after it.
 (def xa-dwc-ev-points (evs fnlen acc)
@@ -837,7 +837,7 @@
           ((xa-dwc-st-weak-p out) (xa-dwc-st-weak (xa-dwc-st v (xa-dwc-st-fp out) (xa-dwc-st-sv out))))
           (t (xa-dwc-st v (xa-dwc-st-fp out) (xa-dwc-st-sv out))))))))
 
-(def xa-dwc-step-ev (in pk kind rest all fnlen a64) (xa-dwc-step-ev-ex in pk kind rest all fnlen a64 nil))
+(def- xa-dwc-step-ev (in pk kind rest all fnlen a64) (xa-dwc-step-ev-ex in pk kind rest all fnlen a64 nil))
 
 ;; The fallback state for blocks no edge reaches, updated from the state `in` entering a block: the latest strong
 ;; frame-pointer state, or the first weak one while no frame-pointer state is known (code after a call that runs
@@ -904,7 +904,7 @@
 ;; decode is not trustworthy (undecodable bytes, an overrun of its end, or a branch into an instruction).
 ;; When `rel-m` is non-nil (map of virtual `.text` relocation field offset -> resolved virtual target offset or `'ext`),
 ;; intra-function relocated branches follow their real local targets while external targets become `xa-dwc-no-target`.
-(def xa-dwc-fn-rows-cs-rel (s off fnlen seed a64 rel-m cs-init)
+(def- xa-dwc-fn-rows-cs-rel (s off fnlen seed a64 rel-m cs-init)
   (let* ((rk (not (null rel-m)))
          (dec (xa-dwc-fn-decode s off (fx+ off fnlen) off nil a64))
          (evs0 (xa-dwc-mark-relocs (reverse (cdr dec)) off fnlen rel-m nil))

@@ -1693,7 +1693,7 @@
 ;; plus constant non-zero ranges `0 < x < K` -> `(x - 1) <u (K - 1)` across x86-64, AArch64, and Wasm32.
 ;; ============================================================================
 ;; Seed `(ge0 . ub)` maps for entry params carrying `(range lo hi)` with `lo >= 0` (`ub` stores `hi <= 2^58` for add-safe bounds).
-(def xa-air-urf-seed-ps (ps ge0 ub)
+(def- xa-air-urf-seed-ps (ps ge0 ub)
   (if (null ps) (cons ge0 ub)
     (let* ((p (car ps)) (pty (str (xa-air-v-param-type p))) (pfs (xa-air-v-param-facts p))
            (ty-ok (or (equal pty "i64") (and (equal pty "val") (xa-air-v-has-fact-p pfs "fix"))))
@@ -1720,7 +1720,7 @@
     ((eq (xa-air-v-op-tag op) 'var) (has ge0 (xa-air-v-op-arg1 op)))
     (t nil)))
 ;; Scan block `iv[i..n)` recording non-negative `i64` values (`ge0`), bounded `ub` (`<= 2^58`), and 2-arg `i64` `cmps`.
-(def xa-air-urf-scan-iv ((iv vec) (i i64) (n i64) vt ge0 ub cmps)
+(def- xa-air-urf-scan-iv ((iv vec) (i i64) (n i64) vt ge0 ub cmps)
   (if (fx>= i n) (list ge0 cmps ub)
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
            (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)) (al (xa-list-len as))

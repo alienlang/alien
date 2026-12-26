@@ -10,11 +10,11 @@
 ;;; ============================================================================
 
 ;; True when loop context `fx` belongs to a strictly `-O2`-only (`loop-opt`, non-`opt-size`, non-`wasm-compact`) fn.
-(def xa-air-sbce-o2-fx-p ((fx vec)) -> bool
+(def- xa-air-sbce-o2-fx-p ((fx vec)) -> bool
   (and (fx> (vec-len fx) 9) (not (null (vec-ref fx 9)))))
 
 ;; True when `opnd` is proven signed <= 61-bit so `opnd + c` (|c| <= 2^30) cannot overflow signed 64-bit `i64`.
-(def xa-air-sbce-narrow61-p (opnd (fx vec)) -> bool
+(def- xa-air-sbce-narrow61-p (opnd (fx vec)) -> bool
   (cond
     ((xa-air-s3-fixnum-p (xa-air-opt-loop-imm opnd)) t)
     ((not (xa-air-opt-licm-var-p opnd)) nil)
@@ -84,7 +84,7 @@
              (cons (car lr) (vec (vec-ref (cdr lr) 0) (vec-ref (cdr lr) 1) (put (vec-ref (cdr lr) 2) lk (car lr)))))))))))
 
 ;; Emit overflow-safe single-compare slab check `(base_lo <u eff_lim)` for `[lo-e .. hi-e]` against `len-op`.
-(def xa-air-sbce-emit-slab-ok (base-op sar (lo-e i64) (hi-e i64) len-op ms (fx vec))
+(def- xa-air-sbce-emit-slab-ok (base-op sar (lo-e i64) (hi-e i64) len-op ms (fx vec))
   (if (not (and (xa-air-sbce-c-ok-p lo-e) (xa-air-sbce-c-ok-p hi-e)))
     nil
     (let ((span (fx- hi-e lo-e)))
@@ -1022,7 +1022,7 @@
     (t (xa-air-sbce-rn-mpass (cdr (cdr runs)) (cons (xa-air-sbce-rn-merge (car runs) (car (cdr runs)) nil) acc)))))
 
 ;; Tail-recursive bottom-up merge-sort driver collapsing `runs` into one sorted `(key . payload)` list.
-(def xa-air-sbce-rn-msort (runs)
+(def- xa-air-sbce-rn-msort (runs)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
@@ -1404,7 +1404,7 @@
         (if ok (put acc (xa-air-v-dst-name (car ds)) t) acc)))))
 
 ;; Single-pass O(V + I) scan collecting non-volatile packed-vector/string length defs across `blocks[b..nb)` (zero `map-keys` sort).
-(def xa-air-sbce-safe-len-blks ((blocks vec) (b i64) (nb i64) vt acc)
+(def- xa-air-sbce-safe-len-blks ((blocks vec) (b i64) (nb i64) vt acc)
   (if (fx>= b nb) acc
     (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-sbce-safe-len-blks blocks (fx+ b 1) nb vt (xa-air-sbce-safe-len-iv iv 0 (vec-len iv) vt acc)))))
@@ -1417,7 +1417,7 @@
     (xa-air-sbce-fn-no-forge-p blocks 0 nb preds-m vt site-m (xa-air-opt-fn-raw-call-p fn))))
 
 ;; Fold redundant `(l.ge base 0)` and `(l.lt|l.ult (base+k) len)` checks dominated by `(l.ult base eff_lim(span))` in O(V+E+I).
-(def xa-air-sbce-fold-dom-slab-fn (fn)
+(def- xa-air-sbce-fold-dom-slab-fn (fn)
   (if (not (xa-air-o2-only-fn-p fn)) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
       (if (or (fx< nb 3) (xa-air-opt-has-handler-p blocks 0 nb) (xa-air-opt-licm-blks-hcase-p blocks 0 nb)) fn

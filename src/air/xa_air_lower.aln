@@ -166,7 +166,7 @@
 
 ;; Reset per-function lowering state (blocks, counters, caps, mutables) while preserving module-wide data
 ;; and lifted lambdas.
-(def xa-air-l-st-reset-fn (st fname arity retcnt used fn-caps ret-guards self-tgt pguards)
+(def- xa-air-l-st-reset-fn (st fname arity retcnt used fn-caps ret-guards self-tgt pguards)
   (let ((c (vec-ref st 4)))
     (vec 0 nil nil nil
       (vec fname arity retcnt

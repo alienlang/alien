@@ -1504,7 +1504,7 @@
     ((null (get seen i)) (xa-obj-wasm-pp-call-counts (cdr fs) (fx+ i 1) seen m))
     (t (xa-obj-wasm-pp-call-counts (cdr fs) (fx+ i 1) seen (xa-obj-wasm-pp-add-calls (nth 3 (car fs)) m)))))
 ;; Collect `(neg-call-count . (old-idx . fn-rec))` pairs for reachable functions so hot callees get 1-byte indices.
-(def xa-obj-wasm-pp-hot-ents (fs i seen cnts acc)
+(def- xa-obj-wasm-pp-hot-ents (fs i seen cnts acc)
   (cond
     ((null fs) (reverse acc))
     ((null (get seen i)) (xa-obj-wasm-pp-hot-ents (cdr fs) (fx+ i 1) seen cnts acc))
@@ -1545,7 +1545,7 @@
     ((null (cdr runs)) (car runs))
     (t (xa-obj-wasm-pp-hot-fold (xa-obj-wasm-pp-hot-pass runs nil)))))
 ;; Deterministic tail-recursive merge sort of `(neg-cnt . (old-idx . fn-rec))` by `(neg-cnt, old-idx)` ascending.
-(def xa-obj-wasm-pp-sort-hot (es) (xa-obj-wasm-pp-hot-fold (xa-obj-elf-singletons es nil)))
+(def- xa-obj-wasm-pp-sort-hot (es) (xa-obj-wasm-pp-hot-fold (xa-obj-elf-singletons es nil)))
 ;; Project minimum hot Pettis-Hansen index `k` across ICF aliases onto each canonical representative in `O(N)` (`--wasm-compact`).
 (def- xa-obj-wasm-pgo-icf-hot (icf-m r0-end r1-end nms-vec pgo)
   (map-fold
@@ -1575,7 +1575,7 @@
 ;; Drop `n` leading elements from list `xs`.
 (def- xa-obj-wasm-drop-n (xs n) (if (or (fx<= n 0) (null xs)) xs (xa-obj-wasm-drop-n (cdr xs) (fx- n 1))))
 ;; Partition surviving `> 128` Wasm32 entries into `(list t0 t1 t2)` (returns `nil` when no hot user matches).
-(def xa-obj-wasm-pgo-tiers (fs nimp r0-end r1-end seen cnts all-nms pgo icf-m)
+(def- xa-obj-wasm-pgo-tiers (fs nimp r0-end r1-end seen cnts all-nms pgo icf-m)
   (if (or (null cnts) (not (xa-pgo-replay-p pgo))) nil
     (let* ((ov-m (if (mapp icf-m) (xa-obj-wasm-pgo-icf-hot icf-m r0-end r1-end (xa-air-list-to-vec all-nms) pgo) nil))
            (ps (xa-obj-wasm-pgo-tier-split fs nimp r0-end r1-end seen cnts (xa-obj-wasm-drop-n all-nms nimp) pgo ov-m nil nil nil)))
@@ -1652,7 +1652,7 @@
         (cons (nth 1 fxr) dacc)
         (cons (cons (nth 4 f) (nth 2 fxr)) lacc)))))
 ;; Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows lmaps)` with exact post-shake byte offsets.
-(def xa-obj-wasm-pp-shake-dbg (fs nimp roots) (xa-obj-wasm-pp-shake-dbg-pgo fs nimp nimp nimp roots nil nil))
+(def- xa-obj-wasm-pp-shake-dbg (fs nimp roots) (xa-obj-wasm-pp-shake-dbg-pgo fs nimp nimp nimp roots nil nil))
 ;; ---------------------------------------------------------------------------
 ;; WebAssembly DWARF v4 custom sections (params, locals via DW_OP_WASM_location,
 ;; inlined subroutines, compound struct/ADT DIEs, statement-level lines)
@@ -2333,12 +2333,12 @@
            (id (if (and (not (null br)) (eq (xa-air-v-op-tag br) 'blk-ref)) (get bi (nth 1 br)) nil)))
       (xa-be-wasm-sink-succs (cdr args) bi (if (null id) m (put m id t))))))
 ;; True when `op` is a pure, trap-free, GC-invariant scalar AIR-L op safe to sink, clone, CSE, or hoist.
-(def xa-be-wasm-sw-pure-op-p (op)
+(def- xa-be-wasm-sw-pure-op-p (op)
   (or (xa-set-has op " l.and l.or l.xor l.add l.sub l.mul l.shl l.shr l.sar ")
       (xa-set-has op " l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
       (xa-set-has op " l.select l.zext l.sext l.fix.word ")))
 ;; True when `ins` is a single-destination pure scalar instruction.
-(def xa-be-wasm-sw-pure-inst-p (ins)
+(def- xa-be-wasm-sw-pure-inst-p (ins)
   (let ((ds (xa-air-inst-dsts ins)))
     (and (pairp ds) (null (cdr ds)) (xa-be-wasm-sw-pure-op-p (str (xa-air-inst-op ins))))))
 ;; True when all instructions in `insts[i..n-1]` are single-destination pure scalar ops.
@@ -2357,7 +2357,7 @@
 (def xa-be-wasm-sw-rw-opnd (a sm)
   (if (and (eq (xa-air-v-op-tag a) 'var) (has sm (xa-air-v-op-arg1 a))) (get sm (xa-air-v-op-arg1 a)) a))
 ;; Rewrite operand list `as` through var-substitution map `sm`.
-(def xa-be-wasm-sw-rw-args (as sm acc)
+(def- xa-be-wasm-sw-rw-args (as sm acc)
   (if (null as) (reverse acc) (xa-be-wasm-sw-rw-args (cdr as) sm (cons (xa-be-wasm-sw-rw-opnd (car as) sm) acc))))
 ;; Convert `(sw-arm k bref)` list into `(k . bref)` pairs for `xa-air-opt-l-af-sort-arms`.
 (def xa-be-wasm-sw-arms-to-pairs (arms acc)
@@ -2807,7 +2807,7 @@
         ((xa-air-cap-allowed-p 512 (xa-air-fn-caps (car fns))) t)
         (t (xa-be-wasm-fns-have-ffi-p (cdr fns)))))
 ;; Compact 16-bin segregated doubly-linked boundary-tag FFI allocator (16B header, O(1) coalescing & trailing extent rollback) for zero-GC `--wasm-embedded`.
-(def xa-be-wasm-diet-emb-nogc-ffi-allocs ()
+(def- xa-be-wasm-diet-emb-nogc-ffi-allocs ()
   '((routine "rt_wasm_ffi_unlink" ((nd i64) (bins i64)) -> () (attrs noguard wasm-unchecked)
       (let* ((np ptr (i64->ptr nd)) (nx i64 (load i64 np 0)) (pr i64 (load i64 np 16)))
         (store i64 (i64->ptr pr) 0 nx)

@@ -2778,7 +2778,7 @@
                                     (xa-r23-2p (xa-air-inst-args l2)) (eq (xa-air-v-op-tag (car (xa-air-inst-args l2))) 'imm-i))))))))
         t (xa-air-r8cc-has-p blks (fx+ b 1) nb bi)))))
 ;; Public AIR-L pass coalescing consecutive constant `(l.ult (i K1) L) -> (l.ult (i K2) L)` (`K2 > K1`) checks.
-(def xa-air-opt-r8-coal-cbce-fn (fn)
+(def- xa-air-opt-r8-coal-cbce-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (bi (xa-air-fn-blkidx fn)))
     (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-r8cc-has-p blks 0 nb bi))) fn
       (let* ((pi (xa-air-opt-l-dp-pc-it-v blks nb bi (xa-air-opt-has-handler-p blks 0 nb))) (pc (car pi)) (it (cdr pi))

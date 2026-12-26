@@ -535,7 +535,7 @@
 ;; fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
 ;; `if`/`cond`/`case`/`progn`/`let`/`let*`/`mv-let` join (an ADT `match` expansion included) whose every value arm
 ;; yields that kind (the uniqueness checker's `ufresh` join, where each arm consumes its owner); else nil.
-(def xa-air-l-uniq-expr-base (e env st) (xa-air-l-uniq-walk (list (cons e nil)) nil env st))
+(def- xa-air-l-uniq-expr-base (e env st) (xa-air-l-uniq-walk (list (cons e nil)) nil env st))
 
 ;; `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function
 ;; shadows): rt_b_apply then always returns a freshly allocated vector, matching xa-uq-apply-vec-p.
@@ -1913,7 +1913,7 @@
 
 ;; Lower one top-level function definition into a complete AIR-H function record, including parameter
 ;; guards, body lowering, and block finalization.
-(def xa-air-l-lower-def (def-item st)
+(def- xa-air-l-lower-def (def-item st)
   (let* ((d1 (cdr def-item)) (d2 (cdr d1)) (d3 (cdr d2)) (d4 (cdr d3)) (d5 (cdr d4))
          (d6 (cdr d5)) (d7 (cdr d6)) (d9 (cddr d7)) (d10 (cdr d9)) (d11 (cdr d10)) (d13 (cddr d11))
          (fname (car def-item)) (params (car d1)) (retcnt (car d2)) (caps (car d3))
@@ -2051,7 +2051,7 @@
 ;; True when every call head in the guard expressions of worklist `stk` is a synthesized guard operator (a
 ;; `xa-air-l-cmod-guard-reserved-names` entry other than `__xa_b_error`, or a unit record predicate `__xa_recg_*`), so the
 ;; guards are pure tests of their operands that may be skipped for unchanged operands.
-(def xa-air-l-s1-pure-p (stk)
+(def- xa-air-l-s1-pure-p (stk)
   (cond
     ((null stk) t)
     ((not (pairp (car stk))) (xa-air-l-s1-pure-p (cdr stk)))
@@ -2119,7 +2119,7 @@
 ;; `(__xa_self_hdr core)` and the plan is `(self1 gmask names ptys pfacts label gvals used)` with the header label, the
 ;; guarded SSA values and the use flag filled in during lowering. Needs a single-form guarded body that mentions the
 ;; definition's name, pure guards, and no `__xa_setq` (no threaded mutable variables).
-(def xa-air-l-s1-plan (fname body params raw-pnames ptys sq is-main)
+(def- xa-air-l-s1-plan (fname body params raw-pnames ptys sq is-main)
   (if (or is-main (not (or (null sq) (fx= (map-len sq) 0))) (not (pairp body)) (not (null (cdr body))))
     nil
     (let* ((pc (xa-air-l-s1-peel (car body) nil))
