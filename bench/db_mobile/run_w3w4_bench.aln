@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; AlienDB Mobile W3 Durable POSIX OLTP & W4 10,000-Row Plaintext Sync Benchmark Runner.
-;;; Compiles profile_core_native.o + bench_w3_durable.c and bench_w4_sync.aln at -O2 in an isolated
-;;; mktemp directory (zero sh -c), verifies matching W3 point/range parity hashes between AlienDB Mobile
-;;; (durability=full) and SQLite3 WAL (synchronous=FULL), verifies W4 post-sync convergence, and writes
+;;; Compiles the database core, the W3 driver (w3_durable.aln, w3_leaf_s.als, bench_w3_durable.c) and bench_w4_sync.aln at
+;;; -O2 in an isolated mktemp directory (zero sh -c), verifies that AlienDB Mobile (durability=full) and SQLite3 WAL
+;;; (synchronous=FULL) both read the expected W3 rows, verifies W4 post-sync convergence, and writes
 ;;; bench/db_mobile/results_w3w4.json.
 
 (import sh :as sh)
@@ -42,6 +42,14 @@
         (iks (list "vmhwm_kb")))
     (median-keys-loop ms fks iks (car ms))))
 
+;; FNV-1a digests of the rows that the fixed W3 workload reads by point, range and full scan. Both engines share the row
+;; generator and the decoder, so equal digests alone would not show a fault in those.
+(def- w3-digests () -> (list str) (list "18403657696791169919" "2419480389524059369" "15723001368523064791"))
+
+;; The digests that one W3 trial reported.
+(def- trial-digests ((m any)) -> (list str)
+  (list (j/jget-str m "point_hash" "") (j/jget-str m "range_hash" "") (j/jget-str m "reopen_digest" "")))
+
 ;; Run N interleaved paired W3 trials (alternating alien/sqlite order on each trial) and verify exact parity.
 (def- run-w3-trials ((exe str) (tmp str) (i i64) (n i64) (al-acc (list any)) (sq-acc (list any)))
     -> (list (list any)) (!exec !fs !io)
@@ -56,16 +64,10 @@
            (j2 (must-exec-argv (list exe (if even? "sqlite" "alien") (if even? sd ad))))
            (al-m (decode-w3-trial (if even? j1 j2) "alien"))
            (sq-m (decode-w3-trial (if even? j2 j1) "sqlite"))
-           (ph-al (j/jget-str al-m "point_hash" ""))
-           (ph-sq (j/jget-str sq-m "point_hash" ""))
-           (rh-al (j/jget-str al-m "range_hash" ""))
-           (rh-sq (j/jget-str sq-m "range_hash" ""))
-           (rd-al (j/jget-str al-m "reopen_digest" ""))
-           (rd-sq (j/jget-str sq-m "reopen_digest" "")))
-      (if (or (equal ph-al "") (not (equal ph-al ph-sq)) (equal rh-al "") (not (equal rh-al rh-sq))
-              (equal rd-al "") (not (equal rd-al rd-sq)))
-        (error (cat "W3 PARITY MISMATCH trial " (str i) ": alien point=" ph-al " range=" rh-al
-                    " reopen=" rd-al " vs sqlite point=" ph-sq " range=" rh-sq " reopen=" rd-sq))
+           (al-d (trial-digests al-m))
+           (sq-d (trial-digests sq-m)))
+      (if (not (and (equal al-d (w3-digests)) (equal sq-d (w3-digests))))
+        (error (cat "W3 PARITY MISMATCH trial " (str i) ": alien " (str al-d) " vs sqlite " (str sq-d) ", expected " (str (w3-digests))))
         (run-w3-trials exe tmp (fx+ i 1) n (cons al-m al-acc) (cons sq-m sq-acc))))))
 
 ;; Probe that cc and libsqlite3-dev are available in tmp.
@@ -76,39 +78,89 @@
          (chk (sh/exec-cmd (list cc probe-c "-lsqlite3" "-o" probe-bin) "")))
     (fx= (at chk 0) 0)))
 
+;; Join every name onto directory dir.
+(def- paths-in ((dir str) (names (list str))) -> (list str)
+  (if (null names) nil (cons (sh/path-join dir (car names)) (paths-in dir (cdr names)))))
+
+;; Linker flags that send the calls of the driver to adm_core.h function names through w3_faults.aln.
+(def- fault-flags ((names (list str))) -> (list str)
+  (if (null names) nil
+    (cons (cat "-Wl,--wrap=" (car names) ",--defsym=__wrap_" (car names) "=w3_fault_" (car names)) (fault-flags (cdr names)))))
+
+;; The driver faulty must fail without a report, naming what, if call nth (from 0) of engine function name succeeds without
+;; writing its reply length. That is what each call site of the driver makes of the length of an earlier reply.
+(def- check-lost-length ((faulty str) (tmp str) (name str) (nth i64) (what str)) -> bool (!exec !fs !io)
+  (let* ((dir (sh/path-join tmp (cat "w3_fault_" name "_" (str nth))))
+         (_m (sh/mkdir-p dir))
+         (r (sh/exec-cmd (list "env" (cat "W3_FAULT=" name) (cat "W3_FAULT_AT=" (str nth)) faulty "alien" dir) "")))
+    (if (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) (cat "[BENCH-FAIL] " what))) t
+      (error (cat "W3 driver accepted a lost reply length (" name " " (str nth) "): exit " (str (at r 0)) " " (at r 1) (at r 2))))))
+
+;; Checks every call site that reads a reply length, after a run without a fault. The writes are 10 seed batches, 100 single rows,
+;; a batch and the first commit after a reopen; the point reads 2,000 lookups and one in each of two reopens; the range reads
+;; 500 scans and the full scan.
+(def- check-lost-lengths ((faulty str) (tmp str)) -> bool (!exec !fs !io)
+  (let ((dir (sh/path-join tmp "w3_fault_none")))
+    (sh/mkdir-p dir)
+    (if (not (equal (trial-digests (decode-w3-trial (must-exec-argv (list faulty "alien" dir)) "faulty driver")) (w3-digests)))
+      (error "W3 fault driver fails without a fault")
+      (progn
+        (check-lost-length faulty tmp "create" 0 "adm_db_create reply")
+        (check-lost-length faulty tmp "write" 1 "adm_db_write_raw reply")
+        (check-lost-length faulty tmp "write" 11 "adm_db_write_raw reply")
+        (check-lost-length faulty tmp "write" 111 "adm_db_write_raw reopen first commit reply")
+        (check-lost-length faulty tmp "checkpoint" 0 "adm_db_maintain_checkpoint reply")
+        (check-lost-length faulty tmp "get" 1 "alien point read")
+        (check-lost-length faulty tmp "get" 2000 "alien reopen verify failed")
+        (check-lost-length faulty tmp "get" 2001 "alien reopen verify failed")
+        (check-lost-length faulty tmp "range" 1 "adm_db_range_pk rows")
+        (check-lost-length faulty tmp "range" 501 "adm_db_range_pk rows")
+        (print "[PASS] w3_durable refuses a lost reply length at 10 calls")
+        t))))
+
+;; Build the W3 driver in tmp against the database core and SQLite, run its self-test and fault test and return its path.
+(def- build-w3-driver ((root str) (alien-bin str) (tmp str) (cc str)) -> str (!exec !fs !io)
+  (let* ((lib-dir (sh/path-join root "lib"))
+         (bench (sh/path-join root "bench/db_mobile"))
+         (core (sh/path-join root "ext/db_mobile/core"))
+         (objs (paths-in tmp (list "w3_durable.o" "w3_leaf_s.o" "profile_core_native_o2.o" "host_codec_native.o" "adm_core_leaf_s.o"
+                          "adm_store_leaf_s.o" "adm_store_posix_leaf_s.o" "adm_core_s.o")))
+         (link (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core) (cat "-I" tmp)
+                             (sh/path-join core "adm_store_posix.c") (sh/path-join core "adm_core.c")
+                             (sh/path-join bench "bench_w3_durable.c"))
+                       (append objs (list "-lsqlite3" "-pthread" "-lm"))))
+         (exe (sh/path-join tmp "w3_durable"))
+         (faulty (sh/path-join tmp "w3_durable_faults")))
+    (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-dir" lib-dir
+                          "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
+                          "--out-obj" (sh/path-join tmp "profile_core_native_o2.o")))
+    (must-exec-all (adm-leaf-argvs alien-bin root tmp))
+    (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--hidden" "-O2" "--verify-ir" "--file" (sh/path-join bench "w3_leaf_s.als")
+                          "--out-obj" (sh/path-join tmp "w3_leaf_s.o") "--emit-header" (sh/path-join tmp "w3_leaf_s.h") "--emit-struct-defs"))
+    (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--strict-types" "-O2" "--verify-ir" "--lib-dir" lib-dir
+                          "--file" (sh/path-join bench "w3_durable.aln") "--out-obj" (sh/path-join tmp "w3_durable.o")))
+    (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O2" "--verify-ir" "--lib"
+                          "--lib-prefix" "w3_fault_" "--lib-dir" lib-dir "--file" (sh/path-join bench "w3_faults.aln")
+                          "--out-obj" (sh/path-join tmp "w3_faults.o")))
+    (must-exec-argv (append link (list "-o" exe)))
+    (must-exec-argv (append link (append (fault-flags (list "adm_db_create" "adm_db_write_raw" "adm_db_maintain_checkpoint"
+                                                            "adm_db_get_pk" "adm_db_range_pk"))
+                                         (list (sh/path-join tmp "w3_faults.o") "-o" faulty))))
+    (print (must-exec-argv (list exe "self-test")))
+    (check-lost-lengths faulty tmp)
+    exe))
+
 ;; Build and run W3 durable OLTP benchmark for both AlienDB Mobile and SQLite3 WAL FULL (7 interleaved trials).
 (def- run-w3-durable ((root str) (alien-bin str) (tmp str) (cc str)) -> str (!exec !fs !io)
-  (let* ((lib-dir (sh/path-join root "lib"))
-         (obj (sh/path-join tmp "profile_core_native_o2.o"))
-         (hc-obj (sh/path-join tmp "host_codec_native.o"))
-         (leaf-obj (sh/path-join tmp "adm_core_leaf_s.o"))
-         (sleaf-obj (sh/path-join tmp "adm_store_leaf_s.o"))
-         (pleaf-obj (sh/path-join tmp "adm_store_posix_leaf_s.o"))
-         (exe (sh/path-join tmp "bench_w3_durable"))
-         (_o (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi"
-                                   "-O2" "--lib" "--lib-dir" lib-dir
-                                   "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
-                                   "--out-obj" obj)))
-         (_leaf (must-exec-all (adm-leaf-argvs alien-bin root tmp)))
-         (_c (must-exec-argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                   (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                                   (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                                   (sh/path-join root "ext/db_mobile/core/adm_core.c")
-                                   (sh/path-join root "bench/db_mobile/bench_w3_durable.c")
-                                   obj hc-obj leaf-obj sleaf-obj pleaf-obj (sh/path-join tmp "adm_core_s.o")
-                                   "-lsqlite3" "-pthread" "-lm" "-o" exe)))
+  (let* ((exe (build-w3-driver root alien-bin tmp cc))
          (trials 7)
          (pair (run-w3-trials exe tmp 0 trials nil nil))
          (al-med (summarize-w3-trials (car pair)))
          (sq-med (summarize-w3-trials (car (cdr pair))))
-         (ph-al (j/jget-str al-med "point_hash" ""))
-         (rh-al (j/jget-str al-med "range_hash" ""))
-         (rd-al (j/jget-str al-med "reopen_digest" ""))
          (w3-obj (put (put (put (put (put (map) "parity_ok" t) "trials_per_engine" trials) "interleaved" t)
                            "alien" al-med)
                       "sqlite" sq-med)))
-    (print (cat "[PASS] W3 durable parity (" (str trials) " interleaved trials): point_hash=" ph-al
-                " range_hash=" rh-al " reopen_digest=" rd-al))
+    (print (cat "[PASS] W3 durable parity (" (str trials) " interleaved trials): point, range and reopen digests = " (str (trial-digests al-med))))
     (j/encode w3-obj)))
 
 ;; Build and run W4 10,000-row plaintext ADMC sync reconciliation benchmark.

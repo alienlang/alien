@@ -36,6 +36,8 @@ Three parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` W
 1. **Search, Bulk Load, and Open Harness** ([`bench/db_mobile/run_bench.aln`](../bench/db_mobile/run_bench.aln), [`sqlite_fts5_bench.c`](../bench/db_mobile/sqlite_fts5_bench.c), [`alien_dbm_bench.aln`](../bench/db_mobile/alien_dbm_bench.aln) -> [`bench/db_mobile/results.json`](../bench/db_mobile/results.json)): identical deterministic xorshift32 Zipf corpus and typed keystroke log, verifying exact matching `match_hash` and `srank_hash` before reporting.
 2. **Equal-Work Durable POSIX WAL OLTP & 10k Sync Harness**
    ([`bench/db_mobile/run_w3w4_bench.aln`](../bench/db_mobile/run_w3w4_bench.aln),
+   [`w3_durable.aln`](../bench/db_mobile/w3_durable.aln),
+   [`w3_leaf_s.als`](../bench/db_mobile/w3_leaf_s.als),
    [`bench_w3_durable.c`](../bench/db_mobile/bench_w3_durable.c),
    [`bench_w4_sync.aln`](../bench/db_mobile/bench_w4_sync.aln) ->
    [`bench/db_mobile/results_w3w4.json`](../bench/db_mobile/results_w3w4.json)): runs AlienDB Mobile through
@@ -74,6 +76,10 @@ Three parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` W
 ### 4.3 Equal-Work W3 Durable POSIX WAL OLTP, W4 10k Sync, W7 Persistent HNSW & ADME v1 Encryption
 
 - **W3 Durable POSIX OLTP on Linux x86-64 (`10,000` rows, `durability=full`, `wal_autocheckpoint=0`, direct R1 reads, exact FNV-1a parity `point_hash=18403657696791169919`, `range_hash=2419480389524059369`, [`results_w3w4.json`](../bench/db_mobile/results_w3w4.json))**:
+  - **Measured with the earlier C driver** (as are the Apple M4 Pro numbers below). The present driver spends less time of
+    its own inside the seed and batch timers of both engines: in tmpfs runs on a busy host, about `1.8 ms` less for
+    AlienDB Mobile and `1.0 ms` less for SQLite3 over the 10,000 seeded rows, and `0.17 ms` and `0.10 ms` less for the
+    1,000-row commit. A refresh will show this difference, which is not an engine speedup.
   - **10k Seed (10x 1k durable batches, Active WIP)**: AlienDB Mobile **`18.608 ms`** vs SQLite3 `14.944 ms`
   - **Point PK Read (`adm_db_get_pk` direct R1 vs SQLite3 `SELECT`)**: AlienDB Mobile **`0.39 us` p50 / `1.07 us` p99 (`1,727,984 ops/s`)** vs SQLite3 `1.55 us` p50 / `2.64 us` p99 (`563,314 ops/s`, **3.97x faster p50** and **3.07x higher throughput**)
   - **50-Row Range Scan (`adm_db_range_pk` direct R1 vs `SELECT BETWEEN`)**: AlienDB Mobile **`5.87 us` p50 / `11.94 us` p99 (`161,597 ops/s`)** vs SQLite3 `10.05 us` p50 / `19.12 us` p99 (`93,056 ops/s`, **1.71x faster p50** and **1.74x higher throughput**)
