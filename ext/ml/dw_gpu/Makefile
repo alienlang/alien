@@ -11,6 +11,11 @@ ALIEN_LIB_DIR ?= ../../../lib
 EXTRA_LDFLAGS ?=
 CFLAGS_C11 := -std=c11 -O2 -Wall -Wextra -Werror -pedantic -ffp-contract=off
 
+# Bare tool names (ALIEN=alien) resolve on PATH before any recipe changes directory,
+# the same lookup ext/ml/train/Makefile uses; abspath alone would pin them under dw_gpu.
+ALIEN_DEP := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
+ALIEN_RUN_DEP := $(if $(findstring /,$(ALIEN_RUN)),$(ALIEN_RUN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_RUN)" ] && [ -x "$$d/$(ALIEN_RUN)" ]; then printf '%s' "$$d/$(ALIEN_RUN)"; break; fi; done),$(ALIEN_RUN)))
+
 # Freestanding Typed Alien-S leaf object that every includer of dw_guards.h / dw_arena_manifest.h links.
 LEAF_SRC := ../kernels/rt_c9d_dw_arena_guards_leaves.aln
 LEAF_DEFS := -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES
@@ -59,22 +64,7 @@ c11-check:
 host-test:
 	@set -e; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; \
 	$(LEAF_BUILD) "$$TD/leaves.o"; \
-	$(CC) $(CFLAGS_C11) $(LEAF_DEFS) -I. test_dw_host_whitebox.c "$$TD/leaves.o" -lm -lpthread -o "$$TD/test_dw_host_c11"; \
-	"$$TD/test_dw_host_c11"; \
-	if printf 'int main(void){return 0;}\n' | $(CC) -fsanitize=address,undefined -x c - -o "$$TD/probe_asan" 2>/dev/null; then \
-	  $(CC) $(CFLAGS_C11) -fsanitize=address,undefined -fno-omit-frame-pointer $(LEAF_DEFS) -I. test_dw_host_whitebox.c "$$TD/leaves.o" -lm -lpthread -o "$$TD/test_dw_host_asan"; \
-	  "$$TD/test_dw_host_asan"; \
-	  echo "[PASS] host-test ASan+UBSan clean"; \
-	else \
-	  echo "[INFO] local libasan not installed; run on a host with libasan for ASan+UBSan+LSan"; \
-	fi; \
-	if printf 'int main(void){return 0;}\n' | $(CC) -fsanitize=thread -x c - -o "$$TD/probe_tsan" 2>/dev/null; then \
-	  $(CC) $(CFLAGS_C11) -fsanitize=thread $(LEAF_DEFS) -I. test_dw_host_whitebox.c "$$TD/leaves.o" -lm -lpthread -o "$$TD/test_dw_host_tsan"; \
-	  "$$TD/test_dw_host_tsan"; \
-	  echo "[PASS] host-test TSan clean"; \
-	else \
-	  echo "[INFO] local libtsan not installed; run on a host with libtsan for TSan"; \
-	fi
+	cd ../../..; ALIEN="$(abspath $(ALIEN_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir lib tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln "$$TD/leaves.o"
 
 aln-test:
 	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir . test_dw_gpu_aln.aln

@@ -1,0 +1,96 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln -- Builds and runs dw_host_whitebox_cabi.aln against
+;;; ext/ml/dw_gpu/dw_arena_manifest.h and the leaf object of ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln.
+;;;
+;;;   dw_host_whitebox_test.aln LEAF_O         strict C11, ASan + UBSan and TSan builds with $CC (default cc) and $ALIEN
+;;;   dw_host_whitebox_test.aln --harness DIR [TARGET]
+;;;                                            only writes DIR/dw_whitebox_table.c and DIR/dw_whitebox_cabi.o, for
+;;;                                            m18_c9d_dw_arena_guards_fs_test.aln (default: this host's target)
+;;;
+;;; Run from the repository root (make -C ext/ml/dw_gpu host-test does).
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+
+;; Raises with msg unless ok holds.
+(def- chk! ((msg str) (ok bool)) -> bool (if ok t (error (cat "dw_host_whitebox_test: " msg))))
+
+;; C translation unit that hands the headers' static inline functions to the host program by index and holds main.
+(def- table-src () -> str
+  (string-join
+    (list "#include \"dw_arena_manifest.h\"" "typedef void (*dw_fn)(void);"
+          "C9D_PIN(DW_ERR_POISONED == 10);" "C9D_PIN(DW_ERR_CUDA == 11);" "C9D_PIN(DW_TYPE_U32 == 2u);"
+          "int dw_host_whitebox_main(void);" "dw_fn dw_test_fn(int i);" "dw_fn dw_test_fn(int i) {"
+          "    static const dw_fn fns[] = {(dw_fn)dw_compute_plan_inline, (dw_fn)dw_arena_plan_equal_inline,"
+          "        (dw_fn)dw_validate_dense_hint_i64, (dw_fn)dw_validate_dense_hint_u64, (dw_fn)dw_mask_valid_tail,"
+          "        (dw_fn)dw_validate_sort_flags, (dw_fn)dw_validate_join_dicts, (dw_fn)dw_validate_bf16_bits,"
+          "        (dw_fn)dw_validate_fp16_bits, (dw_fn)dw_validate_fp8_e4m3_bits, (dw_fn)dw_validate_scale_f32};"
+          "    return fns[i];" "}" "int main(void) { return dw_host_whitebox_main(); }" "")
+    "\n"))
+
+;; Writes the C table and the host program compiled for target into dir and returns both link inputs. The drain model calls
+;; Alien from plain pthreads, which on x86-64 Linux needs r15 as the thread context register instead of %gs.
+(def- harness! ((dir str) (target str)) -> (list str) (!fs !exec !try)
+  (let* ((tab (sh/path-join dir "dw_whitebox_table.c")) (obj (sh/path-join dir "dw_whitebox_cabi.o"))
+         (_w (write-file tab (table-src)))
+         (r (sh/exec-cmd (append (list (or (ch/find-tool "ALIEN" "build/alien" "alien") "build/alien") "--target" target "--lib")
+                                 (append (if (equal target "x86-64-linux") (list "--lib-tc=r15") nil)
+                                         (list "-O2" "--lib-dir" "lib" "--file" "tests/ml/ffi/cuda_leaves/dw_host_whitebox_cabi.aln"
+                                               "--out-obj" obj)))
+                         "")))
+    (chk! (cat "build dw_whitebox_cabi.o: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (list tab obj)))
+
+;; True when cc links a program with flag.
+(def- links? ((cc (list str)) (dir str) (flag str)) -> bool (!fs !exec)
+  (let ((src (sh/path-join dir "probe.c")))
+    (write-file src "int main(void) { return 0; }\n")
+    (fx= (at (sh/exec-cmd (append cc (list flag src "-o" (sh/path-join dir "probe"))) "") 0) 0)))
+
+;; Builds the inputs as strict C11 with extra flags, runs the program and requires its pass line. A clean run writes nothing
+;; to stderr, so any output there is a failure too, whatever the exit status of the sanitizer runtime.
+(def- run! ((cc (list str)) (dir str) (inputs (list str)) (extra (list str))) -> bool (!io !exec)
+  (let* ((bin (sh/path-join dir "dw_host_whitebox"))
+         (c (sh/exec-cmd (append cc (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pedantic" "-ffp-contract=off"
+                                                  "-DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES" "-Iext/ml/dw_gpu")
+                                            (append extra (append inputs (list "-lm" "-lpthread" "-o" bin)))))
+                         "")))
+    (chk! (cat "C build failed: " (at c 2)) (fx= (at c 0) 0))
+    (let ((r (sh/exec-cmd (list bin) "")))
+      (chk! (cat "run failed (exit " (str (at r 0)) "): " (at r 1) (at r 2))
+            (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] test_dw_host_whitebox") (equal (at r 2) "")))
+      (print (s/trim (at r 1)))
+      t)))
+
+;; One sanitizer build, or a [SKIP] line when cc cannot link its runtime.
+(def- sanitize! ((cc (list str)) (dir str) (inputs (list str)) (name str) (flags (list str))) -> bool (!io !fs !exec)
+  (if (links? cc dir (car flags))
+    (progn (run! cc dir inputs flags) (print (cat "[PASS] host-test " name " clean")))
+    (print (cat "[SKIP] host-test " name ": " (string-join cc " ") " cannot link its runtime")))
+  t)
+
+;; The C compiler argv from CC, flags included; an invalid or missing selection is an error.
+(def- compiler () -> (list str) (!fs-ro !exec !try)
+  (match (ch/resolve-cc-cmd "DW_WHITEBOX")
+    ((ch/CcOk cmd) cmd)
+    ((ch/CcMissing r) (error (cat "dw_host_whitebox_test: C compiler not found: " r)))
+    ((ch/CcErr msg) (error (cat "dw_host_whitebox_test: " msg)))))
+
+;; The three host-test builds.
+(def- host-test! ((leaf-o str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "dw_whitebox"
+    (lambda (dir)
+      (let ((cc (compiler)) (inputs (append (harness! dir (ch/host-target)) (list leaf-o))))
+        (run! cc dir inputs nil)
+        (sanitize! cc dir inputs "ASan+UBSan" (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+        (sanitize! cc dir inputs "TSan" (list "-fsanitize=thread"))
+        0))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx= (length args) 2) (equal (car args) "--harness")) (harness! (nth 1 args) (ch/host-target)) 0)
+      ((and (fx= (length args) 3) (equal (car args) "--harness")) (harness! (nth 1 args) (nth 2 args)) 0)
+      ((fx= (length args) 1) (host-test! (car args)))
+      (t (error "usage: dw_host_whitebox_test.aln LEAF_O | --harness DIR [TARGET]")))))

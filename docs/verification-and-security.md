@@ -4400,7 +4400,7 @@ the approved recovery process.
     `make -C ext/ml/dw_gpu all`; Init-only Lean 4 mathematical specification proofs audited directly
     from the elaborated Lean `Environment` over all compiled `.olean` modules: closed-form 256-byte static
     slab alignment and disjointness across `R0..R4`, executable 3-way C / Pure-Alien / Lean planner
-    differential parity via `diff_planner_check` + `test_dw_host_whitebox` + `test_dw_gpu_aln.aln`, Kleene
+    differential parity via `diff_planner_check` + `dw_host_whitebox_test.aln` + `test_dw_gpu_aln.aln`, Kleene
     3VL soundness, 32-tile-window decoupled-lookback state-transition prefix induction, join multiplicity
     and `LEFT_OUTER` `DW_NULL_ROW` validity laws, LSD radix stability composition and `UInt32`-bridged
     structural IEEE-754 float bijection, CSR offset disjointness, integer Cauchy-Schwarz PQ error bound,

@@ -875,7 +875,7 @@
       "  uint8_t blob[40]; memset(blob, 0, sizeof(blob)); memcpy(blob, \"\\177APTXZ1\\n\", 8);"
       "  *(uint32_t *)(blob + 8) = 1024u; *(uint32_t *)(blob + 12) = 0x12345678u; *(uint32_t *)(blob + 16) = 20u; blob[20] = 93u;"
       "  int64_t pplan[5]; assert(w10b_ptxz_plan_hdr(blob, 40, 40, 1, (uint8_t *)pplan, 40) == 0 && pplan[0] == 40 && pplan[1] == 1024 && pplan[4] > 0);"
-      "  assert(w10b_ptxz_plan_hdr(blob, 40, -1, 0, (uint8_t *)pplan, 40) == -1);"
+      "  assert(w10b_ptxz_plan_hdr(blob, 40, -1, 0, (uint8_t *)pplan, 40) == -1 && w10b_ptxz_plan_hdr(blob, 40, 39, 1, (uint8_t *)pplan, 40) == -1);"
       "  assert(w10b_ptxz_plan_hdr(blob, 21, 0, 1, (uint8_t *)pplan, 40) == -1);"
       "  blob[20] = 225u; assert(w10b_ptxz_plan_hdr(blob, 40, 40, 1, (uint8_t *)pplan, 40) == -1);"
       "  uint32_t idx[3][2] = {{0u, 40u}, {20u, 80u}, {99u, 80u}};"
@@ -1368,14 +1368,12 @@
                  t))))
          (_st (rt/rt-stop sess)))
     (check! (cat "Gate 4 CPU daemon failed: " (str run-res)) (eq (at run-res 0) 'ok))
-    (if (and (sh/file-p "ext/ml/test_rt_ptx_codec.c") (sh/file-p "tools/scripts/ptx/pack-ptx.aln"))
+    (if (and (sh/file-p "tests/ml/gpu/ptx_codec_cabi.aln") (sh/file-p "tools/scripts/ptx/pack-ptx.aln"))
       (let* ((ar (find-bin "build/alien-run" "alien-run"))
-             (psrc (sh/path-join dir "ptx_src"))
-             (corpus (sh/path-join dir "ptx_corpus"))
+             (psrc (sh/path-join dir "ptx_src")) (corpus (sh/path-join dir "ptx_corpus"))
              (ptx-leaf (sh/path-join dir "rt_ptx_codec_leaves.o"))
              (cbin (sh/path-join dir "test_rt_ptx_codec")) (st (sh/path-join dir "ptx_codec.stream"))
-             (rdyn (if (darwin-host?) nil (list "-rdynamic")))
-             (_m1 (sh/mkdir-p psrc))
+             (rdyn (if (darwin-host?) nil (list "-rdynamic"))) (_m1 (sh/mkdir-p psrc))
              (_w1 (if (sh/file-p "ext/ml/build/rt_cuda_recsys_v2_ptx.h")
                     (write-file (sh/path-join psrc "sample_ptx.h")
                                 (read-file "ext/ml/build/rt_cuda_recsys_v2_ptx.h"))
@@ -1393,10 +1391,12 @@
                                     "--src" psrc "--out" (sh/path-join dir "ptx_ov")
                                     "--pre" pre-i "--min-bytes" "1024" "--emit-corpus" corpus "--quiet") ""))
              (_cp (check! (cat "pack-ptx --emit-corpus failed: " (at rp 2)) (fx= (at rp 0) 0)))
+             (rh (sh/exec-env (list (cons "ALIEN" (find-bin "build/alien" "alien"))) (list ar "--lib-dir" "lib" "tests/ml/gpu/m15_ptx_diet_test.aln" "--codec-harness" dir) ""))
+             (_ch (check! (cat "codec host program build failed: " (at rh 1) (at rh 2)) (fx= (at rh 0) 0)))
              (rb (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror")
                                       (append rdyn (list "-Iext/ml" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES"
-                                                         "ext/ml/test_rt_ptx_codec.c" ptx-leaf w10b-a
-                                                         "-o" cbin "-pthread" "-ldl"))) ""))
+                                                         (sh/path-join dir "ptx_codec_table.c") (sh/path-join dir "ptx_codec_cabi.o") ptx-leaf w10b-a
+                                                         "-o" cbin "-pthread" "-ldl" "-lm"))) ""))
              (_cb (check! (cat "test_rt_ptx_codec build failed: " (at rb 2)) (fx= (at rb 0) 0)))
              (rs (sh/exec-cmd (list ar "--lib-dir" "lib" "tests/ml/gpu/m15_ptx_diet_test.aln" "--emit-stream" corpus st) ""))
              (_cs (check! (cat "codec stream emit failed: " (at rs 1) (at rs 2)) (fx= (at rs 0) 0)))
@@ -1405,7 +1405,7 @@
                 (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] test_rt_ptx_codec")))
         (print "[PASS] Gate 4: standalone --backend cpu daemon + PTX unpack test_rt_ptx_codec verified + 0 leaks"))
       (progn
-        (print "[SKIP] Gate 4 PTX unpack: ext/ml/test_rt_ptx_codec.c or tools/scripts/ptx/pack-ptx.aln missing")
+        (print "[SKIP] Gate 4 PTX unpack: tests/ml/gpu/ptx_codec_cabi.aln or tools/scripts/ptx/pack-ptx.aln missing")
         (print "[PASS] Gate 4: standalone --backend cpu daemon verified + 0 leaks (PTX unpack skipped)")))
     t))
 
