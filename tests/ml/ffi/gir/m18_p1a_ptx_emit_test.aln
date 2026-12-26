@@ -3,7 +3,7 @@
 ;;; Pure-Alien GIR -> PTX overlays (8 overlays, 11 retired headers, 112 kernels).
 ;;;
 ;;; Verifies every emitted PTX module against lib/ml/ptx_mods/ptx_verify_isa.aln,
-;;; lib/ml/ptx_mods/ptx_verify_o2.aln, and lib/ptx_emit_cabi_verify.aln, checking exact
+;;; lib/ml/ptx_mods/ptx_verify_o2.aln, and lib/ptx_mods/ptx_emit_cabi_verify.aln, checking exact
 ;;; .version/.target, exact kernel names, exact parameter type lists, zero
 ;;; .local storage, and zero PTX strings remaining in all 11 retired headers.
 

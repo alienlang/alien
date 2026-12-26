@@ -1,6 +1,6 @@
 ;;; ext/ml/moe/moe_ptx_sm80_gemv_shared.aln -- Pure-Alien (--caps none) B=1 Streaming Warp-GEMV & Quant Shared-Expert TC kernels.
 ;;;
-;;; Emits 6 sm_80/sm_90a zero-spill kernels via lib/ptx_emit_cabi.aln (zero raw PTX strings):
+;;; Emits 6 sm_80/sm_90a zero-spill kernels via lib/ptx_mods/ptx_emit_cabi.aln (zero raw PTX strings):
 ;;;   1. amoe_sm80_gemv_b1_gate_up_kernel    2. amoe_sm80_gemv_b1_down_kernel
 ;;;   3. amoe_shared_gate_up_tc_bm16_kernel  4. amoe_shared_gate_up_tc_bm64_kernel
 ;;;   5. amoe_shared_down_tc_bm16_kernel     6. amoe_shared_down_tc_bm64_kernel

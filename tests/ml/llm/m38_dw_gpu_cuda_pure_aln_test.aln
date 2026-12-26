@@ -2,7 +2,7 @@
 ;;;
 ;;; Verifies:
 ;;;   1. Zero .cu/.cuh files under ext/ml/dw_gpu/ (with find exit-status preflight), zero nvcc/libcudart in Makefile.
-;;;   2. All 16 PTX emitter modules (lib/dw_gpu_engine_ptx_*.aln) pass --caps none --check-only.
+;;;   2. All 16 PTX emitter modules (lib/ptx_dw_mods/dw_gpu_engine_ptx_*.aln) pass --caps none --check-only.
 ;;;   3. All 38 kernels compile under ptxas -O3 --verbose on sm_80 & sm_90a (76/76 builds, 0 stack, 0 spill, 0 warnings)
 ;;;      with O(N) case-insensitive parser + negative tests.
 ;;;   4. Exact 46 dw_* C-ABI v1 exports, DF_1_NODELETE, zero libcudart (with nm/readelf exit-status preflight).
@@ -486,7 +486,7 @@
     (let ((chunk (cat "\"" (rep-str "ld.param.u64 %rd1, [p_a];\\n  cvt.u64.u32 %rd2, %r1;\\n  call (%r0), fn, (%rd1);\\n" 14 "") "\" ")))
       (build-overcap-ptx (fx+ i 1) (cat acc chunk)))))
 
-;; Verifies check-pure-aln-gpu rejects an over-cap (> 16 KiB) lib/dw_gpu_engine_ptx_*.aln fixture.
+;; Verifies check-pure-aln-gpu rejects an over-cap (> 16 KiB) lib/ptx_dw_mods/dw_gpu_engine_ptx_*.aln fixture.
 (def- verify-lib-ptx-cap-gate ((dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((run-p (resolve-tool "ALIEN_RUN" (list "build/alien-run" "./build/alien-run" "alien-run")))
          (rdir (sh/path-join dir "cap_root"))
@@ -516,14 +516,14 @@
   (check! "zero nvcc in ext/ml/dw_gpu/Makefile" (not (has? mk "nvcc")))
   (check! "zero libcudart in ext/ml/dw_gpu/Makefile" (not (has? mk "lcudart")))
   (check-caps-none alien
-    (list "lib/dw_gpu_engine_ptx_core.aln" "lib/dw_gpu_engine_ptx_filter.aln"
-          "lib/dw_gpu_engine_ptx_filter_lb.aln" "lib/dw_gpu_engine_ptx_sort_prep.aln"
-          "lib/dw_gpu_engine_ptx_sort_radix.aln" "lib/dw_gpu_engine_ptx_join.aln"
-          "lib/dw_gpu_engine_ptx_join_b.aln" "lib/dw_gpu_engine_ptx_agg_a.aln"
-          "lib/dw_gpu_engine_ptx_agg_q6.aln" "lib/dw_gpu_engine_ptx_q6.aln"
-          "lib/dw_gpu_engine_ptx_vec_score.aln" "lib/dw_gpu_engine_ptx_vec_merge.aln"
-          "lib/dw_gpu_engine_ptx_ivf.aln" "lib/dw_gpu_engine_ptx_graph.aln"
-          "lib/dw_gpu_engine_ptx_graph_b.aln" "lib/dw_gpu_engine_ptx_all.aln"))
+    (list "lib/ptx_dw_mods/dw_gpu_engine_ptx_core.aln" "lib/ptx_dw_mods/dw_gpu_engine_ptx_filter.aln"
+          "lib/ptx_dw_mods/dw_gpu_engine_ptx_filter_lb.aln" "lib/ptx_dw_mods/dw_gpu_engine_ptx_sort_prep.aln"
+          "lib/ptx_dw_mods/dw_gpu_engine_ptx_sort_radix.aln" "lib/ptx_dw_mods/dw_gpu_engine_ptx_join.aln"
+          "lib/ptx_dw_mods/dw_gpu_engine_ptx_join_b.aln" "lib/ptx_dw_mods/dw_gpu_engine_ptx_agg_a.aln"
+          "lib/ptx_dw_mods/dw_gpu_engine_ptx_agg_q6.aln" "lib/ptx_dw_mods/dw_gpu_engine_ptx_q6.aln"
+          "lib/ptx_dw_mods/dw_gpu_engine_ptx_vec_score.aln" "lib/ptx_dw_mods/dw_gpu_engine_ptx_vec_merge.aln"
+          "lib/ptx_dw_mods/dw_gpu_engine_ptx_ivf.aln" "lib/ptx_dw_mods/dw_gpu_engine_ptx_graph.aln"
+          "lib/ptx_dw_mods/dw_gpu_engine_ptx_graph_b.aln" "lib/ptx_dw_mods/dw_gpu_engine_ptx_all.aln"))
   (sh/with-temp-dir "m38_dw_gpu_"
     (lambda (dir)
       ;; Compile GPU-only test harnesses to .o on GPU-free CI so they never rot silently.

@@ -2,7 +2,7 @@
 ;;;
 ;;; 100% pure (--caps none, zero effects, zero !dyn, zero raw PTX strings). Emits one PTX 8.5 /
 ;;; sm_90a module containing all 9 Hopper Batch 2 W8A16 & RMSNorm kernels via
-;;; lib/ptx_emit_cabi.aln (zero .local, zero bra.uni):
+;;; lib/ptx_mods/ptx_emit_cabi.aln (zero .local, zero bra.uni):
 ;;;   * k_h100_w8a16_gemv_smallm_bf16_m1 / _m2 (128T, 4 warps/CTA, 128-bit LDG + scalar fallback)
 ;;;   * k_h100_w8a16_tc_gemm_bf16_bm1 / _bm2   (128T, 4-way K-split BN=16 MMA m16n8k16 + sm_red)
 ;;;   * k_h100_w8a16_dequant_bf16              (256T, 64-bit indexed LDG.64 -> STG.128)

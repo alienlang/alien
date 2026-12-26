@@ -18,6 +18,7 @@
 
 (import json :as j)
 (import sh :as sh)
+(import devtools.mod_path :as mp)
 (import audio_gpu_ptx_bundle :as pbdl)
 
 (def- sha256-file ((p str)) -> str (!exec)
@@ -42,7 +43,8 @@
   (if (null files) fails
     (let* ((p (car files))
            (disk (sha256-file p))
-           (got (j/get-str src-map p ""))
+           (key (mp/flat-path p))
+           (got (j/get-str src-map key ""))
            (bad (if (and (is-sha256-hex-p disk 0) (equal disk got)) 0
                   (progn (print-err (cat "FAIL: source_sha256 mismatch for " p " (disk=" disk ", json=" got ")")) 1))))
       (verify-source-hashes src-map (cdr files) (fx+ fails bad)))))
@@ -160,13 +162,13 @@
              "ext/ml/audio_gpu/audio_pipeline.aln"
              "ext/ml/audio_gpu/audio_planner.aln"
              "ext/ml/audio_gpu/audio_ptx_mod.aln"
-             "lib/audio_gpu_ptx_bundle.aln"
-             "lib/audio_gpu_ptx_decode_gemv.aln"
-             "lib/audio_gpu_ptx_fa2_sm80.aln"
-             "lib/audio_gpu_ptx_fa3_sm90a.aln"
-             "lib/audio_gpu_ptx_flash_decode.aln"
-             "lib/audio_gpu_ptx_logits_beam.aln"
-             "lib/audio_gpu_ptx_mel_conv.aln"))
+             "lib/ptx_models_mods/audio_gpu_ptx_bundle.aln"
+             "lib/ptx_models_mods/audio_gpu_ptx_decode_gemv.aln"
+             "lib/ptx_models_mods/audio_gpu_ptx_fa2_sm80.aln"
+             "lib/ptx_models_mods/audio_gpu_ptx_fa3_sm90a.aln"
+             "lib/ptx_models_mods/audio_gpu_ptx_flash_decode.aln"
+             "lib/ptx_models_mods/audio_gpu_ptx_logits_beam.aln"
+             "lib/ptx_models_mods/audio_gpu_ptx_mel_conv.aln"))
          (ref-path (sh/getenv-or "AG_REF_CU_SPEC" "../ref_cu_spec/certified_h100_sm90a.json"))
          (ref-want "ae4d439ad797d3ef1a0710d0a077819b1423dff4b21aea467a73ad80b6abf21b")
          (ref-got (sha256-file ref-path))

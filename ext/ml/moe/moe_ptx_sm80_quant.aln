@@ -1,7 +1,7 @@
 ;;; ext/ml/moe/moe_ptx_sm80_quant.aln -- Pure-Alien (--caps none) sm_80 Quantized MoE Tensor Core Grouped-GEMM kernels.
 ;;;
 ;;; Emits all 21 compile-time specialized sm_80/sm_90a Quantized Gate+Up (12) and Down (9) kernels
-;;; via lib/ptx_emit_cabi.aln (2-stage cp.async.cg, register-direct W4T/E4M3 decode, ldmatrix.x4,
+;;; via lib/ptx_mods/ptx_emit_cabi.aln (2-stage cp.async.cg, register-direct W4T/E4M3 decode, ldmatrix.x4,
 ;;; mma.sync.aligned.m16n8k16, Split-K, and block-128 FP8 quant; zero raw PTX strings, zero .local).
 
 (module moe_ptx_sm80_quant

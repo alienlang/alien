@@ -2,7 +2,7 @@
 ;;;
 ;;; 100% pure (--caps none, zero !dyn, zero raw PTX strings, zero .local, zero bra.uni).
 ;;; Lowers both zero-spill 3-WG warp-specialized 4-stage TMA + WGMMA m64n256 Hopper kernels
-;;; through lib/ptx_emit_cabi.aln (Oracle 2 ISA verified via verify-cabi-ptx-isa):
+;;; through lib/ptx_mods/ptx_emit_cabi.aln (Oracle 2 ISA verified via verify-cabi-ptx-isa):
 ;;;   * alien_hopper_ggemm_bf16_c1 (BF16 K=64/stage, 4x m64n256k16, 230,400 B SMEM)
 ;;;   * alien_hopper_ggemm_fp8_c1  (FP8 E4M3 K=128/stage, 4x m64n256k32, 230,400 B SMEM)
 

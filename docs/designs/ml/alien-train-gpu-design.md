@@ -4,7 +4,7 @@ Status: Approved (v9, unanimous 3-way adversarial design review, all APPROVE 0C/
 
 ## 1. Mission, Scope, Prior Art, and Non-Goals
 
-AlienTrain-GPU is a standalone single-binary, zero-Python GPU Transformer pre-training and LoRA/GRPO post-training engine in compiled Pure Alien (`ext/ml/train/*.aln`), linked in-process with Pure-Alien PTX 7.8/8.5 kernels (`lib/train_ptx_*.aln`) and the Pure-Alien CUDA Driver host backend (`ext/ml/train/at_*.aln`, `ext/ml/train/alien_train_cuda.h`, reusing `ext/ml/hopper/h100_cu_driver.c` at `+0` C LOC).
+AlienTrain-GPU is a standalone single-binary, zero-Python GPU Transformer pre-training and LoRA/GRPO post-training engine in compiled Pure Alien (`ext/ml/train/*.aln`), linked in-process with Pure-Alien PTX 7.8/8.5 kernels (`lib/ptx_models_mods/train_ptx_*.aln`) and the Pure-Alien CUDA Driver host backend (`ext/ml/train/at_*.aln`, `ext/ml/train/alien_train_cuda.h`, reusing `ext/ml/hopper/h100_cu_driver.c` at `+0` C LOC).
 
 - **Relationship to existing `ext/ml/` code:** `ext/ml/` headers (`rt_cuda_pretrain.h`, `rt_cuda_lora.h`, `rt_cuda_rl.h`, `rt_cuda_optim.h`, `rt_cuda_flash_bwd_v2.h`) are PTX/verb extensions of the monolithic `alien_ml_rt.c` runtime.
   - Like [`AlienServe`](../../ml-serve.md) (`ext/ml/serve/`) and [`AlienEmbed`](../../ml-embed.md) (`ext/ml/embed/`), AlienTrain-GPU is a self-contained engine under `ext/ml/train/` (reusing the `sm_80`/`sm_90a` FlashAttention-2 backward MMA/SMEM tiling of `rt_cuda_flash_bwd_v2.h` and `rt_cuda_flash_attn.h`, `ptxas -v` `0` spills) with zero dependency on `alien_ml_rt.c` and zero `src/` or `lib/` edits.
@@ -28,8 +28,8 @@ AlienTrain-GPU is a standalone single-binary, zero-Python GPU Transformer pre-tr
     1. `at_ffi_window_acquire(h) -> int64_t` returns `lease_token > 0`, failing closed with `AT_ERR_INVALID_ARG` if already leased, busy, pending probe, or poisoned; while leased, `at_ffi_destroy` and concurrent `acquire` fail closed.
     2. `at_ffi_window_buf_ptr(h, lease_token, field_id) -> c-ptr` (returns `NULL` unless `lease_token == active_lease_token`) and `at_ffi_window_buf_cap(h, field_id) -> i64`; the caller writes little-endian bytes via `ffi-write-bytes`/`ffi-memcpy` bounded by `cap`.
     3. `at_ffi_commit_window(h, lease_token, num_tokens, lr, sync_after)` (requires `lease_token == active_lease_token` and `num_tokens == K * M`) forwards `host_win_*` to `at_engine_step_*`, which drains `ev_slot_free[s]` and copies every microbatch into `PinnedIn[s]` strictly BEFORE releasing the lease; or `at_ffi_window_abort(h, lease_token)`. No `c-ptr` may be retained past commit/abort.
-- **Layer 2: Pure-Alien PTX 7.8/8.5 & host driver engine (`lib/train_ptx_*.aln`, `ext/ml/train/at_*.aln`):** Wave 3E (`P2-W9`) retired all `7` `.cu`/`.cuh` files (`-8,087` CUDA LOC; zero `nvcc`, zero `libcudart`; Section 13).
-  - All `57` kernels (`39` `sm_80` PTX 7.8 + `18` `sm_90a` PTX 8.5, `96/96` `ptxas -O3` at `0` stack / `0` spills) come from `8` pure `--caps none` modules in `lib/train_ptx_*.aln`, driven by host modules `ext/ml/train/at_{cuda_ffi,state,gemm,step_setup,step,ops,engine}.aln` linked with `at_arena_leaves.o` and `ext/ml/hopper/h100_cu_driver.c` (`-DALIEN_H100_DRV_ONLY`, `+0` C LOC) under `at_exports.map` (`DF_1_NODELETE`, exact `32` `at_*` C-ABI v2 exports).
+- **Layer 2: Pure-Alien PTX 7.8/8.5 & host driver engine (`lib/ptx_models_mods/train_ptx_*.aln`, `ext/ml/train/at_*.aln`):** Wave 3E (`P2-W9`) retired all `7` `.cu`/`.cuh` files (`-8,087` CUDA LOC; zero `nvcc`, zero `libcudart`; Section 13).
+  - All `57` kernels (`39` `sm_80` PTX 7.8 + `18` `sm_90a` PTX 8.5, `96/96` `ptxas -O3` at `0` stack / `0` spills) come from `8` pure `--caps none` modules in `lib/ptx_models_mods/train_ptx_*.aln`, driven by host modules `ext/ml/train/at_{cuda_ffi,state,gemm,step_setup,step,ops,engine}.aln` linked with `at_arena_leaves.o` and `ext/ml/hopper/h100_cu_driver.c` (`-DALIEN_H100_DRV_ONLY`, `+0` C LOC) under `at_exports.map` (`DF_1_NODELETE`, exact `32` `at_*` C-ABI v2 exports).
 
 ## 3. Exact Forward and Backward Mathematical Specification
 
@@ -248,7 +248,7 @@ All four gates passed on the sealed final binary (`ext/ml/train/alien-train-stri
 
 ## 11. Wave 2: Hopper (`sm_90a`) Native WGMMA FlashAttention-3 & Dual-Architecture Certification
 
-Hopper (`sm_90a`) FlashAttention-3 forward/backward kernels (Pure-Alien `lib/train_ptx_fa3_sm90.aln`) with bit-identical A100 (`sm_80`) isolation and exact 3-way Lean 4 / Pure-Alien / C slab parity:
+Hopper (`sm_90a`) FlashAttention-3 forward/backward kernels (Pure-Alien `lib/ptx_models_mods/train_ptx_fa3_sm90.aln`) with bit-identical A100 (`sm_80`) isolation and exact 3-way Lean 4 / Pure-Alien / C slab parity:
 
 - **Kernels (`92/92` kernel-arch builds at `0` stack / `0` spills):** six `sm_90a` entry points (`k_fa3_fwd_d64_sm90`, `k_fa3_fwd_d128_sm90`, `k_fa3_bwd_dkv_dq_d64_sm90`, `k_fa3_bwd_dkv_dq_d128_sm90`, `k_fa3_bwd_dkv_d64_sm90`, `k_fa3_bwd_dkv_d128_sm90`) plus cubin feature probe `k_fa3_sm90a_probe`, guarded by `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900) && defined(__CUDA_ARCH_FEAT_SM90_ALL)`.
   - Native `HGMMA.64x64x16.F32.BF16` (`D=64`, `2` CTA/SM) and full-width `HGMMA.64x128x16.F32.BF16` (`D=128` forward `P @ V` and backward `dV`/`dK` via `SWIZZLE_128B` half-tile `LBO`), PTX ISA 8.x `.pred` `scale-d` operands.
@@ -276,7 +276,7 @@ Hopper (`sm_90a`) FlashAttention-3 forward/backward kernels (Pure-Alien `lib/tra
 
 ## 12. Wave 3: Hopper (`sm_90a`) Native FP8 (`E4M3` / `E5M2`) Training Certification
 
-Native Hopper dynamic per-tensor FP8 training (`E4M3` forward, `E5M2 x E4M3` backward `dgrad`/`wgrad`; Pure-Alien `lib/train_ptx_fp8.aln`, `AT_ABI_VERSION = 2`, `--fp8 1`) with zero A100 or BF16 regressions (`sz == 0` for all 4 FP8 regions when `use_fp8 == 0`; fail-closed `AT_ERR_UNSUPPORTED` when `sm_arch != 90`):
+Native Hopper dynamic per-tensor FP8 training (`E4M3` forward, `E5M2 x E4M3` backward `dgrad`/`wgrad`; Pure-Alien `lib/ptx_models_mods/train_ptx_fp8.aln`, `AT_ABI_VERSION = 2`, `--fp8 1`) with zero A100 or BF16 regressions (`sz == 0` for all 4 FP8 regions when `use_fp8 == 0`; fail-closed `AT_ERR_UNSUPPORTED` when `sm_arch != 90`):
 
 - **Architecture & proofs (`114/114` kernel-arch builds at `0` stack / `0` spills; `77/77` Lean 4 theorems; `105/105` Pure-Alien checks):** four monotonically carved 256B-aligned FP8 regions (`off_w_fp8`, `off_w_fp8_t`, `off_fp8_scales`, `off_fp8_work`) proven pairwise disjoint and byte-exact 3-way.
   - Parity spans Lean 4 (`bench/verify/train/TrainArenaProofs.lean`, `diff_planner_check.lean` `calcSlabFp8Tail` kernel `rfl`), Pure-Alien (`ext/ml/train/train_planner.aln`, `test_pure_aln.aln`), and live C (`bench/ml/train/gate_a_parity.py`).
@@ -293,7 +293,7 @@ Native Hopper dynamic per-tensor FP8 training (`E4M3` forward, `E5M2 x E4M3` bac
 
 Retired all `7` `.cu`/`.cuh` files (`-8,087` CUDA LOC; `0` remain in `ext/ml/train/`), eliminating `nvcc` and `libcudart` while preserving the exact `32` C-ABI v2 exports (`alien_train_cuda.h`, `at_exports.map`, `DF_1_NODELETE`), `at_arena_leaves.o` 3-way slab parity, and `ext/ml/hopper/h100_cu_driver.c` at `+0` C LOC:
 
-- **PTX modules (`lib/train_ptx_*.aln`, `8/8` `--caps none`):** `train_ptx_core.aln` (9 kernels), `train_ptx_norm.aln` (13), `train_ptx_loss_opt.aln` (8), `train_ptx_fa2_fwd.aln` (2), `train_ptx_fa2_bwd.aln` (7), `train_ptx_fp8.aln` (11 `sm_90a` FP8), `train_ptx_fa3_sm90.aln` (7 `sm_90a` WGMMA FA3 + probe), `train_ptx_all.aln`; `96/96` `ptxas -O3` at `0` stack / `0` spills.
+- **PTX modules (`lib/ptx_models_mods/train_ptx_*.aln`, `8/8` `--caps none`):** `train_ptx_core.aln` (9 kernels), `train_ptx_norm.aln` (13), `train_ptx_loss_opt.aln` (8), `train_ptx_fa2_fwd.aln` (2), `train_ptx_fa2_bwd.aln` (7), `train_ptx_fp8.aln` (11 `sm_90a` FP8), `train_ptx_fa3_sm90.aln` (7 `sm_90a` WGMMA FA3 + probe), `train_ptx_all.aln`; `96/96` `ptxas -O3` at `0` stack / `0` spills.
 - **GPU-free & host verification (`tests/ml/llm/m37_train_cuda_pure_aln_test.aln`, `make test-ml-train`, `make -C ext/ml/train test-host spill-gate`):** `0` `.cu`/`.cuh`, `0` `nvcc`/`libcudart`; stock `$(CUDA_LIB)/stubs` link with empty default `CUDA_RPATH_FLAGS` (zero `DT_RPATH`/`DT_RUNPATH` on `libalien_train_cuda.so`;
   - `make smoke`/`sanitize` pass `LD_LIBRARY_PATH=$(CUDA_LIB)`; direct users on hosts where `$(CUDA_LIB)` is not in `ldconfig` set `LD_LIBRARY_PATH=<CUDA_LIB>` or build with `CUDA_RPATH_FLAGS=-Wl,-rpath,<CUDA_LIB>`).
   - `96/96` 0-stack/0-spill/0-warning (O(N) case-insensitive parser with non-digit boundary + mixed-case negative tests matching `Makefile`), exact `32` `at_*` exports, `DF_1_NODELETE`.
