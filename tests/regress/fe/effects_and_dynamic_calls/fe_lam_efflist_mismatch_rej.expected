@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in main: requires !fs-ro not in (!io)
