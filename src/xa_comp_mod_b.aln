@@ -2901,7 +2901,7 @@
   (cond
     ((null attrs) t)
     ((and (pairp (car attrs))
-          (or (equal (car attrs) '("mv-exact" t))
+          (or (equal (str (car (car attrs))) "mv-exact")
               (and (equal (str (car (car attrs))) "bmask") (pairp (cdr (car attrs))) (numberp (nth 1 (car attrs))))))
      (xa-air-m4b-inline-call-attrs-ok-p (cdr attrs)))
     (t nil)))

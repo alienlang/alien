@@ -1245,7 +1245,7 @@
            (xa-air-opt-h-mv-visit-blks blocks (fx+ b 1) nb valtbl fm nrets nacc)))
         (t (xa-air-opt-h-mkbs nrets nil nil))))))
 ;; Seeds GFP map with `'top` per slot for every local multi-value function lacking `dynamic-ret`.
-(def- xa-air-opt-h-mv-init (funcs (acc !map)) -> !map
+(def xa-air-opt-h-mv-init (funcs (acc !map)) -> !map
   (if (null funcs) acc
     (let* ((fn (car funcs)) (nrets (xa-list-len (xa-air-fn-rets fn))))
       (xa-air-opt-h-mv-init (cdr funcs)
@@ -1271,67 +1271,43 @@
     (let ((cs (xa-air-opt-h-mv-clean-slots (get m (car ks)) nil nil)))
       (xa-air-opt-h-mv-prune (cdr ks) m (if (null cs) acc (put acc (car ks) cs))))))
 ;; Bounded GFP (<=8 sweeps) computing verified per-slot return facts for local multi-value functions.
-(def- xa-air-opt-h-mv-fp (funcs prev (iter i64))
-  (if (fx>= iter 8) nil
+(def xa-air-opt-h-mv-fp (funcs prev (iter i64))
+  (if (fx>= iter 8) (map)
     (let ((r (xa-air-opt-h-mv-iter funcs (map) nil prev)))
       (if (not (cdr r))
-        (let ((p (xa-air-opt-h-mv-prune (map-keys (car r)) (car r) (map)))) (if (fx> (map-len p) 0) p nil))
+        (xa-air-opt-h-mv-prune (map-keys (car r)) (car r) (map))
         (xa-air-opt-h-mv-fp funcs (car r) (fx+ iter 1))))))
 ;; Attaches `-O2` multi-value return-slot facts onto `literals` under key `'mv-fix-m` when `loop-opt` fns exist.
 (def xa-air-opt-h-mv-attach-literals (literals funcs)
   (if (not (xa-air-opt-par-any-loop-opt-p funcs)) literals
-    (let ((init (xa-air-opt-h-mv-init funcs (map))))
-      (if (fx= (map-len init) 0) literals
-        (let ((mv-m (xa-air-opt-h-mv-fp funcs init 0)))
-          (if (null mv-m) literals (put (if (null literals) (map) literals) 'mv-fix-m mv-m)))))))
-;; True when `insts[i..n)` contains a direct multi-value `call` targeting a callee in `mv-m`.
-(def- xa-air-opt-h-mv-insts-has-call-p ((insts vec) (i i64) (n i64) mv-m)
-  (if (fx>= i n) nil
-    (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins))
-           (opstr (if (stringp op) op (str op))) (dsts (xa-air-inst-dsts ins)) (args (xa-air-inst-args ins)))
-      (if (and (equal opstr "call") (pairp dsts) (pairp (cdr dsts)) (pairp args)
-               (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-               (not (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "ret-guard"))
-               (has mv-m (str (xa-air-v-op-arg1 (car args)))))
-        t
-        (xa-air-opt-h-mv-insts-has-call-p insts (fx+ i 1) n mv-m)))))
-;; True when any block in `blocks[b..nb)` calls a multi-value callee in `mv-m`.
-(def- xa-air-opt-h-mv-blks-has-call-p ((blocks vec) (b i64) (nb i64) mv-m)
-  (if (fx>= b nb) nil
-    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
-      (if (xa-air-opt-h-mv-insts-has-call-p insts 0 (vec-len insts) mv-m) t
-        (xa-air-opt-h-mv-blks-has-call-p blocks (fx+ b 1) nb mv-m)))))
-;; Applies multi-value return-slot fact narrowing to every `loop-opt` caller in `funcs` with a call into `mv-m`.
+    (let ((mv-m (xa-air-opt-h-fn-slot-fix-build funcs)))
+      (if (fx= (map-len mv-m) 0) literals (put (if (null literals) (map) literals) 'mv-fix-m mv-m)))))
+;; Marks the multi-value calls into `mv-m` of every function in `funcs` and narrows `loop-opt` callers with their facts.
 (def- xa-air-opt-h-mv-stamp-loop (funcs orig mv-m acc chg)
   (if (null funcs) (if chg (reverse acc) orig)
-    (let* ((fn (car funcs)) (blks (xa-air-fn-blocks fn))
-           (hit (and (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "loop-opt")
-                     (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "h-final"))
-                     (xa-air-opt-h-mv-blks-has-call-p blks 0 (vec-len blks) mv-m))))
-      (if (not hit) (xa-air-opt-h-mv-stamp-loop (cdr funcs) orig mv-m (cons fn acc) chg)
-        (let* ((pt (xa-air-opt-h-passthru-core blks))
-               (fr (xa-air-opt-h-facts-with-rpo-mv (car pt) (xa-air-fn-blkidx fn) mv-m))
-               (fchg (or (cdr pt) (nth 1 fr))) (nfn (if fchg (xa-air-opt-rebuild-fn fn (nth 0 fr)) fn)))
-          (xa-air-opt-h-mv-stamp-loop (cdr funcs) orig mv-m (cons nfn acc) (or chg fchg)))))))
-;; Runs intra-function AIR-H fact narrowing on multi-value candidate callees in `init` so `h.fx.*` results.
-(def- xa-air-opt-h-mv-prefact-loop (funcs orig init acc chg)
+    (let* ((fn (car funcs)) (blks (xa-air-fn-blocks fn)) (at (xa-air-fn-attrs fn))
+           (nblks (if (xa-air-v-has-attr-p at "h-final") blks (xa-air-opt-h-mv-mark-blks blks 0 (vec-len blks) mv-m))))
+      (if (eq nblks blks) (xa-air-opt-h-mv-stamp-loop (cdr funcs) orig mv-m (cons fn acc) chg)
+        (let ((fb (if (xa-air-opt-licm-tag-p at "loop-opt")
+                    (nth 0 (xa-air-opt-h-facts-with-rpo-mv (car (xa-air-opt-h-passthru-core nblks)) (xa-air-fn-blkidx fn) mv-m))
+                    nblks)))
+          (xa-air-opt-h-mv-stamp-loop (cdr funcs) orig mv-m (cons (xa-air-opt-rebuild-fn fn fb) acc) t))))))
+;; Runs intra-function AIR-H fact narrowing on multi-value `loop-opt` callees so `h.fx.*` results.
+(def- xa-air-opt-h-mv-prefact-loop (funcs orig acc chg)
   (if (null funcs) (if chg (reverse acc) orig)
     (let* ((fn (car funcs))
-           (hit (and (has init (xa-air-fn-name fn)) (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "loop-opt")
+           (hit (and (pairp (cdr (xa-air-fn-rets fn))) (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "loop-opt")
                      (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "h-final")))))
-      (if (not hit) (xa-air-opt-h-mv-prefact-loop (cdr funcs) orig init (cons fn acc) chg)
+      (if (not hit) (xa-air-opt-h-mv-prefact-loop (cdr funcs) orig (cons fn acc) chg)
         (let* ((pt (xa-air-opt-h-passthru-core (xa-air-fn-blocks fn)))
                (fr (xa-air-opt-h-facts-with-rpo-mv (car pt) (xa-air-fn-blkidx fn) nil))
                (fchg (or (cdr pt) (nth 1 fr))) (nfn (if fchg (xa-air-opt-rebuild-fn fn (nth 0 fr)) fn)))
-          (xa-air-opt-h-mv-prefact-loop (cdr funcs) orig init (cons nfn acc) (or chg fchg)))))))
-;; Module-level `-O2` multi-value return-slot fact propagation for native pipelines.
+          (xa-air-opt-h-mv-prefact-loop (cdr funcs) orig (cons nfn acc) (or chg fchg)))))))
+;; Module-level multi-value return-slot fact propagation for native and Wasm pipelines at `-O1`, `-Os` and `-O2` (`loop-opt`
+;; functions are also narrowed first).
 (def- xa-air-opt-h-mv-stamp-fns (funcs)
-  (if (not (xa-air-opt-par-any-loop-opt-p funcs)) funcs
-    (let ((init (xa-air-opt-h-mv-init funcs (map))))
-      (if (fx= (map-len init) 0) funcs
-        (let* ((funcs1 (xa-air-opt-h-mv-prefact-loop funcs funcs init nil nil))
-               (mv-m (xa-air-opt-h-mv-fp funcs1 init 0)))
-          (if (null mv-m) funcs1 (xa-air-opt-h-mv-stamp-loop funcs1 funcs1 mv-m nil nil)))))))
+  (let* ((funcs1 (xa-air-opt-h-mv-prefact-loop funcs funcs nil nil)) (mv-m (xa-air-opt-h-fn-slot-fix-build funcs1)))
+    (if (fx= (map-len mv-m) 0) funcs1 (xa-air-opt-h-mv-stamp-loop funcs1 funcs1 mv-m nil nil))))
 ;; Extracts the module multi-value return-slot fact map for `fn` when `fn` carries `loop-opt`, else nil.
 (def xa-air-opt-h-mv-map-of (fn literals)
   (if (and (not (null literals)) (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "loop-opt")) (get literals 'mv-fix-m)
@@ -2109,11 +2085,10 @@
            (fchg (and (not (null r)) (cdr r)))
            (nfn (if fchg (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)) fn)))
       (xa-air-opt-h-stamp-f0-fns (cdr funcs) orig f0m (cons nfn acc) (or chg fchg)))))
-;; Runs `-O2` multi-value return-slot fact stamping and exact `+0.0` `f64` data tagging with zero `-O1` allocation.
+;; Runs multi-value return-slot fact stamping, and exact `+0.0` `f64` data tagging of `loop-opt` functions.
 (def xa-air-opt-h-mv-stamp-fns-dk (funcs data-kinds)
-  (if (not (xa-air-opt-par-any-loop-opt-p funcs)) funcs
-    (let* ((f1 (xa-air-opt-h-mv-stamp-fns funcs)) (f0m (if (mapp data-kinds) (get data-kinds 'f64-zeros) nil)))
-      (if (or (null f0m) (fx= (map-len f0m) 0)) f1 (xa-air-opt-h-stamp-f0-fns f1 f1 f0m nil nil)))))
+  (let* ((f1 (xa-air-opt-h-mv-stamp-fns funcs)) (f0m (if (mapp data-kinds) (get data-kinds 'f64-zeros) nil)))
+    (if (or (null f0m) (fx= (map-len f0m) 0)) f1 (xa-air-opt-h-stamp-f0-fns f1 f1 f0m nil nil))))
 ;; ---------------------------------------------------------------------------- Bit-Exact `(l.sar x (i 3))`.
 ;; Shared unsigned bit-width classifier given pre-fetched operand widths `u0`/`u1` (lets linear `!map` and `map` callers share it).
 (def xa-air-s3-inst-uw-raw (op as u0 u1 valtbl) -> i64

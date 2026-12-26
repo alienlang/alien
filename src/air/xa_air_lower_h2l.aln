@@ -1982,13 +1982,6 @@
     (let* ((e (car edges)) (s (car e)))
       (xa-air-opt-add-in-edges-u b (cdr edges)
         (put in-edges-m s (cons (cons b (cdr e)) (get in-edges-m s)))))))
-;; Filters `funcs` to multi-return functions (`nrets >= 2`); tailcalls match return arity so 1-return functions never
-;; affect multi-return slot fixpoint results.
-(def xa-air-opt-h-filter-mv-fns (funcs acc)
-  (if (null funcs)
-    (reverse acc)
-    (let ((fn (car funcs)))
-      (xa-air-opt-h-filter-mv-fns (cdr funcs) (if (pairp (cdr (xa-air-fn-rets fn))) (cons fn acc) acc)))))
 ;; Populates dense predecessor vector `pv` from `preds-m` over `0..nb-1`.
 (def- xa-air-opt-idom-pv-loop (preds-m (b i64) (nb i64) (pv !vec)) -> !vec
   (if (fx>= b nb) pv (xa-air-opt-idom-pv-loop preds-m (fx+ b 1) nb (vec-set pv b (get preds-m b)))))
@@ -2263,6 +2256,14 @@
     ((null dsts) nil)
     ((xa-air-h2l-l-pfx-p (car (car dsts))) t)
     (t (xa-air-h2l-dsts-l-pfx-p (cdr dsts)))))
+;; Record kind `fix` for each tagged destination of `dsts` whose proven slot fact in `fs` (the `mv-exact` value of a
+;; multi-value call, xa-air-opt-h-mv-mark-insts) is `fix`.
+(def- xa-air-h2l-mv-kinds (dsts fs kind-map)
+  (if (or (null dsts) (not (pairp fs))) kind-map
+    (xa-air-h2l-mv-kinds (cdr dsts) (cdr fs)
+      (if (and (equal (car fs) "fix") (equal (str (xa-air-v-param-type (car dsts))) "val"))
+        (put kind-map (xa-air-v-dst-name (car dsts)) "fix")
+        kind-map))))
 ;; Fused in-place `!map` H2L metadata seeder over `blocks[0..nb)` (plus `fparams`): populates `subst`, `localf`,
 ;; and newly-`int` `df-set` while tracking `has-f64` (1), `has-claim` (2), `has-l-pfx` (4), `has-u8cp` (8),
 ;; `has-u64` (16), `has-lb-pfx` (32), `fix-chk-1` (64), `fix-chk-2+` (128).
@@ -2287,8 +2288,10 @@
                                (and (equal (if (stringp op0) op0 (str op0)) "h.check")
                                     (let ((as (if isv (vec-ref ins 3) (xa-air-inst-args ins))))
                                       (and (pairp as) (equal (xa-air-v-op-arg1 (car as)) "fix"))))))
-                      (if (fx= (fxand fl0 64) 0) (fxor fl0 64) (fxor fl0 128)) fl0)))
-           (xa-air-h2l-seed-blks-u blocks b nb nil insts (fx+ i 1) ni subst kind-map sites localf fl data-map df-set))
+                      (if (fx= (fxand fl0 64) 0) (fxor fl0 64) (fxor fl0 128)) fl0))
+                (mva (if (null dsts) nil (xa-air-v-get-attr (if isv (vec-ref ins 6) (xa-air-inst-attrs ins)) "mv-exact")))
+                (nkm (if (null mva) kind-map (xa-air-h2l-mv-kinds dsts (cdr mva) kind-map))))
+           (xa-air-h2l-seed-blks-u blocks b nb nil insts (fx+ i 1) ni subst nkm sites localf fl data-map df-set))
          (let* ((dnm (car (car dsts))) (op0 (if isv (vec-ref ins 2) (xa-air-inst-op ins)))
                 (op (if (stringp op0) op0 (str op0))) (ol (len op))
                 (c0 (if (fx> ol 0) (byte op 0) 0)) (c2 (if (fx>= ol 3) (byte op 2) 0))

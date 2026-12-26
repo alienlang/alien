@@ -4,6 +4,8 @@
 ;;;   0f: AIR H2L `(f64 x)` specialization on verified `i64`/`int`/typed-vec-ref/`at` operands
 ;;;       (zero `rt_b_f64`/`rt_f64_parse_str` pull-in on pure numeric paths; exact string/BigInt/
 ;;;       f64/untyped dynamic semantics preserved).
+;;;   0g: `(f64 x)` on multi-value return slots: slots proven fixnum in the callee body convert inline (zero
+;;;       `rt_b_f64` / string-parser pull-in); string, mixed, BigInt and unproven typed slots keep full semantics.
 ;;;   0e: Constant-tag jump threading with dominated region-param lifting (`Result f64 str`
 ;;;       unboxed `Ok`/`Err` arms, multi-edge `Ok`, nested `match`, escaping/mixed negative cases)
 ;;;       and small fixed-size `f64-vec` inline + SROA (pure non-escaping, cold-fallback phi-lane,
@@ -38,6 +40,71 @@
     "(def f-at-i64 ((v i64-vec) (i i64)) -> f64 (f64 (at v i)))\n"
     "(def f-param-i64 ((x i64)) -> f64 (f64 x))\n"
     "(def main () -> f64 (f64+ (f-param-i64 42) (f-at-i64 (i64-vec-make 4 7) 0)))\n"))
+
+;; Typed multi-value fixture for the `0g` pins, shaped like `ttf0/measure-loop-fast`: `mv-step` returns fixnums through
+;; branch joins. It is exported, so neither inlining nor unboxed closed-world returns hide the tagged return slots.
+(def- mv-f64-num-fixture () -> str
+  (cat
+    "(def- mv-kern ((s str) (n i64)) -> i64 (if (fx<= n 0) (len s) (mv-kern s (fx- n 1))))\n"
+    "(def mv-step ((s str) (n i64) (tbl (? i32-vec))) -> (values i64 i64 i64)\n"
+    "  (let* ((u (byte s 0)) (g0 (mv-kern s u)) (gid (if (or (fx< g0 0) (fx>= g0 99)) 0 g0))\n"
+    "         (k (if (fx> n 2) (if (and (not (null tbl)) (fx< gid 128)) (i32-vec-ref tbl gid) (mv-kern s gid)) 0))\n"
+    "         (adv (if (and (not (null tbl)) (fx< gid 128)) (i32-vec-ref tbl gid) (mv-kern s n))))\n"
+    "    (values (fx- n 1) k adv)))\n"
+    "(def mv-run ((s str) (n i64) (tbl (? i32-vec)) (acc f64)) -> f64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (bind ((np i64) (k i64) (adv i64)) (mv-step s n tbl)\n"
+    "      (mv-run s np tbl (f64+ (if (fx= k 0) acc (f64+ acc (f64* (f64 k) 0.5))) (f64* (f64 adv) 0.25))))))\n"))
+
+;; Standalone program over mv-f64-num-fixture whose only `(f64 x)` operands are multi-value return slots.
+(def- mv-f64-pin-fixture () -> str
+  (cat (mv-f64-num-fixture) "(def main () -> f64 (f64+ (mv-run \"abc\" 5 nil 0.0) (mv-run \"abc\" 5 (i32-vec-make 8 -7) 0.0)))\n"))
+
+;; Unproven `(values i64 i64)` callee whose first slot can return `"3.5"` through an opaque input:
+;; AIR-L must retain `rt_b_f64` and runtime must evaluate to exact `3.5` at `-O1`, `-Os` and `-O2`.
+(def- mv-f64-unproven-i64-fixture () -> str
+  (cat
+    "(def opaque-in (x) x)\n"
+    "(def g-unproven-i64 (x (n i64)) -> (values i64 i64)\n"
+    "  (if (fx> n 5) (g-unproven-i64 x (fx- n 1)) (if (fx< n 0) (values n 1) (values (opaque-in x) n))))\n"
+    "(def use-unproven-i64 (x (n i64)) -> f64\n"
+    "  (bind ((a i64) (b i64)) (g-unproven-i64 x n)\n"
+    "    (f64 a)))\n"
+    "(def main () -> i64 !io\n"
+    "  (print (str (f64->bits (use-unproven-i64 (opaque-in \"3.5\") 2))))\n"
+    "  0)\n"))
+
+;; `0g` semantic parity definitions: a slot that is not a proven fixnum on every exit must reach the generic `(f64 x)`.
+(def- parity-0g-src () -> str
+  (cat (mv-f64-num-fixture)
+    "(def opaque-0g (x) x)\n"
+    "(def g-dyn (x n) (if (fx> n 5) (values x 1) (values x n)))\n"
+    "(def g-typed ((x any) (n i64)) -> (values any i64) (if (fx> n 5) (values x 1) (values x n)))\n"
+    "(def g-decl-i64 (x (n i64)) -> (values i64 i64) (if (fx> n 5) (g-decl-i64 x (fx- n 1)) (if (fx< n 0) (values n 1) (values (opaque-0g x) n))))\n"
+    "(def g-mix ((x any) (n i64)) -> (values any i64) (if (fx> n 5) (values n 1) (values x n)))\n"
+    "(def g-join ((x any) (n i64)) -> (values any i64) (let ((v (if (fx> n 5) n x))) (values v n)))\n"
+    "(def g-loop ((x any) (v any) (n i64)) -> (values any i64) (if (fx<= n 0) (values v n) (g-loop x x (fx- n 1))))\n"
+    "(def g-tail ((x any) (n i64)) -> (values any i64) (if (fx> n 5) (values 9 n) (g-typed x n)))\n"
+    "(def g-big ((n int)) -> (values int i64) (values (* n n) 3))\n"
+    "(def s0 (a) (str (f64->bits (f64 a))))\n"
+    "(def test-0g () -> str\n"
+    "  (cat (str (f64->bits (mv-run \"abc\" 5 nil 0.0))) \",\"\n"
+    "       (str (f64->bits (mv-run \"abc\" 5 (i32-vec-make 8 -7) 0.0))) \",\"\n"
+    "       (bind (a b) (g-dyn \"3.5\" 2) (str (f64->bits (f64+ (f64 a) (f64 b))))) \",\"\n"
+    "       (bind ((a any) (b i64)) (g-typed \"3.5\" 2) (str (f64->bits (f64+ (f64 a) (f64 b))))) \",\"\n"
+    "       (bind ((a i64) (b i64)) (g-decl-i64 (opaque-0g \"3.5\") 2) (str (f64->bits (f64 a)))) \",\"\n"
+    "       (bind ((a any) (b i64)) (g-mix \"3.5\" 2) (str (f64->bits (f64+ (f64 a) (f64 b))))) \",\"\n"
+    "       (bind ((a any) (b i64)) (g-mix \"3.5\" 6) (str (f64->bits (f64+ (f64 a) (f64 b))))) \",\"\n"
+    "       (bind ((a any) (b i64)) (g-join \"3.5\" 2) (str (f64->bits (f64+ (f64 a) (f64 b))))) \",\"\n"
+    "       (bind ((a any) (b i64)) (g-loop \"3.5\" 4 3) (str (f64->bits (f64+ (f64 a) (f64 b))))) \",\"\n"
+    "       (bind ((a any) (b i64)) (g-tail \"3.5\" 2) (str (f64->bits (f64+ (f64 a) (f64 b))))) \",\"\n"
+    "       (bind ((a int) (b i64)) (g-big 1000000000000) (str (f64->bits (f64+ (f64 a) (f64 b)))))))\n"))
+
+;; Expected test-0g text as `f64` bits. mv-run sums 0.5 * k (n > 2) + 0.25 * adv over n = 5..1 with every slot 3 (no
+;; table) or -7. The string rows are 3.5 (or 3.5 plus the fixnum slot), and the BigInt row is 1e24 + 3 rounded.
+(def- parity-0g-exp () -> str
+  (let ((b (lambda ((x f64)) -> str (str (f64->bits x)))))
+    (string-join (list (b 8.25) (b -19.25) (b 5.5) (b 5.5) (b 3.5) (b 5.5) (b 7.0) (b 5.5) (b 3.5) (b 5.5) (b 1e24)) ",")))
 
 ;; Proven-fixnum boxed `(vec (f64 n))` fixture pinning Wasm32 `-Os` stays inline (zero `rt_b_f64_i64` / `rt_w1d_big_to_f64`).
 (def- f64-fix-vec-fixture () -> str
@@ -234,11 +301,11 @@
     "         (if (eq (at oob1 0) 'err) \"OOB1\" \"BAD_O1\") \",\"\n"
     "         (if (eq (at oob2 0) 'err) \"OOB2\" \"BAD_O2\"))))\n"
     "(def main () -> i64 (!io !try)\n"
-    "  (print (cat (test-0f) \"|\" (test-0e)))\n"
+    "  (print (cat (test-0f) \"|\" (test-0g) \"|\" (test-0e)))\n"
     "  0)\n"))
 
-;; Full cross-target semantic parity fixture covering `0f` positive/negative and `0e` positive/negative cases.
-(def- parity-fixture () -> str (cat (parity-0f-src) (parity-0e-src)))
+;; Full cross-target semantic parity fixture covering `0f`, `0g` and `0e` positive/negative cases.
+(def- parity-fixture () -> str (cat (parity-0f-src) (cat (parity-0g-src) (parity-0e-src))))
 
 ;; Run a command and return `(ok-bool . trimmed-stdout-or-err)`.
 (def- run-out ((argv (list str))) -> (pair bool str) !exec
@@ -284,6 +351,42 @@
                    (fx+ (ck400 sz-ok (cat "0f Wasm32 -Os size pin (< 22 KiB, got " (cat (str (len wbytes)) " B)")) "")
                         (fx+ (ck400 fv-sz-ok (cat "0f Wasm32 -Os kfix1 inline pin (<= 28440 B, got " (cat (str (len fvbytes)) " B)")) (cdr rfw))
                              (ck400 fv-no-rt "0f -Os kfix1 inline: zero rt_b_f64_i64 / rt_w1d_big_to_f64 pull-in" (cdr rfa)))))))))
+
+;; Run the `0g` multi-value return-slot pins: proven inline AIR-L/Wasm32 and unproven `(values i64 i64)` retention/runtime.
+(def- check-0g-pins ((alien str) (tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f (join-path tmp "mv0g.aln")) (o (join-path tmp "mv0g.airl")) (w (join-path tmp "mv0g.wasm"))
+         (fu (join-path tmp "mv0g_unp.aln")) (ou (join-path tmp "mv0g_unp.airl")) (bu (join-path tmp "mv0g_unp"))
+         (exp35 (str (f64->bits 3.5)))
+         (_ (write-file f (mv-f64-pin-fixture)))
+         (_ (write-file fu (mv-f64-unproven-i64-fixture)))
+         (air-ok (lambda ((lvl str)) -> i64
+                   (let* ((r (run-out (list alien "--file" f lvl "--emit-air-l" "--out" o))) (ir (if (car r) (read-file o) "")))
+                     (ck400 (and (car r) (fx>= (string-find ir "l.cvt.f64.i64" 0) 0) (fx< (string-find ir "(sym rt_b_f64" 0) 0))
+                       (cat "0g AIR-L " lvl ": proven i64 multi-value slots convert inline, zero rt_b_f64 calls") (cdr r)))))
+         (unp-ok (lambda ((lvl str)) -> i64
+                   (let* ((ra (run-out (list alien "--file" fu lvl "--emit-air-l" "--out" ou)))
+                          (ir (if (car ra) (read-file ou) ""))
+                          (fn-ir (air-fn-slice ir "use-unproven-i64"))
+                          (has-rt (and (car ra) (fx> (len fn-ir) 0) (fx>= (string-find fn-ir "(sym rt_b_f64)" 0) 0)))
+                          (cb (run-out (list alien "--file" fu lvl "--verify-ir" "--bin" bu)))
+                          (rb (if (car cb) (run-out (list bu "--call" "main")) (cons nil (cdr cb))))
+                          (got (if (car rb) (s/trim (car (s/split-lines (cdr rb)))) "")))
+                     (fx+ (ck400 has-rt (cat "0g AIR-L " lvl ": unproven (values i64 i64) slot retains rt_b_f64")
+                            (if (car ra) fn-ir (cdr ra)))
+                          (ck400 (and (car cb) (car rb) (equal got exp35))
+                            (cat "0g runtime " lvl ": unproven (values i64 i64) slot parses \"3.5\" -> exact 3.5")
+                            (cat got (cat " vs " exp35)))))))
+         (rw (run-out (list alien "--file" f "--target" "wasm32-wasi" "-O1" "--wasm-compact" "--out-obj" w)))
+         (wb (if (car rw) (read-file w) ""))
+         (no-parse (and (car rw) (fx>= (string-find wb "mv-step" 0) 0) (fx< (string-find wb "rt_b_f64" 0) 0)
+                        (fx< (string-find wb "rt_f64_parse_str" 0) 0) (fx< (string-find wb "rt_b_string_to_number" 0) 0))))
+    (fx+ (air-ok "-O1")
+         (fx+ (air-ok "-Os")
+              (fx+ (air-ok "-O2")
+                   (fx+ (unp-ok "-O1")
+                        (fx+ (unp-ok "-Os")
+                             (fx+ (unp-ok "-O2")
+                                  (ck400 no-parse "0g Wasm32 -O1 --wasm-compact: string parser NOT linked for i64 multi-value slots" (cdr rw))))))))))
 
 ;; Negative pin fixture: tail-returned small `f64-vec` factory (`done-vec`, like `num.ode/rk45-3d-done`) must not inline.
 (def- f64v-tail-esc-fixture () -> str
@@ -341,6 +444,7 @@
          (exp0 (if (car o1) (car (s/split-lines (cdr o1))) ""))
          (exp (s/trim exp0))
          (nonempty (and (fx> (len exp) 40) (fx>= (string-find exp "|" 0) 0) (fx< (string-find exp "BAD" 0) 0)
+                        (fx>= (string-find exp (cat "|" (parity-0g-exp) "|") 0) 0)
                         (fx>= (string-find exp ",nilnilt,nilt,nilt," 0) 0)
                         (fx>= (string-find exp ",4617315517961601024,4617315517961601024,4617315517961601024," 0) 0)))
          (o2l (if (car o2) (s/trim (car (s/split-lines (cdr o2)))) ""))
@@ -618,7 +722,7 @@
              (ck400 (and (car os) (car es1) (equal (cdr es1) "42") (car es2) (equal (cdr es2) "0"))
                  "0e AIR-H tt shape C-F1: body_0 (shape __struct_Foo) passes verify + eval" (cat (cdr os) (cat " " (cdr es1)))))))))
 
-;; Entry point: run all `0f` and `0e` IR/size pins and cross-target parity checks in an isolated temp dir.
+;; Entry point: run all `0f`, `0g` and `0e` IR/size pins and cross-target parity checks in an isolated temp dir.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "build/alien")
         (aeval "build/alien-eval"))
@@ -627,6 +731,7 @@
       (sh/with-temp-dir "alien-opt-0f0e-"
         (lambda (tmp)
           (let* ((f0 (check-0f-pins alien tmp))
+                 (fg (check-0g-pins alien tmp))
                  (f1 (check-0e-pins alien tmp))
                  (ff (check-airh-facts-pins tmp))
                  (ft (check-airh-tt-edge-shape-pins tmp))
@@ -638,6 +743,6 @@
                  (exp (cdr xr))
                  (f3 (check-a64-parity alien par-src tmp exp))
                  (f4 (check-wasm-parity alien par-src tmp exp))
-                 (tot (fx+ f0 (fx+ f1 (fx+ ff (fx+ ft (fx+ fl (fx+ f2 (fx+ f3 f4)))))))))
+                 (tot (fx+ f0 (fx+ fg (fx+ f1 (fx+ ff (fx+ ft (fx+ fl (fx+ f2 (fx+ f3 f4))))))))))
             (print (cat "opt_h2l_f64_result_f64vec_sroa_test: " (if (fx= tot 0) "PASS" (cat "FAIL (" (cat (str tot) ")")))))
             (if (fx= tot 0) 0 1)))))))

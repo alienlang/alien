@@ -1470,8 +1470,8 @@
                     " (func f9 ((x i64)) -> (val val) (block e ((x i64)) (ret (i 1) nil))))"))
          (cp (xa-air-parse-str csrc))
          (cfm (if (xa-air-err-p cp) nil (xa-air-opt-h-fn-slot-fix-build (xa-air-mod-funcs (cdr cp)))))
-         (f0-bs (if (null cfm) '(t t) (get cfm "f0"))))
-    (and (equal fix-bs '(t t)) (equal mix-bs '(t nil))
+         (f0-bs (if (null cfm) '("fix" "fix") (get cfm "f0"))))
+    (and (equal fix-bs '("fix" "fix")) (equal mix-bs '("fix" nil))
          (or (null f0-bs) (not (nth 1 f0-bs))))))
 
 ;; W8A regression: `xa-air-opt-l-sbpos-init-fix-v-params` seeds entry fix-v from (facts fix) params.

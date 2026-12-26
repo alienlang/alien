@@ -1163,7 +1163,7 @@
                         (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
            (fac-m2 (if (eq cand-map2 cand-map) fac-m (xa-f64v-cand-fac-map cand-map2 data-kinds)))
            (fix-m (xa-f64v-tag-fix-m (if (xa-air-opt-h-mv-cands-map-p cand-map2)
-                                       (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil))
+                                       (xa-air-opt-h-fn-slot-fix-build devirt-fns)
                                        (map)) fac-m2))
            (fold-p (fx> rem 1))
            (hits (xa-air-m4b-inl-weight-hits devirt-fns 0 cand-map2 nil)) (nh (xa-list-len hits))

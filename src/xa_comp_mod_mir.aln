@@ -2428,7 +2428,7 @@
                                                 (equal (xa-air-opt-h-def-proven-fact iop (xa-air-inst-args ins)) "fix")))))))))
       (t nil))))
 
-;; Seed optimistic `bfix` for reachable non-handler `val` block params (`entry` params only when `(fix)`).
+;; Seed optimistic `bfix` for reachable non-handler `val` block params (`entry` params only when `(fix)`; `reach=nil` means all).
 (def- xa-air-rmv-seed-bfix (blocks b nb ps reach inc vt acc)
   (cond
     ((pairp ps)
@@ -2439,39 +2439,41 @@
     ((fx>= (fx+ b 1) nb) acc)
     (t
      (let* ((b1 (fx+ b 1)) (blk (vec-ref blocks b1))
-            (ok-b (and (has reach b1) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+            (ok-b (and (or (null reach) (has reach b1)) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                        (pairp (get inc (xa-air-blk-name blk))))))
        (xa-air-rmv-seed-bfix blocks b1 nb (if ok-b (xa-air-blk-params blk) nil) reach inc vt acc)))))
 
-;; True when every reachable incoming edge in `es` passes a proven-fixnum operand at param index `pi`.
-(def- xa-air-rmv-edges-fix-p (es pi reach vt blocks bfix)
-  (if (null es) t
-    (let* ((e (car es)) (sb (nth 0 e)))
-      (cond
-        ((fx< sb 0) nil) ((not (has reach sb)) (xa-air-rmv-edges-fix-p (cdr es) pi reach vt blocks bfix))
-        (t (let ((args (nth 2 e)))
-             (if (and (pairp args) (fx< pi (xa-list-len args)) (xa-air-rmv-op-fix-p (nth pi args) vt blocks bfix))
-               (xa-air-rmv-edges-fix-p (cdr es) pi reach vt blocks bfix) nil)))))))
+;; Walk one incoming edge's `args` in lockstep with block params `ps` (`cdr` together, zero `nth`), pruning non-fix params.
+(def- xa-air-rmv-bfix-edge (ps args vt blocks bfix chg)
+  (if (null ps) (cons bfix chg)
+    (let* ((nm (xa-air-v-param-name (car ps))) (rargs (if (pairp args) (cdr args) nil)))
+      (if (or (not (has bfix nm)) (xa-air-opt-h-facts-satisfy-p (xa-air-v-val-facts nm vt) "fix")
+              (and (pairp args) (xa-air-rmv-op-fix-p (car args) vt blocks bfix)))
+        (xa-air-rmv-bfix-edge (cdr ps) rargs vt blocks bfix chg)
+        (xa-air-rmv-bfix-edge (cdr ps) rargs vt blocks (del bfix nm) t)))))
 
-;; One GFP pruning pass over non-entry reachable block parameters for `bfix`.
-(def- xa-air-rmv-bfix-pass (blocks b nb ps pi es reach inc vt bfix chg)
+;; One linear GFP pruning pass over non-entry reachable block edges (lockstep over params and edge args).
+(def- xa-air-rmv-bfix-pass (blocks b nb ps es reach inc vt bfix chg)
   (cond
-    ((pairp ps)
-     (let ((nm (xa-air-v-param-name (car ps))))
-       (if (or (not (has bfix nm)) (xa-air-opt-h-facts-satisfy-p (xa-air-v-val-facts nm vt) "fix")
-               (xa-air-rmv-edges-fix-p es pi reach vt blocks bfix))
-         (xa-air-rmv-bfix-pass blocks b nb (cdr ps) (fx+ pi 1) es reach inc vt bfix chg)
-         (xa-air-rmv-bfix-pass blocks b nb (cdr ps) (fx+ pi 1) es reach inc vt (del bfix nm) t))))
+    ((pairp es)
+     (let* ((e (car es)) (sb (nth 0 e)))
+       (if (and (fx>= sb 0) (not (null reach)) (not (has reach sb)))
+         (xa-air-rmv-bfix-pass blocks b nb ps (cdr es) reach inc vt bfix chg)
+         (let ((r (xa-air-rmv-bfix-edge ps (if (fx< sb 0) nil (nth 2 e)) vt blocks bfix chg)))
+           (xa-air-rmv-bfix-pass blocks b nb ps (cdr es) reach inc vt (car r) (cdr r))))))
     ((fx>= (fx+ b 1) nb) (cons bfix chg))
-    (t (let* ((b1 (fx+ b 1)) (blk (vec-ref blocks b1)))
-         (if (not (has reach b1)) (xa-air-rmv-bfix-pass blocks b1 nb nil 0 nil reach inc vt bfix chg)
-           (xa-air-rmv-bfix-pass blocks b1 nb (xa-air-blk-params blk) 0 (get inc (xa-air-blk-name blk)) reach inc vt bfix chg))))))
+    (t (let* ((b1 (fx+ b 1)) (blk (vec-ref blocks b1))
+              (ps1 (if (or (null reach) (has reach b1)) (xa-air-blk-params blk) nil)))
+         (xa-air-rmv-bfix-pass blocks b1 nb ps1 (if (pairp ps1) (get inc (xa-air-blk-name blk)) nil)
+           reach inc vt bfix chg)))))
 
-;; Greatest-fixpoint proven-fixnum block-parameter set over reachable blocks (fails closed on handlers/`h.case`).
+;; Bounded (<=8 passes) linear-time GFP proven-fixnum block-parameter set (fails closed to empty on handlers/non-convergence).
 (def- xa-air-rmv-bfix-loop (blocks nb reach inc vt bfix fuel)
-  (if (fx<= fuel 0) (map)
-    (let ((r (xa-air-rmv-bfix-pass blocks 0 nb nil 0 nil reach inc vt bfix nil)))
-      (if (not (cdr r)) (car r) (xa-air-rmv-bfix-loop blocks nb reach inc vt (car r) (fx- fuel 1))))))
+  (cond
+    ((fx= (map-len bfix) 0) bfix)
+    ((fx<= fuel 0) (map))
+    (t (let ((r (xa-air-rmv-bfix-pass blocks 0 nb nil nil reach inc vt bfix nil)))
+         (if (not (cdr r)) (car r) (xa-air-rmv-bfix-loop blocks nb reach inc vt (car r) (fx- fuel 1)))))))
 
 ;; Return index of `vn` in `ds`, or `-1`.
 (def- xa-air-rmv-dst-idx (ds vn k)
@@ -2528,7 +2530,7 @@
                  (reach (if (or can-gf need-b64) (xa-air-sroa-seed-alias (car (xa-air-opt-blks-rpo blocks (xa-air-fn-blkidx fn))) (map)) (map)))
                  (bfix (if (not can-gf) (map)
                          (let ((bf0 (xa-air-rmv-seed-bfix blocks 0 nb (xa-air-blk-params (vec-ref blocks 0)) reach inc vt (map))))
-                           (xa-air-rmv-bfix-loop blocks nb reach inc vt bf0 (fx+ 8 (fx* 2 (map-len bf0)))))))
+                           (xa-air-rmv-bfix-loop blocks nb reach inc vt bf0 8))))
                  (bf64 (if need-b64 (xa-air-rmv-bf64-build blocks nb reach inc vt dk) (map)))
                  (descs (xa-air-rmv-descs-loop sites 0 n ctx use-cnt ncm cvm bfix bf64 o2-p cands nil)))
             (list sites (nth 1 sf) joins descs ctx use-cnt fp-lim n)))))))
