@@ -5,7 +5,6 @@ import PgwireCheckedExtracted
 
 namespace PgwireCheckedProof
 open AlienPrelude AlienTypedPrelude PgwireCheckedExtracted
-set_option maxRecDepth 4096
 set_option linter.unusedSimpArgs false
 
 private theorem negated (x : Bool) : (!x) = true ↔ ¬ x = true := by cases x <;> decide
