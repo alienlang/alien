@@ -344,9 +344,9 @@
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#0" "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#1"
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#2" "xa_ir_asm_enc.aln:xa-stream-resolve-rels#0"))
 
-;; Exact pinned set (29 sites) of pre-existing constructors (outside the Lane B scope) that the Stage-0-sim self-compile
+;; Exact pinned set (32 sites) of pre-existing constructors (outside the Lane B scope) that the Stage-0-sim self-compile
 ;; of `build/xa_compiler_all.aln` takes above 256: 24 workload sites (all of `s0-allow-w` but `xa-air-r24-try-disp#0`)
-;; plus 5 self-compile-only RA / object-writer sites. The observed hit set must EQUAL it.
+;; plus 8 self-compile-only RA / static-quote / object-writer sites. The observed hit set must EQUAL it.
 (def- s0-allow-s () -> (list str)
   (list "xa_air_ra.aln:xa-air-ra-loop-depths#0" "xa_air_ra.aln:xa-air-ra-loop-depths#1"
         "xa_air_ra_alloc.aln:xa-air-ra-ls-run#0" "xa_air_ra_alloc.aln:xa-air-ra-raw-pressure-maxp#0"
@@ -361,6 +361,8 @@
         "xa_be_x64_isel_c.aln:xa-be-x64-mv-fwd-run#2" "xa_be_x64_opts_a2.aln:xa-be-x64-crf-demote-one#0"
         "xa_be_x64_peep.aln:xa-be-x64-peep-label-info-r2#0"
         "xa_be_x64_term.aln:xa-be-x64-count-fn-uses#0" "xa_comp_mod_b.aln:xa-par-pack-cacc#3"
+        "xa_comp_modexp_x64.aln:xa-qs-dedup-shards#0" "xa_comp_modexp_x64.aln:xa-qs-dedup-shards#1"
+        "xa_comp_modexp_x64.aln:xa-qs-dedup-shards#2"
         "xa_comp_modexp_x64.aln:xa-qs-pack-shards#0" "xa_comp_modexp_x64.aln:xa-qs-pack-shards#1"
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#0" "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#1"
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#2" "xa_ir_asm_enc.aln:xa-stream-resolve-rels#0"))

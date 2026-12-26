@@ -515,8 +515,9 @@
 ;;; Sharded Lazy Static-Quote Images (M4b x86-64 ELF, ncells >= 4096)
 ;;; ============================================================================
 
-;; Target number of independent lazy static-quote shards for large x86-64 ELF DAGs.
-(def- xa-qs-shard-k () 32)
+;; Target number of independent lazy static-quote shards for an x86-64 ELF DAG of `tot` raw cells. Compiler-sized DAGs
+;; use small shards, so a tiny compile unpacks only the few runtime tables it reads.
+(def- xa-qs-shard-k ((tot i64)) -> i64 (if (fx>= tot 262144) 256 32))
 
 ;; Load `xa_qs_src[rax]` into `rax` (4B base-relative `movsxd + add` when `compact-p`, else 8B `mov-rx64`).
 (def- xa-qs-fix-src-load (compact-p acc)
@@ -535,11 +536,13 @@
       (label lc) (shl-ri 0 40) (sar-ri 0 40))))
 
 ;; Append leaf `xa_qs_fix` IR onto reversed accumulator `a0` (`compact-p`: 4B `src` / 8B `roots`; `sharded-p`: read
-;; per-shard `cell_off`/`pack_off`/`root_off` from `[rbx+16/+40/+48]`).
+;; per-shard `cell_off`/`pack_off` from `[rbx+16/+40]` and skip the roots, whose slots hold link-time addresses).
+;; Absolute cell references are relative to `xa_qs_cells` (`rsi`) in both modes, so a shard can point into another one;
+;; only the cursor `rdx` moves.
 (def xa-qs-fix-ir-mode (a0 compact-p sharded-p)
   (let* ((a0p (if sharded-p
                 (xa-asm a0
-                  (label "xa_qs_fix") (lea-rip 6 "xa_qs_cells") (mov-rm 0 3 16) (add-rr 6 0) (mov-rr 2 6)
+                  (label "xa_qs_fix") (lea-rip 6 "xa_qs_cells") (mov-rm 0 3 16) (mov-rr 2 6) (add-rr 2 0)
                   (lea-rip 7 "xqp_all") (mov-rm 0 3 40) (add-rr 7 0)
                   (mov-rm 1 3 24) (lea-rip 8 "xa_qs_src") (mov-ri 11 6152) (test-rr 1 1) (jcc "e" ".Lxa_qs_roots"))
                 (xa-asm a0
@@ -577,12 +580,7 @@
                (cmp-ri 10 1) (jcc "a" ".Lxa_qs_d2") (cmovcc "e" 0 9)
                (label ".Lxa_qs_ddone") (mov-mr 2 16 0) (add-ri 2 24) (sub-ri 1 1) (jcc "ne" ".Lxa_qs_cell")))
          (a3r (cond
-                ((and compact-p sharded-p)
-                 (xa-asm a3
-                   (label ".Lxa_qs_roots") (lea-rip 8 "xa_qs_roots") (mov-rr 7 8) (mov-rm 0 3 48) (add-rr 7 0)
-                   (mov-rm 1 3 32) (test-rr 1 1) (jcc "e" ".Lxa_qs_done")
-                   (label ".Lxa_qs_rloop") (mov-rm32 0 7 0) (add-rr 0 6) (movsxd-rm32 9 7 4) (add-rr 9 8) (mov-mr 9 0 0)
-                   (add-ri 7 8) (sub-ri 1 1) (jcc "ne" ".Lxa_qs_rloop")))
+                (sharded-p (xa-asm a3 (label ".Lxa_qs_roots")))
                 (compact-p
                  (xa-asm a3
                    (label ".Lxa_qs_roots") (lea-rip 7 "xa_qs_roots") (mov-rr 8 7) (mov-rm 1 3 32) (test-rr 1 1) (jcc "e" ".Lxa_qs_done")
@@ -618,8 +616,9 @@
 ;; Emit sharded `xa_qs_chk_0..nshards-1`, one shared thread-safe lock+futex `.Lxa_qs_slow` (zero syscalls uncontended,
 ;; preserving every GPR/XMM/RFLAGS), and parameterized `xa_qs_fix` (forward IR).
 ;; Sharded hosts never spawn a background `CLONE_VM` child, so `.Lxa_qs_slow` uses unbounded `FUTEX_WAIT_PRIVATE`
-;; (standard mutex semantics, with EINTR re-entering `.Lxa_qs_retry`).
-(def- xa-qs-sharded-routines-ir ((nshards i64))
+;; (standard mutex semantics, with EINTR re-entering `.Lxa_qs_retry`). With `share-p`, shard 0 holds the cells other
+;; shards point into, so every other shard unpacks it first; shard 0 takes no other lock, so the nesting cannot deadlock.
+(def- xa-qs-sharded-routines-ir ((nshards i64) share-p)
   (let* ((pushfq (bytes-byte 156)) (popfq (bytes-byte 157))
          (a0 (xa-qs-shard-stubs-ir 0 nshards pushfq popfq nil))
          (a1 (xa-asm a0
@@ -628,7 +627,11 @@
                (label ".Lxa_qs_retry") (mov-rm 0 3 0) (test-rr 0 0) (jcc "ne" ".Lxa_qs_out")
                (mov-rm 0 3 8) (test-rr 0 0) (jcc "ne" ".Lxa_qs_spin")
                (mov-ri 0 0) (mov-ri 1 1) (lock-cmpxchg-mr 3 8 1) (jcc "ne" ".Lxa_qs_spin")
-               (label ".Lxa_qs_have") (mov-rm 0 3 0) (test-rr 0 0) (jcc "ne" ".Lxa_qs_unlock")
+               (label ".Lxa_qs_have") (mov-rm 0 3 0) (test-rr 0 0) (jcc "ne" ".Lxa_qs_unlock")))
+         (a2 (if share-p
+               (xa-asm a1 (lea-rip 0 "xa_qs_st_0") (cmp-rr 3 0) (jcc "e" ".Lxa_qs_own") (call "xa_qs_chk_0") (label ".Lxa_qs_own"))
+               a1))
+         (a3 (xa-asm a2
                (call "xa_qs_fix") (mov-ri 0 1) (mov-mr 3 0 0)
                (label ".Lxa_qs_unlock") (mov-ri 0 0) (lock-xchg-mr 3 8 0) (cmp-ri 0 2) (jcc "ne" ".Lxa_qs_out")
                (mov-rr 7 3) (mov-ri 6 129) (mov-ri 2 2147483647) (mov-ri 10 0) (mov-ri 8 0) (mov-ri 9 0) (mov-ri 0 202) (syscall)
@@ -640,17 +643,19 @@
                (label ".Lxa_qs_pause") (pause) (jmp ".Lxa_qs_retry")
                (label ".Lxa_qs_out") (pop 11) (pop 10) (pop 9) (pop 8) (pop 7) (pop 6) (pop 2) (pop 1) (pop 3)
                (pop 0) (ascii popfq) (ret))))
-    (xa-qs-fix-ir-mode a1 t t)))
+    (xa-qs-fix-ir-mode a3 t t)))
 
-;; Single-pass static quote filter recording `(list qid datum cell-count)` and total raw cells `(entries . tot)`.
-(def- xa-qs-static-counted (rquos acc (tot i64))
+;; Single-pass quote census: `(list static total-raw-cells small)`, where `static` holds `(list qid datum cell-count)`
+;; entries and `small` the `(qid . datum)` encodable pair quotes below `xa-qs-min-cells`.
+(def- xa-qs-static-counted (rquos acc (tot i64) small)
   (if (null rquos)
-    (cons (reverse acc) tot)
+    (list (reverse acc) tot (reverse small))
     (let* ((ent (car rquos)) (qv (cdr ent))
            (cnt (if (pairp qv) (xa-qs-cells-loop (list qv) 0) -1)))
-      (if (fx>= cnt (xa-qs-min-cells))
-        (xa-qs-static-counted (cdr rquos) (cons (list (car ent) qv cnt) acc) (fx+ tot cnt))
-        (xa-qs-static-counted (cdr rquos) acc tot)))))
+      (cond
+        ((fx< cnt 1) (xa-qs-static-counted (cdr rquos) acc tot small))
+        ((fx< cnt (xa-qs-min-cells)) (xa-qs-static-counted (cdr rquos) acc tot (cons ent small)))
+        (t (xa-qs-static-counted (cdr rquos) (cons (list (car ent) qv cnt) acc) (fx+ tot cnt) small))))))
 
 ;; Strip counts from `xa-qs-static-counted` entries into `(qid . datum)` pairs for the monolithic fallback.
 (def- xa-qs-strip-counted (sq-cnt acc)
@@ -785,32 +790,149 @@
     (xa-qs-add-chk-lbls (cdr roots) chk-lbl mod
       (put chk-map (xa-obj-sym "xq_" (car (car roots)) mod) chk-lbl))))
 
-;; Encode all shards using global frequency-ordered `remap`, computing 4 KiB page-isolated `.bss` offsets and `chk-map`.
-(def- xa-qs-pack-shards-loop (sres remap mod (sidx i64) (cell-off i64) (pack-off i64) (root-off i64)
-                              descs-rev all-roots-rev packed-rev (chk-map !map))
-  (if (null sres)
-    (list (reverse descs-rev) (reverse all-roots-rev) (bytes-concat (reverse packed-rev)) cell-off chk-map)
-    (let* ((sr (car sres)) (roots (nth 0 sr)) (cells-fwd (nth 1 sr)) (ncells (nth 2 sr))
-           (packed-s (bytes-concat (reverse (xa-qs-emit-cells cells-fwd remap 0 nil))))
-           (nroots (xa-list-len roots))
-           (desc (list cell-off ncells nroots pack-off root-off))
-           (raw-end (fx+ cell-off (fx* ncells 24)))
-           (next-cell-off (if (null (cdr sres)) (fxand (fx+ raw-end 15) -16) (fxand (fx+ raw-end 4095) -4096)))
-           (chk-lbl (cat "xa_qs_chk_" (str sidx))))
-      (xa-qs-pack-shards-loop (cdr sres) remap mod (fx+ sidx 1) next-cell-off (fx+ pack-off (len packed-s))
-        (fx+ root-off (fx* nroots 8)) (cons desc descs-rev) (xa-rev-prepend roots all-roots-rev)
-        (cons packed-s packed-rev) (xa-qs-add-chk-lbls roots chk-lbl mod chk-map)))))
+;; Local cell index of 24-bit field word `w` when it references a DAG cell (tag 1), else -1.
+(def- xa-qs-word-cell ((w i64)) -> i64 (if (fx= (fxand w 7) 1) (fxshr w 3) -1))
 
-;; Frequency-order global `xa_qs_src` across all shards and pack every shard into contiguous tables.
-(def- xa-qs-pack-shards (sres src-rev (nsrcs i64) mod)
+;; Field word `w` with its DAG cell index replaced by `n`; words that reference no cell (`n` < 0) pass through.
+(def- xa-qs-word-with ((w i64) (n i64)) -> i64 (if (fx< n 0) w (fxor (fxshl n 3) 1)))
+
+;; Number the cells several shards use in topological order from `c` up: `own[id]` becomes `-1 - index`. Returns
+;; `#(global-cells im own end-index)`.
+(def- xa-qs-number-common ((id i64) (g i64) (c i64) im (own !i64-vec))
+  (cond
+    ((fx>= id g) (vec g im own c))
+    ((fx< (i64-vec-ref own id) 0) (xa-qs-number-common (fx+ id 1) g (fx+ c 1) im (i64-vec-set own id (fx- -1 c))))
+    (t (xa-qs-number-common (fx+ id 1) g c im own))))
+
+;; Merge the separately hashed shards into one global DAG numbering: `im[base + i]` receives the global id of cell `i`,
+;; and `own[id]` its only owning shard, or -1 when several shards use it; then number the shared cells from `com0`.
+;; Shard 0 is the startup shard: every other shard may point into it, so its cells never become shared. Returns nil if
+;; the merged unique cell count reaches the 2,097,152-cell encoding limit.
+(def- xa-qs-merge-shards (cells rest-sres (com0 i64) (s i64) (base i64) (i i64) (g i64) (im !i64-vec) (own !i64-vec) (hc !map))
+  (if (null cells)
+    (if (null rest-sres)
+      (xa-qs-number-common 0 g com0 im own)
+      (xa-qs-merge-shards (nth 1 (car rest-sres)) (cdr rest-sres) com0 (fx+ s 1) (fx+ base i) 0 g im own hc))
+    (let* ((c (car cells)) (cw (fxshr c 24)) (dw (fxand c 16777215))
+           (ci (xa-qs-word-cell cw)) (di (xa-qs-word-cell dw))
+           (cg (if (fx< ci 0) -1 (i64-vec-ref im (fx+ base ci)))) (dg (if (fx< di 0) -1 (i64-vec-ref im (fx+ base di))))
+           (k (fxor (fxshl (xa-qs-word-with cw cg) 24) (xa-qs-word-with dw dg))) (hit (get hc k)))
+      (cond
+        ((null hit)
+         (if (fx>= g 2097152)
+           nil
+           (xa-qs-merge-shards (cdr cells) rest-sres com0 s base (fx+ i 1) (fx+ g 1)
+             (i64-vec-set im (fx+ base i) g) (i64-vec-set own g s) (put hc k g))))
+        ((let ((o (i64-vec-ref own hit))) (or (fx= o s) (fx= o 0)))
+         (xa-qs-merge-shards (cdr cells) rest-sres com0 s base (fx+ i 1) g (i64-vec-set im (fx+ base i) hit) own hc))
+        (t
+         (xa-qs-merge-shards (cdr cells) rest-sres com0 s base (fx+ i 1) g (i64-vec-set im (fx+ base i) hit)
+           (i64-vec-set own hit -1) hc))))))
+
+;; Round a cell index up to a multiple of 8, so every shard slab starts on a 192 B (whole cells, whole cache lines) edge.
+(def- xa-qs-slab-align ((i i64)) -> i64 (fxand (fx+ i 7) -8))
+
+;; Final index of a shard cell with global id `g` and owner word `o`: startup cells keep their id, shared cells have
+;; their common-shard index, and all others take the shard's own next slot.
+(def- xa-qs-place-idx (share-p (o i64) (g i64) (own-idx i64)) -> i64
+  (cond ((fx= o 0) g) ((and share-p (fx< o 0)) (fx- -1 o)) (t own-idx)))
+
+;; Lay out merged lazy shards over one global cell index space, writing final indices to `nm`. With `share-p`, cells
+;; several shards use move once into the rootless common shard `[com0, cc)`. Returns `(shards nm end-index)`, where each
+;; shard is `(roots cells ncells first-index base)` and its roots still hold `nm` offsets relative to `base`.
+(def- xa-qs-place-shards (sres cells (base i64) (i i64) (first i64) (j i64) cur-rev (cc i64) (com0 i64) com-rev share-p
+                           im own (nm !i64-vec) acc)
+  (if (null cells)
+    (let* ((out (cons (list (nth 0 (car sres)) (reverse cur-rev) j first base) acc))
+           (end (fx+ first j)) (rest (cdr sres)))
+      (if (null rest)
+        (list (if share-p (cons (list nil (reverse com-rev) (fx- cc com0) com0 0) (reverse out)) (reverse out)) nm end)
+        (xa-qs-place-shards rest (nth 1 (car rest)) (fx+ base i) 0 (xa-qs-slab-align end) 0 nil cc com0 com-rev share-p
+          im own nm out)))
+    (let* ((c0 (car cells)) (cw (fxshr c0 24)) (dw (fxand c0 16777215)) (slot (fx+ base i))
+           (ci (xa-qs-word-cell cw)) (di (xa-qs-word-cell dw))
+           (cn (if (fx< ci 0) -1 (i64-vec-ref nm (fx+ base ci)))) (dn (if (fx< di 0) -1 (i64-vec-ref nm (fx+ base di))))
+           (c (fxor (fxshl (xa-qs-word-with cw cn) 24) (xa-qs-word-with dw dn)))
+           (g (i64-vec-ref im slot)) (o (i64-vec-ref own g))
+           (ni (xa-qs-place-idx share-p o g (fx+ first j))))
+      (cond
+        ((or (fx> o 0) (and (fx< o 0) (not share-p)))
+         (xa-qs-place-shards sres (cdr cells) base (fx+ i 1) first (fx+ j 1) (cons c cur-rev) cc com0 com-rev share-p
+           im own (i64-vec-set nm slot ni) acc))
+        ((and (fx< o 0) (fx= ni cc))
+         (xa-qs-place-shards sres (cdr cells) base (fx+ i 1) first j cur-rev (fx+ cc 1) com0 (cons c com-rev) share-p
+           im own (i64-vec-set nm slot ni) acc))
+        (t
+         (xa-qs-place-shards sres (cdr cells) base (fx+ i 1) first j cur-rev cc com0 com-rev share-p
+           im own (i64-vec-set nm slot ni) acc))))))
+
+;; Map shard-local root cell indices to final cell indices through `nm`.
+(def- xa-qs-map-roots (roots (base i64) nm acc)
+  (if (null roots)
+    (reverse acc)
+    (let ((r (car roots)))
+      (xa-qs-map-roots (cdr roots) base nm (cons (cons (car r) (i64-vec-ref nm (fx+ base (cdr r)))) acc)))))
+
+;; Resolve the roots of every placed shard, giving `(roots cells ncells first-index)` entries.
+(def- xa-qs-map-shard-roots (shs nm acc)
+  (if (null shs)
+    (reverse acc)
+    (let ((sh (car shs)))
+      (xa-qs-map-shard-roots (cdr shs) nm
+        (cons (list (xa-qs-map-roots (nth 0 sh) (nth 4 sh) nm nil) (nth 1 sh) (nth 2 sh) (nth 3 sh)) acc)))))
+
+;; Total cells hashed over all shards, counting a cell once per shard that uses it.
+(def- xa-qs-sres-cells (sres (acc i64)) -> i64
+  (if (null sres) acc (xa-qs-sres-cells (cdr sres) (fx+ acc (nth 2 (car sres))))))
+
+;; Fill `nm[i..n)` with the identity.
+(def- xa-qs-fill-ident ((nm !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) nm (xa-qs-fill-ident (i64-vec-set nm i i) (fx+ i 1) n)))
+
+;; Deduplicate hashed shards against each other; with `eager-p` the first one is unpacked at startup and is laid out
+;; first but listed last. Returns `(shards bss-bytes share-p)`, or nil when one monolithic image serves better: a small
+;; DAG, one whose shards mostly overlap, or one whose merged or padded cell indices exceed 2,097,152. Under 256 shared
+;; cells stay duplicated.
+(def- xa-qs-dedup-shards (sres eager-p)
+  (let* ((n (xa-qs-sres-cells sres 0)) (s0 (car sres))
+         (ne (if eager-p (nth 2 s0) 0)) (com0 (xa-qs-slab-align ne))
+         (m (xa-qs-merge-shards (nth 1 s0) (cdr sres) com0 (if eager-p 0 1) 0 0 0 (i64-vec-make n 0) (i64-vec-make n 0) (map))))
+    (if (null m)
+      nil
+      (let* ((g (at m 0)) (nc (fx- (at m 3) com0)) (share-p (fx>= nc 256)))
+        (if (or (fx< (fx- g ne) 4096) (fx> n (fx+ g (fxshr g 1))) (fx> nc (fxshr g 2)))
+          nil
+          (let* ((lazy (if eager-p (cdr sres) sres))
+                 (pl (xa-qs-place-shards lazy (nth 1 (car lazy)) ne 0 (if share-p (xa-qs-slab-align (at m 3)) com0) 0 nil com0
+                       com0 nil share-p (at m 1) (at m 2) (xa-qs-fill-ident (i64-vec-make n 0) 0 ne) nil))
+                 (end (nth 2 pl))
+                 (shs (if eager-p (xa-append-fast (nth 0 pl) (list (list (nth 0 s0) (nth 1 s0) ne 0 0))) (nth 0 pl))))
+            (if (fx> end 2097152)
+              nil
+              (list (xa-qs-map-shard-roots shs (nth 1 pl) nil) (fxand (fx+ (fx* end 24) 15) -16) share-p))))))))
+
+;; Encode all placed shards using global frequency-ordered `remap`, computing descriptors `(cell-off ncells pack-off)`.
+;; Only the first `nlazy` shards get a guard label in `chk-map`.
+(def- xa-qs-pack-shards-loop (sres remap mod (nlazy i64) (sidx i64) (pack-off i64) descs-rev all-roots-rev packed-rev (chk-map !map))
+  (if (null sres)
+    (list (reverse descs-rev) (reverse all-roots-rev) (bytes-concat (reverse packed-rev)) chk-map)
+    (let* ((sr (car sres)) (roots (nth 0 sr)) (first (nth 3 sr))
+           (packed-s (bytes-concat (reverse (xa-qs-emit-cells (nth 1 sr) remap first nil)))))
+      (xa-qs-pack-shards-loop (cdr sres) remap mod nlazy (fx+ sidx 1) (fx+ pack-off (len packed-s))
+        (cons (list (fx* first 24) (nth 2 sr) pack-off) descs-rev) (xa-rev-prepend roots all-roots-rev) (cons packed-s packed-rev)
+        (if (fx>= sidx nlazy) chk-map (xa-qs-add-chk-lbls roots (cat "xa_qs_chk_" (str sidx)) mod chk-map))))))
+
+;; Frequency-order global `xa_qs_src` across all shards and pack every shard into contiguous tables. Returns
+;; `(descs roots packed new-src-rev chk-map)`.
+(def- xa-qs-pack-shards (sres src-rev (nsrcs i64) mod (nlazy i64))
   (let* ((ap (if (fx<= nsrcs 1)
                (cons src-rev nil)
                (let* ((freq (xa-qs-freq-all-shards sres (i64-vec-make nsrcs 0)))
                       (ord (xa-qs-msort-runs (xa-qs-freq-runs freq (fx- nsrcs 1) nil)))
                       (old-v (xa-air-list-to-vec (reverse src-rev))))
                  (xa-qs-apply-order ord old-v (i64-vec-make nsrcs 0) 0 nil))))
-         (pk (xa-qs-pack-shards-loop sres (cdr ap) mod 0 0 0 0 nil nil nil (map))))
-    (list (nth 0 pk) (nth 1 pk) (nth 2 pk) (nth 3 pk) (car ap) (nth 4 pk))))
+         (pk (xa-qs-pack-shards-loop sres (cdr ap) mod nlazy 0 0 nil nil nil (map))))
+    (list (nth 0 pk) (nth 1 pk) (nth 2 pk) (car ap) (nth 3 pk))))
 
 ;; True when chunk relocation list `rels` contains at least one `"xa_qs_chk"` reference.
 (def- xa-qs-rels-has-chk-p (rels)
@@ -872,18 +994,24 @@
     acc
     (let ((d (car descs)))
       (xa-qs-shard-desc-items (cdr descs) (fx+ idx 1)
-        (cons (list 46 0)
-          (cons (list 46 (nth 4 d))
-            (cons (list 46 (nth 3 d))
-              (cons (list 46 (nth 2 d))
-                (cons (list 46 (nth 1 d))
-                  (cons (list 46 (nth 0 d))
-                    (cons (list 46 0)
-                      (cons (list 46 0)
-                        (cons (list 0 (cat "xa_qs_st_" (str idx))) acc)))))))))))))
+        (->> (xa-cl2 0 (cat "xa_qs_st_" (str idx)) acc)
+          (xa-cl2 46 0) (xa-cl2 46 0) (xa-cl2 46 (nth 0 d)) (xa-cl2 46 (nth 1 d))
+          (xa-cl2 46 0) (xa-cl2 46 (nth 2 d)) (xa-cl2 46 0) (xa-cl2 46 0))))))
 
-;; User-data records for sharded lazy static quotes: 64B-aligned `xa_qs_state` (`xa_qs_st_0..M-1`), `xa_qs_pf_word`, wide fixnums,
-;; shared compact `xa_qs_src` and `xa_qs_roots`, contiguous `xqp_all`, and one 4 KiB-page-aligned `.bss` buffer `xa_qs_cells`.
+;; Prepend static quote slots `xq_<qid>` holding the link-time address of their root cell (pair tag 1) onto `acc`. They
+;; stay outside the `xa_const_globals` range because they never point into a collected heap.
+(def- xa-qs-slot-items (roots mod acc)
+  (if (null roots)
+    acc
+    (let ((r (car roots)))
+      (xa-qs-slot-items (cdr roots) mod
+        (->> (xa-cl2 0 (xa-obj-sym "xq_" (car r) mod) acc)
+          (xa-cl3 47 "xa_qs_cells" (fx+ (fx* (cdr r) 24) 1))
+          (xa-cl3 46 0 'u32))))))
+
+;; User-data records for sharded static quotes: 64B-aligned `xa_qs_state` (`xa_qs_st_0..M-1`), `xa_qs_pf_word`, wide
+;; fixnums, quote slots, shared compact `xa_qs_src`, contiguous `xqp_all`, and one 4 KiB-page-aligned `.bss` buffer
+;; `xa_qs_cells`.
 (def- xa-qs-sharded-data (descs all-roots wide-rev srcs packed-all total-bss mod)
   (reverse
     (->> (list (list 0 "xa_qs_state") (list 267))
@@ -892,11 +1020,9 @@
       (cons (list 46 0))
       (xa-be-wasm-qs-wide-items (reverse wide-rev))
       (cons (list 50))
+      (xa-qs-slot-items all-roots mod)
       (xa-cl2 0 "xa_qs_src")
       (xa-qs-src-items-mode t srcs)
-      (cons (list 50))
-      (xa-cl2 0 "xa_qs_roots")
-      (xa-qs-root-items-mode t all-roots mod)
       (xa-cl2 0 "xqp_all")
       (xa-cl2 48 (bytes-concat (list packed-all (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
       (cons (list 50))
@@ -914,7 +1040,7 @@
          ((qord0 !map) (if (fx> nspans 0) (xa-qs-scan-codeacc-ord (nth 2 sst) qset spans nspans (map)) (map)))
          (qord (if (null top-cres) qord0 (xa-qs-scan-top-ord (nth 3 top-cres) qset (fx+ (xa-list-len fnames) 1) qord0)))
          (tagged (xa-qs-pair-sort-asc (xa-qs-tag-src-ord sq-cnt qmod0 qord nil)))
-         (k (xa-qs-shard-k))
+         (k (xa-qs-shard-k tot))
          (budget (fx/ (fx+ tot (fx- k 1)) k)))
     (xa-qs-part-shards tagged budget k 0 0 nil nil)))
 
@@ -926,90 +1052,79 @@
          (pf-p (xa-qs-prefault-p ncells))
          (pre-ir (if pf-p (xa-qs-prefault-ir) nil))
          (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-qs-qid-set sq (map)) nil))
-         (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sst pre-ir))
+         (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sst pre-ir nil))
          (qs-ir (if bg-p (xa-append-fast (xa-qs-routines-ir) (reverse (xa-qs-bg-kick-ir pf-p nil))) (xa-qs-routines-ir)))
          (sst2 (xa-stream-add-ir qs-ir 4194304 (cdr ipr)))
          (packed (bytes-concat (reverse (at st1 9)))))
     (list (car ipr) sst2 (xa-qs-data-opts (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells qmod1 t) top-cres)))
-
-;; Compute total sharded cell count and `.bss` byte footprint `(sh-cells . sh-bss)` across `sres` before packing.
-(def- xa-qs-sres-totals (sres (cells-acc i64) (bss-acc i64))
-  (if (null sres)
-    (cons cells-acc bss-acc)
-    (let* ((nc (nth 2 (car sres)))
-           (raw-end (fx+ bss-acc (fx* nc 24)))
-           (nxt-bss (if (null (cdr sres)) (fxand (fx+ raw-end 15) -16) (fxand (fx+ raw-end 4095) -4096))))
-      (xa-qs-sres-totals (cdr sres) (fx+ cells-acc nc) nxt-bss))))
 
 ;; Emit monolithic `xa_init_program` + static-quote DAG directly from already-hashed/packed global `mh` and `mpk`
 ;; (zero re-hashing and zero re-packing on rejected sharding fallback).
 (def- xa-qs-emit-mono-from-packed (mh mpk sq-all top-fn sst top-cres bg-p)
   (let* ((msres (nth 0 mh)) (qmod1 (nth 1 mh)) (wide-rev (nth 4 mh))
          (ncells (nth 2 (car msres)))
-         (roots (nth 1 mpk)) (packed (nth 2 mpk)) (new-src-rev (nth 4 mpk))
+         (roots (nth 1 mpk)) (packed (nth 2 mpk)) (new-src-rev (nth 3 mpk))
          (pf-p (xa-qs-prefault-p ncells))
          (pre-ir (if pf-p (xa-qs-prefault-ir) nil))
          (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-qs-qid-set sq-all (map)) nil))
-         (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sst pre-ir))
+         (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sst pre-ir nil))
          (qs-ir (if bg-p (xa-append-fast (xa-qs-routines-ir) (reverse (xa-qs-bg-kick-ir pf-p nil))) (xa-qs-routines-ir)))
          (sst2 (xa-stream-add-ir qs-ir 4194304 (cdr ipr))))
     (list (car ipr) sst2 (xa-qs-data-opts roots wide-rev (reverse new-src-rev) packed ncells qmod1 t) top-cres)))
 
+;; Emit `xa_init_program` + sharded static quotes from the layout `dd` of `xa-qs-dedup-shards` and the interning state
+;; `hres` of `xa-qs-hash-shards`, retargeting every `xa_qs_chk` call at its slot's shard guard. With `eager-p` the last
+;; shard holds the small quotes: startup unpacks it once symbols and boxed numbers are final, so its slots need no guard.
+;; `simg` lists every `(qid . datum)` with an image; its slots leave the module, whose quotes get heap-built ones.
+(def- xa-qs-emit-sharded (hres dd simg eager-p (tot-raw i64) top-fn sst top-cres bg-p)
+  (let* ((qmod1 (nth 1 hres)) (share-p (nth 2 dd))
+         (nlazy (fx- (xa-list-len (nth 0 dd)) (if eager-p 1 0)))
+         (pk (xa-qs-pack-shards (nth 0 dd) (nth 2 hres) (nth 3 hres) qmod1 nlazy))
+         (descs (nth 0 pk)) (chk-map (nth 4 pk))
+         (sstr (list (nth 0 sst) (nth 1 sst) (xa-qs-rewrite-codeacc (nth 2 sst) chk-map nil nil)))
+         (top-cres1 (if (null top-cres) nil (xa-qs-rewrite-chunk top-cres chk-map)))
+         (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-qs-qid-set simg (map)) nil))
+         (pre-ir (if (xa-qs-prefault-p tot-raw)
+                   (reverse (xa-asm nil (lea-rip 7 "xa_qs_pf_word") (mov-ri 6 0) (mov-ri 2 0) (call "rt_w2s_qs_prefault")))
+                   nil))
+         (post-ir (if eager-p
+                    (reverse (xa-asm nil (lea-rip 3 (cat "xa_qs_st_" (str nlazy))) (call "xa_qs_fix") (mov-ri 3 7)))
+                    nil))
+         (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sstr pre-ir post-ir))
+         (qs-ir0 (xa-qs-sharded-routines-ir nlazy share-p))
+         (qs-ir (if bg-p (xa-append-fast qs-ir0 (reverse (xa-qs-bg-kick-ir nil nil))) qs-ir0))
+         (sst2 (xa-stream-add-ir qs-ir 4194304 (cdr ipr))))
+    (list (xa-cmod-upd (car ipr) :quos (reverse eager)) sst2
+      (xa-qs-sharded-data descs (nth 1 pk) (nth 4 hres) (reverse (nth 3 pk)) (nth 2 pk) (nth 1 dd) qmod1)
+      top-cres1)))
+
 ;; Compile `xa_init_program` and static-quote tables for M4b ELF builds, automatically sharding large non-`-Os` DAGs
-;; (`g-ncells >= 4096`, `>= 2` shards, within global deduplication/BSS/packed budgets) into 64B/4KiB-isolated lazy shards.
-;; Checks cell/BSS budgets BEFORE packing shards and reuses the single global hash/pack on fallback.
+;; (4096+ cells, 2+ shards, mostly disjoint) into lazy cache-line-isolated shards that store each shared cell once.
+;; Only a rejected split hashes and packs the whole DAG again for the monolithic image.
 ;; Returns `(list modf sst2 qs-data top-cres1)`.
 (def xa-air-m4b-compile-init-program-qs-full (cmod top-fn sst top-cres bg-p)
   (let* ((qmod0 (xa-cmod-upd cmod :code nil :cold nil))
          (rquos (reverse (xa-cmod-xcmquos qmod0)))
-         (cnt-pr (xa-qs-static-counted rquos nil 0))
-         (sq-cnt (car cnt-pr)) (tot-raw (cdr cnt-pr)))
+         (cnt-l (xa-qs-static-counted rquos nil 0 nil))
+         (sq-cnt (nth 0 cnt-l)) (tot-raw (nth 1 cnt-l)) (small (nth 2 cnt-l)) (eager-p (pairp small)))
     (if (null sq-cnt)
-      (let* ((ipr (xa-air-m4b-init-program-core qmod0 rquos top-fn sst nil))
+      (let* ((ipr (xa-air-m4b-init-program-core qmod0 rquos top-fn sst nil nil))
              (sst1 (if bg-p (xa-stream-add-ir (reverse (xa-qs-bg-kick-ir nil nil)) 4194304 (cdr ipr)) (cdr ipr))))
         (list (car ipr) sst1 nil top-cres))
       (let ((shards (if (and (not (xa-cmod-opt-size-p qmod0)) (fx>= tot-raw 4096) (fx>= (xa-list-len sq-cnt) 8))
                       (xa-qs-cluster-shards sq-cnt tot-raw qmod0 sst top-cres)
-                      nil)))
+                      nil))
+            (sq-all (xa-qs-strip-counted sq-cnt nil)))
         (if (fx< (xa-list-len shards) 2)
-          (xa-qs-compile-mono qmod0 (xa-qs-strip-counted sq-cnt nil) top-fn sst top-cres bg-p)
-          (let* ((sq-all (xa-qs-strip-counted sq-cnt nil))
-                 (hres (xa-qs-hash-shards shards qmod0))
-                 (sres (nth 0 hres)) (qmod1 (nth 1 hres)) (src-rev0 (nth 2 hres))
-                 (nsrcs (nth 3 hres)) (wide-rev (nth 4 hres))
-                 (stots (xa-qs-sres-totals sres 0 0)) (sh-cells (car stots)) (sh-bss (cdr stots))
-                 (mh (xa-qs-hash-shards (list sq-all) qmod0))
-                 (msres (nth 0 mh)) (g-ncells (nth 2 (car msres)))
-                 (mono-bss (fxand (fx+ (fx* g-ncells 24) 15) -16))
-                 (bss-pad (let ((p (fxshr mono-bss 2))) (if (fx> p 163840) p 163840)))
-                 (pre-ok (and (fx>= g-ncells 4096)
-                              (fx<= sh-cells (fx+ g-ncells (fxshr g-ncells 2)))
-                              (fx<= (fx+ sh-bss 4096) (fx+ mono-bss bss-pad)))))
-            (if (not pre-ok)
-              (let ((mpk (xa-qs-pack-shards msres (nth 2 mh) (nth 3 mh) (nth 1 mh))))
+          (xa-qs-compile-mono qmod0 sq-all top-fn sst top-cres bg-p)
+          (let* ((hres (xa-qs-hash-shards (if eager-p (cons small shards) shards) qmod0))
+                 (dd (xa-qs-dedup-shards (nth 0 hres) eager-p)))
+            (if (null dd)
+              (let* ((mh (xa-qs-hash-shards (list sq-all) qmod0)) (m (car (nth 0 mh)))
+                     (mpk (xa-qs-pack-shards (list (list (nth 0 m) (nth 1 m) (nth 2 m) 0))
+                            (nth 2 mh) (nth 3 mh) (nth 1 mh) 1)))
                 (xa-qs-emit-mono-from-packed mh mpk sq-all top-fn sst top-cres bg-p))
-              (let* ((pk (xa-qs-pack-shards sres src-rev0 nsrcs qmod1))
-                     (mpk (xa-qs-pack-shards msres (nth 2 mh) (nth 3 mh) (nth 1 mh)))
-                     (m-pack-len (len (nth 2 mpk)))
-                     (pk-pad (let ((p (fxshr m-pack-len 2))) (if (fx> p 8192) p 8192))))
-                (if (fx> (fx+ (len (nth 2 pk)) 64) (fx+ m-pack-len pk-pad))
-                  (xa-qs-emit-mono-from-packed mh mpk sq-all top-fn sst top-cres bg-p)
-                  (let* ((descs (nth 0 pk)) (all-roots (nth 1 pk)) (packed-all (nth 2 pk))
-                         (total-bss (nth 3 pk)) (new-src-rev (nth 4 pk)) (chk-map (nth 5 pk))
-                         (sstr (list (nth 0 sst) (nth 1 sst) (xa-qs-rewrite-codeacc (nth 2 sst) chk-map nil nil)))
-                         (top-cres1 (if (null top-cres) nil (xa-qs-rewrite-chunk top-cres chk-map)))
-                         (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-qs-qid-set sq-all (map)) nil))
-                         (pre-ir (if (xa-qs-prefault-p tot-raw)
-                                   (reverse (xa-asm nil (lea-rip 7 "xa_qs_pf_word") (mov-ri 6 0) (mov-ri 2 0) (call "rt_w2s_qs_prefault")))
-                                   nil))
-                         (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sstr pre-ir))
-                         (nsh (xa-list-len descs))
-                         (qs-ir0 (xa-qs-sharded-routines-ir nsh))
-                         (qs-ir (if bg-p (xa-append-fast qs-ir0 (reverse (xa-qs-bg-kick-ir nil nil))) qs-ir0))
-                         (sst2 (xa-stream-add-ir qs-ir 4194304 (cdr ipr))))
-                    (list (car ipr) sst2
-                      (xa-qs-sharded-data descs all-roots wide-rev (reverse new-src-rev) packed-all total-bss qmod1)
-                      top-cres1)))))))))))
+              (xa-qs-emit-sharded hres dd (xa-append-fast small sq-all) eager-p tot-raw top-fn sst top-cres bg-p))))))))
 
 ;; True when any function in `fns` contains a >= 4-block PWF probe site that needs `ro-fns` in `lpost`.
 (def xa-air-m4b-any-probe-fns-p (fns)

@@ -835,6 +835,15 @@ It stays resident in every process, setting the startup time and memory floor of
   On AArch64, [`xa-be-a64-qs-routines-ir`](../src/be/a64/xa_be_a64.aln#L1728) uses acquire/release ordering
   (`ldar`/`stlr`) and ARMv8.0 `ldaxr`/`stlxr` locking while preserving all registers and NZCV flags across
   frameless leaves and `csel` diamonds.
+- **Sharded images (x86-64 ELF64)**: a program with 4096+ quoted cells splits its DAG into lazy shards in
+  source order (up to 32, or up to 256 shards for a compiler-sized DAG; 222 lazy shards on the compiler), so a run
+  unpacks only the quotes it reaches. When at least 256 cells are shared across shards, those shared cells are stored
+  once in a common shard that [`xa-qs-dedup-shards`](../src/comp/xa_comp_modexp_x64.aln) places first and every other
+  shard unpacks before itself; splits that overlap too heavily or exceed the 2,097,152-cell index limit fall back to
+  the monolithic image. Pair quotes of 1 to 3 cells form one more shard that `xa_init_program` unpacks right after the
+  constant freeze, replacing a startup `rt_b_cons` call per cell with no guard at the use site. Quote slots hold
+  link-time cell addresses. The `.bss` cell buffer is live constant data, not scratch space: pages are only touched when
+  a shard unpacks, so moving it to `mmap` would not save memory.
 - **Prefault helpers**: only a compiler-sized x86-64 DAG (64Ki unpacked cells or more, [`xa-qs-prefault-p`](../src/xa_comp_mod_m4b.aln#L19)) starts the background helpers that prefault the `.bss` cell buffer and first nursery. Smaller tools and AArch64/Mach-O builds unpack lazily without starting a helper process.
 - **Budget**: `alien-test` Phase 0 runs the allocation-free
   `build/alien-compiler --gc-stats --call xa-qs-min-cells` and fails when its `ALLOC_BYTES` exceeds

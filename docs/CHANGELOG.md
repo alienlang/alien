@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The x86-64 compiler binary needs 15% less `.bss` and starts with a 34% smaller
+  [init prefix](internals.md#init-prefix-and-static-quote-images). Lazy quote shards now store shared cells once when at
+  least 256 cells are shared across shards, small quotes unpack from a packed image instead of 12,000 startup `cons`
+  calls, and quote slots hold link-time addresses. Compiles materialize about 20% fewer quoted cells. Large user programs
+  with many cross-shard shared or small quotes can also reduce `.bss` and startup `.text`.
 - Exact image diffs in [`lib/devtools_mods/image_qa.aln`](../lib/devtools_mods/image_qa.aln) no longer allocate for
   every pixel. For two 4096x4096 RGBA8 images on x86-64 at the default `-O1`, with alpha excluded and threshold 0, the
   median time fell from 217 to 7.6 ms with one changed pixel and from 533 to 96 ms with every pixel changed to random
