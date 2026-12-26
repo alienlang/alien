@@ -112,3 +112,39 @@ Choose a physical core whose two hardware threads are idle. The recorded run use
 ```sh
 ./bench/zstd/run_bench.aln --cpu 38 --rounds 7 --iters 15 --warmup 3 --out-json bench/zstd/results.json
 ```
+
+## Compression benchmark
+
+[`run_compress_bench.aln`](run_compress_bench.aln) sweeps six deterministic corpora across levels 1, 3, 6, 9, 12 and 19. The Alien worker is [`bench_compress.aln`](bench_compress.aln), and the C worker is [`bench_compress_libzstd.c`](bench_compress_libzstd.c). No results from it are published yet, because the encoder is still catching up with the decoder.
+
+The driver believes what the encoder declares, not what the command line asked for. That rule drives most of the design:
+
+- The worker's `caps` operation declares two ceilings and the context mode, then probes which checksum requests the encoder honors. `zstd-compress-opts-par` accepts levels 0 to 9, so `alien_api_max_level` is 9. Every level from 6 up picks the same scan parameters, though, which means levels 7 to 9 repeat level 6 byte for byte on every input. The driver therefore times against an effective ceiling of 6 (`alien_max_level`), because a digest probe can't distinguish level 9 from level 6 and shouldn't pretend otherwise. The encoder also always writes the XXH64 checksum, so the harness reports `alien_check: 1`.
+- A level above the effective ceiling is `unsupported`. The row keeps the libzstd reference arms, but it has no Alien compression arm and no head-to-head Alien vs libzstd ratio. `--allow-clamped` runs Alien at the effective ceiling itself and marks the row `clamped`, and that row doesn't publish a head-to-head ratio either. The per-arm `raw_to_compressed_ratio` values still appear, since they only describe each arm on its own.
+- A supported level doesn't earn a comparison just by running. Before timing a corpus, the driver probes every Alien level up to the highest one its rows need, so leaving level 1 out of the sweep won't hide anything. When a level produces the exact same SHA-256 frame as an earlier level on that corpus, the row records `alien_same_frame_as_level`, prints the duplicate plainly, and withholds its head-to-head speed and size ratios as JSON `null`. This isn't hypothetical: on the current 1 MiB source corpus, levels 3 and 6 both produce the level 1 frame. Their arm times remain in the JSON as real observations, but they don't collect a higher-level ratio for level 1 work. Repeating an effective level in a later row counts as a duplicate too.
+- Only a supported, distinct level with a matching checksum mode carries a compression comparison. While Alien always writes the checksum, its opponent is `libzstd --check`, and the checksum-off arm stays a reference. The console also gives the size ratio a direction, as in "Alien frame 3.29x larger", rather than leaving readers to guess whose frame grew. Once the worker passes a checksum option through and the encoder honors `check=0`, the probe moves the comparison without a driver change.
+- The worker itself refuses a level above the effective ceiling and an ignored checksum request, so a caller can't time either by accident.
+
+Context reuse stays visible, because it isn't matched yet. Alien compression is stateless through `zstd-compress-opts-par`, while libzstd reuses a `ZSTD_CCtx`. Decompression reuses a workspace on both sides. The console, the JSON header and every arm record name the mode they used. When `zstd/make-cctx` lands, the worker threads that context through its timed loop and reports `reusable-cctx`, and the driver needs no matching change.
+
+Each round rotates every compression and decompression arm together through a Williams order (`bench/balanced-order`). Rotation alone isn't carryover balance, though, so each row records its `arm_count` and answers `carryover_balanced` for itself. The answer is true only when `--rounds` is a positive multiple of that row's arm count. Rows with an Alien arm have 8 arms and unsupported rows have 6, which is why 8 rounds balance only the first kind, 6 rounds balance only the second, and a publishable sweep containing both needs a multiple of 24. Shorter tracking runs stay useful for iteration, but the JSON labels them unbalanced wherever they are. Decompression takes its own `--dec-iters` and `--dec-warmup`, because it runs much faster than compression.
+
+Setup writes the frames once and discards its times, and every later round must reproduce the same compressed size and SHA-256 for each arm. That check also proves each decoder read the frame setup wrote. Both decoders read the identical libzstd frames, so decompression ratios hold even where compression ratios don't.
+
+Every worker re-proves the golden SHA-256 before it reports a time, and it doesn't stop there. Each timed loop checks its output length on every iteration, then hashes the destination buffer it actually left behind once the last sample is recorded. Hashing after timing costs the samples nothing, while still keeping a byte flip in the final timed output from borrowing the digest of an untimed verification call. The driver checks that `timed_sha256` against the frame digest for compression arms and the golden raw digest for decompression arms, on both the Alien and C sides.
+
+The JSON keeps every timed sample and every round median, with the median of round medians as the headline. The header records the git revision and dirty state, the C compiler version, the resolved libzstd, the declared capabilities and the load around the run. It hashes both compiler binaries as well, because `build/alien` is the front end and it delegates code generation to `build/alien-compiler`, so the front end alone wouldn't identify the compiler that built the worker. Those facts come from before timing, apart from the closing load average.
+
+Strict pinning is the default and takes exactly one CPU id. `taskset` accepts `--cpu 0-3`, but a benchmark pinned to four CPUs isn't pinned, so the driver rejects ranges and lists before it probes the kernel mask. Use `--allow-unpinned` for container tracking only, and the JSON records `"pinned": false`. Numeric flags are just as strict: rounds, iteration counts, warmups and levels take plain digits, and values such as `abc` or `2x` stop the run with the flag named.
+
+### Reproducing the compression run
+
+Run the self-test first. It needs no pinning and publishes nothing, but it does compile the workers and probe the real encoder. The ceiling probe checks both sides of the effective ceiling on a real corpus, with no bypass at level 19: the level below has to differ, while the level above and level 19 have to match where those levels exist. A ceiling declared too low fails even when a plateau ends a few levels up, and one declared inside a plateau fails because the level below it isn't distinct. Missing `cc` or a confirmed missing libzstd skips only the C checks, whereas a C worker that won't compile fails the self-test.
+
+```sh
+PATH="$PWD/build:$PATH" ./bench/zstd/run_compress_bench.aln --self-test
+PATH="$PWD/build:$PATH" ./bench/zstd/run_compress_bench.aln --cpu 38 --rounds 24 --iters 5 --hi-iters 3 --warmup 2 --dec-iters 15 --dec-warmup 3 --size both --out-json bench/zstd/compress_results.json
+cc -O3 -Wall -Wextra bench/zstd/bench_compress_libzstd.c -lzstd -o /tmp/bench_compress_c
+```
+
+The 24 rounds are the point of that command, since they're what balance both row shapes at once. Add `--allow-clamped` when you want the Alien ceiling arm beside the level 9, 12 and 19 reference arms. Use `--levels` and `--corpora` to cut the sweep down while iterating, and expect any shorter round count to come back labeled unbalanced where its rows don't complete whole cycles.
