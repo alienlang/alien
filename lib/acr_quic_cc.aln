@@ -15,7 +15,9 @@
     cids-on-peer-new cids-pop-peer
     icbrt cubic-k-ms cubic-w-cubic cubic-new-cong cubic-on-path-change cubic-rtt-update
     cubic-on-ack cubic-on-loss cubic-burst-cap
-    stream-sendable-delta stream-del-delta close-tx-drained)
+    stream-sendable-delta stream-del-delta close-tx-drained
+    PendQ pendq-n pendq-raised pendq-with-raised pendq-empty pendq-empty-p pendq-list pendq-push
+    pendq-push-all pendq-requeue pendq-raise pendq-take pendq-cap credit-withheld)
   (import acr_quic_wire :as w)
 
   ;; ==========================================================================
@@ -422,4 +424,64 @@
   ;; streams (including FC-blocked streams) have all drained.
   (def (close-tx-drained f) ((q w/SidQ) (pend (list f)) (sent (w/SentTree f))
                              (sendable-n i64)) -> bool
-    (and (w/sidq-empty-p q) (null pend) (fx= (w/sn-count sent) 0) (fx<= sendable-n 0))))
+    (and (w/sidq-empty-p q) (null pend) (fx= (w/sn-count sent) 0) (fx<= sendable-n 0)))
+
+  ;; ==========================================================================
+  ;; 5. Queued control frames
+  ;; ==========================================================================
+
+  ;; Frames waiting for a packet in one space: front in order, back reversed, their count n, and the connection limits
+  ;; raised since they were last sent as bits: 1 MAX_DATA, 2 bidirectional and 4 unidirectional MAX_STREAMS. A raised limit
+  ;; is one bit however often it rises, and only its latest value is sent.
+  (struct (PendQ f) (front (list f)) (back (list f)) (n i64) (raised i64))
+
+  ;; Nothing queued.
+  (def (pendq-empty f) () -> (PendQ f) (make-pendq nil nil 0 0))
+
+  ;; True when there is nothing to send.
+  (def (pendq-empty-p f) ((q (PendQ f))) -> bool
+    (and (null (pendq-front q)) (null (pendq-back q)) (fx= (pendq-raised q) 0)))
+
+  ;; Queued frames in order, without raised limits.
+  (def (pendq-list f) ((q (PendQ f))) -> (list f)
+    (if (null (pendq-back q)) (pendq-front q) (append (pendq-front q) (reverse (pendq-back q)))))
+
+  ;; Queue frame x behind the others in O(1).
+  (def (pendq-push f) ((q (PendQ f)) (x f)) -> (PendQ f)
+    (make-pendq (pendq-front q) (cons x (pendq-back q)) (fx+ (pendq-n q) 1) (pendq-raised q)))
+
+  ;; Queue frames xs in order behind the others.
+  (def (pendq-push-all f) ((q (PendQ f)) (xs (list f))) -> (PendQ f)
+    (if (null xs) q (pendq-push-all (pendq-push q (car xs)) (cdr xs))))
+
+  ;; Queue frames xs in order ahead of the others.
+  (def (pendq-requeue f) ((q (PendQ f)) (xs (list f))) -> (PendQ f)
+    (if (null xs) q (make-pendq (append xs (pendq-front q)) (pendq-back q) (fx+ (pendq-n q) (len xs)) (pendq-raised q))))
+
+  ;; Mark the limits in bits as raised.
+  (def (pendq-raise f) ((q (PendQ f)) (bits i64)) -> (PendQ f) (pendq-with-raised q (fxor (pendq-raised q) bits)))
+
+  ;; Move the first k of fs onto acc, giving (moved-reversed . rest).
+  (def- (split-rev f) ((fs (list f)) (k i64) (acc (list f))) -> (pair (list f) (list f))
+    (if (or (fx<= k 0) (null fs)) (cons acc fs) (split-rev (cdr fs) (fx- k 1) (cons (car fs) acc))))
+
+  ;; Take the first k queued frames; returns (taken-reversed . rest).
+  (def (pendq-take f) ((q (PendQ f)) (k i64)) -> (pair (list f) (PendQ f))
+    (let ((r (split-rev (pendq-list q) k nil)))
+      (cons (car r) (make-pendq (cdr r) nil (fx- (pendq-n q) (len (car r))) (pendq-raised q)))))
+
+  ;; Queued frames from which on closed peer streams earn no MAX_STREAMS credit until some were sent. Each peer stream can
+  ;; leave a RESET_STREAM and a STOP_SENDING behind, so this bounds what a peer that opens and cancels streams can queue
+  ;; to this plus two frames per stream of the window. A peer that respects the limits it was sent is only delayed.
+  (def pendq-cap () -> i64 256)
+
+  ;; Credit for the streams of one kind that closed while credit was withheld: (flow . new limit or 0).
+  (def- withheld-one ((fl w/QFlow) (w i64) (uni bool)) -> (pair w/QFlow i64)
+    (let ((k (fx- (if uni (w/qflow-peer-uni-closed fl) (w/qflow-peer-bidi-closed fl)) 1)))
+      (if (fx< k 0) (cons fl 0)
+        (w/flow-credit-streams (if uni (w/qflow-with-peer-uni-closed fl k) (w/qflow-with-peer-bidi-closed fl k)) w uni))))
+
+  ;; Raise both stream limits for window w to what the closed streams earned: (flow . raised limits as pendq-raise bits).
+  (def credit-withheld ((fl w/QFlow) (w i64)) -> (pair w/QFlow i64)
+    (let* ((b (withheld-one fl w nil)) (u (withheld-one (car b) w t)))
+      (cons (car u) (fxor (if (fx> (cdr b) 0) 2 0) (if (fx> (cdr u) 0) 4 0))))))
