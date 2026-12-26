@@ -262,6 +262,13 @@ The `alien` CLI can emit a temporary `.o` and invoke host `cc` or `ar` directly 
 
 For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT`) for CLI linking. `--android-api` defaults to 26. For COFF objects, use a Win64-compatible toolchain and link the required Windows import libraries. Neither WebAssembly target takes `--link-*` flags.
 
+**Windows x64 linking:** build `app.obj` on Linux or macOS with `alien --target win64 --file app.aln --out-obj app.obj`. In an x64 Native Tools prompt on Windows, use either recipe. `lld-link` comes with LLVM or the Visual Studio C++ Clang tools. CI runs both.
+
+```bat
+link.exe /subsystem:console /entry:main /nodefaultlib app.obj kernel32.lib ws2_32.lib bcrypt.lib
+lld-link.exe /subsystem:console app.obj kernel32.lib ws2_32.lib bcrypt.lib libcmt.lib
+```
+
 **Linux host linking contract:**
 
 - Linux `--out-obj` (`--lib` and C-main objects) and `.a` archives call standard POSIX `pthread_*`, `getauxval`, and `clock_gettime` for thread-local GC contexts, stack-limit probing, and vDSO wall-clock reads.

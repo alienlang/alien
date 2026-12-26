@@ -57,6 +57,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   that cannot fit the context is rejected before tokenization, and dirty KV block-table rows upload in one
   bounds-checked RPC per 64 rows. In the scheduler simulation calibrated to 4x A100 runs, C=32 ITL p99 falls from
   107.7 to at most 68 ms (70B) and from 109.9 to at most 68 ms (235B); live GPU confirmation is pending.
+- **Windows CI and installer readiness:** Multi-target CI now has a native Windows x64 job. It links stock COFF programs with `link.exe` and `lld-link`, runs them, calls an Alien library from C and tests `install.ps1` under Windows PowerShell 5.1 and PowerShell 7. The installer, still disabled, now survives stale lock files, briefly locked files, .NET Framework before 4.7.2 and failed cleanup or `PATH` updates. The [promotion checklist](designs/compiler/release-distribution.md#windows-promotion-checklist) lists what remains before Windows packages ship.
 - Extended the benchmark chart refresh to the AlienFS, AlienHAL, AlienBoot, AlienKey Vault, and Desktop light/dark pairs, the adaptive Web and OS charts, and legacy single-mode cards. Aligned the ML Mobile renderer and documented the shared palette without changing benchmark data.
 - Removed recursion-depth overrides from the generated desktop Lean certificate. Its wire proof uses
   `decide +kernel`; certificate statements and axiom reports are unchanged.

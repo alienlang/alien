@@ -6,6 +6,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import data.yaml :as y)
+(import result :as res)
 ;; Fake curl: requires the strict flags, logs the URL, then copies from the local mirror or exits 22 like a 404.
 (def- curl-shim () -> str
   (cat "#!/bin/sh\n[ \"$1 $2 $3 $4 $5 $6\" = '-q --proto =https --proto-redir =https --tlsv1.2' ] || exit 90\n"
@@ -174,6 +176,305 @@
                  "$e=$null; [void][Management.Automation.Language.Parser]::ParseFile($env:F,[ref]$null,[ref]$e); exit $e.Count") "")))
         (check "install.ps1 syntax" (= (at r 0) 0) r)))))
 
+;; True when every byte of text from i on is ASCII. Windows PowerShell 5.1 misreads other scripts without a BOM.
+(def- ascii-p ((text str) (i i64)) -> bool
+  (cond ((fx>= i (len text)) t) ((fx>= (at text i) 128) nil) (t (ascii-p text (fx+ i 1)))))
+
+;; Drops a shell comment: a # at the start of the line or after a space. Inside a string this drops too much,
+;; so the command loses its end mark and is reported.
+(def- strip-hash ((line str) (i i64)) -> str
+  (cond ((fx>= i (len line)) line)
+    ((and (fx= (at line i) 35) (or (fx= i 0) (fx= (at line (fx- i 1)) 32))) (sub line 0 i))
+    (t (strip-hash line (fx+ i 1)))))
+
+;; Words of a line, which blanks or tabs separate.
+(def- words ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((equal (car xs) "") (words (cdr xs) acc)) (t (words (cdr xs) (cons (car xs) acc)))))
+
+;; Joins script lines like bash. A final backslash disappears together with the line break, even inside a word, and a
+;; final pipe or && continues. Leaves one space between words.
+(def- logical-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let* ((line (car lines)) (n (len line)) (text (s/trim line)) (more (pairp (cdr lines))))
+      (cond ((and more (s/ends-with line "\\")) (logical-lines (cons (cat (sub line 0 (fx- n 1)) (cadr lines)) (cddr lines)) acc))
+        ((and more (or (s/ends-with text "|") (s/ends-with text "&&"))) (logical-lines (cons (cat text " " (cadr lines)) (cddr lines)) acc))
+        (t (logical-lines (cdr lines) (cons (string-join (words (s/split-str (s/replace-all line "\t" " ") " ") nil) " ") acc)))))))
+
+;; Stands for script text that a release job must not have, because it could hide a command from this check.
+(def- unreadable () -> str "sha256sum <unreadable>")
+
+;; Quote that is still open at the end of a line which starts inside quote q: 0 for none, else its byte.
+(def- open-quote ((line str) (i i64) (q i64)) -> i64
+  (if (fx>= i (len line)) q
+    (let ((c (at line i)))
+      (cond ((and (fx= c 92) (not (fx= q 39))) (open-quote line (fx+ i 2) q))
+        ((and (fx= q 0) (or (fx= c 34) (fx= c 39))) (open-quote line (fx+ i 1) c))
+        ((and (not (fx= q 0)) (fx= c q)) (open-quote line (fx+ i 1) 0))
+        (t (open-quote line (fx+ i 1) q))))))
+
+;; Replaces lines that are data: those that start inside a quote, and all of a script from its first here-document on.
+;; One that has a command name becomes unreadable.
+(def- code-lines ((lines (list str)) (q i64) (doc bool) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let* ((line (car lines)) (data (or doc (not (fx= q 0)))) (now (or doc (s/contains (s/replace-all line "<<<" "") "<<"))))
+      (code-lines (cdr lines) (open-quote line 0 q) now
+        (cons (cond ((not data) line) ((s/contains line "sha256sum") (unreadable)) (t "")) acc)))))
+
+;; Lines without their shell comments.
+(def- strip-all ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc) (strip-all (cdr lines) (cons (strip-hash (car lines) 0) acc))))
+
+;; Commands of one decoded script. Bash keeps a carriage return as part of a word, so a script with one is unreadable.
+(def- script-commands ((text str)) -> (list str)
+  (if (s/contains text "\r") (list (unreadable)) (code-lines (logical-lines (strip-all (s/split-lines text) nil) nil) 0 nil nil)))
+
+;; Commands of the run: scripts of steps, one script at a time so that none continues into the next. acc is in reverse.
+(def- step-commands (steps (acc (list str))) -> (list str)
+  (if (null steps) (reverse acc)
+    (step-commands (cdr steps)
+      (match (y/yaml-get-str (car steps) "run") ((res/Some text) (append (reverse (script-commands text)) acc)) (_ acc)))))
+
+;; Commands that the steps of a job run. The YAML reader decodes every spelling of a script, such as folded or quoted.
+(def- job-commands (workflow (job str)) -> (list str)
+  (match (y/yaml-get-path workflow (list "jobs" job "steps")) ((res/Some (y/YSeq steps)) (step-commands steps nil)) (_ nil)))
+
+;; Puts prefix before each of alts and each of ends after it, in the order of a shell.
+(def- cross ((prefix str) (alts (list str)) (ends (list str)) (left (list str))) -> (list str)
+  (cond ((null alts) nil) ((null left) (cross prefix (cdr alts) ends ends))
+    (t (cons (cat prefix (car alts) (car left)) (cross prefix (if (null (cdr left)) (cdr alts) alts) ends (if (null (cdr left)) ends (cdr left)))))))
+
+;; Expands the {a,b} lists of a word like bash. Nil when they are nested, unbalanced or without a comma.
+(def- expand-braces ((word str)) -> (list str)
+  (let ((open (s/index-of word "{")) (close (s/index-of word "}")))
+    (cond ((and (fx< open 0) (fx< close 0)) (list word))
+      ((or (fx< open 0) (fx< close open)) nil)
+      (t (let ((body (sub word (fx+ open 1) close)) (ends (expand-braces (sub word (fx+ close 1) (len word)))))
+           (if (or (null ends) (s/contains body "{") (not (s/contains body ","))) nil
+             (cross (sub word 0 open) (s/split-str body ",") ends ends)))))))
+
+;; True when word has only characters whose meaning is known here. Quotes, $, backquotes, ?, [ and the like fail.
+(def- plain-word-p ((word str) (i i64)) -> bool
+  (or (fx>= i (len word))
+    (and (s/contains "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-{},*" (sub word i (fx+ i 1))) (plain-word-p word (fx+ i 1)))))
+
+;; Whether one of the expanded names, each with at most one *, stands for the asset: yes, no or unknown.
+(def- names-asset ((names (list str)) (asset str) (seen str)) -> str
+  (if (null names) seen
+    (let* ((parts (s/split-str (car names) "*")) (n (len parts)))
+      (cond ((> n 2) "unknown")
+        ((if (= n 1) (equal (car names) asset)
+           (and (>= (len asset) (fx- (len (car names)) 1)) (s/starts-with asset (car parts)) (s/ends-with asset (cadr parts))))
+         (names-asset (cdr names) asset "yes"))
+        (t (names-asset (cdr names) asset seen))))))
+
+;; Whether the operands name the asset: yes, no or unknown. One operand that cannot be evaluated makes all unknown.
+(def- operands-name ((words (list str)) (asset str) (seen str)) -> str
+  (cond ((null words) seen) ((equal (car words) "") (operands-name (cdr words) asset seen))
+    (t (let* ((names (if (plain-word-p (car words) 0) (expand-braces (car words)) nil))
+              (now (if (null names) "unknown" (names-asset names asset seen))))
+         (if (equal now "unknown") now (operands-name (cdr words) asset now))))))
+
+;; Operand texts between the fixed parts of a command, or nil when rest is not exactly those parts and operands.
+(def- slots ((rest str) (parts (list str)) (acc (list str))) -> (list str)
+  (if (null parts) (if (equal rest "") (reverse acc) nil)
+    (let ((i (s/index-of rest (car parts))))
+      (if (fx< i 0) nil (slots (sub rest (fx+ i (len (car parts))) (len rest)) (cdr parts) (cons (sub rest 0 i) acc))))))
+
+;; Operand texts of a line that is the command with the given parts and nothing else, or nil.
+(def- match-command ((line str) (parts (list str))) -> (list str)
+  (if (s/starts-with line (car parts)) (slots (sub line (len (car parts)) (len line)) (cdr parts) nil) nil))
+
+;; True when each operand text names the asset (want) or does not (not want). False when one cannot be evaluated.
+(def- all-name-p ((texts (list str)) (asset str) (want bool)) -> bool
+  (or (null texts)
+    (and (equal (operands-name (s/split-str (car texts) " ") asset "no") (if want "yes" "no")) (all-name-p (cdr texts) asset want))))
+
+;; Number of lines that are the command, or -1 when one of them has wrong operands.
+(def- count-command ((lines (list str)) (parts (list str)) (asset str) (want bool) (n i64)) -> i64
+  (if (null lines) n
+    (let ((texts (match-command (car lines) parts)))
+      (cond ((null texts) (count-command (cdr lines) parts asset want n))
+        ((all-name-p texts asset want) (count-command (cdr lines) parts asset want (fx+ n 1)))
+        (t -1)))))
+
+;; Commands of the release jobs that must list the asset exactly when it ships: #(job label fixed parts). Each must be a
+;; whole line, so the same text in quotes, behind echo or before || does not count.
+(def- release-commands () -> (list (vec any))
+  (list (vec "verify" "inventory and checksums" (list "(cd dist && test \"$(ls -A)\" = \"$(printf '%s\\n' " ")\" && sha256sum -- " " > SHA256SUMS.txt)"))
+    (vec "publish" "asset list" (list "names=$(printf '%s\\n' " ")"))
+    (vec "publish" "upload comparison" (list "(cd dist && sha256sum " " | cmp - SHA256SUMS.txt)"))
+    (vec "publish" "download comparison" (list "(cd live && sha256sum " " | cmp - SHA256SUMS.txt)"))))
+
+;; True when line is one of the known commands of job.
+(def- known-command-p ((line str) (job str) (cmds (list (vec any)))) -> bool
+  (and (pairp cmds) (or (and (equal (at (car cmds) 0) job) (pairp (match-command line (at (car cmds) 2)))) (known-command-p line job (cdr cmds)))))
+
+;; Lines of job that compute checksums or set the asset list in a form this check does not know.
+(def- stray-commands ((lines (list str)) (job str) (acc (list str))) -> (list str)
+  (cond ((null lines) acc)
+    ((and (or (s/contains (car lines) "sha256sum") (s/contains (car lines) "names=")) (not (known-command-p (car lines) job (release-commands))))
+     (stray-commands (cdr lines) job (cons (cat "release.yml " job " job: unknown form of a checked command: " (car lines)) acc)))
+    (t (stray-commands (cdr lines) job acc))))
+
+;; Reports each command that disagrees with want, has operands that cannot be evaluated or is missing.
+(def- command-problems ((cmds (list (vec any))) workflow (asset str) (want bool)) -> (list str)
+  (if (null cmds) nil
+    (let ((c (car cmds)) (rest (command-problems (cdr cmds) workflow asset want)))
+      (if (> (count-command (job-commands workflow (at c 0)) (at c 2) asset want 0) 0) rest
+        (cons (cat "install.ps1 and the release.yml " (at c 0) " " (at c 1) " disagree on Windows, or its operands are dynamic") rest)))))
+
+;; All problems of the release workflow. This reads commands, not control flow.
+(def- release-problems ((release str) (asset str) (want bool)) -> (list str)
+  (match (y/yaml-parse release)
+    ((res/Ok workflow)
+     (append (command-problems (release-commands) workflow asset want) (stray-commands (job-commands workflow "verify") "verify" nil)
+       (stray-commands (job-commands workflow "publish") "publish" nil)))
+    ((res/Err why) (list (cat "release.yml cannot be read: " why)))))
+
+;; Checks the evaluation of shell words on forms that release.yml may use and on forms that must stay unknown.
+(def- check-operands () !io
+  (let* ((asset "alien-windows-x86_64.zip")
+         (eval (lambda (text) (operands-name (s/split-str text " ") asset "no")))
+         (yes (list (eval "a.txt alien-windows-x86_64.zip") (eval "alien-{linux-x86_64.tar.gz,windows-x86_64.zip}") (eval "alien-{darwin,windows}-{arm64,x86_64}{.tar.gz,.zip}")
+                (eval "alien-windows-x86_64{,.sig}.zip") (eval "alien-*") (eval "alien-*.{gz,zip}")))
+         (no (list (eval "alien-{darwin-arm64,linux-x86_64}.tar.gz") (eval "alien-{linux-x86_64,windows-x86_64.zip}.tar.gz") (eval "alien-*.tar.gz") (eval "alien-windows-x86_64.zip.sig")))
+         (unknown (list (eval "$assets") (eval "alien-$os.zip") (eval "\"alien-windows-x86_64.zip\"") (eval "alien-{a,{b,windows-x86_64.zip}}") (eval "alien-{a,b") (eval "a}b{c,d}")
+                    (eval "alien-{windows-x86_64.zip}") (eval "alien-{1..3}") (eval "alien-window?-x86_64.zip") (eval "alien-*-*.zip") (eval "alien-windows-x86_64.zip $(ls)"))))
+    (check "release operands: brace lists expand, dynamic forms are unknown"
+      (and (equal yes '("yes" "yes" "yes" "yes" "yes" "yes")) (equal no '("no" "no" "no" "no"))
+        (equal unknown '("unknown" "unknown" "unknown" "unknown" "unknown" "unknown" "unknown" "unknown" "unknown" "unknown" "unknown")))
+      (list yes no unknown))))
+
+;; Lists what is wrong with the Windows release state. install.ps1 must match the tools of install.sh. Its last line,
+;; the release commands above and the npm stager must ship Windows together or not at all. accepts is what stager-accepts
+;; saw, or empty when it could not run.
+(def- windows-problems ((ps1 str) (sh-text str) (release str) (accepts str)) -> (list str)
+  (let* ((asset "alien-windows-x86_64.zip")
+         (tail (s/split-str sh-text "TOOLS='"))
+         (tools (if (= (len tail) 2) (car (s/split-str (cadr tail) "'")) ""))
+         (last (car (reverse (s/split-lines (s/trim ps1)))))
+         (enabled (equal last "Install-Alien (-not $NoModifyPath)"))
+         (disabled (s/starts-with last "throw 'alien-install: ")))
+    (append
+      (if (ascii-p ps1 0) nil (list "install.ps1 is not ASCII"))
+      (if (s/contains ps1 (cat "$asset = '" asset "'\n")) nil (list (cat "install.ps1 does not install " asset)))
+      (if (and (> (len tools) 0) (s/contains ps1 (cat "$tools = '" (s/replace-all tools " " "', '") "'\n"))) nil
+        (list "install.ps1 and install.sh list different tools"))
+      (if (or enabled disabled) nil (list "the last line of install.ps1 neither installs nor refuses"))
+      (release-problems release asset enabled)
+      (if (or (equal accepts "") (equal accepts (if enabled "no yes no" "yes no no"))) nil
+        (list "install.ps1 and stage_release_packages.aln disagree on Windows")))))
+
+;; Runs a stager on three releases: the Unix archives alone, those plus the zip, and the same with a wrong zip checksum.
+;; Returns yes or no for each. Running it means that a mention in a comment or in an unused function counts for nothing.
+(def- stager-accepts (repo tmp stager) -> str !exec
+  (let ((r (shell nil (cat "cd \"$1\" || exit 9; zip=alien-windows-x86_64.zip; for k in unix zip bad; do "
+                        "d=$2/dist-$k; rm -rf \"$d\" \"$2/staged\"; mkdir \"$d\" && cp \"$2\"/mirror/stage/*.tar.gz \"$d\" || exit 9; "
+                        "[ $k = unix ] || echo zip >\"$d/$zip\"; (cd \"$d\" && sha256sum -- alien-* >SHA256SUMS.txt) || exit 9; "
+                        "[ $k != bad ] || echo changed >\"$d/$zip\"; "
+                        "if build/alien-run --lib-dir lib \"$3\" -- v1.0.0 \"$d\" \"$2/staged\" 2>\"$2/stage.err\"; then echo yes; else echo no; fi; done")
+             (list repo tmp stager))))
+    (if (= (at r 0) 0) (s/replace-all (s/trim (at r 1)) "\n" " ")
+      (error (cat "stager fixture failed: " (at r 2))))))
+
+;; A release workflow with the given operands for each of its five lists, independent of what the real one ships.
+(def- release-fixture ((inventory str) (sums str) (names str) (dist str) (live str)) -> str
+  (cat "jobs:\n  verify:\n    steps:\n      - run: |\n          (cd dist && test \"$(ls -A)\" = \"$(printf '%s\\n' " inventory
+    ")\" && sha256sum -- " sums " > SHA256SUMS.txt)\n  publish:\n    steps:\n      - run: |\n          names=$(printf '%s\\n' SHA256SUMS.txt "
+    names ")\n            (cd dist && sha256sum " dist " | cmp - SHA256SUMS.txt)\n          (cd live && sha256sum " live
+    " | cmp - SHA256SUMS.txt)\n  pages:\n    steps: []\n"))
+
+;; Checks that every partial, hidden or display-only change to a release state is reported, by number of problems.
+(def- check-windows-mutants ((ps1 str) (sh-text str)) !io
+  (let* ((asset "alien-windows-x86_64.zip") (guard (car (reverse (s/split-lines (s/trim ps1)))))
+         (off (s/replace-all ps1 guard "throw 'alien-install: off'")) (on (s/replace-all ps1 guard "Install-Alien (-not $NoModifyPath)"))
+         (skip "yes no no") (ship "no yes no")
+         (u "alien-{darwin-arm64,linux-aarch64,linux-x86_64}.tar.gz") (z (cat u " " asset))
+         (b "alien-{darwin-arm64.tar.gz,linux-aarch64.tar.gz,linux-x86_64.tar.gz,windows-x86_64.zip}")
+         (all (lambda (x) (release-fixture x x x x x)))
+         (rel (release-fixture u "alien-*.tar.gz" u u u))
+         (count (lambda (script yml seen) (len (windows-problems script sh-text yml seen))))
+         (hidden (lambda (yml) (count off yml skip)))
+         (wrap (lambda (yml end) (s/replace-all yml " | cmp" (cat end "\n              cmp"))))
+         (shown (s/replace-all (s/replace-all rel "\n  verify:\n" (cat "\n  verify:\n    name: Verify " asset "\n    # " asset "\n"))
+                  "\n  publish:\n" (cat "\n  publish:\n    name: Publish " asset "\n    needs: x # " asset "\n")))
+         (states (list (count off rel skip) (count on (all z) ship) (count on (all b) ship) (count on rel skip) (count off (all z) skip) (count off (all b) skip)
+                   (count off rel ship) (count on (all z) "no yes yes") (count off "" skip) (count off (all "$assets") skip) (count on (all "$assets") ship)))
+         (single (list (hidden (release-fixture b u u u u)) (hidden (release-fixture u b u u u)) (hidden (release-fixture u u b u u))
+                   (hidden (release-fixture u u u b u)) (hidden (release-fixture u u u u b)) (count on (release-fixture z z z u z) ship) (count on (release-fixture z z z z u) ship)))
+         (wrapped (list (hidden (wrap rel " | \\")) (hidden (wrap (release-fixture u u u b u) " | \\")) (hidden (wrap (release-fixture u u u u b) " |"))
+                    (hidden (wrap (release-fixture u u u b b) " \\\n              |")) (count on (wrap (all b) " | \\") ship)
+                    (hidden (release-fixture u u u (cat u " \\\n              " asset) u))))
+         (lost (list (hidden (s/replace-all rel "cd live" "cd dist")) (hidden (s/replace-all rel "cd dist && sha256sum" "cd live && sha256sum"))))
+         (live-cmd (cat "(cd live && sha256sum " u " | cmp - SHA256SUMS.txt)")) (live-line (cat "\n          " live-cmd))
+         (step (lambda (keys) (s/replace-all (s/replace-all rel live-line "") "\n  publish:\n    steps:\n" (cat "\n  publish:\n    steps:\n" keys "\n"))))
+         ;; The download comparison moved into text that no step runs. The last two put it back into a script.
+         (moved (list (hidden (step (cat "      - env:\n          NOTE: " live-cmd "\n        run: true")))
+                  (hidden (step (cat "      - env:\n          NOTE: |\n            run: |\n              " live-cmd "\n        run: true")))
+                  (hidden (step (cat "      - env:\n          run: |\n            " live-cmd "\n        run: true")))
+                  (hidden (step (cat "      - run: |\n          # " live-cmd)))
+                  (hidden (step (cat "      - run: true \\\n      - name: " live-cmd)))
+                  (hidden (step (cat "      - run: " live-cmd))) (hidden (step (cat "      - name: x\n        run: |-\n            " live-cmd)))))
+         ;; Scripts with a decoded carriage return, which bash keeps, and the same without it.
+         (returns (list (hidden (step (cat "      - run: \"" live-cmd "\\r\\n\""))) (hidden (step (cat "      - run: \"" live-cmd "\\n\"")))
+                    (hidden (step (cat "      - run: \"" live-cmd "\\r\""))) (hidden (step (cat "      - run: " live-cmd "\n      - run: \"true\\r\\n\"")))))
+         ;; A second upload comparison that lists the package, in many ways that YAML can spell a script.
+         (more (lambda (step) (hidden (s/replace-all rel "\n  publish:\n    steps:\n" (cat "\n  publish:\n    steps:\n      - " step "\n")))))
+         (spell (lambda (operands)
+           (let* ((upload (cat "(cd dist && sha256sum " operands)) (one (cat upload " | cmp - SHA256SUMS.txt)")) (two (cat upload "\n          | cmp - SHA256SUMS.txt)")))
+             (list (more (cat "run: |\n          " one)) (more (cat "run: |2\n          " one)) (more (cat "run: |+\n          " one)) (more (cat "run: >\n          " two))
+               (more (cat "run: >-2\n          " two)) (more (cat "run: >2-\n          " two)) (more (cat "run:  >-\n          " two)) (more (cat "run: >- # x\n          " two))
+               (more (cat "run:\n          " two)) (more (cat "run: " one)) (more (cat "run: '" one "'")) (more (cat "\"run\": |\n          " one)) (more (cat "'run': >-\n          " two))
+               (more (cat "{run: \"" one "\"}")) (more (cat "{name: x, \"run\": \"" (s/replace-all one "sha256sum" "\\x73ha256sum") "\"}")) (more (cat "? run\n        : " one))))))
+         ;; A second upload comparison that lists the package, with its command or its file name broken in two.
+         (run-dist (cat "\n      - run: >-\n          (cd dist && sha256sum " asset "\n          | cmp - SHA256SUMS.txt)\n      - run: |" live-line))
+         ;; The download comparison as text that is printed, stored or ignored on failure, and an upload comparison in a
+         ;; folded script.
+         (instead (lambda (text) (hidden (s/replace-all rel live-line (cat "\n          " text)))))
+         (quoted (list (instead (cat "echo '" live-cmd "'")) (instead (cat "echo \"" live-cmd "\"")) (instead "echo 'cd live && sha256sum -c SHA256SUMS.txt'")
+                   (instead (cat "echo '\n          " live-cmd "\n          '")) (instead (cat "cat <<EOF\n          " live-cmd "\n          EOF"))
+                   (instead (cat live-cmd " || true")) (instead (cat "# " live-cmd)) (instead (cat "echo '(cd live'\n          " live-cmd))
+                   (hidden (s/replace-all rel live-line run-dist)) (hidden (step (cat "      - run: >-\n          " live-cmd)))))
+         (extra (lambda (text) (s/replace-all rel live-line (cat "\n          (cd dist && " text " | cmp - SHA256SUMS.txt)" live-line))))
+         (broken (list (hidden (extra (cat "sha256\\\n          sum " asset))) (hidden (extra "sha256sum alien-win\\\n          dows-x86_64.zip"))
+                   (hidden (extra (cat "sha256sum \\\n          \t" asset))) (hidden (extra (cat "sha256\\\n          sum " u))))))
+    (+ (check "Windows release state: whole states accepted, partial ones reported" (equal states '(0 0 0 5 4 4 1 1 4 4 4)) states)
+      (check "Windows release state: a change to any one command is reported" (equal single '(1 1 1 1 1 1 1)) single)
+      (check "Windows release state: wrapped commands are joined" (equal wrapped '(0 1 1 2 0 1)) wrapped)
+      (check "Windows release state: upload and download comparisons are both required" (equal lost '(1 1)) lost)
+      (check "Windows release state: only the scripts of steps count" (equal moved '(1 1 1 1 1 0 0)) moved)
+      (check "Windows release state: carriage returns are refused" (equal returns '(2 0 2 1)) returns)
+      (check "Windows release state: every spelling of a script is read" (equal (list (spell asset) (spell u) (more "{run: x")) '((1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1) (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 1))
+        (list (spell asset) (spell u) (more "{run: x")))
+      (check "Windows release state: quoted and ignored commands do not count, folded ones do" (equal quoted '(2 2 2 2 2 2 1 0 1 0)) quoted)
+      (check "Windows release state: words broken across lines are joined" (equal broken '(1 1 1 0)) broken)
+      (check "Windows release state: job names and comments do not count"
+        (equal (list (count off shown skip) (count on shown skip) (count on shown ship)) '(0 5 4)) nil)
+      (check "install.ps1 contract: bad scripts reported"
+        (equal (list (hidden rel) (count (cat off "\n") rel skip) (count (cat off "\nexit") rel skip) (count (cat (bytes-byte 226) off) rel skip)
+                     (count (s/replace-all off "'alien-run', " "") rel skip) (count (s/replace-all off asset "alien-win.zip") rel skip))
+          '(0 0 1 1 1 1)) nil))))
+
+;; Checks the Windows release state of the checkout, then the checks themselves.
+(def- check-windows-state (repo tmp) (!io !fs !fs-ro !exec !try)
+  (let* ((ps1 (read-file (cat repo "/install.ps1"))) (sh-text (read-file (cat repo "/install.sh")))
+         (stager (cat repo "/tools/scripts/release/stage_release_packages.aln")) (unused (cat tmp "/unused.aln"))
+         (runs (not (null (sh/which "sha256sum"))))
+         (_ (if runs
+              (progn (publish-good tmp "v1.0.0" "alien-linux-x86_64.tar.gz")
+                (must "mkdir \"$1/mirror/stage\"; for a in linux-x86_64 linux-aarch64 darwin-arm64; do cp \"$1/mirror/v1.0.0/alien-linux-x86_64.tar.gz\" \"$1/mirror/stage/alien-$a.tar.gz\"; done" (list tmp))
+                (sh/write-atomic unused (cat (read-file stager) "\n(def- unused () -> str \"alien-windows-x86_64.zip\")\n") 420))
+              (print "[SKIP] npm stager on Windows releases: sha256sum not found")))
+         (accepts (if runs (stager-accepts repo tmp stager) ""))
+         (found (windows-problems ps1 sh-text (read-file (cat repo "/.github/workflows/release.yml")) accepts)))
+    (+ (check "Windows release state is consistent" (null found) (list found accepts))
+      (if runs (check "Windows release state: an unused stager function does not count" (equal (stager-accepts repo tmp unused) accepts) accepts) 0)
+      (check-operands) (check-windows-mutants ps1 sh-text))))
+
+;; Optional programs that are missing here, each of which made a check above print [SKIP].
+(def- missing-tools ((names (list str))) -> (list str) (!fs-ro !exec)
+  (cond ((null names) nil) ((null (sh/which (car names))) (cons (car names) (missing-tools (cdr names)))) (t (missing-tools (cdr names)))))
+
 ;; Builds the fixtures in tmp and runs every check, returning the number of failures.
 (def- run-all (repo tmp archive) (!io !fs !fs-ro !exec !try)
   (let* ((name (if archive (sh/basename archive) "alien-linux-x86_64.tar.gz")) (darwin (s/contains name "darwin"))
@@ -193,7 +494,7 @@
       (check-platform repo tmp "Linux" "x86_64" "" "linux-x86_64") (check-platform repo tmp "Linux" "aarch64" "" "linux-aarch64") (check-platform repo tmp "Linux" "riscv64" "" nil)
       (check-platform repo tmp "Darwin" "arm64" "0" "darwin-arm64") (check-platform repo tmp "Darwin" "x86_64" "1" "darwin-arm64") (check-platform repo tmp "Darwin" "x86_64" "0" nil)
       (check-shell repo tmp platform "sh" ".profile") (check-shell repo tmp platform "bash" ".bashrc")
-      (check-shell repo tmp platform "zsh" ".zshrc") (check-shell repo tmp platform "fish" ".config/fish/conf.d/alien.fish") (check-powershell repo))))
+      (check-shell repo tmp platform "zsh" ".zshrc") (check-shell repo tmp platform "fish" ".config/fish/conf.d/alien.fish") (check-powershell repo) (check-windows-state repo tmp))))
 
 ;; Entry point: an optional release archive path; exits 1 when any check fails.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -202,5 +503,7 @@
          (repo (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "tools/scripts/release/x")))))))
     (if (and (pairp args) (or (null archive) (pairp (cdr args))))
       (progn (print-err "usage: test_release_install.aln [alien-<target>.tar.gz]\n") 2) (let ((n (sh/with-temp-dir "alien-install-test" (lambda (tmp) (run-all repo tmp archive)))))
-        (print (if (= n 0) "RELEASE_INSTALL_TESTS_PASSED" (cat "RELEASE_INSTALL_TESTS_FAILED " (str n))))
+        (print (cond ((> n 0) (cat "RELEASE_INSTALL_TESTS_FAILED " (str n)))
+                 ((null (missing-tools (list "sh" "bash" "zsh" "fish" "pwsh" "sha256sum"))) "RELEASE_INSTALL_TESTS_PASSED")
+                 (t "RELEASE_INSTALL_TESTS_PASSED-WITH-SKIPS")))
         (if (= n 0) 0 1)))))
