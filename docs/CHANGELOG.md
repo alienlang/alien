@@ -6,6 +6,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 `-O2` bump allocation, cold-call shrink-wrapping, and `i32-vec` bounds-check codegen: enabled
+  inline small-vector allocation (`vec-make-fast`) for spilled destinations with strictly ascending zero-overlap 16B
+  `stp` fills (avoiding backward overlapping store-buffer stalls on Neoverse-V2), added post-pair straight-line
+  batch-allocation coalescing onto `x27` with a single deferred bump, extended Case-B frameless shrink-wrapping for
+  multi-cold-allocation leaves with trimmed prologue nil-inits, and propagated `INT32_MAX`/`INT32_MIN` constants
+  and `x16` logical-immediate reuse across `i32-vec` range checks. Cuts AArch64 dynamic instructions by 9.2% on
+  `Storage` (1.42x wall / 1.47x cycles on Grace Neoverse-V2), 10.9% on `Towers` (1.18x on Apple M4 Pro), and 11.0%
+  on `Permute` (1.30x on Apple M4 Pro, 1.27x on Grace Neoverse-V2) with zero x86-64/Wasm32 template diff and
+  size-neutral guarded AArch64 binaries.
 - Closed AArch64 NEON runtime parity across 10 reachable byte/string/JSON/HTML/HAMT/FFI helpers (`rt_w1d_u8_sum_lanes`,
   `rt_w1x_eq_bytes_avx_val`, `rt_b_u8_vec_eq_range`, `rt_w1d_eq_bytes_raw`, `rt_b_bytes_find_json_special`,
   `rt_b_bytes_find_byte_in`, `rt_w1x_find_byte_sse`, `rt_w1x_html_special_sse`, `rt_ffi_scan_copy_json_str`,

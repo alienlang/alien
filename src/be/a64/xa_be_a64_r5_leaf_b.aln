@@ -1154,7 +1154,7 @@
 (def- xa-be-a64-keeps-x16-p (ins) -> bool
   (let ((op (car ins)))
     (case op
-      ((str-x stur-x str-w stur-w str-b stur-b str-h stur-h stp-off cmp-i cmp-r cmp-i12 cmn-i tst-bm tst-r
+      ((str-x stur-x str-w stur-w str-b stur-b str-h stur-h str-rx str-rw str-rh str-rb stp-off cmp-i cmp-r cmp-i12 cmn-i tst-bm tst-r
         bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far) t)
       (mov-rr (and (not (equal (nth 1 ins) 16)) (not (and (equal (nth 1 ins) 29) (equal (nth 2 ins) 31)))))
       ((movz movn movk add-i sub-i add-i12 sub-i12 add-r sub-r adds-r adds-i subs-r subs-i adc adcs
@@ -1164,8 +1164,8 @@
       (ldp-off (and (not (equal (nth 1 ins) 16)) (not (equal (nth 2 ins) 16))))
       (else nil))))
 
-;; Single O(N) pass: drop redundant `(movz 16 imm 0)` / `(movn 16 imm 0)` when `x16` already holds that exact value
-;; (AArch64 mirror of x86-64 `r11` constant-store hoisting).
+;; Single O(N) pass: drop redundant `(movz|movn 16 imm 0)` or `(orr-bm|orr-bm0 16 31 immr imms)` when `x16` already
+;; holds that exact value (AArch64 mirror of x86-64 `r11` constant-store hoisting).
 (def- xa-be-a64-reuse-imm16-loop (xs cur acc chg)
   (if (null xs)
     (if chg (reverse acc) nil)
@@ -1179,18 +1179,26 @@
              (if (and (not (null cur)) (equal cur tag))
                (xa-be-a64-reuse-imm16-loop rest cur acc t)
                (xa-be-a64-reuse-imm16-loop rest tag (cons ins acc) chg)))))
+        ((and (or (eq op 'orr-bm) (eq op 'orr-bm0)) (equal (nth 1 ins) 16) (equal (nth 2 ins) 31))
+         (if next-movk16
+           (xa-be-a64-reuse-imm16-loop rest nil (cons ins acc) chg)
+           (let ((tag (list op (nth 3 ins) (nth 4 ins))))
+             (if (and (not (null cur)) (equal cur tag))
+               (xa-be-a64-reuse-imm16-loop rest cur acc t)
+               (xa-be-a64-reuse-imm16-loop rest tag (cons ins acc) chg)))))
         (t
          (xa-be-a64-reuse-imm16-loop rest (if (and (not (null cur)) (xa-be-a64-keeps-x16-p ins)) cur nil)
            (cons ins acc) chg))))))
 
-;; Zero-alloc precheck: true when AArch64 `ir` has `>= 2` `(movz|movn 16 _ 0)` loads.
+;; Zero-alloc precheck: true when AArch64 `ir` has `>= 2` constant `x16` loads (`movz`/`movn`/`orr-bm`/`orr-bm0`).
 (def- xa-be-a64-has2-imm16-p (xs (cnt i64)) -> bool
   (if (null xs) nil
     (let* ((ins (car xs)) (op (car ins)))
-      (if (and (or (eq op 'movz) (eq op 'movn)) (equal (nth 1 ins) 16) (equal (nth 3 ins) 0))
+      (if (or (and (or (eq op 'movz) (eq op 'movn)) (equal (nth 1 ins) 16) (equal (nth 3 ins) 0))
+              (and (or (eq op 'orr-bm) (eq op 'orr-bm0)) (equal (nth 1 ins) 16) (equal (nth 2 ins) 31)))
         (if (fx>= cnt 1) t (xa-be-a64-has2-imm16-p (cdr xs) (fx+ cnt 1)))
         (xa-be-a64-has2-imm16-p (cdr xs) cnt)))))
-;; Public AArch64 MIR pass: eliminate redundant `(movz|movn 16 imm 0)` across straight-line `x16`-preserving runs.
+;; Public AArch64 MIR pass: eliminate redundant `(movz|movn 16 imm 0)` and `(orr-bm|orr-bm0 16 31 immr imms)` across straight-line runs.
 (def xa-be-a64-reuse-imm16 (ir)
   (if (not (xa-be-a64-has2-imm16-p ir 0)) ir
     (let ((r (xa-be-a64-reuse-imm16-loop ir nil nil nil)))

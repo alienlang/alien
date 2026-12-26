@@ -701,6 +701,13 @@
       (neg-r
        (let ((ta (xa-be-a64-peep-reg-tag (nth 2 ins) kt)))
          (if (not (null ta)) (xa-be-a64-peep-kt-set d nil (fxand (fx- 0 ta) 7) kt) (xa-be-a64-peep-kt-kill d kt))))
+      (orr-bm
+       (cond
+         ((and (equal (nth 2 ins) 31) (equal (nth 3 ins) 0) (equal (nth 4 ins) 30))
+          (xa-be-a64-peep-kt-set d 2147483647 7 kt))
+         ((and (equal (nth 2 ins) 31) (equal (nth 3 ins) 33) (equal (nth 4 ins) 32))
+          (xa-be-a64-peep-kt-set d -2147483648 0 kt))
+         (t (xa-be-a64-peep-kt-kill d kt))))
       (csel
        (let ((ta (xa-be-a64-peep-reg-tag (nth 2 ins) kt)) (tb (xa-be-a64-peep-reg-tag (nth 3 ins) kt)))
          (if (and (not (null ta)) (not (null tb)) (fx= ta tb))
@@ -1008,6 +1015,31 @@
              (t (cons kt kt)))))
         (t (cons kt kt))))))
 
+;; Refine `(taken-ext . fall-ext)` across `(bcond cc tgt)` after `(cmp-r ra rb)` when `rb` holds `INT32_MAX` or `INT32_MIN`.
+(def- xa-be-a64-peep-refine-bcond-ext (cc cmp-sig kt ext-m)
+  (if (or (null cmp-sig) (null ext-m) (null (car kt)))
+    (cons ext-m ext-m)
+    (let* ((ci (nth 0 cmp-sig)) (cop (car ci)))
+      (if (not (and (eq cop 'cmp-r) (fx< (nth 1 ci) 31) (fx< (nth 2 ci) 31)))
+        (cons ext-m ext-m)
+        (let* ((ra (nth 1 ci)) (rb (nth 2 ci))
+               (cv (xa-air-ra-alist-get-int rb (car kt)))
+               (ea (xa-air-ra-alist-get-int ra ext-m)))
+          (cond
+            ((and (equal cv 2147483647) (equal ea '(sext-lo . 31)))
+             (let ((p (cons (cons ra '(sext . 31)) (xa-be-a64-peep-al-del-ext ra ext-m nil))))
+               (cond
+                 ((equal cc "gt") (cons ext-m p))
+                 ((equal cc "le") (cons p ext-m))
+                 (t (cons ext-m ext-m)))))
+            ((and (equal cv -2147483648) (equal ea '(sext-hi . 31)))
+             (let ((p (cons (cons ra '(sext . 31)) (xa-be-a64-peep-al-del-ext ra ext-m nil))))
+               (cond
+                 ((or (equal cc "lt") (equal cc "l")) (cons ext-m p))
+                 ((equal cc "ge") (cons p ext-m))
+                 (t (cons ext-m ext-m)))))
+            (t (cons ext-m ext-m))))))))
+
 ;; Update `kt` after an `and-bm`/`and-bm0` instruction (propagating tag-extract constants, cleared low-3-bit tag0, or preserved low tags).
 (def- xa-be-a64-peep-kt-and-bm (op d rn immr imms kt)
   (let ((rt (if (and (fx< rn 31) (not (null (cdr kt)))) (xa-air-ra-alist-get-int rn (cdr kt)) nil)))
@@ -1230,8 +1262,9 @@
                                (xa-be-a64-peep-kt-set r 0 0 kt))))
                       ((eq op 'bcond) (xa-be-a64-peep-refine-bcond (nth 1 ins) cmp-sig and-m kt))
                       (t (cons kt kt))))
-                  ((em1 !map) (xa-be-a64-peep-record-edge-u tgt copy-m and-m slot-m ext-m (car ref-pr) cmp-sig mvclr-p back-m edge-m)))
-             (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m (cdr ref-pr) cmp-sig mvclr-p em1 (cons ins acc)))))))
+                  (ext-pr (if (eq op 'bcond) (xa-be-a64-peep-refine-bcond-ext (nth 1 ins) cmp-sig kt ext-m) (cons ext-m ext-m)))
+                  ((em1 !map) (xa-be-a64-peep-record-edge-u tgt copy-m and-m slot-m (car ext-pr) (car ref-pr) cmp-sig mvclr-p back-m edge-m)))
+             (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m (cdr ext-pr) (cdr ref-pr) cmp-sig mvclr-p em1 (cons ins acc)))))))
     (else (xa-be-a64-peep-run-r6-g3 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))))
 
 ;; Dispatch group 3 of `xa-be-a64-peep-run-r6` covering the `cmp-i` through `cmp-r tst-r cmp-r-lsl cmp-r-lsr cmp-r...` arms, split out to
@@ -1397,7 +1430,15 @@
                        (let* ((cm1 (if (and (fx< d 31) (not (null copy-m))) (xa-be-a64-peep-al-del-copy d copy-m nil) copy-m))
                               (am0 (if (and (fx< d 31) (not (null and-m))) (xa-be-a64-peep-al-del-and d and-m nil) and-m))
                               (am1 (if (null sig) am0 (cons (cons d sig) am0)))
-                              (em1 (if (and (fx< d 31) (not (null ext-m))) (xa-be-a64-peep-al-del-ext d ext-m nil) ext-m))
+                              (em0 (if (and (fx< d 31) (not (null ext-m))) (xa-be-a64-peep-al-del-ext d ext-m nil) ext-m))
+                              (re (if (and (fx< d 31) (fx< rn 31) (fx>= imm 0) (not (null ext-m)))
+                                    (xa-air-ra-alist-get-int rn ext-m)
+                                    nil))
+                              (em1 (if (and (pairp re)
+                                            (or (and (eq (car re) 'sext) (fx<= (cdr re) 31))
+                                                (and (eq (car re) 'zext) (fx<= (cdr re) 30))))
+                                     (cons (cons d (cons (if (eq op 'add-i) 'sext-lo 'sext-hi) 31)) em0)
+                                     em0))
                               (fp-ref (equal rn 29))
                               (sm1 (cond
                                      (fp-ref nil)

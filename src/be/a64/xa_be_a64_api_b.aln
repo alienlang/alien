@@ -477,8 +477,8 @@
 ;; - `(list 'trap lbl setup callee rest-after bl-ins)` for noreturn trap blocks, or
 ;; - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after bl-ins)` for single cold-call blocks, or nil
 ;; (`bl-ins` the original call instruction, re-emitted as the same object; `callee` is it while parsing).
-(def- xa-be-a64-ccsw-parse-cold-blk (lbl xs seen-bl setup-rev callee post-rev uses-fp k)
-  (if (or (null xs) (fx> k 26))
+(def- xa-be-a64-ccsw-parse-cold-blk (lbl xs seen-bl setup-rev callee post-rev uses-fp usr-fp-ok k)
+  (if (or (null xs) (fx> k 40))
     nil
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
@@ -490,10 +490,11 @@
               (if (xa-be-a64-ccsw-setup-ok-p (reverse setup-rev) nil nil nil)
                 (list 'trap lbl (reverse setup-rev) tgt (cdr r1) ins)
                 nil))
-             ((xa-be-a64-ccsw-cold-callee-p tgt)
+             ((or (xa-be-a64-ccsw-cold-callee-p tgt)
+                  (and usr-fp-ok uses-fp (not (xa-be-a64-peep-noreturn-trap-p tgt))))
               (let ((setup (reverse setup-rev)))
                 (if (xa-be-a64-ccsw-setup-ok-p setup nil nil nil)
-                  (xa-be-a64-ccsw-parse-cold-blk lbl r1 t setup ins nil uses-fp (fx+ k 1))
+                  (xa-be-a64-ccsw-parse-cold-blk lbl r1 t setup ins nil uses-fp usr-fp-ok (fx+ k 1))
                   nil)))
              (t nil))))
         ((and seen-bl (eq op 'b) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
@@ -513,10 +514,10 @@
         ((and (eq op 'adr-lbl) (xa-be-x64-peep-local-lbl-p (nth 2 ins))) nil)
         ((and seen-bl (eq op 'ldur-x) (equal (nth 2 ins) 29) (fx>= (nth 1 ins) 19) (fx<= (nth 1 ins) 25))
          ;; Skip canonical callee-saved restore in cold block epilogue
-         (xa-be-a64-ccsw-parse-cold-blk lbl r1 t setup-rev callee post-rev uses-fp (fx+ k 1)))
+         (xa-be-a64-ccsw-parse-cold-blk lbl r1 t setup-rev callee post-rev uses-fp usr-fp-ok (fx+ k 1)))
         ((and seen-bl (eq op 'ldp-off) (equal (nth 3 ins) 29)
               (fx>= (nth 1 ins) 19) (fx<= (nth 1 ins) 25) (fx>= (nth 2 ins) 19) (fx<= (nth 2 ins) 25))
-         (xa-be-a64-ccsw-parse-cold-blk lbl r1 t setup-rev callee post-rev uses-fp (fx+ k 1)))
+         (xa-be-a64-ccsw-parse-cold-blk lbl r1 t setup-rev callee post-rev uses-fp usr-fp-ok (fx+ k 1)))
         ((xa-be-a64-rcs-uses-fp-sp-lr-p ins)
          ;; Allow negative [x29, #-off] stack spills/reloads inside cold rt_alloc blocks (Case B)
          (if (or (and (or (eq op 'stur-x) (eq op 'ldur-x)) (equal (nth 2 ins) 29) (fx< (nth 3 ins) -8) (fx< (nth 1 ins) 29))
@@ -526,7 +527,7 @@
              (if seen-bl setup-rev (cons ins setup-rev))
              callee
              (if seen-bl (cons ins post-rev) post-rev)
-             t (fx+ k 1))
+             t usr-fp-ok (fx+ k 1))
            nil))
         (t
          (if (and (not seen-bl)
@@ -536,7 +537,7 @@
              (if seen-bl setup-rev (cons ins setup-rev))
              callee
              (if seen-bl (cons ins post-rev) post-rev)
-             uses-fp (fx+ k 1))))))))
+             uses-fp usr-fp-ok (fx+ k 1))))))))
 
 ;; Skip a canonical framed hot epilogue `0..8 cs restores; mov sp,x29; ldp x29,x30; (ret | b ext)`,
 ;; returning `(cons term-ins tail)` or nil.
@@ -562,7 +563,7 @@
 ;; Partition `rest` into hot items (ordinary insns + `'epi-term` stripped epilogues + `'cold-blk` specs),
 ;; returning `(list ok-p items-rev n-cold any-cold-fp)` or `(list nil nil 0 nil)`. Also accepts trap-only
 ;; framed leaves (`n-cold == 0 && has-trap`, e.g. `i32-vec`/`u8-vec` helpers with only noreturn traps).
-(def- xa-be-a64-ccsw-partition (xs prev-term n-cold any-fp has-trap acc)
+(def- xa-be-a64-ccsw-partition (xs prev-term n-cold any-fp has-trap usr-fp-ok acc)
   (if (null xs)
     (list (or (and (fx>= n-cold 1) (fx<= n-cold 12)) (and (fx= n-cold 0) has-trap)) (reverse acc) n-cold any-fp)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
@@ -572,24 +573,24 @@
          (list nil nil 0 nil))
         ((and (eq op 'adr-lbl) (xa-be-x64-peep-local-lbl-p (nth 2 ins))) (list nil nil 0 nil))
         ((and prev-term (eq op 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
-         (let ((cb (xa-be-a64-ccsw-parse-cold-blk (nth 1 ins) r1 nil nil nil nil nil 0)))
+         (let ((cb (xa-be-a64-ccsw-parse-cold-blk (nth 1 ins) r1 nil nil nil nil nil usr-fp-ok 0)))
            (if (not (null cb))
              (let ((is-trap (eq (nth 0 cb) 'trap)))
                (xa-be-a64-ccsw-partition (if is-trap (nth 4 cb) (nth 7 cb)) t
                  (if is-trap n-cold (fx+ n-cold 1))
                  (or any-fp (and (not is-trap) (nth 6 cb)))
-                 (or has-trap is-trap)
+                 (or has-trap is-trap) usr-fp-ok
                  (cons cb acc)))
-             (xa-be-a64-ccsw-partition r1 nil n-cold any-fp has-trap (cons ins acc)))))
+             (xa-be-a64-ccsw-partition r1 nil n-cold any-fp has-trap usr-fp-ok (cons ins acc)))))
         ((eq op 'bl) (list nil nil 0 nil))
         ((xa-be-a64-rcs-uses-fp-sp-lr-p ins)
          (let ((ep (xa-be-a64-ccsw-match-hot-epi xs 0)))
            (if (null ep)
              (list nil nil 0 nil)
-             (xa-be-a64-ccsw-partition (cdr ep) t n-cold any-fp has-trap (cons (car ep) acc)))))
+             (xa-be-a64-ccsw-partition (cdr ep) t n-cold any-fp has-trap usr-fp-ok (cons (car ep) acc)))))
         (t
          (let ((pt (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'brk))))
-           (xa-be-a64-ccsw-partition r1 pt n-cold any-fp has-trap (cons ins acc))))))))
+           (xa-be-a64-ccsw-partition r1 pt n-cold any-fp has-trap usr-fp-ok (cons ins acc))))))))
 
 ;; Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`).
 (def- xa-be-a64-ccsw-rt-arg-mask (lbl)
@@ -856,8 +857,8 @@
            (xa-be-a64-ccsw-emit-trap it trap-n remap-m acc)))
         ((eq tag 'cold)
          (if any-fp
-           ;; Case B (zero cs-used, cold rt_alloc spills): reuse original prologue `pro` verbatim!
-           (let* ((a0 (xa-rev-prepend pro (xa-cl2 'lbl (nth 1 it) acc)))
+           ;; Case B (zero cs-used, cold rt_alloc spills): emit trimmed prologue (keeping A-CSP post nil-scrub)!
+           (let* ((a0 (xa-rev-prepend (xa-be-a64-p3-ccsw-trim-pro pro (nth 2 it)) (xa-cl2 'lbl (nth 1 it) acc)))
                   (a1 (xa-rev-prepend (nth 2 it) a0))
                   (a2 (cons (xa-be-a64-ccsw-bl it 8) a1))
                   (a3 (xa-rev-prepend (nth 4 it) a2))
@@ -909,13 +910,16 @@
         (let* ((pre-pro (nth 0 sp))
                (pro (nth 1 sp))
                (rest (nth 2 sp))
-               (part (xa-be-a64-ccsw-partition rest nil 0 nil nil nil))
+               (usr-fp-ok (and (xa-cmod-o2-p cmod) (not (xa-cmod-opt-size-p cmod))))
+               (part (xa-be-a64-ccsw-partition rest nil 0 nil nil usr-fp-ok nil))
                (multi-ok (and (nth 0 part) (let ((nc (nth 2 part)))
-                                             (or (fx<= nc 1) (xa-be-a64-ccsw-has-loop-p (nth 1 part) (map)) (and (fx<= nc 3) (not (nth 3 part)) (xa-be-a64-ccsw-has-pvec-wr-p (nth 1 part)))))))
+                                             (or (fx<= nc 1) (xa-be-a64-ccsw-has-loop-p (nth 1 part) (map))
+                                                 (and (nth 3 part) usr-fp-ok)
+                                                 (and (fx<= nc 3) (not (nth 3 part)) (xa-be-a64-ccsw-has-pvec-wr-p (nth 1 part)))))))
                (ue1617 (if multi-ok
                          (or (xa-be-a64-peep-reg-ue-p rest 16 t) (xa-be-a64-peep-reg-ue-p rest 17 t))
                          t)))
-          (if (or ue1617 (not multi-ok))
+          (if (or ue1617 (not multi-ok) (not (xa-be-a64-p3-ccsw-slots-ok-p (nth 1 part))))
             ir
             (let* ((items (nth 1 part))
                    (any-fp (nth 3 part))
@@ -2452,7 +2456,12 @@
              (has-vol (xa-be-a64-fn-has-vol-p blks 0 nblks))
              (ir-post (if isr-p ir-thr (xa-be-a64-peep-post ir-thr)))
              (ir-sprel (if (or isr-p leaf-cabi-p ev-p) ir-post (xa-be-a64-sp-rel-deep-slots ir-post fr)))
-             (ir-pair (if leaf-cabi-p ir-sprel (xa-be-a64-peep-pair-ldst-bp ir-sprel (or has-vol isr-p) bp-lbls)))
+             (ir-pair0 (if leaf-cabi-p ir-sprel (xa-be-a64-peep-pair-ldst-bp ir-sprel (or has-vol isr-p) bp-lbls)))
+             (ir-pair (if (or isr-p leaf-cabi-p fast-ra-p (not (xa-cmod-o2-p cmod1)) (xa-cmod-opt-size-p cmod1))
+                        ir-pair0
+                        (let* ((nr (xa-list-len (xa-air-fn-rets air-l-fn)))
+                               (ba-min-dead (if (or single-ret-p (and raw-mv-p (fx<= nr 8))) nr 8)))
+                          (xa-be-a64-p3-coalesce-batch-alloc ir-pair0 ba-min-dead))))
              (ir-relo (if isr-p ir-pair (xa-be-a64-peep-final-reloads ir-pair safe-slot-min nil)))
              (ir-pp (if (or isr-p leaf-cabi-p) ir-relo
                       (xa-be-a64-strip-sv-nomv (xa-be-a64-post-peep-fn ir-relo air-l-fn call-use-m single-ret-p raw-mv-p safe-slot-min (or has-vol isr-p)) air-l-fn)))
