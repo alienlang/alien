@@ -632,6 +632,57 @@
 (def- run-opt-fallback-dual ((repo-dir str) (alien str) (label str) (file str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (run-opt-fallback-dual-fn repo-dir alien label file nil tally))
 
+;; Runs dual-target -O2 --opt-notes --fail-on-opt-fallback checking BOTH module @opt-hot targets (JSON marker) AND pinned --opt-notes-fn targets.
+(def- run-opt-fallback-dual-pinned ((repo-dir str) (alien str) (label str) (file str) (x64-fns str) (a64-fns str)
+                                    (marker str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (->> tally
+    (run-marker-check repo-dir (cat label " x86-64 -O2 --opt-notes --fail-on-opt-fallback")
+      (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
+            "--opt-notes" "--json" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
+      nil marker)
+    (run-marker-check repo-dir (cat label " x86-64 -O2 --opt-notes-fn --fail-on-opt-fallback")
+      (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
+            "--opt-notes" "--opt-notes-fn" x64-fns "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
+      nil nil)
+    (run-marker-check repo-dir (cat label " aarch64 -O2 --opt-notes --fail-on-opt-fallback")
+      (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
+            "--opt-notes" "--json" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
+      nil marker)
+    (run-marker-check repo-dir (cat label " aarch64 -O2 --opt-notes-fn --fail-on-opt-fallback")
+      (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
+            "--opt-notes" "--opt-notes-fn" a64-fns "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
+      nil nil)))
+
+;; Include the fill-i32-loop vectorization outcome in the SA-IS gate, even when a reverted loop retains its hot marker.
+(def- run-sais-opt ((repo str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((fn-name "text.textidx_sais/fill-i32-loop")
+         (fns "text.textidx_sais/build-phi,text.textidx_sais/classify-u8,text.textidx_sais/encode,text.textidx_sais/fill-i32-loop,text.textidx_sais/textidx-sort-positions")
+         (checked (run-opt-fallback-dual-pinned repo alien "text.textidx_sais (24 @opt-hot)" "lib/text/textidx_sais.aln"
+                    fns fns "\"targets\":[\"text.textidx_sais/build-phi\",\"text.textidx_sais/classify-u8\"" tally))
+         (rx (sh/exec-in-dir repo nil
+               (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
+                     "--opt-notes" "--json" "--fail-on-opt-fallback" "--opt-notes-fn" fn-name "--opt-notes-pass" "loop_vec"
+                     "--lib-dir" "lib" "--file" "lib/text/textidx_sais.aln") ""))
+         (ra (sh/exec-in-dir repo nil
+               (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
+                     "--opt-notes" "--json" "--fail-on-opt-fallback" "--opt-notes-fn" fn-name "--opt-notes-pass" "loop_vec"
+                     "--lib-dir" "lib" "--file" "lib/text/textidx_sais.aln") ""))
+         (ox (at rx 1)) (sx (string-find ox "\"notes\":[" 0))
+         (oa (at ra 1)) (sa (string-find oa "\"notes\":[" 0))
+         (rm (sh/exec-in-dir repo nil (list alien "-O2" "--strict-types" "--caps" "none" "--emit-air-l"
+                                            "--lib-dir" "lib" "--file" "lib/text/textidx_sais.aln") ""))
+         (air (at rm 1)) (st (string-find air "(func text.textidx_sais/fill-i32-loop " 0))
+         (en (if (fx>= st 0) (string-find air "(func " (fx+ st 1)) -1))
+         (vs (if (fx>= st 0) (string-find air "(v.store (type (v i32 " st) -1))
+         (ok (and (fx= (at rx 0) 0) (fx>= sx 0) (s/contains ox (cat "\"targets\":[\"" fn-name "\"]"))
+                  (s/contains ox "\"status\":\"active\"") (fx< (string-find ox (cat "\"function\":\"" fn-name "\"") sx) 0)
+                  (fx= (at ra 0) 0) (fx>= sa 0) (s/contains oa (cat "\"targets\":[\"" fn-name "\"]"))
+                  (s/contains oa "\"status\":\"active\"") (fx< (string-find oa (cat "\"function\":\"" fn-name "\"") sa) 0)
+                  (fx= (at rm 0) 0) (fx>= vs 0) (fx< vs en))))
+    (if ok checked
+      (progn (print "[FAIL] text.textidx_sais/fill-i32-loop: expected active loop_vec target and i32 vector store")
+             (cons (car checked) (fx+ (cdr checked) 1))))))
+
 ;; Returns the alien CLI flags of a test mode: 'o1, 'o2, 'o1gc or 'o2gc (64 KiB GC heap).
 (def mode-flags (mode)
   (cond
@@ -3948,6 +3999,26 @@
       (ra run-modes "webauth_jwks --strict-types --caps none" "tests/crypto/webauth_jwks_test.aln" strict "WEBAUTH_JWKS_ALL_PASSED" all)
       (rat run-crypto-suite-a64 "webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))))
 
+;; Section diff: text.diff compiles with zero caps, its pure suite in every mode and on AArch64, and the wall-clock
+;; guard (10000-line files with 100 edits diffed in under 50 ms, adversarial inputs bounded by the limits).
+(def- sec-diff () (!io !fs !exec !dyn)
+  (sec "diff" '((ra run-opt-fallback-dual-pinned "text.diff_myers (15 @opt-hot)" "lib/text/diff_myers.aln"
+                  "text.diff_myers/run-mm-box,text.diff_myers/lis-loop"
+                  "text.diff_myers/run-mm-box,text.diff_myers/lis-loop"
+                  "\"text.diff_myers/pat-uniq-fill\",\"text.diff_myers/run-mm-box\"")
+    (rat run-pdf-compiles ("text.diff"))
+    (ra run-opt-fallback-dual-pinned "text.diff_fast (12 @opt-hot)" "lib/text/diff_fast.aln"
+      "text.diff_fast/body-bytes,text.diff_fast/intern-a-fast,text.diff_fast/intern-b-fast,text.diff_fast/match-bytes-u64,text.diff_fast/range-eq-u56"
+      "text.diff_fast/body-bytes,text.diff_fast/intern-a-fast,text.diff_fast/intern-b-fast,text.diff_fast/match-bytes-u64,text.diff_fast/range-eq-u56"
+      "\"targets\":[\"text.diff_fast/body-bytes\"")
+    (ra run-modes "diff --strict-types --caps none" "tests/stdlib/text/diff_test.aln" strict "ALL_TESTS_PASSED" all)
+    (ra run-modes "diff_wasi --strict-types --caps none" "tests/stdlib/text/diff_wasi_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-wasm32-compact "diff_wasi" "tests/stdlib/text/diff_wasi_test.aln")
+    (rat run-a64-file nil "[SKIP] diff aarch64 -O2: qemu-aarch64 not found" "diff_a64" "diff build aarch64 -O2"
+      ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/text/diff_test.aln" "diff aarch64 -O2 (qemu-aarch64)" "main"
+      "ALL_TESTS_PASSED")
+    (ra run-modes "diff_scale --strict-types --caps io" "tests/stdlib/text/diff_scale_test.aln" ("--strict-types" "--caps" "io") "SCALE_OK" (o1 o2)))))
+
 ;; Section rows, part 3 of 12, in `all` execution order (see section-table).
 (def- section-rows-3 () (!io !fs !exec !dyn)
   (list
@@ -3990,17 +4061,7 @@
       (rat run-edge-rss "graph-analytics-edge" "tests/stdlib/data/graph_comm_edge_test.aln" marker "graph analytics validation build -O2"
         "[SKIP] graph analytics validation RSS: GNU time not found" binsh nil nil nil "graph analytics validation -O2"
         "graph analytics validation -O2 GC64K" "GRAPH_ANALYTICS_EDGE_OK trials=51200 raises=0" 8388608 134217728 32768 30)))
-    ;; Section diff: text.diff compiles with zero caps, its pure suite in every mode and on AArch64, and the wall-clock
-    ;; guard (10000-line files with 100 edits diffed in under 50 ms, adversarial inputs bounded by the limits).
-    (sec "diff" '((ra run-opt-fallback-dual "text.diff_myers (12 @opt-hot)" "lib/text/diff_myers.aln") (rat run-pdf-compiles ("text.diff"))
-      (ra run-opt-fallback-dual "text.diff_fast (8 @opt-hot)" "lib/text/diff_fast.aln")
-      (ra run-modes "diff --strict-types --caps none" "tests/stdlib/text/diff_test.aln" strict "ALL_TESTS_PASSED" all)
-      (ra run-modes "diff_wasi --strict-types --caps none" "tests/stdlib/text/diff_wasi_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-wasm32-compact "diff_wasi" "tests/stdlib/text/diff_wasi_test.aln")
-      (rat run-a64-file nil "[SKIP] diff aarch64 -O2: qemu-aarch64 not found" "diff_a64" "diff build aarch64 -O2"
-        ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/text/diff_test.aln" "diff aarch64 -O2 (qemu-aarch64)" "main"
-        "ALL_TESTS_PASSED")
-      (ra run-modes "diff_scale --strict-types --caps io" "tests/stdlib/text/diff_scale_test.aln" ("--strict-types" "--caps" "io") "SCALE_OK" (o1 o2))))
+    (sec-diff)
     (sec "datetime" run-datetime)
     ;; Section markdown: zero-caps compile check of doc.markdown, pure suite in every mode and on AArch64, ReDoS timing guard,
     ;; the CommonMark list tightness, tight-item paragraph and unclosed-fence list item regressions in every mode, the lazy
@@ -4613,7 +4674,12 @@
         ("--acr" "--strict-types" "--caps" "none") "T22_LIB_PORTING_OK ALL_TESTS_PASSED" (o2))
       (rat run-stats-oracle)))
     ;; Require strict pure builds, verified cross-target results and bounded edge-corpus memory.
-    (sec "textidx" '((r run-catalog-count) (rat run-pdf-compiles ("text.textidx_sais" "text.textidx_fm" "text.textidx_myers"))
+    (sec "textidx" '((r run-catalog-count)
+      (ra run-sais-opt)
+      (ra run-opt-fallback-dual-pinned "text.textidx_fm (13 @opt-hot)" "lib/text/textidx_fm.aln"
+        "text.textidx_fm/restore-cp"
+        "text.textidx_fm/restore-cp" "\"targets\":[\"text.textidx_fm/boundaries\"")
+      (rat run-pdf-compiles ("text.textidx_sais" "text.textidx_fm" "text.textidx_myers"))
       (rat run-reject-check "textidx-private-limits.aln" "text.textidx_sais hides its raw policy constructor"
         "(import text.textidx_sais :as s)\n(def main () (s/make-textidxlimits 33554433 33554433))\n" "not exported")
       (rat transcript-parity "textidx" "tests/stdlib/text/textidx_test.aln")
@@ -4728,6 +4794,10 @@
       (rat search-core-check "text.bm25_build") (rat search-core-check "text.bm25_bmw") (rat search-core-check "text.bm25") (rat search-core-check "ann.hnsw_core")
       (rat search-core-check "ann.hnsw_build") (rat search-core-check "ann.hnsw") (rat search-core-check "text.search") (rat search-core-check "text.posting_set")
       (rat search-core-check "text.posting_query")
+      (ra run-opt-fallback-dual-pinned "text.posting_set (31 @opt-hot)" "lib/text/posting_set.aln"
+        "text.posting_set/tiny-andnot-tiny!,text.posting_set/wp60-eq-dense-loop,text.posting_set/wp60-eq-skip0"
+        "text.posting_set/tiny-andnot-tiny!,text.posting_set/wp60-eq-skip0"
+        "\"targets\":[\"text.posting_set/bsearch-i32-ge\",\"text.posting_set/dense-clear-tiny!\"")
       (ra run-modes "search --strict-types --caps none" "tests/stdlib/text/search_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "search" "tests/stdlib/text/search_test.aln")
       (ra run-modes "bm25_tok_w7v --strict-types --caps none" "tests/stdlib/text/bm25_tok_w7v_test.aln" strict "ALL_TESTS_PASSED" all)

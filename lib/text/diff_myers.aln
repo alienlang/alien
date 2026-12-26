@@ -709,6 +709,7 @@
 
   ;; Launches linear-space Myers mm-run on one trimmed box [x0..x1) x [y0..y1) with starting work w.
   ;; Pre-computes root anchor-p-bound before allocating vv; solves p0 == 0 with provably unique L == R in O(dx + dy).
+  ;; @opt-hot
   (def- run-mm-box ((xyv i32-vec) (xyi i32-vec) (cnt i32-vec) (ybase i64) (cn i64) (cm i64) (mb i64)
                     (maxd i64) (maxw i64) (x0 i64) (x1 i64) (y0 i64) (y1 i64) (mk !u8-vec) (w i64)) -> !u8-vec
     (let* ((dx (fx- x1 x0))
@@ -738,8 +739,8 @@
             m1
             (let* ((bo0 (band-words dx dy))
                    (bo (if (fx>= p0 0) (_cu/imin bo0 (fx+ (fx+ ad (fxshl p0 1)) 8)) bo0))
-                   ((stk !i32-vec) (push-1box (i32-vec-make 320 0) 0 x0 x1 y0 y1 p0)))
-              (mm-run xyv xyi cnt ybase cm mb bo maxd maxw stk 5 (i32-vec-make (fx+ (fx* 2 bo) 4) 0) (u8-vec-set m1 0 0) w0)))))))
+                   ((m2 !u8-vec) (u8-vec-set m1 0 0)))
+              (mm-run xyv xyi cnt ybase cm mb bo maxd maxw (push-1box (i32-vec-make 320 0) 0 x0 x1 y0 y1 p0) 5 (i32-vec-make (fx+ (fxshl bo 1) 4) 0) m2 w0)))))))
 
   ;; Dispatches a compressed pair (xyv, xyi) after trimming through exact linear-space 3-band Myers.
   (def- dispatch-myers ((xyv i32-vec) (xyi i32-vec) (cnt i32-vec) (na i64) (cn i64) (cm i64) (maxd i64) (maxw i64)
@@ -943,6 +944,7 @@
           (pat-cands ids tab st (fx+ x 1) x1 cx cy)))))
 
   ;; Patience sorting over ys[0..k): pile tops at [0, k), predecessors at [k, 2k), pile count at 2k.
+  ;; @opt-hot
   (def- lis-loop ((ys i32-vec) (k i64) (v !i32-vec) (idx i64) (lo i64) (hi i64)) -> !i32-vec
     (cond
       ((fx>= idx k) v)

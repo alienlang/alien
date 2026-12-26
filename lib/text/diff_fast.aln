@@ -2,20 +2,14 @@
 ;;; Macro-free internal helper sub-module imported by lib/text/diff.aln (not a public API).
 
 (module text.diff_fast
-  (export unified-format-fast)
+  (export unified-format-fast hash-range)
   (import result :as res)
   (import common_util :as _cu)
   (import text.diff_myers :as dm)
 
-  ;; Smaller of two fixnums.
-  (def- imin ((x i64) (y i64)) -> i64 (if (fx< x y) x y))
-  ;; Larger of two fixnums.
-  (def- imax ((x i64) (y i64)) -> i64 (if (fx> x y) x y))
   ;; @opt-hot Copies src[i..n) into dst[i..n) in place (dst at param 0 -> __pwf).
   (def- copy-i32 ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) dst (copy-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
-  ;; Doubles flat !i32-vec v preserving [0..used).
-  (def- grow-i32 ((v !i32-vec) (used i64) (ncap i64)) -> !i32-vec (copy-i32 (i32-vec-make ncap 0) v 0 used))
   ;; @opt-hot Byte tail for scan-offs-fast when fewer than 8 bytes remain (5 params, offs at param 0 -> __pwf).
   (def- scan-offs-tail ((offs !i32-vec) (s str) (p i64) (idx i64) (stop i64)) -> !i32-vec
     (let ((n (len s)))
@@ -26,7 +20,7 @@
         ((fx= (byte s p) 10)
          (let* ((end (fx+ p 1)) ((v1 !i32-vec) (i32-vec-set offs idx end)))
            (cond
-             ((fx>= end n) (let ((last (fx- (i32-vec-len v1) 1))) (i32-vec-set (i32-vec-set v1 0 -1) last idx)))
+             ((fx>= end n) (scan-offs-tail v1 s n idx stop))
              ((fx>= (fx+ idx 1) stop) (i32-vec-set v1 0 end))
              (t (scan-offs-tail v1 s end (fx+ idx 1) stop)))))
         (t (scan-offs-tail offs s (fx+ p 1) idx stop)))))
@@ -53,7 +47,7 @@
                     (let* ((end2 (fx+ (fx+ p 8) (fx+ (fxshr (i64-ctz m1) 3) 1)))
                            ((v2 !i32-vec) (i32-vec-set v1 idx1 end2)))
                       (if (fx>= end2 n)
-                        (let ((last (fx- (i32-vec-len v2) 1))) (i32-vec-set (i32-vec-set v2 0 -1) last idx1))
+                        (scan-offs-tail v2 s n idx1 stop)
                         (let ((idx2 (fx+ idx1 1)) (p16 (fx+ p 16)))
                           (if (and (u64= (u64-and m1 (u64- m1 1)) 0) (fx< p16 n) (fx< idx2 stop))
                             (scan-offs-fast v2 s p16 idx2 stop)
@@ -63,7 +57,7 @@
               (let* ((end (fx+ (fx+ p 8) (fx+ (fxshr (i64-ctz m1) 3) 1)))
                      ((v1 !i32-vec) (i32-vec-set offs idx end)))
                 (if (fx>= end n)
-                  (let ((last (fx- (i32-vec-len v1) 1))) (i32-vec-set (i32-vec-set v1 0 -1) last idx))
+                  (scan-offs-tail v1 s n idx stop)
                   (let ((idx1 (fx+ idx 1)) (p16 (fx+ p 16)))
                     (if (and (u64= (u64-and m1 (u64- m1 1)) 0) (fx< p16 n) (fx< idx1 stop))
                       (scan-offs-fast v1 s p16 idx1 stop)
@@ -76,32 +70,32 @@
              (let* ((end (fx+ p (fx+ (fxshr (i64-ctz m0) 3) 1)))
                     ((v1 !i32-vec) (i32-vec-set offs idx end)))
                (if (fx>= end n)
-                 (let ((last (fx- (i32-vec-len v1) 1))) (i32-vec-set (i32-vec-set v1 0 -1) last idx))
+                 (scan-offs-tail v1 s n idx stop)
                  (let ((idx1 (fx+ idx 1)) (p8 (fx+ p 8)))
                    (if (and (u64= (u64-and m0 (u64- m0 1)) 0) (fx< p8 n) (fx< idx1 stop))
                      (scan-offs-fast v1 s p8 idx1 stop)
                      (scan-offs-fast v1 s end idx1 stop))))))))
         (t (scan-offs-tail offs s p idx stop)))))
 
-  ;; Outer grow driver for scan-offs-fast (keeps grow-i32 cold out of the per-line hot loop).
+  ;; Grow the offset array outside the per-line scanner.
   (def- scan-offs-drv ((offs !i32-vec) (s str) (p i64) (idx i64) (lim i64) (ml i64)) -> i32-vec
-    (let* ((stop (imin lim (fx+ ml 1)))
+    (let* ((stop (_cu/imin lim (fx+ ml 1)))
            ((v1 !i32-vec) (scan-offs-fast offs s p idx stop))
            (np (i32-vec-ref v1 0)))
       (cond
         ((fx< np 0) (i32-vec-set v1 0 0))
         ((fx>= stop (fx+ ml 1)) (i32-vec-set (i32-vec-set v1 0 0) lim stop))
         (t
-         (let ((nlim (imin (fx+ (fxshl lim 1) 1) (fx+ ml 2))))
-           (scan-offs-drv (grow-i32 (i32-vec-set v1 0 0) stop (fx+ nlim 1)) s np stop nlim ml))))))
+         (let ((nlim (_cu/imin (fx+ (fxshl lim 1) 1) (fx+ ml 2))))
+           (scan-offs-drv (copy-i32 (i32-vec-make (fx+ nlim 1) 0) (i32-vec-set v1 0 0) 0 stop) s np stop nlim ml))))))
 
   ;; Returns offs i32-vec where line k is s[offs[k]..offs[k+1)) and offs[len-1] == nlines (capped at ml + 1).
   (def- scan-line-offs ((s str) (ml i64)) -> i32-vec
     (let ((n (len s)))
       (if (fx= n 0)
         (i32-vec-make 2 0)
-        (let* ((mlc (imin ml n))
-               (lim (imax (imin (fx+ (fxshr n 4) 64) (fx+ mlc 2)) 8)))
+        (let* ((mlc (_cu/imin ml n))
+               (lim (_cu/imax (_cu/imin (fx+ (fxshr n 5) 32) (fx+ mlc 2)) 8)))
           (scan-offs-drv (i32-vec-make (fx+ lim 1) 0) s 0 1 lim mlc)))))
 
   ;; ---------------------------------------------------------------------------
@@ -133,8 +127,7 @@
       ((fx>= w 2)
        (and (fx= (bytes-u16-at s1 p1) (bytes-u16-at s2 p2))
             (fx= (byte s1 (fx- (fx+ p1 w) 1)) (byte s2 (fx- (fx+ p2 w) 1)))))
-      ((fx= w 1) (fx= (byte s1 p1) (byte s2 p2)))
-      (t t)))
+      (t (or (fx= w 0) (fx= (byte s1 p1) (byte s2 p2))))))
 
   ;; Mixes one unboxed 64-bit word into running 64-bit hash accumulator h with full downward diffusion.
   (def- mix-u64 ((h int) (x int)) -> int
@@ -198,24 +191,20 @@
         (i32-vec-set (i32-vec-set ht2 off ref) (fx+ off 1) h)
         (rehash-ins ht2 mask2 (fxand (fx+ slot 1) mask2) ref h))))
 
-  ;; @opt-hot Copies all non-empty entries from ht[0..2*cap) into ht2[0..4*cap) without rehashing bytes (ht2 at param 0 -> __pwf).
-  (def- rehash-loop ((ht2 !i32-vec) (ht i32-vec) (i i64) (cap i64) (mask2 i64)) -> !i32-vec
-    (if (fx>= i cap)
+  ;; @opt-hot Walk pairs directly with ht2 at param 0 (__pwf): old lane count is the new slot count after doubling.
+  (def- rehash-loop ((ht2 !i32-vec) (ht i32-vec) (off i64) (end i64) (mask2 i64)) -> !i32-vec
+    (if (fx>= off end)
       ht2
-      (let* ((off (fxshl i 1))
-             (ref (i32-vec-ref ht off)))
+      (let ((ref (i32-vec-ref ht off)))
         (if (fx= ref 0)
-          (rehash-loop ht2 ht (fx+ i 1) cap mask2)
+          (rehash-loop ht2 ht (fx+ off 2) end mask2)
           (let ((h (i32-vec-ref ht (fx+ off 1))))
-            (rehash-loop (rehash-ins ht2 mask2 (fxand h mask2) ref h) ht (fx+ i 1) cap mask2))))))
+            (rehash-loop (rehash-ins ht2 mask2 (fxand h mask2) ref h) ht (fx+ off 2) end mask2))))))
 
   ;; Doubles open-addressed hash table ht from cap to 2*cap slots.
   (def- rehash-ht ((ht i32-vec) (cap i64)) -> !i32-vec
     (let ((ncap (fxshl cap 1)))
-      (rehash-loop (i32-vec-make (fxshl ncap 1) 0) ht 0 cap (fx- ncap 1))))
-
-  ;; Longest linear-probe chain the fast interner walks before falling back to the HAMT interner.
-  (def- probe-cap () -> i64 64)
+      (rehash-loop (i32-vec-make (fxshl ncap 1) 0) ht 0 ncap (fx- ncap 1))))
 
   ;; 6-GP-param zero-TLS ro-fn probe for side-a (pw = pa|(wa<<28), sl = slot|(left<<28); preserves PWF in intern-a-fast!).
   (def- probe-a ((a str) (oa i32-vec) (ht &i32-vec) (h i64) (pw i64) (sl i64)) -> i64
@@ -232,13 +221,13 @@
              (probe-a a oa ht h pw (fxor (fxand (fx+ slot 1) mask) (fxshl (fx- left 1) 28))))))))
 
   ;; True when table entry ref (>0 in a, <0 in b) matches b[pb..pb+wb) byte for byte.
-  (def- ref-matches-b? ((a str) (oa i32-vec) (b str) (ob &i32-vec) (ref i64) (pb i64) (wb i64)) -> bool
+  (def- ref-eq-b? ((a str) (oa i32-vec) (b str) (ob &i32-vec) (ref i64) (pb i64) (wb i64)) -> bool
     (if (fx> ref 0)
       (let* ((pos (fx- ref 1))
              (p0 (i32-vec-ref oa pos))
              (w0 (fx- (i32-vec-ref oa (fx+ pos 1)) p0)))
         (and (fx= w0 wb) (range-eq? a p0 b pb wb)))
-      (let* ((pos (fx- (fx- 0 ref) 1))
+      (let* ((pos (fx- -1 ref))
              (p0 (i32-vec-ref ob pos))
              (w0 (fx- (i32-vec-ref ob (fx+ pos 1)) p0)))
         (and (fx= w0 wb) (range-eq? b p0 b pb wb)))))
@@ -251,7 +240,7 @@
            (ref (i32-vec-ref ht off)))
       (cond
         ((fx= ref 0) slot)
-        ((and (fx= (i32-vec-ref ht (fx+ off 1)) h) (ref-matches-b? a oa b ob ref pb wb)) slot)
+        ((and (fx= (i32-vec-ref ht (fx+ off 1)) h) (ref-eq-b? a oa b ob ref pb wb)) slot)
         ((fx<= left 0) -1)
         (t (probe-b a oa b ob pb wb h ht mask (fxand (fx+ slot 1) mask) (fx- left 1))))))
 
@@ -272,18 +261,16 @@
        (match-bytes-u64 a (fx+ pa 1) b (fx+ pb 1) lim8 lim))
       (t pa)))
 
-  ;; Holds side-b inputs across side-a interning so intern-a-fast stays low-pressure without extra live params.
-  (struct SideB (b str) (ob i32-vec) (nb i64))
-
   ;; Interns side a[i..na) with ids at param 0 (__pwf), fast s0 hit/empty paths (zero double ht load), and
-  ;; SideB bundling (b, ob, nb) out of the hot loop; tail-calls intern-b-fast when done.
+  ;; sb bundling (b, ob, edit region) out of the hot loop; tail-calls intern-b-fast when done.
+  ;; @opt-hot
   (def- intern-a-fast ((ids !i32-vec) (ht !i32-vec) (a str) (oa i32-vec) (na i64)
-                       (i i64) (pa i64) (next i64) (sb SideB)) -> i32-vec
+                       (i i64) (pa i64) (next i64) (sb (tuple str i32-vec dm/DBox))) -> i32-vec
     (let ((cap (fxshr (i32-vec-len ht) 1)))
       (cond
         ((fx>= i na)
-         (intern-b-fast ids ht a oa na (sideb-b sb) (sideb-ob sb) (sideb-nb sb) 0 0 next cap 0))
-        ((fx>= (fxshl next 1) cap)
+         (intern-b-fast ids ht a oa na (at sb 0) (at sb 1) (dm/dbox-y1 (at sb 2)) 0 0 next cap 0))
+        ((fx>= next (fxshr cap 1))
          (intern-a-fast ids (rehash-ht ht cap) a oa na i pa next sb))
         (t
          (let* ((ea (i32-vec-ref oa (fx+ i 1)))
@@ -303,7 +290,7 @@
                      (and (fx= (fx- (i32-vec-ref oa (fx+ pos 1)) p0) wa) (range-eq? a p0 a pa wa))))
               (intern-a-fast (i32-vec-set ids i (i32-vec-ref ids (fx- r0 1))) ht a oa na (fx+ i 1) ea next sb))
              (t
-              (let ((slot (probe-a a oa ht h (fxor pa (fxshl wa 28)) (fxor (fxand (fx+ s0 1) mask) (fxshl (fx- (probe-cap) 1) 28)))))
+              (let ((slot (probe-a a oa ht h (fxor pa (fxshl wa 28)) (fxor (fxand (fx+ s0 1) mask) (fxshl 63 28)))))
                 (if (fx< slot 0)
                   (i32-vec-set ids 0 -1)
                   (let* ((off (fxshl slot 1)) (ref (i32-vec-ref ht off)))
@@ -323,16 +310,17 @@
   ;; Advances one matched multi-line run starting at (j1, ai1) via match-bytes-u64 + copy-ids-match; stores jend at ids[na+nb].
   (def- bulk-match-b ((ids0 !i32-vec) (a str) (oa i32-vec) (na i64) (b str) (nb i64) (j1 i64) (ai1 i64)
                       (ea i64) (eb i64)) -> !i32-vec
-    (let* ((lim (fx+ ea (imin (fx- (len a) ea) (fx- (len b) eb))))
+    (let* ((lim (fx+ ea (_cu/imin (fx- (len a) ea) (fx- (len b) eb))))
            (pe (match-bytes-u64 a ea b eb (fx- lim 8) lim))
            (ai-cap (if (or (fx= (byte a (fx- (len a) 1)) 10) (fx= (fx+ (len a) (fx- eb ea)) (len b)))
                      na (fx- na 1)))
-           (jlim (imin nb (fx+ j1 (fx- ai-cap ai1)))))
+           (jlim (_cu/imin nb (fx+ j1 (fx- ai-cap ai1)))))
       (if (and (fx< ai1 ai-cap) (fx<= (i32-vec-ref oa (fx+ ai1 1)) pe))
         (copy-ids-match ids0 oa j1 jlim na ai1 pe)
         (i32-vec-set ids0 (fx+ na nb) j1))))
 
   ;; Strictly self-tail-recursive side-b interner with ids at param 0 (__pwf!) returning single i32-vec ids.
+  ;; @opt-hot
   (def- intern-b-fast ((ids !i32-vec) (ht !i32-vec) (a str) (oa i32-vec) (na i64) (b str) (ob i32-vec) (nb i64)
                        (j i64) (pb i64) (next i64) (cs i64) (align i64)) -> i32-vec
     (if (fx>= j nb)
@@ -354,7 +342,7 @@
                       (jend (i32-vec-ref ids1 (fx+ na nb))))
                  (intern-b-fast ids1 ht a oa na b ob nb jend (i32-vec-ref ob jend) next cap align))
                (intern-b-fast ids0 ht a oa na b ob nb j1 eb next (if (fx< (fxand cs 7) 2) (fx+ cs 1) cs) align))))
-          ((fx>= (fxshl next 1) cap)
+          ((fx>= next (fxshr cap 1))
            (intern-b-fast ids (rehash-ht ht cap) a oa na b ob nb j pb next (fxshl cap 1) align))
           (t
            (let* ((mask (fx- cap 1))
@@ -363,9 +351,9 @@
                   (o0 (fxshl s0 1))
                   (r0 (i32-vec-ref ht o0))
                   (slot (if (or (fx= r0 0)
-                                (and (fx= (i32-vec-ref ht (fx+ o0 1)) h) (ref-matches-b? a oa b ob r0 pb wb)))
+                                (and (fx= (i32-vec-ref ht (fx+ o0 1)) h) (ref-eq-b? a oa b ob r0 pb wb)))
                           s0
-                          (probe-b a oa b ob pb wb h ht mask (fxand (fx+ s0 1) mask) (fx- (probe-cap) 1)))))
+                          (probe-b a oa b ob pb wb h ht mask (fxand (fx+ s0 1) mask) 63))))
              (if (fx< slot 0)
                (i32-vec-set ids 0 -1)
                (let* ((off (fxshl slot 1)) (ref (i32-vec-ref ht off)))
@@ -413,12 +401,10 @@
        (let ((k (same-run mk na nb (fx+ i 1) (fx+ j 1) 1)))
          (marks-to-chs chs mk na nb (fx+ i k) (fx+ j k) n4)))
       (t
-       (let* ((ei (if (and (fx< i na) (fx= (u8-vec-ref mk (fx+ 1 i)) 1)) (run-end mk 1 (fx+ i 1) na) i))
-              (ej (if (and (fx< j nb) (fx= (u8-vec-ref mk (fx+ (fx+ na 3) j)) 1))
-                    (run-end mk (fx+ na 3) (fx+ j 1) nb)
-                    j))
+       (let* ((ei (run-end mk 1 i na))
+              (ej (run-end mk (fx+ na 3) j nb))
               (cap (i32-vec-len chs))
-              ((c0 !i32-vec) (if (fx> (fx+ n4 4) cap) (grow-i32 chs n4 (fx* cap 2)) chs))
+              ((c0 !i32-vec) (if (fx> (fx+ n4 4) cap) (copy-i32 (i32-vec-make (fxshl cap 1) 0) chs 0 n4) chs))
               ((c1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set c0 n4 i) (fx+ n4 1) ei)
                                                        (fx+ n4 2) j)
                                           (fx+ n4 3) ej)))
@@ -451,89 +437,111 @@
       (group-end chs (fx+ e 1) nch gap)
       e))
 
-  ;; O(1) rendered byte size of lines [lo..hi) with 1-byte prefix and optional no-newline marker on the last line.
-  (def- span-bytes ((offs i32-vec) (n i64) (ends-nl bool) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      0
-      (fx+ (fx+ (fx- hi lo) (fx- (i32-vec-ref offs hi) (i32-vec-ref offs lo)))
-           (if (and (fx= hi n) (not ends-nl)) 29 0))))
+  ;; @opt-hot Context and deletions partition the old span, so only inserted spans need a per-box sum.
+  (def- body-bytes ((ob i32-vec) (chs i32-vec) (k4 i64) (e4 i64) (rem i64)) -> i64
+    (if (or (fx>= k4 e4) (fx< rem 0)) rem
+      (let* ((y0 (i32-vec-ref chs (fx+ k4 2))) (y1 (i32-vec-ref chs (fx+ k4 3)))
+             (dy (fx+ (fx- y1 y0) (fx- (i32-vec-ref ob y1) (i32-vec-ref ob y0)))))
+        (body-bytes ob chs (fx+ k4 4) e4 (fx- rem dy)))))
 
-  ;; Exact rendered byte size of hunk body for change boxes [k..e) inside [p0..e0), clamped past cap.
-  (def- body-bytes ((oa i32-vec) (na i64) (anl bool) (ob i32-vec) (nb i64) (bnl bool)
-                    (chs i32-vec) (k i64) (e i64) (p0 i64) (e0 i64) (acc i64) (cap i64)) -> i64
-    (cond
-      ((fx> acc cap) acc)
-      ((fx>= k e) (fx+ acc (span-bytes oa na anl p0 e0)))
-      (t (let* ((b4 (fxshl k 2)) (x0 (i32-vec-ref chs b4)) (x1 (i32-vec-ref chs (fx+ b4 1)))
-                (y0 (i32-vec-ref chs (fx+ b4 2))) (y1 (i32-vec-ref chs (fx+ b4 3)))
-                (n1 (fx+ acc (span-bytes oa na anl p0 x0)))
-                (n2 (fx+ n1 (span-bytes oa na anl x0 x1)))
-                (n3 (fx+ n2 (span-bytes ob nb bnl y0 y1))))
-           (body-bytes oa na anl ob nb bnl chs (fx+ k 1) e x1 e0 n3 cap)))))
+  ;; Deduct headers and contiguous old spans for groups [g..nch) from the remaining output budget.
+  (def- groups-bytes ((oa i32-vec) (na i64) (anln i64) (nb i64)
+                      (chs i32-vec) (g i64) (nch i64) (ctx i64) (gap i64) (rem i64)) -> i64
+    (if (or (fx>= g nch) (fx< rem 0))
+      rem
+      (let* ((e (group-end chs (fx+ g 1) nch gap))
+             (fg (fxshl g 2))
+             (lg (fx- (fxshl e 2) 4))
+             (s0 (_cu/imax (fx- (i32-vec-ref chs fg) ctx) 0))
+             (s1 (_cu/imax (fx- (i32-vec-ref chs (fx+ fg 2)) ctx) 0))
+             (e0 (_cu/imin (fx+ (i32-vec-ref chs (fx+ lg 1)) ctx) na))
+             (e1 (_cu/imin (fx+ (i32-vec-ref chs (fx+ lg 3)) ctx) nb))
+             (oc (fx- e0 s0))
+             (nc (fx- e1 s1))
+             (os (if (fx= oc 0) s0 (fx+ s0 1)))
+             (ns (if (fx= nc 0) s1 (fx+ s1 1)))
+             (hdr (fx+ 10 (fx+ (range-len os oc) (range-len ns nc))))
+             (size (fx+ hdr (if (fx= oc 0) 0 (fx+ (fx+ oc (fx- (i32-vec-ref oa e0) (i32-vec-ref oa s0))) (if (fx= (fx- e0 1) anln) 29 0))))))
+        (groups-bytes oa na anln nb chs e nch ctx gap (fx- rem size)))))
 
-  ;; Exact rendered byte size of all hunk groups [g..nch), clamped past cap.
-  (def- groups-bytes ((oa i32-vec) (na i64) (anl bool) (ob i32-vec) (nb i64) (bnl bool)
-                      (chs i32-vec) (g i64) (nch i64) (ctx i64) (gap i64) (acc i64) (cap i64)) -> i64
-    (if (or (fx>= g nch) (fx> acc cap)) acc
-      (let* ((e (group-end chs (fx+ g 1) nch gap)) (fg (fxshl g 2)) (lg (fxshl (fx- e 1) 2))
-             (s0 (imax (fx- (i32-vec-ref chs fg) ctx) 0)) (s1 (imax (fx- (i32-vec-ref chs (fx+ fg 2)) ctx) 0))
-             (e0 (imin (fx+ (i32-vec-ref chs (fx+ lg 1)) ctx) na)) (e1 (imin (fx+ (i32-vec-ref chs (fx+ lg 3)) ctx) nb))
-             (oc (fx- e0 s0)) (nc (fx- e1 s1)) (os (if (fx= oc 0) s0 (fx+ s0 1))) (ns (if (fx= nc 0) s1 (fx+ s1 1)))
-             (n0 (fx+ acc (fx+ 10 (fx+ (range-len os oc) (range-len ns nc)))))
-             (n1 (body-bytes oa na anl ob nb bnl chs g e s0 e0 n0 cap)))
-        (groups-bytes oa na anl ob nb bnl chs e nch ctx gap n1 cap))))
-
-  ;; @opt-hot Appends lines [i..e) from s using offs with prefix byte pfx and optional trailing no-newline marker.
-  (def- emit-span ((sb !strbuf) (s str) (offs i32-vec) (n i64) (ends-nl bool) (i i64) (e i64) (pfx i64)) -> !strbuf
-    (if (fx>= i e) sb
-      (let* ((lo (i32-vec-ref offs i)) (hi (i32-vec-ref offs (fx+ i 1)))
-             ((s1 !strbuf) (strbuf-push-slice! (strbuf-push-byte! sb pfx) s lo hi))
-             ((s2 !strbuf) (if (and (fx= i (fx- n 1)) (not ends-nl)) (strbuf-push-str! s1 "\n\\ No newline at end of file\n") s1)))
-        (emit-span s2 s offs n ends-nl (fx+ i 1) e pfx))))
+  ;; Appends lines [i..e) from s using offs with prefix byte pfx and optional trailing no-newline marker at line nln.
+  ;; @opt-hot
+  (def- emit-span ((sb !strbuf) (s str) (offs i32-vec) (nln i64) (i i64) (e i64) (pfx i64)) -> !strbuf
+    (if (fx>= i e)
+      sb
+      (let* ((lo (i32-vec-ref offs i))
+             (hi (i32-vec-ref offs (fx+ i 1)))
+             ((s1 !strbuf) (strbuf-push-slice! (strbuf-push-byte! sb pfx) s lo hi)))
+        (emit-span (if (fx= i nln) (strbuf-push-str! s1 "\n\\ No newline at end of file\n") s1)
+                   s offs nln (fx+ i 1) e pfx))))
 
   ;; Emits one hunk body for change boxes [k..e) inside [p0..e0) directly via zero-copy slices.
-  (def- emit-body ((sb !strbuf) (a str) (oa i32-vec) (na i64) (anl bool) (b str) (ob i32-vec) (nb i64) (bnl bool)
+  (def- emit-body ((sb !strbuf) (a str) (oa i32-vec) (anln i64) (b str) (ob i32-vec) (bnln i64)
                    (chs i32-vec) (k i64) (e i64) (p0 i64) (e0 i64)) -> !strbuf
-    (if (fx>= k e) (emit-span sb a oa na anl p0 e0 32)
-      (let* ((b4 (fxshl k 2)) (x0 (i32-vec-ref chs b4)) (x1 (i32-vec-ref chs (fx+ b4 1)))
-             (y0 (i32-vec-ref chs (fx+ b4 2))) (y1 (i32-vec-ref chs (fx+ b4 3)))
-             ((s1 !strbuf) (emit-span sb a oa na anl p0 x0 32))
-             ((s2 !strbuf) (emit-span s1 a oa na anl x0 x1 45))
-             ((s3 !strbuf) (emit-span s2 b ob nb bnl y0 y1 43)))
-        (emit-body s3 a oa na anl b ob nb bnl chs (fx+ k 1) e x1 e0))))
+    (if (fx>= k e)
+      (emit-span sb a oa anln p0 e0 32)
+      (let* ((b4 (fxshl k 2))
+             (x0 (i32-vec-ref chs b4))
+             (x1 (i32-vec-ref chs (fx+ b4 1)))
+             (y0 (i32-vec-ref chs (fx+ b4 2)))
+             (y1 (i32-vec-ref chs (fx+ b4 3)))
+             ((s1 !strbuf) (emit-span sb a oa anln p0 x0 32))
+             ((s2 !strbuf) (emit-span s1 a oa anln x0 x1 45))
+             ((s3 !strbuf) (emit-span s2 b ob bnln y0 y1 43)))
+        (emit-body s3 a oa anln b ob bnln chs (fx+ k 1) e x1 e0))))
 
   ;; Emits all hunk groups [g..nch) directly into pre-sized sb.
-  (def- emit-groups ((sb !strbuf) (a str) (oa i32-vec) (na i64) (anl bool) (b str) (ob i32-vec) (nb i64) (bnl bool)
+  (def- emit-groups ((sb !strbuf) (a str) (oa i32-vec) (na i64) (anln i64) (b str) (ob i32-vec) (nb i64) (bnln i64)
                      (chs i32-vec) (g i64) (nch i64) (ctx i64) (gap i64)) -> !strbuf
-    (if (fx>= g nch) sb
-      (let* ((e (group-end chs (fx+ g 1) nch gap)) (fg (fxshl g 2)) (lg (fxshl (fx- e 1) 2))
-             (s0 (imax (fx- (i32-vec-ref chs fg) ctx) 0)) (s1 (imax (fx- (i32-vec-ref chs (fx+ fg 2)) ctx) 0))
-             (e0 (imin (fx+ (i32-vec-ref chs (fx+ lg 1)) ctx) na)) (e1 (imin (fx+ (i32-vec-ref chs (fx+ lg 3)) ctx) nb))
-             (oc (fx- e0 s0)) (nc (fx- e1 s1)) (os (if (fx= oc 0) s0 (fx+ s0 1))) (ns (if (fx= nc 0) s1 (fx+ s1 1)))
+    (if (fx>= g nch)
+      sb
+      (let* ((e (group-end chs (fx+ g 1) nch gap))
+             (fg (fxshl g 2))
+             (lg (fx- (fxshl e 2) 4))
+             (s0 (_cu/imax (fx- (i32-vec-ref chs fg) ctx) 0))
+             (s1 (_cu/imax (fx- (i32-vec-ref chs (fx+ fg 2)) ctx) 0))
+             (e0 (_cu/imin (fx+ (i32-vec-ref chs (fx+ lg 1)) ctx) na))
+             (e1 (_cu/imin (fx+ (i32-vec-ref chs (fx+ lg 3)) ctx) nb))
+             (oc (fx- e0 s0))
+             (nc (fx- e1 s1))
+             (os (if (fx= oc 0) s0 (fx+ s0 1)))
+             (ns (if (fx= nc 0) s1 (fx+ s1 1)))
              ((s1b !strbuf) (strbuf-push-str! (push-range (strbuf-push-str! sb "@@ -") os oc) " +"))
              ((s2b !strbuf) (strbuf-push-str! (push-range s1b ns nc) " @@\n")))
-        (emit-groups (emit-body s2b a oa na anl b ob nb bnl chs g e s0 e0)
-                     a oa na anl b ob nb bnl chs e nch ctx gap))))
+        (emit-groups (emit-body s2b a oa anln b ob bnln chs g e s0 e0)
+                     a oa na anln b ob nb bnln chs e nch ctx gap))))
 
   ;; Renders shifted marks m2 directly into a unified diff string using zero-copy slices of a and b.
   (def- render-fast ((a str) (oa i32-vec) (na i64) (b str) (ob i32-vec) (nb i64) (m2 u8-vec)
                      (ctx i64) (cap i64) (old-label str) (new-label str)) -> (res/Result str str)
-    (bind ((chs i32-vec) (nch i64)) (marks-to-chs (i32-vec-make 256 0) m2 na nb 0 0 0)
-      (if (fx= nch 0) (res/Ok "")
-        (let* ((c (imin (imax ctx 0) 1073741824)) (gap (fx+ (fxshl c 1) 1))
-               (anl (and (fx> na 0) (fx= (byte a (fx- (len a) 1)) 10)))
-               (bnl (and (fx> nb 0) (fx= (byte b (fx- (len b) 1)) 10)))
+    (bind ((chs i32-vec) (nch i64)) (marks-to-chs (i32-vec-make 64 0) m2 na nb 0 0 0)
+      (if (fx= nch 0)
+        (res/Ok "")
+        (let* ((c (_cu/imin ctx 1073741824))
+               (gap (fx+ (fxshl c 1) 1))
+               ;; Index of each side's unterminated last line, or -1.
+               (anln (if (and (fx> na 0) (fx= (byte a (fx- (len a) 1)) 10)) -1 (fx- na 1)))
+               (bnln (if (and (fx> nb 0) (fx= (byte b (fx- (len b) 1)) 10)) -1 (fx- nb 1)))
                (hdr (fx+ 10 (fx+ (len old-label) (len new-label))))
-               (n (groups-bytes oa na anl ob nb bnl chs 0 nch c gap hdr cap)))
-          (if (fx> n cap) (res/Err "diff: output exceeds max-output-bytes")
+               (end (fxshl nch 2))
+               ;; Only the final insertion can include the unterminated last line of b.
+               (y1 (i32-vec-ref chs (fx- end 1)))
+               (pad (if (and (fx= (fx- y1 1) bnln) (fx< (i32-vec-ref chs (fx- end 2)) y1)) 29 0))
+               (rem (body-bytes ob chs 0 end (fx- (fx- cap hdr) pad)))
+               (left (groups-bytes oa na anln nb chs 0 nch c gap rem))
+               (n (fx- cap left)))
+          (if (fx< left 0)
+            (res/Err "diff: output exceeds max-output-bytes")
             (let* (((sb0 !strbuf) (strbuf-new (fx+ n 1)))
                    ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb0 "--- ") old-label) 10))
                    ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb1 "+++ ") new-label) 10))
-                   ((sb3 !strbuf) (emit-groups sb2 a oa na anl b ob nb bnl chs 0 nch c gap)))
-              (if (fx= (strbuf-len sb3) n) (res/Ok (strbuf-to-str sb3)) (res/Err "diff: internal error"))))))))
+                   ((sb3 !strbuf) (emit-groups sb2 a oa na anln b ob nb bnln chs 0 nch c gap)))
+              (if (fx= (strbuf-len sb3) n)
+                (res/Ok (strbuf-to-str sb3))
+                (res/Err "diff: internal error"))))))))
 
-  ;; True when header label s contains an LF byte that would corrupt unified headers (CR stays legal, as in diff.aln).
-  (def- bad-label? ((s str)) -> bool
+  ;; Labels are emitted raw on --- / +++ header lines; reject embedded LF.
+  (def- lf? ((s str)) -> bool
     (fx>= (bytes-find-byte s 0 10) 0))
 
   ;; Internal zero-substring unified diff (Myers or patience), defensively validating ctx, labels, and limits.
@@ -541,39 +549,38 @@
                             (old-label str) (new-label str) (a str) (b str)) -> (res/Result str str)
     (cond
       ((fx< ctx 0) (res/Err "diff: negative context lines"))
-      ((or (bad-label? old-label) (bad-label? new-label)) (res/Err "diff: label contains newline"))
+      ((or (lf? old-label) (lf? new-label))
+       (res/Err "diff: label contains newline"))
       ((or (fx< ml 0) (fx< md 0) (fx< mw 0) (fx< cap 0)) (res/Err "diff: negative limit"))
-      ((equal a b)
-       (if (fx> (len a) 0)
-         (let* ((oa (scan-line-offs a ml))
-                (na (i32-vec-ref oa (fx- (i32-vec-len oa) 1))))
-           (if (fx> na ml) (res/Err "diff: input exceeds max-lines") (res/Ok "")))
-         (res/Ok "")))
+      ((fx= (fx+ (len a) (len b)) 0) (res/Ok ""))
       (t
        (let* ((oa (scan-line-offs a ml))
               (na (i32-vec-ref oa (fx- (i32-vec-len oa) 1))))
-         (if (fx> na ml)
-           (res/Err "diff: input exceeds max-lines")
-           (let* ((ob (scan-line-offs b ml))
-                  (nb (i32-vec-ref ob (fx- (i32-vec-len ob) 1))))
-             (if (fx> nb ml)
-               (res/Err "diff: input exceeds max-lines")
-               (let* ((n (fx+ na nb))
-                      (hcap (_cu/next-pow2 (imin (imax (fxshr na 1) 64) 8192) 64))
-                      (ids0 (intern-a-fast (i32-vec-make (fx+ n 1) 0) (i32-vec-make (fxshl hcap 1) 0)
-                                           a oa na 0 0 0 (make-sideb b ob nb)))
-                      (ids (if (and (fx> n 0) (fx< (i32-vec-ref ids0 0) 0))
-                             (dm/intern-all (offs-lines a oa 0 na (vec-make na "")) (offs-lines b ob 0 nb (vec-make nb "")))
-                             ids0))
-                      ((mk !u8-vec) (if patience (dm/patience-marks md mw ids na nb) (dm/myers-marks md mw ids na nb)))
-                      (st (u8-vec-ref mk (fx- (len mk) 1))))
-                 (cond
-                   ((fx= st 1) (res/Err "diff: search exceeds max-work"))
-                   ((fx= st 2) (res/Err "diff: edit distance exceeds max-edit-d"))
-                   ((fx= st 3) (res/Err "diff: internal error"))
-                   (t
-                    (let* ((m2 (dm/shift-all ids na (dm/make-dbox 0 na 0 nb) mk))
-                           (dd (u8-vec-sum m2)))
-                      (if (fx> dd md)
-                        (res/Err "diff: edit distance exceeds max-edit-d")
-                        (render-fast a oa na b ob nb m2 ctx cap old-label new-label))))))))))))))
+         (cond
+           ((fx> na ml) (res/Err "diff: input exceeds max-lines"))
+           ((equal a b) (res/Ok ""))
+           (t
+            (let* ((ob (scan-line-offs b ml))
+                   (nb (i32-vec-ref ob (fx- (i32-vec-len ob) 1))))
+              (if (fx> nb ml)
+                (res/Err "diff: input exceeds max-lines")
+                (let* ((n (fx+ na nb))
+                       (hcap (_cu/next-pow2 (_cu/imin (fxshl na 1) 8192) 64))
+                       ((sb (tuple str i32-vec dm/DBox)) (vec b ob (dm/make-dbox 0 na 0 nb)))
+                       (ids0 (intern-a-fast (i32-vec-make (fx+ n 1) 0) (i32-vec-make (fxshl hcap 1) 0)
+                                            a oa na 0 0 0 sb))
+                       (ids (if (fx< (i32-vec-ref ids0 0) 0)
+                              (dm/intern-all (offs-lines a oa 0 na (vec-make na "")) (offs-lines b ob 0 nb (vec-make nb "")))
+                              ids0))
+                       ((mk !u8-vec) (if patience (dm/patience-marks md mw ids na nb) (dm/myers-marks md mw ids na nb)))
+                       (st (u8-vec-ref mk (fx- (len mk) 1))))
+                  (cond
+                    ((fx= st 1) (res/Err "diff: search exceeds max-work"))
+                    ((fx= st 2) (res/Err "diff: edit distance exceeds max-edit-d"))
+                    ((fx= st 3) (res/Err "diff: internal error"))
+                    (t
+                     (let* ((m2 (dm/shift-all ids na (at sb 2) mk))
+                            (dd (u8-vec-sum m2)))
+                       (if (fx> dd md)
+                         (res/Err "diff: edit distance exceeds max-edit-d")
+                         (render-fast a oa na b ob nb m2 ctx cap old-label new-label)))))))))))))))

@@ -48,13 +48,15 @@
     (if (stringp x) (u8-vec-copy-str (u8-vec-make (len x) 0) 0 x) x))
 
   ;; Remap source bytes above both reserved symbols without using byte values as delimiters.
+  ;; @opt-hot
   (def- encode ((x u8-vec) (offset i64) (shift i64) (i i64) (out !i32-vec)) -> !i32-vec
     (if (fx= i (len x)) out
       (encode x offset shift (fx+ i 1) (put out (fx+ offset i) (fx+ shift (u8-vec-ref x i))))))
 
-  ;; Fill an owned i32-vec in place with a constant value for buffer reuse.
+  ;; Fill an owned i32-vec in place with a constant value for buffer reuse (fx>= unlocks SIMD vectorization).
+  ;; @opt-hot
   (def- fill-i32-loop ((v !i32-vec) (i i64) (n i64) (val i64)) -> !i32-vec
-    (if (fx= i n) v (fill-i32-loop (put v i val) (fx+ i 1) n val)))
+    (if (fx>= i n) v (fill-i32-loop (put v i val) (fx+ i 1) n val)))
 
   ;; Big-endian 2-byte key directly from packed u8-vec.
   (defmacro u8-be2 (x off)
@@ -62,6 +64,7 @@
 
   ;; Bounded lexicographic suffix compare x[a+d..n) vs x[b+d..n) capped at d < 16384 (EOF < 0x00), 8 bytes per step.
   ;; Returns -steps (a < b), +steps (a > b) where steps >= 1 is exact compare steps spent, or 0 if tied past depth 16384.
+  ;; @opt-hot
   (def- sfx-cmp-lim ((x u8-vec) (n i64) (lim8 i64) (a i64) (b i64) (d i64) (steps i64)) -> i64
     (if (fx>= d 16384) 0
       (let ((pa (fx+ a d)) (pb (fx+ b d)))
@@ -153,6 +156,7 @@
 
   ;; Call-free 6-GP-param zero-TLS __pwf 3-way Dutch-flag partition of arr[lt..gt] by 8B big-endian u64 key bswap(w0|(w1<<32)).
   ;; Pure ALU reconstruction of pk from loop-invariant 32-bit halves lets LICM hoist pk into 1 register (0 loop x[po]/bswap!).
+  ;; @opt-hot
   (def- mkq-part8 ((arr !i32-vec) (x u8-vec) (w0 i64) (w1 i64) (lti i64) (dgt i64)) -> !i32-vec
     (let ((lt (fxshr lti 22))
           (i (fxand lti 4194303))
@@ -187,6 +191,7 @@
         (put (put (put (put stk sp lo) (fx+ sp 1) hi) (fx+ sp 2) d) last (fx+ sp 3)))))
 
   ;; Counts 16-bit big-endian keys u8-be2(x, src[i] + off) for i in [i..end) into h with 2-way MLP (h at param 0 -> __pwf).
+  ;; @opt-hot
   (def- r16-hist ((h !i32-vec) (src &i32-vec) (x u8-vec) (i i64) (end i64) (off i64)) -> !i32-vec
     (cond
       ((fx<= (fx+ i 2) end)
@@ -213,6 +218,7 @@
             (t (write-active-meta h counts hi-idx bmin bmax (fx+ b 1) nacc)))))
 
   ;; Active-row 4x-unrolled exclusive prefix sum skipping inactive rows & bytes outside [bmin..bmax].
+  ;; @opt-hot
   (def- r16-prefix-row ((h !i32-vec) (i i64) (end i64) (sum i64)) -> !i32-vec
     (cond ((fx<= (fx+ i 4) end)
            (let* ((c0 (i32-vec-ref h i)) (s1 (fx+ sum c0)) (c1 (i32-vec-ref h (fx+ i 1))) (s2 (fx+ s1 c1))
@@ -247,6 +253,7 @@
 
   ;; 6-param zero-spill 2x-unrolled fused scatter(d2+2)+hist(d2) using active-row prefix/zero via trailer at cur/nxt[len-11..].
   ;; dci packs i:24 | end:24<<24 | d2:4<<48 | first:1<<52. Pass 1 reads lms[lo..cut) directly; passes 2..N ping-pong bufA <-> bufB!
+  ;; @opt-hot
   (def- r16-scatter-fused ((dst !i32-vec) (cur !i32-vec) (nxt !i32-vec) (src !i32-vec) (x u8-vec) (dci i64)) -> !i32-vec
     (let ((i (fxand dci 16777215)) (end (fxand (fxshr dci 24) 16777215)) (d2 (fxand (fxshr dci 48) 15)))
       (cond
@@ -445,6 +452,7 @@
   ;; 4-byte word-unrolled branchless descending byte classifier using {-1,0} sign masks (zero fxand 1 / fxxor 1 per byte!).
   ;; lo >= 1 invariant holds for all n >= 2 because half = (n+1)>>1 exceeds max LMS count (n-1)>>1 by 1.
   ;; rsb packs (rs-bit << 8) | rb where rs-bit is 1 if right neighbor is S-type, 0 if L-type.
+  ;; @opt-hot
   (def- classify-u8 ((counts !i32-vec) (lms !i32-vec) (x u8-vec) (p i64) (lo i64) (rsb i64)) -> i32-vec
     (cond
       ((fx>= p 3)
@@ -475,6 +483,7 @@
       (t (suffix-order-run x (len x) lo (fx- (len lms) 6) lms counts))))
 
   ;; Final S-type induction (sa at param 0 -> __pwf, descends j=last..0 directly without extra sub/len checks).
+  ;; @opt-hot
   (def- induce-s-u8 ((sa !i32-vec) (tails !i32-vec) (x u8-vec) (j i64)) -> !i32-vec
     (if (fx< j 0) sa
       (let ((v (i32-vec-ref sa j)))
@@ -565,12 +574,14 @@
           (classify-i32 x alphabet (fx+ k 1) last a is-s next-lms lo half lms nbuf (put counts a (fx+ c 1)))))))
 
   ;; Produce starts (inclusive) or ends (exclusive) from the same histogram.
+  ;; @opt-hot
   (def- cursors ((counts i32-vec) (ends bool) (i i64) (sum i64) (out !i32-vec)) -> !i32-vec
     (if (fx= i (len counts)) out
       (let ((next (fx+ sum (i32-vec-ref counts i))))
         (cursors counts ends (fx+ i 1) next (put out i (if ends next sum))))))
 
   ;; Unified S-type induction for recursive i32 SA-IS (sa at param 0 -> __pwf; pass1 tags LMS with bit 29).
+  ;; @opt-hot
   (def- induce-s ((sa !i32-vec) (cursor !i32-vec) (x i32-vec) (j i64) (pass1 bool)) -> !i32-vec
     (if (fx< j 0) sa
       (let ((v (i32-vec-ref sa j)))
@@ -588,6 +599,7 @@
              (induce-s (put sa1 dest 0) (put cursor a dest) x (fx- j 1) pass1)))))))
 
   ;; Left-to-right L-type induction for recursive i32 SA-IS (sa at param 0 -> __pwf).
+  ;; @opt-hot
   (def- induce-l ((sa !i32-vec) (cursor !i32-vec) (x i32-vec) (i i64)) -> !i32-vec
     (if (fx= i (len sa)) sa
       (let ((v (i32-vec-ref sa i)))
@@ -616,6 +628,7 @@
           (t nil)))
 
   ;; Assign dense names 0..k-1 into 1-based nbuf (nbuf at param 0 -> __pwf).
+  ;; @opt-hot
   (def- name-lms ((nbuf !i32-vec) (x i32-vec) (sa &i32-vec) (n i64) (i i64) (prev i64) (prev-len i64)
                   (name i64)) -> !i32-vec
     (if (fx= i n) (put nbuf 0 (fx+ name 1))
@@ -628,12 +641,14 @@
           (name-lms nbuf x sa n (fx+ i 1) prev prev-len name)))))
 
   ;; Reorder dense names in 1-based nbuf into original text order for the recursive subproblem.
+  ;; @opt-hot
   (def- reduce-lms ((lms i32-vec) (lo i64) (names i32-vec) (i i64) (m i64) (out !i32-vec)) -> i32-vec
     (if (fx= i m) out
       (let ((p (i32-vec-ref lms (fx+ lo i))))
         (reduce-lms lms lo names (fx+ i 1) m (put out i (i32-vec-ref names (fx+ (fxshr p 1) 1)))))))
 
   ;; Unique dense names can be inverted without another sorting pass.
+  ;; @opt-hot
   (def- invert-names ((names i32-vec) (i i64) (out !i32-vec)) -> i32-vec
     (if (fx= i (len out)) out (invert-names names (fx+ i 1) (put out (i32-vec-ref names i) i))))
 
@@ -651,6 +666,7 @@
             (i32-vec-make half 0) (i32-vec-make (fx+ half 1) 0) (put (i32-vec-make alphabet 0) rl 1))))))
 
   ;; Copy a contiguous suffix-order interval into a result of the exact logical length.
+  ;; @opt-hot
   (def- copy-order ((sa &i32-vec) (lo i64) (i i64) (out !i32-vec)) -> !i32-vec
     (if (fx= i (len out)) out (copy-order sa lo (fx+ i 1) (put out i (i32-vec-ref sa (fx+ lo i))))))
 
@@ -671,6 +687,7 @@
         (r/Ok (suffix-order (textidx-packed-bytes text))) (r/Err "textidx: suffix array exceeds limits"))))
 
   ;; Validate permutation into an owned rank buffer with 2-way L3 MLP and combined range/sentinel bit-checks (out at param 0 -> __pwf).
+  ;; @opt-hot
   (def- fill-ranks-owned ((out !i32-vec) (sa i32-vec) (i i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= (fx+ i 2) n)
@@ -686,6 +703,7 @@
              (put out p i) (put out 0 -2))))))
 
   ;; 6-GP-param 4-way MLP branchless suffix-order certifier when rank[last+1] == -1 sentinel holds (0 p==last branches!).
+  ;; @opt-hot
   (def- ordered-sent? ((text u8-vec) (sa i32-vec) (rank &i32-vec) (last i64) (i i64) (prev-br i64)) -> bool
     (cond
       ((fx<= (fx+ i 3) last)
@@ -725,6 +743,7 @@
         rank nil)))
 
   ;; Build predecessor table phi[sa[r]] = sa[r - 1] in place with 4-way store MLP (phi at param 0 -> __pwf).
+  ;; @opt-hot
   (def- build-phi ((phi !i32-vec) (sa i32-vec) (r i64) (n i64) (prev i64)) -> !i32-vec
     (cond
       ((fx<= (fx+ r 4) n)
@@ -742,6 +761,7 @@
         (ext-lcp-byte text n i q (fx+ k 1)) k)))
 
   ;; Extend an LCP match 8 bytes at a time via inline u8-vec-u64-at + hardware ctz, falling back near EOF.
+  ;; @opt-hot
   (def- ext-lcp ((text u8-vec) (lim8 i64) (n i64) (i i64) (q i64) (k i64)) -> i64
     (let ((a (fx+ i k)) (b (fx+ q k)))
       (if (and (fx<= a lim8) (fx<= b lim8))
@@ -755,6 +775,7 @@
 
   ;; Call-free 5-GP-param 3-stream parallel PLCP inner loop (phi at param 0 -> __pwf; ks packs 3x20b k0..k2 for n <= 1M).
   ;; Runs 3 independent random-access text[phi[i+s*t]+k] streams (optimal L3 MSHR + 4K-TLB balance), committing non-zero lanes on bail.
+  ;; @opt-hot
   (def- plcp-3-fast ((phi !i32-vec) (text u8-vec) (t3 i64) (i i64) (ks i64)) -> !i32-vec
     (let ((n (len text)))
       (if (fx>= i t3) (put phi n t3)
@@ -787,6 +808,7 @@
             (put (put (put (put phi n i) (fx+ n 1) k0) (fx+ n 2) k1) (fx+ n 3) k2))))))
 
   ;; Driver for 3-stream parallel PLCP: runs call-free plcp-3-fast and runs plcp-one only on unfinished lanes (nk >= 0).
+  ;; @opt-hot
   (def- plcp-3 ((phi !i32-vec) (text u8-vec) (t3 i64) (i i64) (k0 i64) (k1 i64) (k2 i64)) -> !i32-vec
     (let* ((n (len text))
            ((p1 !i32-vec) (plcp-3-fast phi text t3 i (fxor k0 (fxor (fxshl k1 20) (fxshl k2 40)))))
@@ -804,12 +826,14 @@
             (if (fx> l0 0) (fx- l0 1) 0) (if (fx> l1 0) (fx- l1 1) 0) (if (fx> l2 0) (fx- l2 1) 0))))))
 
   ;; Sequential PLCP pass for small texts (n < 2048) and odd final element (phi at param 0 -> __pwf).
+  ;; @opt-hot
   (def- plcp-loop ((phi !i32-vec) (text u8-vec) (lim8 i64) (n i64) (i i64) (k i64)) -> i32-vec
     (if (fx= i n) phi
       (let ((l (plcp-one text n i (i32-vec-ref phi i) k)))
         (plcp-loop (put phi i l) text lim8 n (fx+ i 1) (if (fx> l 0) (fx- l 1) 0)))))
 
   ;; Gather final LCP array in suffix order with 4-way load MLP: lcp[r] = plcp[sa[r]] (out at param 0 -> __pwf).
+  ;; @opt-hot
   (def- gather-lcp ((out !i32-vec) (sa i32-vec) (plcp i32-vec) (r i64) (n i64)) -> i32-vec
     (cond
       ((fx<= (fx+ r 4) n)
