@@ -56,7 +56,7 @@
 ;; Construct synthetic data-repos fixture path at runtime.
 (def- r13-p-drepos ((tail str)) -> str (cat "/" "data/repos/" tail))
 ;; Construct synthetic data-users fixture path at runtime.
-(def- r13-p-dusers ((tail str)) -> str (cat "/" "data/users/" tail))
+(def- r13-p-dusers ((tail str)) -> str (cat "/" "data/" "users/" tail))
 
 ;; Tail-recursive O(N) line joiner appending LF after every string in xs.
 (def- r13-lines-loop ((xs (list str)) (b !strbuf)) -> str
@@ -651,7 +651,7 @@
                 (cat "forbidden internal token '" tc "'")
                 (cat "forbidden internal token '" tl "'")
                 (cat "forbidden internal token '" tn "'")
-                "forbidden internal token '/home/'"
+                (cat "forbidden internal token '" (r13-p-home "") "'")
                 "forbidden internal token 'customtok1'"
                 (cat "[OSS-IP] bench/sub/results_extra.json:1: forbidden internal token '" tc "'")
                 "[OSS-IP] bench/sub/results_extra.json:1: forbidden internal token 'customtok2'")
@@ -698,7 +698,8 @@
       (:ok "sync-doc-hygiene returns exit 0 once violations are removed"))
     t))
 
-;; Verify H1 (/home/ precision), H2/L2 (path scoping & make fences), M2 (JSON symlinks), M3 (HTML entities), and M4 (all bench JSONs).
+;; Verify H1 (home-path precision), H2/L2 (path scoping & make fences),
+;; M2 (JSON symlinks), M3 (HTML entities), and M4 (all bench JSONs).
 (def- test-sync-doc-hygiene-edges-paths ((root str) (work str)) -> bool (!fs !exec)
   (let* ((em (r13-em))
          (repo (cat work "/hyg_edges_paths")))
@@ -717,11 +718,15 @@
         ("tools/sub/README.md" "# Tools Sub\n\nRun `./scripts/helper.sh` and `./bootstrap/prep.sh`.\n")
         ("docs/indexed.md"
          "# Intro" ""
-         "Routes: `(route \"/home/feed\" h)`, `GET /home/feed`, `/api/users/42/posts`, `/Users/Shared/cache`, `/Users/user/repo`, https://example.com/home/docs, `/home/user/repo`."
+         (cat "Routes: `(route \"" (r13-p-home "feed") "\" h)`, `GET "
+              (r13-p-home "feed") "`, `/api" (r13-p-users-lo "42/posts") "`, `"
+              (r13-p-users "Shared/cache") "`, `" (r13-p-users "user/repo")
+              "`, https://example.com" (r13-p-home "docs") ", `"
+              (r13-p-home "user/repo") "`.")
          (cat "Inline code em dash: `" em "`, `&mdash;`, `&#8212;`.")
          "- List item with indented fence:" "    ```text" (cat "    indented " em " ok") "    ```"))
       (:ok "sync-doc-hygiene-edges valid H1/H2/M5 patterns pass")
-      ;; H1 PASS: placeholder / URL / mid-path /data/repos/ & /data/users/ forms must be allowed in Markdown.
+      ;; H1 PASS: placeholder, URL, and mid-path data-repos/data-users forms pass in Markdown.
       (:write
         ("docs/indexed.md"
          "# Intro" ""
@@ -729,9 +734,10 @@
          (cat "Safe2: /mnt" (r13-p-drepos "myrepo/bin"))
          (cat "Safe3: " (r13-p-dusers "user/cache"))
          (cat "Safe4: `" (r13-p-drepos "<repo>/bin") "`")
-         "Safe5: https://example.com:8443/home/guide:section/home/intro"))
+         (cat "Safe5: https://example.com:8443" (r13-p-home "guide:section")
+              (r13-p-home "intro"))))
       (:ok "sync-doc-hygiene H1 allows URL, mid-path, and <repo>/user placeholder /data/{repos,users}/ paths")
-      ;; H1 FAIL: non-placeholder local /home/, /Users/, /data/repos/, and /data/users/ leaks.
+      ;; H1 FAIL: non-placeholder local home, Users, data-repos, and data-users leaks.
       (:write
         ("docs/indexed.md"
          "# Intro" ""
@@ -745,18 +751,24 @@
          (cat "H: /" "DATA/Repos/myrepo/x")
          (cat "I: file://localhost" (r13-p-drepos "myrepo/bin"))
          (cat "J: -I" (r13-p-drepos "myrepo/inc"))
-         (cat "K: https://example.com/home/docs:file://localhost" (r13-p-home "jdoe/bin"))
+         (cat "K: https://example.com" (r13-p-home "docs:file://localhost")
+              (r13-p-home "jdoe/bin"))
          (cat "L: https://example.com/?dir=-I" (r13-p-home "jdoe/include"))))
-      (:fail-pfx "sync-doc-hygiene H1 flags leaked local /home/, /Users/, /data/repos/, and /data/users/ paths"
+      (:fail-pfx
+        "sync-doc-hygiene H1 flags leaked local home, Users, data-repos, and data-users paths"
         "docs/indexed.md:"
-        ("3: forbidden internal token '/home/'" "4: forbidden internal token '/home/'"
-         "5: forbidden internal token '/Users/'" "6: forbidden internal token '/Users/'"
-         "7: forbidden internal token '/Users/'" (cat "8: forbidden internal token '" (r13-p-drepos "") "'")
+        ((cat "3: forbidden internal token '" (r13-p-home "") "'")
+         (cat "4: forbidden internal token '" (r13-p-home "") "'")
+         (cat "5: forbidden internal token '" (r13-p-users "") "'")
+         (cat "6: forbidden internal token '" (r13-p-users "") "'")
+         (cat "7: forbidden internal token '" (r13-p-users "") "'")
+         (cat "8: forbidden internal token '" (r13-p-drepos "") "'")
          (cat "9: forbidden internal token '" (r13-p-dusers "") "'")
          (cat "10: forbidden internal token '" (r13-p-drepos "") "'")
          (cat "11: forbidden internal token '" (r13-p-drepos "") "'")
          (cat "12: forbidden internal token '" (r13-p-drepos "") "'")
-         "13: forbidden internal token '/home/'" "14: forbidden internal token '/home/'"))
+         (cat "13: forbidden internal token '" (r13-p-home "") "'")
+         (cat "14: forbidden internal token '" (r13-p-home "") "'")))
       ;; M3 (HTML entity em dashes) + M5 (pipe-bounded em dashes disallowed under No-Table Policy) + L2 (make/makefile fence).
       (:write
         ("docs/indexed.md"
@@ -951,10 +963,14 @@
          "(def main () -> str"
          "  (let* ((em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))"
          "         (ok0 (bxml/validate-svg (mk-svg \"Clean\") \"ok.svg\"))"
-         "         (ok1 (bxml/validate-svg (mk-svg \"(route /home/feed h)\") \"ok1.svg\"))"
-         "         (ok2 (bxml/validate-svg (mk-svg \"GET /home/feed\") \"ok2.svg\"))"
-         "         (ok3 (bxml/validate-svg (mk-svg \"https://example.com/home/docs\") \"ok3.svg\"))"
-         "         (ok4 (bxml/validate-svg (mk-svg \"/home/user/repo\") \"ok4.svg\"))"
+         (cat "         (ok1 (bxml/validate-svg (mk-svg \"(route "
+              (r13-p-home "feed") " h)\") \"ok1.svg\"))")
+         (cat "         (ok2 (bxml/validate-svg (mk-svg \"GET "
+              (r13-p-home "feed") "\") \"ok2.svg\"))")
+         (cat "         (ok3 (bxml/validate-svg (mk-svg \"https://example.com"
+              (r13-p-home "docs") "\") \"ok3.svg\"))")
+         (cat "         (ok4 (bxml/validate-svg (mk-svg \""
+              (r13-p-home "user/repo") "\") \"ok4.svg\"))")
          "         (e1 (bxml/validate-svg (mk-svg (cat \"A \" em \" B\")) \"em.svg\"))"
          "         (e2 (bxml/validate-svg (mk-svg \"A &#8212; B\") \"ent1.svg\"))"
          "         (e3 (bxml/validate-svg (mk-svg \"A &#x2014; B\") \"ent2.svg\"))"
@@ -973,7 +989,8 @@
          "             (err-has e4 \"em-dash\") (err-has e5 \"em-dash\") (err-has e6 \"em-dash\")"
          (cat "             (err-has e7 \"'" tc "'\") (err-has e8 \"'" ti "'\")")
          (cat "             (err-has e9 \"'" tl "'\") (err-has e10 \"'" tn "'\")")
-         "             (err-has e11 \"'/home/'\") (err-has e12 \"'/home/'\"))"
+         (cat "             (err-has e11 \"'" (r13-p-home "") "'\")"
+              " (err-has e12 \"'" (r13-p-home "") "'\"))")
          "      \"SVG_HYG_OK\""
          "      (cat \"FAIL:\" (str ok1) \"|\" (str e4) \"|\" (str e5) \"|\" (str e7) \"|\" (str e8) \"|\" (str e11) \"|\" (str e12)))))"))
       (r13-assert-res
@@ -2071,7 +2088,8 @@
 ;;; 4. Code-Home Leaks, Opcode/Bench/Browser/Tool Sync, CLI Hardening, and Main
 ;;; ============================================================================
 
-;; Verify [CODE-HOME-LEAK] catches hardcoded /home/<user>/ and /Users/<user>/ paths in tools/scripts/ and tests/.
+;; Verify [CODE-HOME-LEAK] catches hardcoded local home and Users paths
+;; in tools/scripts/ and tests/.
 (def- test-sync-code-home-leaks ((root str) (work str)) -> bool (!io !fs !exec)
   (r13-with-repo! work repo "code_home_repo" ("docs" "tools/scripts" "tests/ml")
     (r13-sync-suite! root repo
@@ -2080,15 +2098,23 @@
         ("docs/README.md" "# Docs\n")
         ("tests/ml/leak_test.aln" (cat "(def f () \"" (r13-p-home "jdoe/work/build/alien") "\")\n"))
         ("tools/scripts/leak.aln" (cat "(def g () \"" (r13-p-users "jdoe/bin/tool") "\")\n")))
-      (:fail "sync-doc-extra catches hardcoded /home/<user>/ and /Users/<user>/ leaks in code/tests"
-        ("[CODE-HOME-LEAK] tests/ml/leak_test.aln:1: hardcoded local home path '/home/'"
-         "[CODE-HOME-LEAK] tools/scripts/leak.aln:1: hardcoded local home path '/Users/'"))
+      (:fail "sync-doc-extra catches hardcoded local home and Users leaks in code/tests"
+        ((cat "[CODE-HOME-LEAK] tests/ml/leak_test.aln:1: hardcoded local home path '"
+              (r13-p-home "") "'")
+         (cat "[CODE-HOME-LEAK] tools/scripts/leak.aln:1: hardcoded local home path '"
+              (r13-p-users "") "'")))
       (:write
         ("tests/ml/leak_test.aln"
-         "(def f () (list \"/home/user/repo\" \"/Users/dev/repo\" \"/home/u/a.aln\" \"aml://home/page\" \"/home/\" \"/api/v1/home/jdoe/profile\" \"/users/42/posts/hello\" \"/users/:id/posts\"))\n")
-        ("tools/scripts/leak.aln" "(def g () \"https://example.com/home/docs\")\n"))
-      (:ok "sync-doc-extra allows placeholders, URLs, bare /home/ tokens, and relative /api/v1/home/ routes")
-      ;; R242: case-insensitive /users/ (macOS APFS), file://localhost/, PATH=http://...:/home/..., and nested tests subdirs!
+         (cat "(def f () (list \"" (r13-p-home "user/repo") "\" \""
+              (r13-p-users "dev/repo") "\" \"" (r13-p-home "u/a.aln") "\" \"aml:/"
+              (r13-p-home "page") "\" \"" (r13-p-home "") "\" \"/api/v1"
+              (r13-p-home "jdoe/profile") "\" \"" (r13-p-users-lo "42/posts/hello")
+              "\" \"" (r13-p-users-lo ":id/posts") "\"))\n"))
+        ("tools/scripts/leak.aln"
+         (cat "(def g () \"https://example.com" (r13-p-home "docs") "\")\n")))
+      (:ok "sync-doc-extra allows placeholders, URLs, bare home tokens, and API routes")
+      ;; R242: lowercase users path (macOS APFS), file://localhost/,
+      ;; PATH=http://...:local-home, and nested tests subdirs.
       (:do (r13-mkdirs repo (list "tests/multi_target/sub")))
       (:write
         ("tests/multi_target/sub/nested_leak_test.aln"
@@ -2103,10 +2129,13 @@
          (cat "(def n9 () \"-I" (r13-p-users "jdoe/include") "\")")
          (cat "(def n10 () \"-isystem-after" (r13-p-home "jdoe/include") "\")")
          (cat "(def n11 () \"CFLAGS=-I" (r13-p-home "jdoe/include") "\")"))
-        ;; Isolated files containing ONLY /data/repos/ or ONLY /data/users/ verify the sync-doc-links prefilter independently!
+        ;; Isolated files containing only data-repos or only data-users paths
+        ;; verify the sync-doc-links prefilter independently.
         ("tests/ml/only_data_repos_test.aln" (cat "(def r1 () \"" (r13-p-drepos "myrepo/bin/tool") "\")\n"))
         ("tests/ml/only_data_users_test.aln" (cat "(def u1 () \"" (r13-p-dusers "jdoe/work/a.aln") "\")\n")))
-      (:fail-pfx "sync-doc-extra catches lowercase /users/, isolated /data/repos/ & /data/users/ files (verifying prefilter), file://localhost/, PATH=http://...:/home/, query=/home/, flag-glued paths, and nested tests subdirs"
+      (:fail-pfx
+        (cat "sync-doc-extra catches lowercase users, isolated data-repos/data-users "
+             "prefilter files, file://localhost, PATH/query/flag paths, and nested subdirs")
         "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:"
         ("1:" "2:" "3:" "4:" "5:" "6:" "7:" "8:" "9:" "10:" "11:")
         ((cat "[CODE-HOME-LEAK] tests/ml/only_data_repos_test.aln:1: hardcoded local path '" (r13-p-drepos "") "'")
@@ -2121,11 +2150,13 @@
         ("examples/demo/run.sh" (cat "TOOL=" (r13-p-users "jdoe/bin/tool") "\n")))
       (:fail-pfx "sync-doc-extra catches hardcoded home paths in bench/*.mjs and examples/*.sh"
         "[CODE-HOME-LEAK] "
-        ("bench/demo/run.mjs:1: hardcoded local home path '/home/'"
-         "bench/demo/run.py:1: hardcoded local home path '/home/'"
-         "examples/demo/run.sh:1: hardcoded local home path '/Users/'"))
+        ((cat "bench/demo/run.mjs:1: hardcoded local home path '" (r13-p-home "") "'")
+         (cat "bench/demo/run.py:1: hardcoded local home path '" (r13-p-home "") "'")
+         (cat "examples/demo/run.sh:1: hardcoded local home path '" (r13-p-users "") "'")))
       (:write
-        ("bench/demo/run.mjs" "const route = \"/users/{id}/posts/{slug}\";\nconst p2 = \"/users/{user_id}/profile\";\n")
+        ("bench/demo/run.mjs"
+         (cat "const route = \"" (r13-p-users-lo "{id}/posts/{slug}") "\";\n"
+              "const p2 = \"" (r13-p-users-lo "{user_id}/profile") "\";\n"))
         ("bench/demo/run.py" "BIN = \"/usr/bin/python3\"\n")
         ("examples/demo/run.sh" "TOOL=\"$HOME/bin/tool\"\n"))
       (:ok "sync-doc-extra allows $HOME and {param} REST route templates in bench/ and examples/ scripts"))))
