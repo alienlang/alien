@@ -1,0 +1,401 @@
+;;; tests/mvc/mvc_domain_test.aln -- Whole input domains of small application decisions
+;;; Like tests/web/pure/web_domain_test.aln, for cases that no other test noticed when the shipped check was removed:
+;;;   1. Stored objects: every byte in a namespace, hash and generation, nothing is overwritten, and the quota.
+;;;   2. Mail: every byte in a header value, and a header given twice in another case.
+;;;   3. Cache: seeded reads, writes and deletions against S3-FIFO written here with plain lists. Longest life of
+;; an entry.
+;;;   4. Lockout after wrong codes: every distance of the stored time from now, up to the largest number.
+;;;      Login plans: what a write must find unchanged. Growth of a compressed request. API description: a secret field
+;;;      stays out of all three schemas of its model.
+;;; Run with (it must print 42):
+;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_domain_test.aln --run main
+
+(import result :as res)
+(import db.types :as dbt)
+(import web.cache_core :as cache)
+(import web.compress_req :as dec)
+(import web.ratelimit_core :as rl)
+(import web.http_cond :as hc)
+(import web.types :as wt)
+(import deflate :as df)
+(import mvc.core :as core)
+(import mvc.openapi :as api)
+(import web.openapi :as oa)
+(import mvc.storage_core :as st)
+(import mvc.mail_core :as mail)
+(import mvc.auth_mfa_core :as mf)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "mvc_domain_test FAIL: " label))))
+
+;; n times the letter a.
+(def- letters ((n i64)) -> str (strbuf-to-str (letters-loop n (strbuf-new (fx+ n 1)))))
+(def- letters-loop ((n i64) (sb !strbuf)) -> !strbuf
+  (if (fx= n 0) sb (letters-loop (fx- n 1) (strbuf-push-byte! sb 97))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Stored objects
+;; ---------------------------------------------------------------------------
+
+;; Byte b in the parts of a key: a namespace has a-z and 0-9, and _ and - after its first byte. The other two parts are
+;; lowercase hexadecimal. No other byte can reach a path.
+(def- all-key-bytes ((b i64)) -> bool
+  (or (fx= b 256)
+      (let* ((x (bytes-byte b)) (digit (and (fx>= b 48) (fx<= b 57))) (alnum (or digit (and (fx>= b 97) (fx<= b 122))))
+             (hex (or digit (and (fx>= b 97) (fx<= b 102))))
+             (key (lambda ((ns str) (hash str) (gen str)) -> bool
+                 (match (st/storage-object-key ns hash gen) ((res/Ok _) t) ((res/Err _) nil)))))
+        (check (cat "namespace byte " (str b))
+          (and (eq (key (cat x "a") (letters 64) (letters 16)) alnum)
+               (eq (key (cat "a" x "a") (letters 64) (letters 16)) (or alnum (fx= b 95) (fx= b 45)))))
+        (check (cat "hash byte " (str b)) (eq (key "a" (cat (letters 63) x) (letters 16)) hex))
+        (check (cat "generation byte " (str b)) (eq (key "a" (letters 64) (cat (letters 15) x)) hex))
+        (all-key-bytes (fx+ b 1)))))
+
+;; Object key with generation letter g.
+(def- object ((g str)) -> st/ObjectKey
+  (match (st/storage-object-key "a" (letters 64) (cat (letters 15) g)) ((res/Ok k) k)
+      ((res/Err _) (error "mvc_domain_test FAIL: object key"))))
+
+;; Lengths of the parts, a second write, and a store of 10 bytes.
+(def- test-store () -> bool
+  (let* ((len-ok (lambda ((ns i64) (h i64) (g i64)) -> bool
+                   (match (st/storage-object-key (letters ns) (letters h) (letters g)) ((res/Ok _) t)
+                       ((res/Err _) nil))))
+         (put (lambda ((s st/MemStorePure) (g str) (n i64)) -> (? st/MemStorePure)
+                (match (st/mem-store-put s (object g) (letters n)) ((res/Ok s1) s1) ((res/Err _) nil))))
+         (one (or (put (st/mem-store-new 10) "a" 6) (error "mvc_domain_test FAIL: first write"))))
+    (check "lengths of a key" (and (len-ok 1 64 16) (len-ok 63 64 32) (not (len-ok 0 64 16)) (not (len-ok 64 64 16))
+        (not (len-ok 1 63 16))
+                                   (not (len-ok 1 65 16)) (not (len-ok 1 64 15)) (not (len-ok 1 64 33))))
+    (check "a stored object is not overwritten"
+        (and (null (put one "a" 1)) (equal (st/mem-store-get one (object "a")) (letters 6))))
+    (check "the quota counts all objects" (and (not (null (put one "b" 4))) (null (put one "b" 5))))
+    (check "another generation is another object" (null (st/mem-store-get one (object "b"))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Mail
+;; ---------------------------------------------------------------------------
+
+;; True when a mail with headers hs is accepted.
+(def- mail-ok ((hs (list (pair str str)))) -> bool
+  (match (mail/mail-build (mail/make-emaildraft "a@example.com" (list "b@example.com") nil nil nil "hi" hs) "body" nil)
+    ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Byte b in a header value: printable ASCII only.
+(def- all-mail-bytes ((b i64)) -> bool
+  (or (fx= b 256)
+      (progn
+        (check (cat "mail header byte " (str b))
+            (eq (mail-ok (list (cons "X-A" (cat "v" (bytes-byte b) "w")))) (and (fx>= b 32) (fx< b 127))))
+        (check (cat "provider header byte " (str b))
+          (eq (mail/mail-http-headers-p (list (cons "X-A" (cat "v" (bytes-byte b) "w"))))
+              (and (fx>= b 32) (fx< b 127))))
+        (all-mail-bytes (fx+ b 1)))))
+
+;; Names given twice, and message ids.
+(def- test-mail () -> bool
+  (check "a header given twice" (and (mail-ok (list (cons "X-A" "1") (cons "X-B" "2")))
+      (not (mail-ok (list (cons "X-A" "1") (cons "x-a" "2"))))))
+  (check "message ids"
+    (and (mail/mail-msg-id-p "<a@example.com>") (not (mail/mail-msg-id-p "<a b@example.com>"))
+        (not (mail/mail-msg-id-p "<a@example.com>x>"))
+         (not (mail/mail-msg-id-p "<a@b\r\nX: y>")) (not (mail/mail-msg-id-p "<abcdef>")))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Cache
+;; ---------------------------------------------------------------------------
+
+;; Key and use count of a stored entry, oldest first in its queue.
+(type Ent (pair str i64))
+
+;; The list model: small and main queue, remembered names (oldest first, with a number) and the next number. An entry is
+;; stored once, in one queue. A name is remembered while its newest number is in the list.
+(struct M (small (list Ent)) (main (list Ent)) (ghosts (list Ent)) (known (map str i64)) (next i64))
+
+;; Entry k of xs, xs without it, and xs with x last.
+(def- find-ent ((xs (list Ent)) (k str)) -> (? Ent)
+  (cond ((null xs) nil) ((equal (car (car xs)) k) (car xs)) (t (find-ent (cdr xs) k))))
+(def- drop-ent ((xs (list Ent)) (k str)) -> (list Ent)
+  (cond ((null xs) nil) ((equal (car (car xs)) k) (cdr xs)) (t (cons (car xs) (drop-ent (cdr xs) k)))))
+(def- last-ent ((xs (list Ent)) (x Ent)) -> (list Ent) (append xs (list x)))
+
+;; Remember k, with room for 6 names. A name that comes back leaves its old place in the list.
+(def- remember ((m M) (k str)) -> M
+  (if (fx< (len (m-ghosts m)) 6)
+    (make-m (m-small m) (m-main m) (last-ent (m-ghosts m) (cons k (m-next m))) (put (m-known m) k (m-next m))
+        (fx+ (m-next m) 1))
+    (let* ((g (car (m-ghosts m))) (now (get (m-known m) (car g))))
+      (remember (make-m (m-small m) (m-main m) (cdr (m-ghosts m))
+                  (if (and (not (null now)) (fx= now (cdr g))) (del (m-known m) (car g)) (m-known m)) (m-next m)) k))))
+
+;; Remove entries until at most 9 are left: from the small queue while it has more than 30 percent. A used entry of the
+;; small queue moves to the main one, and one of the main queue goes around once per use.
+(def- shrink ((m M)) -> M
+  (let* ((ns (len (m-small m))) (nm (len (m-main m))))
+    (cond
+      ((fx< (fx+ ns nm) 10) m)
+      ((or (fx= nm 0) (and (fx> ns 0) (fx> (fx* ns 100) (fx* (fx+ ns nm) 30))))
+       (let ((e (car (m-small m))) (rest (cdr (m-small m))))
+         (shrink (if (fx> (cdr e) 0) (make-m rest (last-ent (m-main m) (cons (car e) 0)) (m-ghosts m) (m-known m)
+             (m-next m))
+                   (remember (make-m rest (m-main m) (m-ghosts m) (m-known m) (m-next m)) (car e))))))
+      (t
+       (let ((e (car (m-main m))) (rest (cdr (m-main m))))
+         (shrink (make-m (m-small m) (if (fx> (cdr e) 0) (last-ent rest (cons (car e) (fx- (cdr e) 1))) rest)
+             (m-ghosts m) (m-known m) (m-next m))))))))
+
+;; Write k. A stored entry keeps its queue and count, a remembered name starts in the main queue.
+(def- write ((m M) (k str)) -> M
+  (let* ((s (find-ent (m-small m) k)) (b (find-ent (m-main m) k))
+         (m1 (shrink (make-m (drop-ent (m-small m) k) (drop-ent (m-main m) k) (m-ghosts m) (m-known m) (m-next m)))))
+    (cond
+      ((not (null s)) (make-m (last-ent (m-small m1) s) (m-main m1) (m-ghosts m1) (m-known m1) (m-next m1)))
+      ((not (null b)) (make-m (m-small m1) (last-ent (m-main m1) b) (m-ghosts m1) (m-known m1) (m-next m1)))
+      ((has (m-known m1) k) (make-m (m-small m1) (last-ent (m-main m1) (cons k 0)) (m-ghosts m1) (del (m-known m1) k)
+          (m-next m1)))
+      (t (make-m (last-ent (m-small m1) (cons k 0)) (m-main m1) (m-ghosts m1) (m-known m1) (m-next m1))))))
+
+;; xs with one more use of k, up to 3.
+(def- use ((xs (list Ent)) (k str)) -> (list Ent)
+  (cond ((null xs) nil) ((equal (car (car xs)) k)
+      (cons (cons k (if (fx< (cdr (car xs)) 3) (fx+ (cdr (car xs)) 1) 3)) (cdr xs)))
+        (t (cons (car xs) (use (cdr xs) k)))))
+
+;; n seeded steps on 24 names of equal size, mostly reads and writes of a few of them.
+(def- cache-steps ((c cache/CacheCore) (m M) (s i64) (n i64)) -> bool
+  (check "the cache has as many entries as the lists"
+      (fx= (cache/cachestats-entries (cache/cache-stats c)) (fx+ (len (m-small m)) (len (m-main m)))))
+  (or (fx= n 0)
+      (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)) (r (fxshr s1 9)) (op (fxmod r 16)) (z (fx/ r 16))
+             (k (cat "k" (str (fx+ 10 (if (fx< (fxmod z 3) 2) (fxmod (fx/ z 3) 8) (fxmod (fx/ z 3) 24))))))
+                 (ck (cache/make-cachekey "t" "n" k)))
+        (cond
+          ((fx< op 7)
+           (let* ((g (cache/cache-get c ck 1000))
+               (hit (match (car g) ((cache/CacheHit v) (check "the value is the one of its name" (equal v k)))
+                   (_ nil))))
+             (check (cat "a read of " k) (eq hit
+                 (not (and (null (find-ent (m-small m) k)) (null (find-ent (m-main m) k))))))
+             (cache-steps (cdr g) (make-m (use (m-small m) k) (use (m-main m) k) (m-ghosts m) (m-known m)
+                 (m-next m)) s1 (fx- n 1))))
+          ((fx< op 15)
+           (let ((p (cache/cache-put c ck k 1000 1000)))
+             (check "a write succeeds" (match (car p) ((cache/CachePutOk) t) (_ nil)))
+             (cache-steps (cdr p) (write m k) s1 (fx- n 1))))
+          (t (cache-steps (cache/cache-del c ck)
+              (make-m (drop-ent (m-small m) k) (drop-ent (m-main m) k) (m-ghosts m) (m-known m) (m-next m)) s1
+                  (fx- n 1)))))))
+
+;; A checked configuration of 10 entries, 30 percent small, 6 remembered names and a longest life of 5 milliseconds.
+(def- cache-new () -> cache/CacheCore
+  (match (cache/cache-cfg-validate (cache/make-cachecfg 10 1048576 100 100 30 6 5 5 100))
+    ((res/Ok _) (cache/cache-new (cache/make-cachecfg 10 1048576 100 100 30 6 5 5 100))) ((res/Err e) (error e))))
+
+;; Seeds s .. 1.
+(def- caches ((s i64)) -> bool
+  (or (fx= s 0) (progn (cache-steps (cache-new) (make-m nil nil nil (map) 0) (fx* s 104729) 600) (caches (fx- s 1)))))
+
+;; An entry written for a second lives for the longest life of 5 milliseconds.
+(def- test-life () -> bool
+  (let* ((k (cache/make-cachekey "t" "n" "k")) (c (cdr (cache/cache-put (cache-new) k "v" 1000 0)))
+         (at-ns (lambda ((ns i64)) -> bool (match (car (cache/cache-get c k ns)) ((cache/CacheHit _) t) (_ nil)))))
+    (check "the longest life of an entry" (and (at-ns 4999999) (not (at-ns 5000000))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Login plans and compressed requests
+;; ---------------------------------------------------------------------------
+
+;; Row version, column and value that the only precondition of p demands.
+(def- demands ((p mf/Plan) (ver i64) (col i64) (val dbt/DbVal)) -> bool
+  (let ((x (car (mf/plan-pre p))))
+      (and (null (cdr (mf/plan-pre p))) (fx= (mf/ppre-ver x) ver) (fx= (mf/ppre-col x) col)
+          (equal (mf/ppre-val x) val))))
+
+;; Only the owner of a challenge overwrites it, and a session is used only while its row is not revoked.
+(def- test-plans () -> bool
+  (let ((c (mf/make-chalobs 7 9 "own" "bind" "n" "p" 1 1 "h" "s" 100)))
+    (check "a challenge is overwritten for its owner only"
+        (demands (mf/plan-overwrite-chal (mf/plan-empty) 0 9 c) 9 (mf/HC-OWNER) (dbt/DbText "own")))
+    (check "a session row that is not revoked"
+      (demands (mf/plan-slot-pin (mf/plan-empty) 0 7 (mf/make-slotobs 3 "own" nil nil nil 100)) 3 (mf/SC-REVOKED)
+          (dbt/DbBool nil)))
+    (check "a session without a row" (demands (mf/plan-slot-pin (mf/plan-empty) 0 7 nil) 0 -1 (dbt/DbNull)))))
+
+;; A request body of 20000 equal bytes is refused when its compressed form may only grow 10 times.
+(def- test-ratio () -> bool
+  (let* ((body (df/gzip-compress (letters 20000)))
+         (ok (lambda ((ratio i64)) -> bool
+               (match (dec/req-decode-cfg-validate
+                   (dec/make-reqdecodecfg 4096 65536 ratio 0 (list (hc/CodingGzip)) 8388608))
+                 ((res/Err e) (error e))
+                 ((res/Ok p)
+                  (match (dec/req-decode-body p (wt/make-webreq (wt/ProtoH1) "POST" "/" "" "h"
+                      (list (cons "Content-Encoding" "gzip")) (vec) (wt/ReqBytes body) "" "" 0 ""))
+                    ((hc/BodyReplace b) (equal b (letters 20000))) (_ nil)))))))
+    (check "the limit of growth" (and (ok 1000) (not (ok 10))))))
+
+;; Names of the fields of xs.
+(def- names ((xs (list oa/OaField))) -> (list str)
+  (if (null xs) nil (cons (oa/oafield-name (car xs)) (names (cdr xs)))))
+
+;; True when no schema of xs has the field Pass-Word and the three of model M have the field title.
+(def- no-secret ((xs (list oa/OaSchema)) (seen i64)) -> bool
+  (if (null xs) (fx= seen 3)
+    (let ((fs (names (oa/oaschema-fields (car xs)))))
+      (and (null (member "Pass-Word" fs)) (no-secret (cdr xs) (if (null (member "title" fs)) seen (fx+ seen 1)))))))
+
+;; A field that is written by hand as visible, but whose name is a secret of the model in another spelling.
+(def- test-secret () -> bool
+  (let* ((field (lambda ((n str)) -> core/ApiFieldMeta (core/make-apifieldmeta n 'str nil t t t nil)))
+         (model (api/api-model "M" (list (field "title") (field "Pass-Word")) (list "pass_word"))))
+    (match (api/mvc-openapi-build (api/make-mvcapicfg "T" "1" "" nil "http://localhost" nil nil
+        (list model) nil nil nil nil nil nil))
+      ((res/Err e) (error e))
+      ((res/Ok spec) (check "a secret field is in no schema" (no-secret (oa/openapispec-schemas spec) 0))))))
+
+;; One try each minute with 5 at once. The stored time is d = 2^k + e milliseconds from now, for all k that fit. A try
+;; is charged one minute when the stored time then ends within 5 minutes of now. Anything later is refused, also where
+;; a product of it would not fit a machine word.
+(def- all-locks ((g rl/GcraParams) (k i64) (e i64)) -> bool
+  (cond
+    ((fx= k 60) t)
+    ((fx= e 2) (all-locks g (fx+ k 1) -1))
+    (t (let* ((now 1767225600000) (d (fx+ (fxshl 1 k) e))
+              (one (lambda ((d i64)) -> bool
+                     (let ((end (fx+ (if (fx> d 0) d 0) 60000)))
+                       (match (mf/lockout-charge g (fx+ now d) now)
+                         ((mf/LkCharge x) (and (fx<= end 300000) (fx= x (fx+ now end))))
+                         ((mf/LkDeny s) (and (fx> end 300000) (fx>= s 1))))))))
+         (check (cat "a stored time " (str d) " ms after now") (or (fx> d (fx- 1152921504606846975 now)) (one d)))
+         (check (cat "a stored time " (str d) " ms before now") (one (fx- 0 d)))
+         (all-locks g k (fx+ e 1))))))
+
+;; The same next to 4 and 5 minutes.
+(def- test-locks () -> bool
+  (match (mf/auth-mfa-params (rl/make-ratepolicy "mfa" 1 60000 5 1 1))
+    ((res/Err e) (error e))
+    ((res/Ok g)
+     (let ((ok (lambda ((d i64)) -> bool (match (mf/lockout-charge g (fx+ 1767225600000 d) 1767225600000)
+                                           ((mf/LkCharge _) t) (_ nil)))))
+       (all-locks g 0 -1)
+       (check "four minutes ahead is the last one" (and (ok 239999) (ok 240000) (not (ok 240001)) (not (ok 300000))
+                                                        (not (ok 300001))))))))
+
+;; ---------------------------------------------------------------------------
+;; Addresses and stored files
+;; ---------------------------------------------------------------------------
+
+;; Mail to the addresses to, cc and bcc.
+(def- mail-to ((from str) (to (list str)) (cc (list str)) (bcc (list str)) (reply (? str))) -> bool
+  (match (mail/mail-build (mail/make-emaildraft from to cc bcc reply "s" nil) "body" nil) ((res/Ok _) t)
+    ((res/Err _) nil)))
+
+;; n times the same address.
+(def- copies ((n i64)) -> (list str) (if (fx= n 0) nil (cons "a@b.test" (copies (fx- n 1)))))
+
+;; n times a.
+(def- as ((n i64)) -> str (if (fx= n 0) "" (cat "a" (as (fx- n 1)))))
+
+;; Every address of xs is taken or refused at each of its places.
+(def- addresses ((xs (list str)) (ok bool)) -> bool
+  (or (null xs)
+      (let* ((x (car xs)) (g "a@b.test"))
+        (check (cat "address " x)
+          (and (eq (mail-to x (list g) nil nil nil) ok) (eq (mail-to g (list g x) nil nil nil) ok)
+               (eq (mail-to g nil (list x) nil nil) ok) (eq (mail-to g nil nil (list g x) nil) ok)
+               (eq (mail-to g (list g) nil nil x) ok)))
+        (addresses (cdr xs) ok))))
+
+;; Addresses of the longest size and one more, dots at every place, and 0, 1, 100 and 101 recipients in all.
+(def- test-addresses () -> bool
+  (let ((d63 (cat (as 63) ".")))
+    (addresses (list "a@b" "a.b@c.test" "a.b.c@d.test" "a+b@c.test" (cat (as 64) "@b.test")
+                     (cat "a@" d63 d63 d63 (as 60)) (cat (as 64) "@" d63 d63 (as 61))) t)
+    (addresses (list "" "a" "@b.test" "a@" ".a@b.test" "a.@b.test" "a..b@c.test" "a b@c.test" "a@b@c.test" "a@.test"
+                     "a@b..test" "a@b.test." "a@-b.test" "a@b-.test" "<a@b.test>" "a@b.test\r\nx: y"
+                     (cat (as 65) "@b.test") (cat "a@" (as 64) ".test") (cat "a@" d63 d63 d63 (as 61))
+                     (cat (as 64) "@" d63 d63 (as 62))) nil)
+    (check "how many recipients"
+      (and (not (mail-to "a@b.test" nil nil nil nil)) (mail-to "a@b.test" (copies 1) nil nil nil)
+           (mail-to "a@b.test" nil (copies 1) nil nil) (mail-to "a@b.test" nil nil (copies 1) nil)
+           (mail-to "a@b.test" (copies 100) nil nil nil)
+           (mail-to "a@b.test" (copies 40) (copies 30) (copies 30) nil)
+           (not (mail-to "a@b.test" (copies 41) (copies 30) (copies 30) nil))
+           (not (mail-to "a@b.test" (copies 40) (copies 31) (copies 30) nil))
+           (not (mail-to "a@b.test" (copies 40) (copies 30) (copies 31) nil))))))
+
+;; The bytes of 0 to 7 that a part gives, start * 100 + end + 1, or -1.
+(def- part-of ((r (? hc/RangeSpec)) (total i64)) -> i64
+  (if (null r) -1 (match (hc/range-resolve r total) ((hc/RangeOk a b) (fx+ (fx* a 100) (fx+ b 1))) ((hc/RangeNone) 0)
+                    ((hc/RangeNotSatisfiable) -1))))
+
+;; Every part of a stored file with a limit cap of 0 to 8 bytes begins where it began without the limit and is as long
+;; as the limit allows, but the last bytes stay the last ones. k counts the first and last byte, the size and the limit.
+(def- all-parts ((k i64)) -> bool
+  (or (fx= k 4608)
+      (let* ((a (fxmod k 8)) (b (fxmod (fx/ k 8) 8)) (total (fxmod (fx/ k 64) 8)) (cap (fx/ k 512)) (last (fx- total 1))
+             (one (lambda ((x i64) (y i64)) -> i64 (fx+ (fx* x 100) (fx+ y 1))))
+             (least (lambda ((x i64) (y i64)) -> i64 (if (fx< x y) x y))))
+        (check (cat "part " (str a) " " (str b) " of " (str total) " with at most " (str cap))
+          (and (or (fx< b a) (fx= (part-of (st/storage-range-spec-cap (hc/RangeFromTo a b) cap) total)
+                                  (if (or (fx= cap 0) (fx>= a total)) -1
+                                    (one a (least (least b last) (fx+ a (fx- cap 1)))))))
+               (fx= (part-of (st/storage-range-spec-cap (hc/RangeFrom a) cap) total)
+                    (if (or (fx= cap 0) (fx>= a total)) -1 (one a (least last (fx+ a (fx- cap 1))))))
+               (fx= (part-of (st/storage-range-spec-cap (hc/RangeSuffix b) cap) total)
+                    (cond ((or (fx= cap 0) (fx= b 0)) -1) ((fx= total 0) 0)
+                      (t (let ((n (least (least b cap) total))) (one (fx- total n) last)))))))
+        (all-parts (fx+ k 1)))))
+
+;; s from byte i in capitals.
+(def- upper ((s str) (i i64)) -> str
+  (if (fx= i (len s)) "" (let ((b (byte s i))) (cat (bytes-byte (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b))
+                                                    (upper s (fx+ i 1))))))
+
+;; Text that begins with one of these is no plain text, in both cases and after white space.
+(def- marks ((xs (list str))) -> bool
+  (or (null xs)
+      (progn
+        (check (cat "text with " (car xs)) (and (null (st/storage-sniff-mime (cat (car xs) " x") t))
+                                                (null (st/storage-sniff-mime (cat "\n\t " (upper (car xs) 0) ">") t))))
+        (check (cat "text with " (car xs) " inside") (equal (st/storage-sniff-mime (cat "x " (car xs) " x") t)
+                                                            "text/plain"))
+        (marks (cdr xs)))))
+
+;; Byte b in the name of a stored file: the answer has it as a letter, as _ or not at all, and never as the end of the
+;; quoted name.
+(def- file-names ((b i64)) -> bool
+  (or (fx= b 256)
+      (let* ((name (if (fx< b 128) (cat "a" (bytes-byte b) "b")
+                     (cat "a" (bytes-byte 195) (bytes-byte (fx+ 128 (fxmod b 64))) "b")))
+                     (r (st/storage-download-resp "text/plain" name "x"))
+                     (v (hc/header-values (wt/webresp-headers r) "content-disposition"))
+             (d (if (null v) "" (car v))) (end (bytes-find-byte d 22 34)))
+        (check (cat "file name with byte " (str b))
+          (and (string-eq-at d 0 "attachment; filename=\"") (fx> end 22)
+               (or (fx= end (fx- (len d) 1)) (string-eq-at d (fx+ end 1) "; filename*=UTF-8''"))
+               (fx< (bytes-find-byte d (fx+ end 1) 34) 0) (clean d 0)))
+        (file-names (fx+ b 1)))))
+(def- clean ((s str) (i i64)) -> bool
+  (or (fx= i (len s)) (and (fx>= (byte s i) 32) (fx< (byte s i) 127) (not (fx= (byte s i) 92)) (clean s (fx+ i 1)))))
+
+;; Entry point: 42 when everything holds.
+(def main () -> i64
+  (test-addresses)
+  (all-parts 0)
+  (marks (list "<!--" "<!doctype" "<?xml" "<html" "<head" "<body" "<title" "<script" "<style" "<iframe" "<img" "<svg"
+               "<h1" "<div" "<font" "<table" "<a" "<b" "<br" "<p"))
+  (file-names 0)
+  (all-key-bytes 0)
+  (test-store)
+  (all-mail-bytes 0)
+  (test-mail)
+  (caches 40)
+  (test-life)
+  (test-locks)
+  (test-plans)
+  (test-ratio)
+  (test-secret)
+  42)

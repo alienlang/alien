@@ -1721,6 +1721,21 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   control range and test the actual response serializer. Expanded module contains floats.
 - Bound: `bench/verify/web/WebHeaderGuardProofs.lean`. The HTTP/1.1 serializer does not call this predicate. It keeps
   `slice-hval-fast` in `lib/web/h1.aln`, compared only by `tests/web/pure/header_guard_boundary_test.aln`.
+- Covered in part (51 faults, 43 caught). Not ready to delete.
+  - HTML and URLs: `web/pure/html_perf_test.aln`, `pure_web_test.aln`. HTTP/1 framing: `web/fuzz_smuggling_test.aln`,
+    `server/acr_web_test.aln`. WebSocket: `fuzz/fuzz_ws_autobahn_test.aln`. JWT: `pure/auth_test.aln`. Uploads:
+    `pure/upload_test.aln`.
+  - Header values and asset paths: every byte and both sides of 8,192 (`pure/web_domain_test.aln`). A proof of
+    the same rule is in work.
+  - ALNR streams: every frame in every state with small windows, and new credit (`web_domain_test`). No test noticed a
+    client that sent more bytes than its credit, or data after its end.
+  - Dev reload: a ninth client, and an error in place of the last image (`server/slice_w_dev_reload_test.aln`).
+  - Not caught, because a later check refuses the same input: `//` in a URL, an empty origin list, two WebSocket
+    checks that the payload decoder or the message step repeats, SVG by name beside the `+xml` rule, and two JWT
+    checks before the segments are looked for. A client that ends without leaving is removed twice, by its own message
+    and by its monitor.
+  - Missing: no fault was tried for the life of a TLS connection, the order of change events and the leases of readers.
+    They need live tests of their own.
 
 #### 84. `web/AlienWebWave6Safety.lean`
 
@@ -1732,6 +1747,21 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   `lib/net_mods/cidr.aln` on global, private, loopback and mapped addresses, prefix boundaries and explicit denials.
   Require both test switches for loopback; drop one and detect it. Reopen only if extraction includes the
   real IP classification and normalization, not a truth table over assumed classification results.
+- Covered in part (58 faults, 49 caught). Not ready to delete, because of the shutdown outcome.
+  - Webhook targets: both ends of every special IPv4 range, plain and mapped, and every first group of an IPv6 address
+    (`web/pure/web_domain_test.aln`), and both test switches (`web/webhook_pure_test.aln`).
+  - Signatures: age, clock, repeated headers, old keys (`webhook_pure_test`) and the border of the metadata.
+  - Mail and storage: every byte of a header value and of an object key, repeated headers, overwriting and the quota
+    (`mvc/mvc_domain_test.aln`). No test noticed `/` in a namespace, a stored object overwritten, or a full quota
+    passed.
+  - Orphans: files of an upload in progress and newer ones stay (`mvc/mvc_w6_storage_mail_acr_test.aln`). Not covered
+    before.
+  - Nonces of cookies: `mvc/mvc_w6_transport_acr_test.aln` and `mvc_fullstack_test.aln`. Metrics:
+    `mvc_w6_telemetry_pure_test`.
+  - Not caught, because nothing changes: four address classes that fall into the reserved class, which is refused too,
+    the epoch check of the nonce gate, which its shards repeat, and the second look for a busy upload during a sweep.
+  - Missing: a shutdown that reports success although a listener, the drain or an extra service did not end in time.
+  - The model counts at most 2,311 metric series. The code has one family more and allows 2,312.
 - References: `verify-wave6`, `verify-domains`; `docs/web-internals.md:50`; `docs/cli-and-tooling.md:687`.
 
 #### 85. `web/AlienWebWave75Safety.lean`
@@ -1743,7 +1773,48 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
 - Exhaust three-digit status codes plus negative, oversized and machine endpoints. Check `resp-status-final-p`
   against 200-599 and `resp-status-bodyless-p` against 1xx, 204 and 304. These tiny predicates need no Lean
   model. Omit 304 and detect it. Check HEAD, Early Hints, range responses and actual wire bytes across transports.
+- Covered by `web/pure/web_rules_test.aln` and `web_domain_test.aln` (all statuses, 16 and 17 hints),
+  `mvc/mvc_w75_range_head_test.aln`, `web/w75_transport_rfc_test.aln` and `web/pure/static_bundle_range_test.aln` (76
+  faults, 73 caught). Ready to delete. [The list of its theorems](lean-model-theorems.md) names a test for each or
+  says why it goes.
+  - Not caught, because the number parser refuses the same field: the comma of a list of ranges. A last part as long
+    as the file is the whole file either way. The reserved field left in the final fields of HTTP/2 is dropped by the
+    next step, like every name that begins with a colon.
+  - Open question about the shipped code: when the server itself answers HEAD with an error (a bad target, two cookies
+    over HTTP/2, a status that is not final), the text of the error comes as a body. Over HTTP/2 a client then gives up
+    the stream and never sees the status.
 - References: `verify-wave75`, `verify-domains`; `docs/web-internals.md:52`; `docs/cli-and-tooling.md:728`.
+
+### Web Waves 7 and 8
+
+These two models are not in the decision list above. Their pinned vectors run against the shipped code in
+`tests/web/pure` and `tests/mvc`.
+
+- **`web/AlienWebWave7Safety.lean`** (74 faults, 73 caught). Keep for now: its 235 theorems have not been gone through
+  one by one.
+  - Conditional requests: all 1,152 combinations of method, clauses, row and table, for the answer and for the write
+    plan. Cookies in 304 and 412 answers, and the policy of a route (`web/pure/web_domain_test.aln`).
+  - Compression (`range_never_compressed`, `web/pure/w7_compress_pure_test.aln`): a part, a condition on a part,
+    status 206, `Content-Range`, an encoded answer and other methods, each alone, and secrets behind the body.
+  - Rate limits: every small state of GCRA, a clock that steps back, the places of a tenant, and keys whose parts could
+    run together (`web_domain_test`), with `pure/w7_cache_ratelimit_pure_test.aln`.
+  - Cache: 24,000 seeded steps against S3-FIFO on plain lists (`mvc/mvc_domain_test.aln`). No test noticed when used
+    entries lost their second chance or a remembered name went to the small queue.
+  - API description: a secret field that is marked visible by hand stays out of all schemas (`mvc_domain_test`).
+  - Not caught, because the decoder refuses it too: an empty compressed body.
+  - For a malformed If-None-Match, a write plan answers 400 before it looks at If-Match. `cond-eval` answers 412.
+- **`web/AlienWebWave8Safety.lean`** (74 faults, 66 caught). Not ready to delete.
+  - Login: assurance table, one-time codes, lockout, and what each write must find unchanged
+    (`mvc/mvc_w8_auth_pure_test.aln`, `mvc_w8_auth_acr_test.aln`, `mvc_domain_test`).
+  - Administration: gate, scope, If-Match, pins and status codes (`mvc/mvc_w8_admin_pure_test.aln`).
+  - Client: redirects, retries and breaker (`web/pure/w8_client_pure_test.aln`), late results (`web_domain_test`).
+  - Live view: attributes and addresses. Compressed streams and Brotli: `w8_compress_stream_pure_test.aln`,
+    `w8_brotli_pure_test.aln`.
+  - Not caught, because nothing changes: a second look for a stored time in the future, credentials after a redirect to
+    another host (no such header is left), and the first of two checks for a step down to HTTP.
+  - Missing: in the live registry the two limits for visitors without a login, a result for an older session, and a
+    waiting request that a logout must cancel. In Brotli a distance beyond the window. No fault was tried for the
+    lanes of live sessions, the worker leases of the client and the stored compressed files.
 
 ## Supplemental Dispositions
 

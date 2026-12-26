@@ -342,6 +342,7 @@
                       (list "-O2" "--file" "tests/mvc/mvc_warehouse_os_test.aln" "--run" "main"))
                     (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O2")
                     (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O2")
+                    (mk-suite-job env "mvc_domain_test.aln" "-O2")
                     (mk-gc-job env "mvc_w8_admin_pure_test.aln")
                     (mk-suite-job env "mvc_w8_live_pure_test.aln" "-O2")
                     (mk-gc-job env "mvc_w8_live_pure_test.aln")
@@ -363,6 +364,7 @@
                       (mk-suite-job env "mvc_w6_storage_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_domain_test.aln" "-O1")
                       (mk-suite-job env "mvc_w8_live_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w8_cbor_pure_test.aln" "-O1") (mk-suite-job env "mvc_w8_auth_pure_test.aln" "-O1")
                       (mk-alien-job env "privacy_r63_regress_test.aln -O1" 'ret42 "42" nil

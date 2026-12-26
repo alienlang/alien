@@ -334,6 +334,14 @@
 ;; 4. Pure plan / cap units and S3SigV4Store ranges against a loopback mock origin
 ;; ---------------------------------------------------------------------------
 
+;; With the If-Range fields ifs, a request for a part of the file with tag gets it when part is true, and all of it
+;; when not.
+(def- if-ranges ((ifs (list str)) (tag str) (part bool)) -> bool
+  (match (sc/storage-download-plan (dreq "GET" (cons (cons "range" "bytes=0-2") (if-fields ifs))) tag)
+    ((sc/PlanRange _) part) ((sc/PlanFull) (not part)) (_ nil)))
+(def- if-fields ((ifs (list str))) -> (list (pair str str))
+  (if (null ifs) nil (cons (cons "If-Range" (car ifs)) (if-fields (cdr ifs)))))
+
 ;; Repeated Range lines are ignored (RFC 9110 5.3 / 14.2) and a non-positive read cap never yields a span.
 (def- test-plan-units () -> bool
   (let ((tag "\"abc\""))
@@ -348,6 +356,12 @@
          (chk "plan HEAD with repeated Range" (match (sc/storage-download-plan (dreq "HEAD" (list (cons "range" "bytes=0-2")
                                                                                        (cons "range" "bytes=5-7"))) tag)
                                                 ((sc/PlanHead) t) (_ nil)))
+         (chk "If-Range decides about a part" (and (if-ranges (list tag) tag t) (if-ranges nil tag t)))
+         (chk "If-Range that is weak, another one, malformed or repeated"
+           (and (if-ranges (list "W/\"abc\"") tag nil) (if-ranges (list "\"abd\"") tag nil)
+                (if-ranges (list "abc") tag nil) (if-ranges (list "") tag nil)
+                (if-ranges (list tag tag) tag nil) (if-ranges (list tag "\"abd\"") tag nil)
+                (if-ranges (list "Thu, 01 Jan 1970 00:00:00 GMT") tag nil)))
          (chk "clamp within cap" (fx= (sc/storage-range-clamp 10 19 64) 19))
          (chk "clamp to cap" (fx= (sc/storage-range-clamp 10 1000 64) 73))
          (chk "clamp cap 0 is empty" (fx< (sc/storage-range-clamp 10 19 0) 10))
@@ -393,6 +407,11 @@
   (wire-reply "206 Partial Content" (cat "Content-Range: " unit " " (str s) "-" (str e) "/" (str (len data)) "\r\n")
     (sub data s (fx+ e 1))))
 
+;; A 206 reply that says bytes 20 to 29 and has those from 20 to e.
+(def- cut-reply ((data str) (unit str) (e i64)) -> str
+  (wire-reply "206 Partial Content" (cat "Content-Range: " unit " 20-29/" (str (len data)) "\r\n")
+    (sub data 20 (fx+ e 1))))
+
 ;; A 416 reply declaring total.
 (def- unsat-reply ((unit str) (total i64)) -> str
   (wire-reply "416 Range Not Satisfiable" (cat "Content-Range: " unit " */" (str total) "\r\n") ""))
@@ -407,6 +426,12 @@
       ((equal rng "") (wire-reply "200 OK" "" data))
       ((equal mode "hostile206") (partial-reply data unit 0 9))
       ((equal mode "hostile416") (unsat-reply unit n))
+      ;; One mistake each in the answer to bytes=20-29: another start, another end, a byte less, a byte more. All
+      ;; else in the answer is consistent.
+      ((equal mode "start") (partial-reply data unit 19 29))
+      ((equal mode "end") (partial-reply data unit 20 30))
+      ((equal mode "less") (cut-reply data unit 28))
+      ((equal mode "more") (cut-reply data unit 30))
       (t (match (hc/range-select rng n)
            ((hc/RangeOk s e) (partial-reply data unit s e))
            ((hc/RangeNotSatisfiable) (unsat-reply unit n))
@@ -480,6 +505,16 @@
       (chk "s3 closed range forwarded capped" (equal (cdr to) "bytes=7-4194310")))
     (storage/storage-stop lo) (storage/storage-stop up) (storage/storage-stop mx)))
 
+;; An answer to bytes=20-29 with one mistake is refused, for each of the modes ms.
+(def- s3-one-mistake ((repo mdl/MvcRepo) (key sc/ObjectKey) (data str) (ms (list str))) -> bool
+  (!io !fs !fs-ro !try !actors)
+  (or (null ms)
+      (let* ((s3 (mock-s3 data (car ms) "bytes"))
+             (r (storage/storage-download-range! repo s3 11 key (dreq "GET" (list (cons "range" "bytes=20-29"))))))
+        (storage/storage-stop s3)
+        (chk (cat "s3 206 with a wrong " (car ms) " -> 500") (err500 r))
+        (s3-one-mistake repo key data (cdr ms)))))
+
 ;; Origins that ignore Range, corrupt the body, or answer an inconsistent Content-Range.
 (def- s3-divergent-cases ((repo mdl/MvcRepo) (key sc/ObjectKey) (data str)) -> bool (!io !fs !fs-ro !try !actors)
   (let* ((n (len data)) (ig (mock-s3 data "ignore" "bytes")) (bad (mock-s3 data "ignore-bad" "bytes"))
@@ -496,6 +531,7 @@
       (err500 (storage/storage-download-range! repo bad 11 key (dreq "GET" (list (cons "range" "bytes=-0"))))))
     (chk "s3 mismatched Content-Range -> 500"
       (err500 (storage/storage-download-range! repo h206 11 key (dreq "GET" (list (cons "range" "bytes=20-29"))))))
+    (s3-one-mistake repo key data (list "start" "end" "less" "more"))
     (chk "s3 consistent 206 from hostile origin still served"
       (fx= (wt/webresp-status (dl repo h206 11 key "GET" (list (cons "range" "bytes=0-9")))) 206))
     (chk "s3 416 for a satisfiable range -> 500"

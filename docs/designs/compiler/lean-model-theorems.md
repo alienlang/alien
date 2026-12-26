@@ -1,6 +1,6 @@
 # Theorems of the handwritten models that may go
 
-This lists every public theorem of the five handwritten models that [the remediation
+This lists every public theorem of the six handwritten models that [the remediation
 design](lean-coupling-remediation-design.md) calls ready to delete, with what checks the same thing on the shipped
 code. For each group a fault was planted in the shipped source, and the named test failed.
 A theorem that says something about the model only, or that is a step of a proof, is dropped with the model, and the
@@ -197,3 +197,41 @@ smallest and of the largest ratio.
 - `tailBufEmpty_inv`, `tailAdmitNew_preserves_inv`, `tailAdmitExisting_preserves_inv`, `tailEvictKey_preserves_inv`,
   `tailBuf_global_caps`: 100 seeded sequences against a list with all four limits, for policies with every
   combination of what they keep. Faults: each limit one higher or removed, bytes not given back.
+
+## `web/AlienWebWave75Safety.lean`
+
+Tests: `tests/web/pure/web_rules_test.aln` (rules), `tests/web/w75_transport_rfc_test.aln` (transport),
+`tests/mvc/mvc_w75_range_head_test.aln` (stored files), `tests/web/pure/web_domain_test.aln` (hints),
+`tests/web/pure/w7_compress_pure_test.aln` (compression). The servers' own suites check HEAD and the status too:
+`tests/web/server/perf_http_alnr_test.aln` and `r101_web_typing_regress_test.aln`, with pages sent in parts.
+
+- `respHeadLen_non_head_fails_closed`, `head_always_zero_body_bytes`, `head_zero_body_across_h1_h2_h3`,
+  `respHeadLen_nonneg_emits_exact_cl`, `respHeadLen_neg_omits_cl`, `respHeadLen_204_omits_cl`,
+  `respHeadLen_304_omits_cl`, `nonfinal_status_fails_closed`, `respHeadBody_bytes_cl_parity`,
+  `respHeadLenOf_normalizes_neg`, `transport_parity_head_len`, `head_framing_witness`: statuses from 100 to 619 with
+  each kind of body, in the serializer of HTTP/1.1 (rules), live over HTTP/2, and in the last step of HTTP/3
+  (transport). HTTP/1.1, HTTPS/1.1, which has a loop of its own, and HTTP/3 are live for a few of them. Faults: each
+  check removed in each of the four, a length for status 200 or for 2xx only, a body after HEAD for a page or from
+  status 400 on, a status of 101 sent. The server's own errors to HEAD are an open question, see the record.
+- `respHeadBody_deferred_never_fabricates_zero`: a page that is made while it is sent has no declared length
+  (rules). Fault: a length of zero.
+- `respHeadLen_is_bodyless_head`, `respHeadLen_no_synthetic_etag`, `respHeadLen_no_compression`: an answer that only
+  declares a length (compression). Faults: it counts as an answer with a body, or as one of that many bytes.
+- `duplicate_range_field_none`, `duplicate_range_headers_yield_full`, `weak_if_range_disables_partial`,
+  `nonmatching_if_range_disables_partial`, `malformed_or_repeated_if_range_disables_partial`, `head_never_ranges`:
+  every sign that a request wants no part (rules, stored files, and files of a bundle in the transport test). Faults:
+  the first of two fields used, for stored files and for a bundle, a weak tag taken, a part for HEAD.
+- `rangeResolve_slice_bounds`, `clampSlice_bounded_memory`, `zero_cap_fails_closed`, `rangeSpecCap_slice_bounded`,
+  `empty_total_pos_suffix_yields_whole`, `zero_suffix_yields_unsat`, `start_ge_total_yields_unsat`: all ranges of up
+  to 8 bytes with limits of up to 8 (rules and `tests/mvc/mvc_domain_test.aln`). Faults: each bound moved by one.
+- `backend_range_parity`, `byte_range_witness`: the same requests to files, memory and a mock of S3 (stored files).
+  Faults: the limit ignored in each of the three, and each check of the answer of S3 left out: its start, its end and
+  its length.
+- `valid_hint_bytes_in_range`, `valid_hint_no_cr`, `valid_hint_no_lf`, `valid_hint_no_nul`, `valid_hint_no_htab`,
+  `valid_hint_no_ctl_or_del`, `valid_hint_no_trailing_sp`, `valid_hint_bounded_and_uri`,
+  `emitted_103_injection_free`: every byte in a link, 2,048 and 2,049 bytes (hints). Faults: each check removed.
+- `suppress_http10`, `suppress_http3`, `suppress_304`, `suppress_4xx`, `suppress_5xx`, `suppress_below_200`,
+  `empty_hints_never_emit_103`, `over_max_hints_never_emit_103`, `early_hints_witness`: every status, no links, 16
+  and 17 (rules), HTTP/1.0, every status live over HTTP/2, which has a rule of its own, and every status in the last
+  step of HTTP/3 (transport). Faults: links before a status of 304, 400 or 4xx, 17 links, links for HTTP/1.0, and the
+  reserved field left in an answer of HTTP/3.

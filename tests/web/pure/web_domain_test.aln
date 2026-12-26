@@ -1,0 +1,399 @@
+;;; tests/web/pure/web_domain_test.aln -- Whole input domains of small web decisions
+;;; Each expected answer is worked out here from the RFC or the registry, not taken from the library. The cases are ones
+;;; that no other test noticed when the shipped check was removed or moved by one:
+;;;   1. Headers, statuses, asset paths and 103 hints: every byte and every length or number around the limits.
+;;;   2. Webhook targets: every first group of an IPv6 address, and both ends of every special IPv4 range, plain
+;; and mapped.
+;;;   3. Conditional requests: every method, clause and row state. Cookies in 304 and 412 answers. Compression routes.
+;;;   4. Rate limits: every small state against the definition of GCRA, and keys that differ but could read the same.
+;;;   5. Outgoing client: results of an older breaker generation. Live view: addresses in typed attributes.
+;;;   6. ALNR streams: every frame in every state with small windows, credit in windows that differ, and every kind of
+;;;      frame with its flags and stream numbers.
+
+(import result :as res)
+(import cidr :as cidr)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import web.compress_core :as cc)
+(import web.webhook_core :as wh)
+(import web.ratelimit_core :as rl)
+(import web.client_core :as cl)
+(import mvc.live_core :as lc)
+(import web.aln_rpc :as alnr)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "web_domain_test FAIL: " label))))
+
+;; True for a success.
+(def- (good a) ((r (res/Result a str))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; n bytes b.
+(def- fill ((n i64) (b i64)) -> str
+  (strbuf-to-str (fill-loop n b (strbuf-new (fx+ n 1)))))
+(def- fill-loop ((n i64) (b i64) (sb !strbuf)) -> !strbuf
+  (if (fx= n 0) sb (fill-loop (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Headers, statuses, paths, hints
+;; ---------------------------------------------------------------------------
+
+;; Byte b in a header value: tab, or no control byte (RFC 9110 Section 5.5). In a path of a file: no control byte and no
+;; backslash.
+(def- all-bytes ((b i64)) -> bool
+  (or (fx= b 256)
+      (let* ((s (cat "a" (bytes-byte b) "z")) (ctl (or (fx< b 32) (fx= b 127))))
+        (check (cat "header value byte " (str b)) (eq (wt/valid-header-val-p s) (or (fx= b 9) (not ctl))))
+        (check (cat "path byte " (str b))
+          (eq (good (wt/verified-asset-create "/srv" (cat "/" s) "text/plain" 1 "\"e\"" nil))
+              (not (or ctl (fx= b 92)))))
+        (all-bytes (fx+ b 1)))))
+
+;; Statuses: 200 to 599 are final. 1xx, 204 and 304 have no body (RFC 9110 Section 6.4.1).
+(def- all-statuses ((st i64)) -> bool
+  (or (fx= st 1100)
+      (progn
+        (check (cat "final status " (str st)) (eq (wt/resp-status-final-p st) (and (fx> st 199) (fx< st 600))))
+        (check (cat "status without body " (str st))
+          (eq (wt/resp-status-bodyless-p st) (or (fx= st 204) (fx= st 304) (fx= (fx/ (fx+ st 1000) 100) 11))))
+        (all-statuses (fx+ st 1)))))
+
+;; n hint fields.
+(def- hints ((n i64)) -> (list (pair str str))
+  (if (fx= n 0) nil (cons (cons (wt/EARLY-HINT-FIELD) "</a.css>; rel=preload") (hints (fx- n 1)))))
+
+;; Lengths of a value, 16 hints and 17.
+(def- test-limits () -> bool
+  (let ((resp (lambda ((n i64)) -> bool
+      (good (wt/validate-resp-headers (wt/make-webresp 200 (hints n) nil (wt/RespEmpty) nil))))))
+    (check "a header value of 8192 bytes"
+        (and (wt/valid-header-val-p (fill 8192 97)) (not (wt/valid-header-val-p (fill 8193 97)))))
+    (check "16 hints" (and (resp 16) (not (resp 17))))
+    ;; tests/web/module_copy_test.aln shows what an acceptor does with its share of these.
+    (check "2,048 descriptors for the web"
+      (let ((b (wt/default-socket-budget))) (and (fx= (wt/socketbudget-web-max-fds b) 2048)
+                                                 (fx= (wt/socketbudget-reserved-fds b) 1024)
+                                                 (good (wt/validate-socket-budget b)))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Webhook targets and signatures
+;; ---------------------------------------------------------------------------
+
+;; True when the default policy lets a webhook go to address s.
+(def- target-ok ((s str)) -> bool
+  (match (cidr/ip-parse s) ((res/Ok ip) (wh/webhook-ssrf-ip-allowed-p (wh/webhook-default-ssrf-policy) ip))
+      ((res/Err e) (error (cat s ": " e)))))
+
+;; Dotted form of the 32-bit address w.
+(def- dotted ((w i64)) -> str
+  (cat (str (fx/ w 16777216)) "." (str (fxmod (fx/ w 65536) 256)) "." (str (fxmod (fx/ w 256) 256)) "."
+      (str (fxmod w 256))))
+
+;; Network a.b.c.0 of n addresses, from the IANA registry of special IPv4 addresses, with 224.0.0.0 and all above it.
+(def- special () -> (list (tuple i64 i64 i64 i64))
+  (list (vec 0 0 0 16777216) (vec 10 0 0 16777216) (vec 100 64 0 4194304) (vec 127 0 0 16777216) (vec 169 254 0 65536)
+        (vec 172 16 0 1048576) (vec 192 0 0 256) (vec 192 0 2 256) (vec 192 31 196 256) (vec 192 52 193 256)
+            (vec 192 88 99 256)
+        (vec 192 168 0 65536) (vec 192 175 48 256) (vec 198 18 0 131072) (vec 198 51 100 256) (vec 203 0 113 256)
+        (vec 224 0 0 536870912)))
+
+;; Both ends of every range are refused and the addresses next to them are not, except where two ranges meet.
+(def- all-ranges ((xs (list (tuple i64 i64 i64 i64)))) -> bool
+  (or (null xs)
+      (let* ((r (car xs)) (lo (fx+ (fx* (at r 0) 16777216) (fx+ (fx* (at r 1) 65536) (fx* (at r 2) 256))))
+          (hi (fx+ lo (fx- (at r 3) 1)))
+             (is (lambda ((w i64) (want bool)) -> bool
+                   (or (fx< w 0) (fx> w 4294967295)
+                       (check (cat "webhook to " (dotted w))
+                         (and (eq (target-ok (dotted w)) want) (eq (target-ok (cat "::ffff:" (dotted w))) want)))))))
+        (and (is lo nil) (is hi nil) (is (fx- lo 1) t) (is (fx+ hi 1) t) (all-ranges (cdr xs))))))
+
+;; Hexadecimal form of a group.
+(def- group ((h i64)) -> str
+  (if (fx< h 16) (sub "0123456789abcdef" h (fx+ h 1)) (cat (group (fx/ h 16)) (group (fxmod h 16)))))
+
+;; Of all addresses h:1234::9 only those of 2000::/3 without 2002::/16 (6to4) are public.
+(def- all-groups ((h i64)) -> bool
+  (or (fx= h 65536)
+      (let ((a (cat (group h) ":1234::9")))
+        (check (cat "webhook to " a) (eq (target-ok a) (and (fx= (fx/ h 8192) 1) (not (fx= h 8194)))))
+        (all-groups (fx+ h 1)))))
+
+;; Signature of a message.
+(def- signature ((id str) (unix i64) (payload str) (metadata (? str))) -> str
+  (match (wh/webhook-sign (wh/make-webhookkeyset (fill 32 107) nil 0) id unix payload metadata)
+    ((res/Ok s) (sub s (string-find s "v1=" 0) (len s))) ((res/Err _) (error "web_domain_test FAIL: signature"))))
+
+;; Metadata cannot pass for the start of another message.
+(def- test-signature () -> bool
+  (check "metadata and id keep their borders"
+    (not (equal (signature "a" 1700000000 "1700000001.q" nil) (signature "1700000000" 1700000001 "q" "a")))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Conditional requests
+;; ---------------------------------------------------------------------------
+
+;; Lines of If-Match or If-None-Match: absent, star, the tag, the tag in weak form, another tag, malformed.
+(def- clause ((k i64)) -> hc/IfList
+  (hc/if-list-parse (case k (0 nil) (1 (list "*")) (2 (list "\"x\"")) (3 (list "W/\"x\"")) (4 (list "\"y\""))
+      (t (list "x")))))
+
+;; True when clause k names a row whose state is s: 0 absent, 1 without tag, 2 tag x, 3 weak tag x.
+(def- names ((k i64) (s i64) (strong bool)) -> bool
+  (cond ((fx= s 0) nil) ((fx= k 1) t) ((fx= s 1) nil) (strong (and (fx= k 2) (fx= s 2))) (t (or (fx= k 2) (fx= k 3)))))
+
+;; All 4 methods, 6 by 6 clauses, 4 states and both kinds of table (RFC 9110 Section 13.2.2). n counts them. A write
+;; plan names a malformed If-None-Match before it looks at the row.
+(def- all-conditions ((n i64)) -> bool
+  (or (fx= n 1152)
+      (let* ((m (at (vec "GET" "HEAD" "PUT" "DELETE") (fxmod n 4))) (safe (fx< (fxmod n 4) 2))
+          (im (fxmod (fx/ n 4) 6)) (inm (fxmod (fx/ n 24) 6))
+             (s (fxmod (fx/ n 144) 4)) (seq (fx= (fx/ n 576) 0))
+                 (tag (if (fx< s 2) nil (hc/etag-parse (if (fx= s 2) "\"x\"" "W/\"x\""))))
+             (want (cond ((and (fx> im 0) (not (names im s t))) 412) ((and (fx= inm 5) (not safe)) 400)
+                         ((and (fx> inm 0) (fx< inm 5) (names inm s nil)) (if safe 304 412)) (t 200)))
+             (got (match (hc/cond-eval m (clause im) (clause inm) (if (fx= s 0) (hc/CondAbsent) (hc/CondPresent tag)))
+                    ((hc/CondProceed) 200) ((hc/CondNotModified) 304) ((hc/CondPreconditionFailed) 412)
+                        ((hc/CondBadRequest) 400)))
+             (plan (match (hc/cond-write-plan m (if seq (hc/TableSeqPk) (hc/TableCallerPk 1)) (clause im) (clause inm)
+                            (if (fx= s 0) (hc/CondObsAbsent) (hc/CondObsRow 7 tag)))
+                     ((hc/PlanReject st) st)
+                     ((hc/PlanWrite pin) (match pin ((hc/PinNone) 1) ((hc/PinAbsent) 2)
+                         ((hc/PinRowVersion v) (if (fx= v 7) 3 -1))
+                                           ((hc/PinRowTag g) (if (equal g "\"x\"") 4 -1))))))
+             (pinned (cond ((and (fx= inm 5) (not safe) (not (fx= im 5))) 400) ((not (fx= want 200)) want)
+                 ((and seq (fx= s 0)) 404) ((and (fx= im 0) (fx= inm 0)) 1)
+                 ((fx= s 0) 2)
+                           (seq 3) ((fx= s 2) 4) (t 412))))
+        (check (cat "condition " (str n) " gives " (str got) ", not " (str want)) (fx= got want))
+        (check (cat "write plan " (str n) " gives " (str plan) ", not " (str pinned)) (fx= plan pinned))
+        (all-conditions (fx+ n 1)))))
+
+;; A 304 sets no cookie. A 412 keeps the cookies and the cache rule of the handler.
+(def- test-cookies () -> bool
+  (let* ((resp (wt/make-webresp 200
+      (list (cons "Set-Cookie" "s=1") (cons "Cache-Control" "no-store") (cons "ETag" "\"x\"")) nil
+          (wt/RespBytes "b") nil))
+         (has (lambda ((r wt/WebResp) (k str)) -> bool (not (null (hc/header-values (wt/webresp-headers r) k))))))
+    (check "a 304 has no cookie" (and (not (has (hc/resp-not-modified resp) "set-cookie"))
+        (has (hc/resp-not-modified resp) "etag")))
+    (check "a 412 keeps its cookies"
+        (and (has (hc/resp-precondition-failed resp) "set-cookie")
+            (has (hc/resp-precondition-failed resp) "cache-control")))))
+
+;; A path has the policy of its longest prefix, in any order, and a route that nobody audited is not compressed.
+(def- test-routes () -> bool
+  (let* ((k (hc/make-routekey "GET" "/a/:id")) (short (cc/make-compressroute "/a" (cc/CompressPublic "test") (list k)))
+         (long (cc/make-compressroute "/a/x" (cc/CompressNever) nil))
+         (on (lambda ((rs (list cc/CompressRoute)) (path str) (route (? hc/RouteKey))) -> bool
+               (match (cc/compress-routes-validate rs (list k) nil nil)
+                 ((res/Ok set) (match (cc/compress-route-policy set path route) ((cc/CompressNever) nil) (_ t)))
+                     ((res/Err e) (error e))))))
+    (check "the longest prefix decides"
+      (and (not (on (list short long) "/a/x/1" nil)) (not (on (list long short) "/a/x/1" nil))
+          (on (list short long) "/a/y" nil)))
+    (check "an unknown route is not compressed"
+        (and (on (list short) "/a/1" k) (not (on (list short) "/a/1" (hc/make-routekey "GET" "/a/other")))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Rate limits
+;; ---------------------------------------------------------------------------
+
+;; Policy "p" of limit events in ms milliseconds with the given burst, and its parameters.
+(def- policies ((limit i64) (ms i64) (burst i64)) -> rl/RatePolicySet
+  (match (rl/rate-policies-validate (list (rl/make-ratepolicy "p" limit ms burst 1 10))
+      (rl/make-ratetablecfg 50 10 8 16 (fill 32 115)))
+    ((res/Ok s) s) ((res/Err e) (error e))))
+(def- policy ((ps rl/RatePolicySet)) -> rl/RatePolicyId
+  (match (rl/rate-policy-id ps "p") ((res/Ok x) x) ((res/Err _) (error "web_domain_test FAIL: policy"))))
+(def- params ((ps rl/RatePolicySet)) -> rl/GcraParams
+  (or (rl/rate-policy-params ps (policy ps)) (error "web_domain_test FAIL: parameters")))
+
+;; Interval 3 and burst 2 (p): a cost is allowed exactly when it ends within 6 of now. n counts now, stored time
+;; and cost.
+(def- all-gcra ((p rl/GcraParams) (n i64)) -> bool
+  (or (fx= n 1200)
+      (let* ((now (fxmod n 10)) (tat (fxmod (fx/ n 10) 20)) (cost (fx/ n 200))
+          (end (fx+ (if (fx> tat now) tat now) (fx* 3 cost))))
+        (check (cat "rate decision " (str n))
+          (match (rl/gcra-decide p tat now cost)
+            ((rl/GcraInvalid _) (or (fx= cost 0) (fx> cost 2) (fx> tat (fx+ now 6))))
+            ((rl/GcraDecided d)
+             (and (fx> cost 0) (fx< cost 3) (fx<= tat (fx+ now 6))
+                 (eq (rl/gcradecision-allowed d) (fx<= end (fx+ now 6)))
+                  (fx= (rl/gcradecision-new-tat d) (if (fx<= end (fx+ now 6)) end tat))))))
+        (all-gcra p (fx+ n 1)))))
+
+;; The interval is rounded up, so a limit is never passed. Keys keep their parts apart, and a name that was not verified
+;; does not count.
+(def- test-keys () -> bool
+  (let* ((ps (policies 3 1 5)) (pid (policy ps))
+         (key (lambda ((tenant str) (id str)) -> str
+                (match (rl/rate-key-make (rl/KeyPrincipal) tenant id "p") ((res/Ok k) (rl/rate-key-encode k))
+                    ((res/Err _) (error "key")))))
+         (plan (match (rl/rate-key-cfg-validate (rl/rate-key-cfg-default)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (class (lambda ((verified bool)) -> i64
+                  (match (rl/rate-key-derive plan (rl/make-ratesubject "t" "u" verified "1.2.3.4:5" "" nil) pid)
+                    ((res/Ok k) (match (rl/ratekey-cls k) ((rl/KeyPrincipal) 1) ((rl/KeyNetwork) 2)
+                        ((rl/KeyAnonymous) 3))) ((res/Err _) 0)))))
+    (check "a third of a millisecond is rounded up"
+      (fx= (rl/gcraparams-t-ns (params ps)) 333334))
+    (check "tenant and name keep their borders" (not (equal (key "" "r:z3:r:y") (key "8:r:z" "r:y"))))
+    (check "a name that was not verified" (and (fx= (class t) 1) (fx= (class nil) 2)))))
+
+;; One event of user u at time now: 1 allowed, 2 allowed without a place in the table, 0 denied, -1 invalid.
+(def- event ((t0 rl/RateTable) (u str) (now i64)) -> (pair i64 rl/RateTable)
+  (match (rl/rate-key-make (rl/KeyPrincipal) "t" (cat "r:" u) "p")
+    ((res/Err _) (error "web_domain_test FAIL: key"))
+    ((res/Ok k)
+     (let ((r (rl/rate-table-check t0 k now)))
+       (cons (match (car r) ((rl/RateInvalid _) -1)
+           ((rl/RateDecided d over) (cond ((not (rl/gcradecision-allowed d)) 0) (over 2) (t 1)))) (cdr r))))))
+
+;; A clock that steps back does not count. A tenant with room for 2 keys gets a place for a third one when an old
+;; one has
+;; run out, and again after that.
+(def- test-table () -> bool
+  (let* ((ps (match (rl/rate-policies-validate (list (rl/make-ratepolicy "p" 1000000 3 2 1 10))
+      (rl/make-ratetablecfg 50 2 8 16 (fill 32 115)))
+               ((res/Ok s) s) ((res/Err e) (error e))))
+         (a (event (rl/rate-table-new ps) "a" 100)) (back (event (cdr a) "a" 50)) (third (event (cdr back) "a" 50)))
+    (check "a clock that steps back" (and (fx= (car a) 1) (fx= (car back) 1) (fx= (car third) 0)))
+    (let* ((b (event (cdr third) "b" 100)) (c (event (cdr b) "c" 1000)) (d (event (cdr c) "d" 2000))
+        (e (event (cdr d) "e" 3000)))
+      (check "places of a tenant" (and (fx= (car b) 1) (fx= (car c) 1) (fx= (car d) 1) (fx= (car e) 1)))
+      (check "count of a tenant" (fx= (rl/rate-table-tenant-count (cdr e) "p" "t") 2)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Client breaker and live attributes
+;; ---------------------------------------------------------------------------
+
+;; A result from an older generation changes nothing, and one of the current generation counts.
+(def- test-breaker ((plan cl/ClientPlan)) -> bool
+  (let ((after (lambda ((gen i64) (out cl/BreakerOutcome)) -> i64
+                 (match (cl/breaker-record plan (cl/BrClosed 5 1) gen 1 out 1000)
+                     ((cl/BrClosed g f) (fx+ (fx* g 10) f)) (_ -1)))))
+    (check "a late result" (and (fx= (after 4 (cl/BrFailure)) 51) (fx= (after 4 (cl/BrSuccess)) 51)))
+    (check "a result in time" (fx= (after 5 (cl/BrFailure)) 52))))
+
+;; Addresses of a and img in typed attributes.
+(def- test-live () -> bool
+  (let ((ok (lambda ((tag sym) (name sym) (u str)) -> bool (lc/live-attr-ok-p tag (lc/LUrl name u)))))
+    (check "addresses of links and pictures"
+      (and (ok 'a 'href "/x") (ok 'img 'src "/x.png") (not (ok 'a 'href "javascript:x"))
+          (not (ok 'img 'src "javascript:x"))
+           (not (ok 'img 'src "//host/x")) (not (ok 'img 'href "/x")) (not (ok 'a 'src "/x"))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. ALNR streams
+;; ---------------------------------------------------------------------------
+
+;; Number of a stream state: 0 idle, 1 open, 2 ended by the client, 3 ended by the server, 4 closed.
+(def- state-of ((k i64)) -> alnr/AlnrStreamState
+  (case k (0 (alnr/StIdle)) (1 (alnr/StOpen)) (2 (alnr/StHalfClosedRemote)) (3 (alnr/StDrainingEarly))
+      (t (alnr/StClosed))))
+(def- number-of ((s alnr/AlnrStreamState)) -> i64
+  (match s ((alnr/StIdle) 0) ((alnr/StOpen) 1) ((alnr/StHalfClosedRemote) 2) ((alnr/StDrainingEarly) 3) (_ 4)))
+
+;; Require r to be the same stream 7 in state k with the four given windows, or a refusal when k is negative.
+(def- becomes ((label str) (r (res/Result alnr/StreamTrack str)) (k i64) (ci i64) (cb i64) (si i64) (sb i64)) -> bool
+  (check label
+    (match r
+      ((res/Err _) (fx< k 0))
+      ((res/Ok s) (and (fx= (alnr/streamtrack-id s) 7) (fx= (number-of (alnr/streamtrack-state s)) k)
+                       (fx= (alnr/streamtrack-c2s-items s) ci)
+          (fx= (alnr/streamtrack-c2s-bytes s) cb)
+                       (fx= (alnr/streamtrack-s2c-items s) si) (fx= (alnr/streamtrack-s2c-bytes s) sb))))))
+
+;; Every state with windows of 0 to 2 items (a) and bytes (b), every frame kind from 0 to 8 with flags 0 and 1 and
+;; 0 to 3
+;; bytes. Data (4) and a first answer (2) use up one item and their bytes, and nothing is sent past a window or an end.
+(def- all-frames ((n i64)) -> bool
+  (or (fx= n 3240)
+      (let* ((k (fxmod n 5)) (a (fxmod (fx/ n 5) 3)) (b (fxmod (fx/ n 15) 3)) (kind (fxmod (fx/ n 45) 9))
+          (fl (fxmod (fx/ n 405) 2)) (body (fx/ n 810))
+             (fits (and (fx> a 0) (fx<= body b))) (label (cat "frame " (str n)))
+             (st (alnr/make-streamtrack 7 (state-of k) a b 5 6)) (sv (alnr/make-streamtrack 7 (state-of k) 5 6 a b)))
+        (let ((next (cond ((fx= kind 6) (if (and (fx= fl 0) (fx> k 0) (fx< k 4)) 4 -1))
+                          ((or (fx= k 1) (fx= k 3))
+                           (cond ((and (fx= kind 4) fits) (cond ((fx= fl 0) k) ((fx= k 1) 2) (t 4)))
+                                 ((and (fx= kind 5) (fx= fl 1)) (if (fx= k 1) 2 4)) (t -1)))
+                          (t -1))))
+          (becomes (cat "client " label) (alnr/alnr-stream-on-client-frame st kind fl body) next
+            (if (fx= kind 4) (fx- a 1) a) (if (fx= kind 4) (fx- b body) b) 5 6))
+        (let* ((counts (or (fx= kind 2) (fx= kind 4)))
+               (next (cond ((not (or (fx= k 1) (fx= k 2))) -1)
+                           ((fx= kind 6) (if (fx= fl 0) 4 -1))
+                           ((or (fx< kind 2) (fx> kind 6)) -1)
+                           ((and (not counts) (fx= fl 0)) -1)
+                           ((and counts (not fits)) -1)
+                           ((fx= fl 0) k) ((fx= k 1) 3) (t 4))))
+          (becomes (cat "server " label) (alnr/alnr-stream-on-server-frame sv kind fl body) next 5 6
+            (cond ((fx= kind 6) 0) (counts (fx- a 1)) (t a)) (cond ((fx= kind 6) 0) (counts (fx- b body)) (t b))))
+        (all-frames (fx+ n 1)))))
+
+;; New credit in every state: none for an idle or closed stream, none for a client that the server no longer reads, no
+;; negative one, and at most 4096 items.
+(def- all-credit ((k i64)) -> bool
+  (or (fx= k 5)
+      (let* ((st (alnr/make-streamtrack 7 (state-of k) 1 2 3 4)) (live (and (fx> k 0) (fx< k 4)))
+             (sat (alnr/make-streamtrack 7 (state-of k) 4096 2 3 16777216))
+             (tas (alnr/make-streamtrack 7 (state-of k) 1 16777216 4096 4)))
+        (becomes (cat "client credit in state " (str k)) (alnr/alnr-stream-grant-credit st nil 20 30)
+            (if (and live (not (fx= k 3))) k -1) 21 32 3 4)
+        (becomes (cat "server credit in state " (str k)) (alnr/alnr-stream-grant-credit st t 20 30)
+            (if live k -1) 1 2 23 34)
+        (becomes "negative items" (alnr/alnr-stream-grant-credit st t -1 3) -1 0 0 0 0)
+        (becomes "negative bytes" (alnr/alnr-stream-grant-credit st t 1 -3) -1 0 0 0 0)
+        (becomes "4093 items more" (alnr/alnr-stream-grant-credit st t 4093 0) (if live k -1) 1 2 4096 4)
+        (becomes "4094 items more" (alnr/alnr-stream-grant-credit st t 4094 0) -1 0 0 0 0)
+        (becomes "bytes up to 16 MiB" (alnr/alnr-stream-grant-credit st t 0 16777212) (if live k -1) 1 2 3 16777216)
+        (becomes "one byte more" (alnr/alnr-stream-grant-credit st t 0 16777213) -1 0 0 0 0)
+        ;; One window is full in items and the other in bytes, so each limit must look at its own.
+        (becomes "server items beside full client items" (alnr/alnr-stream-grant-credit sat t 1 0) (if live k -1) 4096 2
+                 4 16777216)
+        (becomes "server bytes that are full" (alnr/alnr-stream-grant-credit sat t 0 1) -1 0 0 0 0)
+        (becomes "client bytes beside full server bytes" (alnr/alnr-stream-grant-credit sat nil 0 1)
+            (if (and live (not (fx= k 3))) k -1) 4096 3 3 16777216)
+        (becomes "client items that are full" (alnr/alnr-stream-grant-credit sat nil 1 0) -1 0 0 0 0)
+        (becomes "server items that are full" (alnr/alnr-stream-grant-credit tas t 1 0) -1 0 0 0 0)
+        (becomes "client bytes that are full" (alnr/alnr-stream-grant-credit tas nil 0 1) -1 0 0 0 0)
+        (all-credit (fx+ k 1)))))
+
+;; Frames of kind 1 to 7 belong to a stream, whose number is odd and has 31 bits. Kinds 8 to 10 belong to the
+;; connection. bits holds the flags a kind may have, and an end (3) or an error (5) always has flag 1.
+(def- all-frame-heads ((kind i64) (fl i64)) -> bool
+  (cond
+    ((fx= kind 13) t)
+    ((fx= fl 65) (all-frame-heads (fx+ kind 1) -1))
+    (t (let* ((bits (case kind (1 15) (2 13) (4 13) (t 0))) (one (or (fx= kind 3) (fx= kind 5)))
+              (flags-ok (if one (fx= fl 1) (and (fx>= fl 0) (fx= (fxand fl bits) fl))))
+              (stream (and (fx>= kind 1) (fx<= kind 7))) (conn (and (fx>= kind 8) (fx<= kind 10)))
+              (is (lambda ((sid i64) (want bool)) -> bool
+                    (check (cat "frame kind " (str kind) " flags " (str fl) " stream " (str sid))
+                           (eq (alnr/alnr-flags-valid-p kind fl sid) (and flags-ok want))))))
+         (is 0 conn) (is 1 stream) (is 3 stream) (is 2147483647 stream) (is 2 nil) (is 2147483646 nil) (is -1 nil)
+         (is 2147483649 nil)
+         (all-frame-heads kind (fx+ fl 1))))))
+
+;; Entry point: 0 when everything holds.
+(def main () -> i64
+  (all-bytes 0)
+  (all-statuses -5)
+  (test-limits)
+  (all-ranges (special))
+  (all-groups 0)
+  (test-signature)
+  (all-conditions 0)
+  (test-cookies)
+  (test-routes)
+  (all-gcra (params (policies 1000000 3 2)) 0)
+  (test-keys)
+  (test-table)
+  (match (cl/client-cfg-validate (cl/client-cfg-default)) ((res/Ok plan) (test-breaker plan)) ((res/Err e) (error e)))
+  (test-live)
+  (all-frames 0)
+  (all-credit 0)
+  (all-frame-heads -1 -1)
+  0)
