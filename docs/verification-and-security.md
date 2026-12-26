@@ -1409,11 +1409,11 @@ the approved recovery process.
   - **Total Theorems:** 229
   - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`;
     byte-exact `alien-lean` extraction of all 18 v1 roots of
-    [`lib/os/vault_access.aln`](../lib/os/vault_access.aln), stateful
-    [`lib/os/vault_sm.aln`](../lib/os/vault_sm.aln), 11 v2 roots of
-    [`lib/os/vault_v2_access.aln`](../lib/os/vault_v2_access.aln), stateful
-    [`lib/os/vault_v2_sm.aln`](../lib/os/vault_v2_sm.aln), and 7 PQ hybrid roots `PQ-0..PQ-6` of
-    [`lib/os/vault_pq_access.aln`](../lib/os/vault_pq_access.aln), universal `V1..V20`, multi-step inductive
+    [`lib/os/vault_mods/vault_access.aln`](../lib/os/vault_mods/vault_access.aln), stateful
+    [`lib/os/vault_mods/vault_sm.aln`](../lib/os/vault_mods/vault_sm.aln), 11 v2 roots of
+    [`lib/os/vault_mods/vault_v2_access.aln`](../lib/os/vault_mods/vault_v2_access.aln), stateful
+    [`lib/os/vault_mods/vault_v2_sm.aln`](../lib/os/vault_mods/vault_v2_sm.aln), and 7 PQ hybrid roots `PQ-0..PQ-6` of
+    [`lib/os/vault_mods/vault_pq_access.aln`](../lib/os/vault_mods/vault_pq_access.aln), universal `V1..V20`, multi-step inductive
     `S1..S6`, v2 `V2_1..V2_17`, multi-step inductive `VS1..VS8`, PQ hybrid `PQ1..PQ11` incl. constructive
     finite-set quorum intersection & chain-wide vote-linearization unique finality, strict lock DAG
     acyclicity, 60 executable witnesses, 70+ mutants, byte-mutation fuzz suite, and 5 pinned `AOSVP1` policy

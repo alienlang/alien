@@ -1057,7 +1057,7 @@
          (r3h (audit-optional-root-profile root "T3-HW(desktop-hw)" (sh/path-join root "examples/alien_os/unified_x64/desktop_fs.aln")
                 "[SKIP] T3-HW(desktop-hw) deployment root: examples/alien_os/unified_x64/desktop_fs.aln not yet landed"
                 (forbidden-t3) (required-t3-hw) (list "lib/os/fs_query.aln" "lib/os/fs_compat.aln")
-                (root-paths root (list "examples/alien_os/os_kernel.aln" "lib/os/ui_access.aln" "lib/os/dev.aln"))
+                (root-paths root (list "examples/alien_os/os_kernel.aln" "lib/os/ui_mods/ui_access.aln" "lib/os/dev.aln"))
                 (list "os.vfs" "os.ui_access")))
          (ok-ds (audit-desktop-sync-profiles root))
          (ok-pm (audit-per-module-boundaries-core (sh/path-join root "build/alien") root nil)))

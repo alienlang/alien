@@ -187,7 +187,7 @@
   (or (equal p "tools/os_whole_audit.aln") (equal p "lib/os/whole_audit_v2.aln")
       (equal p "lib/os/whole_audit_v3.aln") (equal p "lib/os/whole_audit_v4.aln")
       (equal p "lib/os/whole_v4_access.aln") (equal p "lib/os/whole_wl_v4_access.aln")
-      (equal p "lib/os/vault_whole_bridge.aln")
+      (equal p "lib/os/vault_mods/vault_whole_bridge.aln")
       (equal p "tests/os/capstone/run_os_capstone_aosw3_test.aln") (equal p "tests/os/capstone/run_os_capstone_aosw4_test.aln")
       (equal p "tests/os/net/run_os_net_wl_v4_composition_test.aln")
       (equal p "tests/os/vault/run_os_vault_integrations_test.aln")

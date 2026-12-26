@@ -46,9 +46,9 @@
              (lambda ((td str)) -> bool
                (let* ((o1 (sh/path-join td "OsVaultV2Extracted.lean"))
                       (o2 (sh/path-join td "OsVaultV2SmExtracted.lean"))
-                      (r1 (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os/vault_v2_access.aln"
+                      (r1 (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os/vault_mods/vault_v2_access.aln"
                                              "--module" "OsVaultV2Extracted" "--import-prelude" "--out" o1) ""))
-                      (r2 (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os/vault_v2_sm.aln"
+                      (r2 (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os/vault_mods/vault_v2_sm.aln"
                                              "--module" "OsVaultV2SmExtracted" "--import-prelude" "--out" o2) "")))
                  (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
                       (equal (read-file o1) (read-file "bench/verify/vault/OsVaultV2Extracted.lean"))

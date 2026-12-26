@@ -137,8 +137,8 @@ cold-boot Wasm fetch).*
     [`tests/os/net/run_os_net_wl_e2e_test.aln`](../tests/os/net/run_os_net_wl_e2e_test.aln),
     [`tools/scripts/interop/alien_wl_hwsim_interop.aln`](../tools/scripts/interop/alien_wl_hwsim_interop.aln)).
   - **OS composition & hardware boundary:** Additive `PREREQ-BLE-BOND` (`VLT-KIND-OS-BLE-BOND = 12` in
-    [`lib/os/vault_ui_abi.aln`](../lib/os/vault_ui_abi.aln) +
-    [`lib/os/vault_ble_bridge.aln`](../lib/os/vault_ble_bridge.aln)), `AOSW3` whole-OS wireless v4 roots
+    [`lib/os/vault_mods/vault_ui_abi.aln`](../lib/os/vault_mods/vault_ui_abi.aln) +
+    [`lib/os/vault_mods/vault_ble_bridge.aln`](../lib/os/vault_mods/vault_ble_bridge.aln)), `AOSW3` whole-OS wireless v4 roots
     ([`lib/os/whole_wl_v4_access.aln`](../lib/os/whole_wl_v4_access.aln)), and joint `AOSWL1` v2 +
     `AOSN1POL` v7 boot validation ([`lib/os/boot_wl_v4_policy.aln`](../lib/os/boot_wl_v4_policy.aln)) are
     landed and verified

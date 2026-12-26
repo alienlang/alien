@@ -3,7 +3,7 @@
 ;;;
 ;;; Verifies positive and adversarial behavior across:
 ;;;   1. VLT-KIND-OS-BLE-BOND = 12 & VLT-DOM-BLED = 45 (non-reveal, non-export, non-delegation, non-bled refusal).
-;;;   2. lib/os/vault_ble_bridge.aln lifecycle (save -> load -> epoch bump -> revoke -> sticky VLT-LOCK-TERMINAL).
+;;;   2. lib/os/vault_mods/vault_ble_bridge.aln lifecycle (save -> load -> epoch bump -> revoke -> sticky VLT-LOCK-TERMINAL).
 ;;;   3. lib/os/whole_wl_v4_access.aln AOSW3 whole-OS roots (ble-slot, ble-bond, ble-revoke, ft-roam, failover, owe-v4).
 ;;;   4. lib/os/boot_wl_v4_policy.aln AOSWL1 v2 + AOSN1POL v7 joint boot validation (canonical + tampered fixtures).
 ;;;   5. --require-lean: run_verify.aln --verify-acr-file on OsNetWlV4Comp{Extracted,Safety}.lean.

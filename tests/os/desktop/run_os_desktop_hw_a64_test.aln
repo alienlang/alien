@@ -38,7 +38,7 @@
     buf
     (push-u64-le (strbuf-push-byte! buf (fxand (fxshr val (fx* i 8)) 255)) val (fx+ i 1))))
 
-;; Serialize all 95 glyphs of lib/os/ui_font.aln into a 760-byte little-endian binary blob.
+;; Serialize all 95 glyphs of lib/os/ui_mods/ui_font.aln into a 760-byte little-endian binary blob.
 (def- build-font-bytes ((idx i64) (buf !strbuf)) -> str
   (if (fx>= idx 95)
     (strbuf-to-str buf)

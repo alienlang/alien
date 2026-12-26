@@ -12,7 +12,7 @@ Defines two cleanly separated layers:
 1. **Kernel-side persistent AlienFS for `T3-Wasm` Desktop Shell:** `lib/os/fs_desktop.aln`, `examples/alien_os/desktop/desktop_wasm.aln`, and browser persistence bridge `desktop_fs_bridge.mjs` reusing `examples/alien_os/web_fs_persist.mjs`.
 2. **Pure sans-I/O cross-node authenticated Merkle Space sync over AlienNet (`AOSYNC1`):** `lib/os/fs_net_sync.aln` composing `lib/os/fs_sync.aln` with `lib/os/net_*` on `T2` / `T3-HW`.
 
-Hard constraints: zero `src/` edits, `CRYPTO_HITS = 0`, zero edits to `lib/os/ui_svc.aln` or `lib/os/ui_service.aln`, zero `os.fs_*`/`os.net_*` imports in the 6 production desktop apps, `0` Wasm imports and pinned 18-export ABI on `alien_os_desktop.wasm`, and full preservation of AlienFS/AlienNet/Desktop modularity and E2E gates.
+Hard constraints: zero `src/` edits, `CRYPTO_HITS = 0`, zero edits to `lib/os/ui_mods/ui_svc.aln` or `lib/os/ui_mods/ui_service.aln`, zero `os.fs_*`/`os.net_*` imports in the 6 production desktop apps, `0` Wasm imports and pinned 18-export ABI on `alien_os_desktop.wasm`, and full preservation of AlienFS/AlienNet/Desktop modularity and E2E gates.
 
 ---
 
@@ -81,7 +81,7 @@ Maps every AlienFS failure deterministically onto canonical `lib/os/sys.aln` err
 
 ### 4.3 Atomic Catalog Replacement, Tile-Job Authority Pinning, and Cross-Subsystem Provenance Sync
 
-`desktop_wasm.aln` atomically replaces `fs-catalog`, invalidates stale `tile_job_auth` entries on Space mutations/revocations, and synchronizes `FsStore` <-> `UiKernelState` provenance tuples without modifying `lib/os/ui_svc.aln`.
+`desktop_wasm.aln` atomically replaces `fs-catalog`, invalidates stale `tile_job_auth` entries on Space mutations/revocations, and synchronizes `FsStore` <-> `UiKernelState` provenance tuples without modifying `lib/os/ui_mods/ui_svc.aln`.
 
 ### 4.4 Host Persistence Bridge (`desktop_fs_bridge.mjs`, `desktop_host.mjs`, `web_fs_persist.mjs`)
 

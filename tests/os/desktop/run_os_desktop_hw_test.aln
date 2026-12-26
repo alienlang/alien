@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/desktop/run_os_desktop_hw_test.aln -- AlienOS T3-HW hardware adapter test suite (Track osh-6-hw-wiring)
 ;;;
-;;; Verifies lib/os/ui_hw.aln against real lib/os/hal_inputd.aln (P7), lib/os/hal_sensor.aln (P6),
+;;; Verifies lib/os/ui_mods/ui_hw.aln against real lib/os/hal_inputd.aln (P7), lib/os/hal_sensor.aln (P6),
 ;;; lib/os/media.aln, and Section 4.2/7.7/10.3 hardware invariants across 5 groups with full
 ;;; Round-1 adversarial regression coverage.
 
@@ -679,7 +679,7 @@
 
 ;; Test Group 5: os.ui_hw excludes os.keystore_fixture/sim; T2 and T3-Wasm exclude os.ui_hw.
 (def- test-mod-isolation () -> bool (!io !fs-ro)
-  (let* ((hw-cl (closure-loop (parse-imports (read-file "lib/os/ui_hw.aln")) (map)))
+  (let* ((hw-cl (closure-loop (parse-imports (read-file "lib/os/ui_mods/ui_hw.aln")) (map)))
          (t2-cl (closure-loop (parse-imports (read-file "lib/os/ref_life.aln")) (map)))
          (tw-cl (closure-loop (parse-imports (read-file "examples/alien_os/desktop/desktop_wasm.aln")) (map)))
          (_c1 (chk (not (has hw-cl "os.keystore_fixture")) "os_ui_hw must NEVER import os_keystore_fixture"))

@@ -6,7 +6,7 @@
 ;;; with fresh per-invocation output subdirs. Verifies byte-exact 1280x40 TCB strips against
 ;;; lib/os/display_paint.aln (os-paint-strip-verify + 3-way FNV-1a lockstep), 400 ms VirtIO-Input
 ;;; quiet-window consent, P8 wctr anti-rollback + 100% (972,800 px) app-region blanking on lock,
-;;; passphrase unlock restoration, and lib/os/ui_hw.aln P3/P6/P7 state-machine coupling.
+;;; passphrase unlock restoration, and lib/os/ui_mods/ui_hw.aln P3/P6/P7 state-machine coupling.
 ;;; Usage: desktop_hw_runner.aln [--work-dir DIR] [--save-ppm-dir DIR] [--require-kvm]
 ;;;                              [--pin-vmm-sha256 HEX] [--pin-guest-sha256 HEX]
 ;;;                              [--scenario all|a|b|c|d|e|f|offline] [--check-profile] [--check-ppm]
@@ -967,7 +967,7 @@
                         " out1=" (s/trim out1) " out2=" (s/trim out2)))
         'fail))))
 
-;; Compute expected 10 Root 7 flags and route via live lib/os/ui_access.aln (os-ui-ptr-route-core) for (x,y,mode,auth).
+;; Compute expected 10 Root 7 flags and route via live lib/os/ui_mods/ui_access.aln (os-ui-ptr-route-core) for (x,y,mode,auth).
 (def- expected-ptr-route-entry ((x i64) (y i64) (mode i64) (raw-auth i64)) -> (pair str i64)
   (let* ((oob (or (fx< x 0) (fx>= x 1280) (fx< y 0) (fx>= y 800)))
          (eff-auth (if (and (fx= raw-auth 1) (not oob) (not (fx= mode 2))) 1 0))
@@ -1056,7 +1056,7 @@
                         " lockstep=" (str fnv-lockstep) " out=" (s/trim out)))
         'fail))))
 
-;; Differential parity check of the 20 Scenario G vectors against live lib/os/ui_access & lib/os/ui_proto_sm.
+;; Differential parity check of the 20 Scenario G vectors against live lib/os/ui_mods/ui_access & lib/os/ui_mods/ui_proto_sm.
 (def- verify-scen-g-lean-ref-parity () -> bool
   (and (fx= (ui/os-ui-ptr-route-core 1 0 0 0 0 0 1 1 1 0) 2)
        (fx= (ui/os-ui-ptr-route-core 1 1 0 0 0 0 1 1 1 0) 1)

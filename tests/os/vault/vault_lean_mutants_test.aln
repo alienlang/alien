@@ -76,7 +76,7 @@
          " os-vlt-v2-sm-next-hw-vmk os-vlt-v2-sm-next-hw-sc os-vlt-v2-sm-next-live os-vlt-v2-sm-next-tomb os-vlt-v2-sm-next-ob")
     "" (trace-helpers)))
 
-;; Vault modules outside these proofs, with the reason. A new `lib/os/vault*.aln` file must join a target or this list.
+;; Vault modules outside these proofs, with the reason. A new `lib/os/vault_mods/vault*.aln` file must join a target or this list.
 (def- vault-family () -> m/Family
   (m/make-Family "lib/os" "vault"
     (list
@@ -358,10 +358,10 @@
             "(if (fx= status 1)\n      1\n      0)")
   (append (layout-control (v2sm) "vault_v2_sm" "VS3_tombstone_floor_monotonic" "(fx>= new-floor floor-ms)"
             "(fx>= new-floor  floor-ms)")
-  (append (g/controls-of (v1) "lib/os/vault_access.aln" "SURVIVED"
+  (append (g/controls-of (v1) "lib/os/vault_mods/vault_access.aln" "SURVIVED"
             (list (vec "os_vlt_valid_id_p~equivalent" "V4_consent_and_allow_decision_required"
                        "(and (fx>= x 1) (fx<= x 4503599627370495))" "(and (fx> x 0) (fx<= x 4503599627370495))" "h.2.2.2.2 0 1")))
-          (g/controls-of (sm) "lib/os/vault_sm.aln" "UNREFUTED"
+          (g/controls-of (sm) "lib/os/vault_mods/vault_sm.aln" "UNREFUTED"
             (list (vec "os_vlt_sm_receipt_consume_allow~equivalent" "S1_receipt_consume_exact"
                        "(if (and (fx= used 0) (fx= unlocked 1) (fx= base-ok 1) (fx= recip-ok 1) (fx= ep-ok 1)) 1 0)"
                        "(if (not (fx= used 0)) 0 (if (and (fx= unlocked 1) (fx= base-ok 1) (fx= recip-ok 1) (fx= ep-ok 1)) 1 0))"
@@ -380,12 +380,12 @@
     (list "bench/verify/vault" "bench/verify/AlienPrelude.lean" "bench/verify/verif_targets.aln" "lib/os/keystore.aln"
           "lib/os/boot_commit.aln" "bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean")
     (vault-family) (list (v1) (v2) (pq) (ext) (sm) (v2sm))
-    (append (g/cases (v1) "lib/os/vault_access.aln" (append (v1-scalar-rows) (append (v1-owner-rows) (v1-use-rows))))
-    (append (g/cases (v2) "lib/os/vault_v2_access.aln" (append (v2-custody-rows) (v2-sync-rows)))
-    (append (g/cases (pq) "lib/os/vault_pq_access.aln" (append (pq-root-rows) (pq-constant-rows)))
-    (append (g/cases (ext) "lib/os/vault_ext_access.aln" (append (ext-root-rows) (ext-constant-rows)))
-    (append (g/cases (sm) "lib/os/vault_sm.aln" (sm-rows))
-            (g/cases (v2sm) "lib/os/vault_v2_sm.aln" (append (v2sm-auth-rows) (v2sm-pool-rows))))))))
+    (append (g/cases (v1) "lib/os/vault_mods/vault_access.aln" (append (v1-scalar-rows) (append (v1-owner-rows) (v1-use-rows))))
+    (append (g/cases (v2) "lib/os/vault_mods/vault_v2_access.aln" (append (v2-custody-rows) (v2-sync-rows)))
+    (append (g/cases (pq) "lib/os/vault_mods/vault_pq_access.aln" (append (pq-root-rows) (pq-constant-rows)))
+    (append (g/cases (ext) "lib/os/vault_mods/vault_ext_access.aln" (append (ext-root-rows) (ext-constant-rows)))
+    (append (g/cases (sm) "lib/os/vault_mods/vault_sm.aln" (sm-rows))
+            (g/cases (v2sm) "lib/os/vault_mods/vault_v2_sm.aln" (append (v2sm-auth-rows) (v2sm-pool-rows))))))))
     (controls)))
 
 ;; CLI entry point.

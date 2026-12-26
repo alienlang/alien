@@ -465,11 +465,11 @@ See the **[AlienMVC User Guide](mvc.md)**, **[Alien App Builder Guide](app-build
 ## 15. Desktop Service Calls (`ui_*`, Profile Bit 128)
 
 Applications running on the `T3` desktop profile call the composite desktop driver
-([`lib/os/ui_svc.aln`](../lib/os/ui_svc.aln), profile `127 | 128 = 255`) through Tier 2 typed wrappers in
-[`lib/os/ui_sys.aln`](../lib/os/ui_sys.aln) (`OS-PROFILE-DESKTOP = 128`;
+([`lib/os/ui_mods/ui_svc.aln`](../lib/os/ui_mods/ui_svc.aln), profile `127 | 128 = 255`) through Tier 2 typed wrappers in
+[`lib/os/ui_mods/ui_sys.aln`](../lib/os/ui_mods/ui_sys.aln) (`OS-PROFILE-DESKTOP = 128`;
 [`lib/os/sys.aln`](../lib/os/sys.aln) and `os-profile-all = 127` stay unchanged). Stateful JSON transport
 over `os_k_boot` / `os_k_exec` / `os_k_read` (`ui_version = 1`) lives in
-[`lib/os/ui_service.aln`](../lib/os/ui_service.aln) without modifying
+[`lib/os/ui_mods/ui_service.aln`](../lib/os/ui_mods/ui_service.aln) without modifying
 [`lib/os/service.aln`](../lib/os/service.aln). Full protocol semantics and error precedence live in
 [AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md) Sections 3.3-3.5 and
 Appendix C.

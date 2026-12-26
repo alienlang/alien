@@ -1,7 +1,7 @@
 ;;; lib/os/init_ui_bridge.aln -- Live Desktop Shell <-> os.init Spine Bridge (T3-HW)
 ;;;
 ;;; Connects lib/os/boot_policy_wire.aln (canonical AOSD1 companion decoder) and kernel-authenticated os.init
-;;; principals directly into Desktop Shell kernel services (lib/os/ui_svc_ops.aln ui_sys_confirm_request
+;;; principals directly into Desktop Shell kernel services (lib/os/ui_mods/ui_svc_ops.aln ui_sys_confirm_request
 ;;; restricted to os.init dom=2, and lib/os/consent.aln P8 receipt-burn using real caller-supplied display/input
 ;;; evidence -- zero fabricated input events or synthetic timestamps in library code; exercises Desktop Shell's
 ;;; v1 staging-confirmation path). Strictly T3-HW only; excluded from T0/T1/T2/Stage 1/T3-Wasm closures.

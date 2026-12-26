@@ -406,7 +406,7 @@
 (def- check-audit-zero-crypto ((root str) (ok bool)) -> bool (!io !fs-ro !try)
   (let* ((f1 (read-file (sh/path-join root "tools/os_whole_audit.aln")))
          (f2 (read-file (sh/path-join root "lib/os/whole_audit_v2.aln")))
-         (f3 (read-file (sh/path-join root "lib/os/vault_profiles.aln")))
+         (f3 (read-file (sh/path-join root "lib/os/vault_mods/vault_profiles.aln")))
          (f4 (read-file (sh/path-join root "lib/os/whole_audit_v3.aln")))
          (f5 (read-file (sh/path-join root "lib/os/whole_audit_v4.aln")))
          (f6 (read-file (sh/path-join root "lib/os/whole_v4_access.aln")))

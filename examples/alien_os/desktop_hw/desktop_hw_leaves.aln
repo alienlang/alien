@@ -20,7 +20,7 @@
 ;;;   Ring-0 pixel-action dispatcher (1):
 ;;;     dhw_aln_draw_pixel_act(fb, font, page)       [6 words]
 
-;; Freestanding Typed Alien-S Ring-0 decision kernels mirroring lib/os/ui_access.aln and lib/os/ui_proto_sm.aln.
+;; Freestanding Typed Alien-S Ring-0 decision kernels mirroring lib/os/ui_mods/ui_access.aln and lib/os/ui_mods/ui_proto_sm.aln.
 (def xa-dhw-decision-leaves-src ()
   '(;; Root 7 (os-ui-ptr-route-core): routes one pointer event -> 0 DROP, 1 DISPLAY, 2 OWNER.
     (def dhw_aln_ptr_route ((args (slice u8))) -> i64

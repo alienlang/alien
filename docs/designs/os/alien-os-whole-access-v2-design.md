@@ -4,7 +4,7 @@
 - **Builds On:**
   - V1 Whole-OS Composed Access: [`docs/designs/os/alien-os-proven-access-composed-design.md`](alien-os-proven-access-composed-design.md) (`AOSW1`, 5 subsystems, Roots `1..20`, `W1..W6`).
   - Proven Wireless Access: [`docs/designs/os/alien-os-wireless-design.md`](alien-os-wireless-design.md) (`lib/os/net_wl_mods/net_wl_access.aln`, 23 frozen extracted roots, `bench/verify/os/net/OsNetWlSafety.lean`).
-  - AlienKey Credential Vault: [`docs/designs/os/alien-os-vault-design.md`](alien-os-vault-design.md) (`lib/os/vault_access.aln`, 18 frozen extracted roots, `bench/verify/vault/OsVaultSafety.lean`, `PREREQ-REG`).
+  - AlienKey Credential Vault: [`docs/designs/os/alien-os-vault-design.md`](alien-os-vault-design.md) (`lib/os/vault_mods/vault_access.aln`, 18 frozen extracted roots, `bench/verify/vault/OsVaultSafety.lean`, `PREREQ-REG`).
 
 ## 1. Motivation, Architectural Thesis, and Honest Threat Model
 
@@ -13,7 +13,7 @@
 V1 ([`lib/os/whole_access.aln`](../../../lib/os/whole_access.aln), `AOSW1`) composes AlienFS `os.access`, AlienNet `os.net_access`, Desktop `os.ui_access`, HW-HAL `os.dev_access`, and Boot `os.boot_access` across 20 extracted scalar roots (`W1..W6`) plus the build-time auditor [`tools/os_whole_audit.aln`](../../../tools/os_whole_audit.aln). Two more subsystems have frozen, extracted `Init`-only Lean 4.36.0 kernels:
 
 - **AlienOS Wireless (`lib/os/net_wl_mods/net_wl_access.aln`, 23 frozen roots):** Wi-Fi / SAE / OWE, BLE RPA / Pairing / ATT, 802.15.4 WPAN / 6LoWPAN, WWAN MBIM PDN, RF-kill kill-switch, and untrusted RX-scheduling radio driver isolation.
-- **AlienKey Credential Vault (`lib/os/vault_access.aln`, 18 frozen roots, `PREREQ-REG`):** `vaultd` / `alien-key` (Section 1.3), encrypted `user_vault` Space (`space_id = 4`, `CLS-SENSITIVE (3)`, `SINK-LOCAL (1)` only, `SINK-AI-AGENT = 0`), single-use TCB consent receipts (`SYSTGT-VAULT-LEASE = 6`, `SYSTGT-VAULT-ACTION = 7`), and blind agent delegation (Browser / Net / Certified App sinks) under the explicit `WC-PATH-VAULT-BLIND` / `WC-HELD-VAULT-SECRET` declassification boundary.
+- **AlienKey Credential Vault (`lib/os/vault_mods/vault_access.aln`, 18 frozen roots, `PREREQ-REG`):** `vaultd` / `alien-key` (Section 1.3), encrypted `user_vault` Space (`space_id = 4`, `CLS-SENSITIVE (3)`, `SINK-LOCAL (1)` only, `SINK-AI-AGENT = 0`), single-use TCB consent receipts (`SYSTGT-VAULT-LEASE = 6`, `SYSTGT-VAULT-ACTION = 7`), and blind agent delegation (Browser / Net / Certified App sinks) under the explicit `WC-PATH-VAULT-BLIND` / `WC-HELD-VAULT-SECRET` declassification boundary.
 
 Local proofs (`OsNetWlSafety.lean`, `OsVaultSafety.lean`) leave four cross-subsystem properties that V2 joins in `os/whole_access.aln`, proves in `bench/verify/os/OsWholeSystemSafetyV2.lean`, and audits over the full manifest grant inventory in `tools/os_whole_audit.aln`:
 
@@ -64,9 +64,9 @@ Extend `AOSW1` (5 subsystems, Roots `1..20`, `W1..W6`) to **7 subsystems (`AOSW2
 Track 3 (`wos-v2`) makes **ZERO edits** to:
 
 - `src/` (compiler, runtime, AIR, `alien-lean`) and `lib/crypto*.aln` (`CRYPTO_HITS = 0`).
-- Frozen read-only: `lib/os/net_wl_mods/net_wl_access.aln`, `lib/os/net_wl_mods/net_wl_abi.aln`, `lib/os/net_wl_mods/net_wl_profiles.aln`; `lib/os/vault_access.aln`, `lib/os/vault_abi.aln`, `lib/os/vault_ui_abi.aln`, `lib/os/vault_profiles.aln`, `lib/os/vault_store.aln`, `lib/os/vault_lease.aln`, `lib/os/vault_broker.aln`, `lib/os/vault_browser.aln`, `lib/os/vault_net.aln`, `lib/os/vault_net_host.aln`, `lib/os/vault_app_sink.aln`.
+- Frozen read-only: `lib/os/net_wl_mods/net_wl_access.aln`, `lib/os/net_wl_mods/net_wl_abi.aln`, `lib/os/net_wl_mods/net_wl_profiles.aln`; `lib/os/vault_mods/vault_access.aln`, `lib/os/vault_mods/vault_abi.aln`, `lib/os/vault_mods/vault_ui_abi.aln`, `lib/os/vault_mods/vault_profiles.aln`, `lib/os/vault_mods/vault_store.aln`, `lib/os/vault_mods/vault_lease.aln`, `lib/os/vault_mods/vault_broker.aln`, `lib/os/vault_mods/vault_browser.aln`, `lib/os/vault_mods/vault_net.aln`, `lib/os/vault_mods/vault_net_host.aln`, `lib/os/vault_mods/vault_app_sink.aln`.
 - Frozen read-only (imported via `LEAN_PATH`): `bench/verify/vault/*` and `bench/verify/os/net/OsNetWl*.lean`.
-- Frozen read-only: `lib/os/access.aln`, `lib/os/net_mods/net_access.aln`, `lib/os/ui_access.aln`, `lib/os/dev_access.aln`, `lib/os/boot_access.aln`; plus `lib/os/fs_*.aln`, `lib/os/ui_svc*.aln`, `examples/alien_os/desktop/apps/*`.
+- Frozen read-only: `lib/os/access.aln`, `lib/os/net_mods/net_access.aln`, `lib/os/ui_mods/ui_access.aln`, `lib/os/dev_access.aln`, `lib/os/boot_access.aln`; plus `lib/os/fs_*.aln`, `lib/os/ui_mods/ui_svc*.aln`, `examples/alien_os/desktop/apps/*`.
 
 ### 2.2 Permitted File Edits and New Files
 
@@ -99,7 +99,7 @@ Signatures are verbatim from the frozen sources.
 - **R22 `os-wl-tx-emit-ok`** (16 args): `(tx-phase cmd-class radio-state fw-qualified reset-inc-eq att-eq rf-ep-eq link-gen-eq link-up scan-permit-ok uses-entropy ent-restore-match ent-reseed-match len-ok term-latch quarantined)`.
 
 <a id="32-frozen-alienkey-vault-roots-libos_vault_accessaln"></a>
-### 3.2 Frozen AlienKey Vault Roots (`lib/os/vault_access.aln`)
+### 3.2 Frozen AlienKey Vault Roots (`lib/os/vault_mods/vault_access.aln`)
 
 - **R01 `os-vlt-valid-id-p`** (1 arg): `(x)` -> `1 <= x <= 4503599627370495`. **R03 `os-vlt-flag-p`** (1 arg): `(x)` -> `x == 0 || x == 1`.
 - **R04 `os-vlt-lease-time-ok`** (2 args): `(now-ms exp-ms)` (transitively called by R11, R17). **Private helper `os-vlt-action-receipt-ok`** (14 args, transitively extracted via R08, R15).
@@ -140,7 +140,7 @@ All V1 constants stay **unchanged**: `WC-ROOT-COUNT = 20`, `WC-PATH-RENDER..LOOP
 
 ### 4.2 Internal Pure Scalar Tier-Profile Maps & Helpers (Canonical Tiers `0..11`)
 
-Every V2 operational root takes the canonical Whole-OS `tier` (`0..11`, matching `lib/os/vault_profiles.aln` and `lib/os/whole_ceilings.aln`) and maps it internally via pure extracted helpers (zero free profile spoofing):
+Every V2 operational root takes the canonical Whole-OS `tier` (`0..11`, matching `lib/os/vault_mods/vault_profiles.aln` and `lib/os/whole_ceilings.aln`) and maps it internally via pure extracted helpers (zero free profile spoofing):
 
 - **`os-wc-tier-wl-profile(tier)`** (`0..11 -> 0..5`, `-1` out of range, rejected by `os-wl-profile-matrix-ok`): `tier 0 (T0)` -> `0`, `tier 1 (T1)` -> `1`, `tier 2 (T1-Enc)` -> `1`, `tier 3 (T1-TLS)` -> `2`, `tier 4 (T2)` -> `3`, `tier 5 (T3-Wasm)` -> `4`.
   - `tier 6 (T3-HW)` -> `5` (`wl_flags in 0..15`), `tier 7 (Stage-1)` -> `0`, `tier 8 (Browser-Cold)` -> `4`, `tier 9 (T1-UDP)` -> `1`, `tier 10 (T2-TPM)` -> `3`, `tier 11 (T2-Testbed)` -> `3`; every tier except 6 forces `wl_flags = 0`.

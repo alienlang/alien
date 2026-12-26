@@ -8,11 +8,11 @@
 ## 1. Architecture, Scope, Container Format & Non-Regression Contract
 
 - **Scope:** Adds three strictly opt-in, zero-cold-delta v2 capabilities to AlienKey (`dom = 1` kernel authority / `dom = 18 vaultd` / `dom = 19 alien-key` / `dom = 14` TCB overlays) while preserving full v1 `AOSVLT1` readability:
-  1. **Zero-Leakage Confined Import/Export & Emergency Recovery Kit (`lib/os/vault_import.aln`)**
-  2. **COSE-Verified Hardware Unlock & Single-Use `UV = 1` Passkeys (`lib/os/vault_hw_uv.aln`)**
-  3. **Zero-Knowledge Authenticated E2E Multi-Device Delta Sync (`lib/os/vault_sync.aln`)**
+  1. **Zero-Leakage Confined Import/Export & Emergency Recovery Kit (`lib/os/vault_mods/vault_import.aln`)**
+  2. **COSE-Verified Hardware Unlock & Single-Use `UV = 1` Passkeys (`lib/os/vault_mods/vault_hw_uv.aln`)**
+  3. **Zero-Knowledge Authenticated E2E Multi-Device Delta Sync (`lib/os/vault_mods/vault_sync.aln`)**
 - **Strict Non-Regression & Isolation Guarantees:**
-  - **Zero edits** to protected sets (`src/`, `.github/workflows/`, `lib/crypto*`, `lib/argon2.aln`, `lib/webauth.aln`, `lib/os/access*`, `lib/os/fs_*`, `lib/os/net_mods/net_access.aln`, `lib/os/ui_access.aln`, `lib/os/dev_access.aln`, `lib/os/boot_access.aln`, `lib/os/sys.aln`, `lib/os/vault_access.aln`, `bench/verify/os/`).
+  - **Zero edits** to protected sets (`src/`, `.github/workflows/`, `lib/crypto*`, `lib/argon2.aln`, `lib/webauth.aln`, `lib/os/access*`, `lib/os/fs_*`, `lib/os/net_mods/net_access.aln`, `lib/os/ui_mods/ui_access.aln`, `lib/os/dev_access.aln`, `lib/os/boot_access.aln`, `lib/os/sys.aln`, `lib/os/vault_mods/vault_access.aln`, `bench/verify/os/`).
   - **`CRYPTO_HITS = 0`:** strictly read-only imports of `crypto`, `crypto_safe`, `crypto_p256`, `argon2`, `webauth`; all entropy originates strictly from injected `VaultRngPort`.
   - **`0 B` cold delta** on all headless/Stage-1 profiles (`T0`, `T1`, `T1-Enc`, `T1-TLS`, `T1-UDP`, `Stage 1`), cold standalone `AlienBrowser`, and the v1 `vaultd.wasm` (`<= 170 KiB` gz9) desktop bundle.
 - **Device-Local Non-Exportable Boundary & Explicit v1 Section 3.1 TOTP Amendment:**
@@ -41,7 +41,7 @@
 
 ## 2. Cryptographic Domain-Separation Registry (v1 + v2, Strictly Prefix-Free)
 
-- **v1 labels (unchanged, verified against `lib/os/vault_store.aln`):** `"alien.vault.v1.kek"` / `"AOSVLT1-KEK\0"`, `"AOSVLT1-VMK-WRAP\0"`, `"AOSVLT1-HDR-AUTH"`, `"AOSVLT1-DIR"`, `"AOSVLT1-ENTRY\0"`, `"entry:..."`.
+- **v1 labels (unchanged, verified against `lib/os/vault_mods/vault_store.aln`):** `"alien.vault.v1.kek"` / `"AOSVLT1-KEK\0"`, `"AOSVLT1-VMK-WRAP\0"`, `"AOSVLT1-HDR-AUTH"`, `"AOSVLT1-DIR"`, `"AOSVLT1-ENTRY\0"`, `"entry:..."`.
 - **v2 header authentication & receipt transcript:**
   - `AOSVLT2` outer `header_tag` slot: `gcm-siv256-slot-key-derive(vmk_slot, "AOSVLT2-HDR-AUTH")`.
   - v2 action receipt digest: `"AOSVLT2-ACT\0" || u64(boot) || u64(lock_ep) || u64(caller_dom) || u64(caller_gen) || u32(v2_op) || payload_digest[32] || aux_digest[32]`.
@@ -65,7 +65,7 @@
 ---
 
 <a id="3-pure-v2-decision-kernel--lean-4-proof-plan-libos_vault_v2_accessaln"></a>
-## 3. Pure v2 Decision Kernel & Lean 4 Proof Plan (`lib/os/vault_v2_access.aln`)
+## 3. Pure v2 Decision Kernel & Lean 4 Proof Plan (`lib/os/vault_mods/vault_v2_access.aln`)
 
 Zero imports, pure `fx*` scalar arithmetic (`--caps none --strict-types`), **11 extracted roots (`V2-1..V2-11`)** extracted byte-for-byte into `bench/verify/vault/OsVaultV2Extracted.lean` and universally proved by **17 theorems (`V2_1..V2_17`)** in `bench/verify/vault/OsVaultV2Safety.lean`.
 Proofs use standard Lean axioms only (`propext`, `Quot.sound`, `Classical.choice`; `0 sorry`, `0 sorryAx`, `0 custom axioms`, `0 native_decide`, `-DwarningAsError=true`) and are wired into `VAULT_LEAN_FILES` and `make verify-alienvault`:
@@ -104,7 +104,7 @@ Proofs use standard Lean axioms only (`propext`, `Quot.sound`, `Classical.choice
 ## 4. Detailed Subsystem Contracts
 
 <a id="41-zero-leakage-confined-importexport--recovery-kit-libos_vault_importaln"></a>
-### 4.1 Zero-Leakage Confined Import/Export & Recovery Kit (`lib/os/vault_import.aln`)
+### 4.1 Zero-Leakage Confined Import/Export & Recovery Kit (`lib/os/vault_mods/vault_import.aln`)
 
 - **Hostile-Input Budgets:** Input `<= 4 MiB`, max JSON nesting `<= 16`, replicated pool `<= 192` + local-only `<= 64` (total `<= 256`), every entry validated through `os.vault_abi/vlt-encode-entry-tlv`, only eligible kinds `{6, 7, 8, 10, 11}`, `delegable = 0` forced unconditionally.
 - **Importers (zero ZIP/inflate inside `dom = 18`):** `otpauth://totp/` (strictly `16..64 B` decoded seeds via `abi/vlt-base32-normalize`), RFC 4180 CSV (exact labels preserved), Bitwarden JSON (`items[]`), extracted 1Password `.1pux` `export.data` JSON (ZIP unpack outside `dom = 18`), and KeePassXC XML / KDBX4 header metadata validator (full KDBX4 ChaCha20/Salsa20 inner-stream decryption fails closed `ERR_NOSYS` pending `PREREQ-CRYPTO-KDBX4`).
@@ -113,7 +113,7 @@ Proofs use standard Lean axioms only (`propext`, `Quot.sound`, `Classical.choice
   - `AOSVLT-RK1`: 32 random bytes -> `52` unpadded RFC 4648 Base32 chars (4 trailing pad bits strictly `== 0`) + `4` check chars (`20` MSB of `SHA-256("AOSVLT-RK1-CHK\0" || rk1_32)`) = exact `56 = 8 x 7` uppercase `[A-Z2-7]` chars (`AOSVLT-RK1-XXXXXXX-...`); explicitly disclosed as a break-glass single-factor recovery path entered/displayed strictly in `dom = 14` TCB overlay and routed through `v1-Root 6` + `v1-Root 18`.
 
 <a id="42-cose-verified-hardware-unlock--single-use-uv--1-passkeys-libos_vault_hw_uvaln"></a>
-### 4.2 COSE-Verified Hardware Unlock & Single-Use `UV = 1` Passkeys (`lib/os/vault_hw_uv.aln`)
+### 4.2 COSE-Verified Hardware Unlock & Single-Use `UV = 1` Passkeys (`lib/os/vault_mods/vault_hw_uv.aln`)
 
 - **Enrollment, Revocation & `hw_required` Mode:** Stores COSE `Ed25519` or `P-256` public key, `rp_id`, `cred_id`, `counter_policy` (`0` counterless / `1` strict monotonic), `last_hw_sc`, KDF params, `prf_salt`, `wrap_nonce`, `wrapped_vmk` in `v2_hdr_unwrapped`.
   Revoking a factor immediately clears its `wrapped_vmk` to `""`.
@@ -127,7 +127,7 @@ Proofs use standard Lean axioms only (`propext`, `Quot.sound`, `Classical.choice
   Post-CAS Cut (Root `V2-7`) verifies CAS + live `lock_ep` + UV freshness right before signing `authenticator_data(flags=0x05, UP=1|UV=1) || client_data_hash` (`dom = 5` chrome-built `clientDataJSON`).
 
 <a id="43-zero-knowledge-authenticated-multi-device-sync-libos_vault_syncaln"></a>
-### 4.3 Zero-Knowledge Authenticated Multi-Device Sync (`lib/os/vault_sync.aln`)
+### 4.3 Zero-Knowledge Authenticated Multi-Device Sync (`lib/os/vault_mods/vault_sync.aln`)
 
 - **Group Membership, Parent-Quorum Finality & Binding-ACK Replacement:**
   - `VaultSyncGroup` stores authenticated members `(device_id[16], ed25519_pub[32], x25519_pub[32], active, entry_quota, reserved_slots)` + `primary_dev_id` + `sync_epoch` + `epoch_finalized` + `epoch_ack_sent` + `epoch_key_id` + `epoch_sync_key` + `active_ctrl_digest` + `parent_ctrl_digest` + `epoch_acks`.
@@ -153,6 +153,6 @@ Proofs use standard Lean axioms only (`propext`, `Quot.sound`, `Classical.choice
 ## 5. Wave Plan, Non-Core Deferrals & Verification Gates
 
 - **Deferred Non-Core Integration Invariants (per `docs/design-review.md` Section 2):** `V2-NC1` (`PREREQ-CRYPTO-KDBX4` & host `.1pux` ZIP unpack), `V2-NC2` (`PREREQ-REG-V2`, `PREREQ-SHELL-V2`, `PREREQ-CTAP`, `PREREQ-NET-SYNC`, fail-closed `ERR_NOSYS`), `V2-NC3` (Python/OpenSSL preflight `[SKIP]`), `V2-NC4` (revoking last hardware factor when `hw_required == 1` retains break-glass RK1 path; settled by `av2-2` test).
-- **Wave `av2-0` (Pure v2 Decision Kernel & Lean 4.36.0 Proofs):** `lib/os/vault_v2_access.aln` (11 roots `V2-1..V2-11`) -> `bench/verify/vault/OsVaultV2Extracted.lean` + `bench/verify/vault/OsVaultV2Safety.lean` (17 universal theorems `V2_1..V2_17` incl. pigeonhole quorum finality `V2_17`, wired into `Makefile` `VAULT_LEAN_FILES` + `verify-alienvault`).
-- **Wave `av2-1..av2-3` (`lib/os/vault_{import,hw_uv,sync}.aln` + `tests/os/vault/run_os_vault_v2_test.aln`):** Wired into `Makefile` `test-os-vault` and `verify-alienvault`, covering `test-rk1-survives-hw-unlock-and-enroll`, `test-restore-rotates-dev-id-and-blocks-outbound-sync`, `test-parent-quorum-binding-ack-prevents-dual-finality`, `test-unfinalized-outbox-cap-and-reseal`, `test-reserved-slot-blocks-resurrection-overflow`, `test-tombstone-cap-fails-closed`,
+- **Wave `av2-0` (Pure v2 Decision Kernel & Lean 4.36.0 Proofs):** `lib/os/vault_mods/vault_v2_access.aln` (11 roots `V2-1..V2-11`) -> `bench/verify/vault/OsVaultV2Extracted.lean` + `bench/verify/vault/OsVaultV2Safety.lean` (17 universal theorems `V2_1..V2_17` incl. pigeonhole quorum finality `V2_17`, wired into `Makefile` `VAULT_LEAN_FILES` + `verify-alienvault`).
+- **Wave `av2-1..av2-3` (`lib/os/vault_mods/vault_{import,hw_uv,sync}.aln` + `tests/os/vault/run_os_vault_v2_test.aln`):** Wired into `Makefile` `test-os-vault` and `verify-alienvault`, covering `test-rk1-survives-hw-unlock-and-enroll`, `test-restore-rotates-dev-id-and-blocks-outbound-sync`, `test-parent-quorum-binding-ack-prevents-dual-finality`, `test-unfinalized-outbox-cap-and-reseal`, `test-reserved-slot-blocks-resurrection-overflow`, `test-tombstone-cap-fails-closed`,
   `test-causal-frontier-no-premature-noop`, `test-revoked-factor-zeroizes-wrapped-vmk`, `flags=0x05` independent OpenSSL verification, and `0 B` cold modularity.

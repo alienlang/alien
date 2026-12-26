@@ -3979,27 +3979,27 @@
     (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)
     (vec "OsDevAccessObligations" 'proof "bench/verify/os/OsDevAccessObligations.lean" nil nil)
     (vec "AlienOsDevCert" 'proof "bench/verify/os/AlienOsDevCert.lean" nil nil)
-    (vec "OsUiAccessExtracted" 'extracted "bench/verify/os/ui/OsUiAccessExtracted.lean" "lib/os/ui_access.aln"
+    (vec "OsUiAccessExtracted" 'extracted "bench/verify/os/ui/OsUiAccessExtracted.lean" "lib/os/ui_mods/ui_access.aln"
          (rv-os-ui-access-roots))
     (vec "OsUiAccessSafety" 'proof "bench/verify/os/ui/OsUiAccessSafety.lean" nil nil)
     (vec "OsUiAccessObligations" 'proof "bench/verify/os/ui/OsUiAccessObligations.lean" nil nil)
     (vec "AlienOsDesktopCert" 'proof "bench/verify/os/ui/AlienOsDesktopCert.lean" nil nil)
-    (vec "OsUiHwSmExtracted" 'extracted "bench/verify/os/ui/OsUiHwSmExtracted.lean" "lib/os/ui_hw_sm.aln"
+    (vec "OsUiHwSmExtracted" 'extracted "bench/verify/os/ui/OsUiHwSmExtracted.lean" "lib/os/ui_mods/ui_hw_sm.aln"
          (rv-os-ui-hw-sm-roots))
     (vec "OsUiHwSmSafety" 'proof "bench/verify/os/ui/OsUiHwSmSafety.lean" nil nil)
-    (vec "OsUiProtoSmExtracted" 'extracted "bench/verify/os/ui/OsUiProtoSmExtracted.lean" "lib/os/ui_proto_sm.aln"
+    (vec "OsUiProtoSmExtracted" 'extracted "bench/verify/os/ui/OsUiProtoSmExtracted.lean" "lib/os/ui_mods/ui_proto_sm.aln"
          (rv-os-ui-proto-sm-roots))
     (vec "OsUiProtoSmSafety" 'proof "bench/verify/os/ui/OsUiProtoSmSafety.lean" nil nil)
     (vec "OsUiMediaSmExtracted" 'extracted "bench/verify/os/ui/OsUiMediaSmExtracted.lean" "lib/os/media_sm.aln"
          (rv-os-ui-media-sm-roots))
     (vec "OsUiMediaSmSafety" 'proof "bench/verify/os/ui/OsUiMediaSmSafety.lean" nil nil)
-    (vec "OsUiCompositorExtracted" 'extracted "bench/verify/os/ui/OsUiCompositorExtracted.lean" "lib/os/ui_comp_sm.aln"
+    (vec "OsUiCompositorExtracted" 'extracted "bench/verify/os/ui/OsUiCompositorExtracted.lean" "lib/os/ui_mods/ui_comp_sm.aln"
          (rv-os-ui-comp-sm-roots))
     (vec "OsUiCompositorSafety" 'proof "bench/verify/os/ui/OsUiCompositorSafety.lean" nil nil)
-    (vec "OsUiSessionSmExtracted" 'extracted "bench/verify/os/ui/OsUiSessionSmExtracted.lean" "lib/os/ui_session_sm.aln"
+    (vec "OsUiSessionSmExtracted" 'extracted "bench/verify/os/ui/OsUiSessionSmExtracted.lean" "lib/os/ui_mods/ui_session_sm.aln"
          (rv-os-ui-session-sm-roots))
     (vec "OsUiSessionSmSafety" 'proof "bench/verify/os/ui/OsUiSessionSmSafety.lean" nil nil)
-    (vec "OsUiV2SmExtracted" 'extracted "bench/verify/os/ui/OsUiV2SmExtracted.lean" "lib/os/ui_v2_sm.aln"
+    (vec "OsUiV2SmExtracted" 'extracted "bench/verify/os/ui/OsUiV2SmExtracted.lean" "lib/os/ui_mods/ui_v2_sm.aln"
          (rv-os-ui-v2-sm-roots))
     (vec "OsUiV2SmSafety" 'proof "bench/verify/os/ui/OsUiV2SmSafety.lean" nil nil)
     (vec "AlienOsDesktopEndToEnd" 'proof "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean" nil nil)
@@ -4097,10 +4097,10 @@
     (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
          "lib/os/net_mods/net_freestanding.aln" "os-net-freestanding")
     (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/net/OsNetFreestandingBridge.lean" nil nil)
-    (vec "OsVaultExtracted" 'extracted "bench/verify/vault/OsVaultExtracted.lean" "lib/os/vault_access.aln"
+    (vec "OsVaultExtracted" 'extracted "bench/verify/vault/OsVaultExtracted.lean" "lib/os/vault_mods/vault_access.aln"
          (rv-os-vault-access-roots))
-    (vec "OsVaultV2Extracted" 'extracted "bench/verify/vault/OsVaultV2Extracted.lean" "lib/os/vault_v2_access.aln" nil)
-    (vec "OsVaultPqExtracted" 'extracted "bench/verify/vault/OsVaultPqExtracted.lean" "lib/os/vault_pq_access.aln" nil)
+    (vec "OsVaultV2Extracted" 'extracted "bench/verify/vault/OsVaultV2Extracted.lean" "lib/os/vault_mods/vault_v2_access.aln" nil)
+    (vec "OsVaultPqExtracted" 'extracted "bench/verify/vault/OsVaultPqExtracted.lean" "lib/os/vault_mods/vault_pq_access.aln" nil)
     (vec "OsWholeSystemExtracted" 'extracted "bench/verify/os/OsWholeSystemExtracted.lean" "lib/os/whole_access.aln"
          (rv-os-whole-access-roots))
     (vec "OsWholeSystemV4Extracted" 'extracted "bench/verify/whole_v4/OsWholeSystemV4Extracted.lean" "lib/os/whole_v4_access.aln"
@@ -4174,7 +4174,7 @@
                                  "os-fs-plan-wrap-pad-sizes")))))
     (vec "OsFsWireTypedProofs" 'proof "bench/verify/os/typed_extract/OsFsWireTypedProofs.lean" nil nil)
     (vec "OsBootKeystoreTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean"
-         "lib/os/keystore.aln,lib/os/boot_commit.aln,lib/os/vault_sm.aln"
+         "lib/os/keystore.aln,lib/os/boot_commit.aln,lib/os/vault_mods/vault_sm.aln"
          (cat "ks-class-device,ks-class-afu,ks-class-unlocked,"
               "ks-op-seal,ks-op-unseal,ks-op-aead,ks-op-counter,ks-op-admin-pkg,ks-op-admin-reset,"
               "ks-cap-flag-oneshot,"
@@ -4206,7 +4206,7 @@
                                  "fmt-act-keep" "fmt-act-commit-pend" "fmt-act-new-genesis"
                                  "storestatusword" "bpk-store-status-init" "bpk-store-publish-mount"
                                  "bpk-store-invalidate" "slot-occupied-p" "bpk-format-next-step"))
-                     (list "lib/os/vault_sm.aln" "os.vault_sm"
+                     (list "lib/os/vault_mods/vault_sm.aln" "os.vault_sm"
                            (list "os-vlt-sm-receipt-consume-allow" "os-vlt-sm-receipt-consume-next-used"
                                  "os-vlt-sm-pub-allow" "os-vlt-sm-pub-next-state"
                                  "os-vlt-sm-lease-debit-used"
@@ -4419,7 +4419,7 @@
        "os.boot_access/os-ba-ks-use-ok,os.boot_access/os-ba-unlock-gate,"
        "os.boot_access/os-ba-fresh-accept,os.boot_access/os-ba-tier-bit"))
 
-;; alien-lean roots of OsUiAccessExtracted: the 18 pure desktop decision roots of lib/os/ui_access.aln, extracted
+;; alien-lean roots of OsUiAccessExtracted: the 18 pure desktop decision roots of lib/os/ui_mods/ui_access.aln, extracted
 ;; from the whole parsed module (no source slicing), so inert source text can never stand in for a live root.
 (def rv-os-ui-access-roots ()
   (cat "os.ui_access/os-ui-valid-id-p,os.ui_access/os-ui-valid-ts-p,os.ui_access/os-ui-lease-ok,os.ui_access/os-ui-lifecycle-ok,"
@@ -4470,7 +4470,7 @@
        "os.vault_v2_access/os-vlt-v2-sync-merge-pick,"
        "os.ui_access/os-ui-lease-ok,os.ui_access/os-ui-layer-allowed-core"))
 
-;; alien-lean roots of OsUiHwSmExtracted: the 22 pure R1+R2 wrapper state-machine roots of lib/os/ui_hw_sm.aln.
+;; alien-lean roots of OsUiHwSmExtracted: the 22 pure R1+R2 wrapper state-machine roots of lib/os/ui_mods/ui_hw_sm.aln.
 (def rv-os-ui-hw-sm-roots ()
   (cat "os.ui_hw_sm/os-ui-sm-p3-can-release-sub,os.ui_hw_sm/os-ui-sm-p3-next-lock-latched-gen,"
        "os.ui_hw_sm/os-ui-sm-p3-can-complete-lock,os.ui_hw_sm/os-ui-sm-p3-next-quarantine-gen,"
@@ -4490,7 +4490,7 @@
        "os.ui_hw_sm/os-ui-sm-lf-can-focus-request,os.ui_hw_sm/os-ui-sm-lf-sub-revoke-next-gen,"
        "os.ui_hw_sm/os-ui-sm-lf-can-derive-sub"))
 
-;; alien-lean roots of OsUiProtoSmExtracted: the 19 pure Section 3.3/4.2/7.7 protocol state-machine roots of lib/os/ui_proto_sm.aln.
+;; alien-lean roots of OsUiProtoSmExtracted: the 19 pure Section 3.3/4.2/7.7 protocol state-machine roots of lib/os/ui_mods/ui_proto_sm.aln.
 (def rv-os-ui-proto-sm-roots ()
   (cat "os.ui_proto_sm/os-ui-psm-xfer-resv-cap,os.ui_proto_sm/os-ui-psm-xfer-reserve-ok,"
        "os.ui_proto_sm/os-ui-psm-xfer-detach-ok,os.ui_proto_sm/os-ui-psm-xfer-next-token,"
@@ -4514,7 +4514,7 @@
        "os.media_sm/os-media-sm-domain-reuse-ok,os.media_sm/os-media-sm-shutter-step,"
        "os.media_sm/os-media-sm-shutter-next-token,os.media_sm/os-media-sm-shutter-next-seq"))
 
-;; alien-lean roots of OsUiCompositorExtracted: the 20 pure Section 5 geometry & strip-immunity roots of lib/os/ui_comp_sm.aln.
+;; alien-lean roots of OsUiCompositorExtracted: the 20 pure Section 5 geometry & strip-immunity roots of lib/os/ui_mods/ui_comp_sm.aln.
 (def rv-os-ui-comp-sm-roots ()
   (cat "os.ui_comp_sm/os-ui-comp-screen-valid-p,os.ui_comp_sm/os-ui-comp-clamp,"
        "os.ui_comp_sm/os-ui-comp-place-x,os.ui_comp_sm/os-ui-comp-place-y,"
@@ -4527,7 +4527,7 @@
        "os.ui_comp_sm/os-ui-comp-surface-paint-allowed-p,os.ui_comp_sm/os-ui-comp-point-in-rect-p,"
        "os.ui_comp_sm/os-ui-comp-hit-owner,os.ui_comp_sm/os-ui-comp-paint-owner"))
 
-;; alien-lean roots of OsUiSessionSmExtracted: the 24 pure session/boot/clock/handoff/overlay/SAK roots of lib/os/ui_session_sm.aln.
+;; alien-lean roots of OsUiSessionSmExtracted: the 24 pure session/boot/clock/handoff/overlay/SAK roots of lib/os/ui_mods/ui_session_sm.aln.
 (def rv-os-ui-session-sm-roots ()
   (cat "os.ui_session_sm/os-ui-ssm-id-ok,os.ui_session_sm/os-ui-ssm-ts-ok,"
        "os.ui_session_sm/os-ui-ssm-flag-p,os.ui_session_sm/os-ui-ssm-hex-lower-p,"
@@ -4542,7 +4542,7 @@
        "os.ui_session_sm/os-ui-ssm-recompose-lock-handoff-ok,os.ui_session_sm/os-ui-ssm-overlay-action-ok,"
        "os.ui_session_sm/os-ui-ssm-sak-barrier-needed,os.ui_session_sm/os-ui-ssm-sak-next-lock"))
 
-;; alien-lean roots of OsUiV2SmExtracted: the 13 pure Desktop Shell V2 decision roots of lib/os/ui_v2_sm.aln.
+;; alien-lean roots of OsUiV2SmExtracted: the 13 pure Desktop Shell V2 decision roots of lib/os/ui_mods/ui_v2_sm.aln.
 (def rv-os-ui-v2-sm-roots ()
   (cat "os.ui_v2_sm/os-ui-v2-wm-geom-ok,os.ui_v2_sm/os-ui-v2-wm-snap-rect-ok,"
        "os.ui_v2_sm/os-ui-v2-wm-grab-live-ok,os.ui_v2_sm/os-ui-v2-clip-eligible-dom-p,"
@@ -15550,7 +15550,7 @@
           (cat "Regenerate the checked-in extracted AlienOS modules under bench/verify/os/ "
                "(OsAccessExtracted.lean from lib/os/access.aln, OsBootAccessExtracted.lean from "
                "lib/os/boot_access.aln, OsDevAccessExtracted.lean from lib/os/dev_access.aln, "
-               "OsUiAccessExtracted.lean from lib/os/ui_access.aln, OsNetAccessExtracted.lean from "
+               "OsUiAccessExtracted.lean from lib/os/ui_mods/ui_access.aln, OsNetAccessExtracted.lean from "
                "lib/os/net_mods/net_access.aln)"))
     (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os/dev_access.aln")
     (list "media-extract" 'flag nil nil "Regenerate the checked-in extracted mobile-media module bench/verify/media/MediaExtracted.lean from lib/png_geom.aln")

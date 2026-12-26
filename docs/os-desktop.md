@@ -68,9 +68,9 @@ Verified metrics from [`bench/alien_os/results/desktop_results.json`](../bench/a
 
 ## Architecture & Trusted Path
 
-AlienOS Desktop separates every application, media decoder, browser tab, and system overlay into distinct capability-confined domains governed by a single verified `AOSD1` topology certificate ([`lib/os/ui_profiles.aln`](../lib/os/ui_profiles.aln)).
+AlienOS Desktop separates every application, media decoder, browser tab, and system overlay into distinct capability-confined domains governed by a single verified `AOSD1` topology certificate ([`lib/os/ui_mods/ui_profiles.aln`](../lib/os/ui_mods/ui_profiles.aln)).
 
-- **Canonical 8-Row `AOSD1` Topology (`lib/os/ui_profiles.aln`, `11` Runtime Domains incl. `dom=1/2` & `dom=100`):**
+- **Canonical 8-Row `AOSD1` Topology (`lib/os/ui_mods/ui_profiles.aln`, `11` Runtime Domains incl. `dom=1/2` & `dom=100`):**
   - **System & TCB Domains:** `dom=1` (`os.init` / session lock), `dom=2` (system confirm), `dom=11` (`SecInspector` read-only provenance & grant auditor), `dom=14` (TCB display/compositor/WM authority), and `dom=16` (audio/media arbiter).
   - **Isolated Built-In Apps & Dynamic Store Range:** `dom=3` (`AlienFiles` gallery and OPFS storage),
     `dom=4` (`AlienTerm` developer shell with self-only `ui_self_info` projection and isolated
@@ -86,9 +86,9 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
 - **Zero-Import `T3-Wasm` Microkernel (`alien_os_desktop.wasm`):**
   - Compiled from
     [`examples/alien_os/desktop/desktop_wasm.aln`](../examples/alien_os/desktop/desktop_wasm.aln) (thin ~346
-    LOC `!ffi` shell backed by Lean-extracted [`lib/os/ui_session_sm.aln`](../lib/os/ui_session_sm.aln),
-    [`lib/os/ui_v2_sm.aln`](../lib/os/ui_v2_sm.aln), [`lib/os/ui_svc_v2.aln`](../lib/os/ui_svc_v2.aln), and
-    [`lib/os/ui_svc_wm.aln`](../lib/os/ui_svc_wm.aln) plus built-in persistent AlienFS) with **0 Wasm
+    LOC `!ffi` shell backed by Lean-extracted [`lib/os/ui_mods/ui_session_sm.aln`](../lib/os/ui_mods/ui_session_sm.aln),
+    [`lib/os/ui_mods/ui_v2_sm.aln`](../lib/os/ui_mods/ui_v2_sm.aln), [`lib/os/ui_mods/ui_svc_v2.aln`](../lib/os/ui_mods/ui_svc_v2.aln), and
+    [`lib/os/ui_mods/ui_svc_wm.aln`](../lib/os/ui_mods/ui_svc_wm.aln) plus built-in persistent AlienFS) with **0 Wasm
     imports** and 1 linear memory (`<= 385,000 B` gzip budget; `19` C-ABI function exports).
   - Exposes MAC-authenticated disjoint host/app handles, honest two-step presentation handoffs (`host_report_present`), strict 1:1 DPR view qualification, sticky `framed_ro` view-only latching if embedded in an iframe, split `ptr_fence_gen` vs `session_fence_gen` fencing, and a kernel-owned ordered pointer ingress queue.
   - Each of the 6 certified built-in application and decoder workers (`alien_files`, `alien_term`, `alien_browser`, `alien_pic`, `sec_inspector`, `ui_decode`) compiles under `TC1` (`--wasm-import-memory`, zero Section 5 defined memory, `<= 64` pages for `alien_term.wasm`) and passes binary schema and SHA-256 CID pinning before instantiation.
@@ -107,7 +107,7 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
 
 ## Flagship Apps, WM 2.0, Capability Clipboard, AlienStore, Live Media DSP & Security Attack Lab
 
-- **Window Manager 2.0 ([`lib/os/wm.aln`](../lib/os/wm.aln) & `lib/os/ui_svc_v2.aln`):**
+- **Window Manager 2.0 ([`lib/os/wm.aln`](../lib/os/wm.aln) & `lib/os/ui_mods/ui_svc_v2.aln`):**
   - Authoritative TCB snap-tiling (`WM-SNAP-LEFT` at `x=4`, `WM-SNAP-RIGHT` at `x=642` with a 4 px gutter, `WM-SNAP-MAX`, and `WM-SNAP-NONE` restore) with automatic `dom=100` `SUB` synchronization and narrow/sub-minimum `"Viewport too small"` suspension (`ptr_fence_gen` bump only).
   - Kernel-owned ordered pointer ingress/dispatch queue handling DOM mouse chords (`buttons: 1 -> 5 -> 4`) and touch/pen drags (`button = -1` on `MOVE`) under split pointer vs session fences.
 - **Capability-Scoped Clipboard (`SYSTGT-CLIPBOARD = 8`):**

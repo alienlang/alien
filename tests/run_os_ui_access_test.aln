@@ -946,7 +946,7 @@
                                 (sh/path-join vb "AlienPrelude.lean")) ""))
          (c2 (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base) lean-bin "-o" (sh/path-join base "OsAccessExtracted.olean")
                                 (sh/path-join vb "os/OsAccessExtracted.lean")) ""))
-         (src (read-file (sh/path-join root "lib/os/ui_access.aln")))
+         (src (read-file (sh/path-join root "lib/os/ui_mods/ui_access.aln")))
          (saf (read-file (sh/path-join vb "os/ui/OsUiAccessSafety.lean")))
          (ctl (sh/path-join tdir "control"))
          (_ (sh/mkdir-p ctl))
@@ -1075,7 +1075,7 @@
 (def- cert-pin-ok-p ((txt str)) -> bool
   (equal (prof/os-ui-prof-bytes-to-hex (sha256 txt)) "16d26d81d766ec78a29f34277194bfea1464ef4bf5b4f6214759f3e643fe92ee"))
 
-;; 2d. The certificate is pinned independently of its emitter, so a claim weakened in lib/os/ui_cert.aln and
+;; 2d. The certificate is pinned independently of its emitter, so a claim weakened in lib/os/ui_mods/ui_cert.aln and
 ;; regenerated (which the freshness check accepts) fails here until it is re-reviewed; the negative weakens one
 ;; theorem to True while keeping its name and axiom report.
 (def- test-cert-pin ((root str)) -> bool (!io !fs-ro)

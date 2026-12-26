@@ -1,7 +1,7 @@
 #!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/desktop/run_os_ui_media_comp_sm_test.aln -- Live runtime parity, zero-drift extraction,
 ;;; Lean 4.36.0 verification (92 public theorems), and 18 targeted per-theorem semantic
-;;; mutation tests for lib/os/media_sm.aln (Section 8) and lib/os/ui_comp_sm.aln (Section 5).
+;;; mutation tests for lib/os/media_sm.aln (Section 8) and lib/os/ui_mods/ui_comp_sm.aln (Section 5).
 
 (import result :as res)
 (import str :as s)
@@ -221,7 +221,7 @@
        "os.media_sm/os-media-sm-shutter-next-token,"
        "os.media_sm/os-media-sm-shutter-next-seq"))
 
-;; Comma-separated extracted roots for lib/os/ui_comp_sm.aln (20 roots).
+;; Comma-separated extracted roots for lib/os/ui_mods/ui_comp_sm.aln (20 roots).
 (def- comp-sm-roots () -> str
   (cat "os.ui_comp_sm/os-ui-comp-screen-valid-p,"
        "os.ui_comp_sm/os-ui-comp-clamp,"
@@ -266,7 +266,7 @@
          (_ (sh/mkdir-p ed))
          (msrc (read-file (sh/path-join root "lib/os/media_sm.aln")))
          (mchk (read-file (sh/path-join root "bench/verify/os/ui/OsUiMediaSmExtracted.lean")))
-         (csrc (read-file (sh/path-join root "lib/os/ui_comp_sm.aln")))
+         (csrc (read-file (sh/path-join root "lib/os/ui_mods/ui_comp_sm.aln")))
          (cchk (read-file (sh/path-join root "bench/verify/os/ui/OsUiCompositorExtracted.lean")))
          (mok (extract-sm-into root msrc "os_media_sm.aln" (media-sm-roots) "OsUiMediaSmExtracted" ed))
          (cok (extract-sm-into root csrc "os_ui_comp_sm.aln" (comp-sm-roots) "OsUiCompositorExtracted" ed)))
@@ -381,7 +381,7 @@
           "(if (fx= shutter-token-fresh 1) 1 0)"
           "shutter_next_token_burns_permanently")))
 
-;; 8 targeted negative semantic mutations for lib/os/ui_comp_sm.aln.
+;; 8 targeted negative semantic mutations for lib/os/ui_mods/ui_comp_sm.aln.
 (def- comp-mutations () -> (list (list str))
   (list
     (list "COMP: lower strip-h minimum 40 -> 20 in screen-valid-p"
@@ -522,7 +522,7 @@
             (print "[PASS] Gate 3: Lean 4.36.0 verified 92 public theorems (48 Media + 44 Compositor, 0 sorry, 0 sorryAx)")
             (let* ((msrc (read-file (sh/path-join root "lib/os/media_sm.aln")))
                    (msaf (s/split-lines (read-file (sh/path-join root "bench/verify/os/ui/OsUiMediaSmSafety.lean"))))
-                   (csrc (read-file (sh/path-join root "lib/os/ui_comp_sm.aln")))
+                   (csrc (read-file (sh/path-join root "lib/os/ui_mods/ui_comp_sm.aln")))
                    (csaf (s/split-lines (read-file (sh/path-join root "bench/verify/os/ui/OsUiCompositorSafety.lean"))))
                    (m1 (run-mutations-loop root msrc "os_media_sm.aln" (media-sm-roots)
                                            "OsUiMediaSmExtracted" "OsUiMediaSmSafety.lean"

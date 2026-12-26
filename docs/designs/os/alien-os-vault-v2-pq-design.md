@@ -2,7 +2,7 @@
 
 - **Status:** Approved v9.1 (disposition recorded per `docs/design-review.md`)
 - **Parent specs:** [`alien-os-vault-design.md`](alien-os-vault-design.md) (v1), [`alien-os-vault-v2-design.md`](alien-os-vault-v2-design.md) (v2 Approved v6.1)
-- **Crypto ownership invariant:** Strictly read-only composition over crypto-owned `lib/crypto_mlkem.aln` (FIPS 203 `ML-KEM-768`), `lib/crypto_mldsa.aln` (FIPS 204 `ML-DSA-65`), `lib/crypto.aln`, and `lib/crypto_safe.aln` (`CRYPTO_HITS = 0`, zero edits to `lib/crypto*`, zero edits to frozen `lib/os/vault_access.aln` or `lib/os/vault_v2_access.aln`).
+- **Crypto ownership invariant:** Strictly read-only composition over crypto-owned `lib/crypto_mlkem.aln` (FIPS 203 `ML-KEM-768`), `lib/crypto_mldsa.aln` (FIPS 204 `ML-DSA-65`), `lib/crypto.aln`, and `lib/crypto_safe.aln` (`CRYPTO_HITS = 0`, zero edits to `lib/crypto*`, zero edits to frozen `lib/os/vault_mods/vault_access.aln` or `lib/os/vault_mods/vault_v2_access.aln`).
 - **Purity & RNG freshness discipline:** Pure protocol modules compile under `--caps none --strict-types` and accept an explicit `VaultRngPort` callback `(fn (i64 str) (res/Result str str))`.
   Host production callers bind `VaultRngPort` to live OS/Web CSPRNG (`csprng-bytes` / `crypto.getRandomValues`) producing independent fresh entropy on every call.
   Every protocol draw additionally passes a strictly unique domain-separated purpose label incorporating `(vault_uuid, epoch, dev_id, durable_counter_or_role)` (including durable `sender_msg_count` for data frames/reseals) so deterministic test harnesses also never repeat nonces or ephemeral keys across draws or retries.
@@ -147,7 +147,7 @@ Every `AOSVLTSYNC2` control envelope is bounded to **`<= 262,144 B` (`256 KiB`) 
 
 ## 3. Formal Verification Plan (Bounded Extracted Kernel & Lean 4 Proofs)
 
-Create zero-import pure decision kernel **`lib/os/vault_pq_access.aln`** with uniform 52-bit/protocol bounds (`MAX-EP = 4503599627370495`, `MAX-ACTIVE = 16`, `MAX-QUOTA = 192`):
+Create zero-import pure decision kernel **`lib/os/vault_mods/vault_pq_access.aln`** with uniform 52-bit/protocol bounds (`MAX-EP = 4503599627370495`, `MAX-ACTIVE = 16`, `MAX-QUOTA = 192`):
 
 - **Root `PQ-0` (`os-vlt-pq-genesis-ok`):** Fresh `MIG-2` genesis gate: `epoch == 0`, `min_sync_epoch == 0`, `has_pq_keys == 1`, `pq_enforced == 1`, `active_count == 1`, `tomb_count == 0`, `enrollment_frozen == 0`, `sync_halted == 0`, `genesis_pop_ok == 1`, `genesis_wrap_hybrid_ok == 1`, `genesis_key_commit_ok == 1`, `rcpt_ok == 1`, `state_persisted_ok == 1`.
 - **Root `PQ-1` (`os-vlt-pq-wrap-ok`):** Mandatory `AOSVLTSYNC2` hybrid wrap + receiver-local key commitment + full wire-length bounds: `0 <= ep < MAX-EP`, `recipient_active == 1`, `recipient_revoked == 0`, `eph_pk_len == 32`, `x25519_ok == 1`, `mlkem_ek_valid == 1`, `mlkem_ct_len == 1088`, `nonce_len == 12`, `wrapped_len == 48`, `transcript_bound == 1`, `aead_ok == 1`, `my_wrap_key_commit_ok == 1`.
@@ -180,13 +180,13 @@ Mechanically extracted **`bench/verify/vault/OsVaultPqExtracted.lean`** + **`ben
   - It proves **inductively along the chain `e = 0, 1, ..., k`** (anchored at genesis or Step B under trace-local collision-freeness) that unique finality at `e - 1` yields a unique parent roster at `e`, which by `PQ10` + vote single-valuedness proves unique finality across ALL epochs `e` of `vault_uuid` (`d1 = d2`).
 
 **Scope Honesty:** `PQ1..PQ8` verify extracted scalar gates; `PQ9` verifies relational trace safety derived directly from accepted `PQ-5`/`PQ-6` transitions under stated transition/checkpoint equations and trace-local collision-freeness (verified non-vacuous by concrete witness); `PQ10..PQ11` prove finite-set quorum intersection and vault-namespaced vote-linearization unique finality mathematically.
-Byte-to-flag adapter fidelity in `lib/os/vault_pq_sync.aln` is tested (not formally proved) via single-check mutants across all 7 roots (`PQ-0..PQ-6`, including `revocation_occurred = 2`) plus end-to-end cryptographic and negative tests.
+Byte-to-flag adapter fidelity in `lib/os/vault_mods/vault_pq_sync.aln` is tested (not formally proved) via single-check mutants across all 7 roots (`PQ-0..PQ-6`, including `revocation_occurred = 2`) plus end-to-end cryptographic and negative tests.
 
 ## 4. Opt-In Integration Boundary, Modularity & Executable Size Gates
 
 - **Opt-In Execution Boundary:**
-  - `lib/os/vault_pq_access.aln` (zero imports, `--caps none --strict-types`, extracted to `OsVaultPqExtracted.lean`).
-  - `lib/os/vault_pq_sync.aln` (`--caps none --strict-types`, `CRYPTO_HITS = 0`, pure protocol engine accepting `VaultRngPort`; persisted state owned by `lib/os/vault_store_v2.aln` `AOSVLT2`).
+  - `lib/os/vault_mods/vault_pq_access.aln` (zero imports, `--caps none --strict-types`, extracted to `OsVaultPqExtracted.lean`).
+  - `lib/os/vault_mods/vault_pq_sync.aln` (`--caps none --strict-types`, `CRYPTO_HITS = 0`, pure protocol engine accepting `VaultRngPort`; persisted state owned by `lib/os/vault_mods/vault_store_v2.aln` `AOSVLT2`).
   - Optional interactive Desktop Lab integration lives strictly in lazy `examples/alien_os/desktop/vaultd_v2_wasm.aln` (executable gzip-9 build gate **`<= 384 KiB`** / `393,216 B` in `build_desktop.aln`; cold `vaultd.wasm` retains its executable **`<= 170 KiB` gz9** gate with zero ML-KEM/ML-DSA imports).
 - **Structural Import-Closure & Artifact Gates (`tests/os/vault/run_os_vault_modularity_test.aln`):**
   - Verifies `os.vault_pq_access`, `os.vault_pq_sync`, `crypto_mlkem`, and `crypto_mldsa` are absent from the transitive import closures of `examples/alien_os/boot_stage1/stage1.aln`, `lib/os/boot_access.aln`, `lib/os/fs_core.aln`, `lib/os/fs_crypto.aln`, `lib/os/net_proto_mods/net_t1_tls_loop.aln`, `lib/os/net_mods/net_core_t1.aln`, `examples/alien_browser/browser_wasm_web.aln`, and `examples/alien_os/desktop/vaultd_wasm.aln`, alongside executable raw/gzip size gates on compiled Wasm outputs.

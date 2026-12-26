@@ -112,7 +112,7 @@ Each entry names a proof file and its imported module, with the extraction check
   - `bench/verify/os/OsCapstoneBridge.lean` (`ExtractedUnified`); check: `tests/os/run_os_capstone_verify_test.aln` (`tools/os_unified_extract.aln --check`)
   - `bench/verify/os/extract/S1RefinementProofs.lean` (`ExtractedS1`; check `tests/run_os_extract_lean_test.aln`, `Makefile` `verify-os-extract`), `bench/verify/os/extract/UnifiedRefinementProofs.lean` (`ExtractedUnified`; check `tests/os/run_os_unified_extract_test.aln`, `Makefile` `verify-os-unified-extract`)
   - `--typed` suites, checked by `bench/verify/run_verify.aln` (`Makefile` `verify-os-typed-extract`):
-    - `bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean`: `OsBootKeystoreTypedExtracted` (`--typed` from `lib/os/keystore.aln` + `lib/os/boot_commit.aln` + `lib/os/vault_sm.aln`; `verify-alienboot`, `BK1..BK15`)
+    - `bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean`: `OsBootKeystoreTypedExtracted` (`--typed` from `lib/os/keystore.aln` + `lib/os/boot_commit.aln` + `lib/os/vault_mods/vault_sm.aln`; `verify-alienboot`, `BK1..BK15`)
     - `bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean`: `OsFsFlashJournalTypedExtracted` (`--typed` from `lib/os/hal_flash_ej.aln`) + `OsFsFlashJournalSafety` (`verify-alienfs`, `FJE1..FJE15`)
     - `bench/verify/os/typed_extract/OsFsWireTypedProofs.lean`: `OsFsWireTypedExtracted` (`--typed` from `lib/os/fs_wire.aln`; `verify-alienfs`, `FSW1..FSW14`)
     - `bench/verify/os/typed_extract/OsIpcCapTypedProofs.lean`: `OsIpcCapTypedExtracted` (`--typed` from `lib/os/access.aln` + `lib/os/ref_ipc.aln`) + `AlienOSModel` (`verify-os`, `IC1..IC15`)

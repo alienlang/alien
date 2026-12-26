@@ -1,12 +1,12 @@
 #!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/desktop/run_os_ui_proto_sm_test.aln -- Live runtime parity, zero-drift extraction, Lean 4.36.0
-;;; verification, and targeted per-theorem negative mutation harness for lib/os/ui_proto_sm.aln.
+;;; verification, and targeted per-theorem negative mutation harness for lib/os/ui_mods/ui_proto_sm.aln.
 ;;;
 ;;; Verifies Section 3.3 (UI transfer reservation, 1-send token linearity, custody scrubbing,
 ;;; outbound non-interference, seqlock bracket & reader accept) and Section 4.2/7.7 (7-lock DAG,
 ;;; P8 HAL-to-PermitLock leaf exception, STABLE/UPDATING version words & P8 receipt-burn) against
-;;; live lib/os/consent.aln, lib/os/media.aln, lib/os/ui_hw.aln, lib/os/ui_hw_sm.aln, and
-;;; lib/os/ui_svc.aln, plus strict Lean 4.36.0 checking of 53 public theorems and 16 targeted
+;;; live lib/os/consent.aln, lib/os/media.aln, lib/os/ui_mods/ui_hw.aln, lib/os/ui_mods/ui_hw_sm.aln, and
+;;; lib/os/ui_mods/ui_svc.aln, plus strict Lean 4.36.0 checking of 53 public theorems and 16 targeted
 ;;; negative semantic mutations.
 
 (import result :as res)
@@ -291,7 +291,7 @@
 ;; Gate 2: Zero-Drift Re-Extraction via build/alien-lean
 ;; ---------------------------------------------------------------------------
 
-;; Comma-separated list of all 19 extracted decision/transition roots in lib/os/ui_proto_sm.aln.
+;; Comma-separated list of all 19 extracted decision/transition roots in lib/os/ui_mods/ui_proto_sm.aln.
 (def- psm-roots () -> str
   (cat "os.ui_proto_sm/os-ui-psm-xfer-resv-cap,"
        "os.ui_proto_sm/os-ui-psm-xfer-reserve-ok,"
@@ -464,7 +464,7 @@
         (if ok
           (progn
             (print "[PASS] Gate 3: Lean 4.36.0 verified 53 public theorems (0 sorry, 0 sorryAx, strict imports)")
-            (let* ((src (read-file (sh/path-join root "lib/os/ui_proto_sm.aln")))
+            (let* ((src (read-file (sh/path-join root "lib/os/ui_mods/ui_proto_sm.aln")))
                    (mok (lean-mutations-loop root src saf-lines (psm-mutations) 1 odir lean-bin tdir t
                           (list "os_ui_proto_sm" (psm-roots) "OsUiProtoSmExtracted" "OsUiProtoSmSafety"))))
               (if mok 1 -1)))
@@ -481,7 +481,7 @@
          (ok2 (test-parity-seqlock))
          (ok3 (test-parity-dag-and-burn))
          (ok4 (test-parity-consent-media))
-         (ok5 (lean-zero-drift root tdir "lib/os/ui_proto_sm.aln" "os_ui_proto_sm" (psm-roots) "OsUiProtoSmExtracted"))
+         (ok5 (lean-zero-drift root tdir "lib/os/ui_mods/ui_proto_sm.aln" "os_ui_proto_sm" (psm-roots) "OsUiProtoSmExtracted"))
          (lg (test-lean-gates root tdir req-lean))
          (_ (sh/rm-rf tdir)))
     (if (and ok1 ok2 ok3 ok4 ok5 (fx>= lg 0))

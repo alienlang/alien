@@ -980,19 +980,19 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make verify-train`:** Verifies the 3 Init-only Lean 4 proof suites under [`bench/verify/train/`](../bench/verify/train/) (`TrainArenaProofs`, `TrainLoraGrpoProofs`, `diff_planner_check`, 77 public / 77 total theorems, `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienTrain-GPU Design](designs/ml/alien-train-gpu-design.md)).
 - **`make test-otel-runtime`:** Runs the Layer A OpenTelemetry `--otel` runtime E2E suite across x86-64 (`-O1`/`-O2`/GC64K), `--acr --otel`, AArch64 (`qemu-aarch64`), and Wasm32 (`node`), plus checked OS clock PAL and `--lib` C-host lifecycle/Valgrind suites ([`tests/otel/otel_wave2_runtime_test.aln`](../tests/otel/otel_wave2_runtime_test.aln), [`tests/otel/clock_pal_test.aln`](../tests/otel/clock_pal_test.aln), [`tests/otel/lib_lifecycle_test.aln`](../tests/otel/lib_lifecycle_test.aln)).
 - **`make test-os-vault` / `make verify-alienvault`:** Verifies the AlienKey Credential Vault & Blind Agent
-  Auth v1 decision kernel ([`lib/os/vault_access.aln`](../lib/os/vault_access.aln), 18 extracted roots),
-  stateful v1 kernel ([`lib/os/vault_sm.aln`](../lib/os/vault_sm.aln)), v2 decision kernel
-  ([`lib/os/vault_v2_access.aln`](../lib/os/vault_v2_access.aln), 11 extracted roots), stateful v2 kernel
-  ([`lib/os/vault_v2_sm.aln`](../lib/os/vault_v2_sm.aln)), v2.1 PQ hybrid decision kernel
-  ([`lib/os/vault_pq_access.aln`](../lib/os/vault_pq_access.aln), 7 extracted roots `PQ-0..PQ-6`), and
-  extended surfaces decision kernel ([`lib/os/vault_ext_access.aln`](../lib/os/vault_ext_access.aln), 3
+  Auth v1 decision kernel ([`lib/os/vault_mods/vault_access.aln`](../lib/os/vault_mods/vault_access.aln), 18 extracted roots),
+  stateful v1 kernel ([`lib/os/vault_mods/vault_sm.aln`](../lib/os/vault_mods/vault_sm.aln)), v2 decision kernel
+  ([`lib/os/vault_mods/vault_v2_access.aln`](../lib/os/vault_mods/vault_v2_access.aln), 11 extracted roots), stateful v2 kernel
+  ([`lib/os/vault_mods/vault_v2_sm.aln`](../lib/os/vault_mods/vault_v2_sm.aln)), v2.1 PQ hybrid decision kernel
+  ([`lib/os/vault_mods/vault_pq_access.aln`](../lib/os/vault_mods/vault_pq_access.aln), 7 extracted roots `PQ-0..PQ-6`), and
+  extended surfaces decision kernel ([`lib/os/vault_mods/vault_ext_access.aln`](../lib/os/vault_mods/vault_ext_access.aln), 3
   extracted roots `EXT-1..EXT-3`), canonical `AOSVLT1`/`AOSVLT2`/`AOSVP1` codecs and `VV1..VV10` validator
-  (`lib/os/vault_{ui_abi,abi,profiles,store_v2}.aln`), companion-subsystem live adapters
+  (`lib/os/vault_mods/vault_{ui_abi,abi,profiles,store_v2}.aln`), companion-subsystem live adapters
   (`lib/os/vault_{whole,browser_v17,browser_v18,ks,wl,kvm_tpm}_bridge.aln`,
-  [`lib/os/vault_tls13.aln`](../lib/os/vault_tls13.aln), [`lib/os/vault_ssh.aln`](../lib/os/vault_ssh.aln),
+  [`lib/os/vault_mods/vault_tls13.aln`](../lib/os/vault_mods/vault_tls13.aln), [`lib/os/vault_mods/vault_ssh.aln`](../lib/os/vault_mods/vault_ssh.aln),
   standalone CLI [`tools/alienkey.aln`](../tools/alienkey.aln)), v2 import/export, COSE hardware
   unlock/`UV=1` Passkeys (`create()` + `get()`), `AOSVLTSYNC1`/`AOSRLY1` & `AOSVLTSYNC2` hybrid
-  `ML-KEM-768 + ML-DSA-65` multi-device sync (`lib/os/vault_{import,hw_uv,sync,sync_relay,pq_sync}.aln`),
+  `ML-KEM-768 + ML-DSA-65` multi-device sync (`lib/os/vault_mods/vault_{import,hw_uv,sync,sync_relay,pq_sync}.aln`),
   70+ single-check mutants, 8-suite byte-mutation fuzzer
   ([`tests/os/vault/run_os_vault_fuzz_test.aln`](../tests/os/vault/run_os_vault_fuzz_test.aln)), independent OpenSSL
   3.5.9 interop, 0 B headless/Stage-1/Browser-Cold modularity
@@ -1194,15 +1194,15 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `--require-lean`, [`tests/os/desktop/run_os_ui_v2_sm_test.aln`](../tests/os/desktop/run_os_ui_v2_sm_test.aln)
     `--require-lean`, and [`tests/os/desktop/run_os_ui_end2end_test.aln`](../tests/os/desktop/run_os_ui_end2end_test.aln)
     `--require-lean`: evaluates 34 Appendix D witnesses, boundary/differential/fuzz mutations of the 18
-    desktop roots in [`lib/os/ui_access.aln`](../lib/os/ui_access.aln), `AOSD1` and Appendix B.2 vectors of
-    [`lib/os/ui_profiles.aln`](../lib/os/ui_profiles.aln), `AlienOsDesktopCert.lean` freshness
-    ([`lib/os/ui_cert.aln`](../lib/os/ui_cert.aln)), `AOSP1`/SHA-256 pins, live runtime parity for the
-    wrapper ([`lib/os/ui_hw_sm.aln`](../lib/os/ui_hw_sm.aln)), protocol
-    ([`lib/os/ui_proto_sm.aln`](../lib/os/ui_proto_sm.aln)), media
+    desktop roots in [`lib/os/ui_mods/ui_access.aln`](../lib/os/ui_mods/ui_access.aln), `AOSD1` and Appendix B.2 vectors of
+    [`lib/os/ui_mods/ui_profiles.aln`](../lib/os/ui_mods/ui_profiles.aln), `AlienOsDesktopCert.lean` freshness
+    ([`lib/os/ui_mods/ui_cert.aln`](../lib/os/ui_mods/ui_cert.aln)), `AOSP1`/SHA-256 pins, live runtime parity for the
+    wrapper ([`lib/os/ui_mods/ui_hw_sm.aln`](../lib/os/ui_mods/ui_hw_sm.aln)), protocol
+    ([`lib/os/ui_mods/ui_proto_sm.aln`](../lib/os/ui_mods/ui_proto_sm.aln)), media
     ([`lib/os/media_sm.aln`](../lib/os/media_sm.aln)), compositor
-    ([`lib/os/ui_comp_sm.aln`](../lib/os/ui_comp_sm.aln)), session
-    ([`lib/os/ui_session_sm.aln`](../lib/os/ui_session_sm.aln)), and V2 shell
-    ([`lib/os/ui_v2_sm.aln`](../lib/os/ui_v2_sm.aln)) state-machine roots.
+    ([`lib/os/ui_mods/ui_comp_sm.aln`](../lib/os/ui_mods/ui_comp_sm.aln)), session
+    ([`lib/os/ui_mods/ui_session_sm.aln`](../lib/os/ui_mods/ui_session_sm.aln)), and V2 shell
+    ([`lib/os/ui_mods/ui_v2_sm.aln`](../lib/os/ui_mods/ui_v2_sm.aln)) state-machine roots.
   - Verifies all 17 Lean 4 modules (`OsUiAccess{Extracted,Safety,Obligations}`, `AlienOsDesktopCert`, `OsUiHwSm{Extracted,Safety}`, `OsUiProtoSm{Extracted,Safety}`, `OsUiMediaSm{Extracted,Safety}`, `OsUiCompositor{Extracted,Safety}`, `OsUiSessionSm{Extracted,Safety}`, `OsUiV2Sm{Extracted,Safety}`, and `AlienOsDesktopEndToEnd`, **573 public / 750 total** theorems, `0 sorry`) via `run_verify.aln --verify-acr-file`, plus gate negatives and semantic mutations (see [AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md) and [Desktop Shell V2 Design](designs/os/alien-os-desktop-v2-design.md)).
 - **`make test-os-desktop`:** Runs [`tests/run_os_ui_access_test.aln`](../tests/run_os_ui_access_test.aln)
   (Lean gate optional), [`tests/os/desktop/run_os_ui_hw_sm_test.aln`](../tests/os/desktop/run_os_ui_hw_sm_test.aln) (33-root

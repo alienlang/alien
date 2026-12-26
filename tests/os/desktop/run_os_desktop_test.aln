@@ -2054,17 +2054,17 @@
     (check-all t
       ("mod: every osh-1/osh-2 module is within its Section 2.2 Wave R0 LOC cap"
        (check-loc-caps root
-         (list (cons "lib/os/ui_access.aln" 1000) (cons "lib/os/ui_profiles.aln" 700)
-               (cons "lib/os/ui_cert.aln" 800) (cons "lib/os/ui_caps.aln" 1200)
-               (cons "lib/os/ui_font.aln" 700) (cons "lib/os/display.aln" 1900)
+         (list (cons "lib/os/ui_mods/ui_access.aln" 1000) (cons "lib/os/ui_mods/ui_profiles.aln" 700)
+               (cons "lib/os/ui_mods/ui_cert.aln" 800) (cons "lib/os/ui_mods/ui_caps.aln" 1200)
+               (cons "lib/os/ui_mods/ui_font.aln" 700) (cons "lib/os/display.aln" 1900)
                (cons "lib/os/display_paint.aln" 1500) (cons "lib/os/input.aln" 1600)
                (cons "lib/os/wm.aln" 900) (cons "lib/os/shell.aln" 1200))))
       ("mod: strict Section 2.2 direct import boundaries (incl. os_display, zero browser.layout/parsers)"
        (check-import-bounds root
-         (list (list "lib/os/ui_access.aln" nil nil)
-               (list "lib/os/ui_font.aln" nil nil)
-               (list "lib/os/ui_profiles.aln" (list "result" "os.ui_access") nil)
-               (list "lib/os/ui_caps.aln" (list "result" "os.ui_access" "os.ui_profiles") nil)
+         (list (list "lib/os/ui_mods/ui_access.aln" nil nil)
+               (list "lib/os/ui_mods/ui_font.aln" nil nil)
+               (list "lib/os/ui_mods/ui_profiles.aln" (list "result" "os.ui_access") nil)
+               (list "lib/os/ui_mods/ui_caps.aln" (list "result" "os.ui_access" "os.ui_profiles") nil)
                (list "lib/os/display.aln" (list "result" "os.ui_access" "os.ui_caps" "os.ui_profiles"
                                                 "os.ui_json_lite" "os.display_scene" "os.display_commit") t)
                (list "lib/os/display_paint.aln" (list "result" "os.ui_access" "os.ui_font" "os.display") t)
@@ -2082,7 +2082,7 @@
        (no-export-matching exp-pnt (list "readback" "screenshot" "capture" "grab-pixels"))
        (not (member-s "make-uisealedframe" exp-pnt))))))
 
-;; Build the inline parity test source comparing lib/os/ui_json_lite.aln against lib/json.aln.
+;; Build the inline parity test source comparing lib/os/ui_mods/ui_json_lite.aln against lib/json.aln.
 (def- djl-parity-src () -> str
   (cat "(import json :as full)\n"
        "(import os.ui_json_lite :as lite)\n"
@@ -2166,10 +2166,10 @@
        "                  \"duplicate coerced/canonical map keys rejected cleanly\" ok)))\n"
        "    (if ok 0 1)))\n"))
 
-;; Verify lib/os/ui_json_lite.aln compiles --caps none --strict-types, exports only its 9 symbols, and matches lib/json.aln.
+;; Verify lib/os/ui_mods/ui_json_lite.aln compiles --caps none --strict-types, exports only its 9 symbols, and matches lib/json.aln.
 (def- test-desktop-json-lite () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
-         (djl-p (sh/path-join root "lib/os/ui_json_lite.aln"))
+         (djl-p (sh/path-join root "lib/os/ui_mods/ui_json_lite.aln"))
          (djl-src (read-file djl-p))
          (exps (parse-exports (s/split-lines djl-src) nil nil))
          (imps (parse-imports (s/split-lines djl-src) nil))

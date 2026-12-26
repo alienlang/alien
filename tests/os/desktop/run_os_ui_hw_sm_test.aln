@@ -1,11 +1,11 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/desktop/run_os_ui_hw_sm_test.aln -- Live runtime parity, zero-drift extraction, Lean 4.36.0
-;;; verification, and targeted per-theorem negative mutation harness for lib/os/ui_hw_sm.aln.
+;;; verification, and targeted per-theorem negative mutation harness for lib/os/ui_mods/ui_hw_sm.aln.
 ;;;
 ;;; Verifies all 4 R1+R2 stateful security families (P3 scanout & vblank custody, P7 EV-L input
 ;;; activation & truncation floor, P6 sensor power-epoch & speaker flush, and Lock-Fence handle
-;;; disjointness & permanent dom=17 confinement) against live lib/os/ui_hw.aln, lib/os/hal_sensor.aln,
-;;; lib/os/media.aln, lib/os/ui_svc.aln, and desktop_wasm MAC handle encoding, plus strict Lean 4.36.0
+;;; disjointness & permanent dom=17 confinement) against live lib/os/ui_mods/ui_hw.aln, lib/os/hal_sensor.aln,
+;;; lib/os/media.aln, lib/os/ui_mods/ui_svc.aln, and desktop_wasm MAC handle encoding, plus strict Lean 4.36.0
 ;;; checking with 8 targeted negative semantic mutations.
 
 (import result :as res)
@@ -519,7 +519,7 @@
 ;; Gate 2: Zero-Drift Re-Extraction via build/alien-lean
 ;; ---------------------------------------------------------------------------
 
-;; Comma-separated list of all 33 extracted decision/transition roots in lib/os/ui_hw_sm.aln.
+;; Comma-separated list of all 33 extracted decision/transition roots in lib/os/ui_mods/ui_hw_sm.aln.
 (def- sm-roots () -> str
   (cat "os.ui_hw_sm/os-ui-sm-p3-can-release-sub,"
        "os.ui_hw_sm/os-ui-sm-p3-next-lock-latched-gen,"
@@ -729,7 +729,7 @@
         (if ok
           (progn
             (print "[PASS] Gate 3: Lean 4.36.0 verified 55 public theorems (0 sorry, 0 sorryAx, strict imports)")
-            (let* ((src (read-file (sh/path-join root "lib/os/ui_hw_sm.aln")))
+            (let* ((src (read-file (sh/path-join root "lib/os/ui_mods/ui_hw_sm.aln")))
                    (mok (lean-mutations-loop root src saf-lines (sm-mutations) 1 odir lean-bin tdir t
                           (list "os_ui_hw_sm" (sm-roots) "OsUiHwSmExtracted" "OsUiHwSmSafety"))))
               (if mok 1 -1)))
@@ -747,7 +747,7 @@
          (ok3 (test-parity-p6))
          (ok4 (test-parity-lf))
          (ok4b (test-parity-hardening))
-         (ok5 (lean-zero-drift root tdir "lib/os/ui_hw_sm.aln" "os_ui_hw_sm" (sm-roots) "OsUiHwSmExtracted"))
+         (ok5 (lean-zero-drift root tdir "lib/os/ui_mods/ui_hw_sm.aln" "os_ui_hw_sm" (sm-roots) "OsUiHwSmExtracted"))
          (lg (test-lean-gates root tdir req-lean))
          (_ (sh/rm-rf tdir)))
     (if (and ok1 ok2 ok3 ok4 ok4b ok5 (fx>= lg 0))

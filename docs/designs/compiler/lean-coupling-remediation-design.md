@@ -365,7 +365,7 @@ must stay. They do not establish blanket live proof sensitivity.
 14. `os`: change `lib/os/sys.aln` `os-right-r` against `RK1_extracted_rights_match_model`. Enumerate
     access, boot, device, UI, network, storage, S1, unified, typed and whole-system manifests. Spec-mirror
     input alone cannot qualify.
-15. `vault`: change equality in `lib/os/vault_access.aln` `os-vlt-lease-time-ok`; check exact expiry.
+15. `vault`: change equality in `lib/os/vault_mods/vault_access.aln` `os-vlt-lease-time-ok`; check exact expiry.
     Include V2, PQ, extension, and both state machines; replay a consumed receipt.
 16. `alien_s`: in a disposable copy of `src/xa_air_rt_w1_data_hamt_a.aln` reverse the `rt_w1d_cmp_bytes`
     order witness. Include HAL, ISR atomics and filesystem leaves. Never commit source edits.
@@ -1416,7 +1416,7 @@ clients import the smaller foundation and all original live obligations still pa
 
 **DELETE** (116 lines). Anchor: `kernel_never_acquires_vault_store` at line 76.
 
-- Target: `lib/os/vault_broker.aln`.
+- Target: `lib/os/vault_mods/vault_broker.aln`.
 - Existing check: `tests/os/vault/run_os_vault_broker_test.aln`.
 - Stalled flush and lock-fence cases exist. The lock DAG proves its declared order, not runtime acquisition.
   Add interleaved unlock, stalled flush and fence operations; require stale lease denial before release and

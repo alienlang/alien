@@ -575,7 +575,7 @@
          (_w2 (vs/vlt-store-lock-wipe! sess-other)))
     f1))
 
-;; Wave 2 Blind SSH Agent (`lib/os/vault_ssh.aln`) hostile-input CVE regressions + preflight & stale-session suite.
+;; Wave 2 Blind SSH Agent (`lib/os/vault_mods/vault_ssh.aln`) hostile-input CVE regressions + preflight & stale-session suite.
 (def- test-vault-ssh-hardening ((fails (list str))) -> (list str)
   (let* ((sid (crypto/sha256 "vssh-sid-test"))
          (ed-seed (fixture 77 32))

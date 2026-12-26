@@ -3,7 +3,7 @@
 ;;; private definitions of a module, or the public definitions and quoted Typed Alien-S leaves of a script. Every name
 ;;; must be a reviewed root of the same visibility or carry a stated reason for staying unextracted. A new name, a dropped
 ;;; root, a helper turned export (or the reverse), a stale reason and an extracted definition nobody reviewed all fail.
-;;; New source files are noticed only in the two watched families, `lib/os/vault*.aln` and `src/xa_air_rt_w1_*.aln`. The
+;;; New source files are noticed only in the two watched families, `lib/os/vault_mods/vault*.aln` and `src/xa_air_rt_w1_*.aln`. The
 ;;; HAL (`examples/alien_os/unified_a64/`), AlienFS (`bench/alien_os/`) and ISR fixture (`bench/verify/alien_s/`) sources
 ;;; are reviewed one file at a time: their directories mostly hold leaves, benchmarks and tools outside these proofs, so
 ;;; a new file there goes unnoticed here.

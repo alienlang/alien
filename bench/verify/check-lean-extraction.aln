@@ -695,7 +695,7 @@
       (list "lib/os/whole_access.aln" "lib/os/whole_ceilings.aln"
             "lib/os/whole_audit_v2.aln" "lib/os/whole_audit_v3.aln" "lib/os/whole_audit_v4.aln"
             "lib/os/access_cert.aln" "lib/os/boot_cert.aln"
-            "lib/os/dev_cert.aln" "lib/os/net_mods/net_cert.aln" "lib/os/ui_cert.aln")
+            "lib/os/dev_cert.aln" "lib/os/net_mods/net_cert.aln" "lib/os/ui_mods/ui_cert.aln")
       (list "bench/verify/os/AlienOsWholeSystemCert.lean")
       "build/alien-run --lib-dir lib tools/os_whole_audit.aln --canonical --emit-lean bench/verify/os/AlienOsWholeSystemCert.lean")))
 
@@ -727,16 +727,16 @@
             "bench/verify/os/AlienOsDevCert.lean" "bench/verify/os/AlienOsWholeSystemCert.lean")
       "./bench/verify/run_verify.aln --alienhal-extract")
     (rv-entry "os-ui-access" "OsUiAccessExtracted" "bench/verify/os/ui/OsUiAccessExtracted.lean"
-      (list "lib/os/ui_access.aln")
+      (list "lib/os/ui_mods/ui_access.aln")
       (list "bench/verify/os/ui/OsUiAccessSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean"
             "bench/verify/os/AlienOsWholeSystemCert.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-ui-hw-sm" "OsUiHwSmExtracted" "bench/verify/os/ui/OsUiHwSmExtracted.lean"
-      (list "lib/os/ui_hw_sm.aln")
+      (list "lib/os/ui_mods/ui_hw_sm.aln")
       (list "bench/verify/os/ui/OsUiHwSmSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-ui-proto-sm" "OsUiProtoSmExtracted" "bench/verify/os/ui/OsUiProtoSmExtracted.lean"
-      (list "lib/os/ui_proto_sm.aln")
+      (list "lib/os/ui_mods/ui_proto_sm.aln")
       (list "bench/verify/os/ui/OsUiProtoSmSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-ui-media-sm" "OsUiMediaSmExtracted" "bench/verify/os/ui/OsUiMediaSmExtracted.lean"
@@ -744,15 +744,15 @@
       (list "bench/verify/os/ui/OsUiMediaSmSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-ui-compositor" "OsUiCompositorExtracted" "bench/verify/os/ui/OsUiCompositorExtracted.lean"
-      (list "lib/os/ui_comp_sm.aln")
+      (list "lib/os/ui_mods/ui_comp_sm.aln")
       (list "bench/verify/os/ui/OsUiCompositorSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-ui-session-sm" "OsUiSessionSmExtracted" "bench/verify/os/ui/OsUiSessionSmExtracted.lean"
-      (list "lib/os/ui_session_sm.aln")
+      (list "lib/os/ui_mods/ui_session_sm.aln")
       (list "bench/verify/os/ui/OsUiSessionSmSafety.lean" "bench/verify/os/ui/AlienOsDesktopEndToEnd.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-ui-v2-sm" "OsUiV2SmExtracted" "bench/verify/os/ui/OsUiV2SmExtracted.lean"
-      (list "lib/os/ui_v2_sm.aln") (list "bench/verify/os/ui/OsUiV2SmSafety.lean")
+      (list "lib/os/ui_mods/ui_v2_sm.aln") (list "bench/verify/os/ui/OsUiV2SmSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-whole-system" "OsWholeSystemExtracted" "bench/verify/os/OsWholeSystemExtracted.lean"
       (list "lib/os/whole_access.aln")
@@ -787,7 +787,7 @@
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-boot-keystore-typed" "OsBootKeystoreTypedExtracted"
       "bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean"
-      (list "lib/os/keystore.aln" "lib/os/boot_commit.aln" "lib/os/vault_sm.aln")
+      (list "lib/os/keystore.aln" "lib/os/boot_commit.aln" "lib/os/vault_mods/vault_sm.aln")
       (list "bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-hardening-typed" "OsNetHardeningTypedExtracted"
@@ -854,25 +854,25 @@
       (list "lib/os/whole_wl_v4_access.aln") (list "bench/verify/os/net/OsNetWlV4CompSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-vault" "OsVaultExtracted" "bench/verify/vault/OsVaultExtracted.lean"
-      (list "lib/os/vault_access.aln")
+      (list "lib/os/vault_mods/vault_access.aln")
       (list "bench/verify/vault/OsVaultSafety.lean" "bench/verify/vault/OsVaultObligations.lean"
             "bench/verify/vault/AlienOsVaultCert.lean")
       "make crypto-extract")
     (rv-entry "os-vault-v2" "OsVaultV2Extracted" "bench/verify/vault/OsVaultV2Extracted.lean"
-      (list "lib/os/vault_v2_access.aln") (list "bench/verify/vault/OsVaultV2Safety.lean")
+      (list "lib/os/vault_mods/vault_v2_access.aln") (list "bench/verify/vault/OsVaultV2Safety.lean")
       "make crypto-extract")
     (rv-entry "os-vault-pq" "OsVaultPqExtracted" "bench/verify/vault/OsVaultPqExtracted.lean"
-      (list "lib/os/vault_pq_access.aln") (list "bench/verify/vault/OsVaultPqSafety.lean")
+      (list "lib/os/vault_mods/vault_pq_access.aln") (list "bench/verify/vault/OsVaultPqSafety.lean")
       "make crypto-extract")
-    (direct-entry "os-vault-sm" "lib/os/vault_sm.aln" "OsVaultSmExtracted"
+    (direct-entry "os-vault-sm" "lib/os/vault_mods/vault_sm.aln" "OsVaultSmExtracted"
       "bench/verify/vault/OsVaultSmExtracted.lean" t nil (list "bench/verify/vault/OsVaultStateSafety.lean")
-      "./build/alien-lean --file lib/os/vault_sm.aln --module OsVaultSmExtracted --import-prelude --out bench/verify/vault/OsVaultSmExtracted.lean")
-    (direct-entry "os-vault-ext" "lib/os/vault_ext_access.aln" "OsVaultExtExtracted"
+      "./build/alien-lean --file lib/os/vault_mods/vault_sm.aln --module OsVaultSmExtracted --import-prelude --out bench/verify/vault/OsVaultSmExtracted.lean")
+    (direct-entry "os-vault-ext" "lib/os/vault_mods/vault_ext_access.aln" "OsVaultExtExtracted"
       "bench/verify/vault/OsVaultExtExtracted.lean" t nil (list "bench/verify/vault/OsVaultExtSafety.lean")
-      "./build/alien-lean --file lib/os/vault_ext_access.aln --module OsVaultExtExtracted --import-prelude --out bench/verify/vault/OsVaultExtExtracted.lean")
-    (direct-entry "os-vault-v2-sm" "lib/os/vault_v2_sm.aln" "OsVaultV2SmExtracted"
+      "./build/alien-lean --file lib/os/vault_mods/vault_ext_access.aln --module OsVaultExtExtracted --import-prelude --out bench/verify/vault/OsVaultExtExtracted.lean")
+    (direct-entry "os-vault-v2-sm" "lib/os/vault_mods/vault_v2_sm.aln" "OsVaultV2SmExtracted"
       "bench/verify/vault/OsVaultV2SmExtracted.lean" t nil (list "bench/verify/vault/OsVaultV2StateSafety.lean")
-      "./build/alien-lean --file lib/os/vault_v2_sm.aln --module OsVaultV2SmExtracted --import-prelude --out bench/verify/vault/OsVaultV2SmExtracted.lean")))
+      "./build/alien-lean --file lib/os/vault_mods/vault_v2_sm.aln --module OsVaultV2SmExtracted --import-prelude --out bench/verify/vault/OsVaultV2SmExtracted.lean")))
 
 ;; Return the complete deterministic manifest of all Lean extraction-drift checks.
 (def- full-manifest () -> (list CheckEntry)

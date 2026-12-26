@@ -140,7 +140,7 @@
            (member x '((fx= expected-state (GS-FENCED)) (fx= expected-state (GS-RUNNING)) (fx= s expected-state))))
       (and (equal p "lib/os/hal_flash_ej.aln") (equal fnm "pinned-p")
            (equal x '(fx= token (ejreplay-token r))))
-      (and (equal p "lib/os/ui_hw_sm.aln") (equal fnm "os-ui-sm-p3-recovery-allowed")
+      (and (equal p "lib/os/ui_mods/ui_hw_sm.aln") (equal fnm "os-ui-sm-p3-recovery-allowed")
            (equal x '(fx= recovery-token expected-token)))
       ;; UI pagination/tape-turn i64 sequence counters, not cryptographic auth tokens.
       (and (equal p "lib/touch_kit/kernel.aln") (equal fnm "page-can-consume?")
@@ -750,7 +750,7 @@
     (ps "nn:tlspqc:tc13" "nonce" "lib/acr_tls_pqc.aln" "tls-pqc-self-check" '(tls-record-seal k iv "" "") 1)
     (ps "nn:tlspqc:tc14" "nonce" "lib/acr_tls_pqc.aln" "tls-pqc-self-check" '(tls-record-seal k iv "" (zero-bytes 16)) 1)
     ;; Dedicated derived deterministic GCM-SIV header MAC key (tk is derived per-header and wiped after seal).
-    (ps "nn:vault2:hdr-tag" "nonce" "lib/os/vault_store_v2.aln" "vlt-v2-compute-header-tag"
+    (ps "nn:vault2:hdr-tag" "nonce" "lib/os/vault_mods/vault_store_v2.aln" "vlt-v2-compute-header-tag"
         '(cs/gcm-siv256-slot-seal tk "AOSVLT2HDRTG" "AOSVLT2-HDR-TAG" dig) 1)
     ;; ChaCha20 keystream expanders (pin rejects recognized constant keys; does not prove key freshness statically).
     (ps "nn:mw:expand" "nonce" "lib/web/mw.aln" "entropy-expand-chacha20"
@@ -1629,8 +1629,8 @@
          (equal (scan auth "(bytes-hmac-sha1 key msg)") "<top>: legacy-alg (bytes-hmac-sha1)")
          (equal (scan "lib/db_mobile/engine.aln" "(bytes-sha1 msg)") "<top>: legacy-alg (bytes-sha1)")
          (equal (scan "lib/privacy/policy.aln" "(bytes-hmac-sha1 k m)") "<top>: legacy-alg (bytes-hmac-sha1)")
-         (null (scan "lib/os/vault_store.aln" "(wa/totp-sha1 key now 30 6)"))
-         (equal (scan "lib/os/vault_store.aln" "(bytes-hmac-sha1 key msg)") "<top>: legacy-alg (bytes-hmac-sha1)")
+         (null (scan "lib/os/vault_mods/vault_store.aln" "(wa/totp-sha1 key now 30 6)"))
+         (equal (scan "lib/os/vault_mods/vault_store.aln" "(bytes-hmac-sha1 key msg)") "<top>: legacy-alg (bytes-hmac-sha1)")
          (equal (scan "lib/browser/net_live.aln" "(def- new-nonce () (sys-time-ns))") "new-nonce: clock-rng")
          (equal (scan tls "(set-min-version \"TLSv1.1\")") "tls-version")
          (equal (scan auth "(mint-token 32 (sys-time-ns))") "<top>: clock-rng (mint-token)")
@@ -1916,10 +1916,10 @@
   (let ((auth "lib/web/auth.aln"))
     (list
       ;; Nonce pins, aead-seal idx 3, const-nonce-val-p expansions, fresh-key check.
-      (sc "r1-vault2-unpinned-nonce" "lib/os/vault_store_v2.aln"
+      (sc "r1-vault2-unpinned-nonce" "lib/os/vault_mods/vault_store_v2.aln"
           "(def vlt-v2-compute-header-tag (tk dig) (cs/gcm-siv256-slot-seal tk \"000000000000\" \"AOSVLT2-HDR-TAG\" dig))"
           "vlt-v2-compute-header-tag: hardcoded-nonce (gcm-siv256-slot-seal)")
-      (sc "r1-vault2-pinned-ok" "lib/os/vault_store_v2.aln"
+      (sc "r1-vault2-pinned-ok" "lib/os/vault_mods/vault_store_v2.aln"
           "(def vlt-v2-compute-header-tag (tk dig) (cs/gcm-siv256-slot-seal tk \"AOSVLT2HDRTG\" \"AOSVLT2-HDR-TAG\" dig))"
           nil)
       (sc "r1-hpke-aead-seal-idx3" "lib/crypto_hpke.aln"
