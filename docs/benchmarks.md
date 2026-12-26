@@ -1394,8 +1394,8 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
       - [`embed`](../bench/ml/embed/results_h100.json) (`benchmark_scope: "synthetic_block_stack_matched_seq_dist"`, vLLM not installed on capture host): **6W/0T/0L** across all three baselines (`1.20x-2.42x` padded CG, `1.19x-1.47x` sorted CG, `1.079x-1.303x` `pytorch_sorted_compile_cg`; `0 Active WIP`).
       - [Framework comparisons](../bench/ml/results_h100_oss_frameworks.json) use a shared layer and fixed KV cache, not a full serving workload.
         - Native PyTorch CUDA Graphs: Alien leads on all 45 cells. The native INT8 path uses a decode-oriented operator.
-        - Strongest compiled or alternative baseline: 28 wins, six ties and 11 losses. All 17 non-wins remain Active WIP under this suite's rule.
-        - Of the 45 GEMMs, 19 use pure Alien, 13 use Alien dequantization with cuBLASLt and 13 use cuBLASLt BF16. All attention and epilogue kernels use Alien.
+        - Strongest compiled or alternative baseline: 29 wins, 10 ties and six losses. All 16 non-wins remain Active WIP under this suite's rule.
+        - Of the 45 cells, 20 use pure Alien GEMMs, 13 use Alien dequantization with cuBLASLt and 12 use cuBLASLt BF16. All attention and epilogue kernels use Alien.
     - Provisional offline-host PyTorch captures (`benchmark_status: "provisional_offline_host_pytorch"`, quarantined pending rerun against a pinned public PyPI PyTorch wheel on an internet-connected GPU host):
       - Hopper RecSys ([`results_h100_recsys.json`](../bench/ml/results/results_h100_recsys.json)): **43/43 WIN (100.0%)**, `0` ties, `0` Active WIP (`32` cells `>= 1.03x`, `11` cells `1.00x-1.03x`).
       - Pure-Alien A100 core ML kernels ([`results_a100_p1b_pure_aln.json`](../bench/ml/results/results_a100_p1b_pure_aln.json)): **51/54 WIN**, `3` ties, `0` Active WIP; Hopper PR1 ops ([`results_h100_pr1_ops.json`](../bench/ml/results_h100_pr1_ops.json)): **23/24 WIN**, `1` tie, `0` Active WIP.
@@ -2807,7 +2807,7 @@ Erlang's `38 KB` `.beam` artifact is bytecode requiring the full BEAM VM rather 
 
 ## 8. AlienBrowser Benchmarks (AML vs Legacy & 5-Engine Scorecard)
 
-The [Linux benchmarks](../bench/browser/README.md) use a 200-card page and a `1280x720` RGBA surface on AMD EPYC Genoa. The five-engine scorecard covers 12 interleaved rounds. A separate 60-run test compares binary AML with HTML inside AlienBrowser.
+The [Linux benchmarks](../bench/browser/README.md) use a 200-card page and a `1280x720` RGBA surface on AMD EPYC Genoa. The five-engine scorecard covers 12 interleaved rounds. A separate 60-run test compares binary and text AML with HTML inside AlienBrowser.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-1-light.svg"><img src="assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
@@ -2822,13 +2822,14 @@ The [Linux benchmarks](../bench/browser/README.md) use a 200-card page and a `12
   - Bun JSC: `1,341 us` and `106 us`.
   - Node V8: `1,720 us` and `207 us`.
 - **Binary AML vs HTML in AlienBrowser:** The runner checks identical commands and pixels before timing. Each stage is timed separately.
-  - First visible frame: **156 us** vs `181 us` (**1.16x faster**). Binary AML finished first in all 60 pairs.
+  - First visible frame: **139 us** vs `155 us` (**1.12x faster**). Binary AML finished first in 59 of 60 pairs.
   - Scope: a fresh document from memory in a warm process. Only visible content is drawn. This excludes network fetch, startup and full session loading.
-  - Decode or parse and audit: `22 us` vs `48 us`, including CSS processing and a grid adapter on the HTML path.
-  - Grid layout: `23 us` for both.
-  - Reused-buffer paint: `91 us` vs `92 us` (parity).
-  - Gzipped page: `1,246 B` vs `929 B` (**Active WIP (optimization in progress)**).
-  - Text AML parse and audit (unpaired): `76 us` vs `48 us` for HTML (**Active WIP (optimization in progress)**).
+  - Decode or parse and audit: `20 us` vs `34 us`, including CSS processing and a grid adapter on the HTML path.
+  - Grid layout: `17 us` vs `16 us` (same layout engine).
+  - Reused-buffer paint: `87 us` vs `90 us` (parity).
+  - Gzipped page: `796 B` vs `929 B` (**14.3% smaller**). The page repeats one card 200 times, which suits the
+    `.amlb` v3 format. See the [benchmark guide](../bench/browser/README.md) for less repetitive pages.
+  - Text AML parse and audit: `75 us` vs `34 us` for HTML, slower in all 60 pairs (**Active WIP (optimization in progress)**).
 - **Tab recycle:** The 20-domain AlienOS reference model recycles an idle slot in `9 us` and drains a loaded slot in `15 us`. Process and VM teardown are different operations.
 - **Sandboxed reactive updates (12-round scorecard):** The native C and Rust loops are not sandboxed.
   - AlienBrowser: `54 ns` for `AMLV1` vs `86 ns` for `JBC`.

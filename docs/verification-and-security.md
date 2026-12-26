@@ -95,7 +95,8 @@ Suppose an engineer or AI agent maintains a billing helper whose contract guaran
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-/// Contract (spec): balance >= 0 and spend >= 0 implies 0 <= result <= balance
+/// Contract (spec): balance >= 0 and spend >= 0
+/// implies 0 <= result <= balance
 pub fn debit_safe(
   balance: i64 where balance >= 0,
   spend: i64 where spend >= 0

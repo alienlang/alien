@@ -12,6 +12,13 @@ Follow [root rules](../../AGENTS.md), the [writing guide](../writing-style-guide
 - [AlienDB](../db.md) uses AlienQL (AQL) only. Show native AQL, not a second SQL front end. Document optional modules separately and keep heavy features out of default imports.
 - Test examples and flags live. Check links, anchors, symbol lines, counts, guides and generated blocks together. Regenerate, never hand-edit charts or benchmark markers. Use `make sync-doc-links` after source moves. Run both doc freshness checks in the [verification checklist](reviewer.md).
 
+## New and Sibling Repositories
+
+- Create new repositories from the [canonical template](../../tools/repo-template/README.md), not from a blank repository. Use the published `alienlang/alien-repo-template` mirror when available; `tools/repo-template/` is the source of truth.
+- Keep root `AGENTS.md`, `README.md`, `LICENSE`, `.gitignore` and the exact upstream `ALIEN_REV` pin. In `AGENTS.md`, link to the [upstream instructions](https://github.com/alienlang/alien/blob/main/AGENTS.md) and relevant role playbooks. Document only repo-specific rules locally. Send general Alien improvements upstream instead of carrying a local fork.
+- Retain `.githooks/pre-commit`, `.githooks/pre-push`, and `Makefile`'s `install-hooks` target. Install the manifest-verified read-only snapshot against the pinned toolchain and run `make check` and `make test` before publishing. Never use `--no-verify` to bypass a failing gate.
+- Retain the Pure-Alien `tools/scripts/check_pre_push.aln` and its helper, and keep the active `.github/workflows/pre-push-gate.yml` identical to `tools/ci/pre-push-gate.yml`. The PR gate uses trusted-base scripts and policy, not the candidate's. Test template changes with `make test-repo-template` in the upstream repository.
+
 ## Verify What Ships
 
 - Reserve SVGs for branding, icons and numeric charts. Keep architecture and scorecards selectable. Use theme-aware `picture` elements and equal-height reflowing panels. On a 390px phone compute `font_size * min(1, 358 / viewBox_width)`. Require at least 12px for notes, 13px for body and 15px for titles. Check both themes for clipping.

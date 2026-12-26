@@ -41,7 +41,7 @@ Mainstream databases pay a steep impedance tax at every boundary: schemas live i
 
 ## 2. System Architecture: One Pure Core, Two Deployment Profiles
 
-**AlienDB Pay-For-What-You-Use Architecture** (`63` `lib/db/*.aln` modules · `40,376 LOC` · `63/63` `--strict-types -O2`: `27` core/lite + `36` opt-in, plus `18` `lib/db_mobile/*.aln` mobile storage modules · `16,427 LOC`; AlienQL only, SQL is rendered, never executed):
+**AlienDB Pay-For-What-You-Use Architecture.** The [current module inventory](../../db-internals.md#2-module-map) separates 27 core modules from 37 opt-in extensions and lists mobile storage separately. AlienQL is the execution language; SQL is rendered, never executed.
 
 <blockquote>
 
@@ -57,7 +57,7 @@ Mainstream databases pay a steep impedance tax at every boundary: schemas live i
 
 <blockquote>
 
-**`OPT-IN` · 36 extensions + 53 `lib/db_mobile/` modules**
+**`OPT-IN`: 37 extensions and 61 `lib/db_mobile/` modules**
 
 Linked only when imported (opt-in modules import core, never the reverse):
 
@@ -76,7 +76,7 @@ Linked only when imported (opt-in modules import core, never the reverse):
 
 - **Formal proofs:** `434` public proofs (`356` Lean 4.36.0 model theorems + `68` theorems over `alien-lean` extractions of `11` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
 - **Chaos & fuzzing:** `12,100` chaos-swarm trials (`0` lingering processes) and `4,000+` fuzz seeds
-- **CI coverage:** `63/63` CI suites (`make test-db`)
+- **CI coverage:** `make test-db` selects 65 suites.
 
 </blockquote>
 
@@ -679,7 +679,7 @@ All benchmarks run on quiet hardware with alternating arm order, explicit warmup
 **`PROOFS & RELIABILITY`**
 
 - **Machine-checked proofs:** `434` public proofs (`356` model + `68` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
-- **Strict build gate:** `63/63` `lib/db` modules passing `--strict-types -O2` and `63/63` CI suites
+- **Strict build gate:** the DB library is checked with `--strict-types -O2`. `make test-db` selects 65 suites.
 - **Chaos testing:** `12,100` chaos-swarm trials (`0` lingering processes)
 
 </blockquote>
@@ -828,7 +828,7 @@ Every `.aln` module obeys Alien's Wave R0 modularity caps (`<= 2,000 LOC/file`, 
 
 ### 7.1 Module Map (63 Modules, 40,376 LOC)
 
-All 63 `lib/db/*.aln` modules build under `--strict-types -O2` (**63/63 PASS**: ACR modules with `--acr`, C-ABI and Wasm modules as `--lib` objects, and the four ACR modules whose imports need `!exec` (`acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`) as `--acr` ELFs) and pass `alien-fmt --check`; the largest files are `wal.aln` and `pager.aln` at `1,996` LOC each (cap `2,000`), and the per-layer totals below sum to the exact `wc -l lib/db/*.aln` total of `40,376` (27 core / lite modules, `18,122` LOC; 36 opt-in modules, `22,254` LOC). There are zero SQL execution modules and zero PostgreSQL wire modules; `sql_render.aln` only renders. Per-module responsibilities are in the [User Guide module map](../../db-internals.md#2-module-map). The first four layers are the 27-module core / lite profile (18,122 LOC) checked by the import-graph gate (§2.4); the last five are the 36 opt-in modules (22,254 LOC). The `ChaosDisk` simulator lives outside the library in `tests/db/fixtures/chaos_disk.aln`, and release Wasm stripping is the compiler's native `--wasm-strip` flag.
+The [current module map](../../db-internals.md#2-module-map) records the core import graph, source sizes, and opt-in modules. The layer counts below describe the earlier 63-module design snapshot. There are no SQL execution or PostgreSQL wire modules; `sql_render.aln` only renders. The `ChaosDisk` simulator lives in `tests/db/fixtures/chaos_disk.aln`. Release Wasm stripping uses `--wasm-strip`.
 
 - **Core: pure engine** (`--caps none`, 9 modules, 5,624 LOC)
   - `types` (826), `btree` (1,026), `cidx` (224), `store` (1,272), `dense` (140), `dsl` (194), `ssi` (635), `aql` (839), `aql_opt` (468)

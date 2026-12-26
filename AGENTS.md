@@ -15,6 +15,7 @@ Read the relevant role briefs and [domain playbooks](docs/agents/README.md) befo
 - Only publish general Alien improvements or work with a standard open-source equivalent. Prototype privately elsewhere. No proprietary code, schemas, names, hostnames, URLs, IDs, local paths, configs, harnesses, capacity analyses, codenames or private shorthand anywhere, including branches and commits. Discover binaries via `$HOME`, environment or `PATH`.
 - Use plain ASCII English, no em or en dashes, no Markdown or HTML tables even in details. Use nested bullets. Only the existing README icon layout is exempt (two cells maximum per row, no headers or spans).
 - The documentation maintainer alone edits root `README.md`, except generated `BENCH:*` refreshes. Allow one concise, timeless bullet per feature or suite. Link ranges to [benchmarks](docs/benchmarks.md) or guides, not walls of specs or results.
+- Create every new Alien repository from the [canonical template](tools/repo-template/README.md), never from scratch. Every sibling repo needs a root `AGENTS.md` linking back to these rules and the role playbooks. Upstream general compiler, library, runtime and tooling improvements here; keep repo-specific changes with the sibling. Pin Alien in `ALIEN_REV`, install the immutable trusted hooks with `make install-hooks`, and keep the trusted-base CI gate active. See [new and sibling repos](docs/agent-roles/docs-ci.md#new-and-sibling-repositories).
 
 ## Toolchain and Semantics
 

@@ -467,13 +467,13 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 
 - **3-tier lazy zero-import Wasm32 & zero-overdraw rendering:**
   - The [Lean Web module](../bench/browser/results.json) is `312.9 KiB` gzipped (`730.7 KiB` raw). It has no imports and loads the image decoder separately.
-  - Binary AML decode and audit, including CRC-32 checks, take `22 us` vs `48 us` for HTML parsing, CSS processing and audit.
+  - Binary AML decode and audit, including CRC-32 checks, take `20 us` vs `34 us` for HTML parsing, CSS processing and audit.
   - Applying an `AMLP1` heading patch and updating layout takes `1 us`.
   - `BandTemplate` zero-overdraw compositor + lazy `GlyphAtlas`; strip-scroll back-buffer blitting in 1 MiB scoped-arena strips + `quiesce-nursery` (**0.00 MB** soak drift).
 - **Verified results ([`bench/browser/results.json`](../bench/browser/results.json)):**
-  - [Matched first frame](benchmarks.md#8-alienbrowser-benchmarks-aml-vs-legacy--5-engine-scorecard): binary AML takes **156 us** vs `181 us` for HTML (**1.16x faster**). Both draw the same viewport from memory in a warm process, not a full session load.
-  - Both paths lay out the same grid in `23 us`.
-  - Painting identical pixels takes `91 us` vs `92 us` (parity).
+  - [Matched first frame](benchmarks.md#8-alienbrowser-benchmarks-aml-vs-legacy--5-engine-scorecard): binary AML takes **139 us** vs `155 us` for HTML (**1.12x faster**). Both draw the same viewport from memory in a warm process, not a full session load.
+  - Both paths lay out the same grid: `17 us` for binary AML and `16 us` for HTML.
+  - Painting identical pixels takes `87 us` vs `90 us` (parity).
   - Earlier five-engine scorecard, full-fidelity 720p paint with a reused buffer: **108 us**.
     - **2.15x** faster than C11.
     - **2.24x** faster than Rust.
@@ -1290,7 +1290,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       - Core Hopper inference kernels: [`results_h100_fp8_quant_fused.json`](../bench/ml/results_h100_fp8_quant_fused.json) (`quant_rowwise_16384x1024` `0.966x` / `dequant_tensor_4096x4096` `0.985x` vs `torch.compile`), WGMMA `4096^3`/`8192x4096x4096` (`0.851x-0.907x`) and `4096x4096x11008` mm-only (`0.975x`) vs cuBLASLt/`torch.compile`, plus `0.971x-0.987x` trailing cells in `fused_swiglu`/`kv_quant_decode`/`m41_flash_decode`.
       - [Hopper framework comparisons](../bench/ml/results_h100_oss_frameworks.json) use a synthetic shared-layer fixed-KV forward pass, not live serving.
         - Native PyTorch CUDA Graphs: Alien leads on all 45 cells. The native INT8 path uses a decode-oriented operator.
-        - Strongest compiled or alternative baseline: 28 wins, six ties and 11 losses. All 17 non-wins remain Active WIP under this suite's rule.
+        - Strongest compiled or alternative baseline: 29 wins, 10 ties and six losses. All 16 non-wins remain Active WIP under this suite's rule.
     - 4xA100 `http_c32_saturated` ITL p99 (`107.66` vs SGLang `77.79 ms` `0.72x` on 70B; `109.88` vs `75.35 ms` `0.69x` on 235B) trades higher ITL p99 for `25.5x`/`14.9x` better `req_max_itl_p50` and `63x`/`36x` lower p99.9.
   - **Resolved (A100 Split-K Flash-Decoding, [`results_a100_m41_flash_decode.json`](../bench/ml/results/results_a100_m41_flash_decode.json)):**
     - **1.01x-1.88x** faster than PyTorch 2.8 FA2 SDPA CUDA Graph (**1.04x-3.70x** Eager, up to **1,515.8 GB/s** HBM2e) across all **8/8** matched dense shapes, plus **1.05x-1.44x** CG (**1.08x-2.83x** Eager) across all **3/3** paged-KV (`page_size=16`) shapes (`0` PyTorch wins).

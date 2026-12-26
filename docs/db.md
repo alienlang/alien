@@ -37,7 +37,7 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 **AlienDB Pay-For-What-You-Use Architecture:**
 
-- `lib/db/` has 64 modules (41,736 lines). All compile with `--strict-types -O2`.
+- `lib/db/` has 64 modules (41,747 lines). All compile with `--strict-types -O2`.
   - 27 core and lite modules.
   - 37 opt-in modules.
 - `lib/db_mobile/` has 61 mobile storage modules (46,567 lines).
@@ -57,12 +57,12 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 <blockquote>
 
-**`OPT-IN` · 37 extensions + 55 [`lib/db_mobile/`](../lib/db_mobile/) modules**
+**`OPT-IN`: 37 extensions and 61 [`lib/db_mobile/`](../lib/db_mobile/) modules**
 
 Linked only when imported (opt-in modules import core, never the reverse):
 
 - **Edge:** `embed_wasm_wal` (`ADBW` v3 binary snapshots), `embed_wasm`, `embed_wasm_host_rows`
-- **Mobile storage (`lib/db_mobile/`):** `ADMN` v1 manifests, `ADMS` v1/v2 (64 KiB lazy block-CRC) segments, R2 `ext-bytes` POSIX `mmap` zero-copy `ADRS` v2, `ADMF`/`ADMD`, & `ADMH` v1 HNSW vector views, `ADMQ`/`ADMR` v1 codecs, crash recovery, Merkle/ADMC v1 sync, BM25 search, end-to-end opt-in `ADME` v1 encryption with online DEK rotation, opt-in SQL join/migration adapter & admission control (`55` modules)
+- **Mobile storage (`lib/db_mobile/`):** `ADMN` v1 manifests, `ADMS` v1/v2 (64 KiB lazy block-CRC) segments, R2 `ext-bytes` POSIX `mmap` zero-copy `ADRS` v2, `ADMF`/`ADMD`, & `ADMH` v1 HNSW vector views, `ADMQ`/`ADMR` v1 codecs, crash recovery, Merkle/ADMC v1 sync, BM25 search, end-to-end opt-in `ADME` v1 encryption with online DEK rotation, opt-in SQL join/migration adapter & admission control (`61` modules)
 - **Storage:** `pager_vacuum`, `backup_enc` (`ADBE` v1), `vector_1m_io`
 - **HTAP:** `dw_dist_htap`, `dw_htap_delta`, `dw_live_bridge`, `dw_bridge`
 - **Cluster (`11` ACR modules):** `ALNR`, Raft, 2PC, distributed AQL/joins, change streams, mTLS
@@ -76,7 +76,7 @@ Linked only when imported (opt-in modules import core, never the reverse):
 
 - **Formal proofs:** `434` public proofs (`356` Lean 4.36.0 model theorems + `68` theorems over `alien-lean` extractions of `11` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
 - **Chaos & fuzzing:** `12,100` chaos-swarm trials (`0` lingering processes) and `4,000+` fuzz seeds
-- **CI coverage:** `63/63` CI suites (`make test-db`)
+- **CI coverage:** `65` suites (`make test-db`)
 
 </blockquote>
 
@@ -194,7 +194,7 @@ build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w14_chaos_c10
 
 # 15. Self-tested examples/db apps (AlienWeb notes service + offline Wasm ledger on Node / Bun) and full suite
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w15_dogfood_apps_test.aln --run main
-make test-db   # all 62 suites in tests/db/, in parallel
+make test-db   # all 65 suites in tests/db/, in parallel
 ```
 
 ---
@@ -791,7 +791,7 @@ Two self-tested applications exercise AlienDB end to end ([`examples/db/README.m
   - `--self-test` drives live HTTP on an ephemeral port and checks recompute parity, escaping, tamper/key/rollback rejection, fresh-directory restore, and restart durability.
 - **[`offline_wasm_app.aln`](../examples/db/offline_wasm_app.aln)** with **[`offline_wasm_demo.mjs`](../examples/db/offline_wasm_demo.mjs)**: an offline-first task ledger built as `wasm32 --lib --caps none --wasm-strip --wasm-min-pages 16` over `db.embed_wasm_wal`.
   - The zero-dependency ESM host only persists bytes (portable to IndexedDB, OPFS, or `localStorage`), tearing tails, recovering committed prefixes, rejecting corruption, checkpointing to new generations, and rejecting stale ones on Node and Bun.
-- **CI**: [`tests/db/w15_dogfood_apps_test.aln`](../tests/db/w15_dogfood_apps_test.aln) builds and runs both apps (plus a non-ACR [`db.embed_reactive`](../lib/db/embed_reactive.aln) driver via `--link-exe`, `[SKIP]` without `cc`; Bun `[SKIP]` when absent) requiring exit `0` and `lingering=0`, wired into `make test-db` (**63/63** suites).
+- **CI**: [`tests/db/w15_dogfood_apps_test.aln`](../tests/db/w15_dogfood_apps_test.aln) builds and runs both apps (plus a non-ACR [`db.embed_reactive`](../lib/db/embed_reactive.aln) driver via `--link-exe`, `[SKIP]` without `cc`; Bun `[SKIP]` when absent) requiring exit `0` and `lingering=0`, wired into `make test-db` (65 suites).
 
 ```bash
 build/alien --acr --strict-types -O2 --lib-dir lib --file examples/db/notes_web_app.aln --out-elf /tmp/notes-app

@@ -1483,7 +1483,8 @@ pub fn dot<n>(a: f64_vec<n>, b: f64_vec<n>) -> f64 { f64_vec_dot(a, b) }
 
 pub fn scale<n>(v: f64_vec<n>, k: f64) -> f64_vec<n> { f64_vec_scale(v, k) }
 
-/// Type variables, a length variable and an effect variable compose in one header.
+/// Type variables, a length variable and an effect variable compose in one
+/// header.
 pub fn appn<a, b, n, !e>(xs: vec<a; n>, f: fn(a) !e -> b) -> b !e {
   funcall(f, vec_ref(xs, 0))
 }
@@ -2351,7 +2352,8 @@ and on AArch64.
 ```lisp
 (struct Pt (x i64) (y str))
 (def bump ((p Pt)) -> Pt (vec-set p 1 42))
-;; Type error: vec-set cannot mutate or forge struct/ADT value of type pt; use constructor or pt-with-<field>
+;; Type error: vec-set cannot mutate or forge struct/ADT value of type pt; use
+;; constructor or pt-with-<field>
 ```
 
 <details>
@@ -2361,7 +2363,8 @@ and on AArch64.
 struct pt { x: i64, y: str }
 
 pub fn bump(p: pt) -> pt { vec_set(p, 1, 42) }
-//; Type error: vec-set cannot mutate or forge struct/ADT value of type pt; use constructor or pt-with-<field>
+//; Type error: vec-set cannot mutate or forge struct/ADT value of type pt;
+//; use constructor or pt-with-<field>
 ```
 
 </details>
@@ -2668,7 +2671,8 @@ Field types are checked statically across constructors (`make-maybeid`, `Nums`),
 Prefixing a supported collection type with `!` marks a value as **affinely unique** (used at most once along any control-flow path):
 
 ```text
-!vec   (!vec T)   !map   (!map K V)   !i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
+!vec   (!vec T)   !map   (!map K V)
+!i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
 ```
 
 When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) in-place mutation** while preserving pure value semantics:
@@ -2690,12 +2694,14 @@ When the compiler proves a value is unique, functional updates such as `(put v i
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-/// Increments each slot in the supplied range while retaining the unique handle.
+/// Increments each slot in the supplied range while retaining the unique
+/// handle.
 fn bump_i32(iv: !i32_vec, i: i64, n: i64) -> !i32_vec {
   if i >= n { iv } else { bump_i32(put(iv, i, iv[i] + 1), i + 1, n) }
 }
 
-/// Uses a fresh packed vector as a unique input and reads back one updated slot.
+/// Uses a fresh packed vector as a unique input and reads back one updated
+/// slot.
 pub fn bump_demo() -> i64 { bump_i32(i32_vec_make(3, 2), 0, 3)[1] }
 // => 3
 ```
@@ -3066,7 +3072,8 @@ import result;
 
 import macros;
 
-/// Parse exactly one small integer and keep syntax and value errors in Result.
+/// Parse exactly one small integer and keep syntax and value errors in
+/// Result.
 fn parse_small_int(text: str) -> result<i64, str> {
   let_result(
     forms(parse_lisp_result(text))(),
