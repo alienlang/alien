@@ -86,11 +86,9 @@ extern int64_t w10_pm_pa_fmt_plan(const uint8_t *, int64_t, uint8_t *, int64_t);
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_paged_attn_ptx.h"
 #define RT_PA_HAVE_PTX 1
-static inline const char *rt_pa_base_ptx(void) { return RT_CUDA_PAGED_ATTN_PTX; }
 static inline const char *rt_pa_dec_ptx(int vi) { return (vi >= 0 && vi < RT_PA_NVAR) ? RT_PA_DEC_PTX[vi] : NULL; }
 #else
 #define RT_PA_HAVE_PTX 0
-static inline const char *rt_pa_base_ptx(void) { return NULL; }
 static inline const char *rt_pa_dec_ptx(int vi) { (void)vi; return NULL; }
 #endif
 
@@ -271,19 +269,13 @@ static void rt_pa_ensure_err(int64_t rc, char *errcode, char *errbuf, size_t err
     (void)rt_pa_err(errcode, code, errbuf, errsz, kMsg[idx]);
 }
 
-static CUmodule rt_pa_load_mod(RtState *st, const char *ptx, bool jit, const char *const *names,
-                               CUfunction **dst, int nfns, char *errcode, char *errbuf, size_t errsz) {
-    if (!ptx) return NULL;
-    char jit_log[2048] = {0};
-    CUjit_option opts[2] = { 5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */ };
-    void *vals[2] = { jit_log, (void *)(uintptr_t)sizeof(jit_log) };
-    CUmodule mod = NULL;
-    CUresult r = st->cu.cuModuleLoadDataEx(&mod, ptx, jit ? 2u : 0u, jit ? opts : NULL, jit ? vals : NULL);
+static CUmodule rt_pa_bind_mod(RtState *st, CUmodule mod, CUresult r, const char *jit_log,
+                               const char *const *names, CUfunction **dst, int nfns,
+                               char *errcode, char *errbuf, size_t errsz) {
     if (r != CUDA_SUCCESS || !mod) {
-        jit_log[sizeof(jit_log) - 1] = '\0';
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) {
-            if (jit) snprintf(errbuf, errsz, "paged attn JIT failed: %d %.160s", r, jit_log);
+            if (jit_log) snprintf(errbuf, errsz, "paged attn JIT failed: %d %.160s", r, jit_log);
             else snprintf(errbuf, errsz, "cuModuleLoadDataEx(paged_attn) failed: %d", r);
         }
         return NULL;
@@ -292,8 +284,8 @@ static CUmodule rt_pa_load_mod(RtState *st, const char *ptx, bool jit, const cha
         if (st->cu.cuModuleGetFunction(dst[i], mod, names[i]) != CUDA_SUCCESS || !*dst[i]) {
             st->cu.cuModuleUnload(mod);
             (void)rt_pa_err(errcode, "ERR_CUDA", errbuf, errsz,
-                            jit ? "cuModuleGetFunction(paged attn decode) failed"
-                                : "cuModuleGetFunction(paged_attn) failed");
+                            jit_log ? "cuModuleGetFunction(paged attn decode) failed"
+                                    : "cuModuleGetFunction(paged_attn) failed");
             return NULL;
         }
     }
@@ -306,28 +298,29 @@ static RtPagedAttnState *rt_pa_ensure(RtState *st, char *errcode, char *errbuf, 
                  (st->cu.is_capturing ? 4 : 0) | (RT_PA_HAVE_PTX ? 8 : 0);
     int64_t gate = w10_pm_pa_ensure_gate(0, fl, 0);
     if (gate == 1) return pa;
-    if (gate < 0) {
-        rt_pa_ensure_err(gate, errcode, errbuf, errsz);
-        return NULL;
-    }
+    if (gate < 0) { rt_pa_ensure_err(gate, errcode, errbuf, errsz); return NULL; }
     if (!pa) {
-        pa = (RtPagedAttnState *)calloc(1, sizeof(*pa));
-        if (!pa) {
+        if (!(pa = (RtPagedAttnState *)calloc(1, sizeof(*pa)))) {
             (void)rt_pa_err(errcode, "ERR_OOM", errbuf, errsz, "paged attention state alloc failed");
             return NULL;
         }
         st->cu.paged_attn = pa;
     }
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
     static const char *const kNames[4] = {
         "alien_paged_kv_write", "alien_rope_paged_kv_write",
         "alien_paged_attn_reduce_f32", "alien_paged_attn_reduce_bf16",
     };
     CUfunction *dst[4] = { &pa->fn_kv_write, &pa->fn_rope_write, &pa->fn_reduce_f32, &pa->fn_reduce_bf16 };
-    CUmodule mod = rt_pa_load_mod(st, rt_pa_base_ptx(), false, kNames, dst, 4, errcode, errbuf, errsz);
-    if (!mod) return NULL;
+    CUmodule mod = NULL;
+    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_PAGED_ATTN_PTX, 0u, NULL, NULL);
+    if (!(mod = rt_pa_bind_mod(st, mod, r, NULL, kNames, dst, 4, errcode, errbuf, errsz))) return NULL;
     pa->base_mod = mod;
     pa->num_sms = rt_pa_query_sms(st);
     return pa;
+#else
+    return NULL;
+#endif
 }
 
 static CUfunction rt_pa_ensure_decode(RtState *st, RtPagedAttnState *pa, int bf16, int D, int GC,
@@ -338,16 +331,18 @@ static CUfunction rt_pa_ensure_decode(RtState *st, RtPagedAttnState *pa, int bf1
                  (st->cu.is_capturing ? 2 : 0) | (RT_PA_HAVE_PTX ? 4 : 0) | (ptx ? 8 : 0);
     int64_t gate = w10_pm_pa_ensure_gate(1, fl, vi);
     if (gate == 1) return pa->dec_fn[vi];
-    if (gate < 0) {
-        rt_pa_ensure_err(gate, errcode, errbuf, errsz);
-        return NULL;
-    }
-    char name[96];
+    if (gate < 0) { rt_pa_ensure_err(gate, errcode, errbuf, errsz); return NULL; }
+    if (!ptx) return NULL;
+    char name[96], jit_log[2048] = {0};
     rt_pa_kernel_name(name, sizeof(name), bf16, D, GC);
     const char *pname = name;
     CUfunction fn = NULL, *pfn = &fn;
-    CUmodule mod = rt_pa_load_mod(st, ptx, true, &pname, &pfn, 1, errcode, errbuf, errsz);
-    if (!mod) return NULL;
+    CUjit_option opts[2] = { 5, 6 }; /* CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */
+    void *vals[2] = { jit_log, (void *)(uintptr_t)sizeof(jit_log) };
+    CUmodule mod = NULL;
+    CUresult r = st->cu.cuModuleLoadDataEx(&mod, ptx, 2u, opts, vals);
+    jit_log[sizeof(jit_log) - 1] = '\0';
+    if (!(mod = rt_pa_bind_mod(st, mod, r, jit_log, &pname, &pfn, 1, errcode, errbuf, errsz))) return NULL;
     pa->dec_mod[vi] = mod;
     pa->dec_fn[vi] = fn;
     return fn;
