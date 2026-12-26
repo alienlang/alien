@@ -3,6 +3,8 @@
 (import sh :as sh)
 (import str :as s)
 (import probes.core)
+(import probes.p256 :as p256)
+(import probes.tls :as tls)
 (import verify_mutants :as vm)
 
 (struct ProbedReq (kind str) (owner str) (ref str) (sym str) (file str))
@@ -47,7 +49,20 @@
 (def- probes () -> (list Probe)
   (concat-probes
     (list
-      (core-probes))))
+      (core-probes)
+      (p256/probes-p256-field)
+      (p256/probes-p256-helpers)
+      (tls/probes-tlsquic-helpers)
+      (tls/probes-sansio))))
+
+;; Proof modules beyond `<Mod>Proof` that hold claims about an extraction, compiled as clean controls like the others.
+(def- extra-proof-mods () -> (list str) (list "TlsQuicHelpersExtractedProof"))
+
+;; Proof module with the claim of p: `<Mod>Proof`, except that the TLS/QUIC helper claims have a module of their own.
+(def- proof-mod ((p Probe)) -> str
+  (if (member (probe-id p) (mapcar probe-id (tls/probes-tlsquic-helpers)))
+    "TlsQuicHelpersExtractedProof"
+    (cat (probe-mod p) "Proof")))
 
 ;; A redundant addition changes the reduction steps of the proof, but is an identity on fixnums.
 (def- control () -> Probe
@@ -487,8 +502,8 @@
       "root-group|MlDsaNttExtracted|probed|make-hint|wave-f-live-semantic-mutant|mldsa-q\nroot-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|make-hint,use-hint"
       "probed symbol mismatch")
     (manifest-neg-case repo dir ps "root-as-out-of-scope"
-      "export-group|lib/crypto_p256.aln|extracted-root-pending|P256Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|p256-fe-add,p256-fe-sub,"
-      "export-group|lib/crypto_p256.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|bogus|p256-fe-add\nexport-group|lib/crypto_p256.aln|extracted-root-pending|P256Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|p256-fe-sub,"
+      "export-group|lib/crypto_mldsa_ntt.aln|extracted-root-pending|MlDsaNttExtracted:tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-exported-root-pending-follow-on-mutant|mldsa-q,use-hint"
+      "export-group|lib/crypto_mldsa_ntt.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|bogus|mldsa-q\nexport-group|lib/crypto_mldsa_ntt.aln|extracted-root-pending|MlDsaNttExtracted:tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-exported-root-pending-follow-on-mutant|use-hint"
       "marked out-of-scope")
     (manifest-neg-case repo dir ps "credit-compress-d-to-mlkem-q"
       "root-group|MlKemNttExtracted|probed|mlkem-q|wave-a-live-semantic-mutant|mlkem-q\nroot-group|MlKemNttExtracted|probed|compress-d|wave-a-live-semantic-mutant|compress-d"
@@ -589,7 +604,7 @@
 ;; can discard the target, however the discarded copy is wrapped. A bridge must also name a fault in its own statement
 ;; and share it with the goal, so a lemma about another function earns no credit. No term is normalized, so there is no
 ;; combinator list and no fuel.
-(def- lean-audit-helpers () -> str
+(def- lean-audit-helpers ((mod-proof str)) -> str
   (cat "section BindAudit\n"
        "open Lean Meta\n"
        "private partial def reaches (env : Environment) (lo : Nat) (root : Name -> Bool) (c : Name) :\n"
@@ -632,7 +647,7 @@
        "private def requireEntails (mod target goal : Name) (faults : Array Name) (bridge : Bool) : MetaM Unit := do\n"
        "  let env <- getEnv\n"
        "  let find (n : Name) : MetaM ConstantInfo := do\n"
-       "    let some ci := (env.find? n).or (env.find? (mkPrivateNameCore (mod.appendAfter \"Proof\") n))\n"
+       "    let some ci := (env.find? n).or (env.find? (mkPrivateNameCore `" mod-proof " n))\n"
        "      | throwError \"missing {n}\"\n"
        "    unless ci.levelParams.isEmpty do throwError \"universe-polymorphic {n}\"\n"
        "    return ci\n"
@@ -672,13 +687,13 @@
 ;; the frozen claim alone, and the claim's own proof from its bridge alone. `olean` is the compiled mutant extraction and
 ;; `decls` holds extra lemmas for controls.
 (def- binding-lean ((olean str) (decls str) (p Probe)) -> str
-  (let* ((mod (probe-mod p)) (mod-proof (cat mod "Proof")) (claim-q (cat mod-proof "." (probe-claim p)))
+  (let* ((mod (probe-mod p)) (mod-proof (proof-mod p)) (claim-q (cat mod-proof "." (probe-claim p)))
          (bridge (probe-bridge p)))
     (cat "import Lean\nimport " mod-proof "\nopen AlienPrelude " mod " " mod-proof "\n"
          "local instance : AValModel := { unmodelled := fun _ _ => .err \"unsupported\", isPid := fun _ => false, "
          "isUnmodelledTag := fun _ _ => false }\n" decls
          "theorem observed : (" (probe-clause p) ") := by\n  " (probe-bind p) "\n#print axioms observed\n"
-         (lean-audit-helpers)
+         (lean-audit-helpers mod-proof)
          "#eval show MetaM Unit from do\n"
          "  let faults <- faultsOf `" mod " \"" (s/replace-all (s/replace-all olean "\\" "\\\\") "\"" "\\\"") "\"\n"
          "  requireEntails `" mod " `" claim-q " `observed faults false\n"
@@ -821,7 +836,7 @@
 ;; A fresh snapshot must include exactly the reviewed set of output modules.
 (def- prepare ((dir str) (lean LeanRun) (base str) (mods (list str)) (probe-count i64)) -> bool (!io !fs !exec !actors !try)
   (let* ((deps (list "ChaChaGhashAesProofs" "Field25519Proofs" "MlKemProofs" "Poly1305Proofs" "Ed25519Proofs"))
-         (_ (require-ok (and (fx= (len mods) 14) (fx= probe-count 160)) "incomplete probe inventory"))
+         (_ (require-ok (and (fx= (len mods) 14) (fx= probe-count 206)) "incomplete probe inventory"))
          (_ (mapcar (lambda ((m str)) (clean dir m)) mods))
          (_ (check-jobs lean (list (job lean base base "AlienPrelude" "AlienPrelude" t)) nil))
          (_ (check-jobs lean (list (job lean base base "AlienTypedPrelude" "AlienTypedPrelude" t)) nil)))
@@ -863,7 +878,7 @@
 ;; Classify one mutant proof outcome: require error in claim span, or error in bridge span + verified dependency in claim proof body.
 (def- classify-kill ((p Probe) (r Outcome) (base str)) -> (values bool str) (!fs-ro !try)
   (let* ((id (probe-id p)) (claim (probe-claim p)) (bridge (probe-bridge p))
-         (file (cat base "/" (probe-mod p) "Proof.lean"))
+         (file (cat base "/" (proof-mod p) ".lean"))
          (lines (s/split-lines (read-file file)))
          (claim-span (vm/find-thm-col-span lines claim))
          (log (cat (at r 2) (at r 3))))
@@ -1119,7 +1134,8 @@
 
 ;; Schedule the expensive clean AES proof alongside its mutant; emit clean .oleans for witness-to-claim binding.
 (def- proof-results ((lean LeanRun) (base str) (mods (list str)) (jobs (list Job))) -> (list Outcome) (!io !fs-ro !exec !actors !try)
-  (let* ((controls (mapcar (lambda ((m str)) (job lean base base m (cat m "Proof") t)) mods))
+  (let* ((controls (mapcar (lambda ((m str)) (job lean base base m m t))
+                     (append (mapcar (lambda ((m str)) -> str (cat m "Proof")) mods) (extra-proof-mods))))
          (rs (sh/run-parallel (LeanRun-jobs lean) (cons (car controls) (append jobs (cdr controls)))))
          (_ (require-ok (fx= (len rs) (fx+ (len controls) (len jobs))) "incomplete proof run"))
          (_ (require-ok (successes (cons (car rs) (after-mutants (len jobs) (cdr rs))) nil) "clean proofs")))
@@ -1294,7 +1310,7 @@
                  (_ (check-jobs lean (mapcar (lambda ((p Probe)) (job lean base (cat dir "/" (probe-id p)) (probe-id p) (probe-mod p) t)) ps) nil))
                  (_ (observations dir base lean ps t))
                  (jobs (mapcar (lambda ((p Probe))
-                                 (let ((id (probe-id p)) (file (cat base "/" (probe-mod p) "Proof.lean")))
+                                 (let ((id (probe-id p)) (file (cat base "/" (proof-mod p) ".lean")))
                                    (vec id (list (LeanRun-bin lean) "-j1" "-DwarningAsError=true" "-R" base file)
                                      (list (cons "LEAN_PATH" (cat dir "/" id ":" base))) nil (lean-timeout)))) ps))
                  (rs (proof-results lean base mods jobs))

@@ -5165,10 +5165,10 @@ verify-crypto-mutants: build/alien-compiler build/alien build/alien-lean build/a
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/crypto/test-crypto-mutants.aln
 
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
-#   1. All 33 bench/verify/crypto/*.lean files + 2 shared preludes via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
+#   1. All 34 bench/verify/crypto/*.lean files + 2 shared preludes via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
 #      + 10 hand-edited provenance negatives and 11 live extraction drift checks (`check-{mldsa,p256,crypto,aes-poly,
 #      chacha-ghash,tls-quic,tls-sansio,noise,slhdsa,asn1-der,quic-ku}-extraction.aln --check`)
-#      + 160 live source mutation checks across all 14 extracted outputs (FAILS without lean).
+#      + 206 live source mutation checks across all 14 extracted outputs (FAILS without lean).
 #   2. `tests/run_pkg_test.aln crypto` (14 zero-cap compiles + crypto, scalar25519, ML-KEM, ML-DSA,
 #      HPKE/X-Wing, JWKS, P-256 fast path, crypto_safe, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and
 #      SHA-512 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
@@ -5505,7 +5505,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run build/alien-lean
 	LEAN=$(LEAN) build/alien-run --lib-dir lib tests/ml/pure_aln_gpu_sm90a_bridge_test.aln --require-lean
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
-# Note: verify-crypto already runs all 33 crypto Lean files plus 2 shared preludes + drift checks, so verify-crypto-lean is not repeated here,
+# Note: verify-crypto already runs all 34 crypto Lean files plus 2 shared preludes + drift checks, so verify-crypto-lean is not repeated here,
 # and verify-domains already runs every single-file domain gate (web-core, wave6, wave7, wave75, db, dw, browser, touch,
 # contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
 # file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports

@@ -69,21 +69,21 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 
 ## 3. Zero-Drift Lean 4.36.0 Extraction Proofs
 
-Across [`bench/verify/crypto/`](../bench/verify/crypto/), `AlienPrelude.lean` + `AlienTypedPrelude.lean` + **33** crypto Lean 4.36.0 files (**35** files / **1,652** public theorems total, including **1,256** crypto public theorems) prove **0 sorry**, **0 axiom**, **0 opaque**, **0 native_decide**, **0 macro**, `-DwarningAsError=true`, and 100% `#print axioms` auditing (`Init`/`Std` only, zero Mathlib):
+Across [`bench/verify/crypto/`](../bench/verify/crypto/), `AlienPrelude.lean` + `AlienTypedPrelude.lean` + **34** crypto Lean 4.36.0 files (**36** files / **1,682** public theorems total, including **1,286** crypto public theorems) prove **0 sorry**, **0 axiom**, **0 opaque**, **0 native_decide**, **0 macro**, `-DwarningAsError=true`, and 100% `#print axioms` auditing (`Init`/`Std` only, zero Mathlib):
 
-- **14 paired extraction proof modules (573 public theorems + 86 generated `AlienNative` typed-to-`AVal` bridge theorems across 11 of the 12 `--typed` extracted modules):** `Field25519` (72 theorems), `Scalar25519` (23), `MlKemNtt` (57), `MlDsaNtt` (92),
-  `P256` (53 incl. SafeGCD `divsteps_26_invariants`), `AesCt` (67), `Poly1305` (37), `ChaChaGhash` (55),
-  `TlsQuicKeySchedule` (33), `QuicKeyUpdate` (4: RFC 9001 s6.2 `sku-can-initiate-phase-ok`), `TlsSansIo` (32: RFC 8446 HRR/mTLS/record/suite guards + QUIC RFC 9001
+- **15 extraction proof modules over 14 extractions (603 public theorems + 86 generated `AlienNative` typed-to-`AVal` bridge theorems across 11 of the 12 `--typed` extracted modules):** `Field25519` (72 theorems), `Scalar25519` (23), `MlKemNtt` (57), `MlDsaNtt` (92),
+  `P256` (70 incl. SafeGCD `divsteps_26_invariants`), `AesCt` (67), `Poly1305` (37), `ChaChaGhash` (55),
+  `TlsQuicKeySchedule` (33), `TlsQuicHelpers` (13), `QuicKeyUpdate` (4: RFC 9001 s6.2 `sku-can-initiate-phase-ok`), `TlsSansIo` (32: RFC 8446 HRR/mTLS/record/suite guards + QUIC RFC 9001
   `bswap32` involution/injectivity), `Noise` (28: Noise rev 34 64-bit `inc_nonce_pair`
   monotonicity/exhaustion, `bswap32` involution and 64-bit AESGCM word-pair injectivity, XX/IK/NK wire
   overheads), `SlhDsa` (11: FIPS 205 exact Table 2 parameter sets, ADRS tags, Section 10.2.2
   pre-hash guards, split-64 `TreeIdx` div/mod + `AlienNative` bridges, `bswap32_fx`, message ceilings,
   and CT 4-lane bit-packers; 11/11 live-mutant-bound), and `Asn1Der` (9: live `lib/asn1.aln` DER
   INTEGER canonical uniqueness & BIT STRING pad checks; 3/3 roots live-mutant-bound).
-- **Zero silent drift:** `make verify-crypto-lean` runs all 35 proof files (33 crypto files + 2 shared preludes) in parallel (`sh/run-parallel`), runs **11/11** live extraction drift checks (`check-*-extraction.aln --check`), runs **10/10** negative tamper checks confirming that hand-editing a single literal in an extracted Lean bridge fails the gate, and kills **160/160** live semantic mutants across all 14 outputs.
+- **Zero silent drift:** `make verify-crypto-lean` runs all 36 proof files (34 crypto files + 2 shared preludes) in parallel (`sh/run-parallel`), runs **11/11** live extraction drift checks (`check-*-extraction.aln --check`), runs **10/10** negative tamper checks confirming that hand-editing a single literal in an extracted Lean bridge fails the gate, and kills **206/206** live semantic mutants across all 14 outputs.
 
 ```bash
-# Run all 35 Lean 4.36.0 proof files (33 crypto + 2 preludes) in parallel + drift checks + tamper rejections + 160/160 live mutants:
+# Run all 36 Lean 4.36.0 proof files (34 crypto + 2 preludes) in parallel + drift checks + tamper rejections + 206/206 live mutants:
 VERIFY_JOBS=16 make verify-crypto-lean
 ```
 
@@ -147,7 +147,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```bash
 # Run all 8 verification steps (0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 VERIFY_JOBS=16 make verify-crypto
-# Verifies 35 Lean 4.36.0 files / 1,652 public theorems (1,256 crypto public), 11 OpenSSL/reference diff drivers, 3,926 CT-taint + 864 CT-leaf checks,
+# Verifies 36 Lean 4.36.0 files / 1,682 public theorems (1,286 crypto public), 11 OpenSSL/reference diff drivers, 3,926 CT-taint + 864 CT-leaf checks,
 # 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity (26 pins), and 39 pure --caps none modules (0 skips).
 ```
 
