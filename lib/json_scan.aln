@@ -1,8 +1,8 @@
 ;;; Internal byte scanner shared by the JSON, JSON-RPC, and SSE codecs.
 
 (module json_scan
-  (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p strbuf-push-json-f64!
-          json-valid-p swar8-u64 swar8-hit swar8-eq swar8-range)
+  (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p strbuf-push-json-f64! push-json-f64!
+          json-valid-p swar8-u64 swar8-hit swar8-eq swar8-range swar-bad-u64 swar-bad-u32)
 
   ;; Replicates byte c (0..255) across all 8 lanes of a u64 using fixnum immediates (zero BigInt boxing).
   (defmacro swar8-u64 (c)
@@ -32,19 +32,28 @@
   ;; High-bit broadcast constant 0x8080808080808080 for 8-byte/16-byte u64 ASCII SWAR scans.
   (defmacro swar8-msb () (* 128 72340172838076673))
 
-  ;; Sequential untagged u64 8-byte JSON special detector: zero iff every byte is in [32..127] and not '"' or '\\';
-  ;; when non-zero, the lowest set bit is the exact first special byte (borrows can set higher lanes).
+  ;; Carry-free lane-exact 4-byte u32 JSON special detector: bit 7 of lane k is 1 iff byte k is < 32, >= 128, '"', or '\\'.
+  ;; Note: Alien fxor = bitwise OR (fxxor = bitwise XOR), so (fxor sb--w ...) sets bit 7 on every byte >= 0x80.
+  (defmacro swar-bad-u32 (w)
+    `(let* ((sb--w ,w) (sb--lo (fxand sb--w 2139062143))
+            (sb--ok (fxand (fx+ sb--lo 1616928864)
+                      (fxand (fx+ (fxxor sb--lo 572662306) 2139062143)
+                             (fx+ (fxxor sb--lo 1549556828) 2139062143)))))
+       (fxand (fxor sb--w (fxxor sb--ok 2155905152)) 2155905152)))
+
+  ;; Carry-free lane-exact 8-byte u64 JSON special detector: bit 7 of lane k is 1 iff byte k is < 32, >= 128, '"', or '\\'.
+  ;; Max lane sum is 0x7f + 0x7f = 0xfe < 0x100, so zero carries or borrows cross between adjacent lanes on all 2^64 inputs.
   (defmacro swar-bad-u64 (w)
-    (let ((c20 (* 32 72340172838076673))
+    (let ((c7f (* 127 72340172838076673))
+          (c60 (* 96 72340172838076673))
           (c22 (* 34 72340172838076673))
           (c5c (* 92 72340172838076673))
-          (c01 72340172838076673)
           (c80 (* 128 72340172838076673)))
-      `(let* ((su--w ,w)
-              (su--a (u64-or su--w (u64- su--w ,c20)))
-              (su--b (u64-or su--a (u64- (u64-xor su--w ,c22) ,c01)))
-              (su--c (u64-or su--b (u64- (u64-xor su--w ,c5c) ,c01))))
-         (u64-and su--c ,c80))))
+      `(let* ((su--w ,w) (su--lo (u64-and su--w ,c7f))
+              (su--ok (u64-and (u64+ su--lo ,c60)
+                        (u64-and (u64+ (u64-xor su--lo ,c22) ,c7f)
+                                 (u64+ (u64-xor su--lo ,c5c) ,c7f)))))
+         (u64-and (u64-or su--w (u64-not su--ok)) ,c80))))
 
   ;; Validates one non-ASCII RFC 3629 scalar at s[i..hi) given preloaded lead byte b (precondition: 0 <= i < hi <= len(s)).
   ;; Returns 2..4 on a valid sequence, or 0 on an invalid/truncated lead or continuation byte.
@@ -103,8 +112,8 @@
                ((fx< (byte s stop) 128) stop)
                (t (scan-plain-full s stop sn)))))))))
 
-  ;; Strictly bounded loop for scan-plain on sub-slices s[i..hi) where hi < len(s): uses hardware SIMD only on exact
-  ;; 16-byte-multiple spans >=32B [i..hi16) <= hi and inline 16B/8B u64 SWAR/scalar for <32B tails, never reading >= hi.
+  ;; Strictly bounded loop for scan-plain on sub-slices s[i..hi) where hi < len(s): uses hardware SIMD on exact
+  ;; 16-byte-multiple spans >=32B [i..hi16) <= hi and carry-free 8B u64 SWAR/scalar for <32B tails, never reading >= hi.
   (def- scan-plain-slice ((s str) (i i64) (hi i64)) -> i64
     (if (fx>= i hi)
       hi
@@ -121,15 +130,6 @@
                ((fx>= stop hi16) (if (fx>= hi16 hi) hi (scan-plain-slice s hi16 hi)))
                ((fx< (byte s stop) 128) stop)
                (t (scan-plain-slice s stop hi)))))
-          ((fx<= (fx+ i 16) hi)
-           (let* ((m0 (swar-bad-u64 (bytes-u64-at s i)))
-                  (m1 (swar-bad-u64 (bytes-u64-at s (fx+ i 8)))))
-             (if (u64= (u64-or m0 m1) 0)
-               (scan-plain-slice s (fx+ i 16) hi)
-               (let ((j (if (not (u64= m0 0))
-                          (fx+ i (fxshr (i64-ctz m0) 3))
-                          (fx+ (fx+ i 8) (fxshr (i64-ctz m1) 3)))))
-                 (if (fx< (byte s j) 128) j (scan-plain-slice s j hi))))))
           ((fx<= (fx+ i 8) hi)
            (let ((m0 (swar-bad-u64 (bytes-u64-at s i))))
              (if (u64= m0 0)
@@ -148,7 +148,7 @@
         ((fx= hi sn) (scan-plain-full s i sn))
         (t (scan-plain-slice s i hi)))))
 
-  ;; Bounded 16-byte/8-byte u64 SWAR UTF-8 validator for strict sub-slices s[i..hi) where hi < len(s).
+  ;; Bounded 8-byte u64 SWAR UTF-8 validator for strict sub-slices s[i..hi) where hi < len(s).
   (def- scan-utf8-slice ((s str) (i i64) (hi i64)) -> i64
     (if (fx>= i hi)
       hi
@@ -157,18 +157,6 @@
           ((fx>= b 128)
            (let ((k (utf8-step s i hi b)))
              (if (fx= k 0) i (scan-utf8-slice s (fx+ i k) hi))))
-          ((fx<= (fx+ i 16) hi)
-           (let* ((w0 (bytes-u64-at s i))
-                  (w1 (bytes-u64-at s (fx+ i 8)))
-                  (msb (swar8-msb)))
-             (if (u64= (u64-and (u64-or w0 w1) msb) 0)
-               (scan-utf8-slice s (fx+ i 16) hi)
-               (let ((m0 (u64-and w0 msb)))
-                 (scan-utf8-slice s
-                   (if (not (u64= m0 0))
-                     (fx+ i (fxshr (i64-ctz m0) 3))
-                     (fx+ (fx+ i 8) (fxshr (i64-ctz (u64-and w1 msb)) 3)))
-                   hi)))))
           ((fx<= (fx+ i 8) hi)
            (let ((m0 (u64-and (bytes-u64-at s i) (swar8-msb))))
              (if (u64= m0 0)
@@ -176,8 +164,8 @@
                (scan-utf8-slice s (fx+ i (fxshr (i64-ctz m0) 3)) hi))))
           (t (scan-utf8-slice s (fx+ i 1) hi))))))
 
-  ;; Whole-suffix UTF-8 validator for s[i..sn): handles consecutive non-ASCII inline, skips <=16B ASCII gaps via
-  ;; zero-call u64 SWAR, and jumps across >=16B ASCII runs via hardware AVX2/SSE2/NEON bytes-find-non-ascii.
+  ;; Whole-suffix UTF-8 validator for s[i..sn): handles consecutive non-ASCII inline, skips 8B ASCII via u64 SWAR,
+  ;; and jumps across >=8B ASCII runs via hardware AVX2/SSE2/NEON bytes-find-non-ascii.
   (def- scan-utf8-full ((s str) (i i64) (sn i64)) -> i64
     (if (fx>= i sn)
       sn
@@ -186,19 +174,12 @@
           ((fx>= b 128)
            (let ((k (utf8-step s i sn b)))
              (if (fx= k 0) i (scan-utf8-full s (fx+ i k) sn))))
-          ((fx<= (fx+ i 16) sn)
-           (let* ((w0 (bytes-u64-at s i))
-                  (w1 (bytes-u64-at s (fx+ i 8)))
-                  (msb (swar8-msb)))
-             (if (u64= (u64-and (u64-or w0 w1) msb) 0)
-               (let ((p (bytes-find-non-ascii s (fx+ i 16))))
+          ((fx<= (fx+ i 8) sn)
+           (let ((m0 (u64-and (bytes-u64-at s i) (swar8-msb))))
+             (if (u64= m0 0)
+               (let ((p (bytes-find-non-ascii s (fx+ i 8))))
                  (if (fx>= p sn) sn (scan-utf8-full s p sn)))
-               (let ((m0 (u64-and w0 msb)))
-                 (scan-utf8-full s
-                   (if (not (u64= m0 0))
-                     (fx+ i (fxshr (i64-ctz m0) 3))
-                     (fx+ (fx+ i 8) (fxshr (i64-ctz (u64-and w1 msb)) 3)))
-                   sn)))))
+               (scan-utf8-full s (fx+ i (fxshr (i64-ctz m0) 3)) sn))))
           (t (scan-utf8-slice s (fx+ i 1) sn))))))
 
   ;; Finds the first byte index in s[i..n) that does not start a valid RFC 3629 UTF-8 sequence, or n if valid.
@@ -216,15 +197,10 @@
     (cond
       ((fx< (len s) 0) (valid-utf8-range-impl s i end))
       ((or (fx< i 0) (fx> i end) (fx> end (len s))) nil)
-      (t
-       (or (case (fx- end i)
-             (0 t)
-             (1 (fx< (byte s i) 128))
-             (2 (fx< (fxor (byte s i) (byte s (fx+ i 1))) 128))
-             (3 (fx< (fxor (fxor (byte s i) (byte s (fx+ i 1))) (byte s (fx+ i 2))) 128))
-             (4 (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
-             (else nil))
-           (fx= (scan-utf8 s i end) end)))))
+      ((fx= i end) t)
+      ((and (fx= (fx- end i) 1) (fx< (byte s i) 128)) t)
+      ((and (fx= (fx- end i) 4) (fx= (fxand (bytes-u32-at s i) 2155905152) 0)) t)
+      (t (fx= (scan-utf8 s i end) end))))
 
   ;; Fast path for short ASCII fields, rejecting negative, reversed, wrapped, or out-of-bounds spans without raising.
   (def valid-utf8-range-p ((s str) (i i64) (end i64)) -> bool
@@ -235,38 +211,54 @@
     (let ((n (len s)))
       (if (fx< n 16) (valid-utf8-range-impl s 0 n) (fx= (scan-utf8-full s 0 n) n))))
 
-  ;; Emits fractional digits of r using descending power-of-10 divisor dv, stopping once remainder hits 0.
-  (def- push-frac6! ((out !strbuf) (r i64) (dv i64)) -> !strbuf
-    (let* ((d (fx/ r dv)) (rem (fx- r (fx* d dv)))
-           ((o1 !strbuf) (strbuf-push-byte! out (fx+ 48 d))))
-      (if (or (fx= rem 0) (fx= dv 1)) o1 (push-frac6! o1 rem (fx/ dv 10)))))
+  ;; Emits '.' followed by 1..6 trimmed fractional digits of r in 1..999999 with 0 idiv (1-push u56 for 6d).
+  (def- push-frac6! ((out !strbuf) (r i64)) -> !strbuf
+    (let* ((hi (fxshr (fx* r 274877907) 38)) (lo (fx- r (fx* hi 1000)))
+           (d0 (fxshr (fx* hi 656) 16)) (h2 (fx- hi (fx* d0 100)))
+           (d1 (fxshr (fx* h2 205) 11)) (d2 (fx- h2 (fx* d1 10)))
+           (d3 (fxshr (fx* lo 656) 16)) (l2 (fx- lo (fx* d3 100)))
+           (d4 (fxshr (fx* l2 205) 11)) (d5 (fx- l2 (fx* d4 10)))
+           (w4 (fxor 808464430 (fxor (fxshl d0 8) (fxor (fxshl d1 16) (fxshl d2 24))))))
+      (cond
+        ((not (fx= d5 0))
+         (strbuf-push-u56! out (fxor w4 (fxshl (fxor 3158064 (fxor d3 (fxor (fxshl d4 8) (fxshl d5 16)))) 32))))
+        ((or (not (fx= d4 0)) (not (fx= d3 0)) (not (fx= d2 0)))
+         (let (((o1 !strbuf) (strbuf-push-u32! out w4)))
+           (cond
+             ((not (fx= d4 0)) (strbuf-push-u16! o1 (fxor 12336 (fxor d3 (fxshl d4 8)))))
+             ((not (fx= d3 0)) (strbuf-push-byte! o1 (fx+ 48 d3)))
+             (t o1))))
+        (t
+         (let (((o1 !strbuf) (strbuf-push-u16! out (fxand w4 65535))))
+           (if (fx= d1 0) o1 (strbuf-push-byte! o1 (fx+ 48 d1))))))))
 
-  ;; Zero-allocation exact fixed-point f64 JSON emitter for 1..2-decimal values in [0.01,1e6) and 1..6-decimal values
-  ;; in [0.01,1000); uses exact reciprocal multiplies (0 hardware idiv) and verifies exact binary64 roundtrip.
-  (def strbuf-push-json-f64! ((x f64) (out !strbuf)) -> !strbuf
-    (if (not (and (f64= x x) (f64= (f64- x x) 0.0)))
-      (strbuf-push-u32! out 1819047278)
-      (let* ((neg (f64< x 0.0))
-             (ax (if neg (f64- 0.0 x) x)))
-        (if (and (not (f64< ax 0.01)) (f64< ax 1000000.0))
-          (let ((c2 (f64->int (f64+ (f64* ax 100.0) 0.5))))
-            (cond
-              ((and (fx> c2 0) (f64= (f64/ (f64 c2) 100.0) ax))
+  ;; Param-0 !strbuf exact fixed-point f64 JSON emitter (non-acyclic 1 copy, __pwf-enabled, pre-filtered divsd, 0 idiv).
+  (def push-json-f64! ((out !strbuf) (x f64)) -> !strbuf
+    (cond
+      ((fx< (strbuf-len out) 0) (push-json-f64! out x))
+      ((not (f64= (f64- x x) 0.0)) (strbuf-push-u32! out 1819047278))
+      (t
+       (let* ((neg (f64< x 0.0))
+              (ax (if neg (f64- 0.0 x) x)))
+         (if (and (not (f64< ax 0.01)) (f64< ax 1000000.0))
+           (let* ((t2 (f64* ax 100.0)) (c2 (f64->int (f64+ t2 0.5))) (f2 (f64 c2)) (df2 (f64- t2 f2)))
+             (if (and (fx> c2 0) (f64< (f64* df2 df2) 1.0e-10) (f64= (f64/ f2 100.0) ax))
                (let* ((q (fxshr (fx* c2 343597384) 35)) (r (fx- c2 (fx* q 100)))
-                      ((o1 !strbuf) (strbuf-push-i64! (if neg (strbuf-push-byte! out 45) out) q)))
-                 (if (fx= r 0) (strbuf-push-u16! o1 12334)
-                   (let* ((d0 (fxshr (fx* r 205) 11)) (d1 (fx- r (fx* d0 10))))
-                     (if (fx= d1 0) (strbuf-push-u16! o1 (fxor 46 (fxshl (fx+ 48 d0) 8)))
-                       (strbuf-push-byte! (strbuf-push-u16! o1 (fxor 46 (fxshl (fx+ 48 d0) 8))) (fx+ 48 d1)))))))
-              ((f64< ax 1000.0)
-               (let ((c6 (f64->int (f64+ (f64* ax 1000000.0) 0.5))))
-                 (if (and (fx>= c6 10000) (f64= (f64/ (f64 c6) 1000000.0) ax))
+                      (d0 (fxshr (fx* r 205) 11)) (d1 (fx- r (fx* d0 10)))
+                      ((o1 !strbuf) (strbuf-push-i64! (if neg (strbuf-push-byte! out 45) out) q))
+                      ((o2 !strbuf) (strbuf-push-u16! o1 (fxor 46 (fxshl (fx+ 48 d0) 8)))))
+                 (if (fx= d1 0) o2 (strbuf-push-byte! o2 (fx+ 48 d1))))
+               (let* ((t6 (f64* ax 1000000.0)) (c6 (f64->int (f64+ t6 0.5))) (f6 (f64 c6)) (df6 (f64- t6 f6)))
+                 (if (and (f64< ax 1000.0) (fx>= c6 10000) (f64< (f64* df6 df6) 1.0e-10) (f64= (f64/ f6 1000000.0) ax))
                    (let* ((q (fxshr (fx* c6 1125899907) 50)) (r (fx- c6 (fx* q 1000000)))
                           ((o1 !strbuf) (strbuf-push-i64! (if neg (strbuf-push-byte! out 45) out) q)))
-                     (if (fx= r 0) (strbuf-push-u16! o1 12334) (push-frac6! (strbuf-push-byte! o1 46) r 100000)))
-                   (strbuf-push-str! out (f64->str x)))))
-              (t (strbuf-push-str! out (f64->str x)))))
-          (strbuf-push-str! out (f64->str x))))))
+                     (if (fx= r 0) (strbuf-push-u16! o1 12334) (push-frac6! o1 r)))
+                   (strbuf-push-str! out (f64->str x))))))
+           (strbuf-push-str! out (f64->str x)))))))
+
+  ;; Zero-allocation exact fixed-point f64 JSON emitter (public (x, out) argument order wrapper over push-json-f64!).
+  (def strbuf-push-json-f64! ((x f64) (out !strbuf)) -> !strbuf
+    (push-json-f64! out x))
 
   ;; Skip RFC 8259 whitespace (0x20, 0x09, 0x0A, 0x0D) starting at i.
   (def- jv-ws ((s str) (i i64) (n i64)) -> i64

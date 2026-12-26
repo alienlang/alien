@@ -10,6 +10,8 @@
 ;;; Run with --caps io,try: xa-try observes the raised errors and sys-time-ns times M1.
 
 (import json :as json)
+(import json_scan :as scan)
+(import jtools.jsonl :as jsonl)
 (import sjson :as sjson)
 (import str :as s)
 
@@ -314,6 +316,146 @@
       (assert-equal "sjson accepts [1234.5]" t (and (eq (car r1234) 'ok) (equal (at (cdr r1234) 0) 1234.5)))
       (assert-equal "sjson accepts [1.2e3]" t (and (eq (car r12e) 'ok) (equal (at (cdr r12e) 0) 1200.0))))))
 
+;; Independent scalar oracle for JSON special byte (< 32, >= 128, '"', or '\\').
+(def- swar-bad-scalar ((b i64)) -> i64
+  (if (or (fx< b 32) (fx>= b 128) (fx= b 34) (fx= b 92)) 128 0))
+
+;; Verifies carry-free swar-bad-u32 and swar-bad-u64 across all 65,536 adjacent byte pairs (b0 in 0..255, b1 in 0..255).
+(def- test-swar-pairs-inner ((b0 i64) (m0 i64) (b1 i64)) -> bool
+  (if (fx>= b1 256)
+    t
+    (let* ((m1 (swar-bad-scalar b1))
+           (w32 (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b0 16) (fxshl b1 24)))))
+           (exp32 (fxor m0 (fxor (fxshl m1 8) (fxor (fxshl m0 16) (fxshl m1 24)))))
+           (got32 (scan/swar-bad-u32 w32))
+           (w64 (u64-or (u64-or b0 (u64-shl b1 8))
+                  (u64-or (u64-or (u64-shl b0 16) (u64-shl b1 24))
+                    (u64-or (u64-or (u64-shl b1 32) (u64-shl b0 40))
+                      (u64-or (u64-shl 32 48) (u64-shl 255 56))))))
+           (exp64 (u64-or (u64-or m0 (u64-shl m1 8))
+                    (u64-or (u64-or (u64-shl m0 16) (u64-shl m1 24))
+                      (u64-or (u64-or (u64-shl m1 32) (u64-shl m0 40))
+                        (u64-shl 128 56)))))
+           (got64 (scan/swar-bad-u64 w64)))
+      (if (and (fx= got32 exp32) (u64= got64 exp64))
+        (test-swar-pairs-inner b0 m0 (fx+ b1 1))
+        (error (cat "SWAR mismatch at b0=" (str b0) " b1=" (str b1)))))))
+
+;; Outer loop over b0 in 0..255 for exhaustive 65,536-pair carry-free SWAR oracle check.
+(def- test-swar-pairs-outer ((b0 i64)) -> bool
+  (if (fx>= b0 256)
+    t
+    (progn
+      (test-swar-pairs-inner b0 (swar-bad-scalar b0) 0)
+      (test-swar-pairs-outer (fx+ b0 1)))))
+
+;; Builds a wide n-element JSON array of objects (strictly tail-recursive for Wasm32 --wasm-no-tail-call safety).
+(def- build-wide-arr ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (build-wide-arr
+      (strbuf-push-str! sb (cat (if (fx= i 0) "[" ",") "{\"a\":" (str i) ",\"b\":\"" (str (fxmod i 97)) "\"}"))
+      (fx+ i 1) n)))
+
+;; Builds a wide n-key JSON object (strictly tail-recursive for Wasm32 --wasm-no-tail-call safety).
+(def- build-wide-obj ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 125))
+    (build-wide-obj
+      (strbuf-push-str! sb (cat (if (fx= i 0) "{" ",") "\"k" (str i) "\":" (str i)))
+      (fx+ i 1) n)))
+
+;; Verifies all n keys "k0".."k{n-1}" in parsed map m equal their integer index (strictly tail-recursive).
+(def- verify-wide-obj ((m any) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((equal (get m (cat "k" (str i))) i) (verify-wide-obj m (fx+ i 1) n))
+    (t (error (cat "wide-obj value mismatch at k" (str i))))))
+
+;; Mirrors json.aln swar-4d-ok? formula directly (Alien fxor = bitwise OR, fxxor = XOR).
+(def- check-swar-4d-ok ((w i64)) -> bool
+  (fx= (fxand (fxor w (fxor (fx- w 808464432) (fx+ w 1179010630))) 2155905152) 0))
+
+;; Verifies Wave-7R carry-free SWAR 65,536-pair oracle, float/int parsing & formatting, map-of-maps shapes,
+;; 5k wide containers (full reparse), JSONL >=24 KiB flat-shape fast path, and M1/M2/M3 regressions.
+(def- test-wave7r-regressions () (!io !try)
+  (progn
+    (assert-equal "SWAR 65,536-pair carry-free oracle" t (test-swar-pairs-outer 0))
+    ;; Explicit H1/H2 non-ASCII bit-7 SWAR checks (Alien fxor = bitwise OR, fxxor = XOR).
+    (assert-equal "swar-bad-u32 0x80808080 != 0" t (not (fx= (scan/swar-bad-u32 2155905152) 0)))
+    (assert-equal "swar-bad-u32 0x80808080 exact" 2155905152 (scan/swar-bad-u32 2155905152))
+    (assert-equal "swar-4d-ok? 0x30303080 == nil" nil (check-swar-4d-ok 808464512))
+    (assert-equal "swar-4d-ok? 0x80303030 == nil" nil (check-swar-4d-ok 2150641712))
+    (assert-equal "swar-4d-ok? 0x30303030 == t" t (check-swar-4d-ok 808464432))
+    (assert-equal "parse rejects 1000\\x80" nil (car (json/parse (cat "1000" (bytes-byte 128)))))
+    (assert-equal "parse rejects 1\\x80000" nil (car (json/parse (cat "1" (bytes-byte 128) "000"))))
+    ;; Float & negative integer fast-path boundaries (1..6 frac digits, 0.875, -0.0, NaN/Inf, negative 1..10d ints).
+    (let* ((fdoc "[0.0,0.01,0.5,0.875,1.25,12.3456,248.2,491.22,7855.09,999.999999,999999.99,-16.076121,26.484293,-122.419456,-1,-42,-1048576,-1767225600]")
+           (fp (json/parse fdoc))
+           (neg0-p (json/parse "-0.0"))
+           (neg0-s (json/stringify (cdr neg0-p)))
+           (neg0-rt (json/parse neg0-s)))
+      (assert-equal "float/int fast paths parse ok" t (car fp))
+      (assert-equal "float/int fast paths roundtrip" fdoc (json/stringify (cdr fp)))
+      (assert-equal "-0.0 parse ok" t (car neg0-p))
+      (assert-equal "-0.0 stringify exact" "-0.0" neg0-s)
+      (assert-equal "-0.0 roundtrip sign bit preserved" t
+                    (and (car neg0-rt) (not (= (f64->bits (cdr neg0-rt)) (f64->bits 0.0)))))
+      (assert-equal "non-finite f64 -> null" "null" (json/stringify (f64/ 0.0 0.0)))
+      (assert-equal "+Inf f64 -> null" "null" (json/stringify (f64/ 1.0 0.0)))
+      (assert-equal "-Inf f64 -> null" "null" (json/stringify (f64/ -1.0 0.0))))
+    ;; Opus M1: map-of-maps sibling shape (homogeneous, mismatched same-len maps, and columns/errors/rows envelope).
+    (let* ((hom "{\"e0\":{\"a\":1,\"b\":\"x\"},\"e1\":{\"a\":2,\"b\":\"y\"},\"e2\":{\"a\":3,\"b\":\"z\"},\"e3\":{\"a\":4,\"b\":\"w\"}}")
+           (het "{\"e0\":{\"a\":1,\"b\":\"x\"},\"e1\":{\"a\":2,\"b\":\"y\"},\"e2\":{\"a\":3,\"c\":\"z\"},\"e3\":{\"a\":4,\"b\":\"w\"}}")
+           (mis "{\"e0\":{\"a\":1,\"b\":\"x\"},\"e1\":{\"c\":2,\"d\":\"y\"},\"e2\":{\"e\":3,\"f\":\"z\"},\"e3\":{\"g\":4,\"h\":\"w\"}}")
+           (env "{\"columns\":[\"a\"],\"errors\":[\"x\"],\"rows\":[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"},{\"a\":3,\"b\":\"z\"}],\"total\":5}")
+           (ph (json/parse hom))
+           (pt (json/parse het))
+           (pm (json/parse mis))
+           (pe (json/parse env)))
+      (assert-equal "map-of-maps hom roundtrip" hom (json/stringify (cdr ph)))
+      (assert-equal "map-of-maps het fallback roundtrip" het (json/stringify (cdr pt)))
+      (assert-equal "map-of-maps mismatched first-two roundtrip" mis (json/stringify (cdr pm)))
+      (assert-equal "columns/errors/rows envelope roundtrip" env (json/stringify (cdr pe))))
+    ;; Opus M2: write-deep-vm non-empty root map at start-depth >= 12 (depth 12 and 112, plus depth 128 error).
+    (assert-equal "try-stringify-at-depth root map depth=12"
+                  (cons t "{\"a\":1,\"b\":\"hi\"}")
+                  (json/try-stringify-at-depth (map "a" 1 "b" "hi") 12))
+    (assert-equal "try-stringify-at-depth root map depth=112"
+                  (cons t "{\"a\":[1,2],\"b\":{\"k\":3}}")
+                  (json/try-stringify-at-depth (map "a" (vec 1 2) "b" (map "k" 3)) 112))
+    (assert-equal "try-stringify-at-depth root map depth=128 err"
+                  (depth-result)
+                  (json/try-stringify-at-depth (map "a" 1) 128))
+    ;; GPT M3: try-stringify-at-depth with negative start-depth (-3, -1) clamps to 0 and never hangs.
+    (assert-equal "try-stringify-at-depth depth=-3 scalar vec"
+                  (cons t "[1,2]")
+                  (json/try-stringify-at-depth (vec 1 2) -3))
+    (assert-equal "try-stringify-at-depth depth=-1 map"
+                  (cons t "{\"a\":1,\"b\":2}")
+                  (json/try-stringify-at-depth (map "a" 1 "b" 2) -1))
+    ;; Opus C1: >= 24 KiB JSONL fixture exercising FastShape activation at offset >= 8192 with flat 4-slot shape layout.
+    (let* ((jline "{\"a\":1,\"b\":\"hello\",\"c\":{\"k\":\"v\",\"n\":42}}\n")
+           (jdoc (s/repeat jline 650))
+           (jr (jsonl/filter-encode-lines jdoc (lambda (_v _ln) t))))
+      (assert-equal "jsonl >=24KiB len" t (fx>= (len jdoc) 24576))
+      (assert-equal "jsonl >=24KiB filter-encode-lines ok" t (car jr))
+      (assert-equal "jsonl >=24KiB filter-encode-lines exact" jdoc (cdr jr)))
+    ;; Wide 5,000-element array and 5,000-key object roundtrip + full reparse check (O(1) call stack).
+    (let* ((wa (build-wide-arr (strbuf-new 65536) 0 5000))
+           (wpa (json/parse wa))
+           (wsa (json/stringify (cdr wpa)))
+           (wo (build-wide-obj (strbuf-new 65536) 0 5000))
+           (wpo (json/parse wo))
+           (wso (json/stringify (cdr wpo)))
+           (wpo2 (json/parse wso)))
+      (assert-equal "wide 5000-elem array parse" t (and (car wpa) (fx= (len (cdr wpa)) 5000)))
+      (assert-equal "wide 5000-elem array roundtrip" wa wsa)
+      (assert-equal "wide 5000-key object parse" t (and (car wpo) (fx= (len (cdr wpo)) 5000)))
+      (assert-equal "wide 5000-key object roundtrip len" (len wo) (len wso))
+      (assert-equal "wide 5000-key object reparse ok + count" t (and (car wpo2) (fx= (len (cdr wpo2)) 5000)))
+      (assert-equal "wide 5000-key object reparse all keys/vals" t (verify-wide-obj (cdr wpo2) 0 5000)))))
+
 ;; Runs every regression and returns the success marker.
 (def main () (!io !try)
   (progn
@@ -323,4 +465,5 @@
     (test-parse-capped)
     (test-rfc8259-edges)
     (test-swar-u64-paths)
+    (test-wave7r-regressions)
     "ALL_TESTS_PASSED"))
