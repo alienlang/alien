@@ -1,0 +1,386 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/lib_objects/c_main_env_test.aln -- C-hosted executables see the current process environment.
+;;;   The C `main` of a Linux object (`--link-exe`, `--out-obj`) recorded argc and argv but left `rt_cli_envp` 0, so
+;;;   `sys-exec` and `proc-spawn` children started with an empty environment and runtime settings such as
+;;;   `ALIEN_MAX_HEAP` were ignored, while the static ELF `_start` recorded all three. The same programs must behave
+;;;   alike as a static ELF and behind a C `main`, on x86-64 and AArch64. A C host may also change its environment
+;;;   before or during `main`, or call `main` with no argv: children must follow libc `environ`, and CPU feature probes
+;;;   must not depend on it. An `extern-c` function named `environ` is a separate symbol: it must still be linked from
+;;;   an archive, in libraries too, and a separately linked C object defining `environ` must never collide with the
+;;;   runtime's `__environ` import even when the Alien source does not declare `environ` (across PIE, non-PIE, static
+;;;   PIE, and static non-PIE links). On Android (`x86-64-linux-android`, `aarch64-linux-android`), `environ@GOT` emits
+;;;   `WEAK UND environ` (never `__environ`) with GOT relocations, programs declaring `extern-c "environ"` fail closed,
+;;;   and `--lib` objects declaring `extern-c "environ"` emit `GLOBAL UND environ`. Symmetrically, a Linux program
+;;;   declaring `extern-c "__environ"` must fail closed on the libc `__environ@GOT` conflict, while the same program
+;;;   declaring ordinary `extern-c "environ"` still compiles cleanly on both Linux targets. Every run starts from
+;;;   `env -i`, so only synthetic variables are visible.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/lib_objects/c_main_env_test.aln
+
+(import sh :as sh)
+(import mt_test_helpers :only (tally3-check tally3-skip find-qemu-a64-or-nil cstr rd-u16 rd-u32 rd-u64))
+
+;; Prints the synthetic variable as seen by `sh/getenv`, a `sys-exec` child, a `proc-spawn` child, and children of both
+;; that override it through env(1), then TMPDIR as seen by `sh/getenv` and a `sys-exec` child.
+(def- cme-env-src () -> str
+  (string-join
+    (list
+      "(import sh :as sh)"
+      "(def argv (over)"
+      "  (append (if over (list \"/usr/bin/env\" \"ALIEN_ENV_SMOKE=override_ok\") nil)"
+      "    (list \"/bin/sh\" \"-c\" \"printf '%s' \\\"${ALIEN_ENV_SMOKE:-MISSING}\\\"\")))"
+      "(def ex (over) !exec (nth 1 (sys-exec (argv over) \"\")))"
+      "(def sp (over) !exec (let* ((h (proc-spawn (argv over))) (s (proc-read-line h)) (_w (proc-wait h))) s))"
+      "(def xa-cli-main () (!io !exec)"
+      "  (print (string-join (list (sh/getenv-or \"ALIEN_ENV_SMOKE\" \"MISSING\") (ex nil) (sp nil) (ex t) (sp t)"
+      "    (sh/getenv-or \"TMPDIR\" \"MISSING\")"
+      "    (nth 1 (sys-exec (list \"/bin/sh\" \"-c\" \"printf '%s' \\\"${TMPDIR:-MISSING}\\\"\") \"\"))) \" \"))"
+      "  0)")
+    "\n"))
+
+;; Retains three million cells, which cannot fit under `ALIEN_MAX_HEAP=1048576`.
+(def- cme-heap-src () -> str
+  "(def build (i acc) (if (fx= i 0) acc (build (fx- i 1) (cons i acc))))\n(def xa-cli-main () !io (print (length (build 3000000 nil))) 0)\n")
+
+;; Prints the variable as seen by getenv and the children, before and after calling the C function `csym`, then two CRCs
+;; and a SHA-256 byte, whose code paths probe the CPU features that the host checks, then the result of `csym`.
+(def- cme-host-src ((csym str)) -> str
+  (string-join
+    (list
+      "(import sh :as sh)"
+      (cat "(extern-c cme-late \"" csym "\" () -> i64)")
+      "(def argv () (list \"/bin/sh\" \"-c\" \"printf '%s' \\\"${ALIEN_ENV_SMOKE:-MISSING}\\\"\"))"
+      "(def sp () !exec (let* ((h (proc-spawn (argv))) (s (proc-read-line h)) (_w (proc-wait h))) s))"
+      "(def seen () !exec"
+      "  (string-join (list (sh/getenv-or \"ALIEN_ENV_SMOKE\" \"MISSING\") (nth 1 (sys-exec (argv) \"\")) (sp)) \" \"))"
+      "(def xa-cli-main () (!io !exec !ffi)"
+      "  (let* ((a (seen)) (l (cme-late)) (b (seen)) (s (string-join (build 256 nil) \"\")))"
+      "    (print (string-join (list a b (str (crc32-ieee-str 0 s 0 256)) (str (bytes-crc32c s 0 256)) (str (char-code-at (sha256 s) 1)) (str l)) \" \")))"
+      "  0)"
+      "(def build (i acc) (if (fx= i 0) acc (build (fx- i 1) (cons \"a\" acc))))")
+    "\n"))
+
+;; C host linked with `--wrap=main`. Mode M: 0 passes the kernel vectors with no libc `__environ`; 1 replaces
+;; `__environ` before main (clearenv + setenv); 2 removes a variable in place, which moves the NULL that ends the vector
+;; but not the auxv; 3 calls main(0, NULL, NULL); 4 passes argc -1; 5 replaces and grows `__environ` while main runs; 6
+;; calls only clearenv, which leaves `__environ` NULL; 7 leaves the name `environ` to an archive function; 8 is mode 7
+;; for a library; 9 provides global `__environ` for a separate C object defining `environ` without checking CPU flags.
+;; After main, modes 1 to 7 require the cached CPU feature flags to match the real ones. x86-64 uses the host libc.
+;; AArch64 is freestanding, with stand-ins for the libc calls the runtime imports, so it needs no AArch64 libc.
+(def- cme-host-c () -> str
+  (string-join
+    (list
+      "typedef unsigned long u; typedef char **E; int __real_main(int, E, E); static void cur(void), drop(void);"
+      "static void none(void); long call_env(void);"
+      "static void __attribute__((constructor)) early(void) { if (M == 1) cur(); if (M == 2) drop(); if (M == 6) none(); }"
+      "long cme_late(void) { if (M == 5) cur(); return 43; }"
+      "extern u rt_media_hw_flags, rt_has_sse42, rt_has_sha_ni;"
+      "#ifdef __aarch64__"
+      "static u top, *aux;"
+      "#if !M"
+      "static"
+      "#endif"
+      "E __environ; static char *now[] = { \"ALIEN_ENV_SMOKE=synthetic_current\", 0, \"\", \"\", \"\", 0, 0 };"
+      "static void cur(void) { __environ = now; }"
+      "static void none(void) { __environ = 0; }"
+      "static void drop(void) { E p = __environ; while ((*p)[10] != 'P') p++; do p[0] = p[1]; while (*p++); }"
+      "u getauxval(u k) { for (u *a = aux; *a; a += 2) if (*a == k) return a[1]; return 0; }"
+      "char *getenv(const char *k) { for (E p = __environ; p && *p; p++) { int i = 0; while (k[i] && k[i] == (*p)[i]) i++;"
+      "  if (!k[i] && (*p)[i] == '=') return *p + i + 1; } return 0; }"
+      "u pthread_self(void) { return 1; }"
+      "static void *slot[8]; static unsigned keys;"
+      "int pthread_key_create(unsigned *k, void *d) { *k = keys++; return 0; }"
+      "int pthread_key_delete(unsigned k) { return 0; }"
+      "void *pthread_getspecific(unsigned k) { return slot[k]; }"
+      "int pthread_setspecific(unsigned k, void *v) { slot[k] = v; return 0; }"
+      "int pthread_getattr_np(u t, void *a) { return 0; }"
+      "int pthread_attr_destroy(void *a) { return 0; }"
+      "int pthread_attr_getstack(void *a, u *b, u *n) { *b = top - (7ul << 20); *n = 7ul << 20; return 0; }"
+      "static int bad(void) { u h = getauxval(16); return rt_media_hw_flags != (h & 16 ? 7 : 5)"
+      "  || rt_has_sse42 != (h & 128 ? 1 : 2) || rt_has_sha_ni != (h & 64 ? h & 32 ? 1 : 2 : 0); }"
+      "#else"
+      "#include <stdlib.h>"
+      "extern char **__environ;"
+      "static void none(void) { clearenv(); if (__environ) abort(); }"
+      "static void cur(void) { char n[] = \"ALIEN_ENV_F@\"; clearenv(); setenv(\"ALIEN_ENV_SMOKE\", \"synthetic_current\", 1);"
+      "  if (M == 5) while (++n[11] < 'z') setenv(n, \"1\", 1); }"
+      "static void drop(void) { unsetenv(\"ALIEN_ENV_PAD\"); }"
+      "static int bad(void) { return !(rt_media_hw_flags & 2) != !__builtin_cpu_supports(\"pclmul\")"
+      "  || !(rt_has_sse42 & 1) != !__builtin_cpu_supports(\"sse4.2\"); }"
+      "#endif"
+      "int __wrap_main(int c, E v, E e) {"
+      "#if M == 8"
+      "  return call_env(); }"
+      "#else"
+      "  int r = M == 3 ? __real_main(0, 0, 0) : __real_main(M == 4 ? -1 : c, v, e);"
+      "#if M && M != 9"
+      "  if (!r && bad()) r = 90;"
+      "#endif"
+      "  return r; }"
+      "#endif"
+      "#ifdef __aarch64__"
+      "__attribute__((used)) void go(long *sp) {"
+      "  E v = (E)(sp + 1), e = v + sp[0] + 1, a = e; while (*a++); aux = (u *)a; top = (u)sp & ~4095ul; if (M) __environ = e;"
+      "  early(); register long x0 __asm__(\"x0\") = __wrap_main((int)sp[0], v, __environ);"
+      "  register long x8 __asm__(\"x8\") = 94; __asm__ volatile(\"svc 0\" : : \"r\"(x0), \"r\"(x8)); __builtin_unreachable(); }"
+      "__asm__(\".globl _start\\n_start: mov x0, sp\\n b go\\n\");"
+      "#endif\n")
+    "\n"))
+
+;; Run argv, printing the output streams when it exits nonzero; true on exit 0.
+(def- cme-ok ((argv (list str))) -> bool (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0) t
+      (progn (print-err (cat "  [rc=" (str (nth 0 r)) "] " (string-join argv " ") "\n" (nth 1 r) (nth 2 r))) nil))))
+
+;; Compile `src` at tier `opt` for `target` into executable `out`. Mode `--out-obj` also links the object behind the
+;; freestanding AArch64 entry with the cross compiler `acc`.
+(def- cme-build ((src str) (opt str) (target str) (mode str) (acc str) (out str)) -> bool (!io !exec)
+  (let* ((obj-p (equal mode "--out-obj")) (dst (if obj-p (cat out ".o") out)))
+    (and (cme-ok (list "build/alien" "--file" src "--lib-dir" "lib" "--caps" "all" opt "--target" target mode dst))
+         (or (not obj-p) (cme-link acc (list "-nostdlib" "-static") "0" (sh/dirname src) (list dst) out)))))
+
+;; Link `objs` behind the C host in mode `m` with C compiler `cc` and extra `flags`.
+(def- cme-link ((cc str) (flags (list str)) (m str) (dir str) (objs (list str)) (out str)) -> bool (!io !exec)
+  (cme-ok (append (cons cc flags)
+            (append (list "-O1" (cat "-DM=" m) "-Wl,--wrap=main" (cat dir "/host.c")) (append objs (list "-pthread" "-o" out))))))
+
+;; Run `cmd` with exactly the environment variables `vars`.
+(def- cme-run ((vars (list str)) (cmd (list str))) -> (list any) !exec
+  (sys-exec (append (list "/usr/bin/env" "-i") (append vars cmd)) ""))
+
+;; Check consecutive host modes from `m` on `objs`; `runs` lists what the program prints before and after its C call.
+(def- cme-modes ((runs (list str)) (m i64) (objs (list str)) (st (list i64)) (dir str) (name str) (cc str) (flags (list str)) (runner (list str)))
+  -> (list i64) (!io !exec)
+  (if (null runs) st
+    (let* ((ms (str m)) (exe (cat dir "/host.exe")) (ok (cme-link cc flags ms dir objs exe))
+           (r (if ok (cme-run (list "ALIEN_ENV_PAD=1" "ALIEN_ENV_SMOKE=synthetic_initial") (append runner (list exe)))
+                (list 1 "" "")))
+           (good (and (fx= (nth 0 r) 0) (equal (nth 1 r) (cat (car runs) " 2960995929 3196829087 215 43\n")))))
+      (if good nil (print-err (cat "  [rc=" (str (nth 0 r)) "] " (nth 1 r) (nth 2 r))))
+      (cme-modes (cdr runs) (fx+ m 1) objs (tally3-check st (cat name " host mode " ms ": " (car runs)) good)
+        dir name cc flags runner))))
+
+;; Compile `src` into object `obj` and expose the CPU feature flags of the runtime to the C host.
+(def- cme-host-obj ((src str) (opt str) (target str) (objcopy str) (obj str)) -> bool (!io !exec)
+  (and (cme-ok (list "build/alien" "--file" src "--lib-dir" "lib" "--caps" "all" opt "--target" target "--out-obj" obj))
+       (cme-ok (list objcopy "--globalize-symbol=rt_media_hw_flags" "--globalize-symbol=rt_has_sse42"
+                 "--globalize-symbol=rt_has_sha_ni" obj))))
+
+;; Link an `extern-c` function named `environ` from a C archive, into a program (mode 7) that must also keep passing its
+;; environment to children, and into a `--lib` object (mode 8). binutils installs `ar` next to `objcopy`.
+(def- cme-archive ((st (list i64)) (dir str) (name str) (opt str) (target str) (cc str) (objcopy str) (flags (list str)) (runner (list str)))
+  -> (list i64) (!io !exec)
+  (let* ((fo (cat dir "/fn.o")) (ar (cat dir "/libfn-" target opt ".a")) (po (cat dir "/prog.o")) (lo (cat dir "/lib.o"))
+         (exe (cat dir "/lib.exe"))
+         (aok (and (cme-ok (list cc "-O1" "-c" (cat dir "/fn.c") "-o" fo))
+                   (cme-ok (list (cat (sub objcopy 0 (fx- (len objcopy) 7)) "ar") "rcs" ar fo))))
+         (pok (and aok (cme-host-obj (cat dir "/prog.aln") opt target objcopy po)))
+         (old "synthetic_initial synthetic_initial synthetic_initial synthetic_initial synthetic_initial synthetic_initial")
+         (s1 (if pok (cme-modes (list old) 7 (list po ar) st dir (cat name " archive function environ") cc flags runner)
+               (tally3-check st (cat name " archive function environ") nil)))
+         (lok (and aok
+                   (cme-ok (list "build/alien" "--file" (cat dir "/lib.aln") "--lib" "--caps" "all" opt "--target" target "--out-obj" lo))
+                   (cme-link cc flags "8" dir (list lo ar) exe)))
+         (r (if lok (cme-run nil (append runner (list exe))) (list 1 "" ""))))
+    (tally3-check s1 (cat name " --lib archive function environ returns 43 (got " (str (nth 0 r)) ")") (fx= (nth 0 r) 43))))
+
+;; Check one separate-C-object `environ` collision link mode for `env.aln` (which does NOT declare `environ`) linked
+;; directly against `fn.o` (`long environ(void) { return 43; }`).
+(def- cme-sep-one ((st (list i64)) (dir str) (label str) (ok bool) (exe str) (runner (list str))) -> (list i64) (!io !exec)
+  (let* ((want (cat "synthetic_ok_42 synthetic_ok_42 synthetic_ok_42 override_ok override_ok"
+                    " /tmp/alien_env_smoke_tmp /tmp/alien_env_smoke_tmp\n"))
+         (r (if ok (cme-run (list "ALIEN_ENV_SMOKE=synthetic_ok_42" "TMPDIR=/tmp/alien_env_smoke_tmp")
+                     (append runner (list exe))) (list 1 "" "")))
+         (good (and ok (fx= (nth 0 r) 0) (equal (nth 1 r) want))))
+    (if good nil (print-err (cat "  [rc=" (str (nth 0 r)) "] " (nth 1 r) (nth 2 r))))
+    (tally3-check st label good)))
+
+;; Link `env_sep.o` + `fn.o` (`long environ(void)`) across each x86-64 host link flag (`-pie`, `-no-pie`, `-static-pie`, `-static`).
+(def- cme-sep-x64-loop ((lflags (list str)) (st (list i64)) (dir str) (name str) (cc str) (eo str) (fo str))
+  -> (list i64) (!io !exec)
+  (if (null lflags) st
+    (let* ((fl (car lflags)) (exe (cat dir "/sep.exe"))
+           (ok (cme-ok (list cc fl eo fo "-pthread" "-o" exe))))
+      (cme-sep-x64-loop (cdr lflags)
+        (cme-sep-one st dir (cat name " separate C environ object (" fl "): getenv + sys-exec + proc-spawn") ok exe nil)
+        dir name cc eo fo))))
+
+;; Verify that a separately linked C object defining `long environ(void) { return 43; }` never collides with the
+;; runtime's `__environ` import when the Alien source (`env.aln`) does not declare `environ`.
+(def- cme-sep-collision ((st (list i64)) (dir str) (name str) (opt str) (target str) (cc str) (flags (list str)) (runner (list str)))
+  -> (list i64) (!io !exec)
+  (let* ((eo (cat dir "/env_sep.o")) (fo (cat dir "/fn_sep.o"))
+         (eok (and (cme-ok (list "build/alien" "--file" (cat dir "/env.aln") "--lib-dir" "lib" "--caps" "all" opt "--target" target "--out-obj" eo))
+                   (cme-ok (list cc "-O1" "-fPIC" "-c" (cat dir "/fn.c") "-o" fo)))))
+    (if (equal target "x86-64-linux")
+      (if (not eok) (tally3-check st (cat name " separate C environ object compile") nil)
+        (cme-sep-x64-loop (list "-pie" "-no-pie" "-static-pie" "-static") st dir name cc eo fo))
+      (let* ((exe (cat dir "/sep.exe"))
+             (lok (and eok (cme-link cc flags "9" dir (list eo fo) exe))))
+        (cme-sep-one st dir (cat name " separate C environ object (-nostdlib -static): getenv + sys-exec + proc-spawn") lok exe runner)))))
+
+;; Compile the host program once and check every host mode, then the archive and separate-object collision tests.
+(def- cme-hosted ((st (list i64)) (dir str) (opt str) (target str) (cc str) (objcopy (? str)) (flags (list str)) (runner (list str)))
+  -> (list i64) (!io !exec)
+  (let ((name (cat target " C host " opt)) (obj (cat dir "/host.o"))
+        (old "synthetic_initial synthetic_initial synthetic_initial") (none "MISSING MISSING MISSING")
+        (new "synthetic_current synthetic_current synthetic_current"))
+    (if (null objcopy) (tally3-skip st name "objcopy")
+      (cme-sep-collision
+        (cme-archive
+          (if (not (cme-host-obj (cat dir "/host.aln") opt target objcopy obj)) (tally3-check st (cat name " object") nil)
+            (cme-modes (list (cat new " " new) (cat old " " old) (cat none " " none) (cat none " " none) (cat old " " new) (cat none " " none))
+              1 (list obj) st dir name cc flags runner))
+          dir name opt target cc objcopy flags runner)
+        dir name opt target cc flags runner))))
+
+;; Check the environment program and the heap-cap program of one build lane (`runner` is the qemu prefix).
+(def- cme-lane ((st (list i64)) (dir str) (opt str) (target str) (mode str) (acc str) (runner (list str)))
+  -> (list i64) (!io !fs !exec)
+  (let* ((e (cat dir "/env.exe")) (h (cat dir "/heap.exe")) (name (string-join (list target mode opt) " "))
+         (eb (cme-build (cat dir "/env.aln") opt target mode acc e))
+         (er (if eb (cme-run (list "ALIEN_ENV_SMOKE=synthetic_ok_42" "TMPDIR=/tmp/alien_env_smoke_tmp")
+                       (append runner (list e))) (list 1 "" "")))
+         (s1 (tally3-check st (cat name ": getenv, sys-exec and proc-spawn see the inherited variables, TMPDIR and overrides")
+               (and (fx= (nth 0 er) 0)
+                    (equal (nth 1 er)
+                      (cat "synthetic_ok_42 synthetic_ok_42 synthetic_ok_42 override_ok override_ok"
+                           " /tmp/alien_env_smoke_tmp /tmp/alien_env_smoke_tmp\n")))))
+         (ur (if eb (cme-run (list "ALIEN_ENV_OTHER=1") (append runner (list e))) (list 1 "" "")))
+         (s2 (tally3-check s1 (cat name ": an unset variable stays unset")
+               (and (fx= (nth 0 ur) 0) (equal (nth 1 ur) "MISSING MISSING MISSING override_ok override_ok MISSING MISSING\n"))))
+         (hb (cme-build (cat dir "/heap.aln") opt target mode acc h))
+         (hr (if hb (cme-run (list "ALIEN_MAX_HEAP=1048576") (append runner (list h))) (list 0 "" ""))))
+    (tally3-check s2 (cat name ": ALIEN_MAX_HEAP bounds the heap")
+      (and hb (not (fx= (nth 0 hr) 0)) (fx>= (string-find (cat (nth 1 hr) (nth 2 hr)) "Out of memory" 0) 0)))))
+
+;; x86-64 lanes at one tier: the static ELF, then `--link-exe` and the C host modes when a host `cc` exists.
+(def- cme-x64 ((st (list i64)) (dir str) (opt str) (cc (? str))) -> (list i64) (!io !fs !exec)
+  (let ((s1 (cme-lane st dir opt "x86-64-linux" "--out-elf" "" nil)))
+    (if (null cc) (tally3-skip s1 (cat "x86-64-linux --link-exe " opt) "cc")
+      (cme-hosted (cme-lane s1 dir opt "x86-64-linux" "--link-exe" "" nil)
+        dir opt "x86-64-linux" cc (sh/sys-which "objcopy") nil nil))))
+
+;; AArch64 lanes at one tier under qemu: the static ELF, then the object's C `main` when a cross compiler exists.
+(def- cme-a64 ((st (list i64)) (dir str) (opt str) (acc (? str)) (qemu (? str))) -> (list i64) (!io !fs !exec)
+  (if (null qemu) (tally3-skip st (cat "aarch64-linux " opt) "qemu-aarch64")
+    (let ((s1 (cme-lane st dir opt "aarch64-linux" "--out-elf" "" (list qemu))))
+      (if (null acc) (tally3-skip s1 (cat "aarch64-linux --out-obj " opt) "aarch64-linux-gnu-gcc")
+        (cme-hosted (cme-lane s1 dir opt "aarch64-linux" "--out-obj" acc (list qemu)) dir opt "aarch64-linux" acc
+          (sh/which "aarch64-linux-gnu-objcopy") (list "-nostdlib" "-static") (list qemu))))))
+
+;; Run every lane at each remaining tier.
+(def- cme-tiers ((opts (list str)) (st (list i64)) (dir str) (cc (? str)) (acc (? str)) (qemu (? str))) -> (list i64)
+  (!io !fs !exec)
+  (if (null opts) st
+    (cme-tiers (cdr opts) (cme-a64 (cme-x64 st dir (car opts) cc) dir (car opts) acc qemu) dir cc acc qemu)))
+
+;; Locate ELF64 section header index with `sh_type == want-ty` starting at `i`, or -1.
+(def- cme-elf-sh ((b str) (shoff i64) (shent i64) (i i64) (n i64) (want-ty i64)) -> i64
+  (cond ((fx>= i n) -1)
+        ((fx= (rd-u32 b (fx+ (fx+ shoff (fx* i shent)) 4)) want-ty) i)
+        (t (cme-elf-sh b shoff shent (fx+ i 1) n want-ty))))
+
+;; Find symbol `want` in `.symtab`, returning `(idx bind shndx)` or nil.
+(def- cme-elf-find-sym ((b str) (so i64) (n i64) (i i64) (stro i64) (strend i64) (want str)) -> (? (list i64))
+  (if (fx>= i n) nil
+    (let* ((p (fx+ so (fx* i 24))) (stx (rd-u32 b p))
+           (nm (if (fx> stx 0) (cstr b (fx+ stro stx) strend) "")))
+      (if (equal nm want)
+        (list i (fxshr (byte b (fx+ p 4)) 4) (rd-u16 b (fx+ p 6)))
+        (cme-elf-find-sym b so n (fx+ i 1) stro strend want)))))
+
+;; Scan one `.rela.*` section for relocation types targeting symbol index `sym-idx`, recording them in map `acc`.
+(def- cme-elf-rela-types ((b str) (ro i64) (n i64) (i i64) (sym-idx i64) (acc map)) -> map
+  (if (fx>= i n) acc
+    (let* ((p (fx+ ro (fx* i 24))) (rt (rd-u32 b (fx+ p 8))) (rs (rd-u32 b (fx+ p 12))))
+      (cme-elf-rela-types b ro n (fx+ i 1) sym-idx (if (fx= rs sym-idx) (put acc rt t) acc)))))
+
+;; Collect all relocation types across all `SHT_RELA` sections targeting symbol index `sym-idx`.
+(def- cme-elf-all-rela-types ((b str) (shoff i64) (shent i64) (i i64) (n i64) (sym-idx i64) (acc map)) -> map
+  (let ((ri (cme-elf-sh b shoff shent i n 4)))
+    (if (fx< ri 0) acc
+      (let* ((rp (fx+ shoff (fx* ri shent))) (ro (rd-u64 b (fx+ rp 24))) (rsz (rd-u64 b (fx+ rp 32))))
+        (cme-elf-all-rela-types b shoff shent (fx+ ri 1) n sym-idx
+          (cme-elf-rela-types b ro (/ rsz 24) 0 sym-idx acc))))))
+
+;; Inspect Android ELF64 object `obj`: verify `environ` binding (`want-bind`: 2=WEAK, 1=GLOBAL), no `__environ`, and GOT relocs.
+(def- cme-android-obj-ok ((obj str) (want-bind i64) (want-rtypes (list i64))) -> bool !fs-ro
+  (let* ((b (read-file obj)) (shoff (rd-u64 b 40)) (shent (rd-u16 b 58)) (shnum (rd-u16 b 60))
+         (si (cme-elf-sh b shoff shent 0 shnum 2)))
+    (if (fx< si 0) nil
+      (let* ((sp (fx+ shoff (fx* si shent))) (so (rd-u64 b (fx+ sp 24))) (ssz (rd-u64 b (fx+ sp 32)))
+             (strp (fx+ shoff (fx* (rd-u32 b (fx+ sp 40)) shent)))
+             (stro (rd-u64 b (fx+ strp 24))) (strend (fx+ stro (rd-u64 b (fx+ strp 32))))
+             (sym (cme-elf-find-sym b so (/ ssz 24) 1 stro strend "environ"))
+             (usym (cme-elf-find-sym b so (/ ssz 24) 1 stro strend "__environ")))
+        (if (or (null sym) (not (null usym)) (not (fx= (nth 1 sym) want-bind)) (not (fx= (nth 2 sym) 0))) nil
+          (let ((rts (cme-elf-all-rela-types b shoff shent 0 shnum (nth 0 sym) (map))))
+            (cme-all-rtypes-p want-rtypes rts)))))))
+
+;; True when every relocation type in `want` is present in map `got`.
+(def- cme-all-rtypes-p ((want (list i64)) (got map)) -> bool
+  (cond ((null want) t) ((not (has got (car want))) nil) (t (cme-all-rtypes-p (cdr want) got))))
+
+;; Verify Android `environ@GOT` object emission for one Android target (`x86-64-linux-android` or `aarch64-linux-android`):
+;; normal program (`heap.aln`) emits `WEAK UND environ` with GOT relocs (and zero `__environ`), program declaring
+;; `extern-c "environ"` fails closed with the conflict error, and `--lib` declaring `extern-c "environ"` emits `GLOBAL UND environ`.
+(def- cme-android-target ((st (list i64)) (dir str) (target str) (got-rtypes (list i64))) -> (list i64) (!io !fs !exec)
+  (let* ((eo (cat dir "/and_" target "_env.o")) (po (cat dir "/and_" target "_clash.o")) (lo (cat dir "/and_" target "_lib.o"))
+         (eok (cme-ok (list "build/alien" "--file" (cat dir "/heap.aln") "--lib-dir" "lib" "--caps" "io,ffi" "-O2" "--target" target "--out-obj" eo)))
+         (s1 (tally3-check st (cat target " normal environ@GOT emits WEAK UND environ (no __environ) with GOT relocs")
+               (and eok (cme-android-obj-ok eo 2 got-rtypes))))
+         (pr (sys-exec (list "build/alien" "--file" (cat dir "/and_clash.aln") "--lib-dir" "lib" "--caps" "io,ffi" "-O2" "--target" target "--out-obj" po) ""))
+         (pmsg (cat (nth 1 pr) (nth 2 pr)))
+         (s2 (tally3-check s1 (cat target " extern-c environ fails closed on Bionic environ@GOT conflict")
+               (and (not (fx= (nth 0 pr) 0))
+                    (fx>= (string-find pmsg "Android target cannot declare extern-c 'environ' (conflicts with Bionic environ@GOT)" 0) 0))))
+         (lok (cme-ok (list "build/alien" "--file" (cat dir "/lib.aln") "--lib" "--caps" "io,ffi" "-O2" "--target" target "--out-obj" lo))))
+    (tally3-check s2 (cat target " --lib extern-c environ emits GLOBAL UND environ cleanly")
+      (and lok (cme-android-obj-ok lo 1 nil)))))
+
+;; Run Android `environ@GOT` checks on both x86-64 and AArch64 Android ELF64 targets (pure Alien, zero external tools).
+(def- cme-android ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (cme-android-target
+    (cme-android-target st dir "x86-64-linux-android" (list 9))
+    dir "aarch64-linux-android" (list 311 312)))
+
+;; Verify the Linux `__environ@GOT` collision for one Linux target: a program declaring `extern-c "__environ"` fails
+;; closed with the exact conflict error, while the same program declaring ordinary `extern-c "environ"` (`and_clash.aln`,
+;; which only clashes on Android) still compiles cleanly.
+(def- cme-linux-target ((st (list i64)) (dir str) (target str)) -> (list i64) (!io !fs !exec)
+  (let* ((po (cat dir "/lin_" target "_clash.o")) (eo (cat dir "/lin_" target "_ok.o"))
+         (pr (sys-exec (list "build/alien" "--file" (cat dir "/lin_clash.aln") "--lib-dir" "lib" "--caps" "io,ffi" "-O2" "--target" target "--out-obj" po) ""))
+         (pmsg (cat (nth 1 pr) (nth 2 pr)))
+         (s1 (tally3-check st (cat target " extern-c __environ fails closed on libc __environ@GOT conflict")
+               (and (not (fx= (nth 0 pr) 0))
+                    (fx>= (string-find pmsg "Linux target cannot declare extern-c '__environ' (conflicts with libc __environ@GOT)" 0) 0))))
+         (eok (cme-ok (list "build/alien" "--file" (cat dir "/and_clash.aln") "--lib-dir" "lib" "--caps" "io,ffi" "-O2" "--target" target "--out-obj" eo))))
+    (tally3-check s1 (cat target " ordinary extern-c environ still compiles cleanly") eok)))
+
+;; Run Linux `__environ@GOT` collision checks on both x86-64 and AArch64 Linux ELF64 targets (pure Alien, zero tools).
+(def- cme-linux ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (cme-linux-target (cme-linux-target st dir "x86-64-linux") dir "aarch64-linux"))
+
+;; Entry point: every lane at -O1, -O2 and -Os in a private scratch directory; exit status 1 on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((_h (print "=== Process environment: static ELF vs C main ==="))
+         (dir (sh/mktemp-dir "alien-c-main-env"))
+         (_c (sh/chmod "700" dir))
+         (_e (write-file (cat dir "/env.aln") (cme-env-src)))
+         (_b (write-file (cat dir "/heap.aln") (cme-heap-src)))
+         (_a (write-file (cat dir "/and_clash.aln")
+               "(extern-c c-env \"environ\" () -> i64)\n(def build (i acc) (if (fx= i 0) acc (build (fx- i 1) (cons i acc))))\n(def xa-cli-main () (!io !ffi) (print (fx+ (length (build 10 nil)) (c-env))) 0)\n"))
+         (_g (write-file (cat dir "/lin_clash.aln")
+               "(extern-c c-env \"__environ\" () -> i64)\n(def build (i acc) (if (fx= i 0) acc (build (fx- i 1) (cons i acc))))\n(def xa-cli-main () (!io !ffi) (print (fx+ (length (build 10 nil)) (c-env))) 0)\n"))
+         (_p (write-file (cat dir "/host.aln") (cme-host-src "cme_late")))
+         (_q (write-file (cat dir "/prog.aln") (cme-host-src "environ")))
+         (_l (write-file (cat dir "/lib.aln")
+               "(extern-c c-fn \"environ\" () -> i64)\n(def call-env () -> i64 !ffi (c-fn))\n(export-c \"call_env\" call-env () -> i64)\n"))
+         (_f (write-file (cat dir "/fn.c") "long environ(void) { return 43; }\n"))
+         (_s (write-file (cat dir "/host.c") (cme-host-c)))
+         (cc (sh/sys-which "cc")) (acc (sh/which "aarch64-linux-gnu-gcc")) (qemu (find-qemu-a64-or-nil))
+         (st (cme-linux (cme-android (cme-tiers (list "-O1" "-O2" "-Os") (list 0 0 0) dir cc acc qemu) dir) dir))
+         (_r (sh/rm-rf dir)))
+    (print (cat "=== c_main_env_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " ==="))
+    (if (fx= (nth 1 st) 0) 0 1)))

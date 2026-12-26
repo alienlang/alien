@@ -413,7 +413,8 @@
 ;; Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
 (def xa-be-a64-emit-darwin-main (entry-fn-lbl tgt-desc)
   (xa-be-a64-emit-darwin-main-sized entry-fn-lbl tgt-desc 4194304))
-;; Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables.
+;; Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables. CPU features stay
+;; unprobed here: the hosted runtime probes them on first use with getauxval, never from an envp libc may have moved.
 (def xa-be-a64-emit-linux-c-main (entry-fn-lbl nursery-bytes)
   (let* ((saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
                        (xa-be-a64-tramp-reg-pairs 19 28 48 nil)))
@@ -424,7 +425,7 @@
          (a1 (->> a0
                (xa-be-a64-emit-add-off-onto 31 31 (fx- 0 frame-sz) 17)
                (xa-be-a64-tramp-save-regs 'x saved-regs)
-               (xa-rev-prepend '((mov-rr 19 0) (mov-rr 20 1) (mov-rr 0 2) (bl "a64_detect_cpu_features")))
+               (xa-rev-prepend '((sbfm 19 0 0 31) (mov-rr 20 1)))
                (xa-be-a64-emit-imm64-onto 0 131072)
                (xa-rev-prepend '((bl "rt_pal_mmap_anon_raw") (cmp-i 0 0)))
                (xa-cl3 'bcond "le" fail-lbl)
@@ -1725,7 +1726,7 @@
                          (xa-sb-has-p "rt_gc_run" rt-names-m) pre-refs
                          (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" pre-refs))
                          (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" pre-refs))
-                         (or uses-jit-p (and (not apple-p) (xa-sb-has-p "a64_detect_cpu_features" pre-refs))))
+                         uses-jit-p)
                        (cdr pswap)))
          (pthr-ir (if (or apple-p (and (not uses-jit-p) (not (xa-sb-has-p "rt_thr_pthread_start" pre-refs)))) nil (xa-be-a64-emit-pthread-start-tramp)))
          (stub-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls pthr-ir (xa-obj-a64-collect-ref-lbls tramp-base pre-refs))))

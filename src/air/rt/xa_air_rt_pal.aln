@@ -625,6 +625,26 @@
             (store i8 np n (trunc i8 0))
             (ret (call-ext-raw "getenv" 0 (ptr->i64 np)))))
         (portable (ret 0))))
+    ;; Environment vector for child processes and runtime settings, or 0. `_start` records the kernel vector. A C
+    ;; main on Linux follows libc `__environ` (defined by glibc and musl; reserved namespace, so a separate C object
+    ;; defining `environ` never collides) and on Android follows Bionic `environ`, on every call, because constructors
+    ;; and FFI code may replace or reallocate it. `__environ@GOT` / `environ@GOT` is a weak GOT import (xa_obj_elf.aln):
+    ;; without a libc the address is 0 and the kernel vector after argv is used. Libraries and a main called with no
+    ;; argv or argc < 0 get 0.
+    (routine "rt_pal_envp" () -> (i64) (attrs noguard no-tc)
+      (impl
+        (static (progn))
+        (linux-kernel
+          ($x8 (argc ($x6 (sym-addr "rt_cli_argc") 0) argv ($x6 (sym-addr "rt_cli_argv") 0)
+                cell 0 end (+ argv (shl argc 3)))
+            (impl (android (set! cell ($x6 (sym-addr "environ@GOT") 0)))
+                  (portable (set! cell ($x6 (sym-addr "__environ@GOT") 0))))
+            ($x14 (or (== argv 0) (< argc 0)) 0)
+            ($x14 (!= cell 0) ($x6 cell 0))
+            ($x14 (== ($x6 end 0) 0) (+ end 8))))
+        (portable (progn)))
+      ;; Also the "no environment" result of a C main, which leaves rt_cli_envp 0.
+      (ret ($x6 (sym-addr "rt_cli_envp") 0)))
     (routine "rt_pal_sched_yield" ()
       ->
       ()
@@ -898,9 +918,9 @@
   '(
     (parse-s "rt_pal_vdso_ehdr" () (i64) (attrs noguard)
       "(routine \"rt_pal_vdso_ehdr\" () i64 ($x9 (p (load i64 (i64->ptr (sym-addr \"rt_cli_envp\")) 0)) (if
-        (== p 0) (ret 0)) (while (!= (load i64 (i64->ptr p) 0) 0) (set! p (+ p 8))) (set! p (+ p 8)) (let
-        ((i i64 0)) (while (< i 64) ($x9 (tag (load i64 (i64->ptr p) 0)) (if (== tag 0) (ret 0)) ($x14 (==
-        tag 33) (load i64 (i64->ptr p) 8))) (set! i (+ i 1)) (set! p (+ p 16)))) (ret 0)))")
+ (== p 0) (ret 0)) (while (!= (load i64 (i64->ptr p) 0) 0) (set! p (+ p 8))) (set! p (+ p 8)) (let
+ ((i i64 0)) (while (< i 64) ($x9 (tag (load i64 (i64->ptr p) 0)) (if (== tag 0) (ret 0)) ($x14 (==
+ tag 33) (load i64 (i64->ptr p) 8))) (set! i (+ i 1)) (set! p (+ p 16)))) (ret 0)))")
     (parse-s "rt_pal_vdso_copy" (($x7 dst src n)) (i64) (attrs noguard)
       "(routine \"rt_pal_vdso_copy\" (($x7 dst src n)) i64 (let ((fds ptr (alloca 8)))
       ($x12 (sys pipe2 (ptr->i64 fds) 524288) (ret 0)) ($x9 (rd ($x29 fds 0) wr ($x29 fds 4) got 0)
@@ -908,23 +928,23 @@
       (ret (if (== got n) 1 0)))))")
     (parse-s "rt_pal_vdso_symbol" (($x7 page dyn dynsz loadva filesz)) (i64 i64) (attrs noguard)
       "(routine \"rt_pal_vdso_symbol\" (($x7 page dyn dynsz loadva filesz)) -> (i64 i64) (attrs noguard) ($x9
-      (hash -1 symtab -1 strtab -1 strsz 0 syment 0 i 0 limit (if (< filesz 4096) filesz 4096)) (while (< i dynsz)
-      (let* ((ent ptr (i64->ptr ($x40 page dyn i)))
-      ($x2 tag (load i64 ent 0) v (load i64 ent 8) off (if (u>= v loadva) (- v loadva) -1))) (if (== tag 0) (break))
-      ($x15 (== tag 4) hash off) ($x15 (== tag 5) strtab off) ($x15 (== tag 6) symtab off) ($x15 (== tag 10) strsz v)
-      ($x15 (== tag 11) syment v)) (set! i (+ i 16))) (if (or (== i dynsz) (!= syment 24) (< hash 0)
-      (> hash (- limit 8)) (< symtab 0) (> symtab limit) (< strtab 0) (> strtab limit) (<= strsz 0)
-      (> strsz (- limit strtab))) (ret 0 0)) (let* ((h ptr (i64->ptr (+ page hash))) ($x2 buckets ($x29 h 0) n
-      ($x29 h 4) arm (arch-id) name
-      (if (== arm 1) (val->i64 (data \"rt_d_vdso_clock_a64\")) (val->i64 (data \"rt_d_vdso_clock_x64\"))))) (if
-      (or (<= buckets 0) (<= n 1) (> (* (+ buckets n) 4) (- (- limit hash) 8)) (> (* n 24) (- limit symtab))) (ret 0 0))
-      (set! i 1) (while (< i n) (let* ((s ptr (i64->ptr ($x40 page symtab (* i 24)))) ($x2 noff ($x29 s 0) info
-      ($x5 s 4) shndx (zext i64 (load i16 s 6)) va (load i64 s 8) sz (load i64 s 16) off
-      (if (u>= va loadva) (- va loadva) -1))) (if (and (or (== info 18) (== info 34)) (> shndx 0) (< shndx 65280)
-      (> off 0) (< off filesz) (> sz 0) (<= sz (- filesz off)) (or (== arm 0) (== (and off 3) 0)) (< noff strsz))
-      ($x9 (ns ($x40 page strtab noff) j 0) (while (and (< j (- strsz noff)) (< j 24))
-      ($x9 (a ($x5 (i64->ptr ns) j) b ($x5 (i64->ptr name) j)) (if (!= a b) (break)) (if (== a 0) (ret off sz)))
-      (set! j (+ j 1)))))) (set! i (+ i 1))) (ret 0 0))))")
+ (hash -1 symtab -1 strtab -1 strsz 0 syment 0 i 0 limit (if (< filesz 4096) filesz 4096)) (while (< i dynsz)
+ (let* ((ent ptr (i64->ptr ($x40 page dyn i)))
+ ($x2 tag (load i64 ent 0) v (load i64 ent 8) off (if (u>= v loadva) (- v loadva) -1))) (if (== tag 0) (break))
+ ($x15 (== tag 4) hash off) ($x15 (== tag 5) strtab off) ($x15 (== tag 6) symtab off) ($x15 (== tag 10) strsz v)
+ ($x15 (== tag 11) syment v)) (set! i (+ i 16))) (if (or (== i dynsz) (!= syment 24) (< hash 0)
+ (> hash (- limit 8)) (< symtab 0) (> symtab limit) (< strtab 0) (> strtab limit) (<= strsz 0)
+ (> strsz (- limit strtab))) (ret 0 0)) (let* ((h ptr (i64->ptr (+ page hash))) ($x2 buckets ($x29 h 0) n
+ ($x29 h 4) arm (arch-id) name
+ (if (== arm 1) (val->i64 (data \"rt_d_vdso_clock_a64\")) (val->i64 (data \"rt_d_vdso_clock_x64\"))))) (if
+ (or (<= buckets 0) (<= n 1) (> (* (+ buckets n) 4) (- (- limit hash) 8)) (> (* n 24) (- limit symtab))) (ret 0 0))
+ (set! i 1) (while (< i n) (let* ((s ptr (i64->ptr ($x40 page symtab (* i 24)))) ($x2 noff ($x29 s 0) info
+ ($x5 s 4) shndx (zext i64 (load i16 s 6)) va (load i64 s 8) sz (load i64 s 16) off
+ (if (u>= va loadva) (- va loadva) -1))) (if (and (or (== info 18) (== info 34)) (> shndx 0) (< shndx 65280)
+ (> off 0) (< off filesz) (> sz 0) (<= sz (- filesz off)) (or (== arm 0) (== (and off 3) 0)) (< noff strsz))
+ ($x9 (ns ($x40 page strtab noff) j 0) (while (and (< j (- strsz noff)) (< j 24))
+ ($x9 (a ($x5 (i64->ptr ns) j) b ($x5 (i64->ptr name) j)) (if (!= a b) (break)) (if (== a 0) (ret off sz)))
+ (set! j (+ j 1)))))) (set! i (+ i 1))) (ret 0 0))))")
     (parse-s "rt_pal_vdso_lookup" ((base i64)) (i64) (attrs noguard)
       "(routine \"rt_pal_vdso_lookup\" ((base i64)) i64
       (if (or (<= base 0) (> base 9223372036854710272) (!= (and base 4095) 0)) (ret 0)) (let*
@@ -951,17 +971,17 @@
   '(
     (parse-s "rt_pal_vdso_probe" ((entry i64)) (i64) (attrs noguard)
       "(routine \"rt_pal_vdso_probe\" ((entry i64)) i64 (if (== (tc-load sandbox) 2) (ret 0)) (impl (static
-        (progn)) (portable ($x9 (slim (tc-load stack-limit)) ($x14 (and (!= slim 0) (or (u> slim -8193)
-        (u<= (fp-get) (+ slim 8192)))) 0)))) (let-mv ((old i64) (won b1)) (cas i64 (i64->ptr entry) 0 0
-        -1) (if (not won) (ret old)) ($x9 (fn (call \"rt_pal_vdso_lookup\" (call \"rt_pal_vdso_ehdr\"))) (let
-        ((pub i64 ($x13 fn -2 fn))) (store-rel i64 (i64->ptr entry) 0 pub) (impl (static (impl (x86-64
-        (store-rel i64 (i64->ptr (sym-addr \"rt_vdso_clock_fn\")) 0 pub)) (portable (progn)))) (portable
-        (progn)))) (ret fn))))")
+ (progn)) (portable ($x9 (slim (tc-load stack-limit)) ($x14 (and (!= slim 0) (or (u> slim -8193)
+ (u<= (fp-get) (+ slim 8192)))) 0)))) (let-mv ((old i64) (won b1)) (cas i64 (i64->ptr entry) 0 0
+ -1) (if (not won) (ret old)) ($x9 (fn (call \"rt_pal_vdso_lookup\" (call \"rt_pal_vdso_ehdr\"))) (let
+ ((pub i64 ($x13 fn -2 fn))) (store-rel i64 (i64->ptr entry) 0 pub) (impl (static (impl (x86-64
+ (store-rel i64 (i64->ptr (sym-addr \"rt_vdso_clock_fn\")) 0 pub)) (portable (progn)))) (portable
+ (progn)))) (ret fn))))")
     (parse-s "rt_pal_vdso_gettime" (($x7 clk ts_i)) (i64) (attrs noguard)
       "(routine \"rt_pal_vdso_gettime\" (($x7 clk ts_i)) i64 (impl (static (tailcall
-        \"rt_pal_vdso_gettime_raw\" clk ts_i)) (linux-glibc ($x13 (sext i64 (trunc i32 (call-ext-raw
-        \"clock_gettime\" 0 clk ts_i))) (ret 0)) (ret (sys clock_gettime clk ts_i))) (linux (tailcall
-        \"rt_pal_vdso_gettime_raw\" clk ts_i)) (portable (ret (sys clock_gettime clk ts_i)))))")
+ \"rt_pal_vdso_gettime_raw\" clk ts_i)) (linux-glibc ($x13 (sext i64 (trunc i32 (call-ext-raw
+ \"clock_gettime\" 0 clk ts_i))) (ret 0)) (ret (sys clock_gettime clk ts_i))) (linux (tailcall
+ \"rt_pal_vdso_gettime_raw\" clk ts_i)) (portable (ret (sys clock_gettime clk ts_i)))))")
     (parse-s "rt_pal_vdso_gettime_raw" (($x7 clk ts_i)) (i64) (attrs noguard)
       "(routine \"rt_pal_vdso_gettime_raw\" (($x7 clk ts_i)) i64 (impl (linux ($x8 (clo (val->i64 (data
         \"rt_vdso_clock_clo\")) entry (+ clo 8) fn (load-acq i64 (i64->ptr entry) 0)) ($x13 fn (set! fn

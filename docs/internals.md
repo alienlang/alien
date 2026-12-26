@@ -832,7 +832,7 @@ It stays resident in every process, setting the startup time and memory floor of
   zero-on-disk `.bss` (`xa_qs_cells`, `SHT_NOBITS` in ELF64, `IMAGE_SCN_CNT_UNINITIALIZED_DATA` `.bss` in
   Win64 COFF, and `__DATA,__bss` `S_ZEROFILL` in Mach-O 64) and are materialized once on first access via a
   spin-locked lazy unpacker (`xa_qs_chk` / `xa_qs_fix`), costing neither init time nor GC heap.
-  On AArch64, [`xa-be-a64-qs-routines-ir`](../src/be/a64/xa_be_a64.aln#L1632) uses acquire/release ordering
+  On AArch64, [`xa-be-a64-qs-routines-ir`](../src/be/a64/xa_be_a64.aln#L1631) uses acquire/release ordering
   (`ldar`/`stlr`) and ARMv8.0 `ldaxr`/`stlxr` locking while preserving all registers and NZCV flags across
   frameless leaves and `csel` diamonds.
 - **Sharded images (x86-64 ELF64)**: a program with 4096+ quoted cells splits its DAG into lazy shards in

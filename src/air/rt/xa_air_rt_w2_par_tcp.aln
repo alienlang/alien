@@ -353,8 +353,7 @@
 (def- xa-air-rt-w2p-tcp-g-1 ()
   '(
     (parse-s "rt_w2p_env_get" (($x7 key_ptr key_len)) (i64 i64) (attrs noguard)
-      "(routine\"rt_w2p_env_get\"(($x7 key_ptr key_len))->(i64 i64)(attrs noguard)($x9(ep($x6(sym-addr
-  \"rt_cli_envp\")0))($x13 ep(impl(apple($x9(gp(call\"rt_pal_getenv\"key_ptr key_len)gl 0)($x12 gp(while(!=($x5(i64->ptr gp)gl)0)($x23 gl 1)))(ret gp gl)))(portable(ret 0 0))))(while(== 1 1)($x9(ent($x6 ep 0))(if(== ent 0)(ret 0 0))($x9(
+      "(routine\"rt_w2p_env_get\"(($x7 key_ptr key_len))->(i64 i64)(attrs noguard)($x9(ep($x6(sym-addr\"rt_cli_envp\")0))(impl(static(progn))(linux-kernel(set! ep(call\"rt_pal_envp\"))))($x13 ep(impl(apple($x9(gp(call\"rt_pal_getenv\"key_ptr key_len)gl 0)($x12 gp(while(!=($x5(i64->ptr gp)gl)0)($x23 gl 1)))(ret gp gl)))(portable(ret 0 0))))(while(== 1 1)($x9(ent($x6 ep 0))(if(== ent 0)(ret 0 0))($x9(
   match 1 i 0)(while(< i key_len)($x9(ce($x5(i64->ptr ent)i)ck($x5(i64->ptr key_ptr)i))($x11(or(== ce 0)(!=
   ce ck))(set! match 0)(break)))($x23 i 1))($x12 match($x9(vptr(+ ent key_len)vlen 0)(while(!=($x5(i64->ptr
   vptr)vlen)0)($x23 vlen 1))(ret vptr vlen)))))($x23 ep 8))(ret 0 0)))")
