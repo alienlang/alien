@@ -32,40 +32,40 @@
   ;; AMPK_KIND_VISION model kind (4) from ext/ml_mobile/ampk_format.h.
   (def k-kind-vision () -> i64 4)
 
-  ;; Return AMPK_ERR_ARG constant pinned in tests/ml_mobile/runtime/mlm_mini_env.h.
+  ;; Return AMPK_ERR_ARG constant pinned in tests/ml_mobile/mlm_abi_pins.aln.
   (def k-err-arg () -> i64 1)
 
-  ;; Byte offset of hdr[0] (meta pointer) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[0] (meta pointer) in mini_env.
   (def- k-hdr-meta () -> i64 0)
-  ;; Byte offset of hdr[1] (tensors pointer) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[1] (tensors pointer) in mini_env.
   (def- k-hdr-tensors () -> i64 8)
-  ;; Byte offset of hdr[2] (plan pointer) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[2] (plan pointer) in mini_env.
   (def- k-hdr-plan () -> i64 16)
-  ;; Byte offset of hdr[3] (memplan pointer) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[3] (memplan pointer) in mini_env.
   (def- k-hdr-memplan () -> i64 24)
-  ;; Byte offset of hdr[4] (r2 static slab pointer) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[4] (r2 static slab pointer) in mini_env.
   (def- k-hdr-r2 () -> i64 32)
-  ;; Byte offset of hdr[5] (weights slab pointer) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[5] (weights slab pointer) in mini_env.
   (def- k-hdr-weights () -> i64 40)
-  ;; Byte offset of hdr[6] (tensor count) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[6] (tensor count) in mini_env.
   (def- k-hdr-nten () -> i64 48)
-  ;; Byte offset of hdr[7] (buffer count) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[7] (buffer count) in mini_env.
   (def- k-hdr-nbuf () -> i64 56)
-  ;; Byte offset of hdr[8] (view count) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[8] (view count) in mini_env.
   (def- k-hdr-nview () -> i64 64)
-  ;; Byte offset of hdr[9] (r2 bump cursor) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[9] (r2 bump cursor) in mini_env.
   (def- k-hdr-r2cur () -> i64 72)
-  ;; Byte offset of hdr[10] (weights bump cursor) in mini_env, pinned in mlm_mini_env.h.
+  ;; Byte offset of hdr[10] (weights bump cursor) in mini_env.
   (def- k-hdr-wcur () -> i64 80)
-  ;; Byte extent of mini_env r2 and weights slabs (1 MiB), pinned in mlm_mini_env.h.
+  ;; Byte extent of mini_env r2 and weights slabs (1 MiB).
   (def- k-slab-bytes () -> i64 1048576)
-  ;; Tensor table entries in the 528-byte mini_env tensors slab (16 + 8 * 64), pinned in mlm_mini_env.h.
+  ;; Tensor table entries in the 528-byte mini_env tensors slab (16 + 8 * 64).
   (def- k-max-ten () -> i64 8)
-  ;; Buffer table entries in the 272-byte mini_env memplan slab (16 + 8 * 32), pinned in mlm_mini_env.h.
+  ;; Buffer table entries in the 272-byte mini_env memplan slab (16 + 8 * 32).
   (def- k-max-buf () -> i64 8)
-  ;; Plan view entries in the 608-byte mini_env plan slab (32 + 16 * 32 + 64), pinned in mlm_mini_env.h.
+  ;; Plan view entries in the 608-byte mini_env plan slab (32 + 16 * 32 + 64).
   (def- k-max-view () -> i64 16)
-  ;; Maximum valid PLAN opcode id (AMPK_OP_MAX), pinned in mlm_mini_env.h.
+  ;; Maximum valid PLAN opcode id (AMPK_OP_MAX), pinned in mlm_abi_pins.aln.
   (def- k-op-max () -> i64 34)
   ;; Upper bound of unsigned 16-bit integer domain.
   (def- k-u16-max () -> i64 65535)
@@ -102,7 +102,9 @@
     (wr-u32 p (fx+ off 4) (fxand (fxshr v 32) 4294967295))
     0)
 
-  ;; The header, model and all seven regions occupy one untyped allocation. See mlm_mini_env.h for layout pins.
+  ;; The 88-byte header, the ampk_model and seven regions occupy one untyped allocation, so kernel scratch retains no
+  ;; declared element type. mlm_abi_pins.aln pins the model's size and alignment; the rest of the layout is this
+  ;; module's: META at 3880, TENSORS 4392, PLAN 4920, MEMPLAN 5528, r2 5800, r4 1054376 and weights 1185448.
   (def- mini-size () -> i64 2234024)
 
   ;; Allocate a zeroed slab with no declared element type for the kernel's float and integer scratch.
@@ -362,7 +364,7 @@
                 (and cur-ok (= (model-role (mini-model e) 13) 0)
                      (= (model-role-size (mini-model e) 13) 0)))))))))
 
-  ;; Return pointer to the embedded ampk_model inside mini_env (offsetof(mini_env, m) == 88 pinned in mlm_mini_env.h).
+  ;; Return pointer to the embedded ampk_model inside mini_env (after the 88-byte header).
   (def mini-model ((e int)) -> int (!ffi) (if (= e 0) 0 (ffi-ptr-add e 88)))
 
   ;; Check the full-width index before computing either array offset, including for real opened models.

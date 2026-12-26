@@ -23,31 +23,8 @@ int main(int argc, char **argv) {
 using EmuRt = MslTgRt<float>;
 
 namespace msl_ns {
-template <typename To, typename From>
-static inline To as_type(From v) {
-    static_assert(sizeof(To) == sizeof(From), "as_type size mismatch");
-    To out; std::memcpy(&out, &v, sizeof(To)); return out;
-}
-static inline float fma(float a, float b, float c) { return std::fmaf(a, b, c); }
-MSL_DEFINE_COMMON_SHIM(EmuRt, float)
-#define device
-#define constant
-#define thread
-#define kernel
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-parameter"
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic ignored "-Wmisleading-indentation"
-#endif
-#ifndef MSL_FILE
-#error "define MSL_FILE"
-#endif
-#include MSL_FILE
-#pragma GCC diagnostic pop
-#undef device
-#undef constant
-#undef thread
-#undef kernel
+#define MSL_RT EmuRt
+#include "msl/msl_kernels.h"
 } /* namespace msl_ns */
 
 static auto k_noop_init = [](int) {};
@@ -65,38 +42,18 @@ uint32_t emu_f32_div(uint32_t ua, uint32_t ub) {
 uint32_t emu_f32_sqrt(uint32_t ux) {
     return ampk_f32_bits(msl_ns::ampk_f32_sqrt(ampk_bits_f32(ux)));
 }
-uint32_t emu_sqrt_exhaustive(void *fail_out12) {
-    uint32_t nthr = std::thread::hardware_concurrency();
-    nthr = (nthr < 1u) ? 1u : ((nthr > 8u) ? 8u : nthr);
-    std::atomic<uint64_t> bad{0u};
-    std::atomic<uint32_t> fx{0u}, fg{0u}, fw{0u};
-    std::vector<std::thread> ths;
-    uint64_t total = 1ull << 32, chunk = total / nthr;
-    bool launched = true;
-    /* Launch gate (as MslTgRt::run_group): workers wait until every std::thread exists, so a later
-     * construction failure aborts started workers at once instead of joining full 2^32 scans. */
-    std::mutex gmu; std::condition_variable gcv; int gate = 0; /* 0 = wait, 1 = run, 2 = abort */
-    try {
-        ths.reserve(nthr);
-        for (uint32_t ti = 0u; ti < nthr; ti++) {
-            uint64_t lo = ti * chunk, hi = (ti + 1u == nthr) ? total : (lo + chunk);
-            ths.emplace_back([&, lo, hi]() {
-                { std::unique_lock<std::mutex> lk(gmu); gcv.wait(lk, [&] { return gate != 0; }); if (gate != 1) return; }
-                for (uint64_t u = lo; u < hi; u++) {
-                    uint32_t ux = (uint32_t)u; float x = ampk_bits_f32(ux);
-                    uint32_t gb = ampk_f32_bits(msl_ns::ampk_f32_sqrt(x)), wb = ampk_f32_bits(ampk_sqrt_f32(x));
-                    if (gb != wb) { if (bad.fetch_add(1u) == 0u) { fx = ux; fg = gb; fw = wb; } break; }
-                }
-            });
-        }
-    } catch (...) { launched = false; }
-    { std::lock_guard<std::mutex> lk(gmu); gate = launched ? 1 : 2; } gcv.notify_all();
-    for (auto &th : ths) th.join();
-    uint32_t *o = (uint32_t *)fail_out12;
-    o[0] = fx.load(); o[1] = fg.load(); o[2] = fw.load();
-    if (!launched) std::fprintf(stderr, "[FAIL] sqrt sweep thread launch failed after %zu of %u workers\n", ths.size(), nthr);
-    return (!launched || bad.load() != 0u) ? 1u : 0u;
+/* pthread start routine: compare the MSL square root with ampk_sqrt_f32 for each input in [scan[0], scan[1]). At the first
+ * mismatch store 1, the input, and both results from scan[2] on, and stop. */
+static void *sqrt_scan(void *arg) {
+    uint64_t *scan = (uint64_t *)arg;
+    for (uint64_t u = scan[0]; u < scan[1]; u++) {
+        float x = ampk_bits_f32((uint32_t)u);
+        uint32_t got = ampk_f32_bits(msl_ns::ampk_f32_sqrt(x)), want = ampk_f32_bits(ampk_sqrt_f32(x));
+        if (got != want) { scan[2] = 1u; scan[3] = u; scan[4] = got; scan[5] = want; break; }
+    }
+    return nullptr;
 }
+void *(*emu_sqrt_scan_entry(void))(void *) { return sqrt_scan; }
 void emu_dispatch_op(uint32_t kind, void *slab, const void *wb, const void *aux, const void *a,
                      uint32_t gx, uint32_t gy, uint32_t tx) {
     if (kind == 11u) {

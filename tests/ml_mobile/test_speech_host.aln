@@ -23,8 +23,7 @@
 
   ;; Wrap flags for Linux zero-allocation hot-interval interposition.
   (def- wrap-ld-flags () -> (list str)
-    (list "-DAMPK_HAVE_INTERPOSE"
-          "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
+    (list "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
           "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap"
           "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create"))
 
@@ -183,12 +182,13 @@
         (progn (print "[PASS] speech runtime constants: rt_speech_e2e.aln matches ampk.h and ampk_speech_abi.h") 0)
         1)))
 
-  ;; Build pure-Alien rt_speech_e2e.aln and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status . rt-obj).
-  (def build-rt-speech-obj ((rt-sp str) (open-aln str) (metal-aln str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
+  ;; Build pure-Alien rt_speech_e2e.aln, the allocation counters and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status . rt-obj).
+  (def build-rt-speech-obj ((rt-sp str) (counters str) (open-aln str) (metal-aln str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
     (let ((tgt (tc/host-alien-target)))
       (if (equal tgt "")
         (cons (tc/skip "speech Whisper E2E parity: unsupported host target for Alien native object link") "")
         (let* ((obj (cat dir "/rt_speech_e2e.o"))
+               (_ (tc/counters-obj counters tgt dir))
                (r0 (tc/build-open-native-pair open-aln metal-aln tgt dir))
                (r (if (fx= (at r0 0) 0)
                     (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
@@ -213,7 +213,8 @@
                  (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
                  c1)))
       (if (fx= (at c2 0) 0)
-        (append (tc/open-native-objs dir) (list dp i8 fenv))
+        (append (tc/open-native-objs dir)
+                (list dp i8 fenv (tc/counters-path dir)))
         (progn (print-err (cat "[FAIL] speech aux build " (cat tag (cat ": " (at c2 2))))) nil))))
 
   ;; Build pure-Alien rt_speech_e2e binary (diff-ops + whisper-e2e + whisper-state + vad-e2e): (ok . path).
@@ -225,9 +226,8 @@
            (aux (aux-objs cc opt extra dir tag))
            (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
            (defs (list "-DAMPK_SPEECH_STRONG=1"))
-           (wb-defs (append defs (cons "-DAMPK_SPEECH_WB_BRIDGE" (if with-wrap (list "-DAMPK_HAVE_INTERPOSE") nil))))
            (c-w (if (null aux) (vec 1 "" "auxiliary objects")
-                  (sh/exec-cmd (cons cc (append base (append wb-defs (list "-c" harness "-o" wb-o)))) "")))
+                  (sh/exec-cmd (cons cc (append base (append defs (list "-c" harness "-o" wb-o)))) "")))
            (wsrc (if with-wrap (list interpose) nil))
            (lflags (append (if with-wrap (wrap-ld-flags) nil) (append (tc/host-link-libs) (list "-lm"))))
            (c-e (if (fx= (at c-w 0) 0)
@@ -477,7 +477,7 @@
                (pbin (cat dir (cat "/speech_e2e_poison_" tag)))
                (aux (aux-objs cl "-O0" nil dir (cat "p_" tag)))
                (base (append (tc/base-flags) (cons "-O0" (tc/host-isa nil))))
-               (defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_SPEECH_WB_BRIDGE"))
+               (defs (list "-DAMPK_SPEECH_STRONG=1"))
                (lflags (append (tc/host-link-libs) (list "-lm")))
                (srcs (swap-src (hosted-c-srcs) orig mut))
                (cb (if (null aux) (vec 1 "" "aux")

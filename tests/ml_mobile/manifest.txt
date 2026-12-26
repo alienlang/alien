@@ -2,10 +2,13 @@
 # tools/scripts/check-test-hygiene.aln. The suites: line lists the runner's suite ids. Every other line
 # maps one file under tests/ml_mobile/ or lib/ml_mobile/ to the comma-separated suites that exercise it,
 # and every such file appears exactly once.
-suites: manifest pure fmt size kernels builds format plan runtime packer tokenizer mobile wasm metal_emu metal_host speech vision w7_kernels bench_protocol
+suites: manifest pure fmt size abi kernels builds format plan runtime packer tokenizer mobile wasm metal_emu metal_host speech vision w7_kernels bench_protocol
 tests/ml_mobile/manifest.txt manifest
 tests/ml_mobile/run_ml_mobile_tests.aln manifest,fmt,size
-tests/ml_mobile/mlm_test_common.aln kernels,builds,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_emu,metal_host,speech,vision,w7_kernels,bench_protocol,fmt,size
+tests/ml_mobile/mlm_test_common.aln abi,kernels,builds,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_emu,metal_host,speech,vision,w7_kernels,bench_protocol,fmt,size
+tests/ml_mobile/test_abi_pins.aln abi,fmt,size
+tests/ml_mobile/mlm_abi_pins.aln abi,kernels,builds,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_emu,metal_host,speech,vision,w7_kernels,fmt,size
+tests/ml_mobile/mlm_abi_check.aln abi,kernels,builds,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_emu,metal_host,speech,vision,w7_kernels,fmt,size
 tests/ml_mobile/mlm_fixture_lib.aln format,plan,runtime,wasm,fmt,size
 tests/ml_mobile/mlm_xxh64.aln format,runtime,wasm,fmt,size
 tests/ml_mobile/mlm_plan_cases.aln plan,fmt,size
@@ -20,11 +23,10 @@ tests/ml_mobile/mlm_wt_cases.aln builds,fmt,size
 tests/ml_mobile/harness/kernels_bridge.c kernels,size
 tests/ml_mobile/harness/rt_kernels_core.aln kernels,fmt,size
 tests/ml_mobile/harness/rt_tier_calls.aln kernels,builds,fmt,size
-tests/ml_mobile/harness/rt_fenv_bracket.aln kernels,w7_kernels,fmt,size
+tests/ml_mobile/harness/rt_fenv_bracket.aln kernels,builds,w7_kernels,fmt,size
 tests/ml_mobile/harness/rt_kernels_harness.aln kernels,fmt,size
 tests/ml_mobile/harness/rt_kernels_wasm.aln kernels,fmt,size
 tests/ml_mobile/kernels_pack.aln kernels,w7_kernels,fmt,size
-tests/ml_mobile/fenv_test.c builds,size
 tests/ml_mobile/harness/rt_fenv_test.aln builds,fmt,size
 tests/ml_mobile/harness/dispatch_bridge.c builds,size
 tests/ml_mobile/harness/rt_dispatch_core.aln builds,fmt,size
@@ -33,14 +35,13 @@ tests/ml_mobile/harness/rt_dispatch_wasm.aln builds,fmt,size
 tests/ml_mobile/harness/rt_guard_common.aln builds,fmt,size
 tests/ml_mobile/harness/rt_guard_rg.aln builds,fmt,size
 tests/ml_mobile/harness/rt_guard_test.aln builds,fmt,size
-tests/ml_mobile/harness/fenv_hostile.h kernels,builds,w7_kernels,size
+tests/ml_mobile/harness/fenv_hostile.c kernels,builds,w7_kernels,size
 tests/ml_mobile/harness/harness_io.h kernels,builds,format,plan,runtime,tokenizer,speech,vision,w7_kernels,size
 tests/ml_mobile/harness/mlm_a64_bridge.c runtime,speech,vision,size
 tests/ml_mobile/harness/rt_a64_common.aln runtime,speech,vision,fmt,size
 tests/ml_mobile/harness/rt_runtime_a64.aln runtime,fmt,size
 tests/ml_mobile/harness/rt_speech_a64.aln speech,fmt,size
 tests/ml_mobile/harness/rt_vision_a64.aln vision,fmt,size
-tests/ml_mobile/runtime/mlm_mini_env.h speech,vision,size
 tests/ml_mobile/harness/rt_io.aln kernels,builds,format,plan,runtime,tokenizer,speech,vision,w7_kernels,fmt,size
 tests/ml_mobile/harness/rt_out.aln kernels,builds,format,plan,tokenizer,fmt,size
 tests/ml_mobile/harness/rt_out_test.aln builds,fmt,size
@@ -53,19 +54,19 @@ tests/ml_mobile/test_plan.aln plan,fmt,size
 tests/ml_mobile/test_runtime.aln runtime,fmt,size
 tests/ml_mobile/test_packer_rt.aln packer,fmt,size
 tests/ml_mobile/test_tokenizer.aln builds,tokenizer,fmt,size
-tests/ml_mobile/harness/tok_bridge.c tokenizer,size
 tests/ml_mobile/harness/rt_tok_core.aln tokenizer,fmt,size
 tests/ml_mobile/harness/rt_tok_harness.aln tokenizer,fmt,size
 tests/ml_mobile/harness/rt_tok_wasm.aln tokenizer,fmt,size
 tests/ml_mobile/test_mobile.aln mobile,fmt,size
 tests/ml_mobile/ampk_jni_test.c mobile,size
 tests/ml_mobile/runtime/rt_jni_test.aln mobile,fmt,size
-tests/ml_mobile/mock_jni/jni.h mobile,size
+tests/ml_mobile/mock_jni/jni.h abi,mobile,size
 tests/ml_mobile/test_wasm.aln wasm,fmt,size
 tests/ml_mobile/wasm_protocol_test.aln wasm,fmt,size
 tests/ml_mobile/harness/wasm_protocol_shim.mjs wasm
 tests/ml_mobile/test_metal_emu.aln metal_emu,fmt,size
 tests/ml_mobile/msl/msl_tg_rt.h metal_emu,size
+tests/ml_mobile/msl/msl_kernels.h metal_emu,size
 tests/ml_mobile/msl_emu_bridge.cpp metal_emu
 tests/ml_mobile/msl_ftz_bridge.cpp metal_emu
 tests/ml_mobile/msl_mxcsr_bridge.cpp metal_emu
@@ -75,7 +76,6 @@ tests/ml_mobile/msl/rt_msl_cpu_emu.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_ftz_emu.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln metal_emu,fmt,size
 tests/ml_mobile/test_metal_host.aln metal_host,fmt,size
-tests/ml_mobile/metal_host_test.c metal_host,size
 tests/ml_mobile/runtime/rt_metal_host_abi.aln metal_host,fmt,size
 tests/ml_mobile/mlm_metal_gate.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_gate.aln metal_host,fmt,size
@@ -111,6 +111,8 @@ tests/ml_mobile/runtime/rt_hot_alloc.aln runtime,fmt,size
 tests/ml_mobile/runtime_harness.c runtime,size
 tests/ml_mobile/runtime/rt_pool_callbacks.aln runtime,fmt,size
 tests/ml_mobile/runtime/alloc_interpose.c runtime,tokenizer,speech,vision,size
+tests/ml_mobile/runtime/rt_interpose.aln runtime,tokenizer,speech,vision,fmt,size
+tests/ml_mobile/runtime/rt_ip_control.aln runtime,speech,vision,fmt,size
 tests/ml_mobile/harness/format_bridge.c format,plan,size
 tests/ml_mobile/harness/rt_format_core.aln format,plan,fmt,size
 tests/ml_mobile/harness/rt_format_harness.aln format,plan,fmt,size

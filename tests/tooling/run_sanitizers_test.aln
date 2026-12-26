@@ -52,7 +52,7 @@
 ;; FP wrapper ampk_fenv.c is compiled on its own with -frounding-math, as in production.
 (def- mlm-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
-        "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/fenv_test.c"))
+        "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/harness/fenv_hostile.c"))
 
 ;; An ml_mobile unit's architecture flags on this host, matching Makefile's MLM_ISA / MLM_ISA_DOTPROD / MLM_ISA_I8MM.
 (def- mlm-isa ((feat str)) -> (list str) (!io !exec)
@@ -110,7 +110,7 @@
 
 ;; The ml_mobile structural and plan validators with the harness that replays the container fixtures (Section 10.2).
 (def- mlm-format-srcs ((wd str)) -> (list str)
-  (append (mlm-validator-srcs wd) (list "tests/ml_mobile/harness/format_bridge.c")))
+  (mlm-validator-srcs wd))
 
 ;; All harnesses that link the PLAN caller need its hidden Typed Alien-S geometry object.
 (def- mlm-validator-srcs ((wd str)) -> (list str)
@@ -135,15 +135,15 @@
 
 ;; The ml_mobile speech runtime units and Wave 5 speech harness (Section 10.2).
 (def- mlm-speech-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime/speech_harness.c")))
+  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime/speech_harness.c" (sh/path-join wd "mlm_rt_interpose.o"))))
 
 ;; The ml_mobile vision runtime units and Wave 6 vision harness (Section 10.2).
 (def- mlm-vision-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime/vision_harness.c")))
+  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime/vision_harness.c" (sh/path-join wd "mlm_rt_interpose.o"))))
 
-;; The ml_mobile tokenizer bridge sources (Section 7.8 & Section 10.2).
+;; The ml_mobile tokenizer sources and allocation counters (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs ((wd str)) -> (list str)
-  (list "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/harness/tok_bridge.c" (sh/path-join wd "mlm_ampk_view_s.o")
+  (list "ext/ml_mobile/ampk_tok.c" (sh/path-join wd "mlm_rt_interpose.o") (sh/path-join wd "mlm_ampk_view_s.o")
         (sh/path-join wd "mlm_tok_native.o")))
 
 ;; Resolve the Alien --target triple for the current host OS and architecture.
@@ -169,6 +169,13 @@
   (vec label
        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir"
              "--file" src "--out-obj" out)
+       nil nil 300))
+
+;; Compile job for the allocation-event counters of the ml_mobile harnesses, which keep module-level state.
+(def- mlm-counters-job ((wd str)) -> any !exec
+  (vec "ml_mobile rt_interpose.o build"
+       (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir" "--allow-static-mut"
+             "--file" "tests/ml_mobile/runtime/rt_interpose.aln" "--out-obj" (sh/path-join wd "mlm_rt_interpose.o"))
        nil nil 300))
 
 ;; Compile job for the Typed Alien-S db_mobile leaf object <stem>.o built from src (shared across sanitizer tiers).
@@ -863,10 +870,9 @@
                        (mlm-rt-common-srcs wd))
                    (cons (mlm-native-link-job wd t0 "rt_runtime_state" (list "-DAMPK_SPEECH_STRONG=1")
                        (mlm-rt-state-srcs wd))
-                   (cons (mlm-native-link-job wd t0 "rt_speech_e2e" (list "-DAMPK_SPEECH_STRONG=1"
-                       "-DAMPK_SPEECH_WB_BRIDGE") (mlm-speech-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_speech_e2e" (list "-DAMPK_SPEECH_STRONG=1") (mlm-speech-srcs wd))
                    (cons (mlm-native-link-job wd t0 "rt_vision_e2e" (list "-DAMPK_SPEECH_STRONG=1"
-                       "-DAMPK_VISION_STRONG=1" "-DAMPK_VISION_WB_BRIDGE") (mlm-vision-srcs wd))
+                       "-DAMPK_VISION_STRONG=1") (mlm-vision-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs)
                                   (mlm-fp-objs wd (list "scalar" "packed" "math"))
@@ -924,7 +930,8 @@
                                                        "lib/ml_mobile_mods/ml_mobile_whisper_native.aln" "xa-mlm-whisper-e9-src"
                                                        "mlm_whisper_native.o")
                                (mlm-rt-specs wd (mlm-rt-rows)
-                               (append (list (alien-s-leaf-job "ml_mobile rt_pool_callbacks.o build"
+                               (append (list (mlm-counters-job wd)
+                                             (alien-s-leaf-job "ml_mobile rt_pool_callbacks.o build"
                                                "tests/ml_mobile/runtime/rt_pool_callbacks.aln"
                                                (sh/path-join wd "mlm_rt_pool_callbacks.o"))
                                              (mlm-fs-leaf-spec wd "ml_mobile xxh64_native.o build"
@@ -990,6 +997,23 @@
     ((fx> nskip 0) (progn (print (cat "[PASS] run_sanitizers_test PASSED WITH " (str nskip) " SKIP(S)")) 0))
     (t (progn (print "[PASS] run_sanitizers_test ALL PASSED") 0))))
 
+;; Print each [SKIP] line and return how many there are.
+(def- echo-skips ((ls (list str)) (n i64)) -> i64 !io
+  (cond ((null ls) n)
+        ((s/starts-with (car ls) "[SKIP]") (progn (print (car ls)) (echo-skips (cdr ls) (fx+ n 1))))
+        (t (echo-skips (cdr ls) n))))
+
+;; Compare the C layout literals of the ml_mobile harnesses built here with the headers, before anything links them:
+;; (failures . skips).
+(def- mlm-layout-check () -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((r (sh/with-temp-dir "alien-san-abi"
+              (lambda ((d str)) -> any
+                (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_abi_pins.aln" d) ""))))
+         (skips (echo-skips (s/split-lines (at r 1)) 0)))
+    (if (fx= (at r 0) 0)
+      (progn (print "[PASS] ml_mobile harness layouts match the headers") (cons 0 skips))
+      (progn (print (cat "[FAIL] ml_mobile harness layouts: " (at r 2))) (cons 1 skips)))))
+
 ;; Gate entry point: preflight compilers, probe tiers, run inside a private temp dir, and print the verdict.
 (def xa-cli-main () (!io !fs !fs-ro !exec !actors !try)
   (let* ((strict (not (null (member "--strict" (cdr (sys-argv))))))
@@ -1019,9 +1043,10 @@
              (dp-unknown (mlm-dotprod-unknown))
              (_d (if dp-unknown (print "[SKIP] ml_mobile fenv_test dotprod: the host DotProd probe is unavailable")
                  nil))
-             (nskip (fx+ (fx+ (if (null asan) 1 0) (if dp-unknown 1 0)) (fx+ (if (null trap) 1 0) (if vg-run 0 1))))
-             (bad (if (null tiers)
-                    0
+             (layouts (if (null tiers) (cons 0 0) (mlm-layout-check)))
+             (nskip (fx+ (fx+ (fx+ (cdr layouts) (if (null asan) 1 0)) (if dp-unknown 1 0)) (fx+ (if (null trap) 1 0) (if vg-run 0 1))))
+             (bad (if (or (null tiers) (fx> (car layouts) 0))
+                    (car layouts)
                     (sh/with-temp-dir "alien-san" (lambda ((wd str)) -> i64 (run-tiers wd tiers trap vg)))))
              (ms (fx/ (- (sys-time-ns) t0) 1000000)))
         (print (cat "SUMMARY: fail=" (str bad) " SKIP=" (str nskip) (if strict " (strict)" "") " in " (str ms) " ms"))

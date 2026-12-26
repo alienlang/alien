@@ -23,16 +23,17 @@
 (import ml_mobile.tok_unicode :as tu)
 (import ml_mobile.ref_tok :as rt)
 (import ml.llama3_tokenizer :as l3)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "hosted" (list "tests/ml_mobile/harness/tok_bridge.c"))
-        (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+  (list (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+        (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "nolibc" (list "tests/ml_mobile/harness/tok_bridge.c" "tests/ml_mobile/harness/nolibc_start.c"))
-        (cons "wasm" (list "tests/ml_mobile/harness/tok_bridge.c" "tests/ml_mobile/harness/harness_wasm.c"))
+        (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
+        (cons "wasm" (list "tests/ml_mobile/harness/harness_wasm.c"))
         (cons "tok-aln" (list "tests/ml_mobile/harness/rt_tok_harness.aln"))
         (cons "tok-wasm-aln" (list "tests/ml_mobile/harness/rt_tok_wasm.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))
@@ -463,6 +464,9 @@
       (cond
         ((not (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] tok_harness") (not (s/contains (at r 1) "[FAIL]"))))
          (print-err (cat "[FAIL] tokenizer " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))))) 1)
+        ((not (eq (s/starts-with label "zero-alloc") (s/contains (at r 1) "[PASS] tok_harness zero-alloc:")))
+         (print-err (cat "[FAIL] tokenizer " label ": the harness and the build disagree about the allocation wrappers"))
+         1)
         ((and (equal label "clang-O2") (fx> ms 5000))
          (print-err (cat "[FAIL] tokenizer 64 KiB worst-case timing exceeded 5000 ms (" (cat (str ms) " ms)"))) 1)
         (t (print (cat "[PASS] tokenizer " (cat label (cat " (" (cat (str ms) (cat " ms): " (s/trim (at r 1)))))))) 0)))))
@@ -474,6 +478,9 @@
     (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
                        "--caps" "ffi,io,fs" "--target" tgt "--file" (input-of "tok-aln") "--out-obj" out) "")))
 
+;; The allocation-event counters every native build links. Only the zero-allocation build also links the wrappers.
+(def- counters ((tgt str) (dir str)) -> str !exec (tc/counters-obj (input-of "counters") tgt dir))
+
 ;; Build & run native hosted builds (Clang, GCC, trapping UBSan, Linux --wrap zero-alloc).
 (def- run-native ((dir str) (fix str) (full bool)) -> i64 (!io !fs-ro !exec)
   (let* ((cl (sh/sys-which "clang"))
@@ -482,9 +489,9 @@
          (al-o (cat dir "/rt-tok-host.o"))
          (tgt (tc/host-alien-target))
          (ca (compile-tok-aln tgt al-o))
-         (srcs (cons "ext/ml_mobile/ampk_tok.c" (inputs-of "hosted")))
+         (srcs (list "ext/ml_mobile/ampk_tok.c"))
          (ltail (if (fx= (at ca 0) 0)
-                  (append (list al-o (tc/view-obj tgt dir) (tc/wt-obj "tok" tgt dir))
+                  (append (list al-o (tc/view-obj tgt dir) (tc/wt-obj "tok" tgt dir) (counters tgt dir))
                           (append (tc/host-link-libs) (list "-lm")))
                   nil))
          (f-cl (if (null cl)
@@ -521,7 +528,7 @@
                  ((not is-lin) (tc/skip "tokenizer zero-alloc: GNU ld --wrap unavailable on this OS"))
                  ((null cl) (tc/skip "tokenizer zero-alloc: clang not found"))
                  (t (let* ((zbin (cat dir "/tok_zalloc"))
-                           (wfl (list "-DAMPK_HAVE_INTERPOSE" "-Wl,--wrap=malloc" "-Wl,--wrap=calloc"
+                           (wfl (list "-Wl,--wrap=malloc" "-Wl,--wrap=calloc"
                                       "-Wl,--wrap=realloc"
                                       "-Wl,--wrap=free" "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap"
                                       "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create"))
@@ -579,7 +586,7 @@
                                                    (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                                                                  "-nostdlibinc" "-fno-stack-protector"
                                                                  "-Os" "-nostdlib" "-static" (cat "--ld-path=" lld))
-                                                           (append srcs (tc/nolibc-objs (input-of "mem") (input-of "io") dir) (list al-o view tok "-o" bin))))) "")
+                                                           (append srcs (tc/nolibc-objs (input-of "mem") (input-of "io") dir) (list al-o view tok (counters "aarch64-linux" dir) "-o" bin))))) "")
                      ca)))
            (run-harness "aarch64" c (list qemu "-cpu" "max" bin fix)))))))
 
@@ -671,7 +678,7 @@
       (progn (print-err "[FAIL] tokenizer hostile guards") 1))))
 
 ;; Entry point (supports --fast, --full, and --emit DIR for tests/tooling/run_sanitizers_test.aln).
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (emit-only (and (pairp args) (equal (car args) "--emit")))
          (full (and (pairp args) (equal (car args) "--full")))
@@ -698,3 +705,7 @@
           ((fx> fails 0) (print-err (cat "[FAIL] tokenizer: " (cat (str fails) " check(s) failed"))) 1)
           ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] tokenizer: " (cat (str skips) " skipped check(s) above are NOT verified"))) 0)
           (t (print "[PASS] tokenizer: all checks passed, 0 skipped") 0))))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (abi/layouts-ok-p "") (run-cli) 1))

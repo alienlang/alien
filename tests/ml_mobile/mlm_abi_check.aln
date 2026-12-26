@@ -1,0 +1,92 @@
+;;; tests/ml_mobile/mlm_abi_check.aln -- Compile the rows of mlm_abi_pins.aln against the ext/ml_mobile headers, with
+;;; every compiler and target the harnesses are built for. The abi suite calls check-all; every script that builds a
+;;; harness calls layouts-ok-p first, so running one by hand or from another gate cannot use stale literals.
+
+(module mlm_abi_check
+  (import mlm_abi_pins :as ap)
+  (import mlm_test_common :as tc)
+  (import sh :as sh)
+  (import str :as s)
+  (export check-all layouts-ok-p)
+
+  ;; One compiler run: its display name, its path (nil when missing) and the probe it compiles.
+  (struct Job (name str) (cc (? str)) (probe ap/Probe))
+
+  ;; name on this host unless it is Clang under another name.
+  (def- real-gnu ((name str)) -> (? str) (!io !fs-ro !exec)
+    (let ((cc (sh/sys-which name)))
+      (if (or (null cc) (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang")) nil cc)))
+
+  ;; Every compiler run. Each C target compiles all rows with ampk.h first, then the status rows with ampk_numerics.h
+  ;; first. The Metal bridges are C++, so both C++ compilers state the host rows too.
+  (def- jobs ((dir str) (jni bool)) -> (list Job) (!io !fs !fs-ro !exec)
+    (let ((cl (sh/sys-which "clang")) (gc (real-gnu "gcc")) (wcl (tc/find-wasm-clang dir))
+          (c (lambda ((name str) (cc (? str)) (target str) (order str) (j bool)) -> Job
+               (make-job name cc (ap/make-probe target "c" order j)))))
+      (list (c "clang" cl "host" "ampk.h" jni) (c "clang" cl "host" "ampk_numerics.h" nil)
+            (c "gcc" gc "host" "ampk.h" jni) (c "gcc" gc "host" "ampk_numerics.h" nil)
+            (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "a64" "ampk_numerics.h" nil)
+            (c "clang" wcl "wasm32" "ampk.h" nil) (c "clang" wcl "wasm32" "ampk_numerics.h" nil)
+            (make-job "clang++" (sh/sys-which "clang++") (ap/make-probe "host" "c++" "ampk.h" nil))
+            (make-job "g++" (real-gnu "g++") (ap/make-probe "host" "c++" "ampk.h" nil)))))
+
+  ;; Compiler flags that select a probe's target and language; jni-dir holds jni.h.
+  (def- probe-flags ((p ap/Probe) (jni-dir str)) -> (list str) (!io !fs-ro !exec)
+    (append
+      (if (equal (ap/probe-lang p) "c++") (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile") (tc/base-flags))
+      (cond
+        ((equal (ap/probe-target p) "a64")
+         (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc"))
+        ((equal (ap/probe-target p) "wasm32") (list "--target=wasm32-unknown-unknown" "-ffreestanding"))
+        ((ap/probe-jni p) (cons (cat "-I" jni-dir) (tc/host-isa nil)))
+        (t (tc/host-isa nil)))))
+
+  ;; Compile one probe without output.
+  (def- compile-probe ((cc str) (flags (list str)) (p ap/Probe) (negate bool) (dir str)) -> (vec any) (!io !fs !exec)
+    (let ((src (cat dir "/abi_probe." (if (equal (ap/probe-lang p) "c++") "cpp" "c"))))
+      (write-file src (ap/probe-text p negate))
+      (sh/exec-cmd (cons cc (append flags (list "-O0" "-fsyntax-only" src))) "")))
+
+  ;; How many diagnostics report a failed static assertion.
+  (def- count-failed ((lines (list str)) (n i64)) -> i64
+    (cond ((null lines) n)
+          ((and (s/contains (car lines) "error: ") (s/contains (car lines) "static"))
+           (count-failed (cdr lines) (fx+ n 1)))
+          (t (count-failed (cdr lines) n))))
+
+  ;; Every row must match, and the negated probe must fail on each of its lines: a row the compiler never judged, or a
+  ;; compiler that judges nothing, would pass both ways. With strict, report each run and each missing compiler.
+  (def- check ((j Job) (dir str) (jni-dir str) (strict bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((cc (job-cc j)) (p (job-probe j)) (n (ap/row-count p))
+           (label (cat "abi pins " (ap/probe-target p) " " (job-name j) ", " (ap/probe-order p) " first")))
+      (if (null cc)
+        (if strict (tc/skip (cat label ": compiler not found")) 0)
+        (let* ((flags (probe-flags p jni-dir)) (r (compile-probe cc flags p nil dir))
+               (limit (if (s/starts-with (job-name j) "clang") "-ferror-limit=0" "-fmax-errors=0"))
+               (failed (if (fx= (at r 0) 0)
+                         (count-failed (s/split-lines (at (compile-probe cc (append flags (list limit)) p t dir) 2)) 0)
+                         n)))
+          (cond
+            ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label ": a harness literal differs from its header: " (at r 2))) 1)
+            ((not (fx= failed n))
+             (print-err (cat "[FAIL] " label ": the negated probe fails " (str failed) " of " (str n) " rows")) 1)
+            (t (if strict (print (cat "[PASS] " label ": " (str n) " rows match the headers")) nil) 0))))))
+
+  ;; Run the jobs in order; returns failures and skip marks.
+  (def- check-jobs ((js (list Job)) (dir str) (jni-dir str) (strict bool) (acc i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null js) acc
+      (check-jobs (cdr js) dir jni-dir strict (fx+ acc (check (car js) dir jni-dir strict)))))
+
+  ;; Check every row with every compiler, reporting each run; returns failures and skip marks.
+  (def check-all ((dir str) (jni-dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (check-jobs (jobs dir t) dir jni-dir t 0))
+
+  ;; Whether every row matches under each compiler present. Silent unless a row differs. jni-dir is "" for a script that
+  ;; does not use the JNI rows.
+  (def layouts-ok-p ((jni-dir str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((d (sh/mktemp-dir "mlm-abi")))
+      (if (null d)
+        (progn (print-err "[FAIL] abi pins: no temporary directory") nil)
+        (let ((r (check-jobs (jobs d (not (equal jni-dir ""))) d jni-dir nil 0)))
+          (sh/rm-rf d)
+          (fx= r 0))))))

@@ -711,27 +711,25 @@
 
 ;; Test 11: Direct white-box ampk_metal_init tag, allowance overflow, per-span maxBufferLength, and zero-size guards.
 (def- test-direct-init-and-span-maxbuf ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !ffi)
-  (if (not (fx= (ma/wb-has-msl) 1))
-    (progn (print "[SKIP] rt_metal_host: t11 direct init/span-maxbuf skipped (no MSL source)") 0)
-    (progn
-      (ma/reset-all-hooks cbox)
-      (let ((oe (fc/xalloc 192)) (opts (fc/xalloc 64)) (out-m (fc/xalloc 8)) (err (fc/xalloc 16)))
-        (if (or (= oe 0) (= opts 0) (= out-m 0) (= err 0))
-          (progn (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree oe)
-                 (ma/fail-msg "t11 direct init/span-maxbuf alloc"))
-          (progn
-            (ma/write-override-env oe sp 16777216)
-            (ma/set-env-hook oe)
-            (ma/write-open-opts-mtl opts (ma/k-w-copy) 2 (ma/k-be-cpu) 268435456 1 (ma/k-pol-any))
-            (let* ((rc (ma/open-path q-path opts out-m err))
-                   (m (ffi-read-ptr out-m 0))
-                   (ok (and (fx= rc (ma/k-ok)) (not (= m 0))
-                            (run-direct-init-checks m (ma/wb-model-size) (ffi-ptr-add oe 56) err sp)))
-                   (_ (fc/close-if-open out-m))
-                   (_ (ma/reset-all-hooks cbox))
-                   (ok-all (and ok (ma/check-ledger-eq 0 0))))
-              (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree oe)
-              (if ok-all 0 (ma/fail-msg "t11 direct init/span-maxbuf")))))))))
+  (progn
+    (ma/reset-all-hooks cbox)
+    (let ((oe (fc/xalloc 192)) (opts (fc/xalloc 64)) (out-m (fc/xalloc 8)) (err (fc/xalloc 16)))
+      (if (or (= oe 0) (= opts 0) (= out-m 0) (= err 0))
+        (progn (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree oe)
+               (ma/fail-msg "t11 direct init/span-maxbuf alloc"))
+        (progn
+          (ma/write-override-env oe sp 16777216)
+          (ma/set-env-hook oe)
+          (ma/write-open-opts-mtl opts (ma/k-w-copy) 2 (ma/k-be-cpu) 268435456 1 (ma/k-pol-any))
+          (let* ((rc (ma/open-path q-path opts out-m err))
+                 (m (ffi-read-ptr out-m 0))
+                 (ok (and (fx= rc (ma/k-ok)) (not (= m 0))
+                          (run-direct-init-checks m (ma/wb-model-size) (ffi-ptr-add oe 56) err sp)))
+                 (_ (fc/close-if-open out-m))
+                 (_ (ma/reset-all-hooks cbox))
+                 (ok-all (and ok (ma/check-ledger-eq 0 0))))
+            (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree oe)
+            (if ok-all 0 (ma/fail-msg "t11 direct init/span-maxbuf"))))))))
 
 ;; Direct leaf boundary checks: string matchers, str_copy, O(1) entry_valid, and lookup_op.
 (def- check-leaf-str-and-entry () -> bool (!ffi)
@@ -1865,19 +1863,16 @@
       (progn (print-err "usage: rt_metal_host <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>") 2)
       (let* ((sp (ma/make-str-pool))
              (cbox (ma/make-create-box))
-             (rc (run-all-suites (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) sp cbox))
-             (has-msl (fx= (ma/wb-has-msl) 1)))
+             (rc (run-all-suites (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) sp cbox)))
         (ma/reset-all-hooks cbox)
         (ma/set-create-cb (ffi-null-ptr) (ffi-null-ptr))
         (fc/xfree cbox)
         (ma/free-str-pool sp)
         (if (fx= rc 0)
           (progn
-            (print (if has-msl
-                     (cat "[PASS] rt_metal_host: all 12 Step 4/9/10 qualification, profile policy, "
-                          (cat "cross-profile, device-binding, speech-non-text, 9-term envelope, "
-                               (cat "maxBufferLength, footprint, cmd-err, white-box plan/init & "
-                                    "freestanding leaf boundary suites passed")))
-                     "[PASS] rt_metal_host: 11 suites passed (t11 skipped: no MSL source)"))
+            (print (cat "[PASS] rt_metal_host: all 12 Step 4/9/10 qualification, profile policy, "
+                        "cross-profile, device-binding, speech-non-text, 9-term envelope, "
+                        "maxBufferLength, footprint, cmd-err, white-box plan/init & "
+                        "freestanding leaf boundary suites passed"))
             0)
           1)))))

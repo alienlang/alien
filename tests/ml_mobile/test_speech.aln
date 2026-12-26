@@ -45,6 +45,7 @@
 (import ml_mobile.pack_io_common :as pic)
 (import ml_mobile.whisper_pack_io :as wio)
 (import ml_mobile.packer_speech :as ps)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import test_speech_host :as shost)
 
@@ -53,6 +54,7 @@
   (list (cons "harness" (list "tests/ml_mobile/runtime/speech_harness.c"))
         (cons "rt-speech" (list "tests/ml_mobile/runtime/rt_speech_e2e.aln"))
         (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+        (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "a64-bridge" (list "tests/ml_mobile/harness/mlm_a64_bridge.c"))
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_speech_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
@@ -1328,8 +1330,7 @@
                                           (tc/runtime-leaves (input-of "open-native") "aarch64-linux" dir t)
                                           (list alno dp i8 fenv "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
-                                                      (append tgt (list "-DAMPK_A64_BRIDGE_SPEECH"
-                                                                        "-DAMPK_SPEECH_STRONG=1"
+                                                      (append tgt (list "-DAMPK_SPEECH_STRONG=1"
                                                                         "-nostdlib" "-static" (cat "--ld-path=" lld))
                                                               (append srcs tail)))) ""))
                       (car e10r))))
@@ -1603,7 +1604,7 @@
                " (en+multi) + Silero VAD bit-exact, 0 memory.grow after open');\n"))))
 
 ;; Entry point (supports --emit DIR for tests/tooling/run_sanitizers_test.aln, --fast DIR, --full DIR).
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (emit-only (and (pairp args) (equal (car args) "--emit")))
          (full (and (pairp args) (equal (car args) "--full")))
@@ -1640,7 +1641,7 @@
                (progn (print (cat
                    "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
                                   (cat (str skips) " skipped check(s) above are NOT verified)"))) 0))))
-          (t (let* ((ao (shost/build-rt-speech-obj (input-of "rt-speech") (input-of "open-native")
+          (t (let* ((ao (shost/build-rt-speech-obj (input-of "rt-speech") (input-of "counters") (input-of "open-native")
                                                    (input-of "metal-native") dir))
                     (r-ao (car ao)) (rt-obj (cdr ao)))
                (cond
@@ -1692,3 +1693,7 @@
                             (t (print
                                 (cat "[PASS] speech: all differential, Whisper, VAD, AArch64 and Wasm checks"
                                      " passed, 0 skipped")) 0))))))))))))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (abi/layouts-ok-p "") (run-cli) 1))

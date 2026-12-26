@@ -1,7 +1,5 @@
 /* KHV1 observes the actual header-only math and SIMD operations, preserving binary32 words. */
-#define HX_BRACKET_IMPL
 #define HX_TIER_IMPL
-#include "fenv_hostile.h"
 #include "harness_io.h"
 #include "ampk_math.h"
 

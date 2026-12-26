@@ -44,7 +44,7 @@
       (let ((m (md/mini-program e 2))) (if (= m 0) (md/k-err-arg) (c-exec-image m)))
       (md/k-err-arg)))
 
-  ;; Mirrored vision diff-ops opcodes, flags, and META offsets (pinned in vision_harness.c).
+  ;; Mirrored vision diff-ops opcodes, flags, and META offsets (pinned in mlm_abi_pins.aln).
   ;; AMPK_OP_LAYERNORM opcode (3).
   (def- op-layernorm () -> i64 3)
   ;; AMPK_OP_GELU opcode (11).

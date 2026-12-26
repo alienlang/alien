@@ -1,7 +1,7 @@
 ;;; tests/ml_mobile/harness/rt_tok_core.aln -- Shared Pure-Alien tokenizer differential & 64 KiB stress
 ;;; harness core (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.2, 7.8 and 10.2).
 ;;; Runs identically on hosted x86-64 (clang/gcc/UBSan/--wrap zero-alloc), freestanding AArch64,
-;;; and Wasm32 (Node/Bun). tests/ml_mobile/harness/tok_bridge.c pins the C struct layouts used here.
+;;; and Wasm32 (Node/Bun). tests/ml_mobile/mlm_abi_pins.aln pins the C struct layouts used here.
 
 (module rt_tok_core
   (export tok-harness-run)

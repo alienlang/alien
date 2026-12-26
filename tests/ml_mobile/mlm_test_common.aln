@@ -18,7 +18,7 @@
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj plan-obj layout-obj
-          wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj wasm-mem-obj
+          wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj counters-obj counters-path wasm-mem-obj
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
           check-header-constants wasm-mem-grow-count wasm-opcode-counts
@@ -592,6 +592,10 @@
 
   ;; One Typed Alien-S test leaf file with the authority flags it needs.
   (def leaf-obj ((src str) (tgt str) (dir str) (flags (list str))) -> str !exec (harness-obj src tgt dir flags))
+
+  ;; The allocation-event counters keep module-level state. counters-path names a host build of them made earlier in dir.
+  (def counters-obj ((src str) (tgt str) (dir str)) -> str !exec (leaf-obj src tgt dir (list "--allow-static-mut")))
+  (def counters-path ((dir str)) -> str (!io !exec) (cat dir "/rt_interpose.aln-" (host-alien-target) ".o"))
 
   ;; Wasm32 shares the byte operations but needs neither syscall nor static authority.
   (def wasm-mem-obj ((src str) (dir str)) -> str !exec (harness-obj src "wasm32-none" dir nil))

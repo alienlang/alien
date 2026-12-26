@@ -1,4 +1,4 @@
-/* Minimal C11 FENV/clock/Alien--lib bridge for Pure-Alien rt_w7_harness.aln
+/* Minimal C11 clock/Alien--lib bridge for Pure-Alien rt_w7_harness.aln
  * (Section 12 Wave 7). Benchmark loops measure C->--lib calls, not Alien FFI overhead. */
 #if !defined(AMPK_NOLIBC)
 #define _POSIX_C_SOURCE 200809L
@@ -11,10 +11,6 @@
 #include <stdint.h>
 #endif
 
-#define HX_BRACKET_IMPL
-#include "harness/fenv_hostile.h"
-#include "harness/harness_io.h"
-#include "ampk_fenv.h"
 #include "ampk_kernels.h"
 
 extern int alien_lib_init(void);
@@ -52,21 +48,13 @@ static uint64_t now_ns(void) {
 static uint64_t d2u(double d) { uint64_t u = 0; AMPK_MEMCPY(&u, &d, 8); return u; }
 
 int32_t w7b_lib_ctrl(int32_t op) { return op ? alien_lib_shutdown() : alien_lib_init(); }
-/* Bits 0..1 = arch (0=x64, 1=a64, 2=other), bit 2 = AMPK_NOLIBC. */
-int32_t w7b_arch_flags(void) {
-    int32_t f =
-#if defined(__x86_64__)
-        0
-#elif defined(__aarch64__)
-        1
-#else
-        2
-#endif
-        ;
+/* 1 in the freestanding AArch64 build, whose benchmarks run fewer iterations. */
+int32_t w7b_is_nolibc(void) {
 #if defined(AMPK_NOLIBC)
-    f |= 4;
+    return 1;
+#else
+    return 0;
 #endif
-    return f;
 }
 uint32_t w7b_dot_one(int32_t kind, const void *t, const void *w, const void *a, int64_t nb) {
     const uint8_t *wb = (const uint8_t *)w, *ab = (const uint8_t *)a;

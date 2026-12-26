@@ -21,21 +21,6 @@ extern "C" {
 #include "ampk_rt_internal.h"
 }
 
-static_assert(sizeof(ampk_mtl_op_args) == 144u && offsetof(ampk_mtl_op_args, status_off) == 0u &&
-              offsetof(ampk_mtl_op_args, in0_off) == 8u && offsetof(ampk_mtl_op_args, in1_off) == 16u &&
-              offsetof(ampk_mtl_op_args, out_off) == 24u && offsetof(ampk_mtl_op_args, wq_off) == 32u &&
-              offsetof(ampk_mtl_op_args, ws_off) == 40u && offsetof(ampk_mtl_op_args, aux_off) == 48u &&
-              offsetof(ampk_mtl_op_args, kv_base_off) == 56u && offsetof(ampk_mtl_op_args, kv_side_stride) == 64u &&
-              offsetof(ampk_mtl_op_args, kv_head_stride) == 72u && offsetof(ampk_mtl_op_args, in0_stride) == 80u &&
-              offsetof(ampk_mtl_op_args, in1_stride) == 84u && offsetof(ampk_mtl_op_args, out_stride) == 88u &&
-              offsetof(ampk_mtl_op_args, op) == 92u && offsetof(ampk_mtl_op_args, flags) == 96u &&
-              offsetof(ampk_mtl_op_args, n_rows) == 100u && offsetof(ampk_mtl_op_args, pos) == 104u &&
-              offsetof(ampk_mtl_op_args, dim0) == 108u && offsetof(ampk_mtl_op_args, dim1) == 112u &&
-              offsetof(ampk_mtl_op_args, dim2) == 116u && offsetof(ampk_mtl_op_args, dt) == 120u &&
-              offsetof(ampk_mtl_op_args, layout) == 124u && offsetof(ampk_mtl_op_args, kv_row_bytes) == 128u &&
-              offsetof(ampk_mtl_op_args, f0) == 132u,
-              "ampk_mtl_op_args ABI pin");
-
 template <typename F>
 struct MslTgRt {
     struct TgState {

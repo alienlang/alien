@@ -1,0 +1,28 @@
+#!/usr/bin/env alien-run
+;;; tests/ml_mobile/test_abi_pins.aln -- Check every C constant and struct layout of mlm_abi_pins.aln against the
+;;; ext/ml_mobile headers, and that each compiler judges every row.
+;;; Usage: test_abi_pins.aln [--fast|--full] SCRATCH_DIR
+
+(import mlm_abi_check :as abi)
+(import mlm_test_common :as tc)
+(import sh :as sh)
+(import str :as s)
+
+;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
+(def- suite-inputs () -> (list (pair str (list str)))
+  (list (cons "mock-jni" (list "tests/ml_mobile/mock_jni/jni.h"))))
+
+;; The single file of an input group.
+(def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
+
+;; Check each compiler and target the harnesses run on.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args)))
+    (if (not (and (pairp rest) (null (cdr rest))))
+      (progn (print-err "usage: test_abi_pins.aln [--fast|--full] SCRATCH_DIR") 2)
+      (let ((r (progn (sh/mkdir-p (car rest)) (abi/check-all (car rest) (sh/dirname (input-of "mock-jni"))))))
+        (cond
+          ((fx> (tc/fails-of r) 0) (print-err "[FAIL] abi pins: a harness literal differs from its header") 1)
+          ((fx> (tc/skips-of r) 0) (print "[PASS-WITH-SKIPS] abi pins: every compiled target matches") 0)
+          (t (print "[PASS] abi pins: every target matches") 0))))))

@@ -12,7 +12,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host" "speech" "vision" "w7_kernels" "bench_protocol"))
+  (list "manifest" "pure" "fmt" "size" "abi" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host" "speech" "vision" "w7_kernels" "bench_protocol"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -28,6 +28,9 @@
            (list "strict build (none) bench/verify/ml_mobile/verify_vision.aln")))
     ((equal id "fmt") (list (list "alien-fmt --check")))
     ((equal id "size") (list (list "size canaries") (list "size:")))
+    ((equal id "abi")
+     (list (list "abi pins host clang,") (list "abi pins host gcc,") (list "abi pins a64") (list "abi pins wasm32")
+           (list "ampk_numerics.h first") (list "abi pins host clang++") (list "abi pins host g++") (list "abi pins:")))
     ((equal id "kernels")
      (list (list "harness rejects" "harness negative cases") (list "tier clang-o2" "bit-exact kernels clang")
            (list "tier gcc-o2" "bit-exact kernels gcc") (list "asan+ubsan") (list "trapping ubsan")
@@ -142,6 +145,7 @@
 ;; The script that implements a child-script suite, or nil for the suites this runner runs in process.
 (def- suite-script ((id str)) -> (? str)
   (cond
+    ((equal id "abi") "tests/ml_mobile/test_abi_pins.aln")
     ((equal id "kernels") "tests/ml_mobile/test_kernels_bitexact.aln")
     ((equal id "builds") "tests/ml_mobile/test_kernel_builds.aln")
     ((equal id "format") "tests/ml_mobile/test_format.aln")
@@ -669,6 +673,15 @@
     ((or (s/starts-with (car args) "-") (not (null scratch))) (vec nil tier jobs suite scratch))
     (t (parse-args (cdr args) tier jobs suite (car args)))))
 
+;; Each harness script compares its C layout literals with the headers itself. Only the abi suite also proves that the
+;; compilers judge every row, so a subset that runs any child script runs that suite too.
+(def- with-abi ((ids (list str))) -> (list str)
+  (if (or (member "abi" ids) (not (any-script ids))) ids (cons "abi" ids)))
+
+;; Whether some suite runs as a child script.
+(def- any-script ((ids (list str))) -> bool
+  (and (pairp ids) (or (not (null (suite-script (car ids)))) (any-script (cdr ids)))))
+
 ;; A single in-process child already has a private directory. Top-level subsets may omit scratch.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((p (parse-args (cdr (sys-argv)) "--fast" 4 nil nil))
@@ -678,5 +691,5 @@
        (print-err "usage: run_ml_mobile_tests.aln [--fast|--full] [--jobs N] [--suite ID[,ID...] [DIR] | DIR]")
        2)
       ((and dir sel (null (cdr ids)) (null (suite-script sel))) (run-suite sel dir))
-      (dir (run-selected ids (at p 1) (at p 2) dir))
-      (t (sh/with-temp-dir "mlm-suites" (lambda (d) (run-selected ids (at p 1) (at p 2) d)))))))
+      (dir (run-selected (with-abi ids) (at p 1) (at p 2) dir))
+      (t (sh/with-temp-dir "mlm-suites" (lambda (d) (run-selected (with-abi ids) (at p 1) (at p 2) d)))))))

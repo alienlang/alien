@@ -2,11 +2,14 @@
 ;;; for Pure-Alien tokenizer differential & stress harness (tests/ml_mobile/harness/rt_tok_core.aln).
 
 (import rt_tok_core :as tc)
-(import rt_io :only (x-buf-alloc x-buf-free x-read-file x-file-free))
+(import rt_io :only (x-guarded x-guarded-free x-buf-alloc x-buf-free x-read-file x-file-free))
 (import rt_out :only (x-puts))
 
 (extern-c x-tokenize "ampk_tokenize"
   ((m c-ptr) (text c-ptr) (len u64) (flags u32) (out c-ptr) (cap i32) (out-n c-ptr) (err c-ptr)) -> i32)
+(extern-c x-create "pthread_create"
+          ((thread c-ptr) (attr c-ptr) (start (c-fn ((arg c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+(extern-c x-join "pthread_join" ((thread u64) (result c-ptr)) -> i32)
 (extern-c x-has-ip "ampk_wb_has_interpose" () -> i32)
 (extern-c x-ip-arm "ampk_interpose_arm" ((on i32)) -> void)
 (extern-c x-ip-total "ampk_interpose_total" ((oa c-ptr) (om c-ptr) (ot c-ptr)) -> u64)
@@ -15,9 +18,31 @@
 (def- tokenize ((m int) (text int) (n i64) (flags i64) (out int) (cap i64) (out-n int) (err int)) -> i64 !ffi
   (x-tokenize m text n flags out cap out-n err))
 
+;; The control thread's start routine. A thread that Alien did not create gets 0 without running this body.
+(def- idle ((arg int)) -> int 0)
+
+;; Make two allocation, three mapping and one thread event with b as scratch; t when every call worked.
+(def- control-calls ((b int)) -> bool !ffi
+  (let* ((p (x-buf-alloc 8)) (g (x-guarded 8))
+         (rc (x-create b 0 (ffi-callback idle ((arg c-ptr)) -> c-ptr) 0)))
+    (if (= p 0) nil (x-buf-free p 8))
+    (if (= g 0) nil (x-guarded-free g 8 0))
+    (and (not (= p 0)) (not (= g 0)) (fx= rc 0) (fx= (x-join (ffi-read-u64 b 0) 0) 0))))
+
+;; Whether the allocation wrappers are linked. Each counter must first see exactly its control calls.
+(def- wrappers-linked () -> int !ffi
+  (if (fx= (x-has-ip) 0) 0
+    (let* ((b (x-buf-alloc 32))
+           (ran (progn (x-ip-arm 1) (control-calls b)))
+           (total (progn (x-ip-arm 0) (x-ip-total (ffi-ptr-add b 8) (ffi-ptr-add b 16) (ffi-ptr-add b 24))))
+           (a (ffi-read-u64 b 8)) (m (ffi-read-u64 b 16)) (n (ffi-read-u64 b 24)))
+      (x-buf-free b 32)
+      (if (and ran (= total 6) (= a 2) (= m 3) (= n 1)) 1
+        (error (cat "the allocation wrappers do not count: alloc=" (str a) " map=" (str m) " thread=" (str n)))))))
+
 ;; Interposer control for tok-harness-run (0 = linked?, 1 = arm, 2 = disarm, 3 = total events).
 (def- interpose ((op i64)) -> int !ffi
-  (cond ((fx= op 0) (x-has-ip))
+  (cond ((fx= op 0) (wrappers-linked))
         ((fx= op 3) (x-ip-total 0 0 0))
         (t (x-ip-arm (if (fx= op 1) 1 0)) 0)))
 
