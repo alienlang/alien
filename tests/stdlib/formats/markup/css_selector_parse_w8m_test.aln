@@ -360,9 +360,92 @@
                    (payload (cat s1 s2 s3 s4 "COUNT=" (str total) ";")))
               (values (hex-str (sha256 payload) 0 (strbuf-new 64)) total))))))))
 
+;; Asserts that selector src parses Ok and its first complex specificity equals (wa wb wc).
+(def- assert-spec ((src str) (wa i64) (wb i64) (wc i64) (label str)) -> i64
+  (match (cp/css-parse-selector src)
+    ((res/Err m) (assert-eq nil (cat label ": parse err " m)))
+    ((res/Ok sel)
+     (let ((sp (cp/css-selector-specificity sel)))
+       (assert-eq (and (pairp sp) (equal (car sp) (list wa wb wc))) (cat label ": spec mismatch"))))))
+
+;; Asserts that selector src parses Ok with exact of-type and has flags.
+(def- assert-flags ((src str) (want-ot bool) (want-has bool) (label str)) -> i64
+  (match (cp/css-parse-selector src)
+    ((res/Err m) (assert-eq nil (cat label ": parse err " m)))
+    ((res/Ok sel)
+     (assert-eq (and (eq (cp/cssselector-of-type sel) want-ot) (eq (cp/cssselector-has sel) want-has))
+                (cat label ": flags mismatch")))))
+
+;; Asserts that selector src fails with exact error message want-err.
+(def- assert-err ((src str) (want-err str) (label str)) -> i64
+  (match (cp/css-parse-selector src)
+    ((res/Ok _) (assert-eq nil (cat label ": expected Err")))
+    ((res/Err m) (assert-eq (equal m want-err) (cat label ": got " m)))))
+
+;; Checks parse-str boundary lengths 0..16 across type, .class, and #id selectors.
+(def- check-len-bounds ((k i64)) -> i64
+  (if (fx> k 16)
+    0
+    (let* ((nm (rep-str "a" k (strbuf-new 20)))
+           (_ (if (fx= k 0)
+                (assert-err "" "css: expected a selector" "len0")
+                (assert-spec nm 0 0 1 (cat "type-len-" (str k)))))
+           (_ (if (fx= k 0)
+                (assert-err "." "css: expected class name" "cls-len0")
+                (assert-spec (cat "." nm) 0 1 0 (cat "cls-len-" (str k)))))
+           (_ (if (fx= k 0)
+                (assert-err "#" "css: expected id name" "id-len0")
+                (assert-spec (cat "#" nm) 1 0 0 (cat "id-len-" (str k))))))
+      (check-len-bounds (fx+ k 1)))))
+
+;; Verifies R2-Lane8 regressions: 514-compound 3-simple Wasm32 stack safety, spec-flat, parse-pseudo-esc, handoff-vm,
+;; parse-flat-comb comments/controls, parse-str lengths 0..16, and 8-space skip-ws-run boundaries.
+(def- check-r2-regressions () -> i64
+  (let* ((c513-3 (cat ".abc#def[g]" (rep-str "  >  .abc#def[g]" 512 (strbuf-new 9000))))
+         (c514-3 (cat ".abc#def[g]" (rep-str "  >  .abc#def[g]" 513 (strbuf-new 9000))))
+         (c515-3 (cat ".abc#def[g]" (rep-str "  >  .abc#def[g]" 514 (strbuf-new 9000))))
+         (_ (assert-spec c513-3 513 1026 0 "chain513-3simples"))
+         (_ (assert-spec c514-3 514 1028 0 "chain514-3simples"))
+         (_ (assert-err c515-3 "css: selector has too many compounds" "chain515-3simples"))
+         (_ (assert-spec "div:not(.a)" 0 1 1 "sf-not-nil"))
+         (_ (assert-spec "div:not(.a).b" 0 2 1 "sf-not-rxs"))
+         (_ (assert-spec "div:is(#x)" 1 0 1 "sf-is-nil"))
+         (_ (assert-spec "div:is(#x).b" 1 1 1 "sf-is-rxs"))
+         (_ (assert-spec "div:where(#x)" 0 0 1 "sf-where-nil"))
+         (_ (assert-spec "div:where(#x).b" 0 1 1 "sf-where-rxs"))
+         (_ (assert-spec "div:has(> .a)" 0 1 1 "sf-has-nil"))
+         (_ (assert-spec "div:has(> .a).b" 0 2 1 "sf-has-rxs"))
+         (_ (assert-spec "div:nth-child(2n+1 of .a)" 0 2 1 "sf-nth-nil"))
+         (_ (assert-spec "div:nth-child(2n+1 of .a).b" 0 3 1 "sf-nth-rxs"))
+         (_ (assert-spec ":not(div > .a)" 0 1 1 "sf-not-multi-nil"))
+         (_ (assert-spec "span:not(div > .a).b" 0 2 2 "sf-not-multi-rxs"))
+         (_ (assert-spec "div:\\72 oot" 0 1 1 "esc-root"))
+         (_ (assert-spec "div:\\69 s(.a)" 0 1 1 "esc-is"))
+         (_ (assert-spec "div:\\6e th-child(2n+1)" 0 1 1 "esc-nth"))
+         (_ (assert-flags "div:\\66 irst-of-type" t nil "esc-fot-flag"))
+         (_ (assert-err "div:\\75 nknown" "css: unsupported pseudo-class :unknown" "esc-unk"))
+         (_ (assert-err "div:\\75 nknown(a)" "css: unsupported pseudo-class :unknown()" "esc-unk-fn"))
+         (_ (assert-flags ":not(:first-of-type)" t nil "ho-0-ot"))
+         (_ (assert-flags ":first-of-type:not(.a)" t nil "ho-1-ot"))
+         (_ (assert-flags "div:first-of-type:not(.a)" t nil "ho-2-ot"))
+         (_ (assert-flags "div.x#y:first-of-type:has(> span)" t t "ho-3-ot-has"))
+         (_ (assert-spec "div /* c */ span" 0 0 2 "comb-sp-comment"))
+         (_ (assert-spec "div > /* c */ span" 0 0 2 "comb-gt-comment"))
+         (_ (assert-spec "div /* c */ > span" 0 0 2 "comb-comment-gt"))
+         (_ (assert-spec "div \t span" 0 0 2 "comb-sp-tab"))
+         (_ (assert-spec "div \n > \r span" 0 0 2 "comb-nl-gt-cr"))
+         (_ (assert-eq (single-type-eq? (cp/css-parse-selector (cat (rep-str " " 7 (strbuf-new 8)) "div")) "div") "ws7"))
+         (_ (assert-eq (single-type-eq? (cp/css-parse-selector (cat (rep-str " " 8 (strbuf-new 8)) "div")) "div") "ws8"))
+         (_ (assert-eq (single-type-eq? (cp/css-parse-selector (cat (rep-str " " 9 (strbuf-new 10)) "div")) "div") "ws9"))
+         (_ (assert-eq (single-type-eq? (cp/css-parse-selector (cat (rep-str " " 16 (strbuf-new 16)) "div")) "div") "ws16"))
+         (_ (assert-eq (single-type-eq? (cp/css-parse-selector (cat (rep-str " " 8 (strbuf-new 8)) "\tdiv")) "div") "ws8-tab"))
+         (_ (check-len-bounds 0)))
+    0))
+
 ;; Entrypoint executing all Wave-8M differential, SWAR, carry-trap, O(1)-stack, and golden-digest assertions.
 (def main () -> str
-  (let* ((_ (check-o1-stack)))
+  (let* ((_ (check-o1-stack))
+         (_ (check-r2-regressions)))
     (bind (dg cnt) (compute-golden)
       (let* ((_ (assert-eq (fx>= cnt 1000) (cat "expected >= 1000 cases, got " (str cnt))))
              (_ (assert-eq (equal dg "d3665668af36e75a277d6c9cbceceabe35eb2fd330e3bf5b68e9f7e1dc005484")
