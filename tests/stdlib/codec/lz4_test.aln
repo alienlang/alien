@@ -210,9 +210,64 @@
        (fx= (lb/extend-length (bytes-byte 1) 0 1 268435455 300000000) -2)
        (fx= (fxshr (lb/extend-length (bytes-byte 1) 0 1 268435454 300000000) 32) 268435455)))
 
+;; Builds a deterministic n-byte ASCII pattern seeded by salt for LZ4 fast-loop boundary fixtures.
+(def- mk-lz4-pat ((sb !strbuf) (i i64) (n i64) (salt i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-lz4-pat (strbuf-push-byte! sb (fx+ 33 (fxmod (fx+ (fx* i 37) salt) 90))) (fx+ i 1) n salt)))
+
+;; Fast non-quadratic reference match expander appending mlen bytes at distance dist onto pfx.
+(def- ref-match-str ((pfx str) (dist i64) (mlen i64)) -> str
+  (let* ((st (fx- (len pfx) dist)) (unit (sub pfx st (len pfx)))
+         (reps (fx+ 1 (fx/ mlen dist))))
+    (cat pfx (sub (repeat-bytes unit reps) 0 mlen))))
+
+;; Checks one >= 88-byte compressed LZ4 block & frame exercising decode-u8-fast and copy-lz4-64 at (llen, mlen, dist).
+(def- check-fast-lz4-case ((seed str) (sseq str) (trl-wire str) (trl-raw str) (llen i64) (mlen i64) (dist i64)) -> bool
+  (let* ((lbytes (mk-lz4-pat (strbuf-new llen) 0 llen (fx+ llen (fx+ mlen dist))))
+         (hi (if (fx< llen 15) llen 15))
+         (lo (if (fx< (fx- mlen 4) 15) (fx- mlen 4) 15))
+         (seq1 (cat (bytes-byte (fxor (fxshl hi 4) lo))
+                    (if (fx< llen 15) "" (len-ext (fx- llen 15)))
+                    lbytes
+                    (bytes-byte (fxand dist 255)) (bytes-byte (fxshr dist 8))
+                    (if (fx< (fx- mlen 4) 15) "" (len-ext (fx- mlen 19)))))
+         (blk (cat sseq seq1 trl-wire))
+         (p1 (cat seed lbytes))
+         (p2 (ref-match-str p1 dist mlen))
+         (want (cat p2 trl-raw))
+         (frm (cat (header 96 "") (bytes-u32 (len blk)) blk (bytes-u32 0))))
+    (and (fx>= (len blk) 180)
+         (expect "fast-loop block" (l/block-decompress blk) want)
+         (expect "fast-loop frame" (l/frame-decompress frm) want))))
+
+;; Walks all (llen, mlen, dist) combinations for decode-u8-fast & copy-lz4-64 boundary verification.
+(def- fast-lz4-grid ((seed str) (sseq str) (tw str) (tr str)
+                     (ls (list i64)) (ms0 (list i64)) (ms (list i64)) (ds0 (list i64)) (ds (list i64))) -> bool
+  (cond
+    ((null ls) t)
+    ((null ms) (fast-lz4-grid seed sseq tw tr (cdr ls) ms0 ms0 ds0 ds0))
+    ((null ds) (fast-lz4-grid seed sseq tw tr ls ms0 (cdr ms) ds0 ds0))
+    (t (and (check-fast-lz4-case seed sseq tw tr (car ls) (car ms) (car ds))
+            (fast-lz4-grid seed sseq tw tr ls ms0 ms ds0 (cdr ds))))))
+
+;; Exercises decode-u8-fast & copy-lz4-64 on >= 88-byte compressed inputs across literal lengths {8,15,32,33,64,65},
+;; match lengths {16,19,32,33,64,65,256,257,273,274}, and distances {8,9,15,16,32,64}.
+(def- fast-loop-boundaries () -> bool
+  (let* ((seed64 (mk-lz4-pat (strbuf-new 64) 0 64 7))
+         (sseq (cat (bytes-byte 240) (bytes-byte 49) seed64 (bytes-byte 64) (bytes-byte 0)))
+         (seed68 (cat seed64 (sub seed64 0 4)))
+         (tunit "01234567")
+         (tseq1 (cat (bytes-byte 128) tunit (bytes-byte 8) (bytes-byte 0)))
+         (tw (cat (repeat-bytes tseq1 16) (bytes-byte 192) "FINAL_TAIL12"))
+         (tr (cat (repeat-bytes "012345670123" 16) "FINAL_TAIL12")))
+    (fast-lz4-grid seed68 sseq tw tr
+                   '(8 15 32 33 64 65)
+                   '(16 19 32 33 64 65 256 257 273 274) '(16 19 32 33 64 65 256 257 273 274)
+                   '(8 9 15 16 32 64) '(8 9 15 16 32 64))))
+
 ;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
 (def main () -> str
-  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (extend-length-guards) (round-trip "") (round-trip (hex "00"))
+  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (extend-length-guards) (fast-loop-boundaries) (round-trip "") (round-trip (hex "00"))
            (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
            (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
     "ALL_TESTS_PASSED lz4" "FAIL lz4"))

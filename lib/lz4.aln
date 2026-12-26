@@ -174,7 +174,7 @@
                        ((fx< match 0) (values -1 0 0 0 0 0 0 6))
                        (t (values 0 q r distance (fx+ 4 (fxshr match 32)) (fxand match 4294967295) pos 0))))))))))
 
-  ;; Inline tiered 64-byte SIMD copy for long matches (dist >= 64, 19 <= mlen <= 256, pos+256 <= u-16).
+  ;; Inline tiered 64-byte SIMD copy for long matches (dist >= 64, 19 <= mlen <= 273, pos+288 <= len(dst)).
   (defmacro copy-lz4-64 (dst pos src mlen)
     `(let* ((o# ,pos) (s# ,src)
             ((c1# !u8-vec) (u8-vec-copy ,dst o# ,dst s# 64)))
@@ -183,7 +183,9 @@
            (if (fx<= ,mlen 128) c2#
              (let (((c3# !u8-vec) (u8-vec-copy c2# (fx+ o# 128) c2# (fx+ s# 128) 64)))
                (if (fx<= ,mlen 192) c3#
-                 (u8-vec-copy c3# (fx+ o# 192) c3# (fx+ s# 192) 64))))))))
+                 (let (((c4# !u8-vec) (u8-vec-copy c3# (fx+ o# 192) c3# (fx+ s# 192) 64)))
+                   (if (fx<= ,mlen 256) c4#
+                     (u8-vec-copy c4# (fx+ o# 256) c4# (fx+ s# 256) 32))))))))))
 
   ;; Inline overlap-safe match copy for short distances 1 <= dist < 8 and 4 <= mlen <= 18 (pos+20 <= u-16).
   ;; d=3 replicates the 3-byte period ABC into an 8-byte u64 ABCABCAB and writes 3 overlapping u64 stores (o, o+6, o+12 = 20B).
@@ -324,7 +326,7 @@
   (def block-compress ((s str)) -> (res/Result str str) (enc/encode s))
 
   ;; Zero-call, 0-BCE, PWF-hoisted 7-param inner LZ4 sequence loop over affine !u8-vec dst (physical len >= buf-lim + 384).
-  ;; Handles hi==15 (15..32B lits, dist>=8, low<15) inline without bailout, plus 16B SIMD movdqu for dist>=16.
+  ;; Handles hi==15 (15..64B lits with low<15 or 1-byte low==15 dist>=64) and all 1-byte match extensions (mlen<=273) inline.
   (def- decode-u8-fast ((s str) (p i64) (end88 i64) (dst !u8-vec) (o i64) (buf-lim i64) (floor i64)) -> !u8-vec
     (let ((ulim (fx- (u8-vec-len dst) 384)))
       (if (or (fx< p 0) (fx> p end88) (fx< o 0) (fx> o buf-lim) (fx> o ulim))
@@ -332,21 +334,35 @@
         (let* ((token (byte s p)) (hi (fxand (fxshr token 4) 15)) (low (fxand token 15)) (q0 (fx+ p 1)))
           (if (fx= hi 15)
             (let ((lex (byte s q0)))
-              (if (or (fx> lex 17) (fx= low 15))
+              (if (fx> lex 49)
                 (exit-fast dst p o 0)
-                (let* ((lits (fx+ 15 lex)) (q1 (fx+ p 2)) (r (fx+ p (fx+ lits 2))) (pos (fx+ o lits))
-                       (o8 (fx+ o 8)) (o16 (fx+ o 16)) (o24 (fx+ o 24))
-                       (dist (bytes-u16-at s r)) (src (fx- pos dist)))
-                  (if (or (fx< dist 8) (fx< src floor) (fx> src buf-lim) (fx> pos buf-lim) (fx> o8 ulim) (fx> o16 ulim) (fx> o24 ulim))
+                (let* ((lits (fx+ 15 (fxand lex 63))) (r (fx+ p (fx+ lits 2))) (pos (fx+ o lits))
+                       (w32 (bytes-u32-at s r)) (dist (fxand w32 65535)) (src (fx- pos dist)))
+                  (if (or (fx< dist 8) (fx< src floor) (fx> src buf-lim) (fx> pos buf-lim) (fx> pos ulim))
                     (exit-fast dst p o 0)
-                    (let* (((c0 !u8-vec) (u8-vec-set-u64 dst o (bytes-u64-at s q1)))
-                           ((c1 !u8-vec) (u8-vec-set-u64 c0 o8 (bytes-u64-at s (fx+ p 10))))
-                           ((c2 !u8-vec) (u8-vec-set-u64 c1 o16 (bytes-u64-at s (fx+ p 18))))
-                           ((dlit !u8-vec) (u8-vec-set-u64 c2 o24 (bytes-u64-at s (fx+ p 26))))
-                           ((dm0 !u8-vec) (u8-vec-copy dlit pos dlit src 8))
-                           ((dm1 !u8-vec) (u8-vec-copy dm0 (fx+ pos 8) dm0 (fx+ src 8) 8))
-                           ((dmatch !u8-vec) (if (fx<= low 12) dm1 (u8-vec-copy dm1 (fx+ pos 16) dm1 (fx+ src 16) 4))))
-                      (decode-u8-fast s (fx+ p (fx+ lits 4)) end88 dmatch (fx+ o (fx+ lits (fx+ low 4))) buf-lim floor))))))
+                    (let* (((c0 !u8-vec) (u8-vec-set-u64 dst o (bytes-u64-at s (fx+ p 2))))
+                           ((c1 !u8-vec) (u8-vec-set-u64 c0 (fx+ o 8) (bytes-u64-at s (fx+ p 10))))
+                           ((c2 !u8-vec) (u8-vec-set-u64 c1 (fx+ o 16) (bytes-u64-at s (fx+ p 18))))
+                           ((c3 !u8-vec) (u8-vec-set-u64 c2 (fx+ o 24) (bytes-u64-at s (fx+ p 26))))
+                           ((dlit !u8-vec)
+                            (if (fx<= lits 32)
+                              c3
+                              (let* (((c4 !u8-vec) (u8-vec-set-u64 c3 (fx+ o 32) (bytes-u64-at s (fx+ p 34))))
+                                     ((c5 !u8-vec) (u8-vec-set-u64 c4 (fx+ o 40) (bytes-u64-at s (fx+ p 42))))
+                                     ((c6 !u8-vec) (u8-vec-set-u64 c5 (fx+ o 48) (bytes-u64-at s (fx+ p 50)))))
+                                (u8-vec-set-u64 c6 (fx+ o 56) (bytes-u64-at s (fx+ p 58)))))))
+                      (if (fx< low 15)
+                        (let ((on (fx+ pos (fx+ low 4))))
+                          (if (fx> on buf-lim)
+                            (exit-fast dlit p o 0)
+                            (let* (((dm0 !u8-vec) (u8-vec-copy dlit pos dlit src 8))
+                                   ((dm1 !u8-vec) (u8-vec-copy dm0 (fx+ pos 8) dm0 (fx+ src 8) 8))
+                                   ((dmatch !u8-vec) (if (fx<= low 12) dm1 (u8-vec-copy dm1 (fx+ pos 16) dm1 (fx+ src 16) 4))))
+                              (decode-u8-fast s (fx+ p (fx+ lits 4)) end88 dmatch on buf-lim floor))))
+                        (let* ((mlen (fx+ 19 (fxand (fxshr w32 16) 255))) (on (fx+ pos mlen)))
+                          (if (or (fx> mlen 273) (fx< dist 64) (fx> on buf-lim))
+                            (exit-fast dlit p o 0)
+                            (decode-u8-fast s (fx+ p (fx+ lits 5)) end88 (copy-lz4-64 dlit pos src mlen) on buf-lim floor)))))))))
             (let* ((r (fx+ p (fx+ hi 1))) (pos (fx+ o hi)) (w32 (bytes-u32-at s r))
                    (dist (fxand w32 65535)) (src (fx- pos dist)))
               (if (or (fx= dist 0) (fx< src floor) (fx> src buf-lim) (fx> pos buf-lim))
@@ -366,7 +382,7 @@
                              (t (copy-lz4-tiny dlit pos src dist)))))
                       (decode-u8-fast s (fx+ p (fx+ hi 3)) end88 dmatch (fx+ pos (fx+ low 4)) buf-lim floor))
                     (let* ((mlen (fx+ 19 (fxand (fxshr w32 16) 255))) (on (fx+ pos mlen)))
-                      (if (or (fx> mlen 256) (fx> on buf-lim)
+                      (if (or (fx> mlen 273) (fx> on buf-lim)
                               (and (fx< dist 64)
                                    (or (fx< dist 16) (fx> mlen 64) (and (fx< dist 32) (fx> mlen 32)))))
                         (exit-fast dlit p o 0)

@@ -374,12 +374,12 @@
                         (ac i64) (de i64) (ed i64) (ll i64) (lb i64)
                         (ap i64) (cp i64) (dp i64) (ep i64)
                         (oac i64) (ode i64) (out !u8-vec)) -> !u8-vec
-    (let* ((a (fxand ac 268435455)) (c (fxshr ac 28))
-           (d (fxand de 268435455)) (e (fxshr de 28))
-           (end (fxand ed 268435455)) (depth (fxshr ed 28))
+    (let* ((a (fxand ac 1073741823)) (c (fxshr ac 30))
+           (d (fxand de 1073741823)) (e (fxshr de 30))
+           (end (fxand ed 1073741823)) (depth (fxshr ed 30))
            (left (fxand ll 33554431)) (last (fxshr ll 25)) (total (fx+ (fx* left 3) last))
-           (oa (fxand oac 134217727)) (oc (fxshr oac 27))
-           (od (fxand ode 134217727)) (oe (fxshr ode 27))
+           (oa (fxand oac 1073741823)) (oc (fxshr oac 30))
+           (od (fxand ode 1073741823)) (oe (fxshr ode 30))
            (u0 (u8-vec-len out))
            ((o1 !u8-vec) (quad4-tail-one s has-x2 a c ap tab2 orig depth oa (fx+ lb left) out)))
       (if (not (fx= (u8-vec-len o1) u0)) (u8-vec-make 0 0)
@@ -475,6 +475,7 @@
   (defmacro lean-gensym-step (n)
     (if (<= n 0) `0 `(let ((g# (lean-gensym-step ,(- n 1)))) g#)))
 
+  ;; Advances macro gensym counter by 31 steps so `quad4-x2-no0-fn` stays byte-identical in `ZstdFseExtracted.lean`.
   (def- quad4-x2-lean-gensym-sync () -> i64 (lean-gensym-step 31))
 
   ;; Safe 4-stream X3 (`tab3`) batch count for minimum lane slack `mo`: `0` when `mo < 19`, else `(mo - 3) >> 4`,
@@ -582,15 +583,15 @@
                         (depth i64) (orig (&i32-vec 2048)) (left i64) (last i64) (lbase i64) (buf0 !u8-vec)) -> !u8-vec
     (let* ((total (fx+ (fx* left 3) last))
            (end-off (fx+ lbase total))
-           (ac (fxor a (fxshl c 28))) (de (fxor d (fxshl e 28)))
-           (ed (fxor end (fxshl depth 28))) (ll (fxor left (fxshl last 25)))
+           (ac (fxor a (fxshl c 30))) (de (fxor d (fxshl e 30)))
+           (ed (fxor end (fxshl depth 30))) (ll (fxor left (fxshl last 25)))
            (fl-off (if (or has-x2 (fx< a 15)) 7 (fx- (if (fx= depth 9) 54 (fx* depth 5)) 57)))
            (ac64 (fxor (fx+ (fxshl a 3) fl-off) (fxshl (fx+ (fxshl c 3) fl-off) 30)))
            (de64 (fxor (fx+ (fxshl d 3) fl-off) (fxshl (fx+ (fxshl e 3) fl-off) 30)))
            (oa0 lbase) (oc0 (fx+ lbase left))
            (od0 (fx+ lbase (fxshl left 1))) (oe0 (fx+ lbase (fx* left 3)))
-           (oac0 (fxor oa0 (fxshl oc0 27)))
-           (ode0 (fxor od0 (fxshl oe0 27)))
+           (oac0 (fxor oa0 (fxshl oc0 30)))
+           (ode0 (fxor od0 (fxshl oe0 30)))
            (ap57 (fx- ap 57)) (cp57 (fx- cp 57)) (dp57 (fx- dp 57)) (ep57 (fx- ep 57))
            (slim64 (fxshl (fx- (len s) 8) 3))
            (min-k (if has-x2 16 5))
@@ -613,7 +614,7 @@
                (od1 (u8-vec-u32-at o0 (fx- u 8)))
                (oe1 (u8-vec-u32-at o0 (fx- u 4))))
           (quad4-tails-u8 s has-x2 tab2 orig ac de ed ll lbase ap1 cp1 dp1 ep1
-                          (fxor oa1 (fxshl oc1 27)) (fxor od1 (fxshl oe1 27)) o0)))))
+                          (fxor oa1 (fxshl oc1 30)) (fxor od1 (fxshl oe1 30)) o0)))))
 
   ;; Decodes a single-stream Huffman literal section using borrowed tables directly into padded !u8-vec at lbase.
   (def- huff-stream-raw ((s str) (p i64) (end i64) (depth i64) (has-x2 bool)
@@ -638,7 +639,7 @@
   ;; Decodes four independent streams using borrowed tables directly into padded !u8-vec at lbase.
   (def- four-streams-raw ((s str) (p i64) (end i64) (depth i64) (has-x2 bool)
                           (tab (&i32-vec 2048)) (tab2 (&i32-vec 2048)) (n i64) (lbase i64) (buf0 !u8-vec)) -> !u8-vec
-    (if (or (fx< lbase 0) (fx< n 6) (fx> (fx+ p 6) end) (fx<= depth 0)) (u8-vec-make 0 0)
+    (if (or (fx< lbase 0) (fx< n 6) (fx< (fx- end p) 6) (fx<= depth 0)) (u8-vec-make 0 0)
       (let* ((a (fx+ p 6)) (c (fx+ a (bytes-u16-at s p))) (d (fx+ c (bytes-u16-at s (fx+ p 2))))
              (e (fx+ d (bytes-u16-at s (fx+ p 4)))) (k (fxshr (fx+ n 3) 2)) (last (fx- n (fx* k 3))))
         (if (or (fx< last 0) (fx>= e end)) (u8-vec-make 0 0)
@@ -963,9 +964,13 @@
                                      (lbase i64) (buf !u8-vec)) -> !u8-vec
     (let ((depth (fxand hstate 15))
           (has-x2 (fx> (fxand hstate 16) 0)))
-      (cond ((or (fx< lbase 0) (fx< n 0) (fx> n 268435328) (fx> lbase (fx- 268435328 n))) (u8-vec-make 0 0))
-            ((fx= kind 0) (raw-to-u8 s start lbase n (ensure-lit-buf buf (fx+ (fx+ lbase n) 128))))
-            ((fx= kind 1) (u8-vec-fill (ensure-lit-buf buf (fx+ (fx+ lbase n) 128)) lbase n (byte s start)))
+      (cond ((or (fx< start 0) (fx< r start) (fx> r (len s)) (fx> r 1073741823)
+                 (fx< lbase 0) (fx< n 0) (fx> n 268435328) (fx> lbase (fx- 268435328 n))) (u8-vec-make 0 0))
+            ((fx= kind 0) (if (fx> n (fx- r start)) (u8-vec-make 0 0)
+                            (raw-to-u8 s start lbase n (ensure-lit-buf buf (fx+ (fx+ lbase n) 128)))))
+            ((fx= kind 1) (cond ((and (fx> n 0) (fx>= start r)) (u8-vec-make 0 0))
+                                ((fx= n 0) (ensure-lit-buf buf (fx+ lbase 128)))
+                                (t (u8-vec-fill (ensure-lit-buf buf (fx+ (fx+ lbase n) 128)) lbase n (byte s start)))))
             ((fx= fmt 0) (huff-stream-raw s start r depth has-x2 htab htab2 n lbase buf))
             (t (four-streams-raw s start r depth has-x2 htab htab2 n lbase buf)))))
 
