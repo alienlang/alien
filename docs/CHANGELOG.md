@@ -6,6 +6,23 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Faster Zstandard dictionary, page and Huffman decoding, no size growth:** the dictionary sequence loop keeps its three
+  FSE states unpacked, single-block frames get a direct 64-byte match arm, and depth-9 four-stream Huffman carries a byte
+  cursor and residual shift per lane so the next window load overlaps the fifth lookup.
+  - Matched in-process medians against `feb077bf` (15 interleaved rounds on one pinned, shared EPYC 9D64 CPU): `dict_4k`
+    0.732 to 0.646 ms (1.13x, now 1.23x libzstd 1.5.5), `pages_64k` 1.774 to 1.723 ms (1.03x, now 1.06x libzstd) and the
+    xlang `zstd-1-binary` frame 2.015 to 1.925 ms (1.05x). The other seven `bench/zstd` rows moved by less than 1.5%.
+    `zstd-1-binary` process wall time, which includes startup and file reads, fell by 1.6%. The level 19 binary frame,
+    whose literals are raw, was 1.2% slower.
+  - Standalone `zstd/decompress` at `-Os`, file bytes then executable or Wasm code-section bytes: x86-64 254,256 (unchanged)
+    and 231,222 to 231,094; AArch64 189,000 to 186,856 and 166,208 to 165,792; plain Wasm32 123,555 to 123,342 and 102,117
+    to 101,904; compact stripped Wasm32 96,716 to 96,513 and 90,310 to 90,107.
+  - `zstd/decompress-limits` at `-Os`: x86-64 254,168 (unchanged) and 231,158 to 231,030; AArch64 188,912 to 186,704 and
+    166,144 to 165,728; plain Wasm32 123,513 to 123,300 and 102,094 to 101,881; compact stripped Wasm32 96,700 to 96,497
+    and 90,295 to 90,092.
+  - At `-O2`, `decompress` file size changes by -4,096 bytes on x86-64, -64 on AArch64 and -1,880 on stripped Wasm32.
+    `decompress-limits` changes by 0, -64 and -1,880.
+  - New workspace and stateless regressions cover match lengths and distances 63, 64 and 65, and depth-9 four-stream lanes.
 - `alien-link --prebuild-stdlib`: include `internal_util.aln` so `sjson` stdlib caches prebuild with zero misses on first strict build.
 - DLPack tensor and argument validation and output overlap planning in the ML runtime now run on native 64-bit words in
   Typed Alien-S (`ext/ml/kernels/rt_w7_dlpack_leaves.aln`) with bounds-checked shape and stride reads. Planning 16 or more
