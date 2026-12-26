@@ -4820,10 +4820,15 @@
       (ra run-modes "search_hostile crafted + truncation + mutation fuzz (--caps io,try)" "tests/stdlib/text/search_hostile_test.aln"
         ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "search_hostile" "tests/stdlib/text/search_hostile_test.aln" "io,try")))
-    ;; Section xlsx: zero-caps compile checks, pure unit/formula suite, review regressions, hostile + 55k-mutant suite, and openpyxl oracle.
+    ;; Section xlsx: zero-caps compile checks, pure unit/formula suite, Wave-8P formula parser parity, review regressions, hostile + 55k-mutant suite, and openpyxl oracle.
     (sec "xlsx" '((rat xlsx-core-check "doc.xlsx") (rat xlsx-core-check "doc.xlsx_write") (rat xlsx-core-check "doc.xlsx_formula")
+      (ra run-opt-fallback-dual "doc.xlsx_formula_parse" "lib/doc/xlsx_formula_parse.aln")
       (ra run-modes "xlsx --strict-types --caps none" "tests/stdlib/formats/xlsx_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "xlsx" "tests/stdlib/formats/xlsx_test.aln")
+      (ra run-modes "xlsx_formula_parse Wave-8P parity --strict-types --caps none"
+        "tests/stdlib/formats/xlsx_formula_parse_w8p_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "xlsx_formula_parse_w8p" "tests/stdlib/formats/xlsx_formula_parse_w8p_test.aln")
+      (rat run-pure-wasm32-compact "xlsx_formula_parse_w8p" "tests/stdlib/formats/xlsx_formula_parse_w8p_test.aln")
       (ra run-modes "xlsx_regress review findings (C1-C2, H1-H5, M2-M5, M7)" "tests/stdlib/formats/xlsx_regress_test.aln"
         ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
       (rat run-a64-file nil "[SKIP] xlsx_regress aarch64 -O2: qemu-aarch64 not found" "xlsx_regress_a64" "xlsx_regress build aarch64 -O2"
