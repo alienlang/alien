@@ -28,11 +28,24 @@
                   (append (if use-let (list 'let b8) '(progn))
                           (list '(store i64 __D__ 0 (load i64 __S__ 0))
                                 (list 'store 'i64 '__D__ o8 (list 'load 'i64 '__S__ o8))))
-                  (append (if use-let (list 'let b16) '(progn))
-                          (list '(store i64 __D__ 0 (load i64 __S__ 0))
-                                '(store i64 __D__ 8 (load i64 __S__ 8))
-                                (list 'store 'i64 '__D__ o16 (list 'load 'i64 '__S__ o16))
-                                (list 'store 'i64 '__D__ o8 (list 'load 'i64 '__S__ o8)))))
+                  (list 'impl
+                        (list 'aarch64-os
+                              (append (if use-let (list 'let b16) '(progn))
+                                      (list '(store i64 __D__ 0 (load i64 __S__ 0))
+                                            '(store i64 __D__ 8 (load i64 __S__ 8))
+                                            (list 'store 'i64 '__D__ o16 (list 'load 'i64 '__S__ o16))
+                                            (list 'store 'i64 '__D__ o8 (list 'load 'i64 '__S__ o8)))))
+                        (list 'aarch64
+                              (append (if use-let (list 'let '((o16 i64 (- __L__ 16)))) '(progn))
+                                      (list '(vstore (vec i8 16) __D__ 0 (vload (vec i8 16) __S__ 0))
+                                            (list 'vstore '(vec i8 16) '__D__ o16
+                                                  (list 'vload '(vec i8 16) '__S__ o16)))))
+                        (list 'portable
+                              (append (if use-let (list 'let b16) '(progn))
+                                      (list '(store i64 __D__ 0 (load i64 __S__ 0))
+                                            '(store i64 __D__ 8 (load i64 __S__ 8))
+                                            (list 'store 'i64 '__D__ o16 (list 'load 'i64 '__S__ o16))
+                                            (list 'store 'i64 '__D__ o8 (list 'load 'i64 '__S__ o8)))))))
             (list 'if '(>= __L__ 4)
                   (append (if use-let (list 'let b4) '(progn))
                           (list '(store i32 __D__ 0 (load i32 __S__ 0))
@@ -218,6 +231,15 @@
                        (if (>= la 4)
                          (ret (if (and (== (zext i64 (load i32 (i64->ptr wa) 14)) (zext i64 (load i32 (i64->ptr wb) 14)))
                                        (== (zext i64 (load i32 (i64->ptr (+ wa la)) 10)) (zext i64 (load i32 (i64->ptr (+ wb la)) 10)))) 1 0)))))
+                  (impl
+                    (aarch64-os (progn))
+                    (aarch64
+                      (if (u<= (- la 17) 15)
+                        (let* ((pa ptr (i64->ptr (+ wa 14))) (pb ptr (i64->ptr (+ wb 14)))
+                               (d0 (vec i64 2) (vxor (vload (vec i64 2) pa 0) (vload (vec i64 2) pb 0)))
+                               (d1 (vec i64 2) (vxor (vload (vec i64 2) pa (- la 16)) (vload (vec i64 2) pb (- la 16)))))
+                          (ret (if (== (vred or (vor d0 d1)) 0) 1 0)))))
+                    (portable (progn)))
                   (tailcall "rt_w1d_eq_bytes_raw" (+ wa 14) la (+ wb 14) la))))
             (if (and (!= ta 1) (!= ta 5) (!= ta 6) (!= ta 2)) (ret 0)) __FB__))
         '(__NM__ __PARAMS__ __FB__)
@@ -387,7 +409,50 @@
           (cur i64 root_w) (res i64 0) (zi i64 0))
      (store i64 st 0 v_buf) (store i64 st 8 64) (store i64 st 16 0)
      (store i64 st 24 s_buf) (store i64 st 32 64) (store i64 st 40 0)
-     (while (< zi 64) (storex i64 (i64->ptr v_buf) zi 8 0 0) (set! zi (+ zi 1)))))
+     (impl
+       (aarch64-os (while (< zi 64) (storex i64 (i64->ptr v_buf) zi 8 0 0) (set! zi (+ zi 1))))
+       (aarch64
+         (let ((vp ptr (i64->ptr v_buf)) (vz (vec i64 2) (vzero (vec i64 2))))
+           (while (< zi 512)
+             (vstore (vec i64 2) vp zi vz) (vstore (vec i64 2) vp (+ zi 16) vz)
+             (vstore (vec i64 2) vp (+ zi 32) vz) (vstore (vec i64 2) vp (+ zi 48) vz)
+             (set! zi (+ zi 64)))))
+       (portable (while (< zi 64) (storex i64 (i64->ptr v_buf) zi 8 0 0) (set! zi (+ zi 1)))))))
+
+;; Build the AArch64 NEON 64B/iter NaN scan body for `f64-vec` (`sub == 56`) and `f32-vec` (`sub == 88`) in `rt_w1d_has_nan`.
+(def- xa-air-rt-w1d-has-nan-fvec-a64 ()
+  '(if (== sub 56)
+     (let ((fp ptr (ptr+ op 16)))
+       (while (<= (+ k 8) n)
+         (let* ((v0 (vec f64 2) (vload (vec f64 2) fp 0)) (v1 (vec f64 2) (vload (vec f64 2) fp 16))
+                (v2 (vec f64 2) (vload (vec f64 2) fp 32)) (v3 (vec f64 2) (vload (vec f64 2) fp 48))
+                (ok (vec f64 2) (vand (vand (veq v0 v0) (veq v1 v1)) (vand (veq v2 v2) (veq v3 v3)))))
+           (if (!= (vmask ok) 3) (progn (set! res 1) (break))))
+         (set! fp (ptr+ fp 64)) (set! k (+ k 8)))
+       (if (== res 0)
+         (while (<= (+ k 2) n)
+           (let ((v (vec f64 2) (vload (vec f64 2) fp 0)))
+             (if (!= (vmask (veq v v)) 3) (progn (set! res 1) (break))))
+           (set! fp (ptr+ fp 16)) (set! k (+ k 2))))
+       (if (and (== res 0) (< k n))
+         (let ((fv f64 (load f64 fp 0))) (if (not (f-ord fv fv)) (set! res 1)))))
+     (let ((fp ptr (ptr+ op 16)))
+       (while (<= (+ k 16) n)
+         (let* ((v0 (vec f32 4) (vload (vec f32 4) fp 0)) (v1 (vec f32 4) (vload (vec f32 4) fp 16))
+                (v2 (vec f32 4) (vload (vec f32 4) fp 32)) (v3 (vec f32 4) (vload (vec f32 4) fp 48))
+                (ok (vec f32 4) (vand (vand (veq v0 v0) (veq v1 v1)) (vand (veq v2 v2) (veq v3 v3)))))
+           (if (!= (vmask ok) 15) (progn (set! res 1) (break))))
+         (set! fp (ptr+ fp 64)) (set! k (+ k 16)))
+       (if (== res 0)
+         (while (<= (+ k 4) n)
+           (let ((v (vec f32 4) (vload (vec f32 4) fp 0)))
+             (if (!= (vmask (veq v v)) 15) (progn (set! res 1) (break))))
+           (set! fp (ptr+ fp 16)) (set! k (+ k 4))))
+       (if (== res 0)
+         (while (< k n)
+           (let ((fv f64 (f32->f64 (loadx f32 op k 4 16))))
+             (if (not (f-ord fv fv)) (progn (set! res 1) (break))))
+           (set! k (+ k 1)))))))
 
 ;; Piece 2 of `rt_w1d_has_nan`: worklist pop, sandbox charge, and visited-set check.
 (def- xa-air-rt-w1d-has-nan-piece-2 ()
@@ -404,61 +469,85 @@
 
 ;; Piece 3 of `rt_w1d_has_nan`: dispatch by tag/subtag using shared `rt_w1d_has_nan_push` and merged float-vec scan.
 (def- xa-air-rt-w1d-has-nan-piece-3 ()
-  '((let ((tg i64 (and cur 7)))
-      (if (== tg 1)
-        (let* ((op ptr (i64->ptr (- cur 1))) (hd i64 (load i64 op 8)) (tl i64 (load i64 op 16)) (ht i64 (and hd 7)))
-          (if (or (== ht 1) (== ht 5))
-            (let ((pr i64 (call "rt_w1d_has_nan_push" tc st hd))) (if (!= pr 0) (progn (set! res pr) (break)))))
-          (let ((tt i64 (and tl 7)))
-            (if (== tt 1) (progn (set! cur tl) (continue)))
-            (if (== tt 5)
-              (let ((tc_c i64 (call "rt_w1d_nan_cand" tl)))
-                (if (== tc_c 2) (progn (set! res 1) (break)))
-                (if (== tc_c 1) (progn (set! cur tl) (continue))))))
-          (set! cur 0) (continue)))
-      (if (== tg 5)
-        (let* ((op ptr (i64->ptr (- cur 5))) (hdr i64 (load i64 op 0)) (sub i64 (and hdr 248)))
-          (if (== sub 216)
-            (let ((fv f64 (load f64 op 8))) (if (not (f-ord fv fv)) (progn (set! res 1) (break)))
-              (set! cur 0) (continue)))
-          (if (or (== sub 56) (== sub 88))
-            (let ((n i64 (load i64 op 8)))
-              (if (!= is_sb 0)
-                (if (== (call "rt_w1d_sb_try_charge" tc (+ (shr n 3) 1)) 0) (progn (set! res 2) (break))))
-              (let ((k i64 0))
-                (while (< k n)
-                  (let ((fv f64 (if (== sub 56) (loadx f64 op k 8 16) (f32->f64 (loadx f32 op k 4 16)))))
-                    (if (not (f-ord fv fv)) (progn (set! res 1) (break))))
-                  (set! k (+ k 1))))
-              (if (!= res 0) (break)) (set! cur 0) (continue)))
-          (if (== sub 120)
-            (let ((n i64 (shr (- (shr hdr 8) 16) 3)))
-              (if (!= is_sb 0)
-                (if (== (call "rt_w1d_sb_try_charge" tc (+ (shr n 3) 1)) 0) (progn (set! res 2) (break))))
-              (let ((pr i64 (call "rt_w1d_has_nan_push" tc st (load i64 op 8))))
-                (if (!= pr 0) (progn (set! res pr) (break))))
-              (let ((k i64 0))
-                (while (< k n)
-                  (let ((fv f64 (loadx f64 op k 8 16))) (if (not (f-ord fv fv)) (progn (set! res 1) (break))))
-                  (set! k (+ k 1))))
-              (if (!= res 0) (break)) (set! cur 0) (continue)))
-          (if (== sub 168)
-            (let ((cnt i64 (load i64 op 8))) (if (<= cnt 0) (progn (set! cur 0) (continue)))
-              (let ((rh i64 (load i64 op 16))) (if (== rh 7) (progn (set! cur 0) (continue)))
-                (set! cur rh) (continue))))
-          (if (or (== sub 104) (== sub 232))
-            (let ((n i64 (if (== sub 104) (load i64 op 8) (shr (- (shr hdr 8) 16) 3))))
-              (if (!= is_sb 0)
-                (if (== (call "rt_w1d_sb_try_charge" tc (+ n 1)) 0) (progn (set! res 2) (break))))
-              (let ((k i64 0))
-                (while (< k n)
-                  (let* ((el i64 (loadx i64 op k 8 16)) (et i64 (and el 7)))
-                    (if (or (== et 1) (== et 5))
-                      (let ((pr i64 (call "rt_w1d_has_nan_push" tc st el)))
-                        (if (!= pr 0) (progn (set! res pr) (break))))))
-                  (set! k (+ k 1))))
-              (if (!= res 0) (break)) (set! cur 0) (continue)))))
-      (set! cur 0))))
+  (xa-air-rt-pal-ffi-sub
+    '((let ((tg i64 (and cur 7)))
+        (if (== tg 1)
+          (let* ((op ptr (i64->ptr (- cur 1))) (hd i64 (load i64 op 8)) (tl i64 (load i64 op 16)) (ht i64 (and hd 7)))
+            (if (or (== ht 1) (== ht 5))
+              (let ((pr i64 (call "rt_w1d_has_nan_push" tc st hd))) (if (!= pr 0) (progn (set! res pr) (break)))))
+            (let ((tt i64 (and tl 7)))
+              (if (== tt 1) (progn (set! cur tl) (continue)))
+              (if (== tt 5)
+                (let ((tc_c i64 (call "rt_w1d_nan_cand" tl)))
+                  (if (== tc_c 2) (progn (set! res 1) (break)))
+                  (if (== tc_c 1) (progn (set! cur tl) (continue))))))
+            (set! cur 0) (continue)))
+        (if (== tg 5)
+          (let* ((op ptr (i64->ptr (- cur 5))) (hdr i64 (load i64 op 0)) (sub i64 (and hdr 248)))
+            (if (== sub 216)
+              (let ((fv f64 (load f64 op 8))) (if (not (f-ord fv fv)) (progn (set! res 1) (break)))
+                (set! cur 0) (continue)))
+            (if (or (== sub 56) (== sub 88))
+              (let ((n i64 (load i64 op 8)))
+                (if (!= is_sb 0)
+                  (if (== (call "rt_w1d_sb_try_charge" tc (+ (shr n 3) 1)) 0) (progn (set! res 2) (break))))
+                (let ((k i64 0))
+                  (impl
+                    (aarch64-os
+                      (while (< k n)
+                        (let ((fv f64 (if (== sub 56) (loadx f64 op k 8 16) (f32->f64 (loadx f32 op k 4 16)))))
+                          (if (not (f-ord fv fv)) (progn (set! res 1) (break))))
+                        (set! k (+ k 1))))
+                    (aarch64 __FVEC_A64__)
+                    (portable
+                      (while (< k n)
+                        (let ((fv f64 (if (== sub 56) (loadx f64 op k 8 16) (f32->f64 (loadx f32 op k 4 16)))))
+                          (if (not (f-ord fv fv)) (progn (set! res 1) (break))))
+                        (set! k (+ k 1))))))
+                (if (!= res 0) (break)) (set! cur 0) (continue)))
+            (if (== sub 120)
+              (let ((n i64 (shr (- (shr hdr 8) 16) 3)))
+                (if (!= is_sb 0)
+                  (if (== (call "rt_w1d_sb_try_charge" tc (+ (shr n 3) 1)) 0) (progn (set! res 2) (break))))
+                (let ((pr i64 (call "rt_w1d_has_nan_push" tc st (load i64 op 8))))
+                  (if (!= pr 0) (progn (set! res pr) (break))))
+                (let ((k i64 0))
+                  (impl
+                    (aarch64-os
+                      (while (< k n)
+                        (let ((fv f64 (loadx f64 op k 8 16))) (if (not (f-ord fv fv)) (progn (set! res 1) (break))))
+                        (set! k (+ k 1))))
+                    (aarch64
+                      (let ((fp ptr (ptr+ op 16)))
+                        (while (<= (+ k 2) n)
+                          (let ((v (vec f64 2) (vload (vec f64 2) fp (shl k 3))))
+                            (if (!= (vmask (veq v v)) 3) (progn (set! res 1) (break))))
+                          (set! k (+ k 2))))
+                      (if (and (== res 0) (< k n))
+                        (let ((fv f64 (loadx f64 op k 8 16))) (if (not (f-ord fv fv)) (set! res 1)))))
+                    (portable
+                      (while (< k n)
+                        (let ((fv f64 (loadx f64 op k 8 16))) (if (not (f-ord fv fv)) (progn (set! res 1) (break))))
+                        (set! k (+ k 1))))))
+                (if (!= res 0) (break)) (set! cur 0) (continue)))
+            (if (== sub 168)
+              (let ((cnt i64 (load i64 op 8))) (if (<= cnt 0) (progn (set! cur 0) (continue)))
+                (let ((rh i64 (load i64 op 16))) (if (== rh 7) (progn (set! cur 0) (continue)))
+                  (set! cur rh) (continue))))
+            (if (or (== sub 104) (== sub 232))
+              (let ((n i64 (if (== sub 104) (load i64 op 8) (shr (- (shr hdr 8) 16) 3))))
+                (if (!= is_sb 0)
+                  (if (== (call "rt_w1d_sb_try_charge" tc (+ n 1)) 0) (progn (set! res 2) (break))))
+                (let ((k i64 0))
+                  (while (< k n)
+                    (let* ((el i64 (loadx i64 op k 8 16)) (et i64 (and el 7)))
+                      (if (or (== et 1) (== et 5))
+                        (let ((pr i64 (call "rt_w1d_has_nan_push" tc st el)))
+                          (if (!= pr 0) (progn (set! res pr) (break))))))
+                    (set! k (+ k 1))))
+                (if (!= res 0) (break)) (set! cur 0) (continue)))))
+        (set! cur 0)))
+    (list (cons '__FVEC_A64__ (xa-air-rt-w1d-has-nan-fvec-a64)))))
 
 ;; Rebuilds the `rt_w1d_has_nan` routine form from same-shard pieces so no helper exceeds the function size cap.
 (def- xa-air-rt-w1d-has-nan-form ()
@@ -540,6 +629,25 @@
           (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ la 1)))
           (let ((k i64 0))
             (while (< k la)
+              (impl
+                (aarch64-os (progn))
+                (aarch64
+                  (if (and (== (and k 3) 0) (<= (+ k 4) la))
+                    (let ((pa_v ptr (i64->ptr (+ (+ (- (val->i64 ca) 5) 16) (shl k 3))))
+                          (pb_v ptr (i64->ptr (+ (+ (- (val->i64 cb) 5) 16) (shl k 3))))
+                          (v3 (vec i64 2) (vbcast (vec i64 2) 3))
+                          (v1 (vec i64 2) (vbcast (vec i64 2) 1)))
+                      (while (<= (+ k 4) la)
+                        (let* ((a0 (vec i64 2) (vload (vec i64 2) pa_v 0))
+                               (b0 (vec i64 2) (vload (vec i64 2) pb_v 0))
+                               (a1 (vec i64 2) (vload (vec i64 2) pa_v 16))
+                               (b1 (vec i64 2) (vload (vec i64 2) pb_v 16))
+                               (ne (vec i64 2) (vor (vxor a0 b0) (vxor a1 b1)))
+                               (c15 (vec i64 2) (vor (veq (vand a0 v3) v1) (veq (vand a1 v3) v1))))
+                          (if (!= (vred or (vor ne c15)) 0) (break))
+                          (set! pa_v (ptr+ pa_v 32)) (set! pb_v (ptr+ pb_v 32)) (set! k (+ k 4))))
+                      (if (== k la) (ret 1)))))
+                (portable (progn)))
               (let*
                 ((ea val (loadx val (i64->ptr (- (val->i64 ca) 5)) k 8 16))
                   (eb val (loadx val (i64->ptr (- (val->i64 cb) 5)) k 8 16)) (eaw i64 (val->i64 ea))
@@ -550,6 +658,40 @@
       (tailcall "rt_w1d_eq_rec_pack" ca cb suba rem slim))
     (list (cons '__DEPTH__ (xa-air-rt-w1d-eq-depth 'rem))
           (cons '__VELEM__ (xa-air-rt-w1d-eq-elem 'ea 'eb 'eaw 'ebw 'et)))))
+
+;; Build the AArch64 NEON 64B/iter IEEE-754 exact equality loop for `f64-vec` (`suba == 56`) and `f32-vec` (`suba == 88`).
+(def- xa-air-rt-w1d-eq-fvec-a64 ()
+  '(let ((ap ptr (i64->ptr (+ pa_i 16))) (bp ptr (i64->ptr (+ pb_i 16))))
+     (if (== suba 56)
+       (progn
+         (while (<= (+ k 8) la)
+           (let* ((e0 (vec f64 2) (veq (vload (vec f64 2) ap 0) (vload (vec f64 2) bp 0)))
+                  (e1 (vec f64 2) (veq (vload (vec f64 2) ap 16) (vload (vec f64 2) bp 16)))
+                  (e2 (vec f64 2) (veq (vload (vec f64 2) ap 32) (vload (vec f64 2) bp 32)))
+                  (e3 (vec f64 2) (veq (vload (vec f64 2) ap 48) (vload (vec f64 2) bp 48))))
+             (if (!= (vmask (vand (vand e0 e1) (vand e2 e3))) 3) (ret 0)))
+           (set! ap (ptr+ ap 64)) (set! bp (ptr+ bp 64)) (set! k (+ k 8)))
+         (while (<= (+ k 2) la)
+           (if (!= (vmask (veq (vload (vec f64 2) ap 0) (vload (vec f64 2) bp 0))) 3) (ret 0))
+           (set! ap (ptr+ ap 16)) (set! bp (ptr+ bp 16)) (set! k (+ k 2)))
+         (if (< k la)
+           (if (not (f== (load f64 ap 0) (load f64 bp 0))) (ret 0))))
+       (progn
+         (while (<= (+ k 16) la)
+           (let* ((e0 (vec f32 4) (veq (vload (vec f32 4) ap 0) (vload (vec f32 4) bp 0)))
+                  (e1 (vec f32 4) (veq (vload (vec f32 4) ap 16) (vload (vec f32 4) bp 16)))
+                  (e2 (vec f32 4) (veq (vload (vec f32 4) ap 32) (vload (vec f32 4) bp 32)))
+                  (e3 (vec f32 4) (veq (vload (vec f32 4) ap 48) (vload (vec f32 4) bp 48))))
+             (if (!= (vmask (vand (vand e0 e1) (vand e2 e3))) 15) (ret 0)))
+           (set! ap (ptr+ ap 64)) (set! bp (ptr+ bp 64)) (set! k (+ k 16)))
+         (while (<= (+ k 4) la)
+           (if (!= (vmask (veq (vload (vec f32 4) ap 0) (vload (vec f32 4) bp 0))) 15) (ret 0))
+           (set! ap (ptr+ ap 16)) (set! bp (ptr+ bp 16)) (set! k (+ k 4)))
+         (while (< k la)
+           (if (not (f== (f32->f64 (loadx f32 (i64->ptr pa_i) k 4 16))
+                         (f32->f64 (loadx f32 (i64->ptr pb_i) k 4 16))))
+             (ret 0))
+           (set! k (+ k 1)))))))
 
 ;; Cold packed-vector, slice, and raw-struct equality helper factored out of `rt_w1d_eq_rec` so programs without
 ;; those subtypes shake it completely via `xa-air-rt-compact-elf-alts-ext`.
@@ -575,14 +717,25 @@
           (let ((la i64 (load i64 (i64->ptr pa_i) 8)) (lb i64 (load i64 (i64->ptr pb_i) 8)))
             (if (!= la lb) (ret 0)) (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ la 1)))
             (let ((k i64 0))
-               (while (< k la)
-                 (if (== suba 56)
-                   (if (not (f== (loadx f64 (i64->ptr pa_i) k 8 16) (loadx f64 (i64->ptr pb_i) k 8 16))) (ret 0))
-                   (if (not (f== (f32->f64 (loadx f32 (i64->ptr pa_i) k 4 16))
-                                 (f32->f64 (loadx f32 (i64->ptr pb_i) k 4 16))))
-                     (ret 0)))
-                 (set! k (+ k 1)))
-               (ret 1))))
+              (impl
+                (aarch64-os
+                  (while (< k la)
+                    (if (== suba 56)
+                      (if (not (f== (loadx f64 (i64->ptr pa_i) k 8 16) (loadx f64 (i64->ptr pb_i) k 8 16))) (ret 0))
+                      (if (not (f== (f32->f64 (loadx f32 (i64->ptr pa_i) k 4 16))
+                                    (f32->f64 (loadx f32 (i64->ptr pb_i) k 4 16))))
+                        (ret 0)))
+                    (set! k (+ k 1))))
+                (aarch64 __EQ_FVEC_A64__)
+                (portable
+                  (while (< k la)
+                    (if (== suba 56)
+                      (if (not (f== (loadx f64 (i64->ptr pa_i) k 8 16) (loadx f64 (i64->ptr pb_i) k 8 16))) (ret 0))
+                      (if (not (f== (f32->f64 (loadx f32 (i64->ptr pa_i) k 4 16))
+                                    (f32->f64 (loadx f32 (i64->ptr pb_i) k 4 16))))
+                        (ret 0)))
+                    (set! k (+ k 1)))))
+              (ret 1))))
         (if (or (== suba 120) (== suba 152))
            (let ((hdra i64 (load i64 (i64->ptr pa_i) 0))
                  (hdrb i64 (load i64 (i64->ptr pb_i) 0))
@@ -597,6 +750,19 @@
                    (let ((r i64 (call "rt_w1d_eq_rec" s0a s0b nrem slim)))
                      (if (!= r 1) (ret r)))))
                (let ((k i64 0))
+                 (impl
+                   (aarch64-os (progn))
+                   (aarch64
+                     (let ((pa_c i64 (- (val->i64 ca) 5)) (pb_c i64 (- (val->i64 cb) 5)))
+                       (if (and (== suba 152) (>= n 2))
+                         (tailcall "rt_w1d_eq_bytes_raw" (+ pa_c 16) (shl n 3) (+ pb_c 16) (shl n 3)))
+                       (if (== suba 120)
+                         (let ((ap ptr (i64->ptr (+ pa_c 16))) (bp ptr (i64->ptr (+ pb_c 16))))
+                           (while (<= (+ k 2) n)
+                             (let ((o i64 (shl k 3)))
+                               (if (!= (vmask (veq (vload (vec f64 2) ap o) (vload (vec f64 2) bp o))) 3) (ret 0)))
+                             (set! k (+ k 2)))))))
+                   (portable (progn)))
                  (while (< k n)
                    (let ((pa_c i64 (- (val->i64 ca) 5))
                          (pb_c i64 (- (val->i64 cb) 5)))
@@ -606,7 +772,8 @@
                    (set! k (+ k 1)))
                  (ret 1)))))
         (ret 0)))
-    (list (cons '__DEPTH__ (xa-air-rt-w1d-eq-depth 'rem)))))
+    (list (cons '__DEPTH__ (xa-air-rt-w1d-eq-depth 'rem))
+          (cons '__EQ_FVEC_A64__ (xa-air-rt-w1d-eq-fvec-a64)))))
 
 ;; Piece 4 of the oversized `rt_w1d_eq_rec` routine form: consecutive child forms of one
 ;; nested list, verbatim, spliced back in order by xa-air-rt-w1d-eq-rec-form.
@@ -628,6 +795,21 @@
         (if (or (!= sa sb) (!= na nb)) (ret 0))
         (if (> na 8) (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (shr na 3))))
         (let ((k i64 0))
+          (impl
+            (aarch64-os (progn))
+            (aarch64
+              (if (>= na 4)
+                (let ((ap ptr (i64->ptr (+ pa_i 24))) (bp ptr (i64->ptr (+ pb_i 24))))
+                  (while (<= (+ k 8) na)
+                    (let* ((d0 (vec i64 2) (vxor (vload (vec i64 2) ap 0) (vload (vec i64 2) bp 0)))
+                           (d1 (vec i64 2) (vxor (vload (vec i64 2) ap 16) (vload (vec i64 2) bp 16))))
+                      (if (!= (vred or (vor d0 d1)) 0) (ret 0)))
+                    (set! ap (ptr+ ap 32)) (set! bp (ptr+ bp 32)) (set! k (+ k 8)))
+                  (if (<= (+ k 4) na)
+                    (progn
+                      (if (!= (vred or (vxor (vload (vec i64 2) ap 0) (vload (vec i64 2) bp 0))) 0) (ret 0))
+                      (set! k (+ k 4)))))))
+            (portable (progn)))
           (while (< k na)
             (if (!= (zext i64 (loadx i32 (i64->ptr pa_i) k 4 24))
                     (zext i64 (loadx i32 (i64->ptr pb_i) k 4 24)))
@@ -674,7 +856,10 @@
   val->i64 a)14)la(+(val->i64 b)14)lb)))(if(u<=(- la 1)7)(let((d i64(shl(xor($x6 wa 14)($x6 wb 14))(shl(- 8
   la)3))))(ret(select(== d 0)(true)(nil)))))(if(u<= la 16)(if(== la 0)(ret(true))(let((d0 i64(xor($x6 wa 14)
   ($x6 wb 14)))(d1 i64(xor(loadx i64(i64->ptr wa)la 1 6)(loadx i64(i64->ptr wb)la 1 6))))(ret(select(==(or
-  d0 d1)0)(true)(nil))))))(tailcall\"rt_w1d_eq_bytes_val\"(+ wa 14)la(+ wb 14)lb))))")
+  d0 d1)0)(true)(nil))))))(impl(aarch64-os(progn))(aarch64(if(u<= la 32)(let*((pa ptr(i64->ptr(+ wa 14)))(pb
+  ptr(i64->ptr(+ wb 14)))(d0(vec i64 2)(vxor(vload(vec i64 2)pa 0)(vload(vec i64 2)pb 0)))(d1(vec i64 2)(
+  vxor(vload(vec i64 2)pa(- la 16))(vload(vec i64 2)pb(- la 16)))))(ret(select(==(vred or(vor d0 d1))0)(true
+  )(nil))))))(portable(progn)))(tailcall\"rt_w1d_eq_bytes_val\"(+ wa 14)la(+ wb 14)lb))))")
 
     ;; Cold initializer wrapper for the mmap-backed 1-byte string cache (`rt_bss_str_cache[2400..8543]`).
     ;; Falls back to a normal 1-byte heap string when `mmap` is unavailable under tight VA limits.
@@ -709,7 +894,10 @@
   6)))0)1 0))($x14(>= la 4)(if(==(or(xor($x29(i64->ptr wa)14)($x29(i64->ptr wb)14))(xor($x29(i64->ptr(+ wa
   la))10)($x29(i64->ptr(+ wb la))10)))0)1 0))($x14(== la 0)1)($x14(!=($x5(i64->ptr wa)14)($x5(i64->ptr wb)14
   ))0)($x14(!=($x5(i64->ptr(+ wa la))13)($x5(i64->ptr(+ wb la))13))0)($x14(and(== la 3)(!=($x5(i64->ptr wa)
-  15)($x5(i64->ptr wb)15)))0)(ret 1)))(tailcall\"rt_w1d_eq_bytes_raw\"(+ wa 14)la(+ wb 14)la))))($x14(or(==
+  15)($x5(i64->ptr wb)15)))0)(ret 1)))(impl(aarch64-os(progn))(aarch64(if(u<= la 32)(let*((pa ptr(i64->ptr(+
+  wa 14)))(pb ptr(i64->ptr(+ wb 14)))(d0(vec i64 2)(vxor(vload(vec i64 2)pa 0)(vload(vec i64 2)pb 0)))(d1(
+  vec i64 2)(vxor(vload(vec i64 2)pa(- la 16))(vload(vec i64 2)pb(- la 16)))))(ret(if(==(vred or(vor d0 d1))
+  0)1 0)))))(portable(progn)))(tailcall\"rt_w1d_eq_bytes_raw\"(+ wa 14)la(+ wb 14)la))))($x14(or(==
   ta 3)(== ta 4)(== ta 7))0)(tailcall\"rt_w1d_equal_slow\"a b)))")
 
     (parse-s "rt_b_len" ((v val)) (val) (attrs noguard)
@@ -1010,10 +1198,15 @@
     (parse-s "rt_w1d_string_join_slow" ((lst val) (sep val) (tot i64)) (val) nil
       "(routine\"rt_w1d_string_join_slow\"((lst val)(sep val)(tot i64))->(val)(let*((out val(call
   \"rt_str_alloc\"tot))(dst i64(+(-(val->i64 out)2)16))(c2 val lst)(seplen i64($x6(val->i64 sep)6))(fst i64
-  1))(while(==(and(val->i64 c2)7)1)(if(and(== fst 0)(> seplen 0))(progn(memcpy(i64->ptr dst)(i64->ptr(+(
-  val->i64 sep)14))seplen)($x23 dst seplen)))(set! fst 0)(let*((cp ptr(i64->ptr(-(val->i64 c2)1)))(el val(
-  load val cp 8))(tl val(load val cp 16))(we i64(val->i64 el))(elen i64($x6 we 6)))(if(> elen 0)(progn(
-  memcpy(i64->ptr dst)(i64->ptr(+ we 14))elen)($x23 dst elen)))(set! c2 tl)))(ret out)))")
+  1))(while(==(and(val->i64 c2)7)1)(if(and(== fst 0)(> seplen 0))(progn(impl(aarch64-os(memcpy(i64->ptr dst)
+  (i64->ptr(+(val->i64 sep)14))seplen))(aarch64(if(u>= seplen 32)(call-void\"rt_w1f_u8_copy_avx\"dst(+(
+  val->i64 sep)14)seplen)(memcpy(i64->ptr dst)(i64->ptr(+(val->i64 sep)14))seplen)))(portable(memcpy(
+  i64->ptr dst)(i64->ptr(+(val->i64 sep)14))seplen)))($x23 dst seplen)))(set! fst 0)(let*(
+  (cp ptr(i64->ptr(-(val->i64 c2)1)))(el val(load val cp 8))(tl val(load val cp 16))(we i64(val->i64 el))(
+  elen i64($x6 we 6)))(if(> elen 0)(progn(impl(aarch64-os(memcpy(i64->ptr dst)(i64->ptr(+ we 14))elen))(
+  aarch64(if(u>= elen 32)(call-void\"rt_w1f_u8_copy_avx\"dst(+ we 14)elen)(memcpy(i64->ptr dst)(i64->ptr(+
+  we 14))elen)))(portable(memcpy(i64->ptr dst)(i64->ptr(+ we 14))
+  elen)))($x23 dst elen)))(set! c2 tl)))(ret out)))")
 
     (parse-s "rt_w1d_string_join_sb" ((lst val) (sep val)) (val) nil
       "(routine\"rt_w1d_string_join_sb\"((lst val)(sep val))->(val)(call-void\"rt_w1d_sb_charge\"1)(let((cur
@@ -1028,11 +1221,13 @@
     (parse-s "rt_w1d_join_copy_long" ((cur i64) (lst val) (sep val) (seplen i64)) (val) (attrs noguard)
       "(routine\"rt_w1d_join_copy_long\"((cur i64)(lst val)(sep val)(seplen i64))->(val)(attrs noguard)(let(
   (dst i64(+ cur 16))(c2 i64(val->i64 lst))(fst i64 1))(while(==(and c2 7)1)(if(and(== fst 0)(> seplen 0))(
-  progn(memcpy(i64->ptr dst)(i64->ptr(+(val->i64 sep)14))seplen)($x23 dst seplen)))(set! fst 0)(let*((we i64(
-  val->i64(load val(i64->ptr c2)7)))(elen i64($x6 we 6)))(if(> elen 0)(progn(impl(aarch64-os(memcpy(
-  i64->ptr dst)(i64->ptr(+ we 14))elen))(aarch64(call-void\"rt_w1f_u8_copy_avx\"dst(+ we 14)elen))(portable(
-  memcpy(i64->ptr dst)(i64->ptr(+ we 14))elen)))($x23 dst elen)))(set! c2(val->i64(load val(i64->ptr c2)15))
-  )))(ret(i64->val(or cur 2)))))")
+  progn(impl(aarch64-os(memcpy(i64->ptr dst)(i64->ptr(+(val->i64 sep)14))seplen))(aarch64(if(u>= seplen 32)(
+  call-void\"rt_w1f_u8_copy_avx\"dst(+(val->i64 sep)14)seplen)(memcpy(i64->ptr dst)(i64->ptr(+(val->i64 sep)
+  14))seplen)))(portable(memcpy(i64->ptr dst)(i64->ptr(+(val->i64 sep)14))seplen)))($x23 dst seplen)))(set!
+  fst 0)(let*((we i64(val->i64(load val(i64->ptr c2)7)))(elen i64($x6 we 6)))(if(> elen 0)(progn(impl(
+  aarch64-os(memcpy(i64->ptr dst)(i64->ptr(+ we 14))elen))(aarch64(call-void\"rt_w1f_u8_copy_avx\"dst(+ we
+  14)elen))(portable(memcpy(i64->ptr dst)(i64->ptr(+ we 14))elen)))($x23 dst elen)))(set! c2(val->i64(load
+  val(i64->ptr c2)15)))))(ret(i64->val(or cur 2)))))")
    ))
 
 ;; Build a frameless string-join fill routine (`rt_w1d_join_fill_sep1` or `rt_w1d_join_fill_sepN`).
@@ -1285,109 +1480,132 @@
   set! c cn)(if(!=(and(- c 1)7)0)(progn(hp-set wp)(ret(i64->val(- wp 23)))))))))))))))")
    ))
 
+;; Build the compact AArch64 NEON pass-2 copy/escape loop for `rt_w1d_quote_bytes` (`extra > 2`, `slen >= 16`).
+;; Always safe to vstore 16B at `op[wp]` while `j + 16 <= slen` because remaining output before closing quote >= 16.
+;; Dense-escape strings (`extra - 2 > slen / 4`) fall through to the scalar pass-2 loop to avoid repeated 16B rewrites.
+(def- xa-air-rt-w1d-quote-pass2-a64 ()
+  '(if (and (>= slen 16) (<= (- extra 2) (shr slen 2)))
+     (let ((k34 (vec i8 16) (vbcast (vec i8 16) 34))
+           (k92 (vec i8 16) (vbcast (vec i8 16) 92))
+           (k10 (vec i8 16) (vbcast (vec i8 16) 10))
+           (k9 (vec i8 16) (vbcast (vec i8 16) 9))
+           (k13 (vec i8 16) (vbcast (vec i8 16) 13)))
+       (while (<= (+ j 16) slen)
+         (let* ((v (vec i8 16) (vload (vec i8 16) p1 j))
+                (e (vec i8 16) (vor (vor (veq v k34) (veq v k92))
+                                    (vor (veq v k10) (vor (veq v k9) (veq v k13))))))
+           (vstore (vec i8 16) op wp v)
+           (if (== (vred min e) 0)
+             (progn (set! wp (+ wp 16)) (set! j (+ j 16)))
+             (let* ((k i64 (ctz (vmask e)))
+                    (c i64 (zext i64 (load i8 p1 (+ j k))))
+                    (ec i64 (if (== c 10) 110 (if (== c 9) 116 (if (== c 13) 114 c))))
+                    (wk i64 (+ wp k)))
+               (store i8 op wk (trunc i8 92))
+               (store i8 op (+ wk 1) (trunc i8 ec))
+               (set! wp (+ wk 2)) (set! j (+ (+ j k) 1)))))))))
+
 ;; Part 15 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 ;; `rt_w1d_big_to_str` .. `rt_w1d_quote_bytes` (2 routines), verbatim in template order.
 (def- xa-air-rt-w1d-poly-part-15 ()
-  (xa-air-rt-pal-ffi-sub
-    '(
-      ;; Exact decimal formatter for BigInt (alloca for <= 256 limbs, heap scratch for > 256 limbs)
-      (routine "rt_w1d_big_to_str" ((x val)) -> (val)
-        (let ((nl i64 (load i64 (i64->ptr (- (val->i64 x) 6)) 16))) (if (<= nl 0) (ret (data "rt_d_empty")))
-          (let*
-            ((max_dig i64 (+ (* nl 10) 2)) (wstr val (if (> nl 256) (call "rt_str_alloc" (shl nl 2)) (nil)))
-              (out val (call "rt_str_alloc" max_dig)) (sbuf i64 (if (<= nl 256) (ptr->i64 (alloca 1024)) 0))
-              (wbuf_i i64 (if (<= nl 256) sbuf (+ (- (val->i64 wstr) 2) 16))) (src_i i64 (- (val->i64 x) 6))
-              (sign2 i64 (load i64 (i64->ptr src_i) 8)) (wp i64 max_dig) (rem_nl i64 nl) (i i64 0))
-            (while (< i rem_nl)
-            (storex i32 (i64->ptr wbuf_i) i 4 0 (loadx i32 (i64->ptr src_i) i 4 24))
-            (set! i (+ i 1)))
-            (while (> rem_nl 0)
-              (if (> rem_nl 64) (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (shr rem_nl 5))))
-              (let ((rem i64 0) (k i64 (- rem_nl 1)))
-                (while (>= k 0)
-                (let* ((cur i64 (or (shl rem 32) (zext i64 (loadx i32 (i64->ptr wbuf_i) k 4 0))))
-                       (q i64 (udiv cur 10)))
-                  (set! rem (urem cur 10))
-                  (storex i32 (i64->ptr wbuf_i) k 4 0 (trunc i32 q)))
-                (set! k (- k 1)))
-                (while (and (> rem_nl 0) (== (loadx i32 (i64->ptr wbuf_i) (- rem_nl 1) 4 0) 0))
-                (set! rem_nl (- rem_nl 1)))
-                (set! wp (- wp 1))
-                (store i8 (i64->ptr (+ (- (val->i64 out) 2) 16)) wp (trunc i8 (+ rem 48)))))
-            (if (< sign2 0)
-              (progn (set! wp (- wp 1)) (store i8 (i64->ptr (+ (- (val->i64 out) 2) 16)) wp (trunc i8 45))))
+  (let* ((src-t '(if (== is_slice 0) (set! __V__ (+ (- (val->i64 s_or_sl) 2) 16))
+                   (let* ((sp ptr (i64->ptr (- (val->i64 s_or_sl) 5)))
+                          (bs val (load val sp 8)))
+                     (set! __V__ (+ (- (val->i64 bs) 2) (+ 16 (load i64 sp 16)))))))
+         (esc-t '(progn
+                   (store i8 op wp (trunc i8 92)) (store i8 op (+ wp 1) (trunc i8 __CH__))
+                   (set! wp (+ wp 2)))))
+    (xa-air-rt-pal-ffi-sub
+      '(
+        ;; Exact decimal formatter for BigInt (alloca for <= 256 limbs, heap scratch for > 256 limbs)
+        (routine "rt_w1d_big_to_str" ((x val)) -> (val)
+          (let ((nl i64 (load i64 (i64->ptr (- (val->i64 x) 6)) 16))) (if (<= nl 0) (ret (data "rt_d_empty")))
             (let*
-              ((dlen i64 (- max_dig wp)) (res val (call "rt_str_alloc" dlen)) (ro i64 (- (val->i64 res) 2))
-                (oo i64 (- (val->i64 out) 2)))
-              (memcpy (i64->ptr (+ ro 16)) (i64->ptr (+ (+ oo 16) wp)) dlen) (ret res)))))
-      (routine "rt_w1d_quote_bytes" ((s_or_sl val) (is_slice i64)) -> (val)
-        (let*
-          ((slen i64 (if (== is_slice 0)
-                         (load i64 (i64->ptr (- (val->i64 s_or_sl) 2)) 8)
-                         (load i64 (i64->ptr (- (val->i64 s_or_sl) 5)) 24)))
+              ((max_dig i64 (+ (* nl 10) 2)) (wstr val (if (> nl 256) (call "rt_str_alloc" (shl nl 2)) (nil)))
+                (out val (call "rt_str_alloc" max_dig)) (sbuf i64 (if (<= nl 256) (ptr->i64 (alloca 1024)) 0))
+                (wbuf_i i64 (if (<= nl 256) sbuf (+ (- (val->i64 wstr) 2) 16))) (src_i i64 (- (val->i64 x) 6))
+                (sign2 i64 (load i64 (i64->ptr src_i) 8)) (wp i64 max_dig) (rem_nl i64 nl) (i i64 0))
+              (while (< i rem_nl)
+                (storex i32 (i64->ptr wbuf_i) i 4 0 (loadx i32 (i64->ptr src_i) i 4 24))
+                (set! i (+ i 1)))
+              (while (> rem_nl 0)
+                (if (> rem_nl 64) (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (shr rem_nl 5))))
+                (let ((rem i64 0) (k i64 (- rem_nl 1)))
+                  (while (>= k 0)
+                    (let* ((cur i64 (or (shl rem 32) (zext i64 (loadx i32 (i64->ptr wbuf_i) k 4 0))))
+                           (q i64 (udiv cur 10)))
+                      (set! rem (urem cur 10))
+                      (storex i32 (i64->ptr wbuf_i) k 4 0 (trunc i32 q)))
+                    (set! k (- k 1)))
+                  (while (and (> rem_nl 0) (== (loadx i32 (i64->ptr wbuf_i) (- rem_nl 1) 4 0) 0))
+                    (set! rem_nl (- rem_nl 1)))
+                  (set! wp (- wp 1))
+                  (store i8 (i64->ptr (+ (- (val->i64 out) 2) 16)) wp (trunc i8 (+ rem 48)))))
+              (if (< sign2 0)
+                (progn (set! wp (- wp 1)) (store i8 (i64->ptr (+ (- (val->i64 out) 2) 16)) wp (trunc i8 45))))
+              (let*
+                ((dlen i64 (- max_dig wp)) (res val (call "rt_str_alloc" dlen)) (ro i64 (- (val->i64 res) 2))
+                  (oo i64 (- (val->i64 out) 2)))
+                (memcpy (i64->ptr (+ ro 16)) (i64->ptr (+ (+ oo 16) wp)) dlen) (ret res)))))
+        (routine "rt_w1d_quote_bytes" ((s_or_sl val) (is_slice i64)) -> (val)
+          (let*
+            ((slen i64 (if (== is_slice 0)
+                           (load i64 (i64->ptr (- (val->i64 s_or_sl) 2)) 8)
+                           (load i64 (i64->ptr (- (val->i64 s_or_sl) 5)) 24)))
              (extra i64 2)
              (src0 i64 0))
-          __SRC0__
-          (let ((p0 ptr (i64->ptr src0)) (i i64 0))
-            (impl
-              (aarch64-os (progn))
-              (aarch64
-                (if (>= slen 16)
-                  (let ((k34 (vec i8 16) (vbcast (vec i8 16) 34))
-                        (k92 (vec i8 16) (vbcast (vec i8 16) 92))
-                        (k10 (vec i8 16) (vbcast (vec i8 16) 10))
-                        (k9 (vec i8 16) (vbcast (vec i8 16) 9))
-                        (k13 (vec i8 16) (vbcast (vec i8 16) 13)))
-                    (while (<= (+ i 16) slen)
-                      (let* ((v (vec i8 16) (vload (vec i8 16) p0 i))
-                             (e (vec i8 16) (vor (vor (veq v k34) (veq v k92))
-                                                 (vor (veq v k10) (vor (veq v k9) (veq v k13))))))
-                        (if (!= (vred min e) 0)
-                          (let ((end_i i64 (+ i 16)))
-                            (while (< i end_i)
-                              (let ((c i64 (zext i64 (load i8 p0 i))))
-                                (if (or (== c 34) (== c 92) (== c 10) (== c 9) (== c 13)) (set! extra (+ extra 1))))
-                              (set! i (+ i 1))))
-                          (set! i (+ i 16))))))))
-              (portable (progn)))
-            (while (< i slen)
-              (let ((c i64 (zext i64 (load i8 p0 i))))
-                (if (or (== c 34) (== c 92) (== c 10) (== c 9) (== c 13)) (set! extra (+ extra 1)))
-                (set! i (+ i 1)))))
-          (let* ((out val (call "rt_str_alloc" (+ slen extra))) (oo i64 (- (val->i64 out) 2)) (src1 i64 0))
-            __SRC1__
-            (let ((p1 ptr (i64->ptr src1)) (op ptr (i64->ptr (+ oo 16))) (wp i64 1) (j i64 0))
-              (store i8 op 0 (trunc i8 34))
+            __SRC0__
+            (let ((p0 ptr (i64->ptr src0)) (i i64 0))
               (impl
                 (aarch64-os (progn))
                 (aarch64
-                  (if (== extra 2)
-                    (progn
-                      (call-void "rt_w1f_u8_copy_avx" (+ oo 17) src1 slen)
-                      (store i8 op (+ slen 1) (trunc i8 34))
-                      (ret out))))
+                  (if (>= slen 16)
+                    (let ((k34 (vec i8 16) (vbcast (vec i8 16) 34))
+                          (k92 (vec i8 16) (vbcast (vec i8 16) 92))
+                          (k10 (vec i8 16) (vbcast (vec i8 16) 10))
+                          (k9 (vec i8 16) (vbcast (vec i8 16) 9))
+                          (k13 (vec i8 16) (vbcast (vec i8 16) 13)))
+                      (while (<= (+ i 16) slen)
+                        (let* ((v (vec i8 16) (vload (vec i8 16) p0 i))
+                               (e (vec i8 16) (vor (vor (veq v k34) (veq v k92))
+                                                  (vor (veq v k10) (vor (veq v k9) (veq v k13))))))
+                          (if (!= (vred min e) 0)
+                            (set! extra (+ extra (popcnt (vmask e)))))
+                          (set! i (+ i 16)))))))
                 (portable (progn)))
-              (while (< j slen)
-                (let ((c i64 (zext i64 (load i8 p1 j))))
-                  (if (or (== c 34) (== c 92)) __ESC_C__
-                    (if (== c 10) __ESC_N__
-                      (if (== c 9) __ESC_T__
-                        (if (== c 13) __ESC_R__ (progn (store i8 op wp (trunc i8 c)) (set! wp (+ wp 1))))))))
-                (set! j (+ j 1)))
-              (store i8 op wp (trunc i8 34)) (ret out))))))
-    (let ((src-t '(if (== is_slice 0) (set! __V__ (+ (- (val->i64 s_or_sl) 2) 16))
-                  (let* ((sp ptr (i64->ptr (- (val->i64 s_or_sl) 5)))
-                           (bs val (load val sp 8)))
-                      (set! __V__ (+ (- (val->i64 bs) 2) (+ 16 (load i64 sp 16)))))))
-          (esc-t '(progn
-                    (store i8 op wp (trunc i8 92)) (store i8 op (+ wp 1) (trunc i8 __CH__))
-                    (set! wp (+ wp 2)))))
+              (while (< i slen)
+                (let ((c i64 (zext i64 (load i8 p0 i))))
+                  (if (or (== c 34) (== c 92) (== c 10) (== c 9) (== c 13)) (set! extra (+ extra 1)))
+                  (set! i (+ i 1)))))
+            (let* ((out val (call "rt_str_alloc" (+ slen extra))) (oo i64 (- (val->i64 out) 2)) (src1 i64 0))
+              __SRC1__
+              (let ((p1 ptr (i64->ptr src1)) (op ptr (i64->ptr (+ oo 16))) (wp i64 1) (j i64 0))
+                (store i8 op 0 (trunc i8 34))
+                (impl
+                  (aarch64-os (progn))
+                  (aarch64
+                    (if (== extra 2)
+                      (progn
+                        (call-void "rt_w1f_u8_copy_avx" (+ oo 17) src1 slen)
+                        (store i8 op (+ slen 1) (trunc i8 34))
+                        (ret out))
+                      __QUOTE_P2_A64__))
+                  (portable (progn)))
+                (while (< j slen)
+                  (let ((c i64 (zext i64 (load i8 p1 j))))
+                    (if (or (== c 34) (== c 92)) __ESC_C__
+                      (if (== c 10) __ESC_N__
+                        (if (== c 9) __ESC_T__
+                          (if (== c 13) __ESC_R__ (progn (store i8 op wp (trunc i8 c)) (set! wp (+ wp 1))))))))
+                  (set! j (+ j 1)))
+                (store i8 op wp (trunc i8 34)) (ret out))))))
       (list (cons '__SRC0__ (xa-air-rt-pal-ffi-sub src-t '((__V__ . src0))))
             (cons '__SRC1__ (xa-air-rt-pal-ffi-sub src-t '((__V__ . src1))))
             (cons '__ESC_C__ (xa-air-rt-pal-ffi-sub esc-t '((__CH__ . c))))
             (cons '__ESC_N__ (xa-air-rt-pal-ffi-sub esc-t '((__CH__ . 110))))
             (cons '__ESC_T__ (xa-air-rt-pal-ffi-sub esc-t '((__CH__ . 116))))
-            (cons '__ESC_R__ (xa-air-rt-pal-ffi-sub esc-t '((__CH__ . 114))))))))
+            (cons '__ESC_R__ (xa-air-rt-pal-ffi-sub esc-t '((__CH__ . 114))))
+            (cons '__QUOTE_P2_A64__ (xa-air-rt-w1d-quote-pass2-a64))))))
 
 ;; Part 16 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 ;; `rt_w1d_fmt_sym` .. `rt_w1d_join_rev_chunks` (3 routines), verbatim in template order.
@@ -1429,7 +1647,10 @@
   \"rt_d_empty\"))(let*((out val(call\"rt_str_alloc\"tot_len))(oo i64(-(val->i64 out)2))(pos i64 tot_len)(
   cur val rchunks))(while(==(and(val->i64 cur)7)1)(let*((cp ptr(i64->ptr(-(val->i64 cur)1)))(s val(load val
   cp 8))(tl val(load val cp 16))(os i64(-(val->i64 s)2))(slen i64($x6 os 8)))(if(> slen 0)(progn($x24 pos
-  slen)(memcpy(i64->ptr(+(+ oo 16)pos))(i64->ptr(+ os 16))slen)))(set! cur tl)))(ret out)))")
+  slen)(impl(aarch64-os(memcpy(i64->ptr(+(+ oo 16)pos))(i64->ptr(+ os 16))slen))(aarch64(if(== slen 1)(store
+  i8(i64->ptr(+(+ oo 16)pos))0(load i8(i64->ptr(+ os 16))0))(call-void\"rt_w1f_u8_copy_avx\"(+(+ oo 16)pos)(
+  + os 16)slen)))(portable(memcpy(i64->ptr(+(+ oo 16)pos))(i64->ptr(+
+  os 16))slen)))))(set! cur tl)))(ret out)))")
    ))
 
 ;; Part 17 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
@@ -1657,7 +1878,13 @@
   base i64(select(<=(+ lo 16)n)lo(- n 16)))(mt i64(shr(vmask(veq(vload(vec i8 16)sp base)vt))(- lo base))))(
   if(!= mt 0)(let((idx i64(+ lo(ctz mt))))($x14(< idx hi)(fix-word(shl idx 3)))))(ret(i64->val -8))))))(
   aarch64-os(if(>=(- hi lo)16)(tailcall\"rt_w1x_find_byte_sse\"sp lo hi target)))(aarch64(if(>=(- hi lo)16)(
-  tailcall\"rt_w1x_find_byte_sse\"sp lo hi target))(if(>=(- hi lo)8)($x8(ones 72340172838076673 highs
+  let*((vt(vec i8 16)(vbcast(vec i8 16)target))(e0(vec i8 16)(veq(vload(vec i8 16)sp lo)vt)))($x14(!=(vred
+  min e0)0)(fix-word(shl(+ lo(ctz(vmask e0)))3)))(let((p1 i64(+ lo 16)))($x14(== p1 hi)(i64->val -8))(if(<=(
+  + p1 16)hi)(let((e1(vec i8 16)(veq(vload(vec i8 16)sp p1)vt)))($x14(!=(vred min e1)0)(fix-word(shl(+ p1(
+  ctz(vmask e1)))3)))(let((p2 i64(+ p1 16)))($x14(== p2 hi)(i64->val -8))(tailcall\"rt_w1x_find_byte_sse\"sp
+  p2 hi target)))(let*((last i64(- hi 16))(et(vec i8 16)(veq(vload(vec i8 16)sp last)vt)))(if(!=(vred min et
+  )0)(let((m i64(shr(vmask et)(- p1 last))))($x14(!= m 0)(fix-word(shl(+ p1(ctz m))3)))))(ret(i64->val -8)))
+  ))))(if(>=(- hi lo)8)($x8(ones 72340172838076673 highs
   -9187201950435737472 pat(* target ones)x0(xor(load i64 sp lo)pat)hz0(and(and(- x0 ones)(xor x0 -1))highs)
   )($x14(!= hz0 0)(fix-word(shl(+ lo(shr(ctz hz0)3))3)))($x8(last8(- hi 8)x1(xor(load i64 sp last8)pat)hz1(
   and(and(- x1 ones)(xor x1 -1))highs))($x14(!= hz1 0)(fix-word(shl(+ last8(shr(ctz hz1)3))3)))(ret(i64->val

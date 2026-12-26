@@ -1,0 +1,391 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_rt_poly_io_test.aln -- Fail-closed parity gate for AArch64 polymorphic data & IO runtime kernels.
+;;; Verifies exact pinned checksums across x86-64 -O2 == AArch64 -O1 == AArch64 -O2 --verify-ir == AArch64 -Os == AArch64 GC64K
+;;; plus alien-ir-verify --arch aarch64 and a real-corpus non-zero negative control across:
+;;;   1) f64-vec / f32-vec equality (rt_w1d_eq_rec_pack) & self-equality NaN scan (rt_w1d_has_nan) with true -0.0 on lengths 0..257;
+;;;   2) boxed vec equality (rt_w1d_eq_rec) with NaN bailout across all lanes 1..40, raw i64/f64 structs, and BigInt equality;
+;;;   3) rt_b_str_eq / rt_equal_bool / rt_w1d_key_eq (member/assoc/HAMT) across 0..257B including 0..3B distinct heap layouts;
+;;;   4) rt_w1d_quote_bytes (full escaped string check + dense-escape fallback), rt_b_bytes_find_byte_in, string-join & list format-sexp;
+;;;   5) rt_b_u8_vec_msb16_mask & rt_b_u8_vec_eq16_mask (direct + dynamic funcall) & rt_w1f_u8_copy / clone;
+;;;   6) IO runtime: NUL-in-path rejection, read/write/pread/pread-u8/fstatat/readdir, and unix-read-line across 0..5000B.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_rt_poly_io_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or join-path no-skip-strict-mode-p))
+
+;; Corpus part 1: raw struct defs, builders, and f64-vec/f32-vec equality & NaN self-equality checks on lengths 0..257.
+(def- corpus-part-1 () -> str
+  (cat
+    "(defstruct RawI5 (a i64) (b i64) (c i64) (d i64) (e i64))\n"
+    "(defstruct RawF1 (x f64))\n"
+    "(defstruct RawF4 (x f64) (y f64) (z f64) (w f64))\n"
+    "(def mk-str-lp ((sb strbuf) (i i64) (n i64) (fill i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-str-lp (strbuf-push-byte! sb fill) (fx+ i 1) n fill)))\n"
+    "(def mk-str ((n i64) (fill i64)) -> str\n"
+    "  (mk-str-lp (strbuf-new (if (fx> n 0) n 1)) 0 n fill))\n"
+    "(def mk-str-at-lp ((sb strbuf) (i i64) (n i64) (fill i64) (pos i64) (ch i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-str-at-lp (strbuf-push-byte! sb (if (fx= i pos) ch fill)) (fx+ i 1) n fill pos ch)))\n"
+    "(def mk-str-at ((n i64) (fill i64) (pos i64) (ch i64)) -> str\n"
+    "  (mk-str-at-lp (strbuf-new (if (fx> n 0) n 1)) 0 n fill pos ch))\n"
+    "(def mk-f64v-lp ((v !f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (mk-f64v-lp (f64-vec-set v i (if (fx= (fxand i 7) 0) 0.0 (f64+ (f64 i) 0.25))) (fx+ i 1) n)))\n"
+    "(def mk-f32v-lp ((v !f32-vec) (i i64) (n i64)) -> f32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (mk-f32v-lp (f32-vec-set v i (if (fx= (fxand i 7) 0) 0.0 (f64+ (f64 i) 0.25))) (fx+ i 1) n)))\n"
+    "(def f64-flip-lp ((a f64-vec) (b f64-vec) (i i64) (lim i64) (nan f64)) -> bool\n"
+    "  (if (fx>= i lim) t\n"
+    "    (let ((b2 (f64-vec-set b i 9999.5)) (bn (f64-vec-set a i nan)))\n"
+    "      (if (and (not (equal a b2)) (not (equal bn bn)) (not (equal a bn)))\n"
+    "        (f64-flip-lp a b (fx+ i 1) lim nan) nil))))\n"
+    "(def f32-flip-lp ((a f32-vec) (b f32-vec) (i i64) (lim i64) (nan f64)) -> bool\n"
+    "  (if (fx>= i lim) t\n"
+    "    (let ((b2 (f32-vec-set b i 9999.5)) (bn (f32-vec-set a i nan)))\n"
+    "      (if (and (not (equal a b2)) (not (equal bn bn)) (not (equal a bn)))\n"
+    "        (f32-flip-lp a b (fx+ i 1) lim nan) nil))))\n"
+    "(def fvec-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens)) (nan (f64/ 0.0 0.0)) (nz (f64* -1.0 0.0))\n"
+    "           (nz-ok (and (equal (f64->bits nz) 9223372036854775808) (equal (f64->bits 0.0) 0)))\n"
+    "           (a64 (mk-f64v-lp (f64-vec-make n 0.0) 0 n))\n"
+    "           (b64 (if (fx> n 0) (f64-vec-set (mk-f64v-lp (f64-vec-make n 0.0) 0 n) 0 nz) (f64-vec-make 0 0.0)))\n"
+    "           (a32 (mk-f32v-lp (f32-vec-make n 0.0) 0 n))\n"
+    "           (b32 (if (fx> n 0) (f32-vec-set (mk-f32v-lp (f32-vec-make n 0.0) 0 n) 0 nz) (f32-vec-make 0 0.0)))\n"
+    "           (lim (if (fx< n 18) n 18))\n"
+    "           (ok-tail (if (fx= n 0) t\n"
+    "                      (let ((t64 (f64-vec-set b64 (fx- n 1) -123.5))\n"
+    "                            (n64 (f64-vec-set a64 (fx- n 1) nan))\n"
+    "                            (t32 (f32-vec-set b32 (fx- n 1) -123.5))\n"
+    "                            (n32 (f32-vec-set a32 (fx- n 1) nan)))\n"
+    "                        (and (not (equal a64 t64)) (not (equal n64 n64))\n"
+    "                             (not (equal a32 t32)) (not (equal n32 n32)))))))\n"
+    "      (if (and nz-ok (equal a64 b64) (equal a64 a64) (equal a32 b32) (equal a32 a32)\n"
+    "               (f64-flip-lp a64 b64 0 lim nan) (f32-flip-lp a32 b32 0 lim nan) ok-tail)\n"
+    "        (fvec-lp (cdr lens) (fx+ acc (fx+ n 1)))\n"
+    "        -999))))\n"
+    "(def test-fvec-eq () -> i64\n"
+    "  (fvec-lp (list 0 1 2 3 4 5 7 8 9 15 16 17 18 31 32 33 63 64 65 127 128 129 255 256 257) 0))\n"))
+
+;; Corpus part 2a: boxed vector equality + all-lane NaN bailout (1..40) + raw i64/f64 struct equality.
+(def- corpus-part-2a () -> str
+  (cat
+    "(def mk-bvec-lp ((v !vec) (i i64) (n i64)) -> vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((el (if (fx= (fxmod i 5) 0) 'sym-tag (if (fx= (fxmod i 5) 1) t (fx+ (fx* i 7) 3)))))\n"
+    "      (mk-bvec-lp (vec-set v i el) (fx+ i 1) n))))\n"
+    "(def bvec-nan-pos-lp ((a vec) (b vec) (p i64) (n i64) (x0 any) (x1 any) (x2 any) (x3 any)) -> bool\n"
+    "  (if (fx>= p n) t\n"
+    "    (if (and (not (equal (vec-set a p x0) (vec-set b p x0)))\n"
+    "             (not (equal (vec-set a p x1) (vec-set b p x1)))\n"
+    "             (not (equal (vec-set a p x2) (vec-set b p x2)))\n"
+    "             (not (equal (vec-set a p x3) (vec-set b p x3))))\n"
+    "      (bvec-nan-pos-lp a b (fx+ p 1) n x0 x1 x2 x3) nil)))\n"
+    "(def bvec-nan-len-lp ((n i64) (acc i64) (x0 any) (x1 any) (x2 any) (x3 any)) -> i64\n"
+    "  (if (or (fx> n 40) (fx< acc 0)) acc\n"
+    "    (let ((a (mk-bvec-lp (vec-make n 0) 0 n)) (b (mk-bvec-lp (vec-make n 0) 0 n)))\n"
+    "      (if (and (equal a b) (bvec-nan-pos-lp a b 0 n x0 x1 x2 x3))\n"
+    "        (bvec-nan-len-lp (fx+ n 1) (fx+ acc n) x0 x1 x2 x3) -999))))\n"
+    "(def test-raw-structs () -> i64\n"
+    "  (let* ((nan (f64/ 0.0 0.0)) (nz (f64* -1.0 0.0))\n"
+    "         (i0 (make-RawI5 11 22 33 44 55)) (i1 (make-RawI5 11 22 33 44 55))\n"
+    "         (ok-i (and (equal i0 i1) (equal i0 i0)\n"
+    "                    (not (equal i0 (make-RawI5 12 22 33 44 55)))\n"
+    "                    (not (equal i0 (make-RawI5 11 23 33 44 55)))\n"
+    "                    (not (equal i0 (make-RawI5 11 22 34 44 55)))\n"
+    "                    (not (equal i0 (make-RawI5 11 22 33 45 55)))\n"
+    "                    (not (equal i0 (make-RawI5 11 22 33 44 56)))))\n"
+    "         (f1a (make-RawF1 0.0)) (f1b (make-RawF1 nz)) (f1n (make-RawF1 nan))\n"
+    "         (ok-f1 (and (equal f1a f1b) (equal f1a f1a) (not (equal f1a (make-RawF1 1.0)))\n"
+    "                     (not (equal f1n f1n)) (not (equal f1n (make-RawF1 nan)))))\n"
+    "         (f4a (make-RawF4 0.0 1.5 0.0 3.5)) (f4b (make-RawF4 nz 1.5 nz 3.5))\n"
+    "         (n0 (make-RawF4 nan 1.5 0.0 3.5)) (n1 (make-RawF4 0.0 nan 0.0 3.5))\n"
+    "         (n2 (make-RawF4 0.0 1.5 nan 3.5)) (n3 (make-RawF4 0.0 1.5 0.0 nan))\n"
+    "         (ok-f4 (and (equal f4a f4b) (equal f4a f4a)\n"
+    "                     (not (equal f4a (make-RawF4 1.0 1.5 0.0 3.5)))\n"
+    "                     (not (equal f4a (make-RawF4 0.0 2.5 0.0 3.5)))\n"
+    "                     (not (equal f4a (make-RawF4 0.0 1.5 2.0 3.5)))\n"
+    "                     (not (equal f4a (make-RawF4 0.0 1.5 0.0 4.5)))\n"
+    "                     (not (equal n0 n0)) (not (equal n0 (make-RawF4 nan 1.5 0.0 3.5)))\n"
+    "                     (not (equal n1 n1)) (not (equal n2 n2)) (not (equal n3 n3)))))\n"
+    "    (if (and (equal (f64->bits nz) 9223372036854775808) ok-i ok-f1 ok-f4) 17 -999)))\n"))
+
+;; Corpus part 2b: boxed vecs 0..257, BigInt equality, string/HAMT equality, and short-string member/assoc regression.
+(def- corpus-part-2b () -> str
+  (cat
+    "(def bvec-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens)) (nan (f64/ 0.0 0.0))\n"
+    "           (a (mk-bvec-lp (vec-make n 0) 0 n)) (b (mk-bvec-lp (vec-make n 0) 0 n))\n"
+    "           (ok-mid (if (fx<= n 5) t\n"
+    "                     (let* ((s1 (cat \"key-\" \"alpha-0123456789\"))\n"
+    "                            (s2 (cat \"key-\" \"alpha-0123456789\"))\n"
+    "                            (a2 (vec-set (vec-set a 0 s1) 4 (cons 1 (list 2 3))))\n"
+    "                            (b2 (vec-set (vec-set b 0 s2) 4 (cons 1 (list 2 3))))\n"
+    "                            (a3 (vec-set a 3 nan)) (b3 (vec-set b (fx- n 1) -77)))\n"
+    "                       (and (equal a2 b2) (not (equal a3 a3)) (not (equal a b3)))))))\n"
+    "      (if (and (equal a b) (equal a a) ok-mid)\n"
+    "        (bvec-lp (cdr lens) (fx+ acc (fx+ n 1))) -999))))\n"
+    "(def big-pow2 ((k i64) (acc any)) -> any\n"
+    "  (if (fx<= k 0) acc (big-pow2 (fx- k 1) (+ acc acc))))\n"
+    "(def big-lp ((bits list) (acc i64)) -> i64\n"
+    "  (if (or (null bits) (fx< acc 0)) acc\n"
+    "    (let* ((k (car bits)) (p (big-pow2 k 1))\n"
+    "           (a (+ p 12345)) (b (+ (big-pow2 k 1) 12345))\n"
+    "           (c (+ p 12346)) (d (- 0 a)) (e (+ a (big-pow2 (fxshr k 1) 1))))\n"
+    "      (if (and (equal a b) (not (equal a c)) (not (equal a d)) (not (equal a e)))\n"
+    "        (big-lp (cdr bits) (fx+ acc k)) -999))))\n"
+    "(def keyeq-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (a (mk-str n 109)) (_t1 (vec-make 8 12345))\n"
+    "           (b (mk-str n 109)) (_t2 (cons 99999 (cons 88888 nil)))\n"
+    "           (miss (if (fx= n 0) \"x\" (mk-str-at n 109 (fx- n 1) 122)))\n"
+    "           (lst (list \"sentinel-aaa\" a \"sentinel-bbb\"))\n"
+    "           (alst (list (cons \"sentinel-aaa\" 1) (cons a 42) (cons \"sentinel-bbb\" 2)))\n"
+    "           (m1 (member b lst)) (m2 (member miss lst))\n"
+    "           (a1 (assoc b alst)) (a2 (assoc miss alst))\n"
+    "           (hm (map-put (map-put (make-map) a 77) \"other-key-0123456789abcd\" 99))\n"
+    "           (ok-f (if (fx= n 0) t\n"
+    "                   (let ((f0 (mk-str-at n 109 0 120)) (fm (mk-str-at n 109 (fxshr n 1) 120)))\n"
+    "                     (and (not (equal a f0)) (not (equal a fm))\n"
+    "                          (null (member f0 lst)) (null (member fm lst))\n"
+    "                          (null (assoc f0 alst)) (null (assoc fm alst))\n"
+    "                          (not (map-has hm f0)) (not (map-has hm miss)))))))\n"
+    "      (if (and (equal a b) (pairp m1) (equal (car m1) b) (null m2)\n"
+    "               (pairp a1) (fx= (cdr a1) 42) (null a2)\n"
+    "               (fx= (map-get hm b) 77) ok-f (fx= (vec-len _t1) 8) (fx= (car _t2) 99999))\n"
+    "        (keyeq-lp (cdr lens) (fx+ acc (fx+ n 1))) -999))))\n"
+    "(def test-bvec-big-str () -> i64\n"
+    "  (let* ((nan (f64/ 0.0 0.0))\n"
+    "         (r0 (bvec-nan-len-lp 1 0 nan (cons 1 nan) (vec 1 nan) (f64-vec-set (f64-vec-make 4 1.0) 2 nan)))\n"
+    "         (rs (if (fx< r0 0) r0 (let ((t1 (test-raw-structs))) (if (fx< t1 0) t1 (fx+ r0 t1)))))\n"
+    "         (r1 (if (fx< rs 0) rs (bvec-lp (list 0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 64 129 257) rs)))\n"
+    "         (r2 (if (fx< r1 0) r1 (big-lp (list 64 96 128 192 256 384 512 1024) r1)))\n"
+    "         (r3 (if (fx< r2 0) r2 (keyeq-lp (list 0 1 2 3 4 7 8 9 15 16 17 18 24 31 32 33 63 64 65 129 257) r2))))\n"
+    "    r3))\n"))
+
+;; Corpus part 3: quote_bytes full escape & dense-escape sweep, bytes-find-byte-in, string-join, u8 mask16 & copy.
+(def- corpus-part-3 () -> str
+  (cat
+    "(def quote-pos-lp ((n i64) (pos i64) (acc i64)) -> i64\n"
+    "  (if (or (fx>= pos n) (fx< acc 0)) acc\n"
+    "    (let* ((ch (if (fx= (fxand pos 3) 0) 10 (if (fx= (fxand pos 3) 1) 34 (if (fx= (fxand pos 3) 2) 92 13))))\n"
+    "           (es (if (fx= ch 10) \"\\\\n\" (if (fx= ch 34) \"\\\\\\\"\" (if (fx= ch 92) \"\\\\\\\\\" \"\\\\r\"))))\n"
+    "           (s (mk-str-at n 97 pos ch))\n"
+    "           (exp (cat \"\\\"\" (mk-str pos 97) es (mk-str (fx- (fx- n pos) 1) 97) \"\\\"\"))\n"
+    "           (sl-buf (cat \"ZZZ\" s \"YYY\"))\n"
+    "           (sl (slice sl-buf 3 (fx+ 3 n))))\n"
+    "      (if (and (equal (format-sexp s) exp) (equal (format-sexp sl) exp))\n"
+    "        (quote-pos-lp n (fx+ pos 1) (fx+ acc 1)) -999))))\n"
+    "(def fbi-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((w (car lens)) (lo 7) (hi (fx+ lo w)) (tot (fx+ hi 9))\n"
+    "           (s-out1 (mk-str-at tot 66 (fx- lo 1) 90))\n"
+    "           (s-out2 (mk-str-at tot 66 hi 90))\n"
+    "           (ok-in (if (fx= w 0) t\n"
+    "                    (let ((s0 (mk-str-at tot 66 lo 90))\n"
+    "                          (sm (mk-str-at tot 66 (fx+ lo (fxshr w 1)) 90))\n"
+    "                          (se (mk-str-at tot 66 (fx- hi 1) 90)))\n"
+    "                      (and (fx= (bytes-find-byte-in s0 lo hi 90) lo)\n"
+    "                           (fx= (bytes-find-byte-in sm lo hi 90) (fx+ lo (fxshr w 1)))\n"
+    "                           (fx= (bytes-find-byte-in se lo hi 90) (fx- hi 1)))))))\n"
+    "      (if (and (fx= (bytes-find-byte-in s-out1 lo hi 90) -1)\n"
+    "               (fx= (bytes-find-byte-in s-out2 lo hi 90) -1) ok-in)\n"
+    "        (fbi-lp (cdr lens) (fx+ acc (fx+ w 1))) -999))))\n"
+    "(def ref-msb16 ((u u8-vec) (off i64) (i i64) (m i64)) -> i64\n"
+    "  (if (fx>= i 16) m\n"
+    "    (ref-msb16 u off (fx+ i 1) (fxor m (fxshl (fxand (fxshr (u8-vec-ref u (fx+ off i)) 7) 1) i)))))\n"
+    "(def ref-eq16 ((u u8-vec) (off i64) (b i64) (i i64) (m i64)) -> i64\n"
+    "  (if (fx>= i 16) m\n"
+    "    (ref-eq16 u off b (fx+ i 1) (if (fx= (u8-vec-ref u (fx+ off i)) b) (fxor m (fxshl 1 i)) m))))\n"
+    "(def mk-u8-pat ((v !u8-vec) (i i64) (n i64)) -> u8-vec\n"
+    "  (if (fx>= i n) v (mk-u8-pat (u8-vec-set v i (fxand (fx+ (fx* i 37) 11) 255)) (fx+ i 1) n)))\n"
+    "(def dyn-call2 ((f any) (a any) (b any)) -> i64 (funcall f a b))\n"
+    "(def dyn-call3 ((f any) (a any) (b any) (c any)) -> i64 (funcall f a b c))\n"
+    "(def mask-lp ((u u8-vec) (off i64) (acc i64)) -> i64\n"
+    "  (if (or (fx>= off 20) (fx< acc 0)) acc\n"
+    "    (let* ((rm (ref-msb16 u off 0 0)) (re (ref-eq16 u off (u8-vec-ref u (fx+ off 5)) 0 0))\n"
+    "           (m1 (u8-vec-msb16-mask u off)) (m2 (dyn-call2 u8-vec-msb16-mask u off))\n"
+    "           (e1 (u8-vec-eq16-mask u off (u8-vec-ref u (fx+ off 5))))\n"
+    "           (e2 (dyn-call3 u8-vec-eq16-mask u off (u8-vec-ref u (fx+ off 5)))))\n"
+    "      (if (and (fx= m1 rm) (fx= m2 rm) (fx= e1 re) (fx= e2 re))\n"
+    "        (mask-lp u (fx+ off 1) (fx+ acc (fx+ m1 e1))) -999))))\n"
+    "(def u8copy-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens)) (src (mk-u8-pat (u8-vec-make n 0) 0 n))\n"
+    "           (dst (u8-vec-make n 255)) (out (u8-vec-copy dst 0 src 0 n)))\n"
+    "      (if (and (equal out src) (or (fx= n 0) (fx= (u8-vec-ref dst 0) 255)))\n"
+    "        (u8copy-lp (cdr lens) (fx+ acc (fx+ n 1))) -999))))\n"
+    "(def test-quote-fbi-u8 () -> i64\n"
+    "  (let* ((q0 (quote-pos-lp 16 0 0))\n"
+    "         (q1 (if (fx< q0 0) q0 (quote-pos-lp 17 0 q0)))\n"
+    "         (q2 (if (fx< q1 0) q1 (quote-pos-lp 33 0 q1)))\n"
+    "         (q3 (if (fx< q2 0) q2\n"
+    "               (let* ((s257 (cat (mk-str 120 97) \"\\n\\\"\\\\\\t\\r\" (mk-str 132 98)))\n"
+    "                      (exp257 (cat \"\\\"\" (mk-str 120 97) \"\\\\n\\\\\\\"\\\\\\\\\\\\t\\\\r\" (mk-str 132 98) \"\\\"\"))\n"
+    "                      (dense (cat \"\\\"\\\\\\n\\t\\r\" \"\\\"\\\\\\n\\t\\r\" \"\\\"\\\\\\n\\t\\r\" \"\\\"\\\\\\n\\t\\r\"))\n"
+    "                      (exp-d (cat \"\\\"\" \"\\\\\\\"\\\\\\\\\\\\n\\\\t\\\\r\" \"\\\\\\\"\\\\\\\\\\\\n\\\\t\\\\r\"\n"
+    "                                  \"\\\\\\\"\\\\\\\\\\\\n\\\\t\\\\r\" \"\\\\\\\"\\\\\\\\\\\\n\\\\t\\\\r\" \"\\\"\"))\n"
+    "                      (fl (format-sexp (list (mk-str 17 97) (mk-str 32 98) (mk-str 65 99))))\n"
+    "                      (jn1 (string-join (list (mk-str 24 120) (mk-str 48 121) (mk-str 129 122)) \", \"))\n"
+    "                      (jn2 (string-join (list (mk-str 40 120) (mk-str 40 121)) (mk-str 40 45))))\n"
+    "                 (if (and (equal (format-sexp s257) exp257) (equal (format-sexp dense) exp-d)\n"
+    "                          (fx= (len fl) 124) (fx= (len jn1) 205) (fx= (len jn2) 120))\n"
+    "                   (fx+ q2 100) -999))))\n"
+    "         (f1 (if (fx< q3 0) q3 (fbi-lp (list 0 1 7 8 9 15 16 17 18 31 32 33 63 64 65 129 257) q3)))\n"
+    "         (u (mk-u8-pat (u8-vec-make 64 0) 0 64))\n"
+    "         (m1 (if (fx< f1 0) f1 (mask-lp u 0 f1)))\n"
+    "         (c1 (if (fx< m1 0) m1 (u8copy-lp (list 0 1 7 15 16 17 31 32 33 64 129 257 2048) m1))))\n"
+    "    c1))\n"))
+
+;; Corpus part 4: IO runtime (NUL-in-path checks, read/write/pread/pread-u8/fstatat/readdir, unix-read-line) & main.
+(def- corpus-part-4 () -> str
+  (cat
+    "(def nul-chk-lp ((lens list) (acc i64)) -> i64 (!fs-ro !try)\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens)) (p (mk-str-at n 97 (fx- n 1) 0))\n"
+    "           (r1 (xa-try (lambda () (sys-stat p))))\n"
+    "           (r2 (sys-readdir-result p))\n"
+    "           (r3 (fd-fstatat -100 p 0)))\n"
+    "      (if (and (equal (at r1 0) 'err) (fx= r2 -22) (fx= r3 -22))\n"
+    "        (nul-chk-lp (cdr lens) (fx+ acc n)) -999))))\n"
+    "(def ux-len-lp ((sfd i64) (cfd i64) (lens list) (acc i64)) -> i64 (!net)\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens)) (body (mk-str n 107))\n"
+    "           (_w (unix-write cfd (cat body \"\\n\")))\n"
+    "           (got (unix-read-line-bounded sfd 8192 5000)))\n"
+    "      (if (equal got body) (ux-len-lp sfd cfd (cdr lens) (fx+ acc (fx+ n 1))) -999))))\n"
+    "(def has-name-p ((xs list) (want str)) -> bool\n"
+    "  (if (null xs) nil (if (equal (car xs) want) t (has-name-p (cdr xs) want))))\n"
+    "(def test-io ((dir str)) -> i64 (!fs !fs-ro !net !try)\n"
+    "  (let* ((n0 (nul-chk-lp (list 1 8 15 16 17 31 32 33 65) 0))\n"
+    "         (long-nm \"long_entry_name_for_neon_strnlen_0123456789abcdef.dat\")\n"
+    "         (fpath (cat dir \"/\" long-nm))\n"
+    "         (payload (cat (mk-str 257 65) (mk-str 257 66)))\n"
+    "         (_w (write-file fpath payload))\n"
+    "         (rf (read-file fpath))\n"
+    "         (fd (fd-open fpath 0 0))\n"
+    "         (pr1 (fd-pread fd 1000 100))\n"
+    "         (pu1 (fd-pread-u8 fd 1000 100))\n"
+    "         (_c (fd-close fd))\n"
+    "         (st (fd-fstatat -100 fpath 0))\n"
+    "         (rd1 (sys-readdir dir))\n"
+    "         (rd2 (sys-readdir-result dir))\n"
+    "         (spath (cat dir \"/rt.sock\"))\n"
+    "         (lfd (unix-listen spath)) (cfd (unix-connect spath)) (sfd (unix-accept lfd))\n"
+    "         (u0 (ux-len-lp sfd cfd (list 0 1 15 16 17 31 32 33 64 257 5000) 0))\n"
+    "         (_u1 (unix-close sfd)) (_u2 (unix-close cfd)) (_u3 (unix-close lfd))\n"
+    "         (_ul (sys-unlink spath)) (_uf (sys-unlink fpath)))\n"
+    "    (if (and (fx>= n0 0) (fx>= u0 0) (equal rf payload)\n"
+    "             (equal pr1 (substring payload 100 514))\n"
+    "             (fx= (u8-vec-len pu1) 414) (fx= (u8-vec-ref pu1 0) 65)\n"
+    "             (fx= (u8-vec-ref pu1 413) 66)\n"
+    "             (vecp st) (fx= (at st 4) 514)\n"
+    "             (has-name-p rd1 long-nm) (has-name-p rd2 long-nm))\n"
+    "      (fx+ n0 u0) -999)))\n"
+    "(def main () -> i64 (!io !fs !fs-ro !net !try)\n"
+    "  (let* ((args (cli-args))\n"
+    "         (dir (car args))\n"
+    "         (want (if (pairp (cdr args)) (cadr args) \"\"))\n"
+    "         (r1 (test-fvec-eq))\n"
+    "         (r2 (test-bvec-big-str))\n"
+    "         (r3 (test-quote-fbi-u8))\n"
+    "         (r4 (test-io dir))\n"
+    "         (line (cat \"fv=\" (str r1) \" bbs=\" (str r2) \" qfu=\" (str r3) \" io=\" (str r4))))\n"
+    "    (print line)\n"
+    "    (if (and (fx> r1 0) (fx> r2 0) (fx> r3 0) (fx> r4 0)\n"
+    "             (or (fx= (len want) 0) (equal line want)))\n"
+    "      0\n"
+    "      (error (cat \"corpus check failed: got=\" line \" want=\" want)))))\n"
+    "(main)\n"))
+
+;; Resolve QEMU AArch64 binary honoring explicit QEMU_AARCH64 override first, then PATH discovery.
+(def- resolve-qemu () -> (? str) (!fs-ro !exec)
+  (let ((ov (sh/getenv "QEMU_AARCH64")))
+    (if (and (stringp ov) (fx> (len ov) 0)) ov (sh/find-qemu-aarch64))))
+
+;; Compile `src` to `bin` with `flags`, run it with optional `runner` and `rargs`, and fail closed on error.
+(def- build-and-run ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))
+                     (rargs (list str)) (label str)) -> str (!io !exec !try)
+  (let* ((cmd (append (list alien "--file" src "--bin" bin) flags))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (at cr 0) 0))
+      (error (cat label ": compile failed: " (at cr 1) (at cr 2)))
+      (let* ((rcmd (append (if (null runner) (list bin) (append runner (list bin))) rargs))
+             (rr (sh/exec-cmd rcmd "")))
+        (if (fx= (at rr 0) 0)
+          (s/trim (at rr 1))
+          (error (cat label ": run failed rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))))))))
+
+;; Assert `got == want` and fail closed via `(error ...)` on any mismatch.
+(def- assert-eq ((label str) (got str) (want str)) -> bool (!io !try)
+  (if (equal got want)
+    (progn (print (cat "  [PASS] " label)) t)
+    (error (cat "FAIL: " label " (got=" got " want=" want ")"))))
+
+;; Run negative control through the real compiled corpus assertion and assert-eq; both must reject a wrong checksum.
+(def- verify-negative-control ((bin str) (runner (list str)) (io-dir str) (got str)) -> bool (!io !exec !try)
+  (let* ((bad-exp "fv=0 bbs=0 qfu=0 io=0")
+         (rcmd (append (if (null runner) (list bin) (append runner (list bin))) (list "--" io-dir bad-exp)))
+         (rr (sh/exec-cmd rcmd ""))
+         (tr (xa-try (lambda () (assert-eq "negative-control" got bad-exp)))))
+    (if (and (not (fx= (at rr 0) 0)) (equal (at tr 0) 'err))
+      (progn (print "  [PASS] negative control rejected mismatched checksum in corpus & assert-eq") t)
+      (error (cat "FAIL: negative control unexpectedly passed (rc=" (str (at rr 0)) ")")))))
+
+;; Execute all cross-target parity checks, IR verification, and real-corpus negative control inside `work`.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((_mk (sh/mkdir-p work))
+         (io-dir (join-path work "io"))
+         (_mk2 (sh/mkdir-p io-dir))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (resolve-qemu))
+         (strict (no-skip-strict-mode-p))
+         (src (join-path work "a64_rt_poly_io_corpus.aln"))
+         (exp "fv=1570 bbs=4963 qfu=757648 io=5695")
+         (xbin (join-path work "x64_o2"))
+         (_w (write-file src (cat (corpus-part-1) (corpus-part-2a) (corpus-part-2b) (corpus-part-3) (corpus-part-4))))
+         (rx (build-and-run alien src xbin (list "-O2") nil (list "--" io-dir exp) "x86-64 -O2"))
+         (_c0 (assert-eq "x86-64 -O2 pinned checksum" rx exp))
+         (a2bin (join-path work "a64_o2"))
+         (skips (if (null qemu)
+                  (if strict
+                    (error "FAIL: qemu-aarch64 required under ALIEN_NO_SKIP=1")
+                    (progn (print "[SKIP] qemu-aarch64 parity: qemu-aarch64 not found") 1))
+                  (let* ((a1 (build-and-run alien src (join-path work "a64_o1")
+                               (list "--target" "aarch64-linux" "-O1") (list qemu) (list "--" io-dir exp) "aarch64 -O1"))
+                         (a2 (build-and-run alien src a2bin
+                               (list "--target" "aarch64-linux" "-O2" "--verify-ir")
+                               (list qemu) (list "--" io-dir exp) "aarch64 -O2 --verify-ir"))
+                         (as (build-and-run alien src (join-path work "a64_os")
+                               (list "--target" "aarch64-linux" "-Os") (list qemu) (list "--" io-dir exp) "aarch64 -Os"))
+                         (ag (sh/exec-cmd (list qemu a2bin "--gc-size" "65536" "--" io-dir exp) "")))
+                    (assert-eq "aarch64 -O1 == pinned checksum" a1 exp)
+                    (assert-eq "aarch64 -O2 --verify-ir == pinned checksum" a2 exp)
+                    (assert-eq "aarch64 -Os == pinned checksum" as exp)
+                    (if (not (fx= (at ag 0) 0))
+                      (error (cat "aarch64 GC64K run failed: " (at ag 1) (at ag 2)))
+                      (assert-eq "aarch64 -O2 GC64K == pinned checksum" (s/trim (at ag 1)) exp))
+                    0)))
+         (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) "")))
+    (if (not (fx= (at iv 0) 0))
+      (error (cat "FAIL: alien-ir-verify --arch aarch64: " (at iv 1) (at iv 2)))
+      (print "  [PASS] alien-ir-verify --arch aarch64"))
+    (if (null qemu)
+      (verify-negative-control xbin nil io-dir rx)
+      (verify-negative-control a2bin (list qemu) io-dir rx))
+    (if (fx> skips 0)
+      (progn (print (cat "a64_rt_poly_io_test: PASSED-WITH-SKIPS (" (str skips) " skipped)")) 0)
+      (progn (print (cat "a64_rt_poly_io_test: PASS (" exp ")")) 0))))
+
+;; Entry point: runs the suite in a user-provided directory or an auto-cleaned temporary directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (not (equal (car (reverse args)) "--no-skip")))
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64-rt-poly-io" (lambda ((wd str)) (run-suite wd))))))
