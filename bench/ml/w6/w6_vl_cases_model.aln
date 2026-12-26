@@ -1,0 +1,281 @@
+;;; Read-only Qwen3-VL ByteLevel BPE checkpoint adapter. No checkpoint code or templates are executed.
+(module w6_vl_cases_model
+  (import bpe_model :as b)
+  (import bpe_hf_guard :as guard)
+  (import bpe_merge :as merge)
+  (import bpe_special :as special)
+  (import bpe_pretok :as pre)
+  (import unicode_utf8 :as u)
+  (import json :as j)
+  (import result :as r)
+  (export Tokenizer load-tokenizer marker-id prompt-ids decode-ids)
+
+  ;; Added tokens have distinct match and skip policies, as in the fast tokenizer.
+  (struct Tokenizer (base b/BpeModel) (literals special/Machine) (names (map str i64))
+    (added (map i64 str)) (skip (map i64 bool)) (cleanup bool))
+
+  ;; Narrow only after a JSON tag check.
+  (def- (narrow a z) ((x a)) -> z (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Bounds the supported checkpoint schemas without counting model weights.
+  (def- limits () -> b/BpeLimits
+    (b/make-bpelimits 62914560 16777216 1048576 600000 1048575 1024 33554432 4096 33554432))
+
+  ;; Reads one mandatory JSON object or raises a data error.
+  (def- (obj a) ((v a)) -> (map str a)
+    (if (mapp v) (narrow v) (error "expected JSON object")))
+
+  ;; Reads one mandatory JSON array or raises a data error.
+  (def- (arr a) ((v a)) -> (vec a)
+    (if (vecp v) (narrow v) (error "expected JSON array")))
+
+  ;; Checks JSON rather than coercing a missing or malformed value to a token.
+  (def- (text a) ((v a)) -> str
+    (if (stringp v) (str v) (error "expected JSON string")))
+
+  ;; Checks the ID bound used by the BPE and literal matcher indexes.
+  (def- (token-id a) ((v a)) -> i64
+    (if (and (fixnump v) (>= v 0) (< v 1048576)) (narrow v) (error "invalid tokenizer ID")))
+
+  ;; Reads ordered explicit merges in either of the two HF wire formats.
+  (def- (merge-sides a) ((v a)) -> (values str str)
+    (if (stringp v)
+      (let* ((s (str v)) (i (bytes-find-byte s 0 32)))
+        (if (and (fx> i 0) (fx< (fx+ i 1) (len s)))
+          (values (sub s 0 i) (sub s (fx+ i 1) (len s)))
+          (error "invalid BPE merge")))
+      (let ((a (arr v)))
+        (if (fx= (len a) 2) (values (text (at a 0)) (text (at a 1))) (error "invalid BPE merge")))))
+
+  ;; Converts each HF byte-alphabet vocabulary entry only once.
+  (def- (vocab a) ((v (map str a)) (keys (list str)) (added (map i64 str)) (acc (list (pair str i64))))
+    -> (list (pair str i64))
+    (if (null keys) acc
+      (let* ((key (car keys)) (id (token-id (get v key))))
+        (match (pre/gpt2-unicode-to-bytes key)
+          ((r/Ok raw) (vocab v (cdr keys) added (cons (cons raw id) acc)))
+          ((r/Err e)
+           ;; DeepSeek stores BOS/EOS/PAD verbatim in the ByteLevel vocabulary as well as added_tokens.
+           (if (equal (get-or added id "") key) (vocab v (cdr keys) added acc) (error e)))))))
+
+  ;; Resolves merge operands and their concatenation without searching the vocabulary.
+  (def- (rules a) ((v (map str a)) (rows (vec a)) (i i64) (acc (list (tuple i64 i64 i64))))
+    -> (list (tuple i64 i64 i64))
+    (if (fx= i (len rows)) (reverse acc)
+      (bind ((a str) (b str)) (merge-sides (at rows i))
+        (rules v rows (fx+ i 1)
+          (cons (vec (token-id (get v a)) (token-id (get v b)) (token-id (get v (cat a b)))) acc)))))
+
+  ;; Reads the HF literal table, including tokens (like DeepSeek's think markers) not skipped at decode.
+  (def- (hf-added a) ((rows (vec a)) (i i64) (names (map str i64)) (spellings (map i64 str)) (skip (map i64 bool)))
+    -> (values (map str i64) (map i64 str) (map i64 bool))
+    (if (fx= i (len rows)) (values names spellings skip)
+      (let* ((x (obj (at rows i))) (id (token-id (get x "id"))) (s (text (get x "content"))))
+        (if (or (fx= (len s) 0) (fx> (len s) 1024) (has names s) (has spellings id)
+                (j/json-true-p (get x "lstrip")) (j/json-true-p (get x "rstrip"))
+                (j/json-true-p (get x "single_word")))
+          (error "unsupported HF added token")
+          (hf-added rows (fx+ i 1) (put names s id) (put spellings id s) (put skip id (j/json-true-p (get x "special"))))))))
+
+  ;; Parses a non-negative decimal token ID string strictly within [0, 1048575].
+  (def- parse-id-key ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (cond ((fx= n 0) (error "invalid added_tokens_decoder ID"))
+          ((fx= i n) (if (and (fx>= acc 0) (fx< acc 1048576)) acc (error "invalid added_tokens_decoder ID")))
+          (t (let ((d (fx- (byte s i) 48)))
+               (if (or (fx< d 0) (fx> d 9) (fx> acc 104857))
+                 (error "invalid added_tokens_decoder ID")
+                 (parse-id-key s (fx+ i 1) n (fx+ (fx* acc 10) d)))))))
+
+  ;; Merges tokenizer_config.json added_tokens_decoder entries and special-token promotions.
+  (def- (cfg-added a) ((m (map str a)) (ks (list str)) (names (map str i64)) (spellings (map i64 str))
+                       (skip (map i64 bool))) -> (values (map str i64) (map i64 str) (map i64 bool))
+    (if (null ks)
+      (values names spellings skip)
+      (let* ((k (car ks))
+             (id (parse-id-key k 0 (len k) 0))
+             (x (obj (get m k)))
+             (s (text (get x "content")))
+             (sp (j/json-true-p (get x "special"))))
+        (cond
+          ((or (fx= (len s) 0) (fx> (len s) 1024)
+               (j/json-true-p (get x "lstrip")) (j/json-true-p (get x "rstrip"))
+               (j/json-true-p (get x "single_word")))
+           (error "unsupported HF config added token"))
+          ((has spellings id)
+           (if (equal (get-or spellings id "") s)
+             (cfg-added m (cdr ks) names spellings (put skip id (or (get-or skip id nil) sp)))
+             (error "conflicting HF config added token")))
+          ((has names s) (error "duplicate HF config added token"))
+          (t
+           (cfg-added m (cdr ks) (put names s id) (put spellings id s) (put skip id sp)))))))
+
+  ;; Extracts a special token string from either a JSON string or an HF AddedToken object.
+  (def- (cfg-token-text a) ((v a)) -> (? str)
+    (cond ((or (null v) (j/json-null-p v)) nil)
+          ((stringp v) (let ((s (str v))) (if (fx> (len s) 0) s nil)))
+          ((mapp v)
+           (let ((x (obj v)))
+             (if (or (j/json-true-p (get x "lstrip")) (j/json-true-p (get x "rstrip"))
+                     (j/json-true-p (get x "single_word")))
+               (error "unsupported HF config special token")
+               (let ((s (text (get x "content")))) (if (fx> (len s) 0) s nil)))))
+          (t (error "invalid HF config special token"))))
+
+  ;; Marks an added or base-vocabulary token ID as special for skip_special_tokens decoding.
+  (def- (mark-special a) ((v (map str a)) (names (map str i64)) (skip (map i64 bool)) (s (? str))) -> (map i64 bool)
+    (if (null s) skip
+      (let ((aid (get-or names s -1)))
+        (if (fx>= aid 0) (put skip aid t)
+          (match (pre/bytes-to-gpt2-unicode s)
+            ((r/Ok enc) (if (has v enc) (put skip (token-id (get v enc)) t) skip))
+            ((r/Err _) skip))))))
+
+  ;; Marks every token in additional_special_tokens as special.
+  (def- (mark-special-list a) ((v (map str a)) (names (map str i64)) (rows (vec a)) (i i64) (skip (map i64 bool)))
+    -> (map i64 bool)
+    (if (fx= i (len rows)) skip
+      (mark-special-list v names rows (fx+ i 1) (mark-special v names skip (cfg-token-text (at rows i))))))
+
+  ;; Applies tokenizer_config.json special-token field overrides matching HF PreTrainedTokenizerFast.
+  (def- (mark-special-fields a) ((v (map str a)) (names (map str i64)) (config (map str a)) (fields (list str))
+                                 (skip (map i64 bool))) -> (map i64 bool)
+    (if (null fields)
+      (let ((extra (get config "additional_special_tokens")))
+        (if (or (null extra) (j/json-null-p extra)) skip
+          (mark-special-list v names (arr extra) 0 skip)))
+      (mark-special-fields v names config (cdr fields)
+        (mark-special v names skip (cfg-token-text (get config (car fields)))))))
+
+  ;; Builds the literal matcher once; encoding stays linear in the prompt bytes outside piece-local merges.
+  (def- name-pairs ((names (map str i64)) (ks (list str)) (out (list (pair str i64)))) -> (list (pair str i64))
+    (if (null ks) out (name-pairs names (cdr ks) (cons (cons (car ks) (get-or names (car ks) -1)) out))))
+
+  ;; Applies HF ByteLevel decoding to an added-token spelling when every scalar is in the byte alphabet;
+  ;; otherwise keeps the literal UTF-8 bytes, matching tokenizers::decoders::byte_level::ByteLevel.
+  (def- decode-added-table ((spellings (map i64 str)) (ks (list i64)) (out (map i64 str))) -> (map i64 str)
+    (if (null ks) out
+      (let* ((id (car ks)) (s (get-or spellings id ""))
+             (raw (match (pre/gpt2-unicode-to-bytes s) ((r/Ok b) b) ((r/Err _) s))))
+        (decode-added-table spellings (cdr ks) (put out id raw)))))
+
+  ;; The Qwen3-VL JSON splitter is cl100k with one number per piece. NFC is inert on these ASCII prompts.
+  (def- split-pattern () -> str
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
+
+  ;; Check the specific checkpoint pipeline instead of silently ignoring unsupported stages.
+  (def- (check-pipeline a) ((root (map str a)) (model (map str a))) -> bool
+    (let* ((p (obj (get root "pre_tokenizer"))) (ps (arr (get p "pretokenizers")))
+           (split (obj (at ps 0))) (byte-level (obj (at ps 1)))
+           (normalizer (get root "normalizer")) (post (get root "post_processor")))
+      (and (equal (get p "type") "Sequence") (fx= (len ps) 2)
+           (equal (get split "type") "Split") (equal (get (obj (get split "pattern")) "Regex") (split-pattern))
+           (equal (get split "behavior") "Isolated") (j/json-false-p (get split "invert"))
+           (equal (get byte-level "type") "ByteLevel") (j/json-false-p (get byte-level "use_regex"))
+           (j/json-false-p (get byte-level "add_prefix_space"))
+           (or (j/json-null-p normalizer) (equal (get (obj normalizer) "type") "NFC"))
+           (or (j/json-null-p post) (equal (get (obj post) "type") "ByteLevel"))
+           (j/json-null-p (get root "padding")) (j/json-null-p (get root "truncation"))
+           (j/json-null-p (get model "dropout")) (j/json-null-p (get model "unk_token"))
+           (or (j/json-null-p (get model "continuing_subword_prefix")) (equal (get model "continuing_subword_prefix") ""))
+           (or (j/json-null-p (get model "end_of_word_suffix")) (equal (get model "end_of_word_suffix") ""))
+           (not (j/json-true-p (get model "byte_fallback"))) (not (j/json-true-p (get model "fuse_unk"))))))
+
+  ;; Reads only the local fast-tokenizer schema. Decode needs no merge index.
+  (def load-tokenizer ((raw str) (cfg str) (encode? bool)) -> Tokenizer
+    (let ((l (limits)))
+      (if (not (guard/preflight raw l)) (error "invalid or oversized tokenizer.json"))
+      (let* ((r0 (j/parse-unique raw)) (c0 (j/parse-unique cfg)))
+        (if (or (not (car r0)) (not (car c0))) (error "malformed tokenizer JSON"))
+        (let* ((root (obj (cdr r0))) (config (obj (cdr c0))) (model (obj (get root "model")))
+               (v (obj (get model "vocab"))) (a (arr (get root "added_tokens"))))
+          (if (or (not (equal (get model "type") "BPE"))
+                  (not (equal (get (obj (get root "decoder")) "type") "ByteLevel"))
+                  (and encode? (not (check-pipeline root model))))
+            (error "unsupported Qwen3-VL tokenizer pipeline"))
+          (bind ((names0 (map str i64)) (spellings0 (map i64 str)) (skip0 (map i64 bool)))
+            (hf-added a 0 (map) (map) (map))
+            (let ((dec (get config "added_tokens_decoder")))
+              (bind ((names (map str i64)) (spellings (map i64 str)) (skip1 (map i64 bool)))
+                (if (or (null dec) (j/json-null-p dec))
+                  (values names0 spellings0 skip0)
+                  (let ((dm (obj dec))) (cfg-added dm (map-keys dm) names0 spellings0 skip0)))
+                (let* ((skip (mark-special-fields v names config
+                               '("bos_token" "eos_token" "unk_token" "sep_token" "pad_token" "cls_token" "mask_token") skip1))
+                       (mode (if (j/json-true-p (get model "ignore_merges")) 2 1)))
+                  (match (b/build-model (vocab v (map-keys v) spellings nil) nil
+                           (if encode? (rules v (arr (get model "merges")) 0 nil) nil) (pre/Raw) mode l)
+                    ((r/Err e) (error e))
+                    ((r/Ok base)
+                     (make-tokenizer base (special/build (name-pairs names (map-keys names) nil)) names
+                       (decode-added-table spellings (map-keys spellings) (map)) skip
+                       (j/json-true-p (get config "clean_up_tokenization_spaces")))))))))))))
+
+  ;; Returns one required vision/chat marker, checking for missing IDs before serialization.
+  (def marker-id ((tok Tokenizer) (s str)) -> i64
+    (let ((id (get-or (tokenizer-names tok) s -1)))
+      (if (fx>= id 0) id (error (cat "missing tokenizer marker: " s)))))
+
+  ;; All ordinary prompt text is ASCII; Qwen3 splits each digit separately.
+  (def- next-piece ((s str) (i i64) (n i64)) -> i64
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57)) (fx+ i 1) (pre/next-piece (pre/Cl100k) s i n))))
+
+  ;; Encodes a piece without copying its source into a temporary string.
+  (def- piece-ids ((base b/BpeModel) (s str) (i i64) (end i64)) -> str
+    (let ((id (if (or (fx= (fx- end i) 1) (not (fx= (b/bpemodel-mode base) 1))) (b/rank-at base s i end) -1)))
+      (if (fx>= id 0) (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) id))
+        (match (merge/encode-piece base s i end)
+          ((r/Err e) (error e)) ((r/Ok ids) ids)))))
+
+  ;; Collects packed token IDs in one buffer between literal matches.
+  (def- encode-span ((tok Tokenizer) (s str) (i i64) (end i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i end) out
+      (let ((j (next-piece s i end)))
+        (encode-span tok s j end (strbuf-push-str! out (piece-ids (tokenizer-base tok) s i j))))))
+
+  ;; Emits ordinary text at each non-overlapping literal boundary, never scanning the same range twice.
+  (def- encode-literals ((tok Tokenizer) (s str) (hits i32-vec) (i i64) (start i64) (out !strbuf)) -> str
+    (cond ((or (fx= i (len s)) (fx= (len hits) 0)) (strbuf-to-str (encode-span tok s start (len s) out)))
+          (t (let ((hit (i32-vec-ref hits i)))
+               (if (fx= hit 0) (encode-literals tok s hits (fx+ i 1) start out)
+                 (let* ((j (fx+ i (special/code-size hit))) ((o !strbuf) (encode-span tok s start i out)))
+                   (encode-literals tok s hits j j (strbuf-push-u32! o (special/code-id hit)))))))))
+
+  ;; Applies added-token matching and explicit BPE merge order to the complete chat envelope.
+  (def prompt-ids ((tok Tokenizer) (s str)) -> str
+    (match (special/scan (tokenizer-literals tok) s (u8-vec-make 0 0) nil)
+      ((r/Err e) (error e))
+      ((r/Ok hits) (encode-literals tok s hits 0 0 (strbuf-new (len s))))))
+
+  ;; Skips only special IDs and joins ordinary bytes before UTF-8 replacement.
+  (def- decode-loop ((tok Tokenizer) (ids (vec int)) (i i64) (out !strbuf)) -> str
+    (if (fx= i (len ids)) (strbuf-to-str out)
+      (let* ((x (at ids i)) (id (cond ((j/json-true-p x) 1) ((j/json-false-p x) 0)
+                                    ((integerp x) x) (t (error "expected integer generation token ID")))))
+        (if (or (< id 0) (> id 4294967295))
+          (error "generation token ID is outside uint32"))
+        (let* (((key i64) (if (and (fixnump id) (>= id 0) (<= id 1048575)) (narrow id) -1))
+               (s (if (or (fx< key 0) (get-or (tokenizer-skip tok) key nil)) ""
+                    (get-or (tokenizer-added tok) key (b/token-by-id (tokenizer-base tok) key)))))
+          (decode-loop tok ids (fx+ i 1) (strbuf-push-str! out s))))))
+
+  ;; Replaces a fixed pattern left to right in one output buffer.
+  (def- replace-fixed ((s str) (old str) (new str) (i i64) (out !strbuf)) -> str
+    (let ((hit (string-find s old i)))
+      (if (fx< hit 0) (strbuf-to-str (strbuf-push-slice! out s i (len s)))
+        (replace-fixed s old new (fx+ hit (len old)) (strbuf-push-str! (strbuf-push-slice! out s i hit) new)))))
+
+  ;; Implements the HF cleanup opt-in, not a whitespace collapse.
+  (def- clean ((s str) (edits (list (pair str str)))) -> str
+    (if (null edits) s
+      (let ((p (car edits))) (clean (replace-fixed s (car p) (cdr p) 0 (strbuf-new (len s))) (cdr edits)))))
+
+  ;; Returns UTF-8 continuation text with maximal-subpart replacement and optional HF cleanup.
+  (def decode-ids ((tok Tokenizer) (ids (vec int))) -> str
+    (match (u/sanitize (decode-loop tok ids 0 (strbuf-new 128)))
+      ((r/Err e) (error e))
+      ((r/Ok s)
+       (if (tokenizer-cleanup tok)
+         (clean s (list (cons " ." ".") (cons " ?" "?") (cons " !" "!") (cons " ," ",")
+                        (cons " ' " "'") (cons " n't" "n't") (cons " 'm" "'m") (cons " 's" "'s")
+                        (cons " 've" "'ve") (cons " 're" "'re"))) s)))))

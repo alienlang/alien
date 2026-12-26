@@ -3157,8 +3157,34 @@ All major subsystem and formal-verification runners support parallel execution a
 - **`make test-pgo`:**
   - **Runner / Behavior:** `tests/pgo/run_pgo_tests.aln` (Proof-Safe PGO T1-T6 verification suite covering zero-delta inactive and neutral controls, fail-closed Class A parser and CLI rejection plus mutation fuzzing, Layer 1/2A/2B/3 independent verification, runtime exclusion, consumer and Pettis-Hansen scaling, `--pgo-emit-marks` real AIR-L opcode buckets and Tier-1/2/3 binding, and `tools/scripts/alien-pgo-profile.aln` converter/security matrix)
   - **Parallelism & Tier Knobs:** none
+- **`make test-ml-w6`:** Runs the [vision benchmark CLI tests](../tests/ml/w6/w6_vl_cases_test.aln) on Linux, including the
+  [pure core checks](../tests/ml/w6/w6_vl_cases_core_checks.aln), strict ELF builds, `alien-run` parity, linear
+  Aho-Corasick decode scaling, `umask`-independent `0644` mode checks (`077`, `000`, `0200`, `0777`), file-size limits,
+  hidden-parent `hidepid=2` and missing-procfs checks, syscall fault injection, and `SIGTERM`/`SIGHUP`/`SIGKILL` plus
+  `EMFILE` staging rollback checks. Optional probes report `[SKIP]` when unavailable.
+  - **Benchmark workflow:** Run `build/alien-run --strict-types --lib-dir lib --lib-dir bench/ml/w6 bench/ml/w6/w6_vl_cases.aln`.
+    Use `render --model-dir DIR --out-dir DIR [--max-new N]` to prepare `cases.json` and six PNG/RGB pairs, and
+    `decode --model-dir DIR --cases cases.json --results RESULTS.json` to check generated answers in linear time.
+    Use a local Qwen2-VL/Qwen2.5-VL/Qwen3-VL fast tokenizer (`tokenizer.json`, plus `tokenizer_config.json` for
+    `added_tokens_decoder`, special-token overrides, and optional cleanup). Copy the assets into a nonsymlink directory
+    rather than pointing to a symlinked model cache. Model weights, Python and system fonts are not needed for the CLI.
+    The independent Hugging Face GPU oracle is unchanged.
+  - **Publication contract:** A trusted output directory and readable Linux procfs (`/proc/self/*`; an unreadable parent
+    under `hidepid=2` is tolerated) are required even when stdout is a pipe. The CLI refuses symlinks during traversal
+    and nonregular output leaves with explicit diagnostics. Before creating `.vl-cases.*` staging files, it starts a
+    pre-registered `setsid` cleanup guard (from `/usr/bin` or `/bin`, never `PATH`) that unlinks uncommitted staging
+    inodes (requiring `st_size == 0` in the pre-pin window and matching `(st_dev, st_ino)` once pinned) on `SIGTERM`,
+    `SIGHUP`, `SIGKILL`, or rollback. It stages and verifies all files before the first atomic rename, publishes
+    `cases.json` last, and sets mode `0644` on published files regardless of umask (`077`, `000`, `0200`, `0400`,
+    `0777`) in a pre-existing writable output directory. Newly created output directories inherit the caller's umask
+    from `mkdirat` (masks that strip owner `rwx` fail closed and remove the empty directory stub). Atomicity is per
+    file, not across the whole batch. Do not run competing writers in the same directory.
+  - **Live legacy differential:** Use `W6_VL_PYTHON` to select Python with Pillow 11.3.0 (FreeType 2.13.3 and zlib
+    1.2.11), NumPy, and Transformers with fast tokenizers. The test uses the pinned DejaVu Sans and Liberation Mono
+    font files from `/usr/share/fonts` or `W6_VL_FONT_DIR` and obtains the original script from Git history. The old
+    renderer varied with host fonts and compression libraries; the Alien CLI pins the canonical PNG bytes.
 - **`make test-ml-cpu`:**
-  - **Runner / Behavior:** `tests/ml/run_ml_tests.aln --fast cpu`
+  - **Runner / Behavior:** Runs `test-ml-w6` (unless `ML_TEST_TAIL=0`) and `tests/ml/run_ml_tests.aln --fast cpu`
     (`m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train,pure_gpu`; pass `ML_TEST_ARGS=--full` for `m2a,m8` + 3-mode
     matrix; `pure_gpu` runs M31 lint fixtures, `gen_unicode_tables.aln --check`, and
     [`ext/ml/fsm`](../ext/ml/fsm/) `test test-adversarial fuzz`), then
@@ -3172,7 +3198,7 @@ All major subsystem and formal-verification runners support parallel execution a
     lint gate; standalone `make check-pure-aln-gpu`)
   - **Parallelism & Tier Knobs:** `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'`,
     `ML_TEST_SUITE=cpu` (`cpu_a` .. `cpu_e` runs one balanced fifth of the workers, while the default runs them all; any
-    other `run_ml_tests.aln` section name works too), `ML_TEST_TAIL=1` (`0` skips the 5 trailing checks on non-final CI
+    other `run_ml_tests.aln` section name works too), `ML_TEST_TAIL=1` (`0` skips `test-ml-w6` and the 5 trailing checks on non-final CI
     shards so they run once)
   - **Runtime binaries:** builds `make ml-runtime` first (when a C compiler is present). Tests that need a daemon tuned
     to the host get `ext/ml/build/alien-ml-rt-native` from `rt-build-daemon`, which leaves the packed

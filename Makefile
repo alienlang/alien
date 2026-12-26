@@ -2505,7 +2505,11 @@ ML_TEST_SUITE ?= cpu
 ML_TEST_TAIL ?= 1
 PURE_ALN_GPU_RUN_SH = _pg_flags="$(PURE_ALN_GPU_FLAGS)"; if [ -n "$(PURE_ALN_GPU_BASE_REF)" ]; then build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check --base-ref "$(PURE_ALN_GPU_BASE_REF)" $$_pg_flags; elif git cat-file -e origin/main:tools/scripts/ptx_retirement_manifest.sexp 2>/dev/null; then build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check $$_pg_flags; else echo "[SKIP] base freeze: origin/main lacks tools/scripts/ptx_retirement_manifest.sexp (using --allow-missing-base-manifest)"; build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check --allow-missing-base-manifest $$_pg_flags; fi
 
-test-ml-cpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify $(if $(filter 1,$(ML_CAN_BUILD_ML_RT_LIB)),ml-runtime)
+.PHONY: test-ml-w6
+test-ml-w6: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --strict-types --lib-dir lib --lib-dir bench/ml/w6 --lib-dir tests/ml/w6 tests/ml/w6/w6_vl_cases_test.aln
+
+test-ml-cpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify $(if $(filter 1,$(words $(ML_TEST_TAIL))),$(if $(filter 1,$(ML_TEST_TAIL)),test-ml-w6)) $(if $(filter 1,$(ML_CAN_BUILD_ML_RT_LIB)),ml-runtime)
 	@set -eu; case "$(if $(filter 1,$(words $(ML_TEST_TAIL))),$(if $(filter 0,$(ML_TEST_TAIL)),0,$(if $(filter 1,$(ML_TEST_TAIL)),1,invalid)),invalid)" in 0|1) ;; *) echo "ERROR: ML_TEST_TAIL must be 0 or 1" >&2; exit 2 ;; esac
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) $(ML_TEST_SUITE)
 	@set -eu; case "$(if $(filter 1,$(words $(ML_TEST_TAIL))),$(if $(filter 0,$(ML_TEST_TAIL)),0,$(if $(filter 1,$(ML_TEST_TAIL)),1,invalid)),invalid)" in \

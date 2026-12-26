@@ -1,0 +1,459 @@
+;;; Pure regression checks and deterministic local tokenizer fixtures shared with the CLI suite (--caps none).
+(module w6_vl_cases_core_checks
+  (import w6_vl_cases_core :as core)
+  (import w6_vl_cases_model :as tok)
+  (import bpe_pretok :as pre)
+  (import json :as j)
+  (import crypto :as crypto)
+  (import result :as r)
+  (export check-all tokenizer-json tokenizer-json-custom require-check byte-vocab-json markers-json)
+
+  ;; Labels semantic failures even in a caps-none test without stdout.
+  (def require-check ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "w6_vl_cases: " label))))
+
+  ;; Give every raw byte its own ID so report fixtures need no model assets.
+  (def- byte-vocab ((i i64) (out (list str))) -> str
+    (if (fx= i 256) (string-join (reverse out) ",")
+      (match (pre/bytes-to-gpt2-unicode (bytes-byte i))
+        ((r/Ok spelling) (byte-vocab (fx+ i 1) (cons (cat (j/json-quote-str spelling) ":" (str i)) out)))
+        ((r/Err e) (error e)))))
+
+  ;; Exported raw 256-byte GPT-2 unicode vocabulary JSON fragment for custom negative fixtures.
+  (def byte-vocab-json () -> str (byte-vocab 0 nil))
+
+  ;; Emits the minimal HF AddedToken wire schema accepted by the original AutoTokenizer.
+  (def- markers-loop ((i i64) (xs (list str)) (special? bool) (out (list str))) -> str
+    (if (null xs) (string-join (reverse out) ",")
+      (markers-loop (fx+ i 1) (cdr xs) special?
+        (cons (cat "{\"id\":" (str i) ",\"content\":" (j/json-quote-str (car xs))
+                   ",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":"
+                   (if special? "true" "false") "}") out))))
+
+  ;; Exported AddedToken array fragment helper for custom negative fixtures.
+  (def markers-json ((start i64) (xs (list str)) (special? bool)) -> str
+    (markers-loop start xs special? nil))
+
+  ;; Builds a deterministic ByteLevel BPE tokenizer.json with configurable added_tokens, extra vocab, merges, and ignore_merges.
+  (def tokenizer-json-custom ((added-frag str) (extra-vocab str) (merges-json str) (ignore-merges bool)) -> str
+    (let ((regex "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"))
+      (cat "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"normalizer\":{\"type\":\"NFC\"},"
+           "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":" (j/json-quote-str regex)
+           "},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false}]},"
+           "\"post_processor\":null,\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false},"
+           "\"added_tokens\":[" added-frag "],"
+           "\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":\"\",\"end_of_word_suffix\":\"\","
+           "\"fuse_unk\":false,\"byte_fallback\":false,\"ignore_merges\":" (if ignore-merges "true" "false") ","
+           "\"vocab\":{" (byte-vocab 0 nil) (if (equal extra-vocab "") "" (cat "," extra-vocab)) "},"
+           "\"merges\":" merges-json "}}")))
+
+  ;; Adds the six canonical markers plus a non-special <think> token to a ByteLevel model with string-form merges (official Qwen format).
+  (def tokenizer-json () -> str
+    (tokenizer-json-custom
+      (cat (markers-json 259 '("<|endoftext|>" "<|im_start|>" "<|im_end|>" "<|vision_start|>" "<|vision_end|>" "<|image_pad|>") t)
+           "," (markers-json 265 '("<think>") nil))
+      "\"Re\":256,\"Rea\":257,\"Read\":258"
+      "[\"R e\",\"Re a\",\"Rea d\"]"
+      nil))
+
+  ;; Unpacks little-endian u32 IDs into a list for exact unit assertions.
+  (def- unpack-u32s ((packed str) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx= i (len packed)) (reverse acc)
+      (unpack-u32s packed (fx+ i 4) (cons (bytes-u32-at packed i) acc))))
+
+  ;; Builds an oversized string of n ASCII digits to pin Python's 4300-digit conversion cap.
+  (def- repeat-char ((c str) (n i64) (out !strbuf)) -> str
+    (if (fx= n 0) (strbuf-to-str out) (repeat-char c (fx- n 1) (strbuf-push-str! out c))))
+
+  ;; Rejects bad option/path combinations, including those masked behind --help.
+  (def- bad-dir-paths ((xs (list str))) -> bool
+    (if (null xs) t
+      (progn
+        (require-check (match (core/parse-args (list "render" "--help" "--out-dir" (car xs) "--out-dir=good"))
+                         ((core/Bad _) t) (_ nil)) "invalid dir path masked by help (--out-dir)")
+        (require-check (match (core/parse-args (list "render" "--help" "--model-dir" (car xs) "--model-dir=good"))
+                         ((core/Bad _) t) (_ nil)) "invalid dir path masked by help (--model-dir)")
+        (bad-dir-paths (cdr xs)))))
+
+  (def- bad-file-paths ((xs (list str))) -> bool
+    (if (null xs) t
+      (progn
+        (require-check (match (core/parse-args (list "decode" "--help" "--cases" (car xs) "--cases=good"))
+                         ((core/Bad _) t) (_ nil)) "invalid file path masked by help (--cases)")
+        (require-check (match (core/parse-args (list "decode" "--help" "--results" (car xs) "--results=good"))
+                         ((core/Bad _) t) (_ nil)) "invalid file path masked by help (--results)")
+        (bad-file-paths (cdr xs)))))
+
+  (def- good-dir-paths ((xs (list str))) -> bool
+    (if (null xs) t
+      (progn
+        (require-check (match (core/parse-args (list "render" "--model-dir" (car xs) "--out-dir" (car xs)))
+                         ((core/Render md out _) (and (equal md (car xs)) (equal out (car xs)))) (_ nil))
+          (cat "valid dir path rejected: " (car xs)))
+        (good-dir-paths (cdr xs)))))
+
+  (def- bad-caps ((xs (list (list str)))) -> bool
+    (if (null xs) t
+      (progn
+        (require-check (match (core/parse-args (append '("render" "--model-dir" "m" "--out-dir" "o") (car xs)))
+                         ((core/Bad _) t) (_ nil)) "invalid --max-new accepted")
+        (bad-caps (cdr xs)))))
+
+  ;; The legacy cap matches Python argparse + int() exactly, including separate-arg negative rules and whitespace.
+  (def- cli-checks () -> bool
+    (require-check (match (core/parse-args '("render" "--out-dir=out" "--model-dir" "model" "--max-new=-1_00"))
+                     ((core/Render md out n) (and (equal md "model") (equal out "out") (= n -100))) (_ nil)) "render equals -1_00")
+    (require-check (match (core/parse-args '("render" "--out-dir=out" "--model-dir" "model" "--max-new=+42"))
+                     ((core/Render _ _ n) (= n 42)) (_ nil)) "render equals +42")
+    (require-check (match (core/parse-args (list "render" "--out-dir=out" "--model-dir=model" "--max-new" "-3"))
+                     ((core/Render _ _ n) (= n -3)) (_ nil)) "render separate -3")
+    (require-check (match (core/parse-args (list "render" "--out-dir=out" "--model-dir=model" "--max-new" "-1\n"))
+                     ((core/Render _ _ n) (= n -1)) (_ nil)) "render separate -1 LF")
+    (require-check (match (core/parse-args (list "render" "--out-dir=out" "--model-dir=model" "--max-new" "-1 "))
+                     ((core/Render _ _ n) (= n -1)) (_ nil)) "render separate -1 trailing space")
+    (require-check (match (core/parse-args (list "render" "--out-dir=out" "--model-dir=model" "--max-new" "-1_00 "))
+                     ((core/Render _ _ n) (= n -100)) (_ nil)) "render separate -1_00 trailing space")
+    (require-check (match (core/parse-args (list "render" "--out-dir=out" "--model-dir=model" "--max-new"
+                                                 (cat "-" (bytes-byte 217) (bytes-byte 163))))
+                     ((core/Render _ _ n) (= n -3)) (_ nil)) "render separate unicode -3")
+    (require-check (match (core/parse-args (list "render" "--out-dir=out" "--model-dir=model" "--max-new"
+                                                 (cat "-" (bytes-byte 217) (bytes-byte 163) "\n")))
+                     ((core/Render _ _ n) (= n -3)) (_ nil)) "render separate unicode -3 LF")
+    (require-check (match (core/parse-args (list "render" "--out-dir=out" "--model-dir=model"
+                                                 (cat "--max-new=" (bytes-byte 224) (bytes-byte 165) (bytes-byte 171)
+                                                      (bytes-byte 217) (bytes-byte 163))))
+                     ((core/Render _ _ n) (= n 53)) (_ nil)) "unicode digit values")
+    (require-check (match (core/parse-args (list "render" "--out-dir=out" "--model-dir=model"
+                                                 (cat "--max-new=" (bytes-byte 194) (bytes-byte 160) "7 ")))
+                     ((core/Render _ _ n) (= n 7)) (_ nil)) "unicode space around --max-new")
+    (require-check (match (core/parse-args '("render" "--out-dir" "out" "--model-dir=model"))
+                     ((core/Render _ _ n) (= n 160)) (_ nil)) "default cap")
+    (require-check (match (core/parse-args '("render" "--out=out" "--mod=model" "--max=5" "--max=9"))
+                     ((core/Render md out n) (and (equal md "model") (equal out "out") (= n 9))) (_ nil)) "unambiguous abbrev and last wins")
+    ;; Reject U+001C..U+001F, separate-arg -1_00, double LF, non-LF whitespace without space, bad underscores, >4300 digits.
+    (bad-caps (list (list "--max-new" "-1_00") (list "--max-new" "-1_00\n") (list "--max-new" "-1\n\n")
+                    (list "--max-new" (cat "-" (bytes-byte 217) (bytes-byte 163) "\n\n"))
+                    (list "--max-new" "-\n") (list "--max-new" "-1\t") (list "--max-new" "-1\r")
+                    (list "--max-new" "-1\r\n") (list "--max-new" "-foo") (list "--max-new" "-")
+                    (list "--max-new" "--1") (list (cat "--max-new=" (bytes-byte 28) "1"))
+                    (list (cat "--max-new=" (bytes-byte 29) "1")) (list (cat "--max-new=" (bytes-byte 30) "1"))
+                    (list (cat "--max-new=" (bytes-byte 31) "1")) (list "--max-new=1__0")
+                    (list "--max-new=_1") (list "--max-new=1_") (list "--max-new=") (list "--max-new=1a")
+                    (list (cat "--max-new=" (repeat-char "9" 4301 (strbuf-new 4301))))))
+    ;; Ambiguous option (value valid for both --model-dir and --max-new), --help=1, missing subcommand, missing required options, missing option value.
+    (require-check (match (core/parse-args '("render" "--m=5" "--model-dir=m" "--out-dir=o")) ((core/Bad _) t) (_ nil)) "ambiguous --m=5")
+    (require-check (match (core/parse-args '("--help=1")) ((core/Bad _) t) (_ nil)) "--help=1 rejected")
+    (require-check (match (core/parse-args '()) ((core/Bad _) t) (_ nil)) "missing subcommand")
+    (require-check (match (core/parse-args '("render" "--model-dir" "m")) ((core/Bad _) t) (_ nil)) "missing --out-dir")
+    (require-check (match (core/parse-args '("decode" "--model-dir" "m" "--cases" "c")) ((core/Bad _) t) (_ nil)) "missing --results")
+    (require-check (match (core/parse-args '("render" "--model-dir")) ((core/Bad _) t) (_ nil)) "missing value at end")
+    (require-check (match (core/parse-args '("render" "--model-dir" "--out-dir" "o")) ((core/Bad _) t) (_ nil)) "missing value before flag")
+    (require-check (match (core/parse-args '("decode" "-h")) ((core/Help mode) (equal mode "decode")) (_ nil)) "decode help")
+    (require-check (match (core/parse-args '("render" "--help")) ((core/Help mode) (equal mode "render")) (_ nil)) "render help")
+    (require-check (match (core/parse-args '("--help")) ((core/Help mode) (equal mode "")) (_ nil)) "top help")
+    (require-check (and (fx>= (string-find (core/help-text "render") "render" 0) 0)
+                        (fx>= (string-find (core/help-text "decode") "decode" 0) 0)
+                        (fx> (len (core/help-text "")) (len (core/help-text "render")))) "help texts")
+    ;; Directory operands accept trailing '/', '.', and '..'; reject empty, control bytes, and invalid UTF-8.
+    (good-dir-paths '("dir/" "a/b///" "." "./" "a/." "a/./" ".." "../" "a/.." "a/../" "a/../." "a/.././" "/" "//" "dir with space" "/x//y/../z/"))
+    (bad-dir-paths (list "" "a\nq" (bytes-byte 31)
+                     (bytes-byte 0) (bytes-byte 127)
+                     (bytes-concat (list (bytes-byte 192) (bytes-byte 175)))
+                     (bytes-concat (list (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+                     (bytes-concat (list (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))))
+    (bad-file-paths (list "" "/" "a/" "." ".." "a/." "a/.." "a\nq" (bytes-byte 31)
+                      (bytes-byte 0) (bytes-byte 127)
+                      (bytes-concat (list (bytes-byte 192) (bytes-byte 175)))
+                      (bytes-concat (list (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+                      (bytes-concat (list (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))))
+    (require-check (equal (core/path-parts "/x//y/../z") (vec t '("x" "y" "..") "z")) "fd traversal preserves dot-dot")
+    (require-check (and (equal (core/dir-path-parts ".") (cons nil nil))
+                        (equal (core/dir-path-parts "./") (cons nil nil))
+                        (equal (core/dir-path-parts "..") (cons nil '("..")))
+                        (equal (core/dir-path-parts "a/..") (cons nil '("a" "..")))
+                        (equal (core/dir-path-parts "a/../.") (cons nil '("a" "..")))
+                        (equal (core/dir-path-parts "/") (cons t nil))
+                        (equal (core/dir-path-parts "dir/") (cons nil '("dir")))
+                        (equal (core/dir-path-parts "/x//y/../z/") (cons t '("x" "y" ".." "z")))) "dir-path-parts"))
+
+  ;; Hit the kernel's actual integer endpoints, including numeric UINT64_MAX reserved for infinity.
+  (def- limit-checks () -> bool
+    (require-check (equal (core/parse-fsize-limit "Max file size 18446744073709551614 unlimited bytes\n") 18446744073709551614) "finite u64")
+    (require-check (equal (core/parse-fsize-limit "Limit\tSoft\tHard\tUnits\nMax file size\t10\t20\tbytes\nMax data\tunlimited\tunlimited\tbytes\n") 10) "tabbed multi-line limits")
+    (require-check (and (= (core/effective-fsize 9223372036854775808) 0)
+                        (= (core/effective-fsize 9223372036854775807) 9223372036854775807)
+                        (= (core/effective-fsize -1) -1)) "signed loff_t clamp")
+    (require-check (equal (core/parse-fsize-limit "Max file size unlimited unlimited bytes\n") -1) "infinity")
+    (reject-records core/parse-fsize-limit
+      (list "Max file size 18446744073709551615 unlimited bytes\n" "Max file size 1 18446744073709551616 bytes\n"
+            "Max file size unlimited 1 bytes\n" "Max file size 7 6 bytes\n" "Max file size +1 2 bytes\n"
+            "Max file size 1 2 bytes garbage\n" "Max file size 1 2 bytes\r\n" "Max file size 1 2 bytes"
+            "Max file size 1 2 bytes\n Max file size 1 2 bytes\n" "Max file size 1 2 bytes\nMax file size 1 2 bytes\n"
+            (cat "Max file size 1 2 bytes" (bytes-byte 0) "\n"))))
+
+  ;; Applies one production parser to malformed fixtures without duplicating its rules.
+  (def- (reject-records a) ((f (fn (str) (? a) !pure)) (xs (list str))) -> bool
+    (if (null xs) t
+      (progn (require-check (null (funcall f (car xs))) (cat "accepted poisoned procfs record: " (car xs)))
+        (reject-records f (cdr xs)))))
+
+  ;; Flags are octal uint32; append must use file size rather than current position.
+  (def- fdinfo-checks () -> bool
+    (require-check (equal (core/parse-fdinfo "pos:\t9223372036854775807\nflags:\t037777777777\nmnt_id:\t1\n")
+                     (cons 9223372036854775807 4294967295)) "u32 flags and loff_t position")
+    (require-check (and (core/output-admits? 20 (cons 3 1) 9000 17)
+                        (not (core/output-admits? 20 (cons 3 1) 9000 18))
+                        (not (core/output-admits? 20 (cons 3 1025) 4 17))
+                        (core/output-admits? 20 (cons 3 1025) 3 17)
+                        (core/output-admits? -1 (cons 9223372036854775807 1) 0 0)
+                        (not (core/output-admits? -1 (cons 9223372036854775807 1) 0 1))
+                        (not (core/output-admits? 9223372036854775808 (cons 0 1) 0 1))) "append, overflow and fsize")
+    (reject-records core/parse-fdinfo
+      (list "pos:\t0\nflags:\t040000000000\n" "pos:\t9223372036854775808\nflags:\t01\n" "pos:\t0\nflags:\t008\n"
+            "pos:\t0\nflags:\t-1\n" "pos:\t0\nflags: 01\n" "pos:\t0\nflags:\t01" "pos:\t0\n"
+            "pos:\t0\nflags:\t01\n flags:\t01\n" "pos:\t0\nflags:\t01\npos:\t1\n"
+            "pos:\t0\r\nflags:\t01\n" (cat "pos:\t0" (bytes-byte 0) "\nflags:\t01\n"))))
+
+  ;; Supplies exactly the 48 numeric fields following PPid, or one less for truncation checks.
+  (def- stat-tail ((n i64) (s str)) -> str (if (fx= n 0) (cat s "\n") (stat-tail (fx- n 1) (cat s " 0"))))
+
+  ;; PID and PPid must not be confused with characters or fake fields inside Linux comm.
+  (def- stat-checks () -> bool
+    (let ((tail (stat-tail 48 "")) (neg-tail (cat " -20 -9223372036854775808" (stat-tail 46 ""))))
+      (require-check (equal (core/parse-proc-stat (cat "7 (na) me\n(x) R 5" tail)) (vec 7 "na) me\n(x" 5)) "stat last paren")
+      (require-check (equal (core/parse-proc-stat (cat "1 (init) S 0" tail)) (vec 1 "init" 0)) "stat zero PPid")
+      (require-check (equal (core/parse-proc-stat (cat "9 (nice) I 1" neg-tail)) (vec 9 "nice" 1)) "stat negative tail fields")
+      (reject-records core/parse-proc-stat
+        (list (cat "0 (bad) R 5" tail) (cat "2 (bad) Q 5" tail) (cat "2 (bad) R 2147483648" tail)
+              (cat "2 (bad) R +5" tail) (cat "2 (bad) R 5" (stat-tail 47 "")) (cat "2 (bad) R 5" (stat-tail 49 ""))
+              (cat "2 (bad) R 5\t0" (stat-tail 47 "")) (cat "2 (bad) R 5" tail "\n")
+              (cat "2 (ba" (bytes-byte 0) "d) R 5" tail)
+              (cat "2 (bad) R 5 -9223372036854775809" (stat-tail 47 ""))
+              (cat "2 (bad) R 5 18446744073709551616" (stat-tail 47 ""))))))
+
+  ;; SHA-256 pins the original legacy bytes for each PNG and its decompressed RGB.
+  (def- image-checks ((xs (list core/Fixture)) (hashes (list str))) -> bool
+    (if (null xs) (require-check (null hashes) "fixture count")
+      (let ((b (core/fixture-bytes (car xs))))
+        (require-check (and (equal (crypto/sha256-hex (car b)) (car hashes))
+                            (equal (crypto/sha256-hex (cdr b)) (cadr hashes))) (cat "image parity: " (core/fixture-id (car xs))))
+        (image-checks (cdr xs) (cddr hashes)))))
+
+  ;; Kills M06 (string merges), M13 (merge priority), M04/M10 (non-special added tokens), M03 (cleanup),
+  ;; L4 (tokenizer_config.json added_tokens_decoder & special overrides), ignore_merges, digit split, DeepSeek vocab.
+  (def- model-checks () -> bool
+    (let* ((base-added (cat (markers-json 259 '("<|endoftext|>" "<|im_start|>" "<|im_end|>" "<|vision_start|>" "<|vision_end|>" "<|image_pad|>") t)
+                            "," (markers-json 265 '("<think>") nil)))
+           ;; M06: string-form merges vs list-form merges produce identical prompt IDs.
+           (tok-str (tok/load-tokenizer (tokenizer-json) "{}" t))
+           (tok-lst (tok/load-tokenizer (tokenizer-json-custom base-added "\"Re\":256,\"Rea\":257,\"Read\":258"
+                                          "[[\"R\",\"e\"],[\"Re\",\"a\"],[\"Rea\",\"d\"]]" nil) "{}" t))
+           ;; M13: competing overlapping merges ["a b", "b c"] vs ["b c", "a b"] must honor exact priority order.
+           (tok-ab (tok/load-tokenizer (tokenizer-json-custom base-added "\"ab\":256,\"bc\":257" "[\"a b\",\"b c\"]" nil) "{}" t))
+           (tok-bc (tok/load-tokenizer (tokenizer-json-custom base-added "\"ab\":256,\"bc\":257" "[\"b c\",\"a b\"]" nil) "{}" t))
+           ;; ignore_merges: true vs false on vocab entry "xy":256 with no merge ["x","y"].
+           (tok-im0 (tok/load-tokenizer (tokenizer-json-custom base-added "\"xy\":256" "[]" nil) "{}" t))
+           (tok-im1 (tok/load-tokenizer (tokenizer-json-custom base-added "\"xy\":256" "[]" t) "{}" t))
+           ;; Per-digit Qwen3 splitting: even with merge "8 4", "8472" must split each digit individually.
+           (tok-dig (tok/load-tokenizer (tokenizer-json-custom base-added "\"84\":256" "[\"8 4\"]" nil) "{}" t))
+           ;; DeepSeek-style verbatim non-GPT2-alphabet added token (contains ASCII space 32) duplicated in model.vocab.
+           (ds-added (cat base-added "," (markers-json 266 '("<|im start|>") t)))
+           (tok-ds (tok/load-tokenizer (tokenizer-json-custom ds-added "\"<|im start|>\":266" "[]" nil) "{}" t))
+           ;; Opus L4: Qwen2-VL-7B style config-only <|image_pad|> in tokenizer_config.json added_tokens_decoder.
+           (q2-added (markers-json 259 '("<|endoftext|>" "<|im_start|>" "<|im_end|>" "<|vision_start|>" "<|vision_end|>") t))
+           (q2-cfg "{\"added_tokens_decoder\":{\"264\":{\"content\":\"<|image_pad|>\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":true}}}")
+           (tok-q2 (tok/load-tokenizer (tokenizer-json-custom q2-added "" "[]" nil) q2-cfg t))
+           ;; Opus L4: config overrides promoting <think> (265) or vocab token "a" (97) to special.
+           (tok-prom (tok/load-tokenizer (tokenizer-json)
+                       "{\"added_tokens_decoder\":{\"265\":{\"content\":\"<think>\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":true},\"260\":{\"content\":\"<|im_start|>\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":false}}}" nil))
+           (tok-extra (tok/load-tokenizer (tokenizer-json) "{\"additional_special_tokens\":[\"<think>\"],\"pad_token\":\"a\"}" nil))
+           (tok-eos (tok/load-tokenizer (tokenizer-json)
+                      "{\"eos_token\":{\"__type\":\"AddedToken\",\"content\":\"<think>\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":true}}" nil))
+           ;; M03: clean_up_tokenization_spaces true vs false across all 10 HF rules.
+           (tok-clean (tok/load-tokenizer (tokenizer-json) "{\"clean_up_tokenization_spaces\":true}" nil))
+           (tok-noclean (tok/load-tokenizer (tokenizer-json) "{\"clean_up_tokenization_spaces\":false}" nil)))
+      (require-check (equal (tok/prompt-ids tok-str "Read") (tok/prompt-ids tok-lst "Read")) "M06 string vs list merges")
+      (require-check (equal (unpack-u32s (tok/prompt-ids tok-str "Read") 0 nil) '(258)) "M06 string merge result")
+      (require-check (equal (unpack-u32s (tok/prompt-ids tok-ab "abc") 0 nil) '(256 99)) "M13 merge priority ab before bc")
+      (require-check (equal (unpack-u32s (tok/prompt-ids tok-bc "abc") 0 nil) '(97 257)) "M13 merge priority bc before ab")
+      ;; M04/M10: non-special <think> encoded as single ID 265 and preserved (not skipped) in decode.
+      (require-check (equal (unpack-u32s (tok/prompt-ids tok-str "<think>hi") 0 nil) '(265 104 105)) "M04/M10 encode <think>")
+      (require-check (equal (tok/decode-ids tok-str (vec 260 265 104 105 261)) "<think>hi") "M04/M10 decode keeps non-special <think>")
+      ;; ignore_merges, digit split, DeepSeek vocab.
+      (require-check (equal (unpack-u32s (tok/prompt-ids tok-im0 "xy") 0 nil) '(120 121)) "ignore_merges false")
+      (require-check (equal (unpack-u32s (tok/prompt-ids tok-im1 "xy") 0 nil) '(256)) "ignore_merges true")
+      (require-check (equal (unpack-u32s (tok/prompt-ids tok-dig "8472") 0 nil) '(56 52 55 50)) "qwen3 per-digit split")
+      (require-check (fx= (tok/marker-id tok-ds "<|im start|>") 266) "deepseek verbatim non-GPT2 added token in vocab")
+      ;; Opus L4: config-only <|image_pad|> and special overrides.
+      (require-check (fx= (tok/marker-id tok-q2 "<|image_pad|>") 264) "L4 config-only <|image_pad|> marker")
+      (require-check (equal (unpack-u32s (tok/prompt-ids tok-q2 "<|image_pad|>a") 0 nil) '(264 97)) "L4 config-only <|image_pad|> encode")
+      (require-check (equal (tok/decode-ids tok-q2 (vec 264 97)) "a") "L4 config-only <|image_pad|> skipped in decode")
+      (require-check (equal (tok/decode-ids tok-prom (vec 260 265 104 105)) "hi") "L4 config special promotion & no demotion")
+      (require-check (equal (tok/decode-ids tok-extra (vec 265 97 98)) "b") "L4 additional_special_tokens and pad_token")
+      (require-check (equal (tok/decode-ids tok-eos (vec 265 98)) "b") "L4 eos_token AddedToken dict")
+      ;; M03: all 10 HF cleanup rules, repeated matches, and opt-out.
+      (let* ((sample "a . b . c ? d ! e , f ' g n't h 'm i 's j 've k 're")
+             (sids (str-to-id-vec sample 0 (vec-make (len sample) 0))))
+        (require-check (equal (tok/decode-ids tok-clean sids) "a. b. c? d! e, f'gn't h'm i's j've k're")
+          "M03 cleanup rules")
+        (require-check (equal (tok/decode-ids tok-noclean sids) sample) "M03 cleanup false preserves spaces"))
+      ;; Decode invalid UTF-8 replacement and out-of-vocab uint32 skip.
+      (require-check (equal (tok/decode-ids tok-str (vec 255 999999 2000000 65))
+                       (cat (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))) "A"))
+        "decode invalid UTF-8 and OOV IDs")
+      ;; ByteLevel decoding of non-special added tokens (tokenizer_config.json and tokenizer.json),
+      ;; preserving raw spelling for encoding/marker lookup, literal fallback for non-alphabet code points,
+      ;; special token skipping, cross-token UTF-8 reassembly, and cleanup interaction.
+      (let* ((gdot (bytes-concat (list (bytes-byte 196) (bytes-byte 160))))
+             (cjk (bytes-concat (list (bytes-byte 228) (bytes-byte 184) (bytes-byte 173))))
+             (u00c3 (bytes-concat (list (bytes-byte 195) (bytes-byte 131))))
+             (u00a9 (bytes-concat (list (bytes-byte 194) (bytes-byte 169))))
+             (eacute (bytes-concat (list (bytes-byte 195) (bytes-byte 169))))
+             (bl-cfg (cat "{\"added_tokens_decoder\":{"
+                          "\"266\":{\"content\":\"\\u0120auditword20261225\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":false},"
+                          "\"267\":{\"content\":\"\\u0120sp_cfg\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":true},"
+                          "\"268\":{\"content\":\"\\u0120cfg space\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":false},"
+                          "\"269\":{\"content\":\"\\u0120cfg\\u4e2d\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":false},"
+                          "\"270\":{\"content\":\"p\\u00c3\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":false},"
+                          "\"271\":{\"content\":\"\\u00a9q\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":false},"
+                          "\"272\":{\"content\":\"\\u00c3\\u00a9\\u4e2d\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":false},"
+                          "\"273\":{\"content\":\"\\u0120.\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":false}}}"))
+             (tok-bl (tok/load-tokenizer (tokenizer-json) bl-cfg t))
+             (tok-bl-clean (tok/load-tokenizer (tokenizer-json)
+                             (cat "{\"clean_up_tokenization_spaces\":true," (sub bl-cfg 1 (len bl-cfg))) nil))
+             (tj-bl-added (cat base-added "," (markers-json 266 (list (cat gdot "from_tj")) nil)))
+             (tok-tj-bl (tok/load-tokenizer (tokenizer-json-custom tj-bl-added "" "[]" nil) "{}" t))
+             (bl-cases "{\"cases\":[{\"id\":\"literal-bytelevel\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[\"A auditword20261225\"]]}]}")
+             (bl-res "{\"results\":[{\"id\":\"literal-bytelevel\",\"prompt_len\":2,\"gen_ids\":[65,267,266]}]}")
+             (bl-rep (core/decode-report tok-bl bl-cases bl-res)))
+        (require-check (equal (tok/decode-ids tok-bl (vec 65 266)) "A auditword20261225")
+          "literal-bytelevel: non-special config added token ByteLevel decode")
+        (require-check (equal (tok/decode-ids tok-bl (vec 65 267 266)) "A auditword20261225")
+          "literal-bytelevel: special config added token skipped")
+        (require-check (equal (tok/decode-ids tok-bl (vec 65 268)) (cat "A" gdot "cfg space"))
+          "literal-bytelevel: non-alphabet ASCII space falls back to literal UTF-8")
+        (require-check (equal (tok/decode-ids tok-bl (vec 65 269)) (cat "A" gdot "cfg" cjk))
+          "literal-bytelevel: non-alphabet CJK falls back to literal UTF-8")
+        (require-check (equal (tok/decode-ids tok-bl (vec 270 271)) (cat "p" eacute "q"))
+          "literal-bytelevel: cross-token UTF-8 reassembly across added tokens")
+        (require-check (equal (tok/decode-ids tok-bl (vec 195 271)) (cat eacute "q"))
+          "literal-bytelevel: cross-token UTF-8 reassembly across vocab and added token")
+        (require-check (equal (tok/decode-ids tok-bl (vec 272)) (cat u00c3 u00a9 cjk))
+          "literal-bytelevel: whole-token literal fallback on mixed UTF-8 + non-alphabet")
+        (require-check (fx= (tok/marker-id tok-bl (cat gdot "auditword20261225")) 266)
+          "literal-bytelevel: marker-id keeps raw spelling")
+        (require-check (equal (unpack-u32s (tok/prompt-ids tok-bl (cat gdot "auditword20261225")) 0 nil) '(266))
+          "literal-bytelevel: prompt-ids keeps raw spelling for literal matching")
+        (require-check (fx= (car (unpack-u32s (tok/prompt-ids tok-bl " auditword20261225") 0 nil)) 32)
+          "literal-bytelevel: ordinary ASCII space text does not match raw U+0120 added token")
+        (require-check (equal (tok/decode-ids tok-tj-bl (vec 65 266)) "A from_tj")
+          "literal-bytelevel: non-special tokenizer.json added token ByteLevel decode")
+        (require-check (equal (tok/decode-ids tok-bl-clean (vec 65 266 273)) "A auditword20261225.")
+          "literal-bytelevel: ByteLevel decoded added token participates in cleanup")
+        (require-check (and (fx= (car bl-rep) 0) (fx>= (string-find (cdr bl-rep) "W6_VL_ANSWERS PASS\n" 0) 0))
+          "literal-bytelevel: decode-report witness returns PASS and rc 0"))))
+
+  ;; Helper converting ASCII bytes to a token ID vector for byte-vocab fixtures.
+  (def- str-to-id-vec ((s str) (i i64) (out (!vec int))) -> (vec int)
+    (if (fx= i (len s)) out (str-to-id-vec s (fx+ i 1) (put out i (byte s i)))))
+
+  ;; Converts UTF-8 string bytes into a JSON array of byte token IDs.
+  (def- bytes-json-ids ((s str) (i i64) (acc (list str))) -> str
+    (if (fx= i (len s)) (cat "[" (string-join (reverse acc) ",") "]")
+      (bytes-json-ids s (fx+ i 1) (cons (str (byte s i)) acc))))
+
+  ;; Kills K18 (failing row followed by passing row), Aho-Corasick edge cases, repr branches, strip, lower, index-cases, ascii-json.
+  (def- report-checks ((t0 tok/Tokenizer)) -> bool
+    (let* ((cases-k18 "{\"cases\":[{\"id\":\"a\",\"width\":32,\"height\":32,\"question\":\"q1\",\"expect\":[[\"alpha\"]]},{\"id\":\"b\",\"width\":32,\"height\":32,\"question\":\"q2\",\"expect\":[[\"beta\"]]}]}")
+           ;; K18: row 0 FAILS, row 1 PASSES -> MUST return rc=1 and W6_VL_ANSWERS FAIL!
+           (res-fp (cat "{\"results\":[{\"id\":\"a\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids "nope" 0 nil)
+                        "},{\"id\":\"b\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids "beta" 0 nil) "}]}"))
+           (res-pf (cat "{\"results\":[{\"id\":\"a\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids "alpha" 0 nil)
+                        "},{\"id\":\"b\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids "nope" 0 nil) "}]}"))
+           (res-part (cat "{\"results\":[{\"id\":\"a\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids "alpha" 0 nil) "}]}"))
+           (r-fp (core/decode-report t0 cases-k18 res-fp))
+           (r-pf (core/decode-report t0 cases-k18 res-pf))
+           (r-part (core/decode-report t0 cases-k18 res-part)))
+      (require-check (and (fx= (car r-fp) 1) (fx>= (string-find (cdr r-fp) "W6_VL_ANSWERS FAIL\n" 0) 0)) "K18 fail-then-pass must return rc 1")
+      (require-check (and (fx= (car r-pf) 1) (fx>= (string-find (cdr r-pf) "W6_VL_ANSWERS FAIL\n" 0) 0)) "pass-then-fail must return rc 1")
+      (require-check (and (fx= (car r-part) 0) (fx>= (string-find (cdr r-part) "W6_VL_ANSWERS FAIL\n" 0) 0)) "partial pass banner FAIL rc 0"))
+    ;; Duplicate case ID: last-ID-wins.
+    (let* ((dup-cases "{\"cases\":[{\"id\":\"x\",\"width\":32,\"height\":32,\"question\":\"old\",\"expect\":[[\"old\"]]},{\"id\":\"x\",\"width\":32,\"height\":32,\"question\":\"new\",\"expect\":[[\"new\"]]}]}")
+           (dup-res (cat "{\"results\":[{\"id\":\"x\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids "new" 0 nil) "}]}"))
+           (r-dup (core/decode-report t0 dup-cases dup-res)))
+      (require-check (and (fx= (car r-dup) 0) (fx>= (string-find (cdr r-dup) "Q: new\n" 0) 0)) "duplicate case ID last-wins"))
+    ;; Aho-Corasick edge cases: empty expect [], empty group [[]], empty alt [[""]], overlapping suffixes, shared alts, Unicode lower, all-ws strip.
+    (let* ((ac-cases (cat "{\"cases\":["
+                          "{\"id\":\"e0\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[]},"
+                          "{\"id\":\"e1\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[]]},"
+                          "{\"id\":\"e2\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[\"\"]]},"
+                          "{\"id\":\"ov\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[\"abc\"],[\"b\"],[\"bc\"],[\"c\",\"zz\"]]},"
+                          "{\"id\":\"fl\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[\"aab\",\"aaac\"]]},"
+                          "{\"id\":\"sh\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[\"foo\"],[\"foo\",\"bar\"],[\"foo\",\"FOO\"]]},"
+                          "{\"id\":\"uc\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[\"" (bytes-concat (list (bytes-byte 206) (bytes-byte 148) (bytes-byte 206) (bytes-byte 149))) "\"],[\"caf\\u00e9\"]]}"
+                          "]}"))
+           (ws-only (cat " \t\n" (bytes-byte 28) (bytes-byte 194) (bytes-byte 160)))
+           (greek-low (bytes-concat (list (bytes-byte 206) (bytes-byte 180) (bytes-byte 206) (bytes-byte 181))))
+           (cafe-up (cat "CAF" (bytes-byte 195) (bytes-byte 137)))
+           (r-e0 (core/decode-report t0 ac-cases (cat "{\"results\":[{\"id\":\"e0\",\"prompt_len\":1,\"gen_ids\":[]}]}")))
+           (r-e1 (core/decode-report t0 ac-cases (cat "{\"results\":[{\"id\":\"e1\",\"prompt_len\":1,\"gen_ids\":[97]}]}")))
+           (r-e2 (core/decode-report t0 ac-cases (cat "{\"results\":[{\"id\":\"e2\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids ws-only 0 nil) "}]}")))
+           (r-ov (core/decode-report t0 ac-cases (cat "{\"results\":[{\"id\":\"ov\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids "abc" 0 nil) "}]}")))
+           (r-fl (core/decode-report t0 ac-cases (cat "{\"results\":[{\"id\":\"fl\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids "aaab" 0 nil) "}]}")))
+           (r-sh (core/decode-report t0 ac-cases (cat "{\"results\":[{\"id\":\"sh\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids "foo" 0 nil) "}]}")))
+           (r-uc (core/decode-report t0 ac-cases (cat "{\"results\":[{\"id\":\"uc\",\"prompt_len\":1,\"gen_ids\":" (bytes-json-ids (cat greek-low " " cafe-up) 0 nil) "}]}"))))
+      (require-check (fx= (car r-e0) 0) "AC empty expect [] passes")
+      (require-check (fx= (car r-e1) 1) "AC empty group [[]] fails")
+      (require-check (and (fx= (car r-e2) 0) (fx>= (string-find (cdr r-e2) "Q: q\n\nW6_VL_ANSWERS" 0) 0)) "AC empty alt and all-ws strip")
+      (require-check (fx= (car r-ov) 0) "AC overlapping suffix/prefix matches")
+      (require-check (fx= (car r-fl) 0) "AC failure-link transition (aaab matches aab)")
+      (require-check (and (fx= (car r-sh) 0) (fx>= (string-find (cdr r-sh) "['foo', 'FOO']" 0) 0)) "AC shared and duplicate alts")
+      (require-check (fx= (car r-uc) 0) "AC unicode lowercasing"))
+    ;; repr branches: single quote, both quotes, backslash, \t/\n/\r, \x07, \x7f, literal space, \xa0, \u2028, \U000e0001.
+    (let* ((repr-cases (cat "{\"cases\":[{\"id\":\"r\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[["
+                            "\"a'b\","
+                            "\"a'b\\\"c\","
+                            "\"a\\\\b\","
+                            "\"\\t\\n\\r\","
+                            "\"\\u0007\\u007f \","
+                            "\"\\u00a0\\u2028\","
+                            "\"\\udb40\\udc01\""
+                            "]]}]}"))
+           (repr-res "{\"results\":[{\"id\":\"r\",\"prompt_len\":1,\"gen_ids\":[120]}]}")
+           (r-rep (core/decode-report t0 repr-cases repr-res))
+           (want "expect=[[\"a'b\", 'a\\'b\"c', 'a\\\\b', '\\t\\n\\r', '\\x07\\x7f ', '\\xa0\\u2028', '\\U000e0001']] FAIL\n"))
+      (require-check (and (fx= (car r-rep) 1) (fx>= (string-find (cdr r-rep) want 0) 0))
+        (cat "repr mismatch: " (cdr r-rep))))
+    ;; JSON bools in gen_ids (true -> 1, false -> 0).
+    (let* ((b-cases "{\"cases\":[{\"id\":\"b\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[\"a\"]]}]}")
+           (b-res "{\"results\":[{\"id\":\"b\",\"prompt_len\":1,\"gen_ids\":[true,false,97]}]}")
+           (r-b (core/decode-report t0 b-cases b-res)))
+      (require-check (fx= (car r-b) 0) "JSON bools in gen_ids"))
+    ;; ascii-json BMP + supplementary + root dir prefixes "/" and "//".
+    (let* ((bmp-dir (cat "/x/caf" (bytes-byte 195) (bytes-byte 169)
+                         (bytes-concat (list (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))))
+           (m-bmp (core/rendered-manifest (core/render-spec t0 bmp-dir 160)))
+           (m-root (core/rendered-manifest (core/render-spec t0 "/" 160)))
+           (m-dbl (core/rendered-manifest (core/render-spec t0 "//" 160))))
+      (require-check (and (car (j/parse-unique m-bmp))
+                          (fx>= (string-find m-bmp "\\u00e9" 0) 0)
+                          (fx>= (string-find m-bmp "\\ud83d\\ude00" 0) 0)
+                          (fx>= (string-find m-bmp "258, " 0) 0)
+                          (fx>= (string-find m-bmp "\"stop_ids\": [261, 259]" 0) 0)) "strict manifest JSON, BMP+supp escapes, BPE merge, stop IDs")
+      (require-check (and (fx>= (string-find m-root "\"rgb\": \"/img_0_ocr_passkey.rgb\"" 0) 0)
+                          (fx< (string-find m-root "\"rgb\": \"//img_0" 0) 0)) "root / prefix")
+      (require-check (and (fx>= (string-find m-dbl "\"rgb\": \"//img_0_ocr_passkey.rgb\"" 0) 0)
+                          (fx< (string-find m-dbl "\"rgb\": \"///img_0" 0) 0)) "POSIX // prefix")))
+
+  ;; Requires every frozen raster, typed manifest formatter, procfs parser, model check, and report check to pass with caps none.
+  (def check-all () -> bool
+    (cli-checks) (limit-checks) (fdinfo-checks) (stat-checks)
+    (image-checks (core/fixtures)
+      '("55fa70caea45b90eace63530f948094ab2ac97567c260cbb1568ccfbb1ede24c" "687b4ae12ebcd8af8f428d614c2e62402df717b646c6f860d012069786acd76e"
+        "38dfae56841d1762cd7a7604be85645685c60084bb099138db666aaf53b90af5" "2bcd15fd76acc674454e6e069845005f96c1d072e60877fe48155d1a1d6c4899"
+        "59bdab4e3edd60bcb1c68dd1da833a7440533f640faee143333d4f04d36b29d0" "d0033b2a8245a39f5369f339e0e15079d0813bd44f78518fb196e0a0ec0328c8"
+        "324541ac89093af76472f6895f10444d69965c0fd6f73b2c6fd59e86db250836" "a37e44036250d423a2abecbe3d3c3b3f1017744da760d93b252f5ac1bf091119"
+        "2eb3a7cd1ed34cd43fc05089723e7ea25551c73f0790a3064defc2d910a65f23" "480ec23590b2205bd8093070770da3828954038a6e297eccf8a38a48e1372377"
+        "72b523ea3dc8dde3a34d700dabf228a655882e6d7d8dfc5722749d3d72f19edc" "6d0564df140eb52ddab6d11e9e67e25889ad9be15f9541ab40ae5eca2c640061"))
+    (model-checks)
+    (report-checks (tok/load-tokenizer (tokenizer-json) "{}" t))))

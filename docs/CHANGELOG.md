@@ -31,6 +31,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   AIR before tree shaking, checks slab release operands and old-space mapping, and tests rejection of missing rewrite
   anchors and unauthorized entries into escape consumers. New COFF controls cover unwind code offsets, the 255-byte
   prologue cap, REL32 trailing counts, relocation targets, duplicate labels, and mutated unwind and relocation records.
+- Ported the Wave 6 vision benchmark case generator and answer checker (`bench/ml/w6/w6_vl_cases.py`, 165 -> 0 LOC) to
+  pure Alien (`w6_vl_cases.aln`, `w6_vl_cases_core.aln`, `w6_vl_cases_images.aln`, `w6_vl_cases_model.aln`). The Linux
+  CLI preserves byte-exact PNG, RGB, Qwen2-VL/Qwen2.5-VL/Qwen3-VL prompt and `tokenizer_config.json` semantics, checks
+  answers in linear time via Aho-Corasick, tolerates `hidepid=2` hidden parents, enforces `RLIMIT_FSIZE` and
+  `umask`-independent `0644` publication with a pre-registered `setsid` staging cleanup guard and `cases.json` last,
+  and leaves the independent Hugging Face GPU oracle unchanged.
 - Ported the [DiT-XL/2-256 checkpoint converter](../bench/ml/diffusion/convert_dit_safetensors.aln) from Python
   (`108 -> 0` LOC Python) to pure Alien (`convert_dit_safetensors_core.aln` with `--caps none` and syscall-native
   runner `convert_dit_safetensors.aln`). It parses modern PyTorch ZIP/ZIP64 and legacy 5-pickle `.bin` checkpoints

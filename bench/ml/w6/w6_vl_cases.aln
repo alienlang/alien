@@ -1,0 +1,504 @@
+#!/usr/bin/env alien-run
+;;; Linux-only I/O adapter for the Wave 6 visual case generator and answer checker.
+;;; Output directories must be trusted: renameat2 names, not inode handles, are its operands.
+;;; Needs readable Linux procfs even on pipes. Resolves only trusted /usr/bin or /bin setsid (for
+;;; signal-safe staging cleanup) and chmod (only if caller umask strips owner-write); never PATH.
+(import w6_vl_cases_core :as core)
+(import w6_vl_cases_model :as tok)
+(import result :as r)
+(import result_io :as rio)
+(import base64 :as b64)
+
+(type Names (list str))
+(type Files (list (pair str str)))
+
+;; Saves the original stream state; alien-run's capture pipes are not its real output endpoints.
+(struct Stdio (pid int) (out bool) (err bool) (relay str))
+
+;; Tracks one pre-registered or pinned staging file inside the setsid cleanup guard.
+(struct GuardEntry (tmp str) (dev int) (ino int) (pinned bool))
+
+;; Identifies regular files using the POSIX type bits, independent of permissions.
+(def- regular? ((mode int)) -> bool (= (mod (/ mode 4096) 16) 8))
+
+;; Identifies symbolic links using the POSIX type bits (S_IFLNK = 0120000).
+(def- symlink-mode? ((mode int)) -> bool (= (mod (/ mode 4096) 16) 10))
+
+;; Reads small procfs files whose reported stat size is zero; never interprets a truncated record.
+(def- proc-chunks ((fd i64) (left i64) (chunks (list str))) -> str (!fs-ro !io)
+  (let* ((v (sys-fd-read-bytes fd 4096)) (n (len v)))
+    (cond ((fx= n 0) (string-join (reverse chunks) ""))
+          ((fx> n left) (error "oversized procfs record"))
+          (t (proc-chunks fd (fx- left n) (cons (bytes-from-tvec v 0 n) chunks))))))
+
+;; Opens only regular files, allowing the trusted procfs interior magic link /proc/self.
+(def- proc-text ((path str)) -> str (!fs !fs-ro !io !try)
+  (let ((fd (fd-open path 448 0)))
+    (if (fx< fd 0) (error (cat "cannot read " path))
+      (unwind-protect (proc-chunks fd 65536 nil) (fd-close fd)))))
+
+;; Pins a descriptor only on EBADF, and requires /dev/null to occupy exactly that slot.
+(def- (pin a) ((fd i64) (st a) (flags i64)) -> bool !fs
+  (cond ((vecp st) t)
+        ((equal st -9) (if (fx= (fd-open "/dev/null" flags 0) fd) nil (error "cannot pin closed standard descriptor")))
+        (t (error "cannot inspect standard descriptor"))))
+
+;; Reads self PID and checks whether our parent is alien-run. An unreadable or exited parent
+;; (for example under hidepid=2) is treated as "not alien-run" rather than failing startup.
+(def- self-and-relay () -> (pair int str) (!fs !fs-ro !io !try)
+  (let ((row (core/parse-proc-stat (proc-text "/proc/self/stat"))))
+    (if (null row) (error "invalid /proc/self/stat")
+      (let ((pid (at row 0)) (ppid (at row 2)))
+        (if (= ppid 0) (cons pid "")
+          (let ((dir (cat "/proc/" (str ppid))))
+            (match (rio/try-result (lambda () -> str (proc-text (cat dir "/stat"))))
+              ((r/Err _) (cons pid ""))
+              ((r/Ok raw)
+               (let ((parent (core/parse-proc-stat raw)))
+                 (if (and (not (null parent)) (= (at parent 0) ppid) (equal (at parent 1) "alien-run"))
+                   (cons pid dir) (cons pid "")))))))))))
+
+;; Tests the actual relay descriptor, not whether the capture pipe in this child is open.
+(def- relay-fd ((relay str) (fd i64)) -> (? (list int)) !fs-ro
+  (sys-stat (cat relay "/fd/" (str fd))))
+
+;; Reserve 0, 1 and 2 before the first open, then identify self PID and parent relay (if any).
+(def- init-stdio () -> Stdio (!fs !fs-ro !io !try)
+  (let ((in (fd-fstat 0)) (out (fd-fstat 1)) (err (fd-fstat 2)))
+    (pin 0 in 0)
+    (let* ((out? (pin 1 out 1)) (err? (pin 2 err 1)) (sr (self-and-relay)) (pid (car sr)) (relay (cdr sr)))
+      (make-stdio pid (and out? (or (equal relay "") (not (null (relay-fd relay 1)))))
+        (and err? (or (equal relay "") (not (null (relay-fd relay 2))))) relay))))
+
+;; Requires a valid Linux RLIMIT_FSIZE row, even for a pipe or character device.
+(def- file-limit ((process str)) -> int (!fs !fs-ro !io !try)
+  (let ((v (core/parse-fsize-limit (proc-text (cat process "/limits")))))
+    (if (null v) (error "invalid /proc RLIMIT_FSIZE") v)))
+
+;; A regular stream write must fit at either the current offset or EOF if O_APPEND is set.
+(def- fits-reg? ((process str) (fd i64) (size int) (n i64) (soft int)) -> bool (!fs !fs-ro !io !try)
+  (let ((info (core/parse-fdinfo (proc-text (cat process "/fdinfo/" (str fd))))))
+    (and (not (null info)) (core/output-admits? soft info size n))))
+
+;; Both the child endpoint and alien-run's eventual relay must admit the entire write.
+(def- stream-fits? ((stdio Stdio) (fd i64) (n i64)) -> bool (!fs !fs-ro !io !try)
+  (let* ((st (fd-fstat fd)) (p (stdio-relay stdio)) (soft (file-limit "/proc/self")))
+    (and (vecp st) (or (not (regular? (at st 3))) (fits-reg? "/proc/self" fd (at st 4) n soft))
+         (or (equal p "")
+             (let ((outer (relay-fd p fd)) (parent-soft (file-limit p)))
+               (and (not (null outer)) (or (not (regular? (nth 2 outer)))
+                 (fits-reg? p fd (nth 0 outer) n parent-soft))))))))
+
+;; Completes a short stream write without sending more bytes than were admitted.
+(def- write-all ((fd i64) (s str) (i i64) (n i64)) -> bool (!fs !io)
+  (if (fx= i n) t
+    (let ((w (sys-fd-write-bytes fd s i (fx- n i))))
+      (and (fx> w 0) (fx<= w (fx- n i)) (write-all fd s (fx+ i w) n)))))
+
+;; A lost output or diagnostic never triggers an unguarded runtime print.
+(def- emit ((stdio Stdio) (fd i64) (text str)) -> bool (!fs !fs-ro !io !try)
+  (and (if (fx= fd 1) (stdio-out stdio) (stdio-err stdio))
+       (match (rio/try-result (lambda () -> bool
+                (and (stream-fits? stdio fd (len text)) (write-all fd text 0 (len text)))))
+         ((r/Ok yes) yes) ((r/Err _) nil))))
+
+;; On startup failure (for example missing /proc), emit diagnostics to fd 2 only when fd 2 is
+;; open and not a regular file (pipes/ttys cannot trigger SIGXFSZ).
+(def- emit-startup-err ((text str)) -> bool (!fs !fs-ro !io !try)
+  (let ((st (fd-fstat 2)))
+    (and (vecp st) (not (regular? (at st 3)))
+         (match (rio/try-result (lambda () -> bool (write-all 2 text 0 (len text))))
+           ((r/Ok yes) yes) ((r/Err _) nil)))))
+
+;; True for an existing executable regular file at an absolute system path (never caller PATH).
+(def- runnable-file? ((path str)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstatat -100 path 0)))
+    (and (vecp st) (regular? (at st 3))
+         (match (rio/try-result (lambda () -> bool (sys-eaccess-x path)))
+           ((r/Ok yes) yes) ((r/Err _) nil)))))
+
+;; Resolves a required system utility strictly from /usr/bin or /bin (never caller PATH).
+(def- trusted-tool ((name str)) -> (? str) (!fs-ro !try)
+  (let ((u (cat "/usr/bin/" name)) (b (cat "/bin/" name)))
+    (cond ((runnable-file? u) u) ((runnable-file? b) b) (t nil))))
+
+;; Tests directory mode as well as actual open permission (uid 0 can bypass 0555).
+(def- writable-dir? ((fd i64)) -> bool !fs-ro
+  (let ((st (fd-fstat fd))) (and (vecp st) (not (fx= (fxand (at st 3) 146) 0)))))
+
+;; Creates one directory and persists the new ancestor link before descending.
+;; Removes an empty unusable stub if a restrictive umask stripped owner rwx bits.
+(def- mkdir-next ((fd i64) (name str)) -> i64 (!fs !fs-ro)
+  (if (not (writable-dir? fd)) -13
+    (let ((rc (fd-mkdirat fd name 511)))
+      (if (or (fx= rc 0) (fx= rc -17))
+        (let ((next (fd-openat fd name 576 0)))
+          (cond
+            ((fx< next 0)
+             (if (fx= rc 0) (fd-unlinkat fd name 512))
+             next)
+            ((and (fx= rc 0)
+                  (let ((st (fd-fstat next)))
+                    (not (and (vecp st) (fx= (fxand (at st 3) 448) 448)))))
+             (fd-close next)
+             (fd-unlinkat fd name 512)
+             -13)
+            ((and (fx= rc 0) (not (and (fx= (fd-fsync next) 0) (fx= (fd-fsync fd) 0))))
+             (fd-close next)
+             -5)
+            (t next)))
+        rc))))
+
+;; A missing segment before an interior or terminal '..' is not created speculatively.
+(def- dot-count ((segs Names) (n i64)) -> i64
+  (if (null segs) n (dot-count (cdr segs) (if (equal (car segs) "..") (fx+ n 1) n))))
+
+;; Descends through O_DIRECTORY|O_NOFOLLOW handles, including real interior and terminal '..' traversal.
+;; Linux returns -ENOTDIR (-20) for symlinks under O_DIRECTORY|O_NOFOLLOW, so disambiguate via lstat (-ELOOP = -40).
+(def- walk ((fd i64) (segs Names) (create? bool) (dots i64)) -> i64 (!fs !fs-ro)
+  (if (or (fx< fd 0) (null segs)) fd
+    (let* ((name (car segs)) (next (fd-openat fd name 576 0))
+           (opened
+             (cond ((and create? (fx= next -2) (fx= dots 0)) (mkdir-next fd name))
+                   ((fx= next -20)
+                    (let ((st (fd-fstatat fd name 1)))
+                      (if (and (vecp st) (symlink-mode? (at st 3))) -40 next)))
+                   (t next))))
+      (fd-close fd)
+      (walk opened (cdr segs) create? (if (equal name "..") (fx- dots 1) dots)))))
+
+;; Formats an explicit diagnostic for directory traversal failures, highlighting symlink refusal.
+(def- dir-error ((path str) (rc i64)) -> str
+  (cond ((fx= rc -40) (cat "cannot open directory (symlink refused): " path))
+        ((fx= rc -20) (cat "cannot open directory (not a directory): " path))
+        ((fx= rc -2) (cat "cannot open directory (does not exist): " path))
+        ((fx= rc -13) (cat "cannot open directory (permission denied): " path))
+        (t (cat "cannot open directory for " path " (errno " (str (fx- 0 rc)) ")"))))
+
+;; Opens a validated path's directory or parent from a directory fd, never getcwd.
+(def- directory ((path str) (include-leaf bool) (create? bool)) -> i64 (!fs !fs-ro)
+  (let* ((abs? (if include-leaf (car (core/dir-path-parts path)) (at (core/path-parts path) 0)))
+         (segs (if include-leaf (cdr (core/dir-path-parts path)) (at (core/path-parts path) 1)))
+         (fd (walk (fd-open (if abs? "/" ".") 576 0) segs create? (if create? (dot-count segs 0) 0))))
+    (if (fx< fd 0) (error (dir-error path fd)) fd)))
+
+;; Reads bounded regular inputs: O_NOFOLLOW avoids symlinks, O_NONBLOCK avoids FIFO hangs.
+(def- input-at ((dir i64) (name str) (optional bool)) -> str (!fs !fs-ro !try)
+  (let ((fd (fd-openat dir name 448 0)))
+    (cond ((and optional (fx= fd -2)) "{}")
+          ((fx= fd -40) (error (cat "refusing symlinked regular input (copy HF cache snapshots into a real directory): " name)))
+          ((fx< fd 0) (error (cat "cannot open regular input: " name)))
+          (t (unwind-protect
+               (let ((sz (fd-size fd)))
+                 (if (or (not (fixnump sz)) (fx< sz 0) (fx> sz 62914560)) (error "input exceeds 60 MiB or cannot be sized"))
+                 (let ((data (fd-pread fd (fx+ sz 1) 0)))
+                   (if (and (stringp data) (fx= (len data) sz)) data (error (cat "input read failed: " name)))))
+               (fd-close fd))))))
+
+;; Reads a single file using the same no-follow parent traversal as render.
+(def- input ((path str)) -> str (!fs !fs-ro !try)
+  (let ((fd (directory path nil nil)))
+    (unwind-protect (input-at fd (at (core/path-parts path) 2) nil) (fd-close fd))))
+
+;; The tokenizer reads only bounded JSON assets, not the weight shards or arbitrary Python.
+(def- tokenizer ((path str) (encode? bool)) -> tok/Tokenizer (!fs !fs-ro !try)
+  (let ((fd (directory path t nil)))
+    (unwind-protect
+      (tok/load-tokenizer (input-at fd "tokenizer.json" nil) (input-at fd "tokenizer_config.json" t) encode?)
+      (fd-close fd))))
+
+;; Permits replacement only of an absent entry or an ordinary regular file.
+(def- replaceable? ((dir i64) (leaf str)) -> bool !fs-ro
+  (let ((st (fd-fstatat dir leaf 1))) (if (vecp st) (regular? (at st 3)) (equal st -2))))
+
+;; All leaves are classified before opening model files or staging any output.
+(def- preflight ((dir i64) (names Names)) -> bool !fs-ro
+  (if (null names) t
+    (let* ((leaf (car names)) (st (fd-fstatat dir leaf 1)))
+      (cond ((equal st -2) (preflight dir (cdr names)))
+            ((and (vecp st) (regular? (at st 3))) (preflight dir (cdr names)))
+            ((and (vecp st) (symlink-mode? (at st 3))) (error (cat "output is a symlink (not a regular file): " leaf)))
+            (t (error (cat "output is not a regular file: " leaf)))))))
+
+;; The name must still denote the inode whose fd we opened and verified.
+(def- owned? ((dir i64) (name str) (fd i64)) -> bool !fs-ro
+  (let ((a (fd-fstat fd)) (b (fd-fstatat dir name 1)))
+    (and (vecp a) (vecp b) (regular? (at b 3)) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)))))
+
+;; Compare bounded chunks and separately probe that the expected length is actual EOF.
+(def- readback? ((fd i64) (s str) (off i64) (n i64)) -> bool !fs-ro
+  (if (fx= off n)
+    (let ((eof (fd-pread fd 1 off))) (and (stringp eof) (fx= (len eof) 0) (equal (fd-size fd) n)))
+    (let* ((want (if (fx< (fx- n off) 65536) (fx- n off) 65536)) (got (fd-pread fd want off)))
+      (and (stringp got) (fx= (len got) want) (string-eq-at s off got) (readback? fd s (fx+ off want) n)))))
+
+;; Sets exact mode 0644 on the pinned open staging inode regardless of caller umask.
+;; Alien's FD runtime has no fd-fchmod builtin, so if umask stripped owner-write (0200/0777),
+;; first restore 0600 on the pinned /proc/<pid>/fd/<fd> inode via trusted /usr/bin/chmod (or /bin/chmod),
+;; then invoke fchmod(0644) via bytes-write-file on /proc/self/fd/<fd> and verify via fd-fstat.
+(def- set-mode ((self-pid int) (chmod-bin (? str)) (fd i64)) -> bool (!fs !fs-ro !exec !try)
+  (let ((st0 (fd-fstat fd)))
+    (and (vecp st0)
+         (or (not (fx= (fxand (at st0 3) 128) 0))
+             (and (not (null chmod-bin))
+                  (match (rio/try-result
+                           (lambda () -> bool
+                             (equal (car (sys-exec (list chmod-bin "0600" "--" (cat "/proc/" (str self-pid) "/fd/" (str fd))) "")) 0)))
+                    ((r/Ok ok) ok) ((r/Err _) nil))))
+         (match (rio/try-result (lambda () -> bool (bytes-write-file "" (cat "/proc/self/fd/" (str fd)) 420)))
+           ((r/Ok ok) ok) ((r/Err _) nil))
+         (let ((st (fd-fstat fd))) (and (vecp st) (fx= (fxand (at st 3) 4095) 420))))))
+
+;; Verify every byte and mode before committing any name.
+(def- stage ((self-pid int) (chmod-bin (? str)) (fd i64) (data str) (soft int)) -> bool (!fs !fs-ro !io !exec !try)
+  (let ((n (len data)))
+    (if (not (fits-reg? "/proc/self" fd 0 n soft)) (error "output exceeds RLIMIT_FSIZE or fdinfo is invalid"))
+    (if (not (set-mode self-pid chmod-bin fd)) (error "cannot set staged output mode 0644"))
+    (if (not (fx= (fd-pwrite fd data 0) n)) (error "staged output write failed"))
+    (if (not (fx= (fd-fdatasync fd) 0)) (error "staged output fdatasync failed"))
+    (if (not (fx= (fd-fsync fd) 0)) (error "staged output fsync failed"))
+    (if (not (readback? fd data 0 n)) (error "staged output readback failed"))
+    t))
+
+;; Retains the original descriptor through the rename commit point.
+(struct Staged (fd i64) (tmp str) (leaf str))
+
+;; Report the number of committed entries independently of any later rename failure.
+(struct Publication (count i64) (why str))
+
+;; Sends one synchronous command to the setsid cleanup guard and requires "ok".
+(def- guard-rpc ((dog i64) (cmd str)) -> bool (!exec !try)
+  (match (rio/try-result (lambda () -> bool
+           (and (proc-write dog (cat cmd "\n")) (equal (proc-read-line dog) "ok"))))
+    ((r/Ok yes) yes) ((r/Err _) nil)))
+
+;; Revalidates the source and destination immediately before renaming a staged entry.
+(def- promote ((dir i64) (s Staged)) -> str (!fs !fs-ro)
+  (cond ((not (replaceable? dir (staged-leaf s))) "destination replaced by a nonregular file")
+        ((not (owned? dir (staged-tmp s) (staged-fd s))) "temporary output inode was replaced")
+        ((not (fx= (fd-renameat2 dir (staged-tmp s) dir (staged-leaf s) 0) 0)) "atomic output rename failed")
+        (t "")))
+
+;; Commits in order, with the manifest last. Errors after rename cannot undo a published file.
+(def- promote-all ((dir i64) (dog i64) (xs (list Staged)) (i i64)) -> Publication (!fs !fs-ro !exec !try)
+  (if (null xs) (make-publication i "")
+    (match (rio/try-result (lambda () -> str (promote dir (car xs))))
+      ((r/Err why) (make-publication i why))
+      ((r/Ok why)
+       (if (equal why "")
+         (progn
+           (guard-rpc dog (cat "done " (staged-tmp (car xs))))
+           (promote-all dir dog (cdr xs) (fx+ i 1)))
+         (make-publication i why))))))
+
+;; Holds at most 13 stage descriptors, pre-registering every temp name with the setsid guard
+;; BEFORE creating it so SIGTERM/SIGHUP/SIGKILL/EMFILE/EACCES never leaves orphan .vl-cases.* files.
+(def- publish ((dir i64) (dog i64) (self-pid int) (chmod-bin (? str)) (fs Files) (soft int)
+               (i i64) (prior (list Staged))) -> Publication (!fs !fs-ro !io !exec !try)
+  (if (null fs) (promote-all dir dog (reverse prior) 0)
+    (let ((f (car fs)) (tmp (cat ".vl-cases." (b64/base64url-nopad-encode (sys-random-bytes 18)))))
+      (if (not (guard-rpc dog (cat "pre " tmp)))
+        (make-publication 0 "staging cleanup guard failed")
+        (let ((fd (fd-openat dir tmp 78 384)))
+          (if (fx< fd 0)
+            (progn (guard-rpc dog (cat "done " tmp))
+                   (make-publication 0 "cannot exclusively create staging file"))
+            (unwind-protect
+              (let ((p (match (rio/try-result (lambda () -> Publication
+                               (let ((st (fd-fstat fd)))
+                                 (if (not (and (vecp st) (guard-rpc dog (cat "pin " tmp " " (str (at st 0)) " " (str (at st 1))))))
+                                   (error "cannot pin staging file with cleanup guard")))
+                               (stage self-pid chmod-bin fd (cdr f) soft)
+                               (publish dir dog self-pid chmod-bin (cdr fs) soft (fx+ i 1) (cons (make-staged fd tmp (car f)) prior))))
+                         ((r/Err why) (make-publication 0 why)) ((r/Ok publication) publication))))
+                (if (fx<= (publication-count p) i)
+                  (if (owned? dir tmp fd)
+                    (if (fx= (fd-unlinkat dir tmp 0) 0) (guard-rpc dog (cat "done " tmp)))
+                    (guard-rpc dog (cat "done " tmp))))
+                p)
+              (fd-close fd))))))))
+
+;; ---- Pre-registered setsid staging cleanup guard ----
+
+;; Parses a strict unsigned decimal integer up to UINT64_MAX.
+(def- parse-u64-loop ((s str) (i i64) (n i64) (v int)) -> (? int)
+  (if (fx= i n) v
+    (let* ((d (fx- (byte s i) 48)) (next (+ (* v 10) d)))
+      (if (or (fx< d 0) (fx> d 9) (> next 18446744073709551615)) nil
+        (parse-u64-loop s (fx+ i 1) n next)))))
+
+(def- parse-u64 ((s str)) -> (? int)
+  (let ((n (len s))) (if (and (fx> n 0) (fx<= n 20)) (parse-u64-loop s 0 n 0) nil)))
+
+;; Accepts only fresh base64url staging basenames of the form ".vl-cases.<token>".
+(def- valid-stage-name? ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx>= n 14) (fx<= n 64) (string-eq-at s 0 ".vl-cases.")
+         (fx< (bytes-find-byte s 0 47) 0) (core/path-valid? s))))
+
+;; Updates the matching pre-registered entry with its pinned (dev, ino), or prepends if absent.
+(def- pin-entry ((xs (list GuardEntry)) (tmp str) (dev int) (ino int) (acc (list GuardEntry))) -> (list GuardEntry)
+  (cond ((null xs) (cons (make-guardentry tmp dev ino t) (reverse acc)))
+        ((equal (guardentry-tmp (car xs)) tmp)
+         (append (reverse acc) (cons (make-guardentry tmp dev ino t) (cdr xs))))
+        (t (pin-entry (cdr xs) tmp dev ino (cons (car xs) acc)))))
+
+;; Removes one committed or already-unlinked entry from the guard list.
+(def- drop-entry ((xs (list GuardEntry)) (tmp str) (acc (list GuardEntry))) -> (list GuardEntry)
+  (cond ((null xs) (reverse acc))
+        ((equal (guardentry-tmp (car xs)) tmp) (append (reverse acc) (cdr xs)))
+        (t (drop-entry (cdr xs) tmp (cons (car xs) acc)))))
+
+;; Unlinks every uncommitted .vl-cases.* file by pinned (dev, ino), or by (owner UID, size == 0) in the
+;; tiny pre-registered window right after O_EXCL create and before pin arrives (parent never writes pre-pin).
+(def- guard-cleanup ((gdir i64) (self-uid int) (xs (list GuardEntry)) (dirty bool)) -> bool (!fs !fs-ro)
+  (if (null xs)
+    (progn (if dirty (fd-fsync gdir)) t)
+    (let* ((e (car xs)) (tmp (guardentry-tmp e)) (st (fd-fstatat gdir tmp 1))
+           (unlinked (and (vecp st) (regular? (at st 3))
+                          (if (guardentry-pinned e)
+                            (and (equal (at st 0) (guardentry-dev e)) (equal (at st 1) (guardentry-ino e)))
+                            (and (equal (at st 2) self-uid) (equal (at st 4) 0)))
+                          (fx= (fd-unlinkat gdir tmp 0) 0))))
+      (guard-cleanup gdir self-uid (cdr xs) (or dirty unlinked)))))
+
+;; Reads one line from guard stdin; any I/O error or EOF signals parent termination.
+(def- guard-read () -> (? str) (!io !try)
+  (match (rio/try-result (lambda () -> (? str) (read-line)))
+    ((r/Ok line) line) ((r/Err _) nil)))
+
+;; Writes one acknowledgment line to guard stdout; false means the parent pipe is gone.
+(def- guard-ack ((s str)) -> bool (!fs !io !try)
+  (match (rio/try-result (lambda () -> bool (write-all 1 s 0 (len s))))
+    ((r/Ok ok) ok) ((r/Err _) nil)))
+
+;; Synchronous guard command loop. Runs in its own setsid session until "quit" or stdin EOF.
+(def- guard-loop ((gdir i64) (self-uid int) (xs (list GuardEntry))) -> i64 (!fs !fs-ro !io !try)
+  (let ((line (guard-read)))
+    (cond
+      ((or (null line) (equal line "quit")) (guard-cleanup gdir self-uid xs nil) 0)
+      ((string-eq-at line 0 "pre ")
+       (let ((tmp (sub line 4 (len line))))
+         (if (not (valid-stage-name? tmp)) (progn (guard-cleanup gdir self-uid xs nil) 2)
+           (let ((xs1 (cons (make-guardentry tmp -1 -1 nil) xs)))
+             (if (guard-ack "ok\n") (guard-loop gdir self-uid xs1) (progn (guard-cleanup gdir self-uid xs1 nil) 0))))))
+      ((string-eq-at line 0 "pin ")
+       (let* ((rest (sub line 4 (len line))) (s1 (bytes-find-byte rest 0 32))
+              (s2 (if (fx< s1 0) -1 (bytes-find-byte rest (fx+ s1 1) 32)))
+              (tmp (if (fx> s1 0) (sub rest 0 s1) ""))
+              (dev (if (fx> s2 (fx+ s1 1)) (parse-u64 (sub rest (fx+ s1 1) s2)) nil))
+              (ino (if (fx> s2 0) (parse-u64 (sub rest (fx+ s2 1) (len rest))) nil)))
+         (if (or (not (valid-stage-name? tmp)) (null dev) (null ino))
+           (progn (guard-cleanup gdir self-uid xs nil) 2)
+           (let ((xs1 (pin-entry xs tmp dev ino nil)))
+             (if (guard-ack "ok\n") (guard-loop gdir self-uid xs1) (progn (guard-cleanup gdir self-uid xs1 nil) 0))))))
+      ((string-eq-at line 0 "done ")
+       (let* ((tmp (sub line 5 (len line))) (xs1 (drop-entry xs tmp nil)))
+         (if (guard-ack "ok\n") (guard-loop gdir self-uid xs1) (progn (guard-cleanup gdir self-uid xs1 nil) 0))))
+      (t (guard-cleanup gdir self-uid xs nil) 2))))
+
+;; Entrypoint for the internal setsid cleanup guard (--internal-guard DIR DEV INO).
+(def- guard-main ((args (list str))) -> i64 (!fs !fs-ro !io !try)
+  (let ((st2 (fd-fstat 2))) (if (equal st2 -9) (fd-open "/dev/null" 1 0)))
+  (if (not (fx= (length args) 3))
+    2
+    (let ((mdir (nth 0 args))
+          (want-dev (parse-u64 (nth 1 args)))
+          (want-ino (parse-u64 (nth 2 args))))
+      (if (or (null want-dev) (null want-ino) (not (core/dir-path-valid? mdir)))
+        2
+        (match (rio/try-result (lambda () -> i64 (directory mdir t nil)))
+          ((r/Err _) 1)
+          ((r/Ok gdir)
+            (unwind-protect
+              (let ((gst (fd-fstat gdir))
+                    (self-st (fd-fstatat -100 "/proc/self" 0)))
+                (cond
+                  ((not (and (vecp gst) (vecp self-st)
+                             (equal (at gst 0) want-dev) (equal (at gst 1) want-ino)))
+                   1)
+                  ((not (guard-ack "ready\n")) 0)
+                  (t (guard-loop gdir (at self-st 2) nil))))
+              (fd-close gdir))))))))
+
+;; ---- Case batch helpers ----
+
+;; Enumerates all legacy leaf names in commit order without touching the image codec.
+(def- fixture-names ((xs (list core/Fixture))) -> Names
+  (if (null xs) (list "cases.json")
+    (cons (core/file-name (car xs) "png") (cons (core/file-name (car xs) "rgb") (fixture-names (cdr xs))))))
+
+;; Keeps the original PNG and derived RGB as distinct staged files.
+(def- payloads ((xs (list core/Fixture)) (manifest str)) -> Files
+  (if (null xs) (list (cons "cases.json" manifest))
+    (let* ((f (car xs)) (b (core/fixture-bytes f)))
+      (cons (cons (core/file-name f "png") (car b))
+        (cons (cons (core/file-name f "rgb") (cdr b)) (payloads (cdr xs) manifest))))))
+
+;; Resolves the canonical absolute directory path of an open directory fd via procfs.
+(def- resolved-dir ((fd i64)) -> str !fs-ro
+  (let ((p (sys-readlink (cat "/proc/self/fd/" (str fd)))))
+    (if (or (not (stringp p)) (not (string-eq-at p 0 "/")) (and (not (equal p "/")) (not (core/path-valid? p))))
+      (error "cannot resolve a valid absolute manifest directory") p)))
+
+;; Preserves POSIX leading double-slash when formatting manifest paths.
+(def- manifest-dir ((raw str) (original str)) -> str
+  (if (and (string-eq-at original 0 "//") (not (string-eq-at original 0 "///"))) (cat "/" raw) raw))
+
+;; Builds the full batch only after preflight, then persists the destination directory even after a partial commit.
+(def- render-dir ((stdio Stdio) (dir i64) (model str) (out str) (cap int) (soft int)) -> i64 (!fs !fs-ro !io !exec !try)
+  (let ((xs (core/fixtures)))
+    (if (not (writable-dir? dir)) (error "output directory is not writable"))
+    (preflight dir (fixture-names xs))
+    (let* ((raw-mdir (resolved-dir dir))
+           (mdir (manifest-dir raw-mdir out))
+           (meta (core/render-spec (tokenizer model t) mdir cap))
+           (summary (core/rendered-summary meta)))
+      (if (and (stdio-out stdio) (not (stream-fits? stdio 1 (len summary)))) (error "standard output does not admit summary"))
+      (let* ((setsid-bin (trusted-tool "setsid"))
+             (chmod-bin (trusted-tool "chmod"))
+             (dir-st (fd-fstat dir)))
+        (if (null setsid-bin) (error "required system utility not found: /usr/bin/setsid or /bin/setsid"))
+        (if (not (vecp dir-st)) (error "cannot inspect output directory"))
+        (let* ((dog (proc-spawn (list setsid-bin "--" (cat "/proc/" (str (stdio-pid stdio)) "/exe")
+                                  "--internal-guard" raw-mdir (str (at dir-st 0)) (str (at dir-st 1)))))
+               (p (unwind-protect
+                    (progn
+                      (if (not (equal (proc-read-line dog) "ready"))
+                        (error "cannot start staging cleanup guard"))
+                      (publish dir dog (stdio-pid stdio) chmod-bin (payloads xs (core/rendered-manifest meta)) soft 0 nil))
+                    (progn
+                      (rio/try-result (lambda () -> bool (proc-write dog "quit\n")))
+                      (proc-wait dog)))))
+          (if (and (fx> (publication-count p) 0) (not (fx= (fd-fsync dir) 0))) (error "directory fsync failed after publish"))
+          (if (not (equal (publication-why p) "")) (error (publication-why p)))
+          (if (and (stdio-out stdio) (not (emit stdio 1 summary))) (error "cannot write summary after publish"))
+          0)))))
+
+;; Dispatches every I/O path under a common exception boundary and the same stream guard.
+(def- run ((stdio Stdio) (cmd core/Command)) -> i64 (!fs !fs-ro !io !exec !try)
+  (match cmd
+    ((core/Bad why) (emit stdio 2 (cat "w6_vl_cases.aln: error: " why "\n")) 2)
+    ((core/Help mode) (if (emit stdio 1 (core/help-text mode)) 0 1))
+    ((core/Render model out cap)
+     (let* ((soft (file-limit "/proc/self")) (dir (directory out t t)))
+       (unwind-protect (render-dir stdio dir model out cap soft) (fd-close dir))))
+    ((core/Decode model cases results)
+     (if (not (stdio-out stdio)) 1
+       (let ((report (core/decode-report (tokenizer model nil) (input cases) (input results))))
+         (if (emit stdio 1 (cdr report)) (car report) 1))))))
+
+;; On startup failure, fail closed and emit a diagnostic to fd 2 only when fd 2 is not a regular file.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (equal (car args) "--internal-guard"))
+      (guard-main (cdr args))
+      (let ((cmd (core/parse-args args)))
+        (match (rio/try-result init-stdio)
+          ((r/Err why)
+           (match cmd
+             ((core/Bad uwhy) (emit-startup-err (cat "w6_vl_cases.aln: error: " uwhy "\n")) 2)
+             (_ (emit-startup-err (cat "w6_vl_cases.aln: error: " why "\n")) 1)))
+          ((r/Ok streams)
+           (match (rio/try-result (lambda () -> i64 (run streams cmd)))
+             ((r/Ok rc) rc) ((r/Err why) (emit streams 2 (cat "w6_vl_cases.aln: error: " why "\n")) 1))))))))
