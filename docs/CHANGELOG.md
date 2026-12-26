@@ -79,6 +79,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   exactly their own stack sizes instead of the executable default.
 - `--json` now includes `--warn` results for `--acr` object and `--link-exe` builds on every target. They were dropped on
   Linux, Android and Apple object builds as well as on Windows.
+- Fixed Qwen tokenization of a newline followed by trailing spaces, which the vision benchmark
+  and the embedding tokenizer had been splitting with tiktoken's cl100k profile. Published
+  cl100k tries `\s++$` first and keeps trailing whitespace in one piece, while the Hugging Face
+  regex those checkpoints carry ends its newline branch at the last newline, so the library now
+  gives that regex its own `hf-next-piece` entry point and every Hugging Face caller uses it.
+  Both Qwen callers also take one number at a time across all of `\p{N}` now, where they used to
+  group numerals outside ASCII and a short list of ranges. The whitespace scan itself is
+  unchanged, since a wider one made o200k prose and non-breaking-space runs slower, and pinned
+  alternating runs leave all three existing profiles where they were. All four profiles match
+  their real regexes on 2,141 whitespace-heavy texts, tiktoken cl100k included.
 - **Context-parallel training:** Reduce modeled peak VRAM with phase-scoped BF16/F32 ring
   buffers, O(L) backward/optimizer wiring, and fail-closed session invalidation when an SHM CP
   phase or lean-step rollback cannot confirm quiescence. The CPU certificate exercises static and

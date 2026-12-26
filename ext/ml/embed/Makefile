@@ -20,7 +20,7 @@ AE_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/cuda_ptx_uti
 AE_ENGINE_SRCS := ae_cuda_ffi.aln ae_safetensors.aln ae_gemm.aln ae_state.aln \
 	ae_loader.aln ae_forward.aln ae_validate.aln ae_engine.aln
 
-.PHONY: all cuda ptx-check memcheck gate-a aln test-host clean
+.PHONY: all cuda ptx-check memcheck gate-a aln test-host test-tok clean
 
 all: cuda ptx-check
 
@@ -74,6 +74,15 @@ aln: libalien_embed_cuda.so
 	$(ALIEN) --acr --lib-dir $(ALIEN_LIB_DIR) --file embed_serve.aln --link-exe alien-embed-serve --link-lib alien_embed_cuda --link-dir .
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file embed_vision.aln --link-exe alien-embed-vision --link-lib alien_embed_cuda --link-dir .
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file bench_text_stock.aln --link-exe alien-embed-text --link-lib alien_embed_cuda --link-dir .
+
+# The tokenizer, packer and image regressions alone, without the end-to-end test that
+# launches its binaries from ./build. CI runs this in a temporary HOST_BUILD.
+test-tok:
+	mkdir -p $(HOST_BUILD)
+	$(ALIEN) --lib --freestanding -O2 --caps ffi --verify-ir --lib-dir $(ALIEN_LIB_DIR) --out-obj $(HOST_BUILD)/ae_cuda_host_stub_fs.o --file tests/cuda_stubs/ae_cuda_host_stub_fs.aln
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -Wl,--version-script=ae_exports.map tests/cuda_stubs/ae_cuda_host_stub.c $(HOST_BUILD)/ae_cuda_host_stub_fs.o -o $(HOST_BUILD)/libalien_embed_cuda_stub.so
+	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file test_embed_aln.aln --link-exe $(HOST_BUILD)/test_embed_aln --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
+	LD_LIBRARY_PATH="$(HOST_BUILD):$$LD_LIBRARY_PATH" ./$(HOST_BUILD)/test_embed_aln
 
 test-host:
 	mkdir -p $(HOST_BUILD)

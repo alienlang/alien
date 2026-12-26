@@ -239,6 +239,12 @@
                             (equal (crypto/sha256-hex (cdr b)) (cadr hashes))) (cat "image parity: " (core/fixture-id (car xs))))
         (image-checks (cdr xs) (cddr hashes)))))
 
+  ;; One extra vocabulary entry, spelled in the GPT-2 byte alphabet the loader expects.
+  (def- vocab-entry ((s str) (id i64)) -> str
+    (match (pre/bytes-to-gpt2-unicode s)
+      ((r/Ok spelling) (cat (j/json-quote-str spelling) ":" (str id)))
+      ((r/Err e) (error e))))
+
   ;; Kills M06 (string merges), M13 (merge priority), M04/M10 (non-special added tokens), M03 (cleanup),
   ;; L4 (tokenizer_config.json added_tokens_decoder & special overrides), ignore_merges, digit split, DeepSeek vocab.
   (def- model-checks () -> bool
@@ -256,6 +262,16 @@
            (tok-im1 (tok/load-tokenizer (tokenizer-json-custom base-added "\"xy\":256" "[]" t) "{}" t))
            ;; Per-digit Qwen3 splitting: even with merge "8 4", "8472" must split each digit individually.
            (tok-dig (tok/load-tokenizer (tokenizer-json-custom base-added "\"84\":256" "[\"8 4\"]" nil) "{}" t))
+           ;; The HF regex has no tiktoken trailing-whitespace branch, so a newline keeps its
+           ;; own piece before trailing spaces. Vocab holds U+010A U+0120 U+0120 and two spaces.
+           (tok-ws (tok/load-tokenizer (tokenizer-json-custom base-added
+                     "\"\\u010a\\u0120\\u0120\":256,\"\\u0120\\u0120\":257" "[]" t) "{}" t))
+           ;; Qwen takes one number at a time across all of \p{N}. The vocab holds each numeral
+           ;; merged with the ASCII digit after it, so grouping them would change the IDs.
+           (num-a (cat (bytes-concat (list (bytes-byte 226) (bytes-byte 133) (bytes-byte 165))) "6"))
+           (num-b (cat (bytes-concat (list (bytes-byte 240) (bytes-byte 157) (bytes-byte 159) (bytes-byte 155))) "7"))
+           (tok-num (tok/load-tokenizer (tokenizer-json-custom base-added
+                      (cat (vocab-entry num-a 256) "," (vocab-entry num-b 257)) "[]" t) "{}" t))
            ;; DeepSeek-style verbatim non-GPT2-alphabet added token (contains ASCII space 32) duplicated in model.vocab.
            (ds-added (cat base-added "," (markers-json 266 '("<|im start|>") t)))
            (tok-ds (tok/load-tokenizer (tokenizer-json-custom ds-added "\"<|im start|>\":266" "[]" nil) "{}" t))
@@ -283,6 +299,11 @@
       (require-check (equal (unpack-u32s (tok/prompt-ids tok-im0 "xy") 0 nil) '(120 121)) "ignore_merges false")
       (require-check (equal (unpack-u32s (tok/prompt-ids tok-im1 "xy") 0 nil) '(256)) "ignore_merges true")
       (require-check (equal (unpack-u32s (tok/prompt-ids tok-dig "8472") 0 nil) '(56 52 55 50)) "qwen3 per-digit split")
+      (require-check (equal (unpack-u32s (tok/prompt-ids tok-ws "ABC\n  ") 0 nil) '(65 66 67 10 257))
+        "qwen3 HF newline branch ends before trailing spaces")
+      (require-check (and (equal (unpack-u32s (tok/prompt-ids tok-num num-a) 0 nil) '(226 133 165 54))
+                          (equal (unpack-u32s (tok/prompt-ids tok-num num-b) 0 nil) '(240 157 159 155 55)))
+        "qwen3 one number per piece across Unicode")
       (require-check (fx= (tok/marker-id tok-ds "<|im start|>") 266) "deepseek verbatim non-GPT2 added token in vocab")
       ;; Opus L4: config-only <|image_pad|> and special overrides.
       (require-check (fx= (tok/marker-id tok-q2 "<|image_pad|>") 264) "L4 config-only <|image_pad|> marker")

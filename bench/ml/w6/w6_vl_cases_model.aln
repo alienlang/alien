@@ -158,7 +158,7 @@
              (raw (match (pre/gpt2-unicode-to-bytes s) ((r/Ok b) b) ((r/Err _) s))))
         (decode-added-table spellings (cdr ks) (put out id raw)))))
 
-  ;; The Qwen3-VL JSON splitter is cl100k with one number per piece. NFC is inert on these ASCII prompts.
+  ;; The Qwen3-VL JSON splitter is the Hugging Face regex, with one number per piece. NFC is inert on these ASCII prompts.
   (def- split-pattern () -> str
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
 
@@ -215,10 +215,8 @@
     (let ((id (get-or (tokenizer-names tok) s -1)))
       (if (fx>= id 0) id (error (cat "missing tokenizer marker: " s)))))
 
-  ;; All ordinary prompt text is ASCII; Qwen3 splits each digit separately.
-  (def- next-piece ((s str) (i i64) (n i64)) -> i64
-    (let ((c (byte s i)))
-      (if (and (fx>= c 48) (fx<= c 57)) (fx+ i 1) (pre/next-piece (pre/Cl100k) s i n))))
+  ;; Qwen3 takes one number at a time across all of \p{N}, which the shared splitter handles.
+  (def- next-piece ((s str) (i i64) (n i64)) -> i64 (pre/hf-next-piece s i n 1))
 
   ;; Encodes a piece without copying its source into a temporary string.
   (def- piece-ids ((base b/BpeModel) (s str) (i i64) (end i64)) -> str

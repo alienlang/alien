@@ -389,6 +389,43 @@
              ((res/Ok ids) (assert-eq "max-len-5-len" (i32-vec-len ids) 4))))))
       0))
 
+  ;; The Qwen regex ends its newline branch at the last newline, where tiktoken cl100k keeps
+  ;; trailing whitespace in one piece. With ranks 256 = "\n  " and 257 = "  ", the old Cl100k
+  ;; fallback gave [65 66 67 256] here; the checkpoint gives the newline its own piece.
+  (def- test-tok-hf-whitespace ((tik-path str)) -> i64 (!io !fs-ro !fs-rw !ffi)
+    (let ((path (cat tik-path ".ws")))
+      (write-file path (cat (build-single-byte-lines 0 (strbuf-new 4096))
+                            (b64/base64-encode "\n  ") " 256\n"
+                            (b64/base64-encode "  ") " 257\n"
+                            (b64/base64-encode (cat (bytes3 226 133 165) "6")) " 258\n"
+                            (b64/base64-encode (cat (bytes4 240 157 159 155) "7")) " 259\n"))
+      (match (etok/qwen-tok-load path 999)
+        ((res/Err e) (error (cat "tok load failed: " e)))
+        ((res/Ok tok)
+         (match (etok/qwen-tok-encode tok "ABC\n  ")
+           ((res/Err e) (error e))
+           ((res/Ok ids)
+            (progn
+              (assert-eq "hf-ws-len" (i32-vec-len ids) 5)
+              (assert-eq "hf-ws-0" (i32-vec-ref ids 0) 65)
+              (assert-eq "hf-ws-1" (i32-vec-ref ids 1) 66)
+              (assert-eq "hf-ws-2" (i32-vec-ref ids 2) 67)
+              (assert-eq "hf-ws-3" (i32-vec-ref ids 3) 10)
+              (assert-eq "hf-ws-4" (i32-vec-ref ids 4) 257))))
+         ;; One number per piece across all of \p{N}: ranks 258 and 259 hold each numeral
+         ;; merged with the ASCII digit after it, so grouping would change these IDs.
+         (match (etok/qwen-tok-encode tok (cat (bytes3 226 133 165) "6"))
+           ((res/Err e) (error e))
+           ((res/Ok ids)
+            (progn (assert-eq "hf-num-a-len" (i32-vec-len ids) 4)
+                   (assert-eq "hf-num-a-last" (i32-vec-ref ids 3) 54))))
+         (match (etok/qwen-tok-encode tok (cat (bytes4 240 157 159 155) "7"))
+           ((res/Err e) (error e))
+           ((res/Ok ids)
+            (progn (assert-eq "hf-num-b-len" (i32-vec-len ids) 5)
+                   (assert-eq "hf-num-b-last" (i32-vec-ref ids 4) 55))))))
+      0))
+
   ;; Assert that decode-image-rgb-resized failed with the expected dimension-bounds error.
   (def- assert-dim-err ((label str) (r (res/Result eimg/DecodedRgb str))) -> i64 !io
     (match r
@@ -469,10 +506,12 @@
                           (progn
                             (test-packer-long)
                             (test-tok-edges tik-path)
+                            (test-tok-hf-whitespace tik-path)
                             (test-decode-cp-bounds tik-path)
                             (test-img-dims)
                             0)))))
       (c-unlink tik-path)
+      (c-unlink (cat tik-path ".ws"))
       (if (and (vecp res) (eq (at res 0) 'ok))
         (progn (print "ALL EMBED_ALN REGRESSION TESTS PASSED!") 0)
         (error (str (at res 1))))))

@@ -206,7 +206,7 @@
     "first() { while IFS=: read -r n s _ || test -n \"$n\"; do if test \"$n\" = \"$2\"; then echo \"$s\"; return; fi; done <\"$1\"; return 1; }; "
     "u=$(id -un); su=$(first /etc/subuid \"$u\"); sg=$(first /etc/subgid \"$u\"); "
     "coproc P { exec unshare --user --mount --pid --fork --kill-child bash -ec "
-    "'echo ready; read -r go; test \"$go\" = go; mount -t proc -o hidepid=2 proc /proc; echo mounted'; }; "
+    "'echo ready; read -r go; test \"$go\" = go; mount -t proc -o hidepid=2 proc /proc; setpriv --reuid=1 --regid=1 --clear-groups true; echo mounted'; }; "
     "p=$P_PID; exec 3<&\"${P[0]}\"- 4>&\"${P[1]}\"-; "
     "trap 'exec 4>&-; while read -r -t 10 l <&3; do :; done; kill -s KILL \"$p\" 2>/dev/null || :; wait \"$p\" 2>/dev/null || :' EXIT; "
     "read -r -t 10 l <&3; "
