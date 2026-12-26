@@ -3,6 +3,8 @@
 ;;; Verifies C-host init/call/reentrant-trap-unwind/transient-first-pthread-detach/TLS-destructor/fork-quiescence/
 ;;; shutdown under ASan+UBSan and Valgrind, plus x86-64 & AArch64 --emit-lib-rt --rt-from ABI link gating.
 
+(import elf :as elf)
+(import result :as res)
 (import otel_test_kit :only (has-sub-p run-cmd check))
 
 (def- which-path ((prog str)) -> str !exec
@@ -229,6 +231,544 @@
       (let ((e (string-find out "\n\n" p)))
         (if (fx< e 0) (sub out p (len out)) (sub out p e))))))
 
+;; Scan `syms[i..)` for a unique symbol named `name`, returning nil if absent or duplicated.
+(def- elf-find-sym-loop ((syms (vec elf/ElfSym)) (name str) (i i64)
+                         (found (? elf/ElfSym))) -> (? elf/ElfSym)
+  (if (fx>= i (len syms)) found
+    (let ((s (at syms i)))
+      (if (equal (elf/elfsym-name s) name)
+        (if (null found) (elf-find-sym-loop syms name (fx+ i 1) s) nil)
+        (elf-find-sym-loop syms name (fx+ i 1) found)))))
+
+;; Return the unique ELF symbol named `name` in `syms`, or nil if absent or ambiguous.
+(def- elf-find-sym ((syms (vec elf/ElfSym)) (name str)) -> (? elf/ElfSym)
+  (elf-find-sym-loop syms name 0 nil))
+
+;; Convert a non-negative `int` ELF symbol offset to `i64`, or -1 when negative/non-fixnum.
+(def- sym-off-i64 ((x int)) -> i64
+  (if (fixnump x) (if (fx< x 0) -1 x) -1))
+
+;; Decode AArch64 `B imm26` at `pc`, returning the target offset or -1 if not unconditional B.
+(def- a64-b-target ((pc i64) (insn i64)) -> i64
+  (if (not (fx= (fxshr insn 26) 5)) -1
+    (let* ((imm26 (fxand insn 67108863))
+           (s26 (if (fx>= imm26 33554432) (fx- imm26 67108864) imm26)))
+      (fx+ pc (fx* s26 4)))))
+
+;; Byte width patched by an AArch64 ELF64 relocation type, or -1 (fail closed) if unknown.
+(def- a64-reloc-width ((rt i64)) -> i64
+  (cond
+    ((or (fx= rt 0) (fx= rt 256)) 0)
+    ((or (fx= rt 259) (fx= rt 262)) 2)
+    ((or (fx= rt 258) (fx= rt 261)
+         (and (fx>= rt 263) (fx<= rt 280))
+         (and (fx>= rt 282) (fx<= rt 293))
+         (and (fx>= rt 299) (fx<= rt 306))
+         (and (fx>= rt 308) (fx<= rt 313))
+         (and (fx>= rt 512) (fx<= rt 573)))
+     4)
+    ((or (fx= rt 257) (fx= rt 260) (fx= rt 307) (fx= rt 580) (fx= rt 581)
+         (and (fx>= rt 1025) (fx<= rt 1030))
+         (fx= rt 1032) (fx= rt 1041) (fx= rt 1042) (fx= rt 1044))
+     8)
+    ((or (fx= rt 1031) (fx= rt 1043)) 16)
+    (t -1)))
+
+;; True when any relocation entry in `[pos, end)` (stride `ent`) has unknown width, is OOB or
+;; partial-OOB (`>= tlen` or `roff + w > tlen`), or overlaps thunk `[v1, v1+4)`.
+(def- rela-span-overlaps-p ((raw str) (pos i64) (end i64) (ent i64)
+                            (v1 i64) (tlen i64)) -> bool
+  (if (fx>= pos end) nil
+    (let* ((roff (bytes-u64-at raw pos))
+           (w (a64-reloc-width (bytes-u32-at raw (fx+ pos 8)))))
+      (if (or (fx< w 0)
+              (>= roff tlen)
+              (> (+ roff w) tlen)
+              (and (fx> w 0) (> (+ roff w) v1) (< roff (fx+ v1 4))))
+        t
+        (rela-span-overlaps-p raw (fx+ pos ent) end ent v1 tlen)))))
+
+;; True when section `sh` is `SHT_RELA`/`SHT_REL`/`SHT_CREL` targeting `.text` (`shx`).
+(def- reloc-sec-targets-text-p ((sh elf/ElfShdr) (shx i64)) -> bool
+  (let ((typ (elf/elfshdr-type sh))
+        (inf (elf/elfshdr-info sh))
+        (nm (elf/elfshdr-name sh)))
+    (and (or (fx= typ 4) (fx= typ 9) (fx= typ 1073741844))
+         (or (fx= inf shx)
+             (and (fx= inf 0)
+                  (or (equal nm ".rela.text") (equal nm ".rel.text")
+                      (equal nm ".crel.text")))))))
+
+;; True when any relocation targeting `.text` (`shx`, length `tlen`) is `SHT_CREL`,
+;; compressed, malformed, out-of-bounds, or overlaps thunk `[v1, v1+4)`.
+(def- text-reloc-overlaps-p ((raw str) (shdrs (vec elf/ElfShdr))
+                             (shx i64) (v1 i64) (tlen i64) (i i64)) -> bool
+  (if (fx>= i (len shdrs)) nil
+    (let ((sh (at shdrs i)))
+      (if (not (reloc-sec-targets-text-p sh shx))
+        (text-reloc-overlaps-p raw shdrs shx v1 tlen (fx+ i 1))
+        (let* ((typ (elf/elfshdr-type sh))
+               (off (elf/elfshdr-offset sh))
+               (sz (sym-off-i64 (elf/elfshdr-size sh)))
+               (ent (elf/elfshdr-entsize sh))
+               (exp-ent (if (fx= typ 4) 24 16)))
+          (cond
+            ((fx= typ 1073741844) t)
+            ((elf/elf-section-compressed-p sh) t)
+            ((fx= sz 0) (text-reloc-overlaps-p raw shdrs shx v1 tlen (fx+ i 1)))
+            ((or (fx< sz 0) (not (fx= ent exp-ent)) (fx< off 0)
+                 (fx> sz (fx- (len raw) off))
+                 (not (fx= (fxmod sz ent) 0))) t)
+            ((rela-span-overlaps-p raw off (fx+ off sz) ent v1 tlen) t)
+            (t (text-reloc-overlaps-p raw shdrs shx v1 tlen (fx+ i 1)))))))))
+
+;; True when `shdrs` has exactly one `SHT_SYMTAB` section and neither it nor its linked
+;; string table carries `SHF_COMPRESSED`.
+(def- symtab-shdrs-ok-p ((shdrs (vec elf/ElfShdr)) (i i64) (cnt i64)) -> bool
+  (if (fx>= i (len shdrs)) (fx= cnt 1)
+    (let ((sh (at shdrs i)))
+      (if (not (fx= (elf/elfshdr-type sh) 2))
+        (symtab-shdrs-ok-p shdrs (fx+ i 1) cnt)
+        (let ((lnk (elf/elfshdr-link sh)))
+          (if (or (elf/elf-section-compressed-p sh)
+                  (and (fx>= lnk 0) (fx< lnk (len shdrs))
+                       (elf/elf-section-compressed-p (at shdrs lnk))))
+            nil
+            (symtab-shdrs-ok-p shdrs (fx+ i 1) (fx+ cnt 1))))))))
+
+;; Verify directly from ELF64 AArch64 `ET_REL` bytes that unique global 4-byte `STT_FUNC`
+;; thunk `sym` in executable `.text` is an un-relocated `B imm26` to unique `target`.
+(def- elf-a64-branch-bytes-p ((raw str) (sym str) (target str)) -> bool
+  (match (elf/elf-parse raw)
+    ((res/Err _) nil)
+    ((res/Ok ef)
+      (let ((eh (elf/elffile-ehdr ef)))
+        (if (not (and (fx= (elf/elfehdr-class eh) 2)
+                      (fx= (elf/elfehdr-data eh) 1)
+                      (fx= (elf/elfehdr-type eh) 1)
+                      (fx= (elf/elfehdr-machine eh) 183)))
+          nil
+          (match (elf/elf-section-by-name ef ".text")
+            ((res/None) nil)
+            ((res/Some sh)
+              (if (or (not (fx= (elf/elfshdr-type sh) 1))
+                      (not (= (mod (/ (elf/elfshdr-flags sh) 4) 2) 1))
+                      (elf/elf-section-compressed-p sh))
+                nil
+                (match (elf/elf-section-bytes raw ef ".text")
+                  ((res/None) nil)
+                  ((res/Some tb)
+                    (let* ((shx (elf/elfshdr-index sh))
+                           (shdrs (elf/elffile-shdrs ef))
+                           (syms (elf/elffile-symtab ef))
+                           (s1 (elf-find-sym syms sym))
+                           (s2 (elf-find-sym syms target)))
+                      (if (or (not (symtab-shdrs-ok-p shdrs 0 0))
+                              (null s1) (null s2) (fx< (len tb) 4))
+                        nil
+                        (let ((v1 (sym-off-i64 (elf/elfsym-value s1)))
+                              (v2 (sym-off-i64 (elf/elfsym-value s2)))
+                              (tlen (len tb))
+                              (lim (fx- (len tb) 4)))
+                          (cond
+                            ((not (and (not (elf/elfsym-special-shndx s1))
+                                       (not (elf/elfsym-special-shndx s2))
+                                       (fx= (elf/elfsym-shndx s1) shx)
+                                       (fx= (elf/elfsym-shndx s2) shx)
+                                       (fx= (elf/elfsym-bind s1) 1)
+                                       (fx= (elf/elfsym-type s1) 2)
+                                       (fx= (elf/elfsym-type s2) 2)
+                                       (= (elf/elfsym-size s1) 4)
+                                       (fx>= v1 0) (fx<= v1 lim)
+                                       (fx>= v2 0) (fx<= v2 lim)
+                                       (fx= (fxand v1 3) 0)
+                                       (fx= (fxand v2 3) 0)
+                                       (not (fx= v1 v2))))
+                             nil)
+                            ((text-reloc-overlaps-p raw shdrs shx v1 tlen 0) nil)
+                            (t (fx= (a64-b-target v1 (bytes-u32-at tb v1)) v2))))))))))))))))
+
+;; Read `obj` and verify via `elf-a64-branch-bytes-p` (works without cross-arch objdump).
+(def- elf-a64-branch-to-p ((obj str) (sym str) (target str)) -> bool !fs
+  (elf-a64-branch-bytes-p (read-file obj) sym target))
+
+;; Push `n` zero bytes onto `sb`.
+(def- sb-push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (sb-push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
+
+;; Push a 16-bit integer onto `sb` in LE (`be=nil`) or BE (`be=t`) byte order.
+(def- sb-u16! ((sb !strbuf) (v i64) (be bool)) -> !strbuf
+  (if (not be) (strbuf-push-u16! sb v)
+    (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255))))
+
+;; Push a 32-bit integer onto `sb` in LE (`be=nil`) or BE (`be=t`) byte order.
+(def- sb-u32! ((sb !strbuf) (v i64) (be bool)) -> !strbuf
+  (if (not be) (strbuf-push-u32! sb v)
+    (sb-u16! (sb-u16! sb (fxshr v 16) t) (fxand v 65535) t)))
+
+;; Push a 64-bit integer onto `sb` in LE (`be=nil`) or BE (`be=t`) byte order.
+(def- sb-u64! ((sb !strbuf) (v int) (be bool)) -> !strbuf
+  (if (not be) (strbuf-push-u64! sb v)
+    (let ((hi (sym-off-i64 (/ v 4294967296)))
+          (lo (sym-off-i64 (mod v 4294967296))))
+      (sb-u32! (sb-u32! sb hi t) lo t))))
+
+;; Push one 64-byte ELF64 section header onto `sb`.
+(def- sb-push-shdr ((sb !strbuf) (nm i64) (typ i64) (flg int) (off i64) (sz i64)
+                    (lnk i64) (inf i64) (aln i64) (ent i64) (be bool)) -> !strbuf
+  (let* (((s1 !strbuf) (sb-u64! (sb-u32! (sb-u32! sb nm be) typ be) flg be))
+         ((s2 !strbuf) (sb-u64! (sb-u64! (sb-u64! s1 0 be) off be) sz be))
+         ((s3 !strbuf) (sb-u32! (sb-u32! s2 lnk be) inf be)))
+    (sb-u64! (sb-u64! s3 aln be) ent be)))
+
+;; Push one 24-byte ELF64 symbol table entry onto `sb`.
+(def- sb-push-sym ((sb !strbuf) (nm i64) (inf i64) (shx i64) (val int)
+                   (sz i64) (be bool)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (sb-u32! sb nm be) inf) 0))
+         ((s2 !strbuf) (sb-u16! s1 shx be)))
+    (sb-u64! (sb-u64! s2 val be) sz be)))
+
+;; Push a list of `(r_offset . r_type)` ELF64 relocation entries onto `sb`.
+(def- sb-push-relocs ((sb !strbuf) (rels (list (pair int i64)))
+                      (rt i64) (be bool)) -> !strbuf
+  (if (null rels) sb
+    (let* ((e (car rels))
+           ((s1 !strbuf)
+            (sb-u64! (sb-u64! sb (car e) be) (+ (cdr e) 4294967296) be))
+           ((s2 !strbuf) (if (fx= rt 4) (sb-u64! s1 4 be) s1)))
+      (sb-push-relocs s2 (cdr rels) rt be))))
+
+;; Build a 16-byte `.text` buffer containing LE 32-bit `insn` at byte `pos`.
+(def- synth-text-at ((pos i64) (insn i64)) -> str
+  (strbuf-to-str
+    (sb-push-zeros (strbuf-push-u32! (sb-push-zeros (strbuf-new 16) pos) insn)
+      (fx- 12 pos))))
+
+;; Parameters for synthesizing minimal ELF64 AArch64 objects to test decoder guards.
+(struct SynthElfCfg
+  (e-data i64)
+  (e-type i64)
+  (e-mach i64)
+  (text-typ i64)
+  (text-flg int)
+  (text str)
+  (v1 int)
+  (v2 int)
+  (s1-info i64)
+  (s2-info i64)
+  (s1-shx i64)
+  (s2-shx i64)
+  (s1-sz i64)
+  (dup-sym i64)
+  (sym-flg i64)
+  (rel-typ i64)
+  (rel-flg i64)
+  (rel-nm i64)
+  (rel-inf i64)
+  (rels (list (pair int i64)))
+  (rels2 (list (pair int i64))))
+
+;; Build a valid baseline synthetic ELF64 AArch64 relocatable object (`thk` @4 -> `tgt` @12).
+(def- synth-a64-base () -> SynthElfCfg
+  (make-synthelfcfg 1 1 183 1 6 (synth-text-at 4 335544322)
+    4 12 18 2 1 1 4 0 0 4 0 33 1 nil nil))
+
+;; Build a synthetic config overriding only relocation section type/flags/name/info/entries.
+(def- synth-with-rels ((typ i64) (flg i64) (nm i64) (inf i64)
+                       (rels (list (pair int i64)))) -> SynthElfCfg
+  (make-synthelfcfg 1 1 183 1 6 (synth-text-at 4 335544322)
+    4 12 18 2 1 1 4 0 0 typ flg nm inf rels nil))
+
+;; Build a synthetic config with two `.rela.text` sections (`rels` then `rels2`).
+(def- synth-with-rels2 ((rels (list (pair int i64)))
+                        (rels2 (list (pair int i64)))) -> SynthElfCfg
+  (make-synthelfcfg 1 1 183 1 6 (synth-text-at 4 335544322)
+    4 12 18 2 1 1 4 0 0 4 0 33 1 rels rels2))
+
+;; Build a synthetic config with thunk at 12 (`B -12` -> `tgt` @0) and relocation `typ`/`rels`.
+(def- synth-t12 ((typ i64) (rels (list (pair int i64)))) -> SynthElfCfg
+  (make-synthelfcfg 1 1 183 1 6 (synth-text-at 12 402653181)
+    12 0 18 2 1 1 4 0 0 typ 0 33 1 rels nil))
+
+;; Push the 64-byte ELF64 file header for synthetic config `c` onto `sb`.
+(def- sb-push-ehdr ((sb !strbuf) (c SynthElfCfg) (shoff i64) (shnum i64)) -> !strbuf
+  (let* ((ed (synthelfcfg-e-data c))
+         (be (fx= ed 2))
+         ((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb 127) "ELF"))
+         ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s1 2) ed) 1))
+         ((s3 !strbuf) (sb-u16! (sb-push-zeros s2 9) (synthelfcfg-e-type c) be))
+         ((s4 !strbuf) (sb-u32! (sb-u16! s3 (synthelfcfg-e-mach c) be) 1 be))
+         ((s5 !strbuf) (sb-u64! (sb-u64! (sb-u64! s4 0 be) 0 be) shoff be))
+         ((s6 !strbuf)
+          (sb-u16! (sb-u16! (sb-u16! (sb-u32! s5 0 be) 64 be) 0 be) 0 be)))
+    (sb-u16! (sb-u16! (sb-u16! s6 64 be) shnum be) 4 be)))
+
+;; Push a NUL byte followed by ASCII string `s` onto `sb`.
+(def- sb-push-nul-str ((sb !strbuf) (s str)) -> !strbuf
+  (strbuf-push-str! (strbuf-push-byte! sb 0) s))
+
+;; Serialize `c` into a complete ELF64 LE or BE byte image in memory.
+(def- emit-synth-a64-elf ((c SynthElfCfg)) -> str
+  (let* ((be (fx= (synthelfcfg-e-data c) 2))
+         (rt (synthelfcfg-rel-typ c))
+         (rent (cond ((fx= rt 4) 24) ((fx= rt 9) 16) (t 0)))
+         (rstride (if (fx= rt 4) 24 16))
+         (dup (synthelfcfg-dup-sym c))
+         (in-dup (or (fx= dup 1) (fx= dup 2)))
+         (has-sym2 (fx= dup 3))
+         (sym-sz (if in-dup 96 72))
+         (str-off (fx+ 80 sym-sz))
+         (shstr-off (fx+ str-off 16))
+         (rel-off0 (fx+ shstr-off 72))
+         (rels (synthelfcfg-rels c))
+         (rsz (fx* (len rels) rstride))
+         (rels2 (synthelfcfg-rels2 c))
+         (has-rel2 (not (null rels2)))
+         (extra-off (fx+ rel-off0 rsz))
+         (extra-sz (cond (has-sym2 48) (has-rel2 (fx* (len rels2) 24)) (t 0)))
+         (shoff (fx+ extra-off extra-sz))
+         (shnum (if (or has-sym2 has-rel2) 7 6))
+         (sym-f (if (fx= (synthelfcfg-sym-flg c) 2048) 2048 0))
+         (str-f (if (fx= (synthelfcfg-sym-flg c) 4096) 2048 0))
+         ((s0 !strbuf) (sb-push-ehdr (strbuf-new (fx+ shoff (fx* shnum 64))) c shoff shnum))
+         ((s1 !strbuf) (sb-push-zeros (strbuf-push-str! s0 (synthelfcfg-text c)) 24))
+         ((s2 !strbuf) (sb-push-sym s1 1 (synthelfcfg-s2-info c) (synthelfcfg-s2-shx c)
+                         (synthelfcfg-v2 c) 4 be))
+         ((s3 !strbuf) (sb-push-sym s2 5 (synthelfcfg-s1-info c) (synthelfcfg-s1-shx c)
+                         (synthelfcfg-v1 c) (synthelfcfg-s1-sz c) be))
+         ((s3b !strbuf)
+          (if (not in-dup) s3 (sb-push-sym s3 (if (fx= dup 1) 5 1) 18 1 8 4 be)))
+         ((s4 !strbuf) (sb-push-zeros (sb-push-nul-str (sb-push-nul-str s3b "tgt") "thk") 8))
+         ((s5 !strbuf) (sb-push-nul-str (sb-push-nul-str (sb-push-nul-str s4 ".text")
+                                          ".symtab") ".strtab"))
+         ((s6 !strbuf)
+          (sb-push-zeros
+            (sb-push-nul-str
+              (sb-push-nul-str (sb-push-nul-str (sb-push-nul-str s5 ".shstrtab") ".rela.text")
+                ".rel.text")
+              ".crel.text")
+            8))
+         ((s7 !strbuf) (sb-push-relocs s6 rels rt be))
+         ((s7b !strbuf)
+          (cond
+            (has-sym2 (sb-push-sym (sb-push-zeros s7 24) 5 18 1 8 4 be))
+            (has-rel2 (sb-push-relocs s7 rels2 4 be))
+            (t s7)))
+         ((s8 !strbuf) (sb-push-shdr (sb-push-zeros s7b 64) 1 (synthelfcfg-text-typ c)
+                         (synthelfcfg-text-flg c) 64 16 0 0 4 0 be))
+         ((s9 !strbuf) (sb-push-shdr s8 7 2 sym-f 80 sym-sz 3 2 8 24 be))
+         ((sa !strbuf)
+          (sb-push-shdr (sb-push-shdr s9 15 3 str-f str-off 16 0 0 1 0 be)
+            23 3 0 shstr-off 72 0 0 1 0 be))
+         ((sb !strbuf) (sb-push-shdr sa (synthelfcfg-rel-nm c) rt (synthelfcfg-rel-flg c)
+                         rel-off0 rsz 2 (synthelfcfg-rel-inf c) 8 rent be))
+         ((sc !strbuf)
+          (cond
+            (has-sym2 (sb-push-shdr sb 7 2 0 extra-off 48 3 1 8 24 be))
+            (has-rel2 (sb-push-shdr sb 33 4 0 extra-off extra-sz 2 1 8 24 be))
+            (t sb))))
+    (strbuf-to-str sc)))
+
+;; Helper: check `elf-a64-branch-bytes-p` on synthetic config `c` for `"thk"` -> `"tgt"`.
+(def- synth-ok-p ((c SynthElfCfg)) -> bool
+  (elf-a64-branch-bytes-p (emit-synth-a64-elf c) "thk" "tgt"))
+
+;; Verify negative relocation width guards: 2B/4B/8B/16B overlaps, fail-closed COPY/unknown,
+;; and both `SHT_RELA` and `SHT_REL` encodings.
+(def- a64-elf-reloc-width-guards-ok-p () -> bool
+  (and (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 4 282)))))
+       (not (synth-ok-p (synth-with-rels 4 0 0 1 (list (cons 4 282)))))
+       (not (synth-ok-p (synth-with-rels 9 0 33 1 (list (cons 4 282)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 1 282)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 3 282)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 7 282)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 3 259)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 3 262)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 0 (list (cons 4 282)))))
+       (not (synth-ok-p (synth-with-rels 9 0 44 0 (list (cons 4 282)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 257)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 260)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 307)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 580)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 581)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1025)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1026)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1027)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1028)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1029)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1030)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1032)))))
+       (not (synth-ok-p (synth-with-rels 9 0 33 1 (list (cons 0 1032)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1041)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1042)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1044)))))
+       (not (synth-ok-p (synth-with-rels 9 0 33 1 (list (cons 0 257)))))
+       (not (synth-ok-p (synth-t12 4 (list (cons 0 1031)))))
+       (not (synth-ok-p (synth-t12 9 (list (cons 0 1031)))))
+       (not (synth-ok-p (synth-t12 4 (list (cons 0 1043)))))
+       (not (synth-ok-p (synth-t12 9 (list (cons 0 1043)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 1024)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 9999)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 281)))))
+       (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 574)))))))
+
+;; Verify negative relocation section/bounds guards: SHF_COMPRESSED, SHT_CREL, partial-OOB,
+;; BigInt OOB, 2nd `.rela.text` overlap, and direct local `entsize` validation.
+(def- a64-elf-reloc-sec-guards-ok-p () -> bool
+  (let ((z48 (strbuf-to-str (sb-push-zeros (strbuf-new 48) 48))))
+    (and (not (synth-ok-p (synth-with-rels 4 2048 33 1 nil)))
+         (not (synth-ok-p (synth-with-rels 4 2048 33 1 (list (cons 0 283)))))
+         (not (synth-ok-p (synth-with-rels 9 2048 44 1 nil)))
+         (not (synth-ok-p (synth-with-rels 1073741844 0 54 1 nil)))
+         (not (synth-ok-p (synth-with-rels 1073741844 0 54 1 (list (cons 0 283)))))
+         (not (synth-ok-p (synth-with-rels 1073741844 0 54 0 nil)))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 16 283)))))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 16 0)))))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 16 256)))))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 12 257)))))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 14 283)))))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 15 259)))))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1
+                            (list (cons 1152921504606846976 283)))))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1
+                            (list (cons 9223372036854775808 283)))))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1
+                            (list (cons 18446744073709551615 283)))))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1
+                            (list (cons 0 283) (cons 4 282)))))
+         (not (synth-ok-p (synth-with-rels 4 0 33 1
+                            (list (cons 0 283) (cons 16 283)))))
+         (not (synth-ok-p (synth-with-rels2 (list (cons 0 283)) (list (cons 4 282)))))
+         (not (synth-ok-p (synth-with-rels2 nil (list (cons 4 282)))))
+         (not (text-reloc-overlaps-p z48
+                (vec (elf/make-elfshdr 5 33 ".rela.text" 4 0 0 0 24 2 1 8 24)) 1 4 16 0))
+         (not (text-reloc-overlaps-p z48
+                (vec (elf/make-elfshdr 5 44 ".rel.text" 9 0 0 0 16 2 1 8 16)) 1 4 16 0))
+         (text-reloc-overlaps-p z48
+           (vec (elf/make-elfshdr 5 33 ".rela.text" 4 0 0 0 16 2 1 8 16)) 1 4 16 0)
+         (text-reloc-overlaps-p z48
+           (vec (elf/make-elfshdr 5 44 ".rel.text" 9 0 0 0 24 2 1 8 24)) 1 4 16 0)
+         (text-reloc-overlaps-p z48
+           (vec (elf/make-elfshdr 5 33 ".rela.text" 4 0 0 0 8 2 1 8 8)) 1 4 16 0))))
+
+;; Verify negative bounds, ELF header, `.text` type/flags, and `.symtab` guards.
+(def- a64-elf-hdr-sym-guards-ok-p ((t4 str)) -> bool
+  (and (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 (synth-text-at 4 335544323)
+                          4 16 18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 (synth-text-at 1 335544322)
+                          1 9 18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 (synth-text-at 2 335544322)
+                          2 10 18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 1152921504606846974 12
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 1152921504606846972 12
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 1152921504606846980 12
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 1152921504606846980
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 2 1 183 1 6 t4 4 12
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 2 183 1 6 t4 4 12
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 62 1 6 t4 4 12
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 14 6 t4 4 12
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 2 t4 4 12
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 1152921504606846978 t4 4 12
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 2054 t4 4 12
+                          18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 (synth-text-at 4 335544320)
+                          4 4 18 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          16 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 1 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          2 2 1 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 2 1 1 8 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 2 2 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 2 1 2 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 2 65521 1 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 2 1 65521 4 0 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 2 1 1 4 1 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 2 1 1 4 2 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 2 1 1 4 3 0 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 2 1 1 4 0 2048 4 0 33 1 nil nil)))
+       (not (synth-ok-p (make-synthelfcfg 1 1 183 1 6 t4 4 12
+                          18 2 1 1 4 0 4096 4 0 33 1 nil nil)))))
+
+;; Positive and negative synthetic regression suite for `elf-a64-branch-bytes-p` guards.
+(def- test-a64-elf-decoder-guards ((fails i64)) -> i64 !io
+  (let* ((b (synth-a64-base))
+         (t4 (synthelfcfg-text b))
+         (ok-pos
+           (and (synth-ok-p b)
+                (synth-ok-p (make-synthelfcfg 1 1 183 1 1152921504606846982 t4 4 12
+                              18 2 1 1 4 0 0 4 0 33 1 nil nil))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 4 0))))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 5 0))))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 4 256))))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 2 259))))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 2 262))))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 283))))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 8 283))))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 8 257))))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 8 580))))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 8 1032))))
+                (synth-ok-p (synth-with-rels 4 0 33 1 (list (cons 0 283) (cons 8 283))))
+                (synth-ok-p (synth-with-rels2 (list (cons 0 283)) (list (cons 8 283))))
+                (synth-ok-p (synth-with-rels 9 0 33 1 (list (cons 0 283))))
+                (synth-ok-p (synth-with-rels 4 0 0 2 (list (cons 4 282))))
+                (synth-ok-p (synth-with-rels 1073741844 0 0 2 nil))
+                (synth-ok-p (synth-t12 4 (list (cons 0 257))))))
+         (ok-reloc-w (a64-elf-reloc-width-guards-ok-p))
+         (ok-reloc-s (a64-elf-reloc-sec-guards-ok-p))
+         (ok-hdr-sym (a64-elf-hdr-sym-guards-ok-p t4)))
+    (check "lib-a64-elf-thunk-decoder-guards"
+      (and ok-pos ok-reloc-w ok-reloc-s ok-hdr-sym)
+      (cat "pos=" (str ok-pos) " rw=" (str ok-reloc-w)
+        " rs=" (str ok-reloc-s) " hdr=" (str ok-hdr-sym))
+      fails)))
+
+;; Locate an objdump capable of disassembling AArch64 objects, or "" when none is installed.
+(def- find-a64-objdump () -> str (!io !exec)
+  (let ((o1 (which-path "aarch64-linux-gnu-objdump")))
+    (if (fx> (len o1) 0) o1
+      (let ((o2 (which-path "llvm-objdump")))
+        (if (and (fx> (len o2) 0)
+                 (let ((vr (run-cmd (list o2 "--version"))))
+                   (and (fx= (nth 0 vr) 0)
+                        (or (has-sub-p (nth 1 vr) "aarch64")
+                            (has-sub-p (nth 1 vr) "AArch64")))))
+          o2
+          (let ((o3 (which-path "objdump")))
+            (if (and (fx> (len o3) 0)
+                     (let ((ir (run-cmd (list o3 "-i"))))
+                       (and (fx= (nth 0 ir) 0) (has-sub-p (nth 1 ir) "aarch64"))))
+              o3 "")))))))
+
+;; Verify AArch64 thunk `sym` -> `target` via ELF64 decoding and (when available) objdump.
+(def- a64-fork-thunk-ok-p ((obj str) (sym str) (target str)) -> bool (!io !fs !exec)
+  (if (not (elf-a64-branch-to-p obj sym target)) nil
+    (let ((od (find-a64-objdump)))
+      (if (fx= (len od) 0) t
+        (let* ((da (run-cmd (list od "-d" obj)))
+               (fn (if (fx= (nth 0 da) 0) (fn-disasm-slice (nth 1 da) sym) "")))
+          (has-sub-p fn (cat "<" target ">")))))))
+
 ;; Verify Win64 C-ABI nonvolatile register + GetLastError preservation on `<sym>` in a COFF `.obj`.
 (def- win64-fork-wrap-ok-p ((obj str) (sym str)) -> bool (!io !exec)
   (let ((od (which-path "objdump")))
@@ -306,13 +846,22 @@
                             (fx= (nth 0 nwp) 0) (has-sub-p (nth 1 nwp) "T p1_alien_otel_after_fork") (not (has-sub-p (nth 1 nwp) "T alien_otel_after_fork"))
                             (fx= (nth 0 nwu) 0) (has-sub-p (nth 1 nwu) "T alien_otel_after_fork")
                             (fx= (nth 0 njit) 0) (not (has-sub-p (nth 1 njit) "rt_otel_")) (not (has-sub-p (nth 1 njit) "alien_otel_"))))))
-           (ok-a64 (let* ((o1 (which-path "aarch64-linux-gnu-objdump"))
-                          (o2 (if (fx> (len o1) 0) o1 (which-path "llvm-objdump")))
-                          (od (if (fx> (len o2) 0) o2 (which-path "objdump"))))
-                     (if (fx= (len od) 0) t
-                       (let* ((da (run-cmd (list od "-d" oa64)))
-                              (fn (if (fx= (nth 0 da) 0) (fn-disasm-slice (nth 1 da) "foo_alien_otel_after_fork") "")))
-                         (has-sub-p fn "<rt_otel_lib_after_fork>")))))
+           (ok-a64
+             (and (a64-fork-thunk-ok-p
+                    oa64 "foo_alien_otel_after_fork" "rt_otel_lib_after_fork")
+                  (fx= (bytes-u32-at "ABCD" 0) 1145258561)
+                  (fx= (a64-b-target 16 335544321) 20)
+                  (fx= (a64-b-target 16 402653183) 12)
+                  (fx= (a64-b-target 0 369098751) 134217724)
+                  (fx= (a64-b-target 134217728 369098752) 0)
+                  (fx= (a64-b-target 16 2483027969) -1)
+                  (fx= (a64-b-target 16 268435456) -1)
+                  (fx= (a64-b-target 16 402653184) -1)
+                  (not (a64-fork-thunk-ok-p oa64 "foo_alien_otel_after_fork" "foo_fn"))
+                  (not (a64-fork-thunk-ok-p oa64 "foo_fn" "rt_otel_lib_after_fork"))
+                  (not (a64-fork-thunk-ok-p oa64 "missing_sym" "rt_otel_lib_after_fork"))
+                  (not (a64-fork-thunk-ok-p
+                         o1 "foo_alien_otel_after_fork" "rt_otel_lib_after_fork"))))
            (ok-win (and (win64-fork-wrap-ok-p owp "p1_alien_otel_after_fork")
                         (win64-fork-wrap-ok-p owu "alien_otel_after_fork"))))
       (->> fails
@@ -607,7 +1156,10 @@
          (f3 (test-lib-rollback-bss-reset dir f2))
          (f4 (test-lib-rollback-munmap-restore dir f3))
          (f5 (test-lib-partial-shard-unmap-recovery dir f4))
+         (f6 (test-a64-elf-decoder-guards f5))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f5 0)
+    (if (fx= f6 0)
       (progn (print "=== ALL WAVE 2 OTEL LIB LIFECYCLE TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL LIB LIFECYCLE TESTS FAILED: " (str f5) " ===")) (error "lib_lifecycle_test failed")))))
+      (progn
+        (print (cat "=== WAVE 2 OTEL LIB LIFECYCLE TESTS FAILED: " (str f6) " ==="))
+        (error "lib_lifecycle_test failed")))))

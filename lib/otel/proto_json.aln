@@ -1,5 +1,5 @@
 ;;; lib/otel/proto_json.aln -- Pure OTLP v1.3.2 Protobuf JSON encoder
-;;; 100% pure (--caps none --strict-types), reusing lib/sjson.aln, lib/base64.aln, and otel-sanitize-utf8.
+;;; 100% pure (--caps none --strict-types), using json_scan, sjson, base64 & utf8 sanitize.
 ;;; Emits strict RFC 8259 OTLP v1.3.2 JSON directly into a single !strbuf with lowercase hex IDs, integer enums,
 ;;; Base64 bytesValue, and exact decimal string encoding for ALL 64-bit integer fields.
 
@@ -11,6 +11,7 @@
     otel-json-encode-metrics-request otel-json-encode-metrics-request-ex
     otel-json-encode-logs-request otel-json-encode-logs-request-ex)
 
+  (import json_scan :as scan)
   (import sjson :as j)
   (import base64 :as b64)
   (import otel.context :as ctx)
@@ -52,13 +53,12 @@
     (let* ((hi (fxand (pw/otelu64-hi32 u) 4294967295))
            (lo (fxand (pw/otelu64-lo32 u) 4294967295))
            (exp (fxand (fxshr hi 20) 2047))
-           (mant-hi (fxand hi 1048575))
-           (sign (fxshr hi 31)))
+           (mant-hi (fxand hi 1048575)))
       (if (fx= exp 2047)
         (if (and (fx= mant-hi 0) (fx= lo 0))
-          (push-raw-qstr sb (if (fx= sign 1) "-Infinity" "Infinity"))
+          (push-raw-qstr sb (if (fx= (fxshr hi 31) 1) "-Infinity" "Infinity"))
           (push-raw-qstr sb "NaN"))
-        (strbuf-push-str! sb (j/encode (bits->f64 (+ (* hi 4294967296) lo)))))))
+        (scan/strbuf-push-json-f64! (bits->f64 (+ (* hi 4294967296) lo)) sb))))
 
   ;; Push an OTLP v1.3.2 AnyValue JSON object into sb.
   (def- push-anyval ((sb !strbuf) (v pw/OtelVal)) -> !strbuf
