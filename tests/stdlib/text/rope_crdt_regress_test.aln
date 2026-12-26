@@ -1366,6 +1366,108 @@
       (th/ckb "wide 32B rid=70000..70002 batch-40 (len=533, blogs>0) + 3-way tag8 collision (batch == seq)" wide-ok)
       (th/ckb "16B medium blocks (l>=2^19) across compact-wb-loop3 & compact-wb-loop pass rga-check & SEC" m16-ok))))
 
+;; Verifies rope-line-start and rope-line for every line index k < nlines against expected byte offsets.
+(def- check-all-lines-ok ((r rp/Rope) (s str) (k i64) (nlines i64) (pos i64)) -> bool
+  (if (fx>= k nlines)
+    (fx= pos (len s))
+    (let* ((st-ok (match (rp/rope-line-start r k) ((r/Ok v) (fx= v pos)) ((r/Err _) nil)))
+           (nl (bytes-find-byte s pos 10))
+           (end (if (fx< nl 0) (len s) (fx+ nl 1)))
+           (ln-ok (match (rp/rope-line r k) ((r/Ok v) (equal v (sub s pos end))) ((r/Err _) nil)))
+           (lc-ok (match (rp/rope-byte->line-col r pos)
+                    ((r/Ok p)
+                     (and (fx= (car p) k) (fx= (cdr p) 0)
+                          (match (rp/rope-line-col->byte r k 0) ((r/Ok b) (fx= b pos)) ((r/Err _) nil))))
+                    ((r/Err _) nil))))
+      (if (and st-ok ln-ok lc-ok) (check-all-lines-ok r s (fx+ k 1) nlines end) nil))))
+
+;; Independent scalar oracle counting 0x0a newline bytes in s[i..n).
+(def- scalar-count-nl ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (scalar-count-nl s (fx+ i 1) n (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+;; Verifies "\n\x0b" across all 8 byte alignments (0..7) and across an 8-byte word boundary against scalar oracle.
+(def- check-nl0b-aligns ((k i64)) -> bool
+  (if (fx> k 8)
+    t
+    (let* ((s (cat (th/rep "x" k) (bytes-byte 10) (bytes-byte 11) (th/rep "y" (fx- 16 k))))
+           (r (match (rp/rope-from-str s) ((r/Ok v) v) ((r/Err e) (error e))))
+           (exp-lines (fx+ 1 (scalar-count-nl s 0 (len s) 0)))
+           (ok (and (null (rp/rope-check r))
+                    (fx= (rp/rope-line-count r) exp-lines)
+                    (check-all-lines-ok r s 0 exp-lines 0))))
+      (if ok (check-nl0b-aligns (fx+ k 1)) nil))))
+
+;; Verifies Wave-7N 8B u64 SWAR char-off/char-off-back/nl-after (all lanes 0..7 + \n\x0b carry-free), single-pass
+;; leaf-build-q, branchless cmov descents, inline push-short!, and O(1)-stack utf8-non-ascii validation.
+(def- t-wave7n-rope-swar-cmov-boundaries ((tl th/Tally)) -> th/Tally
+  (let* ((em (th/fixture-bytes (list 240 159 152 128)))
+         (ea (th/fixture-bytes (list 195 169)))
+         (eu (th/fixture-bytes (list 226 130 172)))
+         (vt (bytes-byte 11))
+         ;; Dense 8-lane newline patterns + 7/8/9/15/16/63/64/512B boundaries across multi-leaf tree
+         (nl-pat (cat "\n\n\n\n\n\n\n\n" "a\nb\nc\nd\n" "1234567\n" "\n1234567" "12\n\n34\n\n" em "\n" eu "\n" ea "\n"))
+         (s-nl (th/rep nl-pat 40))
+         (r-nl (match (rp/rope-from-str s-nl) ((r/Ok v) v) ((r/Err e) (error e))))
+         (nl-ok (and (null (rp/rope-check r-nl))
+                     (fx= (rp/rope-line-count r-nl) (fx+ 1 (scalar-count-nl s-nl 0 (len s-nl) 0)))
+                     (check-all-lines-ok r-nl s-nl 0 (rp/rope-line-count r-nl) 0)))
+         ;; Carry-free nl8-u64 oracle: "\n\x0b" in all 8 alignments + boundary + 8B word (1 NL + 7 0x0b) + ins/del
+         (nl0b-align-ok (check-nl0b-aligns 0))
+         (s-nl0b8 (cat "\n" (th/rep vt 7)))
+         (r-nl0b8 (match (rp/rope-from-str s-nl0b8) ((r/Ok v) v) ((r/Err e) (error e))))
+         (nl0b-word-ok (and (null (rp/rope-check r-nl0b8))
+                            (fx= (rp/rope-line-count r-nl0b8) 2)
+                            (check-all-lines-ok r-nl0b8 s-nl0b8 0 2 0)))
+         (r-id0 (match (rp/rope-from-str "abcdefghij") ((r/Ok v) v) ((r/Err e) (error e))))
+         (r-id1 (match (rp/rope-insert r-id0 1 s-nl0b8) ((r/Ok v) v) ((r/Err e) (error e))))
+         (r-id2 (match (rp/rope-delete r-id1 1 9) ((r/Ok v) v) ((r/Err e) (error e))))
+         (nl0b-insdel-ok (and (null (rp/rope-check r-id1)) (fx= (rp/rope-line-count r-id1) 2)
+                              (null (rp/rope-check r-id2)) (fx= (rp/rope-line-count r-id2) 1)
+                              (equal (rp/rope-to-str r-id2) "abcdefghij")))
+         ;; 100% 4-byte emoji leaf & multi-leaf char<->byte + byte-at + cmov descents
+         (s-em (th/rep em 320))
+         (r-em (match (rp/rope-from-str s-em) ((r/Ok v) v) ((r/Err e) (error e))))
+         (em-ok (and (null (rp/rope-check r-em)) (fx= (rp/rope-char-len r-em) 320) (fx= (rp/rope-len r-em) 1280)
+                     (rp-c2b-all-ok r-em s-em 0 0 320)
+                     (match (rp/rope-byte->char r-em 1276) ((r/Ok v) (fx= v 319)) ((r/Err _) nil))
+                     (fx= (rp/rope-byte-at r-em 1276) 240)))
+         ;; push-short! exact 1, 2, 3, 4, 5, 8, 9 byte inserts at start, middle, and end
+         (r-p0 (match (rp/rope-from-str (th/rep (cat "abcd" ea eu em "\n") 60)) ((r/Ok v) v) ((r/Err e) (error e))))
+         (r-p1 (match (rp/rope-insert r-p0 0 "x") ((r/Ok v) v) ((r/Err e) (error e))))
+         (r-p2 (match (rp/rope-insert r-p1 (rp/rope-len r-p1) "yz") ((r/Ok v) v) ((r/Err e) (error e))))
+         (r-p3 (match (rp/rope-insert r-p2 1 "123") ((r/Ok v) v) ((r/Err e) (error e))))
+         (r-p4 (match (rp/rope-insert r-p3 4 "4567") ((r/Ok v) v) ((r/Err e) (error e))))
+         (r-p5 (match (rp/rope-insert r-p4 8 "abcde") ((r/Ok v) v) ((r/Err e) (error e))))
+         (r-p6 (match (rp/rope-insert r-p5 13 "01234567") ((r/Ok v) v) ((r/Err e) (error e))))
+         (r-p7 (match (rp/rope-insert r-p6 21 "012345678") ((r/Ok v) v) ((r/Err e) (error e))))
+         (push-ok (and (null (rp/rope-check r-p7))
+                       (equal (sub (rp/rope-to-str r-p7) 0 30) "x1234567abcde01234567012345678")
+                       (equal (sub (rp/rope-to-str r-p7) (fx- (rp/rope-len r-p7) 2) (rp/rope-len r-p7)) "yz")))
+         ;; utf8-non-ascii consecutive multi-byte valid & malformed sequences + 120KB alternating UTF-8 (O(1) stack)
+         (bad-overlong (cat em ea (th/fixture-bytes (list 224 128 128))))
+         (bad-surr (cat em eu (th/fixture-bytes (list 237 160 128)) "a"))
+         (bad-hi (cat ea em (th/fixture-bytes (list 244 144 128 128))))
+         (bad-trunc (cat em em em (th/fixture-bytes (list 240 159 152))))
+         (s-alt (th/rep (cat ea "a") 40000))
+         (r-alt (match (rp/rope-from-str s-alt) ((r/Ok v) v) ((r/Err e) (error e))))
+         (utf8-ok (and (rp/rope-valid-utf8-p (cat em eu ea em eu ea "x" em))
+                       (not (rp/rope-valid-utf8-p bad-overlong))
+                       (not (rp/rope-valid-utf8-p bad-surr))
+                       (not (rp/rope-valid-utf8-p bad-hi))
+                       (not (rp/rope-valid-utf8-p bad-trunc))
+                       (fx= (len s-alt) 120000)
+                       (rp/rope-valid-utf8-p s-alt)
+                       (null (rp/rope-check r-alt))
+                       (fx= (rp/rope-char-len r-alt) 80000))))
+    (->> tl
+      (th/ckb "Wave-7N 8B u64 SWAR nl-after & line-in-leaf across all 8 lanes and dense newlines" nl-ok)
+      (th/ckb "Wave-7N carry-free nl8-u64 \\n\\x0b across all 8 byte alignments and 8B boundary" nl0b-align-ok)
+      (th/ckb "Wave-7N carry-free nl8-u64 8B word (1 NL + 7 0x0b) exact line count" nl0b-word-ok)
+      (th/ckb "Wave-7N insert \\n + 7*\\x0b into abcdefghij and delete [1,9) keeps 1 line & rope-check" nl0b-insdel-ok)
+      (th/ckb "Wave-7N 100% 4-byte emoji multi-leaf char<->byte & cmov descents" em-ok)
+      (th/ckb "Wave-7N inline push-short! 1/2/3/4/5/8/9B inserts preserve rope-check & text" push-ok)
+      (th/ckb "Wave-7N utf8-non-ascii valid/malformed runs + 120KB alternating UTF-8 O(1) stack" utf8-ok))))
+
 ;; Runs every regression group.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8) (t-r9) (t-r10)
@@ -1373,7 +1475,7 @@
               (t-r14-batch-limits-and-hostile) (t-r15-review-b) (t-r16-high-replicas-and-bigseq)
               (t-r17-rslot-neg-and-wasm-split-storm) (t-r18-compact12-dlog2-bidir) (t-r19-wovl-chain-and-long-delete)
               (t-r20-cmax64-u56-plan-and-lcbvis-old) (t-swar-ll-u64-even-odd) (t-rga-boundary-and-odd-flush)
-              (t-r21-simd-tag8-u16wb-lbsp) (t-lbsp-readonly-and-precedence))))
+              (t-r21-simd-tag8-u16wb-lbsp) (t-lbsp-readonly-and-precedence) (t-wave7n-rope-swar-cmov-boundaries))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n tl)) " checks ROPECRDT_REGRESS_OK")
       (cat "FAIL: " (format-sexp (reverse (th/tally-fails tl)))))))
