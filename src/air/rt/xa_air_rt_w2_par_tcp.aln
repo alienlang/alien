@@ -701,18 +701,18 @@
       "(routine\"rt_w2p_pool_grow\"((want i64))-> nil(attrs noguard)($x8(iv(load-acq i64
   (i64->ptr(sym-addr\"rt_pool_inited\"))0)cap(shr iv 8)tgt(if(< want cap)want cap))(if(<= tgt
   (load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))0))(ret))(progn(call-void\"rt_w2p_pool_lk\")(impl(static(progn))(linux($x11(!=(load-acq i64(i64->ptr(sym-addr\"rt_pool_stop\"))0)0)(call-void\"rt_w2p_pool_unlk\")(ret)))(android($x11(!=(load-acq i64(i64->ptr(sym-addr\"rt_pool_stop\"))0)0)(call-void\"rt_w2p_pool_unlk\")(ret)))(apple($x11(!=(load-acq i64(i64->ptr(sym-addr\"rt_pool_stop\"))0)0)(call-void\"rt_w2p_pool_unlk\")(ret)))(portable(progn)))(let-mv((wsz0 i64)(mfl0 i64))
-  (call\"rt_w2p_pool_nursery_sz\")($x9(nw(load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))
-  0)nid(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)gen0(shl(load-acq i64(i64->ptr
-  (+($x6(sym-addr\"rt_pool_hot\")0)16))0)8)failed 0)(while(< nw tgt)($x8(blk
+  (call\"rt_w2p_pool_nursery_sz\")($x8(nw(load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))
+  0)nid(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)hp($x6(sym-addr\"rt_pool_hot\")0)gen0(shl(load-acq i64(i64->ptr
+  (+ hp 16))0)8)failed 0)(while(< nw tgt)($x8(blk
   (call\"rt_w2p_pool_alloc_worker\"wsz0 mfl0 131072 nid))(if(== blk 0)(progn(set! failed 1)
-  (break)))($x8(tc(+ blk 2097152)ns($x6 tc 16)wsz($x6 tc 32))($x9(tid 0)(impl(apple($x8(hout
+  (break)))(xadd i64(i64->ptr hp)912 1)($x8(tc(+ blk 2097152)ns($x6 tc 16)wsz($x6 tc 32))($x9(tid 0)(impl(apple($x8(hout
   (ptr->i64(alloca 8))rc(call\"rt_pal_thread_spawn_tc_lib\"(sym-addr\"rt_pool_worker_entry\")
   (or gen0(+ nw 1))tc hout 0))(set! tid(if(< rc 0)rc($x13(load-acq i64(i64->ptr
   (sym-addr\"rt_lib_init_state\"))0)0($x20($x6 hout 0)1 63))))))(android($x8(hout(ptr->i64
   (alloca 8))rc(call\"rt_pal_thread_spawn_tc\"(sym-addr\"rt_pool_worker_entry\")(or gen0(+ nw
   1))tc hout))(set! tid(if(< rc 0)rc($x6 hout 0)))))(portable(set! tid
   (call\"rt_pal_spawn_thread\"(sym-addr\"rt_pool_worker_entry\")(or gen0(+ nw 1))blk 2097152
-  tc 0))))($x11(u> tid -4096)(sys-void munmap ns wsz)(sys-void munmap blk 2228224)(set! failed
+  tc 0))))($x11(u> tid -4096)(xadd i64(i64->ptr hp)912 -1)(sys-void munmap ns wsz)(sys-void munmap blk 2228224)(set! failed
   1)(break))(impl(static(progn))(linux(let((ep ptr(i64->ptr(+(sym-addr\"rt_lib_pool_thr\")(shl
   nw 4)))))($x3 ep 0 tid 8 tc)))(android(let((ep ptr(i64->ptr(+(sym-addr\"rt_lib_pool_thr\")
   (shl nw 4)))))($x3 ep 0 tid 8 tc)))(apple($x12 tid(let((ep ptr(i64->ptr(+

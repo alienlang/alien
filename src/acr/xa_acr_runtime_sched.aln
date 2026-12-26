@@ -1136,7 +1136,7 @@ at 6))got 0)))))(sys-void close afd)($x14(or(== pg 4096)(== pg 16384)(== pg 6553
 (def- xa-acr-rt-sched-actor-catch ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_reclaim_heap_keep_rb\"((tc i64))->()(attrs noguard)(call-void
-\"rt_w2p_pool_reset_scratch\")(tc-store is-major 0)($x13(@l(+ tc 69632)0)($x9(os(tc-load old-start)oe(
+\"rt_w2p_pool_reset_scratch\")(tc-store catch-top 0)(tc-store is-major 0)($x13(@l(+ tc 69632)0)($x9(os(tc-load old-start)oe(
 tc-load old-end)alt_s(tc-load old-alt-start)alt_e(tc-load old-alt-end)rb(tc-load remset-buf)rc(tc-load
 remset-cap)ns(tc-load nursery-start))($x9(os_split(@l(+ tc 184)0))(if(!= os_split 0)(@s(+ tc 184)0 0))(if(
 and(!= os 0)(u> oe os))(if(!= os_split 0)(sys-void munmap os(- oe os))(call-void\"rt_acr_old_free\"os(- oe

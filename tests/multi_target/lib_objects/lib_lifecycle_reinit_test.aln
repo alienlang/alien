@@ -1,11 +1,11 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/lib_lifecycle_reinit_test.aln -- Regression suite for `--lib` shutdown/re-init
-;;; global resets (`rt_val_t`, `rt_mon_freelist`, `rt_pool_fut_ring`/`head`/`tail`) and AArch64
+;;; global resets (`rt_val_t`, `rt_mon_freelist`, `rt_pool_fut_ring`/`tail`) and AArch64
 ;;; standalone `--lib` lazy static-quote DAG (`xa_qs_state`) reset across failed top-level init retries.
 ;;;
 ;;; Coverage:
 ;;;   1. Compiler PAL IR pin (`build/alien-compiler --call xa-air-rt-pal-lib-raw`): verifies
-;;;      `rt_mon_freelist`, `rt_pool_fut_ring`, `rt_pool_fut_head`, and `rt_pool_fut_tail` are each
+;;;      `rt_mon_freelist`, `rt_pool_fut_ring`, and `rt_pool_fut_tail` are each
 ;;;      cleared in all 3 OS arms (`linux`, `apple`, `android`) of `rt_lib_stop_pool`, and `rt_val_t`
 ;;;      is reset to `7` in `rt_lib_free_perm_slabs`.
 ;;;   2. Pure-Alien ELF64 structural pins (`aarch64-linux`, `aarch64-linux-android`, stock & `--acr`):
@@ -23,7 +23,7 @@
 ;;;      - multi-cycle `--lib-shared-rt` actor `(monitor (spawn ...))` shutdown/re-init checking
 ;;;        `rt_mon_freelist == 0` and `PROT_NONE` VA-hole perturbation;
 ;;;      - multi-cycle `--lib-shared-rt` `(future ...)`/`(force ...)` shutdown/re-init checking
-;;;        `rt_pool_fut_ring == 0`, `rt_pool_fut_head == 0`, `rt_pool_fut_tail == 0`, and `PROT_NONE`;
+;;;        `rt_pool_fut_ring == 0`, `rt_pool_fut_tail == 0`, and `PROT_NONE`;
 ;;;      - standalone `--lib` multi-attempt small-stack (256 KiB) stack-overflow init retry.
 ;;;   4. Live AArch64 (`aarch64-linux-gnu-gcc` + `qemu-aarch64`) matrix across `-O0`, `-O2`, `-O2 -g`:
 ;;;      runs the exact same shared-rt and standalone init-retry hosts; skips cleanly when only
@@ -180,7 +180,7 @@
        "    (if (and (pairp m1) (pairp m2)) 1 0)))\n"
        "(export-c \"bm_run_mon\" run-mon () -> i64 :on-error -99)\n"))
 
-;; Shared-rt futures (`rt_pool_fut_ring`/`head`/`tail`) module source.
+;; Shared-rt futures (`rt_pool_fut_ring`/`tail`) module source.
 (def- src-fut () -> str
   (cat "(def run-fut ((x i64)) -> i64\n"
        "  (let* ((f1 (future (fx+ x 10)))\n"
@@ -309,7 +309,7 @@
        "  if (bd_alien_lib_shutdown() != 0) return 9;\n"
        "  return 0;\n}\n"))
 
-;; C host for `rt_pool_fut_ring`/`head`/`tail` multi-cycle shutdown/re-init + `PROT_NONE` perturbation.
+;; C host for `rt_pool_fut_ring`/`tail` multi-cycle shutdown/re-init + `PROT_NONE` perturbation.
 (def- host-fut-c () -> str
   (cat "#include <stdio.h>\n#include <stdint.h>\n#include <sys/mman.h>\n"
        "extern int64_t bf_alien_lib_init(void);\n"
@@ -317,7 +317,6 @@
        "extern int64_t bf_alien_lib_shutdown(void);\n"
        "extern int64_t bf_run_fut(int64_t x);\n"
        "extern int64_t rt_pool_fut_ring;\n"
-       "extern int64_t rt_pool_fut_head;\n"
        "extern int64_t rt_pool_fut_tail;\n"
        "int main(void) {\n"
        "  setvbuf(stdout, NULL, _IONBF, 0);\n"
@@ -327,9 +326,9 @@
        "    if (r != 2 * (c + 1) + 30) { printf(\"fut fail c=%d r=%lld\\n\", c, (long long)r); return 2; }\n"
        "    if (bf_alien_lib_thread_detach() != 0) { printf(\"detach fail c=%d\\n\", c); return 3; }\n"
        "    if (bf_alien_lib_shutdown() != 0) { printf(\"shut fail c=%d\\n\", c); return 4; }\n"
-       "    if (rt_pool_fut_ring != 0 || rt_pool_fut_head != 0 || rt_pool_fut_tail != 0) {\n"
-       "      printf(\"fut globals stale c=%d r=%lld h=%lld t=%lld\\n\", c, (long long)rt_pool_fut_ring,\n"
-       "             (long long)rt_pool_fut_head, (long long)rt_pool_fut_tail);\n"
+       "    if (rt_pool_fut_ring != 0 || rt_pool_fut_tail != 0) {\n"
+       "      printf(\"fut globals stale c=%d r=%lld t=%lld\\n\", c, (long long)rt_pool_fut_ring,\n"
+       "             (long long)rt_pool_fut_tail);\n"
        "      return 5;\n"
        "    }\n"
        "    for (int j = 0; j < 64; j++)\n"
@@ -371,15 +370,13 @@
     (let ((x (car ps)))
       (next-pos p (cdr ps) (if (and (fx> x p) (fx< x hi)) x hi)))))
 
-;; True when one OS arm segment of `rt_lib_stop_pool` contains each of the 7 pool/L1 cleanup + zero-store resets once.
+;; True when one OS arm segment of `rt_lib_stop_pool` contains each of the 5 pool/L1 cleanup + zero-store resets once.
 (def- arm-has-all-resets-p ((seg str)) -> bool
   (and (fx= (count-sub seg "($x48 (sym-addr \"rt_mon_freelist\") 0 0)") 1)
        (fx= (count-sub seg "($x48 (sym-addr \"rt_pool_hot\") 0 0)") 1)
        (fx= (count-sub seg "($x48 (sym-addr \"rt_pool_fut_ring\") 0 0)") 1)
-       (fx= (count-sub seg "($x48 (sym-addr \"rt_pool_fut_head\") 0 0)") 1)
        (fx= (count-sub seg "($x48 (sym-addr \"rt_pool_fut_tail\") 0 0)") 1)
-       (fx= (count-sub seg "($x8 (pl1s (sym-addr \"rt_pool_l1_scratch\") sc1 (load i64 (i64->ptr pl1s) 0)) (call-void \"rt_lib_free_scratch\" sc1) ($x48 pl1s 0 0))") 1)
-       (fx= (count-sub seg "($x8 (pl1 (sym-addr \"rt_pool_l1_inline_job\") b1 (load i64 (i64->ptr pl1) 0)) ($x11 (!= b1 0) (call-void \"rt_pal_munmap_raw\" b1 8192) ($x48 pl1 0 0)))") 1)))
+       (fx= (count-sub seg "($x8 (pl1 (sym-addr \"rt_pool_l1_inline_job\") b1 (load i64 (i64->ptr pl1) 0)) ($x11 (!= b1 0) ($x9 (si 0) (while (< si 16) (call-void \"rt_lib_free_scratch\" ($x6 (+ b1 (+ (shl si 9) 456)) 0)) ($x23 si 1))) (call-void \"rt_pal_munmap_raw\" b1 8192) ($x48 pl1 0 0)))") 1)))
 
 ;; Tail-recursively expand top-level `(parse-s ...)` entries in a parsed PAL raw list.
 (def- expand-pal-raw-loop ((rest any) (acc any)) -> str

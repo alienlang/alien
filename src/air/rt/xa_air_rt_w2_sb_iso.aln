@@ -28,7 +28,7 @@
     (parse-s "rt_sb_unlock_locks" ((msg val)) nil (attrs noguard)
       "(routine\"rt_sb_unlock_locks\"((msg val))->()(attrs noguard)($x8(tc(tc-load base)locks($x6(+ tc 432)0
   ))($x12 locks(progn($x12(and locks 1)($x48(sym-addr\"rt_perm_lock\")0 0))($x12(and locks 2)($x48(sym-addr
-  \"rt_sym_lock\")0 0))($x12(and locks 4)($x48($x6(sym-addr\"rt_pool_hot\")0)0 0))($x12(and locks 16)($x48(sym-addr\"rt_ux_fd_lock\")0 0))($x12(and locks
+  \"rt_sym_lock\")0 0))($x12(and locks 4)($x9(hpl($x6(sym-addr\"rt_pool_hot\")0))($x12 hpl(progn(xchg i64(i64->ptr hpl)0 0)($x11(!=(load-acq i64(i64->ptr hpl)264)0)($x9(dm(xchg i64(i64->ptr hpl)264 0))($x12 dm(progn(xadd i64(i64->ptr hpl)896(- 0(popcnt dm)))(xadd i64(i64->ptr hpl)904 1)))))($x12(shr(load-acq i64(i64->ptr hpl)256)32)($x9(dp(xadd i64(i64->ptr hpl)256 1))(if(==(and dp 4294967295)4294967295)(xadd i64(i64->ptr hpl)256 -4294967296))($x12(shr dp 32)(sys-void futex(+ hpl 256)129 2147483647 0 0 0))))))))($x12(and locks 16)($x48(sym-addr\"rt_ux_fd_lock\")0 0))($x12(and locks
   32)($x48(sym-addr\"rt_pool_fut_lock\")0 0))($x12(and locks 64)($x48
   (sym-addr\"rt_peer_lock\")0 0))($x12(
   and locks 128)($x48(sym-addr\"rt_pool_lock\")0 0))))($x45(+ tc 432)0 0)($x45(+ tc 440)0 0)
@@ -51,9 +51,9 @@
   69680)0 0)($x45(+ tc 69688)0 0)($x12 pout($x9(i pidx)(while(< i pcnt)($x9(e(loadx i64(i64->ptr pout)i 8 0)
   )(if(or(==(and e 7)1)(==(and e 7)3))(call-void\"rt_w2p_msg_free\"(and e -8))))($x23 i 1))))(if(and(!= pjob
   0)(!= pmbytes 0))(sys-void munmap pjob pmbytes)))($x9(fblk($x6(+ tc 69696)0))($x45(+ tc 69696)0 0)(while(
-  != fblk 0)($x9(nxt_fblk($x6 fblk 72)fenv($x6 fblk 32))($x45 fblk 72 0)($x12 fenv(progn($x45 fblk 32 0)(
+  != fblk 0)($x9(nxt_fblk($x6 fblk 72)fenv($x6 fblk 32))($x45 fblk 72 0)($x45(+ tc 70008)0($x6 fblk 80))($x12 fenv(progn($x45 fblk 32 0)(
   call-void\"rt_w2p_msg_free\"fenv)))(let-mv((fenc i64)(fok i64))(call\"rt_w2p_pool_try_enc\"msg 1)($x48
-  fblk 40 fenc))($x48 fblk 0 3)(sys-void futex fblk 129 2147483647 0 0 0)(call-void
+  fblk 40 fenc))($x48 fblk 0 3)($x9(ww(xchg i64(i64->ptr fblk)88 -1)hpf($x6(sym-addr\"rt_pool_hot\")0))($x11(and(> ww 0)(!= hpf 0))(xadd i64(i64->ptr hpf)896(- 0 ww))(xadd i64(i64->ptr hpf)904 1)))(sys-void futex fblk 129 2147483647 0 0 0)(call-void
   \"rt_w2p_fut_release_blk\"fblk)(set! fblk nxt_fblk))))))")))
 
 ;; Compact Wave 2 sandbox guard routines (part 2).

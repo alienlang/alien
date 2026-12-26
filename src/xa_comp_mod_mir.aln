@@ -1264,14 +1264,14 @@
                    "rt_actor_lock" "rt_mon_fl_lock" "rt_mon_freelist" "rt_msg_slab_lock" "rt_msg_slab_head"
                    "rt_msg_slab_cnt" "rt_xf_blk_lock" ("rt_xf_blk_head" z 40) ("rt_xf_blk_cnt" z 40)
                    "rt_dead_thr_lock" "rt_dead_thr_head" "rt_pool_lock" "rt_pool_inited" "rt_pool_nworkers"
-                   "rt_pool_hot" "rt_pool_l0_scratch" "rt_pool_l1_scratch" "rt_peer_lock" ("rt_listen_fd" q -1))
+                   "rt_pool_hot" "rt_pool_l0_scratch" "rt_peer_lock" ("rt_listen_fd" q -1))
                  acc)))
          (a2 (xa-air-m4b-rt-data-fpx-flags
                (xa-air-m4b-rt-data-slist
                  '("rt_ext_bytes_reg_ptr" "rt_ext_bytes_state" "rt_mut_bytes_gen" "rt_listen_port" "rt_tcp_conn_cnt"
                    "rt_remote_pend" "rt_cpend_next" "rt_hs_next" "rt_ux_fd_lock" "rt_ux_fd_generation"
                    "rt_shm_generation" "rt_proc_lock" "rt_proc_generation" "rt_pool_fut_lock"
-                   "rt_pool_fut_ring" "rt_pool_fut_head" "rt_pool_fut_tail" "rt_rl_stdin_poison" "rt_media_hw_flags"
+                   "rt_pool_fut_ring" "rt_pool_fut_tail" "rt_rl_stdin_poison" "rt_media_hw_flags"
                    "rt_opt_sbworker" "m4b_opt_call_cstr" "m4b_opt_out_cstr" "m4b_opt_outelf_cstr"
                    "m4b_opt_outelfhex_cstr" "m4b_opt_jit_cstr" "m4b_opt_bench" "m4b_opt_gcstats" "m4b_opt_raw"
                    "m4b_opt_fmtprog" "m4b_opt_profile" "m4b_opt_profjson" "m4b_opt_compd" "m4b_opt_rinit"
