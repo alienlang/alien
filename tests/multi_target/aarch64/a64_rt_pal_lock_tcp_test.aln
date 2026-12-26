@@ -1,0 +1,529 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_rt_pal_lock_tcp_test.aln -- Fail-closed parity gate for AArch64 PAL/FFI, lock, and TCP runtime hot paths.
+;;; Verifies exact pinned checksums across x86-64 -O2 == AArch64 -O1 == AArch64 -O2 --verify-ir == AArch64 -Os == AArch64 GC64K
+;;; plus alien-ir-verify --arch aarch64 and a real-corpus negative control across:
+;;;   1) Multi-threaded mutex & RWLock contention (ffi-atomic-* CAS/XADD/load-acq/store-rel), concurrent FFI slab
+;;;      alloc/free zero-fill across all 7 size classes (1..1024B), concurrent symbol interning (ASCII + high-byte
+;;;      rt_w2p_copy_lower / rt_w2p_sym_find_range), and actor transfer pack/unpack;
+;;;   2) FFI bulk memory primitives across edge sizes 0..4096: ffi-memcpy, ffi-memset, ffi-memmove (forward & backward
+;;;      overlaps at sampled gaps 1,2,3,4,7,8,15,16,31,32,63,64,65,128), ffi-memeq, ffi-find-byte, ffi-xxh64,
+;;;      ffi-read/write-bytes, ffi-read-str, ffi-read-cstr (sampled offsets 0..31, final 16B granule/guard-page tail
+;;;      4064..4095, and NULL->nil), ffi-find-json-special, ffi-scan-copy-json-str, ffi-read/write-zigzag-array, and
+;;;      ffi-f64-dot-ptr / ffi-f64-dot-norm-ptr;
+;;;   3) Loopback authenticated TCP node-listen / node-connect parity: HMAC-SHA256 mutual handshake, pipelined small/medium
+;;;      frame burst, empty frame, and large >4096B payloads across x86-64 and AArch64.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_rt_pal_lock_tcp_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or join-path no-skip-strict-mode-p))
+
+;; Corpus part 1: multi-threaded mutex, RWLock, FFI slab allocator, and concurrent symbol/transfer contention.
+(def- corpus-part-1 () -> str
+  (cat
+    "(def mk-str-lp ((sb strbuf) (i i64) (n i64) (base i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-str-lp (strbuf-push-byte! sb (fxand (fx+ base (fx* i 31)) 255)) (fx+ i 1) n base)))\n"
+    "(def mk-pat-str ((n i64) (base i64)) -> str\n"
+    "  (mk-str-lp (strbuf-new (if (fx> n 0) n 1)) 0 n base))\n"
+    "(def mk-ascii-str-lp ((sb strbuf) (i i64) (n i64) (ch i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-ascii-str-lp (strbuf-push-byte! sb ch) (fx+ i 1) n ch)))\n"
+    "(def mk-ascii-str ((n i64) (ch i64)) -> str\n"
+    "  (mk-ascii-str-lp (strbuf-new (if (fx> n 0) n 1)) 0 n ch))\n"
+    "(def mtx-lock! ((lp int)) -> i64 !ffi\n"
+    "  (if (fx= (ffi-atomic-cas-u32! lp 0 0 1) 0) 0 (mtx-lock! lp)))\n"
+    "(def mtx-unlock! ((lp int)) -> nil !ffi\n"
+    "  (ffi-atomic-store-rel-u32! lp 0 0))\n"
+    "(def mtx-worker ((parent any) (buf int) (iters i64)) -> i64 (!actors !ffi)\n"
+    "  (let ((ok (mtx-worker-lp buf iters 0)))\n"
+    "    (send parent (cons 'mtx ok))\n"
+    "    ok))\n"
+    "(def mtx-worker-lp ((buf int) (rem i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (fx<= rem 0) acc\n"
+    "    (progn\n"
+    "      (mtx-lock! buf)\n"
+    "      (let ((cur (ffi-read-i64-fx buf 8)))\n"
+    "        (ffi-write-i64 buf 8 (fx+ cur 1))\n"
+    "        (mtx-unlock! buf)\n"
+    "        (mtx-worker-lp buf (fx- rem 1) (fx+ acc 1))))))\n"
+    "(def rw-rlock! ((lp int)) -> i64 !ffi\n"
+    "  (let ((cur (ffi-atomic-load-acq-i64 lp 0)))\n"
+    "    (if (>= cur 1073741824)\n"
+    "      (rw-rlock! lp)\n"
+    "      (if (= (ffi-atomic-cas-i64! lp 0 cur (+ cur 1)) cur) 0 (rw-rlock! lp)))))\n"
+    "(def rw-runlock! ((lp int)) -> int !ffi\n"
+    "  (ffi-atomic-xadd-i64! lp 0 -1))\n"
+    "(def rw-wlock! ((lp int)) -> i64 !ffi\n"
+    "  (if (= (ffi-atomic-cas-i64! lp 0 0 1073741824) 0) 0 (rw-wlock! lp)))\n"
+    "(def rw-wunlock! ((lp int)) -> nil !ffi\n"
+    "  (ffi-atomic-store-rel-i64! lp 0 0))\n"
+    "(def rw-writer-lp ((buf int) (rem i64) (step i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (fx<= rem 0) acc\n"
+    "    (progn\n"
+    "      (rw-wlock! buf)\n"
+    "      (let* ((a (fx+ (ffi-read-i64-fx buf 8) step))\n"
+    "             (b (fx+ (fx* a 3) 7)))\n"
+    "        (ffi-write-i64 buf 8 a)\n"
+    "        (ffi-write-i64 buf 16 b)\n"
+    "        (rw-wunlock! buf)\n"
+    "        (rw-writer-lp buf (fx- rem 1) step (fx+ acc 1))))))\n"
+    "(def rw-writer ((parent any) (buf int) (iters i64) (step i64)) -> i64 (!actors !ffi)\n"
+    "  (let ((n (rw-writer-lp buf iters step 0)))\n"
+    "    (send parent (cons 'rww n))\n"
+    "    n))\n"
+    "(def rw-reader-lp ((buf int) (rem i64) (ok i64)) -> i64 !ffi\n"
+    "  (if (or (fx<= rem 0) (fx< ok 0)) ok\n"
+    "    (progn\n"
+    "      (rw-rlock! buf)\n"
+    "      (let* ((a (ffi-read-i64-fx buf 8))\n"
+    "             (b (ffi-read-i64-fx buf 16))\n"
+    "             (good (fx= b (fx+ (fx* a 3) 7))))\n"
+    "        (rw-runlock! buf)\n"
+    "        (rw-reader-lp buf (fx- rem 1) (if good (fx+ ok 1) -999))))))\n"
+    "(def rw-reader ((parent any) (buf int) (iters i64)) -> i64 (!actors !ffi)\n"
+    "  (let ((n (rw-reader-lp buf iters 0)))\n"
+    "    (send parent (cons 'rwr n))\n"
+    "    n))\n"))
+
+;; Corpus part 2: concurrent slab allocator, symbol interning (ASCII + non-ASCII), and actor transfer checks.
+(def- corpus-part-2 () -> str
+  (cat
+    "(def check-zero-lp ((p int) (i i64) (n i64)) -> bool !ffi\n"
+    "  (if (fx>= i n) t\n"
+    "    (if (fx= (ffi-read-u8 p i) 0) (check-zero-lp p (fx+ i 1) n) nil)))\n"
+    "(def slab-sz-lp ((szs list) (tid i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (or (null szs) (fx< acc 0)) acc\n"
+    "    (let* ((sz (car szs))\n"
+    "           (p (ffi-alloc-buf sz))\n"
+    "           (z0 (check-zero-lp p 0 sz)))\n"
+    "      (ffi-memset p (fxand (fx+ tid sz) 255) sz)\n"
+    "      (ffi-free-buf p sz)\n"
+    "      (let* ((p2 (ffi-alloc-buf sz))\n"
+    "             (z1 (check-zero-lp p2 0 sz)))\n"
+    "        (ffi-memset p2 170 sz)\n"
+    "        (ffi-free-buf p2 sz)\n"
+    "        (if (and z0 z1)\n"
+    "          (slab-sz-lp (cdr szs) tid (fx+ acc sz))\n"
+    "          -999)))))\n"
+    "(def slab-worker ((parent any) (tid i64) (rounds i64)) -> i64 (!actors !ffi)\n"
+    "  (let ((szs (list 1 16 17 32 33 64 65 128 256 512 1024)))\n"
+    "    (slab-worker-lp parent tid rounds szs 0)))\n"
+    "(def slab-worker-lp ((parent any) (tid i64) (rem i64) (szs list) (acc i64)) -> i64 (!actors !ffi)\n"
+    "  (if (or (fx<= rem 0) (fx< acc 0))\n"
+    "    (progn (send parent (cons 'slab acc)) acc)\n"
+    "    (let ((r (slab-sz-lp szs tid 0)))\n"
+    "      (slab-worker-lp parent tid (fx- rem 1) szs (if (fx< r 0) -999 (fx+ acc r))))))\n"
+    "(def sym-worker-lp ((lens list) (tid i64) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (up (cat (mk-ascii-str n 65) (if (fx> n 0) (bytes-byte 195) \"\") \"Z\"))\n"
+    "           (lo (cat (mk-ascii-str n 97) (if (fx> n 0) (bytes-byte 195) \"\") \"z\"))\n"
+    "           (s1 (string-to-symbol up))\n"
+    "           (s2 (string-to-symbol lo)))\n"
+    "      (if (and (eq s1 s2) (equal (symbol-to-string s1) lo))\n"
+    "        (sym-worker-lp (cdr lens) tid (fx+ acc (fx+ n 1)))\n"
+    "        -999))))\n"
+    "(def sym-worker ((parent any) (tid i64)) -> i64 !actors\n"
+    "  (let* ((lens (list 0 1 7 8 9 15 16 17 31 32 33 64 96))\n"
+    "         (r (sym-worker-lp lens tid 0))\n"
+    "         (big (mk-pat-str 4100 (fx+ 13 tid))))\n"
+    "    (send parent (list 'sym r big))\n"
+    "    r))\n"
+    "(def collect-n ((rem i64) (acc i64)) -> i64 !actors\n"
+    "  (if (or (fx<= rem 0) (fx< acc 0)) acc\n"
+    "    (let ((m (recv)))\n"
+    "      (if (and (pairp m) (eq (car m) 'sym))\n"
+    "        (let ((r (cadr m)) (s (car (cdr (cdr m)))))\n"
+    "          (collect-n (fx- rem 1) (if (and (fx>= r 0) (fx= (len s) 4100)) (fx+ acc r) -999)))\n"
+    "        (let ((v (cdr m)))\n"
+    "          (collect-n (fx- rem 1) (if (fx>= v 0) (fx+ acc v) -999)))))))\n"
+    "(def test-mt-locks () -> i64 (!actors !ffi)\n"
+    "  (let* ((me (self))\n"
+    "         (mbuf (ffi-alloc-buf 32))\n"
+    "         (rwbuf (ffi-alloc-buf 32))\n"
+    "         (_rw0 (ffi-write-i64 rwbuf 8 0))\n"
+    "         (_rw1 (ffi-write-i64 rwbuf 16 7))\n"
+    "         (_m0 (spawn mtx-worker (list me mbuf 150)))\n"
+    "         (_m1 (spawn mtx-worker (list me mbuf 150)))\n"
+    "         (_m2 (spawn mtx-worker (list me mbuf 150)))\n"
+    "         (_m3 (spawn mtx-worker (list me mbuf 150)))\n"
+    "         (_w0 (spawn rw-writer (list me rwbuf 80 1)))\n"
+    "         (_w1 (spawn rw-writer (list me rwbuf 80 2)))\n"
+    "         (_r0 (spawn rw-reader (list me rwbuf 120)))\n"
+    "         (_r1 (spawn rw-reader (list me rwbuf 120)))\n"
+    "         (_s0 (spawn slab-worker (list me 1 4)))\n"
+    "         (_s1 (spawn slab-worker (list me 2 4)))\n"
+    "         (_s2 (spawn slab-worker (list me 3 4)))\n"
+    "         (_s3 (spawn slab-worker (list me 4 4)))\n"
+    "         (_y0 (spawn sym-worker (list me 1)))\n"
+    "         (_y1 (spawn sym-worker (list me 2)))\n"
+    "         (_y2 (spawn sym-worker (list me 3)))\n"
+    "         (_y3 (spawn sym-worker (list me 4)))\n"
+    "         (tot (collect-n 16 0))\n"
+    "         (mcnt (ffi-read-i64-fx mbuf 8))\n"
+    "         (rwa (ffi-read-i64-fx rwbuf 8))\n"
+    "         (rwb (ffi-read-i64-fx rwbuf 16)))\n"
+    "    (ffi-free-buf mbuf 32)\n"
+    "    (ffi-free-buf rwbuf 32)\n"
+    "    (if (and (fx> tot 0) (fx= mcnt 600) (fx= rwa 240) (fx= rwb 727))\n"
+    "      (fx+ tot (fx+ mcnt rwb))\n"
+    "      -999)))\n"))
+
+;; Corpus part 3: FFI bulk memory primitives across edge sizes 0..4096 (memcpy, memset, memmove, memeq, find-byte, xxh64).
+(def- corpus-part-3 () -> str
+  (cat
+    "(def ffi-bulk-lp ((lens list) (b1 int) (b2 int) (b3 int) (acc i64)) -> i64 !ffi\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (s (mk-pat-str n 17))\n"
+    "           (_w (ffi-write-bytes b1 4096 s))\n"
+    "           (_c (ffi-memcpy b2 b1 n))\n"
+    "           (eq1 (ffi-memeq b1 0 b2 0 n))\n"
+    "           (rstr (ffi-read-str b2 n))\n"
+    "           (rby (ffi-read-bytes b2 n))\n"
+    "           (ok-rd (and (equal rstr s) (fx= (u8-vec-len rby) n)\n"
+    "                       (or (fx= n 0) (fx= (u8-vec-ref rby (fx- n 1)) (char-code-at s (fx- n 1))))))\n"
+    "           (ok-flip (if (fx= n 0) t\n"
+    "                      (let* ((old (ffi-read-u8 b2 (fxshr n 1)))\n"
+    "                             (_f1 (ffi-write-u8 b2 (fxshr n 1) (fxxor old 1)))\n"
+    "                             (neq (not (ffi-memeq b1 0 b2 0 n)))\n"
+    "                             (_f2 (ffi-write-u8 b2 (fxshr n 1) old)))\n"
+    "                        (and neq (ffi-memeq b1 0 b2 0 n)))))\n"
+    "           (_ms (ffi-memset b3 90 n))\n"
+    "           (ok-ms (if (fx= n 0) t\n"
+    "                    (and (fx= (ffi-read-u8 b3 0) 90) (fx= (ffi-read-u8 b3 (fx- n 1)) 90)\n"
+    "                         (fx= (ffi-find-byte b3 0 n 90) 0) (fx= (ffi-find-byte b3 0 n 91) -1))))\n"
+    "           (ok-fb (if (fx= n 0) (fx= (ffi-find-byte b3 0 0 90) -1)\n"
+    "                    (progn\n"
+    "                      (ffi-write-u8 b3 (fx- n 1) 42)\n"
+    "                      (let ((pos (ffi-find-byte b3 0 n 42)))\n"
+    "                        (ffi-write-u8 b3 (fx- n 1) 90)\n"
+    "                        (fx= pos (fx- n 1))))))\n"
+    "           (x0 (ffi-xxh64 b1 n 0))\n"
+    "           (x1 (bytes-xxh64 s 0 n 0))\n"
+    "           (x2 (ffi-xxh64 b1 n 42))\n"
+    "           (x3 (bytes-xxh64 s 0 n 42)))\n"
+    "      (if (and eq1 ok-rd ok-flip ok-ms ok-fb (= x0 x1) (= x2 x3))\n"
+    "        (ffi-bulk-lp (cdr lens) b1 b2 b3 (fx+ acc (fx+ n 1)))\n"
+    "        -999))))\n"
+    "(def mmv-shift-lp ((shifts list) (n i64) (buf int) (ref int) (acc i64)) -> i64 !ffi\n"
+    "  (if (or (null shifts) (fx< acc 0)) acc\n"
+    "    (let* ((sh (car shifts))\n"
+    "           (s (mk-pat-str n (fx+ 3 sh))))\n"
+    "      (ffi-write-bytes ref 4096 s)\n"
+    "      (ffi-write-bytes buf 4608 s)\n"
+    "      (ffi-memmove (ffi-ptr-add buf sh) buf n)\n"
+    "      (let ((ok-bwd (ffi-memeq buf sh ref 0 n)))\n"
+    "        (ffi-write-bytes (ffi-ptr-add buf sh) 4608 s)\n"
+    "        (ffi-memmove buf (ffi-ptr-add buf sh) n)\n"
+    "        (let ((ok-fwd (ffi-memeq buf 0 ref 0 n)))\n"
+    "          (if (and ok-bwd ok-fwd)\n"
+    "            (mmv-shift-lp (cdr shifts) n buf ref (fx+ acc 1))\n"
+    "            -999))))))\n"
+    "(def mmv-len-lp ((lens list) (shifts list) (buf int) (ref int) (acc i64)) -> i64 !ffi\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let ((r (mmv-shift-lp shifts (car lens) buf ref 0)))\n"
+    "      (mmv-len-lp (cdr lens) shifts buf ref (if (fx< r 0) -999 (fx+ acc r))))))\n"
+    "(def cstr-align-lp ((offs list) (n i64) (page int) (acc i64)) -> i64 !ffi\n"
+    "  (if (or (null offs) (fx< acc 0)) acc\n"
+    "    (let* ((off (car offs))\n"
+    "           (s (mk-ascii-str n 107)))\n"
+    "      (if (fx> (fx+ off (fx+ n 1)) 4096)\n"
+    "        (cstr-align-lp (cdr offs) n page acc)\n"
+    "        (progn\n"
+    "          (ffi-write-bytes (ffi-ptr-add page off) (fx- 4096 off) s)\n"
+    "          (ffi-write-u8 page (fx+ off n) 0)\n"
+    "          (let ((got (ffi-read-cstr (ffi-ptr-add page off) 4096)))\n"
+    "            (if (equal got s)\n"
+    "              (cstr-align-lp (cdr offs) n page (fx+ acc (fx+ n 1)))\n"
+    "              -999)))))))\n"
+    "(def cstr-len-lp ((lens list) (offs list) (page int) (acc i64)) -> i64 !ffi\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let ((r (cstr-align-lp offs (car lens) page 0)))\n"
+    "      (cstr-len-lp (cdr lens) offs page (if (fx< r 0) -999 (fx+ acc r))))))\n"))
+
+;; Corpus part 4: JSON scan-copy, ZigZag varint arrays, f64 dot/norm, and TCP server/client protocol.
+(def- corpus-part-4 () -> str
+  (cat
+    "(def test-ffi-extra ((b1 int) (b2 int)) -> i64 !ffi\n"
+    "  (let* ((js (cat \"\\\"\" (mk-ascii-str 5 97) \"\\\"\" \"\\\"\" (mk-ascii-str 73 98) \"\\\"\"))\n"
+    "         (jn (len js))\n"
+    "         (_wj (ffi-write-bytes b1 4096 js))\n"
+    "         (p0 (ffi-find-json-special b1 1 jn))\n"
+    "         (p1 (ffi-find-json-special b1 8 jn))\n"
+    "         (sc0 (ffi-scan-copy-json-str b2 0 4096 b1 0 jn))\n"
+    "         (sc1 (ffi-scan-copy-json-str b2 16 4096 b1 7 jn))\n"
+    "         (ok-j (and (fx= p0 6) (fx= p1 81) (fx= sc0 7) (fx= sc1 82)\n"
+    "                    (equal (ffi-read-str b2 5) (mk-ascii-str 5 97))\n"
+    "                    (equal (ffi-read-str (ffi-ptr-add b2 16) 73) (mk-ascii-str 73 98))))\n"
+    "         (zvals (list 0 1 -1 63 -64 64 -65 8191 -8192 8192 -8193 1000000 -1000000 1000000000000 -1000000000000))\n"
+    "         (zn (zz-fill-lp zvals b1 0))\n"
+    "         (wend (ffi-write-zigzag-array b1 zn b2 0 4096))\n"
+    "         (rend (ffi-read-zigzag-array b2 0 wend (ffi-ptr-add b1 512) zn))\n"
+    "         (ok-z (and (fx> wend 0) (fx= rend wend) (ffi-memeq b1 0 b1 512 (fxshl zn 3))))\n"
+    "         (ok-d (dot-check-lp (list 0 1 2 3 4 7 8 15 16 17 33) b1 b2 0))\n"
+    "         (ok-null (null (ffi-read-cstr 0 64))))\n"
+    "    (if (and ok-j ok-z (fx> ok-d 0) ok-null) (fx+ wend ok-d) -999)))\n"
+    "(def zz-fill-lp ((xs list) (p int) (i i64)) -> i64 !ffi\n"
+    "  (if (null xs) i\n"
+    "    (progn (ffi-write-i64 p (fxshl i 3) (car xs)) (zz-fill-lp (cdr xs) p (fx+ i 1)))))\n"
+    "(def dot-fill-lp ((p1 int) (p2 int) (i i64) (n i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) n\n"
+    "    (progn\n"
+    "      (ffi-write-f64 p1 (fxshl i 3) (f64 (fx+ i 1)))\n"
+    "      (ffi-write-f64 p2 (fxshl i 3) (f64 (fx+ (fx* i 2) 1)))\n"
+    "      (dot-fill-lp p1 p2 (fx+ i 1) n))))\n"
+    "(def dot-ref-d ((i i64) (n i64) (d i64)) -> i64\n"
+    "  (if (fx>= i n) d\n"
+    "    (dot-ref-d (fx+ i 1) n (fx+ d (fx* (fx+ i 1) (fx+ (fx* i 2) 1))))))\n"
+    "(def dot-ref-n2 ((i i64) (n i64) (n2 i64)) -> i64\n"
+    "  (if (fx>= i n) n2\n"
+    "    (let ((b (fx+ (fx* i 2) 1)))\n"
+    "      (dot-ref-n2 (fx+ i 1) n (fx+ n2 (fx* b b))))))\n"
+    "(def dot-check-norm ((b1 int) (b2 int) (n i64) (rd f64) (rn f64)) -> bool !ffi\n"
+    "  (bind ((d1 f64) (n1 f64)) (ffi-f64-dot-norm-ptr b1 b2 n)\n"
+    "    (and (f64= d1 rd) (f64= n1 rn))))\n"
+    "(def dot-check-lp ((lens list) (b1 int) (b2 int) (acc i64)) -> i64 !ffi\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (_f (dot-fill-lp b1 b2 0 n))\n"
+    "           (rd (f64 (dot-ref-d 0 n 0)))\n"
+    "           (rn (f64 (dot-ref-n2 0 n 0))))\n"
+    "      (if (and (f64= (ffi-f64-dot-ptr b1 b2 n) rd) (dot-check-norm b1 b2 n rd rn))\n"
+    "        (dot-check-lp (cdr lens) b1 b2 (fx+ acc (fx+ n 1)))\n"
+    "        -999))))\n"
+    "(def cstr-guard-lp ((cases list) (page int) (acc i64)) -> i64 !ffi\n"
+    "  (if (or (null cases) (fx< acc 0)) acc\n"
+    "    (let* ((c (car cases)) (off (car c)) (n (cdr c)) (s (mk-ascii-str n 113)))\n"
+    "      (ffi-write-bytes (ffi-ptr-add page off) (fx- 4096 off) s)\n"
+    "      (ffi-write-u8 page (fx+ off n) 0)\n"
+    "      (if (equal (ffi-read-cstr (ffi-ptr-add page off) 4096) s)\n"
+    "        (cstr-guard-lp (cdr cases) page (fx+ acc (fx+ n 1)))\n"
+    "        -999))))\n"
+    "(def cstr-guard-check () -> i64 !ffi\n"
+    "  (let* ((p1 (ffi-alloc-buf 4096))\n"
+    "         (p2 (ffi-alloc-buf 4096))\n"
+    "         (cases (list (cons 4064 10) (cons 4072 10) (cons 4079 10) (cons 4080 10)\n"
+    "                      (cons 4080 15) (cons 4085 10) (cons 4088 7) (cons 4095 0))))\n"
+    "    (cond\n"
+    "      ((= (+ p2 4096) p1)\n"
+    "       (progn (ffi-free-buf p1 4096)\n"
+    "              (let ((r (cstr-guard-lp cases p2 0))) (ffi-free-buf p2 4096) r)))\n"
+    "      ((= (+ p1 4096) p2)\n"
+    "       (progn (ffi-free-buf p2 4096)\n"
+    "              (let ((r (cstr-guard-lp cases p1 0))) (ffi-free-buf p1 4096) r)))\n"
+    "      (t\n"
+    "       (let ((r (cstr-guard-lp cases p1 0)))\n"
+    "         (ffi-free-buf p1 4096) (ffi-free-buf p2 4096) r)))))\n"
+    "(def test-ffi-all () -> i64 !ffi\n"
+    "  (let* ((b1 (ffi-alloc-buf 4608))\n"
+    "         (b2 (ffi-alloc-buf 4608))\n"
+    "         (b3 (ffi-alloc-buf 4608))\n"
+    "         (page (ffi-alloc-buf 4096))\n"
+    "         (lens (list 0 1 2 3 4 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129 255 256 257 1024 4096))\n"
+    "         (r1 (ffi-bulk-lp lens b1 b2 b3 0))\n"
+    "         (mlens (list 0 1 2 3 4 7 8 15 16 17 31 32 33 63 64 65 128 257 1024 4096))\n"
+    "         (shifts (list 1 2 3 4 7 8 15 16 31 32 63 64 65 128))\n"
+    "         (r2 (if (fx< r1 0) r1 (mmv-len-lp mlens shifts b1 b2 0)))\n"
+    "         (clens (list 0 1 7 8 9 15 16 17 31 32 33 63 64 65 257 4095))\n"
+    "         (coffs (list 0 1 2 3 5 7 8 9 15 16 31 4064 4079 4080 4088 4094))\n"
+    "         (r3 (if (fx< r2 0) r2 (cstr-len-lp clens coffs page 0)))\n"
+    "         (rg (if (fx< r3 0) r3 (cstr-guard-check)))\n"
+    "         (r4 (if (fx< rg 0) rg (test-ffi-extra b1 b2))))\n"
+    "    (ffi-free-buf b1 4608)\n"
+    "    (ffi-free-buf b2 4608)\n"
+    "    (ffi-free-buf b3 4608)\n"
+    "    (ffi-free-buf page 4096)\n"
+    "    (if (and (fx> r1 0) (fx> r2 0) (fx> r3 0) (fx> rg 0) (fx> r4 0))\n"
+    "      (fx+ (fx+ r1 r2) (fx+ (fx+ r3 rg) r4))\n"
+    "      -999)))\n"))
+
+;; Corpus part 5: authenticated loopback TCP server & client (pipelined burst + large payloads) and main dispatcher.
+(def- corpus-part-5 () -> str
+  (cat
+    "(def tcp-srv-recv ((rem i64) (acc i64)) -> i64 !actors\n"
+    "  (if (or (fx<= rem 0) (fx< acc 0)) acc\n"
+    "    (let ((raw (recv-timeout 5000)))\n"
+    "      (if (null raw) -999\n"
+    "        (let* ((m (cdr raw)) (tag (car m)) (pay (cdr m)))\n"
+    "          (cond\n"
+    "            ((eq tag 'small) (tcp-srv-recv (fx- rem 1) (fx+ acc (fx+ (car pay) (len (cdr pay))))))\n"
+    "            ((eq tag 'big) (tcp-srv-recv (fx- rem 1) (fx+ acc (fx+ (len pay) (char-code-at pay (fx- (len pay) 1))))))\n"
+    "            ((eq tag 'empty) (tcp-srv-recv (fx- rem 1) (if (equal pay \"\") (fx+ acc 11) -999)))\n"
+    "            ((eq tag 'done) (tcp-srv-recv (fx- rem 1) (if (fx= pay 999) (fx+ acc 999) -999)))\n"
+    "            (t -999)))))))\n"
+    "(def tcp-server ((port i64)) -> i64 (!actors !net !io)\n"
+    "  (node-listen 1 port)\n"
+    "  (let ((sum (tcp-srv-recv 24 0)))\n"
+    "    (if (fx< sum 0) (error \"tcp server recv failed\")\n"
+    "      (progn\n"
+    "        (node-connect 2 \"127.0.0.1\" (fx+ port 1))\n"
+    "        (send (make-pid 2 1) (cons 'tcp-ok sum))\n"
+    "        0))))\n"
+    "(def tcp-connect-retry ((port i64) (tries i64)) -> bool (!actors !net !try)\n"
+    "  (let ((r (xa-try (lambda () (node-connect 1 \"127.0.0.1\" port)))))\n"
+    "    (if (eq (at r 0) 'ok) t\n"
+    "      (if (fx<= tries 1) (error (cat \"tcp connect failed: \" (str (at r 1))))\n"
+    "        (progn (recv-timeout 25) (tcp-connect-retry port (fx- tries 1)))))))\n"
+    "(def tcp-send-burst ((peer any) (i i64)) -> i64 !actors\n"
+    "  (if (fx>= i 20) 20\n"
+    "    (progn\n"
+    "      (send peer (cons 'small (cons i (mk-ascii-str (fx+ (fx* i 7) 3) (fx+ 65 (fxand i 15))))))\n"
+    "      (tcp-send-burst peer (fx+ i 1)))))\n"
+    "(def tcp-client ((port i64)) -> i64 (!actors !net !io !try)\n"
+    "  (node-listen 2 (fx+ port 1))\n"
+    "  (tcp-connect-retry port 80)\n"
+    "  (let ((peer (make-pid 1 1)))\n"
+    "    (tcp-send-burst peer 0)\n"
+    "    (send peer (cons 'empty \"\"))\n"
+    "    (send peer (cons 'big (mk-pat-str 5000 33)))\n"
+    "    (send peer (cons 'big (mk-pat-str 8192 55)))\n"
+    "    (send peer (cons 'done 999))\n"
+    "    (let ((raw (recv-timeout 5000)))\n"
+    "      (if (and (pairp raw) (pairp (cdr raw)) (eq (car (cdr raw)) 'tcp-ok))\n"
+    "        (progn (print (cat \"tcp=\" (str (cdr (cdr raw))))) 0)\n"
+    "        (error \"tcp client timed out\")))))\n"
+    "(def main () -> i64 (!io !actors !net !ffi !try)\n"
+    "  (let* ((args (cli-args))\n"
+    "         (mode (if (pairp args) (car args) \"core\")))\n"
+    "    (cond\n"
+    "      ((equal mode \"tcp-server\") (tcp-server (int (cadr args))))\n"
+    "      ((equal mode \"tcp-client\") (tcp-client (int (cadr args))))\n"
+    "      (t\n"
+    "        (let* ((want (if (and (pairp args) (pairp (cdr args))) (cadr args) \"\"))\n"
+    "               (r1 (test-mt-locks))\n"
+    "               (r2 (test-ffi-all))\n"
+    "               (line (cat \"mt=\" (str r1) \" ffi=\" (str r2))))\n"
+    "          (print line)\n"
+    "          (if (and (fx> r1 0) (fx> r2 0)\n"
+    "                   (or (fx= (len want) 0) (equal line want)))\n"
+    "            0\n"
+    "            (error (cat \"corpus check failed: got=\" line \" want=\" want))))))))\n"
+    "(main)\n"))
+
+;; Resolve QEMU AArch64 binary honoring explicit QEMU_AARCH64 override first, then PATH discovery.
+(def- resolve-qemu () -> (? str) (!fs-ro !exec)
+  (let ((ov (sh/getenv "QEMU_AARCH64")))
+    (if (and (stringp ov) (fx> (len ov) 0)) ov (sh/find-qemu-aarch64))))
+
+;; Compile `src` to `bin` with `flags`, returning `bin` on success or failing closed.
+(def- compile-bin ((alien str) (src str) (bin str) (flags (list str)) (label str)) -> str (!io !exec !try)
+  (let* ((cmd (append (list alien "--file" src "--bin" bin) flags))
+         (cr (sh/exec-cmd cmd "")))
+    (if (fx= (at cr 0) 0)
+      bin
+      (error (cat label ": compile failed: " (at cr 1) (at cr 2))))))
+
+;; Run compiled binary `bin` with optional `runner` prefix and `rargs`, returning trimmed stdout.
+(def- run-bin ((bin str) (runner (list str)) (rargs (list str)) (label str)) -> str (!io !exec !try)
+  (let* ((rcmd (append (if (null runner) (list bin) (append runner (list bin))) rargs))
+         (rr (sh/exec-cmd rcmd "")))
+    (if (fx= (at rr 0) 0)
+      (s/trim (at rr 1))
+      (error (cat label ": run failed rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))))))
+
+;; Assert `got == want` and fail closed via `(error ...)` on any mismatch.
+(def- assert-eq ((label str) (got str) (want str)) -> bool (!io !try)
+  (if (equal got want)
+    (progn (print (cat "  [PASS] " label)) t)
+    (error (cat "FAIL: " label " (got=" got " want=" want ")"))))
+
+;; Background server runner for loopback TCP parity check.
+(def- tcp-srv-actor ((parent any) (env-pairs (list (pair str str))) (cmd (list str))) -> i64 (!actors !exec)
+  (let ((r (sh/exec-env env-pairs cmd "")))
+    (send parent r)
+    (at r 0)))
+
+;; Run authenticated loopback TCP server + client pair for `(bin, runner, extra-flags)` on `port`.
+(def- run-tcp-pair ((bin str) (runner (list str)) (extra (list str)) (port i64) (label str)) -> str (!io !exec !actors !try)
+  (let* ((cookie "a64-pal-lock-tcp-parity-cookie-0123456789")
+         (env-pairs (list (cons "ALIEN_NODE_COOKIE" cookie)))
+         (base (append (if (null runner) (list bin) (append runner (list bin))) extra))
+         (srv-cmd (append base (list "--" "tcp-server" (str port))))
+         (cli-cmd (append base (list "--" "tcp-client" (str port))))
+         (me (self))
+         (_s (spawn tcp-srv-actor (list me env-pairs srv-cmd)))
+         (cr (sh/exec-env env-pairs cli-cmd ""))
+         (sr-raw (recv-timeout 10000)))
+    (cond
+      ((or (null sr-raw) (not (fx= (at (cdr sr-raw) 0) 0)))
+       (error (cat label " tcp-server failed: " (str sr-raw))))
+      ((not (fx= (at cr 0) 0))
+       (error (cat label " tcp-client failed rc=" (str (at cr 0)) ": " (at cr 1) (at cr 2))))
+      (t (s/trim (at cr 1))))))
+
+;; Run negative control through the real compiled corpus assertion and assert-eq; both must reject a wrong checksum.
+(def- verify-negative-control ((bin str) (runner (list str)) (got str)) -> bool (!io !exec !try)
+  (let* ((bad-exp "mt=0 ffi=0")
+         (rcmd (append (if (null runner) (list bin) (append runner (list bin))) (list "--" "core" bad-exp)))
+         (rr (sh/exec-cmd rcmd ""))
+         (tr (xa-try (lambda () (assert-eq "negative-control" got bad-exp)))))
+    (if (and (not (fx= (at rr 0) 0)) (equal (at tr 0) 'err))
+      (progn (print "  [PASS] negative control rejected mismatched checksum in corpus & assert-eq") t)
+      (error (cat "FAIL: negative control unexpectedly passed (rc=" (str (at rr 0)) ")")))))
+
+;; Execute all cross-target lock/FFI/TCP parity checks, IR verification, and real-corpus negative control inside `work`.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((_mk (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (resolve-qemu))
+         (strict (no-skip-strict-mode-p))
+         (src (join-path work "a64_rt_pal_lock_tcp_corpus.aln"))
+         (_w (write-file src (cat (corpus-part-1) (corpus-part-2) (corpus-part-3) (corpus-part-4) (corpus-part-5))))
+         (pbase (+ 26000 (* (mod (/ (sys-time-ns) 1000) 4000) 2)))
+         (xbin (compile-bin alien src (join-path work "x64_o2") (list "-O2") "x86-64 -O2"))
+         (rx (run-bin xbin nil (list "--" "core") "x86-64 -O2 core"))
+         (tx (run-tcp-pair xbin nil nil pbase "x86-64 -O2 tcp"))
+         (exp-core "mt=38063 ffi=18476")
+         (exp-tcp "tcp=15928")
+         (_c0 (assert-eq "x86-64 -O2 core pinned checksum" rx exp-core))
+         (_c1 (assert-eq "x86-64 -O2 loopback TCP pinned checksum" tx exp-tcp))
+         (a2bin (join-path work "a64_o2"))
+         (skips
+           (if (null qemu)
+             (if strict
+               (error "FAIL: qemu-aarch64 required under ALIEN_NO_SKIP=1")
+               (progn (print "[SKIP] qemu-aarch64 parity: qemu-aarch64 not found") 1))
+             (let* ((a1bin (compile-bin alien src (join-path work "a64_o1")
+                             (list "--target" "aarch64-linux" "-O1") "aarch64 -O1"))
+                    (_b2 (compile-bin alien src a2bin
+                           (list "--target" "aarch64-linux" "-O2" "--verify-ir") "aarch64 -O2 --verify-ir"))
+                    (asbin (compile-bin alien src (join-path work "a64_os")
+                             (list "--target" "aarch64-linux" "-Os") "aarch64 -Os"))
+                    (a1 (run-bin a1bin (list qemu) (list "--" "core" exp-core) "aarch64 -O1 core"))
+                    (a2 (run-bin a2bin (list qemu) (list "--" "core" exp-core) "aarch64 -O2 --verify-ir core"))
+                    (as (run-bin asbin (list qemu) (list "--" "core" exp-core) "aarch64 -Os core"))
+                    (ag (run-bin a2bin (list qemu) (list "--gc-size" "65536" "--" "core" exp-core) "aarch64 GC64K core"))
+                    (t1 (run-tcp-pair a1bin (list qemu) nil (fx+ pbase 2) "aarch64 -O1 tcp"))
+                    (t2 (run-tcp-pair a2bin (list qemu) nil (fx+ pbase 4) "aarch64 -O2 --verify-ir tcp"))
+                    (ts (run-tcp-pair asbin (list qemu) nil (fx+ pbase 6) "aarch64 -Os tcp"))
+                    (tg (run-tcp-pair a2bin (list qemu) (list "--gc-size" "65536") (fx+ pbase 8) "aarch64 GC64K tcp")))
+               (assert-eq "aarch64 -O1 core == x86-64 -O2" a1 exp-core)
+               (assert-eq "aarch64 -O2 --verify-ir core == x86-64 -O2" a2 exp-core)
+               (assert-eq "aarch64 -Os core == x86-64 -O2" as exp-core)
+               (assert-eq "aarch64 -O2 GC64K core == x86-64 -O2" ag exp-core)
+               (assert-eq "aarch64 -O1 loopback TCP == x86-64 -O2" t1 exp-tcp)
+               (assert-eq "aarch64 -O2 --verify-ir loopback TCP == x86-64 -O2" t2 exp-tcp)
+               (assert-eq "aarch64 -Os loopback TCP == x86-64 -O2" ts exp-tcp)
+               (assert-eq "aarch64 -O2 GC64K loopback TCP == x86-64 -O2" tg exp-tcp)
+               0)))
+         (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) "")))
+    (if (not (fx= (at iv 0) 0))
+      (error (cat "FAIL: alien-ir-verify --arch aarch64: " (at iv 1) (at iv 2)))
+      (print "  [PASS] alien-ir-verify --arch aarch64"))
+    (if (null qemu)
+      (verify-negative-control xbin nil rx)
+      (verify-negative-control a2bin (list qemu) rx))
+    (if (fx> skips 0)
+      (progn (print (cat "a64_rt_pal_lock_tcp_test: PASSED-WITH-SKIPS (" (str skips) " skipped)")) 0)
+      (progn (print (cat "a64_rt_pal_lock_tcp_test: PASS (" exp-core " " exp-tcp ")")) 0))))
+
+;; Entry point: runs the suite in a user-provided directory or an auto-cleaned temporary directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (not (equal (car (reverse args)) "--no-skip")))
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64-rt-pal-lock-tcp" (lambda ((wd str)) (run-suite wd))))))

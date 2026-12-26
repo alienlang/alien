@@ -2406,11 +2406,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(make-pid node-id actor-id)`
   - **Cap:** `!net`
   - **Description:** Construct a remote `pid` targeting `actor-id` on connected node `node-id`.
-- **[`node-listen`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L622):**
+- **[`node-listen`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L614):**
   - **Signature:** `(node-listen node-id port)`
   - **Cap:** `!net`
   - **Description:** Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). A process listens once: a second call raises and leaves the first listener and node id unchanged, while a call that fails to bind or to start its accept thread leaves the process on node `0` and can be retried.
-- **[`node-connect`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L660):**
+- **[`node-connect`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L652):**
   - **Signature:** `(node-connect remote-node-id host port)`
   - **Cap:** `!net`
   - **Description:** Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`).

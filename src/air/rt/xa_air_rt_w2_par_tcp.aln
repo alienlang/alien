@@ -53,7 +53,7 @@
   16777216)(if(u<= ncap 65536)(set! ncap 65536)(if(u<= ncap 262144)(set! ncap 262144)(if(u<= ncap 1048576)(
   set! ncap 1048576)(if(u<= ncap 4194304)($x10 ncap 4194304 ncap 16777216))))))($x8(nb0(call
   \"rt_w2p_xf_blk_get\"ncap)nb($x12 nb0 nb0(sys mmap 0 ncap 3 34 -1 0)))($x11(or(<= nb 0)(u> nb -4096))($x45
-  st 48 2)(ret 0))(call-void\"rt_w2p_copy\"nb($x6 st 0)(+ used 48))($x12($x6 st 56)(call-void
+  st 48 2)(ret 0))(impl(aarch64-os(call-void\"rt_w2p_copy\"nb($x6 st 0)(+ used 48)))(aarch64(call-void\"rt_w1f_u8_copy_avx\"nb($x6 st 0)(+ used 48)))(portable(call-void\"rt_w2p_copy\"nb($x6 st 0)(+ used 48))))($x12($x6 st 56)(call-void
   \"rt_w2p_xf_blk_release\"($x6 st 0)cap))($x3(i64->ptr st)0 nb 8 ncap 56 1)(ret 1)))))")))
 
 ;; Compact Wave 2 parallel transfer routines (part 2).
@@ -94,7 +94,7 @@
   \"rt_w1s_max_heap_cap\")0)(!=(and(shr 2156005508(shr sub 3))1)0))(let*(
   (sp ptr(i64->ptr st))(total i64(+(load i64 sp 112)totb)))(if(u<=(+ total(load i64 sp 16))536870912)($x8(
   bytes(call\"rt_w1s_slab_leaf_bytes\"(+ totb 56))m(call\"rt_w1s_slab_pool_op\"0 bytes 1))(if(!= m 0)(let((
-  mp ptr(i64->ptr m)))($x3 mp 0 bytes 8 1 16 0 32 0 40 0 48(or hdr 4))(call-void\"rt_w2p_copy\"(+ m 56)(+ obj 8)(- totb 8))(store i64 mp(+ totb 48)0)($x45 st 112 total)(set! out m)))))))(ret out)))")
+  mp ptr(i64->ptr m)))($x3 mp 0 bytes 8 1 16 0 32 0 40 0 48(or hdr 4))(impl(aarch64-os(call-void\"rt_w2p_copy\"(+ m 56)(+ obj 8)(- totb 8)))(aarch64(call-void\"rt_w1f_u8_copy_avx\"(+ m 56)(+ obj 8)(- totb 8)))(portable(call-void\"rt_w2p_copy\"(+ m 56)(+ obj 8)(- totb 8))))(store i64 mp(+ totb 48)0)($x45 st 112 total)(set! out m)))))))(ret out)))")
     (parse-s "rt_w2p_xf_leaf_valid" (($x7 obj hdr)) (b1) (attrs noguard)
       "(routine\"rt_w2p_xf_leaf_valid\"(($x7 obj hdr))b1($x14(or(!=(and obj 4095)48)(u<(- obj(tc-load
   nursery-start))(-(hp-get)(tc-load nursery-start)))(u<(- obj(tc-load old-start))(-(tc-load old-bump)(
@@ -206,7 +206,7 @@
   \"rt_w2p_poa_alloc\"poa(+ 48 totb)))($x13 msg($x8(bytes(call\"rt_w2p_xf_map_bytes\"(+ 48 totb))cached(call
   \"rt_w2p_xf_blk_get\"bytes))(set! msg(if(!= cached 0)cached(sys mmap 0 bytes 3 34 -1 0)))(if(or(<= msg 0)(
   u> msg -4096))(ret 0 2))($x3(i64->ptr msg)0 0 8 bytes)))(let((mp ptr(i64->ptr msg)))($x3 mp 16(or(+ 24
-  totb)576460752303423488)24(or tg -9223372036854775808)32 totb 40 0)(call-void\"rt_w2p_copy\"(+ msg 48)obj totb)(ret msg 0))))")))
+  totb)576460752303423488)24(or tg -9223372036854775808)32 totb 40 0)(impl(aarch64-os(call-void\"rt_w2p_copy\"(+ msg 48)obj totb))(aarch64(call-void\"rt_w1f_u8_copy_avx\"(+ msg 48)obj totb))(portable(call-void\"rt_w2p_copy\"(+ msg 48)obj totb)))(ret msg 0))))")))
 
 ;; Compact Wave 2 parallel transfer routines (part 6).
 (def- xa-air-rt-w2p-xfer-g-6 ()
@@ -229,7 +229,7 @@
   flat 1)(if(and(== vtg 5)(== vsub 104))($x8(vlen($x6 vobj 8)fe(+ 16(shl vlen 3)))(if(u<= fe vtotb)($x9(f 16
   all_imm 1)(while(u< f fe)($x9(el($x6 vobj f))($x11(not(or(==(and el 7)0)(and(>= el 0)(==(and el 3)3))))(
   set! all_imm 0)(break)))($x23 f 8))(set! flat all_imm))))))($x12 flat($x9(msg1(call\"rt_w2p_xf_small_msg\"
-  poa allow_small(+ 24 vtotb)))($x13 msg1(ret 0 2))(let((mp ptr(i64->ptr msg1)))(call-void\"rt_w2p_copy\"(+ msg1 48)vobj vtotb)($x3 mp 16(or(+ 24 vtotb)576460752303423488)24(or vtg -9223372036854775808)32 vtotb
+  poa allow_small(+ 24 vtotb)))($x13 msg1(ret 0 2))(let((mp ptr(i64->ptr msg1)))(impl(aarch64-os(call-void\"rt_w2p_copy\"(+ msg1 48)vobj vtotb))(aarch64(if(u>= vtotb 64)(call-void\"rt_w1f_u8_copy_avx\"(+ msg1 48)vobj vtotb)(call-void\"rt_w2p_copy\"(+ msg1 48)vobj vtotb)))(portable(call-void\"rt_w2p_copy\"(+ msg1 48)vobj vtotb)))($x3 mp 16(or(+ 24 vtotb)576460752303423488)24(or vtg -9223372036854775808)32 vtotb
   40 0)(ret msg1 0))))))($x16(and(u> vtotb 4048)(u< vtotb 1048576)(!=(and(shr 2156005508(shr vsub 3))1)0))
   \"rt_w2p_xf_pack_medium\"vobj vtg vtotb poa)))))(impl(windows(tailcall\"rt_w2p_xf_pack_graph_small\"v allow_small))(portable(let((slim i64(tc-load
   stack-limit)))(if(or(== slim 0)(and(u<= slim -81921)(u>(fp-get)(+ slim 81920))))(tailcall
@@ -317,7 +317,7 @@
       "(routine\"rt_w2p_xfer_unpack\"(($x7 msg adopt))->(val)(if(== msg 0)(progn(call-void\"rt_gc_oom\")(ret(
   nil))))(let*((mp ptr(i64->ptr msg))(nref i64(load i64 mp 40)))($x12 nref(tailcall\"rt_w2p_xfer_unpack_refs\"
   msg adopt))($x9(fl(load i64 mp 16)root(load i64 mp 24)n(load i64 mp 32))($x14(== n 0)(i64->val root))($x9(
-  dst(call\"rt_alloc\"n))(call-void\"rt_w2p_copy\"dst(+ msg 48)n)($x13(and fl 576460752303423488)(call
+  dst(call\"rt_alloc\"n))(impl(aarch64-os(call-void\"rt_w2p_copy\"dst(+ msg 48)n))(aarch64(if(u>= n 64)(call-void\"rt_w1f_u8_copy_avx\"dst(+ msg 48)n)(call-void\"rt_w2p_copy\"dst(+ msg 48)n)))(portable(call-void\"rt_w2p_copy\"dst(+ msg 48)n)))($x13(and fl 576460752303423488)(call
   \"rt_w2p_xf_reloc_range\"dst n))($x14(and(< root 0)(!=(and root 7)0))(i64->val(+ root(xor dst
   -9223372036854775808))))(ret(i64->val root))))))")))
 
@@ -329,7 +329,7 @@
   i64 mp 24)n(load i64 mp 32)nref(load i64 mp 40)refs(+(+ msg 48)n)sb(tc-load sandbox))(capped b1(or(== sb 1)(
   == sb 2)(>(call\"rt_w1s_max_heap_cap\")0)))($x2 extra(if(and capped(> nref 0))(call\"rt_w2p_xf_leaf_sum\"
   refs nref)0)i 0))(if(and(> nref 0)(not capped))(call-void\"rt_w2p_hold_gc_pressure\"adopt))($x8(total(+ n extra)
-  dst(if(== total 0)0(call\"rt_alloc\"total)))(if(> n 0)(call-void\"rt_w2p_copy\"dst(+ msg 48)n))($x11(>
+  dst(if(== total 0)0(call\"rt_alloc\"total)))(if(> n 0)(impl(aarch64-os(call-void\"rt_w2p_copy\"dst(+ msg 48)n))(aarch64(if(u>= n 64)(call-void\"rt_w1f_u8_copy_avx\"dst(+ msg 48)n)(call-void\"rt_w2p_copy\"dst(+ msg 48)n)))(portable(call-void\"rt_w2p_copy\"dst(+ msg 48)n))))($x11(>
   extra 0)(call-void\"rt_w2p_xf_leaf_copy\"dst n refs nref)(set! root(call\"rt_w2p_xf_leaf_rebase\"root refs
   nref(+ dst n))))(while(< i nref)($x8(e(loadx i64(i64->ptr refs)i 8 0)k(and e 7))(if(and(not capped)(or(==
   k 1)(== k 3)))(let((ar i64(call\"rt_w2p_sbin_register_tc\"(tc-load base)(or(- e k)adopt))))(if(== ar 0)(
@@ -373,8 +373,7 @@
   ptr+ buf 8)(i64->ptr n1_ptr)32)(memcpy(ptr+ buf 40)(i64->ptr n2_ptr)32)(call-void
   \"rt_w2p_hmac_sha256_raw\"ck_p ck_l(ptr->i64 buf)72 out32)(ret 1))))")
     (parse-s "rt_w2p_ct_eq" (($x7 a b n)) (i64) (attrs noguard)
-      "(routine\"rt_w2p_ct_eq\"(($x7 a b n))i64($x9(acc 0 i 0)(while(< i n)(set! acc(or acc(xor($x5(i64->ptr
-  a)i)($x5(i64->ptr b)i))))($x23 i 1))(ret(if(== acc 0)1 0))))")
+      "(routine\"rt_w2p_ct_eq\"(($x7 a b n))i64(impl(aarch64-os($x9(acc 0 i 0)(while(< i n)(set! acc(or acc(xor($x5(i64->ptr a)i)($x5(i64->ptr b)i))))($x23 i 1))(ret(if(== acc 0)1 0))))(aarch64(let((ap ptr(i64->ptr a))(bp ptr(i64->ptr b))(acc i64 0)(i i64 0))(while(<=(+ i 8)n)(set! acc(or acc(xor(load i64 ap i)(load i64 bp i))))($x23 i 8))(while(< i n)(set! acc(or acc(xor($x5 ap i)($x5 bp i))))($x23 i 1))(ret(if(== acc 0)1 0))))(portable($x9(acc 0 i 0)(while(< i n)(set! acc(or acc(xor($x5(i64->ptr a)i)($x5(i64->ptr b)i))))($x23 i 1))(ret(if(== acc 0)1 0))))))")
     (parse-s "rt_w2p_hs_reg" ((fd i64)) (i64) (attrs noguard)
       "(routine\"rt_w2p_hs_reg\"((fd i64))->(i64)(attrs noguard)($x9(slots(sym-addr\"rt_hs_slots\")v(+ fd 1)
   e_bit(shl 1 40))(while(== 1 1)(let((i i64 0))(while(< i 32)(let((sp ptr(i64->ptr(+ slots(shl i 3)))))(if(
@@ -425,31 +424,11 @@
               (if (not ok) (progn (sys-void munmap ovf 1048576) (set! ovf old)))))
           (tailcall "rt_w2p_cpend_scan" ovf 256 130816 ovf))))
     (parse-s "rt_w2p_read_exact" (($x7 fd buf n)) (i64) (attrs noguard)
-      "(routine\"rt_w2p_read_exact\"(($x7 fd buf n))i64(let((off i64 0)(pfd ptr(alloca 8))(ts ptr(alloca 16)
-  )($x2 apfd(ptr->i64(alloca 8))ats(ptr->i64(alloca 16))))(while(< off n)(impl(static(progn))(linux($x14(!=(
-  load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)0)(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(
-  trunc i16 1))(store i16 pfd 6(trunc i16 0))($x3 ts 0 0 8 100000000)(let((prc i64(sys ppoll(ptr->i64 pfd)1(
-  ptr->i64 ts)0 8)))(if(or(== prc 0)(== prc -4))(continue))))(android($x14(!=(load-acq i64(i64->ptr(sym-addr
-  \"rt_lib_stopping\"))0)0)0)(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 1))(store i16 pfd 6(
-  trunc i16 0))($x3 ts 0 0 8 100000000)(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(or(==
-  prc 0)(== prc -4))(continue))))(apple($x14(!=(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)0)(
-  $x51 apfd 0(trunc i32 fd))(store i16(i64->ptr apfd)4(trunc i16 1))(store i16(i64->ptr apfd)6(trunc i16 0))
-  ($x3(i64->ptr ats)0 0 8 100000000)($x9(prc(sys ppoll apfd 1 ats 0 8))(if(or(== prc 0)(== prc -4))(continue
-  )))))($x9(rc(sys read fd(+ buf off)(- n off)))(if(== rc -4)(continue))($x14(<= rc 0)0)($x23 off rc)))(ret
-  1)))")
+      "(routine\"rt_w2p_read_exact\"(($x7 fd buf n))i64(impl(aarch64-os(let((off i64 0)(pfd ptr(alloca 8))(ts ptr(alloca 16))($x2 apfd(ptr->i64(alloca 8))ats(ptr->i64(alloca 16))))(while(< off n)(impl(static(progn))(linux($x14(!=(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)0)(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 1))(store i16 pfd 6(trunc i16 0))($x3 ts 0 0 8 100000000)(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(or(== prc 0)(== prc -4))(continue))))(android($x14(!=(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)0)(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 1))(store i16 pfd 6(trunc i16 0))($x3 ts 0 0 8 100000000)(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(or(== prc 0)(== prc -4))(continue))))(apple($x14(!=(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)0)($x51 apfd 0(trunc i32 fd))(store i16(i64->ptr apfd)4(trunc i16 1))(store i16(i64->ptr apfd)6(trunc i16 0))($x3(i64->ptr ats)0 0 8 100000000)($x9(prc(sys ppoll apfd 1 ats 0 8))(if(or(== prc 0)(== prc -4))(continue)))))($x9(rc(sys read fd(+ buf off)(- n off)))(if(== rc -4)(continue))($x14(<= rc 0)0)($x23 off rc)))(ret 1)))(aarch64(if(<= n 0)(ret 1))(impl(static(let((off i64 0))(while(< off n)($x9(rc(sys read fd(+ buf off)(- n off)))(if(== rc -4)(continue))($x14(<= rc 0)0)($x23 off rc)))(ret 1)))(portable(let((off i64 0)(pfd ptr(alloca 8))(ts ptr(alloca 16)))(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 1))(while(< off n)($x14(!=(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)0)(store i16 pfd 6(trunc i16 0))($x3 ts 0 0 8 100000000)(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(or(== prc 0)(== prc -4))(continue)))($x9(rc(sys read fd(+ buf off)(- n off)))(if(== rc -4)(continue))($x14(<= rc 0)0)($x23 off rc)))(ret 1)))))(portable(let((off i64 0)(pfd ptr(alloca 8))(ts ptr(alloca 16))($x2 apfd(ptr->i64(alloca 8))ats(ptr->i64(alloca 16))))(while(< off n)(impl(static(progn))(linux($x14(!=(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)0)(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 1))(store i16 pfd 6(trunc i16 0))($x3 ts 0 0 8 100000000)(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(or(== prc 0)(== prc -4))(continue))))(android($x14(!=(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)0)(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 1))(store i16 pfd 6(trunc i16 0))($x3 ts 0 0 8 100000000)(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(or(== prc 0)(== prc -4))(continue))))(apple($x14(!=(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)0)($x51 apfd 0(trunc i32 fd))(store i16(i64->ptr apfd)4(trunc i16 1))(store i16(i64->ptr apfd)6(trunc i16 0))($x3(i64->ptr ats)0 0 8 100000000)($x9(prc(sys ppoll apfd 1 ats 0 8))(if(or(== prc 0)(== prc -4))(continue)))))($x9(rc(sys read fd(+ buf off)(- n off)))(if(== rc -4)(continue))($x14(<= rc 0)0)($x23 off rc)))(ret 1)))))")
     (parse-s "rt_w2p_tcp_write_until" (($x7 fd buf cnt dl_ns)) (i64) (attrs noguard)
-      "(routine\"rt_w2p_tcp_write_until\"(($x7 fd buf cnt dl_ns))i64(let((off i64 0)(pfd ptr(alloca 8))(ts
-  ptr(alloca 16)))(while(< off cnt)($x9(rc(sys sendto fd(+ buf off)(- cnt off)16448 0 0))($x11(> rc 0)($x23
-  off rc)(continue))(if(== rc -4)(continue))($x14(!= rc -11)-1)(let((now i64(call\"rt_w1s_now_ns\")))($x14(
-  or(< now 0)(>= now dl_ns))-1)(let((rem i64(- dl_ns now)))($x3 ts 0(udiv rem 1000000000)8(urem rem
-  1000000000))(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 4))(store i16 pfd 6(trunc i16 0))(
-  let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(== prc -4)(continue))($x14(<= prc 0)-1)($x9(
-  rev(and(zext i64(load i16 pfd 6))65535))($x14(!=(and rev 56)0)-1)))))))(ret 0)))")
+      "(routine\"rt_w2p_tcp_write_until\"(($x7 fd buf cnt dl_ns))i64(impl(aarch64-os(let((off i64 0)(pfd ptr(alloca 8))(ts ptr(alloca 16)))(while(< off cnt)($x9(rc(sys sendto fd(+ buf off)(- cnt off)16448 0 0))($x11(> rc 0)($x23 off rc)(continue))(if(== rc -4)(continue))($x14(!= rc -11)-1)(let((now i64(call\"rt_w1s_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)(let((rem i64(- dl_ns now)))($x3 ts 0(udiv rem 1000000000)8(urem rem 1000000000))(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 4))(store i16 pfd 6(trunc i16 0))(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(== prc -4)(continue))($x14(<= prc 0)-1)($x9(rev(and(zext i64(load i16 pfd 6))65535))($x14(!=(and rev 56)0)-1)))))))(ret 0)))(aarch64(if(<= cnt 0)(ret 0))(let((off i64 0)(pfd ptr(alloca 8))(ts ptr(alloca 16))(pinit i64 0))(while(< off cnt)($x9(rc(sys sendto fd(+ buf off)(- cnt off)16448 0 0))($x11(> rc 0)($x23 off rc)(continue))(if(== rc -4)(continue))($x14(!= rc -11)-1)(if(== pinit 0)(progn(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 4))(set! pinit 1)))(let((now i64(call\"rt_w1s_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)(let((rem i64(- dl_ns now)))($x3 ts 0(udiv rem 1000000000)8(urem rem 1000000000))(store i16 pfd 6(trunc i16 0))(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(== prc -4)(continue))($x14(<= prc 0)-1)($x9(rev(and(zext i64(load i16 pfd 6))65535))($x14(!=(and rev 56)0)-1)))))))(ret 0)))(portable(let((off i64 0)(pfd ptr(alloca 8))(ts ptr(alloca 16)))(while(< off cnt)($x9(rc(sys sendto fd(+ buf off)(- cnt off)16448 0 0))($x11(> rc 0)($x23 off rc)(continue))(if(== rc -4)(continue))($x14(!= rc -11)-1)(let((now i64(call\"rt_w1s_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)(let((rem i64(- dl_ns now)))($x3 ts 0(udiv rem 1000000000)8(urem rem 1000000000))(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 4))(store i16 pfd 6(trunc i16 0))(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(== prc -4)(continue))($x14(<= prc 0)-1)($x9(rev(and(zext i64(load i16 pfd 6))65535))($x14(!=(and rev 56)0)-1)))))))(ret 0)))))")
     (parse-s "rt_w2p_tcp_lock_until" (($x7 lock_ptr dl_ns)) (i64) (attrs noguard)
-      "(routine\"rt_w2p_tcp_lock_until\"(($x7 lock_ptr dl_ns))i64(let((lp ptr(i64->ptr lock_ptr))(ts ptr(
-  alloca 16)))(while(== 1 1)($x13(load-acq i64 lp 0)(let-mv((old i64)(ok b1))(cas i64 lp 0 0 1)($x14 ok 0)))
-  (let((now i64(call\"rt_w1s_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)($x3 ts 0 0 8 100000)(sys-void
-  nanosleep(ptr->i64 ts)0)))(ret -1)))")))
+      "(routine\"rt_w2p_tcp_lock_until\"(($x7 lock_ptr dl_ns))i64(impl(aarch64-os(let((lp ptr(i64->ptr lock_ptr))(ts ptr(alloca 16)))(while(== 1 1)($x13(load-acq i64 lp 0)(let-mv((old i64)(ok b1))(cas i64 lp 0 0 1)($x14 ok 0)))(let((now i64(call\"rt_w1s_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)($x3 ts 0 0 8 100000)(sys-void nanosleep(ptr->i64 ts)0)))(ret -1)))(aarch64(let((lp ptr(i64->ptr lock_ptr)))(let-mv((_o0 i64)(ok0 b1))(cas i64 lp 0 0 1)($x14 ok0 0))(let((ts ptr(alloca 16)))(while(== 1 1)(let((sp i64 0))(while(< sp 64)($x13(load-acq i64 lp 0)(let-mv((old i64)(ok b1))(cas i64 lp 0 0 1)($x14 ok 0)))(spin-hint)($x23 sp 1)))(let((now i64(call\"rt_w1s_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)($x3 ts 0 0 8 100000)(sys-void nanosleep(ptr->i64 ts)0)))(ret -1))))(portable(let((lp ptr(i64->ptr lock_ptr))(ts ptr(alloca 16)))(while(== 1 1)($x13(load-acq i64 lp 0)(let-mv((old i64)(ok b1))(cas i64 lp 0 0 1)($x14 ok 0)))(let((now i64(call\"rt_w1s_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)($x3 ts 0 0 8 100000)(sys-void nanosleep(ptr->i64 ts)0)))(ret -1)))))")))
 
 ;; Compact Wave 2 parallel TCP/socket routines (part 3).
 (def- xa-air-rt-w2p-tcp-g-3 ()
@@ -536,9 +515,9 @@
     ;; the connection holds at most 256 KiB). Returns 0 on timeout, hangup or --lib shutdown. Only this connection adds
     ;; to its slot, so a plain add after the check cannot overshoot.
     (parse-s "rt_w2p_tcl_reserve" (($x7 fd tok plen)) (i64) (attrs noguard)
-      "(routine\"rt_w2p_tcl_reserve\"(($x7 fd tok plen))->(i64)(attrs noguard)(let*(($x2 raw_ab(and(+ plen
-  4119)-4096)nsz(if(==(arch-id)1)16384 4096)ab(if(<= raw_ab nsz)nsz raw_ab))(cslot ptr(i64->ptr(call
-  \"rt_w2p_cpend_slot\"tok)))(gptr ptr(i64->ptr(sym-addr\"rt_remote_pend\")))($x2 bms 1 waited 0 t0(call
+      "(routine\"rt_w2p_tcl_reserve\"(($x7 fd tok plen))->(i64)(attrs noguard)(let*(($x2 tok_id tok buf_have 0 raw_ab(and(+ plen
+  4119)-4096)nsz(if(==(arch-id)1)16384 4096)ab(if(<= raw_ab nsz)nsz raw_ab)))(impl(aarch64-os(progn))(aarch64(set! buf_have(shr tok 32))(set! tok_id(and tok 4294967295)))(portable(progn)))(let*((cslot ptr(i64->ptr(call
+  \"rt_w2p_cpend_slot\"tok_id)))(gptr ptr(i64->ptr(sym-addr\"rt_remote_pend\")))($x2 bms 1 waited 0 t0(call
   \"rt_w1s_now_ns\"))(pfd ptr(alloca 8))(ts ptr(alloca 16))(avail ptr(alloca 8)))(while(== 1 1)($x8(cnt(and
   (load-acq i64 cslot 0)1099511627775)after_c(+ cnt ab))(if(or(== cnt 0)(u<= after_c 16777216))($x8(gtot(+
   (xadd i64 gptr 0 ab)ab)cap(if(u<= after_c 262144)301989888 268435456))($x11(u<= gtot cap)(xadd i64 cslot 0
@@ -549,9 +528,9 @@
   4(trunc i16 8192))))(store i16 pfd 6(trunc i16 0))($x3 ts 0 0 8(* bms 1000000))(let((prc i64(sys ppoll(
   ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(== prc -4)(continue))($x14(< prc 0)0)(if(> prc 0)($x9(rev(and(zext
   i64(load i16 pfd 6))65535))($x14(!=(and rev 56)0)0)($x12(and rev 8192)(progn(store i64 avail 0 0)($x9(irc(
-  sys ioctl fd 21531(ptr->i64 avail)))($x14(and(>= irc 0)(u<($x29 avail 0)plen))0))($x3 ts 0 0 8(* bms
+  sys ioctl fd 21531(ptr->i64 avail)))($x14(and(>= irc 0)(u<(+($x29 avail 0)buf_have)plen))0))($x3 ts 0 0 8(* bms
   1000000))(sys-void nanosleep(ptr->i64 ts)0))))))($x23 waited bms)(set! bms(shl bms 1))($x15(> bms 50)bms
-  50))(ret 0)))")))
+  50))(ret 0))))")))
 
 ;; Compact Wave 2 parallel TCP/socket routines (part 6).
 (def- xa-air-rt-w2p-tcp-g-6 ()
@@ -560,7 +539,7 @@
       "(routine\"rt_w2p_tcp_conn_loop\"((fd i64))-> nil(attrs noguard)($x9(cnt_a_i(sym-addr
   \"rt_tcp_conn_cnt\")hs_ok 0 tok 0)($x15(u<(load-acq i64(i64->ptr cnt_a_i)0)128)hs_ok(call
   \"rt_w2p_nsec_server_hs\"fd))(if(!= hs_ok 1)(call\"rt_w2p_hs_rel\"fd)(progn(set! tok(call
-  \"rt_w2p_cpend_claim\"))($x9(hdr_i(ptr->i64(alloca 16))bgt_i(ptr->i64(alloca 24)))(while(!= tok 0)(
+  \"rt_w2p_cpend_claim\"))(impl(aarch64-os($x9(hdr_i(ptr->i64(alloca 16))bgt_i(ptr->i64(alloca 24)))(while(!= tok 0)(
   $x13(call\"rt_w2p_read_exact\"fd hdr_i 12)(break))(let*((hp ptr(i64->ptr hdr_i))($x2 plen($x29 hp 0)
   dst_pid(load i64 hp 4)))(if(u> plen 16777216)(break))(if(==(call\"rt_w2p_tcl_reserve\"fd tok plen)0)(break
   ))(let((msg i64(call\"rt_w2p_msg_alloc\"plen)))(if(== msg 0)(progn(call-void
@@ -572,7 +551,20 @@
   \"rt_w2p_msg_free\"msg)(break))))($x9(dst_node(shr dst_pid 32)dst_local(and dst_pid 4294967295)my_node(
   load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0))(if(== dst_node my_node)(let((act i64(call
   \"rt_w2p_actor_lookup\"dst_local)))(if(or(== act 0)(==(call\"rt_w2p_actor_send_if_alive\"act msg)0))(
-  call-void\"rt_w2p_msg_free\"msg)))(call-void\"rt_w2p_msg_free\"msg)))))))))($x12 tok(xadd i64(i64->ptr(call
+  call-void\"rt_w2p_msg_free\"msg)))(call-void\"rt_w2p_msg_free\"msg))))))))(aarch64($x9(hdr_i(ptr->i64(alloca 16))bgt_i(ptr->i64(alloca 24))rbuf(ptr->i64(alloca 4096))rpos 0 rlen 0)(let((pfd ptr(alloca 8))(ts ptr(alloca 16)))(impl(static(progn))(portable(store i32 pfd 0(trunc i32 fd))(store i16 pfd 4(trunc i16 1))))(while(!= tok 0)(let((hp ptr(i64->ptr hdr_i))(hok i64 1))(if(>=(- rlen rpos)12)(let((rp ptr(i64->ptr(+ rbuf rpos))))(store i64 hp 0(load i64 rp 0))(store i32 hp 8(load i32 rp 8))($x23 rpos 12))(let((hoff i64 0))(while(< rpos rlen)(store i8 hp hoff(load i8(i64->ptr rbuf)rpos))($x23 rpos 1)($x23 hoff 1))($x10 rpos 0 rlen 0)(while(< hoff 12)(impl(static(progn))(portable(if(!=(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)(progn(set! hok 0)(break)))(store i16 pfd 6(trunc i16 0))($x3 ts 0 0 8 100000000)(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(or(== prc 0)(== prc -4))(continue)))))($x9(rc(sys read fd rbuf 4096))(if(== rc -4)(continue))(if(<= rc 0)(progn(set! hok 0)(break)))(set! rlen rc)(let*((rem i64(- 12 hoff))(tk i64(if(< rlen rem)rlen rem))(k i64 0))(while(< k tk)(store i8 hp(+ hoff k)(load i8(i64->ptr rbuf)k))($x23 k 1))(set! rpos tk)($x23 hoff tk))))))($x13 hok(break))($x8(plen($x29 hp 0)dst_pid(load i64 hp 4))(if(u> plen 16777216)(break))(if(==(call\"rt_w2p_tcl_reserve\"fd(or tok(shl(- rlen rpos)32))plen)0)(break))(let((msg i64(call\"rt_w2p_msg_alloc\"plen)))(if(== msg 0)(progn(call-void\"rt_w2p_tcl_unreserve\"tok plen)(break)))($x45 msg 16(or(shl 1 62)(shl 1 61)(shl tok 32)plen))(let((pok i64 1)(poff i64 0)(dst i64(+ msg 24)))(if(> plen 0)(progn($x9(have(- rlen rpos))(if(> have 0)($x9(tk(if(u< have plen)have plen))(if(u>= tk 64)(call-void\"rt_w1f_u8_copy_avx\"dst(+ rbuf rpos)tk)(memcpy(i64->ptr dst)(i64->ptr(+ rbuf rpos))tk))($x23 rpos tk)($x23 poff tk))))(if(< poff plen)(progn($x10 rpos 0 rlen 0)(if(u>=(- plen poff)2048)(if(==(call\"rt_w2p_read_exact\"fd(+ dst poff)(- plen poff))0)(set! pok 0))(while(< poff plen)(impl(static(progn))(portable(if(!=(load-acq i64(i64->ptr(sym-addr\"rt_lib_stopping\"))0)0)(progn(set! pok 0)(break)))(store i16 pfd 6(trunc i16 0))($x3 ts 0 0 8 100000000)(let((prc i64(sys ppoll(ptr->i64 pfd)1(ptr->i64 ts)0 8)))(if(or(== prc 0)(== prc -4))(continue)))))($x9(rc(sys read fd rbuf 4096))(if(== rc -4)(continue))(if(<= rc 0)(progn(set! pok 0)(break)))(set! rlen rc)($x8(rem(- plen poff)tk(if(u< rlen rem)rlen rem))(if(u>= tk 64)(call-void\"rt_w1f_u8_copy_avx\"(+ dst poff)rbuf tk)(memcpy(i64->ptr(+ dst poff))(i64->ptr rbuf)tk))(set! rpos tk)($x23 poff tk)))))))))($x13 pok(progn(call-void\"rt_w2p_msg_free\"msg)(break))))($x3(i64->ptr bgt_i)0 1024 8 262144 16 65536)(let((vend i64(call\"rt_w2p_validate_wire\"(+ msg 24)(+(+ msg 24)plen)0 bgt_i)))(if(!= vend(+(+ msg 24)plen))(progn(call-void\"rt_w2p_msg_free\"msg)(break))))($x9(dst_node(shr dst_pid 32)dst_local(and dst_pid 4294967295)my_node(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0))(if(== dst_node my_node)(let((act i64(call\"rt_w2p_actor_lookup\"dst_local)))(if(or(== act 0)(==(call\"rt_w2p_actor_send_if_alive\"act msg)0))(call-void\"rt_w2p_msg_free\"msg)))(call-void\"rt_w2p_msg_free\"msg))))))))))
+(portable($x9(hdr_i(ptr->i64(alloca 16))bgt_i(ptr->i64(alloca 24)))(while(!= tok 0)(
+  $x13(call\"rt_w2p_read_exact\"fd hdr_i 12)(break))(let*((hp ptr(i64->ptr hdr_i))($x2 plen($x29 hp 0)
+  dst_pid(load i64 hp 4)))(if(u> plen 16777216)(break))(if(==(call\"rt_w2p_tcl_reserve\"fd tok plen)0)(break
+  ))(let((msg i64(call\"rt_w2p_msg_alloc\"plen)))(if(== msg 0)(progn(call-void
+  \"rt_w2p_tcl_unreserve\"tok plen)(break)))
+  ($x45 msg 16(or(shl 1 62)(shl 1 61)(shl tok
+  32)plen))(if(and(> plen 0)(==(call\"rt_w2p_read_exact\"fd(+ msg 24)plen)0))(progn(call-void
+  \"rt_w2p_msg_free\"msg)(break)))($x3(i64->ptr bgt_i)0 1024 8 262144 16 65536)(let((vend i64(call
+  \"rt_w2p_validate_wire\"(+ msg 24)(+(+ msg 24)plen)0 bgt_i)))(if(!= vend(+(+ msg 24)plen))(progn(call-void
+  \"rt_w2p_msg_free\"msg)(break))))($x9(dst_node(shr dst_pid 32)dst_local(and dst_pid 4294967295)my_node(
+  load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0))(if(== dst_node my_node)(let((act i64(call
+  \"rt_w2p_actor_lookup\"dst_local)))(if(or(== act 0)(==(call\"rt_w2p_actor_send_if_alive\"act msg)0))(
+  call-void\"rt_w2p_msg_free\"msg)))(call-void\"rt_w2p_msg_free\"msg)))))))))))($x12 tok(xadd i64(i64->ptr(call
   \"rt_w2p_cpend_slot\"tok))0(- 0(shl 1 62))))(if(== hs_ok 1)(xadd i64(i64->ptr cnt_a_i)0 -1))(sys-void close fd)($x8(tc(
   tc-load base)sb($x6 tc 584)ssz($x6 tc 592)tid(call\"rt_pal_thread_handle\"))(call-void\"rt_w2p_dead_push\"
   sb ssz tc tid))))")))

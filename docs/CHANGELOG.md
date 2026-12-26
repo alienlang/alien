@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 PAL/FFI, lock, and TCP runtime kernels (`src/air/rt/xa_air_rt_pal_ffi.aln`,
+  `src/air/rt/xa_air_rt_w2_par_lock.aln`, `src/air/rt/xa_air_rt_w2_par_tcp.aln`): 16B-aligned ARMv8.5-A
+  MTE-safe NEON `rt_ffi_read_cstr` & `rt_ffi_cstr_to_val` (zero cross-granule loads across 28,464
+  synchronous MTE test cases), lock/atomic contention tightening, and TCP/socket buffer fast paths with
+  `0` `.bss` growth and `0` x86-64 template drift; verified by
+  `tests/multi_target/aarch64/a64_rt_pal_lock_tcp_test.aln`, `xa-air-rt-selftest`, `alien-ir-verify`, and
+  AArch64 TV binding (68/68 tamper kills).
 - Expanded AArch64 peephole optimizations and R5 NEON media leaves (`src/be/a64/xa_be_a64_peep.aln`,
   `src/be/a64/xa_be_a64_r5_leaf.aln`): shift/bitfield (`ubfm`/`sbfm`/`ubfx`/`sbfx`) + `tbz`/`tbnz` folding,
   extended `cset`-gap fusion (`csinc`/`csinv`/`csneg`/`fcsel`/`cbz`/`tbz0`/`eor-bm`/`neg-r`), 12-bit
