@@ -131,10 +131,10 @@
     ;; overflowing shape, -4 strides (when given) that are not compact row-major. On 0, meta holds [RtDtype, numel].
     (def w7dl_check_tensor ((dl (slice u8)) (shape (slice u8)) (strides (slice u8)) (meta (slice u8 mut))) -> i64
       (if (or (slice-null? dl) (< (len dl) 48) (slice-null? meta) (< (len meta) 16)) (return -1))
-      ;; code, bits and lanes are loaded one by one: a caller that just stored them so forwards each store to its load.
-      (let ((nd i64 (load-u32 dl 16)) (i i64 0) (numel i64 1) (step i64 1)
-            (dt i64 (call-leaf w7dl_dtype (bit-or (bit-or (at dl 20) (shl (at dl 21) 8)) (shl (load-u16 dl 22) 16)))))
+      (let ((nd i64 (load-u32 dl 16)) (i i64 0) (numel i64 1) (step i64 1) (dt i64 0))
         (if (or (> nd 8) (and (> nd 0) (or (slice-null? shape) (< (len shape) (* nd 8))))) (return -1))
+        ;; code, bits and lanes are loaded one by one: a caller that just stored them so forwards each store to its load.
+        (set! dt (call-leaf w7dl_dtype (bit-or (bit-or (at dl 20) (shl (at dl 21) 8)) (shl (load-u16 dl 22) 16))))
         (if (< dt 0) (return -2))
         (while (< i nd)
           (let ((d i64 (load-u64 shape (* i 8))))
