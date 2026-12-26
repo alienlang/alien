@@ -1,0 +1,397 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/w4rb_x64_simd_hoist_parity_test.aln -- Wave-4R-B x86-64 backend parity & codegen test:
+;;;   1. Verifies full 64-bit IEEE-754 bit-exact parity (+0.0 vs -0.0 sign bit, NaN, +/-Inf, subnormals) across -O1,
+;;;      -O2 (AVX-512 when host supports it, else fallback), -O2 ALIEN_NO_AVX512=1 (AVX2), -O2 ALIEN_NO_AVX2=1 (scalar),
+;;;      and -Os over trip counts N=0..64, including multi-accumulator f64 reduction (4-value FP return).
+;;;   2. Verifies non-vacuous x86-64 -O2 -g codegen in named kernels: adjacent vcmp*ps/vcmp*pd %k1 -> kmovq/d/w %k1
+;;;      fusion with 0 dead vpmovm2d/q+vpmovd/q2m round-trips, %zmm15 preheader hoisting + vzeroupper exit in f32-blk2!,
+;;;      and vectorized vfmadd231pd codegen in 4-value FP-return f64-red4.
+;;;   3. Vets ALIEN/IRV/objdump via sh/which + sh/safe-exe-p and verifies --verify-ir and alien-ir-verify at -O2.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck count-of join-path run-cmd))
+
+;; Build fixture program exercising 512-bit f32/f64 vcmp+movemask fusion, wide-SIMD hoisting, and 4-acc f64 reduction.
+(def- fixture-src () -> str
+  "(defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+(defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+
+;; Fill f32 vector with signed zeros, NaN, +/-Inf, subnormals, and deterministic fractions.
+(def- fill-f32 ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((k (fxand (fx+ (fx* i 29) seed) 31))
+           (x (cond ((fx= k 0) 0.0) ((fx= k 1) -0.0) ((fx= k 2) 1.0e-38)
+                    ((fx= k 3) (f64/ 0.0 0.0)) ((fx= k 4) (f64/ 1.0 0.0)) ((fx= k 5) (f64/ -1.0 0.0))
+                    (t (f64/ (f64 (fx- k 16)) 4.0)))))
+      (fill-f32 (f32-vec-set v i x) (fx+ i 1) n seed))))
+
+;; Fill f64 vector with signed zeros, NaN, +/-Inf, and half-step values.
+(def- fill-f64 ((v !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec
+  (if (fx>= i n) v
+    (let* ((k (fxand (fx+ (fx* i 13) seed) 15))
+           (x (cond ((fx= k 0) -0.0) ((fx= k 1) 0.0) ((fx= k 2) (f64/ 0.0 0.0))
+                    ((fx= k 3) (f64/ 1.0 0.0)) ((fx= k 4) (f64/ -1.0 0.0))
+                    (t (f64/ (f64 (fx- k 8)) 2.0)))))
+      (fill-f64 (f64-vec-set v i x) (fx+ i 1) n seed))))
+
+;; Fill finite f64 vector with signed zeros and deterministic fractions for multi-accumulator reduction.
+(def- fill-f64-fin ((v !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec
+  (if (fx>= i n) v
+    (let* ((k (fxand (fx+ (fx* i 17) seed) 15))
+           (x (cond ((fx= k 0) -0.0) ((fx= k 1) 0.0) (t (f64/ (f64 (fx- k 8)) 4.0)))))
+      (fill-f64-fin (f64-vec-set v i x) (fx+ i 1) n seed))))
+
+;; 512-bit f32 bitmask accumulator (exercises f32 vcmp+movemask fusion at loop backedge).
+(def f32-mask ((a &f32-vec) (b &f32-vec) (i i64) (n i64) (base i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b i))
+           (bit (fxshl 1 (fx- i base)))
+           (v (f32-fma x 1.25 y)))
+      (f32-mask a b (fx+ i 1) n base (if (f64> v 0.5) (fxor acc bit) acc)))))
+
+;; 512-bit f64 bitmask accumulator (exercises f64 vcmp+movemask fusion).
+(def f64-mask ((a &f64-vec) (b &f64-vec) (i i64) (n i64) (base i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref b i))
+           (bit (fxshl 1 (fx- i base)))
+           (v (f64+ x y)))
+      (f64-mask a b (fx+ i 1) n base (if (f64= v 0.0) (fxor acc bit) acc)))))
+
+;; Wide AVX-512/AVX2 f64 FMA loop returning 4 FP values (exercises xmm0..xmm3 return protection + vzeroupper + wide vfmadd231pd).
+(def f64-red4 ((a &f64-vec) (b &f64-vec) (out !f64-vec) (i i64) (n i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> (values f64 f64 f64 f64)
+  (if (fx>= i n)
+    (let* ((r0 (if (fx> n 0) (f64+ s0 (f64-vec-ref out 0)) s0))
+           (r1 (if (fx> n 1) (f64+ s1 (f64-vec-ref out 1)) s1))
+           (r2 (if (fx> n 2) (f64+ s2 (f64-vec-ref out (fx- n 1))) s2))
+           (r3 (if (fx> n 3) (f64+ s3 (f64-vec-ref out (fx- n 2))) s3)))
+      (values r0 r1 r2 r3))
+    (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref b i))
+           (v (f64-fma x 1.5 y)))
+      (f64-red4 a b (f64-vec-set out i v) (fx+ i 1) n s0 s1 s2 s3))))
+
+;; 512-bit f32 masked select kernel (exercises -0.0/2.0 imm3, vpxor, and stack-broadcast hoisting into zmm15).
+(def f32-blk2! ((i i64) (n i64) (tk !f32-vec) (kf f64)
+                (x0 f64) (x1 f64) (y0 f64) (y1 f64) (z0 f64) (z1 f64)
+                (kf2 f64) (ax0 f64) (ax1 f64) (ay0 f64) (ay1 f64) (az0 f64) (az1 f64)) -> !f32-vec
+  (if (fx>= i n) tk
+    (let* ((vx (f32-vec-ref tk i)) (nx (f32-vec-ref tk (fx+ i 336)))
+           (vy (f32-vec-ref tk (fx+ i 112))) (ny (f32-vec-ref tk (fx+ i 448)))
+           (vz (f32-vec-ref tk (fx+ i 224))) (nz (f32-vec-ref tk (fx+ i 560)))
+           (tx0 (f32-fma x0 vx nx)) (ty0 (f32-fma y0 vy ny)) (tz0 (f32-fma z0 vz nz))
+           (t0 (fmax (fmax tx0 ty0) tz0))
+           (te (fmin (fmin (f32-fma x1 vx nx) (f32-fma y1 vy ny)) (f32-fma z1 vz nz)))
+           (old (f32-vec-ref tk (fx+ i 672))) (ohk (f32-vec-ref tk (fx+ i 784)))
+           (hit1 (f64< (fmax t0 0.0) (fmin te old)))
+           (bt1 (if hit1 t0 old))
+           (tx2 (f32-fma ax0 vx nx)) (ty2 (f32-fma ay0 vy ny)) (tz2 (f32-fma az0 vz nz))
+           (t2 (fmax (fmax tx2 ty2) tz2))
+           (te2 (fmin (fmin (f32-fma ax1 vx nx) (f32-fma ay1 vy ny)) (f32-fma az1 vz nz)))
+           (hit2 (f64< (fmax t2 0.0) (fmin te2 bt1)))
+           (fc1 (if (f64= tx0 t0) 0.0 (if (f64= ty0 t0) 1.0 2.0)))
+           (fc2 (if (f64= tx2 t2) 0.0 (if (f64= ty2 t2) 1.0 2.0)))
+           (hk1 (if hit1 (f32-fma 1.0 kf fc1) ohk))
+           (hk2 (if hit2 (f32-fma 1.0 kf2 fc2) hk1))
+           ((p1 !f32-vec) (f32-vec-set tk (fx+ i 672) (if hit2 t2 bt1))))
+      (f32-blk2! (fx+ i 1) n (f32-vec-set p1 (fx+ i 784) hk2) kf x0 x1 y0 y1 z0 z1 kf2 ax0 ax1 ay0 ay1 az0 az1))))
+
+;; Mix all 64 IEEE-754 bits (4 full 16-bit limbs, preserving bit 63 sign bit of -0.0 vs +0.0) into hash `h`.
+(def- hash-f64-bits ((x f64) (h i64)) -> i64
+  (let* ((b (f64->bits x))
+         (w0 (mod b 65536)) (b1 (/ b 65536))
+         (w1 (mod b1 65536)) (b2 (/ b1 65536))
+         (w2 (mod b2 65536)) (w3 (mod (/ b2 65536) 65536))
+         (h1 (fxand (fx+ (fx* h 131) (if (fixnump w0) w0 0)) 1073741823))
+         (h2 (fxand (fx+ (fx* h1 131) (if (fixnump w1) w1 0)) 1073741823))
+         (h3 (fxand (fx+ (fx* h2 131) (if (fixnump w2) w2 0)) 1073741823)))
+    (fxand (fx+ (fx* h3 131) (if (fixnump w3) w3 0)) 1073741823)))
+
+;; Deterministic full-bit checksum over f32 vector slice `[i, n)`.
+(def- hash-f32 ((v &f32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash-f32 v (fx+ i 1) n (hash-f64-bits (f32-vec-ref v i) h))))
+
+;; Sweep trip counts N in ns and print exact masks + full-64-bit IEEE-754 hashes.
+(def- run-cases ((ns list) (a &f32-vec) (b &f32-vec) (da &f64-vec) (db &f64-vec) (fa &f64-vec) (fb &f64-vec) (acc str)) -> str
+  (if (null ns) acc
+    (let* ((n (car ns))
+           (m1 (f32-mask a b 0 n 0 0))
+           (m2 (f64-mask da db 0 n 0 0))
+           ((tk0 !f32-vec) (fill-f32 (f32-vec-make 1000 0.0) 0 1000 (fx+ n 7)))
+           ((tk1 !f32-vec) (f32-blk2! 0 n tk0 10.0 -0.5 2.5 -0.25 1.75 -0.125 2.25 20.0 -0.75 1.5 -0.5 1.25 -0.25 2.0))
+           (h1 (hash-f32 tk1 672 (fx+ 672 n) 17))
+           (h2 (hash-f32 tk1 784 (fx+ 784 n) h1))
+           (h3 (mv-let (r0 r1 r2 r3) (f64-red4 fa fb (f64-vec-make (if (fx> n 0) n 1) 0.0) 0 n -0.0 0.0 -0.0 0.0)
+                 (hash-f64-bits r3 (hash-f64-bits r2 (hash-f64-bits r1 (hash-f64-bits r0 h2))))))
+           (line (cat (str n) \":\" (str m1) \":\" (str m2) \":\" (str h3) \"\\n\")))
+      (run-cases (cdr ns) a b da db fa fb (cat acc line)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* (((a !f32-vec) (fill-f32 (f32-vec-make 80 0.0) 0 80 3))
+         ((b !f32-vec) (fill-f32 (f32-vec-make 80 0.0) 0 80 11))
+         ((da !f64-vec) (fill-f64 (f64-vec-make 80 0.0) 0 80 5))
+         ((db !f64-vec) (fill-f64 (f64-vec-make 80 0.0) 0 80 9))
+         ((fa !f64-vec) (fill-f64-fin (f64-vec-make 80 0.0) 0 80 13))
+         ((fb !f64-vec) (fill-f64-fin (f64-vec-make 80 0.0) 0 80 19))
+         (zchk (if (fx= (hash-f64-bits 0.0 17) (hash-f64-bits -0.0 17)) \"SIGNFAIL\" \"SIGNOK\"))
+         (out (run-cases '(0 1 7 8 15 16 24 31 32 48 56 64) a b da db fa fb (cat zchk \"\\n\"))))
+    (print out)
+    0))
+")
+
+;; Vet an explicit path or bare command via `sh/safe-exe-p` / `sh/which`, returning absolute path or nil.
+(def- vet-exe ((p str) (cwd str)) -> (? str) (!fs-ro !exec)
+  (cond
+    ((fx= (len p) 0) nil)
+    ((fx= (byte p 0) 47) (if (sh/safe-exe-p p) p nil))
+    ((s/contains p "/")
+     (let* ((rel (if (and (fx>= (len p) 2) (string-eq-at p 0 "./")) (sub p 2 (len p)) p))
+            (abs (join-path cwd rel)))
+       (if (sh/safe-exe-p abs) abs nil)))
+    (t (let ((w (sh/which p))) (if (and (stringp w) (sh/safe-exe-p w)) w nil)))))
+
+;; Resolve a required tool from env override `env-k` (strictly vetted; fail closed if set & invalid), repo `rel`, or PATH `nm`.
+(def- resolve-tool ((env-k str) (rel str) (nm str) (cwd str)) -> (? str) (!fs-ro !exec)
+  (let ((ev (sh/getenv env-k)))
+    (if (and (stringp ev) (fx> (len ev) 0))
+      (vet-exe ev cwd)
+      (let ((p0 (if (fx> (len rel) 0) (vet-exe rel cwd) nil)))
+        (if (not (null p0)) p0 (vet-exe nm cwd))))))
+
+;; Probe host CPU flags and predicted runtime dispatch tier (exact runtime `ALIEN_NO_*`/`ALIEN_FORCE_NO_FMA3` ="1" semantics).
+(def- probe-host-tier () -> bool (!io !exec)
+  (let* ((r (run-cmd (list "cat" "/proc/cpuinfo")))
+         (cpu (if (car r) (cdr r) ""))
+         (f512 (and (s/contains cpu "avx512f") (s/contains cpu "avx512vl") (s/contains cpu "avx512dq") (s/contains cpu "avx512bw")))
+         (fa2 (and (s/contains cpu "avx2") (s/contains cpu "fma")))
+         (no512 (equal (sh/getenv "ALIEN_NO_AVX512") "1"))
+         (noa2 (equal (sh/getenv "ALIEN_NO_AVX2") "1"))
+         (nofma (equal (sh/getenv "ALIEN_FORCE_NO_FMA3") "1"))
+         (a2-ok (and fa2 (not noa2) (not nofma)))
+         (tier (cond ((and f512 a2-ok (not no512)) "AVX-512")
+                     (a2-ok "AVX2")
+                     (t "scalar"))))
+    (print (cat "[INFO] w4rb host_avx512_predicted=" (if (equal tier "AVX-512") "1" "0")
+                " tier=" tier " (avx512_hw=" (if f512 "1" "0") " avx2_hw=" (if fa2 "1" "0") ")"))
+    (equal tier "AVX-512")))
+
+;; Find function header `<pfx...` ending with `>:` in `objdump -d` output `txt` starting at `pos`, or -1.
+(def- find-fn-hdr ((txt str) (pfx str) (pos i64)) -> i64
+  (let ((p (string-find txt pfx pos)))
+    (if (fx< p 0) -1
+      (let ((gt (string-find txt ">" p)))
+        (if (and (fx> gt p) (fx< (fx+ gt 1) (len txt)) (fx= (byte txt (fx+ gt 1)) 58))
+          p (find-fn-hdr txt pfx (fx+ p 1)))))))
+
+;; Extract disassembly slice of function `fnm` (or its `ptw-wrap` twin `fnm.lambda*`) from `objdump -d`.
+(def- fn-disasm ((txt str) (fnm str)) -> str
+  (let* ((p0 (find-fn-hdr txt (cat "<" fnm ".lambda") 0))
+         (p (if (fx>= p0 0) p0 (string-find txt (cat "<" fnm ">:") 0))))
+    (if (fx< p 0) ""
+      (let ((e (string-find txt "\n\n" p)))
+        (if (fx> e p) (sub txt p e) (sub txt p (len txt)))))))
+
+;; Count adjacent dead `vpmovm2d/q` + `vpmovd/q2m` lines in objdump slice `txt`.
+(def- count-dead-k-pairs ((txt str) (pos i64) (n i64) (prev str) (acc i64)) -> i64
+  (if (fx>= pos n) acc
+    (let* ((nl0 (string-find txt "\n" pos))
+           (nl (if (fx< nl0 0) n nl0))
+           (cur (sub txt pos nl))
+           (hit (or (and (s/contains prev "vpmovm2d") (s/contains cur "vpmovd2m"))
+                    (and (s/contains prev "vpmovm2q") (s/contains cur "vpmovq2m")))))
+      (count-dead-k-pairs txt (fx+ nl 1) n cur (if hit (fx+ acc 1) acc)))))
+
+;; Advance past hex digits in `s` starting at `p`.
+(def- hex-end ((s str) (p i64) (n i64)) -> i64
+  (if (fx>= p n) p
+    (let ((b (byte s p)))
+      (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70)))
+        (hex-end s (fx+ p 1) n) p))))
+
+;; Scan hex jump target after a branch mnemonic, skipping spaces/tabs and optional `0x`.
+(def- jmp-hex ((s str) (p i64) (n i64)) -> str
+  (cond
+    ((fx>= p n) "")
+    ((or (fx= (byte s p) 32) (fx= (byte s p) 9)) (jmp-hex s (fx+ p 1) n))
+    ((and (fx< (fx+ p 1) n) (fx= (byte s p) 48) (fx= (byte s (fx+ p 1)) 120)) (jmp-hex s (fx+ p 2) n))
+    (t (sub s p (hex-end s p n)))))
+
+;; Locate objdump address line matching `hex:` in `txt[pos..lim)`, or -1.
+(def- find-addr-line ((txt str) (hex str) (pos i64) (lim i64)) -> i64
+  (let* ((nd (cat hex ":")) (p (string-find txt nd pos)))
+    (if (or (fx< p 0) (fx> p lim)) -1
+      (let* ((nl (string-find txt "\n" (if (fx> p 32) (fx- p 32) 0)))
+             (ls (if (and (fx>= nl 0) (fx< nl p)) (fx+ nl 1) 0)))
+        (if (or (fx= p ls) (fx= (byte txt (fx- p 1)) 32) (fx= (byte txt (fx- p 1)) 9))
+          ls (find-addr-line txt hex (fx+ p 1) lim))))))
+
+;; Find first `vmovup` instruction at or after `pos` whose line contains `%zmm`, or -1.
+(def- find-zmm-vmovup ((txt str) (pos i64)) -> i64
+  (let ((p (string-find txt "vmovup" pos)))
+    (if (fx< p 0) -1
+      (let* ((nl (string-find txt "\n" p)) (e (if (fx>= nl 0) nl (len txt))))
+        (if (s/contains (sub txt p e) "%zmm") p (find-zmm-vmovup txt (fx+ p 6)))))))
+
+;; Split `fn-txt` into `(preheader . zmm-loop-body)` bounded by the first ZMM back-edge (`jle`/`jb`/`jl`/`jne`).
+(def- split-zmm-loop ((txt str) (pos i64)) -> (pair str str)
+  (let ((pz (find-zmm-vmovup txt pos)))
+    (if (fx< pz 0)
+      (cons "" "")
+      (let* ((vz (string-find txt "vzeroupper" pz))
+             (lim (if (fx> vz pz) vz (len txt)))
+             (scan (lambda (self (q i64)) -> (pair str str)
+                     (let ((j (string-find txt "\tj" q)))
+                       (if (or (fx< j 0) (fx>= j lim)) (cons "" "")
+                         (let* ((sp (string-find txt " " j))
+                                (hx (if (and (fx> sp j) (fx< sp lim)) (jmp-hex txt sp lim) ""))
+                                (p0 (if (fx> (len hx) 0) (find-addr-line txt hx 0 pz) -1)))
+                           (if (and (fx>= p0 0) (fx<= p0 pz))
+                             (cons (sub txt 0 p0) (sub txt p0 (fx+ sp 1)))
+                             (self self (fx+ j 2)))))))))
+        (scan scan pz)))))
+
+;; Execute compiled binary with optional env override via `env`.
+(def- run-env ((ev str) (bin str)) -> (pair bool str) (!io !exec)
+  (if (equal ev "") (run-cmd (list bin)) (run-cmd (list "env" ev bin))))
+
+;; Count adjacent fused `vcmp*<sfx> ...,%k1` followed directly by `kmov{q,d,w} %k1,...` lines in objdump slice `txt`.
+(def- count-fused-vcmp-kmov ((txt str) (sfx str) (pos i64) (n i64) (prev str) (acc i64)) -> i64
+  (if (fx>= pos n) acc
+    (let* ((nl0 (string-find txt "\n" pos))
+           (nl (if (fx< nl0 0) n nl0))
+           (cur (sub txt pos nl))
+           (p-ok (and (s/contains prev "vcmp") (s/contains prev sfx) (s/contains prev ",%k1")))
+           (c-ok (and (or (s/contains cur "kmovq") (s/contains cur "kmovd") (s/contains cur "kmovw"))
+                      (s/contains cur "%k1,"))))
+      (count-fused-vcmp-kmov txt sfx (fx+ nl 1) n cur (if (and p-ok c-ok) (fx+ acc 1) acc)))))
+
+;; Count lines in objdump slice `txt` containing mnemonic `mn` and a wide (`%zmm` or `%ymm`) register operand.
+(def- count-wide-insn ((txt str) (mn str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n) acc
+    (let* ((nl0 (string-find txt "\n" pos))
+           (nl (if (fx< nl0 0) n nl0))
+           (cur (sub txt pos nl))
+           (hit (and (s/contains cur mn) (or (s/contains cur "%zmm") (s/contains cur "%ymm")))))
+      (count-wide-insn txt mn (fx+ nl 1) n (if hit (fx+ acc 1) acc)))))
+
+;; Verify every reachable exit path from the ZMM loop in `post` executes `vzeroupper` before `\tret`
+;; via a strictly self-tail-recursive, fuel-bounded worklist CFG walk (fail-closed on unknown jumps/EOF).
+(def- exit-paths-vzu-before-ret ((post str)) -> bool
+  (let* ((n (len post))
+         (nl0 (string-find post "\n" 0)))
+    (if (fx< nl0 0)
+      nil
+      (let* ((start (fx+ nl0 1))
+             (skey (fxshl start 1))
+             (walk
+               (lambda (self (pos i64) (seen i64) (got-ret i64) (wl (list i64)) (vis (list i64)) (fuel i64)) -> bool
+                 (cond
+                   ((fx<= fuel 0) nil)
+                   ((fx< pos 0)
+                    (if (null wl)
+                      (fx= got-ret 1)
+                      (let ((k (car wl)) (rest (cdr wl)))
+                        (if (member k vis)
+                          (self self -1 0 got-ret rest vis (fx- fuel 1))
+                          (self self (fxshr k 1) (fxand k 1) got-ret rest (cons k vis) (fx- fuel 1))))))
+                   ((fx>= pos n) nil)
+                   (t
+                    (let* ((nl1 (string-find post "\n" pos))
+                           (nl (if (fx< nl1 0) n nl1))
+                           (cur (sub post pos nl)))
+                      (cond
+                        ((s/contains cur "vzeroupper")
+                         (self self (fx+ nl 1) 1 got-ret wl vis (fx- fuel 1)))
+                        ((s/contains cur "\tret")
+                         (if (fx= seen 1) (self self -1 0 1 wl vis (fx- fuel 1)) nil))
+                        ((s/contains cur ">:") nil)
+                        ((s/contains cur "\tj")
+                         (let* ((j (string-find cur "\tj" 0))
+                                (sp (string-find cur " " j))
+                                (hx (if (fx> sp j) (jmp-hex cur sp (len cur)) ""))
+                                (tp (if (fx> (len hx) 0) (find-addr-line post hx 0 n) -1)))
+                           (cond
+                             ((fx< tp 0) nil)
+                             ((s/contains cur "\tjmp")
+                              (self self -1 0 got-ret (cons (fx+ (fxshl tp 1) seen) wl) vis (fx- fuel 1)))
+                             (t
+                              (self self -1 0 got-ret
+                                    (cons (fx+ (fxshl (fx+ nl 1) 1) seen)
+                                          (cons (fx+ (fxshl tp 1) seen) wl))
+                                    vis (fx- fuel 1))))))
+                        ((s/contains cur "%zmm")
+                         (self self (fx+ nl 1) 0 got-ret wl vis (fx- fuel 1)))
+                        (t (self self (fx+ nl 1) seen got-ret wl vis (fx- fuel 1))))))))))
+        (walk walk start 0 0 nil (list skey) 2048)))))
+
+;; Verify positive firing in named `-O2 -g` kernels: adjacent vcmp*ps/pd %k1 -> kmov, hoisted %zmm15 + exit vzeroupper, and wide f64-red4.
+(def- check-disasm ((alien str) (objdump str) (src str) (wd str)) -> i64 (!io !exec)
+  (let* ((b2g (join-path wd "fx_o2g"))
+         (c2g (run-cmd (list alien "-O2" "-g" "--lib-dir" "lib" "--file" src "--bin" b2g)))
+         (od (if (car c2g) (run-cmd (list objdump "-d" b2g)) (cons nil "o2g build fail")))
+         (dis (if (car od) (cdr od) ""))
+         (d32 (fn-disasm dis "f32-mask")) (d64 (fn-disasm dis "f64-mask"))
+         (dblk (fn-disasm dis "f32-blk2!")) (dred (fn-disasm dis "f64-red4"))
+         (dk32 (count-dead-k-pairs d32 0 (len d32) "" 0)) (dk64 (count-dead-k-pairs d64 0 (len d64) "" 0))
+         (f32 (count-fused-vcmp-kmov d32 "ps" 0 (len d32) "" 0))
+         (f64 (count-fused-vcmp-kmov d64 "pd" 0 (len d64) "" 0))
+         (sp (split-zmm-loop dblk 0)) (pre (car sp)) (zb (cdr sp))
+         (post (if (fx> (len zb) 0) (sub dblk (fx+ (len pre) (len zb)) (len dblk)) ""))
+         (pre-def15 (count-of pre ",%zmm15\n" 0 0))
+         (zb-use15 (count-of zb "%zmm15" 0 0))
+         (zb-def15 (count-of zb ",%zmm15\n" 0 0))
+         (exit-vzu-ok (exit-paths-vzu-before-ret post))
+         (red-sp (split-zmm-loop dred 0))
+         (red-body (cdr red-sp))
+         (red-wide (count-wide-insn red-body "vfmadd231pd" 0 (len red-body) 0)))
+    (fx+ (ck (and (car c2g) (car od) (fx> f32 0) (fx= dk32 0))
+             "f32-mask adjacent vcmp*ps %k1 -> kmov with 0 dead vpmovm2d+vpmovd2m"
+             (cat "fused32=" (str f32) " dead_k=" (str dk32)))
+         (fx+ (ck (and (fx> f64 0) (fx= dk64 0))
+                  "f64-mask adjacent vcmp*pd %k1 -> kmov with 0 dead vpmovm2q+vpmovq2m"
+                  (cat "fused64=" (str f64) " dead_k=" (str dk64)))
+              (fx+ (ck (and (fx> pre-def15 0) (fx> zb-use15 0) (fx= zb-def15 0) exit-vzu-ok)
+                       "f32-blk2!: all loop-exit paths execute vzeroupper before ret"
+                       (cat "pre_def15=" (str pre-def15) " loop_use15=" (str zb-use15) " loop_def15=" (str zb-def15)
+                            " exit_vzu_ok=" (if exit-vzu-ok "1" "0")))
+                   (ck (and (fx> (len red-body) 0) (fx> red-wide 0))
+                       "f64-red4: wide AVX-512/AVX2 vfmadd231pd loop + 4-FP return"
+                       (cat "red_body_len=" (str (len red-body)) " red_wide_vfmadd231pd=" (str red-wide))))))))
+
+;; Run full Wave-4R-B parity, IR-verify, and non-vacuous named-kernel disassembly checks.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((cwd0 (sh/cwd)) (cwd (if (stringp cwd0) cwd0 "."))
+         (alien (resolve-tool "ALIEN" "./build/alien" "alien" cwd))
+         (irv (resolve-tool "IRV" "./build/alien-ir-verify" "alien-ir-verify" cwd))
+         (objdump (resolve-tool "OBJDUMP" "" "objdump" cwd)))
+    (if (or (null alien) (null irv) (null objdump))
+      (progn (print (cat "[FAIL] invalid or missing vetted tool: alien=" (str alien) " irv=" (str irv) " objdump=" (str objdump))) 1)
+      (let ((is-512 (probe-host-tier)))
+        (sh/with-temp-dir "w4rb-x64-"
+          (lambda (wd)
+            (let* ((src (join-path wd "fx.aln")) (_wr (write-file src (fixture-src)))
+                   (b1 (join-path wd "fx_o1")) (b2 (join-path wd "fx_o2")) (bs (join-path wd "fx_os"))
+                   (c1 (run-cmd (list alien "-O1" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b1)))
+                   (c2 (run-cmd (list alien "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2)))
+                   (cs (run-cmd (list alien "-Os" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" bs)))
+                   (r1 (if (car c1) (run-env "" b1) (cons nil "o1 build fail"))) (ref (cdr r1))
+                   (r2 (if (car c2) (run-env "" b2) (cons nil "o2 build fail")))
+                   (r2-avx2 (if (car c2) (run-env "ALIEN_NO_AVX512=1" b2) (cons nil "")))
+                   (r2-sc (if (car c2) (run-env "ALIEN_NO_AVX2=1" b2) (cons nil "")))
+                   (rs (if (car cs) (run-env "" bs) (cons nil "")))
+                   (iv (run-cmd (list irv "--arch" "x86-64" "--file" src)))
+                   (fd (check-disasm alien objdump src wd))
+                   (o2-exec (and (car c2) (car r2)))
+                   (avx512-exec (and is-512 o2-exec))
+                   (o2-lbl (if is-512 "x86-64 -O2 AVX-512 == -O1" "x86-64 -O2 (fallback non-AVX512 host) == -O1"))
+                   (tot (fx+ fd
+                             (fx+ (ck (and (car c1) (car r1) (s/contains ref "SIGNOK")) "x86-64 -O1 --verify-ir (full-64b sign bit)" (cdr c1))
+                                  (fx+ (ck (and o2-exec (equal (cdr r2) ref)) o2-lbl (cdr r2))
+                                       (fx+ (ck (and (car r2-avx2) (equal (cdr r2-avx2) ref)) "x86-64 -O2 AVX2 == -O1" (cdr r2-avx2))
+                                            (fx+ (ck (and (car r2-sc) (equal (cdr r2-sc) ref)) "x86-64 -O2 scalar == -O1" (cdr r2-sc))
+                                                 (fx+ (ck (and (car cs) (car rs) (equal (cdr rs) ref)) "x86-64 -Os == -O1" (cdr rs))
+                                                      (ck (car iv) "alien-ir-verify x86-64" (cdr iv))))))))))
+              (print (cat "w4rb_x64_simd_hoist_parity_test: fails=" (str tot)
+                          " host_avx512_predicted=" (if is-512 "1" "0")
+                          " o2_binary_executed=" (if o2-exec "1" "0")
+                          " avx512_executed=" (if avx512-exec "1" "0")))
+              (if (fx= tot 0) 0 1))))))))
