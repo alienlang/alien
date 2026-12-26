@@ -1445,6 +1445,7 @@ test-ml-train: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib --lib-dir bench/ml/train --lib-dir tests/ml/train tests/ml/train/format_dual_scorecard_test.aln; \
 	build/alien-run --lib-dir lib --lib-dir bench/ml/train --lib-dir tests/ml/train tests/ml/train/bench_abba_test.aln; \
+	build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/train tests/ml/train/gate_a_parity_test.aln; \
 	$(MAKE) -C ext/ml test-bmm-ex; \
 	$(MAKE) -C ext/ml test-pinned-async-lt; \
 	$(MAKE) -C ext/ml/train c11-check host-whitebox ALIEN="$$PWD/build/alien" ALIEN_RUN="$$PWD/build/alien-run" ALIEN_IR_VERIFY="$$PWD/build/alien-ir-verify" arena-layout test-pure-aln; \

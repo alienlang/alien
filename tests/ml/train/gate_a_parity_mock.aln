@@ -1,0 +1,365 @@
+;;; tests/ml/train/gate_a_parity_mock.aln -- libalien_train_cuda.so of gate_a_parity_test.aln: the C ABI of
+;;; ext/ml/train/alien_train_cuda.h without a GPU. Arena plans come from the real pure-Alien planner, and the
+;;; engine keeps the state machine of the real one: a probe owns an engine until an apply or a discard, an
+;;; all-ignored window skips, and a nonfinite window rolls back with its gradients cleared. Losses and
+;;; gradients come from gate_a_parity_mock_core.aln. Environment:
+;;;   AT_GATE_LOG=<file>   append one line per call, with the arguments and checksums of every buffer
+;;;   AT_GATE_SM=<major>   the CUDA capability, 9 unless a test says otherwise
+;;;   AT_GATE_FAULT=<name> misbehave: see the uses of fault-p
+;;; Build: build/alien --lib -O2 --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir ext/ml/train
+;;;        --lib-dir tests/ml/train --file <this file> --link-shared <dir>/libalien_train_cuda.so
+
+(import gate_a_parity_mock_core :as mock)
+(import train_planner :as planner)
+
+(extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+
+(def- env ((name str)) -> str !ffi
+  (let ((p (c-getenv name))) (if (= p 0) "" (or (ffi-read-cstr p 4096) ""))))
+(def- fault-p ((name str)) -> bool !ffi (equal (env "AT_GATE_FAULT") name))
+(def- log! ((line str)) -> bool (!ffi !fs)
+  (let ((path (env "AT_GATE_LOG"))) (if (equal path "") nil (append-file path (cat line "\n")))))
+(def- done! ((line str) (rc i64)) -> i64 (!ffi !fs) (log! (cat line " -> " (str rc))) rc)
+(def- crc ((b str)) -> str (str (crc32-ieee-str 0 b 0 (len b))))
+(def- bytes-of ((p int) (n i64)) -> str !ffi (if (or (= p 0) (fx<= n 0)) "" (ffi-read-str p n)))
+
+;; ---- Configurations, read by the byte offsets of AtConfig ----
+
+(def- ci ((c int) (i i64)) -> i64 !ffi (ffi-read-i32 c (fx* i 4)))
+
+(def- n-base ((c int)) -> i64 !ffi
+  (let* ((h (ci c 5)) (i (ci c 6)) (dh (ci c 9)) (q (fx* (ci c 7) dh)) (kv (fx* (ci c 8) dh)))
+    (fx+ (fx* (fx* (ci c 10) h) (fx- 2 (ci c 12)))
+         (fx+ (fx* (ci c 4)
+                   (fx+ (fx* (fx+ q (fx* 2 kv)) h)
+                        (fx+ (fx* h q) (fx+ (fx* (fx* 2 i) h) (fx+ (fx* h i) (fx+ (fx* 2 h) (fx* (ci c 11) (fx* 2 dh))))))))
+              h))))
+
+(def- n-lora ((c int)) -> i64 !ffi
+  (let* ((h (ci c 5)) (i (ci c 6)) (q (fx* (ci c 7) (ci c 9))) (kv (fx* (ci c 8) (ci c 9))))
+    (fx* (ci c 4) (fx* (ci c 20) (fx+ (fx* 7 h) (fx+ (fx* 2 q) (fx+ (fx* 2 kv) (fx* 3 i))))))))
+
+(def- n-train ((e int)) -> i64 !ffi (if (fx= (ci e 2) 0) (n-base e) (n-lora e)))
+
+;; ---- Arena plans ----
+
+(def- write-u64s! ((p int) (off i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-u64 p off (car xs)) (write-u64s! p (fx+ off 8) (cdr xs)))))
+
+(export-c "at_compute_plan" mock-plan ((cfg c-ptr) (out c-ptr)) -> i32 :on-error -1)
+(def mock-plan ((c int) (out int)) -> i64 (!ffi !fs)
+  (let* ((dims (planner/make-modeldims (ci c 4) (ci c 5) (ci c 6) (ci c 7) (ci c 8) (ci c 9) (ci c 10) (ci c 11) (ci c 12)))
+         (p (planner/plan-training-arena-fp8 dims (ci c 2) (ci c 14) (ci c 15) (ci c 17) (ci c 20) (ci c 21) 0 (ci c 24)))
+         (bad (or (not (and (fx= (ci c 0) 2) (fx= (ci c 1) 176) (fx= (ci c 13) -100)))
+                  (fx= (planner/trainplan-valid p) 0)
+                  (and (fx= (ci c 2) 2) (fx= (ci c 19) 1) (not (fault-p "g1"))))))
+    (if bad
+      (done! (cat "plan crc=" (crc (bytes-of c 176))) -1)
+      (progn
+        (c-memset out 0 1136)
+        (ffi-write-i32 out 0 2)
+        (ffi-write-i32 out 4 1136)
+        (write-u64s! out 8 (list (planner/trainplan-n-decay p) (planner/trainplan-n-nodecay p)
+                                 (planner/trainplan-n-train p) (planner/trainplan-n-base p)
+                                 (planner/trainplan-off-w-base p) (planner/trainplan-sz-w-base p)
+                                 (planner/trainplan-off-w-bf16 p) (planner/trainplan-sz-w-bf16 p)
+                                 (planner/trainplan-off-w-master p) (planner/trainplan-sz-w-master p)
+                                 (planner/trainplan-off-grad p) (planner/trainplan-sz-grad p)
+                                 (planner/trainplan-off-adam-m p) (planner/trainplan-sz-adam-m p)
+                                 (planner/trainplan-off-adam-v p) (planner/trainplan-sz-adam-v p)
+                                 (planner/trainplan-off-ckpt p) (planner/trainplan-sz-ckpt p)
+                                 (planner/trainplan-off-persist p) (planner/trainplan-sz-persist p)
+                                 (planner/trainplan-off-in0 p) (planner/trainplan-sz-in0 p)
+                                 (planner/trainplan-off-in1 p) (planner/trainplan-sz-in1 p)
+                                 (planner/trainplan-off-out0 p) (planner/trainplan-sz-out0 p)
+                                 (planner/trainplan-off-out1 p) (planner/trainplan-sz-out1 p)
+                                 (planner/trainplan-off-work p) (planner/trainplan-sz-work p)))
+        (write-u64s! out 1064 (list (planner/trainplan-off-w-fp8 p) (planner/trainplan-sz-w-fp8 p)
+                                    (planner/trainplan-off-w-fp8-t p) (planner/trainplan-sz-w-fp8-t p)
+                                    (planner/trainplan-off-fp8-scales p) (planner/trainplan-sz-fp8-scales p)
+                                    (planner/trainplan-off-fp8-work p) (planner/trainplan-sz-fp8-work p)
+                                    (fx+ (planner/trainplan-total-bytes p) (if (fault-p "plan") 256 0))))
+        (if (and (fault-p "plan13") (fx= (ci c 24) 0)) (ffi-write-u64 out 40 (+ (ffi-read-u64 out 40) 256)))
+        (done! (cat "plan crc=" (crc (bytes-of c 176))) 0)))))
+
+;; ---- Engine state, after the configuration: id@176, optim_step@180, pending@184, probe_nonfinite@188,
+;; ---- pointers to base, adapter and gradients at 192, and the probe metrics at 224. ----
+
+(def- id-of ((e int)) -> i64 !ffi (ffi-read-i32 e 176))
+(def- optim ((e int)) -> i64 !ffi (ffi-read-i32 e 180))
+(def- buf ((e int) (k i64)) -> int !ffi (ffi-read-ptr e (fx+ 192 (fx* k 8))))
+(def- train-buf ((e int)) -> int !ffi (buf e (if (fx= (ci e 2) 0) 0 1)))
+
+(def- count-eng ((text str) (i i64) (n i64)) -> i64
+  (let ((hit (string-find text " eng=" i)))
+    (if (fx< hit 0) n (count-eng text (fx+ hit 5) (fx+ n 1)))))
+
+(def- count-text ((text str) (part str) (i i64) (n i64)) -> i64
+  (let ((hit (string-find text part i)))
+    (if (fx< hit 0) n (count-text text part (fx+ hit 1) (fx+ n 1)))))
+
+;; Which engine of its configuration this is, from the log: twins and controls share one.
+(def- twin ((e int)) -> i64 !ffi (ffi-read-i32 e 216))
+(def- fp8-grpo-p ((e int)) -> bool !ffi (and (fx= (ci e 2) 2) (fx= (ci e 24) 1)))
+(def- mutate! ((e int)) -> i64 !ffi (ffi-write-f32 (train-buf e) 0 9.0) 0)
+
+;; Engines take their number from the log, which a test always asks for.
+(def- next-id () -> i64 (!ffi !fs-ro)
+  (let ((path (env "AT_GATE_LOG")))
+    (if (equal path "") 0 (count-eng (read-file path) 0 0))))
+
+(export-c "at_engine_create" mock-create ((cfg c-ptr) (plan c-ptr) (out c-ptr)) -> i32 :on-error -1)
+(def mock-create ((c int) (plan int) (out int)) -> i64 (!ffi !fs)
+  (let* ((line (cat "create cfg=" (crc (bytes-of c 176)) " plan=" (crc (bytes-of plan 1136))))
+         (overlap (and (= (ffi-read-u64 plan 88) (ffi-read-u64 plan 40)) (> (ffi-read-u64 plan 48) 0)))
+         (fp8 (and (fx= (ci c 24) 1) (not (equal (env "AT_GATE_SM") "9")) (not (equal (env "AT_GATE_SM") "")))))
+    (cond
+      ((and overlap (not (fault-p "overlap"))) (done! line -3))
+      ((and fp8 (not (fault-p "fp8-guard"))) (done! line -6))
+      (t (let ((e (c-calloc 1 512)))
+           (ffi-memcpy e c 176)
+           (ffi-write-i32 e 176 (next-id))
+           (ffi-write-i32 e 216 (count-text (read-file (env "AT_GATE_LOG")) (cat "create cfg=" (crc (bytes-of c 176)) " ") 0 0))
+           (ffi-write-ptr e 192 (c-calloc (fx* (n-base e) 4) 1))
+           (ffi-write-ptr e 200 (c-calloc (fx* (if (fx= (n-lora e) 0) 1 (n-lora e)) 4) 1))
+           (ffi-write-ptr e 208 (c-calloc (fx* (n-train e) 4) 1))
+           (ffi-write-ptr out 0 e)
+           (done! (cat line " eng=" (str (id-of e))) 0))))))
+
+(export-c "at_engine_destroy" mock-destroy ((eng c-ptr)) -> i32 :on-error -1)
+(def mock-destroy ((e int)) -> i64 (!ffi !fs) (done! (cat "destroy " (str (id-of e))) 0))
+
+;; Weights of a seed: one pattern for the base, a smaller one for the adapter.
+(def- fill-weights ((i i64) (n i64) (seed i64) (scale f64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (fill-weights (fx+ i 1) n seed scale
+                  (strbuf-push-u32! sb (f64->f32-bits (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) (fx* seed 101)) 2001) 1000)) scale))))))
+
+(def- put! ((p int) (b str)) -> i64 !ffi (if (fx= (len b) 0) 0 (ffi-write-bytes p (len b) b)))
+
+(export-c "at_engine_init_weights" mock-init ((eng c-ptr) (seed u64)) -> i32 :on-error -1)
+(def mock-init ((e int) (seed0 int)) -> i64 (!ffi !fs)
+  (let ((seed (if (fixnump seed0) seed0 0)))
+  (if (and (fx= (ffi-read-i32 e 184) 1) (not (fault-p "init-probe")))
+    (done! (cat "init " (str (id-of e)) " " (str seed)) -13)
+    (progn
+      (put! (buf e 0) (fill-weights 0 (n-base e) seed 10000.0 (strbuf-new (fx* (n-base e) 4))))
+      (put! (buf e 1) (fill-weights 0 (n-lora e) (fx+ seed 1) 50000.0 (strbuf-new (fx* (n-lora e) 4))))
+      (c-memset (buf e 2) 0 (fx* (n-train e) 4))
+      (ffi-write-i32 e 180 0)
+      (done! (cat "init " (str (id-of e)) " " (str seed)) 0)))))
+
+(def- load ((e int) (k i64) (p int) (n int) (want i64) (width i64) (what str)) -> i64 (!ffi !fs)
+  (let ((line (cat what " " (str (id-of e)) " n=" (str n) " crc=" (crc (bytes-of p (fx* want width))))))
+    (if (not (= n want))
+      (done! line -5)
+      (progn (ffi-memcpy (buf e k) p (fx* want width)) (done! line 0)))))
+
+(export-c "at_engine_load_weights_f32" mock-load-w ((eng c-ptr) (p c-ptr) (n u64)) -> i32 :on-error -1)
+(def mock-load-w ((e int) (p int) (n int)) -> i64 (!ffi !fs) (load e 0 p n (n-base e) 4 "load_weights"))
+(export-c "at_engine_load_lora_f32" mock-load-l ((eng c-ptr) (p c-ptr) (n u64)) -> i32 :on-error -1)
+(def mock-load-l ((e int) (p int) (n int)) -> i64 (!ffi !fs) (load e 1 p n (n-lora e) 4 "load_lora"))
+
+;; A BF16 base becomes the float32 base that a dump would return.
+(def- widen ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (widen b (fx+ i 1) n (strbuf-push-u32! sb (fxshl (bytes-u16-at b (fx* i 2)) 16)))))
+
+(export-c "at_engine_load_base_bf16" mock-load-base ((eng c-ptr) (p c-ptr) (n u64)) -> i32 :on-error -1)
+(def mock-load-base ((e int) (p int) (n int)) -> i64 (!ffi !fs)
+  (let* ((want (n-base e)) (b (bytes-of p (fx* want 2)))
+         (line (cat "load_base " (str (id-of e)) " n=" (str n) " crc=" (crc b))))
+    (if (not (= n want))
+      (done! line -5)
+      (progn (put! (buf e 0) (widen b 0 want (strbuf-new (fx* want 4)))) (done! line 0)))))
+
+(def- dump ((e int) (b str) (p int) (n int) (want i64) (what str)) -> i64 (!ffi !fs)
+  (if (not (= n want))
+    (done! (cat what " " (str (id-of e)) " n=" (str n)) -5)
+    (progn (put! p b) (done! (cat what " " (str (id-of e)) " n=" (str n) " crc=" (crc b)) 0))))
+
+(export-c "at_engine_dump_weights_f32" mock-dump-w ((eng c-ptr) (p c-ptr) (n u64)) -> i32 :on-error -1)
+(def mock-dump-w ((e int) (p int) (n int)) -> i64 (!ffi !fs)
+  (dump e (bytes-of (buf e 0) (fx* (n-base e) 4)) p n (n-base e) "dump_weights"))
+(export-c "at_engine_dump_lora_f32" mock-dump-l ((eng c-ptr) (p c-ptr) (n u64)) -> i32 :on-error -1)
+(def mock-dump-l ((e int) (p int) (n int)) -> i64 (!ffi !fs)
+  (if (and (fault-p "lora-nowrite") (fx= (ci e 2) 1) (fx= (ci e 24) 0))
+    (done! (cat "dump_lora " (str (id-of e)) " n=" (str n)) 0)
+    (dump e (bytes-of (buf e 1) (fx* (n-lora e) 4)) p n (n-lora e) "dump_lora")))
+(def- zero-p ((b str) (i i64)) -> bool
+  (or (fx>= i (len b)) (and (fx= (bytes-u32-at b i) 0) (zero-p b (fx+ i 4)))))
+
+(export-c "at_engine_dump_grads_f32" mock-dump-g ((eng c-ptr) (p c-ptr) (n u64)) -> i32 :on-error -1)
+(def mock-dump-g ((e int) (p int) (n int)) -> i64 (!ffi !fs)
+  (let* ((b (bytes-of (buf e 2) (fx* (n-train e) 4)))
+         ;; A rollback dump is the zeroed slab; the faults write none of it, or only its first half.
+         (zero (zero-p b 0)))
+    (cond ((and zero (fault-p "rollback-nowrite")) (done! (cat "dump_grads " (str (id-of e)) " n=" (str n) " crc=" (crc b)) 0))
+          ((and zero (fault-p "rollback-partial"))
+           (ffi-write-bytes p (fx/ (len b) 2) (sub b 0 (fx/ (len b) 2)))
+           (done! (cat "dump_grads " (str (id-of e)) " n=" (str n) " crc=" (crc b)) 0))
+          (t (dump e (cond ((fault-p "grads-nan") (cat (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) 2143289344)) (sub b 4 (len b))))
+                           ((fault-p "grads-wrong") (mock/boundary-of (n-train e) nil))
+                           ((and (fault-p "boundary") (fx= (n-train e) 1705216)) (mock/boundary-of (n-train e) nil))
+                           ((and (fault-p "boundary2") (fx= (n-train e) 1705216)) (mock/boundary2-of (n-train e) nil))
+                           ((and (fault-p "norm-boundary") (fx= (n-train e) 1705216)) (mock/zeros (len b)))
+                           ((and (fault-p "fp8-lora-grads") (fx= (ci e 2) 1) (fx= (ci e 24) 1) (fx= (ci e 21) 1))
+                            (cat (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (f64->f32-bits 9.0))) (sub b 4 (len b))))
+                           (t b))
+                   p n (n-train e) "dump_grads")))))
+
+(export-c "at_engine_discard_grads" mock-discard ((eng c-ptr)) -> i32 :on-error -1)
+(def mock-discard ((e int)) -> i64 (!ffi !fs)
+  (ffi-write-i32 e 184 0)
+  (c-memset (buf e 2) 0 (fx* (n-train e) 4))
+  (done! (cat "discard " (str (id-of e))) 0))
+
+;; ---- Steps ----
+
+(def- metrics! ((e int) (m int) (loss f64) (kl f64) (clip f64) (valid i64) (bad i64) (skipped i64)) -> i64 !ffi
+  (c-memset m 0 104)
+  (ffi-write-f64 m 0 loss)
+  (ffi-write-f64 m 16 kl)
+  (ffi-write-f64 m 24 clip)
+  (ffi-write-f64 m 32 (if (fault-p "gnorm-nan") (f64/ 0.0 0.0) 0.5))
+  (ffi-write-u64 m 72 (optim e))
+  (ffi-write-u64 m 80 valid)
+  (ffi-write-i32 m 88 bad)
+  (ffi-write-i32 m 92 skipped)
+  (ffi-write-i32 m 96 1)
+  0)
+
+(def- valid-count ((tgts str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (valid-count tgts (fx+ i 1) n (fx+ acc (if (fx= (mock/i32-at tgts i) -100) 0 1)))))
+
+(def- oob-p ((ids str) (i i64) (n i64) (v i64)) -> bool
+  (and (fx< i n) (or (fx< (mock/i32-at ids i) 0) (fx>= (mock/i32-at ids i) v) (oob-p ids (fx+ i 1) n v))))
+
+;; A token whose advantage and delta overflow, and one whose delta clips.
+(def- extreme-p ((lpo str) (adv str) (i i64) (n i64) (positive bool)) -> bool
+  (and (fx< i n)
+       (or (and (f64< (mock/f32-at lpo i) -50.0)
+                (if positive (f64> (mock/f32-at adv i) 0.0) (f64< (mock/f32-at adv i) 0.0)))
+           (extreme-p lpo adv (fx+ i 1) n positive))))
+
+(def- update-loop ((b str) (i i64) (n i64) (delta f64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (update-loop b (fx+ i 1) n delta (strbuf-push-u32! sb (f64->f32-bits (f64- (mock/f32-at b i) delta))))))
+
+;; One committed optimiser step. A fault can make checkpointing or a CUDA graph land somewhere else.
+(def- commit! ((e int) (lr f64)) -> i64 !ffi
+  (let* ((n (n-train e))
+         (extra (if (or (and (fault-p "lora-drift") (fx= (ci e 21) 1) (fx= (ci e 2) 1))
+                        (and (fault-p "graph") (fx= (ci e 22) 1))
+                        (and (fault-p "fp8-lora-weights") (fx= (ci e 24) 1) (fx= (ci e 21) 1) (fx= (ci e 2) 1))
+                        (and (fault-p "fp8-graph") (fx= (ci e 24) 1) (fx= (ci e 22) 1) (fx= (ci e 2) 0))
+                        (and (fault-p "det-replay") (fx= (ci e 24) 1) (fx>= (twin e) 3))
+                        (and (fault-p "fp8-grpo-drift") (fp8-grpo-p e) (fx= (twin e) 0) (fx= (optim e) 1))) 0.001 0.0)))
+    (put! (train-buf e) (update-loop (bytes-of (train-buf e) (fx* n 4)) 0 n (f64+ lr extra) (strbuf-new (fx* n 4))))
+    (ffi-write-i32 e 180 (fx+ (optim e) 1))
+    (c-memset (buf e 2) 0 (fx* n 4))
+    0))
+
+(def- step-line ((e int) (kind str) (ids str) (tgts str) (lpo str) (adv str) (n int) (lr f64) (sync i64)) -> str !ffi
+  (cat kind " " (str (id-of e)) " n=" (str n) " lr=" (str (f64->f32-bits lr)) " sync=" (str sync)
+       " ids=" (crc ids) " tgts=" (crc tgts)
+       " lpo=" (if (equal lpo "") "-" (crc lpo)) " adv=" (if (equal adv "") "-" (crc adv))))
+
+;; Forward and backward, recording the probe metrics. Returns a status, or 1 for an all-ignored window.
+(def- forward! ((e int) (ids str) (tgts str) (lpo str) (adv str) (m int)) -> i64 !ffi
+  (let* ((n (fx/ (len ids) 4))
+         (valid (valid-count tgts 0 n 0))
+         (bad (if (or (and (fault-p "a0-delta") (not (equal lpo "")) (f64< (mock/f32-at lpo 0) -50.0) (f64= (mock/f32-at adv 0) 0.0))
+                      (and (fault-p "fp8-grpo-clean") (fp8-grpo-p e) (fx= (optim e) 0))
+                      (and (not (equal lpo "")) (extreme-p lpo adv 0 n nil)
+                           (not (and (fault-p "fp8-sticky") (fx= (ci e 16) 2) (fx= (ci e 2) 2))))) 1 0))
+         (loss (f64+ (f64- (mock/loss-of ids tgts)
+                           (if (and (fault-p "fp8-converge") (fx= (ci e 24) 1) (fx= (ci e 2) 0)) 0.0
+                             (f64* 0.03 (f64 (optim e)))))
+                     (cond ((and (fault-p "traj-drift") (fx> (optim e) 0)) 0.1)
+                           ((and (fault-p "replay") (fx= (ci e 22) 1) (fx= (twin e) 1)) 0.01)
+                           ((and (fault-p "fp8-grpo-control") (fp8-grpo-p e) (fx= (twin e) 1)) 0.01)
+                           (t 0.0))))
+         (kl (if (fx= (ci e 2) 2)
+               (f64* (mock/kl-mean (bytes-of (buf e 1) (fx* (n-lora e) 4))) (if (fault-p "kl") 2.0 1.0)) 0.0))
+         (clip (cond ((fault-p "clip-nan") (f64/ 0.0 0.0))
+                     ((fault-p "grpo-clip") 0.5)
+                     ((and (not (equal lpo "")) (extreme-p lpo adv 0 n t)) 1.0)
+                     ((fx= (ci e 2) 2) 0.25)
+                     (t 0.0))))
+    (ffi-write-f64 e 224 loss)
+    (ffi-write-f64 e 232 kl)
+    (ffi-write-f64 e 240 clip)
+    (ffi-write-i32 e 188 bad)
+    (if (and (fx= valid 0) (not (fault-p "empty")))
+      (progn (metrics! e m 0.0 0.0 0.0 0 0 1) 1)
+      (progn (put! (buf e 2) (mock/grads-of (n-train e))) (metrics! e m loss kl clip valid bad 0) 0))))
+
+(def- step ((e int) (kind str) (mode i64) (a int) (b int) (c int) (d int) (n int) (lr f64) (sync i64) (m int)) -> i64 (!ffi !fs)
+  (let* ((count (fx* (fx* (ci e 16) (ci e 14)) (ci e 15)))
+         (ids (bytes-of a (fx* count 4)))
+         (tgts (bytes-of b (fx* count 4)))
+         (lpo (bytes-of c (fx* count 4)))
+         (adv (bytes-of d (fx* count 4)))
+         (line (step-line e kind ids tgts lpo adv n lr sync))
+         (probe (equal kind "probe")))
+    (cond
+      ((or (not (= n count)) (and (not probe) (not (fx= mode (ci e 2))))) (done! line -5))
+      ((and (fx= (ffi-read-i32 e 184) 1) (not (fault-p "probe"))) (done! line -13))
+      ((and (oob-p ids 0 count (ci e 10)) (not (fault-p "oob"))) (done! line -5))
+      (t (let ((r (forward! e ids tgts lpo adv m)))
+           (cond
+             ((fx= r 1) (if (and (fault-p "empty-drift") (fx= (ci e 2) 1)) (mutate! e)) (done! line 0))
+             (probe (ffi-write-i32 e 184 1) (done! line 0))
+             ((fx= (ffi-read-i32 e 188) 1)
+              (if (not (fault-p "skip-grads")) (c-memset (buf e 2) 0 (fx* (n-train e) 4)))
+              (if (and (fault-p "grpo-skip") (fx= (ci e 24) 0)) (mutate! e))
+              (metrics! e m (ffi-read-f64 e 224) (ffi-read-f64 e 232) (ffi-read-f64 e 240) count 1 1)
+              (done! line 0))
+             (t (commit! e lr)
+                (if (and (fault-p "fp8-grpo-recovery") (fp8-grpo-p e) (fx= (optim e) 2)) (ffi-write-i32 e 180 1))
+                (metrics! e m (ffi-read-f64 e 224) (ffi-read-f64 e 232) (ffi-read-f64 e 240) count 0 0)
+                (done! line 0))))))))
+
+(export-c "at_engine_step_pretrain" mock-pretrain
+  ((eng c-ptr) (a c-ptr) (b c-ptr) (n u64) (lr f32) (sync i32) (m c-ptr)) -> i32 :on-error -1)
+(def mock-pretrain ((e int) (a int) (b int) (n int) (lr f64) (sync i64) (m int)) -> i64 (!ffi !fs)
+  (step e "pretrain" 0 a b 0 0 n lr sync m))
+(export-c "at_engine_step_lora_sft" mock-lora
+  ((eng c-ptr) (a c-ptr) (b c-ptr) (n u64) (lr f32) (sync i32) (m c-ptr)) -> i32 :on-error -1)
+(def mock-lora ((e int) (a int) (b int) (n int) (lr f64) (sync i64) (m int)) -> i64 (!ffi !fs)
+  (step e "lora" 1 a b 0 0 n lr sync m))
+(export-c "at_engine_step_grpo" mock-grpo
+  ((eng c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (n u64) (lr f32) (sync i32) (m c-ptr)) -> i32 :on-error -1)
+(def mock-grpo ((e int) (a int) (b int) (c int) (d int) (n int) (lr f64) (sync i64) (m int)) -> i64 (!ffi !fs)
+  (step e "grpo" 2 a b c d n lr sync m))
+(export-c "at_engine_step_fwd_bwd_only" mock-probe
+  ((eng c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (n u64) (m c-ptr)) -> i32 :on-error -1)
+(def mock-probe ((e int) (a int) (b int) (c int) (d int) (n int) (m int)) -> i64 (!ffi !fs)
+  (step e "probe" -1 a b c d n 0.0 0 m))
+
+(export-c "at_engine_apply_optim_only" mock-apply ((eng c-ptr) (lr f32) (m c-ptr)) -> i32 :on-error -1)
+(def mock-apply ((e int) (lr f64) (m int)) -> i64 (!ffi !fs)
+  (let* ((line (cat "apply " (str (id-of e)) " lr=" (str (f64->f32-bits lr))))
+         (applies (ffi-read-i32 e 220))
+         (_ (ffi-write-i32 e 220 (fx+ applies 1))))
+    (if (and (not (fx= (ffi-read-i32 e 184) 1))
+             (not (and (fault-p "dup-apply") (fx= applies 1)))
+             (not (and (fault-p "ignored-apply") (fx= applies 2))))
+      (done! line -13)
+      (let ((bad (if (or (fx= (ffi-read-i32 e 188) 1) (and (f64> lr 1.0e30) (not (fault-p "rollback")))) 1 0)))
+        (ffi-write-i32 e 184 0)
+        (if (fx= bad 1)
+          (progn (if (not (and (fault-p "fp8-skip-grads") (fp8-grpo-p e))) (c-memset (buf e 2) 0 (fx* (n-train e) 4)))
+                 (if (or (and (fault-p "rollback-weights") (f64> lr 1.0e30))
+                         (and (fault-p "fp8-grpo-rollback") (fp8-grpo-p e))) (mutate! e))
+                 (metrics! e m (ffi-read-f64 e 224) (ffi-read-f64 e 232) (ffi-read-f64 e 240) 0 1 1))
+          (progn (commit! e lr)
+                 (if (and (fault-p "fp8-lora-commit") (fx= (ci e 2) 1) (fx= (ci e 24) 1)) (ffi-write-i32 e 180 0))
+                 (metrics! e m (ffi-read-f64 e 224) (ffi-read-f64 e 232) (ffi-read-f64 e 240) 0 0 0)))
+        (done! line 0)))))
