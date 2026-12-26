@@ -1094,9 +1094,9 @@
                             0 cnt) 1 new-mask) 2 sec)))
       (tar-ht-rehash-keys keys d0 0 cnt new-mask sec)))
 
-  ;; Smallest power of two >= need, bounded by [cap, 1024], avoiding mid-unpack rehash up to 512 entries.
+  ;; Smallest power of two >= need, bounded by [cap, 4096], avoiding mid-unpack rehash up to 2048 entries.
   (def- tar-pow2-cap ((need i64) (cap i64)) -> i64
-    (cond ((or (fx>= cap need) (fx>= cap 1024)) cap) ((fx>= need 1024) 1024) (t (fxshl 1 (fx- 64 (i64-clz (fx- need 1)))))))
+    (cond ((or (fx>= cap need) (fx>= cap 4096)) cap) ((fx>= need 4096) 4096) (t (fxshl 1 (fx- 64 (i64-clz (fx- need 1)))))))
 
   ;; Constructs a cold TarSlowAct error sentinel (act = -1) without boxing a Result wrapper on slow TAR paths.
   (def- tar-slow-err ((msg str)) -> TarSlowAct (make-tarslowact -1 0 nil msg 'file 0 0 0))
