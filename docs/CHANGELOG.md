@@ -166,6 +166,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   checks every threshold with compensated summation and a `1e-12` margin on each float limit, so it
   can't pass an input NumPy rejects. Its GPU-free suite pins the boundary vectors and the worker faults.
 
+- The [speculative decoding tie-break probe](ml-serve.md) for AlienServe is now pure Alien and needs no Python, NumPy or
+  Transformers. A new test runs it without a GPU, with the real server on a toy engine. On that tested toy fixture, its
+  trace matched the Python trace byte for byte except for the cosines, which it accumulates in binary64 instead of
+  binary32.
+  The documented CUDA results are historical Python results that were not measured again. The probe records divergence gaps
+  without enforcing a 1-ULP bound, and prompts now use the server's tokenizer, so it no longer cross-checks Hugging Face.
 - AlienOS retired four assembly files. The embedded audit's result record is now Typed Alien-S static data
   (`examples/alien_os/embedded/freestanding/result.als`), checked by strict MIR and object verification on x86-64 and
   AArch64, and `.aln` emitters build the `boot_x64` user entry, fault probes and `boot_probe` entry. Program headers

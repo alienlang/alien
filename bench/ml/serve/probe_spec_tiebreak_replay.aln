@@ -1,0 +1,347 @@
+;;; bench/ml/serve/probe_spec_tiebreak_replay.aln -- Worker of probe_spec_tiebreak.aln, which compiles it with sockets (--acr) and
+;;; links it with libalien_serve_cuda.so. Such a program cannot start processes, so the script runs the servers. Modes:
+;;;   free PORT                              fail if something already accepts connections on PORT
+;;;   complete PORT PID [MS]                 wait for the server process PID, and print the token IDs of all cases as JSON.
+;;;                                          MS, for tests, limits readiness (180000 without it) and each completion (60000)
+;;;   replay MODEL_DIR TARGET SPEC SHA SHA   replay the token IDs of both files through the library, and print the trace, which
+;;;                                          names the digests of the server and of the library
+;;; Exit status: 0 success, 1 any failure.
+(import acr_net :as net)
+(import bench_spec_decode_core :as bench)
+(import ml.llama3_tokenizer :as l3t)
+(import probe_spec_tiebreak_core :as core)
+(import result :as res)
+(import sjson :as j)
+(import str :as s)
+
+(extern-c c-create "as_ffi_create" ((dir c-str) (util-milli i64) (max-blocks i64) (graphs i64)) -> i64)
+(extern-c c-destroy "as_ffi_destroy" ((h i64)) -> void)
+(extern-c c-info "as_ffi_get_info" ((h i64) (field i64)) -> i64)
+(extern-c c-reset "as_ffi_reset_step" ((h i64) (slot i64) (pure i64)) -> void)
+(extern-c c-delta "as_ffi_add_block_delta" ((h i64) (slot i64) (seq i64) (logical i64) (phys i64)) -> i64)
+(extern-c c-token "as_ffi_add_token" ((h i64) (slot i64) (tok i64) (pos i64) (seq i64) (prev i64)) -> i64)
+(extern-c c-decode "as_ffi_add_decode_row" ((h i64) (slot i64) (seq i64) (kv-len i64)) -> i64)
+(extern-c c-prefill "as_ffi_add_prefill_seq" ((h i64) (slot i64) (seq i64) (off i64) (n i64) (kv-len i64)) -> i64)
+(extern-c c-logits "as_ffi_add_logits_row" ((h i64) (slot i64) (idx i64) (temp i64) (top-p i64) (top-k i64) (seed i64) (pos i64)) -> i64)
+(extern-c c-draft "as_ffi_spec_add_draft" ((h i64) (slot i64) (tok i64) (prob i64)) -> i64)
+(extern-c c-launch "as_ffi_launch" ((h i64) (slot i64)) -> i64)
+(extern-c c-wait "as_ffi_wait" ((h i64) (slot i64)) -> i64)
+(extern-c c-sampled "as_ffi_get_sampled" ((h i64) (slot i64) (idx i64)) -> i64)
+(extern-c c-accepted "as_ffi_spec_get_accepted_cnt" ((h i64) (slot i64)) -> i64)
+(extern-c c-accepted-tok "as_ffi_spec_get_accepted_tok" ((h i64) (slot i64) (idx i64)) -> i64)
+(extern-c c-copy-logits "as_engine_copy_logits_fp32" ((h c-ptr) (row i32) (dst c-ptr) (vocab i32)) -> i32)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Tokens of each completion.
+(defmacro max-tokens () 128)
+
+;; Raise unless ok.
+(def- require ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "ERROR: " msg))))
+
+;; Result of an as_ffi_add_* call. The library returns an index or 0, and a negative code for a refusal.
+(def- added ((rc i64) (what str)) -> i64
+  (if (fx>= rc 0) rc (error (cat "ERROR: the engine refused a " what " (" (str rc) ")"))))
+
+;; Value of JSON text. A parse error says so, rather than looking like missing fields.
+(def- decoded ((text str) (what str)) -> any
+  (let ((d (j/decode text)))
+    (if (eq (car d) 'ok) (cdr d) (error (cat "ERROR: " what " is not valid JSON: " (str (cdr d)))))))
+
+;; ---- Live server ----
+
+;; Milliseconds left before a deadline, at most cap and never negative.
+(def- ms-until ((deadline i64) (cap i64)) -> i64 !io
+  (let ((ms (fx/ (fx- deadline (net/acr-monotonic-ns)) 1000000)))
+    (cond ((fx<= ms 0) 0) ((fx< ms cap) ms) (t cap))))
+
+;; Status and body of a response read until it is complete or the deadline passes. This follows the reader in
+;; bench_spec_decode.aln: every read gets only what is left, so a server dripping a byte at a time cannot stretch
+;; one request past its limit, as a timeout on each socket operation would let it.
+(def- receive ((fd i64) (r bench/Reader) (deadline i64)) -> (pair i64 str) !io
+  (let* ((ms (ms-until deadline 60000)) (data (if (fx> ms 0) (net/acr-tcp-read-opt fd 65536 ms) nil)))
+    (if (null data)
+      (cons 0 "no complete response")
+      (match (if (equal data "") (bench/finish r) (bench/feed r data))
+        ((bench/More next) (receive fd next deadline))
+        ((bench/Done reply) (cons (bench/reply-status reply) (bench/reply-body reply)))
+        ((bench/Fail e) (cons 0 e))))))
+
+;; Status and body of a response of the server, within ms in total. The status is 0 without one.
+(def- ask ((port i64) (request str) (ms i64)) -> (pair i64 str) !io
+  (let ((deadline (fx+ (net/acr-monotonic-ns) (fx* ms 1000000))) (fd (net/acr-tcp-connect-opt "127.0.0.1" port ms)))
+    (if (null fd)
+      (cons 0 "no response")
+      (unwind-protect
+        (if (equal (net/acr-tcp-write-opt fd request (ms-until deadline ms)) (len request))
+          (receive fd (bench/reader-new) deadline)
+          (cons 0 "cannot send the request"))
+        (net/acr-tcp-close fd)))))
+
+;; True when the process runs. The shell that started it may not have collected it yet, and then it is a zombie.
+(def- alive-p ((pid str)) -> bool !fs-ro
+  (let ((path (cat "/proc/" pid "/stat")))
+    (and (not (null (sys-stat path)))
+         (let* ((stat (read-file path)) (i (string-find stat ") " 0)))
+           (and (fx>= i 0) (not (equal (sub stat (fx+ i 2) (fx+ i 3)) "Z")))))))
+
+;; Name of the model once the server lists it, before the deadline in nanoseconds. Each request and each wait fits in
+;; what is left, and a list that still comes later, in small pieces, is refused.
+(def- await-model ((port i64) (pid str) (deadline i64)) -> str (!io !fs-ro !actors)
+  (if (not (alive-p pid))
+    (error "ERROR: server exited early")
+    (let ((ms (ms-until deadline 2000)))
+      (if (fx= ms 0)
+        (error "ERROR: server did not become ready")
+        (let ((r (ask port (bench/get-request port "/v1/models") ms)))
+          (if (and (fx= (car r) 200) (fx< (net/acr-monotonic-ns) deadline))
+            (match (bench/parse-models (cdr r)) ((res/Ok model) model) ((res/Err e) (error (cat "ERROR: /v1/models: " e))))
+            (progn (recv-match ((:after (ms-until deadline 250)) nil)) (await-model port pid deadline))))))))
+
+;; Elements of an array of integers from i on.
+(def- ints ((xs (vec i64)) (i i64) (acc (list i64))) -> (list i64)
+  (cond ((fx= i (len xs)) (reverse acc))
+        ((or (not (fixnump (at xs i))) (fx< (at xs i) 0)) (error "ERROR: token ID is not a non-negative integer"))
+        (t (ints xs (fx+ i 1) (cons (at xs i) acc)))))
+
+;; Token IDs of a greedy completion, within ms in total and at most 60 seconds. The discarded warmup may be empty, as in the
+;; Python program.
+(def- complete ((port i64) (model str) (prompt str) (n i64) (ms i64)) -> (list i64) !io
+  (let ((r (ask port (bench/post-request port "/v1/completions" (core/completion-body model prompt n)) (if (fx< ms 60000) ms 60000))))
+    (require (fx= (car r) 200) (cat "completion failed: " (str (car r)) " " (cdr r)))
+    (let* ((choices (j/jget-vec (decoded (cdr r) "completion") "choices" (vec)))
+           (_one (require (fx= (len choices) 1) "completion without a choice"))
+           (ids (j/jget-vec (at choices 0) "token_ids" nil)))
+      (require (vecp ids) "completion without a token_ids array")
+      (ints ids 0 nil))))
+
+;; Name and prompt of every case.
+(def- cases ((ws (list bench/Workload)) (i i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (cond ((null ws) (reverse acc))
+        ((fx= i (bench/case-count)) (cases (cdr ws) 0 acc))
+        (t (cases ws (fx+ i 1) (cons (cons (cat (bench/workload-name (car ws)) "[" (str i) "]") (bench/case-prompt (bench/workload-prompt (car ws)) i)) acc)))))
+
+;; JSON array of integers.
+(def- json-ints ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ",") "]") (json-ints (cdr xs) (cons (str (car xs)) acc))))
+
+;; Token IDs of the completion of every case, as JSON arrays.
+(def- complete-all ((port i64) (model str) (cs (list (pair str str))) (ms i64) (acc (list str))) -> str !io
+  (if (null cs) (cat "[" (string-join (reverse acc) ",") "]")
+    (complete-all port model (cdr cs) ms (cons (json-ints (complete port model (cdr (car cs)) (max-tokens) ms) nil) acc))))
+
+;; ---- Replay ----
+
+;; Library handle, number of logits in a row, and a buffer for one row.
+(struct Engine (h i64) (vocab i64) (buf int))
+
+;; Kind of a replay: tokens of the prompt, most drafts per step, index of the generated token whose logits to keep (or -1),
+;; sequence slot, and first physical block.
+(struct Plan (prompt i64) (spec-k i64) (want i64) (seq i64) (block i64))
+
+;; Position of a replay: all tokens, the index of the drafter, checked verify rows, and the kept step and its logits.
+(struct State (toks core/Toks) (idx core/Index) (rows i64) (step (? core/Step)) (logits (? f32-vec)))
+
+;; Copy n floats from i on.
+(def- read-floats ((p int) (v !f32-vec) (i i64) (n i64)) -> f32-vec !ffi
+  (if (fx= i n) v
+    (let (((v1 !f32-vec) (f32-vec-set v i (ffi-read-f32 p (fx* i 4))))) (read-floats p v1 (fx+ i 1) n))))
+
+;; Logits of a row of the last step.
+(def- row-logits ((e Engine) (row i64)) -> f32-vec !ffi
+  (progn
+    (require (fx= (c-copy-logits (engine-h e) row (engine-buf e) (engine-vocab e)) 0) "cannot copy logits")
+    (read-floats (engine-buf e) (f32-vec-make (engine-vocab e) 0.0) 0 (engine-vocab e))))
+
+;; Run the step that was described in slot 0.
+(def- run-step! ((e Engine)) -> bool !ffi
+  (require (and (fx= (c-launch (engine-h e) 0) 0) (fx= (c-wait (engine-h e) 0) 0)) "step failed"))
+
+;; Describe token tok at a position, and a greedy logits row for it if row is not negative.
+(def- add-token! ((e Engine) (p Plan) (tok i64) (pos i64) (row i64)) -> i64 !ffi
+  (progn (added (c-token (engine-h e) 0 tok pos (plan-seq p) -1) "token")
+         (if (fx< row 0) 0 (added (c-logits (engine-h e) 0 row 0 1000 0 42 pos) "logits row"))))
+
+;; Append the token that row of the last step emitted. The logits are read to check a verify row, or to keep them.
+(def- emit ((e Engine) (p Plan) (st State) (kind str) (tokens i64) (row i64) (drafts (list i64)) (tok i64)) -> State !ffi
+  (let* ((toks (state-toks st)) (size (pvec-len toks)) (verify (not (null drafts)))
+         (keep (fx= (fx- size (plan-prompt p)) (plan-want p)))
+         (_tok (require (and (fx>= tok 0) (fx< tok (engine-vocab e)))
+                        (cat "sampled token " (str tok) " is outside the vocabulary")))
+         (logits (if (or keep verify) (row-logits e row) nil))
+         (best (if (null logits) tok (core/argmax logits)))
+         (_ok (require (fx= best tok) (cat "Non-argmax " kind " row: token " (str tok) ", argmax " (str best))))
+         (next (pvec-push toks tok)))
+    (make-state next (if (fx> (plan-spec-k p) 0) (core/index-end (state-idx st) next size) (state-idx st))
+                (if verify (fx+ (state-rows st) 1) (state-rows st))
+                (if keep (core/make-step kind tokens row drafts tok best) (state-step st))
+                (if keep logits (state-logits st)))))
+
+;; True for a token that ends a completion of Llama 3.1.
+(def- eos-p ((tok i64)) -> bool
+  (or (fx= tok 128001) (fx= tok 128008) (fx= tok 128009)))
+
+;; True when a completion is over.
+(def- over-p ((p Plan) (st State)) -> bool
+  (let* ((toks (state-toks st)) (size (pvec-len toks)))
+    (or (fx>= (fx- size (plan-prompt p)) (max-tokens)) (eos-p (pvec-ref toks (fx- size 1))))))
+
+;; Describe the drafts behind position pos, from row on.
+(def- add-drafts! ((e Engine) (p Plan) (drafts (list i64)) (pos i64) (row i64)) -> i64 !ffi
+  (if (null drafts) 0
+    (progn (add-token! e p (car drafts) (fx+ pos row) row)
+           (added (c-draft (engine-h e) 0 (car drafts) 1000) "draft")
+           (add-drafts! e p (cdr drafts) pos (fx+ row 1)))))
+
+;; Emit the accepted tokens from row on.
+(def- emit-accepted ((e Engine) (p Plan) (st State) (drafts (list i64)) (row i64) (n i64)) -> State !ffi
+  (if (or (fx= row n) (and (fx> row 0) (over-p p st))) st
+    (emit-accepted e p (emit e p st "spec_verify" (fx+ (len drafts) 1) row drafts (c-accepted-tok (engine-h e) 0 row)) drafts (fx+ row 1) n)))
+
+;; Generate the rest of a completion. The last token is not in the KV cache yet.
+(def- generate ((e Engine) (p Plan) (st State)) -> State !ffi
+  (if (over-p p st) st
+    (let* ((h (engine-h e)) (toks (state-toks st)) (pos (fx- (pvec-len toks) 1)) (last (pvec-ref toks pos))
+           (left (fx- (fx- (max-tokens) (fx- (fx+ pos 1) (plan-prompt p))) 1))
+           (drafts (core/propose-draft toks (state-idx st) (if (fx< left (plan-spec-k p)) left (plan-spec-k p))))
+           (n (fx+ (len drafts) 1)))
+      (c-reset h 0 (if (null drafts) 1 0))
+      (add-token! e p last pos 0)
+      (add-drafts! e p drafts pos 1)
+      (if (null drafts) (added (c-decode h 0 (plan-seq p) (fx+ pos 1)) "decode row")
+        (added (c-prefill h 0 (plan-seq p) 0 n (fx+ pos n)) "prefill sequence"))
+      (run-step! e)
+      (generate e p
+        (if (null drafts) (emit e p st "m1_decode" 1 0 nil (c-sampled h 0 0))
+          (let ((count (c-accepted h 0)))
+            (require (and (fx> count 0) (fx<= count n)) "invalid speculative acceptance count")
+            (emit-accepted e p st drafts 0 count)))))))
+
+;; Map logical blocks i to n of the sequence to physical ones.
+(def- add-blocks! ((e Engine) (p Plan) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn (added (c-delta (engine-h e) 0 (plan-seq p) i (fx+ (plan-block p) i)) "block delta") (add-blocks! e p (fx+ i 1) n))))
+
+;; Describe the prompt from i on, and collect it with the n-grams that end inside it.
+(def- add-prompt! ((e Engine) (p Plan) (ids (list i64)) (i i64) (toks core/Toks) (idx core/Index)) -> State !ffi
+  (if (null ids) (make-state toks idx 0 nil nil)
+    (let ((next (pvec-push toks (car ids))))
+      (add-token! e p (car ids) i -1)
+      (add-prompt! e p (cdr ids) (fx+ i 1) next (if (and (fx> i 0) (fx> (plan-spec-k p) 0)) (core/index-end idx next i) idx)))))
+
+;; Replay a completion: the whole prompt in one step, then the generated tokens.
+(def- replay ((e Engine) (p Plan) (ids (list i64))) -> State !ffi
+  (let ((h (engine-h e)) (n (plan-prompt p)))
+    (c-reset h 0 0)
+    (add-blocks! e p 0 (fx/ (fx+ (fx+ n (max-tokens)) 31) 16))
+    (let ((st (add-prompt! e p ids 0 (pvec-empty) (map))))
+      (added (c-prefill h 0 (plan-seq p) 0 n n) "prefill sequence")
+      (added (c-logits h 0 (fx- n 1) 0 1000 0 42 (fx- n 1)) "logits row")
+      (run-step! e)
+      (generate e p (emit e p st "prefill" n 0 nil (c-sampled h 0 0))))))
+
+;; Generated tokens before index i of all tokens.
+(def- generated ((p Plan) (toks core/Toks) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx<= i (plan-prompt p)) acc (generated p toks (fx- i 1) (cons (pvec-ref toks (fx- i 1)) acc))))
+
+;; Replay a completion and require the tokens of the server.
+(def- replay-exact ((e Engine) (p Plan) (ids (list i64)) (want (list i64)) (label str)) -> State !ffi
+  (let ((st (replay e p ids)))
+    (require (fx= (core/first-difference (generated p (state-toks st) (pvec-len (state-toks st)) nil) want 0) -1) (cat label " replay mismatch"))
+    st))
+
+;; Text of one token. Special tokens show their name, and bytes that are not UTF-8 show U+FFFD.
+(def- token-text ((tok any) (id i64)) -> str
+  (let ((name (get (l3t/l3tok-get tok 'id-to-special) id)))
+    (if (stringp name) name (l3t/l3tok-decode tok (list id)))))
+
+;; Texts of tokens by ID.
+(def- token-names ((tok any) (ids (list i64)) (acc (map i64 str))) -> (map i64 str)
+  (if (null ids) acc (token-names tok (cdr ids) (put acc (car ids) (token-text tok (car ids))))))
+
+;; Replay both runs of one case. The prompt uses the server's own Alien tokenizer, so this is not an independent check of it:
+;; the Python version encoded prompts with Hugging Face, and the port does not.
+(def- replay-case ((e Engine) (tok any) (name str) (prompt str) (target (list i64)) (spec (list i64))) -> core/Case !ffi
+  (let* ((bos (l3t/l3tok-special-id tok "<|begin_of_text|>"))
+         (_bos (require (fx>= bos 0) "tokenizer has no <|begin_of_text|> token"))
+         (ids (cons bos (l3t/l3tok-encode tok prompt))) (n (len ids))
+         (split (core/first-difference target spec 0))
+         (a (replay-exact e (make-plan n 0 split 0 0) ids target (cat "Target " name)))
+         (b (replay-exact e (make-plan n 5 split 1 64) ids spec (cat "Spec " name)))
+         (sa (state-step a)) (sb (state-step b)) (la (state-logits a)) (lb (state-logits b)))
+    (if (or (null sa) (null sb) (null la) (null lb))
+      (progn (require (fx= split -1) (cat "no logits at the divergence of " name)) (core/make-case name (len target) (state-rows b) nil))
+      (core/make-case name (len target) (state-rows b) (core/make-split split (fx+ n split) sa sb la lb
+        (token-names tok (append (list (core/step-emitted sa) (core/step-emitted sb)) (append (core/top5 la) (core/top5 lb))) (map)))))))
+
+;; Replay all cases.
+(def- replay-all ((e Engine) (tok any) (cs (list (pair str str))) (targets (list (list i64))) (specs (list (list i64))) (acc (list core/Case)))
+                 -> (list core/Case) !ffi
+  (if (null cs) (reverse acc)
+    (replay-all e tok (cdr cs) (cdr targets) (cdr specs)
+      (cons (replay-case e tok (car (car cs)) (cdr (car cs)) (car targets) (car specs)) acc))))
+
+;; ---- Entry ----
+
+;; Token IDs of every case from i on.
+(def- runs-from ((xs (vec (vec i64))) (i i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx= i (len xs)) (reverse acc)
+    (progn (require (and (vecp (at xs i)) (fx> (len (at xs i)) 0)) "a run in the token IDs file is not a non-empty array")
+           (runs-from xs (fx+ i 1) (cons (ints (at xs i) 0 nil) acc)))))
+
+;; Token IDs of all cases from a file.
+(def- read-runs ((path str)) -> (list (list i64)) !fs-ro
+  (let ((root (decoded (read-file path) "token IDs file")))
+    (require (vecp root) "token IDs file is not an array of runs")
+    (runs-from root 0 nil)))
+
+;; Trace of the replay of all cases.
+(def- trace ((model str) (targets (list (list i64))) (specs (list (list i64))) (bin-sha str) (so-sha str)) -> str (!fs-ro !ffi)
+  (let* ((cs (cases (bench/workloads) 0 nil))
+         (_runs (require (and (fx= (len targets) (len cs)) (fx= (len specs) (len cs)))
+                         "token IDs files do not hold one run for each case"))
+         (loaded (l3t/l3tok-load-hf (cat model "/tokenizer.json")))
+         (tok (if (eq (car loaded) 'ok) (cdr loaded) (error (cat "ERROR: " (str (cdr loaded))))))
+         (h (c-create model 880 256 1))
+         (_h (require (not (fx= h 0)) "cannot create the engine")))
+    (unwind-protect
+      (let* ((vocab (c-info h 4))
+             (_vocab (require (and (fx>= vocab 1) (fx<= vocab 2147483647)) (cat "vocabulary size " (str vocab) " is not usable")))
+             (buf (c-malloc (fx* vocab 4)))
+             (_buf (require (not (= buf 0)) "cannot allocate the logits buffer")))
+        (unwind-protect
+          (core/trace-json bin-sha so-sha (replay-all (make-engine h vocab buf) tok cs targets specs nil))
+          (c-free buf)))
+      (c-destroy h))))
+
+;; A port from the command line.
+(def- port-of ((text str)) -> i64
+  (let ((port (or (s/parse-pos-int text) 0)))
+    (require (and (fixnump port) (fx>= port 1) (fx<= port 65535)) "PORT is not a port")
+    port))
+
+;; Run one mode.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !ffi)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx= (len args) 2) (equal (car args) "free"))
+       (let* ((port (port-of (nth 1 args))) (fd (net/acr-tcp-connect-opt "127.0.0.1" port 250)))
+         (if (null fd) 0
+           (progn (net/acr-tcp-close fd)
+                  (error (cat "ERROR: something already accepts connections on port " (str port)
+                              ", so the probe will not start a server there"))))))
+      ((and (or (fx= (len args) 3) (fx= (len args) 4)) (equal (car args) "complete"))
+       (let* ((port (port-of (nth 1 args))) (pid (nth 2 args))
+              (ms (if (fx= (len args) 3) 180000 (or (s/parse-pos-int (nth 3 args)) 0)))
+              (_ms (require (and (fixnump ms) (fx> ms 0)) "MS is not a limit"))
+              (model (await-model port pid (fx+ (net/acr-monotonic-ns) (fx* ms 1000000)))))
+         (complete port model (bench/warmup-prompt) 16 ms)
+         (let ((runs (complete-all port model (cases (bench/workloads) 0 nil) ms nil)))
+           (require (alive-p pid) "server died during the completions")
+           (print runs))
+         0))
+      ((and (fx= (len args) 6) (equal (car args) "replay"))
+       (print (trace (nth 1 args) (read-runs (nth 2 args)) (read-runs (nth 3 args)) (nth 4 args) (nth 5 args)))
+       0)
+      (t (error "ERROR: usage: free PORT | complete PORT PID [MS] | replay MODEL_DIR TARGET SPEC SHA SHA")))))

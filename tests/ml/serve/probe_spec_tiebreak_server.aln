@@ -1,0 +1,67 @@
+;;; tests/ml/serve/probe_spec_tiebreak_server.aln -- Tiny HTTP stand-in for probe_spec_tiebreak_test.aln, on a port the
+;;; kernel picks. It prints "PORT PID", then answers the models list and completions until the test stops it by that pid.
+;;; Usage, after a build with --acr: probe_spec_tiebreak_server MODE [PID]
+;;; ok answers an empty warmup and then one token a case; dies kills PID at the first completion and keeps answering;
+;;; late sends the models list and drip the completions in three pieces, 600 ms apart; bad and missing spoil token_ids after
+;;; the warmup.
+(import acr_net :as net)
+(import sh :as sh)
+
+;; Sleep.
+(def- nap ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Read a request up to the end of its body. A connection that only probes the port gives "".
+(def- read-request ((fd i64) (got str)) -> str !io
+  (let* ((end (string-find got "\r\n\r\n" 0)) (at-size (string-find got "Content-Length: " 0))
+         (size (if (or (fx< end 0) (fx< at-size 0)) 0 (string-to-number (sub got (fx+ at-size 16) (string-find got "\r" at-size))))))
+    (if (and (fx>= end 0) (>= (len got) (+ (+ end 4) size)))
+      got
+      (let ((data (net/acr-tcp-read-opt fd 65536 5000)))
+        (if (or (null data) (equal data "")) got (read-request fd (cat got data)))))))
+
+;; Response with a JSON body.
+(def- response ((body str)) -> str
+  (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len body)) "\r\n\r\n" body))
+
+;; Body of completion n, where 0 is the discarded warmup.
+(def- completion ((mode str) (n i64)) -> str
+  (cond ((fx= n 0) "{\"choices\":[{\"token_ids\":[]}]}")
+        ((equal mode "bad") "{\"choices\":[{\"token_ids\":[\"x\"]}]}")
+        ((equal mode "missing") "{\"choices\":[{}]}")
+        (t "{\"choices\":[{\"token_ids\":[1]}]}")))
+
+;; Send a response, at once or in three pieces with 600 ms between them.
+(def- reply ((fd i64) (wire str) (slow bool)) -> (? i64) (!io !actors)
+  (let ((third (fx/ (len wire) 3)))
+    (if slow
+      (progn (net/acr-tcp-write-opt fd (sub wire 0 third) 5000) (nap 600)
+             (net/acr-tcp-write-opt fd (sub wire third (fx* third 2)) 5000) (nap 600)
+             (net/acr-tcp-write-opt fd (sub wire (fx* third 2) (len wire)) 5000))
+      (net/acr-tcp-write-opt fd wire 5000))))
+
+;; Answer one connection. The result counts the completions so far, which a probe of the port does not change.
+(def- answer ((mode str) (target str) (fd i64) (posts i64)) -> i64 (!io !exec !actors)
+  (let ((request (read-request fd "")))
+    (cond ((equal request "") posts)
+          ((string-eq-at request 0 "GET ")
+           (reply fd (response "{\"data\":[{\"id\":\"toy\"}]}") (equal mode "late"))
+           posts)
+          (t (if (and (equal mode "dies") (fx= posts 0)) (sh/exec-cmd (list "kill" "-s" "KILL" target) ""))
+             (reply fd (response (completion mode posts)) (equal mode "drip"))
+             (fx+ posts 1)))))
+
+;; Answer connections until none comes for 5 minutes: the probe builds its worker before it looks at the port, and a failed
+;; test leaves nothing behind for long.
+(def- serve ((mode str) (target str) (listener i64) (posts i64)) -> i64 (!io !exec !actors)
+  (let ((fd (net/acr-tcp-accept-opt listener 300000)))
+    (if (null fd) 0
+      (let ((n (unwind-protect (answer mode target fd posts) (net/acr-tcp-close fd))))
+        (serve mode target listener n)))))
+
+;; Listen on a port the kernel picks, name it and this process, then serve.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)
+  (let* ((args (cdr (sys-argv))) (bound (or (net/acr-tcp-listen-opt 0) (error "cannot listen")))
+         (stat (read-file "/proc/self/stat")))
+    (write-stdout (cat (str (cdr bound)) " " (sub stat 0 (string-find stat " " 0)) "\n"))
+    (serve (car args) (if (pairp (cdr args)) (cadr args) "0") (car bound) 0)))

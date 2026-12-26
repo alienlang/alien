@@ -1,0 +1,188 @@
+;;; tests/ml/serve/probe_spec_tiebreak_engine.aln -- Toy libalien_serve_cuda for probe_spec_tiebreak_test.aln, without a GPU.
+;;; It exports what alien-serve and the probe call. The next token depends only on the last two tokens of the sequence and
+;;; on token 8 (the number of the case), which it reads through the block table from paged memory like a KV cache, so wrong
+;;; positions, blocks or drafts change the result. In a verify step, the two best tokens of some contexts swap places by 0.125, like a BF16 tie.
+;;; An engine with 256 blocks belongs to the probe, where PROBE_TEST_FAULT plants one defect by its first letter: token
+;;; changes some results, argmax the logits of all rows, and verify those of the verify rows without such a swap, where
+;;; the runs cannot diverge. The rest refuse a token, fail a launch, report no accepted tokens, or put NaN in the logits.
+
+(module probe_spec_tiebreak_engine
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> i64)
+  (extern-c c-free "free" ((p i64)) -> void)
+  (extern-c c-getenv "getenv" ((name c-str)) -> i64)
+  (extern-c c-time "time" ((t i64)) -> i64)
+
+  ;; Vocabulary size and number of blocks of 16 tokens.
+  (defmacro vocab () 128256)
+  (defmacro blocks () 2048)
+  ;; Offsets in the state: block table (256 sequences of 2560 blocks, 0 for none), paged tokens, and the two steps.
+  (defmacro table-at () 64)
+  (defmacro pages-at () 2621504)
+  (defmacro steps-at () 2752576)
+  ;; Offsets in a step: 4 arrays with id, position, sequence and previous output of 4096 tokens, then the token index, the
+  ;; result and the context hash of 256 rows, and the drafts. The counts of tokens, rows and drafts come first.
+  (defmacro step-size () 68800)
+  (defmacro rows-at () 65600)
+  (defmacro drafts-at () 68672)
+
+  ;; Address of a step.
+  (def- step ((h i64) (slot i64)) -> i64
+    (fx+ h (fx+ (steps-at) (fx* slot (step-size)))))
+
+  ;; Append to one of the counts of a step, and return the old count.
+  (def- count! ((s i64) (off i64)) -> i64 !ffi
+    (let ((n (ffi-read-i32 s off))) (ffi-write-i32 s off (fx+ n 1)) n))
+
+  ;; First byte of the planted defect, or 0.
+  (def- fault ((max-blocks i64)) -> i64 !ffi
+    (let ((p (if (fx= max-blocks 256) (c-getenv "PROBE_TEST_FAULT") 0))) (if (fx= p 0) 0 (ffi-read-u8 p 0))))
+
+  (def- create ((_dir int) (_util i64) (max-blocks i64) (_graphs i64)) -> i64 !ffi
+    (let ((h (c-calloc 1 (fx+ (steps-at) (fx* 2 (step-size)))))) (ffi-write-i32 h 0 (fault max-blocks)) h))
+
+  (def- destroy ((h i64)) -> i64 !ffi (progn (c-free h) 0))
+
+  ;; Fields that the server and the probe read: blocks, tokens in them, vocabulary, longest context, and end tokens.
+  (def- info ((_h i64) (field i64)) -> i64
+    (case field (2 (blocks)) (3 32768) (4 (vocab)) (5 8192) (7 128001) (8 128008) (9 128009) (14 -1) (else 0)))
+
+  (def- reset ((h i64) (slot i64) (_pure i64)) -> i64 !ffi
+    (let ((s (step h slot))) (ffi-write-i32 s 0 0) (ffi-write-i32 s 4 0) (ffi-write-i32 s 8 0) 0))
+
+  (def- delta ((h i64) (_slot i64) (seq i64) (logical i64) (phys i64)) -> i64 !ffi
+    (progn (ffi-write-i32 h (fx+ (table-at) (fx* 4 (fx+ (fx* seq 2560) logical))) (fx+ phys 1)) 0))
+
+  (def- token ((h i64) (slot i64) (id i64) (pos i64) (seq i64) (prev i64)) -> i64 !ffi
+    (if (fx= (ffi-read-i32 h 0) 114) -2
+      (let* ((s (step h slot)) (n (count! s 0)) (off (fx+ 64 (fx* n 4))))
+        (ffi-write-i32 s off id) (ffi-write-i32 s (fx+ off 16384) pos)
+        (ffi-write-i32 s (fx+ off 32768) seq) (ffi-write-i32 s (fx+ off 49152) prev) n)))
+
+  (def- logits-row ((h i64) (slot i64) (idx i64) (_temp i64) (_top-p i64) (_top-k i64) (_seed i64) (_pos i64)) -> i64 !ffi
+    (let* ((s (step h slot)) (n (count! s 4))) (ffi-write-i32 s (fx+ (rows-at) (fx* n 4)) idx) 0))
+
+  (def- draft ((h i64) (slot i64) (id i64) (_prob i64)) -> i64 !ffi
+    (let* ((s (step h slot)) (n (count! s 8))) (ffi-write-i32 s (fx+ (drafts-at) (fx* n 4)) id) n))
+
+  ;; Offset of the paged token at a position of a sequence, or -1 if its block is not mapped.
+  (def- page ((h i64) (seq i64) (pos i64)) -> i64 !ffi
+    (let ((b (ffi-read-i32 h (fx+ (table-at) (fx* 4 (fx+ (fx* seq 2560) (fx/ pos 16)))))))
+      (if (fx= b 0) -1 (fx+ (pages-at) (fx* 4 (fx+ (fx* (fx- b 1) 16) (fxmod pos 16)))))))
+
+  ;; Store the tokens of a step from i on. A previous output is a result of the other step.
+  (def- store ((h i64) (s i64) (other i64) (i i64)) -> bool !ffi
+    (or (fx= i (ffi-read-i32 s 0))
+        (let* ((off (fx+ 64 (fx* i 4))) (prev (ffi-read-i32 s (fx+ off 49152)))
+               (to (page h (ffi-read-i32 s (fx+ off 32768)) (ffi-read-i32 s (fx+ off 16384)))))
+          (and (fx>= to 0)
+               (progn (ffi-write-i32 h to (if (fx< prev 0) (ffi-read-i32 s off) (ffi-read-i32 other (fx+ (fx+ (rows-at) 1024) (fx* prev 4)))))
+                      (store h s other (fx+ i 1)))))))
+
+  ;; Hash of three tokens.
+  (def- mix ((a i64) (b i64) (c i64)) -> i64
+    (fxand (fxshr (fx* (fx+ (fx+ (fx* a 7919) (fx* b 104729)) (fx+ (fx* c 1299709) 12345)) 2654435761) 9) 1048575))
+
+  ;; Token k of 48 that the model writes: letters, a comma, a merged token, half of a character, a newline and spaces.
+  (def- symbol ((k i64)) -> i64
+    (cond ((fx< k 42) (fx+ 50 k)) (t (case k (42 11) (43 256) (44 163) (45 198) (else 220)))))
+
+  ;; Best and second best token of the context with hash h. swap is true in a verify step.
+  (def- best-two ((h i64) (swap bool)) -> (pair i64 i64)
+    (let* ((x (if (fx= (fxmod h 211) 0) 128009 (symbol (fxmod h 48)))) (y0 (symbol (fxmod (fx/ h 48) 48)))
+           (y (cond ((fx= (fxmod h 7) 0) (if (fx= x 128009) 0 128009)) ((fx= x y0) 1) (t y0))))
+      (if (and swap (fx= (fxmod h 61) 0)) (cons y x) (cons x y))))
+
+  ;; Token at a position of a sequence, or 0 for a negative position.
+  (def- token-at ((h i64) (seq i64) (pos i64)) -> i64 !ffi
+    (if (fx< pos 0) 0 (ffi-read-i32 h (page h seq pos))))
+
+  ;; Compute the result of each row from r on.
+  (def- sample ((h i64) (s i64) (r i64)) -> i64 !ffi
+    (if (fx= r (ffi-read-i32 s 4)) 0
+      (let* ((at (fx+ (rows-at) (fx* r 4))) (tok (fx+ 64 (fx* 4 (ffi-read-i32 s at))))
+             (seq (ffi-read-i32 s (fx+ tok 32768))) (pos (ffi-read-i32 s (fx+ tok 16384)))
+             (hash (mix (token-at h seq (fx- pos 1)) (token-at h seq pos) (token-at h seq (if (fx< pos 8) pos 8))))
+             (two (best-two hash (fx> (ffi-read-i32 s 8) 0)))
+             (wrong (and (fx= (ffi-read-i32 h 0) 116) (fx= (fxmod hash 11) 0))))
+        (ffi-write-i32 s (fx+ at 1024) (if wrong (cdr two) (car two)))
+        (ffi-write-i32 s (fx+ at 2048) hash)
+        (sample h s (fx+ r 1)))))
+
+  (def- launch ((h i64) (slot i64)) -> i64 !ffi
+    (let ((s (step h slot)))
+      (cond
+        ((fx= (ffi-read-i32 h 0) 108) -1)
+        ((store h s (step h (fx- 1 slot)) 0) (sample h s 0))
+        (t -16))))
+
+  (def- wait ((h i64) (slot i64)) -> i64 !ffi (progn (ffi-write-i32 h 4 slot) 0))
+
+  (def- sampled ((h i64) (slot i64) (row i64)) -> i64 !ffi
+    (ffi-read-i32 (step h slot) (fx+ (fx+ (rows-at) 1024) (fx* row 4))))
+
+  ;; Number of drafts from i on that equal the results before them, plus one for the last result.
+  (def- matched ((s i64) (i i64)) -> i64 !ffi
+    (if (and (fx< i (ffi-read-i32 s 8)) (fx= (ffi-read-i32 s (fx+ (drafts-at) (fx* i 4))) (ffi-read-i32 s (fx+ (fx+ (rows-at) 1024) (fx* i 4)))))
+      (matched s (fx+ i 1)) (fx+ i 1)))
+
+  (def- accepted ((h i64) (slot i64)) -> i64 !ffi (if (fx= (ffi-read-i32 h 0) 99) 0 (matched (step h slot) 0)))
+
+  ;; Fill a row from token i on. The values are exact in BF16, many of them are equal, and verify steps shift some.
+  ;; Tokens that the tokenizer of the test lacks, from 260 on, get the smallest.
+  (def- fill ((dst int) (i i64) (h i64) (shift f64)) -> i64 !ffi
+    (if (fx= i (vocab)) 0
+      (let ((x (f64- (f64/ (f64 (fxand (fx+ h (fx* i 7919)) 255)) 16.0) (if (fx< i 260) 8.0 24.0))))
+        (ffi-write-f32 dst (fx* i 4) (if (fx= (fxmod i 5) 0) (f64+ x shift) x))
+        (fill dst (fx+ i 1) h shift))))
+
+  (def- copy-logits ((h i64) (row i64) (dst int) (_vocab i64)) -> i64 !ffi
+    (let* ((s (step h (ffi-read-i32 h 4))) (at (fx+ (rows-at) (fx* row 4))) (verify (fx> (ffi-read-i32 s 8) 0))
+           (hash (ffi-read-i32 s (fx+ at 2048))) (two (best-two hash verify)) (bad (ffi-read-i32 h 0)))
+      (fill dst 0 hash (if verify 0.0625 0.0))
+      (ffi-write-f32 dst (fx* 4 (car two)) 23.125)
+      (ffi-write-f32 dst (fx* 4 (cdr two)) 23.0)
+      (if (or (fx= bad 97) (and (fx= bad 118) verify (not (fx= (fxmod hash 61) 0)))) (ffi-write-f32 dst 308 30.0))
+      (if (fx= bad 110) (ffi-write-f32 dst 308 (f64/ 0.0 0.0)))
+      0))
+
+  (def- zero1 ((_a i64)) -> i64 0)
+  (def- zero2 ((_a i64) (_b i64)) -> i64 0)
+  (def- zero3 ((_a i64) (_b i64) (_c i64)) -> i64 0)
+  (def- decode ((_h i64) (_slot i64) (_seq i64) (_n i64)) -> i64 0)
+  (def- prefill ((_h i64) (_slot i64) (_seq i64) (_off i64) (_n i64) (_kv i64)) -> i64 0)
+  (def- bind-fsm ((_h i64) (_slot i64) (_seq i64) (_id i64) (_state i64)) -> i64 0)
+  (def- no-tp ((_d int) (_u i64) (_b i64) (_g i64) (_n i64) (_m i64) (_o i64) (_v int)) -> i64 0)
+  (def- no-schema ((_h i64) (_schema int)) -> i64 -1)
+  (def- max-deltas () -> i64 8192)
+  (def- max-blocks () -> i64 2560)
+  (def- now () -> i64 !ffi (c-time 0))
+
+  (export-c "as_ffi_create" create ((dir c-ptr) (util i64) (max_blocks i64) (graphs i64)) -> i64)
+  (export-c "as_ffi_create_tp" no-tp ((d c-ptr) (u i64) (b i64) (g i64) (n i64) (m i64) (o i64) (v c-ptr)) -> i64)
+  (export-c "as_ffi_destroy" destroy ((h i64)) -> void)
+  (export-c "as_ffi_get_info" info ((h i64) (field i64)) -> i64)
+  (export-c "as_ffi_get_tp_info" zero2 ((h i64) (field i64)) -> i64)
+  (export-c "as_ffi_gpu_mem_used" zero1 ((h i64)) -> i64)
+  (export-c "as_ffi_max_block_deltas" max-deltas () -> i64)
+  (export-c "as_ffi_max_blocks_per_seq" max-blocks () -> i64)
+  (export-c "as_ffi_unix_time_sec" now () -> i64)
+  (export-c "as_ffi_reset_step" reset ((h i64) (slot i64) (pure i64)) -> void)
+  (export-c "as_ffi_set_pure_decode" zero3 ((h i64) (slot i64) (pure i64)) -> void)
+  (export-c "as_ffi_clear_seq_slot" zero2 ((h i64) (seq i64)) -> i64)
+  (export-c "as_ffi_add_block_delta" delta ((h i64) (slot i64) (seq i64) (logical i64) (phys i64)) -> i64)
+  (export-c "as_ffi_add_token" token ((h i64) (slot i64) (id i64) (pos i64) (seq i64) (prev i64)) -> i64)
+  (export-c "as_ffi_add_decode_row" decode ((h i64) (slot i64) (seq i64) (n i64)) -> i64)
+  (export-c "as_ffi_add_prefill_seq" prefill ((h i64) (slot i64) (seq i64) (off i64) (n i64) (kv i64)) -> i64)
+  (export-c "as_ffi_add_logits_row" logits-row ((h i64) (slot i64) (idx i64) (temp i64) (top_p i64) (top_k i64) (seed i64) (pos i64)) -> i64)
+  (export-c "as_ffi_spec_add_draft" draft ((h i64) (slot i64) (id i64) (prob i64)) -> i64)
+  (export-c "as_ffi_launch" launch ((h i64) (slot i64)) -> i64)
+  (export-c "as_ffi_wait" wait ((h i64) (slot i64)) -> i64)
+  (export-c "as_ffi_get_sampled" sampled ((h i64) (slot i64) (row i64)) -> i64)
+  (export-c "as_ffi_spec_get_accepted_cnt" accepted ((h i64) (slot i64)) -> i64)
+  (export-c "as_ffi_spec_get_accepted_tok" sampled ((h i64) (slot i64) (row i64)) -> i64)
+  (export-c "as_engine_copy_logits_fp32" copy-logits ((h i64) (row i32) (dst c-ptr) (vocab i32)) -> i32)
+  (export-c "as_ffi_compile_fsm" no-schema ((h i64) (schema c-ptr)) -> i64)
+  (export-c "as_ffi_fsm_release" zero2 ((h i64) (id i64)) -> void)
+  (export-c "as_ffi_bind_fsm" bind-fsm ((h i64) (slot i64) (seq i64) (id i64) (state i64)) -> i64)
+  (export-c "as_ffi_fsm_start_state" zero2 ((h i64) (id i64)) -> i64)
+  (export-c "as_ffi_fsm_advance_host" decode ((h i64) (id i64) (state i64) (tok i64)) -> i64))

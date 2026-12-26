@@ -14,7 +14,7 @@
           Args args-engine args-port args-command args-launch args-binary args-out args-ref
           Launch launch-env launch-argv launch-env-value split-command
           Cli Help Bad Run parse-args usage-text help-text
-          completion-body get-request post-request
+          quoted completion-body get-request post-request
           Reader Reply reply-status reply-body Step More Done Fail reader-new feed finish
           parse-models Completion completion-text completion-tokens parse-completion
           Reference parse-reference select-index median-index
@@ -298,7 +298,7 @@
             (push-ascii s (fx+ i (fxand d 7)) (strbuf-push-str! out (char-escape (fxshr d 3)))))))))
 
   ;; JSON string.
-  (def- quoted ((s str)) -> str
+  (def quoted ((s str)) -> str
     (push-ascii s 0 (strbuf-push-byte! (strbuf-new (fx+ (len s) 16)) 34)))
 
   ;; Body of a greedy completion request.

@@ -187,7 +187,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   [`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln), run natively
   and under Valgrind Memcheck), the AlienFSM leaf suite, the cache and sampling invariant checks
   ([`tests/ml/serve/verify_invariants_test.aln`](../tests/ml/serve/verify_invariants_test.aln)), the
-  [speculative decoding benchmark suite](../tests/ml/serve/bench_spec_decode_test.aln), the pure-Alien
+  [speculative decoding benchmark suite](../tests/ml/serve/bench_spec_decode_test.aln) and
+  [tie-break probe suite](../tests/ml/serve/probe_spec_tiebreak_test.aln), the pure-Alien
   concurrent HTTP/SSE benchmark harness suite
   ([`tests/ml/serve/bench_harness_test.aln`](../tests/ml/serve/bench_harness_test.aln)), the AlienEmbed
   deterministic corpus generator suite
