@@ -1038,13 +1038,13 @@
 (struct Theme (bg str) (stroke str) (title str) (sub str) (track str) (arm1 str) (arm2 str) (arm3 str) (note-bg str)
   (note-stroke str) (note-fg str))
 
-;; The light theme of the cards.
+;; The light theme of the cards (canonical Alien chart standard).
 (def- light () -> Theme
-  (make-theme "#f6f8fa" "#d0d7de" "#1f2328" "#57606a" "#eaeef2" "#0f766e" "#475569" "#0284c7" "#f1f5f9" "#cbd5e1" "#334155"))
+  (make-theme "#f6f8fa" "#d0d7de" "#1f2328" "#57606a" "#eaeef2" "#0f766e" "#475569" "#0284c7" "#ccfbf1" "#5eead4" "#0f766e"))
 
-;; The dark theme of the cards.
+;; The dark theme of the cards (canonical Alien chart standard).
 (def- dark () -> Theme
-  (make-theme "#161b22" "#30363d" "#f0f6fc" "#94a3b8" "#21262d" "#2dd4bf" "#a5b4c3" "#38bdf8" "#1e293b" "#475569" "#cbd5e1"))
+  (make-theme "#161b22" "#30363d" "#f0f6fc" "#94a3b8" "#21262d" "#2dd4bf" "#94a3b8" "#38bdf8" "#0f3d3b" "#14b8a6" "#2dd4bf"))
 
 ;; The bar color of arm k.
 (def- arm-color ((th Theme) (k i64)) -> str

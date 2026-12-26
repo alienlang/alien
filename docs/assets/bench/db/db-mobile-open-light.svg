@@ -7,35 +7,35 @@
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Teal: AlienDB Mobile · Amber: SQLite3 WAL</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Lower is better (per-row scaled)</text>
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#1f2328">100k Bulk Load</text>
-  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">1.29</tspan> vs <tspan font-weight="600" fill="#d97706">8.21 s</tspan></text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">1.29</tspan> vs <tspan font-weight="600" fill="#b45309">8.21 s</tspan></text>
   <rect x="16.0" y="95.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="105.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="95.5" width="55.8" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="105.0" width="354.0" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="105.0" width="354.0" height="7.5" rx="3.5" fill="#b45309"/>
   <text x="16.0" y="132.5" font-size="14.5" font-weight="700" fill="#1f2328">100k Open View</text>
-  <text x="370.0" y="132.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">1.24</tspan> vs <tspan font-weight="600" fill="#d97706">0.74 ms</tspan></text>
+  <text x="370.0" y="132.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">1.24</tspan> vs <tspan font-weight="600" fill="#b45309">0.74 ms</tspan></text>
   <rect x="16.0" y="139.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="148.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="139.0" width="354.0" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="148.5" width="210.7" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="148.5" width="210.7" height="7.5" rx="3.5" fill="#b45309"/>
   <text x="16.0" y="176.0" font-size="14.5" font-weight="700" fill="#1f2328">W3 1k WAL Sync</text>
-  <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">1.62</tspan> vs <tspan font-weight="600" fill="#d97706">1.86 ms</tspan></text>
+  <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">1.62</tspan> vs <tspan font-weight="600" fill="#b45309">1.86 ms</tspan></text>
   <rect x="16.0" y="182.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="192.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="182.5" width="308.8" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="192.0" width="354.0" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="192.0" width="354.0" height="7.5" rx="3.5" fill="#b45309"/>
   <text x="16.0" y="219.5" font-size="14.5" font-weight="700" fill="#1f2328">W3 1-Row Sync</text>
-  <text x="370.0" y="219.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.32</tspan> vs <tspan font-weight="600" fill="#d97706">0.46 ms</tspan></text>
+  <text x="370.0" y="219.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.32</tspan> vs <tspan font-weight="600" fill="#b45309">0.46 ms</tspan></text>
   <rect x="16.0" y="226.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="235.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="226.0" width="248.0" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="235.5" width="354.0" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="235.5" width="354.0" height="7.5" rx="3.5" fill="#b45309"/>
   <text x="16.0" y="263.0" font-size="14.5" font-weight="700" fill="#1f2328">W3 Point Read</text>
-  <text x="370.0" y="263.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.39</tspan> vs <tspan font-weight="600" fill="#d97706">1.55 us</tspan></text>
+  <text x="370.0" y="263.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.39</tspan> vs <tspan font-weight="600" fill="#b45309">1.55 us</tspan></text>
   <rect x="16.0" y="269.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="279.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="269.5" width="89.1" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="279.0" width="354.0" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="279.0" width="354.0" height="7.5" rx="3.5" fill="#b45309"/>
   <rect x="16.0" y="312.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
   <text x="193.0" y="331.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">100k Load 6.3x faster · W4 10k Sync 64.7 ms</text>
   <text x="193.0" y="349.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">W3 FNV-1a parity · 10k WAL VmHWM 16.6 MiB</text>

@@ -1,71 +1,74 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 382" width="390" height="382" role="img" aria-label="Alien vs Rattle: Compiler, Binary Size, Self-Compile and Core Systems">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 424" width="390" height="424" role="img" aria-label="Alien vs Rattle: Compiler, Binary Size, Self-Compile and Core Systems">
   <style>
-    .t{font:700 13px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
-    .sub{font:400 9.8px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
-    .s{font:600 11px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
-    .l{font:500 10.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+    .t{font:700 13px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}
+    .sub{font:400 9.8px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}
+    .s{font:600 11px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}
+    .l{font:500 10.5px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}
     .v{font:600 10px ui-monospace,SFMono-Regular,Menlo,monospace}
     .p{font:700 9px ui-monospace,SFMono-Regular,Menlo,monospace}
-    .n{font:400 9px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+    .n{font:400 9px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}
+    .cf{font:700 13.1px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}
   </style>
-  <rect x="0.5" y="0.5" width="389" height="381" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+  <rect x="2.0" y="2.0" width="386.0" height="420.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="16" y="23" class="t" fill="#1f2328">Alien vs Rattle: Toolchain, Footprint &amp; Systems</text>
-  <text x="16" y="38" class="sub" fill="#59636e">Static ELF64 vs anthropics/rattle -O3 --whole-program (lower = better)</text>
+  <text x="16" y="38" class="sub" fill="#57606a">Static ELF64 vs anthropics/rattle -O3 --whole-program (lower = better)</text>
   <line x1="16" y1="48" x2="374" y2="48" stroke="#d0d7de" stroke-width="1"/>
   <text x="16" y="68" class="s" fill="#1f2328">Stripped Static Binary (hello)</text>
-  <rect x="276" y="57" width="98" height="16" rx="8" fill="#dafbe1"/>
-  <text x="325" y="68" text-anchor="middle" class="p" fill="#116329">6.91x smaller</text>
+  <rect x="276" y="57" width="98" height="16" rx="8" fill="#ccfbf1"/>
+  <text x="325" y="68" text-anchor="middle" class="p" fill="#0f766e">6.91x smaller</text>
   <text x="16" y="88" class="l" fill="#1f2328">Alien</text>
   <rect x="64" y="78" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="78" width="26" height="12" rx="3" fill="#1a7f37"/>
-  <text x="374" y="88" text-anchor="end" class="v" fill="#1a7f37">9.82 KB</text>
-  <text x="16" y="104" class="l" fill="#59636e">Rattle</text>
+  <rect x="64" y="78" width="26" height="12" rx="3" fill="#0f766e"/>
+  <text x="374" y="88" text-anchor="end" class="v" fill="#0f766e">9.82 KB</text>
+  <text x="16" y="104" class="l" fill="#57606a">Rattle</text>
   <rect x="64" y="94" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="94" width="180" height="12" rx="3" fill="#0969da"/>
-  <text x="374" y="104" text-anchor="end" class="v" fill="#59636e">67.85 KB</text>
+  <rect x="64" y="94" width="180" height="12" rx="3" fill="#0284c7"/>
+  <text x="374" y="104" text-anchor="end" class="v" fill="#57606a">67.85 KB</text>
   <text x="16" y="126" class="s" fill="#1f2328">Self-Compile Fixed Point (parallel vs 24T)</text>
-  <rect x="276" y="115" width="98" height="16" rx="8" fill="#dafbe1"/>
-  <text x="325" y="126" text-anchor="middle" class="p" fill="#116329">2.76x faster</text>
+  <rect x="276" y="115" width="98" height="16" rx="8" fill="#ccfbf1"/>
+  <text x="325" y="126" text-anchor="middle" class="p" fill="#0f766e">2.76x faster</text>
   <text x="16" y="146" class="l" fill="#1f2328">Alien</text>
   <rect x="64" y="136" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="136" width="65" height="12" rx="3" fill="#1a7f37"/>
-  <text x="374" y="146" text-anchor="end" class="v" fill="#1a7f37">17.4 s (parallel)</text>
-  <text x="16" y="162" class="l" fill="#59636e">Rattle</text>
+  <rect x="64" y="136" width="65" height="12" rx="3" fill="#0f766e"/>
+  <text x="374" y="146" text-anchor="end" class="v" fill="#0f766e">17.4 s (parallel)</text>
+  <text x="16" y="162" class="l" fill="#57606a">Rattle</text>
   <rect x="64" y="152" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="152" width="180" height="12" rx="3" fill="#0969da"/>
-  <text x="374" y="162" text-anchor="end" class="v" fill="#59636e">48.0 s (24T)</text>
+  <rect x="64" y="152" width="180" height="12" rx="3" fill="#0284c7"/>
+  <text x="374" y="162" text-anchor="end" class="v" fill="#57606a">48.0 s (24T)</text>
   <text x="16" y="184" class="s" fill="#1f2328">Cold Release Compile (fib42)</text>
-  <rect x="276" y="173" width="98" height="16" rx="8" fill="#dafbe1"/>
-  <text x="325" y="184" text-anchor="middle" class="p" fill="#116329">4.39x faster</text>
+  <rect x="276" y="173" width="98" height="16" rx="8" fill="#ccfbf1"/>
+  <text x="325" y="184" text-anchor="middle" class="p" fill="#0f766e">4.39x faster</text>
   <text x="16" y="204" class="l" fill="#1f2328">Alien</text>
   <rect x="64" y="194" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="194" width="41" height="12" rx="3" fill="#1a7f37"/>
-  <text x="374" y="204" text-anchor="end" class="v" fill="#1a7f37">68.3 ms</text>
-  <text x="16" y="220" class="l" fill="#59636e">Rattle</text>
+  <rect x="64" y="194" width="41" height="12" rx="3" fill="#0f766e"/>
+  <text x="374" y="204" text-anchor="end" class="v" fill="#0f766e">68.3 ms</text>
+  <text x="16" y="220" class="l" fill="#57606a">Rattle</text>
   <rect x="64" y="210" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="210" width="180" height="12" rx="3" fill="#0969da"/>
-  <text x="374" y="220" text-anchor="end" class="v" fill="#59636e">299.8 ms</text>
+  <rect x="64" y="210" width="180" height="12" rx="3" fill="#0284c7"/>
+  <text x="374" y="220" text-anchor="end" class="v" fill="#57606a">299.8 ms</text>
   <text x="16" y="242" class="s" fill="#1f2328">Core Systems: SHA-256 (2 MiB)</text>
-  <rect x="276" y="231" width="98" height="16" rx="8" fill="#dafbe1"/>
-  <text x="325" y="242" text-anchor="middle" class="p" fill="#116329">4.52x faster</text>
+  <rect x="276" y="231" width="98" height="16" rx="8" fill="#ccfbf1"/>
+  <text x="325" y="242" text-anchor="middle" class="p" fill="#0f766e">4.52x faster</text>
   <text x="16" y="262" class="l" fill="#1f2328">Alien</text>
   <rect x="64" y="252" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="252" width="40" height="12" rx="3" fill="#1a7f37"/>
-  <text x="374" y="262" text-anchor="end" class="v" fill="#1a7f37">1.45 ms</text>
-  <text x="16" y="278" class="l" fill="#59636e">Rattle</text>
+  <rect x="64" y="252" width="40" height="12" rx="3" fill="#0f766e"/>
+  <text x="374" y="262" text-anchor="end" class="v" fill="#0f766e">1.45 ms</text>
+  <text x="16" y="278" class="l" fill="#57606a">Rattle</text>
   <rect x="64" y="268" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="268" width="180" height="12" rx="3" fill="#0969da"/>
-  <text x="374" y="278" text-anchor="end" class="v" fill="#59636e">6.54 ms</text>
+  <rect x="64" y="268" width="180" height="12" rx="3" fill="#0284c7"/>
+  <text x="374" y="278" text-anchor="end" class="v" fill="#57606a">6.54 ms</text>
   <text x="16" y="300" class="s" fill="#1f2328">Mesh Ray Tracer (640x480, 8T)</text>
-  <rect x="276" y="289" width="98" height="16" rx="8" fill="#dafbe1"/>
-  <text x="325" y="300" text-anchor="middle" class="p" fill="#116329">1.16x faster</text>
+  <rect x="276" y="289" width="98" height="16" rx="8" fill="#ccfbf1"/>
+  <text x="325" y="300" text-anchor="middle" class="p" fill="#0f766e">1.16x faster</text>
   <text x="16" y="320" class="l" fill="#1f2328">Alien</text>
   <rect x="64" y="310" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="310" width="155" height="12" rx="3" fill="#1a7f37"/>
-  <text x="374" y="320" text-anchor="end" class="v" fill="#1a7f37">119.0 ms</text>
-  <text x="16" y="336" class="l" fill="#59636e">Rattle</text>
+  <rect x="64" y="310" width="155" height="12" rx="3" fill="#0f766e"/>
+  <text x="374" y="320" text-anchor="end" class="v" fill="#0f766e">119.0 ms</text>
+  <text x="16" y="336" class="l" fill="#57606a">Rattle</text>
   <rect x="64" y="326" width="180" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="326" width="180" height="12" rx="3" fill="#0969da"/>
-  <text x="374" y="336" text-anchor="end" class="v" fill="#59636e">137.8 ms</text>
-  <text x="16" y="370" class="n" fill="#59636e">Overall (63 rows): 47 #1 | 2 Tie | 14 Active WIP</text>
+  <rect x="64" y="326" width="180" height="12" rx="3" fill="#0284c7"/>
+  <text x="374" y="336" text-anchor="end" class="v" fill="#57606a">137.8 ms</text>
+  <rect x="16" y="360" width="358" height="48" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="195" y="379" text-anchor="middle" class="cf" fill="#0f766e">63 rows: 47 #1 · 2 Tie · 14 WIP</text>
+  <text x="195" y="398" text-anchor="middle" class="cf" fill="#0f766e">Source: bench/rattle/results.json</text>
 </svg>

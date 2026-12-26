@@ -696,12 +696,40 @@
   (def- text-el (x y attrs txt)
     (cat "  <text x=\"" (fmt1 x) "\" y=\"" (fmt1 y) "\" " attrs ">" (xesc txt) "</text>"))
 
-  ;; Picks the bar color: teal for a lead, slate within 2% of parity, amber when the rival leads.
-  (def- bar-color (g)
+  ;; Picks the right-aligned value text color: teal for a lead, slate within 2% of parity, amber when the rival leads.
+  (def- val-color (g)
     (cond
       ((f64-ge g 1.02) (arm-color "alien_pure"))
       ((f64-ge g 0.98) (arm-color "c_o2"))
       (t (arm-color "rust_o"))))
+
+  ;; Maps each ML overview row label to a distinct, consistent canonical palette color (dark-mapped via resp_svg).
+  (def- row-bar-color (label)
+    (cond
+      ((or (s/starts-with label "PyTorch") (s/starts-with label "Fastest PyTorch")) "#b45309")
+      ((s/starts-with label "JAX") "#0284c7")
+      ((s/starts-with label "ONNX Runtime") "#4f46e5")
+      ((s/starts-with label "vLLM") "#7c3aed")
+      ((s/starts-with label "llama.cpp") "#be185d")
+      ((s/starts-with label "SGLang") "#16a34a")
+      ((s/starts-with label "2x H100") "#0284c7")
+      ((s/starts-with label "4x B300") "#7c3aed")
+      ((s/starts-with label "8x A100 16K") "#be185d")
+      ((s/starts-with label "8x A100") "#4f46e5")
+      ((s/starts-with label "4x A100 70B TP4") "#16a34a")
+      ((s/starts-with label "4x A100 70B RL") "#b45309")
+      ((s/starts-with label "All scored cells") "#0f766e")
+      ((s/starts-with label "A100 BF16") "#4f46e5")
+      ((s/starts-with label "H100 BF16") "#0284c7")
+      ((s/starts-with label "H100 FP8") "#0f766e")
+      ((or (s/starts-with label "A100 diffusion") (s/starts-with label "H100 diffusion")) "#0284c7")
+      ((or (s/starts-with label "A100 embed") (s/starts-with label "H100 embed")) "#4f46e5")
+      ((s/starts-with label "A100 RecSys") "#16a34a")
+      ((s/starts-with label "A100 vision-language") "#7c3aed")
+      ((s/starts-with label "H100 vision-language") "#be185d")
+      ((s/starts-with label "A100 Whisper") "#0f766e")
+      ((s/starts-with label "H100 Whisper") "#b45309")
+      (t (arm-color "alien_pure"))))
 
   ;; Formats a range with two decimals, except within 0.5% of parity where that would print 1.00x.
   (def- fmt-range-short (st)
@@ -717,7 +745,7 @@
           (car tries)
           (fit-row label x (cdr tries))))))
 
-  ;; Emits one row: label, min-max range, geomean, linear bar and the amber 1.0x tick; returns (next-y . acc).
+  ;; Emits one row: label, min-max range, geomean, distinct-colored linear bar and 1.0x reference tick; returns (next-y . acc).
   ;; Longer values take their space from the range, then from the label's font size, down to 13px.
   (def- emit-row (r y vmax acc)
     (let* ((st (at r 1))
@@ -727,7 +755,8 @@
            (short (fmt-range-short st))
            (pick (fit-row (at r 0) rx
                    (list (vec 14.5 long) (vec 14.5 short) (vec 13.5 short) (vec 13.0 short))))
-           (col (bar-color g))
+           (vcol (val-color g))
+           (bcol (row-bar-color (at r 0)))
            (tx (f64+ 16.0 (f64/ 354.0 vmax)))
            (by (f64+ y 7.0))
            (rect (lambda (x yy w h attrs)
@@ -739,12 +768,12 @@
             (text-el 16.0 y (cat "font-size=\"" (fmt1 (at pick 0)) "\" font-weight=\"600\" fill=\"" (text-primary) "\"")
               (at r 0))
             (text-el rx y (cat "text-anchor=\"end\" font-size=\"13.0\" fill=\"" (text-secondary) "\"") (at pick 1))
-            (text-el 370.0 y (cat "text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\"" col "\"")
+            (text-el 370.0 y (cat "text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\"" vcol "\"")
               (fmt-r g))
             (funcall rect 16.0 by 354.0 11.0 (cat "rx=\"4\" fill=\"" (grid-color) "\""))
-            (funcall rect 16.0 by (f64* (f64/ g vmax) 354.0) 11.0 (cat "rx=\"4\" fill=\"" col "\""))
+            (funcall rect 16.0 by (f64* (f64/ g vmax) 354.0) 11.0 (cat "rx=\"4\" fill=\"" bcol "\""))
             (funcall rect (f64- tx 2.0) (f64- by 2.0) 4.0 15.0 (cat "fill=\"" (panel-bg) "\""))
-            (funcall rect (f64- tx 1.0) (f64- by 2.0) 2.0 15.0 (cat "fill=\"" (arm-color "ml_pytorch") "\"")))
+            (funcall rect (f64- tx 1.0) (f64- by 2.0) 2.0 15.0 (cat "fill=\"" (arm-color "c_o2") "\"")))
           acc))))
 
   ;; Emits rows in order, returning (next-y . acc).
@@ -851,7 +880,7 @@
            (vl (serve-ratios live "vllm" "agg_tok_per_s" t))
            (cold (append (serve-cold-ratios live "vllm") (serve-cold-ratios live "sglang"))))
       (vec "ml-overview-1" "LLM Inference vs OSS Frameworks" "Geomean speedup, min-max range, (n) cells"
-        "Amber tick = rival 1.0x | Higher is better"
+        "Tick = rival 1.0x | Higher is better"
         (list
           (vec (cat "1x A100*, synthetic | " (fmt-wins (flatten (lmap (lambda (r) (at r 2)) a100-rows))) " faster")
                (lmap (lambda (r) (row (at r 0) (at r 1) (at r 2))) a100-rows) "x")
@@ -883,7 +912,7 @@
            (even (length (keep-if (lambda (r) (f64= r 1.0)) all-b4)))
            (cut (reduced-8b-layers b4 (get d "a100x8-train"))))
       (vec "ml-overview-2" "Multi-GPU Speedup vs PyTorch" "Geomean speedup, min-max range, (n) cells"
-        "Amber tick = PyTorch 1.0x | Higher is better"
+        "Tick = PyTorch 1.0x | Higher is better"
         (list
           (vec "Offline LLM inference, tensor parallel"
                (list
@@ -933,7 +962,7 @@
            (n-std (length std))
            (range-all (lambda (fn) (fmt-wip-range (stats (flatten (lmap fn docs)))))))
       (vec "ml-overview-3" "LLM Training: Speed, Startup, VRAM" "Geomean vs chunked-loss torch.compile"
-        "Amber tick = PyTorch 1.0x | Higher is better"
+        "Tick = PyTorch 1.0x | Higher is better"
         (list
           (vec "Training throughput, range, (n) cells" (funcall rows train-speed) "near")
           (vec "Cold start, empty cache (own scale)"
@@ -965,7 +994,7 @@
       (ov-require (s/starts-with (jreq vlm-a100 '("a100_sxm4_80gb_abba" "protocol")) "Unranked")
         "AlienVLM serving results are no longer marked unranked")
       (vec "ml-overview-4" "ML Beyond LLMs vs Fastest Rival" "Geomean speedup, min-max range, (n) cells"
-        "Amber tick = rival 1.0x | Higher is better"
+        "Tick = rival 1.0x | Higher is better"
         (list
           (vec "Real model checkpoints"
                (list (row "A100 diffusion*" 6 (diffusion-ratios (get d "diff-a100")))

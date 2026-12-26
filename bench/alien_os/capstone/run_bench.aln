@@ -1005,15 +1005,17 @@
       (cat "IQR " (sub slo 0 (fx- (len slo) 3)) ".." shi)
       (cat "IQR " slo ".." shi))))
 
-;; Theme color palette map for light or dark SVG rendering.
+;; Canonical Alien theme color palette map for light or dark SVG rendering.
 (def- theme-colors ((dark bool)) -> map
   (if dark
-    (map "bg" "#0d1117" "border" "#30363d" "title" "#f0f6fc" "text" "#e6edf3"
-         "muted" "#9ca3af" "div" "#30363d" "track" "#21262d"
-         "c1" "#a78bfa" "c2" "#38bdf8" "c3" "#34d399" "c4" "#fbbf24")
-    (map "bg" "#ffffff" "border" "#d1d5db" "title" "#111827" "text" "#1f2937"
-         "muted" "#4b5563" "div" "#e5e7eb" "track" "#f1f5f9"
-         "c1" "#7c3aed" "c2" "#0284c7" "c3" "#059669" "c4" "#d97706")))
+    (map "bg" "#161b22" "border" "#30363d" "title" "#f0f6fc" "text" "#f0f6fc"
+         "muted" "#94a3b8" "div" "#30363d" "track" "#21262d"
+         "c1" "#a78bfa" "c2" "#38bdf8" "c3" "#2dd4bf" "c4" "#f59e0b"
+         "bbg" "#0f3d3b" "bst" "#14b8a6" "bfg" "#2dd4bf")
+    (map "bg" "#f6f8fa" "border" "#d0d7de" "title" "#1f2328" "text" "#1f2328"
+         "muted" "#57606a" "div" "#d0d7de" "track" "#eaeef2"
+         "c1" "#7c3aed" "c2" "#0284c7" "c3" "#0f766e" "c4" "#b45309"
+         "bbg" "#ccfbf1" "bst" "#5eead4" "bfg" "#0f766e")))
 
 ;; Render one bar row in a 386-wide mobile-friendly SVG (effective_px >= 12.52px on 358px phone).
 (def- svg-bar ((y i64) (label str) (v i64) (vmax i64) (shown str) (sub-note str) (color str) (pal map)) -> str
@@ -1151,13 +1153,19 @@
          (p5 (svg-panel (car p4) (cdr p4) "CAP-B4: Ring-3 SYSCALL &amp; Ring-0"
                         (cat "lfence+RDTSC (" (str iters) "x15 ops each)")
                         (b4-comp-svg-rows st medium pal) pal))
-         (h (fx+ (cdr p5) 14)))
+         (by (cdr p5))
+         (h (fx+ by 52)))
     (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " (str h) "\" width=\"390\" height=\""
-         (str h) "\" font-family=\"-apple-system, Segoe UI, Helvetica, Arial, sans-serif\" role=\"img\" "
+         (str h) "\" font-family=\"system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif\" role=\"img\" "
          "aria-label=\"AlienOS Capstone 4-vCPU KVM benchmark CAP-B1 to CAP-B4\">\n"
-         "<rect x=\"0.5\" y=\"0.5\" width=\"385\" height=\"" (str (fx- h 1))
-         "\" rx=\"12\" fill=\"" (get pal "bg") "\" stroke=\"" (get pal "border") "\"/>\n"
-         (car p5) "</svg>\n")))
+         "<rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (str (fx- h 4))
+         ".0\" rx=\"10\" fill=\"" (get pal "bg") "\" stroke=\"" (get pal "border") "\" stroke-width=\"1\"/>\n"
+         (car p5)
+         "<rect x=\"16\" y=\"" (str by) "\" width=\"354\" height=\"36\" rx=\"6\" fill=\""
+         (get pal "bbg") "\" stroke=\"" (get pal "bst") "\" stroke-width=\"0.9\"/>\n"
+         "<text x=\"193\" y=\"" (str (fx+ by 23)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+         (get pal "bfg") "\">CAP-B1..B4 · 4-vCPU KVM · Median of " (str iters) " runs</text>\n"
+         "</svg>\n")))
 
 ;; Compute stats for the declared metric keys, keeping the insertion order.
 (def- stats-for ((m map) (pfx str) (keys (list str)) (out map)) -> map

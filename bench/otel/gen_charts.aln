@@ -52,24 +52,24 @@
      (let ((w (int (f64+ (f64* (f64/ v vmax) 192.0) 0.5))))
        (cond ((fx< w 12) 12) ((fx> w 192) 192) (t w))))))
 
-;; Palette for Light/Dark GitHub embeds.
+;; Canonical Alien Light/Dark palette for GitHub embeds.
 (def- theme-pal ((dark bool)) -> (list str)
   (if dark
-    (list "#0d1117" "#30363d" "#f0f6fc" "#8b949e" "#21262d" "#3fb950" "#58a6ff" "#d29922" "#1f3d2b" "#56d364")
-    (list "#ffffff" "#d0d7de" "#1f2328" "#59636e" "#eaeef2" "#1a7f37" "#0969da" "#9a6700" "#dafbe1" "#116329")))
+    (list "#161b22" "#30363d" "#f0f6fc" "#94a3b8" "#21262d" "#2dd4bf" "#94a3b8" "#38bdf8" "#0f3d3b" "#2dd4bf" "#14b8a6")
+    (list "#f6f8fa" "#d0d7de" "#1f2328" "#57606a" "#eaeef2" "#0f766e" "#475569" "#0284c7" "#ccfbf1" "#0f766e" "#5eead4")))
 
 ;; Render one 3-bar Alien vs C++ vs Go panel (viewBox width 386, mobile-safe fonts >= 12.2px eff).
 (def- render-panel-3 ((y i64) (title str) (badge str) (al f64) (cpp f64) (go f64)
                       (al-s str) (cpp-s str) (go-s str) (pal (list str))) -> str
   (let* ((fg (nth 2 pal)) (mut (nth 3 pal)) (trk (nth 4 pal))
          (g (nth 5 pal)) (bl (nth 6 pal)) (am (nth 7 pal))
-         (pbg (nth 8 pal)) (pfg (nth 9 pal))
+         (pbg (nth 8 pal)) (pfg (nth 9 pal)) (pst (nth 10 pal))
          (vmax (let ((m1 (if (f64> al cpp) al cpp))) (if (f64> m1 go) m1 go)))
          (wa (bar-w al vmax)) (wb (bar-w cpp vmax)) (wc (bar-w go vmax)))
     (cat
       "  <text x=\"14\" y=\"" (str y) "\" class=\"s\" fill=\"" fg "\">" (xml-esc title) "</text>\n"
-      "  <rect x=\"244\" y=\"" (str (fx- y 15)) "\" width=\"128\" height=\"20\" rx=\"10\" fill=\"" pbg "\"/>\n"
-      "  <text x=\"308\" y=\"" (str (fx- y 1)) "\" text-anchor=\"middle\" class=\"p\" fill=\"" pfg "\">" (xml-esc badge) "</text>\n"
+      "  <rect x=\"228\" y=\"" (str (fx- y 16)) "\" width=\"144\" height=\"22\" rx=\"11\" fill=\"" pbg "\" stroke=\"" pst "\" stroke-width=\"0.8\"/>\n"
+      "  <text x=\"300\" y=\"" (str (fx- y 1)) "\" text-anchor=\"middle\" class=\"p\" fill=\"" pfg "\">" (xml-esc badge) "</text>\n"
       "  <text x=\"14\" y=\"" (str (fx+ y 24)) "\" class=\"l\" fill=\"" fg "\">Alien</text>\n"
       "  <rect x=\"60\" y=\"" (str (fx+ y 12)) "\" width=\"192\" height=\"14\" rx=\"4\" fill=\"" trk "\"/>\n"
       "  <rect x=\"60\" y=\"" (str (fx+ y 12)) "\" width=\"" (str wa) "\" height=\"14\" rx=\"4\" fill=\"" g "\"/>\n"
@@ -135,26 +135,29 @@
          (p4 (render-panel-3 386 "W6: 100% Traced HTTP" b4
                w6-al w6-cpp w6-go
                (fmt-val w6-al 1 "k req/s") (fmt-val w6-cpp 1 "k req/s") (fmt-val w6-go 1 "k req/s") pal))
-         (fnote "See bench/otel/README.md for ties and losses."))
+         (bbg (nth 8 pal)) (bfg (nth 9 pal)) (bst (nth 10 pal))
+         (fnote "Full table: bench/otel/README.md"))
     (cat
-      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 516\" width=\"390\" height=\"521\" role=\"img\" aria-label=\"Alien OpenTelemetry Benchmarks vs C++ and Go\">\n"
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 530\" width=\"390\" height=\"535\" role=\"img\" aria-label=\"Alien OpenTelemetry Benchmarks vs C++ and Go\">\n"
       "  <style>\n"
-      "    .t{font:700 16.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
-      "    .sub{font:400 13.2px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
-      "    .s{font:600 14.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
-      "    .l{font:500 14.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .t{font:700 16.5px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .sub{font:400 13.2px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .s{font:600 14.5px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .l{font:500 14.5px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
       "    .v{font:600 14.2px ui-monospace,SFMono-Regular,Menlo,monospace}\n"
       "    .p{font:700 13.2px ui-monospace,SFMono-Regular,Menlo,monospace}\n"
-      "    .n{font:400 13.2px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .n{font:400 13.2px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .cf{font:700 13.1px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
       "  </style>\n"
-      "  <rect x=\"0.5\" y=\"0.5\" width=\"385\" height=\"515\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
+      "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"526.0\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
       "  <text x=\"14\" y=\"26\" class=\"t\" fill=\"" fg "\">Alien OpenTelemetry vs C++ &amp; Go</text>\n"
       "  <text x=\"14\" y=\"45\" class=\"sub\" fill=\"" mut "\">Pinned AMD EPYC Genoa | Pure OTLP v1.3.2</text>\n"
       "  <text x=\"14\" y=\"61\" class=\"sub\" fill=\"" mut "\">214 public Lean 4 proofs | median of 5 runs</text>\n"
       "  <line x1=\"14\" y1=\"70\" x2=\"372\" y2=\"70\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
       p1 p2 p3 p4
-      "  <text x=\"14\" y=\"484\" class=\"n\" fill=\"" mut "\">bench/otel/results.json: lower W1-W3b, higher W6</text>\n"
-      "  <text x=\"14\" y=\"502\" class=\"n\" fill=\"" mut "\">" fnote "</text>\n"
+      "  <rect x=\"14\" y=\"468\" width=\"358\" height=\"46\" rx=\"6\" fill=\"" bbg "\" stroke=\"" bst "\" stroke-width=\"0.9\"/>\n"
+      "  <text x=\"193\" y=\"487\" text-anchor=\"middle\" class=\"cf\" fill=\"" bfg "\">Lower W1-W3b, higher W6 (results.json)</text>\n"
+      "  <text x=\"193\" y=\"505\" text-anchor=\"middle\" class=\"cf\" fill=\"" bfg "\">" fnote "</text>\n"
       "</svg>\n")))
 
 ;; Write or drift-check one generated SVG file.

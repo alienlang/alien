@@ -272,10 +272,10 @@
 ;; One mobile-friendly stacked bar row of the 420-wide chart (effective_px >= 13.2px on 358px phone).
 (def- bar ((y i64) (label str) (v i64) (vmax i64) (shown str) (color str)) -> str
   (let ((w (if (fx<= vmax 0) 0 (fx/ (fx+ (fx* v 384) (fx/ vmax 2)) vmax))))
-    (cat "<text x=\"18\" y=\"" (str y) "\" font-size=\"15.5\" fill=\"#1f2937\">" label "</text>\n"
-         "<text x=\"402\" y=\"" (str y) "\" font-size=\"15.5\" font-weight=\"600\" fill=\"#111827\" text-anchor=\"end\">"
+    (cat "<text x=\"18\" y=\"" (str y) "\" font-size=\"15.5\" fill=\"#1f2328\">" label "</text>\n"
+         "<text x=\"402\" y=\"" (str y) "\" font-size=\"15.5\" font-weight=\"600\" fill=\"#1f2328\" text-anchor=\"end\">"
          shown "</text>\n"
-         "<rect x=\"18\" y=\"" (str (fx+ y 5)) "\" width=\"384\" height=\"10\" rx=\"4\" fill=\"#f1f5f9\"/>\n"
+         "<rect x=\"18\" y=\"" (str (fx+ y 5)) "\" width=\"384\" height=\"10\" rx=\"4\" fill=\"#eaeef2\"/>\n"
          "<rect x=\"18\" y=\"" (str (fx+ y 5)) "\" width=\"" (str (if (fx< w 1) 1 w))
          "\" height=\"10\" rx=\"4\" fill=\"" color "\"/>\n")))
 
@@ -293,7 +293,7 @@
 
 ;; Panel heading text.
 (def- heading ((y i64) (text str)) -> str
-  (cat "<text x=\"18\" y=\"" (str y) "\" font-size=\"18\" font-weight=\"700\" fill=\"#111827\">" text "</text>\n"))
+  (cat "<text x=\"18\" y=\"" (str y) "\" font-size=\"18\" font-weight=\"700\" fill=\"#1f2328\">" text "</text>\n"))
 
 ;; A chart row from a median in nanoseconds, shown in microseconds.
 (def- us-row ((label str) (md map) (key str) (color str)) -> (list any)
@@ -307,11 +307,11 @@
 (def- work-row ((label str) (md map) (key str) (color str)) -> (list any)
   (let ((v (get-or md key 0))) (list label v (cat (x10 (fx/ (fx+ v 50) 100)) " M/s") color)))
 
-;; Bar color of the Alien-S arms.
-(def- c-aos () -> str "#7c3aed")
-;; Bar color of the C -O3 twin arms.
-(def- c-c () -> str "#64748b")
-;; Bar color of the Linux baselines.
+;; Bar color of the Alien-S arms (canonical Alien Teal).
+(def- c-aos () -> str "#0f766e")
+;; Bar color of the C -O3 twin arms (canonical Slate).
+(def- c-c () -> str "#475569")
+;; Bar color of the Linux baselines (canonical Sky).
 (def- c-lin () -> str "#0284c7")
 
 ;; Network panel rows: guest RTTs in both device modes against the Linux socket baselines.
@@ -355,26 +355,26 @@
 (def- add-panel ((acc str) (y i64) (title str) (note str) (rows (list (list any)))) -> pair
   (let ((p (panel (fx+ y 58) rows (row-max rows 1) "")))
     (cons (cat acc "<line x1=\"18\" y1=\"" (str y) "\" x2=\"402\" y2=\"" (str y)
-               "\" stroke=\"#e5e7eb\" stroke-width=\"1\"/>\n"
+               "\" stroke=\"#d0d7de\" stroke-width=\"1\"/>\n"
                (heading (fx+ y 20) title)
-               "<text x=\"18\" y=\"" (str (fx+ y 39)) "\" font-size=\"14.5\" fill=\"#4b5563\">" note "</text>\n"
+               "<text x=\"18\" y=\"" (str (fx+ y 39)) "\" font-size=\"14.5\" fill=\"#57606a\">" note "</text>\n"
                (car p))
           (cdr p))))
 
 ;; Mobile-friendly 420-wide chart (effective_px >= 12.36px on 358px phone) built from the medians.
 (def- svg ((md map) (rounds i64) (cpus str)) -> str
-  (let* ((top (cat "<text x=\"18\" y=\"32\" font-size=\"19.5\" font-weight=\"700\" fill=\"#111827\">"
+  (let* ((top (cat "<text x=\"18\" y=\"32\" font-size=\"19.5\" font-weight=\"700\" fill=\"#1f2328\">"
                    "AlienOS SMP + VirtIO-Net (KVM)</text>\n"
-                   "<text x=\"18\" y=\"54\" font-size=\"14.5\" fill=\"#4b5563\">Median of " (str rounds)
+                   "<text x=\"18\" y=\"54\" font-size=\"14.5\" fill=\"#57606a\">Median of " (str rounds)
                    " rotated rounds, CPUs " cpus ".</text>\n"
-                   "<text x=\"18\" y=\"73\" font-size=\"14.5\" fill=\"#4b5563\">"
+                   "<text x=\"18\" y=\"73\" font-size=\"14.5\" fill=\"#57606a\">"
                    "Alien-S vs bare-metal C -O3 and Linux.</text>\n"
                    "<rect x=\"18\" y=\"87\" width=\"12\" height=\"12\" rx=\"3\" fill=\"" (c-aos) "\"/>\n"
-                   "<text x=\"36\" y=\"98\" font-size=\"14.5\" font-weight=\"600\" fill=\"#1f2937\">Alien-S</text>\n"
+                   "<text x=\"36\" y=\"98\" font-size=\"14.5\" font-weight=\"700\" fill=\"#1f2328\">Alien-S</text>\n"
                    "<rect x=\"110\" y=\"87\" width=\"12\" height=\"12\" rx=\"3\" fill=\"" (c-c) "\"/>\n"
-                   "<text x=\"128\" y=\"98\" font-size=\"14.5\" font-weight=\"600\" fill=\"#1f2937\">C -O3</text>\n"
+                   "<text x=\"128\" y=\"98\" font-size=\"14.5\" font-weight=\"600\" fill=\"#57606a\">C -O3</text>\n"
                    "<rect x=\"196\" y=\"87\" width=\"12\" height=\"12\" rx=\"3\" fill=\"" (c-lin) "\"/>\n"
-                   "<text x=\"214\" y=\"98\" font-size=\"14.5\" font-weight=\"600\" fill=\"#1f2937\">Linux</text>\n"))
+                   "<text x=\"214\" y=\"98\" font-size=\"14.5\" font-weight=\"600\" fill=\"#57606a\">Linux</text>\n"))
          (a (add-panel top 105 "UDP echo round trip, 64 B" "Wire client to guest and back (lower is better)"
                        (net-rows md)))
          (b (add-panel (car a) (cdr a) "Network &amp; sched leaf cost" "Direct calls, no VM exits (lower is better)"
@@ -383,13 +383,17 @@
                        (sched-rows md)))
          (d (add-panel (car c) (cdr c) "TLB shootdown on revoke" "Unmap, IPI 0x40, all acks (lower is better)"
                        (shoot-rows md)))
-         (h (fx+ (cdr d) 16)))
+         (by (cdr d))
+         (h (fx+ by 56)))
     (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 " (str h) "\" width=\"420\" height=\"" (str h)
-         "\" font-family=\"-apple-system, Segoe UI, Helvetica, Arial, sans-serif\" role=\"img\" "
+         "\" font-family=\"system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif\" role=\"img\" "
          "aria-label=\"AlienOS SMP and virtio-net benchmark\">\n"
-         "<rect x=\"0.5\" y=\"0.5\" width=\"419\" height=\"" (str (fx- h 1))
-         "\" rx=\"12\" fill=\"#ffffff\" stroke=\"#d1d5db\"/>\n"
-         (car d) "</svg>\n")))
+         "<rect x=\"2.0\" y=\"2.0\" width=\"416.0\" height=\"" (str (fx- h 4))
+         ".0\" rx=\"10\" fill=\"#f6f8fa\" stroke=\"#d0d7de\" stroke-width=\"1\"/>\n"
+         (car d)
+         "<rect x=\"18\" y=\"" (str by) "\" width=\"384\" height=\"40\" rx=\"6\" fill=\"#ccfbf1\" stroke=\"#5eead4\" stroke-width=\"0.9\"/>\n"
+         "<text x=\"210\" y=\"" (str (fx+ by 25)) "\" text-anchor=\"middle\" font-size=\"14.5\" font-weight=\"700\" fill=\"#0f766e\">Alien-S vs C -O3 &amp; Linux · " (str rounds) " rounds</text>\n"
+         "</svg>\n")))
 
 ;; Human-readable summary of the paired comparisons.
 (def- print-pairs ((pairs map) (keys (list str))) -> bool !io

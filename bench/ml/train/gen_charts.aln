@@ -72,11 +72,11 @@
     (let ((w (int (f64+ (f64* (f64/ v vmax) 184.0) 0.5))))
       (cond ((fx< w 12) 12) ((fx> w 184) 184) (t w)))))
 
-;; Palette for Light/Dark GitHub SVG embeds.
+;; Palette for Light/Dark GitHub SVG embeds (canonical Alien chart standard).
 (def- theme-pal ((dark bool)) -> (list str)
   (if dark
-    (list "#0d1117" "#30363d" "#f0f6fc" "#8b949e" "#21262d" "#3fb950" "#58a6ff" "#1f3d2b" "#56d364" "#2d2210" "#e3b341")
-    (list "#ffffff" "#d0d7de" "#1f2328" "#59636e" "#eaeef2" "#1a7f37" "#0969da" "#dafbe1" "#116329" "#fff8c5" "#7d4e00")))
+    (list "#161b22" "#30363d" "#f0f6fc" "#94a3b8" "#21262d" "#2dd4bf" "#f59e0b" "#0f3d3b" "#2dd4bf" "#2d2210" "#f59e0b" "#14b8a6")
+    (list "#f6f8fa" "#d0d7de" "#1f2328" "#57606a" "#eaeef2" "#0f766e" "#b45309" "#ccfbf1" "#0f766e" "#fef3c7" "#b45309" "#5eead4")))
 
 ;; Read a median f64 from a workload metric object or bare number.
 (def- metric-med ((m any)) -> f64
@@ -92,6 +92,7 @@
          (g (nth 5 pal)) (bl (nth 6 pal))
          (win (not (f64< sp 1.0)))
          (pbg (if win (nth 7 pal) (nth 9 pal)))
+         (pst (if win (nth 11 pal) (nth 10 pal)))
          (pfg (if win (nth 8 pal) (nth 10 pal)))
          (vmax (if (f64> al-tok pt-tok) al-tok pt-tok))
          (wa (bar-w al-tok vmax))
@@ -102,7 +103,7 @@
     (cat
       "  <text x=\"16\" y=\"" (str y) "\" class=\"s\" fill=\"" fg "\">" (xml-esc title) "</text>\n"
       "  <text x=\"16\" y=\"" (str (fx+ y 12)) "\" class=\"n\" fill=\"" mut "\">" (xml-esc sub) "</text>\n"
-      "  <rect x=\"308\" y=\"" (str (fx- y 10)) "\" width=\"66\" height=\"16\" rx=\"8\" fill=\"" pbg "\"/>\n"
+      "  <rect x=\"308\" y=\"" (str (fx- y 10)) "\" width=\"66\" height=\"16\" rx=\"8\" fill=\"" pbg "\" stroke=\"" pst "\" stroke-width=\"0.7\"/>\n"
       "  <text x=\"341\" y=\"" (str (fx+ y 1)) "\" text-anchor=\"middle\" class=\"p\" fill=\"" pfg "\">" badge "</text>\n"
       "  <text x=\"16\" y=\"" (str (fx+ y 28)) "\" class=\"l\" fill=\"" fg "\">AlienTrain</text>\n"
       "  <rect x=\"84\" y=\"" (str (fx+ y 18)) "\" width=\"184\" height=\"12\" rx=\"3\" fill=\"" trk "\"/>\n"
@@ -114,9 +115,10 @@
       "  <text x=\"374\" y=\"" (str (fx+ y 45)) "\" text-anchor=\"end\" class=\"v\" fill=\"" mut "\">" pt-s "</text>\n")))
 
 ;; Build one complete 5-workload AlienTrain-GPU SVG card from parsed JSON.
-(def- build-card ((doc (map str any)) (title str) (subtitle str) (footer str) (dark bool)) -> str
+(def- build-card ((doc (map str any)) (title str) (subtitle str) (foot1 str) (foot2 str) (dark bool)) -> str
   (let* ((pal (theme-pal dark))
          (bg (nth 0 pal)) (bd (nth 1 pal)) (fg (nth 2 pal)) (mut (nth 3 pal))
+         (bbg (nth 7 pal)) (bfg (nth 8 pal)) (bst (nth 11 pal))
          (wls (get doc "workloads"))
          (specs (list
                   (list "W1_1B_none" "W1: 1B Pretrain (no ckpt)" 68)
@@ -126,22 +128,25 @@
                   (list "W4_8B_grpo" "W4: 8B GRPO RL Step" 324)))
          (body (build-panels wls specs pal "")))
     (cat
-      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 400\" width=\"390\" height=\"400\" role=\"img\" aria-label=\"" (xml-esc title) "\">\n"
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 446\" width=\"390\" height=\"446\" role=\"img\" aria-label=\"" (xml-esc title) "\">\n"
       "  <style>\n"
-      "    .t{font:700 13.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
-      "    .sub{font:400 10px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
-      "    .s{font:600 11px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
-      "    .l{font:500 10.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .t{font:700 13.5px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .sub{font:400 10px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .s{font:600 11px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .l{font:500 10.5px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
       "    .v{font:600 10px ui-monospace,SFMono-Regular,Menlo,monospace}\n"
       "    .p{font:700 9.5px ui-monospace,SFMono-Regular,Menlo,monospace}\n"
-      "    .n{font:400 9.2px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .n{font:400 9.5px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .cf{font:700 13.1px system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}\n"
       "  </style>\n"
-      "  <rect x=\"0.5\" y=\"0.5\" width=\"389\" height=\"399\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
+      "  <rect x=\"2.0\" y=\"2.0\" width=\"386.0\" height=\"442.0\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
       "  <text x=\"16\" y=\"24\" class=\"t\" fill=\"" fg "\">" (xml-esc title) "</text>\n"
       "  <text x=\"16\" y=\"39\" class=\"sub\" fill=\"" mut "\">" (xml-esc subtitle) "</text>\n"
       "  <line x1=\"16\" y1=\"48\" x2=\"374\" y2=\"48\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
       body
-      "  <text x=\"16\" y=\"388\" class=\"n\" fill=\"" mut "\">" (xml-esc footer) "</text>\n"
+      "  <rect x=\"16\" y=\"382\" width=\"358\" height=\"48\" rx=\"6\" fill=\"" bbg "\" stroke=\"" bst "\" stroke-width=\"0.9\"/>\n"
+      "  <text x=\"195\" y=\"401\" text-anchor=\"middle\" class=\"cf\" fill=\"" bfg "\">" (xml-esc foot1) "</text>\n"
+      "  <text x=\"195\" y=\"420\" text-anchor=\"middle\" class=\"cf\" fill=\"" bfg "\">" (xml-esc foot2) "</text>\n"
       "</svg>\n")))
 
 ;; Render all 5 workload panels sequentially.
@@ -193,19 +198,22 @@
          (d-a100 (if (car r-a100) (cdr r-a100) (error "parse a100 failed")))
          (out-dir (sh/path-join root "docs/assets/bench/ml"))
          (f-title "AlienTrain-GPU H100 FP8 (sm_90a): 5/5 #1 vs torchao")
-         (f-sub "Native E4M3/E5M2, ABBA/BAAB vs PyTorch 2.17 + torchao Float8 (higher = better)")
-         (f-foot "Source: bench/ml/train/results_h100_fp8.json | 77/77 Lean 4 proofs | 114/114 0-spill")
+         (f-sub "Native E4M3/E5M2 vs PyTorch 2.17 + torchao Float8 (higher wins)")
+         (f-foot1 "77/77 Lean 4 proofs · 114/114 0-spill")
+         (f-foot2 "bench/ml/train/results_h100_fp8.json")
          (h-title "AlienTrain-GPU H100 BF16 (sm_90a): 5/5 #1 vs PyTorch")
-         (h-sub "BF16+FP32 master, ABBA/BAAB vs PyTorch 2.17 + torch.compile (higher = better)")
-         (h-foot "Source: bench/ml/train/results_h100.json | 63/63 Lean 4 proofs | 92/92 0-spill kernels")
+         (h-sub "BF16+FP32 master vs PyTorch 2.17 + compile (higher wins)")
+         (h-foot1 "63/63 Lean 4 proofs · 92/92 0-spill")
+         (h-foot2 "bench/ml/train/results_h100.json")
          (a-title "AlienTrain-GPU A100 (sm_80): Training & RL vs PyTorch")
-         (a-sub "BF16+FP32 master, ABBA/BAAB vs PyTorch 2.16 + torch.compile (higher = better)")
-         (a-foot "Source: bench/ml/train/results.json | up to 62.7x faster cold start & -14.91 GiB VRAM"))
-    (emit-one (sh/path-join out-dir "ml-train-h100-fp8-light.svg") (build-card d-fp8 f-title f-sub f-foot nil) chk)
-    (emit-one (sh/path-join out-dir "ml-train-h100-fp8-dark.svg") (build-card d-fp8 f-title f-sub f-foot t) chk)
-    (emit-one (sh/path-join out-dir "ml-train-h100-light.svg") (build-card d-h100 h-title h-sub h-foot nil) chk)
-    (emit-one (sh/path-join out-dir "ml-train-h100-dark.svg") (build-card d-h100 h-title h-sub h-foot t) chk)
-    (emit-one (sh/path-join out-dir "ml-train-a100-light.svg") (build-card d-a100 a-title a-sub a-foot nil) chk)
-    (emit-one (sh/path-join out-dir "ml-train-a100-dark.svg") (build-card d-a100 a-title a-sub a-foot t) chk)
+         (a-sub "BF16+FP32 master vs PyTorch 2.16 + compile (higher wins)")
+         (a-foot1 "Up to 62.7x cold start · -14.91 GiB VRAM")
+         (a-foot2 "bench/ml/train/results.json"))
+    (emit-one (sh/path-join out-dir "ml-train-h100-fp8-light.svg") (build-card d-fp8 f-title f-sub f-foot1 f-foot2 nil) chk)
+    (emit-one (sh/path-join out-dir "ml-train-h100-fp8-dark.svg") (build-card d-fp8 f-title f-sub f-foot1 f-foot2 t) chk)
+    (emit-one (sh/path-join out-dir "ml-train-h100-light.svg") (build-card d-h100 h-title h-sub h-foot1 h-foot2 nil) chk)
+    (emit-one (sh/path-join out-dir "ml-train-h100-dark.svg") (build-card d-h100 h-title h-sub h-foot1 h-foot2 t) chk)
+    (emit-one (sh/path-join out-dir "ml-train-a100-light.svg") (build-card d-a100 a-title a-sub a-foot1 a-foot2 nil) chk)
+    (emit-one (sh/path-join out-dir "ml-train-a100-dark.svg") (build-card d-a100 a-title a-sub a-foot1 a-foot2 t) chk)
     (print (if chk "[OK] all 6 AlienTrain-GPU SVG charts are up to date" "[OK] wrote 6 AlienTrain-GPU SVG charts"))
     0))
