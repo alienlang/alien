@@ -43,9 +43,14 @@
       (if (or (< (len s) 0) (and (> (len s) 0) (slice-null? s))) (return 1))
       (return 0))
 
-    ;; Appends n (0..8) low little-endian ASCII bytes from w into dst[pos..); returns new pos or -1 on overflow.
+    ;; Appends n (0..8) low little-endian ASCII bytes from w into dst[pos..); returns new pos or -1 on overflow. While 8 bytes
+    ;; are left it stores the whole word, so the bytes after the new position are not kept.
     (def- w7w_put_bytes ((dst (slice u8 mut)) (pos i64) (w i64) (n i64)) -> i64
       (if (or (< pos 0) (< n 0) (> n 8) (> (+ pos n) (len dst))) (return -1))
+      (if (<= pos (- (len dst) 8))
+        (progn
+          (put-u64! dst pos w)
+          (return (+ pos n))))
       (let ((i i64 0) (cur i64 w))
         (while (< i n)
           (put! dst (+ pos i) (bit-and cur 255))
@@ -441,7 +446,7 @@
         (if (and (= n 8) (= (load-u64 s 0) 7305798977753197869)) (return 3))
         (return 0)))))
 
-;; Telemetry and compact list formatters (CU pool, SLOT_INFO, KERNEL_LIST, u64 handle lists).
+;; Telemetry and compact list formatters (CU pool, SLOT_INFO, u64 handle lists).
 (def xa-w7w-fmt-src ()
   '(
     ;; Appends one " cu_pool_<suffix>=<val>" or " cg_patch_<suffix>=<val>" field into dst[pos..).
@@ -453,7 +458,7 @@
         (return (call-leaf w7w_fmt_u64_at dst p v))))
 
     ;; Formats either CU_POOL_STATS/TRIM/CAP reply (with_freed=1: 8 u64 vals starting with freed)
-    ;; or rt_info_append_cg_pool suffix (with_freed=0: 13 u64 vals, space-led) into NUL-terminated dst.
+    ;; or the pool and patch counters of INFO (with_freed=0: 13 u64 vals, space-led) into NUL-terminated dst.
     (def w7rt_fmt_cu_pool_kv ((dst (slice u8 mut)) (vals (slice u8)) (with_freed i64)) -> i64
       (let ((need i64 (if (!= with_freed 0) 64 104)))
         (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl vals) 0)
@@ -517,11 +522,47 @@
             (set! i (+ i 1))))
         (return (+ pos n))))
 
+    ;; Formats count u64 handles from vals[0..count*8) space-separated into NUL-terminated dst.
+    ;; Returns written len (excl NUL), or -1 on hostile slice / insufficient dst capacity (never silently truncates).
+    (def w7rt_fmt_u64_list ((dst (slice u8 mut)) (vals (slice u8)) (count i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl vals) 0)
+              (< count 0) (> count 4096) (< (len vals) (shl count 3)) (< (len dst) 1))
+        (return -1))
+      (let ((p i64 0) (i i64 0) (cap i64 (len dst)))
+        (while (< i count)
+          (if (> i 0)
+            (progn
+              (if (>= (+ p 1) cap) (return -1))
+              (put! dst p 32)
+              (set! p (+ p 1))))
+          (let ((v i64 (load-u64 vals (shl i 3))))
+            (if (> (- cap p) 20)
+              (set! p (+ p (call-leaf ml_fmt_u64_at dst p v)))
+              ;; Under 21 bytes left: count the digits, then write them backwards only if they and the NUL fit.
+              (let ((q i64 v) (e i64 (+ p 1)))
+                (while (u> q 9)
+                  (set! q (shr (umulh q -3689348814741910323) 3))
+                  (set! e (+ e 1)))
+                (if (>= e cap) (return -1))
+                (let ((w i64 e))
+                  (while (> w p)
+                    (let ((q10 i64 (shr (umulh v -3689348814741910323) 3)))
+                      (set! w (- w 1))
+                      (put! dst w (+ 48 (- v (* q10 10))))
+                      (set! v q10))))
+                (set! p e))))
+          (set! i (+ i 1)))
+        (put! dst p 0)
+        (return p)))))
+
+;; KERNEL_LIST reply formatter.
+(def xa-w7w-kernel-list-src ()
+  '(
     ;; Formats one KERNEL_LIST entry: "[ ]<name>=<kid> @<kid>:<nparams>:<bx>:<by>:<bz>:<smem>:<al>:<sha>:<name>".
     ;; Uses 16 flattened ABI words (4 slices + 8 scalars). Returns written bytes (excl NUL) or -1 on overflow.
-    (def w7rt_fmt_kernel_list_entry ((dst (slice u8 mut)) (name (slice u8)) (sha (slice u8)) (aliases (slice u8))
-                                     (kid i64) (nparams i64) (bx i64) (by i64)
-                                     (bz i64) (smem i64) (naliases i64) (need_space i64)) -> i64
+    (def- w7w_kernel_entry ((dst (slice u8 mut)) (name (slice u8)) (sha (slice u8)) (aliases (slice u8))
+                             (kid i64) (nparams i64) (bx i64) (by i64)
+                             (bz i64) (smem i64) (naliases i64) (need_space i64)) -> i64
       (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl name) 0)
               (!= (call-leaf w7w_bad_sl sha) 0) (!= (call-leaf w7w_bad_sl aliases) 0)
               (< naliases 0) (> naliases 32) (< (len aliases) (shl naliases 3)) (< (len dst) 1))
@@ -575,40 +616,42 @@
         (put! dst p 0)
         (return p)))
 
-    ;; Formats count u64 handles from vals[0..count*8) space-separated into NUL-terminated dst.
-    ;; Returns written len (excl NUL), or -1 on hostile slice / insufficient dst capacity (never silently truncates).
-    (def w7rt_fmt_u64_list ((dst (slice u8 mut)) (vals (slice u8)) (count i64)) -> i64
-      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl vals) 0)
-              (< count 0) (> count 4096) (< (len vals) (shl count 3)) (< (len dst) 1))
-        (return -1))
-      (let ((p i64 0) (i i64 0) (cap i64 (len dst)))
-        (while (< i count)
-          (if (> i 0)
-            (progn
-              (if (>= (+ p 1) cap) (return -1))
-              (put! dst p 32)
-              (set! p (+ p 1))))
-          (let ((v i64 (load-u64 vals (shl i 3))))
-            (if (> (- cap p) 20)
-              (set! p (+ p (call-leaf ml_fmt_u64_at dst p v)))
-              ;; Under 21 bytes left: count the digits, then write them backwards only if they and the NUL fit.
-              (let ((q i64 v) (e i64 (+ p 1)))
-                (while (u> q 9)
-                  (set! q (shr (umulh q -3689348814741910323) 3))
-                  (set! e (+ e 1)))
-                (if (>= e cap) (return -1))
-                (let ((w i64 e))
-                  (while (> w p)
-                    (let ((q10 i64 (shr (umulh v -3689348814741910323) 3)))
-                      (set! w (- w 1))
-                      (put! dst w (+ 48 (- v (* q10 10))))
-                      (set! v q10))))
-                (set! p e))))
-          (set! i (+ i 1)))
-        (put! dst p 0)
-        (return p)))))
+    ;; Formats the KERNEL_LIST reply over the whole kernel table (552-byte RtKernel entries, index = kernel id), NUL-terminated.
+    ;; Each named PTX kernel gives the legacy `name=kid` token (parsed by rt-kernel-list), then a full signature token
+    ;;   @kid:nparams:bx:by:bz:smem:aliases:code_sha:name
+    ;; nparams counts the .entry params including a checked-mode error flag (-1 when unknown), aliases is the alias count
+    ;; followed by `,ro.mut` per declared pair, and code_sha is the sha256 of the loaded PTX text. The name goes last, so any
+    ;; non-space byte in it stays unambiguous. A by-name cache (exec_rt) must match the whole signature, so a same-named
+    ;; checked, custom or differently shaped kernel can never stand in for the kernel it expects.
+    ;; An empty dst returns a buffer size that is always enough (640 bytes per entry and the NUL), and in the high 32 bits the
+    ;; bytes of ks up to the last listed entry, so the second call can skip the unused tail. Otherwise returns the length
+    ;; without the NUL, or -1 when the whole list does not fit or on hostile input.
+    (def w7rt_fmt_kernel_list ((dst (slice u8 mut)) (ks (slice u8))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl ks) 0) (!= (urem (len ks) 552) 0)) (return -1))
+      (let ((p i64 0) (cap i64 (len dst)) (o i64 552) (used i64 552))
+        (if (> cap 0) (put! dst 0 0))
+        (while (< o (len ks))
+          (if (and (!= (at ks o) 0) (!= (at ks (+ o 8)) 0) (!= (at ks (+ o 9)) 0))
+            (if (= cap 0)
+              (progn
+                (set! p (+ p 640))
+                (set! used (+ o 552)))
+              (let ((nn i64 0) (sn i64 0))
+                (while (and (< nn 128) (!= (at ks (+ (+ o 9) nn)) 0)) (set! nn (+ nn 1)))
+                (while (and (< sn 65) (!= (at ks (+ (+ o 137) sn)) 0)) (set! sn (+ sn 1)))
+                (slice-sub d dst p (- cap p))
+                (slice-sub nm ks (+ o 9) nn)
+                (slice-sub sha ks (+ o 137) sn)
+                (slice-sub al ks (+ o 224) 256)
+                (let ((w i64 (call-leaf w7w_kernel_entry d nm sha al (udiv o 552) (sar (shl (load-u32 ks (+ o 540)) 32) 32)
+                                        (load-u32 ks (+ o 204)) (load-u32 ks (+ o 208)) (load-u32 ks (+ o 212)) (load-u32 ks (+ o 216))
+                                        (sar (shl (load-u32 ks (+ o 220)) 32) 32) (if (= p 0) 0 1))))
+                  (if (< w 0) (return -1))
+                  (set! p (+ p w))))))
+          (set! o (+ o 552)))
+        (return (if (= cap 0) (bit-or (+ p 1) (shl used 32)) p))))))
 
-;; INFO payload telemetry formatter (93 integer counters + 18 string/float fields) and PLAN_PROFILE formatter.
+;; INFO payload telemetry formatter (106 integer counters + 17 string/float fields) and PLAN_PROFILE formatter.
 (def xa-w7w-info-util-src ()
   '(
     ;; Appends string entry idx from (sf, sm) into dst[p..); returns new p or -1 on overflow.
@@ -792,20 +835,25 @@
       (set! p (call-leaf w7w_kv4_i64 dst p 7526745796573622304 8 67565814637938 6 0 0 0 0 (load-u64 iv 720)))
       (set! p (call-leaf w7w_kv4_u64 dst p 8242558596578178080 8 8392847542494393441 8 4027237 3 0 0 (load-u64 iv 728)))
       (set! p (call-leaf w7w_kv4_u64 dst p 8313483753769365792 8 7088499114868044387 8 263929033849 5 0 0 (load-u64 iv 736)))
-      (set! p (call-leaf w7w_put_str_meta dst p sf sm 15))
-      (set! p (call-leaf w7w_kv4_str dst p 7957695011165139744 8 263912514655 5 0 0 0 0 sf sm 16))
-      (set! p (call-leaf w7w_kv4_str dst p 7232611025598636832 8 4026985 3 0 0 0 0 sf sm 17))
+      (if (or (< p 0) (>= p (len dst))) (return -1))
+      (slice-sub pool dst p (- (len dst) p))
+      (slice-sub pv iv 744 104)
+      (let ((w i64 (call-leaf w7rt_fmt_cu_pool_kv pool pv 0)))
+        (if (< w 0) (return -1))
+        (set! p (+ p w)))
+      (set! p (call-leaf w7w_kv4_str dst p 7957695011165139744 8 263912514655 5 0 0 0 0 sf sm 15))
+      (set! p (call-leaf w7w_kv4_str dst p 7232611025598636832 8 4026985 3 0 0 0 0 sf sm 16))
       (return p))))
 
 ;; INFO payload and PLAN_PROFILE entry points.
 (def xa-w7w-info-entry-src ()
   '(
-    ;; Formats complete NUL-terminated INFO payload (93 ints in iv[0..744), 18 strs in sf/sm[0..144)).
+    ;; Formats complete NUL-terminated INFO payload (106 ints in iv[0..848), 17 strs in sf/sm[0..136)).
     ;; Returns written length (excl NUL) or -1 on hostile slice / overflow.
     (def w7rt_fmt_info_payload ((dst (slice u8 mut)) (iv (slice u8)) (sf (slice u8)) (sm (slice u8))) -> i64
       (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl iv) 0)
               (!= (call-leaf w7w_bad_sl sf) 0) (!= (call-leaf w7w_bad_sl sm) 0)
-              (< (len dst) 64) (< (len iv) 744) (< (len sm) 144))
+              (< (len dst) 64) (< (len iv) 848) (< (len sm) 136))
         (return -1))
       (let ((p i64 0))
         (set! p (call-leaf w7w_info_p0 dst p iv sf sm))
@@ -1254,45 +1302,29 @@
 ;; Daemon CLI argument and ALIEN_ML_DEVICE_ID environment parser.
 (def xa-w7w-cli-src ()
   '(
-    ;; Scans argv[1..argc-1] packed into (flat, meta[0..nargs)) for --serve / --backend / --device token indices.
-    ;; out[0..40]: reserved@0 (0), be_tok@8 (-1 none), dev_tok@16 (-1 none), err_tok@24 (-1 none), reserved@32 (0).
-    ;; Returns: 1 ok, 2 missing --backend value, 3 missing/duplicate --device, 4 unknown arg, -1 hostile.
-    ;; Note: if dev_tok >= 0, caller checks rt_parse_device_name(argv[1+dev_tok]) or u64 ordinal, then finalizes via w7rt_cli_finalize.
-    (def w7rt_parse_cli_scan ((flat (slice u8)) (meta (slice u8)) (nargs i64) (out (slice u8 mut))) -> i64
-      (if (or (!= (call-leaf w7w_bad_sl flat) 0) (!= (call-leaf w7w_bad_sl meta) 0)
-              (!= (call-leaf w7w_bad_sl out) 0) (< (len out) 40)
-              (< nargs 0) (> nargs 256) (< (len meta) (shl nargs 3)))
+    ;; Reads CLI argument i of nargs (--serve, --backend <b> or --device <d>). out[0..24] keeps the positions of the backend
+    ;; (-1 none), the device (-1 none) and a rejected argument; the caller sets out[0] and out[8] to -1 before i = 0.
+    ;; Returns the arguments consumed (1 or 2), -2 missing --backend value, -3 missing or duplicate --device, -4 unknown.
+    ;; The caller checks the device with rt_parse_device_name or as a u64 ordinal, then finalizes via w7rt_cli_finalize.
+    (def w7rt_cli_arg ((arg (slice u8)) (i i64) (nargs i64) (out (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl arg) 0) (!= (call-leaf w7w_bad_sl out) 0) (< (len out) 24)
+              (< i 0) (>= i nargs))
         (return -1))
-      (put-u64! out 0 0)
-      (put-u64! out 8 -1)
-      (put-u64! out 16 -1)
-      (put-u64! out 24 -1)
-      (put-u64! out 32 0)
-      (let ((i i64 0) (dev_seen i64 0))
-        (while (< i nargs)
-          (let* ((mw i64 (load-u64 meta (shl i 3)))
-                 (ao i64 (shr mw 32))
-                 (an i64 (bit-and mw 4294967295)))
-            (if (or (< ao 0) (> (+ ao an) (len flat))) (return -1))
-            (let ((asl (slice u8) (slice-sub flat ao an)))
-              (let ((fl i64 (call-leaf w7rt_parse_cli_flag asl)))
-                (if (= fl 1)
-                  (set! i (+ i 1))
-                  (if (= fl 2)
-                    (progn
-                      (if (>= (+ i 1) nargs) (return 2))
-                      (put-u64! out 8 (+ i 1))
-                      (set! i (+ i 2)))
-                    (if (= fl 3)
-                      (progn
-                        (if (or (>= (+ i 1) nargs) (!= dev_seen 0)) (return 3))
-                        (put-u64! out 16 (+ i 1))
-                        (set! dev_seen 1)
-                        (set! i (+ i 2)))
-                      (progn
-                        (put-u64! out 24 i)
-                        (return 4)))))))))
-        (return 1)))
+      (if (> nargs 256) (progn (put-u64! out 16 0) (return -4)))
+      (let ((fl i64 (call-leaf w7rt_parse_cli_flag arg)))
+        (if (= fl 1) (return 1))
+        (if (= fl 2)
+          (progn
+            (if (>= (+ i 1) nargs) (return -2))
+            (put-u64! out 0 (+ i 1))
+            (return 2)))
+        (if (= fl 3)
+          (progn
+            (if (or (>= (+ i 1) nargs) (!= (load-u64 out 8) -1)) (return -3))
+            (put-u64! out 8 (+ i 1))
+            (return 2)))
+        (put-u64! out 16 i)
+        (return -4)))
 
     ;; Validates final backend string, optional ALIEN_ML_DEVICE_ID env string, and vulkan:0 constraint.
     ;; out[0..24]: be_id@0, device_id@8, device_set@16. Returns: 1 ok, 5 bad backend, 6 vulkan dev!=0, 7 bad env_dev, -1 hostile.
