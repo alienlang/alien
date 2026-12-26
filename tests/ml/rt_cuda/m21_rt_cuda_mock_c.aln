@@ -120,17 +120,22 @@
         (free! eb)
         (cons ok v))))
 
-  ;; Runs exec_compute_op(rt, {"ALLOC","f32","16"}, 3, false, NULL, 0, &h, ...); returns (ok . handle) with the cell preset to 999.
+  ;; Runs exec_compute_op(rt, {"ALLOC","f32","16"}, meta, 3, false, NULL, 0, &h, ...); returns (ok . handle) with the cell preset to 999.
   (def- compute-op-alloc ((rt int)) -> (pair bool int) (!io !ffi)
-    (let* ((toks (toks-new (list "ALLOC" "f32" "16"))) (h (cell-new! 999)) (ec (alloc! 1 64 "aec")) (eb (alloc! 1 256 "aeb"))
-           (ok (not (= (call-c-fn (c-fn (c-ptr c-ptr i32 bool c-ptr i32 c-ptr c-ptr c-ptr u64) -> u8) (cfn "exec_compute_op")
-                                  rt toks 3 nil 0 0 h ec eb 256) 0)))
-           (v (ffi-read-u64 h 0)))
-      (free! toks)
-      (free! h)
-      (free! ec)
-      (free! eb)
-      (cons ok v)))
+    (let* ((toks (toks-new (list "ALLOC" "f32" "16"))) (meta (alloc! 3 8 "ameta"))
+           (h (cell-new! 999)) (ec (alloc! 1 64 "aec")) (eb (alloc! 1 256 "aeb")))
+      (ffi-write-u64 meta 0 5)
+      (ffi-write-u64 meta 8 (fxor (fxshl 6 32) 3))
+      (ffi-write-u64 meta 16 (fxor (fxshl 10 32) 2))
+      (let* ((ok (not (= (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 bool c-ptr i32 c-ptr c-ptr c-ptr u64) -> u8) (cfn "exec_compute_op")
+                                    rt toks meta 3 nil 0 0 h ec eb 256) 0)))
+             (v (ffi-read-u64 h 0)))
+        (free! toks)
+        (free! meta)
+        (free! h)
+        (free! ec)
+        (free! eb)
+        (cons ok v))))
 
   ;; ALLOC zero-fill cuMemsetD8Async failure mid-capture calls rt_cgraph_mark_failed in rt_plan_exec_alloc and exec_compute_op.
   (def mock-alloc-memset! ((cx MockCx)) -> bool (!io !ffi)

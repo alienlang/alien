@@ -6,7 +6,7 @@
 ;;; All struct sizes and field offsets are pinned by _Static_assert in ext/ml/rt_plan.h.
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
-;; @fs-prelude: packed
+;; @fs-prelude: packed slotset
 
 ;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_plan.h.
 (def xa-w6e-layout-src ()
@@ -37,11 +37,13 @@
     ;; Returns packed ref specification for RtPlanOpKind k (1..56):
     ;; bits 0..7 = required ref mask, bits 8..15 = optional ref mask, bits 16..23 = readonly-forbid mask.
     (def w6e_op_ref_spec ((k i64)) -> i64
-      (if (or (= k 3) (= k 6) (= k 7) (= k 12) (= k 21) (= k 23) (= k 35)) (return 1))
-      (if (or (= k 4) (= k 8) (= k 9) (= k 10) (= k 11) (= k 13) (= k 14)
-              (= k 19) (= k 20) (= k 22) (= k 29) (= k 41))
-        (return 3))
-      (if (or (= k 5) (= k 17) (= k 18) (= k 30) (= k 31) (= k 34) (= k 42)) (return 7))
+      ;; Asked for every op of every run, so one bit set per answer replaces a compare chain: no operands
+      ;; {0 1 2}, one {3 6 7 12 21 23 35}, two {4 8 9 10 11 13 14 19 20 22 29 41}, three {5 17 18 30 31 34 42}.
+      (if (u< k 64)
+        (let ((n i64 (bit-or (bit-and (shr 34370228424 k) 1)
+                             (bit-or (* 3 (bit-and (shr 2199565922064 k) 1))
+                                     (* 7 (bit-and (shr 4418447999008 k) 1))))))
+          (if (or (!= n 0) (< k 3)) (return n))))
       (if (or (= k 15) (= k 16)) (return 2055))
       (if (or (= k 24) (= k 26)) (return 4111))
       (if (or (= k 25) (= k 28)) (return 8223))
@@ -766,10 +768,34 @@
                 (put-u64! work 16 nf) (put-u64! work 24 ovf)
                 (return 1)))))))
 
+    ;; Adds slot sl (1..32767, not yet a member) to the slot set at s[64..4160), turning a full short form into a bitmap.
+    (def- w6e_slotset_add ((s (slice u8 mut)) (sl i64)) -> i64
+      (let ((h i64 (load-u64 s 64)))
+        (if (= h 29)
+          (progn
+            (local-buf old 56)
+            (let ((i i64 0))
+              (while (< i 56) (put-u64! old i (load-u64 s (+ 72 i))) (set! i (+ i 8))))
+            (let ((z i64 64))
+              (while (< z 4160) (put-u64! s z 0) (set! z (+ z 8))))
+            (let ((i i64 0))
+              (while (< i 56)
+                (let* ((m i64 (bit-and (load-u32 old i) 32767)) (wo i64 (+ 64 (shl (shr m 6) 3))))
+                  (put-u64! s wo (bit-or (load-u64 s wo) (shl 1 (bit-and m 63)))))
+                (set! i (+ i 4))))
+            (set! h 0)))
+        (if (= (bit-and h 1) 0)
+          (let ((wo i64 (+ 64 (shl (bit-and (shr sl 6) 511) 3))))
+            (put-u64! s wo (bit-or (load-u64 s wo) (shl 1 (bit-and sl 63)))))
+          (progn
+            (put-u32! s (+ 72 (shl (bit-and (shr h 1) 15) 2)) (bit-and sl 4294967295))
+            (put-u64! s 64 (+ h 2))))
+        (return 0)))
+
     ;; Direct KV preflight over RtPlanOp[n_ops] + st->slots[32768] + io.
     ;; io: [0]=n_ops, [8]=n_inputs, [16]=has_undo, [24]=undo_entry_sz, [32]=fail_at(out),
     ;;   [40]=undo_count(out), [48]=alloc_bytes(out), [56]=pad,
-    ;;   [64..4160) paged_bits(4096 B,out), [4160..4160+4*ni) in_slot_idx(i32,in).
+    ;;   [64..4160) paged pool slot set(4096 B,out), [4160..4160+4*ni) in_slot_idx(i32,in).
     (def w6e_pl_kv_preflight_direct ((ops (slice u8)) (st_slots (slice u8)) (io (slice u8 mut))) -> i64
       (let ((on i64 (len ops)) (sn i64 (len st_slots)) (ion i64 (len io)))
         (if (or (< on 0) (< sn 7340032) (< ion 4160)) (return 0))
@@ -778,14 +804,7 @@
           (if (or (< n_ops 0) (> n_ops 16384) (< ni 0) (> ni 4096) (< uesz 0)
                   (> (* n_ops 552) on) (> (+ 4160 (shl ni 2)) ion))
             (return 0))
-          ;; Clear one cache line at a time, leaving the header and slot indices intact.
-          (let ((zi i64 64))
-            (while (< zi 4160)
-              (put-u64! io zi 0) (put-u64! io (+ zi 8) 0)
-              (put-u64! io (+ zi 16) 0) (put-u64! io (+ zi 24) 0)
-              (put-u64! io (+ zi 32) 0) (put-u64! io (+ zi 40) 0)
-              (put-u64! io (+ zi 48) 0) (put-u64! io (+ zi 56) 0)
-              (set! zi (+ zi 64))))
+          (put-u64! io 64 1) ;; empty short-form set
           (put-u64! io 32 0) (put-u64! io 40 0) (put-u64! io 48 0)
           (let ((blocks i64 0) (ucnt i64 0) (ubytes i64 0) (i i64 0))
             (while (< i n_ops)
@@ -824,12 +843,10 @@
                               (!= (load-u64 st_slots (+ kso 72)) d1) (!= (load-u64 st_slots (+ vso 72)) d1))
                         (progn (put-u64! io 32 i) (return -1)))
                       (set! blocks knb)
-                      (let* ((ko i64 (+ 64 (shl (shr ks 6) 3))) (kb i64 (shl 1 (bit-and ks 63)))
-                             (vo i64 (+ 64 (shl (shr vs 6) 3))) (vb i64 (shl 1 (bit-and vs 63))))
-                        (if (or (!= (bit-and (load-u64 io ko) kb) 0) (!= (bit-and (load-u64 io vo) vb) 0))
-                          (progn (put-u64! io 32 i) (return -2)))
-                        (put-u64! io ko (bit-or (load-u64 io ko) kb))
-                        (put-u64! io vo (bit-or (load-u64 io vo) vb)))
+                      (if (or (!= (call-leaf ml_slotset_has io 64 ks) 0) (!= (call-leaf ml_slotset_has io 64 vs) 0))
+                        (progn (put-u64! io 32 i) (return -2)))
+                      (call-leaf w6e_slotset_add io ks)
+                      (call-leaf w6e_slotset_add io vs)
                       (if (= has_u 0)
                         (progn
                           (if (or (< d1 0) (< d4 0) (!= (umulh d1 d4) 0)) (progn (put-u64! io 32 i) (return -3)))

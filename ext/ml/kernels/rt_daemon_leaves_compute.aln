@@ -2,6 +2,7 @@
 ;;;   Compute-verb classifier (55 verbs), unified compute-op argument/ref/CSV parser & validator,
 ;;;   batch/standalone handle ref parser, kernel arg header parser, CUDA GEMM/BMM validator, and CUDA fill planner.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: digits
 
 ;; Shared fixed-width flat struct layouts (pinned with _Static_assert in ext/ml/alien_ml_rt.c).
 (def xa-w7c-layout-src ()
@@ -60,25 +61,14 @@
 
     ;; Parses strict unsigned 64-bit decimal in flat[off..off+n) into out[out_off..out_off+8); returns 1 ok / 0 fail.
     (def- w7c_parse_u64 ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (out_off i64)) -> i64
-      (if (or (= (call-leaf w7c_span_ok flat off n) 0) (<= n 0)
-              (< out_off 0) (> (+ out_off 8) (len out)))
-        (return 0))
-      (let ((i i64 0) (v i64 0))
-        (while (< i n)
-          (let ((d i64 (- (at flat (+ off i)) 48)))
-            (if (or (< d 0) (> d 9)) (return 0))
-            (if (or (u> v 1844674407370955161)
-                    (and (= v 1844674407370955161) (> d 5)))
-              (return 0))
-            (set! v (+ (* v 10) d)))
-          (set! i (+ i 1)))
-        (put-u64! out out_off v)
-        (return 1)))
+      (if (or (< out_off 0) (< (len out) 8) (> out_off (- (len out) 8))) (return 0))
+      (slice-sub o out out_off 8)
+      (return (call-leaf ml_parse_u64_span flat off n o)))
 
     ;; Parses strict signed 64-bit decimal in flat[off..off+n) into out[out_off..out_off+8); returns 1 ok / 0 fail.
     (def- w7c_parse_i64 ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (out_off i64)) -> i64
       (if (or (= (call-leaf w7c_span_ok flat off n) 0) (<= n 0)
-              (< out_off 0) (> (+ out_off 8) (len out)))
+              (< out_off 0) (< (len out) 8) (> out_off (- (len out) 8)))
         (return 0))
       (let* ((neg i64 (if (= (at flat off) 45) 1 0))
              (ok i64 (call-leaf w7c_parse_u64 flat (+ off neg) (- n neg) out out_off)))
@@ -162,7 +152,7 @@
                 (while (< pos n)
                   (let ((d i64 (- (at flat (+ off pos)) 48)))
                     (if (or (< d 0) (> d 9)) (break))
-                    (if (u> v (shr (umulh (- lim d) -3689348814741910323) 3)) (return 0))
+                    (if (and (u>= v 922337203685477580) (u> v (shr (umulh (- lim d) -3689348814741910323) 3))) (return 0))
                     (set! v (+ (* v 10) d))
                     (set! pos (+ pos 1))))
                 (if (< idx (- rank 1))
@@ -365,21 +355,29 @@
     ;; When rslot > 0 fails to parse, records n_refs = rslot and err_sub = 1 so C looks up refs 0..rslot-1 first.
     (def- w7c_req_ref ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
                        (tidx i64) (rslot i64) (in_batch i64) (cur_op i64)) -> i64
-      (let* ((off i64 (call-leaf w7c_toff meta tidx))
-             (n i64 (call-leaf w7c_tlen meta tidx))
-             (r i64 0))
-        (if (= (call-leaf w7c_span_ok flat off n) 0)
+      (let* ((wt i64 (load-u64 meta (shl tidx 3))) (off i64 (shr wt 32)) (n i64 (bit-and wt 4294967295)) (ec i64 1))
+        (if (<= (+ off n) (len flat))
+          ;; A standalone token is a bare handle; a batch token is "h:<handle>" or "r:<register>".
+          (let ((kind i64 104) (p i64 off) (pn i64 n))
+            (if (!= in_batch 0)
+              (if (and (>= n 3) (= (at flat (+ off 1)) 58))
+                (progn (set! kind (at flat off)) (set! p (+ off 2)) (set! pn (- n 2)))
+                (set! kind 0)))
+            (let ((hbuf (slice u8 mut) (slice-sub req (+ 128 (shl rslot 3)) 8)))
+              (if (= kind 104)
+                (if (= (call-leaf ml_parse_u64_span flat p pn hbuf) 1) (set! ec 0)))
+              (if (= kind 114)
+                (progn
+                  (set! ec 3)
+                  (if (= (call-leaf ml_parse_u64_span flat p pn hbuf) 1)
+                    (let ((r i64 (load-u64 hbuf 0)))
+                      (if (and (>= cur_op 0) (u< r cur_op) (u< r (shr (len reg_h) 3)))
+                        (let ((h i64 (load-u64 reg_h (shl r 3))))
+                          (if (!= h 0) (progn (put-u64! hbuf 0 h) (set! ec 0))))))))))))
+        (if (!= ec 0)
           (progn
             (if (> rslot 0) (field-put! W7CompReq n_refs req 0 rslot))
-            (return (call-leaf w7c_fail req 1 (if (> rslot 0) 1 0)))))
-        (let ((tok (slice u8) (slice-sub flat off n)))
-          (let ((h_off i64 (+ 128 (shl rslot 3))))
-            (let ((hbuf (slice u8 mut) (slice-sub req h_off 8)))
-              (set! r (call-leaf w7rt_parse_ref tok in_batch reg_h cur_op hbuf)))))
-        (if (< r 0)
-          (progn
-            (if (> rslot 0) (field-put! W7CompReq n_refs req 0 rslot))
-            (return (call-leaf w7c_fail req (if (= r -3) 3 1) (if (> rslot 0) 1 0)))))
+            (return (call-leaf w7c_fail req ec (if (> rslot 0) 1 0)))))
         (put-u64! req (+ 80 (shl rslot 3)) tidx)
         (return 1)))
 
@@ -406,9 +404,18 @@
                            (t0 i64) (d0 i64) (k i64)) -> i64
       (let ((i i64 0))
         (while (< i k)
-          (let* ((off i64 (call-leaf w7c_toff meta (+ t0 i)))
-                 (n i64 (call-leaf w7c_tlen meta (+ t0 i))))
-            (if (= (call-leaf w7c_parse_i64 flat off n req (+ 176 (shl (+ d0 i) 3))) 0) (return 0)))
+          (let* ((wt i64 (load-u64 meta (shl (+ t0 i) 3))) (off i64 (shr wt 32)) (n i64 (bit-and wt 4294967295))
+                 (dst i64 (+ 176 (shl (+ d0 i) 3))) (p i64 off) (end i64 (+ off n)) (v i64 0))
+            ;; Up to 18 plain digits cannot overflow; a sign, an error or a longer token takes the strict parser.
+            (if (and (<= end (len flat)) (<= n 18))
+              (while (< p end)
+                (let ((d i64 (- (at flat p) 48)))
+                  (if (u> d 9) (break))
+                  (set! v (+ (* v 10) d)))
+                (set! p (+ p 1))))
+            (if (and (= p end) (> n 0))
+              (put-u64! req dst v)
+              (if (= (call-leaf w7c_parse_i64 flat off n req dst) 0) (return 0))))
           (set! i (+ i 1)))
         (return 1)))
 
@@ -518,10 +525,11 @@
             (return (call-leaf w7c_fail req 1 1)))
           (let ((rk i64 (load-u64 req 176)))
             (if (or (< rk 1) (> rk 8)) (return (call-leaf w7c_fail req 1 1)))
-            (if (or (= (call-leaf w7c_parse_csv_into flat (call-leaf w7c_toff meta 4) (call-leaf w7c_tlen meta 4) rk req 256) 0)
-                    (= (call-leaf w7c_parse_csv_into flat (call-leaf w7c_toff meta 5) (call-leaf w7c_tlen meta 5) rk req 320) 0)
-                    (= (call-leaf w7c_parse_csv_into flat (call-leaf w7c_toff meta 8) (call-leaf w7c_tlen meta 8) rk req 384) 0))
-              (return (call-leaf w7c_fail req 1 1)))
+            (let ((w4 i64 (load-u64 meta 32)) (w5 i64 (load-u64 meta 40)) (w8 i64 (load-u64 meta 64)))
+              (if (or (= (call-leaf w7c_parse_csv_into flat (shr w4 32) (bit-and w4 4294967295) rk req 256) 0)
+                      (= (call-leaf w7c_parse_csv_into flat (shr w5 32) (bit-and w5 4294967295) rk req 320) 0)
+                      (= (call-leaf w7c_parse_csv_into flat (shr w8 32) (bit-and w8 4294967295) rk req 384) 0))
+                (return (call-leaf w7c_fail req 1 1))))
             (return 1))))
       (if (or (= op 10) (= op 12) (= op 11) (= op 13))
         (let ((ni i64 (if (or (= op 10) (= op 12)) 3 (if (= op 11) 5 6))))
@@ -876,8 +884,8 @@
     ;; Returns 1 on valid parse, 0 on error (with req.err_code set), or -1 on hostile slice/length.
     (def w7rt_parse_compute_op ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
                                 (ntoks i64) (in_batch i64) (cur_op i64) (is_cuda i64)) -> i64
-      (if (or (!= (call-leaf w7c_bad_sl flat) 0) (!= (call-leaf w7c_bad_sl meta) 0)
-              (!= (call-leaf w7c_bad_sl reg_h) 0) (!= (call-leaf w7c_bad_sl req) 0)
+      (if (or (< (len flat) 0) (and (> (len flat) 0) (slice-null? flat)) (slice-null? meta) (slice-null? req)
+              (< (len reg_h) 0) (and (> (len reg_h) 0) (slice-null? reg_h))
               (< (len req) 448) (<= ntoks 0) (> ntoks 64) (< (len meta) (shl ntoks 3)))
         (return -1))
       (field-put! W7CompReq op req 0 0)
@@ -890,9 +898,8 @@
       (field-put! W7CompReq f_tok2 req 0 -1)
       (field-put! W7CompReq err_code req 0 0)
       (field-put! W7CompReq err_sub req 0 0)
-      (let* ((vo i64 (call-leaf w7c_toff meta 0))
-             (vn i64 (call-leaf w7c_tlen meta 0)))
-        (if (= (call-leaf w7c_span_ok flat vo vn) 0) (return -1))
+      (let* ((w0 i64 (load-u64 meta 0)) (vo i64 (shr w0 32)) (vn i64 (bit-and w0 4294967295)))
+        (if (> (+ vo vn) (len flat)) (return -1))
         (let ((vsl (slice u8) (slice-sub flat vo vn)))
           (let ((op i64 (call-leaf w7rt_compute_verb_id vsl)))
             (if (<= op 0) (return (call-leaf w7c_fail req 1 0)))

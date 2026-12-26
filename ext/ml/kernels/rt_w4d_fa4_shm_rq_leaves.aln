@@ -308,6 +308,17 @@
           ;; Skip eight bytes if none is below 16. Subtracting 0x10 per lane sets the
           ;; high bit on low controls; mask out bytes already carrying the high bit.
           ;; A suspect word and the tail use the scalar priority checks below.
+          (while (<= i (- tlen 32))
+            (let ((a i64 (load-u64 line i)) (b i64 (load-u64 line (+ i 8)))
+                  (c i64 (load-u64 line (+ i 16))) (d i64 (load-u64 line (+ i 24))))
+              (if (!= (bit-and (bit-or (bit-or (bit-and (- a 1157442765409226768) (bit-not a))
+                                               (bit-and (- b 1157442765409226768) (bit-not b)))
+                                       (bit-or (bit-and (- c 1157442765409226768) (bit-not c))
+                                               (bit-and (- d 1157442765409226768) (bit-not d))))
+                               -9187201950435737472)
+                      0)
+                (break)))
+            (set! i (+ i 32)))
           (while (<= i (- tlen 8))
             (let ((x i64 (load-u64 line i)))
               (if (!= (bit-and (bit-and (- x 1157442765409226768) (bit-not x)) -9187201950435737472) 0)

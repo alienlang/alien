@@ -2119,11 +2119,13 @@ static bool rt_wpq0_gemm(RtState *st, const float *a, const uint8_t *wp, const u
 static bool rt_wpack_qgemm(RtState *st, const char *mode_str, const RtSlot *a, const RtSlot *qw,
                            const RtSlot *sc, int64_t m, int64_t n, int64_t k,
                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!mode_str || atomic_load_explicit(&rt_wpack_live, memory_order_relaxed) == 0)
+        return (rt_op_qgemm)(st, mode_str, a, qw, sc, m, n, k, out_h, errcode, errbuf, errsz);
     int64_t flags = (st->is_cuda ? 1LL : 0) |
                     (rt_qgemm_select_impl() == RT_QGEMM_IMPL_AVX512 ? 2LL : 0) |
                     ((a && qw && sc && !a->is_cuda && !qw->is_cuda && !sc->is_cuda) ? 4LL : 0);
     int64_t pl[3];
-    if (mode_str && w7cf_plan_wpack_qgemm((const uint8_t *)mode_str, (int64_t)strnlen(mode_str, 16), flags,
+    if (w7cf_plan_wpack_qgemm((const uint8_t *)mode_str, (int64_t)strnlen(mode_str, 16), flags,
                                           a ? (int64_t)a->dtype : -1, qw ? (int64_t)qw->dtype : -1,
                                           sc ? (int64_t)sc->dtype : -1, a ? a->numel : 0,
                                           qw ? qw->numel : 0, sc ? sc->numel : 0, m, n, k,
@@ -2245,14 +2247,14 @@ static void rt_ewp_task(void *ctx, int tid, int nt) {
 static bool rt_ewp_try(RtState *st, int kind, const char *op_s, const RtSlot *a, const RtSlot *b,
                        RtDtype dst_dt, uint64_t *out_h, bool *ok,
                        char *errcode, char *errbuf, size_t errsz) {
+    if (!a || a->numel < RT_EWP_MIN) return false;
     int pnt = st->pool.initialized ? st->pool.nthreads : RT_POOL_MAX_THREADS;
     int64_t flags = (st->is_cuda ? 1LL : 0) |
-                    ((a && !a->is_cuda && a->host_ptr) ? 2LL : 0) |
+                    ((!a->is_cuda && a->host_ptr) ? 2LL : 0) |
                     ((b && !b->is_cuda && b->host_ptr) ? 4LL : 0);
     int64_t plan = w7cf_ewp_plan_op(kind, (const uint8_t *)(op_s ? op_s : ""),
                                     op_s ? (int64_t)strnlen(op_s, 8) : 0,
-                                    flags, a ? (int64_t)a->dtype : -1, b ? (int64_t)b->dtype : -1,
-                                    (int64_t)dst_dt, a ? a->numel : 0, b ? b->numel : 0, pnt);
+                                    flags, a->dtype, b ? (int64_t)b->dtype : -1, dst_dt, a->numel, b ? b->numel : 0, pnt);
     if (plan < 0) return false;
     int nt = rt_ewp_threads(st, a->numel);
     if (nt <= 1) return false;
@@ -2349,9 +2351,8 @@ static bool rt_cpy_concat2(RtState *st, const RtSlot *a, const RtSlot *b, int64_
     size_t esz = a ? rt_dtype_size(a->dtype) : 0;
     int pnt = st->pool.initialized ? st->pool.nthreads : RT_POOL_MAX_THREADS;
     int64_t pl[2];
-    if (w7cf_cpy_concat2_plan(flags, a ? (int64_t)a->dtype : -1, b ? (int64_t)b->dtype : -1,
-                              a ? a->numel : 0, b ? b->numel : 0, (int64_t)esz, rows, a_cols, b_cols,
-                              pnt, (uint8_t *)pl, sizeof(pl))) {
+    if (a && b && a->numel >= 0 && b->numel >= 0 && (uint64_t)a->numel + (uint64_t)b->numel >= RT_EWP_MIN && w7cf_cpy_concat2_plan(flags, a->dtype, b->dtype,
+                              a->numel, b->numel, (int64_t)esz, rows, a_cols, b_cols, pnt, (uint8_t *)pl, sizeof(pl))) {
         int nt = rt_ewp_threads(st, pl[0]);
         if (nt > rows) nt = (int)rows;
         if (nt > 1) {
@@ -2383,7 +2384,7 @@ static bool rt_cs_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
                                int64_t out_numel, int64_t out_off, const int64_t *out_strides,
                                uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     size_t esz = in ? rt_dtype_size(in->dtype) : 0;
-    if (shape && in_strides && out_strides && (rank == 2 || rank == 3)) {
+    if (out_numel >= RT_EWP_MIN && shape && in_strides && out_strides && (rank == 2 || rank == 3)) {
         W7StridedReq req = {
             (st->is_cuda ? 1LL : 0) | ((in && !in->is_cuda && in->host_ptr) ? 2LL : 0),
             (int64_t)esz, (int64_t)rank, in ? in->numel : 0, in_off, out_numel, out_off,

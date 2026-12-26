@@ -24,7 +24,6 @@
       "(extern-c cmn-adv-gen \"cmn_as_advance_gen\" ((g i64)) -> u64)"
       "(extern-c cmn-mk-h \"cmn_as_make_handle\" ((sl i64) (g i64)) -> u64)"
       "(extern-c cmn-h-sl \"cmn_as_handle_slot\" ((h i64)) -> i64)"
-      "(extern-c cmn-h-gn \"cmn_as_handle_gen\" ((h i64)) -> i64)"
       "(extern-c cmn-pu64 \"cmn_as_parse_u64\" ((s c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c cmn-pi64 \"cmn_as_parse_i64\" ((s c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c cmn-phex \"cmn_as_parse_hex_u64\" ((s c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)"

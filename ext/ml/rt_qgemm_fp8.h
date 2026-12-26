@@ -150,7 +150,7 @@ static bool rt_fp8_cuda_qgemm(RtState *st, const RtSlot *a, const RtSlot *w, con
 static bool rt_dispatch_qgemm(RtState *st, const char *mode, const RtSlot *a, const RtSlot *w, const RtSlot *sc,
                               int64_t m, int64_t n, int64_t k, uint64_t *out_h,
                               char *ec, char *eb, size_t ez) {
-    if (!rt_is_fp8(mode)) return rt_op_qgemm(st, mode, a, w, sc, m, n, k, out_h, ec, eb, ez);
+    if ((mode && mode[0] == 'q') || !rt_is_fp8(mode)) return rt_op_qgemm(st, mode, a, w, sc, m, n, k, out_h, ec, eb, ez);
     if (!a || !w || !sc || a->is_cuda != st->is_cuda || w->is_cuda != st->is_cuda || sc->is_cuda != st->is_cuda ||
         a->is_mmap || w->is_mmap || sc->is_mmap)
         return rt_op_err(ec, eb, ez, "BAD_HANDLE", "invalid FP8 QGEMM input handle");
