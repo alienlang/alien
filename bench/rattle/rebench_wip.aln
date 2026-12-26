@@ -21,10 +21,17 @@
 ;;; The zlib driver isn't checked in, so the tool states the contract it needs: it calls DRIVER TASK
 ;;; LEVEL RAW_BYTES CORPUS/<row>.in, and the driver times only the codec call, verifies the round
 ;;; trip, then prints "checksum=<raw sha256> verify=OK out_bytes=<n>" and "elapsed_us=<n>".
+;;;
+;;; A live run preflights that output and captures git and binary provenance before it creates the work
+;;; directory, so a bad --out or checkout can't discard a full benchmark run. Meta records both the CLI and
+;;; compiler SHA-256 values, because hashing build/alien alone wouldn't reveal a stale compiler binary.
 
 ;; Everything one run needs, resolved and validated once before any command runs.
 (struct Cfg (out str) (pin str) (pin8 str) (reps i64) (warmup i64) (only str) (dry bool) (host str)
   (root str) (work str) (driver str) (corpus str) (cache str) (keep bool))
+
+;; Git and compiler provenance pinned before measuring, so the written document describes the tested tree.
+(struct Prov (commit str) (dirty bool) (cli str) (compiler str))
 
 ;; One validated measure.aln result. Times and IPC are thousandths, which is how measure.aln prints them, so
 ;; converting a row can't round a number a second time.
@@ -153,6 +160,8 @@
       ((and (fx> (len out) 0) (fx= (at out (fx- (len out) 1)) 47))
        (error (cat "--out has to name a file, not a path ending in /: " out))) ((equal (base-name out) "results.json")
        (error "--out: this tool writes a partial document and refuses any results.json"))
+      ((and (fx> (len out) 0) (dir? out))
+       (error (cat "--out has to name a file, not an existing directory: " out)))
       ((and (not dry) (equal out "")) (error "--out is required for a live run"))
       ((and (not dry) (not (dir-writable? (parent-dir out))))
        (error (cat "--out: parent directory doesn't exist or isn't writable: " (parent-dir out))))
@@ -207,6 +216,9 @@
 
 ;; True when a path is a regular file.
 (def- file? ((p str)) -> bool !fs-ro (let ((s1 (sys-stat p))) (and (pairp s1) (not (nth 3 s1)))))
+
+;; True when a path exists as a directory.
+(def- dir? ((p str)) -> bool !fs-ro (let ((s1 (sys-stat p))) (and (pairp s1) (nth 3 s1))))
 
 ;; True when a path is a regular executable file.
 (def- exec? ((p str)) -> bool !fs-ro
@@ -508,17 +520,42 @@
   (let ((r (sys-exec (append (list "git" "-C" (cfg-root cfg)) args) ""))) (if (fx= (nth 0 r) 0) (trim (nth 1 r))
       (error (cat "provenance: git " (string-join args " ") " failed in " (cfg-root cfg) ": " (nth 2 r))))))
 
-;; The compiler CLI digest when sha256sum is around, since a commit alone doesn't pin the binary.
-(def- cli-sha256 ((cfg Cfg)) -> str !exec
-  (let ((v (capture cfg (list "sha256sum" (in-root cfg "build/alien"))))) (sub v 0 (field-end v 0))))
+;; One binary digest, or the empty string when it can't be hashed. A commit alone doesn't pin either binary.
+(def- binary-sha256 ((cfg Cfg) (rel str)) -> str !exec
+  (let ((v (capture cfg (list "sha256sum" (in-root cfg rel))))) (sub v 0 (field-end v 0))))
 
 ;; The checkout commit, which has to be there before any number gets written down.
 (def- git-commit ((cfg Cfg)) -> str !exec (let ((v (git-fact cfg (list "rev-parse" "HEAD"))))
     (if (equal v "") (error "provenance: git rev-parse HEAD came back empty") v)))
 
+;; Prove the output can be published by creating and unlinking the same temporary shape the publish step
+;; uses. A mode bit can't promise this: ACLs, ownership and a read-only filesystem all hide behind one.
+(def- probe-out ((cfg Cfg)) -> bool (!io !fs !try)
+  (let* ((tmp (cat (cfg-out cfg) ".tmp-" (str (sys-time-ns))))
+         (r (xa-try (lambda () -> str (progn (write-file tmp "") "")))))
+    (cond ((not (eq (at r 0) 'ok))
+           (progn (sys-unlink tmp)
+                  (error (cat "--out: cannot create a probe file next to " (cfg-out cfg) ": " (trim (at r 1))))))
+          ((sys-unlink tmp) t)
+          (t (error (cat "--out: created but couldn't unlink the probe file " tmp))))))
+
+;; Pin the commit, dirtiness and both compiler binary digests before measuring. The probe runs first and
+;; removes its file, so checking the output doesn't itself make a clean checkout look dirty.
+(def- preflight ((cfg Cfg)) -> Prov (!io !fs !exec !try)
+  (if (cfg-dry cfg)
+    (make-prov "" nil "" "")
+    (progn (probe-out cfg)
+           (let* ((commit (git-commit cfg))
+                  (dirty (not (equal (git-fact cfg (list "status" "--porcelain")) "")))
+                  (cli (binary-sha256 cfg "build/alien"))
+                  (compiler (binary-sha256 cfg "build/alien-compiler")))
+             (if (or (equal cli "") (equal compiler ""))
+               (error "provenance: couldn't SHA-256 both build/alien and build/alien-compiler, so no number counts")
+               (make-prov commit dirty cli compiler))))))
+
 ;; Provenance for a partial document. The notes spell out what these numbers aren't, because a partial file has
 ;; a way of outliving the conversation that produced it.
-(def- meta ((cfg Cfg) (zlib-covered bool)) -> str (!fs-ro !exec) (cat "  \"meta\": {\n"
+(def- meta ((cfg Cfg) (prov Prov) (zlib-covered bool)) -> str (!fs-ro !exec) (cat "  \"meta\": {\n"
        "    \"machine\": " (json-str (cfg-host cfg)) ", \"host_tag\": " (json-str (cfg-host cfg))
        ", \"cpu_model\": " (json-str (cpu-model cfg))
        ", \"arch\": " (json-str (capture cfg (list "uname" "-m"))) ",\n"
@@ -528,9 +565,10 @@
        "    \"reps\": " (str (cfg-reps cfg)) ", \"warmup\": " (str (cfg-warmup cfg))
        ", \"only\": " (json-str (cfg-only cfg)) ",\n"
        "    \"toolchains\": {\"alien\": {\"repo\": \"https://github.com/alienlang/alien\", \"commit\": "
-       (json-str (git-commit cfg))
-       ", \"dirty\": " (if (equal (git-fact cfg (list "status" "--porcelain")) "") "false" "true")
-       ", \"cli_sha256\": " (json-str (cli-sha256 cfg)) ", \"flags\": \"-O2\"}},\n    \"methodology_notes\": [\n"
+       (json-str (prov-commit prov))
+       ", \"dirty\": " (if (prov-dirty prov) "true" "false")
+       ", \"cli_sha256\": " (json-str (prov-cli prov))
+       ", \"compiler_sha256\": " (json-str (prov-compiler prov)) ", \"flags\": \"-O2\"}},\n    \"methodology_notes\": [\n"
        "      " (json-str (cat "Alien-only partial from bench/rattle/rebench_wip.aln through measure.aln, with no Rattle "
                                 "arm, status or ratio. Don't merge a row until every arm gets a fresh interleaved run.")) ",\n"
        "      " (json-str (cat "host_tag is operator-supplied and cpu_model comes from /proc/cpuinfo. Numbers tagged "
@@ -545,14 +583,14 @@
                             "zlib wasn't covered, because no driver and corpus were supplied.")) "\n    ]\n  }"))
 
 ;; The partial document, holding only the groups that actually ran.
-(def- document ((cfg Cfg) (micros (list str)) (compile (list str)) (zlib (list str))) -> str (!fs-ro !exec)
+(def- document ((cfg Cfg) (prov Prov) (micros (list str)) (compile (list str)) (zlib (list str))) -> str (!fs-ro !exec)
   (let ((sections (append (if (null micros) nil (list (cat "  \"micros\": {\n" (entries micros "    ") "  }")))
                  (append (if (null compile) nil (list (cat "  \"compiler_and_startup\": {\n    \"compile_time\": {\n"
                                       (entries compile "      ") "    }\n  }"))) (if (null zlib) nil
                            (list (cat "  \"rattle_examples\": {\n    \"zlib\": {\n"
                                       (entries zlib "      ") "    }\n  }")))))))
     (cat "{\n  \"schema\": \"alien-vs-rattle/1\",\n  \"phase\": "
-         (json-str (cat "rebench-wip-partial-" (cfg-host cfg))) ",\n" (meta cfg (pairp zlib))
+         (json-str (cat "rebench-wip-partial-" (cfg-host cfg))) ",\n" (meta cfg prov (pairp zlib))
          (if (null sections) "" (cat ",\n" (string-join sections ",\n"))) "\n}\n")))
 
 ;; Usage text, kept short because the header carries the reasoning.
@@ -563,19 +601,27 @@
        "Rows: micros.hashmap_u64 micros.vec_f64_scalar micros.vec_f64_simd compile_json_xlang\n"
        "      compile_awfy_all14 and the nine WIP zlib rows. Output never writes results.json."))
 
+;; Publish through a sibling temporary, unlinking it on every failure before the original error goes back
+;; up. The guard covers the write as well as the rename, so a partial write can't leave a stray file either.
+(def- publish ((cfg Cfg) (body str)) -> bool (!io !fs !try)
+  (let* ((tmp (cat (cfg-out cfg) ".tmp-" (str (sys-time-ns))))
+         (r (xa-try (lambda () -> str (progn (write-file tmp body)
+                                              (if (sys-rename tmp (cfg-out cfg))
+                                                ""
+                                                (error (cat "cannot publish " (cfg-out cfg)))))))))
+    (if (eq (at r 0) 'ok) t (progn (sys-unlink tmp) (error (at r 1))))))
+
 ;; Everything after the work directory exists. The caller guards this with xa-try, so an error anywhere in here
 ;; still leaves the cleanup to the caller.
-(def- run-plan ((cfg Cfg)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-plan ((cfg Cfg) (prov Prov)) -> i64 (!io !fs !fs-ro !exec !try)
   (build-one cfg "setup: build measure.aln" (in-root cfg "bench/rattle/measure.aln") (cat (cfg-work cfg) "/measure"))
   (let* ((micros (micros-group cfg)) (compile (compile-group cfg)) (zlib (zlib-group cfg (zlib-rows))))
     (if (and (equal (cfg-only cfg) "all") (equal (cfg-driver cfg) ""))
       (print "# zlib: skipped, since no --zlib-driver and --corpus-dir were supplied") nil) (if (cfg-dry cfg)
       (print (cat "# dry run: nothing ran and no file was written"
                   (if (equal (cfg-out cfg) "") "" (cat " (a live run would write " (cfg-out cfg) ")"))))
-      (let ((tmp (cat (cfg-out cfg) ".tmp-" (str (sys-time-ns)))))
-        (write-file tmp (document cfg micros compile zlib)) (if (not (sys-rename tmp (cfg-out cfg)))
-          (progn (sys-unlink tmp) (error (cat "cannot publish " (cfg-out cfg)))) nil)
-        (print (cat "wrote " (cfg-out cfg) " (host-tag " (cfg-host cfg) ", only " (cfg-only cfg) ")"))))
+      (progn (publish cfg (document cfg prov micros compile zlib))
+             (print (cat "wrote " (cfg-out cfg) " (host-tag " (cfg-host cfg) ", only " (cfg-only cfg) ")"))))
     (if (cfg-keep cfg) nil (step cfg "cleanup: remove work directory" (list "rm" "-rf" "--" (cfg-work cfg)) "")) 0))
 
 ;; Remove the work directory after a failure without masking the error that caused it.
@@ -583,16 +629,17 @@
   (print (command-text (list "rm" "-rf" "--" (cfg-work cfg))))
   (nth 0 (sys-exec (list "rm" "-rf" "--" (cfg-work cfg)) "")))
 
-;; Create the work directory, then run the plan under xa-try. A live run that wasn't asked to keep its work
-;; cleans up on every path, and the original error goes back up afterwards.
+;; Preflight live output and provenance first, then create the work directory and run the plan under xa-try.
+;; A live run that wasn't asked to keep its work cleans up on every path, with the original error re-raised.
 (def- run ((cfg Cfg)) -> i64 (!io !fs !fs-ro !exec !try)
-  (if (and (not (cfg-dry cfg)) (not (exec? (in-root cfg "build/alien"))))
-    (error (cat "build the compiler first: " (in-root cfg "build/alien") " isn't executable")) nil)
-  (if (and (not (cfg-dry cfg)) (exists? (cfg-work cfg)))
-    (error (cat "--work-dir already exists, and a stale cache or binary would spoil the run: " (cfg-work cfg))) nil)
-  (step cfg "setup: create work directory" (list "mkdir" "-p" "--" (cfg-work cfg)) "")
-  (let ((r (xa-try (lambda () -> i64 (run-plan cfg))))) (if (eq (at r 0) 'ok) (at r 1)
-      (progn (if (or (cfg-dry cfg) (cfg-keep cfg)) nil (cleanup-failed cfg)) (error (at r 1))))))
+  (let ((prov (preflight cfg)))
+    (if (and (not (cfg-dry cfg)) (not (exec? (in-root cfg "build/alien"))))
+      (error (cat "build the compiler first: " (in-root cfg "build/alien") " isn't executable")) nil)
+    (if (and (not (cfg-dry cfg)) (exists? (cfg-work cfg)))
+      (error (cat "--work-dir already exists, and a stale cache or binary would spoil the run: " (cfg-work cfg))) nil)
+    (step cfg "setup: create work directory" (list "mkdir" "-p" "--" (cfg-work cfg)) "")
+    (let ((r (xa-try (lambda () -> i64 (run-plan cfg prov))))) (if (eq (at r 0) 'ok) (at r 1)
+        (progn (if (or (cfg-dry cfg) (cfg-keep cfg)) nil (cleanup-failed cfg)) (error (at r 1)))))))
 
 ;; Entry point. A leading -- belongs to alien-run, not to this tool.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (let* ((raw (cdr (sys-argv)))
