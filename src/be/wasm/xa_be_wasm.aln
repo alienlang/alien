@@ -1171,13 +1171,13 @@
   (xa-be-wasm-parse-stubs-str "__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_22:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld64_35:6:6 __wasm_ld64_43:6:6 __wasm_ld64_51:6:6 __wasm_ld64_59:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- "))
 
 ;; Outlined bounds-checked store, address-check, shadow-frame, and bump-alloc helper specs (placed at low indices < 128).
-(def- xa-be-wasm-compact-specs ()
-  (xa-append-fast (xa-append-fast (xa-be-wasm-ld64-specs) (xa-be-wasm-diet-stub-specs))
+(def- xa-be-wasm-compact-specs (epi-r64-p)
+  (xa-append-fast (xa-append-fast (xa-be-wasm-ld64-specs) (xa-be-wasm-diet-stub-specs epi-r64-p))
     (xa-be-wasm-parse-stubs-str "__wasm_st64:66:- __wasm_st64_o:666:- __wasm_st64_8:66:- __wasm_st64_16:66:- __wasm_st64_24:66:- __wasm_st64_32:66:- __wasm_chk1:6:3 __wasm_chk2:6:3 __wasm_chk4:6:3 __wasm_chk8:6:3 __wasm_chk16:6:3 __wasm_chk16_off:66:3 __wasm_pro:33:3 __wasm_pro_ng:33:3 __wasm_pro_v:33:- __wasm_pro_v_ng:33:- __wasm_pro0:-:- __wasm_pro0_ng:-:- __wasm_epi:-:- __wasm_epi1:-:- __wasm_try_alloc:6:6 __wasm_alloc_hdr:66:6 ")))
 
-;; Hand-written wasm stub specs: (name air-param-types air-rets wasm-params wasm-results).
-(def- xa-be-wasm-stub-specs ()
-  (xa-append-fast (xa-be-wasm-compact-specs)
+;; Hand-written wasm stub specs: (name air-param-types air-rets wasm-params wasm-results), gated by `mc`.
+(def xa-be-wasm-stub-specs (mc)
+  (xa-append-fast (xa-be-wasm-compact-specs (xa-be-wasm-p3-epi-enabled-p mc))
     (xa-be-wasm-parse-stubs-str "rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_b_xa_try:v:v rt_b_unwind_protect:vv:v rt_wasm_try_msg:-:v rt_wasm_bad_try_trap:-:- rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_wasm_random_u64:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:6:- rt_wasm_reenter_push:-:- rt_wasm_reenter_pop:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_leaf_chk_ovf:3:- rt_wasm_leaf_chk_i64:6:- rt_wasm_leaf_chk_u64:6:- rt_wasm_exp_init_cold:-:- rt_wasm_shadow_avail:-:6 ")))
 
 ;; Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
@@ -2693,7 +2693,7 @@
                  (xa-be-wasm-mput "rt-set" (xa-be-wasm-fn-name-set rt-all-fns (map))) (xa-be-wasm-mput "tsb-need" (xa-be-wasm-tsb-need-set all-air-fns rt-all-fns bclo-flbls cmod1 fn-lbl-map rt-lbl-map (xa-be-wasm-o mc0b "compact")))
                  (xa-be-wasm-mput "mvn-obs" (xa-be-wasm-mvn-obs-set all-air-fns bclo-flbls cmod1 fn-lbl-map rt-lbl-map))))
          ;; Register stubs first at low function indices (< 128) so hot outlined calls encode as 2 bytes.
-         (stub-specs (xa-be-wasm-stub-specs))
+         (stub-specs (xa-be-wasm-stub-specs mc0c))
          (r0 (xa-be-wasm-reg-named stub-specs nimp mc0c))
          (r1 (xa-be-wasm-reg-air ufns (cdr r0) (car r0) t))
          (r2 (xa-be-wasm-reg-air rfns (cdr r1) (car r1) nil))

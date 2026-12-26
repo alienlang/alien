@@ -1534,7 +1534,7 @@
                  nil)))
             (t nil)))))))
 ;; Instruction-aligned forward pass over post-coloring `(loc/call/dbg/byte)` stream eliding self-moves and dead `if`s.
-(def- xa-be-wasm-pcp-pass (xs acc changed)
+(def- xa-be-wasm-pcp-pass (xs acc changed w4u-p)
   (if (null xs)
     (cons acc changed)
     (let ((x (car xs)))
@@ -1549,34 +1549,38 @@
                   (dr (if (null nx) nil (cdr nx))))
              (cond
                ((and (fx= op 32) (pairp y) (eq (car y) 'loc) (fx= (nth 1 y) 33) (fx= (nth 2 y) v))
-                (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) acc) t))
+                (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) acc) t w4u-p))
                ((and (fx= op 32) (pairp y) (eq (car y) 'loc) (fx= (nth 1 y) 34) (fx= (nth 2 y) v))
-                (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) (cons x acc)) t))
+                (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) (cons x acc)) t w4u-p))
                ((and (fx= op 32) (not (pairp y)) (numberp y) (fx= y 26))
-                (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) acc) t))
+                (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) acc) t w4u-p))
                ((and (fx= op 33) (pairp y) (eq (car y) 'loc) (fx= (nth 1 y) 32) (fx= (nth 2 y) v))
-                (xa-be-wasm-pcp-pass yr (xa-cl3 'loc 34 v (xa-obj-wasm-bs (reverse dr) acc)) t))
+                (xa-be-wasm-pcp-pass yr (xa-cl3 'loc 34 v (xa-obj-wasm-bs (reverse dr) acc)) t w4u-p))
                ((and (fx= op 34) (not (pairp y)) (numberp y) (fx= y 26))
-                (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) (xa-cl3 'loc 33 v acc)) t))
-               (t (xa-be-wasm-pcp-pass (cdr xs) (cons x acc) changed))))
-           (xa-be-wasm-pcp-pass (cdr xs) (cons x acc) changed)))
+                (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) (xa-cl3 'loc 33 v acc)) t w4u-p))
+               ((and w4u-p (fx= op 34) (pairp y) (eq (car y) 'loc) (or (fx= (nth 1 y) 33) (fx= (nth 1 y) 34)) (fx= (nth 2 y) v))
+                (xa-be-wasm-pcp-pass yr (xa-cl3 'loc (nth 1 y) v (xa-obj-wasm-bs (reverse dr) acc)) t w4u-p))
+               (t (xa-be-wasm-pcp-pass (cdr xs) (cons x acc) changed w4u-p))))
+           (xa-be-wasm-pcp-pass (cdr xs) (cons x acc) changed w4u-p)))
         ((fx= x 4)
          (let ((m (xa-be-wasm-pcp-if (cdr xs) acc)))
            (if (not (null m))
-             (xa-be-wasm-pcp-pass (car m) (cdr m) t)
+             (xa-be-wasm-pcp-pass (car m) (cdr m) t w4u-p)
              (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
-               (xa-be-wasm-pcp-pass (car cp) (cdr cp) changed)))))
+               (xa-be-wasm-pcp-pass (car cp) (cdr cp) changed w4u-p)))))
         (t
          (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
-           (xa-be-wasm-pcp-pass (car cp) (cdr cp) changed)))))))
+           (xa-be-wasm-pcp-pass (car cp) (cdr cp) changed w4u-p)))))))
 ;; Fixpoint driver for post-coloring local and `if` peepholes (bounded by `fuel` passes).
-(def- xa-be-wasm-pcp-fix (crev fuel)
+(def- xa-be-wasm-pcp-fix (crev fuel w4u-p)
   (if (fx<= fuel 0)
     crev
-    (let ((r (xa-be-wasm-pcp-pass (reverse crev) nil nil)))
-      (if (not (cdr r)) (car r) (xa-be-wasm-pcp-fix (car r) (fx- fuel 1))))))
-;; Run post-coloring local and `if` peepholes to fixpoint on reversed `pp-body-rw` stream `crev`, preserving `(dbg src)`.
-(def xa-be-wasm-post-color-peep (crev) (xa-be-wasm-pcp-fix crev 16))
+    (let ((r (xa-be-wasm-pcp-pass (reverse crev) nil nil w4u-p)))
+      (if (not (cdr r)) (car r) (xa-be-wasm-pcp-fix (car r) (fx- fuel 1) w4u-p)))))
+;; Run post-coloring local and `if` peepholes to fixpoint (`w4u-p` enables Wave-4U-C self-`tee` folding).
+(def xa-be-wasm-post-color-peep-o (crev w4u-p) (xa-be-wasm-pcp-fix crev 16 w4u-p))
+;; Run baseline post-coloring local and `if` peepholes to fixpoint on `crev` (Wave-4U-C self-`tee` OFF).
+(def xa-be-wasm-post-color-peep (crev) (xa-be-wasm-pcp-fix crev 16 nil))
 
 ;;; ============================================================================
 ;;; 6. Pre-pp-body Bytecode Peepholes & Dead-Void-Block Elimination

@@ -1,0 +1,665 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/wasm32/wasm32_wave4uc_opt_test.aln -- Positive/negative unit, AIR-L indexed memarg bounds/audit,
+;;; epilogue-fusion E2E audit, and 7-mode WASI/native parity regression suite for Wave-4U-C Wasm32 optimizations.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Discover `node` on PATH or vetted `$HOME/bin`, rejecting invalid non-empty `ALIEN_NODE` overrides hard.
+(def- find-node () -> (? str) (!io !fs-ro !exec)
+  (let ((ov (sh/getenv "ALIEN_NODE")))
+    (if (and (stringp ov) (fx> (len ov) 0))
+      (if (sh/safe-exe-p ov) ov (error (cat "Wave-4U-C invalid ALIEN_NODE override: " ov)))
+      (let ((w (sh/which "node")))
+        (if (and (stringp w) (sh/safe-exe-p w))
+          w
+          (let* ((hm (sh/getenv "HOME"))
+                 (cand (if (and (stringp hm) (fx> (len hm) 0)) (cat hm "/bin/node") nil)))
+            (if (and (stringp cand) (sh/safe-exe-p cand)) cand nil)))))))
+
+;; True on a Darwin host (where Linux-only `build/alien-compiler-selftest` is unavailable by default).
+(def- darwin-host-p () -> bool !exec
+  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
+
+;; Resolve `alien-compiler-selftest`: on Darwin honor trimmed overrides fail-closed or return `nil` (`[SKIP]`).
+(def- resolve-opt-selftest-compiler () -> (? str) (!io !fs-ro !exec)
+  (let* ((ov1 (s/trim (or (sh/getenv "ALIEN_SELFTEST_COMPILER") "")))
+         (ov2 (s/trim (or (sh/getenv "SELFTEST_COMPILER") ""))))
+    (cond
+      ((darwin-host-p)
+       (let ((ov (if (fx> (len ov1) 0) ov1 ov2)))
+         (if (fx> (len ov) 0)
+           (let ((ap (sh/abs-path ov)))
+             (if (and (stringp ap) (sh/safe-exe-p ap))
+               ap
+               (error (cat "Wave-4U-C invalid selftest compiler override: " ov))))
+           nil)))
+      ((fx> (len ov1) 0)
+       (let ((ap (sh/abs-path ov1)))
+         (if (and (stringp ap) (sh/safe-exe-p ap))
+           ap
+           (error (cat "Wave-4U-C invalid ALIEN_SELFTEST_COMPILER override: " ov1)))))
+      (t (tk/resolve-selftest-compiler)))))
+
+;; Vet a repo-relative build binary (`build/...`) through `sh/abs-path` + `sh/safe-exe-p`.
+(def- vet-build-exe ((rel str)) -> str (!fs-ro !exec)
+  (let ((ap (sh/abs-path rel)))
+    (if (and (stringp ap) (sh/safe-exe-p ap))
+      ap
+      (error (cat "Wave-4U-C executable failed sh/safe-exe-p: " rel)))))
+
+;; Run a compiler `--call` unit assertion against expected sexp output; fail loudly on mismatch.
+(def- assert-call ((comp str) (fn-nm str) (args-sexp str) (want str) (label str)) -> i64 !exec
+  (let* ((cmd (if (equal args-sexp "") (list comp "--call" fn-nm) (list comp "--call" fn-nm "--args" args-sexp)))
+         (r (sh/exec-cmd cmd ""))
+         (rc (at r 0))
+         (got (s/trim (at r 1))))
+    (if (and (fx= rc 0) (equal got want))
+      0
+      (error (cat "Wave-4U-C unit FAIL [" label "]: rc=" (str rc) " want=" want " got=" got " err=" (at r 2))))))
+
+;; Unit tests for plain `-O1` gating, O(1) versioned copy-prop (`pcp-pre`), `post-peep`, `eqz; select`, and mid-fn tail calls.
+(def- run-peep-and-tc-unit-tests ((comp str)) -> i64 !exec
+  ;; Strict plain `-O1` gating: self-`tee` folding MUST NOT fire when `w4u-p = nil` / default `post-color-peep` / `pcp-pre` `nil`.
+  (assert-call comp "xa-be-wasm-post-color-peep"
+    "(((loc 33 2) (loc 34 2) 1 66))"
+    "((loc 33 2) (loc 34 2) 1 66)" "o1-neg-pcp-tee-set-same")
+  (assert-call comp "xa-be-wasm-post-color-peep-o"
+    "(((loc 34 2) (loc 34 2) 1 66) nil)"
+    "((loc 34 2) (loc 34 2) 1 66)" "o1-neg-pcp-tee-tee-same")
+  (assert-call comp "xa-be-wasm-p3-pcp-pre"
+    "(((loc 33 2) (loc 34 2) 1 66) 1 nil)"
+    "((loc 33 2) (loc 34 2) 1 66)" "o1-neg-pcp-pre-tee-set")
+  ;; Self-`tee` folding enabled when `w4u-p = t` (`-O2`/`-Os`/`--wasm-compact`).
+  (assert-call comp "xa-be-wasm-post-color-peep-o"
+    "(((loc 33 2) (loc 34 2) 1 66) t)"
+    "((loc 33 2) 1 66)" "w4u-pcp-tee-set-same")
+  (assert-call comp "xa-be-wasm-post-color-peep-o"
+    "(((loc 34 2) (loc 34 2) 1 66) t)"
+    "((loc 34 2) 1 66)" "w4u-pcp-tee-tee-same")
+  ;; Intra-BB versioned copy-prop via production `xa-be-wasm-p3-pcp-pre` (positive + overwrite + multi-overwrite + EH negative).
+  (assert-call comp "xa-be-wasm-p3-pcp-pre"
+    "((124 (loc 32 3) (loc 32 2) (loc 33 3) (loc 34 2) 124 7 66 (loc 32 0)) 1 (t t nil))"
+    "(124 (loc 32 2) (loc 34 2) 124 7 66 (loc 32 0))" "copy-prop-tee-set-elim")
+  (assert-call comp "xa-be-wasm-p3-pcp-pre"
+    "((124 (loc 32 3) (loc 32 2) (loc 33 2) 124 9 66 (loc 32 0) (loc 33 3) (loc 34 2) 124 1 66 (loc 32 0)) 1 (t t nil))"
+    "(124 (loc 32 3) 124 9 66 (loc 32 0) (loc 33 3) 124 1 66 (loc 32 0))" "copy-prop-pcp-pre-neg-overwrite")
+  (assert-call comp "xa-be-wasm-p3-pcp-pre"
+    "((124 (loc 32 3) (loc 32 2) (loc 33 2) 124 5 66 (loc 32 0) (loc 33 2) 124 3 66 (loc 32 0) (loc 33 3) (loc 32 2) (loc 33 2) 124 1 66 (loc 32 0)) 1 (t t nil))"
+    "(124 (loc 32 3) 124 5 66 (loc 32 0) 26 124 3 66 (loc 32 0) (loc 33 3) 124 1 66 (loc 32 0))" "copy-prop-versioned-multi-overwrite")
+  (assert-call comp "xa-be-wasm-p3-pcp-pre"
+    "((11 (loc 32 3) 0 7 (call 16 10) 64 6 (loc 33 3) (loc 34 2) 1 66) 1 (t t nil))"
+    "(11 (loc 32 3) 0 7 (call 16 10) 64 6 (loc 33 3) (loc 34 2) 1 66)" "copy-prop-pcp-pre-neg-eh")
+  ;; Copy-prop control-flow boundary resets (`loop`, `else`, `end`, `br_if`) MUST clear active copies.
+  (assert-call comp "xa-be-wasm-p3-pcp-pre"
+    "((11 26 124 (loc 32 3) (loc 32 2) 64 3 (loc 33 3) (loc 34 2) 124 7 66 (loc 32 0)) 1 (t t nil))"
+    "(11 26 124 (loc 32 3) (loc 32 2) 64 3 (loc 33 3) (loc 34 2) 124 7 66 (loc 32 0))" "copy-prop-reset-loop")
+  (assert-call comp "xa-be-wasm-p3-pcp-pre"
+    "((124 (loc 32 3) (loc 32 2) 11 26 124 (loc 32 3) (loc 32 2) 5 (loc 33 3) (loc 34 2) 124 7 66 (loc 32 0) 64 4 (loc 32 0)) 1 (t t nil))"
+    "(124 (loc 32 3) (loc 32 2) 11 26 124 (loc 32 3) (loc 32 2) 5 (loc 33 3) (loc 34 2) 124 7 66 (loc 32 0) 64 4 (loc 32 0))" "copy-prop-reset-else-end")
+  (assert-call comp "xa-be-wasm-p3-pcp-pre"
+    "((11 26 124 (loc 32 3) (loc 32 2) 0 13 (loc 32 0) (loc 33 3) (loc 34 2) 124 7 66 (loc 32 0) 64 2) 1 (t t nil))"
+    "(11 26 124 (loc 32 3) (loc 32 2) 0 13 (loc 32 0) (loc 33 3) (loc 34 2) 124 7 66 (loc 32 0) 64 2)" "copy-prop-reset-brif")
+  ;; Algebraic/boolean peepholes (`ext32; eqz`, `i32.ne 0`, `add 0`, `mul 1`) and pure `eqz; select`.
+  (assert-call comp "xa-be-wasm-p3-post-peep"
+    "((0 13 69 80 173 (loc 32 0)))"
+    "(0 13 (loc 32 0))" "post-peep-ext32u-eqz-eqz-brif")
+  (assert-call comp "xa-be-wasm-p3-post-peep"
+    "((80 172 (loc 32 0)))"
+    "(69 (loc 32 0))" "post-peep-ext32s-eqz")
+  (assert-call comp "xa-be-wasm-p3-post-peep"
+    "((0 13 71 0 65 (loc 32 0)))"
+    "(0 13 (loc 32 0))" "post-peep-i32ne0-brif")
+  (assert-call comp "xa-be-wasm-p3-post-peep"
+    "((126 1 66 124 0 66 (loc 32 0)))"
+    "((loc 32 0))" "post-peep-add0-mul1")
+  (assert-call comp "xa-be-wasm-p3-precolor-opt"
+    "((27 69 (loc 32 2) (loc 32 1) (loc 32 0)) 3)"
+    "(27 (loc 32 2) (loc 32 0) (loc 32 1))" "precolor-eqz-select-swap")
+  (assert-call comp "xa-be-wasm-p3-precolor-opt"
+    "((27 69 (loc 32 2) (loc 32 1) 0 2 40 (loc 32 0)) 3)"
+    "(27 69 (loc 32 2) (loc 32 1) 0 2 40 (loc 32 0))" "precolor-eqz-select-neg-load")
+  ;; Mid-function tail-call promotion outside `try`, rejecting inside `try`, `allow-tc = nil`, and rvts mismatch.
+  (assert-call comp "xa-be-wasm-p3-promote-tail-calls"
+    "((11 15 (call 16 11) (loc 32 0) 5 15 (call 16 10) (loc 32 0) 64 4 (loc 32 1)) (126) ((10 . (1 . (126))) (11 . (1 . (126)))) t nil)"
+    "(11 (call 18 11) (loc 32 0) 5 (call 18 10) (loc 32 0) 64 4 (loc 32 1))" "mid-tc-promote-if-else")
+  (assert-call comp "xa-be-wasm-p3-promote-tail-calls"
+    "((11 (loc 32 0) 0 7 15 (call 16 10) (loc 32 0) 64 6) (126) ((10 . (1 . (126)))) t nil)"
+    "(11 (loc 32 0) 0 7 15 (call 16 10) (loc 32 0) 64 6)" "mid-tc-neg-inside-try")
+  (assert-call comp "xa-be-wasm-p3-promote-tail-calls"
+    "((11 15 (call 16 10) (loc 32 0) 64 4 (loc 32 1)) (126) ((10 . (1 . (126)))) nil nil)"
+    "(11 15 (call 16 10) (loc 32 0) 64 4 (loc 32 1))" "mid-tc-neg-notc")
+  (assert-call comp "xa-be-wasm-p3-promote-tail-calls"
+    "((11 15 (call 16 10) (loc 32 0) 64 4 (loc 32 1)) (126) ((10 . (1 . (127)))) t nil)"
+    "(11 15 (call 16 10) (loc 32 0) 64 4 (loc 32 1))" "mid-tc-neg-rvts-mismatch"))
+
+;; Unit tests for `hoist-loop-inv`, `loc-budget`/`drop-ssp` cap, `epi-tail-call` `cs` sync, and `-O2` `imm32` exclusion.
+(def- run-hoist-and-epi-unit-tests ((comp str)) -> i64 !exec
+  ;; Loop-invariant `local.get 0; i32.wrap_i64` & `global.get 24` hoisting + negative guards.
+  (assert-call comp "xa-be-wasm-p3-hoist-loop-inv"
+    "((11 0 12 26 0 2 40 167 (loc 32 0) 64 3) 1 (126) nil nil nil)"
+    "((11 0 12 26 0 2 40 (loc 32 2) 64 3 (loc 33 2) 167 (loc 32 0)) 126 127)" "loop-inv-wrap-hoist")
+  (assert-call comp "xa-be-wasm-p3-hoist-loop-inv"
+    "((11 0 12 (loc 33 0) 1 66 26 0 2 40 167 (loc 32 0) 64 3) 1 (126) nil nil nil)"
+    "((11 0 12 (loc 33 0) 1 66 26 0 2 40 167 (loc 32 0) 64 3) 126)" "loop-inv-wrap-neg-written")
+  (assert-call comp "xa-be-wasm-p3-hoist-loop-inv"
+    "((11 0 12 0 13 86 24 35 (loc 32 0) 64 3) 1 (126) nil nil ((24 . 126)))"
+    "((11 0 12 0 13 86 (loc 32 2) (loc 32 0) 64 3 (loc 33 2) 24 35) 126 126)" "loop-inv-gget-hoist")
+  (assert-call comp "xa-be-wasm-p3-hoist-loop-inv"
+    "((11 0 12 (call 16 10) 0 13 86 24 35 (loc 32 0) 64 3) 1 (126) (ssp 256 0 0 10 11 0) nil ((24 . 126)))"
+    "((11 0 12 (call 16 10) 0 13 86 24 35 (loc 32 0) 64 3) 126)" "loop-inv-gget-neg-call")
+  (assert-call comp "xa-be-wasm-p3-hoist-loop-inv"
+    "((11 0 12 26 0 64 1 65 0 13 86 24 35 (loc 32 0) 64 3) 1 (126) nil nil ((24 . 126)))"
+    "((11 0 12 26 0 64 1 65 0 13 86 24 35 (loc 32 0) 64 3) 126)" "loop-inv-gget-neg-memgrow")
+  (assert-call comp "xa-be-wasm-p3-hoist-loop-inv"
+    "((11 0 12 24 36 0 66 0 13 86 24 35 (loc 32 0) 64 3) 1 (126) nil nil ((24 . 126)))"
+    "((11 0 12 24 36 0 66 0 13 86 24 35 (loc 32 0) 64 3) 126)" "loop-inv-gget-neg-gset")
+  (assert-call comp "xa-be-wasm-p3-hoist-loop-inv"
+    "((11 0 12 0 13 86 3 35 (loc 32 0) 64 3) 1 (126) (ssp 256 0 0 10 11 0) nil ((3 . 126)))"
+    "((11 0 12 0 13 86 3 35 (loc 32 0) 64 3) 126)" "loop-inv-gget-neg-gssp")
+  (assert-call comp "xa-be-wasm-p3-hoist-loop-inv"
+    "((11 0 12 0 13 86 24 35 (loc 32 0) 64 3) 1 (126) nil t ((24 . 126)))"
+    "((11 0 12 0 13 86 24 35 (loc 32 0) 64 3) 126)" "loop-inv-neg-size-mode")
+  (assert-call comp "xa-be-wasm-p3-hoist-loop-inv"
+    "((11 0 12 26 0 2 40 167 (loc 32 0) 64 3) 128 (126) nil nil nil)"
+    "((11 0 12 26 0 2 40 167 (loc 32 0) 64 3) 126)" "loop-inv-neg-budget-zero")
+  ;; `xa-be-wasm-p3-loc-budget` & `drop-ssp` headroom cap checks.
+  (assert-call comp "xa-be-wasm-p3-loc-budget" "(((call 16 10)) 2 nil 4)" "0" "loc-budget-frame-no-nspec")
+  (assert-call comp "xa-be-wasm-p3-loc-budget" "(((loc 32 0)) 120 nil 8)" "0" "loc-budget-128-cap")
+  (assert-call comp "xa-be-wasm-p3-loc-budget" "(((loc 32 0)) 2 (ssp 384 0 0 10 11 384) 5)" "14" "loc-budget-drop-ssp-cap")
+  (assert-call comp "xa-be-wasm-p3-loc-budget" "(((loc 32 0)) 2 (ssp 384 0 0 10 11 24) 5)" "121" "loc-budget-past-lim")
+  ;; Epilogue tail-call fusion & call-target `cs` synchronization (removes obsolete `old-epi`, keeps if still called in `try`).
+  (assert-call comp "xa-be-wasm-p3-epi-tail-call"
+    "(((call 16 20) (loc 32 0) 11 15 (call 16 20) (loc 32 0) 64 4 (loc 32 1)) (126) (nil t nil nil ((20 . 21))) (20 5))"
+    "(((call 18 21) (loc 32 0) 11 (call 18 21) (loc 32 0) 64 4 (loc 32 1)) 21 5)" "epi-tc-fuse-and-drop-old-cs")
+  (assert-call comp "xa-be-wasm-p3-epi-tail-call"
+    "(((call 16 20) (loc 32 0) 11 (loc 32 0) 0 7 15 (call 16 20) (loc 32 0) 64 6) (126) (nil t nil nil ((20 . 21))) (20 5))"
+    "(((call 18 21) (loc 32 0) 11 (loc 32 0) 0 7 15 (call 16 20) (loc 32 0) 64 6) 21 20 5)" "epi-tc-keep-old-cs-when-in-try")
+  (assert-call comp "xa-be-wasm-p3-epi-tail-call"
+    "((11 (loc 32 0) 0 7 15 (call 16 20) (loc 32 0) 64 6) (126) (nil t nil nil ((20 . 21))) (20 5))"
+    "((11 (loc 32 0) 0 7 15 (call 16 20) (loc 32 0) 64 6) 20 5)" "epi-tc-neg-inside-try")
+  (assert-call comp "xa-be-wasm-p3-epi-tail-call"
+    "((15 (call 16 20) (loc 32 0)) (126 126) (nil t nil nil ((20 . 21))) (20 5))"
+    "((15 (call 16 20) (loc 32 0)) 20 5)" "epi-tc-neg-multival")
+  ;; `-O2` const hoisting: hoists `f64.const` & exact non-imm32 `i64` bounds (`2147483648`, `-2147483649`), EXCLUDES `i32` & signed `imm32` `i64`.
+  (assert-call comp "xa-be-wasm-p3-hoist-consts"
+    "((160 160 0 0 0 0 0 0 240 63 68 0 0 0 0 0 0 240 63 68 0 0 0 0 0 0 240 63 68) 1 (126) nil nil)"
+    "((160 160 (loc 32 2) (loc 32 2) (loc 32 2) (loc 33 2) 0 0 0 0 0 0 240 63 68) 126 124)" "o2-hoist-f64-const")
+  (assert-call comp "xa-be-wasm-p3-hoist-consts"
+    "((124 124 124 16 128 128 128 128 66 16 128 128 128 128 66 16 128 128 128 128 66 16 128 128 128 128 66) 1 (126) nil nil)"
+    "((124 124 124 (loc 32 2) (loc 32 2) (loc 32 2) (loc 32 2) (loc 33 2) 16 128 128 128 128 66) 126 126)" "o2-hoist-i64-0x100000000")
+  (assert-call comp "xa-be-wasm-p3-hoist-consts"
+    "((124 124 124 8 128 128 128 128 66 8 128 128 128 128 66 8 128 128 128 128 66 8 128 128 128 128 66) 1 (126) nil nil)"
+    "((124 124 124 (loc 32 2) (loc 32 2) (loc 32 2) (loc 32 2) (loc 33 2) 8 128 128 128 128 66) 126 126)" "o2-hoist-i64-2147483648")
+  (assert-call comp "xa-be-wasm-p3-hoist-consts"
+    "((124 124 124 119 255 255 255 255 66 119 255 255 255 255 66 119 255 255 255 255 66 119 255 255 255 255 66) 1 (126) nil nil)"
+    "((124 124 124 (loc 32 2) (loc 32 2) (loc 32 2) (loc 32 2) (loc 33 2) 119 255 255 255 255 66) 126 126)" "o2-hoist-i64-neg-2147483649")
+  (assert-call comp "xa-be-wasm-p3-hoist-consts"
+    "((124 124 124 7 255 255 255 255 66 7 255 255 255 255 66 7 255 255 255 255 66 7 255 255 255 255 66) 1 (126) nil nil)"
+    "((124 124 124 7 255 255 255 255 66 7 255 255 255 255 66 7 255 255 255 255 66 7 255 255 255 255 66) 126)" "o2-no-hoist-i64-0x7fffffff")
+  (assert-call comp "xa-be-wasm-p3-hoist-consts"
+    "((124 124 124 120 128 128 128 128 66 120 128 128 128 128 66 120 128 128 128 128 66 120 128 128 128 128 66) 1 (126) nil nil)"
+    "((124 124 124 120 128 128 128 128 66 120 128 128 128 128 66 120 128 128 128 128 66 120 128 128 128 128 66) 126)" "o2-no-hoist-i64-neg-2p31")
+  (assert-call comp "xa-be-wasm-p3-hoist-consts"
+    "((106 106 106 7 255 255 255 255 65 7 255 255 255 255 65 7 255 255 255 255 65 7 255 255 255 255 65) 1 (126) nil nil)"
+    "((106 106 106 7 255 255 255 255 65 7 255 255 255 255 65 7 255 255 255 255 65 7 255 255 255 255 65) 126)" "o2-no-hoist-i32-0x7fffffff"))
+
+;; Build one AIR-L 1-iteration loop function exercising `l.loadx` or `l.storex` at offset `k` and width `ty`.
+(def- airl-idx-fn ((nm str) (ty str) (k i64) (is-st bool)) -> str
+  (let* ((vec-p (equal ty "(vec i64 2)"))
+         (ps (if is-st "((b val) (ix i64) (v i64))" "((b val) (ix i64))"))
+         (op (cond
+               ((and is-st vec-p) (cat "      (= (vv (vec i64 2)) (v.broadcast (type (vec i64 2)) v))\n      (l.storex (type (vec i64 2)) b ix (i 1) (i " (str k) ") vv)\n"))
+               (is-st
+                (cond ((equal ty "i8") (cat "      (= (sv i8) (l.trunc (type i8) v))\n      (l.storex (type i8) b ix (i 1) (i " (str k) ") sv)\n"))
+                      ((equal ty "i32") (cat "      (= (sv i32) (l.trunc (type i32) v))\n      (l.storex (type i32) b ix (i 1) (i " (str k) ") sv)\n"))
+                      (t (cat "      (l.storex (type i64) b ix (i 1) (i " (str k) ") v)\n"))))
+               (vec-p (cat "      (= (vv (vec i64 2)) (l.loadx (type (vec i64 2)) b ix (i 1) (i " (str k) ")))\n      (= (r0 i64) (v.extract (type i64) vv (i 0)))\n      (= (r1 i64) (v.extract (type i64) vv (i 1)))\n      (= (r1x i64) (l.mul r1 (i 3)))\n      (= (r i64) (l.add r0 r1x))\n"))
+               ((equal ty "i8") (cat "      (= (lv i8) (l.loadx (type i8) b ix (i 1) (i " (str k) ")))\n      (= (r i64) (l.zext (type i64) lv))\n"))
+               ((equal ty "i32") (cat "      (= (lv i32) (l.loadx (type i32) b ix (i 1) (i " (str k) ")))\n      (= (r i64) (l.zext (type i64) lv))\n"))
+               (t (cat "      (= (r i64) (l.loadx (type i64) b ix (i 1) (i " (str k) ")))\n")))))
+    (cat "  (func " nm " " ps " -> (i64)\n"
+         "    (attrs (effects read write trap div) (caps))\n"
+         "    (block entry " ps " (jump (lp (i 0) (i 0))))\n"
+         "    (block lp ((it i64) (acc i64)) (attrs loop-header)\n"
+         "      (= (done b1) (l.ge it (i 1))) (br done exit body))\n"
+         "    (block body ()\n" op
+         "      (= (it1 i64) (l.add it (i 1))) (jump (lp it1 " (if is-st "(i 0)" "r") ")))\n"
+         "    (block exit () (ret acc)))\n")))
+
+;; AIR-L module testing indexed memargs `k in {1, 11, 4095, 4096}`, fallbacks `{4097, -4}`, widths `{1, 4, 8, 16}`, and span `11..19`.
+(def- airl-idx-module () -> str
+  (cat "(air-module W4ucIdxMem\n"
+       (airl-idx-fn "ld1_k1" "i8" 1 nil) (airl-idx-fn "st1_k1" "i8" 1 t)
+       (airl-idx-fn "ld4_k11" "i32" 11 nil) (airl-idx-fn "st4_k11" "i32" 11 t)
+       (airl-idx-fn "ld8_k4095" "i64" 4095 nil) (airl-idx-fn "st8_k4095" "i64" 4095 t)
+       (airl-idx-fn "ld8_k4096" "i64" 4096 nil) (airl-idx-fn "st8_k4096" "i64" 4096 t)
+       (airl-idx-fn "ld16_k11" "(vec i64 2)" 11 nil) (airl-idx-fn "st16_k11" "(vec i64 2)" 11 t)
+       (airl-idx-fn "ld8_k4097" "i64" 4097 nil) (airl-idx-fn "ld8_km4" "i64" -4 nil)
+       (airl-idx-fn "eh_ld8_k11" "i64" 11 nil)
+       "  (func span_k11_k19 ((b val) (ix i64)) -> (i64)\n"
+       "    (attrs (effects read trap) (caps))\n"
+       "    (block entry ((b val) (ix i64))\n"
+       "      (= (v0 i64) (l.loadx (type i64) b ix (i 1) (i 11)))\n"
+       "      (= (v1 i64) (l.loadx (type i64) b ix (i 1) (i 19)))\n"
+       "      (= (sum i64) (l.add v0 v1)) (ret sum)))\n)\n"))
+
+;; Node verifier for AIR-L indexed memargs: audits literal memarg offsets and exact trap/success bounds in both EH modes.
+(def- airl-idx-host-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "const noeh = process.argv[3] === 'noeh';\n"
+       "function uleb(b, p) { let v = 0, s = 0; while (true) { const x = b[p++]; v |= (x & 0x7f) << s; if (!(x & 0x80)) return [v >>> 0, p]; s += 7; } }\n"
+       "function sleb(b, p) { let v = 0n, s = 0n, x = 0; while (true) { x = b[p++]; v |= BigInt(x & 0x7f) << s; s += 7n; if (!(x & 0x80)) break; } if (x & 0x40) v -= 1n << s; return [v, p]; }\n"
+       "function rstr(b, p) { const [n, q] = uleb(b, p); return [Buffer.from(b.subarray(q, q + n)).toString('utf8'), q + n]; }\n"
+       "let p = 8, nImp = 0, codeSec = null; const fnNames = new Map();\n"
+       "while (p < bytes.length) {\n"
+       "  const id = bytes[p++]; const [sz, s0] = uleb(bytes, p); p = s0 + sz;\n"
+       "  if (id === 2) {\n"
+       "    let q = s0; const [ni, q0] = uleb(bytes, q); q = q0;\n"
+       "    for (let i = 0; i < ni; i++) {\n"
+       "      [, q] = rstr(bytes, q); [, q] = rstr(bytes, q); const k = bytes[q++];\n"
+       "      if (k === 0) { nImp++; [, q] = uleb(bytes, q); } else if (k === 3) { q += 2; }\n"
+       "      else { if (k === 1) q++; const fl = bytes[q++]; [, q] = uleb(bytes, q); if (fl & 1) [, q] = uleb(bytes, q); }\n"
+       "    }\n"
+       "  } else if (id === 0) {\n"
+       "    const [nm, q0] = rstr(bytes, s0);\n"
+       "    if (nm === 'name') {\n"
+       "      let q = q0; while (q < s0 + sz) {\n"
+       "        const sub = bytes[q++]; const [ssz, ss0] = uleb(bytes, q); q = ss0 + ssz;\n"
+       "        if (sub === 1) { const [c, r0] = uleb(bytes, ss0); let r = r0;\n"
+       "          for (let i = 0; i < c; i++) { const [idx, r1] = uleb(bytes, r); const [fn, r2] = rstr(bytes, r1); fnNames.set(idx, fn); r = r2; } }\n"
+       "      }\n"
+       "    }\n"
+       "  } else if (id === 10) { codeSec = s0; }\n"
+       "}\n"
+       "const memOffs = new Map(); let ehLoadTryDepth = 0, ehCatchCnt = 0, anyEhOp = 0;\n"
+       "const [nf, fp0] = uleb(bytes, codeSec); let fp = fp0;\n"
+       "for (let f = 0; f < nf; f++) {\n"
+       "  const fn = fnNames.get(nImp + f) || ''; const offs = []; const cstk = []; let tryD = 0;\n"
+       "  const [bsz, b0] = uleb(bytes, fp); const bend = b0 + bsz; fp = bend;\n"
+       "  const [nl, lp0] = uleb(bytes, b0); let q = lp0;\n"
+       "  for (let l = 0; l < nl; l++) { [, q] = uleb(bytes, q); q++; }\n"
+       "  while (q < bend) {\n"
+       "    const op = bytes[q++];\n"
+       "    if (op >= 40 && op <= 62) { [, q] = uleb(bytes, q); const [mo, q2] = uleb(bytes, q); q = q2; offs.push(mo); if (fn === 'eh_ld8_k11' && tryD > 0) ehLoadTryDepth++; }\n"
+       "    else if (op === 253) {\n"
+       "      const [sub, q1] = uleb(bytes, q); q = q1;\n"
+       "      if (sub <= 11 || (sub >= 84 && sub <= 93)) {\n"
+       "        [, q] = uleb(bytes, q); const [mo, q2] = uleb(bytes, q); q = q2;\n"
+       "        if (sub === 0 || sub === 11) offs.push(mo); if (sub >= 84 && sub <= 91) q++;\n"
+       "      } else if (sub === 12 || sub === 13) q += 16; else if (sub >= 21 && sub <= 34) q++;\n"
+       "    } else if (op === 2 || op === 3 || op === 4 || op === 6) {\n"
+       "      const b = bytes[q]; if (b === 64 || (b >= 123 && b <= 127)) q++; else [, q] = sleb(bytes, q);\n"
+       "      cstk.push(op === 6); if (op === 6) { tryD++; anyEhOp++; }\n"
+       "    } else if (op === 11) { if (cstk.pop()) tryD--; }\n"
+       "    else if (op === 7 || op === 8 || op === 9 || op === 24) { [, q] = uleb(bytes, q); anyEhOp++; if (op === 7 && fn === 'eh_ld8_k11') ehCatchCnt++; if (op === 24 && cstk.pop()) tryD--; }\n"
+       "    else if (op === 12 || op === 13 || op === 16 || op === 18 || (op >= 32 && op <= 36) || op === 63 || op === 64) { [, q] = uleb(bytes, q); }\n"
+       "    else if (op === 14) { const [c, q1] = uleb(bytes, q); q = q1; for (let i = 0; i <= c; i++) [, q] = uleb(bytes, q); }\n"
+       "    else if (op === 17 || op === 19) { [, q] = uleb(bytes, q); [, q] = uleb(bytes, q); }\n"
+       "    else if (op === 65 || op === 66) { [, q] = sleb(bytes, q); }\n"
+       "    else if (op === 67) q += 4; else if (op === 68) q += 8;\n"
+       "  }\n"
+       "  memOffs.set(fn, offs);\n"
+       "}\n"
+       "const wantOffs = { ld1_k1:[1], st1_k1:[1], ld4_k11:[11], st4_k11:[11], ld8_k4095:[4095], st8_k4095:[4095],\n"
+       "  ld8_k4096:[4096], st8_k4096:[4096], ld16_k11:[11], st16_k11:[11], ld8_k4097:[4096], ld8_km4:[4096], eh_ld8_k11:[11], span_k11_k19:[11,19] };\n"
+       "for (const [fn, w] of Object.entries(wantOffs)) {\n"
+       "  const g = memOffs.get(fn) || [];\n"
+       "  if (JSON.stringify(g) !== JSON.stringify(w)) throw Error('MEMARG AUDIT FAIL ' + fn + ': want=' + JSON.stringify(w) + ' got=' + JSON.stringify(g));\n"
+       "}\n"
+       "if (!noeh && (ehLoadTryDepth < 1 || ehCatchCnt < 1)) throw Error('EH HANDLER AUDIT FAIL depth=' + ehLoadTryDepth + ' catch=' + ehCatchCnt);\n"
+       "if (noeh && anyEhOp !== 0) throw Error('NOEH AUDIT FAIL anyEhOp=' + anyEhOp);\n"
+       "let traps = 0;\n"
+       "const mod = new WebAssembly.Module(bytes);\n"
+       "const inst = new WebAssembly.Instance(mod, { host: { trap: () => { traps++; }, div0: () => { throw Error('DIV'); } } });\n"
+       "const x = inst.exports; const M = x.memory.buffer.byteLength; if (M !== 131072) throw Error('M=' + M);\n"
+       "const dv = new DataView(x.memory.buffer); const mem8 = new Uint8Array(x.memory.buffer);\n"
+       "const expectTrap = (lbl, fn) => { traps = 0; let threw = false;\n"
+       "  try { const r = fn(); if (noeh && r !== 0n) throw Error('noeh ret=' + r); } catch (e) { if (!(e instanceof WebAssembly.Exception)) throw e; threw = true; }\n"
+       "  if (traps !== 1 || (!noeh && !threw)) throw Error('TRAP FAIL ' + lbl + ' traps=' + traps + ' threw=' + threw); };\n"
+       "const expectOk = (lbl, fn) => { traps = 0; const r = fn(); if (traps !== 0) throw Error('UNEXPECTED TRAP ' + lbl); return r; };\n"
+       "const V1 = 0x0102030405060708n;\n"
+       "const fillSent = (a, w) => { for (let i = Math.max(0, a - 8); i < a; i++) mem8[i] = 0xa5; for (let i = a + w; i < Math.min(M, a + w + 8); i++) mem8[i] = 0x5a; };\n"
+       "const chkSent = (a, w, lbl) => { for (let i = Math.max(0, a - 8); i < a; i++) if (mem8[i] !== 0xa5) throw Error('SENT PRE ' + lbl + '@' + i);\n"
+       "  for (let i = a + w; i < Math.min(M, a + w + 8); i++) if (mem8[i] !== 0x5a) throw Error('SENT POST ' + lbl + '@' + i); };\n"
+       "const seedDv = (a, w, v) => { if (w === 1) dv.setUint8(a, Number(v)); else if (w === 4) dv.setUint32(a, Number(v), true);\n"
+       "  else if (w === 8) dv.setBigUint64(a, v, true); else { dv.setBigUint64(a, v, true); dv.setBigUint64(a + 8, V1, true); } };\n"
+       "const chkDv = (a, w, v, lbl) => { if (w === 1) { if (BigInt(dv.getUint8(a)) !== v) throw Error('DV1 ' + lbl); }\n"
+       "  else if (w === 4) { if (BigInt(dv.getUint32(a, true)) !== v) throw Error('DV4 ' + lbl); }\n"
+       "  else if (w === 8) { if (dv.getBigUint64(a, true) !== v) throw Error('DV8 ' + lbl); }\n"
+       "  else { if (dv.getBigUint64(a, true) !== v || dv.getBigUint64(a + 8, true) !== v) throw Error('DV16 ' + lbl); } };\n"
+       "const specs = [\n"
+       "  ['ld1_k1','st1_k1',1,1,0x5an,0xa3n], ['ld4_k11','st4_k11',4,11,0x12345678n,0x87654321n],\n"
+       "  ['ld8_k4095','st8_k4095',8,4095,0x1122334455667788n,0x0123456789abcdefn], ['ld8_k4096','st8_k4096',8,4096,0x2233445566778899n,0x1020304050607080n],\n"
+       "  ['ld16_k11','st16_k11',16,11,0x33445566778899aan,0x0a0b0c0d0e0f1011n], ['ld8_k4097',null,8,4097,0x445566778899aabbn,0n], ['ld8_km4',null,8,-4,0x5566778899aabbccn,0n]\n"
+       "];\n"
+       "for (const [ld, st, w, k, ldVal, stVal] of specs) {\n"
+       "  const bads = [BigInt(4095 - k), BigInt(M - w - k + 1), BigInt(-k), (1n << 32n) + BigInt(4096 - k), (1n << 32n) + 8192n];\n"
+       "  const snap = Buffer.from(mem8);\n"
+       "  for (const ea of bads) {\n"
+       "    expectTrap(ld + '@' + ea, () => x[ld](ea - 7n, 7n));\n"
+       "    if (st) { expectTrap(st + '@' + ea, () => x[st](ea - 7n, 7n, stVal));\n"
+       "      if (Buffer.compare(mem8, snap) !== 0) throw Error('OOB STORE MUTATED MEM ' + st + '@' + ea); }\n"
+       "  }\n"
+       "  for (const ea of [BigInt(4096 - k), BigInt(M - w - k)]) {\n"
+       "    const addr = Number(ea) + k;\n"
+       "    fillSent(addr, w); seedDv(addr, w, ldVal);\n"
+       "    const wantLd = w === 16 ? BigInt.asIntN(64, ldVal + 3n * V1) : ldVal;\n"
+       "    const gotLd = expectOk(ld + '@' + ea, () => x[ld](ea - 3n, 3n));\n"
+       "    if (gotLd !== wantLd) throw Error(ld + '@' + ea + ' want=' + wantLd + ' got=' + gotLd);\n"
+       "    chkSent(addr, w, ld + '@' + ea);\n"
+       "    if (st) {\n"
+       "      for (let i = addr; i < addr + w; i++) mem8[i] = 0xee; fillSent(addr, w);\n"
+       "      expectOk(st + '@' + ea, () => x[st](ea - 3n, 3n, stVal));\n"
+       "      chkDv(addr, w, stVal, st + '@' + ea); chkSent(addr, w, st + '@' + ea);\n"
+       "    }\n"
+       "  }\n"
+       "}\n"
+       "for (const ea of [BigInt(4095 - 11), BigInt(M - 8 - 11 + 1), BigInt(-11), (1n << 32n) + BigInt(4096 - 11), (1n << 32n) + 8192n]) {\n"
+       "  if (noeh) expectTrap('eh_ld8_k11@' + ea, () => x.eh_ld8_k11(ea - 7n, 7n));\n"
+       "  else { traps = 0; const r = x.eh_ld8_k11(ea - 7n, 7n); if (traps !== 1 || r !== -999n) throw Error('EH CATCH FAIL@' + ea + ' traps=' + traps + ' r=' + r); }\n"
+       "}\n"
+       "for (const ea of [BigInt(4096 - 11), BigInt(M - 8 - 11)]) {\n"
+       "  dv.setBigUint64(Number(ea) + 11, 0x0fedcba987654321n, true);\n"
+       "  const g = expectOk('eh_ld8_k11@' + ea, () => x.eh_ld8_k11(ea - 3n, 3n));\n"
+       "  if (g !== 0x0fedcba987654321n) throw Error('eh_ld8_k11@' + ea + ' got=' + g);\n"
+       "}\n"
+       "for (const ea of [BigInt(4095 - 11), BigInt(M - 16 - 11 + 1), BigInt(-11), (1n << 32n) + BigInt(4096 - 11), (1n << 32n) + 8192n])\n"
+       "  expectTrap('span@' + ea, () => x.span_k11_k19(ea - 5n, 5n));\n"
+       "for (const ea of [BigInt(4096 - 11), BigInt(M - 16 - 11)]) {\n"
+       "  dv.setBigInt64(Number(ea) + 11, 1001n, true); dv.setBigInt64(Number(ea) + 19, 2002n, true);\n"
+       "  const s = expectOk('span@' + ea, () => x.span_k11_k19(ea - 5n, 5n));\n"
+       "  if (s !== 3003n) throw Error('span@' + ea + ' got=' + s);\n"
+       "}\n"
+       "console.log('AIRL_IDX_OK mode=' + (noeh ? 'noeh' : 'eh'));\n"))
+
+;; Run AIR-L indexed memarg fixture in both `-Os --wasm-compact` EH and `--wasm-no-eh` modes.
+(def- run-airl-indexed-memarg-test ((dir str) (st-comp str) (node str)) -> str (!io !fs !exec)
+  (let* ((air (cat dir "/idx_mem.air"))
+         (js (cat dir "/idx_host.mjs"))
+         (w-eh (cat dir "/idx_eh.wasm"))
+         (w-noeh (cat dir "/idx_noeh.wasm")))
+    (write-file air (airl-idx-module))
+    (write-file js (airl-idx-host-js))
+    (let ((c1 (sh/exec-cmd (list st-comp "--call" "xa-be-wasm-airl-fixture-cli" "--" air w-eh "os-compact") ""))
+          (c2 (sh/exec-cmd (list st-comp "--call" "xa-be-wasm-airl-fixture-cli" "--" air w-noeh "os-compact-noeh") "")))
+      (cond
+        ((not (fx= (at c1 0) 0)) (cat "AIR-L idx compile EH failed: " (at c1 1) (at c1 2)))
+        ((not (fx= (at c2 0) 0)) (cat "AIR-L idx compile noeh failed: " (at c2 1) (at c2 2)))
+        (t
+         (let ((r1 (sh/exec-cmd (list node "--no-warnings" js w-eh "eh") ""))
+               (r2 (sh/exec-cmd (list node "--no-warnings" js w-noeh "noeh") "")))
+           (cond
+             ((not (fx= (at r1 0) 0)) (cat "AIR-L idx run EH failed: " (at r1 1) (at r1 2)))
+             ((not (fx= (at r2 0) 0)) (cat "AIR-L idx run noeh failed: " (at r2 1) (at r2 2)))
+             (t (progn (print (cat "[wasm32_wave4uc_opt_test] " (s/trim (at r1 1)) " / " (s/trim (at r2 1)))) "")))))))))
+
+;; Generate `n` shadow-stack-framed functions each with 6 mid-fn `return` arms to exceed epilogue-fusion thresholds.
+(def- epi-fn-defs ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((k (str i)))
+      (epi-fn-defs (fx+ i 1) n
+        (cons (cat "(def epi-f" k " ((x i64)) -> i64\n"
+                   "  (let ((a (mk-box (fxand x 3))))\n"
+                   "    (cond\n"
+                   "      ((fx= (fxand x 7) 0) (fx+ (car a) (h1 (mk-box 1) (fx+ 1 " k "))))\n"
+                   "      ((fx= (fxand x 7) 1) (fx+ (car a) (h1 (mk-box 2) (fx+ 2 " k "))))\n"
+                   "      ((fx= (fxand x 7) 2) (fx+ (car a) (h1 (mk-box 3) (fx+ 3 " k "))))\n"
+                   "      ((fx= (fxand x 7) 3) (fx+ (car a) (h1 (mk-box 1) (fx+ 4 " k "))))\n"
+                   "      ((fx= (fxand x 7) 4) (fx+ (car a) (h1 (mk-box 2) (fx+ 5 " k "))))\n"
+                   "      ((fx= (fxand x 7) 5) (fx+ (car a) (h1 (mk-box 3) (fx+ 6 " k "))))\n"
+                   "      (t (fx+ (car a) (h1 (mk-box 1) (fx+ 7 " k ")))))))\n")
+              acc)))))
+
+;; Generate call sum over `epi-f0..epi-f(n-1)` for epilogue-fusion E2E fixture.
+(def- epi-fn-calls ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (epi-fn-calls (fx+ i 1) n (cat "(fx+ " acc " (epi-f" (str i) " (fx+ i " (str i) ")))"))))
+
+;; E2E epilogue-fusion fixture exceeding threshold (>80 mid-fn `call __wasm_epi*; return` sites).
+(def- epi-fusion-fixture-src () -> str
+  (string-join
+    (append
+      (list "(def- mk-box ((x i64)) -> (list i64) (if (fx<= x 0) (list 1) (cons x (mk-box (fx- x 1)))))"
+            "(def- h1 ((xs (list i64)) (k i64)) -> i64 (if (null xs) k (h1 (cdr xs) (fx+ k (car xs)))))")
+      (epi-fn-defs 0 16 nil)
+      (list
+        (cat "(def- run-all ((i i64) (acc i64)) -> i64 (if (fx>= i 8) acc (run-all (fx+ i 1) " (epi-fn-calls 0 16 "acc") ")))")
+        "(def xa-cli-main () -> i64 !io (print (cat \"EPI:\" (str (run-all 0 0)))) 0)"))
+    "\n"))
+
+;; Compile and run epilogue-fusion E2E fixture, auditing `return_call __wasm_epi*_r64`, `--wasm-no-tail-call`, and plain `-O1` (0 stubs).
+(def- run-epi-fusion-e2e-test ((dir str) (alien str) (node str) (js str)) -> str (!io !fs !exec)
+  (let* ((src (cat dir "/epi.aln"))
+         (w-os (cat dir "/epi_os.wasm"))
+         (w-nt (cat dir "/epi_notc.wasm"))
+         (w-o1 (cat dir "/epi_o1.wasm"))
+         (want "EPI:2224"))
+    (write-file src (epi-fusion-fixture-src))
+    (let ((c1 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--lib-dir" "lib" "-Os" "--wasm-compact" "--file" src "--out-obj" w-os) ""))
+          (c2 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--lib-dir" "lib" "-Os" "--wasm-compact" "--wasm-no-tail-call" "--file" src "--out-obj" w-nt) ""))
+          (c3 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--lib-dir" "lib" "-O1" "--file" src "--out-obj" w-o1) "")))
+      (cond
+        ((not (fx= (at c1 0) 0)) (cat "epi-fusion compile Os failed: " (at c1 1) (at c1 2)))
+        ((not (fx= (at c2 0) 0)) (cat "epi-fusion compile notc failed: " (at c2 1) (at c2 2)))
+        ((not (fx= (at c3 0) 0)) (cat "epi-fusion compile O1 failed: " (at c3 1) (at c3 2)))
+        (t
+         (let ((r1 (sh/exec-cmd (list node "--no-warnings" js w-os "--epi") ""))
+               (r2 (sh/exec-cmd (list node "--no-warnings" js w-nt "--epi-notc") ""))
+               (r3 (sh/exec-cmd (list node "--no-warnings" js w-o1 "--epi-o1") "")))
+           (cond
+             ((not (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) want)))
+              (cat "epi-fusion run Os failed: rc=" (str (at r1 0)) " got=" (s/trim (at r1 1)) " err=" (at r1 2)))
+             ((not (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) want)))
+              (cat "epi-fusion run notc failed: rc=" (str (at r2 0)) " got=" (s/trim (at r2 1)) " err=" (at r2 2)))
+             ((not (and (fx= (at r3 0) 0) (equal (s/trim (at r3 1)) want)))
+              (cat "epi-fusion run O1 failed: rc=" (str (at r3 0)) " got=" (s/trim (at r3 1)) " err=" (at r3 2)))
+             (t (progn (print (cat "[wasm32_wave4uc_opt_test] epi-fusion: " (s/trim (at r1 2)) " / o1: " (s/trim (at r3 2)))) "")))))))))
+
+;; Independent pinned golden output for `e2e-fixture-src` (computed analytically: tc=2400, s1=sh=26944, fp=102.9564938821011, OOB=1:1).
+(def- w4uc-e2e-golden () -> str "W4UC:2400:26944:26944:102.9564938821011:1:1")
+
+;; E2E fixture exercising multi-arm mid-fn tail calls, indexed checked memargs (> 256 MiB / > 4096 pages),
+;; `xa-try` OOB traps, loop-invariant wraps/globals, `eqz; select`, and repeated `f64` constants.
+(def- e2e-fixture-src () -> str
+  (string-join
+    (list
+      "(def tc-arm ((n i64) (acc i64)) -> i64"
+      "  (cond"
+      "    ((fx<= n 0) acc)"
+      "    ((fx= (fxand n 3) 0) (tc-b (fx- n 1) (fx+ acc 11)))"
+      "    ((fx= (fxand n 3) 1) (tc-b (fx- n 1) (fx+ acc 17)))"
+      "    ((fx= (fxand n 3) 2) (tc-b (fx- n 1) (fx+ acc 23)))"
+      "    (t (tc-b (fx- n 1) (fx+ acc 29)))))"
+      "(def tc-b ((n i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0) acc"
+      "    (if (fx= (fxand n 1) 0) (tc-arm (fx- n 1) (fx+ acc 3)) (tc-arm (fx- n 1) (fx+ acc 7)))))"
+      "(def- fill-i64 ((v !i64-vec) (i i64) (n i64)) -> i64-vec"
+      "  (if (fx>= i n) v"
+      "    (let (((v1 !i64-vec) (i64-vec-set v i (fx+ (fx* i 13) 5))))"
+      "      (fill-i64 v1 (fx+ i 1) n))))"
+      "(def idx-sum ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((a (i64-vec-ref v i))"
+      "           (b (i64-vec-ref v (fx- (fx- n 1) i)))"
+      "           (pick (if (not (fx= (fxand i 1) 0)) a b)))"
+      "      (idx-sum v (fx+ i 1) n (fx+ acc pick)))))"
+      "(def- f64-poly ((x f64) (n i64) (acc f64)) -> f64"
+      "  (if (fx<= n 0) acc"
+      "    (let ((y (f64+ (f64* x 1.23456789012345) (f64+ 1.23456789012345 (f64* 1.23456789012345 (f64+ x 1.23456789012345))))))"
+      "      (f64-poly (f64* x 0.999) (fx- n 1) (f64+ acc y)))))"
+      "(def- bad-idx ((v i64-vec) (i i64)) -> i64 (i64-vec-ref v i))"
+      "(def xa-cli-main () -> i64 (!io !try)"
+      "  (let* ((tc (tc-arm 200 0))"
+      "         ((v0 !i64-vec) (i64-vec-make 64 0))"
+      "         (v1 (fill-i64 v0 0 64))"
+      "         (s1 (idx-sum v1 0 64 0))"
+      "         (pad1 (i64-vec-make 18000000 0))"
+      "         (pad2 (i64-vec-make 18000000 0))"
+      "         ((vh !i64-vec) (i64-vec-make 64 0))"
+      "         (vh1 (fill-i64 vh 0 64))"
+      "         (sh (fx+ (idx-sum vh1 0 64 0) (fx+ (i64-vec-ref pad1 0) (i64-vec-ref pad2 0))))"
+      "         (fp (f64-poly 1.5 16 0.0))"
+      "         (e1 (let ((r (xa-try (lambda () (bad-idx v1 64))))) (if (eq (vec-ref r 0) 'err) 1 0)))"
+      "         (e2 (let ((r (xa-try (lambda () (bad-idx v1 -65))))) (if (eq (vec-ref r 0) 'err) 1 0))))"
+      "    (print (cat \"W4UC:\" (str tc) \":\" (str s1) \":\" (str sh) \":\" (str fp) \":\" (str e1) \":\" (str e2)))"
+      "    0))")
+    "\n"))
+
+;; Node WASI runner validating, executing, and auditing emitted instructions (tail calls, `extEqz`, `__wasm_epi*_r64`).
+(def- wasi-runner-js () -> str
+  (cat "import fs from 'node:fs';\nimport { WASI } from 'node:wasi';\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "const mode = process.argv[3] || '';\n"
+       "function readUleb(b, p) { let v = 0, s = 0; while (true) { const x = b[p++]; v |= (x & 0x7f) << s; if ((x & 0x80) === 0) return [v >>> 0, p]; s += 7; } }\n"
+       "function readSleb(b, p) { let v = 0n, s = 0n, x = 0; while (true) { x = b[p++]; v |= BigInt(x & 0x7f) << s; s += 7n; if ((x & 0x80) === 0) break; } if (x & 0x40) v -= 1n << s; return [v, p]; }\n"
+       "function readStr(b, p) { const [n, q] = readUleb(b, p); return [Buffer.from(b.subarray(q, q + n)).toString('utf8'), q + n]; }\n"
+       "let p = 8, nImp = 0, codeSec = null; const fnNames = new Map(); const epiR64 = new Set();\n"
+       "while (p < bytes.length) {\n"
+       "  const id = bytes[p++]; const [sz, s0] = readUleb(bytes, p); p = s0 + sz;\n"
+       "  if (id === 2) {\n"
+       "    let q = s0; const [ni, q0] = readUleb(bytes, q); q = q0;\n"
+       "    for (let i = 0; i < ni; i++) {\n"
+       "      [, q] = readStr(bytes, q); [, q] = readStr(bytes, q); const kind = bytes[q++];\n"
+       "      if (kind === 0) { nImp++; [, q] = readUleb(bytes, q); }\n"
+       "      else if (kind === 1) { q++; const fl = bytes[q++]; [, q] = readUleb(bytes, q); if (fl & 1) [, q] = readUleb(bytes, q); }\n"
+       "      else if (kind === 2) { const fl = bytes[q++]; [, q] = readUleb(bytes, q); if (fl & 1) [, q] = readUleb(bytes, q); }\n"
+       "      else if (kind === 3) { q += 2; } else if (kind === 4) { q++; [, q] = readUleb(bytes, q); }\n"
+       "    }\n"
+       "  } else if (id === 0) {\n"
+       "    const [nm, q0] = readStr(bytes, s0);\n"
+       "    if (nm === 'name') {\n"
+       "      let q = q0;\n"
+       "      while (q < s0 + sz) {\n"
+       "        const sub = bytes[q++]; const [ssz, ss0] = readUleb(bytes, q); q = ss0 + ssz;\n"
+       "        if (sub === 1) {\n"
+       "          const [cnt, r0] = readUleb(bytes, ss0); let r = r0;\n"
+       "          for (let i = 0; i < cnt; i++) { const [idx, r1] = readUleb(bytes, r); const [fn, r2] = readStr(bytes, r1);\n"
+       "            fnNames.set(idx, fn); if (/^__wasm_epi.*_r64$/.test(fn)) epiR64.add(idx); r = r2; }\n"
+       "        }\n"
+       "      }\n"
+       "    }\n"
+       "  } else if (id === 10) { codeSec = s0; }\n"
+       "}\n"
+       "let retCall = 0, tcArmRetCall = 0, epiRetCall = 0, extEqz = 0;\n"
+       "if (codeSec !== null) {\n"
+       "  const [nf, fp0] = readUleb(bytes, codeSec); let fp = fp0;\n"
+       "  for (let f = 0; f < nf; f++) {\n"
+       "    const fname = fnNames.get(nImp + f) || '';\n"
+       "    const isTC = fname.includes('tc-arm') || fname.includes('tc_arm');\n"
+       "    const [bsz, b0] = readUleb(bytes, fp); const bend = b0 + bsz; fp = bend;\n"
+       "    const [nl, lp0] = readUleb(bytes, b0); let q = lp0;\n"
+       "    for (let l = 0; l < nl; l++) { [, q] = readUleb(bytes, q); q++; }\n"
+       "    let prevOp = -1;\n"
+       "    while (q < bend) {\n"
+       "      const op = bytes[q++];\n"
+       "      if ((prevOp === 172 || prevOp === 173) && op === 80) extEqz++;\n"
+       "      if (op === 18) { const [fi, q1] = readUleb(bytes, q); q = q1; retCall++; if (isTC) tcArmRetCall++; if (epiR64.has(fi)) epiRetCall++; }\n"
+       "      else if (op === 19) { retCall++; if (isTC) tcArmRetCall++; [, q] = readUleb(bytes, q); [, q] = readUleb(bytes, q); }\n"
+       "      else if (op===2||op===3||op===4||op===6) { const b=bytes[q]; if(b===64||(b>=123&&b<=127)) q++; else [,q]=readSleb(bytes,q); }\n"
+       "      else if (op===7||op===8||op===9||op===12||op===13||op===16||op===24||(op>=32&&op<=36)) { [,q]=readUleb(bytes,q); }\n"
+       "      else if (op===14) { const[c,q1]=readUleb(bytes,q); q=q1; for(let i=0;i<=c;i++) [,q]=readUleb(bytes,q); }\n"
+       "      else if (op===17) { [,q]=readUleb(bytes,q); [,q]=readUleb(bytes,q); }\n"
+       "      else if (op>=40&&op<=62) { [,q]=readUleb(bytes,q); [,q]=readUleb(bytes,q); }\n"
+       "      else if (op===63||op===64) { [,q]=readUleb(bytes,q); }\n"
+       "      else if (op===65||op===66) { [,q]=readSleb(bytes,q); }\n"
+       "      else if (op===67) q+=4; else if (op===68) q+=8;\n"
+       "      else if (op===252) { const[sub,q1]=readUleb(bytes,q); q=q1; if(sub===10)q+=2; else if(sub===11)q+=1; else if(sub===8){[,q]=readUleb(bytes,q);q++;} else if(sub===9){[,q]=readUleb(bytes,q);} }\n"
+       "      else if (op===253) { const[sub,q1]=readUleb(bytes,q); q=q1; if(sub<=11||(sub>=84&&sub<=93)){[,q]=readUleb(bytes,q);[,q]=readUleb(bytes,q);if(sub>=84&&sub<=91)q++;}else if(sub===12||sub===13)q+=16;else if(sub>=21&&sub<=34)q++; }\n"
+       "      prevOp = op;\n"
+       "    }\n"
+       "  }\n"
+       "}\n"
+       "if ((mode === '--notc' || mode === '--epi-notc') && (retCall !== 0 || epiR64.size !== 0)) { console.error('NOTC AUDIT FAIL retCall=' + retCall + ' epiR64=' + epiR64.size); process.exit(2); }\n"
+       "if ((mode === '--o1' || mode === '--epi-o1') && (epiR64.size !== 0 || epiRetCall !== 0)) { console.error('O1 EPI AUDIT FAIL epiR64=' + epiR64.size + ' epiRetCall=' + epiRetCall); process.exit(2); }\n"
+       "if ((mode === '--o2' || mode === '--os') && (tcArmRetCall < 4 || extEqz !== 0)) { console.error('W4UC AUDIT FAIL:', { mode, tcArmRetCall, extEqz }); process.exit(2); }\n"
+       "if (mode === '--epi' && (epiR64.size === 0 || epiRetCall < 16)) { console.error('EPI AUDIT FAIL:', { epiR64: epiR64.size, epiRetCall }); process.exit(2); }\n"
+       "const mod = new WebAssembly.Module(bytes);\n"
+       "const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n"
+       "const inst = new WebAssembly.Instance(mod, wasi.getImportObject());\n"
+       "const rc = wasi.start(inst);\n"
+       "const memBytes = inst.exports.memory.buffer.byteLength;\n"
+       "if (mode !== '--epi' && mode !== '--epi-notc' && mode !== '--epi-o1' && !(memBytes > 268435456)) { console.error('MEM PAGES AUDIT FAIL byteLength=' + memBytes); process.exit(2); }\n"
+       "console.error('W4UC_PAGES=' + (memBytes / 65536) + ' tcArmRetCall=' + tcArmRetCall + ' epiR64=' + epiR64.size + ' epiRetCall=' + epiRetCall + ' extEqz=' + extEqz);\n"
+       "process.exit(rc);\n"))
+
+;; Compile and run `src` under one Wasm32 mode, verifying exact output parity with pinned `want` and audit flag.
+(def- check-wasm-mode ((alien str) (node str) (runner str) (src str) (out str) (flags (list str)) (want str) (audit-flag str) (label str)) -> str (!io !exec)
+  (let* ((cmd (append (list alien "--target" "wasm32-wasi" "--lib-dir" "lib" "--wasm-max-pages" "8192") flags (list "--file" src "--out-obj" out)))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (at cr 0) 0))
+      (cat "Wave-4U-C compile FAIL [" label "]: " (at cr 1) (at cr 2))
+      (let* ((rr (sh/exec-cmd (list node "--no-warnings" runner out audit-flag) ""))
+             (got (s/trim (at rr 1)))
+             (err (s/trim (at rr 2))))
+        (if (and (fx= (at rr 0) 0) (equal got want))
+          (progn (print (cat "[wasm32_wave4uc_opt_test] " label ": " err)) "")
+          (cat "Wave-4U-C run FAIL [" label "]: rc=" (str (at rr 0)) " want=" want " got=" got " err=" err))))))
+
+;; Run all 7 Wasm32 E2E modes (`O2`, `Os`, `Os-compact`, `Os-compact-noeh`, `no-tail-call`, `O1-compact`, `O1`) against pinned golden.
+(def- run-wasm-modes ((dir str) (alien str) (node str) (js str) (src str) (want str) (modes (list (list any)))) -> str (!io !exec)
+  (if (null modes)
+    ""
+    (let* ((m (car modes))
+           (err (check-wasm-mode alien node js src (cat dir "/" (nth 0 m) ".wasm") (nth 1 m) want (nth 2 m) (nth 0 m))))
+      (if (not (equal err "")) err (run-wasm-modes dir alien node js src want (cdr modes))))))
+
+;; Execute native golden check, 7 Wasm32 modes, optional AIR-L indexed memarg fixture, and epilogue-fusion fixture in `dir`.
+(def- run-e2e-in-dir ((dir str) (alien str) (st-comp (? str)) (node str)) -> (pair bool str) (!io !fs !exec)
+  (let* ((src (cat dir "/fixture.aln"))
+         (nat (cat dir "/fixture_nat"))
+         (js (cat dir "/run.mjs"))
+         (want (w4uc-e2e-golden)))
+    (write-file src (e2e-fixture-src))
+    (write-file js (wasi-runner-js))
+    (let ((cn (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" nat) "")))
+      (if (not (fx= (at cn 0) 0))
+        (cons nil (cat "native compile failed: " (at cn 1) (at cn 2)))
+        (let* ((rn (sh/exec-cmd (list nat) ""))
+               (nat-out (s/trim (at rn 1))))
+          (if (not (and (fx= (at rn 0) 0) (equal nat-out want)))
+            (cons nil (cat "native golden mismatch: want=" want " got=" nat-out " err=" (at rn 2)))
+            (let ((em (run-wasm-modes dir alien node js src want
+                        (list (list "O2" (list "-O2") "--o2")
+                              (list "Os" (list "-Os") "--os")
+                              (list "Os-compact" (list "-Os" "--wasm-compact") "--os")
+                              (list "Os-compact-noeh" (list "-Os" "--wasm-compact" "--wasm-no-eh") "--os")
+                              (list "no-tail-call" (list "-O2" "--wasm-compact" "--wasm-no-tail-call") "--notc")
+                              (list "O1-compact" (list "-O1" "--wasm-compact") "--os")
+                              (list "O1" (list "-O1") "--o1")))))
+              (if (not (equal em ""))
+                (cons nil em)
+                (let ((ea (if (stringp st-comp) (run-airl-indexed-memarg-test dir st-comp node) "")))
+                  (if (not (equal ea ""))
+                    (cons nil ea)
+                    (let ((ee (run-epi-fusion-e2e-test dir alien node js)))
+                      (if (not (equal ee ""))
+                        (cons nil ee)
+                        (cons t
+                          (cat (if (stringp st-comp)
+                                 "all unit + AIR-L idx memarg + epi-fusion + 7-mode golden parity passed: "
+                                 "unit + epi-fusion + 7-mode golden parity passed ([SKIP] Linux-only selftest + AIR-L idx memarg on Darwin): ")
+                               want))))))))))))))
+
+;; Run all Wave-4U-C unit, selftest (Linux/when present), AIR-L memarg, epilogue-fusion, and 7-mode WASI/native golden checks.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((comp (vet-build-exe "build/alien-compiler"))
+         (st-comp (resolve-opt-selftest-compiler))
+         (alien (vet-build-exe "build/alien"))
+         (node (find-node)))
+    (run-peep-and-tc-unit-tests comp)
+    (run-hoist-and-epi-unit-tests comp)
+    (if (stringp st-comp)
+      (assert-call st-comp "xa-be-wasm-wave4uc-selftest" "" "t" "wave4uc-map-selftest")
+      (print "[SKIP] wasm32_wave4uc_opt_test: Linux-only alien-compiler-selftest unit + AIR-L fixture checks skipped on Darwin"))
+    (if (not (stringp node))
+      (if (equal (sh/getenv "ALIEN_NO_SKIP") "1")
+        (progn (print "[FAIL] wasm32_wave4uc_opt_test: node unavailable (ALIEN_NO_SKIP=1)") 1)
+        (progn (print "[SKIP] wasm32_wave4uc_opt_test: unit checks passed, node unavailable for WASI E2E") 0))
+      (let ((res (sh/with-temp-dir "alien-w4uc-" (lambda ((dir str)) (run-e2e-in-dir dir alien st-comp node)))))
+        (if (car res)
+          (progn (print (cat "[PASS] wasm32_wave4uc_opt_test: " (cdr res))) 0)
+          (error (cdr res)))))))

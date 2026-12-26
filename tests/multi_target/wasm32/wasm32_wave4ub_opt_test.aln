@@ -159,10 +159,10 @@
     "((124 124 0 0 0 0 0 0 240 63 68 0 0 0 0 0 0 240 63 68 0 0 0 0 0 0 240 63 68))" "hoist-neg-128-local-cap")
   (assert-call comp "xa-be-wasm-p3-hoist-consts"
     "((160 160 128 0 0 0 0 0 0 0 68 128 0 0 0 0 0 0 0 68 128 0 0 0 0 0 0 0 68 160 160 0 0 0 0 0 0 0 0 68 0 0 0 0 0 0 0 0 68 0 0 0 0 0 0 0 0 68) 1 (126) nil t)"
-    "((160 160 (loc 32 2) (loc 32 2) (loc 32 2) 160 160 (loc 32 3) (loc 32 3) (loc 32 3) (loc 33 3) 0 0 0 0 0 0 0 0 68 (loc 33 2) 128 0 0 0 0 0 0 0 68) 126 124 124)" "hoist-signed-zero-distinct")
+    "((160 160 (loc 32 3) (loc 32 3) (loc 32 3) 160 160 (loc 32 2) (loc 32 2) (loc 32 2) (loc 33 3) 128 0 0 0 0 0 0 0 68 (loc 33 2) 0 0 0 0 0 0 0 0 68) 126 124 124)" "hoist-signed-zero-distinct")
   (assert-call comp "xa-be-wasm-p3-hoist-consts"
     "((160 160 127 248 0 0 0 0 0 2 68 127 248 0 0 0 0 0 2 68 127 248 0 0 0 0 0 2 68 160 160 127 248 0 0 0 0 0 1 68 127 248 0 0 0 0 0 1 68 127 248 0 0 0 0 0 1 68) 1 (126) nil t)"
-    "((160 160 (loc 32 2) (loc 32 2) (loc 32 2) 160 160 (loc 32 3) (loc 32 3) (loc 32 3) (loc 33 3) 127 248 0 0 0 0 0 1 68 (loc 33 2) 127 248 0 0 0 0 0 2 68) 126 124 124)" "hoist-nan-payload-distinct"))
+    "((160 160 (loc 32 3) (loc 32 3) (loc 32 3) 160 160 (loc 32 2) (loc 32 2) (loc 32 2) (loc 33 3) 127 248 0 0 0 0 0 2 68 (loc 33 2) 127 248 0 0 0 0 0 1 68) 126 124 124)" "hoist-nan-payload-distinct"))
 
 ;; E2E fixture exercising `f64.sub` sinking, direct checked memarg loads (`0..4096` + `> 256 MiB` / `> 4096` pages, ~275 MiB payload),
 ;; `xa-try` OOB traps, pure `if -> select`, trapping-cond `if` safety, tail-call promotion, and `-Os`/`--wasm-compact` const hoisting.
