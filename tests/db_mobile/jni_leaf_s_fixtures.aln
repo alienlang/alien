@@ -1,4 +1,4 @@
-;;; JNI API, JVM smoke and churn sources, and the optional host JNI header for jni_leaf_s_test.aln.
+;;; JNI API, JVM smoke and churn sources, and the optional host JNI header for jni_leaf_s_suite.aln.
 (module jni_leaf_s_fixtures
   (import result :as res)
   (import db_mobile.proto :as pr)

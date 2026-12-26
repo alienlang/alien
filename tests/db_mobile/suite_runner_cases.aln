@@ -753,6 +753,24 @@
       (and (sh/cp-file (sh/path-join src-lib (car names)) (sh/path-join dst-lib (car names)))
            (copy-libs src-lib dst-lib (cdr names)))))
 
+;; JNI shard stubs for the miniature checkout, which requires shards 0 through 7 in every listing.
+;; Stub k reports the shard and item count of its line in `ends`, such as "3/8 items=29".
+(def- write-jni-stubs ((mdir str) (ends (list str)) (k i64)) -> bool (!fs !try)
+  (or (null ends)
+      (and (write-file (sh/path-join mdir (cat "jni_leaf/jni_leaf_s_" (str k) "_test.aln"))
+                       (script-suite (cat "(progn (print \"[SHARD] jni_leaf_s_test " (car ends) "\") (print 0) 0)")))
+           (write-jni-stubs mdir (cdr ends) (fx+ k 1)))))
+
+;; The eight shard endings in order, 233 items in all, with the last three replaced by `tail`.
+(def- jni-ends ((tail (list str))) -> (list str)
+  (append (list "0/8 items=29" "1/8 items=29" "2/8 items=29" "3/8 items=29" "4/8 items=29") tail))
+
+;; Exit code of the JNI folder of the miniature checkout when its eight stubs end as given.
+(def- jni-rc ((mini str) (argv (list str)) (ends (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (write-jni-stubs (sh/path-join mini "tests/db_mobile") ends 0)
+    (at (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil)) argv nil) 0)
+    -1))
+
 ;; Combined runner tests over a miniature checkout: --no-wasm sets DB_MOBILE_NO_WASM=1 for script suites and skips
 ;; the wasm32 pass with an explicit [SKIP] line; ambient DB_MOBILE_NO_WASM=1 is cleared when --no-wasm is omitted;
 ;; a native failure skips the wasm32 pass; and mount-namespace tests cover old/broken Node and missing timeout.
@@ -766,7 +784,7 @@
              (runner (sh/path-join mdir "run_db_mobile_tests.aln"))
              (libs (list "cli.aln" "sh.aln" "str.aln" "testkit.aln"))
              (mtools (sh/path-join mini "tools/scripts"))
-             (made (and (sh/mkdir-p mdir) (sh/mkdir-p mlib) (sh/mkdir-p mtools)
+             (made (and (sh/mkdir-p (sh/path-join mdir "jni_leaf")) (write-jni-stubs mdir (jni-ends (list "5/8 items=29" "6/8 items=29" "7/8 items=30")) 0) (sh/mkdir-p mdir) (sh/mkdir-p mlib) (sh/mkdir-p mtools)
                         (fx= (at (sh/exec-cmd (list (or ln "ln") "-s" (sh/path-join root "build")
                                                     (sh/path-join mini "build")) nil) 0) 0)
                         (copy-libs (sh/path-join root "lib") mlib libs)
@@ -789,7 +807,11 @@
              (r-nowasm (run-mini unset (list "--no-wasm" "--filter" "a_ok" "--jobs" "2")))
              (r-env (run-mini unset (list "--no-wasm" "--filter" "c_env" "--jobs" "2")))
              (r-clear (run-mini (list (cons "DB_MOBILE_NO_WASM" "1")) (list "--filter" "d_env_unset" "--jobs" "2")))
-             (r-fail (run-mini unset (list "--filter" "b_bad" "--jobs" "2"))))
+             (r-fail (run-mini unset (list "--filter" "b_bad" "--jobs" "2")))
+             (jni-args (list (sh/path-join mini "build/alien-run") "--lib-dir" mlib "--lib-dir" mtools runner
+                             "--no-wasm" "--filter" "jni_leaf_s_" "--jobs" "4"))
+             ;; Four of these and 233 sum to 233 modulo 2^61.
+             (big "576460752303423488"))
         (and (chk "mini checkout created" made)
              (chk "--no-wasm skips wasm pass with [SKIP] line"
                   (and (fx= (at r-nowasm 0) 0)
@@ -802,6 +824,14 @@
              (chk "ambient DB_MOBILE_NO_WASM=1 is cleared when --no-wasm is omitted"
                   (and (fx= (at r-clear 0) 0)
                        (contains-p (at r-clear 1) "AlienDB Mobile summary: 1 passed, 0 failed")))
+             (chk "JNI shards 0 to 7 with 233 items pass"
+                  (fx= (jni-rc mini jni-args (jni-ends (list "5/8 items=29" "6/8 items=29" "7/8 items=30"))) 0))
+             (chk "a JNI file that ran another shard fails"
+                  (fx= (jni-rc mini jni-args (jni-ends (list "5/8 items=29" "6/8 items=29" "6/8 items=30"))) 1))
+             (chk "a missing JNI item fails" (fx= (jni-rc mini jni-args (jni-ends (list "5/8 items=29" "6/8 items=29" "7/8 items=29"))) 1))
+             (chk "JNI counts that wrap around to 233 fail"
+                  (fx= (jni-rc mini jni-args (list (cat "0/8 items=" big) (cat "1/8 items=" big) (cat "2/8 items=" big) (cat "3/8 items=" big)
+                                     "4/8 items=29" "5/8 items=29" "6/8 items=29" "7/8 items=146")) 1))
              (chk "native failure skips wasm pass"
                   (and (fx= (at r-fail 0) 1)
                        (contains-p (at r-fail 1) "AlienDB Mobile summary: 0 passed, 1 failed")
