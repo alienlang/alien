@@ -1626,6 +1626,63 @@
          (w20-wksp-check (w20-c1-and-d10-cases))
          (w20-r2-regressions-ok? fmt-dict pdict df1 df1-exp chk-ok))))
 
+;; Differential-fuzz regression: a 6-bit Huffman weight table in the 1-block fast path fills `fscr[256..319]`, including the
+;; workspace status and offsets. The same five vectors must still reject the frame again and then decode valid streams exactly.
+(def- wksp-fast1-lg6-reuse-ok? () -> bool
+  (let* ((ed (z/empty-dictionary))
+         ;; The 162-byte malformed frame itself. Byte 14 is `0xb1`, so its weight FSE log is 6 rather than 5, while the
+         ;; declared 300-byte content, 152-byte compressed block, and 140 literals all pass the fast path's header checks.
+         (oob (hex "28b52ffd602c00c50400c2081c19b1ad0e80a060b72748d5600c5515436fc6ca46cb57f57585055fc30061f0b8e95215a51ac4e3eee7e0ebd61c34c6b246d646b2e44232b25f836b76cc2cb4787b4f01d58546b866f10ec360dec9f8226071a5f2c5ece22d74e5b55f77ecda298f0b3d7e612a9dcfd725ca2645e6e38f1020f0a2aadd362e639463f35e1ee18c7bb4a7b6dd6da0699837db5cc0c6974dc73841eba1"))
+         (oob-err "zstd: invalid Huffman literals")
+         (raw (hex "28b52ffd2003190000616263"))
+         (skip (cat (hex "502a4d1804000000") "SKIP"))
+         (chk-ok (hex "28b52ffd045829000068656c6c6fa36d9f88"))
+         (lg6-ok (hex "28b52ffd00405d000082c0010411fe0b10550100"))
+         (wrap (cat "JUNK" (cat oob "END")))
+         ;; Sequence count 0 makes the fast path fall back after it has already parsed the 6-bit weights. The other
+         ;; variants move the same block across limits, offsets, frame boundaries, and truncated or trailing input.
+         (cnt0 (cat (sub oob 0 125) (cat (bytes-byte 0) (sub oob 126 (len oob)))))
+         (fcs256 (cat (sub oob 0 5) (cat (hex "0000") (sub oob 7 (len oob)))))
+         ((dc1 !u8-vec) (z/decompress-into-u8! (z/make-dctx 64) oob))
+         (ok-dc1 (and (fx= (z/dctx-decoded-len dc1) -1) (equal (z/dctx-err dc1) oob-err)))
+         ((dc2 !u8-vec) (z/decompress-into-u8! dc1 oob))
+         (ok-dc2 (and (fx= (z/dctx-decoded-len dc2) -1) (equal (z/dctx-err dc2) oob-err)))
+         ((dc3 !u8-vec) (z/decompress-into-u8! dc2 raw))
+         (cases (list (vec oob 0 (len oob) ed 67108864 8388608 nil oob-err)
+                      (vec oob 0 (len oob) ed 67108864 8388608 nil oob-err)
+                      (vec raw 0 (len raw) ed 67108864 8388608 t "abc")
+                      (vec wrap 4 (fx+ 4 (len oob)) ed 67108864 8388608 nil oob-err)
+                      (vec lg6-ok 0 (len lg6-ok) ed 65536 8388608 t (hex "0102010201020102"))
+                      (vec oob 0 (len oob) ed 67108864 8388608 nil oob-err)
+                      (vec (cat chk-ok raw) 0 (fx+ (len chk-ok) (len raw)) ed 65536 8388608 t "helloabc")
+                      (vec oob 0 (len oob) ed 65536 8388608 nil oob-err)
+                      (vec cnt0 0 (len cnt0) ed 67108864 8388608 nil oob-err)
+                      (vec raw 0 (len raw) ed 67108864 8388608 t "abc")
+                      (vec (sub oob 0 100) 0 100 ed 67108864 8388608 nil "zstd: invalid block size")
+                      (vec (cat oob "!") 0 (fx+ (len oob) 1) ed 67108864 8388608 nil oob-err)
+                      (vec (cat skip oob) 0 (fx+ (len skip) (len oob)) ed 67108864 8388608 nil oob-err)
+                      (vec (cat raw oob) 0 (fx+ (len raw) (len oob)) ed 67108864 8388608 nil oob-err)
+                      (vec fcs256 0 (len fcs256) ed 67108864 8388608 nil oob-err)
+                      (vec raw 0 (len raw) ed 67108864 8388608 t "abc")
+                      ;; Sibling hostile headers on that same workspace: truncated or oversized later frames first,
+                      ;; because those reopen the offsets the weight table used to overwrite.
+                      (vec (cat raw (hex "28b52ffd")) 0 (fx+ (len raw) 4) ed 67108864 8388608 nil "zstd: missing frame descriptor")
+                      (vec (cat raw (hex "28b52ffde0ffffffffffffffff")) 0 (fx+ (len raw) 13) ed 67108864 8388608 nil "String length limit exceeded (limit 67108864 bytes)")
+                      (vec (cat raw (hex "28b52ffd00ff")) 0 (fx+ (len raw) 6) ed 67108864 8388608 nil "zstd: window exceeds limit")
+                      (vec (cat raw (hex "502a4d18ffffffff")) 0 (fx+ (len raw) 8) ed 67108864 8388608 nil "zstd: truncated skippable frame")
+                      (vec (hex "28b52ffd0000050000") 0 9 ed 67108864 8388608 nil "zstd: missing literals header")
+                      (vec (hex "28b52ffd0000030000") 0 9 ed 67108864 8388608 nil "zstd: invalid block size")
+                      (vec (hex "28b52ffd0000070000") 0 9 ed 67108864 8388608 nil "zstd: reserved block type")
+                      (vec (hex "28b52ffd0000") 0 6 ed 67108864 8388608 nil "zstd: truncated block header")
+                      (vec (hex "28b52ffd240001000099e9") 0 11 ed 67108864 8388608 nil "zstd: truncated content checksum")
+                      (vec raw 0 (len raw) ed 67108864 8388608 t "abc"))))
+    (and (fx= (len oob) 162)
+         (reject "lg6 oob decompress" (z/decompress oob) oob-err)
+         (reject "lg6 oob limits" (z/decompress-limits oob 65536 8388608) oob-err)
+         (reject "lg6 oob range" (z/decompress-range wrap 4 (fx+ 4 (len oob)) 67108864 8388608) oob-err)
+         ok-dc1 ok-dc2 (fx= (z/dctx-decoded-len dc3) 3)
+         (w20-wksp-check cases))))
+
 ;; Wave-21 Lane-3 regressions: multi-frame `base > 0` long-match (`seq-u8-bulk-at`), multi-frame dict (`seq-u8-dict-at`),
 ;; zero-alloc 1-block prepared-dict & raw/RLE `dctx-try-fast-1blk!`, raw-dict `wksp-try-fast-1blk!`, and zero-copy `budget-stream!`.
 (def- w21-lane3-regressions () -> bool
@@ -2109,7 +2166,7 @@
 
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

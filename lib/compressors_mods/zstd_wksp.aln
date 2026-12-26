@@ -489,7 +489,7 @@
       (fill-lane-fast-wksp m1 1 512 of-lg (i32-vec-ref fscr 266) 128 (i32-vec-ref fscr 267) cb-of fscr ft2)))
 
   ;; Hygienic in-register 1-block dict-free single-segment compressed-frame fast path (`pages_64k`, `0.00 B/iter` allocs).
-  ;; Keeps all 20 frame/block/literal/sequence scalars in registers with zero `fscr[288..315]` store/reloads; stamps `ec = 99` on fallback.
+  ;; Keeps all 20 frame/block/literal/sequence scalars in registers and stamps `ec = 99` on fallback; it resets the status slot afterwards, because a 6-bit Huffman weight table occupies `fscr[256..319]`.
   (defmacro wksp-try-fast-1blk! (args outputs body)
     (let ((dst-in (nth 0 args)) (s-in (nth 1 args)) (st-in (nth 2 args)) (en-in (nth 3 args))
           (ol-in (nth 4 args)) (wl-in (nth 5 args)) (du-in (nth 6 args))
@@ -544,7 +544,7 @@
               ((db# !u8-vec) (if (not ok4#) da#
                                (,f-dlw s1# lkind1# lfmt1# lst1# r1# k1# (fxand hs1# 31) ,ht-o ,ht2-o lb1# da#)))
               (ok5# (and ok4# (fx> (u8-vec-len db#) 0)))
-              ((,fs-o (!i32-vec 320)) (if ok5# (,f-pf s1# qs1# bend1# mode1# 0 fsa#) fsa#))
+              ((,fs-o (!i32-vec 320)) (i32-vec-set (if ok5# (,f-pf s1# qs1# bend1# mode1# 0 fsa#) fsa#) 288 0))
               (ferr1# (if ok5# (i32-vec-ref ,fs-o 272) 1))
               (ok6# (and ok5# (fx= ferr1# 0)))
               ((,ft-o (!i64-vec 1280)) (if ok6# (,f-f1t mode1# ,fs-o ,ft-in) ,ft-in))
