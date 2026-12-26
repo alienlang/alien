@@ -115,25 +115,43 @@
   ;; Permitted scalar value of k, or dflt when absent.
   (def permitted-get-or ((p PermittedParams) (k str) (dflt str)) -> str
     (let ((v (get (permittedparams-values p) k))) (if (stringp v) v dflt)))
-  ;; Single-pass strict ASCII decimal parser for s[i..n) (1..18 digits); returns >= 0 value or -1 on any non-digit.
+  ;; Branchless 4-digit ASCII decimal SWAR decoder at s[p..p+4): returns 0..9999 or -1 on any non-digit byte.
+  (def- swar-d4 ((s str) (p i64)) -> i64
+    (let ((w (bytes-u32-at s p)))
+      (if (fx= (fxand (fxor (fxor w (fx+ w 1179010630)) (fx- w 808464432)) 2155905152) 0)
+        (let* ((d (fx- w 808464432)) (pr (fx+ (fx* (fxand d 983055) 10) (fxand (fxshr d 8) 983055))))
+          (fx+ (fx* (fxand pr 255) 100) (fxshr pr 16)))
+        -1)))
+  ;; Branchless 8-digit ASCII decimal SWAR decoder at s[p..p+8): returns 0..99999999 or -1 on any non-digit byte.
+  (def- swar-d8 ((s str) (p i64)) -> i64
+    (let ((w (bytes-u64-at s p)))
+      (if (u64= (u64-and (u64-or (u64-or w (u64+ w 5063812098665367110)) (u64- w 3472328296227680304)) 9259542123273814144) (u64-or 0 0))
+        (let* ((d (u64- w 3472328296227680304))
+               (p1 (u64+ (u64* (u64-and d 4222189076152335) 10) (u64-and (u64-shr d 8) 4222189076152335)))
+               (p2 (u64+ (u64* (u64-and p1 1095216660735) 100) (u64-and (u64-shr p1 16) 1095216660735)))
+               (lo (u64->i64 (u64-and p2 65535))) (hi (u64->i64 (u64-shr p2 32))))
+          (fx+ (fx* (if (fixnump lo) lo 0) 10000) (if (fixnump hi) hi 0)))
+        -1)))
+  ;; Strict ASCII decimal parser for s[i..n) stepping 8 or 4 digits per SWAR iteration; returns >= 0 or -1 on non-digit.
   (def- digits-parse ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc
-      (let ((d (fx- (byte s i) 48)))
-        (if (and (fx>= d 0) (fx<= d 9)) (digits-parse s (fx+ i 1) n (fx+ (fx* acc 10) d)) -1))))
+    (cond
+      ((fx<= (fx+ i 8) n) (let ((q (swar-d8 s i))) (if (fx< q 0) -1 (digits-parse s (fx+ i 8) n (fx+ (fx* acc 100000000) q)))))
+      ((fx<= (fx+ i 4) n) (let ((q (swar-d4 s i))) (if (fx< q 0) -1 (digits-parse s (fx+ i 4) n (fx+ (fx* acc 10000) q)))))
+      ((fx>= i n) acc)
+      (t (let ((d (fx- (byte s i) 48))) (if (and (fx>= d 0) (fx<= d 9)) (digits-parse s (fx+ i 1) n (fx+ (fx* acc 10) d)) -1)))))
   ;; Strict decimal i64: optional "-", then 1..18 digits (no "+", spaces, "-0" or leading-zero padding beyond "0").
   (def parse-i64-strict ((s str)) -> (? i64)
     (let ((n (len s)))
       (if (fx= n 0) nil
         (let* ((b0 (byte s 0)) (neg (fx= b0 45)) (i (if neg 1 0)) (nd (fx- n i)))
-          (cond
-            ((or (fx< nd 1) (fx> nd 18)) nil)
-            (t (let ((d0 (fx- (if neg (byte s 1) b0) 48)))
-                 (cond
-                   ((or (fx< d0 0) (fx> d0 9)) nil)
-                   ((fx= nd 1) (if neg (if (fx= d0 0) nil (fx- 0 d0)) d0))
-                   ((fx= d0 0) nil)
-                   (t (let ((v (digits-parse s (fx+ i 1) n d0)))
-                        (cond ((fx< v 0) nil) (neg (fx- 0 v)) (t v))))))))))))
+          (if (or (fx< nd 1) (fx> nd 18)) nil
+            (let ((d0 (fx- (if neg (byte s 1) b0) 48)))
+              (cond
+                ((or (fx< d0 0) (fx> d0 9)) nil)
+                ((fx= nd 1) (if neg (if (fx= d0 0) nil (fx- 0 d0)) d0))
+                ((fx= d0 0) nil)
+                ((fx= nd 2) (let ((d1 (fx- (byte s (fx+ i 1)) 48))) (if (and (fx>= d1 0) (fx<= d1 9)) (let ((v (fx+ (fx* d0 10) d1))) (if neg (fx- 0 v) v)) nil)))
+                (t (let ((v (digits-parse s i n 0))) (cond ((fx< v 0) nil) (neg (fx- 0 v)) (t v)))))))))))
   ;; Permitted i64: Ok nil when absent, Ok v when strictly decimal, Err 'bad-int otherwise.
   (def permitted-get-i64 ((p PermittedParams) (k str)) -> (res/Result (? i64) ParamErr)
     (let ((v (permitted-get p k)))

@@ -8,7 +8,6 @@
 ;;; 100% pure (`--caps none --strict-types`). The internal codecs do not depend on JVal. Every
 ;;; fallible entry point returns (res/Ok v) or (res/Err "jsonpath: ..."): malformed pointers, patches and queries,
 ;;; failed tests, nesting overflows and exhausted query budgets never raise.
-
 (module jtools.jsonpath
   (export JVal JNull JBool JInt JBig JFloat JStr JArr JObj jval-p
           jval-array jval-object jval-kind jval-equal? jval-equal-budget jval-identical?
@@ -36,9 +35,7 @@
 
   ;; ---- JSON value model ----
   ;; Decoded JSON value: JInt (61-bit fixnum), JBig (wider decimal text), JFloat (binary64), JStr, JArr, JObj.
-  (data JVal
-    (JNull) (JBool (b bool)) (JInt (n i64)) (JBig (digits str))
-    (JFloat (x f64)) (JStr (s str)) (JArr (items (vec JVal))) (JObj (members (map str JVal))))
+  (data JVal (JNull) (JBool (b bool)) (JInt (n i64)) (JBig (digits str)) (JFloat (x f64)) (JStr (s str)) (JArr (items (vec JVal))) (JObj (members (map str JVal))))
   ;; One normalized-path step: a member name or a non-negative array index.
   (type JStep (or str i64))
   ;; Builds a JSON array value from a list of elements.
@@ -47,18 +44,13 @@
   (def jval-object ((kvs (list (pair str JVal)))) -> JVal (JObj (map-from-pairs kvs)))
   ;; Names the JSON type of v: null, boolean, number, string, array or object.
   (def jval-kind ((v JVal)) -> sym
-    (match v
-      ((JNull) 'null) ((JBool _) 'boolean) ((JInt _) 'number) ((JBig _) 'number)
-      ((JFloat _) 'number) ((JStr _) 'string) ((JArr _) 'array) ((JObj _) 'object)))
+    (match v ((JNull) 'null) ((JBool _) 'boolean) ((JInt _) 'number) ((JBig _) 'number) ((JFloat _) 'number) ((JStr _) 'string) ((JArr _) 'array) ((JObj _) 'object)))
   ;; Wraps an exact integer as JInt when it is a fixnum, otherwise as canonical JBig text.
-  (def- (int-val a) ((n a)) -> JVal
-    (let ((v (int n))) (if (and (>= v (- -1 (lex/fix-max))) (<= v (lex/fix-max))) (JInt v) (JBig (str v)))))
+  (def- (int-val a) ((n a)) -> JVal (let ((v (int n))) (if (and (>= v (- -1 (lex/fix-max))) (<= v (lex/fix-max))) (JInt v) (JBig (str v)))))
   ;; Erases the static type at the raw JSON boundary so value classification precedes narrowing.
   (def- (cast a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
   ;; Explicit continuation frame for iterative jval-from-json conversion (O(1) Wasm32 call stack up to 1024 levels).
-  (data (FromK a)
-    (FkVec (v (vec a)) (i i64) (n i64) (depth i64) (acc (list JVal)) (cnt i64))
-    (FkMap (m (map a a)) (ks (list a)) (depth i64) (cur-k str) (acc (map str JVal))))
+  (data (FromK a) (FkVec (v (vec a)) (i i64) (n i64) (depth i64) (acc (list JVal)) (cnt i64)) (FkMap (m (map a a)) (ks (list a)) (depth i64) (cur-k str) (acc (map str JVal))))
   ;; Converts a raw json value into a JVal iteratively, or Err for non-JSON values, non-string keys, or > 1024 levels.
   (def (jval-from-json a) ((raw a)) -> (res/Result JVal str)
     (from-raw-loop t raw 0 (JNull) nil))
@@ -158,7 +150,7 @@
   (def jval-parse-unique ((text str)) -> (res/Result JVal str) (jcodec/parse-jval (jval-codec) text t))
   ;; Shape hint for same-shaped JVal array siblings so object keys are sorted once per array instead of once per element.
   (data JShape (ShNone) (ShOff) (ShArr (elem JShape))
-    (ShObj (klen i64) (plain bool) (keys (list str)) (kids (list JShape))))
+    (ShObj (klen i64) (plain bool) (keys (list str)) (kmap (? (map str JShape)))))
   ;; Builds a bounded JShape summary for v so sibling rows share sorted keys.
   (def- jshape-of ((v JVal) (depth i64) (levels i64) (budget i64)) -> (values JShape i64)
     (if (or (fx>= depth 128) (fx<= levels 0) (fx<= budget 0)) (values (ShNone) budget)
@@ -167,49 +159,48 @@
          (let ((k (len m)))
            (if (or (fx= k 0) (fx> k budget)) (values (ShNone) (fx- budget 1))
              (let ((ks (map-keys m)))
-               (bind ((kids (list JShape)) (rest i64)) (jshape-kids m ks (fx+ depth 1) (fx- levels 1) (fx- budget k) nil)
-                 (values (ShObj k (text/plain-keys? ks) ks kids) rest))))))
+               (bind ((kmap (? (map str JShape))) (rest i64)) (jshape-kids m ks (fx+ depth 1) (fx- levels 1) (fx- budget k) nil)
+                 (values (ShObj k (text/plain-keys? ks) ks kmap) rest))))))
         ((JArr xs)
          (if (fx= (len xs) 0) (values (ShNone) (fx- budget 1))
            (bind ((e JShape) (rest i64)) (jshape-of (at xs 0) (fx+ depth 1) (fx- levels 1) (fx- budget 1))
              (values (ShArr e) rest))))
         (_ (values (ShNone) (fx- budget 1))))))
-  ;; Builds child shapes for a JObj's values in sorted key order under a shared node budget.
-  (def- jshape-kids ((m (map str JVal)) (ks (list str)) (depth i64) (levels i64) (budget i64) (acc (list JShape)))
-                    -> (values (list JShape) i64)
-    (if (null ks) (values (reverse acc) budget)
-      (bind ((kid JShape) (rest i64)) (jshape-of (get m (car ks)) depth levels budget)
-        (jshape-kids m (cdr ks) depth levels rest (cons kid acc)))))
-
+  ;; Builds child shape map for a JObj's container values under a shared node budget (nil when all children are ShNone).
+  (def- jshape-kids ((m (map str JVal)) (ks (list str)) (depth i64) (levels i64) (budget i64) (acc (? (map str JShape))))
+                    -> (values (? (map str JShape)) i64)
+    (if (null ks) (values acc budget)
+      (let* ((k (car ks)) (cv (get m k)))
+        (if (match cv ((JArr _) t) ((JObj _) t) (_ nil))
+          (bind ((kid JShape) (rest i64)) (jshape-of cv depth levels budget)
+            (jshape-kids m (cdr ks) depth levels rest
+                         (match kid ((ShNone) acc) (_ (put (if (null acc) (map) acc) k kid)))))
+          (jshape-kids m (cdr ks) depth levels (fx- budget 1) acc)))))
   ;; Work item for O(1)-stack cold error-path JSON sizing.
   (data SzWork (SzVal (v JVal) (d i64)) (SzArr (xs (vec JVal)) (i i64) (n i64) (d i64)) (SzObj (m (map str JVal)) (ks (list str)) (d i64)))
-
   ;; Work item for O(1)-stack single-pass JSON serialization with sibling shape hints.
-  (data EmWork (EmVal (v JVal) (d i64) (sh JShape)) (EmClose (b i64))
-    (EmArr (xs (vec JVal)) (i i64) (n i64) (d i64) (esh JShape))
-    (EmObj (m (map str JVal)) (ks (list str)) (kids (list JShape)) (first bool) (plain bool) (hinted bool) (d i64) (def-sh JShape)))
-
+  (data EmWork (EmVal (v JVal) (d i64) (sh JShape))
+    (EmArrEnd (esh JShape)) (EmObjEnd (kmap (? (map str JShape))))
+    (EmArr (xs (vec JVal)) (i i64) (n i64) (d i64))
+    (EmObj (m (map str JVal)) (ks (list str)) (meta i64)))
   ;; Bounded O(1) initial capacity estimate for stringify-pass to avoid repeated strbuf regrowth on nested arrays.
   (def- init-cap-arr ((xs (vec JVal)) (i i64) (lim i64) (acc i64)) -> i64
     (if (or (fx>= i lim) (fx>= acc 262144)) (if (fx> acc 262144) 262144 acc)
       (let ((add (match (at xs i) ((JArr ys) (fx+ 2 (fx* (len ys) 8))) ((JObj m) (fx+ 4 (fx* (len m) 16))) (_ 12))))
         (init-cap-arr xs (fx+ i 1) lim (fx+ acc add)))))
-
   ;; Runs single-pass stringify with optional sibling shape hints; falls back to json-size on error for exact codes.
   (def- stringify-pass ((v JVal) (plain bool)) -> (res/Result str str)
     (let* ((cap (match v
                   ((JArr xs) (let ((n (len xs))) (if (fx= n 0) 64 (init-cap-arr xs 0 (if (fx< n 8) n 8) (if (fx> n 8) (fx* n 8) 256)))))
                   ((JObj m) (if (fx> (len m) 4) 1024 256))
                   (_ 64)))
-           ((out !strbuf) (emit-json-loop (list (EmVal v 0 (if plain (ShOff) (ShNone)))) (vec) 0 0 0 (ShNone) (strbuf-new cap))))
+           ((out !strbuf) (emit-json-loop (strbuf-new cap) (list (EmVal v 0 (if plain (ShOff) (ShNone)))) (vec) (map) nil 0)))
       (if (fx> (strbuf-len out) (text/max-text-bytes)) (text/stringify-err (json-size-loop (list (SzVal v 0)) 0))
         (let* ((s (strbuf-to-str out)) (code (if (fx= (len s) 1) (byte s 0) 0)))
           (cond ((or (fx< code 1) (fx> code 6)) (res/Ok s)) ((and (fx= code 6) (not plain)) (stringify-pass v t))
                 (t (text/stringify-err (json-size-loop (list (SzVal v 0)) 0))))))))
-
   ;; Serializes v as compact JSON text (members in bytewise name order) in one pass with sibling shape hints.
   (def jval-stringify ((v JVal)) -> (res/Result str str) (stringify-pass v nil))
-
   ;; Strictly self-tail-recursive JSON text sizer (cold error-path oracle for deterministic error precedence).
   (def- json-size-loop ((stk (list SzWork)) (acc i64)) -> i64
     (cond
@@ -233,19 +224,8 @@
               ((JStr x) (json-size-loop rest (text/str-size x acc)))
               ((JArr xs) (if (fx>= depth 128) -1 (let ((n (len xs))) (json-size-loop (if (fx= n 0) rest (cons (SzArr xs 0 n (fx+ depth 1)) rest)) (fx+ acc (if (fx= n 0) 2 (fx+ 1 n)))))))
               ((JObj m) (if (fx>= depth 128) -1 (let ((n (len m))) (json-size-loop (if (fx= n 0) rest (cons (SzObj m (map-keys m) (fx+ depth 1)) rest)) (fx+ acc (if (fx= n 0) 2 (fx+ 1 (fx* 2 n)))))))))))))))
-
-  ;; Builds the EmObj + EmClose stack prefix for a non-empty JObj with optional sibling shape hint.
-  (def- emit-obj-work ((m (map str JVal)) (depth i64) (shape JShape) (rest (list EmWork))) -> (list EmWork)
-    (let ((d1 (fx+ depth 1)) (r1 (cons (EmClose 125) rest)))
-      (match shape
-        ((ShObj kl pl ks kids)
-         (if (fx= (len m) kl) (cons (EmObj m ks kids t pl t d1 (ShNone)) r1)
-           (let ((ks2 (map-keys m))) (cons (EmObj m ks2 nil t (text/plain-keys? ks2) nil d1 (ShNone)) r1))))
-        ((ShOff) (let ((ks2 (map-keys m))) (cons (EmObj m ks2 nil t (text/plain-keys? ks2) nil d1 (ShOff)) r1)))
-        (_ (let ((ks2 (map-keys m))) (cons (EmObj m ks2 nil t (text/plain-keys? ks2) nil d1 (ShNone)) r1))))))
-
-  ;; Emits a scalar JVal directly into out (returns 1-byte failure code in out on error).
-  (def- emit-scalar ((v JVal) (out !strbuf)) -> !strbuf
+  ;; Emits a scalar JVal directly into out (param 0 -> proven-writable __pwf; returns 1-byte failure code in out on error).
+  (def- emit-scalar! ((out !strbuf) (v JVal)) -> !strbuf
     (match v
       ((JNull) (strbuf-push-u32! out 1819047278))
       ((JBool b) (if b (strbuf-push-u32! out 1702195828) (strbuf-push-byte! (strbuf-push-u32! out 1936482662) 101)))
@@ -254,58 +234,94 @@
       ((JFloat x) (if (lex/f64-finite? x) (scan/strbuf-push-json-f64! x out) (text/emit-fail out 2)))
       ((JStr x) (text/emit-jstr x out))
       (_ out)))
-
-  ;; Strictly self-tail-recursive single-pass JSON emitter (O(1) Wasm32 stack even with --wasm-no-tail-call); streams scalar array elements and object members inline with zero EmVal allocation.
-  (def- emit-json-loop ((stk (list EmWork)) (axs (vec JVal)) (ai i64) (an i64) (ad i64) (aesh JShape) (out !strbuf)) -> !strbuf
+  ;; Emits one JSON object member key ("k": or ,"k":) into out with out at param 0 (0 PWF kills).
+  (def- emit-obj-key! ((out !strbuf) (k str) (first bool) (plain bool)) -> !strbuf
+    (if plain
+      (strbuf-push-u16! (strbuf-push-str! (if first (strbuf-push-byte! out 34) (strbuf-push-u16! out 8748)) k) 14882)
+      (let (((oq !strbuf) (text/emit-jstr k (if first out (strbuf-push-byte! out 44)))))
+        (if (fx= (strbuf-len oq) 1) oq (strbuf-push-byte! oq 58)))))
+  ;; Emits one object member key + scalar value into out (param 0 -> 0 PWF kills).
+  (def- emit-obj-scalar! ((out !strbuf) (k str) (val JVal) (first bool) (plain bool)) -> !strbuf
+    (let (((o1 !strbuf) (emit-obj-key! out k first plain)))
+      (if (and (not plain) (fx= (strbuf-len o1) 1)) o1 (emit-scalar! o1 val))))
+  ;; Looks up the sibling JShape for the current container child from the top EmArrEnd / EmObjEnd marker on stk.
+  (def- stk-arr-esh ((stk (list EmWork))) -> JShape
+    (if (null stk) (ShNone) (match (car stk) ((EmArrEnd esh) esh) (_ (ShNone)))))
+  (def- stk-obj-kid ((stk (list EmWork)) (k str) (def-off bool)) -> JShape
+    (cond (def-off (ShOff)) ((null stk) (ShNone))
+          (t (match (car stk)
+               ((EmObjEnd km) (if (null km) (ShNone) (let (((s (? JShape)) (get km k))) (if (null s) (ShNone) s))))
+               (_ (ShNone))))))
+  ;; Prepares (values ks meta kmap) for entering a non-empty JObj with optional sibling shape hint (zero empty-map alloc).
+  (def- enter-obj-shape ((m (map str JVal)) (depth i64) (shape JShape)) -> (values (list str) i64 (? (map str JShape)))
+    (let ((d1 (fx+ depth 1)))
+      (match shape
+        ((ShObj kl pl ks kmap)
+         (if (fx= (len m) kl)
+           (values ks (fx- -1 (fxor (fxshl d1 3) (fxor (if pl 2 0) 1))) kmap)
+           (let ((ks2 (map-keys m))) (values ks2 (fx- -1 (fxor (fxshl d1 3) (fxor (if (text/plain-keys? ks2) 2 0) 1))) nil))))
+        ((ShOff) (let ((ks2 (map-keys m))) (values ks2 (fx- -1 (fxor (fxshl d1 3) (fxor (if (text/plain-keys? ks2) 2 0) 5))) nil)))
+        (_ (let ((ks2 (map-keys m))) (values ks2 (fx- -1 (fxor (fxshl d1 3) (fxor (if (text/plain-keys? ks2) 2 0) 1))) nil))))))
+  ;; Computes sibling array element shape once per multi-element array.
+  (def- arr-elem-shape ((xs (vec JVal)) (n i64) (d1 i64) (shape JShape)) -> JShape
+    (match shape ((ShArr e) e) ((ShOff) (ShOff))
+      (_ (if (fx< n 2) (ShNone) (bind ((e JShape) (_r i64)) (jshape-of (at xs 0) d1 8 (if (fx< n 32) (fx* 8 n) 256)) e)))))
+  ;; Strictly self-tail-recursive 6-param single-pass JSON emitter (O(1) Wasm32 stack, out !strbuf at param 0):
+  ;; meta > 0: active array ((an<<34)|(ai<<8)|ad); meta < 0: active object (-1-((d<<3)|(def-off<<2)|(plain<<1)|first)); meta == 0: pop stk.
+  (def- emit-json-loop ((out !strbuf) (stk (list EmWork)) (xs (vec JVal)) (m (map str JVal)) (ks (list str)) (meta i64)) -> !strbuf
     (cond
       ((fx> (strbuf-len out) 67108864) (text/emit-fail out 5))
-      ((fx< ai an)
-       (let* ((el (at axs ai)) ((o1 !strbuf) (if (fx= ai 0) out (strbuf-push-byte! out 44))))
+      ((fx> meta 0)
+       (let* ((ai (fxand (fxshr meta 8) 67108863)) (an (fxshr meta 34)) (ad (fxand meta 255)) (el (at xs ai))
+              (nx (if (fx< (fx+ ai 1) an) (fx+ meta 256) 0))
+              ((o1 !strbuf) (if (fx= ai 0) out (strbuf-push-byte! out 44))))
          (if (match el ((JArr _) t) ((JObj _) t) (_ nil))
-           (emit-json-loop (cons (EmVal el ad aesh) (if (fx< (fx+ ai 1) an) (cons (EmArr axs (fx+ ai 1) an ad aesh) stk) stk)) axs 0 0 0 aesh o1)
-           (let (((o2 !strbuf) (emit-scalar el o1))) (if (fx= (strbuf-len o2) 1) o2 (emit-json-loop stk axs (fx+ ai 1) an ad aesh o2))))))
+           (emit-json-loop o1 (cons (EmVal el ad (stk-arr-esh stk)) (if (fx< (fx+ ai 1) an) (cons (EmArr xs (fx+ ai 1) an ad) stk) stk)) xs m nil 0)
+           (let (((o2 !strbuf) (emit-scalar! o1 el)))
+             (if (fx= (strbuf-len o2) 1) o2 (emit-json-loop o2 stk xs m nil nx))))))
+      ((fx< meta 0)
+       (if (null ks)
+         (emit-json-loop out stk xs m nil 0)
+         (let* ((k (car ks)) (rks (cdr ks)) ((val (? JVal)) (get m k)))
+           (if (null val)
+             (text/emit-fail out 6)
+             (let* ((u (fx- -1 meta)) (first (fx= (fxand u 1) 1)) (plain (fx= (fxand u 2) 2))
+                    (def-off (fx= (fxand u 4) 4)) (d (fxshr u 3)) (mnext (fx- -1 (fxand u -2))))
+               (if (match val ((JArr _) t) ((JObj _) t) (_ nil))
+                 (let (((o1 !strbuf) (emit-obj-key! out k first plain))
+                       (ksh (stk-obj-kid stk k def-off)))
+                   (if (and (not plain) (fx= (strbuf-len o1) 1)) o1
+                     (emit-json-loop o1
+                                     (cons (EmVal val d ksh) (if (pairp rks) (cons (EmObj m rks mnext) stk) stk))
+                                     xs m nil 0)))
+                 (let (((o2 !strbuf) (emit-obj-scalar! out k val first plain)))
+                   (if (fx= (strbuf-len o2) 1) o2
+                     (emit-json-loop o2 stk xs m rks (if (pairp rks) mnext 0))))))))))
       ((null stk) out)
       (t
        (let ((rest (cdr stk)))
          (match (car stk)
-           ((EmClose b) (emit-json-loop rest axs 0 0 0 aesh (strbuf-push-byte! out b)))
-           ((EmArr xs i n d esh) (emit-json-loop rest xs i n d esh out))
-           ((EmObj m ks kids first plain hinted d def-sh)
-             (if (null ks)
-               (emit-json-loop rest axs 0 0 0 aesh out)
-               (let* ((k (car ks))
-                      ((val (? JVal)) (get m k)))
-                 (if (null val)
-                   (text/emit-fail out 6)
-                   (let* (((o1 !strbuf) (cond (plain (if first (strbuf-push-byte! out 34) (strbuf-push-u16! out 8748)))
-                                              (first out) (t (strbuf-push-byte! out 44))))
-                          ((o2 !strbuf) (if plain (strbuf-push-u16! (strbuf-push-str! o1 k) 14882)
-                                          (let (((oq !strbuf) (text/emit-jstr k o1))) (if (fx= (strbuf-len oq) 1) oq (strbuf-push-byte! oq 58))))))
-                     (cond
-                       ((and (not plain) (fx= (strbuf-len o2) 1)) o2)
-                       ((match val ((JArr _) t) ((JObj _) t) (_ nil))
-                        (emit-json-loop (cons (EmVal val d (if (and hinted (pairp kids)) (car kids) def-sh))
-                                              (if (pairp (cdr ks)) (cons (EmObj m (cdr ks) (if (pairp kids) (cdr kids) nil) nil plain hinted d def-sh) rest) rest))
-                                        axs 0 0 0 aesh o2))
-                       (t
-                        (let (((o3 !strbuf) (emit-scalar val o2)))
-                          (if (fx= (strbuf-len o3) 1) o3
-                            (emit-json-loop (if (pairp (cdr ks)) (cons (EmObj m (cdr ks) (if (pairp kids) (cdr kids) nil) nil plain hinted d def-sh) rest) rest)
-                                            axs 0 0 0 aesh o3))))))))))
+           ((EmArrEnd _) (emit-json-loop (strbuf-push-byte! out 93) rest xs m nil 0))
+           ((EmObjEnd _) (emit-json-loop (strbuf-push-byte! out 125) rest xs m nil 0))
+           ((EmArr xs1 i1 n1 d1) (emit-json-loop out rest xs1 m nil (fxor (fxshl n1 34) (fxor (fxshl i1 8) d1))))
+           ((EmObj m1 ks1 mt1) (emit-json-loop out rest xs m1 ks1 mt1))
            ((EmVal v depth shape)
             (match v
-              ((JArr xs)
+              ((JArr xs1)
+               (let ((n1 (len xs1)))
+                 (cond ((fx>= depth 128) (text/emit-fail out 1))
+                       ((fx> n1 33554432) (text/emit-fail out 5))
+                       ((fx= n1 0) (emit-json-loop (strbuf-push-u16! out 23899) rest xs m nil 0))
+                       (t (let ((esh (arr-elem-shape xs1 n1 (fx+ depth 1) shape)))
+                            (emit-json-loop (strbuf-push-byte! out 91) (cons (EmArrEnd esh) rest) xs1 m nil
+                                            (fxor (fxshl n1 34) (fx+ depth 1))))))))
+              ((JObj m1)
                (cond ((fx>= depth 128) (text/emit-fail out 1))
-                     ((fx= (len xs) 0) (emit-json-loop rest axs 0 0 0 aesh (strbuf-push-u16! out 23899)))
-                     (t (let ((esh (match shape ((ShArr e) e) ((ShOff) (ShOff))
-                                     (_ (if (fx< (len xs) 2) (ShNone) (bind ((e JShape) (_r i64)) (jshape-of (at xs 0) (fx+ depth 1) 8 (if (fx< (len xs) 32) (fx* 8 (len xs)) 256)) e))))))
-                          (emit-json-loop (cons (EmClose 93) rest) xs 0 (len xs) (fx+ depth 1) esh (strbuf-push-byte! out 91))))))
-              ((JObj m)
-               (cond ((fx>= depth 128) (text/emit-fail out 1))
-                     ((fx= (len m) 0) (emit-json-loop rest axs 0 0 0 aesh (strbuf-push-u16! out 32123)))
-                     (t (emit-json-loop (emit-obj-work m depth shape rest) axs 0 0 0 aesh (strbuf-push-byte! out 123)))))
-              (_ (let (((o1 !strbuf) (emit-scalar v out)))
-                   (if (and (fx= (strbuf-len o1) 1) (pairp rest)) o1 (emit-json-loop rest axs 0 0 0 aesh o1)))))))))))
+                     ((fx= (len m1) 0) (emit-json-loop (strbuf-push-u16! out 32123) rest xs m nil 0))
+                     (t (bind ((ks1 (list str)) (mt1 i64) (km1 (? (map str JShape)))) (enter-obj-shape m1 depth shape)
+                          (emit-json-loop (strbuf-push-byte! out 123) (cons (EmObjEnd km1) rest) xs m1 ks1 mt1)))))
+              (_ (let (((o1 !strbuf) (emit-scalar! out v)))
+                   (if (and (fx= (strbuf-len o1) 1) (pairp rest)) o1 (emit-json-loop o1 rest xs m nil 0)))))))))))
   ;; ---- Equality and ordering ----
   ;; Compares by RFC 6902 / RFC 9535 equality (1 equals 1.0) using an explicit heap worklist.
   (def jval-equal? ((a JVal) (b JVal)) -> bool (eq-values? a b nil))
@@ -528,29 +544,23 @@
   ;; Default patch caps: 500,000 inserted nodes, nesting 128 (the json limit) and 10,000,000 steps.
   (def default-jpatch-opts () -> JPatchOpts
     (make-jpatchopts 500000 128 10000000))
-
   ;; Builds patch caps from exact integers of any size, clamped to [0, 10,000,000] nodes, [0, 1,000,000] levels and [0, 10^9] steps; Err when an argument is not an integer.
   (def (jpatch-opts a b c) ((max-nodes a) (max-depth b) (max-steps c)) -> (res/Result JPatchOpts str)
     (if (and (numberp max-nodes) (numberp max-depth) (numberp max-steps))
       (res/Ok (make-jpatchopts (lex/clamp-opt max-nodes 10000000) (lex/clamp-opt max-depth 1000000) (lex/clamp-opt max-steps 1000000000)))
       (res/Err "jsonpath: patch limits must be integers")))
-
   ;; A counted value: its logical size and container depth, kept so repeated copies of one subtree are not recounted.
   (struct Sized (val JVal) (size i64) (depth i64))
-
   ;; Patch progress: caps, inserted-node budget and steps left, and the most recent counted values.
   (struct PState (opts JPatchOpts) (nodes i64) (steps i64) (cache (list Sized)))
-
   ;; Applies operations in order to persistent copies of doc under the default caps (see jpatch-apply-opts).
   (def jpatch-apply ((doc JVal) (ops (list JPatchOp))) -> (res/Result JVal str)
     (jpatch-apply-opts doc ops (default-jpatch-opts)))
-
   ;; Applies operations in order to persistent copies of doc. The first operation that fails (missing target, bad index, failed test, a move into its own child, a passed cap) returns Err naming it, and doc itself is never modified.
   (def jpatch-apply-opts ((doc JVal) (ops (list JPatchOp)) (opts JPatchOpts)) -> (res/Result JVal str)
     (let ((o (make-jpatchopts (lex/clamp-opt (jpatchopts-max-nodes opts) 10000000) (lex/clamp-opt (jpatchopts-max-depth opts) 1000000)
                               (lex/clamp-opt (jpatchopts-max-steps opts) 1000000000))))
       (apply-ops doc ops 0 (make-pstate o (jpatchopts-max-nodes o) (jpatchopts-max-steps o) nil))))
-
   ;; Applies ops, numbering them from i for error messages.
   (def- apply-ops ((doc JVal) (ops (list JPatchOp)) (i i64) (st PState)) -> (res/Result JVal str)
     (if (null ops)
@@ -558,21 +568,17 @@
       (match (apply-op doc (car ops) st)
         ((res/Err e) (res/Err (cat "jsonpath: patch op " (str i) " (" (op-name (car ops)) "): " e)))
         ((res/Ok r) (apply-ops (car r) (cdr ops) (fx+ i 1) (cdr r))))))
-
   ;; Tokenizes a pointer member of an operation for application.
   (def- op-toks ((name str) (p str)) -> (res/Result (list str) str)
     (match (text/ptr-toks p)
       ((res/Err e) (res/Err (cat name " pointer " e)))
       ((res/Ok ts) (res/Ok ts))))
-
   ;; Error text for an exhausted patch step budget.
   (def- psteps-msg ((st PState)) -> str
     (cat "patch exceeds max-steps (" (str (jpatchopts-max-steps (pstate-opts st))) ")"))
-
   ;; Charges k steps, or Err once the budget is gone.
   (def- charge ((st PState) (k i64)) -> (res/Result PState str)
     (if (fx> k (pstate-steps st)) (res/Err (psteps-msg st)) (res/Ok (pstate-with-steps st (fx- (pstate-steps st) k)))))
-
   ;; Applies one operation, returning the new document and state.
   (def- apply-op ((doc JVal) (op JPatchOp) (st PState)) -> (res/Result (pair JVal PState) str)
     (match op
@@ -606,7 +612,6 @@
              (match (walk-op doc fts st)
                ((res/Err e) (res/Err (cat "from: " e)))
                ((res/Ok r) (insert-op doc pts 0 (car r) (cdr r)))))))))))
-
   ;; Resolves toks for reading, charging one step per token.
   (def- walk-op ((doc JVal) (toks (list str)) (st PState)) -> (res/Result (pair JVal PState) str)
     (match (charge st (fx+ 1 (len toks)))
@@ -615,19 +620,16 @@
        (match (ptr-walk doc toks)
          ((res/Err e) (res/Err e))
          ((res/Ok v) (res/Ok (cons v s1)))))))
-
   ;; Inserts v at toks (mode 0 add, 2 replace) after charging its logical size against the node budget and checking its nesting against max-depth.
   (def- insert-op ((doc JVal) (toks (list str)) (mode i64) (v JVal) (st PState)) -> (res/Result (pair JVal PState) str)
     (match (size-check v (len toks) t st)
       ((res/Err e) (res/Err e))
       ((res/Ok s1) (edit-op doc toks mode v s1))))
-
   ;; Applies a pointer edit, charging its cost (tokens plus copied array elements).
   (def- edit-op ((doc JVal) (toks (list str)) (mode i64) (v JVal) (st PState)) -> (res/Result (pair JVal PState) str)
     (match (ptr-update doc toks mode v)
       ((res/Err e) (res/Err e))
       ((res/Ok r) (match (charge st (cdr r)) ((res/Err e) (res/Err e)) ((res/Ok s1) (res/Ok (cons (car r) s1)))))))
-
   ;; Counts v (bounded, fast-pathing scalars and reusing cached container sizes) and checks depth/node/step budgets.
   (def- size-check ((v JVal) (d i64) (grow bool) (st PState)) -> (res/Result PState str)
     (let* ((o (pstate-opts st)) (droom (fx- (jpatchopts-max-depth o) d))
@@ -651,24 +653,20 @@
              (t
               (let ((cache (cons (make-sized v size depth) (text/take-n (pstate-cache st) 15))))
                 (res/Ok (make-pstate o (if grow (fx- (pstate-nodes st) size) (pstate-nodes st)) (fx- (pstate-steps st) visited) cache))))))))))
-
   ;; Cached entry for the very value x (pointer identity), or nil.
   (def- cache-find ((xs (list Sized)) (x JVal)) -> (? Sized)
     (cond
       ((null xs) nil)
       ((eq (sized-val (car xs)) x) (car xs))
       (t (cache-find (cdr xs) x))))
-
   ;; Pushes only container elements of xs[i..n) at level d1 onto work, counting scalar elements in sc.
   (def- count-arr-kids ((xs (vec JVal)) (i i64) (n i64) (d1 i64) (work (list (pair JVal i64))) (sc i64)) -> (values (list (pair JVal i64)) i64)
     (if (fx>= i n) (values work sc)
       (let ((e (at xs i)))
         (if (jval-container? e) (count-arr-kids xs (fx+ i 1) n d1 (cons (cons e d1) work) sc) (count-arr-kids xs (fx+ i 1) n d1 work (fx+ sc 1))))))
-
   ;; Prepends kids onto rest while counting len(kids) in strictly O(len(kids)) time without touching rest.
   (def- prepend-count ((kids (list (pair JVal i64))) (rest (list (pair JVal i64))) (cnt i64)) -> (values (list (pair JVal i64)) i64)
     (if (null kids) (values rest cnt) (prepend-count (cdr kids) (cons (car kids) rest) (fx+ cnt 1))))
-
   ;; Counts logical nodes of pending (value . level) items: (values size depth visited), size -1 past room and depth -1 past droom.
   ;; Counts scalar children of arrays and objects inline in strictly O(n) per container (never calls length on rest).
   (def- count-val ((work (list (pair JVal i64))) (cache (list Sized)) (size i64) (depth i64) (visited i64) (room i64)
@@ -705,7 +703,6 @@
                            (let ((sc (fx- n ck)))
                              (count-val w2 cache (fx+ (fx+ size 1) sc) (if (fx> depth d1) depth d1) (fx+ vis sc) room droom)))))))))
              (_ (count-val rest cache (fx+ size 1) depth vis room droom))))))))
-
   ;; Moves the value at fts to pts (a no-op when they are equal; Err when fts is a proper prefix of pts), checking the moved value's nesting at its new place.
   (def- move-op ((doc JVal) (fts (list str)) (pts (list str)) (st PState)) -> (res/Result (pair JVal PState) str)
     (match (walk-op doc fts st)
@@ -721,7 +718,6 @@
              (match (edit-op doc fts 1 (JNull) s1)
                ((res/Err e) (res/Err e))
                ((res/Ok r2) (edit-op (car r2) pts 0 (car r) (cdr r2)))))))))))
-
   ;; Applies mode 0 (add), 1 (remove) or 2 (replace) at the location named by toks, rebuilding only the containers on
   ;; the path; returns the new document and its cost (one step per token plus every array element copied). The root
   ;; can be replaced (add or replace) but not removed.
@@ -729,7 +725,6 @@
     (if (null toks)
       (if (fx= mode 1) (res/Err "cannot remove the document root") (res/Ok (cons val 1)))
       (descend doc toks nil 1 mode val)))
-
   ;; Walks to the parent of the last token pushing frames and costs, edits that parent, then rebuilds outward.
   (def- descend ((v JVal) (toks (list str)) (frames (list Frame)) (cost i64) (mode i64) (val JVal)) -> (res/Result (pair JVal i64) str)
     (let ((tok (car toks)))
@@ -749,13 +744,11 @@
                (res/Err (text/index-msg tok i))
                (descend (at xs i) (cdr toks) (cons (FArr xs i) frames) (fx+ cost (fx+ 1 (len xs))) mode val))))
           (_ (res/Err (cat "token " (text/qtok tok) " applied to a value that is not an object or array")))))))
-
   ;; Cost of editing container v: its length for arrays (copied), one step otherwise.
   (def- leaf-cost ((v JVal)) -> i64
     (match v
       ((JArr xs) (fx+ 1 (len xs)))
       (_ 1)))
-
   ;; Rebuilds containers from the innermost frame outward, placing child at each recorded position.
   (def- rebuild ((frames (list Frame)) (child JVal)) -> JVal
     (if (null frames)
@@ -764,7 +757,6 @@
                (match (car frames)
                  ((FObj m k) (JObj (put m k child)))
                  ((FArr xs i) (JArr (put xs i child)))))))
-
   ;; Edits container v at its last token: add inserts or sets, remove deletes, replace overwrites an existing value.
   (def- edit-leaf ((v JVal) (tok str) (mode i64) (val JVal)) -> (res/Result JVal str)
     (match v
@@ -825,7 +817,6 @@
   ;; Id tree of v built from level 0 into tab, for jsonpath_diff (an IdLeaf -1 past 1024 nested containers).
   (def- diff-tree ((v JVal) (tab diff/Intern)) -> (pair diff/IdT diff/Intern)
     (bind ((it diff/IdT) (_id i64) (t2 diff/Intern)) (intern-loop t v (diff/IdLeaf 0) 0 tab 0 nil t nil) (cons it t2)))
-
   ;; Builds a KHint from the first element of an array when it is a moderate-sized JObj.
   (def- arr-khint ((xs (vec JVal)) (tab diff/Intern)) -> (values (? diff/KHint) diff/Intern)
     (if (fx< (len xs) 2) (values nil tab)
@@ -837,13 +828,11 @@
                (bind ((kids (list i64)) (t1 diff/Intern)) (diff/intern-key-ids ks tab nil)
                  (values (diff/make-khint kl ks kids) t1))))))
         (_ (values nil tab)))))
-
   ;; Continuation frame for iterative hash-consing (O(1) Wasm32 call stack up to depth 1024).
   (data IntK
     (IkArr (xs (vec JVal)) (i i64) (n i64) (depth i64) (eh (? diff/KHint)) (ids (list i64)) (kids (list diff/IdT)) (cnt i64))
     (IkObj (m (map str JVal)) (ks (list str)) (kids-id (list i64)) (depth i64) (cur-k str) (cur-kid i64)
            (pairs (list (pair i64 i64))) (kmap (map str diff/IdT))))
-
   ;; Self-tail-recursive interning state machine (O(1) Wasm32 stack): entering visits v, else resumes ks.
   (def- intern-loop ((entering bool) (v JVal) (it diff/IdT) (id i64) (tab diff/Intern) (depth i64) (kh (? diff/KHint))
                      (tree? bool) (ks (list IntK))) -> (values diff/IdT i64 diff/Intern)
@@ -909,7 +898,6 @@
                 (let ((key (diff/fmt-obj-key (reverse pairs1) (strbuf-push-byte! (strbuf-new (fx+ (fx* (len m) 8) 8)) 123))))
                   (bind ((oid i64) (t2 diff/Intern)) (diff/intern-key key tab)
                     (intern-loop nil v (if tree? (diff/IdObj oid kmap1) (diff/IdLeaf oid)) oid t2 d nil tree? rest)))))))))))
-
   ;; Patch operations of the reversed diff operations ds, in order, in front of acc.
   (def- patch-ops ((ds (list (diff/DOp JVal))) (acc (list JPatchOp))) -> (list JPatchOp)
     (if (null ds) acc
@@ -950,12 +938,10 @@
       (ast/SelFilter e)))
   ;; Parses a whole RFC 9535 query using the shared jsonpath_parse module.
   (def- parse-root ((s str) (n i64) (md i64)) -> (lex/Pr (ast/JpQuery JVal)) (jparse/parse-root (jval-codec) fold-filter s n md))
-
   ;; RFC 9535 evaluator
   ;; Nodelist builders return (values acc cnt steps): the reversed output, its length and the steps used, with cnt < 0
   ;; carrying an error code instead (-1 max-steps, -2 max-nodes, -3 max-depth). Logical and value results return
   ;; (values result steps) with negative steps carrying the same codes.
-
   ;; Node of a nodelist: its value, its reversed path steps (empty unless paths are tracked) and its depth.
   (struct JpNode (val JVal) (path (list JStep)) (depth i64))
   ;; Evaluation context: the root value, the sanitized step, nodelist and depth caps, and whether paths are tracked.
@@ -1011,31 +997,49 @@
       acc
       (let ((nd (car nodes)))
         (rev-node-paths (cdr nodes) (cons (cons (text/path-join (reverse (jpnode-path nd))) (jpnode-val nd)) acc)))))
-  ;; Evaluates query q from the root ($) or from cur (@) in O(1) call stack; top-level returns reversed nodelist.
-  (def- eval-query ((q (ast/JpQuery JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values (list JpNode) i64 i64)
-    (bind ((acc (list JpNode)) (cnt i64) (_b bool) (s2 i64)) (jp-run (ETQuery q cur) nil cx steps)
-      (values acc cnt s2)))
-  ;; Fast single-SelName child segment loop: precomputed key cost, inline emit (zero emit TLS spills).
-  (def- child-seg-name ((k str) (kcost i64) (nodes (list JpNode)) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
-                        -> (values (list JpNode) i64 i64)
+  ;; Evaluates query q from the root ($) or from cur (@) in O(1) call stack; top-level returns reversed nodelist or raw SelItems.
+  (def- eval-query ((q (ast/JpQuery JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values (list JpNode) (list SelItem) i64 i64)
+    (bind ((acc (list JpNode)) (its (list SelItem)) (cnt i64) (_b bool) (s2 i64)) (jp-run (ETQuery q cur) nil cx steps)
+      (values acc its cnt s2)))
+  ;; Flattened context bundle for single-SelName loops: mode 0=JpNode(no path), 1=JpNode(path), 2=raw JVal (final value segment, 0 JpNode alloc).
+  (type SelItem (or JpNode JVal))
+  (struct NameCtx (k str) (kcost i64) (lim i64) (mnodes i64) (mdepth i64) (mode i64))
+  ;; Reverses a SelItem list into JpNodes for intermediate segments (mode 0/1 invariant: every element is a JpNode).
+  (def- rev-sel-nodes ((xs (list SelItem)) (acc (list JpNode))) -> (list JpNode)
+    (if (null xs) acc (let ((x (car xs))) (if (jpnode-p x) (rev-sel-nodes (cdr xs) (cons x acc)) (error "jsonpath: unexpected JVal in node list")))))
+  ;; Reverses a SelItem list into raw JVals in one pass (final value segment, mode 2).
+  (def- rev-sel-vals ((xs (list SelItem)) (acc (list JVal))) -> (list JVal)
+    (if (null xs) acc (let ((x (car xs))) (rev-sel-vals (cdr xs) (cons (if (jpnode-p x) (jpnode-val x) x) acc)))))
+  ;; Sums normalized-path byte length over reversed SelItems (mode 1) without reversing or copying.
+  (def- sel-paths-bytes ((xs (list SelItem)) (acc i64) (cap i64)) -> i64
+    (if (or (null xs) (fx> acc cap)) acc
+      (let ((x (car xs))) (if (jpnode-p x) (sel-paths-bytes (cdr xs) (text/steps-bytes (jpnode-path x) (fx+ acc 1) cap) cap) (error "jsonpath: unexpected JVal in path list")))))
+  ;; Reverses a SelItem list (mode 1) directly into forward (normalized-path . value) pairs in one pass.
+  (def- rev-sel-paths ((xs (list SelItem)) (acc (list (pair str JVal)))) -> (list (pair str JVal))
+    (if (null xs) acc
+      (let ((x (car xs)))
+        (if (jpnode-p x) (rev-sel-paths (cdr xs) (cons (cons (text/path-join (reverse (jpnode-path x))) (jpnode-val x)) acc)) (error "jsonpath: unexpected JVal in path list")))))
+  ;; Fast single-SelName child segment loop (5 register params -> 0 TLS spills; flat NameCtx; 0 JpNode alloc on mode=2).
+  (def- child-seg-name ((nc NameCtx) (nodes (list JpNode)) (acc (list SelItem)) (cnt i64) (steps i64)) -> (values (list SelItem) i64 i64)
     (if (null nodes) (values acc cnt steps)
-      (let ((lim (ctx-max-steps cx)))
+      (let ((lim (namectx-lim nc)))
         (if (fx>= steps lim) (values acc -1 steps)
           (let ((nd (car nodes)) (s1 (fx+ steps 1)))
             (match (jpnode-val nd)
               ((JObj m)
-               (let ((s2 (fx+ s1 kcost)))
+               (let ((s2 (fx+ s1 (namectx-kcost nc))))
                  (if (fx> s2 lim) (values acc -1 s2)
-                   (let (((mv (? JVal)) (get m k)))
+                   (let* ((k (namectx-k nc)) ((mv (? JVal)) (get m k)))
                      (cond
-                       ((null mv) (child-seg-name k kcost (cdr nodes) acc cnt s2 cx))
-                       ((fx>= (jpnode-depth nd) (ctx-max-depth cx)) (values acc -3 s2))
-                       ((fx>= cnt (ctx-max-nodes cx)) (values acc -2 s2))
+                       ((null mv) (child-seg-name nc (cdr nodes) acc cnt s2))
+                       ((fx>= (jpnode-depth nd) (namectx-mdepth nc)) (values acc -3 s2))
+                       ((fx>= cnt (namectx-mnodes nc)) (values acc -2 s2))
                        ((fx>= s2 lim) (values acc -1 s2))
-                       (t (child-seg-name k kcost (cdr nodes)
-                            (cons (make-jpnode mv (child-path (jpnode-path nd) k cx) (fx+ (jpnode-depth nd) 1)) acc)
-                            (fx+ cnt 1) (fx+ s2 1) cx)))))))
-              (_ (child-seg-name k kcost (cdr nodes) acc cnt s1 cx))))))))
+                       (t (let ((md (namectx-mode nc)))
+                            (child-seg-name nc (cdr nodes)
+                              (cons (if (fx= md 2) mv (make-jpnode mv (if (fx= md 1) (cons k (jpnode-path nd)) nil) (fx+ (jpnode-depth nd) 1))) acc)
+                              (fx+ cnt 1) (fx+ s2 1)))))))))
+              (_ (child-seg-name nc (cdr nodes) acc cnt s1))))))))
   ;; Fast single-SelWild child segment loop: zero ETChild/ETSels trampoline for array and object wildcards.
   (def- child-seg-wild ((nodes (list JpNode)) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx)) -> (values (list JpNode) i64 i64)
     (cond
@@ -1069,128 +1073,141 @@
                            (cons (make-jpnode (at xs j) (child-path (jpnode-path nd) j cx) (fx+ (jpnode-depth nd) 1)) acc)
                            (fx+ cnt 1) (fx+ s1 1) cx)))))
              (_ (child-seg-index idx (cdr nodes) acc cnt s1 cx)))))))
-  ;; Sums key byte lengths + container count (saturated at 9) in ONE zero-alloc unboxed i64 map-fold:
-  ;; >= 0 means all children are scalars (acc = kb); < 0 means u = -1 - acc packs kb (bits 0..47) and min(nk, 9) (bits 48..51).
+  ;; Zero-alloc unboxed i64 HAMT scan: bits 0..47 = kb, bits 48..51 = min(nk, 9); < (1<<48) means all scalars (0 branches on scalar).
   (def- obj-scan-kids ((m (map str JVal))) -> i64
     (map-fold
       (lambda ((acc i64) (k str) (v JVal)) -> i64
-        (let ((ln (len k)))
+        (let ((a1 (fx+ acc (len k))))
           (if (match v ((JArr _) t) ((JObj _) t) (_ nil))
-            (cond ((fx>= acc 0) (fx- (fx- -1 (fx+ acc ln)) 281474976710656))
-                  ((fx> acc -2533274790395904) (fx- (fx- acc ln) 281474976710656))
-                  (t (fx- acc ln)))
-            (if (fx< acc 0) (fx- acc ln) (fx+ acc ln)))))
+            (if (fx< a1 2533274790395904) (fx+ a1 281474976710656) a1)
+            a1)))
       0 m))
-  ;; Collects only container (key . val) children of m without sorting scalar keys (inline match, zero closure).
+  ;; Collects only container (key . val) children of m without allocating on scalars (inline match, zero closure).
   (def- obj-container-kids ((m (map str JVal))) -> (list (pair str JVal))
     (map-fold (lambda ((acc (list (pair str JVal))) (k str) (v JVal)) -> (list (pair str JVal))
                 (if (match v ((JArr _) t) ((JObj _) t) (_ nil)) (cons (cons k v) acc) acc))
               nil m))
-  ;; Inline 3-element bytewise sort of container (key . val) pairs (returns raw-ps untouched if already sorted).
+  ;; Fast bytewise <= for container member keys (first-byte fast path skips cross-module text/str-cmp).
+  (def- kv-le? ((a str) (b str)) -> bool
+    (let ((la (len a)) (lb (len b)))
+      (cond ((fx= la 0) t) ((fx= lb 0) nil)
+            ((fx< (byte a 0) (byte b 0)) t) ((fx> (byte a 0) (byte b 0)) nil)
+            (t (fx<= (text/str-cmp a b) 0)))))
+  ;; Inline 3-element bytewise sort of container (key . val) pairs (returns raw untouched if already sorted).
   (def- sort3-kv ((raw (list (pair str JVal))) (p0 (pair str JVal)) (p1 (pair str JVal)) (p2 (pair str JVal))) -> (list (pair str JVal))
     (cond
-      ((fx<= (text/str-cmp (car p0) (car p1)) 0)
-       (cond ((fx<= (text/str-cmp (car p1) (car p2)) 0) raw)
-             ((fx<= (text/str-cmp (car p0) (car p2)) 0) (list p0 p2 p1))
+      ((kv-le? (car p0) (car p1))
+       (cond ((kv-le? (car p1) (car p2)) raw)
+             ((kv-le? (car p0) (car p2)) (list p0 p2 p1))
              (t (list p2 p0 p1))))
-      ((fx<= (text/str-cmp (car p0) (car p2)) 0) (list p1 p0 p2))
-      ((fx<= (text/str-cmp (car p1) (car p2)) 0) (list p1 p2 p0))
+      ((kv-le? (car p0) (car p2)) (list p1 p0 p2))
+      ((kv-le? (car p1) (car p2)) (list p1 p2 p0))
       (t (list p2 p1 p0))))
   ;; Shared explicit worklist frame for iterative descendant traversal (O(1) Wasm32 call stack up to max-depth).
   (data DescF
     (DfArr (xs (vec JVal)) (i i64) (n i64) (path (list JStep)) (depth i64))
     (DfObj (m (map str JVal)) (ks (list str)) (path (list JStep)) (depth i64))
     (DfPairs (ps (list (pair str JVal))) (path (list JStep)) (depth i64)))
-  ;; Flattened context bundle for single-SelName descendant loops (eliminates per-node Ctx indirection & tag checks).
-  (struct NameCtx (k str) (kcost i64) (lim i64) (mnodes i64) (mdepth i64) (paths bool))
   ;; Flattened context bundle for zero-trampoline array filter loops (eliminates per-element FastFilt/Ctx indirection).
   (struct FiltCtx (stop-on bool) (ps (list (ast/FastPred JVal))) (lim i64) (mnodes i64) (mdepth i64) (paths bool))
-  ;; Walks starting nodes for single-SelName descendant traversal (zero alloc per array/object in both value and path modes).
-  (def- desc-seg-name ((nc NameCtx) (nodes (list JpNode)) (acc (list JpNode)) (cnt i64) (steps i64)) -> (values (list JpNode) i64 i64)
+  ;; Walks starting nodes for single-SelName descendant traversal (zero alloc per array/object; mode=2 skips JpNode alloc).
+  (def- desc-seg-name ((nc NameCtx) (nodes (list JpNode)) (acc (list SelItem)) (cnt i64) (steps i64)) -> (values (list SelItem) i64 i64)
     (if (null nodes) (values acc cnt steps)
       (let ((nd (car nodes)))
-        (bind ((s1 (list DescF)) (a1 (list JpNode)) (dc1 i64) (st1 i64)) (visit-name-step nc (jpnode-val nd) (jpnode-path nd) (fxor (jpnode-depth nd) (fxshl cnt 12)) acc steps)
-          (bind ((a2 (list JpNode)) (c2 i64) (s2 i64))
+        (bind ((s1 (list DescF)) (a1 (list SelItem)) (dc1 i64) (st1 i64)) (visit-name-step nc (jpnode-val nd) (jpnode-path nd) (fxor (jpnode-depth nd) (fxshl cnt 12)) acc steps)
+          (bind ((a2 (list SelItem)) (c2 i64) (s2 i64))
                 (cond ((fx< dc1 0) (values a1 dc1 st1)) ((null s1) (values a1 (fxshr dc1 12) st1)) (t (visit-name-pop nc s1 a1 (fxshr dc1 12) st1)))
             (if (fx< c2 0) (values a2 c2 s2) (desc-seg-name nc (cdr nodes) a2 c2 s2)))))))
-  ;; Processes one node for single-SelName descendant traversal (6 register args, 0 TLS spills, flat NameCtx fields, inline nk + sort3).
-  (def- visit-name-step ((nc NameCtx) (v JVal) (path (list JStep)) (dc i64) (acc (list JpNode)) (steps i64)) -> (values (list DescF) (list JpNode) i64 i64)
+  ;; Processes one unboxed JObj map for single-SelName descendant traversal (6 register args, 0 TLS spills, branchless obj-scan-kids).
+  (def- visit-name-obj ((nc NameCtx) (m (map str JVal)) (path (list JStep)) (dc i64) (acc (list SelItem)) (steps i64)) -> (values (list DescF) (list SelItem) i64 i64)
     (let* ((lim (namectx-lim nc)) (s2 (fx+ steps 2)))
       (if (fx> s2 lim) (values nil acc -1 (if (fx>= steps lim) steps (fx+ steps 1)))
-        (let ((depth (fxand dc 4095)))
-          (match v
-            ((JObj m)
-             (let* ((k (namectx-k nc)) (s3 (fx+ s2 (namectx-kcost nc))))
-               (if (fx> s3 lim) (values nil acc -1 s3)
-                 (let ((mlen (len m)))
-                   (cond
-                     ((fx= mlen 0) (values nil acc dc s3))
-                     ((fx>= depth (namectx-mdepth nc)) (values nil acc -3 s3))
-                     (t (let (((mv (? JVal)) (get m k)))
-                          (cond
-                            ((and (not (null mv)) (fx>= (fxshr dc 12) (namectx-mnodes nc))) (values nil acc -2 s3))
-                            ((and (not (null mv)) (fx>= s3 lim)) (values nil acc -1 s3))
-                            (t (let* ((a2 (if (null mv) acc (cons (make-jpnode mv (if (namectx-paths nc) (cons k path) nil) (fx+ depth 1)) acc)))
-                                      (dc2 (if (null mv) dc (fx+ dc 4096))) (s4 (if (null mv) s3 (fx+ s3 1)))
-                                      (sk (obj-scan-kids m)))
-                                 (if (fx>= sk 0)
-                                   (let* ((s5 (fx+ s4 (text/text-cost sk))) (s6 (fx+ s5 (fx* 2 mlen))))
-                                     (if (or (fx> s5 lim) (fx> s6 lim)) (values nil a2 -1 s5) (values nil a2 dc2 s6)))
-                                   (let* ((u (fx- -1 sk)) (kb (fxand u 281474976710655)) (nk (fxshr u 48))
-                                          (s5 (fx+ s4 (text/text-cost kb))))
-                                     (cond
-                                       ((fx> s5 lim) (values nil a2 -1 s5))
-                                       ((and (fx<= nk 8) (fx<= (fx+ s5 (fx* 2 mlen)) lim))
-                                        (let* ((raw-ps (obj-container-kids m))
-                                               (ps (cond ((fx<= nk 1) raw-ps)
-                                                         ((fx= nk 2) (let ((p0 (car raw-ps)) (p1 (car (cdr raw-ps))))
-                                                                       (if (fx<= (text/str-cmp (car p0) (car p1)) 0) raw-ps (list p1 p0))))
-                                                         ((fx= nk 3) (sort3-kv raw-ps (car raw-ps) (car (cdr raw-ps)) (car (cdr (cdr raw-ps)))))
-                                                         (t (text/sort-kv-pairs raw-ps nil))))
-                                               (s6 (fx+ s5 (fx* 2 (fx- mlen nk)))))
-                                          (if (fx< depth 12) (visit-pairs-loop nc ps path dc2 a2 s6) (values (list (DfPairs ps path depth)) a2 dc2 s6))))
-                                       (t (values (list (DfObj m (map-keys m) path depth)) a2 dc2 s5)))))))))))))))
-            ((JArr xs)
-             (let ((xn (len xs)))
-               (cond ((fx= xn 0) (values nil acc dc s2)) ((fx>= depth (namectx-mdepth nc)) (values nil acc -3 s2))
-                     ((not (fx< depth 12)) (values (list (DfArr xs 0 xn path depth)) acc dc s2))
-                     ((fx< xn 16777215) (visit-arr-loop nc xs path dc acc s2))
-                     (t (visit-arr-wide nc xs path 0 dc acc s2)))))
-            (_ (values nil acc dc s2)))))))
-  ;; Strictly self-tail-recursive shallow (depth < 12) object container-pair loop (6 register args, 0 TLS spills).
-  (def- visit-pairs-loop ((nc NameCtx) (ps (list (pair str JVal))) (path (list JStep)) (dc i64) (acc (list JpNode)) (steps i64)) -> (values (list DescF) (list JpNode) i64 i64)
+        (let* ((depth (fxand dc 4095)) (k (namectx-k nc)) (s3 (fx+ s2 (namectx-kcost nc))))
+          (if (fx> s3 lim) (values nil acc -1 s3)
+            (let ((mlen (len m)))
+              (cond
+                ((fx= mlen 0) (values nil acc dc s3))
+                ((fx>= depth (namectx-mdepth nc)) (values nil acc -3 s3))
+                (t (let (((mv (? JVal)) (get m k)))
+                     (cond
+                       ((and (not (null mv)) (fx>= (fxshr dc 12) (namectx-mnodes nc))) (values nil acc -2 s3))
+                       ((and (not (null mv)) (fx>= s3 lim)) (values nil acc -1 s3))
+                       (t (let* ((md (namectx-mode nc))
+                                 (a2 (if (null mv) acc (cons (if (fx= md 2) mv (make-jpnode mv (if (fx= md 1) (cons k path) nil) (fx+ depth 1))) acc)))
+                                 (dc2 (if (null mv) dc (fx+ dc 4096))) (s4 (if (null mv) s3 (fx+ s3 1)))
+                                 (sk (obj-scan-kids m)))
+                            (if (fx< sk 281474976710656)
+                              (let* ((s5 (fx+ s4 (text/text-cost sk))) (s6 (fx+ s5 (fx* 2 mlen))))
+                                (if (or (fx> s5 lim) (fx> s6 lim)) (values nil a2 -1 s5) (values nil a2 dc2 s6)))
+                              (let* ((kb (fxand sk 281474976710655)) (nk (fxshr sk 48))
+                                     (s5 (fx+ s4 (text/text-cost kb))))
+                                (cond
+                                  ((fx> s5 lim) (values nil a2 -1 s5))
+                                  ((and (fx<= nk 8) (fx<= (fx+ s5 (fx* 2 mlen)) lim))
+                                   (let* ((raw-ps (obj-container-kids m))
+                                          (ps (cond ((fx<= nk 1) raw-ps)
+                                                    ((fx= nk 2) (let ((p0 (car raw-ps)) (p1 (car (cdr raw-ps))))
+                                                                  (if (kv-le? (car p0) (car p1)) raw-ps (list p1 p0))))
+                                                    ((fx= nk 3) (sort3-kv raw-ps (car raw-ps) (car (cdr raw-ps)) (car (cdr (cdr raw-ps)))))
+                                                    (t (text/sort-kv-pairs raw-ps nil))))
+                                          (s6 (fx+ s5 (fx* 2 (fx- mlen nk)))))
+                                     (if (fx< depth 12) (visit-pairs-loop nc ps path dc2 a2 s6) (values (list (DfPairs ps path depth)) a2 dc2 s6))))
+                                  (t (values (list (DfObj m (map-keys m) path depth)) a2 dc2 s5)))))))))))))))))
+  ;; Processes one JVal node for single-SelName descendant traversal (dispatches directly to visit-name-obj / visit-arr-loop).
+  (def- visit-name-step ((nc NameCtx) (v JVal) (path (list JStep)) (dc i64) (acc (list SelItem)) (steps i64)) -> (values (list DescF) (list SelItem) i64 i64)
+    (match v
+      ((JObj m) (visit-name-obj nc m path dc acc steps))
+      ((JArr xs)
+       (let* ((lim (namectx-lim nc)) (s2 (fx+ steps 2)) (depth (fxand dc 4095)) (xn (len xs)))
+         (cond ((fx> s2 lim) (values nil acc -1 (if (fx>= steps lim) steps (fx+ steps 1))))
+               ((fx= xn 0) (values nil acc dc s2)) ((fx>= depth (namectx-mdepth nc)) (values nil acc -3 s2))
+               ((not (fx< depth 12)) (values (list (DfArr xs 0 xn path depth)) acc dc s2))
+               ((fx< xn 16777215) (visit-arr-loop nc xs path dc acc s2))
+               (t (visit-arr-wide nc xs path 0 dc acc s2)))))
+      (_ (let* ((lim (namectx-lim nc)) (s2 (fx+ steps 2)))
+           (if (fx> s2 lim) (values nil acc -1 (if (fx>= steps lim) steps (fx+ steps 1))) (values nil acc dc s2))))))
+  ;; Strictly self-tail-recursive shallow (depth < 12) object container-pair loop (6 register args; unboxes JObj directly).
+  (def- visit-pairs-loop ((nc NameCtx) (ps (list (pair str JVal))) (path (list JStep)) (dc i64) (acc (list SelItem)) (steps i64)) -> (values (list DescF) (list SelItem) i64 i64)
     (if (null ps) (values nil acc dc steps)
-      (let* ((kv (car ps)) (rps (cdr ps)))
-        (bind ((s1 (list DescF)) (a1 (list JpNode)) (dc1 i64) (st1 i64))
-              (visit-name-step nc (cdr kv) (if (namectx-paths nc) (cons (car kv) path) nil) (fx+ dc 1) acc steps)
+      (let* ((kv (car ps)) (rps (cdr ps)) (cp (if (fx= (namectx-mode nc) 1) (cons (car kv) path) nil)) (cv (cdr kv)))
+        (bind ((s1 (list DescF)) (a1 (list SelItem)) (dc1 i64) (st1 i64))
+              (match cv ((JObj m) (visit-name-obj nc m cp (fx+ dc 1) acc steps)) (_ (visit-name-step nc cv cp (fx+ dc 1) acc steps)))
           (if (fx< dc1 0) (values s1 a1 dc1 st1)
             (let ((dc2 (fx- dc1 1)))
               (if (null s1) (visit-pairs-loop nc rps path dc2 a1 st1)
                 (values (if (pairp rps) (append-stk s1 (list (DfPairs rps path (fxand dc2 4095)))) s1) a1 dc2 st1))))))))
   ;; Concatenates short deep-handoff worklist frames xs (len <= 12) onto tl without pulling rt_b_append.
   (def- append-stk ((xs (list DescF)) (tl (list DescF))) -> (list DescF) (if (null xs) tl (cons (car xs) (append-stk (cdr xs) tl))))
-  ;; @opt-hot Strictly self-tail-recursive 6-arg inner array loop (0 TLS spills: idc packs depth(0..11)|cnt(12..35)|i(36..59)).
-  (def- visit-arr-loop ((nc NameCtx) (xs (vec JVal)) (path (list JStep)) (idc i64) (acc (list JpNode)) (steps i64)) -> (values (list DescF) (list JpNode) i64 i64)
+  ;; @opt-hot Strictly self-tail-recursive 6-arg inner array loop (0 TLS spills: idc packs depth(0..11)|cnt(12..35)|i(36..59); unboxes JObj directly).
+  (def- visit-arr-loop ((nc NameCtx) (xs (vec JVal)) (path (list JStep)) (idc i64) (acc (list SelItem)) (steps i64)) -> (values (list DescF) (list SelItem) i64 i64)
     (let ((i (fxshr idc 36)) (n (len xs)))
       (if (fx>= i n) (values nil acc (fxand idc 68719476735) steps)
         (let ((cv (at xs i)))
-          (if (match cv ((JArr _) t) ((JObj _) t) (_ nil))
-            (bind ((s1 (list DescF)) (a1 (list JpNode)) (dc1 i64) (st1 i64))
-                  (visit-name-step nc cv (if (namectx-paths nc) (cons i path) nil) (fx+ (fxand idc 68719476735) 1) acc steps)
-              (if (fx< dc1 0) (values s1 a1 dc1 st1)
-                (let ((dc2 (fx- dc1 1)))
-                  (if (null s1) (visit-arr-loop nc xs path (fxor dc2 (fxshl (fx+ i 1) 36)) a1 st1)
-                    (values (if (fx< (fx+ i 1) n) (append-stk s1 (list (DfArr xs (fx+ i 1) n path (fxand dc2 4095)))) s1) a1 dc2 st1)))))
-            (let ((s2 (fx+ steps 2)))
-              (if (fx> s2 (namectx-lim nc)) (values nil acc -1 steps) (visit-arr-loop nc xs path (fx+ idc 68719476736) acc s2))))))))
+          (match cv
+            ((JObj m)
+             (bind ((s1 (list DescF)) (a1 (list SelItem)) (dc1 i64) (st1 i64))
+                   (visit-name-obj nc m (if (fx= (namectx-mode nc) 1) (cons i path) nil) (fx+ (fxand idc 68719476735) 1) acc steps)
+               (if (fx< dc1 0) (values s1 a1 dc1 st1)
+                 (let ((dc2 (fx- dc1 1)))
+                   (if (null s1) (visit-arr-loop nc xs path (fxor dc2 (fxshl (fx+ i 1) 36)) a1 st1)
+                     (values (if (fx< (fx+ i 1) n) (append-stk s1 (list (DfArr xs (fx+ i 1) n path (fxand dc2 4095)))) s1) a1 dc2 st1))))))
+            ((JArr _)
+             (bind ((s1 (list DescF)) (a1 (list SelItem)) (dc1 i64) (st1 i64))
+                   (visit-name-step nc cv (if (fx= (namectx-mode nc) 1) (cons i path) nil) (fx+ (fxand idc 68719476735) 1) acc steps)
+               (if (fx< dc1 0) (values s1 a1 dc1 st1)
+                 (let ((dc2 (fx- dc1 1)))
+                   (if (null s1) (visit-arr-loop nc xs path (fxor dc2 (fxshl (fx+ i 1) 36)) a1 st1)
+                     (values (if (fx< (fx+ i 1) n) (append-stk s1 (list (DfArr xs (fx+ i 1) n path (fxand dc2 4095)))) s1) a1 dc2 st1))))))
+            (_ (let ((s2 (fx+ steps 2)))
+                 (if (fx> s2 (namectx-lim nc)) (values nil acc -1 steps) (visit-arr-loop nc xs path (fx+ idc 68719476736) acc s2)))))))))
   ;; Unpacked zero-alloc self-tail-recursive array loop for giant arrays (len >= 16777215).
-  (def- visit-arr-wide ((nc NameCtx) (xs (vec JVal)) (path (list JStep)) (i i64) (dc i64) (acc (list JpNode)) (steps i64)) -> (values (list DescF) (list JpNode) i64 i64)
+  (def- visit-arr-wide ((nc NameCtx) (xs (vec JVal)) (path (list JStep)) (i i64) (dc i64) (acc (list SelItem)) (steps i64)) -> (values (list DescF) (list SelItem) i64 i64)
     (let ((n (len xs)))
       (if (fx>= i n) (values nil acc dc steps)
         (let ((cv (at xs i)))
           (if (match cv ((JArr _) t) ((JObj _) t) (_ nil))
-            (bind ((s1 (list DescF)) (a1 (list JpNode)) (dc1 i64) (st1 i64))
-                  (visit-name-step nc cv (if (namectx-paths nc) (cons i path) nil) (fx+ dc 1) acc steps)
+            (bind ((s1 (list DescF)) (a1 (list SelItem)) (dc1 i64) (st1 i64))
+                  (visit-name-step nc cv (if (fx= (namectx-mode nc) 1) (cons i path) nil) (fx+ dc 1) acc steps)
               (if (fx< dc1 0) (values s1 a1 dc1 st1)
                 (let ((dc2 (fx- dc1 1)))
                   (if (null s1) (visit-arr-wide nc xs path (fx+ i 1) dc2 a1 st1)
@@ -1198,12 +1215,12 @@
             (let ((s2 (fx+ steps 2)))
               (if (fx> s2 (namectx-lim nc)) (values nil acc -1 steps) (visit-arr-wide nc xs path (fx+ i 1) dc acc s2))))))))
   ;; Drains the single-SelName descendant worklist iteratively in exact pre-order (5 register args, strictly self-tail-recursive).
-  (def- visit-name-pop ((nc NameCtx) (stk (list DescF)) (acc (list JpNode)) (cnt i64) (steps i64)) -> (values (list JpNode) i64 i64)
+  (def- visit-name-pop ((nc NameCtx) (stk (list DescF)) (acc (list SelItem)) (cnt i64) (steps i64)) -> (values (list SelItem) i64 i64)
     (if (null stk) (values acc cnt steps)
-      (let ((rest (cdr stk)) (tracks (namectx-paths nc)))
+      (let ((rest (cdr stk)) (tracks (fx= (namectx-mode nc) 1)))
         (match (car stk)
           ((DfArr xs i n path depth)
-           (bind ((s1 (list DescF)) (a1 (list JpNode)) (dc1 i64) (st1 i64))
+           (bind ((s1 (list DescF)) (a1 (list SelItem)) (dc1 i64) (st1 i64))
                  (if (fx< n 16777215)
                    (visit-arr-loop nc xs path (fxor (fxor depth (fxshl cnt 12)) (fxshl i 36)) acc steps)
                    (visit-arr-wide nc xs path i (fxor depth (fxshl cnt 12)) acc steps))
@@ -1211,14 +1228,14 @@
           ((DfPairs ps path depth)
            (if (null ps) (visit-name-pop nc rest acc cnt steps)
              (let* ((kv (car ps)) (rps (cdr ps)) (stk1 (if (pairp rps) (cons (DfPairs rps path depth) rest) rest)))
-               (bind ((s1 (list DescF)) (a1 (list JpNode)) (dc1 i64) (st1 i64))
+               (bind ((s1 (list DescF)) (a1 (list SelItem)) (dc1 i64) (st1 i64))
                      (visit-name-step nc (cdr kv) (if tracks (cons (car kv) path) nil) (fxor (fx+ depth 1) (fxshl cnt 12)) acc steps)
                  (if (fx< dc1 0) (values a1 dc1 st1) (visit-name-pop nc (if (null s1) stk1 (append-stk s1 stk1)) a1 (fxshr dc1 12) st1))))))
           ((DfObj m keys path depth)
            (if (null keys) (visit-name-pop nc rest acc cnt steps)
              (let* ((mk (car keys)) (rk (cdr keys)) (cv (get m mk)) (stk1 (if (pairp rk) (cons (DfObj m rk path depth) rest) rest)))
                (if (jval-container? cv)
-                 (bind ((s1 (list DescF)) (a1 (list JpNode)) (dc1 i64) (st1 i64))
+                 (bind ((s1 (list DescF)) (a1 (list SelItem)) (dc1 i64) (st1 i64))
                        (visit-name-step nc cv (if tracks (cons mk path) nil) (fxor (fx+ depth 1) (fxshl cnt 12)) acc steps)
                    (if (fx< dc1 0) (values a1 dc1 st1) (visit-name-pop nc (if (null s1) stk1 (append-stk s1 stk1)) a1 (fxshr dc1 12) st1)))
                  (let ((s2 (fx+ steps 2))) (if (fx> s2 (namectx-lim nc)) (values acc -1 steps) (visit-name-pop nc stk1 acc cnt s2)))))))))))
@@ -1377,7 +1394,6 @@
          ((ast/SelWild) (text/text-cost (text/map-key-bytes m)))
          (_ 0)))
       (_ 0)))
-
   ;; Number of nodes a filter-free selector selects from v.
   (def- sel-count ((sel (ast/JpSel JVal)) (v JVal)) -> i64
     (match sel
@@ -1398,7 +1414,6 @@
          (_ 0)))
       ((ast/SelFilter _) 0)
       ((ast/SelNone) 0)))
-
   ;; Applies a child segment's selectors to each input node. Runs one non-filter selector once its dispatch step is paid (pure, non-recursive).
   (def- apply-nonfilter-sel ((sel (ast/JpSel JVal)) (v JVal) (path (list JStep)) (depth i64) (acc (list JpNode)) (cnt i64)
                              (steps i64) (cx Ctx)) -> (values (list JpNode) i64 i64)
@@ -1430,39 +1445,44 @@
          ((JArr xs) (slice-sel path depth xs st en sp acc cnt steps cx))
          (_ (values acc cnt steps))))
       (_ (values acc cnt steps))))
-
-  ;; @opt-hot Evaluates a precompiled conjunction/disjunction of @.k <op> lit predicates on a JObj map (5 register args, strictly self-tail-recursive).
-  (def- eval-fast-preds ((ps (list (ast/FastPred JVal))) (stop-on bool) (m (map str JVal)) (steps i64) (lim i64)) -> (values bool i64)
-    (if (null ps) (values (not stop-on) steps)
-      (bind ((b bool) (s1 i64)) (eval-cmp-pred (car ps) m steps lim)
-        (cond ((fx< s1 0) (values nil s1)) ((or (eq b stop-on) (null (cdr ps))) (values b s1))
-              (t (eval-fast-preds (cdr ps) stop-on m s1 lim))))))
-  ;; Evaluates a precompiled conjunction/disjunction on a non-JObj element (every @.k yields Nothing).
-  (def- eval-fast-preds-nonobj ((ps (list (ast/FastPred JVal))) (stop-on bool) (steps i64) (lim i64)) -> (values bool i64)
+  ;; @opt-hot Evaluates a precompiled conjunction/disjunction of @.k <op> lit predicates on a JObj map (single packed i64 return: (steps<<1)|bit, -1 on step err; 0 _rmv!).
+  (def- eval-fast-preds ((ps (list (ast/FastPred JVal))) (stop-on bool) (m (map str JVal)) (steps i64) (lim i64)) -> i64
+    (if (null ps) (fxor (fxshl steps 1) (if stop-on 0 1))
+      (let ((rv (eval-cmp-pred (car ps) m steps lim)))
+        (cond ((fx< rv 0) -1)
+              ((or (fx= (fxand rv 1) (if stop-on 1 0)) (null (cdr ps))) rv)
+              (t (eval-fast-preds (cdr ps) stop-on m (fxshr rv 1) lim))))))
+  ;; Evaluates a precompiled conjunction/disjunction on a non-JObj element (returns packed (steps<<1)|bit or -1).
+  (def- eval-fast-preds-nonobj ((ps (list (ast/FastPred JVal))) (stop-on bool) (steps i64) (lim i64)) -> i64
     (cond
-      ((null ps) (values (not stop-on) steps))
-      ((fx>= (fx+ steps 1) lim) (values nil -1))
-      (t (let ((b (fx= (ast/fastpred-op (car ps)) 1)) (s1 (fx+ steps 2)))
-           (if (or (eq b stop-on) (null (cdr ps))) (values b s1) (eval-fast-preds-nonobj (cdr ps) stop-on s1 lim))))))
-  ;; @opt-hot Zero-trampoline 6-arg array filter loop (0 TLS spills: idc packs depth(0..11)|cnt(12..35)|i(36..59); unboxes JObj once).
+      ((null ps) (fxor (fxshl steps 1) (if stop-on 0 1)))
+      ((fx>= (fx+ steps 1) lim) -1)
+      (t (let ((bit (if (fx= (ast/fastpred-op (car ps)) 1) 1 0)) (s1 (fx+ steps 2)))
+           (if (or (fx= bit (if stop-on 1 0)) (null (cdr ps))) (fxor (fxshl s1 1) bit)
+             (eval-fast-preds-nonobj (cdr ps) stop-on s1 lim))))))
+  ;; @opt-hot Zero-trampoline 6-arg array filter loop (0 TLS spills: idc packs depth(0..11)|cnt(12..35)|i(36..59); packed single-i64 pred eval).
   (def- filt-arr-fast ((fc FiltCtx) (xs (vec JVal)) (path (list JStep)) (idc i64) (acc (list JpNode)) (steps i64)) -> (values (list JpNode) i64 i64)
     (let ((i (fxshr idc 36)))
       (if (fx>= i (len xs)) (values acc (fxand (fxshr idc 12) 16777215) steps)
-        (let* ((el (at xs i)) (lim (filtctx-lim fc)) (ps (filtctx-ps fc)) (stop-on (filtctx-stop-on fc)))
-          (bind ((b bool) (s1 i64))
-                (match el ((JObj m) (eval-fast-preds ps stop-on m (fx+ steps 1) lim)) (_ (eval-fast-preds-nonobj ps stop-on (fx+ steps 1) lim)))
-            (cond ((fx< s1 0) (values acc -1 steps)) ((not b) (filt-arr-fast fc xs path (fx+ idc 68719476736) acc s1))
-                  ((fx>= (fxand (fxshr idc 12) 16777215) (filtctx-mnodes fc)) (values acc -2 s1)) ((fx>= s1 lim) (values acc -1 s1))
-                  (t (filt-arr-fast fc xs path (fx+ idc 68719480832) (cons (make-jpnode el (if (filtctx-paths fc) (cons i path) nil) (fx+ (fxand idc 4095) 1)) acc) (fx+ s1 1)))))))))
+        (let* ((el (at xs i)) (lim (filtctx-lim fc)) (ps (filtctx-ps fc)) (stop-on (filtctx-stop-on fc))
+               (rv (match el ((JObj m) (eval-fast-preds ps stop-on m (fx+ steps 1) lim))
+                     (_ (eval-fast-preds-nonobj ps stop-on (fx+ steps 1) lim)))))
+          (cond ((fx< rv 0) (values acc -1 steps))
+                ((fx= (fxand rv 1) 0) (filt-arr-fast fc xs path (fx+ idc 68719476736) acc (fxshr rv 1)))
+                ((fx>= (fxand (fxshr idc 12) 16777215) (filtctx-mnodes fc)) (values acc -2 (fxshr rv 1)))
+                ((fx>= (fxshr rv 1) lim) (values acc -1 (fxshr rv 1)))
+                (t (filt-arr-fast fc xs path (fx+ idc 68719480832) (cons (make-jpnode el (if (filtctx-paths fc) (cons i path) nil) (fx+ (fxand idc 4095) 1)) acc) (fx+ (fxshr rv 1) 1))))))))
   ;; Unpacked zero-alloc array filter loop for giant arrays (len >= 16777215).
   (def- filt-arr-wide ((fc FiltCtx) (xs (vec JVal)) (path (list JStep)) (i i64) (dc i64) (acc (list JpNode)) (steps i64)) -> (values (list JpNode) i64 i64)
     (if (fx>= i (len xs)) (values acc (fxshr dc 12) steps)
-      (let* ((el (at xs i)) (lim (filtctx-lim fc)) (ps (filtctx-ps fc)) (stop-on (filtctx-stop-on fc)))
-        (bind ((b bool) (s1 i64))
-              (match el ((JObj m) (eval-fast-preds ps stop-on m (fx+ steps 1) lim)) (_ (eval-fast-preds-nonobj ps stop-on (fx+ steps 1) lim)))
-          (cond ((fx< s1 0) (values acc -1 steps)) ((not b) (filt-arr-wide fc xs path (fx+ i 1) dc acc s1))
-                ((fx>= (fxshr dc 12) (filtctx-mnodes fc)) (values acc -2 s1)) ((fx>= s1 lim) (values acc -1 s1))
-                (t (filt-arr-wide fc xs path (fx+ i 1) (fx+ dc 4096) (cons (make-jpnode el (if (filtctx-paths fc) (cons i path) nil) (fx+ (fxand dc 4095) 1)) acc) (fx+ s1 1))))))))
+      (let* ((el (at xs i)) (lim (filtctx-lim fc)) (ps (filtctx-ps fc)) (stop-on (filtctx-stop-on fc))
+             (rv (match el ((JObj m) (eval-fast-preds ps stop-on m (fx+ steps 1) lim))
+                   (_ (eval-fast-preds-nonobj ps stop-on (fx+ steps 1) lim)))))
+        (cond ((fx< rv 0) (values acc -1 steps))
+              ((fx= (fxand rv 1) 0) (filt-arr-wide fc xs path (fx+ i 1) dc acc (fxshr rv 1)))
+              ((fx>= (fxshr dc 12) (filtctx-mnodes fc)) (values acc -2 (fxshr rv 1)))
+              ((fx>= (fxshr rv 1) lim) (values acc -1 (fxshr rv 1)))
+              (t (filt-arr-wide fc xs path (fx+ i 1) (fx+ dc 4096) (cons (make-jpnode el (if (filtctx-paths fc) (cons i path) nil) (fx+ (fxand dc 4095) 1)) acc) (fx+ (fxshr rv 1) 1)))))))
   ;; Direct scalar less-than on JVal without Option wrapping; integers beyond 2^53 use exact int-f64-cmp.
   (def- val-less? ((x JVal) (y JVal)) -> bool
     (match x
@@ -1470,59 +1490,54 @@
       ((JFloat a) (match y ((JFloat b) (f64< a b)) ((JInt b) (if (and (fx>= b -9007199254740992) (fx<= b 9007199254740992)) (f64< a (f64 b)) (fx= (lex/int-f64-cmp b a) 1))) (_ (fx= (num-cmp x y) -1))))
       ((JStr p) (match y ((JStr q) (fx< (text/str-cmp p q) 0)) (_ nil)))
       (_ (fx= (num-cmp x y) -1))))
-  ;; Exact-step inline comparison returning (values verdict s_out) where verdict: 0=false, 1=true, -1=step-err.
-  (def- cmp-ord ((op i64) (lt bool) (gt bool) (eqv bool) (s2 i64) (lim i64)) -> (values i64 i64)
-    (cond ((fx= op 2) (values (if lt 1 0) s2)) ((fx= op 4) (values (if gt 1 0) s2))
-          ((and (fx= op 3) lt) (values 1 s2)) ((and (fx= op 5) gt) (values 1 s2))
-          (t (let ((s4 (fx+ s2 1))) (if (fx> s4 lim) (values -1 -1) (values (if (if (fx= op 1) (not eqv) eqv) 1 0) s4))))))
-  ;; Fast primitive comparison (returns verdict 0=false, 1=true, 2=fallback-to-slow, -1=step-err) so eval-cmp-slow has 1 call site.
-  (def- eval-cmp-fast ((op i64) (val JVal) (lit JVal) (s2 i64) (lim i64)) -> (values i64 i64)
+  ;; Exact-step inline comparison returning packed (steps<<1)|bit or -1 on step err (zero _rmv overhead).
+  (def- cmp-ord ((op i64) (lt bool) (gt bool) (eqv bool) (s2 i64) (lim i64)) -> i64
+    (cond ((fx= op 2) (fxor (fxshl s2 1) (if lt 1 0))) ((fx= op 4) (fxor (fxshl s2 1) (if gt 1 0)))
+          ((and (fx= op 3) lt) (fxor (fxshl s2 1) 1)) ((and (fx= op 5) gt) (fxor (fxshl s2 1) 1))
+          (t (let ((s4 (fx+ s2 1))) (if (fx> s4 lim) -1 (fxor (fxshl s4 1) (if (if (fx= op 1) (not eqv) eqv) 1 0)))))))
+  ;; General fallback for non-primitive or string-ordered @.k <op> lit comparisons returning packed (steps<<1)|bit or -1.
+  (def- eval-cmp-slow ((op i64) (val JVal) (lit JVal) (s2 i64) (lim i64)) -> i64
+    (let* ((sc (scalar-cost val lit)) (s3 (fx+ s2 sc)))
+      (if (fx> s3 lim) -1
+        (let ((lt (if (fx>= op 2) (val-less? (if (fx<= op 3) val lit) (if (fx<= op 3) lit val)) nil)))
+          (cond ((or (fx= op 2) (fx= op 4)) (fxor (fxshl s3 1) (if lt 1 0))) ((and (fx>= op 3) lt) (fxor (fxshl s3 1) 1))
+                ((or (jval-container? val) (jval-container? lit))
+                 (bind ((verdict i64) (s4 i64)) (eq-walk (list (EqPair val lit)) nil s3 lim)
+                   (if (fx< verdict 0) -1 (fxor (fxshl s4 1) (if (if (fx= op 1) (fx= verdict 0) (fx= verdict 1)) 1 0)))))
+                (t (let ((s4 (fx+ (fx+ s3 1) sc)))
+                     (if (fx> s4 lim) -1 (let ((eqv (scalar-eq? val lit nil))) (fxor (fxshl s4 1) (if (if (fx= op 1) (not eqv) eqv) 1 0)))))))))))
+  ;; Single-value packed comparison ((steps<<1)|bit, -1 on err) handling all primitive types inline with zero _rmv.
+  (def- eval-cmp-val ((op i64) (val JVal) (lit JVal) (s2 i64) (lim i64)) -> i64
     (match val
       ((JInt a)
        (match lit
          ((JInt b) (cmp-ord op (fx< a b) (fx> a b) (fx= a b) s2 lim))
-         ((JFloat b) (if (and (fx>= a -9007199254740992) (fx<= a 9007199254740992)) (let ((fa (f64 a))) (cmp-ord op (f64< fa b) (f64> fa b) (f64= fa b) s2 lim)) (values 2 s2)))
-         (_ (values 2 s2))))
+         ((JFloat b) (if (and (fx>= a -9007199254740992) (fx<= a 9007199254740992)) (let ((fa (f64 a))) (cmp-ord op (f64< fa b) (f64> fa b) (f64= fa b) s2 lim)) (eval-cmp-slow op val lit s2 lim)))
+         (_ (eval-cmp-slow op val lit s2 lim))))
       ((JFloat a)
        (match lit
          ((JFloat b) (cmp-ord op (f64< a b) (f64> a b) (f64= a b) s2 lim))
-         ((JInt b) (if (and (fx>= b -9007199254740992) (fx<= b 9007199254740992)) (let ((fb (f64 b))) (cmp-ord op (f64< a fb) (f64> a fb) (f64= a fb) s2 lim)) (values 2 s2)))
-         (_ (values 2 s2))))
+         ((JInt b) (if (and (fx>= b -9007199254740992) (fx<= b 9007199254740992)) (let ((fb (f64 b))) (cmp-ord op (f64< a fb) (f64> a fb) (f64= a fb) s2 lim)) (eval-cmp-slow op val lit s2 lim)))
+         (_ (eval-cmp-slow op val lit s2 lim))))
       ((JBool a)
        (match lit
-         ((JBool b) (if (or (fx= op 2) (fx= op 4)) (values 0 s2) (let ((s4 (fx+ s2 1))) (if (fx> s4 lim) (values -1 -1) (values (if (if (fx= op 1) (not (eq a b)) (eq a b)) 1 0) s4)))))
-         (_ (values 2 s2))))
+         ((JBool b) (if (or (fx= op 2) (fx= op 4)) (fxshl s2 1) (let ((s4 (fx+ s2 1))) (if (fx> s4 lim) -1 (fxor (fxshl s4 1) (if (if (fx= op 1) (not (eq a b)) (eq a b)) 1 0))))))
+         (_ (eval-cmp-slow op val lit s2 lim))))
       ((JStr a)
        (match lit
          ((JStr b) (if (fx<= op 1) (let* ((sc (text/text-cost (if (fx< (len a) (len b)) (len a) (len b)))) (s4 (fx+ (fx+ s2 1) (fxshl sc 1))))
-                                     (if (fx> s4 lim) (values -1 -1) (let ((eqv (or (eq a b) (equal a b)))) (values (if (if (fx= op 1) (not eqv) eqv) 1 0) s4))))
-                     (values 2 s2)))
-         (_ (values 2 s2))))
-      (_ (values 2 s2))))
-  ;; General fallback for non-primitive or string-ordered @.k <op> lit comparisons (single call site keeps code compact).
-  (def- eval-cmp-slow ((op i64) (val JVal) (lit JVal) (s2 i64) (lim i64)) -> (values bool i64)
-    (let* ((sc (scalar-cost val lit)) (s3 (fx+ s2 sc)))
-      (if (fx> s3 lim) (values nil -1)
-        (let ((lt (if (fx>= op 2) (val-less? (if (fx<= op 3) val lit) (if (fx<= op 3) lit val)) nil)))
-          (cond ((or (fx= op 2) (fx= op 4)) (values lt s3)) ((and (fx>= op 3) lt) (values t s3))
-                ((or (jval-container? val) (jval-container? lit))
-                 (bind ((verdict i64) (s4 i64)) (eq-walk (list (EqPair val lit)) nil s3 lim)
-                   (if (fx< verdict 0) (values nil -1) (values (if (fx= op 1) (fx= verdict 0) (fx= verdict 1)) s4))))
-                (t (let ((s4 (fx+ (fx+ s3 1) sc)))
-                     (if (fx> s4 lim) (values nil -1) (let ((eqv (scalar-eq? val lit nil))) (values (if (fx= op 1) (not eqv) eqv) s4))))))))))
-  ;; Shared dispatch between eval-cmp-fast and eval-cmp-slow (single call site, zero FastPred allocation on ETLogic).
-  (def- eval-cmp-val ((op i64) (val JVal) (lit JVal) (s2 i64) (lim i64)) -> (values bool i64)
-    (bind ((r i64) (sr i64)) (eval-cmp-fast op val lit s2 lim)
-      (cond ((fx= r 2) (eval-cmp-slow op val lit s2 lim)) ((fx< r 0) (values nil -1)) (t (values (fx= r 1) sr)))))
-  ;; Fast 4-register-arg evaluation of precompiled @.k <op> lit on an unboxed JObj map m (no redundant JObj tag match).
-  (def- eval-cmp-pred ((p (ast/FastPred JVal)) (m (map str JVal)) (steps0 i64) (lim i64)) -> (values bool i64)
+                                     (if (fx> s4 lim) -1 (let ((eqv (or (eq a b) (equal a b)))) (fxor (fxshl s4 1) (if (if (fx= op 1) (not eqv) eqv) 1 0)))))
+                     (eval-cmp-slow op val lit s2 lim)))
+         (_ (eval-cmp-slow op val lit s2 lim))))
+      (_ (eval-cmp-slow op val lit s2 lim))))
+  ;; Fast 4-register-arg evaluation of precompiled @.k <op> lit on an unboxed JObj map m (packed i64 return, 0 _rmv!).
+  (def- eval-cmp-pred ((p (ast/FastPred JVal)) (m (map str JVal)) (steps0 i64) (lim i64)) -> i64
     (let ((s1 (fx+ steps0 1)))
-      (if (fx>= s1 lim) (values nil -1)
+      (if (fx>= s1 lim) -1
         (let ((s2 (fx+ (fx+ s1 1) (ast/fastpred-kcost p))))
-          (if (fx> s2 lim) (values nil -1)
+          (if (fx> s2 lim) -1
             (let (((val (? JVal)) (get m (ast/fastpred-key p))) (op (ast/fastpred-op p)))
-              (if (null val) (values (fx= op 1) s2) (eval-cmp-val op val (ast/fastpred-lit p) s2 lim))))))))
-
+              (if (null val) (fxor (fxshl s2 1) (if (fx= op 1) 1 0)) (eval-cmp-val op val (ast/fastpred-lit p) s2 lim))))))))
   ;; Unified trampoline task for O(1)-stack JSONPath query, filter, logic, and function evaluation on Wasm32.
   (data EvalTask
     (ETQuery (q (ast/JpQuery JVal)) (cur JpNode)) (ETSegs (segs (list (ast/JpSeg JVal))) (nodes (list JpNode)) (cnt i64))
@@ -1533,8 +1548,7 @@
     (ETFiltObj (e (ast/JpExpr JVal)) (path (list JStep)) (depth i64) (m (map str JVal)) (ks (list str)) (acc (list JpNode)) (cnt i64))
     (ETLogic (e (ast/JpExpr JVal)) (cur JpNode)) (ETCmp (c (ast/JpCmp JVal)) (cur JpNode)) (ETFn (f (ast/JpFn JVal)) (cur JpNode))
     (ETRetNodes (nodes (list JpNode)) (cnt i64)) (ETRetBool (b bool)) (ETRetOpt (ov (res/Option JVal)))
-    (ETDone (nodes (list JpNode)) (cnt i64) (b bool)))
-
+    (ETDone (nodes (list JpNode)) (items (list SelItem)) (cnt i64) (b bool)))
   ;; Unified continuation frame for O(1)-stack JSONPath evaluation across nested filters up to max-depth 1024.
   (data EvalK
     (EKSegs (rest (list (ast/JpSeg JVal)))) (EKChild (sels (list (ast/JpSel JVal))) (rest (list JpNode)))
@@ -1544,11 +1558,9 @@
     (EKFiltObj (e (ast/JpExpr JVal)) (path (list JStep)) (depth i64) (m (map str JVal)) (ks (list str)) (node JpNode) (acc (list JpNode)) (cnt i64))
     (EKNot) (EKChain (xs (list (ast/JpExpr JVal))) (stop-on bool) (cur JpNode)) (EKExists)
     (EKCmpL (op i64) (r (ast/JpCmp JVal)) (cur JpNode)) (EKCmpR (op i64) (a (res/Option JVal))) (EKSing) (EKFn (id i64)))
-
   ;; Fails the trampoline with error code ec (< 0).
   (def- et-err ((ec i64) (steps i64)) -> (values EvalTask (list EvalK) i64)
-    (values (ETDone nil ec nil) nil steps))
-
+    (values (ETDone nil nil ec nil) nil steps))
   ;; Advances ETSegs by one segment, using fast filter-free loops when applicable.
   (def- jp-step-segs ((segs (list (ast/JpSeg JVal))) (nodes (list JpNode)) (cnt i64) (ks (list EvalK))
                       (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
@@ -1569,37 +1581,40 @@
                                                        (or (null nodes) (match (jpnode-val (car nodes)) ((JArr _) t) (_ nil)))))
                                (_ nil)))))
               (if fast
-                (bind ((acc (list JpNode)) (c2 i64) (s2 i64) (rem (list JpNode)))
-                      (match (car sels)
-                        ((ast/SelName k)
-                         (bind ((a1 (list JpNode)) (c1 i64) (st1 i64))
-                               (let ((kc (text/text-cost (len k))))
-                                 (if desc
-                                   (desc-seg-name (make-namectx k kc (ctx-max-steps cx) (ctx-max-nodes cx) (ctx-max-depth cx) (ctx-paths cx)) nodes nil 0 steps)
-                                   (child-seg-name k kc nodes nil 0 steps cx)))
-                           (values a1 c1 st1 nil)))
-                        ((ast/SelWild)
-                         (bind ((a1 (list JpNode)) (c1 i64) (st1 i64))
-                               (if desc (desc-seg-wild t nodes nil 0 steps cx) (child-seg-wild nodes nil 0 steps cx))
-                           (values a1 c1 st1 nil)))
-                        ((ast/SelIndex idx)
-                         (bind ((a1 (list JpNode)) (c1 i64) (st1 i64)) (child-seg-index idx nodes nil 0 steps cx)
-                           (values a1 c1 st1 nil)))
-                        ((ast/SelFilter e)
-                         (if (null nodes)
-                           (values nil 0 steps nil)
-                           (let ((ff (ast/compile-fast-filter e)))
-                             (if (null ff)
-                               (values nil 0 steps nodes)
-                               (child-seg-fast-filt (make-filtctx (ast/fastfilt-stop-on ff) (ast/fastfilt-ps ff) (ctx-max-steps cx) (ctx-max-nodes cx) (ctx-max-depth cx) (ctx-paths cx)) nodes nil 0 steps)))))
-                        (_ (values nil -1 steps nil)))
-                  (cond ((pairp rem) (values (ETChild sels rem acc c2) (cons (EKSegs rest) ks) s2))
-                        ((fx< c2 0) (et-err c2 s2))
-                        ((and (null rest) (null ks)) (values (ETDone acc c2 nil) nil s2))
-                        (t (values (ETSegs rest (reverse acc) c2) ks s2))))
+                (match (car sels)
+                  ((ast/SelName k)
+                   (let* ((final-val (and (null rest) (null ks) (not (ctx-paths cx))))
+                          (md (cond (final-val 2) ((ctx-paths cx) 1) (t 0)))
+                          (nc (make-namectx k (text/text-cost (len k)) (ctx-max-steps cx) (ctx-max-nodes cx) (ctx-max-depth cx) md)))
+                     (bind ((a1 (list SelItem)) (c1 i64) (st1 i64))
+                           (if desc (desc-seg-name nc nodes nil 0 steps) (child-seg-name nc nodes nil 0 steps))
+                       (cond ((fx< c1 0) (et-err c1 st1))
+                             ((and (null rest) (null ks)) (values (ETDone nil a1 c1 nil) nil st1))
+                             (t (values (ETSegs rest (rev-sel-nodes a1 nil) c1) ks st1))))))
+                  (_
+                   (bind ((acc (list JpNode)) (c2 i64) (s2 i64) (rem (list JpNode)))
+                         (match (car sels)
+                           ((ast/SelWild)
+                            (bind ((a1 (list JpNode)) (c1 i64) (st1 i64))
+                                  (if desc (desc-seg-wild t nodes nil 0 steps cx) (child-seg-wild nodes nil 0 steps cx))
+                              (values a1 c1 st1 nil)))
+                           ((ast/SelIndex idx)
+                            (bind ((a1 (list JpNode)) (c1 i64) (st1 i64)) (child-seg-index idx nodes nil 0 steps cx)
+                              (values a1 c1 st1 nil)))
+                           ((ast/SelFilter e)
+                            (if (null nodes)
+                              (values nil 0 steps nil)
+                              (let ((ff (ast/compile-fast-filter e)))
+                                (if (null ff)
+                                  (values nil 0 steps nodes)
+                                  (child-seg-fast-filt (make-filtctx (ast/fastfilt-stop-on ff) (ast/fastfilt-ps ff) (ctx-max-steps cx) (ctx-max-nodes cx) (ctx-max-depth cx) (ctx-paths cx)) nodes nil 0 steps)))))
+                           (_ (values nil -1 steps nil)))
+                     (cond ((pairp rem) (values (ETChild sels rem acc c2) (cons (EKSegs rest) ks) s2))
+                           ((fx< c2 0) (et-err c2 s2))
+                           ((and (null rest) (null ks)) (values (ETDone acc nil c2 nil) nil s2))
+                           (t (values (ETSegs rest (reverse acc) c2) ks s2))))))
                 (let ((ks1 (cons (EKSegs rest) ks)))
                   (values (if desc (ETDesc sels nodes nil nil 0) (ETChild sels nodes nil 0)) ks1 steps)))))))))
-
   ;; Advances ETDesc by one pre-order visit step.
   (def- jp-step-desc ((sels (list (ast/JpSel JVal))) (nodes (list JpNode)) (dstk (list DescF))
                       (acc (list JpNode)) (cnt i64) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
@@ -1633,7 +1648,6 @@
          (values (ETSels sels (jpnode-val nd) (jpnode-path nd) (jpnode-depth nd) acc cnt)
                  (cons (EKDesc sels (cdr nodes) nil (jpnode-val nd) (jpnode-path nd) (jpnode-depth nd)) ks)
                  (fx+ steps 1))))))
-
   ;; Advances ETSels by one selector on node (v, path, depth).
   (def- jp-step-sels ((sels (list (ast/JpSel JVal))) (v JVal) (path (list JStep)) (depth i64)
                       (acc (list JpNode)) (cnt i64) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
@@ -1665,7 +1679,6 @@
                 (_ (values (ETSels rest v path depth acc cnt) ks s1)))))
            (_ (bind ((a2 (list JpNode)) (c2 i64) (s2 i64)) (apply-nonfilter-sel sel v path depth acc cnt s1 cx)
                 (if (fx< c2 0) (et-err c2 s2) (values (ETSels rest v path depth a2 c2) ks s2)))))))))
-
   ;; Advances ETLogic by one filter-logic expression step.
   (def- jp-step-logic ((e (ast/JpExpr JVal)) (cur JpNode) (ks (list EvalK)) (cx Ctx) (steps i64))
                        -> (values EvalTask (list EvalK) i64)
@@ -1699,12 +1712,11 @@
                          (if (fx> s2 lim) (et-err -1 steps)
                            (let (((val (? JVal)) (get m fk)))
                              (if (null val) (values (ETRetBool (fx= op 1)) ks s2)
-                               (bind ((rb bool) (s3 i64)) (eval-cmp-val op val lit s2 lim)
-                                 (if (fx< s3 0) (et-err s3 steps) (values (ETRetBool rb) ks s3))))))))
+                               (let ((rv (eval-cmp-val op val lit s2 lim)))
+                                 (if (fx< rv 0) (et-err -1 steps) (values (ETRetBool (fx= (fxand rv 1) 1)) ks (fxshr rv 1)))))))))
                       (_ (values (ETRetBool (fx= op 1)) ks (fx+ s1 1)))))))
                (_ (values (ETCmp l cur) (cons (EKCmpL op r cur) ks) (fx+ steps 1))))
              (values (ETCmp l cur) (cons (EKCmpL op r cur) ks) (fx+ steps 1))))))))
-
   ;; Advances ETFn by one function call step (length, count, or value).
   (def- jp-step-fn ((f (ast/JpFn JVal)) (cur JpNode) (ks (list EvalK)) (cx Ctx) (steps i64))
                     -> (values EvalTask (list EvalK) i64)
@@ -1724,17 +1736,16 @@
         (match arg
           ((ast/ArgQuery q) (values (ETQuery q cur) (cons (EKFn id) ks) steps))
           (_ (et-err -1 steps))))))
-
   ;; Delivers a nodelist result (nodes, cnt) to the top continuation frame in ks.
   (def- jp-ret-nodes ((nodes (list JpNode)) (cnt i64) (ks (list EvalK)) (cx Ctx) (steps i64))
                       -> (values EvalTask (list EvalK) i64)
     (if (null ks)
-      (values (ETDone nodes cnt nil) nil steps)
+      (values (ETDone nodes nil cnt nil) nil steps)
       (let ((rest (cdr ks)))
         (match (car ks)
           ((EKSegs rsegs)
            (if (and (null rsegs) (null rest))
-             (values (ETDone nodes cnt nil) nil steps)
+             (values (ETDone nodes nil cnt nil) nil steps)
              (values (ETSegs rsegs (reverse nodes) cnt) rest steps)))
           ((EKChild sels rnodes) (values (ETChild sels rnodes nodes cnt) rest steps))
           ((EKSels rsels v path depth) (values (ETSels rsels v path depth nodes cnt) rest steps))
@@ -1758,11 +1769,10 @@
                                    ((and (pairp nodes) (null (cdr nodes))) (res/Some (jpnode-val (car nodes))))
                                    (t (res/None)))) rest steps))
           (_ (et-err -1 steps))))))
-
   ;; Delivers a boolean result b to the top continuation frame in ks.
   (def- jp-ret-bool ((b bool) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
     (if (null ks)
-      (values (ETDone nil 0 b) nil steps)
+      (values (ETDone nil nil 0 b) nil steps)
       (let ((rest (cdr ks)))
         (match (car ks)
           ((EKNot) (values (ETRetBool (not b)) rest steps))
@@ -1780,7 +1790,6 @@
                  ((fx>= steps (ctx-max-steps cx)) (et-err -1 steps))
                  (t (values (ETFiltObj e path depth m klist (cons node acc) (fx+ cnt 1)) rest (fx+ steps 1)))))
           (_ (et-err -1 steps))))))
-
   ;; Delivers an Option JVal result ov to the top continuation frame in ks.
   (def- jp-ret-opt ((ov (res/Option JVal)) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values EvalTask (list EvalK) i64)
     (if (null ks) (et-err -1 steps)
@@ -1800,13 +1809,12 @@
              ((res/Some (JObj m)) (values (ETRetOpt (res/Some (JInt (len m)))) rest steps))
              (_ (values (ETRetOpt (res/None)) rest steps))))
           (_ (et-err -1 steps))))))
-
   ;; Single self-tail-recursive trampoline driving all JSONPath query, filter, and logic evaluation in O(1) Wasm32 stack.
-  (def- jp-run ((t0 EvalTask) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values (list JpNode) i64 bool i64)
+  (def- jp-run ((t0 EvalTask) (ks (list EvalK)) (cx Ctx) (steps i64)) -> (values (list JpNode) (list SelItem) i64 bool i64)
     (match t0
-      ((ETDone nodes cnt b) (values nodes cnt b steps))
+      ((ETDone nodes items cnt b) (values nodes items cnt b steps))
       ((ETQuery q cur)
-       (if (fx< (ctx-max-nodes cx) 1) (values nil -2 nil steps)
+       (if (fx< (ctx-max-nodes cx) 1) (values nil nil -2 nil steps)
          (jp-run (ETSegs (ast/jpquery-segs q) (list (if (ast/jpquery-rel q) cur (make-jpnode (ctx-root cx) nil 0))) 1) ks cx steps)))
       ((ETSegs segs nodes cnt)
        (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-step-segs segs nodes cnt ks cx steps) (jp-run t1 ks1 cx s1)))
@@ -1821,12 +1829,12 @@
        (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-step-sels sels v path depth acc cnt ks cx steps) (jp-run t1 ks1 cx s1)))
       ((ETFiltArr e path depth xs i n acc cnt)
        (cond ((fx>= i n) (jp-run (ETRetNodes acc cnt) ks cx steps))
-             ((fx>= depth (ctx-max-depth cx)) (values nil -3 nil steps))
+             ((fx>= depth (ctx-max-depth cx)) (values nil nil -3 nil steps))
              (t (let ((node (make-jpnode (at xs i) (child-path path i cx) (fx+ depth 1))))
                   (jp-run (ETLogic e node) (cons (EKFiltArr e path depth xs i n node acc cnt) ks) cx (fx+ steps 1))))))
       ((ETFiltObj e path depth m klist acc cnt)
        (cond ((null klist) (jp-run (ETRetNodes acc cnt) ks cx steps))
-             ((fx>= depth (ctx-max-depth cx)) (values nil -3 nil steps))
+             ((fx>= depth (ctx-max-depth cx)) (values nil nil -3 nil steps))
              (t (let* ((mk (car klist)) (node (make-jpnode (get m mk) (child-path path mk cx) (fx+ depth 1))))
                   (jp-run (ETLogic e node) (cons (EKFiltObj e path depth m (cdr klist) node acc cnt) ks) cx (fx+ steps 1))))))
       ((ETLogic e cur)
@@ -1838,7 +1846,7 @@
           (if (ast/jpquery-singular q)
             (bind ((ov (res/Option JVal)) (s2 i64))
                   (follow-segs (ast/jpquery-segs q) (if (ast/jpquery-rel q) (jpnode-val cur) (ctx-root cx)) cx steps)
-              (if (fx< s2 0) (values nil s2 nil steps) (jp-run (ETRetOpt ov) ks cx s2)))
+              (if (fx< s2 0) (values nil nil s2 nil steps) (jp-run (ETRetOpt ov) ks cx s2)))
             (jp-run (ETQuery q cur) (cons (EKSing) ks) cx steps)))
          ((ast/CmpFn f) (jp-run (ETFn f cur) ks cx steps))))
       ((ETFn f cur)
@@ -1849,12 +1857,10 @@
        (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-ret-bool b ks cx steps) (jp-run t1 ks1 cx s1)))
       ((ETRetOpt ov)
        (bind ((t1 EvalTask) (ks1 (list EvalK)) (s1 i64)) (jp-ret-opt ov ks cx steps) (jp-run t1 ks1 cx s1)))))
-
   ;; Evaluates a filter expression for the current node cur in O(1) call stack.
   (def- eval-logic ((e (ast/JpExpr JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values bool i64)
-    (bind ((_n (list JpNode)) (err i64) (b bool) (s2 i64)) (jp-run (ETLogic e cur) nil cx steps)
+    (bind ((_n (list JpNode)) (_i (list SelItem)) (err i64) (b bool) (s2 i64)) (jp-run (ETLogic e cur) nil cx steps)
       (if (fx< err 0) (values nil err) (values b s2))))
-
   ;; Follows singular segments from v, returning the value reached or Nothing.
   (def- follow-segs ((segs (list (ast/JpSeg JVal))) (v JVal) (cx Ctx) (steps i64)) -> (values (res/Option JVal) i64)
     (cond
@@ -1879,16 +1885,13 @@
                  (if (and (fx>= j 0) (fx< j (len xs))) (follow-segs (cdr segs) (at xs j) cx (fx+ steps 1)) (values (res/None) (fx+ steps 1)))))
               (_ (values (res/None) (fx+ steps 1)))))
            (_ (values (res/None) (fx+ steps 1))))))))
-
   ;; RFC 9535 comparison: == holds when both sides are Nothing or equal values, < orders numbers by value and strings by scalar values, and the other operators derive from these two.
   (def- compare ((op i64) (a (res/Option JVal)) (b (res/Option JVal)) (steps0 i64) (cx Ctx)) -> (values bool i64)
     (let ((steps (fx+ steps0 (opt-scalar-cost a b))))
       (if (fx> steps (ctx-max-steps cx)) (values nil -1) (compare-at op a b steps cx))))
-
   ;; Steps of comparing two comparison values: string bytes and JBig conversions.
   (def- opt-scalar-cost ((a (res/Option JVal)) (b (res/Option JVal))) -> i64
     (match a ((res/Some x) (match b ((res/Some y) (scalar-cost x y)) (_ 0))) (_ 0)))
-
   ;; Applies comparison op once its text cost is paid (RFC 9535 ordering via direct val-less? on Some/Some).
   (def- compare-at ((op i64) (a (res/Option JVal)) (b (res/Option JVal)) (steps i64) (cx Ctx)) -> (values bool i64)
     (let ((lt (if (fx>= op 2)
@@ -1899,7 +1902,6 @@
         (values lt steps)
         (bind ((verdict i64) (s2 i64)) (opt-equal a b steps (ctx-max-steps cx))
           (if (fx< verdict 0) (values nil -1) (values (if (fx= op 1) (fx= verdict 0) (fx= verdict 1)) s2))))))
-
   ;; Equality of two comparison values, charging one step per compared value pair: (values verdict steps).
   (def- opt-equal ((a (res/Option JVal)) (b (res/Option JVal)) (steps i64) (limit i64)) -> (values i64 i64)
     (match a
@@ -1923,18 +1925,24 @@
       (if (fx> n (jpathopts-max-query-bytes o)) (res/Err (cat "jsonpath: query exceeds max-query-bytes (" (str (jpathopts-max-query-bytes o)) ")"))
         (match (parse-root src n (jpathopts-max-depth o))
           ((lex/PFail m p) (res/Err (cat "jsonpath: " m " at offset " (str p)))) ((lex/POk q _) (res/Ok (make-jpath src q o)))))))
-  ;; Evaluates a compiled query (tracking paths when asked), returning its reversed nodelist or Err on cap.
-  (def- run-query ((q JPath) (doc JVal) (paths bool)) -> (res/Result (list JpNode) str)
-    (let* ((o (jpath-limits q)) (cx (make-ctx doc (jpathopts-max-steps o) (jpathopts-max-nodes o) (jpathopts-max-depth o) paths)))
-      (bind ((acc (list JpNode)) (cnt i64) (_s i64)) (eval-query (jpath-ast q) (make-jpnode doc nil 0) cx 0)
-        (if (fx< cnt 0) (res/Err (code-msg cnt cx)) (res/Ok acc)))))
-  ;; Values of the nodes selected by a compiled query, in document order.
+  ;; Values of the nodes selected by a compiled query, in document order (0 JpNode alloc on final single-SelName segment).
   (def jpath-select ((q JPath) (doc JVal)) -> (res/Result (list JVal) str)
-    (match (run-query q doc nil) ((res/Err e) (res/Err e)) ((res/Ok acc) (res/Ok (rev-node-vals acc nil)))))
+    (let* ((o (jpath-limits q)) (cx (make-ctx doc (jpathopts-max-steps o) (jpathopts-max-nodes o) (jpathopts-max-depth o) nil)))
+      (bind ((acc (list JpNode)) (its (list SelItem)) (cnt i64) (_s i64)) (eval-query (jpath-ast q) (make-jpnode doc nil 0) cx 0)
+        (cond ((fx< cnt 0) (res/Err (code-msg cnt cx)))
+              ((pairp its) (res/Ok (rev-sel-vals its nil)))
+              (t (res/Ok (rev-node-vals acc nil)))))))
   ;; (normalized-path . value) of each node selected by a compiled query, in document order; Err past 64 MiB.
   (def jpath-select-paths ((q JPath) (doc JVal)) -> (res/Result (list (pair str JVal)) str)
-    (match (run-query q doc t) ((res/Err e) (res/Err e))
-      ((res/Ok acc) (if (fx> (paths-bytes acc 0 (text/max-path-bytes)) (text/max-path-bytes)) (res/Err "jsonpath: normalized paths exceed 64 MiB") (res/Ok (rev-node-paths acc nil))))))
+    (let* ((o (jpath-limits q)) (cx (make-ctx doc (jpathopts-max-steps o) (jpathopts-max-nodes o) (jpathopts-max-depth o) t)))
+      (bind ((acc (list JpNode)) (its (list SelItem)) (cnt i64) (_s i64)) (eval-query (jpath-ast q) (make-jpnode doc nil 0) cx 0)
+        (cond ((fx< cnt 0) (res/Err (code-msg cnt cx)))
+              ((pairp its)
+               (if (fx> (sel-paths-bytes its 0 (text/max-path-bytes)) (text/max-path-bytes))
+                 (res/Err "jsonpath: normalized paths exceed 64 MiB")
+                 (res/Ok (rev-sel-paths its nil))))
+              ((fx> (paths-bytes acc 0 (text/max-path-bytes)) (text/max-path-bytes)) (res/Err "jsonpath: normalized paths exceed 64 MiB"))
+              (t (res/Ok (rev-node-paths acc nil)))))))
   ;; Compiles and evaluates src against doc with the default caps.
   (def jpath-query ((src str) (doc JVal)) -> (res/Result (list JVal) str) (jpath-query-opts src doc (default-jpath-opts)))
   ;; Compiles and evaluates src against doc with the given caps.

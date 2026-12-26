@@ -44,7 +44,7 @@
   (struct WDoc (info (list (pair str str))) (pages (list PageOut)) (pw f64) (ph f64) (annots (list Annot))
                (fonts (list i64)) (images (list Img)) (gstates (list (pair f64 f64))) (gs-map (map str i64))
                (marks (list Mark)) (npages i64) (nimages i64) (cfg WCfg))
-  ;; Hot writer state (10 fields vs 28: avoids 53-root stack frame and cuts per-emit struct copy 2.5x).
+  ;; Hot writer state (10 fields vs 28: preserves public Writer destructuring shape while avoiding 53-root stack frames).
   (struct Writer (open bool) (ops (list str)) (total i64) (cap i64) (err str)
                  (font i64) (size f64) (y f64) (leading f64) (doc WDoc))
   ;; Builds the per-font width tables (WinAnsi codes, built-in codes for Symbol and ZapfDingbats).
@@ -157,13 +157,17 @@
   (def- emit-open ((s str) (w Writer)) -> Writer
     (let ((nt (fx+ (writer-total w) (len s))))
       (if (fx> nt (writer-cap w)) (fail "pdf: output exceeds limit" w) (with-ops-total w (cons s (writer-ops w)) nt))))
-  ;; Appends raw content-stream text to the open page (opening a default page first), tracking the output size.
+  ;; Cold path of emit (error recorded, page not yet open, or output limit reached; isolated so add-page/fail never inflate emit).
+  (def- emit-cold ((s str) (w Writer)) -> Writer
+    (if (fx> (len (writer-err w)) 0) w
+      (let ((w1 (if (writer-open w) w (add-page (wdoc-pw (writer-doc w)) (wdoc-ph (writer-doc w)) w))))
+        (if (fx> (len (writer-err w1)) 0) w1 (emit-open s w1)))))
+  ;; Appends raw content-stream text to the open page (0-frame fast path; cold add-page/fail isolated in emit-cold).
   (def emit ((s str) (w Writer)) -> Writer
-    (cond
-      ((fx> (len (writer-err w)) 0) w)
-      ((not (writer-open w)) (emit s (add-page (wdoc-pw (writer-doc w)) (wdoc-ph (writer-doc w)) w)))
-      ((fx> (fx+ (writer-total w) (len s)) (writer-cap w)) (fail "pdf: output exceeds limit" w))
-      (t (with-ops-total w (cons s (writer-ops w)) (fx+ (writer-total w) (len s))))))
+    (if (and (writer-open w) (fx= (len (writer-err w)) 0))
+      (let ((nt (fx+ (writer-total w) (len s))))
+        (if (fx<= nt (writer-cap w)) (with-ops-total w (cons s (writer-ops w)) nt) (emit-cold s w)))
+      (emit-cold s w)))
   ;; Appends two formatted reals and a 2-byte LE u16 operator (e.g. "m\n" = 2669, "l\n" = 2668).
   (def- sb-xy-u16 ((sb !strbuf) (x f64) (y f64) (op16 i64)) -> !strbuf
     (strbuf-push-u16! (po/fmt-real-sp! (po/fmt-real-sp! sb x) y) op16))
@@ -191,15 +195,13 @@
         ((not (ok? w1)) w1)
         ((fx>= (wdoc-npages d) (po/limits-max-pages (wcfg-lim c))) (fail "pdf: too many pages" w1))
         ((or (not (f64> pw 0.0)) (not (f64> ph 0.0)) (f64> pw 14400.0) (f64> ph 14400.0)) (fail "pdf: invalid page size" w1))
-        (t (let ((d1 (if (and (f64= pw (wdoc-pw d)) (f64= ph (wdoc-ph d))) d
-                       (wdoc-with-ph (wdoc-with-pw d pw) ph))))
+        (t (let ((d1 (if (and (f64= pw (wdoc-pw d)) (f64= ph (wdoc-ph d))) d (wdoc-with-ph (wdoc-with-pw d pw) ph))))
              (make-writer t (writer-ops w1) (writer-total w1) (writer-cap w1) (writer-err w1)
                           (writer-font w1) (writer-size w1) (f64- ph (wcfg-mt c)) (writer-leading w1) d1))))))
   ;; Fonts and text
   ;; Selects a standard-14 font by name and a size in points (O(1) fast path when keeping the current font).
   (def set-font ((name str) (size f64) (w Writer)) -> Writer
-    (let* ((cur (writer-font w))
-           (i (if (equal name (pa/font-name cur)) cur (pa/font-index name))))
+    (let* ((cur (writer-font w)) (i (if (equal name (pa/font-name cur)) cur (pa/font-index name))))
       (cond ((fx< i 0) (fail (cat "pdf: not a standard font: " (if (fx> (len name) 40) (sub name 0 40) name)) w))
             ((not (and (f64> size 0.0) (f64< size 1.0e6))) (fail "pdf: invalid font size" w))
             ((and (fx= i cur) (f64= size (writer-size w))) w)
@@ -252,18 +254,31 @@
                (f (writer-font w)) (fs (wdoc-fonts (writer-doc w)))
                (w1 (if (and (pairp fs) (fx= (car fs) f)) w (use-font f w))))
           (emit-open (strbuf-to-str s2) w1)))))
-  ;; Shows already-encoded bytes at (x, y) with the current font (bounds-checked before any large strbuf allocation).
-  (def text-raw ((x f64) (y f64) (enc str) (w0 Writer)) -> Writer
-    (let ((w (opened w0)))
+  ;; Cold path of text-raw (closed page, error, > 4 KiB string, or near output cap).
+  (def- text-raw-slow ((x f64) (y f64) (enc str) (w0 Writer)) -> Writer
+    (let ((w (opened w0)) (elen (len enc)))
       (cond
         ((fx> (len (writer-err w)) 0) w)
-        ((fx> (fx+ (len enc) 2) (fx- (out-cap w) (writer-total w))) (fail "pdf: output exceeds limit" w))
-        (t
-         (let* ((init-sz (if (fx<= (len enc) 4096) (fx+ (len enc) 64) 64))
-                ((s1 !strbuf) (push-bt-font! (strbuf-new init-sz) (writer-font w)))
-                ((s2 !strbuf) (strbuf-push-u32! (po/fmt-real-into! s1 (writer-size w)) 543577120))
-                ((s3 !strbuf) (strbuf-push-u32! (po/fmt-real-into! (po/fmt-real-sp! s2 x) y) 543446048)))
-           (show-lit-sb s3 enc nil w))))))
+        ((fx> (fx+ elen 2) (fx- (out-cap w) (writer-total w))) (fail "pdf: output exceeds limit" w))
+        (t (let* ((init-sz (if (fx<= elen 4096) (fx+ elen 48) 64))
+                  ((s1 !strbuf) (push-bt-font! (strbuf-new init-sz) (writer-font w)))
+                  ((s2 !strbuf) (strbuf-push-u32! (po/fmt-real-into! s1 (writer-size w)) 543577120))
+                  ((s3 !strbuf) (strbuf-push-u32! (po/fmt-real-into! (po/fmt-real-sp! s2 x) y) 543446048)))
+             (show-lit-sb s3 enc nil w))))))
+  ;; Shows already-encoded bytes at (x, y) with the current font (inline fast path for open writer within cap).
+  (def text-raw ((x f64) (y f64) (enc str) (w0 Writer)) -> Writer
+    (let ((elen (len enc)))
+      (if (and (writer-open w0) (fx= (len (writer-err w0)) 0) (fx<= elen 4096)
+               (fx<= (fx+ (writer-total w0) (fx+ (fx* 4 elen) 96)) (writer-cap w0)))
+        (let* ((f (writer-font w0))
+               ((s1 !strbuf) (push-bt-font! (strbuf-new (fx+ elen 44)) f))
+               ((s2 !strbuf) (strbuf-push-u32! (po/fmt-real-into! s1 (writer-size w0)) 543577120))
+               ((s3 !strbuf) (strbuf-push-u32! (po/fmt-real-into! (po/fmt-real-sp! s2 x) y) 543446048))
+               (out (strbuf-to-str (strbuf-push-u56! (po/escape-literal-into! s3 enc) 2907405640422432)))
+               (fs (wdoc-fonts (writer-doc w0)))
+               (w1 (if (and (pairp fs) (fx= (car fs) f)) w0 (use-font f w0))))
+          (with-ops-total w1 (cons out (writer-ops w1)) (fx+ (writer-total w1) (len out))))
+        (text-raw-slow x y enc w0))))
   ;; Shows already-encoded bytes at (x, y) with word spacing tw (Tw, reset to 0 afterwards), for justified lines.
   (def text-spaced ((x f64) (y f64) (enc str) (tw f64) (w0 Writer)) -> Writer
     (let ((w (opened w0)))
@@ -285,11 +300,11 @@
   ;; Emits three clamped RGB components and "rg\n" (op16=26482) or "RG\n" (op16=18258).
   (def- emit-rgb ((rv f64) (gv f64) (bv f64) (op16 i64) (w Writer)) -> Writer
     (if (fx> (len (writer-err w)) 0) w
-      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (strbuf-new 32) (unit rv)) (unit gv)) (unit bv)) op16) 10)) w)))
+      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (strbuf-new 28) (unit rv)) (unit gv)) (unit bv)) op16) 10)) w)))
   ;; Emits one formatted real and a 2-byte LE u16 operator ("g\n"=2663, "G\n"=2631, "w\n"=2679).
   (def- emit-1f ((v f64) (op16 i64) (w Writer)) -> Writer
     (if (fx> (len (writer-err w)) 0) w
-      (emit (strbuf-to-str (strbuf-push-u16! (po/fmt-real-sp! (strbuf-new 24) v) op16)) w)))
+      (emit (strbuf-to-str (strbuf-push-u16! (po/fmt-real-sp! (strbuf-new 16) v) op16)) w)))
   ;; Fill color in RGB (components 0..1), zero-alloc fast path for black (0 0 0 rg).
   (def set-fill-rgb ((rv f64) (gv f64) (bv f64) (w Writer)) -> Writer
     (if (and (f64= rv 0.0) (f64= gv 0.0) (f64= bv 0.0)) (emit "0 0 0 rg\n" w) (emit-rgb rv gv bv 26482 w)))
@@ -386,11 +401,11 @@
   ;; A stroked line segment (emitted as one chunk, byte-identical to move-to + line-to + stroke).
   (def line ((x1 f64) (y1 f64) (x2 f64) (y2 f64) (w Writer)) -> Writer
     (if (fx> (len (writer-err w)) 0) w
-      (emit (strbuf-to-str (strbuf-push-u16! (sb-xy-u16 (sb-xy-u16 (strbuf-new 48) x1 y1 2669) x2 y2 2668) 2643)) w)))
+      (emit (strbuf-to-str (strbuf-push-u16! (sb-xy-u16 (sb-xy-u16 (strbuf-new 36) x1 y1 2669) x2 y2 2668) 2643)) w)))
   ;; A rectangle painted with style 'stroke, 'fill or 'both (emitted as one chunk).
   (def rect ((x f64) (y f64) (rw f64) (rh f64) (style sym) (w Writer)) -> Writer
     (if (fx> (len (writer-err w)) 0) w
-      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u32! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (strbuf-new 48) x) y) rw) rh)
+      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u32! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (strbuf-new 32) x) y) rw) rh)
                                                 (cond ((eq style 'fill) 1711957362) ((eq style 'both) 1107977586) (t 1393190258))) 10))
             w)))
   ;; Bezier circle constant (4 * (sqrt 2 - 1) / 3).
@@ -554,12 +569,10 @@
   ;; Adds a clickable URI link over the rectangle (x, y, width, height) on the open page.
   (def link-uri ((x f64) (y f64) (lw f64) (lh f64) (uri str) (w Writer)) -> Writer
     (let ((w1 (opened w)))
-      (cond ((not (ok? w1)) w1)
-            ((fx= (len uri) 0) (fail "pdf: empty link URI" w1))
+      (cond ((not (ok? w1)) w1) ((fx= (len uri) 0) (fail "pdf: empty link URI" w1))
             (t (let ((w2 (reserve (fx+ (po/literal-len uri) 200) w1)))
                  (if (ok? w2)
-                   (let ((d (writer-doc w2)))
-                     (writer-with-doc w2 (wdoc-with-annots d (cons (make-annot x y (f64+ x lw) (f64+ y lh) uri -1 0.0) (wdoc-annots d)))))
+                   (let ((d (writer-doc w2))) (writer-with-doc w2 (wdoc-with-annots d (cons (make-annot x y (f64+ x lw) (f64+ y lh) uri -1 0.0) (wdoc-annots d)))))
                    w2))))))
   ;; Adds an internal link to a page index (top coordinate top) over the rectangle on the open page.
   (def link-page ((x f64) (y f64) (lw f64) (lh f64) (page i64) (top f64) (w Writer)) -> Writer
@@ -567,16 +580,14 @@
       (if (not (ok? w1)) w1
         (let ((w2 (reserve 200 w1)))
           (if (ok? w2)
-            (let ((d (writer-doc w2)))
-              (writer-with-doc w2 (wdoc-with-annots d (cons (make-annot x y (f64+ x lw) (f64+ y lh) "" page top) (wdoc-annots d)))))
+            (let ((d (writer-doc w2))) (writer-with-doc w2 (wdoc-with-annots d (cons (make-annot x y (f64+ x lw) (f64+ y lh) "" page top) (wdoc-annots d)))))
             w2)))))
   ;; Adds an outline (bookmark) entry at a nesting level pointing at the open page's top coordinate top.
   (def bookmark ((title str) (level i64) (top f64) (w Writer)) -> Writer
     (let ((w1 (opened w)))
       (if (not (ok? w1)) w1
         (let* ((room (fx- (fx- (out-cap w1) (writer-total w1)) 200))
-               (w2 (if (fx< room 0) (fail "pdf: output exceeds limit" w1)
-                     (reserve (fx+ (text-lit-len-cap title room) 200) w1))))
+               (w2 (if (fx< room 0) (fail "pdf: output exceeds limit" w1) (reserve (fx+ (text-lit-len-cap title room) 200) w1))))
           (if (ok? w2)
             (let ((d (writer-doc w2)))
               (writer-with-doc w2 (wdoc-with-marks d (cons (make-mark title (if (fx< level 0) 0 level) (fx- (writer-page-count w2) 1) top) (wdoc-marks d)))))
@@ -684,15 +695,13 @@
       (t (count-desc par (fx+ j 1) (cons j open) desc))))
   ;; The outline tree of a parent vector.
   (def- outline-tree ((par (vec i64))) -> OTree
-    (let ((n (len par)))
-      (link-items par 0 (i64-vec-make (fx+ n 1) -1) (i64-vec-make (fx+ n 1) -1) (i64-vec-make n -1) (i64-vec-make n -1))))
+    (let ((n (len par))) (link-items par 0 (i64-vec-make (fx+ n 1) -1) (i64-vec-make (fx+ n 1) -1) (i64-vec-make n -1) (i64-vec-make n -1))))
   ;; The outline objects: the root, then one per item.
   (def- outline-objs ((lo Layout) (pnums (vec i64))) -> (list ObjPart)
     (let* ((ms (layout-marks lo)) (n (len ms)) (root (layout-mark0 lo)) (par (mark-parents ms 0 nil nil -1)))
       (if (fx= n 0) nil
         (let ((tr (outline-tree par)))
-          (cons (OPStr (obj root (cat "<< /Type /Outlines /First " (str (fx+ (fx+ root 1) (at (otree-first tr) n))) " 0 R /Last "
-                                      (str (fx+ (fx+ root 1) (at (otree-last tr) n))) " 0 R /Count " (str n) " >>")))
+          (cons (OPStr (obj root (cat "<< /Type /Outlines /First " (str (fx+ (fx+ root 1) (at (otree-first tr) n))) " 0 R /Last " (str (fx+ (fx+ root 1) (at (otree-last tr) n))) " 0 R /Count " (str n) " >>")))
                 (mark-objs lo pnums par tr root 0 nil))))))
   ;; Appends " /Tag <num> 0 R" into sb.
   (def- push-tag-ref! ((sb !strbuf) (tag str) (num i64)) -> !strbuf
@@ -743,31 +752,25 @@
     (if (fx>= i (len (layout-pages lo))) (reverse acc)
       (pages-objs lo (fx+ i 1) (push-page-objs (at (layout-pages lo) i) (at (layout-page0 lo) i) (layout-page0 lo) acc))))
   ;; Exact byte length of one ObjPart.
-  (def- part-len ((op ObjPart)) -> i64
-    (match op ((OPStr s) (len s)) ((OPStream h d) (fx+ (fx+ (len h) (len d)) 18))))
+  (def- part-len ((op ObjPart)) -> i64 (match op ((OPStr s) (len s)) ((OPStream h d) (fx+ (fx+ (len h) (len d)) 18))))
   ;; Zero-alloc total body byte length across all ObjParts (checked against out-cap before allocating offsets).
-  (def- parts-total-len ((objs (list ObjPart)) (acc i64)) -> i64
-    (if (null objs) acc (parts-total-len (cdr objs) (fx+ acc (part-len (car objs))))))
+  (def- parts-total-len ((objs (list ObjPart)) (acc i64)) -> i64 (if (null objs) acc (parts-total-len (cdr objs) (fx+ acc (part-len (car objs))))))
   ;; Byte offsets of every ObjPart given the header length.
   (def- parts-offsets ((objs (list ObjPart)) (pos i64) (acc (list i64))) -> (list i64)
     (if (null objs) (reverse acc) (parts-offsets (cdr objs) (fx+ pos (part-len (car objs))) (cons pos acc))))
   ;; Packs 4 decimal digits (0..9999) into LE u32 via reciprocal multiplies (zero idiv).
   (def- dec4-u32 ((v i64)) -> i64
-    (let* ((h (fxshr (fx* v 5243) 19)) (l (fx- v (fx* h 100)))
-           (d0 (fxshr (fx* h 205) 11)) (d1 (fx- h (fx* d0 10)))
-           (d2 (fxshr (fx* l 205) 11)) (d3 (fx- l (fx* d2 10))))
+    (let* ((h (fxshr (fx* v 5243) 19)) (l (fx- v (fx* h 100))) (d0 (fxshr (fx* h 205) 11)) (d1 (fx- h (fx* d0 10))) (d2 (fxshr (fx* l 205) 11)) (d3 (fx- l (fx* d2 10))))
       (fxor (fxor (fx+ 48 d0) (fxshl (fx+ 48 d1) 8)) (fxor (fxshl (fx+ 48 d2) 16) (fxshl (fx+ 48 d3) 24)))))
   ;; Pushes one 10-digit zero-padded offset and " 00000 n\r\n" directly into sb (zero idiv for offsets < 10^8).
   (def- push-xref-entry! ((sb !strbuf) (off i64)) -> !strbuf
     (let* ((hi (if (fx< off 100000000) 0 (fx/ off 100000000))) (r1 (fx- off (fx* hi 100000000)))
-           (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000)))
-           (h0 (fxshr (fx* hi 205) 11)) (h1 (fx- hi (fx* h0 10)))
+           (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000))) (h0 (fxshr (fx* hi 205) 11)) (h1 (fx- hi (fx* h0 10)))
            ((s1 !strbuf) (strbuf-push-u16! sb (fxor (fx+ 48 h0) (fxshl (fx+ 48 h1) 8))))
            ((s2 !strbuf) (strbuf-push-u64! s1 (u64-or (dec4-u32 mid) (u64-shl (dec4-u32 lo) 32)))))
       (strbuf-push-u16! (strbuf-push-u64! s2 (u64-or 808464416 (u64-shl 1847603248 32))) 2573)))
   ;; Appends all xref entries to sb.
-  (def- push-xref-entries! ((offs (list i64)) (sb !strbuf)) -> !strbuf
-    (if (null offs) sb (push-xref-entries! (cdr offs) (push-xref-entry! sb (car offs)))))
+  (def- push-xref-entries! ((offs (list i64)) (sb !strbuf)) -> !strbuf (if (null offs) sb (push-xref-entries! (cdr offs) (push-xref-entry! sb (car offs)))))
   ;; The xref table, trailer and startxref for objects 1..n (in order) built in one !strbuf.
   (def- tail ((offs (list i64)) (size i64) (xref-at i64) (id str)) -> str
     (let* (((s0 !strbuf) (strbuf-new (fx+ (fx* 20 size) 160)))
@@ -779,33 +782,23 @@
   ;; Appends string pieces of the first k ObjParts onto reversed acc (for the document ID digest).
   (def- first-part-strs ((xs (list ObjPart)) (k i64) (acc (list str))) -> (list str)
     (if (or (null xs) (fx<= k 0)) (reverse acc)
-      (match (car xs)
-        ((OPStr s) (first-part-strs (cdr xs) (fx- k 1) (cons s acc)))
+      (match (car xs) ((OPStr s) (first-part-strs (cdr xs) (fx- k 1) (cons s acc)))
         ((OPStream h d) (first-part-strs (cdr xs) (fx- k 1) (cons "\nendstream\nendobj\n" (cons d (cons h acc))))))))
   ;; Flattens ObjParts into string chunks in reverse onto acc, appending end-tail at the finish (zero stream copies).
   (def- flat-parts ((xs (list ObjPart)) (end-tail str) (acc (list str))) -> (list str)
     (if (null xs) (reverse (cons end-tail acc))
-      (match (car xs)
-        ((OPStr s) (flat-parts (cdr xs) end-tail (cons s acc)))
+      (match (car xs) ((OPStr s) (flat-parts (cdr xs) end-tail (cons s acc)))
         ((OPStream h d) (flat-parts (cdr xs) end-tail (cons "\nendstream\nendobj\n" (cons d (cons h acc))))))))
   ;; Builds the document bytes: finishes the open page, lays out objects, checks exact size against the output limit, and emits xref/trailer with zero-copy stream assembly.
   (def render ((w0 Writer)) -> (r/Result str str)
-    (let* ((d0 (writer-doc w0))
-           (w (end-page (if (and (null (wdoc-pages d0)) (not (writer-open w0))) (add-page (wdoc-pw d0) (wdoc-ph d0) w0) w0))))
+    (let* ((d0 (writer-doc w0)) (w (end-page (if (and (null (wdoc-pages d0)) (not (writer-open w0))) (add-page (wdoc-pw d0) (wdoc-ph d0) w0) w0))))
       (if (not (ok? w)) (r/Err (writer-err w))
         (bind ((lo Layout) (size i64)) (layout w)
-          (let* ((ps (layout-pages lo))
-                 (kids (strbuf-to-str (push-page-refs! (strbuf-new (fx+ (fx* 10 (len ps)) 16)) (layout-page0 lo) 0)))
-                 (objs (append (list (OPStr (obj 1 (cat "<< /Type /Catalog /Pages 2 0 R"
-                                                        (if (fx> (len (layout-marks lo)) 0) (cat " /Outlines " (str (layout-mark0 lo)) " 0 R /PageMode /UseOutlines") "")
-                                                        " >>")))
+          (let* ((ps (layout-pages lo)) (kids (strbuf-to-str (push-page-refs! (strbuf-new (fx+ (fx* 10 (len ps)) 16)) (layout-page0 lo) 0)))
+                 (objs (append (list (OPStr (obj 1 (cat "<< /Type /Catalog /Pages 2 0 R" (if (fx> (len (layout-marks lo)) 0) (cat " /Outlines " (str (layout-mark0 lo)) " 0 R /PageMode /UseOutlines") "") " >>")))
                                      (OPStr (obj 2 (cat "<< /Type /Pages /Kids [" kids "] /Count " (str (len ps)) " >>")))
-                                     (OPStr (obj 3 (resources-body w lo)))
-                                     (OPStr (obj 4 (info-body (wdoc-info (writer-doc w))))))
-                               (font-objs (layout-fonts lo) (layout-font0 lo) nil)
-                               (imgs-objs lo 0 nil)
-                               (outline-objs lo (layout-page0 lo))
-                               (pages-objs lo 0 nil)))
+                                     (OPStr (obj 3 (resources-body w lo))) (OPStr (obj 4 (info-body (wdoc-info (writer-doc w))))))
+                               (font-objs (layout-fonts lo) (layout-font0 lo) nil) (imgs-objs lo 0 nil) (outline-objs lo (layout-page0 lo)) (pages-objs lo 0 nil)))
                  (header (cat "%PDF-1.7\n%" (bytes-byte 226) (bytes-byte 227) (bytes-byte 207) (bytes-byte 211) "\n"))
                  (body-len (parts-total-len objs (len header))))
             (if (fx> (fx+ body-len (fx+ (fx* 20 size) 256)) (out-cap w)) (r/Err "pdf: output exceeds limit")
@@ -814,8 +807,7 @@
                 (r/Ok (bytes-concat (flat-parts objs (tail offs size body-len id) (list header)))))))))))
   ;; Appends space-separated "n 0 R" page references into sb.
   (def- push-page-refs! ((sb !strbuf) (nums (vec i64)) (i i64)) -> !strbuf
-    (if (fx>= i (len nums)) sb
-      (push-page-refs! (strbuf-push-str! (strbuf-push-i64! (if (fx= i 0) sb (strbuf-push-byte! sb 32)) (at nums i)) " 0 R") nums (fx+ i 1))))
+    (if (fx>= i (len nums)) sb (push-page-refs! (strbuf-push-str! (strbuf-push-i64! (if (fx= i 0) sb (strbuf-push-byte! sb 32)) (at nums i)) " 0 R") nums (fx+ i 1))))
   ;; Font objects in first-use order.
   (def- font-objs ((fs (list i64)) (num i64) (acc (list ObjPart))) -> (list ObjPart)
     (if (null fs) (reverse acc) (font-objs (cdr fs) (fx+ num 1) (cons (OPStr (obj num (font-body (car fs)))) acc)))))
