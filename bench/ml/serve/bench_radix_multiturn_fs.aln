@@ -1,0 +1,901 @@
+;;; bench/ml/serve/bench_radix_multiturn_fs.aln -- Effectful FD-relative filesystem,
+;;; closed-stdio FD pinning, RLIMIT_FSIZE/SIGXFSZ-guarded stdio, atomic 0644 --out publication
+;;; via guard-owned exclusive staged file + directory fsync, pre-launch --out preflight, streaming SHA-256,
+;;; and /proc process tree/env-tag helpers.
+;;;
+;;; Compiles cleanly with `--strict-types -O2 --verify-ir` (non-ACR IR verification).
+;;; Zero `sh -c`, zero `sh/cwd`, zero `sh/with-temp-dir`, zero `pgrep`/`pkill`/`killall`.
+
+(module bench_radix_multiturn_fs
+  (import bench_radix_multiturn_core :as core)
+  (import crypto :as crypto)
+  (import crypto_stream :as cs)
+  (import result :as res)
+  (import result_io :as rio)
+
+  (export
+    rand-hex
+    macos-p
+    dir-exists-p
+    regular-file-exists-p
+    fsize-limit-query
+    StdioGuard stdioguard-p stdioguard-pinned-ok stdioguard-stdout-open stdioguard-stderr-open
+    init-stdio-guard!
+    checked-write-fd
+    emit-stdout
+    emit-stderr
+    emit-stdout-guarded
+    emit-stderr-guarded
+    preflight-out
+    publish-atomic
+    publish-atomic-guarded
+    create-staged-file!
+    cleanup-staged-file!
+    sha256-file-optional
+    self-pid
+    proc-start-time
+    read-proc-stat-pid
+    direct-child-stats
+    list-proc-stats
+    list-proc-stats-any
+    proc-alive-p
+    proc-stopped-p
+    find-tagged-procs
+    collect-tree-pids
+    collect-tree-pids-with-min
+    collect-tree-pids-guarded
+    union-proc-identities
+    find-child-proc)
+
+  ;; ---- Basic FD metadata helpers ----
+
+  ;; True when st_mode represents a regular file (S_IFREG = 0100000 = 32768).
+  (def- regular-mode-p ((mode i64)) -> bool
+    (fx= (fxand mode 61440) 32768))
+
+  ;; True when st_mode represents a directory (S_IFDIR = 0040000 = 16384).
+  (def- dir-mode-p ((mode i64)) -> bool
+    (fx= (fxand mode 61440) 16384))
+
+  ;; Format negative -errno result as "errno N".
+  (def- errno-str ((r i64)) -> str
+    (cat "errno " (str (fx- 0 r))))
+
+  ;; Generate 2*n lowercase hex bytes using sys-random-bytes (no sh dependency).
+  (def rand-hex ((n i64)) -> str !fs-ro
+    (crypto/hex-encode (sys-random-bytes n)))
+
+  ;; True only on macOS (which has no /proc): /proc/self is absent (ENOENT) and SystemVersion.plist is a regular file.
+  (def macos-p () -> bool !fs-ro
+    (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
+      (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-mode-p (at st 3)))))
+
+  ;; True when path exists and resolves (following symlinks) to a directory.
+  (def dir-exists-p ((path str)) -> bool !fs-ro
+    (let ((st (fd-fstatat -100 path 0)))
+      (and (vecp st) (dir-mode-p (at st 3)))))
+
+  ;; True when path exists and resolves (following symlinks) to a regular file.
+  (def regular-file-exists-p ((path str)) -> bool !fs-ro
+    (let ((st (fd-fstatat -100 path 0)))
+      (and (vecp st) (regular-mode-p (at st 3)))))
+
+  ;; Read /proc/self/limits and return (res/Ok -1) for unlimited, (res/Ok lim) for 0 <= lim <= INT64_MAX, or Err.
+  ;; Fails closed without /proc unless positively identified as macOS.
+  (def fsize-limit-query () -> (res/Result int str) (!fs-ro !try)
+    (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
+      ((res/Ok text) (core/parse-fsize-limit text))
+      ((res/Err _e)
+       (if (macos-p)
+         (res/Ok -1)
+         (res/Err "cannot read /proc/self/limits")))))
+
+  ;; True when RLIMIT_FSIZE admits a new file of size bytes.
+  (def- size-admitted-p ((size i64)) -> bool (!fs-ro !try)
+    (match (fsize-limit-query)
+      ((res/Err _e) nil)
+      ((res/Ok lim) (or (< lim 0) (<= size lim)))))
+
+  ;; ---- Closed-Stdio FD Aliasing Guard & RLIMIT_FSIZE / SIGXFSZ-Guarded Stdio ----
+
+  ;; Entry snapshot of FDs 1 & 2 before any files/sockets/pipes are opened.
+  (struct StdioGuard
+    (pinned-ok bool)
+    (stdout-open bool)
+    (stdout-dev int)
+    (stdout-ino int)
+    (stderr-open bool)
+    (stderr-dev int)
+    (stderr-ino int))
+
+  ;; Pin every closed descriptor among FDs 0, 1, 2 to /dev/null so proc-spawn pipes, sockets,
+  ;; or epoll/eventfd descriptors can never reuse FD 0..2.
+  (def- pin-low-fds-loop ((rem i64)) -> bool !fs
+    (if (fx<= rem 0)
+      t
+      (let ((fd (fd-open "/dev/null" 2 0)))
+        (cond
+          ((fx< fd 0) nil)
+          ((fx<= fd 2) (pin-low-fds-loop (fx- rem 1)))
+          (t (fd-close fd) t)))))
+
+  ;; Inspect FDs 0, 1, 2 at process entry BEFORE opening any files/sockets/children, record entry
+  ;; (dev, ino) of FDs 1 & 2, and pin any closed FDs among 0..2 to /dev/null.
+  (def init-stdio-guard! () -> StdioGuard (!fs !fs-ro)
+    (let* ((st1 (fd-fstat 1))
+           (st2 (fd-fstat 2))
+           (o1 (vecp st1))
+           (o2 (vecp st2))
+           (d1 (if o1 (at st1 0) -1))
+           (i1 (if o1 (at st1 1) -1))
+           (d2 (if o2 (at st2 0) -1))
+           (i2 (if o2 (at st2 1) -1))
+           (pin-ok (pin-low-fds-loop 4)))
+      (make-stdioguard pin-ok o1 d1 i1 o2 d2 i2)))
+
+  ;; Write all bytes of text[off..n) to open fd via sys-fd-write-bytes, failing on <= 0 or exception.
+  (def- write-fd-loop ((fd i64) (text str) (off i64) (n i64)) -> bool (!io !fs !try)
+    (if (fx>= off n)
+      t
+      (let ((tr (xa-try (lambda () -> i64 (sys-fd-write-bytes fd text off (fx- n off))))))
+        (if (and (eq (at tr 0) 'ok) (fixnump (at tr 1)) (fx> (at tr 1) 0))
+          (write-fd-loop fd text (fx+ off (at tr 1)) n)
+          nil))))
+
+  ;; Check whether writing n bytes to regular file fd is admitted under RLIMIT_FSIZE without triggering SIGXFSZ.
+  (def- regular-fd-admits-p ((fd i64) (file-size int) (n i64)) -> bool (!fs-ro !try)
+    (if (fx<= n 0)
+      t
+      (match (fsize-limit-query)
+        ((res/Err _e) nil)
+        ((res/Ok lim)
+         (if (< lim 0)
+           t
+           (match (rio/try-result (lambda () -> str (read-file (cat "/proc/self/fdinfo/" (str fd)))))
+             ((res/Err _e) nil)
+             ((res/Ok fdinfo-text)
+              (match (core/parse-fdinfo fdinfo-text)
+                ((res/Err _e) nil)
+                ((res/Ok info) (core/check-regular-write-budget lim file-size info n))))))))))
+
+  ;; Write text completely to fd (typically 1 or 2).
+  ;; Fails closed on fd-fstat error; for regular files, checks /proc/self/limits and /proc/self/fdinfo/<fd>
+  ;; (exact line-start pos: and octal flags: O_APPEND bit 02000) so >, >>, 1<>, and 2> never hit SIGXFSZ (153).
+  (def checked-write-fd ((fd i64) (text str)) -> bool (!io !fs-ro !fs !try)
+    (let ((st (fd-fstat fd)))
+      (if (not (vecp st))
+        nil
+        (let* ((mode (at st 3))
+               (size (at st 4))
+               (n (len text))
+               (ok (if (regular-mode-p mode) (regular-fd-admits-p fd size n) t)))
+          (if ok (write-fd-loop fd text 0 n) nil)))))
+
+  ;; Checked write to fd verifying it was open at entry AND still has the exact entry (dev, ino).
+  (def- checked-write-fd-guarded ((fd i64) (was-open bool) (dev int) (ino int) (text str)) -> bool (!io !fs-ro !fs !try)
+    (if (not was-open)
+      nil
+      (let ((st (fd-fstat fd)))
+        (if (or (not (vecp st)) (not (= (at st 0) dev)) (not (= (at st 1) ino)))
+          nil
+          (let* ((mode (at st 3))
+                 (size (at st 4))
+                 (n (len text))
+                 (ok (if (regular-mode-p mode) (regular-fd-admits-p fd size n) t)))
+            (if ok (write-fd-loop fd text 0 n) nil))))))
+
+  ;; Checked write to stdout (fd 1).
+  (def emit-stdout ((text str)) -> bool (!io !fs-ro !fs !try)
+    (checked-write-fd 1 text))
+
+  ;; Checked write to stderr (fd 2).
+  (def emit-stderr ((text str)) -> bool (!io !fs-ro !fs !try)
+    (checked-write-fd 2 text))
+
+  ;; Identity-verified guarded write to stdout (fd 1).
+  (def emit-stdout-guarded ((g StdioGuard) (text str)) -> bool (!io !fs-ro !fs !try)
+    (checked-write-fd-guarded 1 (stdioguard-stdout-open g)
+                              (stdioguard-stdout-dev g) (stdioguard-stdout-ino g) text))
+
+  ;; Identity-verified guarded write to stderr (fd 2).
+  (def emit-stderr-guarded ((g StdioGuard) (text str)) -> bool (!io !fs-ro !fs !try)
+    (checked-write-fd-guarded 2 (stdioguard-stderr-open g)
+                              (stdioguard-stderr-dev g) (stdioguard-stderr-ino g) text))
+
+  ;; ---- Atomic 0644 --out JSON Publication (Guard-Owned Staged File + Dir Fsync + Preflight) ----
+
+  ;; True when open regular file descriptor fd still matches (dev, ino) of name in dir (AT_SYMLINK_NOFOLLOW).
+  (def- same-regular-file-p ((fd i64) (dir i64) (name str)) -> bool !fs-ro
+    (let ((a (fd-fstat fd)) (b (fd-fstatat dir name 1)))
+      (and (vecp a) (vecp b)
+           (regular-mode-p (at a 3))
+           (regular-mode-p (at b 3))
+           (equal (at a 0) (at b 0))
+           (equal (at a 1) (at b 1)))))
+
+  ;; True when name in dir is absent (ENOENT) or a regular non-symlink file.
+  (def- target-regular-or-absent-p ((dir i64) (name str)) -> (res/Result bool str) !fs-ro
+    (let ((st (fd-fstatat dir name 1)))
+      (cond
+        ((equal st -2) (res/Ok t))
+        ((and (vecp st) (regular-mode-p (at st 3))) (res/Ok t))
+        ((vecp st) (res/Err "not a regular file"))
+        (t (res/Err (errno-str st))))))
+
+  ;; Write all bytes of text to fd starting at off via fd-pwrite; fail immediately on <= 0 (including pwrite64:retval=0).
+  (def- pwrite-all-loop ((fd i64) (text str) (off i64) (n i64)) -> (? str) !fs
+    (if (fx>= off n)
+      nil
+      (let* ((chunk (if (fx= off 0) text (sub text off n)))
+             (w (fd-pwrite fd chunk off)))
+        (cond
+          ((fx< w 0) (errno-str w))
+          ((fx= w 0) "incomplete write")
+          (t (pwrite-all-loop fd text (fx+ off w) n))))))
+
+  ;; Read back the entire staged output fd in bounded 64 KiB chunks via fd-pread and verify
+  ;; exact byte-for-byte equality with text, EOF at n, and fstat regular-file size == n.
+  (def- verify-readback-loop ((fd i64) (text str) (off i64) (n i64)) -> (? str) (!fs-ro !try)
+    (if (fx>= off n)
+      (let ((eof-tr (xa-try (lambda () -> str (fd-pread fd 1 n)))))
+        (cond
+          ((not (eq (at eof-tr 0) 'ok)) "staged file readback I/O error at EOF")
+          ((fx> (len (at eof-tr 1)) 0) "staged file readback trailing bytes past expected EOF")
+          (t
+           (let ((st (fd-fstat fd)))
+             (if (and (vecp st) (regular-mode-p (at st 3)) (= (at st 4) n))
+               nil
+               "staged file size mismatch after readback")))))
+      (let* ((rem (fx- n off))
+             (want (if (fx< rem 65536) rem 65536))
+             (tr (xa-try (lambda () -> str (fd-pread fd want off)))))
+        (if (not (eq (at tr 0) 'ok))
+          "staged file readback I/O error"
+          (let* ((got (at tr 1))
+                 (glen (len got)))
+            (cond
+              ((fx<= glen 0) "staged file readback truncated")
+              ((not (equal got (sub text off (fx+ off glen)))) "staged file readback content mismatch")
+              (t (verify-readback-loop fd text (fx+ off glen) n))))))))
+
+  ;; Write, fsync, and bounded-chunk fd-pread verify text in open read/write staged fd inside
+  ;; stage-dir-fd, verify (dev, ino) identity and target regularity, atomically rename
+  ;; into dir/leaf, and fsync dir for crash durability.
+  ;; Commit-point semantics: once fd-renameat2 returns 0, tmp is never unlinked even if dir fsync fails.
+  (def- fill-and-rename ((fd i64) (stage-fd i64) (tmp str) (dir i64) (leaf str) (text str)) -> (? str) (!fs !fs-ro !try)
+    (let ((werr (pwrite-all-loop fd text 0 (len text))))
+      (if (not (null werr))
+        (progn (if (same-regular-file-p fd stage-fd tmp) (fd-unlinkat stage-fd tmp 0) 0) werr)
+        (let ((serr (let ((r (fd-fsync fd))) (if (fx< r 0) (errno-str r) nil))))
+          (if (not (null serr))
+            (progn (if (same-regular-file-p fd stage-fd tmp) (fd-unlinkat stage-fd tmp 0) 0) serr)
+            (let ((rerr (verify-readback-loop fd text 0 (len text))))
+              (if (not (null rerr))
+                (progn (if (same-regular-file-p fd stage-fd tmp) (fd-unlinkat stage-fd tmp 0) 0) rerr)
+                (match (target-regular-or-absent-p dir leaf)
+                  ((res/Err e)
+                   (if (same-regular-file-p fd stage-fd tmp) (fd-unlinkat stage-fd tmp 0) 0)
+                   e)
+                  ((res/Ok _ok)
+                   (if (not (same-regular-file-p fd stage-fd tmp))
+                     "temporary file was replaced"
+                     (let ((rr (fd-renameat2 stage-fd tmp dir leaf 0)))
+                       (if (fx= rr 0)
+                         ;; Commit point reached: publication succeeded in dir/leaf; do NOT unlink tmp.
+                         ;; Now fsync the parent directory fd for rename durability.
+                         (let ((dr (fd-fsync dir)))
+                           (if (fx< dr 0) (errno-str dr) nil))
+                         (progn
+                           (if (same-regular-file-p fd stage-fd tmp) (fd-unlinkat stage-fd tmp 0) 0)
+                           (errno-str rr))))))))))))))
+
+  ;; Walk parent directories of path linearly using fd-openat (576 = O_DIRECTORY | O_NOFOLLOW),
+  ;; creating missing non-symlink parent directories with fd-mkdirat (0755 = 493) and fsyncing
+  ;; each parent directory immediately after creating a new child directory for crash durability.
+  ;; Consumes dir and returns the pinned parent directory fd or -errno.
+  (def- walk-or-mkdir-parents ((dir i64) (path str) (i i64)) -> i64 !fs
+    (let ((slash (string-find path "/" i)))
+      (cond
+        ((or (fx< dir 0) (fx< slash 0)) dir)
+        ((fx= slash i) (walk-or-mkdir-parents dir path (fx+ i 1)))
+        (t (let* ((comp (sub path i slash))
+                  (opened (fd-openat dir comp 576 0))
+                  (next (if (fx= opened -2)
+                          (let ((mk (fd-mkdirat dir comp 493)))
+                            (cond
+                              ((fx= mk 0)
+                               (let ((sr (fd-fsync dir)))
+                                 (if (fx< sr 0) sr (fd-openat dir comp 576 0))))
+                              ((fx= mk -17) (fd-openat dir comp 576 0))
+                              (t mk)))
+                          opened)))
+             (fd-close dir)
+             (walk-or-mkdir-parents next path (fx+ slash 1)))))))
+
+  ;; Extract the leaf component of a validated path (no trailing '/').
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx<= i 0) -1)
+      ((fx= (byte s (fx- i 1)) 47) (fx- i 1))
+      (t (last-slash s (fx- i 1)))))
+
+  (def- path-leaf ((path str)) -> str
+    (let* ((n (len path))
+           (pos (last-slash path n)))
+      (if (fx< pos 0) path (sub path (fx+ pos 1) n))))
+
+  ;; Extract the parent directory portion of a validated path ("." if no '/', "/" if at root).
+  (def- path-parent ((path str)) -> str
+    (let ((pos (last-slash path (len path))))
+      (cond
+        ((fx< pos 0) ".")
+        ((fx= pos 0) "/")
+        (t (sub path 0 pos)))))
+
+  ;; Open an existing directory path component-by-component with O_DIRECTORY | O_NOFOLLOW (never following symlinks).
+  (def- walk-dir-nofollow-loop ((dir i64) (path str) (i i64) (n i64)) -> i64 !fs
+    (cond
+      ((or (fx< dir 0) (fx>= i n)) dir)
+      ((fx= (byte path i) 47) (walk-dir-nofollow-loop dir path (fx+ i 1) n))
+      (t (let* ((slash (string-find path "/" i))
+                (end (if (fx< slash 0) n slash))
+                (comp (sub path i end)))
+           (if (equal comp ".")
+             (walk-dir-nofollow-loop dir path end n)
+             (let ((next (fd-openat dir comp 576 0)))
+               (fd-close dir)
+               (walk-dir-nofollow-loop next path end n)))))))
+
+  (def- open-dir-nofollow ((path str)) -> i64 !fs
+    (let* ((n (len path))
+           (root (if (and (fx> n 0) (fx= (byte path 0) 47)) "/" "."))
+           (start-fd (fd-open root 576 0)))
+      (if (fx< start-fd 0)
+        start-fd
+        (walk-dir-nofollow-loop start-fd path 0 n))))
+
+  ;; Read /proc/self/status Umask: and CapEff: low nibble. Returns nil if unreadable (e.g. macOS or EMFILE).
+  (def- query-proc-status-umask-caps () -> (? (pair i64 i64)) (!fs-ro !try)
+    (match (rio/try-result (lambda () -> str (read-file "/proc/self/status")))
+      ((res/Err _e) nil)
+      ((res/Ok text)
+       (match (core/parse-proc-status-umask-caps text)
+         ((res/Err _e) nil)
+         ((res/Ok pr) pr)))))
+
+  ;; True when current process umask/capabilities allow reopening a newly created mode-0644 file O_RDWR
+  ;; (owner rw = 0600 = 384, bypassed by CAP_DAC_OVERRIDE bit 1 = 2).
+  (def- umask-allows-rw-file-p () -> bool (!fs-ro !try)
+    (let ((uc (query-proc-status-umask-caps)))
+      (if (null uc)
+        t
+        (or (not (fx= (fxand (cdr uc) 2) 0))
+            (fx= (fxand (car uc) 384) 0)))))
+
+  ;; Read (dev, ino, mode) of open descriptor fd via fd-fstat, falling back to /proc/self/fd/<fd>
+  ;; ONLY when fd-fstat fails (follows the open fd magic symlink, never a directory pathname).
+  (def- open-fd-dev-ino-mode ((fd i64)) -> (? (tuple int int i64)) !fs-ro
+    (let ((st (fd-fstat fd)))
+      (if (vecp st)
+        (vec (at st 0) (at st 1) (at st 3))
+        (let ((st2 (fd-fstatat -100 (cat "/proc/self/fd/" (str fd)) 0)))
+          (if (vecp st2)
+            (vec (at st2 0) (at st2 1) (at st2 3))
+            nil)))))
+
+  ;; Unlink regular file name in dir ONLY when its AT_SYMLINK_NOFOLLOW (dev, ino) matches the
+  ;; open descriptor fd's exact (dev, ino) and both are regular files (zero identity-free unlinks).
+  (def- unlink-owned-file-if-same! ((fd i64) (dir i64) (name str)) -> bool (!fs !fs-ro)
+    (let ((a (open-fd-dev-ino-mode fd))
+          (b (fd-fstatat dir name 1)))
+      (if (and (not (null a)) (vecp b)
+               (regular-mode-p (at a 2))
+               (regular-mode-p (at b 3))
+               (= (at a 0) (at b 0))
+               (= (at a 1) (at b 1)))
+        (fx= (fd-unlinkat dir name 0) 0)
+        nil)))
+
+  ;; Create an exclusive staged regular file (mode 0644 subject to umask) inside parent-dir after
+  ;; verifying parent-dir via O_DIRECTORY | O_NOFOLLOW matches exact (parent-dev, parent-ino).
+  ;; Owned and invoked by detached --internal-guard so the guard creates the file via a single atomic
+  ;; O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC openat (zero mkdirat->openat gap, zero stray
+  ;; files on EACCES/EMFILE, zero identity-free unlinks) and records exact (stage-dev, stage-ino)
+  ;; before returning STAGEOK to the runner.
+  (def create-staged-file! ((mk core/GuardMkStage)) -> (res/Result core/GuardStage str) (!fs !fs-ro !try)
+    (if (not (umask-allows-rw-file-p))
+      (res/Err "errno 13")
+      (let ((pfd (open-dir-nofollow (core/guardmkstage-parent-dir mk))))
+        (if (fx< pfd 0)
+          (res/Err (errno-str pfd))
+          (unwind-protect
+            (let ((pst (fd-fstat pfd)))
+              (if (or (not (vecp pst))
+                      (not (dir-mode-p (at pst 3)))
+                      (not (= (at pst 0) (core/guardmkstage-parent-dev mk)))
+                      (not (= (at pst 1) (core/guardmkstage-parent-ino mk))))
+                (res/Err "staging parent directory identity mismatch")
+                (let* ((stage (core/guardmkstage-stage-name mk))
+                       (sfd (fd-openat pfd stage 78 420)))
+                  (if (fx< sfd 0)
+                    (res/Err (errno-str sfd))
+                    (unwind-protect
+                      (let ((sst (fd-fstat sfd))
+                            (pst2 (fd-fstat pfd))
+                            (cst (fd-fstatat pfd stage 1)))
+                        (cond
+                          ((or (not (vecp pst2))
+                               (not (dir-mode-p (at pst2 3)))
+                               (not (= (at pst2 0) (core/guardmkstage-parent-dev mk)))
+                               (not (= (at pst2 1) (core/guardmkstage-parent-ino mk))))
+                           (unlink-owned-file-if-same! sfd pfd stage)
+                           (res/Err "staging parent directory identity mismatch"))
+                          ((or (not (vecp sst))
+                               (not (regular-mode-p (at sst 3))))
+                           (unlink-owned-file-if-same! sfd pfd stage)
+                           (res/Err "staging file identity mismatch"))
+                          ((or (not (vecp cst))
+                               (not (regular-mode-p (at cst 3)))
+                               (not (= (at sst 0) (at cst 0)))
+                               (not (= (at sst 1) (at cst 1))))
+                           (res/Err "staging file identity mismatch"))
+                          (t
+                           (res/Ok (core/make-guardstage (at pst2 0) (at pst2 1)
+                                                         (at sst 0) (at sst 1)
+                                                         stage (core/guardmkstage-parent-dir mk))))))
+                      (fd-close sfd))))))
+            (fd-close pfd))))))
+
+  ;; Safely remove an uncommitted staged regular file owned by --internal-guard after verifying
+  ;; both parent directory (dev, ino) via O_DIRECTORY | O_NOFOLLOW and staged file (dev, ino)
+  ;; + S_IFREG via AT_SYMLINK_NOFOLLOW. NEVER touches foreign files, directories, symlinks,
+  ;; or the committed --out destination.
+  (def cleanup-staged-file! ((gs core/GuardStage)) -> bool (!fs !fs-ro)
+    (let ((pfd (open-dir-nofollow (core/guardstage-parent-dir gs))))
+      (if (fx< pfd 0)
+        nil
+        (unwind-protect
+          (let ((pst (fd-fstat pfd)))
+            (if (or (not (vecp pst))
+                    (not (dir-mode-p (at pst 3)))
+                    (not (= (at pst 0) (core/guardstage-parent-dev gs)))
+                    (not (= (at pst 1) (core/guardstage-parent-ino gs))))
+              nil
+              (let* ((stage (core/guardstage-stage-name gs))
+                     (cst (fd-fstatat pfd stage 1)))
+                (if (and (vecp cst)
+                         (regular-mode-p (at cst 3))
+                         (= (at cst 0) (core/guardstage-stage-dev gs))
+                         (= (at cst 1) (core/guardstage-stage-ino gs)))
+                  (fx= (fd-unlinkat pfd stage 0) 0)
+                  nil))))
+          (fd-close pfd)))))
+
+  ;; Probe whether open dir fd is writable and newly created mode-0644 files can be opened O_RDWR
+  ;; under current umask/capabilities. Uses a single atomic O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW
+  ;; file creation (mode 0600, zero mkdirat->openat gap) and unlinks ONLY after exact (dev, ino) +
+  ;; S_IFREG verification.
+  (def- probe-dir-writable ((dir i64)) -> (? str) (!fs !fs-ro !try)
+    (if (not (umask-allows-rw-file-p))
+      "errno 13"
+      (let ((pst (fd-fstat dir)))
+        (if (or (not (vecp pst)) (not (dir-mode-p (at pst 3))))
+          "cannot stat output parent directory"
+          (let* ((probe (cat ".bench_radix_preflight." (rand-hex 8)))
+                 (fd (fd-openat dir probe 78 384)))
+            (if (fx< fd 0)
+              (errno-str fd)
+              (unwind-protect
+                (let ((st (fd-fstat fd))
+                      (cst (fd-fstatat dir probe 1)))
+                  (cond
+                    ((or (not (vecp st)) (not (regular-mode-p (at st 3))))
+                     (unlink-owned-file-if-same! fd dir probe)
+                     "preflight file identity mismatch")
+                    ((or (not (vecp cst))
+                         (not (regular-mode-p (at cst 3)))
+                         (not (= (at st 0) (at cst 0)))
+                         (not (= (at st 1) (at cst 1))))
+                     "preflight file identity mismatch")
+                    ((fx= (fd-unlinkat dir probe 0) 0) nil)
+                    (t "failed to remove preflight file")))
+                (fd-close fd))))))))
+
+  ;; Walk existing parent directories of path WITHOUT creating missing directories.
+  ;; Returns (cons deepest-existing-dir-fd reached-immediate-parent-bool) or (cons -errno nil).
+  (def- walk-existing-parents ((dir i64) (path str) (i i64)) -> (pair i64 bool) !fs
+    (let ((slash (string-find path "/" i)))
+      (cond
+        ((fx< dir 0) (cons dir nil))
+        ((fx< slash 0) (cons dir t))
+        ((fx= slash i) (walk-existing-parents dir path (fx+ i 1)))
+        (t (let* ((comp (sub path i slash))
+                  (opened (fd-openat dir comp 576 0)))
+             (cond
+               ((fx= opened -2) (cons dir nil))
+               ((fx< opened 0) (fd-close dir) (cons opened nil))
+               (t (fd-close dir) (walk-existing-parents opened path (fx+ slash 1)))))))))
+
+  ;; Pre-launch --out preflight: verifies path shape, RLIMIT_FSIZE >= min-bytes, non-symlink
+  ;; ancestor chain, target not symlink/FIFO/dir, and writable parent directory BEFORE spawning server.
+  (def preflight-out ((path str) (min-bytes i64)) -> (res/Result bool str) (!fs !fs-ro !try)
+    (let ((bad (core/validate-out-path path)))
+      (cond
+        ((not (null bad))
+         (res/Err (cat "ERROR: cannot write " path " (" bad ")")))
+        ((not (size-admitted-p min-bytes))
+         (res/Err (cat "ERROR: file size limit is unknown or too small for " path)))
+        (t
+         (let* ((root (if (fx= (byte path 0) 47) "/" "."))
+                (start-fd (fd-open root 576 0))
+                (res-walk (walk-existing-parents start-fd path 0))
+                (dfd (car res-walk))
+                (at-parent (cdr res-walk)))
+           (if (fx< dfd 0)
+             (res/Err (cat "ERROR: cannot write " path " (cannot open its directory, " (errno-str dfd) ")"))
+             (let ((cause
+                     (unwind-protect
+                       (if at-parent
+                         (match (target-regular-or-absent-p dfd (path-leaf path))
+                           ((res/Err e) e)
+                           ((res/Ok _ok) (probe-dir-writable dfd)))
+                         (probe-dir-writable dfd))
+                       (fd-close dfd))))
+               (if (null cause)
+                 (res/Ok t)
+                 (res/Err (cat "ERROR: cannot write " path " (" cause ")"))))))))))
+
+  ;; Stage the output in an exclusive regular file (mode 0644 subject to umask) created and owned by
+  ;; create-stage (the detached --internal-guard in normal runs, so the guard records exact
+  ;; (parent-dev, parent-ino, stage-dev, stage-ino) BEFORE returning the stage file to the runner).
+  ;; Opens the stage file with O_RDWR | O_NOFOLLOW | O_NONBLOCK | REGONLY (450), verifies exact
+  ;; (stage-dev, stage-ino) + size 0, writes & bounded-pread-verifies text, publishes atomically via
+  ;; fd-renameat2 into dir/leaf, fsyncs dir, and clears guard ownership via clear-stage.
+  (def- (publish-in-dir !e) ((dir i64) (parent-dir str) (leaf str) (text str)
+                             (create-stage (fn (core/GuardMkStage) (res/Result core/GuardStage str) !e))
+                             (clear-stage (fn (bool) bool !e))) -> (? str) (!fs !fs-ro !try !e)
+    (match (target-regular-or-absent-p dir leaf)
+      ((res/Err e) e)
+      ((res/Ok _ok)
+       (let ((pst (fd-fstat dir)))
+         (if (not (vecp pst))
+           "cannot stat output parent directory"
+           (let* ((stage (cat ".bench_radix_multiturn." (rand-hex 12)))
+                  (mk (core/make-guardmkstage (at pst 0) (at pst 1) stage parent-dir)))
+             (match (funcall create-stage mk)
+               ((res/Err e) e)
+               ((res/Ok gs)
+                (let ((fd (fd-openat dir stage 450 0)))
+                  (cond
+                    ((fx< fd 0)
+                     (funcall clear-stage t)
+                     (let ((cst (fd-fstatat dir stage 1)))
+                       (if (and (vecp cst)
+                                (regular-mode-p (at cst 3))
+                                (= (at cst 0) (core/guardstage-stage-dev gs))
+                                (= (at cst 1) (core/guardstage-stage-ino gs)))
+                         (fd-unlinkat dir stage 0)
+                         0))
+                     (errno-str fd))
+                    (t
+                     (let ((sst (fd-fstat fd)))
+                       (if (or (not (vecp sst))
+                               (not (regular-mode-p (at sst 3)))
+                               (not (= (at sst 0) (core/guardstage-stage-dev gs)))
+                               (not (= (at sst 1) (core/guardstage-stage-ino gs)))
+                               (not (= (at sst 4) 0))
+                               (not (same-regular-file-p fd dir stage)))
+                         (progn
+                           (fd-close fd)
+                           (funcall clear-stage t)
+                           (let ((cst (fd-fstatat dir stage 1)))
+                             (if (and (vecp cst)
+                                      (regular-mode-p (at cst 3))
+                                      (= (at cst 0) (core/guardstage-stage-dev gs))
+                                      (= (at cst 1) (core/guardstage-stage-ino gs)))
+                               (fd-unlinkat dir stage 0)
+                               0))
+                           "staging file identity mismatch")
+                         (let ((err (unwind-protect
+                                      (fill-and-rename fd dir stage dir leaf text)
+                                      (fd-close fd))))
+                           (funcall clear-stage (not (null err)))
+                           err))))))))))))))
+
+  ;; Atomically publish text to path (mode 0644 subject to umask) with guard-owned staged file,
+  ;; bounded fd-pread readback verification, dir fsync, and stage-ownership callbacks.
+  ;; Rejects invalid paths AND RLIMIT_FSIZE overflow BEFORE walking or creating any parent directories.
+  (def (publish-atomic-guarded !e) ((path str) (text str)
+                                    (create-stage (fn (core/GuardMkStage) (res/Result core/GuardStage str) !e))
+                                    (clear-stage (fn (bool) bool !e)))
+    -> (res/Result bool str) (!fs !fs-ro !try !e)
+    (let ((bad (core/validate-out-path path)))
+      (cond
+        ((not (null bad))
+         (res/Err (cat "ERROR: cannot write " path " (" bad ")")))
+        ((not (size-admitted-p (len text)))
+         (res/Err (cat "ERROR: file size limit is unknown or too small for " path)))
+        (t
+         (let* ((root (if (fx= (byte path 0) 47) "/" "."))
+                (start-fd (fd-open root 576 0))
+                (dir (walk-or-mkdir-parents start-fd path 0)))
+           (if (fx< dir 0)
+             (res/Err (cat "ERROR: cannot write " path " (cannot open its directory, " (errno-str dir) ")"))
+             (let ((cause (unwind-protect
+                            (publish-in-dir dir (path-parent path) (path-leaf path) text create-stage clear-stage)
+                            (fd-close dir))))
+               (if (null cause)
+                 (res/Ok t)
+                 (res/Err (cat "ERROR: cannot write " path " (" cause ")"))))))))))
+
+  ;; Atomically publish text to path without external guard callbacks.
+  (def publish-atomic ((path str) (text str)) -> (res/Result bool str) (!fs !fs-ro !try)
+    (publish-atomic-guarded path text
+                            (lambda ((mk core/GuardMkStage)) -> (res/Result core/GuardStage str)
+                              (create-staged-file! mk))
+                            (lambda ((_clean bool)) -> bool t)))
+
+  ;; ---- Streaming SHA-256 of Optional --binary-path (Follows Symlinks, Matches Python) ----
+
+  (def- hash-blocks ((fd i64) (size i64) (sha cs/Sha256Stream)) -> (res/Result str str) !fs-ro
+    (let ((off (cs/sha256stream-total-bytes sha)))
+      (if (fx>= off size)
+        (res/Ok (crypto/hex-encode (cs/sha256-stream-final sha)))
+        (let* ((want (if (fx< (fx- size off) 1048576) (fx- size off) 1048576))
+               (block (fd-pread fd want off)))
+          (if (or (not (stringp block)) (fx= (len block) 0))
+            (res/Err "unexpected end of file while hashing binary")
+            (match (cs/sha256-stream-update sha block)
+              ((res/Err e) (res/Err e))
+              ((res/Ok next) (hash-blocks fd size next))))))))
+
+  ;; Hash --binary-path if non-empty and present (following symlinks via NONBLOCK|REGONLY = 384, matching Python);
+  ;; return "" if empty or ENOENT/dangling symlink.
+  (def sha256-file-optional ((path str)) -> (res/Result str str) (!fs !fs-ro !try)
+    (if (equal path "")
+      (res/Ok "")
+      (let ((fd (fd-open path 384 0)))
+        (cond
+          ((fx= fd -2) (res/Ok ""))
+          ((fx< fd 0) (res/Err (cat "ERROR: cannot open --binary-path " path " (" (errno-str fd) ")")))
+          (t (unwind-protect
+               (let ((st (fd-fstat fd)))
+                 (if (not (vecp st))
+                   (res/Err (cat "ERROR: cannot stat --binary-path " path))
+                   (match (hash-blocks fd (at st 4) (cs/sha256-stream-init))
+                     ((res/Err e) (res/Err (cat "ERROR: cannot hash --binary-path " path ": " e)))
+                     ((res/Ok hex)
+                      (if (equal (fd-fstat fd) st)
+                        (res/Ok hex)
+                        (res/Err (cat "ERROR: --binary-path changed while hashing: " path)))))))
+               (fd-close fd)))))))
+
+  ;; ---- /proc Process Tree & Env-Tag Sweep Helpers (Zero sh -c, Zero pgrep/pkill/killall) ----
+
+  ;; Current process PID read directly from /proc/self symlink, or -1 if /proc is unavailable.
+  (def self-pid () -> i64 (!fs-ro !try)
+    (match (rio/try-result (lambda () -> (? str) (sys-readlink "/proc/self")))
+      ((res/Err _e) -1)
+      ((res/Ok link)
+       (if (null link)
+         -1
+         (match (core/parse-u64-decimal link)
+           ((res/Err _e) -1)
+           ((res/Ok v) (if (and (fixnump v) (>= v 1) (<= v 4194304)) (let ((k 1)) (vec-ref (vec 0 v) k)) -1)))))))
+
+  ;; Read /proc/<pid>/stat, returning ProcStat (any state including zombie) or nil if absent/unreadable.
+  (def- read-proc-stat-any ((pid-str str)) -> (? core/ProcStat) (!fs-ro !try)
+    (match (rio/try-result (lambda () -> str (read-file (cat "/proc/" pid-str "/stat"))))
+      ((res/Err _e) nil)
+      ((res/Ok text) (core/parse-proc-stat-any text))))
+
+  ;; O(1) read of /proc/<pid>/stat for a specific PID.
+  (def read-proc-stat-pid ((pid i64)) -> (? core/ProcStat) (!fs-ro !try)
+    (if (fx<= pid 0) nil (read-proc-stat-any (str pid))))
+
+  ;; Return all direct child ProcStat entries (including zombies) of parent-pid.
+  (def- collect-direct-children ((ps (list core/ProcStat)) (parent-pid i64) (acc (list core/ProcStat))) -> (list core/ProcStat)
+    (if (null ps)
+      acc
+      (let ((p (car ps)))
+        (collect-direct-children (cdr ps) parent-pid
+                                 (if (fx= (core/procstat-ppid p) parent-pid) (cons p acc) acc)))))
+
+  (def direct-child-stats ((parent-pid i64)) -> (list core/ProcStat) (!fs-ro !try)
+    (if (fx<= parent-pid 0) nil (collect-direct-children (list-proc-stats-any) parent-pid nil)))
+
+  ;; Scan /proc directory entries and return parsed ProcStat list (either all states or live-only).
+  (def- scan-proc-names ((names (list str)) (live-only bool) (acc (list core/ProcStat))) -> (list core/ProcStat) (!fs-ro !try)
+    (if (null names)
+      acc
+      (let ((nm (car names)))
+        (if (and (fx> (len nm) 0) (fx>= (byte nm 0) 48) (fx<= (byte nm 0) 57))
+          (let ((ps (read-proc-stat-any nm)))
+            (if (and (not (null ps)) (or (not live-only) (core/procstat-alive-p ps)))
+              (scan-proc-names (cdr names) live-only (cons ps acc))
+              (scan-proc-names (cdr names) live-only acc)))
+          (scan-proc-names (cdr names) live-only acc)))))
+
+  ;; Return all live (non-zombie/non-dead) processes from /proc.
+  (def list-proc-stats () -> (list core/ProcStat) (!fs-ro !try)
+    (let ((entries (sys-readdir-result "/proc")))
+      (if (fixnump entries) nil (scan-proc-names entries t nil))))
+
+  ;; Return all processes from /proc including zombies (used to detect instant child exits).
+  (def list-proc-stats-any () -> (list core/ProcStat) (!fs-ro !try)
+    (let ((entries (sys-readdir-result "/proc")))
+      (if (fixnump entries) nil (scan-proc-names entries nil nil))))
+
+  ;; True when process p is still alive (non-zombie/dead) with the exact same (pid, start-time) identity.
+  (def proc-alive-p ((p core/ProcStat)) -> bool (!fs-ro !try)
+    (let ((cur (read-proc-stat-any (str (core/procstat-pid p)))))
+      (and (not (null cur))
+           (core/procstat-alive-p cur)
+           (fx= (core/procstat-start-time cur) (core/procstat-start-time p)))))
+
+  ;; True when process p is alive with exact same (pid, start-time) AND currently stopped ('T' or 't').
+  (def proc-stopped-p ((p core/ProcStat)) -> bool (!fs-ro !try)
+    (match (rio/try-result (lambda () -> str (read-file (cat "/proc/" (str (core/procstat-pid p)) "/stat"))))
+      ((res/Err _e) nil)
+      ((res/Ok text)
+       (let ((cur (core/parse-proc-stat-any text)))
+         (and (not (null cur))
+              (core/procstat-alive-p cur)
+              (fx= (core/procstat-start-time cur) (core/procstat-start-time p))
+              (core/proc-stat-stopped-p text))))))
+
+  ;; True when /proc/<pid>/environ contains exact NUL-delimited needle (e.g. "ALIEN_RADIX_TAG=...").
+  (def- proc-has-tag-p ((pid i64) (needle str)) -> bool (!fs-ro !try)
+    (if (equal needle "")
+      nil
+      (match (rio/try-result (lambda () -> str (read-file (cat "/proc/" (str pid) "/environ"))))
+        ((res/Err _e) nil)
+        ((res/Ok env-bytes) (core/environ-has-tag-p env-bytes needle)))))
+
+  ;; Return start-time of pid (or 0 if unavailable) so /proc scans skip older unrelated processes.
+  (def proc-start-time ((pid i64)) -> i64 (!fs-ro !try)
+    (if (fx<= pid 0)
+      0
+      (let ((cur (read-proc-stat-any (str pid))))
+        (if (null cur) 0 (core/procstat-start-time cur)))))
+
+  ;; Return all live processes in /proc (excluding my-pid, excl-pid, ignore-kids identities, and processes older than min-st) carrying exact env entry needle.
+  (def- filter-tagged-loop ((ps (list core/ProcStat)) (needle str) (my-pid i64) (excl-pid i64) (min-st i64)
+                            (ignore-kids (list core/ProcStat)) (acc (list core/ProcStat)))
+    -> (list core/ProcStat) (!fs-ro !try)
+    (if (null ps)
+      acc
+      (let ((p (car ps)))
+        (if (and (not (fx= (core/procstat-pid p) my-pid))
+                 (not (fx= (core/procstat-pid p) excl-pid))
+                 (not (identity-in-p p ignore-kids))
+                 (or (fx<= min-st 0) (fx>= (core/procstat-start-time p) min-st))
+                 (proc-has-tag-p (core/procstat-pid p) needle))
+          (filter-tagged-loop (cdr ps) needle my-pid excl-pid min-st ignore-kids (cons p acc))
+          (filter-tagged-loop (cdr ps) needle my-pid excl-pid min-st ignore-kids acc)))))
+
+  (def find-tagged-procs ((needle str) (my-pid i64)) -> (list core/ProcStat) (!fs-ro !try)
+    (if (equal needle "")
+      nil
+      (filter-tagged-loop (list-proc-stats) needle my-pid -1 (proc-start-time my-pid) nil nil)))
+
+  ;; Find the newest direct child of parent-pid not in ignore-pids (including zombies for instant exits).
+  (def- pid-in-list-p ((pid i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= (car xs) pid) t) (t (pid-in-list-p pid (cdr xs)))))
+
+  (def- pick-child-loop ((ps (list core/ProcStat)) (parent-pid i64) (ignore (list i64)) (best (? core/ProcStat))) -> (? core/ProcStat)
+    (if (null ps)
+      best
+      (let ((p (car ps)))
+        (if (and (fx= (core/procstat-ppid p) parent-pid)
+                 (not (pid-in-list-p (core/procstat-pid p) ignore))
+                 (or (null best) (fx>= (core/procstat-start-time p) (core/procstat-start-time best))))
+          (pick-child-loop (cdr ps) parent-pid ignore p)
+          (pick-child-loop (cdr ps) parent-pid ignore best)))))
+
+  (def find-child-proc ((parent-pid i64) (ignore (list i64))) -> (? core/ProcStat) (!fs-ro !try)
+    (if (fx<= parent-pid 0) nil (pick-child-loop (list-proc-stats-any) parent-pid ignore nil)))
+
+  ;; True when (pid, start-time) identity is already present in ps.
+  (def- identity-in-p ((p core/ProcStat) (ps (list core/ProcStat))) -> bool
+    (cond
+      ((null ps) nil)
+      ((and (fx= (core/procstat-pid (car ps)) (core/procstat-pid p))
+            (fx= (core/procstat-start-time (car ps)) (core/procstat-start-time p)))
+       t)
+      (t (identity-in-p p (cdr ps)))))
+
+  ;; Union two ProcStat identity lists preserving every distinct (pid, start-time) pair.
+  (def union-proc-identities ((a (list core/ProcStat)) (b (list core/ProcStat))) -> (list core/ProcStat)
+    (if (null a)
+      b
+      (let ((p (car a)))
+        (if (identity-in-p p b)
+          (union-proc-identities (cdr a) b)
+          (union-proc-identities (cdr a) (cons p b))))))
+
+  ;; Compute full descendant + pgid/sid + env-tag closure of root (excluding my-pid).
+  (def- ps-pid-in-p ((pid i64) (ps (list core/ProcStat))) -> bool
+    (cond ((null ps) nil) ((fx= (core/procstat-pid (car ps)) pid) t) (t (ps-pid-in-p pid (cdr ps)))))
+
+  (def- grow-tree-step ((all (list core/ProcStat)) (rpid i64) (rstart i64) (my-pid i64) (excl-pid i64)
+                        (ignore-kids (list core/ProcStat)) (found (list core/ProcStat)) (added bool))
+    -> (pair (list core/ProcStat) bool)
+    (if (null all)
+      (cons found added)
+      (let ((p (car all)))
+        (if (and (not (fx= (core/procstat-pid p) my-pid))
+                 (not (fx= (core/procstat-pid p) excl-pid))
+                 (not (identity-in-p p ignore-kids))
+                 (not (ps-pid-in-p (core/procstat-pid p) found))
+                 (or (ps-pid-in-p (core/procstat-ppid p) found)
+                     (ps-pid-in-p (core/procstat-sid p) found)
+                     (ps-pid-in-p (core/procstat-pgid p) found)
+                     (and (fx> rpid 0) (not (fx= rpid my-pid)) (not (fx= rpid excl-pid))
+                          (or (fx<= rstart 0) (fx>= (core/procstat-start-time p) rstart))
+                          (or (fx= (core/procstat-sid p) rpid)
+                              (fx= (core/procstat-pgid p) rpid)))))
+          (grow-tree-step (cdr all) rpid rstart my-pid excl-pid ignore-kids (cons p found) t)
+          (grow-tree-step (cdr all) rpid rstart my-pid excl-pid ignore-kids found added)))))
+
+  (def- close-tree-loop ((all (list core/ProcStat)) (rpid i64) (rstart i64) (my-pid i64) (excl-pid i64)
+                         (ignore-kids (list core/ProcStat)) (found (list core/ProcStat)) (budget i64)) -> (list core/ProcStat)
+    (if (fx<= budget 0)
+      found
+      (let ((step (grow-tree-step all rpid rstart my-pid excl-pid ignore-kids found nil)))
+        (if (cdr step)
+          (close-tree-loop all rpid rstart my-pid excl-pid ignore-kids (car step) (fx- budget 1))
+          (car step)))))
+
+  ;; Collect live direct children of parent-pid (started at/after min-st, excluding my-pid and pre-existing ignore-kids).
+  (def- direct-children-since ((all (list core/ProcStat)) (parent-pid i64) (min-st i64) (my-pid i64)
+                               (ignore-kids (list core/ProcStat)) (acc (list core/ProcStat)))
+    -> (list core/ProcStat)
+    (if (null all)
+      acc
+      (let ((p (car all)))
+        (if (and (fx= (core/procstat-ppid p) parent-pid)
+                 (not (fx= (core/procstat-pid p) my-pid))
+                 (not (identity-in-p p ignore-kids))
+                 (or (fx<= min-st 0) (fx>= (core/procstat-start-time p) min-st)))
+          (direct-children-since (cdr all) parent-pid min-st my-pid ignore-kids (cons p acc))
+          (direct-children-since (cdr all) parent-pid min-st my-pid ignore-kids acc)))))
+
+  ;; Return verified live process identities belonging to root's process tree/session/pgrp OR env tag,
+  ;; strictly PID-reuse-safe and excluding snapshotted pre-existing direct children (ignore-kids)
+  ;; such as >(tee log) or helper & exec bench.
+  (def collect-tree-pids-guarded ((root (? core/ProcStat)) (tag-needle str) (my-pid i64) (excl-pid i64)
+                                  (min-st i64) (ignore-kids (list core/ProcStat)))
+    -> (list core/ProcStat) (!fs-ro !try)
+    (let* ((all (list-proc-stats))
+           (rpid (if (null root) -1 (core/procstat-pid root)))
+           (rstart (if (null root) 0 (core/procstat-start-time root)))
+           (cur-root (if (fx> rpid 0) (read-proc-stat-any (str rpid)) nil))
+           (root-reused (and (not (null cur-root)) (not (fx= (core/procstat-start-time cur-root) rstart))))
+           (safe-rpid (if root-reused -1 rpid))
+           (root-seed (if (and (not root-reused) (not (null cur-root)) (core/procstat-alive-p cur-root))
+                        (list cur-root)
+                        nil))
+           (tagged (if (equal tag-needle "") nil (filter-tagged-loop all tag-needle my-pid excl-pid min-st ignore-kids nil)))
+           ;; Fallback for guard if runner died before sending ROOT: catch any new direct child of runner
+           ;; while strictly preserving snapshotted pre-existing children in ignore-kids.
+           (orphan-kids
+             (if (and (null root) (fx> excl-pid 0))
+               (let ((cur-ex (read-proc-stat-any (str excl-pid))))
+                 (if (and (not (null cur-ex)) (fx> min-st 0) (not (fx= (core/procstat-start-time cur-ex) min-st)))
+                   nil
+                   (direct-children-since all excl-pid min-st my-pid ignore-kids nil)))
+               nil))
+           (seed (union-proc-identities (union-proc-identities root-seed tagged) orphan-kids)))
+      (close-tree-loop all safe-rpid rstart my-pid excl-pid ignore-kids seed 32)))
+
+  ;; Return verified live process identities belonging to root's process tree/session/pgrp OR env tag,
+  ;; strictly PID-reuse-safe: if root's PID has been reused by a different start-time, skips sid/pgid match.
+  (def collect-tree-pids-with-min ((root (? core/ProcStat)) (tag-needle str) (my-pid i64) (excl-pid i64) (min-st i64))
+    -> (list core/ProcStat) (!fs-ro !try)
+    (collect-tree-pids-guarded root tag-needle my-pid excl-pid min-st nil))
+
+  ;; Return verified live process identities belonging to root's process tree/session/pgrp OR env tag.
+  ;; Eliminates the setsid race by ALWAYS sweeping sid == rpid and pgid == rpid alongside ALIEN_RADIX_TAG.
+  (def collect-tree-pids ((root (? core/ProcStat)) (tag-needle str) (my-pid i64)) -> (list core/ProcStat) (!fs-ro !try)
+    (collect-tree-pids-with-min root tag-needle my-pid -1 (proc-start-time my-pid))))

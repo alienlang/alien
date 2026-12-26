@@ -157,7 +157,9 @@ Qwen3-8B BF16 Structured JSON (cold compile overhead `281.8 ms` vs vLLM `1,168.6
 - `B=32`: AlienServe `2,362.5 tok/s` (`64/64` valid, ITL p50 `12.46 ms`, `+4.6%` overhead) vs vLLM `2,026.3`, SGLang `1,859.3` (`+16.6%`)
 - `B=64`: AlienServe `4,140.7 tok/s` (`128/128` valid, ITL p50 `12.92 ms`, `+12.5%` overhead) vs vLLM `3,422.4`, SGLang `3,181.9` (`+21.0%`)
 
-## Pillar 3: Long-Prefix (2K/4K/8K) and Multi-Turn Radix KV (`bench/ml/serve/bench_radix_multiturn.py`)
+## Pillar 3: Long-Prefix (2K/4K/8K) and Multi-Turn Radix KV ([`bench/ml/serve/bench_radix_multiturn.aln`](../bench/ml/serve/bench_radix_multiturn.aln))
+
+Build the pure-Alien Pillar 3 benchmark runner with `build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir bench/ml/serve --file bench/ml/serve/bench_radix_multiturn.aln --bin build/bench_radix_multiturn` (no Python, `aiohttp`, NumPy, or `transformers` required; pass `--help` for options). `make test-ml-serve` verifies it end-to-end against a local mock OpenAI HTTP/SSE server.
 
 Llama-3.1-8B-Instruct BF16:
 

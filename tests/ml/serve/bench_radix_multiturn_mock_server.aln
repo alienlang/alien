@@ -1,0 +1,651 @@
+;;; tests/ml/serve/bench_radix_multiturn_mock_server.aln -- Hermetic Pure-Alien OpenAI HTTP/SSE
+;;; mock server for testing bench_radix_multiturn.aln.
+;;;
+;;; Runs its accept loop inside a spawned ACR green actor (never stalling on 2 CPUs / taskset -c 0-1),
+;;; supports HTTP/1.1 keep-alive connection pooling, validates request wire contracts (ignore_eos,
+;;; stream, multi-turn history propagation), and tracks live concurrency & keep-alive reuse stats.
+;;;
+;;; Modes:
+;;;   normal | graded | segmented64k | bad-status | bad-json | dup-key | overflow-int | bad-models |
+;;;   truncated | exit-early | empty-sse | done-only | done-truncated | no-trailing-nl |
+;;;   interim-100 | slow | pick-port
+;;;
+;;; Build:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir bench/ml/serve \
+;;;     --file tests/ml/serve/bench_radix_multiturn_mock_server.aln --bin <exe>
+
+(import acr_net :as net)
+(import bench_radix_multiturn_core :as core)
+(import result :as res)
+(import result_io :as rio)
+(import sjson :as j)
+
+(data StatsMsg
+  (StConn)
+  (StReqStart (wk i64) (t-ns i64))
+  (StReqEnd (wk i64) (t-ns i64) (bad-wire i64) (mt-t4 i64) (bad-mt i64) (plen i64)))
+
+(struct SpanTimes
+  (first-warm i64)
+  (last-warm i64)
+  (first-2k i64)
+  (last-2k i64)
+  (first-4k i64)
+  (last-4k i64)
+  (first-8k i64)
+  (last-8k i64)
+  (first-mt i64)
+  (last-mt i64))
+
+(struct StatsState
+  (conns i64)
+  (reqs i64)
+  (cur-c i64)
+  (max-c i64)
+  (bad-w i64)
+  (mt-t4 i64)
+  (bad-mt i64)
+  (bad-plen i64)
+  (n-warm i64)
+  (cur-2k i64)
+  (max-2k i64)
+  (n-2k i64)
+  (plen-2k i64)
+  (cur-4k i64)
+  (max-4k i64)
+  (n-4k i64)
+  (plen-4k i64)
+  (cur-8k i64)
+  (max-8k i64)
+  (n-8k i64)
+  (plen-8k i64)
+  (cur-mt i64)
+  (max-mt i64)
+  (n-mt i64)
+  (plen-mt i64)
+  (spans SpanTimes))
+
+(struct SrvCfg
+  (port i64)
+  (mode str)
+  (expect-env str)
+  (stats-file str))
+
+(def- nap-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Erase static type at the heterogeneous sjson boundary.
+(def- (jnode a b) ((x a)) -> b
+  (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+;; Parse CLI arguments: --port <int> [--mode <str>] [--expect-env K=V] [--stats-file PATH].
+(def- parse-srv-args ((argv (list str)) (port i64) (mode str) (eenv str) (sfile str)) -> SrvCfg
+  (cond
+    ((null argv) (make-srvcfg port mode eenv sfile))
+    ((and (equal (car argv) "--port") (not (null (cdr argv))))
+     (parse-srv-args (cddr argv) (int (cadr argv)) mode eenv sfile))
+    ((and (equal (car argv) "--mode") (not (null (cdr argv))))
+     (parse-srv-args (cddr argv) port (cadr argv) eenv sfile))
+    ((and (equal (car argv) "--expect-env") (not (null (cdr argv))))
+     (parse-srv-args (cddr argv) port mode (cadr argv) sfile))
+    ((and (equal (car argv) "--stats-file") (not (null (cdr argv))))
+     (parse-srv-args (cddr argv) port mode eenv (cadr argv)))
+    (t (parse-srv-args (cdr argv) port mode eenv sfile))))
+
+;; Verify /proc/self/environ contains exact expected entry when --expect-env is set.
+(def- check-expected-env ((needle str)) -> bool (!fs-ro !try)
+  (if (equal needle "")
+    t
+    (match (rio/try-result (lambda () -> str (read-file "/proc/self/environ")))
+      ((res/Err _e) nil)
+      ((res/Ok env-bytes) (core/environ-has-tag-p env-bytes needle)))))
+
+(def- span-diff ((lo i64) (hi i64)) -> i64
+  (if (and (fx> lo 0) (fx> hi lo)) (fx- hi lo) 0))
+
+;; Stats actor tracking live connections, requests, per-workload peak concurrency, exact prefix
+;; byte lengths, max_tokens checks, causal per-workload monotonic spans, and wire-contract violations.
+;; Writes stats-file whenever in-flight concurrency returns to 0 (zero burst distortion).
+(def- flush-stats ((path str) (s StatsState)) -> bool (!fs !try)
+  (if (equal path "")
+    t
+    (let ((sp (statsstate-spans s)))
+      (xa-try (lambda () -> bool
+                (write-file path
+                            (cat "{\"conns\":" (str (statsstate-conns s))
+                                 ",\"reqs\":" (str (statsstate-reqs s))
+                                 ",\"max_conc\":" (str (statsstate-max-c s))
+                                 ",\"bad_wire\":" (str (statsstate-bad-w s))
+                                 ",\"mt_turn4_ok\":" (str (statsstate-mt-t4 s))
+                                 ",\"bad_mt\":" (str (statsstate-bad-mt s))
+                                 ",\"bad_plen\":" (str (statsstate-bad-plen s))
+                                 ",\"n_warm\":" (str (statsstate-n-warm s))
+                                 ",\"n_2k\":" (str (statsstate-n-2k s))
+                                 ",\"n_4k\":" (str (statsstate-n-4k s))
+                                 ",\"n_8k\":" (str (statsstate-n-8k s))
+                                 ",\"n_mt\":" (str (statsstate-n-mt s))
+                                 ",\"max_c_2k\":" (str (statsstate-max-2k s))
+                                 ",\"max_c_4k\":" (str (statsstate-max-4k s))
+                                 ",\"max_c_8k\":" (str (statsstate-max-8k s))
+                                 ",\"max_c_mt\":" (str (statsstate-max-mt s))
+                                 ",\"plen_2k\":" (str (statsstate-plen-2k s))
+                                 ",\"plen_4k\":" (str (statsstate-plen-4k s))
+                                 ",\"plen_8k\":" (str (statsstate-plen-8k s))
+                                 ",\"plen_mt\":" (str (statsstate-plen-mt s))
+                                 ",\"last_warm_ns\":" (str (spantimes-last-warm sp))
+                                 ",\"first_2k_ns\":" (str (spantimes-first-2k sp))
+                                 ",\"last_2k_ns\":" (str (spantimes-last-2k sp))
+                                 ",\"first_4k_ns\":" (str (spantimes-first-4k sp))
+                                 ",\"last_4k_ns\":" (str (spantimes-last-4k sp))
+                                 ",\"first_8k_ns\":" (str (spantimes-first-8k sp))
+                                 ",\"last_8k_ns\":" (str (spantimes-last-8k sp))
+                                 ",\"first_mt_ns\":" (str (spantimes-first-mt sp))
+                                 ",\"last_mt_ns\":" (str (spantimes-last-mt sp))
+                                 ",\"span_2k_ns\":" (str (span-diff (spantimes-first-2k sp) (spantimes-last-2k sp)))
+                                 ",\"span_4k_ns\":" (str (span-diff (spantimes-first-4k sp) (spantimes-last-4k sp)))
+                                 ",\"span_8k_ns\":" (str (span-diff (spantimes-first-8k sp) (spantimes-last-8k sp)))
+                                 ",\"span_mt_ns\":" (str (span-diff (spantimes-first-mt sp) (spantimes-last-mt sp))) "}\n"))))
+      t)))
+
+(def- empty-spans () -> SpanTimes
+  (make-spantimes 0 0 0 0 0 0 0 0 0 0))
+
+(def- empty-stats () -> StatsState
+  (make-statsstate 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 (empty-spans)))
+
+(def- fxmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+(def- min-nz ((cur i64) (v i64)) -> i64
+  (if (or (fx<= cur 0) (fx< v cur)) v cur))
+
+(def- dec0 ((x i64)) -> i64 (if (fx> x 0) (fx- x 1) 0))
+
+(def- span-record-start ((sp SpanTimes) (wk i64) (t-ns i64)) -> SpanTimes
+  (make-spantimes
+    (if (fx= wk 0) (min-nz (spantimes-first-warm sp) t-ns) (spantimes-first-warm sp))
+    (spantimes-last-warm sp)
+    (if (fx= wk 1) (min-nz (spantimes-first-2k sp) t-ns) (spantimes-first-2k sp))
+    (spantimes-last-2k sp)
+    (if (fx= wk 2) (min-nz (spantimes-first-4k sp) t-ns) (spantimes-first-4k sp))
+    (spantimes-last-4k sp)
+    (if (fx= wk 3) (min-nz (spantimes-first-8k sp) t-ns) (spantimes-first-8k sp))
+    (spantimes-last-8k sp)
+    (if (fx= wk 4) (min-nz (spantimes-first-mt sp) t-ns) (spantimes-first-mt sp))
+    (spantimes-last-mt sp)))
+
+(def- span-record-end ((sp SpanTimes) (wk i64) (t-ns i64)) -> SpanTimes
+  (make-spantimes
+    (spantimes-first-warm sp)
+    (if (fx= wk 0) (fxmax (spantimes-last-warm sp) t-ns) (spantimes-last-warm sp))
+    (spantimes-first-2k sp)
+    (if (fx= wk 1) (fxmax (spantimes-last-2k sp) t-ns) (spantimes-last-2k sp))
+    (spantimes-first-4k sp)
+    (if (fx= wk 2) (fxmax (spantimes-last-4k sp) t-ns) (spantimes-last-4k sp))
+    (spantimes-first-8k sp)
+    (if (fx= wk 3) (fxmax (spantimes-last-8k sp) t-ns) (spantimes-last-8k sp))
+    (spantimes-first-mt sp)
+    (if (fx= wk 4) (fxmax (spantimes-last-mt sp) t-ns) (spantimes-last-mt sp))))
+
+(def- apply-req-start ((s StatsState) (wk i64) (t-ns i64)) -> StatsState
+  (let* ((c1 (fx+ (statsstate-cur-c s) 1))
+         (m1 (fxmax c1 (statsstate-max-c s)))
+         (c2k (if (fx= wk 1) (fx+ (statsstate-cur-2k s) 1) (statsstate-cur-2k s)))
+         (c4k (if (fx= wk 2) (fx+ (statsstate-cur-4k s) 1) (statsstate-cur-4k s)))
+         (c8k (if (fx= wk 3) (fx+ (statsstate-cur-8k s) 1) (statsstate-cur-8k s)))
+         (cmt (if (fx= wk 4) (fx+ (statsstate-cur-mt s) 1) (statsstate-cur-mt s))))
+    (make-statsstate (statsstate-conns s) (fx+ (statsstate-reqs s) 1) c1 m1
+                     (statsstate-bad-w s) (statsstate-mt-t4 s) (statsstate-bad-mt s) (statsstate-bad-plen s)
+                     (if (fx= wk 0) (fx+ (statsstate-n-warm s) 1) (statsstate-n-warm s))
+                     c2k (fxmax c2k (statsstate-max-2k s))
+                     (if (fx= wk 1) (fx+ (statsstate-n-2k s) 1) (statsstate-n-2k s)) (statsstate-plen-2k s)
+                     c4k (fxmax c4k (statsstate-max-4k s))
+                     (if (fx= wk 2) (fx+ (statsstate-n-4k s) 1) (statsstate-n-4k s)) (statsstate-plen-4k s)
+                     c8k (fxmax c8k (statsstate-max-8k s))
+                     (if (fx= wk 3) (fx+ (statsstate-n-8k s) 1) (statsstate-n-8k s)) (statsstate-plen-8k s)
+                     cmt (fxmax cmt (statsstate-max-mt s))
+                     (if (fx= wk 4) (fx+ (statsstate-n-mt s) 1) (statsstate-n-mt s)) (statsstate-plen-mt s)
+                     (span-record-start (statsstate-spans s) wk t-ns))))
+
+(def- merge-plen ((cur i64) (got i64)) -> (pair i64 i64)
+  (cond
+    ((fx<= got 0) (cons cur 1))
+    ((fx= cur 0) (cons got 0))
+    ((fx= cur got) (cons cur 0))
+    (t (cons cur 1))))
+
+(def- apply-req-end ((s StatsState) (wk i64) (t-ns i64) (bw i64) (t4 i64) (bmt i64) (plen i64)) -> StatsState
+  (let* ((p2 (if (fx= wk 1) (merge-plen (statsstate-plen-2k s) plen) (cons (statsstate-plen-2k s) 0)))
+         (p4 (if (fx= wk 2) (merge-plen (statsstate-plen-4k s) plen) (cons (statsstate-plen-4k s) 0)))
+         (p8 (if (fx= wk 3) (merge-plen (statsstate-plen-8k s) plen) (cons (statsstate-plen-8k s) 0)))
+         (pm (if (fx= wk 4) (merge-plen (statsstate-plen-mt s) plen) (cons (statsstate-plen-mt s) 0)))
+         (bp-add (fx+ (fx+ (cdr p2) (cdr p4)) (fx+ (cdr p8) (cdr pm)))))
+    (make-statsstate (statsstate-conns s) (statsstate-reqs s) (dec0 (statsstate-cur-c s)) (statsstate-max-c s)
+                     (fx+ (statsstate-bad-w s) bw) (fx+ (statsstate-mt-t4 s) t4)
+                     (fx+ (statsstate-bad-mt s) bmt) (fx+ (statsstate-bad-plen s) bp-add)
+                     (statsstate-n-warm s)
+                     (if (fx= wk 1) (dec0 (statsstate-cur-2k s)) (statsstate-cur-2k s))
+                     (statsstate-max-2k s) (statsstate-n-2k s) (car p2)
+                     (if (fx= wk 2) (dec0 (statsstate-cur-4k s)) (statsstate-cur-4k s))
+                     (statsstate-max-4k s) (statsstate-n-4k s) (car p4)
+                     (if (fx= wk 3) (dec0 (statsstate-cur-8k s)) (statsstate-cur-8k s))
+                     (statsstate-max-8k s) (statsstate-n-8k s) (car p8)
+                     (if (fx= wk 4) (dec0 (statsstate-cur-mt s)) (statsstate-cur-mt s))
+                     (statsstate-max-mt s) (statsstate-n-mt s) (car pm)
+                     (span-record-end (statsstate-spans s) wk t-ns))))
+
+(def- stats-actor-loop ((path str) (s StatsState)) -> i64 (!fs !actors !try)
+  (let ((ev (recv-match
+              ((StConn) (StConn))
+              ((StReqStart wk tns) (StReqStart wk tns))
+              ((StReqEnd wk tns bw t4 bmt pl) (StReqEnd wk tns bw t4 bmt pl)))))
+    (match ev
+      ((StConn)
+       (stats-actor-loop path
+                         (make-statsstate (fx+ (statsstate-conns s) 1) (statsstate-reqs s)
+                                          (statsstate-cur-c s) (statsstate-max-c s)
+                                          (statsstate-bad-w s) (statsstate-mt-t4 s)
+                                          (statsstate-bad-mt s) (statsstate-bad-plen s)
+                                          (statsstate-n-warm s)
+                                          (statsstate-cur-2k s) (statsstate-max-2k s) (statsstate-n-2k s) (statsstate-plen-2k s)
+                                          (statsstate-cur-4k s) (statsstate-max-4k s) (statsstate-n-4k s) (statsstate-plen-4k s)
+                                          (statsstate-cur-8k s) (statsstate-max-8k s) (statsstate-n-8k s) (statsstate-plen-8k s)
+                                          (statsstate-cur-mt s) (statsstate-max-mt s) (statsstate-n-mt s) (statsstate-plen-mt s)
+                                          (statsstate-spans s))))
+      ((StReqStart wk tns)
+       (stats-actor-loop path (apply-req-start s wk tns)))
+      ((StReqEnd wk tns bw t4 bmt pl)
+       (let ((s1 (apply-req-end s wk tns bw t4 bmt pl)))
+         (if (fx= (statsstate-cur-c s1) 0) (flush-stats path s1) t)
+         (stats-actor-loop path s1))))))
+
+;; Write all bytes of s to TCP fd.
+(def- tcp-send-all ((fd i64) (s str) (off i64) (n i64)) -> bool !io
+  (if (fx>= off n)
+    t
+    (let ((w (net/acr-tcp-write-opt fd (if (fx= off 0) s (sub s off n)) 5000)))
+      (if (or (null w) (fx<= w 0))
+        nil
+        (tcp-send-all fd s (fx+ off w) n)))))
+
+;; Encode a string chunk in HTTP/1.1 Transfer-Encoding: chunked wire format.
+(def- hex-digit ((d i64)) -> i64
+  (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))
+
+(def- int->hex-loop ((v i64) (acc (list str))) -> str
+  (if (fx= v 0)
+    (if (null acc) "0" (bytes-concat acc))
+    (int->hex-loop (fxshr v 4) (cons (bytes-byte (hex-digit (fxand v 15))) acc))))
+
+(def- http-chunk ((payload str)) -> str
+  (cat (int->hex-loop (len payload) nil) "\r\n" payload "\r\n"))
+
+;; Trim leading/trailing SP and HTAB.
+(def- trim-sp ((s str) (i i64) (n i64)) -> str
+  (cond
+    ((fx>= i n) "")
+    ((or (fx= (byte s i) 32) (fx= (byte s i) 9)) (trim-sp s (fx+ i 1) n))
+    ((or (fx= (byte s (fx- n 1)) 32) (fx= (byte s (fx- n 1)) 9)) (trim-sp s i (fx- n 1)))
+    (t (sub s i n))))
+
+;; Extract Content-Length from lowercased HTTP request header block, or 0 if absent.
+(def- req-content-length ((head-low str)) -> i64
+  (let ((hit (string-find head-low "\r\ncontent-length:" 0)))
+    (if (fx< hit 0)
+      0
+      (let* ((from (fx+ hit 17))
+             (eol (string-find head-low "\r\n" from))
+             (raw (sub head-low from (if (fx< eol 0) (len head-low) eol)))
+             (trimmed (trim-sp raw 0 (len raw))))
+        (if (fx> (len trimmed) 0) (int trimmed) 0)))))
+
+;; True when lowercased request headers ask for Connection: close or HTTP/1.0.
+(def- req-wants-close-p ((head-low str)) -> bool
+  (or (fx>= (string-find head-low " http/1.0\r\n" 0) 0)
+      (fx>= (string-find head-low "\r\nconnection: close\r\n" 0) 0)))
+
+;; Read a complete HTTP/1.1 request (headers + Content-Length body) from fd, returning (head body leftover) or nil.
+(def- read-http-req-body ((fd i64) (head str) (cl i64) (chunks (list str)) (have i64))
+  -> (? (tuple str str str)) !io
+  (if (fx>= have cl)
+    (let ((all (bytes-concat (reverse chunks))))
+      (vec head (sub all 0 cl) (if (fx> (len all) cl) (sub all cl (len all)) "")))
+    (let ((more (net/acr-tcp-read-opt fd 65536 5000)))
+      (if (or (null more) (equal more ""))
+        nil
+        (read-http-req-body fd head cl (cons more chunks) (fx+ have (len more)))))))
+
+(def- read-http-req ((fd i64) (carry str) (chunks (list str)) (total i64)) -> (? (tuple str str str)) !io
+  (let* ((init-chunks (if (and (null chunks) (fx> (len carry) 0)) (list carry) chunks))
+         (combined (if (null init-chunks) "" (bytes-concat (reverse init-chunks))))
+         (split (string-find combined "\r\n\r\n" 0)))
+    (cond
+      ((fx>= split 0)
+       (let* ((head (sub combined 0 split))
+              (cl (req-content-length (string-downcase (cat head "\r\n"))))
+              (body-start (fx+ split 4))
+              (tail (sub combined body-start (len combined))))
+         (read-http-req-body fd head cl (if (fx> (len tail) 0) (list tail) nil) (len tail))))
+      ((fx> total 1048576) nil)
+      (t
+       (let ((more (net/acr-tcp-read-opt fd 65536 5000)))
+         (if (or (null more) (equal more ""))
+           nil
+           (read-http-req fd "" (cons more init-chunks) (fx+ total (len more)))))))))
+
+;; Parse unsigned decimal integer starting at s[i..end) until non-digit, or -1 if no digits.
+(def- scan-uint-at ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (cond
+    ((and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+     (scan-uint-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) t))
+    (seen acc)
+    (t -1)))
+
+;; Extract question index from "User Question #<idx>:", or -1 if absent.
+(def- prompt-question-idx ((prompt str)) -> i64
+  (let ((hit (string-find prompt "User Question #" 0)))
+    (if (fx< hit 0) -1 (scan-uint-at prompt (fx+ hit 15) (len prompt) 0 nil))))
+
+;; Classify prompt workload: 0=warmup, 1=P2K, 2=P4K, 3=P8K, 4=MT, -1=unknown.
+(def- prompt-workload-id ((prompt str)) -> i64
+  (cond
+    ((equal prompt "Warmup prompt.") 0)
+    ((fx>= (string-find prompt "(2K-sys)" 0) 0) 1)
+    ((fx>= (string-find prompt "(4K-sys)" 0) 0) 2)
+    ((fx>= (string-find prompt "(8K-sys)" 0) 0) 3)
+    ((fx>= (string-find prompt "(MT-sys)" 0) 0) 4)
+    (t -1)))
+
+;; Extract exact prefix byte length preceding "\n\nUser Question #" or "\n\nConversation #", or 0.
+(def- prompt-prefix-len ((prompt str) (wk i64)) -> i64
+  (cond
+    ((or (fx= wk 1) (fx= wk 2) (fx= wk 3))
+     (let ((hit (string-find prompt "\n\nUser Question #" 0)))
+       (if (fx> hit 0) hit 0)))
+    ((fx= wk 4)
+     (let ((hit (string-find prompt "\n\nConversation #" 0)))
+       (if (fx> hit 0) hit 0)))
+    (t 0)))
+
+;; Expected max_tokens per workload (16 warmup, 128 P2K/P4K/P8K, 96 MultiTurn).
+(def- expected-max-tokens ((wk i64)) -> i64
+  (cond
+    ((fx= wk 0) 16)
+    ((or (fx= wk 1) (fx= wk 2) (fx= wk 3)) 128)
+    ((fx= wk 4) 96)
+    (t -1)))
+
+;; Determine simulated (ptoks, cached, ttft-delay-ms) with distinct bimodal/graded latency so
+;; p50 > p40, p99 > p90, and multi-turn turn2+ p50 < overall p50 < turn1 p99 are faithfully modeled.
+(def- prompt-radix-profile ((prompt str) (mode str)) -> (tuple i64 i64 i64)
+  (let ((wk (prompt-workload-id prompt))
+        (qidx (prompt-question-idx prompt))
+        (graded (equal mode "graded"))
+        (has-t4 (fx>= (string-find prompt "User (turn 4):" 0) 0))
+        (has-t3 (fx>= (string-find prompt "User (turn 3):" 0) 0))
+        (has-t2 (fx>= (string-find prompt "User (turn 2):" 0) 0)))
+    (cond
+      ((fx= wk 1)
+       (cond
+         (graded
+          (cond
+            ((fx= qidx 0) (vec 2064 0 160))
+            ((and (fx>= qidx 1) (fx<= qidx 30)) (vec 2064 2048 10))
+            (t (vec 2064 2048 50))))
+         ((fx= qidx 0) (vec 2064 0 22))
+         (t (vec 2064 2048 2))))
+      ((fx= wk 2)
+       (cond
+         (graded
+          (cond
+            ((fx= qidx 0) (vec 4112 0 160))
+            ((and (fx>= qidx 1) (fx<= qidx 30)) (vec 4112 4096 10))
+            (t (vec 4112 4096 50))))
+         ((fx= qidx 0) (vec 4112 0 24))
+         (t (vec 4112 4096 2))))
+      ((fx= wk 3)
+       (cond
+         (graded
+          (cond
+            ((fx= qidx 0) (vec 8208 0 160))
+            ((and (fx>= qidx 1) (fx<= qidx 14)) (vec 8208 8192 10))
+            (t (vec 8208 8192 50))))
+         ((fx= qidx 0) (vec 8208 0 26))
+         (t (vec 8208 8192 2))))
+      ((fx= wk 4)
+       (cond
+         (graded
+          (cond
+            (has-t4 (vec 2360 2320 10))
+            (has-t3 (vec 2260 2220 10))
+            (has-t2 (vec 2160 2120 60))
+            (t (vec 2064 1900 120))))
+         (has-t4 (vec 2360 2320 2))
+         (has-t3 (vec 2260 2220 2))
+         (has-t2 (vec 2160 2120 2))
+         (t (vec 2064 1900 22))))
+      (t (vec 16 0 1)))))
+
+;; Build n copies of 'a' for padding headers to test exact 65,535 / 65,536 / 65,537 byte boundaries.
+(def- repeat-a ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-a (fx- n 1) (strbuf-push-byte! sb 97))))
+
+;; Send a normal, segmented64k, interim-100, no-trailing-nl, or slow completion response.
+;; Returns (cons ok-bool t-before-final-write-ns) where t-before-final-write-ns is strictly <= client completion time.
+(def- send-sse-ok ((fd i64) (prompt str) (max-tokens i64) (mode str) (keep-alive bool) (t0-ns i64))
+  -> (pair bool i64) (!io !actors)
+  (let* ((prof (prompt-radix-profile prompt mode))
+         (ptoks (at prof 0))
+         (cached (at prof 1))
+         (delay-ms (if (equal mode "slow") 400 (at prof 2)))
+         (ctoks (if (fx> max-tokens 0) max-tokens 16))
+         (ev1 "data: {\"choices\":[{\"text\":\"alpha \"}]}\n\n")
+         (ev2 "data: {\"choices\":[{\"text\":\"beta\"}]}\n\n")
+         (evu (cat "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":" (str ptoks)
+                   ",\"completion_tokens\":" (str ctoks)
+                   ",\"prompt_tokens_details\":{\"cached_tokens\":" (str cached) "}}}\n\n"))
+         (done "data: [DONE]\n\n")
+         (conn-hdr (if keep-alive "Connection: keep-alive\r\n" "Connection: close\r\n")))
+    (cond
+      ((equal mode "segmented64k")
+       ;; Header whose \r\n\r\n spans exact bytes 65535..65538 across split TCP writes.
+       (let* ((base-hdr "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nX-Pad: ")
+              (pad-len (fx- 65535 (len base-hdr)))
+              (pad (repeat-a pad-len (strbuf-new pad-len)))
+              (part1 (cat base-hdr pad "\r"))
+              (part2 "\n\r\n")
+              (c1 (http-chunk (sub ev1 0 10)))
+              (c2 (http-chunk (sub ev1 10 (len ev1))))
+              (c3 (http-chunk ev2))
+              (c4 (http-chunk evu))
+              (c5 (http-chunk done)))
+         (nap-ms delay-ms)
+         (let* ((ok-pre (and (tcp-send-all fd part1 0 (len part1))
+                             (tcp-send-all fd part2 0 (len part2))
+                             (tcp-send-all fd c1 0 (len c1))
+                             (tcp-send-all fd c2 0 (len c2))
+                             (nap-ms 3)
+                             (tcp-send-all fd c3 0 (len c3))
+                             (tcp-send-all fd c4 0 (len c4))
+                             (tcp-send-all fd c5 0 (len c5))))
+                (t-fin (fx+ 1 (fx- (sys-time-ns) t0-ns))))
+           (cons (and ok-pre (tcp-send-all fd "0\r\n\r\n" 0 5)) t-fin))))
+      ((equal mode "no-trailing-nl")
+       ;; Final data: line has NO trailing newline before Content-Length end!
+       (let* ((body (cat ev1 "data: {\"choices\":[{\"text\":\"beta\"}],\"usage\":{\"prompt_tokens\":" (str ptoks)
+                         ",\"completion_tokens\":" (str ctoks)
+                         ",\"prompt_tokens_details\":{\"cached_tokens\":" (str cached) "}}}"))
+              (resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                         (str (len body)) "\r\n" conn-hdr "\r\n" body)))
+         (nap-ms delay-ms)
+         (let ((t-fin (fx+ 1 (fx- (sys-time-ns) t0-ns))))
+           (cons (tcp-send-all fd resp 0 (len resp)) t-fin))))
+      ((equal mode "interim-100")
+       ;; Leading 100 Continue interim response followed by chunked 200 OK.
+       (let ((interim "HTTP/1.1 100 Continue\r\n\r\n")
+             (hdr (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n" conn-hdr "\r\n"))
+             (c1 (http-chunk ev1))
+             (c2 (http-chunk ev2))
+             (c3 (http-chunk evu))
+             (c4 (http-chunk done)))
+         (nap-ms delay-ms)
+         (let* ((ok-pre (and (tcp-send-all fd interim 0 (len interim))
+                             (tcp-send-all fd hdr 0 (len hdr))
+                             (tcp-send-all fd c1 0 (len c1))
+                             (nap-ms 3)
+                             (tcp-send-all fd c2 0 (len c2))
+                             (tcp-send-all fd c3 0 (len c3))
+                             (tcp-send-all fd c4 0 (len c4))))
+                (t-fin (fx+ 1 (fx- (sys-time-ns) t0-ns))))
+           (cons (and ok-pre (tcp-send-all fd "0\r\n\r\n" 0 5)) t-fin))))
+      (t
+       (let ((hdr (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n" conn-hdr "\r\n"))
+             (c1 (http-chunk ev1))
+             (c2 (http-chunk ev2))
+             (c3 (http-chunk evu))
+             (c4 (http-chunk done)))
+         (if (tcp-send-all fd hdr 0 (len hdr))
+           (progn
+             (nap-ms delay-ms)
+             (let* ((ok-pre (and (tcp-send-all fd c1 0 (len c1))
+                                 (nap-ms 4)
+                                 (tcp-send-all fd c2 0 (len c2))
+                                 (tcp-send-all fd c3 0 (len c3))
+                                 (tcp-send-all fd c4 0 (len c4))))
+                    (t-fin (fx+ 1 (fx- (sys-time-ns) t0-ns))))
+               (cons (and ok-pre (tcp-send-all fd "0\r\n\r\n" 0 5)) t-fin)))
+           (cons nil (fx+ 1 (fx- (sys-time-ns) t0-ns)))))))))
+
+;; Count occurrences of needle in haystack (verifies exact multi-turn reply accumulation).
+(def- count-substr ((s str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find s needle pos)))
+    (if (fx< hit 0) acc (count-substr s needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; Handle one HTTP/1.1 connection (looping across keep-alive requests when appropriate).
+(def- handle-client-loop ((fd i64) (mode str) (stats (pid StatsMsg)) (t0-ns i64) (carry str)) -> i64 (!io !actors)
+  (let ((req (read-http-req fd carry nil 0)))
+    (if (null req)
+      0
+      (let* ((t-req (fx+ 1 (fx- (sys-time-ns) t0-ns)))
+             (head (at req 0))
+             (body (at req 1))
+             (leftover (at req 2))
+             (wants-close (req-wants-close-p (string-downcase (cat head "\r\n"))))
+             (can-ka (and (not wants-close)
+                          (or (equal mode "normal") (equal mode "graded") (equal mode "no-trailing-nl")
+                              (equal mode "interim-100") (equal mode "slow")))))
+        (cond
+          ((string-eq-at head 0 "GET /v1/models ")
+           (let* ((mbody (if (equal mode "bad-models")
+                           "{\"object\":\"list\",\"data\":[]}"
+                           "{\"object\":\"list\",\"data\":[{\"id\":\"mock-llama-3.1-8b\"}]}"))
+                  (resp (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                             (str (len mbody)) "\r\nConnection: close\r\n\r\n" mbody)))
+             (tcp-send-all fd resp 0 (len resp))
+             0))
+          ((string-eq-at head 0 "POST /v1/completions ")
+           (cond
+             ((equal mode "bad-status")
+              (let ((resp "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"))
+                (tcp-send-all fd resp 0 (len resp)) 0))
+             ((equal mode "bad-json")
+              (let ((resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                               (http-chunk "data: {bad json\n\n") "0\r\n\r\n")))
+                (tcp-send-all fd resp 0 (len resp)) 0))
+             ((equal mode "dup-key")
+              (let ((resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                               (http-chunk "data: {\"choices\":[],\"choices\":[]}\n\n") "0\r\n\r\n")))
+                (tcp-send-all fd resp 0 (len resp)) 0))
+             ((equal mode "overflow-int")
+              (let ((resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                               (http-chunk "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":99999999999999999999999999999,\"completion_tokens\":1}}\n\n")
+                               "0\r\n\r\n")))
+                (tcp-send-all fd resp 0 (len resp)) 0))
+             ((equal mode "truncated")
+              (let ((resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                               "10\r\ndata: half")))
+                (tcp-send-all fd resp 0 (len resp)) 0))
+             ((equal mode "empty-sse")
+              (let ((resp "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+                (tcp-send-all fd resp 0 (len resp)) 0))
+             ((equal mode "done-only")
+              (let ((resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                               (http-chunk "data: [DONE]\n\n") "0\r\n\r\n")))
+                (tcp-send-all fd resp 0 (len resp)) 0))
+             ((equal mode "done-truncated")
+              ;; Sends valid event + data: [DONE], then drops TCP connection BEFORE terminating 0\r\n\r\n!
+              (let ((resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                               (http-chunk "data: {\"choices\":[{\"text\":\"ok\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n"))))
+                (tcp-send-all fd resp 0 (len resp)) 0))
+             (t
+              (let* ((dec (j/decode body))
+                     (ok-obj (and (eq (car dec) 'ok) (mapp (cdr dec))))
+                     (prompt (if ok-obj (j/jget-str (cdr dec) "prompt" "") ""))
+                     (wk (prompt-workload-id prompt))
+                     (plen (prompt-prefix-len prompt wk))
+                     (mt (if ok-obj
+                           (let (((v int) (j/jget-int (cdr dec) "max_tokens" 16)))
+                             (if (fixnump v) (jnode v) 16))
+                           16))
+                     (exp-mt (expected-max-tokens wk))
+                     (bmt (if (and (fx>= exp-mt 0) (fx= mt exp-mt)) 0 1))
+                     (ig-eos (and ok-obj (j/jget-bool (cdr dec) "ignore_eos" nil)))
+                     (is-stream (and ok-obj (j/jget-bool (cdr dec) "stream" nil)))
+                     (is-t4 (fx>= (string-find prompt "User (turn 4):" 0) 0))
+                     (replies-n (if is-t4 (count-substr prompt "Assistant:alpha beta\n" 0 0) 0))
+                     (bad-w (if (and ok-obj (fx>= wk 0) ig-eos is-stream (or (not is-t4) (fx= replies-n 3))) 0 1))
+                     (t4-ok (if (and is-t4 (fx= replies-n 3)) 1 0)))
+                (send stats (StReqStart wk t-req))
+                (let ((sent (send-sse-ok fd prompt mt mode can-ka t0-ns)))
+                  (send stats (StReqEnd wk (cdr sent) bad-w t4-ok bmt plen))
+                  (if (and (car sent) can-ka)
+                    (handle-client-loop fd mode stats t0-ns leftover)
+                    0))))))
+          (t
+           (let ((resp "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"))
+             (tcp-send-all fd resp 0 (len resp))
+             0)))))))
+
+(def- handle-client ((fd i64) (mode str) (stats (pid StatsMsg)) (t0-ns i64)) -> i64 (!io !actors)
+  (send stats (StConn))
+  (unwind-protect
+    (handle-client-loop fd mode stats t0-ns "")
+    (net/acr-tcp-close fd))
+  0)
+
+;; Accept loop executed inside a spawned ACR green actor (prevents 2-CPU native-main starvation!).
+(def- accept-loop-actor ((lfd i64) (mode str) (stats (pid StatsMsg)) (t0-ns i64)) -> i64 (!io !actors)
+  (let ((cfd (net/acr-tcp-accept-opt lfd 1000)))
+    (if (null cfd)
+      (accept-loop-actor lfd mode stats t0-ns)
+      (progn
+        (spawn (lambda () -> i64 (handle-client cfd mode stats t0-ns)) nil)
+        (accept-loop-actor lfd mode stats t0-ns)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((cfg (parse-srv-args (cdr (sys-argv)) 0 "normal" "" ""))
+         (port (srvcfg-port cfg))
+         (mode (srvcfg-mode cfg))
+         (t0-ns (sys-time-ns)))
+    (cond
+      ((not (check-expected-env (srvcfg-expect-env cfg)))
+       (print-err (cat "mock_server: missing expected env " (srvcfg-expect-env cfg)))
+       1)
+      ((equal mode "exit-early") 1)
+      ((equal mode "pick-port")
+       (let ((lp (net/acr-tcp-listen-opt 0)))
+         (if (null lp)
+           1
+           (progn (print (str (cdr lp))) (net/acr-tcp-close (car lp)) 0))))
+      ((fx<= port 0) (print-err "mock_server: --port required") 2)
+      (t (let ((lp (net/acr-tcp-listen-opt port)))
+           (if (null lp)
+             (progn (print-err (cat "mock_server: failed to listen on port " (str port))) 1)
+             (let* (((stats (pid StatsMsg))
+                     (spawn (lambda () -> i64
+                              (stats-actor-loop (srvcfg-stats-file cfg) (empty-stats)))
+                            nil))
+                    (acc (spawn (lambda () -> i64 (accept-loop-actor (car lp) mode stats t0-ns)) nil)))
+               (monitor acc)
+               (recv-match
+                 ((list 'down dp _why) :when (equal dp acc) 0)
+                 ((:after 600000) 0)))))))))

@@ -31,6 +31,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   AIR before tree shaking, checks slab release operands and old-space mapping, and tests rejection of missing rewrite
   anchors and unauthorized entries into escape consumers. New COFF controls cover unwind code offsets, the 255-byte
   prologue cap, REL32 trailing counts, relocation targets, duplicate labels, and mutated unwind and relocation records.
+- The [AlienServe Pillar 3 Radix KV benchmark](ml-serve.md) for long-prefix (2K/4K/8K) and 4-turn multi-turn
+  conversations is now pure Alien (`bench/ml/serve/bench_radix_multiturn.aln`) with a capability-free core,
+  linear-time introselect percentiles, atomic mode-0644 report publication, and RLIMIT_FSIZE-guarded stdio.
 - The synthetic H100/A100 [AlienDiffusion A-B-B-A benchmark](ml-diffusion.md) now runs in pure Alien
   (`bench/ml/diffusion/bench_h100_synthetic_core.aln` with `--caps none` and
   `bench/ml/diffusion/bench_h100_synthetic.aln`), shrinking `bench/ml/diffusion/bench_h100_synthetic.py`

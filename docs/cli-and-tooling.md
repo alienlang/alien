@@ -192,7 +192,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   ([`tests/ml/serve/bench_harness_test.aln`](../tests/ml/serve/bench_harness_test.aln)), the AlienEmbed
   deterministic corpus generator suite
   ([`tests/ml/embed/gen_corpora_test.aln`](../tests/ml/embed/gen_corpora_test.aln)), the
-  [AlienVLM and PyTorch ABBA runner suite](../tests/ml/vlm/run_a100_abba_test.aln), and the ACR
+  [AlienVLM and PyTorch ABBA runner suite](../tests/ml/vlm/run_a100_abba_test.aln), the Pillar 3
+  long-prefix and multi-turn Radix KV benchmark suite
+  ([`tests/ml/serve/bench_radix_multiturn_test.aln`](../tests/ml/serve/bench_radix_multiturn_test.aln)), and the ACR
   HTTP / SSE E2E suite
   ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln), which builds
   `make -C ext/ml/serve server` and drives the real server linked against `libalien_serve_cuda.a`). It also runs the

@@ -1,0 +1,2362 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve
+;;; tests/ml/serve/bench_radix_multiturn_test.aln -- Comprehensive hermetic regression suite for
+;;; bench/ml/serve/bench_radix_multiturn.aln (runs via BOTH build/alien-run AND compiled ELF,
+;;; BOTH normally AND under unshare -r, with 0 skips when strace and unshare are available).
+;;;
+;;; Compiles cleanly with `--strict-types -O2 --verify-ir`.
+;;; Usage, from the checkout root:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve \
+;;;     tests/ml/serve/bench_radix_multiturn_test.aln
+
+(import bench_radix_multiturn_core :as core)
+(import bench_radix_multiturn_core_checks :as checks)
+(import bench_radix_multiturn_fs :as fs)
+(import result :as res)
+(import sjson :as j)
+(import sh :as sh)
+
+(type StrList (list str))
+(type ExecRes (tuple i64 str str))
+
+(struct Ctx
+  (dir str)
+  (bench-exe str)
+  (mock-exe str)
+  (model-dir str)
+  (has-strace bool)
+  (has-unshare bool)
+  (has-pidns bool))
+
+;; ---- Helpers ----
+
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "bench_radix_multiturn_test FAIL: " label))))
+
+;; Erase static type at the heterogeneous sjson boundary.
+(def- (jnode a b) ((x a)) -> b
+  (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") " rc=" (str (at r 0)) ": " (at r 1) (at r 2)))))
+
+(def- invoke ((argv StrList)) -> ExecRes !exec
+  (sh/exec-cmd (append (list "timeout" "-k" "2" "90" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C.UTF-8") argv) ""))
+
+(def- trim-nl ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (trim-nl (sub s 0 (fx- n 1))) s)))
+
+(def- pick-port ((c Ctx)) -> i64 !exec
+  (let ((r (invoke (list (ctx-mock-exe c) "--mode" "pick-port"))))
+    (require (fx= (at r 0) 0) (cat "pick-port failed: " (at r 2)))
+    (int (trim-nl (at r 1)))))
+
+;; Build standard benchmark CLI argv pointing at mock_server in given mode.
+(def- bench-args ((c Ctx) (port i64) (mode str) (out-path str) (bin-path str)) -> StrList
+  (let ((lcmd (cat (ctx-mock-exe c) " --port " (str port) " --mode " mode)))
+    (append (list "--engine" "AlienServe-Test" "--model-dir" (ctx-model-dir c)
+                  "--port" (str port) "--launch-cmd" lcmd "--out" out-path
+                  "--ready-timeout" "15" "--request-timeout-ms" "15000")
+            (if (equal bin-path "") nil (list "--binary-path" bin-path)))))
+
+;; True when directory holds exactly expected entry names.
+(def- all-in ((xs StrList) (ys StrList)) -> bool
+  (or (null xs) (and (not (null (member (car xs) ys))) (all-in (cdr xs) ys))))
+
+(def- dir-holds-p ((dir str) (names StrList)) -> bool !fs-ro
+  (let ((found (sys-readdir-result dir)))
+    (and (not (fixnump found)) (fx= (len found) (len names)) (all-in names found))))
+
+;; Verify map m has exact key set expected (no missing keys, no extra keys).
+(def- (exact-keys-p v) ((m (map str v)) (expected StrList)) -> bool
+  (and (fx= (map-len m) (len expected))
+       (all-has-p m expected)))
+
+(def- (all-has-p v) ((m (map str v)) (ks StrList)) -> bool
+  (or (null ks) (and (has m (car ks)) (all-has-p m (cdr ks)))))
+
+;; Mode bits (0..4095) of path via sys-lstat, or -1 if missing.
+(def- lstat-mode ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path)))
+    (if (null st) -1 (fxand (nth 2 st) 4095))))
+
+;; Pick scratch base dir from TMPDIR (if set & accessible) or /dev/shm.
+(def- choose-base-dir () -> str (!fs-ro !exec)
+  (let ((td (sh/getenv "TMPDIR")))
+    (cond
+      ((and (not (null td)) (fx> (len td) 0) (sh/dir-p td)) td)
+      ((sh/dir-p "/dev/shm") "/dev/shm")
+      (t "/tmp"))))
+
+;; Preflight optional host tools per AGENTS.md:22.
+(def- preflight-strace () -> bool !exec
+  (let ((r (sh/exec-cmd (list "strace" "-o" "/dev/null" "/bin/true") "")))
+    (fx= (at r 0) 0)))
+
+(def- preflight-unshare () -> bool !exec
+  (let ((r (sh/exec-cmd (list "unshare" "-r" "-m" "/bin/true") "")))
+    (fx= (at r 0) 0)))
+
+;; Private PID namespaces with a fresh /proc need more than unshare -r -m: containers with masked /proc paths refuse them.
+(def- preflight-pidns () -> bool !exec
+  (let ((r (sh/exec-cmd (list "unshare" "-r" "-p" "-f" "--mount-proc" "--kill-child" "/bin/true") "")))
+    (fx= (at r 0) 0)))
+
+;; Lexicographic <= on equal-length ASCII ISO-8601 timestamps.
+(def- iso-le-loop ((a str) (b str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((ba (byte a i)) (bb (byte b i)))
+      (cond ((fx< ba bb) t) ((fx> ba bb) nil) (t (iso-le-loop a b (fx+ i 1) n))))))
+
+(def- iso-le-p ((a str) (b str)) -> bool
+  (and (fx= (len a) (len b)) (iso-le-loop a b 0 (len a))))
+
+;; True when a PID is still alive (not dead/zombie) in /proc.
+(def- pid-alive-p ((pid i64)) -> bool (!fs-ro !try)
+  (if (fx<= pid 0) nil (pid-in-stats-p pid (fs/list-proc-stats))))
+
+(def- pid-in-stats-p ((pid i64) (ps (list core/ProcStat))) -> bool
+  (cond
+    ((null ps) nil)
+    ((fx= (core/procstat-pid (car ps)) pid) t)
+    (t (pid-in-stats-p pid (cdr ps)))))
+
+;; Write an executable shell script fixture in dir (POSIXLY_CORRECT=1 option order).
+(def- write-script! ((path str) (body str)) -> bool (!fs !exec)
+  (write-file path body)
+  (tool! (list "chmod" "--" "0755" path)))
+
+;; ---- Private Test-Workspace Directory Helper (Test Sandbox Under TMPDIR Only) ----
+
+(def- dir-mode-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 16384))
+
+(def- same-dir-p ((dir-fd i64) (parent-fd i64) (name str)) -> bool !fs-ro
+  (let ((a (fd-fstat dir-fd)) (b (fd-fstatat parent-fd name 1)))
+    (and (vecp a) (vecp b)
+         (dir-mode-p (at a 3))
+         (dir-mode-p (at b 3))
+         (= (at a 0) (at b 0))
+         (= (at a 1) (at b 1)))))
+
+(def- parse-uid-field-loop ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57) (fx< acc 1000000000000))
+         (parse-uid-field-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
+        (seen acc)
+        (t -1)))))
+
+(def- skip-ws-loop ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+    (skip-ws-loop s (fx+ i 1) n)
+    i))
+
+(def- skip-digits-loop ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (skip-digits-loop s (fx+ i 1) n)
+    i))
+
+(def- parse-proc-status-euid ((txt str) (pos i64) (n i64)) -> i64
+  (if (fx>= pos n)
+    -1
+    (let* ((nl (bytes-find-byte txt pos 10))
+           (end (if (fx< nl 0) n nl)))
+      (cond
+        ((and (fx>= (fx- end pos) 4) (equal (sub txt pos (fx+ pos 4)) "Uid:"))
+         (let* ((p1 (skip-ws-loop txt (fx+ pos 4) end))
+                (p2 (skip-digits-loop txt p1 end))
+                (p3 (skip-ws-loop txt p2 end)))
+           (if (fx> p2 p1) (parse-uid-field-loop txt p3 end 0 nil) -1)))
+        ((fx< nl 0) -1)
+        (t (parse-proc-status-euid txt (fx+ nl 1) n))))))
+
+(def- self-euid () -> i64 (!fs-ro !exec !try)
+  (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/status")))))
+    (if (eq (at tr 0) 'ok)
+      (parse-proc-status-euid (at tr 1) 0 (len (at tr 1)))
+      (let ((r (sh/exec-cmd (list "id" "-u") "")))
+        (if (fx= (at r 0) 0)
+          (let ((s (trim-nl (at r 1))))
+            (parse-uid-field-loop s 0 (len s) 0 nil))
+          -1)))))
+
+(def- dir-has-non-dot-entry-p ((entries StrList)) -> bool
+  (cond
+    ((null entries) nil)
+    ((or (equal (car entries) ".") (equal (car entries) ".."))
+     (dir-has-non-dot-entry-p (cdr entries)))
+    (t t)))
+
+(def- rm-test-entries-in-fd ((dir-fd i64) (names StrList)) -> bool !fs
+  (if (null names)
+    t
+    (let* ((nm (car names))
+           (st (fd-fstatat dir-fd nm 1)))
+      (cond
+        ((and (vecp st) (dir-mode-p (at st 3)))
+         (let ((sub-fd (fd-openat dir-fd nm 576 0)))
+           (if (fx>= sub-fd 0)
+             (progn
+               (unwind-protect (rm-test-tree-in-fd sub-fd) (fd-close sub-fd))
+               (fd-unlinkat dir-fd nm 512))
+             (fd-unlinkat dir-fd nm 512))))
+        (t (fd-unlinkat dir-fd nm 0)))
+      (rm-test-entries-in-fd dir-fd (cdr names)))))
+
+(def- rm-test-tree-in-fd ((dir-fd i64)) -> bool !fs
+  (let ((entries (fd-readdir dir-fd)))
+    (if (fixnump entries) nil (rm-test-entries-in-fd dir-fd entries))))
+
+;; Create an exclusive mode-0700 test workspace under base-fd (test runner sandbox ONLY).
+;; Verifies S_IFDIR, st_uid == geteuid(), no group/other permission bits, exact (dev, ino)
+;; match against base-fd/name, and immediate fd-readdir emptiness (refuses any non-empty
+;; directory without deleting or modifying any foreign data).
+(def- mkdir-test-dir-loop ((base-fd i64) (prefix str) (euid i64) (attempts i64))
+  -> (res/Result (pair str i64) str) (!fs !fs-ro !try)
+  (if (fx<= attempts 0)
+    (res/Err "failed to allocate private test directory")
+    (let ((bst (fd-fstat base-fd)))
+      (if (or (not (vecp bst)) (not (dir-mode-p (at bst 3))))
+        (res/Err "cannot stat temp base dir")
+        (let* ((name (cat prefix "." (fs/rand-hex 12)))
+               (rc (fd-mkdirat base-fd name 448)))
+          (cond
+            ((fx= rc -17) (mkdir-test-dir-loop base-fd prefix euid (fx- attempts 1)))
+            ((fx< rc 0) (res/Err (cat "fd-mkdirat test dir failed (errno " (str (fx- 0 rc)) ")")))
+            (t
+             (let ((dfd (fd-openat base-fd name 576 0)))
+               (if (fx< dfd 0)
+                 (res/Err (cat "fd-openat test dir failed (errno " (str (fx- 0 dfd)) ")"))
+                 (let ((dst (fd-fstat dfd))
+                       (cst (fd-fstatat base-fd name 1)))
+                   (if (or (not (vecp dst))
+                           (not (dir-mode-p (at dst 3)))
+                           (not (= (at dst 2) euid))
+                           (not (fx= (fxand (at dst 3) 63) 0))
+                           (not (vecp cst))
+                           (not (dir-mode-p (at cst 3)))
+                           (not (= (at dst 0) (at cst 0)))
+                           (not (= (at dst 1) (at cst 1))))
+                     (progn
+                       (fd-close dfd)
+                       (res/Err "test directory identity or ownership mismatch"))
+                     (let ((entries (fd-readdir dfd)))
+                       (cond
+                         ((fixnump entries)
+                          (fd-close dfd)
+                          (res/Err (cat "fd-readdir test dir failed (errno " (str (fx- 0 entries)) ")")))
+                         ((dir-has-non-dot-entry-p entries)
+                          (fd-close dfd)
+                          (res/Err "refusing non-empty test directory"))
+                         (t (res/Ok (cons name dfd))))))))))))))))
+
+;; Create a private mode-0700 test workspace inside base-dir, run (thunk full-path dir-fd),
+;; and clean it up FD-relatively after verifying (dev, ino).
+(def- (with-test-dir a !e) ((prefix str) (base-dir str) (thunk (fn (str i64) a !e)))
+  -> a (!fs !fs-ro !exec !try !e)
+  (let ((euid (self-euid)))
+    (if (fx< euid 0)
+      (error "cannot determine effective UID for test directory")
+      (let ((base-fd (fd-open base-dir 576 0)))
+        (if (fx< base-fd 0)
+          (error (cat "cannot open temp base dir " base-dir " (errno " (str (fx- 0 base-fd)) ")"))
+          (unwind-protect
+            (match (mkdir-test-dir-loop base-fd prefix euid 16)
+              ((res/Err e) (error e))
+              ((res/Ok pr)
+               (let* ((name (car pr))
+                      (dfd (cdr pr))
+                      (full (cat base-dir "/" name)))
+                 (unwind-protect
+                   (funcall thunk full dfd)
+                   (progn
+                     (rm-test-tree-in-fd dfd)
+                     (if (same-dir-p dfd base-fd name) (fd-unlinkat base-fd name 512) 0)
+                     (fd-close dfd))))))
+            (fd-close base-fd)))))))
+
+;; ---- 1. Strict Compilation Checks (All 6 Strict Targets Including Stock IR on Runner) ----
+
+(def- compile-all ((dir str) (has-strace bool) (has-unshare bool) (has-pidns bool)) -> Ctx (!io !fs !exec)
+  (let ((base (list "timeout" "-k" "2" "120" "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve" "--lib-dir" "tests/ml/serve"))
+        (bench-exe (cat dir "/bench_radix_multiturn"))
+        (bench-stock (cat dir "/bench_radix_multiturn_stock"))
+        (mock-exe (cat dir "/mock_server"))
+        (mdir (cat dir "/model_hf")))
+    ;; Pure core & core checks: --strict-types --caps none -O2 --verify-ir
+    (tool! (append base (list "--strict-types" "--caps" "none" "-O2" "--verify-ir" "--lib"
+                              "--file" "bench/ml/serve/bench_radix_multiturn_core.aln"
+                              "--out-obj" (cat dir "/core.o"))))
+    (tool! (append base (list "--strict-types" "--caps" "none" "-O2" "--verify-ir" "--lib"
+                              "--file" "tests/ml/serve/bench_radix_multiturn_core_checks.aln"
+                              "--out-obj" (cat dir "/checks.o"))))
+    ;; Non-ACR IR check on FS/IO helper module: --strict-types -O2 --verify-ir
+    (tool! (append base (list "--strict-types" "-O2" "--verify-ir" "--lib"
+                              "--file" "bench/ml/serve/bench_radix_multiturn_fs.aln"
+                              "--out-obj" (cat dir "/fs.o"))))
+    ;; Stock IR check on runner: --strict-types -O2 --verify-ir
+    (tool! (append base (list "--strict-types" "-O2" "--verify-ir"
+                              "--file" "bench/ml/serve/bench_radix_multiturn.aln"
+                              "--bin" bench-stock)))
+    ;; ACR runner & hermetic mock server: --acr --strict-types -O2
+    (tool! (append base (list "--acr" "--strict-types" "-O2"
+                              "--file" "bench/ml/serve/bench_radix_multiturn.aln"
+                              "--bin" bench-exe)))
+    (tool! (append base (list "--acr" "--strict-types" "-O2"
+                              "--file" "tests/ml/serve/bench_radix_multiturn_mock_server.aln"
+                              "--bin" mock-exe)))
+    ;; Create real HuggingFace tokenizer.json fixture inside model_dir
+    (tool! (list "mkdir" "-p" "--" mdir))
+    (write-file (cat mdir "/tokenizer.json") (checks/build-test-hf-tokenizer-json))
+    (print "[PASS] strict builds (core/checks --caps none --verify-ir, fs & stock runner --verify-ir, --acr runner & mock)")
+    (make-ctx dir bench-exe mock-exe mdir has-strace has-unshare has-pidns)))
+
+;; ---- 2. Timed O(N) SSE Line & HTTP Chunk Decoding Scaling Tests (< 500 ms) ----
+
+(def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+(def- repeat-chunk1 ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-chunk1 (fx- n 1) (strbuf-push-str! sb "1\r\na\r\n"))))
+
+(def- feed-sse-1byte-loop ((st core/HttpStreamState) (s str) (i i64) (n i64)) -> (res/Result core/HttpStreamState str)
+  (if (fx>= i n)
+    (res/Ok st)
+    (match (core/http-stream-feed st (sub s i (fx+ i 1)) 1000)
+      ((res/Err e) (res/Err e))
+      ((res/Ok st2) (feed-sse-1byte-loop st2 s (fx+ i 1) n)))))
+
+(def- check-linear-scaling () -> bool !io
+  ;; 64 KiB & 128 KiB 1-byte fragmented SSE lines must each parse in < 500 ms (O(N^2) takes > 5 s).
+  (let* ((p64 (cat "data: {\"choices\":[{\"text\":\"" (repeat-byte 120 65536 (strbuf-new 65536))
+                   "\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n"))
+         (hdr64 (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len p64)) "\r\n\r\n"))
+         (st0 (match (core/http-stream-feed (core/http-stream-init t) hdr64 0)
+                ((res/Ok s) s) ((res/Err e) (error e))))
+         (t0 (sys-time-ns))
+         (r64 (feed-sse-1byte-loop st0 p64 0 (len p64)))
+         (ms64 (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (match r64 ((res/Ok _s) t) ((res/Err e) (require nil (cat "64K 1-byte SSE failed: " e))))
+    (require (fx< ms64 500) (cat "64 KiB 1-byte SSE too slow: " (str ms64) " ms >= 500 ms")))
+  (let* ((p128 (cat "data: {\"choices\":[{\"text\":\"" (repeat-byte 121 131072 (strbuf-new 131072))
+                    "\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n"))
+         (hdr128 (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len p128)) "\r\n\r\n"))
+         (st0 (match (core/http-stream-feed (core/http-stream-init t) hdr128 0)
+                ((res/Ok s) s) ((res/Err e) (error e))))
+         (t0 (sys-time-ns))
+         (r128 (feed-sse-1byte-loop st0 p128 0 (len p128)))
+         (ms128 (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (match r128 ((res/Ok _s) t) ((res/Err e) (require nil (cat "128K 1-byte SSE failed: " e))))
+    (require (fx< ms128 500) (cat "128 KiB 1-byte SSE too slow: " (str ms128) " ms >= 500 ms")))
+  ;; 20,000 1-byte HTTP chunks in one buffer must parse in < 500 ms (O(N^2) takes > 5 s).
+  (let* ((chunks (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                      (repeat-chunk1 20000 (strbuf-new 140000))
+                      "0\r\n\r\n"))
+         (t0 (sys-time-ns))
+         (rc (core/http-stream-feed (core/http-stream-init nil) chunks 0))
+         (msc (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (match rc
+      ((res/Err e) (require nil (cat "20k 1-byte chunks failed: " e)))
+      ((res/Ok st) (require (fx= (len (core/http-stream-body st)) 20000) "20k chunks body len")))
+    (require (fx< msc 500) (cat "20k 1-byte chunks too slow: " (str msc) " ms >= 500 ms")))
+  (print "[PASS] timed linear O(N) scaling (64 KiB & 128 KiB 1-byte SSE < 500 ms, 20k 1-byte chunks < 500 ms)")
+  t)
+
+;; ---- 3. CLI Error & Consistent --help Checks ----
+
+(def- expect-cli-bad ((c Ctx) (args StrList) (label str)) -> bool !exec
+  (let ((r (invoke (cons (ctx-bench-exe c) args))))
+    (require (and (fx= (at r 0) 2) (equal (at r 1) "")
+                  (fx>= (string-find (at r 2) "bench_radix_multiturn.aln: error:" 0) 0))
+             (cat "cli-bad " label ": rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))))
+
+(def- check-cli-live ((c Ctx)) -> bool (!io !exec)
+  (let ((h1 (invoke (list (ctx-bench-exe c) "--help")))
+        (h2 (invoke (list (ctx-bench-exe c) "-h"))))
+    (require (and (fx= (at h1 0) 0) (equal (at h1 1) (core/help-text)) (equal (at h1 2) "")) "--help")
+    (require (and (fx= (at h2 0) 0) (equal (at h2 1) (core/help-text)) (equal (at h2 2) "")) "-h"))
+  (expect-cli-bad c nil "no args")
+  (expect-cli-bad c (list "--help" "--bogus") "--help --bogus")
+  (expect-cli-bad c (list "-h" "--help") "dup help")
+  (expect-cli-bad c (list "--port" "0" "--help") "bad port + help")
+  (expect-cli-bad c (list "--out" "dir/sub/" "--help") "trailing slash --out + help")
+  (expect-cli-bad c (list "--out" "dir/." "--help") "dot --out + help")
+  (expect-cli-bad c (list "--out" "dir/.." "--help") "dotdot --out + help")
+  (expect-cli-bad c (list "--engine" "bad\neng" "--help") "LF --engine + help")
+  (expect-cli-bad c (list "--engine" (cat "bad" (bytes-byte 127)) "--help") "DEL --engine + help")
+  (expect-cli-bad c (list "--out" (cat "bad" (bytes-byte 255)) "--help") "bad UTF-8 --out + help")
+  (expect-cli-bad c (list "--engine" "e" "--model-dir" "m" "--port" "8000" "--launch-cmd" "FOO=1" "--out" "o") "env-only cmd")
+  (expect-cli-bad c (list "--engine" "e" "--model-dir" "m" "--port" "8000" "--launch-cmd" "FOO=1 ./a=b" "--out" "o") "cmd0 has =")
+  (expect-cli-bad c (list "--engine" "e" "--model-dir" "m" "--port" "8000" "--launch-cmd" "./s" "--out" "-bad") "dash out")
+  (expect-cli-bad c (list "--engine" "e" "--model-dir" "m" "--port" "18446744073709551617" "--launch-cmd" "./s" "--out" "o") "port overflow")
+  (expect-cli-bad c (list "--engine" "e" "--model-dir" "m" "--port" "8000" "--port" "8001" "--launch-cmd" "./s" "--out" "o") "dup port")
+  (expect-cli-bad c (list "--engine" "e" "--model-dir" "m" "--port" "8000" "--launch-cmd" "./s; id" "--out" "o") "shell semi")
+  (print "[PASS] CLI validation & consistent --help exit codes (incl. CTL, UTF-8, --out shape, '=' in cmd[0])")
+  t)
+
+;; ---- 4. Live Hermetic E2E (Real HF Tokenizer, Leading FOO=bar Env, Symlink --binary-path, Mutant Killers) ----
+
+;; Helper to reconstruct SharedSummary from decoded JSON map for exact stdout verification.
+(def- (shared-from-jmap v) ((m (map str v))) -> core/SharedSummary
+  (let (((n-reqs int) (j/jget-int m "n_reqs" 0))
+        ((conc int) (j/jget-int m "concurrency" 0)))
+    (core/make-sharedsummary (if (fixnump n-reqs) (jnode n-reqs) 0)
+                             (if (fixnump conc) (jnode conc) 0)
+                             (j/jget-f64 m "avg_prompt_toks" 0.0)
+                             (j/jget-f64 m "cache_hit_pct" 0.0)
+                             (j/jget-f64 m "wall_s" 0.0)
+                             (j/jget-f64 m "out_tok_s" 0.0)
+                             (j/jget-f64 m "ttft_p50_ms" 0.0)
+                             (j/jget-f64 m "ttft_p99_ms" 0.0)
+                             (j/jget-f64 m "tpot_p50_ms" 0.0))))
+
+;; Helper to reconstruct MultiTurnSummary from decoded JSON map for exact stdout verification.
+(def- (mt-from-jmap v) ((m (map str v))) -> core/MultiTurnSummary
+  (let (((sess int) (j/jget-int m "sessions" 0))
+        ((turns int) (j/jget-int m "turns" 0))
+        ((calls int) (j/jget-int m "total_calls" 0)))
+    (core/make-multiturnsummary (if (fixnump sess) (jnode sess) 0)
+                                (if (fixnump turns) (jnode turns) 0)
+                                (if (fixnump calls) (jnode calls) 0)
+                                (j/jget-f64 m "cache_hit_pct" 0.0)
+                                (j/jget-f64 m "wall_s" 0.0)
+                                (j/jget-f64 m "out_tok_s" 0.0)
+                                (j/jget-f64 m "ttft_p50_ms" 0.0)
+                                (j/jget-f64 m "ttft_p99_ms" 0.0)
+                                (j/jget-f64 m "turn2plus_ttft_p50_ms" 0.0))))
+
+(def- check-e2e-normal ((c Ctx)) -> str (!io !fs !fs-ro !exec)
+  ;; Nonexistent --model-dir MUST fail closed (rc=1) BEFORE spawning server!
+  (let* ((p-badm (pick-port c))
+         (sent-badm (cat (ctx-dir c) "/badm_sentinel"))
+         (badm-sh (cat (ctx-dir c) "/badm_srv.sh"))
+         (_ws (write-script! badm-sh (cat "#!/bin/sh\necho ran > " sent-badm "\nexit 1\n")))
+         (r-badm (invoke (list (ctx-bench-exe c) "--engine" "Test" "--model-dir" (cat (ctx-dir c) "/nonexistent_model_dir")
+                               "--port" (str p-badm) "--launch-cmd" badm-sh
+                               "--out" (cat (ctx-dir c) "/badm_out.json") "--ready-timeout" "5"))))
+    (require (fx= (at r-badm 0) 1) (cat "nonexistent --model-dir expected rc=1, got " (str (at r-badm 0))))
+    (require (null (sys-lstat sent-badm)) "nonexistent --model-dir spawned server!"))
+  ;; Symlinked --binary-path + leading FOO=bar env + realistic Llama-3 HF tokenizer.json + graded latencies!
+  (let* ((ht (match (core/parse-hf-tokenizer-json (read-file (cat (ctx-model-dir c) "/tokenizer.json")))
+               ((res/Ok h) h)
+               ((res/Err e) (error (cat "failed to parse test tokenizer.json: " e)))))
+         (exp-2k (match (core/make-prefix-hf ht 2048 "2K-sys") ((res/Ok s) s) ((res/Err e) (error e))))
+         (exp-4k (match (core/make-prefix-hf ht 4096 "4K-sys") ((res/Ok s) s) ((res/Err e) (error e))))
+         (exp-8k (match (core/make-prefix-hf ht 8192 "8K-sys") ((res/Ok s) s) ((res/Err e) (error e))))
+         (exp-mt (match (core/make-prefix-hf ht 2048 "MT-sys") ((res/Ok s) s) ((res/Err e) (error e))))
+         (port (pick-port c))
+         (out-path (cat (ctx-dir c) "/normal_report.json"))
+         (stats-path (cat (ctx-dir c) "/normal_stats.json"))
+         (bin-sym (cat (ctx-dir c) "/mock_symlink"))
+         (_ln (tool! (list "ln" "-sf" (ctx-mock-exe c) bin-sym)))
+         (lcmd (cat "FOO=bar " (ctx-mock-exe c) " --port " (str port) " --mode graded --expect-env FOO=bar --stats-file " stats-path))
+         (t-before (core/format-utc-iso (sys-wall-seconds)))
+         (r (invoke (list (ctx-bench-exe c) "--engine" "AlienServe-Test" "--model-dir" (ctx-model-dir c)
+                          "--port" (str port) "--launch-cmd" lcmd "--binary-path" bin-sym
+                          "--out" out-path "--ready-timeout" "15" "--request-timeout-ms" "15000")))
+         (t-after (core/format-utc-iso (sys-wall-seconds))))
+    (require (fx= (at r 0) 0) (cat "graded E2E failed rc=" (str (at r 0)) " err=" (at r 2)))
+    (require (equal (at r 2) "") (cat "graded E2E stderr non-empty: " (at r 2)))
+    ;; Verify mock server live stats: exact per-workload counts, keep-alive reuse, exact per-workload
+    ;; concurrency bounds, max_tokens=16/128/96, exact HF prefix lengths (proving HF tokenizer invoked, not fallback),
+    ;; and causal per-workload monotonic spans (used below for load-proof wall_s verification)!
+    (let ((sdec (j/decode (read-file stats-path))))
+      (require (eq (car sdec) 'ok) "stats JSON decodes")
+      (let* ((sm (cdr sdec))
+             (conns (j/jget-int sm "conns" 0))
+             (reqs (j/jget-int sm "reqs" 0))
+             (bad-w (j/jget-int sm "bad_wire" 99))
+             (mt-t4 (j/jget-int sm "mt_turn4_ok" 0))
+             (bad-mt (j/jget-int sm "bad_mt" 99))
+             (bad-pl (j/jget-int sm "bad_plen" 99))
+             (n-warm (j/jget-int sm "n_warm" 0))
+             (n-2k (j/jget-int sm "n_2k" 0))
+             (n-4k (j/jget-int sm "n_4k" 0))
+             (n-8k (j/jget-int sm "n_8k" 0))
+             (n-mt (j/jget-int sm "n_mt" 0))
+             (mc-2k (j/jget-int sm "max_c_2k" 0))
+             (mc-4k (j/jget-int sm "max_c_4k" 0))
+             (mc-8k (j/jget-int sm "max_c_8k" 0))
+             (mc-mt (j/jget-int sm "max_c_mt" 0))
+             (pl-2k (j/jget-int sm "plen_2k" 0))
+             (pl-4k (j/jget-int sm "plen_4k" 0))
+             (pl-8k (j/jget-int sm "plen_8k" 0))
+             (pl-mt (j/jget-int sm "plen_mt" 0))
+             (last-warm-ns (j/jget-int sm "last_warm_ns" 0))
+             (first-2k-ns (j/jget-int sm "first_2k_ns" 0))
+             (last-2k-ns (j/jget-int sm "last_2k_ns" 0))
+             (first-4k-ns (j/jget-int sm "first_4k_ns" 0))
+             (last-4k-ns (j/jget-int sm "last_4k_ns" 0))
+             (first-8k-ns (j/jget-int sm "first_8k_ns" 0))
+             (last-8k-ns (j/jget-int sm "last_8k_ns" 0))
+             (first-mt-ns (j/jget-int sm "first_mt_ns" 0))
+             (last-mt-ns (j/jget-int sm "last_mt_ns" 0))
+             (span-2k-s (f64/ (f64 (j/jget-int sm "span_2k_ns" 0)) 1000000000.0))
+             (span-4k-s (f64/ (f64 (j/jget-int sm "span_4k_ns" 0)) 1000000000.0))
+             (span-8k-s (f64/ (f64 (j/jget-int sm "span_8k_ns" 0)) 1000000000.0))
+             (span-mt-s (f64/ (f64 (j/jget-int sm "span_mt_ns" 0)) 1000000000.0))
+             (bracket-2k-s (f64/ (f64 (- first-4k-ns last-warm-ns)) 1000000000.0))
+             (bracket-4k-s (f64/ (f64 (- first-8k-ns last-2k-ns)) 1000000000.0))
+             (bracket-8k-s (f64/ (f64 (- first-mt-ns last-4k-ns)) 1000000000.0))
+             (bracket-3sh-s (f64/ (f64 (- first-mt-ns last-warm-ns)) 1000000000.0))
+             (bracket-mt-s (f64/ (f64 (- last-mt-ns last-8k-ns)) 1000000000.0))
+             (bracket-all-s (f64/ (f64 (- last-mt-ns last-warm-ns)) 1000000000.0)))
+        (require (= reqs 225) (cat "expected 225 total completion calls, got " (str reqs)))
+        (require (and (= n-warm 1) (= n-2k 64) (= n-4k 64) (= n-8k 32) (= n-mt 64))
+                 (cat "per-workload counts wrong: warm=" (str n-warm) " 2k=" (str n-2k)
+                      " 4k=" (str n-4k) " 8k=" (str n-8k) " mt=" (str n-mt)))
+        (require (< conns reqs) (cat "expected keep-alive reuse conns < reqs, got conns=" (str conns) " reqs=" (str reqs)))
+        ;; Pin per-workload live concurrency (kills concurrency halving/doubling mutants!):
+        (require (and (>= mc-2k 20) (<= mc-2k 32)) (cat "P2K max_conc expected in [20,32], got " (str mc-2k)))
+        (require (and (>= mc-4k 20) (<= mc-4k 32)) (cat "P4K max_conc expected in [20,32], got " (str mc-4k)))
+        (require (and (>= mc-8k 12) (<= mc-8k 16)) (cat "P8K max_conc expected in [12,16], got " (str mc-8k)))
+        (require (and (>= mc-mt 12) (<= mc-mt 16)) (cat "MT max_conc expected in [12,16], got " (str mc-mt)))
+        (require (= bad-w 0) (cat "wire contract violations: " (str bad-w)))
+        (require (= bad-mt 0) (cat "max_tokens contract violations (16/128/96): " (str bad-mt)))
+        (require (= bad-pl 0) (cat "inconsistent prefix lengths across requests: " (str bad-pl)))
+        (require (= mt-t4 16) (cat "expected 16 complete 4-turn histories, got " (str mt-t4)))
+        ;; Pin exact HF tokenizer prefix byte lengths AND prove HF tokenizer ran (not fallback make-prefix)!
+        (require (= pl-2k (len exp-2k)) (cat "P2K prefix len expected HF " (str (len exp-2k)) ", got " (str pl-2k)))
+        (require (= pl-4k (len exp-4k)) (cat "P4K prefix len expected HF " (str (len exp-4k)) ", got " (str pl-4k)))
+        (require (= pl-8k (len exp-8k)) (cat "P8K prefix len expected HF " (str (len exp-8k)) ", got " (str pl-8k)))
+        (require (= pl-mt (len exp-mt)) (cat "MT prefix len expected HF " (str (len exp-mt)) ", got " (str pl-mt)))
+        (require (not (= pl-4k (len (core/make-prefix 4096 "4K-sys")))) "P4K used fallback make-prefix instead of HF tokenizer!")
+        (require (not (= pl-8k (len (core/make-prefix 8192 "8K-sys")))) "P8K used fallback make-prefix instead of HF tokenizer!")
+        ;; Verify causal monotonic span ordering recorded by mock server.
+        (require (and (> last-warm-ns 0)
+                      (<= last-warm-ns first-2k-ns) (<= first-2k-ns last-2k-ns)
+                      (<= last-2k-ns first-4k-ns) (<= first-4k-ns last-4k-ns)
+                      (<= last-4k-ns first-8k-ns) (<= first-8k-ns last-8k-ns)
+                      (<= last-8k-ns first-mt-ns) (<= first-mt-ns last-mt-ns))
+                 "mock server monotonic workload timestamps out of causal order")
+        ;; Verify exact JSON report schema, symlink-followed SHA-256, exact stdout values, and mutant-killing metrics!
+        (let* ((json-txt (read-file out-path))
+               (dec (j/decode json-txt))
+               (sha-r (sh/exec-cmd (list "sha256sum" "--" (ctx-mock-exe c)) ""))
+               (want-sha (sub (at sha-r 1) 0 64)))
+          (require (eq (car dec) 'ok) "normal JSON decodes strictly")
+          (require (fx< (string-find json-txt "-0.0" 0) 0) "normal JSON has no -0.0")
+          (let* ((root (cdr dec))
+                 (wls (j/jget-map root "workloads" (map)))
+                 (p2k (j/jget-map wls "P2K_c32" (map)))
+                 (p4k (j/jget-map wls "P4K_c32" (map)))
+                 (p8k (j/jget-map wls "P8K_c16" (map)))
+                 (mt (j/jget-map wls "MultiTurn_4t_c16" (map)))
+                 (sh-keys (list "n_reqs" "concurrency" "avg_prompt_toks" "cache_hit_pct" "wall_s"
+                                "out_tok_s" "ttft_p50_ms" "ttft_p99_ms" "tpot_p50_ms"))
+                 (mt-keys (list "sessions" "turns" "total_calls" "cache_hit_pct" "wall_s"
+                                "out_tok_s" "ttft_p50_ms" "ttft_p99_ms" "turn2plus_ttft_p50_ms"))
+                 (ts (j/jget-str root "timestamp" ""))
+                 (p2k-p50 (j/jget-f64 p2k "ttft_p50_ms" 0.0))
+                 (p2k-p99 (j/jget-f64 p2k "ttft_p99_ms" 0.0))
+                 (p2k-tpot (j/jget-f64 p2k "tpot_p50_ms" 0.0))
+                 (p2k-wall (j/jget-f64 p2k "wall_s" 1.0))
+                 (p4k-wall (j/jget-f64 p4k "wall_s" 1.0))
+                 (p8k-wall (j/jget-f64 p8k "wall_s" 1.0))
+                 (mt-wall (j/jget-f64 mt "wall_s" 1.0))
+                 (sum-3sh (f64+ (f64+ p2k-wall p4k-wall) p8k-wall))
+                 (sum-wall (f64+ sum-3sh mt-wall))
+                 (p2k-tps (j/jget-f64 p2k "out_tok_s" 0.0))
+                 (p4k-p50 (j/jget-f64 p4k "ttft_p50_ms" 0.0))
+                 (p4k-p99 (j/jget-f64 p4k "ttft_p99_ms" 0.0))
+                 (p8k-p50 (j/jget-f64 p8k "ttft_p50_ms" 0.0))
+                 (p8k-p99 (j/jget-f64 p8k "ttft_p99_ms" 0.0))
+                 (mt-p50 (j/jget-f64 mt "ttft_p50_ms" 0.0))
+                 (mt-p99 (j/jget-f64 mt "ttft_p99_ms" 0.0))
+                 (t2-p50 (j/jget-f64 mt "turn2plus_ttft_p50_ms" 999.0))
+                 (want-stdout (cat (core/format-shared-line "AlienServe-Test" "P2K_c32" (shared-from-jmap (jnode p2k))) "\n"
+                                   (core/format-shared-line "AlienServe-Test" "P4K_c32" (shared-from-jmap (jnode p4k))) "\n"
+                                   (core/format-shared-line "AlienServe-Test" "P8K_c16" (shared-from-jmap (jnode p8k))) "\n"
+                                   (core/format-multiturn-line "AlienServe-Test" (mt-from-jmap (jnode mt))) "\n"
+                                   "Saved " out-path "\n")))
+            (require (exact-keys-p (jnode root) (list "engine" "model_id" "binary_sha256" "launch_cmd" "timestamp" "workloads")) "exact root keys")
+            (require (exact-keys-p (jnode wls) (list "P2K_c32" "P4K_c32" "P8K_c16" "MultiTurn_4t_c16")) "exact workload keys")
+            (require (exact-keys-p (jnode p2k) sh-keys) "exact P2K keys")
+            (require (exact-keys-p (jnode p4k) sh-keys) "exact P4K keys")
+            (require (exact-keys-p (jnode p8k) sh-keys) "exact P8K keys")
+            (require (exact-keys-p (jnode mt) mt-keys) "exact MultiTurn keys")
+            ;; Exact byte-for-byte stdout equality (pins every formatted column & value!)
+            (require (equal (at r 1) want-stdout) (cat "stdout mismatch:\ngot:\n" (at r 1) "\nwant:\n" want-stdout))
+            (require (equal (j/jget-str root "engine" "") "AlienServe-Test") "json engine")
+            (require (equal (j/jget-str root "model_id" "") "mock-llama-3.1-8b") "json model_id")
+            (require (equal (j/jget-str root "binary_sha256" "") want-sha) "symlinked --binary-path sha256 matches target")
+            (require (and (fx= (len ts) 20) (iso-le-p t-before ts) (iso-le-p ts t-after)) "timestamp within [before, after]")
+            ;; Pin JSON workload dimensions
+            (require (and (= (j/jget-int p2k "n_reqs" 0) 64) (= (j/jget-int p2k "concurrency" 0) 32)) "P2K json dims")
+            (require (and (= (j/jget-int p4k "n_reqs" 0) 64) (= (j/jget-int p4k "concurrency" 0) 32)) "P4K json dims")
+            (require (and (= (j/jget-int p8k "n_reqs" 0) 32) (= (j/jget-int p8k "concurrency" 0) 16)) "P8K json dims")
+            (require (and (= (j/jget-int mt "sessions" 0) 16) (= (j/jget-int mt "turns" 0) 4) (= (j/jget-int mt "total_calls" 0) 64)) "MT json dims")
+            ;; Load-proof, causally tight wall_s bounds (kills 2*wall_s AND 0.5*wall_s with 0 CPU-load flakes!):
+            ;; 1) Fixed lower floor: graded mock sleeps guarantee >= 0.68 s -> sum(wall_s) >= 0.65 s.
+            (require (not (f64< sum-wall 0.65))
+                     (cat "sum(wall_s) below 0.65 s floor (kills 0.5*wall_s): sum=" (str sum-wall)))
+            ;; 2) Causal per-workload lower bounds: wall_s[wk] >= mock_span[wk] - 0.005 (rounding tolerance).
+            (require (not (f64< p2k-wall (f64- span-2k-s 0.005)))
+                     (cat "P2K wall_s < mock span: wall=" (str p2k-wall) " span=" (str span-2k-s)))
+            (require (not (f64< p4k-wall (f64- span-4k-s 0.005)))
+                     (cat "P4K wall_s < mock span: wall=" (str p4k-wall) " span=" (str span-4k-s)))
+            (require (not (f64< p8k-wall (f64- span-8k-s 0.005)))
+                     (cat "P8K wall_s < mock span: wall=" (str p8k-wall) " span=" (str span-8k-s)))
+            (require (not (f64< mt-wall (f64- span-mt-s 0.005)))
+                     (cat "MT wall_s < mock span: wall=" (str mt-wall) " span=" (str span-mt-s)))
+            ;; 3) Exact causal upper bounds for P2K/P4K/P8K (excludes all startup/teardown noise -> 0 load flakes, 100% 2*wall_s kill!):
+            (require (not (f64> p2k-wall (f64+ bracket-2k-s 0.005)))
+                     (cat "P2K wall_s exceeds causal bracket (kills 2*wall_s): wall=" (str p2k-wall) " bracket=" (str bracket-2k-s)))
+            (require (not (f64> p4k-wall (f64+ bracket-4k-s 0.005)))
+                     (cat "P4K wall_s exceeds causal bracket (kills 2*wall_s): wall=" (str p4k-wall) " bracket=" (str bracket-4k-s)))
+            (require (not (f64> p8k-wall (f64+ bracket-8k-s 0.005)))
+                     (cat "P8K wall_s exceeds causal bracket (kills 2*wall_s): wall=" (str p8k-wall) " bracket=" (str bracket-8k-s)))
+            (require (not (f64> sum-3sh (f64+ bracket-3sh-s 0.005)))
+                     (cat "sum(P2K+P4K+P8K wall_s) exceeds causal bracket: sum=" (str sum-3sh) " bracket=" (str bracket-3sh-s)))
+            ;; 4) Tight MT and total sum upper bounds (kills 1.5*wall_s AND 2*wall_s while staying load-proof!):
+            (require (not (f64> mt-wall (f64+ (f64* bracket-mt-s 1.15) 0.025)))
+                     (cat "MT wall_s exceeds causal 1.15*bracket+0.025s (kills 1.5*wall_s): wall=" (str mt-wall) " bracket=" (str bracket-mt-s)))
+            (require (not (f64> sum-wall (f64+ (f64* bracket-all-s 1.15) 0.025)))
+                     (cat "sum(wall_s) exceeds causal 1.15*bracket+0.025s: sum=" (str sum-wall) " bracket=" (str bracket-all-s)))
+            ;; Pin graded live p50 (kills p40 ~ 10ms) and live p99 (kills p90 ~ 50ms) across all workloads!
+            (require (and (not (f64< p2k-p50 30.0)) (not (f64> p2k-p50 500.0))) (cat "P2K p50 kills p40: " (str p2k-p50)))
+            (require (f64> p2k-p99 70.0) (cat "P2K p99 kills p90: p50=" (str p2k-p50) " p99=" (str p2k-p99)))
+            (require (and (not (f64< p4k-p50 30.0)) (f64> p4k-p99 70.0)) (cat "P4K p50/p99: " (str p4k-p50) "/" (str p4k-p99)))
+            (require (and (not (f64< p8k-p50 30.0)) (f64> p8k-p99 80.0)) (cat "P8K p50/p99: " (str p8k-p50) "/" (str p8k-p99)))
+            (require (and (f64> p2k-tpot 0.0) (not (f64= p2k-tpot p2k-p50))) (cat "tpot > 0 and != ttft: " (str p2k-tpot)))
+            ;; Total output tokens = 64 * 128 = 8192; prompt tokens = 64 * 2064 = 132096 (~16x larger!)
+            (let ((max-out-tps (f64/ 8192.0 (if (f64> p2k-wall 0.002) (f64- p2k-wall 0.001) 0.001)))
+                  (min-out-tps (f64/ 8192.0 (f64+ p2k-wall 0.005))))
+              (require (and (not (f64< p2k-tps min-out-tps)) (not (f64> p2k-tps (f64* max-out-tps 1.5))))
+                       (cat "out_tok_s from ctoks not ptoks: tps=" (str p2k-tps) " wall=" (str p2k-wall))))
+            (require (f64> (j/jget-f64 p2k "cache_hit_pct" 0.0) 95.0) "P2K cache hit > 95%")
+            (require (f64> (j/jget-f64 p4k "cache_hit_pct" 0.0) 95.0) "P4K cache hit > 95%")
+            (require (f64> (j/jget-f64 p8k "cache_hit_pct" 0.0) 95.0) "P8K cache hit > 95%")
+            (require (f64< (j/jget-f64 p2k "avg_prompt_toks" 0.0) (j/jget-f64 p4k "avg_prompt_toks" 0.0)) "2K < 4K prompt toks")
+            (require (f64< (j/jget-f64 p4k "avg_prompt_toks" 0.0) (j/jget-f64 p8k "avg_prompt_toks" 0.0)) "4K < 8K prompt toks")
+            (require (f64> (j/jget-f64 mt "cache_hit_pct" 0.0) 94.0) "MultiTurn cache hit > 94%")
+            ;; Distinct Turn-1 (~120ms) vs Turn-2 (~60ms) vs Turn-3/4 (~10ms):
+            ;; turn2+ median (~10ms) strictly < overall p50 (~35ms) < overall p99 (~120ms)!
+            (require (and (f64< t2-p50 30.0) (f64> mt-p50 22.0) (f64< (f64+ t2-p50 8.0) mt-p50) (f64> mt-p99 95.0))
+                     (cat "MT turn1 excluded from turn2+ median: t2=" (str t2-p50) " p50=" (str mt-p50) " p99=" (str mt-p99))))
+          (print "[PASS] live E2E (Llama-3 HF tok, FOO=bar, symlink sha256, keep-alive, per-wl conc/max_tokens/plen, causal wall_s, p50/p99/turn2+/stdout)")
+          json-txt)))))
+
+(def- check-e2e-protocol-modes ((c Ctx)) -> bool (!io !fs-ro !exec)
+  ;; Valid special modes: segmented64k, no-trailing-nl (final SSE line flushed!), interim-100!
+  (let ((ok-mode (lambda ((mode str)) -> bool
+                   (let* ((port (pick-port c))
+                          (out-path (cat (ctx-dir c) "/ok_" mode ".json"))
+                          (r (invoke (cons (ctx-bench-exe c) (bench-args c port mode out-path "")))))
+                     (require (fx= (at r 0) 0) (cat "mode " mode " failed rc=" (str (at r 0)) " err=" (at r 2)))
+                     (require (eq (car (j/decode (read-file out-path))) 'ok) (cat "mode " mode " valid JSON"))))))
+    (ok-mode "segmented64k")
+    (ok-mode "no-trailing-nl")
+    (ok-mode "interim-100"))
+  ;; Invalid protocol modes: ALL must fail closed (rc=1, --out untouched)!
+  (let ((bad-mode (lambda ((mode str)) -> bool
+                    (let* ((port (pick-port c))
+                           (out-path (cat (ctx-dir c) "/invalid_" mode ".json"))
+                           (r (invoke (cons (ctx-bench-exe c) (bench-args c port mode out-path "")))))
+                      (require (fx= (at r 0) 1) (cat "invalid mode " mode " expected rc=1, got " (str (at r 0)) " err=" (at r 2)))
+                      (require (null (sys-lstat out-path)) (cat "invalid mode " mode " must not create --out"))))))
+    (bad-mode "bad-status")
+    (bad-mode "bad-json")
+    (bad-mode "dup-key")
+    (bad-mode "overflow-int")
+    (bad-mode "bad-models")
+    (bad-mode "truncated")
+    (bad-mode "exit-early")
+    (bad-mode "empty-sse")
+    (bad-mode "done-only")
+    (bad-mode "done-truncated"))
+  (print "[PASS] live HTTP/SSE framing modes (segmented64k, no-trailing-nl, 100 Continue, empty/truncated/[DONE]-only rejected)")
+  t)
+
+;; ---- 5. Closed-Stdio FD Aliasing Tests (0<&- 1>&-, 0<&- 1>&- 2>&-, 0<&- 2>&-) ----
+
+(def- check-closed-stdio ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((out-f (cat (ctx-dir c) "/closed_out.json"))
+         (sent (cat (ctx-dir c) "/closed_sentinel"))
+         (srv-sh (cat (ctx-dir c) "/closed_srv.sh"))
+         (_ws (write-script! srv-sh (cat "#!/bin/sh\necho ran > " sent "\nexit 1\n")))
+         (p1 (pick-port c)))
+    (write-file out-f "old")
+    ;; 0<&- 1>&- -> rc=1, --out untouched, server NEVER launched!
+    (let ((r1 (invoke (list "bash" "-c"
+                            "exec 0<&- 1>&-; exec \"$@\"" "bash"
+                            (ctx-bench-exe c) "--engine" "T" "--model-dir" (ctx-model-dir c)
+                            "--port" (str p1) "--launch-cmd" srv-sh "--out" out-f))))
+      (require (fx= (at r1 0) 1) (cat "0<&- 1>&- expected rc=1, got " (str (at r1 0))))
+      (require (equal (read-file out-f) "old") "0<&- 1>&- modified --out")
+      (require (null (sys-lstat sent)) "0<&- 1>&- spawned server!"))
+    ;; 0<&- 1>&- 2>&- -> rc=1, --out untouched, server NEVER launched!
+    (let ((r2 (invoke (list "bash" "-c"
+                            "exec 0<&- 1>&- 2>&-; exec \"$@\"" "bash"
+                            (ctx-bench-exe c) "--engine" "T" "--model-dir" (ctx-model-dir c)
+                            "--port" (str p1) "--launch-cmd" srv-sh "--out" out-f))))
+      (require (fx= (at r2 0) 1) (cat "0<&- 1>&- 2>&- expected rc=1, got " (str (at r2 0))))
+      (require (equal (read-file out-f) "old") "0<&- 1>&- 2>&- modified --out")
+      (require (null (sys-lstat sent)) "0<&- 1>&- 2>&- spawned server!"))
+    ;; 0<&- 2>&- (fd 1 open, fd 0 & fd 2 closed) -> succeeds cleanly with pinned /dev/null!
+    (let* ((p3 (pick-port c))
+           (out3 (cat (ctx-dir c) "/closed02_out.json"))
+           (r3 (invoke (append (list "bash" "-c" "exec 0<&- 2>&-; exec \"$@\"" "bash" (ctx-bench-exe c))
+                               (bench-args c p3 "normal" out3 "")))))
+      (require (fx= (at r3 0) 0) (cat "0<&- 2>&- expected rc=0, got " (str (at r3 0)) " err=" (at r3 2)))
+      (require (eq (car (j/decode (read-file out3))) 'ok) "0<&- 2>&- valid JSON"))
+    (print "[PASS] closed-stdio FD aliasing guard (0<&- 1>&-, 0<&- 1>&- 2>&-, 0<&- 2>&-)")
+    t))
+
+;; ---- 6. Occupied Port Refusal & Live SIGINT / SIGTERM (Readiness & Workload Phases, 0 Leaks) ----
+
+(def- check-signal-phase ((c Ctx) (sig-name str) (want-rc i64) (phase str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((port (pick-port c))
+         (out-f (cat (ctx-dir c) "/sig_" sig-name "_" phase ".json"))
+         (pid-f (cat (ctx-dir c) "/sig_" sig-name "_" phase ".pid"))
+         (gc-f (cat (ctx-dir c) "/sig_" sig-name "_" phase ".gcpid"))
+         (srv-sh (cat (ctx-dir c) "/sig_srv_" sig-name "_" phase ".sh"))
+         (srv-body (if (equal phase "ready")
+                     (cat "#!/bin/sh\nsetsid sh -c 'trap \"\" TERM; echo $$ > " gc-f "; sleep 120' </dev/null >/dev/null 2>&1 &\n"
+                          "echo $$ > " pid-f "\nexec sleep 120\n")
+                     (cat "#!/bin/sh\nsetsid sh -c 'trap \"\" TERM; echo $$ > " gc-f "; sleep 120' </dev/null >/dev/null 2>&1 &\n"
+                          "echo $$ > " pid-f "\nexec " (ctx-mock-exe c) " --port " (str port) " --mode slow\n")))
+         (_ws (write-script! srv-sh srv-body))
+         (delay (if (equal phase "ready") "0.5" "0.8"))
+         (driver (cat "set -u; out=$1; sig=$2; dly=$3; shift 3; "
+                      "env --default-signal=INT --default-signal=TERM \"$@\" >/dev/null 2>&1 & bp=$!; "
+                      "sleep \"$dly\"; kill -s \"$sig\" \"$bp\" 2>/dev/null || true; "
+                      "wait \"$bp\"; rc=$?; exit \"$rc\""))
+         (t0 (sys-time-ns))
+         (r (invoke (append (list "bash" "-c" driver "bash" out-f sig-name delay (ctx-bench-exe c))
+                            (list "--engine" "SigTest" "--model-dir" (ctx-model-dir c)
+                                  "--port" (str port) "--launch-cmd" srv-sh "--out" out-f
+                                  "--ready-timeout" "30" "--request-timeout-ms" "30000"))))
+         (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (require (fx= (at r 0) want-rc) (cat "signal " sig-name "/" phase " expected rc=" (str want-rc) ", got " (str (at r 0))))
+    (require (fx< elapsed-ms 8000) (cat "signal " sig-name "/" phase " too slow: " (str elapsed-ms) " ms"))
+    (require (null (sys-lstat out-f)) (cat "signal " sig-name "/" phase " wrote --out"))
+    (if (not (null (sys-lstat pid-f)))
+      (let ((spid (int (trim-nl (read-file pid-f)))))
+        (require (not (pid-alive-p spid)) (cat "signal " sig-name "/" phase " leaked server pid " (str spid))))
+      t)
+    (if (not (null (sys-lstat gc-f)))
+      (let ((gpid (int (trim-nl (read-file gc-f)))))
+        (require (not (pid-alive-p gpid)) (cat "signal " sig-name "/" phase " leaked grandchild pid " (str gpid))))
+      t)
+    t))
+
+;; Wait up to deadline-ns for one pid to exit (polling /proc every 50 ms).
+(def- wait-one-dead-loop ((pid i64) (deadline-ns i64)) -> bool (!io !fs-ro !exec !try)
+  (cond
+    ((not (pid-alive-p pid)) t)
+    ((fx>= (sys-time-ns) deadline-ns) nil)
+    (t (sh/exec-cmd (list "sleep" "0.05") "") (wait-one-dead-loop pid deadline-ns))))
+
+;; Wait up to deadline-ns for both spid and gpid to exit (polling /proc every 50 ms).
+(def- wait-two-dead-loop ((spid i64) (gpid i64) (deadline-ns i64)) -> bool (!io !fs-ro !exec !try)
+  (let ((sa (pid-alive-p spid))
+        (ga (pid-alive-p gpid)))
+    (cond
+      ((and (not sa) (not ga)) t)
+      ((fx>= (sys-time-ns) deadline-ns) nil)
+      (t (sh/exec-cmd (list "sleep" "0.05") "") (wait-two-dead-loop spid gpid deadline-ns)))))
+
+;; Wait up to deadline-ns for spid, gpid dead AND out-dir holding exactly expected entries.
+(def- wait-pub-clean-loop ((spid i64) (gpid i64) (out-dir str) (deadline-ns i64)) -> bool (!io !fs-ro !exec !try)
+  (let ((sa (pid-alive-p spid))
+        (ga (pid-alive-p gpid))
+        (clean (dir-holds-p out-dir (list "old.json"))))
+    (cond
+      ((and (not sa) (not ga) clean) t)
+      ((fx>= (sys-time-ns) deadline-ns) nil)
+      (t (sh/exec-cmd (list "sleep" "0.05") "") (wait-pub-clean-loop spid gpid out-dir deadline-ns)))))
+
+;; Guard ROOT mutant killer: env -i server strips ALIEN_RADIX_TAG completely, so after warmup
+;; completes (guaranteeing ROOT registration completed), direct SIGKILL to runner MUST still reap
+;; the env -i server via the guard's registered ROOT (pid, start-time) identity!
+(def- check-guard-envi-root-kill ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((port (pick-port c))
+         (out-f (cat (ctx-dir c) "/guard_envi.json"))
+         (pid-f (cat (ctx-dir c) "/guard_envi.pid"))
+         (sf (cat (ctx-dir c) "/guard_envi.stats"))
+         (envchk-f (cat (ctx-dir c) "/guard_envi.has_tag"))
+         (srv-sh (cat (ctx-dir c) "/guard_envi_srv.sh"))
+         (_ws (write-script! srv-sh
+                (cat "#!/bin/sh\necho $$ > " pid-f "\nexec /usr/bin/env -i "
+                     (ctx-mock-exe c) " --port " (str port) " --mode slow --stats-file " sf "\n")))
+         (driver (cat "set -u; pf=$1; sf=$2; ef=$3; shift 3; "
+                      "\"$@\" >/dev/null 2>&1 & bp=$!; "
+                      "i=0; while [ ! -s \"$pf\" -o ! -s \"$sf\" ] && [ \"$i\" -lt 160 ]; do sleep 0.05; i=$((i+1)); done; "
+                      "sp=$(cat \"$pf\" 2>/dev/null || echo 0); "
+                      "if grep -qa ALIEN_RADIX_TAG \"/proc/$sp/environ\" 2>/dev/null; then echo YES > \"$ef\"; else echo NO > \"$ef\"; fi; "
+                      "kill -s KILL \"$bp\" 2>/dev/null || true; "
+                      "wait \"$bp\"; rc=$?; exit \"$rc\""))
+         (r (invoke (append (list "bash" "-c" driver "bash" pid-f sf envchk-f (ctx-bench-exe c))
+                            (list "--engine" "GuardEnvI" "--model-dir" (ctx-model-dir c)
+                                  "--port" (str port) "--launch-cmd" srv-sh "--out" out-f
+                                  "--ready-timeout" "30" "--request-timeout-ms" "30000"))))
+         (t-killed (sys-time-ns)))
+    (require (fx= (at r 0) 137) (cat "guard env -i SIGKILL expected rc=137, got " (str (at r 0))))
+    (require (null (sys-lstat out-f)) "guard env -i SIGKILL must not write --out")
+    (require (and (not (null (sys-lstat pid-f))) (not (null (sys-lstat envchk-f)))) "guard env -i pid/envchk missing")
+    (require (equal (trim-nl (read-file envchk-f)) "NO") "env -i server unexpectedly retained ALIEN_RADIX_TAG")
+    (let* ((spid (int (trim-nl (read-file pid-f))))
+           (dead (wait-one-dead-loop spid (fx+ t-killed 3000000000))))
+      (if (not dead)
+        (progn
+          (sh/exec-cmd (list "kill" "-s" "KILL" "--" (str spid)) "")
+          (require nil (cat "guard failed to kill env -i server via ROOT identity: pid=" (str spid))))
+        t))))
+
+;; Guard setsid mutant killer: launch runner in its own process group via setsid, wait for warmup,
+;; then SIGKILL the runner's ENTIRE process group (-$bp). Only a detached setsid guard survives
+;; the process-group SIGKILL to reap the server!
+(def- check-guard-setsid-pgid-kill ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((port (pick-port c))
+         (out-f (cat (ctx-dir c) "/guard_pgid.json"))
+         (pid-f (cat (ctx-dir c) "/guard_pgid.pid"))
+         (sf (cat (ctx-dir c) "/guard_pgid.stats"))
+         (srv-sh (cat (ctx-dir c) "/guard_pgid_srv.sh"))
+         (_ws (write-script! srv-sh
+                (cat "#!/bin/sh\necho $$ > " pid-f "\nexec "
+                     (ctx-mock-exe c) " --port " (str port) " --mode slow --stats-file " sf "\n")))
+         (driver (cat "set -u; pf=$1; sf=$2; shift 2; "
+                      "setsid -- \"$@\" >/dev/null 2>&1 & bp=$!; "
+                      "i=0; while [ ! -s \"$pf\" -o ! -s \"$sf\" ] && [ \"$i\" -lt 160 ]; do sleep 0.05; i=$((i+1)); done; "
+                      "kill -s KILL -- -\"$bp\" 2>/dev/null || true; "
+                      "wait \"$bp\"; rc=$?; exit \"$rc\""))
+         (r (invoke (append (list "bash" "-c" driver "bash" pid-f sf (ctx-bench-exe c))
+                            (list "--engine" "GuardPgid" "--model-dir" (ctx-model-dir c)
+                                  "--port" (str port) "--launch-cmd" srv-sh "--out" out-f
+                                  "--ready-timeout" "30" "--request-timeout-ms" "30000"))))
+         (t-killed (sys-time-ns)))
+    (require (fx= (at r 0) 137) (cat "guard pgid SIGKILL expected rc=137, got " (str (at r 0))))
+    (require (null (sys-lstat out-f)) "guard pgid SIGKILL must not write --out")
+    (require (not (null (sys-lstat pid-f))) "guard pgid server pid missing")
+    (let* ((spid (int (trim-nl (read-file pid-f))))
+           (dead (wait-one-dead-loop spid (fx+ t-killed 3000000000))))
+      (if (not dead)
+        (progn
+          (sh/exec-cmd (list "kill" "-s" "KILL" "--" (str spid)) "")
+          (require nil (cat "guard died with runner process group (setsid missing?): leaked server pid=" (str spid))))
+        t))))
+
+;; Live detached --internal-guard E2E test: send direct SIGKILL or SIGHUP to runner mid-benchmark
+;; with a stdout-redirected server leader AND a double-forked reparented separate-session grandchild,
+;; asserting BOTH are dead within 3 seconds (0 leaked processes)!
+(def- check-guard-abrupt-death ((c Ctx) (sig-name str) (want-rc i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((port (pick-port c))
+         (out-f (cat (ctx-dir c) "/guard_" sig-name ".json"))
+         (pid-f (cat (ctx-dir c) "/guard_" sig-name ".pid"))
+         (gc-f (cat (ctx-dir c) "/guard_" sig-name ".gcpid"))
+         (gc-st-f (cat (ctx-dir c) "/guard_" sig-name ".gcstat"))
+         (gc-sh (cat (ctx-dir c) "/guard_gc_" sig-name ".sh"))
+         (srv-sh (cat (ctx-dir c) "/guard_srv_" sig-name ".sh"))
+         (_wg (write-script! gc-sh
+                (cat "#!/bin/sh\ntrap '' TERM\necho $$ > " gc-f "\nexec sleep 120\n")))
+         (srv-body (cat "#!/bin/sh\n"
+                        "sh -c 'setsid \"$1\" </dev/null >/dev/null 2>&1 &' _ " gc-sh "\n"
+                        "i=0; while [ ! -s " gc-f " ] && [ \"$i\" -lt 40 ]; do sleep 0.05; i=$((i+1)); done\n"
+                        "gpid=$(cat " gc-f ")\n"
+                        "cat \"/proc/$gpid/stat\" > " gc-st-f " 2>/dev/null || true\n"
+                        "echo $$ > " pid-f "\n"
+                        "exec >/dev/null 2>&1\n"
+                        "exec " (ctx-mock-exe c) " --port " (str port) " --mode slow\n"))
+         (_ws (write-script! srv-sh srv-body))
+         (driver (cat "set -u; pf=$1; gf=$2; sig=$3; shift 3; "
+                      "env --default-signal=HUP \"$@\" >/dev/null 2>&1 & bp=$!; "
+                      "i=0; while [ ! -s \"$pf\" -o ! -s \"$gf\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done; "
+                      "sleep 0.35; "
+                      "kill -s \"$sig\" \"$bp\" 2>/dev/null || true; "
+                      "wait \"$bp\"; rc=$?; exit \"$rc\""))
+         (r (invoke (append (list "bash" "-c" driver "bash" pid-f gc-f sig-name (ctx-bench-exe c))
+                            (list "--engine" "GuardTest" "--model-dir" (ctx-model-dir c)
+                                  "--port" (str port) "--launch-cmd" srv-sh "--out" out-f
+                                  "--ready-timeout" "30" "--request-timeout-ms" "30000"))))
+         (t-killed (sys-time-ns)))
+    (require (fx= (at r 0) want-rc)
+             (cat "guard " sig-name " expected runner rc=" (str want-rc) ", got " (str (at r 0))))
+    (require (null (sys-lstat out-f)) (cat "guard " sig-name " must not write --out"))
+    (require (and (not (null (sys-lstat pid-f))) (not (null (sys-lstat gc-f))))
+             (cat "guard " sig-name " server/grandchild pid files missing"))
+    (let* ((spid (int (trim-nl (read-file pid-f))))
+           (gpid (int (trim-nl (read-file gc-f))))
+           (gst (core/parse-proc-stat (read-file gc-st-f))))
+      ;; Verify grandchild was truly reparented into its own separate session (requires ALIEN_RADIX_TAG sweep!)
+      (require (and (not (null gst))
+                    (fx= (core/procstat-pid gst) gpid)
+                    (fx= (core/procstat-sid gst) gpid)
+                    (fx= (core/procstat-pgid gst) gpid)
+                    (not (fx= (core/procstat-ppid gst) spid)))
+               (cat "guard " sig-name " grandchild was not reparented separate-session process"))
+      ;; Both stdout-redirected server leader AND separate-session grandchild MUST be dead within 3 seconds!
+      (let ((both-dead (wait-two-dead-loop spid gpid (fx+ t-killed 3000000000))))
+        (if (not both-dead)
+          (progn
+            (sh/exec-cmd (list "kill" "-s" "KILL" "--" (str spid) (str gpid)) "")
+            (require nil (cat "guard " sig-name " leaked server=" (str spid)
+                              " alive=" (str (pid-alive-p spid))
+                              " or grandchild=" (str gpid)
+                              " alive=" (str (pid-alive-p gpid)))))
+          t)))
+    t))
+
+;; Opus L1 regression: env -i server killed with SIGKILL or SIGHUP at 0..20 ms after server start
+;; (the startup stop-gate ensures guard has synchronously ACKed ROOT before server ever executes!).
+(def- check-guard-envi-startup-kill ((c Ctx) (sig-name str) (want-rc i64) (delay-s str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((port (pick-port c))
+         (out-f (cat (ctx-dir c) "/envi_start_" sig-name "_" delay-s ".json"))
+         (pid-f (cat (ctx-dir c) "/envi_start_" sig-name "_" delay-s ".pid"))
+         (srv-sh (cat (ctx-dir c) "/envi_start_" sig-name "_" delay-s ".sh"))
+         (_ws (write-script! srv-sh
+                (cat "#!/bin/sh\necho $$ > " pid-f "\nexec /usr/bin/env -i "
+                     (ctx-mock-exe c) " --port " (str port) " --mode slow\n")))
+         (driver (cat "set -u; pf=$1; sig=$2; dly=$3; shift 3; "
+                      "env --default-signal=HUP \"$@\" >/dev/null 2>&1 & bp=$!; "
+                      "i=0; while [ ! -s \"$pf\" ] && [ \"$i\" -lt 300 ]; do sleep 0.005; i=$((i+1)); done; "
+                      "if [ \"$dly\" != \"0\" ]; then sleep \"$dly\"; fi; "
+                      "kill -s \"$sig\" \"$bp\" 2>/dev/null || true; "
+                      "wait \"$bp\"; rc=$?; exit \"$rc\""))
+         (r (invoke (append (list "bash" "-c" driver "bash" pid-f sig-name delay-s (ctx-bench-exe c))
+                            (list "--engine" "EnvIStart" "--model-dir" (ctx-model-dir c)
+                                  "--port" (str port) "--launch-cmd" srv-sh "--out" out-f
+                                  "--ready-timeout" "30" "--request-timeout-ms" "30000"))))
+         (t-killed (sys-time-ns)))
+    (require (fx= (at r 0) want-rc)
+             (cat "env -i startup " sig-name "/" delay-s " expected rc=" (str want-rc) ", got " (str (at r 0))))
+    (require (null (sys-lstat out-f)) (cat "env -i startup " sig-name "/" delay-s " wrote --out"))
+    (require (not (null (sys-lstat pid-f))) (cat "env -i startup " sig-name "/" delay-s " pid file missing"))
+    (let* ((spid (int (trim-nl (read-file pid-f))))
+           (dead (wait-one-dead-loop spid (fx+ t-killed 3000000000))))
+      (if (not dead)
+        (progn
+          (sh/exec-cmd (list "kill" "-s" "KILL" "--" (str spid)) "")
+          (require nil (cat "env -i startup " sig-name "/" delay-s " leaked server pid=" (str spid))))
+        t))))
+
+;; Opus L1 pre-existing direct child preservation: `helper & exec bench ...` MUST NEVER kill helper
+;; during either normal teardown or guard SIGKILL teardown!
+(def- check-preexisting-child-preserved ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  ;; (a) Normal completion preserves pre-existing direct child
+  (let* ((port1 (pick-port c))
+         (out1 (cat (ctx-dir c) "/prekid_norm.json"))
+         (hp1-f (cat (ctx-dir c) "/prekid_norm.pid"))
+         (drv1 (cat "set -u; hf=$1; shift; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \"$hf\"; exec \"$@\""))
+         (r1 (invoke (append (list "bash" "-c" drv1 "bash" hp1-f (ctx-bench-exe c))
+                             (bench-args c port1 "normal" out1 "")))))
+    (unwind-protect
+      (progn
+        (require (fx= (at r1 0) 0) (cat "prekid normal run failed rc=" (str (at r1 0)) " err=" (at r1 2)))
+        (require (not (null (sys-lstat hp1-f))) "prekid normal helper pid missing")
+        (let ((hpid (int (trim-nl (read-file hp1-f)))))
+          (require (pid-alive-p hpid) (cat "normal teardown killed pre-existing child pid=" (str hpid)))))
+      (if (not (null (sys-lstat hp1-f)))
+        (sh/exec-cmd (list "kill" "-s" "KILL" "--" (trim-nl (read-file hp1-f))) "")
+        nil)))
+  ;; (b) Direct SIGKILL to runner kills server via guard while keeping pre-existing direct child ALIVE!
+  (let* ((port2 (pick-port c))
+         (out2 (cat (ctx-dir c) "/prekid_kill.json"))
+         (hp2-f (cat (ctx-dir c) "/prekid_kill.hpid"))
+         (sp2-f (cat (ctx-dir c) "/prekid_kill.spid"))
+         (srv2-sh (cat (ctx-dir c) "/prekid_kill_srv.sh"))
+         (_ws (write-script! srv2-sh
+                (cat "#!/bin/sh\necho $$ > " sp2-f "\nexec " (ctx-mock-exe c) " --port " (str port2) " --mode slow\n")))
+         (drv2 (cat "set -u; hf=$1; sf=$2; shift 2; "
+                    "bash -c 'hf=$1; shift; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \"$hf\"; exec \"$@\"' bash \"$hf\" \"$@\" >/dev/null 2>&1 & bp=$!; "
+                    "i=0; while [ ! -s \"$sf\" ] && [ \"$i\" -lt 200 ]; do sleep 0.02; i=$((i+1)); done; "
+                    "kill -s KILL \"$bp\" 2>/dev/null || true; "
+                    "wait \"$bp\"; rc=$?; exit \"$rc\""))
+         (r2 (invoke (append (list "bash" "-c" drv2 "bash" hp2-f sp2-f (ctx-bench-exe c))
+                             (list "--engine" "PreKidKill" "--model-dir" (ctx-model-dir c)
+                                   "--port" (str port2) "--launch-cmd" srv2-sh "--out" out2
+                                   "--ready-timeout" "30" "--request-timeout-ms" "30000"))))
+         (t-killed (sys-time-ns)))
+    (unwind-protect
+      (progn
+        (require (fx= (at r2 0) 137) (cat "prekid SIGKILL expected rc=137, got " (str (at r2 0))))
+        (require (and (not (null (sys-lstat hp2-f))) (not (null (sys-lstat sp2-f)))) "prekid SIGKILL pid files missing")
+        (let* ((hpid (int (trim-nl (read-file hp2-f))))
+               (spid (int (trim-nl (read-file sp2-f))))
+               (sdead (wait-one-dead-loop spid (fx+ t-killed 3000000000))))
+          (require sdead (cat "prekid SIGKILL leaked server pid=" (str spid)))
+          (require (pid-alive-p hpid) (cat "guard SIGKILL killed pre-existing direct child pid=" (str hpid)))))
+      (progn
+        (if (not (null (sys-lstat hp2-f)))
+          (sh/exec-cmd (list "kill" "-s" "KILL" "--" (trim-nl (read-file hp2-f))) "")
+          nil)
+        (if (not (null (sys-lstat sp2-f)))
+          (sh/exec-cmd (list "kill" "-s" "KILL" "--" (trim-nl (read-file sp2-f))) "")
+          nil))))
+  t)
+
+;; Wait up to deadline-ns for file path to exist and be non-empty.
+(def- wait-file-nonempty-loop ((path str) (deadline-ns i64)) -> bool (!io !fs-ro !exec !try)
+  (let ((st (fd-fstatat -100 path 1)))
+    (cond
+      ((and (vecp st) (> (at st 4) 0)) t)
+      ((fx>= (sys-time-ns) deadline-ns) nil)
+      (t (sh/exec-cmd (list "sleep" "0.01") "") (wait-file-nonempty-loop path deadline-ns)))))
+
+;; Wait up to deadline-ns for process p to enter stopped state ('T' or 't').
+(def- wait-proc-stopped-loop ((p core/ProcStat) (deadline-ns i64)) -> bool (!io !fs-ro !exec !try)
+  (cond
+    ((fs/proc-stopped-p p) t)
+    ((fx>= (sys-time-ns) deadline-ns) nil)
+    (t (sh/exec-cmd (list "sleep" "0.01") "") (wait-proc-stopped-loop p deadline-ns))))
+
+;; Opus R5 L4 regression: kill runner while server trampoline is in the stopped launch phase
+;; (before RESUMED, launch-state == 1) and verify 0 stopped/orphaned processes remain AND the
+;; stopped trampoline is NEVER resumed (kills any mutant that drops kill-unresumed-procs!).
+(def- check-guard-launch-phase-kill ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  ;; (a) Deterministic direct --internal-guard launch-state == 1 + ROOT + stopped process check
+  (let* ((pid-f (cat (ctx-dir c) "/l4_direct.pid"))
+         (sent-f (cat (ctx-dir c) "/l4_direct.resumed"))
+         (me (fs/self-pid))
+         (my-st (fs/proc-start-time me))
+         (sh-h (proc-spawn (list "setsid" "--" "/bin/sh" "-c"
+                                 "echo $$ > \"$1\"; kill -s STOP $$; echo RESUMED > \"$2\"; exec sleep 30"
+                                 "_" pid-f sent-f))))
+    (unwind-protect
+      (progn
+        (require (wait-file-nonempty-loop pid-f (fx+ (sys-time-ns) 2000000000))
+                 "l4 direct stopped proc pid file missing")
+        (let* ((spid (int (trim-nl (read-file pid-f))))
+               (sp (fs/read-proc-stat-pid spid)))
+          (if (null sp)
+            (require nil "l4 direct proc stat missing")
+            (progn
+              (require (wait-proc-stopped-loop sp (fx+ (sys-time-ns) 2000000000))
+                       "l4 direct proc failed to reach stopped state T")
+              (let ((gh (proc-spawn (list (ctx-bench-exe c) "--internal-guard"
+                                          "ALIEN_RADIX_TAG=l4_direct_unused" (str me) (str my-st)))))
+                (unwind-protect
+                  (progn
+                    (require (equal (proc-read-line gh) "READY") "l4 direct guard READY")
+                    (proc-write gh "LAUNCHING\n")
+                    (require (equal (proc-read-line gh) "ACK") "l4 direct guard LAUNCHING ACK")
+                    (proc-write gh (cat "ROOT " (str spid) " " (str (core/procstat-start-time sp)) "\n"))
+                    (require (equal (proc-read-line gh) "ACK") "l4 direct guard ROOT ACK")
+                    ;; Close pipe WITHOUT sending RESUMED -> guard EOF in launch-state == 1!
+                    (proc-write gh nil)
+                    (proc-wait gh))
+                  (progn
+                    (xa-try (lambda () -> bool (proc-write gh nil)))
+                    (xa-try (lambda () -> i64 (proc-wait gh))))))
+              (let ((dead (wait-one-dead-loop spid (fx+ (sys-time-ns) 3000000000))))
+                (if (not dead)
+                  (progn
+                    (sh/exec-cmd (list "kill" "-s" "KILL" "--" (str spid)) "")
+                    (require nil (cat "l4 direct launch-state 1 leaked stopped proc pid=" (str spid))))
+                  t))
+              (require (null (sys-lstat sent-f))
+                       "l4 direct launch-state 1 resumed stopped proc (sent SIGCONT instead of direct SIGKILL!)")))))
+      (progn
+        (if (not (null (sys-lstat pid-f)))
+          (sh/exec-cmd (list "kill" "-s" "KILL" "--" (trim-nl (read-file pid-f))) "")
+          nil)
+        (xa-try (lambda () -> bool (proc-write sh-h nil)))
+        (xa-try (lambda () -> i64 (proc-wait sh-h))))))
+  ;; (b) Live CLI runner launch-phase SIGKILL in a private PID namespace (no strace so nothing
+  ;; wakes the stopped trampoline except the guard!).
+  (if (ctx-has-pidns c)
+    (let* ((port (pick-port c))
+           (out-f (cat (ctx-dir c) "/l4_live.json"))
+           (sent-f (cat (ctx-dir c) "/l4_live.resumed"))
+           (srv-sh (cat (ctx-dir c) "/l4_live_srv.sh"))
+           (_ws (write-script! srv-sh (cat "#!/bin/sh\necho ran > " sent-f "\nexec sleep 30\n")))
+           (driver
+             (cat "set -u; sent=$1; outf=$2; shift 2; "
+                  "for attempt in 1 2 3 4 5 6 7 8 9 10; do "
+                  "  rm -f \"$sent\" \"$outf\"; "
+                  "  \"$@\" >/dev/null 2>&1 & bp=$!; "
+                  "  tp=\"\"; i=0; "
+                  "  while [ \"$i\" -lt 2000 ]; do "
+                  "    for cf in /proc/[0-9]*/cmdline; do "
+                  "      [ -r \"$cf\" ] || continue; "
+                  "      p=${cf#/proc/}; p=${p%/cmdline}; "
+                  "      [ \"$p\" = \"$$\" ] || [ \"$p\" = \"$bp\" ] && continue; "
+                  "      while IFS= read -r -d '' tok; do "
+                  "        case \"$tok\" in *ALIEN_RADIX_STOP*) tp=$p; break 2 ;; esac; "
+                  "      done <\"$cf\" 2>/dev/null || true; "
+                  "    done; "
+                  "    if [ -n \"$tp\" ]; then kill -s STOP \"$bp\" 2>/dev/null || true; break; fi; "
+                  "    [ -e \"/proc/$bp/stat\" ] || break; "
+                  "    sleep 0.001; i=$((i+1)); "
+                  "  done; "
+                  "  if [ -n \"$tp\" ]; then "
+                  "    bp_stopped=0; j=0; "
+                  "    while [ \"$j\" -lt 400 ]; do "
+                  "      if IFS= read -r st_line <\"/proc/$bp/stat\" 2>/dev/null; then "
+                  "        st_rest=${st_line##*) }; st_ch=${st_rest%% *}; "
+                  "        if [ \"$st_ch\" = \"T\" ]; then bp_stopped=1; break; fi; "
+                  "      else break; fi; "
+                  "      sleep 0.002; j=$((j+1)); "
+                  "    done; "
+                  "    tp_stopped=0; j=0; "
+                  "    while [ \"$bp_stopped\" -eq 1 ] && [ \"$j\" -lt 400 ]; do "
+                  "      if IFS= read -r st_line <\"/proc/$tp/stat\" 2>/dev/null; then "
+                  "        st_rest=${st_line##*) }; st_ch=${st_rest%% *}; "
+                  "        if [ \"$st_ch\" = \"T\" ] || [ \"$st_ch\" = \"t\" ]; then tp_stopped=1; break; fi; "
+                  "      else break; fi; "
+                  "      sleep 0.005; j=$((j+1)); "
+                  "    done; "
+                  "    gate_ok=0; "
+                  "    if [ \"$bp_stopped\" -eq 1 ] && [ \"$tp_stopped\" -eq 1 ] && [ ! -e \"$sent\" ]; then "
+                  "      bp_ch=\"\"; "
+                  "      if IFS= read -r st_line <\"/proc/$bp/stat\" 2>/dev/null; then "
+                  "        st_rest=${st_line##*) }; bp_ch=${st_rest%% *}; "
+                  "      fi; "
+                  "      extra_kid=0; "
+                  "      for sf in /proc/[0-9]*/stat; do "
+                  "        [ -r \"$sf\" ] || continue; "
+                  "        p=${sf#/proc/}; p=${p%/stat}; "
+                  "        [ \"$p\" = \"$$\" ] || [ \"$p\" = \"$bp\" ] || [ \"$p\" = \"$tp\" ] && continue; "
+                  "        IFS= read -r st_line <\"$sf\" 2>/dev/null || continue; "
+                  "        st_rest=${st_line##*) }; "
+                  "        IFS=' ' read -r _sc ppid _sr <<< \"$st_rest\"; "
+                  "        if [ \"$ppid\" = \"$bp\" ]; then "
+                  "          is_guard=0; "
+                  "          while IFS= read -r -d '' tok; do "
+                  "            case \"$tok\" in --internal-guard) is_guard=1; break ;; esac; "
+                  "          done <\"/proc/$p/cmdline\" 2>/dev/null || true; "
+                  "          if [ \"$is_guard\" -eq 0 ]; then extra_kid=1; break; fi; "
+                  "        fi; "
+                  "      done; "
+                  "      tp_ch=\"\"; "
+                  "      if IFS= read -r st_line <\"/proc/$tp/stat\" 2>/dev/null; then "
+                  "        st_rest=${st_line##*) }; tp_ch=${st_rest%% *}; "
+                  "      fi; "
+                  "      if [ \"$bp_ch\" = \"T\" ] && [ \"$extra_kid\" -eq 0 ] && { [ \"$tp_ch\" = \"T\" ] || [ \"$tp_ch\" = \"t\" ]; } && [ ! -e \"$sent\" ]; then "
+                  "        gate_ok=1; "
+                  "      fi; "
+                  "    fi; "
+                  "    if [ \"$gate_ok\" -eq 1 ]; then "
+                  "      kill -s KILL \"$bp\" 2>/dev/null || true; "
+                  "      wait \"$bp\"; rc=$?; "
+                  "      if [ \"$rc\" -ne 137 ]; then echo \"BAD_RC=$rc\"; exit 2; fi; "
+                  "      k=0; leaked=\"\"; "
+                  "      while [ \"$k\" -lt 60 ]; do "
+                  "        leaked=\"\"; "
+                  "        for sf in /proc/[0-9]*/stat; do "
+                  "          [ -r \"$sf\" ] || continue; "
+                  "          p=${sf#/proc/}; p=${p%/stat}; "
+                  "          [ \"$p\" = \"$$\" ] && continue; "
+                  "          IFS= read -r st_line <\"$sf\" 2>/dev/null || continue; "
+                  "          st_rest=${st_line##*) }; st_ch=${st_rest%% *}; "
+                  "          if [ \"$st_ch\" != \"Z\" ] && [ \"$st_ch\" != \"X\" ]; then leaked=\"$leaked $p($st_ch)\"; fi; "
+                  "        done; "
+                  "        if [ -z \"$leaked\" ]; then break; fi; "
+                  "        sleep 0.05; k=$((k+1)); "
+                  "      done; "
+                  "      if [ -n \"$leaked\" ]; then echo \"LEAKED:$leaked\"; exit 3; fi; "
+                  "      if [ -e \"$sent\" ]; then echo \"RESUMED_SENTINEL\"; exit 4; fi; "
+                  "      if [ -e \"$outf\" ]; then echo \"WROTE_OUT\"; exit 5; fi; "
+                  "      exit 0; "
+                  "    fi; "
+                  "  fi; "
+                  "  kill -s KILL \"$bp\" 2>/dev/null || true; "
+                  "  [ -n \"$tp\" ] && kill -s KILL \"$tp\" 2>/dev/null || true; "
+                  "  wait \"$bp\" 2>/dev/null || true; "
+                  "  c=0; "
+                  "  while [ \"$c\" -lt 40 ]; do "
+                  "    rem=0; "
+                  "    for sf in /proc/[0-9]*/stat; do "
+                  "      [ -r \"$sf\" ] || continue; "
+                  "      p=${sf#/proc/}; p=${p%/stat}; "
+                  "      [ \"$p\" = \"$$\" ] && continue; "
+                  "      IFS= read -r st_line <\"$sf\" 2>/dev/null || continue; "
+                  "      st_rest=${st_line##*) }; st_ch=${st_rest%% *}; "
+                  "      if [ \"$st_ch\" != \"Z\" ] && [ \"$st_ch\" != \"X\" ]; then kill -s KILL \"$p\" 2>/dev/null || true; rem=1; fi; "
+                  "    done; "
+                  "    [ \"$rem\" -eq 0 ] && break; "
+                  "    sleep 0.02; c=$((c+1)); "
+                  "  done; "
+                  "done; "
+                  "echo \"MISSED_WINDOW\"; exit 6"))
+           (r (invoke (list "unshare" "-r" "-p" "-f" "--mount-proc" "--kill-child"
+                            "bash" "-c" driver "bash" sent-f out-f
+                            (ctx-bench-exe c) "--engine" "L4Live" "--model-dir" (ctx-model-dir c)
+                            "--port" (str port) "--launch-cmd" srv-sh "--out" out-f
+                            "--ready-timeout" "30" "--request-timeout-ms" "30000"))))
+      (require (fx= (at r 0) 0)
+               (cat "l4 live launch-phase SIGKILL failed rc=" (str (at r 0))
+                    " out=" (trim-nl (at r 1)) " err=" (at r 2)))
+      (require (null (sys-lstat sent-f)) "l4 live launch-phase SIGKILL resumed sentinel")
+      (require (null (sys-lstat out-f)) "l4 live launch-phase SIGKILL wrote --out")
+      t)
+    (progn (print "[SKIP] live launch-phase SIGKILL: unshare -r -p -f --mount-proc unavailable") t)))
+
+(def- check-port-and-signals ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  ;; (a) Refuse already-occupied port BEFORE spawning --launch-cmd!
+  (let* ((port (pick-port c))
+         (out-f (cat (ctx-dir c) "/occ_out.json"))
+         (sent (cat (ctx-dir c) "/occ_sentinel"))
+         (srv-sh (cat (ctx-dir c) "/occ_srv.sh"))
+         (_ws (write-script! srv-sh (cat "#!/bin/sh\necho ran > " sent "\nexit 1\n")))
+         (driver (cat "set -u; m=$1; p=$2; shift 2; "
+                      "\"$m\" --port \"$p\" --mode normal >/dev/null 2>&1 & mp=$!; "
+                      "sleep 0.25; rc=0; \"$@\" || rc=$?; kill -KILL \"$mp\" 2>/dev/null || true; wait \"$mp\" 2>/dev/null || true; exit \"$rc\"")))
+    (write-file out-f "old")
+    (let ((r (invoke (list "bash" "-c" driver "bash" (ctx-mock-exe c) (str port)
+                           (ctx-bench-exe c) "--engine" "Occ" "--model-dir" (ctx-model-dir c)
+                           "--port" (str port) "--launch-cmd" srv-sh "--out" out-f))))
+      (require (fx= (at r 0) 1) (cat "occupied port expected rc=1, got " (str (at r 0)) " err=" (at r 2)))
+      (require (equal (read-file out-f) "old") "occupied port modified --out")
+      (require (null (sys-lstat sent)) "occupied port spawned --launch-cmd!")))
+  ;; (b) Live SIGINT & SIGTERM during both readiness and workload phases
+  (check-signal-phase c "INT" 130 "ready")
+  (check-signal-phase c "TERM" 143 "ready")
+  (check-signal-phase c "INT" 130 "workload")
+  (check-signal-phase c "TERM" 143 "workload")
+  ;; (c) Live direct SIGKILL & SIGHUP to runner mid-benchmark via detached --internal-guard,
+  ;; plus ROOT registration (env -i server at warmup AND 0..20 ms startup!), launch-phase
+  ;; stopped trampoline SIGKILL (Opus R5 L4), setsid pgid kill, and pre-existing direct child preservation!
+  (check-guard-abrupt-death c "KILL" 137)
+  (check-guard-abrupt-death c "HUP" 129)
+  (check-guard-envi-root-kill c)
+  (check-guard-envi-startup-kill c "KILL" 137 "0")
+  (check-guard-envi-startup-kill c "HUP" 129 "0")
+  (check-guard-envi-startup-kill c "KILL" 137 "0.02")
+  (check-guard-envi-startup-kill c "HUP" 129 "0.02")
+  (check-guard-launch-phase-kill c)
+  (check-guard-setsid-pgid-kill c)
+  (check-preexisting-child-preserved c)
+  (print "[PASS] occupied-port refusal, live SIGINT/SIGTERM, & detached --internal-guard SIGKILL/SIGHUP/ROOT/0ms-startup/launch-phase/setsid/prekid (0 leaks < 3s)")
+  t)
+
+;; Bounded readiness wait until /proc/<pid>/environ contains exact NUL-delimited tag.
+(def- wait-proc-tag-loop ((pid i64) (tag str) (deadline-ns i64)) -> bool (!io !fs-ro !exec !try)
+  (let ((tr (xa-try (lambda () -> str (read-file (cat "/proc/" (str pid) "/environ"))))))
+    (cond
+      ((and (eq (at tr 0) 'ok) (core/environ-has-tag-p (at tr 1) tag)) t)
+      ((fx>= (sys-time-ns) deadline-ns) nil)
+      (t (sh/exec-cmd (list "sleep" "0.01") "") (wait-proc-tag-loop pid tag deadline-ns)))))
+
+;; ---- 7. Teardown Hardening (Stdout-Redirect Server, setsid+trap''TERM Grandchild, Inherited-Pipe Sleeper, env -i, PID Reuse) ----
+
+(def- check-teardown-hardening ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  ;; (a) Stdout-redirecting server (exec >/dev/null 2>&1) MUST succeed (NEVER falsely killed on ChildEof!)
+  (let* ((port (pick-port c))
+         (out-f (cat (ctx-dir c) "/redir_srv_out.json"))
+         (srv-sh (cat (ctx-dir c) "/redir_srv.sh"))
+         (_ws (write-script! srv-sh (cat "#!/bin/sh\nexec >/dev/null 2>&1\nexec " (ctx-mock-exe c) " --port " (str port) " --mode normal\n")))
+         (r (invoke (list (ctx-bench-exe c) "--engine" "RedirSrv" "--model-dir" (ctx-model-dir c)
+                          "--port" (str port) "--launch-cmd" srv-sh "--out" out-f "--ready-timeout" "15"))))
+    (require (fx= (at r 0) 0) (cat "stdout-redirecting server failed rc=" (str (at r 0)) " err=" (at r 2)))
+    (require (eq (car (j/decode (read-file out-f))) 'ok) "stdout-redirecting server valid JSON"))
+  ;; (b) Double-forked REPARENTED separate-session grandchild (ppid != server, sid == gpid, pgid == gpid,
+  ;; trap '' TERM): ONLY ALIEN_RADIX_TAG sweep can find and kill it!
+  (let* ((port (pick-port c))
+         (out-f (cat (ctx-dir c) "/gc_out.json"))
+         (sp-f (cat (ctx-dir c) "/gc_spid"))
+         (gc-f (cat (ctx-dir c) "/gc_pid"))
+         (gc-st-f (cat (ctx-dir c) "/gc_stat"))
+         (gc-sh (cat (ctx-dir c) "/gc_child.sh"))
+         (srv-sh (cat (ctx-dir c) "/gc_srv.sh"))
+         (_wg (write-script! gc-sh
+                (cat "#!/bin/sh\ntrap '' TERM\necho $$ > " gc-f "\nexec sleep 120\n")))
+         (_ws (write-script! srv-sh
+                (cat "#!/bin/sh\n"
+                     "sh -c 'setsid \"$1\" </dev/null >/dev/null 2>&1 &' _ " gc-sh "\n"
+                     "i=0; while [ ! -s " gc-f " ] && [ \"$i\" -lt 40 ]; do sleep 0.05; i=$((i+1)); done\n"
+                     "gpid=$(cat " gc-f ")\n"
+                     "cat \"/proc/$gpid/stat\" > " gc-st-f " 2>/dev/null || true\n"
+                     "echo $$ > " sp-f "\n"
+                     "exec " (ctx-mock-exe c) " --port " (str port) " --mode normal\n")))
+         (r (invoke (list (ctx-bench-exe c) "--engine" "GcTest" "--model-dir" (ctx-model-dir c)
+                          "--port" (str port) "--launch-cmd" srv-sh "--out" out-f "--ready-timeout" "15"))))
+    (require (fx= (at r 0) 0) (cat "reparented setsid+trap''TERM run failed rc=" (str (at r 0)) " err=" (at r 2)))
+    (let* ((spid (int (trim-nl (read-file sp-f))))
+           (gpid (int (trim-nl (read-file gc-f))))
+           (gst (core/parse-proc-stat (read-file gc-st-f))))
+      (require (and (not (null gst))
+                    (fx= (core/procstat-pid gst) gpid)
+                    (fx= (core/procstat-sid gst) gpid)
+                    (fx= (core/procstat-pgid gst) gpid)
+                    (not (fx= (core/procstat-ppid gst) spid)))
+               "grandchild must be reparented separate-session process so ALIEN_RADIX_TAG sweep is strictly required")
+      (require (not (pid-alive-p gpid)) (cat "reparented setsid + trap '' TERM grandchild leaked: pid=" (str gpid)))))
+  ;; (c) Inherited-pipe sleeper when leader exits early: MUST fail fast (NOT wedge proc-wait!) and kill sleeper!
+  (let* ((port (pick-port c))
+         (slp-f (cat (ctx-dir c) "/slp_pid"))
+         (srv-sh (cat (ctx-dir c) "/slp_srv.sh"))
+         (_ws (write-script! srv-sh (cat "#!/bin/sh\n(echo $$ > " slp-f "; exec sleep 120) &\nsleep 0.1\nexit 1\n")))
+         (t0 (sys-time-ns))
+         (r (invoke (list (ctx-bench-exe c) "--engine" "SlpTest" "--model-dir" (ctx-model-dir c)
+                          "--port" (str port) "--launch-cmd" srv-sh "--out" (cat (ctx-dir c) "/slp_out.json")
+                          "--ready-timeout" "15")))
+         (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (require (fx= (at r 0) 1) (cat "inherited-pipe sleeper expected rc=1, got " (str (at r 0))))
+    (require (fx< elapsed-ms 8000) (cat "inherited-pipe sleeper wedged teardown: " (str elapsed-ms) " ms"))
+    (if (not (null (sys-lstat slp-f)))
+      (let ((spid (int (trim-nl (read-file slp-f)))))
+        (require (not (pid-alive-p spid)) (cat "inherited-pipe sleeper leaked: pid=" (str spid))))
+      t))
+  ;; (d) env -i server (stripping ALIEN_RADIX_TAG!) MUST still be killed via sid == rpid sweep!
+  (let* ((port (pick-port c))
+         (out-f (cat (ctx-dir c) "/envi_out.json"))
+         (ep-f (cat (ctx-dir c) "/envi_pid"))
+         (srv-sh (cat (ctx-dir c) "/envi_srv.sh"))
+         (_ws (write-script! srv-sh
+                (cat "#!/bin/sh\necho $$ > " ep-f "\nexec /usr/bin/env -i " (ctx-mock-exe c) " --port " (str port) " --mode normal\n")))
+         (r (invoke (list (ctx-bench-exe c) "--engine" "EnvI" "--model-dir" (ctx-model-dir c)
+                          "--port" (str port) "--launch-cmd" srv-sh "--out" out-f "--ready-timeout" "15"))))
+    (require (fx= (at r 0) 0) (cat "env -i server run failed rc=" (str (at r 0)) " err=" (at r 2)))
+    (let ((epid (int (trim-nl (read-file ep-f)))))
+      (require (not (pid-alive-p epid)) (cat "env -i server leaked: pid=" (str epid)))))
+  ;; (e) PID-reuse & start-time safety checks (kills root-reused, rstart, min-st, excl-pid, and excl-pid start-time mutants!):
+  (let ((me (fs/self-pid)))
+    (require (fx> me 0) "self-pid > 0")
+    (let ((fake (core/make-procstat me 1 me me 1 t)))
+      (require (not (fs/proc-alive-p fake)) "PID-reuse mismatched start-time must fail proc-alive-p"))
+    ;; (e1) Live session leader S + child C: fake start-time=1 on S MUST trigger root-reused and return nil!
+    (let* ((h1 (proc-spawn (list "setsid" "--" "/bin/sh" "-c"
+                                 "sleep 30 </dev/null >/dev/null 2>&1 & echo $$ $!; wait")))
+           (ln1 (proc-read-line h1)))
+      (unwind-protect
+        (progn
+          (require (not (null ln1)) "root-reused helper spawned")
+          (let* ((sp (bytes-find-byte ln1 0 32))
+                 (spid (int (sub ln1 0 sp)))
+                 (cpid (int (sub ln1 (fx+ sp 1) (len ln1))))
+                 (st-s (fs/proc-start-time spid)))
+            (require (and (fx> spid 0) (fx> cpid 0) (fx> st-s 1)) "root-reused helper pids valid")
+            (let ((reused-res (fs/collect-tree-pids-with-min (core/make-procstat spid 1 spid spid 1 t) "" me -1 0)))
+              (require (and (not (pid-in-stats-p spid reused-res)) (not (pid-in-stats-p cpid reused-res)))
+                       "root-reused mismatched start-time must exclude reused root and its session"))
+            (let ((exact-res (fs/collect-tree-pids-with-min (core/make-procstat spid 1 spid spid st-s t) "" me -1 0)))
+              (require (and (pid-in-stats-p spid exact-res) (pid-in-stats-p cpid exact-res))
+                       "exact root start-time must collect root and child"))))
+        (progn
+          (if (not (null ln1))
+            (let ((sp (bytes-find-byte ln1 0 32)))
+              (sh/exec-cmd (list "kill" "-s" "KILL" "--" (sub ln1 0 sp) (sub ln1 (fx+ sp 1) (len ln1))) ""))
+            nil)
+          (xa-try (lambda () -> bool (proc-write h1 nil)))
+          (xa-try (lambda () -> i64 (proc-wait h1))))))
+    ;; (e2) Exited session leader S with surviving child C (sid == spid, cur-root == nil):
+    ;; future rstart > st-c MUST exclude older child C (kills removing rstart check in grow-tree-step)!
+    (let* ((h2 (proc-spawn (list "setsid" "--" "/bin/sh" "-c"
+                                 "sleep 30 </dev/null >/dev/null 2>&1 & echo $$ $!")))
+           (ln2 (proc-read-line h2)))
+      (unwind-protect
+        (progn
+          (require (not (null ln2)) "rstart helper spawned")
+          (xa-try (lambda () -> i64 (proc-wait h2)))
+          (let* ((sp (bytes-find-byte ln2 0 32))
+                 (spid (int (sub ln2 0 sp)))
+                 (cpid (int (sub ln2 (fx+ sp 1) (len ln2)))))
+            (require (wait-one-dead-loop spid (fx+ (sys-time-ns) 2000000000)) "rstart helper leader exited")
+            (let ((st-c (fs/proc-start-time cpid)))
+              (require (fx> st-c 0) "rstart helper child alive")
+              (let ((future-res (fs/collect-tree-pids-with-min (core/make-procstat spid 1 spid spid (fx+ st-c 100000) t) "" me -1 0))
+                    (valid-res (fs/collect-tree-pids-with-min (core/make-procstat spid 1 spid spid st-c t) "" me -1 0)))
+                (require (not (pid-in-stats-p cpid future-res)) "future rstart must not match older sid==rpid child")
+                (require (pid-in-stats-p cpid valid-res) "valid rstart must match sid==rpid child")))))
+        (progn
+          (if (not (null ln2))
+            (let ((sp (bytes-find-byte ln2 0 32)))
+              (sh/exec-cmd (list "kill" "-s" "KILL" "--" (sub ln2 (fx+ sp 1) (len ln2))) ""))
+            nil)
+          (xa-try (lambda () -> bool (proc-write h2 nil)))
+          (xa-try (lambda () -> i64 (proc-wait h2))))))
+    ;; (e3) Live parent P + tagged direct child T: kills min-st, excl-pid, and excl-pid start-time checks removed!
+    ;; Wait (bounded 2s) for exact NUL-delimited tag in /proc/<tpid>/environ (which only appears after
+    ;; env has completed execve into sleep, with no subsequent execve) BEFORE recording st-t and scanning
+    ;; /proc (fixes private PID namespace race where /proc scan beat env exec!).
+    (let* ((tag (cat "ALIEN_RADIX_TAG=test_minst_" (fs/rand-hex 8)))
+           (h3 (proc-spawn (list "/bin/sh" "-c"
+                                 (cat "env " tag " sleep 30 </dev/null >/dev/null 2>&1 & echo $$ $!; wait"))))
+           (ln3 (proc-read-line h3)))
+      (unwind-protect
+        (progn
+          (require (not (null ln3)) "min-st/excl-pid helper spawned")
+          (let* ((sp (bytes-find-byte ln3 0 32))
+                 (ppid (int (sub ln3 0 sp)))
+                 (tpid (int (sub ln3 (fx+ sp 1) (len ln3)))))
+            (require (and (fx> ppid 0) (fx> tpid 0)) "min-st/excl-pid helper pids positive")
+            (require (wait-proc-tag-loop tpid tag (fx+ (sys-time-ns) 2000000000))
+                     "tagged child /proc/<pid>/environ did not install exact tag within 2s")
+            (let ((st-p (fs/proc-start-time ppid))
+                  (st-t (fs/proc-start-time tpid)))
+              (require (and (fx> st-p 1) (fx> st-t 1)) "min-st/excl-pid helper start times valid")
+              ;; min-st > st-t MUST exclude older tagged process T!
+              (require (not (pid-in-stats-p tpid (fs/collect-tree-pids-with-min nil tag me -1 (fx+ st-t 100000))))
+                       "min-st > st-t must exclude older tagged proc")
+              ;; min-st <= st-t MUST find tagged process T!
+              (require (pid-in-stats-p tpid (fs/collect-tree-pids-with-min nil tag me -1 st-t))
+                       "min-st <= st-t must include tagged proc")
+              ;; excl-pid == tpid MUST exclude T even with matching tag and min-st!
+              (require (not (pid-in-stats-p tpid (fs/collect-tree-pids-with-min nil tag me tpid st-t)))
+                       "excl-pid must exclude matching tagged proc")
+              ;; orphan-kids excl-pid start-time PID-reuse check: fake min-st=1 != st-p MUST NOT collect P's child T!
+              (require (not (pid-in-stats-p tpid (fs/collect-tree-pids-with-min nil "" me ppid 1)))
+                       "orphan-kids mismatched excl-pid start-time must not collect child of reused PID")
+              ;; Matching excl-pid start-time st-p MUST collect direct child T and exclude P itself!
+              (let ((ok-kids (fs/collect-tree-pids-with-min nil "" me ppid st-p)))
+                (require (and (pid-in-stats-p tpid ok-kids) (not (pid-in-stats-p ppid ok-kids)))
+                         "orphan-kids matching excl-pid start-time must collect direct child only")))))
+        (progn
+          (if (not (null ln3))
+            (let ((sp (bytes-find-byte ln3 0 32)))
+              (sh/exec-cmd (list "kill" "-s" "KILL" "--" (sub ln3 0 sp) (sub ln3 (fx+ sp 1) (len ln3))) ""))
+            nil)
+          (xa-try (lambda () -> bool (proc-write h3 nil)))
+          (xa-try (lambda () -> i64 (proc-wait h3)))))))
+  (print "[PASS] teardown hardening (stdout-redirect server, setsid+trap''TERM SIGKILL, inherited-pipe sleeper, env -i, PID-reuse/min-st/excl-pid)")
+  t)
+
+;; ---- 8. Unsearchable CWD Parent (000 / 600 / 444) ----
+
+(def- check-unsearchable-mode ((c Ctx) (mode-str str)) -> bool (!fs-ro !exec)
+  (let* ((parent (cat (ctx-dir c) "/unsearch_" mode-str))
+         (child (cat parent "/sub"))
+         (port (pick-port c)))
+    (tool! (list "mkdir" "-p" child))
+    (unwind-protect
+      (let* ((lcmd (cat (ctx-mock-exe c) " --port " (str port) " --mode normal"))
+             (r-help (invoke (list "bash" "-c"
+                                   "set -eu; cd \"$1\"; chmod \"$2\" \"$3\"; exec \"$4\" --help"
+                                   "bash" child mode-str parent (ctx-bench-exe c))))
+             (_rst (tool! (list "chmod" "700" parent)))
+             (r-run (invoke (list "bash" "-c"
+                                  "set -eu; cd \"$1\"; chmod \"$2\" \"$3\"; exec \"$4\" --engine Unsearch --model-dir \"$5\" --port \"$6\" --launch-cmd \"$7\" --out rel_out.json --ready-timeout 15"
+                                  "bash" child mode-str parent (ctx-bench-exe c) (ctx-model-dir c) (str port) lcmd))))
+        (require (fx= (at r-help 0) 0) (cat "unsearchable " mode-str " --help failed: " (at r-help 2)))
+        (require (fx= (at r-run 0) 0) (cat "unsearchable " mode-str " run failed: " (at r-run 2)))
+        (tool! (list "chmod" "700" parent))
+        (require (eq (car (j/decode (read-file (cat child "/rel_out.json")))) 'ok)
+                 (cat "unsearchable " mode-str " rel_out.json valid")))
+      (sh/exec-cmd (list "chmod" "700" parent) ""))
+    (tool! (list "rm" "-rf" "--" parent))
+    t))
+
+(def- check-unsearchable-cwd ((c Ctx)) -> bool (!io !fs-ro !exec)
+  (check-unsearchable-mode c "000")
+  (check-unsearchable-mode c "600")
+  (check-unsearchable-mode c "444")
+  (print "[PASS] unsearchable cwd parent (000 / 600 / 444) safe")
+  t)
+
+;; ---- 9. Atomic --out Fault Probes, Pre-Launch Preflight, prlimit 4096:2^63, & unshare -r -m /proc ----
+
+(def- traced-prefix ((paths StrList) (inject-spec str)) -> StrList
+  (append (list "strace" "-f" "--quiet=all" "-o" "/dev/null")
+          (append (path-opts paths nil) (list "-e" (cat "inject=" inject-spec)))))
+
+(def- traced-self-prefix ((paths StrList) (inject-spec str)) -> StrList
+  (append (list "strace" "--quiet=all" "-o" "/dev/null")
+          (append (path-opts paths nil) (list "-e" (cat "inject=" inject-spec)))))
+
+(def- path-opts ((paths StrList) (acc StrList)) -> StrList
+  (if (null paths) acc (path-opts (cdr paths) (append (list "-P" (car paths)) acc))))
+
+;; Deterministic strace pause-during-staged-write SIGKILL/SIGHUP regression test:
+;; pauses runner mid-publication while staged .bench_radix_multiturn.* file has written bytes on disk,
+;; delivers direct SIGKILL or SIGHUP to runner PID, and asserts 0 leftover staged files,
+;; 0 orphan server/grandchild processes, and intact previous --out!
+(def- check-guard-publish-signal ((c Ctx) (out-dir str) (old-path str) (sig-name str) (want-rc i64))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((port (pick-port c))
+         (rpid-f (cat (ctx-dir c) "/pub_sig_runner_" sig-name ".pid"))
+         (spid-f (cat (ctx-dir c) "/pub_sig_srv_" sig-name ".pid"))
+         (gpid-f (cat (ctx-dir c) "/pub_sig_gc_" sig-name ".pid"))
+         (caught-f (cat (ctx-dir c) "/pub_sig_caught_" sig-name))
+         (gc-sh (cat (ctx-dir c) "/pub_sig_gc_" sig-name ".sh"))
+         (srv-sh (cat (ctx-dir c) "/pub_sig_srv_" sig-name ".sh"))
+         (_wg (write-script! gc-sh
+                (cat "#!/bin/sh\ntrap '' TERM\necho $$ > " gpid-f "\nexec sleep 120\n")))
+         (_ws (write-script! srv-sh
+                (cat "#!/bin/sh\n"
+                     "sh -c 'setsid \"$1\" </dev/null >/dev/null 2>&1 &' _ " gc-sh "\n"
+                     "i=0; while [ ! -s " gpid-f " ] && [ \"$i\" -lt 40 ]; do sleep 0.05; i=$((i+1)); done\n"
+                     "echo $$ > " spid-f "\n"
+                     "exec " (ctx-mock-exe c) " --port " (str port) " --mode normal\n")))
+         (driver (cat "set -u; d=$1; rf=$2; cf=$3; sig=$4; shift 4; "
+                      "env --default-signal=HUP strace --quiet=all -o /dev/null "
+                      "-e inject=pwrite64:delay_exit=1500000 -e inject=fsync:delay_enter=1500000 -- "
+                      "sh -c 'echo $$ > \"$1\"; shift; exec \"$@\"' _ \"$rf\" \"$@\" >/dev/null 2>&1 & sp=$!; "
+                      "caught=0; i=0; "
+                      "while [ \"$i\" -lt 400 ]; do "
+                      "  for t in \"$d\"/.bench_radix_multiturn.*; do "
+                      "    if [ -f \"$t\" ] && [ -s \"$t\" ] && [ -s \"$rf\" ]; then "
+                      "      caught=1; rp=$(cat \"$rf\"); kill -s \"$sig\" \"$rp\" 2>/dev/null || true; break 2; "
+                      "    fi; "
+                      "  done; "
+                      "  sleep 0.02; i=$((i+1)); "
+                      "done; "
+                      "echo \"$caught\" > \"$cf\"; "
+                      "wait \"$sp\"; rc=$?; exit \"$rc\""))
+         (r (invoke (append (list "bash" "-c" driver "bash" out-dir rpid-f caught-f sig-name (ctx-bench-exe c))
+                            (list "--engine" "PubSig" "--model-dir" (ctx-model-dir c)
+                                  "--port" (str port) "--launch-cmd" srv-sh "--out" old-path
+                                  "--ready-timeout" "15" "--request-timeout-ms" "15000"))))
+         (t-killed (sys-time-ns)))
+    (require (and (not (null (sys-lstat caught-f))) (equal (trim-nl (read-file caught-f)) "1"))
+             (cat "pub-sig " sig-name " failed to catch live staged file during publication"))
+    (require (fx= (at r 0) want-rc)
+             (cat "pub-sig " sig-name " expected rc=" (str want-rc) ", got " (str (at r 0))))
+    (require (and (not (null (sys-lstat spid-f))) (not (null (sys-lstat gpid-f))))
+             (cat "pub-sig " sig-name " server/grandchild pid files missing"))
+    (let* ((spid (int (trim-nl (read-file spid-f))))
+           (gpid (int (trim-nl (read-file gpid-f))))
+           (clean (wait-pub-clean-loop spid gpid out-dir (fx+ t-killed 3000000000))))
+      (if (not clean)
+        (progn
+          (sh/exec-cmd (list "kill" "-s" "KILL" "--" (str spid) (str gpid)) "")
+          (require nil (cat "pub-sig " sig-name " left stray staged file or orphan proc (srv="
+                            (str (pid-alive-p spid)) " gc=" (str (pid-alive-p gpid))
+                            " clean=" (str (dir-holds-p out-dir (list "old.json"))) ")")))
+        t))
+    (require (equal (read-file old-path) "old")
+             (cat "pub-sig " sig-name " modified previous --out"))
+    t))
+
+;; Sol R4 M1 / Opus R4 L2 regression: pause immediately before first staged byte (pwrite64 entry,
+;; while the guard-created 0-byte .bench_radix_multiturn.* file is on disk!), deliver direct SIGKILL
+;; or SIGHUP to runner PID, and assert 0 leftover staged files, 0 orphan processes, and byte- &
+;; inode-identical previous --out!
+(def- check-guard-stage-create-signal ((c Ctx) (out-dir str) (old-path str) (sig-name str) (want-rc i64))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((port (pick-port c))
+         (old-st0 (fd-fstatat -100 old-path 1))
+         (rpid-f (cat (ctx-dir c) "/mk_sig_runner_" sig-name ".pid"))
+         (spid-f (cat (ctx-dir c) "/mk_sig_srv_" sig-name ".pid"))
+         (gpid-f (cat (ctx-dir c) "/mk_sig_gc_" sig-name ".pid"))
+         (caught-f (cat (ctx-dir c) "/mk_sig_caught_" sig-name))
+         (gc-sh (cat (ctx-dir c) "/mk_sig_gc_" sig-name ".sh"))
+         (srv-sh (cat (ctx-dir c) "/mk_sig_srv_" sig-name ".sh"))
+         (_wg (write-script! gc-sh
+                (cat "#!/bin/sh\ntrap '' TERM\necho $$ > " gpid-f "\nexec sleep 120\n")))
+         (_ws (write-script! srv-sh
+                (cat "#!/bin/sh\n"
+                     "sh -c 'setsid \"$1\" </dev/null >/dev/null 2>&1 &' _ " gc-sh "\n"
+                     "i=0; while [ ! -s " gpid-f " ] && [ \"$i\" -lt 40 ]; do sleep 0.05; i=$((i+1)); done\n"
+                     "echo $$ > " spid-f "\n"
+                     "exec " (ctx-mock-exe c) " --port " (str port) " --mode normal\n")))
+         (driver (cat "set -u; d=$1; rf=$2; cf=$3; sig=$4; shift 4; "
+                      "env --default-signal=HUP strace --quiet=all -o /dev/null "
+                      "-e inject=pwrite64:delay_enter=1500000 -- "
+                      "sh -c 'echo $$ > \"$1\"; shift; exec \"$@\"' _ \"$rf\" \"$@\" >/dev/null 2>&1 & sp=$!; "
+                      "caught=0; i=0; "
+                      "while [ \"$i\" -lt 600 ]; do "
+                      "  for t in \"$d\"/.bench_radix_multiturn.*; do "
+                      "    if [ -f \"$t\" ] && [ ! -s \"$t\" ] && [ -s \"$rf\" ]; then "
+                      "      caught=1; rp=$(cat \"$rf\"); kill -s \"$sig\" \"$rp\" 2>/dev/null || true; break 2; "
+                      "    fi; "
+                      "  done; "
+                      "  sleep 0.02; i=$((i+1)); "
+                      "done; "
+                      "echo \"$caught\" > \"$cf\"; "
+                      "wait \"$sp\"; rc=$?; exit \"$rc\""))
+         (r (invoke (append (list "bash" "-c" driver "bash" out-dir rpid-f caught-f sig-name (ctx-bench-exe c))
+                            (list "--engine" "MkSig" "--model-dir" (ctx-model-dir c)
+                                  "--port" (str port) "--launch-cmd" srv-sh "--out" old-path
+                                  "--ready-timeout" "15" "--request-timeout-ms" "15000"))))
+         (t-killed (sys-time-ns)))
+    (require (vecp old-st0) "mk-sig initial old.json stat failed")
+    (require (and (not (null (sys-lstat caught-f))) (equal (trim-nl (read-file caught-f)) "1"))
+             (cat "mk-sig " sig-name " failed to catch empty 0-byte staged file right after creation"))
+    (require (fx= (at r 0) want-rc)
+             (cat "mk-sig " sig-name " expected rc=" (str want-rc) ", got " (str (at r 0))))
+    (require (and (not (null (sys-lstat spid-f))) (not (null (sys-lstat gpid-f))))
+             (cat "mk-sig " sig-name " server/grandchild pid files missing"))
+    (let* ((spid (int (trim-nl (read-file spid-f))))
+           (gpid (int (trim-nl (read-file gpid-f))))
+           (clean (wait-pub-clean-loop spid gpid out-dir (fx+ t-killed 4000000000))))
+      (if (not clean)
+        (progn
+          (sh/exec-cmd (list "kill" "-s" "KILL" "--" (str spid) (str gpid)) "")
+          (require nil (cat "mk-sig " sig-name " left stray staged file or orphan proc (srv="
+                            (str (pid-alive-p spid)) " gc=" (str (pid-alive-p gpid))
+                            " clean=" (str (dir-holds-p out-dir (list "old.json"))) ")")))
+        t))
+    (let ((old-st1 (fd-fstatat -100 old-path 1)))
+      (require (and (vecp old-st1) (= (at old-st0 0) (at old-st1 0)) (= (at old-st0 1) (at old-st1 1)))
+               (cat "mk-sig " sig-name " changed previous --out inode")))
+    (require (equal (read-file old-path) "old")
+             (cat "mk-sig " sig-name " modified previous --out"))
+    t))
+
+(def- check-keeps-old ((c Ctx) (prefix StrList) (out-dir str) (out-file str) (label str)) -> bool (!fs-ro !exec)
+  (let* ((port (pick-port c))
+         (r (invoke (append prefix (cons (ctx-bench-exe c) (bench-args c port "normal" out-file ""))))))
+    (require (fx= (at r 0) 1) (cat label " expected rc=1 (not 153/0), got " (str (at r 0)) " err=" (at r 2)))
+    (require (equal (read-file out-file) "old") (cat label " modified old output"))
+    (require (dir-holds-p out-dir (list "old.json")) (cat label " left stray temp files in " out-dir))))
+
+;; Verify pre-launch --out preflight (bad shapes, read-only dir, umask 0/077, prlimit 4096:2^63, hard-link alias).
+(def- check-atomic-out-modes ((c Ctx) (out-dir str) (old-path str) (sent str) (sent-sh str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((alias-path (cat (ctx-dir c) "/old_alias.json"))
+        (never-dir (cat (ctx-dir c) "/never_created_parent")))
+    ;; (a) Reject trailing '/', '.', '..' BEFORE walking/creating parents (exit 2)
+    (let ((check-bad-shape
+            (lambda ((bad-out str) (lbl str)) -> bool
+              (let* ((port (pick-port c))
+                     (r (invoke (cons (ctx-bench-exe c) (bench-args c port "normal" bad-out "")))))
+                (require (fx= (at r 0) 2) (cat lbl " expected rc=2, got " (str (at r 0))))
+                (require (null (sys-lstat never-dir)) (cat lbl " created parent dir before rejecting leaf!"))))))
+      (check-bad-shape (cat never-dir "/sub/") "trailing slash")
+      (check-bad-shape (cat never-dir "/.") "leaf dot")
+      (check-bad-shape (cat never-dir "/..") "leaf dotdot"))
+    ;; (b) Pre-launch --out preflight on read-only directory (0555 non-root, ro bind-mount under unshare -r) -> 0 spawns!
+    (let* ((ro-dir (cat (ctx-dir c) "/ro_out_dir"))
+           (id-r (sh/exec-cmd (list "id" "-u") ""))
+           (is-root (equal (trim-nl (at id-r 1)) "0"))
+           (p-ro (pick-port c)))
+      (tool! (list "mkdir" "-p" ro-dir))
+      (cond
+        ((not is-root)
+         (unwind-protect
+           (progn
+             (tool! (list "chmod" "0555" ro-dir))
+             (let ((r (invoke (list (ctx-bench-exe c) "--engine" "RoTest" "--model-dir" (ctx-model-dir c)
+                                    "--port" (str p-ro) "--launch-cmd" sent-sh "--out" (cat ro-dir "/no.json")))))
+               (require (fx= (at r 0) 1) (cat "0555 dir preflight expected rc=1, got " (str (at r 0))))
+               (require (null (sys-lstat sent)) "0555 dir preflight spawned server!")))
+           (sh/exec-cmd (list "chmod" "0700" ro-dir) "")))
+        ((ctx-has-unshare c)
+         (let ((r (invoke (list "unshare" "-r" "-m" "bash" "-c"
+                                "set -u; d=$1; shift; mount --bind \"$d\" \"$d\" && mount -o remount,ro,bind \"$d\" && exec \"$@\""
+                                "bash" ro-dir (ctx-bench-exe c) "--engine" "RoTest" "--model-dir" (ctx-model-dir c)
+                                "--port" (str p-ro) "--launch-cmd" sent-sh "--out" (cat ro-dir "/no.json")))))
+           (require (fx= (at r 0) 1) (cat "ro bind-mount preflight expected rc=1, got " (str (at r 0))))
+           (require (null (sys-lstat sent)) "ro bind-mount preflight spawned server!")))
+        (t t))
+      (tool! (list "rm" "-rf" "--" ro-dir)))
+    ;; (c) umask 0 -> exact mode 0644 (420), NOT 0666; umask 077 -> 0600 (384); missing parent dir created cleanly
+    (let* ((p0 (pick-port c))
+           (f0 (cat out-dir "/new_sub/umask0.json"))
+           (r0 (invoke (append (list "sh" "-c" "umask 0; exec \"$@\"" "sh" (ctx-bench-exe c))
+                               (bench-args c p0 "normal" f0 "")))))
+      (require (fx= (at r0 0) 0) (cat "umask 0 run failed: " (at r0 2)))
+      (require (fx= (lstat-mode f0) 420) (cat "umask 0 mode expected 0644 (420), got " (str (lstat-mode f0)))))
+    (let* ((p7 (pick-port c))
+           (f7 (cat out-dir "/umask077.json"))
+           (r7 (invoke (append (list "sh" "-c" "umask 077; exec \"$@\"" "sh" (ctx-bench-exe c))
+                               (bench-args c p7 "normal" f7 "")))))
+      (require (fx= (at r7 0) 0) (cat "umask 077 run failed: " (at r7 2)))
+      (require (fx= (lstat-mode f7) 384) (cat "umask 077 mode expected 0600 (384), got " (str (lstat-mode f7)))))
+    (tool! (list "rm" "-rf" (cat out-dir "/new_sub") (cat out-dir "/umask077.json")))
+    ;; (d) Live prlimit --fsize=4096:9223372036854775808 (hard=2^63) MUST PASS!
+    (let* ((p-lim (pick-port c))
+           (f-lim (cat out-dir "/lim_pass.json"))
+           (r-lim (invoke (append (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=4096:9223372036854775808" "--"
+                                        (ctx-bench-exe c))
+                                  (bench-args c p-lim "normal" f-lim "")))))
+      (require (fx= (at r-lim 0) 0) (cat "prlimit 4096:2^63 expected rc=0, got " (str (at r-lim 0)) " err=" (at r-lim 2)))
+      (tool! (list "rm" "-f" f-lim)))
+    ;; (e) Hard-link alias to existing old.json survives atomic replacement intact
+    (write-file old-path "old")
+    (tool! (list "ln" old-path alias-path))
+    (let* ((pa (pick-port c))
+           (ra (invoke (cons (ctx-bench-exe c) (bench-args c pa "normal" old-path "")))))
+      (require (fx= (at ra 0) 0) (cat "atomic replace failed: " (at ra 2)))
+      (require (equal (read-file alias-path) "old") "hard-link alias was mutated in-place!")
+      (require (not (equal (read-file old-path) "old")) "old.json not replaced"))
+    (tool! (list "rm" "-f" alias-path))
+    (write-file old-path "old")
+    t))
+
+;; True when strace -y output contains an fsync(FD<path>) = 0 line.
+(def- trace-has-fsync-loop ((txt str) (pos i64) (n i64) (needle str)) -> bool
+  (if (fx>= pos n)
+    nil
+    (let* ((nl (bytes-find-byte txt pos 10))
+           (end (if (fx< nl 0) n nl))
+           (line (sub txt pos end)))
+      (cond
+        ((and (fx>= (string-find line "fsync(" 0) 0)
+              (fx>= (string-find line needle 0) 0)
+              (fx>= (string-find line ") = 0" 0) 0))
+         t)
+        ((fx< nl 0) nil)
+        (t (trace-has-fsync-loop txt (fx+ nl 1) n needle))))))
+
+(def- trace-has-fsync-p ((txt str) (path str)) -> bool
+  (trace-has-fsync-loop txt 0 (len txt) (cat "<" path ">")))
+
+;; Verify old-path keeps exact initial (dev, ino) & bytes "old" and out-dir holds ONLY "old.json".
+(def- verify-old-intact ((out-dir str) (old-path str) (old-dev int) (old-ino int) (lbl str)) -> bool !fs-ro
+  (let ((old-st1 (fd-fstatat -100 old-path 1)))
+    (require (and (vecp old-st1)
+                  (= old-dev (at old-st1 0))
+                  (= old-ino (at old-st1 1)))
+             (cat lbl " changed previous --out inode"))
+    (require (equal (read-file old-path) "old")
+             (cat lbl " modified previous --out bytes"))
+    (require (dir-holds-p out-dir (list "old.json"))
+             (cat lbl " left stray stage/preflight dir in " out-dir))))
+
+;; Post-create staging, preflight, and umask safety regressions:
+;; (a) Unprivileged umasks 0777/0700/0400/0200/0300 fail cleanly at preflight/MKSTAGE with errno 13
+;;     and 0 strays (and umask 0100 succeeds cleanly with mode 0644).
+;; (b) Live CLI guard-only EMFILE via RLIMIT_NOFILE leaves 0 strays and keeps old.json intact.
+;; (c) Strace-injected openat:EACCES, openat:EMFILE, fstat:EIO on guard MKSTAGE leave 0 strays.
+;; (d) Foreign-entry swap regressions: foreign empty directory, foreign regular file, and foreign
+;;     symlink swapped into the creation/reopen boundary of guard MKSTAGE, publish-atomic, and
+;;     preflight-out are NEVER deleted and keep their exact inode and targets!
+(def- check-post-create-safety ((c Ctx) (out-dir str) (old-path str) (sent str) (sent-sh str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((old-st0 (fd-fstatat -100 old-path 1))
+         (dir-st (fd-fstatat -100 out-dir 1))
+         (is-root (equal (trim-nl (at (sh/exec-cmd (list "id" "-u") "") 1)) "0"))
+         (self-exe (cat "/proc/" (str (fs/self-pid)) "/exe")))
+    (require (and (vecp old-st0) (vecp dir-st)) "post-create safety initial stat failed")
+    (let ((old-dev (at old-st0 0))
+          (old-ino (at old-st0 1))
+          (dir-dev (at dir-st 0))
+          (dir-ino (at dir-st 1)))
+      ;; (a) Unprivileged umask 0777/0700/0400/0200/0300 (no syscall injection!) + umask 0100 control.
+      (if (not is-root)
+        (let ((check-umask
+                (lambda ((u str)) -> bool
+                  (let* ((p-u (pick-port c))
+                         (r-cli (invoke (list "sh" "-c" "umask \"$1\"; shift; exec \"$@\"" "sh" u
+                                              (ctx-bench-exe c) "--engine" "UmaskCli" "--model-dir" (ctx-model-dir c)
+                                              "--port" (str p-u) "--launch-cmd" sent-sh "--out" old-path))))
+                    (require (fx= (at r-cli 0) 1)
+                             (cat "umask " u " CLI expected rc=1, got " (str (at r-cli 0)) " err=" (at r-cli 2)))
+                    (require (fx>= (string-find (at r-cli 2) "errno 13" 0) 0)
+                             (cat "umask " u " CLI expected errno 13, got " (at r-cli 2)))
+                    (require (null (sys-lstat sent)) (cat "umask " u " CLI preflight spawned server!"))
+                    (verify-old-intact out-dir old-path old-dev old-ino (cat "umask " u " CLI")))
+                  (let* ((st-name (cat ".bench_radix_multiturn.0000" u "0011223344556677"))
+                         (mk-in (cat "MKSTAGE " (str dir-dev) " " (str dir-ino) " "
+                                     st-name " " out-dir "\nCLEANSTAGE\n"))
+                         (r-gd (sh/exec-cmd (list "timeout" "-k" "2" "15" "sh" "-c" "umask \"$1\"; shift; exec \"$@\"" "sh" u
+                                                  (ctx-bench-exe c) "--internal-guard" "ALIEN_RADIX_TAG=umask_mk" "999999" "1")
+                                            mk-in)))
+                    (require (fx= (at r-gd 0) 0)
+                             (cat "umask " u " guard expected rc=0, got " (str (at r-gd 0)) " err=" (at r-gd 2)))
+                    (require (fx>= (string-find (at r-gd 1) "STAGEERR errno 13" 0) 0)
+                             (cat "umask " u " guard expected STAGEERR errno 13, got " (at r-gd 1)))
+                    (verify-old-intact out-dir old-path old-dev old-ino (cat "umask " u " guard MKSTAGE"))))))
+          (check-umask "0777")
+          (check-umask "0700")
+          (check-umask "0400")
+          (check-umask "0200")
+          (check-umask "0300")
+          ;; Positive control: umask 0100 leaves 0644 intact, so CLI MUST succeed cleanly!
+          (let* ((p-100 (pick-port c))
+                 (f-100 (cat out-dir "/umask0100.json"))
+                 (r-100 (invoke (append (list "sh" "-c" "umask 0100; exec \"$@\"" "sh" (ctx-bench-exe c))
+                                        (bench-args c p-100 "normal" f-100 "")))))
+            (require (fx= (at r-100 0) 0) (cat "umask 0100 CLI expected rc=0, got " (str (at r-100 0)) " err=" (at r-100 2)))
+            (require (fx= (lstat-mode f-100) 420) (cat "umask 0100 mode expected 0644 (420), got " (str (lstat-mode f-100))))
+            (tool! (list "rm" "-f" "--" f-100))
+            (verify-old-intact out-dir old-path old-dev old-ino "umask 0100 CLI")))
+        t)
+      ;; (b) Live CLI guard-only EMFILE via RLIMIT_NOFILE (no syscall injection, works in all 5 modes!):
+      ;; sets RLIMIT_NOFILE on ONLY the verified runner's detached guard child after startup so
+      ;; relative MKSTAGE "." succeeds on open(".") and hits kernel EMFILE on atomic openat(O_CREAT|O_EXCL)!
+      (let* ((p-em (pick-port c))
+             (sp-f (cat (ctx-dir c) "/emfile_srv.pid"))
+             (go-f (cat (ctx-dir c) "/emfile_go"))
+             (gate-sh (cat (ctx-dir c) "/emfile_gate_srv.sh"))
+             (_ws (write-script! gate-sh
+                    (cat "#!/bin/sh\necho $$ > " sp-f "\n"
+                         "i=0; while [ ! -f " go-f " ] && [ \"$i\" -lt 400 ]; do sleep 0.02; i=$((i+1)); done\n"
+                         "exec " (ctx-mock-exe c) " --port " (str p-em) " --mode normal\n")))
+             (driver
+               (cat "set -u; od=$1; spf=$2; gof=$3; exe=$4; shift 4; "
+                    "cd \"$od\" || exit 9; "
+                    "\"$@\" >/dev/null & bp=$!; "
+                    "i=0; while [ ! -s \"$spf\" ] && [ \"$i\" -lt 400 ]; do sleep 0.02; i=$((i+1)); done; "
+                    "gp=\"\"; "
+                    "for sf in /proc/[0-9]*/stat; do "
+                    "  [ -r \"$sf\" ] || continue; "
+                    "  p=${sf#/proc/}; p=${p%/stat}; "
+                    "  IFS= read -r st_line <\"$sf\" 2>/dev/null || continue; "
+                    "  st_rest=${st_line##*) }; "
+                    "  IFS=' ' read -r _sc ppid _sr <<< \"$st_rest\"; "
+                    "  [ \"$ppid\" = \"$bp\" ] || continue; "
+                    "  el=$(readlink \"/proc/$p/exe\" 2>/dev/null || echo \"\"); "
+                    "  [ \"$el\" = \"$exe\" ] || continue; "
+                    "  if grep -qa -- \"--internal-guard\" \"/proc/$p/cmdline\" 2>/dev/null; then gp=$p; break; fi; "
+                    "done; "
+                    "if [ -z \"$gp\" ]; then echo \"GUARD_NOT_FOUND\" >&2; kill -s KILL \"$bp\" 2>/dev/null || true; wait \"$bp\" 2>/dev/null || true; exit 9; fi; "
+                    "k=0; while [ -e \"/proc/$gp/fd/$k\" ]; do k=$((k+1)); done; "
+                    "k2=$((k+1)); while [ -e \"/proc/$gp/fd/$k2\" ]; do k2=$((k2+1)); done; "
+                    "prlimit --pid \"$gp\" --nofile=\"$k2:$k2\" || { echo \"PRLIMIT_FAIL\" >&2; kill -s KILL \"$bp\" 2>/dev/null || true; wait \"$bp\" 2>/dev/null || true; exit 9; }; "
+                    ": > \"$gof\"; "
+                    "wait \"$bp\"; rc=$?; exit \"$rc\""))
+             (r-em (invoke (list "bash" "-c" driver "bash" out-dir sp-f go-f (ctx-bench-exe c)
+                                 (ctx-bench-exe c) "--engine" "EmfileGuard" "--model-dir" (ctx-model-dir c)
+                                 "--port" (str p-em) "--launch-cmd" gate-sh "--out" "old.json"
+                                 "--ready-timeout" "15" "--request-timeout-ms" "15000"))))
+        (require (fx= (at r-em 0) 1)
+                 (cat "guard-only RLIMIT_NOFILE EMFILE expected rc=1, got " (str (at r-em 0)) " err=" (at r-em 2)))
+        (require (fx>= (string-find (at r-em 2) "errno 24" 0) 0)
+                 (cat "guard-only RLIMIT_NOFILE EMFILE expected errno 24, got " (at r-em 2)))
+        (verify-old-intact out-dir old-path old-dev old-ino "guard-only RLIMIT_NOFILE EMFILE")
+        (if (not (null (sys-lstat sp-f)))
+          (let ((spid (int (trim-nl (read-file sp-f)))))
+            (require (wait-one-dead-loop spid (fx+ (sys-time-ns) 3000000000))
+                     (cat "guard-only EMFILE leaked server pid=" (str spid))))
+          t))
+      ;; (c) strace-injected openat:EACCES, openat:EMFILE, fstat:EIO + Sol R6 M1 foreign-entry swap witnesses
+      ;; (runs in all 5 modes including UID-0 unshare -r!).
+      (if (ctx-has-strace c)
+        (let* ((st-name ".bench_radix_multiturn.cafe00112233445566778899")
+               (st-full (cat out-dir "/" st-name))
+               (mk-in (cat "MKSTAGE " (str dir-dev) " " (str dir-ino) " " st-name " .\nCLEANSTAGE\n"))
+               (run-inj
+                 (lambda ((pfilter str) (spec str) (want-msg str) (lbl str)) -> bool
+                   (let ((r (sh/exec-cmd
+                              (list "timeout" "-k" "2" "15" "sh" "-c"
+                                    "cd \"$1\" && shift && exec strace --quiet=all -o /dev/null -P \"$1\" -e \"$2\" -- \"$3\" --internal-guard ALIEN_RADIX_TAG=inj_mk 999999 1"
+                                    "sh" out-dir pfilter (cat "inject=" spec) (ctx-bench-exe c))
+                              mk-in)))
+                     (require (fx= (at r 0) 0)
+                              (cat lbl " expected rc=0, got " (str (at r 0)) " err=" (at r 2)))
+                     (require (fx>= (string-find (at r 1) want-msg 0) 0)
+                              (cat lbl " expected " want-msg ", got " (at r 1)))
+                     (verify-old-intact out-dir old-path old-dev old-ino lbl)))))
+          (run-inj st-name "openat:error=EACCES" "STAGEERR errno 13" "strace guard openat EACCES")
+          (run-inj st-name "openat:error=EMFILE" "STAGEERR errno 24" "strace guard openat EMFILE")
+          (run-inj st-full "fstat:error=EIO" "STAGEERR staging file identity mismatch" "strace guard fstat EIO")
+          ;; (d1) Guard MKSTAGE creation-boundary abrupt EOF: caller closes pipe right as openat creates 0-byte file
+          (let* ((eof-drv
+                   (cat "set -eu; d=$1; s=$2; exe=$3; mkin=$4; cd \"$d\"; "
+                        "exec 3< <(printf '%s' \"$mkin\"); "
+                        "strace --quiet=all -o /dev/null -P \"$s\" -e inject=openat:delay_exit=600000 -- "
+                        "\"$exe\" --internal-guard ALIEN_RADIX_TAG=eof_mk 999999 1 <&3 >/dev/null 2>&1 & gp=$!; "
+                        "exec 3<&-; "
+                        "i=0; while [ ! -e \"$s\" ] && [ \"$i\" -lt 300 ]; do sleep 0.005; i=$((i+1)); done; "
+                        "[ -f \"$s\" ] || { kill -s KILL \"$gp\" 2>/dev/null || true; wait \"$gp\" 2>/dev/null || true; exit 9; }; "
+                        "wait \"$gp\""))
+                 (r-eof (invoke (list "bash" "-c" eof-drv "bash" out-dir st-name (ctx-bench-exe c)
+                                      (cat "MKSTAGE " (str dir-dev) " " (str dir-ino) " " st-name " .\n")))))
+            (require (fx= (at r-eof 0) 0) (cat "guard MKSTAGE openat-boundary EOF failed rc=" (str (at r-eof 0)) " err=" (at r-eof 2)))
+            (verify-old-intact out-dir old-path old-dev old-ino "guard MKSTAGE openat-boundary EOF"))
+          ;; (d2) Guard MKSTAGE swap tests: foreign empty dir (0700 & 0000), foreign file, foreign symlink, + fstat:EIO
+          (let ((run-guard-swap
+                  (lambda ((kind str) (extra-inj str) (lbl str)) -> bool
+                    (let* ((sw-d (cat (ctx-dir c) "/sw_gd_" lbl))
+                           (_mk (tool! (list "mkdir" "-p" "--" sw-d)))
+                           (_wo (write-file (cat sw-d "/old.json") "old"))
+                           (sw-dst (fd-fstatat -100 sw-d 1))
+                           (sw-in (cat "MKSTAGE " (str (at sw-dst 0)) " " (str (at sw-dst 1)) " " st-name " .\nCLEANSTAGE\n"))
+                           (sw-drv
+                             (cat "set -eu; d=$1; s=$2; kind=$3; exe=$4; einj=$5; mkin=$6; cd \"$d\"; "
+                                  "extra=(); [ -n \"$einj\" ] && extra=(-e \"$einj\"); "
+                                  "printf '%s' \"$mkin\" | strace --quiet=all -o /dev/null -P \"$s\" -e inject=openat:delay_exit=1000000 \"${extra[@]}\" -- "
+                                  "\"$exe\" --internal-guard ALIEN_RADIX_TAG=sw_mk 999999 1 >\"$d/out.txt\" 2>\"$d/err.txt\" & gp=$!; "
+                                  "i=0; while [ ! -e \"$s\" ] && [ \"$i\" -lt 400 ]; do sleep 0.005; i=$((i+1)); done; "
+                                  "[ -f \"$s\" ] || { kill -s KILL \"$gp\" 2>/dev/null || true; wait \"$gp\" 2>/dev/null || true; exit 9; }; "
+                                  "mv \"$s\" \"$d/owned-renamed\"; "
+                                  "case \"$kind\" in "
+                                  "  dir0700) mkdir -m 0700 \"$s\" ;; "
+                                  "  dir0000) mkdir -m 0000 \"$s\" ;; "
+                                  "  file)    printf 'FOREIGN' > \"$s\" ;; "
+                                  "  symlink) mkdir -m 0700 \"$d/foreign-target\"; ln -s foreign-target \"$s\" ;; "
+                                  "esac; "
+                                  "fino=$(stat -c %i -- \"$s\"); "
+                                  "wait \"$gp\"; "
+                                  "grep -q 'STAGEERR staging file identity mismatch' \"$d/out.txt\" || { echo 'BAD_OUT:' \"$(cat \"$d/out.txt\")\" >&2; exit 10; }; "
+                                  "[ -L \"$s\" ] || [ -e \"$s\" ] || { echo 'FOREIGN_DELETED' >&2; exit 11; }; "
+                                  "afino=$(stat -c %i -- \"$s\"); "
+                                  "[ \"$fino\" = \"$afino\" ] || { echo 'FOREIGN_INO_CHANGED' >&2; exit 12; }; "
+                                  "if [ \"$kind\" = \"symlink\" ]; then [ -d \"$d/foreign-target\" ] || { echo 'TARGET_DELETED' >&2; exit 13; }; fi; "
+                                  "if [ \"$kind\" = \"file\" ]; then [ \"$(cat \"$s\")\" = \"FOREIGN\" ] || { echo 'FILE_MODIFIED' >&2; exit 14; }; fi; "
+                                  "[ \"$(cat \"$d/old.json\")\" = \"old\" ] || exit 15"))
+                           (r (invoke (list "bash" "-c" sw-drv "bash" sw-d st-name kind (ctx-bench-exe c) extra-inj sw-in))))
+                      (sh/exec-cmd (list "chmod" "-R" "u+rwx" "--" sw-d) "")
+                      (tool! (list "rm" "-rf" "--" sw-d))
+                      (require (fx= (at r 0) 0) (cat "guard swap " lbl " failed rc=" (str (at r 0)) " err=" (at r 2)))))))
+            (run-guard-swap "dir0700" "" "dir0700")
+            (run-guard-swap "dir0000" "" "dir0000")
+            (run-guard-swap "file" "" "file")
+            (run-guard-swap "symlink" "" "symlink")
+            (run-guard-swap "dir0000" "inject=fstat:error=EIO" "dir0000_fstat_eio"))
+          ;; (d3) preflight-out swap tests: foreign empty dir, foreign file, foreign symlink preserved
+          (let ((run-pf-swap
+                  (lambda ((kind str) (lbl str)) -> bool
+                    (let* ((sw-d (cat (ctx-dir c) "/sw_pf_" lbl))
+                           (_mk (tool! (list "mkdir" "-p" "--" sw-d)))
+                           (_wo (write-file (cat sw-d "/old.json") "old"))
+                           (pf-drv
+                             (cat "set -eu; d=$1; kind=$2; exe=$3; cd \"$d\"; "
+                                  "strace -qq -o \"$d/base.tr\" -e trace=openat -- \"$exe\" --probe-preflight \"$d/old.json\" >/dev/null 2>&1; "
+                                  "idx=$(grep -n '^openat(' \"$d/base.tr\" | grep -F '.bench_radix_preflight.' | head -n1 | cut -d: -f1); "
+                                  "[ -n \"$idx\" ] || { echo 'NO_PF_OPEN_IDX' >&2; exit 8; }; "
+                                  "strace --quiet=all -o /dev/null -e \"inject=openat:delay_exit=1000000:when=$idx\" -- "
+                                  "\"$exe\" --probe-preflight \"$d/old.json\" >\"$d/out.txt\" 2>\"$d/err.txt\" & pp=$!; "
+                                  "q=\"\"; i=0; "
+                                  "while [ \"$i\" -lt 400 ]; do "
+                                  "  for f in \"$d\"/.bench_radix_preflight.*; do [ -f \"$f\" ] && { q=$f; break 2; }; done; "
+                                  "  sleep 0.005; i=$((i+1)); "
+                                  "done; "
+                                  "[ -n \"$q\" ] || { kill -s KILL \"$pp\" 2>/dev/null || true; wait \"$pp\" 2>/dev/null || true; exit 9; }; "
+                                  "mv \"$q\" \"$d/owned-renamed\"; "
+                                  "case \"$kind\" in "
+                                  "  dir0000) mkdir -m 0000 \"$q\" ;; "
+                                  "  file)    printf 'FOREIGN' > \"$q\" ;; "
+                                  "  symlink) mkdir -m 0700 \"$d/foreign-target\"; ln -s foreign-target \"$q\" ;; "
+                                  "esac; "
+                                  "fino=$(stat -c %i -- \"$q\"); "
+                                  "rc=0; wait \"$pp\" || rc=$?; "
+                                  "[ \"$rc\" -eq 1 ] || { echo \"BAD_RC=$rc\" >&2; exit 10; }; "
+                                  "[ -L \"$q\" ] || [ -e \"$q\" ] || { echo 'FOREIGN_DELETED' >&2; exit 11; }; "
+                                  "[ \"$(stat -c %i -- \"$q\")\" = \"$fino\" ] || { echo 'FOREIGN_INO_CHANGED' >&2; exit 12; }; "
+                                  "if [ \"$kind\" = \"symlink\" ]; then [ -d \"$d/foreign-target\" ] || exit 13; fi; "
+                                  "[ \"$(cat \"$d/old.json\")\" = \"old\" ] || exit 14"))
+                           (r (invoke (list "bash" "-c" pf-drv "bash" sw-d kind self-exe))))
+                      (sh/exec-cmd (list "chmod" "-R" "u+rwx" "--" sw-d) "")
+                      (tool! (list "rm" "-rf" "--" sw-d))
+                      (require (fx= (at r 0) 0) (cat "preflight swap " lbl " failed rc=" (str (at r 0)) " err=" (at r 2)))))))
+            (run-pf-swap "dir0000" "dir0000")
+            (run-pf-swap "file" "file")
+            (run-pf-swap "symlink" "symlink"))
+          ;; (d4) publish-atomic 2nd-open EACCES fallback: own file removed, foreign dir/file/symlink preserved
+          (let ((run-pub-fb
+                  (lambda ((kind str) (lbl str)) -> bool
+                    (let* ((sw-d (cat (ctx-dir c) "/sw_pub_" lbl))
+                           (_mk (tool! (list "mkdir" "-p" "--" sw-d)))
+                           (_wo (write-file (cat sw-d "/old.json") "old"))
+                           (pub-drv
+                             (cat "set -eu; d=$1; kind=$2; exe=$3; cd \"$d\"; "
+                                  "strace -qq -o \"$d/base.tr\" -e trace=openat -- \"$exe\" --probe-publish old.json >/dev/null 2>&1; "
+                                  "printf 'old' > \"$d/old.json\"; "
+                                  "idx=$(grep '^openat(' \"$d/base.tr\" | nl -ba | grep -F '.bench_radix_multiturn.' | sed -n '2p' | awk '{print $1}'); "
+                                  "[ -n \"$idx\" ] || { echo 'NO_PUB_OPEN2_IDX' >&2; exit 8; }; "
+                                  "strace --quiet=all -o /dev/null -e \"inject=openat:error=EACCES:delay_enter=1000000:when=$idx\" -- "
+                                  "\"$exe\" --probe-publish old.json >\"$d/out.txt\" 2>\"$d/err.txt\" & pp=$!; "
+                                  "q=\"\"; i=0; "
+                                  "while [ \"$i\" -lt 400 ]; do "
+                                  "  for f in \"$d\"/.bench_radix_multiturn.*; do [ -f \"$f\" ] && { q=$f; break 2; }; done; "
+                                  "  sleep 0.005; i=$((i+1)); "
+                                  "done; "
+                                  "[ -n \"$q\" ] || { kill -s KILL \"$pp\" 2>/dev/null || true; wait \"$pp\" 2>/dev/null || true; exit 9; }; "
+                                  "fino=\"\"; "
+                                  "if [ \"$kind\" != \"own\" ]; then "
+                                  "  sleep 0.08; mv \"$q\" \"$d/owned-renamed\"; "
+                                  "  case \"$kind\" in "
+                                  "    dir)     mkdir -m 0700 \"$q\" ;; "
+                                  "    file)    printf 'FOREIGN' > \"$q\" ;; "
+                                  "    symlink) mkdir -m 0700 \"$d/foreign-target\"; ln -s foreign-target \"$q\" ;; "
+                                  "  esac; "
+                                  "  fino=$(stat -c %i -- \"$q\"); "
+                                  "fi; "
+                                  "rc=0; wait \"$pp\" || rc=$?; "
+                                  "[ \"$rc\" -eq 1 ] || { echo \"BAD_RC=$rc\" >&2; exit 10; }; "
+                                  "if [ \"$kind\" = \"own\" ]; then "
+                                  "  [ ! -e \"$q\" ] && [ ! -L \"$q\" ] || { echo 'OWN_LEAKED' >&2; exit 11; }; "
+                                  "else "
+                                  "  [ -L \"$q\" ] || [ -e \"$q\" ] || { echo 'FOREIGN_DELETED' >&2; exit 12; }; "
+                                  "  [ \"$(stat -c %i -- \"$q\")\" = \"$fino\" ] || { echo 'FOREIGN_INO_CHANGED' >&2; exit 13; }; "
+                                  "  if [ \"$kind\" = \"symlink\" ]; then [ -d \"$d/foreign-target\" ] || exit 14; fi; "
+                                  "fi; "
+                                  "[ \"$(cat \"$d/old.json\")\" = \"old\" ] || exit 15"))
+                           (r (invoke (list "bash" "-c" pub-drv "bash" sw-d kind self-exe))))
+                      (sh/exec-cmd (list "chmod" "-R" "u+rwx" "--" sw-d) "")
+                      (tool! (list "rm" "-rf" "--" sw-d))
+                      (require (fx= (at r 0) 0) (cat "publish open-fallback " lbl " failed rc=" (str (at r 0)) " err=" (at r 2)))))))
+            (run-pub-fb "own" "own")
+            (run-pub-fb "dir" "dir")
+            (run-pub-fb "file" "file")
+            (run-pub-fb "symlink" "symlink")))
+        t)
+      t)))
+
+;; Verify symlinks/FIFOs/dirs, RLIMIT_FSIZE, strace fault injection, hard-link sub, and unshare -r -m /proc.
+(def- check-atomic-out ((c Ctx) (sample-len i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((out-dir (cat (ctx-dir c) "/out_probe"))
+         (old-path (cat out-dir "/old.json"))
+         (sent (cat (ctx-dir c) "/preflight_sentinel"))
+         (sent-sh (cat (ctx-dir c) "/preflight_srv.sh"))
+         (_ws (write-script! sent-sh (cat "#!/bin/sh\necho ran > " sent "\nexit 1\n"))))
+    (tool! (list "mkdir" "-p" out-dir))
+    (check-atomic-out-modes c out-dir old-path sent sent-sh)
+    (check-post-create-safety c out-dir old-path sent sent-sh)
+    ;; (f) Symlinks, FIFO, directory, and symlinked ancestor directory refused BEFORE spawning server
+    (let ((check-special
+            (lambda ((mk StrList) (lbl str)) -> bool
+              (let ((sp (cat (ctx-dir c) "/special_out.json")))
+                (tool! (append mk (list sp)))
+                (let* ((before (sys-lstat sp))
+                       (ps (pick-port c))
+                       (rs (invoke (list (ctx-bench-exe c) "--engine" "Sp" "--model-dir" (ctx-model-dir c)
+                                         "--port" (str ps) "--launch-cmd" sent-sh "--out" sp))))
+                  (require (fx= (at rs 0) 1) (cat lbl " expected rc=1, got " (str (at rs 0))))
+                  (require (equal (sys-lstat sp) before) (cat lbl " modified special file"))
+                  (require (null (sys-lstat sent)) (cat lbl " spawned server before preflight!")))
+                (tool! (list "rm" "-rf" "--" sp))))))
+      (check-special (list "ln" "-s" old-path) "leaf symlink to regular")
+      (check-special (list "ln" "-s" (cat (ctx-dir c) "/nowhere_target")) "dangling symlink")
+      (require (null (sys-lstat (cat (ctx-dir c) "/nowhere_target"))) "dangling symlink target created")
+      (check-special (list "mkfifo") "fifo as out")
+      (check-special (list "mkdir") "dir as out"))
+    ;; Ancestor directory symlink refused BEFORE spawning server
+    (let ((real-d (cat (ctx-dir c) "/real_anc"))
+          (link-d (cat (ctx-dir c) "/link_anc")))
+      (tool! (list "mkdir" real-d))
+      (tool! (list "ln" "-s" real-d link-d))
+      (let* ((pl (pick-port c))
+             (rl (invoke (list (ctx-bench-exe c) "--engine" "Anc" "--model-dir" (ctx-model-dir c)
+                               "--port" (str pl) "--launch-cmd" sent-sh "--out" (cat link-d "/no.json")))))
+        (require (fx= (at rl 0) 1) "symlinked ancestor dir must fail")
+        (require (dir-holds-p real-d nil) "file created through symlinked ancestor dir")
+        (require (null (sys-lstat sent)) "symlinked ancestor dir spawned server!"))
+      (tool! (list "rm" "-rf" "--" link-d real-d)))
+    ;; (g) RLIMIT_FSIZE preflight on --out (0, len/2, > INT64_MAX)
+    (let ((lim-pfx (lambda ((sz str)) -> StrList (list "env" "--default-signal=XFSZ" "prlimit" (cat "--fsize=" sz ":") "--"))))
+      (check-keeps-old c (lim-pfx "0") out-dir old-path "fsize=0")
+      (check-keeps-old c (lim-pfx (str (fx/ sample-len 2))) out-dir old-path "fsize<len")
+      (check-keeps-old c (lim-pfx "9223372036854775808") out-dir old-path "fsize>INT64_MAX"))
+    ;; (h) strace fault injection probes (preflighted per AGENTS.md:22!)
+    (let ((sk1 (if (not (ctx-has-strace c))
+                 (progn (print "[SKIP] atomic_out strace fault probes: strace not found or blocked") 1)
+                 (progn
+                   (check-keeps-old c (traced-prefix nil "pwrite64:retval=0") out-dir old-path "pwrite64:retval=0")
+                   ;; Sol M1: spoofed full zero-byte write (pwrite64 returns large count without writing),
+                   ;; partial spoofed write (leaves NUL hole -> content mismatch), and pread64 EIO MUST fail
+                   ;; closed (rc=1), leave zero staging dirs, and preserve previous --out byte-for-byte!
+                   (check-keeps-old c (traced-self-prefix nil "pwrite64:retval=100000:when=1") out-dir old-path "pwrite64 spoofed full write (0 bytes)")
+                   (check-keeps-old c (traced-self-prefix nil "pwrite64:retval=64:when=1") out-dir old-path "pwrite64 partial spoof (readback mismatch)")
+                   (check-keeps-old c (traced-self-prefix nil "pread64:error=EIO") out-dir old-path "pread64:EIO")
+                   ;; Multi-chunk bounded fd-pread (> 64 KiB payload) hitting EIO on 2nd 64 KiB chunk!
+                   (let* ((p-mc (pick-port c))
+                          (big-eng (repeat-byte 77 80000 (strbuf-new 80000)))
+                          (lcmd-mc (cat (ctx-mock-exe c) " --port " (str p-mc) " --mode normal"))
+                          (r-mc (invoke (append (traced-self-prefix nil "pread64:error=EIO:when=2")
+                                                (list (ctx-bench-exe c) "--engine" big-eng "--model-dir" (ctx-model-dir c)
+                                                      "--port" (str p-mc) "--launch-cmd" lcmd-mc "--out" old-path
+                                                      "--ready-timeout" "15" "--request-timeout-ms" "15000")))))
+                     (require (fx= (at r-mc 0) 1) (cat "2nd-chunk pread64:EIO expected rc=1, got " (str (at r-mc 0))))
+                     (require (equal (read-file old-path) "old") "2nd-chunk pread64:EIO modified old.json")
+                     (require (dir-holds-p out-dir (list "old.json")) "2nd-chunk pread64:EIO left staging dir"))
+                   (check-keeps-old c (traced-prefix nil "renameat2:error=EACCES") out-dir old-path "renameat2:EACCES")
+                   (check-keeps-old c (traced-prefix (list "/proc/self/limits") "%file:error=ENOENT") out-dir old-path "hidden /proc/self/limits")
+                   ;; Sol R4 M1 / Opus R4 L2: direct SIGKILL & SIGHUP right after guard-owned staged file
+                   ;; creation (0-byte file, before first pwrite64!) -> 0 leftover staged files, 0 orphan
+                   ;; procs, previous --out byte- & inode-identical!
+                   (check-guard-stage-create-signal c out-dir old-path "KILL" 137)
+                   (check-guard-stage-create-signal c out-dir old-path "HUP" 129)
+                   ;; Sol M2: direct SIGKILL & SIGHUP mid-publication during paused staged write ->
+                   ;; 0 leftover .bench_radix_multiturn.* files, 0 orphan procs, previous --out intact!
+                   (check-guard-publish-signal c out-dir old-path "KILL" 137)
+                   (check-guard-publish-signal c out-dir old-path "HUP" 129)
+                   ;; Opus R4 L3 + Sol R6 M1: verify fs/create-staged-file! and fs/cleanup-staged-file!
+                   ;; refuse ALL identity mismatches (parent-dev, parent-ino, stage-dev, stage-ino,
+                   ;; directory at stage name, symlink at stage name) and remove ONLY verified regular
+                   ;; staged file (even mode 0000!) without touching committed old.json.
+                   (let* ((st-name ".bench_radix_multiturn.00112233445566778899aabb")
+                          (st-path (cat out-dir "/" st-name))
+                          (mk-bad-name ".bench_radix_multiturn.112233445566778899aabbcc")
+                          (mk-bad-path (cat out-dir "/" mk-bad-name))
+                          (sym-name ".bench_radix_multiturn.2233445566778899aabbccdd")
+                          (sym-path (cat out-dir "/" sym-name))
+                          (dir-name ".bench_radix_multiturn.33445566778899aabbccddee")
+                          (dir-path (cat out-dir "/" dir-name))
+                          (real-target (cat (ctx-dir c) "/unrelated_stage_target")))
+                     (write-file st-path "")
+                     (tool! (list "chmod" "0000" "--" st-path))
+                     (tool! (list "mkdir" "-m" "0700" "--" dir-path real-target))
+                     (tool! (list "ln" "-s" real-target sym-path))
+                     (let* ((pst (fd-fstatat -100 out-dir 1))
+                            (sst (fd-fstatat -100 st-path 1))
+                            (dst (fd-fstatat -100 dir-path 1))
+                            (tst (fd-fstatat -100 real-target 1)))
+                       (require (and (vecp pst) (vecp sst) (vecp dst) (vecp tst)) "stat staging probe entries")
+                       ;; create-staged-file! rejects mismatched parent-dev and parent-ino
+                       (match (fs/create-staged-file! (core/make-guardmkstage (+ (at pst 0) 1) (at pst 1) mk-bad-name out-dir))
+                         ((res/Ok _g) (require nil "create-staged-file! accepted mismatched parent-dev"))
+                         ((res/Err _e) t))
+                       (match (fs/create-staged-file! (core/make-guardmkstage (at pst 0) (+ (at pst 1) 1) mk-bad-name out-dir))
+                         ((res/Ok _g) (require nil "create-staged-file! accepted mismatched parent-ino"))
+                         ((res/Err _e) t))
+                       (require (null (sys-lstat mk-bad-path)) "mismatched create-staged-file! created a file")
+                       ;; cleanup-staged-file! rejects mismatched parent-dev, parent-ino, stage-dev, stage-ino, dir, and symlink
+                       (require (not (fs/cleanup-staged-file!
+                                       (core/make-guardstage (+ (at pst 0) 1) (at pst 1) (at sst 0) (at sst 1) st-name out-dir)))
+                                "cleanup-staged-file! must refuse mismatched parent device")
+                       (require (not (null (sys-lstat st-path))) "mismatched parent-dev cleanup removed file")
+                       (require (not (fs/cleanup-staged-file!
+                                       (core/make-guardstage (at pst 0) (+ (at pst 1) 1) (at sst 0) (at sst 1) st-name out-dir)))
+                                "cleanup-staged-file! must refuse mismatched parent inode")
+                       (require (not (null (sys-lstat st-path))) "mismatched parent-ino cleanup removed file")
+                       (require (not (fs/cleanup-staged-file!
+                                       (core/make-guardstage (at pst 0) (at pst 1) (+ (at sst 0) 1) (at sst 1) st-name out-dir)))
+                                "cleanup-staged-file! must refuse mismatched stage device")
+                       (require (not (null (sys-lstat st-path))) "mismatched stage-dev cleanup removed file")
+                       (require (not (fs/cleanup-staged-file!
+                                       (core/make-guardstage (at pst 0) (at pst 1) (at sst 0) (+ (at sst 1) 1) st-name out-dir)))
+                                "cleanup-staged-file! must refuse mismatched stage inode")
+                       (require (not (null (sys-lstat st-path))) "mismatched stage-ino cleanup removed file")
+                       (require (not (fs/cleanup-staged-file!
+                                       (core/make-guardstage (at pst 0) (at pst 1) (at dst 0) (at dst 1) dir-name out-dir)))
+                                "cleanup-staged-file! must refuse directory at stage name")
+                       (require (not (null (sys-lstat dir-path))) "cleanup-staged-file! removed foreign directory")
+                       (require (not (fs/cleanup-staged-file!
+                                       (core/make-guardstage (at pst 0) (at pst 1) (at tst 0) (at tst 1) sym-name out-dir)))
+                                "cleanup-staged-file! must refuse symlink at stage name")
+                       (require (and (not (null (sys-lstat sym-path))) (not (null (sys-lstat real-target))))
+                                "symlink cleanup touched symlink or unrelated target dir")
+                       (tool! (list "rm" "-rf" "--" dir-path sym-path real-target))
+                       (require (fs/cleanup-staged-file!
+                                  (core/make-guardstage (at pst 0) (at pst 1) (at sst 0) (at sst 1) st-name out-dir))
+                                "cleanup-staged-file! must remove verified mode-0000 staged file")
+                       (require (null (sys-lstat st-path)) "verified staged file not removed")
+                       (require (equal (read-file old-path) "old") "cleanup-staged-file! modified committed old.json")))
+                   ;; Hard-link substitution of staged file (live delayed-fsync loop + deterministic early-stage):
+                   (let ((foreign (cat (ctx-dir c) "/foreign_hl"))
+                         (hl-swap (cat (ctx-dir c) "/foreign_hl_swap")))
+                     (write-file foreign "FOREIGN_CONTENT")
+                     (let ((old-st0 (fd-fstatat -100 old-path 1))
+                           (for-st0 (fd-fstatat -100 foreign 1)))
+                       (if (or (not (vecp old-st0)) (not (vecp for-st0)))
+                         (require nil "hard-link sub initial stat failed")
+                         (let* ((old-dev (at old-st0 0))
+                                (old-ino (at old-st0 1))
+                                (for-dev (at for-st0 0))
+                                (for-ino (at for-st0 1))
+                                (port-sub (pick-port c))
+                                (sub-sh (cat "d=$1; f=$2; sw=$3; shift 3; "
+                                             "(while :; do for t in \"$d\"/.bench_radix_multiturn.*; do "
+                                             "if test -f \"$t\"; then ln \"$f\" \"$sw\" && mv -f \"$sw\" \"$t\"; exit 0; fi; done; done) </dev/null >/dev/null 2>&1 & "
+                                             "p=$!; rc=0; \"$@\" || rc=$?; kill \"$p\" 2>/dev/null || true; wait \"$p\" 2>/dev/null || true; exit \"$rc\""))
+                                (r-sub (invoke (append (list "bash" "-c" sub-sh "bash" out-dir foreign hl-swap)
+                                                       (append (traced-prefix nil "fsync:delay_exit=600000")
+                                                               (cons (ctx-bench-exe c) (bench-args c port-sub "normal" old-path "")))))))
+                           (require (fx= (at r-sub 0) 1) (cat "hard-link sub expected rc=1, got " (str (at r-sub 0)) " err=" (at r-sub 2)))
+                           (let ((err-txt (at r-sub 2)))
+                             (require (or (fx>= (string-find err-txt "temporary file was replaced" 0) 0)
+                                          (fx>= (string-find err-txt "staging file identity mismatch" 0) 0))
+                                      (cat "hard-link sub wrong error: " err-txt)))
+                           (let ((old-st1 (fd-fstatat -100 old-path 1))
+                                 (for-st1 (fd-fstatat -100 foreign 1)))
+                             (require (and (vecp old-st1) (= old-dev (at old-st1 0)) (= old-ino (at old-st1 1)))
+                                      "hard-link sub changed old.json inode")
+                             (require (equal (read-file old-path) "old") "hard-link sub overwrote old.json")
+                             (require (and (vecp for-st1) (= for-dev (at for-st1 0)) (= for-ino (at for-st1 1)))
+                                      "hard-link sub changed foreign target inode")
+                             (require (equal (read-file foreign) "FOREIGN_CONTENT") "hard-link sub modified foreign target"))
+                           (let ((entries (sys-readdir-result out-dir)))
+                             (if (or (fixnump entries) (not (fx= (len entries) 2)))
+                               (require nil "foreign substituted staged file wrongly removed")
+                               (let* ((st-ent (if (equal (car entries) "old.json") (nth 1 entries) (car entries)))
+                                      (st-path (cat out-dir "/" st-ent))
+                                      (sub-st (fd-fstatat -100 st-path 1)))
+                                 (require (and (vecp sub-st) (= for-dev (at sub-st 0)) (= for-ino (at sub-st 1)))
+                                          "substituted stage entry inode mismatch")
+                                 (require (equal (read-file st-path) "FOREIGN_CONTENT")
+                                          "substituted stage entry bytes modified")))))))
+                     (sh/exec-cmd (list "sh" "-c" "rm -f -- \"$1\"/.bench_radix_multiturn.*" "sh" out-dir) "")
+                     (tool! (list "rm" "-rf" "--" foreign hl-swap)))
+                   ;; Deterministic early-stage hard-link replacement: pauses immediately after staging openat,
+                   ;; replaces stage with a hard link to a foreign file, and verifies exact
+                   ;; "staging file identity mismatch" while preserving both old.json and the foreign file.
+                   (let* ((hl-d (cat (ctx-dir c) "/hl_early_sub"))
+                          (_mk (tool! (list "mkdir" "-p" "--" hl-d)))
+                          (_wo (write-file (cat hl-d "/old.json") "old"))
+                          (_wf (write-file (cat hl-d "/foreign") "FOREIGN_CONTENT"))
+                          (self-exe (cat "/proc/" (str (fs/self-pid)) "/exe"))
+                          (hl-drv
+                            (cat "set -eu; d=$1; exe=$2; cd \"$d\"; "
+                                 "strace -qq -o \"$d/base.tr\" -e trace=openat -- \"$exe\" --probe-publish old.json >/dev/null 2>&1; "
+                                 "printf 'old' > \"$d/old.json\"; "
+                                 "old_id=$(stat -c '%d:%i' -- \"$d/old.json\"); "
+                                 "for_id=$(stat -c '%d:%i' -- \"$d/foreign\"); "
+                                 "idx=$(grep '^openat(' \"$d/base.tr\" | nl -ba | grep -F '.bench_radix_multiturn.' | head -n1 | awk '{print $1}'); "
+                                 "[ -n \"$idx\" ] || { echo 'NO_HL_OPEN1_IDX' >&2; exit 8; }; "
+                                 "strace --quiet=all -o /dev/null -e \"inject=openat:delay_exit=1000000:when=$idx\" -- "
+                                 "\"$exe\" --probe-publish old.json >\"$d/out.txt\" 2>\"$d/err.txt\" & pp=$!; "
+                                 "q=\"\"; i=0; "
+                                 "while [ \"$i\" -lt 400 ]; do "
+                                 "  for f in \"$d\"/.bench_radix_multiturn.*; do [ -f \"$f\" ] && { q=$f; break 2; }; done; "
+                                 "  sleep 0.005; i=$((i+1)); "
+                                 "done; "
+                                 "[ -n \"$q\" ] || { kill -s KILL \"$pp\" 2>/dev/null || true; wait \"$pp\" 2>/dev/null || true; exit 9; }; "
+                                 "mv \"$q\" \"$d/owned-renamed\"; "
+                                 "ln \"$d/foreign\" \"$q\"; "
+                                 "rc=0; wait \"$pp\" || rc=$?; "
+                                 "[ \"$rc\" -eq 1 ] || { echo \"BAD_RC=$rc\" >&2; exit 10; }; "
+                                 "grep -Fq 'staging file identity mismatch' \"$d/err.txt\" || { echo 'BAD_ERR:' \"$(cat \"$d/err.txt\")\" >&2; exit 11; }; "
+                                 "[ \"$(stat -c '%d:%i' -- \"$d/old.json\")\" = \"$old_id\" ] || { echo 'OLD_ID_CHANGED' >&2; exit 12; }; "
+                                 "[ \"$(cat \"$d/old.json\")\" = \"old\" ] || { echo 'OLD_MODIFIED' >&2; exit 13; }; "
+                                 "[ -f \"$q\" ] && [ ! -L \"$q\" ] || { echo 'FOREIGN_STAGE_MISSING' >&2; exit 14; }; "
+                                 "[ \"$(stat -c '%d:%i' -- \"$q\")\" = \"$for_id\" ] || { echo 'STAGE_ID_CHANGED' >&2; exit 15; }; "
+                                 "[ \"$(cat \"$q\")\" = \"FOREIGN_CONTENT\" ] || { echo 'STAGE_MODIFIED' >&2; exit 16; }; "
+                                 "[ \"$(stat -c '%d:%i' -- \"$d/foreign\")\" = \"$for_id\" ] || { echo 'FOREIGN_ID_CHANGED' >&2; exit 17; }; "
+                                 "[ \"$(cat \"$d/foreign\")\" = \"FOREIGN_CONTENT\" ] || { echo 'FOREIGN_MODIFIED' >&2; exit 18; }"))
+                          (r-hl (invoke (list "bash" "-c" hl-drv "bash" hl-d self-exe))))
+                     (tool! (list "rm" "-rf" "--" hl-d))
+                     (require (fx= (at r-hl 0) 0)
+                              (cat "early-stage hard-link sub failed rc=" (str (at r-hl 0)) " err=" (at r-hl 2))))
+                   ;; Opus L2: ancestor fsync:error=EIO MUST fail closed (rc=1) and NOT create deeper dirs/output!
+                   (let* ((anc-eio-dir (cat out-dir "/anc_eio"))
+                          (anc-eio-sub (cat anc-eio-dir "/sub"))
+                          (anc-eio-out (cat anc-eio-sub "/dur.json"))
+                          (p-aeio (pick-port c))
+                          (r-aeio (invoke (append (traced-prefix (list out-dir) "fsync:error=EIO")
+                                                  (cons (ctx-bench-exe c) (bench-args c p-aeio "normal" anc-eio-out ""))))))
+                     (require (fx= (at r-aeio 0) 1)
+                              (cat "ancestor fsync:EIO expected rc=1, got " (str (at r-aeio 0)) " err=" (at r-aeio 2)))
+                     (require (null (sys-lstat anc-eio-sub)) "ancestor fsync:EIO proceeded to create deeper child dir!")
+                     (require (null (sys-lstat anc-eio-out)) "ancestor fsync:EIO published output!")
+                     (tool! (list "rm" "-rf" "--" anc-eio-dir)))
+                   ;; Verify newly created ancestor directories along --out fsync their parent dir right after mkdirat!
+                   (let* ((trace-f (cat (ctx-dir c) "/anc_fsync.strace"))
+                          (anc-out (cat out-dir "/anc1/anc2/dur.json"))
+                          (p-anc (pick-port c))
+                          (r-anc (invoke (append (list "strace" "-f" "-y" "-e" "trace=mkdirat,fsync" "-o" trace-f)
+                                                 (cons (ctx-bench-exe c) (bench-args c p-anc "normal" anc-out ""))))))
+                     (require (fx= (at r-anc 0) 0) (cat "ancestor fsync strace run failed: " (at r-anc 2)))
+                     (require (eq (car (j/decode (read-file anc-out))) 'ok) "ancestor fsync output valid JSON")
+                     (let ((tr-txt (read-file trace-f)))
+                       (require (trace-has-fsync-p tr-txt out-dir)
+                                "strace missing fsync on root parent dir after mkdirat anc1")
+                       (require (trace-has-fsync-p tr-txt (cat out-dir "/anc1"))
+                                "strace missing fsync on anc1 dir after mkdirat anc2")
+                       (require (trace-has-fsync-p tr-txt (cat out-dir "/anc1/anc2"))
+                                "strace missing fsync on anc2 dir after rename"))
+                     (tool! (list "rm" "-rf" "--" (cat out-dir "/anc1") trace-f)))
+                   0)))
+          ;; (i) unshare -r -m hidden /proc probe (preflighted per AGENTS.md:22!)
+          (sk2 (if (not (ctx-has-unshare c))
+                 (progn (print "[SKIP] hidden /proc mount probe: unshare -r -m unavailable") 1)
+                 (let* ((p-up (pick-port c))
+                        (r-up (invoke (list "unshare" "-r" "-m" "bash" "-c"
+                                            "set -u; mount -t tmpfs tmpfs /proc && exec \"$@\"" "bash"
+                                            (ctx-bench-exe c) "--engine" "NoProc" "--model-dir" (ctx-model-dir c)
+                                            "--port" (str p-up) "--launch-cmd" sent-sh "--out" old-path))))
+                   (require (fx= (at r-up 0) 1) (cat "unshare hidden /proc expected rc=1, got " (str (at r-up 0))))
+                   (require (equal (read-file old-path) "old") "unshare hidden /proc modified old.json")
+                   (require (null (sys-lstat sent)) "unshare hidden /proc spawned server!")
+                   0))))
+      (tool! (list "rm" "-rf" "--" out-dir))
+      (print "[PASS] atomic --out fault probes (preflight, umask 0/077, prlimit 4096:2^63, symlinks, strace, hard-link sub, unshare /proc)")
+      (fx+ sk1 sk2))))
+
+;; ---- 10. Checked stdout/stderr + Regular-File RLIMIT_FSIZE Guard + Short-Write Loop ----
+
+(def- check-stdio-and-fsize ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((exe (ctx-bench-exe c))
+         (dir (ctx-dir c))
+         (p-full (pick-port c))
+         (p-pipe (pick-port c))
+         ;; /dev/full on --help and live benchmark
+         (r-full-h (invoke (list "bash" "-c" "set -eu; exec >/dev/full; exec \"$@\"" "bash" exe "--help")))
+         (r-full-b (invoke (append (list "bash" "-c" "set -eu; exec >/dev/full; exec \"$@\"" "bash" exe)
+                                   (bench-args c p-full "normal" (cat dir "/no_full.json") ""))))
+         ;; Broken pipe on --help and live benchmark
+         (r-pipe-h (invoke (list "bash" "-c" "set -eu; exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash" exe "--help")))
+         (r-pipe-b (invoke (append (list "bash" "-c" "set -eu; exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash" exe)
+                                   (bench-args c p-pipe "normal" (cat dir "/no_pipe.json") ""))))
+         ;; Closed stdout descriptor
+         (r-closed (invoke (list "bash" "-c" "set -eu; exec >&-; exec \"$@\"" "bash" exe "--help"))))
+    (require (fx= (at r-full-h 0) 1) (cat "/dev/full --help rc=" (str (at r-full-h 0))))
+    (require (fx= (at r-full-b 0) 1) (cat "/dev/full bench rc=" (str (at r-full-b 0))))
+    (require (fx= (at r-pipe-h 0) 1) (cat "broken pipe --help rc=" (str (at r-pipe-h 0))))
+    (require (fx= (at r-pipe-b 0) 1) (cat "broken pipe bench rc=" (str (at r-pipe-b 0))))
+    (require (fx= (at r-closed 0) 1) (cat "closed stdout --help rc=" (str (at r-closed 0))))
+    ;; Short-write / multi-write loop verification:
+    ;; (a) 256 KiB atomic publication via fs/publish-atomic
+    (let* ((big-path (cat dir "/big_atomic.txt"))
+           (big-text (repeat-byte 65 262144 (strbuf-new 262144))))
+      (match (fs/publish-atomic big-path big-text)
+        ((res/Err e) (require nil (cat "256 KiB publish-atomic failed: " e)))
+        ((res/Ok _ok) (require (equal (read-file big-path) big-text) "256 KiB publish-atomic content exact"))))
+    ;; (b) Live 80 KiB stdout line (> 64 KiB Linux pipe buffer!) through a real pipe exercises write-fd-loop short writes!
+    (let* ((p-sw (pick-port c))
+           (big-eng (repeat-byte 69 80000 (strbuf-new 80000)))
+           (sw-out (cat dir "/sw_out.json"))
+           (lcmd (cat (ctx-mock-exe c) " --port " (str p-sw) " --mode normal"))
+           (r-sw (invoke (list "bash" "-c"
+                               "set -eu; set -o pipefail; \"$@\" | wc -c" "bash"
+                               exe "--engine" big-eng "--model-dir" (ctx-model-dir c)
+                               "--port" (str p-sw) "--launch-cmd" lcmd "--out" sw-out
+                               "--ready-timeout" "15" "--request-timeout-ms" "15000"))))
+      (require (fx= (at r-sw 0) 0) (cat "80 KiB pipe short-write run failed rc=" (str (at r-sw 0)) " err=" (at r-sw 2)))
+      (require (fx> (int (trim-nl (at r-sw 1))) 320000) (cat "80 KiB pipe short-write byte count truncated: " (at r-sw 1)))
+      (require (eq (car (j/decode (read-file sw-out))) 'ok) "80 KiB pipe short-write JSON valid"))
+    ;; Redirected > under RLIMIT_FSIZE=10: must exit 1 (NEVER 153 SIGXFSZ!)
+    (let* ((f-gt (cat dir "/redir_gt.txt"))
+           (r-gt (invoke (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=10:" "--"
+                               "bash" "-c" "set -eu; exec >\"$1\"; exec \"$2\" --help" "bash" f-gt exe))))
+      (require (fx= (at r-gt 0) 1) (cat "> fsize=10 expected rc=1 (not 153), got " (str (at r-gt 0)))))
+    ;; Redirected >> (O_APPEND 02000!) on existing 20-byte file under RLIMIT_FSIZE=25
+    (let ((f-app (cat dir "/redir_app.txt")))
+      (write-file f-app "01234567890123456789")
+      (let ((r-app (invoke (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=25:" "--"
+                                 "bash" "-c" "set -eu; exec >>\"$1\"; exec \"$2\" --help" "bash" f-app exe))))
+        (require (fx= (at r-app 0) 1) (cat ">> fsize=25 expected rc=1 (not 153), got " (str (at r-app 0))))
+        (require (equal (read-file f-app) "01234567890123456789") ">> fsize=25 modified file")))
+    ;; Redirected 1<> (read-write WITHOUT O_APPEND, pos=0!) on existing 1600-byte file
+    (let* ((f-rw (cat dir "/redir_rw.txt"))
+           (pad100 "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")
+           (pad400 (cat pad100 pad100 pad100 pad100))
+           (pad1600 (cat pad400 pad400 pad400 pad400)))
+      (write-file f-rw pad1600)
+      (let ((r-rw-ok (invoke (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=1600:" "--"
+                                   "bash" "-c" "set -eu; exec 1<>\"$1\"; exec \"$2\" --help" "bash" f-rw exe))))
+        (require (fx= (at r-rw-ok 0) 0) (cat "1<> fsize=1600 expected rc=0, got " (str (at r-rw-ok 0)) " err=" (at r-rw-ok 2))))
+      (write-file f-rw pad1600)
+      (let ((r-rw-no (invoke (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=50:" "--"
+                                   "bash" "-c" "set -eu; exec 1<>\"$1\"; exec \"$2\" --help" "bash" f-rw exe))))
+        (require (fx= (at r-rw-no 0) 1) (cat "1<> fsize=50 expected rc=1 (not 153), got " (str (at r-rw-no 0))))))
+    ;; Redirected 2> under RLIMIT_FSIZE=0 on CLI error (--bogus) -> exit 2 (NEVER 153!)
+    (let* ((f-e2 (cat dir "/redir_e2.txt"))
+           (r-e2 (invoke (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=0:" "--"
+                               "bash" "-c" "set -eu; exec 2>\"$1\"; exec \"$2\" --bogus" "bash" f-e2 exe))))
+      (require (fx= (at r-e2 0) 2) (cat "2> fsize=0 --bogus expected rc=2 (not 153), got " (str (at r-e2 0)))))
+    ;; Redirected BOTH 1> AND 2> under RLIMIT_FSIZE=0 on --help -> exit 1 (NEVER 153!)
+    (let* ((f-b1 (cat dir "/redir_b1.txt"))
+           (f-b2 (cat dir "/redir_b2.txt"))
+           (r-b12 (invoke (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=0:" "--"
+                                "bash" "-c" "set -eu; exec >\"$1\" 2>\"$2\"; exec \"$3\" --help" "bash" f-b1 f-b2 exe))))
+      (require (fx= (at r-b12 0) 1) (cat "1>&2> fsize=0 expected rc=1 (not 153), got " (str (at r-b12 0)))))
+    (print "[PASS] checked stdout/stderr + regular-file RLIMIT_FSIZE guard (>, >>, 1<>, 2>, /dev/full, broken pipe, 256 KiB write)")
+    t))
+
+;; ---- Entry ----
+
+(def- run-self-probe ((flag str) (arg str)) -> i64 (!io !fs !fs-ro !try)
+  (cond
+    ((equal flag "--probe-preflight")
+     (match (fs/preflight-out arg 1024)
+       ((res/Ok _ok) (print "OK") 0)
+       ((res/Err e) (print-err e) 1)))
+    ((equal flag "--probe-publish")
+     (match (fs/publish-atomic arg "new")
+       ((res/Ok _ok) (print "OK") 0)
+       ((res/Err e) (print-err e) 1)))
+    (t 2)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (fx= (len args) 2)
+             (or (equal (car args) "--probe-preflight")
+                 (equal (car args) "--probe-publish")))
+      (run-self-probe (car args) (nth 1 args))
+      (progn
+        ;; 1. Run all pure core checks in-process
+        (checks/run-all-checks)
+        (print "[PASS] pure core checks (CLI/UTF-8, HF BPE tokenizer, RFC 9110/9112 HTTP/SSE, exact binary64, 40k introselect, strict limits/fdinfo)")
+        ;; 2. Timed linear O(N) scaling tests (< 500 ms)
+        (check-linear-scaling)
+        ;; 3. Preflight optional host tools (AGENTS.md:22) and run all compiled E2E + fault probes
+        (let* ((has-strace (preflight-strace))
+               (has-unshare (preflight-unshare))
+               (has-pidns (preflight-pidns))
+               (skips
+                 (with-test-dir "bench_radix_multiturn_test" (choose-base-dir)
+                   (lambda ((dir str) (_dfd i64)) -> i64
+                     (let* ((c (compile-all dir has-strace has-unshare has-pidns))
+                            (_cli (check-cli-live c))
+                            (sample (check-e2e-normal c)))
+                       (check-e2e-protocol-modes c)
+                       (check-closed-stdio c)
+                       (check-port-and-signals c)
+                       (check-teardown-hardening c)
+                       (check-unsearchable-cwd c)
+                       (let ((sk (check-atomic-out c (len sample))))
+                         (check-stdio-and-fsize c)
+                         (if has-pidns sk (fx+ sk 1))))))))
+          (if (fx> skips 0)
+            (print (cat "ML_SERVE_BENCH_RADIX_MULTITURN_PASSED_WITH_SKIPS (" (str skips) " skipped)"))
+            (print "ML_SERVE_BENCH_RADIX_MULTITURN_ALL_PASSED (0 skips)"))
+          0)))))
