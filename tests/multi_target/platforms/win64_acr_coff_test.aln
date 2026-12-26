@@ -1380,10 +1380,39 @@
     (wac-check (equal got '(0 "LINE1_PAYLOAD\nLINE2_PAYLOAD\n" ""))
       (cat "stdout short-write serialization probe failed: " (format-sexp got)))))
 
+;; Encode and drop one message 2,000 times with the emitted Windows allocators, then count the free pages. An encoder
+;; that returns pages to a list no sender takes from adds one page per message. Covers a message that outgrows its
+;; first page and one that cannot be encoded. The exit status is 42 plus the growth, at most 100.
+(def- wah-msg-run (msg man) (!jit !io !fs !exec !try)
+  (wah-run (parse-lisp (cat "(def __acr_rt_unlink (x) !actors (error \"unlink\")) (def grow (n s) (if (< n 1) s (grow (- n 1) (cat s s))))
+    (def main () !actors (let ((g (__acr_rt_unlink " msg "))) (+ 42 (if (> g 100) 100 g))))")) man nil))
+
+;; Run both messages against one manifest whose unlink hook is the probe.
+(def- wah-msg-pages () (!jit !io !fs !exec !try)
+  (let* ((m0 (xa-acr-win-full-manifest))
+         (m1 (wac-set m0 1 (xa-append-fast (wah-drop-rt (nth 1 m0) "rt_acr_unlink" nil)
+               '((routine "rt_acr_win_free_pages" () -> (i64) (attrs noguard)
+                   (let ((n i64 0) (p i64 (load i64 (i64->ptr (sym-addr "acr_msg_head")) 0)))
+                     (while (!= p 0) (set! n (+ n 1)) (set! p (load i64 (i64->ptr p) 0)))
+                     (set! p (load i64 (i64->ptr (sym-addr "rt_msg_slab_head")) 0))
+                     (while (!= p 0) (set! n (+ n 1)) (set! p (load i64 (i64->ptr p) 0)))
+                     (ret n)))
+                 (routine "rt_acr_unlink" ((msg val)) -> (val)
+                   (let ((i i64 0) (n i64 0))
+                     (while (< i 2000)
+                       (call-void "rt_acr_msg_free" (call "rt_acr_try_wire_encode" msg 256))
+                       (set! i (+ i 1))
+                       (if (== i 100) (set! n (call "rt_acr_win_free_pages"))))
+                     (ret (i64->val (shl (- (call "rt_acr_win_free_pages") n) 3))))))) nil))
+         (m2 (wac-set m1 2 (xa-append-fast (nth 2 m1) (xa-acr-parse-sigs "rt_acr_win_free_pages::i")) nil)))
+    (wac-check (equal (wah-msg-run "(grow 13 \"x\")" m2) '(42 "" "")) "a message over one page strands its first page")
+    (wac-check (equal (wah-msg-run "(list 1 (lambda () 2))" m2) '(42 "" "")) "a message that cannot be encoded strands its page")))
+
 ;; Execute the image, not a model of it: status 98 would mean a return address left the shadow stack.
 (def- wah-behavior () (!jit !io !fs !exec !try)
   (wah-shadow)
   (wah-dio-std-serial)
+  (wah-msg-pages)
   (wah-expect (wah-prog-nested) nil 1 (wah-want-nested) "nested escapes")
   (wah-expect (wah-prog-defer) nil 1 (wah-want-defer) "cleanup order")
   (wah-expect (wah-prog-defer) t 1 (cat "11\n3214212176589\n" (wah-want-defer)) "failure hook")
