@@ -13,6 +13,7 @@
 ;;; - return NULL whenever an exception is pending.
 ;;; Usage: jni_fault <profile 0|1> [--dump]. The last line is `JNI_FAULT_OK profile=<p> paths=<n> sha256=<trace digest>`.
 
+(import jni_paths)
 (import mock_jni :as mj)
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
@@ -34,65 +35,23 @@
 (extern-c j-probe "Java_dev_alien_media_AlienMedia_nativeProbe" ((e c-ptr) (c c-ptr) (d c-ptr) (m c-ptr)) -> void)
 (extern-c j-meta "Java_dev_alien_media_AlienMedia_nativeExtractMeta" ((e c-ptr) (c c-ptr) (d c-ptr)) -> c-ptr)
 
-;; Context block: +0 function table (so the block is the JNIEnv), then the counters below, the choice stack at 256,
-;; the function table at 8192, the SDK buffers at 12288, the SDK error text at 12800, the reference table at 13312, the
-;; buffer table at 14336 and the trace at 16384.
+;; Context block: +0 function table (so the block is the JNIEnv), then the counters below and those of jni_paths.aln, the
+;; function table at 8192, the SDK buffers at 12288, the SDK error text at 12800, the reference table at 13312 and the
+;; buffer table at 14336.
 (def- o-pending () -> i64 8)
 (def- o-unchecked () -> i64 16)
-(def- o-idx () -> i64 24)
-(def- o-n () -> i64 32)
 (def- o-refs () -> i64 40)
 (def- o-live-refs () -> i64 48)
 (def- o-blocks () -> i64 56)
-(def- o-len () -> i64 72)
-(def- o-bad () -> i64 80)
 (def- o-profile () -> i64 88)
 (def- o-exact () -> i64 96)
 (def- o-data-len () -> i64 104)
 (def- o-ints-len () -> i64 112)
-(def- choice-cap () -> i64 400)
-(def- trace-cap () -> i64 65536)
 (def- two31 () -> i64 2147483648)
 ;; Java references handed out by the model start here. The three arguments below are caller-owned references.
 (def- ref-base () -> i64 4096)
 (def- arg-data () -> i64 16)
 (def- arg-ints () -> i64 32)
-
-;; Reads and writes one context counter.
-(def- g ((c int) (o i64)) -> i64 !ffi (ffi-read-i64-fx c o))
-(def- s! ((c int) (o i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 c o v) v))
-(def- add! ((c int) (o i64) (d i64)) -> i64 !ffi (s! c o (fx+ (g c o) d)))
-
-;; Appends text to the trace of the current path.
-(def- tr ((c int) (text str)) -> i64 !ffi
-  (let ((n (g c (o-len))))
-    (if (fx> (fx+ n (len text)) (trace-cap)) (error "jni_fault: trace overflow") nil)
-    (ffi-write-bytes (ffi-ptr-add c (fx+ 16384 n)) (len text) text)
-    (s! c (o-len) (fx+ n (len text)))))
-
-;; Records a broken rule in the trace and fails the path.
-(def- bad ((c int) (why str)) -> i64 !ffi
-  (progn (tr c (cat " VIOLATION[" why "]")) (add! c (o-bad) 1)))
-
-;; Takes the next choice in 0..limit-1, extending the search stack with 0 on first visit.
-(def- pick ((c int) (limit i64)) -> i64 !ffi
-  (let ((i (g c (o-idx))) (at-o (fx+ 256 (fx* 16 (g c (o-idx))))))
-    (if (fx>= i (choice-cap)) (error "jni_fault: choice stack overflow") nil)
-    (if (fx>= i (g c (o-n)))
-      (progn (s! c at-o 0) (s! c (fx+ at-o 8) limit) (s! c (o-n) (fx+ i 1)))
-      nil)
-    (s! c (o-idx) (fx+ i 1))
-    (g c at-o)))
-
-;; Advances the stack to the next unvisited path; false once every path has run.
-(def- next-path ((c int)) -> bool !ffi
-  (let ((n (g c (o-n))))
-    (if (fx<= n 0)
-      nil
-      (let* ((at-o (fx+ 256 (fx* 16 (fx- n 1)))) (v (fx+ (g c at-o) 1)))
-        (if (fx< v (g c (fx+ at-o 8)))
-          (progn (s! c at-o v) t)
-          (progn (s! c (o-n) (fx- n 1)) (next-path c)))))))
 
 ;; Checks the rules for a JNI call that is not allowed while an exception is pending or unchecked.
 (def- enter ((c int) (name str)) -> i64 !ffi
@@ -491,10 +450,7 @@
       (if (fx= (live-blocks c 0 0) 0) nil (bad c "leaked buffer"))
       (if (and (fx= (g c (o-pending)) 1) (fx= held 1)) (bad c "result returned with a pending exception") nil)
       (if (and (equal op "exif") (fx= (g c (o-pending)) 1) (not (= r 1))) (bad c "exif result with a pending exception") nil)
-      (ffi-read-str (ffi-ptr-add c 16384) (g c (o-len))))))
-
-;; Totals over all paths so far: path count, broken rules, and the running SHA-256 of every trace.
-(defstruct Tally (paths i64) (bad i64) (digest str))
+      (trace-text c))))
 
 ;; An entry point and its scalar arguments.
 (defstruct Scenario (op str) (args (vec i64)))
@@ -502,7 +458,7 @@
 ;; Runs every path of one scenario.
 (def- run-scenario ((c int) (label str) (op str) (a (vec i64)) (d int) (m int) (pend i64) (dump bool) (st Tally)) -> Tally (!ffi !io)
   (let* ((text (cat label (run-path c op a d m pend))) (nbad (g c (o-bad)))
-         (st2 (make-Tally (fx+ (Tally-paths st) 1) (fx+ (Tally-bad st) nbad) (sha256 (cat (Tally-digest st) text "\n")))))
+         (st2 (tally-add st text nbad)))
     (if (or dump (fx> nbad 0)) (print text) nil)
     (if (next-path c) (run-scenario c label op a d m pend dump st2) st2)))
 
@@ -533,19 +489,12 @@
           (make-Scenario "encode" (vec 4 2 3 1 101)) (make-Scenario "encode" (vec 4 2 3 1 -1))
           (make-Scenario "probe" (vec 0)) (make-Scenario "meta" (vec 0)))))
 
-;; Lowercase hex of the bytes of d.
-(def- hex ((d str) (i i64) (acc str)) -> str
-  (if (fx>= i (len d)) acc
-    (let ((b (byte d i)))
-      (hex d (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1))
-                            (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1)))))))
-
 ;; Entry point: exits 1 when any path breaks a rule.
 (def main () -> i64 (!io !ffi)
   (let* ((args (cdr (sys-argv)))
          (prof (if (and (pairp args) (equal (car args) "1")) 1 0))
          (dump (and (pairp args) (pairp (cdr args)) (equal (nth 1 args) "--dump")))
-         (c (c-calloc 1 (fx+ 16384 (trace-cap)))))
+         (c (c-calloc 1 (block-bytes))))
     (if (= c 0) (error "jni_fault: out of memory") nil)
     (ctx-set c)
     (install c)
@@ -553,6 +502,5 @@
     (ffi-write-bytes (ffi-ptr-add c 12800) 16 "sdk: detail")
     (let ((st (run-all c (scenarios) dump (make-Tally 0 0 ""))))
       (c-free c)
-      (print (cat (if (fx= (Tally-bad st) 0) "JNI_FAULT_OK" "JNI_FAULT_BAD") " profile=" (str prof) " paths=" (str (Tally-paths st))
-                  " sha256=" (hex (Tally-digest st) 0 "")))
+      (print (tally-line st (cat " profile=" (str prof))))
       (if (fx= (Tally-bad st) 0) 0 1))))

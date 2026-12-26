@@ -2,14 +2,14 @@
  * Sections 7.3, 7.4 and 11.2). Fills full eff_ctx, supports arbitrary ceilings & copy/map modes
  * (including 1B+ models), keeps admission enabled on physical iOS, resets interval peak where
  * supported, verifies R1 + spread + 1 MiB baseline stability, supports negative baseline-drop
- * fixtures (--drop-free-mb / --drop-discard-mb -> INCONCLUSIVE), and reports PASS/FAIL/INCONCLUSIVE. */
+ * fixtures (--drop-free-mb / --drop-discard-mb -> INCONCLUSIVE), and reports PASS/FAIL/INCONCLUSIVE.
+ * Link the hidden leaves of ampk_timing_host_s.als, which read the options and judge the run. */
 #import <Foundation/Foundation.h>
 #include <TargetConditionals.h>
-#include <errno.h>
 #include <malloc/malloc.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -28,53 +28,20 @@ typedef struct {
     uint64_t r1_spread;
     uint64_t drop_free_mb;
     uint64_t drop_discard_mb;
+    uint32_t option, seen;
 } host_cfg;
+_Static_assert(sizeof(host_cfg) == 64 && offsetof(host_cfg, ceiling) == 16 && offsetof(host_cfg, option) == 56, "host_cfg ABI");
 
-static int parse_u64(const char *s, uint64_t lo, uint64_t hi, uint64_t *out) {
-    if (!s || *s < '0' || *s > '9') return 0;
-    errno = 0;
-    char *end = NULL;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno != 0 || !end || *end != '\0' || v < lo || v > hi) return 0;
-    *out = (uint64_t)v;
-    return 1;
-}
+extern int64_t ampk_host_arg(host_cfg *, size_t, const char *, size_t);
+extern int64_t ampk_host_verdict(uint64_t *, size_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 static int parse_host_args(int argc, char **argv, host_cfg *c) {
-    memset(c, 0, sizeof(*c));
-    c->threads = 2u;
-    c->weights = AMPK_WEIGHTS_COPY;
-    c->ceiling = 4096ull * 1024ull * 1024ull;
     if (argc < 2) return -1;
-    c->path = argv[1];
+    *c = (host_cfg){.path = argv[1], .threads = 2u, .weights = AMPK_WEIGHTS_COPY, .ceiling = 4096ull * 1024ull * 1024ull};
     for (int i = 2; i < argc; i++) {
-        uint64_t v = 0u;
-        if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
-            if (!parse_u64(argv[++i], 1u, 64u, &v)) return -1;
-            c->threads = (uint32_t)v;
-        } else if (strcmp(argv[i], "--weights") == 0 && i + 1 < argc) {
-            const char *w = argv[++i];
-            if (strcmp(w, "copy") == 0) c->weights = AMPK_WEIGHTS_COPY;
-            else if (strcmp(w, "map") == 0) c->weights = AMPK_WEIGHTS_MAP;
-            else return -1;
-        } else if (strcmp(argv[i], "--ceiling") == 0 && i + 1 < argc) {
-            if (!parse_u64(argv[++i], 1u, UINT64_MAX, &v)) return -1;
-            c->ceiling = v;
-        } else if (strcmp(argv[i], "--r1") == 0 && i + 1 < argc) {
-            if (!parse_u64(argv[++i], 0u, UINT64_MAX, &c->r1_bytes)) return -1;
-        } else if (strcmp(argv[i], "--r1-spread") == 0 && i + 1 < argc) {
-            if (!parse_u64(argv[++i], 0u, UINT64_MAX, &c->r1_spread)) return -1;
-        } else if (strcmp(argv[i], "--drop-free-mb") == 0 && i + 1 < argc) {
-            if (!parse_u64(argv[++i], 0u, 1024u, &c->drop_free_mb)) return -1;
-        } else if (strcmp(argv[i], "--drop-discard-mb") == 0 && i + 1 < argc) {
-            if (!parse_u64(argv[++i], 0u, 1024u, &c->drop_discard_mb)) return -1;
-        } else if (i == 2 && parse_u64(argv[i], 1u, 64u, &v)) {
-            c->threads = (uint32_t)v;
-        } else {
-            return -1;
-        }
+        if (!ampk_host_arg(c, sizeof *c, argv[i], strlen(argv[i]))) return -1;
     }
-    return 0;
+    return c->option ? -1 : 0;
 }
 
 static int file_reader_size(void *ctx, uint64_t *out) {
@@ -101,10 +68,6 @@ static int is_physical_ios(void) {
 #else
     return 0;
 #endif
-}
-
-static uint64_t add_u64_sat(uint64_t a, uint64_t b) {
-    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
 }
 
 static int run_charged_bound(const host_cfg *c) {
@@ -201,24 +164,21 @@ static int run_charged_bound(const host_cfg *c) {
     if (drop_disc) munmap(drop_disc, dd_sz);
     (void)post_peak; (void)post_peak_ok;
 
-    uint64_t tol = add_u64_sat(c->r1_spread, 1048576ull);
-    uint64_t lhs = add_u64_sat(post_cur, tol);
-    uint64_t rhs = add_u64_sat(pre_cur, c->r1_bytes);
-    if (!mid_ok || !mid_peak_ok || !post_ok || (lhs < rhs)) {
+    uint64_t judged[2]; /* baseline tolerance, excursion */
+    int verdict = ampk_host_verdict(judged, sizeof judged, pre_cur, c->r1_bytes, c->r1_spread, mid_peak, post_cur, bi.total_bytes);
+    if (!mid_ok || !mid_peak_ok || !post_ok || verdict == 3) {
         printf("[INCONCLUSIVE] apple-charged-bound: baseline drift pre_cur=%llu r1=%llu post_cur=%llu tol=%llu\n",
                (unsigned long long)pre_cur, (unsigned long long)c->r1_bytes,
-               (unsigned long long)post_cur, (unsigned long long)tol);
+               (unsigned long long)post_cur, (unsigned long long)judged[0]);
         return 3;
     }
-    uint64_t excursion = (mid_peak > pre_cur) ? (mid_peak - pre_cur) : 0u;
-    int ok_bound = (excursion <= bi.total_bytes);
     printf("[%s] apple-charged-bound: ios_on_mac=%d metal_profile=%s eff_ctx=%u pre_cur=%llu mid_cur=%llu peak=%llu post_cur=%llu r1=%llu excursion=%llu B=%llu owned=%llu last_tok=%d\n",
-           ok_bound ? "PASS" : "FAIL", on_mac, mprof_s, eff_ctx,
+           verdict == 0 ? "PASS" : "FAIL", on_mac, mprof_s, eff_ctx,
            (unsigned long long)pre_cur, (unsigned long long)mid_cur, (unsigned long long)mid_peak,
            (unsigned long long)post_cur, (unsigned long long)c->r1_bytes,
-           (unsigned long long)excursion, (unsigned long long)bi.total_bytes,
+           (unsigned long long)judged[1], (unsigned long long)bi.total_bytes,
            (unsigned long long)bi.owned_bytes, (int)tok);
-    return ok_bound ? 0 : 1;
+    return verdict;
 }
 
 int main(int argc, char **argv) {

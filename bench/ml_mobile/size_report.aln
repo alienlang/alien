@@ -963,12 +963,19 @@
                 (cop (if (fx= (at (car fsb) 0) 0)
                        (build-fs-leaf-obj "lib/ml_mobile/jni_native.aln" "xa-mlm-jni-src" "aarch64-none"
                                           "elf64" "macos" "14.0" jni-native) (car fsb)))
+                (jni-text (cat dir "/ampk_jni_s.o"))
+                (cjt (if (fx= (at cop 0) 0)
+                       (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "-Os"
+                                          "--verify-ir" "--file" "examples/ml_mobile/android/ampk_jni_s.als"
+                                          "--out-obj" jni-text) "")
+                       cop))
+                (jni-leaves (list jni-native jni-text))
                 (wt (build-wt dir "android" "aarch64-none" ""))
-                (op-objs (append (cdr fsb) (append (runtime-int wt) (list jni-native))))
-                (sp-objs (append (cdr fsb) (append wt (list jni-native))))
-                (e10b (if (fx= (at cop 0) 0)
+                (op-objs (append (cdr fsb) (append (runtime-int wt) jni-leaves)))
+                (sp-objs (append (cdr fsb) (append wt jni-leaves)))
+                (e10b (if (fx= (at cjt 0) 0)
                         (build-e10-set-loop (e10-shipping-specs) "aarch64-none" dir "and" nil)
-                        (cons cop nil)))
+                        (cons cjt nil)))
                 (ce10 (car e10b))
                 (e10 (cdr e10b))
                 (jni-obj (cat dir "/ampk_jni.o"))

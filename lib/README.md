@@ -1396,8 +1396,9 @@ floating-point/SIMD `--allow-fp-simd` leaves), three packer I/O modules (`!fs,!f
   link the shared leaves, admission ledger and Linux `/proc` parsers into `libampk.a` as `open_native_fits.o`
   and `open_native_proc.o`),
   [`ml_mobile.jni_native`](ml_mobile/jni_native.aln) (ABA-safe handles, direct buffer checks and binary64
-  sampling validation. Link hidden `jni_native.o` with the [Android bridge](../examples/ml_mobile/android/ampk_jni.c),
-  not into `libampk.a`),
+  sampling validation. Link hidden `jni_native.o` and the bridge's
+  [diagnostics leaf](../examples/ml_mobile/android/ampk_jni_s.als) with the
+  [Android bridge](../examples/ml_mobile/android/ampk_jni.c), not into `libampk.a`),
   [`ml_mobile.metal_native`](ml_mobile/metal_native.aln) (`metal_meta_native.o`),
   [`ml_mobile_host_native`](ml_mobile_host_native.aln) (`host_e3_native.o`: pure-integer f32->f64 widening & sampling
   packing, unified hex codec, handle-table ABA, admission-ledger/options/slab-align/pool-init helpers, sysfs path
