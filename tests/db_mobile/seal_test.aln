@@ -788,7 +788,45 @@
              (_ nil))))
     (and rej-dup rej-did seg2-ok man-ok rej-lseq rej-unckpt ok-6b rej-cross-be rej-mixed rekey-unlisted-ok)))
 
-;; Run all 11 test groups; returns 0 if all pass, else 1-based failing group index.
+;; True iff be treats bad as holding no key: not live, and unequal to everything (itself included) without trapping.
+(def- no-key-p ((be sl/SealBackend) (good sl/SealKey) (bad sl/SealKey)) -> bool
+  (let ((eq-p (sl/sealbackend-ct-eq be)))
+    (and (not ((sl/sealbackend-live-p be) bad)) (not (eq-p good bad)) (not (eq-p bad good)) (not (eq-p bad bad)))))
+
+;; Backend key handles fail closed: a key of any length but 32 imports as the empty handle (so ring construction says
+;; SealBadKey), comparison is false for empty, foreign, short and wiped handles, and a stale pre-wipe Option 6B ring
+;; gets SealKeyWiped (19) instead of trapping.
+(def- g12-key-handles () -> bool
+  (let* ((be6a (skw/seal-backend-wasm))
+         (be6b (skw/seal-backend-wasm-6b))
+         (did (seq-bytes 16 32))
+         (short-p (lambda ((be sl/SealBackend) (raw str)) -> bool
+                    (let ((k ((sl/sealbackend-from-bytes be) raw)))
+                      (and (fx= (sl/sealkey-id k) 0) (not ((sl/sealbackend-live-p be) k))
+                           (fx= (err-code (sl/seal-keyring-new-from-keys be 1 did k 0 nil)) 3)))))
+         (key (lambda ((be sl/SealBackend) (start i64)) -> sl/SealKey
+                ((sl/sealbackend-from-bytes be) (seq-bytes start 32))))
+         (slot-16 (sl/make-sealkey (secret-slot-from-bytes (seq-bytes 1 16)) (lambda () -> str "")))
+         (box-16 (sl/make-sealkey 1 (lambda () -> str (seq-bytes 1 16))))
+         (good-a (key be6a 1))
+         (good-b (key be6b 1))
+         (gone (key be6b 1))
+         (_g ((sl/sealbackend-wipe! be6b) gone))
+         (cmp-p (lambda ((be sl/SealBackend)) -> bool
+                  (let ((eq-p (sl/sealbackend-ct-eq be)))
+                    (and ((sl/sealbackend-live-p be) (key be 1)) (eq-p (key be 1) (key be 1))
+                         (not (eq-p (key be 1) (key be 2)))))))
+         (stale (match (sl/seal-keyring-new be6b 1 did (seq-bytes 48 32) 0 nil) ((res/Ok r) r) ((res/Err _) (error "g12"))))
+         (_w (sl/seal-keyring-wipe! stale)))
+    (and (short-p be6a "") (short-p be6a (seq-bytes 1 31)) (short-p be6a (seq-bytes 1 33))
+         (short-p be6b "") (short-p be6b (seq-bytes 1 31)) (short-p be6b (seq-bytes 1 33))
+         (cmp-p be6a) (no-key-p be6a good-a (sl/seal-key-empty)) (no-key-p be6a good-a good-b)
+         (no-key-p be6a good-a slot-16) (no-key-p be6a good-a box-16)
+         (cmp-p be6b) (no-key-p be6b good-b (sl/seal-key-empty)) (no-key-p be6b good-b good-a)
+         (no-key-p be6b good-b slot-16) (no-key-p be6b good-b box-16) (no-key-p be6b good-b gone)
+         (fx= (err-code (sl/seal-log-header stale 2 11 (seq-bytes 33 24))) 19))))
+
+;; Run all 12 test groups; returns 0 if all pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-errors-hooks)) 1)
@@ -802,4 +840,5 @@
     ((not (g9-seg-edges-and-adms)) 9)
     ((not (g10-edge-log-salt-sync)) 10)
     ((not (g11-rekey-and-wasm6b)) 11)
+    ((not (g12-key-handles)) 12)
     (t 0)))

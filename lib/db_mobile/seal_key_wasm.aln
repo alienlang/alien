@@ -2,8 +2,18 @@
 ;;; Pure (--caps none --strict-types). Uses direct bytes-chacha20-poly1305-{seal,open}, hmac-sha256 for
 ;;; RFC 5869 HKDF-Expand-SHA256, and constant-time byte comparison with zero SecretSlot or lib/crypto bloat.
 ;;; Linear single-owner contract: callers must thread sealout-ring and replace kr with the wiped ring returned
-;;; by seal-keyring-wipe!. Web shells under Option 6A terminate the Worker on close/lock to clear Wasm linear
-;;; memory (Option 6B SecretSlot is available if in-Worker wipe is required).
+;;; by seal-keyring-wipe!.
+;;; Browser threat model. Protects: sealed files at rest in OPFS or a copied profile, against anyone without the key,
+;;; including changes to their contents. Catches manifest rollback only if the host passes a min_generation floor kept
+;;; where it cannot be rolled back together with the files.
+;;; Does not protect: against script running in the same origin, a malicious extension, or a debugger, all of which can
+;;; read Wasm linear memory or call the exports while a ring is open. The caller supplies the key, so sealing is only as
+;;; strong as where the page keeps it.
+;;; Key erasure. Option 6A never erases key bytes: after a wipe or close, copies of the input keys, PRKs and per-object
+;;; keys may remain in linear memory until later allocations overwrite them or the memory is freed. A stale Alien-level
+;;; pre-wipe ring still works; a closed C-ABI handle does not. Closing a database does not end the default shared
+;;; Worker: open with dedicatedWorker: true to end the Worker on close, or call disposeSharedWorker(). Option 6B erases
+;;; its slots and refuses stale rings, but not a key string the caller put on the GC heap.
 (module db_mobile.seal_key_wasm
   (export seal-backend-wasm seal-backend-wasm-6b)
 
@@ -13,9 +23,20 @@
   (def- wrap-key ((raw str)) -> sl/SealKey
     (sl/make-sealkey 1 (lambda () -> str raw)))
 
-  ;; Import a 32-byte key into a closure-wrapped SealKey handle.
+  ;; Import a 32-byte key into a closure-wrapped SealKey handle. Any other length (a keystore that returned short or
+  ;; empty data) yields the empty handle: derive, seal and open raise on it, and compare says not equal.
   (def- wasm-from-bytes ((raw str)) -> sl/SealKey
-    (wrap-key raw))
+    (if (fx= (len raw) 32) (wrap-key raw) (sl/seal-key-empty)))
+
+  ;; True iff k is a boxed handle holding exactly 32 key bytes. A wipe does not change this under Option 6A, so
+  ;; liveness after a wipe is tracked on SealKeyRing.wiped.
+  (def- wasm-live-p ((k sl/SealKey)) -> bool
+    (and (fx> (sl/sealkey-id k) 0) (fx= (len (funcall (sl/sealkey-box k))) 32)))
+
+  ;; Read the 32 key bytes behind k. A SecretSlot or empty handle carries an empty box; without this check HKDF would
+  ;; run under the empty HMAC key and derive every PRK from public data alone.
+  (def- key32 ((k sl/SealKey)) -> str
+    (if (wasm-live-p k) (funcall (sl/sealkey-box k)) (error "seal_key_wasm: key handle holds no 32-byte key")))
 
   ;; Compute HMAC-SHA256(prk-bytes, msg) under CT-taint verification (secret PRK, public info || 0x01).
   ;; ct-check: 0s
@@ -24,33 +45,29 @@
 
   ;; Derive a 32-byte subkey from a closure-wrapped PRK handle via RFC 5869 HKDF-Expand-SHA256.
   (def- wasm-hkdf-expand-32 ((prk sl/SealKey) (info str)) -> sl/SealKey
-    (wrap-key (wasm-hmac-ct (funcall (sl/sealkey-box prk)) (cat info (bytes-byte 1)))))
+    (wrap-key (wasm-hmac-ct (key32 prk) (cat info (bytes-byte 1)))))
 
   ;; ChaCha20-Poly1305 AEAD seal using direct runtime primitive.
   (def- wasm-aead-seal ((k sl/SealKey) (nonce str) (aad str) (pt str)) -> str
-    (bytes-chacha20-poly1305-seal (funcall (sl/sealkey-box k)) nonce aad pt))
+    (bytes-chacha20-poly1305-seal (key32 k) nonce aad pt))
 
   ;; ChaCha20-Poly1305 AEAD open using direct runtime primitive; returns nil on auth failure.
   (def- wasm-aead-open ((k sl/SealKey) (nonce str) (aad str) (ct str)) -> (? str)
-    (bytes-chacha20-poly1305-open (funcall (sl/sealkey-box k)) nonce aad ct))
+    (bytes-chacha20-poly1305-open (key32 k) nonce aad ct))
 
-  ;; Constant-time equality comparison between two closure-wrapped keys.
+  ;; Constant-time equality of two 32-byte closure-wrapped keys. A handle without a key equals nothing, not even another
+  ;; such handle, and never traps.
   (def- wasm-ct-eq ((a sl/SealKey) (b sl/SealKey)) -> bool
-    (sl/ct-bytes-eq (funcall (sl/sealkey-box a)) (funcall (sl/sealkey-box b))))
+    (and (wasm-live-p a) (wasm-live-p b) (sl/ct-bytes-eq (key32 a) (key32 b))))
 
   ;; Logical wipe marker for immutable Wasm32 closure handles (Option 6A).
   ;; Wasm32 strings are immutable, so bytes cannot be overwritten in-place; callers must treat SealKeyRing as
-  ;; linear (single-owner), replace their reference with the wiped ring returned by seal-keyring-wipe!, and
-  ;; Web shells terminate the Worker on close/lock to clear Wasm linear memory (Option 6B SecretSlot is
-  ;; available if in-Worker wipe is required).
+  ;; linear (single-owner) and replace their reference with the wiped ring returned by seal-keyring-wipe!. Use
+  ;; Option 6B, or end the Worker as described in the header, when the key bytes themselves must go.
   (def- wasm-wipe! ((k sl/SealKey)) -> bool
     (fx> (sl/sealkey-id k) 0))
 
-  ;; True iff the Wasm32 closure key handle is non-empty (liveness after wipe is tracked on SealKeyRing.wiped).
-  (def- wasm-live-p ((k sl/SealKey)) -> bool
-    (fx> (sl/sealkey-id k) 0))
-
-  ;; Construct the Wasm32 Option 6A SealBackend vtable (minimal size; Web shells terminate Worker on lock/close).
+  ;; Construct the Wasm32 Option 6A SealBackend vtable (minimal size; does not erase key bytes).
   (def seal-backend-wasm () -> sl/SealBackend
     (sl/make-sealbackend wasm-from-bytes wasm-hkdf-expand-32 wasm-aead-seal wasm-aead-open
                          wasm-ct-eq wasm-wipe! wasm-live-p))
@@ -59,12 +76,22 @@
   (def- no-box-6b () -> str "")
 
   ;; Option 6B Wasm32 SecretSlot import (explicit in-Worker deterministic zeroization without Worker teardown).
+  ;; Any length other than 32 yields the empty handle, as in the other backends.
   (def- wasm6b-from-bytes ((raw str)) -> sl/SealKey
-    (sl/make-sealkey (secret-slot-from-bytes raw) no-box-6b))
+    (if (fx= (len raw) 32) (sl/make-sealkey (secret-slot-from-bytes raw) no-box-6b) (sl/seal-key-empty)))
+
+  ;; True iff k names a live SecretSlot of exactly 32 bytes. Never traps, so a stale pre-wipe ring gets SealKeyWiped.
+  (def- wasm6b-live-p ((k sl/SealKey)) -> bool
+    (let ((id (sl/sealkey-id k)))
+      (and (secret-slot-live-p id) (fx= (secret-slot-len id) 32))))
+
+  ;; SecretSlot id behind k, refusing anything but a live 32-byte key (HKDF itself takes any slot of 1 to 96 bytes).
+  (def- slot32-6b ((k sl/SealKey)) -> i64
+    (if (wasm6b-live-p k) (sl/sealkey-id k) (error "seal_key_wasm: key handle holds no 32-byte key")))
 
   ;; Option 6B Wasm32 HKDF-Expand-SHA256 directly between SecretSlots.
   (def- wasm6b-hkdf-expand-32 ((prk sl/SealKey) (info str)) -> sl/SealKey
-    (sl/make-sealkey (secret-slot-hkdf-expand 1 (sl/sealkey-id prk) info 32) no-box-6b))
+    (sl/make-sealkey (secret-slot-hkdf-expand 1 (slot32-6b prk) info 32) no-box-6b))
 
   ;; Option 6B Wasm32 ChaCha20-Poly1305 AEAD seal directly from SecretSlot.
   (def- wasm6b-aead-seal ((k sl/SealKey) (nonce str) (aad str) (pt str)) -> str
@@ -74,18 +101,14 @@
   (def- wasm6b-aead-open ((k sl/SealKey) (nonce str) (aad str) (ct str)) -> (? str)
     (secret-slot-aead-open 3 (sl/sealkey-id k) nonce aad ct))
 
-  ;; Option 6B Wasm32 constant-time SecretSlot comparison.
+  ;; Option 6B Wasm32 constant-time comparison of two live 32-byte SecretSlot keys; false for any other handle.
   (def- wasm6b-ct-eq ((a sl/SealKey) (b sl/SealKey)) -> bool
-    (secret-slot-ct-eq (sl/sealkey-id a) (sl/sealkey-id b)))
+    (and (wasm6b-live-p a) (wasm6b-live-p b) (secret-slot-ct-eq (sl/sealkey-id a) (sl/sealkey-id b))))
 
   ;; Option 6B Wasm32 deterministic in-place key zeroization in Wasm linear memory.
   (def- wasm6b-wipe! ((k sl/SealKey)) -> bool
     (let ((id (sl/sealkey-id k)))
       (if (fx> id 0) (secret-slot-wipe! id) nil)))
-
-  ;; Option 6B Wasm32 SecretSlot liveness probe (non-zero handle; Ring.wiped prevents post-wipe probes).
-  (def- wasm6b-live-p ((k sl/SealKey)) -> bool
-    (fx> (sl/sealkey-id k) 0))
 
   ;; Construct the Wasm32 Option 6B SealBackend vtable (explicit in-Worker zeroization via SecretSlot).
   (def seal-backend-wasm-6b () -> sl/SealBackend
