@@ -21,6 +21,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `sched_yield` in a leaf. The layout header for the C twin is rendered at build time and checked against the leaf
   constants, while the twin itself stays in C because it is the rival being measured.
 - Compiler helpers used by only one module are now private, which removes unused ones from the compiler binary.
+- Fixed an [ACR](acr.md) wake-up race: a worker leaving the napper count now checks its own queues as well as its
+  peers' queues before dispatching other work. This lets it pass on a wake when remote inbox work remains queued.
 - **Faster TOML parsing:** the [TOML parser](../lib/document_mods/toml.aln) runs 1.3x faster on average across
   [14 document shapes](../bench/textfmt/toml_shapes.aln) and allocates 40% less. Nested inline
   tables gain 2.4x, runs of dotted keys 2.0x, services with sub-tables 1.4x and Cargo manifests 1.4x. Values, key order,

@@ -676,12 +676,12 @@ w act 1)))"))
                 (let ((pdl i64 (@l pdl_i 0)))
                   (if (and (> pdl 0) (or (== min_dl 0) (< pdl min_dl))) (set! min_dl pdl)))))
               ;; Heading for an unbounded sleep: register as a sleeper before leaving the probing role.
-              ;; Then acquire-read peer work, paired with producers' publication and StoreLoad barriers.
+              ;; Then acquire-read all queues, paired with producers' publication and StoreLoad barriers.
               (if (and (== short 0) (== watch 0) (!= cand 0))
                 (progn
                   (if (!= probing 0)
                     (progn (set! probing 0) (xadd i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0 -1)))
-                  (if (!= (call "rt_acr_peer_runnext_locked" w) 0) (set! watch 1))))
+                  (if (!= (call "rt_acr_peer_runnext_locked") 0) (set! watch 1))))
               ;; Bound both futex and epoll sleep when tracking a peer backlog/stalled runnext (250 us)
               ;; or probing an awake peer (2 ms).
               (if (or (!= short 0) (!= watch 0))
@@ -803,13 +803,13 @@ w act 1)))"))
             ,(xa-acr-rt-sched-worker-spin)
             ,(xa-acr-rt-sched-worker-idle)
             ;; Dispatching from idle can consume a rescue wake without probing (e.g. a ready timer or I/O).
-            ;; Like the last napper, pass on the wake if peer work remains and nobody will recheck it.
+            ;; Like the last napper, pass on the wake if work remains, even on our own queues.
             (if (or (== ran 0) (!= probing 0))
               (let* ((np ptr (i64->ptr (sym-addr "acr_idle_nappers")))
                      (left i64 (if (!= probing 0) (- (xadd i64 np 0 -1) 1) (load-acq i64 np 0))))
                 (set! probing 0)
                 (if (and (== left 0) (!= (@gla "acr_idle_sleepers") 0)
-                         (!= (call "rt_acr_peer_runnext_locked" w) 0))
+                         (!= (call "rt_acr_peer_runnext_locked") 0))
                   (call-void "rt_acr_signal_sleeping_peer" w))))
             (set! ran 1)
             ;; A detached receiver (or a static-closure actor before its first run) has no published TC.

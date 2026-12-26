@@ -1349,6 +1349,82 @@
       (error "acr-selftest: rt_acr_spawn_enqueue or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate")
       t)))
 
+;; Stage publication while the inbox owner is still counted as a napper but is already awake.
+;; The producer skips a wake; the departing owner's scan must find its own inbox and pass the wake on.
+(def- xa-acr-inbox-wake-probe ()
+  '((routine "_start" () -> () (attrs noguard)
+      (let* ((w i64 (sys mmap 0 135168 3 34 -1 0))
+             (stc i64 (+ w 4096)) (act i64 (+ w 2048))
+             (seq-ts ptr (alloca 16)) (nw i64 1))
+        (if (< w 0) (sys-void exit_group 90))
+        (store i64 seq-ts 0 0) (store i64 seq-ts 8 0)
+        (store i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0 w)
+        (store i64 (i64->ptr w) 48 stc)
+        (while (<= nw 8)
+          (let* ((wid i64 (- nw 1)) (peer ptr (i64->ptr (+ w (shl wid 8)))))
+            (store i64 (i64->ptr (sym-addr "acr_nworkers")) 0 nw)
+            (store i64 (i64->ptr (+ stc 130304)) 0 0)
+            (if (!= (call "rt_acr_peer_runnext_locked") 0) (sys-void exit_group 94))
+            (store i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0 1)
+            (if (> nw 1)
+              (progn
+                (store i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 1)
+                (store i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 1)
+                (store i64 peer 72 wid) (store i64 peer 176 1)
+                (call-void "rt_acr_sleep_bit" wid 1)))
+            (let ((ir i64 (call "rt_acr_inbox_push" w act 0)))
+              (if (!= ir 1) (sys-void exit_group 91))
+              (call-void "rt_acr_inbox_wake" w ir))
+            (xadd i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0 -1)
+            (if (> nw 1)
+              (progn
+                (if (or (!= (load i64 peer 176) 1) (!= (load i64 peer 32) 0))
+                  (sys-void exit_group 95))
+                (if (== (call "rt_acr_peer_runnext_locked") 0) (sys-void exit_group 96))
+                (call-void "rt_acr_signal_sleeping_peer" w)
+                ;; One logical sleeper just about to enter FUTEX_WAIT. A correctly claimed wake makes it
+                ;; return EAGAIN even when the actual FUTEX_WAKE syscall preceded the wait.
+                (if (!= (sys futex (+ (ptr->i64 peer) 32) 128 0 (ptr->i64 seq-ts) 0 0) -11)
+                  (sys-void exit_group nw))
+                (if (or (!= (load i64 peer 176) 0) (!= (load i64 peer 32) 1))
+                  (sys-void exit_group 92))
+                (call-void "rt_acr_sleep_bit" wid 0)))
+            (if (!= (load i64 (i64->ptr w) 32) 0) (sys-void exit_group 93)))
+          (set! nw (+ nw 1))))
+      (sys-void exit_group 0))))
+
+;; Assign each selected runtime routine its normal ELF label.
+(def- xa-acr-inbox-wake-labels (names acc)
+  (if (null names) acc
+    (xa-acr-inbox-wake-labels (cdr names) (xa-sb-put (car names) (list (car names)) acc))))
+
+;; Select the real routines from the validated ACR runtime manifest.
+(def- xa-acr-inbox-wake-routines (names forms acc)
+  (if (null names) (reverse acc)
+    (let ((r (xa-acr-c-find-routine forms (car names))))
+      (if (null r) (error (cat "missing ACR wake routine: " (car names)))
+        (xa-acr-inbox-wake-routines (cdr names) forms (cons r acc))))))
+
+;; Emit a small Linux ELF that calls the live ACR inbox and wake routines without scheduler timing dependencies.
+(def xa-acr-inbox-wake-elf () (!io !try)
+  (let* ((arch (car (xa-cli-argv-after-dd)))
+         (x64 (equal arch "x64"))
+         (v (xa-acr-validate-manifest (xa-acr-rt-manifest)))
+         (manifest (if (xa-acr-ok-p v) (cdr v) (error (cdr v))))
+         (names '("rt_acr_inbox_push" "rt_acr_inbox_wake" "rt_acr_peer_runnext_locked" "rt_acr_sleep_bit"
+                  "rt_acr_signal_sleeping_peer" "rt_acr_claim_worker_wake_ex" "rt_acr_signal_worker"
+                  "rt_acr_reactor_kick_worker"))
+         (rfs (append (xa-acr-inbox-wake-probe) (xa-acr-inbox-wake-routines names (nth 1 manifest) nil)))
+         (sigs (nth 2 manifest))
+         (labels (xa-acr-inbox-wake-labels (cons "_start" names) (map)))
+         (data (xa-norm-insts (reverse (xa-acr-emit-qspecs
+                 '("acr_workers_ptr" "acr_nworkers" "acr_idle_nappers" "acr_idle_sleepers" "acr_w_asleep"
+                   "acr_reactor_wshards" "acr_reactor_nwshards" "acr_sleep_bits" 31) nil))))
+         (afns (xa-air-rt-w6-ll-lower-rfs rfs (if x64 "x86-64" "aarch64") sigs nil))
+         (code (xa-air-rt-w6-ll-compile-afns afns x64 labels (xa-cmod-new) nil)))
+    (if x64 (xa-emit-elf-packed code data 0)
+      (xa-be-a64-emit-elf code (xa-be-a64-x86data-to-a64-loop data nil) 0))))
+
 ;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
 ;; par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 (def xa-acr-selftest-all () (!jit !io !try)
