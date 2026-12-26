@@ -1,0 +1,360 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_neon_opt_test.aln -- AArch64 NEON/FP/Media SIMD codegen parity & regression suite.
+;;; Verifies bit-exact parity (including NaN, -0.0, +0.0, subnormals, infinities, zero-f64-fma, 10-arg f64 calls,
+;;; dotprod sdot, fcvtn2-h, cross-block/self dup CSE, vm<=15 indexed fmul, true in-place/overlap media ops, -Os size
+;;; neutrality, and tail lengths 0..65) across aarch64 -O2, aarch64 -O2 --gc-size 65536, aarch64 -O1, and x86-64 -O2.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_neon_opt_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or find-qemu find-a64-objdump join-path no-skip-strict-mode-p))
+
+;; Execute argv list `cmd`, returning stdout or raising an error with `label` on non-zero exit.
+(def- run-cmd ((cmd (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "a64_neon_opt_test: " label " failed (exit " (str (at r 0)) "): " (at r 2))))))
+
+;; Part 1 of corpus: numerical f64/f32 kernels (GEMM, L2, zero-f64-fma, IEEE edges, 10-arg f64 call, f16 pack/unpack).
+(def- corpus-num () -> str
+  (cat "(def mk-f64 ((n i64) (seed i64) (i i64) (v !f64-vec)) -> !f64-vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (let* ((k (fxmod (fx+ (fx* i 37) seed) 29))\n"
+       "           (x (f64/ (f64 (fx- k 14)) 7.0)))\n"
+       "      (mk-f64 n seed (fx+ i 1) (f64-vec-set v i x)))))\n"
+       "(def mk-f32 ((n i64) (seed i64) (i i64) (v !f32-vec)) -> !f32-vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (let* ((k (fxmod (fx+ (fx* i 31) seed) 23))\n"
+       "           (x (f64/ (f64 (fx- k 11)) 8.0)))\n"
+       "      (mk-f32 n seed (fx+ i 1) (f32-vec-set v i x)))))\n"
+       "(def f64-bh ((x f64)) -> int\n"
+       "  (let ((b (f64->bits x)))\n"
+       "    (if (f64= x x) (mod (+ b 18446744073709551616) 2305843009213693951) 1)))\n"
+       "(def hash-f64v ((v f64-vec) (i i64) (n i64) (h int)) -> int\n"
+       "  (if (fx>= i n) h\n"
+       "    (hash-f64v v (fx+ i 1) n (mod (+ (* h 1000003) (f64-bh (f64-vec-ref v i))) 2305843009213693951))))\n"
+       "(def hash-u8v ((v u8-vec) (i i64) (n i64) (h i64)) -> i64\n"
+       "  (if (fx>= i n) h\n"
+       "    (hash-u8v v (fx+ i 1) n (fxand (fx+ (fx* h 16777619) (u8-vec-ref v i)) 1152921504606846975))))\n"
+       "(def hash-i32v ((v i32-vec) (i i64) (n i64) (h i64)) -> i64\n"
+       "  (if (fx>= i n) h\n"
+       "    (hash-i32v v (fx+ i 1) n (fxand (fx+ (fx* h 16777619) (fxand (i32-vec-ref v i) 4294967295)) 1152921504606846975))))\n"
+       ;; 10-arg f64 call (Tier-1 raw-f64-v2 d16/d17 arg preservation across bl) + IPRA int leaf across live NEON vecs.
+       "(def f10-leaf ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (p f64) (q f64)) -> f64\n"
+       "  (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ (f64+ e f) (f64+ g h)) (f64+ (f64* p 100.0) (f64* q 10.0)))))\n"
+       "(def test-f10-call ((n i64)) -> int\n"
+       "  (let* ((x (f64 (fxmod n 7)))\n"
+       "         (y (f64+ x 1.0))\n"
+       "         (res (f10-leaf 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 8.0 7.5))\n"
+       "         (res2 (f10-leaf x y 1.0 2.0 3.0 4.0 5.0 6.0 9.0 1.0)))\n"
+       "    (if (and (f64= res 911.0) (f64= res2 (f64+ (f64+ x y) 931.0))) (f64-bh (f64+ res res2)) -777)))\n"
+       ;; f32 -> f16 -> f32 round-trip loop exercising v-fcvtn-h / v-fcvtn2-h low-64b preservation.
+       "(def f16-rt-loop ((a f32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+       "  (if (fx>= i n) out\n"
+       "    (let* ((h (f32->f16-bits (f32-vec-ref a i)))\n"
+       "           (back (f16-bits->f32 h)))\n"
+       "      (f16-rt-loop a (i32-vec-set out i (fx+ h (f64->int (f64* back 16.0)))) (fx+ i 1) n))))\n"
+       ;; 4-row f64 GEMM microkernel exercising dup-elimination -> v-fmul-d2e & multi-row stride folding & zero f64-fma.
+       "(def gemm4-row ((c !f64-vec) (b f64-vec) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (st i64) (i i64) (n i64)) -> !f64-vec\n"
+       "  (if (fx>= i n) c\n"
+       "    (let* ((acc0 (f64-vec-ref c i))\n"
+       "           (p0 (f64* (f64-vec-ref b i) a0))\n"
+       "           (p1 (f64* (f64-vec-ref b (fx+ i st)) a1))\n"
+       "           (p2 (f64* (f64-vec-ref b (fx+ i (fx* st 2))) a2))\n"
+       "           (p3 (f64* (f64-vec-ref b (fx+ i (fx* st 3))) a3))\n"
+       "           (s0 (f64+ (f64+ acc0 p0) (f64+ p1 (f64+ p2 p3)))))\n"
+       "      (gemm4-row (f64-vec-set c i s0) b a0 a1 a2 a3 st (fx+ i 1) n))))\n"
+       ;; 4-way L2 squared distance exercising available-dup reuse across preheader + unrolled loop.
+       "(def l2-4way ((d !f64-vec) (x0 f64-vec) (x1 f64-vec) (x2 f64-vec) (x3 f64-vec) (q0 f64) (q1 f64) (q2 f64) (q3 f64) (i i64) (n i64)) -> !f64-vec\n"
+       "  (if (fx>= i n) d\n"
+       "    (let* ((e0 (f64- q0 (f64-vec-ref x0 i))) (e1 (f64- q1 (f64-vec-ref x1 i)))\n"
+       "           (e2 (f64- q2 (f64-vec-ref x2 i))) (e3 (f64- q3 (f64-vec-ref x3 i)))\n"
+       "           (s (f64+ (f64+ (f64* e0 e0) (f64* e1 e1)) (f64+ (f64* e2 e2) (f64* e3 e3)))))\n"
+       "      (l2-4way (f64-vec-set d i s) x0 x1 x2 x3 q0 q1 q2 q3 (fx+ i 1) n))))\n"
+       ;; Zero-f64-fma bit-exact probe: (1 + 2^-52) * (1 - 2^-52) + (-1.0) MUST equal +0.0 (NOT -2^-104!).
+       "(def test-no-f64-fma ((n i64)) -> int\n"
+       "  (let* ((ap (bits->f64 4607182418800017409))\n"
+       "         (am (bits->f64 4607182418800017407))\n"
+       "         (a (f64-vec-make n ap)) (c (f64-vec-make n -1.0))\n"
+       "         (r (gemm4-row (f64-vec-make n -1.0) (f64-vec-make (fx* n 4) am) ap 0.0 0.0 0.0 n 0 n))\n"
+       "         (h1 (hash-f64v r 0 n 0))\n"
+       "         (ax (f64-vec-axpy am a c))\n"
+       "         (r0 (f64->bits (f64-vec-ref r 0))))\n"
+       "    (if (= r0 0) (mod (+ h1 (hash-f64v ax 0 n 7)) 2305843009213693951) -999)))\n"
+       ;; IEEE-754 edge cases: -0.0, +0.0, subnormals, +inf, -inf, distinct quiet NaNs!
+       "(def test-ieee-edges () -> int\n"
+       "  (let* ((nz (bits->f64 9223372036854775808))\n"
+       "         (sub (bits->f64 1))\n"
+       "         (pinf (bits->f64 9218868437227405312))\n"
+       "         (ninf (bits->f64 18442240474082181120))\n"
+       "         (qnan1 (bits->f64 9221120237041090561))\n"
+       "         (qnan2 (bits->f64 9221120237041090562))\n"
+       "         (v (f64-vec-from-list (list nz 0.0 sub (f64* -1.0 sub) 1.5 -2.25 pinf ninf)))\n"
+       "         (sc (f64-vec-scale v -1.0))\n"
+       "         (sm0 (f64-bh (f64-vec-sum (f64-vec-from-list (list nz nz nz nz nz nz nz nz nz nz nz nz nz nz nz nz nz)))))\n"
+       "         (sm1 (f64-bh (f64-vec-sum (f64-vec-from-list (list sub sub sub sub sub sub sub sub sub)))))\n"
+       "         (nv (f64-vec-from-list (list qnan1 qnan1 qnan1 qnan1)))\n"
+       "         (ns (f64-vec-scale nv qnan2))\n"
+       "         (n-ok (if (f64= (f64-vec-ref ns 0) (f64-vec-ref ns 0)) 0 1)))\n"
+       "    (mod (+ (+ (hash-f64v sc 0 8 3) sm0) (+ sm1 n-ok)) 2305843009213693951)))\n"))
+
+;; Part 2 of corpus: tail lengths 0..65 + true in-place/forward-overlap R4/R5/checksum NEON media leaves.
+(def- corpus-tails () -> str
+  (cat "(def sweep-fp-tails ((n i64) (lim i64) (h int)) -> int\n"
+       "  (if (fx> n lim) h\n"
+       "    (let* ((a (mk-f64 n 3 0 (f64-vec-make n 0.0)))\n"
+       "           (b (mk-f64 n 11 0 (f64-vec-make n 0.0)))\n"
+       "           (sm (f64-bh (f64-vec-sum a)))\n"
+       "           (dt (f64-bh (f64-vec-dot a b)))\n"
+       "           (sc (hash-f64v (f64-vec-scale a 1.25) 0 n 0))\n"
+       "           (g (gemm4-row (mk-f64 n 5 0 (f64-vec-make n 0.0)) (mk-f64 (fx* n 4) 7 0 (f64-vec-make (fx* n 4) 0.0)) 0.5 -0.25 1.5 -0.75 n 0 n))\n"
+       "           (l2 (l2-4way (f64-vec-make n 0.0) a b a b 0.25 -0.5 0.75 -1.25 0 n))\n"
+       "           (fa (mk-f32 n 3 0 (f32-vec-make n 0.0)))\n"
+       "           (fb (mk-f32 n 13 0 (f32-vec-make n 0.0)))\n"
+       "           (fd (f64-bh (f32-vec-dot fa fb)))\n"
+       "           (fda (f64-bh (f32-vec-dot-at fa 0 fb 0 n)))\n"
+       "           (cur (mod (+ (+ sm dt) (+ (+ sc (hash-f64v g 0 n 0)) (+ (hash-f64v l2 0 n 0) (+ fd fda)))) 2305843009213693951)))\n"
+       "      (sweep-fp-tails (fx+ n 1) lim (mod (+ (* h 131) cur) 2305843009213693951)))))\n"
+       "(def mk-u8 ((n i64) (seed i64) (i i64) (v !u8-vec)) -> !u8-vec\n"
+       "  (if (fx>= i n) v (mk-u8 n seed (fx+ i 1) (u8-vec-set v i (fxand (fx+ (fx* i 73) seed) 255)))))\n"
+       "(def sweep-byte-op-arm ((op i64) (n i64) (a u8-vec) (b u8-vec) (h i64)) -> i64\n"
+       "  (if (fx> op 5) h\n"
+       "    (let* ((d0 (u8-vec-byte-op op (u8-vec-make n 0) 0 a 0 b 0 n))\n"
+       "           (d1 (u8-vec-byte-op op (mk-u8 n 17 0 (u8-vec-make n 0)) 0 a 0 b 0 n)))\n"
+       "      (sweep-byte-op-arm (fx+ op 1) n a b (fxand (fx+ (fx* h 31) (fx+ (hash-u8v d0 0 n 0) (hash-u8v d1 0 n 0))) 1152921504606846975)))))\n"
+       ;; True in-place (`dst == a`, affine `!u8-vec`) and forward-overlap (`doff < aoff`) media ops.
+       "(def test-inplace-overlap () -> i64\n"
+       "  (let* ((b (mk-u8 160 23 0 (u8-vec-make 160 0)))\n"
+       "         (ip0 (let ((buf (mk-u8 144 11 0 (u8-vec-make 144 0)))) (u8-vec-byte-op 0 buf 0 buf 0 b 0 144)))\n"
+       "         (ip1 (let ((buf (mk-u8 144 13 0 (u8-vec-make 144 0)))) (u8-vec-byte-op 3 buf 0 buf 0 b 0 144)))\n"
+       "         (fwd (let ((buf (mk-u8 160 17 0 (u8-vec-make 160 0)))) (u8-vec-byte-op 2 buf 0 buf 5 b 0 144)))\n"
+       "         (swi (let ((buf (mk-u8 256 29 0 (u8-vec-make 256 0)))) (u8-vec-swizzle4 buf 0 buf 0 2642 64)))\n"
+       "         (upi (let ((buf (mk-u8 144 37 0 (u8-vec-make 144 0)))) (u8-vec-png-unfilter-row 2 4 buf 0 buf 0 b 0 144))))\n"
+       "    (fxand (fx+ (fx+ (hash-u8v ip0 0 144 0) (hash-u8v ip1 0 144 0))\n"
+       "                (fx+ (hash-u8v fwd 0 144 0) (fx+ (hash-u8v swi 0 256 0) (hash-u8v upi 0 144 0))))\n"
+       "           1152921504606846975)))\n"
+       "(def sweep-media-tails ((n i64) (lim i64) (h i64)) -> i64\n"
+       "  (if (fx> n lim) h\n"
+       "    (let* ((a (mk-u8 n 5 0 (u8-vec-make n 0)))\n"
+       "           (b (mk-u8 n 91 0 (u8-vec-make n 0)))\n"
+       "           (hb (sweep-byte-op-arm 0 n a b 0))\n"
+       "           (sw (u8-vec-swizzle4 (u8-vec-make (fx* n 4) 0) 0 (mk-u8 (fx* n 4) 29 0 (u8-vec-make (fx* n 4) 0)) 0 2642 n))\n"
+       "           (sw2 (u8-vec-swizzle4 (mk-u8 (fx* n 4) 41 0 (u8-vec-make (fx* n 4) 0)) 0 (mk-u8 (fx* n 4) 41 0 (u8-vec-make (fx* n 4) 0)) 0 2184 n))\n"
+       "           (up (u8-vec-png-unfilter-row 2 4 (u8-vec-make n 0) 0 a 0 b 0 n))\n"
+       "           (c32 (crc32-ieee-u8-vec 305419896 a 0 n))\n"
+       "           (adl (adler32-update 65537 a 0 n))\n"
+       "           (cur (fxand (fx+ (fx+ hb (hash-u8v sw 0 (fx* n 4) 0)) (fx+ (hash-u8v sw2 0 (fx* n 4) 0) (fx+ (hash-u8v up 0 n 0) (fx+ c32 adl)))) 1152921504606846975)))\n"
+       "      (sweep-media-tails (fx+ n 1) lim (fxand (fx+ (fx* h 131) cur) 1152921504606846975)))))\n"
+       "(def test-resample () -> i64\n"
+       "  (let* ((src (mk-u8 128 19 0 (u8-vec-make 128 0)))\n"
+       "         (tidx (i64-vec-from-list '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)))\n"
+       "         (tw (i64-vec-from-list '(16384 -2048 8192 4096 6000 -1500 9000 3000 5000 4000 3000 2000 1000 500 250 125)))\n"
+       "         (toff (i64-vec-from-list '(0 1 3 6 11 16)))\n"
+       "         (p0 (i64-vec-from-list '(5 4 0 8192 14)))\n"
+       "         (rh0 (u8-vec-resample-h (i32-vec-make 20 0) 0 src 0 tidx tw toff p0))\n"
+       "         (twp (i64-vec-from-list '(100 200 300 400 500 600 700 800 100 200 300 400 500 600 700 800)))\n"
+       "         (p1 (i64-vec-from-list '(5 4 1 500 1000)))\n"
+       "         (rh1 (u8-vec-resample-h (i32-vec-make 20 0) 0 src 0 tidx twp toff p1))\n"
+       "         (vtoff (i64-vec-from-list '(0 1 3 6)))\n"
+       "         (vtidx (i64-vec-from-list '(0 0 1 0 1 2)))\n"
+       "         (vtw (i64-vec-from-list '(16384 8192 8192 4096 8192 4096)))\n"
+       "         (hbuf (i32-vec-from-list '(10000 20000 -5000 60000 12000 24000 36000 48000 8000 16000 24000 32000 50000 10000 30000 70000 2000 4000 6000 8000 15000 25000 35000 45000)))\n"
+       "         (vp0 (i64-vec-from-list '(2 3 4 0 0 8 0 8192 14)))\n"
+       "         (rv0 (u8-vec-resample-v16 (u8-vec-make 24 0) 0 hbuf 8 vtidx vtw vtoff vp0))\n"
+       "         (vp1 (i64-vec-from-list '(2 3 4 0 0 8 1 500 1000)))\n"
+       "         (rv1 (u8-vec-resample-v16 (u8-vec-make 24 0) 0 hbuf 8 vtidx vtw vtoff vp1)))\n"
+       "    (fxand (fx+ (fx+ (hash-i32v rh0 0 20 0) (hash-i32v rh1 0 20 0)) (fx+ (hash-u8v rv0 0 24 0) (hash-u8v rv1 0 24 0))) 1152921504606846975)))\n"
+       "(def test-large-media () -> i64\n"
+       "  (let* ((a (mk-u8 2064 7 0 (u8-vec-make 2064 0)))\n"
+       "         (b (mk-u8 2064 53 0 (u8-vec-make 2064 0)))\n"
+       "         (h0 (sweep-byte-op-arm 0 144 (mk-u8 144 3 0 (u8-vec-make 144 0)) (mk-u8 144 19 0 (u8-vec-make 144 0)) 0))\n"
+       "         (up (u8-vec-png-unfilter-row 2 4 (u8-vec-make 2064 0) 0 a 0 b 0 2064))\n"
+       "         (c1 (crc32-ieee-u8-vec 123456789 a 0 2064))\n"
+       "         (c2 (crc32-ieee-u8-vec 0 a 0 2064))\n"
+       "         (d1 (adler32-update 1 a 0 2048))\n"
+       "         (d2 (adler32-update 65537 a 0 2064)))\n"
+       "    (fxand (fx+ (fx+ h0 (hash-u8v up 0 2064 0)) (fx+ (fx+ c1 c2) (fx+ d1 d2))) 1152921504606846975)))\n"
+       "(def main () -> str\n"
+       "  (cat \"FMA=\" (str (test-no-f64-fma 32))\n"
+       "       \" F10=\" (str (test-f10-call 5))\n"
+       "       \" F16=\" (str (hash-i32v (f16-rt-loop (mk-f32 33 7 0 (f32-vec-make 33 0.0)) (i32-vec-make 33 0) 0 33) 0 33 0))\n"
+       "       \" IEEE=\" (str (test-ieee-edges))\n"
+       "       \" FP=\" (str (sweep-fp-tails 0 65 0))\n"
+       "       \" MD=\" (str (sweep-media-tails 0 65 0))\n"
+       "       \" IP=\" (str (test-inplace-overlap))\n"
+       "       \" RS=\" (str (test-resample))\n"
+       "       \" LG=\" (str (test-large-media))))\n"))
+
+;; True when any decoded disassembly line in `lines` contains `op` and all substrings in `needles`.
+(def- line-has-all-p ((ln str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((fx>= (string-find ln (car needles) 0) 0) (line-has-all-p ln (cdr needles)))
+    (t nil)))
+
+(def- disasm-any-line-p ((lines (list str)) (needles (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((line-has-all-p (car lines) needles) t)
+    (t (disasm-any-line-p (cdr lines) needles))))
+
+;; Count decoded instruction lines inside symbol `<sym>:` until the next empty line or symbol header.
+(def- sym-insn-count-loop ((lines (list str)) (in-sym bool) (sym-hdr str) (cnt i64)) -> i64
+  (if (null lines) cnt
+    (let ((ln (car lines)))
+      (cond
+        ((not in-sym)
+         (sym-insn-count-loop (cdr lines) (fx>= (string-find ln sym-hdr 0) 0) sym-hdr cnt))
+        ((or (equal ln "") (fx>= (string-find ln ">:" 0) 0)) cnt)
+        (t (sym-insn-count-loop (cdr lines) t sym-hdr (if (fx>= (string-find ln "\t" 0) 0) (fx+ cnt 1) cnt)))))))
+
+;; Extract only decoded instruction lines belonging to user `<xfn_*>` functions (excluding `<rt_*>` runtime bodies).
+(def- user-xfn-lines ((lines (list str)) (in-xfn bool) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (car lines)))
+      (cond
+        ((fx>= (string-find ln ">:" 0) 0)
+         (user-xfn-lines (cdr lines) (fx>= (string-find ln "<xfn_" 0) 0) acc))
+        (in-xfn (user-xfn-lines (cdr lines) t (cons ln acc)))
+        (t (user-xfn-lines (cdr lines) nil acc))))))
+
+;; Check one unrolled media leaf has strictly smaller `-Os` instruction count than `-O2`.
+(def- check-os-leaf-size ((lines-o2 (list str)) (lines-os (list str)) (sym-hdr str)) -> i64
+  (let ((o2-cnt (sym-insn-count-loop lines-o2 nil sym-hdr 0))
+        (os-cnt (sym-insn-count-loop lines-os nil sym-hdr 0)))
+    (if (or (fx<= os-cnt 0) (fx<= o2-cnt os-cnt))
+      (error (cat "a64_neon_opt_test: -Os size gate failed for " sym-hdr ": os=" (str os-cnt) " o2=" (str o2-cnt)))
+      0)))
+
+;; Verify decoded objdump disassembly has user-kernel `<xfn_*>` indexed NEON fmul, paired ldp/stp q, faddp, fcvtl2,
+;; zero scalar fmadd d, and compact `-Os` loops on all 6 unrolled media/checksum leaves.
+(def- check-disasm ((objdump str) (obj-o2 str) (obj-os str)) -> i64 !exec
+  (let* ((dis (run-cmd (list objdump "-d" obj-o2) "objdump -O2"))
+         (lines (s/split-lines dis))
+         (xfn (user-xfn-lines lines nil nil))
+         (has-xfn-fmul-d2e (disasm-any-line-p xfn '("\tfmul\t" ".2d, v" ".d[")))
+         (has-xfn-ldpq (disasm-any-line-p xfn '("\tldp\tq")))
+         (has-xfn-stpq (disasm-any-line-p xfn '("\tstp\tq")))
+         (has-faddp (disasm-any-line-p lines '("\tfaddp\td" ".2d")))
+         (has-fcvtl2 (disasm-any-line-p lines '("\tfcvtl2\tv")))
+         (has-fmadd-d (disasm-any-line-p lines '("\tfmadd\td")))
+         (lines-os (s/split-lines (run-cmd (list objdump "-d" obj-os) "objdump -Os")))
+         (_ (check-os-leaf-size lines lines-os "<rt_r4_byte_op_hw>:"))
+         (_ (check-os-leaf-size lines lines-os "<rt_r4_swizzle4_hw>:"))
+         (_ (check-os-leaf-size lines lines-os "<rt_r4_resample_h_hw>:"))
+         (_ (check-os-leaf-size lines lines-os "<rt_r4_resample_v16_hw>:"))
+         (_ (check-os-leaf-size lines lines-os "<rt_r5_png_unfilter_hw>:"))
+         (_ (check-os-leaf-size lines lines-os "<rt_adler32_hw>:")))
+    (cond
+      ((not (and has-xfn-fmul-d2e has-xfn-ldpq has-xfn-stpq has-faddp has-fcvtl2))
+       (error (cat "a64_neon_opt_test: missing expected NEON insns in " obj-o2
+                   " xfn-fmul-d2e=" (str has-xfn-fmul-d2e) " xfn-ldpq=" (str has-xfn-ldpq)
+                   " xfn-stpq=" (str has-xfn-stpq) " faddp=" (str has-faddp) " fcvtl2=" (str has-fcvtl2))))
+      (has-fmadd-d (error (cat "a64_neon_opt_test: FORBIDDEN scalar f64 fmadd emitted in " obj-o2)))
+      (t 0))))
+
+;; Non-vacuous direct MIR regressions on `xa-be-a64-neon-fp-opt`, `xa-be-a64-neon-fp-opt-ex`, and `xa-be-a64-pp-re-pair`
+;; covering C1 (bl d16..d23), C2 (v-sdot-s4), C3 (v-fcvtn2-h), C4 (v-fmul-s4e vm<=15), Qpair lo16, H1 (cross-block dup),
+;; H2 (self-dup s2), Stride live-tmp, and D4 live-x16.
+(def- check-mir-regressions ((compiler str)) -> i64 !exec
+  (let* (;; C1 (non-vacuous via ldr-q trigger): `fmov-di 16` live into `bl` must NOT be deleted!
+         (r-c1 (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt" "--args"
+                              "(((lbl \"f\") (ldr-q 1 0 0) (fmov-di 16 112) (bl \"callee\") (ret)) nil)") "mir-c1"))
+         (_ (if (fx< (string-find r-c1 "fmov-di 16 112" 0) 0) (error (cat "C1 regression failed: " r-c1)) nil))
+         ;; C2 (non-vacuous via ldr-q trigger): 3-operand `(v-sdot-s4 0 1 2)` must NOT crash and must keep `v-movi0 0`!
+         (r-c2 (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt" "--args"
+                              "(((lbl \"f\") (ldr-q 1 0 0) (v-movi0 0) (v-sdot-s4 0 1 2) (ret)) nil)") "mir-c2"))
+         (_ (if (or (fx< (string-find r-c2 "v-movi0 0" 0) 0) (fx< (string-find r-c2 "v-sdot-s4 0 1 2" 0) 0))
+              (error (cat "C2 regression failed: " r-c2)) nil))
+         ;; C3 (non-vacuous via ldr-q trigger): `(v-fcvtn2-h 0 1)` reads low 64b of `v0`, so `v-movi0 0` must survive!
+         (r-c3 (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt" "--args"
+                              "(((lbl \"f\") (ldr-q 1 0 0) (v-movi0 0) (v-fcvtn2-h 0 1) (ret)) nil)") "mir-c3"))
+         (_ (if (fx< (string-find r-c3 "v-movi0 0" 0) 0) (error (cat "C3 regression failed: " r-c3)) nil))
+         ;; C4: `v-fmul-s4e` with `vm = 6` must NEVER be rewritten to `vm = 20 (> 15)`!
+         (r-c4 (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt" "--args"
+                              "(((lbl \"f\") (v-dup-elt s4 20 8 0) (v-dup-elt s4 6 8 0) (v-fmul-s4e 0 1 6 0) (v-movi0 6) (ret)) nil)") "mir-c4"))
+         (_ (if (or (fx>= (string-find r-c4 "v-fmul-s4e 0 1 20" 0) 0) (fx< (string-find r-c4 "v-fmul-s4e 0 1 6 0" 0) 0))
+              (error (cat "C4 regression failed: " r-c4)) nil))
+         ;; Qpair lo16: temp-renamed `ldp-q-off` feeding `v-fmul-s4e` `vm` must pick `v7 <= 15` (never `v16`)!
+         (r-qp (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt-ex" "--args"
+                              "(((lbl \"f\") (ldr-q 1 0 0) (v-fmul-s4e 2 3 1 1) (ldr-q 1 0 16) (v-fmul-s4e 4 3 1 1) (stp-q-off 2 4 1 0) (ret)) nil 65280)") "mir-qpair"))
+         (_ (if (or (fx< (string-find r-qp "ldp-q-off 1 7 0 0" 0) 0) (fx< (string-find r-qp "v-fmul-s4e 4 3 7 1" 0) 0))
+              (error (cat "Qpair lo16 regression failed: " r-qp)) nil))
+         ;; H1: Cross-block dup CSE must rewrite entry `v-fadd` to `v16`, remove both branch-local dups,
+         ;; AND preserve the single entry `(v-dup-elt d2 17 8 0)` BEFORE `(cbz 0 "L2")` for join `L3`!
+         (r-h1 (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt" "--args"
+                              "(((lbl \"f\") (v-dup-elt d2 16 8 0) (v-dup-elt d2 17 8 0) (v-fadd d2 0 17 1) (cbz 0 \"L2\") (v-dup-elt d2 17 8 0) (v-fadd d2 1 17 1) (b \"L3\") (lbl \"L2\") (v-dup-elt d2 17 8 0) (lbl \"L3\") (v-fadd d2 2 17 2) (ret)) nil)") "mir-h1"))
+         (p-h1-d (string-find r-h1 "v-dup-elt d2 17 8 0" 0))
+         (p-h1-d2 (if (fx>= p-h1-d 0) (string-find r-h1 "v-dup-elt d2 17 8 0" (fx+ p-h1-d 1)) -1))
+         (p-h1-c (string-find r-h1 "cbz 0" 0))
+         (_ (if (or (fx< p-h1-d 0) (fx>= p-h1-d2 0) (fx< p-h1-c 0) (fx>= p-h1-d p-h1-c)
+                    (fx< (string-find r-h1 "v-fadd d2 0 16 1" 0) 0))
+              (error (cat "H1 regression failed: " r-h1)) nil))
+         ;; H2: Self-dup `(v-dup-elt s2 0 0 3)` must NOT fold subsequent `(v-fmul s2 1 2 0)` to `(v-fmul-s2e 1 2 0 3)`!
+         (r-h2 (run-cmd (list compiler "--call" "xa-be-a64-neon-fp-opt" "--args"
+                              "(((lbl \"f\") (v-dup-elt s2 0 0 3) (v-fmul s2 1 2 0) (ret)) nil)") "mir-h2"))
+         (_ (if (fx>= (string-find r-h2 "v-fmul-s2e" 0) 0) (error (cat "H2 regression failed: " r-h2)) nil))
+         ;; Stride: live `x9` at `(str-x 9 3 0)` must prevent folding `(add-i 9 2 40)`!
+         (r-st (run-cmd (list compiler "--call" "xa-be-a64-pp-re-pair" "--args"
+                              "(((lbl \"f\") (add-i 8 2 8) (add-r 16 1 8) (ldur-d 0 16 1) (add-i 9 2 40) (add-r 16 1 9) (ldur-d 1 16 1) (str-x 9 3 0) (ret)) nil -4096)") "mir-stride"))
+         (_ (if (fx< (string-find r-st "add-i 9 2 40" 0) 0) (error (cat "Stride regression failed: " r-st)) nil))
+         ;; D4: live `x16` at `(str-x 16 3 0)` must prevent unaligned-x16 `ldp-d-off` pairing!
+         (r-d4 (run-cmd (list compiler "--call" "xa-be-a64-pp-re-pair" "--args"
+                              "(((lbl \"f\") (add-r 16 1 2) (ldur-d 0 16 1) (ldur-d 1 16 9) (ldur-d 2 16 17) (ldur-d 3 16 25) (str-x 16 3 0) (ret)) nil -4096)") "mir-d4"))
+         (_ (if (fx>= (string-find r-d4 "ldp-d-off" 0) 0) (error (cat "D4 regression failed: " r-d4)) nil)))
+    0))
+
+;; Run all parity, MIR regression, and disassembly assertions inside isolated temp dir `td`.
+(def- run-suite ((alien str) (compiler str) (irv str) (qemu str) (od str) (td str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path td "corpus.aln"))
+         (_ (write-file src (cat (corpus-num) (corpus-tails))))
+         (x64 (join-path td "c.x64"))
+         (a64-o2 (join-path td "c_o2.a64"))
+         (a64-o1 (join-path td "c_o1.a64"))
+         (a64-obj (join-path td "c_o2.o"))
+         (a64-os-obj (join-path td "c_os.o"))
+         (_ (run-cmd (list alien "-O2" "--target" "x86-64-linux" "--file" src "--out-elf" x64) "build x64"))
+         (_ (run-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" src "--out-elf" a64-o2) "build a64 -O2"))
+         (_ (run-cmd (list alien "-O1" "--target" "aarch64-linux" "--file" src "--out-elf" a64-o1) "build a64 -O1"))
+         (_ (run-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" src "--out-obj" a64-obj) "build a64 -O2 .o"))
+         (_ (run-cmd (list alien "-Os" "--target" "aarch64-linux" "--file" src "--out-obj" a64-os-obj) "build a64 -Os .o"))
+         (out-x64 (run-cmd (list x64 "--call" "main") "run x64"))
+         (out-o2 (run-cmd (list qemu a64-o2 "--call" "main") "run a64 -O2"))
+         (out-gc (run-cmd (list qemu a64-o2 "--gc-size" "65536" "--call" "main") "run a64 GC64K"))
+         (out-o1 (run-cmd (list qemu a64-o1 "--call" "main") "run a64 -O1"))
+         (_ (if (not (equal out-x64 out-o2)) (error (cat "x64 != a64-O2:\n" out-x64 "\nvs\n" out-o2)) nil))
+         (_ (if (not (equal out-o2 out-gc)) (error (cat "a64-O2 != a64-GC64K:\n" out-o2 "\nvs\n" out-gc)) nil))
+         (_ (if (not (equal out-o2 out-o1)) (error (cat "a64-O2 != a64-O1:\n" out-o2 "\nvs\n" out-o1)) nil))
+         (_ (if (or (fx>= (string-find out-o2 "-999" 0) 0) (fx>= (string-find out-o2 "-777" 0) 0))
+              (error (cat "bit-exact / f10 probe failed: " out-o2)) nil))
+         (_ (run-cmd (list irv "--arch" "aarch64" "--file" src) "ir-verify a64"))
+         (_ (check-mir-regressions compiler))
+         (_ (check-disasm od a64-obj a64-os-obj)))
+    (print (cat "PASS a64_neon_opt_test: " (s/trim out-o2)))
+    0))
+
+;; Standalone CLI entry point with strict-mode fail-closed tool preflight.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (compiler (env-or "COMPILER" "./build/alien-compiler"))
+         (irv (env-or "IRV" "./build/alien-ir-verify"))
+         (strict (no-skip-strict-mode-p))
+         (qemu (find-qemu))
+         (od (find-a64-objdump))
+         (has-irv (sh/file-p irv))
+         (has-comp (sh/file-p compiler)))
+    (cond
+      ((or (null qemu) (equal qemu ""))
+       (if strict
+         (error "a64_neon_opt_test: qemu-aarch64 not found (strict mode)")
+         (progn (print "[SKIP] a64_neon_opt_test: qemu-aarch64 not found") (print "PASSED-WITH-SKIPS") 0)))
+      ((equal od "")
+       (if strict
+         (error "a64_neon_opt_test: aarch64-capable objdump not found (strict mode)")
+         (progn (print "[SKIP] a64_neon_opt_test: objdump not found") (print "PASSED-WITH-SKIPS") 0)))
+      ((not (and has-irv has-comp))
+       (if strict
+         (error "a64_neon_opt_test: alien-ir-verify or alien-compiler not found (strict mode)")
+         (progn (print "[SKIP] a64_neon_opt_test: build tools not found") (print "PASSED-WITH-SKIPS") 0)))
+      (t (sh/with-temp-dir "a64_neon_opt_" (lambda (td) (run-suite alien compiler irv qemu od td)))))))

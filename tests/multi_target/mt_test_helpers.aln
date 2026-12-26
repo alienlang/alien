@@ -195,10 +195,13 @@
             (let ((c3 (sh/which "clang")))
               (if (not (null c3)) c3 "")))))))
 
-  ;; True when `tool --help` (GNU objdump lists its supported targets there) mentions aarch64 in any case.
+  ;; True when `tool --help` (GNU objdump) or `tool --version` (llvm-objdump Registered Targets) mentions aarch64.
   (def- help-names-a64-p ((tool str)) -> bool !exec
-    (let ((r (sh/exec-cmd (list tool "--help") "")))
-      (has-substr-p (string-downcase (cat (at r 1) (at r 2))) "aarch64")))
+    (let ((r1 (sh/exec-cmd (list tool "--help") "")))
+      (if (has-substr-p (string-downcase (cat (at r1 1) (at r1 2))) "aarch64")
+        t
+        (let ((r2 (sh/exec-cmd (list tool "--version") "")))
+          (has-substr-p (string-downcase (cat (at r2 1) (at r2 2))) "aarch64")))))
 
   ;; First vetted PATH hit among `names` whose `--help` output mentions AArch64, or "".
   (def- first-a64-objdump ((names (list str))) -> str (!fs-ro !exec)

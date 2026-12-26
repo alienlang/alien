@@ -2109,7 +2109,7 @@
            (ir2 (if (or (car r1) (not (eq ir0 ir0b)))
                   (xa-be-a64-pp-clean-rev-mov (xa-be-a64-pp-fwd-fp-reloads (if (car r1) (cdr r1) ir0) safe-min))
                   ir0))
-           (ir3 (xa-be-a64-pp-fold-dead-fp-st (xa-be-a64-pp-re-pair ir2 fp-only safe-min) safe-min))
+           (ir3 (xa-be-a64-pp-fold-dead-fp-st (xa-be-a64-pp-re-pair-ex ir2 fp-only safe-min call-use-m raw-mv-p) safe-min))
            (ir4 (xa-be-a64-rot-run ir3)))
       (if (not (xa-be-a64-has-add16-regoff-p ir4))
         ir4
