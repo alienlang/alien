@@ -1,0 +1,340 @@
+;;; tests/web/server/web_life_test.aln -- Lifetimes in the web layer: read leases, change events and TLS connections
+;;; Each check is one that no other test noticed when the shipped rule was removed:
+;;;   1. A lease ends with its owner, and its readers with it. Nobody reads or joins after it was given back or ran out,
+;;;      nor with the handle of another authority. A stopped authority is gone only after its last reader.
+;;;   2. A change that comes twice is not a gap. After a gap was reported, nothing is sent before the resync.
+;;;   3. The descriptor of a TLS connection is closed exactly once, also when its actor is killed. With HTTP/1.1 a stop is
+;;;      clean only when no connection had to be cut. After a stop no connection is served any more. A client of HTTP/2
+;;;      gets an orderly end of TLS. What a stop says about a cut request of HTTP/2 is recorded, not judged.
+;;; tests/web/module_copy_test.aln checks how many connections an acceptor holds.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/web_life_test.aln --run main
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_supervisor :as sup)
+(import web.types :as wt)
+(import web.data :as wd)
+(import web.live_acr :as lacr)
+(import web.tls_split :as ts)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: web_life_test: " label))))
+
+;; Let ms pass.
+(def- nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Read leases
+;; ---------------------------------------------------------------------------
+
+;; Lease of snapshot 10 for ttl milliseconds.
+(def- lease ((la (pid wd/LeaseCmd)) (ttl i64)) -> wd/DbReadCap (!io !actors)
+  (match (wd/lease-acquire la "t" "u" 10 ttl) ((res/Ok c) c) ((res/Err e) (error e))))
+
+;; A reader that sleeps until it is told to try the lease and then reports whether it may read.
+(def- reader ((la (pid wd/LeaseCmd)) (cap wd/DbReadCap) (me (pid bool))) -> (pid sym) (!io !actors)
+  (spawn (lambda () -> bool (recv-match ('try (send me (wd/lease-check-read la cap)) t) ((:after 20000) t))) nil))
+
+;; The answer of a helper, or nil when it was stopped before it could give one.
+(def- told ((ms i64)) -> bool !actors (recv-match (b b) ((:after ms) nil)))
+
+;; Wait up to ms for the authority to hold n snapshots.
+(def- pins ((la (pid wd/LeaseCmd)) (n i64) (ms i64)) -> bool (!io !actors)
+  (cond ((fx= (wd/lease-pinned-count la) n) t) ((fx<= ms 0) nil) (t (nap 10) (pins la n (fx- ms 10)))))
+
+;; The owner of a lease with one reader ends: the reader is stopped and the snapshot let go.
+(def- test-owner-ends ((la (pid wd/LeaseCmd))) -> bool (!io !actors)
+  (let* (((me (pid (pid sym))) (self))
+         (_o (spawn (lambda () -> bool
+                      (let* ((cap (lease la 60000)) ((r (pid sym)) (spawn (lambda () -> bool (nap 20000)) nil)))
+                        (wd/lease-add-reader la cap r)
+                        (send me r)
+                        (nap 300))) nil))
+         (r (recv-match (p p) ((:after 5000) (error "FAIL: web_life_test: no reader")))))
+    (monitor r)
+    (check "the reader ends with the owner" (recv-match ((list 'down q _) :when (equal q r) t) ((:after 5000) nil)))
+    (check "and the snapshot is let go" (pins la 0 5000))))
+
+;; Handles that are no longer good, or never were.
+(def- test-handles ((la (pid wd/LeaseCmd))) -> bool (!io !actors)
+  (let* (((me (pid bool)) (self)) (cap (lease la 60000)) (h (reader la cap me)) (h2 (reader la cap me))
+         (add (wd/lease-add-reader la cap h)) (add2 (wd/lease-add-reader la cap h2)))
+    (check "readers join" (and (res/ok-p add) (res/ok-p add2)))
+    (send h2 'try)
+    (check "a reader reads" (told 5000))
+    (check "the owner gives the lease back" (res/ok-p (wd/lease-release la cap nil)))
+    (send h 'try)
+    (check "no read after that" (not (told 5000)))
+    (check "nobody joins after that" (not (res/ok-p (wd/lease-add-reader la cap (self)))))
+    (check "all is let go" (pins la 0 5000)))
+  (let ((mine (lease la 60000)))
+    (check "the owner reads" (wd/lease-check-read la mine))
+    (check "a lease in use stays when its owner stops reading"
+      (progn (wd/lease-done-reader la (wd/dbreadcap-lease-id mine)) (pins la 1 0)))
+    (wd/lease-release la mine nil)
+    (check "all is let go again" (pins la 0 5000))))
+
+;; The first leases of two new authorities have the same number and snapshot. Only the right one is good at each.
+(def- test-foreign () -> bool (!io !actors)
+  (let* (((x (pid wd/LeaseCmd)) (wd/lease-authority-start)) (cx (lease x 60000)) ((y (pid wd/LeaseCmd)) (wd/lease-authority-start)) (cy (lease y 60000)))
+    (check "two leases with one number" (fx= (wd/dbreadcap-lease-id cx) (wd/dbreadcap-lease-id cy)))
+    (check "each is read at its own authority" (and (wd/lease-check-read x cx) (wd/lease-check-read y cy)))
+    (check "and at no other" (not (or (wd/lease-check-read x cy) (wd/lease-check-read y cx))))
+    (wd/lease-release x cx nil)
+    (wd/lease-release y cy nil)
+    (wd/lease-stop x)
+    (wd/lease-stop y)))
+
+;; A lease of 1 millisecond, used after 5: its owner may neither read nor let others join. The owner is its first
+;; reader, so it may be stopped before it can answer, which is a refusal too. The authority looks for such leases every
+;; 50 milliseconds, and is new, so that the check of the lease itself decides.
+(def- test-expired ((join bool)) -> bool (!io !actors)
+  (let* (((la (pid wd/LeaseCmd)) (wd/lease-authority-start)) ((me (pid bool)) (self)))
+    (spawn (lambda () -> bool
+             (let ((cap (lease la 1)))
+               (nap 5)
+               (send me (if join (res/ok-p (wd/lease-add-reader la cap (self))) (wd/lease-check-read la cap))) t)) nil)
+    (check (if join "nobody joins a lease that ran out" "a lease that ran out is not read") (not (told 1000)))
+    (wd/lease-stop la)))
+
+;; True while actor p runs.
+(def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors (let ((_s (self))) (if (eq p _s) t (pidp p))))
+
+;; Stop an authority while its reader waits for another program, which cannot be interrupted at once.
+(def- test-stop () -> bool (!io !actors !exec)
+  (let* (((la (pid wd/LeaseCmd)) (wd/lease-authority-start)) (cap (lease la 60000))
+         ((r (pid sym)) (spawn (lambda () -> bool (progn (sys-exec (list "sleep" "0.4") "") (nap 20000))) nil)))
+    (wd/lease-add-reader la cap r)
+    (wd/lease-done-reader la (wd/dbreadcap-lease-id cap))
+    (nap 100)
+    (monitor r)
+    (monitor la)
+    (wd/lease-stop la)
+    (check "the authority ends" (recv-match ((list 'down p _) :when (equal p la) t) ((:after 10000) nil)))
+    (check "its reader ended before it" (not (__acr_rt_pid_alive r)))
+    (check "which its watchers hear" (recv-match ((list 'down p _) :when (equal p r) t) ((:after 10000) nil)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Change events
+;; ---------------------------------------------------------------------------
+
+;; The next event for this process as text, or "-" for none.
+(def- event () -> str !actors
+  (recv-match
+    ((lacr/CdcBatch b) (cat "batch " (str (lacr/dbcommitbatch-tx b))))
+    ((lacr/CdcGap _ last target) (cat "gap " (str last) "-" (str target)))
+    ((:after 200) "-")))
+
+;; This process subscribes, and commits arrive twice, late and after a gap.
+(def- test-changes () -> bool (!io !actors !try)
+  (let* ((brk (lacr/cdc-broker-start)) ((me (pid lacr/CdcEvent)) (self))
+         (commit (lambda ((tx i64) (prev i64)) -> str (progn (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 3 tx prev nil)) (event)))))
+    (check "subscribe" (lacr/cdc-subscribe brk 1 me 100))
+    (check "the first change" (equal (commit 1 0) "batch 1"))
+    (check "the same change again is dropped" (equal (commit 1 0) "-"))
+    (check "the next change" (equal (commit 2 1) "batch 2"))
+    (check "a missing change is a gap" (equal (commit 4 3) "gap 2-4"))
+    (check "the missing one does not come late" (equal (commit 3 2) "-"))
+    (lacr/cdc-ack-resync brk 1 3 4)
+    (check "nothing to say after the resync" (equal (event) "-"))
+    (check "and it goes on" (equal (commit 5 4) "batch 5"))
+    (lacr/cdc-stop brk)))
+
+;; ---------------------------------------------------------------------------
+;; 3. TLS connections
+;; ---------------------------------------------------------------------------
+
+;; Targets of the descriptors names of this process that are sockets, as "number=target".
+(def- sockets ((names (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null names) (reverse acc)
+    (let ((r (xa-try (lambda () -> str (sys-readlink (cat "/proc/self/fd/" (car names)))))))
+      (sockets (cdr names)
+        (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)) (string-eq-at (at r 1) 0 "socket:")) (cons (cat (car names) "=" (at r 1)) acc) acc)))))
+
+;; Open sockets of this process.
+(def- open-sockets () -> (list str) (!fs-ro !try) (sockets (sys-readdir "/proc/self/fd") nil))
+
+;; Wait up to ms for at most n open sockets.
+(def- at-most ((n i64) (ms i64)) -> bool (!io !fs-ro !actors !try)
+  (cond ((fx<= (len (open-sockets)) n) t) ((fx<= ms 0) nil) (t (nap 50) (at-most n (fx- ms 50)))))
+
+;; Listeners on n free ports.
+(def- listeners ((n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx= n 0) acc
+    (let ((l (net/acr-tcp-listen-opt 0))) (if (null l) (error "FAIL: web_life_test: listen") (listeners (fx- n 1) (cons (car l) acc))))))
+
+;; Close every descriptor of fds.
+(def- close-all ((fds (list i64))) -> bool !io (or (null fds) (progn (net/acr-tcp-close (car fds)) (close-all (cdr fds)))))
+
+;; A server whose handler gives its own process number to me on /hold and waits, and answers at once otherwise.
+(def- serve ((cert str) (key str) (me (pid (pid sym)))) -> ts/TlsWebServer (!io !fs-ro !actors !try)
+  (match (ts/tls-web-server-start 0 1 cert key
+           (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+             (if (equal (wt/webreq-path req) "/hold") (progn (send me (self)) (nap 20000) (wt/resp-text 200 "late")) (wt/resp-text 200 "ok"))))
+    ((res/Ok s) s) ((res/Err e) (error (cat "FAIL: web_life_test: " e)))))
+
+;; The actor whose handler waits.
+(def- holder () -> (pid sym) !actors (recv-match (p p) ((:after 5000) (error "FAIL: web_life_test: no handler"))))
+
+;; Send a request for path on a new connection and return the connection.
+(def- request ((port i64) (pub str) (path str)) -> tls/TLSConnection (!io !fs-ro)
+  (let ((c (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "http/1.1"))))
+    (or (if (null c) nil (tls/acr-tls-write c (cat "GET " path " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")))
+        (error "FAIL: web_life_test: request"))))
+
+;; n requests one after the other, each answered and closed.
+(def- requests ((port i64) (pub str) (n i64)) -> bool (!io !fs-ro)
+  (or (fx= n 0)
+      (let ((r (tls/acr-tls-read (request port pub "/") 5000)))
+        (check "an answer" (and (not (null r)) (stringp (cdr r))))
+        (if (null r) nil (tls/acr-tls-close (car r)))
+        (requests port pub (fx- n 1)))))
+
+;; Stop s within ms and report whether that was clean.
+(def- stop ((s ts/TlsWebServer) (ms i64)) -> bool (!io !actors)
+  (ts/tls-web-server-stop-deadline s (fx+ (net/acr-monotonic-ns) (fx* ms 1000000))))
+
+;; Descriptors after normal ends and after a kill, and the outcome of three stops.
+(def- test-tls () -> bool (!io !fs-ro !actors !try)
+  (let* ((ck (tls/acr-tls-self-signed-cert)) (cert (car ck)) (key (cdr ck)) (pub (or (tls/acr-tls-cert-pubkey cert) ""))
+         ((me (pid (pid sym))) (self)) (none (len (open-sockets))) (s (serve cert key me)) (port (ts/tls-web-server-port s))
+         (idle (len (open-sockets))))
+    (requests port pub 6)
+    (check "answered connections are closed" (at-most idle 3000))
+    ;; The server learns of the ends within 250 ms. Until then these listeners take the numbers that were closed.
+    (let* ((ls (listeners 8 nil)) (before (open-sockets)))
+      (nap 900)
+      (check "no descriptor of someone else is closed" (and (fx= (len before) (fx+ idle 8)) (equal (open-sockets) before)))
+      (close-all ls))
+    (let ((c (request port pub "/hold")))
+      (sup/exit-actor (holder) 'kill)
+      (nap 700)
+      (tls/acr-tls-close c)
+      (check "the connection of a killed actor is closed" (at-most idle 3000)))
+    (check "a stop without connections is clean" (stop s 3000))
+    (let* ((s2 (serve cert key me)) (c (request (ts/tls-web-server-port s2) pub "/hold")))
+      (holder)
+      (check "a stop that cuts a request is not clean" (not (stop s2 3000)))
+      (tls/acr-tls-close c))
+    (let* ((s3 (serve cert key me)) (raw (or (net/acr-tcp-connect-opt "127.0.0.1" (ts/tls-web-server-port s3) 2000) -1)))
+      (nap 400)
+      (check "a stop during a handshake is not clean" (not (stop s3 500)))
+      (net/acr-tcp-close raw))
+    (check "every socket is closed at the end" (at-most none 3000))))
+
+;; Pass the first message of a client of l on to port, the answers back, and hold the client's second message, which
+;; completes the handshake, until told to go on.
+(def- relay ((l i64) (port i64) (me (pid (pid sym)))) -> (pid sym) (!io !actors)
+  (spawn (lambda () -> bool
+           (let* ((c (or (net/acr-tcp-accept-opt l 5000) -1)) (s (or (net/acr-tcp-connect-opt "127.0.0.1" port 2000) -1))
+                  (hello (or (net/acr-tcp-read-opt c 65536 5000) "")))
+             (net/acr-tcp-write-opt s hello 2000)
+             (let ((last (answers s c 100)))
+               (send me (self))
+               (recv-match ('go t) ((:after 5000) nil))
+               (net/acr-tcp-write-opt s last 2000)
+               (net/acr-tcp-read-opt s 65536 3000)
+               (net/acr-tcp-close c)
+               (net/acr-tcp-close s)))) nil))
+
+;; Copy what s says to c until c speaks, and return that.
+(def- answers ((s i64) (c i64) (n i64)) -> str !io
+  (let* ((a (net/acr-tcp-read-opt s 65536 30)) (_w (if (or (null a) (equal a "")) nil (net/acr-tcp-write-opt c a 2000)))
+         (b (net/acr-tcp-read-opt c 65536 30)))
+    (cond ((not (or (null b) (equal b ""))) b) ((fx= n 0) "") (t (answers s c (fx- n 1))))))
+
+;; A handshake that ends just after the stop is told goodbye. It is not served and then cut, so the stop is clean. The
+;; acceptor looks at its messages every 250 milliseconds and must find both at once, hence several rounds.
+(def- test-late-handshake ((cert str) (key str) (n i64)) -> bool (!io !fs-ro !actors !try)
+  (or (fx= n 0)
+      (let* (((me (pid (pid sym))) (self)) (s (serve cert key me)) (l (or (net/acr-tcp-listen-opt 0) (cons -1 0)))
+             (r (relay (car l) (ts/tls-web-server-port s) me))
+             (c (tls/acr-tls-connect-opts "127.0.0.1" (cdr l) "localhost"
+                  (map 'pin (or (tls/acr-tls-cert-pubkey cert) "") 'alpn "http/1.1")))
+             ((out (pid bool)) (self)))
+        (check "the client has sent its last message" (and (not (null c)) (equal (holder) r)))
+        (spawn (lambda () -> bool (send out (stop s 3000)) t) nil)
+        (nap 20)
+        (send r 'go)
+        (check "a stop during the end of a handshake is clean" (told 5000))
+        (if (null c) nil (tls/acr-tls-close c))
+        (net/acr-tcp-close (car l))
+        (test-late-handshake cert key (fx- n 1)))))
+
+;; HTTP/2 frame of type ty with flags fl on stream sid.
+(def- frame ((ty i64) (fl i64) (sid i64) (body str)) -> str
+  (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-byte (len body)) (bytes-byte ty) (bytes-byte fl)
+                      (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte sid) body)))
+
+;; Send GET path as the first request of a new HTTP/2 connection. 130 and 135 are GET and https in the static table.
+(def- request-h2 ((port i64) (pub str) (path str)) -> tls/TLSConnection (!io !fs-ro)
+  (let ((c (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "h2"))))
+    (or (if (null c) nil
+          (tls/acr-tls-write c
+            (cat "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" (frame 4 0 0 "")
+                 (frame 1 5 1 (cat (bytes-byte 130) (bytes-byte 135) (bytes-byte 68) (bytes-byte (len path)) path
+                                   (bytes-byte 65) (bytes-byte 9) "localhost")))))
+        (error "FAIL: web_life_test: HTTP/2 request"))))
+
+;; Types of the frames in s from i on, each with a blank before it.
+(def- frame-types ((s str) (i i64)) -> str
+  (if (fx> (fx+ i 9) (len s)) ""
+    (cat " " (str (byte s (fx+ i 3)))
+         (frame-types s
+                      (fx+ i (fx+ 9 (fx+ (fx* 65536 (byte s i))
+                                         (fx+ (fx* 256 (byte s (fx+ i 1))) (byte s (fx+ i 2))))))))))
+
+;; Read c to its end: the frames that came, then "end" for an orderly end of TLS or "cut" for none.
+(def- rest-of ((c tls/TLSConnection) (got str)) -> str !io
+  (let ((r (tls/acr-tls-read c 5000)))
+    (cond ((null r) (cat (frame-types got 0) " cut")) ((stringp (cdr r)) (rest-of (car r) (cat got (cdr r))))
+          (t (progn (tls/acr-tls-close (car r)) (cat (frame-types got 0) " end"))))))
+
+;; Stop a server with an HTTP/2 connection that asked for path, with ms for the stop. The client gets its answer when
+;; it is quick, a goodbye (frame 7) when the connection has time for it, and always an orderly end of TLS, by which it
+;; can tell this from a stream that somebody cut. Every socket is closed. With clean the stop must be a clean one.
+(def- stop-h2 ((cert str) (key str) (path str) (ms i64) (clean bool) (want (list str))) -> bool
+  (!io !fs-ro !actors !try)
+  (let* (((me (pid (pid sym))) (self)) (pub (or (tls/acr-tls-cert-pubkey cert) "")) (none (len (open-sockets)))
+         (s (serve cert key me)) (c (request-h2 (ts/tls-web-server-port s) pub path)))
+    (if (equal path "/hold") (progn (holder) t) (nap 300))
+    (check (cat "outcome of a stop of HTTP/2 within " (str ms)) (or (stop s ms) (not clean)))
+    (let ((r (rest-of c "")))
+      (check (cat "end of HTTP/2 after a stop within " (str ms) ":" r) (all-in r want)))
+    (check "every HTTP/2 socket is closed" (at-most none 5000))))
+
+;; True when s holds each of xs.
+(def- all-in ((s str) (xs (list str))) -> bool
+  (or (null xs) (and (fx>= (string-find s (car xs) 0) 0) (all-in s (cdr xs)))))
+
+;; An idle connection, one whose request goes on, and one without time. The second case only records what happens today:
+;; the stop cuts the request and still calls itself clean, while the same request over HTTP/1.1 makes a stop unclean (see
+;; test-tls). Whether that is right is an open question, so change the case when it is answered. Two more are open and not
+;; covered: a stop within 250 ms leaves the listener and the client open, and so does a coordinator of HTTP/2 that dies.
+;; To the last case: A stop keeps its last 250 ms for connections
+;; whose actors it has to kill, and the acceptor just began to wait 250 ms for the next connection. So within 440 ms it
+;; finds the time of the connection over.
+(def- test-h2 ((cert str) (key str)) -> bool (!io !fs-ro !actors !try)
+  (stop-h2 cert key "/" 5000 t (list " 1 " " 7" " end"))
+  (stop-h2 cert key "/hold" 5000 t (list " 7" " end"))
+  (stop-h2 cert key "/hold" 440 nil (list " end")))
+
+;; Entry point: 42 when everything holds.
+(def main () -> i64 (!io !fs-ro !actors !try !exec)
+  (let (((la (pid wd/LeaseCmd)) (wd/lease-authority-start)))
+    (test-owner-ends la)
+    (test-handles la)
+    (wd/lease-stop la))
+  (test-foreign)
+  (test-expired nil)
+  (test-expired t)
+  (test-stop)
+  (test-changes)
+  (test-tls)
+  (let ((ck (tls/acr-tls-self-signed-cert)))
+    (test-late-handshake (car ck) (cdr ck) 4)
+    (test-h2 (car ck) (cdr ck)))
+  42)

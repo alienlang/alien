@@ -1,0 +1,82 @@
+;;; tests/web/server/dev_hub_program.aln -- The hub of web.dev_reload with clients that end in every way
+;;; Built by tests/web/module_copy_test.aln with a copy of lib/web/dev_reload.aln that exports the hub and its messages.
+;;; The hub has room for 8 clients. A client that says goodbye makes room, and so does one that is killed, fails or just
+;;; ends, for which only the hub's own watch can tell. Each does so once.
+
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import web.dev_reload :as dr)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: dev_hub_program: " label))))
+
+;; A client. The program tells it what to do by a text: "leave" says goodbye and stays, "count" gives the number of
+;; images, "fail" raises, and anything else just ends.
+(def- client ((hub (pid dr/DevRelHubCmd)) (me (pid str)) (n i64)) -> bool !actors
+  (recv-match
+    ((dr/DevRelWelcome ok _ _ rev _ _) (send me (cat (if ok "in " "full ") (str rev))) (client hub me n))
+    ((dr/DevRelSendBin _) (client hub me (fx+ n 1)))
+    ((dr/DevRelSendText what)
+     (cond
+       ((equal what "leave") (send hub (dr/DevRelLeave (self))) (client hub me n))
+       ((equal what "count") (send me (str n)) (client hub me n))
+       ((equal what "fail") (error "a client that fails"))
+       (t t)))))
+
+;; A new client that joins, and the hub's answer.
+(def- join ((hub (pid dr/DevRelHubCmd))) -> (pair (pid dr/DevRelClientMsg) str) !actors
+  (let* (((me (pid str)) (self)) ((c (pid dr/DevRelClientMsg)) (spawn (lambda () -> bool (client hub me 0)) nil)))
+    (send hub (dr/DevRelJoin c))
+    (cons c (recv-match (s s) ((:after 5000) "silent")))))
+
+;; Clients of the hub as it counts them.
+(def- count ((hub (pid dr/DevRelHubCmd))) -> i64 (!io !actors)
+  (let ((ref (net/acr-monotonic-ns)) ((me (pid dr/DevRelReply)) (self)))
+    (send hub (dr/DevRelInfo ref me))
+    (recv-match ((dr/DevRelAck r _ n) :when (fx= r ref) n) ((:after 5000) -1))))
+
+;; Wait up to 5 seconds for n clients.
+(def- counts ((hub (pid dr/DevRelHubCmd)) (n i64) (tries i64)) -> bool (!io !actors)
+  (cond ((fx= (count hub) n) t) ((fx= tries 0) nil)
+    (t (progn (recv-match ((:after 10) t)) (counts hub n (fx- tries 1))))))
+
+;; n clients that all get in, newest first.
+(def- joins ((hub (pid dr/DevRelHubCmd)) (n i64) (acc (list (pid dr/DevRelClientMsg)))) ->
+  (list (pid dr/DevRelClientMsg)) !actors
+  (if (fx= n 0) acc
+    (let ((j (join hub))) (check (cat "a client gets in: " (cdr j)) (equal (cdr j) "in 3"))
+      (joins hub (fx- n 1) (cons (car j) acc)))))
+
+;; Entry point: 42 when everything holds.
+(def main () -> i64 (!io !actors)
+  (let* (((hub (pid dr/DevRelHubCmd)) (spawn (lambda () -> bool (dr/hub-loop nil "sid" "app" 3 "AMBC" "")) nil))
+         (cs (joins hub 8 nil)))
+    (check "eight clients" (fx= (count hub) 8))
+    (check "a ninth one finds no place" (and (equal (cdr (join hub)) "full 3") (fx= (count hub) 8)))
+    (send hub (dr/DevRelJoin (car cs)))
+    (check "a client that joins again finds no place while the hub is full"
+           (equal (recv-match (s s) ((:after 5000) "silent")) "full 3"))
+    (sup/exit-actor (nth 0 cs) 'kill)
+    (check "a killed client makes room" (counts hub 7 500))
+    (send (nth 1 cs) (dr/DevRelSendText "fail"))
+    (check "a client that fails makes room" (counts hub 6 500))
+    (send (nth 2 cs) (dr/DevRelSendText "end"))
+    (check "a client that ends without a word makes room" (counts hub 5 500))
+    (send (nth 3 cs) (dr/DevRelSendText "leave"))
+    (check "a client that says goodbye makes room" (counts hub 4 500))
+    (sup/exit-actor (nth 3 cs) 'kill)
+    (recv-match ((:after 100) t))
+    (check "and does so once" (fx= (count hub) 4))
+    (send hub (dr/DevRelJoin (nth 4 cs)))
+    (check "a client that joins again gets its answer" (equal (recv-match (s s) ((:after 5000) "silent")) "in 3"))
+    (check "and counts once" (fx= (count hub) 4))
+    (joins hub 4 nil)
+    (check "all places can be taken again" (and (fx= (count hub) 8) (equal (cdr (join hub)) "full 3")))
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid dr/DevRelReply)) (self)))
+      (send hub (dr/DevRelPublish ref "AMBC2" me))
+      (check "a new image goes to eight"
+             (recv-match ((dr/DevRelAck r rev n) :when (fx= r ref) (and (fx= rev 4) (fx= n 8))) ((:after 5000) nil))))
+    (send (nth 4 cs) (dr/DevRelSendText "count"))
+    (check "each gets it once" (equal (recv-match (s s) ((:after 5000) "silent")) "1"))
+    42))

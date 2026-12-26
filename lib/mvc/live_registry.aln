@@ -27,6 +27,7 @@
     LaneMsg LnFwd LnCredit LnFenceDone LnStop
     LsMsg LsBound LsEvent LsRender LsGrant LsStop LrHeartbeatAck
     LiveReply LvAnswer LrExisting LrReserved LrBound LrFenced LrRevokeAck LrStatsIs
+    live-ingress-loop
     live-key live-cmd-ctl-p live-reg-send live-reg-call live-drain-replies
     live-registry-start live-registry-start-lane live-registry-drain live-registry-stop live-registry-drain! live-registry-stop!
     live-registry-revoke-sid!
@@ -226,20 +227,20 @@
   (def- req-fence-key ((c LiveRegCmd)) -> (? str) (match c ((LrFence _ k req _ _) (if req k nil)) (_ nil)))
 
   ;; One ingress lane: fwd forwarded so far, credited dequeued by the core, outstanding request-fence keys fs.
-  (def- lane-loop ((core (pid LiveRegCmd)) (window i64) (fwd i64) (credited i64) (fs (list str))) -> bool (!io !actors !try)
+  (def live-ingress-loop ((core (pid LiveRegCmd)) (window i64) (fwd i64) (credited i64) (fs (list str))) -> bool (!io !actors !try)
     (recv-match
       ((LnFwd c)
        (let ((fk (req-fence-key c)))
          (cond
-           ((fx>= (fx- fwd credited) window) (refuse-cmd c) (lane-loop core window fwd credited fs))
+           ((fx>= (fx- fwd credited) window) (refuse-cmd c) (live-ingress-loop core window fwd credited fs))
            ((and (not (null fk)) (or (fx>= (len fs) (fx/ window 4)) (not (null (member fk fs)))))
-            (refuse-cmd c) (lane-loop core window fwd credited fs))
-           ((safe-tell core c) (lane-loop core window (fx+ fwd 1) credited (if (null fk) fs (cons fk fs))))
-           (t (refuse-cmd c) (lane-loop core window fwd credited fs)))))
-      ((LnCredit total) (lane-loop core window fwd (if (fx> total credited) total credited) fs))
-      ((LnFenceDone k) (lane-loop core window fwd credited (str-remove fs k nil)))
+            (refuse-cmd c) (live-ingress-loop core window fwd credited fs))
+           ((safe-tell core c) (live-ingress-loop core window (fx+ fwd 1) credited (if (null fk) fs (cons fk fs))))
+           (t (refuse-cmd c) (live-ingress-loop core window fwd credited fs)))))
+      ((LnCredit total) (live-ingress-loop core window fwd (if (fx> total credited) total credited) fs))
+      ((LnFenceDone k) (live-ingress-loop core window fwd credited (str-remove fs k nil)))
       ((LnStop) t)
-      ((:after 1000) (if (__acr_rt_pid_alive core) (lane-loop core window fwd credited fs) t))))
+      ((:after 1000) (if (__acr_rt_pid_alive core) (live-ingress-loop core window fwd credited fs) t))))
 
   ;; xs without one occurrence of s.
   (def- str-remove ((xs (list str)) (s str) (acc (list str))) -> (list str)
@@ -1082,8 +1083,8 @@
              ((res/Ok gp)
               (let* (((core (pid LiveRegCmd)) (spawn (lambda () -> bool (core-boot cfg gp lane)) nil))
                      (w (livecfg-lane-window cfg))
-                     ((data (pid LaneMsg)) (spawn (lambda () -> bool (lane-loop core w 0 0 nil)) nil))
-                     ((ctl (pid LaneMsg)) (spawn (lambda () -> bool (lane-loop core w 0 0 nil)) nil)))
+                     ((data (pid LaneMsg)) (spawn (lambda () -> bool (live-ingress-loop core w 0 0 nil)) nil))
+                     ((ctl (pid LaneMsg)) (spawn (lambda () -> bool (live-ingress-loop core w 0 0 nil)) nil)))
                 (safe-tell core (LrInit data ctl))
                 (res/Ok (make-liveregistry core data ctl lane (livecfg-call-timeout-ms cfg) (livecfg-idle-ttl-ms cfg)
                           (livecfg-unattached-ttl-ms cfg) (ms/streambrokeropts-live-quiesce-ms o))))))))))

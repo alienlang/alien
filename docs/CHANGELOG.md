@@ -22,6 +22,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added [web](web-internals.md) tests for small decisions whose removal no test noticed, among them the byte credit of
   streams, conditional writes, rate-limit keys, object names, the cache order and files of an upload in progress.
   Escaping, routes and tokens are checked at every length and place, since they read several bytes at a time.
+- Added live [web](web-internals.md) tests for read leases, change events, TLS connection limits and stops, live view
+  visitors and grants, client workers that get old acknowledgements, and a host shutdown that has to report a part
+  that did not end in time.
 
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp*.aln` (VP8/VP8L still + animation) codecs

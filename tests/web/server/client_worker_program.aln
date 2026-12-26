@@ -1,0 +1,174 @@
+;;; tests/web/server/client_worker_program.aln -- The worker of web.client against a gate that this program plays
+;;; Built by tests/web/module_copy_test.aln with a copy of lib/web/client.aln that exports its worker loop and messages.
+;;; The program decides which answers the worker gets, in which order and how often:
+;;;   1. An answer counts only for the lease and the number the worker waits for. All others change nothing: the worker
+;;;      goes on asking. An acknowledgement that came twice must not pass for the next one, or a worker that has to end
+;;;      stays, and its place is lost until the client stops.
+;;;   2. A worker that is told to retire ends, and one that is acknowledged takes the next call.
+;;;   3. A call whose time is over is answered without a connection, and nobody waits for a gate that is gone.
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_http_pool :as pool)
+(import web.client_core :as cc)
+(import web.client :as wc)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: client_worker_program: " label))))
+
+;; Milliseconds of the monotonic clock.
+(def- now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
+
+;; A port on which nobody listens.
+(def- closed-port () -> i64 !io
+  (let ((l (net/acr-tcp-listen-opt 0)))
+    (if (null l) (error "FAIL: client_worker_program: listen") (progn (net/acr-tcp-close (car l)) (cdr l)))))
+
+;; Plan for calls to port on this machine with retries.
+(def- plan-of ((port i64) (retries i64)) -> cc/ClientPlan
+  (match (cc/client-cfg-validate
+           (cc/make-clientcfg 2 retries 60 600 5000 4096 16384 4096 (list port) t nil nil 5 5000 1 1 4 4096 8 8 2 5000))
+    ((res/Ok p) (cc/client-plan-with-loopback p t))
+    ((res/Err e) (error e))))
+
+;; A worker of this process, asking again every 40 milliseconds.
+(def- worker ((plan cc/ClientPlan) (gate (pid wc/GateMsg))) -> (pid wc/WorkerMsg) (!io !actors !fs-ro !try)
+  (let* ((hp (pool/http-pool-new (pool/make-httppoolopts 2 5000 5000 1 (map))))
+         (hooks (wc/make-clienttesthooks (map) nil nil nil nil 0 nil 0 40 0 nil nil nil))
+         ((w (pid wc/WorkerMsg)) (spawn (lambda () -> bool (wc/worker-loop gate hp plan "" "0123456789abcdef" hooks 1))
+                                        nil)))
+    (monitor w)
+    w))
+
+;; Lease n of worker 1, and call 70 + n under it with ms left. What was said before is forgotten.
+(def- lease ((n i64)) -> cc/ClientLease (cc/make-clientlease 1 n))
+(def- assign ((w (pid wc/WorkerMsg)) (plan cc/ClientPlan) (port i64) (n i64) (ms i64)) -> bool (!io !actors)
+  (quiet)
+  (let (((me (pid wc/CallerReply)) (self)))
+    (match (cc/client-req-validate plan (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str port) "/x") nil "" nil
+                                                           "s" nil))
+      ((res/Ok hop) (send w (wc/WkAssign (lease n) (fx+ 70 n) hop 0 0 (fx+ (now-ms) ms) me)) t)
+      ((res/Err _) (error "FAIL: client_worker_program: request")))))
+
+;; The next message of the worker to its gate: what it is with its numbers, or "-" after ms without one.
+(def- heard ((ms i64)) -> str !actors
+  (let ((n (lambda ((l cc/ClientLease)) -> str
+             (cat (str (cc/clientlease-worker-id l)) "." (str (cc/clientlease-assign-gen l))))))
+    (recv-match
+      ((wc/CgHop l h _ _ _ _ _) (cat "hop " (funcall n l) " " (str h)))
+      ((wc/CgHopDone l h q g _ _) (cat "done " (funcall n l) " " (str h) " " (str q) " " (str g)))
+      ((wc/CgFree l q _) (cat "free " (funcall n l) " " (str q)))
+      ((wc/CgRetryAt l q r _ _ _ _ _ _ _ _) (cat "retry " (funcall n l) " " (str q) " " (str r)))
+      ((:after ms) "-"))))
+
+;; The worker says want now and again, so it still waits.
+(def- still ((label str) (want str)) -> bool !actors
+  (let ((a (heard 5000)) (b (heard 5000)))
+    (check (cat label ": " a ", then " b ", not " want) (and (equal a want) (equal b want)))))
+
+;; Forget what the worker has said so far.
+(def- quiet () -> bool !actors (if (equal (heard 0) "-") t (quiet)))
+
+;; How the call with number ref ended: attempts, or -1 for a timeout, or -2 for no answer.
+(def- ended ((ref i64)) -> i64 !actors
+  (recv-match
+    ((wc/CgDone r (cc/ClientFail (cc/ClientErrTimeout) n)) :when (and (fx= r ref) (fx>= n 0)) -1)
+    ((wc/CgDone r (cc/ClientFail _ n)) :when (fx= r ref) n)
+    ((:after 5000) -2)))
+
+;; True when w ends within ms.
+(def- gone ((w (pid wc/WorkerMsg)) (ms i64)) -> bool !actors
+  (recv-match ((list 'down p _) :when (equal p w) t) ((:after ms) nil)))
+
+;; Answers of the gate that are not for hop 1 of lease n: another hop, an older and a newer lease, another worker.
+(def- wrong-hops ((w (pid wc/WorkerMsg)) (n i64)) -> bool !actors
+  (send w (wc/WkHopOk (lease n) 2 9 nil))
+  (send w (wc/WkHopOk (lease (fx- n 1)) 1 9 nil))
+  (send w (wc/WkHopOk (cc/make-clientlease 2 n) 1 9 nil))
+  (send w (wc/WkHopDenied (lease n) 2 (cc/ClientErrBusy)))
+  (send w (wc/WkHopDenied (lease (fx+ n 1)) 1 (cc/ClientErrBusy)))
+  t)
+
+;; Acknowledgements that are not for number q of lease n, of both kinds.
+(def- wrong-acks ((w (pid wc/WorkerMsg)) (n i64) (q i64)) -> bool !actors
+  (send w (wc/WkAck (lease n) (fx- q 1)))
+  (send w (wc/WkAck (lease n) (fx+ q 1)))
+  (send w (wc/WkAck (lease (fx- n 1)) q))
+  (send w (wc/WkAck (cc/make-clientlease 2 n) q))
+  (send w (wc/WkAckRetire (lease n) (fx- q 1)))
+  (send w (wc/WkAckRetire (lease (fx- n 1)) q))
+  (send w (wc/WkAckRetire (cc/make-clientlease 2 n) q))
+  t)
+
+;; One call under lease n up to its last message, with wrong answers before each right one. The first acknowledgement
+;; comes twice, as from a gate that was slow and got the question twice. want is the last message.
+(def- call ((w (pid wc/WorkerMsg)) (plan cc/ClientPlan) (port i64) (n i64) (want str)) -> bool (!io !actors)
+  (let ((id (cat "1." (str n))))
+    (assign w plan port n 5000)
+    (check "a hop is asked for" (equal (heard 5000) (cat "hop " id " 1")))
+    (wrong-hops w n)
+    (check "no connection without the right answer" (equal (heard 150) "-"))
+    (send w (wc/WkHopOk (lease n) 1 7 nil))
+    (still "the hop is reported" (cat "done " id " 1 1 7"))
+    (wrong-acks w n 1)
+    (quiet)
+    (still "the hop is reported until it is acknowledged" (cat "done " id " 1 1 7"))
+    (quiet)
+    (send w (wc/WkAck (lease n) 1))
+    (send w (wc/WkAck (lease n) 1))
+    (still "the end is reported" want)
+    (wrong-acks w n 2)
+    (quiet)
+    (still "the end is reported until it is acknowledged" want)))
+
+;; Leases 1 and 2 are acknowledged and the same worker takes both. After lease 3 it has to retire.
+(def- test-answers () -> bool (!io !actors !fs-ro !try)
+  (let* ((port (closed-port)) (plan (plan-of port 0)) ((me (pid wc/GateMsg)) (self)) (w (worker plan me)))
+    (call w plan port 1 "free 1.1 2")
+    (check "the caller has its answer" (fx= (ended 71) 1))
+    (send w (wc/WkAck (lease 1) 2))
+    ;; Answers to old questions that find the worker idle do not end it.
+    (send w (wc/WkAckRetire (lease 1) 2))
+    (wrong-acks w 1 2)
+    (wrong-hops w 1)
+    (call w plan port 2 "free 1.2 2")
+    (send w (wc/WkAck (lease 2) 2))
+    (call w plan port 3 "free 1.3 2")
+    (send w (wc/WkAckRetire (lease 3) 2))
+    (check "a worker that is told to retire ends" (gone w 5000))))
+
+;; The same for a call that is tried again later, whose place is given back with the time to wake.
+(def- test-retry () -> bool (!io !actors !fs-ro !try)
+  (let* ((port (closed-port)) (plan (plan-of port 1)) ((me (pid wc/GateMsg)) (self)) (w (worker plan me)))
+    (call w plan port 4 "retry 1.4 2 74")
+    (check "the caller has no answer yet" (recv-match ((wc/CgDone r _) :when (fx= r 74) nil) ((:after 100) t)))
+    (send w (wc/WkAckRetire (lease 4) 2))
+    (check "it retires too" (gone w 5000))))
+
+;; A refused hop and a call that waited too long end without a connection. Nobody waits for a gate that has ended.
+(def- test-ends () -> bool (!io !actors !fs-ro !try)
+  (let* ((port (closed-port)) (plan (plan-of port 0)) ((me (pid wc/GateMsg)) (self)) (w (worker plan me)))
+    (assign w plan port 5 5000)
+    (check "a hop is asked for" (equal (heard 5000) "hop 1.5 1"))
+    (send w (wc/WkHopDenied (lease 5) 1 (cc/ClientErrBusy)))
+    (check "a refused hop ends the call" (and (fx= (ended 75) 0) (equal (heard 5000) "free 1.5 1")))
+    (send w (wc/WkAck (lease 5) 1))
+    (quiet)
+    (assign w plan port 6 -1)
+    (check "a call that waited too long asks for nothing" (and (equal (heard 5000) "free 1.6 1") (fx= (ended 76) -1)))
+    (send w (wc/WkAck (lease 6) 1))
+    (send w (wc/WkStop))
+    (check "a stopped worker ends" (gone w 5000)))
+  (let* ((port (closed-port)) (plan (plan-of port 0)) ((dead (pid wc/GateMsg)) (spawn (lambda () -> bool t) nil))
+         (w (worker plan dead)))
+    (assign w plan port 7 60000)
+    (check "nobody waits for a gate that is gone" (gone w 20000))
+    (check "and the caller has an answer" (fx>= (ended 77) -1))))
+
+;; Entry point: 42 when everything holds.
+(def main () -> i64 (!io !actors !fs-ro !try)
+  (test-answers)
+  (test-retry)
+  (test-ends)
+  42)

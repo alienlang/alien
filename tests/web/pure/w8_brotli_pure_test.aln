@@ -602,6 +602,41 @@
               (let ((packed (bh/br-pack-cmap (i32-vec-make 1 999) (i32-vec-make 1 42) t)))
                 (and (fx= (i32-vec-len packed) 1) (fx= (i32-vec-ref packed 0) 0)))))))
 
+;; Stream with a window of 1,008 bytes: 2,000 plain bytes "a..z" in turn, then one copy of 4 bytes from distance
+;; 765 + extra. With more set, a plain byte and an empty last block follow, so that the fast loop has enough input.
+(def- window-stream ((extra i64) (more bool)) -> str
+  (let* ((w0 (bw-put (bw-put (bw-put (bw-new) 1 1) 0 3) 2 3))                    ;; WBITS=10
+         (w1 (bw-put (bw-put (bw-put (bw-put (bw-put w0 0 1) 0 2) 1999 16) 1 1) 0 5))
+         (w2 (window-plain w1 0))
+         (w3 (bw-put (bw-put w2 (if more 0 1) 1) 0 (if more 0 1)))               ;; ISLAST, not empty
+         (w4 (bw-put (bw-put w3 0 2) 3 16))                                      ;; MLEN=4
+         (w5 (bw-put (bw-put w4 0 (if more 1 0)) 0 13))                          ;; one block type each, NPOSTFIX=NDIRECT=0, one tree each
+         (w6 (bw-simple1 (bw-simple1 (bw-simple1 w5 0 8) 130 10) 31 6))          ;; insert 0, copy 4, distance code 31
+         (w7 (bw-put w6 extra 8)))
+    (if (not more) (bw-finish w7)
+      (let* ((w8 (bw-put (bw-put (bw-put (bw-put w7 0 1) 0 2) 63 16) 1 1))
+             (w9 (if (fx> (bw-bc w8) 0) (bw-put w8 0 (fx- 8 (bw-bc w8))) w8)))
+        (bw-finish (bw-put (bw-put-rep w9 33 8 64) 3 2))))))
+
+;; Write the plain bytes from i to 1,999.
+(def- window-plain ((w Bw) (i i64)) -> Bw
+  (if (fx= i 2000) w (window-plain (bw-put w (fx+ 97 (fxmod i 26)) 8) (fx+ i 1))))
+
+;; The 4 bytes after the plain ones, or "" when the stream is refused.
+(def- window-copy ((d br/BrotliDict) (extra i64) (more bool)) -> str
+  (match (br/brotli-decompress-limits d (window-stream extra more) 4096 65536)
+    ((br/BrotliOk o) (if (fx= (len o) (if more 2068 2004)) (sub o 2000 2004) "")) (_ "")))
+
+;; A copy reaches back to the start of the window, 1,008 bytes, although 2,000 are there. One further is the first word
+;; of the dictionary with 4 letters, and two further the second one (RFC 7932 Sections 4 and 8).
+(def- test-window-distance ((d br/BrotliDict)) -> bool
+  (and (chk "distance 1008 copies, slow loop" (equal (window-copy d 243 nil) "efgh"))
+       (chk "distance 1009 is a word, slow loop" (equal (window-copy d 244 nil) "time"))
+       (chk "distance 1010 is a word, slow loop" (equal (window-copy d 245 nil) "down"))
+       (chk "distance 1008 copies, fast loop" (equal (window-copy d 243 t) "efgh"))
+       (chk "distance 1009 is a word, fast loop" (equal (window-copy d 244 t) "time"))
+       (chk "distance 1010 is a word, fast loop" (equal (window-copy d 245 t) "down"))))
+
 ;; Run all pure RFC 7932 Brotli conformance, precedence, aux-cap, and wiring checks.
 (def main () -> str
   (match (br/brotli-dict-load)
@@ -613,6 +648,7 @@
               (test-rfc-bit-conformance d)
               (test-hostile-work-streams d)
               (test-small-window-300k d)
+              (test-window-distance d)
               (test-precedence-and-aux-caps d)
               (test-fast-path-edges d)
               (test-huff-forged-bounds)

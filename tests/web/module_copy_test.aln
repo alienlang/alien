@@ -1,0 +1,120 @@
+#!/usr/bin/env alien-run
+;;; tests/web/module_copy_test.aln -- Runs parts of lib/web and lib/mvc that are not public, and limits with small
+;;; numbers. Each program below is built with a copy of one shipped module that differs in one line: a longer export
+;;; list, or a smaller number. The copy comes before lib/ in the search path. Every other line is the shipped one, and
+;;; the script stops when the line is not where it was.
+;;;   1. client_worker_program.aln: the worker loop of web.client against a gate that the program plays.
+;;;   2. dev_hub_program.aln: the hub of web.dev_reload with clients that end in every way.
+;;;   3. tls_cap_program.aln: how many connections an acceptor of web.tls_split holds, with a budget of 17 or 36
+;;;      instead of 2,048 descriptors.
+;;;   4. mvc_stop_program.aln: the orderly stop of mvc.app_unified when one of its parts does not end.
+;;; A run counts only when the program ends with status 0 and prints 42. The script says how many runs there were, and
+;;; refuses the name of a program that it does not have.
+;;; usage: alien-run --lib-dir lib tests/web/module_copy_test.aln [LIB-DIR [PROGRAM]]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "module_copy_test FAIL: " label))))
+
+;; One change: in lib/<file> the text old, which occurs once, is new.
+(struct Edit (file str) (old str) (new str))
+
+;; Write the changed copies es to d.
+(def- copies ((lib str) (d str) (es (list Edit))) -> bool (!io !fs !fs-ro !exec)
+  (or (null es)
+      (let* ((e (car es)) (old (edit-old e)) (new (edit-new e)) (src (read-file (cat lib "/" (edit-file e))))
+             (copy (s/replace-all src old new)))
+        (check (cat "one place for the change in " (edit-file e))
+               (and (fx> (string-find src old 0) 0) (fx= (len copy) (fx+ (len src) (fx- (len new) (len old))))))
+        (sh/mkdir-p (cat d (if (string-eq-at (edit-file e) 0 "mvc/") "/mvc" "/web")))
+        (write-file (cat d "/" (edit-file e)) copy)
+        (copies lib d (cdr es)))))
+
+;; True when a program that ended with status and printed out ran to its end and all its checks held.
+(def- done ((status i64) (out str)) -> bool
+  (and (fx= status 0) (equal (s/trim out) "42")))
+
+;; Programs that fail, say nothing or say something else are refused.
+(def- test-done () -> bool (!io !fs-ro !exec)
+  (let ((one (lambda ((script str)) -> bool
+               (let ((r (sh/exec-timeout 20 nil (list "/bin/sh" "-c" script) ""))) (done (at r 0) (at r 1))))))
+    (check "a good program" (one "echo 42"))
+    (check "a program that fails after its last line" (not (or (one "echo 42; exit 73") (one "echo 42; kill -9 $$"))))
+    (check "a program that says nothing or something else" (not (or (one "true") (one "echo 421"))))))
+
+;; Build program, if only is its name or empty, at level opt with the changed copies es. Run its main on the arguments
+;; args with one and with four schedulers. Gives the number of runs.
+(def- run ((lib str) (only str) (program str) (es (list Edit)) (opt str) (args str)) -> i64
+  (!io !fs !fs-ro !exec !try)
+  (if (not (or (equal only "") (equal only program))) 0
+   (sh/with-temp-dir "module-copy"
+    (lambda ((d str)) -> i64
+      (let* ((bin (cat d "/program"))
+             (go (lambda ((n str)) -> bool
+                   (let ((r (sh/exec-timeout 120 (list (cons "ALIEN_ACR_WORKERS" n))
+                              (list bin "--call" "main" "--args" args) "")))
+                     (check (cat program " " opt " " args " with " n " schedulers: status " (str (at r 0)) " " (at r 1)
+                                 (at r 2))
+                            (done (at r 0) (at r 1)))))))
+        (copies lib d es)
+        (let ((b (sh/exec-timeout 300 nil
+                   (list "build/alien" "--acr" "--strict-types" opt "--lib-dir" d "--lib-dir" lib "--file"
+                         (cat "tests/web/server/" program ".aln") "--bin" bin) "")))
+          (check (cat "build of " program " " opt ": " (at b 1) (at b 2)) (fx= (at b 0) 0)))
+        (go "1")
+        (go "4")
+        2)))))
+
+;; The text (export first, with more names before first.
+(def- more ((names str) (first str)) -> str (cat "(export " names " " first))
+
+;; Programs that a call without a name, or with the name only, has to build. No other name is good.
+(def- cases ((only (? str))) -> i64
+  (cond ((null only) 5) ((equal only "tls_cap_program") 2)
+        ((or (equal only "client_worker_program") (equal only "dev_hub_program") (equal only "mvc_stop_program")) 1)
+        (t 0)))
+
+;; The programs at level opt. Gives the number of runs.
+(def- level ((lib str) (only str) (opt str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((worker (run lib only "client_worker_program"
+                   (list (make-edit "web/client.aln" "(export Client client-p"
+                           (more (cat "worker-loop CallerReply CgDone WorkerMsg WkAssign WkHopOk WkHopDenied WkAck"
+                                      " WkAckRetire WkStop GateMsg CgHop CgHopDone CgRetryAt CgFree")
+                                 "Client client-p")))
+                   opt "()"))
+         (hub (run lib only "dev_hub_program"
+                (list (make-edit "web/dev_reload.aln" "    DEV-RELOAD-SUBPROTO DEV-RELOAD-WS-PATH"
+                        (cat "    hub-loop DevRelClientMsg DevRelWelcome DevRelSendBin DevRelSendText DevRelReply"
+                             " DevRelAck DevRelHubCmd DevRelJoin DevRelLeave DevRelPublish DevRelInfo"
+                             " DEV-RELOAD-SUBPROTO DEV-RELOAD-WS-PATH")))
+                opt "()"))
+         (cap (lambda ((budget str) (args str)) -> i64
+                (run lib only "tls_cap_program"
+                  (list (make-edit "web/types.aln" "(make-socketbudget 2048 1024)"
+                                   (cat "(make-socketbudget " budget " 1024)"))) opt args)))
+         (cap1 (cap "17" "(1 16 20)"))
+         (cap4 (cap "36" "(4 8 60)"))
+         (stop (run lib only "mvc_stop_program"
+                 (list (make-edit "mvc/app_unified.aln" "(export\n    MvcTransportCfg make-mvctransportcfg\n"
+                         (more "execute-drain-stop mvcunifiedhandle-uh FlagWatchCmd SigWatchCmd"
+                               "MvcTransportCfg make-mvctransportcfg\n"))
+                       (make-edit "mvc/app.aln" "    MvcRuntimeHandle mvc-runtime-boot-no-listeners"
+                         (cat "    mvcruntimehandle-with-jobs mvcruntimehandle-with-maintenance"
+                              " MvcRuntimeHandle mvc-runtime-boot-no-listeners")))
+                 opt "()")))
+    (fx+ (fx+ worker hub) (fx+ (fx+ cap1 cap4) stop))))
+
+;; Script entry. Every program runs at two levels, each time with one and with four schedulers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av0 (cdr (sys-argv))) (av (if (and (pairp av0) (equal (car av0) "--")) (cdr av0) av0))
+         (lib (if (null av) "lib" (car av)))
+         (only (if (or (null av) (null (cdr av))) nil (car (cdr av)))) (wanted (cases only)))
+    (check (cat "a program of this test: " (or only "")) (fx> wanted 0))
+    (test-done)
+    (let ((n (fx+ (level lib (or only "") "-O2") (level lib (or only "") "-O1"))))
+      (check (cat "every run: " (str n)) (fx= n (fx* 4 wanted)))
+      (print (cat "PASS module_copy_test: " (str n) " runs")))
+    0))

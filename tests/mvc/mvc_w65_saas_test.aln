@@ -1167,6 +1167,11 @@
      (if (null vs) -1 (match (car vs) ((mdl/ValRows rows) (len rows)) (_ -1))))
     ((res/Err _) -1)))
 
+;; Wait up to 10 * n milliseconds for the first row of table tid, and 100 for others that should not come.
+(def- wait-row ((repo mdl/MvcRepo) (tid i64) (n i64)) -> bool (!io !actors)
+  (if (or (fx> (durable-cache-row-count repo tid) 0) (fx<= n 0)) (recv-match ((:after 100) t))
+    (progn (recv-match ((:after 10) t)) (wait-row repo tid (fx- n 1)))))
+
 ;; Dependencies for the live Wave 7 SaaS integration controller.
 (struct W7Deps (svc app/MvcServices) (cache wc/CacheHandle) (sum-plan ch/ResponseCachePlan))
 
@@ -1694,7 +1699,7 @@
                 (list (mdl/OpPutRow (w7doc-table-id) (w7doc->dbrow d1) 0))))
          (_live1 (w7-verify-plans-and-cache port pub host tok-a tok-b cache1))
          (_live2 (w7-verify-optimistic-and-rate port pub host tok-a tok-b))
-         (_fl (recv-match ((:after 100) t)))
+         (_fl (wait-row (prod/mvc-prod-repo h1) 16 500))
          (persisted-rows (durable-cache-row-count (prod/mvc-prod-repo h1) 16))
          (_cs1 (wc/cache-stop cache1 (fx+ (net/acr-monotonic-ns) 2000000000)))
          (cr1-ok (cr/cache-repo-stop cr1 (fx+ (net/acr-monotonic-ns) 3000000000)))
@@ -1866,6 +1871,58 @@
            (not (has-p ts-txt "blob_gen"))))
     8))
 
+;; ---------------------------------------------------------------------------
+;; 12. Outcome of a shutdown when one part is late
+;; ---------------------------------------------------------------------------
+
+;; A connection that a test keeps in its own mailbox, among other messages.
+(data Kept (Kept (conn tls/TLSConnection)))
+
+;; Start a TLS server whose stop hook answers hook, if it is given a time at most 28 seconds ahead, let trouble happen
+;; on it, and stop it with ms milliseconds for requests.
+(def- outcome-of ((cert str) (priv str) (ms i64) (hook bool)
+                  (trouble (fn (appu/MvcUnifiedHandle) bool (!io !actors !fs-ro))))
+    -> trc/ShutdownOutcome (!io !actors !try !fs-ro !fs)
+  (let ((tcfg (appu/mvc-transport-unified (unified/unified-mvc-tls-cfg "127.0.0.1" 0 cert priv)
+                (unified/make-unifiedmvcopts nil t nil t) ms (trc/ShutdownNone))))
+    (match (appu/mvc-serve-unified-wrapped (mk-mem-app-cfg) tcfg nil (must-w65-routes) t
+             (lambda ((_rt app/MvcRuntimeHandle)) -> (res/Result bool str) (res/Ok t))
+             (lambda ((_c bool) (_rt app/MvcRuntimeHandle) (_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "part"))
+             app/mvc-no-jobs
+             (lambda ((c bool) (_rt app/MvcRuntimeHandle) (_port i64) (_o str)) -> (res/Result bool str) (res/Ok c))
+             (lambda ((_c bool) (dl i64)) -> bool
+               (let ((left (fx- dl (net/acr-monotonic-ns)))) (and hook (fx> left 0) (fx<= left 28000000000)))))
+      ((res/Err e) (error (cat "mvc_w65_saas_test FAIL: outcome boot: " e)))
+      ((res/Ok p)
+       (chk "trouble arranged" (funcall trouble (car p)))
+       (appu/mvc-unified-drain-stop (car p) ms)))))
+
+;; A shutdown is graceful only when the requests, the listeners and the stop hook of the application all ended in time.
+;; One of them is late in each of three cases: a hook that says so, a request that never leaves, and an idle connection
+;; that has to be cut.
+(def- test-shutdown-outcomes ((cert str) (priv str) (pub str)) -> i64 (!io !actors !try !fs-ro !fs)
+  (let ((late (lambda ((o trc/ShutdownOutcome)) -> bool (match o ((trc/ShutdownDeadlineExpired) t) (_ nil))))
+        ((keep (pid Kept)) (self)))
+    (chk "outcome-all-in-time"
+         (not (funcall late (outcome-of cert priv 5000 t (lambda ((_h appu/MvcUnifiedHandle)) -> bool t)))))
+    (chk "outcome-late-hook"
+         (funcall late (outcome-of cert priv 5000 nil (lambda ((_h appu/MvcUnifiedHandle)) -> bool t))))
+    (chk "outcome-late-request"
+      (funcall late (outcome-of cert priv 300 t
+                      (lambda ((h appu/MvcUnifiedHandle)) -> bool
+                        (not (null (proxy/drain-enter-req (app/mvc-runtime-drain-coord (appu/mvc-unified-runtime h)))))))))
+    (chk "outcome-idle-connection"
+      (funcall late (outcome-of cert priv 300 t
+                      (lambda ((h appu/MvcUnifiedHandle)) -> bool
+                        (let* ((port (appu/mvc-unified-port h))
+                               (c (need "idle connect" (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "http/1.1"))))
+                               (c1 (need "idle write" (tls/acr-tls-write c (cat "GET /ok HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\n\r\n"))))
+                               (rd (need "idle read" (tls/acr-tls-read c1 3000))))
+                          (send keep (Kept (car rd)))
+                          (and (stringp (cdr rd)) (has-p (or (cdr rd) "") "200 OK")))))))
+    (tls/acr-tls-close (recv-match ((Kept c) c) ((:after 1000) (error "FAIL: no idle connection"))))
+    4))
+
 ;; Entry point executing all Wave 6.5 & Wave 7 SaaS end-to-end integration test suites and returning 42.
 (def main () -> i64 (!io !actors !try !fs-ro !fs !exec)
   (let* ((env-root (app/mvc-app-secret-env "ALIEN_MVC_TEST_DIR"))
@@ -1887,7 +1944,8 @@
          (c9 (test-w7-saas-batteries-live tmp-root cert priv pub))
          (c10 (test-mvc-serve-prod-ex cert priv pub))
          (c11 (test-w7-openapi-loopback-and-drift))
-         (total (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 (fx+ c10 c11))))))))))))
+         (c12 (test-shutdown-outcomes cert priv pub))
+         (total (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 (fx+ c10 (fx+ c11 c12)))))))))))))
     (if own-tmp (sys-exec (list "rm" "-rf" "--" tmp-root) "") nil)
     (print (cat "PASS mvc_w65_saas_test (" (str total) " checks)"))
     42))

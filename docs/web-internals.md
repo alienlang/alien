@@ -72,9 +72,6 @@ Or run individual suites from the repository root. Pure suites build under `--ca
 - **[`web_domain_test`](../tests/web/pure/web_domain_test.aln)**
   - **Covers:** Whole input domains of small decisions: header bytes, webhook targets, conditional requests, rate limits and stream credit
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/web_domain_test.aln --run main`
-- **[`web_words_test`](../tests/web/pure/web_words_test.aln)**, **[`web_rules_test`](../tests/web/pure/web_rules_test.aln)**
-  - **Covers:** Every length and place of the word-wise loops (escaping, routes, tokens), and rules over all small cases (JWT claims, token buckets, ranges, static files, answers to `HEAD`, WebSocket masks, outgoing requests)
-  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/web_words_test.aln --run main`
 - **[`pure_web_test`](../tests/web/pure/pure_web_test.aln)**
   - **Covers:** Routing, HTML, middleware (JWT, cookies, CSRF, gzip), RPC projections
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/pure_web_test.aln --run main`
@@ -120,6 +117,15 @@ Or run individual suites from the repository root. Pure suites build under `--ca
 - **[`data_perf_test`](../tests/web/server/data_perf_test.aln)**
   - **Covers:** `LeaseAuthority` fast paths and fencing invariants
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/data_perf_test.aln --run main`
+- **[`web_words_test`](../tests/web/pure/web_words_test.aln)**, **[`web_rules_test`](../tests/web/pure/web_rules_test.aln)**
+  - **Covers:** Every length and place of the word-wise loops (escaping, routes, tokens), and rules over all small cases (JWT claims, token buckets, ranges, static files, answers to `HEAD`, WebSocket masks, outgoing requests)
+  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/web_words_test.aln --run main`
+- **[`module_copy_test`](../tests/web/module_copy_test.aln)**
+  - **Covers:** Parts that are not public, built from copies of their modules with a longer export list: the client worker, the dev-reload hub, the connection limit, and a host stop with a part that does not end
+  - **Command:** `./build/alien-run --lib-dir lib tests/web/module_copy_test.aln`
+- **[`web_life_test`](../tests/web/server/web_life_test.aln)**
+  - **Covers:** Ends of read leases, repeated and missing change events, and the handles, limit and stop of TLS connections
+  - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/web_life_test.aln --run main`
 - **[`cdc_perf_test`](../tests/web/server/cdc_perf_test.aln)**
   - **Covers:** `CdcBroker` subscriber table churn, credit exhaustion, sticky gaps, resync acks, the 1,024 cap
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/cdc_perf_test.aln --run main`

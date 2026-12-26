@@ -574,9 +574,29 @@
         ((res/Err (whc/WebhookErrInvalidUrl)) t) (_ nil)))
     t))
 
+;; Only the worker that holds a lease gets a connection with it: not with an older lease, nor after its work has ended.
+;; A report that comes again under an old number does not give back the connection of a later request.
+(def- test-gate-leases () -> bool
+  (let* ((p (test-plan 2 2 t nil)) (st0 (cc/gate-state-new p))
+         (a (cc/gate-assign-worker st0 1 10 0 9000)) (l1 (car a)) (st1 (cdr a)) (org "https://a.test") (pk "k1")
+         (hop (lambda ((st cc/GateState) (l cc/ClientLease) (i i64)) -> (? cc/GateState)
+                (match (cc/gate-hop-admit st l i org pk "s" 1000) ((cc/GateHopOk s1 _ _) s1) (_ nil))))
+         (st2 (or (hop st1 l1 1) (error "FAIL: first hop")))
+         (st3 (cdr (cc/gate-hop-done st2 l1 1 1 1 (cc/BrSuccess) 1001)))
+         (st4 (or (hop st3 l1 2) (error "FAIL: second hop")))
+         (again (cdr (cc/gate-hop-done st4 l1 2 1 1 (cc/BrSuccess) 1002)))
+         (b (cc/gate-assign-worker again 2 20 0 9000)) (st5 (or (hop (cdr b) (car b) 1) (error "FAIL: other worker")))
+         (c (cc/gate-assign-worker st5 3 30 0 9000)))
+    (chk "an older lease gets no connection" (null (hop st1 (cc/make-clientlease 1 (fx- (cc/clientlease-assign-gen l1) 1)) 1)))
+    (chk "a lease that has ended gets no connection" (null (hop (cdr (cc/gate-free st2 l1 1 t)) l1 2)))
+    (chk "an old report does not free a later connection" (null (hop (cdr c) (car c) 1)))
+    (chk "the report of that connection frees it"
+      (let* ((s6 (cdr (cc/gate-hop-done (cdr c) l1 2 2 1 (cc/BrSuccess) 1003)))) (not (null (hop s6 (car c) 1)))))))
+
 ;; Run all pure web.client_core tests without capabilities.
 (def main () -> str
   (if (and (test-cfg-validation) (test-req-validation) (test-redirects-core) (test-redirects-cross-origin)
+           (test-gate-leases)
            (test-retry-ip-trace) (test-breaker) (test-gate-reservations) (test-gate-leases-wedged)
            (test-gate-breaker-bound-and-crash) (test-uri-checked-cve-regress))
     "PASS w8_client_pure_test" (error "FAIL w8_client_pure_test")))

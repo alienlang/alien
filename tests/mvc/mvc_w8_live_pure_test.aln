@@ -571,6 +571,13 @@
 ;; Event with incarnation inst, action id aid and sequence sq.
 (def- ev ((inst str) (aid str) (sq i64)) -> lc/LiveEvent (lc/make-liveevent inst aid sq "add" (list (cons "title" "x"))))
 
+;; After event 1, of the numbers sq to 20 only 2 runs. The others are refused, also the ones ahead of it.
+(def- only-next ((st lc/LiveState) (inst str) (sq i64)) -> bool
+  (or (fx= sq 21)
+      (and (eq (match (lc/live-event-admit st inst (ev inst "bbbbbbbbbbbbbbbb" sq)) ((lc/AdmitRun) t)
+                 ((lc/AdmitStale e) (not (fx= e 1))) (_ t)) (fx= sq 2))
+           (only-next st inst (fx+ sq 1)))))
+
 ;; live-event-admit ordering: wrong incarnation first, then the 16-entry replay cache, then the sequence.
 (def- test-admit () -> bool
   (let* ((inst "0123456789abcdef") (st0 (lc/make-livestate 0 0 0 (lc/live-snap-empty) (lc/make-livebinding "t" 7 1 inst) nil))
@@ -579,6 +586,7 @@
     (and (chk "run at ev + 1" (match (lc/live-event-admit st0 inst (ev inst "aaaaaaaaaaaaaaaa" 1)) ((lc/AdmitRun) t) (_ nil)))
          (chk "wrong inst first" (match (lc/live-event-admit st1 inst (ev "ffffffffffffffff" "aaaaaaaaaaaaaaaa" 2)) ((lc/AdmitWrongInst) t) (_ nil)))
          (chk "cached aid with any seq" (match (lc/live-event-admit st1 inst (ev inst "aaaaaaaaaaaaaaaa" 99)) ((lc/AdmitCached e s) (and (fx= e 1) (fx= s 2))) (_ nil)))
+         (chk "only the next seq runs" (only-next st1 inst 0))
          (chk "stale seq" (match (lc/live-event-admit st1 inst (ev inst "bbbbbbbbbbbbbbbb" 1)) ((lc/AdmitStale e) (fx= e 1)) (_ nil)))
          (chk "cache keeps 16" (fx= (len (lc/livestate-aids st17)) 16))
          (chk "oldest aid evicted" (match (lc/live-event-admit st17 inst (ev inst "aaaaaaaaaaaaaaaa" 2)) ((lc/AdmitStale _) t) (_ nil))))))

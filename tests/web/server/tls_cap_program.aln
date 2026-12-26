@@ -1,0 +1,59 @@
+;;; tests/web/server/tls_cap_program.aln -- How many connections the acceptors of a TLS server hold
+;;; Built by tests/web/module_copy_test.aln with a copy of lib/web/types.aln that has a smaller socket budget, so that
+;;; the limit is exact and needs few sockets. An acceptor closes what is over its share at once.
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import web.types :as wt)
+(import web.tls_split :as ts)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: tls_cap_program: " label))))
+
+;; Let ms pass.
+(def- nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; n silent connections to port.
+(def- crowd ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx= n 0) acc
+    (let ((c (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+      (if (null c) (error "FAIL: tls_cap_program: connect") (crowd port (fx- n 1) (cons c acc))))))
+
+;; Those of cs that the server has closed, or that it still holds when open is true.
+(def- of-kind ((cs (list i64)) (open bool)) -> (list i64) !io
+  (if (null cs) nil
+    (let ((closed (equal (net/acr-tcp-read-opt (car cs) 1 1) "")) (rest (of-kind (cdr cs) open)))
+      (if (eq closed open) rest (cons (car cs) rest)))))
+
+;; Wait up to 4 seconds, before handshakes that never come run out of time, until the server has closed n of cs.
+(def- closes ((cs (list i64)) (n i64) (tries i64)) -> bool (!io !actors)
+  (cond ((fx>= (len (of-kind cs nil)) n) t) ((fx= tries 0) nil) (t (progn (nap 20) (closes cs n (fx- tries 1))))))
+
+;; Close all of cs.
+(def- close-all ((cs (list i64))) -> bool !io (or (null cs) (progn (net/acr-tcp-close (car cs)) (close-all (cdr cs)))))
+
+;; n connections to a server with the given acceptors, each of which may hold cap. The kernel spreads them, so with more
+;; than one acceptor fewer than all places may be taken. 42 when everything holds.
+(def main ((acceptors i64) (cap i64) (n i64)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((ck (tls/acr-tls-self-signed-cert))
+         (s (match (ts/tls-web-server-start 0 acceptors (car ck) (cdr ck)
+                                            (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                                              (wt/resp-text 200 "ok")))
+              ((res/Ok s) s) ((res/Err e) (error e))))
+         (port (ts/tls-web-server-port s)) (cs (crowd port n nil)) (all (fx* acceptors cap)))
+    (check "what is over the limit is closed" (closes cs (fx- n all) 200))
+    (nap 300)
+    (let ((held (of-kind cs t)))
+      (check (cat (str (len held)) " connections are held")
+             (if (fx= acceptors 1) (fx= (len held) cap) (and (fx<= (len held) all) (fx> (len held) cap))))
+      (close-all held)
+      (nap 1000)
+      (let ((again (crowd port cap nil)))
+        (nap 300)
+        (check "places that are free again can be taken"
+               (if (fx= acceptors 1) (fx= (len (of-kind again t)) cap) (pairp (of-kind again t))))
+        (close-all again)))
+    (check "a stop after that is clean" (ts/tls-web-server-stop-deadline s (fx+ (net/acr-monotonic-ns) 5000000000)))
+    42))
