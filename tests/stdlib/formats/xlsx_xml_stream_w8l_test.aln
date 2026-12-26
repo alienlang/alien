@@ -1,0 +1,286 @@
+;;; tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln -- Exhaustive Wave-8L SWAR parity, carry-trap, cap-boundary,
+;;; fixnum-wrap, and O(1)-stack conformance suite for lib/doc/xlsx_xml_stream.aln (--strict-types --caps none).
+
+(import doc.xlsx_xml_stream :as xs)
+(import doc.xlsx_types :as t)
+(import result :as r)
+
+;; Convert a byte buffer to lowercase hex string.
+(def- hex-loop ((x str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len x)) (strbuf-to-str out)
+    (let ((b (byte x i)) (ab "0123456789abcdef"))
+      (hex-loop x (fx+ i 1)
+                (strbuf-push-byte! (strbuf-push-byte! out (byte ab (fxshr b 4)))
+                                   (byte ab (fxand b 15)))))))
+
+;; Compute lowercase hex SHA-256 of s.
+(def- hex-sha256 ((s str)) -> str (hex-loop (sha256 s) 0 (strbuf-new 64)))
+
+;; Repeat byte b exactly k times into out.
+(def- push-rep-byte! ((out !strbuf) (b i64) (k i64)) -> !strbuf
+  (if (fx<= k 0) out (push-rep-byte! (strbuf-push-byte! out b) b (fx- k 1))))
+
+;; Build a 16-byte ASCII-'a' block with single byte b placed at lane (0..7).
+(def- lane-word16 ((lane i64) (b i64)) -> str
+  (let* (((o1 !strbuf) (push-rep-byte! (strbuf-new 16) 97 lane))
+         ((o2 !strbuf) (strbuf-push-byte! o1 b)))
+    (strbuf-to-str (push-rep-byte! o2 97 (fx- 15 lane)))))
+
+;; Build a 16-byte ASCII-'a' block with pair (b1, b2) placed at (lane, lane+1).
+(def- pair-word16 ((lane i64) (b1 i64) (b2 i64)) -> str
+  (let* (((o1 !strbuf) (push-rep-byte! (strbuf-new 16) 97 lane))
+         ((o2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! o1 b1) b2)))
+    (strbuf-to-str (push-rep-byte! o2 97 (fx- 14 lane)))))
+
+;; Push string vector summary into transcript buffer.
+(def- push-sst-res! ((out !strbuf) (res (r/Result (vec str) str))) -> !strbuf
+  (match res
+    ((r/Err e) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! out "E:") e) 10))
+    ((r/Ok v)
+     (let* ((lv (len v))
+            (s0 (if (fx= lv 0) "" (at v 0)))
+            ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! out "O:") lv) 58)))
+       (if (fx= lv 0) (strbuf-push-byte! o1 10)
+         (strbuf-push-byte! (strbuf-push-str! o1 s0) 10))))))
+
+;; Format one XlsxCellVal into transcript buffer.
+(def- push-cval! ((out !strbuf) (cv t/XlsxCellVal)) -> !strbuf
+  (match cv
+    ((t/XEmpty) (strbuf-push-str! out "emp"))
+    ((t/XNum f) (strbuf-push-str! (strbuf-push-str! out "n:") (str f)))
+    ((t/XDate f) (strbuf-push-str! (strbuf-push-str! out "d:") (str f)))
+    ((t/XStr s) (strbuf-push-str! (strbuf-push-str! out "s:") s))
+    ((t/XBool b) (strbuf-push-str! out (if b "b:1" "b:0")))
+    ((t/XErr e) (strbuf-push-str! (strbuf-push-str! out "e:") e))))
+
+;; Push worksheet cells summary into transcript buffer.
+(def- push-cells! ((out !strbuf) (cs (vec t/XlsxCell)) (i i64)) -> !strbuf
+  (if (fx>= i (len cs)) out
+    (let* ((c (at cs i))
+           ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! out (t/xlsxcell-row c)) 44))
+           ((o2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! o1 (t/xlsxcell-col c)) 61))
+           ((o3 !strbuf) (push-cval! o2 (t/xlsxcell-val c)))
+           ((o4 !strbuf) (let ((fm (t/xlsxcell-formula c)))
+                           (if (null fm) o3 (strbuf-push-str! (strbuf-push-byte! o3 126) fm)))))
+      (push-cells! (strbuf-push-byte! o4 59) cs (fx+ i 1)))))
+
+;; Push worksheet parse result summary into transcript buffer.
+(def- push-ws-res! ((out !strbuf) (res (r/Result (tuple t/XlsxSheet i64 i64) str))) -> !strbuf
+  (match res
+    ((r/Err e) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! out "WE:") e) 10))
+    ((r/Ok tup)
+     (let* ((sh (at tup 0))
+            ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! out "WO:") (len (t/xlsxsheet-cells sh))) 44))
+            ((o2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! o1 (len (t/xlsxsheet-merges sh))) 44))
+            ((o3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! o2 (at tup 1)) 44))
+            ((o4 !strbuf) (strbuf-push-byte! (strbuf-push-i64! o3 (at tup 2)) 58)))
+       (strbuf-push-byte! (push-cells! o4 (t/xlsxsheet-cells sh) 0) 10)))))
+
+;; Exhaustive 256-byte x 8-lane parity loop for plain text (<t>), attr values, and CDATA raw chars (6,144 cases).
+(def- sweep-256x8 ((b i64) (lane i64) (lim t/XlsxLimits) (sst (vec str)) (st (vec t/XlsxStyle))
+                   (out !strbuf)) -> !strbuf
+  (cond
+    ((fx>= b 256) out)
+    ((fx>= lane 8) (sweep-256x8 (fx+ b 1) 0 lim sst st out))
+    (t (let* ((w (lane-word16 lane b))
+              (q (if (fx= b 34) "'" "\""))
+              (t-xml (cat "<sst><si><t>" w "</t></si></sst>"))
+              (a-xml (cat "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" z=" q w q "><v>1</v></c></row></sheetData></worksheet>"))
+              (c-xml (cat "<sst><si><t><![CDATA[" w "]]></t></si></sst>"))
+              ((o1 !strbuf) (push-sst-res! out (xs/xlsx-parse-shared-strings t-xml lim)))
+              ((o2 !strbuf) (push-ws-res! o1 (xs/xlsx-parse-worksheet a-xml "S" 1 sst st nil lim 100 1000)))
+              ((o3 !strbuf) (push-sst-res! o2 (xs/xlsx-parse-shared-strings c-xml lim))))
+         (sweep-256x8 b (fx+ lane 1) lim sst st o3)))))
+
+;; Boundary bytes that exercise SWAR carries around 0x00, 0x1f/0x20, '&', '<', ']', 0x7f/0x80, 0xff.
+(def- carry-bytes () -> (vec i64)
+  (vec 0 1 8 9 10 11 13 31 32 33 37 38 39 59 60 61 92 93 94 126 127 128 129 195 254 255))
+
+;; Sweep cross-lane carry pairs across lanes 0..6 for text (26 * 26 * 7 = 4,732 cases).
+(def- sweep-carry-inner ((bs (vec i64)) (i i64) (j i64) (lane i64) (lim t/XlsxLimits)
+                         (out !strbuf)) -> !strbuf
+  (let ((nb (len bs)))
+    (cond
+      ((fx>= i nb) out)
+      ((fx>= j nb) (sweep-carry-inner bs (fx+ i 1) 0 0 lim out))
+      ((fx>= lane 7) (sweep-carry-inner bs i (fx+ j 1) 0 lim out))
+      (t (let* ((b1 (at bs i)) (b2 (at bs j))
+                (w (pair-word16 lane b1 b2))
+                (t-xml (cat "<sst><si><t>" w "</t></si></sst>"))
+                ((o1 !strbuf) (push-sst-res! out (xs/xlsx-parse-shared-strings t-xml lim))))
+           (sweep-carry-inner bs i j (fx+ lane 1) lim o1))))))
+
+;; Sweep XML whitespace SWAR (skip-ws), XML NameChar SWAR (scan-name-tail), and ']]>' across lanes (104 cases).
+(def- sweep-ws-name ((k i64) (lim t/XlsxLimits) (out !strbuf)) -> !strbuf
+  (if (fx>= k 26) out
+    (let* ((bs (carry-bytes))
+           (b (at bs k))
+           (ws16 (cat "   \t\r\n  " (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)) "        "))
+           (ws-xml (cat "<sst" ws16 "count=\"0\"/>"))
+           (nm-xml (cat "<sst><si><x_" (lane-word16 (fxmod k 8) b) "/></si></sst>"))
+           (br-xml (cat "<sst><si><t>" (strbuf-to-str (push-rep-byte! (strbuf-new 12) 97 (fxmod k 8))) "]]>" "</t></si></sst>"))
+           (br2-xml (cat "<sst><si><t>" (strbuf-to-str (push-rep-byte! (strbuf-new 12) 97 (fxmod k 8))) "]]x" "</t></si></sst>"))
+           ((o1 !strbuf) (push-sst-res! out (xs/xlsx-parse-shared-strings ws-xml lim)))
+           ((o2 !strbuf) (push-sst-res! o1 (xs/xlsx-parse-shared-strings nm-xml lim)))
+           ((o3 !strbuf) (push-sst-res! o2 (xs/xlsx-parse-shared-strings br-xml lim)))
+           ((o4 !strbuf) (push-sst-res! o3 (xs/xlsx-parse-shared-strings br2-xml lim))))
+      (sweep-ws-name (fx+ k 1) lim o4))))
+
+;; Build a nested unknown element of depth d inside <sst> to exercise O(1)-stack skip-elem-stack.
+(def- mk-nested-loop ((d i64) (pre !strbuf) (post !strbuf)) -> str
+  (if (fx<= d 0) (cat "<sst>" (strbuf-to-str pre) (strbuf-to-str post) "</sst>")
+    (mk-nested-loop (fx- d 1) (strbuf-push-str! pre "<u0>") (strbuf-push-str! post "</u0>"))))
+
+;; Build tag with k distinct attributes (tests AttrSeen small list and >= 8 HAMT promotion).
+(def- mk-many-attrs ((i i64) (k i64) (out !strbuf)) -> str
+  (if (fx>= i k) (strbuf-to-str out)
+    (let* (((o1 !strbuf) (strbuf-push-str! out " a"))
+           ((o2 !strbuf) (strbuf-push-i64! o1 i)))
+      (mk-many-attrs (fx+ i 1) k (strbuf-push-str! o2 "=\"v\"")))))
+
+;; Worksheet exercising lowercase and mixed-case shared-formula anchors expanded with dr=1.
+(def- lowercase-anchor-ws () -> str
+  (cat "<worksheet><sheetData>"
+       "<row r=\"1\">"
+       "<c r=\"A1\"><f t=\"shared\" ref=\"A1:A2\" si=\"0\">$a$1*2</f><v>2</v></c>"
+       "<c r=\"B1\"><f t=\"shared\" ref=\"B1:B2\" si=\"1\">a1+$a$1</f><v>2</v></c>"
+       "<c r=\"C1\"><f t=\"shared\" ref=\"C1:C2\" si=\"2\">SUM(A1,$b$1)</f><v>3</v></c>"
+       "<c r=\"D1\"><f t=\"shared\" ref=\"D1:D2\" si=\"3\">$xFd$1</f><v>5</v></c>"
+       "<c r=\"E1\"><f t=\"shared\" ref=\"E1:E2\" si=\"4\">$A$1*2</f><v>2</v></c>"
+       "</row>"
+       "<row r=\"2\">"
+       "<c r=\"A2\"><f t=\"shared\" si=\"0\"/><v>2</v></c>"
+       "<c r=\"B2\"><f t=\"shared\" si=\"1\"/><v>3</v></c>"
+       "<c r=\"C2\"><f t=\"shared\" si=\"2\"/><v>4</v></c>"
+       "<c r=\"D2\"><f t=\"shared\" si=\"3\"/><v>5</v></c>"
+       "<c r=\"E2\"><f t=\"shared\" si=\"4\"/><v>2</v></c>"
+       "</row></sheetData></worksheet>"))
+
+;; Exercise exact cap N/N-1 boundaries, extreme fixnum wrap traps (2^60-17, -2^60), deep O(1)-stack nesting, and edge features (19 cases).
+(def- sweep-caps-and-edges ((out !strbuf)) -> !strbuf
+  (let* ((hi-fx (fx- (fxshl 1 60) 17))
+         (lo-fx (fx- 0 (fxshl 1 60)))
+         (base-lim (t/xlsx-default-limits))
+         (sst (vec "zero" "one" "two"))
+         (st (vec (t/make-xlsxstyle 0 "General" nil nil) (t/make-xlsxstyle 14 "yyyy-mm-dd" t nil)))
+         (s1 "<sst><si><t>hello</t></si><si><t>world</t></si></sst>")
+         (n1 (len s1))
+         (lim-exact (t/make-xlsxlimits n1 n1 4 100 100 2 100 64 1000))
+         (lim-short (t/make-xlsxlimits (fx- n1 1) (fx- n1 1) 4 100 100 2 100 64 1000))
+         (lim-ss1 (t/make-xlsxlimits n1 n1 4 100 100 1 100 64 1000))
+         (lim-hi (t/make-xlsxlimits hi-fx hi-fx 4 100 100 hi-fx hi-fx 64 1000))
+         (lim-lo (t/make-xlsxlimits lo-fx lo-fx 4 100 100 lo-fx lo-fx 64 1000))
+         (ws1 (cat "<worksheet><sheetData>"
+                   "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>1</v></c>"
+                   "<c r=\"B1\" t=\"inlineStr\"><is><r><t>a&amp;b</t></r><r><t>\r\nc</t></r></is></c>"
+                   "<c r=\"C1\" t=\"str\"><v>plain-str-0123456789</v></c>"
+                   "<c r=\"D1\"><f t=\"shared\" ref=\"D1:D2\" si=\"0\">SUM(A1,$B$1,\"A1\"\"B1\")</f><v>5</v></c></row>"
+                   "<row r=\"2\"><c r=\"D2\"><f t=\"shared\" si=\"0\"/><v>6</v></c></row>"
+                   "</sheetData><mergeCells><mergeCell ref=\"A1:B2\"/></mergeCells></worksheet>"))
+         (nw1 (len ws1))
+         (wlim-ex (t/make-xlsxlimits nw1 nw1 4 100 100 100 100 64 1000))
+         (wlim-sh (t/make-xlsxlimits (fx- nw1 1) (fx- nw1 1) 4 100 100 100 100 64 1000))
+         (nest63 (mk-nested-loop 63 (strbuf-new 256) (strbuf-new 256)))
+         (nest64 (mk-nested-loop 64 (strbuf-new 256) (strbuf-new 256)))
+         (a12 (cat "<sst" (mk-many-attrs 0 12 (strbuf-new 128)) "/>"))
+         (a12-dup (cat "<sst" (mk-many-attrs 0 12 (strbuf-new 128)) " a3=\"dup\"/>"))
+         ((o1 !strbuf) (push-sst-res! out (xs/xlsx-parse-shared-strings s1 lim-exact)))
+         ((o2 !strbuf) (push-sst-res! o1 (xs/xlsx-parse-shared-strings s1 lim-short)))
+         ((o3 !strbuf) (push-sst-res! o2 (xs/xlsx-parse-shared-strings s1 lim-ss1)))
+         ((o4 !strbuf) (push-sst-res! o3 (xs/xlsx-parse-shared-strings s1 lim-hi)))
+         ((o5 !strbuf) (push-sst-res! o4 (xs/xlsx-parse-shared-strings s1 lim-lo)))
+         ((o6 !strbuf) (push-ws-res! o5 (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex 5 100)))
+         ((o7 !strbuf) (push-ws-res! o6 (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-sh 5 100)))
+         ((o8 !strbuf) (push-ws-res! o7 (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex 4 100)))
+         ((o9 !strbuf) (push-ws-res! o8 (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex 5 21)))
+         ((o10 !strbuf) (push-ws-res! o9 (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex 5 20)))
+         ((o11 !strbuf) (push-ws-res! o10 (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil lim-hi hi-fx hi-fx)))
+         ((o12 !strbuf) (push-ws-res! o11 (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil lim-lo lo-fx lo-fx)))
+         ((o13 !strbuf) (push-ws-res! o12 (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex lo-fx 100)))
+         ((o14 !strbuf) (push-ws-res! o13 (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex 5 lo-fx)))
+         ((o15 !strbuf) (push-sst-res! o14 (xs/xlsx-parse-shared-strings nest63 base-lim)))
+         ((o16 !strbuf) (push-sst-res! o15 (xs/xlsx-parse-shared-strings nest64 base-lim)))
+         ((o17 !strbuf) (push-sst-res! o16 (xs/xlsx-parse-shared-strings a12 base-lim)))
+         ((o18 !strbuf) (push-sst-res! o17 (xs/xlsx-parse-shared-strings a12-dup base-lim))))
+    (push-ws-res! o18 (xs/xlsx-parse-worksheet (lowercase-anchor-ws) "S" 1 sst st nil base-lim 100 1000))))
+
+;; Verify lowercase/mixed-case shared-formula anchors normalize to exact uppercase A1 refs when expanded with dr=1.
+(def- check-lowercase-anchors () -> bool
+  (let* ((base-lim (t/xlsx-default-limits))
+         (sst (vec))
+         (st (vec (t/make-xlsxstyle 0 "General" nil nil))))
+    (match (xs/xlsx-parse-worksheet (lowercase-anchor-ws) "S" 1 sst st nil base-lim 100 1000)
+      ((r/Err _) nil)
+      ((r/Ok tup)
+       (let ((cs (t/xlsxsheet-cells (at tup 0))))
+         (and (fx= (len cs) 10)
+              (equal (t/xlsxcell-formula (at cs 5)) "$A$1*2")
+              (equal (t/xlsxcell-formula (at cs 6)) "A2+$A$1")
+              (equal (t/xlsxcell-formula (at cs 7)) "SUM(A2,$B$1)")
+              (equal (t/xlsxcell-formula (at cs 8)) "$XFD$1")
+              (equal (t/xlsxcell-formula (at cs 9)) "$A$1*2")))))))
+
+;; Explicitly assert exact N/N-1 cap transitions, fixnum wrap traps, depth 64/65, and duplicate attr detection.
+(def- check-invariants () -> bool
+  (let* ((hi-fx (fx- (fxshl 1 60) 17))
+         (lo-fx (fx- 0 (fxshl 1 60)))
+         (base-lim (t/xlsx-default-limits))
+         (sst (vec "zero" "one" "two"))
+         (st (vec (t/make-xlsxstyle 0 "General" nil nil)))
+         (s1 "<sst><si><t>hello</t></si><si><t>world</t></si></sst>")
+         (n1 (len s1))
+         (lim-ex (t/make-xlsxlimits n1 n1 4 100 100 2 100 64 1000))
+         (lim-sh (t/make-xlsxlimits (fx- n1 1) (fx- n1 1) 4 100 100 2 100 64 1000))
+         (lim-ss1 (t/make-xlsxlimits n1 n1 4 100 100 1 100 64 1000))
+         (lim-hi (t/make-xlsxlimits hi-fx hi-fx 4 100 100 hi-fx hi-fx 64 1000))
+         (lim-lo (t/make-xlsxlimits lo-fx lo-fx 4 100 100 lo-fx lo-fx 64 1000))
+         (ws1 (cat "<worksheet><sheetData>"
+                   "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>1</v></c>"
+                   "<c r=\"B1\" t=\"inlineStr\"><is><r><t>a&amp;b</t></r><r><t>\r\nc</t></r></is></c>"
+                   "<c r=\"C1\" t=\"str\"><v>plain-str-0123456789</v></c>"
+                   "<c r=\"D1\"><f t=\"shared\" ref=\"D1:D2\" si=\"0\">SUM(A1,$B$1,\"A1\"\"B1\")</f><v>5</v></c></row>"
+                   "<row r=\"2\"><c r=\"D2\"><f t=\"shared\" si=\"0\"/><v>6</v></c></row>"
+                   "</sheetData><mergeCells><mergeCell ref=\"A1:B2\"/></mergeCells></worksheet>"))
+         (nw1 (len ws1))
+         (wlim-ex (t/make-xlsxlimits nw1 nw1 4 100 100 100 100 64 1000))
+         (wlim-sh (t/make-xlsxlimits (fx- nw1 1) (fx- nw1 1) 4 100 100 100 100 64 1000))
+         (nest63 (mk-nested-loop 63 (strbuf-new 256) (strbuf-new 256)))
+         (nest64 (mk-nested-loop 64 (strbuf-new 256) (strbuf-new 256)))
+         (a12 (cat "<sst" (mk-many-attrs 0 12 (strbuf-new 128)) "/>"))
+         (a12-dup (cat "<sst" (mk-many-attrs 0 12 (strbuf-new 128)) " a3=\"dup\"/>")))
+    (and (r/ok-p (xs/xlsx-parse-shared-strings s1 lim-ex))
+         (r/err-p (xs/xlsx-parse-shared-strings s1 lim-sh))
+         (r/err-p (xs/xlsx-parse-shared-strings s1 lim-ss1))
+         (r/ok-p (xs/xlsx-parse-shared-strings s1 lim-hi))
+         (r/err-p (xs/xlsx-parse-shared-strings s1 lim-lo))
+         (r/ok-p (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex 5 21))
+         (r/err-p (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-sh 5 21))
+         (r/err-p (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex 4 21))
+         (r/err-p (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex 5 20))
+         (r/ok-p (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil lim-hi hi-fx hi-fx))
+         (r/err-p (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil lim-lo lo-fx lo-fx))
+         (r/err-p (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex lo-fx 100))
+         (r/err-p (xs/xlsx-parse-worksheet ws1 "S" 1 sst st nil wlim-ex 5 lo-fx))
+         (r/ok-p (xs/xlsx-parse-shared-strings nest63 base-lim))
+         (match (xs/xlsx-parse-shared-strings nest64 base-lim)
+           ((r/Err e) (equal e "xlsx: XML nesting exceeds max depth"))
+           ((r/Ok _) nil))
+         (r/ok-p (xs/xlsx-parse-shared-strings a12 base-lim))
+         (r/err-p (xs/xlsx-parse-shared-strings a12-dup base-lim))
+         (check-lowercase-anchors))))
+
+;; Entry point: run all 10,999 Wave-8L parity, carry-trap, cap, wrap, and O(1)-stack checks.
+(def main () -> str
+  (let* ((lim (t/xlsx-default-limits))
+         (sst (vec "a" "b"))
+         (st (vec (t/make-xlsxstyle 0 "General" nil nil)))
+         ((o1 !strbuf) (sweep-256x8 0 0 lim sst st (strbuf-new 65536)))
+         ((o2 !strbuf) (sweep-carry-inner (carry-bytes) 0 0 0 lim o1))
+         ((o3 !strbuf) (sweep-ws-name 0 lim o2))
+         ((o4 !strbuf) (sweep-caps-and-edges o3))
+         (got (hex-sha256 (strbuf-to-str o4)))
+         (want "81bc89799572bc837c48d250a18c99661429a41294473287609301aeff78fcce")
+         (inv (check-invariants)))
+    (if (and inv (equal got want))
+      (cat "W8L_CASES=10999 W8L_SHA256=" got " ALL_TESTS_PASSED")
+      (cat "FAIL inv=" (if inv "1" "0") " W8L_CASES=10999 GOT=" got " WANT=" want))))
