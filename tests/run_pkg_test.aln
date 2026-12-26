@@ -154,7 +154,7 @@
 ;;;            bidirectional pypdf/fpdf2 oracle at -O1, -O2 and -O2 GC64K plus its kept corpus re-checked on AArch64
 ;;;            ([SKIP] without python3 + pypdf + fpdf2 + Pillow; Python from ALIEN_PYTHON_BIN or PATH, packages via PYTHONPATH).
 ;;;   dw       Umbrella alias for the 7 AlienDW sub-suites below (dw_hot, dw_suite, dw_core, dw_regress, dw_lake, dw_gpu, dw_codec).
-;;;   dw_hot   14 dual-arch x86-64/AArch64 --fail-on-opt-fallback @opt-hot checks for lib/dw and lib/db/dw_htap_delta.
+;;;   dw_hot   17 dual-arch x86-64/AArch64 --fail-on-opt-fallback @opt-hot checks for lib/dw and lib/db/dw_htap_delta.
 ;;;   dw_suite AlienDW M1a-W12 suite (tests/dw/run_dw_tests.aln) across all native modes.
 ;;;   dw_core  dw_par_q3, round-54/round-56 and dw_w2q_optnotes pure regressions + AArch64, and pure GPU DLPack slab + ACR + AArch64 contract.
 ;;;   dw_regress Wave 5B R62 HLL/CBO/dict, round-87 multimodal, and round-60/64/67/69/71 M2a/M1c regressions (+ AArch64).
@@ -3860,6 +3860,7 @@
     ;; Section pure: str/sjson/cli, prof and stdlib regression tests, in every mode, plus the str and
     ;; prof heap bounds (each case in its own process, PEAK_LIVE <= 96 MiB).
     (sec "pure" '((ra run-modes "script_pure --caps none" "tests/core/script_pure_test.aln" ("--caps" "none") "wave1-cli-ok)" all)
+      (ra run-opt-fallback-dual "db.embed_wasm_accounts (9 @opt-hot)" "lib/db/embed_wasm_accounts.aln")
       (ra run-modes "script_pure --caps none --check-contracts" "tests/core/script_pure_test.aln" ("--caps" "none" "--check-contracts") "wave1-cli-ok)"
         (o1))
       (ra run-modes "r8_json_scan_strict --strict-types --caps none" "tests/core/r8_json_scan_strict_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4601,7 +4602,10 @@
       (ra run-opt-fallback-dual "dw.exec_window (19 @opt-hot)" "lib/dw/exec_window.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_semi (19 @opt-hot)" "lib/dw/aql_exec_semi.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_fast (21 @opt-hot)" "lib/dw/aql_exec_fast.aln")
-      (ra run-opt-fallback-dual "dw.aql_exec_fused_join (14 @opt-hot)" "lib/dw/aql_exec_fused_join.aln")))
+      (ra run-opt-fallback-dual "dw.aql_exec_fused_join (14 @opt-hot)" "lib/dw/aql_exec_fused_join.aln")
+      (ra run-opt-fallback-dual "dw.aql_exec_vec (11 @opt-hot)" "lib/dw/aql_exec_vec.aln")
+      (ra run-opt-fallback-dual "dw.exec_scan (9 @opt-hot)" "lib/dw/exec_scan.aln")
+      (ra run-opt-fallback-dual "dw.codec_arrow (8 @opt-hot)" "lib/dw/codec_arrow.aln")))
     (sec (list "dw" "dw_suite") '((ra run-modes "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 35 / 35 PASS" all)))
     (sec (list "dw" "dw_core") '((ra run-modes "dw_par_q3 parity & edge --strict-types" "tests/dw/dw_par_q3_test.aln" ("--strict-types") "DW_PAR_Q3_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw_q4_lut adversarial stress --strict-types" "tests/dw/dw_q4_lut_stress_test.aln" ("--strict-types") "DW_Q4_LUT_STRESS_OK ALL_TESTS_PASSED" all)
@@ -5302,6 +5306,7 @@
   (sec "jsonschema" '((rat run-pdf-compiles
                         ("jtools.jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema_fast" "jsonschema" "query.jmespath_parse" "query.jmespath"))
     (ra run-opt-fallback-dual "jsonschema_fast (13 @opt-hot)" "lib/document_mods/jsonschema_fast.aln")
+    (ra run-opt-fallback-dual "jtools.jsonpatch (9 @opt-hot)" "lib/jtools/jsonpatch.aln")
     (r run-marker-check "jsonschema/jsonpatch/jmespath hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback"
       (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
         "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found"
