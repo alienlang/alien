@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 /-
   WireCheckedProof: Mechanically checked Lean 4 (Init-only, 0 sorry, 0 sorryAx)
   formal proofs for `lib/wasm_checked.aln` and `lib/hpack_checked.aln`,

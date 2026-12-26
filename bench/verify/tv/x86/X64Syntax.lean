@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- Tests under tests/tv/ run its definitions on real compiler output. That is a separate check, not one made here.
 /-
   X64Syntax.lean -- Clean-room Lean 4.36.0 (Init-only) x86-64 Tier-1 instruction syntax.
 

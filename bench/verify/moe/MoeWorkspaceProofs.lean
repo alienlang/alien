@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Formal verification of AlienMoE fixed-width UInt32/UInt64 workspace arena
    layout, 256B alignment, zero-overflow bounds, strict main-vs-shared stream
    buffer disjointness, unpadded Split-K scratch bounds, and Hopper sm_90a

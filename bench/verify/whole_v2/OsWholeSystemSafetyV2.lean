@@ -1,4 +1,7 @@
--- @alien-proof: extracted
+-- @alien-proof: design-model-only
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. Theorems that name extracted definitions can catch a change there.
+-- The mask_* theorems are about wcMask* constants copied by hand from the shipped role masks.
 /-
   OsWholeSystemSafetyV2: universal Lean 4.36.0 theorems W5-V2 bridges and W7..W9 of the Whole-OS Composed
   Proven Access V2 layer (AOSW2), proved directly over the mechanically extracted 7-subsystem composition

@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- AlienWeb + AlienMVC Wave 7.5 safety models (W75-M1 .. W75-M3).
    Init only (no Mathlib, zero external imports), 0 sorry, 0 admit, 0 custom axioms,
    zero warnings under `lean -DwarningAsError=true`, explicit `#print axioms` for every

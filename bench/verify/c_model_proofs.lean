@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- It models C11 code for a benchmark, not Alien code.
 -- Apples-to-apples C11 machine-model Lean 4 proofs for the exact same 7 theorems.
 -- Models the real C11 semantic obligations absent from pure Alien:
 --   1. Signed 64-bit integer bounds (C11 §6.5/5: signed overflow is Undefined Behavior)

@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 import AlienDbExtracted
 
 /-

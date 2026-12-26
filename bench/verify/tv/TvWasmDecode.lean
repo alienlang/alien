@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- Tests under tests/tv/ run its definitions on real compiler output. That is a separate check, not one made here.
 /-
   TvWasmDecode.lean -- Verified Wasm32 Binary Decoder & Whole-Module Structural Validator
   Over Balanced 256-Byte GMP Nat ByteTree (O(log B) kernel reads, zero Nat.pow).

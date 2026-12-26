@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- make verify-diffusion can compare its slab planner with diff_slab.aln, but skips that when no host build exists.
 /- Formal verification of AlienDiffusion control-plane invariants:
    1. Scheduler bounds and strict monotonicity:
       - FlowMatchEulerDiscreteScheduler (`flow_sigma_strict_mono_rat`,

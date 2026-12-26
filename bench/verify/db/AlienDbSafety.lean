@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /-
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/db/).

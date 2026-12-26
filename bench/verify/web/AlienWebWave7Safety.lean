@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- Its vectors come from tests/web/w7_vectors.sexp. No test in the tree replays those vectors on the shipped code.
 /- AlienWeb + AlienMVC Wave 7 safety models for docs/ALIEN-WEB-WAVE7-DESIGN.md §7 (W7-M1 .. W7-M4).
    Init only (no Mathlib), 0 sorry, 0 admit, 0 custom axioms, zero explicit `#print axioms`
    (the proof runner appends synthetic `#print axioms _root_.<t>` for every public theorem,

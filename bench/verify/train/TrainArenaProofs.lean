@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- AlienTrain-GPU Static VRAM Arena Safety Proofs (Init-only Lean 4, 0 sorry).
    Mirrors the 256-byte aligned static single-slab planner in `ext/ml/train/train_planner.aln`
    and the canonical equality check in `ext/ml/train/at_arena_manifest.h`.

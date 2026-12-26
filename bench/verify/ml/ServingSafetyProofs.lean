@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Serving-safety model of the Alien-ML TP4 OpenAI-compatible server and engine:
    the continuous-batching scheduler of `lib/ml/tp4_oai_server.aln`
    (`aged-pf-key`, `insert-aged-pf`, `sort-aged-pf`, `'fcfs`, `collect-pf-rids`,

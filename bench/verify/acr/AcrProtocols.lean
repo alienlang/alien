@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 import Std.Tactic
 
 /-! ACR protocol models under sequential consistency. See `bench/verify/acr/README.md`

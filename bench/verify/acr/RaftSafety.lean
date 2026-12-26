@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /-
   RaftSafety.lean
   Kernel-checked transition-system model of the ACR Raft protocol (lib/acr_raft.aln).

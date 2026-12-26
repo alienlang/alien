@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- Tests under tests/tv/ run its definitions on real compiler output. That is a separate check, not one made here.
 /-
   X64Elf.lean -- Clean-room Lean 4.36.0 (Init-only) closed packed ELF64 validator,
   24-byte `xa_exports_table` + `BTBL2` + closure-descriptor grounding, per-alias freeze

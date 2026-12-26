@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Formal verification of AlienMoE O(B * K + E) zero-atomic deterministic
    dispatch metadata, chunked ranking, bijective slot mapping, pre-routed
    out-of-bounds fault safety, and exact token mass conservation

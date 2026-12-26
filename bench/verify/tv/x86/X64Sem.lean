@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- Tests under tests/tv/ run its definitions on real compiler output. That is a separate check, not one made here.
 /-
   X64Sem.lean -- Clean-room Lean 4.36.0 (Init-only) concrete `hw`-parameterized x86-64
   operational semantics, `LA48` 4-level paging memory model, per-lane `tzcnt` profile

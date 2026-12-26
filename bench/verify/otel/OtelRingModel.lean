@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Formal operational model and inductive safety proofs for Alien's First-Class OpenTelemetry
    (`--otel`) runtime ring, registry, lifecycle, flush fence, seqlock, and unwind invariants
    (`docs/ALIEN-OTEL-DESIGN.md` Sections 4.1-4.4 and 6.2).

@@ -548,6 +548,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Made message and MIR-name deduplication in the [K3 KVM builder](../bench/alien_os/kvm_md/kvm_md_build.aln) linear
   instead of quadratic: 4,096 distinct messages take 0.22 ms instead of 20.7 ms. Every build output is byte-identical.
 
+- Separated Lean proofs that are bound to shipped code from design models and from proofs over code that does not ship.
+  Lean itself now decides [which statements reach extracted code](designs/compiler/lean-provenance-audit.md), and the
+  [verification inventory](verification-and-security.md#complete-lean-4-verification-inventory) counts each kind apart.
+
 ## Daily Entries (Newest First)
 
 - **[2026-12-25](changelog/2026-12-25.md)** (523 commits):

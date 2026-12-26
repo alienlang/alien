@@ -1,3 +1,7 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. tests/ml/gpu/pure_aln_gpu_bridge_test.aln compares some of its functions
+-- with the shipped verifier on fixed inputs. Others, such as smemOptinOk, are compared with nothing.
 /- Formal soundness proofs for Pure-Alien GPU Phase 2 Wave P2-W1:
    GIR v2 ISA matrix, sm_80 async-copy sequence drain & O(I+V) liveness,
    PAG-1a/PAG-2 occupancy & setmaxnreg bounds, 32-bank SMEM conflict &

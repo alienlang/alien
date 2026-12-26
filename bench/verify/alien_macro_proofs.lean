@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- run_verify.aln --core-diff separately compares its binder names with the compiler on a few inputs.
 -- Alien Pure Native `defmacro` Formal Proofs -- Kernel-Checked Lean 4.36.0
 -- Self-contained using Lean 4 Init only: zero Mathlib, zero custom axioms, zero sorry / sorryAx.
 --

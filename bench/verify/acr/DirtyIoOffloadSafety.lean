@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 12F ACR dirty I/O offload formal verification (Proof #13): stack-pinned job lifetime and
    off-heap detachment, the `fd-flock` fast path and `(st_dev, st_ino)` fd-reuse guard, and the
    Wave 12A exclusive deferred-retry scheduler of the slow dirty lane.

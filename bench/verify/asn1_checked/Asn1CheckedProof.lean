@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 /-
   Asn1CheckedProof: Mechanically checked Lean 4.36.0 (Init-only, 0 sorry, 0 sorryAx)
   formal proofs for `lib/asn1_checked.aln` (ITU-T X.690 ASN.1 DER wire validator,

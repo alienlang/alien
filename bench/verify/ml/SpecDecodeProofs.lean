@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Exact correctness model for lossless speculative decoding in
    `lib/ml/spec_decode.aln` (`spec-decode-generate`, `spec-round-loop`,
    `draft-propose-loop`, `verify-draft-loop`, `spec-sample-residual`).

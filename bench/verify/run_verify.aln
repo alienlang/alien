@@ -15569,7 +15569,7 @@
     (list "audit-lean-file" 'str nil nil "Statically audit one Lean 4 proof file against the proof gate and exit 1 if it is rejected")
     (list "scan-lean-file" 'str nil nil "Statically scan one Lean 4 file with no axiom reports: the audit without coverage, and no macro")
     (list "verify-acr-file" 'str nil nil "Verify one ACR proof file for make verify-acr: the static gate, then lean -DwarningAsError=true with exit 0 and no output but the file's own axiom reports")
-    (list "provenance-check" 'str nil nil "Verify 3-tier -- @alien-proof: header and tier invariants on one .lean file")
+    (list "provenance-check" 'str nil nil "Verify the -- @alien-proof: header and tier invariants of one .lean file")
     (list "provenance-audit" 'flag nil nil "Audit every .lean file under bench/verify/ and lib/ and emit human + JSON provenance summary")
     (list "provenance-ratchet" 'str nil nil "Compare Lean inventory, obligations, resource sites and provenance against a Git base")
     (list "head" 'str nil nil "Immutable candidate commit or :index for --provenance-ratchet")

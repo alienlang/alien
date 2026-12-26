@@ -1,4 +1,7 @@
--- @alien-proof: extracted
+-- @alien-proof: design-model-only
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. Every theorem but one is about extracted definitions and can catch a
+-- change there. Obl_LockDag is about the hand-written lock graph of OsVaultLockDag.
 /-
   OsVaultObligations: obligation theorem exports (Obl_V1..Obl_V14 + Obl_LockDag) plus
   60 executable accept/reject witnesses proved `by decide` directly over OsVaultExtracted

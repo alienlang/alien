@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /-
   AlienFSM/RollbackSpeculative.lean
   Exact `low_water_sp` Staging UndoJournal, Post-Success Ring Eviction,

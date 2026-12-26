@@ -1,4 +1,8 @@
--- @alien-proof: extracted
+-- @alien-proof: design-model-only
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. Theorems that name ZstdFseTypedExtracted definitions can catch a
+-- change there. Others, such as canonical_ranks_disjoint and quad4_u32_pair_exact, are about formulas written by hand
+-- in this file.
 -- Typed pilot: 51 ZstdFseHuffProof theorems over ZstdFseTypedExtracted (AlienNative, 20 bridges, WF 2-hop fuel bridge).
 import Init
 import AlienPrelude

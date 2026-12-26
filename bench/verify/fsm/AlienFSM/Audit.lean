@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- It holds no theorem. It prints the axioms of the three AlienFSM model files.
 /-
   AlienFSM/Audit.lean
   Mechanically audits EVERY theorem's axiom dependencies under Lean 4.36.0.

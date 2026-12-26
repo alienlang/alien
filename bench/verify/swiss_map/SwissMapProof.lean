@@ -1,3 +1,8 @@
+-- @alien-proof: design-model-only
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. Theorems that name SwissMapExtracted definitions can catch a change there.
+-- simdEq16Mask and simdMsb16Mask are hand-written models of the SIMD mask builtins. Nothing ties them to the shipped
+-- lowering, so simd16_eq_mask_exact holds whatever the builtin does.
 -- Mechanically checked Lean 4.36.0 (Init-only, 0 sorry) formal proofs for the clean-room
 -- 16-byte SIMD SwissTable integer map (`lib/swiss_map.aln` -> `SwissMapExtracted.lean`).
 -- Attribution: clean-room design inspired by `anthropics/rattle` and Abseil SwissTable.

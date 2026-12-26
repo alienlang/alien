@@ -1,4 +1,7 @@
--- @alien-proof: extracted
+-- @alien-proof: design-model-only
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. Theorems that name extracted definitions can catch a change there.
+-- W5v3_mask_algebra_exact and W5v3_canonical_roles_disjoint are about masks copied by hand from the shipped role masks.
 /-
   OsWholeSystemSafetyV3: universal Lean 4.36.0 theorems W5-V3 bridges, independent 2^k mask algebra,
   and W10..W12 cross-subsystem safety proofs of Whole-OS Composed Proven Access V3 (AOSW3), proved

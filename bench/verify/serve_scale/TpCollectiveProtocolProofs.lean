@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- AlienServe-Scale Formal Safety Proofs, Part 2:
    Per-Destination Double-Buffered 2-Slot Flag & Payload Overwrite Freedom (non-atomic remote-only `src ≠ dst` publication),
    Full 32-Bit Modular Epoch Wraparound Soundness (|obs - target| < 2^31, incl. stale ep - 2),

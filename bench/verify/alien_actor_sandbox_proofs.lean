@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 -- Alien Actor Binary Codec, Cross-Actor Heap Isolation, W^X JIT Sandbox Evacuation / Unmap Safety
 -- & AF_UNIX FD Table Isolation -- Kernel-Checked Lean 4.36.0 Formal Proofs
 --

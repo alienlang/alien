@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- run_verify.aln compares its law table and, under --core-diff, its laws with alien-opt. Only those gates see drift.
 -- Alien E-Graph Optimizer Built-In Rewrite Rules -- Kernel-Checked Lean 4.36.0 Proofs
 -- Self-contained using Lean 4 Init ONLY: zero Mathlib, zero custom axioms, zero sorry / sorryAx.
 --

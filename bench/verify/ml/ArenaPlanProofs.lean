@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Memory safety of the Alien-ML compiled-plan CPU scratch arena and of the
    plan-run failure rollback in `ext/ml/rt_plan.h`
    (`rt_plan_arena_build`, `RtArenaCand`, `RtArenaPlaced`, the `plan_exec`

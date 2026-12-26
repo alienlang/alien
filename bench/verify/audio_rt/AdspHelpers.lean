@@ -1,4 +1,8 @@
--- @alien-proof: extracted
+-- @alien-proof: proof-of-unshipped
+-- This file does not detect regressions in shipped .aln code.
+-- @alien-source: lib/audio_rt/voice_alloc.aln
+-- That is a reference model that no other shipped module imports. The shipped voice allocator is
+-- adsp_s_clap_alloc_voice in lib/audio_rt/adsp_native_leaf_s.aln.
 -- bench/verify/audio_rt/AdspHelpers.lean -- Lean 4 proofs over the mechanically extracted pure Alien
 -- reference model of the polyphonic voice allocator (lib/audio_rt/voice_alloc.aln; design section 6.4).
 -- Imports only AlienPrelude and AlienTypedPrelude. The block between the BEGIN/END markers is

@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 12F ACR Raft durability and membership formal verification (Proof #14): the `RWL2`
    chained-CRC32C write-ahead log with atomic snapshots and crash recovery, Raft §6 single-server
    dynamic membership, and the Wave 12C packed `AppendEntriesResp` wire plus `acr-make-ref`.

@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 -- Alien Runtime Soundness Proofs -- Kernel-Checked Lean 4.36.0 Formal Proofs
 -- Self-contained using Lean 4 Init only: zero Mathlib, zero custom axioms, zero sorry / sorryAx.
 --

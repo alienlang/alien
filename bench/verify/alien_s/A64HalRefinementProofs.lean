@@ -1,3 +1,6 @@
+-- @alien-proof: proof-of-unshipped
+-- This file does not detect regressions in shipped .aln code.
+-- The extracted source is examples/alien_os/unified_a64/a64_hal_leaves.aln, part of an example kernel.
 -- End-to-end Init-only Lean 4.36.0 refinement proofs over ExtractedA64Hal.lean
 -- Covers all 13 extracted AArch64 HW-HAL leaves (4 unprivileged GICv3, 4 unprivileged VirtIO-MMIO,
 -- 5 privileged EL1 GICv3 CPU-interface/MPIDR leaves) plus MMIO/atomic alignment-trap safety.

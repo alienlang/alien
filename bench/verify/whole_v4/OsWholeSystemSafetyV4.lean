@@ -1,4 +1,7 @@
--- @alien-proof: extracted
+-- @alien-proof: design-model-only
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. Theorems that name extracted definitions can catch a change there.
+-- The W13a_* theorems are about v4RoleMask and v4ForbidMask, copied by hand from the shipped role masks.
 /-
   OsWholeSystemSafetyV4: universal Lean 4.36.0 theorems W5-V4 bridges, 40-bit mask algebra (W13a),
   and W13..W16 cross-subsystem safety proofs of Whole-OS Composed Proven Access V4 (AOSW4, Approved v13.1),

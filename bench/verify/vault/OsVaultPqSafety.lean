@@ -1,4 +1,7 @@
--- @alien-proof: extracted
+-- @alien-proof: design-model-only
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. PQ1 to PQ9 are about extracted definitions and can catch a change there.
+-- PQ10 is a counting lemma. PQ11a and PQ11b are about VoteLogState, a hand-written voting model.
 /-
   OsVaultPqSafety: universal Lean 4.36.0 safety theorems (PQ1..PQ11) for the AlienKey v2.1
   Post-Quantum Hybrid Amendment (`lib/os/vault_pq_access.aln`, Approved v9.1), proved directly

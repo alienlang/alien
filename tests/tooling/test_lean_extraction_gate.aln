@@ -428,8 +428,11 @@
          (_s2 (git-in wt (list "add" "bench/verify/check-lean-extraction.aln" "bench/verify/proof_value.lock" wr-rel)))
          (r-del (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (del-out (combined-out r-del))
-         (f2 (chk (and (fx= (at r-del 0) 0) (s/contains del-out "[TRUST-DEFER]"))
-               "check_pre_push --staged defers removed domain dropped from candidate manifest with [TRUST-DEFER] (rc=0)" f1))
+         ;; The extraction gate defers, and the proof ratchet alone objects: WireCheckedProof.lean still imports the module
+         (f2 (chk (and (s/contains del-out "[TRUST-DEFER]") (not (s/contains del-out "drift check failed"))
+                       (rejected-with-p r-del "WireCheckedProof.lean: extracted tier imports module outside subsystem or missing: WireCheckedExtracted")
+                       (s/contains del-out "provenance-ratchet (HEAD): 1 violation(s)"))
+               "check_pre_push --staged defers removed domain dropped from candidate manifest and rejects only the proof it strands" f1))
          ;; 3. #eval / axiom inside a local Lean dependency (AlienOSModel.lean) rejected by --verify-affected-lean
          (_r3 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (dep-p (sh/path-join wt "bench/verify/os/AlienOSModel.lean"))

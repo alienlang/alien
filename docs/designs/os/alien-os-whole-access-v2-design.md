@@ -15,7 +15,7 @@ V1 ([`lib/os/whole_access.aln`](../../../lib/os/whole_access.aln), `AOSW1`) comp
 - **AlienOS Wireless (`lib/os/net_wl_mods/net_wl_access.aln`, 23 frozen roots):** Wi-Fi / SAE / OWE, BLE RPA / Pairing / ATT, 802.15.4 WPAN / 6LoWPAN, WWAN MBIM PDN, RF-kill kill-switch, and untrusted RX-scheduling radio driver isolation.
 - **AlienKey Credential Vault (`lib/os/vault_access.aln`, 18 frozen roots, `PREREQ-REG`):** `vaultd` / `alien-key` (Section 1.3), encrypted `user_vault` Space (`space_id = 4`, `CLS-SENSITIVE (3)`, `SINK-LOCAL (1)` only, `SINK-AI-AGENT = 0`), single-use TCB consent receipts (`SYSTGT-VAULT-LEASE = 6`, `SYSTGT-VAULT-ACTION = 7`), and blind agent delegation (Browser / Net / Certified App sinks) under the explicit `WC-PATH-VAULT-BLIND` / `WC-HELD-VAULT-SECRET` declassification boundary.
 
-Local proofs (`OsNetWlSafety.lean`, `OsVaultSafety.lean`) leave four cross-subsystem properties that V2 joins in `os/whole_access.aln`, proves in `bench/verify/os/OsWholeSystemSafetyV2.lean`, and audits over the full manifest grant inventory in `tools/os_whole_audit.aln`:
+Local proofs (`OsNetWlSafety.lean`, `OsVaultSafety.lean`) leave four cross-subsystem properties that V2 joins in `os/whole_access.aln`, proves in `bench/verify/whole_v2/OsWholeSystemSafetyV2.lean`, and audits over the full manifest grant inventory in `tools/os_whole_audit.aln`:
 
 - **Wireless driver isolation across subsystems** (Root 21, `W7a`; Section 1.3 driver class).
 - **Tier-bound radio emission & route confinement** (Section 4.2, `W7b..W7d`): only `T3-HW` (`tier = 6`) is wireless-capable; RF-kill, quarantine, or terminal latch denies every phase including `REQUAL-INIT`; OWE/WWAN `DATA` is confined to `req_zone = 3 (ZONE-PUBLIC)` via internally derived route flags bound to the kernel-owned radio and live negotiated-link record.
@@ -203,7 +203,7 @@ Roots:
   - `0 <= subs-ext <= 3`; all 14 counters are valid positive IDs (`1..4503599627370495`); monotone step matching V1 `os-wc-epoch-step-ok`: `boot2 >= boot1`, `(boot2 > boot1 || gen2 >= gen1)` (within a boot `gen` is non-decreasing; across a reboot `gen` may reset), AND `wl-att2 >= wl-att1`, `wl-rf-ep2 >= wl-rf-ep1`, `vlt-lock-ep2 >= vlt-lock-ep1`, `vlt-disp-ep2 >= vlt-disp-ep1`, `vlt-pol-ep2 >= vlt-pol-ep1`.
   - Strict revocation iff `boot2 > boot1 || gen2 > gen1 || (subs-ext & 1 == 1 && (wl-att2 > wl-att1 || wl-rf-ep2 > wl-rf-ep1)) || (subs-ext & 2 == 2 && (vlt-lock-ep2 > vlt-lock-ep1 || vlt-disp-ep2 > vlt-disp-ep1 || vlt-pol-ep2 > vlt-pol-ep1))`.
 
-## 5. Lean 4.36.0 Verification Suite (`bench/verify/os/OsWholeSystemSafetyV2.lean`)
+## 5. Lean 4.36.0 Verification Suite (`bench/verify/whole_v2/OsWholeSystemSafetyV2.lean`)
 
 All proofs compile with `lean -DwarningAsError=true` (`Init`-only Lean 4.36.0, `0 sorry`, no user-declared axioms, `0 native_decide`, 100% `#print axioms` audited). `LEAN_PATH` includes `bench/verify/os` and `bench/verify/vault` (read-only).
 
@@ -302,5 +302,5 @@ Every extracted function in `OsWholeSystemExtracted` is module-prefixed (V1 name
 ## 8. Delivery Plan
 
 - **Step 1 (3-Way Design Review):** unanimous `APPROVE` on Draft v3.7.
-- **Step 2 (`wos-v2-kernel`):** V2 constants, tier maps, Roots `21..33` in `lib/os/whole_access.aln`; extract `OsWholeSystemExtracted.lean`; prove `W5-V2` bridges, mask lemmas, `W7..W9` in `bench/verify/os/OsWholeSystemSafetyV2.lean`; update `OsWholeSystemObligations.lean`, `docs/README.md`, `docs/verification-and-security.md`.
+- **Step 2 (`wos-v2-kernel`):** V2 constants, tier maps, Roots `21..33` in `lib/os/whole_access.aln`; extract `OsWholeSystemExtracted.lean`; prove `W5-V2` bridges, mask lemmas, `W7..W9` in `bench/verify/whole_v2/OsWholeSystemSafetyV2.lean`; update `OsWholeSystemObligations.lean`, `docs/README.md`, `docs/verification-and-security.md`.
 - **Step 3 (`wos-v2-audit`):** extend `lib/os/whole_ceilings.aln` and `tools/os_whole_audit.aln` (`AOSW1` + `AOSW2`, zero crypto); regenerate `AlienOsWholeSystemCert.lean`; extend `tests/run_os_whole_kernel_test.aln` and `tests/os/run_os_whole_*.aln` with 27+ negative/parity/mutation tests and `AOSWL1` digest parity; pass cross-family code review; run full gates and land on `origin/main`.

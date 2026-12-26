@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 11F, Lean 4 proof #11: the AArch64 post-RA preemption verifier and its inline poll
    fast path, as an executable model of the source. Dependency-free Lean 4 (core Init only, no
    Lake, no Mathlib). It closes the Wave 10F boundary "x86-64 verifier only, AArch64 by sequence

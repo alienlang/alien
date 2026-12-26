@@ -349,8 +349,8 @@ Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorr
   - **Source `.aln`:** [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln)
   - **Lean 4 File:** [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean) + [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean)
   - **Auto-Proved / Checked Scope:** **8** universal theorems directly over extracted Alien code:
-    - Optimizer & env: [`opt_factor_sound`](../bench/verify/alien_proofs.lean#L20), [`opt_cancel_sound`](../bench/verify/alien_proofs.lean#L28), [`env_get_put_same`](../bench/verify/alien_proofs.lean#L36), [`env_get_put_other`](../bench/verify/alien_proofs.lean#L40)
-    - Purity & lists: [`pure_audit_rejects_defvar`](../bench/verify/alien_proofs.lean#L51), [`pure_audit_rejects_setq`](../bench/verify/alien_proofs.lean#L56), [`list_rev_acc_spec`](../bench/verify/alien_proofs.lean#L61), [`list_rev_involutive`](../bench/verify/alien_proofs.lean#L80)
+    - Optimizer & env: [`opt_factor_sound`](../bench/verify/alien_proofs.lean#L23), [`opt_cancel_sound`](../bench/verify/alien_proofs.lean#L31), [`env_get_put_same`](../bench/verify/alien_proofs.lean#L39), [`env_get_put_other`](../bench/verify/alien_proofs.lean#L43)
+    - Purity & lists: [`pure_audit_rejects_defvar`](../bench/verify/alien_proofs.lean#L54), [`pure_audit_rejects_setq`](../bench/verify/alien_proofs.lean#L59), [`list_rev_acc_spec`](../bench/verify/alien_proofs.lean#L64), [`list_rev_involutive`](../bench/verify/alien_proofs.lean#L83)
   - **Proof Compactness:** `103` LOC / `1` hypothesis vs C11's `524` LOC / `53` hypotheses in [`c_model_proofs.lean`](../bench/verify/c_model_proofs.lean).
 - **Built-in self-test auto-proofs:**
   - **Source `.aln`:** [`tools/xa_lean.aln`](../tools/xa_lean.aln) & [`tools/xa_verify.aln`](../tools/xa_verify.aln)
@@ -366,7 +366,7 @@ Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorr
     - [`alien_compiler_proofs.lean`](../bench/verify/alien_compiler_proofs.lean) (**63** theorems)
     - [`alien_actor_sandbox_proofs.lean`](../bench/verify/alien_actor_sandbox_proofs.lean) (**45** theorems)
     - [`alien_gc_hamt_proofs.lean`](../bench/verify/alien_gc_hamt_proofs.lean) (**25** theorems)
-  - **Auto-Proved / Checked Scope:** **518** kernel-checked theorems covering fixnum tagging, capability isolation, FBIP uniqueness, `with-arena`, AVX2 lane equivalence, `seccomp-bpf` [Invariant 9](../bench/verify/alien_security_invariants.lean#L2425), 2-gen Cheney GC, 32-way HAMT persistence, x86-64 encoder bounds, and macro hygiene.
+  - **Auto-Proved / Checked Scope:** **518** kernel-checked theorems covering fixnum tagging, capability isolation, FBIP uniqueness, `with-arena`, AVX2 lane equivalence, `seccomp-bpf` [Invariant 9](../bench/verify/alien_security_invariants.lean#L2428), 2-gen Cheney GC, 32-way HAMT persistence, x86-64 encoder bounds, and macro hygiene.
 
 ### Empirical Proof: Real Bugs Caught by Verification
 
@@ -732,7 +732,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
     shadow-stack certificate, and `O(R + S)` relocation binding
     ([details](cli-and-tooling.md#freestanding-wasm32-verification)).
 - **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L934) optimization certificates emitted by `alien-opt --emit-lean-proof`.
-- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L262) (its x86-64 arm in [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L2425)** instruction for instruction. This source comparison runs on every host. The [comparison below](#bounded-core-model-comparisons) also covers the installed filter.
+- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L262) (its x86-64 arm in [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L2428)** instruction for instruction. This source comparison runs on every host. The [comparison below](#bounded-core-model-comparisons) also covers the installed filter.
 - **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across opcodes `0..446` (excluding reserved and COFF-only pseudo-opcodes), and binds 1/2/3-`PT_LOAD` freestanding x86-64 and AArch64 `--out-elf` images byte-for-byte against verified MIR via `alien-ir-verify --verify-elf-mir`.
 
 ### Bounded Core Model Comparisons
@@ -811,6 +811,32 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
+
+That total mixes proofs that say something about shipped code with proofs that do not. The split below follows the
+[provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
+[`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
+not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
+- **Bound to shipped code:** 135 files, 5,702 public theorems. Each file proves facts about definitions that
+  `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
+  such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
+  test.
+- **Of those, theorems whose statement never reaches extracted code:** 637. Lean decides this from the compiled
+  statement. They are helper lemmas about the prelude, arithmetic or a reference spec. Their statements do not reach extracted
+  definitions, so they do not say that shipped code is right.
+- **Of those, over public library code that no other shipped module imports:** 41 files, 1,287 public theorems. Most are
+  `*_checked` codecs. Users can import these modules, but no other shipped module does, so do not describe their proofs
+  as covering code that Alien itself runs. Three more files, the two AlienDB proofs and `DcnLaunchProofs.lean`, rest on
+  such modules in part.
+- **Extracted from code that does not ship:** 26 files, 828 public theorems. The same method, applied to a benchmark, a
+  test, a fixture, an example program, or a reference model or mirror in the library. A file counts here when any of
+  its sources does not ship. Theorems over such a source do not detect regressions in shipped code.
+- **Abstract design models:** 117 files, 7,880 public theorems. These files prove facts about models written by hand.
+  **They do not detect regressions in shipped code:** the code can change and every theorem still holds. The count
+  includes 760 theorems in [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean). Twelve of the files
+  are mixed: they also hold theorems over extracted code, which do detect regressions, and are counted here because the
+  weaker class wins.
+- **Everything else:** 175 files, 3,111 public theorems. Generated modules, the preludes, emitted certificates and
+  models with checked pins.
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
 ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 160
@@ -4443,7 +4469,7 @@ the approved recovery process.
   - `make verify-wave8` enforces canonical path/marker line, Init-only imports, explicit `#print axioms` on every public theorem, witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; rejection paths are tested by [`tests/web/gates/w8_verify_neg_test.aln`](../tests/web/gates/w8_verify_neg_test.aln).
 
 **Browser and touch proof counts by target:**
-- **[`bench/verify/browser/`](../bench/verify/browser/):** [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean) (**760 public / 781 total** including 21 private helpers) plus 90 extracted public theorems from [`verify_sec.aln`](../lib/browser/verify_sec.aln) (81) and [`verify_sec_v18.aln`](../lib/browser/verify_sec_v18.aln) (9) (**850 public / 871 total**, verified by `make verify-browser` via `verify-domains` with Gate 24 zero-drift SHA-256 manifest & `9/9` V18 production caller pinning; paired with **1,729/1,729** security assertions, **25.0M** fuzz trials, **180/180** offline corpus pages, **285/285** Gate 25 WPT/html5lib/Acid2/layout-snapshot checks, and **25/25** unified verification gates).
+- **[`bench/verify/browser/`](../bench/verify/browser/), an abstract design model that does not detect regressions in shipped code:** [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean) (**760 public / 781 total** including 21 private helpers) plus 90 extracted public theorems from [`verify_sec.aln`](../lib/browser/verify_sec.aln) (81) and [`verify_sec_v18.aln`](../lib/browser/verify_sec_v18.aln) (9) (**850 public / 871 total**, verified by `make verify-browser` via `verify-domains` with Gate 24 zero-drift SHA-256 manifest & `9/9` V18 production caller pinning; paired with **1,729/1,729** security assertions, **25.0M** fuzz trials, **180/180** offline corpus pages, **285/285** Gate 25 WPT/html5lib/Acid2/layout-snapshot checks, and **25/25** unified verification gates).
 - **[`lib/touch/`](../lib/touch/):** [`verify_touch_theorems.lean`](../lib/touch/verify_touch_theorems.lean) (**475 public / 504 total** Init-only theorems including 29 private helpers, verified by `make verify-touch` via `verify-domains`).
 
 ---
@@ -4706,7 +4732,7 @@ build/alien --jit-aln untrusted.aln --safe-jit --timeout-ms 5000 --run entry
 For high-risk untrusted code, Tier 2 wraps Tier 1 execution inside an OS-isolated child process:
 
 - **Linux `fork` + `RLIMIT_*`**: Isolates address space and kernel resource limits from the host process.
-- **Strict 35-instruction `seccomp-bpf` filter**: Installed before running guest code and verified by the **Live `seccomp-bpf` Bytecode Parity Gate** against **[Lean 4 Invariant 9](../bench/verify/alien_security_invariants.lean#L2425)** (`make verify`).
+- **Strict 35-instruction `seccomp-bpf` filter**: Installed before running guest code and verified by the **Live `seccomp-bpf` Bytecode Parity Gate** against **[Lean 4 Invariant 9](../bench/verify/alien_security_invariants.lean#L2428)** (`make verify`).
 - **Wall-clock deadline (`timeout-ms`)**: Hard wall-clock timeout (CLI `--timeout-ms`, default `5000` ms) with `--caps none`.
 - **`--no-typecheck` compatibility**: `--jit-aln --safe-jit --no-typecheck` propagates `--no-typecheck` to the Tier 2 `fork` + `RLIMIT_*` + `seccomp-bpf` worker to skip offline static typechecking without weakening any isolation boundary or runtime guard.
 

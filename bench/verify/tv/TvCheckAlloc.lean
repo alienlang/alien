@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- The shipped validators are separate .aln code that this file does not read.
 /-
   TvCheckAlloc.lean -- Clean-room Lean 4.36.0 (Init-only) standalone relocation-aware
   Rideau-Leroy register allocation validator (`check_alloc`) and two-way soundness proof.

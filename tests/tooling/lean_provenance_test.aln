@@ -263,10 +263,10 @@
                       (fx= ul (fx+ (fx+ lext lpin) lunp))
                       (fx= inv 0) (fx= neg 14) (fx= (at tracked 0) 0)
                       (fx= tot (len (s/split-ws (at tracked 1)))) (fx= (at value 0) 0)))
-             (ratchet-ok (and (fx<= ul 127) (fx<= lunp 83)))
+             (ratchet-ok (and (fx= ul 0) (fx= lunp 0)))
              (f0 (check "live PROVENANCE_AUDIT_JSON partitions the tracked tree and preserves registered obligations"
                    ok (cat "tot=" (str tot) " gen=" (str gen) " sup=" (str sup) " neg=" (str neg) " prf=" (str prf) " inv=" (str inv)))))
-        (fx+ f0 (check "legacy ceilings hold (untagged<=127, unpinned<=83)"
+        (fx+ f0 (check "no untagged proof file is left (untagged=0, unpinned=0)"
                   ratchet-ok (cat "ul=" (str ul) " lunp=" (str lunp) " ext=" (str ext) " pin=" (str pin) " dsn=" (str dsn))))))))
 
 ;; Verify exact counts on a fixed disposable /tmp fixture repository via lib/sjson.
@@ -288,6 +288,27 @@
                       (fx= ext 2) (fx= pin 3) (fx= dsn 1) (fx= ul 3) (fx= inv 0))))
         (check "fixed /tmp fixture PROVENANCE_AUDIT_JSON exact counts (10/1/0/9, ext=2, pin=3, dsn=1, ul=3, inv=0)"
           ok (cat "tot=" (str tot) " gen=" (str gen) " prf=" (str prf) " ext=" (str ext) " pin=" (str pin) " dsn=" (str dsn) " ul=" (str ul) " inv=" (str inv)))))))
+
+;; Lines that the audit output out asks for, one per `must say '...'`.
+(def- asked-lines ((out str) (pos i64) (acc str)) -> str
+  (let* ((k "must say '") (i (string-find out k pos)))
+    (if (fx< i 0)
+      acc
+      (let* ((b (fx+ i (len k))) (e (string-find out "'" b))) (asked-lines out e (cat acc "\n" (sub out b e)))))))
+
+;; The inventory page must split the theorems by class with the audited numbers. The fixture has two files bound to
+;; shipped code with one theorem each.
+(def- test-inventory-split ((root str) (tmp str)) -> i64 (!io !fs !exec)
+  (let* ((_d (sh/mkdir-p (sh/path-join tmp "docs"))) (page (sh/path-join tmp "docs/verification-and-security.md"))
+         (audit (lambda () (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-audit"))))
+         (_w0 (write-file page "# Page\n")) (r0 (audit)) (good (cat "# Page\n" (asked-lines (at r0 2) 0 "") " Prose.\n"))
+         (f0 (check-cmd "inventory page without the split is rejected (rc=1)" r0 1 "must say '- **Bound to shipped code:** 2 files, 2 public theorems.'"))
+         (f1 (fx+ f0 (check-cmd "inventory split counts what does not ship apart" r0 1 "'- **Extracted from code that does not ship:** 0 files, 0 public theorems.'")))
+         (_w1 (write-file page good)) (f2 (fx+ f1 (check-cmd "inventory page with the audited split passes (rc=0)" (audit) 0 "PROVENANCE_AUDIT_JSON=")))
+         (_w2 (write-file page (s/replace-all good "shipped code:** 2 files, 2 " "shipped code:** 3 files, 3 ")))
+         (f3 (fx+ f2 (check-cmd "inventory page that overstates the bound count is rejected (rc=1)" (audit) 1 "Bound to shipped code:** 2 files")))
+         (_r (sh/rm-rf (sh/path-join tmp "docs"))))
+    f3))
 
 ;; Verify source-only db_mobile edit (lib/db_mobile/admit.aln) triggers ratchet via db-mobile-pin reverse dep index.
 (def- test-ratchet-dbm-source ((root str) (tmp str)) -> i64 (!io !fs !exec)
@@ -518,13 +539,14 @@
              (_lg (write-file (sh/path-join tmp "bench/verify/LegacyUntagged.lean")
                     "theorem old : True := trivial\n"))
              (r-fa (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-audit")))
+             (f-inv (test-inventory-split root tmp))
              (_clean (sh/rm-rf (sh/path-join tmp lock)))
              (_gi (sh/exec-in-dir tmp nil (list "git" "init" "-q") ""))
              (_gc1 (sh/exec-in-dir tmp nil (list "git" "config" "user.email" "test@alien.invalid") ""))
              (_gc2 (sh/exec-in-dir tmp nil (list "git" "config" "user.name" "Alien Test") ""))
              (_ga (sh/exec-in-dir tmp nil (list "git" "add" ".") ""))
              (_gm (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "init") ""))
-             (f7 (fx+ f6 (verify-fixture-audit-exact (at r-fa 1))))
+             (f7 (fx+ (fx+ f6 f-inv) (verify-fixture-audit-exact (at r-fa 1))))
              (f8 (fx+ f7 (check-cmd "same-dir wired .lean diff-harness importing stem passes (rc=0)"
                            (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-check" "bench/verify/demo/LeanDiffProof.lean")) 0 "pinned-model")))
              (_sh (write-file (sh/path-join tmp "bench/verify/demo/SelfH.lean")
@@ -2085,12 +2107,9 @@
               (f8 (fx+ f8 (check-cmd "statement links PASS: through a module that a hand-written import extracts from" all 1 "Trans.lean: 2 statement(s) reach extracted code, 0 listed as unlinked")))
               (_l (write-file (sh/path-join tmp (unlinked-list)) (cat (d-path "Helper.lean") " good\n" (d-path "Helper.lean") " helper\n")))
               (f9 (fx+ f8 (check-cmd "statement links FAIL: listed theorem that is linked" (ask (d-path "Helper.lean")) 1 "good reaches extracted code now; remove its line")))
-              (_n (sh/rm-rf (sh/path-join tmp (unlinked-list)))) (free (ask "all"))
-              (f10 (fx+ f9 (check "statement links only report unlinked theorems until the tree has its first list"
-                              (and (s/contains (at free 1) "Field.lean: 1 statement(s) reach extracted code, 1 listed") (not (s/contains (at free 2) "Field.lean"))) (cat (at free 1) (at free 2)))))
               (_b (write-file (sh/path-join tmp (d-path "Helper.lean")) (link-proof d "theorem helper : demoVal = 2 := rfl\n")))
-              (f11 (fx+ f10 (check-cmd "statement links FAIL: proof that Lean rejects" (ask (d-path "Helper.lean")) 1 "Helper.lean: lean exited 1")))
-              (f11 (fx+ f11 (fx+ (links-one root tmp "FAIL: false theorem that nothing compiles in full" "theorem helper : demoVal = 2 := by omega\n" 1 "Helper.lean: lean exited 1")
+              (f10 (fx+ f9 (check-cmd "statement links FAIL: proof that Lean rejects" (ask (d-path "Helper.lean")) 1 "Helper.lean: lean exited 1")))
+              (f11 (fx+ f10 (fx+ (links-one root tmp "FAIL: false theorem that nothing compiles in full" "theorem helper : demoVal = 2 := by omega\n" 1 "Helper.lean: lean exited 1")
                                  (fx+ (links-one root tmp "FAIL: proof by sorry" "theorem helper : demoVal = 2 := by sorry\n" 1 "no complete proof: helper rests on sorryAx")
                                       (fx+ (links-one root tmp "FAIL: proof that uses an axiom through a private lemma" "axiom cheat : demoVal = 2\nprivate theorem low : demoVal = 2 := cheat\ntheorem helper : demoVal = 2 := low\n" 1 "no complete proof: helper rests on cheat")
                                            (links-one root tmp "FAIL: proof by native_decide" "theorem helper : demoVal = 1 := by native_decide\n" 1 "no complete proof: helper rests on "))))))

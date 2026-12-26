@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 -- End-to-end Init-only Lean 4.36.0 functional correctness & bounds-safety proofs over
 -- ExtractedRuntimeLeaves.lean:
 --   1. rt_w1d_eq_bytes_raw (portable / AArch64 Typed Alien-S leaf; note: x86-64 dispatches to a

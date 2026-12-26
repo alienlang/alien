@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /-
   AlienDW-GPU Formal Verification: Radix Sort Digit Bounds, Stability & IEEE-754 Bijection
   Pure Lean 4 (Init-only, 0 sorry, 0 native_decide, -DwarningAsError=true).
