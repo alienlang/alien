@@ -116,35 +116,6 @@
   (def- validate-block-header ((kind i64) (n i64) (max i64) (cmax i64) (end i64) (send i64)) -> i64
     (seq/validate-block-header kind n max cmax end send))
 
-  ;; Validates both encoded and regenerated block sizes within s[..send) before allowing any writes.
-  (def- block-step-in ((s str) (send i64) (p i64) (o i64) (hd Header) (entropy seq/Entropy) (budget i64)) -> (out/Step seq/Cursor)
-    (if (fx> (fx+ p 3) send) (out/Fail "zstd: truncated block header")
-      (let* ((word (if (fx<= (fx+ p 4) send) (fxand (bytes-u32-at s p) 16777215) (b/le s p 3)))
-             (kind (fxand (fxshr word 1) 3)) (n (fxshr word 3))
-             (last (fx= (fxand word 1) 1)) (q (fx+ p 3)) (end (fx+ q (if (fx= kind 1) 1 n)))
-             (max (b/min-size (header-window hd) 131072)) (cmax (header-block-max hd))
-             (cap (b/min-size (fx+ o max) (header-cap hd)))
-             (msg (if (fx< (fx+ o max) (header-cap hd)) "zstd: block exceeds maximum size" (header-message hd)))
-             (typed (not (null (header-empty hd))))
-             (output-limit (and typed (fx= cap (header-caller-cap hd))))
-             (status (validate-block-header kind n max cmax end send)))
-        (cond ((fx= status 1) (out/Fail "zstd: reserved block type"))
-              ((fx= status 2) (out/Fail "zstd: invalid block size"))
-              ((fx< kind 2)
-               (if (fx> (fx+ o n) cap) (if output-limit (out/Stop (out/OutputLimit)) (out/Fail msg))
-                 (let ((next (after-block last end entropy budget)))
-                   (if (or (fx= kind 0) (fx= n 0))
-                     (out/Sequence next s q n 0 0)
-                     (out/Sequence next s q 1 1 (fx- n 1))))))
-              (t (bind ((err str) (start i64) (tree h/Huff) (lit-u8 u8-vec) (k i64))
-                   (h/literals-u8-budget s q end (seq/entropy-huff entropy) (fx- cap o) msg)
-                   (if (fx> (len err) 0) (if (and output-limit (fx< start 0)) (out/Stop (out/OutputLimit)) (out/Fail err))
-                     (seq/start-sequences-u8-budget s start end last o cap msg lit-u8 k entropy tree budget typed output-limit))))))))
-
-  ;; Validates both encoded and regenerated block sizes for whole-string callers.
-  (def- block-step ((s str) (p i64) (o i64) (hd Header) (entropy seq/Entropy) (budget i64)) -> (out/Step seq/Cursor)
-    (block-step-in s (len s) p o hd entropy budget))
-
   ;; Checks the frame trailer within `s[..send)`, using the low 32 bits of XXH64 as specified in RFC 8878.
   (def- trailer-in ((s str) (send i64) (p i64) (cs i64) (chk? bool) (data str)) -> out/BudgetEmit
     (let ((err (cond ((and (fx>= cs 0) (not (fx= (len data) cs))) "zstd: content size mismatch")
@@ -161,23 +132,6 @@
                (dictionary-content-u8 dict) win bmax hcap msg-id p (dictionary-entropy dict) hint budget)
         ((out/BDecoded data next) (trailer-in s send next declared chk? data))
         (failure failure))))
-
-  ;; Decodes one frame within s[..send) after the caller's window and content limits have been checked.
-  (def- body-in ((s str) (send i64) (p i64) (hd Header) (dict Dictionary) (budget i64)) -> out/BudgetEmit
-    (let ((empty (header-empty hd)) (cap (header-caller-cap hd)) (win (header-window hd)))
-      (if (null empty)
-        (let* ((declared (header-content-size hd))
-               (hint (if (fx< declared 0) 32 (b/min-size declared (b/min-size 16777216 (fxshl (fx- send p) 8))))))
-          (match (seq/expand-frame-direct s send (dictionary-content dict) (dictionary-content-start dict)
-                   (dictionary-content-u8 dict) win (header-block-max hd) (header-cap hd) (header-message hd) p (dictionary-entropy dict) hint budget)
-            ((out/BDecoded data next) (trailer-in s send next declared (header-checksum hd) data))
-            (failure failure)))
-        (let ((open (lambda ((q i64) (e seq/Entropy) (o i64) (left i64)) -> (out/Step seq/Cursor)
-                      (block-step-in s send q o hd e left))))
-          (match (seq/expand-budget s win open p (dictionary-entropy dict)
-                   (b/min-size cap (if (fx< send 16) 64 (fx* 4 send))) budget (fx+ 1 (fx/ cap 1024)) empty)
-            ((out/BDecoded data next) (trailer-in s send next (header-content-size hd) (header-checksum hd) data))
-            (failure failure))))))
 
   ;; Reads the window descriptor into a fixnum without allocating the advertised window.
   (def- window-size ((wd i64)) -> i64
@@ -220,33 +174,6 @@
                               (if (and (fx>= n 0) (fx< n cap)) 2 lim-id)
                               (fx> (fxand flags 4) 0) dict budget)))))))
 
-  ;; Parses optional fields within s[..send) and enforces the aggregate output and per-frame window budgets.
-  (def- frame-in ((s str) (send i64) (p i64) (cap i64) (window-cap i64) (msg str) (dict Dictionary) (budget i64) (empty (? i64))) -> out/BudgetEmit
-    (if (fx>= p send) (out/BInvalid "zstd: missing frame descriptor")
-      (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (size-code (fxshr flags 6))
-             (id-code (fxand flags 3)) (ids (if (fx= id-code 3) 4 id-code))
-             (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
-             (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
-        (cond ((fx> (fxand flags 8) 0) (out/BInvalid "zstd: reserved frame descriptor bit"))
-              ((fx> end send) (out/BInvalid "zstd: truncated frame header"))
-              (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
-                                  ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
-                        (win (if one n (window-size (byte s (fx+ p 1))))) (id (b/le s q ids))
-                        (typed (not (null empty)))
-                        (st (validate-frame-params typed one n win cap window-cap id (dictionary-dict-id dict))))
-                   (cond ((fx= st 1) (out/Stopped (out/Unsupported "zstd: dictionary frame")))
-                         ((fx= st 2) (if typed (out/Stopped (out/OutputLimit)) (out/BInvalid msg)))
-                         ((fx= st 3) (out/Stopped (out/Unsupported "zstd: window exceeds limit")))
-                         ((fx= st 4) (out/BInvalid "zstd: window exceeds limit"))
-                         ((fx= st 5) (out/BInvalid "zstd: missing or mismatched dictionary ID"))
-                         (t (body-in s send end (make-header win (block-max-for-frame one win) n (if (fx< n 0) cap n)
-                                                             (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
-                                                             (fx> (fxand flags 4) 0) empty cap) dict budget)))))))))
-
-  ;; Parses optional fields for whole-string callers.
-  (def- frame ((s str) (p i64) (cap i64) (window-cap i64) (msg str) (dict Dictionary) (budget i64) (empty (? i64))) -> out/BudgetEmit
-    (frame-in s (len s) p cap window-cap msg dict budget empty))
-
   ;; Skips a skippable frame within s[..send), returning the next offset or -1 on truncation.
   (def- skip-frame-in ((s str) (p i64) (send i64)) -> i64
     (if (fx> (fx+ p 8) send) -1
@@ -270,15 +197,15 @@
                  (next-frame-in s send q cap win lim-id dict budget))))
             (t (values (if (fx< magic 0) "zstd: truncated frame magic" "zstd: invalid frame magic") "" -1)))))
 
-  ;; Appends remaining nonempty frames directly into one affine `strbuf` (`O(total)` live memory, zero intermediate list).
-  (def- frames-acc ((s str) (send i64) (p i64) (cap i64) (win i64) (lim-id i64) (dict Dictionary) (budget i64) (acc !strbuf))
+  ;; Collects remaining nonempty frames into a reversed chunk list and concatenates once via `bytes-concat` (`O(total)`, zero `strbuf` runtime link).
+  (def- frames-acc ((s str) (send i64) (p i64) (cap i64) (win i64) (lim-id i64) (dict Dictionary) (budget i64) (acc (list str)))
     -> (res/Result str str)
     (bind ((err str) (data str) (q i64)) (next-frame-in s send p cap win lim-id dict budget)
       (cond ((fx< q 0) (res/Err err))
-            ((fx= (len data) 0) (res/Ok (strbuf-to-str acc)))
-            (t (frames-acc s send q (fx- cap (len data)) win lim-id dict budget (strbuf-push-str! acc data))))))
+            ((fx= (len data) 0) (res/Ok (if (null (cdr acc)) (car acc) (bytes-concat (reverse acc)))))
+            (t (frames-acc s send q (fx- cap (len data)) win lim-id dict budget (cons data acc))))))
 
-  ;; Decodes one or more standard/skippable frames: zero builder alloc on a single frame without trailing skippable/empty frames; pre-sized affine `strbuf` otherwise.
+  ;; Decodes one or more standard/skippable frames: zero builder alloc on a single frame without trailing nonempty frames.
   (def- frames-start ((s str) (send i64) (p i64) (cap i64) (win i64) (dict Dictionary) (budget i64))
     -> (res/Result str str)
     (let ((lim-id (if (fx= cap 67108864) 1 0)))
@@ -286,37 +213,61 @@
         (cond ((fx< q 0) (res/Err err))
               ((fx= (len first) 0) (res/Ok ""))
               ((fx= q send) (res/Ok first))
-              (t (let* ((d1 (len first)) (init-cap (b/min-size cap (if (fx<= d1 536870912) (fxshl d1 1) d1))))
-                   (frames-acc s send q (fx- cap d1) win lim-id dict budget
-                               (strbuf-push-str! (strbuf-new init-cap) first))))))))
+              (t (frames-acc s send q (fx- cap (len first)) win lim-id dict budget (list first)))))))
 
   ;; Decodes with a per-frame sequence ceiling, charged before executing a compressed block.
   (def decompress-budgets ((s str) (dictionary str) (output-limit i64) (window-limit i64) (sequence-limit i64)) -> (res/Result str str)
     (let* ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728)))
            (budget (if (fx< sequence-limit 0) 0 (b/min-size sequence-limit 22369621))))
-        (if (fx= (len s) 0) (res/Err "zstd: missing frame")
-          (match (dict-of dictionary (b/min-size 8388608 (let ((m (fxshl (len s) 4))) (if (fx> m 65536) m 65536))))
+      (if (fx= (len s) 0) (res/Err "zstd: missing frame")
+        (match (dict-of dictionary (b/min-size 8388608 (let ((m (fxshl (len s) 4))) (if (fx> m 65536) m 65536))))
           ((res/Err err) (res/Err err))
           ((res/Ok dict) (frames-start s (len s) 0 cap win dict budget))))))
 
-  ;; Zero-sub range decompressor over s[start..end) without a dictionary under custom output and window caps.
-  (def decompress-range ((s str) (start i64) (end i64) (output-limit i64) (window-limit i64)) -> (res/Result str str)
-    (let ((err (cond ((or (fx< start 0) (fx< end start) (fx> end (len s))) "zstd: invalid input range")
-                     ((fx= start end) "zstd: missing frame") (t ""))))
-      (if (fx> (len err) 0) (res/Err err)
-        (let ((cap (b/clamp-output output-limit))
-              (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
-          (frames-start s end start cap win
-                        (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy)) 4194304)))))
+  ;; Zero-table fast path for single-frame 1-block empty/raw/RLE inputs over `s[start..end)`; returns `nil` on compressed/multi-block/error frames.
+  (def- try-fast-1blk-str ((s str) (start i64) (end i64) (cap i64) (win-cap i64)) -> (? str)
+    (if (or (fx< (fx- end start) 8) (not (fx= (bytes-u32-at s start) 4247762216)))
+      nil
+      (let* ((ph (fx+ start 4)) (flags (byte s ph)) (one (fx> (fxand flags 32) 0))
+             (szc (fxshr flags 6)) (fs (if (fx= szc 0) (if one 1 0) (fxshl 1 szc)))
+             (rf (fx+ ph (if one 1 2))) (fend (fx+ rf fs)))
+        (if (or (not (fx= (fxand flags 11) 0)) (fx> (fx+ fend 3) end))
+          nil
+          (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s rf))
+                          ((fx= fs 2) (fx+ (b/le16 s rf) 256)) (t (b/le s rf fs))))
+                 (win (if one n (seq/mf-window-size (byte s (fx+ ph 1)))))
+                 (bw (if (fx<= (fx+ fend 4) end) (fxand (bytes-u32-at s fend) 16777215) (b/le s fend 3)))
+                 (bkind (fxand (fxshr bw 1) 3)) (bsz (fxshr bw 3))
+                 (chk? (fx> (fxand flags 4) 0)) (q (fx+ fend 3))
+                 (bend (fx+ q (if (fx= bkind 1) 1 bsz))))
+            (if (or (fx> n cap) (fx> win win-cap) (not (fx= (fxand bw 1) 1)) (fx>= bkind 2)
+                    (not (fx= (fx+ bend (if chk? 4 0)) end))
+                    (fx> bsz (b/min-size (b/min-size win 131072) cap))
+                    (and (fx>= n 0) (not (fx= bsz n))))
+              nil
+              (let ((out (cond ((fx= bsz 0) "") ((fx= bkind 0) (sub s q bend))
+                               (t (bytes-from-tvec (u8-vec-make bsz (byte s q)) 0 bsz)))))
+                (if (and chk? (not (fx= (bytes-xxh64-low out 0 bsz 0) (bytes-u32-at s bend))))
+                  nil
+                  out))))))))
 
-  ;; Maps an output-ceiling violation in budgeted stream/frame mode to `mf-stamp` code (`40` = OutputLimit, `6` = block max, `32` = FCS mismatch).
+  ;; Maps an output-ceiling violation in budgeted/range stream mode to `mf-stamp` code (`40` = OutputLimit, `6` = block max, `32` = FCS mismatch).
   (def- budget-lim-code ((out-lim? bool) (blk-cap? bool)) -> i64
     (cond
       (out-lim? 40)
       (blk-cap? 6)
       (t 32)))
 
-  ;; Decodes trailer `(no, ec)` from `!u8-vec` returned by `budget-stream!` into `(res/Result str ZstdErr)` via zero-copy `rt_fbip_bytes_from_tvec`.
+  ;; Decodes trailer `(no, ec, cf)` from `!u8-vec` returned by `budget-loop!` into `(res/Result str str)` via zero-copy `rt_fbip_bytes_from_tvec`.
+  (def- range-unwrap! ((out !u8-vec)) -> (res/Result str str)
+    (let* ((u (u8-vec-len out))
+           (ec (if (fx< u 128) 37 (u8-vec-u32-at out (fx- u 8))))
+           (no (if (fx< u 128) 0 (u8-vec-u32-at out (fx- u 12)))))
+      (if (fx= ec 0)
+        (res/Ok (if (fx= no 0) "" (bytes-from-tvec out 0 no)))
+        (res/Err (dctx-err out)))))
+
+  ;; Decodes trailer `(no, ec)` from `!u8-vec` returned by `budget-loop!` into `(res/Result str ZstdErr)` via zero-copy `rt_fbip_bytes_from_tvec`.
   (def- budget-unwrap! ((out !u8-vec)) -> (res/Result str ZstdErr)
     (let* ((u (u8-vec-len out))
            (ec (if (fx< u 128) 38 (u8-vec-u32-at out (fx- u 8))))
@@ -330,19 +281,19 @@
         ((44) (res/Err (ZstdUnsupported "zstd: window exceeds limit")))
         (else (res/Err (ZstdCorrupt (dctx-err out)))))))
 
-  ;; Fast zero-bsr wbt FSE lane builder for budgeted workspace streams (`lg in 5..9` LL/ML & `lg == 8` OF).
+  ;; Fast zero-bsr wbt FSE lane builder for range & budgeted workspace streams (`lg in 5..9` LL/ML & `lg in 5..8` OF).
   (def- budget-fill-lane ((mode i64) (kind i64) (off i64) (lg i64) (rle i64) (coff i64) (meta i64) (cb-id i64)
                           (fscr (&i32-vec 320)) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
     (cond
       ((and (fx= mode 2) (fx= lg 9) (fx>= cb-id 0) (not (fx= kind 1)))
        (if (fx>= cb-id 4) (build-len-lg9-hi fscr coff meta kind off cb-id dst) (build-len-lg9-disj fscr coff meta kind off cb-id dst)))
-      ((and (fx= mode 2) (fx>= lg 5) (fx<= lg 8) (not (fx= kind 1)))
+      ((and (fx= mode 2) (fx>= lg 5) (if (fx= kind 1) (fx<= lg 7) (fx<= lg 8)))
        (build-len-lg8-disj fscr coff meta kind off lg dst))
       ((and (fx= mode 2) (fx= kind 1) (fx= lg 8) (fx> cb-id 0))
        (if (fx= cb-id 1) (build-off-lg8-disj fscr coff meta dst) (build-off-lg8-hi fscr coff meta dst)))
       (t (seq/fill-lane-scratch-wksp mode kind off lg rle coff meta fscr dst))))
 
-  ;; Builds LL/OF/ML FSE tables in `ftab` (`ML -> LL -> OF` disjoint order when non-repeat) for budgeted streams.
+  ;; Builds LL/OF/ML FSE tables in `ftab` (`ML -> LL -> OF` disjoint order when non-repeat) for range & budgeted streams.
   (def- budget-build-ftab! ((mode i64) (fscr (&i32-vec 320)) (ftab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let* ((m0 (fxshr mode 6)) (m1 (fxand (fxshr mode 4) 3)) (m2 (fxand (fxshr mode 2) 3))
            (ll-lg (i32-vec-ref fscr 260)) (of-lg (i32-vec-ref fscr 264)) (ml-lg (i32-vec-ref fscr 268)))
@@ -359,43 +310,42 @@
                ((d2 (!i64-vec 1280)) (budget-fill-lane m1 1 512 of-lg (i32-vec-ref fscr 266) 128 (i32-vec-ref fscr 267) cb-of fscr d1)))
           (budget-fill-lane m2 2 768 ml-lg (i32-vec-ref fscr 270) 192 (i32-vec-ref fscr 271) cb-ml fscr d2)))))
 
-  ;; Pure non-recursive frame-header parser for budgeted streams (`err == 0` on valid Zstd frame; `err == -1` on skippable frame).
-  (def- budget-parse-hdr ((s str) (send i64) (p i64) (o0 i64) (total-cap i64) (win-cap i64))
+  ;; Pure non-recursive frame-header parser for range & budgeted streams (`err == 0` on valid Zstd frame; `err == -1` on skippable frame).
+  (def- budget-parse-hdr ((s str) (send i64) (p i64) (o0 i64) (total-cap i64) (win-cap i64) (typed? bool))
     -> (values i64 i64 i64 i64 bool i64 i64 i64)
-    (cond
-      ((fx> (fx+ p 4) send) (values 25 0 0 0 nil 0 0 0))
-      (t (let ((magic (bytes-u32-at s p)))
-           (cond
-             ((fx= magic 4247762216)
-              (let ((ph (fx+ p 4)) (rem-cap (fx- total-cap o0)))
-                (if (fx>= ph send) (values 27 0 0 0 nil 0 0 0)
-                  (let* ((flags (byte s ph)) (one (fx> (fxand flags 32) 0)) (szc (fxshr flags 6))
-                         (idc (fxand flags 3)) (ids (if (fx= idc 3) 4 idc))
-                         (fs (if (fx= szc 0) (if one 1 0) (fxshl 1 szc)))
-                         (q (fx+ ph (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
-                    (cond
-                      ((fx> (fxand flags 8) 0) (values 28 0 0 0 nil 0 0 0))
-                      ((fx> end send) (values 29 0 0 0 nil 0 0 0))
-                      (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
-                                         ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
-                                (win (if one n (window-size (byte s (fx+ ph 1))))) (id (b/le s q ids))
-                                (vst (validate-frame-params t one n win rem-cap win-cap id 0)))
-                           (cond
-                             ((fx= vst 1) (values 43 0 0 0 nil 0 0 0))
-                             ((fx= vst 2) (values 40 0 0 0 nil 0 0 0))
-                             ((fx= vst 3) (values 44 0 0 0 nil 0 0 0))
-                             (t (let* ((cmax (block-max-for-frame one win))
-                                       (chk? (fx> (fxand flags 4) 0))
-                                       (hcap (if (fx< n 0) rem-cap n))
-                                       (h0 (if (fx< n 0)
-                                             (if (fx= o0 0) (b/min-size 2097152 (b/min-size rem-cap (fxshl (fx- send end) 2))) 64)
-                                             (b/min-size n (b/min-size 16777216 (fxshl (fx- send end) 8)))))
-                                       (hint (if (fx> h0 32) h0 32)))
-                                  (values 0 n win cmax chk? end hcap hint)))))))))))
-             ((fx= (fxand magic 4294967280) 407710288)
-              (let ((q (skip-frame-in s p send)))
-                (if (fx< q 0) (values 24 0 0 0 nil 0 0 0) (values -1 0 0 0 nil q 0 0))))
-             (t (values 26 0 0 0 nil 0 0 0)))))))
+    (if (fx> (fx+ p 4) send)
+      (values 25 0 0 0 nil 0 0 0)
+      (let ((magic (bytes-u32-at s p)))
+        (cond
+          ((fx= magic 4247762216)
+           (let ((ph (fx+ p 4)) (rem-cap (fx- total-cap o0)))
+             (if (fx>= ph send) (values 27 0 0 0 nil 0 0 0)
+               (let* ((flags (byte s ph)) (one (fx> (fxand flags 32) 0)) (szc (fxshr flags 6))
+                      (idc (fxand flags 3)) (ids (if (fx= idc 3) 4 idc))
+                      (fs (if (fx= szc 0) (if one 1 0) (fxshl 1 szc)))
+                      (q (fx+ ph (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
+                 (cond
+                   ((fx> (fxand flags 8) 0) (values 28 0 0 0 nil 0 0 0))
+                   ((fx> end send) (values 29 0 0 0 nil 0 0 0))
+                   (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
+                                      ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
+                             (win (if one n (window-size (byte s (fx+ ph 1))))) (id (b/le s q ids))
+                             (vst (validate-frame-params typed? one n win rem-cap win-cap id 0)))
+                        (if (not (fx= vst 0))
+                          (values (cond ((fx= vst 1) 43) ((fx= vst 2) 40) ((fx= vst 3) 44) ((fx= vst 4) 30) (t 31))
+                                  0 0 0 nil 0 0 0)
+                          (let* ((cmax (block-max-for-frame one win))
+                                 (chk? (fx> (fxand flags 4) 0))
+                                 (hcap (if (fx< n 0) rem-cap n))
+                                 (h0 (if (fx< n 0)
+                                       (if (fx= o0 0) (b/min-size 2097152 (b/min-size rem-cap (fx- send end))) 64)
+                                       (b/min-size n (b/min-size 16777216 (fxshl (fx- send end) 8)))))
+                                 (hint (if (fx> h0 32) h0 32)))
+                            (values 0 n win cmax chk? end hcap hint))))))))))
+          ((fx= (fxand magic 4294967280) 407710288)
+           (let ((q (skip-frame-in s p send)))
+             (if (fx< q 0) (values 24 0 0 0 nil 0 0 0) (values -1 0 0 0 nil q 0 0))))
+          (t (values 26 0 0 0 nil 0 0 0))))))
 
   ;; Pure non-recursive end-of-frame FCS + XXH64-low validator returning `0` on success or `mf-stamp` error code `32`/`33`/`34`.
   (def- budget-end-err ((s str) (send i64) (o0 i64) (no i64) (fcs i64) (chk? bool) (end i64) (dst &u8-vec)) -> i64
@@ -405,143 +355,163 @@
       ((and chk? (not (fx= (bytes-xxh64-low dst o0 no 0) (bytes-u32-at s end)))) 34)
       (t 0)))
 
-  ;; Hygienic finish-frame macro expanding directly into a self-tail-call of `budget-loop!` (`0` stack growth under `--wasm-no-tail-call`).
-  (defmacro budget-step-done! (s send single? total-cap win-cap empty-u8 o0 fcs chk? end no sleft dleft eleft fleft ftab fscr htab htab2 dst)
-    `(let ((ee# (budget-end-err ,s ,send ,o0 ,no ,fcs ,chk? ,end ,dst)))
-       (if (not (fx= ee# 0)) (seq/mf-stamp ,dst 0 ee# 0)
-         (let ((nxt# (if ,chk? (fx+ ,end 4) ,end)))
-           (cond
-             (,single? (if (fx= nxt# ,send) (seq/mf-stamp ,dst ,no 0 0) (seq/mf-stamp ,dst 0 42 0)))
-             ((fx= nxt# ,send) (seq/mf-stamp ,dst ,no 0 0))
-             (t (budget-loop! ,s ,send nil ,total-cap ,win-cap ,empty-u8 ,no -1 -1 0 0 0 nil
-                              nxt# 0 0 1 4 8 ,sleft ,dleft ,eleft (fx- ,fleft 1) ,no ,ftab ,fscr ,htab ,htab2 ,dst)))))))
+  ;; Executes one compressed block's sequences via `exec-seqs-borrow-0` (`base == 0` + `fcmov` routing) on frame 0, else `direct-exec-seqs`.
+  (def- budget-exec-seqs! ((s str) (empty-u8 u8-vec) (win i64) (o0 i64) (ftab (&i64-vec 1280))
+                           (end i64) (sstart i64) (flogs i64) (lbase i64) (k i64) (cap i64) (blk-cap? bool)
+                           (count i64) (r1 i64) (r2 i64) (r3 i64) (o i64) (out !u8-vec)) -> !u8-vec
+    (let ((ll-lg (fx- (fxand flogs 255) 1))
+          (of-lg (fx- (fxand (fxshr flogs 8) 255) 1))
+          (ml-lg (fx- (fxand (fxshr flogs 16) 255) 1)))
+      (if (fx= o0 0)
+        (seq/exec-seqs-borrow-0 s "" empty-u8 win 0 nil nil ftab end sstart
+                                ll-lg of-lg ml-lg lbase k cap blk-cap? count r1 r2 r3 o out)
+        (seq/direct-exec-seqs s "" empty-u8 win 0 o0 ftab end sstart
+                              ll-lg of-lg ml-lg lbase k cap blk-cap? count r1 r2 r3 o out))))
 
-  ;; Strictly self-tail-recursive single-function multi-frame + multi-block budgeted stream loop (`win < 0` = frame boundary; `0` stack growth under `--wasm-no-tail-call`).
-  (def- budget-loop! ((s str) (send i64) (single? bool) (total-cap i64) (win-cap i64) (empty-u8 u8-vec)
-                      (o0 i64) (fcs i64) (win i64) (cmax i64) (acap i64) (acal i64) (chk? bool)
+  ;; Hygienic finish-frame macro expanding directly into a self-tail-call of `budget-loop!` (`0` stack growth under `--wasm-no-tail-call`).
+  (defmacro budget-step-done! (s send mflags total-cap win-cap empty-u8 o0 fcs end no sleft dleft eleft fleft ftab fscr htab htab2 dst)
+    `(let* ((mf# ,mflags) (cf# (fxshr mf# 3)) (chk?# (fx> (fxand mf# 4) 0))
+            (ee# (budget-end-err ,s ,send ,o0 ,no ,fcs chk?# ,end ,dst)))
+       (if (not (fx= ee# 0)) (seq/mf-stamp ,dst 0 ee# cf#)
+         (let ((nxt# (if chk?# (fx+ ,end 4) ,end)))
+           (cond
+             ((fx> (fxand mf# 1) 0) (if (fx= nxt# ,send) (seq/mf-stamp ,dst ,no 0 cf#) (seq/mf-stamp ,dst 0 42 cf#)))
+             ((fx= nxt# ,send) (seq/mf-stamp ,dst ,no 0 cf#))
+             (t (let ((typ?# (fx> (fxand mf# 2) 0)))
+                  (budget-loop! ,s ,send (fxand mf# 10) ,total-cap ,win-cap ,empty-u8 ,no -1 -1 0 0
+                                nxt# 0 0 1 4 8 (if typ?# ,sleft 4194304) ,dleft ,eleft (if typ?# (fx- ,fleft 1) ,fleft)
+                                ,no ,ftab ,fscr ,htab ,htab2 ,dst))))))))
+
+  ;; Strictly self-tail-recursive single-function multi-frame + multi-block dictionary-free stream loop (`win < 0` = frame boundary;
+  ;; `mflags`: bit 0 = `single?`, bit 1 = `typed?`, bit 2 = `chk?`, bit 3 = `cf`; `0` stack growth under `--wasm-no-tail-call`).
+  (def- budget-loop! ((s str) (send i64) (mflags i64) (total-cap i64) (win-cap i64) (empty-u8 u8-vec)
+                      (o0 i64) (fcs i64) (win i64) (cmax i64) (acap i64)
                       (p i64) (hs i64) (flogs i64) (r1 i64) (r2 i64) (r3 i64)
                       (sleft i64) (dleft i64) (eleft i64) (fleft i64) (o i64)
                       (ftab (!i64-vec 1280)) (fscr (!i32-vec 320))
                       (htab (!i32-vec 2048)) (htab2 (!i32-vec 2048)) (dst !u8-vec)) -> !u8-vec
-    (cond
-      ((fx< win 0)
-       (cond
-         ((fx= p send) (seq/mf-stamp dst o 0 0))
-         ((fx<= fleft 0) (seq/mf-stamp dst 0 41 0))
-         (t (bind ((ec i64) (n i64) (w i64) (cm i64) (ck? bool) (end i64) (hcap i64) (hint i64))
-              (budget-parse-hdr s send p o total-cap win-cap)
-              (cond
-                ((fx= ec -1)
-                 (budget-loop! s send single? total-cap win-cap empty-u8 o -1 -1 0 0 0 nil
-                               end 0 0 1 4 8 sleft dleft eleft (fx- fleft 1) o ftab fscr htab htab2 dst))
-                ((not (fx= ec 0)) (seq/mf-stamp dst 0 ec 0))
-                (t (let* ((need (fx+ hint (fx+ (b/min-size hint 131072) 640)))
-                          ((dst0 !u8-vec) (if (fx= (u8-vec-len dst) 0)
-                                            (u8-vec-make need 0)
-                                            (seq/ensure-u8-room dst o need))))
-                     (budget-loop! s send single? total-cap win-cap empty-u8 o n w cm (fx+ o hcap) total-cap ck?
-                                   end 0 0 1 4 8 sleft dleft eleft fleft o ftab fscr htab htab2 dst0))))))))
-      ((fx> (fx+ p 3) send) (seq/mf-stamp dst 0 7 0))
-      (t (let* ((word (if (fx<= (fx+ p 4) send) (fxand (bytes-u32-at s p) 16777215) (b/le s p 3)))
-                (bkind (fxand (fxshr word 1) 3)) (n (fxshr word 3)) (last? (fx= (fxand word 1) 1))
-                (q (fx+ p 3)) (end (fx+ q (if (fx= bkind 1) 1 n)))
-                (max (b/min-size win 131072)) (blk-cap? (fx< (fx+ o max) acap))
-                (cap (b/min-size (fx+ o max) acap)) (out-lim? (fx= cap acal))
-                (vst (validate-block-header bkind n max cmax end send)))
-           (cond
-             ((fx= vst 1) (seq/mf-stamp dst 0 8 0))
-             ((fx= vst 2) (seq/mf-stamp dst 0 9 0))
-             ((fx< bkind 2)
-              (cond
-                ((fx> (fx+ o n) cap) (seq/mf-stamp dst 0 (budget-lim-code out-lim? blk-cap?) 0))
-                ((and (fx> n 0) (fx= dleft 0)) (seq/mf-stamp dst 0 41 0))
-                (t (let* ((dl1 (if (and (fx> n 0) (fx> dleft 0)) (fx- dleft 1) dleft))
-                          ((o1 !u8-vec) (cond ((fx= n 0) (if (fx>= (u8-vec-len dst) (fx+ o 128)) dst (seq/ensure-u8-room dst o 0)))
-                                              ((fx= bkind 0) (seq/u8-copy-str-loop (seq/ensure-u8-room dst o n) o s q n))
-                                              (t (u8-vec-fill (seq/ensure-u8-room dst o n) o n (byte s q)))))
-                          (no (fx+ o n)))
-                     (if last?
-                       (budget-step-done! s send single? total-cap win-cap empty-u8 o0 fcs chk? end no sleft dl1 eleft fleft ftab fscr htab htab2 o1)
-                       (budget-loop! s send single? total-cap win-cap empty-u8 o0 fcs win cmax acap acal chk?
-                                     end hs flogs r1 r2 r3 sleft dl1 eleft fleft no ftab fscr htab htab2 o1))))))
-             (t
-              (let* (((fs1 (!i32-vec 320)) (h/parse-literals-hdr-wksp s q end hs (fx- cap o) fscr))
-                     (ec (h/wksp-err-code fs1)))
-                (if (not (fx= ec 0))
-                  (seq/mf-stamp dst 0 (if (fx= ec 1) (budget-lim-code out-lim? blk-cap?) ec) 0)
-                  (let* ((hs1 (h/wksp-hstate fs1)) (k (h/wksp-lit-len fs1)) (start (fx+ q (h/wksp-dr fs1)))
-                         ((ht1 (!i32-vec 2048)) (h/build-huff-tab-wksp fs1 htab))
-                         ((ht2 (!i32-vec 2048)) (h/build-huff-tab2-wksp hs1 ht1 htab2))
-                         (lbase (seq/choose-lbase o cap k s start end (u8-vec-len dst)))
-                         ((out1 !u8-vec) (seq/ensure-u8-room dst o (fx+ (fx- lbase o) (fx+ k 128))))
-                         ((out2 !u8-vec) (h/decode-literals-into-at-wksp s (h/wksp-kind fs1) (h/wksp-fmt fs1)
-                                           (fx+ q (h/wksp-dstart fs1)) start k (fxand hs1 31) ht1 ht2 lbase out1))
-                         (nhs (fxand hs1 31)))
-                    (if (fx= (u8-vec-len out2) 0) (seq/mf-stamp out2 0 10 0)
-                      (bind ((count i64) (qs i64)) (seq/sequence-count s start end)
-                        (cond
-                          ((fx< count 0) (seq/mf-stamp out2 0 11 0))
-                          ((fx= count 0)
-                           (let ((empty-huff? (and (fx= k 0) (fx= (fxand (byte s q) 3) 2))))
-                             (cond
-                               ((or (not (fx= qs end)) (not (fx= (byte s start) 0))) (seq/mf-stamp out2 0 12 0))
-                               ((and (fx> k 0) (fx= dleft 0)) (seq/mf-stamp out2 0 41 0))
-                               ((and empty-huff? (fx<= eleft 0)) (seq/mf-stamp out2 0 41 0))
-                               (t (let* ((dl1 (if (and (fx> k 0) (fx> dleft 0)) (fx- dleft 1) dleft))
-                                         (el1 (if empty-huff? (fx- eleft 1) eleft))
-                                         ((o1 !u8-vec) (if (or (fx= k 0) (fx= lbase o)) out2 (u8-vec-copy out2 o out2 lbase k)))
-                                         (no (fx+ o k)))
-                                    (if last?
-                                      (budget-step-done! s send single? total-cap win-cap empty-u8 o0 fcs chk? end no sleft dl1 el1 fleft ftab fs1 ht1 ht2 o1)
-                                      (budget-loop! s send single? total-cap win-cap empty-u8 o0 fcs win cmax acap acal chk?
-                                                    end nhs flogs r1 r2 r3 sleft dl1 el1 fleft no ftab fs1 ht1 ht2 o1)))))))
-                          ((fx> (fx+ o (fx+ k (fx* count 3))) cap) (seq/mf-stamp out2 0 (budget-lim-code out-lim? blk-cap?) 0))
-                          ((fx> count sleft) (seq/mf-stamp out2 0 41 0))
-                          ((fx>= qs end) (seq/mf-stamp out2 0 14 0))
-                          (t (let ((mode (byte s qs)) (nsleft (fx- sleft count)))
+    (let ((typed? (fx> (fxand mflags 2) 0)) (cf (fxshr mflags 3)))
+      (cond
+        ((fx< win 0)
+         (cond
+           ((fx= p send) (seq/mf-stamp dst o 0 cf))
+           ((and typed? (fx<= fleft 0)) (seq/mf-stamp dst 0 41 cf))
+           (t (bind ((ec i64) (n i64) (w i64) (cm i64) (ck? bool) (end i64) (hcap i64) (hint i64))
+                (budget-parse-hdr s send p o total-cap win-cap typed?)
+                (cond
+                  ((fx= ec -1)
+                   (budget-loop! s send mflags total-cap win-cap empty-u8 o -1 -1 0 0
+                                 end 0 0 1 4 8 sleft dleft eleft (if typed? (fx- fleft 1) fleft) o ftab fscr htab htab2 dst))
+                  ((not (fx= ec 0)) (seq/mf-stamp dst 0 ec cf))
+                  (t (let* ((need (fx+ hint (fx+ (b/min-size hint 131072) 640)))
+                            ((dst0 !u8-vec) (if (fx= (u8-vec-len dst) 0)
+                                              (u8-vec-make need 0)
+                                              (seq/ensure-u8-room dst o need))))
+                       (budget-loop! s send (fxor (fxand mflags 11) (if ck? 4 0)) total-cap win-cap empty-u8
+                                     o n w cm (fx+ o hcap) end 0 0 1 4 8 sleft dleft eleft fleft o ftab fscr htab htab2 dst0))))))))
+        ((fx> (fx+ p 3) send) (seq/mf-stamp dst 0 7 cf))
+        (t (let* ((word (if (fx<= (fx+ p 4) send) (fxand (bytes-u32-at s p) 16777215) (b/le s p 3)))
+                  (bkind (fxand (fxshr word 1) 3)) (n (fxshr word 3)) (last? (fx= (fxand word 1) 1))
+                  (q (fx+ p 3)) (end (fx+ q (if (fx= bkind 1) 1 n)))
+                  (max (b/min-size win 131072)) (blk-cap? (fx< (fx+ o max) acap))
+                  (cap (b/min-size (fx+ o max) acap)) (out-lim? (fx= cap total-cap))
+                  (vst (validate-block-header bkind n max cmax end send)))
+             (cond
+               ((fx= vst 1) (seq/mf-stamp dst 0 8 cf))
+               ((fx= vst 2) (seq/mf-stamp dst 0 9 cf))
+               ((fx< bkind 2)
+                (cond
+                  ((fx> (fx+ o n) cap) (seq/mf-stamp dst 0 (budget-lim-code out-lim? blk-cap?) cf))
+                  ((and (fx> n 0) (fx= dleft 0)) (seq/mf-stamp dst 0 41 cf))
+                  (t (let* ((dl1 (if (and (fx> n 0) (fx> dleft 0)) (fx- dleft 1) dleft))
+                            ((o1 !u8-vec) (cond ((fx= n 0) (if (fx>= (u8-vec-len dst) (fx+ o 128)) dst (seq/ensure-u8-room dst o 0)))
+                                                ((fx= bkind 0) (h/raw-to-u8 s q o n (seq/ensure-u8-room dst o n)))
+                                                (t (u8-vec-fill (seq/ensure-u8-room dst o n) o n (byte s q)))))
+                            (no (fx+ o n)))
+                       (if last?
+                         (budget-step-done! s send mflags total-cap win-cap empty-u8 o0 fcs end no sleft dl1 eleft fleft ftab fscr htab htab2 o1)
+                         (budget-loop! s send mflags total-cap win-cap empty-u8 o0 fcs win cmax acap
+                                       end hs flogs r1 r2 r3 sleft dl1 eleft fleft no ftab fscr htab htab2 o1))))))
+               (t
+                (let* (((fs1 (!i32-vec 320)) (h/parse-literals-hdr-wksp s q end hs (fx- cap o) fscr))
+                       (ec (h/wksp-err-code fs1)))
+                  (if (not (fx= ec 0))
+                    (seq/mf-stamp dst 0 (if (fx= ec 1) (budget-lim-code out-lim? blk-cap?) ec) cf)
+                    (let* ((hs1 (h/wksp-hstate fs1)) (k (h/wksp-lit-len fs1)) (start (fx+ q (h/wksp-dr fs1)))
+                           ((ht1 (!i32-vec 2048)) (h/build-huff-tab-wksp fs1 htab))
+                           ((ht2 (!i32-vec 2048)) (h/build-huff-tab2-wksp hs1 ht1 htab2))
+                           (lbase (seq/choose-lbase o cap k s start end (u8-vec-len dst)))
+                           ((out1 !u8-vec) (seq/ensure-u8-room dst o (fx+ (fx- lbase o) (fx+ k 128))))
+                           ((out2 !u8-vec) (h/decode-literals-into-at-wksp s (h/wksp-kind fs1) (h/wksp-fmt fs1)
+                                             (fx+ q (h/wksp-dstart fs1)) start k (fxand hs1 31) ht1 ht2 lbase out1))
+                           (nhs (fxand hs1 31)))
+                      (if (fx= (u8-vec-len out2) 0) (seq/mf-stamp out2 0 10 cf)
+                        (bind ((count i64) (qs i64)) (seq/sequence-count s start end)
+                          (cond
+                            ((fx< count 0) (seq/mf-stamp out2 0 11 cf))
+                            ((fx= count 0)
+                             (let ((empty-huff? (and (fx= k 0) (fx= (fxand (byte s q) 3) 2))))
                                (cond
-                                 ((not (fx= (fxand mode 3) 0)) (seq/mf-stamp out2 0 15 0))
-                                 ((fx= mode 252)
-                                  (cond
-                                    ((not (seq/flogs-all-valid? flogs)) (seq/mf-stamp out2 0 16 0))
-                                    ((fx= dleft 0) (seq/mf-stamp out2 0 41 0))
-                                    (t (let* ((dl1 (if (fx> dleft 0) (fx- dleft 1) dleft))
-                                              (ll-lg (fx- (fxand flogs 255) 1)) (of-lg (fx- (fxand (fxshr flogs 8) 255) 1))
-                                              (ml-lg (fx- (fxand (fxshr flogs 16) 255) 1))
-                                              ((o2 !u8-vec) (seq/direct-exec-seqs s "" empty-u8 win 0 o0 ftab end (fx+ qs 1)
-                                                                                  ll-lg of-lg ml-lg lbase k cap blk-cap? count r1 r2 r3 o out2))
-                                              (u (u8-vec-len o2)) (e2 (u8-vec-u32-at o2 (fx- u 32))))
-                                         (cond
-                                           ((fx= e2 4) (seq/mf-stamp o2 0 (budget-lim-code out-lim? blk-cap?) 0))
-                                           ((not (fx= e2 0)) (seq/mf-stamp o2 0 e2 0))
-                                           (t (let ((ra (u8-vec-u32-at o2 (fx- u 16))) (rc (u8-vec-u32-at o2 (fx- u 12)))
-                                                    (rd (u8-vec-u32-at o2 (fx- u 8))) (no (u8-vec-u32-at o2 (fx- u 4))))
-                                                (if last?
-                                                  (budget-step-done! s send single? total-cap win-cap empty-u8 o0 fcs chk? end no nsleft dl1 eleft fleft ftab fs1 ht1 ht2 o2)
-                                                  (budget-loop! s send single? total-cap win-cap empty-u8 o0 fcs win cmax acap acal chk?
-                                                                end nhs flogs ra rc rd nsleft dl1 eleft fleft no ftab fs1 ht1 ht2 o2)))))))))
-                                 (t (let* (((fs2 (!i32-vec 320)) (seq/emit-u8-parse-fse s qs end mode flogs fs1))
-                                           (ferr (i32-vec-ref fs2 272)))
-                                      (cond
-                                        ((not (fx= ferr 0)) (seq/mf-stamp out2 0 ferr 0))
-                                        ((fx= dleft 0) (seq/mf-stamp out2 0 41 0))
-                                        (t (let* ((dl1 (if (fx> dleft 0) (fx- dleft 1) dleft))
-                                                  ((ft1 (!i64-vec 1280)) (budget-build-ftab! mode fs2 ftab))
-                                                  (sstart (i32-vec-ref fs2 273)) (flogs1 (i32-vec-ref fs2 274))
-                                                  (ll-lg (fx- (fxand flogs1 255) 1)) (of-lg (fx- (fxand (fxshr flogs1 8) 255) 1))
-                                                  (ml-lg (fx- (fxand (fxshr flogs1 16) 255) 1))
-                                                  ((o2 !u8-vec) (seq/direct-exec-seqs s "" empty-u8 win 0 o0 ft1 end sstart
-                                                                                      ll-lg of-lg ml-lg lbase k cap blk-cap? count r1 r2 r3 o out2))
-                                                  (u (u8-vec-len o2)) (e2 (u8-vec-u32-at o2 (fx- u 32))))
-                                             (cond
-                                               ((fx= e2 4) (seq/mf-stamp o2 0 (budget-lim-code out-lim? blk-cap?) 0))
-                                               ((not (fx= e2 0)) (seq/mf-stamp o2 0 e2 0))
-                                               (t (let ((ra (u8-vec-u32-at o2 (fx- u 16))) (rc (u8-vec-u32-at o2 (fx- u 12)))
-                                                        (rd (u8-vec-u32-at o2 (fx- u 8))) (no (u8-vec-u32-at o2 (fx- u 4))))
-                                                    (if last?
-                                                      (budget-step-done! s send single? total-cap win-cap empty-u8 o0 fcs chk? end no nsleft dl1 eleft fleft ft1 fs2 ht1 ht2 o2)
-                                                      (budget-loop! s send single? total-cap win-cap empty-u8 o0 fcs win cmax acap acal chk?
-                                                                    end nhs flogs1 ra rc rd nsleft dl1 eleft fleft no ft1 fs2 ht1 ht2 o2)))))))))))))))))))))))))
+                                 ((or (not (fx= qs end)) (not (fx= (byte s start) 0))) (seq/mf-stamp out2 0 12 cf))
+                                 ((and (fx> k 0) (fx= dleft 0)) (seq/mf-stamp out2 0 41 cf))
+                                 ((and typed? empty-huff? (fx<= eleft 0)) (seq/mf-stamp out2 0 41 cf))
+                                 (t (let* ((dl1 (if (and (fx> k 0) (fx> dleft 0)) (fx- dleft 1) dleft))
+                                           (el1 (if (and typed? empty-huff?) (fx- eleft 1) eleft))
+                                           ((o1 !u8-vec) (if (or (fx= k 0) (fx= lbase o)) out2 (u8-vec-copy out2 o out2 lbase k)))
+                                           (no (fx+ o k)))
+                                      (if last?
+                                        (budget-step-done! s send mflags total-cap win-cap empty-u8 o0 fcs end no sleft dl1 el1 fleft ftab fs1 ht1 ht2 o1)
+                                        (budget-loop! s send mflags total-cap win-cap empty-u8 o0 fcs win cmax acap
+                                                      end nhs flogs r1 r2 r3 sleft dl1 el1 fleft no ftab fs1 ht1 ht2 o1)))))))
+                            ((fx> (fx+ o (fx+ k (fx* count 3))) cap) (seq/mf-stamp out2 0 (budget-lim-code out-lim? blk-cap?) cf))
+                            ((fx> count sleft) (seq/mf-stamp out2 0 (if typed? 41 13) cf))
+                            ((fx>= qs end) (seq/mf-stamp out2 0 14 cf))
+                            (t (let* ((mode (byte s qs)) (nsleft (fx- sleft count)) (rep? (fx= mode 252))
+                                      (merr (cond ((not (fx= (fxand mode 3) 0)) 15)
+                                                  ((and rep? (not (seq/flogs-all-valid? flogs))) 16)
+                                                  (t 0))))
+                                 (if (not (fx= merr 0)) (seq/mf-stamp out2 0 merr cf)
+                                   (let* (((fs2 (!i32-vec 320)) (if rep? fs1 (seq/emit-u8-parse-fse s qs end mode flogs fs1)))
+                                          (ferr (if rep? 0 (i32-vec-ref fs2 272))))
+                                     (cond
+                                       ((not (fx= ferr 0)) (seq/mf-stamp out2 0 ferr cf))
+                                       ((fx= dleft 0) (seq/mf-stamp out2 0 41 cf))
+                                       (t (let* ((dl1 (if (fx> dleft 0) (fx- dleft 1) dleft))
+                                                 ((ft1 (!i64-vec 1280)) (if rep? ftab (budget-build-ftab! mode fs2 ftab)))
+                                                 (sstart (if rep? (fx+ qs 1) (i32-vec-ref fs2 273)))
+                                                 (flogs1 (if rep? flogs (i32-vec-ref fs2 274)))
+                                                 ((o2 !u8-vec) (budget-exec-seqs! s empty-u8 win o0 ft1 end sstart flogs1
+                                                                                  lbase k cap blk-cap? count r1 r2 r3 o out2))
+                                                 (u (u8-vec-len o2)) (e2 (u8-vec-u32-at o2 (fx- u 32))))
+                                            (cond
+                                              ((fx= e2 4) (seq/mf-stamp o2 0 (budget-lim-code out-lim? blk-cap?) cf))
+                                              ((not (fx= e2 0)) (seq/mf-stamp o2 0 e2 cf))
+                                              (t (let ((ra (u8-vec-u32-at o2 (fx- u 16))) (rc (u8-vec-u32-at o2 (fx- u 12)))
+                                                       (rd (u8-vec-u32-at o2 (fx- u 8))) (no (u8-vec-u32-at o2 (fx- u 4))))
+                                                   (if last?
+                                                     (budget-step-done! s send mflags total-cap win-cap empty-u8 o0 fcs end no nsleft dl1 eleft fleft ft1 fs2 ht1 ht2 o2)
+                                                     (budget-loop! s send mflags total-cap win-cap empty-u8 o0 fcs win cmax acap
+                                                                   end nhs flogs1 ra rc rd nsleft dl1 eleft fleft no ft1 fs2 ht1 ht2 o2)))))))))))))))))))))))))
+
+  ;; Launches `budget-loop!` over `s[start..end)` with fresh reusable `(ftab, fscr, htab, htab2)` workspace tables.
+  (def- run-budget-loop! ((s str) (start i64) (end i64) (mflags i64) (limit i64) (win i64)
+                          (seqs i64) (dleft i64) (emp i64) (mf i64)) -> !u8-vec
+    (budget-loop! s end mflags limit win (u8-vec-make 0 0) 0 -1 -1 0 0 start 0 0 1 4 8
+                  seqs dleft emp mf 0
+                  (i64-vec-make 1280 0) (i32-vec-make 320 0)
+                  (i32-vec-make 2048 0) (i32-vec-make 2048 0) (u8-vec-make 0 0)))
+
+  ;; Zero-sub range decompressor over s[start..end) without a dictionary under custom output and window caps.
+  (def decompress-range ((s str) (start i64) (end i64) (output-limit i64) (window-limit i64)) -> (res/Result str str)
+    (let ((err (cond ((or (fx< start 0) (fx< end start) (fx> end (len s))) "zstd: invalid input range")
+                     ((fx= start end) "zstd: missing frame") (t ""))))
+      (if (fx> (len err) 0) (res/Err err)
+        (let* ((cap (b/clamp-output output-limit))
+               (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728)))
+               (fast (try-fast-1blk-str s start end cap win)))
+          (if (not (null fast))
+            (res/Ok fast)
+            (range-unwrap! (run-budget-loop! s start end (if (fx= cap 67108864) 8 0) cap win 4194304 -1 -1 -1)))))))
 
   ;; Decode only one non-skippable, dictionary-free frame. Do not call inside with-arena.
   (def decompress-frame-budget ((s str) (cap i64) (window i64) (sequences i64) (empty-blocks i64))
@@ -549,31 +519,32 @@
     (cond ((fx< (len s) 4) (res/Err (ZstdCorrupt "zstd: truncated frame magic")))
           ((fx= (fxand (bytes-u32-at s 0) 4294967280) 407710288) (res/Err (ZstdCorrupt "zstd: skippable frame")))
           ((not (fx= (bytes-u32-at s 0) 4247762216)) (res/Err (ZstdCorrupt "zstd: invalid frame magic")))
-          (t (let ((limit (b/clamp-output cap))
-                   (win (if (fx< window 0) 0 (b/min-size window 134217728)))
-                   (seqs (if (fx< sequences 0) 0 (b/min-size sequences 22369621)))
-                   (emp (if (fx< empty-blocks 0) 0 empty-blocks)))
-               (budget-unwrap!
-                 (budget-loop! s (len s) t limit win (u8-vec-make 0 0) 0 -1 -1 0 0 0 nil 0 0 0 1 4 8
-                               seqs (fx+ 1 (fx/ limit 1024)) emp 1 0
-                               (i64-vec-make 1280 0) (i32-vec-make 320 0)
-                               (i32-vec-make 2048 0) (i32-vec-make 2048 0) (u8-vec-make 0 0)))))))
+          (t (let* ((limit (b/clamp-output cap))
+                    (win (if (fx< window 0) 0 (b/min-size window 134217728)))
+                    (seqs (if (fx< sequences 0) 0 (b/min-size sequences 22369621)))
+                    (emp (if (fx< empty-blocks 0) 0 empty-blocks))
+                    (fast (try-fast-1blk-str s 0 (len s) limit win)))
+               (if (not (null fast))
+                 (res/Ok fast)
+                 (budget-unwrap!
+                   (run-budget-loop! s 0 (len s) (if (fx= limit 67108864) 11 3) limit win
+                                     seqs (fx+ 1 (fx/ limit 1024)) emp 1)))))))
 
   ;; Decode one or more dictionary-free frames under shared aggregate output, window, sequence, empty-block, and frame budgets.
   (def decompress-stream-budget ((s str) (cap i64) (window i64) (sequences i64) (empty-blocks i64) (max-frames i64))
     -> (res/Result str ZstdErr)
     (if (fx= (len s) 0)
       (res/Err (ZstdCorrupt "zstd: missing frame"))
-      (let ((limit (b/clamp-output cap))
-            (win (if (fx< window 0) 0 (b/min-size window 134217728)))
-            (seqs (if (fx< sequences 0) 0 (b/min-size sequences 22369621)))
-            (emp (if (fx< empty-blocks 0) 0 empty-blocks))
-            (mf (if (fx< max-frames 1) 1 max-frames)))
-        (budget-unwrap!
-          (budget-loop! s (len s) nil limit win (u8-vec-make 0 0) 0 -1 -1 0 0 0 nil 0 0 0 1 4 8
-                        seqs -1 emp mf 0
-                        (i64-vec-make 1280 0) (i32-vec-make 320 0)
-                        (i32-vec-make 2048 0) (i32-vec-make 2048 0) (u8-vec-make 0 0))))))
+      (let* ((limit (b/clamp-output cap))
+             (win (if (fx< window 0) 0 (b/min-size window 134217728)))
+             (seqs (if (fx< sequences 0) 0 (b/min-size sequences 22369621)))
+             (emp (if (fx< empty-blocks 0) 0 empty-blocks))
+             (mf (if (fx< max-frames 1) 1 max-frames))
+             (fast (try-fast-1blk-str s 0 (len s) limit win)))
+        (if (not (null fast))
+          (res/Ok fast)
+          (budget-unwrap!
+            (run-budget-loop! s 0 (len s) (if (fx= limit 67108864) 10 2) limit win seqs -1 emp mf))))))
 
   ;; Parses and pre-warms a raw or formatted dictionary once so repeated frames avoid rebuilding entropy tables.
   (def prepare-dict ((dictionary str)) -> (res/Result Dictionary str)
@@ -781,13 +752,13 @@
                   ((and (fx= cb-id 1) (fx= off 0)) (trans-lg9-ll1 t2 (f/fse-wb-len-tab) 0))
                   (t (trans-lg9-disj t2 (f/fse-wb-len-tab) 0 off cb-lo cb-hi))))))))))
 
-  ;; Fused 1-pass PWF validator + rare (-1) placer + pre-scaled 4x wbt cursor seeder for `lg in 5..8` LL/ML (`tab[off+448..off+512)`).
-  ;; `cfg = coff | clen<<8 | (off>>8)<<28 | (loff>>6)<<30 | lg<<32`; stamps `tab[off+511] = -1` on bad counts.
+  ;; Fused 1-pass PWF validator + rare (-1) placer + pre-scaled 4x wbt cursor seeder for `lg in 5..8` LL/ML & `lg in 5..7` OF.
+  ;; `cfg = coff | clen<<8 | (off>>8)<<28 | (loff>>6)<<30 | lg<<32`; stamps `tab[cbase+63] = -1` on bad counts.
   (def- prep-lg-small-disj ((fscr (&i32-vec 320)) (cfg i64) (i i64) (ar i64) (top i64) (szr i64)
                             (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let* ((clen (fxand (fxshr cfg 8) 255))
            (o7 (fxshl (fxand (fxshr cfg 28) 3) 8))
-           (cbase (fx+ o7 448))
+           (cbase (if (fx= o7 512) 704 (fx+ o7 448)))
            (sz (fxshl 1 (fxand (fxshr cfg 32) 15))))
       (if (fx>= i clen)
         (i64-vec-set tab (fx+ cbase 63) (if (fx= ar szr) 0 -1))
@@ -805,7 +776,7 @@
             (t
              (prep-lg-small-disj fscr cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k (f/fse-wbt-off sz c)))))))))
 
-  ;; 4x-unrolled PWF leaf spreader for `lg in 5..8` (`sz in {32,64,128,256}`) with pre-packed `msk` (bits 36..43) & `strd` (bits 44..51).
+  ;; 8x/4x-unrolled PWF leaf spreader for `lg in 5..8` (`sz in {32,64,128,256}`) with pre-packed `msk` (bits 36..43) & `strd` (bits 44..51).
   (def- spread-lg-small ((fscr (&i32-vec 320)) (i i64) (n i64) (val i64) (pos i64) (top1 i64) (o7 i64) (cfg i64)
                          (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let* ((msk (fxand (fxshr cfg 36) 255))
@@ -814,16 +785,21 @@
       (if (fx> n 0)
         (cond
           ((fx>= pos top1) (spread-lg-small fscr i n val (fxand (fx+ pos strd) msk) top1 o7 cfg tab))
-          ((fx= n 1)
-           (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b (fxand pos msk)) val))
-                  (p1 (fxand (fx+ pos strd) msk)) (j (fx+ i 1)) (clen (fxand (fxshr cfg 8) 255)))
-             (if (fx>= j clen) t1
-               (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
-                 (if (fx<= nj 0)
-                   (spread-lg-small fscr j nj val p1 top1 o7 cfg t1)
-                   (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
-                          (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
-                     (spread-lg-small fscr j nj vj p1 top1 o7 cfg t1)))))))
+          ((fx>= n 8)
+           (let* ((p0 (fxand pos msk)) (p1 (fxand (fx+ p0 strd) msk))
+                  (p2 (fxand (fx+ p1 strd) msk)) (p3 (fxand (fx+ p2 strd) msk))
+                  (p4 (fxand (fx+ p3 strd) msk)) (p5 (fxand (fx+ p4 strd) msk))
+                  (p6 (fxand (fx+ p5 strd) msk)) (p7 (fxand (fx+ p6 strd) msk)))
+             (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1) (fx< p4 top1) (fx< p5 top1) (fx< p6 top1) (fx< p7 top1))
+               (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val))
+                      ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
+                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val))
+                      ((t4 (!i64-vec 1280)) (i64-vec-set t3 (fx+ b p3) val))
+                      ((t5 (!i64-vec 1280)) (i64-vec-set t4 (fx+ b p4) val))
+                      ((t6 (!i64-vec 1280)) (i64-vec-set t5 (fx+ b p5) val))
+                      ((t7 (!i64-vec 1280)) (i64-vec-set t6 (fx+ b p6) val)))
+                 (spread-lg-small fscr i (fx- n 8) val (fxand (fx+ p7 strd) msk) top1 o7 cfg (i64-vec-set t7 (fx+ b p7) val)))
+               (spread-lg-small fscr i (fx- n 1) val p1 top1 o7 cfg (i64-vec-set tab (fx+ b p0) val)))))
           ((fx>= n 4)
            (let* ((p0 (fxand pos msk)) (p1 (fxand (fx+ p0 strd) msk))
                   (p2 (fxand (fx+ p1 strd) msk)) (p3 (fxand (fx+ p2 strd) msk)))
@@ -843,28 +819,41 @@
                        (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
                   (spread-lg-small fscr j nj vj pos top1 o7 cfg tab)))))))))
 
-  ;; Builds an `lg in 5..8` LL (`kind=0, off=0`) or ML (`kind=2, off=768`) FSE table using always-free `tab[off+448..off+512)` & 4x-unrolled wbt.
+  ;; Zero-spill 4x-unrolled PWF leaf `OF` `lg in 5..7` (`off = 512, sz in {32,64,128}`) decorator using disjoint `tab[704..736)`.
+  (def- trans-off-lg-small ((tab (!i64-vec 1280)) (wbt str) (pos i64) (sz i64)) -> (!i64-vec 1280)
+    (if (fx>= pos sz) tab
+      (let ((p0 (fx+ 512 (fxand pos 124))))
+        (trans-wbt-2x-disj tab wbt p0 704 51 31 4092 2251799813685247 t2
+          (trans-wbt-2x-disj t2 wbt (fx+ p0 2) 704 51 31 4092 2251799813685247 t4
+            (trans-off-lg-small t4 wbt (fx+ pos 4) sz))))))
+
+  ;; Builds an `lg in 5..8` LL (`kind=0`), `lg in 5..7` OF (`kind=1`), or `lg in 5..8` ML (`kind=2`) FSE table using disjoint cursors & 4x wbt.
   (def build-len-lg8-disj ((fscr (&i32-vec 320)) (coff i64) (meta i64) (kind i64) (off i64) (lg i64)
                            (dst (!i64-vec 1280))) -> (!i64-vec 1280)
-    (let ((clen (fxand meta 255)) (rcnt (fxshr meta 8)) (max-sym (if (fx= kind 0) 36 53))
+    (let ((clen (fxand meta 255)) (rcnt (fxshr meta 8))
+          (max-lg (if (fx= kind 1) 7 8))
+          (max-sym (cond ((fx= kind 0) 36) ((fx= kind 1) 32) (t 53)))
           (sz (fxshl 1 (fxand lg 15))))
-      (if (or (fx< lg 5) (fx> lg 8) (fx< clen 1) (fx> clen max-sym) (fx< rcnt 0) (fx> rcnt sz))
+      (if (or (fx< lg 5) (fx> lg max-lg) (fx< clen 1) (fx> clen max-sym) (fx< rcnt 0) (fx> rcnt sz))
         dst
         (let* ((top1 (fx- sz rcnt))
-               (loff (if (fx= kind 0) 0 64))
+               (loff (cond ((fx= kind 0) 0) ((fx= kind 1) 128) (t 64)))
                (o7 (fxand off 768))
+               (cbase (if (fx= o7 512) 704 (fx+ o7 448)))
                (msk (fx- sz 1))
                (strd (fx+ (fx+ (fxshr sz 1) (fxshr sz 3)) 3))
                (cfg (fxor coff (fxor (fxshl clen 8)
                       (fxor (fxshl (fxshr o7 8) 28) (fxor (fxshl (fxshr loff 6) 30)
                         (fxor (fxshl lg 32) (fxor (fxshl msk 36) (fxshl strd 44))))))))
                ((t1 (!i64-vec 1280)) (prep-lg-small-disj fscr cfg 0 0 msk (fxor sz (fxshl rcnt 18)) dst)))
-          (if (fx< (i64-vec-ref t1 (fx+ o7 511)) 0)
+          (if (fx< (i64-vec-ref t1 (fx+ cbase 63)) 0)
             t1
             (let* ((n0 (i32-vec-ref fscr (fxand coff 255)))
                    (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand loff 255) 3)) 576460752303423487) 0))
                    ((t2 (!i64-vec 1280)) (spread-lg-small fscr 0 n0 v0 0 top1 o7 cfg t1)))
-              (f/transitions-len-1280-disj t2 0 sz o7)))))))
+              (if (fx= kind 1)
+                (trans-off-lg-small t2 (f/fse-wb-off-tab) 0 sz)
+                (f/transitions-len-1280-disj t2 0 sz o7))))))))
 
   ;; Fused 1-pass PWF validator + rare (-1) placer + bit-25..38 pre-scaled 4x wbt cursor seeder for `cb-id >= 4` (`ML`/`LL` `lg == 9`).
   ;; Stamps `tab[cb+63]` bit 39 = 1 (`549755813888`) on bad counts (disjoint from max `c=512` bit-38 cursor carry).
@@ -1077,6 +1066,7 @@
             ((33) "zstd: truncated content checksum")
             ((34) "zstd: content checksum mismatch")
             ((37) "zstd: unexpected resource refusal")
+            ((40) hmsg)
             (else (seq/direct-u8-err-msg ec hmsg)))))))
 
   ;; Returns `""` when `zctx` succeeded, or the exact RFC 8878 diagnostic message on failure.
@@ -1236,5 +1226,12 @@
   (def decompress-limits ((s str) (output-limit i64) (window-limit i64)) -> (res/Result str str)
     (decompress-range s 0 (len s) output-limit window-limit))
 
-  ;; Defaults to a 64 MiB aggregate output ceiling and an 8 MiB per-frame window.
-  (def decompress ((s str)) -> (res/Result str str) (decompress-limits s 67108864 8388608)))
+  ;; Defaults to a 64 MiB aggregate output ceiling and an 8 MiB per-frame window (compact entrypoint without linking wbt LUTs).
+  (def decompress ((s str)) -> (res/Result str str)
+    (if (fx= (len s) 0)
+      (res/Err "zstd: missing frame")
+      (let ((fast (try-fast-1blk-str s 0 (len s) 67108864 8388608)))
+        (if (not (null fast))
+          (res/Ok fast)
+          (frames-start s (len s) 0 67108864 8388608
+                        (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy)) 4194304))))))
