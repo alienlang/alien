@@ -12,7 +12,24 @@ The 39 public theorems fall into three groups:
 - 10 non-vacuity and negative-control witnesses. Each builds a concrete reachable trace showing that the interesting race is actually possible in the model (`IOPin.unpinned_wake_can_target_recycled` is the negative control for the unpinned wake, and `HandlePin.handlePin_no_membarrier_use_after_close` is the negative control for skipping `sys_membarrier` on a promoted handle).
 - 22 safety or progress corollaries of those invariants. A few of them only project one field of an invariant (`handle_no_refcount_overflow`, `handoff_streak_bounded`, `single_claim_per_sleep_epoch`). They are listed for readability and add no extra proof strength.
 
-The proof suite covers 1,902 public theorems (2,374 total `theorem` declarations including private helpers) across 35 files. Eight `Acr*Proof.lean` files make 86 claims about decision rules of 8 protocols, over code that `alien-lean` extracts from `lib/acr_*.aln`. They do not prove the protocols: scheduling, delivery and the effectful callers are out of scope, and each file lists what else is. The eight `Acr*Extracted.lean` files add 42 generated bridge lemmas, which hold for whatever the source says. The other 19 files hold 1,774 of the public theorems. They are hand-written models: the runtime can change and they still hold (`AcrProtocols.lean`: 39, `SlabDetachment.lean`: 36, `RaftSafety.lean`: 44, `CrdtSec.lean`: 50, `SessionSafety.lean`: 55, `DirectHandoff.lean`: 72, `QuicH2Safety.lean`: 51, `UringPbufSafety.lean`: 59, `PreemptSafe.lean`: 80, `GcSemiSpaceSafety.lean`: 59, `A64PreemptSafe.lean`: 121, `UringSendZcSafety.lean`: 125, `DirtyIoOffloadSafety.lean`: 145, `RaftWalMembershipSafety.lean`: 168, `TemplateDeltaLaneSafety.lean`: 173, `TreeShakePoolSafety.lean`: 192, `AdaptiveNurseryEpollH3Safety.lean`: 211, `ChaseLevDequeSafety.lean`: 55, `LifecycleWave2Safety.lean`: 39). All 1,902 public theorems across all 35 files are axiom-audited with `#print axioms` by `./bench/verify/run_verify.aln --verify-acr-file`.
+The proof suite covers 1,922 public theorems (2,394 total `theorem` declarations including
+private helpers) across 35 files. Eight `Acr*Proof.lean` files make 86 claims about decision
+rules of 8 protocols, over code that `alien-lean` extracts from `lib/acr_*.aln`. They do not
+prove the protocols: scheduling, delivery and the effectful callers are out of scope, and
+each file lists what else is. The eight `Acr*Extracted.lean` files add 42 generated bridge
+lemmas, which hold for whatever the source says. The other 19 files hold 1,794 of the public
+theorems. They are hand-written models (`RaftWalMembershipSafety.lean` pins
+`lib/acr_raft_store.aln` via SHA-256 and live constants in `RaftWalMembershipSafety.pins`,
+while the other 18 can drift without failing a pin check): `AcrProtocols.lean`: 39,
+`SlabDetachment.lean`: 36, `RaftSafety.lean`: 44, `CrdtSec.lean`: 50, `SessionSafety.lean`:
+55, `DirectHandoff.lean`: 72, `QuicH2Safety.lean`: 51, `UringPbufSafety.lean`: 59,
+`PreemptSafe.lean`: 80, `GcSemiSpaceSafety.lean`: 59, `A64PreemptSafe.lean`: 121,
+`UringSendZcSafety.lean`: 125, `DirtyIoOffloadSafety.lean`: 145,
+`RaftWalMembershipSafety.lean`: 188, `TemplateDeltaLaneSafety.lean`: 173,
+`TreeShakePoolSafety.lean`: 192, `AdaptiveNurseryEpollH3Safety.lean`: 211,
+`ChaseLevDequeSafety.lean`: 55, `LifecycleWave2Safety.lean`: 39. All 1,922 public theorems
+across all 35 files are axiom-audited with `#print axioms` by
+`./bench/verify/run_verify.aln --verify-acr-file`.
 
 ### 1. Generational socket handle table (`Handle`)
 
@@ -393,27 +410,97 @@ The `UringPbufSafety.lean` models make the following explicit abstractions and a
 
 ## Wave 12F Raft durability and membership: `RWL2` WAL recovery, single-server changes and packed replies (`RaftWalMembershipSafety.lean`)
 
-[`RaftWalMembershipSafety.lean`](RaftWalMembershipSafety.lean) is the fourteenth core-only proof file (Proof #14; Init-only, zero imports, 168 public theorems audited with `#print axioms`, 170 including two `where` helpers). It covers the layers underneath [`RaftSafety.lean`](RaftSafety.lean): the crash-safe `RWL2` store of `lib/acr_raft_store.aln`, the Raft §6 single-server membership and §4.2.3 lease logic of `lib/acr_raft.aln`, and the Wave 12C packed `AppendEntriesResp` (`lib/acr_raft_wire.aln`) and `acr-make-ref` (`lib/acr_ref.aln`, `rt_acr_make_ref` in `src/xa_acr_runtime.aln`).
+[`RaftWalMembershipSafety.lean`](RaftWalMembershipSafety.lean) is the fourteenth core-only
+proof file (Proof #14; Init-only, zero imports, 188 public theorems audited with
+`#print axioms`, 190 including two `where` helpers; pinned to `lib/acr_raft_store.aln`
+SHA-256 and live constants via
+[`RaftWalMembershipSafety.pins`](RaftWalMembershipSafety.pins)). It covers the layers
+underneath [`RaftSafety.lean`](RaftSafety.lean): the crash-safe `RWL2` store of
+`lib/acr_raft_store.aln`, the Raft Sec. 6 single-server membership and Sec. 4.2.3 lease logic
+of `lib/acr_raft.aln`, the Wave 12C packed `AppendEntriesResp` (`lib/acr_raft_wire.aln`), and
+`acr-make-ref` (`lib/acr_ref.aln`, `rt_acr_make_ref` in `src/acr/xa_acr_runtime.aln`).
 
-- **`Rwl2WalRecovery.u32be`, `dec32`, `frameBytes`, `chainCrc`, `chainBytes`:** `enc-u32` / `dec-u32`, `lib/acr_raft_store.aln:119`, `:135`; `wal-body-crc` (`:254`), `frame-wal-rec` (`:259`), `wal-header` / `wal-init-crc` (`:313`, `:251`), `append-chained-frame` (`:819`)
-- **`applyRec`, `putAll`, `dropRange`, `maxIdx`:** `apply-wal-body` (`:434`), `put-entries-loop` (`:425`), `drop-after-loop` (`:420`)
-- **`plausible`, `chainScan`, `scanLoop`, `hasValidAfter`, `classify`:** `frame-header-plausible-p` (`:459`), `valid-frame-chain-p` (`:501`), `has-valid-frame-after-loop` (`:521`), `has-valid-frame-after` (`:537`), `classify-tail-scan` (`:541`)
-- **`replay`, `recoverWal`, `recoverDir`, `collect`:** `replay-wal-loop` (`:551`), `recover-wal-stage` (`:665`), `recover-dir-with-crc` (`:632`), `collect-post-snap` (`:586`)
-- **`snapRecs`, `saveSnapDisk`:** `handle-save-snap` (`:787`) with `write-atomic` (`:365`)
-- **`Mem`, `termAt`, `merge`, `firstConflict`, `persistRecs`:** `raft-term-at`, `lib/acr_raft.aln:249`; `merge-contiguous` (`:432`); `first-conflict` (`:1010`); `persist-after-append` (`:1019`)
-- **`SingleServerMembership.votesIn`, `Maj`:** `count-votes-voters` (`:857`), `count-replicated-voters` (`:767`), `raft-majority` (`:238`)
-- **`applyCfgCmd`, `replayConfig`, `recomputeConfig`, `configAfterAppend`:** `apply-cfg-cmd` (`:570`), `replay-config` (`:580`), `recompute-config` (`:588`), `config-after-append` (`:998`)
-- **`gateOk`, `configWrite`:** `handle-config-write` (`:1173`)
-- **`stepDownIfRemoved`, `tick`, `electionTicks`, `onVoteReq`, `requestVote`:** `node-progress` (`:1337`), `node-tick` (`:1429`), `election-ticks` (`:233`), `node-handle-rpc` `RpcVoteReq` arm (`:1097`), `raft-request-vote` (`:392`)
-- **`PackedWireAndRef.packAppend`, `packedFrom` ... `packedRound`, `receive`:** `pack-append` and the six unpackers, `lib/acr_raft_wire.aln:12-31`; `send-append-reply` (`lib/acr_raft.aln:990`); the pair arm of `node-loop` (`:1488`)
-- **`RefStep`, `awaitReply`, `drainStale`:** `rt_acr_make_ref`, `src/xa_acr_runtime.aln:1082` (`acr_next_ref` at `:215`); `await-reply` / `drain-stale`, `lib/acr_raft.aln:1787`, `:1780`
+- **`Rwl2WalRecovery.u32be`, `dec32`, `decU60`, `frameBytes`, `chainCrc`, `chainBytes`:**
+  `sb-u32-be!` / `dec-u32` / `dec-u60`, `lib/acr_raft_store.aln:140`, `:195`, `:198`;
+  `wal-init-crc`..`wal-u60-hi-lim` (`:282-291`), `wal-body-crc-slice` (`:294`),
+  `frame-wal-rec` (`:308`), `wal-header` (`:351`), `append-chained-frame` (`:1134`)
+- **`applyRec`, `putAll`, `dropRange`, `maxIdx`:** `apply-wal-meta` (`:477`),
+  `replay-mlog-batch` / `replay-wal-loop` (`:813`, `:824`), `drop-after-dense` / `drop-after`
+  (`:460`, `:466`)
+- **`tornHeader`, `tornBodyPlausible`, `nonTornHdr`, `plausibleTornTailCheck`, `plausible`,
+  `probeFrame`, `chainScan`, `reconScan`, `scanLoop`, `seedlessLoop`, `classify`:**
+  `torn-header-p` (`:600`), `torn-body-plausible-p` (`:627`), `frame-header-plausible-p`
+  (`:663`), `wal-body-end` (`:668`), `probe-valid-frame` (`:686`),
+  `plausible-torn-tail-check` (`:703`), `valid-frame-chain-p` (`:715`),
+  `has-reconstructed-frame-after` (`:727`), `has-valid-frame-after-loop` (`:748`, seedless
+  `:756`), `classify-tail-scan` (`:780`)
+- **`replay`, `recoverWal`, `recoverDir`, `collect`:** `replay-wal-loop` (`:824`),
+  `recover-wal-stage` (`:1006`), `recover-dir-with-crc` (`:973`), `collect-post-snap` (`:931`)
+- **`snapRecs`, `saveSnapDisk`:** `handle-save-snap` (`:1102`) with `write-atomic` (`:408`)
+- **`Mem`, `termAt`, `merge`, `firstConflict`, `persistRecs`:** `raft-term-at`,
+  `lib/acr_raft.aln:186`; `merge-contiguous` (`:361`); `first-conflict` (`:887`);
+  `persist-after-append` (`:896`)
+- **`SingleServerMembership.votesIn`, `Maj`:** `count-votes-voters`
+  (`lib/acr_raft_wire.aln:189`), `count-replicated-voters` (`:174`), `raft-majority`
+  (`lib/acr_raft.aln:175`)
+- **`applyCfgCmd`, `replayConfig`, `recomputeConfig`, `configAfterAppend`:** `apply-cfg-cmd`
+  (`lib/acr_raft_wire.aln:164`), `replay-config` (`lib/acr_raft.aln:513`), `recompute-config`
+  (`:521`), `config-after-append` (`:875`)
+- **`gateOk`, `configWrite`:** `handle-config-write` (`lib/acr_raft.aln:1051`)
+- **`stepDownIfRemoved`, `tick`, `electionTicks`, `onVoteReq`, `requestVote`:**
+  `node-progress` (`lib/acr_raft.aln:1332`), `node-tick` (`:1409`), `election-ticks-calc`
+  (`lib/acr_raft_wire.aln:139`), `node-handle-rpc` `RpcVoteReq` arm (`lib/acr_raft.aln:975`),
+  `raft-request-vote` (`:313`)
+- **`PackedWireAndRef.packAppend`, `packedFrom` ... `packedRound`, `receive`:** `pack-append`
+  and the six unpackers, `lib/acr_raft_wire.aln:23`, `:96-106`; `send-append-reply`
+  (`lib/acr_raft.aln:867`); the pair arm of `node-loop` (`:1456`)
+- **`RefStep`, `awaitReply`, `drainStale`:** `rt_acr_make_ref`,
+  `src/acr/xa_acr_runtime.aln:798` (`acr_next_ref` at `:94`); `await-reply` / `drain-stale`,
+  `lib/acr_raft.aln:1809`, `:1790`
 
 - **`RaftWalMembershipSafety` (shared):**
   - **Theorems:** 8
-  - **Verified Safety Statements:** Point updates and the voter-list helpers shared by the store and the replica (`voters-has`, `voters-add`, `voters-rem`): membership, length and duplicate-freedom lemmas (`vHas_iff`, `mem_vAdd`, `length_vAdd`, `mem_vRem`, `length_vRem`, `nodup_vAdd`).
+  - **Verified Safety Statements:** Point updates and the voter-list helpers shared by the
+    store and the replica (`voters-has`, `voters-add`, `voters-rem`): membership, length and
+    duplicate-freedom lemmas (`vHas_iff`, `mem_vAdd`, `length_vAdd`, `mem_vRem`,
+    `length_vRem`, `nodup_vAdd`).
 - **`Rwl2WalRecovery`:**
-  - **Theorems:** 79
-  - **Verified Safety Statements:** A byte-level model of the `RWL2` chain (`[u32 len][u32 crc][body]`, `crc = CRC32C("RWLF" ++ prev_crc ++ len ++ body)` seeded with `"RWL2"`, record kinds `WAL-META` / `WAL-APPEND` / `WAL-TRUNCATE`) and of `replay-wal-loop` with its O(n) tail scan, over any body codec and checksum satisfying `Fmt.Lawful`. **Durable round trip**: a written chain recovers exactly with the writer's chain CRC and no torn flag (`recoverWal_chain`), also after a restart that continues the chain from the recovered CRC (`restart_append_continues`). **Torn tail**: a strict prefix of the next frame recovers exactly the committed prefix or fails closed, never another state (`torn_tail_prefix_or_fail_closed`), and unconditionally for at most 9 torn bytes (`torn_tail_short_exact`). **Mid-WAL corruption fails closed**: an interior frame followed by at least one genuine frame, corrupted so that it keeps its CRC word or a consistent length word and the checksum detects it (`Detected`), makes recovery return `Err` (`mid_wal_corruption_fail_closed`, via `scanLoop_not_miss`: the scan never reports `'none` when a genuine chained suffix exists). **Forged tail**: a complete-looking final frame whose CRC word is not the chained CRC from its real predecessor (wrong `prev_crc`, bad `rec_crc`) is never applied (`forged_tail_never_applied`, `bad_crc_tail_never_applied`). **Snapshot atomicity**: at every crash point after the first rename of `handle-save-snap`, recovery returns exactly the new hard state, snapshot and retained entries (`save_snap_crash_atomic`, using `fold_shift`, `hardOf_idem`, `collect_filter_gt`, `collect_putAll_inc`). **Wave 12C `first-conflict`**: the records `persist-after-append` writes replay to exactly the new in-memory log and `last-index` (`persist_after_append_exact`, `firstConflict_persist_exact`), the `prev-index < old-last` guard never hides a conflict (`conflict_guard_exact`), and on a conflict truncating at `conflict - 1` plus the suffix equals truncating at `prev-index` plus the whole range (`firstConflict_eq_naive`).
+  - **Theorems:** 91
+  - **Verified Safety Statements:** A byte-level model of the `RWL2` chain
+    (`[u32 len][u32 crc][body]`, `crc = CRC32C("RWLF" ++ prev_crc ++ len ++ body)` seeded with
+    `"RWL2"`, record kinds `WAL-META` / `WAL-APPEND` / `WAL-TRUNCATE`) and of
+    `replay-wal-loop` with its O(n) tail scan, over any body codec and checksum satisfying
+    `Fmt.Lawful`. **Durable round trip**: a written chain recovers exactly with the writer's
+    chain CRC and no torn flag (`recoverWal_chain`), also after a restart that continues the
+    chain from the recovered CRC (`restart_append_continues`). **Torn tail**: a strict prefix
+    of the next frame recovers exactly the committed prefix or fails closed, never another
+    state (`torn_tail_prefix_or_fail_closed`), and unconditionally for at most 9 torn bytes
+    (`torn_tail_short_exact`). **Mid-WAL corruption fails closed**: an interior frame followed
+    by at least one genuine frame (ending at exact EOF OR followed by a genuine plausible torn
+    tail of `< 8` bytes or a plausible torn frame extending past EOF), corrupted so that it
+    keeps its CRC word (`chainScan_genuine_tail`, `scanLoop_not_miss_tail`,
+    `mid_wal_corruption_with_torn_tail_fail_closed`), a consistent length word, or an intact
+    self-delimiting body (`has-reconstructed-frame-after`, including `>= 2` consecutive
+    header-corrupted intact bodies ending at exact EOF OR a genuine plausible torn tail via
+    `plausibleTornTailCheck_not_miss`, `reconScan_two_bodies_with_torn_tail_not_miss`,
+    `mid_wal_two_zeroed_headers_with_torn_tail_fail_closed`), or any 9+ B / constant-fill
+    (`0x00..0xFF`, including `0x01`) / sector / page overwrite or impossible partial body
+    (e.g. unencodable `term`/`idx`/`vote`/`voter` `>= 2^60`, bad tag or entry length) failing
+    `torn-body-plausible-p` (`nonTornHdr = true`) followed by at least two genuine frames
+    (seedless rescan in `has-valid-frame-after-loop`), makes recovery return `Err`
+    (`mid_wal_corruption_fail_closed`, `nonTornHdr_const_fill`, `mid_wal_fill01_fail_closed`,
+    `nonTornHdr_t2_bad_term`, `mid_wal_h1_bad_term_fail_closed`).
+    **Forged tail**: a complete-looking final frame whose CRC word is not the chained CRC
+    from its real predecessor (wrong `prev_crc`, bad `rec_crc`) is never applied
+    (`forged_tail_never_applied`, `bad_crc_tail_never_applied`). **Snapshot atomicity**: at
+    every crash point after the first rename of `handle-save-snap`, recovery returns exactly
+    the new hard state, snapshot and retained entries (`save_snap_crash_atomic`, using
+    `fold_shift`, `hardOf_idem`, `collect_filter_gt`, `collect_putAll_inc`). **Wave 12C
+    `first-conflict`**: the records `persist-after-append` writes replay to exactly the new
+    in-memory log and `last-index` (`persist_after_append_exact`,
+    `firstConflict_persist_exact`), the `prev-index < old-last` guard never hides a conflict
+    (`conflict_guard_exact`), and on a conflict truncating at `conflict - 1` plus the suffix
+    equals truncating at `prev-index` plus the whole range (`firstConflict_eq_naive`).
 - **`SingleServerMembership`:**
   - **Theorems:** 30
   - **Verified Safety Statements:** **Quorum intersection**: for a duplicate-free `C`, every majority of `C` and every majority of `voters-add C x` (`x` fresh) or `voters-rem C x` (`x` a member, `|C| >= 2`) share a voter of both (`add_quorum_intersect`, `rem_quorum_intersect`, `single_step_quorum_intersect`, `single_step_quorum_intersect_symm`; `overlap` is the pigeonhole step). **Gate**: `handle-config-write` only makes single-server steps, never empties the voters, and rejects every further change while one is uncommitted (`configWrite_single_step`, `step_nonempty`, `step_nodup`, `configWrite_blocks_second`, `configWrite_quorum_intersect`). **Two-change counterexample**: two additions or two removals admit disjoint majorities, and the gate without its pending-config check reaches that split brain (`two_change_split_brain`, `two_removal_split_brain`, `noPending_gate_split_brain`). **Incremental config**: `config-after-append` equals `recompute-config` over the new log after every accepted AppendEntries (`config_after_append_correct`, `entriesOf_tail`, `replayConfig_append`). **Leader removal and lease**: a removed leader steps down once `commit-index >= config-index` and not before, a member never does (`removed_leader_steps_down`, `removed_leader_waits_for_commit`, `member_never_self_removed`); a removed node never campaigns (`removed_node_never_campaigns`, true of the model only: the shipped node stands for election until its removal is committed, see [`t77_acr_raft_callers`](../../../tests/acr/net/distribution/t77_acr_raft_callers.aln)); election timeouts lie in `[6, 6 + 2(n - 1)]` in memory and `[10, 10 + 4(n - 1)]` for a disk-backed replica (`election_ticks_bounds`); a `RequestVote` with `leader-idle` below that lease (6, or 10 with a store) is dropped with no term change, vote or reply, and within five ticks (nine with a store) of leader contact any disruptive request is ignored (`lease_guard_rejects`, `ticks_after_contact`, `disruptive_vote_ignored`), while a restarted replica or an expired lease evaluates it (`restarted_can_vote`, `lease_open_evaluates`); granted votes are sound and unique per term (`requestVote_grant_sound`, `requestVote_one_vote`).
@@ -421,13 +508,72 @@ The `UringPbufSafety.lean` models make the following explicit abstractions and a
   - **Theorems:** 30
   - **Verified Safety Statements:** **Bijection**: for all in-range `(from, to, term, ok, idx, round)`, `pack-append` succeeds, the six unpackers recover every field, and both words are below `2^60` (`pack_roundtrip`, from `shl_or_eq_add`, with Alien `fxor` modeled as bitwise OR `|||`, and `pack_words`); `pack-append` is `nil` exactly out of range (`pack_none_iff`, `pack_boundary_max`, `pack_boundary_fallback`), and the addressee decodes the exact reply over the packed or full-width path, with misrouted pairs dropped (`reply_delivered_exact`, `misrouted_packed_ignored`). **Mutations**: without the guard `from = 1024` and `round = 2^29` collide with other replies (including overlapping-1s cases that fix the OR semantics), `term = 2^39` reaches `2^60` (a negative 61-bit fixnum) and `term = 2^40 + 5` aliases the term-5 reply (`unguarded_masked_fields_collide`, `unguarded_term_escapes_fixnum`); the `idx < 2^29` bound is conservative, since every `idx < 2^31` still decodes exactly (`idx_guard_conservative`, `unguarded_idx_wraps`). **References**: under any interleaving of `rt_acr_make_ref` CAS loops (load, CAS success, CAS failure with the observed word, saturation) every issued reference is unique, in `[1, 2^60 - 1]` and larger than all earlier ones (`ref_reachable_inv`, `refs_unique`, `refs_positive_bounded`, `ref_strictly_increasing`, `casOk_returns_word`), with an exact fixnum tag (`fix_word_tag`); `await-reply` accepts only its own reference and `drain-stale` removes exactly the stale replies (`await_only_matching`, `await_rejects_older`, `drain_stale_sound`).
 - **Section 4 witnesses:**
-  - **Theorems:** 21
-  - **Verified Safety Statements:** Kernel-reduced (`decide +kernel`) traces with the exact RWL2 record bodies and a bitwise CRC32C that reproduces the standard check value `0xE3069283` (`wit_crc32c_check_value`, `wit_codec_roundtrip`): chain recovery, a 13-byte torn tail, a mid-WAL bit flip rejected, the silent-truncation mutation that drops three committed entries next to its faithful control, a length-only corruption rejected, a forged tail, restart continuation, every snapshot crash point (`wit_rwl2_chain_recovery`, `wit_torn_tail_recovery`, `wit_mid_wal_corruption_rejected`, `wit_silent_truncation_loses_committed`, `wit_length_only_corruption_rejected`, `wit_forged_tail_rejected`, `wit_restart_continues_chain`, `wit_snapshot_crash_points`); `first-conflict` parity and the stale-batch mutation (`wit_first_conflict_parity`, `wit_stale_batch_keeps_suffix`); config replay parity, the lease trace, self-removal and a concrete intersection (`wit_config_after_append_parity`, `wit_lease_vote_rejection`, `wit_self_removal`, `wit_single_step_intersection`); packed boundaries and overflow fallback, a racing `rt_acr_make_ref` trace and stale-reply skipping (`wit_packed_boundary_roundtrip`, `wit_packed_overflow_fallback`, `wit_make_ref_race`, `wit_await_skips_stale`); and the boundary witness below (`wit_boundary_double_header_truncates`).
+  - **Theorems:** 29
+  - **Verified Safety Statements:** Kernel-reduced (`decide +kernel`) traces with the exact
+    RWL2 record bodies (including production `< 2^60` `dec-u60` bounds) and a bitwise CRC32C
+    that reproduces the standard check value `0xE3069283` (`wit_crc32c_check_value`,
+    `wit_codec_roundtrip`): chain recovery, a 13-byte torn tail, a mid-WAL bit flip rejected,
+    the silent-truncation mutation that drops three committed entries next to its faithful
+    control, a length-only corruption rejected, a forged tail, restart continuation, every
+    snapshot crash point (`wit_rwl2_chain_recovery`, `wit_torn_tail_recovery`,
+    `wit_mid_wal_corruption_rejected`, `wit_silent_truncation_loses_committed`,
+    `wit_length_only_corruption_rejected`, `wit_forged_tail_rejected`,
+    `wit_restart_continues_chain`, `wit_snapshot_crash_points`); `first-conflict` parity and
+    the stale-batch mutation (`wit_first_conflict_parity`, `wit_stale_batch_keeps_suffix`);
+    config replay parity, the lease trace, self-removal and a concrete intersection
+    (`wit_config_after_append_parity`, `wit_lease_vote_rejection`, `wit_self_removal`,
+    `wit_single_step_intersection`); packed boundaries and overflow fallback, a racing
+    `rt_acr_make_ref` trace and stale-reply skipping (`wit_packed_boundary_roundtrip`,
+    `wit_packed_overflow_fallback`, `wit_make_ref_race`, `wit_await_skips_stale`); mid-WAL
+    double-header, 16-byte block-overwrite, consecutive-trailing zeroed-header, and 9/16-byte
+    `0x01`-fill fail-closed witnesses (`wit_boundary_double_header_fails_closed`,
+    `wit_fill01_midfile_fails_closed`, plus mutated-model control
+    `wit_boundary_double_header_truncates`); `< 2^60` `wdec`/`wbodyEnd` parity
+    (`wit_u60_overflow_rejected`); and fail-closed witnesses for unencodable torn-body terms,
+    damaged interior frames + 7-byte or plausible-frame EOF tears (vs implausible trailing
+    garbage), two consecutive zeroed-header frames + 7-byte EOF tear (exact 119-byte WAL) or
+    plausible-frame tail (vs implausible trailer / single-body controls), and the exact
+    33-byte minimum entry boundary (`wit_h1_unencodable_term_fails_closed`,
+    `wit_h2_damaged_interior_plus_eof_tear_fails_closed`,
+    `wit_h2_damaged_interior_plus_plausible_torn_frame_fails_closed`,
+    `wit_r5_two_zeroed_headers_plus_eof_tear_119_fails_closed`,
+    `wit_min_entry_33_boundary`).
 
 ### Wave 12F Raft durability model scope & abstractions
 
-- **Abstract checksum and codec.** Sections 1 to 3 hold for every `Fmt` satisfying `Fmt.Lawful` (`dec (enc r) = some r`, real bodies pass the plausibility pre-filter, 32-bit CRC). Corruption theorems assume the corruption is detected (`Detected`: the recomputed chained CRC differs or the body does not decode), which CRC32C guarantees for bursts of at most 32 bits; CRC collisions are outside the model. Section 4 instantiates the exact record layout of `enc-meta-body`, `encode-wal-append` (one-byte key and value strings, one-digit node ids) and `encode-wal-truncate` with a bitwise CRC32C.
-- **Boundary of the source (documented, not fixed here).** If the length word and the CRC word of the same interior frame are both destroyed, `classify-tail-scan` chains the scan from the destroyed CRC, finds no suffix, and `replay-wal-loop` truncates there, dropping the committed suffix (`wit_boundary_double_header_truncates`). Every corruption that leaves one header word intact is rejected (`mid_wal_corruption_fail_closed`, `wit_length_only_corruption_rejected`).
+- **Abstract checksum and codec.** Sections 1 to 3 hold for every `Fmt` satisfying
+  `Fmt.Lawful` (`dec (enc r) = some r`, real bodies pass the plausibility pre-filter, 32-bit
+  CRC). Corruption theorems assume the corruption is detected (`Detected`: the recomputed
+  chained CRC differs or the body does not decode), which CRC32C guarantees for bursts of at
+  most 32 bits; CRC collisions are outside the model. Section 4 instantiates the exact record
+  layout of `sb-meta-body!`, `encode-wal-append` (one-byte key and value strings, one-digit
+  node ids), and `encode-wal-truncate` with production `< 2^60` `dec-u60` bounds and a
+  bitwise CRC32C.
+- **Mid-WAL double-header and block-overwrite fail-closed scope.** The following fail closed:
+  (1) any interior frame with an intact CRC word followed by `>= 1` genuine chained successor
+  frame whose remainder is exact EOF OR a genuine plausible torn tail (length `< 8` bytes or
+  a plausible torn frame extending past EOF, bounded O(n) via `plausible-torn-tail-check`), or
+  an interior frame with an intact consistent length word (`b1 < n`); (2) both header words
+  overwritten with an intact self-delimiting body whenever `>= 1` valid frame follows, plus
+  consecutive trailing zeroed/garbage headers when `>= 2` reconstructed bodies end at exact
+  EOF OR a genuine plausible torn tail (`has-reconstructed-frame-after`,
+  `mid_wal_two_zeroed_headers_with_torn_tail_fail_closed`,
+  `wit_r5_two_zeroed_headers_plus_eof_tear_119_fails_closed`); (3) any 9+ B, `0x01`-fill, 512 B sector, 4 KiB page
+  overwrite, or impossible partial body prefix (unencodable `< 2^60` term/idx/vote/voter,
+  invalid tag, or out-of-range/short entry lengths) failing `torn-body-plausible-p` (cannot
+  have been produced by the WAL writer) whenever `>= 2` valid chained frames follow
+  (`has-valid-frame-after-loop` seedless mode: `mid_wal_corruption_fail_closed`,
+  `mid_wal_fill01_fail_closed`, `mid_wal_h1_bad_term_fail_closed`,
+  `mid_wal_corruption_with_torn_tail_fail_closed`, `wit_boundary_double_header_fails_closed`,
+  `wit_fill01_midfile_fails_closed`, `wit_h1_unencodable_term_fails_closed`,
+  `wit_h2_damaged_interior_plus_eof_tear_fails_closed`,
+  `wit_h2_damaged_interior_plus_plausible_torn_frame_fails_closed`,
+  `wit_length_only_corruption_rejected`), including a lost trailing-frame header whose
+  payload happens to contain `>= 2` valid chained frames. Torn-tail truncation applies only
+  to writer-plausible partial trailing headers and bodies (`torn-body-plausible-p`, unless a
+  CRC-seeded scan finds `>= 1` valid chained successor frame ending at exact EOF or a
+  plausible torn tail) or damaged non-torn headers/bodies with `< 2` valid chained frames
+  after them (and no CRC-seeded suffix ending at EOF or a plausible torn tail).
 - **Files and crashes.** Files are byte lists. Each `write-atomic` (temp file, `fdatasync`, `rename`, `fsync-dir`) installs the old or the new file, and an `append-sync` frame is all-or-nothing except that a crash inside it may leave any strict prefix (the torn tail). `snap.bin` and `meta.bin` are modeled decoded (absent, corrupt, present); their own CRC trailers are not re-modeled. The torn-tail theorem is exact for at most 9 torn bytes; for longer tails the source fails closed if the torn bytes happen to contain a complete chained frame ending at EOF, and the model reports exactly that disjunction.
 - **Fuel.** `replay` and `chainScan` carry fuel the source does not need (`|file| + 1`); exhausted fuel fails closed, so fuel can only cause rejections, and every exact theorem shows it is never reached.
 - **In-memory log.** The replica log is a function from indices to entries; `raft-term-at` reads the term of the entry at `last-index` rather than the cached `last-term` (they agree in every state `st-with-log-tail` builds). The snapshot theorem assumes the in-memory hard state and retained entries that `persist-snap` sends equal the durable ones, which `persist_after_append_exact` maintains for appends; this holds for local compaction (`node-compact-now` -> `persist-snap`), while an `RpcSnapReq` that raises the term or discards a conflicting suffix is outside the theorem's hypothesis. The `config-after-append` pointer test `(eq log (raftnodestate-log old))` is a Boolean whose truth implies equal log, `last-index` and `snapshot-index`.
@@ -631,7 +777,8 @@ done
 for f in bench/verify/acr/*.lean; do ./bench/verify/run_verify.aln --verify-acr-file "$f"; done
 ```
 
-The second loop prints one `[OK]` line per file (1,902 public theorems and axiom reports in total).
+The second loop prints one `[OK]` line per file (1,918 public theorems and axiom reports
+in total).
 
 The extracted proofs have a gate of their own. It needs `make tools` first:
 
