@@ -2596,10 +2596,10 @@
 
 ;; True when `v` is proven in `(-2^61, 2^61)` so `v1 - v2` cannot signed-overflow `i64`.
 (def- xa-air-opt-dp-s61-p (v ptr-m srng) -> bool
-  (or (and (or (has ptr-m (cat "ge0:" v)) (let ((r (get srng v))) (and (pairp r) (numberp (car r)) (>= (car r) 0))))
+  (or (and (or (has ptr-m (cat "ge0:" v)) (let ((r (xa-air-opt-dp-srng-get srng v))) (and (pairp r) (numberp (car r)) (>= (car r) 0))))
            (or (has ptr-m (cat "lo60a:" v)) (has ptr-m (cat "lo61:" v))
                (pairp (get ptr-m (cat "ubv:" v))) (pairp (get ptr-m (cat "ub8v:" v)))))
-      (let ((r (get srng v)))
+      (let ((r (xa-air-opt-dp-srng-get srng v)))
         (and (pairp r) (numberp (car r)) (numberp (cdr r))
              (>= (car r) -2305843009213693951) (<= (cdr r) 2305843009213693951)))
       (and (has ptr-m (cat "lo50:" v))
@@ -2622,7 +2622,7 @@
         ((and (fx> d 0) (stringp vor1))
          (xa-air-opt-dp-or-ge0-wl (cons (cons vor1 (fx- d 1)) rest) p0 s0 (fx- fuel 1)))
         ((and (pairp vs) (xa-air-opt-dp-s61-p (car vs) p0 s0) (xa-air-opt-dp-s61-p (cdr vs) p0 s0))
-         (let* ((hi (car vs)) (lo (cdr vs)) (rlo (get s0 lo)) (rhi (get s0 hi))
+         (let* ((hi (car vs)) (lo (cdr vs)) (rlo (xa-air-opt-dp-srng-get s0 lo)) (rhi (xa-air-opt-dp-srng-get s0 hi))
                 (clo (if (and (pairp rlo) (numberp (car rlo)) (>= (car rlo) 0)) (car rlo) nil))
                 (chi (if (and (pairp rhi) (numberp (cdr rhi))) (cdr rhi) nil))
                 (s1 (if (null clo) s0 (xa-air-opt-l-dp-srng-tighten s0 hi clo nil)))

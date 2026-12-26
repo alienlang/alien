@@ -781,7 +781,7 @@
       (xa-air-opt-dp-imm-addsub d0 sub-p a0 a1 t0 t1 has-pm rel-p ptr-m))))
 ;; True when `v` is proven signed non-negative (`>= 0`) in `ptr-m` or `srng`.
 (def- xa-air-opt-dp-vng-p (v ptr-m srng) -> bool
-  (or (has ptr-m (cat "ge0:" v)) (let ((r (get srng v))) (and (pairp r) (not (null (car r))) (>= (car r) 0)))))
+  (or (has ptr-m (cat "ge0:" v)) (let ((r (xa-air-opt-dp-srng-get srng v))) (and (pairp r) (not (null (car r))) (>= (car r) 0)))))
 ;; Stamp `ge0:<hn>` (`lo60a:` = `[0, 2^60 - 1]` through `sar3r:`, lifting `shl3:`, `vsub:`, and `"rel?"` `lb:`/`ubs:`).
 (def xa-air-opt-dp-stamp-ge0 (hn ptr-m srng)
   (let* ((p1 (put ptr-m (cat "ge0:" hn) t)) (r0 (get p1 (cat "sar3r:" hn)))
@@ -837,7 +837,7 @@
         ((and (not rel-p) (equal op "l.ult") (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'var))
          (let* ((ia (xa-air-v-op-arg1 a)) (lb (xa-air-v-op-arg1 b))
                 (p1 (put ptr-m (xa-air-opt-dp-pair-key "ul:" ia lb) t))
-                (ak (get ptr-m (cat "ak:" ia))) (br (if (null ak) nil (get srng (car ak)))))
+                (ak (get ptr-m (cat "ak:" ia))) (br (if (null ak) nil (xa-air-opt-dp-srng-get srng (car ak)))))
            (if (and (not (null ak)) (pairp br) (not (null (car br))) (>= (car br) 0)
                     (not (null (cdr br))) (<= (cdr br) 4611686018427387903))
              (let* ((mk (xa-air-opt-dp-pair-key "um:" (car ak) lb)) (old (get p1 mk))
@@ -848,7 +848,7 @@
            (let* ((sw (or (equal op "l.ge") (equal op "l.gt"))) (lo-op (if sw b a)) (hi-op (if sw a b))
                   (st-p (or (equal op "l.lt") (equal op "l.gt"))))
              (if (not (and (eq (xa-air-v-op-tag lo-op) 'var) (eq (xa-air-v-op-tag hi-op) 'var))) ptr-m
-               (let* ((an (xa-air-v-op-arg1 lo-op)) (bn (xa-air-v-op-arg1 hi-op)) (ra (get srng an)))
+               (let* ((an (xa-air-v-op-arg1 lo-op)) (bn (xa-air-v-op-arg1 hi-op)) (ra (xa-air-opt-dp-srng-get srng an)))
                  (if (not (and (pairp ra) (not (null (car ra))) (>= (car ra) 0))) ptr-m
                    (let ((p0 (if st-p (put ptr-m (xa-air-opt-dp-pair-key "ul:" an bn) t) ptr-m))
                          (b8 (get ptr-m (cat "lb8:" bn))) (bu (get ptr-m (cat "lb:" bn))))
@@ -864,7 +864,7 @@
                 (p1 (if (and st-p (eq (xa-air-v-op-tag lo-op) 'var) (eq (xa-air-v-op-tag hi-op) 'var))
                       (let* ((ia (xa-air-v-op-arg1 lo-op)) (lb (xa-air-v-op-arg1 hi-op))
                              (p0 (put ptr-m (xa-air-opt-dp-pair-key "ul:" ia lb) t))
-                             (ak (get p0 (cat "ak:" ia))) (br (if (null ak) nil (get srng (car ak)))))
+                             (ak (get p0 (cat "ak:" ia))) (br (if (null ak) nil (xa-air-opt-dp-srng-get srng (car ak)))))
                         (if (and (not (null ak)) (pairp br) (not (null (car br))) (>= (car br) 0)
                                  (not (null (cdr br))) (<= (cdr br) 4611686018427387903))
                           (let* ((mk (xa-air-opt-dp-pair-key "um:" (car ak) lb)) (old (get p0 mk))

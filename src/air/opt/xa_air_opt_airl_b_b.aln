@@ -133,9 +133,16 @@
            (next-edges (if (pairp rem-p) (xa-air-opt-l-sc-edges-tail edges nil) nil)))
       (if (not (null root-op))
         (xa-air-opt-l-sc-params-loop rem-p next-edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m1
-          kept-acc (cons nil mask-acc) (put subst pname root-op) t)
+          kept-acc (cons nil mask-acc)
+          (put (if (and (stringp pname) (fx> (len pname) 96)) (put subst 'has-lg t) subst) pname root-op) t)
         (xa-air-opt-l-sc-params-loop rem-p next-edges bp-set b-rpo rpo-num valtbl orig-blocks in-edges-m mut-m1
           (cons p kept-acc) (cons t mask-acc) subst any-drop)))))
+
+;; True when any block parameter in `ps` has a `> 96` B name (gates long-var `bp-set` lookup in `xa-word-l-sc-resolve-param`).
+(def- xa-air-opt-l-sc-bp-long-p (ps) -> bool
+  (cond ((null ps) nil)
+        ((let ((n (xa-air-v-param-name (car ps)))) (and (stringp n) (fx> (len n) 96))) t)
+        (t (xa-air-opt-l-sc-bp-long-p (cdr ps)))))
 
 ;; Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks into `!map`s.
 (def- xa-air-opt-l-sc-find-elim (rpo blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m (drop-m !map) (new-bp-m !map) subst)
@@ -148,7 +155,8 @@
         (let ((edges (xa-air-opt-dp-preds-at in-edges-m b)))
           (if (null edges)
             (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m drop-m new-bp-m subst)
-            (let* ((bp-set (xa-be-leaf-nnz-pmap bparams (map)))
+            (let* ((bp0 (xa-be-leaf-nnz-pmap bparams (map)))
+                   (bp-set (if (xa-air-opt-l-sc-bp-long-p bparams) (put bp0 'has-lg t) bp0))
                    (pr (xa-air-opt-l-sc-params-loop bparams edges bp-set (xa-air-opt-rn-get rpo-num b) rpo-num valtbl orig-blocks in-edges-m mut-m nil nil subst nil)))
               (if (null (nth 3 pr))
                 (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl (nth 4 pr) drop-m new-bp-m subst)
@@ -388,16 +396,18 @@
              (subst (nth 2 el))
              (has-drop (fx> (map-len drop-m) 0))
              (has-unreach (fx< (xa-air-opt-rn-count rn1) nb))
+             (sbm (if (fx= (map-len subst) 0) 0
+                    (let ((b0 (xa-air-opt-map-bm subst)))
+                      (if (has subst 'has-lg) b0 (fxor (if (fx= b0 -1) 4294967295 b0) 12884901888)))))
              (res (if use-d
                     (let* (((edv0 !vec) (if has-drop
-                                          (xa-air-opt-l-sc-apply-rpo-v rpo1 bs drop-m new-bp-m subst
-                                            (if (fx= (map-len subst) 0) 0 (xa-air-opt-map-bm subst)) (vec-make nb nil))
+                                          (xa-air-opt-l-sc-apply-rpo-v rpo1 bs drop-m new-bp-m subst sbm (vec-make nb nil))
                                           (vec)))
                            (mv (xa-air-opt-l-sc-merge-rpo-v rpo1 bs nb blkidx in-cnt-m abnormal-m has-ce-m edv0 (i64-vec-make (xa-dense-bs-words nb) 0)
                                  -1 nil nil nil nil nil nil)))
                       (list (nth 0 mv) nil (nth 1 mv) (nth 2 mv)))
                     (let* ((blks-m (if (not has-drop) (map)
-                                     (xa-air-opt-l-sc-apply-rpo rpo1 bs drop-m new-bp-m subst (if (fx= (map-len subst) 0) 0 (xa-air-opt-map-bm subst)) (map))))
+                                     (xa-air-opt-l-sc-apply-rpo rpo1 bs drop-m new-bp-m subst sbm (map))))
                            (mr (xa-air-opt-l-sc-merge-rpo rpo1 bs blks-m blkidx in-cnt-m abnormal-m has-ce-m (map) (map))))
                       (list blks-m (car mr) (cdr mr) (fx> (map-len (car mr)) 0)))))
              (any-m (nth 3 res)))
@@ -686,16 +696,124 @@
   (or (xa-air-opt-l-fd-kills-carried-insts-p h2i 0 (vec-len h2i))
       (xa-air-opt-l-fd-kills-carried-insts-p c2i 0 (vec-len c2i))))
 
-;; Attempts to fuse consecutive same-condition diamonds starting at header `p` (`c1`, `h1`, `c1b` -> `j1` -> ...).
-;; Returns `(list blks-m dead-m fused-p)`.
-(def- xa-air-opt-l-fd-fuse-from (p c1 h1 c1b blocks blkidx ic um eq-m blks-m dead-m fused)
-  (let* ((bh1 (xa-air-opt-l-sc-blk-at h1 blocks blks-m))
-         (bc1 (xa-air-opt-l-sc-blk-at c1b blocks blks-m))
-         (j1a (xa-air-opt-l-fd-jump bh1 blkidx))
-         (j1b (if (null j1a) nil (xa-air-opt-l-fd-jump bc1 blkidx))))
-    (if (or (null j1b) (not (fx= (car j1a) (car j1b))))
-      (list blks-m dead-m fused)
-      (let* ((j1 (car j1a))
+;; O(1) pointer-`eq` lookup of already-interned `> 96` B SSA var `s` in `tests['lid-sk]` -> `(tag . ld-k)` or nil.
+(def xa-air-opt-gvn-lid-get (tests (s str))
+  (let ((lsk (if (null tests) nil (get tests 'lid-sk))))
+    (if (null lsk) nil (xa-air-opt-jt-phc-get (get lsk (xa-air-opt-dp-skey s)) s))))
+;; Interns `> 96` B SSA var `s` into `tests['lid]` (exact map) + `tests['lid-sk]` (O(1) `skey` cache) and `tests['utag][uid]`.
+(def xa-air-opt-gvn-lid-put (tests (s str) (uid i64) (ldk i64))
+  (let* ((t0 (if (null tests) (map) tests))
+         (lid0 (get t0 'lid))
+         (lsk0 (get t0 'lid-sk))
+         (sk (xa-air-opt-dp-skey s))
+         (lb0 (if (null lsk0) nil (get lsk0 sk)))
+         (phit (xa-air-opt-jt-phc-get lb0 s))
+         (old (cond ((pairp phit) phit) ((null lid0) nil) (t (get lid0 s))))
+         (tl (if (pairp old) old (cons (cat "@" (str (let ((n (get t0 'ln))) (if (numberp n) n 0)))) ldk)))
+         (t1a (if (pairp old) t0
+                (let ((n (let ((v (get t0 'ln))) (if (numberp v) v 0))))
+                  (put (put t0 'lid (put (if (null lid0) (map) lid0) s tl)) 'ln (fx+ n 1)))))
+         (t1 (if (pairp phit) t1a
+               (put t1a 'lid-sk (put (if (null lsk0) (map) lsk0) sk (cons (cons s tl) (xa-air-opt-jt-phc-del lb0 s 15 nil))))))
+         (t2 (if (fx< uid 0) t1
+               (let* ((um (get t1 'utag)) (sm (get t1 'luid-sk)) (b0 (if (null sm) nil (get sm sk))))
+                 (put (put t1 'utag (put (if (null um) (map) um) uid tl))
+                      'luid-sk (put (if (null sm) (map) sm) sk (cons (cons s uid) (xa-air-opt-jt-phc-del b0 s 15 nil))))))))
+    (cons tl t2)))
+
+;; Stores `"lbv:"` for `d0` using raw keys for `<= 96` B names, `"@lbv:@dp<n>"` if interned, else raw + `'lbv-lg` sentinel.
+(def xa-air-opt-dp-lbv-put (st (d0 str) v)
+  (if (fx<= (len d0) 96) (put st (cat "lbv:" d0) v)
+    (let ((m (xa-air-opt-dp-lg-get (get st 'rid-lg) d0)))
+      (if (vecp m) (put st (cat "@lbv:" (vec-ref m 1)) v)
+        (put (put st 'lbv-lg t) (cat "lbv:" d0) v)))))
+;; Adds string key `k` into a dom-prop Bloom mask, keeping bit 32 (flat `> 96` B reps) and bit 33 (zero `> 96` B keys) set while all keys are `<= 96` B.
+(def xa-air-opt-dp-bm-add ((bm i64) k) -> i64
+  (cond ((not (stringp k)) -1)
+        ((fx> (len k) 96) (if (fx= bm -1) -1 (fxor (fxand bm 4294967295) (xa-air-opt-str-bit k))))
+        ((fx= bm -1) -1)
+        ((fx= bm 0) (fxor 12884901888 (xa-air-opt-str-bit k)))
+        (t (fxor bm (xa-air-opt-str-bit k)))))
+;; Reads signed interval `srng[v]`, sharding `> 96` B names via `'srng-lg` `(pmap . emap)` for O(1) lookup.
+(def xa-air-opt-dp-srng-get (srng v)
+  (cond ((or (fx= (map-len srng) 0) (not (stringp v))) nil)
+        ((fx<= (len v) 96) (get srng v))
+        (t (xa-air-opt-dp-lg-get (get srng 'srng-lg) v))))
+;; Stores `v -> r` in `srng`, routing `> 96` B names into `'srng-lg` `(pmap . emap)`.
+(def xa-air-opt-dp-srng-put (srng (v str) r)
+  (if (fx<= (len v) 96) (put srng v r)
+    (put srng 'srng-lg (xa-air-opt-dp-lg-put (get srng 'srng-lg) v r))))
+;; RPO-bounded dominance test: stops walking `idom` once `rpo-pos[b] < rpo-pos[a]` (O(1) rejection on DAG joins).
+(def- xa-air-opt-l-dp-dom-rpo-p ((a i64) (b i64) idom rpo-pos (ra i64)) -> bool
+  (cond ((fx= a b) t)
+        ((fx= b 0) nil)
+        ((let ((rb (xa-air-opt-rn-get rpo-pos b))) (or (null rb) (fx< rb ra))) nil)
+        ((i64-vecp idom)
+         (let ((p (if (and (fx>= b 0) (fx< b (i64-vec-len idom))) (i64-vec-ref idom b) -1)))
+           (if (or (fx< p 0) (fx= p b)) nil (xa-air-opt-l-dp-dom-rpo-p a p idom rpo-pos ra))))
+        (t (let ((p (xa-sb-get-val b idom)))
+             (if (or (null p) (fx= p b)) nil (xa-air-opt-l-dp-dom-rpo-p a p idom rpo-pos ra))))))
+;; True when every predecessor in `ps` is `from-b` or dominated by `tid` (using RPO-bounded `idom` walk).
+(def- xa-air-opt-l-dp-all-eb-rpo-p (ps (from-b i64) (tid i64) idom rpo-pos (rtid i64)) -> bool
+  (cond ((null ps) t)
+        ((or (fx= (car ps) from-b)
+             (if (fx>= rtid 0) (xa-air-opt-l-dp-dom-rpo-p tid (car ps) idom rpo-pos rtid) (xa-air-v-dom-p tid (car ps) idom)))
+         (xa-air-opt-l-dp-all-eb-rpo-p (cdr ps) from-b tid idom rpo-pos rtid))
+        (t nil)))
+;; O(1)-DAG-rejecting natural loop entry check using `rpo-pos` alongside `idom`.
+(def xa-air-opt-l-dp-loop-entry-rpo-p ((from-b i64) (tid i64) preds-m idom rpo-pos) -> bool
+  (and (not (fx= tid from-b)) (equal (xa-air-opt-dp-idom-at idom tid) from-b)
+       (let ((ps (xa-air-opt-dp-preds-at preds-m tid)))
+         (and (pairp ps)
+              (let ((rt (xa-air-opt-rn-get rpo-pos tid)))
+                (xa-air-opt-l-dp-all-eb-rpo-p ps from-b tid idom rpo-pos (if (numberp rt) rt -1)))))))
+
+;; Prepends elements of `xs` onto reverse accumulator `acc` in O(|xs|).
+(def- xa-air-opt-l-fd-rev-push (xs acc)
+  (if (null xs) acc (xa-air-opt-l-fd-rev-push (cdr xs) (cons (car xs) acc))))
+
+;; Materializes accumulated reverse instruction/param/arg lists into `h1`, `c1b`, and final join `cur-j` once a diamond fusion chain ends.
+(def- xa-air-opt-l-fd-finish (h1 c1b blocks blks-m dead-m fused hrev crev pacc)
+  (if (not fused)
+    (list blks-m dead-m nil)
+    (let* ((bh1 (xa-air-opt-l-sc-blk-at h1 blocks blks-m))
+           (bc1 (xa-air-opt-l-sc-blk-at c1b blocks blks-m))
+           (cur-j (vec-ref pacc 0)) (j1a-new (vec-ref pacc 1)) (j1b-new (vec-ref pacc 2))
+           (acc-jps-rev (vec-ref pacc 3)) (acc-ha-rev (vec-ref pacc 4)) (acc-ca-rev (vec-ref pacc 5))
+           (bj (xa-air-opt-l-sc-blk-at cur-j blocks blks-m))
+           (jname (xa-air-blk-name bj))
+           (final-jps (if (null acc-jps-rev) (xa-air-blk-params bj) (xa-append-fast (reverse acc-jps-rev) (xa-air-blk-params bj))))
+           (final-ha (if (null acc-ha-rev) j1a-new (xa-append-fast (reverse acc-ha-rev) j1a-new)))
+           (final-ca (if (null acc-ca-rev) j1b-new (xa-append-fast (reverse acc-ca-rev) j1b-new)))
+           (nj (xa-air-mk-blk (xa-air-blk-id bj) jname final-jps (xa-air-blk-insts bj) (xa-air-blk-term bj) (xa-air-blk-attrs bj)))
+           (nh1 (xa-air-mk-blk (xa-air-blk-id bh1) (xa-air-blk-name bh1) nil (xa-air-list-to-vec (reverse hrev))
+                  (xa-air-mk-term "jump" (list (list 'blk-ref jname final-ha))
+                    (xa-air-term-src (xa-air-blk-term bh1)) nil)
+                  (xa-air-blk-attrs bh1)))
+           (nc1 (xa-air-mk-blk (xa-air-blk-id bc1) (xa-air-blk-name bc1) nil (xa-air-list-to-vec (reverse crev))
+                  (xa-air-mk-term "jump" (list (list 'blk-ref jname final-ca))
+                    (xa-air-term-src (xa-air-blk-term bc1)) nil)
+                  (xa-air-blk-attrs bc1))))
+      (list (put (put (put blks-m cur-j nj) h1 nh1) c1b nc1) dead-m t))))
+
+;; Attempts to fuse consecutive same-condition diamonds starting at header `p` (`c1`, `h1`, `c1b` -> `j1` -> ...)
+;; in O(N) using reverse-list accumulators (`hrev`/`crev`) and incremental join-param/binding state `pacc`.
+(def- xa-air-opt-l-fd-fuse-from (p c1 h1 c1b blocks blkidx ic um eq-m blks-m dead-m fused hrev crev pacc)
+  (let* ((bh1 (if fused nil (xa-air-opt-l-sc-blk-at h1 blocks blks-m)))
+         (bc1 (if fused nil (xa-air-opt-l-sc-blk-at c1b blocks blks-m)))
+         (j1a0 (if fused nil (xa-air-opt-l-fd-jump bh1 blkidx)))
+         (j1b0 (cond (fused nil) ((null j1a0) nil) (t (xa-air-opt-l-fd-jump bc1 blkidx))))
+         (j1-ok (or fused (and (not (null j1b0)) (fx= (car j1a0) (car j1b0))))))
+    (if (not j1-ok)
+      (xa-air-opt-l-fd-finish h1 c1b blocks blks-m dead-m fused hrev crev pacc)
+      (let* ((j1 (if fused (vec-ref pacc 0) (car j1a0)))
+             (j1a-new (if fused (vec-ref pacc 1) (cdr j1a0)))
+             (j1b-new (if fused (vec-ref pacc 2) (cdr j1b0)))
+             (acc-jps-rev (if fused (vec-ref pacc 3) nil))
+             (acc-ha-rev (if fused (vec-ref pacc 4) nil))
+             (acc-ca-rev (if fused (vec-ref pacc 5) nil))
+             (acc-sm-h (if fused (vec-ref pacc 6) nil))
+             (acc-sm-c (if fused (vec-ref pacc 7) nil))
              (bj1 (xa-air-opt-l-sc-blk-at j1 blocks blks-m))
              (j1i (xa-air-blk-insts bj1))
              (br2 (if (or (fx= j1 p) (fx= j1 h1) (fx= j1 c1b) (has dead-m j1) (fx> (vec-len j1i) 3)
@@ -703,7 +821,7 @@
                     nil
                     (xa-air-opt-l-fd-br bj1 j1 blkidx))))
         (if (or (null br2) (not (xa-air-opt-l-fd-same-cond-p c1 (nth 0 br2) eq-m)))
-          (list blks-m dead-m fused)
+          (xa-air-opt-l-fd-finish h1 c1b blocks blks-m dead-m fused hrev crev pacc)
           (let* ((c2 (nth 0 br2))
                  (h2 (nth 1 br2))
                  (c2b (nth 2 br2))
@@ -718,67 +836,52 @@
                         (xa-air-opt-l-fd-jump bh2 blkidx)))
                  (j2b (if (null j2a) nil (xa-air-opt-l-fd-jump bc2 blkidx))))
             (if (or (null j2b) (not (fx= (car j2a) (car j2b))))
-              (list blks-m dead-m fused)
+              (xa-air-opt-l-fd-finish h1 c1b blocks blks-m dead-m fused hrev crev pacc)
               (let* ((j2 (car j2a))
                      (bj2 (xa-air-opt-l-sc-blk-at j2 blocks blks-m))
-                     (j1p (xa-air-blk-params bj1))
-                     (j2p (xa-air-blk-params bj2)))
+                     (j1p-new (xa-air-blk-params bj1))
+                     (j2p (xa-air-blk-params bj2))
+                     (has-j1p (or (pairp acc-jps-rev) (pairp j1p-new))))
                 (if (or (has dead-m j2) (has blks-m j2)
                         (fx= j2 p) (fx= j2 h1) (fx= j2 c1b) (fx= j2 j1) (fx= j2 h2) (fx= j2 c2b)
                         (not (equal (xa-air-opt-dp-pc-at ic j2) 2)) (not (xa-air-opt-l-fd-plain-blk-p bj2))
-                        (not (fx= (xa-list-len j1p) (xa-list-len (cdr j1a))))
-                        (not (fx= (xa-list-len j1p) (xa-list-len (cdr j1b))))
+                        (not (fx= (xa-list-len j1p-new) (xa-list-len j1a-new)))
+                        (not (fx= (xa-list-len j1p-new) (xa-list-len j1b-new)))
                         (not (fx= (xa-list-len j2p) (xa-list-len (cdr j2a))))
                         (not (fx= (xa-list-len j2p) (xa-list-len (cdr j2b))))
                         (xa-air-opt-l-sc-starts-pinned-p (xa-air-blk-insts bh2))
                         (xa-air-opt-l-sc-starts-pinned-p (xa-air-blk-insts bc2))
-                        (and (pairp j1p)
-                             (or (not (xa-air-opt-l-fd-params-fusable-p j1p))
+                        (and has-j1p
+                             (or (not (xa-air-opt-l-fd-params-fusable-p j1p-new))
                                  (xa-air-opt-l-fd-arms-kill-p (xa-air-blk-insts bh2) (xa-air-blk-insts bc2))
-                                 (not (and (xa-air-h2l-fp-all-vars-p (cdr j1a))
-                                           (xa-air-h2l-fp-all-vars-p (cdr j1b)))))))
-                  (list blks-m dead-m fused)
+                                 (not (and (xa-air-h2l-fp-all-vars-p j1a-new)
+                                           (xa-air-h2l-fp-all-vars-p j1b-new))))))
+                  (xa-air-opt-l-fd-finish h1 c1b blocks blks-m dead-m fused hrev crev pacc)
                   (let* ((ni (vec-len j1i))
                          (sp (if (fx= ni 0)
                                (cons nil nil)
                                (xa-air-opt-l-fd-split-j1 j1i 0 ni c2 um
                                  (xa-air-opt-l-fd-blk-uses bh2 um) (xa-air-opt-l-fd-blk-uses bc2 um) nil nil))))
                     (if (null sp)
-                      (list blks-m dead-m fused)
-                      (let* ((sm-h (if (null j1p) nil (xa-air-r2j-bind-params j1p (cdr j1a) (map))))
-                             (sm-c (if (null j1p) nil (xa-air-r2j-bind-params j1p (cdr j1b) (map))))
-                             (h1i (xa-air-blk-insts bh1))
+                      (xa-air-opt-l-fd-finish h1 c1b blocks blks-m dead-m fused hrev crev pacc)
+                      (let* ((sm-h (if (null j1p-new) acc-sm-h (xa-air-r2j-bind-params j1p-new j1a-new (if (null acc-sm-h) (map) acc-sm-h))))
+                             (sm-c (if (null j1p-new) acc-sm-c (xa-air-r2j-bind-params j1p-new j1b-new (if (null acc-sm-c) (map) acc-sm-c))))
                              (h2i (xa-air-blk-insts bh2))
-                             (c1i (xa-air-blk-insts bc1))
                              (c2i (xa-air-blk-insts bc2))
-                             (nh1i (xa-air-list-to-vec
-                                     (reverse
-                                       (xa-air-opt-l-fd-append-vec h2i 0 (vec-len h2i) sm-h
-                                         (xa-air-opt-l-fd-append-list (car sp) sm-h
-                                           (xa-air-opt-l-fd-append-vec h1i 0 (vec-len h1i) nil nil))))))
-                             (nc1i (xa-air-list-to-vec
-                                     (reverse
-                                       (xa-air-opt-l-fd-append-vec c2i 0 (vec-len c2i) sm-c
-                                         (xa-air-opt-l-fd-append-list (cdr sp) sm-c
-                                           (xa-air-opt-l-fd-append-vec c1i 0 (vec-len c1i) nil nil))))))
-                             (j2name (xa-air-blk-name bj2))
-                             (nh1args (xa-append-fast (cdr j1a) (xa-air-opt-l-fd-subst-ops (cdr j2a) sm-h nil)))
-                             (nc1args (xa-append-fast (cdr j1b) (xa-air-opt-l-fd-subst-ops (cdr j2b) sm-c nil)))
-                             (nh1 (xa-air-mk-blk (xa-air-blk-id bh1) (xa-air-blk-name bh1) nil nh1i
-                                    (xa-air-mk-term "jump" (list (list 'blk-ref j2name nh1args))
-                                      (xa-air-term-src (xa-air-blk-term bh1)) nil)
-                                    (xa-air-blk-attrs bh1)))
-                             (nc1 (xa-air-mk-blk (xa-air-blk-id bc1) (xa-air-blk-name bc1) nil nc1i
-                                    (xa-air-mk-term "jump" (list (list 'blk-ref j2name nc1args))
-                                      (xa-air-term-src (xa-air-blk-term bc1)) nil)
-                                    (xa-air-blk-attrs bc1)))
-                             (nj2 (xa-air-mk-blk (xa-air-blk-id bj2) j2name (xa-append-fast j1p j2p)
-                                    (xa-air-blk-insts bj2) (xa-air-blk-term bj2) (xa-air-blk-attrs bj2)))
-                             (bm1 (put (put (put blks-m h1 nh1) c1b nc1) j2 nj2))
+                             (hrev0 (if fused hrev (let ((h1i (xa-air-blk-insts bh1))) (xa-air-opt-l-fd-append-vec h1i 0 (vec-len h1i) nil nil))))
+                             (crev0 (if fused crev (let ((c1i (xa-air-blk-insts bc1))) (xa-air-opt-l-fd-append-vec c1i 0 (vec-len c1i) nil nil))))
+                             (nhrev (xa-air-opt-l-fd-append-vec h2i 0 (vec-len h2i) sm-h (xa-air-opt-l-fd-append-list (car sp) sm-h hrev0)))
+                             (ncrev (xa-air-opt-l-fd-append-vec c2i 0 (vec-len c2i) sm-c (xa-air-opt-l-fd-append-list (cdr sp) sm-c crev0)))
+                             (nj2a (xa-air-opt-l-fd-subst-ops (cdr j2a) sm-h nil))
+                             (nj2b (xa-air-opt-l-fd-subst-ops (cdr j2b) sm-c nil))
+                             (njps-rev (xa-air-opt-l-fd-rev-push j1p-new acc-jps-rev))
+                             (nha-rev (xa-air-opt-l-fd-rev-push j1a-new acc-ha-rev))
+                             (nca-rev (xa-air-opt-l-fd-rev-push j1b-new acc-ca-rev))
                              (dm1 (put (put (put dead-m j1 t) h2 t) c2b t)))
                         ;; J2 trades two incoming edges for two. Only dead blocks lose edges, so `ic` remains
                         ;; exact on the live graph and can be reused when J2 starts another diamond.
-                        (xa-air-opt-l-fd-fuse-from p c1 h1 c1b blocks blkidx ic um eq-m bm1 dm1 t)))))))))))))
+                        (xa-air-opt-l-fd-fuse-from p c1 h1 c1b blocks blkidx ic um eq-m blks-m dm1 t nhrev ncrev
+                          (vec j2 nj2a nj2b njps-rev nha-rev nca-rev sm-h sm-c))))))))))))))
 
 ;; Drives consecutive same-condition diamond fusion across all blocks `b..nb`.
 (def- xa-air-opt-l-fd-loop (blocks b nb blkidx ic um eq-m blks-m dead-m chg)
@@ -798,7 +901,7 @@
                    (pairp (xa-air-blk-params bh1)) (pairp (xa-air-blk-params bc1))
                    (not (xa-air-opt-l-fd-plain-blk-p bh1)) (not (xa-air-opt-l-fd-plain-blk-p bc1)))
              (xa-air-opt-l-fd-loop blocks (fx+ b 1) nb blkidx ic um eq-m blks-m dead-m chg)
-             (let ((fr (xa-air-opt-l-fd-fuse-from b (nth 0 br) h1 c1b blocks blkidx ic um eq-m blks-m dead-m nil)))
+             (let ((fr (xa-air-opt-l-fd-fuse-from b (nth 0 br) h1 c1b blocks blkidx ic um eq-m blks-m dead-m nil nil nil nil)))
                (xa-air-opt-l-fd-loop blocks (fx+ b 1) nb blkidx ic um eq-m (nth 0 fr) (nth 1 fr) (or chg (nth 2 fr)))))))))))
 
 ;; Fuses consecutive same-condition AIR-L diamonds (such as repeated `vec-ref` mutable-vs-immutable kind checks)

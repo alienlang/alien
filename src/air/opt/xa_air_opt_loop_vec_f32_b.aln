@@ -2859,7 +2859,7 @@
            (sr1 (if i64-p (xa-air-opt-l-dp-srng-inst dn op as vt srng) srng))
            (dpx (if i64-p (xa-air-opt-dp-track-i64 dn op as blks vt pm0 nil sr1) nil))
            (pm10 (if (null dpx) pm0 (car dpx))) (sr2 (if (null dpx) sr1 (car (cddr dpx))))
-           (pm1a (let ((r (if i64-p (get sr2 dn) nil)))
+           (pm1a (let ((r (if i64-p (xa-air-opt-dp-srng-get sr2 dn) nil)))
                    (if (and (pairp r) (numberp (car r)) (>= (car r) 0))
                      (let ((pg (put pm10 (cat "ge0:" dn) t)))
                        (if (and (numberp (cdr r)) (<= (cdr r) 576460752303423487)) (put pg (cat "lo60a:" dn) t) pg)) pm10)))
