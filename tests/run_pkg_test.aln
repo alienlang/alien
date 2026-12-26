@@ -5365,13 +5365,9 @@
       (ra run-modes "dsp_hostile regressions + sweep + 52,000 mutated calls (0 raises, finite Ok) --strict-types --caps io,try"
         "tests/stdlib/media/dsp_hostile_test.aln" ("--strict-types" "--caps" "io,try") "DSP_HOSTILE_OK" (o2 o2gc))
       (rat run-dsp-a64 "tests/stdlib/media/dsp_hostile_test.aln" "io,try" "smoke" "DSP_HOSTILE_OK") (ra run-dsp-oracle)))
-    ;; Section html5: zero-caps strict compiles of the HTML5 parser, sanitizer and CSS selector modules, the conformance
-    ;; suite with its pinned cross-mode digest in every mode, on AArch64 and on Wasm32 compact (Node WASI; the tree builder
-    ;; and serializer, which never call html-decode-until-lt), the u64 entity decoder differential (main-u64) on Wasm32
-    ;; compact at -O1 and -O2, the html5_ent hot-kernel -O2 --fail-on-opt-fallback gate, the hostile suite in every mode and on
-    ;; AArch64, the 60,000-mutant fuzz at -O2 and GC64K, the adversarial-review and round-72 regressions in every mode and
-    ;; on AArch64, the css_selector_parse_w8m Wave-8M SWAR/Bloom/O(1)-stack parity suite in every mode, on AArch64 and on
-    ;; Wasm32 compact, and the bench/html5 C baseline under ASan/LSan/UBSan.
+    ;; Section html5: zero-caps compiles, conformance (native/AArch64/Wasm32 compact), u64 entity diff on Wasm32,
+    ;; hot-kernel -O2 --fail-on-opt-fallback gates, hostile + 60k fuzz, adversarial/R72/linear-fuel regressions,
+    ;; css_selector_parse_w8m parity (native/AArch64/Wasm32), and bench/html5 C baseline under ASan/LSan/UBSan.
     (sec "html5" '((rat run-pdf-compiles
                      ("html5_ent" "html5_tags" "html5_tok" "html5_dom" "html5_body" "html5_tree" "html5_table" "html5" "html5_sanitize"
                        "css_selector_parse" "css_selector"))
@@ -5395,6 +5391,9 @@
       (ra run-modes "html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try" "tests/stdlib/formats/markup/html5_regress_test.aln"
         ("--strict-types" "--caps" "try") "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "html5_regress" "tests/stdlib/formats/markup/html5_regress_test.aln" "try")
+      (r run-strict-marker-check "html5_tok linear sandbox fuel + M1 macro-shadow gate"
+        ("build/alien-run" "--lib-dir" "lib" "tests/stdlib/formats/markup/html5_tok_fuel_test.aln" "--" alien (tmp "html5_tok_fuel")) nil
+        "REGRESS_FUEL_OK")
       (ra run-modes
         "html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest, post-error stops, R76 DOCTYPE scans and open-tag refcounts --strict-types --caps io,try"
         "tests/stdlib/formats/markup/html5_r72_regress_test.aln" ("--strict-types" "--caps" "io,try") "REGRESS_R72_OK ALL_TESTS_PASSED" all)

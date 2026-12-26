@@ -1353,6 +1353,117 @@
                (has am "encoding")
                (fx= (fxand (dom/mr m5 ax) 256) 256)))))))
 
+;; Doubles string x k times in O(k) steps for linear sandbox fuel inputs.
+(def- dbl-str ((x str) (k i64)) -> str
+  (if (fx<= k 0) x (dbl-str (cat x x) (fx- k 1))))
+
+;; Checks s decoded via both html-decode-into-u8 (text and attr modes) and html-decode-until-lt against exact want and html-decode-refs.
+(def- ent-u8-ref-eq? ((s str) (want str)) -> bool
+  (let* ((n (len s))
+         ((p0 !u8-vec) (ent/html-decode-into-u8 (u8-vec-set-u32 (u8-vec-make 64 0) 0 8) s 0 n 0 nil))
+         (e0 (u8-vec-u32-at p0 0))
+         (o0 (bytes-from-tvec p0 8 (fx- e0 8)))
+         ((p1 !u8-vec) (ent/html-decode-into-u8 (u8-vec-set-u32 (u8-vec-make 64 0) 0 8) s 0 n 0 t))
+         (e1 (u8-vec-u32-at p1 0))
+         (o1 (bytes-from-tvec p1 8 (fx- e1 8)))
+         (sl (cat s "<"))
+         (am0 (bytes-find-byte-in sl 0 n 38))
+         (amp (if (fx< am0 0) n am0)))
+    (and (equal o0 want)
+         (equal o0 (ent/html-decode-refs s 0 n nil))
+         (equal o1 (ent/html-decode-refs s 0 n t))
+         (ent-until-lt-eq? 64 sl 0 amp (fx+ n 1) want n))))
+
+;; Pure linear-fuel check for count-lt-swar, tok-lt-or-nul-end, nul-loop, script-scan, raw-text and comment-scan.
+(def main-fuel () -> str
+  (let* ((d2 (dbl-str "<a" 13))
+         (d9 (dbl-str "<........" 12))
+         (d2s (cat d2 "</script>"))
+         (d2t (cat d2 "</style>"))
+         (cm1 (cat "<!--" (dbl-str "--x" 12) "-->"))
+         (cm2 (cat "<!--" (dbl-str "-x" 12) "-->"))
+         (cm3 (cat "<!--" (dbl-str "<div class=\"nav-item nav-link\" data-id=\"a-1\">Sign-in</div>" 7) "-->"))
+         (cm4 (cat "<!--" (dbl-str "2026-12-26 2026-01-01 " 8) "-->"))
+         (nuls (dbl-str (cat (bytes-byte 0) "a") 12))
+         (r1 (tok/tok-script-end-pos d2 0 (len d2)))
+         (r2 (tok/tok-script-end-pos d9 0 (len d9)))
+         (r3 (tok/tok-script-end-pos d2s 0 (len d2s)))
+         (r4 (tok/tok-raw-end-pos-w d2t 0 (len d2t) 435611595891 5))
+         (r4b (bind (te _as) (tok/tok-raw-end d2t 0 (len d2t) "style") te))
+         (r5a (bind (k a b nx) (tok/tok-lt cm1 0 (len cm1) nil)
+                (and (fx= k (tok/tk comment)) (fx= a 4) (fx= b (fx- (len cm1) 3)) (fx= nx (len cm1)))))
+         (r5b (bind (k a b nx) (tok/tok-lt cm2 0 (len cm2) nil)
+                (and (fx= k (tok/tk comment)) (fx= a 4) (fx= b (fx- (len cm2) 3)) (fx= nx (len cm2)))))
+         (r5c (bind (k a b nx) (tok/tok-lt cm3 0 (len cm3) nil)
+                (and (fx= k (tok/tk comment)) (fx= a 4) (fx= b (fx- (len cm3) 3)) (fx= nx (len cm3)))))
+         (r5d (bind (k a b nx) (tok/tok-lt cm4 0 (len cm4) nil)
+                (and (fx= k (tok/tk comment)) (fx= a 4) (fx= b (fx- (len cm4) 3)) (fx= nx (len cm4)))))
+         (r6 (tok/tok-arena-estimate (dbl-str "<" 14) 2000000 9))
+         (r7 (tok/tok-lt-or-nul-end nuls 0 (len nuls)))
+         (r8 (len (tok/tok-fix-nul nuls 0 (len nuls)))))
+    (if (and (fx= r1 -1) (fx= r2 -1) (fx= r3 (len d2)) (fx= r4 (len d2)) (fx= r4b (len d2))
+             r5a r5b r5c r5d (fx>= r6 147456) (fx= r7 0) (fx= r8 16384))
+      "REGRESS_FUEL_OK"
+      (error "html5_tok linear fuel check failed"))))
+
+;; Verifies linear-fuel tokenizer scans and boundary regressions for multi-char SWAR UTF-8 and fast-num-u8.
+(def- tok-fuel-regress ((fails (list str))) -> (list str) !try
+  (->> fails
+    (probe "html5_tok linear sandbox fuel scans exact results"
+      (lambda () -> bool (equal (main-fuel) "REGRESS_FUEL_OK")))
+    (probe "utf8-valid-at 2nd 3-byte overlong E0, surrogate ED, and 2nd 2-byte 0xC2 boundary table"
+      (lambda () -> bool
+        (let* ((euro (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+               (fffd (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
+               (fffd3 (cat fffd fffd fffd))
+               (e-ac (cat (bytes-byte 195) (bytes-byte 169)))
+               (nbsp (cat (bytes-byte 194) (bytes-byte 160)))
+               (bad-e0 (cat euro (bytes-byte 224) (bytes-byte 128) (bytes-byte 128) "ab"))
+               (bad-e0-hi (cat euro (bytes-byte 224) (bytes-byte 159) (bytes-byte 191) "ab"))
+               (ok-e0 (cat euro (bytes-byte 224) (bytes-byte 160) (bytes-byte 128) "ab"))
+               (bad-ed (cat euro (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "ab"))
+               (ok-ed (cat euro (bytes-byte 237) (bytes-byte 159) (bytes-byte 191) "ab"))
+               (c2-2nd (cat e-ac nbsp "abcd"))
+               (want-bad (cat euro fffd3 "ab")))
+          (and (equal (tok/tok-normalize bad-e0) want-bad)
+               (equal (tok/tok-normalize-noc2 bad-e0) want-bad)
+               (equal (tok/tok-normalize bad-e0-hi) want-bad)
+               (equal (tok/tok-normalize-noc2 bad-e0-hi) want-bad)
+               (equal (tok/tok-normalize ok-e0) ok-e0)
+               (equal (tok/tok-normalize-noc2 ok-e0) ok-e0)
+               (equal (tok/tok-normalize bad-ed) want-bad)
+               (equal (tok/tok-normalize-noc2 bad-ed) want-bad)
+               (equal (tok/tok-normalize ok-ed) ok-ed)
+               (equal (tok/tok-normalize-noc2 ok-ed) ok-ed)
+               (equal (tok/tok-normalize c2-2nd) c2-2nd)
+               (null (tok/tok-normalize-noc2 c2-2nd))
+               (equal (tok/tok-normalize (cat bad-e0 nbsp)) (cat want-bad nbsp))
+               (null (tok/tok-normalize-noc2 (cat bad-e0 nbsp)))))))
+    (probe "fast-num-u8 boundary table (&#0000;, &#0128;, &#0150;, &#0159;, &#0160;, &#123a;, &#39;);) vs reference"
+      (lambda () -> bool
+        (let* ((fffd (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
+               (euro (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+               (ndash (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 147)))
+               (yuml (cat (bytes-byte 197) (bytes-byte 184)))
+               (nbsp (cat (bytes-byte 194) (bytes-byte 160)))
+               (rsquo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 153)))
+               (pad "01234567"))
+          (and (ent-u8-ref-eq? (cat "&#00;" pad) (cat fffd pad))
+               (ent-u8-ref-eq? (cat "&#1a;" pad) (cat (bytes-byte 1) "a;" pad))
+               (ent-u8-ref-eq? (cat "&#9;x;" pad) (cat "\tx;" pad))
+               (ent-u8-ref-eq? (cat "&#xA;" pad) (cat "\n" pad))
+               (ent-u8-ref-eq? (cat "&#0000;" pad) (cat fffd pad))
+               (ent-u8-ref-eq? (cat "&#0128;" pad) (cat euro pad))
+               (ent-u8-ref-eq? (cat "&#0150;" pad) (cat ndash pad))
+               (ent-u8-ref-eq? (cat "&#0159;" pad) (cat yuml pad))
+               (ent-u8-ref-eq? (cat "&#0160;" pad) (cat nbsp pad))
+               (ent-u8-ref-eq? (cat "&#123a;" pad) (cat "{a;" pad))
+               (ent-u8-ref-eq? (cat "&#8217;" pad) (cat rsquo pad))
+               (ent-u8-ref-eq? (cat "f(&#39;x&#39;);" pad) (cat "f('x');" pad))
+               (ent-u8-ref-eq? (cat "&#x27;x;" pad) (cat "'x;" pad))
+               (ent-u8-ref-eq? (cat "a&#0000;b&#0128;c&#0150;d&#0159;e&#0160;f&#123a;g" pad)
+                               (cat "a" fffd "b" euro "c" ndash "d" yuml "e" nbsp "f{a;g" pad))))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety)
@@ -1362,6 +1473,6 @@
                              (fastpath-ent-utf8-stack-regress) (nth-of-boundary-regress)
                              (slice-and-tidx-bounds-regress) (u64-ent-decode-regress)
                              (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)
-                             (fp-unpacked-regress) (strarr-bigo-regress)))))
+                             (fp-unpacked-regress) (strarr-bigo-regress) (tok-fuel-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
