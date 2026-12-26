@@ -377,6 +377,65 @@
           ((or (null bin-p) (fx= (len bin-p) 0)) (values nil "no-bin-output"))
           (t (values raw-d nil)))))))
 
+;; Native `fstat` of an opened fd as `#(dev ino uid mode size mtime-ns)` (nil on error) and its `dev:ino` identity.
+(def- xac-sc-fstat ((fd i64)) -> any (!fs-ro !try) (if (fx< fd 0) nil (let ((st (fd-fstat fd))) (if (vecp st) st nil))))
+(def- xac-sc-di ((st any)) -> str (if (vecp st) (cat (str (at st 0)) ":" (str (at st 1))) ""))
+
+;; True iff opened directory `fd` (consumed, with every ancestor fd this opens) is neither the inode `avoid` nor beneath
+;; it. The walk follows `openat(fd, "..", O_DIRECTORY|O_NOFOLLOW)` to the root like the linker's `xal-sc-fd-outside-p`, so
+;; a symlinked or bind-mounted route into the store is caught by inode identity, not by spelling. An empty `avoid` (the
+;; store is absent, is not a directory, or cannot be opened) matches no inode, because no candidate whose whole ancestor
+;; chain opens can then sit in that store; the walk still fails closed on an unopenable link or a chain deeper than 64.
+(def- xac-sc-fd-outside-p ((fd i64) (avoid str) (depth i64)) -> bool (!fs !try)
+  (let* ((st (xac-sc-fstat fd))
+         (bad (or (null st) (fx>= depth 64) (and (fx> (len avoid) 0) (equal (xac-sc-di st) avoid))))
+         (pfd (if bad -1 (fd-openat fd ".." 576 0))) (ps (xac-sc-fstat pfd))
+         (_c (if (fx>= fd 0) (fd-close fd) 0)))
+    (cond ((or bad (null ps)) (progn (if (fx>= pfd 0) (fd-close pfd) 0) nil))
+          ((equal (xac-sc-di ps) (xac-sc-di st)) (progn (fd-close pfd) t))
+          (t (xac-sc-fd-outside-p pfd avoid (fx+ depth 1))))))
+(def- xac-sc-path-outside-p ((path str) (avoid str)) -> bool (!fs !try)
+  (xac-sc-fd-outside-p (fd-open path 576 0) avoid 0))
+
+;; `dev:ino` of the store directory itself (the kernel resolves any symlink, `..` or relative spelling of `sc-dir`), or
+;; "" when the store is absent, is not a directory, or cannot be opened, which `xac-sc-fd-outside-p` handles safely.
+(def- xac-sc-store-di ((sc-dir str)) -> str (!fs !try)
+  (let* ((fd (fd-open sc-dir 512 0)) (st (xac-sc-fstat fd)) (_c (if (fx>= fd 0) (fd-close fd) 0))) (xac-sc-di st)))
+
+;; Canonical absolute spelling of staging base `base`, or nil when `base` is unset, empty, or cannot be canonicalized.
+(def- xac-sc-canon-base ((base any)) -> any (!fs-ro !try)
+  (if (not (stringp base))
+    nil
+    (let ((r (xa-try (lambda () (xac-realpath base)))))
+      (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) nil))))
+
+;; Try one staging base for the `--stdlib-cache-verify-ir` manifest, returning the staging pair or nil. A base that does
+;; not canonicalize, does not open, or sits at or under the store is rejected BEFORE anything is created, so the CLI
+;; never writes a `.alien-build.*` manifest into the store even when `TMPDIR` names it; the staging pair's directory is
+;; then re-checked by inode (the base may have been swapped since), otherwise it is removed and the caller falls through.
+;; Unlike the linker's compiler snapshot, the manifest never executes, so a `noexec` base needs no exec probe here.
+(def- xac-sc-stage-try ((base any) (avoid str) (src str)) -> any (!fs !exec !try)
+  (let* ((canon (xac-sc-canon-base base))
+         (r (if (and canon (xac-sc-path-outside-p canon avoid))
+              (xa-try (lambda () (xac-stage-source-in canon src)))
+              nil))
+         (pair (if (and r (eq (at r 0) 'ok) (car (at r 1))) (cdr (at r 1)) nil)))
+    (if (and pair (xac-sc-path-outside-p (xac-dirname (cdr pair)) avoid))
+      pair
+      (progn (if pair (xac-cleanup-source-stage pair) nil) nil))))
+(def- xac-sc-stage-loop ((bases (list any)) (avoid str) (src str)) -> any (!fs !exec !try)
+  (if (null bases) nil (let ((p (xac-sc-stage-try (car bases) avoid src))) (if p p (xac-sc-stage-loop (cdr bases) avoid src)))))
+
+;; Stage the `alien-link` manifest. A `--stdlib-cache-verify-ir` build must write zero files into the store, so its
+;; manifest tries `TMPDIR`, then `/tmp`, then `HOME`, skipping every base at or under the store inode, exactly as the
+;; linker already chooses its own scratch directory; a read-only store therefore cannot fail CLI staging or mask the
+;; linker's own verdict on that store. Normal builds keep the plain `xac-stage-source` route and pay nothing for this.
+(def- xac-sc-stage-manifest ((opts xac-Opts) (sc-dir str) (src str)) -> (xac-Result any) (!fs !exec !try)
+  (if (null (get opts "stdlib-cache-verify-ir"))
+    (xac-stage-source src)
+    (let ((pair (xac-sc-stage-loop (list (xac-getenv "TMPDIR") "/tmp" (xac-getenv "HOME")) (xac-sc-store-di sc-dir) src)))
+      (if pair (cons t pair) (cons nil "failed to create private temporary directory")))))
+
 ;; Execute opt-in `--stdlib-cache` compilation via `alien-link`: an exit code, `-3` (raw route, nothing to report), or the
 ;; reason string of a typed `stdlib-cache-bypass:` / `stdlib-cache-fallback:` outcome (raw whole-program route).
 (def- xac-do-stdlib-cache-build ((opts xac-Opts) (sc-dir str) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> any (!io !fs !exec !try)
@@ -394,7 +453,7 @@
           (xac-let-ok-with (e (if strict-p (xac-err-opts opts "compile" e 1 t0) -3))
             ((linker (xac-resolve-xao-linker opts self-dir)))
             (xac-let-ok-with (e (if strict-p (xac-err-opts opts "compile" e 1 t0) -3))
-              ((man-stage (xac-stage-source (cat (string-join xpaths "\n") "\n"))))
+              ((man-stage (xac-sc-stage-manifest opts sc-dir (cat (string-join xpaths "\n") "\n"))))
               (let* ((lib-d (or (car (xac-lib-dirs opts)) "lib"))
                      (pr (xa-try (lambda () (sys-readlink "/proc/self"))))
                      (pid (if (and (eq (at pr 0) 'ok) (stringp (at pr 1))) (at pr 1) ""))

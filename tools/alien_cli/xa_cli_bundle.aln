@@ -462,18 +462,23 @@
         (xac-rm-temp-dir tok)))
     nil))
 
-;; Snapshot source in private staging so a later cache replacement or prune cannot change compiler input.
-(def xac-stage-source ((src str)) -> (xac-Result any) (!fs !exec !try)
-  (let ((sf (xac-alloc-staging-file (xac-tmp-base) src)))
+;; Snapshot source in private staging under caller-vetted `base`, preferring a mode-0600 `.alien-build.*` file and
+;; falling back to a mode-0700 directory there, so a vetted base cannot be redirected by $TMPDIR.
+(def xac-stage-source-in ((base str) (src str)) -> (xac-Result any) (!fs !exec !try)
+  (let ((sf (xac-alloc-staging-file base src)))
     (if sf
       (cons t sf)
       (xac-let-ok-with (e (cons nil e))
-        ((dir (xac-mktemp-dir "xa_cli_src")))
+        ((dir (xac-mktemp-dir-in base "xa_cli_src")))
         (let* ((path (xac-path-join dir "source.aln"))
                (r (xa-try (lambda () (bytes-write-file src path 384)))))
           (if (eq (at r 0) 'ok)
             (cons t (cons dir path))
             (progn (xac-rm-temp-dir dir) (cons nil "cannot write temporary source"))))))))
+
+;; Snapshot source in private staging so a later cache replacement or prune cannot change compiler input.
+(def xac-stage-source ((src str)) -> (xac-Result any) (!fs !exec !try)
+  (xac-stage-source-in (xac-tmp-base) src))
 
 ;; Run the native pure macro expander, optionally writing 0-based input-form ordinals to `ords-p` via `-- --opt-notes-ords`.
 (def- xac-macro-run-ex ((runner any) (entry str) (path str) (ords-p any)) -> any !exec
