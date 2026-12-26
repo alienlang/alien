@@ -5,6 +5,7 @@
 ;;; path for token pairs wider than 64 bits.
 
 (import deflate :as z)
+(import deflate_dp :as dp)
 (import deflate_huff :as dh)
 (import result :as res)
 
@@ -403,6 +404,20 @@
     (and (fx= (fxand (i32-vec-ref hw 5) 3) 2) (fx= bits 95)
          (match (z/deflate-decompress wire) ((res/Ok v) (equal v plain)) ((res/Err _) nil)))))
 
+;; Pins the DP encoder on both sides of its 512 KiB switch to 5-byte chains.
+;; The 524,287-byte stream stays on 4-byte chains, while 524,288 bytes and the
+;; longer stream take 5-byte chains with the tagged 4-byte fallback cache.
+;; Exact lengths and Adler-32 values catch a switch-boundary or cache change,
+;; and each stream also round-trips through all three inflate APIs.
+(def- dp-512k-switch-ok? ((cx z/DeflateCtx)) -> bool
+  (let* ((src (gen-text 0 600000 4242 (strbuf-new 602000)))
+         (a (sub src 0 524287)) (b (sub src 0 524288)) (c (sub src 0 600000))
+         (ca (dp/enc-dp-l6-str a "" "")) (cb (dp/enc-dp-l6-str b "" "")) (cc (dp/enc-dp-l6-str c "" "")))
+    (and (fx= (len ca) 26922) (fx= (z/adler32 ca) 4080293406)
+         (fx= (len cb) 26777) (fx= (z/adler32 cb) 591992971)
+         (fx= (len cc) 30621) (fx= (z/adler32 cc) 2262181958)
+         (raw-inf3-ok? ca a cx) (raw-inf3-ok? cb b cx) (raw-inf3-ok? cc c cx))))
+
 ;; Runs all R2 regression and adversarial checks.
 (def- run-all () -> Tally
   (let* ((cx (z/deflate-fixed-ctx))
@@ -442,8 +457,9 @@
          (t16 (check "r2-m1-far-matches-kl10" (far-ok? 10 4 5 cx) t15))
          (hist (sub txt64 0 32768))
          (t17 (check "r2-split-wide-pair-ns-mod-4"
-                     (and (wide-pair-ok? hist 0) (wide-pair-ok? hist 1) (wide-pair-ok? hist 2) (wide-pair-ok? hist 3)) t16)))
-    t17))
+                     (and (wide-pair-ok? hist 0) (wide-pair-ok? hist 1) (wide-pair-ok? hist 2) (wide-pair-ok? hist 3)) t16))
+         (t18 (check "r2-dp-512k-switch-and-4byte-cache" (dp-512k-switch-ok? cx) t17)))
+    t18))
 
 ;; Formats failed check labels into a single space-separated string.
 (def- fmt-fails ((xs (list str)) (acc str)) -> str

@@ -3410,7 +3410,7 @@
     (checks tl
       ("deflate l6 w9b fixtures strictly routed to deflate_dp (96 <= repeat-hits < 1536)"
        (and (w9b-dp-routed? s-32768) (w9b-dp-routed? s-32800) (w9b-dp-routed? s-66k) (w9b-dp-routed? s-131k)))
-      ("deflate l6 w9b scan-chunk-lo! -> scan-chunk-txt! 32 KiB handoff & dist=32768"
+      ("deflate l6 w9b scan-chunk-lo! past the 32 KiB window & dist=32768"
        (and (w9b-dp-direct-ok? s-32730) (w9b-dp-direct-ok? s-32768) (w9b-dp-direct-ok? s-32800)
             (w9b-lvl-rt-ok? s-32730 6) (w9b-lvl-rt-ok? s-32768 6) (w9b-lvl-rt-ok? s-32800 6)
             (w9b-dp-routed? s-d32k) (w9b-dp-direct-ok? s-d32k) (w9b-lvl-rt-ok? s-d32k 6)))
