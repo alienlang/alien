@@ -357,6 +357,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   The touch suite now self-checks the drivers with injected engine faults.
 - **Mobile Media core:** Move every worker lifecycle decision and the public record layouts from `amm_core.c` to Typed Alien-S, and add a test that explores every schedule of submit, startup, trap, drain and shutdown.
 - **Web dev push test in Alien:** An ACR driver relays, frames and checks the AMDV v2 web client session; its JavaScript keeps only the browser stand-ins, and every host call is now compared exactly.
+- Moved the [AlienTouch](touch.md) gesture reducers and resize admission from C to Typed Alien-S.
+  Pinned replay cases compare them with the replaced C on x86-64, AArch64 and Wasm. Web engines grow by at most 0.4% gzipped.
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp_mods/webp*.aln` (VP8/VP8L still + animation) codecs
 - **Touch browser bridge:** Turn admission, output records, buffer planning, lazy memory regions and sticky headers of the Wasm bridge are now Typed Alien-S in `ext/touch/web/am_wasm_exports_s.als`, and the AOT core exports its runtime calls directly instead of through 22 C wrappers. Same exports, no larger engine, and sticky-header lookups run 2.4x to 11x faster.

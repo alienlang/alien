@@ -30,6 +30,20 @@
 #include "am_runtime.h"
 #include <stdatomic.h>
 
+/* Resize admission in lib/touch/am_core_leaf_s.aln and the turn fields it writes; am_codec.c pins AmEvRec. */
+#pragma GCC visibility push(hidden)
+int64_t am_core_s_vp_admit(uint8_t *env_base, int64_t env_len, const uint8_t *v_base, int64_t v_len, const uint8_t *r_base, int64_t r_len, int64_t tree);
+#pragma GCC visibility pop
+#define AM_ENV_AT(f, T, o) (offsetof(AmTurn, f) == offsetof(AmTurn, measure_env_gen) + (o) && \
+                            _Generic(((AmTurn *)0)->f, T: 1, default: 0))
+_Static_assert(sizeof(AmViewport) == 32U && AM_ENV_AT(measure_env_gen, uint32_t, 0U) && AM_ENV_AT(vp.w, int32_t, 4U) &&
+               AM_ENV_AT(vp.h, int32_t, 8U) && AM_ENV_AT(vp.safe_top, int32_t, 12U) && AM_ENV_AT(vp.safe_bot, int32_t, 16U) &&
+               AM_ENV_AT(vp.scale, int32_t, 20U) && AM_ENV_AT(vp.safe_left, int32_t, 24U) &&
+               AM_ENV_AT(vp.safe_right, int32_t, 28U) && AM_ENV_AT(vp.keyboard_bot, int32_t, 32U), "turn environment leaf view");
+_Static_assert(AM_SCALE_Q4_MIN == 16 && AM_SCALE_Q4_MAX == 128 && AM_Q4_COORD_MAX == 0x1FFFFFFF && AM_ROLLOVER_LIMIT == 0xFFFFFF00U &&
+               AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_MEASURE_ENV == -15, "resize leaf constants");
+#undef AM_ENV_AT
+
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__)
 _Static_assert(offsetof(AmExecCtx, arena) == 8U, "AmExecCtx.arena offset changed (sync aot_arm64_stubs.aln)");
 _Static_assert(offsetof(AmExecCtx, spaces) == 16U, "AmExecCtx.spaces offset changed (sync aot_arm64_stubs.aln)");
@@ -573,55 +587,20 @@ int am_turn_view_and_pipeline(AmApp *app, AmVal new_state, bool state_changed,
 
 static bool q4_in_env(int64_t v) { return (uint64_t)v <= (uint64_t)AM_Q4_COORD_MAX; }
 
-static bool vp_rec_bounds_ok(const AmEvRec *r) {
-    return r->arg0 >= AM_SCALE_Q4_MIN && r->arg0 <= AM_SCALE_Q4_MAX &&
-           q4_in_env(r->arg1) && q4_in_env(r->arg2) && q4_in_env(r->arg3) && q4_in_env(r->arg4);
-}
-
-static void vp_commit_base(AmTurn *t, const AmEvRec *r, uint32_t gen) {
-    t->vp.scale = (int32_t)r->arg0;
-    t->vp.w = r->arg1; t->vp.h = r->arg2;
-    t->vp.safe_top = r->arg3; t->vp.safe_bot = r->arg4;
-    t->measure_env_gen = gen;
-    t->fast_scroll_state = 1U;
-}
-
-int am_viewport_admit(AmApp *app, const AmEvRec *r) {
+/* One VIEWPORT record, or the VIEWPORT and INSETS pair of one resize (R15 H-1). */
+static int vp_admit(AmApp *app, const AmEvRec *vp, const AmEvRec *in) {
     AmTurn *t = &app->turn;
-    uint32_t gen = r->aux_seq;
-    if (!vp_rec_bounds_ok(r)) return AM_ERR_INVALID;
-    if (gen < t->measure_env_gen || ((int32_t)r->arg0 != t->vp.scale && gen <= t->measure_env_gen))
-        return AM_ERR_MEASURE_ENV;
-    vp_commit_base(t, r, gen);
-    return AM_OK;
+    int rc = (int)am_core_s_vp_admit((uint8_t *)t + offsetof(AmTurn, measure_env_gen), 4U + sizeof(t->vp), (const uint8_t *)vp, sizeof(*vp),
+                                     (const uint8_t *)in, sizeof(*in), app->has_tree);
+    if (rc == AM_OK) t->fast_scroll_state = 1U;
+    return rc;
 }
 
-/* R15 H-1: validate viewport/insets inside the q4 size envelope. */
+int am_viewport_admit(AmApp *app, const AmEvRec *r) { return vp_admit(app, r, NULL); }
+
 int am_insets_admit(AmApp *app, const AmEvRec *vp_rec, const AmEvRec *in_rec) {
-    AmTurn *t = &app->turn;
-    if (vp_rec == NULL || in_rec == NULL ||
-        vp_rec->kind != AM_EV_VIEWPORT || in_rec->kind != AM_EV_INSETS ||
-        !vp_rec_bounds_ok(vp_rec) ||
-        !q4_in_env(in_rec->arg1) || !q4_in_env(in_rec->arg2) || !q4_in_env(in_rec->arg3)) {
-        return AM_ERR_INVALID;
-    }
-    uint32_t gen = vp_rec->aux_seq;
-    if (gen == 0U || gen >= AM_ROLLOVER_LIMIT) return AM_ERR_MEASURE_ENV;
-    if (in_rec->aux_seq != gen || in_rec->timestamp_ms != vp_rec->timestamp_ms) return AM_ERR_INVALID;
-    if (gen < t->measure_env_gen) return AM_ERR_MEASURE_ENV;
-    if (app->has_tree && gen == t->measure_env_gen) {
-        if ((int32_t)vp_rec->arg0 != t->vp.scale || vp_rec->arg1 != t->vp.w || vp_rec->arg2 != t->vp.h ||
-            vp_rec->arg3 != t->vp.safe_top || vp_rec->arg4 != t->vp.safe_bot ||
-            in_rec->arg1 != t->vp.safe_left || in_rec->arg2 != t->vp.safe_right ||
-            in_rec->arg3 != t->vp.keyboard_bot) {
-            return AM_ERR_MEASURE_ENV;
-        }
-    }
-    vp_commit_base(t, vp_rec, gen);
-    t->vp.safe_left = in_rec->arg1;
-    t->vp.safe_right = in_rec->arg2;
-    t->vp.keyboard_bot = in_rec->arg3;
-    return AM_OK;
+    if (vp_rec == NULL || in_rec == NULL || vp_rec->kind != AM_EV_VIEWPORT || in_rec->kind != AM_EV_INSETS) return AM_ERR_INVALID;
+    return vp_admit(app, vp_rec, in_rec);
 }
 
 static uint32_t effect_cap_bit(uint32_t kind) {
