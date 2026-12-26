@@ -1,0 +1,503 @@
+;;; tests/stdlib/formats/template_w8g_test.aln -- Wave-8G carry-free SWAR, streaming & differential SHA-256 parity suite
+;;; Verifies 256x16 offset + carry-trap checks across HTML, attr, urlencode, safe_url, trim, case-fold, JSON, and
+;;; identifier scanning; exact byte/step budget & error-priority boundaries on EmitFast/fused-prefix/Emit; Wasm32-compact
+;;; O(1)-stack safety; and a 1,448-case Ok + exact Err SHA-256 parity digest pinned to unmodified dd570bae7f3e.
+
+(import text.template :as tpl)
+(import result :as res)
+
+;; Builds a string of len n filled with ASCII byte ch into sb.
+(def- fill-byte ((ch i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill-byte ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+;; Builds pre + byte(b) + suf in one strbuf.
+(def- one-str ((pre str) (b i64) (suf str)) -> str
+  (let* (((s0 !strbuf) (strbuf-new (fx+ (fx+ (len pre) (len suf)) 1)))
+         ((s1 !strbuf) (if (fx= (len pre) 0) s0 (strbuf-push-str! s0 pre)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 b)))
+    (strbuf-to-str (if (fx= (len suf) 0) s2 (strbuf-push-str! s2 suf)))))
+
+;; Builds pre + byte(b0) + byte(b1) + suf in one strbuf.
+(def- pair-str ((pre str) (b0 i64) (b1 i64) (suf str)) -> str
+  (let* (((s0 !strbuf) (strbuf-new (fx+ (fx+ (len pre) (len suf)) 2)))
+         ((s1 !strbuf) (if (fx= (len pre) 0) s0 (strbuf-push-str! s0 pre)))
+         ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 b0) b1)))
+    (strbuf-to-str (if (fx= (len suf) 0) s2 (strbuf-push-str! s2 suf)))))
+
+;; Independent scalar oracle: HTML entity for byte b, or single raw byte.
+(def- oracle-html-byte ((b i64)) -> str
+  (cond
+    ((fx= b 38) "&amp;")
+    ((fx= b 60) "&lt;")
+    ((fx= b 62) "&gt;")
+    ((fx= b 34) "&quot;")
+    ((fx= b 39) "&#39;")
+    (t (bytes-byte b))))
+
+;; Lowercase/uppercase hex byte helper for independent scalar oracles.
+(def- hex-pair ((digits str) (b i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 2))
+         ((s1 !strbuf) (strbuf-push-byte! sb (byte digits (fxshr b 4)))))
+    (strbuf-to-str (strbuf-push-byte! s1 (byte digits (fxand b 15))))))
+
+;; Independent scalar oracle: HTML attribute escape for byte b.
+(def- oracle-attr-byte ((b i64)) -> str
+  (cond
+    ((fx= b 38) "&amp;")
+    ((fx= b 60) "&lt;")
+    ((fx= b 62) "&gt;")
+    ((fx= b 34) "&quot;")
+    ((fx= b 39) "&#39;")
+    ((fx= b 0) "&#xfffd;")
+    ((or (fx<= b 32) (fx= b 47) (fx= b 61) (fx= b 96) (fx= b 127))
+     (cat "&#x" (hex-pair "0123456789abcdef" b) ";"))
+    (t (bytes-byte b))))
+
+;; Independent scalar oracle: RFC 3986 percent-encoding for byte b.
+(def- oracle-urlenc-byte ((b i64)) -> str
+  (if (or (and (fx>= b 65) (fx<= b 90))
+          (and (fx>= b 97) (fx<= b 122))
+          (and (fx>= b 48) (fx<= b 57))
+          (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126))
+    (bytes-byte b)
+    (cat "%" (hex-pair "0123456789ABCDEF" b))))
+
+;; Independent scalar oracle: safe_url byte admissibility (> 32, != 127, != 92).
+(def- oracle-url-byte? ((b i64)) -> bool
+  (and (fx> b 32) (not (fx= b 127)) (not (fx= b 92))))
+
+;; Independent scalar oracle: identifier byte admissibility (0-9, A-Z, a-z, '-', '_', '@', >= 128).
+(def- oracle-ident-byte? ((b i64)) -> bool
+  (or (fx>= b 128)
+      (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 64) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 45) (fx= b 95)))
+
+;; Independent scalar oracle: ASCII whitespace byte (SP, HTAB..CR).
+(def- oracle-ws-byte? ((b i64)) -> bool
+  (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+;; Independent scalar oracle: ASCII upper-case + HTML escape for byte b.
+(def- oracle-up-byte ((b i64)) -> str
+  (oracle-html-byte (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b)))
+
+;; Independent scalar oracle: ASCII lower-case + HTML escape for byte b.
+(def- oracle-lo-byte ((b i64)) -> str
+  (oracle-html-byte (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+
+;; Independent scalar oracle: JSON string escape for valid ASCII byte b (0..127).
+(def- oracle-json-byte ((b i64)) -> str
+  (cond
+    ((fx= b 34) "\\\"")
+    ((fx= b 92) "\\\\")
+    ((fx= b 8) "\\b")
+    ((fx= b 9) "\\t")
+    ((fx= b 10) "\\n")
+    ((fx= b 12) "\\f")
+    ((fx= b 13) "\\r")
+    ((fx< b 32) (cat "\\u00" (hex-pair "0123456789abcdef" b)))
+    (t (bytes-byte b))))
+
+;; Independent scalar oracle check for JSON rendering of ASCII-surrounded byte pair (a, b).
+(def- check-json-pair? ((t-json tpl/Template) (pre str) (a i64) (b i64) (suf str)) -> bool
+  (let ((r (tpl/tpl-render t-json (tpl/TStr (pair-str pre a b suf)))))
+    (cond
+      ((and (fx< a 128) (fx< b 128))
+       (ok-eq? r (cat "\"" pre (oracle-json-byte a) (oracle-json-byte b) suf "\"")))
+      ((and (fx>= a 194) (fx<= a 223) (fx>= b 128) (fx<= b 191))
+       (ok-eq? r (cat "\"" (pair-str pre a b suf) "\"")))
+      (t (match r ((res/Err e) (equal e "template: invalid UTF-8 in JSON value")) ((res/Ok _) nil))))))
+
+;; Unwrap compiled Template for test fixtures.
+(def- must-compile ((src str)) -> tpl/Template
+  (match (tpl/tpl-compile src) ((res/Ok t0) t0) ((res/Err e) (error e))))
+
+;; Checks exact Result str str output equality.
+(def- ok-eq? ((r (res/Result str str)) (want str)) -> bool
+  (match r ((res/Ok s) (equal s want)) ((res/Err _) nil)))
+
+;; Verifies all 256 byte values at offsets 0..15 across HTML, attr, urlencode, and safe_url against scalar oracles.
+(def- check-byte-offsets ((b i64) (off i64) (t-html tpl/Template) (t-attr tpl/Template)
+                          (t-uenc tpl/Template) (t-surl tpl/Template) (fails i64)) -> i64
+  (cond
+    ((fx>= b 256) fails)
+    ((fx>= off 16) (check-byte-offsets (fx+ b 1) 0 t-html t-attr t-uenc t-surl fails))
+    (t (let* ((pre (fill-byte 97 off (strbuf-new off)))
+              (suf (fill-byte 122 (fx- 15 off) (strbuf-new (fx- 15 off))))
+              (inp (one-str pre b suf))
+              (v (tpl/TStr inp))
+              (ok1 (ok-eq? (tpl/tpl-render t-html v) (cat pre (oracle-html-byte b) suf)))
+              (ok2 (ok-eq? (tpl/tpl-render t-attr v) (cat pre (oracle-attr-byte b) suf)))
+              (ok3 (ok-eq? (tpl/tpl-render t-uenc v) (cat pre (oracle-urlenc-byte b) suf)))
+              (u-inp (cat "/p/" inp))
+              (r4 (tpl/tpl-render t-surl (tpl/TStr u-inp)))
+              (ok4 (if (oracle-url-byte? b)
+                     (ok-eq? r4 (cat "/p/" pre (oracle-html-byte b) suf))
+                     (match r4 ((res/Err e) (equal e "template: unsafe URL")) ((res/Ok _) nil))))
+              (ok (and ok1 ok2 ok3 ok4)))
+         (check-byte-offsets b (fx+ off 1) t-html t-attr t-uenc t-surl (if ok fails (fx+ fails 1)))))))
+
+;; Verifies all 256 byte values at offsets 0..15 in identifier compilation (via partial name) and whitespace trim.
+(def- check-ident-and-trim ((b i64) (off i64) (t-trim tpl/Template) (fails i64)) -> i64
+  (cond
+    ((fx>= b 256) fails)
+    ((fx>= off 16) (check-ident-and-trim (fx+ b 1) 0 t-trim fails))
+    (t (let* ((pre (fill-byte 97 off (strbuf-new off)))
+              (suf (fill-byte 98 (fx- 15 off) (strbuf-new (fx- 15 off))))
+              (id-s (cat "x" (one-str pre b suf) "y"))
+              (c-ok (res/ok-p (tpl/tpl-compile (cat "{{> " id-s " }}"))))
+              (want-id (and (oracle-ident-byte? b) (not (fx= b 125))))
+              (ok-id (if want-id c-ok (not c-ok)))
+              (ws-pre (fill-byte 32 off (strbuf-new off)))
+              (ws-suf (fill-byte 9 (fx- 15 off) (strbuf-new (fx- 15 off))))
+              (tr-s (one-str ws-pre b ws-suf))
+              (want-tr (if (oracle-ws-byte? b) "" (oracle-html-byte b)))
+              (ok-tr (ok-eq? (tpl/tpl-render t-trim (tpl/TStr tr-s)) want-tr)))
+         (check-ident-and-trim b (fx+ off 1) t-trim (if (and ok-id ok-tr) fails (fx+ fails 1)))))))
+
+;; Verifies adjacent carry-trap pairs (0x00, 0x1F, 0x20, 0x7E, 0x7F, 0x80, 0xBF, 0xC2, 0xE2, 0xFF) beside every special byte.
+(def- check-carry-traps ((t-html tpl/Template) (t-attr tpl/Template) (t-uenc tpl/Template)
+                         (t-up tpl/Template) (t-lo tpl/Template) (t-json tpl/Template)) -> i64
+  (let* ((hi-bytes (list 0 1 9 10 13 31 32 34 38 39 45 46 47 48 57 60 61 62 64 65 90 92 95 96 97 122 126 127 128 160 191 194 224 239 240 255))
+         (sp-bytes (list 0 32 34 38 39 47 60 61 62 92 96 127 128 255)))
+    (check-carry-outer hi-bytes sp-bytes t-html t-attr t-uenc t-up t-lo t-json 0)))
+
+;; Outer loop over trap bytes for carry-trap cross-word verification.
+(def- check-carry-outer ((as (list i64)) (bs (list i64)) (t-html tpl/Template) (t-attr tpl/Template)
+                         (t-uenc tpl/Template) (t-up tpl/Template) (t-lo tpl/Template)
+                         (t-json tpl/Template) (fails i64)) -> i64
+  (if (null as) fails
+    (check-carry-outer (cdr as) bs t-html t-attr t-uenc t-up t-lo t-json
+      (check-carry-inner (car as) bs t-html t-attr t-uenc t-up t-lo t-json fails))))
+
+;; Inner loop checking (a, b) at cross-word offset 7..8 and intra-word offset 3..4 across HTML, attr, urlencode, upper, lower, and JSON.
+(def- check-carry-inner ((a i64) (bs (list i64)) (t-html tpl/Template) (t-attr tpl/Template)
+                         (t-uenc tpl/Template) (t-up tpl/Template) (t-lo tpl/Template)
+                         (t-json tpl/Template) (fails i64)) -> i64
+  (if (null bs) fails
+    (let* ((b (car bs))
+           (s1 (pair-str "0123456" a b "789AbCd"))
+           (s2 (pair-str "Abc" a b "DeF0123456"))
+           (wh1 (cat "0123456" (oracle-html-byte a) (oracle-html-byte b) "789AbCd"))
+           (wh2 (cat "Abc" (oracle-html-byte a) (oracle-html-byte b) "DeF0123456"))
+           (wa1 (cat "0123456" (oracle-attr-byte a) (oracle-attr-byte b) "789AbCd"))
+           (wa2 (cat "Abc" (oracle-attr-byte a) (oracle-attr-byte b) "DeF0123456"))
+           (wu1 (cat "0123456" (oracle-urlenc-byte a) (oracle-urlenc-byte b) "789AbCd"))
+           (wu2 (cat "Abc" (oracle-urlenc-byte a) (oracle-urlenc-byte b) "DeF0123456"))
+           (wup1 (cat "0123456" (oracle-up-byte a) (oracle-up-byte b) "789ABCD"))
+           (wup2 (cat "ABC" (oracle-up-byte a) (oracle-up-byte b) "DEF0123456"))
+           (wlo1 (cat "0123456" (oracle-lo-byte a) (oracle-lo-byte b) "789abcd"))
+           (wlo2 (cat "abc" (oracle-lo-byte a) (oracle-lo-byte b) "def0123456"))
+           (ok (and (ok-eq? (tpl/tpl-render t-html (tpl/TStr s1)) wh1)
+                    (ok-eq? (tpl/tpl-render t-html (tpl/TStr s2)) wh2)
+                    (ok-eq? (tpl/tpl-render t-attr (tpl/TStr s1)) wa1)
+                    (ok-eq? (tpl/tpl-render t-attr (tpl/TStr s2)) wa2)
+                    (ok-eq? (tpl/tpl-render t-uenc (tpl/TStr s1)) wu1)
+                    (ok-eq? (tpl/tpl-render t-uenc (tpl/TStr s2)) wu2)
+                    (ok-eq? (tpl/tpl-render t-up (tpl/TStr s1)) wup1)
+                    (ok-eq? (tpl/tpl-render t-up (tpl/TStr s2)) wup2)
+                    (ok-eq? (tpl/tpl-render t-lo (tpl/TStr s1)) wlo1)
+                    (ok-eq? (tpl/tpl-render t-lo (tpl/TStr s2)) wlo2)
+                    (check-json-pair? t-json "0123456" a b "789AbCd")
+                    (check-json-pair? t-json "Abc" a b "DeF0123456"))))
+      (check-carry-inner a (cdr bs) t-html t-attr t-uenc t-up t-lo t-json (if ok fails (fx+ fails 1))))))
+
+;; Builds tight TplOpts helper for budget boundary checks.
+(def- mk-opts ((b i64) (s i64)) -> tpl/TplOpts
+  (res/result-unwrap-or (tpl/tpl-opts 65536 b 64 s 16 nil) (tpl/tpl-default-opts)))
+
+;; Compiles and renders with explicit (max-bytes, max-steps) options.
+(def- run-budget ((src str) (v tpl/TplVal) (b i64) (s i64)) -> (res/Result str str)
+  (match (tpl/tpl-compile-opts src (mk-opts b s))
+    ((res/Err e) (res/Err e))
+    ((res/Ok t0) (tpl/tpl-render t0 v))))
+
+;; Verifies exact-fit, 1-byte-short, 1-step-short, error-priority, and udec-len boundary cases.
+(def- check-budgets-and-ints? () -> bool
+  (let* ((s-html "a<b&c>d\"e'f")
+         (exp-html "a&lt;b&amp;c&gt;d&quot;e&#39;f")
+         (hlen (len exp-html))
+         (s-attr "a b/c=d`e")
+         (exp-attr "a&#x20;b&#x2f;c&#x3d;d&#x60;e")
+         (alen (len exp-attr))
+         (s-json "hello\n\"world\"\\ok")
+         (exp-json "\"hello\\n\\\"world\\\"\\\\ok\"")
+         (jlen (len exp-json))
+         (u2 (cat (bytes-byte 195) (bytes-byte 169)))
+         (u3 (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+         (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (u-mix (cat "0123456" u2 "<" u3 "&" u4 "\"" u2 "'" u3 ">" u4))
+         (u-want (cat "0123456" u2 "&lt;" u3 "&amp;" u4 "&quot;" u2 "&#39;" u3 "&gt;" u4))
+         (i-min -1152921504606846976)
+         (i-max 1152921504606846975))
+    (and
+      (ok-eq? (run-budget "{{.}}" (tpl/TStr s-html) hlen 100) exp-html)
+      (match (run-budget "{{.}}" (tpl/TStr s-html) (fx- hlen 1) 100)
+        ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (ok-eq? (run-budget "{{.|attr}}" (tpl/TStr s-attr) alen 100) exp-attr)
+      (match (run-budget "{{.|attr}}" (tpl/TStr s-attr) (fx- alen 1) 100)
+        ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (ok-eq? (run-budget "{{{.|json}}}" (tpl/TStr s-json) jlen 100) exp-json)
+      (match (run-budget "{{{.|json}}}" (tpl/TStr s-json) (fx- jlen 1) 100)
+        ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (ok-eq? (tpl/tpl-render-str "{{.}}" (tpl/TStr u-mix)) u-want)
+      (ok-eq? (tpl/tpl-render-str "{{.|attr}}" (tpl/TStr (cat u2 u3 u4 "=" u2)))
+        (cat u2 u3 u4 "&#x3d;" u2))
+      (ok-eq? (tpl/tpl-render-str "{{{.|json}}}" (tpl/TStr (cat u2 "\n" u3 "\"" u4)))
+        (cat "\"" u2 "\\n" u3 "\\\"" u4 "\""))
+      (ok-eq? (tpl/tpl-render-str "{{.}}" (tpl/TInt 0)) "0")
+      (ok-eq? (tpl/tpl-render-str "{{.}}" (tpl/TInt 999999999)) "999999999")
+      (ok-eq? (tpl/tpl-render-str "{{.}}" (tpl/TInt 1000000000)) "1000000000")
+      (ok-eq? (tpl/tpl-render-str "{{.}}" (tpl/TInt i-max)) "1152921504606846975")
+      (ok-eq? (tpl/tpl-render-str "{{.}}" (tpl/TInt i-min)) "-1152921504606846976")
+      (ok-eq? (run-budget "{{.}}" (tpl/TInt i-min) 20 10) "-1152921504606846976")
+      (match (run-budget "{{.}}" (tpl/TInt i-min) 19 10)
+        ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (check-r2-precedence?))))
+
+;; Verifies R2 fixes: JSON pre-alloc step check, safe_url error precedence, EmitFast urlencode, and dotted Emit span-filters.
+(def- check-r2-precedence? () -> bool
+  (let* ((big-j (cat "\"" (fill-byte 97 256 (strbuf-new 256))))
+         (bad-u (tpl/TMap (map "a" (tpl/TStr "javascript:alert(1)"))))
+         (u-m (tpl/TMap (map "a" (tpl/TStr "a b&c"))))
+         (at-m (tpl/TMap (map "a" (tpl/TStr "a b=c"))))
+         (dot-m (tpl/TMap (map "u" (tpl/TMap (map "a" (tpl/TStr "  Hello <World>  ")
+                                                   "c" (tpl/TStr "https://x.test/p?k=1&v=2")))))))
+    (and
+      (match (run-budget "{{{.|json}}}" (tpl/TStr big-j) 1000 14)
+        ((res/Err e) (equal e "template: render step budget exceeded")) ((res/Ok _) nil))
+      (match (run-budget "{{a|safe_url}}" bad-u 4 3)
+        ((res/Err e) (equal e "template: render step budget exceeded")) ((res/Ok _) nil))
+      (match (run-budget "{{a|safe_url}}" bad-u 4 4)
+        ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (match (run-budget "{{a|safe_url}}" bad-u 32 4)
+        ((res/Err e) (equal e "template: unsafe URL")) ((res/Ok _) nil))
+      (match (run-budget "{{a|safe_url|attr}}" bad-u 4 4)
+        ((res/Err e) (equal e "template: render step budget exceeded")) ((res/Ok _) nil))
+      (match (run-budget "{{a|safe_url|attr}}" bad-u 4 5)
+        ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (match (run-budget "{{a|safe_url|attr}}" bad-u 32 5)
+        ((res/Err e) (equal e "template: unsafe URL")) ((res/Ok _) nil))
+      (ok-eq? (run-budget "{{a|urlencode}}" u-m 9 7) "a%20b%26c")
+      (match (run-budget "{{a|urlencode}}" u-m 8 7)
+        ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (match (run-budget "{{a|urlencode}}" u-m 9 6)
+        ((res/Err e) (equal e "template: render step budget exceeded")) ((res/Ok _) nil))
+      (ok-eq? (run-budget "prefix{{a|urlencode}}" u-m 15 8) "prefixa%20b%26c")
+      (match (run-budget "prefix{{a|urlencode}}" u-m 14 8)
+        ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (match (run-budget "prefix{{a|urlencode}}" u-m 15 7)
+        ((res/Err e) (equal e "template: render step budget exceeded")) ((res/Ok _) nil))
+      (ok-eq? (run-budget "{{a|attr}}" at-m 15 6) "a&#x20;b&#x3d;c")
+      (match (run-budget "{{a|attr}}" at-m 14 6)
+        ((res/Err e) (equal e "template: output byte budget exceeded")) ((res/Ok _) nil))
+      (match (run-budget "{{a|attr}}" at-m 15 5)
+        ((res/Err e) (equal e "template: render step budget exceeded")) ((res/Ok _) nil))
+      (ok-eq? (run-budget "{{u.a|trim|upper}}" dot-m 64 100) "HELLO &lt;WORLD&gt;")
+      (ok-eq? (run-budget "{{u.c|safe_url|attr}}" dot-m 64 100) "https:&#x2f;&#x2f;x.test&#x2f;p?k&#x3d;1&amp;v&#x3d;2")
+      (ok-eq? (run-budget "{{.|truncate:16|upper}}" (tpl/TStr "hello world 12345678") 64 100) "HELLO WORLD 1234"))))
+
+;; Appends tagged Ok/Err outcome of rendering one case into sb for SHA-256 digesting.
+(def- rec-res ((tag str) (r (res/Result str str)) (sb !strbuf)) -> !strbuf
+  (let (((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb tag) ":")))
+    (match r
+      ((res/Ok v) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! s1 "OK:") v) 10))
+      ((res/Err e) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! s1 "ERR:") e) 10)))))
+
+;; Records 1,024 single-byte differential cases (256 bytes x 4 filters: html, attr, urlencode, safe_url).
+(def- run-byte-diff ((b i64) (t-html tpl/Template) (t-attr tpl/Template)
+                     (t-uenc tpl/Template) (t-surl tpl/Template) (sb !strbuf)) -> !strbuf
+  (if (fx>= b 256)
+    sb
+    (let* ((s (one-str "0123456" b "789abcd"))
+           (v (tpl/TStr s))
+           ((s1 !strbuf) (rec-res "H" (tpl/tpl-render t-html v) sb))
+           ((s2 !strbuf) (rec-res "A" (tpl/tpl-render t-attr v) s1))
+           ((s3 !strbuf) (rec-res "U" (tpl/tpl-render t-uenc v) s2))
+           ((s4 !strbuf) (rec-res "S" (tpl/tpl-render t-surl (tpl/TStr (cat "https://x.test/" s))) s3)))
+      (run-byte-diff (fx+ b 1) t-html t-attr t-uenc t-surl s4))))
+
+;; Records a list of (tag, template, data, max-bytes, max-steps) differential cases into sb.
+(def- run-edge-list ((xs (list (tuple str str tpl/TplVal i64 i64))) (sb !strbuf)) -> !strbuf
+  (if (null xs)
+    sb
+    (let* ((c (car xs))
+           (r (run-budget (at c 1) (at c 2) (at c 3) (at c 4))))
+      (run-edge-list (cdr xs) (rec-res (at c 0) r sb)))))
+
+;; Records 424 structured edge cases (budgets, error priority, UTF-8, filters, JSON, EmitFast/prefix, dotted Emit).
+(def- run-edge-diff ((sb !strbuf)) -> !strbuf
+  (let* ((u2 (cat (bytes-byte 195) (bytes-byte 169)))
+         (u3 (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+         (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (bad-u (cat "abcdef01" (bytes-byte 192) "x"))
+         (m1 (tpl/TMap (map "a" (tpl/TStr "  Hello <World> & 'Friends' \"All\"  ")
+                            "b" (tpl/TStr "a /`=\t\n\"'&<>")
+                            "c" (tpl/TStr (cat "https://example.test/a/" u2 "?x=1&y=2"))
+                            "d" (tpl/TStr "javascript:alert(1)")
+                            "n" (tpl/TInt -123456789012345)
+                            "xs" (tpl/TList (list (tpl/TMap (map "k" (tpl/TStr "one<1>")))
+                                                  (tpl/TMap (map "k" (tpl/TStr "two&2"))))))))
+         (cases
+           (list
+             (vec "E01" "{{a}}" m1 4096 1000)
+             (vec "E02" "{{a | trim | upper}}" m1 4096 1000)
+             (vec "E03" "{{a | trim | lower}}" m1 4096 1000)
+             (vec "E04" "{{a | attr}}" m1 4096 1000)
+             (vec "E05" "{{b | attr}}" m1 4096 1000)
+             (vec "E06" "{{b | attr | html}}" m1 4096 1000)
+             (vec "E07" "{{b | urlencode}}" m1 4096 1000)
+             (vec "E08" "{{c | safe_url}}" m1 4096 1000)
+             (vec "E09" "{{c | safe_url | attr}}" m1 4096 1000)
+             (vec "E10" "{{d | safe_url}}" m1 4096 1000)
+             (vec "E11" "{{{m | default:fallback}}}" m1 4096 1000)
+             (vec "E12" "{{#xs}}[{{k}}|{{k|attr}}|{{k|urlencode}}]{{/xs}}" m1 4096 1000)
+             (vec "E13" "{{{a | json}}}" m1 4096 1000)
+             (vec "E14" "{{{b | json}}}" m1 4096 1000)
+             (vec "E15" "{{{xs | json}}}" m1 4096 1000)
+             (vec "E16" "{{xs | json}}" m1 4096 1000)
+             (vec "E17" "{{n}}" m1 4096 1000)
+             (vec "E18" "{{{.|json}}}" (tpl/TStr bad-u) 4096 1000)
+             (vec "E19" "{{{.|json}}}" (tpl/TStr (cat "0123456789" u2 u3 u4 "\n\t\"\\")) 4096 1000)
+             (vec "E20" "{{.}}" (tpl/TStr "&&&&&") 25 100)
+             (vec "E21" "{{.}}" (tpl/TStr "&&&&&") 24 100)
+             (vec "E22" "{{.}}" (tpl/TStr "&&&&&") 25 8)
+             (vec "E23" "{{.}}" (tpl/TStr "&&&&&") 25 7)
+             (vec "E24" "{{.}}" (tpl/TStr "&&&&&") 10 5)
+             (vec "E25" "{{.|attr}}" (tpl/TStr "a b=c") 17 100)
+             (vec "E26" "{{.|attr}}" (tpl/TStr "a b=c") 16 100)
+             (vec "E27" "{{.|attr}}" (tpl/TStr "a b=c") 17 6)
+             (vec "E28" "{{.|attr}}" (tpl/TStr "a b=c") 17 5)
+             (vec "E29" "{{.|attr}}" (tpl/TStr "a b=c") 6 5)
+             (vec "E30" "{{.|urlencode}}" (tpl/TStr "a b&c") 9 100)
+             (vec "E31" "{{.|urlencode}}" (tpl/TStr "a b&c") 8 100)
+             (vec "E32" "{{.|urlencode}}" (tpl/TStr "a b&c") 9 6)
+             (vec "E33" "{{.|urlencode}}" (tpl/TStr "a b&c") 9 5)
+             (vec "E34" "{{{.|json}}}" (tpl/TStr "a\nb\"c") 9 100)
+             (vec "E35" "{{{.|json}}}" (tpl/TStr "a\nb\"c") 8 100)
+             (vec "E36" "{{{.|json}}}" (tpl/TStr "a\nb\"c") 9 7)
+             (vec "E37" "{{{.|json}}}" (tpl/TStr "a\nb\"c") 9 6)
+             (vec "E38" "{{{.|json}}}" (tpl/TStr "a\nb\"c") 4 5)
+             (vec "E39" "  \t\r\n{{~ a | trim ~}}  \t\r\n" m1 4096 1000)
+             (vec "E40" "{{a | upper | attr}}" m1 4096 1000)
+             (vec "E41" "{{a | lower | urlencode}}" m1 4096 1000)
+             (vec "E42" "{{a | trim | truncate:16 | upper}}" m1 4096 1000)
+             (vec "E43" "{{missing | default:   hi<&>   | trim | upper}}" m1 4096 1000)
+             (vec "E44" "{{missing | default:   hi<&>   | trim | attr}}" m1 4096 1000)
+             (vec "E45" "{{.}}" (tpl/TStr (cat "0123456789abcdef" u2 u3 u4)) 4096 1000)
+             (vec "E46" "{{.|attr}}" (tpl/TStr (cat "0123456789abcdef" u2 u3 u4)) 4096 1000)
+             (vec "E47" "{{.|urlencode}}" (tpl/TStr "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-._~") 4096 1000)
+             (vec "E48" "{{.|safe_url}}" (tpl/TStr (cat "https://example.test/" u2 "/" u3 "/" u4 "?a=1&b=2")) 4096 1000)
+             (vec "E49" "{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 9 100)
+             (vec "E50" "{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 8 100)
+             (vec "E51" "{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 9 7)
+             (vec "E52" "{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 9 6)
+             (vec "E53" "{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 15 6)
+             (vec "E54" "{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 15 7)
+             (vec "E55" "prefix{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 15 100)
+             (vec "E56" "prefix{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 14 100)
+             (vec "E57" "prefix{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 15 8)
+             (vec "E58" "prefix{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 15 7)
+             (vec "E59" "prefix{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b&c"))) 5 100)
+             (vec "E60" "{{a|attr}}" (tpl/TMap (map "a" (tpl/TStr "a b=c"))) 15 100)
+             (vec "E61" "{{a|attr}}" (tpl/TMap (map "a" (tpl/TStr "a b=c"))) 14 100)
+             (vec "E62" "{{a|attr}}" (tpl/TMap (map "a" (tpl/TStr "a b=c"))) 15 6)
+             (vec "E63" "{{a|attr}}" (tpl/TMap (map "a" (tpl/TStr "a b=c"))) 15 5)
+             (vec "E64" "prefix{{a|attr}}" (tpl/TMap (map "a" (tpl/TStr "a b=c"))) 21 7)
+             (vec "E65" "prefix{{a|attr}}" (tpl/TMap (map "a" (tpl/TStr "a b=c"))) 20 7)
+             (vec "E66" "prefix{{a|attr}}" (tpl/TMap (map "a" (tpl/TStr "a b=c"))) 21 6)
+             (vec "E67" "{{a|safe_url}}" (tpl/TMap (map "a" (tpl/TStr "javascript:alert(1)"))) 4 3)
+             (vec "E68" "{{a|safe_url}}" (tpl/TMap (map "a" (tpl/TStr "javascript:alert(1)"))) 4 4)
+             (vec "E69" "{{a|safe_url}}" (tpl/TMap (map "a" (tpl/TStr "javascript:alert(1)"))) 32 4)
+             (vec "E70" "{{a|safe_url|attr}}" (tpl/TMap (map "a" (tpl/TStr "javascript:alert(1)"))) 4 4)
+             (vec "E71" "{{a|safe_url|attr}}" (tpl/TMap (map "a" (tpl/TStr "javascript:alert(1)"))) 4 5)
+             (vec "E72" "{{a|safe_url|attr}}" (tpl/TMap (map "a" (tpl/TStr "javascript:alert(1)"))) 32 5)
+             (vec "E73" "prefix{{a|safe_url}}" (tpl/TMap (map "a" (tpl/TStr "https://x.test/a&b"))) 28 10)
+             (vec "E74" "prefix{{a|safe_url}}" (tpl/TMap (map "a" (tpl/TStr "https://x.test/a&b"))) 27 10)
+             (vec "E75" "prefix{{a|safe_url}}" (tpl/TMap (map "a" (tpl/TStr "https://x.test/a&b"))) 28 6)
+             (vec "E76" "{{a|safe_url|attr}}" (tpl/TMap (map "a" (tpl/TStr "https://x.test/a=1&b=2"))) 64 100)
+             (vec "E77" "{{a|safe_url|attr}}" (tpl/TMap (map "a" (tpl/TStr "https://x.test/a=1&b=2"))) 20 100)
+             (vec "E78" "{{a|safe_url|attr}}" (tpl/TMap (map "a" (tpl/TStr "https://x.test/a=1&b=2"))) 64 7)
+             (vec "E79" "{{u.a|trim|upper}}" (tpl/TMap (map "u" m1)) 4096 1000)
+             (vec "E80" "{{u.a|trim|upper}}" (tpl/TMap (map "u" m1)) 40 100)
+             (vec "E81" "{{u.a|trim|upper}}" (tpl/TMap (map "u" m1)) 50 15)
+             (vec "E82" "{{u.c|safe_url|attr}}" (tpl/TMap (map "u" m1)) 4096 1000)
+             (vec "E83" "{{u.d|safe_url}}" (tpl/TMap (map "u" m1)) 4 4)
+             (vec "E84" "{{u.d|safe_url}}" (tpl/TMap (map "u" m1)) 4 5)
+             (vec "E85" "{{u.d|safe_url}}" (tpl/TMap (map "u" m1)) 32 5)
+             (vec "E86" "{{.|truncate:16|upper}}" (tpl/TStr "  hello <world> & friends  ") 64 100)
+             (vec "E87" "{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b c d e f g h i j k l m n o p q r s t u v w x"))) 128 31)
+             (vec "E88" "{{a|urlencode}}" (tpl/TMap (map "a" (tpl/TStr "a b c d e f g h i j k l m n o p q r s t u v w x"))) 128 30)))
+         ((s1 !strbuf) (run-edge-list cases sb))
+         ((s2 !strbuf) (run-budget-grid 0 s1)))
+    (run-fast-grid 0 s2)))
+
+;; Exercises a 192-point (bytes x steps) matrix over EmitFast urlencode/prefix/attr/safe_url/safe_url|attr and dotted Emit.
+(def- run-fast-grid ((idx i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= idx 192)
+    sb
+    (let* ((mode (fx/ idx 32))
+           (rem (fxmod idx 32))
+           (bi (fx/ rem 8))
+           (si (fxmod rem 8))
+           (b (fx+ 5 (fx* bi 6)))
+           (st (fx+ 3 si))
+           (src (cond ((fx= mode 0) "{{a|urlencode}}") ((fx= mode 1) "prefix{{a|urlencode}}")
+                      ((fx= mode 2) "{{a|attr}}") ((fx= mode 3) "{{a|safe_url}}")
+                      ((fx= mode 4) "{{a|safe_url|attr}}") (t "{{u.a|trim|upper}}")))
+           (val (cond ((fx= mode 3) (tpl/TMap (map "a" (tpl/TStr "javascript:alert(1)"))))
+                      ((fx= mode 4) (tpl/TMap (map "a" (tpl/TStr "https://x.test/a=1&b=2"))))
+                      ((fx= mode 5) (tpl/TMap (map "u" (tpl/TMap (map "a" (tpl/TStr "  hi<1>&2  "))))))
+                      (t (tpl/TMap (map "a" (tpl/TStr "a b&c=d"))))))
+           (r (run-budget src val b st)))
+      (run-fast-grid (fx+ idx 1) (rec-res "F" r sb)))))
+
+;; Exercises a 144-point (bytes x steps) matrix over HTML, attr, and JSON escaping to pin exact error priority.
+(def- run-budget-grid ((idx i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= idx 144)
+    sb
+    (let* ((mode (fx/ idx 48))
+           (rem (fxmod idx 48))
+           (bi (fx/ rem 6))
+           (si (fxmod rem 6))
+           (b (fx+ 4 (fx* bi 4)))
+           (st (fx+ 3 si))
+           (src (cond ((fx= mode 0) "{{.}}") ((fx= mode 1) "{{.|attr}}") (t "{{{.|json}}}")))
+           (val (tpl/TStr (cond ((fx= mode 0) "0123<456&789>") ((fx= mode 1) "0123 456=789/") (t "0123\n456\"789\\"))))
+           (r (run-budget src val b st)))
+      (run-budget-grid (fx+ idx 1) (rec-res "G" r sb)))))
+
+;; Lowercase hex encoding of raw bytes s[i..n) into sb.
+(def- to-hex ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (to-hex s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Runs 256x16 SWAR offset/ident/trim checks, carry-trap checks, budget checks, and 1,448-case SHA-256 parity digest.
+(def main () -> str
+  (let* ((t-html (must-compile "{{.}}"))
+         (t-attr (must-compile "{{.|attr}}"))
+         (t-uenc (must-compile "{{.|urlencode}}"))
+         (t-surl (must-compile "{{.|safe_url}}"))
+         (t-trim (must-compile "{{.|trim}}"))
+         (t-up (must-compile "{{.|upper}}"))
+         (t-lo (must-compile "{{.|lower}}"))
+         (t-json (must-compile "{{{.|json}}}"))
+         (f-off (check-byte-offsets 0 0 t-html t-attr t-uenc t-surl 0))
+         (f-id (check-ident-and-trim 0 0 t-trim 0))
+         (f-ct (check-carry-traps t-html t-attr t-uenc t-up t-lo t-json)))
+    (cond
+      ((fx> f-off 0) (cat "FAIL: 256x16 offset mismatches=" (str f-off)))
+      ((fx> f-id 0) (cat "FAIL: 256x16 ident/trim mismatches=" (str f-id)))
+      ((fx> f-ct 0) (cat "FAIL: carry-trap mismatches=" (str f-ct)))
+      ((not (check-budgets-and-ints?)) "FAIL: budget or integer boundary check failed")
+      (t (let* (((s0 !strbuf) (strbuf-new 262144))
+                ((s1 !strbuf) (run-byte-diff 0 t-html t-attr t-uenc t-surl s0))
+                ((s2 !strbuf) (run-edge-diff s1))
+                (raw (sha256 (strbuf-to-str s2)))
+                (dig (to-hex raw 0 (len raw) (strbuf-new 64)))
+                (want "ecec7cd3711d3f5fc362472a164b64337ddc8c08f58b8dc2281aac0228b9558b"))
+           (if (equal dig want)
+             "ALL_TESTS_PASSED"
+             (cat "FAIL: parity digest mismatch got=" dig " want=" want)))))))
