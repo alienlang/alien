@@ -1269,6 +1269,15 @@
          (not (xa-be-a64-ev-fused-next-p afn-f hs2 bd-f (vec 2 0 nil) "x19" v-ldp (nth 0 hs2)))
          (fx= (xa-be-a64-ev-anchor v-ldp (nth 1 hs2) hs2 "x19" afn-f bd-f) -1))))
 
+;; Dump evidence `(ev 1 (csp-v1 ...))` then AArch64 MIR list of the first function of AIR-L module text `air-src`, compiled
+;; as written (no AIR-L passes), for def anchor tests (tests/compiler/codegen/a64_ccsw_fused_anchor_irv_test.aln).
+(def xa-be-a64-air-ev-str (air-src)
+  (let* ((pr (xa-air-parse-str air-src))
+         (fs (if (car pr) (xa-air-mod-funcs (cdr pr)) (error (cat "air parse: " (str (cdr pr))))))
+         (cr (xa-be-a64-compile-fn-ev (car fs) (xa-a64a-map (xa-air-fn-name (car fs)) (list "ev_fn" nil 0)) (map) (xa-cmod-new)
+               (xa-air-ra-target-a64) nil nil)))
+    (if (xa-air-err-p cr) (error (str (cdr cr))) (cat (nth 3 (cdr cr)) (str (nth 0 (cdr cr)))))))
+
 ;; Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
 ;; initially holds the location itself as a unique token.
 (def xa-be-a64-pcmix-seed (loc regs mem fr)

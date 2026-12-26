@@ -951,16 +951,32 @@
               '(b ".Ltm") '(lbl ".Lok") '(movz 0 12096 0) '(movk 0 341 1) '(movz 1 7 0)
               '(lbl ".Ltm") '(movz 16 2 0) '(str-x 16 28 216) '(ldr-x 16 29 0) '(str-x 16 28 224)
               '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
-    (list 'xa-air-a64-mir-dump "a64-test" nil nil
-      (list (list caller 0 32 t
-              (list (list 'lbl caller) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(str-x 31 28 224)
-                (list 'bl callee) '(ldp-off 17 16 28 27) '(cmp-r 16 29) '(movz 16 7 0)
-                '(ccmp-i 17 1 4 "eq") '(csel 1 1 16 "gt") '(movz 16 12096 0) '(movk 16 341 1)
-                '(cmp-r 0 16) '(bcond "ne" ".Lskip") '(mov-rr 0 1) (list 'bl sink)
-                '(lbl ".Lskip") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
-            (list callee cal-ngc 32 t cal-ins)
-            (list hlp 0 32 t (list (list 'lbl hlp) '(adr-lbl-add 0 "xstr_7" 2) '(ret)))
-            (list sink 0 32 t (list (list 'lbl sink) '(movz 5 7 0) '(stur-x 5 0 -2) '(movz 0 7 0) '(ret)))))))
+    (xav-a64t-k48-mod caller callee hlp sink cal-ngc cal-ins)))
+
+;; 4-function dump of xav-a64t-k48-dump around callee body `cal-ins` (`x0` = `:ok`/`:err` discriminant, `x1` = value):
+;; `caller` passes `x1` to the store-through-parameter `sink` only on the `x0 == :ok` edge.
+(def- xav-a64t-k48-mod ((caller str) (callee str) (hlp str) (sink str) (cal-ngc i64) (cal-ins list)) -> list
+  (list 'xa-air-a64-mir-dump "a64-test" nil nil
+    (list (list caller 0 32 t
+            (list (list 'lbl caller) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(str-x 31 28 224)
+              (list 'bl callee) '(ldp-off 17 16 28 27) '(cmp-r 16 29) '(movz 16 7 0)
+              '(ccmp-i 17 1 4 "eq") '(csel 1 1 16 "gt") '(movz 16 12096 0) '(movk 16 341 1)
+              '(cmp-r 0 16) '(bcond "ne" ".Lskip") '(mov-rr 0 1) (list 'bl sink)
+              '(lbl ".Lskip") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+          (list callee cal-ngc 32 t cal-ins)
+          (list hlp 0 32 t (list (list 'lbl hlp) '(adr-lbl-add 0 "xstr_7" 2) '(ret)))
+          (list sink 0 32 t (list (list 'lbl sink) '(movz 5 7 0) '(stur-x 5 0 -2) '(movz 0 7 0) '(ret))))))
+
+;; xav-a64t-k48-mod whose callee returns a static label under the discriminant `x16`, built by `pre` (base constant,
+;; before the `x2 == x16` fall-through `bcond`) and `mid` (delta `movk` reusing that base after it).
+(def- xav-a64t-k48-delta-dump ((tag str) (sink str) (pre list) (mid list)) -> list
+  (let ((callee (cat "xfn_kdg_" tag)))
+    (xav-a64t-k48-mod (cat "xfn_kdc_" tag) callee (cat "xfn_kdh_" tag) sink 0
+      (append (list (list 'lbl callee) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(mov-rr 2 0)) pre
+        '((cmp-r 2 16) (bcond "eq" ".Lok")) mid
+        '((adr-lbl-add 1 "xstr_7" 2) (mov-rr 0 16) (b ".Ltm") (lbl ".Lok") (movz 0 12096 0) (movk 0 341 1) (movz 1 7 0)
+          (lbl ".Ltm") (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
 
 ;; Positive AArch64 fixtures for R1074: jump-table `mov-rr` copy `ubnd`, GC stack-slot in-place `and-bm` tag-tests,
 ;; and callee-saved `x19` `k48` discriminant propagation across `bl`.
@@ -988,7 +1004,11 @@
           '((and-bm 6 0 0 2) (cmp-i 6 0) (ldur-x 2 29 -24) (bcond "ne" ".Lno")
             (ubfm 2 0 62 61) (stur-x 2 29 -24) (bl "rt_b_cons") (lbl ".Lno")))))
     (list "a64-pos-r1074-sa-find-k48-x19-bl" t
-      (xav-a64t-k48-dump "xfn_r1074kp" "xfn_r1074kg" "xfn_r1074h" "xfn_r1074s" 1 19 12104))))
+      (xav-a64t-k48-dump "xfn_r1074kp" "xfn_r1074kg" "xfn_r1074h" "xfn_r1074s" 1 19 12104))
+    ;; delta `movk` reusing the `:ok` base across the fall-through `bcond` (num.dsp_spectral/fft-conv-blocks)
+    (list "a64-pos-sa-k48-delta-movk-bcond" t
+      (xav-a64t-k48-delta-dump "p" "xfn_kdsp" '((movz 16 12096 0) (movk 16 341 1))
+        '((movk 16 12104 0) (cmp-r 2 16) (bcond "ne" ".Ltm"))))))
 
 ;; Negative AArch64 fixtures for R1074: clobbered/OOB `mov-rr` jump-table copies, clobbered stack-slot/NZCV tag-tests,
 ;; and caller-saved `x9` or non-GC-safe `x19` `k48` across `bl`.
@@ -1030,7 +1050,20 @@
       (list "a64-neg-r1074-sa-find-k48-x9-bl" t
         (xav-a64t-k48-dump "xfn_r1074kn1" "xfn_r1074kg1" "xfn_r1074hn" "xfn_r1074sn" 0 9 12104) k-err)
       (list "a64-neg-r1074-sa-find-k48-x19-tag1-bl" t
-        (xav-a64t-k48-dump "xfn_r1074kn2" "xfn_r1074kg2" "xfn_r1074hn" "xfn_r1074sn" 1 19 12105) k-err))))
+        (xav-a64t-k48-dump "xfn_r1074kn2" "xfn_r1074kg2" "xfn_r1074hn" "xfn_r1074sn" 1 19 12105) k-err)
+      ;; the delta rebuilds the `:ok` discriminant itself: the label does reach the sink
+      (list "a64-neg-sa-k48-delta-movk-same" t
+        (xav-a64t-k48-delta-dump "n1" "xfn_r1074sn" '((movz 16 12104 0) (movk 16 341 1)) '((movk 16 12096 0))) k-err)
+      ;; a join between base and delta: the other path brings the `:ok` low half
+      (list "a64-neg-sa-k48-delta-movk-join" t
+        (xav-a64t-k48-delta-dump "n2" "xfn_r1074sn" '((movz 16 12096 0) (cbz 2 ".Lj") (movz 16 12104 0))
+          '((lbl ".Lj") (movk 16 341 1))) k-err)
+      ;; the base is rewritten before the delta (12088 + 8 is the `:ok` low half)
+      (list "a64-neg-sa-k48-delta-movk-rewrite" t
+        (xav-a64t-k48-delta-dump "n3" "xfn_r1074sn" '((movz 16 12088 0)) '((add-i 16 16 8) (movk 16 341 1))) k-err)
+      ;; a call clobbers the caller-saved base
+      (list "a64-neg-sa-k48-delta-movk-call" t
+        (xav-a64t-k48-delta-dump "n4" "xfn_r1074sn" '((movz 16 12104 0)) '((bl "xfn_kdh_n4") (movk 16 341 1))) k-err))))
 
 ;; Find index of the first `bl` instruction in `insts` (or `0` if absent).
 (def- xav-a64-find-bl-idx ((insts list) (i i64)) -> i64
