@@ -365,6 +365,14 @@
                              9259542123273814144) 0)
             t (lower-token-loop s st st en))
           (lower-token-range-other s st en slen)))))
+  ;; Inline 8..16 B SWAR fast path for caller-validated [st, en) lowercase token (zero call on 8..16 B headers!).
+  (defmacro h3-ltok-fast-p (s st en)
+    `(let* ((__s ,s) (__st ,st) (__en ,en) (__l (fx- __en __st)))
+       (if (and (fx>= __l 8) (fx<= __l 16)
+                (u64= (u64-and (u64-or (h3-ltok-raw-u64 (bytes-u64-at __s __st)) (h3-ltok-raw-u64 (bytes-u64-at __s (fx- __en 8))))
+                               9259542123273814144) 0))
+         t
+         (lower-token-range-p __s __st __en))))
   ;; True iff field name is a connection-specific HTTP/1.1 header forbidden in HTTP/3 (RFC 9114 4.2).
   (def- h3-conn-hdr-forbidden-p ((name str) (val str)) -> bool
     (if (fx= (len name) 0)
@@ -410,22 +418,28 @@
        (if (fx= (fxand (fxor (h3-val-raw-u32 (bytes-u32-at s st)) (h3-val-raw-u32 (bytes-u32-at s (fx- en 4)))) 2155905152) 0)
          t (h3-val-tail s st en)))
       (t (h3-val-swar-loop s st st en))))
-  ;; Closed-world RFC 9110 ASCII field-value predicate over s[st..en) with tiny zero-spill 8..16 B SWAR fast path.
+  ;; Closed-world RFC 9110 ASCII field-value predicate over s[st..en) with single-check OWS/CTL & tiny 8..16 B SWAR fast path.
   (def- h3-field-val-range-p ((s str) (st i64) (en i64)) -> bool
     (cond
       ((fx>= st en) t)
       ((or (fx< st 0) (fx> en (len s))) nil)
+      ((or (fx<= (byte s st) 32) (fx<= (byte s (fx- en 1)) 32)) nil)
       (t
-       (let ((b0 (byte s st)) (bl (byte s (fx- en 1))))
-         (if (or (and (fx<= b0 32) (or (fx= b0 32) (fx= b0 9)))
-                 (and (fx<= bl 32) (or (fx= bl 32) (fx= bl 9))))
-           nil
-           (let ((slen (fx- en st)))
-             (if (and (fx>= slen 8) (fx<= slen 16))
-               (if (u64= (u64-and (u64-or (h3-val-raw-u64 (bytes-u64-at s st)) (h3-val-raw-u64 (bytes-u64-at s (fx- en 8))))
-                                  9259542123273814144) 0)
-                 t (h3-val-swar-loop s st st en))
-               (h3-field-val-range-other s st en slen))))))))
+       (let ((slen (fx- en st)))
+         (if (and (fx>= slen 8) (fx<= slen 16))
+           (if (u64= (u64-and (u64-or (h3-val-raw-u64 (bytes-u64-at s st)) (h3-val-raw-u64 (bytes-u64-at s (fx- en 8))))
+                              9259542123273814144) 0)
+             t (h3-val-swar-loop s st st en))
+           (h3-field-val-range-other s st en slen))))))
+  ;; Inline 8..16 B SWAR fast path for caller-validated [st, en) RFC 9110 field value (zero call on 8..16 B values!).
+  (defmacro h3-val-fast-p (s st en)
+    `(let* ((__s ,s) (__st ,st) (__en ,en) (__l (fx- __en __st)))
+       (if (and (fx>= __l 8) (fx<= __l 16)
+                (fx> (byte __s __st) 32) (fx> (byte __s (fx- __en 1)) 32)
+                (u64= (u64-and (u64-or (h3-val-raw-u64 (bytes-u64-at __s __st)) (h3-val-raw-u64 (bytes-u64-at __s (fx- __en 8))))
+                               9259542123273814144) 0))
+         t
+         (h3-field-val-range-p __s __st __en))))
   ;; True iff s is one of the five valid HTTP/3 pseudo-header names (cold helper keeping qpack-decode-loop compact).
   (def- h3-pseudo-name-p ((s str)) -> bool
     (or (equal s ":status") (equal s ":method") (equal s ":scheme") (equal s ":authority") (equal s ":path")))
@@ -532,8 +546,8 @@
                               (let* ((vst (fx+ nen 1)) (ven (fx+ vst vl0))
                                      (nb (fx+ dec-bytes (fx+ 32 (fx+ nlen vl0)))) (nb0 (byte block nst)))
                                 (if (or (fx> ven n) (fx> nb 65536)
-                                        (and (not (fx= nb0 58)) (not (lower-token-range-p block nst nen)))
-                                        (not (h3-field-val-range-p block vst ven)))
+                                        (and (not (fx= nb0 58)) (not (h3-ltok-fast-p block nst nen)))
+                                        (not (h3-val-fast-p block vst ven)))
                                   nil
                                   (let ((nm (sub block nst nen)) (vl (sub block vst ven)))
                                     (if (or (and (fx= nb0 58) (not (h3-pseudo-name-p nm)))
@@ -565,7 +579,7 @@
                         (let* ((nml (fx- (byte (qpack-static-nlens) idx) 48))
                                (vst (fx+ voff 1)) (ven (fx+ vst vb))
                                (nb (fx+ dec-bytes (fx+ 32 (fx+ nml vb)))))
-                          (if (or (fx> ven n) (fx> nb 65536) (not (h3-field-val-range-p block vst ven))) nil
+                          (if (or (fx> ven n) (fx> nb 65536) (not (h3-val-fast-p block vst ven))) nil
                             (qpack-decode-loop block ven (fx+ cnt 1) nb
                                                (cons (cons (qpack-static-name-at idx) (sub block vst ven)) acc))))))))))
              (t nil)))))))
@@ -775,7 +789,7 @@
                    ((fx<= sm -2)
                     (let ((ni (fx- -2 sm)))
                       (cond
-                        ((not (h3-field-val-range-p v 0 vl)) (res/Err "ERR_ARG"))
+                        ((not (h3-val-fast-p v 0 vl)) (res/Err "ERR_ARG"))
                         ((fx> ndec 65536) (res/Err "ERR_SIZE"))
                         (t
                          (let* (((s2 !strbuf)
@@ -788,9 +802,9 @@
                            (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec (strbuf-push-str! s2 v)))))))
                    ;; All 5 valid pseudo-headers already matched in find-static-match (sm >= 0 or <= -2), so nb0 == ':' here is invalid.
                    ((not (and (not (fx= nb0 58))
-                              (lower-token-range-p k 0 kl)
+                              (h3-ltok-fast-p k 0 kl)
                               (not (and (fx<= nb0 117) (fx>= nb0 99) (h3-conn-hdr-forbidden-p k v)))
-                              (h3-field-val-range-p v 0 vl)))
+                              (h3-val-fast-p v 0 vl)))
                     (res/Err "ERR_ARG"))
                    ((fx> ndec 65536) (res/Err "ERR_SIZE"))
                    (t
@@ -825,6 +839,12 @@
                   ((s2 !strbuf) (strbuf-push-byte! s1 b4))
                   ((s3 !strbuf) (strbuf-push-str! s2 payload)))
              (res/Ok (strbuf-to-str s3))))
+          ((and (fx<= ft 63) (fx<= plen 16383))
+           (let* (((sb !strbuf) (strbuf-new (fx+ tot 1)))
+                  ((s1 !strbuf) (if (fx<= plen 63) (strbuf-push-u16! sb (fxor ft (fxshl plen 8)))
+                                  (strbuf-push-u16! (strbuf-push-byte! sb ft)
+                                                    (fxor (fxor 64 (fxand (fxshr plen 8) 63)) (fxshl (fxand plen 255) 8))))))
+             (res/Ok (strbuf-to-str (strbuf-push-str! s1 payload)))))
           (t
            (let* (((sb !strbuf) (strbuf-new (fx+ tot 1)))
                   ((s1 !strbuf) (push-vlq! sb ft))
@@ -880,58 +900,41 @@
                                              (cons (cons k-proj sv) acc)))))))))))))
 
   ;; Create a fresh incremental HTTP/3 frame reader with zero-buffer unknown-frame skipper.
-  (def os-net-h3-skipper-new () -> H3FrameSkipper
-    (make-h3frameskipper 0 0 "" nil 0 0))
+  (def os-net-h3-skipper-new () -> H3FrameSkipper (make-h3frameskipper 0 0 "" nil 0 0))
   ;; Decode one buffered non-DATA known frame (HEADERS, SETTINGS, GOAWAY, CANCEL_PUSH; non-acyclic).
   (def- decode-known-frame ((ft i64) (pl str)) -> (res/Result H3Frame str)
     (cond
       ((fx< (len pl) 0) (decode-known-frame ft pl))
       ((fx= ft (H3-FRAME-HEADERS)) (res/Ok (H3FrmHeaders pl)))
       ((fx= ft (H3-FRAME-SETTINGS))
-       (match (parse-settings-loop pl 0 (len pl) nil nil)
-         ((res/Err e) (h3-err e))
-         ((res/Ok ps) (res/Ok (H3FrmSettings ps)))))
+       (match (parse-settings-loop pl 0 (len pl) nil nil) ((res/Err e) (h3-err e)) ((res/Ok ps) (res/Ok (H3FrmSettings ps)))))
       ((fx= ft (H3-FRAME-GOAWAY))
        (match (vlq-decode-checked pl 0)
          ((res/Err e) (h3-err e))
-         ((res/Ok gp)
-          (if (or (null gp) (not (fx= (cdr gp) (len pl))))
-            (h3-err (abi/net-err-proto)) (res/Ok (H3FrmGoaway (car gp)))))))
+         ((res/Ok gp) (if (or (null gp) (not (fx= (cdr gp) (len pl)))) (h3-err (abi/net-err-proto)) (res/Ok (H3FrmGoaway (car gp)))))))
       (t
        (match (vlq-decode-checked pl 0)
          ((res/Err e) (h3-err e))
-         ((res/Ok cp)
-          (if (or (null cp) (not (fx= (cdr cp) (len pl))))
-            (h3-err (abi/net-err-proto)) (res/Ok (H3FrmCancelPush (car cp)))))))))
+         ((res/Ok cp) (if (or (null cp) (not (fx= (cdr cp) (len pl)))) (h3-err (abi/net-err-proto)) (res/Ok (H3FrmCancelPush (car cp)))))))))
   ;; Return max allowed frame length for bounded control/header frames, or -1 if unbounded/streamed.
   (def- known-frame-max-len ((ft i64)) -> i64
-    (cond
-      ((fx= ft (H3-FRAME-HEADERS)) (H3-MAX-HEADER-BLOCK-BYTES))
-      ((fx= ft (H3-FRAME-SETTINGS)) (H3-MAX-SETTINGS-BYTES))
-      ((fx= ft (H3-FRAME-GOAWAY)) (H3-MAX-GOAWAY-BYTES))
-      ((fx= ft (H3-FRAME-CANCEL-PUSH)) (H3-MAX-GOAWAY-BYTES))
-      (t -1)))
+    (cond ((fx= ft (H3-FRAME-HEADERS)) (H3-MAX-HEADER-BLOCK-BYTES)) ((fx= ft (H3-FRAME-SETTINGS)) (H3-MAX-SETTINGS-BYTES))
+          ((or (fx= ft (H3-FRAME-GOAWAY)) (fx= ft (H3-FRAME-CANCEL-PUSH))) (H3-MAX-GOAWAY-BYTES)) (t -1)))
   ;; Sum exact byte lengths of a chunk list so forged pend-bytes can never trigger OOM pre-allocation.
-  (def- h3-sum-chunks-len ((ps (list str)) (acc i64)) -> i64
-    (if (null ps) acc (h3-sum-chunks-len (cdr ps) (fx+ acc (len (car ps))))))
+  (def- h3-sum-chunks-len ((ps (list str)) (acc i64)) -> i64 (if (null ps) acc (h3-sum-chunks-len (cdr ps) (fx+ acc (len (car ps))))))
   ;; Append ordered list of strings into !strbuf in one linear pass.
-  (def- h3-push-chunks ((ps (list str)) (sb !strbuf)) -> !strbuf
-    (if (null ps) sb (h3-push-chunks (cdr ps) (strbuf-push-str! sb (car ps)))))
+  (def- h3-push-chunks ((ps (list str)) (sb !strbuf)) -> !strbuf (if (null ps) sb (h3-push-chunks (cdr ps) (strbuf-push-str! sb (car ps)))))
   ;; Join reversed non-empty chunk list into one linear string via a single exact-sized !strbuf allocation.
   (def- h3-join-chunks-rev ((ps (list str))) -> str
-    (cond
-      ((null ps) "")
-      ((null (cdr ps)) (car ps))
-      (t
-       (let ((actual (h3-sum-chunks-len ps 0)))
-         (if (fx<= actual 0) "" (strbuf-to-str (h3-push-chunks (reverse ps) (strbuf-new actual))))))))
+    (cond ((null ps) "") ((null (cdr ps)) (car ps))
+          (t (let ((actual (h3-sum-chunks-len ps 0)))
+               (if (fx<= actual 0) "" (strbuf-to-str (h3-push-chunks (reverse ps) (strbuf-new actual))))))))
   ;; Slice unconsumed suffix buf[off..blen) at most once when skipper-loop finishes (non-acyclic).
   (def- skipper-finish ((srem i64) (drem i64) (buf str) (off i64) (blen i64) (need i64)
                         (acc-rev (list H3Frame))) -> (res/Result (pair H3FrameSkipper (list H3Frame)) str)
     (if (fx< (len buf) 0) (skipper-finish srem drem buf off blen need acc-rev)
       (let* ((tail (cond ((fx>= off blen) "") ((fx= off 0) buf) (t (sub buf off blen))))
-             (tlen (len tail))
-             (chunks (if (fx= tlen 0) nil (list tail))))
+             (tlen (len tail)) (chunks (if (fx= tlen 0) nil (list tail))))
         (res/Ok (cons (make-h3frameskipper srem drem tail chunks tlen need) (reverse acc-rev))))))
   ;; Parse complete frames from buf[off..blen) in strictly O(N) time (zero per-frame suffix slicing),
   ;; streaming DATA in <= 64 KiB chunks and skipping permitted unknown frames with zero declared-length buffering.
@@ -952,8 +955,9 @@
                   (chunk (if (and (fx= off 0) (fx= take blen)) buf (sub buf off (fx+ off take)))))
              (skipper-loop 0 (fx- drem take) buf (fx+ off take) blen (cons (H3FrmData chunk) acc-rev)))))
         ((fx<= avail-all 0) (skipper-finish 0 0 buf blen blen 0 acc-rev))
-        ((and (fx= (byte buf off) 0) (fx< (fx+ off 1) blen) (fx< (fxshr (byte buf (fx+ off 1)) 6) 3))
-         (let* ((lb0 (byte buf (fx+ off 1)))
+        ((and (fx<= (byte buf off) 1) (fx< (fx+ off 1) blen) (fx< (fxshr (byte buf (fx+ off 1)) 6) 3))
+         (let* ((ft0 (byte buf off))
+                (lb0 (byte buf (fx+ off 1)))
                 (ltag (fxshr lb0 6))
                 (lv0 (fxand lb0 63))
                 (pay-off (fx+ (fx+ off 1) (cond ((fx= ltag 0) 1) ((fx= ltag 1) 2) (t 4)))))
@@ -966,6 +970,13 @@
                                      (fxor (fxshl (byte buf (fx+ off 2)) 16) (bytes-u16be-at buf (fx+ off 3)))))))
                     (avail (fx- blen pay-off)))
                (cond
+                 ((fx= ft0 1)
+                  (cond
+                    ((fx> flen (H3-MAX-HEADER-BLOCK-BYTES)) (res/Err (abi/net-err-proto)))
+                    ((fx< avail flen) (skipper-finish 0 0 buf off blen (fx+ (fx- pay-off off) flen) acc-rev))
+                    (t (let ((end-off (fx+ pay-off flen)))
+                         (skipper-loop 0 0 buf end-off blen
+                                       (cons (H3FrmHeaders (if (fx= flen 0) "" (sub buf pay-off end-off))) acc-rev))))))
                  ((fx= flen 0) (skipper-loop 0 0 buf pay-off blen (cons (H3FrmData "") acc-rev)))
                  ((and (fx>= avail flen) (fx<= flen (H3-MAX-DATA-CHUNK-BYTES)))
                   (let ((end-off (fx+ pay-off flen)))
@@ -1046,17 +1057,18 @@
         ((and (fx> pneed 0) (fx< (fx+ pbytes blen) pneed))
          (let ((ncs (cons bytes pchunks)))
            (res/Ok (cons (make-h3frameskipper srem drem (h3frameskipper-buf sk) ncs (fx+ pbytes blen) pneed) nil))))
-        ;; Zero-alloc fast path for single complete DATA frame (ft=0, 1/2/4-byte VLQ len <= 64 KiB).
+        ;; Zero-alloc fast path for single complete DATA (ft=0) or HEADERS (ft=1) frame (1/2/4-byte VLQ len <= 64 KiB).
         ((and (fx= srem 0) (fx= drem 0) (fx= pbytes 0) (fx= pneed 0) (null pchunks)
-              (fx= (len (h3frameskipper-buf sk)) 0) (fx>= blen 2) (fx= (byte bytes 0) 0))
-         (let* ((b1 (byte bytes 1)) (tag (fxshr b1 6))
+              (fx= (len (h3frameskipper-buf sk)) 0) (fx>= blen 2) (fx<= (byte bytes 0) 1))
+         (let* ((ft0 (byte bytes 0)) (b1 (byte bytes 1)) (tag (fxshr b1 6))
                 (poff (cond ((fx= tag 0) 2) ((fx= tag 1) 3) ((fx= tag 2) 5) (t 9)))
                 (flen (cond ((fx= tag 0) (fxand b1 63))
                             ((and (fx= tag 1) (fx>= blen 3)) (fxand (bytes-u16be-at bytes 1) 16383))
                             ((and (fx= tag 2) (fx>= blen 5)) (fxand (bytes-u32be-at bytes 1) 1073741823))
                             (t -1))))
            (if (and (fx>= flen 0) (fx<= flen 65536) (fx= (fx+ poff flen) blen))
-             (res/Ok (cons sk (list (H3FrmData (if (fx= flen 0) "" (sub bytes poff blen))))))
+             (let ((pl (if (fx= flen 0) "" (sub bytes poff blen))))
+               (res/Ok (cons sk (list (if (fx= ft0 0) (H3FrmData pl) (H3FrmHeaders pl))))))
              (skipper-loop 0 0 bytes 0 blen nil))))
         (t
          (let ((nb (if (and (fx= pbytes 0) (null pchunks)) bytes (h3-join-chunks-rev (cons bytes pchunks)))))
@@ -1361,35 +1373,24 @@
             (t (res/Ok st)))))))
 
   ;; Verify HTTP/3 non-HEAD stream FIN completeness (final headers + exact Content-Length parity).
-  (def os-net-h3-on-req-fin ((st H3ConnState) (sid i64)) -> (res/Result H3ConnState str)
-    (os-net-h3-on-req-fin-opts st sid nil))
+  (def os-net-h3-on-req-fin ((st H3ConnState) (sid i64)) -> (res/Result H3ConnState str) (os-net-h3-on-req-fin-opts st sid nil))
   ;; Release K7 stream slot and held storage ONLY when BOTH worker AND transport confirm retirement.
-  ;; Delegates dual-retirement credit hold check directly to os.net_h3_access.
   (def- maybe-finish-retire ((st H3ConnState) (sid i64) (e H3StreamEntry)) -> H3ConnState
-    (let ((w-done (if (h3streamentry-worker-retired e) 1 0))
-          (t-done (if (h3streamentry-transport-retired e) 1 0)))
-      (if (h3a/os-net-h3-k7-credit-ok w-done t-done)
-        (make-h3connstate (h3connstate-peer-ctrl-id st) (h3connstate-peer-qenc-id st)
-                          (h3connstate-peer-qdec-id st) (h3connstate-peer-settings-seen st)
-                          (h3connstate-peer-unknown-uni-count st) (h3connstate-goaway-id st)
-                          (h3connstate-next-client-stream-id st) (h3connstate-max-conns st)
-                          (fx- (h3connstate-active-stream-slots st) 1)
-                          (fx- (h3connstate-held-storage-bytes st) (h3streamentry-storage-bytes e))
-                          (del (h3connstate-streams st) sid))
-        (conn-put-stream st sid e))))
-
+    (if (h3a/os-net-h3-k7-credit-ok (if (h3streamentry-worker-retired e) 1 0) (if (h3streamentry-transport-retired e) 1 0))
+      (make-h3connstate (h3connstate-peer-ctrl-id st) (h3connstate-peer-qenc-id st) (h3connstate-peer-qdec-id st)
+                        (h3connstate-peer-settings-seen st) (h3connstate-peer-unknown-uni-count st) (h3connstate-goaway-id st)
+                        (h3connstate-next-client-stream-id st) (h3connstate-max-conns st)
+                        (fx- (h3connstate-active-stream-slots st) 1)
+                        (fx- (h3connstate-held-storage-bytes st) (h3streamentry-storage-bytes e))
+                        (del (h3connstate-streams st) sid))
+      (conn-put-stream st sid e)))
   ;; Confirm worker retirement for stream sid (holds K7 credits until transport also retires).
   (def os-net-h3-retire-worker ((st H3ConnState) (sid i64)) -> H3ConnState
-    (if (not (has (h3connstate-streams st) sid))
-      st
-      (let ((e (get (h3connstate-streams st) sid)))
-        (maybe-finish-retire st sid
-          (h3streamentry-with-worker-retired (h3streamentry-with-deliverable (h3streamentry-with-phase e (H3-PHASE-DONE)) nil) t)))))
-
+    (if (not (has (h3connstate-streams st) sid)) st
+      (maybe-finish-retire st sid
+        (h3streamentry-with-worker-retired (h3streamentry-with-deliverable (h3streamentry-with-phase (get (h3connstate-streams st) sid) (H3-PHASE-DONE)) nil) t))))
   ;; Confirm transport retirement for stream sid (holds K7 credits until worker also retires).
   (def os-net-h3-retire-transport ((st H3ConnState) (sid i64)) -> H3ConnState
-    (if (not (has (h3connstate-streams st) sid))
-      st
-      (let ((e (get (h3connstate-streams st) sid)))
-        (maybe-finish-retire st sid
-          (h3streamentry-with-transport-retired (h3streamentry-with-deliverable (h3streamentry-with-phase e (H3-PHASE-DONE)) nil) t))))))
+    (if (not (has (h3connstate-streams st) sid)) st
+      (maybe-finish-retire st sid
+        (h3streamentry-with-transport-retired (h3streamentry-with-deliverable (h3streamentry-with-phase (get (h3connstate-streams st) sid) (H3-PHASE-DONE)) nil) t)))))
