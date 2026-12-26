@@ -152,6 +152,7 @@
       "tests/multi_target/aarch64/a64_w2a_bugfix_test.aln"
       "tests/multi_target/aarch64/a64_neon_runtime_test.aln"
       "tests/multi_target/aarch64/a64_rt_core_hamt_test.aln"
+      "tests/multi_target/aarch64/a64_rt_data_core_test.aln"
       "tests/multi_target/aarch64/a64_rt_num_vec_test.aln"
       "tests/multi_target/aarch64/a64_rt_num_big_bytes_test.aln"
       "tests/multi_target/aarch64/a64_rt_gc_hash_test.aln"
@@ -468,6 +469,7 @@
       (vec "a64-scalar-codegen" "tests/multi_target/aarch64/a64_scalar_codegen_test.aln" nil)
       (vec "a64-neon-runtime" "tests/multi_target/aarch64/a64_neon_runtime_test.aln" nil)
       (vec "a64-rt-core-hamt" "tests/multi_target/aarch64/a64_rt_core_hamt_test.aln" nil)
+      (vec "a64-rt-data-core" "tests/multi_target/aarch64/a64_rt_data_core_test.aln" nil)
       (vec "a64-rt-num-vec" "tests/multi_target/aarch64/a64_rt_num_vec_test.aln" nil)
       (vec "a64-rt-num-big-bytes" "tests/multi_target/aarch64/a64_rt_num_big_bytes_test.aln" nil)
       (vec "a64-rt-gc-hash" "tests/multi_target/aarch64/a64_rt_gc_hash_test.aln" nil)

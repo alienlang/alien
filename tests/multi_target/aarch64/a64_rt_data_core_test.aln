@@ -1,0 +1,452 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_rt_data_core_test.aln -- Fail-closed parity suite & timing report for AArch64 data/core hot paths.
+;;; Verifies x86-64 -O2 == AArch64 -O1 == -O2 --verify-ir == -Os == GC64K parity + alien-ir-verify across:
+;;;   1) Persistent & transient (FBIP) HAMT puts/updates/splits across depth 0/1/2/3+, <= 32B & > 32B strings,
+;;;      shared-prefix collisions, composite keys, and old-gen FBIP persistence isolation under GC64K;
+;;;   2) Frameless root & depth-1 map-del (hits, misses, ns=1 empty, ns=2 collapse, child-node non-collapse, 17..32B str, arena);
+;;;   3) 2-level structural map-merge (identical, empty, disjoint, overlapping, shared-structure, deep rem-list, arena, FBIP,
+;;;      NaN and (list NaN) keys at depth 0/1+, and Tier-1 sandbox --fuel self-merge parity);
+;;;   4) Iterative hnode_fill_keys + hybrid 16-run fixnum/string/mixed map-keys sorting across 0..300 incl. 0x80..0xFF & NUL;
+;;;   5) Frameless variadic apply */-/append/list (0/1/N args, exact INT61 overflow to BigInt, f64 fold);
+;;;   6) Beam heap operations (f64-beam-reset/merge/pop/sort with ties, duplicates, negatives, +/-0.0, NaNs, size 0/1/2/16).
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_rt_data_core_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck400 env-or join-path no-skip-strict-mode-p))
+
+;; Resolve QEMU_AARCH64 override first (failing closed if explicit override is not executable), else sh/find-qemu-aarch64.
+(def- resolve-qemu () -> (? str) (!fs-ro !exec)
+  (let ((qenv (sh/getenv "QEMU_AARCH64")))
+    (if (and (not (null qenv)) (fx> (len qenv) 0))
+      (let ((cand (if (fx>= (string-find qenv "/" 0) 0) qenv (sh/which qenv))))
+        (if (and (fx> (len cand) 0) (sh/safe-exe-p cand))
+          cand
+          (error (cat "QEMU_AARCH64 override is missing or not executable: " qenv))))
+      (sh/find-qemu-aarch64))))
+
+;; Corpus part 1: assertion helper, key generators, and persistent/transient HAMT builders + verification loops.
+(def- corpus-part-1 () -> str
+  (cat
+    "(def must ((ok bool) (msg str)) -> i64 (if ok 1 (error msg)))\n"
+    "(def pad4 ((n i64)) -> str\n"
+    "  (let ((s (str n)))\n"
+    "    (if (fx>= (len s) 4) s (cat (sub \"0000\" 0 (fx- 4 (len s))) s))))\n"
+    "(def mk-str-key ((i i64)) -> str\n"
+    "  (let ((m (fxmod i 7)) (p (pad4 i)))\n"
+    "    (cond\n"
+    "      ((fx= m 0) (str i))\n"
+    "      ((fx= m 1) (cat \"k\" (bytes-byte 0) p))\n"
+    "      ((fx= m 2) (cat \"med_16b_key_\" p))\n"
+    "      ((fx= m 3) (cat \"mid_24b_shared_pfx_\" p \"A\"))\n"
+    "      ((fx= m 4) (cat \"mid_24b_shared_pfx_\" p \"B\"))\n"
+    "      ((fx= m 5) (cat \"prefix_30b_collision_\" p \"_0123\"))\n"
+    "      (t (cat \"long_hamt_key_over_32_bytes_0123456789abcdef_\" p)))))\n"
+    "(def put-p-int ((n i64) (m (map any any))) -> (map any any)\n"
+    "  (if (fx<= n 0) m (put-p-int (fx- n 1) (put m n (fx* n 7)))))\n"
+    "(def upd-p-int ((n i64) (m (map any any))) -> (map any any)\n"
+    "  (if (fx<= n 0) m (upd-p-int (fx- n 1) (put m n (fx+ (fx* n 11) 3)))))\n"
+    "(def put-f-int ((n i64) (m !map)) -> !map\n"
+    "  (if (fx<= n 0) m (put-f-int (fx- n 1) (put m n (fx* n 7)))))\n"
+    "(def upd-f-int ((n i64) (m !map)) -> !map\n"
+    "  (if (fx<= n 0) m (upd-f-int (fx- n 1) (put m n (fx+ (fx* n 11) 3)))))\n"
+    "(def put-p-str ((n i64) (m (map any any))) -> (map any any)\n"
+    "  (if (fx<= n 0) m (put-p-str (fx- n 1) (put m (mk-str-key n) (fx* n 5)))))\n"
+    "(def upd-p-str ((n i64) (m (map any any))) -> (map any any)\n"
+    "  (if (fx<= n 0) m (upd-p-str (fx- n 1) (put m (mk-str-key n) (fx* n 9)))))\n"
+    "(def put-f-str ((n i64) (m !map)) -> !map\n"
+    "  (if (fx<= n 0) m (put-f-str (fx- n 1) (put m (mk-str-key n) (fx* n 5)))))\n"
+    "(def upd-f-str ((n i64) (m !map)) -> !map\n"
+    "  (if (fx<= n 0) m (upd-f-str (fx- n 1) (put m (mk-str-key n) (fx* n 9)))))\n"
+    "(def chk-int ((n i64) (m (map any any)) (mul i64) (add i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (progn (must (and (has m n) (fx= (get m n) (fx+ (fx* n mul) add))) (cat \"chk-int \" (str n)))\n"
+    "           (chk-int (fx- n 1) m mul add (fx+ acc 1)))))\n"
+    "(def chk-str ((n i64) (m (map any any)) (mul i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let ((k (mk-str-key n)))\n"
+    "      (must (and (has m k) (fx= (get m k) (fx* n mul))) (cat \"chk-str \" (str n)))\n"
+    "      (chk-str (fx- n 1) m mul (fx+ acc 1)))))\n"
+    "(def churn-gc ((n i64) (acc (list any))) -> i64\n"
+    "  (if (fx<= n 0) (len acc) (churn-gc (fx- n 1) (cons (cat \"gc_\" (str n)) (if (fx= (fxand n 63) 0) nil acc)))))\n"))
+
+;; Corpus part 2: map-del exhaustive root/depth-1/depth-2+ and string-key tests + map-merge structural union tests.
+(def- corpus-part-2 () -> str
+  (cat
+    "(def del-int-range ((lo i64) (hi i64) (m (map any any))) -> (map any any)\n"
+    "  (if (fx> lo hi) m (del-int-range (fx+ lo 1) hi (map-del m lo))))\n"
+    "(def del-str-range ((lo i64) (hi i64) (m (map any any))) -> (map any any)\n"
+    "  (if (fx> lo hi) m (del-str-range (fx+ lo 1) hi (map-del m (mk-str-key lo)))))\n"
+    "(def test-hamt-del () -> i64\n"
+    "  (let* ((m1 (put (map) 42 100))\n"
+    "         (m1-miss (map-del m1 43))\n"
+    "         (m1-emp (map-del m1 42))\n"
+    "         (m2 (put m1 99 200))\n"
+    "         (m2-d1 (map-del m2 42))\n"
+    "         (m2-d2 (map-del m2-d1 99))\n"
+    "         (mi (put-p-int 900 (map)))\n"
+    "         (mi-miss (map-del (map-del mi 999999) -77))\n"
+    "         (mi-half (del-int-range 1 450 mi))\n"
+    "         (mi-emp (del-int-range 451 900 mi-half))\n"
+    "         (ms (put-p-str 600 (map)))\n"
+    "         (ms-miss (map-del (map-del ms \"mid_24b_shared_pfx_0003C\") \"no_such_key\"))\n"
+    "         (ms-half (del-str-range 1 300 ms))\n"
+    "         (ms-emp (del-str-range 301 600 ms-half))\n"
+    "         (md-arena (with-arena (map-del (put-p-range 1 40 2 (map)) 10)))\n"
+    "         (ok0 (must (and (equal m1 m1-miss) (fx= (map-len m1-emp) 0)\n"
+    "                         (fx= (map-len m2-d1) 1) (fx= (get m2-d1 99) 200) (not (has m2-d1 42))\n"
+    "                         (fx= (map-len m2-d2) 0) (fx= (map-len mi) 900) (equal mi mi-miss)\n"
+    "                         (fx= (map-len mi-half) 450) (not (has mi-half 1)) (fx= (get mi-half 451) 3157)\n"
+    "                         (fx= (map-len mi-emp) 0) (fx= (map-len ms) 600) (equal ms ms-miss)\n"
+    "                         (fx= (map-len ms-half) 300) (not (has ms-half (mk-str-key 300)))\n"
+    "                         (fx= (get ms-half (mk-str-key 301)) 1505) (fx= (map-len ms-emp) 0)\n"
+    "                         (fx= (map-len md-arena) 39) (not (has md-arena 10)) (fx= (get md-arena 11) 22))\n"
+    "                    \"hamt-del\")))\n"
+    "    (fx+ ok0 (fx+ (chk-int 900 mi 7 0 0) (chk-str 600 ms 5 0)))))\n"
+    "(def put-p-range ((lo i64) (hi i64) (mul i64) (m (map any any))) -> (map any any)\n"
+    "  (if (fx> lo hi) m (put-p-range (fx+ lo 1) hi mul (put m lo (fx* lo mul)))))\n"
+    "(def chk-range ((lo i64) (hi i64) (m (map any any)) (mul i64) (acc i64)) -> i64\n"
+    "  (if (fx> lo hi) acc\n"
+    "    (progn (must (and (has m lo) (fx= (get m lo) (fx* lo mul))) (cat \"mrg-chk \" (str lo)))\n"
+    "           (chk-range (fx+ lo 1) hi m mul (fx+ acc 1)))))\n"
+    "(def test-hamt-merge () -> i64\n"
+    "  (let* ((a (put-p-range 1 800 3 (map)))\n"
+    "         (b (put-p-range 401 1200 5 (map)))\n"
+    "         (s1 (put-p-str 400 (map)))\n"
+    "         (s2 (upd-p-str 200 (put-p-str 500 (map))))\n"
+    "         (_gc (churn-gc 3000 nil))\n"
+    "         (m-self (map-merge a a))\n"
+    "         (m-el (map-merge (map) a))\n"
+    "         (m-er (map-merge a (map)))\n"
+    "         (m-disj (map-merge a s1))\n"
+    "         (m-ovl (map-merge a b))\n"
+    "         (m-str (map-merge s1 s2))\n"
+    "         (a-sh (put (put (put a 1 999) 2 888) 9999 777))\n"
+    "         (m-sh (map-merge a a-sh))\n"
+    "         (fb (put (put (map-merge a b) 1 -1) 7777 -2))\n"
+    "         ((fb0 !map) (put-f-int 100 (map)))\n"
+    "         ((fb1 !map) (put (put fb0 1 -1) 7777 -2))\n"
+    "         (fbv fb1)\n"
+    "         (ma (with-arena (map-merge (put-p-range 1 60 2 (map)) (put-p-range 31 90 4 (map)))))\n"
+    "         (comp1 (put (put (put (map) '(1 2) 10) #(3 4) 20) \"long_merge_key_over_32_bytes_0123456789\" 30))\n"
+    "         (comp2 (put (put (put (map) '(1 2) 99) #(5 6) 40) \"long_merge_key_over_32_bytes_0123456789\" 88))\n"
+    "         (m-comp (map-merge comp1 comp2))\n"
+    "         (nan (/ 0.0 0.0))\n"
+    "         (mn1 (put (map) nan 1))\n"
+    "         (mn-self (map-merge mn1 mn1))\n"
+    "         (mn-add (map-merge mn1 (put mn1 42 2)))\n"
+    "         (mln (put (map) (list nan) 1))\n"
+    "         (mln-self (map-merge mln mln))\n"
+    "         (d1-base (put (put-p-range 1 120 3 (map)) nan 7))\n"
+    "         (d1-mod (put (put d1-base 500 9) 501 11))\n"
+    "         (d1-mrg (map-merge d1-base d1-mod))\n"
+    "         (ok0 (must (and (equal m-self a) (equal m-el a) (equal m-er a)\n"
+    "                         (fx= (map-len m-disj) 1200) (fx= (map-len m-ovl) 1200)\n"
+    "                         (fx= (map-len m-str) 500) (fx= (get m-str (mk-str-key 1)) 9)\n"
+    "                         (fx= (get m-str (mk-str-key 250)) 1250)\n"
+    "                         (fx= (map-len m-sh) 801) (fx= (get m-sh 1) 999) (fx= (get m-sh 9999) 777)\n"
+    "                         (fx= (get a 1) 3) (not (has a 9999)) (fx= (get b 401) 2005)\n"
+    "                         (fx= (get fb 1) -1) (fx= (get fb 7777) -2) (not (has m-ovl 7777))\n"
+    "                         (fx= (get fbv 1) -1) (fx= (get fbv 7777) -2) (fx= (map-len fbv) 101)\n"
+    "                         (fx= (map-len ma) 90) (fx= (get ma 1) 2) (fx= (get ma 31) 124)\n"
+    "                         (fx= (map-len m-comp) 4) (fx= (get m-comp '(1 2)) 99)\n"
+    "                         (fx= (get m-comp #(3 4)) 20) (fx= (get m-comp #(5 6)) 40)\n"
+    "                         (fx= (get m-comp \"long_merge_key_over_32_bytes_0123456789\") 88)\n"
+    "                         (fx= (map-len mn-self) 2) (fx= (map-len mn-add) 3) (fx= (get mn-add 42) 2)\n"
+    "                         (fx= (map-len mln-self) 2)\n"
+    "                         (fx= (map-len d1-mrg) 124) (fx= (get d1-mrg 500) 9) (fx= (get d1-mrg 501) 11))\n"
+    "                    \"hamt-merge\")))\n"
+    "    (fx+ ok0 (fx+ (chk-range 1 400 m-ovl 3 0) (chk-range 401 1200 m-ovl 5 0)))))\n"))
+
+;; Corpus part 3: map-keys sorting (fixnum 0..300, string-only, mixed), variadic */-/append/list, beam-heap, and driver.
+(def- corpus-part-3 () -> str
+  (cat
+    "(def chk-sorted-int ((ks (list i64)) (want i64) (n i64)) -> i64\n"
+    "  (if (fx> want n)\n"
+    "    (progn (must (null ks) \"keys-extra\") n)\n"
+    "    (progn (must (and (not (null ks)) (fx= (car ks) want)) \"keys-int-order\")\n"
+    "           (chk-sorted-int (cdr ks) (fx+ want 1) n))))\n"
+    "(def str-lt-lp ((a str) (b str) (i i64) (la i64) (lb i64)) -> bool\n"
+    "  (cond\n"
+    "    ((or (fx>= i la) (fx>= i lb)) (fx< la lb))\n"
+    "    ((fx< (char-code-at a i) (char-code-at b i)) t)\n"
+    "    ((fx> (char-code-at a i) (char-code-at b i)) nil)\n"
+    "    (t (str-lt-lp a b (fx+ i 1) la lb))))\n"
+    "(def chk-sorted-str ((ks (list str)) (prev str) (cnt i64)) -> i64\n"
+    "  (if (null ks) cnt\n"
+    "    (let ((cur (car ks)))\n"
+    "      (must (or (fx= cnt 0) (str-lt-lp prev cur 0 (len prev) (len cur))) \"keys-str-order\")\n"
+    "      (chk-sorted-str (cdr ks) cur (fx+ cnt 1)))))\n"
+    "(def put-hi-str ((i i64) (m (map any any))) -> (map any any)\n"
+    "  (if (fx<= i 0) m\n"
+    "    (let* ((b0 (fx+ 128 (fxmod (fx* i 13) 128)))\n"
+    "           (b1 (fxmod (fx* i 37) 256))\n"
+    "           (k (cat (bytes-byte b0) (bytes-byte 0) (bytes-byte b1) \"hi8_\" (pad4 i))))\n"
+    "      (put-hi-str (fx- i 1) (put m k i)))))\n"
+    "(def put-hi-12b ((m (map any any))) -> (map any any)\n"
+    "  (let* ((m1 (put (put (put (put m (cat (bytes-byte 0) \"abcdefg0000\") 11)\n"
+    "                       (cat (bytes-byte 127) \"abcdefg0000\") 12)\n"
+    "                  (cat (bytes-byte 128) \"abcdefg0000\") 13)\n"
+    "             (cat (bytes-byte 255) \"abcdefg0000\") 14))\n"
+    "         (m2 (put (put (put (put m1 (cat \"pfx_\" (bytes-byte 0) \"tail123\") 15)\n"
+    "                       (cat \"pfx_\" (bytes-byte 127) \"tail123\") 16)\n"
+    "                  (cat \"pfx_\" (bytes-byte 128) \"tail123\") 17)\n"
+    "             (cat \"pfx_\" (bytes-byte 255) \"tail123\") 18)))\n"
+    "    (put (put (put (put m2 (cat \"pfx_567\" (bytes-byte 0) \"9012\") 19)\n"
+    "                  (cat \"pfx_567\" (bytes-byte 127) \"9012\") 20)\n"
+    "             (cat \"pfx_567\" (bytes-byte 128) \"9012\") 21)\n"
+    "         (cat \"pfx_567\" (bytes-byte 255) \"9012\") 22)))\n"
+    "(def test-map-keys () -> i64\n"
+    "  (let* ((m15 (put-p-int 15 (map))) (m16 (put-p-int 16 (map)))\n"
+    "         (m17 (put-p-int 17 (map))) (m300 (put-p-int 300 (map)))\n"
+    "         (ms (put-p-str 250 (map)))\n"
+    "         (mhi0 (put-hi-12b (put (put (put (put (put (put (map) \"\" 1) (bytes-byte 0) 2)\n"
+    "                 (cat (bytes-byte 0) (bytes-byte 0)) 3) (cat \"a\" (bytes-byte 0) \"b\") 4)\n"
+    "                 (cat \"a\" (bytes-byte 128)) 5) (cat (bytes-byte 255) (bytes-byte 255)) 6)))\n"
+    "         (mhi (put-hi-str 24 mhi0))\n"
+    "         (mm (put (put (put (put (put (put (map) 10 1) -5 2) \"abc\" 3) \"ab\" 4) 'z 5) nil 6))\n"
+    "         (k15 (chk-sorted-int (map-keys m15) 1 15))\n"
+    "         (k16 (chk-sorted-int (map-keys m16) 1 16))\n"
+    "         (k17 (chk-sorted-int (map-keys m17) 1 17))\n"
+    "         (k300 (chk-sorted-int (map-keys m300) 1 300))\n"
+    "         (ks (chk-sorted-str (map-keys ms) \"\" 0))\n"
+    "         (khi (chk-sorted-str (map-keys mhi) \"\" 0))\n"
+    "         (km (map-keys mm)))\n"
+    "    (must (and (fx= ks 250) (fx= khi 42) (equal km '(-5 10 \"ab\" \"abc\" z nil))) \"keys-mixed\")\n"
+    "    (fx+ k15 (fx+ k16 (fx+ k17 (fx+ k300 (fx+ ks khi)))))))\n"
+    "(def test-variadic-ops () -> i64\n"
+    "  (let* ((m0 (apply * nil)) (m1 (apply * '(42))) (m5 (apply * '(1 2 3 4 5)))\n"
+    "         (m-neg (apply * '(-3 7 -2)))\n"
+    "         (m-big (apply * '(1000000000 1000000000 1000000000)))\n"
+    "         (m-min (apply * '(-1152921504606846976 -1)))\n"
+    "         (m-f64 (apply * '(2.5 4.0 3.0)))\n"
+    "         (s1 (apply - '(17))) (s1-min (apply - '(-1152921504606846976)))\n"
+    "         (s5 (apply - '(100 10 20 30 5)))\n"
+    "         (s-ovf (apply - '(-1152921504606846976 1)))\n"
+    "         (s-f64 (apply - '(10.5 2.5 3.0)))\n"
+    "         (l0 (apply list nil)) (l6 (apply list '(1 2 3 4 5 6)))\n"
+    "         (a0 (apply append nil)) (a1 (apply append '((1 2))))\n"
+    "         (a6 (apply append '((1 2) nil (3 4 5) (6) nil (7 8)))))\n"
+    "    (must (and (fx= m0 1) (fx= m1 42) (fx= m5 120) (fx= m-neg 42)\n"
+    "               (equal m-big (* (* 1000000000 1000000000) 1000000000))\n"
+    "               (equal m-min (- 0 -1152921504606846976)) (f64= m-f64 30.0)\n"
+    "               (fx= s1 -17) (equal s1-min (- 0 -1152921504606846976))\n"
+    "               (fx= s5 35) (equal s-ovf (- -1152921504606846976 1)) (f64= s-f64 5.0)\n"
+    "               (null l0) (equal l6 '(1 2 3 4 5 6))\n"
+    "               (null a0) (equal a1 '(1 2)) (equal a6 '(1 2 3 4 5 6 7 8)))\n"
+    "          \"variadic-ops\")))\n"
+    "(def fill-scores ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((val (cond ((fx= (fxmod i 11) 0) 5.0) ((fx= (fxmod i 7) 0) -2.5)\n"
+    "                     (t (f64 (fxmod (fx* (fx+ i 3) 17) 31))))))\n"
+    "      (fill-scores (f64-vec-set v i val) (fx+ i 1) n))))\n"
+    "(def test-beam-heap () -> i64\n"
+    "  (let* ((nan (/ 0.0 0.0))\n"
+    "         ((v0 !f64-vec) (f64-vec-make 128 0.0))\n"
+    "         ((v1 !f64-vec) (fill-scores v0 64 112))\n"
+    "         ((v1b !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v1 65 nan) 66 -0.0) 67 0.0))\n"
+    "         (v2 (f64-beam-reset v1b 0 8 16))\n"
+    "         (v3 (f64-beam-merge v2 64 (i32-vec-make 0 0) 0 48 0 (u8-vec-make 0 0)))\n"
+    "         (v4 (f64-beam-pop v3 0))\n"
+    "         (v5 (f64-beam-sort v4 0 8))\n"
+    "         (k0 (f64-vec-ref v5 4)) (k1 (f64-vec-ref v5 6)) (k7 (f64-vec-ref v5 18))\n"
+    "         ((s0 !f64-vec) (f64-vec-make 32 0.0))\n"
+    "         (b0 (f64-beam-sort (f64-beam-pop (f64-beam-reset s0 0 8 0) 0) 0 8))\n"
+    "         ((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 32 0.0) 16 nan) 17 -0.0) 18 1.5))\n"
+    "         (b1 (f64-beam-sort (f64-beam-merge (f64-beam-reset s1 0 8 1) 16 (i32-vec-make 0 0) 0 3 0 (u8-vec-make 0 0)) 0 8))\n"
+    "         ((s2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 32 0.0) 16 2.0) 17 -0.0) 18 nan) 19 0.0))\n"
+    "         (b2 (f64-beam-sort (f64-beam-pop (f64-beam-merge (f64-beam-reset s2 0 8 2) 16 (i32-vec-make 0 0) 0 4 0 (u8-vec-make 0 0)) 0) 0 8))\n"
+    "         (b1-k (f64-vec-ref b1 4)) (b2-k (f64-vec-ref b2 4)))\n"
+    "    (must (and (or (f64< k0 k1) (f64= k0 k1)) (or (f64< k1 k7) (f64= k1 k7)) (f64= k0 -2.5)\n"
+    "               (f64= (f64-vec-ref v5 1) 15.0) (f64= (f64-vec-ref b0 1) 0.0)\n"
+    "               (f64= (f64-vec-ref b1 1) 1.0) (f64= (f64-vec-ref b2 1) 1.0))\n"
+    "          \"beam-heap\")\n"
+    "    (fx+ (if (f64= b1-k b1-k) 10 20) (if (f64= b2-k 0.0) 1 2))))\n"
+    "(def test-hamt-deep () -> i64\n"
+    "  (let* ((n 1800)\n"
+    "         (mp0 (put-p-int n (map))) (mp1 (upd-p-int n mp0))\n"
+    "         ((mf0 !map) (put-f-int n (map))) ((mf1 !map) (upd-f-int n mf0)) (mfv mf1)\n"
+    "         (ps0 (put-p-str n (map))) (ps1 (upd-p-str n ps0))\n"
+    "         ((fs0 !map) (put-f-str n (map))) ((fs1 !map) (upd-f-str n fs0)) (fsv fs1)\n"
+    "         (ok0 (must (and (equal mp1 mfv) (equal ps1 fsv)\n"
+    "                         (fx= (get mp0 1) 7) (fx= (get mp1 1) 14)\n"
+    "                         (fx= (get ps0 (mk-str-key 1)) 5) (fx= (get ps1 (mk-str-key 1)) 9))\n"
+    "                    \"hamt-deep\")))\n"
+    "    (fx+ ok0 (fx+ (chk-int n mp1 11 3 0) (chk-str n ps1 9 0)))))\n"))
+
+;; Corpus part 4: JIT sandbox merge-fuel trampolines and main driver.
+(def- corpus-part-4 () -> str
+  (cat
+    "(def mk-x64-tramp ((fn-addr i64) (arity i64) (jitvbase i64))\n"
+    "  (let* ((tbytes (bytes-concat (list (bytes-byte 195)\n"
+    "                   (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                   (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                   (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                   (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr) (bytes-byte 255) (bytes-byte 224))))\n"
+    "         (dataoff 65536) (pad (- 0 (- dataoff (len tbytes)))) (dva (+ jitvbase dataoff))\n"
+    "         (dbytes (bytes-concat (list \"run\" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)\n"
+    "                   (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)\n"
+    "                   (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)\n"
+    "                   (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))\n"
+    "    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))\n"
+    "(def mk-a64-tramp ((fn-addr i64) (arity i64) (jitvbase i64))\n"
+    "  (let* ((w0 (fxand fn-addr 65535)) (w1 (fxand (fxshr fn-addr 16) 65535))\n"
+    "         (w2 (fxand (fxshr fn-addr 32) 65535)) (w3 (fxand (fxshr fn-addr 48) 65535))\n"
+    "         (tbytes (bytes-concat (list (bytes-u32 3596551104)\n"
+    "                   (bytes-u32 (+ 3531603984 (* w0 32))) (bytes-u32 (+ 4070572048 (* w1 32)))\n"
+    "                   (bytes-u32 (+ 4072669200 (* w2 32))) (bytes-u32 (+ 4074766352 (* w3 32)))\n"
+    "                   (bytes-u32 3592356352))))\n"
+    "         (dataoff 65536) (pad (- 0 (- dataoff (len tbytes)))) (dva (+ jitvbase dataoff))\n"
+    "         (dbytes (bytes-concat (list \"run\" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)\n"
+    "                   (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)\n"
+    "                   (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)\n"
+    "                   (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))\n"
+    "    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))\n"
+    "(def xa-jit-compile-sandbox (forms symalist jitvbase caps)\n"
+    "  (let* ((nm (car forms)) (ar (cadr forms)) (hit (assoc nm symalist)))\n"
+    "    (cond\n"
+    "      ((null hit) (error (cat \"missing sym: \" nm)))\n"
+    "      ((not (null (assoc \"__xa_arch_a64\" symalist))) (mk-a64-tramp (cdr hit) ar jitvbase))\n"
+    "      (t (mk-x64-tramp (cdr hit) ar jitvbase)))))\n"
+    "(def test-sb-merge-fuel () -> i64 (!jit)\n"
+    "  (let* ((m (put-p-str 120 (map)))\n"
+    "         (r-ok (xa-jit-sandbox-stats (list \"rt_b_map_merge\" 2) \"run\" (list m m) \"none\" 8388608 50000))\n"
+    "         (r-lo (xa-jit-sandbox-stats (list \"rt_b_map_merge\" 2) \"run\" (list m m) \"none\" 8388608 10)))\n"
+    "    (must (and (eq (at r-ok 0) 'ok) (equal (at r-ok 1) m) (fx> (at r-ok 2) 10)\n"
+    "               (eq (at r-lo 0) 'err)) \"sb-merge-fuel\")\n"
+    "    (at r-ok 2)))\n"
+    "(def main () -> i64 (!io !jit)\n"
+    "  (let* ((t0 (sys-time-ns))\n"
+    "         (r1 (test-hamt-deep)) (r2 (test-hamt-del)) (r3 (test-hamt-merge))\n"
+    "         (r4 (test-map-keys)) (r5 (test-variadic-ops)) (r6 (test-beam-heap))\n"
+    "         (r7 (test-sb-merge-fuel))\n"
+    "         (t1 (sys-time-ns)))\n"
+    "    (print (cat \"deep=\" (str r1) \" del=\" (str r2) \" mrg=\" (str r3)\n"
+    "                \" keys=\" (str r4) \" var=\" (str r5) \" beam=\" (str r6) \" sbf=\" (str r7)))\n"
+    "    (if (and (fx= r1 3601) (fx= r2 1501) (fx= r3 1201) (fx= r4 640) (fx= r5 1) (fx> r6 0)\n"
+    "             (fx> r7 10) (fx>= (fx- t1 t0) 0))\n"
+    "      0 1)))\n"
+    "(main)\n"))
+
+;; Compile `src` to `bin` with `flags`, then execute with optional `runner` prefix and `rargs`.
+(def- build-run-args ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))
+                      (rargs (list str))) -> (pair bool str) !exec
+  (let* ((cmd (append (list alien "--file" src "--bin" bin) flags))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (vec-ref cr 0) 0))
+      (cons nil (cat "compile failed: " (cat (vec-ref cr 1) (vec-ref cr 2))))
+      (let* ((rcmd (append (if (null runner) (list bin) (append runner (list bin))) rargs))
+             (rr (sh/exec-cmd rcmd "")))
+        (if (fx= (vec-ref rr 0) 0)
+          (cons t (s/trim (vec-ref rr 1)))
+          (cons nil (cat "run failed rc=" (cat (str (vec-ref rr 0)) (cat ": " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))))
+
+;; Persistent 6,000-key map corpus for --gc-stats allocation parity verification.
+(def- alloc-corpus-src () -> str
+  (cat
+    "(def build-p ((i i64) (m (map any any))) -> (map any any)\n"
+    "  (if (fx<= i 0) m (build-p (fx- i 1) (put m i (fx+ i 1)))))\n"
+    "(def main () -> i64 (!io)\n"
+    "  (print (str (map-len (build-p 6000 (map)))))\n"
+    "  0)\n"
+    "(main)\n"))
+
+;; Parse decimal digits starting at `i` in `txt` into an i64, returning -1 if no digit is present.
+(def- parse-dec-at ((txt str) (i i64) (n i64) (acc i64) (got bool)) -> i64
+  (if (fx>= i n)
+    (if got acc -1)
+    (let ((c (char-code-at txt i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (parse-dec-at txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+        (got acc)
+        (t -1)))))
+
+;; Extract ALLOC_BYTES=<n> from `--gc-stats` stderr output, returning -1 on parse failure.
+(def- parse-alloc-bytes ((err str)) -> i64
+  (let ((idx (string-find err "ALLOC_BYTES=" 0)))
+    (if (fx< idx 0) -1 (parse-dec-at err (fx+ idx 12) (len err) 0 nil))))
+
+;; Compile `src` to `bin`, run with `--gc-stats`, and return (ok . alloc-bytes-or-error-msg).
+(def- measure-alloc-bytes ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))) -> (pair i64 str) !exec
+  (let* ((cmd (append (list alien "--file" src "--bin" bin) flags))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (vec-ref cr 0) 0))
+      (cons -1 (cat "compile failed: " (cat (vec-ref cr 1) (vec-ref cr 2))))
+      (let* ((rcmd (append (if (null runner) (list bin) (append runner (list bin))) (list "--gc-stats")))
+             (rr (sh/exec-cmd rcmd "")))
+        (if (not (and (fx= (vec-ref rr 0) 0) (equal (s/trim (vec-ref rr 1)) "6000")))
+          (cons -1 (cat "run failed rc=" (cat (str (vec-ref rr 0)) (cat ": " (cat (vec-ref rr 1) (vec-ref rr 2))))))
+          (let ((ab (parse-alloc-bytes (vec-ref rr 2))))
+            (cons ab (cat "ALLOC_BYTES=" (str ab)))))))))
+
+;; Verify AArch64 -O1 and -O2 ALLOC_BYTES stay within 1.05x of x86-64 -O2 on 6,000 persistent puts.
+(def- check-alloc-parity ((alien str) (work str) (qemu str)) -> i64 (!io !exec !fs)
+  (let* ((asrc (join-path work "a64_rt_alloc_6k.aln"))
+         (_w (write-file asrc (alloc-corpus-src)))
+         (bx (measure-alloc-bytes alien asrc (join-path work "alloc_x64_o2") (list "-O2") nil))
+         (b1 (measure-alloc-bytes alien asrc (join-path work "alloc_a64_o1")
+               (list "--target" "aarch64-linux" "-O1") (list qemu)))
+         (b2 (measure-alloc-bytes alien asrc (join-path work "alloc_a64_o2")
+               (list "--target" "aarch64-linux" "-O2") (list qemu)))
+         (base (car bx))
+         (o1 (car b1))
+         (o2 (car b2))
+         (ok1 (and (fx> base 0) (fx> o1 0) (fx<= (fx* o1 100) (fx* base 105))))
+         (ok2 (and (fx> base 0) (fx> o2 0) (fx<= (fx* o2 100) (fx* base 105)))))
+    (fx+ (ck400 ok1 "aarch64 -O1 6k persistent puts ALLOC_BYTES <= 1.05x x86-64 -O2"
+           (cat (cdr b1) (cat " vs x64 " (cdr bx))))
+      (ck400 ok2 "aarch64 -O2 6k persistent puts ALLOC_BYTES <= 1.05x x86-64 -O2"
+        (cat (cdr b2) (cat " vs x64 " (cdr bx)))))))
+
+;; Main test suite driver: checks x86-64 -O2, AArch64 -O1, -O2 --verify-ir, -Os, GC64K, alloc ratio, and alien-ir-verify.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((_mk (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (resolve-qemu))
+         (strict (no-skip-strict-mode-p))
+         (src (join-path work "a64_rt_data_core_corpus.aln"))
+         (_w (write-file src (cat (corpus-part-1) (cat (corpus-part-2) (cat (corpus-part-3) (corpus-part-4))))))
+         (rx (build-run-args alien src (join-path work "x64_o2") (list "-O2") nil nil))
+         (base (cdr rx))
+         (pfx "deep=3601 del=1501 mrg=1201 keys=640 var=1 beam=")
+         (exp-ok (and (car rx) (fx>= (len base) (len pfx)) (equal (sub base 0 (len pfx)) pfx)))
+         (f0 (ck400 exp-ok "x86-64 -O2 exact baseline" base))
+         (qres (if (null qemu)
+                 (if strict
+                   (cons (ck400 nil "qemu-aarch64 required under strict no-skip mode" "qemu-aarch64 not found") 0)
+                   (progn (print "[SKIP] qemu-aarch64 parity: qemu-aarch64 not found") (cons 0 1)))
+                 (let* ((a1 (build-run-args alien src (join-path work "a64_o1")
+                              (list "--target" "aarch64-linux" "-O1") (list qemu) nil))
+                        (a2 (build-run-args alien src (join-path work "a64_o2")
+                              (list "--target" "aarch64-linux" "-O2" "--verify-ir") (list qemu) nil))
+                        (as (build-run-args alien src (join-path work "a64_os")
+                              (list "--target" "aarch64-linux" "-Os") (list qemu) nil))
+                        (ag (sh/exec-cmd (list qemu (join-path work "a64_o2") "--gc-size" "65536") ""))
+                        (fa (check-alloc-parity alien work qemu)))
+                   (cons
+                     (fx+ fa
+                       (fx+ (ck400 (and (car a1) (equal (cdr a1) base)) "aarch64 -O1 == exact x86-64 -O2" (cdr a1))
+                         (fx+ (ck400 (and (car a2) (equal (cdr a2) base)) "aarch64 -O2 --verify-ir == exact x86-64 -O2" (cdr a2))
+                           (fx+ (ck400 (and (car as) (equal (cdr as) base)) "aarch64 -Os == exact x86-64 -O2" (cdr as))
+                             (ck400 (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) base))
+                               "aarch64 -O2 --gc-size 65536 == exact x86-64 -O2" (vec-ref ag 1))))))
+                     0))))
+         (f1 (car qres))
+         (skips (cdr qres))
+         (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
+         (f2 (ck400 (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64" (cat (vec-ref iv 1) (vec-ref iv 2))))
+         (tot (fx+ f0 (fx+ f1 f2))))
+    (cond
+      ((fx> tot 0) (print (cat "a64_rt_data_core_test: FAIL (" (str tot) " check(s))")) 1)
+      ((fx> skips 0) (print (cat "a64_rt_data_core_test: PASSED-WITH-SKIPS (" (str skips) " skipped)")) 0)
+      (t (print (cat "a64_rt_data_core_test: PASS (" base ")")) 0))))
+
+;; Entry point: runs the suite in a user-provided or temporary scratch directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (not (equal (car (reverse args)) "--no-skip")))
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64-rt-data-core" (lambda ((wd str)) (run-suite wd))))))

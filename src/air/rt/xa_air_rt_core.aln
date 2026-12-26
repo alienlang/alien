@@ -588,7 +588,7 @@
         nil))))
 
 ;; Core number and predicate routines rt_variadic_add through rt_mul2_fold (part 3 of 3 of xa-air-rt-core-num-routines).
-(def- xa-air-rt-core-num-part-3 ()
+(def- xa-air-rt-core-num-part-3 (lazy-p)
   (let ((vops
          (xa-air-rt-sub-rows
            '(routine __NM__ ((args val) (argc i64) (argv i64)) -> (val) (attrs noguard)
@@ -612,29 +612,23 @@
            '(__NM__ __INIT__ __OP__)
            '((routine "rt_variadic_add" 0 "rt_add2")
              (routine "rt_variadic_mul" 8 "rt_mul2"))
-           nil)))
+           nil))
+        (mul-l
+          '(routine "rt_b_mul" ((argc i64) (argv ptr)) -> (val) (attrs noguard)
+            (xa-lazy-rt w2p
+              "(routine \"rt_b_mul\" ((argc i64) (argv ptr)) -> (val) (attrs noguard) (impl (aarch64-os (tailcall \"rt_variadic_mul\" (nil) argc (ptr->i64 argv))) (aarch64 (let ((acc i64 8) (i i64 0)) (while (< i argc) (let ((w i64 (val->i64 (loadx val argv i 8 0)))) (if (!= (and w 7) 0) (tailcall \"rt_variadic_mul\" (nil) argc (ptr->i64 argv))) (let* ((a i64 (sar acc 3)) (p i64 (* a w)) (hi i64 (mulh a w))) (if (!= hi (sar p 63)) (tailcall \"rt_variadic_mul\" (nil) argc (ptr->i64 argv))) (set! acc p) (set! i (+ i 1))))) (ret (i64->val acc)))) (portable (tailcall \"rt_variadic_mul\" (nil) argc (ptr->i64 argv)))))")))
+        (sub-l
+          '(routine "rt_b_sub" ((argc i64) (argv ptr)) -> (val) (attrs noguard)
+            (xa-lazy-rt w2p
+              "(routine \"rt_b_sub\" ((argc i64) (argv ptr)) -> (val) (attrs noguard) (if (< argc 1) (progn (call-void \"rt_err_arity\") (ret (nil)))) (impl (aarch64-os (progn)) (aarch64 (let ((w0 i64 (val->i64 (load val argv 0)))) (if (== (and w0 7) 0) (if (== argc 1) (if (!= w0 -9223372036854775808) (ret (i64->val (- 0 w0)))) (let ((acc i64 w0) (i i64 1) (ok i64 1)) (while (< i argc) (let ((wi i64 (val->i64 (loadx val argv i 8 0)))) (if (!= (and wi 7) 0) (progn (set! ok 0) (break))) (let ((d i64 (- acc wi))) (if (< (and (xor acc wi) (xor acc d)) 0) (progn (set! ok 0) (break))) (set! acc d) (set! i (+ i 1))))) (if (!= ok 0) (ret (i64->val acc)))))))) (portable (progn))) (let* ((av i64 (ptr->i64 argv)) (first val (loadx val (i64->ptr av) 0 8 0))) (if (== argc 1) (tailcall \"rt_sub2\" (i64->val 0) first)) (let ((acc val first) (f64_fold i64 0) (i i64 1)) (if (and (>= argc 3) (!= (call \"rt_variadic_f64p\" first) 0)) (set! f64_fold (call \"rt_variadic_f64p\" (loadx val (i64->ptr av) 1 8 0)))) (while (< i argc) (let ((elem val (loadx val (i64->ptr av) i 8 0))) (if (and (!= f64_fold 0) (== (call \"rt_variadic_f64p\" elem) 0)) (progn (call-void \"rt_err_expects\" (data \"rt_d_ef_f64\") (val->i64 elem)) (ret (nil)))) (set! acc (call \"rt_sub2\" acc elem)) (set! i (+ i 1)))) (ret acc))))"))))
     (cons (car vops)
       (cons
-        '(routine "rt_b_mul" ((argc i64) (argv ptr)) -> (val)
-           (attrs noguard)
-           (tailcall "rt_variadic_mul" (nil) argc (ptr->i64 argv)))
+        (if lazy-p mul-l (xa-air-rt-parse-s-eval (nth 2 (nth 6 mul-l))))
         (cons (car (cdr vops))
           (cons
             ;; Variadic - (first-class or apply), alien-eval's xae-b-sub: one argument negates; when the first two of
             ;; three or more arguments are boxed f64 the fold is f64 and a later non-f64 raises expected f64.
-            '(routine "rt_b_sub" ((argc i64) (argv ptr)) -> (val) (attrs noguard)
-              (if (< argc 1) (progn (call-void "rt_err_arity") (ret (nil))))
-              (let* ((av i64 (ptr->i64 argv)) (first val (loadx val (i64->ptr av) 0 8 0)))
-                (if (== argc 1) (tailcall "rt_sub2" (i64->val 0) first))
-                (let ((acc val first) (f64_fold i64 0) (i i64 1))
-                  (if (and (>= argc 3) (!= (call "rt_variadic_f64p" first) 0))
-                     (set! f64_fold (call "rt_variadic_f64p" (loadx val (i64->ptr av) 1 8 0))))
-                  (while (< i argc)
-                    (let ((elem val (loadx val (i64->ptr av) i 8 0)))
-                      (if (and (!= f64_fold 0) (== (call "rt_variadic_f64p" elem) 0))
-                         (progn (call-void "rt_err_expects" (data "rt_d_ef_f64") (val->i64 elem)) (ret (nil))))
-                      (set! acc (call "rt_sub2" acc elem)) (set! i (+ i 1))))
-                  (ret acc))))
+            (if lazy-p sub-l (xa-air-rt-parse-s-eval (nth 2 (nth 6 sub-l))))
             ;; Slow paths of direct (+ a b c ...) / (- ...) / (* ...) folds when accumulator is boxed f64.
             (xa-air-rt-sub-rows
               '(routine __NM__ ((a val) (b val)) -> (val) (attrs noguard)
@@ -678,7 +672,14 @@
 ;; Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, 64-bit bitops, comparisons, eq, and type predicates.
 (def- xa-air-rt-core-num-routines ()
   (->> (xa-air-rt-core-bitop-routines)
-    (xa-append-fast (xa-air-rt-core-num-part-3))
+    (xa-append-fast (xa-air-rt-core-num-part-3 nil))
+    (xa-append-fast (xa-air-rt-core-num-part-2))
+    (xa-append-fast (xa-air-rt-core-num-part-1))))
+
+;; Lazy M4a core number routines keeping variadic mul/sub parse-s shells unexpanded until reachable.
+(def- xa-air-rt-core-num-routines-lazy ()
+  (->> (xa-air-rt-core-bitop-routines)
+    (xa-append-fast (xa-air-rt-core-num-part-3 t))
     (xa-append-fast (xa-air-rt-core-num-part-2))
     (xa-append-fast (xa-air-rt-core-num-part-1))))
 
@@ -1028,7 +1029,7 @@
   (->> (xa-air-rt-core-vec-io-routines-lazy)
     (xa-append-fast (xa-air-rt-core-str-routines-lazy))
     (xa-append-fast (xa-air-rt-core-list-routines-lazy))
-    (xa-append-fast (xa-air-rt-core-num-routines))
+    (xa-append-fast (xa-air-rt-core-num-routines-lazy))
     (xa-append-fast (xa-air-rt-core-gc-routines-lazy))
     (xa-append-fast (xa-air-rt-core-io-err-routines-lazy))))
 
