@@ -582,6 +582,236 @@
          (_c3 (assert-true (f64= (f64-vec-ref p-lo4 0) (f64-vec-ref p-lo4 2)) "log min-gain threshold scales with G^2")))
     0))
 
+;; Test 5e: Zero-weight MSE residual overflow (0.0 * +-Inf = NaN) must resolve via the
+;; unscaled zero-weight-guarded path (preserving subnormal targets bit-exactly) and ignore
+;; zero-weight outliers in compute-base-score across scalar (n < 64) and SIMD (n >= 64) paths.
+(def build-zw-x ((out !f64-vec) (i i64) (n i64) (zw-idx i64)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((xv (cond ((fx= i zw-idx) 0.0) ((fx< i (fxshr n 1)) 1.0) (t 2.0))))
+      (build-zw-x (f64-vec-set out i xv) (fx+ i 1) n zw-idx))))
+
+(def build-zw-y ((out !f64-vec) (i i64) (n i64) (zw-idx i64) (y0 f64) (ya f64) (yb f64))
+  -> f64-vec
+  (if (fx>= i n) out
+    (let ((yv (cond ((fx= i zw-idx) y0) ((fx< i (fxshr n 1)) ya) (t yb))))
+      (build-zw-y (f64-vec-set out i yv) (fx+ i 1) n zw-idx y0 ya yb))))
+
+(def build-zw-w ((out !f64-vec) (i i64) (n i64) (zw-idx i64)) -> f64-vec
+  (if (fx>= i n) out
+    (build-zw-w (f64-vec-set out i (if (fx= i zw-idx) 0.0 1.0)) (fx+ i 1) n zw-idx)))
+
+(def assert-vec-bits-eq ((a f64-vec) (b f64-vec) (i i64) (n i64) (msg str)) -> i64
+  (if (fx>= i n) 0
+    (let ((va (f64-vec-ref a i)) (vb (f64-vec-ref b i)))
+      (if (and (f64= (f64- va va) 0.0) (u64= (f64->bits va) (f64->bits vb)))
+        (assert-vec-bits-eq a b (fx+ i 1) n msg)
+        (error (cat "FAIL: " msg " i=" (str i) " a=" (f64->str va) " b=" (f64->str vb)))))))
+
+(def assert-f64-bits-eq ((a f64) (b f64) (msg str)) -> i64
+  (if (and (f64= (f64- a a) 0.0) (u64= (f64->bits a) (f64->bits b)))
+    0
+    (error (cat "FAIL: " msg " a=" (f64->str a) " b=" (f64->str b)))))
+
+(def check-zw-case ((n i64) (zw-idx i64) (tag str)) -> i64
+  (let* ((x (build-zw-x (f64-vec-make n 0.0) 0 n zw-idx))
+         (w (build-zw-w (f64-vec-make n 0.0) 0 n zw-idx))
+         (y-out (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx -1.0e308 1.5e308 1.0e308))
+         (y-ref (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx 0.0 1.5e308 1.0e308))
+         (cfg (gb/make-gbdtcfg 2 2 8 0.25 1.0 0.0 1.0 1 42))
+         (po-out (gb/gbdt-predict (gb/gbdt-fit x y-out w n 1 cfg) x n))
+         (po-ref (gb/gbdt-predict (gb/gbdt-fit x y-ref w n 1 cfg) x n))
+         (pl-out (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x y-out w n 1 4 cfg) x n))
+         (pl-ref (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x y-ref w n 1 4 cfg) x n))
+         (_1 (assert-vec-bits-eq po-out po-ref 0 n (cat tag " oblivious fit parity")))
+         (_2 (assert-vec-bits-eq pl-out pl-ref 0 n (cat tag " leafwise fit parity")))
+         ;; Margin boosting with small active targets and 0-weight overflowing outlier row.
+         (bm (f64-vec-set (f64-vec-make n 0.0) zw-idx 1.0e308))
+         (ym-out (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx -1.0e308 1.0 2.0))
+         (ym-ref (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx 0.0 1.0 2.0))
+         (pmo-out (gb/gbdt-predict-margin (gb/gbdt-fit-margin x ym-out w n 1 bm cfg) x n bm))
+         (pmo-ref (gb/gbdt-predict-margin (gb/gbdt-fit-margin x ym-ref w n 1 bm cfg) x n bm))
+         (pml-out (gb/gbdt-predict-leafwise-margin
+                    (gb/gbdt-fit-leafwise-margin x ym-out w n 1 bm 4 cfg) x n bm))
+         (pml-ref (gb/gbdt-predict-leafwise-margin
+                    (gb/gbdt-fit-leafwise-margin x ym-ref w n 1 bm 4 cfg) x n bm))
+         (act-lo (if (fx= zw-idx 0) 1 0))
+         (act-hi (if (fx= zw-idx (fx- n 1)) (fx- n 2) (fx- n 1)))
+         (_3 (assert-true (f64< (f64-vec-ref pmo-out act-lo) (f64-vec-ref pmo-out act-hi))
+               (cat tag " margin oblivious splits active classes")))
+         (_4 (assert-true (f64< (f64-vec-ref pml-out act-lo) (f64-vec-ref pml-out act-hi))
+               (cat tag " margin leafwise splits active classes")))
+         (_5 (assert-vec-bits-eq pmo-out pmo-ref 0 n
+               (cat tag " margin oblivious bit-exact")))
+         (_6 (assert-vec-bits-eq pml-out pml-ref 0 n
+               (cat tag " margin leafwise bit-exact"))))
+    0))
+
+;; Verifies zero-weight +-Inf residual overflow never invokes 0.25 scaling on active rows,
+;; preserving subnormal 5e-324 and 1e-16 targets bit-exactly with clean reference.
+(def check-zw-subnormal-case ((n i64) (zw-idx i64) (bm-zw f64) (y-zw f64) (yb f64) (tag str))
+  -> i64
+  (let* ((x (build-zw-x (f64-vec-make n 0.0) 0 n zw-idx))
+         (w (build-zw-w (f64-vec-make n 0.0) 0 n zw-idx))
+         (bm (f64-vec-set (f64-vec-make n 0.0) zw-idx bm-zw))
+         (y-out (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx y-zw 0.0 yb))
+         (y-ref (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx 0.0 0.0 yb))
+         (cfg (gb/make-gbdtcfg 1 1 8 1.0 0.0 0.0 1.0 1 42))
+         (po-out (gb/gbdt-predict-margin (gb/gbdt-fit-margin x y-out w n 1 bm cfg) x n bm))
+         (po-ref (gb/gbdt-predict-margin (gb/gbdt-fit-margin x y-ref w n 1 bm cfg) x n bm))
+         (pl-out (gb/gbdt-predict-leafwise-margin
+                   (gb/gbdt-fit-leafwise-margin x y-out w n 1 bm 2 cfg) x n bm))
+         (pl-ref (gb/gbdt-predict-leafwise-margin
+                   (gb/gbdt-fit-leafwise-margin x y-ref w n 1 bm 2 cfg) x n bm))
+         (act-lo (if (fx= zw-idx 0) 1 0))
+         (act-hi (if (fx= zw-idx (fx- n 1)) (fx- n 2) (fx- n 1)))
+         (_1 (assert-vec-bits-eq po-out po-ref 0 n (cat tag " obl bit-exact")))
+         (_2 (assert-vec-bits-eq pl-out pl-ref 0 n (cat tag " lw bit-exact")))
+         (_3 (assert-f64-bits-eq (f64-vec-ref po-out act-lo) 0.0 (cat tag " obl act-lo")))
+         (_4 (if (f64= yb 5e-324)
+               (assert-f64-bits-eq (f64-vec-ref po-out act-hi) 5e-324 (cat tag " obl act-hi"))
+               (assert-near (f64-vec-ref po-out act-hi) yb (f64* yb 1e-14)
+                 (cat tag " obl act-hi"))))
+         (_5 (assert-f64-bits-eq (f64-vec-ref pl-out act-lo) 0.0 (cat tag " lw act-lo")))
+         (_6 (if (f64= yb 5e-324)
+               (assert-f64-bits-eq (f64-vec-ref pl-out act-hi) 5e-324 (cat tag " lw act-hi"))
+               (assert-near (f64-vec-ref pl-out act-hi) yb (f64* yb 1e-14)
+                 (cat tag " lw act-hi")))))
+    0))
+
+;; Verifies compute-base-score ignores zero-weight outlier labels (e.g. y[zw] = +-1.79e308)
+;; so active 1e-16 and 5e-324 base scores and fits remain bit-exact with clean reference.
+(def check-zw-base-score-case ((n i64) (zw-idx i64) (y-zw f64) (yb f64) (tag str)) -> i64
+  (let* ((x (build-zw-x (f64-vec-make n 0.0) 0 n zw-idx))
+         (w (build-zw-w (f64-vec-make n 0.0) 0 n zw-idx))
+         (y-out (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx y-zw 0.0 yb))
+         (y-ref (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx 0.0 0.0 yb))
+         (cfg (gb/make-gbdtcfg 1 1 8 1.0 0.0 0.0 1.0 1 42))
+         (mo-out (gb/gbdt-fit x y-out w n 1 cfg))
+         (mo-ref (gb/gbdt-fit x y-ref w n 1 cfg))
+         (ml-out (gb/gbdt-fit-leafwise x y-out w n 1 2 cfg))
+         (ml-ref (gb/gbdt-fit-leafwise x y-ref w n 1 2 cfg))
+         (_1 (assert-f64-bits-eq (gb/gbdtmodel-base-score mo-out)
+               (gb/gbdtmodel-base-score mo-ref) (cat tag " obl base-score")))
+         (_2 (assert-f64-bits-eq (gb/leafgbdtmodel-base-score ml-out)
+               (gb/leafgbdtmodel-base-score ml-ref) (cat tag " lw base-score")))
+         (_3 (assert-true (f64> (gb/gbdtmodel-base-score mo-out) 0.0)
+               (cat tag " base-score positive")))
+         (po-out (gb/gbdt-predict mo-out x n))
+         (po-ref (gb/gbdt-predict mo-ref x n))
+         (pl-out (gb/gbdt-predict-leafwise ml-out x n))
+         (pl-ref (gb/gbdt-predict-leafwise ml-ref x n))
+         (_4 (assert-vec-bits-eq po-out po-ref 0 n (cat tag " obl fit parity")))
+         (_5 (assert-vec-bits-eq pl-out pl-ref 0 n (cat tag " lw fit parity"))))
+    0))
+
+;; Verifies genuine active-row overflow alongside a zero-weight overflow row still falls
+;; back cleanly to 0.25-scaled grad-hess-mse-scaled and matches clean reference bit-exactly.
+(def check-zw-active-overflow-case ((n i64) (zw-idx i64) (tag str)) -> i64
+  (let* ((x (build-zw-x (f64-vec-make n 0.0) 0 n zw-idx))
+         (w (build-zw-w (f64-vec-make n 0.0) 0 n zw-idx))
+         (bm (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx 1.0e308 -1.0e308 1.0e308))
+         (y-out (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx -1.0e308 1.0e308 -1.0e308))
+         (y-ref (build-zw-y (f64-vec-make n 0.0) 0 n zw-idx 0.0 1.0e308 -1.0e308))
+         (cfg (gb/make-gbdtcfg 2 1 8 0.1 1.0 0.1 1.0 1 42))
+         (po-out (gb/gbdt-predict-margin (gb/gbdt-fit-margin x y-out w n 1 bm cfg) x n bm))
+         (po-ref (gb/gbdt-predict-margin (gb/gbdt-fit-margin x y-ref w n 1 bm cfg) x n bm))
+         (pl-out (gb/gbdt-predict-leafwise-margin
+                   (gb/gbdt-fit-leafwise-margin x y-out w n 1 bm 2 cfg) x n bm))
+         (pl-ref (gb/gbdt-predict-leafwise-margin
+                   (gb/gbdt-fit-leafwise-margin x y-ref w n 1 bm 2 cfg) x n bm))
+         (_1 (assert-vec-bits-eq po-out po-ref 0 n (cat tag " obl active-ovf parity")))
+         (_2 (assert-vec-bits-eq pl-out pl-ref 0 n (cat tag " lw active-ovf parity"))))
+    0))
+
+;; Verifies all-finite per-row gradients whose SIMD sum overflows (+Inf or +Inf+-Inf=NaN)
+;; stay finite and exact, while a zero-weight NaN row amidst overflowing finite sums is caught.
+(def test-sum-overflow-all-finite () -> i64
+  (let* ((n 64)
+         (x64 (build-zw-x (f64-vec-make n 0.0) 0 n -1))
+         (w64 (f64-vec-make n 1.0))
+         (bm64 (f64-vec-make n 0.0))
+         (cfg (gb/make-gbdtcfg 1 1 8 0.5 0.0 0.0 1.0 1 42))
+         ;; 1. 64 finite rows summing to +Inf (32 x +1.5e308 and 32 x +1.4e308).
+         (y-pos (build-zw-y (f64-vec-make n 0.0) 0 n -1 0.0 -1.5e308 -1.4e308))
+         (po1 (gb/gbdt-predict-margin
+                (gb/gbdt-fit-margin x64 y-pos w64 n 1 bm64 cfg) x64 n bm64))
+         (pl1 (gb/gbdt-predict-leafwise-margin
+                (gb/gbdt-fit-leafwise-margin x64 y-pos w64 n 1 bm64 2 cfg) x64 n bm64))
+         (_1 (assert-near (f64-vec-ref po1 0) -7.5e307 1.0e295 "sum-ovf +Inf obl lo"))
+         (_2 (assert-near (f64-vec-ref po1 63) -7.0e307 1.0e295 "sum-ovf +Inf obl hi"))
+         (_3 (assert-near (f64-vec-ref pl1 0) -7.5e307 1.0e295 "sum-ovf +Inf lw lo"))
+         (_4 (assert-near (f64-vec-ref pl1 63) -7.0e307 1.0e295 "sum-ovf +Inf lw hi"))
+         ;; 2. 64 finite rows whose sum cancels +Inf + -Inf = NaN (32 each of +-1.5e308).
+         (y-mix (build-zw-y (f64-vec-make n 0.0) 0 n -1 0.0 -1.5e308 1.5e308))
+         (po2 (gb/gbdt-predict-margin
+                (gb/gbdt-fit-margin x64 y-mix w64 n 1 bm64 cfg) x64 n bm64))
+         (pl2 (gb/gbdt-predict-leafwise-margin
+                (gb/gbdt-fit-leafwise-margin x64 y-mix w64 n 1 bm64 2 cfg) x64 n bm64))
+         (_5 (assert-near (f64-vec-ref po2 0) -7.5e307 1.0e295 "sum-ovf NaN-sum obl lo"))
+         (_6 (assert-near (f64-vec-ref po2 63) 7.5e307 1.0e295 "sum-ovf NaN-sum obl hi"))
+         (_7 (assert-near (f64-vec-ref pl2 0) -7.5e307 1.0e295 "sum-ovf NaN-sum lw lo"))
+         (_8 (assert-near (f64-vec-ref pl2 63) 7.5e307 1.0e295 "sum-ovf NaN-sum lw hi"))
+         ;; 3. 64 finite +1.5e308/+1.4e308 rows plus 1 zero-weight NaN tail row (n = 65).
+         (n65 65)
+         (x65 (build-zw-x (f64-vec-make n65 0.0) 0 n65 64))
+         (w65 (build-zw-w (f64-vec-make n65 0.0) 0 n65 64))
+         (bm65 (f64-vec-set (f64-vec-make n65 0.0) 64 1.0e308))
+         (y65-out (build-zw-y (f64-vec-make n65 0.0) 0 n65 64 -1.0e308 -1.5e308 -1.4e308))
+         (y65-ref (build-zw-y (f64-vec-make n65 0.0) 0 n65 64 0.0 -1.5e308 -1.4e308))
+         (po3-out (gb/gbdt-predict-margin
+                    (gb/gbdt-fit-margin x65 y65-out w65 n65 1 bm65 cfg) x65 n65 bm65))
+         (po3-ref (gb/gbdt-predict-margin
+                    (gb/gbdt-fit-margin x65 y65-ref w65 n65 1 bm65 cfg) x65 n65 bm65))
+         (ml3-out (gb/gbdt-fit-leafwise-margin x65 y65-out w65 n65 1 bm65 2 cfg))
+         (ml3-ref (gb/gbdt-fit-leafwise-margin x65 y65-ref w65 n65 1 bm65 2 cfg))
+         (pl3-out (gb/gbdt-predict-leafwise-margin ml3-out x65 n65 bm65))
+         (pl3-ref (gb/gbdt-predict-leafwise-margin ml3-ref x65 n65 bm65))
+         (_9 (assert-vec-bits-eq po3-out po3-ref 0 n65 "sum-ovf+zw obl bit-exact"))
+         (_10 (assert-vec-bits-eq pl3-out pl3-ref 0 n65 "sum-ovf+zw lw bit-exact")))
+    0))
+
+(def test-zero-weight-mse-overflow () -> i64
+  (let* (;; Scalar (n = 10), exact SIMD boundary (n = 64, last lane 63), and tail (n = 65).
+         (_1 (check-zw-case 10 0 "zw-n10-first"))
+         (_2 (check-zw-case 10 9 "zw-n10-last"))
+         (_3 (check-zw-case 64 63 "zw-n64-lane63"))
+         (_4 (check-zw-case 65 0 "zw-n65-first"))
+         (_5 (check-zw-case 65 64 "zw-n65-last"))
+         ;; Subnormal 5e-324 & 1e-16 bit-exact parity for both +Inf and -Inf residual signs.
+         (_6 (check-zw-subnormal-case 10 0 1.0e308 -1.0e308 5e-324 "sub-n10-0-pinf"))
+         (_7 (check-zw-subnormal-case 10 9 -1.0e308 1.0e308 5e-324 "sub-n10-9-ninf"))
+         (_8 (check-zw-subnormal-case 64 63 1.0e308 -1.0e308 5e-324 "sub-n64-63-pinf"))
+         (_9 (check-zw-subnormal-case 64 63 -1.0e308 1.0e308 5e-324 "sub-n64-63-ninf"))
+         (_10 (check-zw-subnormal-case 65 0 1.0e308 -1.0e308 5e-324 "sub-n65-0-pinf"))
+         (_11 (check-zw-subnormal-case 65 64 -1.0e308 1.0e308 5e-324 "sub-n65-64-ninf"))
+         (_12 (check-zw-subnormal-case 10 0 1.0e308 -1.0e308 1e-16 "sm16-n10-0-pinf"))
+         (_13 (check-zw-subnormal-case 64 63 -1.0e308 1.0e308 1e-16 "sm16-n64-63-ninf"))
+         (_14 (check-zw-subnormal-case 65 64 1.0e308 -1.0e308 1e-16 "sm16-n65-64-pinf"))
+         ;; compute-base-score ignores zero-weight +-1.79e308 rows on 1e-16 & 5e-324 targets.
+         (_15 (check-zw-base-score-case 10 0 1.79e308 1e-16 "bs-n10-1e16-pos"))
+         (_16 (check-zw-base-score-case 64 63 -1.79e308 1e-16 "bs-n64-1e16-neg"))
+         (_17 (check-zw-base-score-case 65 0 1.79e308 5e-324 "bs-n65-0-sub-pos"))
+         (_17b (check-zw-base-score-case 65 64 -1.79e308 (f64* 2.0 5e-324)
+                 "bs-n65-64-sub-neg"))
+         ;; Small-weight underflow guard: w[act]=1e-50, y[act]=1e-300, w[zw]=0, y[zw]=1.0.
+         (xu (mk-f64 (list 0.0 1.0 2.0 3.0)))
+         (wu (mk-f64 (list 0.0 1e-50 1e-50 1e-50)))
+         (yu-out (mk-f64 (list 1.0 0.0 1e-300 1e-300)))
+         (yu-ref (mk-f64 (list 0.0 0.0 1e-300 1e-300)))
+         (cfgu (gb/make-gbdtcfg 1 1 4 0.5 0.0 0.0 1.0 1 42))
+         (mu-out (gb/gbdt-fit xu yu-out wu 4 1 cfgu))
+         (mu-ref (gb/gbdt-fit xu yu-ref wu 4 1 cfgu))
+         (_18 (assert-f64-bits-eq (gb/gbdtmodel-base-score mu-out)
+                (gb/gbdtmodel-base-score mu-ref) "bs-small-w-underflow"))
+         (_19 (assert-true (f64> (gb/gbdtmodel-base-score mu-out) 0.0)
+                "bs-small-w-underflow positive"))
+         ;; Active overflow alongside zero-weight overflow uses 0.25-scaled fallback cleanly.
+         (_20 (check-zw-active-overflow-case 10 0 "act-ovf-n10"))
+         (_21 (check-zw-active-overflow-case 65 64 "act-ovf-n65"))
+         ;; Opus L1: all-finite per-row gradients whose SIMD sum overflows.
+         (_22 (test-sum-overflow-all-finite)))
+    0))
+
 (def main () -> str !try
   (let* ((_1 (test-exact-mse-newton))
          (_2 (test-xor-logloss))
@@ -591,6 +821,7 @@
          (_5b (test-underflow-and-scale-pins))
          (_5c (test-split-gain-log-ranking))
          (_5d (test-split-gain-mutant-pins))
+         (_5e (test-zero-weight-mse-overflow))
          (_6 (test-validation-and-bounds))
          (_7 (test-forged-models-and-cycles)))
     "M22_GBDT_OK"))

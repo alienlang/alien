@@ -386,24 +386,42 @@
         ((or (not (f64-finite-p cs)) (not (f64> cs 0.0)) (f64> cs 1.0))
          (error "gbdt-fit: col-subsample must be in (0, 1]"))
         (t 0))))
+  ;; Computes weighted sum (wy, ws) skipping w[i] == 0.0 rows.
   (def- weighted-y-sum ((y f64-vec) (w f64-vec) (i i64) (n i64) (wy f64) (ws f64)) -> vec
     (if (fx>= i n)
       (vec wy ws)
       (let ((wi (f64-vec-ref w i)))
-        (weighted-y-sum y w (fx+ i 1) n (f64+ wy (f64* wi (f64-vec-ref y i))) (f64+ ws wi)))))
-  ;; Division-scaled weighted sum avoiding overflow/underflow for extreme weight or label scales.
+        (if (f64= wi 0.0)
+          (weighted-y-sum y w (fx+ i 1) n wy ws)
+          (weighted-y-sum y w (fx+ i 1) n
+            (f64+ wy (f64* wi (f64-vec-ref y i))) (f64+ ws wi))))))
+  ;; Division-scaled weighted sum skipping w[i] == 0.0 rows to avoid overflow/underflow.
   (def- weighted-y-sum-scaled ((y f64-vec) (w f64-vec) (mw f64) (my f64)
                                (i i64) (n i64) (wy f64) (ws f64)) -> vec
     (if (fx>= i n)
       (vec wy ws)
-      (let* ((wn (f64/ (f64-vec-ref w i) mw))
-             (yn (if (f64> my 0.0) (f64/ (f64-vec-ref y i) my) 0.0)))
-        (weighted-y-sum-scaled y w mw my (fx+ i 1) n (f64+ wy (f64* wn yn)) (f64+ ws wn)))))
-  ;; Compute overflow-safe weighted constant base score from validated y, w and max scales.
-  (def- compute-base-score ((y f64-vec) (w f64-vec) (n i64) (loss i64) (max-y f64) (max-w f64)) -> f64
+      (let ((wi (f64-vec-ref w i)))
+        (if (f64= wi 0.0)
+          (weighted-y-sum-scaled y w mw my (fx+ i 1) n wy ws)
+          (let* ((wn (f64/ wi mw))
+                 (yn (if (f64> my 0.0) (f64/ (f64-vec-ref y i) my) 0.0)))
+            (weighted-y-sum-scaled y w mw my (fx+ i 1) n
+              (f64+ wy (f64* wn yn)) (f64+ ws wn)))))))
+  ;; Maximum |y[i]| over active (w[i] > 0.0) rows so zero-weight rows never distort scale.
+  (def- max-active-abs-y ((y f64-vec) (w f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (cond
+      ((fx>= i n) mx)
+      ((f64> (f64-vec-ref w i) 0.0)
+       (let ((av (f64-abs (f64-vec-ref y i))))
+         (max-active-abs-y y w (fx+ i 1) n (if (f64> av mx) av mx))))
+      (t (max-active-abs-y y w (fx+ i 1) n mx))))
+  ;; Compute overflow-safe weighted constant base score from validated y, w and max-w.
+  (def- compute-base-score ((y f64-vec) (w f64-vec) (n i64) (loss i64) (max-w f64)) -> f64
     (let* ((_ (if (not (f64> max-w 0.0)) (error "gbdt-fit: total weight must be positive") 0))
+           (max-y (max-active-abs-y y w 0 n 0.0))
            (mean-y
-             (if (and (f64> max-w 1e-100) (f64< max-w 1e100) (f64> max-y 1e-100) (f64< max-y 1e100))
+             (if (and (f64> max-w 1e-100) (f64< max-w 1e100)
+                      (f64> max-y 1e-100) (f64< max-y 1e100))
                (let* ((s (weighted-y-sum y w 0 n 0.0 0.0))
                       (wy (at s 0))
                       (ws (at s 1)))
@@ -424,14 +442,19 @@
                   ((f64> mean-y (f64- 1.0 1e-7)) (f64- 1.0 1e-7))
                   (t mean-y))))
           (mp/log (f64/ p (f64- 1.0 p)))))))
-  ;; Fill MSE gradients g[i] = w[i]*(f[i]-y[i]) and reuse w as h; returns #(g w max|g|).
+  ;; Fill MSE gradients g[i] = w[i]*(f[i]-y[i]) guarding w[i] == 0.0 before subtraction;
+  ;; returns #(g w max|g|). Keep gmax as the else-arm so NaN in gmax is never swallowed.
   (def- grad-hess-mse ((preds f64-vec) (y f64-vec) (w f64-vec)
                        (g !f64-vec) (i i64) (n i64) (gmax f64) (gmin f64)) -> vec
     (if (fx>= i n)
       (vec g w (if (f64> (f64- 0.0 gmin) gmax) (f64- 0.0 gmin) gmax))
-      (let ((gi (f64* (f64-vec-ref w i) (f64- (f64-vec-ref preds i) (f64-vec-ref y i)))))
+      (let* ((wi (f64-vec-ref w i))
+             (gi (if (f64= wi 0.0)
+                   0.0
+                   (f64* wi (f64- (f64-vec-ref preds i) (f64-vec-ref y i))))))
         (grad-hess-mse preds y w (f64-vec-set g i gi) (fx+ i 1) n
-          (if (f64> gi gmax) gi gmax) (if (f64< gi gmin) gi gmin)))))
+          (if (or (f64> gi gmax) (not (f64= gi gi))) gi gmax)
+          (if (f64< gi gmin) gi gmin)))))
   ;; Clamps a finite logit into [-50.0, 50.0], preserving NaN (private unboxed helper for grad-hess-log).
   (def- clamp-logit-g ((z f64)) -> f64
     (cond ((not (f64= z z)) z) ((f64< z -50.0) -50.0) ((f64> z 50.0) 50.0) (t z)))
@@ -447,15 +470,21 @@
              (hi (f64* wi (f64* pi (f64- 1.0 pi)))))
         (grad-hess-log preds y w (f64-vec-set g i gi) (f64-vec-set h i hi) (fx+ i 1) n
           (if (f64> gi gmax) gi gmax) (if (f64< gi gmin) gi gmin)))))
-  ;; Fill 0.25-scaled MSE gradients when unscaled w[i]*(f[i]-y[i]) overflows f64; returns #(g w max|g| 4.0).
+  ;; Fill 0.25-scaled MSE gradients when active rows overflow; returns #(g w max|g| 4.0).
+  ;; Keep gmax as the else-arm so NaN in gmax is never swallowed.
   (def- grad-hess-mse-scaled ((preds f64-vec) (y f64-vec) (w f64-vec)
                               (g !f64-vec) (i i64) (n i64) (gmax f64) (gmin f64)) -> vec
     (if (fx>= i n)
       (vec g w (if (f64> (f64- 0.0 gmin) gmax) (f64- 0.0 gmin) gmax) 4.0)
-      (let ((gi (f64* (f64-vec-ref w i)
-                      (f64- (f64* 0.25 (f64-vec-ref preds i)) (f64* 0.25 (f64-vec-ref y i))))))
+      (let* ((wi (f64-vec-ref w i))
+             (gi (if (f64= wi 0.0)
+                   0.0
+                   (f64* wi
+                         (f64- (f64* 0.25 (f64-vec-ref preds i))
+                               (f64* 0.25 (f64-vec-ref y i)))))))
         (grad-hess-mse-scaled preds y w (f64-vec-set g i gi) (fx+ i 1) n
-          (if (f64> gi gmax) gi gmax) (if (f64< gi gmin) gi gmin)))))
+          (if (or (f64> gi gmax) (not (f64= gi gi))) gi gmax)
+          (if (f64< gi gmin) gi gmin)))))
   ;; 8-wide AVX-512 vectorized MSE/logistic gradient helpers (grad-hess-log kept untouched with @opt-hot!).
   (def- gh-max-simd ((v &f64-vec) (i i64) (n i64) (mx f64)) -> f64
     (if (fx>= i n) mx (let ((x (f64-vec-ref v i))) (gh-max-simd v (fx+ i 1) n (if (f64> x mx) x mx)))))
@@ -469,17 +498,25 @@
     (if (fx>= i n) g (gh-log-g-v pv y w (fx+ i 1) n (f64-vec-set g i (f64* (f64-vec-ref w i) (f64- (f64-vec-ref pv i) (f64-vec-ref y i)))))))
   (def- gh-log-h-v ((pv f64-vec) (w f64-vec) (i i64) (n i64) (h !f64-vec)) -> !f64-vec
     (if (fx>= i n) h (let ((pi (f64-vec-ref pv i))) (gh-log-h-v pv w (fx+ i 1) n (f64-vec-set h i (f64* (f64-vec-ref w i) (f64* pi (f64- 1.0 pi))))))))
-  ;; Dispatch gradient/Hessian pass by loss tag; returns #(g h max|g| g-pre) (8-wide AVX-512, reused h0, 0 ULP).
+  ;; Two-tier scalar MSE fallback: try zero-weight-guarded unscaled pass first (bit-exact
+  ;; on subnormals), and only use 0.25 scaling when an active (w[i] > 0.0) row overflows.
+  (def- grad-hess-mse-fallback ((preds f64-vec) (y f64-vec) (w f64-vec) (n i64)) -> vec
+    (let ((r (grad-hess-mse preds y w (f64-vec-make n 0.0) 0 n 0.0 0.0)))
+      (if (f64-finite-p (at r 2))
+        (vec (at r 0) (at r 1) (at r 2) 1.0)
+        (grad-hess-mse-scaled preds y w (f64-vec-make n 0.0) 0 n 0.0 0.0))))
+  ;; Dispatch gradient/Hessian pass by loss tag; returns #(g h max|g| g-pre) (AVX-512 fast).
   (def- grad-hess-pass ((preds f64-vec) (y f64-vec) (w f64-vec) (loss i64) (n i64)) -> vec
     (cond
       ((fx= loss 1)
        (if (fx>= n 64)
-         (let* (((g1 !f64-vec) (gh-mse-v preds y w 0 n (f64-vec-make n 0.0)))
+         (let* ((g1 (gh-mse-v preds y w 0 n (f64-vec-make n 0.0)))
                 (gmx (gh-max-simd g1 0 n 0.0)) (gmn (f64- 0.0 (gh-min-simd g1 0 n 0.0)))
-                (mg (if (f64> gmn gmx) gmn gmx)))
-           (if (f64-finite-p mg) (vec g1 w mg 1.0) (grad-hess-mse-scaled preds y w (f64-vec-make n 0.0) 0 n 0.0 0.0)))
-         (let ((r (grad-hess-mse preds y w (f64-vec-make n 0.0) 0 n 0.0 0.0)))
-           (if (f64-finite-p (at r 2)) (vec (at r 0) (at r 1) (at r 2) 1.0) (grad-hess-mse-scaled preds y w (f64-vec-make n 0.0) 0 n 0.0 0.0)))))
+                (mg (if (f64> gmn gmx) gmn gmx))
+                (ok (and (f64-finite-p mg)
+                         (or (f64-finite-p (f64-vec-sum g1)) (all-finite-b? g1 0 n)))))
+           (if ok (vec g1 w mg 1.0) (grad-hess-mse-fallback preds y w n)))
+         (grad-hess-mse-fallback preds y w n)))
       ((fx>= n 64)
        (let* ((cp (gh-clamp-v preds 0 n (f64-vec-make n 0.0)))
               (p0 (mp/unary-f64v-into 3 cp n (f64-vec-make n 0.0)))
@@ -892,19 +929,20 @@
            (trees (boost-loop qmat y (at wn 0) init-preds (f64-vec-make (fxshl n 1) 0.0) ro trees0 0 nt depth nfl
                     n d nb cfg (at wn 1) (at wn 2) (gbdtcfg-seed cfg))))
       (make-gbdtmodel d base-score (gbdtcfg-loss cfg) spec trees)))
-  ;; Validate common training inputs y, w, n, d and cfg; returns #(max-y max-w).
+  ;; Validate common training inputs y, w, n, d and cfg; returns max sample weight max-w.
   (def- validate-fit-inputs ((y f64-vec) (w f64-vec) (n i64) (d i64)
-                             (cfg GbdtCfg) (check-depth bool)) -> vec
+                             (cfg GbdtCfg) (check-depth bool)) -> f64
     (let* ((_1 (if (or (fx<= n 0) (fx<= d 0)) (error "gbdt-fit: empty matrix") 0))
            (_2 (if (or (not (fx= (f64-vec-len y) n)) (not (fx= (f64-vec-len w) n)))
                  (error "gbdt-fit: y/w length mismatch") 0))
            (_3 (validate-cfg cfg check-depth))
            (is-log (fx= (gbdtcfg-loss cfg) 0))
-           (my (if is-log
-                 (scan-validate-f64 y 0 n t t "gbdt-fit: logistic label y must be finite and in [0, 1]" 0.0)
-                 (scan-validate-f64 y 0 n nil nil "gbdt-fit: non-finite label y" 0.0)))
-           (mw (scan-validate-f64 w 0 n t nil "gbdt-fit: non-finite or negative sample weight w" 0.0)))
-      (vec my mw)))
+           (_4 (if is-log
+                 (scan-validate-f64 y 0 n t t
+                   "gbdt-fit: logistic label y must be finite and in [0, 1]" 0.0)
+                 (scan-validate-f64 y 0 n nil nil "gbdt-fit: non-finite label y" 0.0))))
+      (scan-validate-f64 w 0 n t nil
+        "gbdt-fit: non-finite or negative sample weight w" 0.0)))
   ;; Validates per-row base-margin length and finiteness for margin-boosting entrypoints.
   (def- validate-margin-vec ((who str) (base-margin f64-vec) (n i64)) -> f64
     (if (not (fx= (f64-vec-len base-margin) n))
@@ -912,14 +950,15 @@
       (scan-validate-f64 base-margin 0 n nil nil (cat who ": non-finite base-margin") 0.0)))
   ;; Fit standalone histogram oblivious GBDT starting from weighted constant base score.
   (def gbdt-fit ((x f64-vec) (y f64-vec) (w f64-vec) (n i64) (d i64) (cfg GbdtCfg)) -> GbdtModel
-    (let* ((sc (validate-fit-inputs y w n d cfg t))
-           (bs (compute-base-score y w n (gbdtcfg-loss cfg) (at sc 0) (at sc 1))))
-      (gbdt-fit-core x y w n d (f64-vec-make n bs) bs (at sc 1) cfg)))
+    (let* ((mw (validate-fit-inputs y w n d cfg t))
+           (bs (compute-base-score y w n (gbdtcfg-loss cfg) mw)))
+      (gbdt-fit-core x y w n d (f64-vec-make n bs) bs mw cfg)))
   ;; Fit base-margin residual histogram oblivious GBDT starting from per-row init-margin.
   (def gbdt-fit-margin ((x f64-vec) (y f64-vec) (w f64-vec) (n i64) (d i64)
                         (base-margin f64-vec) (cfg GbdtCfg)) -> GbdtModel
-    (let* ((sc (validate-fit-inputs y w n d cfg t)) (_ (validate-margin-vec "gbdt-fit-margin" base-margin n)))
-      (gbdt-fit-core x y w n d base-margin 0.0 (at sc 1) cfg)))
+    (let* ((mw (validate-fit-inputs y w n d cfg t))
+           (_ (validate-margin-vec "gbdt-fit-margin" base-margin n)))
+      (gbdt-fit-core x y w n d base-margin 0.0 mw cfg)))
   ;; Prediction
   ;; Precomputes column offsets feats[lvl] * n once per oblivious tree (eliminates depth*n multiplies per tree).
   (def- build-foffs ((feats i64-vec) (n i64) (i i64) (d i64) (dst !i64-vec)) -> i64-vec
@@ -1677,14 +1716,16 @@
   ;; Fit standalone asymmetric leaf-wise best-first histogram GBDT (LightGBM-style).
   (def gbdt-fit-leafwise ((x f64-vec) (y f64-vec) (w f64-vec) (n i64) (d i64)
                           (max-leaves i64) (cfg GbdtCfg)) -> LeafGbdtModel
-    (let* ((sc (validate-fit-inputs y w n d cfg nil))
-           (bs (compute-base-score y w n (gbdtcfg-loss cfg) (at sc 0) (at sc 1))))
-      (gbdt-fit-lw-core x y w n d (f64-vec-make n bs) bs max-leaves (at sc 1) cfg)))
+    (let* ((mw (validate-fit-inputs y w n d cfg nil))
+           (bs (compute-base-score y w n (gbdtcfg-loss cfg) mw)))
+      (gbdt-fit-lw-core x y w n d (f64-vec-make n bs) bs max-leaves mw cfg)))
   ;; Fit base-margin residual asymmetric leaf-wise best-first histogram GBDT.
   (def gbdt-fit-leafwise-margin ((x f64-vec) (y f64-vec) (w f64-vec) (n i64) (d i64)
-                                 (base-margin f64-vec) (max-leaves i64) (cfg GbdtCfg)) -> LeafGbdtModel
-    (let* ((sc (validate-fit-inputs y w n d cfg nil)) (_ (validate-margin-vec "gbdt-fit-leafwise-margin" base-margin n)))
-      (gbdt-fit-lw-core x y w n d base-margin 0.0 max-leaves (at sc 1) cfg)))
+                                 (base-margin f64-vec) (max-leaves i64) (cfg GbdtCfg))
+    -> LeafGbdtModel
+    (let* ((mw (validate-fit-inputs y w n d cfg nil))
+           (_ (validate-margin-vec "gbdt-fit-leafwise-margin" base-margin n)))
+      (gbdt-fit-lw-core x y w n d base-margin 0.0 max-leaves mw cfg)))
   ;; Precomputes node column offsets feat[nd]*n (-1 for leaves) once per LeafTree (0 per-row multiplies).
   (def- build-lw-foffs ((feat i64-vec) (n i64) (i i64) (nn i64) (dst !i64-vec)) -> i64-vec
     (if (fx>= i nn) dst
