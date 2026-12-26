@@ -850,9 +850,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 - **Main thread**: demand-paged **`32 MiB`** nursery (backed by an adaptive old generation via Cheney
   copying collection; `--gc-size` overrides it). Once the init prefix retires, the program allocates in a
   **soft `1 MiB` young space** at its base
-  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1833)) that each minor collection reuses
+  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1878)) that each minor collection reuses
   while survivors stay few, so a program with a small live set keeps a small resident set.
-  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1846) grows it after a costly
+  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1891) grows it after a costly
   collection: `4*surv + 6*stk >= cur` (heap survival `>= 1/4` of `cur`, or main stack bytes / 8 `>= 1/6`)
   doubles `cur`, jumping to the whole nursery only after proven sustained multi-collection survival (either
   no temporary lift with `cur >= 2 MiB`, `surv >= cur/4`, prior old live `prev_gl >= 512 KiB`, and either
@@ -867,7 +867,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   so repeated medium-buffer loops avoid GC churn without overshooting to `nursery-size`). Programs whose
   startup prefaults the nursery (compiler-sized static quote images of 64Ki+ cells, a large init program,
   or 4+ MiB of constants) prefault growth in a background helper
-  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1916)); on Linux x86-64/AArch64, bulk
+  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1961)); on Linux x86-64/AArch64, bulk
   virgin-page write population in [`rt_w1s_thp_hint`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L410)
   inward-aligns to page granularity (4 KiB x86-64, 16 KiB AArch64) and honors `ALIEN_NO_PREFAULT=1` in O(1)
   via `rt_slab_pool+128` in static binaries (`--lib` objects do not read `ALIEN_NO_PREFAULT`). A compile run
@@ -889,7 +889,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   (`128 KiB..128 MiB`, strictly guarded by `m[16] == 0` so `SHARED_BIN` subtag-144 slabs are never pooled)
   are metadata-scrubbed and returned to a thread-safe bounded process reuse pool
   ([`rt_slab_pool`](../src/be/a64/xa_be_a64_prog_a.aln#L178) /
-  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1278): normal cap of 256 slabs /
+  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1323): normal cap of 256 slabs /
   `<= 72 MiB` single-threaded (and `--lib`/Apple), mixed cap `<= 128 MiB` when holding at most one oversized
   slab in `(36 MiB, 128 MiB]` with normal slabs always `<= 72 MiB`, or 256 slabs / `<= 193 MiB` static
   multicore when `rt_pool_nworkers > 0` (still capped at one oversized slab); supporting best-fit
@@ -899,7 +899,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   static Path C major GC after a `>= 32 MiB` LOS drop when pooled bytes exceed the active pool cap
   (`72 MiB` single-threaded, `193 MiB` when pool workers are active, with `> 1` slab pooled; the pure-LOS
   major sweep does not perform that drain), or Linux/Apple `ENOMEM` for valid sizes).
-  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1355) allocates non-moving slabs
+  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1400) allocates non-moving slabs
   directly both for `pmap-vec` workers (`1..16 MiB` from `rt_slab_pool` or direct `mmap` on pool miss
   without batched `MADV_POPULATE_WRITE` so parallel workers fault under per-VMA locks without `mmap_lock`
   serialization or sparse RSS blowup, enabling zero-copy exclusive hold transfer via `rt_w2p_sbin_take` in

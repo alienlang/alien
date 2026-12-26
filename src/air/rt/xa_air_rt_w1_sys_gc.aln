@@ -747,15 +747,60 @@
     '(set! scan (+ scan totb))
     slot-loop))
 
+;; Builds `rt_w1s_evac_copy_mem`: 64B/iter NEON on AArch64 (`-O1`/`-O2`), compact 32B/16B/8B on `-Os`/x86-64, memcpy on wasm32.
+(def- xa-w1s-evac-copy-mem-form ()
+  (let* ((c0 (xa-w1s-vcpy16 'dp 'sp 'off))
+         (c1 (xa-w1s-vcpy16 'dp 'sp 'i))
+         (c2 (xa-w1s-vcpy16 'dp 'sp 'end))
+         (c3 (xa-w1s-vcpy16 'dp 'sp '(+ end 16)))
+         (c4 (xa-w1s-vcpy16 'dp 'sp 0))
+         (pbody
+           (xa-air-rt-tmpl-subst
+             '((if (u>= totb 32)
+                 (let ((end i64 (- totb 32)) (off i64 0))
+                   (while (u< off end) $c0 (let ((i i64 (+ off 16))) $c1) (set! off (+ off 32)))
+                   $c2 $c3 (ret)))
+               (if (u>= totb 16) (let ((end i64 (- totb 16))) $c4 $c2 (ret)))
+               (if (== totb 8) (store i64 dp 0 (load i64 sp 0))))
+             '($c0 $c1 $c2 $c3 $c4) (list c0 c1 c2 c3 c4)))
+         (a64body
+           (xa-air-rt-tmpl-subst
+             '((if (u>= totb 64)
+                 (let ((end i64 (- totb 64)) (off i64 0))
+                   (while (u< off end)
+                     (let ((v0 (vec i8 16) (vload (vec i8 16) sp off))
+                           (v1 (vec i8 16) (vload (vec i8 16) sp (+ off 16)))
+                           (v2 (vec i8 16) (vload (vec i8 16) sp (+ off 32)))
+                           (v3 (vec i8 16) (vload (vec i8 16) sp (+ off 48))))
+                       (vstore (vec i8 16) dp off v0)
+                       (vstore (vec i8 16) dp (+ off 16) v1)
+                       (vstore (vec i8 16) dp (+ off 32) v2)
+                       (vstore (vec i8 16) dp (+ off 48) v3))
+                     (set! off (+ off 64)))
+                   (let ((v0 (vec i8 16) (vload (vec i8 16) sp end))
+                         (v1 (vec i8 16) (vload (vec i8 16) sp (+ end 16)))
+                         (v2 (vec i8 16) (vload (vec i8 16) sp (+ end 32)))
+                         (v3 (vec i8 16) (vload (vec i8 16) sp (+ end 48))))
+                     (vstore (vec i8 16) dp end v0)
+                     (vstore (vec i8 16) dp (+ end 16) v1)
+                     (vstore (vec i8 16) dp (+ end 32) v2)
+                     (vstore (vec i8 16) dp (+ end 48) v3))
+                   (ret)))
+               (if (u>= totb 32) (let ((end i64 (- totb 32))) $c4 (let ((i i64 16)) $c1) $c2 $c3 (ret)))
+               (if (u>= totb 16) (let ((end i64 (- totb 16))) $c4 $c2 (ret)))
+               (if (== totb 8) (store i64 dp 0 (load i64 sp 0))))
+             '($c1 $c2 $c3 $c4) (list c1 c2 c3 c4))))
+    (list 'routine "rt_w1s_evac_copy_mem" '((dp ptr) (sp ptr) (totb i64)) '-> '() '(attrs noguard)
+      (list 'impl '(wasm32 (memcpy dp sp totb))
+        (cons 'aarch64-os pbody)
+        (cons 'aarch64 a64body)
+        (cons 'portable pbody)))))
+
 ;; Part 5 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 4 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-05 ()
   (let ((cp (xa-w1s-evac-copy-fast 'to_p 'op 'chdr 'ctot)))
     (list
-      (xa-air-rt-tmpl-p
-        "(routine \"rt_w1s_evac_copy_mem\" ((dp ptr) (sp ptr) (totb i64)) -> () (attrs noguard) (impl (wasm32 (memcpy dp sp totb)) (portable (if (u>= totb 32) (let ((end i64 (- totb 32)) (off i64 0)) (while (u< off end) $c0 (let ((i i64 (+ off 16))) $c1) (set! off (+ off 32))) $c2 $c3 (ret))) (if (u>= totb 16) (let ((end i64 (- totb 16))) $c4 $c2 (ret))) (if (== totb 8) (store i64 dp 0 (load i64 sp 0))))))"
-        "$c0 $c1 $c2 $c3 $c4"
-        (list (xa-w1s-vcpy16 'dp 'sp 'off) (xa-w1s-vcpy16 'dp 'sp 'i) (xa-w1s-vcpy16 'dp 'sp 'end)
-              (xa-w1s-vcpy16 'dp 'sp '(+ end 16)) (xa-w1s-vcpy16 'dp 'sp 0)))
+      (xa-w1s-evac-copy-mem-form)
       '(routine "rt_w1s_arena_evac_val" ((v_i i64) (a_s i64) (a_e i64)) -> (i64) (attrs noguard)
          (impl (apple (if (!= (call "rt_pal_darwin_reuse_old") 0) (progn (call-void "rt_gc_oom") (ret v_i)))))
          (let* ((tc i64 (tc-load base)) (ob0 i64 (tc-load old-bump)) (root_i i64 (or ob0 (and v_i 7)))

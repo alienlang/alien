@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Accelerated AArch64 NEON runtime kernels with `-Os` size-neutral gating (`<= 0 B` `-Os`): 64B/iter NEON loops for `rt_w1x_find_byte_sse`, `rt_b_bytes_find_byte_in`, `rt_w1x_skip_ws_avx`, `rt_w1x_scan_atom_avx`, `rt_w1x_html_special_sse`, `rt_w1x_i32_filter_count_avx`, `rt_w1x_f64_axpy_avx`, `rt_w1d_eq_bytes_val`/`rt_w1x_eq_bytes_avx_val`, `rt_w1d_sfind_neon`, `rt_w1d_quote_bytes`, `rt_w1d_u8_move`, `rt_w1s_evac_copy_mem`, `rt_w1d_u64_to_str`, and long string/vector copy helpers (`quote_bytes` 8.22x, `str_append2` 2.38x, `sfind` 2.09x in QEMU microbenches; `tests/multi_target/aarch64/a64_neon_runtime_test.aln`).
+
 - Fixed three AArch64 codegen/debug correctness bugs: preserved `-g` vs stripped `_start` and `xa_init_program` short-prefix parity (including initializers straddling the 32 KiB cutoff, fixing `p3_dwarf_a64_macho_test` and `p4_dwarf_locals_inlined_test` parity failures), fixed IPRA `bl` callee-live killing `x12..x15` in `xa-be-a64-peep-gpr-dead-in-p` (eliminating live miscompiles verified across 15,000+ differential fuzz modules), and guarded TCE outlining against non-terminator fallthrough (`tests/multi_target/aarch64/a64_w2a_bugfix_test.aln`).
 
 - Accelerated `data.parquet/read-parallel` multi-core scaling on homogeneous required INT64/INT32 PLAIN/SNAPPY/LZ4_RAW

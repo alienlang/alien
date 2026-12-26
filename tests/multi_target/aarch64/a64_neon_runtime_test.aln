@@ -1,0 +1,434 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_neon_runtime_test.aln -- Exhaustive parity gate for AArch64 NEON/SWAR runtime kernels.
+;;; Verifies exact per-lane expectations and x86-64 -O2 == AArch64 -O2 == AArch64 -Os == AArch64 -O2 GC64K parity across:
+;;;   1) rt_w1d_u64_to_str (-> rt_w1n_fmt_u64 on AArch64 -O2) and integer formatting edge values (0, 10^k, INT64/UINT64 bounds);
+;;;   2) rt_w1x_find_byte_sse & rt_b_bytes_find_byte_in (0..145B, offsets 0..15, all 0..144 match positions, interior windows);
+;;;   3) rt_w1x_skip_ws_avx & rt_w1x_scan_atom_avx (all 4 WS bytes, false-positive atom candidates, 0..145B, offsets 0..15);
+;;;   4) rt_w1x_i32_filter_count_avx (0..513 + 1,048,609 elements multi-chunk boundary, INT32_MIN..INT32_MAX, mn==mx, mn>mx);
+;;;   5) rt_w1x_f64_axpy_avx (0..65 lanes, strict AArch64 fused-prefix/unfused-tail FMA check, feature-aware x86-64 check, FBIP d==y/d==x);
+;;;   6) rt_w1d_eq_bytes_val (0..256B, single-byte flip at every index, alignment offsets 0..15);
+;;;   7) rt_w1d_sfind_neon & rt_w1d_string_find_dispatch (needles 0..33B, haystacks 0..145B, high-FP anchors);
+;;;   8) rt_w1d_u8_move (in-place affine !u8-vec forward/backward overlap gaps 1..65B, counts 0..130 incl. 79/95 + guard bytes);
+;;;   9) str_append2 / string-append / string-join / strbuf-to-str (>=512B) / vec-set (>64B) / html-special /
+;;;      rt_w1d_quote_bytes (clean, escaped, valid 2/3/4-byte UTF-8, raw high bytes 0x80..0xFF, raw control bytes, slices);
+;;;  10) rt_w1s_evac_copy_mem (with-arena evacuation across 1..600B) and 2-gen GC stress.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] ./tests/multi_target/aarch64/a64_neon_runtime_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck400 env-or join-path no-skip-strict-mode-p))
+
+;; Corpus part 1: pure tail-recursive builders, u64/i64 formatting, and find-byte / find-byte-in sweep.
+(def- corpus-part-1 () -> str
+  (cat
+    "(def mk-str-lp ((sb strbuf) (i i64) (n i64) (fill i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-str-lp (strbuf-push-byte! sb fill) (fx+ i 1) n fill)))\n"
+    "(def mk-str ((n i64) (fill i64)) -> str\n"
+    "  (mk-str-lp (strbuf-new (if (fx> n 0) n 1)) 0 n fill))\n"
+    "(def mk-str-at-lp ((sb strbuf) (i i64) (n i64) (fill i64) (pos i64) (ch i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-str-at-lp (strbuf-push-byte! sb (if (fx= i pos) ch fill)) (fx+ i 1) n fill pos ch)))\n"
+    "(def mk-str-at ((n i64) (fill i64) (pos i64) (ch i64)) -> str\n"
+    "  (mk-str-at-lp (strbuf-new (if (fx> n 0) n 1)) 0 n fill pos ch))\n"
+    "(def mk-pat-lp ((sb strbuf) (i i64) (n i64) (seed i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-pat-lp (strbuf-push-byte! sb (fx+ 33 (fxmod (fx+ (fx* i 37) seed) 90))) (fx+ i 1) n seed)))\n"
+    "(def mk-pattern ((n i64) (seed i64)) -> str\n"
+    "  (mk-pat-lp (strbuf-new (if (fx> n 0) n 1)) 0 n seed))\n"
+    "(def test-u64-fmt () -> i64\n"
+    "  (let* ((s0 (format-sexp (u8-vec-make 0 0)))\n"
+    "         (s1 (format-sexp (u8-vec-make 1 0)))\n"
+    "         (s9 (format-sexp (u8-vec-make 9 0)))\n"
+    "         (s10 (format-sexp (u8-vec-make 10 0)))\n"
+    "         (s99 (format-sexp (u8-vec-make 99 0)))\n"
+    "         (s100 (format-sexp (u8-vec-make 100 0)))\n"
+    "         (s1024 (format-sexp (u8-vec-make 1024 0)))\n"
+    "         (s10k (format-sexp (u8-vec-make 10005 0)))\n"
+    "         (imn (str (- (- 0 9223372036854775807) 1)))\n"
+    "         (imx (str 9223372036854775807))\n"
+    "         (umx (str (+ 18446744073709551610 5))))\n"
+    "    (if (and (equal s0 \"#<u8-vec:0>\") (equal s1 \"#<u8-vec:1>\")\n"
+    "             (equal s9 \"#<u8-vec:9>\") (equal s10 \"#<u8-vec:10>\")\n"
+    "             (equal s99 \"#<u8-vec:99>\") (equal s100 \"#<u8-vec:100>\")\n"
+    "             (equal s1024 \"#<u8-vec:1024>\") (equal s10k \"#<u8-vec:10005>\")\n"
+    "             (equal imn \"-9223372036854775808\")\n"
+    "             (equal imx \"9223372036854775807\")\n"
+    "             (equal umx \"18446744073709551615\"))\n"
+    "      1 0)))\n"
+    "(def fb-st-lp ((n i64) (base str) (st i64) (acc i64)) -> i64\n"
+    "  (if (or (fx>= st 16) (fx> st n)) acc\n"
+    "    (if (not (fx= (bytes-find-byte base st 90) -1)) -999\n"
+    "      (if (fx= st n) (fb-st-lp n base (fx+ st 1) acc)\n"
+    "        (let* ((s1 (mk-str-at n 65 st 90)) (s2 (mk-str-at n 65 (fx- n 1) 0))\n"
+    "               (s3 (mk-str-at n 65 (fx- n 1) 255)) (s4 (mk-str-at n 65 (fx- n 1) 128)))\n"
+    "          (if (and (fx= (bytes-find-byte s1 st 90) st)\n"
+    "                   (fx= (bytes-find-byte s2 st 0) (fx- n 1))\n"
+    "                   (fx= (bytes-find-byte s3 st 255) (fx- n 1))\n"
+    "                   (fx= (bytes-find-byte s4 st 128) (fx- n 1)))\n"
+    "            (fb-st-lp n base (fx+ st 1) (fx+ acc (fx+ st n)))\n"
+    "            -999))))))\n"
+    "(def fb-len-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens)) (base (mk-str n 65)))\n"
+    "      (if (not (fx= (bytes-find-byte base 0 90) -1)) -999\n"
+    "        (fb-len-lp (cdr lens) (fb-st-lp n base 0 acc))))))\n"
+    "(def fb-pos-lp ((pos i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (or (fx>= pos n) (fx< acc 0)) acc\n"
+    "    (let ((s1 (mk-str-at n 65 pos 90)))\n"
+    "      (if (fx= (bytes-find-byte s1 0 90) pos)\n"
+    "        (fb-pos-lp (fx+ pos 1) n (fx+ acc 1)) -999))))\n"
+    "(def fbi-win-lp ((w i64) (acc i64)) -> i64\n"
+    "  (if (or (fx> w 20) (fx< acc 0)) acc\n"
+    "    (let* ((lo 11) (hi (fx+ lo w))\n"
+    "           (s0 (mk-str-at 160 66 (fx- lo 1) 88))\n"
+    "           (s1 (mk-str-at 160 66 hi 88)))\n"
+    "      (if (or (not (fx= (bytes-find-byte-in s0 lo hi 88) -1))\n"
+    "              (not (fx= (bytes-find-byte-in s1 lo hi 88) -1)))\n"
+    "        -999\n"
+    "        (if (fx= w 0)\n"
+    "          (fbi-win-lp (fx+ w 1) acc)\n"
+    "          (let* ((mid (fx+ lo (fxshr w 1)))\n"
+    "                 (sm (mk-str-at 160 66 mid 88))\n"
+    "                 (se (mk-str-at 160 66 (fx- hi 1) 88)))\n"
+    "            (if (and (fx= (bytes-find-byte-in sm lo hi 88) mid)\n"
+    "                     (fx= (bytes-find-byte-in se lo hi 88) (fx- hi 1)))\n"
+    "              (fbi-win-lp (fx+ w 1) (fx+ acc w))\n"
+    "              -999)))))))\n"
+    "(def test-find-byte () -> i64\n"
+    "  (let* ((r0 (fb-len-lp (list 0 1 2 7 8 9 14 15 16 17 31 32 33 63 64 65 79 80 127 128 129 145) 0))\n"
+    "         (r1 (if (fx< r0 0) r0 (fb-pos-lp 0 145 r0))))\n"
+    "    (if (fx< r1 0) r1 (fbi-win-lp 0 r1))))\n"))
+
+;; Corpus part 2: skip-ws, scan-atom, multi-chunk i32-filter-range, and fused/unfused f64-axpy tests.
+(def- corpus-part-2 () -> str
+  (cat
+    "(def mk-ws-lp ((sb strbuf) (i i64) (n i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (let ((m (fxand i 3)))\n"
+    "      (mk-ws-lp (strbuf-push-byte! sb (if (fx= m 0) 32 (if (fx= m 1) 9 (if (fx= m 2) 10 13)))) (fx+ i 1) n))))\n"
+    "(def mk-at-lp ((sb strbuf) (i i64) (n i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (let ((m (fxand i 7)))\n"
+    "      (mk-at-lp (strbuf-push-byte! sb (if (fx= m 0) 45 (if (fx= m 1) 46 (if (fx= m 2) 43 (if (fx= m 3) 48 97))))) (fx+ i 1) n))))\n"
+    "(def ws-at-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (ws (mk-ws-lp (strbuf-new (if (fx> n 0) n 1)) 0 n))\n"
+    "           (at (mk-at-lp (strbuf-new (if (fx> n 0) n 1)) 0 n)))\n"
+    "      (if (or (not (fx= (bytes-skip-ws ws 0) n)) (not (fx= (bytes-scan-atom at 0) n)))\n"
+    "        -999\n"
+    "        (if (fx= n 0)\n"
+    "          (ws-at-lp (cdr lens) acc)\n"
+    "          (let* ((p (fxshr n 1))\n"
+    "                 (s1 (cat (substring ws 0 p) \"X\" (substring ws (fx+ p 1) n)))\n"
+    "                 (s2 (cat (substring ws 0 (fx- n 1)) (bytes-byte 11)))\n"
+    "                 (a1 (cat (substring at 0 (fx- n 1)) \")\"))\n"
+    "                 (a2 (cat (substring at 0 p) \";\" (substring at (fx+ p 1) n))))\n"
+    "            (if (and (fx= (bytes-skip-ws s1 0) p)\n"
+    "                     (fx= (bytes-skip-ws s2 0) (fx- n 1))\n"
+    "                     (or (fx<= p 3) (fx= (bytes-skip-ws s1 3) p))\n"
+    "                     (fx= (bytes-scan-atom a1 0) (fx- n 1))\n"
+    "                     (fx= (bytes-scan-atom a2 0) p))\n"
+    "              (ws-at-lp (cdr lens) (fx+ acc n))\n"
+    "              -999)))))))\n"
+    "(def test-ws-atom () -> i64\n"
+    "  (ws-at-lp (list 0 1 7 15 16 17 31 32 33 47 48 63 64 65 95 127 128 145) 0))\n"
+    "(def fill-i32-lp ((v i32-vec) (i i64) (n i64) (exp i64))\n"
+    "  (if (fx>= i n) (cons v exp)\n"
+    "    (let ((val (if (fx= (fxmod i 11) 0) -2147483648\n"
+    "                 (if (fx= (fxmod i 11) 1) 2147483647 (fx- (fxmod (fx* i 17) 40) 20)))))\n"
+    "      (fill-i32-lp (i32-vec-set v i val) (fx+ i 1) n\n"
+    "        (if (and (fx>= val -5) (fx<= val 5)) (fx+ exp 1) exp)))))\n"
+    "(def i32f-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens)) (pr (fill-i32-lp (i32-vec-make n 0) 0 n 0))\n"
+    "           (v (car pr)) (exp (cdr pr))\n"
+    "           (r1 (i32-vec-filter-range v 0 n -5 5))\n"
+    "           (r2 (i32-vec-filter-range v 0 n -2147483648 2147483647))\n"
+    "           (r3 (i32-vec-filter-range v 0 n 5 -5))\n"
+    "           (r4 (i32-vec-filter-range v 0 n 0 0)))\n"
+    "      (if (and (fx= (i32-vec-len r1) exp) (fx= (i32-vec-len r2) n) (fx= (i32-vec-len r3) 0))\n"
+    "        (i32f-lp (cdr lens) (fx+ acc (fx+ (i32-vec-len r1) (i32-vec-len r4))))\n"
+    "        -999))))\n"
+    "(def test-i32-filter () -> i64\n"
+    "  (let ((r (i32f-lp (list 0 1 7 8 15 16 17 31 32 33 64 127 128 145 513) 0)))\n"
+    "    (if (fx< r 0) r\n"
+    "      ;; Cross the 1,048,576-element multi-chunk cap (+33 tail) in rt_w1x_i32_filter_count_avx\n"
+    "      (let* (((v0 !i32-vec) (i32-vec-make 1048609 3))\n"
+    "             ((v1 !i32-vec) (i32-vec-set v0 0 -2147483648))\n"
+    "             ((v2 !i32-vec) (i32-vec-set v1 1048575 2147483647))\n"
+    "             ((v3 !i32-vec) (i32-vec-set v2 1048576 -100))\n"
+    "             (v4 (i32-vec-set v3 1048608 100))\n"
+    "             (a (i32-vec-filter-range v4 0 1048609 0 10))\n"
+    "             (b (i32-vec-filter-range v4 0 1048609 -2147483648 2147483647))\n"
+    "             (c (i32-vec-filter-range v4 0 1048609 10 0)))\n"
+    "        (if (and (fx= (i32-vec-len a) 1048605) (fx= (i32-vec-len b) 1048609) (fx= (i32-vec-len c) 0))\n"
+    "          (fx+ r 1048605) -999)))))\n"
+    "(def fill-f64-lp ((x f64-vec) (y f64-vec) (i i64) (n i64))\n"
+    "  (if (fx>= i n) (cons x y)\n"
+    "    (fill-f64-lp (f64-vec-set x i (f64+ (f64 (fx+ i 1)) 0.25))\n"
+    "                 (f64-vec-set y i (f64- (f64 (fx* i 3)) 0.5)) (fx+ i 1) n)))\n"
+    "(def chk-axpy-fma ((r f64-vec) (j i64) (nf4 i64) (n i64) (exp-pre any)) -> i64\n"
+    "  (if (fx>= j n) 1\n"
+    "    (let ((b (f64->bits (f64-vec-ref r j)))\n"
+    "          (exp (if (fx< j nf4) exp-pre 0)))\n"
+    "      (if (equal b exp) (chk-axpy-fma r (fx+ j 1) nf4 n exp-pre) 0))))\n"
+    "(def chk-axpy-eq ((r f64-vec) (x f64-vec) (y f64-vec) (j i64) (n i64)) -> i64\n"
+    "  (if (fx>= j n) 1\n"
+    "    (let ((exp (f64+ (f64* 1.5 (f64-vec-ref x j)) (f64-vec-ref y j))))\n"
+    "      (if (equal (f64->bits (f64-vec-ref r j)) (f64->bits exp))\n"
+    "        (chk-axpy-eq r x y (fx+ j 1) n) 0))))\n"
+    "(def axpy-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens)) (pr (fill-f64-lp (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n))\n"
+    "           (x (car pr)) (y (cdr pr))\n"
+    "           (r1 (f64-vec-axpy 1.5 x y)) (r2 (f64-vec-axpy 1.5 x x)))\n"
+    "      (if (and (fx= (chk-axpy-eq r1 x y 0 n) 1) (fx= (chk-axpy-eq r2 x x 0 n) 1))\n"
+    "        (axpy-lp (cdr lens) (fx+ acc n)) -999))))\n"
+    "(def has-arg-p ((xs list) (needle str)) -> i64\n"
+    "  (if (null xs) 0 (if (equal (car xs) needle) 1 (has-arg-p (cdr xs) needle))))\n"
+    "(def test-f64-axpy ((strict-fma i64)) -> i64\n"
+    "  (let* ((r (axpy-lp (list 0 1 2 3 4 5 7 8 9 11 12 15 16 17 31 32 33 65) 0))\n"
+    "         ;; Exact fused vs unfused FMA check: (1 + 2^-27)*(1 - 2^-27) + (-1) = -2^-54 fused, +0.0 unfused.\n"
+    "         ;; AArch64 (strict-fma=1) requires fused -2^-54 on 0..11; x86-64 (strict-fma=0) allows AVX2+FMA or SSE2.\n"
+    "         (eps (bits->f64 4485585228861014016))\n"
+    "         (a (f64+ 1.0 eps)) (b (f64- 1.0 eps))\n"
+    "         (xv (f64-vec-make 15 b)) (yv (f64-vec-make 15 -1.0))\n"
+    "         (rf (f64-vec-axpy a xv yv))\n"
+    "         (b0 (f64->bits (f64-vec-ref rf 0)))\n"
+    "         (fused-ok (if (fx= strict-fma 1)\n"
+    "                     (equal b0 13587360075776786432)\n"
+    "                     (or (equal b0 13587360075776786432) (equal b0 0))))\n"
+    "         ;; In-place FBIP aliasing d == y and d == x\n"
+    "         ((yu !f64-vec) (f64-vec-make 15 -1.0))\n"
+    "         (ry (f64-vec-axpy a xv yu))\n"
+    "         ((xu !f64-vec) (f64-vec-make 15 2.0))\n"
+    "         (rx (f64-vec-axpy 1.5 xu xu)))\n"
+    "    (if (and (fx>= r 0) fused-ok (fx= (chk-axpy-fma rf 0 12 15 b0) 1)\n"
+    "             (fx= (chk-axpy-fma ry 0 12 15 b0) 1)\n"
+    "             (equal (f64->bits (f64-vec-ref rx 0)) (f64->bits 5.0))\n"
+    "             (equal (f64->bits (f64-vec-ref rx 14)) (f64->bits 5.0)))\n"
+    "      r -999)))\n"))
+
+;; Corpus part 3: eq-bytes, string-find, and real in-place affine !u8-vec overlap with guard-byte checks.
+(def- corpus-part-3 () -> str
+  (cat
+    "(def eq-flip-lp ((n i64) (d str) (k i64) (step i64)) -> i64\n"
+    "  (if (fx>= k n) 1\n"
+    "    (let ((c (mk-str-at n 65 k 66)))\n"
+    "      (if (or (equal c d) (slice-eq (slice c 0 n) (slice d 0 n))) 0\n"
+    "        (eq-flip-lp n d (fx+ k step) step)))))\n"
+    "(def eq-len-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens)) (a (mk-pattern n 7)) (b (cat a \"\")) (d (mk-str n 65)))\n"
+    "      (if (and (equal a b) (slice-eq (slice a 0 n) (slice b 0 n))\n"
+    "               (fx= (eq-flip-lp n d 0 (if (fx> n 80) 7 1)) 1))\n"
+    "        (eq-len-lp (cdr lens) (fx+ acc n)) -999))))\n"
+    "(def sf-hay-lp ((nl i64) (ndl str) (hlens list) (acc i64)) -> i64\n"
+    "  (if (or (null hlens) (fx< acc 0)) acc\n"
+    "    (let* ((hl (car hlens)) (hay (mk-str hl 65)))\n"
+    "      (if (fx= nl 0)\n"
+    "        (if (fx= (string-find hay ndl 0) 0) (sf-hay-lp nl ndl (cdr hlens) acc) -999)\n"
+    "        (if (not (fx= (string-find hay ndl 0) -1)) -999\n"
+    "          (if (fx< hl nl) (sf-hay-lp nl ndl (cdr hlens) acc)\n"
+    "            (let* ((p0 (fx- hl nl)) (h1 (cat (mk-str p0 65) ndl))\n"
+    "                   (st (if (fx> p0 10) (fx- p0 10) 0)))\n"
+    "              (if (and (fx= (string-find h1 ndl 0) p0) (fx= (string-find h1 ndl st) p0))\n"
+    "                (sf-hay-lp nl ndl (cdr hlens) (fx+ acc p0)) -999))))))))\n"
+    "(def sf-ndl-lp ((nlens list) (acc i64)) -> i64\n"
+    "  (if (or (null nlens) (fx< acc 0)) acc\n"
+    "    (let* ((nl (car nlens))\n"
+    "           (ndl (if (fx= nl 0) \"\" (if (fx= nl 1) \"Z\" (cat \"A\" (mk-str (fx- nl 2) 67) \"Z\")))))\n"
+    "      (sf-ndl-lp (cdr nlens)\n"
+    "        (sf-hay-lp nl ndl (list 0 1 7 15 16 17 31 32 33 63 64 65 127 128 145) acc)))))\n"
+    "(def test-eq-and-sfind () -> i64\n"
+    "  (let ((r (eq-len-lp (list 0 1 2 7 8 15 16 17 31 32 33 63 64 65 127 128 129 145 256) 0)))\n"
+    "    (if (fx< r 0) r (sf-ndl-lp (list 0 1 2 3 4 5 7 8 9 15 16 17 32 33) r))))\n"
+    "(def fill-u8-uq ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (fill-u8-uq (u8-vec-set v i (fxand (fx+ (fx* i 13) 7) 255)) (fx+ i 1) n)))\n"
+    "(def chk-u8-all ((r u8-vec) (v0 u8-vec) (dst i64) (src i64) (cnt i64) (j i64) (tot i64)) -> i64\n"
+    "  (if (fx>= j tot) 1\n"
+    "    (let ((exp (if (and (fx>= j dst) (fx< j (fx+ dst cnt)))\n"
+    "                 (u8-vec-ref v0 (fx+ src (fx- j dst)))\n"
+    "                 (u8-vec-ref v0 j))))\n"
+    "      (if (fx= (u8-vec-ref r j) exp) (chk-u8-all r v0 dst src cnt (fx+ j 1) tot) 0))))\n"
+    "(def u8mv-one ((dst i64) (src i64) (cnt i64) (tot i64) (v0 u8-vec)) -> i64\n"
+    "  (let* (((v !u8-vec) (fill-u8-uq (u8-vec-make tot 0) 0 tot))\n"
+    "         (r (u8-vec-copy v dst v src cnt)))\n"
+    "    (chk-u8-all r v0 dst src cnt 0 tot)))\n"
+    "(def u8mv-cnt-lp ((g i64) (cnts list) (acc i64)) -> i64\n"
+    "  (if (or (null cnts) (fx< acc 0)) acc\n"
+    "    (let* ((cnt (car cnts)) (tot (fx+ (fx+ cnt g) 16))\n"
+    "           (v0 (fill-u8-uq (u8-vec-make tot 0) 0 tot)))\n"
+    "      (if (and (fx= (u8mv-one 4 (fx+ 4 g) cnt tot v0) 1)\n"
+    "               (fx= (u8mv-one (fx+ 4 g) 4 cnt tot v0) 1))\n"
+    "        (u8mv-cnt-lp g (cdr cnts) (fx+ acc (fx+ g cnt))) -999))))\n"
+    "(def u8mv-gap-lp ((gaps list) (acc i64)) -> i64\n"
+    "  (if (or (null gaps) (fx< acc 0)) acc\n"
+    "    (u8mv-gap-lp (cdr gaps)\n"
+    "      (u8mv-cnt-lp (car gaps) (list 0 1 7 8 15 16 17 31 32 33 63 64 65 79 95 130) acc))))\n"
+    "(def test-u8-move () -> i64\n"
+    "  (u8mv-gap-lp (list 1 2 3 7 8 15 16 17 31 32 63 64 65) 0))\n"))
+
+;; Corpus part 4: quote-bytes (UTF-8 multi-byte + raw high/ctrl + slices), str/vec/html, arena/GC, and main.
+(def- corpus-part-4 () -> str
+  (cat
+    "(def mk-range-lp ((sb strbuf) (i i64) (hi i64)) -> str\n"
+    "  (if (fx>= i hi) (strbuf-to-str sb)\n"
+    "    (mk-range-lp (strbuf-push-byte! sb i) (fx+ i 1) hi)))\n"
+    "(def mk-bytes-lp ((sb strbuf) (bs list)) -> str\n"
+    "  (if (null bs) (strbuf-to-str sb)\n"
+    "    (mk-bytes-lp (strbuf-push-byte! sb (car bs)) (cdr bs))))\n"
+    "(def test-quote-edges () -> i64\n"
+    "  (let* ((hi-utf8 (cat (mk-range-lp (strbuf-new 64) 128 160) (mk-range-lp (strbuf-new 64) 224 256)))\n"
+    "         (raw-ctl (cat (mk-range-lp (strbuf-new 16) 0 9) (bytes-byte 11) (bytes-byte 12)\n"
+    "                       (mk-range-lp (strbuf-new 24) 14 32) (bytes-byte 127)))\n"
+    "         ;; Valid 2-byte (U+00E9), 3-byte (U+20AC), and 4-byte (U+1F600) UTF-8 sequences\n"
+    "         (u-unit (mk-bytes-lp (strbuf-new 16) (list 195 169 226 130 172 240 159 152 128)))\n"
+    "         (utf8-mb (cat \"caf\" u-unit \"-price-\" u-unit \"-ok-\" u-unit))\n"
+    "         (utf8-ctl (cat u-unit (bytes-byte 0) (bytes-byte 7) u-unit (bytes-byte 127) u-unit))\n"
+    "         (utf8-esc (cat u-unit \"\\\"\\\\\\n\\t\\r\" u-unit))\n"
+    "         (sl-base (cat \"PREFIX\" hi-utf8 \"SUFFIX\"))\n"
+    "         (sl1 (slice sl-base 6 (fx+ 6 (string-length hi-utf8))))\n"
+    "         (sl-ebase (cat \"PREFIXab\\\"\\\\\\n\\t\\rcdSUFFIX\"))\n"
+    "         (sl2 (slice sl-ebase 6 15))\n"
+    "         (sl-ubase (cat \"PRE7777\" utf8-mb \"END\"))\n"
+    "         (sl3 (slice sl-ubase 7 (fx+ 7 (string-length utf8-mb))))\n"
+    "         (sl-uebase (cat \"PRE7777\" utf8-esc \"END\"))\n"
+    "         (sl4 (slice sl-uebase 7 (fx+ 7 (string-length utf8-esc)))))\n"
+    "    (if (and (equal (format-sexp hi-utf8) (cat \"\\\"\" hi-utf8 \"\\\"\"))\n"
+    "             (equal (format-sexp raw-ctl) (cat \"\\\"\" raw-ctl \"\\\"\"))\n"
+    "             (equal (format-sexp utf8-mb) (cat \"\\\"\" utf8-mb \"\\\"\"))\n"
+    "             (equal (format-sexp utf8-ctl) (cat \"\\\"\" utf8-ctl \"\\\"\"))\n"
+    "             (equal (format-sexp utf8-esc) (cat \"\\\"\" u-unit \"\\\\\\\"\\\\\\\\\\\\n\\\\t\\\\r\" u-unit \"\\\"\"))\n"
+    "             (equal (format-sexp sl1) (cat \"\\\"\" hi-utf8 \"\\\"\"))\n"
+    "             (equal (format-sexp sl2) \"\\\"ab\\\\\\\"\\\\\\\\\\\\n\\\\t\\\\rcd\\\"\")\n"
+    "             (equal (format-sexp sl3) (cat \"\\\"\" utf8-mb \"\\\"\"))\n"
+    "             (equal (format-sexp sl4) (cat \"\\\"\" u-unit \"\\\\\\\"\\\\\\\\\\\\n\\\\t\\\\r\" u-unit \"\\\"\")))\n"
+    "      1 0)))\n"
+    "(def svh-len-lp ((lens list) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens)) (a (mk-pattern n 3)) (b (mk-pattern n 19))\n"
+    "           (c2 (cat a b)) (c3 (string-append a \":\" b \"!\" a))\n"
+    "           (jn (string-join (list a b a) \", \"))\n"
+    "           (sb (strbuf-push-str! (strbuf-new 8) a))\n"
+    "           (clean (mk-str n 97)) (qc (format-sexp clean))\n"
+    "           (esc (cat clean \"\\\"\\\\\\n\\t\\r\" clean)) (qe (format-sexp esc))\n"
+    "           (hs1 (cat clean \"&\" clean)))\n"
+    "      (if (and (fx= (string-length c2) (fx+ n n))\n"
+    "               (equal (substring c2 0 n) a) (equal (substring c2 n (fx+ n n)) b)\n"
+    "               (fx= (string-length c3) (fx+ (fx* n 3) 2))\n"
+    "               (fx= (string-length jn) (fx+ (fx* n 3) 4))\n"
+    "               (equal (strbuf-to-str sb) a)\n"
+    "               (equal qc (cat \"\\\"\" clean \"\\\"\"))\n"
+    "               (equal qe (cat \"\\\"\" clean \"\\\\\\\"\\\\\\\\\\\\n\\\\t\\\\r\" clean \"\\\"\"))\n"
+    "               (fx= (bytes-find-html-special clean 0) -1)\n"
+    "               (fx= (bytes-find-html-special hs1 0) n))\n"
+    "        (svh-len-lp (cdr lens) (fx+ acc n)) -999))))\n"
+    "(def vset-lp ((vlens list) (acc i64)) -> i64\n"
+    "  (if (or (null vlens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car vlens)) (v (vec-make n 11)) (v2 (vec-set v (fx- n 1) 99)))\n"
+    "      (if (and (fx= (vec-ref v (fx- n 1)) 11) (fx= (vec-ref v2 (fx- n 1)) 99)\n"
+    "               (or (fx<= n 1) (fx= (vec-ref v2 0) 11)))\n"
+    "        (vset-lp (cdr vlens) (fx+ acc n)) -999))))\n"
+    "(def test-str-vec-html () -> i64\n"
+    "  (let ((r (svh-len-lp (list 0 1 7 15 16 32 33 63 64 65 128 511 512 513 1024) 0)))\n"
+    "    (if (or (fx< r 0) (not (fx= (test-quote-edges) 1))) -999\n"
+    "      (vset-lp (list 1 4 6 7 8 9 16 32 64 128) r))))\n"
+    "(def arena-lp ((sizes list) (acc i64)) -> i64\n"
+    "  (if (or (null sizes) (fx< acc 0)) acc\n"
+    "    (let* ((sz (car sizes))\n"
+    "           (res (with-arena\n"
+    "                  (let ((_j (mk-str 512 88)) (keep (mk-pattern sz 23)))\n"
+    "                    (cons keep (vec-make (if (fx< sz 64) sz 64) sz))))))\n"
+    "      (if (and (equal (car res) (mk-pattern sz 23)) (fx= (vec-ref (cdr res) 0) sz))\n"
+    "        (arena-lp (cdr sizes) (fx+ acc sz)) -999))))\n"
+    "(def gc-mk-live ((live vec) (k i64)) -> vec\n"
+    "  (if (fx>= k 16) live\n"
+    "    (gc-mk-live (vec-set live k (mk-pattern (fx+ 16 (fx* k 48)) k)) (fx+ k 1))))\n"
+    "(def gc-churn ((c i64) (acc i64)) -> i64\n"
+    "  (if (fx>= c 400) acc\n"
+    "    (let ((tmp (mk-str 1024 (fx+ 65 (fxand c 15)))))\n"
+    "      (gc-churn (fx+ c 1) (fx+ acc (char-code-at tmp 0))))))\n"
+    "(def gc-chk-live ((live vec) (k i64)) -> i64\n"
+    "  (if (fx>= k 16) 1\n"
+    "    (if (equal (vec-ref live k) (mk-pattern (fx+ 16 (fx* k 48)) k))\n"
+    "      (gc-chk-live live (fx+ k 1)) 0)))\n"
+    "(def test-arena-gc () -> i64\n"
+    "  (let ((r (arena-lp (list 1 8 16 24 32 40 48 56 64 72 80 128 256 600) 0)))\n"
+    "    (if (fx< r 0) r\n"
+    "      (let* ((live (gc-mk-live (vec-make 16 nil) 0))\n"
+    "             (r2 (gc-churn 0 r)))\n"
+    "        (if (fx= (gc-chk-live live 0) 1) r2 -999)))))\n"
+    "(def main () -> i64 (!io)\n"
+    "  (let* ((strict-fma (has-arg-p (sys-argv) \"strict-fma\"))\n"
+    "         (r1 (test-u64-fmt)) (r2 (test-find-byte)) (r3 (test-ws-atom))\n"
+    "         (r4 (test-i32-filter)) (r5 (test-f64-axpy strict-fma)) (r6 (test-eq-and-sfind))\n"
+    "         (r7 (test-u8-move)) (r8 (test-str-vec-html)) (r9 (test-arena-gc)))\n"
+    "    (print (cat \"u64=\" (str r1) \" fb=\" (str r2) \" wa=\" (str r3)\n"
+    "                \" i32f=\" (str r4) \" axpy=\" (str r5) \" eqsf=\" (str r6)\n"
+    "                \" u8mv=\" (str r7) \" svh=\" (str r8) \" gc=\" (str r9)))\n"
+    "    (if (and (fx= r1 1) (fx= r2 19081) (fx= r3 934) (fx= r4 1048879)\n"
+    "             (fx= r5 271) (fx= r6 9010) (fx= r7 13712) (fx= r8 3259) (fx= r9 30425))\n"
+    "      0 1)))\n"
+    "(main)\n"))
+
+;; Compile `src` to `bin` with `flags`, then run with optional `runner` prefix and `rargs`.
+(def- build-run-args ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))
+                      (rargs (list str))) -> (pair bool str) !exec
+  (let* ((cmd (append (list alien "--file" src "--bin" bin) flags))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (vec-ref cr 0) 0))
+      (cons nil (cat "compile failed: " (cat (vec-ref cr 1) (vec-ref cr 2))))
+      (let* ((rcmd (append (if (null runner) (list bin) (append runner (list bin))) rargs))
+             (rr (sh/exec-cmd rcmd "")))
+        (if (fx= (vec-ref rr 0) 0)
+          (cons t (s/trim (vec-ref rr 1)))
+          (cons nil (cat "run failed rc=" (cat (str (vec-ref rr 0)) (cat ": " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))))
+
+;; Main test suite driver: compiles and runs parity checks across x86-64 -O2, AArch64 -O2, -Os, and GC64K.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((_mk (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (sh/find-qemu-aarch64))
+         (strict (no-skip-strict-mode-p))
+         (src (join-path work "a64_rt_corpus.aln"))
+         (_w (write-file src (cat (corpus-part-1) (cat (corpus-part-2) (cat (corpus-part-3) (corpus-part-4))))))
+         (rx (build-run-args alien src (join-path work "x64_o2") (list "-O2") nil nil))
+         (base (cdr rx))
+         (exp "u64=1 fb=19081 wa=934 i32f=1048879 axpy=271 eqsf=9010 u8mv=13712 svh=3259 gc=30425")
+         (f0 (ck400 (and (car rx) (equal base exp)) "x86-64 -O2 exact baseline" base))
+         (qres (if (null qemu)
+                 (if strict
+                   (cons (ck400 nil "qemu-aarch64 required under strict no-skip mode" "qemu-aarch64 not found") 0)
+                   (progn (print "[SKIP] qemu-aarch64 parity: qemu-aarch64 not found") (cons 0 1)))
+                 (let* ((a2 (build-run-args alien src (join-path work "a64_o2")
+                              (list "--target" "aarch64-linux" "-O2") (list qemu) (list "--" "strict-fma")))
+                        (as (build-run-args alien src (join-path work "a64_os")
+                              (list "--target" "aarch64-linux" "-Os") (list qemu) (list "--" "strict-fma")))
+                        (ag (sh/exec-cmd (list qemu (join-path work "a64_o2") "--gc-size" "65536" "--" "strict-fma") "")))
+                   (cons (fx+ (ck400 (and (car a2) (equal (cdr a2) exp)) "aarch64 -O2 == exact x86-64 -O2" (cdr a2))
+                           (fx+ (ck400 (and (car as) (equal (cdr as) exp)) "aarch64 -Os == exact x86-64 -O2" (cdr as))
+                                (ck400 (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) exp))
+                                  "aarch64 -O2 --gc-size 65536 == exact x86-64 -O2" (vec-ref ag 1))))
+                         0))))
+         (f1 (car qres))
+         (skips (cdr qres))
+         (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
+         (f2 (ck400 (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64" (cat (vec-ref iv 1) (vec-ref iv 2))))
+         (tot (fx+ f0 (fx+ f1 f2))))
+    (cond
+      ((fx> tot 0) (print (cat "a64_neon_runtime_test: FAIL (" (str tot) " check(s))")) 1)
+      ((fx> skips 0) (print (cat "a64_neon_runtime_test: PASSED-WITH-SKIPS (" (str skips) " skipped)")) 0)
+      (t (print (cat "a64_neon_runtime_test: PASS (" base ")")) 0))))
+
+;; Entry point: runs the suite in a user-provided or temporary scratch directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (not (equal (car (reverse args)) "--no-skip")))
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64-rt-parity" (lambda ((wd str)) (run-suite wd))))))

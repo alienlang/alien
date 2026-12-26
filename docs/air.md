@@ -603,13 +603,13 @@ Capabilities (§5.6) are tracked as a separate mask.
 
 ### 6.1 Safepoints
 
-- **A safepoint is any op that may move or free objects or write hp/hl**: `l.alloc` slow paths, calls to routines that may GC, arena exit ([`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1093) evacuates and resets the heap pointer without a GC on the common young-fitting path, and may run a fail-open Path-B minor GC on outermost grown-nursery shrink or nursery-full fallback), [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), and sandbox entry/exit.
+- **A safepoint is any op that may move or free objects or write hp/hl**: `l.alloc` slow paths, calls to routines that may GC, arena exit ([`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1138) evacuates and resets the heap pointer without a GC on the common young-fitting path, and may run a fail-open Path-B minor GC on outermost grown-nursery shrink or nursery-full fallback), [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), and sandbox entry/exit.
 - **Arena exit** takes **all** result values `(v0..v(k-1) -> v0'..v(k-1)')` without relying on the dynamic
   `mv-marker`, so exact multiple values work inside
   [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena). It kills every other `val` defined
   inside the arena region, and no load (including token-free `l.load.imm`) may move across an arena exit or
   unwind edge. For single-value exits (`k == 1`),
-  [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1093) rewinds immediately on non-arena results or
+  [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1138) rewinds immediately on non-arena results or
   calls `rt_w1s_arena_exit_evac`, whose nursery-compacting evacuation (`rt_w1s_arena_evac_nur`) lays out the
   compacted return graph parents-first (reverse of bump allocation order) and defensively aborts to old-gen
   `rt_w1s_arena_evac_val` whenever it encounters any HAMT map (`hdr == 6312`), returning `2` on a root hit
@@ -866,7 +866,7 @@ Instruction selection runs **before** register allocation and produces target MI
 - **`reserved`:** reload/cycle/veneer temps
 
 - At a safepoint or call, live `val`s are in `root` registers or GC slots, and live raws in `rawsave`/`fpsave` or the raw area (except across a cold safepoint, an `l.alloc` or on x86-64 and AArch64 a call in a `cold` block, whose slow path spills and reloads live caller-saved registers per the RA save plan; §6.3). Spill slots are typed and recycled; 16-byte SIMD raw slots are tracked separately. SIMD values always spill around calls (only the low 64 bits of AArch64 `d8..d15` are callee-saved).
-- Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (Section 6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1093) resets them to `nil` before it can rewind the heap over the region.
+- Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (Section 6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1138) resets them to `nil` before it can rewind the heap over the region.
 - **Loop-weighted spill costs and eviction:** every operand, block parameter and edge-copy end of a vreg
   costs its block's weight ([`xa-air-ra-compute-weights-tgt`](../src/air/xa_air_ra_alloc.aln#L963)): 1 in a
   cold block, else `10^(min(d, 4) + 1)` at natural-loop nesting depth `d`
