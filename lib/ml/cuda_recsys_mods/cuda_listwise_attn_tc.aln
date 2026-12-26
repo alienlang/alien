@@ -38,9 +38,9 @@
   (def lw-tc-dim-ok-p ((d i64)) -> bool
     (or (fx= d 32) (fx= d 64) (fx= d 96) (fx= d 128)))
 
-  ;; True when arch is a supported PTX target ("sm_80" or "sm_90").
+  ;; True when arch is a supported PTX target ("sm_80", "sm_90", or "sm_90a").
   (def lw-tc-arch-ok-p ((arch str)) -> bool
-    (or (equal arch "sm_80") (equal arch "sm_90")))
+    (or (equal arch "sm_80") (equal arch "sm_90") (equal arch "sm_90a")))
 
   ;; Validates arch, dtype, mask mode, and head dimension, failing closed with an error.
   (def- check-args! ((who str) (arch str) (dt sym) (mm sym) (d i64)) -> bool
@@ -589,7 +589,7 @@
         (append
           (list (cat ".visible .entry " (lw-tc-bwd-dq-name dt mm d) "(" (string-join (decl-params ps) ", ") ")")
                 (cond
-                  ((and (equal arch "sm_90") (fx= d 64)) ".maxnreg 104\n.maxntid 64, 1, 1")
+                  ((and (or (equal arch "sm_90") (equal arch "sm_90a")) (fx= d 64)) ".maxnreg 104\n.maxntid 64, 1, 1")
                   ((and (equal arch "sm_80") (fx= d 64) (eq mm 'none)) ".maxnreg 112\n.maxntid 64, 1, 1")
                   (t ".maxntid 64, 1, 1"))
                 "{\n  .reg .pred %p<32>;\n  .reg .b16 %h<8>;\n  .reg .b32 %r<64>, %w<8>, %pw<8>;"

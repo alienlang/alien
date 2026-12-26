@@ -89,12 +89,13 @@
   ;; Number of cp.async pipeline stages: 4 for Down (dyn SMEM), 3 for GateUp (static SMEM).
   (def- mode-nstg ((mode sym)) -> i64 (if (eq mode 'down) 4 3))
 
-  ;; Wraps entry lines into a PTX 8.0 module for arch ("sm_80" or "sm_90"), optional extern SMEM.
+  ;; Wraps entry lines into a PTX 8.0/8.5 module for arch ("sm_80", "sm_90", or "sm_90a"), optional extern SMEM.
   (def- tc-ptx-module-for ((arch str) (dyn-p bool) (entries (list (list str)))) -> str
-    (let* ((tgt (if (equal arch "sm_90") ".target sm_90" ".target sm_80"))
+    (let* ((ver (if (equal arch "sm_90a") ".version 8.5" ".version 8.0"))
+           (tgt (cat ".target " arch))
            (hdr (if dyn-p
-                  (list ".version 8.0" tgt ".address_size 64" "" ".extern .shared .align 128 .b8 smem[];" "")
-                  (list ".version 8.0" tgt ".address_size 64" ""))))
+                  (list ver tgt ".address_size 64" "" ".extern .shared .align 128 .b8 smem[];" "")
+                  (list ver tgt ".address_size 64" ""))))
       (cat (string-join (append hdr (mr/cat-lines entries)) "\n") "\n")))
 
   ;; Emits one ldmatrix.sync.aligned.m8n8.x4(.trans).shared.b16 instruction.

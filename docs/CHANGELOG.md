@@ -6,6 +6,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added native Hopper `sm_90a` PTX 8.5 support (with forward-compatible `sm_90` selection on Blackwell) across
+  the Pure-Alien RecSys Fullstack (v1+v2) and Oblivious GBDT GPU modules, added `lib/recsys_mods/cuda_gbdt_oblivious_sm90a.aln`
+  (64 KiB dynamic SMEM histogram, exact `s64` warp-shuffle split finder with 128-bit/106-bit double-double gain accumulation,
+  128-bit leaf advance, and 48 KiB SMEM-cached inference), wired zero-recompute DCN-V2/HSTU backward and fused `LT_GEMM_ACC`
+  residual epilogues into the RecSys Fullstack v1/v2 benchmarks (with FusedLN skip-residual gradient wiring), added the
+  dual-arch certification test `tests/ml/recsys/cuda_layers/m45_p1b_recsys_gbdt_sm90a_cert_test.aln`
+  (`docs/designs/ml/alien-p1b-recsys-gbdt-sm90a-design.md`), and published certified H100 ABBA scorecards
+  (`bench/ml/recsys/results_h100_recsys_fullstack.json`, `bench/ml/recsys/results_h100_recsys_fullstack_v2.json`,
+  `bench/ml/recsys/results_h100_gbdt_oblivious.json`): 34/34 WIN across H100 (`sm_90a`, 3.57x geomean) and A100 (`sm_80`, 3.36x
+  geomean) vs `torch.compile + CUDAGraph` (3.47x combined geomean).
 - Accelerated AArch64 core vector, string, and HAMT runtime kernels across `src/air/rt/` (`xa_air_rt_core.aln`,
   `xa_air_rt_core_str.aln`, `xa_air_rt_w1_data_hamt_b.aln`): added NEON 32B/16B `rt_b_vec` / `rt_w1d_alloc_nil_vec`
   copy/fill, NEON byte-equality and ASCII `rt_string_downcase_slow` (preserving exact Tier-1 sandbox fuel parity on

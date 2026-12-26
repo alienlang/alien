@@ -1738,6 +1738,7 @@
       ("recsys/cuda_layers" "m28_cuda_recsys_sparse_emb_test" pass)
       ("recsys/cuda_layers" "m29_cuda_recsys_mmoe_test" pass)
       ("recsys/cuda_layers" "m26_cuda_gbdt_oblivious_test" pass)
+      ("recsys/cuda_layers" "m45_p1b_recsys_gbdt_sm90a_cert_test" pass)
       ("recsys_perf/sequence" "m13_cr17_jagged_hstu_perf_test" pass)
       ("recsys_perf/sequence" "m13_cr17_seq_sweep2_test" pass)
       ("recsys_perf" "m13_cr16_sharded_upgrade_test" pass)

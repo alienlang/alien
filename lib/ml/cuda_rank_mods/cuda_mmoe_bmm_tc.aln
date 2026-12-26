@@ -181,7 +181,7 @@
   (def- bmm-tc-entry ((arch str) (dt sym)) -> (list str)
     (let ((ps (list (cons 'ptr "a") (cons 'ptr "b") (cons 'ptr "c")
                     (cons 'u32 "T") (cons 'u32 "B") (cons 'u32 "N") (cons 'u32 "K")))
-          (min-cta (if (equal arch "sm_90") ".minnctapersm 3" ".minnctapersm 4")))
+          (min-cta (if (or (equal arch "sm_90") (equal arch "sm_90a")) ".minnctapersm 3" ".minnctapersm 4")))
       (pk/cat-lines
         (list
           (list (cat ".visible .entry " (mmoe-dymix-bmm-tc-name dt) "(" (string-join (pk/decl-params ps) ", ") ")\n.maxntid 128, 1, 1\n" min-cta "\n{\n  .reg .pred %p<32>;\n  .reg .b16 %h<16>;\n  .reg .b32 %r<96>;\n  .reg .b64 %rd<40>;\n  .reg .f32 %f<64>;\n  .shared .align 128 .b8 smem[36864];\n  mov.u32 %r94, smem;\n  mov.b16 %h15, 0;"))

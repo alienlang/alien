@@ -108,9 +108,11 @@
   (def gbdt-lw-pick-leaf-name () -> str "alien_gbdt_lw_pick_leaf")
   (def gbdt-lw-split-rows-name () -> str "alien_gbdt_lw_split_rows")
   (def gbdt-lw-infer-name () -> str "alien_gbdt_lw_infer_u8")
-  ;; PTX module wrapper (matching ml.cuda_gbdt_oblivious sm_80/sm_86/sm_90/sm_100 headers).
+  ;; PTX module wrapper (matching ml.cuda_gbdt_oblivious sm_80/sm_86/sm_90/sm_90a/sm_100 headers).
   (def- ptx-mod ((arch str) (lines (list str))) -> str
-    (let ((ver (if (equal arch "sm_100") ".version 8.6" ".version 7.8")))
+    (let ((ver (cond ((equal arch "sm_100") ".version 8.6")
+                     ((equal arch "sm_90a") ".version 8.5")
+                     (t ".version 7.8"))))
       (cat ver "\n.target " arch "\n.address_size 64\n\n" (string-join lines "\n") "\n")))
   ;; Maps ins over a list of PTX instructions via shared helper.
   (def- map-ins ((xs (list str))) -> (list str) (u/map-ins xs))

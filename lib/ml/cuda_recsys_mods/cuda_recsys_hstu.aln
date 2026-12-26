@@ -38,7 +38,7 @@
           hstu-all-kernels-for
           hstu-fwd-input-keys hstu-train-input-keys
           hstu-fwd-kernels-for hstu-train-kernels-for
-          hstu-fwd-plan-build hstu-train-plan-build
+          hstu-fwd-plan-build hstu-bwd-plan-build hstu-train-plan-build
           hstu-fwd-plan-compile-for! hstu-fwd-plan-compile!
           hstu-train-plan-compile-for! hstu-train-plan-compile!
           hstu-plan-run! hstu-plan-free!)
@@ -59,8 +59,9 @@
   (def hstu-dt-ok-p ((dt sym)) -> bool (or (eq dt 'bf16) (eq dt 'f16)))
   ;; True when d is a supported head dimension (32, 64, or 128).
   (def hstu-dim-ok-p ((d i64)) -> bool (or (fx= d 32) (fx= d 64) (fx= d 128)))
-  ;; True when arch is a supported PTX target ("sm_80" or "sm_90").
-  (def hstu-arch-ok-p ((arch str)) -> bool (or (equal arch "sm_80") (equal arch "sm_90")))
+  ;; True when arch is a supported PTX target ("sm_80", "sm_90", or "sm_90a").
+  (def hstu-arch-ok-p ((arch str)) -> bool
+    (or (equal arch "sm_80") (equal arch "sm_90") (equal arch "sm_90a")))
   ;; True when rm is a supported relative attention bias mode ('none, 'shared, or 'per-head).
   (def hstu-rab-mode-ok-p ((rm sym)) -> bool (or (eq rm 'none) (eq rm 'shared) (eq rm 'per-head)))
   ;; Encodes rab-mode symbol as u32 flag (0=none, 1=shared, 2=per-head).
@@ -568,6 +569,41 @@
                                     (_cu/u32a (rab-mode-code (hstucfg-rab-mode c)))
                                     (f32a (hstucfg-scale c)) (f32a (hstucfg-alpha c))))))
       (make-hstuplan (reverse (mr/mpe-rev p2)) (list o-reg) (list "out") (put (map) "out" o-reg))))
+
+  ;; Pure backward-only PLAN_CREATE builder (zero redundant forward recomputation!).
+  (def hstu-bwd-plan-build ((c HstuCfg) (refs (map str str)) (kids (map str i64))) -> HstuPlan
+    (let* ((_ (check-cfg! "hstu-bwd-plan-build" c))
+           (dt (hstucfg-dt c)) (b (hstucfg-b c)) (h (hstucfg-h c)) (l (hstucfg-l c)) (d (hstucfg-d c))
+           (n (fx* (fx* b h) (fx* l d)))
+           (grid (hstu-grid b h l))
+           (q-r (mr/pe-ref-of "hstu-plan" refs "q"))
+           (k-r (mr/pe-ref-of "hstu-plan" refs "k"))
+           (v-r (mr/pe-ref-of "hstu-plan" refs "v"))
+           (do-r (mr/pe-ref-of "hstu-plan" refs "d_out"))
+           (sl-r (mr/pe-ref-of "hstu-plan" refs "seq_lens"))
+           (rb-r (mr/pe-ref-of "hstu-plan" refs "rab"))
+           (sc-tail (list (_cu/u32a b) (_cu/u32a h) (_cu/u32a l)
+                          (_cu/u32a (if (hstucfg-causal c) 1 0))
+                          (_cu/u32a (if (hstucfg-has-seqlens c) 1 0))
+                          (_cu/u32a (rab-mode-code (hstucfg-rab-mode c)))
+                          (f32a (hstucfg-scale c)) (f32a (hstucfg-alpha c))))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) dt n nil))
+           (dq-reg (mr/pe-last-reg p1))
+           (p2 (mr/pe-klaunch "hstu-plan" p1 kids (hstu-bwd-dq-name dt d) grid 64
+                              (append (list (rd dt q-r) (rd dt k-r) (rd dt v-r) (rd dt do-r)
+                                            (rd 'i32 sl-r) (rd 'f32 rb-r) (_cu/wr dt (mr/pe-rref dq-reg)))
+                                      sc-tail)))
+           (p3 (mr/pe-alloc p2 dt n nil))
+           (dk-reg (mr/pe-last-reg p3))
+           (p4 (mr/pe-alloc p3 dt n nil))
+           (dv-reg (mr/pe-last-reg p4))
+           (p5 (mr/pe-klaunch "hstu-plan" p4 kids (hstu-bwd-dkv-name dt d) grid 64
+                              (append (list (rd dt q-r) (rd dt k-r) (rd dt v-r) (rd dt do-r)
+                                            (rd 'i32 sl-r) (rd 'f32 rb-r)
+                                            (_cu/wr dt (mr/pe-rref dk-reg)) (_cu/wr dt (mr/pe-rref dv-reg)))
+                                      sc-tail)))
+           (rmap (put (put (put (map) "dq" dq-reg) "dk" dk-reg) "dv" dv-reg)))
+      (make-hstuplan (reverse (mr/mpe-rev p5)) (list dq-reg dk-reg dv-reg) (list "dq" "dk" "dv") rmap)))
 
   (def hstu-train-plan-build ((c HstuCfg) (refs (map str str)) (kids (map str i64))) -> HstuPlan
     (let* ((_ (check-cfg! "hstu-train-plan-build" c))
