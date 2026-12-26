@@ -8,7 +8,7 @@
   (export XrtLibJobSpec xrt-sfx-p xrt-entry-kind xrt-lstat-kind-p xrt-resolve-regress-fixture
           xrt-safe-home-p xrt-augment-path
           xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files
-          xrt-wave1-lib-jobs xrt-compression-manifest xrt-topic-sources)
+          xrt-wave1-lib-jobs xrt-compression-manifest xrt-a64-mt-manifest xrt-topic-sources)
 
   ;; A command label, repository-relative script path, and ordered script arguments.
   (type XrtLibJobSpec (tuple str str (list str)))
