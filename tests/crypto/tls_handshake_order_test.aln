@@ -11,7 +11,7 @@
 ;;;   - lib/acr_tls.aln (client and server, over loopback sockets): also PSK resumption, where Certificate and
 ;;;     CertificateVerify are refused. Each case is repeated with only the message's first byte.
 ;;;   - lib/acr_quic_tx.aln (dispatch of lib/acr_quic.aln, client and server): all types in all packet number spaces.
-;;;   - lib/acr_quic_sansio_core.aln (client). It may put a refusal off until it holds a whole flight of four messages.
+;;;   - lib/acr_quic_sansio_core.aln (client).
 ;;; Also: messages that straddle a key change, application data before completion, and post-handshake messages sent early.
 ;;;
 ;;; RFC 8446 Section 4 requires the unexpected_message alert for a message out of order. lib/acr_quic.aln reports it as
@@ -587,29 +587,24 @@
        ((null (cdr bufs)) (progn (qso/qso-scrub-keys! (car p)) "wait"))
        (t (qso-drive k (car p) (cdr bufs) (fx+ i 1)))))))
 
-;; Sweep totals: cases, and how many refusals the client put off to the fourth message.
-(struct Tally (n i64) (held i64))
-
 ;; Send wrong type typ after a valid prefix, then the rest of a valid flight up to four messages, the length of a complete
 ;; flight, so that neither the message count nor trailing bytes can refuse it. One message at a time the refusal must fall
-;; on the wrong message; a client that holds messages until the flight is complete may put it off to the fourth, never
-;; beyond, and those cases are counted. All four together must be refused too.
-(def- qso-sweep ((k Pki) (prefix (list i64)) (next i64) (after (list i64)) (ts (list i64)) (acc Tally)) -> Tally
+;; on the wrong message, not on a later one: until then a server that skips CertificateVerify would hang the client. All
+;; four together must be refused too.
+(def- qso-sweep ((k Pki) (prefix (list i64)) (next i64) (after (list i64)) (ts (list i64)) (n i64)) -> i64
   (cond
-    ((null ts) acc)
+    ((null ts) n)
     ;; CertificateRequest is legal after EncryptedExtensions: section 5.
-    ((or (fx= (car ts) next) (and (fx= (car ts) 13) (fx= next 11))) (qso-sweep k prefix next after (cdr ts) acc))
+    ((or (fx= (car ts) next) (and (fx= (car ts) 13) (fx= next 11))) (qso-sweep k prefix next after (cdr ts) n))
     (t
      (let* ((typ (car ts)) (flight (append prefix (list typ) after)) (pos (len prefix))
             (what (cat "pure QUIC client, " (show prefix) " then type " (str typ) ": "))
             (q1 (qso-hello k)) (one (qso-drive k (qcli-cr q1) (qso-script k q1 (qcli-tr q1) flight 0 -1 0 nil) 0))
-            (q2 (qso-hello k)) (all (qso-drive k (qcli-cr q2) (list (bytes-concat (qso-script k q2 (qcli-tr q2) flight 0 -1 0 nil))) 0))
-            (prompt (equal one (cat "ERR_PROTO at " (str pos)))))
+            (q2 (qso-hello k)) (all (qso-drive k (qcli-cr q2) (list (bytes-concat (qso-script k q2 (qcli-tr q2) flight 0 -1 0 nil))) 0)))
        (check (fx= (len flight) 4) (cat what "flight length"))
-       (check (or prompt (equal one "ERR_PROTO at 3")) (cat what "one at a time: " one))
-       (check (equal all "ERR_PROTO at 0") (cat what "together: " all))
        (qso-sweep k prefix next after (cdr ts)
-         (make-tally (fx+ (tally-n acc) 2) (fx+ (tally-held acc) (if prompt 0 1))))))))
+         (total (list n (ran (equal one (cat "ERR_PROTO at " (str pos))) (cat what "one at a time: " one))
+                      (ran (equal all "ERR_PROTO at 0") (cat what "together: " all)))))))))
 
 ;; A complete flight whose message at index at carries wrong type typ, all else valid (including later MACs).
 (def- qso-retype ((k Pki) (at i64) (ts (list i64)) (n i64)) -> i64
@@ -661,11 +656,11 @@
       ((r/Ok p) (ran (equal (funcall step (car p) 1 nst) "ERR_STATE") "pure QUIC client: message after completion")))))))
 
 ;; Section 3 total, with a completed handshake as the control for the pure client.
-(def- run-quic ((k Pki)) -> Tally
+(def- run-quic ((k Pki)) -> i64
   (let* ((good (qso-hello k)) (ks (known-types)))
     (check (equal (qso-drive k (qcli-cr good) (qso-script k good (qcli-tr good) (list 8 11 15 20) 0 -1 0 nil) 0) "done")
       "pure QUIC client: valid flight")
-    (->> (make-tally (qso-retype k 0 (range 0 255 nil) (qso-initial k ks (fx+ (qso-boundaries k) (run-quic-steps k (q-states k))))) 0)
+    (->> (qso-retype k 0 (range 0 255 nil) (qso-initial k ks (fx+ (qso-boundaries k) (run-quic-steps k (q-states k)))))
       (qso-sweep k nil 8 (list 11 15 20) ks) (qso-sweep k (list 8) 11 (list 15 20) ks)
       (qso-sweep k (list 8 11) 15 (list 20) ks) (qso-sweep k (list 8 11 15) 20 nil ks))))
 
@@ -1334,8 +1329,7 @@
 (def- run-pure () -> i64 !io
   (let* ((k (mk-pki)) (n (run-sansio k)) (m (run-quic k)))
     (quic-limits k)
-    (print (cat "ORDER_PURE_OK sans-I/O TLS " (str n) " cases, QUIC " (str (tally-n m)) " cases, "
-                (str (tally-held m)) " refused only at the fourth message"))
+    (print (cat "ORDER_PURE_OK sans-I/O TLS " (str n) " cases, QUIC " (str m) " cases"))
     0))
 
 ;; A refusal waits for its alert no longer than the caller's deadline allows, and never more than a second.
@@ -1351,7 +1345,7 @@
     0))
 
 ;; Markers with the full case counts, so that a sweep that lost cases fails the run. Update them when cases change.
-(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5089 cases, QUIC 8238 cases,")
+(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5089 cases, QUIC 8238 cases")
 (def- sockets-marker () -> str "ORDER_SOCKETS_OK client 639 cases, server 518 cases")
 
 ;; Run one built binary's part and require its marker.
