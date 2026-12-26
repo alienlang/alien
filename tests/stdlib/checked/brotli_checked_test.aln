@@ -684,6 +684,151 @@
            (check-multichunk-roundtrip d "multichunk exact 32MiB 6-nib (33554432)" 0 0 33554432 33554441 4)
            (check-multichunk-roundtrip d "multichunk exact 16MiB+1MiB 5-nib (17825792)" 7 5 17825792 17825800 3)))))
 
+;; Builds n distinct Brotli batch payloads for multi-wave & T=1..16 parity tests.
+(def- mk-br-batch ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (let ((s (cond
+               ((fx= i 0) "")
+               ((fx= i 1) "a")
+               ((fx= i 2) "0123456789abcdefghijklm")
+               ((fx= i 3) "0123456789abcdefghijklmn")
+               ((fx= i 4) (sub (rep-str "Brotli multi-meta-block FIFO ring test 0123456789! " 1400) 0 65537))
+               (t (rep-str (cat "Brotli batch row " (str i) " quick brown fox jumps over lazy dog! ") 8)))))
+      (mk-br-batch (fx+ i 1) n (vec-set v i s)))))
+
+;; Verifies Brotli parallel batch compress/decompress parity across thread counts ts.
+(def- br-par-parity-loop ((d br/BrotliDict) (xs (vec str)) (want-c (vec str)) (ts (list i64))) -> bool
+  (if (null ts) t
+    (let ((tc (car ts)))
+      (and (match (br/brotli-compress-batch-par xs tc)
+             ((res/Ok c) (and (equal c want-c)
+                              (match (br/brotli-decompress-batch-par d c 131072 16777216 tc)
+                                ((res/Ok out) (equal out xs))
+                                (_ nil))))
+             ((res/Err _) nil))
+           (br-par-parity-loop d xs want-c (cdr ts))))))
+
+;; Comprehensive W3F-4 parallel Brotli batch tests: T=1..16 parity, +/-1 & >64 KiB multi-meta boundaries,
+;; >256 items multi-wave, soft-cap retry (>256 KiB item), hostile bomb, empty flood, dual-error order, nested pmap-vec.
+(def- test-brotli-par-batch () -> bool
+  (match (br/brotli-dict-load)
+    ((res/Err msg) (error (cat "FAIL: brotli-dict-load: " msg)))
+    ((res/Ok d)
+     (let* ((xs (mk-br-batch 0 264 (vec-make 264 "")))
+            (c1 (match (br/brotli-compress-batch-par xs 1) ((res/Ok v) v) ((res/Err e) (error e))))
+            ;; Soft-cap retry (>256 KiB legitimate item at T=8 where soft-cap is smaller or tested via large item).
+            (big-s (rep-str "Large legitimate brotli soft-cap retry item 0123456789! " 6000))
+            (big-v (vec big-s big-s big-s big-s))
+            (big-c (match (br/brotli-compress-batch-par big-v 4) ((res/Ok v) v) ((res/Err e) (error e))))
+            ;; Empty-stream flood (512 x 0x06 under max-out = 0) and O(N) 16,384-item multi-wave tiny batch.
+            (emp-v (vec-make 512 (bytes-byte 6)))
+            (emp-16k (vec-make 16384 ""))
+            (emp-16k-c (match (br/brotli-compress-batch-par emp-16k 16) ((res/Ok v) v) ((res/Err e) (error e))))
+            ;; Dual-error order: item 2 BrotliTrailing (0x06 0x00) vs item 5 BrotliCorrupt ("").
+            (ok-b (bytes-byte 6))
+            (trl-b (cat (bytes-byte 6) (bytes-byte 0)))
+            (dual-ab (vec ok-b ok-b trl-b ok-b ok-b "" ok-b))
+            (dual-ba (vec ok-b ok-b "" ok-b ok-b trl-b ok-b))
+            (e-ab (match (br/brotli-decompress-batch-par d dual-ab 1024 65536 1) ((res/Err o) o) (_ (error "exp ab"))))
+            (e-ba (match (br/brotli-decompress-batch-par d dual-ba 1024 65536 1) ((res/Err o) o) (_ (error "exp ba"))))
+            ;; Nested pmap-vec safety.
+            (nested (pmap-vec (lambda ((k i64)) -> bool
+                                (let ((sub-v (vec (vec-ref xs k) (vec-ref xs (fx+ k 10)))))
+                                  (match (br/brotli-compress-batch-par sub-v 2)
+                                    ((res/Err _) nil)
+                                    ((res/Ok cw) (match (br/brotli-decompress-batch-par d cw 131072 16777216 2)
+                                                   ((res/Ok dw) (equal dw sub-v))
+                                                   (_ nil))))))
+                              #(0 1 2 3))))
+       (and (chk "br comp threads=0" (match (br/brotli-compress-batch-par xs 0) ((res/Err e) (equal e "brotli: threads out of allowed range")) (_ nil)))
+            (chk "br comp threads=257" (match (br/brotli-compress-batch-par xs 257) ((res/Err e) (equal e "brotli: threads out of allowed range")) (_ nil)))
+            (chk "br dec threads=0" (equal (br/brotli-decompress-batch-par d c1 1024 65536 0) (res/Err (br/BrotliUnsupported "threads"))))
+            (chk "br dec bad limits" (equal (br/brotli-decompress-batch-par d c1 -1 65536 4) (res/Err (br/BrotliUnsupported "limits"))))
+            (chk "br comp empty vec" (match (br/brotli-compress-batch-par (vec) 4) ((res/Ok v) (fx= (vec-len v) 0)) (_ nil)))
+            (chk "br dec empty vec" (match (br/brotli-decompress-batch-par d (vec) 1024 65536 4) ((res/Ok v) (fx= (vec-len v) 0)) (_ nil)))
+            (chk "br T1..T16 264-item multi-wave parity" (br-par-parity-loop d xs c1 (list 1 2 3 4 8 16)))
+            (chk "br large soft-cap retry ok"
+                 (match (br/brotli-decompress-batch-par d big-c 524288 16777216 4) ((res/Ok v) (equal v big-v)) (_ nil)))
+            (chk "br hostile bomb OutputLimit"
+                 (equal (br/brotli-decompress-batch-par d big-c 65536 16777216 4) (res/Err (br/BrotliOutputLimit))))
+            (chk "br 512 empty flood cap=0"
+                 (match (br/brotli-decompress-batch-par d emp-v 0 65536 8) ((res/Ok v) (and (fx= (vec-len v) 512) (equal (vec-ref v 511) ""))) (_ nil)))
+            (chk "br O(N) 16384-item multi-wave batch T4/T16"
+                 (and (fx= (vec-len emp-16k-c) 16384)
+                      (equal (vec-ref emp-16k-c 16383) (bytes-byte 6))
+                      (match (br/brotli-decompress-batch-par d emp-16k-c 0 65536 4)
+                        ((res/Ok v) (and (fx= (vec-len v) 16384) (equal (vec-ref v 0) "") (equal (vec-ref v 16383) "")))
+                        (_ nil))
+                      (match (br/brotli-decompress-batch-par d emp-16k-c 0 65536 16)
+                        ((res/Ok v) (and (fx= (vec-len v) 16384) (equal (vec-ref v 16383) "")))
+                        (_ nil))))
+            (chk "br dual-err ab T2" (equal (br/brotli-decompress-batch-par d dual-ab 1024 65536 2) (res/Err e-ab)))
+            (chk "br dual-err ab T8" (equal (br/brotli-decompress-batch-par d dual-ab 1024 65536 8) (res/Err e-ab)))
+            (chk "br dual-err ba T3" (equal (br/brotli-decompress-batch-par d dual-ba 1024 65536 3) (res/Err e-ba)))
+            (chk "br dual-err ba T16" (equal (br/brotli-decompress-batch-par d dual-ba 1024 65536 16) (res/Err e-ba)))
+            (chk "br nested pmap-vec" (and (vec-ref nested 0) (vec-ref nested 1) (vec-ref nested 2) (vec-ref nested 3))))))))
+
+;; Builds alternating (a, b) vector of length n for Brotli partial-worker soft-cap retry checks.
+(def- mk-br-alt ((i i64) (n i64) (a str) (b str) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v (mk-br-alt (fx+ i 1) n a b (vec-set v i (if (fx= (fxand i 1) 0) a b)))))
+
+;; Builds a >65,536 B payload exercising Brotli distance ring (r0..r3) across meta-blocks and 65,520 B window edge.
+(def- mk-br-ring-window () -> str
+  (let* ((a "RING_A0123456789") (b "RING_B9876543210") (c "RING_Cabcdefghij") (d "RING_DKLMNOPQRST")
+         (ring-block (rep-str (cat a b c d a b d c a c b d d c b a) 80))
+         (gap (rep-str "w" 65504))
+         (edge-65520 (cat "EDGE_WIN_65520!!" gap "EDGE_WIN_65520!!X" gap "EDGE_WIN_65520!!")))
+    (cat ring-block edge-65520 ring-block)))
+
+;; R3 mutant-killing Brotli checks: genuine T=16 soft-cap retry (>1.06 MiB + partial-worker keep) and ring/window edge.
+(def- test-brotli-r3-mutants () -> bool
+  (match (br/brotli-dict-load)
+    ((res/Err msg) (error (cat "FAIL: brotli-dict-load: " msg)))
+    ((res/Ok d)
+     (let* ((big (rep-str "BrotliSoftCap125MiB!0123456789AB" 40960))
+            (p500 (sub big 0 512000))
+            (p700 (sub big 0 716800))
+            (c-big (match (br/brotli-compress big) ((res/Ok s) s) ((res/Err e) (error e))))
+            (c-500 (match (br/brotli-compress p500) ((res/Ok s) s) ((res/Err e) (error e))))
+            (c-700 (match (br/brotli-compress p700) ((res/Ok s) s) ((res/Err e) (error e))))
+            (cv-16 (vec-make 16 c-big))
+            (want-16 (vec-make 16 big))
+            (cv-32 (mk-br-alt 0 32 c-500 c-700 (vec-make 32 "")))
+            (want-32 (mk-br-alt 0 32 p500 p700 (vec-make 32 "")))
+            (cv-out0 (vec-set (vec-make 16 c-500) 0 c-big))
+            (want-out0 (vec-set (vec-make 16 p500) 0 big))
+            (cv-out15 (vec-set (vec-make 16 c-500) 15 c-big))
+            (want-out15 (vec-set (vec-make 16 p500) 15 big))
+            ;; Synthetic 16-worker wave pinning >= 3 halving threshold (kills old 2*ov >= active guard on 3/5 overflows).
+            (rg16 (vec-make 16 (cons 0 1)))
+            (p-ok (cons 1 (vec)))
+            (p-ov (cons 0 (vec)))
+            (pt2 (vec-set (vec-set (vec-make 16 p-ok) 0 p-ov) 1 p-ov))
+            (pt3 (vec-set pt2 2 p-ov))
+            (pt5 (vec-set (vec-set pt3 3 p-ov) 4 p-ov))
+            ;; 5-of-16 oversized batch (slots 1, 4, 7, 10, 13 @ 1.25 MiB): pins >= 3 halving threshold (< active/2 = 8).
+            (cv-5of16 (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 16 c-500) 1 c-big) 4 c-big) 7 c-big) 10 c-big) 13 c-big))
+            (want-5of16 (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 16 p500) 1 big) 4 big) 7 big) 10 big) 13 big))
+            (rw (mk-br-ring-window))
+            (rw-c (match (br/brotli-compress rw) ((res/Ok s) s) ((res/Err e) (error e)))))
+       (and (chk "br R7 deterministic >= 3 halving threshold pin"
+                 (and (not (br/br-dec-ov-halve? rg16 pt2 0 16))
+                      (br/br-dec-ov-halve? rg16 pt3 0 16)
+                      (br/br-dec-ov-halve? rg16 pt5 0 16)
+                      (not (br/br-dec-ov-halve? rg16 pt5 0 2))))
+            (chk "br R3 T16 soft-cap retry 16x1.25MiB"
+                 (match (br/brotli-decompress-batch-par d cv-16 2097152 16777216 16) ((res/Ok v) (equal v want-16)) (_ nil)))
+            (chk "br R3 T16 partial-worker soft-cap retry 32x(500K+700K)"
+                 (match (br/brotli-decompress-batch-par d cv-32 2097152 16777216 16) ((res/Ok v) (equal v want-32)) (_ nil)))
+            (chk "br R5 T16 minority outlier slot 0"
+                 (match (br/brotli-decompress-batch-par d cv-out0 2097152 16777216 16) ((res/Ok v) (equal v want-out0)) (_ nil)))
+            (chk "br R5 T16 minority outlier slot 15"
+                 (match (br/brotli-decompress-batch-par d cv-out15 2097152 16777216 16) ((res/Ok v) (equal v want-out15)) (_ nil)))
+            (chk "br R6 T16 5-of-16 oversized >= 3 halving threshold"
+                 (match (br/brotli-decompress-batch-par d cv-5of16 2097152 16777216 16) ((res/Ok v) (equal v want-5of16)) (_ nil)))
+            (chk "br R3 distance ring + 65520 window edge roundtrip"
+                 (match (br/brotli-decompress-limits d rw-c 262144 65536) ((br/BrotliOk s) (equal s rw)) (_ nil))))))))
+
 ;; Entry point running all RFC 7932 Brotli checked codec unit, boundary, and interop tests.
 (def main () -> str
   (cond
@@ -698,4 +843,6 @@
     ((not (test-varu8-and-comp-hdr-edges)) (error "brotli_checked_test: varu8/comp-hdr edges failed"))
     ((not (test-real-brotli-interop)) (error "brotli_checked_test: real brotli interop failed"))
     ((not (test-multichunk-gt-16mib)) (error "brotli_checked_test: multichunk > 16MiB failed"))
+    ((not (test-brotli-par-batch)) (error "brotli_checked_test: brotli par batch failed"))
+    ((not (test-brotli-r3-mutants)) (error "brotli_checked_test: brotli r3 mutants failed"))
     (t "BROTLI_CHECKED_OK ALL_TESTS_PASSED")))

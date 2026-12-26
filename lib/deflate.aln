@@ -23,7 +23,10 @@
           gzip-compress-opts gzip-decompress-single zlib-decompress-budget
           DeflateErr DeflateOutputLimit DeflateWorkBudget DeflateCorrupt DeflateTrailing
           DeflateChunk make-deflatechunk deflatechunk-bytes deflatechunk-pending-bits deflatechunk-pending-cnt
-          deflate-compress-chunk)
+          deflate-compress-chunk
+          gzip-compress-par gzip-compress-level-par gzip-compress-opts-par
+          gzip-decompress-par gzip-decompress-opts-par
+          deflate-compress-batch-par deflate-decompress-batch-par)
 
   (import result :as res)
   (import deflate_enc :as enc)
@@ -1857,4 +1860,139 @@
   (def gzip-compress-level ((data str) (level i64)) -> str (gz-wrap data (enc/norm-level level) (make-gzipopts "" "" "" 0 nil)))
 
   ;; Compresses data to an RFC 1952 gzip stream at the default level 6.
-  (def gzip-compress ((data str)) -> str (gzip-compress-level data 6)))
+  (def gzip-compress ((data str)) -> str (gzip-compress-level data 6))
+
+  ;; --- Parallel multi-member gzip & batch raw-DEFLATE APIs (pmap-vec, +0 B scalar -Os) ---
+
+  ;; Parallel multi-member RFC 1952 gzip compression with explicit level, chunk-size (4 KiB..16 MiB), and threads (1..256).
+  (def gzip-compress-opts-par ((data str) (level i64) (chunk-size i64) (threads i64)) -> (res/Result str str) (enc/gzip-compress-opts-par data level chunk-size threads))
+
+  ;; Parallel multi-member RFC 1952 gzip compression at level 0..9 (256 KiB members, 100% gzip -dc compatible).
+  (def gzip-compress-level-par ((data str) (level i64) (threads i64)) -> (res/Result str str) (enc/gzip-compress-level-par data level threads))
+
+  ;; Parallel multi-member RFC 1952 gzip compression at default level 6 (256 KiB members, 100% gzip -dc compatible).
+  (def gzip-compress-par ((data str) (threads i64)) -> (res/Result str str) (enc/gzip-compress-par data threads))
+
+  ;; Parallel wave-bounded batch raw-DEFLATE compression enforcing total byte budget.
+  (def deflate-compress-batch-par ((datas (vec str)) (level i64) (budget i64) (threads i64)) -> (res/Result (vec str) str) (enc/deflate-compress-batch-par datas level budget threads))
+
+  ;; Appends scalar tail gzip-decompress-limit from src[pos..ns) onto !u8-vec dst (preserves exact sequential error order).
+  (def- gz-dec-par-tail ((src str) (pos i64) (ns i64) (rem-lim i64) (dst !u8-vec) (alen i64)) -> (res/Result str str)
+    (match (gzip-decompress-limit (if (fx= pos 0) src (sub src pos ns)) rem-lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rest)
+       (if (fx= alen 0) (res/Ok rest)
+         (let* ((rl (len rest)) (tot (fx+ alen rl))
+                ((d1 !u8-vec) (if (fx= rl 0) dst (inf/gz-u8-push! dst alen rest tot))))
+           (res/Ok (bytes-from-tvec d1 0 tot)))))))
+
+  ;; Collects one wave of parallel flat (? str) gzip member results into LOS-backed !u8-vec dst in exact order.
+  (def- gz-dec-par-collect ((src str) (ns i64) (next-p i64) (ranges (vec (pair i64 i64))) (parts (vec (? str)))
+                            (k i64) (active i64) (wcap i64) (rem-lim i64) (nc i64) (dst !u8-vec) (alen i64)) -> (res/Result str str)
+    (if (fx>= k active)
+      (gz-dec-par-waves src ns next-p rem-lim nc dst alen)
+      (let* ((rg (vec-ref ranges k)) (lo (car rg)) (hi (cdr rg))
+             (chunk (vec-ref parts k)) (tot-lim (fx+ alen rem-lim)))
+        (cond
+          ((null chunk)
+           (if (fx< wcap rem-lim)
+             (match (gzip-decompress-limit (sub src lo hi) rem-lim)
+               ((res/Ok c1)
+                (gz-dec-par-collect src ns next-p ranges parts (fx+ k 1) active wcap (fx- rem-lim (len c1)) nc
+                                    (inf/gz-u8-push! dst alen c1 tot-lim) (fx+ alen (len c1))))
+               ((res/Err _) (gz-dec-par-tail src lo ns rem-lim dst alen)))
+             (gz-dec-par-tail src lo ns rem-lim dst alen)))
+          ((fx> (len chunk) rem-lim)
+           (gz-dec-par-tail src lo ns rem-lim dst alen))
+          (t
+           (gz-dec-par-collect src ns next-p ranges parts (fx+ k 1) active wcap (fx- rem-lim (len chunk)) nc
+                               (inf/gz-u8-push! dst alen chunk tot-lim) (fx+ alen (len chunk))))))))
+
+  ;; Wave-bounded parallel multi-member RFC 1952 gzip decompressor (<= 512 KiB/worker, <= 8 MiB/wave, LOS !u8-vec output).
+  (def- gz-dec-par-waves ((src str) (ns i64) (pos i64) (rem-lim i64) (nc i64) (dst !u8-vec) (alen i64)) -> (res/Result str str)
+    (if (fx>= pos ns) (res/Ok (if (fx= alen 0) "" (bytes-from-tvec dst 0 alen)))
+      (let* ((wout (imin 8388608 (fx* nc 524288)))
+             (wp (inf/gz-wave-ranges src ns pos nc wout wout nil))
+             (next-p (car wp)) (ranges (cdr wp)) (active (vec-len ranges)))
+        (if (fx< active 2) (gz-dec-par-tail src pos ns rem-lim dst alen)
+          (let* ((wcap (imin rem-lim (imax 524288 (fx/ 8388608 active))))
+                 (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (? str)
+                                    (let ((lo (car rg)) (hi (cdr rg)))
+                                      (if (fx>= lo hi) ""
+                                        (match (with-arena (gzip-decompress-limit (sub src lo hi) wcap))
+                                          ((res/Ok c) c)
+                                          ((res/Err _) nil)))))
+                                  (inf/par-pad-ranges ranges)))
+                 ((d0 !u8-vec) (inf/gz-init-dst src ns pos next-p rem-lim parts active dst alen)))
+            (gz-dec-par-collect src ns next-p ranges parts 0 active wcap rem-lim nc d0 alen))))))
+
+  ;; Parallel wave-bounded RFC 1952 gzip decompression with explicit output cap and exact sequential error order.
+  (def gzip-decompress-opts-par ((src str) (max-out i64) (threads i64)) -> (res/Result str str)
+    (cond ((or (fx< threads 1) (fx> threads 256)) (res/Err "gzip: threads out of allowed range"))
+          ((or (fx= threads 1) (fx< (len src) 64)) (gzip-decompress-limit src max-out))
+          (t (gz-dec-par-waves src (len src) 0 (clamp-limit max-out) (if (fx> threads 16) 16 threads) (u8-vec-make 0 0) 0))))
+
+  ;; Parallel wave-bounded RFC 1952 gzip decompression under the default 16 MiB output cap.
+  (def gzip-decompress-par ((src str) (threads i64)) -> (res/Result str str) (gzip-decompress-opts-par src (default-max-out-bytes) threads))
+
+  ;; Sequential batch raw-DEFLATE decompression over inputs[i..n) preserving exact first-error order.
+  (def- dec-batch-seq ((inputs (vec str)) (i i64) (n i64) (lim i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= i n) (res/Ok out)
+      (match (deflate-decompress-limit (vec-ref inputs i) lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok s) (dec-batch-seq inputs (fx+ i 1) n lim (vec-set out i s))))))
+
+  ;; Decodes inputs[lo..hi) under per-worker soft output budget; returns (cons done-cnt dst) preserving finished items.
+  (def- dec-batch-worker ((inputs (vec str)) (lo i64) (hi i64) (per-lim i64) (soft-rem i64) (k i64) (dst (!vec str)))
+      -> (pair i64 (vec str))
+    (if (fx>= lo hi) (cons k dst)
+      (match (with-arena (deflate-decompress-limit (vec-ref inputs lo) (imin per-lim soft-rem)))
+        ((res/Err _) (cons k dst))
+        ((res/Ok s) (dec-batch-worker inputs (fx+ lo 1) hi per-lim (fx- soft-rem (len s)) (fx+ k 1) (vec-set dst k s))))))
+
+  ;; Retries soft-capped items inputs[i..hi) sequentially with full lim, then resumes dec-batch-collect & parallel waves.
+  (def- dec-batch-retry ((inputs (vec str)) (n i64) (next-idx i64) (lim i64) (nc i64)
+                         (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                         (k i64) (active i64) (i i64) (hi i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= i hi) (dec-batch-collect inputs n next-idx lim nc ranges parts (fx+ k 1) active out)
+      (match (deflate-decompress-limit (vec-ref inputs i) lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok s) (dec-batch-retry inputs n next-idx lim nc ranges parts k active (fx+ i 1) hi (vec-set out i s))))))
+
+  ;; Collects one wave of parallel raw-DEFLATE batch results; halves active only when >= 3 remaining workers overflowed.
+  (def- dec-batch-collect ((inputs (vec str)) (n i64) (next-idx i64) (lim i64) (nc i64)
+                           (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                           (k i64) (active i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= k active) (dec-batch-waves inputs n next-idx lim nc out)
+      (let* ((rg (vec-ref ranges k)) (lo (car rg)) (hi (cdr rg))
+             (pr (vec-ref parts k)) (done (car pr)) (chunk (cdr pr))
+             ((o1 (!vec str)) (inf/batch-unpack chunk 0 done lo out))
+             (ov (fx+ lo done)))
+        (cond
+          ((fx>= ov hi) (dec-batch-collect inputs n next-idx lim nc ranges parts (fx+ k 1) active o1))
+          ((inf/batch-ov-halve? ranges parts k active)
+           (dec-batch-waves inputs n ov lim (fxshr active 1) o1))
+          (t (dec-batch-retry inputs n next-idx lim nc ranges parts k active ov hi o1))))))
+
+  ;; Wave loop for parallel batch raw-DEFLATE decompression (<= 17 MiB/wave, >= 1 MiB+64 KiB/worker, 8 KiB multi-pack).
+  (def- dec-batch-waves ((inputs (vec str)) (n i64) (idx i64) (lim i64) (nc i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= idx n) (res/Ok out)
+      (let* ((wp (inf/batch-plan-wave inputs n idx nc 33554432 8192))
+             (next-idx (car wp)) (ranges (cdr wp)) (active (vec-len ranges)))
+        (if (fx< active 2) (dec-batch-seq inputs idx n lim out)
+          (let* ((wcap (imax 1114112 (fx/ 17825792 active)))
+                 (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (pair i64 (vec str))
+                                    (let ((lo (car rg)) (hi (cdr rg)))
+                                      (if (fx>= lo hi) (cons 0 (vec))
+                                        (dec-batch-worker inputs lo hi lim wcap 0 (vec-make (fx- hi lo) "")))))
+                                  (inf/par-pad-ranges ranges))))
+            (dec-batch-collect inputs n next-idx lim nc ranges parts 0 active out))))))
+
+  ;; Parallel wave-bounded batch raw-DEFLATE decompression preserving exact first-error order.
+  (def deflate-decompress-batch-par ((inputs (vec str)) (max-out i64) (threads i64)) -> (res/Result (vec str) str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "deflate: threads out of allowed range"))
+      (t (let ((n (vec-len inputs)) (lim (clamp-limit max-out)))
+           (cond ((fx= n 0) (res/Ok (vec)))
+                 ((or (fx= threads 1) (fx< n 2)) (dec-batch-seq inputs 0 n lim (vec-make n "")))
+                 (t (dec-batch-waves inputs n 0 lim (if (fx> threads 16) 16 threads) (vec-make n "")))))))))

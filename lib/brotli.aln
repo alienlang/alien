@@ -8,7 +8,9 @@
     BrotliDict BrotliOutcome
     BrotliOk BrotliOutputLimit BrotliWindowLimit BrotliWorkBudget BrotliUnsupported BrotliCorrupt BrotliTrailing
     BROTLI-MAX-AUX-ENTRIES
-    brotli-dict-load brotli-decompress-aux-cap brotli-decompress-budget brotli-decompress-limits)
+    brotli-dict-load brotli-decompress-aux-cap brotli-decompress-budget brotli-decompress-limits
+    brotli-compress brotli-compress-batch-par
+    brotli-decompress-batch-par brotli-decompress-batch-budget-par brotli-decompress-batch-aux-cap-par br-dec-ov-halve?)
 
   (import result :as res)
   (import brotli_huff :as bh)
@@ -1424,4 +1426,214 @@
   (def- brotli-dict-load-fast-checked () -> (res/Result BrotliDict str)
     (if (bd/brotli-dict-check-digest (bh/br-xform-canonical-bytes) (bx/brotli-xform-expected-sha256-hex))
       (bd/brotli-dict-load)
-      (res/Err "brotli_huff: transform table SHA-256 digest mismatch"))))
+      (res/Err "brotli_huff: transform table SHA-256 digest mismatch")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure RFC 7932 Brotli compressor & wave-bounded parallel batch APIs (pmap-vec)
+  ;; Zero new structs/data -> +0 B scalar -Os on both x86-64 and AArch64.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compress a single byte string (up to 67,043,328 bytes = 64 MiB - 64 KiB) into an RFC 7932 Brotli stream (WBITS=16).
+  (def brotli-compress ((s str)) -> (res/Result str str) (bh/br-encode-str s))
+
+  ;; Pads 2..3 active ranges to length 4 with empty (0 . 0) sentinels so pmap-vec forks cleanly on T=2..3.
+  (def- br-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)) (z (cons 0 0)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) z z))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) z))
+        (t ranges))))
+
+  ;; Packs consecutive batch items starting at idx into one worker range (<= per-in bytes, <= 256 items).
+  (def- br-pack-range ((xs (vec str)) (n i64) (idx i64) (in-rem i64) (cnt i64)) -> (pair i64 i64)
+    (if (or (fx>= idx n) (fx>= cnt 256)) (cons idx cnt)
+      (let ((sz (len (vec-ref xs idx))))
+        (if (and (fx> cnt 0) (fx> sz in-rem)) (cons idx cnt)
+          (br-pack-range xs n (fx+ idx 1) (fx- in-rem (if (fx> sz 0) sz 1)) (fx+ cnt 1))))))
+
+  ;; Sums weighted byte lengths (empty item counts as 1) of xs[i..hi), early-exiting at lim in O(hi - i).
+  (def- br-sum-bytes-cap ((xs (vec str)) (i i64) (hi i64) (lim i64) (acc i64)) -> i64
+    (if (or (fx>= i hi) (fx>= acc lim)) (imin acc lim)
+      (let ((sz (len (vec-ref xs i))))
+        (br-sum-bytes-cap xs (fx+ i 1) hi lim (fx+ acc (if (fx> sz 0) sz 1))))))
+
+  ;; Builds up to rem-tasks balanced wave ranges over inputs in O(wave items), carrying rem-tot forward in O(1).
+  (def- br-wave-ranges ((xs (vec str)) (n i64) (idx i64) (rem-tasks i64) (in-rem i64) (rem-tot i64) (pack-cap i64)
+                        (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
+    (if (or (fx>= idx n) (fx<= rem-tasks 0) (fx<= in-rem 0))
+      (cons idx (apply vec (reverse acc)))
+      (let* ((eff (imin in-rem (imax 1 rem-tot)))
+             (per-in (imin pack-cap (imax 1 (fx/ (fx+ eff (fx- rem-tasks 1)) rem-tasks))))
+             (pr (br-pack-range xs n idx per-in 0)) (hi (car pr)) (cnt (cdr pr)))
+        (if (fx= cnt 0) (cons idx (apply vec (reverse acc)))
+          (let ((step (br-sum-bytes-cap xs idx hi in-rem 0)))
+            (br-wave-ranges xs n hi (fx- rem-tasks 1) (fx- in-rem step) (imax 0 (fx- rem-tot step)) pack-cap
+                            (cons (cons idx hi) acc)))))))
+
+  ;; Plans one balanced wave of up to nc ranges capped at in-cap bytes and pack-cap multi-item worker bytes (O(wave items)).
+  (def- br-plan-wave ((xs (vec str)) (n i64) (idx i64) (nc i64) (in-cap i64) (pack-cap i64)) -> (pair i64 (vec (pair i64 i64)))
+    (let* ((scan-hi (imin n (fx+ idx (fx* nc 256))))
+           (tot (br-sum-bytes-cap xs idx scan-hi in-cap 0)))
+      (br-wave-ranges xs n idx nc in-cap tot pack-cap nil)))
+
+  ;; Copies worker results chunk[0..m) into out[qi..qi+m).
+  (def- br-unpack-str ((chunk (vec str)) (i i64) (m i64) (qi i64) (out (!vec str))) -> (!vec str)
+    (if (fx>= i m) out (br-unpack-str chunk (fx+ i 1) m (fx+ qi 1) (vec-set out qi (vec-ref chunk i)))))
+
+  ;; Sequential batch Brotli compression over inputs[i..n) preserving exact first-error order.
+  (def- br-enc-batch-seq ((inputs (vec str)) (i i64) (n i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= i n) (res/Ok out)
+      (match (bh/br-encode-str (vec-ref inputs i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok c) (br-enc-batch-seq inputs (fx+ i 1) n (vec-set out i c))))))
+
+  ;; Worker compressing inputs[lo..hi) into a local (vec str) (per-64 KiB meta-block with-arena runs inside br-encode-str).
+  (def- br-enc-batch-worker ((inputs (vec str)) (lo i64) (hi i64) (k i64) (dst (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= lo hi) (res/Ok dst)
+      (match (bh/br-encode-str (vec-ref inputs lo))
+        ((res/Err e) (res/Err e))
+        ((res/Ok c) (br-enc-batch-worker inputs (fx+ lo 1) hi (fx+ k 1) (vec-set dst k c))))))
+
+  ;; Collects one wave of parallel Brotli compression results in exact order.
+  (def- br-enc-batch-collect ((inputs (vec str)) (n i64) (next-idx i64) (nc i64)
+                              (ranges (vec (pair i64 i64))) (parts (vec (res/Result (vec str) str)))
+                              (k i64) (active i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= k active) (br-enc-batch-waves inputs n next-idx nc out)
+      (let ((lo (car (vec-ref ranges k))))
+        (match (vec-ref parts k)
+          ((res/Err e) (res/Err e))
+          ((res/Ok chunk)
+           (br-enc-batch-collect inputs n next-idx nc ranges parts (fx+ k 1) active
+                                 (br-unpack-str chunk 0 (vec-len chunk) lo out)))))))
+
+  ;; Wave loop for parallel batch Brotli compression (<= 8 MiB input per wave, per-64 KiB meta-block with-arena).
+  (def- br-enc-batch-waves ((inputs (vec str)) (n i64) (idx i64) (nc i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= idx n) (res/Ok out)
+      (let* ((wp (br-plan-wave inputs n idx nc (imin 8388608 (fx* nc 1048576)) 524288))
+             (next-idx (car wp)) (ranges (cdr wp)) (active (vec-len ranges)))
+        (if (fx< active 2) (br-enc-batch-seq inputs idx n out)
+          (let ((parts (pmap-vec
+                         (lambda ((rg (pair i64 i64))) -> (res/Result (vec str) str)
+                           (let ((lo (car rg)) (hi (cdr rg)))
+                             (if (fx>= lo hi) (res/Ok (vec))
+                               (br-enc-batch-worker inputs lo hi 0 (vec-make (fx- hi lo) "")))))
+                         (br-pad-ranges ranges))))
+            (br-enc-batch-collect inputs n next-idx nc ranges parts 0 active out))))))
+
+  ;; Parallel wave-bounded batch RFC 7932 Brotli compression (each item <= 67,043,328 bytes; bit-exact T1==T16).
+  (def brotli-compress-batch-par ((inputs (vec str)) (threads i64)) -> (res/Result (vec str) str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "brotli: threads out of allowed range"))
+      (t (let ((n (vec-len inputs)))
+           (cond ((fx= n 0) (res/Ok (vec)))
+                 ((or (fx= threads 1) (fx< n 2)) (br-enc-batch-seq inputs 0 n (vec-make n "")))
+                 (t (br-enc-batch-waves inputs n 0 (if (fx> threads 16) 16 threads) (vec-make n ""))))))))
+
+  ;; Sequential batch Brotli decompression over inputs[i..n) preserving exact first-error BrotliOutcome.
+  (def- br-dec-batch-seq ((d BrotliDict) (inputs (vec str)) (i i64) (n i64)
+                          (max-out i64) (max-window i64) (max-empty i64) (max-aux i64) (out (!vec str)))
+      -> (res/Result (vec str) BrotliOutcome)
+    (if (fx>= i n) (res/Ok out)
+      (match (brotli-decompress-aux-cap d (vec-ref inputs i) max-out max-window max-empty max-aux)
+        ((BrotliOk s) (br-dec-batch-seq d inputs (fx+ i 1) n max-out max-window max-empty max-aux (vec-set out i s)))
+        (err (res/Err err)))))
+
+  ;; Worker decompressing inputs[lo..hi) under per-item max-out and soft budget; returns (cons done-cnt dst).
+  (def- br-dec-batch-worker ((d BrotliDict) (inputs (vec str)) (lo i64) (hi i64)
+                             (max-out i64) (max-window i64) (max-empty i64) (max-aux i64)
+                             (soft-rem i64) (k i64) (dst (!vec str))) -> (pair i64 (vec str))
+    (if (fx>= lo hi) (cons k dst)
+      (match (with-arena (brotli-decompress-aux-cap d (vec-ref inputs lo) (imin max-out soft-rem) max-window max-empty max-aux))
+        ((BrotliOk s)
+         (br-dec-batch-worker d inputs (fx+ lo 1) hi max-out max-window max-empty max-aux
+                              (fx- soft-rem (len s)) (fx+ k 1) (vec-set dst k s)))
+        (_ (cons k dst)))))
+
+  ;; Retries soft-capped items inputs[i..hi) sequentially with full max-out, then resumes br-dec-batch-collect & parallel waves.
+  (def- br-dec-batch-retry ((d BrotliDict) (inputs (vec str)) (n i64) (next-idx i64)
+                            (max-out i64) (max-window i64) (max-empty i64) (max-aux i64) (nc i64)
+                            (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                            (k i64) (active i64) (i i64) (hi i64) (out (!vec str))) -> (res/Result (vec str) BrotliOutcome)
+    (if (fx>= i hi)
+      (br-dec-batch-collect d inputs n next-idx max-out max-window max-empty max-aux nc ranges parts (fx+ k 1) active out)
+      (match (brotli-decompress-aux-cap d (vec-ref inputs i) max-out max-window max-empty max-aux)
+        ((BrotliOk s)
+         (br-dec-batch-retry d inputs n next-idx max-out max-window max-empty max-aux nc ranges parts k active
+                             (fx+ i 1) hi (vec-set out i s)))
+        (err (res/Err err)))))
+
+  ;; Counts workers in [j..active) whose parallel Brotli decode stopped short of their assigned range [lo..hi).
+  (def- br-dec-ov-count ((ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                         (j i64) (active i64) (acc i64)) -> i64
+    (if (fx>= j active) acc
+      (let* ((rg (vec-ref ranges j)) (pr (vec-ref parts j))
+             (hit (if (fx< (fx+ (car rg) (car pr)) (cdr rg)) 1 0)))
+        (br-dec-ov-count ranges parts (fx+ j 1) active (fx+ acc hit)))))
+
+  ;; Returns true iff a parallel Brotli batch wave should halve active workers (>= 3 remaining workers overflowed).
+  (def br-dec-ov-halve? ((ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                         (k i64) (active i64)) -> bool
+    (and (fx>= active 4) (fx>= (br-dec-ov-count ranges parts k active 0) 3)))
+
+  ;; Collects one wave of parallel Brotli decompression results; halves active only when >= 3 remaining workers overflowed.
+  (def- br-dec-batch-collect ((d BrotliDict) (inputs (vec str)) (n i64) (next-idx i64)
+                              (max-out i64) (max-window i64) (max-empty i64) (max-aux i64) (nc i64)
+                              (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                              (k i64) (active i64) (out (!vec str))) -> (res/Result (vec str) BrotliOutcome)
+    (if (fx>= k active) (br-dec-batch-waves d inputs n next-idx max-out max-window max-empty max-aux nc out)
+      (let* ((rg (vec-ref ranges k)) (lo (car rg)) (hi (cdr rg))
+             (pr (vec-ref parts k)) (done (car pr)) (chunk (cdr pr))
+             ((o1 (!vec str)) (br-unpack-str chunk 0 done lo out))
+             (ov (fx+ lo done)))
+        (cond
+          ((fx>= ov hi)
+           (br-dec-batch-collect d inputs n next-idx max-out max-window max-empty max-aux nc ranges parts (fx+ k 1) active o1))
+          ((br-dec-ov-halve? ranges parts k active)
+           (br-dec-batch-waves d inputs n ov max-out max-window max-empty max-aux (fxshr active 1) o1))
+          (t
+           (br-dec-batch-retry d inputs n next-idx max-out max-window max-empty max-aux nc ranges parts k active ov hi o1))))))
+
+  ;; Wave loop for parallel batch Brotli decompression (<= 17 MiB/wave, >= 1 MiB+64 KiB/worker, 8 KiB multi-pack).
+  (def- br-dec-batch-waves ((d BrotliDict) (inputs (vec str)) (n i64) (idx i64)
+                            (max-out i64) (max-window i64) (max-empty i64) (max-aux i64) (nc i64)
+                            (out (!vec str))) -> (res/Result (vec str) BrotliOutcome)
+    (if (fx>= idx n) (res/Ok out)
+      (let* ((wp (br-plan-wave inputs n idx nc 16777216 8192))
+             (next-idx (car wp)) (ranges (cdr wp)) (active (vec-len ranges)))
+        (if (fx< active 2) (br-dec-batch-seq d inputs idx n max-out max-window max-empty max-aux out)
+          (let* ((wcap (imax 1114112 (fx/ 17825792 active)))
+                 (parts (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (pair i64 (vec str))
+                            (let ((lo (car rg)) (hi (cdr rg)))
+                              (if (fx>= lo hi) (cons 0 (vec))
+                                (br-dec-batch-worker d inputs lo hi max-out max-window max-empty max-aux
+                                                     wcap 0 (vec-make (fx- hi lo) "")))))
+                          (br-pad-ranges ranges))))
+            (br-dec-batch-collect d inputs n next-idx max-out max-window max-empty max-aux nc ranges parts 0 active out))))))
+
+  ;; Parallel wave-bounded batch RFC 7932 Brotli decompression with explicit aux-table cap and exact first-error order.
+  (def brotli-decompress-batch-aux-cap-par ((d BrotliDict) (inputs (vec str)) (max-out i64) (max-window i64)
+                                            (max-empty i64) (max-aux i64) (threads i64)) -> (res/Result (vec str) BrotliOutcome)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err (BrotliUnsupported "threads")))
+      ((or (fx< max-out 0) (fx> max-out 67108864)
+           (fx< max-window 1024) (fx> max-window 16777216)
+           (fx< max-empty 0) (fx> max-empty 64)
+           (fx< max-aux 0) (fx> max-aux (BROTLI-MAX-AUX-ENTRIES)))
+       (res/Err (BrotliUnsupported "limits")))
+      (t (let ((n (vec-len inputs)))
+           (cond ((fx= n 0) (res/Ok (vec)))
+                 ((or (fx= threads 1) (fx< n 2))
+                  (br-dec-batch-seq d inputs 0 n max-out max-window max-empty max-aux (vec-make n "")))
+                 (t (br-dec-batch-waves d inputs n 0 max-out max-window max-empty max-aux
+                                        (if (fx> threads 16) 16 threads) (vec-make n ""))))))))
+
+  ;; Parallel wave-bounded batch RFC 7932 Brotli decompression with explicit output, window, and empty-meta budgets.
+  (def brotli-decompress-batch-budget-par ((d BrotliDict) (inputs (vec str)) (max-out i64) (max-window i64)
+                                           (max-empty i64) (threads i64)) -> (res/Result (vec str) BrotliOutcome)
+    (brotli-decompress-batch-aux-cap-par d inputs max-out max-window max-empty (BROTLI-MAX-AUX-ENTRIES) threads))
+
+  ;; Parallel wave-bounded batch RFC 7932 Brotli decompression with explicit output and window limits (max-empty = 8).
+  (def brotli-decompress-batch-par ((d BrotliDict) (inputs (vec str)) (max-out i64) (max-window i64)
+                                    (threads i64)) -> (res/Result (vec str) BrotliOutcome)
+    (brotli-decompress-batch-aux-cap-par d inputs max-out max-window 8 (BROTLI-MAX-AUX-ENTRIES) threads)))

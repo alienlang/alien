@@ -31,6 +31,70 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `0` `f64-fma`, and `0` x86-64 template drift; verified by
   `tests/multi_target/aarch64/a64_peep_r5_opt_test.aln`, `a64_peep_opt_test.aln` (`5200/5200` fuzz),
   `xa-air-rt-selftest`, `alien-ir-verify`, and AArch64 TV binding (68/68 tamper kills).
+- Scaled Alien's pure-stdlib compression codecs (`lib/zstd.aln` / `lib/zstd_fse.aln`, `lib/deflate.aln` /
+  `lib/deflate_enc.aln` / `lib/deflate_inf.aln` / `lib/deflate_stream.aln`, `lib/lz4.aln`, and `lib/brotli.aln` /
+  `lib/brotli_huff.aln`) across `T=1, 2, 3, 4, 8, 16` cores via wave-bounded `pmap-vec` `-par` APIs with 100%
+  RFC/CLI wire interop (`zstd -dc`, Python `compression.zstd`, `gzip -dc`, Python `gzip`, `lz4 -dc`, and Node
+  `zlib.brotliDecompressSync` / `zlib.brotliCompressSync`), exact bit-for-bit determinism (`T1 == T2 == T3 == T4 ==
+  T8 == T16`), strict `<= +64 MiB` extra parallel RSS at both `T=4` and `T=16` across all 14 isolated fresh-process
+  64 MiB real Alien stdlib corpus compress/decompress, 128 MiB multi-frame bombs (`cap = 64 MiB`), and 16 MiB
+  empty-frame floods (`ALIEN_MAX_HEAP=50000000`; worst-case extra RSS `+40.2 MiB`), `+0 B` SHA-256 byte-identical
+  scalar `-Os` binaries on BOTH x86-64 AND AArch64 (10/10 + `app_dw_x64 -O2`), zero new files in `lib/`, zero new
+  `struct`/`data` types, zero `src/` or `budgets.json` edits, and `0` new `@opt-hot` fallbacks on x86-64 and AArch64:
+  - Zstandard (`lib/zstd.aln`, `lib/zstd_fse.aln`): added pure RFC 8878 LZ77 + predefined Appendix A FSE frame
+    encoder (with per-block `with-arena` reclamation and 60-bit packed repeat offsets) and wave-bounded
+    `zstd-compress-par`, `zstd-compress-level-par`, `zstd-compress-opts-par`, `zstd-decompress-par`, and
+    `zstd-decompress-opts-par` (`<= 512 KiB`/worker non-LOS direct-leaf waves, O(N_frames) pre-scanned LOS `!u8-vec`
+    output with zero-copy `bytes-from-tvec` freeze, and exact `est-sum` accounting for large frames). On 64 MiB
+    real Alien stdlib corpus (isolated-process 3-run medians): compress `9.09x` at T16 (`618 -> 68 ms`, `-1.5 MiB`
+    at T4 / `+19.7 MiB` at T16); decompress `2.65x` at T16 (`151 -> 57 ms`, `+8.9 MiB` at T4 / `+37.5 MiB` at T16;
+    single-frame delegates at `+0.0 MiB`, `32 x 2 MiB` frames scale `1.91x` at `+61.6 MiB`); 128 MiB multi-frame
+    bomb rejects in `29 ms` (`+13.2 MiB` at T4 / `+28.6 MiB` at T16); 16 MiB empty-frame flood under
+    `ALIEN_MAX_HEAP=50000000` peaks at `16.5 MiB` (`-16.5 MiB` vs T1).
+  - GZIP / DEFLATE (`lib/deflate.aln`, `lib/deflate_enc.aln`, `lib/deflate_inf.aln`, `lib/deflate_stream.aln`): added
+    deterministic multi-member RFC 1952 `gzip-compress-par`, `gzip-compress-level-par`, `gzip-compress-opts-par`,
+    `gzip-decompress-par`, `gzip-decompress-opts-par` (supporting both `AL` and standard BGZF `BC` hints with
+    `<= 512 KiB`/worker non-LOS direct-leaf waves, per-member `with-arena`, pre-scanned LOS `!u8-vec` output, and
+    exact scalar fallback on spoofed hints or errors), `deflate-compress-batch-par`, `deflate-decompress-batch-par`,
+    and `zlib-stream-inflate-batch-par`. On 64 MiB stdlib corpus (3-run medians): gzip compress `7.30x` at T16
+    (`701 -> 96 ms`, `-1.5 MiB` at T4 / `+25.5 MiB` at T16); gzip decompress `3.31x` at T16 (`195 -> 59 ms`,
+    `-29.9 MiB` at T4 / `-7.1 MiB` at T16); 128 MiB bomb rejects in `31 ms` (`+24.8 MiB` at T4 / `+40.2 MiB` at
+    T16); 16 MiB empty-member flood peaks at `16.5 MiB` (`-16.5 MiB` vs T1).
+  - LZ4 (`lib/lz4.aln`): added independent-block (`B.Indep = 1`) RFC LZ4 frame `lz4-compress-par`,
+    `lz4-compress-opts-par`, `lz4-decompress-par`, and `lz4-decompress-opts-par` supporting both independent-block
+    frames and concatenated multi-frame streams (shared LOS `!u8-vec` output with zero-copy `bytes-from-tvec` freeze,
+    direct-into-`dst` multi-block and scalar/linked tail frames, non-LOS `<= 240 KiB` chunked worker handoff for
+    `> 512 KiB` decoded outputs with zero `gc-trim!` calls, per-block `with-arena`, and 0-spill
+    `lz4-pack-indep-4`/`lz4-pack-indep-8`). On 64 MiB stdlib corpus: compress `6.19x` at T16 (`-7.5 MiB` T4 /
+    `-5.2 MiB` T16); decompress `1.98x` at T16 (`-44.6 MiB` T4 / `-18.2 MiB` T16); across the 17-shape stock `lz4`
+    CLI corpus (`256 KiB`, `1 MiB`, `4 MiB`, `8 MiB`, mixed `16 x 256 KiB + 60 MiB` `-BI`/`-BD`, and `-B6`/`-B7`
+    indep), observed extra RSS peaks at `+53.0 MiB` at both T4 and T16 (strictly within the `<= +64.0 MiB` ceiling)
+    with zero `gc-trim!`, and `64 x 1 MiB` frames with 10M live list cells run `1.7x-2.5x` faster than T1; 128 MiB
+    multi-frame bomb `-27.7 MiB` T4/T16.
+  - Brotli (`lib/brotli.aln`, `lib/brotli_huff.aln`) & adaptive batch halving (`lib/deflate.aln`,
+    `lib/deflate_stream.aln`, `lib/brotli.aln`): added pure RFC 7932 LZ77 + canonical Huffman `brotli-compress`
+    (per-64 KiB meta-block `with-arena` reclamation, exact RFC 7932 FIFO distance ring, uncompressed fallback, and
+    explicit `67,043,328`-byte max input limit) plus O(N) wave-planned `brotli-compress-batch-par` (`<= 8 MiB`
+    wave input cap; distinct `64 x 1 MiB` stdlib `6.28x` at `-3.0 MiB` T16, incompressible random `3.66x` at
+    `+51.0 MiB` T16), `brotli-decompress-batch-par`, `brotli-decompress-batch-budget-par`, and
+    `brotli-decompress-batch-aux-cap-par`. Adaptive `active / 2` halving (halving only when `>= 3` overflowing
+    workers remain in the wave, while sequentially retrying isolated outliers without reducing parallelism) keeps all
+    3 batch decompressors scaling in parallel on uniform `1.25 / 2 / 4 MiB` items, multi-oversized batches
+    (`5-of-16` and `7-of-16` @ `1.25 MiB`), and mixed outlier batches (`1 x 20 MiB + 176 x 256 KiB`); 1,000,000 empty
+    Brotli streams compress in `53 ms` and decompress in `25 ms` (strictly O(N)).
+  - High-ratio (`>100x`) repetitive 64 MiB ZSTD (`+7.1 MiB` T4 / `+37.0 MiB` T16) and GZIP (`-30.2 MiB` T4 /
+    `-4.0 MiB` T16) and 512 KiB no-FCS ZSTD (`-20.7 MiB` T4 / `+9.1 MiB` T16, `3.31x` speedup) stay strictly
+    `<= +64 MiB` extra RSS via Wave-0 empirical sizing, RFC 8878 block-header output upper bounds, and 2/3-limit cap
+    jumps.
+  - Expanded `tests/stdlib/codec/{lz4_test,zstd_test}.aln`, `tests/stdlib/codec/compression/{deflate_w7u_test,deflate_stream_test}.aln`,
+    and `tests/stdlib/checked/brotli_checked_test.aln` with `T=1/2/3/4/8/16` parity, +/-1 boundaries, >256-frame/item
+    multi-wave, 2.5 MiB multi-wave LOS output + large-frame parity, 16,384-item O(N) Brotli multi-wave batch, spoofed
+    FEXTRA hint resilience, BGZF, hostile bombs, empty-frame floods, dual-error precedence, nested `pmap-vec`, genuine
+    T=16 soft-cap retry, adaptive halving & partial-worker preservation on all 3 batch decompressors, ZSTD 3-byte
+    sequence count (`nseq=32,548`), cross-block repeat-offset order, 64 MiB error parity, no-FCS waves, Brotli distance
+    ring & 65,520 B window edge, LZ4 parallel block/content checksum, content size & `lz4-dec-scalar-blocks!`
+    content-size/content-checksum/multi-frame-cap coverage, and deflate exact cumulative encode budget (+/-1) plus
+    full-wave 18-item oversized encode retry coverage.
 - Proved 77 claims about decision rules of the [database](db.md), the [web framework](mvc.md), the [data warehouse](dw.md)
   and the compiler's capability check, over code extracted from the shipped sources. They cover in-doubt transactions,
   replica quorums, log frames, page slots, recovery targets, serializable isolation, redirects, session nonces,

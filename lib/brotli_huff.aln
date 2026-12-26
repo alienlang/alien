@@ -14,7 +14,7 @@
     br-cur-refill br-cur-read-bits br-cur-huff-decode br-cur-flat-decode br-cur-decode-block-count
     CatCfg make-catcfg catcfg-ntypes catcfg-bt catcfg-bc catcfg-init-blen
     br-read-cat-cfg br-read-cmodes br-copy-backref-4 br-copy-str-slice! br-dict-xform-u8!
-    br-xform-canonical-bytes br-cmd-lut-u32)
+    br-xform-canonical-bytes br-cmd-lut-u32 br-encode-str)
 
   (import result :as res)
 
@@ -1204,4 +1204,382 @@
       (go go 0 (strbuf-new 4096))))
 
   ;; Static 4,096-byte .rodata 32-bit packed command LUT (1024 x u32 -> 1 single 0-BCE movl on cmd & 1023, 0 runtime alloc).
-  (def br-cmd-lut-u32 () -> str (mk-cmd-lut-u32)))
+  (def br-cmd-lut-u32 () -> str (mk-cmd-lut-u32))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure RFC 7932 Brotli encoder (Uncompressed + LZ77 & Canonical Huffman)
+  ;; Zero new structs/data -> +0 B scalar -Os on x86-64 and AArch64.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Flushes full bytes from LSB-first bit accumulator (bb, bc) into buf[op..]; stores (op, bb, bc) in buf[u-12..u).
+  (def- enc-bw-flush ((buf !u8-vec) (op i64) (bb i64) (bc i64)) -> !u8-vec
+    (if (fx< bc 8)
+      (let ((u (u8-vec-len buf)))
+        (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 buf (fx- u 12) op) (fx- u 8) bb) (fx- u 4) bc))
+      (enc-bw-flush (u8-vec-set buf op (fxand bb 255)) (fx+ op 1) (fxshr bb 8) (fx- bc 8))))
+
+  ;; Appends nb bits (0 <= nb <= 24) of val into LSB-first bit writer buf (state in buf[u-12..u)).
+  (def- enc-bw-put! ((buf !u8-vec) (val i64) (nb i64)) -> !u8-vec
+    (if (fx<= nb 0) buf
+      (let* ((u (u8-vec-len buf))
+             (op (u8-vec-u32-at buf (fx- u 12)))
+             (bb (u8-vec-u32-at buf (fx- u 8)))
+             (bc (u8-vec-u32-at buf (fx- u 4))))
+        (enc-bw-flush buf op (fxor bb (fxshl val bc)) (fx+ bc nb)))))
+
+  ;; Aligns bit writer to next byte boundary with zero bits.
+  (def- enc-bw-align! ((buf !u8-vec)) -> !u8-vec
+    (let* ((u (u8-vec-len buf)) (bc (u8-vec-u32-at buf (fx- u 4))))
+      (if (fx= bc 0) buf (enc-bw-put! buf 0 (fx- 8 bc)))))
+
+  ;; Appends raw slice s[p..end) into byte-aligned bit writer buf.
+  (def- enc-bw-copy-str! ((buf !u8-vec) (op i64) (s str) (p i64) (end i64)) -> !u8-vec
+    (let* ((n (fx- end p))
+           ((b1 !u8-vec) (if (fx= n 0) buf (br-copy-str-slice! buf op s p n))))
+      (u8-vec-set-u32 b1 (fx- (u8-vec-len b1) 12) (fx+ op n))))
+
+  ;; Finds insert-length code (0..23) and packs (code | (eb << 8) | (ev << 16)) per RFC 7932 Section 5.
+  (def- enc-ins-code ((x i64)) -> i64
+    (let* ((bs #(0 1 2 3 4 5 6 8 10 14 18 26 34 50 66 98 130 194 322 578 1090 2114 6210 22594))
+           (es #(0 0 0 0 0 0 1 1 2 2 3 3 4 4 5 5 6 7 8 9 10 12 14 24))
+           (c (cond
+                ((fx< x 6) x) ((fx< x 10) (fx+ 6 (fxshr (fx- x 6) 1)))
+                ((fx< x 18) (fx+ 8 (fxshr (fx- x 10) 2))) ((fx< x 34) (fx+ 10 (fxshr (fx- x 18) 3)))
+                ((fx< x 66) (fx+ 12 (fxshr (fx- x 34) 4))) ((fx< x 130) (fx+ 14 (fxshr (fx- x 66) 5)))
+                ((fx< x 194) 16) ((fx< x 322) 17) ((fx< x 578) 18) ((fx< x 1090) 19)
+                ((fx< x 2114) 20) ((fx< x 6210) 21) ((fx< x 22594) 22) (t 23))))
+      (fxor c (fxor (fxshl (vec-ref es c) 8) (fxshl (fx- x (vec-ref bs c)) 16)))))
+
+  ;; Finds copy-length code (0..23) and packs (code | (eb << 8) | (ev << 16)) per RFC 7932 Section 5.
+  (def- enc-cpy-code ((x i64)) -> i64
+    (let* ((bs #(2 3 4 5 6 7 8 9 10 12 14 18 22 30 38 54 70 102 134 198 326 582 1094 2118))
+           (es #(0 0 0 0 0 0 0 0 1 1 2 2 3 3 4 4 5 5 6 7 8 9 10 24))
+           (c (cond
+                ((fx< x 10) (fx- x 2)) ((fx< x 14) (fx+ 8 (fxshr (fx- x 10) 1)))
+                ((fx< x 22) (fx+ 10 (fxshr (fx- x 14) 2))) ((fx< x 38) (fx+ 12 (fxshr (fx- x 22) 3)))
+                ((fx< x 70) (fx+ 14 (fxshr (fx- x 38) 4))) ((fx< x 134) (fx+ 16 (fxshr (fx- x 70) 5)))
+                ((fx< x 198) 18) ((fx< x 326) 19) ((fx< x 582) 20) ((fx< x 1094) 21)
+                ((fx< x 2118) 22) (t 23))))
+      (fxor c (fxor (fxshl (vec-ref es c) 8) (fxshl (fx- x (vec-ref bs c)) 16)))))
+
+  ;; Combines (ic, cc, implicit-d0?) into RFC 7932 insert-and-copy command symbol (0..703).
+  (def- enc-cmd-sym ((ic i64) (cc i64) (imp0 bool)) -> i64
+    (let* ((ir (fxshr ic 3)) (cr (fxshr cc 3))
+           (r (cond
+                ((and imp0 (fx= ir 0) (fx= cr 0)) 0)
+                ((and imp0 (fx= ir 0) (fx= cr 1)) 1)
+                (t (vec-ref #(2 3 6 4 5 8 7 9 10) (fx+ (fx* ir 3) cr))))))
+      (fxor (fxshl r 6) (fxor (fxshl (fxand ic 7) 3) (fxand cc 7)))))
+
+  ;; Maps explicit distance d (>= 1, NPOSTFIX=0, NDIRECT=0) to packed (dcode | (eb << 8) | (ev << 16)).
+  (def- enc-dist-explicit ((d i64)) -> i64
+    (let* ((dp3 (fx+ d 3))
+           (nb (fx- (fx- 63 (i64-clz dp3)) 1))
+           (bit (fxand (fxshr dp3 nb) 1))
+           (c (fxor (fxshl (fx- nb 1) 1) bit))
+           (ev (fx- dp3 (fxshl (fx+ 2 bit) nb))))
+      (fxor (fx+ 16 c) (fxor (fxshl nb 8) (fxshl ev 16)))))
+
+  ;; Initializes Huffman bit lengths from frequency histogram freq[0..alph) and immediately rebalances to Kraft 32768.
+  (def- huff-init-lens ((freq &i32-vec) (i i64) (alph i64) (tot-lg i64) (k-sum i64) (lens !i32-vec)) -> i32-vec
+    (if (fx>= i alph) (huff-rebal freq alph k-sum lens)
+      (let ((f (i32-vec-ref freq i)))
+        (if (fx<= f 0)
+          (huff-init-lens freq (fx+ i 1) alph tot-lg k-sum lens)
+          (let* ((l0 (fx- tot-lg (fx- 63 (i64-clz f))))
+                 (l (cond ((fx< l0 1) 1) ((fx> l0 15) 15) (t l0))))
+            (huff-init-lens freq (fx+ i 1) alph tot-lg (fx+ k-sum (fxshl 1 (fx- 15 l))) (i32-vec-set lens i l)))))))
+
+  ;; Finds symbol with smallest length < 15 (breaking ties by lowest freq) to increment when Kraft > 32768.
+  (def- huff-pick-inc ((freq &i32-vec) (lens &i32-vec) (i i64) (alph i64) (best-i i64) (best-l i64) (best-f i64)) -> i64
+    (if (fx>= i alph) best-i
+      (let ((l (i32-vec-ref lens i)))
+        (if (and (fx> l 0) (fx< l 15))
+          (let ((f (i32-vec-ref freq i)))
+            (if (or (fx< best-i 0) (fx< l best-l) (and (fx= l best-l) (fx< f best-f)))
+              (huff-pick-inc freq lens (fx+ i 1) alph i l f)
+              (huff-pick-inc freq lens (fx+ i 1) alph best-i best-l best-f)))
+          (huff-pick-inc freq lens (fx+ i 1) alph best-i best-l best-f)))))
+
+  ;; Finds symbol with largest length > 1 fitting deficit (breaking ties by highest freq) to decrement when Kraft < 32768.
+  (def- huff-pick-dec ((freq &i32-vec) (lens &i32-vec) (i i64) (alph i64) (def i64) (best-i i64) (best-l i64) (best-f i64)) -> i64
+    (if (fx>= i alph) best-i
+      (let ((l (i32-vec-ref lens i)))
+        (if (and (fx> l 1) (fx<= (fxshl 1 (fx- 15 l)) def))
+          (let ((f (i32-vec-ref freq i)))
+            (if (or (fx< best-i 0) (fx> l best-l) (and (fx= l best-l) (fx> f best-f)))
+              (huff-pick-dec freq lens (fx+ i 1) alph def i l f)
+              (huff-pick-dec freq lens (fx+ i 1) alph def best-i best-l best-f)))
+          (huff-pick-dec freq lens (fx+ i 1) alph def best-i best-l best-f)))))
+
+  ;; Rebalances lens[0..alph) to exact Kraft sum 32768 (1 <= l <= 15).
+  (def- huff-rebal ((freq &i32-vec) (alph i64) (k-sum i64) (lens !i32-vec)) -> i32-vec
+    (cond
+      ((fx= k-sum 32768) lens)
+      ((fx> k-sum 32768)
+       (let* ((idx (huff-pick-inc freq lens 0 alph -1 16 0))
+              (nl (fx+ (i32-vec-ref lens idx) 1)))
+         (huff-rebal freq alph (fx- k-sum (fxshl 1 (fx- 15 nl))) (i32-vec-set lens idx nl))))
+      (t
+       (let* ((idx (huff-pick-dec freq lens 0 alph (fx- 32768 k-sum) -1 0 -1))
+              (ol (i32-vec-ref lens idx)))
+         (huff-rebal freq alph (fx+ k-sum (fxshl 1 (fx- 15 ol))) (i32-vec-set lens idx (fx- ol 1)))))))
+
+  ;; Counts frequencies sum and active symbols; returns (tot << 16) | nsym.
+  (def- huff-freq-stats ((freq &i32-vec) (i i64) (alph i64) (tot i64) (ns i64)) -> i64
+    (if (fx>= i alph) (fxor (fxshl tot 16) ns)
+      (let ((f (i32-vec-ref freq i)))
+        (huff-freq-stats freq (fx+ i 1) alph (fx+ tot f) (if (fx> f 0) (fx+ ns 1) ns)))))
+
+  ;; Finds first or second active symbol in freq[i..alph).
+  (def- huff-next-sym ((freq &i32-vec) (i i64) (alph i64)) -> i64
+    (cond
+      ((fx>= i alph) 0)
+      ((fx> (i32-vec-ref freq i) 0) i)
+      (t (huff-next-sym freq (fx+ i 1) alph))))
+
+  ;; Assigns canonical bit-reversed codes packed as (rev-code | (len << 16)) into codes[0..alph).
+  (def- huff-assign-codes ((lens &i32-vec) (i i64) (alph i64) (nc !i32-vec) (codes !i32-vec)) -> i32-vec
+    (if (fx>= i alph) codes
+      (let ((l (i32-vec-ref lens i)))
+        (if (fx= l 0)
+          (huff-assign-codes lens (fx+ i 1) alph nc codes)
+          (let* ((c (i32-vec-ref nc l))
+                 (rc (rev-bits-loop c l 0)))
+            (huff-assign-codes lens (fx+ i 1) alph (i32-vec-set nc l (fx+ c 1))
+                               (i32-vec-set codes i (fxor rc (fxshl l 16)))))))))
+
+  ;; Computes starting canonical code per bit length 1..15 into nc[1..15].
+  (def- huff-start-codes ((cnt &i32-vec) (l i64) (code i64) (nc !i32-vec)) -> !i32-vec
+    (if (fx> l 15) nc
+      (let ((c (i32-vec-ref cnt l)))
+        (huff-start-codes cnt (fx+ l 1) (fxshl (fx+ code c) 1) (i32-vec-set nc l code)))))
+
+  ;; Emits lens[0..alph) using the uniform 4-bit code-length tree, stopping immediately when space hits 0.
+  (def- huff-emit-lens ((lens &i32-vec) (i i64) (alph i64) (space i64) (buf !u8-vec)) -> !u8-vec
+    (if (or (fx>= i alph) (fx<= space 0)) buf
+      (let* ((l (i32-vec-ref lens i))
+             (r4 (vec-ref #(0 8 4 12 2 10 6 14 1 9 5 13 3 11 7 15) l))
+             (ns (if (fx> l 0) (fx- space (fxshl 1 (fx- 15 l))) space)))
+        (huff-emit-lens lens (fx+ i 1) alph ns (enc-bw-put! buf r4 4)))))
+
+  ;; Builds canonical Huffman (codes . lens) for freq[0..alph) (lens empty when nsym <= 2).
+  (def- enc-build-huff ((freq &i32-vec) (alph i64)) -> (pair i32-vec i32-vec)
+    (let* ((st (huff-freq-stats freq 0 alph 0 0))
+           (tot (fxshr st 16)) (ns (fxand st 65535)))
+      (cond
+        ((fx<= ns 1) (cons (i32-vec-make alph 0) (i32-vec-make 0 0)))
+        ((fx= ns 2)
+         (let* ((s0 (huff-next-sym freq 0 alph))
+                (s1 (huff-next-sym freq (fx+ s0 1) alph))
+                ((cd !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make alph 0) s0 65536) s1 65537)))
+           (cons cd (i32-vec-make 0 0))))
+        (t
+         (let* ((tlg (fx- 63 (i64-clz tot)))
+                (lens (huff-init-lens freq 0 alph (fx+ tlg 1) 0 (i32-vec-make alph 0)))
+                (cnt (count-lens lens 0 alph (i32-vec-make 16 0)))
+                ((nc !i32-vec) (huff-start-codes cnt 1 0 (i32-vec-make 16 0))))
+           (cons (huff-assign-codes lens 0 alph nc (i32-vec-make alph 0)) lens))))))
+
+  ;; Writes RFC 7932 prefix code header for freq[0..alph) and prebuilt lens directly into unique !u8-vec buf.
+  (def- enc-emit-prefix-code! ((freq &i32-vec) (lens &i32-vec) (alph i64) (abits i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx> (i32-vec-len lens) 0)
+      (let (((b1 !u8-vec) (enc-bw-put! (enc-bw-put! (enc-bw-put! (enc-bw-put! buf 0 2) 1365 12) 4 6) 87381 18)))
+        (huff-emit-lens lens 0 alph 32768 b1))
+      (let* ((ns (fxand (huff-freq-stats freq 0 alph 0 0) 65535))
+             (s0 (if (fx= ns 0) 0 (huff-next-sym freq 0 alph))))
+        (if (fx<= ns 1)
+          (enc-bw-put! (enc-bw-put! (enc-bw-put! buf 1 2) 0 2) s0 abits)
+          (let ((s1 (huff-next-sym freq (fx+ s0 1) alph)))
+            (enc-bw-put! (enc-bw-put! (enc-bw-put! (enc-bw-put! buf 1 2) 1 2) s0 abits) s1 abits))))))
+
+  ;; Extends Brotli match forward from s[a..] and s[b..] up to end.
+  (def- br-enc-match-end ((s str) (a i64) (b i64) (end i64)) -> i64
+    (cond
+      ((fx<= (fx+ b 8) end)
+       (let ((x (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))))
+         (if (u64= x 0)
+           (br-enc-match-end s (fx+ a 8) (fx+ b 8) end)
+           (fx+ b (let ((c (i64-ctz x))) (if (fixnump c) (fxshr c 3) 0))))))
+      ((and (fx< b end) (fx= (byte s a) (byte s b)))
+       (br-enc-match-end s (fx+ a 1) (fx+ b 1) end))
+      (t b)))
+
+  ;; Increments literal byte frequencies for s[p..end) in fl[0..256).
+  (def- br-count-lits! ((s str) (p i64) (end i64) (fl !i32-vec)) -> !i32-vec
+    (if (fx>= p end) fl
+      (let ((b (byte s p)))
+        (br-count-lits! s (fx+ p 1) end (i32-vec-set fl b (fx+ (i32-vec-ref fl b) 1))))))
+
+  ;; Greedy LZ77 scanner for one <= 65536 B Brotli meta-block s[mstart..mend), recording commands & updating histograms.
+  ;; cmds layout: 4 i32s per command [anchor, ins-len, cpy-len, dpacked (-1 if trailing/implicit-d0, else dcode|eb<<8|ev<<16)].
+  ;; Final 5 slots of cmds hold [ncmd, r0, r1, r2, r3].
+  (def- br-lz77-scan ((s str) (ip i64) (anchor i64) (mend i64) (slim i64) (snb i64)
+                      (r0 i64) (r1 i64) (r2 i64) (r3 i64) (htab !i32-vec)
+                      (cmds !i32-vec) (ncmd i64) (fl !i32-vec) (fi !i32-vec) (fd !i32-vec))
+      -> (pair (pair i32-vec i32-vec) (pair i32-vec i32-vec))
+    (if (fx> ip slim)
+      (let* ((ll (fx- mend anchor))
+             (u (i32-vec-len cmds)))
+        (if (fx= ll 0)
+          (let (((cm1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set cmds (fx- u 5) ncmd)
+                                                                                   (fx- u 4) r0) (fx- u 3) r1)
+                                                          (fx- u 2) r2) (fx- u 1) r3)))
+            (cons (cons cm1 fl) (cons fi fd)))
+          (let* ((icp (enc-ins-code ll)) (ic (fxand icp 255))
+                 (csym (enc-cmd-sym ic 0 nil))
+                 (cb (fx* ncmd 4))
+                 ((fl1 !i32-vec) (br-count-lits! s anchor mend fl))
+                 ((fi1 !i32-vec) (i32-vec-set fi csym (fx+ (i32-vec-ref fi csym) 1)))
+                 ((cm0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set cmds cb anchor) (fx+ cb 1) ll)
+                                                           (fx+ cb 2) 0) (fx+ cb 3) -1))
+                 ((cm1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set cm0 (fx- u 5) (fx+ ncmd 1))
+                                                                                   (fx- u 4) r0) (fx- u 3) r1)
+                                                          (fx- u 2) r2) (fx- u 1) r3)))
+            (cons (cons cm1 fl1) (cons fi1 fd)))))
+      (let* ((w32 (bytes-u32-at s ip))
+             (h (fxand (fxshr (fx* w32 2654435761) 20) 4095))
+             (prev (i32-vec-ref htab h))
+             ((ht1 !i32-vec) (i32-vec-set htab h (fx+ ip 1)))
+             (ref (fx- prev 1)) (dist (fx- ip ref))
+             (hit (and (fx> prev 0) (fx>= ref 0) (fx> dist 0) (fx<= dist 65520) (fx= (bytes-u32-at s ref) w32))))
+        (if (not hit)
+          (let ((s0 (fxand snb 262143)))
+            (br-lz77-scan s (fx+ ip (fx+ 1 (fxshr s0 7))) anchor mend slim (fx+ s0 1) r0 r1 r2 r3 ht1 cmds ncmd fl fi fd))
+          (let* ((me (br-enc-match-end s (fx+ ref 4) (fx+ ip 4) mend))
+                 (ml (fx- me ip)) (ll (fx- ip anchor))
+                 (icp (enc-ins-code ll)) (ccp (enc-cpy-code ml))
+                 (ic (fxand icp 255)) (cc (fxand ccp 255))
+                 (imp0 (and (fx= dist r0) (fx< ic 8) (fx< cc 16)))
+                 (csym (enc-cmd-sym ic cc imp0))
+                 (dp (cond (imp0 -1) ((fx= dist r0) 0) ((fx= dist r1) 1) ((fx= dist r2) 2) ((fx= dist r3) 3)
+                           (t (enc-dist-explicit dist))))
+                 (nr0 (if (fx= dist r0) r0 dist))
+                 (nr1 (if (fx= dist r0) r1 r0))
+                 (nr2 (if (fx= dist r0) r2 r1))
+                 (nr3 (if (fx= dist r0) r3 r2))
+                 ((fl1 !i32-vec) (if (fx= ll 0) fl (br-count-lits! s anchor ip fl)))
+                 ((fi1 !i32-vec) (i32-vec-set fi csym (fx+ (i32-vec-ref fi csym) 1)))
+                 ((fd1 !i32-vec) (if (fx< dp 0) fd (let ((dc (fxand dp 255))) (i32-vec-set fd dc (fx+ (i32-vec-ref fd dc) 1)))))
+                 (cb (fx* ncmd 4))
+                 ((cm1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set cmds cb anchor) (fx+ cb 1) ll)
+                                                           (fx+ cb 2) ml) (fx+ cb 3) dp)))
+            (br-lz77-scan s me me mend slim 0 nr0 nr1 nr2 nr3 ht1 cm1 (fx+ ncmd 1) fl1 fi1 fd1))))))
+
+  ;; Emits Huffman-coded literal bytes s[p..end) using code table cl into bit writer buf.
+  (def- br-emit-lits! ((s str) (p i64) (end i64) (cl &i32-vec) (buf !u8-vec)) -> !u8-vec
+    (if (fx>= p end) buf
+      (let ((e (i32-vec-ref cl (byte s p))))
+        (br-emit-lits! s (fx+ p 1) end cl (enc-bw-put! buf (fxand e 65535) (fxshr e 16))))))
+
+  ;; Emits all ncmd LZ77 commands into bit writer buf using canonical code tables (cl, ci, cd).
+  (def- br-emit-cmds! ((s str) (cmds &i32-vec) (i i64) (ncmd i64) (cl &i32-vec) (ci &i32-vec) (cd &i32-vec)
+                       (buf !u8-vec)) -> !u8-vec
+    (if (fx>= i ncmd) buf
+      (let* ((cb (fx* i 4))
+             (anc (i32-vec-ref cmds cb)) (ll (i32-vec-ref cmds (fx+ cb 1)))
+             (ml (i32-vec-ref cmds (fx+ cb 2))) (dp (i32-vec-ref cmds (fx+ cb 3)))
+             (icp (enc-ins-code ll)) (ic (fxand icp 255))
+             (ccp (if (fx= ml 0) 0 (enc-cpy-code ml))) (cc (fxand ccp 255))
+             (imp0 (and (fx> ml 0) (fx< dp 0)))
+             (ce (i32-vec-ref ci (enc-cmd-sym ic cc imp0)))
+             ((b1 !u8-vec) (enc-bw-put! (enc-bw-put! (enc-bw-put! buf (fxand ce 65535) (fxshr ce 16))
+                                                     (fxshr icp 16) (fxand (fxshr icp 8) 31))
+                                        (fxshr ccp 16) (fxand (fxshr ccp 8) 31)))
+             ((b2 !u8-vec) (if (fx= ll 0) b1 (br-emit-lits! s anc (fx+ anc ll) cl b1)))
+             ((b3 !u8-vec) (if (or (fx= ml 0) (fx< dp 0)) b2
+                            (let ((de (i32-vec-ref cd (fxand dp 255))))
+                              (enc-bw-put! (enc-bw-put! b2 (fxand de 65535) (fxshr de 16))
+                                           (fxshr dp 16) (fxand (fxshr dp 8) 31))))))
+        (br-emit-cmds! s cmds (fx+ i 1) ncmd cl ci cd b3))))
+
+  ;; Emits one uncompressed RFC 7932 meta-block (ISLAST=0, MNIBBLES=0, 16-bit MLEN-1, ISUNCOMPRESSED=1, align, raw bytes).
+  (def- br-emit-uncomp! ((s str) (p i64) (mlen i64) (buf !u8-vec)) -> !u8-vec
+    (let* (((b1 !u8-vec) (enc-bw-align! (enc-bw-put! (enc-bw-put! (enc-bw-put! buf 0 3) (fx- mlen 1) 16) 1 1)))
+           (op (u8-vec-u32-at b1 (fx- (u8-vec-len b1) 12))))
+      (enc-bw-copy-str! b1 op s p (fx+ p mlen))))
+
+  ;; Packs finalized local meta-block bit writer m1 and distance ring (r0..r3) into ((r0|r1<<20|bb<<40|bc<<48 . r2|r3<<20) . bytes).
+  (def- br-finish-meta ((m1 !u8-vec) (r0 i64) (r1 i64) (r2 i64) (r3 i64)) -> (pair (pair i64 i64) str)
+    (let* ((u (u8-vec-len m1))
+           (op (u8-vec-u32-at m1 (fx- u 12)))
+           (bb (u8-vec-u32-at m1 (fx- u 8)))
+           (bc (u8-vec-u32-at m1 (fx- u 4)))
+           (n01 (fxor r0 (fxor (fxshl r1 20) (fxor (fxshl bb 40) (fxshl bc 48)))))
+           (n23 (fxor r2 (fxshl r3 20))))
+      (cons (cons n01 n23) (if (fx= op 0) "" (bytes-from-tvec m1 0 op)))))
+
+  ;; Encodes one <= 65536 B RFC 7932 meta-block s[pos..mend) inside a scratch arena starting from bit state (bb, bc).
+  (def- br-enc-one-meta ((s str) (pos i64) (mend i64) (last? bool)
+                         (r0 i64) (r1 i64) (r2 i64) (r3 i64) (bb i64) (bc i64)) -> (pair (pair i64 i64) str)
+    (let* ((mlen (fx- mend pos))
+           (cap (fx+ (fxshl mlen 1) 4108))
+           ((m0 !u8-vec) (let* (((b !u8-vec) (u8-vec-make cap 0)) (u (u8-vec-len b)))
+                           (u8-vec-set-u32 (u8-vec-set-u32 b (fx- u 8) bb) (fx- u 4) bc))))
+      (if (fx< mlen 24)
+        (let* (((b1 !u8-vec) (br-emit-uncomp! s pos mlen m0))
+               ((b2 !u8-vec) (if last? (enc-bw-align! (enc-bw-put! b1 3 2)) b1)))
+          (br-finish-meta b2 r0 r1 r2 r3))
+        (let* ((max-c (fx+ (fx/ mlen 3) 4))
+               (sp (br-lz77-scan s pos pos mend (fx- mend 5) 0 r0 r1 r2 r3 (i32-vec-make 4096 0)
+                                 (i32-vec-make (fx+ (fx* max-c 4) 5) 0) 0
+                                 (i32-vec-make 256 0) (i32-vec-make 704 0) (i32-vec-make 64 0)))
+               (cmds (car (car sp))) (fl (cdr (car sp))) (fi (car (cdr sp))) (fd (cdr (cdr sp)))
+               (cu (i32-vec-len cmds)) (ncmd (i32-vec-ref cmds (fx- cu 5))))
+          (if (or (fx= ncmd 0) (and (fx= ncmd 1) (fx= (i32-vec-ref cmds 2) 0)))
+            (let* (((b1 !u8-vec) (br-emit-uncomp! s pos mlen m0))
+                   ((b2 !u8-vec) (if last? (enc-bw-align! (enc-bw-put! b1 3 2)) b1)))
+              (br-finish-meta b2 r0 r1 r2 r3))
+            (let* ((pl (enc-build-huff fl 256))
+                   (pi (enc-build-huff fi 704))
+                   (pd (enc-build-huff fd 64))
+                   ((b0 !u8-vec) (if last?
+                                   (enc-bw-put! (enc-bw-put! (enc-bw-put! m0 1 4) (fx- mlen 1) 16) 0 13)
+                                   (enc-bw-put! (enc-bw-put! (enc-bw-put! m0 0 3) (fx- mlen 1) 16) 0 14)))
+                   ((b0a !u8-vec) (enc-emit-prefix-code! fl (cdr pl) 256 8 b0))
+                   ((b0b !u8-vec) (enc-emit-prefix-code! fi (cdr pi) 704 10 b0a))
+                   ((b0c !u8-vec) (enc-emit-prefix-code! fd (cdr pd) 64 6 b0b))
+                   ((b1 !u8-vec) (br-emit-cmds! s cmds 0 ncmd (car pl) (car pi) (car pd) b0c))
+                   (u1 (u8-vec-len b1))
+                   (new-op (u8-vec-u32-at b1 (fx- u1 12))))
+              (if (fx>= new-op mlen)
+                ;; Fallback to uncompressed meta-block if compressed expanded.
+                (let* (((br0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b1 (fx- u1 12) 0)
+                                                                      (fx- u1 8) bb)
+                                                      (fx- u1 4) bc))
+                       ((br1 !u8-vec) (br-emit-uncomp! s pos mlen br0))
+                       ((br2 !u8-vec) (if last? (enc-bw-align! (enc-bw-put! br1 3 2)) br1)))
+                  (br-finish-meta br2 r0 r1 r2 r3))
+                (let ((nr0 (i32-vec-ref cmds (fx- cu 4))) (nr1 (i32-vec-ref cmds (fx- cu 3)))
+                      (nr2 (i32-vec-ref cmds (fx- cu 2))) (nr3 (i32-vec-ref cmds (fx- cu 1)))
+                      ((bf !u8-vec) (if last? (enc-bw-align! b1) b1)))
+                  (br-finish-meta bf nr0 nr1 nr2 nr3)))))))))
+
+  ;; Encodes s[pos..n) in <= 65536 B RFC 7932 meta-blocks into !strbuf acc with per-meta-block with-arena reclamation.
+  (def- br-enc-metas! ((s str) (pos i64) (n i64) (r0 i64) (r1 i64) (r2 i64) (r3 i64)
+                       (bb i64) (bc i64) (acc !strbuf)) -> !strbuf
+    (if (fx>= pos n)
+      (if (fx= bc 0) acc (strbuf-push-byte! acc bb))
+      (let* ((mend (if (fx< (fx+ pos 65536) n) (fx+ pos 65536) n))
+             (last? (fx= mend n))
+             (pr (with-arena (br-enc-one-meta s pos mend last? r0 r1 r2 r3 bb bc)))
+             (meta (car pr)) (chunk (cdr pr))
+             (n01 (car meta)) (n23 (cdr meta))
+             (nr0 (fxand n01 1048575)) (nr1 (fxand (fxshr n01 20) 1048575))
+             (nbb (fxand (fxshr n01 40) 255)) (nbc (fxshr n01 48))
+             (nr2 (fxand n23 1048575)) (nr3 (fxshr n23 20))
+             ((a1 !strbuf) (if (fx= (len chunk) 0) acc (strbuf-push-str! acc chunk))))
+        (if last? a1 (br-enc-metas! s mend n nr0 nr1 nr2 nr3 nbb nbc a1)))))
+
+  ;; Compresses a byte string (up to 67,043,328 bytes = 64 MiB - 64 KiB so worst-case uncompressed meta-block framing
+  ;; stays within the 67,108,864-byte Alien string ceiling) into a valid RFC 7932 Brotli stream (WBITS=16, 65520 B window).
+  (def br-encode-str ((s str)) -> (res/Result str str)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Ok (bytes-byte 6)))
+        ((fx> n 67043328) (res/Err "brotli: input exceeds 67043328-byte encoder limit"))
+        (t
+         (let (((sb !strbuf) (br-enc-metas! s 0 n 4 11 15 16 0 1 (strbuf-new (fx+ 64 (fxshr n 1))))))
+           (if (fx> (strbuf-len sb) 67108864)
+             (res/Err "String length limit exceeded (limit 67108864 bytes)")
+             (res/Ok (strbuf-to-str sb)))))))))

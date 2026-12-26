@@ -576,6 +576,132 @@
                    "chunks CINFO=1 accepts dist=257")
       6)))
 
+;; Builds a vector of n valid zlib streams from stored payload rows for parallel ZlibStream batch testing.
+(def- mk-zs-batch ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (let* ((pay (cat "zstream-par-item-" (str i) "-payload-0123456789"))
+           (plen (len pay))
+           (nlen (fxxor plen 65535))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new (fx+ plen 10)) 1)
+                                                               (fxand plen 255)) (fxshr plen 8)))
+           (raw (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! sb (fxand nlen 255)) (fxshr nlen 8)) pay))))
+      (mk-zs-batch (fx+ i 1) n (vec-set v i (wrap-zlib-cinfo 7 raw pay))))))
+
+;; Verifies parallel zlib-stream-inflate-batch-par across T=1/2/3/4/8/16, empty batch, invalid threads,
+;; exact first-error order on dual-error batches, and nested pmap-vec.
+(def- test-zlib-stream-batch-par () -> i64
+  (let* ((zs (mk-zs-batch 0 32 (vec-make 32 "")))
+         (r1 (ds/zlib-stream-inflate-batch-par zs 4096 1))
+         (r2 (ds/zlib-stream-inflate-batch-par zs 4096 2))
+         (r3 (ds/zlib-stream-inflate-batch-par zs 4096 3))
+         (r4 (ds/zlib-stream-inflate-batch-par zs 4096 4))
+         (r8 (ds/zlib-stream-inflate-batch-par zs 4096 8))
+         (r16 (ds/zlib-stream-inflate-batch-par zs 4096 16))
+         (want (match r1 ((res/Ok v) v) ((res/Err e) (error e))))
+         (bad-hdr (cat (bytes-byte 0) (bytes-byte 0) "xxxx"))
+         (bad-trl (cat (sub (vec-ref zs 0) 0 (fx- (len (vec-ref zs 0)) 1)) (bytes-byte (fxxor (byte (vec-ref zs 0) (fx- (len (vec-ref zs 0)) 1)) 1))))
+         (dual-ab (vec-set (vec-set (vec-make 6 (vec-ref zs 0)) 2 bad-trl) 4 bad-hdr))
+         (dual-ba (vec-set (vec-set (vec-make 6 (vec-ref zs 0)) 2 bad-hdr) 4 bad-trl))
+         (eab-1 (match (ds/zlib-stream-inflate-batch-par dual-ab 4096 1) ((res/Err e) e) (_ "")))
+         (eab-8 (match (ds/zlib-stream-inflate-batch-par dual-ab 4096 8) ((res/Err e) e) (_ "")))
+         (eba-1 (match (ds/zlib-stream-inflate-batch-par dual-ba 4096 1) ((res/Err e) e) (_ "")))
+         (eba-8 (match (ds/zlib-stream-inflate-batch-par dual-ba 4096 8) ((res/Err e) e) (_ ""))))
+    (progn
+      (assert-true (match (ds/zlib-stream-inflate-batch-par zs 4096 0) ((res/Err e) (equal e "deflate-stream: threads out of allowed range")) (_ nil))
+                   "zs-batch-par threads=0")
+      (assert-true (match (ds/zlib-stream-inflate-batch-par (vec) 4096 4) ((res/Ok v) (fx= (vec-len v) 0)) (_ nil))
+                   "zs-batch-par empty")
+      (assert-true (and (equal r2 (res/Ok want)) (equal r3 (res/Ok want)) (equal r4 (res/Ok want))
+                        (equal r8 (res/Ok want)) (equal r16 (res/Ok want)))
+                   "zs-batch-par T1..T16 parity")
+      (assert-true (and (fx> (len eab-1) 0) (equal eab-1 eab-8) (fx> (len eba-1) 0) (equal eba-1 eba-8) (not (equal eab-1 eba-1)))
+                   "zs-batch-par dual-error precedence")
+      4)))
+
+;; Reverses the low nb bits of x for DEFLATE fixed Huffman emission.
+(def- zs-rev-bits ((x i64) (nb i64) (acc i64)) -> i64
+  (if (fx<= nb 0) acc (zs-rev-bits (fxshr x 1) (fx- nb 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+;; Repeats string pat k times into acc !strbuf.
+(def- zs-rep-str ((pat str) (k i64) (acc !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str acc) (zs-rep-str pat (fx- k 1) (strbuf-push-str! acc pat))))
+
+;; Flushes whole bytes from LSB bit accumulator (bb, bc) into !strbuf sb, continuing with literals or matches.
+(def- zs-emit-lits ((pat str) (j i64) (k i64) (bb i64) (bc i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= bc 8) (zs-emit-lits pat j k (fxshr bb 8) (fx- bc 8) (strbuf-push-byte! sb (fxand bb 255))))
+    ((fx< j 32)
+     (let ((code (zs-rev-bits (fx+ 48 (byte pat j)) 8 0)))
+       (zs-emit-lits pat (fx+ j 1) k (fxor bb (fxshl code bc)) (fx+ bc 8) sb)))
+    (t (zs-emit-reps 1 k (zs-rev-bits 16 7 0) (zs-rev-bits 9 5 0) bb bc sb))))
+
+;; Emits (k - 1) fixed-Huffman (len=32, dist=32) back-references and EOB (7 zero bits) into !strbuf sb.
+(def- zs-emit-reps ((j i64) (k i64) (lc i64) (dc i64) (bb i64) (bc i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= bc 8) (zs-emit-reps j k lc dc (fxshr bb 8) (fx- bc 8) (strbuf-push-byte! sb (fxand bb 255))))
+    ((fx< j k)
+     ;; Pack 7b lc(sym 272 = base 31) + 2b extra(1 -> len 32) + 5b dc(code 9 = base 25) + 3b extra(7 -> dist 32) = 17 bits.
+     (let ((w17 (fxor lc (fxor (fxshl 1 7) (fxor (fxshl dc 9) (fxshl 7 14))))))
+       (zs-emit-reps (fx+ j 1) k lc dc (fxor bb (fxshl w17 bc)) (fx+ bc 17) sb)))
+    (t (let ((bc1 (fx+ bc 7)))
+         (strbuf-to-str
+           (cond
+             ((fx> bc1 8) (strbuf-push-byte! (strbuf-push-byte! sb (fxand bb 255)) (fxand (fxshr bb 8) 255)))
+             ((fx> bc1 0) (strbuf-push-byte! sb (fxand bb 255)))
+             (t sb)))))))
+
+;; Builds a valid fixed-Huffman RFC 1950 zlib stream repeating a 32-byte pattern k times.
+(def- mk-zs-rep-stream ((k i64)) -> (pair str str)
+  (let* ((pat "ZlibStreamSoftCap0123456789ABCD!")
+         (plain (zs-rep-str pat k (strbuf-new (fx* 32 k))))
+         (raw (zs-emit-lits pat 0 k 3 3 (strbuf-new (fx+ 64 (fx* k 3))))))
+    (cons (wrap-zlib-cinfo 7 raw plain) plain)))
+
+;; Builds alternating (a, b) vector of length n for ZlibStream partial-worker soft-cap checks.
+(def- mk-zs-alt ((i i64) (n i64) (a str) (b str) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v (mk-zs-alt (fx+ i 1) n a b (vec-set v i (if (fx= (fxand i 1) 0) a b)))))
+
+;; Verifies genuine T=16 soft-cap retry (>1.06 MiB items + 32-item partial-worker preservation) on zlib-stream-inflate-batch-par.
+(def- test-zlib-stream-softcap-retry () -> i64
+  (let* ((p-big (mk-zs-rep-stream 40960))
+         (p-500 (mk-zs-rep-stream 16000))
+         (p-700 (mk-zs-rep-stream 22400))
+         (cv-16 (vec-make 16 (car p-big)))
+         (want-16 (vec-make 16 (cdr p-big)))
+         (cv-32 (mk-zs-alt 0 32 (car p-500) (car p-700) (vec-make 32 "")))
+         (want-32 (mk-zs-alt 0 32 (cdr p-500) (cdr p-700) (vec-make 32 "")))
+         (cv-out0 (vec-set (vec-make 16 (car p-500)) 0 (car p-big)))
+         (want-out0 (vec-set (vec-make 16 (cdr p-500)) 0 (cdr p-big)))
+         (cv-out15 (vec-set (vec-make 16 (car p-500)) 15 (car p-big)))
+         (want-out15 (vec-set (vec-make 16 (cdr p-500)) 15 (cdr p-big)))
+         ;; Synthetic 16-worker wave pinning >= 3 halving threshold (kills old 2*ov >= active guard on 3/5 overflows).
+         (rg16 (vec-make 16 (cons 0 1)))
+         (p-ok (cons 1 (vec)))
+         (p-ov (cons 0 (vec)))
+         (pt2 (vec-set (vec-set (vec-make 16 p-ok) 0 p-ov) 1 p-ov))
+         (pt3 (vec-set pt2 2 p-ov))
+         (pt5 (vec-set (vec-set pt3 3 p-ov) 4 p-ov))
+         ;; 5-of-16 oversized batch (slots 1, 4, 7, 10, 13 @ 1.25 MiB): pins >= 3 halving threshold (< active/2 = 8).
+         (cv-5of16 (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 16 (car p-500)) 1 (car p-big)) 4 (car p-big)) 7 (car p-big)) 10 (car p-big)) 13 (car p-big)))
+         (want-5of16 (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 16 (cdr p-500)) 1 (cdr p-big)) 4 (cdr p-big)) 7 (cdr p-big)) 10 (cdr p-big)) 13 (cdr p-big))))
+    (progn
+      (assert-true (and (not (ds/zs-ov-halve? rg16 pt2 0 16))
+                        (ds/zs-ov-halve? rg16 pt3 0 16)
+                        (ds/zs-ov-halve? rg16 pt5 0 16)
+                        (not (ds/zs-ov-halve? rg16 pt5 0 2)))
+                   "zs-batch-par deterministic >= 3 halving threshold pin")
+      (assert-true (match (ds/zlib-stream-inflate-batch-par cv-16 2097152 16) ((res/Ok v) (equal v want-16)) (_ nil))
+                   "zs-batch-par T16 soft-cap retry 16x1.25MiB")
+      (assert-true (match (ds/zlib-stream-inflate-batch-par cv-32 2097152 16) ((res/Ok v) (equal v want-32)) (_ nil))
+                   "zs-batch-par T16 partial-worker soft-cap retry 32x(500K+700K)")
+      (assert-true (match (ds/zlib-stream-inflate-batch-par cv-out0 2097152 16) ((res/Ok v) (equal v want-out0)) (_ nil))
+                   "zs-batch-par T16 minority outlier slot 0")
+      (assert-true (match (ds/zlib-stream-inflate-batch-par cv-out15 2097152 16) ((res/Ok v) (equal v want-out15)) (_ nil))
+                   "zs-batch-par T16 minority outlier slot 15")
+      (assert-true (match (ds/zlib-stream-inflate-batch-par cv-5of16 2097152 16) ((res/Ok v) (equal v want-5of16)) (_ nil))
+                   "zs-batch-par T16 5-of-16 oversized >= 3 halving threshold")
+      5)))
+
 ;; Runs all deflate_stream tests and returns "ALL_TESTS_PASSED <count>".
 (def main () -> str
   (let* ((n1 (test-splits-and-steps))
@@ -585,5 +711,7 @@
          (n5 (test-bounded-aggregation))
          (n6 (test-o1-stack))
          (n7 (test-forged-empty-handle))
-         (n8 (test-cinfo-window)))
-    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8)))))))
+         (n8 (test-cinfo-window))
+         (n9 (test-zlib-stream-batch-par))
+         (n10 (test-zlib-stream-softcap-retry)))
+    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8))) (fx+ n9 n10))))))

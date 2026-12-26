@@ -4,7 +4,8 @@
 (module deflate_enc
   (export norm-level dp-l6-eligible? deflate-compress deflate-compress-level deflate-compress-framed deflate-compress-framed-into!
           deflate-compress-chunk-raw deflate-compress-filtered-raw deflate-compress-filtered-framed
-          deflate-compress-batch deflate-compress-batch-at-epoch)
+          deflate-compress-batch deflate-compress-batch-at-epoch
+          gzip-compress-par gzip-compress-level-par gzip-compress-opts-par deflate-compress-batch-par)
 
   (import result :as res)
   (import deflate_huff :as h)
@@ -766,4 +767,250 @@
 
   ;; Compresses a list of payloads reusing one epoch-indexed workspace within budget bytes.
   (def deflate-compress-batch ((datas (list str)) (level i64) (budget i64)) -> (res/Result (list str) str)
-    (deflate-compress-batch-at-epoch datas level budget 0)))
+    (deflate-compress-batch-at-epoch datas level budget 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel multi-member RFC 1952 gzip & batch raw-DEFLATE encoders (pmap-vec)
+  ;; Zero new structs/data -> +0 B scalar -Os on both x86-64 and AArch64.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pads 2..3 active ranges to length 4 with empty (0 . 0) sentinels so pmap-vec forks cleanly on T=2..3.
+  (def- enc-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)) (z (cons 0 0)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) z z))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) z))
+        (t ranges))))
+
+  ;; Encodes one RFC 1952 gzip member for data[lo..hi) with FEXTRA ('A','L',4,u32 member_len) for O(1) parallel scan.
+  (def- gz-enc-one-member ((data str) (lo i64) (hi i64) (lv i64)) -> str
+    (let* ((n (len data))
+           (chunk (if (and (fx= lo 0) (fx= hi n)) data (sub data lo hi)))
+           (blen (fx- hi lo))
+           (crc (crc32-ieee-str 0 chunk 0 blen))
+           (body (deflate-compress-framed chunk lv "" ""))
+           (mlen (fx+ 28 (len body)))
+           (xfl (cond ((fx= lv 9) 2) ((fx= lv 1) 4) (t 0)))
+           (w2 (fxor xfl (fxor 65280 524288)))
+           ((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new mlen) 67668767) 0) w2))
+           ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb0 281665) mlen))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 body)))
+      (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! sb2 crc) (fxand blen 4294967295)))))
+
+  ;; Encodes one or more consecutive csz-sized RFC 1952 gzip members in data[p..hi) with per-member with-arena reclamation.
+  (def- gz-enc-span ((data str) (p i64) (hi i64) (csz i64) (lv i64) (acc !strbuf)) -> str
+    (if (fx>= p hi)
+      (strbuf-to-str acc)
+      (let* ((nx (h/imin hi (fx+ p csz)))
+             (m (with-arena (gz-enc-one-member data p nx lv))))
+        (gz-enc-span data nx hi csz lv (strbuf-push-str! acc m)))))
+
+  ;; Splits wave-chunks chunks starting at pos into active balanced worker ranges (aligned to csz boundaries).
+  (def- gz-enc-split-wave ((pos i64) (n i64) (csz i64) (q i64) (r i64) (k i64) (active i64)
+                           (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
+    (if (or (fx>= k active) (fx>= pos n))
+      (cons pos (apply vec (reverse acc)))
+      (let* ((cnt (if (fx< k r) (fx+ q 1) q))
+             (hi (h/imin n (fx+ pos (fx* cnt csz)))))
+        (gz-enc-split-wave hi n csz q r (fx+ k 1) active (cons (cons pos hi) acc)))))
+
+  ;; Sequential multi-member gzip loop for T=1 or single-member inputs (100% bit-exact with parallel waves).
+  (def- gz-enc-seq ((data str) (pos i64) (n i64) (csz i64) (lv i64) (out-len i64) (acc !strbuf))
+      -> (res/Result str str)
+    (if (fx>= pos n)
+      (res/Ok (strbuf-to-str acc))
+      (let* ((hi (h/imin n (fx+ pos csz)))
+             (m (gz-enc-one-member data pos hi lv))
+             (nlen (fx+ out-len (len m))))
+        (if (fx> nlen 67108864)
+          (res/Err "String length limit exceeded (limit 67108864 bytes)")
+          (gz-enc-seq data hi n csz lv nlen (strbuf-push-str! acc m))))))
+
+  ;; Appends one parallel wave's gzip members into acc while enforcing the 64 MiB string limit.
+  (def- gz-enc-collect ((data str) (next-pos i64) (n i64) (csz i64) (lv i64) (nc i64)
+                        (parts (vec str)) (k i64) (active i64) (out-len i64) (acc !strbuf)) -> (res/Result str str)
+    (if (fx>= k active)
+      (gz-enc-waves data next-pos n csz lv nc out-len acc)
+      (let* ((m (vec-ref parts k))
+             (nlen (fx+ out-len (len m))))
+        (if (fx> nlen 67108864)
+          (res/Err "String length limit exceeded (limit 67108864 bytes)")
+          (gz-enc-collect data next-pos n csz lv nc parts (fx+ k 1) active nlen (strbuf-push-str! acc m))))))
+
+  ;; Wave-bounded pmap-vec multi-member RFC 1952 gzip encoder (<= 512 KiB/worker, <= 8 MiB/wave non-LOS direct-leaf).
+  (def- gz-enc-waves ((data str) (pos i64) (n i64) (csz i64) (lv i64) (nc i64) (out-len i64) (acc !strbuf))
+      -> (res/Result str str)
+    (if (fx>= pos n)
+      (res/Ok (strbuf-to-str acc))
+      (let* ((rem-b (fx- n pos))
+             (per-w (if (fx> csz 524288) csz 524288))
+             (wlim (let ((w0 (h/imin 8388608 (fx* nc per-w)))) (if (fx> csz w0) csz w0)))
+             (wave-b (h/imin rem-b wlim))
+             (nblks (fx/ (fx+ wave-b (fx- csz 1)) csz))
+             (active (h/imin nc nblks))
+             (wp (gz-enc-split-wave pos n csz (fx/ nblks active) (fxmod nblks active) 0 active nil))
+             (next-pos (car wp)) (ranges (cdr wp)) (nw (vec-len ranges)))
+        (if (fx< nw 2)
+          (gz-enc-seq data pos n csz lv out-len acc)
+          (let ((parts (pmap-vec
+                         (lambda ((rg (pair i64 i64))) -> str
+                           (let ((lo (car rg)) (hi (cdr rg)))
+                             (if (fx>= lo hi) ""
+                               (if (fx<= (fx- hi lo) csz)
+                                 (with-arena (gz-enc-one-member data lo hi lv))
+                                 (gz-enc-span data lo hi csz lv (strbuf-new (fx+ 64 (fxshr (fx- hi lo) 1))))))))
+                         (enc-pad-ranges ranges))))
+            (gz-enc-collect data next-pos n csz lv nc parts 0 nw out-len acc))))))
+
+  ;; Parallel multi-member RFC 1952 gzip compression with explicit level (0..9), chunk-size (4 KiB..16 MiB), and threads (1..256).
+  (def gzip-compress-opts-par ((data str) (level i64) (chunk-size i64) (threads i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "gzip: threads out of allowed range"))
+      ((or (fx< chunk-size 4096) (fx> chunk-size 16777216)) (res/Err "gzip: chunk-size out of allowed range"))
+      (t
+       (let ((lv (norm-level level)) (n (len data)))
+         (cond
+           ((fx= n 0) (res/Ok (gz-enc-one-member "" 0 0 lv)))
+           ((or (fx= threads 1) (fx<= n chunk-size))
+            (gz-enc-seq data 0 n chunk-size lv 0 (strbuf-new (h/imin 67108864 (fx+ 64 (fxshr n 1))))))
+           (t
+            (let* ((nc (if (fx> threads 16) 16 threads))
+                   (wcap (fx/ 16777216 chunk-size))
+                   (wtasks (h/imin nc (if (fx< wcap 1) 1 wcap))))
+              (if (fx< wtasks 2)
+                (gz-enc-seq data 0 n chunk-size lv 0 (strbuf-new (h/imin 67108864 (fx+ 64 (fxshr n 1)))))
+                (gz-enc-waves data 0 n chunk-size lv wtasks 0 (strbuf-new (h/imin 67108864 (fx+ 64 (fxshr n 1)))))))))))))
+
+  ;; Parallel multi-member RFC 1952 gzip compression at level 0..9 (256 KiB members, 100% gzip -dc compatible).
+  (def gzip-compress-level-par ((data str) (level i64) (threads i64)) -> (res/Result str str)
+    (gzip-compress-opts-par data level 262144 threads))
+
+  ;; Parallel multi-member RFC 1952 gzip compression at default level 6 (256 KiB members, 100% gzip -dc compatible).
+  (def gzip-compress-par ((data str) (threads i64)) -> (res/Result str str)
+    (gzip-compress-opts-par data 6 262144 threads))
+
+  ;; Packs consecutive batch items starting at idx into one worker range (<= 256 KiB input or >= 1 item).
+  (def- enc-batch-pack ((datas (vec str)) (n i64) (idx i64) (in-rem i64) (cnt i64)) -> (pair i64 i64)
+    (if (or (fx>= idx n) (fx>= cnt 256))
+      (cons idx cnt)
+      (let ((sz (len (vec-ref datas idx))))
+        (if (and (fx> cnt 0) (fx> sz in-rem))
+          (cons idx cnt)
+          (enc-batch-pack datas n (fx+ idx 1) (fx- in-rem (if (fx> sz 0) sz 1)) (fx+ cnt 1))))))
+
+  ;; Sums weighted byte lengths (empty counts as 1) of datas[i..hi), early-exiting at lim in O(hi - i).
+  (def- enc-sum-cap ((datas (vec str)) (i i64) (hi i64) (lim i64) (acc i64)) -> i64
+    (if (or (fx>= i hi) (fx>= acc lim)) (h/imin acc lim)
+      (let ((sz (len (vec-ref datas i))))
+        (enc-sum-cap datas (fx+ i 1) hi lim (fx+ acc (if (fx> sz 0) sz 1))))))
+
+  ;; Builds up to rem-tasks balanced wave ranges in O(wave items) for batch raw-DEFLATE compression.
+  (def- enc-batch-wave-loop ((datas (vec str)) (n i64) (idx i64) (rem-tasks i64) (in-rem i64) (rem-tot i64)
+                             (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
+    (if (or (fx>= idx n) (fx<= rem-tasks 0) (fx<= in-rem 0))
+      (cons idx (apply vec (reverse acc)))
+      (let* ((eff (h/imin in-rem (h/imax 1 rem-tot)))
+             (per-in (h/imin 262144 (h/imax 1 (fx/ (fx+ eff (fx- rem-tasks 1)) rem-tasks))))
+             (pr (enc-batch-pack datas n idx per-in 0))
+             (hi (car pr)) (cnt (cdr pr)))
+        (if (fx= cnt 0)
+          (cons idx (apply vec (reverse acc)))
+          (let ((step (enc-sum-cap datas idx hi in-rem 0)))
+            (enc-batch-wave-loop datas n hi (fx- rem-tasks 1) (fx- in-rem step) (h/imax 0 (fx- rem-tot step))
+                                 (cons (cons idx hi) acc)))))))
+
+  ;; Plans one balanced batch raw-DEFLATE compression wave of up to nc ranges capped at in-cap bytes.
+  (def- enc-batch-plan-wave ((datas (vec str)) (n i64) (idx i64) (nc i64) (in-cap i64))
+      -> (pair i64 (vec (pair i64 i64)))
+    (let* ((scan-hi (h/imin n (fx+ idx (fx* nc 256))))
+           (tot (enc-sum-cap datas idx scan-hi in-cap 0)))
+      (enc-batch-wave-loop datas n idx nc in-cap tot nil)))
+
+  ;; Encodes datas[lo..hi) under soft worker budget wrem; returns (cons done-cnt dst) preserving finished items.
+  (def- enc-batch-worker ((datas (vec str)) (lo i64) (hi i64) (lv i64) (wrem i64) (k i64) (dst (!vec str)))
+      -> (pair i64 (vec str))
+    (if (fx>= lo hi)
+      (cons k dst)
+      (let ((c (with-arena (deflate-compress-framed (vec-ref datas lo) lv "" ""))))
+        (if (fx> (len c) wrem)
+          (cons k dst)
+          (enc-batch-worker datas (fx+ lo 1) hi lv (fx- wrem (len c)) (fx+ k 1) (vec-set dst k c))))))
+
+  ;; Retries soft-capped items datas[i..hi) sequentially enforcing cumulative budget rem, then resumes parallel waves.
+  (def- enc-batch-retry ((datas (vec str)) (n i64) (next-idx i64) (lv i64) (nc i64)
+                         (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                         (k i64) (active i64) (i i64) (hi i64) (rem i64) (out (!vec str)))
+      -> (res/Result (vec str) str)
+    (if (fx>= i hi)
+      (enc-batch-collect datas n next-idx lv nc ranges parts (fx+ k 1) active rem out)
+      (let ((c (deflate-compress-framed (vec-ref datas i) lv "" "")))
+        (if (fx> (len c) rem)
+          (res/Err "deflate: output exceeds limit")
+          (enc-batch-retry datas n next-idx lv nc ranges parts k active (fx+ i 1) hi (fx- rem (len c))
+                           (vec-set out i c))))))
+
+  ;; Copies finished worker items chunk[0..done) into out[lo..lo+done) enforcing rem, then retries only [lo+done..hi).
+  (def- enc-batch-unpack ((datas (vec str)) (n i64) (next-idx i64) (lv i64) (nc i64)
+                          (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                          (k i64) (active i64) (chunk (vec str)) (i i64) (done i64)
+                          (qi i64) (hi i64) (rem i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= i done)
+      (if (fx>= qi hi)
+        (enc-batch-collect datas n next-idx lv nc ranges parts (fx+ k 1) active rem out)
+        (enc-batch-retry datas n next-idx lv nc ranges parts k active qi hi rem out))
+      (let ((c (vec-ref chunk i)))
+        (if (fx> (len c) rem)
+          (res/Err "deflate: output exceeds limit")
+          (enc-batch-unpack datas n next-idx lv nc ranges parts k active chunk
+                            (fx+ i 1) done (fx+ qi 1) hi (fx- rem (len c)) (vec-set out qi c))))))
+
+  ;; Sequential batch raw-DEFLATE compression over datas[i..n) enforcing cumulative byte budget.
+  (def- enc-batch-seq ((datas (vec str)) (i i64) (n i64) (lv i64) (rem i64) (out (!vec str)))
+      -> (res/Result (vec str) str)
+    (if (fx>= i n)
+      (res/Ok out)
+      (let ((c (deflate-compress-framed (vec-ref datas i) lv "" "")))
+        (if (fx> (len c) rem)
+          (res/Err "deflate: output exceeds limit")
+          (enc-batch-seq datas (fx+ i 1) n lv (fx- rem (len c)) (vec-set out i c))))))
+
+  ;; Collects one parallel batch raw-DEFLATE wave, keeping all finished worker items and retrying only overflows.
+  (def- enc-batch-collect ((datas (vec str)) (n i64) (next-idx i64) (lv i64) (nc i64)
+                           (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                           (k i64) (active i64) (rem i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= k active)
+      (enc-batch-waves datas n next-idx lv nc rem out)
+      (let* ((rg (vec-ref ranges k)) (lo (car rg)) (hi (cdr rg))
+             (pr (vec-ref parts k)) (done (car pr)) (chunk (cdr pr)))
+        (enc-batch-unpack datas n next-idx lv nc ranges parts k active chunk 0 done lo hi rem out))))
+
+  ;; Wave loop for parallel batch raw-DEFLATE compression (<= 16 MiB in / <= 17 MiB out per wave, >= 1 MiB+64 KiB/worker).
+  (def- enc-batch-waves ((datas (vec str)) (n i64) (idx i64) (lv i64) (nc i64) (rem i64) (out (!vec str)))
+      -> (res/Result (vec str) str)
+    (if (fx>= idx n)
+      (res/Ok out)
+      (let* ((wp (enc-batch-plan-wave datas n idx nc (h/imin 16777216 (fx* nc 1048576))))
+             (next-idx (car wp)) (ranges (cdr wp)) (active (vec-len ranges)))
+        (if (fx< active 2)
+          (enc-batch-seq datas idx n lv rem out)
+          (let* ((per0 (fx/ 17825792 active))
+                 (wcap (h/imin rem (if (fx< per0 1114112) 1114112 per0)))
+                 (parts (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (pair i64 (vec str))
+                            (let ((lo (car rg)) (hi (cdr rg)))
+                              (if (fx>= lo hi) (cons 0 (vec))
+                                (enc-batch-worker datas lo hi lv wcap 0 (vec-make (fx- hi lo) "")))))
+                          (enc-pad-ranges ranges))))
+            (enc-batch-collect datas n next-idx lv nc ranges parts 0 active rem out))))))
+
+  ;; Parallel wave-bounded batch raw-DEFLATE compression enforcing total byte budget (bit-exact across threads 1..256).
+  (def deflate-compress-batch-par ((datas (vec str)) (level i64) (budget i64) (threads i64))
+      -> (res/Result (vec str) str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "deflate: threads out of allowed range"))
+      (t
+       (let ((n (vec-len datas)) (lv (norm-level level)) (rem (h/imax 0 budget)))
+         (cond
+           ((fx= n 0) (res/Ok (vec)))
+           ((or (fx= threads 1) (fx< n 2)) (enc-batch-seq datas 0 n lv rem (vec-make n "")))
+           (t (enc-batch-waves datas n 0 lv (if (fx> threads 16) 16 threads) rem (vec-make n "")))))))))
