@@ -1,0 +1,77 @@
+;;; tests/media/jni_paths.aln -- Exhaustive path search shared by the JNI bridge models (jni_fault_driver.aln and
+;;; tests/ml_mobile/runtime/rt_jni_test.aln).
+;;;
+;;; A model keeps its state in one zeroed native block of (block-bytes) and asks `pick` for every outcome. `next-path` then
+;;; walks each sequence of outcomes once, depth first. This module owns the words at 24, 32, 72 and 80, the choice stack at
+;;; 256 (up to 6656) and the trace from 16384 on. The model lays out the rest.
+
+(module jni_paths
+  (export block-bytes o-idx o-n o-len o-bad g s! add! tr bad pick next-path trace-text
+          Tally make-Tally Tally-paths Tally-bad Tally-digest tally-add tally-line)
+
+  ;; Next choice, number of recorded choices, trace length and broken rules of the current path.
+  (def o-idx () -> i64 24)
+  (def o-n () -> i64 32)
+  (def o-len () -> i64 72)
+  (def o-bad () -> i64 80)
+  (def- choice-cap () -> i64 400)
+  (def- trace-cap () -> i64 65536)
+  (def block-bytes () -> i64 (fx+ 16384 (trace-cap)))
+
+  ;; Reads and writes one context counter.
+  (def g ((c int) (o i64)) -> i64 !ffi (ffi-read-i64-fx c o))
+  (def s! ((c int) (o i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 c o v) v))
+  (def add! ((c int) (o i64) (d i64)) -> i64 !ffi (s! c o (fx+ (g c o) d)))
+
+  ;; Appends text to the trace of the current path.
+  (def tr ((c int) (text str)) -> i64 !ffi
+    (let ((n (g c (o-len))))
+      (if (fx> (fx+ n (len text)) (trace-cap)) (error "jni_paths: trace overflow") nil)
+      (ffi-write-bytes (ffi-ptr-add c (fx+ 16384 n)) (len text) text)
+      (s! c (o-len) (fx+ n (len text)))))
+
+  ;; The trace of the current path.
+  (def trace-text ((c int)) -> str !ffi (ffi-read-str (ffi-ptr-add c 16384) (g c (o-len))))
+
+  ;; Records a broken rule in the trace and fails the path.
+  (def bad ((c int) (why str)) -> i64 !ffi
+    (progn (tr c (cat " VIOLATION[" why "]")) (add! c (o-bad) 1)))
+
+  ;; Takes the next choice in 0..limit-1, extending the search stack with 0 on first visit.
+  (def pick ((c int) (limit i64)) -> i64 !ffi
+    (let ((i (g c (o-idx))) (at-o (fx+ 256 (fx* 16 (g c (o-idx))))))
+      (if (fx>= i (choice-cap)) (error "jni_paths: choice stack overflow") nil)
+      (if (fx>= i (g c (o-n)))
+        (progn (s! c at-o 0) (s! c (fx+ at-o 8) limit) (s! c (o-n) (fx+ i 1)))
+        nil)
+      (s! c (o-idx) (fx+ i 1))
+      (g c at-o)))
+
+  ;; Advances the stack to the next unvisited path; false once every path has run.
+  (def next-path ((c int)) -> bool !ffi
+    (let ((n (g c (o-n))))
+      (if (fx<= n 0)
+        nil
+        (let* ((at-o (fx+ 256 (fx* 16 (fx- n 1)))) (v (fx+ (g c at-o) 1)))
+          (if (fx< v (g c (fx+ at-o 8)))
+            (progn (s! c at-o v) t)
+            (progn (s! c (o-n) (fx- n 1)) (next-path c)))))))
+
+  ;; Totals over all paths so far: path count, broken rules, and the running SHA-256 of every trace.
+  (defstruct Tally (paths i64) (bad i64) (digest str))
+
+  ;; Adds one path with its full trace and its number of broken rules.
+  (def tally-add ((st Tally) (text str) (nbad i64)) -> Tally
+    (make-Tally (fx+ (Tally-paths st) 1) (fx+ (Tally-bad st) nbad) (sha256 (cat (Tally-digest st) text "\n"))))
+
+  ;; Lowercase hex of the bytes of d.
+  (def- hex ((d str) (i i64) (acc str)) -> str
+    (if (fx>= i (len d)) acc
+      (let ((b (byte d i)))
+        (hex d (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1))
+                              (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1)))))))
+
+  ;; Final line of a run; tag names its configuration.
+  (def tally-line ((st Tally) (tag str)) -> str
+    (cat (if (fx= (Tally-bad st) 0) "JNI_FAULT_OK" "JNI_FAULT_BAD") tag " paths=" (str (Tally-paths st))
+         " sha256=" (hex (Tally-digest st) 0 ""))))

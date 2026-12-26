@@ -2,8 +2,12 @@
 ;;; Exercises zero-copy direct ByteBuffer prefill/tokenize/sample/append/decode/reset/copyLogits/tokenBytes,
 ;;; misaligned & non-direct ByteBuffer refusal, jdouble sNaN FP-env preservation, stale-handle ABA safety,
 ;;; Whisper/Silero VAD speech entry points, Vision imageEmbed, and bit-exact parity with direct ampk_* calls.
-;;; Usage: rt_jni_test --img-probe | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]
+;;; --faults instead links the bridge against a model JVM, runtime and mutex (the jm_* exports below) and runs every entry
+;;; point through each modelled success and failure. test_mobile.aln pins the resulting traces.
+;;; A model run also checks the leaf of examples/ml_mobile/ios/AmpkTimingHost.m, which has no other host test.
+;;; Usage: rt_jni_test --faults [--dump] | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]
 
+(import jni_paths)
 (import rt_ffi_common :as fc)
 
 ;; JNI shim entry points exported by examples/ml_mobile/android/ampk_jni.c.
@@ -45,10 +49,6 @@
 (extern-c c-image-embed "ampk_image_embed"
           ((m c-ptr) (rgb c-ptr) (len u64) (w i32) (hpx i32) (st i32) (out-e c-ptr) (out-d c-ptr) (err c-ptr)) -> i32)
 
-;; Recording test-double getters from tests/ml_mobile/ampk_jni_test.c (-DAMPK_JNI_IMG_PROBE).
-(extern-c c-probe-last-len "jni_probe_last_len" () -> u64)
-(extern-c c-probe-closes "jni_probe_closes" () -> u64)
-
 ;; Standard C11 <fenv.h> functions for sNaN FP-environment cleanliness verification.
 (extern-c c-feclearexcept "feclearexcept" ((ex i32)) -> i32)
 (extern-c c-fetestexcept "fetestexcept" ((ex i32)) -> i32)
@@ -70,15 +70,13 @@
 ;; Whisper synthetic fixture audio window length (samples).
 (def- k-speech-aw () -> i64 1600)
 
-;; ---- Mock JNINativeInterface callbacks (48 B vtable + 256 B scratch string inside env block) ----
+;; ---- Mock JNINativeInterface_ callbacks (1856 B function table + 256 B scratch string) ----
 
-;; Mock GetStringUTFChars: clears *isCopy if non-null and returns str unchanged.
-(def- cb-get-str ((env int) (s int) (ic int)) -> int (!ffi)
-  (if (not (= ic 0)) (ffi-write-u8 ic 0 0) 0)
-  s)
-
-;; Mock ReleaseStringUTFChars: no-op.
-(def- cb-rel-str ((env int) (s int) (u int)) -> i64 (!ffi) 0)
+;; Byte offsets of the three functions the bridge calls, pinned by ampk_jni_test.c.
+(def- jni-new-string () -> i64 1336)
+(def- jni-buf-addr () -> i64 1840)
+(def- jni-buf-cap () -> i64 1848)
+(def- jni-table-size () -> i64 1856)
 
 ;; Copy up to 255 bytes of NUL-terminated C string src into dst and NUL-terminate.
 (def- copy-cstr-loop ((dst int) (src int) (i i64)) -> i64 (!ffi)
@@ -88,9 +86,9 @@
       (ffi-write-u8 dst i b)
       (if (fx= b 0) 0 (copy-cstr-loop dst src (fx+ i 1))))))
 
-;; Mock NewStringUTF: copies u into the 256-byte scratch buffer at (*env)+48.
+;; Mock NewStringUTF: copies u into the 256-byte scratch buffer that follows the table.
 (def- cb-new-str ((env int) (u int)) -> int (!ffi)
-  (let ((dst (ffi-ptr-add (ffi-read-ptr env 0) 48)))
+  (let ((dst (ffi-ptr-add (ffi-read-ptr env 0) (jni-table-size))))
     (if (= u 0)
       (ffi-write-u8 dst 0 0)
       (copy-cstr-loop dst u 0))
@@ -109,9 +107,6 @@
     (ffi-read-i64 buf 8)
     -1))
 
-;; Mock NewDirectByteBuffer: unused by ampk_jni.c, returns NULL.
-(def- cb-new-buf ((env int) (addr int) (cap i64)) -> int (!ffi) 0)
-
 ;; Query nativeLastError through JNI NewStringUTF and convert the returned C string to an Alien str.
 (def- last-err-str ((env int)) -> str (!ffi)
   (let ((p (jni-last-error env 0)))
@@ -120,19 +115,16 @@
       (let ((s (ffi-read-cstr p 255)))
         (if (null s) "" s)))))
 
-;; Allocate a self-contained mock JNIEnv* (8 B pointer box -> 304 B vtable+string block); returns 0 on OOM.
+;; Allocate a self-contained mock JNIEnv* (8 B pointer box -> table+string block); returns 0 on OOM.
 (def- make-mock-env () -> int (!ffi)
-  (let ((blk (fc/xalloc 304))
+  (let ((blk (fc/xalloc (fx+ (jni-table-size) 256)))
         (env (fc/xalloc 8)))
     (if (or (= blk 0) (= env 0))
       (progn (fc/xfree blk) (fc/xfree env) 0)
       (progn
-        (ffi-write-ptr blk 0 (ffi-callback cb-get-str ((env c-ptr) (s c-ptr) (ic c-ptr)) -> c-ptr))
-        (ffi-write-ptr blk 8 (ffi-callback cb-rel-str ((env c-ptr) (s c-ptr) (u c-ptr)) -> void))
-        (ffi-write-ptr blk 16 (ffi-callback cb-new-str ((env c-ptr) (u c-ptr)) -> c-ptr))
-        (ffi-write-ptr blk 24 (ffi-callback cb-buf-addr ((env c-ptr) (b c-ptr)) -> c-ptr))
-        (ffi-write-ptr blk 32 (ffi-callback cb-buf-cap ((env c-ptr) (b c-ptr)) -> i64))
-        (ffi-write-ptr blk 40 (ffi-callback cb-new-buf ((env c-ptr) (a c-ptr) (c i64)) -> c-ptr))
+        (ffi-write-ptr blk (jni-new-string) (ffi-callback cb-new-str ((env c-ptr) (u c-ptr)) -> c-ptr))
+        (ffi-write-ptr blk (jni-buf-addr) (ffi-callback cb-buf-addr ((env c-ptr) (b c-ptr)) -> c-ptr))
+        (ffi-write-ptr blk (jni-buf-cap) (ffi-callback cb-buf-cap ((env c-ptr) (b c-ptr)) -> i64))
         (ffi-write-ptr env 0 blk)
         env))))
 
@@ -257,6 +249,11 @@
 (extern-c path-copy "ampk_jni_path" ((src c-ptr) (cap i64) (dst c-ptr) (size i64) (n i64)
                                      (threads i64) (weights i64) (ceiling i64)) -> i64)
 (extern-c error-copy "ampk_jni_error" ((dst c-ptr) (size i64) (src c-ptr) (n i64)) -> i64)
+(extern-c error-text "ampk_jni_text" ((dst c-ptr) (size i64) (text i64)) -> i64)
+
+;; Total length of the bridge's own texts from row i on, which must include none for an unused row.
+(def- text-total ((dst int) (i i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i 65) acc (text-total dst (fx+ i 1) (fx+ acc (error-text dst 160 i)))))
 
 ;; Exact-fit path and diagnostic truncation, with a canary beyond the terminator.
 (def- check-strings ((p int)) -> bool !ffi
@@ -266,7 +263,11 @@
          (fx= (path-copy p 4096 dst 4096 4096 0 0 0) -1) (fx= (path-copy p 1 dst 4096 2 0 0 0) -2)
          (fx= (path-copy 0 1 dst 4096 1 0 0 0) -2) (fx= (path-copy p 1 dst 4096 1 0 0 -1) -1)
          (fx= (error-copy dst 160 p 4096) 159) (fx= (ffi-read-u8 dst 159) 0) (fx= (ffi-read-u8 dst 160) 97)
-         (fx= (error-copy dst 160 0 0) 0) (fx= (ffi-read-u8 dst 0) 0))))
+         (fx= (error-copy dst 160 0 0) 0) (fx= (ffi-read-u8 dst 0) 0)
+         (fx= (error-text dst 7 60) 6) (equal (ffi-read-cstr dst 8) "invali") (fx= (ffi-read-u8 dst 7) 97)
+         (fx= (error-text dst 160 61) 20) (equal (ffi-read-cstr dst 160) "stale or busy handle") (fx= (text-total dst 0 0) 1040)
+         (fx= (error-text dst 160 65) 0) (fx= (ffi-read-u8 dst 0) 0) (fx= (error-text dst 160 -1) 0)
+         (fx= (error-text dst 160 9223372036854775807) 0) (fx= (error-text 0 160 60) 0) (fx= (error-text dst 0 60) 0))))
 
 ;; Fill all slots and exercise both exclusive transitions at every index, including encoded slot 64.
 (def- fill-slots ((p int) (i i64)) -> bool !ffi
@@ -326,14 +327,80 @@
        (progn (fc/write-sampling p 0.0 1 1.0 1.0001 1.0 0) (fx= (sampling p 48) 1))
        (progn (fc/write-sampling p 0.0 1 1.0 0.0 10.001 0) (fx= (sampling p 48) 1))))
 
+;; Option and verdict leaves of the Apple timing host.
+(extern-c host-arg "ampk_host_arg" ((cfg c-ptr) (size i64) (arg c-ptr) (n i64)) -> i64)
+(extern-c host-verdict "ampk_host_verdict"
+          ((out c-ptr) (size i64) (pre i64) (r1 i64) (spread i64) (peak i64) (post i64) (budget i64)) -> i64)
+
+;; Reads the arguments after the model path; false at the first invalid one or when the last value is missing.
+(def- host-args-ok ((cfg int) (args (list str))) -> bool !ffi
+  (if (null args) (fx= (ffi-read-i32 cfg 56) 0)
+    (let* ((p (fc/xalloc-bytes (car args))) (ok (fx= (host-arg cfg 64 p (len (car args))) 1)))
+      (fc/xfree p)
+      (and ok (host-args-ok cfg (cdr args))))))
+
+;; Settings that a command line selects, from the defaults of parse_host_args, or "bad".
+(def- host-settings ((cfg int) (args (list str))) -> str !ffi
+  (progn
+    (ffi-memset cfg 0 64)
+    (ffi-write-i32 cfg 8 2) (ffi-write-i64 cfg 16 4294967296)
+    (if (host-args-ok cfg args)
+      (string-join (list (str (ffi-read-u32 cfg 8)) (str (ffi-read-u32 cfg 12)) (str (ffi-read-ptr cfg 16)) (str (ffi-read-ptr cfg 24))
+                         (str (ffi-read-ptr cfg 32)) (str (ffi-read-ptr cfg 40)) (str (ffi-read-ptr cfg 48))) " ")
+      "bad")))
+
+;; Every row is a command line and the settings that the C parser at commit 7893c2591f gave it.
+(def- host-rows () -> (list (pair (list str) str))
+  (list (cons nil "2 0 4294967296 0 0 0 0") (cons (list "8") "8 0 4294967296 0 0 0 0")
+        (cons (list "0064" "--threads" "1") "1 0 4294967296 0 0 0 0")
+        (cons (list "--threads" "64" "--weights" "map" "--ceiling" "18446744073709551615") "64 1 18446744073709551615 0 0 0 0")
+        (cons (list "--weights" "map" "--weights" "copy" "--r1" "0" "--r1-spread" "18446744073709551615") "2 0 4294967296 0 18446744073709551615 0 0")
+        (cons (list "--drop-free-mb" "1024" "--drop-discard-mb" "40" "--r1" "7") "2 0 4294967296 7 0 1024 40")
+        (cons (list "65") "bad") (cons (list "0") "bad") (cons (list "4" "8") "bad") (cons (list "--r1" "1" "8") "bad")
+        (cons (list "--threads") "bad") (cons (list "--threads" "0") "bad") (cons (list "--ceiling" "0") "bad")
+        (cons (list "--ceiling" "18446744073709551616") "bad") (cons (list "--ceiling" "20000000000000000000") "bad") (cons (list "--ceiling" "99999999999999999999999") "bad")
+        (cons (list "--drop-free-mb" "1025") "bad") (cons (list "--weights" "maps") "bad")
+        (cons (list "--weights" "Copy") "bad") (cons (list "--r1" "-1") "bad") (cons (list "--r1" "+1") "bad")
+        (cons (list "--r1" "18446744073709551616") "bad") (cons (list "--r1" "1a") "bad")
+        (cons (list "--r1" "--r1") "bad") (cons (list "--r") "bad") (cons (list "--r1-sprea" "1") "bad")
+        (cons (list "--r1x" "1") "bad") (cons (list "--threads=2") "bad")
+        (cons (list "--r1" "1:") "bad") (cons (list "--r1" "0/") "bad") (cons (list "--drop-free-mb" "0") "2 0 4294967296 0 0 0 0")
+        (cons (list "--drop-discard-mb" "0") "2 0 4294967296 0 0 0 0") (cons (list "--drop-discard-mb" "1025") "bad")
+        (cons (list "--drop-discard-mb" "1024") "2 0 4294967296 0 0 0 1024")
+        (cons (list "--weights" "xap") "bad") (cons (list "--weights" "mxp") "bad") (cons (list "--weights" "max") "bad")
+        (cons (list "--weights" "copyx") "bad")))
+
+;; True when any row selects other settings.
+(def- host-mismatch ((cfg int) (rows (list (pair (list str) str)))) -> bool !ffi
+  (cond ((null rows) nil)
+        ((equal (host-settings cfg (car (car rows))) (cdr (car rows))) (host-mismatch cfg (cdr rows)))
+        (t t)))
+
+;; One verdict with its tolerance and excursion.
+(def- judged ((p int) (pre i64) (r1 i64) (spread i64) (peak i64) (post i64) (budget int)) -> str !ffi
+  (let ((v (host-verdict p 16 pre r1 spread peak post budget)))
+    (cat (str v) " " (str (ffi-read-ptr p 0)) " " (str (ffi-read-ptr p 8)))))
+
+;; Each side of the budget and of the baseline tolerance, a budget above the signed maximum, an empty argument, missing and
+;; wrongly sized records, and unsigned saturation.
+(def- check-host ((p int)) -> bool !ffi
+  (and (not (host-mismatch p (host-rows))) (fx= (host-arg p 64 p 0) 0) (fx= (host-arg p 63 p 1) 0) (fx= (host-arg p 64 0 1) 0)
+       (fx= (host-verdict 0 16 100 0 0 600 100 500) 3) (fx= (host-verdict p 15 100 0 0 600 100 500) 3)
+       (equal (judged p 100 0 0 600 100 -9223372036854775808) "0 1048576 500")
+       (equal (judged p 100 0 0 600 100 500) "0 1048576 500") (equal (judged p 100 0 0 601 100 500) "1 1048576 501")
+       (equal (judged p 700 0 0 600 700 0) "0 1048576 0") (equal (judged p 2000000 10 24 0 951410 0) "0 1048600 0")
+       (equal (judged p 2000000 10 24 0 951409 0) "3 1048600 0")
+       (equal (judged p 0 0 -1 -1 0 -1) "0 18446744073709551615 18446744073709551615")
+       (equal (judged p 5 -1 0 5 5 0) "3 1048576 0") (equal (judged p 5 -1 0 5 -1 0) "0 1048576 0")))
+
 ;; The driver runs the production object under each compiler, sanitizer and Memcheck.
 (def- check-native () -> bool (!ffi !io)
   (let* ((p (fc/xalloc 8192))
          (ok (and (not (= p 0)) (check-slots p) (fuzz-jni p 10000 72871)
-                  (check-buffers) (check-sampling p) (check-strings p))))
+                  (check-buffers) (check-sampling p) (check-strings p) (check-host p))))
     (fc/xfree p)
     (if ok (print "[PASS] jni_native: 64 slots, busy/ABA/retirement, sampling and 10000 boundary cases")
-      (fail "jni_native slot, fuzz, buffer or sampling contract"))
+      (fail "jni_native slot, fuzz, buffer, sampling or text contract, or the Apple timing host's options or verdict"))
     ok))
 
 ;; ---- Whisper JNI checks ----
@@ -678,94 +745,480 @@
                   (t "jni != C parity mismatch")))
           nil)))))
 
-;; Check that out holds exact IEEE-754 binary32 bits of g_fake_emb = {1.5f, -2.25f, 3.0f, 0.5f}.
-(def- probe-emb-ok-p ((out int)) -> bool (!ffi)
-  (and (= (ffi-read-u32 out 0) 1069547520)
-       (= (ffi-read-u32 out 4) 3222274048)
-       (= (ffi-read-u32 out 8) 1077936128)
-       (= (ffi-read-u32 out 12) 1056964608)))
+;; ---- Fault model: a JVM, runtime and mutex that take every modelled outcome ----
 
-;; Run standalone recording test double proving ampk_jni forwards real direct-ByteBuffer extent
-;; (47 rejected, 48 and 64 forwarded verbatim without clamping), rejects misaligned/short dst buffers
-;; plus NULL/oversized (> INT32_MAX) tokenBytes results, and observes ampk_close exactly once.
-(def- run-img-probe ((env int)) -> bool (!io !ffi)
-  (let* ((dp (fc/xalloc-bytes "dummy"))
-         (rgb (fc/xalloc 64))
-         (out (fc/xalloc 16))
-         (mb-a (fc/xalloc 24))
-         (mb-b (fc/xalloc 24))
-         (neg-arg (fx- 0 (k-err-arg)))
-         (ok
-           (if (or (= dp 0) (= rgb 0) (= out 0) (= mb-a 0) (= mb-b 0))
-             (progn (fail "jni img probe alloc failed") nil)
-             (let* ((_ (ffi-memset rgb 7 64))
-                    (_ (write-mbuf mb-a dp 5 1))
-                    (h (jni-open-path env 0 mb-a 5 1 0 1024 0 1)))
-               (if (fx<= h 0)
-                 (progn (fail (cat "jni img probe nativeOpenPath failed h=" (str h))) nil)
-                 (let* ((_ (write-mbuf mb-a rgb 47 1))
-                        (_ (write-mbuf mb-b out 16 1))
-                        (r-sh (jni-image-embed env 0 h mb-a 4 4 12 mb-b))
-                        (l-sh (c-probe-last-len))
-                        (ok1 (and (fx= r-sh neg-arg) (= l-sh 47)))
-                        (_ (write-mbuf mb-a rgb 48 1))
-                        (_ (write-mbuf mb-b (ffi-ptr-add rgb 1) 16 1))
-                        (ok2 (and ok1 (fx= (jni-image-embed env 0 h mb-a 4 4 12 mb-b) neg-arg)))
-                        (_ (write-mbuf mb-b out 12 1))
-                        (ok3 (and ok2 (fx= (jni-image-embed env 0 h mb-a 4 4 12 mb-b) neg-arg)))
-                        (_ (write-mbuf mb-b out 16 1))
-                        (dim48 (if ok3 (jni-image-embed env 0 h mb-a 4 4 12 mb-b) -99))
-                        (l-48 (c-probe-last-len))
-                        (emb48 (if ok3 (probe-emb-ok-p out) nil))
-                        (_ (ffi-memset out 0 16))
-                        (_ (write-mbuf mb-a rgb 64 1))
-                        (dim64 (if ok3 (jni-image-embed env 0 h mb-a 4 4 12 mb-b) -99))
-                        (l-64 (c-probe-last-len))
-                        (emb64 (if ok3 (probe-emb-ok-p out) nil))
-                        (_ (write-mbuf mb-b rgb 64 1))
-                        (tb-null (if ok3 (jni-token-bytes env 0 h 77 mb-b) -99))
-                        (_ (write-mbuf mb-b rgb 2147483649 1))
-                        (tb-ovf (if ok3 (jni-token-bytes env 0 h 78 mb-b) -99))
-                        (ok4 (and ok3 (fx= dim48 4) (= l-48 48) emb48
-                                  (fx= dim64 4) (= l-64 64) emb64
-                                  (fx= tb-null neg-arg) (fx= tb-ovf neg-arg)))
-                        (cl-rc (jni-close env 0 h))
-                        (cl-cnt (c-probe-closes))
-                        (cl-ok (and (fx= cl-rc (k-ok)) (= cl-cnt 1))))
-                   (cond
-                     ((not ok1) (fail (cat "jni img probe short-buf len=" (str l-sh))) nil)
-                     ((not ok2) (fail "jni img probe accepted misaligned dst") nil)
-                     ((not ok3) (fail "jni img probe accepted short dst") nil)
-                     ((not ok4)
-                      (fail (cat "jni img probe valid dim="
-                                 (cat (str dim48) (cat "/" (cat (str dim64) (cat " len="
-                                      (cat (str l-48) (cat "/" (cat (str l-64)
-                                           (cat " tb=" (cat (str tb-null) (cat "," (str tb-ovf)))))))))))))
-                      nil)
-                     ((not cl-ok) (fail (cat "jni img probe nativeClose rc=" (cat (str cl-rc) (cat " closes=" (str cl-cnt))))) nil)
-                     (t (print "[PASS] ampk_jni imageEmbed probe: exact backing extent forwarded (47 rejected, 48/64 accepted + 4 floats copied)") t))))))))
-    (fc/xfree mb-b)
-    (fc/xfree mb-a)
-    (fc/xfree out)
-    (fc/xfree rgb)
-    (fc/xfree dp)
-    ok))
+;; Context slot of tests/media/sdk_c_state.als, for the hooks that receive no JNIEnv.
+(extern-c ctx-set "sdkb_ctx_ptr_set" ((p i64)) -> i64)
+(extern-c ctx-get "sdkb_ctx_ptr_get" () -> i64)
 
-;; Entry point: run standalone --img-probe or Text JNI checks and optional Whisper/VAD/Vision JNI suites.
+;; Words of the model's block besides those of jni_paths.aln. The block is also the JNIEnv, so its first word is the
+;; function table at 8192. Records per path:
+;; - o-pending and o-locked: a raised exception, and the mutex.
+;; - o-quiet: nonzero while the model itself uses the bridge. Outcomes are then all successes and nothing is traced.
+;; - o-models: number of models opened. Model k lives at 10112 + 16*k and holds 1 while open.
+;; - o-handles: number of handles held, which are stored at 15360.
+;; - o-called: set once a runtime call returned a result or message, which then stay valid only until the next lock.
+;; - o-buf: address, capacity and exact length of the input (k = 0) and output (k = 1) buffer.
+;; - o-read: whether the bridge has read the address (1) and the capacity (2) of that buffer.
+(def- o-pending () -> i64 8)
+(def- o-locked () -> i64 16)
+(def- o-quiet () -> i64 40)
+(def- o-models () -> i64 48)
+(def- o-handles () -> i64 56)
+(def- o-called () -> i64 64)
+(def- o-buf ((k i64)) -> i64 (fx+ 88 (fx* 24 k)))
+(def- o-read ((k i64)) -> i64 (fx+ 136 (fx* 8 k)))
+(def- model-at ((k i64)) -> i64 (fx+ 10112 (fx* 16 k)))
+(def- handle-at ((k i64)) -> i64 (fx+ 15360 (fx* 8 k)))
+;; Runtime results (64 bytes), its two messages, the output buffer, and the last diagnostic.
+(def- at-sdk () -> i64 11264)
+(def- at-msg () -> i64 11392)
+(def- at-long () -> i64 11456)
+(def- at-out () -> i64 14464)
+(def- at-err () -> i64 14720)
+;; The input buffer follows the block, with room for the longest path that the bridge accepts and 16 bytes more.
+(def- at-in () -> i64 (block-bytes))
+(def- in-room () -> i64 4112)
+;; Java references of the two buffers.
+(def- ref-in () -> i64 16)
+(def- ref-out () -> i64 32)
+
+;; Traces text unless the model itself is using the bridge.
+(def- note ((c int) (text str)) -> i64 !ffi (if (fx= (g c (o-quiet)) 0) (tr c text) 0))
+
+;; Next outcome in 0..n-1, or 0 while the model itself is using the bridge.
+(def- choose ((c int) (n i64)) -> i64 !ffi (if (fx= (g c (o-quiet)) 0) (pick c n) 0))
+
+;; Region of the block that p points into, as name+offset, so a trace shows which pointer a call received.
+(def- where ((c int) (p int)) -> str !ffi
+  (let ((d (- p c)))
+    (cond ((= p 0) "null") ((and (>= d (at-in)) (< d (fx+ (at-in) (in-room)))) (cat "in+" (str (- d (at-in)))))
+          ((or (< d 10112) (>= d 14720)) "elsewhere") ((< d 11264) (cat "model" (str (/ (- d 10112) 16))))
+          ((< d (at-out)) (cat "sdk+" (str (- d 11264)))) (t (cat "out+" (str (- d (at-out))))))))
+
+;; Hex of n bytes at p, so that a trace holds every byte that was copied, and every byte that must not change.
+(def- hex-bytes ((p int) (i i64) (n i64) (acc (list str))) -> str !ffi
+  (if (fx>= i n) (bytes-concat (reverse acc)) (hex-bytes p (fx+ i 1) n (cons (hex-n (ffi-read-u8 p i) 2 nil) acc))))
+
+;; Comma-separated 32-bit words at the given offsets, which skip a record's padding.
+(def- words ((p int) (offs (list i64)) (acc str)) -> str !ffi
+  (if (null offs) acc (words p (cdr offs) (cat acc " " (str (ffi-read-u32 p (car offs)))))))
+
+;; Rules for every call that leaves the bridge.
+(def- leaving ((c int) (name str)) -> i64 !ffi
+  (progn
+    (if (fx= (g c (o-locked)) 0) nil (bad c (cat name " with the mutex held")))
+    (if (fx= (g c (o-pending)) 0) 0 (bad c (cat name " with a pending exception")))))
+
+;; Last diagnostic of the bridge.
+(def- last-text ((c int)) -> str !ffi
+  (let ((q (g c (o-quiet))))
+    (s! c (o-quiet) 1)
+    (jni-last-error c 0)
+    (s! c (o-quiet) q)
+    (or (ffi-read-cstr (ffi-ptr-add c (at-err)) 256) "UNTERMINATED")))
+
+;; Closing the handle in use must fail until its operation has finished, copy included.
+(def- need-busy ((c int)) -> i64 !ffi
+  (let ((q (g c (o-quiet))) (h (g c (handle-at 0))))
+    (if (or (fx= q 1) (fx= (g c (o-handles)) 0)) 0
+      (progn
+        (s! c (o-quiet) 1)
+        (let ((ok (and (fx= (jni-close c 0 h) 1) (equal (last-text c) "stale or busy handle"))))
+          (s! c (o-quiet) q)
+          (if ok 0 (bad c "handle not held")))))))
+
+;; Resolves a buffer reference on the first of its two reads, whichever that is, since C does not order them everywhere.
+;; It becomes one of nine address and capacity pairs. The first is the exact fixture; the others are non-direct, without an
+;; address, misaligned, one byte short, 5 bytes larger, empty, beyond 32 bits, and 16 bytes larger. An image fixture of 48
+;; bytes is thus read as 47, 48, 53 and 64. Bit how records which of the two this read is.
+(def- resolve ((c int) (r int) (how i64)) -> i64 !ffi
+  (let* ((k (if (= r (ref-out)) 1 0))
+         (b (o-buf k))
+         (seen (g c (o-read k))))
+    (leaving c (if (fx= how 1) "GetDirectBufferAddress" "GetDirectBufferCapacity"))
+    (if (or (= r (ref-in)) (= r (ref-out))) nil (bad c "unknown buffer reference"))
+    (cond
+      ((fx= seen 0)
+       (let* ((n (g c (fx+ b 16))) (base (ffi-ptr-add c (if (fx= k 0) (at-in) (at-out)))) (v (choose c 9))
+              (p (cond ((or (fx= v 1) (fx= v 2)) 0) ((fx= v 3) (ffi-ptr-add base 1)) (t base))))
+         (ffi-write-ptr c b p)
+         (s! c (fx+ b 8) (cond ((fx= v 1) -1) ((or (fx= v 2) (fx= v 6)) 0) ((fx= v 4) (fx- n 1)) ((fx= v 5) (fx+ n 5))
+                               ((fx= v 7) 17179869187) ((fx= v 8) (fx+ n 16)) (t n)))
+         (note c (cat " buffer " (str r) "=" (where c p) " n=" (str (g c (fx+ b 8))) ";"))))
+      ((fx= (fxand seen how) 0) 0)
+      (t (note c (cat " reread " (str r) ";"))))
+    (s! c (o-read k) (fxor seen how))
+    b))
+(def jm-buf-addr ((c int) (r int)) -> int !ffi (ffi-read-ptr c (resolve c r 1)))
+(def jm-buf-cap ((c int) (r int)) -> i64 !ffi (g c (fx+ (resolve c r 2) 8)))
+;; Copies the text for last-text. A failure returns NULL with an exception pending.
+(def jm-new-string ((c int) (u int)) -> int !ffi
+  (let ((k (choose c 2)) (dst (ffi-ptr-add c (at-err))))
+    (leaving c "NewStringUTF")
+    (copy-cstr-loop dst u 0)
+    (note c (cat " string \"" (or (ffi-read-cstr dst 256) "UNTERMINATED") "\";"))
+    (if (fx= k 0) dst (progn (s! c (o-pending) 1) 0))))
+
+;; The mutex. Each hook replaces one C call of the bridge under a -D flag (see test_mobile.aln).
+(def jm-lock ((m int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (note c " lock")
+    (if (fx= (g c (o-locked)) 0) nil (bad c "mutex locked twice"))
+    (s! c (o-locked) 1)
+    ;; Another thread could close the model from here on, so its result and messages are lost.
+    (if (and (fx= (g c (o-quiet)) 0) (fx= (g c (o-called)) 1)) (ffi-memset (ffi-ptr-add c (at-sdk)) 63 392) nil)
+    0))
+(def jm-unlock ((m int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (note c " unlock;")
+    (if (fx= (g c (o-locked)) 1) nil (bad c "mutex not locked"))
+    (s! c (o-locked) 0)
+    0))
+;; memcpy into the caller's output. Copies above the 64 bytes that really exist are traced but not performed.
+(def jm-memcpy ((dst int) (src int) (n int)) -> int !ffi
+  (let ((c (ctx-get)) (small (if (and (fixnump n) (fx<= n 64)) n -1)))
+    (leaving c "memcpy")
+    (need-busy c)
+    (tr c (cat " copy " (where c src) " to " (where c dst) " n=" (str n)))
+    (if (and (= dst (ffi-read-ptr c (o-buf 1))) (<= n (g c (fx+ (o-buf 1) 8)))) nil (bad c "copy outside the output buffer"))
+    (if (fx>= small 0) (progn (tr c (cat " " (hex-bytes src 0 small nil) ";")) (fc/mem-copy dst src n)) (tr c ";"))
+    dst))
+(export-c "jm_lock" jm-lock ((m c-ptr)) -> i32)
+(export-c "jm_unlock" jm-unlock ((m c-ptr)) -> i32)
+(export-c "jm_memcpy" jm-memcpy ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+
+;; Starts one runtime call: checks the model, the zeroed error record (0 when the function takes none) and the lease, and
+;; traces the arguments.
+(def- enter ((c int) (name str) (m int) (err int) (args str)) -> i64 !ffi
+  (progn
+    (leaving c name)
+    (note c (cat " " name "(" (where c m) args ")"))
+    (cond
+      ((= m 0) nil)
+      ((and (= m (ffi-ptr-add c (model-at 0))) (fx= (ffi-read-i32 m 0) 1))
+       (need-busy c))
+      (t (bad c "not the open model")))
+    (if (or (= err 0) (and (fx= (ffi-read-i32 err 0) 0) (= (ffi-read-ptr err 8) 0))) 0 (bad c "error record not cleared"))))
+
+;; Picks a result: a success variant in 0..oks-1, or a negative code after a failure with a message, without one, or with
+;; one longer than the bridge keeps. The last success variant leaves a message that the bridge must not report.
+(def- outcome ((c int) (err int) (oks i64)) -> i64 !ffi
+  (let* ((k (choose c (fx+ oks 4))) (e (fx- k oks)) (r (cond ((fx<= e 0) (if (fx= e 0) 0 k)) ((fx= e 1) -3) ((fx= e 2) -4) (t -8))))
+    (if (or (fx< e 0) (= err 0)) nil
+      (progn
+        (ffi-write-i32 err 0 (fx- 0 r))
+        (ffi-write-ptr err 8 (cond ((fx= e 2) 0) ((fx= e 3) (ffi-ptr-add c (at-long))) (t (ffi-ptr-add c (at-msg)))))))
+    (note c (cat "=" (str k) ";"))
+    (if (fx= (g c (o-quiet)) 0) (s! c (o-called) 1) nil)
+    r))
+;; C return code of an outcome.
+(def- code ((r i64)) -> i64 (if (fx< r 0) (fx- 0 r) 0))
+
+;; Runtime functions without a result of their own. The failing ones still write to their outputs.
+(def jm-prefill ((m int) (p int) (n i64) (e int)) -> i64 !ffi
+  (let ((c (ctx-get))) (enter c "prefill" m e (cat "," (where c p) "," (str n))) (code (outcome c e 1))))
+(def jm-audio ((m int) (p int) (n i64) (e int)) -> i64 !ffi
+  (let ((c (ctx-get))) (enter c "audio" m e (cat "," (where c p) "," (str n))) (code (outcome c e 1))))
+(def jm-append ((m int) (n i64) (e int)) -> i64 !ffi
+  (let ((c (ctx-get))) (enter c "append" m e (cat "," (str n))) (code (outcome c e 1))))
+(def jm-reset ((m int) (n i64) (e int)) -> i64 !ffi
+  (let ((c (ctx-get))) (enter c "reset" m e (cat "," (str n))) (code (outcome c e 1))))
+(def jm-vad-reset ((m int) (e int)) -> i64 !ffi (let ((c (ctx-get))) (enter c "vad_reset" m e "") (code (outcome c e 1))))
+(def jm-vad ((m int) (p int) (out int) (e int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (enter c "vad" m e (cat "," (where c p) "," (where c out) ":" (str (ffi-read-u32 out 0))))
+    (ffi-write-i32 out 0 1059061760)
+    (code (outcome c e 1))))
+(def- sample-as ((name str) (m int) (s int) (out int) (e int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (enter c name m e (cat (words s (list 0 4 8 16 20 24 28 32 36 40 44) "") ":" (str (ffi-read-i32 out 0))))
+    (ffi-write-i32 out 0 41)
+    (code (outcome c e 1))))
+(def jm-sample ((m int) (s int) (out int) (e int)) -> i64 !ffi (sample-as "sample" m s out e))
+(def jm-decode ((m int) (s int) (out int) (e int)) -> i64 !ffi (sample-as "decode" m s out e))
+(def jm-tokenize ((m int) (p int) (n int) (flags int) (out int) (cap i64) (on int) (e int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (enter c "tokenize" m e (cat "," (where c p) "," (str n) "," (str flags) "," (where c out) "," (str cap) ":" (str (ffi-read-i32 on 0))))
+    (let ((r (outcome c e 3)))
+      (ffi-write-i32 on 0 (cond ((fx= r 1) 0) ((fx= r 2) 2147483647) (t 3)))
+      (code r))))
+
+;; Sizes that a runtime result can have against the exact 4-element destination, and a NULL result for odd k from 9 on.
+(def- result-size ((k i64)) -> int
+  (at (vec 4 3 5 0 -1 -2147483648 2147483647 2147483648 4294967300 4 18446744073709551615 0) k))
+(def- result-ptr ((c int) (k i64)) -> int !ffi (if (or (fx= k 9) (fx= k 11)) 0 (ffi-ptr-add c (at-sdk))))
+;; Outcomes of a 32-bit element count skip the sizes that only a size_t holds.
+(def- count-variant ((k i64)) -> i64 (cond ((fx= k 7) 9) ((fx= k 8) 11) (t k)))
+
+(def jm-logits ((m int) (on int)) -> int !ffi
+  (let ((c (ctx-get)))
+    (enter c "logits" m 0 (if (= on 0) ",null" (cat ":" (str (ffi-read-i32 on 0)))))
+    (if (= on 0)
+      (let ((k (choose c 2))) (note c (cat "=" (str k) ";")) (if (fx= k 0) 0 (ffi-ptr-add c (at-sdk))))
+      (let ((k (count-variant (choose c 9))))
+        (note c (cat "=" (str k) ";"))
+        (s! c (o-called) 1)
+        (ffi-write-i32 on 0 (result-size k))
+        (result-ptr c k)))))
+(def jm-token-bytes ((m int) (tok i64) (bp int) (np int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (enter c "token_bytes" m 0 (cat "," (str tok) "," (where c (ffi-read-ptr bp 0)) ":" (str (ffi-read-ptr np 0))))
+    (let* ((r (outcome c 0 11))
+           (k
+             (cond
+               ((fx< r 0) 0)
+               ((fx= r 10) 11)
+               (t r))))
+      (ffi-write-ptr bp 0 (result-ptr c k))
+      (ffi-write-ptr np 0 (if (fx= k 4) (result-size 10) (result-size k)))
+      (code r))))
+(def jm-image ((m int) (p int) (n int) (w i64) (h i64) (st i64) (ep int) (dp int) (e int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (enter c "image" m e (cat "," (where c p) "," (str n) "," (str w) "," (str h) "," (str st) "," (where c (ffi-read-ptr ep 0)) ":"
+                              (str (ffi-read-i32 dp 0))))
+    (let* ((r (outcome c e 8))
+           (k
+             (count-variant
+               (cond
+                 ((fx< r 0) 0)
+                 ((fx= r 5) 8)
+                 (t r)))))
+      (ffi-write-ptr ep 0 (result-ptr c k))
+      (ffi-write-i32 dp 0 (result-size k))
+      (code r))))
+
+;; Opens the next model. The path must already be the bridge's own copy.
+(def jm-open ((path int) (o int) (mp int) (e int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (enter c "open" 0 e (cat "," (where c path) " \"" (or (ffi-read-cstr path 4096) "UNTERMINATED") "\""
+                             (words o (list 0 4 8 12 16 20 24 28 32 36 40 48 52 56) "") "," (where c (ffi-read-ptr mp 0))))
+    (let ((r (outcome c e 1)) (k (g c (o-models))))
+      (if (fx< r 0) nil
+        (progn (ffi-write-i32 c (model-at k) 1) (ffi-write-ptr mp 0 (ffi-ptr-add c (model-at k))) (s! c (o-models) (fx+ k 1))))
+      (code r))))
+(def jm-close ((m int)) -> i64 !ffi
+  (let ((c (ctx-get)))
+    (leaving c "close")
+    (note c (cat " close(" (where c m) ");"))
+    (if (and (>= m (ffi-ptr-add c (model-at 0))) (< m (ffi-ptr-add c (model-at (g c (o-models))))) (fx= (ffi-read-i32 m 0) 1))
+      (ffi-write-i32 m 0 0)
+      (bad c "close of a model that is not open"))
+    0))
+(export-c "jm_prefill" jm-prefill ((m c-ptr) (p c-ptr) (n i32) (e c-ptr)) -> i32)
+(export-c "jm_audio_encode" jm-audio ((m c-ptr) (p c-ptr) (n i32) (e c-ptr)) -> i32)
+(export-c "jm_append" jm-append ((m c-ptr) (n i32) (e c-ptr)) -> i32)
+(export-c "jm_reset" jm-reset ((m c-ptr) (n i32) (e c-ptr)) -> i32)
+(export-c "jm_vad_reset" jm-vad-reset ((m c-ptr) (e c-ptr)) -> i32)
+(export-c "jm_vad_step" jm-vad ((m c-ptr) (p c-ptr) (o c-ptr) (e c-ptr)) -> i32)
+(export-c "jm_sample" jm-sample ((m c-ptr) (s c-ptr) (o c-ptr) (e c-ptr)) -> i32)
+(export-c "jm_decode" jm-decode ((m c-ptr) (s c-ptr) (o c-ptr) (e c-ptr)) -> i32)
+(export-c "jm_tokenize" jm-tokenize
+          ((m c-ptr) (p c-ptr) (n u64) (f u32) (o c-ptr) (cap i32) (on c-ptr) (e c-ptr)) -> i32)
+(export-c "jm_logits" jm-logits ((m c-ptr) (on c-ptr)) -> c-ptr)
+(export-c "jm_token_bytes" jm-token-bytes ((m c-ptr) (tok i32) (bp c-ptr) (np c-ptr)) -> i32)
+(export-c "jm_image_embed" jm-image
+          ((m c-ptr) (p c-ptr) (n u64) (w i32) (h i32) (st i32) (ep c-ptr) (dp c-ptr) (e c-ptr)) -> i32)
+(export-c "jm_open_path" jm-open ((path c-ptr) (o c-ptr) (mp c-ptr) (e c-ptr)) -> i32)
+(export-c "jm_close" jm-close ((m c-ptr)) -> void)
+
+;; One entry point with its integer arguments, the text or fill of the input buffer, and the byte lengths of the two buffers
+;; (-1 when the operation takes none). Ampk.java allocates the path at its exact UTF-8 length. Its callers size the other
+;; buffers, so those lengths are fixtures of this test and come from no Java code.
+(defstruct Scenario (op str) (args (vec i64)) (text str) (in-len i64) (out-len i64))
+
+;; Sampling arguments by index: greedy, typical, and one value out of range each. Even ones have a seed beyond 32 bits, odd
+;; ones a negative seed.
+(def- call-sample ((c int) (decode bool) (h i64) (i i64)) -> i64 !ffi
+  (let ((te (at (vec 0.0 0.7 101.0 0.0 0.0 0.0 0.0) i)) (tk (at (vec 0 40 0 -1 0 0 0) i)) (tp (at (vec 1.0 0.9 1.0 1.0 0.0 1.0 1.0) i))
+        (mp (at (vec 0.0 0.05 0.0 0.0 0.0 1.5 0.0) i)) (rp (at (vec 1.0 1.1 1.0 1.0 1.0 1.0 0.5) i))
+        (seed (if (fx= (fxand i 1) 0) 1311768467463790320 -42)))
+    (if decode (jni-decode c 0 h te tk tp mp rp seed) (jni-sample c 0 h te tk tp mp rp seed))))
+
+;; Calls one entry point with handle h and the buffer references i and o.
+(def- call-entry ((c int) (op str) (a (vec i64)) (h i64) (i i64) (o i64)) -> i64 !ffi
+  (cond
+    ((or (equal op "open") (equal op "full")) (jni-open-path c 0 i (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5)))
+    ((equal op "close") (jni-close c 0 h))
+    ((equal op "tokenize") (jni-tokenize c 0 h i (at a 0) (at a 1) o))
+    ((equal op "prefill") (jni-prefill c 0 h o (at a 0)))
+    ((equal op "audio") (jni-audio-encode c 0 h o (at a 0)))
+    ((equal op "sample") (call-sample c nil h (at a 0)))
+    ((equal op "decode") (call-sample c t h (at a 0)))
+    ((equal op "append") (jni-append c 0 h (at a 0)))
+    ((equal op "reset") (jni-reset c 0 h (at a 0)))
+    ((equal op "logits") (jni-copy-logits c 0 h o))
+    ((equal op "bytes") (jni-token-bytes c 0 h (at a 0) o))
+    ((equal op "image") (jni-image-embed c 0 h i (at a 0) (at a 1) (at a 2) o))
+    ((equal op "vad") (jni-vad-step c 0 h i o))
+    ((equal op "vad-reset") (jni-vad-reset c 0 h))
+    (t (if (= (jni-last-error c 0) 0) 0 1))))
+
+;; Opens n models quietly and keeps their handles.
+(def- open-models ((c int) (n i64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (let* ((k (g c (o-handles))) (n-in (g c (fx+ (o-buf 0) 16)))
+           (h (progn (s! c (fx+ (o-buf 0) 16) 1) (jni-open-path c 0 (ref-in) 1 1 0 0 0 0))))
+      (s! c (fx+ (o-buf 0) 16) n-in)
+      (s! c (o-read 0) 0)
+      (if (fx> h 0) nil (bad c "setup could not open a model"))
+      (s! c (handle-at k) h)
+      (s! c (o-handles) (fx+ k 1))
+      (open-models c (fx- n 1)))))
+
+;; Closes every handle from i on. Each must close once, except the first when `gone`.
+(def- close-models ((c int) (i i64) (gone bool)) -> i64 !ffi
+  (if (fx>= i (g c (o-handles))) 0
+    (let ((rc (jni-close c 0 (g c (handle-at i)))))
+      (if (fx= rc (if (and gone (fx= i 0)) 1 0)) nil (bad c "handle left busy, closed or lost"))
+      (close-models c (fx+ i 1) gone))))
+
+;; Number of models still open.
+(def- open-count ((c int) (k i64) (n i64)) -> i64 !ffi
+  (if (fx>= k (g c (o-models))) n (open-count c (fx+ k 1) (fx+ n (ffi-read-i32 c (model-at k))))))
+
+;; Handle that an operation receives: open, 0 as after Ampk.close, negative, closed, with bits above the generation, or
+;; with an index of zero.
+(def- pick-handle ((c int)) -> i64 !ffi
+  (let ((k (pick c 6)) (h (g c (handle-at 0))))
+    (tr c (cat " handle" (str k) ";"))
+    (cond ((fx= k 1) 0) ((fx= k 2) -1) ((fx= k 4) (fx+ h 2147483648)) ((fx= k 5) (fx- h (fxand h 127)))
+          ((fx= k 3)
+           (s! c (o-quiet) 1) (jni-close c 0 h) (s! c (o-handles) 0) (open-models c 1) (s! c (o-quiet) 0) h)
+          (t h))))
+
+;; Reference of a buffer argument: absent operations get none, others the buffer or null.
+(def- pick-ref ((c int) (n i64) (r i64)) -> i64 !ffi
+  (cond
+    ((fx< n 0) 0)
+    ((fx= (pick c 2) 0) r)
+    (t (progn (tr c (cat " null " (str r) ";")) 0))))
+
+;; Clears the state of the previous path, fills both buffers and opens the models that the scenario needs. A failed call then
+;; leaves a diagnostic, which every entry point has to replace or clear.
+(def- start-path ((c int) (sc Scenario)) -> i64 !ffi
+  (let ((op (Scenario-op sc)))
+    (ffi-memset (ffi-ptr-add c 8) 0 16) (ffi-memset (ffi-ptr-add c (o-quiet)) 0 48)
+    (ffi-memset (ffi-ptr-add c (o-read 0)) 0 16)
+    (s! c (o-idx) 0)
+    (ffi-memset (ffi-ptr-add c (at-sdk)) 0 392)
+    (ffi-write-bytes (ffi-ptr-add c (at-sdk)) 16 "runtime's result")
+    (ffi-write-bytes (ffi-ptr-add c (at-msg)) 15 "runtime: detail")
+    (ffi-memset (ffi-ptr-add c (at-long)) 120 200)
+    (ffi-memset (ffi-ptr-add c (at-in)) 97 (in-room)) (ffi-memset (ffi-ptr-add c (fx- (at-out) 16)) 165 144)
+    (s! c (o-quiet) 1)
+    (open-models c (cond ((equal op "open") 0) ((equal op "full") 64) (t 1)))
+    (if (fx= (jni-append c 0 0 0) 1) nil (bad c "setup call with a null handle succeeded"))
+    (s! c (o-quiet) 0)
+    (if (fx> (len (Scenario-text sc)) 0)
+      (ffi-write-bytes (ffi-ptr-add c (at-in)) (len (Scenario-text sc)) (Scenario-text sc)) nil)
+    (s! c (fx+ (o-buf 0) 16) (Scenario-in-len sc))
+    (s! c (fx+ (o-buf 1) 16) (Scenario-out-len sc))))
+
+;; Runs the current path of one scenario and returns its trace. Afterwards every model must close exactly once.
+(def- run-path ((c int) (sc Scenario)) -> str !ffi
+  (progn
+    (start-path c sc)
+    (let* ((op (Scenario-op sc))
+           (h (if (or (equal op "open") (equal op "full") (equal op "last-error")) 0 (pick-handle c)))
+           (i (pick-ref c (Scenario-in-len sc) (ref-in))) (o (pick-ref c (Scenario-out-len sc) (ref-out)))
+           (r (call-entry c op (Scenario-args sc) h i o))
+           (opened (and (or (equal op "open") (equal op "full")) (fx> r 0))))
+      (tr c (cat " return " (if opened (cat "handle" (str (fxand r 127))) (str r)) (if (fx= (g c (o-pending)) 1) " pending" "")))
+      (if (fx= (g c (o-locked)) 0) nil (bad c "returned with the mutex held"))
+      (s! c (o-pending) 0)
+      (tr c (cat " error \"" (last-text c) "\" out=" (hex-bytes (ffi-ptr-add c (fx- (at-out) 16)) 0 144 nil)))
+      (if opened (progn (s! c (handle-at (g c (o-handles))) r) (add! c (o-handles) 1)) nil)
+      (s! c (o-quiet) 1)
+      (close-models c 0 (and (equal op "close") (fx= r 0)))
+      (s! c (o-quiet) 0)
+      (if (fx= (open-count c 0 0) 0) nil (bad c "leaked model"))
+      (trace-text c))))
+
+;; Runs every path of one scenario.
+(def- run-scenario ((c int) (sc Scenario) (dump bool) (st Tally)) -> Tally (!ffi !io)
+  (let* ((text (cat (Scenario-op sc) (str (Scenario-args sc)) ":" (run-path c sc))) (nbad (g c (o-bad))) (st2 (tally-add st text nbad)))
+    (if (or dump (fx> nbad 0)) (print text) nil)
+    (if (next-path c) (run-scenario c sc dump st2) st2)))
+
+;; Folds every scenario into the running state.
+(def- run-scenarios ((c int) (xs (list Scenario)) (dump bool) (st Tally)) -> Tally (!ffi !io)
+  (if (null xs) st
+    (progn (s! c (o-n) 0) (run-scenarios c (cdr xs) dump (run-scenario c (car xs) dump st)))))
+
+;; Every entry point with valid arguments and with each argument just outside its range.
+(def- scenarios () -> (list Scenario)
+  (let ((path (cat "m" (bytes-byte 195) (bytes-byte 169) ".ampk")) (hi 2147483647) (lo -2147483648))
+    (list (make-Scenario "open" (vec 8 2 1 65536 0 1) path 8 -1) (make-Scenario "open" (vec 8 0 0 0 7 0) path 8 -1)
+          (make-Scenario "open" (vec 8 hi hi 9223372036854775807 0 lo) path 8 -1) (make-Scenario "open" (vec 0 2 1 65536 0 1) path 0 -1)
+          (make-Scenario "open" (vec -1 2 1 65536 0 1) path 8 -1) (make-Scenario "open" (vec 4095 2 1 65536 0 1) "" 4095 -1)
+          (make-Scenario "open" (vec 4096 2 1 65536 0 1) "" 4096 -1)
+          (make-Scenario "open" (vec 8 -1 1 65536 0 1) path 8 -1) (make-Scenario "open" (vec 8 2 -1 65536 0 1) path 8 -1)
+          (make-Scenario "open" (vec 8 2 1 -1 0 1) path 8 -1)
+          (make-Scenario "open" (vec 3 2 1 65536 0 1) (cat "a" (bytes-byte 0) "b") 3 -1)
+          (make-Scenario "full" (vec 8 2 1 65536 0 1) path 8 -1)
+          (make-Scenario "close" (vec 0) "" -1 -1) (make-Scenario "last-error" (vec 0) "" -1 -1)
+          (make-Scenario "tokenize" (vec 5 1) "" 5 16) (make-Scenario "tokenize" (vec 0 0) "" 0 16)
+          (make-Scenario "tokenize" (vec -1 0) "" 5 16) (make-Scenario "tokenize" (vec 5 -1) "" 5 16)
+          (make-Scenario "prefill" (vec 3) "" -1 12) (make-Scenario "prefill" (vec 0) "" -1 12)
+          (make-Scenario "prefill" (vec lo) "" -1 12) (make-Scenario "prefill" (vec hi) "" -1 12)
+          (make-Scenario "audio" (vec 3) "" -1 12) (make-Scenario "audio" (vec 0) "" -1 12)
+          (make-Scenario "audio" (vec -1) "" -1 12) (make-Scenario "audio" (vec 1073741824) "" -1 12)
+          (make-Scenario "sample" (vec 0) "" -1 -1) (make-Scenario "sample" (vec 1) "" -1 -1) (make-Scenario "sample" (vec 2) "" -1 -1)
+          (make-Scenario "sample" (vec 3) "" -1 -1) (make-Scenario "sample" (vec 4) "" -1 -1) (make-Scenario "sample" (vec 5) "" -1 -1)
+          (make-Scenario "sample" (vec 6) "" -1 -1) (make-Scenario "decode" (vec 0) "" -1 -1) (make-Scenario "decode" (vec 1) "" -1 -1)
+          (make-Scenario "decode" (vec 2) "" -1 -1) (make-Scenario "decode" (vec 6) "" -1 -1)
+          (make-Scenario "append" (vec 5) "" -1 -1) (make-Scenario "append" (vec -1) "" -1 -1)
+          (make-Scenario "reset" (vec 0) "" -1 -1) (make-Scenario "reset" (vec lo) "" -1 -1)
+          (make-Scenario "logits" (vec 0) "" -1 16) (make-Scenario "bytes" (vec 77) "" -1 4) (make-Scenario "bytes" (vec -1) "" -1 4)
+          (make-Scenario "image" (vec 4 4 12) "" 48 16) (make-Scenario "image" (vec -1 lo hi) "" 48 16)
+          (make-Scenario "vad" (vec 0) "" 2048 4) (make-Scenario "vad-reset" (vec 0) "" -1 -1))))
+
+;; The last diagnostic belongs to one thread. Another thread that calls nativeLastError after a failure here must read an
+;; empty one, and leave ours. The thread runs no Alien code: its start routine and its NewStringUTF, which copies the text
+;; over the environment that it receives, are the two C functions of ampk_jni_test.c.
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-thread "pthread_create" ((id c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((id u64) (ret c-ptr)) -> i32)
+(def- check-thread ((c int)) -> bool !ffi
+  (let* ((env (fc/xalloc (fx+ 512 (jni-table-size)))) (id (ffi-ptr-add env 256)) (table (ffi-ptr-add env 512)) (lib (c-dlopen 0 2))
+         (entry (c-dlsym lib "ampk_test_last_error")) (copy (c-dlsym lib "ampk_test_new_string")))
+    (s! c (o-quiet) 1)
+    (jni-append c 0 0 0)
+    (ffi-write-ptr env 0 table)
+    (ffi-write-ptr table (jni-new-string) copy)
+    (let ((ok (and (not (= entry 0)) (not (= copy 0)) (fx= (c-thread id 0 entry env) 0) (fx= (c-join (ffi-read-ptr id 0) 0) 0)
+                   (equal (ffi-read-cstr env 256) "") (equal (last-text c) "invalid handle"))))
+      (c-dlclose lib)
+      (fc/xfree env)
+      ok)))
+
+;; Runs the bridge through every path. The last line carries the path count and the digest of all traces.
+(def- run-faults ((dump bool)) -> i64 (!io !ffi)
+  (let ((c (fc/xalloc (fx+ (block-bytes) (in-room)))))
+    (if (= c 0) (fail "fault model alloc failed")
+      (let ((v (ffi-ptr-add c 8192)))
+        (ctx-set c)
+        (ffi-write-ptr c 0 v)
+        (ffi-write-ptr v (jni-new-string) (ffi-callback jm-new-string ((c c-ptr) (u c-ptr)) -> c-ptr))
+        (ffi-write-ptr v (jni-buf-addr) (ffi-callback jm-buf-addr ((c c-ptr) (r c-ptr)) -> c-ptr))
+        (ffi-write-ptr v (jni-buf-cap) (ffi-callback jm-buf-cap ((c c-ptr) (r c-ptr)) -> i64))
+        (let* ((st (run-scenarios c (scenarios) dump (make-Tally 0 0 ""))) (own (check-thread c)))
+          (fc/xfree c)
+          (print (tally-line st ""))
+          (if own (if (fx= (Tally-bad st) 0) 0 1) (fail "last diagnostic is not the calling thread's own")))))))
+
+;; Entry point: run the fault model, or Text JNI checks and optional Whisper/VAD/Vision JNI suites.
 (def main () -> i64 (!io !ffi)
   (let* ((argv (sys-argv))
          (argc (len argv)))
     (cond
-      ((and (fx= argc 2) (equal (nth 1 argv) "--img-probe"))
-       (let ((env (make-mock-env)))
-         (if (= env 0)
-           (progn (fail "mock JNIEnv alloc failed") 1)
-           (let ((ok (run-img-probe env)))
-             (free-mock-env env)
-             (if ok 0 1)))))
-      ((or (and (fx>= argc 2) (equal (nth 1 argv) "--img-probe"))
-           (not (or (fx= argc 2) (fx= argc 4) (fx= argc 5))))
-       (print-err "usage: rt_jni_test --img-probe | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]")
+      ((and (fx= argc 2) (equal (nth 1 argv) "--faults")) (run-faults nil))
+      ((and (fx= argc 3) (equal (nth 1 argv) "--faults") (equal (nth 2 argv) "--dump")) (run-faults t))
+      ((or (and (fx>= argc 2) (equal (nth 1 argv) "--faults")) (not (or (fx= argc 2) (fx= argc 4) (fx= argc 5))))
+       (print-err "usage: rt_jni_test --faults [--dump] | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]")
        2)
       (t
        (let ((env (make-mock-env)))

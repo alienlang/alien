@@ -351,6 +351,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and the Android bridge's argument checks, error texts and result packing moved from C to Typed Alien-S. A new test
   runs the documented C11 build commands and checks the objects they produce for x86-64 Linux, AArch64 Linux and AArch64
   macOS. A fault-injection test checks buffer, reference and array rules on 15,369 success and failure paths of the bridge.
+- The [Android model bridge](../examples/ml_mobile/android/ampk_jni.c) and the Apple timing host now take their diagnostics,
+  option parsing and verdicts from Typed Alien-S. Every model call runs through one shared path that the compiler specializes
+  for each entry point, so on x86-64 at the shipped `-Os` all successful and nearly all failing calls run fewer instructions. A
+  model JVM replays 7,067 success and failure paths, byte for byte, against traces recorded from the previous bridge.
 - The [AlienEmbed corpus generator](ml-embed.md) is now pure Alien (`bench/ml/embed/gen_corpora.aln` and
   `bench/ml/embed/gen_corpora_core.aln`) with zero Python, NumPy, PIL, or HuggingFace checkpoint dependencies.
   It generates deterministic SplitMix64 text corpora and native Baseline DCT JPEG / VP8 WebP images, publishes
