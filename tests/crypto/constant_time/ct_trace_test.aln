@@ -245,9 +245,9 @@
 (def- check-ops ((qemu str) (bin str) (dir str) (mode str) (portable-p bool) (os (list Op)) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (if (null os)
     acc
-    (let* ((o (car os)) (r (op-diff qemu bin dir (op-id o) 3 portable-p (op-out o) (op-mark o))))
+    (let* ((o (car os)) (r (op-diff qemu bin dir (op-id o) 5 portable-p (op-out o) (op-mark o))))
       (check-ops qemu bin dir mode portable-p (cdr os)
-        (note acc (equal (car r) "") (cat mode " " (op-name o) ": " (if (equal (car r) "") (cat (str (cdr r)) " blocks equal for 3 secrets") (car r))))))))
+        (note acc (equal (car r) "") (cat mode " " (op-name o) ": " (if (equal (car r) "") (cat (str (cdr r)) " blocks equal for 5 secrets") (car r))))))))
 
 ;; Register-trace verdict of op on variants 1 and 2.
 (def- regs ((qemu str) (bin str) (dir str) (op i64)) -> (pair sym i64) (!fs !fs-ro !exec !try)
@@ -276,7 +276,7 @@
          (acc (note acc (not (equal (car (op-diff qemu o2 dir 90 3 nil "32" "")) "")) "control: early-exit compare is caught"))
          (acc (note acc (eq (car (regs qemu o2 dir 91)) 'operand) "control: secret table index is caught"))
          (acc (note acc (eq (car (regs qemu o2 dir 92)) 'operand) "control: secret divisor is caught")))
-    (note acc (and (not (equal msrc "")) (not (equal (car (op-diff qemu mut dir 14 3 nil "64" "")) "")))
+    (note acc (and (not (equal msrc "")) (not (equal (car (op-diff qemu mut dir 14 5 nil "64" "")) "")))
       "control: P-256 sign with the variable-time nonce inversion opcode is caught")))
 
 ;; First tool of tools that is not on the path, or nil.

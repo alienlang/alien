@@ -22,6 +22,7 @@
 ;;; a missing tool prints [SKIP] and exits 0. Uses builtins plus sibling ct_taint_zc_cases (no lib imports) under --strict-types.
 
 (import ct_taint_zc_cases :as zc)
+(import ct_live_specs :as lv)
 
 ;; True iff needle occurs in s.
 (def- str-has ((s str) (needle str)) -> bool
@@ -1917,12 +1918,13 @@
 (def- x509-fixture ((repo str)) -> str (!fs-ro)
   (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
                           "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"))
-       (inject (read-file (cat repo "/lib/crypto_p256.aln")) "p256-digits-probe" (p256-digits-probe)) "\n"
+       (inject (read-file (cat repo "/lib/crypto_p256.aln")) (cat "p256-digits-probe " (lv/p256-live-exports))
+               (cat (p256-digits-probe) (lv/p256-live-probes))) "\n"
        (bundle repo (list "lib/x509_crypto.aln"))
        "(import crypto_p256 :as p256)\n(import x509_crypto :as xc)\n"
        "(def xa-cli-main () !io\n"
        "  (let ((k \"01234567890123456789012345678901\"))\n"
-       "    (progn (print (xc/p256-public-key k)) (print (xc/p256-sign k \"msg\")) (print (p256/p256-digits-probe k)) 0)))\n"))
+       "    (progn (print (xc/p256-public-key k)) (print (xc/p256-sign k \"msg\")) (print (p256/p256-digits-probe k)) " (lv/p256-live-calls) " 0)))\n"))
 
 ;; ML-KEM / ML-DSA / SHA-3 / AES hot functions that must PASS both levels on both targets.
 (def- pq-pass-specs () -> (list str)
@@ -1952,22 +1954,18 @@
 ;; scalar Montgomery arithmetic, the constant-time inversions mod P and N (whose batch updates read limbs back from
 ;; their i64-vec state) and the whole fixed-base comb scalar multiplication.
 (def- x509-pass-specs () -> (list str)
-  (list "crypto_p256/ct-sel:0x,1x,2x" "crypto_p256/borrow52:0x" "crypto_p256/ct-eq-mask:0x,1x"
-        "crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "crypto_p256/vm-load-digits:2x,3x,4x,5x,6x"
-        "crypto_p256/limb-at:1x,2x,3x,4x,5x" "crypto_p256/odd-digit:0x,1x,2x,3x,4x" "crypto_p256/even-mask:0s"
-        "crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x"
-        "crypto_p256/fe-wide:0x,1x,2x,3x,4x" "crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x"
-        "crypto_p256/be32-limbs:0s" "crypto_p256/sn-neg:0x,1x,2x,3x,4x" "crypto_p256/comb-odd:0s"
-        "crypto_p256/fe-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "crypto_p256/fe-sqr:0x,1x,2x,3x,4x"
-        "crypto_p256/fe-add:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "crypto_p256/fe-sub:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
-        "crypto_p256/fe-inv:0x,1x,2x,3x,4x" "crypto_p256/sn-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
-        "crypto_p256/sn-inv-std:0x,1x,2x,3x,4x" "crypto_p256/comb-mul-vm:0s" "crypto_p256/combx-mul-vm:0s"))
+  (append (lv/p256-live-specs)
+          (list "crypto_p256/ct-sel:0x,1x,2x" "crypto_p256/borrow52:0x" "crypto_p256/ct-eq-mask:0x,1x"
+                "crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "crypto_p256/vm-load-digits:2x,3x,4x,5x,6x"
+                "crypto_p256/limb-at:1x,2x,3x,4x,5x" "crypto_p256/odd-digit:0x,1x,2x,3x,4x" "crypto_p256/even-mask:0s"
+                "crypto_p256/comb-mul-vm:0s" "crypto_p256/combx-mul-vm:0s")))
 
 ;; P-256 + P-384 wireless ECC + CCM*/ct-slice-fast audit fixture: crypto_wl + crypto_wl_ecc with import closure.
 (def- p384-fixture ((repo str)) -> str (!fs-ro)
   (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
                           "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"
-                          "lib/crypto_p256.aln" "lib/crypto_aes_ct.aln" "lib/crypto_wl.aln" "lib/crypto_wl_ecc.aln"))
+                          "lib/crypto_p256.aln" "lib/crypto_aes_ct.aln" "lib/crypto_wl.aln"))
+       (inject (read-file (cat repo "/lib/crypto_wl_ecc.aln")) (lv/wl-live-exports) (lv/wl-live-probes)) "\n"
        "(import crypto_wl :as wl)\n(import crypto_wl_ecc :as ecc)\n(import result :as res)\n"
        "(def ccm-open-dyn-probe (k n a ct tl) (bytes-aes128-ccm-star-open k n a ct tl))\n"
        "(def xa-cli-main () !io\n"
@@ -1984,20 +1982,18 @@
        "           (print (ecc/p256-sswu-map k32)) (print (ecc/sae-h2e-derive-pt-p256 \"pw\" \"ssid\" \"id\"))\n"
        "           (print (ecc/p384-ecdh k p)) (print (ecc/p384-public-key k))\n"
        "           (print (ecc/p384-point-mul k p)) (print (ecc/p384-point-add p p)) (print (ecc/p384-sswu-map k))\n"
-       "           (print (ecc/sae-ext-derive-pt-p384 \"pw\" \"ssid\" \"id\")) 0)))\n"))
+       "           (print (ecc/sae-ext-derive-pt-p384 \"pw\" \"ssid\" \"id\")) " (lv/wl-live-calls) " 0)))\n"))
 
 ;; P-256, P-384 wireless ECC and wireless CCM*/ct-slice-fast CT kernels that must PASS both levels on both targets.
 (def- p384-pass-specs () -> (list str)
-  (list "crypto_wl/ct-slice-fast:0s" "crypto_wl/aes128-ccm-star-seal:0s,3s" "ccm-open-dyn-probe:0s,3s"
+  (append (lv/wl-live-specs) (list "crypto_wl/ct-slice-fast:0s" "crypto_wl/aes128-ccm-star-seal:0s,3s" "ccm-open-dyn-probe:0s,3s"
         "crypto_wl_ecc/p256-vm-mul-x:0v,1s" "crypto_wl_ecc/p256-vm-mul-xy:0v,1s"
-        "crypto_wl_ecc/p256-point-add-vm:0s,1s"
         "crypto_wl_ecc/p256-sswu-limbs:0x,1x,2x,3x,4x" "crypto_wl_ecc/p256-reduce-be48:0s"
         "crypto_wl_ecc/p384-ecdh-vm:0s,1s" "crypto_wl_ecc/p384-point-mul-vm:0s,1s"
-        "crypto_wl_ecc/p384-point-add-vm:0s,1s"
         "crypto_wl_ecc/p384-base-mul-vm:0s" "crypto_wl_ecc/p384-sswu-vm:0s"
         "crypto_wl_ecc/p384-reduce-be72:0s" "crypto_wl_ecc/p384-scalar-ok-bit:0s"
         "crypto_wl_ecc/p384-be48-zero-mask:0s" "crypto_wl_ecc/p384-be48-lt-n:0s"
-        "crypto_wl_ecc/p384-be48-lt-p:0s"))
+        "crypto_wl_ecc/p384-be48-lt-p:0s")))
 
 ;; Classical and post-quantum audit fixture: the crypto / crypto_hpke / crypto_mldsa stacks with test-only probes
 ;; injected into module scope (so private kernels stay compiled and reachable on every target) and a driver.
@@ -2238,6 +2234,11 @@
         (list (cat "dk-branch-probe:" (st-dk)) "secret branch") (list (cat "dk-index-probe:" (st-dk)) "secret index")
         (list (cat "dsa-branch-probe:" (st-ss)) "secret branch") (list (cat "dsa-index-probe:" (st-ss)) "secret index")
         (list "dsa-state-probe:0[r[6.5.4.49.196.524288.261888.55.48.4.20.4]Vnnnss]" "never returns under the struct parameter spec")))
+
+;; Pass specs of a self-contained fixture that name a hollow function (see ct_live_specs), from the compiler's own dump.
+(def- hollow-in ((comp str) (path str) (pass (list str))) -> (list str) (!fs-ro !exec)
+  (let* ((dp (cat path ".live")) (r (sys-exec (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" path "--arg" dp) "")))
+    (if (fx= (car r) 0) (lv/hollow-specs (read-file dp) pass nil) (list (cat path ": AIR dump failed: " (nth 2 r))))))
 
 ;; Live audit of one bundled fixture on one target: every pass spec PASSes and every finding FAILs with its needle,
 ;; at -O1 and -O2: (pair fails count).
@@ -2493,7 +2494,15 @@
           (check-audit ivf comp (cat dir "/ct_mut.aln") (mut-fixture repo) nil (mut-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_struct.aln") (st-fixture repo) (st-pass-specs) (st-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_newb.aln") (newb-fixture repo) (newb-pass-specs) (newb-findings) a64-p)
-          (check-audit-lib ivf comp repo (cat dir "/ct_xb3.aln") (xb3-fixture) (xb3-pass-specs) (xb3-findings) a64-p))
+          (check-audit-lib ivf comp repo (cat dir "/ct_xb3.aln") (xb3-fixture) (xb3-pass-specs) (xb3-findings) a64-p)
+          ;; The fixtures above are still on disk; AIR-L is shared by both targets, so one check covers them.
+          (if a64-p (cons nil 0)
+            (cons (append (hollow-in comp (cat dir "/ct_pq.aln") (pq-pass-specs))
+                          (append (hollow-in comp (cat dir "/ct_x509.aln") (x509-pass-specs))
+                                  (append (hollow-in comp (cat dir "/ct_p384.aln") (p384-pass-specs))
+                                          (append (hollow-in comp (cat dir "/ct_cov.aln") (cov-pass-specs))
+                                                  (hollow-in comp (cat dir "/ct_struct.aln") (st-pass-specs))))))
+                  5)))
     nil 0))
 
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and
