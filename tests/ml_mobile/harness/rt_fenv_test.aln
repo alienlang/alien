@@ -1,13 +1,27 @@
 ;;; tests/ml_mobile/harness/rt_fenv_test.aln -- Pure-Alien FP-environment contract harness
-;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.1 and 10.2). Drives the hardware FP-register
-;;; bracket bridge in tests/ml_mobile/fenv_test.c across all x86-64 and AArch64 hostile caller
-;;; environments on hosted native and freestanding zero-libc AArch64. The outer Alien harness
-;;; uses the standard mmap-backed Alien GC heap for argv/string formatting; the C bracket and
-;;; kernel probe path inside ampk_fenv_call remain allocation-free and hostile-FP-isolated.
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.1 and 10.2). Runs every kernel probe as an ampk_fenv_call callback
+;;; under each x86-64 and AArch64 hostile caller environment, on hosted native and freestanding zero-libc AArch64.
+;;; Between arming the environment and resetting it, outside the callback, only integer code and register accesses run.
+
+(import rt_fenv_bracket :as fe)
+(import rt_io :only (x-buf-alloc x-buf-free))
 
 (extern-c c-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
-(extern-c c-arch-kind "ft_arch_kind" () -> i32)
-(extern-c c-run-case "ft_run_case" ((tr c-ptr) (control u64) (status u64)) -> c-ptr)
+(extern-c c-fenv-call "ampk_fenv_call" ((f (c-fn ((ctx c-ptr)) -> i32)) (ctx c-ptr)) -> i32)
+
+;; Byte offsets in one case's scratch: the 136-byte results, the tier, the 256- and 32-element inputs, the operand
+;; pairs of the dot products, and room for one A8_256 block.
+(def- o-tier () -> i64 136)
+(def- o-snan256 () -> i64 144)
+(def- o-big256 () -> i64 1168)
+(def- o-snan32 () -> i64 2192)
+(def- o-nan-ramp () -> i64 2320)
+(def- o-big-ramp () -> i64 2448)
+(def- o-nan-ones () -> i64 2576)
+(def- o-big-ones () -> i64 2704)
+(def- o-pairs () -> i64 2832)
+(def- o-block () -> i64 2896)
+(def- case-bytes () -> i64 3176)
 
 ;; Convert a 4-bit nibble 0..15 to its uppercase ASCII hexadecimal character.
 (def- hex-digit ((n i64)) -> str
@@ -42,6 +56,93 @@
                  (cat (hex-val got) (cat " want " (hex-val want)))))))))
       1)))
 
+;; Write the binary32 words ws from p + off.
+(def- put-words ((p int) (off i64) (ws (list i64))) -> i64 !ffi
+  (if (null ws) 0 (progn (ffi-write-i32 p off (car ws)) (put-words p (fx+ off 4) (cdr ws)))))
+
+;; Fill n binary32 inputs with 1.0, or with the ramp 0.0, 1.0, ..., then set element at-i to the word bits.
+(def- fill ((p int) (off i64) (ramp bool) (i i64) (n i64) (at-i i64) (bits i64)) -> i64 !ffi
+  (if (fx>= i n)
+    (progn (ffi-write-i32 p (fx+ off (fx* at-i 4)) bits) 0)
+    (progn (ffi-write-f32 p (fx+ off (fx* i 4)) (if ramp (f64 i) 1.0))
+           (fill p off ramp (fx+ i 1) n at-i bits))))
+
+;; Store every probe input before the environment turns hostile. NaNs and the overflowing value go in as words. The
+;; ramp puts smaller and larger magnitudes on both sides of the bad element, which a constant input cannot.
+(def- fill-inputs ((r int) (tr int)) -> i64 !ffi
+  (ffi-write-ptr r (o-tier) tr)
+  (fill r (o-snan256) nil 0 256 173 2139095041)
+  (fill r (o-big256) nil 0 256 173 2123789977)
+  (fill r (o-snan32) nil 0 32 5 2139095041)
+  (fill r (o-nan-ramp) t 0 32 7 2143289344)
+  (fill r (o-big-ramp) t 0 32 7 2123789977)
+  (fill r (o-nan-ones) nil 0 32 7 2143289344)
+  (fill r (o-big-ones) nil 0 32 7 2123789977)
+  ;; 2^-126 * 0.5, 2^-127 * 2, 1 * 1 + 1.5 * 2^-24 * 1, and 1 * 1 + 2^-24 * 1.
+  (put-words r (o-pairs)
+             (list 8388608 0 1056964608 0 4194304 0 1073741824 0
+                   1065353216 868220928 1065353216 1065353216 1065353216 864026624 1065353216 1065353216)))
+
+;; 1 when the invalid-operation flag is set now: FPSR.IOC, or MXCSR.IE. Uses the scratch block at r.
+(def- invalid-now ((r int)) -> i64 !ffi
+  (fe/observe r (o-block))
+  (fxand (ffi-read-u32 r (fx+ (o-block) (if (fx= (fe/arch) 1) 8 0))) 1))
+
+;; Run quantizer slot (8 = A8_32, 16 = A8_256) on n inputs at r + off and return its status.
+(def- quant ((r int) (slot i64) (off i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (ffi-read-ptr (ffi-read-ptr r (o-tier)) slot)
+             (ffi-ptr-add r off) n (ffi-ptr-add r (o-block))))
+
+;; The binary32 word of tier->dot_f32 over n operands of pair k.
+(def- dot ((r int) (k i64) (n i64)) -> i64 !ffi
+  (let ((a (ffi-ptr-add r (fx+ (o-pairs) (fx* k 16)))))
+    (f64->f32-bits (call-c-fn (c-fn (c-ptr c-ptr u64) -> f32) (ffi-read-ptr (ffi-read-ptr r (o-tier)) 168)
+                              a (ffi-ptr-add a 8) n))))
+
+;; The bracketed work: int (*)(void *). Clears a sticky AArch64 status first, so the signaling-NaN probes start clean
+;; and ampk_fenv_leave has to restore the caller's. Stores the results that check-one-case reads.
+(def- probes ((r int)) -> i64 !ffi
+  (fe/observe r 48)
+  (if (fx= (fe/arch) 1) (fe/set-env (ffi-read-u64 r 48) 0) 0)
+  (let* ((q0 (invalid-now r))
+         (s32 (quant r 8 (o-snan32) 32))
+         (q1 (invalid-now r))
+         (s256 (quant r 16 (o-snan256) 256))
+         (q2 (invalid-now r))
+         ;; Positive control: converting a signaling NaN must raise the hardware flag.
+         (_ (ffi-write-f32 r 124 (f64+ (ffi-read-f32 r (fx+ (o-snan32) 20)) 1.0)))
+         (q3 (invalid-now r))
+         (rng256 (quant r 16 (o-big256) 256)))
+    (ffi-write-u64 r 56 (if (fx> q1 q0) 1 0))
+    (ffi-write-u64 r 64 (if (fx> q2 q1) 1 0))
+    (ffi-write-u64 r 72 (if (fx> q3 q2) 1 0))
+    ;; 2^-127 * 2 in this callback: denormals-are-zero would make it 0.
+    (ffi-write-f32 r 80 (f64* (ffi-read-f32 r (fx+ (o-pairs) 16)) (ffi-read-f32 r (fx+ (o-pairs) 24))))
+    (ffi-write-i32 r 84 (dot r 0 1))
+    (ffi-write-i32 r 88 (dot r 1 1))
+    (ffi-write-i32 r 92 (dot r 2 2))
+    (ffi-write-i32 r 96 (dot r 3 2))
+    (ffi-write-i32 r 100 s32)
+    (ffi-write-i32 r 104 s256)
+    (ffi-write-i32 r 108 (quant r 8 (o-nan-ramp) 32))
+    (ffi-write-i32 r 112 (quant r 8 (o-big-ramp) 32))
+    (ffi-write-i32 r 116 rng256)
+    (ffi-write-i32 r 128 (quant r 8 (o-nan-ones) 32))
+    (ffi-write-i32 r 132 (quant r 8 (o-big-ones) 32))
+    0))
+
+;; Arm the environment, run the probes inside ampk_fenv_call, observe what it restored, then reset and observe that.
+(def- run-case ((r int) (control i64) (status i64)) -> i64 !ffi
+  (let ((cb (ffi-callback probes ((r c-ptr)) -> i32)))
+    (fe/set-env control status)
+    (fe/observe r 0)
+    (let ((rc (c-fenv-call cb r)))
+      (fe/observe r 16)
+      (fe/reset)
+      (fe/observe r 32)
+      (ffi-write-i32 r 120 rc)
+      0)))
+
 ;; Check the 8 register-arming, restore, and boundary-reset assertions for one hostile case.
 (def- check-case-regs ((label str) (r int) (contract-ctrl i64) (ctrl i64) (stat i64)
                        (req-c i64) (req-s i64)) -> i64 (!io !ffi)
@@ -62,39 +163,46 @@
               (fx+ (expect-eq label "control restored before return" c3 contract-ctrl)
                    (expect-eq label "status cleared before return" s3 0))))))
 
-;; Run one hostile caller environment case and check all 21 register, probe, and restore assertions.
+;; Add up a list of failure counts.
+(def- sum ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
+
+;; Check the 15 probe results of one case and its register assertions; returns the failure count.
+(def- check-results ((r int) (contract-ctrl i64) (req-c i64) (req-s i64) (label str) (ctrl i64) (stat i64))
+    -> i64 (!io !ffi)
+  (let ((word (lambda ((what str) (off i64) (want i64)) -> i64 (expect-eq label what (ffi-read-u32 r off) want)))
+        (flag (lambda ((what str) (off i64) (want i64)) -> i64 (expect-eq label what (ffi-read-u64 r off) want))))
+    (sum (list
+              (check-case-regs label r contract-ctrl ctrl stat req-c req-s)
+              (word "signaling NaN status" 100 5)
+              (flag "invalid flag raised by a signaling NaN input" 56 0)
+              (word "A8_256 signaling NaN status" 104 5)
+              (flag "A8_256 invalid flag raised by a signaling NaN input" 64 0)
+              (flag "sNaN positive control invalid flag" 72 1)
+              (word "A8_256 scale overflow status" 116 6)
+              (word "2^-126 * 0.5 (no flush)" 84 4194304)
+              (word "2^-127 * 2 (no denormals-are-zero)" 88 8388608)
+              (word "2^-127 * 2 written in the bracketed work" 80 8388608)
+              (word "1 + 1.5 * 2^-24 (nearest even)" 92 1065353217)
+              (word "1 + 2^-24, an exact tie (to even, not up)" 96 1065353216)
+              (word "NaN input status" 108 5)
+              (word "scale overflow status" 112 6)
+              (word "NaN among equal inputs status" 128 5)
+              (word "scale overflow among equal inputs status" 132 6))
+         0)))
+
+;; Run one hostile caller environment case in fresh scratch; returns its failure count.
 (def- check-one-case ((tr int) (contract-ctrl i64) (req-c i64) (req-s i64)
                       (label str) (ctrl i64) (stat i64)) -> i64 (!io !ffi)
-  (let ((r (c-run-case tr ctrl stat)))
+  (let ((r (x-buf-alloc (case-bytes))))
     (if (= r 0)
-      (progn (print-err (cat "[FAIL] fenv " (cat label ": bridge returned NULL"))) 1)
-      (let ((inv1 (ffi-read-u64 r 56))
-            (inv256 (ffi-read-u64 r 64))
-            (inv-ctrl (ffi-read-u64 r 72))
-            (direct (ffi-read-u32 r 80))
-            (tiny (ffi-read-u32 r 84))
-            (subv (ffi-read-u32 r 88))
-            (roundv (ffi-read-u32 r 92))
-            (tiev (ffi-read-u32 r 96))
-            (snan (ffi-read-i32 r 100))
-            (snan256 (ffi-read-i32 r 104))
-            (nonfin (ffi-read-i32 r 108))
-            (rng (ffi-read-i32 r 112))
-            (rng256 (ffi-read-i32 r 116)))
-        (fx+ (check-case-regs label r contract-ctrl ctrl stat req-c req-s)
-             (fx+ (fx+ (fx+ (expect-eq label "signaling NaN status" snan 5)
-                            (expect-eq label "invalid flag raised by a signaling NaN input" inv1 0))
-                       (fx+ (expect-eq label "A8_256 signaling NaN status" snan256 5)
-                            (expect-eq label "A8_256 invalid flag raised by a signaling NaN input" inv256 0)))
-                  (fx+ (fx+ (expect-eq label "sNaN positive control invalid flag" inv-ctrl 1)
-                            (expect-eq label "A8_256 scale overflow status" rng256 6))
-                       (fx+ (fx+ (expect-eq label "2^-126 * 0.5 (no flush)" tiny 4194304)
-                                 (expect-eq label "2^-127 * 2 (no denormals-are-zero)" subv 8388608))
-                            (fx+ (fx+ (expect-eq label "2^-127 * 2 written in the bracketed work" direct 8388608)
-                                      (expect-eq label "1 + 1.5 * 2^-24 (nearest even)" roundv 1065353217))
-                                 (fx+ (expect-eq label "1 + 2^-24, an exact tie (to even, not up)" tiev 1065353216)
-                                      (fx+ (expect-eq label "NaN input status" nonfin 5)
-                                           (expect-eq label "scale overflow status" rng 6))))))))))))
+      (progn (print-err (cat "[FAIL] fenv " (cat label ": out of memory"))) 1)
+      (progn
+        (fill-inputs r tr)
+        (run-case r ctrl stat)
+        (let ((bad (check-results r contract-ctrl req-c req-s label ctrl stat)))
+          (x-buf-free r (case-bytes))
+          bad)))))
 
 ;; Run all 5 AArch64 hostile FPCR/FPSR cases (mandatory ARMv8-A FPCR mask 0x07C00000, FPSR mask 0x0800009F).
 (def- run-aarch64-cases ((tr int)) -> i64 (!io !ffi)
@@ -124,7 +232,7 @@
              (tr (c-find-tier want)))
         (if (= tr 0)
           (progn (print-err "[FAIL] fenv: unknown or unavailable tier") 2)
-          (let* ((arch (c-arch-kind))
+          (let* ((arch (fe/arch))
                  (bad (cond
                         ((fx= arch 1) (run-aarch64-cases tr))
                         ((fx= arch 0) (run-x64-cases tr))

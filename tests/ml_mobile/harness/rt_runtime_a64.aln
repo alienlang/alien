@@ -67,7 +67,7 @@
     (x-free b) (x-free k)
     ok))
 
-;; Two extern C forwarders from tests/ml_mobile/harness/mlm_a64_bridge.c (-DAMPK_A64_BRIDGE_RUNTIME).
+;; Two extern C forwarders from tests/ml_mobile/harness/mlm_a64_bridge.c.
 (extern-c x-dot-f16 "a64_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u64)) -> u32)
 (extern-c x-expdiff "a64_expdiff_f32" ((a u32) (b u32)) -> u32)
 

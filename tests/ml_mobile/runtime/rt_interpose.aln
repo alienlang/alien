@@ -1,0 +1,109 @@
+;;; tests/ml_mobile/runtime/rt_interpose.aln -- Typed Alien-S event counters of the allocation audits: the open-time
+;;; owned bound (Section 7.4) and the zero-allocation hot interval (Section 7.5). alloc_interpose.c reports every
+;;; wrapped libc call here before forwarding it. A build without those wrappers links this module alone and counts
+;;; nothing. The leaves run inside malloc on any thread, so they are atomic and use no heap or GC.
+
+(static-i64 linked 0 :atomic)
+(static-i64 armed 0 :atomic)
+(static-i64 alloc-events 0 :atomic)
+(static-i64 map-events 0 :atomic)
+(static-i64 thread-events 0 :atomic)
+
+(static-i64 open-track 0 :atomic)
+(static-i64 anon-peak 0 :atomic)
+(static-i64 anon-net 0 :atomic)
+(static-i64 file-map 0 :atomic)
+(static-i64 file-prot 0 :atomic)
+(static-i64 open-threads 0 :atomic)
+(static-i64 stack-sum 0 :atomic)
+
+;; Called by the constructor of alloc_interpose.c, so a query can tell zero events from no wrappers.
+(def mlm_ip_link () -> i64 (static-atomic-store! linked 1) (return 0))
+
+;; int32_t (void): 1 when the --wrap entries are in this binary.
+(def ampk_wb_has_interpose () -> i64 (return (static-atomic-load linked)))
+
+;; void (int on): clear the event counters and start counting, or stop.
+(def ampk_interpose_arm ((on i64)) -> i64
+  (if (= (bit-and on 0xffffffff) 0)
+    (static-atomic-store! armed 0)
+    (progn
+      (static-atomic-store! alloc-events 0)
+      (static-atomic-store! map-events 0)
+      (static-atomic-store! thread-events 0)
+      (static-atomic-store! armed 1)))
+  (return 0))
+
+;; Count one call: kind 0 allocates or frees, 1 changes a mapping, 2 creates a thread.
+(def mlm_ip_event ((kind i64)) -> i64
+  (if (= (static-atomic-load armed :relaxed) 0) (return 0))
+  (cond
+    ((= kind 0) (static-atomic-xadd! alloc-events 1))
+    ((= kind 1) (static-atomic-xadd! map-events 1))
+    (else (static-atomic-xadd! thread-events 1)))
+  (return 0))
+
+;; Store v through an optional out pointer.
+(def- store ((p (ptr u64 mut)) (v i64)) -> i64
+  (if (not (ptr-null? p)) (ptr-put-u64! p 0 v))
+  (return v))
+
+;; uint64_t (uint64_t *alloc, uint64_t *map, uint64_t *thread): the sum and each optional count.
+(def ampk_interpose_total ((oa (ptr u64 mut)) (om (ptr u64 mut)) (ot (ptr u64 mut))) -> i64
+  (let ((a i64 (call-leaf store oa (static-atomic-load alloc-events)))
+        (m i64 (call-leaf store om (static-atomic-load map-events)))
+        (n i64 (call-leaf store ot (static-atomic-load thread-events))))
+    (return (+ a (+ m n)))))
+
+;; void (int on): clear the open-time totals and start tracking, or stop.
+(def ampk_interpose_open_track ((on i64)) -> i64
+  (if (= (bit-and on 0xffffffff) 0)
+    (static-atomic-store! open-track 0)
+    (progn
+      (static-atomic-store! anon-peak 0)
+      (static-atomic-store! anon-net 0)
+      (static-atomic-store! file-map 0)
+      (static-atomic-store! file-prot 0)
+      (static-atomic-store! open-threads 0)
+      (static-atomic-store! stack-sum 0)
+      (static-atomic-store! open-track 1)))
+  (return 0))
+
+;; A successful mmap of len bytes. The anonymous peak is the largest net total any mapping reached.
+(def mlm_ip_mapped ((len i64) (anon i64) (prot i64)) -> i64
+  (if (= (static-atomic-load open-track :relaxed) 0) (return 0))
+  (if (= (bit-and anon 0xffffffff) 0)
+    (progn
+      (static-atomic-xadd! file-map len)
+      (static-atomic-store! file-prot (bit-and prot 0xffffffff))
+      (return 0)))
+  (let ((cur i64 (+ (static-atomic-xadd! anon-net len) len))
+        (peak i64 (static-atomic-load anon-peak :relaxed)))
+    (while (u> cur peak)
+      (let ((seen i64 (static-atomic-cas! anon-peak peak cur)))
+        (if (= seen peak) (return 0))
+        (set! peak seen)))
+    (return 0)))
+
+;; A successful munmap of len bytes.
+(def mlm_ip_unmapped ((len i64)) -> i64
+  (if (!= (static-atomic-load open-track :relaxed) 0) (static-atomic-xadd! anon-net (neg len)))
+  (return 0))
+
+;; A created thread and the stack size its attributes ask for, or 0.
+(def mlm_ip_thread ((stack i64)) -> i64
+  (if (!= (static-atomic-load open-track :relaxed) 0)
+    (progn (static-atomic-xadd! open-threads 1) (static-atomic-xadd! stack-sum stack)))
+  (return 0))
+
+;; void (uint64_t *anon_peak, uint64_t *anon_net, uint64_t *file_map, int *file_prot, uint64_t *threads,
+;; uint64_t *stack_sum), each optional.
+(def ampk_interpose_open_stats ((peak (ptr u64 mut)) (net (ptr u64 mut)) (file (ptr u64 mut)) (prot (ptr u32 mut))
+                                (threads (ptr u64 mut)) (stacks (ptr u64 mut))) -> i64
+  (call-leaf store peak (static-atomic-load anon-peak))
+  (call-leaf store net (static-atomic-load anon-net))
+  (call-leaf store file (static-atomic-load file-map))
+  (if (not (ptr-null? prot)) (ptr-put-u32! prot 0 (static-atomic-load file-prot)))
+  (call-leaf store threads (static-atomic-load open-threads))
+  (call-leaf store stacks (static-atomic-load stack-sum))
+  (return 0))

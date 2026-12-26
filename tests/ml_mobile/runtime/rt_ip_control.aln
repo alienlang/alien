@@ -1,0 +1,54 @@
+;;; tests/ml_mobile/runtime/rt_ip_control.aln -- Positive control for the allocation counters of rt_interpose.aln. A
+;;; zero from an audited interval means nothing unless every --wrap entry reaches a live counter, so the audits first
+;;; make each wrapped call once and require the exact count of each kind.
+
+(module rt_ip_control
+  (export ip-fault)
+  (extern-c c-arm "ampk_interpose_arm" ((on i32)) -> void)
+  (extern-c c-total "ampk_interpose_total" ((oa c-ptr) (om c-ptr) (ot c-ptr)) -> u64)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (n u64)) -> i32)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c c-create "pthread_create"
+            ((thread c-ptr) (attr c-ptr) (start (c-fn ((arg c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+  (extern-c c-join "pthread_join" ((thread u64) (result c-ptr)) -> i32)
+
+  ;; The thread's start routine. A thread that Alien did not create gets 0 without running this body.
+  (def- idle ((arg int)) -> int 0)
+
+  ;; malloc, realloc, free, calloc, free, posix_memalign and free: seven allocation events. b is scratch.
+  (def- allocations ((b int)) -> bool !ffi
+    (let* ((p (c-realloc (c-malloc 8) 64)) (q (c-calloc 1 8)) (rc (c-memalign b 64 64)))
+      (c-free p)
+      (c-free q)
+      (if (fx= rc 0) (c-free (ffi-read-ptr b 0)) nil)
+      (and (not (= p 0)) (not (= q 0)) (fx= rc 0))))
+
+  ;; mmap, mprotect and munmap of one private anonymous page: three mapping events. The wrappers exist only on Linux.
+  (def- mappings () -> bool !ffi
+    (let* ((p (c-mmap 0 4096 3 34 -1 0)) (ok (and (> p 0) (< p 18446744073709547520))))
+      (and ok (fx= (c-mprotect p 4096 1) 0) (fx= (c-munmap p 4096) 0))))
+
+  ;; pthread_create and pthread_join: one thread event. b is scratch.
+  (def- threads ((b int)) -> bool !ffi
+    (and (fx= (c-create b 0 (ffi-callback idle ((arg c-ptr)) -> c-ptr) 0) 0)
+         (fx= (c-join (ffi-read-u64 b 0) 0) 0)))
+
+  ;; "" when the counters see 7 allocation, 3 mapping and 1 thread event, else what they saw. Leaves them disarmed.
+  (def ip-fault () -> str !ffi
+    (let ((b (c-calloc 1 32)))
+      (if (= b 0)
+        "out of memory"
+        (let* ((ran (progn (c-arm 1) (and (allocations b) (mappings) (threads b))))
+               (total (progn (c-arm 0) (c-total (ffi-ptr-add b 8) (ffi-ptr-add b 16) (ffi-ptr-add b 24))))
+               (a (ffi-read-u64 b 8)) (m (ffi-read-u64 b 16)) (n (ffi-read-u64 b 24)))
+          (c-free b)
+          (cond
+            ((not ran) "a control call failed")
+            ((and (= total 11) (= a 7) (= m 3) (= n 1)) "")
+            (t (cat "alloc=" (str a) " map=" (str m) " thread=" (str n) " total=" (str total) ", want 7, 3, 1 and 11"))))))))

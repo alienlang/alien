@@ -58,7 +58,7 @@
   ;; Resolve an AMPK CPU tier by name.
   (def c-find-tier ((name str)) -> int !ffi (x-find-tier name))
 
-  ;; Return true iff all mandatory ampk_tier function-pointer slots (pinned in harness_io.h) are non-NULL.
+  ;; Return true iff all mandatory ampk_tier function-pointer slots (pinned in mlm_abi_pins.aln) are non-NULL.
   (def- tier-slots-nonnull-p ((tr int) (offs (list i64))) -> bool !ffi
     (cond
       ((null offs) t)

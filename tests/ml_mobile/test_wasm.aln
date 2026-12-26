@@ -11,6 +11,7 @@
 (import ml_mobile.gguf_stream :as gs)
 (import ml_mobile.gguf_pack_io :as pio)
 (import mlm_fixture_lib :as fl)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import mlm_xxh64 :as xh)
 (import wasm_protocol_test :as wpt)
@@ -412,9 +413,11 @@
 ;; Run the protocol in a child process for exact-exit mutation checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
-    (if (and (fx= (len args) 9) (equal (car args) "--protocol"))
-      (protocol-child (cdr args))
-      (suite args))))
+    (cond
+      ((and (fx= (len args) 9) (equal (car args) "--protocol"))
+       (protocol-child (cdr args)))
+      ((abi/layouts-ok-p "") (suite args))
+      (t 1))))
 
 ;; Build the three tiers and check the unmodified protocol before running caller mutations.
 (def- suite ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)

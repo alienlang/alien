@@ -16,7 +16,7 @@
   (extern-c c-grammar-accept "ampk_whisper_grammar_accept"
             ((wm c-ptr) (hist c-ptr) (cur-len u32) (add c-ptr) (n-add u32)) -> i32)
 
-  ;; Borrow the embedded Whisper metadata from a live or miniature model (pinned by mlm_mini_env.h).
+  ;; Borrow the embedded Whisper metadata from a live or miniature model (pinned by mlm_abi_pins.aln).
   (def whisper-meta ((m int)) -> int !ffi (if (= m 0) 0 (ffi-ptr-add m 2476)))
 
   ;; Pack one PLAN op record in Pure Alien and execute it via audio_encode or vad_step.
@@ -27,7 +27,7 @@
         (cond ((= m 0) (md/k-err-arg)) (vad (c-exec-vad m)) (t (c-exec-audio m))))
       (md/k-err-arg)))
 
-  ;; Mirrored speech diff-ops opcodes, flags, META offsets, and role ids (pinned in speech_harness.c).
+  ;; Mirrored speech diff-ops opcodes, flags, META offsets, and role ids (pinned in mlm_abi_pins.aln).
   ;; AMPK_OP_RELU opcode (12).
   (def- op-relu () -> i64 12)
   ;; AMPK_OP_SIGMOID opcode (13).
@@ -556,7 +556,7 @@
         (md/wr-u32 wm (fx+ 72 (fx* i 4)) (ffi-read-u32 langs (fx* i 4)))
         (copy-wm-langs-loop wm langs (fx+ i 1) nl))))
 
-  ;; Validate and populate mini_env->m.wm (1096-byte ampk_whisper_meta pinned in speech_harness.c); returns 1 or 0.
+  ;; Validate and populate mini_env->m.wm (1096-byte ampk_whisper_meta pinned in mlm_abi_pins.aln); returns 1 or 0.
   (def- sp-set-wm ((e int) (multi i64) (eot i64) (sot i64) (prev i64) (nots i64) (blank i64) (fts i64)
                    (tr i64) (tl i64) (sb i64) (sn i64) (mit i64) (vocab i64) (nl i64) (langs int)) -> i64 (!ffi)
     (let ((wm (whisper-meta (md/mini-model e))))

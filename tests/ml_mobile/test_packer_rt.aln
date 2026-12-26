@@ -11,6 +11,7 @@
 (import ml_mobile.packer_plan :as pp)
 (import ml_mobile.ref_layout :as rl)
 (import ml_mobile.ref_numerics :as rn)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import sh :as sh)
 (import sjson :as sj)
@@ -1458,7 +1459,7 @@
          0))))
 
 ;; Entry point.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((gaps (test-planner-gaps))
          (f1 (fx+ (test-planner-numerics) (car gaps)))
          (f2 (test-models-json))
@@ -1515,3 +1516,7 @@
           ((fx> skips 0)
            (print (cat "[PASS-WITH-SKIPS] packer: every executed check passed (" (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
           (t (print "[PASS] packer: all checks passed") 0))))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (abi/layouts-ok-p "") (run-cli) 1))

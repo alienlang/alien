@@ -27,6 +27,7 @@
 (import ml_mobile.ref_sample :as rs)
 (import ml_mobile.ref_speech :as rsp)
 (import ml_mobile.tok_unicode :as tu)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import mlm_xxh64 :as xh)
 
@@ -35,6 +36,7 @@
   (list (cons "harness" (list "tests/ml_mobile/runtime_harness.c"))
         (cons "pool-cb" (list "tests/ml_mobile/runtime/rt_pool_callbacks.aln"))
         (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+        (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-unit" (list "tests/ml_mobile/runtime/rt_kernel_unit.aln"))
         (cons "rt-al" (list "tests/ml_mobile/runtime/rt_runtime_alien.aln"))
@@ -981,13 +983,15 @@
                 c2))
          (wrap-flags
            (if wrap
-             (list "-DAMPK_HAVE_INTERPOSE"
-                   "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
+             (list "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
                    "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap"
                    "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create")
              nil))
          (base-srcs (append (runtime-c-units) extra-srcs))
-         (srcs (if wrap (append base-srcs (inputs-of "interpose")) base-srcs))
+         (srcs (if wrap
+                 (append base-srcs (list (input-of "interpose") (tc/counters-obj (input-of "counters")
+                                                                                 (tc/host-alien-target) dir)))
+                 base-srcs))
          (c3 (if (fx= (at c2b 0) 0)
                (sh/exec-cmd (cons cc (append base (append wrap-flags (append srcs
                                   (append (cons aobj (append (tc/open-native-objs dir) (list dp-o i8-o fenv-o))) (append
@@ -1307,8 +1311,7 @@
                                         (list (input-of "a64-bridge") (input-of "nolibc")
                                               alno mobj m3obj dp i8 fenv "-o" bin))))
                       (sh/exec-cmd (cons cl (append (tc/prod-flags)
-                                                    (append tgt (list "-DAMPK_A64_BRIDGE_RUNTIME"
-                                                                      "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                    (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld))
                                                             (append (a64-c-units) tail)))) ""))
                     (car e10r))))
          (if (not (fx= (at c3 0) 0))
@@ -1642,7 +1645,7 @@
           (progn (print-err (cat "[FAIL] runtime: " (cat (str tot-f) " check(s) failed"))) 1))))))
 
 ;; Main test suite runner (supports `--emit DIR` for tests/tooling/run_sanitizers_test.aln).
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (emit-only (and (pairp args) (equal (car args) "--emit")))
          (full (not (and (pairp args) (equal (car args) "--fast"))))
@@ -1656,3 +1659,7 @@
       (emit-only
        (print (cat "[PASS] runtime fixtures written (" (cat (str nv) " sampler vectors + 3 synthetic packages)"))) 0)
       (t (run-runtime-checks dir nv full)))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (abi/layouts-ok-p "") (run-cli) 1))

@@ -6,6 +6,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
@@ -14,6 +15,7 @@
         (cons "ftz" (list "tests/ml_mobile/msl_ftz_bridge.cpp"))
         (cons "mxcsr" (list "tests/ml_mobile/msl_mxcsr_bridge.cpp"))
         (cons "tg-hdr" (list "tests/ml_mobile/msl/msl_tg_rt.h"))
+        (cons "kernels-hdr" (list "tests/ml_mobile/msl/msl_kernels.h"))
         (cons "emu-aln" (list "tests/ml_mobile/msl/rt_msl_cpu_emu.aln"))
         (cons "ftz-aln" (list "tests/ml_mobile/msl/rt_msl_ftz_emu.aln"))
         (cons "mxcsr-aln" (list "tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln"))
@@ -259,9 +261,18 @@
   (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (and (equal m "x86_64") (sh/file-p "/proc/cpuinfo") (s/contains (read-file "/proc/cpuinfo") " fma"))))
 
+;; The hardware-MXCSR smoke test of one compiler; only x86-64 has that register. Returns (fails . skips).
+(def- run-mxcsr ((label str) (cxx (? str)) (cc (? str)) (aln-c (vec any)) (aln-o str) (kpath str) (dir str) (tag str))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (equal (cdr (tc/host-os-arch)) "x86_64")
+    (run-msl-harness label cxx cc (input-of "mxcsr") aln-c aln-o
+                     (append (list "-O2" "-frounding-math") (if (host-has-fma-p) (list "-mfma") nil))
+                     nil "AMPK_MSL_MXCSR_SMOKE_PASSED" kpath dir tag)
+    (progn (print (cat "[SKIP] " label ": x86-64 SSE MXCSR unavailable on this architecture")) (cons 0 1))))
+
 ;; Entry: [--fast|--full] [DIR] runs the suite; --valgrind VG DIR runs only the Memcheck tier for
 ;; tests/tooling/run_sanitizers_test.aln.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
   (let ((args (cdr (sys-argv))))
     (if (and (pairp args) (equal (car args) "--valgrind") (pairp (cdr args)) (pairp (cdr (cdr args))))
       (let ((d (car (cdr (cdr args))))) (sh/mkdir-p d) (run-valgrind-emu (car (cdr args)) d))
@@ -281,12 +292,11 @@
          (d-cxx (if (not (null clxx)) clxx gxx))
          (d-cc (if (not (null cl)) cl gc))
          (kpath (cat dir "/k.metal"))
-         (fma-fl (if (host-has-fma-p) (list "-mfma") nil))
          (tgt (tc/host-alien-target))
-         (tg-ok (sh/file-p (input-of "tg-hdr"))))
+         (tg-ok (and (sh/file-p (input-of "tg-hdr")) (sh/file-p (input-of "kernels-hdr")))))
     (cond
       ((not tg-ok)
-       (progn (print-err "[FAIL] metal emu: msl_tg_rt.h missing") 1))
+       (progn (print-err "[FAIL] metal emu: msl_tg_rt.h or msl_kernels.h missing") 1))
       ((or (null d-cxx) (null d-cc))
        (progn (print "[SKIP] metal msl freshness: no C/C++ compiler found")
               (print "[SKIP] metal emu clang: clang++ not found")
@@ -317,12 +327,8 @@
                                        nil "AMPK_MSL_FTZ_ORACLE_PASSED" kpath dir "ftz_cl"))
                   (r5 (run-msl-harness "metal ftz oracle gcc" gxx gc (input-of "ftz") ftz-c ftz-o (list "-O2")
                                        nil "AMPK_MSL_FTZ_ORACLE_PASSED" kpath dir "ftz_gc"))
-                  (r6 (run-msl-harness "metal mxcsr smoke clang" clxx cl (input-of "mxcsr") mx-c mx-o
-                                       (append (list "-O2" "-frounding-math") fma-fl)
-                                       nil "AMPK_MSL_MXCSR_SMOKE_PASSED" kpath dir "mxcsr_cl"))
-                  (r7 (run-msl-harness "metal mxcsr smoke gcc" gxx gc (input-of "mxcsr") mx-c mx-o
-                                       (append (list "-O2" "-frounding-math") fma-fl)
-                                       nil "AMPK_MSL_MXCSR_SMOKE_PASSED" kpath dir "mxcsr_gc"))
+                  (r6 (run-mxcsr "metal mxcsr smoke clang" clxx cl mx-c mx-o kpath dir "mxcsr_cl"))
+                  (r7 (run-mxcsr "metal mxcsr smoke gcc" gxx gc mx-c mx-o kpath dir "mxcsr_gc"))
                   (fails (fx+ (fx+ (car r1) (fx+ (car r2) (car r3)))
                               (fx+ (fx+ (car r4) (car r5)) (fx+ (car r6) (car r7)))))
                   (skips (fx+ (fx+ (cdr r1) (fx+ (cdr r2) (cdr r3)))
@@ -334,3 +340,7 @@
                (t (print
                    "[PASS] metal emu: MSL freshness, strict emu, 36-config fl_ftz oracle, and HW MXCSR smoke passed")
                    0)))))))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (abi/layouts-ok-p "") (run-cli) 1))

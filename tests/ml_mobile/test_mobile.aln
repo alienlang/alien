@@ -13,6 +13,7 @@
 (import ml_mobile.packer_vision :as pv)
 (import ml_mobile.safetensors_stream :as st)
 (import ml_mobile.ref_numerics :as rn)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import san_probe :as san)
 (import sh :as sh)
@@ -758,7 +759,7 @@
              (progn (print-err (cat "[FAIL] mobile apple swift/host: " (cat (at cs 2) (cat (at rh 2) (cat (at rf 1) (at rd 1)))))) (cons 1 0))))))))
 
 ;; Entry point.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
   (let ((dir (sh/mktemp-dir "mlm-mobile"))
         (mk (sh/sys-which "make")))
     (cond
@@ -786,3 +787,7 @@
                      ((fx> skips 0)
                       (print (cat "[PASS-WITH-SKIPS] mobile: every executed check passed (" (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
                      (t (print "[PASS] mobile: all checks passed") 0)))))))))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (abi/layouts-ok-p (sh/dirname (input-of "mock-jni"))) (run-cli) 1))

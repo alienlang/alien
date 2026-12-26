@@ -121,27 +121,9 @@ static inline To as_type(From v) {
 }
 static inline FtzF32 fma(FtzF32 a, FtzF32 b, FtzF32 c) { return FtzF32::from_bits(ftz_rt::fl_fma(a.bits, b.bits, c.bits)); }
 static inline FtzF32 fma(FtzF32 a, FtzF32 b, float c) { return fma(a, b, FtzF32(c)); }
-MSL_DEFINE_COMMON_SHIM(FtzTg, FtzF32)
-#define device
-#define constant
-#define thread
-#define kernel
-#define float FtzF32
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-parameter"
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic ignored "-Wmisleading-indentation"
-#endif
-#ifndef MSL_FILE
-#error "define MSL_FILE"
-#endif
-#include MSL_FILE
-#pragma GCC diagnostic pop
-#undef float
-#undef device
-#undef constant
-#undef thread
-#undef kernel
+#define MSL_RT FtzTg
+#define MSL_SOFT_FLOAT FtzF32
+#include "msl/msl_kernels.h"
 } /* namespace msl_ftz_ns */
 
 extern "C" {

@@ -11,7 +11,7 @@
     logits-ptr metal-active-profile metal-open-stats-get metal-plan-eligible metal-init metal-close
     metal-qual-table metal-qual-table-valid set-env-hook set-max-buf-hook set-cmd-err-hook set-create-cb
     set-footprint-hook set-avail-hook set-cgroup-hook ledger-totals
-    wb-model-size wb-has-msl wb-is-darwin wb-sec-info wb-model-set wb-model-get
+    wb-model-size wb-sec-info wb-model-set wb-model-get
     leaf-str-op leaf-str-copy leaf-entry-valid leaf-lookup-op
     leaf-prefix-budget leaf-plan-gate leaf-init-check-bufs
     e3-fp-over e3-fill-stats e3-argmax-f32 e3-ftz-probe e3-c2-mul e3-prep-am
@@ -63,7 +63,6 @@
   (extern-c c-set-avail-hook "ampk_test_set_avail_hook" ((cb c-ptr) (ctx c-ptr)) -> void)
   (extern-c c-set-cgroup-hook "ampk_test_set_cgroup_hook" ((cb c-ptr) (ctx c-ptr)) -> void)
   (extern-c c-ledger-totals "ampk_test_ledger_totals" ((out-b c-ptr) (out-cg c-ptr)) -> void)
-  (extern-c c-wb-platform-flags "mh_wb_platform_flags" () -> i32)
   (extern-c c-leaf-str-op "ampk_mtl_str_op" ((a c-ptr) (al i64) (b c-ptr) (bl i64) (mode i64)) -> i64)
   (extern-c c-leaf-str-copy "ampk_mtl_str_copy" ((d c-ptr) (cap i64) (s c-ptr) (sl i64)) -> i64)
   (extern-c c-leaf-entry-valid "ampk_mtl_entry_valid" ((d c-ptr) (dl i64) (e c-ptr) (el i64) (m i64)) -> i64)
@@ -242,12 +241,8 @@
   (def metal-init ((m int) (qe int) (obj-c int) (e int)) -> i64 (!ffi) (c-mtl-init m qe obj-c e))
   ;; Release only the Metal context on a shallow ampk_model copy without freeing model-owned buffers.
   (def metal-close ((m int)) -> i64 (!ffi) (c-mtl-close m) 0)
-  ;; LP64 sizeof(ampk_model). metal_host_test.c pins it and every ampk_model offset used by the wb-* accessors.
+  ;; LP64 sizeof(ampk_model). mlm_abi_pins.aln pins it and every ampk_model offset used by the wb-* accessors.
   (def wb-model-size () -> i64 3792)
-  ;; Query whether MSL source is available for direct ampk_metal_init white-box checks.
-  (def wb-has-msl () -> i64 (!ffi) (fxand (c-wb-platform-flags) 1))
-  ;; Query compile-time Darwin host flag without heap allocation.
-  (def wb-is-darwin () -> bool (!ffi) (not (fx= (fxand (c-wb-platform-flags) 2) 0)))
   ;; Store section pointer p and byte size n through op and os; returns 1 iff p is non-null.
   (def- put-sec ((op int) (os int) (p int) (n int)) -> i64 (!ffi)
     (ffi-write-ptr op 0 p)
@@ -573,7 +568,7 @@
 
   ;; Write a qualifying 192-byte ampk_metal_test_env override with footprint allowance allow.
   (def write-override-env ((te int) (sp (vec int)) (allow int)) -> i64 (!ffi)
-    (let ((is-mac (wb-is-darwin)))
+    (let ((is-mac (fc/is-darwin-p)))
       (ffi-memset te 0 192)
       (ffi-write-i32 te 0 1)
       (ffi-write-ptr te 8 (sp-get sp 1))

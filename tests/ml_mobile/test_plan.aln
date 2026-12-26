@@ -15,6 +15,7 @@
 (import ml_mobile.ampk_format :as af)
 (import ml_mobile.ampk_plan_check :as pc)
 (import ml_mobile.ampk_plan_ops_check :as poc)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import mlm_fixture_lib :as fx)
 (import mlm_plan_cases :as pc3)
@@ -23,11 +24,10 @@
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "format-hosted" (list "tests/ml_mobile/harness/format_bridge.c" "tests/ml_mobile/harness/rt_format_harness.aln"))
+  (list (cons "format-hosted" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "format-nolibc" (list "tests/ml_mobile/harness/format_bridge.c" "tests/ml_mobile/harness/nolibc_start.c"
-                                    "tests/ml_mobile/harness/rt_format_harness.aln"))
+        (cons "format-nolibc" (list "tests/ml_mobile/harness/nolibc_start.c" "tests/ml_mobile/harness/rt_format_harness.aln"))
         (cons "format-wasm" (list "tests/ml_mobile/harness/format_bridge.c" "tests/ml_mobile/harness/harness_wasm.c"
                                   "tests/ml_mobile/harness/rt_format_wasm.aln"))
         (cons "view-oracle" (list "tests/ml_mobile/runtime/rt_view.aln"))
@@ -589,7 +589,7 @@
     (if (null rd) (error (cat "[FAIL] could not create a fresh per-invocation scratch dir under " base)) (car rd))))
 
 ;; Entry: --emit DIR writes the plan fixtures for tests/tooling/run_sanitizers_test.aln; otherwise run the full plan suite.
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+(def- run-cli () -> i64 (!io !exec !fs !fs-ro)
   (let* ((args (cdr (sys-argv)))
          (emit (and (pairp args) (equal (car args) "--emit")))
          (full (and (pairp args) (equal (car args) "--full")))
@@ -637,3 +637,7 @@
           ((not (fx= fails 0)) (print-err (cat "[FAIL] plan: " (cat (str fails) " check(s) failed"))) 1)
           ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] plan: " (cat (str skips) " skipped checks above are NOT verified"))) 0)
           (t (print "[PASS] plan: both checkers agree on every fixture, 0 skipped") 0))))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (if (abi/layouts-ok-p "") (run-cli) 1))

@@ -14,13 +14,13 @@
 (import ml_mobile.ref_layout :as rl)
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.tok_unicode :as tu)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import mlm_metal_gate :as mg)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness" (list "tests/ml_mobile/metal_host_test.c"))
-        (cons "rt-metal" (list "tests/ml_mobile/runtime/rt_metal_host.aln"))
+  (list (cons "rt-metal" (list "tests/ml_mobile/runtime/rt_metal_host.aln"))
         (cons "rt-metal-abi" (list "tests/ml_mobile/runtime/rt_metal_host_abi.aln"))
         (cons "gate-oracle" (list "tests/ml_mobile/runtime/rt_metal_gate.aln"))
         (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
@@ -271,7 +271,7 @@
          (pkg (af/pack-ampk-full (af/make-ampkspec "test-metal-f32l" meta tspecs plan mp "" nil))))
     (if (car pkg) (cdr pkg) (error (cat "failed to pack f32log: " (cdr pkg))))))
 
-;; Runtime C sources linked with rt_metal_host and the white-box bridge metal_host_test.c.
+;; Runtime C sources linked with rt_metal_host.
 (def- runtime-c-units () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
         "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
@@ -423,7 +423,6 @@
            (fenv-o (cat dir (cat "/fenv_" (cat tag ".o"))))
            (dp-o (cat dir (cat "/dp_" (cat tag ".o"))))
            (i8-o (cat dir (cat "/i8_" (cat tag ".o"))))
-           (wb-o (cat dir (cat "/wb_" (cat tag ".o"))))
            (ap-o (cat dir (cat "/ap_" (cat tag ".o"))))
            (mt-o (cat dir (cat "/mt_" (cat tag ".o"))))
            (ap-e3-o (cat dir "/metal_apple_e3_native.o"))
@@ -441,13 +440,10 @@
                  (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
                                                (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) "")
                  c2))
-           (cw (if (fx= (at c3 0) 0)
-                 (sh/exec-cmd (cons cc (append base (list "-c" (input-of "harness") "-o" wb-o))) "")
-                 c3))
-           (c4 (if (and is-mac (fx= (at cw 0) 0))
+           (c4 (if (and is-mac (fx= (at c3 0) 0))
                  (sh/exec-cmd (cons cc (append extra (list opt "-fno-objc-arc" "-fobjc-abi-version=2" "-Wall" "-Wextra" "-Werror"
                                                            "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-o))) "")
-                 cw))
+                 c3))
            (c5 (if (and is-mac (fx= (at c4 0) 0))
                  (sh/exec-cmd (cons cc (append extra (list opt "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
                                                            "-fobjc-abi-version=2" "-Iext/ml_mobile" "-Wall" "-Wextra" "-Werror"
@@ -457,7 +453,7 @@
            (ro (if (fx= (at c5 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c5 2)))))
            (shared (if (car ro)
                      (append (cdr ro)
-                             (append (append (tc/open-native-objs dir) (list ap-e3-o wb-o dp-o i8-o fenv-o)) mac-objs))
+                             (append (append (tc/open-native-objs dir) (list ap-e3-o dp-o i8-o fenv-o)) mac-objs))
                      nil))
            (l-al (if (car ro)
                    (sh/exec-cmd (cons cc (append extra (cons rt-obj (append shared (append (tc/host-link-libs) (list "-o" bin-al)))))) "")
@@ -540,7 +536,7 @@
       (progn (print-err (cat "[FAIL] metal host: open leaf ABI drift " (at r 2))) 1))))
 
 ;; Entry point: generate fixtures and run Clang, GCC, trapping UBSan and ASan+UBSan metal host tests.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
   (let ((p (parse-args (cdr (sys-argv)) "--fast" nil)))
     (if (not (at p 0))
       (progn (print-err "usage: test_metal_host.aln [--fast|--full] SCRATCH_DIR") 2)
@@ -611,3 +607,7 @@
           ((fx> skips 0)
            (print (cat "[PASS-WITH-SKIPS] metal host: all executed builds passed (" (cat (str skips) " skipped)"))) 0)
           (t (print "[PASS] metal host: clang, gcc, trapping ubsan, asan+ubsan and valgrind all passed") 0))))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (abi/layouts-ok-p "") (run-cli) 1))

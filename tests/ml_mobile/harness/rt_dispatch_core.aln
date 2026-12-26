@@ -27,7 +27,7 @@
                                         (qrs u32) (nrg u32) (ap c-ptr) (m u32) (nb u32) (out c-ptr)) -> void)
 
   ;; Read pointer slot idx from base ptr p. psz is sizeof(void *), 4 on Wasm32 and 8 on LP64; each entry point
-  ;; supplies it, and harness_io.h pins the ampk_tier layout for that width.
+  ;; supplies it, and mlm_abi_pins.aln pins the ampk_tier layout for that width.
   (def- read-ptr-at ((psz i64) (p int) (idx i64)) -> int !ffi
     (cond
       ((= p 0) 0)
@@ -38,7 +38,7 @@
   (def- x-set-ptr ((psz i64) (ap int) (idx i64) (p int)) -> i64 !ffi
     (if (fx= psz 4) (ffi-write-i32 ap (fx* idx 4) p) (ffi-write-ptr ap (fx* idx 8) p)) 0)
 
-  ;; Return independent canonical address of ampk_tier_scalar (not via ampk_find_tier; ABI pinned in harness_io.h).
+  ;; Return independent canonical address of ampk_tier_scalar (not via ampk_find_tier; ABI pinned in mlm_abi_pins.aln).
   (def- x-scalar () -> int !ffi (x-scalar-tier))
 
   ;; Return C name pointer of tier t (slot 0 of ampk_tier).

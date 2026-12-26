@@ -5,6 +5,7 @@
 
 (import rt_ffi_common :as fc)
 (import rt_mini_diff :as md)
+(import rt_ip_control :only (ip-fault))
 (import rt_speech_diff :as sdiff)
 
 ;; Public C API declarations mirrored from ext/ml_mobile/ampk.h.
@@ -37,7 +38,7 @@
 (extern-c c-grammar-accept "ampk_whisper_grammar_accept"
           ((wm c-ptr) (hist c-ptr) (cur-len u32) (add c-ptr) (n-add u32)) -> i32)
 
-;; Snapshot committed position, decoder and encoder state into three contiguous words (mlm_mini_env.h).
+;; Snapshot committed position, decoder and encoder state into three contiguous words (mlm_abi_pins.aln).
 (def- wb-state ((m int) (dst int)) -> i64 !ffi
   (if (= dst 0) 0
     (progn
@@ -46,13 +47,13 @@
       (ffi-write-i32 dst 8 (if (= m 0) -1 (ffi-read-i32 m 2472)))
       0)))
 
-;; Read AMPK_M_AUDIO_WINDOW (byte offset 92, pinned in speech_harness.c) from model META.
+;; Read AMPK_M_AUDIO_WINDOW (byte offset 92, pinned in mlm_abi_pins.aln) from model META.
 (def- wb-audio-window ((m int)) -> i64 (!ffi) (md/model-meta32 m 92))
 
-;; Read AMPK_M_VOCAB (byte offset 64, pinned in speech_harness.c) from model META.
+;; Read AMPK_M_VOCAB (byte offset 64, pinned in mlm_abi_pins.aln) from model META.
 (def- wb-vocab ((m int)) -> i64 (!ffi) (md/model-meta32 m 64))
 
-;; Read 9 Whisper special-token fields from m->wm (offsets pinned in speech_harness.c) into out-i32-9; returns 1 or 0.
+;; Read 9 Whisper special-token fields from m->wm (offsets pinned in mlm_abi_pins.aln) into out-i32-9; returns 1 or 0.
 (def- wb-meta-info ((m int) (out9 int)) -> i64 (!ffi)
   (let ((wm (if (= out9 0) 0 (sdiff/whisper-meta m))))
     (if (= wm 0)
@@ -101,7 +102,7 @@
     0)
   0)
 
-;; Verify out-of-range Whisper token ids are rejected by grammar step/state/accept (pinned AMPK_WPG_* in speech_harness.c).
+;; Verify out-of-range Whisper token ids are rejected by grammar step/state/accept (AMPK_WPG_* pinned in mlm_abi_pins.aln).
 (def- wb-grammar-oob ((m int)) -> i64 (!ffi)
   (let* ((wm (sdiff/whisper-meta m))
          (voc (if (= wm 0) 0 (ffi-read-u32 wm 4))))
@@ -134,21 +135,21 @@
 ;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
 (def- wb-ip-total ((ca int) (cm int) (ct int)) -> int (!ffi) (md/ip-total ca cm ct))
 
-;; AMPK_OK from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & speech_harness.c).
+;; AMPK_OK from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-ok () -> i64 0)
-;; AMPK_ERR_ARG from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & speech_harness.c).
+;; AMPK_ERR_ARG from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-err-arg () -> i64 1)
-;; AMPK_ERR_FORMAT from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & speech_harness.c).
+;; AMPK_ERR_FORMAT from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-err-format () -> i64 2)
-;; AMPK_ERR_MEMORY from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & speech_harness.c).
+;; AMPK_ERR_MEMORY from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-err-memory () -> i64 3)
-;; AMPK_ERR_UNSUPPORTED from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & speech_harness.c).
+;; AMPK_ERR_UNSUPPORTED from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-err-unsup () -> i64 4)
-;; AMPK_ERR_NONFINITE from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & speech_harness.c).
+;; AMPK_ERR_NONFINITE from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-err-nonfinite () -> i64 5)
-;; AMPK_WEIGHTS_COPY from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & speech_harness.c).
+;; AMPK_WEIGHTS_COPY from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-weights-copy () -> i64 0)
-;; AMPK_ENC_NONE from ext/ml_mobile/ampk_speech_abi.h (pinned in test_speech_host.aln & speech_harness.c).
+;; AMPK_ENC_NONE from ext/ml_mobile/ampk_speech_abi.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-enc-none () -> i64 0)
 
 ;; Hexadecimal digit character for nibble 0..15.
@@ -341,18 +342,10 @@
            (snapshot-whisper m vp h2)
            (hashes3-eq h1 h2)))))
 
-;; Positive interposer canary: when interpose is compiled in, 1 calloc + 1 free must be counted (>= 2).
-(def- check-ip-canary ((ca int) (cm int) (ct int)) -> bool (!ffi)
-  (if (fx= (wb-ip-enabled) 0)
-    t
-    (progn
-      (wb-ip-arm 1)
-      (let ((p (fc/xalloc 32)))
-        (fc/xfree p)
-        (wb-ip-arm 0)
-        (let* ((tot (wb-ip-total ca cm ct))
-               (a (ffi-read-u64 ca 0)))
-          (and (not (= p 0)) (>= tot 2) (>= a 2)))))))
+;; When the allocation wrappers are linked, every counter must see its control calls.
+(def- check-ip-canary () -> bool (!io !ffi)
+  (let ((fault (if (fx= (wb-ip-enabled) 0) "" (ip-fault))))
+    (if (equal fault "") t (progn (print-err (cat "[FAIL] interposer control failed: " fault)) nil))))
 
 ;; Run 4 greedy decodes into pre-poisoned dec[0..3] verifying each slot is overwritten with >= 0; returns AMPK_OK or error.
 (def- decode4-loop ((m int) (sp int) (dec int) (i i64) (err int)) -> i64 (!ffi)
@@ -390,7 +383,7 @@
 ;; Armed Whisper hot interval (encode + header prefill + 4 greedy decodes); returns (rc . hot-alloc-count).
 (def- whisper-hot-interval ((m int) (pcm int) (aw i64) (hdr int) (nh i64) (sp int) (dec int)
                             (ca int) (cm int) (ct int) (err int)) -> (pair i64 int) (!io !ffi)
-  (if (not (check-ip-canary ca cm ct))
+  (if (not (check-ip-canary))
     (cons -10 0)
     (progn
       (fill-i32-loop dec 0 4 -1)
@@ -938,7 +931,7 @@
               (if (not (fx= (c-audio-encode mb z512 512 err) (k-err-unsup)))
                 (progn (print-err "[FAIL] audio_encode on VAD did not return UNSUPPORTED") 1)
                 (let* ((ip-en (not (fx= (wb-ip-enabled) 0)))
-                       (can-ok (if chk-a (and ip-en (check-ip-canary ca cm ct)) t))
+                       (can-ok (if chk-a (and ip-en (check-ip-canary)) t))
                        (_arm (if (and chk-a can-ok) (wb-ip-arm 1) nil))
                        (b-ok (and can-ok
                                   (run-vad-stream mb pcm probp xxh o1 steps err)

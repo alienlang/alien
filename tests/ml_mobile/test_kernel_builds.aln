@@ -6,7 +6,7 @@
 ;;; - x86-64: no fused multiply-add even where the ISA offers it (-march=x86-64-v3).
 ;;; - wasm32: the freestanding units compile and link with wasm-ld, every kernel exported (the kernels suite
 ;;;   runs the vectors through the wasm32 build under node and bun).
-;;; - FP environment: tests/ml_mobile/fenv_test.c natively and on AArch64 under qemu-aarch64.
+;;; - FP environment: tests/ml_mobile/harness/rt_fenv_test.aln natively and on AArch64 under qemu-aarch64.
 ;;; - Dispatch: tests/ml_mobile/dispatch_test.c natively and under the qemu-aarch64 CPU models cortex-a53 (no
 ;;;   DotProd), cortex-a76 (DotProd, no I8MM) and max.
 ;;; - Footprint (Section 7.11): the landed units' stripped size on Linux AArch64 (an ld.lld shared library) and
@@ -17,6 +17,7 @@
 (import test_kernel_asm :as ka)
 (import test_fp_symbols :as fp)
 (import str :as s)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import mlm_wt :as wt)
 
@@ -48,8 +49,8 @@
 
 ;; Test files this suite executes by group (read by check-test-hygiene.aln and consumed via inputs-of).
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "fenv-hosted" (list "tests/ml_mobile/fenv_test.c"))
-        (cons "fenv-main" (list "tests/ml_mobile/fenv_test.c"))
+  (list (cons "fenv-hosted" (list "tests/ml_mobile/harness/fenv_hostile.c"))
+        (cons "fenv-main" (list "tests/ml_mobile/harness/fenv_hostile.c"))
         (cons "fenv-aln" (list "tests/ml_mobile/harness/rt_fenv_test.aln"))
         (cons "dispatch-main" (list "tests/ml_mobile/harness/dispatch_bridge.c"))
         (cons "dispatch-aln" (list "tests/ml_mobile/harness/rt_dispatch_test.aln"))
@@ -1911,7 +1912,7 @@
       (fx+ (fx+ (if a 0 1) (if b 0 1)) (missing-units (cdr files) audited built)))))
 
 ;; Entry: run every audit; 0 when nothing failed (skips are printed, never counted as passes).
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+(def- run-cli () -> i64 (!io !exec !fs !fs-ro)
   (let* ((args (cdr (sys-argv)))
          (full (and (pairp args) (equal (car args) "--full")))
          (rest (if (and (pairp args) (or (equal (car args) "--full") (equal (car args) "--fast"))) (cdr args) args))
@@ -1934,3 +1935,7 @@
                    (cat (str skips) " skipped checks above are NOT verified)")))
        0)
       (t (print "[PASS] kernel builds: ISA, FMA, wasm32, FP-environment and dispatch audits, 0 skipped") 0))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (if (abi/layouts-ok-p "") (run-cli) 1))

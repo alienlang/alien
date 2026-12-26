@@ -285,7 +285,7 @@
 
 ;; --vision mode: rt-image-embed of the 97 x 61 image A (seed 1) twice, large 4096x2800 & 4096x4096 RGB8
 ;; images with embedded 0x00 bytes (>64 MiB hex trigger), argument errors, UNSUPPORTED-first on a VAD package;
-;; prints vision_xa= (XXH64 of the embedding's binary32 words, vision_harness.c xa).
+;; prints vision_xa= (XXH64 of the embedding's binary32 words).
 (def- run-vision ((vpath str) (opath str)) -> i64 (!io !ffi)
   (let* ((img (det-rgb (fx* 3 (fx* 97 61)) 1 nil))
          (h (rt/rt-open vpath 0 0 2 268435456 t))

@@ -8,7 +8,9 @@
 (extern-c x-emu-probe "emu_probe_math" ((ctrl c-ptr) (in-u c-ptr) (out-u c-ptr) (pa c-ptr) (gx u32) (tx u32)) -> void)
 (extern-c x-emu-div "emu_f32_div" ((ua u32) (ub u32)) -> u32)
 (extern-c x-emu-sqrt "emu_f32_sqrt" ((ux u32)) -> u32)
-(extern-c x-emu-sqrt-exh "emu_sqrt_exhaustive" ((fail12 c-ptr)) -> u32)
+(extern-c x-emu-sqrt-entry "emu_sqrt_scan_entry" () -> c-ptr)
+(extern-c x-pthread-create "pthread_create" ((thr c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
+(extern-c x-pthread-join "pthread_join" ((thr u64) (ret c-ptr)) -> i32)
 (extern-c x-emu-op "emu_dispatch_op" ((kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
                                       (gx u32) (gy u32) (tx u32)) -> void)
 (extern-c x-emu-divs "emu_divergences" () -> u32)
@@ -167,14 +169,38 @@
      (chk-sqrt-range ou base (fx+ i 1)))
     (t 1)))
 
+;; Join worker i on, reporting its first mismatch: 0 when every worker compared its whole range, 1 on a mismatch, or 2
+;; when a join failed and a worker may still be running.
+(def- scan-join ((scans int) (i i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= i 8)
+    bad
+    (let* ((s (ffi-ptr-add scans (fx* i 56))) (rc (x-pthread-join (ffi-read-u64 s 48) 0))
+           (miss (not (fx= (ffi-read-u32 s 16) 0))))
+      (if (or miss (not (fx= rc 0)))
+        (print-err (cat "[FAIL] sqrt exhaustive worker " (str i) " join=" (str rc) " x=" (mc/hex32 (ffi-read-u32 s 24))
+                        " got=" (mc/hex32 (ffi-read-u32 s 32)) " want=" (mc/hex32 (ffi-read-u32 s 40))))
+        nil)
+      (scan-join scans (fx+ i 1) (cond ((not (fx= rc 0)) 2) ((and miss (fx= bad 0)) 1) (t bad))))))
+
+;; Start worker i on over its eighth of all 2^32 inputs, then join them. scans holds 8 records of
+;; {u64 lo, hi, failed, input, got, want; pthread_t}. A thread that cannot start fails the run at once with 2: the
+;; caller exits without waiting, so scans stays allocated for the workers already running.
+(def- scan-start ((scans int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 8)
+    (scan-join scans 0 0)
+    (let ((s (ffi-ptr-add scans (fx* i 56))))
+      (ffi-write-u64 s 0 (fx* i 536870912))
+      (ffi-write-u64 s 8 (fx* (fx+ i 1) 536870912))
+      (let ((rc (x-pthread-create (ffi-ptr-add s 48) 0 (x-emu-sqrt-entry) s)))
+        (if (fx= rc 0)
+          (scan-start scans (fx+ i 1))
+          (progn (print-err (cat "[FAIL] sqrt sweep worker " (str i) " did not start: " (str rc))) 2))))))
+
 ;; Verify 2^32 exhaustive (--full) or 2M fast (--fast) exact sqrt + SQRT_RANGE probe.
 (def- test-sqrt-exact ((full bool) (rng i64)) -> (pair i64 i64) (!io !ffi)
   (let* ((r1 (if full
-               (let* ((f12 (mc/c-calloc 12)) (rc (x-emu-sqrt-exh f12)))
-                 (if (not (fx= rc 0))
-                   (print-err (cat "[FAIL] sqrt exhaustive x=" (mc/hex32 (ffi-read-u32 f12 0))))
-                   nil)
-                 (mc/c-free f12)
+               (let* ((scans (mc/c-calloc 448)) (rc (scan-start scans 0)))
+                 (if (fx= rc 2) nil (mc/c-free scans))
                  (cons rc rng))
                (chk-sqrt-fast-2m 0 rng))))
     (if (not (fx= (car r1) 0)) r1

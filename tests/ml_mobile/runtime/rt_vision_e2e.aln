@@ -5,13 +5,14 @@
 
 (import rt_ffi_common :as fc)
 (import rt_mini_diff :as md)
+(import rt_ip_control :only (ip-fault))
 (import rt_vision_diff :as vdiff)
 
-;; C API declarations mirrored from ext/ml_mobile/ampk.h and shared mlm_mini_env.h.
+;; C API declarations mirrored from ext/ml_mobile/ampk.h and shared mlm_abi_pins.aln.
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
 (extern-c c-image-embed "ampk_image_embed" ((m c-ptr) (rgb c-ptr) (len u64) (w i32) (h i32) (stride i32) (out-e c-ptr) (out-d c-ptr) (err c-ptr)) -> i32)
 
-;; Read AMPK_M_IMAGE_SIZE (byte offset 96, pinned in vision_harness.c) from model META.
+;; Read AMPK_M_IMAGE_SIZE (byte offset 96, pinned in mlm_abi_pins.aln) from model META.
 (def- wb-vis-image-size ((m int)) -> i64 (!ffi) (md/model-meta32 m 96))
 
 ;; Verify all n binary32 words in EMBEDDING_OUT are bitwise +0.0 (0x00000000).
@@ -52,7 +53,7 @@
 ;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
 (def- wb-interpose-total ((ca int) (cm int) (ct int)) -> int (!ffi) (md/ip-total ca cm ct))
 
-;; Mirrored from ext/ml_mobile/ampk.h and ext/ml_mobile/ampk_vision_abi.h (pinned in test_vision.aln & vision_harness.c).
+;; Mirrored from ext/ml_mobile/ampk.h and ext/ml_mobile/ampk_vision_abi.h (pinned in test_vision.aln & mlm_abi_pins.aln).
 (def- k-ok () -> i64 0)
 (def- k-err-arg () -> i64 1)
 (def- k-err-unsup () -> i64 4)
@@ -273,18 +274,10 @@
                (check-null-outs m img buf-n w0 h0 str0 out-e out-d err emb0 snap dbytes)
                (check-arg-case 0 img buf-n w0 h0 str0 out-e out-d err emb0 snap dbytes)))))))
 
-;; Positive canary for alloc_interpose: when interposition is compiled in, 1 calloc + 1 free must be counted (>= 2).
-(def- check-interpose-canary ((ca int) (cm int) (ct int)) -> bool (!ffi)
-  (if (fx= (wb-interpose-enabled) 0)
-    t
-    (progn
-      (wb-interpose-arm 1)
-      (let ((p (fc/xalloc 32)))
-        (fc/xfree p)
-        (wb-interpose-arm 0)
-        (let* ((tot (wb-interpose-total ca cm ct))
-               (a (ffi-read-u64 ca 0)))
-          (and (not (= p 0)) (>= tot 2) (>= a 2)))))))
+;; When the allocation wrappers are linked, every counter must see its control calls.
+(def- check-interpose-canary () -> bool (!io !ffi)
+  (let ((fault (if (fx= (wb-interpose-enabled) 0) "" (ip-fault))))
+    (if (equal fault "") t (progn (print-err (cat "[FAIL] interposer control failed: " fault)) nil))))
 
 ;; Verify a non-vision package returns AMPK_ERR_UNSUPPORTED before checking arguments.
 (def- check-other-unsupported ((path str) (threads i64)) -> bool (!io !ffi)
@@ -346,7 +339,7 @@
             1
             (let* ((s (wb-vis-image-size m))
                    (ip-on (not (fx= (wb-interpose-enabled) 0)))
-                   (can-ok (check-interpose-canary ca cm ct))
+                   (can-ok (check-interpose-canary))
                    (s-ok (fx> s 0))
                    (_arm (wb-interpose-arm 1))
                    (rc1 (if s-ok (embed-set-loop m s 0 img eb1 0 meta1 out-e out-d err) (k-err-arg)))

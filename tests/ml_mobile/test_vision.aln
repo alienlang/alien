@@ -37,6 +37,7 @@
 (import ml_mobile.gguf_pack_io :as gp)
 (import ml_mobile.ggml_stream :as gm)
 (import ml_mobile.packer_speech :as ps)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
@@ -44,6 +45,7 @@
   (list (cons "harness" (list "tests/ml_mobile/runtime/vision_harness.c"))
         (cons "rt-vis" (list "tests/ml_mobile/runtime/rt_vision_e2e.aln"))
         (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+        (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "a64-bridge" (list "tests/ml_mobile/harness/mlm_a64_bridge.c"))
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_vision_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
@@ -568,12 +570,12 @@
 (def- bits-of ((xs (list f64)) (acc (list i64))) -> (list i64) (if (null xs) (reverse acc) (bits-of (cdr xs) (cons
     (rn/f32-bits (car xs)) acc))))
 
-;; 16-digit hex XXH64 of bytes (vision_harness.c ampk_xxh64).
+;; 16-digit hex XXH64 of bytes.
 (def- xxh-hex ((b str)) -> str
   (let* ((d (bytes-xxh64 b 0 (len b) 0)) (lo (mod d 4294967296)) (hi (mod (/ (- d lo) 4294967296) 4294967296)))
     (cat (vv/hexn hi 8 nil) (vv/hexn lo 8 nil))))
 
-;; 16-digit hex FNV-1a-style hash over u32 words (vision_harness.c fnv_bits): h = (h ^ w) * 1099511628211 mod 2^64,
+;; 16-digit hex FNV-1a-style hash over u32 words: h = (h ^ w) * 1099511628211 mod 2^64,
 ;; computed on 32-bit halves (the prime is 2^40 + 435).
 (def- fnv-hex ((ws (list i64))) -> str (fnv-loop ws 3421674724 2216829733))
 
@@ -668,7 +670,7 @@
 
 ;; Linux --wrap flags of the zero-allocation hot-interval interposer.
 (def- wrap-ld-flags () -> (list str)
-  (list "-DAMPK_HAVE_INTERPOSE" "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
+  (list "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
         "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap" "-Wl,--wrap=mprotect"
             "-Wl,--wrap=pthread_create"))
 
@@ -688,7 +690,9 @@
                (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
                    (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
                c1)))
-    (if (fx= (at c2 0) 0) (append (tc/open-native-objs dir) (list dp i8 fenv)) (progn (print-err (cat
+    (if (fx= (at c2 0) 0) (append (tc/open-native-objs dir)
+          (list dp i8 fenv (tc/counters-obj (input-of "counters") (tc/host-alien-target) dir)))
+      (progn (print-err (cat
         "[FAIL] vision build " (cat tag (cat ": " (at c2 2))))) nil))))
 
 ;; Check if line needle appears verbatim as a trimmed line in lines (cannot match comments).
@@ -799,9 +803,8 @@
          (aux (aux-objs cc opt extra dir tag))
          (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
          (defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))
-         (wb-defs (append defs (cons "-DAMPK_VISION_WB_BRIDGE" (if with-wrap (list "-DAMPK_HAVE_INTERPOSE") nil))))
          (c-w (if (null aux) (vec 1 "" "auxiliary objects")
-                (sh/exec-cmd (cons cc (append base (append wb-defs (list "-c" (input-of "harness") "-o" wb-o)))) "")))
+                (sh/exec-cmd (cons cc (append base (append defs (list "-c" (input-of "harness") "-o" wb-o)))) "")))
          (wsrc (if with-wrap (list (input-of "interpose")) nil))
          (lflags (append (if with-wrap (wrap-ld-flags) nil) (append (tc/host-link-libs) (list "-lm"))))
          (c-e (if (fx= (at c-w 0) 0)
@@ -848,8 +851,7 @@
               (vec 1 "" "compile failed")
               (sh/exec-cmd (cons arb (cons "rcs" (cons lib (append objs aux)))) "")))
          (cw (if (fx= (at a 0) 0)
-               (sh/exec-cmd (cons cc (append flags (list "-DAMPK_VISION_WB_BRIDGE" "-c" (input-of "harness") "-o"
-                   wb-o))) "")
+               (sh/exec-cmd (cons cc (append flags (list "-c" (input-of "harness") "-o" wb-o))) "")
                a))
          (l (if (fx= (at cw 0) 0)
               (sh/exec-cmd (cons cc (append flags (cons rt-obj (cons wb-o (cons lib (append (tc/host-link-libs) (list
@@ -1876,7 +1878,7 @@
                                  dir (at-s cs 1)))))))))))))))))
 
 ;; Entry point (supports --emit DIR for tests/tooling/run_sanitizers_test.aln, --fast DIR, --full DIR).
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (emit-only (and (pairp args) (equal (car args) "--emit")))
          (full (and (pairp args) (equal (car args) "--full")))
@@ -1903,3 +1905,7 @@
              (t (print
                  "[PASS] vision: all reader, packer, differential, E2E, AArch64, Wasm and FFI checks passed, 0 skipped")
                  0)))))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (abi/layouts-ok-p "") (run-cli) 1))

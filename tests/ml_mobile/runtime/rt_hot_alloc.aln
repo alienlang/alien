@@ -2,13 +2,11 @@
 ;;; --hot-alloc mode (GNU ld --wrap interposition canary, exact COPY/MAP open-time owned_bytes and
 ;;; PROT_READ file-mapping bounds, and 0-alloc / 0-map / 0-thread-create 4-thread hot interval).
 ;;; Compiled natively with --strict-types --caps ffi,io,fs on Linux and linked against
-;;; ext/ml_mobile/*.o + tests/ml_mobile/runtime/alloc_interpose.c (-DAMPK_HAVE_INTERPOSE + -Wl,--wrap=...)
+;;; ext/ml_mobile/*.o + tests/ml_mobile/runtime/alloc_interpose.c (-Wl,--wrap=...)
 ;;; by test_runtime.aln.
 
 (import rt_ffi_common :as fc)
-
-;; Keep c-malloc here strictly for the interposer canary (paired with fc/xfree).
-(extern-c c-malloc "malloc" ((sz u64)) -> c-ptr)
+(import rt_ip_control :only (ip-fault))
 
 (extern-c c-budget "ampk_budget" ((rd c-ptr) (opts c-ptr) (bi c-ptr) (err c-ptr)) -> i32)
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
@@ -49,16 +47,6 @@
         (fc/xfree sc)
         (fc/xfree raw)
         ok))))
-
-;; Verify the --wrap interposer catches a live malloc(32)+free() pair while armed; returns observed alloc count.
-(def- run-interposer-canary ((ca int) (cm int) (ct int)) -> int (!ffi)
-  (c-ip-arm 1)
-  (let ((p (c-malloc 32)))
-    (if (not (= p 0)) (ffi-write-u8 p 0 1) 0)
-    (fc/xfree p)
-    (c-ip-arm 0)
-    (c-ip-total ca cm ct)
-    (ffi-read-u64 ca 0)))
 
 ;; Open pkg in MAP mode (2 threads) under open-time interposition and verify exact slab/owned/PROT_READ/thread bounds.
 (def- check-map-open-bounds ((pkg str) (opts int) (bi-map int) (out-m int) (err int) (o-peak int) (o-anon int)
@@ -144,10 +132,10 @@
          (rc
            (if (not ok-alloc)
              (progn (print-err "[FAIL] hot-alloc OOM") 1)
-             (let ((canary (run-interposer-canary ev-a ev-m ev-t)))
+             (let ((fault (ip-fault)))
                (cond
-                 ((< canary 2)
-                  (progn (print-err (cat "[FAIL] interposer canary failed (observed " (cat (str canary) " allocs)"))) 1))
+                 ((not (equal fault ""))
+                  (progn (print-err (cat "[FAIL] interposer control failed: " fault)) 1))
                  ((not (budget-for-mode pkg 0 4 bi-copy err))
                   (progn (print-err "[FAIL] hot-alloc COPY budget failed") 1))
                  (t
@@ -210,8 +198,7 @@
                                       (progn
                                         (print (cat "[PASS] hot-interval zero-alloc: exact COPY+MAP owned_bytes ("
                                                     (cat (str copy-own) (cat "/" (cat (str (cdr mr))
-                                                    (cat ") + 0 alloc, 0 map, 0 thread-create across 4-thread prefill/decode/sample/reset (canary caught "
-                                                    (cat (str canary) ")")))))))
+                                                    ") + 0 alloc, 0 map, 0 thread-create across 4-thread prefill/decode/sample/reset (each counter's control passed)")))))
                                         0))))))))))))))))))
     (fc/xfree o-stk)
     (fc/xfree o-thr)

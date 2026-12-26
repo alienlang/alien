@@ -1,30 +1,45 @@
 ;;; The two raw observations and the executor's private saved environment must not alias.
 (module rt_fenv_bracket
-  (export bytes enter leave reset set-mode)
-  (extern-c raw-set "hx_set_mode" ((mode u64)) -> void)
-  (extern-c raw-hostile "hx_set_hostile" () -> void)
-  (extern-c raw-reset "hx_reset" () -> void)
+  (export arch contract observe bytes enter leave reset set-env set-mode)
+  (extern-c raw-arch "hx_arch" () -> i32)
+  (extern-c raw-set "hx_fenv_set" ((control u64) (status u64)) -> void)
   (extern-c raw-read "ampk_fenv_read" ((control c-ptr) (status c-ptr)) -> void)
   (extern-c raw-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
   (extern-c raw-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
 
-  ;; Two register pairs, followed by ampk_fenv_saved (pinned in fenv_hostile.h).
+  ;; 0 on x86-64, 1 on AArch64 and 2 on Wasm, which has no caller registers.
+  (def arch () -> i64 !ffi (raw-arch))
+
+  ;; The control value inside the bracket: MXCSR 0x1f80 (every exception masked), or FPCR 0.
+  (def contract () -> i64 !ffi (if (fx= (arch) 0) 8064 0))
+
+  ;; Two register pairs, followed by ampk_fenv_saved (pinned in mlm_abi_pins.aln).
   (def bytes () -> i64 48)
 
+  ;; Write the caller's control and status registers. Only integer code may run before the next bracket or reset.
+  (def set-env ((control int) (status int)) -> i64 !ffi (raw-set control status) 0)
+
+  ;; Store the live control and status registers at buf + off and buf + off + 8.
+  (def observe ((buf int) (off i64)) -> i64 !ffi
+    (raw-read (ffi-ptr-add buf off) (ffi-ptr-add buf (fx+ off 8))) 0)
+
   ;; Unbracketed hostile probes start with clear status.
-  (def set-mode ((mode int)) -> i64 !ffi (raw-set mode) 0)
+  (def set-mode ((mode int)) -> i64 !ffi (set-env mode 0))
 
-  ;; MXCSR defaults to 0x1f80, FPCR/FPSR to zero. Wasm has no caller registers.
-  (def reset () -> i64 !ffi (raw-reset) 0)
+  ;; Back to the kernel contract with clear status.
+  (def reset () -> i64 !ffi (set-env (contract) 0))
 
-  ;; Set the same sticky flags and rounding modes used by the independent fenv test.
+  ;; Hostile x86-64: round toward zero, FTZ and DAZ with sticky OE, UE and PE. Hostile AArch64: FZ, round toward zero,
+  ;; DN and AHP with sticky IXC, UFC, IDC and QC. rt_fenv_test.aln uses the same values.
   (def enter ((hostile bool) (buf int)) -> i64 !ffi
-    (if hostile (raw-hostile) nil)
-    (raw-read buf (ffi-ptr-add buf 8))
+    (if hostile
+      (let ((a (arch))) (set-env (case a ((0) 65528) ((1) 130023424) (else 0)) (if (fx= a 1) 134217880 0)))
+      nil)
+    (observe buf 0)
     (raw-enter (ffi-ptr-add buf 32)) 0)
 
   ;; Observe the restored environment before resetting to the kernel contract.
   (def leave ((buf int)) -> i64 !ffi
     (raw-leave (ffi-ptr-add buf 32))
-    (raw-read (ffi-ptr-add buf 16) (ffi-ptr-add buf 24))
+    (observe buf 16)
     (reset)))

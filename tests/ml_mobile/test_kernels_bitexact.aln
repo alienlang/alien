@@ -13,6 +13,7 @@
 (import ml_mobile.ref_speech :as rs)
 (import ml_mobile.ref_layout :as rl)
 (import kernels_pack :as kp)
+(import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 
 ;; One xorshift32 step on a 32-bit state.
@@ -1108,11 +1109,13 @@
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness-hosted" (list "tests/ml_mobile/harness/kernels_bridge.c"))
+  (list (cons "harness-hosted" (list "tests/ml_mobile/harness/kernels_bridge.c" "tests/ml_mobile/harness/fenv_hostile.c"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "harness-nolibc" (list "tests/ml_mobile/harness/kernels_bridge.c" "tests/ml_mobile/harness/nolibc_start.c"))
-        (cons "harness-wasm" (list "tests/ml_mobile/harness/kernels_bridge.c" "tests/ml_mobile/harness/harness_wasm.c"))
+        (cons "harness-nolibc" (list "tests/ml_mobile/harness/kernels_bridge.c" "tests/ml_mobile/harness/fenv_hostile.c"
+                                     "tests/ml_mobile/harness/nolibc_start.c"))
+        (cons "harness-wasm" (list "tests/ml_mobile/harness/kernels_bridge.c" "tests/ml_mobile/harness/fenv_hostile.c"
+                                   "tests/ml_mobile/harness/harness_wasm.c"))
         (cons "harness-aln" (list "tests/ml_mobile/harness/rt_kernels_harness.aln"))
         (cons "harness-wasm-aln" (list "tests/ml_mobile/harness/rt_kernels_wasm.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))))
@@ -1422,7 +1425,7 @@
                      " --export=hx_stack_low"
                      " --export=ampk_find_tier"
                      " --export=ampk_fenv_enter --export=ampk_fenv_leave --export=ampk_fenv_read"
-                     " --export=hx_set_hostile --export=hx_reset --export=hx_set_mode --export=hx_ptr_width"
+                     " --export=hx_arch --export=hx_fenv_set --export=hx_ptr_width"
                      " --export=hx_quant --export=hx_dot_qa --export=hx_dot_f32 --export=kh_scalar_op"
                      " --export=hx_dot_l3 --export=hx_dot_l1 --export=hx_dot_mt"
                      " --export=kh_dot_f16 --export=kh_sum_op --export=kh_arsc --export=kh_rope"
@@ -1638,7 +1641,7 @@
 ;; Write the vectors, check the reference's independent expectations, then run every build.
 ;; With `--emit-dq8 PATH`, writes only the canonical DQ8 subset and exits (shared with Wave 7); with
 ;; `--valgrind VG DIR`, runs only the Memcheck tier.
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+(def- run-cli () -> i64 (!io !exec !fs !fs-ro !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((and (pairp args) (equal (car args) "--emit-dq8") (pairp (cdr args)))
@@ -1689,3 +1692,7 @@
                        (cat (str (tc/skips-of fails)) " skipped checks above are NOT verified)")))
            0)
           (t (print "[PASS] bit-exact kernels: every build matches the Alien reference, 0 skipped") 0)))))))
+
+;; Refuse to run with a harness literal that differs from the headers.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (if (abi/layouts-ok-p "") (run-cli) 1))

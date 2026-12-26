@@ -11,7 +11,7 @@
 (extern-c x-gemv-nc "alien_q8_0_gemv_nocopy" ((w c-ptr) (a c-ptr) (m i64) (nb i64) (out c-ptr)) -> i64)
 (extern-c x-bench-res-d "alien_q8_0_bench_resident"
           ((w c-ptr) (a c-ptr) (m i64) (nb i64) (iters i64) (mode i64)) -> f64)
-(extern-c x-arch-flags "w7b_arch_flags" () -> i32)
+(extern-c x-is-nolibc "w7b_is_nolibc" () -> i32)
 (extern-c x-dot1 "w7b_dot_one" ((kind i32) (t c-ptr) (w c-ptr) (a c-ptr) (nb i64)) -> u32)
 (import rt_fenv_bracket :as fe)
 (extern-c x-bench-loop "w7b_bench_loop" ((kind i32) (t c-ptr) (w c-ptr) (a c-ptr) (m u64) (nb u64)
@@ -21,13 +21,9 @@
 (def- x-init () -> i64 !ffi (x-lib-ctrl 0))
 ;; Shut down the linked Wave 7 Alien --lib kernel library.
 (def- x-shut () -> i64 !ffi (x-lib-ctrl 1))
-;; Return 1 when running under freestanding zero-libc AArch64, else 0.
-(def- x-is-nolibc () -> i64 !ffi (if (not (fx= (fxand (x-arch-flags) 4) 0)) 1 0))
-;; Return target architecture kind encoded in low 2 bits of w7b_arch_flags.
-(def- x-arch-kind () -> i64 !ffi (fxand (x-arch-flags) 3))
-;; Return C string pointer for ampk_tier.name (LP64 offset 0, pinned in harness_io.h).
+;; Return C string pointer for ampk_tier.name (LP64 offset 0, pinned in mlm_abi_pins.aln).
 (def- x-tier-name ((tr int)) -> int !ffi (if (= tr 0) 0 (ffi-read-ptr tr 0)))
-;; Return 1 when ampk_tier.dot_q8_0 (LP64 offset 24, pinned in harness_io.h) is non-NULL.
+;; Return 1 when ampk_tier.dot_q8_0 (LP64 offset 24, pinned in mlm_abi_pins.aln) is non-NULL.
 (def- x-tier-has-dot ((tr int)) -> i64 !ffi (if (and (not (= tr 0)) (not (= (ffi-read-ptr tr 24) 0))) 1 0))
 ;; Copy n bytes via ffi-memcpy (no-op when n <= 0).
 (def- x-copy ((dst int) (src int) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memcpy dst src n) nil) 0)
@@ -550,7 +546,7 @@
          (checks0 (PackSt-checks st)))
     (if (or (not (W7Cli-hostile cli)) (not (fx= fails0 0)))
       (cons fails0 checks0)
-      (let* ((arch (x-arch-kind))
+      (let* ((arch (fe/arch))
              (modes (cond
                       ((fx= arch 0) (list 24448 16256 32640 40896 57280 65472))
                       ((fx= arch 1) (list 4194304 8388608 12582912 16777216 62914560))

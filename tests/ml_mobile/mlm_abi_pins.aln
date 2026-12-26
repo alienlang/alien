@@ -1,0 +1,246 @@
+;;; tests/ml_mobile/mlm_abi_pins.aln -- The C constants and struct layouts that the ml_mobile harnesses under
+;;; tests/ml_mobile/ spell as literals, one table for every host. Rows are data; render-row alone knows C and C++.
+;;; mlm_abi_check.aln compiles them against the ext/ml_mobile headers. A constants row is "NAME value ..." and a struct
+;;; row is (type . "size field offset width ..."). harness/format_bridge.c pins its own staging arena.
+
+(module mlm_abi_pins
+  (import str :as s)
+  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count)
+
+  ;; One compiled probe. target is "host", "a64" or "wasm32" and lang "c" or "c++". Two headers define the status codes
+  ;; and the first one included wins, so order names it: "ampk.h" states every row, "ampk_numerics.h" the status rows.
+  ;; jni adds the rows that need jni.h.
+  (struct Probe (target str) (lang str) (order str) (jni bool))
+
+  ;; A constant's value; a type's size; a field's offset and width; upper bounds on a type's size and alignment; a
+  ;; nonzero constant; the byte order; the width of uintptr_t; and a section's largest size, its header plus
+  ;; (entry bytes . entry count constant) for each table.
+  (data Row
+    (Const (name str) (value i64))
+    (Size (ty str) (bytes i64))
+    (Field (ty str) (path str) (off i64) (width i64))
+    (MaxSize (ty str) (bytes i64))
+    (MaxAlign (ty str) (bytes i64))
+    (Nonzero (name str))
+    (LittleEndian)
+    (PointerBits (bits i64))
+    (Capacity (bytes i64) (header i64) (tables (list (pair i64 str)))))
+
+  ;; Status codes, defined by both ampk.h and ampk_numerics.h.
+  (def- status-consts () -> (list str)
+    (list "AMPK_OK 0 AMPK_ERR_ARG 1 AMPK_ERR_FORMAT 2 AMPK_ERR_MEMORY 3 AMPK_ERR_UNSUPPORTED 4 AMPK_ERR_NONFINITE 5"
+          "AMPK_ERR_RANGE 6"))
+
+  ;; Kernel block sizes and PLAN geometry.
+  (def- format-consts () -> (list str)
+    (list "AMPK_A8_32_BYTES 36 AMPK_A8_256_BYTES 276 AMPK_Q8_0_BYTES 34 AMPK_Q4_0_BYTES 18"
+          "AMPK_Q4_K_BYTES 144 AMPK_Q4_K_HDR_BYTES 16 AMPK_Q4_K_Q_BYTES 128 AMPK_Q6_K_BYTES 210"
+          "AMPK_Q6_K_HDR_BYTES 18 AMPK_Q6_K_Q_BYTES 192 AMPK_DT_F32 0 AMPK_DT_F16 1 AMPK_DT_Q4_0 2 AMPK_DT_Q8_0 8"
+          "AMPK_PREFIX_BYTES 1152 AMPK_META_OFFSET 640 AMPK_META_PREFIX_BYTES 512 AMPK_TENSORS_HEADER 16"
+          "AMPK_TENSOR_ENTRY 64 AMPK_SPAN_ENTRY 16 AMPK_PLAN_HEADER 16 AMPK_PROGRAM_ENTRY 16 AMPK_VIEW_ENTRY 32"
+          "AMPK_OP_ENTRY 64 AMPK_MEMPLAN_HEADER 16 AMPK_BUFFER_ENTRY 32 AMPK_OP_SLOTS 6 AMPK_OP_MAX 34"
+          "AMPK_P_PROGRAMS 0 AMPK_P_OPS 4 AMPK_P_VIEWS 8 AMPK_B_OFFSET 8 AMPK_B_SIZE 16 AMPK_V_TARGET 0 AMPK_V_MODE 4"
+          "AMPK_V_OFFSET 8 AMPK_V_STRIDE 16 AMPK_V_ROW_BYTES 20 AMPK_V_ROWS 24 AMPK_O_OPCODE 0 AMPK_O_FLAGS 2"
+          "AMPK_O_OPERANDS 4 AMPK_O_VIEWS 8 AMPK_O_INTS 32 AMPK_O_F32 56 AMPK_VIEW_TENSOR 2147483648 AMPK_ROWS_CONST 0"
+          "AMPK_ROWS_ONE 2 AMPK_SEC_META 1 AMPK_SEC_TENSORS 2 AMPK_SEC_WEIGHTS 3 AMPK_SEC_PLAN 4 AMPK_SEC_MEMPLAN 5"
+          "AMPK_SEC_TOKENIZER 6"))
+
+  ;; META offsets, model kinds, roles, opcodes and limits of the runtime.
+  (def- runtime-consts () -> (list str)
+    (list "AMPK_M_MODEL_KIND 0 AMPK_M_ARCH 4 AMPK_M_BUFFER_COUNT 16 AMPK_M_PROGRAM_COUNT 24 AMPK_M_VIEW_COUNT 32"
+          "AMPK_M_EMBED 44 AMPK_M_HEADS 52 AMPK_M_KV_HEADS 56 AMPK_M_HEAD_DIM 60 AMPK_M_VOCAB 64 AMPK_M_KV_FORMAT 76"
+          "AMPK_M_T_SRC 88 AMPK_M_AUDIO_WINDOW 92 AMPK_M_IMAGE_SIZE 96 AMPK_M_EMBEDDING_OUT 100 AMPK_M_MEL_BINS 148"
+          "AMPK_M_FFT_BINS 152 AMPK_M_PATCH_SIZE 156 AMPK_M_MERGES 164 AMPK_M_SPECIAL_BYTES 168 AMPK_KIND_TEXT 1"
+          "AMPK_KIND_WHISPER 2 AMPK_KIND_VAD 3 AMPK_KIND_VISION 4 AMPK_ARCH_LLAMA 1 AMPK_ARCH_QWEN2 2"
+          "AMPK_ARCH_SMOLLM2 4 AMPK_ARCH_WHISPER 5 AMPK_ARCH_SIGLIP 7 AMPK_ARCH_CLIP 8 AMPK_POOL_PROBE 2"
+          "AMPK_ROLE_LOGITS_OUT 4 AMPK_ROLE_EMBEDDING_OUT 5 AMPK_ROLE_TOKEN_HISTORY 7 AMPK_ROLE_ENCODER_KV 8"
+          "AMPK_ROLE_VAD_STATE 9 AMPK_ROLE_TOKENIZER_SCRATCH 12 AMPK_ROLE_LOGIT_MASK 13 AMPK_ROLE_MAX 13"
+          "AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_MIN_WORKER_STACK 65536 AMPK_WEIGHTS_COPY 0 AMPK_ENC_NONE 0"
+          "AMPK_WHISPER_MAX_LANGS 128 AMPK_WPG_IN_PREV 1 AMPK_WPG_HDR_DONE 4 AMPK_WPG_SAMPLED 5"
+          "AMPK_VIS_MAX_EDGE 4096 AMPK_VIS_MAX_STRIDE 1048576 AMPK_OP_EMBED 1 AMPK_OP_LAYERNORM 3 AMPK_OP_GELU 11"
+          "AMPK_OP_RELU 12 AMPK_OP_SIGMOID 13 AMPK_OP_COPY 14 AMPK_OP_CONCAT 15 AMPK_OP_REFLECT_PAD 16 AMPK_OP_ATTN 20"
+          "AMPK_OP_LOGIT_RULES 22 AMPK_OP_STFT_POWER 23 AMPK_OP_MEL_LOG 24 AMPK_OP_CONV1D 25 AMPK_OP_MAGNITUDE 26"
+          "AMPK_OP_CROSS_KV 27 AMPK_OP_LSTM 29 AMPK_OP_IMAGE_NORM 30 AMPK_OP_PATCH_EMBED 31 AMPK_OP_CLS_PREPEND 32"
+          "AMPK_OP_POOL 33 AMPK_OP_L2_NORM 34 AMPK_OPF_QUANT_A8_32 1 AMPK_OPF_BIAS 4 AMPK_OPF_CONV_PAD1 16"
+          "AMPK_OPF_PAD_ZERO_R 16 AMPK_MTL_MAX_REDUCTION 1048576 AMPK_MTL_MAX_HEAD_DIM 256"
+          "AMPK_MTL_REJ_UNSUPPORTED_OP 8 AMPK_MTL_REJ_REDUCTION_LEN 10"))
+
+  ;; Layouts with no pointer or size_t, equal on every target.
+  (def- fixed-structs () -> (list (pair str str))
+    (list (cons "ampk_diag" "16 check 0 4 where 8 8") (cons "ampk_section" "32 offset 8 8 size 16 8")
+          (cons "ampk_fenv_saved" "16 control 0 8 status 8 8")
+          (cons "ampk_trie_node" "16 first_child 0 4 child_count 4 4 token_id 8 4 edge_byte 12 1 tok_flags 13 1")
+          (cons "ampk_sampling"
+                "48 temperature 0 8 top_k 8 4 top_p 16 8 min_p 24 8 repetition_penalty 32 8 seed 40 8")
+          (cons "ampk_whisper_meta"
+                (cat "1096 valid 0 4 vocab 4 4 multilingual 8 4 eot 12 4 sot 16 4 prev 20 4 nots 24 4 blank 28 4 "
+                     "first_ts 32 4 transcribe 36 4 translate 40 4 suppress_blank 52 4 suppress_nst 56 4 "
+                     "max_init_ts_ticks 60 4 lang_count 64 4 langs 72 512 langs[0] 72 4"))
+          (cons "ampk_mtl_op_args"
+                (cat "144 status_off 0 8 in0_off 8 8 in1_off 16 8 out_off 24 8 wq_off 32 8 ws_off 40 8 aux_off 48 8 "
+                     "kv_base_off 56 8 kv_side_stride 64 8 kv_head_stride 72 8 in0_stride 80 4 in1_stride 84 4 "
+                     "out_stride 88 4 op 92 4 flags 96 4 n_rows 100 4 pos 104 4 dim0 108 4 dim1 112 4 dim2 116 4 "
+                     "dt 120 4 layout 124 4 kv_row_bytes 128 4 f0 132 4"))))
+
+  ;; Runtime layouts of the 64-bit hosts.
+  (def- lp64-structs () -> (list (pair str str))
+    (list (cons "void *" "8") (cons "size_t" "8") (cons "int" "4") (cons "ampk_par_task_fn" "8")
+          (cons "ampk_err" "16 code 0 4 message 8 8")
+          (cons "ampk_reader" "32 read_at 0 8 read_seq 8 8 size 16 8 ctx 24 8")
+          (cons "ampk_open_opts"
+                (cat "64 weights 0 4 threads 8 4 backend 12 4 memory_ceiling 16 8 disable_avail_check 32 4 "
+                     "metal_profile_policy 56 4"))
+          (cons "ampk_budget_info"
+                (cat "88 total_bytes 0 8 owned_bytes 8 8 measured_bytes 16 8 cgroup_bytes 24 8 margin_bytes 32 8 "
+                     "mapped_weights_bytes 56 8"))
+          (cons "ampk_prefix_info" "576 sec 16 512 idx 528 28 idx[0] 528 4")
+          (cons "ampk_layout"
+                (cat "296 r1_off 24 8 r2_off 40 8 r3_off 56 8 r3_size 64 8 r4_off 72 8 r5_off 88 8 slab_size 104 8 "
+                     "per_thread_scratch 112 8 meta_off 216 8 tensors_off 224 8 plan_off 232 8 memplan_off 240 8 "
+                     "tok_off 248 8 eff_ctx 288 4"))
+          (cons "ampk_model"
+                (cat "3792 state 0 4 committed_pos 4 4 eff_ctx 8 4 eff_threads 12 4 has_tok 24 4 slab_base 32 8 "
+                     "slab_size 40 8 weights_base 48 8 weights_size 56 8 pi 104 576 pi.sec 120 512 "
+                     "pi.sec[0].offset 128 8 pi.sec[0].size 136 8 pi.idx[2] 640 4 "
+                     "pi.idx[4] 648 4 pi.meta 672 8 lay 680 296 lay.r5_off 768 8 "
+                     "lay.per_thread_scratch 792 8 tok 976 1136 tok.family 992 4 tok.trie 1056 8 tok.trie_nodes 1064 4 "
+                     "tok.has_user_defined 1068 4 tok.vocab_idx 1072 8 tok.byte_tok 1084 1024 meta_sec 2112 8 "
+                     "tensors_sec 2120 8 plan_sec 2128 8 memplan_sec 2136 8 r2_static 2144 8 r3_kv 2152 8 "
+                     "r4_scratch 2160 8 role_ptr 2176 112 role_ptr[0] 2176 8 role_ptr[12] 2272 8 role_size 2288 112 "
+                     "role_size[0] 2288 8 role_size[12] 2384 8 tier 2400 8 audio_first_op 2448 4 "
+                     "audio_op_count 2452 4 vad_first_op 2456 4 vad_op_count 2460 4 image_first_op 2464 4 "
+                     "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 metal_stats.fallback_reason 3680 4"))))
+
+  ;; Metal qualification, plan-demand and test-override layouts of the 64-bit hosts.
+  (def- metal-structs () -> (list (pair str str))
+    (list (cons "ampk_metal_ftz_params" "8 input_daz 0 1 tininess_rule 1 1 compare_daz 2 1 daz_sign 3 1 ftz_sign 4 1")
+          (cons "ampk_metal_envelope"
+                (cat "48 max_P 0 4 max_dispatches 4 4 max_bindings_per_cmd 8 4 max_grid_x 12 4 max_scratch_bytes 16 8 "
+                     "max_spans 24 4 max_wrapped_bytes 32 8 max_pipelines 40 4 max_vocab 44 4"))
+          (cons "ampk_metal_plan_demand"
+                (cat "48 P 0 4 dispatches 4 4 bindings_per_cmd 8 4 max_grid_x 12 4 scratch_bytes 16 8 spans 24 4 "
+                     "wrapped_bytes 32 8 pipelines 40 4 vocab 44 4"))
+          (cons "ampk_metal_qual_entry"
+                (cat "120 device_model_prefix 0 8 gpu_family 8 8 os_build 16 8 msl_hash 24 8 compile_opts_tag 32 8 "
+                     "allowance_bytes 40 8 profile 48 4 highest_apple_gpu_family 52 4 mtl_device_name 56 8 ftz 64 8 "
+                     "env 72 48"))
+          (cons "ampk_metal_open_stats"
+                "104 active 0 4 profile 4 4 fallback_reason 8 4 object_created 12 4 residual_bytes 16 8")
+          (cons "ampk_metal_test_env"
+                (cat "192 active 0 4 device_model 8 8 os_build 16 8 is_ios_on_mac 24 4 has_override_entry 28 4 "
+                     "has_live_device_mock 36 4 live_gpu_family 40 4 live_device_name 48 8 override_entry 56 120 "
+                     "custom_table 176 8 custom_table_count 184 8"))))
+
+  ;; The runtime layouts that differ on Wasm32.
+  (def- ilp32-structs () -> (list (pair str str))
+    (list (cons "void *" "4") (cons "size_t" "4") (cons "ampk_err" "8 code 0 4 message 4 4")
+          (cons "ampk_prefix_info" "576")
+          (cons "ampk_model"
+                (cat "3656 has_tok 24 4 pi 104 576 pi.meta 672 4 tok 976 1128 tok.family 992 4 tok.trie 1056 4 "
+                     "tok.trie_nodes 1060 4 tok.has_user_defined 1064 4 tok.vocab_idx 1068 4 tok.byte_tok 1076 1024 "
+                     "role_ptr[12] 2184 4 role_size[12] 2288 8"))))
+
+  ;; The slots of the ampk_tier table in order; each is one pointer.
+  (def- tier-slots () -> str
+    (cat "name quant_a8_32 quant_a8_256 dot_q8_0 dot_q8_0_4r dot_q4_0 dot_q8_0_l1 dot_q8_0_l1_mt dot_q4_0_l1 "
+         "dot_q4_0_l1_mt dot_q8_0_l2 dot_q8_0_l2_rg dot_q4_0_l2 dot_q4_k dot_q4_k_l3 dot_q4_k_mt dot_q6_k dot_q6_k_l3 "
+         "dot_q6_k_mt dot_q4_k_4r dot_q6_k_4r dot_f32"))
+
+  ;; The JNI function table slots that rt_jni_test.aln fills.
+  (def- jni-structs () -> (list (pair str str))
+    (list (cons "struct JNINativeInterface_"
+                "1856 NewStringUTF 1336 8 GetDirectBufferAddress 1840 8 GetDirectBufferCapacity 1848 8")))
+
+  ;; Storage that Alien sizes by an upper bound, and the three largest sections.
+  (def- bound-rows () -> (list Row)
+    (list (MaxSize "ampk_xxh64_state" 80) (MaxAlign "ampk_xxh64_state" 8) (MaxAlign "ampk_fenv_saved" 8)
+          (MaxAlign "ampk_model" 8) (Nonzero "AMPK_METAL_MSL_LEN") (LittleEndian)
+          (Capacity 1064976 16 (list (cons 64 "AMPK_TENSOR_COUNT_MAX") (cons 16 "AMPK_SPAN_COUNT_MAX")))
+          (Capacity 6291600 16 (list (cons 16 "AMPK_PROGRAM_COUNT_MAX") (cons 32 "AMPK_VIEW_COUNT_MAX")
+                                     (cons 64 "AMPK_OP_COUNT_MAX")))
+          (Capacity 33040 16 (list (cons 32 "AMPK_BUFFER_COUNT_MAX") (cons 8 "AMPK_ROLE_COUNT_MAX")))))
+
+  ;; A decimal word of the tables; a malformed one is an error, never a different row.
+  (def- num ((w str)) -> i64
+    (let ((n (s/parse-uint w))) (if (fixnump n) n (error (cat "abi pins: not a number: " w)))))
+
+  ;; "NAME value" pairs as rows, before acc.
+  (def- const-rows ((ws (list str)) (acc (list Row))) -> (list Row)
+    (if (null ws) acc
+      (const-rows (cddr ws) (cons (Const (car ws) (num (cadr ws))) acc))))
+
+  ;; "field offset width" triples of type ty as rows, before acc.
+  (def- field-rows ((ty str) (ws (list str)) (acc (list Row))) -> (list Row)
+    (if (null ws) acc
+      (field-rows ty (cdr (cddr ws)) (cons (Field ty (car ws) (num (cadr ws)) (num (car (cddr ws)))) acc))))
+
+  ;; Size and field rows of each struct, before acc.
+  (def- struct-rows ((structs (list (pair str str))) (acc (list Row))) -> (list Row)
+    (if (null structs) acc
+      (let ((ty (car (car structs))) (ws (s/split-ws (cdr (car structs)))))
+        (struct-rows (cdr structs) (field-rows ty (cdr ws) (cons (Size ty (num (car ws))) acc))))))
+
+  ;; The tier table with w-byte pointers, from slot i on, before acc.
+  (def- tier-rows ((ws (list str)) (i i64) (w i64) (acc (list Row))) -> (list Row)
+    (if (null ws)
+      (cons (Size "ampk_tier" (fx* i w)) acc)
+      (tier-rows (cdr ws) (fx+ i 1) w (cons (Field "ampk_tier" (car ws) (fx* i w) w) acc))))
+
+  ;; Every row of a probe. "host" and "a64" are LP64 and "wasm32" is ILP32.
+  (def- rows ((p Probe)) -> (list Row)
+    (let ((wasm (equal (probe-target p) "wasm32")) (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
+      (if (equal (probe-order p) "ampk_numerics.h") status
+        (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (runtime-consts)) " "))
+                                   (append (bound-rows) status)))
+               (common (struct-rows (fixed-structs)
+                                    (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)
+                                               (cons (PointerBits (if wasm 32 64)) (cons (Size "uintptr_t" (if wasm 4 8)) consts)))))
+               (wide (if wasm (struct-rows (ilp32-structs) common)
+                       (struct-rows (lp64-structs) (struct-rows (metal-structs) common)))))
+          (if (probe-jni p) (struct-rows (jni-structs) (cons (Const "FE_INVALID" 1) wide)) wide)))))
+
+  ;; How many rows a probe states.
+  (def row-count ((p Probe)) -> i64 (len (rows p)))
+
+  ;; The tables of a capacity as C terms.
+  (def- table-terms ((ts (list (pair i64 str)))) -> str
+    (if (null ts) "" (cat " + " (str (car (car ts))) " * " (cdr (car ts)) (table-terms (cdr ts)))))
+
+  ;; One row as a C or C++ constant expression.
+  (def- render-row ((r Row) (lang str)) -> str
+    (match r
+      ((Const name v) (cat name " == " (str v)))
+      ((Size ty n) (cat "sizeof(" ty ") == " (str n)))
+      ((Field ty path off w)
+       (cat "offsetof(" ty ", " path ") == " (str off) " && sizeof(((" ty " *)0)->" path ") == " (str w)))
+      ((MaxSize ty n) (cat "sizeof(" ty ") <= " (str n)))
+      ((MaxAlign ty n) (cat (if (equal lang "c++") "alignof(" "_Alignof(") ty ") <= " (str n)))
+      ((Nonzero name) (cat name " != 0"))
+      ((LittleEndian) "__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__")
+      ((PointerBits n) (cat "UINTPTR_MAX == UINT" (str n) "_MAX"))
+      ((Capacity n header ts) (cat (str header) (table-terms ts) " == " (str n)))))
+
+  ;; One static assertion per row, before acc. A negated probe must fail on every line.
+  (def- render ((rs (list Row)) (lang str) (negate bool) (acc (list str))) -> (list str)
+    (if (null rs) acc
+      (let ((c (render-row (car rs) lang)))
+        (render (cdr rs) lang negate
+                (cons (cat (if (equal lang "c++") "static_assert(" "_Static_assert(") (if negate "!(" "(") c "), \"" c "\");\n")
+                      acc)))))
+
+  ;; One #include per header.
+  (def- includes ((hs (list str))) -> (list str)
+    (if (null hs) nil (cons (cat "#include <" (car hs) ">\n") (includes (cdr hs)))))
+
+  ;; The headers of a probe after the C library's. C++ gives them C linkage, as the Metal bridges do.
+  (def- headers ((p Probe)) -> (list str)
+    (let ((hs (includes (if (equal (probe-order p) "ampk_numerics.h") (list "ampk_numerics.h")
+                          (list "ampk.h" "ampk_internal.h" "ampk_plan.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_math.h"
+                                "ampk_fenv.h" "ampk_metal.h" "ampk_metal_abi.h" "ampk_rt_internal.h")))))
+      (if (equal (probe-lang p) "c++") (append (cons "extern \"C\" {\n" hs) (list "}\n")) hs)))
+
+  ;; The source text of a probe.
+  (def probe-text ((p Probe) (negate bool)) -> str
+    (bytes-concat
+      (append (includes (append (if (probe-jni p) (list "fenv.h" "jni.h") nil) (list "stddef.h" "stdint.h")))
+              (append (headers p) (render (rows p) (probe-lang p) negate nil))))))
