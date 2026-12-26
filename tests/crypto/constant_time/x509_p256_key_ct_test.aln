@@ -1,0 +1,128 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/constant_time/x509_p256_key_ct_test.aln -- P-256 private keys from DER to the 32 scalar bytes
+;;;
+;;; 1. Loads SEC1 and PKCS#8 keys with full-length, short, over-long, zero and out-of-range scalars, and compares the scalar
+;;;    bytes and the public key.
+;;; 2. Runs alien-ir-verify --ct-check (AIR-L and post-RA MIR, -O1 and -O2) on x86-64 and AArch64 over the step in
+;;;    lib/x509.aln that extracts the scalar, and over the range check and public-key derivation that follow it. A mutant that
+;;;    converts the scalar through a big integer must fail.
+;;; PEM decoding is outside this suite.
+
+(import crypto :as crypto)
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+(import x509 :as x509)
+(import x509_crypto :as xc)
+
+;; Decode a known-valid hex constant.
+(def- hx ((h str)) -> str
+  (match (crypto/hex-decode h) ((r/Ok b) b) ((r/Err e) (error e))))
+
+;; DER TLV with a body of at most 255 bytes.
+(def- der ((tag i64) (body str)) -> str
+  (cat (bytes-byte tag) (if (fx< (len body) 128) "" (bytes-byte 129)) (bytes-byte (len body)) body))
+
+;; SEC1 ECPrivateKey body for scalar octets k, with optional trailing fields.
+(def- sec1 ((k str) (tail str)) -> str (der 48 (cat (hx "020101") (der 4 k) tail)))
+
+;; PKCS#8 wrapper of a SEC1 P-256 key.
+(def- pkcs8 ((k str) (tail str)) -> str
+  (der 48 (cat (hx "020100") (hx "301306072a8648ce3d020106082a8648ce3d030107") (der 4 (sec1 k tail)))))
+
+;; The SEC1 [0] parameters field naming prime256v1.
+(def- curve-field () -> str (hx "a00a06082a8648ce3d030107"))
+
+;; "ok" when a loaded key holds exactly the scalar k32 and its public key, else the error or what is wrong.
+(def- verdict ((res (r/Result x509/X509PrivateKey str)) (k32 str)) -> str
+  (match res
+    ((r/Err e) e)
+    ((r/Ok key)
+     (match key
+       ((x509/PrivEcdsaP256 d pub)
+        (cond
+          ((not (equal d k32)) "wrong scalar")
+          ((not (equal pub (match (xc/p256-public-key k32) ((r/Ok p) p) ((r/Err e) e)))) "wrong public key")
+          (t "ok")))
+       (_ "wrong key type")))))
+
+;; Load scalar octets k as PKCS#8 and as SEC1 PEM. Both must give want.
+(def- load-check ((label str) (k str) (k32 str) (want str)) -> i64 !io
+  (let* ((p8 (verdict (x509/pkcs8-parse-der (pkcs8 k "")) k32))
+         (pem (cat "-----BEGIN EC PRIVATE KEY-----\n" (crypto/base64-encode (sec1 k (curve-field))) "\n-----END EC PRIVATE KEY-----\n"))
+         (s1 (verdict (x509/pkcs8-parse-pem pem) k32))
+         (ok (and (equal p8 want) (equal s1 want))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label (if ok "" (cat ": PKCS#8 " p8 ", SEC1 " s1))))
+    (if ok 0 1)))
+
+;; n copies of a byte given in hex.
+(def- rep ((h str) (n i64)) -> str (if (fx<= n 0) "" (cat (hx h) (rep h (fx- n 1)))))
+
+;; Scalars of every relevant shape, including the edges of the valid range 1 <= d < N.
+(def- load-tests () -> i64 !io
+  (let* ((full (hx "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
+         (n-1 (hx "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"))
+         (n (hx "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"))
+         (one (cat (rep "00" 31) (hx "01")))
+         (short (sub full 5 32))
+         (range "x509_crypto: P-256 private scalar out of range"))
+    (fx+ (load-check "full 32-byte scalar" full full "ok")
+      (fx+ (load-check "27-byte scalar is padded on the left" short (cat (rep "00" 5) short) "ok")
+        (fx+ (load-check "32 bytes with leading zeros" (cat (rep "00" 5) short) (cat (rep "00" 5) short) "ok")
+          (fx+ (load-check "scalar 1 in one byte" (hx "01") one "ok")
+            (fx+ (load-check "scalar 1 in 32 bytes" one one "ok")
+              (fx+ (load-check "N - 1" n-1 n-1 "ok")
+                (fx+ (load-check "N rejected" n n range)
+                  (fx+ (load-check "zero rejected" (rep "00" 32) one range)
+                    (fx+ (load-check "one zero byte rejected" (rep "00" 1) one range)
+                      (fx+ (load-check "33 bytes rejected" (cat (rep "00" 1) full) full "x509: SEC1 P-256 private scalar length invalid")
+                        (load-check "empty scalar rejected" "" full "x509: SEC1 P-256 private scalar length invalid")))))))))))))
+
+;; Program that reaches the loader, so that the checked functions are compiled.
+(def- probe-src () -> str
+  (cat "(import x509 :as x)\n(import result :as r)\n"
+       "(def main () -> i64 (match (x/pkcs8-parse-der \"0\") ((r/Ok _) 1) ((r/Err e) (len e))))\n"))
+
+;; Run the checker on scalar extraction, range check and public-key derivation with the library from lib-dir.
+(def- ct-check ((ivf str) (comp str) (dir str) (lib-dir str) (target str) (specs str) (want-rc i64) (marker str) (label str))
+                -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list ivf "--compiler" comp "--target" target "--lib-dir" lib-dir "--lib-dir" "lib"
+                               "--file" (cat dir "/probe.aln") "--ct-check" specs) nil))
+         (out (cat (at r 1) (at r 2)))
+         (ok (and (fx= (at r 0) want-rc) (s/contains out marker))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label (if ok "" (cat " (rc=" (str (at r 0)) ")\n" out))))
+    (if ok 0 1)))
+
+;; Check that a loader which goes through a big integer is rejected.
+(def- ct-mutant ((ivf str) (comp str) (dir str)) -> i64 (!io !exec !fs)
+  (let* ((src (read-file "lib/x509.aln"))
+         (old "(strbuf-to-str (push-bytes (push-zeros (strbuf-new 32) (fx- 32 (fx- ve vs))) s vs ve))")
+         (new "(match (xcrypto/uint->bytes-be (xcrypto/bytes->uint (sub s vs ve)) 32) ((r/Ok b) b) ((r/Err e) e))"))
+    (if (fx< (string-find src old 0) 0)
+      (progn (print "[FAIL] big-integer mutant: mutation site not found") 1)
+      (progn
+        (sh/mkdir-p (cat dir "/m"))
+        (write-file (cat dir "/m/x509.aln") (s/replace-all src old new))
+        (ct-check ivf comp dir (cat dir "/m") "x86-64-linux" "x509/pad-scalar32:0s" 1 "CT-CHECK SUMMARY FAIL" "big-integer mutant rejected")))))
+
+;; Load tests, then the constant-time checks when the tools are built.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((f0 (load-tests))
+        (ivf (sh/realpath-existing "build/alien-ir-verify"))
+        (comp (sh/realpath-existing "build/alien-compiler"))
+        (specs "x509/pad-scalar32:0s,crypto_p256/sn-in-range:0s,crypto_p256/p256-public-key-core:0s")
+        (pass "CT-CHECK SUMMARY PASS: 6 of 6"))
+    (cond
+      ((not (fx= f0 0)) 1)
+      ((or (null ivf) (null comp) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)))
+       (print "[SKIP] x509_p256_key_ct_test: build/alien-ir-verify or build/alien-compiler not found") 0)
+      (t
+       (sh/with-temp-dir "x509-p256-ct"
+         (lambda ((dir str)) -> i64
+           (let* ((_w (write-file (cat dir "/probe.aln") (probe-src)))
+                  (f1 (ct-check ivf comp dir "lib" "x86-64-linux" specs 0 pass "P-256 key load CT x86-64"))
+                  (f2 (ct-check ivf comp dir "lib" "aarch64-linux" specs 0 pass "P-256 key load CT aarch64"))
+                  (f3 (ct-mutant ivf comp dir)))
+             (if (fx= (fx+ f1 (fx+ f2 f3)) 0)
+               (progn (print "X509_P256_KEY_CT_PASSED") 0)
+               1))))))))
