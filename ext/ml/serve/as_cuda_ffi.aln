@@ -51,10 +51,12 @@
     ENG_H_DMA_STAGE ENG_H_HOST_STAGE ENG_H_HOST_FLAGS ENG_GRAPH_TAB ENG_FUSED_PTRS
     ENG_SM90A_FEAT ENG_TP_RANK ENG_TP_VOFF ENG_TP_VLOC ENG_TP_PEER_DEV ENG_TP_P2P_OK
     ENG_TP_MB2_MASK ENG_TP_TIMEOUT_MS ENG_TP_PEER_CTX ENG_TP_GEN
-    ENG_TP_METABUF0 ENG_TP_METABUF1 ENG_DTP_META1 ENG_TP_PARENT ENG_TP_SLOT_GEN0 ENG_TP_SLOT_GEN1
+    ENG_TP_METABUF0 ENG_TP_METABUF1 ENG_DTP_META1 ENG_TP_PARENT ENG_DTP_DMA_SYNC
+    ENG_TP_HOST_DEADLINE ENG_TP_MIN_BKT ENG_TP_JITTER_US ENG_TP_STALL_MS ENG_TP_HANG_MS ENG_TP_JITTER_RNG
+    ENG_TP_SLOT_GEN0 ENG_TP_SLOT_GEN1 ENG_GRAPH_CAPTURES ENG_H_SELFTEST
     VS_DELTA_BITS VS_TOK_BITS VS_SEEN VS_EFF VS_BYTES
     c-calloc c-aligned-alloc64 c-free c-memcpy c-memset c-time c-now-ms c-strlen c-read-cstr
-    c-read-buf-str c-strdup
+    c-read-buf-str c-strdup c-env-i64 c-usleep c-exit! c-stderr-msg!
     c-fopen-rb c-fclose c-fsize c-fread-at
     f16-bits-to-f32-bits f32-bits-to-bf16-bits
     leaf-val-tp leaf-val-desc leaf-plan-bufs leaf-sel-splitk leaf-sel-tp-sched
@@ -68,13 +70,14 @@
     cu-alloc cu-free cu-memset-async cu-htod-async cu-dtoh-async cu-htod-sync cu-dtoh-sync fence-upload!
     cu-stream-new cu-stream-del cu-stream-sync cu-stream-wait-ev tp-timeout-ms deadline arm-poll! pending! wait-until! wait-stream!
     cu-ev-new cu-ev-del cu-ev-rec cu-ev-query cu-ev-sync cu-tmap-encode
-    cu-stream-begin-capture cu-stream-end-capture cu-graph-instantiate cu-graph-launch
+    cu-stream-begin-capture cu-stream-end-capture cu-graph-instantiate cu-graph-launch cu-graph-launch-pair
+    cu-stream-begin-cap cu-stream-end-cap cu-graph-inst cu-graph-del cu-graph-exec-del
     cu-graph-exec-destroy cu-graph-destroy cu-ctx-get-limit cu-ctx-set-limit cu-ctx-reset-l2
     cu-stream-set-l2-window cu-stream-reset-l2-window
     cu-dev-can-peer cu-ctx-enable-peer cu-dtod-async cu-peer-async
     as-drv-pin-mod as-drv-launch
     karg-u64 karg-i32 karg-f32 karg-ptr-ref karg-slice klaunch
-    eng-i32 eng-u64 eng-set-i32 eng-set-u64 eng-set-sized! eng-sized eng-park! eng-poison! eng-quarantine! quarantined? info-i32 info-u64 info-f32
+    eng-i32 eng-u64 eng-set-i32 eng-set-u64 eng-set-sized! eng-sized eng-park! eng-poison! eng-quarantine! quarantined? legacy-fenced? info-i32 info-u64 info-f32
     tp-store! tp-store-u64! tp-load tp-snapshot
     f32-to-bf16-u16 bf16-u16-to-f32)
 
@@ -479,10 +482,28 @@
   (def ENG_DTP_META1 () -> i64 1768)
   ;; Back-pointer from Rank-1 sub-engine to Rank-0 parent engine (0 on Rank 0).
   (def ENG_TP_PARENT () -> i64 1776)
+  ;; Device 256 B PeerDMA sync block: [0]=d_dma_flag (64B), [64]=d_dma_send_ep (64B), [128]=d_dma_wait_ep (64B).
+  (def ENG_DTP_DMA_SYNC () -> i64 1784)
+  ;; Host-side step wait deadline in ms (0 = disabled; from ALIEN_SERVE_TP_HOST_DEADLINE_MS).
+  (def ENG_TP_HOST_DEADLINE () -> i64 1792)
+  ;; Optional minimum decode graph bucket (from ALIEN_SERVE_TEST_MIN_BUCKET).
+  (def ENG_TP_MIN_BKT () -> i64 1796)
+  ;; Optional GPU spin jitter in microseconds (from ALIEN_SERVE_TEST_JITTER_US).
+  (def ENG_TP_JITTER_US () -> i64 1800)
+  ;; Optional Rank-1 collective stall in ms (from ALIEN_SERVE_TEST_STALL_RANK1_MS).
+  (def ENG_TP_STALL_MS () -> i64 1804)
+  ;; Optional non-collective GPU hang in ms (from ALIEN_SERVE_TEST_HANG_MS).
+  (def ENG_TP_HANG_MS () -> i64 1808)
+  ;; Deterministic PRNG state for test jitter injection.
+  (def ENG_TP_JITTER_RNG () -> i64 1816)
   ;; Last generation enqueued for publication in sample slot 0 (before aligned TMAP_X at 2048).
-  (def ENG_TP_SLOT_GEN0 () -> i64 1784)
+  (def ENG_TP_SLOT_GEN0 () -> i64 1824)
   ;; Independent generation for sample slot 1; launches need not alternate.
-  (def ENG_TP_SLOT_GEN1 () -> i64 1792)
+  (def ENG_TP_SLOT_GEN1 () -> i64 1832)
+  ;; Monotonic CUDA graph instantiation count (incremented on fresh cuGraphInstantiate, not cached replay).
+  (def ENG_GRAPH_CAPTURES () -> i64 1840)
+  ;; Pinned 128 B u64-atomicity selftest buffer parked on Rank 0 on selftest failure.
+  (def ENG_H_SELFTEST () -> i64 1848)
   ;; Validation scratch layout: 81920 B (seq_slot, logical_block) delta bitmap | 512 B token bitmap |
   ;; 32 B seq-slot bitmap | 256 B effective FSM-bound table | 32 B duplicate-logits-slot bitmap.
   (def VS_DELTA_BITS () -> i64 0)
@@ -537,8 +558,13 @@
   (extern-c x-cancel-on "h100_cu_cancel_on" ((old i32)) -> void)
   (extern-c x-mu-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
   (extern-c x-mu-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+  (extern-c x-usleep "usleep" ((usec u32)) -> i32)
+  (extern-c x-exit "_exit" ((code i32)) -> void)
+  (extern-c x-write "write" ((fd i32) (buf c-str) (n u64)) -> i64)
   (extern-c x-launch "h100_cu_launch"
     ((tok i64) (fn c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (st c-ptr) (pp c-ptr)) -> i32)
+  (extern-c x-glaunch-pair "h100_cu_graph_launch_pair"
+    ((c0 c-ptr) (g0 c-ptr) (s0 c-ptr) (c1 c-ptr) (g1 c-ptr) (s1 c-ptr)) -> i32)
 
   ;; Freestanding Typed Alien-S planning/validation/FSM leaves (as_plan_leaves.o + as_fsm_leaves.o).
   (extern-c x-val-tp "as_leaf_validate_tp_cfg" ((cfg c-ptr) (n i64)) -> i64)
@@ -632,6 +658,29 @@
   (def c-mu-lock ((mu int)) -> i64 !ffi (x-mu-lock mu))
   ;; Release the driver mutex before restoring cancellation.
   (def c-mu-unlock ((mu int)) -> i64 !ffi (x-mu-unlock mu))
+
+  ;; Parses a non-negative decimal integer from C string p[i..), returning dflt if empty or invalid.
+  (def- parse-dec-u64 ((p int) (i i64) (acc i64) (any? bool) (dflt i64)) -> i64 !ffi
+    (let ((b (ffi-read-u8 p i)))
+      (cond
+        ((fx= b 0) (if any? acc dflt))
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-dec-u64 p (fx+ i 1) (+ (fx* acc 10) (fx- b 48)) t dflt))
+        (t dflt))))
+
+  ;; Reads an integer environment variable, returning dflt if unset or non-numeric.
+  (def c-env-i64 ((name str) (dflt i64)) -> i64 !ffi
+    (let ((p (x-getenv name)))
+      (if (= p 0) dflt (parse-dec-u64 p 0 0 nil dflt))))
+
+  ;; Sleeps for usec microseconds.
+  (def c-usleep ((usec i64)) -> i64 !ffi (x-usleep usec))
+
+  ;; Terminates the process immediately with exit code (used for non-collective GPU hang deadline).
+  (def c-exit! ((code i64)) -> i64 !ffi (x-exit code) 0)
+
+  ;; Writes an unbuffered message directly to stderr (fd 2) before _exit.
+  (def c-stderr-msg! ((msg str)) -> i64 !ffi (x-write 2 msg (len msg)))
 
   ;; Allocates zeroed memory via calloc.
   (def c-calloc ((n i64) (sz i64)) -> int !ffi (x-calloc n sz))
@@ -753,16 +802,17 @@
   ;; Guard-page safe AsTpConfig validation leaf wrapper.
   (def leaf-val-tp ((cfg int)) -> i64 !ffi (x-val-tp cfg 64))
 
-  ;; Full cross-field AsStepDesc validation leaf wrapper. aux scratch (144 B at scr) receives
-  ;; {max_kv_blocks, vocab, max_pos, prev_step_sample_rows} + a copy of the 32 x i32 fsm_used flags;
+  ;; Full cross-field AsStepDesc validation leaf wrapper. aux scratch (148 B at scr) receives
+  ;; {max_kv_blocks, vocab, max_pos, prev_step_sample_rows} + 32 x i32 fsm_used flags + tp_size;
   ;; vwork is the zeroed-by-leaf validation scratch (delta bitmap | token bitmap | seq-slot bitmap).
-  (def leaf-val-desc ((d int) (scr int) (mkb i64) (vs i64) (mpos i64) (prev-rows i64) (fsm-used int) (vwork int)) -> i64 !ffi
+  (def leaf-val-desc ((d int) (scr int) (mkb i64) (vs i64) (mpos i64) (prev-rows i64) (fsm-used int) (vwork int) (tp-sz i64)) -> i64 !ffi
     (ffi-write-i32 scr 0 mkb)
     (ffi-write-i32 scr 4 vs)
     (ffi-write-i32 scr 8 mpos)
     (ffi-write-i32 scr 12 prev-rows)
     (x-memcpy (+ scr 16) fsm-used 128)
-    (x-val-desc d 179312 scr 144 vwork 82464))
+    (ffi-write-i32 scr 144 tp-sz)
+    (x-val-desc d 179312 scr 148 vwork 82464))
 
   ;; TP-sharded buffer planner leaf wrapper.
   (def leaf-plan-bufs ((h i64) (ffn i64) (nl i64) (nq i64) (nkv i64) (v i64) (q i64) (kb i64) (tp i64) (out int)) -> i64 !ffi
@@ -876,34 +926,39 @@
           1))))
   ;; Poisons eng (AsTpInfo.poisoned = 1 + the engine flag + shared TP abort flag + sibling rank) so every later
   ;; launch/wait/diagnostic fails closed and spinning TP collectives abort immediately; returns err.
-  ;; A quarantine mark (ENG_POISONED == 2, see eng-quarantine!) is never downgraded to 1.
+  ;; A quarantine mark (ENG_POISONED >= 2) is never downgraded to 1.
   (def eng-poison! ((e int) (err i64)) -> i64 !ffi
     (let ((par (ffi-read-u64 e (ENG_TP_PARENT)))
           (r1 (ffi-read-u64 e (ENG_RANK1)))
           (hab (ffi-read-u64 e (ENG_H_ABORT))))
-      (if (fx= (ffi-read-i32 e (ENG_POISONED)) 2) nil (ffi-write-i32 e (ENG_POISONED) 1))
+      (if (fx>= (ffi-read-i32 e (ENG_POISONED)) 2) nil (ffi-write-i32 e (ENG_POISONED) 1))
       (tp-store! e 36 1)
       (if (and (not (= hab 0)) (fx= (ffi-read-i32 hab 0) 0)) (ffi-write-i32 hab 0 1) nil)
       (if (not (= par 0))
         (progn
-          (if (fx= (ffi-read-i32 par (ENG_POISONED)) 2) nil (ffi-write-i32 par (ENG_POISONED) 1))
+          (if (fx>= (ffi-read-i32 par (ENG_POISONED)) 2) nil (ffi-write-i32 par (ENG_POISONED) 1))
           (tp-store! par 36 1))
         nil)
       (if (not (= r1 0))
-        (if (fx= (ffi-read-i32 r1 (ENG_POISONED)) 2) nil (ffi-write-i32 r1 (ENG_POISONED) 1))
+        (if (fx>= (ffi-read-i32 r1 (ENG_POISONED)) 2) nil (ffi-write-i32 r1 (ENG_POISONED) 1))
         nil)
       err))
-  ;; Poisons eng like eng-poison! AND marks it QUARANTINED (ENG_POISONED == 2): a legacy-stream copy whose NULL-stream
-  ;; fence failed may still be in flight against some buffer it owns, so teardown frees NOTHING it owns. Returns err.
+  ;; Poisons eng like eng-poison! AND marks it LEGACY-FENCE QUARANTINED (ENG_POISONED == 3 on e, >= 2 on sibling).
   (def eng-quarantine! ((e int) (err i64)) -> i64 !ffi
     (let ((par (ffi-read-u64 e (ENG_TP_PARENT)))
           (r1 (ffi-read-u64 e (ENG_RANK1)))
           (hab (ffi-read-u64 e (ENG_H_ABORT))))
-      (ffi-write-i32 e (ENG_POISONED) 2)
+      (ffi-write-i32 e (ENG_POISONED) 3)
       (tp-store! e 36 1)
       (if (and (not (= hab 0)) (fx= (ffi-read-i32 hab 0) 0)) (ffi-write-i32 hab 0 1) nil)
-      (if (not (= par 0)) (progn (ffi-write-i32 par (ENG_POISONED) 2) (tp-store! par 36 1)) nil)
-      (if (not (= r1 0)) (ffi-write-i32 r1 (ENG_POISONED) 2) nil)
+      (if (not (= par 0))
+        (progn
+          (if (fx= (ffi-read-i32 par (ENG_POISONED)) 3) nil (ffi-write-i32 par (ENG_POISONED) 2))
+          (tp-store! par 36 1))
+        nil)
+      (if (not (= r1 0))
+        (if (fx= (ffi-read-i32 r1 (ENG_POISONED)) 3) nil (ffi-write-i32 r1 (ENG_POISONED) 2))
+        nil)
       err))
   ;; AsTpInfo is read lock-free (as_engine_get_tp_info / as_ffi_get_tp_info) while the owner thread runs steps, poisons the
   ;; engine or compiles schemas: every write of a published engine's AsTpInfo field at byte offset off is a RELEASE store
@@ -917,8 +972,10 @@
   ;; Lock-free acquire snapshot of e's AsTpInfo into the caller's struct out (56 B); 0 or -1.
   (def tp-snapshot ((e int) (out int)) -> i64 !ffi
     (x-tp-snap (+ e (ENG_TP_INFO)) (AS_TP_INFO_BYTES) out (AS_TP_INFO_BYTES)))
-  ;; True iff e carries the quarantine mark of eng-quarantine!.
-  (def quarantined? ((e int)) -> bool !ffi (fx= (ffi-read-i32 e (ENG_POISONED)) 2))
+  ;; True iff e carries a quarantine mark (ENG_POISONED >= 2).
+  (def quarantined? ((e int)) -> bool !ffi (fx>= (ffi-read-i32 e (ENG_POISONED)) 2))
+  ;; True iff e carries the legacy NULL-stream fence failure mark (ENG_POISONED == 3).
+  (def legacy-fenced? ((e int)) -> bool !ffi (fx= (ffi-read-i32 e (ENG_POISONED)) 3))
   ;; Reads AsModelInfo field via info-i32.
   (def info-i32 ((e int) (off i64)) -> i64 !ffi (ffi-read-i32 e (fx+ (ENG_INFO) off)))
   ;; Reads AsModelInfo field via info-u64.
@@ -1063,8 +1120,8 @@
       (if (and (fx>= now 0) (fx< now until)) 0
         (progn (if (= hab 0) nil (ffi-write-i32 hab 0 2)) (eng-poison! e -505)))))
 
-  ;; Keep separate poll deadlines directly after the slot generation pair in the engine record.
-  (def- poll-offset ((slot i64)) -> i64 (fx+ (ENG_TP_SLOT_GEN1) (fx+ 8 (fx* 8 slot))))
+  ;; Keep separate poll deadlines directly after ENG_H_SELFTEST in the engine record (1856, 1864 < 2048).
+  (def- poll-offset ((slot i64)) -> i64 (fx+ (ENG_H_SELFTEST) (fx+ 8 (fx* 8 slot))))
 
   ;; Repeated nonblocking polls must not renew the deadline for an in-flight slot.
   (def arm-poll! ((e int) (slot i64)) -> i64 !ffi
@@ -1129,20 +1186,33 @@
 
   ;; Begins CUDA Graph stream capture on st with mode (e.g. CU_STREAM_CAPTURE_MODE_THREAD_LOCAL).
   (def cu-stream-begin-capture ((st int) (mode i64)) -> i64 !ffi (x-cu-st-cap-beg st mode))
+  ;; Alias for cu-stream-begin-capture.
+  (def cu-stream-begin-cap ((st int) (mode i64)) -> i64 !ffi (x-cu-st-cap-beg st mode))
   ;; Ends CUDA Graph stream capture on st, returning (rc . CUgraph).
   (def cu-stream-end-capture ((st int) (scr int)) -> (pair i64 int) !ffi
     (ffi-write-u64 scr 0 0)
     (let ((rc (x-cu-st-cap-end st scr))) (cons rc (ffi-read-u64 scr 0))))
+  ;; Alias for cu-stream-end-capture.
+  (def cu-stream-end-cap ((st int) (scr int)) -> (pair i64 int) !ffi (cu-stream-end-capture st scr))
   ;; Instantiates a captured CUgraph into a replayable CUgraphExec, returning (rc . CUgraphExec).
   (def cu-graph-instantiate ((scr int) (g int) (flags i64)) -> (pair i64 int) !ffi
     (ffi-write-u64 scr 0 0)
     (let ((rc (x-cu-g-inst scr g flags))) (cons rc (ffi-read-u64 scr 0))))
+  ;; Alias for cu-graph-instantiate with flags=0.
+  (def cu-graph-inst ((g int) (scr int)) -> (pair i64 int) !ffi (cu-graph-instantiate scr g 0))
   ;; Launches an instantiated CUgraphExec on stream st.
   (def cu-graph-launch ((ge int) (st int)) -> i64 !ffi (x-cu-g-launch ge st))
+  ;; Launches a pair of TP=2 instantiated CUDA Graphs concurrently across two threads.
+  (def cu-graph-launch-pair ((c0 int) (g0 int) (s0 int) (c1 int) (g1 int) (s1 int)) -> i64 !ffi
+    (x-glaunch-pair c0 g0 s0 c1 g1 s1))
   ;; Destroys a CUgraphExec handle (NULL-safe).
   (def cu-graph-exec-destroy ((ge int)) -> i64 !ffi (if (= ge 0) 0 (x-cu-ge-del ge)))
+  ;; Alias for cu-graph-exec-destroy.
+  (def cu-graph-exec-del ((ge int)) -> i64 !ffi (cu-graph-exec-destroy ge))
   ;; Destroys a CUgraph template handle (NULL-safe).
   (def cu-graph-destroy ((g int)) -> i64 !ffi (if (= g 0) 0 (x-cu-g-del g)))
+  ;; Alias for cu-graph-destroy.
+  (def cu-graph-del ((g int)) -> i64 !ffi (cu-graph-destroy g))
   ;; Queries a per-context CUDA driver resource limit as lossless u64 (int), returning (rc . value).
   (def cu-ctx-get-limit ((scr int) (limit i64)) -> (pair i64 int) !ffi
     (ffi-write-u64 scr 0 0)

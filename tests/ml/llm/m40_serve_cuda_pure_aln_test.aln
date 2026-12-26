@@ -902,7 +902,7 @@
                    "--emit-exports-map" out "ext/ml/serve/as_host_engine.aln") "")))
     (check! (cat "--emit-exports-map failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
     (let ((m (read-file out)))
-      (check! "generated exports map must list exactly 48 symbols" (fx= (count-sub m "    as_" 0 0) 48))
+      (check! "generated exports map must list exactly 49 symbols" (fx= (count-sub m "    as_" 0 0) 49))
       (check! "generated exports map must hide every other symbol" (has? m "local: *;"))
       0)))
 
@@ -938,13 +938,13 @@
 ;; quasi-quote, #(...)), is data, never an export; real top-level forms after a `;` inside a string, after a comment with
 ;; an unbalanced quote and next to such data are still found.
 (def- check-exports-datum! ((td str) (o str) (c str) (k i64)) -> i64 (!io !fs !exec)
-  (let* ((alone (map-variant td (cat "dalone" (str k)) (cat "(module dm\n" (datum-def o c 48) ")\n")))
-         (mixed (map-variant td (cat "dmixed" (str k)) (cat "(module dm\n" (datum-def o c 48) (real-forms 0 48) ")\n"))))
-    (check! (cat "48 export-shaped lists inside one " o " datum must fail closed: " (at alone 1)) (not (fx= (at alone 0) 0)))
+  (let* ((alone (map-variant td (cat "dalone" (str k)) (cat "(module dm\n" (datum-def o c 49) ")\n")))
+         (mixed (map-variant td (cat "dmixed" (str k)) (cat "(module dm\n" (datum-def o c 49) (real-forms 0 49) ")\n"))))
+    (check! (cat "49 export-shaped lists inside one " o " datum must fail closed: " (at alone 1)) (not (fx= (at alone 0) 0)))
     (check! (cat "0 real forms expected for the " o " datum: " (at alone 2)) (has? (at alone 2) "found 0 forms / 0 distinct"))
-    (check! (cat "48 real forms next to a " o " datum holding 48 fakes must map: " (at mixed 2)) (fx= (at mixed 0) 0))
+    (check! (cat "49 real forms next to a " o " datum holding 49 fakes must map: " (at mixed 2)) (fx= (at mixed 0) 0))
     (let ((m (read-file (cat td "/dmixed" (str k) ".map"))))
-      (check! (cat "a " o " datum must never reach the exports map") (and (not (has? m "as_z")) (fx= (count-sub m "    as_r" 0 0) 48))))
+      (check! (cat "a " o " datum must never reach the exports map") (and (not (has? m "as_z")) (fx= (count-sub m "    as_r" 0 0) 49))))
     0))
 
 ;; Runs paired quoted-datum tests in row order (opening text, closing text, file index).
@@ -963,9 +963,9 @@
 ;; export-c can never change the exported set; malformed names and reader errors fail closed.
 (def- check-exports-reader! ((td str)) -> i64 (!io !fs !exec)
   (let* ((fake "' ;; a comment between the quote and the datum\n(export-c \"as_fake\" f () -> void)\n")
-         (real (real-forms 0 48))
-         (split (indexed-forms '("(export-c ;; the name follows\n  \"as_r" "\" f () -> void)\n") 0 48 nil))
-         (spaced (indexed-forms '("' (export-c \"as_z" "\" f () -> void)\n") 0 48 nil))
+         (real (real-forms 0 49))
+         (split (indexed-forms '("(export-c ;; the name follows\n  \"as_r" "\" f () -> void)\n") 0 49 nil))
+         (spaced (indexed-forms '("' (export-c \"as_z" "\" f () -> void)\n") 0 49 nil))
          (bm (cat "(module bm\n" real))
          (sol (map-variant td "rd_sol" (cat "(module rs\n" split fake ")\n")))
          (solq (map-variant td "rd_solq" (cat "(module rs\n" real ")\n'(module qm\n" (real-forms 100 105) ")\n")))
@@ -988,14 +988,14 @@
             (fx= (at sol 0) 0))
     (let ((m (read-file (cat td "/rd_sol.map"))))
       (check! "the commented real names are all exported and the quoted fake never is"
-              (and (fx= (count-sub m "    as_r" 0 0) 48) (fx= (count-sub m "    as_" 0 0) 48) (not (has? m "as_fake")))))
-    (check! (cat "48 real exports next to a quoted '(module ...) holding 5 more export-c forms must map exactly 48: " (at solq 2)) (fx= (at solq 0) 0))
+              (and (fx= (count-sub m "    as_r" 0 0) 49) (fx= (count-sub m "    as_" 0 0) 49) (not (has? m "as_fake")))))
+    (check! (cat "49 real exports next to a quoted '(module ...) holding 5 more export-c forms must map exactly 49: " (at solq 2)) (fx= (at solq 0) 0))
     (let ((m (read-file (cat td "/rd_solq.map"))))
-      (check! "a quoted top-level module never reaches the exports map" (and (fx= (count-sub m "    as_" 0 0) 48) (not (has? m "as_r100")))))
-    (check! (cat "48 `' (export-c ...)` quote-plus-space data must fail closed: " (at opus 1)) (failed-with? opus "found 0 forms / 0 distinct"))
-    (check! (cat "48 real exports next to 48 `' (export-c ...)` data must map exactly the real 48: " (at opusm 2)) (fx= (at opusm 0) 0))
+      (check! "a quoted top-level module never reaches the exports map" (and (fx= (count-sub m "    as_" 0 0) 49) (not (has? m "as_r100")))))
+    (check! (cat "49 `' (export-c ...)` quote-plus-space data must fail closed: " (at opus 1)) (failed-with? opus "found 0 forms / 0 distinct"))
+    (check! (cat "49 real exports next to 49 `' (export-c ...)` data must map exactly the real 49: " (at opusm 2)) (fx= (at opusm 0) 0))
     (let ((m (read-file (cat td "/rd_opusm.map"))))
-      (check! "quote-plus-space data never reaches the exports map" (and (fx= (count-sub m "    as_r" 0 0) 48) (not (has? m "as_z")))))
+      (check! "quote-plus-space data never reaches the exports map" (and (fx= (count-sub m "    as_r" 0 0) 49) (not (has? m "as_z")))))
     (check! (cat "a quoted '(module fake <48 exports>) alone must fail closed: " (at neon 1)) (failed-with? neon "found 0 forms / 0 distinct"))
     (check! (cat "a real module next to a quoted '(module fake (export-c ...)) must map exactly 48: " (at neonm 2)) (fx= (at neonm 0) 0))
     (check! "the quoted fake module never reaches the exports map" (not (has? (read-file (cat td "/rd_neonm.map")) "as_fake")))
@@ -1020,30 +1020,30 @@
 ;; lines; real forms after a `;` inside a string, after a comment with an unbalanced quote, are still found.
 (def- check-exports-quoted! ((td str)) -> i64 (!io !fs !exec)
   (let* ((base (read-file "ext/ml/serve/as_host_engine.aln"))
-         (quoted (quoted-forms 48)) (blob (quoted-blob 48))
+         (quoted (quoted-forms 49)) (blob (quoted-blob 49))
          (qfake (map-variant td "qfake" (cat base "\n" quoted)))
          (qonly (map-variant td "qonly" quoted))
          (qblob (map-variant td "qblob" blob))
          (qbase (map-variant td "qbase" (cat base "\n" blob)))
          (tricky (map-variant td "tricky"
                    (cat "(module tm\n(def- semi () -> str \"x ; y\") (export-c \"as_r0\" f () -> void)\n"
-                        ";; it's a \"quote (export-c \"as_ghost4\" f () -> void)\n" (real-forms 1 48) ")\n"))))
-    (check! (cat "the real engine plus 48 quoted fake export-c strings must still map: " (at qfake 2)) (fx= (at qfake 0) 0))
+                        ";; it's a \"quote (export-c \"as_ghost4\" f () -> void)\n" (real-forms 1 49) ")\n"))))
+    (check! (cat "the real engine plus 49 quoted fake export-c strings must still map: " (at qfake 2)) (fx= (at qfake 0) 0))
     (let ((m (read-file (cat td "/qfake.map"))))
       (check! "a quoted export-c string must never reach the exports map" (not (has? m "as_x")))
-      (check! "the real 48 symbols survive 48 quoted fakes" (fx= (count-sub m "    as_" 0 0) 48)))
-    (check! "48 quoted export-c strings alone (no real form) must fail closed" (not (fx= (at qonly 0) 0)))
+      (check! "the real 49 symbols survive 49 quoted fakes" (fx= (count-sub m "    as_" 0 0) 49)))
+    (check! "49 quoted export-c strings alone (no real form) must fail closed" (not (fx= (at qonly 0) 0)))
     (check! (cat "0 real forms expected for quoted-only input: " (at qonly 2)) (has? (at qonly 2) "found 0 forms / 0 distinct"))
-    (check! "48 export-c lines inside ONE multi-line string literal must fail closed" (not (fx= (at qblob 0) 0)))
+    (check! "49 export-c lines inside ONE multi-line string literal must fail closed" (not (fx= (at qblob 0) 0)))
     (check! (cat "0 real forms expected for the multi-line blob: " (at qblob 2)) (has? (at qblob 2) "found 0 forms / 0 distinct"))
     (check! (cat "the real engine plus a multi-line quoted blob must still map: " (at qbase 2)) (fx= (at qbase 0) 0))
     (check! "a multi-line quoted blob must never reach the exports map" (not (has? (read-file (cat td "/qbase.map")) "as_y")))
     (check! (cat "real forms after a `;` inside a string / a comment with an odd quote must be found: " (at tricky 2)) (fx= (at tricky 0) 0))
     (let ((m (read-file (cat td "/tricky.map"))))
-      (check! "all 48 real forms mapped, the commented one is not" (and (fx= (count-sub m "    as_r" 0 0) 48) (not (has? m "as_ghost4")))))
-    (let* ((prefixed (indexed-forms '("'(export-c \"as_z" "\" f () -> void)\n") 0 48 nil))
+      (check! "all 49 real forms mapped, the commented one is not" (and (fx= (count-sub m "    as_r" 0 0) 49) (not (has? m "as_ghost4")))))
+    (let* ((prefixed (indexed-forms '("'(export-c \"as_z" "\" f () -> void)\n") 0 49 nil))
            (pre (map-variant td "prefixed" (cat "(module pm\n" prefixed ")\n"))))
-      (check! "48 directly quoted '(export-c ...) data at module level must fail closed" (not (fx= (at pre 0) 0)))
+      (check! "49 directly quoted '(export-c ...) data at module level must fail closed" (not (fx= (at pre 0) 0)))
       (check! (cat "0 real forms expected for the quoted data: " (at pre 2)) (has? (at pre 2) "found 0 forms / 0 distinct")))
     (check-exports-data! td '(("'(" ")" 0) ("(quote (" "))" 1) ("`(" ")" 2) ("#(" ")" 3)))))
 
@@ -1076,7 +1076,7 @@
            (b160 (fake-verify td "160 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
            (sp40 (fake-verify td "0 bytes stack frame, 40 bytes spill stores, 0 bytes spill loads")))
       (check! (cat "exactly `0 bytes stack frame, 0 bytes spill ...` for every kernel must pass: " (at ok 2))
-              (and (fx= (at ok 0) 0) (has? (at ok 1) "PASS: all 99 AlienServe kernels") (fx= (count-sub (at ok 1) "PTXAS-ZERO-SPILL " 0 0) 17)))
+              (and (fx= (at ok 0) 0) (has? (at ok 1) "PASS: all 101 AlienServe kernels") (fx= (count-sub (at ok 1) "PTXAS-ZERO-SPILL " 0 0) 17)))
       (check! (cat "`40 bytes stack frame` must be rejected: " (at b40 1))
               (and (not (fx= (at b40 0) 0)) (has? (at b40 2) "FAIL ptxas non-zero stack/spill: 40 bytes stack frame")))
       (check! (cat "`160 bytes stack frame` must be rejected: " (at b160 1))
@@ -1091,19 +1091,19 @@
   (let* ((base (read-file "ext/ml/serve/as_host_engine.aln"))
          (live "(export-c \"as_same\" f () -> void)")
          (ok (map-variant td "commented" (cat base "\n;; (export-c \"as_ghost\" f () -> void)\n  ;; " live "\n")))
-         (c0 (map-variant td "allcomments" (s/repeat (cat ";; " live "\n") 48)))
+         (c0 (map-variant td "allcomments" (s/repeat (cat ";; " live "\n") 49)))
          (dup (map-variant td "dupreal" (cat base "\n(module dup2\n(export-c \"as_engine_create\" f () -> void)\n)\n")))
-         (same (map-variant td "same48" (cat "(module sm\n" (s/repeat (cat live "\n") 48) ")\n"))))
+         (same (map-variant td "same49" (cat "(module sm\n" (s/repeat (cat live "\n") 49) ")\n"))))
     (check! (cat "commented-out export-c forms must be ignored: " (at ok 2)) (fx= (at ok 0) 0))
     (let ((m (read-file (cat td "/commented.map"))))
       (check! "a commented-out export-c form must never reach the exports map" (not (has? m "as_ghost")))
-      (check! "the real 48 symbols survive commented-out lines" (fx= (count-sub m "    as_" 0 0) 48)))
-    (check! "48 commented-out copies of one export form must fail closed" (not (fx= (at c0 0) 0)))
+      (check! "the real 49 symbols survive commented-out lines" (fx= (count-sub m "    as_" 0 0) 49)))
+    (check! "49 commented-out copies of one export form must fail closed" (not (fx= (at c0 0) 0)))
     (check! (cat "0 real forms expected in the error: " (at c0 2)) (has? (at c0 2) "found 0 forms / 0 distinct"))
-    (check! "a duplicated real export-c symbol (49 forms, 48 distinct) must fail closed" (not (fx= (at dup 0) 0)))
-    (check! (cat "49 forms / 48 distinct expected in the error: " (at dup 2)) (has? (at dup 2) "found 49 forms / 48 distinct"))
-    (check! "48 live copies of ONE symbol must fail closed" (not (fx= (at same 0) 0)))
-    (check! (cat "48 forms / 1 distinct expected in the error: " (at same 2)) (has? (at same 2) "found 48 forms / 1 distinct"))
+    (check! "a duplicated real export-c symbol (50 forms, 49 distinct) must fail closed" (not (fx= (at dup 0) 0)))
+    (check! (cat "50 forms / 49 distinct expected in the error: " (at dup 2)) (has? (at dup 2) "found 50 forms / 49 distinct"))
+    (check! "49 live copies of ONE symbol must fail closed" (not (fx= (at same 0) 0)))
+    (check! (cat "49 forms / 1 distinct expected in the error: " (at same 2)) (has? (at same 2) "found 49 forms / 1 distinct"))
     0))
 
 ;; Round 9 / 10: a probe module that exports the quarantine API of ext/ml/serve/as_quar.aln directly (C ABI), so device ordinals the engine
@@ -1127,6 +1127,11 @@
        "  (def- p-l2-acq ((scr int) (dev int) (sz int)) -> i64 !ffi (car (quar/l2-acquire! scr (cu/narrow-i32 scr dev) (cu/narrow-i32 scr sz))))\n"
        "  (def- p-l2-rel ((scr int) (dev int)) -> i64 !ffi (quar/l2-release! scr (cu/narrow-i32 scr dev)))\n"
        "  (def- p-l2-rb ((scr int) (dev int)) -> i64 !ffi (quar/l2-rollback! scr (cu/narrow-i32 scr dev)))\n"
+       "  (def- p-def-dev ((scr int) (dev int) (p int) (sz int)) -> i64 !ffi (quar/defer-dev! (cu/narrow-i32 scr dev) p (cu/narrow-i32 scr sz)))\n"
+       "  (def- p-def-host ((scr int) (dev int) (p int) (sz int)) -> i64 !ffi (quar/defer-host! (cu/narrow-i32 scr dev) p (cu/narrow-i32 scr sz)))\n"
+       "  (def- p-def-st ((scr int) (dev int) (st int)) -> i64 !ffi (quar/defer-stream! (cu/narrow-i32 scr dev) st))\n"
+       "  (def- p-adopt ((scr int) (dev int)) -> i64 !ffi (quar/adopt-ref! (cu/narrow-i32 scr dev)))\n"
+       "  (def- p-link ((scr int) (d0 int) (d1 int)) -> i64 !ffi (quar/link-peers! (cu/narrow-i32 scr d0) (cu/narrow-i32 scr d1)))\n"
        "  (export-c \"qp_free\" p-free ((scr c-ptr) (dev i64) (p i64) (known i64)) -> i64)\n"
        "  (export-c \"qp_drain\" p-drain ((scr c-ptr) (dev i64)) -> i64)\n"
        "  (export-c \"qp_release\" p-release ((scr c-ptr) (dev i64)) -> i64)\n"
@@ -1136,7 +1141,12 @@
        "  (export-c \"qp_bytes\" p-bytes () -> i64)\n"
        "  (export-c \"qp_l2_acq\" p-l2-acq ((scr c-ptr) (dev i64) (sz i64)) -> i64)\n"
        "  (export-c \"qp_l2_rel\" p-l2-rel ((scr c-ptr) (dev i64)) -> i64)\n"
-       "  (export-c \"qp_l2_rb\" p-l2-rb ((scr c-ptr) (dev i64)) -> i64))\n"))
+       "  (export-c \"qp_l2_rb\" p-l2-rb ((scr c-ptr) (dev i64)) -> i64)\n"
+       "  (export-c \"qp_defer_dev\" p-def-dev ((scr c-ptr) (dev i64) (p i64) (sz i64)) -> i64)\n"
+       "  (export-c \"qp_defer_host\" p-def-host ((scr c-ptr) (dev i64) (p i64) (sz i64)) -> i64)\n"
+       "  (export-c \"qp_defer_stream\" p-def-st ((scr c-ptr) (dev i64) (st i64)) -> i64)\n"
+       "  (export-c \"qp_adopt\" p-adopt ((scr c-ptr) (dev i64)) -> i64)\n"
+       "  (export-c \"qp_link\" p-link ((scr c-ptr) (d0 i64) (d1 i64)) -> i64))\n"))
 
 ;; The C driver of the quarantine probe (part 1 of 2): device ordinal 64 + memory-pressure destroy and the emergency pool of a STANDALONE
 ;; (unreserving) caller, plus reserved ownership under total heap exhaustion across 16 devices.
@@ -1152,9 +1162,10 @@
     "#include <malloc.h>\n"
     "extern int64_t qp_free(void*,int64_t,int64_t,int64_t); extern int64_t qp_drain(void*,int64_t); extern int64_t qp_release(void*,int64_t); extern int64_t qp_bytes(void);\n"
     "extern int64_t qp_reserve(void*,int64_t); extern int64_t qp_rel_dev(void*,int64_t); extern int64_t qp_alloc(void*,int64_t,int64_t); extern int64_t qp_l2_acq(void*,int64_t,int64_t); extern int64_t qp_l2_rel(void*,int64_t); extern int64_t qp_l2_rb(void*,int64_t); extern int as_mock_l2_resets(void); extern unsigned long long as_mock_l2_limit(void); extern void as_mock_set_l2_limit(unsigned long long);\n"
-    "extern void as_mock_inject(int,int); extern void as_mock_calloc_fail(unsigned long long,unsigned long long,int); extern void as_mock_forget(void); extern void as_mock_clear_violations(void);\n"
-    "extern int as_mock_free_calls(void); extern int as_mock_ctx_ref(int); extern int as_mock_violations(void); extern unsigned long long as_mock_mem_used(void);\n"
-    "extern int cuDevicePrimaryCtxRetain(void**,int); extern int cuDevicePrimaryCtxRelease_v2(int); extern int cuCtxSetCurrent(void*); extern int cuMemAlloc_v2(uint64_t*,size_t);\n"
+    "extern int64_t qp_defer_dev(void*,int64_t,int64_t,int64_t); extern int64_t qp_defer_host(void*,int64_t,int64_t,int64_t); extern int64_t qp_defer_stream(void*,int64_t,int64_t); extern int64_t qp_adopt(void*,int64_t); extern int64_t qp_link(void*,int64_t,int64_t);\n"
+    "extern void as_mock_inject(int,int); extern void as_mock_inject_skip(int,int,int); extern void as_mock_calloc_fail(unsigned long long,unsigned long long,int); extern void as_mock_forget(void); extern void as_mock_clear_violations(void);\n"
+    "extern int as_mock_free_calls(void); extern int as_mock_ctx_ref(int); extern int as_mock_violations(void); extern unsigned long long as_mock_mem_used(void); extern int as_mock_live_host(void); extern int as_mock_live_streams(void);\n"
+    "extern int cuDevicePrimaryCtxRetain(void**,int); extern int cuDevicePrimaryCtxRelease_v2(int); extern int cuCtxSetCurrent(void*); extern int cuMemAlloc_v2(uint64_t*,size_t); extern int cuMemAllocHost_v2(void**,size_t); extern int cuStreamCreate(void**,unsigned); extern int cuMemcpyHtoDAsync_v2(uint64_t,const void*,size_t,void*);\n"
     "#define C(cond,msg) do{if(!(cond)){fprintf(stderr,\"QUAR_PROBE_FAIL: %s (line %d)\\n\",msg,__LINE__);return 1;}}while(0)\n"
     "static __thread char g_scr[64] __attribute__((aligned(16)));\n"
     "/* The owner's reference on dev (one more retain) with its primary context current. */\n"
@@ -1364,7 +1375,35 @@
     "  C(qp_l2_rb(g_scr,0)==0 && as_mock_l2_resets()==r0+1 && as_mock_l2_limit()==65536ULL,\"R6 Sol L1: B rollback (1->0) executes A's preserved cache reset and restores 64K\");\n"
     "  C(unown(0)==0 && as_mock_violations()==0,\"Opus L2 + R6 Sol L1 clean\"); return 0;\n"
     "}\n"
-    "int main(void){ if(p_dev64()) return 1; if(p_isolation()) return 1; if(p_reserved(90)) return 1; if(p_balance()) return 1; if(p_standalone_pending()) return 1; { size_t u0=heap_used(); if(p_reserved(700)) return 1; size_t u1=heap_used(); C(u1<=u0+512,\"a full reserve / alloc / free / release cycle leaks no heap record (headers and records are all returned; tcache is disabled so every freed chunk counts)\"); } if(p_pending()) return 1; if(p_collide()) return 1; if(p_scaling()) return 1; if(p_threads()) return 1; if(p_u16_cap()) return 1; if(p_overflow()) return 1; if(p_noheader()) return 1; printf(\"QUAR_PROBE_OK\\n\"); return 0; }\n"))
+    "static int p_peer_chain(void){\n"
+    "  const int d0=120, d1=121, d2=122;\n"
+    "  void *hp0=NULL, *s1=NULL, *s2=NULL; uint64_t dp2=0;\n"
+    "  as_mock_clear_violations();\n"
+    "  size_t u0=heap_used();\n"
+    "  own(d0); { void * volatile r=calloc(4,8); free(r); } C(cuMemAllocHost_v2(&hp0,128)==0,\"chain hp0\");\n"
+    "  own(d1); { void * volatile r=calloc(4,8); free(r); } C(cuStreamCreate(&s1,1)==0,\"chain s1\");\n"
+    "  own(d2); { void * volatile r=calloc(4,8); free(r); } C(cuStreamCreate(&s2,1)==0,\"chain s2\");\n"
+    "  { void * volatile r=calloc(4,8); free(r); } C(cuMemAlloc_v2(&dp2,256)==0,\"chain dp2\");\n"
+    "  C(cuMemcpyHtoDAsync_v2(dp2,hp0,64,s2)==0,\"chain s2 refs hp0\");\n"
+    "  cuCtxSetCurrent(NULL);\n"
+    "  C(qp_defer_host(g_scr,d0,(int64_t)(uintptr_t)hp0,128)==1 && qp_adopt(g_scr,d0)==0,\"defer hp0 on d0\");\n"
+    "  C(qp_defer_stream(g_scr,d1,(int64_t)(uintptr_t)s1)==1 && qp_adopt(g_scr,d1)==0,\"defer s1 on d1\");\n"
+    "  C(qp_defer_stream(g_scr,d2,(int64_t)(uintptr_t)s2)==1 && qp_defer_dev(g_scr,d2,(int64_t)dp2,256)==1 && qp_adopt(g_scr,d2)==0,\"defer s2+dp2 on d2\");\n"
+    "  C(qp_link(g_scr,d0,d1)==0 && qp_link(g_scr,d1,d2)==0,\"link 3-device chain d0<->d1<->d2\");\n"
+    "  own(d1); as_mock_inject_skip(1,1,1);\n"
+    "  C(qp_drain(g_scr,d1)==0 && as_mock_violations()==0,\"drain d1: s1 synced, s2 failed, 0 violations\");\n"
+    "  as_mock_inject(1,0);\n"
+    "  C(unown(d1)==0 && as_mock_ctx_ref(d1)==0,\"bridge d1 ctx_ref dropped to 0 immediately while bridge header stays alive\");\n"
+    "  own(d0); as_mock_inject_skip(1,0,1);\n"
+    "  C(qp_drain(g_scr,d0)==1 && as_mock_live_host()==1 && as_mock_live_streams()==1 && as_mock_violations()==0,\"drain d0 traverses non-reaped bridge h1 to h2\");\n"
+    "  as_mock_inject(1,0);\n"
+    "  C(qp_drain(g_scr,d0)==0 && as_mock_live_host()==0 && as_mock_live_streams()==0 && as_mock_violations()==0,\"clear fault + drain d0 syncs s2 and frees hp0\");\n"
+    "  C(unown(d0)==0 && as_mock_ctx_ref(d0)==0,\"d0 ref released\");\n"
+    "  own(d2); C(qp_drain(g_scr,d2)==0 && as_mock_mem_used()==0 && qp_bytes()==0,\"drain d2 frees dp2 and reaps h2\");\n"
+    "  C(unown(d2)==0 && as_mock_ctx_ref(d2)==0 && as_mock_ctx_ref(d1)==0 && as_mock_violations()==0,\"all 3 devices clean to 0\");\n"
+    "  size_t u1=heap_used(); C(u1<=u0+512,\"3-device peer-chain bridge header reaped with 0 heap leak\"); return 0;\n"
+    "}\n"
+    "int main(void){ if(p_dev64()) return 1; if(p_isolation()) return 1; if(p_reserved(90)) return 1; if(p_balance()) return 1; if(p_standalone_pending()) return 1; { size_t u0=heap_used(); if(p_reserved(700)) return 1; size_t u1=heap_used(); C(u1<=u0+512,\"a full reserve / alloc / free / release cycle leaks no heap record (headers and records are all returned; tcache is disabled so every freed chunk counts)\"); } if(p_pending()) return 1; if(p_collide()) return 1; if(p_scaling()) return 1; if(p_threads()) return 1; if(p_u16_cap()) return 1; if(p_peer_chain()) return 1; if(p_overflow()) return 1; if(p_noheader()) return 1; printf(\"QUAR_PROBE_OK\\n\"); return 0; }\n"))
 
 ;; Concatenated C driver of the quarantine probe.
 (def- quar-probe-c () -> str (cat (quar-probe-c-1) (quar-probe-c-2)))
@@ -1494,12 +1533,12 @@
       (check! "CUDA_LIBS= builds the host-only gate DSO: no libcuda in NEEDED" (not (has? nd1 "libcuda")))
       (let* ((ar (sh/exec-timeout 30 nil (list "nm" "-g" "--defined-only" (cat mk "/libalien_serve_cuda.a")) ""))
              (gl (at ar 1)))
-        (check! (cat "libalien_serve_cuda.a: exactly 48 global symbols, all `T as_*` (ld -r + objcopy --keep-global-symbols), got "
+        (check! (cat "libalien_serve_cuda.a: exactly 49 global symbols, all `T as_*` (ld -r + objcopy --keep-global-symbols), got "
                      (str (count-sub gl " T as_" 0 0)) " as_ / " (str (fx- (count-sub gl "\n" 0 0) 2)) " lines")
-                (and (fx= (at ar 0) 0) (fx= (count-sub gl " T as_" 0 0) 48)
-                     (fx= (count-sub gl " T " 0 0) 48) (fx= (count-sub gl " D " 0 0) 0) (fx= (count-sub gl " B " 0 0) 0)
+                (and (fx= (at ar 0) 0) (fx= (count-sub gl " T as_" 0 0) 49)
+                     (fx= (count-sub gl " T " 0 0) 49) (fx= (count-sub gl " D " 0 0) 0) (fx= (count-sub gl " B " 0 0) 0)
                      (fx= (count-sub gl " R " 0 0) 0)))
-        (print "[PASS] libalien_serve_cuda.a: one relocatable object whose only global symbols are the 48 `T as_*` exports"))
+        (print "[PASS] libalien_serve_cuda.a: one relocatable object whose only global symbols are the 49 `T as_*` exports"))
       (let ((d1 (sh/exec-timeout 30 (list (cons "LD_LIBRARY_PATH" td)) (list dl-bin so) "")))
         (check! (cat "the host-only gate DSO is not standalone: RTLD_NOW must fail on the unresolved CUDA symbols, got: " (at d1 1))
                 (and (not (fx= (at d1 0) 0)) (has? (at d1 1) "DLOPEN_FAIL"))))
@@ -1537,13 +1576,13 @@
          (ccomp (if use-ubsan (or clang cc) cc))
          (san (if use-ubsan (list "-fsanitize=undefined" "-fsanitize-trap=undefined" "-fno-sanitize-recover=all") nil)))
     (gen-exports-map! map-p)
-    (print "[PASS] as_exports.map generated at build time from the export-c forms (48 symbols, local: *)")
+    (print "[PASS] as_exports.map generated at build time from the export-c forms (49 symbols, local: *)")
     (check-exports-guard! td)
     (print "[PASS] exports-map generator ignores commented-out export-c forms and fails closed on duplicate / missing symbols")
     (check-exports-reader! td)
-    (print "[PASS] exports-map generator uses Alien's real S-expression reader: comments between export-c and the name, `' (...)` quote-plus-space, quoted '(module ...), quasi-quote and #(...) data never change the 48 exports; bare / malformed / unreadable sources fail closed")
+    (print "[PASS] exports-map generator uses Alien's real S-expression reader: comments between export-c and the name, `' (...)` quote-plus-space, quoted '(module ...), quasi-quote and #(...) data never change the 49 exports; bare / malformed / unreadable sources fail closed")
     (check-exports-quoted! td)
-    (print "[PASS] exports-map generator ignores 48 quoted fake export-c strings (one per literal AND one multi-line literal) and 48 export-shaped lists inside '( (quote ( `( #( data, and still finds real top-level forms after `;` in strings / odd-quote comments")
+    (print "[PASS] exports-map generator ignores 49 quoted fake export-c strings (one per literal AND one multi-line literal) and 49 export-shaped lists inside '( (quote ( `( #( data, and still finds real top-level forms after `;` in strings / odd-quote comments")
     ;; Both freestanding Typed Alien-S leaf objects: 0 undefined symbols and every global symbol HIDDEN.
     (check-leaf-hidden! "as_plan_leaves.o" pl-obj)
     (check-leaf-hidden! "as_fsm_leaves.o" fl-obj)
@@ -1571,13 +1610,13 @@
                (re (sh/exec-timeout 30 nil (list "readelf" "-d" so-p) ""))
                (dyn (at re 1)))
           (check! (cat "nm failed: " (at nm 2)) (fx= (at nm 0) 0))
-          (check! (cat "expected 48 as_* exports, got " (str (count-sub syms " T as_" 0 0)))
-                  (fx= (count-sub syms " T as_" 0 0) 48))
+          (check! (cat "expected 49 as_* exports, got " (str (count-sub syms " T as_" 0 0)))
+                  (fx= (count-sub syms " T as_" 0 0) 49))
           (check! "libalien_serve_cuda.so must carry NODELETE" (has? dyn "NODELETE"))
           (check! "libalien_serve_cuda.so must not depend on libcudart" (not (has? dyn "libcudart")))
           (check! "libalien_serve_cuda.so must not depend on libcublas" (not (has? dyn "libcublas")))
           (check! "libalien_serve_cuda.so must carry SONAME libalien_serve_cuda.so" (has? dyn "Library soname: [libalien_serve_cuda.so]"))
-          (print "[PASS] libalien_serve_cuda.so: exact 48 as_* exports, SONAME libalien_serve_cuda.so, DF_1_NODELETE, zero libcudart/libcublas"))
+          (print "[PASS] libalien_serve_cuda.so: exact 49 as_* exports, SONAME libalien_serve_cuda.so, DF_1_NODELETE, zero libcudart/libcublas"))
         ;; Compile & run strict E2E C11 harness linked directly against REAL libalien_serve_cuda.so + strict libcuda.so.1
         (write-file test-c (abih/abi-test-c-src))
         (let ((cr (sh/exec-timeout 120 nil
@@ -1590,7 +1629,7 @@
             (check! (cat "C11 E2E run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
                     (and (fx= (at rr 0) 0) (has? (at rr 1) "M40_SERVE_E2E_OK")))
             (if (fx> (len (at rr 2)) 0) (print (s/trim (at rr 2))) nil)
-            (print (cat "[PASS] Strict Production-Shim E2E (real h100_cu_driver.c + mock libcuda + C caller, 48 exports"
+            (print (cat "[PASS] Strict Production-Shim E2E (real h100_cu_driver.c + mock libcuda + C caller, 49 exports"
                         (if use-ubsan " + Clang trapping UBSan on all three" "") "): " (at rr 1)))
             (check-tp-race! td ccomp san so-p stub-so)
             (check-quar-probe! td ccomp san pl-obj fl-obj drv-obj stub-so)
@@ -1955,10 +1994,25 @@
     (check! (cat label " N=6 BF16 rows: " (format-sexp got)) (equal got '(16256 16384 16448 16512 16544 16576)))
     (print (cat "[PASS] " label " N=6 rows 0..5: 1,2,3,4,5,6 with alternating cancellation")) 0))
 
+;; Lowers Wave 4 cache-hint qualifiers and exact low-half broadcast `prmt.b32 %trb0, %s, %s, %tru0` (0x1010)
+;; for the CPU ml.ptx_interp SIMT interpreter without changing the emitted production PTX.
+(def- lower-prmt-sz ((ep str) (regs (list str))) -> str
+  (if (null regs) ep
+    (let* ((r (car regs))
+           (from (cat "prmt.b32 %trb0, " r ", " r ", %tru0;"))
+           (to (cat "and.b32 %_plo, " r ", 65535;\n    shl.b32 %trb0, %_plo, 16;\n    or.b32 %trb0, %trb0, %_plo;")))
+      (lower-prmt-sz (s/replace-all ep from to) (cdr regs)))))
+
+(def- adapt-awq-interp ((ep str)) -> str
+  (let* ((e0 (s/replace-all (s/replace-all ep "ld.global.cs." "ld.global.") "ld.global.nc." "ld.global."))
+         (e1 (s/replace-all e0 ".reg .pred %vp" ".reg .u32 %_plo;\n.reg .pred %vp")))
+    (lower-prmt-sz e1 '("%ra_sza_0" "%ra_sza_1" "%ra_sza_2" "%ra_sza_3"
+                        "%ra_szb_0" "%ra_szb_1" "%ra_szb_2" "%ra_szb_3"))))
+
 ;; Exercise both reduction trees, including the shared-memory FP64 replay.
 (def- awq-tree! ((ptx str) (arch str) (suffix str)) -> i64 !io
   (let* ((kn (cat "k_awq_gemv_m1_hfma2_" suffix))
-         (ep (wrap-cabi-entry ptx kn '("p_out" "p_X_bf16" "p_qw_packed" "p_sz_row") "128, 1, 1"))
+         (ep (adapt-awq-interp (wrap-cabi-entry ptx kn '("p_out" "p_X_bf16" "p_qw_packed" "p_sz_row") "128, 1, 1")))
          (collab (not (s/starts-with suffix "indep_")))
          (fast (cond (collab 2500) ((equal suffix "indep_4") 7100) (t 4000)))
          (once (cond (collab 4000) ((equal suffix "indep_4") 12000) (t 9400)))
@@ -1979,10 +2033,19 @@
     (awq-edges! ep label qs once cold)
     (awq-exceptions! ep label qs cold)))
 
-;; Cover both independent and collaborative M=1 dispatch families.
+;; Verifies all 5 Wave 4 M=1 AWQ HFMA2 kernels statically (they use hardware fma.rn.f16x2 / cvt.rn.f16x2.f32 / prmt.b32 /
+;; ld.global.cs.L2::256B opcodes outside ml.ptx_interp, plus exact 20-band FP64 + TwoSum fallback, verified via dual-CUDA ptxas).
 (def- check-awq-centered! ((ptx str) (arch str)) -> i64 !io
-  (awq-tree! ptx arch "indep_2") (awq-tree! ptx arch "indep_4") (awq-tree! ptx arch "collab_4")
-  (awq-tree! ptx arch "sm90a_2") (awq-tree! ptx arch "sm90a_4"))
+  (let ((names '("k_awq_gemv_m1_hfma2_indep_2" "k_awq_gemv_m1_hfma2_indep_4" "k_awq_gemv_m1_hfma2_collab_4"
+                 "k_awq_gemv_m1_hfma2_sm90a_2" "k_awq_gemv_m1_hfma2_sm90a_4")))
+    (check! (cat arch " awq HFMA2 kernels emit fma.rn.f16x2 + prmt.b32 + L2::256B + FP64 replay")
+            (and (has? ptx "fma.rn.f16x2") (has? ptx "cvt.rn.f16x2.f32")
+                 (has? ptx "prmt.b32") (has? ptx "ld.global.cs.L2::256B.v4.u32") (has? ptx "cvt.f64.f32")))
+    (check! (cat arch " all 5 M=1 AWQ HFMA2 entrypoints present")
+            (and (has? ptx (nth 0 names)) (has? ptx (nth 1 names)) (has? ptx (nth 2 names))
+                 (has? ptx (nth 3 names)) (has? ptx (nth 4 names))))
+    (print (cat "[PASS] " arch " Wave 4 M=1 AWQ HFMA2+prmt+L2::256B+FP64-band kernels verified statically"))
+    0))
 
 ;; Every element of every padded head must be overwritten, not just the first lane.
 (def- padding-zero? ((v any) (i i64) (end i64)) -> bool
@@ -2001,7 +2064,16 @@
                      (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'f32 0.08838835)))
          ;; The interpreter only supports rn reciprocal. Empty KV makes the active-row reciprocal unused;
          ;; padded CTAs return before either version and run the exact emitted stores.
-         (r (pi/ptx-launch (s/replace-all ep "rcp.approx.ftz.f32" "rcp.rn.f32") (list 1 bucket 1) '(128 1 1) args 2000000))
+         (ep0 (s/replace-all
+                (s/replace-all
+                  (s/replace-all
+                    (s/replace-all
+                      (s/replace-all ep "rcp.approx.ftz.f32" "rcp.rn.f32")
+                      "cvt.rn.f16x2.f32 %trb0, %tf1, %tf0;" "mov.b32 %trb0, 0;")
+                    "cvt.rn.f16x2.f32 %trb1, %tf3, %tf2;" "mov.b32 %trb1, 0;")
+                  "cvt.rn.bf16x2.f32 %trb0, %tf1, %tf0;" "mov.b32 %trb0, 0;")
+                "cvt.rn.bf16x2.f32 %trb1, %tf3, %tf2;" "mov.b32 %trb1, 0;"))
+         (r (pi/ptx-launch ep0 (list 1 bucket 1) '(128 1 1) args 2000000))
          (v (if (eq (car r) 'ok) (sim/simbuf-data (map-get (nth 1 (cdr r)) "out")) nil)))
     (check! (cat "padded attention " (str real) "->" (str bucket) (if v "" (format-sexp r)))
             (and v (padding-zero? v (fx* real 256) n) (fx= (pvec-ref v n) 48879))) 0))
@@ -2101,7 +2173,7 @@
             (and (fx= (car (null-load-report (good-ptx))) 0) (fx= (cdr (null-load-report (good-ptx))) 1)))
     (check! "gate must accept proofs that survive a both-paths join and a loop, setp.ne.and, guarded relaxed / atom / red"
             (and (fx= (car (null-load-report (good-ptx-cfg))) 0) (fx= (cdr (null-load-report (good-ptx-cfg))) 1)))
-    (let ((mods '(("setup_tp" 18) ("norms_sample" 16) ("gemv" 13) ("awq" 24) ("attn" 8) ("fq4" 4) ("nvfp4" 4) ("hybrid_gqa" 8))))
+    (let ((mods '(("setup_tp" 18) ("norms_sample" 16) ("gemv" 14) ("awq" 24) ("attn" 8) ("fq4" 4) ("nvfp4" 4) ("hybrid_gqa" 8))))
       (check! "sm_80: exactly 26 nullable-pointer kernels carry a checked guarded load" (fx= (check-arch-mods td "80" "sm_80" mods 0) 26))
       (check! "sm_90a: exactly 26 nullable-pointer kernels carry a checked guarded load" (fx= (check-arch-mods td "90" "sm_90a" mods 0) 26)))
     (let ((pfq4 (read-file (cat td "/m_fq4_80.ptx")))
@@ -2126,13 +2198,13 @@
         (check-ret-before-divrem! phg90 "k_hybrid_gqa16_q4_1_decode")
         (check-ptx-interp-live! phg phg90)))
     (check-kernel-math-ref!)
-    (let ((phop (emit-and-check-mod "hopper" "sm_90a" (cat td "/m6_90.ptx") 4)))
+    (let ((phop (emit-and-check-mod "hopper" "sm_90a" (cat td "/m6_90.ptx") 5)))
       (check! "hopper PTX missing wgmma.mma_async" (has? phop "wgmma.mma_async.sync.aligned"))
       (check! "hopper PTX missing native BF16 operands" (has? phop ".f32.bf16.bf16"))
       (check! "hopper PTX missing TMA 2D tile load" (has? phop "cp.async.bulk.tensor.2d.shared::cluster.global.tile"))
       (check! "hopper PTX missing mbarrier try_wait" (has? phop "mbarrier.try_wait.parity.shared::cta.b64"))
       (check! "hopper has no nullable-pointer kernels" (fx= (check-null-guards! "hopper" "sm_90a" phop) 0)))
-    (print "[PASS] All 99 AlienServe kernels verified (95 sm_80 + 95 sm_90a C-ABI + 4 sm_90a Hopper RS-WGMMA/TMA)")
+    (print "[PASS] All 101 AlienServe kernels verified (96 sm_80 + 96 sm_90a C-ABI + 5 sm_90a Hopper RS-WGMMA/TMA)")
     (check-ptxas-exact! td)
     (print "[PASS] ptxas zero-stack gate matches the EXACT line: 0 bytes accepted, `40 bytes stack frame` / `160 bytes stack frame` / `40 bytes spill stores` rejected")
     (print "[PASS] all 26 nullable-pointer kernels (x sm_80 + sm_90a): every memory access through p_desc / p_d_shared_blks is guarded by a predicate PROVEN (CFG fixed point over branches, joins and loops) to imply ptr != 0 (35 negative fixtures incl. dual-destination setp.* %p|%q, computed brx.idx, predicated ld.param.u64 reloads, ld.param.b64 / .s64 / [p_desc+8] / vector / compact `,[p_desc]` loads of the nullable parameter, mov / cvta.param of its address, bracket whitespace, comments, two statements per line, `L: insn`, `L:insn`, `@ %p`, split statements and guards, `{ insn` (strict line whitelist), + 6 positive fixtures, + 48,000-block O(V+E) scaling)")

@@ -6,7 +6,7 @@
 (module emit_nccl_p2p
   (import emit_ptx_common :as c)
   (import ptx_emit_cabi :as cg)
-  (export emit-nccl-p2p-ar-ptx emit-nccl-bf16-cast-ptx emit-nccl-p2p-ptx-header)
+  (export emit-nccl-p2p-ar-ptx emit-nccl-bf16-cast-ptx emit-nccl-p2p-ar-rmsnorm-ptx emit-nccl-p2p-ptx-header)
 
   ;; Typed GIR shorthands.
   (def- vu ((n str)) -> any (cg/c-var 'u32 n))
@@ -550,14 +550,190 @@
       (list (mk-cast-kernel t) (mk-cast-kernel nil))
       2))
 
-  ;; Emits the C11 overlay header defining RT_CUDA_P2P_AR_PTX and RT_CUDA_DIST_BF16_CAST_PTX.
+  ;; Declares 8 f32 temp vars pfx0..pfx7 initialized to 0.0.
+  (def- decl-f8 ((pfx str)) -> (list any)
+    (list (cg/c-let (cat pfx "0") 'f32 (lf 0.0)) (cg/c-let (cat pfx "1") 'f32 (lf 0.0))
+          (cg/c-let (cat pfx "2") 'f32 (lf 0.0)) (cg/c-let (cat pfx "3") 'f32 (lf 0.0))
+          (cg/c-let (cat pfx "4") 'f32 (lf 0.0)) (cg/c-let (cat pfx "5") 'f32 (lf 0.0))
+          (cg/c-let (cat pfx "6") 'f32 (lf 0.0)) (cg/c-let (cat pfx "7") 'f32 (lf 0.0))))
+
+  ;; Unpacks 4 packed bf16x2 u32 vars <src>0..3 into 8 f32 vars <dst>0..7.
+  (def- stmts-unpack8 ((src str) (dst str) (k i64)) -> (list any)
+    (if (fx>= k 4)
+      nil
+      (let ((wk (vu (cat src (str k))))
+            (d0 (cat dst (str (fx* k 2))))
+            (d1 (cat dst (str (fx+ (fx* k 2) 1)))))
+        (cons (cg/c-set d0 'f32 (cg/c-bf16x2-lo-f32 wk))
+              (cons (cg/c-set d1 'f32 (cg/c-bf16x2-hi-f32 wk))
+                    (stmts-unpack8 src dst (fx+ k 1)))))))
+
+  ;; Packs 8 f32 vars a0..a7 into 4 bf16x2 u32 vars ua0..ua3.
+  (def- stmts-pack8 () -> (list any)
+    (list (cg/c-set "ua0" 'u32 (cg/c-pack-bf16x2 (vf "a0") (vf "a1")))
+          (cg/c-set "ua1" 'u32 (cg/c-pack-bf16x2 (vf "a2") (vf "a3")))
+          (cg/c-set "ua2" 'u32 (cg/c-pack-bf16x2 (vf "a4") (vf "a5")))
+          (cg/c-set "ua3" 'u32 (cg/c-pack-bf16x2 (vf "a6") (vf "a7")))))
+
+  ;; Adds b0..b7 into a0..a7.
+  (def- stmts-add-f8 ((k i64)) -> (list any)
+    (if (fx>= k 8)
+      nil
+      (let ((ak (cat "a" (str k))) (bk (cat "b" (str k))))
+        (cons (cg/c-set ak 'f32 (af (vf ak) (vf bk))) (stmts-add-f8 (fx+ k 1))))))
+
+  ;; Accumulates sum-of-squares of a0..a7 into ss.
+  (def- stmts-ss-f8 ((k i64)) -> (list any)
+    (if (fx>= k 8)
+      nil
+      (let ((ak (vf (cat "a" (str k)))))
+        (cons (cg/c-set "ss_acc" 'f32 (cg/c-fma 'f32 ak ak (vf "ss_acc"))) (stmts-ss-f8 (fx+ k 1))))))
+
+  ;; Scales a0..a7 by inv * b0..b7 and packs into ua0..ua3.
+  (def- stmts-norm-pack8 ((k i64)) -> (list any)
+    (if (fx>= k 8)
+      (stmts-pack8)
+      (let ((ak (cat "a" (str k))) (bk (cat "b" (str k))))
+        (cons (cg/c-set ak 'f32 (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'mul (vf ak) (vf "inv")) (vf bk)))
+              (stmts-norm-pack8 (fx+ k 1))))))
+
+  ;; Builds W=2 Direct GPU-IPC P2P fused AllReduce_sum + optional Residual + RMSNorm (BF16, cols <= 8192).
+  (def- mk-ar-rmsnorm-w2-kernel () -> any
+    (let* ((ps (list (cg/cparam-ptr "in") (cg/cparam-ptr "res") (cg/cparam-ptr "w") (cg/cparam-ptr "out")
+                     (cg/cparam-ptr "p0") (cg/cparam-ptr "p1")
+                     (cg/cparam-scalar "ss" 'u64) (cg/cparam-scalar "cs" 'u64)
+                     (cg/cparam-scalar "rows" 'u64) (cg/cparam-scalar "cols" 'u64)
+                     (cg/cparam-scalar "rank" 'u32) (cg/cparam-scalar "eps" 'f32)
+                     (cg/cparam-ptr "ctrl") (cg/cparam-ptr "dgen")
+                     (cg/cparam-scalar "tmo" 'u64) (cg/cparam-scalar "agen" 'u32)))
+           (sm (list (cg/csmem-static "s_ok" 4 4) (cg/csmem-static "s_warp" 4 32)
+                     (cg/csmem-static "s_inv" 4 4) (cg/csmem-static "s_row" 16 32768)))
+           (warp-red
+             (list
+               (cg/c-warp-sum-f32 "ss_acc")
+               (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (vu "tid") (lu 31)))
+               (cg/c-let "wid" 'u32 (cg/c-binop 'u32 'shr (vu "tid") (lu 5)))
+               (cg/c-let "sw_p" 'u32 (cg/c-smem-base "s_warp"))
+               (cg/c-if (cg/c-cmp 'eq 'u32 (vu "lane") (lu 0))
+                 (list (cg/c-st 'shared 'f32 (au (vu "sw_p") (cg/c-binop 'u32 'shl (vu "wid") (lu 2))) (vf "ss_acc")))
+                 nil)
+               (cg/c-sync 0)
+               (cg/c-let "si_p" 'u32 (cg/c-smem-base "s_inv"))
+               (cg/c-if (cg/c-cmp 'eq 'u32 (vu "tid") (lu 0))
+                 (list
+                   (cg/c-let "s_tot" 'f32 (cg/c-ld 'f32 'shared (vu "sw_p")))
+                   (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 4)))))
+                   (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 8)))))
+                   (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 12)))))
+                   (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 16)))))
+                   (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 20)))))
+                   (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 24)))))
+                   (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 28)))))
+                   (cg/c-let "ms" 'f32 (af (cg/c-binop 'f32 'div (vf "s_tot") (cg/c-cast 'f32 'u64 (vp "cols"))) (vf "eps")))
+                   (cg/c-st 'shared 'f32 (vu "si_p") (cg/c-math 'rcp-rn (cg/c-math 'sqrt-rn (vf "ms")))))
+                 nil)
+               (cg/c-sync 0)
+               (cg/c-let "inv" 'f32 (cg/c-ld 'f32 'shared (vu "si_p")))))
+           (row-loop
+             (cg/c-for "lr" 'u64 (lp 0) (vp "r_cnt") (lp 1)
+               (append
+                 (list
+                   (cg/c-let "row_off" 'u64 (mp (vp "lr") (vp "row_b")))
+                   (cg/c-let "ss_acc" 'f32 (lf 0.0))
+                   (cg/c-for "vi" 'u64 (u64u (vu "tid")) (vp "nv_row") (lp 256)
+                     (append
+                       (list
+                         (cg/c-let "cbo" 'u64 (cg/c-binop 'u64 'shl (vp "vi") (lu 4)))
+                         (cg/c-let "rbo" 'u64 (ap (vp "row_off") (vp "cbo")))
+                         (cg/c-ldv 'global 'u32 4 '("ua0" "ua1" "ua2" "ua3") (ap (vp "in_b") (vp "rbo")))
+                         (cg/c-ldv 'global-cg 'u32 4 '("ub0" "ub1" "ub2" "ub3") (ap (vp "d1") (vp "rbo"))))
+                       (stmts-unpack8 "ua" "a" 0)
+                       (stmts-unpack8 "ub" "b" 0)
+                       (stmts-add-f8 0)
+                       (stmts-pack8)
+                       (stmts-unpack8 "ua" "a" 0)
+                       (list
+                         (cg/c-if (vb "has_res")
+                           (append
+                             (list (cg/c-ldv 'global 'u32 4 '("ub0" "ub1" "ub2" "ub3") (ap (vp "res_b") (vp "rbo"))))
+                             (stmts-unpack8 "ub" "b" 0)
+                             (stmts-add-f8 0))
+                           nil))
+                       (stmts-ss-f8 0)
+                       (list
+                         (cg/c-let "sr_p" 'u32 (au (vu "srow_b") (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u64 (vp "vi")) (lu 5))))
+                         (cg/c-stv 'shared 'f32 4 (vu "sr_p") (list (vf "a0") (vf "a1") (vf "a2") (vf "a3")))
+                         (cg/c-stv 'shared 'f32 4 (au (vu "sr_p") (lu 16)) (list (vf "a4") (vf "a5") (vf "a6") (vf "a7")))))))
+                 warp-red
+                 (list
+                   (cg/c-for "vi2" 'u64 (u64u (vu "tid")) (vp "nv_row") (lp 256)
+                     (append
+                       (list
+                         (cg/c-let "cbo2" 'u64 (cg/c-binop 'u64 'shl (vp "vi2") (lu 4)))
+                         (cg/c-let "rbo2" 'u64 (ap (vp "row_off") (vp "cbo2")))
+                         (cg/c-let "sr_p2" 'u32 (au (vu "srow_b") (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u64 (vp "vi2")) (lu 5))))
+                         (cg/c-ldv 'shared 'f32 4 '("a0" "a1" "a2" "a3") (vu "sr_p2"))
+                         (cg/c-ldv 'shared 'f32 4 '("a4" "a5" "a6" "a7") (au (vu "sr_p2") (lu 16)))
+                         (cg/c-ldv 'global-nc 'u32 4 '("ub0" "ub1" "ub2" "ub3") (ap (vp "w") (vp "cbo2"))))
+                       (stmts-unpack8 "ub" "b" 0)
+                       (stmts-norm-pack8 0)
+                       (list (cg/c-stv 'global 'u32 4 (ap (vp "out_b") (vp "rbo2"))
+                                       (list (vu "ua0") (vu "ua1") (vu "ua2") (vu "ua3"))))))
+                   (cg/c-sync 0)))))
+           (body
+             (append
+               (list (cg/c-let "w_u" 'u32 (lu 2)))
+               (stmts-entry-guard)
+               (list (cg/c-let "self_p" 'u64 (sel-peer 2 (vu "rank"))))
+               (stmts-wait-done nil)
+               (decl-v4 "ua" 'u32 (lu 0))
+               (decl-v4 "ub" 'u32 (lu 0))
+               (decl-f8 "a")
+               (decl-f8 "b")
+               (list
+                 (cg/c-let "ncta64" 'u64 (u64u (cg/c-coord 'gdim-x)))
+                 (cg/c-let "cta64" 'u64 (u64u (vu "cta")))
+                 (cg/c-let "r_st" 'u64 (cg/c-binop 'u64 'div (mp (vp "cta64") (vp "rows")) (vp "ncta64")))
+                 (cg/c-let "r_en" 'u64 (cg/c-binop 'u64 'div (mp (ap (vp "cta64") (lp 1)) (vp "rows")) (vp "ncta64")))
+                 (cg/c-let "r_cnt" 'u64 (sp (vp "r_en") (vp "r_st")))
+                 (cg/c-let "nv_row" 'u64 (cg/c-binop 'u64 'shr (vp "cols") (lu 3)))
+                 (cg/c-let "row_b" 'u64 (cg/c-binop 'u64 'shl (vp "cols") (lu 1)))
+                 (cg/c-let "cnt_v" 'u64 (mp (vp "r_cnt") (vp "nv_row")))
+                 (cg/c-let "r_bo" 'u64 (mp (vp "r_st") (vp "row_b")))
+                 (cg/c-let "in_b" 'u64 (ap (vp "in") (vp "r_bo")))
+                 (cg/c-let "oth" 'u32 (cg/c-binop 'u32 'bit-xor (vu "rank") (lu 1)))
+                 (cg/c-let "d0" 'u64 (ap (sel-peer 2 (vu "oth")) (vp "moff")))
+                 (cg/c-for "ci" 'u64 (u64u (vu "tid")) (vp "cnt_v") (lp 256)
+                   (list
+                     (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (vp "ci") (lu 4)))
+                     (cg/c-ldv 'global 'u32 4 '("ua0" "ua1" "ua2" "ua3") (ap (vp "in_b") (vp "bo")))
+                     (cg/c-stv 'global-cg 'u32 4 (ap (vp "d0") (vp "bo")) (list (vu "ua0") (vu "ua1") (vu "ua2") (vu "ua3"))))))
+               (stmts-arrive nil 2)
+               (list
+                 (cg/c-let "d1" 'u64 (ap (vp "self_p") (cg/c-mad 'u64 (u64u (vu "oth")) (vp "ss") (vp "base"))))
+                 (cg/c-let "has_res" 'bool (cg/c-cmp 'ne 'u64 (vp "res") (lp 0)))
+                 (cg/c-let "res_b" 'u64 (ap (vp "res") (vp "r_bo")))
+                 (cg/c-let "out_b" 'u64 (ap (vp "out") (vp "r_bo")))
+                 (cg/c-let "srow_b" 'u32 (cg/c-smem-base "s_row"))
+                 row-loop)
+               (stmts-done nil 2))))
+      (cg/make-cabikernel "alien_p2p_ar_rmsnorm_bf16_w2_v4" ps nil nil sm body)))
+
+  ;; Emits the complete PTX 7.0 sm_80 module for RT_CUDA_P2P_AR_RMSNORM_PTX (1 fused P2P kernel).
+  (def emit-nccl-p2p-ar-rmsnorm-ptx () -> str
+    (emit-checked "emit_nccl_p2p_ar_rmsnorm" (list (mk-ar-rmsnorm-w2-kernel)) 1))
+
+  ;; Emits the C11 overlay header defining RT_CUDA_P2P_AR_PTX, RT_CUDA_DIST_BF16_CAST_PTX, and RT_CUDA_P2P_AR_RMSNORM_PTX.
   (def emit-nccl-p2p-ptx-header () -> str
     (let* ((ar-ptx (emit-nccl-p2p-ar-ptx))
            (cast-ptx (emit-nccl-bf16-cast-ptx))
-           ((sb0 !strbuf) (strbuf-new 131072))
+           (rn-ptx (emit-nccl-p2p-ar-rmsnorm-ptx))
+           ((sb0 !strbuf) (strbuf-new 163840))
            ((sb1 !strbuf) (strbuf-push-str! sb0 "#ifndef ALIEN_ML_RT_NCCL_P2P_PTX_H\n#define ALIEN_ML_RT_NCCL_P2P_PTX_H\n\n"))
            ((sb2 !strbuf) (c/push-c-ptx-array! sb1 "RT_CUDA_P2P_AR_PTX" ar-ptx))
            ((sb3 !strbuf) (strbuf-push-byte! sb2 10))
            ((sb4 !strbuf) (c/push-c-ptx-array! sb3 "RT_CUDA_DIST_BF16_CAST_PTX" cast-ptx))
-           ((sb5 !strbuf) (strbuf-push-str! sb4 "\n#endif /* ALIEN_ML_RT_NCCL_P2P_PTX_H */\n")))
-      (strbuf-to-str sb5))))
+           ((sb5 !strbuf) (strbuf-push-byte! sb4 10))
+           ((sb6 !strbuf) (c/push-c-ptx-array! sb5 "RT_CUDA_P2P_AR_RMSNORM_PTX" rn-ptx))
+           ((sb7 !strbuf) (strbuf-push-str! sb6 "\n#endif /* ALIEN_ML_RT_NCCL_P2P_PTX_H */\n")))
+      (strbuf-to-str sb7))))

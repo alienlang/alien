@@ -1,12 +1,12 @@
 ;;; ext/ml/serve/as_ptx_all.aln -- Pure-Alien (--caps none) 9-module AlienServe PTX bundle.
 ;;;
-;;; Covers all 99 AlienServe GPU kernels (95 sm_80/sm_90a C-ABI + 4 sm_90a Hopper WGMMA+TMA):
+;;; Covers all 101 AlienServe GPU kernels (96 sm_80/sm_90a C-ABI + 5 sm_90a Hopper WGMMA+TMA):
 ;;;   Mod 1 (setup_tp,     18 kernels): setup(5) + signals(6) + tp(7)
 ;;;   Mod 2 (norms_sample, 16 kernels): norms/epilogues(10) + sample/fsm/spec(6)
-;;;   Mod 3 (gemv,         13 kernels): bf16 gemv(8) + awq repack/dequant(5)
+;;;   Mod 3 (gemv,         14 kernels): bf16 gemv(9) + awq repack/dequant(5)
 ;;;   Mod 4 (awq,          24 kernels): probe(1) + awq gemv(11) + marlin v4/v7/outer128(12)
 ;;;   Mod 5 (attn,          8 kernels): decode(5) + prefill(3)
-;;;   Mod 6 (hopper,        4 kernels): sm_90a Hopper WGMMA+TMA AWQ(4)
+;;;   Mod 6 (hopper,        5 kernels): sm_90a Hopper WGMMA+TMA AWQ(5)
 ;;;   Mod 7 (fq4,           4 kernels): group-256 asymmetric INT4 GEMV/SwiGLU/MMA(4)
 ;;;   Mod 8 (nvfp4,         4 kernels): OCP NVFP4 fp4_e2m1 + fp8_e4m3fn gs=16 GEMV/SwiGLU/MMA(4)
 ;;;   Mod 9 (hybrid_gqa,    8 kernels): SWA ring/NoPE Q4_1 KV, 16:1 GQA+splitK+gate, fused norm, LM-head(8)
@@ -50,7 +50,7 @@
   (def as-norms-sample-ptx-str ((arch sym)) -> str
     (emit-cabi-arch arch (append (norms/norm-kernels) (sf/sample-fsm-kernels))))
 
-  ;; Emits Module 3 (gemv, 13 kernels) for arch ('sm_80 or 'sm_90a).
+  ;; Emits Module 3 (gemv, 14 kernels) for arch ('sm_80 or 'sm_90a).
   (def as-gemv-ptx-str ((arch sym)) -> str
     (emit-cabi-arch arch (gemv/gemv-kernels arch)))
 
@@ -82,26 +82,23 @@
           (append (tp/tp-kernels)
             (append (norms/norm-kernels) (sf/sample-fsm-kernels)))))))
 
-  ;; Emits combined projections module (gemv + awq, 37 kernels <= 48) for default BF16/AWQ arch-keyed pinning.
+  ;; Emits combined projections module (gemv + awq, 38 kernels <= 48) for default BF16/AWQ arch-keyed pinning.
   ;; Optional quantization modules (as-fq4-ptx-str, as-nvfp4-ptx-str, as-hybrid-gqa-ptx-str) stay separate so
   ;; default BF16/AWQ engine creation pays zero extra JIT compilation overhead.
   (def as-proj-ptx-str ((arch sym)) -> str
     (emit-cabi-arch arch (append (gemv/gemv-kernels arch) (awq/awq-kernels arch))))
 
-  ;; Emits Module 6 (hopper, 4 sm_90a WGMMA+TMA kernels).
+  ;; Emits Module 6 (hopper, 5 sm_90a WGMMA+TMA kernels).
   (def as-hopper-ptx-str () -> str
     (unwrap-ptx (hop/emit-sm90-serve-module)))
 
-  ;; Verifies a C-ABI PTX module with ptx_emit_cabi_verify + Oracle 2 + ISA + ptx_parse.
+  ;; Verifies a C-ABI PTX module with ptx_emit_cabi_verify (which runs Oracle 2 verify-lowered-ptx-cabi:
+  ;; sound per-SMEM-object FIFO cp.async/TMA/proxy CFG + ISA + TMEM + ptx_parse) plus verify-lowered-ptx-isa (PTX >= 7.0 floor).
   (def verify-serve-cabi-ptx ((ptx str) (is90 bool)) -> (pair sym any)
     (let ((r1 (cv/verify-cabi-ptx ptx)))
       (if (not (eq (car r1) 'ok))
         r1
-        (let ((r2 (o2/verify-lowered-ptx-isa ptx)))
-          (cond
-            ((not (eq (car r2) 'ok)) r2)
-            (is90 (o2/verify-lowered-ptx-structure-sm90a ptx))
-            (t (o2/verify-lowered-ptx-structure ptx)))))))
+        (o2/verify-lowered-ptx-isa ptx))))
 
   ;; Verifies the sm_90a Hopper WGMMA+TMA PTX module via Oracle 2 Hopper + ISA + ptx_parse.
   (def verify-serve-hopper-ptx ((ptx str)) -> (pair sym any)

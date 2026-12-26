@@ -8,7 +8,8 @@
   (import as_quar :as quar)
   (import as_fsm_host :as fsmh)
   (export eng-alloc-host! eng-alloc-scratch! eng-alloc-kv! eng-kv-budget eng-alloc-kv-fixed!
-          eng-alloc-tp-host! eng-alloc-tp-dev! eng-init-l2-persist! defer-l2-all! eng-destroy! eng-destroy-keep-ctx! KV_HEADROOM_BYTES)
+          eng-alloc-tp-host! eng-alloc-tp-dev! eng-init-l2-persist! defer-l2-all! eng-free-graphs! eng-quarantine-all!
+          eng-destroy! eng-destroy-keep-ctx! KV_HEADROOM_BYTES)
 
   ;; Fixed driver/runtime headroom (512 MiB) kept free in addition to the (1 - gpu_mem_util) reserve.
   (def KV_HEADROOM_BYTES () -> i64 536870912)
@@ -40,12 +41,10 @@
   ;; On Rank 1 (ENG_TP_RANK != 0), skips Rank-0-only host validation tables (still allocates graph table).
   (def eng-alloc-host! ((eng int)) -> i64 !ffi
     (let* ((rk (cu/eng-i32 eng (cu/ENG_TP_RANK)))
-           (tp-graphs (and (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0))
-                           (not (fx= (cu/eng-i32 eng (cu/ENG_EN_GRAPHS)) 0))))
-           (gtab (if tp-graphs (cu/c-aligned-alloc64 896) 0)))
+           (gtab (cu/c-aligned-alloc64 896)))
       (cu/eng-set-u64 eng (cu/ENG_GRAPH_TAB) gtab)
       (cond
-        ((and tp-graphs (= gtab 0)) -1)
+        ((= gtab 0) -1)
         ((not (fx= rk 0)) 0)
         (t
          (let* ((btm (cu/c-calloc 663552 4))
@@ -78,7 +77,7 @@
       (cond
         ((not ok0) -1)
         ((not need-host-stage) 0)
-        ((and (fx= (alloc-pinned! eng (cu/ENG_H_DMA_STAGE) (stage-bytes h)) 0)
+        ((and (fx= (alloc-pinned! eng (cu/ENG_H_DMA_STAGE) (fx* (fx* (fx* 4 (cu/AS_MAX_TOKENS)) h) 2)) 0)
               (fx= (alloc-pinned! eng (cu/ENG_H_HOST_STAGE) (fx* (fx* (fx* 8 mfr) h) 2)) 0)
               (fx= (alloc-pinned! eng (cu/ENG_H_HOST_FLAGS) (fx* (fx* 8 mfr) 64)) 0))
          0)
@@ -128,6 +127,7 @@
                    (fx= (alloc-dev! eng (cu/ENG_DDMA_O) pb nil) 0)
                    (fx= (alloc-dev! eng (cu/ENG_DDMA_D) pb nil) 0)
                    (fx= (alloc-dev! eng (cu/ENG_DTP_META1) 64 nil) 0)
+                   (fx= (alloc-dev! eng (cu/ENG_DTP_DMA_SYNC) 256 nil) 0)
                    (or (not (fx= rk 0)) (fx= (alloc-dev! eng (cu/ENG_DLOGITS_FULL) (fx* (fx* mbat v) 2) nil) 0))))
          -1)
         (t
@@ -136,8 +136,9 @@
                (r3 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DDMA_O)) 0 pb st))
                (r4 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DDMA_D)) 0 pb st))
                (r5 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DTP_META1)) 0 64 st))
-               (sr (cu/wait-stream! eng st)))
-           (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= sr 0)) 0 -1))))))
+               (r6 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DTP_DMA_SYNC)) 0 256 st))
+               (sr (cu/cu-stream-sync st)))
+           (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= sr 0)) 0 -1))))))
 
   ;; Creates the stream and both completion events (each reserves its quarantine record first), storing each handle the
   ;; moment it exists.
@@ -175,7 +176,10 @@
            (v (fx/ (cu/info-i32 eng 32) tp))
            (qd-l (fx* nq 128)) (kvd-l (fx* nkv 128)) (qkv-n (fx+ qd-l (fx* 2 kvd-l)))
            (max-k (fxmax h (fxmax ffn qd-l)))
-           (max-n (fxmax (fxmax h v) (fxmax qkv-n (fx* 2 ffn)))))
+           (max-n (fxmax (fxmax h v) (fxmax qkv-n (fx* 2 ffn))))
+           (dpart-sz (fxmax (fx* (fx* (fx* 8 mbat) max-n) 4)
+                            (if (fx= (cu/info-i32 eng 4) (cu/AS_QUANT_AWQ_INT4))
+                              (fx* (fx* (fx* 3 ffn) h) 2) 0))))
       (if (and (fx= (alloc-dev! eng (cu/ENG_DHID) (fx* (fx* mtok h) 2) nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DNORM) (fx* (fx* mtok h) 2) nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DQKV) (fx* (fx* mtok qkv-n) 2) nil) 0)
@@ -188,7 +192,7 @@
                (fx= (alloc-dev! eng (cu/ENG_DLOG_HID) (fx* (fx* mbat h) 2) nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DLOGITS) (fx* (fx* mbat v) 2) nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DLOGITS1) (fx* (fx* mbat v) 2) nil) 0)
-               (fx= (alloc-dev! eng (cu/ENG_DPART) (fx* (fx* (fx* 8 mbat) max-n) 4) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DPART) dpart-sz nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DDEC_O) (fx* (fx* (fx* (fx* mbat nq) 16) 128) 4) nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DDEC_M) (fx* (fx* (fx* mbat nq) 16) 4) nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DDEC_L) (fx* (fx* (fx* mbat nq) 16) 4) nil) 0))
@@ -207,19 +211,18 @@
                (fx= (alloc-dev! eng (cu/ENG_DSHARED) 64 nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DTP_STAGE) st-bytes nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DTP_FLAGS) fl-bytes nil) 0)
-               ;; Local abort and DMA counters, then three cache-line-separated incoming flags.
-               (fx= (alloc-dev! eng (cu/ENG_DTP_ABORT) (if (fx= tp 2) 256 64) nil) 0)
+               (fx= (alloc-dev! eng (cu/ENG_DTP_ABORT) 64 nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DTP_EPOCH) (fx* (cu/AS_TP_MAX_FUSED_ROWS) 4) nil) 0)
                (fx= (alloc-dev! eng (cu/ENG_DTP_META) 64 nil) 0))
         (let ((r1 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DFSM_SID)) 255 (fx* mbat 4) st))
               (r2 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DFSM_ST)) 255 (fx* mbat 4) st))
               (r3 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DFSM_TAB)) 0 (fx* (cu/AS_FSM_MAX_SCHEMAS) 32) st))
-              (r4 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DTP_ABORT)) 0 (cu/eng-sized eng (cu/ENG_DTP_ABORT)) st))
+              (r4 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DTP_ABORT)) 0 64 st))
               (r5 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DTP_EPOCH)) 0 (fx* (cu/AS_TP_MAX_FUSED_ROWS) 4) st))
               (r6 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DBT)) 255 2621440 st))
               (r7 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DTP_FLAGS)) 0 fl-bytes st))
               (r8 (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DTP_STAGE)) 0 st-bytes st))
-              (sr (cu/wait-stream! eng st)))
+              (sr (cu/cu-stream-sync st)))
           (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0)
                    (fx= r6 0) (fx= r7 0) (fx= r8 0) (fx= sr 0)) 0 -1))
         -1)))
@@ -284,7 +287,7 @@
         (if (fx= rk 0) (cu/eng-set-u64 eng (cu/ENG_H_PHYS_REF) prf) nil)
         (if (or (not (fx= ar 0)) (and (fx= rk 0) (= prf 0))) -3
           (let* ((mr (cu/cu-memset-async (cu/eng-u64 eng (cu/ENG_DKV)) 0 kv-bytes st))
-                 (sr (cu/wait-stream! eng st)))
+                 (sr (cu/cu-stream-sync st)))
             (if (not (and (fx= mr 0) (fx= sr 0))) -4
               (progn
                 (ffi-write-i32 (+ eng (cu/ENG_INFO)) 40 n)
@@ -300,8 +303,7 @@
 
   ;; Configures opt-in persisting L2 cache limit (refcounted per device) and stream L2 access policy window on the
   ;; paged KV pool ONLY when enable_graphs == 2 and the device exposes both MAX_PERSISTING_L2_CACHE_SIZE (108) and
-  ;; MAX_ACCESS_POLICY_WINDOW_SIZE (109). Computes exact hitRatio = min(1.0, set_aside / window_bytes) and rolls back
-  ;; the previous L2 limit if cuStreamSetAttribute fails.
+  ;; MAX_ACCESS_POLICY_WINDOW_SIZE (109). Rolls back the previous L2 limit if cuStreamSetAttribute fails.
   (def eng-init-l2-persist! ((eng int)) -> i64 !ffi
     (if (not (fx= (cu/eng-i32 eng (cu/ENG_EN_GRAPHS)) 2))
       0
@@ -329,19 +331,7 @@
                   (progn (quar/l2-rollback! scr dev) 0)
                   (progn (cu/eng-set-u64 eng (cu/ENG_L2_PERSIST_BYTES) win-sz) 0)))))))))
 
-  ;; Destroys all cached CUgraphExec handles in ENG_GRAPH_CACHE[i..cap) via process quarantine after a confirmed drain.
-  (def- free-graphs-loop! ((eng int) (scr int) (dev i64) (i i64) (cap i64) (acc i64)) -> i64 !ffi
-    (if (fx>= i cap) acc
-      (let* ((off (fx+ (cu/ENG_GRAPH_CACHE) (fx* i 24)))
-             (ge (cu/eng-u64 eng (fx+ off 8)))
-             (q (if (= ge 0) 0 (quar/graph-exec-del! scr dev ge))))
-        (cu/eng-set-u64 eng off 0)
-        (cu/eng-set-u64 eng (fx+ off 8) 0)
-        (cu/eng-set-u64 eng (fx+ off 16) 0)
-        (free-graphs-loop! eng scr dev (fx+ i 1) cap (fx+ acc q)))))
-
   ;; Resets the stream L2 access policy window and releases this engine's per-device persisting L2 limit refcount.
-  ;; Safe to call on both clean and poisoned teardown whenever the primary context is current.
   (def- reset-l2-persist! ((eng int) (scr int) (dev i64)) -> i64 !ffi
     (let ((l2b (cu/eng-u64 eng (cu/ENG_L2_PERSIST_BYTES))))
       (if (= l2b 0) 0
@@ -351,17 +341,14 @@
           (cu/eng-set-u64 eng (cu/ENG_L2_PERSIST_BYTES) 0)
           0))))
 
-  ;; Host DMA fences reuse one BF16 projection plane per rank.
-  (def- stage-bytes ((h i64)) -> i64 (fx* (fx* 4 (cu/AS_MAX_TOKENS)) h))
-
-  ;; Detach exactly once without touching CUDA in an unknown context.
+  ;; Detaches one rank's persisting L2 ownership without touching CUDA (unlocked).
   (def- defer-l2! ((r int)) -> i64 !ffi
     (if (and (not (= r 0)) (not (= (cu/eng-u64 r (cu/ENG_L2_PERSIST_BYTES)) 0)))
       (progn (quar/l2-defer-release! (cu/eng-i32 r (cu/ENG_DEV_ID)))
              (cu/eng-set-u64 r (cu/ENG_L2_PERSIST_BYTES) 0)) nil)
     -24)
 
-  ;; A failed outer context guard prevents both drains. Preserve pending releases for later owners.
+  ;; Defers persisting L2 releases on both ranks when an outer context guard fails.
   (def defer-l2-all! ((eng int)) -> i64 !ffi
     (defer-l2! eng) (defer-l2! (cu/eng-u64 eng (cu/ENG_RANK1))) (cu/eng-poison! eng -22))
 
@@ -372,7 +359,7 @@
           (cu/ENG_DPROJ) (cu/ENG_DFFN) (cu/ENG_DMLP) (cu/ENG_DXF16) (cu/ENG_DLOG_HID) (cu/ENG_DLOGITS)
           (cu/ENG_DLOGITS1) (cu/ENG_DPART) (cu/ENG_DDEC_O) (cu/ENG_DDEC_M) (cu/ENG_DDEC_L) (cu/ENG_DFSM_SID)
           (cu/ENG_DFSM_ST) (cu/ENG_DFSM_TAB) (cu/ENG_DSHARED) (cu/ENG_DTP_STAGE) (cu/ENG_DTP_FLAGS)
-          (cu/ENG_DTP_ABORT) (cu/ENG_DTP_EPOCH) (cu/ENG_DTP_META) (cu/ENG_DTP_META1)
+          (cu/ENG_DTP_ABORT) (cu/ENG_DTP_EPOCH) (cu/ENG_DTP_META) (cu/ENG_DTP_META1) (cu/ENG_DTP_DMA_SYNC)
           (cu/ENG_DPROJ_O) (cu/ENG_DPROJ_D) (cu/ENG_DDMA_O) (cu/ENG_DDMA_D) (cu/ENG_DLOGITS_FULL)))
 
   ;; Frees (checked, through the process quarantine, with the exact size recorded at allocation) the device buffer stored
@@ -393,20 +380,20 @@
         (free-parked! eng scr dev (fx+ i 1) (fx+ acc q)))))
 
   ;; Destroys every cached CUgraphExec in eng's 56-slot graph table through the process quarantine; returns failed count.
-  (def- free-tp-graphs-loop! ((gtab int) (scr int) (dev i64) (i i64) (acc i64)) -> i64 !ffi
+  (def- free-graphs-loop! ((gtab int) (scr int) (dev i64) (i i64) (acc i64)) -> i64 !ffi
     (if (fx>= i 56) acc
       (let* ((off (fx* i 16))
              (ge (ffi-read-u64 gtab off))
              (q (if (= ge 0) 0 (quar/graph-exec-del! scr dev ge))))
         (ffi-write-u64 gtab off 0)
         (ffi-write-i32 gtab (fx+ off 8) 0)
-        (free-tp-graphs-loop! gtab scr dev (fx+ i 1) (fx+ acc q)))))
+        (free-graphs-loop! gtab scr dev (fx+ i 1) (fx+ acc q)))))
 
   ;; Destroys all cached CUDA graphs of eng and frees ENG_GRAPH_TAB (returns quarantined destroy count).
-  (def- eng-free-graphs! ((eng int) (scr int) (dev i64)) -> i64 !ffi
+  (def eng-free-graphs! ((eng int)) -> i64 !ffi
     (let ((gtab (cu/eng-u64 eng (cu/ENG_GRAPH_TAB))))
-      (if (= gtab 0) (free-graphs-loop! eng scr dev 0 (cu/ENG_GRAPH_CAP) 0)
-        (let ((q (free-tp-graphs-loop! gtab scr dev 0 0)))
+      (if (= gtab 0) 0
+        (let ((q (free-graphs-loop! gtab (+ eng (cu/ENG_SCR)) (cu/eng-i32 eng (cu/ENG_DEV_ID)) 0 0)))
           (cu/c-free gtab)
           (cu/eng-set-u64 eng (cu/ENG_GRAPH_TAB) 0)
           q))))
@@ -423,7 +410,7 @@
              (q4 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_H_SAMP_FL)) 128))
              (q5 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_TP_METABUF0)) 64))
              (q6 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_TP_METABUF1)) 64))
-             (q7 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_H_DMA_STAGE)) (stage-bytes h)))
+             (q7 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_H_DMA_STAGE)) (fx* (fx* (fx* 4 (cu/AS_MAX_TOKENS)) h) 2)))
              (q8 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_H_HOST_STAGE)) (fx* (fx* (fx* 8 mfr) h) 2)))
              (q9 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_H_HOST_FLAGS)) (fx* (fx* 8 mfr) 64))))
         (fx+ (fx+ (fx+ q0 q1) (fx+ q2 q3)) (fx+ (fx+ q4 q5) (fx+ (fx+ q6 q7) (fx+ q8 q9)))))))
@@ -444,25 +431,158 @@
            (d1 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_HDESC1)) (cu/AS_STEP_DESC_BYTES)))
            (r0 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_HRES0)) (cu/AS_STEP_RESULT_BYTES)))
            (r1 (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_HRES1)) (cu/AS_STEP_RESULT_BYTES)))
+           (hs (quar/free-host! scr dev (cu/eng-u64 eng (cu/ENG_H_SELFTEST)) 128))
            (qt (free-tp-pinned! eng scr dev)))
       (fx+ (fx+ (fx+ (fx+ e0 e1) (fx+ er0 er1)) (fx+ (fx+ ed0 ed1) (fx+ ej sq)))
-           (fx+ (fx+ (fx+ sc d0) (fx+ d1 r0)) (fx+ r1 qt)))))
+           (fx+ (fx+ (fx+ sc d0) (fx+ d1 r0)) (fx+ (fx+ r1 hs) qt)))))
 
   ;; Frees every device scratch/control buffer and the KV pool; returns the number of quarantined (failed) frees.
   (def- free-dev-bufs! ((eng int)) -> i64 !ffi
     (free-dev-list! eng (+ eng (cu/ENG_SCR)) (cu/eng-i32 eng (cu/ENG_DEV_ID)) (dev-buf-offsets) 0))
 
   ;; Drains one rank's compute and comm streams; returns 0 iff both succeeded and the rank is not quarantined.
-  (def- drain-rank! ((eng int) (until i64)) -> i64 !ffi
+  (def- drain-rank! ((eng int)) -> i64 !ffi
     (if (cu/quarantined? eng) -24
       (let* ((st (cu/eng-u64 eng (cu/ENG_STREAM)))
              (cs (cu/eng-u64 eng (cu/ENG_COMM_STREAM)))
-             (s1 (if (= st 0) 0 (cu/wait-until! eng st nil until t)))
-             (s2 (if (or (not (fx= s1 0)) (= cs 0)) s1 (cu/wait-until! eng cs nil until t))))
+             (s1 (if (= st 0) 0 (cu/cu-stream-sync st)))
+             (s2 (if (or (not (fx= s1 0)) (= cs 0)) s1 (cu/cu-stream-sync cs))))
         (if (fx= s2 0) 0 -24))))
 
+  ;; Active device ordinal of rank e (>= 0) iff e is non-NULL and retained its primary context (ENG_HAS_CTX >= 1), else -1.
+  ;; Prevents extracting an uninitialized ENG_DEV_ID == 0 from a Rank 1 record whose setup-device-ord! failed.
+  (def- eng-active-dev ((e int)) -> i64 !ffi
+    (if (or (= e 0) (fx< (cu/eng-i32 e (cu/ENG_HAS_CTX)) 1)) -1 (cu/eng-i32 e (cu/ENG_DEV_ID))))
+
+  ;; Quarantines every device buffer in offs without issuing any CUDA calls (caller holds quar/reg-lock!).
+  (def- defer-dev-list! ((eng int) (dev i64) (offs (list i64)) (acc i64)) -> i64 !ffi
+    (if (null offs) acc
+      (defer-dev-list! eng dev (cdr offs)
+        (fx+ acc (quar/defer-dev-locked! dev (cu/eng-u64 eng (car offs)) (cu/eng-sized eng (car offs)))))))
+
+  ;; Quarantines parked temporaries without calling CUDA (caller holds quar/reg-lock!).
+  (def- defer-parked! ((eng int) (dev i64) (i i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i 8) acc
+      (let* ((off (fx+ (cu/ENG_PARK) (fx* i 16)))
+             (q (quar/defer-dev-locked! dev (cu/eng-u64 eng off) (ffi-read-i64-fx eng (fx+ off 8)))))
+        (cu/eng-set-u64 eng off 0)
+        (defer-parked! eng dev (fx+ i 1) (fx+ acc q)))))
+
+  ;; Quarantines all cached CUgraphExec handles in eng's 56-slot table without calling CUDA (caller holds quar/reg-lock!).
+  (def- defer-graphs-loop! ((gtab int) (dev i64) (i i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i 56) acc
+      (let* ((off (fx* i 16))
+             (ge (ffi-read-u64 gtab off))
+             (q (if (= ge 0) 0 (quar/defer-gexec-locked! dev ge))))
+        (ffi-write-u64 gtab off 0)
+        (ffi-write-i32 gtab (fx+ off 8) 0)
+        (defer-graphs-loop! gtab dev (fx+ i 1) (fx+ acc q)))))
+
+  ;; Quarantines Rank-0 shared TP pinned host buffers without calling CUDA (caller holds quar/reg-lock!).
+  (def- defer-tp-pinned! ((eng int) (dev i64)) -> i64 !ffi
+    (if (not (fx= (cu/eng-i32 eng (cu/ENG_TP_RANK)) 0)) 0
+      (let* ((h (cu/info-i32 eng 8))
+             (mfr (let ((v (cu/eng-i32 eng (cu/ENG_MAX_FUSED)))) (if (fx> v 0) v (cu/AS_TP_MAX_FUSED_ROWS))))
+             (q0 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_H_ABORT)) 64))
+             (q1 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_H_ARGMAX)) 8192))
+             (q2 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_H_ARGMAX_FL)) 65536))
+             (q3 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_H_SAMP_SH)) 2048))
+             (q4 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_H_SAMP_FL)) 128))
+             (q5 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_TP_METABUF0)) 64))
+             (q6 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_TP_METABUF1)) 64))
+             (q7 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_H_DMA_STAGE)) (fx* (fx* (fx* 4 (cu/AS_MAX_TOKENS)) h) 2)))
+             (q8 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_H_HOST_STAGE)) (fx* (fx* (fx* 8 mfr) h) 2)))
+             (q9 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_H_HOST_FLAGS)) (fx* (fx* 8 mfr) 64))))
+        (fx+ (fx+ (fx+ q0 q1) (fx+ q2 q3)) (fx+ (fx+ q4 q5) (fx+ (fx+ q6 q7) (fx+ q8 q9)))))))
+
+  ;; Quarantines all streams, events, and pinned host buffers of eng without calling CUDA (caller holds quar/reg-lock!).
+  (def- defer-handles! ((eng int) (dev i64)) -> i64 !ffi
+    (let* ((e0 (quar/defer-event-locked! dev (cu/eng-u64 eng (cu/ENG_EV0))))
+           (e1 (quar/defer-event-locked! dev (cu/eng-u64 eng (cu/ENG_EV1))))
+           (er0 (quar/defer-event-locked! dev (cu/eng-u64 eng (cu/ENG_EV_RDY0))))
+           (er1 (quar/defer-event-locked! dev (cu/eng-u64 eng (cu/ENG_EV_RDY1))))
+           (ed0 (quar/defer-event-locked! dev (cu/eng-u64 eng (cu/ENG_EV_DONE0))))
+           (ed1 (quar/defer-event-locked! dev (cu/eng-u64 eng (cu/ENG_EV_DONE1))))
+           (ej (quar/defer-event-locked! dev (cu/eng-u64 eng (cu/ENG_EV_JOIN))))
+           (sq (quar/defer-stream-locked! dev (cu/eng-u64 eng (cu/ENG_STREAM))))
+           (sc (quar/defer-stream-locked! dev (cu/eng-u64 eng (cu/ENG_COMM_STREAM))))
+           (d0 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_HDESC0)) (cu/AS_STEP_DESC_BYTES)))
+           (d1 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_HDESC1)) (cu/AS_STEP_DESC_BYTES)))
+           (r0 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_HRES0)) (cu/AS_STEP_RESULT_BYTES)))
+           (r1 (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_HRES1)) (cu/AS_STEP_RESULT_BYTES)))
+           (hs (quar/defer-host-locked! dev (cu/eng-u64 eng (cu/ENG_H_SELFTEST)) 128))
+           (qt (defer-tp-pinned! eng dev)))
+      (fx+ (fx+ (fx+ (fx+ e0 e1) (fx+ er0 er1)) (fx+ (fx+ ed0 ed1) (fx+ ej sq)))
+           (fx+ (fx+ (fx+ sc d0) (fx+ d1 r0)) (fx+ (fx+ r1 hs) qt)))))
+
+  ;; Pushes ALL GPU resources of eng (graphs, FSM, weights, parked, streams, events, pinned host, dev bufs,
+  ;; legacy-stream fence if needed, ctx-ref) into as_quar with exact retained byte accounting and ZERO CUDA calls,
+  ;; releases host-only memory, and frees eng. PRECONDITION: caller holds quar/reg-lock!.
+  ;; When ENG_HAS_CTX == 0 (setup-device-ord! never retained a context), touches NO quarantine header at all.
+  (def- quarantine-eng-locked! ((eng int)) -> i64 !ffi
+    (if (= eng 0) 0
+      (let* ((hc (cu/eng-i32 eng (cu/ENG_HAS_CTX)))
+             (has-ctx (fx>= hc 1))
+             (dev-id (cu/eng-i32 eng (cu/ENG_DEV_ID)))
+             (gtab (cu/eng-u64 eng (cu/ENG_GRAPH_TAB))))
+        (if (not has-ctx)
+          (progn
+            (if (= gtab 0) nil (progn (cu/c-free gtab) (cu/eng-set-u64 eng (cu/ENG_GRAPH_TAB) 0)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_INVFREQ)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_BT_MIRROR)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_PHYS_REF)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_FSM_BOUND)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_VSCRATCH)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_MODEL_DIR)))
+            (cu/c-free eng)
+            0)
+          (progn
+            (if (= gtab 0) nil
+              (progn (defer-graphs-loop! gtab dev-id 0 0) (cu/c-free gtab) (cu/eng-set-u64 eng (cu/ENG_GRAPH_TAB) 0)))
+            (fsmh/as-quarantine-all-fsm eng)
+            (ckpt/as-quarantine-layer-weights eng)
+            (defer-parked! eng dev-id 0 0)
+            (defer-handles! eng dev-id)
+            (defer-dev-list! eng dev-id (dev-buf-offsets) 0)
+            (if (not (= (cu/eng-u64 eng (cu/ENG_L2_PERSIST_BYTES)) 0))
+              (progn (quar/l2-defer-release-locked! dev-id)
+                     (cu/eng-set-u64 eng (cu/ENG_L2_PERSIST_BYTES) 0))
+              nil)
+            (if (cu/legacy-fenced? eng) (quar/defer-legacy-fence-locked! dev-id) nil)
+            (quar/adopt-ref-locked! dev-id)
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_BT_MIRROR)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_PHYS_REF)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_FSM_BOUND)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_VSCRATCH)))
+            (cu/c-free (cu/eng-u64 eng (cu/ENG_MODEL_DIR)))
+            (quar/release-dev-locked! dev-id)
+            (cu/c-free eng)
+            0)))))
+
+  ;; Single-rank unlocked wrapper around quarantine-eng-locked!.
+  (def- quarantine-eng! ((eng int)) -> i64 !ffi
+    (if (= eng 0) 0
+      (let ((old (quar/reg-lock!)))
+        (quarantine-eng-locked! eng)
+        (quar/reg-unlock! old)
+        0)))
+
+  ;; Atomically quarantines both ranks (eng and optional r1) and peer-links their active devices under ONE
+  ;; registry lock hold so no concurrent quar/drain! can ever observe half-published entries or unlinked peers.
+  (def- quarantine-pair! ((eng int) (r1 int)) -> i64 !ffi
+    (let* ((dev0 (eng-active-dev eng))
+           (dev1 (eng-active-dev r1))
+           (old (quar/reg-lock!)))
+      (if (not (= r1 0)) (quarantine-eng-locked! r1) nil)
+      (quarantine-eng-locked! eng)
+      (if (and (fx>= dev0 0) (fx>= dev1 0)) (quar/link-peers-locked! dev0 dev1) nil)
+      (quar/reg-unlock! old)
+      0))
+
   ;; Frees all GPU/host resources owned by sub-rank r1 (already drained; r1's context must be current if hc == 2),
-  ;; then switches back to r0-ctx BEFORE releasing r1's primary context ref; returns quarantined free count (or -24).
+  ;; then switches back to r0-ctx BEFORE releasing r1's primary context ref; returns quarantined free count,
+  ;; -23 if restoring r0-ctx failed (adopting dev1 ref), or -24 if entering r1 or restoring r1's context after
+  ;; quar/drain! failed (quarantining r1 safely with ZERO CUDA free calls).
   (def- destroy-rank1! ((r1 int) (r0-ctx int)) -> i64 !ffi
     (let* ((hc (cu/eng-i32 r1 (cu/ENG_HAS_CTX)))
            (has-ctx (fx>= hc 1))
@@ -471,85 +591,175 @@
            (dev-id (cu/eng-i32 r1 (cu/ENG_DEV_ID)))
            (en-r (if ctx-cur (cu/cu-ctx-set (cu/eng-u64 r1 (cu/ENG_PRIM_CTX))) 0)))
       (if (not (fx= en-r 0))
-        (progn (cu/eng-poison! r1 -24) -24)
-        (progn
-          (let* ((q-g (if ctx-cur (eng-free-graphs! r1 scr dev-id) 0))
-                 (q-w (ckpt/as-free-layer-weights r1))
-                 (q-p (fx+ (free-parked! r1 scr dev-id 0 0) (free-handles! r1 scr dev-id)))
-                 (q-dev (free-dev-bufs! r1))
-                 (sw-r (if (and ctx-cur (not (= r0-ctx 0))) (cu/cu-ctx-set r0-ctx) 0)))
-            (if (not (fx= sw-r 0)) (cu/eng-quarantine! r1 -24)
-              (progn
-                (if has-ctx (progn (quar/release-ref! dev-id) (quar/release-dev! dev-id)) nil)
-                (cu/c-free r1)
-                (fx+ (fx+ q-g q-w) (fx+ q-p q-dev)))))))))
+        (progn (quarantine-eng! r1) -24)
+        (let* ((dr (if ctx-cur (quar/drain! scr dev-id) 0))
+               (re-ok (if (fx< dr 0) (fx= (cu/cu-ctx-set (cu/eng-u64 r1 (cu/ENG_PRIM_CTX))) 0) t)))
+          (if (not re-ok)
+            (progn (quarantine-eng! r1) -24)
+            (let* ((_l2 (reset-l2-persist! r1 scr dev-id))
+                   (q-g (eng-free-graphs! r1))
+                   (q-w (ckpt/as-free-layer-weights r1))
+                   (q-p (fx+ (free-parked! r1 scr dev-id 0 0) (free-handles! r1 scr dev-id)))
+                   (q-dev (free-dev-bufs! r1))
+                   (sw-r (if (and ctx-cur (not (= r0-ctx 0))) (cu/cu-ctx-set r0-ctx) 0)))
+              (if has-ctx
+                (if (fx= sw-r 0) (quar/release-ref! dev-id) (quar/adopt-ref! dev-id))
+                nil)
+              (if has-ctx (quar/release-dev! dev-id) nil)
+              (cu/c-free r1)
+              (if (not (fx= sw-r 0)) -23 (fx+ (fx+ q-g q-w) (fx+ q-p q-dev)))))))))
 
-  ;; Drain prior quarantine entries before releasing our L2 ref. A failed restore must stay pending for
-  ;; the next owner, not be retried immediately by this destroy. Never skip L2 release on a failed sync.
-  (def- drain-current! ((r int) (until i64)) -> i64 !ffi
-    (let ((rc (drain-rank! r until)) (scr (+ r (cu/ENG_SCR))) (dev (cu/eng-i32 r (cu/ENG_DEV_ID))))
-      (if (fx= rc 0) (quar/drain! scr dev) nil)
-      (reset-l2-persist! r scr dev)
-      rc))
+  ;; Quarantines ALL GPU resources of eng (and sibling Rank 1 when TP=2) atomically with ZERO CUDA calls and frees host structs.
+  (def eng-quarantine-all! ((eng int)) -> i64 !ffi
+    (if (= eng 0) 0
+      (let ((r1 (cu/eng-u64 eng (cu/ENG_RANK1))))
+        (cu/eng-set-u64 eng (cu/ENG_RANK1) 0)
+        (quarantine-pair! eng r1))))
 
-  ;; Drains Rank 1 (if present, entering its context and returning to Rank 0's context) AND Rank 0; returns 0 iff clean.
+  ;; Drains Rank 0 and (if TP=2) Rank 1; returns structured status (Rank 1 drain status is NEVER masked by restore):
+  ;;   0    = both ranks drained cleanly and Rank 0's context is current
+  ;;  -101  = Rank 0 drain failed (Rank 0's context is current)
+  ;;  -102  = Rank 0 drained, early Rank 1 entry failed (or r1 quarantined without ctx); Rank 1 NOT drained
+  ;;  -103  = Rank 0 drained, Rank 1 entered, Rank 1 drain failed, AND Rank 0's context was restored cleanly
+  ;;  -104  = BOTH Rank 0 and Rank 1 confirmed drained (d0 == 0, d1 == 0), ONLY restoring Rank 0's context failed
+  ;;  -105  = Rank 0 drained, Rank 1 entered, Rank 1 drain FAILED AND restoring Rank 0's context FAILED
   (def- drain-all-ranks! ((eng int)) -> i64 !ffi
     (let* ((r1 (cu/eng-u64 eng (cu/ENG_RANK1)))
            (hab (cu/eng-u64 eng (cu/ENG_H_ABORT)))
-           (until (cu/deadline eng))
-           (_ab (if (and (not (= hab 0)) (fx= (ffi-read-i32 hab 0) 0)) (ffi-write-i32 hab 0 1) nil))
-           ;; A failed create can arrive here after a failed restore from Rank 1.
-           (entered (or (= r1 0) (fx= (cu/cu-ctx-set (cu/eng-u64 eng (cu/ENG_PRIM_CTX))) 0)))
-           (d0 (cond ((not entered) (defer-l2! eng)) ((fx= (cu/eng-i32 eng (cu/ENG_HAS_CTX)) 2) (drain-current! eng until))
-                     (t (drain-rank! eng until)))))
+           (_ab (if (not (= hab 0)) (ffi-write-i32 hab 0 1) nil))
+           (d0 (drain-rank! eng)))
       (cond
-        ((= r1 0) d0)
-        ((not (fx= (cu/eng-i32 r1 (cu/ENG_HAS_CTX)) 2)) (if (cu/quarantined? r1) -24 d0))
-        (t (let* ((ctx (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
-                  ;; Retry entry once for resource cleanup, leaving deferred L2 work to the next owner.
-                  (d1 (if (fx= (cu/cu-ctx-set ctx) 0) (drain-current! r1 until)
-                        (progn (defer-l2! r1) (if (fx= (cu/cu-ctx-set ctx) 0) (drain-rank! r1 until) -24))))
-                  (sb (cu/cu-ctx-set (cu/eng-u64 eng (cu/ENG_PRIM_CTX)))))
-             (if (and (fx= d0 0) (fx= d1 0) (fx= sb 0)) 0 -24))))))
+        ((not (fx= d0 0)) -101)
+        ((= r1 0) 0)
+        ((not (fx= (cu/eng-i32 r1 (cu/ENG_HAS_CTX)) 2)) (if (cu/quarantined? r1) -102 0))
+        ((not (fx= (cu/cu-ctx-set (cu/eng-u64 r1 (cu/ENG_PRIM_CTX))) 0)) -102)
+        (t (let ((d1 (drain-rank! r1))
+                 (sb (cu/cu-ctx-set (cu/eng-u64 eng (cu/ENG_PRIM_CTX)))))
+             (cond
+               ((and (not (fx= d1 0)) (not (fx= sb 0))) -105)
+               ((not (fx= d1 0)) -103)
+               ((not (fx= sb 0)) -104)
+               (t 0)))))))
 
-  ;; Frees everything of eng (and sibling Rank 1 when TP=2) after a checked drain of BOTH ranks, and settles the caller's
-  ;; context. Returns 0, -23 (caller context not restored), -24 (drain failed, everything quarantined) or -25 (quarantined free).
-  (def- destroy-core! ((eng int) (release-ctx bool) (restore bool) (prev int)) -> i64 !ffi
+  ;; Performs normal Rank 0 teardown (caller guarantees Rank 0's primary context is current when ctx-cur is true).
+  ;; If quar/drain! fails to restore Rank 0's context and a single retry also fails, quarantines eng with ZERO CUDA
+  ;; free calls (adopting eng's primary-context ref), attempts restoring caller's prev context, and returns -24.
+  (def- destroy-rank0-normal! ((eng int) (release-ctx bool) (restore bool) (prev int) (q-r1 i64)) -> i64 !ffi
     (let* ((hc (cu/eng-i32 eng (cu/ENG_HAS_CTX)))
            (has-ctx (fx>= hc 1))
            (ctx-cur (fx= hc 2))
            (scr (+ eng (cu/ENG_SCR)))
            (dev-id (cu/eng-i32 eng (cu/ENG_DEV_ID)))
-           (r1 (cu/eng-u64 eng (cu/ENG_RANK1)))
-           (sr (drain-all-ranks! eng))
-           (q-r1 (if (or (not (fx= sr 0)) (= r1 0)) sr (destroy-rank1! r1 (cu/eng-u64 eng (cu/ENG_PRIM_CTX))))))
-      (if (fx< q-r1 0)
+           (dr (if ctx-cur (quar/drain! scr dev-id) 0))
+           (re-ok (if (fx< dr 0) (fx= (cu/cu-ctx-set (cu/eng-u64 eng (cu/ENG_PRIM_CTX))) 0) t)))
+      (if (not re-ok)
         (progn
-          (cu/eng-quarantine! eng -24)
-          (if (and restore ctx-cur (not (fx= (cu/cu-ctx-set prev) 0))) -23 -24))
+          (quarantine-eng! eng)
+          (if (and restore ctx-cur) (cu/cu-ctx-set prev) nil)
+          -24)
+        (let* ((_l2 (reset-l2-persist! eng scr dev-id))
+               (q-g (eng-free-graphs! eng))
+               (q-fsm (fsmh/as-free-all-fsm eng))
+               (q-w (ckpt/as-free-layer-weights eng))
+               (q-p (fx+ (free-parked! eng scr dev-id 0 0) (free-handles! eng scr dev-id)))
+               (q-dev (free-dev-bufs! eng)))
+          (cu/c-free (cu/eng-u64 eng (cu/ENG_H_BT_MIRROR)))
+          (cu/c-free (cu/eng-u64 eng (cu/ENG_H_PHYS_REF)))
+          (cu/c-free (cu/eng-u64 eng (cu/ENG_H_FSM_BOUND)))
+          (cu/c-free (cu/eng-u64 eng (cu/ENG_H_VSCRATCH)))
+          (cu/c-free (cu/eng-u64 eng (cu/ENG_MODEL_DIR)))
+          (let ((rr (if (and restore (fx>= hc 2)) (cu/cu-ctx-set prev) 0)))
+            (if (and has-ctx release-ctx)
+              (cond
+                ((fx= rr 0) (quar/release-ref! dev-id))
+                ((not ctx-cur) (quar/adopt-ref! dev-id))
+                (t nil))
+              nil)
+            (if has-ctx (quar/release-dev! dev-id) nil)
+            (cu/c-free eng)
+            (cond
+              ((not (fx= rr 0)) -23)
+              ((fx< q-r1 0) q-r1)
+              ((fx> (fx+ (fx+ (fx+ q-g q-r1) (fx+ q-fsm q-p)) (fx+ q-w q-dev)) 0) -25)
+              (t 0)))))))
+
+  ;; Frees everything of eng (and sibling Rank 1 when TP=2) after ensuring Rank 0's context is current and draining
+  ;; BOTH ranks, and settles the caller's context.
+  ;; - TP=1 / Rank-0-only (r1 == 0) when drain fails (including ENG_POISONED == 3 legacy-fence quarantine): frees NOTHING,
+  ;;   restores caller context only when requested (restore && ctx-cur), and deliberately retains eng + its GPU buffers +
+  ;;   primary-context ref in place (returning -24) so pending DMA never races a free. Contrast this in-place retention
+  ;;   with enter-failure (exp-destroy routes to eng-quarantine-all! -> as_quar) and multi-rank deferral below.
+  ;; - TP=2 / Rank-1 (r1 != 0) whenever teardown cannot confirm BOTH ranks drained (-101, -102, -103, -105, or context
+  ;;   reacquire failure): atomically defers BOTH ranks into process quarantine (as_quar, setting sticky QHDR_LEGACY_FENCE
+  ;;   for any rank with ENG_POISONED == 3) and peer-links their active devices so Rank 0's shared pinned host buffers and
+  ;;   P2P target buffers are NEVER freed until all streams and legacy fences across both ranks synchronize.
+  (def- destroy-core! ((eng int) (release-ctx bool) (restore bool) (prev int)) -> i64 !ffi
+    (let* ((hc (cu/eng-i32 eng (cu/ENG_HAS_CTX)))
+           (ctx-cur (fx= hc 2))
+           (scr (+ eng (cu/ENG_SCR)))
+           (r0-ctx (cu/eng-u64 eng (cu/ENG_PRIM_CTX)))
+           (r1 (cu/eng-u64 eng (cu/ENG_RANK1)))
+           (dev0 (eng-active-dev eng))
+           (dev1 (eng-active-dev r1))
+           (reacq-ok
+             (if (and ctx-cur (not (= r1 0)))
+               (let* ((cg (cu/cu-ctx-get (+ eng (+ (cu/ENG_SCR) (cu/ENG_SCR_GUARD)))))
+                      (cur (if (fx= (car cg) 0) (cdr cg) 0)))
+                 (if (= cur r0-ctx) t (fx= (cu/cu-ctx-set r0-ctx) 0)))
+               t)))
+      (if (not reacq-ok)
         (progn
           (cu/eng-set-u64 eng (cu/ENG_RANK1) 0)
-          (let* ((q-g (if ctx-cur (eng-free-graphs! eng scr dev-id) 0))
-                 (q-fsm (fsmh/as-free-all-fsm eng))
-                 (q-w (ckpt/as-free-layer-weights eng))
-                 (q-p (fx+ (free-parked! eng scr dev-id 0 0) (free-handles! eng scr dev-id)))
-                 (q-dev (free-dev-bufs! eng)))
-            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_BT_MIRROR)))
-            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_PHYS_REF)))
-            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_FSM_BOUND)))
-            (cu/c-free (cu/eng-u64 eng (cu/ENG_H_VSCRATCH)))
-            (cu/c-free (cu/eng-u64 eng (cu/ENG_MODEL_DIR)))
-            (let ((rr (if (and restore ctx-cur) (cu/cu-ctx-set prev) 0)))
-              (if (and has-ctx release-ctx (fx= rr 0)) (quar/release-ref! dev-id) nil)
-              (if has-ctx (quar/release-dev! dev-id) nil)
-              (cu/c-free eng)
-              (cond
-                ((not (fx= rr 0)) -23)
-                ((fx> (fx+ (fx+ (fx+ q-g q-r1) (fx+ q-fsm q-p)) (fx+ q-w q-dev)) 0) -25)
-                (t 0))))))))
+          (quarantine-pair! eng r1)
+          (if (and restore ctx-cur) (cu/cu-ctx-set prev) nil)
+          -23)
+        (let ((sr (drain-all-ranks! eng)))
+          (cond
+            ((fx= sr -104)
+             (progn
+               (cu/eng-set-u64 eng (cu/ENG_RANK1) 0)
+               (if (not (= r1 0)) (quarantine-eng! r1) nil)
+               (if (and ctx-cur (fx= (cu/cu-ctx-set r0-ctx) 0))
+                 (destroy-rank0-normal! eng release-ctx restore prev -24)
+                 (progn
+                   (quarantine-eng! eng)
+                   (if (and restore ctx-cur) (cu/cu-ctx-set prev) nil)
+                   -23))))
+            ((and (not (fx= sr 0)) (= r1 0))
+             (progn (if (and restore ctx-cur) (cu/cu-ctx-set prev) nil) (cu/eng-poison! eng -24)))
+            ((not (fx= sr 0))
+             (progn
+               (cu/eng-set-u64 eng (cu/ENG_RANK1) 0)
+               (quarantine-pair! eng r1)
+               (if (and restore ctx-cur) (cu/cu-ctx-set prev) nil)
+               (if (fx= sr -105) -23 -24)))
+            (t
+             (let ((q-r1 (if (= r1 0) 0 (destroy-rank1! r1 (if ctx-cur r0-ctx 0)))))
+               (cu/eng-set-u64 eng (cu/ENG_RANK1) 0)
+               (cond
+                 ((fx= q-r1 -23)
+                  (if (and ctx-cur (fx= (cu/cu-ctx-set r0-ctx) 0))
+                    (progn
+                      (if (fx>= dev1 0) (quar/settle-dev! scr dev1) nil)
+                      (destroy-rank0-normal! eng release-ctx restore prev 0))
+                    (progn
+                      (quarantine-eng! eng)
+                      (if (and restore ctx-cur) (cu/cu-ctx-set prev) nil)
+                      -23)))
+                 ((fx= q-r1 -24)
+                  (if (and ctx-cur (fx= (cu/cu-ctx-set r0-ctx) 0))
+                    (destroy-rank0-normal! eng release-ctx restore prev -24)
+                    (let ((old (quar/reg-lock!)))
+                      (quarantine-eng-locked! eng)
+                      (if (and (fx>= dev0 0) (fx>= dev1 0)) (quar/link-peers-locked! dev0 dev1) nil)
+                      (quar/reg-unlock! old)
+                      (if (and restore ctx-cur) (cu/cu-ctx-set prev) nil)
+                      -23)))
+                 (t (destroy-rank0-normal! eng release-ctx restore prev q-r1))))))))))
 
-  ;; Drains + frees eng, restores the caller's context of the ctx-enter guard result g = (rc . prev), THEN releases the
-  ;; primary context (-24 and full quarantine when the drain fails); the primary context must be current on entry.
+  ;; Drains + frees eng, restores the caller's context of the ctx-enter guard result g = (rc . prev) when requested,
+  ;; THEN releases the primary context; on drain failure, single-rank retains eng in place (-24) while multi-rank
+  ;; defers both ranks to process quarantine (as_quar). The primary context must be current on entry.
   (def eng-destroy! ((eng int) (g (pair i64 int))) -> i64 !ffi (destroy-core! eng t (fx= (car g) 0) (cdr g)))
 
   ;; Same teardown but FORFEITS both the context restore and the primary-context release: used when the caller's context

@@ -230,11 +230,7 @@ int64_t as_ffi_spec_add_draft(int64_t handle, int64_t slot, int64_t draft_tok, i
 int64_t as_ffi_spec_get_accepted_cnt(int64_t handle, int64_t slot);
 int64_t as_ffi_spec_get_accepted_tok(int64_t handle, int64_t slot, int64_t idx);
 
-/* ============================================================================
- * AlienServe-Scale Additive Multi-GPU Tensor-Parallel C-ABI (v1)
- * Legacy structs and functions above remain byte-for-byte frozen.
- * ============================================================================ */
-
+/* Multi-GPU Tensor-Parallel C-ABI (v1); legacy structs and functions above remain frozen. */
 typedef struct {
     uint32_t struct_size;          /* Must equal sizeof(AsTpConfig) */
     uint32_t abi_version;          /* Must equal AS_TP_ABI_VERSION (1) */
@@ -286,7 +282,7 @@ int32_t as_engine_verify_tp_parity(
     int32_t*  out_nonfinite_count
 );
 
-/* Quiescent AWQ dequant (0=qkv,1=o,2=gate_up,3=down). TP=1 only; negative on TP>1. */
+/* Quiescent AWQ dequant (0=qkv,1=o,2=gate_up,3=down) across all ranks. */
 float as_engine_verify_awq_proj(
     AsEngine*    eng,
     int32_t      layer_idx,
@@ -296,8 +292,7 @@ float as_engine_verify_awq_proj(
     int32_t      cols
 );
 
-/* Quiescent AWQ GEMM, M in [1,512]: x_fp32 [M,K_full] -> y_out [M,N_full].
- * TP=1 only; returns 0 on success, negative on TP>1. */
+/* Quiescent AWQ GEMM, M in [1,512]: x_fp32 [M,K_full] -> y_out [M,N_full]; 0 on success. */
 int32_t as_engine_verify_awq_gemm(
     AsEngine*    eng,
     int32_t      layer_idx,
@@ -315,8 +310,9 @@ int32_t as_engine_get_tp_selftest_info(
     int32_t*  out_max_fused_rows
 );
 
-/* Additive diagnostic: 1 if the last launched step replayed a CUDA graph, else 0 (-1 on error) */
+/* 1 if last step replayed a CUDA graph, else 0 (-1 on error); graph_captures counts instantiations */
 int32_t as_engine_last_step_used_graph(AsEngine* eng);
+int64_t as_engine_graph_captures(const AsEngine* eng);
 
 /* Additive diagnostic: invoke unified finite-only k_sample_rows directly on synthetic raw BF16 bit patterns
  * [num_rows, vocab_size] for Gate A adversarial sampler certification (returns 0 on success). */

@@ -68,13 +68,22 @@
 (module as_quar
   (import as_cuda_ffi :as cu)
   (export alloc! host-alloc! stream-new! event-new! unreserve! free-q! free-host! stream-del! event-del!
-          CU_OOM graph-reserve! graph-exec-new! graph-exec-del! graph-del! l2-acquire! l2-rollback! l2-release! l2-defer-release!
-          drain! drain-no-l2! release-ref! reserve-dev! release-dev! retained-bytes)
+          CU_OOM graph-reserve! graph-exec-new! graph-exec-del! graph-del!
+          l2-acquire! l2-rollback! l2-release! l2-defer-release! l2-defer-release-locked!
+          reg-lock! reg-unlock!
+          defer-dev! defer-host! defer-stream! defer-event! defer-gexec! defer-graph! defer-legacy-fence!
+          defer-dev-locked! defer-host-locked! defer-stream-locked! defer-event-locked! defer-gexec-locked! defer-graph-locked! defer-legacy-fence-locked!
+          adopt-ref! adopt-ref-locked! settle-dev! link-peers! link-peers-locked!
+          drain! drain-no-l2! release-ref! reserve-dev! release-dev! release-dev-locked! retained-bytes)
 
-  ;; Registry offset of the 512 device buckets (8 B chain heads each) and the bucket mask (ordinal & 511).
+  ;; Registry offset of the 256 device buckets (8 B chain heads each, +0..+2048) and the bucket mask (ordinal & 255).
   (def- R_BUCKETS () -> i64 0)
-  ;; Select the low nine ordinal bits for registry lookup.
-  (def- BUCKET_MASK () -> i64 511)
+  ;; Select the low eight ordinal bits for registry lookup.
+  (def- BUCKET_MASK () -> i64 255)
+  ;; Registry offset of the 256 x 8 B cross-device peer-mask table (+2048..+4096: lo i32 + hi i32 per bucket).
+  (def- R_PEERS () -> i64 2048)
+  ;; Overflow bit (bit 30) in peer_mask_hi for peer ordinals >= 61.
+  (def- PEER_OVF_BIT () -> i64 1073741824)
   ;; Registry offset of the total retained bytes.
   (def- R_BYTES () -> i64 4096)
   ;; Registry offsets of the free lists of the emergency header / entry pools.
@@ -118,6 +127,8 @@
   (def- K_GRAPH_EXEC () -> i64 4)
   ;; Entry kind tag for quarantined CUgraph template handles.
   (def- K_GRAPH () -> i64 5)
+  ;; Entry kind tag for an already-synced quarantined stream whose destroy failed.
+  (def- K_STREAM_SYNCED () -> i64 6)
   ;; Report host reservation failures with the same CUDA_ERROR_OUT_OF_MEMORY as the driver.
   (def CU_OOM () -> i64 2)
 
@@ -132,6 +143,15 @@
     (cu/c-mu-unlock (cu/reg-mu))
     (cu/c-cancel-on old)
     0)
+
+  ;; Exported registry lock (masks cancellation, locks registry mutex, initializes pools once).
+  (def reg-lock! () -> i64 !ffi
+    (let ((old (lock!)))
+      (init! (cu/reg-buf))
+      old))
+
+  ;; Exported registry unlock (unlocks registry mutex, restores cancellation).
+  (def reg-unlock! ((old i64)) -> i64 !ffi (unlock! old))
 
   ;; Returns max of two fixnums.
   (def- fxmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
@@ -239,27 +259,60 @@
       (if (= n 0) 0
         (progn (ffi-write-u64 h 56 (ffi-read-u64 n 0)) n))))
 
-  ;; Bitmask for the 29-bit L2 persistence refcount in header field +12.
-  (def- L2_REF_MASK () -> i64 536870911)
+  ;; Bitmask for the 28-bit L2 persistence refcount in header field +12.
+  (def- L2_REF_MASK () -> i64 268435455)
+  ;; Bit 28 sticky flag: pending legacy NULL-stream barrier (zero heap allocation, OOM-proof).
+  (def- LEGACY_FENCE_BIT () -> i64 268435456)
   ;; Bit 29 pending flag: cuCtxSetLimit(..., orig) restore is owed (cleared immediately if external caller mutates limit).
   (def- L2_RESTORE_BIT () -> i64 536870912)
   ;; Bit 30 pending flag: cuCtxResetPersistingL2Cache() is owed (never set by rollback paths).
   (def- L2_RESET_BIT () -> i64 1073741824)
   ;; Reads the active L2 persistence refcount from header field +12.
   (def- hdr-l2-refs ((h int)) -> i64 !ffi (fxand (ffi-read-i32 h 12) (L2_REF_MASK)))
+  ;; True iff header field +12 carries the sticky pending legacy NULL-stream barrier (bit 28).
+  (def- legacy-fenced-hdr? ((h int)) -> bool !ffi (not (fx= (fxand (ffi-read-i32 h 12) (LEGACY_FENCE_BIT)) 0)))
+  ;; Sets or clears sticky LEGACY_FENCE_BIT (bit 28) in header field +12 while preserving L2 bits.
+  (def- hdr-set-legacy-fence! ((h int) (on bool)) -> i64 !ffi
+    (let ((v (ffi-read-i32 h 12)))
+      (ffi-write-i32 h 12 (if on (fxor v (LEGACY_FENCE_BIT)) (fxand v 1879048191)))
+      0))
   ;; True iff header field +12 carries the pending L2 limit restore flag (bit 29).
   (def- hdr-l2-restore? ((h int)) -> bool !ffi (not (fx= (fxand (ffi-read-i32 h 12) (L2_RESTORE_BIT)) 0)))
   ;; True iff header field +12 carries the pending L2 cache reset flag (bit 30).
   (def- hdr-l2-reset? ((h int)) -> bool !ffi (not (fx= (fxand (ffi-read-i32 h 12) (L2_RESET_BIT)) 0)))
   ;; True iff header field +12 has either a pending L2 limit restore or a pending L2 cache reset.
   (def- hdr-l2-pending? ((h int)) -> bool !ffi (or (hdr-l2-restore? h) (hdr-l2-reset? h)))
-  ;; Writes packed L2 refcount, need-restore (bit 29), and need-reset (bit 30) into header field +12.
+  ;; Writes packed L2 refcount, need-restore (bit 29), and need-reset (bit 30) into header field +12, preserving bit 28.
   (def- hdr-set-l2! ((h int) (refs i64) (need-restore bool) (need-reset bool)) -> i64 !ffi
-    (ffi-write-i32 h 12
-      (fxor (fxand refs (L2_REF_MASK))
-            (fxor (if need-restore (L2_RESTORE_BIT) 0)
-                  (if need-reset (L2_RESET_BIT) 0))))
-    0)
+    (let ((lf (fxand (ffi-read-i32 h 12) (LEGACY_FENCE_BIT))))
+      (ffi-write-i32 h 12
+        (fxor lf
+              (fxor (fxand refs (L2_REF_MASK))
+                    (fxor (if need-restore (L2_RESTORE_BIT) 0)
+                          (if need-reset (L2_RESET_BIT) 0)))))
+      0))
+
+  ;; Registry byte offset of the 8 B peer mask slot for device ordinal dev.
+  (def- peer-slot-off ((dev i64)) -> i64 (fx+ (R_PEERS) (fx* (fxand dev (BUCKET_MASK)) 8)))
+  ;; Records peer device ordinal peer into device dev's cross-device peer mask.
+  (def- peer-mask-set! ((buf int) (dev i64) (peer i64)) -> i64 !ffi
+    (let ((o (peer-slot-off dev)))
+      (cond
+        ((and (fx>= peer 0) (fx< peer 31))
+         (ffi-write-i32 buf o (fxor (ffi-read-i32 buf o) (fxshl 1 peer))))
+        ((and (fx>= peer 31) (fx< peer 61))
+         (ffi-write-i32 buf (fx+ o 4) (fxor (ffi-read-i32 buf (fx+ o 4)) (fxshl 1 (fx- peer 31)))))
+        (t
+         (ffi-write-i32 buf (fx+ o 4) (fxor (ffi-read-i32 buf (fx+ o 4)) (PEER_OVF_BIT)))))
+      0))
+  ;; True iff device dev has any cross-device peer mask bits set.
+  (def- peer-mask-nonzero? ((buf int) (dev i64)) -> bool !ffi
+    (let ((o (peer-slot-off dev)))
+      (or (not (fx= (ffi-read-i32 buf o) 0)) (not (fx= (ffi-read-i32 buf (fx+ o 4)) 0)))))
+  ;; Clears device dev's cross-device peer mask.
+  (def- peer-mask-clear! ((buf int) (dev i64)) -> i64 !ffi
+    (let ((o (peer-slot-off dev)))
+      (ffi-write-i32 buf o 0) (ffi-write-i32 buf (fx+ o 4) 0) 0))
 
   ;; Never apply a deferred context limit or reset to a different device after a failed switch.
   (def- current-device? ((scr int) (h int)) -> bool !ffi
@@ -296,18 +349,20 @@
       0))
 
   ;; Drops header h (and its spare records) once it holds no entry, no context reference, no owner, no L2 ref,
-  ;; and no pending L2 restore or reset (h+12 == 0 guarantees refs == 0, need-restore == 0, and need-reset == 0).
+  ;; no pending L2 restore/reset, no sticky legacy fence, and no linked cross-device peers.
   (def- reap! ((buf int) (h int)) -> i64 !ffi
-    (if (and (fx= (ffi-read-i32 h 24) 0) (fx= (ffi-read-i32 h 28) 0) (fx= (ffi-read-i32 h 12) 0))
-      (let ((b (bucket-off (ffi-read-i32 h 8))))
-        (spare-free! buf (ffi-read-u64 h 56))
-        (unlink-hdr! buf b 0 (ffi-read-u64 buf b) h))
-      0))
+    (let ((dev (ffi-read-i32 h 8)))
+      (if (and (fx= (ffi-read-i32 h 24) 0) (fx= (ffi-read-i32 h 28) 0)
+               (fx= (ffi-read-i32 h 12) 0) (not (peer-mask-nonzero? buf dev)))
+        (let ((b (bucket-off dev)))
+          (spare-free! buf (ffi-read-u64 h 56))
+          (unlink-hdr! buf b 0 (ffi-read-u64 buf b) h))
+        0)))
 
-  ;; True when header h must keep a primary-context reference pinned (either retained entries or a pending L2
-  ;; restore/reset with no remaining live L2-owning engine).
+  ;; True when header h must keep a primary-context reference pinned (retained entries, sticky legacy fence, or
+  ;; an unowned pending L2 restore/reset).
   (def- hdr-need-ctx? ((h int)) -> bool !ffi
-    (or (fx> (ffi-read-i32 h 24) 0) (and (fx= (hdr-l2-refs h) 0) (hdr-l2-pending? h))))
+    (or (fx> (ffi-read-i32 h 24) 0) (legacy-fenced-hdr? h) (and (fx= (hdr-l2-refs h) 0) (hdr-l2-pending? h))))
 
   ;; Reconciles the primary-context references the quarantine owns for header h's device with its retained work: one
   ;; while count > 0 or an unowned sticky L2 restore is pending, none otherwise. One missing reference is retained,
@@ -377,16 +432,21 @@
         (unlock! old)
         rc)))
 
-  ;; The owner is done with its reservation of dev (all its allocations are freed or quarantined): the header is dropped
-  ;; once nothing else keeps it (entries, a quarantine / pending context reference, another owner).
-  (def release-dev! ((dev i64)) -> i64 !ffi
-    (let* ((old (lock!))
-           (buf (cu/reg-buf))
+  ;; Locked variant of release-dev! (caller holds reg-lock!).
+  (def release-dev-locked! ((dev i64)) -> i64 !ffi
+    (let* ((buf (cu/reg-buf))
            (h (find-hdr buf dev)))
       (if (= h 0) nil
         (progn
           (if (fx> (hdr-owners h) 0) (hdr-set-owners! h (fx- (hdr-owners h) 1)) nil)
           (reap! buf h)))
+      0))
+
+  ;; The owner is done with its reservation of dev (all its allocations are freed or quarantined): the header is dropped
+  ;; once nothing else keeps it (entries, a quarantine / pending context reference, another owner).
+  (def release-dev! ((dev i64)) -> i64 !ffi
+    (let ((old (lock!)))
+      (release-dev-locked! dev)
       (unlock! old)
       0))
 
@@ -455,7 +515,7 @@
   ;; One driver release of the non-device handle p of kind (pinned host, stream, event, graph exec, graph); returns rc.
   (def- destroy-h ((kind i64) (p int)) -> i64 !ffi
     (cond ((fx= kind (K_HOST)) (cu/cu-host-free p))
-          ((fx= kind (K_STREAM)) (cu/cu-stream-del p))
+          ((or (fx= kind (K_STREAM)) (fx= kind (K_STREAM_SYNCED))) (cu/cu-stream-del p))
           ((fx= kind (K_GRAPH_EXEC)) (cu/cu-graph-exec-destroy p))
           ((fx= kind (K_GRAPH)) (cu/cu-graph-destroy p))
           (t (cu/cu-ev-del p))))
@@ -601,14 +661,9 @@
           (unlock! old)
           res))))
 
-  ;; Drops one persisting L2 refcount on dev (reset-cache? is nil for rollback, t for release):
-  ;;   - refs > 1: preserves high-water limit/restore state and merges need-reset = (or nz reset-cache?) so a
-  ;;     releasing engine's cache-reset obligation survives for the final 1 -> 0 drop (even if the last ref rolls back).
-  ;;   - refs == 1: combines need-reset = (or nz reset-cache?); rollback adds no new cache-reset obligation (so a solo
-  ;;     deferred rollback retries ONLY cuCtxSetLimit with 0 cache resets), while any previously owed reset still runs.
-  (def- l2-drop-ref! ((scr int) (dev i64) (reset-cache? bool)) -> i64 !ffi
-    (let* ((old (lock!))
-           (buf (cu/reg-buf))
+  ;; Locked L2 refcount drop helper (caller holds reg-lock!).
+  (def- l2-drop-ref-locked! ((scr int) (dev i64) (reset-cache? bool)) -> i64 !ffi
+    (let* ((buf (cu/reg-buf))
            (h (find-hdr buf dev)))
       (if (= h 0) nil
         (let ((refs (hdr-l2-refs h))
@@ -629,12 +684,20 @@
                    (ffi-write-u64 h 48 0)
                    (reap! buf h)))))
             (t nil))))
+      0))
+
+  ;; Drops one persisting L2 refcount on dev (reset-cache? is nil for rollback, t for release).
+  (def- l2-drop-ref! ((scr int) (dev i64) (reset-cache? bool)) -> i64 !ffi
+    (let ((old (lock!)))
+      (l2-drop-ref-locked! scr dev reset-cache?)
       (unlock! old)
       0))
 
-  ;; Rolls back a failed stream-window setup after l2-acquire! succeeded: creates no new cache-reset obligation and never
-  ;; lowers below live siblings; dropping the final ref (1 -> 0) still honors any reset previously owed by a released sibling.
+  ;; Rolls back a failed stream-window setup after l2-acquire! succeeded.
   (def l2-rollback! ((scr int) (dev i64)) -> i64 !ffi (l2-drop-ref! scr dev nil))
+
+  ;; Locked deferred L2 ownership drop (caller holds reg-lock!; zero CUDA calls).
+  (def l2-defer-release-locked! ((dev i64)) -> i64 !ffi (l2-drop-ref-locked! 0 dev t))
 
   ;; Drop ownership under the mutex even without a context. Coalesce deferred releases into the
   ;; header's restore/reset bits; only the next current-context drain or final owner touches CUDA.
@@ -643,9 +706,120 @@
   ;; Refcounted per-device persisting L2 limit release on engine teardown.
   (def l2-release! ((scr int) (dev i64)) -> i64 !ffi (l2-drop-ref! scr dev t))
 
-  ;; Retries the release of entry n once: kind 0 = a device allocation (dropped without a free when the driver no longer
-  ;; knows it, freed when it is live, kept with NO cuMemFree for an unknown state), other kinds = the handle's destroy call.
-  ;; True iff the entry is done.
+  ;; Pushes one kind-tagged handle (p, bytes) of device dev into the quarantine WITHOUT issuing any CUDA call (caller holds reg-lock!).
+  (def- push-deferred-locked! ((dev i64) (p int) (bytes i64) (kind i64)) -> i64 !ffi
+    (let* ((buf (cu/reg-buf))
+           (db (if (fx= kind (K_DEV)) bytes 0))
+           (h (hdr-get! buf dev t)))
+      (ffi-write-i64 buf (R_BYTES) (fx+ (ffi-read-i64-fx buf (R_BYTES)) db))
+      (if (= h 0) 0
+        (let* ((s (spare-take! h))
+               (n (if (= s 0) (rec-alloc! buf (NODE_BYTES) (R_FREE_NODE)) s)))
+          (ffi-write-i32 h 24 (fx+ (ffi-read-i32 h 24) 1))
+          (ffi-write-i64 h 32 (fx+ (ffi-read-i64-fx h 32) db))
+          (if (= n 0) nil
+            (progn
+              (ffi-write-u64 n 0 (ffi-read-u64 h 16)) (ffi-write-u64 n 8 p) (ffi-write-i64 n 16 bytes)
+              (ffi-write-i64 n 24 kind) (ffi-write-u64 h 16 n)))
+          0))))
+
+  ;; Unlocked wrapper around push-deferred-locked!.
+  (def- push-deferred! ((dev i64) (p int) (bytes i64) (kind i64)) -> i64 !ffi
+    (let ((old (reg-lock!)))
+      (push-deferred-locked! dev p bytes kind)
+      (reg-unlock! old)))
+
+  ;; Locked deferred (zero-CUDA-call) quarantine pushes (caller holds reg-lock!).
+  (def defer-dev-locked! ((dev i64) (p int) (known i64)) -> i64 !ffi
+    (if (= p 0) 0 (progn (push-deferred-locked! dev p known (K_DEV)) 1)))
+  ;; Locked deferred quarantine push for pinned host buffer p of sz bytes owned by device dev.
+  (def defer-host-locked! ((dev i64) (p int) (sz i64)) -> i64 !ffi
+    (if (= p 0) 0 (progn (push-deferred-locked! dev p sz (K_HOST)) 1)))
+  ;; Locked deferred quarantine push for stream st owned by device dev.
+  (def defer-stream-locked! ((dev i64) (st int)) -> i64 !ffi
+    (if (= st 0) 0 (progn (push-deferred-locked! dev st 0 (K_STREAM)) 1)))
+  ;; Locked deferred quarantine push for event ev owned by device dev.
+  (def defer-event-locked! ((dev i64) (ev int)) -> i64 !ffi
+    (if (= ev 0) 0 (progn (push-deferred-locked! dev ev 0 (K_EVENT)) 1)))
+  ;; Locked deferred quarantine push for graph exec ge owned by device dev.
+  (def defer-gexec-locked! ((dev i64) (ge int)) -> i64 !ffi
+    (if (= ge 0) 0 (progn (push-deferred-locked! dev ge 0 (K_GRAPH_EXEC)) 1)))
+  ;; Locked deferred quarantine push for graph template g owned by device dev.
+  (def defer-graph-locked! ((dev i64) (g int)) -> i64 !ffi
+    (if (= g 0) 0 (progn (push-deferred-locked! dev g 0 (K_GRAPH)) 1)))
+  ;; Sets sticky LEGACY_FENCE_BIT directly on device dev's header (zero node alloc, OOM-proof). Caller holds reg-lock!.
+  (def defer-legacy-fence-locked! ((dev i64)) -> i64 !ffi
+    (let ((h (hdr-get! (cu/reg-buf) dev t)))
+      (if (= h 0) -1 (progn (hdr-set-legacy-fence! h t) 0))))
+
+  ;; Unlocked deferred quarantine pushes (zero CUDA calls).
+  (def defer-dev! ((dev i64) (p int) (known i64)) -> i64 !ffi
+    (if (= p 0) 0 (progn (push-deferred! dev p known (K_DEV)) 1)))
+  ;; Deferred quarantine push for pinned host buffer p of sz bytes owned by device dev.
+  (def defer-host! ((dev i64) (p int) (sz i64)) -> i64 !ffi
+    (if (= p 0) 0 (progn (push-deferred! dev p sz (K_HOST)) 1)))
+  ;; Deferred quarantine push for stream st owned by device dev.
+  (def defer-stream! ((dev i64) (st int)) -> i64 !ffi
+    (if (= st 0) 0 (progn (push-deferred! dev st 0 (K_STREAM)) 1)))
+  ;; Deferred quarantine push for event ev owned by device dev.
+  (def defer-event! ((dev i64) (ev int)) -> i64 !ffi
+    (if (= ev 0) 0 (progn (push-deferred! dev ev 0 (K_EVENT)) 1)))
+  ;; Deferred quarantine push for graph exec ge owned by device dev.
+  (def defer-gexec! ((dev i64) (ge int)) -> i64 !ffi
+    (if (= ge 0) 0 (progn (push-deferred! dev ge 0 (K_GRAPH_EXEC)) 1)))
+  ;; Deferred quarantine push for graph template g owned by device dev.
+  (def defer-graph! ((dev i64) (g int)) -> i64 !ffi
+    (if (= g 0) 0 (progn (push-deferred! dev g 0 (K_GRAPH)) 1)))
+  ;; Unlocked wrapper around defer-legacy-fence-locked!.
+  (def defer-legacy-fence! ((dev i64)) -> i64 !ffi
+    (let* ((old (reg-lock!))
+           (rc (defer-legacy-fence-locked! dev)))
+      (reg-unlock! old)
+      rc))
+
+  ;; Locked variant of adopt-ref! (caller holds reg-lock!).
+  (def adopt-ref-locked! ((dev i64)) -> i64 !ffi
+    (let ((h (hdr-get! (cu/reg-buf) dev t)))
+      (if (= h 0) nil
+        (let ((cur-h (hdr-held h)))
+          (if (fx< cur-h 65535) (hdr-set-held! h (fx+ cur-h 1)) nil)))
+      0))
+
+  ;; Adopts the owner's primary-context reference of device dev into the quarantine without calling CUDA.
+  (def adopt-ref! ((dev i64)) -> i64 !ffi
+    (let ((old (reg-lock!)))
+      (adopt-ref-locked! dev)
+      (reg-unlock! old)
+      0))
+
+  ;; Locked variant of link-peers! (caller holds reg-lock!).
+  (def link-peers-locked! ((dev0 i64) (dev1 i64)) -> i64 !ffi
+    (if (fx= dev0 dev1) 0
+      (let* ((buf (cu/reg-buf))
+             (h0 (hdr-get! buf dev0 t))
+             (h1 (hdr-get! buf dev1 t)))
+        (if (not (= h0 0)) (peer-mask-set! buf dev0 dev1) nil)
+        (if (not (= h1 0)) (peer-mask-set! buf dev1 dev0) nil)
+        0)))
+
+  ;; Links dev0 and dev1 as cross-device quarantine peers.
+  (def link-peers! ((dev0 i64) (dev1 i64)) -> i64 !ffi
+    (if (fx= dev0 dev1) 0
+      (let ((old (reg-lock!)))
+        (link-peers-locked! dev0 dev1)
+        (reg-unlock! old)
+        0)))
+
+  ;; Reconciles primary-context references of device dev.
+  (def settle-dev! ((scr int) (dev i64)) -> i64 !ffi
+    (let* ((old (lock!))
+           (buf (cu/reg-buf))
+           (h (find-hdr buf dev)))
+      (if (= h 0) nil (progn (settle! scr h) (reap! buf h)))
+      (unlock! old)
+      0))
+
+  ;; Retries the release of entry n once: kind 0 = a device allocation, other kinds = the handle's destroy call.
   (def- entry-done? ((scr int) (n int)) -> bool !ffi
     (let ((p (ffi-read-u64 n 8))
           (kind (ffi-read-i64-fx n 24)))
@@ -654,8 +828,7 @@
           (or (fx= k 1) (and (fx= k 0) (fx= (cu/cu-free p) 0))))
         (gone-rc? kind (destroy-h kind p)))))
 
-  ;; Walks the entries of header h from n (prev = its predecessor, 0 at the head), retrying each once (entry-done?). Done
-  ;; entries are unlinked and un-accounted (device bytes for kind 0 only); the others stay queued.
+  ;; Walks the entries of header h from n, retrying each once (entry-done?).
   (def- drain-walk! ((scr int) (buf int) (h int) (prev int) (n int)) -> i64 !ffi
     (if (= n 0) 0
       (let ((nx (ffi-read-u64 n 0))
@@ -670,17 +843,170 @@
             (drain-walk! scr buf h prev nx))
           (drain-walk! scr buf h n nx)))))
 
-  ;; Retries one device: reconcile the context references, retry every entry, optionally retry pending L2 restore/reset
-  ;; (when drain-l2? is true and dev's primary context is current), reconcile again, and drop the header when empty.
+  ;; True iff entry list n still holds any unsynced K_STREAM entry.
+  (def- has-unsynced-stream? ((n int)) -> bool !ffi
+    (cond
+      ((= n 0) nil)
+      ((fx= (ffi-read-i64-fx n 24) (K_STREAM)) t)
+      (t (has-unsynced-stream? (ffi-read-u64 n 0)))))
+
+  ;; True iff header h still holds a sticky LEGACY_FENCE_BIT or any unsynced K_STREAM entry.
+  (def- has-unsynced? ((h int)) -> bool !ffi
+    (or (legacy-fenced-hdr? h) (has-unsynced-stream? (ffi-read-u64 h 16))))
+
+  ;; Synchronizes header h's sticky LEGACY_FENCE_BIT barrier in h's current owning context.
+  (def- sync-legacy-fence! ((h int)) -> bool !ffi
+    (cond
+      ((not (legacy-fenced-hdr? h)) t)
+      ((fx= (cu/cu-stream-sync 0) 0) (progn (hdr-set-legacy-fence! h nil) t))
+      (t nil)))
+
+  ;; Synchronizes every quarantined K_STREAM entry in header h BEFORE releasing any memory/handle.
+  (def- sync-streams-walk! ((buf int) (h int) (prev int) (n int) (ok bool)) -> bool !ffi
+    (if (= n 0) ok
+      (let ((nx (ffi-read-u64 n 0))
+            (kind (ffi-read-i64-fx n 24)))
+        (if (fx= kind (K_STREAM))
+          (let* ((st (ffi-read-u64 n 8))
+                 (rc (cu/cu-stream-sync st)))
+            (if (gone-rc? kind rc)
+              (if (gone-rc? kind (cu/cu-stream-del st))
+                (progn
+                  (if (= prev 0) (ffi-write-u64 h 16 nx) (ffi-write-u64 prev 0 nx))
+                  (ffi-write-i32 h 24 (fx- (ffi-read-i32 h 24) 1))
+                  (give! buf (R_FREE_NODE) n)
+                  (sync-streams-walk! buf h prev nx ok))
+                (progn
+                  (ffi-write-i64 n 24 (K_STREAM_SYNCED))
+                  (sync-streams-walk! buf h n nx ok)))
+              (sync-streams-walk! buf h n nx nil)))
+          (sync-streams-walk! buf h n nx ok)))))
+
+  ;; Synchronizes header h's sticky LEGACY_FENCE_BIT and every quarantined K_STREAM entry.
+  (def- sync-hdr-barriers! ((buf int) (h int)) -> bool !ffi
+    (let* ((lf-ok (sync-legacy-fence! h))
+           (st-ok (sync-streams-walk! buf h 0 (ffi-read-u64 h 16) t)))
+      (and lf-ok st-ok)))
+
+  ;; True iff header pointer h is in list xs.
+  (def- hdr-in? ((h int) (xs (list int))) -> bool
+    (cond ((null xs) nil) ((= h (car xs)) t) (t (hdr-in? h (cdr xs)))))
+
+  ;; Appends all headers in bucket chain cur onto acc.
+  (def- collect-chain ((cur int) (acc (list int))) -> (list int) !ffi
+    (if (= cur 0) acc (collect-chain (ffi-read-u64 cur 0) (cons cur acc))))
+
+  ;; Collects all active device headers across all 256 buckets (overflow fallback for peer ordinals >= 61).
+  (def- collect-all-hdrs ((buf int) (bi i64) (acc (list int))) -> (list int) !ffi
+    (if (fx>= bi 256) acc
+      (collect-all-hdrs buf (fx+ bi 1) (collect-chain (ffi-read-u64 buf (fx+ (R_BUCKETS) (fx* bi 8))) acc))))
+
+  ;; Enqueues active peer headers indicated by bits [bit..lim) of 32-bit mask.
+  (def- add-mask-peers ((buf int) (base i64) (mask i64) (bit i64) (lim i64)
+                        (seen (list int)) (q (list int))) -> (pair (list int) (list int)) !ffi
+    (cond
+      ((fx>= bit lim) (cons seen q))
+      ((fx= (fxand mask (fxshl 1 bit)) 0)
+       (add-mask-peers buf base mask (fx+ bit 1) lim seen q))
+      (t
+       (let ((hp (find-hdr buf (fx+ base bit))))
+         (if (or (= hp 0) (hdr-in? hp seen))
+           (add-mask-peers buf base mask (fx+ bit 1) lim seen q)
+           (add-mask-peers buf base mask (fx+ bit 1) lim (cons hp seen) (cons hp q)))))))
+
+  ;; BFS over R_PEERS returning all active headers in the linked peer connected component.
+  (def- collect-peer-comp ((buf int) (seen (list int)) (q (list int))) -> (list int) !ffi
+    (if (null q) seen
+      (let* ((cur (car q))
+             (o (peer-slot-off (ffi-read-i32 cur 8)))
+             (lo (ffi-read-i32 buf o))
+             (hi (ffi-read-i32 buf (fx+ o 4))))
+        (if (not (fx= (fxand hi (PEER_OVF_BIT)) 0))
+          (collect-all-hdrs buf 0 nil)
+          (let* ((r1 (add-mask-peers buf 0 lo 0 31 seen (cdr q)))
+                 (r2 (add-mask-peers buf 31 hi 0 30 (car r1) (cdr r1))))
+            (collect-peer-comp buf (car r2) (cdr r2)))))))
+
+  ;; Enters peer header hp's primary context, syncs sticky legacy fence and all quarantined streams on hp,
+  ;; restores caller-ctx, and settles hp's primary-context refs once caller-ctx is current again.
+  (def- sync-peer-hdr! ((scr int) (buf int) (caller-ctx int) (hp int)) -> (pair bool bool) !ffi
+    (if (not (has-unsynced? hp))
+      (progn (settle! scr hp) (cons t t))
+      (let* ((pdev (ffi-read-i32 hp 8))
+             (pr (cu/cu-prim-retain scr pdev)))
+        (cond
+          ((not (fx= (car pr) 0)) (cons nil t))
+          ((not (fx= (cu/cu-ctx-set (cdr pr)) 0))
+           (progn
+             (if (not (fx= (cu/cu-prim-release pdev) 0))
+               (let ((ch (hdr-held hp))) (if (fx< ch 65535) (hdr-set-held! hp (fx+ ch 1)) nil))
+               nil)
+             (cons nil t)))
+          (t
+           (let* ((sok (sync-hdr-barriers! buf hp))
+                  (sb (cu/cu-ctx-set caller-ctx)))
+             (if (not (fx= sb 0))
+               (progn
+                 (let ((ch (hdr-held hp))) (if (fx< ch 65535) (hdr-set-held! hp (fx+ ch 1)) nil))
+                 (cons nil nil))
+               (progn
+                 (if (not (fx= (cu/cu-prim-release pdev) 0))
+                   (let ((ch (hdr-held hp))) (if (fx< ch 65535) (hdr-set-held! hp (fx+ ch 1)) nil))
+                   nil)
+                 (settle! scr hp)
+                 (cons sok t)))))))))
+
+  ;; Syncs all quarantined streams/barriers across every peer header in peers (skipping self-h).
+  (def- sync-peers-loop! ((scr int) (buf int) (caller-ctx int) (self-h int)
+                          (peers (list int)) (all-ok bool)) -> (pair bool bool) !ffi
+    (cond
+      ((null peers) (cons all-ok t))
+      ((= (car peers) self-h) (sync-peers-loop! scr buf caller-ctx self-h (cdr peers) all-ok))
+      (t (let ((r (sync-peer-hdr! scr buf caller-ctx (car peers))))
+           (if (not (cdr r)) (cons nil nil)
+             (sync-peers-loop! scr buf caller-ctx self-h (cdr peers) (and all-ok (car r))))))))
+
+  ;; Once every stream/barrier in comp has synced, clears peer masks and settles/reaps empty peer headers != self-h.
+  (def- clear-and-reap-comp! ((scr int) (buf int) (self-h int) (comp (list int))) -> i64 !ffi
+    (if (null comp) 0
+      (let ((hp (car comp)))
+        (peer-mask-clear! buf (ffi-read-i32 hp 8))
+        (if (= hp self-h) nil (progn (settle! scr hp) (reap! buf hp)))
+        (clear-and-reap-comp! scr buf self-h (cdr comp)))))
+
+  ;; Retained work count of header h: entry count plus 1 if sticky LEGACY_FENCE_BIT is still pending.
+  (def- hdr-left ((h int)) -> i64 !ffi
+    (fx+ (ffi-read-i32 h 24) (if (legacy-fenced-hdr? h) 1 0)))
+
+  ;; Retries one device: reconcile refs, sync sticky legacy fence and quarantined streams on h and all linked peers
+  ;; before freeing any memory handles, optionally retry pending L2 restore/reset, reconcile again, and reap.
+  ;; Returns retained work count, or -23 if restoring caller-ctx failed.
   (def- drain-hdr! ((scr int) (buf int) (h int) (drain-l2? bool)) -> i64 !ffi
-    (progn
+    (let ((dev (ffi-read-i32 h 8)))
       (settle! scr h)
-      (drain-walk! scr buf h 0 (ffi-read-u64 h 16))
-      (if drain-l2? (l2-try-restore! scr h) nil)
-      (settle! scr h)
-      (let ((left (ffi-read-i32 h 24)))
-        (reap! buf h)
-        left)))
+      (let ((self-ok (sync-hdr-barriers! buf h)))
+        (if (not (peer-mask-nonzero? buf dev))
+          (progn
+            (if self-ok (drain-walk! scr buf h 0 (ffi-read-u64 h 16)) 0)
+            (if drain-l2? (l2-try-restore! scr h) nil)
+            (settle! scr h)
+            (let ((left (hdr-left h))) (reap! buf h) left))
+          (let ((cg (cu/cu-ctx-get scr)))
+            (if (not (fx= (car cg) 0))
+              (hdr-left h)
+              (let* ((comp (collect-peer-comp buf (list h) (list h)))
+                     (pr (sync-peers-loop! scr buf (cdr cg) h comp t)))
+                (if (not (cdr pr))
+                  -23
+                  (progn
+                    (if (and self-ok (car pr))
+                      (progn
+                        (drain-walk! scr buf h 0 (ffi-read-u64 h 16))
+                        (clear-and-reap-comp! scr buf h comp))
+                      0)
+                    (if drain-l2? (l2-try-restore! scr h) nil)
+                    (settle! scr h)
+                    (let ((left (hdr-left h))) (reap! buf h) left))))))))))
 
   ;; Shared device-drain implementation with explicit drain-l2? toggle (t for engine create/destroy, nil for diagnostics).
   (def- drain-dev! ((scr int) (dev i64) (drain-l2? bool)) -> i64 !ffi

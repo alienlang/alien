@@ -1,4 +1,4 @@
-;;; ext/ml/serve/as_host_engine.aln -- Pure-Alien AlienServe Host Engine & all 48 C11 ABI Exports.
+;;; ext/ml/serve/as_host_engine.aln -- Pure-Alien AlienServe Host Engine & all 49 C11 ABI Exports.
 ;;;
 ;;; Supports sharded TP=2 with P2P, PeerDMA, mb=2 and staged host collectives, per-rank graphs and sm_90a probes.
 ;;; Production-parity implementation: real config.json + safetensors weight loading, full
@@ -63,11 +63,20 @@
            (tp-sz (if (= tp-cfg 0) 1 (ffi-read-i32 tp-cfg 8)))
            (req-tr (if (= tp-cfg 0) (cu/AS_TP_TRANSPORT_AUTO) (ffi-read-i32 tp-cfg 12)))
            (mb-cfg (if (= tp-cfg 0) -1 (ffi-read-i32 tp-cfg 16)))
-           (cut (if (or (= tp-cfg 0) (fx= (ffi-read-i32 tp-cfg 56) 0)) 102400 (ffi-read-i32 tp-cfg 56)))
-           (tmo (if (fx= tp-sz 2) (cu/tp-timeout-ms (ffi-read-i32 tp-cfg 60)) 5000))
+           (auto-cut (if (fx= (cu/info-i32 eng 4) (cu/AS_QUANT_AWQ_INT4)) 540000 660000))
+           (def-cut (if (fx= mb-cfg -1) auto-cut 102400))
+           (cut (if (or (= tp-cfg 0) (fx= (ffi-read-i32 tp-cfg 56) 0)) def-cut (ffi-read-i32 tp-cfg 56)))
+           (env-tmo (cu/c-env-i64 "ALIEN_SERVE_TP_TIMEOUT_MS" 5000))
+           (tmo (if (or (= tp-cfg 0) (fx= (ffi-read-i32 tp-cfg 60) 0)) (if (fx> env-tmo 0) env-tmo 5000) (ffi-read-i32 tp-cfg 60)))
+           (hd-ms (cu/c-env-i64 "ALIEN_SERVE_TP_HOST_DEADLINE_MS" 0))
+           (min-bkt (cu/c-env-i64 "ALIEN_SERVE_TEST_MIN_BUCKET" 0))
+           (jit-us (cu/c-env-i64 "ALIEN_SERVE_TEST_JITTER_US" 0))
+           (stl-ms (cu/c-env-i64 "ALIEN_SERVE_TEST_STALL_RANK1_MS" 0))
+           (hng-ms (cu/c-env-i64 "ALIEN_SERVE_TEST_HANG_MS" 0))
+           (seed-gen (cu/c-env-i64 "ALIEN_SERVE_TEST_SEED_LOGITS_GEN" 0))
            (v (cu/info-i32 eng 32))
            (vloc (fx/ v tp-sz))
-           (gmode (if (and (fx= tp-sz 2) (not (fx= en-graphs 0))) (cu/AS_TP_GRAPH_FUSED_PER_RANK) (cu/AS_TP_GRAPH_NONE)))
+           (gmode (if (not (fx= en-graphs 0)) (cu/AS_TP_GRAPH_FUSED_PER_RANK) (cu/AS_TP_GRAPH_NONE)))
            (act-tr (cond ((not (fx= tp-sz 2)) (cu/AS_TP_TRANSPORT_AUTO))
                          ((fx= req-tr (cu/AS_TP_TRANSPORT_AUTO)) (cu/AS_TP_TRANSPORT_P2P))
                          (t req-tr))))
@@ -77,6 +86,13 @@
       (cu/eng-set-i32 eng (cu/ENG_TP_VOFF) 0)
       (cu/eng-set-i32 eng (cu/ENG_TP_VLOC) vloc)
       (cu/eng-set-i32 eng (cu/ENG_TP_TIMEOUT_MS) tmo)
+      (cu/eng-set-i32 eng (cu/ENG_TP_HOST_DEADLINE) hd-ms)
+      (cu/eng-set-i32 eng (cu/ENG_TP_MIN_BKT) min-bkt)
+      (cu/eng-set-i32 eng (cu/ENG_TP_JITTER_US) jit-us)
+      (cu/eng-set-i32 eng (cu/ENG_TP_STALL_MS) stl-ms)
+      (cu/eng-set-i32 eng (cu/ENG_TP_HANG_MS) hng-ms)
+      (cu/eng-set-u64 eng (cu/ENG_TP_JITTER_RNG) 123456789)
+      (cu/eng-set-u64 eng (cu/ENG_TP_GEN) seed-gen)
       (cu/eng-set-i32 eng (cu/ENG_TP_MB2_MASK) (if (fx= tp-sz 2) (ltp/as-tp-mb2-mask mb-cfg (cu/info-i32 eng 4)) 0))
       (ffi-write-i32 ti 0 (cu/AS_TP_INFO_BYTES))
       (ffi-write-i32 ti 4 (cu/AS_TP_ABI_VERSION))
@@ -113,7 +129,12 @@
           (cu/eng-set-i32 eng (cu/ENG_ARCH_MIN) (cdr min-r))
           (cu/eng-set-i32 eng (cu/ENG_NUM_SMS) (cdr sm-r))
           (if (fx= (cu/cu-ctx-set (cdr ctx-r)) 0)
-            (progn (cu/eng-set-i32 eng (cu/ENG_HAS_CTX) 2) (quar/drain! scr dev-id) 0)
+            (let ((dr (quar/drain! scr dev-id)))
+              (if (fx< dr 0)
+                (if (fx= (cu/cu-ctx-set (cdr ctx-r)) 0)
+                  (progn (cu/eng-set-i32 eng (cu/ENG_HAS_CTX) 2) -23)
+                  (progn (cu/eng-set-i32 eng (cu/ENG_HAS_CTX) 3) -23))
+                (progn (cu/eng-set-i32 eng (cu/ENG_HAS_CTX) 2) 0)))
             -1)))))
 
   ;; Selects device ordinal for rank rk (0 or 1) from tp_cfg (default 0, 1).
@@ -140,6 +161,7 @@
       (cu/eng-set-i32 r1 (cu/ENG_ROPE_L3) (cu/eng-i32 r0 (cu/ENG_ROPE_L3)))
       (cu/eng-set-i32 r1 (cu/ENG_TP_TIMEOUT_MS) (cu/eng-i32 r0 (cu/ENG_TP_TIMEOUT_MS)))
       (cu/eng-set-i32 r1 (cu/ENG_TP_MB2_MASK) (cu/eng-i32 r0 (cu/ENG_TP_MB2_MASK)))
+      (cu/eng-set-u64 r1 (cu/ENG_TP_GEN) (cu/eng-u64 r0 (cu/ENG_TP_GEN)))
       (cu/eng-set-u64 r1 (cu/ENG_TP_PARENT) r0)
       (cu/eng-set-u64 r1 (cu/ENG_TP_PEER_CTX) (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
       (cu/eng-set-i32 r1 (cu/ENG_TP_PEER_DEV) (cu/eng-i32 r0 (cu/ENG_DEV_ID)))
@@ -180,7 +202,7 @@
                (cap (fx* (fx* mfr h) 2))
                (cut (if (fx< cut0 cap) cut0 cap))
                (act-tr (cond
-                         ((or (fx= req (cu/AS_TP_TRANSPORT_HOST)) (not p2p-dma-ok)) (cu/AS_TP_TRANSPORT_HOST))
+                         ((or (fx= req (cu/AS_TP_TRANSPORT_HOST)) (fx= p2p 0)) (cu/AS_TP_TRANSPORT_HOST))
                          ((fx= req (cu/AS_TP_TRANSPORT_DMA)) (cu/AS_TP_TRANSPORT_DMA))
                          (t (cu/AS_TP_TRANSPORT_P2P))))
                (mb-mask (if (and p2p-dma-ok (not (fx= req (cu/AS_TP_TRANSPORT_HOST))))
@@ -235,12 +257,16 @@
                         (probe (if (fx< peer 0) peer (ltp/as-tp-run-selftest! r0 r1)))
                         (pol (if (fx= probe 0) (finalize-tp-policy! r0 r1 en-graphs) probe)))
                    (if (not (fx= pol 0)) pol
-                     (let* ((need-hst (fx= (cu/tp-load r0 16 4) (cu/AS_TP_TRANSPORT_HOST)))
+                     (let* ((req (ffi-read-i32 (+ r0 (cu/ENG_TP_INFO)) 12))
+                            (need-hst (or (fx= req (cu/AS_TP_TRANSPORT_HOST))
+                                          (fx= (cu/eng-i32 r0 (cu/ENG_TP_P2P_OK)) 0)
+                                          (fx= (cu/eng-i32 r0 (cu/ENG_DMA_QUAL)) 0)))
                             (th0 (mem/eng-alloc-tp-host! r0 need-hst)))
                        (if (not (fx= th0 0)) -13
                          (progn
                            (mirror-tp-pinned! r0 r1)
-                           (ltp/as-tp-populate-fused-ptrs! r0 r1 need-hst)
+                           (ltp/as-tp-populate-fused-ptrs! r0 r1 (or (fx= req (cu/AS_TP_TRANSPORT_HOST))
+                                                                      (fx= (cu/eng-i32 r0 (cu/ENG_TP_P2P_OK)) 0)))
                            (let* ((w0 (ckpt/as-load-weights r0 mdir-s t0))
                                   (b0 (if (fx= w0 0) (mem/eng-kv-budget r0 mem-util max-kv-blks) -1))
                                   (sw1 (if (fx>= b0 1) (cu/cu-ctx-set c1) -1))
@@ -350,7 +376,9 @@
   (def- exp-destroy ((eng int)) -> i64 !ffi
     (if (= eng 0) 0
       (let ((g (enter eng)))
-        (if (fx< (car g) 0) (mem/defer-l2-all! eng) (mem/eng-destroy! eng g)))))
+        (if (fx< (car g) 0)
+          (progn (mem/eng-quarantine-all! eng) -22)
+          (mem/eng-destroy! eng g)))))
 
   ;; Export 3: as_engine_get_desc_buf(eng, slot).
   (def- exp-get-desc ((eng int) (slot i64)) -> int !ffi
@@ -360,9 +388,20 @@
   (def- exp-get-res ((eng int) (slot i64)) -> int !ffi
     (if (or (= eng 0) (not (valid-slot? slot))) 0 (hres-ptr eng slot)))
 
+  ;; Translates internal leaf validation codes to the frozen C11 public ABI codes of as_engine_launch_step.
+  (def- map-cabi-launch-rc ((rc i64)) -> i64
+    (cond
+      ((fx= rc -27) -7)
+      ((fx= rc -40) -8)
+      ((fx= rc -18) -10)
+      ((or (fx= rc -20) (fx= rc -21)) -13)
+      ((fx= rc -37) -14)
+      ((fx= rc -42) -15)
+      (t rc)))
+
   ;; Export 5: as_engine_launch_step(eng, slot) inside the guarded primary context.
   (def- exp-launch-step ((eng int) (slot int)) -> i64 !ffi
-    (with-ctx eng -22 (stp/step-launch eng slot)))
+    (map-cabi-launch-rc (with-ctx eng -22 (stp/step-launch eng slot))))
 
   ;; Export 6: as_engine_wait_step(eng, slot) inside the guarded primary context.
   (def- exp-wait-step ((eng int) (slot int)) -> i64 !ffi
@@ -408,6 +447,7 @@
         ((not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0)) -301)
         ((or (fx= ws 0) (fx>= lrow last-rows)) -1)
         ((not (fx= (slot-state eng (fx- ws 1)) (cu/AS_SLOT_DONE))) -12)
+        ((and (not (fx= (cu/eng-i32 eng 120) 0)) (fx= (slot-state eng (if (fx= ws 1) 1 0)) (cu/AS_SLOT_IN_FLIGHT))) -2)
         ((fx= tp 2) (with-ctx eng -22 (ltp/as-tp-gather-logits-row! eng (cu/eng-u64 eng (cu/ENG_RANK1)) (fx- ws 1) lrow dst vocab)))
         (t (with-ctx eng -22 (copy-logits-body eng (fx- ws 1) lrow dst vocab v-max))))))
 
@@ -425,12 +465,13 @@
   ;; then real k_awq_dequant_to_fp32 + DtoH + max_abs_err.
   (def- exp-verify-awq-proj ((eng int) (layer i64) (proj i64) (ref int) (rows i64) (cols i64)) -> f64 !ffi
     (cond
-      ((or (= eng 0) (= ref 0) (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0))
-           (not (fx= (cu/info-i32 eng 4) (cu/AS_QUANT_AWQ_INT4)))
+      ((or (= eng 0) (= ref 0) (not (fx= (cu/info-i32 eng 4) (cu/AS_QUANT_AWQ_INT4)))
            (fx< layer 0) (fx>= layer (cu/info-i32 eng 16))
            (fx< proj 0) (fx> proj 3) (fx<= rows 0) (fx<= cols 0) (not (fx= (fxand cols 127) 0)))
        -1.0)
       ((not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0)) -1.0)
+      ((fx= (ffi-read-i32 (+ eng (cu/ENG_TP_INFO)) 8) 2)
+       (with-ctx-f64 eng -1.0 (ltp/as-tp-verify-awq-proj! eng layer proj ref rows cols)))
       (t
        (let ((nk (proj-dims eng proj)))
          (if (or (fx> rows (car nk)) (not (fx= cols (cdr nk)))) -1.0
@@ -583,8 +624,10 @@
              (ffi-write-i32 d (fx+ 77936 (fx* n 4)) apos)
              0))))))
 
-  ;; Export 23..28: flat launch, wait, get_sampled, gpu_mem_used, max_block_deltas, max_blocks_per_seq.
-  (def- exp-ffi-launch ((h int) (slot int)) -> int !ffi (exp-launch-step h slot))
+  ;; Export 23..28: flat launch (preserves internal leaf codes for Alien FFI / host tests), wait, get_sampled...
+  (def- exp-ffi-launch ((h int) (slot int)) -> int !ffi
+    (let ((rc (with-ctx h -22 (stp/step-launch h slot))))
+      (if (fx= rc -37) -12 rc)))
   ;; Flat C-ABI FFI export wrapper exp-ffi-wait.
   (def- exp-ffi-wait ((h int) (slot int)) -> int !ffi (exp-wait-step h slot))
   ;; Flat C-ABI FFI export wrapper exp-ffi-get-sampled.
@@ -768,11 +811,12 @@
   ;; scratch descriptors (never the pipeline slot descriptors).
   (def- exp-verify-awq-gemm ((eng int) (layer i64) (proj i64) (m i64) (x int) (y int)) -> i64 !ffi
     (cond
-      ((or (= eng 0) (= x 0) (= y 0) (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0))
-           (not (fx= (cu/info-i32 eng 4) (cu/AS_QUANT_AWQ_INT4)))
+      ((or (= eng 0) (= x 0) (= y 0) (not (fx= (cu/info-i32 eng 4) (cu/AS_QUANT_AWQ_INT4)))
            (fx< layer 0) (fx>= layer (cu/info-i32 eng 16))
            (fx< proj 0) (fx> proj 3) (fx< m 1) (fx> m 512)) -1)
       ((not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0)) -301)
+      ((fx= (ffi-read-i32 (+ eng (cu/ENG_TP_INFO)) 8) 2)
+       (with-ctx eng -22 (ltp/as-tp-verify-awq-gemm! eng layer proj m x y)))
       (t
        (let ((nk (proj-dims eng proj)))
          (with-ctx eng -22 (ln/as-launch-verify-awq-gemm eng layer proj m (car nk) (cdr nk) x y))))))
@@ -790,6 +834,11 @@
   ;; captured CUDA Graph, 0 for raw stream launches, or -1 for NULL eng.
   (def- exp-last-step-graph ((eng int)) -> i64 !ffi
     (if (= eng 0) -1 (cu/eng-i32 eng (cu/ENG_LAST_GRAPH))))
+
+  ;; Export 49: as_engine_graph_captures(eng) -- returns monotonic count of fresh CUDA Graph instantiations
+  ;; (incremented only on cuGraphInstantiate, not on cached replay), or -1 if eng is NULL.
+  (def- exp-graph-captures ((eng int)) -> int !ffi
+    (if (= eng 0) -1 (cu/eng-u64 eng (cu/ENG_GRAPH_CAPTURES))))
 
   ;; Export 44: as_engine_test_sample_rows -- strict NULL + vocab_size <= 2097152 + real GPU sampler.
   (def- exp-test-sample-rows ((lg int) (nr i64) (v i64) (tmp int) (tp int) (tk int) (sd int) (ap int) (out int)) -> i64 !ffi
@@ -828,11 +877,29 @@
               (if fsm-bound (ffi-write-u8 bound ss 0) nil)
               0))))))
 
-  ;; Export 45 core wrapper (poisoned engines reject with -301 before any state is touched).
+  ;; True iff i32 array ptr[i..n) contains seq_slot ss.
+  (def- seq-in-arr? ((ptr int) (i i64) (n i64) (ss i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (ffi-read-i32 ptr (fx* i 4)) ss) t)
+      (t (seq-in-arr? ptr (fx+ i 1) n ss))))
+
+  ;; True iff pipeline slot pslot is currently IN_FLIGHT and its descriptor references seq_slot ss.
+  (def- seq-in-flight-slot? ((eng int) (pslot i64) (ss i64)) -> bool !ffi
+    (if (not (fx= (slot-state eng pslot) (cu/AS_SLOT_IN_FLIGHT))) nil
+      (let* ((hd (hdesc-ptr eng pslot))
+             (ndec (ffi-read-i32 hd 12))
+             (npref (ffi-read-i32 hd 16)))
+        (or (seq-in-arr? (+ hd 65644) 0 ndec ss)
+            (seq-in-arr? (+ hd 67692) 0 npref ss)))))
+
+  ;; Export 45 core wrapper (poisoned engines reject with -301; active InFlight seq_slot rejects with -12).
   (def- clear-slot-core ((eng int) (ss int)) -> i64 !ffi
     (cond
       ((or (= eng 0) (< ss 0) (>= ss 256)) -1)
       ((not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0)) -301)
+      ((let ((s32 (cu/narrow-i32 (+ eng (cu/ENG_SCR)) ss)))
+         (or (seq-in-flight-slot? eng 0 s32) (seq-in-flight-slot? eng 1 s32))) -12)
       (t (with-ctx eng -22 (clear-slot-body eng (cu/narrow-i32 (+ eng (cu/ENG_SCR)) ss))))))
 
   ;; Export 45 wrapper: as_engine_clear_seq_slot.
@@ -887,7 +954,7 @@
                 (ffi-write-i32 cfg 12 tr)
                 (ffi-write-i32 cfg 16 mb)
                 (ffi-write-i32 cfg 20 nd)
-                (ffi-write-i32 cfg 56 102400)
+                (ffi-write-i32 cfg 56 0)
                 (ffi-write-i32 cfg 60 0)
                 (let ((eng (create-core mdir (f64/ (f64 umilli) 1000.0) mkb eng-g cfg 0 0)))
                   (cu/c-free cfg)
@@ -909,7 +976,7 @@
   ;; Export 48: as_ffi_clear_seq_slot(handle, seq_slot).
   (def- exp-ffi-clear-slot ((h int) (ss int)) -> int !ffi (clear-slot-core h ss))
 
-  ;; Exact 48 public C11 ABI exports matching ext/ml/serve/alien_serve_cuda.h; the linker version script is generated
+  ;; Exact 49 public C11 ABI exports matching ext/ml/serve/alien_serve_cuda.h; the linker version script is generated
   ;; from these export-c forms at build time (emit_serve_ptx.aln --emit-exports-map).
   (export-c "as_engine_create" exp-create
             ((model_dir c-ptr) (gpu_mem_util f32) (max_kv_blocks i32) (enable_graphs i32) (out_info c-ptr)) -> c-ptr)
@@ -973,6 +1040,7 @@
   (export-c "as_engine_get_tp_selftest_info" exp-get-tp-selftest
             ((eng c-ptr) (out_u64_atomic_ok c-ptr) (out_peer_dma_qualified c-ptr) (out_max_fused_rows c-ptr)) -> i32)
   (export-c "as_engine_last_step_used_graph" exp-last-step-graph ((eng c-ptr)) -> i32)
+  (export-c "as_engine_graph_captures" exp-graph-captures ((eng c-ptr)) -> i64)
   (export-c "as_engine_test_sample_rows" exp-test-sample-rows
             ((logits_bf16 c-ptr) (num_rows i32) (vocab_size i32) (sample_temp c-ptr)
              (sample_top_p c-ptr) (sample_top_k c-ptr) (sample_seed c-ptr)

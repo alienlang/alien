@@ -386,6 +386,8 @@ def load_cuda_lib(so_path):
 
     lib.as_engine_last_step_used_graph.argtypes = [ctypes.c_void_p]
     lib.as_engine_last_step_used_graph.restype = ctypes.c_int32
+    lib.as_engine_graph_captures.argtypes = [ctypes.c_void_p]
+    lib.as_engine_graph_captures.restype = ctypes.c_int64
 
     lib.as_engine_test_sample_rows.argtypes = [
         ctypes.POINTER(ctypes.c_uint16),
@@ -1447,14 +1449,16 @@ def suite_awq_32b(args):
         for ss in range(64):
             lib.as_engine_clear_seq_slot(eng, ss)
 
-        def run_prefill_toks(total_tokens):
+        def run_prefill_toks(total_tokens, check_slice1=False, expect_sched=None):
             desc = lib.as_engine_get_desc_buf(eng, 0).contents
             reset_desc(desc, 0, is_pure_decode=0)
             rem = total_tokens
+            half = total_tokens // 2
             slot_i = 80
             off = 0
             blk_cur = 300
             first_logit = False
+            slice1_logit = False
             used_slots = []
             while rem > 0:
                 chunk = len(ids) if rem >= len(ids) else rem
@@ -1468,19 +1472,40 @@ def suite_awq_32b(args):
                 if not first_logit:
                     desc_add_logits(desc, off + chunk - 1, temp=0.0, top_p=1.0, top_k=0, seed=42, abs_pos=chunk - 1)
                     first_logit = True
+                elif check_slice1 and not slice1_logit and off >= half and chunk == len(ids):
+                    desc_add_logits(desc, off + chunk - 1, temp=0.0, top_p=1.0, top_k=0, seed=42, abs_pos=chunk - 1)
+                    slice1_logit = True
                 used_slots.append(slot_i)
                 off += chunk
                 rem -= chunk
                 slot_i += 1
+            if check_slice1:
+                assert slice1_logit, f"AWQ prefill M={total_tokens}: failed to place complete prompt inside slice 1 [half={half}..{total_tokens - 1}]"
             assert lib.as_engine_launch_step(eng, 0) == 0
             assert lib.as_engine_wait_step(eng, 0) == 0
-            verify_tp_parity(lib, eng, total_tokens, 1, label=f"awq32b_prefill_{total_tokens}")
+            sched_got = get_tp_info(lib, eng).last_step_schedule
+            if expect_sched is not None:
+                assert sched_got == expect_sched, (
+                    f"AWQ prefill M={total_tokens}: expected schedule {expect_sched}, got {sched_got}"
+                )
+            n_log = 2 if check_slice1 else 1
+            verify_tp_parity(lib, eng, total_tokens, n_log, label=f"awq32b_prefill_{total_tokens}")
             lg = copy_logits(lib, eng, 0, V)
             res = lib.as_engine_get_result_buf(eng, 0).contents
             tok_out = int(res.sampled_tokens[0])
+            lg_s1 = copy_logits(lib, eng, 1, V) if check_slice1 else None
+            tok_s1 = int(res.sampled_tokens[1]) if check_slice1 else None
             for ss in used_slots:
                 lib.as_engine_clear_seq_slot(eng, ss)
+            if check_slice1:
+                return lg, tok_out, lg_s1, tok_s1, sched_got
             return lg, tok_out
+
+        # Independent non-MB2 single-prompt prefill reference (M = len(ids) < 192 -> non-MB2 schedule)
+        l_ref_s1, t_ref_s1 = run_prefill_toks(len(ids))
+        ref_sched = get_tp_info(lib, eng).last_step_schedule
+        assert ref_sched != AS_TP_SCHED_DMA_MB2, f"Single-prompt ref unexpectedly ran MB2 (sched={ref_sched})"
+        assert np.all(np.isfinite(l_ref_s1)) and t_ref_s1 == t0, f"Single-prompt ref mismatch: {t_ref_s1} != {t0}"
 
         l_384, t_384 = run_prefill_toks(384)
         l_385, t_385 = run_prefill_toks(385)
@@ -1488,6 +1513,26 @@ def suite_awq_32b(args):
         assert cos_384_385 >= 0.9995 and t_384 == t_385 == t0, (
             f"AWQ 384 vs 385 mismatch: cos={cos_384_385:.6f} t384={t_384} t385={t_385} t0={t0}"
         )
+
+        # C2 regression: TP=2 MB2 AWQ prefill across the half=127/128 boundary (M = 254, 255, 256, 257).
+        # Explicitly verifies AS_TP_SCHED_DMA_MB2 AND compares both slice 0 and a complete prompt wholly in
+        # slice 1 [floor(M/2)..M-1] (including odd M=255 and M=257) against the non-MB2 single-prompt ref.
+        prefill_mb2_cos = {}
+        for m_mb2 in (254, 255, 256, 257):
+            l_mb2, t_mb2, l_mb2_s1, t_mb2_s1, sc_mb2 = run_prefill_toks(
+                m_mb2, check_slice1=True, expect_sched=AS_TP_SCHED_DMA_MB2
+            )
+            assert sc_mb2 == AS_TP_SCHED_DMA_MB2
+            c_mb2_s0 = cosine_sim(l_mb2, l_ref_s1)
+            c_mb2_s1 = cosine_sim(l_mb2_s1, l_ref_s1)
+            c_mb2_385 = cosine_sim(l_mb2, l_385)
+            assert np.all(np.isfinite(l_mb2)) and c_mb2_s0 >= 0.9995 and c_mb2_385 >= 0.9995 and t_mb2 == t0, (
+                f"AWQ TP=2 MB2 prefill M={m_mb2} slice0 mismatch: cos_ref={c_mb2_s0:.6f} cos_385={c_mb2_385:.6f} tok={t_mb2} != {t0}"
+            )
+            assert np.all(np.isfinite(l_mb2_s1)) and c_mb2_s1 >= 0.9995 and t_mb2_s1 == t_ref_s1 == t0, (
+                f"AWQ TP=2 MB2 prefill M={m_mb2} slice1 mismatch vs non-MB2 ref: cos={c_mb2_s1:.6f} tok={t_mb2_s1} != {t_ref_s1}"
+            )
+            prefill_mb2_cos[f"M{m_mb2}"] = {"s0": round(c_mb2_s0, 6), "s1": round(c_mb2_s1, 6)}
 
         # Direct FP32 matmul oracle sanity check on dequantized q_proj (non-circular reference)
         rng = np.random.default_rng(1234)
@@ -1501,6 +1546,123 @@ def suite_awq_32b(args):
         assert fp32_vs_bf16_cos >= 0.9999, f"FP32 vs BF16 q_proj matmul cos={fp32_vs_bf16_cos:.6f}"
     finally:
         lib.as_engine_destroy(eng)
+
+    # C1 regression: TP=1 AWQ decode at B = 192, 193, 256 (graphs on & off, capture + cached replay) vs M=1 reference
+    tp1_dec_cos = {}
+    tp1_dec_logits = {}
+    for en_g in (1, 0):
+        cfg1 = make_tp_config(tp_size=1, device_ids=[dev_ids[0]] if dev_ids else None)
+        minfo1 = AsModelInfo()
+        eng1 = lib.as_engine_create_ex(mdir.encode(), 0.88, 1024, en_g, ctypes.byref(cfg1), ctypes.byref(minfo1), None)
+        assert eng1, f"awq_32b: TP=1 create_ex(graphs={en_g}) failed"
+        try:
+            out_p256, bmap256, next_pb256 = prefill_batch(lib, eng1, [ids] * 256, list(range(256)), 0, slot=0)
+            t0_1 = out_p256[0]
+            caps_before_r1 = lib.as_engine_graph_captures(eng1)
+            out_r1, _ = decode_batch(lib, eng1, [t0_1], [len(ids)], [0], bmap256, next_pb256, slot=1)
+            assert lib.as_engine_last_step_used_graph(eng1) == en_g, (
+                f"AWQ TP=1 decode M=1 graphs={en_g}: last_step_used_graph={lib.as_engine_last_step_used_graph(eng1)}"
+            )
+            assert lib.as_engine_graph_captures(eng1) - caps_before_r1 == en_g, (
+                f"AWQ TP=1 decode M=1 graphs={en_g}: delta_captures={lib.as_engine_graph_captures(eng1) - caps_before_r1} != {en_g}"
+            )
+            l_r1 = copy_logits(lib, eng1, 0, minfo1.vocab_size)
+            assert np.all(np.isfinite(l_r1))
+            seen_bkts1 = set()
+            for b_sz in (192, 193, 256):
+                bkt = 192 if b_sz <= 192 else 256
+                for rep in (0, 1):
+                    caps_pre = lib.as_engine_graph_captures(eng1)
+                    out_b, _ = decode_batch(
+                        lib, eng1, [t0_1] * b_sz, [len(ids)] * b_sz, list(range(b_sz)), bmap256, next_pb256, slot=1
+                    )
+                    used_g = lib.as_engine_last_step_used_graph(eng1)
+                    delta_caps = lib.as_engine_graph_captures(eng1) - caps_pre
+                    exp_delta = 1 if (en_g == 1 and rep == 0 and bkt not in seen_bkts1) else 0
+                    if en_g == 1:
+                        seen_bkts1.add(bkt)
+                    assert used_g == en_g, (
+                        f"AWQ TP=1 decode B={b_sz} rep={rep} graphs={en_g}: last_step_used_graph={used_g} != {en_g}"
+                    )
+                    assert delta_caps == exp_delta, (
+                        f"AWQ TP=1 decode B={b_sz} rep={rep} graphs={en_g}: delta_captures={delta_caps} != {exp_delta}"
+                    )
+                    l_b = copy_logits(lib, eng1, 0, minfo1.vocab_size)
+                    c_b = cosine_sim(l_b, l_r1)
+                    c_thr = 0.995 if (bkt if en_g == 1 else b_sz) >= 256 else 0.9990
+                    assert np.all(np.isfinite(l_b)) and c_b >= c_thr and out_b[0] == out_r1[0], (
+                        f"AWQ TP=1 decode B={b_sz} rep={rep} graphs={en_g} mismatch vs M=1: cos={c_b:.6f} < {c_thr} tok={out_b[0]} != {out_r1[0]}"
+                    )
+                    if rep == 1:
+                        tp1_dec_cos[f"g{en_g}_B{b_sz}"] = round(c_b, 6)
+                        tp1_dec_logits[(en_g, b_sz)] = l_b
+            for ss in range(256):
+                lib.as_engine_clear_seq_slot(eng1, ss)
+        finally:
+            lib.as_engine_destroy(eng1)
+    assert cosine_sim(tp1_dec_logits[(1, 193)], tp1_dec_logits[(1, 256)]) >= 0.9999, "AWQ TP=1 bucket-256 padding mismatch (B=193 vs B=256 graphs=1)"
+    assert cosine_sim(tp1_dec_logits[(1, 192)], tp1_dec_logits[(0, 192)]) >= 0.9999 and cosine_sim(tp1_dec_logits[(1, 256)], tp1_dec_logits[(0, 256)]) >= 0.9999, "AWQ TP=1 graphs=1 vs graphs=0 mismatch"
+
+    # C1 regression: TP=2 AWQ decode at B = 192, 193, 256 with --disable-mb-overlap (graphs on & off, capture + replay)
+    tp2_nomb_dec_cos = {}
+    for en_g in (1, 0):
+        cfg_nomb = make_tp_config(tp_size=2, transport_mode=AS_TP_TRANSPORT_AUTO, enable_mb_overlap=0, device_ids=dev_ids)
+        minfo2 = AsModelInfo()
+        tpinfo2 = make_tp_info()
+        eng2 = lib.as_engine_create_ex(
+            mdir.encode(), 0.88, 1024, en_g, ctypes.byref(cfg_nomb), ctypes.byref(minfo2), ctypes.byref(tpinfo2)
+        )
+        assert eng2, f"awq_32b: TP=2 mb=0 create_ex(graphs={en_g}) failed"
+        try:
+            exp_sched = AS_TP_SCHED_DMA_SINGLE if (tpinfo2.p2p_all_pairs and tpinfo2.peer_dma_qualified) else AS_TP_SCHED_HOST_DMA
+            exp_graph_large = en_g if exp_sched != AS_TP_SCHED_HOST_DMA else 0
+            out_p256, bmap256, next_pb256 = prefill_batch(lib, eng2, [ids] * 256, list(range(256)), 0, slot=0)
+            t0_2 = out_p256[0]
+            caps_before_r2 = lib.as_engine_graph_captures(eng2)
+            out_r2, _ = decode_batch(lib, eng2, [t0_2], [len(ids)], [0], bmap256, next_pb256, slot=1)
+            assert get_tp_info(lib, eng2).last_step_schedule == AS_TP_SCHED_FUSED
+            assert lib.as_engine_last_step_used_graph(eng2) == en_g
+            assert lib.as_engine_graph_captures(eng2) - caps_before_r2 == en_g, (
+                f"AWQ TP=2 decode M=1 graphs={en_g}: delta_captures={lib.as_engine_graph_captures(eng2) - caps_before_r2} != {en_g}"
+            )
+            verify_tp_parity(lib, eng2, 1, 1, label=f"awq32b_nomb_g{en_g}_M1")
+            l_r2 = copy_logits(lib, eng2, 0, minfo2.vocab_size)
+            assert np.all(np.isfinite(l_r2))
+            seen_bkts2 = set()
+            for b_sz in (192, 193, 256):
+                bkt = 192 if b_sz <= 192 else 256
+                for rep in (0, 1):
+                    caps_pre2 = lib.as_engine_graph_captures(eng2)
+                    out_b2, _ = decode_batch(
+                        lib, eng2, [t0_2] * b_sz, [len(ids)] * b_sz, list(range(b_sz)), bmap256, next_pb256, slot=1
+                    )
+                    sched2 = get_tp_info(lib, eng2).last_step_schedule
+                    used_g2 = lib.as_engine_last_step_used_graph(eng2)
+                    delta_caps2 = lib.as_engine_graph_captures(eng2) - caps_pre2
+                    exp_delta2 = 1 if (exp_graph_large == 1 and rep == 0 and bkt not in seen_bkts2) else 0
+                    if exp_graph_large == 1:
+                        seen_bkts2.add(bkt)
+                    assert sched2 == exp_sched, (
+                        f"AWQ TP=2 mb=0 decode B={b_sz} rep={rep} graphs={en_g}: sched={sched2} != {exp_sched}"
+                    )
+                    assert used_g2 == exp_graph_large, (
+                        f"AWQ TP=2 mb=0 decode B={b_sz} rep={rep} graphs={en_g}: last_step_used_graph={used_g2} != {exp_graph_large}"
+                    )
+                    assert delta_caps2 == exp_delta2, (
+                        f"AWQ TP=2 mb=0 decode B={b_sz} rep={rep} graphs={en_g}: delta_captures={delta_caps2} != {exp_delta2}"
+                    )
+                    verify_tp_parity(lib, eng2, b_sz, b_sz, label=f"awq32b_nomb_g{en_g}_B{b_sz}_r{rep}")
+                    l_b2 = copy_logits(lib, eng2, 0, minfo2.vocab_size)
+                    c_b2 = cosine_sim(l_b2, l_r2)
+                    assert np.all(np.isfinite(l_b2)) and c_b2 >= 0.9990 and out_b2[0] == out_r2[0], (
+                        f"AWQ TP=2 mb=0 decode B={b_sz} rep={rep} graphs={en_g} mismatch vs M=1: cos={c_b2:.6f} tok={out_b2[0]} != {out_r2[0]}"
+                    )
+                    if rep == 1:
+                        tp2_nomb_dec_cos[f"g{en_g}_B{b_sz}"] = round(c_b2, 6)
+            for ss in range(256):
+                lib.as_engine_clear_seq_slot(eng2, ss)
+        finally:
+            lib.as_engine_destroy(eng2)
 
     # Production KV capacity at the Gate B setting (--gpu-mem-util-milli 900, uncapped pool)
     kv_cap = measure_kv_capacity(lib, mdir, dev_ids, util=0.90)
@@ -1584,6 +1746,9 @@ def suite_awq_32b(args):
         "e2e_logits_cos_m1_m32": round(cos32, 6),
         "e2e_logits_cos_m1_m64": round(cos64, 6),
         "cos_384_385": round(cos_384_385, 6),
+        "prefill_mb2_254_257_cos": prefill_mb2_cos,
+        "tp1_decode_192_193_256_cos": tp1_dec_cos,
+        "tp2_nomb_decode_256_cos": tp2_nomb_dec_cos,
         "fp32_matmul_cos": round(fp32_vs_bf16_cos, 6),
         "neg_fail_closed": ["fp8", "f32_scale", "oob_scale", "bf16_non_fp16_exact_scale"],
         "kv_capacity": kv_cap,
@@ -2425,13 +2590,78 @@ RACECHECK_KERNELS_BF16 = [
     "k_tp_ar_add_rmsnorm", "k_add_multi_rmsnorm", "k_add_multi_only", "k_add_rmsnorm", "k_rmsnorm",
     "k_gather_final_rmsnorm_ro", "k_local_argmax_row", "k_reduce_global_argmax",
     "k_sample_rows", "k_qknorm_rope_kv_scatter", "k_tp_embed_tokens", "k_embed_tokens",
-    "k_apply_block_deltas", "k_detect_shared_prefix", "k_bf16_gemv",
+    "k_apply_block_deltas", "k_detect_shared_prefix",
+    "k_bf16_gemv_tc_1_4", "k_bf16_gemv_tc_1_2", "k_bf16_gemv_tc_2_2", "k_bf16_gemv_tc_64x64",
 ]
-RACECHECK_KERNELS_AWQ = [
+RACECHECK_KERNELS_AWQ_SM80 = [
     "k_paged_flash_prefill_gqa8",
-    "k_awq_marlin_v4ILi1E", "k_awq_marlin_v4ILi2E", "k_awq_marlin_v4ILi3E", "k_awq_marlin_v4ILi4E",
-    "k_awq_gemv_m1_lop3", "k_marlin_splitk_reduce", "k_awq_dequant_to_bf16",
+    "k_awq_marlin_outer128_bn64_1", "k_awq_marlin_outer128_2",
+    "k_awq_marlin_outer128_bn64_3", "k_awq_marlin_v7_bn64_4",
+    "k_awq_marlin_v4_4blk", "k_awq_gemv_m1_hfma2_indep_4", "k_marlin_splitk_reduce",
+    "k_awq_dequant_to_bf16",
 ]
+RACECHECK_KERNELS_AWQ_SM90 = [
+    "k_paged_flash_prefill_gqa8",
+    "k_awq_gemv_m1_hfma2_sm90a_2", "k_awq_gemv_m1_hfma2_indep_2",
+    "k_awq_hopper_wgmma_bn64_16", "k_awq_hopper_wgmma_bn64_32",
+    "k_awq_hopper_wgmma_bn64_64", "k_awq_hopper_wgmma_bn128_128",
+    "k_awq_hopper_wgmma_bn128_128_sk",
+    "k_marlin_splitk_reduce",
+]
+RACECHECK_KERNELS_AWQ = RACECHECK_KERNELS_AWQ_SM80
+
+
+def _detect_gpu_cc(dev_id=0):
+    """Returns (major, minor) compute capability of GPU dev_id via libcuda or nvidia-smi."""
+    try:
+        cu = ctypes.CDLL("libcuda.so.1")
+        if cu.cuInit(0) == 0:
+            dev = ctypes.c_int(0)
+            maj = ctypes.c_int(0)
+            mnr = ctypes.c_int(0)
+            if (
+                cu.cuDeviceGet(ctypes.byref(dev), int(dev_id)) == 0
+                and cu.cuDeviceGetAttribute(ctypes.byref(maj), 75, dev) == 0
+                and cu.cuDeviceGetAttribute(ctypes.byref(mnr), 76, dev) == 0
+            ):
+                return (int(maj.value), int(mnr.value))
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "-i", str(int(dev_id))],
+            text=True,
+            timeout=5,
+        ).strip().splitlines()[0].strip()
+        parts = out.split(".")
+        return (int(parts[0]), int(parts[1]))
+    except Exception:
+        return (8, 0)
+
+
+def _racecheck_kernels_awq(dev_ids=None, hopper_enabled=None, observed_syms=None):
+    """Selects exact AWQ racecheck kernel manifest matching production dispatch across ALL ranks.
+    Requires non-empty gpu_ids where EVERY rank has strict Hopper cc == (9, 0) (matching is-sm90a? and
+    non-short-circuit per-rank agreement in as_host_engine.aln), hopper_enabled not False, and (when live
+    audit symbols are provided) observed Hopper kernel launches confirming no SM80 feature-probe fallback."""
+    gpu_ids = [0] if dev_ids is None else list(dev_ids)
+    if len(gpu_ids) == 0 or not all(_detect_gpu_cc(d) == (9, 0) for d in gpu_ids):
+        return RACECHECK_KERNELS_AWQ_SM80
+    if hopper_enabled is False:
+        return RACECHECK_KERNELS_AWQ_SM80
+    if observed_syms is not None:
+        if hasattr(observed_syms, "items"):
+            active_syms = [sym for sym, cnt in observed_syms.items() if cnt > 0]
+        else:
+            active_syms = list(observed_syms)
+        has_hopper = any(
+            sym.startswith("k_awq_hopper_wgmma_")
+            or sym.startswith("k_awq_gemv_m1_hfma2_sm90a_")
+            for sym in active_syms
+        )
+        if not has_hopper:
+            return RACECHECK_KERNELS_AWQ_SM80
+    return RACECHECK_KERNELS_AWQ_SM90
 RACECHECK_LAUNCHES = 6
 
 _LAUNCH_AUDIT_SPY_C = r"""
@@ -2511,6 +2741,82 @@ int cudaLaunchKernel(const void* func, unsigned long long g_xy, unsigned int g_z
         record_sym_name(info.dli_sname);
     }
     return rc;
+}
+
+typedef struct { void* fn; char name[128]; } CuFnMap;
+static CuFnMap g_cufns[512];
+static int g_ncufns = 0;
+
+static void record_cufn(void* fn, const char* name) {
+    if (!fn || !name) return;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < g_ncufns; ++i) {
+        if (g_cufns[i].fn == fn) { pthread_mutex_unlock(&g_mu); return; }
+    }
+    if (g_ncufns < 512) {
+        g_cufns[g_ncufns].fn = fn;
+        strncpy(g_cufns[g_ncufns].name, name, sizeof(g_cufns[g_ncufns].name) - 1);
+        g_cufns[g_ncufns].name[sizeof(g_cufns[g_ncufns].name) - 1] = '\0';
+        g_ncufns++;
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void record_cufn_launch(void* fn) {
+    if (!fn) return;
+    pthread_mutex_lock(&g_mu);
+    const char* hit = NULL;
+    for (int i = 0; i < g_ncufns; ++i) {
+        if (g_cufns[i].fn == fn) { hit = g_cufns[i].name; break; }
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (hit) record_sym_name(hit);
+}
+
+typedef int (*cu_lib_get_kern_t)(void**, void*, const char*);
+typedef int (*cu_launch_t)(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void*, void**, void**);
+static cu_lib_get_kern_t g_real_lib_get_kern = NULL;
+static cu_launch_t g_real_cu_launch = NULL;
+
+static int spy_cuLibraryGetKernel(void** out, void* lib, const char* name) {
+    cu_lib_get_kern_t fn = __atomic_load_n(&g_real_lib_get_kern, __ATOMIC_ACQUIRE);
+    if (!fn) return 1;
+    int rc = fn(out, lib, name);
+    if (rc == 0 && out && *out && name) record_cufn(*out, name);
+    return rc;
+}
+
+static int spy_cuLaunchKernel(void* f, unsigned gx, unsigned gy, unsigned gz,
+                              unsigned bx, unsigned by, unsigned bz, unsigned sm,
+                              void* st, void** kp, void** ex) {
+    cu_launch_t fn = __atomic_load_n(&g_real_cu_launch, __ATOMIC_ACQUIRE);
+    if (!fn) return 1;
+    int rc = fn(f, gx, gy, gz, bx, by, bz, sm, st, kp, ex);
+    if (rc == 0) record_cufn_launch(f);
+    return rc;
+}
+
+typedef void* (*dlsym_fn_t)(void*, const char*);
+void* dlsym(void* handle, const char* symbol) {
+    static dlsym_fn_t real_dlsym = NULL;
+    dlsym_fn_t fn = __atomic_load_n(&real_dlsym, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (dlsym_fn_t)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+        if (!fn) fn = (dlsym_fn_t)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+        __atomic_store_n(&real_dlsym, fn, __ATOMIC_RELEASE);
+    }
+    void* p = fn ? fn(handle, symbol) : NULL;
+    if (p && symbol) {
+        if (strcmp(symbol, "cuLibraryGetKernel") == 0) {
+            __atomic_store_n(&g_real_lib_get_kern, (cu_lib_get_kern_t)p, __ATOMIC_RELEASE);
+            return (void*)spy_cuLibraryGetKernel;
+        }
+        if (strcmp(symbol, "cuLaunchKernel") == 0) {
+            __atomic_store_n(&g_real_cu_launch, (cu_launch_t)p, __ATOMIC_RELEASE);
+            return (void*)spy_cuLaunchKernel;
+        }
+    }
+    return p;
 }
 
 __attribute__((destructor)) static void dump_launches(void) {
@@ -2596,12 +2902,15 @@ def run_compute_sanitizer(args, cs_bin, tools=("memcheck", "racecheck")):
                 eng_mode = "tp1" if kname in RACECHECK_TP1_KERNELS else "auto"
                 runs.append((tool, ("Qwen3-8B", kname, eng_mode)))
                 racecheck_pairs.add(("Qwen3-8B", eng_mode))
-            for kname in RACECHECK_KERNELS_AWQ:
-                runs.append((tool, ("Qwen3-32B-AWQ", kname, "auto")))
-                racecheck_pairs.add(("Qwen3-32B-AWQ", "auto"))
+            racecheck_pairs.add(("Qwen3-32B-AWQ", "auto"))
         else:
             runs.append((tool, None))
     launch_counts = _audit_racecheck_launches(args, log_dir, racecheck_pairs) if racecheck_pairs else {}
+    if "racecheck" in tools:
+        awq_devs = parse_device_ids(args.tp_devices) if args.tp_devices else [0, 1]
+        awq_syms = launch_counts.get(("Qwen3-32B-AWQ", "auto"))
+        for kname in _racecheck_kernels_awq(awq_devs, observed_syms=awq_syms):
+            runs.append(("racecheck", ("Qwen3-32B-AWQ", kname, "auto")))
     for tool, rmodel in runs:
         tag = tool if rmodel is None else f"{tool}_{rmodel[0]}_{rmodel[1]}"
         log_path = os.path.join(log_dir, f"sanitizer_{tag}.log")
@@ -2613,12 +2922,13 @@ def run_compute_sanitizer(args, cs_bin, tools=("memcheck", "racecheck")):
         if tool == "racecheck":
             model_name, kname, eng_mode = rmodel
             sym_map = launch_counts.get((model_name, eng_mode), {})
-            matched_launches = sum(cnt for sym, cnt in sym_map.items() if re.search(kname, sym))
+            exact_pat = f"^{re.escape(kname)}$"
+            matched_launches = sum(cnt for sym, cnt in sym_map.items() if re.search(exact_pat, sym))
             assert matched_launches > 0, (
-                f"{tag}: FAIL-CLOSED 0 matching CUDA kernel launches for regex={kname} "
+                f"{tag}: FAIL-CLOSED 0 matching CUDA kernel launches for regex={exact_pat} "
                 f"under model={model_name} engine={eng_mode}! Observed symbols: {sorted(sym_map.keys())}"
             )
-            cmd += ["--racecheck-report", "all", "--kernel-name", f"regex={kname}",
+            cmd += ["--racecheck-report", "all", "--kernel-name", f"regex={exact_pat}",
                     "--launch-count", str(RACECHECK_LAUNCHES)]
             env["AS_RACECHECK_MODEL"] = model_name
             env["AS_RACECHECK_ENGINES"] = eng_mode
@@ -2783,6 +3093,7 @@ def subtest_racecheck_step(args):
         try:
             for B in (1, 16, 32, 48, 64):
                 run_b(eng, B, f"AWQ_M{B}")
+            run_b(eng, 1, "AWQ_prefill_192", plen=192)
             run_b(eng, 1, "AWQ_prefill_dequant_385", plen=385)
         finally:
             lib.as_engine_destroy(eng)

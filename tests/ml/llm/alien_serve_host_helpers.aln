@@ -309,7 +309,7 @@
     (if (null ps) (reverse acc)
       (let ((p (car ps)))
         (awq-proj-ts (cdr ps)
-          (cons (vec (cat p ".scales") "F32" 1 128 4)
+          (cons (vec (cat p ".scales") "F16" 1 128 2)
                 (cons (vec (cat p ".qzeros") "I32" 1 16 4)
                       (cons (vec (cat p ".qweight") "I32" 128 16 4) acc)))))))
 

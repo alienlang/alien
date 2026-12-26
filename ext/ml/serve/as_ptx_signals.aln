@@ -90,13 +90,22 @@
               (cg/c-for "p" 'i32 zero (cg/c-var 'i32 "num_peers") (cg/c-lit 'i32 1) (wait-peer))
               (cg/c-st 'global 'u32 ab (cg/c-lit 'u32 0))))))
 
-  ;; Alternates values across a 32-bit carry before publishing completion.
+  ;; Alternates values across a 32-bit carry after a bounded reader-ready handshake, then publishes completion.
   (def- selftest-writer () -> any
     (let ((lo (cg/c-lit 'u64 4294967295)) (hi (cg/c-lit 'u64 4294967296))
-          (flag (cg/c-var 'u64 "flag_ptr")) (z (cg/c-lit 'i32 0)) (one (cg/c-lit 'i32 1)))
+          (flag (cg/c-var 'u64 "flag_ptr")) (z (cg/c-lit 'i32 0)) (one (cg/c-lit 'i32 1))
+          (u0 (cg/c-lit 'u32 0)))
       (cg/make-cabikernel "k_selftest_u64_writer"
-        (list (cg/cparam-ptr "flag_ptr") (cg/cparam-ptr "done_ptr") (cg/cparam-scalar "iters" 'i32)) nil nil nil
+        (list (cg/cparam-ptr "flag_ptr") (cg/cparam-ptr "done_ptr") (cg/cparam-ptr "ready_ptr")
+              (cg/cparam-scalar "iters" 'i32) (cg/cparam-scalar "timeout_ns" 'u64)) nil nil nil
         (list (cg/c-if (cg/c-unop 'bool 'not (first-thread)) (list (cg/c-return)) nil)
+              (cg/c-let "start" 'u64 (cg/c-globaltimer))
+              (cg/c-let "iter" 'u32 u0)
+              (cg/c-while (cg/c-cmp 'eq 'u32 (cg/c-ld 'u32 'global-acquire-sys (cg/c-var 'u64 "ready_ptr")) u0)
+                (poll-tick
+                  (list (cg/c-if (cg/c-cmp 'gt 'u64 (elapsed) (cg/c-var 'u64 "timeout_ns"))
+                          (list (cg/c-st 'global-release-sys 'u32 (cg/c-var 'u64 "done_ptr") (cg/c-lit 'u32 1))
+                                (cg/c-return)) nil))))
               (cg/c-for "i" 'i32 z (cg/c-var 'i32 "iters") one
                 (list (cg/c-st 'global-release-sys 'u64 flag
                         (cg/c-select 'u64 (cg/c-cmp 'ne 'i32
@@ -104,33 +113,51 @@
               (cg/c-st 'global-release-sys 'u64 flag hi)
               (cg/c-st 'global-release-sys 'u32 (cg/c-var 'u64 "done_ptr") (cg/c-lit 'u32 1))))))
 
-  ;; Adds the terminal failure count and optionally records the last observed flag.
+  ;; Adds the terminal failure count and optionally records the last observed flag and transition count.
   (def- finish-reader ((extra any)) -> (list any)
-    (let ((torn (cg/c-var 'u32 "torn")) (last (cg/c-var 'u64 "d_last_obs")))
+    (let ((torn (cg/c-var 'u32 "torn")) (last (cg/c-var 'u64 "d_last_obs"))
+          (trp (cg/c-var 'u64 "d_transitions")))
       (list (cg/c-st 'global 'u32 (cg/c-var 'u64 "d_torn_count")
               (cg/c-binop 'u32 'add torn extra))
             (cg/c-pred-st (cg/c-cmp 'ne 'u64 last (cg/c-lit 'u64 0)) 'global 'u64 last (cg/c-var 'u64 "obs"))
+            (cg/c-pred-st (cg/c-cmp 'ne 'u64 trp (cg/c-lit 'u64 0)) 'global 'u32 trp (cg/c-var 'u32 "trans"))
             (cg/c-return))))
 
-  ;; Detects torn observations, requiring the final value after acquiring the done flag.
+  ;; Updates valid-value transition and torn counters for the latest observed u64 flag value.
+  (def- track-obs ((lo any) (hi any)) -> (list any)
+    (let ((obs (cg/c-var 'u64 "obs")) (prev (cg/c-var 'u64 "prev"))
+          (has-prev (cg/c-var 'u32 "has_prev")) (trans (cg/c-var 'u32 "trans"))
+          (torn (cg/c-var 'u32 "torn")) (u0 (cg/c-lit 'u32 0)) (u1 (cg/c-lit 'u32 1)))
+      (list
+        (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'u64 obs lo) (cg/c-cmp 'ne 'u64 obs hi))
+          (list (cg/c-set "torn" 'u32 (cg/c-binop 'u32 'add torn u1)))
+          (list (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'u32 has-prev u0) (cg/c-cmp 'ne 'u64 obs prev))
+                  (list (cg/c-set "trans" 'u32 (cg/c-binop 'u32 'add trans u1))) nil)
+                (cg/c-set "prev" 'u64 obs)
+                (cg/c-set "has_prev" 'u32 u1))))))
+
+  ;; Signals reader-ready, detects torn observations and counts alternating valid transitions until done_ptr != 0.
   (def- selftest-reader () -> any
     (let* ((lo (cg/c-lit 'u64 4294967295)) (hi (cg/c-lit 'u64 4294967296)) (u0 (cg/c-lit 'u32 0))
-           (obs (cg/c-var 'u64 "obs")) (torn (cg/c-var 'u32 "torn"))
+           (obs (cg/c-var 'u64 "obs"))
            (read-flag (cg/c-set "obs" 'u64 (cg/c-ld 'u64 'global-acquire-sys (cg/c-var 'u64 "flag_ptr")))))
       (cg/make-cabikernel "k_selftest_u64_reader"
-        (append (ptr-params '("flag_ptr" "done_ptr" "d_torn_count" "d_last_obs"))
+        (append (ptr-params '("flag_ptr" "done_ptr" "ready_ptr" "d_torn_count" "d_last_obs" "d_transitions"))
                 (list (cg/cparam-scalar "timeout_ns" 'u64))) nil nil nil
         (list (cg/c-if (cg/c-unop 'bool 'not (first-thread)) (list (cg/c-return)) nil)
-              (cg/c-let "obs" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "torn" 'u32 u0)
+              (cg/c-let "obs" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "prev" 'u64 (cg/c-lit 'u64 0))
+              (cg/c-let "has_prev" 'u32 u0) (cg/c-let "trans" 'u32 u0) (cg/c-let "torn" 'u32 u0)
               (cg/c-let "iter" 'u32 u0) (cg/c-let "start" 'u64 (cg/c-globaltimer))
+              (cg/c-st 'global-release-sys 'u32 (cg/c-var 'u64 "ready_ptr") (cg/c-lit 'u32 1))
               (cg/c-while (cg/c-lit 'bool t)
-                (append (list read-flag
-                          (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'u64 obs lo) (cg/c-cmp 'ne 'u64 obs hi))
-                            (list (cg/c-set "torn" 'u32 (cg/c-binop 'u32 'add torn (cg/c-lit 'u32 1)))) nil)
-                          (cg/c-if (cg/c-cmp 'ne 'u32
-                                     (cg/c-ld 'u32 'global-acquire-sys (cg/c-var 'u64 "done_ptr")) u0)
-                            (cons read-flag (finish-reader (cg/c-select 'u32 (cg/c-cmp 'ne 'u64 obs hi)
-                                                            (cg/c-lit 'u32 1) u0))) nil))
+                (append (cons read-flag
+                          (append (track-obs lo hi)
+                            (list (cg/c-if (cg/c-cmp 'ne 'u32
+                                             (cg/c-ld 'u32 'global-acquire-sys (cg/c-var 'u64 "done_ptr")) u0)
+                                    (cons read-flag
+                                      (append (track-obs lo hi)
+                                        (finish-reader (cg/c-select 'u32 (cg/c-cmp 'ne 'u64 obs hi)
+                                                                    (cg/c-lit 'u32 1) u0)))) nil))))
                         (poll-tick (list (cg/c-if (cg/c-cmp 'gt 'u64 (elapsed) (cg/c-var 'u64 "timeout_ns"))
                                           (finish-reader (cg/c-lit 'u32 1)) nil)))))))))
 

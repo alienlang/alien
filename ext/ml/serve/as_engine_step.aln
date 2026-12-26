@@ -45,16 +45,6 @@
     (set-slot-state eng slot (cu/AS_SLOT_ABORTED))
     err-code)
 
-  ;; A mapped abort invalidates both streams and every pending result, including a second in-flight slot.
-  (def- collective-aborted? ((eng int)) -> bool !ffi
-    (let ((hab (cu/eng-u64 eng (cu/ENG_H_ABORT))))
-      (if (or (= hab 0) (fx= (ffi-read-i32 hab 0) 0)) nil
-        (progn
-          (cu/eng-poison! eng -505)
-          (set-slot-state eng 0 (cu/AS_SLOT_ABORTED))
-          (set-slot-state eng 1 (cu/AS_SLOT_ABORTED))
-          t))))
-
   ;; Applies the step's FSM bind records hdesc.fsm_binds[i..n) onto the staged effective table eff[256]
   ;; (value = schema_id + 1, 0 = unbound).
   (def- apply-binds! ((hdesc int) (eff int) (i i64) (n i64)) -> i64 !ffi
@@ -118,9 +108,9 @@
            (ev (cu/eng-u64 eng (if (fx= s-i64 0) (cu/ENG_EV0) (cu/ENG_EV1))))
            (er (if (fx= lr 0) (cu/cu-ev-rec ev (cu/eng-u64 eng (cu/ENG_STREAM))) lr)))
       (if (not (fx= er 0))
-        (poison-slot! eng slot (if (fx= er -505) -505 -500))
+        (poison-slot! eng slot -500)
         (progn
-          (if use-tp (cu/arm-poll! eng s-i64)
+          (if use-tp nil
             (let ((sched (cu/leaf-sel-tp-sched (+ eng (cu/ENG_SCR)) ntok (cu/info-i32 eng 8)
                            (ffi-read-i32 ti 8) (ffi-read-i32 ti 16) (ffi-read-i32 ti 24)
                            (ffi-read-i32 ti 28) (ffi-read-i32 ti 32))))
@@ -128,6 +118,7 @@
           (cu/c-memcpy (cu/eng-u64 eng (cu/ENG_H_FSM_BOUND)) (+ vs (cu/VS_EFF)) 256)
           (cu/eng-set-i32 eng (if (fx= s-i64 0) (cu/ENG_SLOT_NLOG0) (cu/ENG_SLOT_NLOG1)) nlog)
           (cu/eng-set-i32 eng (cu/ENG_LAST_LSLOT) (fx+ s-i64 1))
+          (cu/eng-set-i32 eng 120 1)
           (set-slot-state eng slot (cu/AS_SLOT_IN_FLIGHT))
           0))))
 
@@ -149,11 +140,8 @@
     (cond
       ((or (= eng 0) (not (valid-slot? slot))) -1)
       ((not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0)) -301)
-      ((collective-aborted? eng) -505)
       ((slot-bad? eng slot) -16)
       ((fx= (slot-state eng slot) (cu/AS_SLOT_IN_FLIGHT)) -12)
-      ;; The writable C descriptor bypasses the FFI draft builder. Reject before any KV mutation.
-      ((and (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0)) (fx> (ffi-read-i32 (hdesc-ptr eng slot) 40) 0)) -30)
       (t
        (let* ((hdesc (hdesc-ptr eng slot))
               (vs (cu/eng-u64 eng (cu/ENG_H_VSCRATCH)))
@@ -161,28 +149,59 @@
               (mpos0 (cu/info-i32 eng 36))
               (mpos (if (fx< mpos0 40960) mpos0 40960))
               (prev (cu/eng-i32 eng (if (= slot 0) (cu/ENG_SLOT_NLOG1) (cu/ENG_SLOT_NLOG0))))
-              (vr (cu/leaf-val-desc hdesc (+ eng (cu/ENG_SCR)) mkb (cu/info-i32 eng 32) mpos prev
-                                    (+ eng (cu/ENG_H_FSM_USED)) vs)))
-         (if (not (fx= vr 0)) vr
-           (let ((fr (fsm-plan! eng hdesc vs)))
-             (if (not (fx= fr 0)) fr (apply-and-run eng slot hdesc vs mkb))))))))
+              (tp-sz (ffi-read-i32 (+ eng (cu/ENG_TP_INFO)) 8))
+              (speck (ffi-read-i32 hdesc 40)))
+         (if (and (fx> tp-sz 1) (fx> speck 0)) -1
+           (let ((vr (cu/leaf-val-desc hdesc (+ eng (cu/ENG_SCR)) mkb (cu/info-i32 eng 32) mpos prev
+                                       (+ eng (cu/ENG_H_FSM_USED)) vs tp-sz)))
+             (if (not (fx= vr 0)) vr
+               (let ((fr (fsm-plan! eng hdesc vs)))
+                 (if (not (fx= fr 0)) fr (apply-and-run eng slot hdesc vs mkb))))))))))
 
-  ;; Both TP events and result readback share a single monotonic host deadline.
+  ;; Bounded-deadline event wait when ALIEN_SERVE_TP_HOST_DEADLINE_MS > 0: polls ev0 + rank1 ev1 with 1ms sleep;
+  ;; on deadline sets h_abort=1, grants 250ms bounded drain, and calls _exit(1) if a non-collective GPU hang persists.
+  (def- wait-with-deadline! ((eng int) (ev int) (s-i64 i64) (t0 f64) (dl-ms f64) (aborted? bool)) -> i64 !ffi
+    (let* ((q0 (cu/cu-ev-query ev))
+           (q1 (if (fx= q0 0) (ltp/as-tp-poll-rank1 eng s-i64) q0)))
+      (cond
+        ((fx= q1 0)
+         (let* ((hab (cu/eng-u64 eng (cu/ENG_H_ABORT)))
+                (ab (if (not (= hab 0)) (ffi-read-u32 hab 0) 0)))
+           (if (not (fx= ab 0)) -300 0)))
+        ((not (fx= q1 600)) q1)
+        (t
+         (let ((el (f64- (cu/c-now-ms (+ eng (cu/ENG_SCR))) t0)))
+           (cond
+             ((and aborted? (f64> el (f64+ dl-ms 500.0)))
+              (cu/c-stderr-msg! "[AlienServe FATAL] GPU drain exceeded 500 ms\n")
+              (cu/c-exit! 1) -300)
+             ((and (not aborted?) (f64> el dl-ms))
+              (let ((hab (cu/eng-u64 eng (cu/ENG_H_ABORT))))
+                (if (not (= hab 0)) (ffi-write-i32 hab 0 1) 0))
+              (cu/c-usleep 1000)
+              (wait-with-deadline! eng ev s-i64 t0 dl-ms t))
+             (t
+              (cu/c-usleep 1000)
+              (wait-with-deadline! eng ev s-i64 t0 dl-ms aborted?))))))))
+
+  ;; as_engine_wait_step core (caller holds the primary context) -- fails closed on ev_sync, DtoH, or stream_sync error.
   (def step-wait ((eng int) (slot int)) -> i64 !ffi
     (cond
       ((or (= eng 0) (not (valid-slot? slot))) -1)
       ((not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0)) -301)
-      ((collective-aborted? eng) -505)
       ((not (fx= (slot-state eng slot) (cu/AS_SLOT_IN_FLIGHT))) 0)
       (t
        (let* ((s-i64 (if (= slot 0) 0 1))
               (ev (cu/eng-u64 eng (if (fx= s-i64 0) (cu/ENG_EV0) (cu/ENG_EV1))))
               (st (cu/eng-u64 eng (cu/ENG_STREAM)))
-              (until (cu/deadline eng))
-              (sr0 (cu/wait-until! eng ev t until nil))
-              (sr (if (fx= sr0 0) (ltp/as-tp-wait-rank1! eng s-i64 until) sr0)))
-         (if (or (collective-aborted? eng) (not (fx= sr 0)))
-           (poison-slot! eng slot (if (fx= sr -505) -505 -501))
+              (dl (cu/eng-i32 eng (cu/ENG_TP_HOST_DEADLINE)))
+              (sr (if (fx> dl 0)
+                    (wait-with-deadline! eng ev s-i64 (cu/c-now-ms (+ eng (cu/ENG_SCR))) (f64 dl) nil)
+                    (let* ((sr0 (cu/cu-ev-sync ev))
+                           (sr1 (if (fx= sr0 0) (ltp/as-tp-wait-rank1! eng s-i64) sr0)))
+                      (if (fx= sr1 -505) -300 sr1)))))
+         (if (not (fx= sr 0))
+           (poison-slot! eng slot (if (fx= sr -300) -300 -501))
            (let* ((hdesc (hdesc-ptr eng slot))
                   (hres (hres-ptr eng slot))
                   (ntok (ffi-read-i32 hdesc 8))
@@ -194,14 +213,15 @@
                   (c2 (cond ((not (fx= c1 0)) c1)
                             ((fx> speck 0) (cu/cu-dtoh-async (+ hres 1028) dspec (fx* (fx+ speck 2) 4) st))
                             (t (ffi-write-i32 hres 1028 0) 0)))
-                  (sy (if (fx= c2 0) (cu/wait-until! eng st nil until nil) c2)))
-             (if (or (collective-aborted? eng) (not (fx= sy 0)))
-               (poison-slot! eng slot (cond ((fx= sy -505) -505) ((not (fx= c2 0)) -503) (t -504)))
+                  (sy (if (fx= c2 0) (cu/cu-stream-sync st) c2)))
+             (if (not (fx= sy 0))
+               (poison-slot! eng slot (if (not (fx= c2 0)) -503 -504))
                (progn
                  (ffi-write-i32 hres 0 nlog)
                  (cu/eng-set-i32 eng (cu/ENG_LAST_TOKS) ntok)
                  (cu/eng-set-i32 eng (cu/ENG_LAST_LOGS) nlog)
                  (cu/eng-set-i32 eng (cu/ENG_LAST_WSLOT) (fx+ s-i64 1))
+                 (cu/eng-set-i32 eng 120 0)
                  (set-slot-state eng slot (cu/AS_SLOT_DONE))
                  0))))))))
 
@@ -210,12 +230,9 @@
     (cond
       ((or (= eng 0) (not (valid-slot? slot))) -1)
       ((not (fx= (cu/eng-i32 eng (cu/ENG_POISONED)) 0)) -301)
-      ((collective-aborted? eng) -505)
       ((not (fx= (slot-state eng slot) (cu/AS_SLOT_IN_FLIGHT))) 1)
       (t
        (let* ((s-i64 (if (= slot 0) 0 1))
               (qr (cu/cu-ev-query (cu/eng-u64 eng (if (fx= s-i64 0) (cu/ENG_EV0) (cu/ENG_EV1)))))
               (qr1 (if (fx= qr 0) (ltp/as-tp-poll-rank1 eng s-i64) qr)))
-         (cond ((collective-aborted? eng) -505) ((fx= qr1 0) 1)
-               ((fx= qr1 600) (if (fx= (cu/pending! eng s-i64) 0) 0 (poison-slot! eng slot -505)))
-               (t (poison-slot! eng slot -502))))))))
+         (cond ((fx= qr1 0) 1) ((fx= qr1 600) 0) (t (poison-slot! eng slot -502))))))))

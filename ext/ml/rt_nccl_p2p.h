@@ -165,6 +165,7 @@ extern int64_t p2p_as_ar_topo_decide(P2P_RO, int64_t, P2P_RW);
 extern int64_t p2p_as_ar_all_ok(P2P_RO, int64_t, int64_t);
 extern int64_t p2p_as_ar_eligible(P2P_RO);
 extern int64_t p2p_as_ar_launch_plan(P2P_RO, P2P_RW);
+extern int64_t p2p_as_ar_rmsnorm_plan(int64_t, int64_t, int64_t, int64_t, int64_t);
 extern int64_t p2p_as_parse_redop(P2P_RO);
 extern int64_t p2p_as_cast_grid(int64_t, int64_t, int64_t);
 extern int64_t p2p_as_comm_plan(P2P_RO, P2P_RO, P2P_RW);
@@ -253,9 +254,10 @@ _Static_assert(sizeof(RtNcclP2pApi) == 728 && offsetof(RtNcclP2pApi, cu_tried) =
 #include "rt_nccl_p2p_ptx.h"
 #endif
 
-/* Clears all cached optional CUDA driver symbols (used on dlclose and before switching driver DSOs). */
+static struct { CUmodule mod; CUfunction fn; bool ready[RT_MAX_DIST_GROUPS]; } g_p2p_rn;
 static void rt_nccl_p2p_clear_cuda_syms(void) {
     (void)w8d_p2p_clear_cuda_syms(P2P_OUT(g_nccl_p2p));
+    memset(g_p2p_rn.ready, 0, sizeof(g_p2p_rn.ready));
 }
 
 static void rt_nccl_p2p_on_cuda_dlclose(void *dl_handle) {
@@ -295,8 +297,6 @@ static void rt_nccl_p2p_resolve(RtState *st) {
     }
 }
 
-/* Aborts (not destroys) a group's NCCL communicator: safe with operations in flight.
- * The group stays allocated (aborted) until DIST_DESTROY or session cleanup. */
 static void rt_nccl_abort_comm(RtDistGroup *pg) {
     if (!pg) return;
     rt_nccl_p2p_resolve(NULL);
@@ -317,15 +317,8 @@ static int64_t rt_teardown_remaining(void) {
     return rem > 0 ? rem : -1; /* The poll leaf treats zero as unbounded. */
 }
 
-/* Leave abort grace inside the same deadline for both the drain and peer barrier. */
-static int64_t rt_abort_grace(int64_t ms) {
-    return p2p_as_grace(ms, 32);
-}
-
-/* Bounded CUDA stream/event polling loop driven by w8d_p2p_poll_step.
- * Returns 0 on CUDA_SUCCESS, -1 on driver fault (sets *out_cu), -2 on timeout (*out_elapsed set). */
-static int rt_p2p_poll_cu(CUstream stream, CUevent ev, int64_t timeout_ms, int mode, int *out_cu,
-                          int64_t *out_elapsed) {
+static int64_t rt_abort_grace(int64_t ms) { return p2p_as_grace(ms, 32); }
+static int rt_p2p_poll_cu(CUstream stream, CUevent ev, int64_t timeout_ms, int mode, int *out_cu, int64_t *out_elapsed) {
     if (ev ? !g_nccl_p2p.cuEventQuery : !g_nccl_p2p.cuStreamQuery) return -1;
     int64_t started = dist_now_ms();
     for (uint64_t it = 0;; ++it) {
@@ -346,24 +339,15 @@ static int rt_p2p_poll_cu(CUstream stream, CUevent ev, int64_t timeout_ms, int m
     }
 }
 
-static bool rt_can_drain(RtState *st) {
-    return st && st->is_cuda && st->cu.loaded && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck;
-}
-
-/* A null stream here is CUDA's default stream, not an absent channel. Never block under a deadline. */
+static bool rt_can_drain(RtState *st) { return st && st->is_cuda && st->cu.loaded && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck; }
 static bool rt_dist_fence(RtState *st, CUstream s, CUevent ev) {
     if (g_rt_teardown_deadline_ms) {
         rt_nccl_p2p_resolve(st);
         if (!rt_p2p_poll_cu(s, ev, rt_teardown_remaining(), 1, NULL, NULL)) return true;
     } else if (ev ? st->cu.cuEventSynchronize && st->cu.cuEventSynchronize(ev) == CUDA_SUCCESS
                   : st->cu.cuStreamSynchronize && st->cu.cuStreamSynchronize(s) == CUDA_SUCCESS) return true;
-    st->poisoned = true;
-    return false;
+    st->poisoned = true; return false;
 }
-
-/* Aborts pg after an NCCL call failed part-way (a failing ncclGroupEnd may already have
- * launched some kernels), then drains the session stream, bounded, so callers never return
- * buffers those kernels still touch to the device pool. A stream that does not drain poisons. */
 static void rt_nccl_abort_drain_ex(RtState *st, RtDistGroup *pg, bool bounded) {
     rt_nccl_abort_comm(pg);
     if (!rt_can_drain(st)) {
@@ -791,8 +775,17 @@ static bool rt_p2p_ar_ensure_mod(RtState *st, char *errcode, char *errbuf, size_
         "alien_p2p_ar_shm_bf16_w4_v4", "alien_p2p_ar_shm_f32_generic", "alien_p2p_ar_shm_bf16_generic",
         "alien_p2p_ar_f32_w2_v4",     "alien_p2p_ar_f32_w4_v4",      "alien_p2p_ar_bf16_w2_v4",
         "alien_p2p_ar_bf16_w4_v4",    "alien_p2p_ar_f32_generic",    "alien_p2p_ar_bf16_generic"};
-    return rt_p2p_load_mod(st, "P2P AllReduce", RT_CUDA_P2P_AR_PTX, knames, 12, g_nccl_p2p.ar_fns,
-                           &g_nccl_p2p.p2p_mod, errcode, errbuf, errsz);
+    if (!rt_p2p_load_mod(st, "P2P AllReduce", RT_CUDA_P2P_AR_PTX, knames, 12, g_nccl_p2p.ar_fns,
+                         &g_nccl_p2p.p2p_mod, errcode, errbuf, errsz)) return false;
+    if (!g_p2p_rn.mod) {
+        CUmodule rm = NULL; CUfunction rf = NULL;
+        if (st->cu.cuModuleLoadDataEx(&rm, RT_CUDA_P2P_AR_RMSNORM_PTX, 0, NULL, NULL) == CUDA_SUCCESS && rm) {
+            if (st->cu.cuModuleGetFunction(&rf, rm, "alien_p2p_ar_rmsnorm_bf16_w2_v4") == CUDA_SUCCESS && rf) {
+                g_p2p_rn.mod = rm; g_p2p_rn.fn = rf;
+            } else if (st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(rm);
+        }
+    }
+    return true;
 #endif
 }
 
@@ -890,8 +883,6 @@ static bool rt_p2p_handoff(RtState *st, RtDistGroup *pg, CUstream stream, char *
     return true;
 }
 
-/* Ensures any prior eager P2P AllReduce on a different stream completes before a graph replay on stream.
- * A wait alone never transfers arena ownership. Only a validated replay that uses this arena does. */
 static bool rt_p2p_ar_order_before_graph(RtState *st, CUstream stream, char *errcode, char *errbuf, size_t errsz) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing) return true;
     uint64_t items[RT_MAX_DIST_GROUPS][3];
@@ -947,8 +938,9 @@ static void rt_p2p_ar_unload_mod(RtState *st) {
         if (can_cu && g_nccl_p2p.cuMemFreeHost) (void)g_nccl_p2p.cuMemFreeHost(ch);
         else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)ch);
     }
-    CUmodule mods[2] = {(CUmodule)(uintptr_t)ul.p2p_mod, (CUmodule)(uintptr_t)ul.bf16_cast_mod};
-    for (int i = 0; i < 2; ++i) {
+    CUmodule mods[3] = {(CUmodule)(uintptr_t)ul.p2p_mod, (CUmodule)(uintptr_t)ul.bf16_cast_mod, g_p2p_rn.mod};
+    g_p2p_rn.mod = NULL; g_p2p_rn.fn = NULL;
+    for (int i = 0; i < 3; ++i) {
         if (!mods[i]) continue;
         if (can_cu && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(mods[i]);
         else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)mods[i]);
@@ -960,13 +952,8 @@ static bool rt_streams_shared(RtState *, RtDistGroup *, CUstream);
 static bool rt_peer_busy(RtState *, RtDistGroup *);
 static bool rt_streams_sync_handle(RtState *, CUstream, char *, char *, size_t);
 
-/* Unified bounded stream/event wait honoring caller-supplied timeout_ms directly (never re-applying
- * rt_nccl_timeout_override so pre-clamped teardown/barrier timeouts stay strictly bounded).
- * flags: bit0=abort_on_timeout, bit1=signal_p2p_abort, bit2=clear_comm_waited, bit3=isolated NCCL,
- *        bit4=already_aborted (no-grace single-phase teardown), bit5=hard_total_cap (p1+grace <= timeout_ms). */
 static bool rt_p2p_bounded_wait(RtState *st, RtDistGroup *pg, CUstream stream, CUevent ev, int64_t timeout_ms,
-                                int flags, bool *out_idle, const char *what, char *errcode, char *errbuf,
-                                size_t errsz) {
+                                int flags, bool *out_idle, const char *what, char *errcode, char *errbuf, size_t errsz) {
     if (out_idle) *out_idle = false;
     if (!rt_can_drain(st)) return false;
     rt_nccl_p2p_resolve(st);
@@ -996,18 +983,15 @@ static bool rt_p2p_bounded_wait(RtState *st, RtDistGroup *pg, CUstream stream, C
                         "%s timed out after %" PRId64 " ms", what, elapsed);
 }
 
-/* A teardown override can shorten the group budget, never enlarge it or turn off the watchdog. */
 static int64_t rt_teardown_budget(const RtDistGroup *pg) {
     int64_t ms = pg->timeout_ms > 0 && pg->timeout_ms < 5000 ? pg->timeout_ms : 5000;
     int64_t ov = rt_nccl_timeout_override(ms);
     return ov > 0 && ov < ms ? ov : ms;
 }
-
 static int64_t rt_teardown_begin(const RtDistGroup *pg, int64_t cap) {
     int64_t prev = g_rt_teardown_deadline_ms;
-    if (prev && cap < 0) return prev; /* A cleanup subphase inherits the enclosing deadline. */
-    int64_t ms = rt_teardown_budget(pg);
-    int64_t end = dist_now_ms() + (cap > 0 && cap < ms ? cap : ms);
+    if (prev && cap < 0) return prev;
+    int64_t ms = rt_teardown_budget(pg), end = dist_now_ms() + (cap > 0 && cap < ms ? cap : ms);
     g_rt_teardown_deadline_ms = prev && prev < end ? prev : end;
     return prev;
 }
@@ -1043,10 +1027,9 @@ static void rt_revoke_captures_ex(RtState *st, unsigned i, bool p2p_only) {
 
 static void rt_revoke_captures(RtState *st, unsigned i) { rt_revoke_captures_ex(st, i, false); }
 
-/* Releases IPC handles / zero-copy SHM mapping and symmetric arena of pg after bounded drain. */
 static void rt_p2p_ar_teardown_ex(RtState *st, RtDistGroup *pg, bool peers_idle) {
     if (!pg) return;
-    /* Invalidate arena generation first so any stale CUDA Graph replay fails closed immediately. */
+    if ((unsigned)pg->pg_id < RT_MAX_DIST_GROUPS) g_p2p_rn.ready[pg->pg_id] = false;
     rt_p2p_ar_signal_abort(pg->pg_id);
     rt_revoke_captures_ex(st, (unsigned)pg->pg_id, true);
     RtW8dP2pTear td;
@@ -1094,8 +1077,6 @@ static void rt_p2p_ar_teardown(RtState *st, RtDistGroup *pg) {
     g_rt_teardown_deadline_ms = prev;
 }
 
-/* A teardown barrier only needs completion, not a host readback. Keep its scratch out of the session pool:
- * eviction can join unrelated streams, and a failed drain must not recycle an in-flight buffer. */
 static bool rt_nccl_teardown_barrier(RtState *st, RtDistGroup *pg, char *ec, char *eb, size_t es) {
     CUdeviceptr buf = 0;
     static const int32_t done = 1;
@@ -1118,8 +1099,6 @@ static bool rt_nccl_teardown_barrier(RtState *st, RtDistGroup *pg, char *ec, cha
     return ok;
 }
 
-/* Unified bounded drain + peer barrier + generation invalidation + arena teardown for
- * DIST_P2P_AR_FREE, DIST_DESTROY, and rt_dist_cleanup_all, sharing one combined budget across drain + teardown. */
 static bool rt_nccl_teardown_group(RtState *st, RtDistGroup *pg, bool close_group, bool barrier, int64_t cap_ms,
                                    char *ec, char *eb, size_t es) {
     if (!pg) return true;
@@ -1294,12 +1273,11 @@ static bool rt_p2p_info(RtState *st, int id, int kind, char *payload, size_t siz
     return true;
 }
 
-/* Collective initialization of the symmetric CUDA IPC P2P AllReduce arena over pg.
- * Agrees readiness, max_bytes, and transport across all ranks; fails closed on mismatches.
- * Gracefully falls back to NCCL (p2p=0) on single-GPU, non-CUDA, mock, or non-P2P topologies. */
+static bool rt_dma_cap_ensure(RtState *, RtDistGroup *, char *, char *, size_t);
+static bool rt_dma_cap_is_ready(const RtState *, const RtDistGroup *);
+static int rt_dma_cap_coll(RtState *, RtDistGroup *, int, const RtSlot *, RtSlot *, int, CUstream, char *, char *, size_t);
 static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
-                           char *payload, size_t payload_sz,
-                           char *errcode, char *errbuf, size_t errsz) {
+                           char *payload, size_t payload_sz, char *errcode, char *errbuf, size_t errsz) {
     if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
@@ -1362,20 +1340,20 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
         if (!rt_p2p_ar_try_init_shm(st, pg, &gm, &shm_ok, errcode, errbuf, errsz))
             return false;
         if (shm_ok) {
-            pg->p2p_all_nvlink = false;
-            rt_p2p_ar_activate_ctrl(st, pg);
-            goto ready_fmt;
+            pg->p2p_all_nvlink = false; g_p2p_rn.ready[pg->pg_id] = false;
+            rt_p2p_ar_activate_ctrl(st, pg); goto ready_fmt;
         }
     }
-    /* peers[r] is this rank's arena, the others are IPC mappings. */
     CUdeviceptr peers[RT_P2P_AR_MAX_WORLD] = {0};
-    struct { int32_t ok, pad; RtCUipcMemHandle ipc; } mine = {0}, all_rec[RT_P2P_AR_MAX_WORLD] = {0};
+    struct { int32_t ok, rn_ok; RtCUipcMemHandle ipc; } mine = {0}, all_rec[RT_P2P_AR_MAX_WORLD] = {0};
     mine.ok = local_ok && st->cu.cuMemAlloc_v2(&peers[r], total_bytes) == CUDA_SUCCESS && peers[r] &&
               st->cu.cuMemsetD32Async(peers[r], 0u, total_bytes / 4u, st->cu.stream) == CUDA_SUCCESS &&
               rt_cuda_sync(st) == CUDA_SUCCESS && g_nccl_p2p.cuIpcGetMemHandle(&mine.ipc, peers[r]) == CUDA_SUCCESS;
-    /* Agree on readiness and handles, open every peer, then confirm that all ranks did before enabling P2P. */
+    mine.rn_ok = (mine.ok && g_p2p_rn.fn != NULL) ? 1 : 0;
     bool gathered = rt_nccl_host_allgather(st, pg, DT_U8, ncclUint8, sizeof(mine), &mine, all_rec, errcode, errbuf, errsz);
     int32_t open_ok = gathered && rt_p2p_ar_all_ok(all_rec, W, sizeof(mine)), all_open[RT_DIST_MAX_WORLD] = {0};
+    bool all_rn = open_ok != 0;
+    for (int p = 0; all_rn && p < W; ++p) if (!all_rec[p].rn_ok) all_rn = false;
     for (int p = 0; open_ok && p < W; ++p)
         open_ok = p == r || (g_nccl_p2p.cuIpcOpenMemHandle(&peers[p], all_rec[p].ipc,
                                                            RT_CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS) == CUDA_SUCCESS && peers[p]);
@@ -1389,8 +1367,10 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
     }
     uint64_t cm[8] = {0, tout.all_nvlink != 0, W, gm.req_max_bytes, gm.sender_stride, gm.cta_stride, peers[r], 0};
     (void)w8d_p2p_ar_commit_group(P2P_OUT(*pg), P2P_IN(cm), P2P_IN(peers));
+    g_p2p_rn.ready[pg->pg_id] = all_rn;
     rt_p2p_ar_activate_ctrl(st, pg);
 ready_fmt:
+    if (!rt_dma_cap_ensure(st, pg, errcode, errbuf, errsz)) return false;
     return rt_p2p_info(st, pg_id, 1, payload, payload_sz);
 fallback:
     return rt_p2p_info(st, pg_id, 0, payload, payload_sz);
@@ -1474,7 +1454,38 @@ static bool rt_p2p_ar_launch_on_stream(RtState *st, RtDistGroup *pg,
     return true;
 }
 
-/* Capture records a graph, not pending eager work. */
+static int rt_p2p_ar_rmsnorm_try_launch(RtState *st, RtDistGroup *pg, const RtSlot *in, const RtSlot *res,
+                                        const RtSlot *w, RtSlot *out, uint64_t rows, uint64_t cols, float eps,
+                                        CUstream stream, char *ec, char *eb, size_t es) {
+    if (!st || !pg || !in || !w || !out || !rt_capture_live(st, pg->pg_id)) return 0;
+    int64_t fl = (pg->p2p_ar_ready ? 1 : 0) | (pg->p2p_is_shm ? 2 : 0) | (pg->world_size == 2 ? 4 : 0) |
+                 ((in->dtype == DT_BF16 && w->dtype == DT_BF16 && out->dtype == DT_BF16 && (!res || res->dtype == DT_BF16)) ? 8 : 0);
+    int64_t nc = p2p_as_ar_rmsnorm_plan(fl, (int64_t)rows, (int64_t)cols, (int64_t)pg->p2p_cta_stride,
+                                        (int64_t)(in->dev_ptr | w->dev_ptr | out->dev_ptr | (res ? res->dev_ptr : 0u)));
+    if (nc <= 0 || !g_p2p_rn.ready[pg->pg_id] || !g_p2p_rn.fn) return 0;
+    if (!rt_p2p_ar_check_ctrl_error(pg, ec, eb, es)) return -1;
+    if (st->cu.is_capturing) {
+        if (pg->p2p_has_last_stream && pg->p2p_last_stream != stream) return rt_dist_errf(ec, eb, es, "ERR_INVALID_ARG", "sync prior P2P stream before capture"), -1;
+        if (!rt_capture_group(st, pg->pg_id, 0, true, ec, eb, es)) return -1;
+    } else {
+        RtWork *wk = rt_track_prepare(st, pg, stream);
+        if (!wk) return rt_dist_errf(ec, eb, es, "ERR_CUDA", "cannot track P2P stream"), -1;
+        if (pg->p2p_has_last_stream && pg->p2p_last_stream != stream && !rt_p2p_handoff(st, pg, stream, ec, eb, es)) return -1;
+        rt_track_commit(st, pg, stream, wk); pg->p2p_last_stream = stream; pg->p2p_has_last_stream = true;
+    }
+    CUdeviceptr ip = in->dev_ptr, rp = res ? res->dev_ptr : 0u, wp = w->dev_ptr, op = out->dev_ptr,
+                p0 = pg->p2p_peer_ptrs[0], p1 = pg->p2p_peer_ptrs[1], cp = g_nccl_p2p.ctrl_dev[pg->pg_id], dg = g_nccl_p2p.dev_gen[pg->pg_id];
+    uint64_t ss = (uint64_t)pg->p2p_slot_stride, cs = (uint64_t)pg->p2p_cta_stride;
+    int64_t tm = rt_nccl_timeout_override((pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 5000);
+    uint64_t tns = (tm > 0) ? (uint64_t)tm * 1000000ULL : 0ULL;
+    uint32_t rk = (uint32_t)pg->rank, ag = pg->p2p_gen;
+    void *ps[16] = {&ip, &rp, &wp, &op, &p0, &p1, &ss, &cs, &rows, &cols, &rk, &eps, &cp, &dg, &tns, &ag};
+    CUresult lr = st->cu.cuLaunchKernel(g_p2p_rn.fn, (unsigned)nc, 1u, 1u, 256u, 1u, 1u, 0u, stream, ps, NULL);
+    rt_track_done(st, stream);
+    if (lr != CUDA_SUCCESS) return rt_dist_errf(ec, eb, es, "ERR_CUDA", "P2P fused AR+RMSNorm launch failed"), -1;
+    st->cuda_launches++; return 1;
+}
+
 static bool rt_nccl_before_launch(RtState *st, RtDistGroup *pg, char *ec, char *eb, size_t es) {
     if (st->cu.is_capturing) return rt_capture_group(st, pg->pg_id, 0, false, ec, eb, es);
     rt_nccl_track_fallback(st, pg);
@@ -1508,7 +1519,13 @@ static bool rt_p2p_allreduce_stream(RtState *st, int id, uint64_t ih, uint64_t o
     } else if (plan[0] == 3 && rt_p2p_ar_eligible(pg, in, rop & 255)) {
         if (!rt_p2p_ar_launch_on_stream(st, pg, in, out, rop & 255, s, ec, eb, cap)) return false;
         route = "p2p";
+    } else if (plan[0] == 3 && rt_dma_cap_is_ready(st, pg)) {
+        int drc = rt_dma_cap_coll(st, pg, 1, in, out, rop & 255, s, ec, eb, cap);
+        if (drc < 0) return false;
+        if (drc > 0) route = "shm_dma";
+        else goto nccl_fb;
     } else if (plan[0] == 3) {
+    nccl_fb:
         if (!rt_nccl_before_launch(st, pg, ec, eb, cap)) return false;
         ncclResult_t nr = g_nccl.ncclAllReduce(rt_p2p_slot_ptr(in), rt_p2p_slot_ptr(out), in->numel,
                                                (ncclDataType_t)plan[1], (ncclRedOp_t)(rop >> 8), pg->nccl_comm, s);
@@ -1545,62 +1562,35 @@ static bool rt_nccl_comm_ensure_bf16_mod(RtState *st, RtDistGroup *pg,
     return true;
 }
 
-/* Fail-closed group-agreed BF16 wire cast gate for async collectives.
- * Group-wide capability agreement (pg->ptx_group_caps) is established during the bounded DIST_INIT
- * handshake so mixed-overlay ranks never diverge or block inside an extra collective. */
-static bool rt_nccl_comm_require_bf16_group(RtState *st, RtDistGroup *pg,
-                                            char *errcode, char *errbuf, size_t errsz) {
+static bool rt_nccl_comm_require_bf16_group(RtState *st, RtDistGroup *pg, char *errcode, char *errbuf, size_t errsz) {
     if (!pg || (pg->is_nccl && (pg->ptx_group_caps & RT_DIST_CAP_BF16_CAST) == 0u)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "BF16 wire cast unavailable on one or more ranks in process group");
     return rt_nccl_comm_ensure_bf16_mod(st, pg, errcode, errbuf, errsz);
 }
-
 static int g_nccl_comm_stream_active = 0;
-
-/* Bound a comm_done slot without joining later ops, or drain the stream (-1). Only a full drain
- * clears all waited slots. Ordinary waits allow 5000 ms abort grace outside teardown. */
-static bool rt_comm_wait(RtState *st, RtDistGroup *pg, int slot, int64_t ms, bool abort_on_timeout,
-                         char *ec, char *eb, size_t es) {
+static bool rt_comm_wait(RtState *st, RtDistGroup *pg, int slot, int64_t ms, bool abort_on_timeout, char *ec, char *eb, size_t es) {
     if (slot >= RT_NCCL_COMM_EV_SLOTS) return false;
     CUevent ev = slot < 0 ? NULL : pg->nccl_ev_done[slot];
     if (slot < 0 ? !pg->nccl_comm_stream : !ev) return true;
     int64_t tmo = rt_nccl_timeout_override(ms);
     return rt_p2p_bounded_wait(st, pg, pg->nccl_comm_stream, ev, tmo > 0 ? tmo : ms,
-                               abort_on_timeout | (ev ? 0 : 4), NULL,
-                               ev ? "nccl_comm event wait" : "nccl_comm_stream drain", ec, eb, es);
+                               abort_on_timeout | (ev ? 0 : 4), NULL, ev ? "nccl_comm event wait" : "nccl_comm_stream drain", ec, eb, es);
 }
-
-static bool rt_nccl_comm_drain_bounded(RtState *st, RtDistGroup *pg, int64_t ms, bool abort_on_timeout,
-                                       char *ec, char *eb, size_t es) {
+static bool rt_nccl_comm_drain_bounded(RtState *st, RtDistGroup *pg, int64_t ms, bool abort_on_timeout, char *ec, char *eb, size_t es) {
     return !pg || rt_comm_wait(st, pg, -1, ms, abort_on_timeout, ec, eb, es);
 }
-
-/* Aborts pg after a partial async failure and drains pg->nccl_comm_stream boundedly so
- * half-launched NCCL kernels exit before callers reuse or free send/recv buffers. */
 static void rt_nccl_comm_abort_drain(RtState *st, RtDistGroup *pg) {
     rt_nccl_abort_comm(pg);
     if (!pg || !pg->nccl_comm_stream || !st || !st->is_cuda || !st->cu.loaded || st->poisoned) return;
     if (!rt_nccl_comm_drain_bounded(st, pg, 5000, false, NULL, NULL, 0)) st->poisoned = true;
 }
-
-/* Returns true if `stream` can be recorded into slot's waited-stream table (already present or < 16),
- * and when do_write is true records exact per-stream wait tracking on comm_done event `slot`. */
-static inline bool rt_nccl_slot_track_stream(RtDistGroup *pg, int slot, CUstream stream, bool do_write, char *errcode,
-                                             char *errbuf, size_t errsz) {
+static inline bool rt_nccl_slot_track_stream(RtDistGroup *pg, int slot, CUstream stream, bool do_write, char *errcode, char *errbuf, size_t errsz) {
     return p2p_as_track(P2P_OUT(*pg), slot, (intptr_t)stream, do_write ? 2 : 1) >= 0 ||
            rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "too many distinct streams waiting on comm slot %d (max 16)", slot);
 }
-
-/* Returns true iff `stream` explicitly waited on comm_done event `slot`. */
 static inline bool rt_nccl_slot_waited_by_stream(const RtDistGroup *pg, int slot, CUstream stream) {
     return p2p_as_track(P2P_OUT(*pg), slot, (intptr_t)stream, 0) == 1;
 }
-
-/* Bounded drain of active per-PG nccl_comm_stream(s) honoring pg->timeout_ms.
- * Another in-process context's comm stream (possibly on another CUDA context) is never drained or aborted.
- * When only_waited is true (used by rt_cuda_sync), waits only on the specific comm_done event slot(s)
- * that st->cu.stream actually waited on (never blocking on later unwaited collectives on comm_stream). */
-static bool rt_dist_sync_comm_streams(RtState *st, bool abort_on_timeout, bool only_waited,
-                                      char *errcode, char *errbuf, size_t errsz) {
+static bool rt_dist_sync_comm_streams(RtState *st, bool abort_on_timeout, bool only_waited, char *errcode, char *errbuf, size_t errsz) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing || g_nccl_comm_stream_active <= 0) return true;
     if (st->poisoned) return rt_dist_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "session is poisoned");
     rt_nccl_p2p_resolve(st);

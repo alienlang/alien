@@ -15,7 +15,7 @@
   (import as_fsm_dfa :as dfa)
   (import as_fsm_json :as fj)
   (import sjson :as sj)
-  (export as-compile-fsm-schema as-release-fsm-schema as-free-all-fsm as-fsm-free-trie)
+  (export as-compile-fsm-schema as-release-fsm-schema as-free-all-fsm as-quarantine-all-fsm as-fsm-free-trie)
 
   ;; Legacy AS_FSM_MAX_CACHE_BYTES budget for one compiled schema (host table + mask).
   (def- MAX_TABLE_BYTES () -> i64 402653184)
@@ -284,9 +284,11 @@
 
   ;; Allocates device tables, uploads, and installs. A failed allocation or copy (no DMA launched) frees the device +
   ;; host buffers through the checked rollback-tables! (a failed cuMemFree is retained, accounted and retried by destroy,
-  ;; poisoning the engine with -25); a failed NULL-stream fence (eng quarantined by cu-htod-sync, legacy-stream DMA
-  ;; possibly pending) NEVER frees the device tables: they stay accounted as resident, the engine is poisoned and -24 is
-  ;; returned.
+  ;; poisoning the engine with -25); a failed NULL-stream fence (eng poisoned with ENG_POISONED == 3 by cu-htod-sync,
+  ;; legacy-stream DMA possibly pending) NEVER frees the device tables: both tables are parked via eng-park! (which
+  ;; accounts them in ENG_REAL_GPU_BYTES; acct-gpu! 0 mirrors the total into AsTpInfo) and -24 is returned, so a
+  ;; subsequent destroy either retains them in place on single-rank drain failure or defers them to process quarantine
+  ;; (as_quar) on enter failure (eng-quarantine-all!) or multi-rank teardown with zero orphaned allocations.
   (def- finish-schema! ((eng int) (sid i64) (hnext int) (hmask int) (nst i64) (mw i64) (v i64) (start i64)) -> i64 !ffi
     (let* ((scr (+ eng (cu/ENG_SCR)))
            (bm-b (fx* (fx* nst mw) 4))
@@ -302,7 +304,11 @@
           (cu/c-free hmask)
           (cond
             ((and (not (fx= ur 0)) (cu/quarantined? eng))
-             (acct-gpu! eng (fx+ bm-b ns-b)) (cu/c-free hnext) -24)
+             (cu/eng-park! eng dbm bm-b)
+             (cu/eng-park! eng dns ns-b)
+             (acct-gpu! eng 0)
+             (cu/c-free hnext)
+             -24)
             ((not (fx= ur 0)) (rollback-tables! eng sid hnext nst start dbm bm-b dns ns-b -7))
             (t (install-schema! eng sid dbm dns hnext nst start (fx+ bm-b ns-b))))))))
 
@@ -476,6 +482,39 @@
   ;; Returns the number of device tables whose cuMemFree FAILED (retained by the process quarantine, never orphaned).
   (def as-free-all-fsm ((eng int)) -> i64 !ffi
     (let ((q (free-fsm-loop eng 0 0)))
+      (as-fsm-free-trie eng)
+      (cu/c-free (cu/eng-u64 eng (cu/ENG_H_FSM_META)))
+      (cu/eng-set-u64 eng (cu/ENG_H_FSM_META) 0)
+      q))
+
+  ;; Quarantines one compiled FSM schema slot's device tables without calling CUDA (caller holds quar/reg-lock!),
+  ;; and frees its host next-state table.
+  (def- defer-schema-final! ((eng int) (sid int)) -> i64 !ffi
+    (let* ((fmeta (cu/eng-u64 eng (cu/ENG_H_FSM_META)))
+           (dev (cu/eng-i32 eng (cu/ENG_DEV_ID)))
+           (nst (ffi-read-i32 eng (+ (cu/ENG_H_FSM_NSTATES) (* sid 4))))
+           (v (cu/info-i32 eng 32))
+           (q1 (if (= fmeta 0) 0
+                 (quar/defer-dev-locked! dev (ffi-read-u64 fmeta (* sid 8)) (fx* (fx* nst (fxshr (fx+ v 31) 5)) 4))))
+           (q2 (if (= fmeta 0) 0
+                 (quar/defer-dev-locked! dev (ffi-read-u64 fmeta (+ 256 (* sid 8))) (fx* (fx* nst v) 2)))))
+      (cu/c-free (ffi-read-u64 eng (+ (cu/ENG_H_FSM_NEXT) (* sid 8))))
+      (ffi-write-u64 eng (+ (cu/ENG_H_FSM_NEXT) (* sid 8)) 0)
+      (ffi-write-i32 eng (+ (cu/ENG_H_FSM_USED) (* sid 4)) 0)
+      (fx+ q1 q2)))
+
+  ;; Quarantines all compiled FSM schema slots [i..32) without calling CUDA (caller holds quar/reg-lock!).
+  (def- defer-fsm-loop ((eng int) (i i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i (cu/AS_FSM_MAX_SCHEMAS)) acc
+      (defer-fsm-loop eng (fx+ i 1)
+        (if (not (fx= (ffi-read-i32 eng (fx+ (cu/ENG_H_FSM_USED) (fx* i 4))) 0))
+          (fx+ acc (defer-schema-final! eng i))
+          acc))))
+
+  ;; Quarantines all compiled FSM device tables of eng without any CUDA calls (PRECONDITION: caller holds quar/reg-lock!),
+  ;; and frees all host FSM metadata.
+  (def as-quarantine-all-fsm ((eng int)) -> i64 !ffi
+    (let ((q (defer-fsm-loop eng 0 0)))
       (as-fsm-free-trie eng)
       (cu/c-free (cu/eng-u64 eng (cu/ENG_H_FSM_META)))
       (cu/eng-set-u64 eng (cu/ENG_H_FSM_META) 0)

@@ -68,7 +68,7 @@ check-headers: alien_serve_cuda.h
 	  | $(CC) -std=c11 -Wall -Wextra -Werror -pedantic -I. -fsyntax-only -x c -
 	@echo "[PASS] C11 -Wall -Wextra -Werror -pedantic header check (alien_serve_cuda.h)"
 
-# Statically verifies all 99 Pure-Alien PTX kernels (sm_80 + sm_90a + Hopper WGMMA/TMA)
+# Statically verifies all 101 Pure-Alien PTX kernels (96 sm_80 + 96 sm_90a C-ABI + 5 Hopper WGMMA/TMA)
 # and runs the ptxas -O3 --verbose zero-spill/zero-warning gate when ptxas is present.
 ptx-check: $(ALIEN_RUN_DEP) $(AS_PTX_SRCS) $(AS_LIB_DEPS) emit_serve_ptx.aln
 	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) emit_serve_ptx.aln --verify-all
@@ -143,14 +143,14 @@ $(BUILD_DIR)/libalien_serve_cuda.so: $(PURE_OBJS) $(BUILD_DIR)/as_exports.map $(
 	  -Wl,--version-script=$(BUILD_DIR)/as_exports.map $(PURE_OBJS) \
 	  -L$(CUDA_HOME)/lib64 -L$(CUDA_STUBS) $(CUDA_LIBS) -lpthread -ldl -lm -o "$$tmp"; then mv -f "$$tmp" "$@"; else rm -f "$$tmp"; exit 1; fi
 
-# Static archive: ONE relocatable object (ld -r of the 4 objects) in which only the 48 exported as_* symbols of the
+# Static archive: ONE relocatable object (ld -r of the 4 objects) in which only the 49 exported as_* symbols of the
 # generated version script stay global (objcopy --keep-global-symbols), so the Alien runtime, the Typed Alien-S leaves and
 # the driver shim never collide with the symbols of the program that links it (for example the ACR server).
 $(BUILD_DIR)/libalien_serve_cuda.a: $(PURE_OBJS) $(BUILD_DIR)/as_exports.map
 	@set -eu; if [ -L "$@" ]; then echo "ERROR: symlinked output refused: $@" >&2; exit 1; fi; \
 	td=$$(mktemp -d "$(BUILD_DIR)/.libalien_serve_cuda.a.XXXXXX"); trap 'rm -rf "$$td"' EXIT; \
 	sed -n 's/^[[:space:]]*\(as_[a-z0-9_]*\);/\1/p' $(BUILD_DIR)/as_exports.map > "$$td/keep.syms"; \
-	test "$$(wc -l < "$$td/keep.syms")" -eq 48; \
+	test "$$(wc -l < "$$td/keep.syms")" -eq 49; \
 	$(LD) -r $(PURE_OBJS) -o "$$td/alien_serve_all.o"; \
 	$(OBJCOPY) --keep-global-symbols="$$td/keep.syms" "$$td/alien_serve_all.o" "$$td/alien_serve_cuda.o"; \
 	$(AR) rcs "$$td/lib.a" "$$td/alien_serve_cuda.o"; mv -f "$$td/lib.a" "$@"

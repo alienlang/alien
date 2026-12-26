@@ -186,7 +186,7 @@
       "    assert(dma_as_row_blocks(0) == 1 && dma_as_row_blocks(1) == 1 && dma_as_row_blocks(108) == 108 && dma_as_row_blocks(109) == 108);"
       "    DmaRun ok = { .w = 2, .bytes = 4194304 + 16 }, q = ok;"
       "#define OPS(k) dma_as_ops(DIST_IN(q), k, DIST_U64(ops), DIST_U64(args))"
-      "    q.kind = 1; assert(OPS(0) == 6 && OPS(1) == 6 && OPS(4) == 256 + 6 && OPS(5) == 0 && OPS(-1) == -1 && OPS(INT64_MAX) <= 0);"
+      "    q.kind = 1; assert(OPS(0) == 6 && OPS(1) == 6 && OPS(2) == 256 + 6 && OPS(3) == 0 && OPS(-1) == -1 && OPS(INT64_MAX) <= 0);"
       "    assert(dma_as_ops(NULL, 120, 0, DIST_U64(ops), DIST_U64(args)) == -1 && dma_as_ops((uint8_t *)&q, 119, 0, DIST_U64(ops), DIST_U64(args)) == -1);"
       "    assert(dma_as_ops(DIST_IN(q), 0, (uint64_t *)ops, 639, DIST_U64(args)) == -1 && dma_as_ops(DIST_IN(q), 0, DIST_U64(ops), (uint64_t *)args, 1359) == -1);"
       "    assert(dma_as_ops(DIST_IN(q), 0, NULL, 640, DIST_U64(args)) == -1 && dma_as_ops(DIST_IN(q), 0, DIST_U64(ops), NULL, 1360) == -1);"
@@ -727,7 +727,7 @@
 ;; Gates
 ;; ---------------------------------------------------------------------------
 
-(def- small-digest () -> str "BD2 ops=200320 digest=fd92f8145e0b2df3")
+(def- small-digest () -> str "BD2 ops=199028 digest=05290ab842c2d256")
 
 (def- gate2! ((dir str) (cc str) (defs (list str)) (src str) (objs (list str))) -> bool (!io !fs-ro !exec)
   (let ((clang (sh/which "clang")) (vg (sh/which "valgrind")) (o (sh/path-join dir "san.o")) (exe (sh/path-join dir "san"))
@@ -737,7 +737,7 @@
         (must-run! "clang UBSan compile" (compile-argv (str clang) (append (list "-O1" "-g") ub) "ext/ml" defs src o))
         (must-run! "clang UBSan link" (link-argv (str clang) ub o objs exe))
         (golden! "UBSan" (list exe) (list "2" "3" "0" "1") (small-digest))
-        (golden! "UBSan faults" (list exe) (list "2" "3" "3" "0") "BD2 ops=79734 digest=a76b89c15f2fc13f")
+        (golden! "UBSan faults" (list exe) (list "2" "3" "3" "0") "BD2 ops=80191 digest=036689b4c9384505")
         (print "[PASS] Gate 2: trapping Clang UBSan")))
     (if (null vg) (print "[SKIP] Valgrind: not found")
       (progn
@@ -745,7 +745,7 @@
         (must-run! "valgrind link" (link-argv cc nil o objs exe))
         (golden! "Valgrind" (list (str vg) "-q" "--error-exitcode=9" "--leak-check=full" "--show-leak-kinds=all"
                                   "--errors-for-leak-kinds=all" exe)
-                 (list "2" "2" "2" "0") "BD2 ops=20176 digest=478c6d6c109ebd64")
+                 (list "2" "2" "2" "0") "BD2 ops=19676 digest=4bb4310aedebb4ce")
         (print "[PASS] Gate 2: Valgrind 0 errors, 0 leaks")))
     t))
 
@@ -765,8 +765,8 @@
             (write-file src (cat (c-driver) "\n" (c-reducers) "\n" (c-programs) "\n" (c-bounds) "\n" (c-extra) "\n" (c-main) "\n"))
             (must-run! "SSP compile" (compile-argv (str cc) (list "-O2" "-fstack-protector-all") "ext/ml" defs src o))
             (must-run! "SSP link" (link-argv (str cc) nil o objs exe))
-            (golden! "trace" (list exe) (list "2" "8" "0" "1") "BD2 ops=1852525 digest=1d4e6ca3e4ae3d27")
-            (golden! "trace with failures" (list exe) (list "2" "8" "24" "0") "BD2 ops=8365001 digest=1b3bf79ce87a3f18")
+            (golden! "trace" (list exe) (list "2" "8" "0" "1") "BD2 ops=1846001 digest=aacabcf0b7e6c76a")
+            (golden! "trace with failures" (list exe) (list "2" "8" "24" "0") "BD2 ops=8351455 digest=326afd359e4cf217")
             (golden! "small trace" (list exe) (list "2" "3" "0" "1") (small-digest))
             (print "[PASS] Gate 1: 10.2 million driver calls and all reducer memory match the original schedulers")
             (gate2! dir (str cc) defs src objs)
