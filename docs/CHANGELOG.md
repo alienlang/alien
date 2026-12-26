@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- AArch64 ELF objects now enforce cross-module Typed Alien-S signatures with a real unreachable `JUMP26` branch in
+  each calling leaf, matching Mach-O, because older LLD releases discard `R_AARCH64_NONE` and would link a mismatched
+  slice. The compiler also got slightly smaller, while its multi-target checks now track the current SHA probe,
+  512-node Apple message slab cache, scheduled carry chains, odd callee-saved pairing, and `--as-needed` shared links.
 - `num.rational` now honours its digit limit at the edge: `1e-64` at limit 64 no longer returns a 65-digit denominator, while `5e-64` stays legal because reduction brings it back inside, and a literal with two full components is no longer refused for its separator. Literal text may run to four times the digit limit plus 64 characters.
 - **Faster compiles, same output:** The compiler executes about 7% fewer branches on the WebP-only AArch64 library and
   about 6% fewer on the leaf C-ABI library, with byte-identical objects. AArch64 opcode dispatch now tests the most frequent opcodes
@@ -25,6 +29,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `tools/ir_verify/xa_irv_core.aln` across every candidate binary path in search order so broken or non-x86-64
   binaries fall through to working tools on `PATH` and non-x86-64 hosts skip only the binutils comparison leg
   while still running all binutils-independent byte checks.
+||||||| parent of 5107b4d4 (fix(ci): repair five multi-target failures at their roots)
 - **x86-64 Adler-32 NMAX chunk caps:** Raised `rt_adler32_hw` outer-loop modulo-65521 deferral caps to provable unsigned 32-bit NMAX limits (VNNI 48 -> 86, AVX2 128 -> 173, SSSE3 128 -> 347), lifting AVX-512 VNNI throughput +15.4% at 64 KiB (+13.5% at 1 MiB) and SSSE3 +10.0% with +0 B code size.
 - **Training arena C diet:** Deleted the dead internal `at_arena_manifest.h` C wrappers. The Typed Alien-S arena leaves already own the 672-byte sublayout bundle and the engine calls them directly, while the public training header now carries the `AtConfig` and `AtArenaPlan` layout assertions itself. A focused Alien test pins every bundle field offset and the small-config plan.
 - **C test programs in Alien:** The packed-PTX codec checks and the AlienDW-GPU header checks now run as Alien host programs

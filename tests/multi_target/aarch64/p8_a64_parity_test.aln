@@ -412,34 +412,73 @@
            (w2 (p8-u32-at bs (fx+ foff (fx+ pc 8))))
            (w3 (p8-u32-at bs (fx+ foff (fx+ pc 12))))
            (hit-sse (and (fx< sse-pc 0) (fx<= (fx+ pc 20) lim)
-                         (fx= (fxand w0 2667577375) 2415919120)
+                         (fx= w0 2415919120)
+                         (fx= w1 2432696848)
                          (fx= w2 4181721600)
                          (fx= (fxand w3 4278190111) 3036676096)
                          (fx= (p8-u32-at bs (fx+ foff (fx+ pc 16))) 3531604032)
                          (fx= (p8-u32-at bs (fx+ foff (fx+ pc 20))) 4177527296)))
-           (hit-sha (and (fx< sha-pc 0) (fx<= (fx+ pc 32) lim)
-                         (fx= (fxand w0 2667577375) 2415919128)
-                         (fx= (fxand w1 4290774015) 2432697112)
-                         (fx= w2 2853635056)
-                         (fx= w3 3370122752)
-                         (fx= (fxand (p8-u32-at bs (fx+ foff (fx+ pc 16))) 4278190111) 3036676096)
-                         (fx= (p8-u32-at bs (fx+ foff (fx+ pc 28))) 2432710656))))
+           ;; The SHA probe loads the probed word directly through x23: adrp/add x24 (zero-addend flag pair), ldar
+           ;; x0, [x23], cbnz x0, then the env-name address adjustment at +24. Pinning all five keeps this site unique.
+           (hit-sha (and (fx< sha-pc 0) (fx<= (fx+ pc 28) lim)
+                         (fx= w0 2415919128)
+                         (fx= w1 2432697112)
+                         (fx= w2 3370122976)
+                         (fx= (fxand w3 4278190111) 3036676096)
+                         (fx= (p8-u32-at bs (fx+ foff (fx+ pc 24))) 2432710656))))
       (p8-macho-find-hw-pcs bs foff (fx+ pc 4) lim (if hit-sha pc sha-pc) (if hit-sse pc sse-pc)))))
 
-;; Resolve `ARM64_RELOC_PAGE21` (`r_type == 3`, `r_extern == 1`) symbol indices at `sha-pc` and `sse-pc`.
-(def- p8-macho-find-reloc-syms ((bs str) (pos i64) (rem i64) (sha-pc i64) (sse-pc i64) (sha-s i64) (sse-s i64))
-    -> (list i64)
+;; Resolve a paired `ADRP` (`ARM64_RELOC_PAGE21` at `pc`) + `ADD` (`ARM64_RELOC_PAGEOFF12` at `pc + 4`) relocation
+;; targeting the exact same extern symbol with zero addend (rejecting mismatches, duplicates, or non-zero `ADDEND`).
+(def- p8-macho-pair-sym ((bs str) (pos i64) (rem i64) (pc i64) (p21 i64) (p12 i64) (bad bool)) -> i64
+  (cond
+    ((fx< pc 0) -1)
+    ((fx<= rem 0) (if (and (not bad) (fx>= p21 0) (fx= p21 p12)) p21 -1))
+    (t (let* ((addr (p8-u32-at bs pos))
+              (info (p8-u32-at bs (fx+ pos 4)))
+              (rtype (fxand (fxshr info 28) 15))
+              (rext (fxand (fxshr info 27) 1))
+              (sidx (fxand info 16777215))
+              (pc4 (fx+ pc 4)))
+         (cond
+           ((fx= addr pc)
+            (cond
+              ((and (fx= rtype 3) (fx= rext 1) (fx< p21 0))
+               (p8-macho-pair-sym bs (fx+ pos 8) (fx- rem 1) pc sidx p12 bad))
+              ((and (fx= rtype 10) (fx= rext 0) (fx= sidx 0))
+               (p8-macho-pair-sym bs (fx+ pos 8) (fx- rem 1) pc p21 p12 bad))
+              (t (p8-macho-pair-sym bs (fx+ pos 8) (fx- rem 1) pc p21 p12 t))))
+           ((fx= addr pc4)
+            (cond
+              ((and (fx= rtype 4) (fx= rext 1) (fx< p12 0))
+               (p8-macho-pair-sym bs (fx+ pos 8) (fx- rem 1) pc p21 sidx bad))
+              ((and (fx= rtype 10) (fx= rext 0) (fx= sidx 0))
+               (p8-macho-pair-sym bs (fx+ pos 8) (fx- rem 1) pc p21 p12 bad))
+              (t (p8-macho-pair-sym bs (fx+ pos 8) (fx- rem 1) pc p21 p12 t))))
+           (t (p8-macho-pair-sym bs (fx+ pos 8) (fx- rem 1) pc p21 p12 bad)))))))
+
+;; In-memory negative control: flip bit 0 of the `ARM64_RELOC_PAGEOFF12` symbol index at `target-pc` in `bs`.
+(def- p8-macho-retarget-p12-loop ((bs str) (pos i64) (rem i64) (target-pc i64)) -> str
   (if (fx<= rem 0)
-    (list sha-s sse-s)
+    ""
     (let* ((addr (p8-u32-at bs pos))
            (info (p8-u32-at bs (fx+ pos 4)))
            (rtype (fxand (fxshr info 28) 15))
-           (rext (fxand (fxshr info 27) 1))
-           (sidx (fxand info 16777215))
-           (ok (and (fx= rtype 3) (fx= rext 1))))
-      (p8-macho-find-reloc-syms bs (fx+ pos 8) (fx- rem 1) sha-pc sse-pc
-        (if (and ok (fx= addr sha-pc)) sidx sha-s)
-        (if (and ok (fx= addr sse-pc)) sidx sse-s)))))
+           (rext (fxand (fxshr info 27) 1)))
+      (if (and (fx= addr target-pc) (fx= rtype 4) (fx= rext 1))
+        (let ((b0 (fxand (fxxor (byte bs (fx+ pos 4)) 1) 255)))
+          (cat (sub bs 0 (fx+ pos 4)) (bytes-byte b0) (sub bs (fx+ pos 5) (len bs))))
+        (p8-macho-retarget-p12-loop bs (fx+ pos 8) (fx- rem 1) target-pc)))))
+
+;; Retarget the `PAGEOFF12` relocation of site `which` (`0` = SHA, `1` = SSE) in Mach-O bytes `bs` to another symbol.
+(def- p8-macho-retarget-p12 ((bs str) (which i64)) -> str
+  (let* ((lc (p8-macho-scan-lcmds bs 32 (p8-u32-at bs 16) nil nil nil))
+         (txt (nth 0 lc))
+         (pcs (if (null txt) (list -1 -1) (p8-macho-find-hw-pcs bs (nth 2 txt) 0 (fx- (nth 1 txt) 16) -1 -1)))
+         (pc (nth which pcs)))
+    (if (or (null txt) (fx< pc 0))
+      ""
+      (p8-macho-retarget-p12-loop bs (nth 3 txt) (nth 4 txt) (fx+ pc 4)))))
 
 ;; Read a `u64` initializer from `__DATA,__data` for `nlist_64` symbol index `sidx`, failing closed with `-1`.
 (def- p8-macho-read-data-sym ((bs str) (symoff i64) (nsyms i64) (dat (list i64)) (sidx i64)) -> i64
@@ -456,21 +495,25 @@
         (p8-u64-at bs (fx+ dfoff (fx- vma dvma)))
         -1))))
 
-;; Structurally resolve `(rt_has_sha_ni rt_has_sse42)` in Mach-O `__DATA,__data` via `__TEXT,__text` `PAGE21` relocations.
+;; Structurally resolve `(rt_has_sha_ni rt_has_sse42)` in Mach-O bytes `bs` via paired `PAGE21` + `PAGEOFF12` relocs.
+(def- p8-read-hw-flags-bytes ((bs str)) -> (list i64)
+  (if (or (fx< (len bs) 32) (not (fx= (p8-u32-at bs 0) 4277009103)))
+    (list -1 -1)
+    (let* ((lc (p8-macho-scan-lcmds bs 32 (p8-u32-at bs 16) nil nil nil))
+           (txt (nth 0 lc))
+           (dat (nth 1 lc))
+           (sym (nth 2 lc)))
+      (if (or (null txt) (null dat) (null sym))
+        (list -1 -1)
+        (let* ((pcs (p8-macho-find-hw-pcs bs (nth 2 txt) 0 (fx- (nth 1 txt) 16) -1 -1))
+               (s-sha (p8-macho-pair-sym bs (nth 3 txt) (nth 4 txt) (nth 0 pcs) -1 -1 nil))
+               (s-sse (p8-macho-pair-sym bs (nth 3 txt) (nth 4 txt) (nth 1 pcs) -1 -1 nil)))
+          (list (p8-macho-read-data-sym bs (nth 0 sym) (nth 1 sym) dat s-sha)
+                (p8-macho-read-data-sym bs (nth 0 sym) (nth 1 sym) dat s-sse)))))))
+
+;; Structurally resolve `(rt_has_sha_ni rt_has_sse42)` from a Mach-O file on disk.
 (def- p8-read-hw-flags ((path str)) -> (list i64) !fs-ro
-  (let ((bs (read-file path)))
-    (if (or (fx< (len bs) 32) (not (fx= (p8-u32-at bs 0) 4277009103)))
-      (list -1 -1)
-      (let* ((lc (p8-macho-scan-lcmds bs 32 (p8-u32-at bs 16) nil nil nil))
-             (txt (nth 0 lc))
-             (dat (nth 1 lc))
-             (sym (nth 2 lc)))
-        (if (or (null txt) (null dat) (null sym))
-          (list -1 -1)
-          (let* ((pcs (p8-macho-find-hw-pcs bs (nth 2 txt) 0 (fx- (nth 1 txt) 16) -1 -1))
-                 (syms (p8-macho-find-reloc-syms bs (nth 3 txt) (nth 4 txt) (nth 0 pcs) (nth 1 pcs) -1 -1)))
-            (list (p8-macho-read-data-sym bs (nth 0 sym) (nth 1 sym) dat (nth 0 syms))
-                  (p8-macho-read-data-sym bs (nth 0 sym) (nth 1 sym) dat (nth 1 syms)))))))))
+  (p8-read-hw-flags-bytes (read-file path)))
 
 ;; Pillar 5: Verify iOS --minos < 17 (incl. default 16.0) gates rt_has_sse42=2 (A7/A8/A9 lack optional ARMv8.0 CRC32) while --minos >= 17 sets 1 (A10+).
 (def- p8-test-ios-minos-crc32 ((st any) (tmp str)) -> any (!io !fs !exec)
@@ -510,8 +553,16 @@
                    (and (fx= (nth 0 fsim) 1) (fx= (nth 1 fsim) 1)
                         (fx= (nth 0 fdar) 1) (fx= (nth 1 fdar) 1))
                    (cat "sim=" (str (nth 0 fsim)) "/" (str (nth 1 fsim))
-                        " dar=" (str (nth 0 fdar)) "/" (str (nth 1 fdar))))))
-        s3))))
+                        " dar=" (str (nth 0 fdar)) "/" (str (nth 1 fdar)))))
+             (bs16 (read-file o16))
+             (bad-sha (p8-read-hw-flags-bytes (p8-macho-retarget-p12 bs16 0)))
+             (bad-sse (p8-read-hw-flags-bytes (p8-macho-retarget-p12 bs16 1)))
+             (s4 (p8-check s3 "Mach-O ADRP+ADD relocation check rejects retargeted PAGEOFF12 on SHA or SSE site"
+                   (and (fx= (nth 0 bad-sha) -1) (fx= (nth 1 bad-sha) 2)
+                        (fx= (nth 0 bad-sse) 1) (fx= (nth 1 bad-sse) -1))
+                   (cat "bad-sha=" (str (nth 0 bad-sha)) "/" (str (nth 1 bad-sha))
+                        " bad-sse=" (str (nth 0 bad-sse)) "/" (str (nth 1 bad-sse))))))
+        s4))))
 
 ;; Entrypoint for the P8-C2 AArch64 parity test suite.
 (def xa-cli-main () -> i64 (!io !fs !exec)

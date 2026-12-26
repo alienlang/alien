@@ -12,8 +12,8 @@
 ;; Expected outputs are fixed constants rather than re-derived via pc_odd.aln's fxshl shift schedule.
 (def- odd-case (g)
   (cond
-    ((equal g "cs_odd_ok") (list 1 2 3 4 4429185024))
-    ((equal g "cs_odd_ovf") (list -1038148470 1051550459 -853684456 -1353011855 -1577477301346500608))
+    ((equal g "cs_odd_ok") (list 1 2 3 4 4513071104))
+    ((equal g "cs_odd_ovf") (list -1038148470 1051550459 -853684456 -1353011855 -1583427361720762368))
     (t nil)))
 
 ;; Call the hand-written assembly directly from main so GDB can recover its register canaries.

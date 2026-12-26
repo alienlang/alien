@@ -1619,7 +1619,8 @@
          (ldefs (xa-append-fast ld1 ro-ldefs))
          (ex-m1 (if (null oob-off) ex-m (put ex-m "rt_prim_oob" oob-sz)))
          (exts0 (xa-fs-collect-used-exts trelocs ext-set trap-sym (and has-oob (not (eq trap-mode 'inline)))))
-         (es (xa-fs-append-elf-sigs trelocs r4s exts0 ext-set))
+         ;; AArch64 already carries a real JUMP26 per calling leaf; only x86-64 needs the appended NONE relocs.
+         (es (if is-x64 (xa-fs-append-elf-sigs trelocs r4s exts0 ext-set) (list trelocs r4s exts0 ext-set)))
          (trels2 (nth 0 es)) (r4s2 (nth 1 es)) (exts (nth 2 es)) (ext-set2 (nth 3 es))
          (b0 (xa-append-fast
                (xa-obj-mk-bundle isa "none" "elf64" nil "" 0 0 code-bytes ro-bytes 0 trels2 nil ldefs gdefs exts)
@@ -2132,7 +2133,9 @@
                 (or is-macho (xa-tgt-android-p (vec-ref cfg 0))) smap-p))
          (has-oob (xa-fs-any-oob-p prepped is-x64))
          (prepped-tls (xa-fs-s3-tls-expand prepped is-x64 ro-pack))
-         (mi (if is-macho (xa-fs-macho-inject-atom-sigs prepped-tls ext-set) (cons prepped-tls ext-set)))
+         ;; Every AArch64 object gets the unreachable signature branch. LLD 18 discards R_AARCH64_NONE, so that
+         ;; relocation can't enforce an ELF signature, while a JUMP26/BRANCH26 must resolve on every linker.
+         (mi (if is-x64 (cons prepped-tls ext-set) (xa-fs-macho-inject-atom-sigs prepped-tls ext-set)))
          (prepped-enc (car mi)) (ext-set-enc (cdr mi))
          (lay-res (xa-fs-layout-leaves prepped-enc leaves isa leaf-align priv-m 0 0 nil nil))
          (enc0 (xa-fs-encode-authoritative-ro-ext (nth 0 lay-res) (nth 2 lay-res) isa leaf-align has-oob trap-mode trap-sym (xa-fs-tsan-mark-ro-pack ro-pack tsan-p) need-flat ext-set-enc))

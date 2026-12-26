@@ -1176,22 +1176,31 @@
     (fxor (fxshl (char-code-at bin (fx+ i 1)) 8)
       (fxor (fxshl (char-code-at bin (fx+ i 2)) 16) (fxshl (char-code-at bin (fx+ i 3)) 24)))))
 
-;; True when 32-bit AArch64 instruction `w` is an unsigned/unscaled 64-bit `ldr`/`str`/`ldur`/`stur` (flag-preserving, non-branch).
-(def- a64-flag-pres-ldst-p ((w i64)) -> bool
+;; True only for instructions the scheduler may move between `adds` and its `adc` without touching NZCV or branching:
+;; unsigned/unscaled 64-bit `ldr`/`str`/`ldur`/`stur`, non-S shifted-register arithmetic and logic, three-source
+;; multiplies, add/sub immediate, bitfield, and move-wide. Every S-form, compare, select and branch fails.
+(def- a64-flag-pres-p ((w i64)) -> bool
   (or (fx= (fxand w 4290772992) 4177526784) (fx= (fxand w 4290772992) 4181721088)
-      (fx= (fxand w 4292873216) 4160749568) (fx= (fxand w 4292873216) 4164943872)))
+      (fx= (fxand w 4292873216) 4160749568) (fx= (fxand w 4292873216) 4164943872)
+      (a64-word-in-p (fxand w 4280287232) '(2332033024 3405774848 2315255808 2852126720 3388997632 2600468480))
+      (a64-word-in-p (fxand w 4278190080) '(2432696320 3506438144))
+      (a64-word-in-p (fxand w 4286578688) '(3539992576 2466250752 3003121664 3531603968 2457862144 4068474880))))
 
-;; Count AArch64 `adds` (`0xAB000000`/`0xB1000000`) -> `adc` (`0x9A000000`) carry pairs in `bin[i..end)` allowing only
-;; flag-preserving non-branch 64-bit `ldr`/`str`/`ldur`/`stur` in a <=2-insn gap (any flag-clobber/branch resets gap).
+;; True when masked opcode `w` is one of the exact families in `xs`.
+(def- a64-word-in-p ((w i64) (xs (list i64))) -> bool
+  (and (pairp xs) (or (fx= w (car xs)) (a64-word-in-p w (cdr xs)))))
+
+;; Count AArch64 `adds` (`0xAB000000`/`0xB1000000`) -> `adc` (`0x9A000000`) carry pairs in `bin[i..end)`. The `adc`
+;; counts only while the flags still come from that `adds`, so any instruction outside `a64-flag-pres-p` resets it.
 (def- a64-count-adds-adc ((bin str) (i i64) (end i64) (gap i64) (acc i64)) -> i64
   (if (fx>= (fx+ i 3) end) acc
     (let* ((w (a64-rd32 bin i))
            (is-adds (or (fx= (fxand w 4292934656) 2868903936) (fx= (fxand w 4278190080) 2969567232)))
            (is-adc (fx= (fxand w 4292934656) 2583691264)))
       (cond
-        (is-adds (a64-count-adds-adc bin (fx+ i 4) end 3 acc))
+        (is-adds (a64-count-adds-adc bin (fx+ i 4) end 1 acc))
         ((and is-adc (fx> gap 0)) (a64-count-adds-adc bin (fx+ i 4) end 0 (fx+ acc 1)))
-        ((and (fx> gap 1) (a64-flag-pres-ldst-p w)) (a64-count-adds-adc bin (fx+ i 4) end (fx- gap 1) acc))
+        ((and (fx> gap 0) (a64-flag-pres-p w)) (a64-count-adds-adc bin (fx+ i 4) end gap acc))
         (t (a64-count-adds-adc bin (fx+ i 4) end 0 acc))))))
 
 ;; True when `objdump -d` lines `ls` have a strictly consecutive `\tadd ` -> `\tadc ` pair within `rem` lines (no jumps).
