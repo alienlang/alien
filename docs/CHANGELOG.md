@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Exact image diffs in [`lib/devtools_mods/image_qa.aln`](../lib/devtools_mods/image_qa.aln) no longer allocate for
+  every pixel. For two 4096x4096 RGBA8 images on x86-64 at the default `-O1`, with alpha excluded and threshold 0, the
+  median time fell from 217 to 7.6 ms with one changed pixel and from 533 to 96 ms with every pixel changed to random
+  values. In a separate `-O1` sweep, a flat color change was about 1.5x faster at width 1024. Images narrower than 8
+  pixels keep the previous loop and do not use the wide-image optimization; a fully changed image 1 pixel wide measured
+  about 5% slower at `-O1`. Reports are unchanged and are now tested against a plain reference.
 - **Apple Silicon Metal overlay memory:** `ml.runtime_build` now emits `metal-msl`, `vulkan-spirv` and `shaders` through
   the small shader CLI instead of compiling the full CUDA PTX emitter graph, which exhausted the compiler heap for
   arm64 macOS objects. Emitted headers stay byte-identical and compile peak RSS drops more than `60x` for that target.
