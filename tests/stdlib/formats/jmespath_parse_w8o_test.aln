@@ -1,0 +1,653 @@
+;;; Wave-8O differential, carry-free 8B SWAR, paged-lexer, register-Pratt, and O(1)-stack Wasm32 parity test for query.jmespath_parse.
+
+(import result :as res)
+(import jtools.jsonpath :as jp)
+(import query.jmespath_parse :as ps)
+
+;; Worklist item for O(1)-stack full recursive JVal serialization.
+(data JvTask
+  (JvVal (v jp/JVal))
+  (JvKey (k str))
+  (JvMark (s str)))
+
+;; Raises on failed assertion so every backend exits non-zero on mismatch.
+(def- assert-eq ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "jmespath_parse_w8o_test FAIL: " msg))))
+
+;; Converts a binary byte string to lowercase hex.
+(def- hex-str ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex-str s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Repeats string s k times into out.
+(def- rep-str ((s str) (k i64) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (rep-str s (fx- k 1) (strbuf-push-str! out s))))
+
+;; Appends an unambiguous length-prefixed tagged string "<tag>:<len>:<payload>;" to out.
+(def- push-tagged ((out !strbuf) (tag str) (val str)) -> !strbuf
+  (strbuf-push-byte!
+    (strbuf-push-str!
+      (strbuf-push-byte!
+        (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-str! out tag) 58) (len val))
+        58)
+      val)
+    59))
+
+;; Appends every string in xs[i..n) individually length-prefixed with tag into out.
+(def- push-str-vec ((xs (vec str)) (i i64) (n i64) (tag str) (out !strbuf)) -> !strbuf
+  (if (fx>= i n) out (push-str-vec xs (fx+ i 1) n tag (push-tagged out tag (at xs i)))))
+
+;; Reference identifier-continuation predicate for differential SWAR checks.
+(def- ref-id? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+;; Pushes AST vector elements in reverse so stack traversal visits index 0..n-1 in order.
+(def- push-jm-rev ((xs (vec ps/Jm)) (i i64) (stk (list ps/Jm))) -> (list ps/Jm)
+  (if (fx< i 0) stk (push-jm-rev xs (fx- i 1) (cons (at xs i) stk))))
+
+;; Pushes JmPlan child elements in reverse so stack traversal visits index 0..n-1 in order.
+(def- push-plan-rev ((xs (vec ps/JmPlan)) (i i64) (stk (list ps/JmPlan))) -> (list ps/JmPlan)
+  (if (fx< i 0) stk (push-plan-rev xs (fx- i 1) (cons (at xs i) stk))))
+
+;; Pushes JVal array elements in reverse so worklist traversal visits index 0..n-1 in order.
+(def- push-jarr-rev ((xs (vec jp/JVal)) (i i64) (stk (list JvTask))) -> (list JvTask)
+  (if (fx< i 0) stk (push-jarr-rev xs (fx- i 1) (cons (JvVal (at xs i)) stk))))
+
+;; Pushes sorted object key/value tasks from reversed key list so traversal visits keys in sorted order.
+(def- push-jobj-rev ((ks (list str)) (m (map str jp/JVal)) (stk (list JvTask))) -> (list JvTask)
+  (if (null ks)
+    stk
+    (let ((k (car ks)))
+      (push-jobj-rev (cdr ks) m (cons (JvKey k) (cons (JvVal (get m k)) stk))))))
+
+;; Target-independent float bit serialization (canonicalizes quiet NaN sign/payload across x86-64 and AArch64).
+(def- f64-ser ((x f64)) -> str
+  (if (f64= x x) (str (f64->bits x)) "nan"))
+
+;; O(1)-stack full recursive tagged serialization of a JVal (every array element & sorted object entry).
+(def- ser-jval-loop ((stk (list JvTask)) (out !strbuf)) -> !strbuf
+  (if (null stk)
+    out
+    (let ((top (car stk)) (rest (cdr stk)))
+      (match top
+        ((JvMark s) (ser-jval-loop rest (strbuf-push-str! out s)))
+        ((JvKey k) (ser-jval-loop rest (push-tagged out "OK" k)))
+        ((JvVal v)
+         (match v
+           ((jp/JNull) (ser-jval-loop rest (strbuf-push-str! out "N;")))
+           ((jp/JBool b) (ser-jval-loop rest (strbuf-push-str! out (if b "BT;" "BF;"))))
+           ((jp/JInt x) (ser-jval-loop rest (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! out "I:") x) 59)))
+           ((jp/JBig s) (ser-jval-loop rest (push-tagged out "G" s)))
+           ((jp/JFloat x) (ser-jval-loop rest (push-tagged out "F" (f64-ser x))))
+           ((jp/JStr s) (ser-jval-loop rest (push-tagged out "S" s)))
+           ((jp/JArr xs)
+            (ser-jval-loop (push-jarr-rev xs (fx- (len xs) 1) (cons (JvMark "];") rest))
+              (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! out "A:") (len xs)) 91)))
+           ((jp/JObj m)
+            (ser-jval-loop (push-jobj-rev (reverse (map-keys m)) m (cons (JvMark "};") rest))
+              (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! out "O:") (len m)) 123)))))))))
+
+;; Appends canonical unambiguous tagged AST serialization via O(1)-stack explicit worklist.
+(def- ser-ast-loop ((stk (list ps/Jm)) (out !strbuf)) -> !strbuf
+  (if (null stk)
+    out
+    (let ((nd (car stk)) (rest (cdr stk)))
+      (match nd
+        ((ps/JmField s) (ser-ast-loop rest (push-tagged out "FD" s)))
+        ((ps/JmCurrent) (ser-ast-loop rest (strbuf-push-str! out "CU;")))
+        ((ps/JmLit v) (ser-ast-loop rest (ser-jval-loop (list (JvVal v)) (strbuf-push-str! out "LT:"))))
+        ((ps/JmSub l r) (ser-ast-loop (cons l (cons r rest)) (strbuf-push-str! out "SB;")))
+        ((ps/JmIndex i) (ser-ast-loop rest (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! out "IX:") i) 59)))
+        ((ps/JmSlice a b c)
+         (ser-ast-loop rest
+           (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64!
+             (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! out "SL:") a) 44) b) 44) c) 59)))
+        ((ps/JmProj l r) (ser-ast-loop (cons l (cons r rest)) (strbuf-push-str! out "PR;")))
+        ((ps/JmVProj l r) (ser-ast-loop (cons l (cons r rest)) (strbuf-push-str! out "VP;")))
+        ((ps/JmFilter l r c) (ser-ast-loop (cons l (cons r (cons c rest))) (strbuf-push-str! out "FL;")))
+        ((ps/JmFlatten c) (ser-ast-loop (cons c rest) (strbuf-push-str! out "FT;")))
+        ((ps/JmCmp op l r)
+         (ser-ast-loop (cons l (cons r rest))
+           (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! out "CM:") op) 59)))
+        ((ps/JmOr l r) (ser-ast-loop (cons l (cons r rest)) (strbuf-push-str! out "OR;")))
+        ((ps/JmAnd l r) (ser-ast-loop (cons l (cons r rest)) (strbuf-push-str! out "AN;")))
+        ((ps/JmNot c) (ser-ast-loop (cons c rest) (strbuf-push-str! out "NT;")))
+        ((ps/JmPipe l r) (ser-ast-loop (cons l (cons r rest)) (strbuf-push-str! out "PP;")))
+        ((ps/JmMList xs)
+         (ser-ast-loop (push-jm-rev xs (fx- (len xs) 1) rest)
+           (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! out "ML:") (len xs)) 59)))
+        ((ps/JmMHash ks vs)
+         (ser-ast-loop (push-jm-rev vs (fx- (len vs) 1) rest)
+           (push-str-vec ks 0 (len ks) "MK"
+             (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! out "MH:") (len ks)) 59))))
+        ((ps/JmCall fid args)
+         (ser-ast-loop (push-jm-rev args (fx- (len args) 1) rest)
+           (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64!
+             (strbuf-push-str! out "CL:") fid) 44) (len args)) 59)))
+        ((ps/JmRef c) (ser-ast-loop (cons c rest) (strbuf-push-str! out "RF;")))))))
+
+;; Appends canonical serialization of ALL 15 JmPlan fields (tag..s2, v0, length-prefixed ks, ast, recursive kids).
+(def- ser-plan-loop ((stk (list ps/JmPlan)) (out !strbuf)) -> !strbuf
+  (if (null stk)
+    out
+    (let* ((p (car stk)) (rest (cdr stk))
+           (ks (ps/jmplan-ks p)) (kids (ps/jmplan-kids p))
+           ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64!
+                           (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64!
+                             (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64!
+                               (strbuf-push-str! out "PL:") (ps/jmplan-tag p)) 44)
+                               (ps/jmplan-flags p)) 44) (ps/jmplan-op1 p)) 44)
+                             (ps/jmplan-op2 p)) 44) (ps/jmplan-i0 p)) 44)
+                           (ps/jmplan-i1 p)) 59))
+           ((o2 !strbuf) (push-tagged (push-tagged o1 "F0" (f64-ser (ps/jmplan-f0 p)))
+                                      "F1" (f64-ser (ps/jmplan-f1 p))))
+           ((o3 !strbuf) (push-tagged (push-tagged (push-tagged o2 "S0" (ps/jmplan-s0 p))
+                                                   "S1" (ps/jmplan-s1 p))
+                                      "S2" (ps/jmplan-s2 p)))
+           ((o4 !strbuf) (ser-jval-loop (list (JvVal (ps/jmplan-v0 p))) (strbuf-push-str! o3 "V0:")))
+           ((o5 !strbuf) (push-str-vec ks 0 (len ks) "PK"
+                           (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! o4 "KS:") (len ks)) 59)))
+           ((o6 !strbuf) (ser-ast-loop (list (ps/jmplan-ast p)) (strbuf-push-str! o5 "AS:")))
+           ((o7 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! o6 "KD:") (len kids)) 59)))
+      (ser-plan-loop (push-plan-rev kids (fx- (len kids) 1) rest) o7))))
+
+;; Records one jm-parse + full compile-plan + ast-deep? case onto acc and returns (values acc cases+1).
+(def- record-case ((s str) (max-b i64) (max-d i64) (compat bool) (acc (list str)) (cases i64)) -> (values (list str) i64)
+  (match (ps/jm-parse s max-b max-d compat)
+    ((res/Ok ast)
+     (let* ((p (ps/compile-plan ast compat))
+            (dp (if (ps/ast-deep? ast) 1 0))
+            ((o1 !strbuf) (strbuf-push-str! (strbuf-new 128) "OK["))
+            ((o2 !strbuf) (ser-ast-loop (list ast) o1))
+            ((o3 !strbuf) (ser-plan-loop (list p) o2))
+            ((o4 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! o3 "DP:") dp) "]\n")))
+       (values (cons (strbuf-to-str o4) acc) (fx+ cases 1))))
+    ((res/Err e)
+     (values (cons (strbuf-to-str (strbuf-push-byte! (push-tagged (strbuf-new (fx+ (len e) 16)) "ERR" e) 10)) acc)
+             (fx+ cases 1)))))
+
+;; Sweeps all 256 bytes across lanes 0..8 of bad-id-u64 (word offsets 0, 1..6, 7, and 7/8 boundary).
+(def- check-id-swar-lanes ((lane i64) (b i64) (cases i64)) -> i64
+  (cond
+    ((fx>= lane 9) cases)
+    ((fx>= b 256) (check-id-swar-lanes (fx+ lane 1) 0 cases))
+    (t
+     (let* ((pfx (cat "a" (rep-str "x" lane (strbuf-new 10))))
+            (expr (cat pfx (bytes-byte b) "yyyyyyyy"))
+            (want-ok (ref-id? b))
+            (r (ps/jm-parse expr 256 32 nil)))
+       (cond
+         (want-ok
+          (match r
+            ((res/Ok (ps/JmField nm))
+             (if (equal nm expr)
+               (check-id-swar-lanes lane (fx+ b 1) (fx+ cases 1))
+               (error (cat "id-swar name mismatch lane=" (str lane) " b=" (str b)))))
+            (_ (error (cat "id-swar expected Ok lane=" (str lane) " b=" (str b))))))
+         (t
+          (let* ((ok (match r
+                       ((res/Err _) t)
+                       ((res/Ok (ps/JmField nm)) (not (equal nm expr)))
+                       ((res/Ok _) t)))
+                 (expr-dot (cat pfx (bytes-byte b) "        ")))
+            (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+              (match (ps/jm-parse expr-dot 256 32 nil)
+                ((res/Ok (ps/JmField nm))
+                 (if (and ok (equal nm pfx))
+                   (check-id-swar-lanes lane (fx+ b 1) (fx+ cases 1))
+                   (error (cat "id-swar ws stop mismatch lane=" (str lane) " b=" (str b)))))
+                (_ (error (cat "id-swar ws expected Ok lane=" (str lane) " b=" (str b)))))
+              (match (ps/jm-parse expr-dot 256 32 nil)
+                ((res/Err _) (check-id-swar-lanes lane (fx+ b 1) (fx+ cases 1)))
+                (_ (error (cat "id-swar non-ident accepted lane=" (str lane) " b=" (str b)))))))))))))
+
+;; Sweeps cross-lane carry-trap byte pairs at offsets 0..7 and straddling 7/8 in bad-id-u64.
+(def- check-id-carry-pairs ((traps (vec i64)) (ti i64) (lane i64) (b i64) (cases i64)) -> i64
+  (cond
+    ((fx>= ti (len traps)) cases)
+    ((fx>= lane 8) (check-id-carry-pairs traps (fx+ ti 1) 0 0 cases))
+    ((fx>= b 256) (check-id-carry-pairs traps ti (fx+ lane 1) 0 cases))
+    (t
+     (let* ((tb (at traps ti))
+            (pfx (cat "a" (rep-str "z" lane (strbuf-new 10))))
+            (expr (cat pfx (bytes-byte tb) (bytes-byte b) "qqqqqqqq"))
+            (both-id (and (ref-id? tb) (ref-id? b))))
+       (if both-id
+         (match (ps/jm-parse expr 256 32 nil)
+           ((res/Ok (ps/JmField nm))
+            (if (equal nm expr)
+              (check-id-carry-pairs traps ti lane (fx+ b 1) (fx+ cases 1))
+              (error (cat "id-pair mismatch ti=" (str ti) " lane=" (str lane) " b=" (str b)))))
+           (_ (error (cat "id-pair expected Ok ti=" (str ti) " lane=" (str lane) " b=" (str b)))))
+         (let ((short-e (cat pfx (bytes-byte tb) (bytes-byte b) "        ")))
+           (if (and (ref-id? tb) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+             (match (ps/jm-parse short-e 256 32 nil)
+               ((res/Ok (ps/JmField nm))
+                (if (equal nm (cat pfx (bytes-byte tb)))
+                  (check-id-carry-pairs traps ti lane (fx+ b 1) (fx+ cases 1))
+                  (error (cat "id-pair ws mismatch ti=" (str ti) " lane=" (str lane) " b=" (str b)))))
+               (_ (error (cat "id-pair ws expected Ok ti=" (str ti) " lane=" (str lane) " b=" (str b)))))
+             (match (ps/jm-parse short-e 256 32 nil)
+               ((res/Err _) (check-id-carry-pairs traps ti lane (fx+ b 1) (fx+ cases 1)))
+               (_ (error (cat "id-pair bad accepted ti=" (str ti) " lane=" (str lane) " b=" (str b))))))))))))
+
+;; Sweeps all 256 bytes across offsets 0..8 inside raw strings ('...') to verify carry-free hit-delim-u64.
+(def- check-raw-swar-lanes ((lane i64) (b i64) (cases i64)) -> i64
+  (cond
+    ((fx>= lane 9) cases)
+    ((fx>= b 256) (check-raw-swar-lanes (fx+ lane 1) 0 cases))
+    (t
+     (let* ((pfx (rep-str "a" lane (strbuf-new 10)))
+            (sfx "bbbbbbbb"))
+       (cond
+         ((fx= b 39)
+          (let ((e1 (cat "'" pfx "\\'" sfx "'"))
+                (e2 (cat "'" pfx "'")))
+            (match (ps/jm-parse e1 256 32 nil)
+              ((res/Ok (ps/JmLit (jp/JStr s1)))
+               (match (ps/jm-parse e2 256 32 nil)
+                 ((res/Ok (ps/JmLit (jp/JStr s2)))
+                  (if (and (equal s1 (cat pfx "'" sfx)) (equal s2 pfx))
+                    (check-raw-swar-lanes lane (fx+ b 1) (fx+ cases 1))
+                    (error (cat "raw-swar quote mismatch lane=" (str lane)))))
+                 (_ (error (cat "raw-swar short quote failed lane=" (str lane))))))
+              (_ (error (cat "raw-swar esc quote failed lane=" (str lane)))))))
+         ((fx= b 92)
+          (let ((e1 (cat "'" pfx "\\b" sfx "'"))
+                (e2 (cat "'" pfx "\\'")))
+            (match (ps/jm-parse e1 256 32 nil)
+              ((res/Ok (ps/JmLit (jp/JStr s1)))
+               (match (ps/jm-parse e2 256 32 nil)
+                 ((res/Err _)
+                  (if (equal s1 (cat pfx "\\b" sfx))
+                    (check-raw-swar-lanes lane (fx+ b 1) (fx+ cases 1))
+                    (error (cat "raw-swar bs mismatch lane=" (str lane)))))
+                 (_ (error (cat "raw-swar unterminated bs accepted lane=" (str lane))))))
+              (_ (error (cat "raw-swar bs literal failed lane=" (str lane)))))))
+         (t
+          (let ((body (cat pfx (bytes-byte b) sfx)))
+            (match (ps/jm-parse (cat "'" body "'") 256 32 nil)
+              ((res/Ok (ps/JmLit (jp/JStr got)))
+               (if (equal got body)
+                 (check-raw-swar-lanes lane (fx+ b 1) (fx+ cases 1))
+                 (error (cat "raw-swar byte mismatch lane=" (str lane) " b=" (str b)))))
+              (_ (error (cat "raw-swar byte failed lane=" (str lane) " b=" (str b))))))))))))
+
+;; Records all edge expressions in qs[i..n) under both compat=nil and compat=t into golden digest list.
+(def- record-exprs ((qs (vec str)) (i i64) (acc (list str)) (cases i64)) -> (values (list str) i64)
+  (if (fx>= i (len qs))
+    (values acc cases)
+    (bind ((a1 (list str)) (c1 i64)) (record-case (at qs i) 65536 64 nil acc cases)
+      (bind ((a2 (list str)) (c2 i64)) (record-case (at qs i) 65536 64 t a1 c1)
+        (record-exprs qs (fx+ i 1) a2 c2)))))
+
+;; Records exact max-depth boundary checks for depths d..hi on expression s.
+(def- record-depth-sweep ((s str) (d i64) (hi i64) (acc (list str)) (cases i64)) -> (values (list str) i64)
+  (if (fx> d hi)
+    (values acc cases)
+    (bind ((a1 (list str)) (c1 i64)) (record-case s 65536 d nil acc cases)
+      (record-depth-sweep s (fx+ d 1) hi a1 c1))))
+
+;; Builds a nested JSON object of depth k for vsize O(1)-stack and cap-truncation checks.
+(def- build-nested-obj ((k i64) (cur jp/JVal)) -> jp/JVal
+  (if (fx<= k 0) cur (build-nested-obj (fx- k 1) (jp/JObj (put (put (make-map) "n" cur) "leaf" (jp/JInt k))))))
+
+;; Builds a flat dotted chain of k identifiers (2*k - 1 tokens) to stress paged token tables.
+(def- build-chain ((k i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i k)
+    (strbuf-to-str sb)
+    (build-chain k (fx+ i 1)
+      (strbuf-push-i64! (strbuf-push-str! (if (fx= i 0) sb (strbuf-push-byte! sb 46)) "field_") i))))
+
+;; Builds a multiselect list of k distinct identifiers [k0,k1,...,k{k-1}] to verify paged str-at-far ordering.
+(def- build-distinct-mlist ((k i64) (i i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i k) (strbuf-to-str (strbuf-push-byte! sb 93)))
+    (t (build-distinct-mlist k (fx+ i 1)
+         (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-byte! sb (if (fx= i 0) 91 44)) 107) i)))))
+
+;; Builds a multiselect list of k distinct raw-string literals ['v0','v1',...] to verify paged val-at-far ordering.
+(def- build-distinct-vlist ((k i64) (i i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i k) (strbuf-to-str (strbuf-push-byte! sb 93)))
+    (t (build-distinct-vlist k (fx+ i 1)
+         (strbuf-push-byte!
+           (strbuf-push-i64! (strbuf-push-str! (strbuf-push-byte! sb (if (fx= i 0) 91 44)) "'v") i)
+           39)))))
+
+;; Builds a multiselect list [a,a,...] with k items (2*k + 1 tokens) to hit exact page boundaries.
+(def- build-mlist ((k i64)) -> str
+  (if (fx<= k 0) "[]" (cat "[a" (rep-str ",a" (fx- k 1) (strbuf-new (fx* k 2))) "]")))
+
+;; Builds a multiselect list of k raw-string literals ['a','a',...] to stress paged vals boundaries.
+(def- build-vlist ((k i64)) -> str
+  (if (fx<= k 0) "[]" (cat "['a'" (rep-str ",'a'" (fx- k 1) (strbuf-new (fx* k 4))) "]")))
+
+;; Builds a dotted chain of k quoted identifiers ("a"."a"..., 2*k - 1 tokens).
+(def- build-qchain ((k i64)) -> str
+  (if (fx<= k 0) "\"a\"" (cat "\"a\"" (rep-str ".\"a\"" (fx- k 1) (strbuf-new (fx* k 4))))))
+
+;; Records fn-name outputs for fid in [i..hi] into out.
+(def- rec-fn-names ((i i64) (hi i64) (out !strbuf)) -> !strbuf
+  (if (fx> i hi) out (rec-fn-names (fx+ i 1) hi (push-tagged out "FN" (ps/fn-name i)))))
+
+;; Records cmp-val-num over all probe values vs[j..n) for plan p into out.
+(def- rec-cmp-vals ((p ps/JmPlan) (vs (vec jp/JVal)) (j i64) (out !strbuf)) -> !strbuf
+  (if (fx>= j (len vs))
+    (strbuf-push-byte!
+      (strbuf-push-i64! out (ps/cmp-val-num nil (ps/jmplan-op1 p) (ps/jmplan-i0 p) p 0))
+      59)
+    (rec-cmp-vals p vs (fx+ j 1)
+      (strbuf-push-byte!
+        (strbuf-push-i64! out (ps/cmp-val-num (at vs j) (ps/jmplan-op1 p) (ps/jmplan-i0 p) p 0))
+        44))))
+
+;; Sweeps caller-constructed AST numeric edges through compile-plan and cmp-val-num across ops 0..5.
+(def- rec-plan-num-edges ((vs (vec jp/JVal)) (i i64) (op i64) (out !strbuf)) -> !strbuf
+  (cond
+    ((fx>= i (len vs)) out)
+    ((fx>= op 6) (rec-plan-num-edges vs (fx+ i 1) 0 out))
+    (t
+     (let* ((ast (ps/JmFilter (ps/JmField "items") (ps/JmField "y")
+                   (ps/JmCmp op (ps/JmField "x") (ps/JmLit (at vs i)))))
+            (p (ps/compile-plan ast nil))
+            ((o1 !strbuf) (ser-plan-loop (list p) (strbuf-push-str! out "NE[")))
+            ((o2 !strbuf) (rec-cmp-vals p vs 0 (strbuf-push-str! o1 "CV:")))
+            ((o3 !strbuf) (strbuf-push-str! o2 "]\n")))
+       (rec-plan-num-edges vs i (fx+ op 1) o3)))))
+
+;; Sweeps fast-num-ord across all pairs (a, b) in vs x vs.
+(def- rec-ord-pairs ((vs (vec jp/JVal)) (i i64) (j i64) (out !strbuf)) -> !strbuf
+  (cond
+    ((fx>= i (len vs)) out)
+    ((fx>= j (len vs)) (rec-ord-pairs vs (fx+ i 1) 0 (strbuf-push-byte! out 59)))
+    (t
+     (rec-ord-pairs vs i (fx+ j 1)
+       (strbuf-push-byte! (strbuf-push-i64! out (ps/fast-num-ord (at vs i) (at vs j))) 44)))))
+
+;; Verifies caller-constructed AST numeric edges (NaN, -0.0, +/-Inf, +/-2^53, +/-2^53+1) and records them.
+(def- check-numeric-edges ((acc (list str)) (cases i64)) -> (values (list str) i64)
+  (let* ((nan (f64/ 0.0 0.0))
+         (neg0 (f64* -1.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (vs (vec (jp/JFloat nan) (jp/JFloat neg0) (jp/JFloat pinf) (jp/JFloat ninf)
+                  (jp/JInt 9007199254740992) (jp/JInt -9007199254740992)
+                  (jp/JInt 9007199254740993) (jp/JInt -9007199254740993)
+                  (jp/JFloat 0.0) (jp/JInt 0) (jp/JFloat 9007199254740992.0)
+                  (jp/JFloat -9007199254740992.0) (jp/JFloat 10.5)
+                  (jp/JBig "9007199254740993") (jp/JStr "hi")))
+         (mk-f (lambda ((v jp/JVal)) (ps/compile-plan
+                 (ps/JmFilter (ps/JmField "items") (ps/JmField "y")
+                   (ps/JmCmp 5 (ps/JmField "x") (ps/JmLit v))) nil)))
+         (p-nan (mk-f (jp/JFloat nan)))
+         (p-n0 (mk-f (jp/JFloat neg0)))
+         (p-pi (mk-f (jp/JFloat pinf)))
+         (p-ni (mk-f (jp/JFloat ninf)))
+         (p-53 (mk-f (jp/JInt 9007199254740992)))
+         (p-53n (mk-f (jp/JInt -9007199254740992)))
+         (p-53p (mk-f (jp/JInt 9007199254740993)))
+         (p-53np (mk-f (jp/JInt -9007199254740993)))
+         (_1 (assert-eq (fx= (ps/jmplan-tag p-nan) 0) "NaN literal must fall back to tag 0"))
+         (_2 (assert-eq (and (fx= (ps/jmplan-tag p-n0) 7) (fx= (ps/jmplan-i0 p-n0) 0) (fx= (ps/jmplan-op1 p-n0) 21)) "-0.0 compiles to exact-int 0"))
+         (_3 (assert-eq (and (fx= (ps/jmplan-tag p-pi) 7) (fx= (ps/jmplan-op1 p-pi) 5)) "+Inf compiles to float plan"))
+         (_4 (assert-eq (and (fx= (ps/jmplan-tag p-ni) 7) (fx= (ps/jmplan-op1 p-ni) 5)) "-Inf compiles to float plan"))
+         (_5 (assert-eq (and (fx= (ps/jmplan-tag p-53) 7) (fx= (ps/jmplan-op1 p-53) 21)) "+2^53 compiles to exact-int plan"))
+         (_6 (assert-eq (and (fx= (ps/jmplan-tag p-53n) 7) (fx= (ps/jmplan-op1 p-53n) 21)) "-2^53 compiles to exact-int plan"))
+         (_7 (assert-eq (fx= (ps/jmplan-tag p-53p) 0) "+2^53+1 must fall back to tag 0"))
+         (_8 (assert-eq (fx= (ps/jmplan-tag p-53np) 0) "-2^53-1 must fall back to tag 0"))
+         (_9 (assert-eq (and (fx= (ps/fast-num-ord (jp/JFloat nan) (jp/JInt 0)) 2)
+                             (fx= (ps/fast-num-ord (jp/JFloat neg0) (jp/JInt 0)) 0)
+                             (fx= (ps/fast-num-ord (jp/JFloat pinf) (jp/JFloat ninf)) 1)
+                             (fx= (ps/fast-num-ord (jp/JInt 9007199254740993) (jp/JFloat 9007199254740992.0)) 2)
+                             (fx= (ps/fast-num-ord (jp/JInt 9007199254740993) (jp/JInt 9007199254740992)) 1))
+                        "fast-num-ord numeric edges"))
+         ((o1 !strbuf) (rec-plan-num-edges vs 0 0 (strbuf-new 2048)))
+         ((o2 !strbuf) (rec-ord-pairs vs 0 0 (strbuf-push-str! o1 "ORD:")))
+         (nv (len vs)))
+    (values (cons (strbuf-to-str (strbuf-push-byte! o2 10)) acc)
+            (fx+ cases (fx+ 9 (fx+ (fx* nv 6) (fx* nv nv)))))))
+
+;; Runs O(1)-stack, >512B window-crossing, escape-dense, page-boundary, and high-token precedence checks.
+(def- check-o1-and-window-edges ((cases i64)) -> i64
+  (let* ((deep-p (cat (rep-str "(" 512 (strbuf-new 512)) "a.b" (rep-str ")" 512 (strbuf-new 512))))
+         (r1 (ps/jm-parse deep-p 65536 1024 nil))
+         (_1 (assert-eq (match r1 ((res/Ok ast) (not (ps/ast-deep? ast))) (_ nil)) "512-deep parens parse"))
+         (r2 (ps/jm-parse deep-p 65536 511 nil))
+         (_2 (assert-eq (match r2 ((res/Err _) t) (_ nil)) "512-deep parens rejects at max-depth 511"))
+         (deep-not (cat (rep-str "!" 512 (strbuf-new 512)) "a"))
+         (r2b (ps/jm-parse deep-not 65536 1024 nil))
+         (_3 (assert-eq (match r2b ((res/Ok ast) (ps/ast-deep? ast)) (_ nil)) "512-deep nots parse + ast-deep?"))
+         ;; Escape-dense >600B raw string and backtick literal + >512B plain gaps crossing 512B scan-win windows.
+         (gap600 (rep-str "0123456789" 60 (strbuf-new 600)))
+         (raw-dense (cat "'" (rep-str "\\'" 350 (strbuf-new 704)) "'"))
+         (raw-want (rep-str "'" 350 (strbuf-new 352)))
+         (_4 (assert-eq (match (ps/jm-parse raw-dense 65536 64 nil)
+                          ((res/Ok (ps/JmLit (jp/JStr s))) (equal s raw-want)) (_ nil))
+                        ">600B escape-dense raw string"))
+         (raw-gap (cat "'\\'" gap600 "\\'" gap600 "\\''"))
+         (raw-gap-want (cat "'" gap600 "'" gap600 "'"))
+         (_4b (assert-eq (match (ps/jm-parse raw-gap 65536 64 nil)
+                           ((res/Ok (ps/JmLit (jp/JStr s))) (equal s raw-gap-want)) (_ nil))
+                         ">512B gap between raw string escapes across scan-win windows"))
+         (bt-dense (cat "`\"" (rep-str "\\`" 350 (strbuf-new 704)) "\"`"))
+         (bt-want (rep-str "`" 350 (strbuf-new 352)))
+         (_5 (assert-eq (match (ps/jm-parse bt-dense 65536 64 nil)
+                          ((res/Ok (ps/JmLit (jp/JStr s))) (equal s bt-want)) (_ nil))
+                        ">600B escape-dense backtick literal"))
+         (bt-gap (cat "`\"\\`\\n\\u0041" gap600 "\\`\\n\\u0041" gap600 "\\`\\n\\u0041\"`"))
+         (bt-gap-want (cat "`\nA" gap600 "`\nA" gap600 "`\nA"))
+         (_5b (assert-eq (match (ps/jm-parse bt-gap 65536 64 nil)
+                           ((res/Ok (ps/JmLit (jp/JStr s))) (equal s bt-gap-want)) (_ nil))
+                         ">512B gap between backtick + JSON escapes across scan-win windows"))
+         ;; >4096 B multi-chunk + wide-slice (>5000 B) bounded !strbuf checks for raw, quoted, and backtick strings.
+         (wide5k (cat (rep-str "0123456789" 500 (strbuf-new 5000)) "x"))
+         (raw-5k (cat "'\\'" wide5k "\\'" wide5k "\\''"))
+         (raw-5k-want (cat "'" wide5k "'" wide5k "'"))
+         (_5c (assert-eq (match (ps/jm-parse raw-5k 65536 64 nil)
+                           ((res/Ok (ps/JmLit (jp/JStr s))) (equal s raw-5k-want)) (_ nil))
+                         ">5000B wide-slice raw string chunking"))
+         (q-5k (cat "\"\\n" wide5k "\\u0041" wide5k "\\\"\""))
+         (q-5k-want (cat "\n" wide5k "A" wide5k "\""))
+         (_5d (assert-eq (match (ps/jm-parse q-5k 65536 64 nil)
+                           ((res/Ok (ps/JmField s)) (equal s q-5k-want)) (_ nil))
+                         ">5000B wide-slice quoted identifier chunking"))
+         (bt-5k (cat "`\"\\`\\n" wide5k "\\u0041" wide5k "\\`\"`"))
+         (bt-5k-want (cat "`\n" wide5k "A" wide5k "`"))
+         (_5e (assert-eq (match (ps/jm-parse bt-5k 65536 64 nil)
+                           ((res/Ok (ps/JmLit (jp/JStr s))) (equal s bt-5k-want)) (_ nil))
+                         ">5000B wide-slice backtick JSON string chunking"))
+         (q-9k-esc (cat "\"" (rep-str "a\\n" 4500 (strbuf-new 13504)) "z\""))
+         (q-9k-want (cat (rep-str "a\n" 4500 (strbuf-new 9000)) "z"))
+         (_5f (assert-eq (match (ps/jm-parse q-9k-esc 65536 64 nil)
+                           ((res/Ok (ps/JmField s)) (equal s q-9k-want)) (_ nil))
+                         ">9000B multi-chunk escaped quoted identifier"))
+         (raw-9k-esc (cat "'" (rep-str "a\\'" 4500 (strbuf-new 13504)) "z'"))
+         (raw-9k-want (cat (rep-str "a'" 4500 (strbuf-new 9000)) "z"))
+         (_5g (assert-eq (match (ps/jm-parse raw-9k-esc 65536 64 nil)
+                           ((res/Ok (ps/JmLit (jp/JStr s))) (equal s raw-9k-want)) (_ nil))
+                         ">9000B multi-chunk escaped raw string"))
+         ;; Direct jm-parse max-depth huge-positive (2^55, 2^59) and negative (-1, -2^55) parity checks.
+         (_5h (assert-eq (match (ps/jm-parse "a.b" 65536 (fxshl 1 55) nil)
+                           ((res/Ok (ps/JmSub (ps/JmField a) (ps/JmField b))) (and (equal a "a") (equal b "b")))
+                           (_ nil))
+                         "jm-parse max-depth 2^55 accepts a.b"))
+         (_5i (assert-eq (match (ps/jm-parse "a.b" 65536 (fxshl 1 59) t)
+                           ((res/Ok (ps/JmSub (ps/JmField a) (ps/JmField b))) (and (equal a "a") (equal b "b")))
+                           (_ nil))
+                         "jm-parse max-depth 2^59 compat accepts a.b"))
+         (_5j (assert-eq (match (ps/jm-parse "a.b" 65536 -1 nil)
+                           ((res/Err e) (fx>= (string-find e "-1 levels" 0) 0)) (_ nil))
+                         "jm-parse max-depth -1 rejects with exact -1 levels"))
+         (_5k (assert-eq (match (ps/jm-parse "a.b" 65536 (fx- 0 (fxshl 1 55)) nil)
+                           ((res/Err e) (fx>= (string-find e (str (fx- 0 (fxshl 1 55))) 0) 0)) (_ nil))
+                         "jm-parse max-depth -2^55 rejects with exact -2^55"))
+         (_5l (assert-eq (match (ps/jm-parse "$" 65536 -1 nil)
+                           ((res/Err e) (fx>= (string-find e "unexpected character 36" 0) 0)) (_ nil))
+                         "jm-parse max-depth -1 preserves lex-before-depth error precedence"))
+         ;; >600B whitespace runs and >600B quoted identifiers crossing 512B scan-win windows.
+         (ws640 (rep-str "   \t\r\n  " 80 (strbuf-new 640)))
+         (_6 (assert-eq (match (ps/jm-parse (cat ws640 "alpha" ws640 "." ws640 "beta" ws640) 65536 64 nil)
+                          ((res/Ok (ps/JmSub (ps/JmField a) (ps/JmField b))) (and (equal a "alpha") (equal b "beta")))
+                          (_ nil))
+                        ">600B whitespace runs crossing 512B window"))
+         (q640 (rep-str "abcdefgh" 80 (strbuf-new 640)))
+         (_7 (assert-eq (match (ps/jm-parse (cat "\"" q640 "\"") 65536 64 nil)
+                          ((res/Ok (ps/JmField s)) (equal s q640)) (_ nil))
+                        ">600B plain quoted identifier crossing 512B window"))
+         (q640e (cat "\"" (rep-str "abcd\\\"" 110 (strbuf-new 664)) "\""))
+         (q640e-want (rep-str "abcd\"" 110 (strbuf-new 560)))
+         (_8 (assert-eq (match (ps/jm-parse q640e 65536 64 nil)
+                          ((res/Ok (ps/JmField s)) (equal s q640e-want)) (_ nil))
+                        ">600B escaped quoted identifier"))
+         (q-gap (cat "\"\\n" gap600 "\\u0041\\uD83D\\uDE00" gap600 "\\\"\""))
+         (q-gap-want (cat "\n" gap600 "A" (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) gap600 "\""))
+         (_8b (assert-eq (match (ps/jm-parse q-gap 65536 64 nil)
+                           ((res/Ok (ps/JmField s)) (equal s q-gap-want)) (_ nil))
+                         ">512B gap between quoted-ident escapes across scan-win windows"))
+         ;; High-token-count (>1000 tokens) queries crossing multiple 128-entry token/str/val pages + precedence.
+         (ml600 (build-mlist 600))
+         (_9 (assert-eq (match (ps/jm-parse ml600 65536 2048 nil)
+                          ((res/Ok (ps/JmMList xs)) (fx= (len xs) 600)) (_ nil))
+                        "1201-token multiselect list across 10 token pages & 5 str pages"))
+         (vl300 (build-vlist 300))
+         (_9b (assert-eq (match (ps/jm-parse vl300 65536 2048 nil)
+                           ((res/Ok (ps/JmMList xs)) (fx= (len xs) 300)) (_ nil))
+                         "601-token literal multiselect list across 3 val pages"))
+         (qc600 (build-qchain 600))
+         (_10 (assert-eq (match (ps/jm-parse qc600 65536 2048 nil)
+                           ((res/Ok ast) (ps/ast-deep? ast)) (_ nil))
+                         "1199-token quoted chain across 10 token pages & 5 str pages"))
+         (prec-err (cat "a..b." (build-chain 600 0 (strbuf-new 6000)) " $"))
+         (_11 (assert-eq (match (ps/jm-parse prec-err 65536 2048 nil)
+                           ((res/Err e) (fx>= (string-find e "unexpected character 36" 0) 0)) (_ nil))
+                         "lex-before-parse error precedence at >1200 tokens"))
+         (nested (build-nested-obj 200 (jp/JInt 0)))
+         (_12 (assert-eq (fx= (ps/vsize nested 10000) 401) "200-deep vsize exact count"))
+         (_13 (assert-eq (fx= (ps/vsize nested 50) 51) "200-deep vsize cap truncation")))
+    (fx+ cases 27)))
+
+;; Computes unambiguous full-fidelity SHA-256 golden digest across grammar, SWAR, window, page, plan, and numeric cases.
+(def- compute-golden-digest ((cases0 i64)) -> (values str i64)
+  (let* ((ws640 (rep-str "   \t\r\n  " 80 (strbuf-new 640)))
+         (q640 (rep-str "abcdefgh" 80 (strbuf-new 640)))
+         (gap600 (rep-str "0123456789" 60 (strbuf-new 600)))
+         (qs (vec
+               ;; Identifiers, dotted chains, indices, slices, and clamping boundaries.
+               "a" "a.b" "a.b.c.d.e.f.g.h" "long_identifier_0123456789_ABCDEFGH.second_long_identifier_9876543210"
+               "a[0]" "a[-1]" "a[0][1:]" "a[1:10:2]" "a[::]" "a[::-1]" "a[:5]" "a[1:2:0]"
+               "a[1099511627775]" "a[1099511627776]" "a[1099511627777]" "a[10995116277769]" "a[10995116277770]"
+               "a[-1099511627776]" "a[-1099511627777]" "a[-10995116277770]" "a[999999999999999999999999999999]"
+               ;; Quoted identifiers (plain ASCII, >512B window crossing, all JSON escapes, \u/surrogates, UTF-8, errors).
+               "\"plain_quoted_0123456789\"" "\"with spaces & symbols!@#$\"" "\"esc\\\"quote\\\\bs\\n\\u0041\""
+               "\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\""
+               "\"\\u0000\\u0041\\u00e9\\u2603\\uD83D\\uDE00\\u0041\\uD83D\\uDE00\\uD83D\\uDE00\\uD83D\\uDE01\""
+               (cat "\"\\n" gap600 "\\u0041\\uD83D\\uDE00" gap600 "\\\"\"")
+               (cat "\"" q640 "\"")
+               (cat "\"del_" (bytes-byte 127) "_end\"")
+               (cat "\"utf8_" (bytes-byte 195) (bytes-byte 169) "_end\"")
+               (cat "\"utf8_and_esc_" (bytes-byte 195) (bytes-byte 169) "\\n" (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "\\u0041\"")
+               (cat "\"bad_ctrl_" (bytes-byte 1) "\"")
+               (cat "\"unterm_with_ctrl_" (bytes-byte 1))
+               "\"bad\\x\"" "\"bad\\u123\"" "\"bad\\uZZZZ\"" "\"bad\\uD83D\"" "\"bad\\uD83D\\u0041\""
+               "\"bad\\uDC00\"" "\"bad\\uDC00\\uD800\""
+               (cat "\"bad_utf8_" (bytes-byte 128) "\"")
+               (cat "\"bad_utf8_overlong_" (bytes-byte 192) (bytes-byte 175) "\"")
+               (cat "\"bad_utf8_surr_" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\"")
+               (cat "\"bad_utf8_trunc_" (bytes-byte 226) (bytes-byte 130) "\"")
+               "\"unterminated_quoted" "\"unterminated_esc\\\"" "\"quoted_fn\"()" "a.\"b\"" "a.\"b\"()"
+               ;; Raw strings (unescaped, escaped quotes, backslashes, >600B escape-dense & >512B gap, errors).
+               "''" "'plain_raw_string_0123456789abcdef'" "'a\\'b\\'c'" "'a\\\\b\\\\\\'c'" "'trailing_bs\\\\'"
+               (cat "'" (rep-str "\\'" 350 (strbuf-new 704)) "'")
+               (cat "'\\'" gap600 "\\'" gap600 "\\''")
+               "'unterminated_raw" "'unterminated_raw_bs\\'"
+               ;; JSON literals (ints, -0, 15/16-digit, strings, nested arrays/objects, escapes, >512B gap, errors).
+               "`0`" "`-0`" "`00`" "`01`" "`42`" "`-42`" "`999999999999999`" "`-999999999999999`"
+               "`1000000000000000`" "`-1000000000000000`" "`1.5`" "`1e10`" "`[]`" "`[1, 2]`" "`{}`"
+               "`{\"b\": [1, {\"z\": true, \"a\": null}], \"a\": [3.5, \"x\", -0.0]}`"
+               "`true`" "`false`" "`null`" "`  \"plain_lit_0123456789\"  `" "`\"esc\\\"lit\"`"
+               "`\"bt\\n\\t\\u0041\\uD83D\\uDE00\"`" "`\"bt_bad\\x\"`" "`\"bt_unterm`" "`\"   `"
+               "`  foo_unquoted  `" "`a\\`b`" "`unquoted\\nval`" "`unquoted_trail_bs\\`"
+               (cat "`\"" (rep-str "\\`" 350 (strbuf-new 704)) "\"`")
+               (cat "`\"\\`\\n\\u0041" gap600 "\\`\\n\\u0041" gap600 "\\`\\n\\u0041\"`")
+               "`unterminated_lit" "`   `"
+               ;; All 12 compile-plan shapes, all 26 built-ins + edge names, and comma-containing multihash keys.
+               "alpha" "alpha.beta" "length(items)" "sum(items[*].amount)" "max(items[*].score)" "min(items[*].score)"
+               "sort_by(items, &price)[0]" "sort_by(items, &price)[0].name" "sort_by(items, &price)[1].name"
+               "items[?price >= `50`].title" "items[?price >= `50.5`].title"
+               "length(items[?price >= `10` && qty > `0`])" "items[?price >= `10` && qty > `0`] | length(@)"
+               "contains(tags || `[]`, 'vip')" "contains(tags, 'vip')"
+               "{a: alpha, b: alpha.beta, c: length(items)}" "{a: alpha, b: sum(xs[*].v)}"
+               "{\"a,b\": alpha, c: beta}" "{a: alpha, \"b,c\": beta}"
+               "status == 'ok' && score >= `90`" "status != 'err' || !flag"
+               "locations[?state == 'WA' && pop >= `50000`].{c: name, n: length(res)} | sort_by(@, &c)"
+               "*.a" "*[0]" "[*].a" "[].a" "a.*.b" "a.[b, c]" "a.{k: b, m: c}" "[a, b, c]" "&a.b"
+               "abs(a)" "avg(a)" "ceil(a)" "ends_with(a, b)" "floor(a)" "join(a, b)" "keys(a)" "map(&a, b)"
+               "max_by(a, &b)" "merge(a, b, c)" "min_by(a, &b)" "not_null(a, b, c)" "reverse(a)" "sort(a)"
+               "starts_with(a, b)" "to_array(a)" "to_number(a)" "to_string(a)" "type(a)" "values(a)"
+               "unknown_fn(a)" "a(x)" "ab(x)" "starts_with_(a, b)" "max_b(a)" "zebra(a)" "length()" "length(a, b)"
+               ;; Syntax errors, >600B whitespace padding, and exact 128-entry token/str/val page boundaries.
+               "" "   \t\r\n   " (cat ws640 "alpha" ws640 "." ws640 "beta" ws640)
+               "a = b" "a $ b" "a..b" "a[" "a[?x == `1`" "a.{1: 2}" "a.b trailing" "a[?x == `1`].{k: v"
+               (build-mlist 62) (cat "!" (build-mlist 62)) (build-mlist 63) (cat "!" (build-mlist 63)) (build-mlist 64)
+               (cat "!" (build-mlist 126)) (build-mlist 127) (cat "!" (build-mlist 127)) (build-mlist 128) (build-mlist 129)
+               (build-mlist 255) (build-mlist 256) (build-mlist 257)
+               (build-vlist 127) (build-vlist 128) (build-vlist 129) (build-vlist 255) (build-vlist 256) (build-vlist 257)
+               (build-mlist 520) (cat "a..b." (build-mlist 520) " $")
+               (build-distinct-mlist 300 0 (strbuf-new 2048))
+               (build-distinct-vlist 300 0 (strbuf-new 2560)))))
+    (bind ((a1 (list str)) (c1 i64)) (record-exprs qs 0 nil cases0)
+      (bind ((a2 (list str)) (c2 i64)) (record-depth-sweep "a.b.c" 0 4 a1 c1)
+        (bind ((a3 (list str)) (c3 i64)) (record-depth-sweep "a == `1`" 0 3 a2 c2)
+          (bind ((a4 (list str)) (c4 i64)) (record-depth-sweep "a[0][1]" 0 3 a3 c3)
+            (bind ((a5 (list str)) (c5 i64)) (record-case "a.b.c" 3 64 nil a4 c4)
+              (bind ((a5b (list str)) (c5b i64)) (record-case "a.b" 65536 (fxshl 1 55) nil a5 c5)
+                (bind ((a5c (list str)) (c5c i64)) (record-case "a.b" 65536 -1 nil a5b c5b)
+                  (bind ((a5d (list str)) (c5d i64)) (record-case "a.b" 65536 (fx- 0 (fxshl 1 55)) nil a5c c5c)
+                    (bind ((a5e (list str)) (c5e i64)) (record-case "$" 65536 -1 nil a5d c5d)
+                      (bind ((a6 (list str)) (c6 i64)) (check-numeric-edges a5e c5e)
+                        (let* ((doc (build-nested-obj 16 (jp/JArr (vec (jp/JInt 1) (jp/JStr "z")))))
+                               ((fn-sb !strbuf) (rec-fn-names -1 26 (strbuf-new 256)))
+                               (tail (cat (strbuf-to-str fn-sb) "VS:" (str (ps/vsize doc 1000)) "," (str (ps/vsize doc 10))))
+                               (payload (bytes-concat (reverse (cons tail a6)))))
+                          (values (hex-str (sha256 payload) 0 (strbuf-new 64)) (fx+ c6 30)))))))))))))))
+
+;; Sweeps quoted identifiers ("...") and backtick literals (`...`) across lanes 0..8 for carry-free hit-delim-u64.
+(def- check-q-lit-swar ((lane i64) (cases i64)) -> i64
+  (if (fx>= lane 9)
+    cases
+    (let* ((pfx (rep-str "a" lane (strbuf-new 10)))
+           (sfx "bbbbbbbb")
+           (q1 (cat "\"" pfx "\\\"" sfx "\""))
+           (q2 (cat "\"" pfx (bytes-byte 127) sfx "\""))
+           (q3 (cat "\"" pfx (bytes-byte 195) (bytes-byte 169) sfx "\""))
+           (l1 (cat "`\"" pfx "\\`" sfx "\"`"))
+           (l2 (cat "`\"" pfx (bytes-byte 127) sfx "\"`"))
+           (l3 (cat "`" pfx "\\`" sfx "`"))
+           (ok1 (match (ps/jm-parse q1 256 32 nil) ((res/Ok (ps/JmField s)) (equal s (cat pfx "\"" sfx))) (_ nil)))
+           (ok2 (match (ps/jm-parse q2 256 32 nil) ((res/Ok (ps/JmField s)) (equal s (cat pfx (bytes-byte 127) sfx))) (_ nil)))
+           (ok3 (match (ps/jm-parse q3 256 32 nil)
+                  ((res/Ok (ps/JmField s)) (equal s (cat pfx (bytes-byte 195) (bytes-byte 169) sfx))) (_ nil)))
+           (ok4 (match (ps/jm-parse l1 256 32 nil) ((res/Ok (ps/JmLit (jp/JStr s))) (equal s (cat pfx "`" sfx))) (_ nil)))
+           (ok5 (match (ps/jm-parse l2 256 32 nil)
+                  ((res/Ok (ps/JmLit (jp/JStr s))) (equal s (cat pfx (bytes-byte 127) sfx))) (_ nil)))
+           (ok6 (match (ps/jm-parse l3 256 32 nil) ((res/Ok (ps/JmLit (jp/JStr s))) (equal s (cat pfx "`" sfx))) (_ nil))))
+      (if (and ok1 ok2 ok3 ok4 ok5 ok6)
+        (check-q-lit-swar (fx+ lane 1) (fx+ cases 6))
+        (error (cat "q-lit-swar mismatch lane=" (str lane)))))))
+
+;; Entrypoint executing all Wave-8O SWAR, carry-trap, window, page, O(1)-stack, numeric, and golden-digest checks.
+(def main () -> str
+  (let* ((c1 (check-id-swar-lanes 0 0 0))
+         (c2 (check-id-carry-pairs (vec 0 47 57 95 122 127 128 255) 0 0 0 c1))
+         (c3 (check-raw-swar-lanes 0 0 c2))
+         (c3b (check-q-lit-swar 0 c3))
+         (c4 (check-o1-and-window-edges c3b)))
+    (bind ((dg str) (total i64)) (compute-golden-digest c4)
+      (let ((_ (assert-eq (fx= total 21813) (cat "expected exact 21813 cases, got " (str total))))
+            (_2 (assert-eq (equal dg "7beb991d8f2bbcab0fed778adbc895c8244a9b6d68e384783074b947a00c0142")
+                           (cat "golden digest mismatch (" (str total) " cases): got " dg))))
+        (cat "ALL_TESTS_PASSED (" (str total) " cases, sha256 " dg ")")))))

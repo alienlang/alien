@@ -5190,6 +5190,10 @@
       "tests/stdlib/formats/jsonschema_w8f_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-a64 "jsonschema_w8f" "tests/stdlib/formats/jsonschema_w8f_test.aln")
     (rat run-pure-wasm32-compact "jsonschema_w8f" "tests/stdlib/formats/jsonschema_w8f_test.aln")
+    (ra run-modes "jmespath_parse_w8o Wave-8O SWAR/paged-lexer/register-Pratt parity --strict-types --caps none"
+      "tests/stdlib/formats/jmespath_parse_w8o_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "jmespath_parse_w8o" "tests/stdlib/formats/jmespath_parse_w8o_test.aln")
+    (rat run-pure-wasm32-compact "jmespath_parse_w8o" "tests/stdlib/formats/jmespath_parse_w8o_test.aln")
     (ra run-modes "jsonschema_regress review regressions C1 H1-H4 M1-M4 L1 L2 --strict-types --caps none"
       "tests/stdlib/formats/jsonschema_regress_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-a64 "jsonschema_regress" "tests/stdlib/formats/jsonschema_regress_test.aln")
