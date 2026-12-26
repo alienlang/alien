@@ -1,0 +1,2199 @@
+;;; bench/ml/diffusion/bench_h100_synthetic_core.aln -- Capability-free core for the synthetic H100/A100
+;;; AlienDiffusion vs PyTorch A-B-B-A benchmark.
+;;;
+;;; Provides:
+;;;   - Exact BF16 safetensors specs and compact JSON headers matching DiT-XL/2-256 and FLUX.1-lite-8B,
+;;;     plus F32/I32 conditioning headers and deterministic finite BF16/F32/I32 payload generators.
+;;;   - Workload catalog and strict CLI parsing (validating --out-json and all arguments BEFORE honoring --help).
+;;;   - Cumulative-work-bounded linear-time introselect/BFPRT median (4*n visit cutoff), exact CPython MT19937
+;;;     block-stratified bootstrap_ci95_ratio, validate_samples, Alien CLI and PyTorch worker parsers.
+;;;   - Exact IEEE-754 binary64 ties-to-even rounding with dynamic BigInt pow10 and shallow-compact JSON rendering.
+;;;   - Strict full-row /proc/self/limits, single-pass /proc/self/fdinfo/<fd>, and /proc/<pid>/stat parsers.
+;;;
+;;; Compiles cleanly with:
+;;;   build/alien --lib-dir lib --lib-dir bench/ml/diffusion --caps none --strict-types -O2 --verify-ir --lib \
+;;;     --file bench/ml/diffusion/bench_h100_synthetic_core.aln --out-obj <out.o>
+
+(module bench_h100_synthetic_core
+  (export StrList F64List
+          Bf16Spec make-bf16spec bf16spec-name bf16spec-shape
+          ZigTable make-zig-table zigtable-ki zigtable-wi zigtable-fi
+          Workload make-workload workload-id workload-arch workload-height workload-width
+          workload-batch workload-steps workload-scheduler workload-iters workload-warmup
+          Config make-config config-alien-bin config-out-json config-workloads
+          config-worker-py config-worker-py-explicit? config-python-bin config-checkpoint-mode
+          Cli Help Bad Run
+          DeviceInfo make-deviceinfo deviceinfo-device-arch deviceinfo-cuda deviceinfo-torch
+          AlienBlock make-alienblock alienblock-samples alienblock-nodes alienblock-peak-gib
+          WorkloadRow make-workloadrow workloadrow-id workloadrow-json workloadrow-result-line
+          workloadrow-observed-eager workloadrow-observed-compile
+          FsizeLimit FsizeUnlimited FsizeFinite FsizeInvalid
+          FdInfo make-fdinfo fdinfo-pos fdinfo-flags fdinfo-append?
+          ProcStat make-procstat procstat-state procstat-ppid procstat-pgrp procstat-sid procstat-starttime
+          ProcNode make-procnode procnode-pid procnode-ppid procnode-pgrp procnode-sid procnode-starttime
+          vae-specs dit-specs flux-specs tiny-specs model-xf-specs model-vae-specs
+          dit-transformer-config-json dit-vae-config-json dit-scheduler-config-json
+          flux-transformer-config-json flux-vae-config-json flux-scheduler-config-json
+          bf16-safetensors-header cond-dit-header cond-flux-header u64-le-bytes
+          pure-exp pure-log to-f32-bits f32-bits->bf16-u16
+          pcg-init-state gen-bf16-tile-zig gen-bf16-tile gen-f32-chunk-state gen-f32-stream gen-i32-repeat
+          all-workloads workload-by-id
+          utf8-valid? has-ctrl-byte? validate-out-json-path
+          split-clean-segs segs-has-dotdot? path-basename path-dirname
+          parse-args usage-text help-text
+          alien-block-argv pytorch-worker-argv device-info-argv
+          validate-samples parse-alien-output parse-pytorch-samples parse-device-info
+          introselect-vec median-f64-vec median-f64-list musser-killer-vec
+          mt19937-first-n bootstrap-ci95-ratio
+          pow10-big round-scaled-int format-rounded-f64 round-f64-ties-even
+          build-workload-row format-result-line render-results-json format-ok-line
+          parse-fsize-limit limit-admits? limit-unlimited?
+          parse-fdinfo fd-limit-admits?
+          parse-proc-stat retire-gone-roots proc-family parse-pos-i64 parse-nonneg-int
+          trim excerpt)
+
+  (import result :as res)
+  (import sjson :as j)
+
+  (type StrList (list str))
+  (type F64List (list f64))
+  (type I64List (list i64))
+
+  ;; Narrow a fixnum-range u64 (< 2^60) to i64 without heap boxing.
+  (defmacro u64->fx (v) `(let ((x# ,v)) (if (fixnump x#) x# 0)))
+
+  ;; True iff x is a finite IEEE-754 binary64 value (neither Inf nor NaN).
+  (defmacro f64-finite? (x) `(u64< (u64-and (f64->bits ,x) 9223372036854775807) 9218868437227405312))
+
+  ;; ---- Text Utilities ----
+
+  ;; True for ASCII whitespace (space, HT, LF, VT, FF, CR).
+  (def- blank-p ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Slice text[lo..hi) with leading and trailing ASCII whitespace removed.
+  (def- trim-range ((text str) (lo i64) (hi i64)) -> str
+    (cond
+      ((fx>= lo hi) "")
+      ((blank-p (byte text lo)) (trim-range text (fx+ lo 1) hi))
+      ((blank-p (byte text (fx- hi 1))) (trim-range text lo (fx- hi 1)))
+      (t (sub text lo hi))))
+
+  ;; Return text with leading and trailing ASCII whitespace stripped.
+  (def trim ((text str)) -> str
+    (trim-range text 0 (len text)))
+
+  ;; Sanitize text[i..) into printable ASCII inside strbuf out.
+  (def- printable-loop ((text str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len text))
+      (strbuf-to-str out)
+      (let ((b (byte text i)))
+        (printable-loop text (fx+ i 1)
+          (strbuf-push-byte! out (cond ((blank-p b) 32) ((and (fx> b 32) (fx< b 127)) b) (t 63)))))))
+
+  ;; Return at most the last 1000 printable ASCII bytes of trimmed text for diagnostics.
+  (def excerpt ((text str)) -> str
+    (let ((tail (trim text)))
+      (printable-loop tail (if (fx> (len tail) 1000) (fx- (len tail) 1000) 0) (strbuf-new 1000))))
+
+  ;; True when every byte of text[i..end) is an ASCII decimal digit '0'..'9'.
+  (def- all-digits-range? ((text str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte text i)))
+        (and (fx>= b 48) (fx<= b 57) (all-digits-range? text (fx+ i 1) end)))))
+
+  ;; Parse 1..20 ASCII digits into an int <= hi, or nil.
+  (def- dec-int-loop ((text str) (i i64) (n i64) (acc int) (hi int)) -> (? int)
+    (if (fx>= i n)
+      (if (<= acc hi) acc nil)
+      (let ((b (byte text i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (dec-int-loop text (fx+ i 1) n (+ (* acc 10) (fx- b 48)) hi)
+          nil))))
+
+  ;; Parse a decimal integer in [lo, hi] (1..20 digits, no sign/whitespace), or nil.
+  (def- integer-in ((text str) (lo int) (hi int)) -> (? int)
+    (let ((n (len text)))
+      (if (and (fx> n 0) (fx<= n 20))
+        (let ((v (dec-int-loop text 0 n 0 hi)))
+          (if (and (not (null v)) (>= v lo)) v nil))
+        nil)))
+
+  ;; Parse a positive 32-bit decimal integer (such as a PID), or nil.
+  (def parse-pos-i64 ((text str)) -> (? i64)
+    (let ((v (integer-in text 1 2147483647)))
+      (if (and (not (null v)) (fixnump v)) v nil)))
+
+  ;; Parse a non-negative 64-bit decimal integer <= INT64_MAX, or nil.
+  (def parse-nonneg-int ((text str)) -> (? int)
+    (integer-in text 0 9223372036854775807))
+
+  ;; Erase static type at the heterogeneous sjson boundary after explicit tag checks.
+  (def- (dyn-cast a b) ((x a)) -> b
+    (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; ---- Synthetic Safetensors Specs & Config JSON ----
+
+  ;; One BF16 weight tensor specification (name and shape).
+  (struct Bf16Spec (name str) (shape I64List))
+
+  ;; Prepend a single BF16 tensor specification onto reversed accumulator acc.
+  (def- push-spec ((acc (list Bf16Spec)) (name str) (shape I64List)) -> (list Bf16Spec)
+    (cons (make-bf16spec name shape) acc))
+
+  ;; Prepend a linear layer's weight (o, i) and bias (o,) onto reversed accumulator acc.
+  (def- push-lin ((acc (list Bf16Spec)) (pfx str) (o i64) (i i64)) -> (list Bf16Spec)
+    (push-spec (push-spec acc (cat pfx ".weight") (list o i)) (cat pfx ".bias") (list o)))
+
+  ;; Prepend one VAE ResNet block's tensors onto reversed accumulator acc.
+  (def- push-vae-res ((acc (list Bf16Spec)) (pfx str) (cin i64) (cout i64)) -> (list Bf16Spec)
+    (let* ((a1 (push-spec (push-spec acc (cat pfx ".norm1.weight") (list cin)) (cat pfx ".norm1.bias") (list cin)))
+           (a2 (push-spec (push-spec a1 (cat pfx ".conv1.weight") (list cout cin 3 3)) (cat pfx ".conv1.bias") (list cout)))
+           (a3 (push-spec (push-spec a2 (cat pfx ".norm2.weight") (list cout)) (cat pfx ".norm2.bias") (list cout)))
+           (a4 (push-spec (push-spec a3 (cat pfx ".conv2.weight") (list cout cout 3 3)) (cat pfx ".conv2.bias") (list cout))))
+      (if (fx= cin cout)
+        a4
+        (push-spec (push-spec a4 (cat pfx ".conv_shortcut.weight") (list cout cin 1 1))
+                   (cat pfx ".conv_shortcut.bias") (list cout)))))
+
+  ;; Append the 3 resnets of one VAE up_block onto acc.
+  (def- push-vae-up-resnets ((acc (list Bf16Spec)) (u i64) (r i64) (prev i64) (ch i64)) -> (list Bf16Spec)
+    (if (fx>= r 3)
+      acc
+      (let ((cin (if (fx= r 0) prev ch)))
+        (push-vae-up-resnets
+          (push-vae-res acc (cat "decoder.up_blocks." (str u) ".resnets." (str r)) cin ch)
+          u (fx+ r 1) prev ch))))
+
+  ;; Append all 4 VAE up_blocks (channels 512, 512, 256, 128) onto acc.
+  (def- push-vae-up-blocks ((acc (list Bf16Spec)) (u i64) (prev i64) (chs I64List)) -> (list Bf16Spec)
+    (if (null chs)
+      acc
+      (let* ((ch (car chs))
+             (a1 (push-vae-up-resnets acc u 0 prev ch))
+             (a2 (if (fx< u 3)
+                   (push-spec (push-spec a1 (cat "decoder.up_blocks." (str u) ".upsamplers.0.conv.weight") (list ch ch 3 3))
+                              (cat "decoder.up_blocks." (str u) ".upsamplers.0.conv.bias") (list ch))
+                   a1)))
+        (push-vae-up-blocks a2 (fx+ u 1) ch (cdr chs)))))
+
+  ;; Exact BF16 tensor specification list for the synthetic VAE decoder (DiT: z_ch=4, use_pqc=t; FLUX: z_ch=16, use_pqc=nil).
+  (def vae-specs ((z-ch i64) (use-pqc bool)) -> (list Bf16Spec)
+    (let* ((a0 (if use-pqc
+                 (push-spec (push-spec nil "post_quant_conv.weight" (list z-ch z-ch 1 1))
+                            "post_quant_conv.bias" (list z-ch))
+                 nil))
+           (a1 (push-spec (push-spec a0 "decoder.conv_in.weight" (list 512 z-ch 3 3))
+                          "decoder.conv_in.bias" (list 512)))
+           (a2 (push-vae-res (push-vae-res a1 "decoder.mid_block.resnets.0" 512 512)
+                             "decoder.mid_block.resnets.1" 512 512))
+           (ap "decoder.mid_block.attentions.0.")
+           (a3 (push-spec (push-spec a2 (cat ap "group_norm.weight") (list 512)) (cat ap "group_norm.bias") (list 512)))
+           (a4 (push-lin (push-lin (push-lin (push-lin a3 (cat ap "to_q") 512 512)
+                                             (cat ap "to_k") 512 512)
+                                   (cat ap "to_v") 512 512)
+                         (cat ap "to_out.0") 512 512))
+           (a5 (push-vae-up-blocks a4 0 512 (list 512 512 256 128)))
+           (a6 (push-spec (push-spec a5 "decoder.conv_norm_out.weight" (list 128))
+                          "decoder.conv_norm_out.bias" (list 128)))
+           (a7 (push-spec (push-spec a6 "decoder.conv_out.weight" (list 3 128 3 3))
+                          "decoder.conv_out.bias" (list 3))))
+      (reverse a7)))
+
+  ;; Append DiT transformer_blocks 0..27 onto reversed accumulator acc.
+  (def- push-dit-blocks ((acc (list Bf16Spec)) (l i64)) -> (list Bf16Spec)
+    (if (fx>= l 28)
+      acc
+      (let* ((d 1152)
+             (p (cat "transformer_blocks." (str l) "."))
+             (a1 (push-lin acc (cat p "norm1.emb.timestep_embedder.linear_1") d 256))
+             (a2 (push-lin a1 (cat p "norm1.emb.timestep_embedder.linear_2") d d))
+             (a3 (push-spec a2 (cat p "norm1.emb.class_embedder.embedding_table.weight") (list 1001 d)))
+             (a4 (push-lin a3 (cat p "norm1.linear") (fx* 6 d) d))
+             (a5 (push-lin (push-lin (push-lin (push-lin a4 (cat p "attn1.to_q") d d)
+                                               (cat p "attn1.to_k") d d)
+                                     (cat p "attn1.to_v") d d)
+                           (cat p "attn1.to_out.0") d d))
+             (a6 (push-lin (push-lin a5 (cat p "ff.net.0.proj") (fx* 4 d) d)
+                           (cat p "ff.net.2") d (fx* 4 d))))
+        (push-dit-blocks a6 (fx+ l 1)))))
+
+  ;; Exact BF16 tensor specification list for synthetic DiT-XL/2-256 (538 tensors, 1,499,652,928 bytes).
+  (def dit-specs () -> (list Bf16Spec)
+    (let* ((d 1152)
+           (a0 (push-spec (push-spec nil "pos_embed.proj.weight" (list d 4 2 2)) "pos_embed.proj.bias" (list d)))
+           (a1 (push-dit-blocks a0 0))
+           (a2 (push-lin (push-lin a1 "proj_out_1" (fx* 2 d) d) "proj_out_2" 32 d)))
+      (reverse a2)))
+
+  ;; Append FLUX double transformer_blocks 0..7 onto reversed accumulator acc.
+  (def- push-flux-double-blocks ((acc (list Bf16Spec)) (i i64)) -> (list Bf16Spec)
+    (if (fx>= i 8)
+      acc
+      (let* ((p (cat "transformer_blocks." (str i) "."))
+             (a1 (push-lin (push-lin acc (cat p "norm1.linear") 18432 3072) (cat p "norm1_context.linear") 18432 3072))
+             (a2 (push-lin (push-lin (push-lin (push-lin (push-lin (push-lin a1 (cat p "attn.to_q") 3072 3072)
+                                                                   (cat p "attn.to_k") 3072 3072)
+                                                         (cat p "attn.to_v") 3072 3072)
+                                               (cat p "attn.add_q_proj") 3072 3072)
+                                     (cat p "attn.add_k_proj") 3072 3072)
+                           (cat p "attn.add_v_proj") 3072 3072))
+             (a3 (push-spec (push-spec (push-spec (push-spec a2 (cat p "attn.norm_q.weight") (list 128))
+                                                  (cat p "attn.norm_k.weight") (list 128))
+                                       (cat p "attn.norm_added_q.weight") (list 128))
+                            (cat p "attn.norm_added_k.weight") (list 128)))
+             (a4 (push-lin (push-lin a3 (cat p "attn.to_out.0") 3072 3072) (cat p "attn.to_add_out") 3072 3072))
+             (a5 (push-lin (push-lin (push-lin (push-lin a4 (cat p "ff.net.0.proj") 12288 3072)
+                                               (cat p "ff.net.2") 3072 12288)
+                                     (cat p "ff_context.net.0.proj") 12288 3072)
+                           (cat p "ff_context.net.2") 3072 12288)))
+        (push-flux-double-blocks a5 (fx+ i 1)))))
+
+  ;; Append FLUX single_transformer_blocks 0..37 onto reversed accumulator acc.
+  (def- push-flux-single-blocks ((acc (list Bf16Spec)) (i i64)) -> (list Bf16Spec)
+    (if (fx>= i 38)
+      acc
+      (let* ((p (cat "single_transformer_blocks." (str i) "."))
+             (a1 (push-lin acc (cat p "norm.linear") 9216 3072))
+             (a2 (push-lin (push-lin (push-lin a1 (cat p "attn.to_q") 3072 3072)
+                                     (cat p "attn.to_k") 3072 3072)
+                           (cat p "attn.to_v") 3072 3072))
+             (a3 (push-lin a2 (cat p "proj_mlp") 12288 3072))
+             (a4 (push-spec (push-spec a3 (cat p "attn.norm_q.weight") (list 128))
+                            (cat p "attn.norm_k.weight") (list 128)))
+             (a5 (push-lin a4 (cat p "proj_out") 3072 15360)))
+        (push-flux-single-blocks a5 (fx+ i 1)))))
+
+  ;; Exact BF16 tensor specification list for synthetic FLUX.1-lite-8B (808 tensors, 16,326,528,128 bytes).
+  (def flux-specs () -> (list Bf16Spec)
+    (let* ((a0 (push-lin (push-lin nil "time_text_embed.timestep_embedder.linear_1" 3072 256)
+                         "time_text_embed.timestep_embedder.linear_2" 3072 3072))
+           (a1 (push-lin (push-lin a0 "time_text_embed.guidance_embedder.linear_1" 3072 256)
+                         "time_text_embed.guidance_embedder.linear_2" 3072 3072))
+           (a2 (push-lin (push-lin a1 "time_text_embed.text_embedder.linear_1" 3072 768)
+                         "time_text_embed.text_embedder.linear_2" 3072 3072))
+           (a3 (push-lin (push-lin a2 "x_embedder" 3072 64) "context_embedder" 3072 4096))
+           (a4 (push-flux-double-blocks a3 0))
+           (a5 (push-flux-single-blocks a4 0))
+           (a6 (push-lin (push-lin a5 "norm_out.linear" 6144 3072) "proj_out" 64 3072)))
+      (reverse a6)))
+
+  ;; Small multi-MiB BF16 spec list used only under --checkpoint-mode tiny to exercise multi-tile streaming in tests.
+  (def tiny-specs ((prefix str) (n-elems i64)) -> (list Bf16Spec)
+    (list (make-bf16spec (cat prefix ".weight") (list n-elems))
+          (make-bf16spec (cat prefix ".bias") (list 256))))
+
+  ;; Select transformer BF16 specs for arch ("dit" or "flux") and checkpoint mode (tiny? vs full).
+  (def model-xf-specs ((arch str) (tiny? bool)) -> (list Bf16Spec)
+    (cond
+      ((equal arch "dit")
+       (if tiny? (tiny-specs "dit_xf" 1310720) (dit-specs)))
+      (tiny? (tiny-specs "flux_xf" 1310720))
+      (t (flux-specs))))
+
+  ;; Select VAE BF16 specs for arch ("dit" or "flux") and checkpoint mode (tiny? vs full).
+  (def model-vae-specs ((arch str) (tiny? bool)) -> (list Bf16Spec)
+    (cond
+      ((equal arch "dit")
+       (if tiny? (tiny-specs "dit_vae" 786432) (vae-specs 4 t)))
+      (tiny? (tiny-specs "flux_vae" 786432))
+      (t (vae-specs 16 nil))))
+
+  ;; Exact DiT transformer/config.json payload.
+  (def dit-transformer-config-json () -> str
+    "{\"in_channels\": 4, \"out_channels\": 8, \"patch_size\": 2, \"sample_size\": 32, \"num_attention_heads\": 16, \"attention_head_dim\": 72, \"num_layers\": 28, \"num_embeds_ada_norm\": 1000, \"norm_eps\": 1e-05}")
+
+  ;; Exact DiT vae/config.json payload.
+  (def dit-vae-config-json () -> str
+    "{\"in_channels\": 3, \"out_channels\": 3, \"latent_channels\": 4, \"block_out_channels\": [128, 256, 512, 512], \"layers_per_block\": 2, \"norm_num_groups\": 32, \"use_post_quant_conv\": true, \"scaling_factor\": 0.18215, \"shift_factor\": 0.0}")
+
+  ;; Exact DiT scheduler/scheduler_config.json payload.
+  (def dit-scheduler-config-json () -> str
+    "{\"num_train_timesteps\": 1000}")
+
+  ;; Exact FLUX transformer/config.json payload.
+  (def flux-transformer-config-json () -> str
+    "{\"num_layers\": 8, \"num_single_layers\": 38, \"num_attention_heads\": 24, \"attention_head_dim\": 128, \"in_channels\": 64, \"joint_attention_dim\": 4096, \"pooled_projection_dim\": 768, \"patch_size\": 1, \"guidance_embeds\": true, \"axes_dims_rope\": [16, 56, 56]}")
+
+  ;; Exact FLUX vae/config.json payload.
+  (def flux-vae-config-json () -> str
+    "{\"latent_channels\": 16, \"layers_per_block\": 2, \"norm_num_groups\": 32, \"block_out_channels\": [128, 256, 512, 512], \"use_post_quant_conv\": false, \"scaling_factor\": 0.3611, \"shift_factor\": 0.1159}")
+
+  ;; Exact FLUX scheduler/scheduler_config.json payload.
+  (def flux-scheduler-config-json () -> str
+    "{\"use_dynamic_shifting\": true, \"base_image_seq_len\": 256, \"max_image_seq_len\": 4096, \"num_train_timesteps\": 1000, \"base_shift\": 0.5, \"max_shift\": 1.15, \"shift\": 1.0}")
+
+  ;; Product of integer dimensions as exact int (avoids overflow across large shapes).
+  (def- shape-elems ((dims I64List) (acc int)) -> int
+    (if (null dims) acc (shape-elems (cdr dims) (* acc (car dims)))))
+
+  ;; Format shape list as compact JSON integer array "[d0,d1,...]".
+  (def- format-shape ((dims I64List) (acc StrList)) -> str
+    (if (null dims)
+      (cat "[" (string-join (reverse acc) ",") "]")
+      (format-shape (cdr dims) (cons (str (car dims)) acc))))
+
+  ;; Append compact BF16 header entries into !strbuf and track contiguous byte offset.
+  (def- bf16-header-loop ((specs (list Bf16Spec)) (off int) (first bool) (sb !strbuf)) -> (pair str int)
+    (if (null specs)
+      (cons (strbuf-to-str (strbuf-push-byte! sb 125)) off)
+      (let* ((sp (car specs))
+             (nb (* (shape-elems (bf16spec-shape sp) 1) 2))
+             (end (+ off nb))
+             ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1
+                              (cat (j/encode (bf16spec-name sp)) ":{\"dtype\":\"BF16\",\"shape\":"
+                                   (format-shape (bf16spec-shape sp) nil) ",\"data_offsets\":["
+                                   (str off) "," (str end) "]}"))))
+        (bf16-header-loop (cdr specs) end nil sb2))))
+
+  ;; Build exact compact BF16 safetensors JSON header and total data bytes for specs.
+  (def bf16-safetensors-header ((specs (list Bf16Spec))) -> (pair str int)
+    (bf16-header-loop specs 0 t (strbuf-push-byte! (strbuf-new 16384) 123)))
+
+  ;; Build exact compact safetensors JSON header and total data bytes for DiT conditioning (z0 F32 + class_ids I32).
+  (def cond-dit-header ((batch i64)) -> (pair str int)
+    (let* ((zb (* (* (* batch 4) (* 32 32)) 4))
+           (cb (* batch 4))
+           (tot (+ zb cb))
+           (hdr (cat "{\"z0\":{\"dtype\":\"F32\",\"shape\":[" (str batch) ",4,32,32],\"data_offsets\":[0," (str zb)
+                     "]},\"class_ids\":{\"dtype\":\"I32\",\"shape\":[" (str batch) "],\"data_offsets\":["
+                     (str zb) "," (str tot) "]}}")))
+      (cons hdr tot)))
+
+  ;; Build exact compact safetensors JSON header and total data bytes for FLUX conditioning (z0, prompt_embeds, pooled).
+  (def cond-flux-header ((h i64) (w i64)) -> (pair str int)
+    (let* ((lh (fx/ h 8))
+           (lw (fx/ w 8))
+           (zb (* (* (* 16 lh) lw) 4))
+           (peb (* (* 512 4096) 4))
+           (pob (* 768 4))
+           (e1 (+ zb peb))
+           (tot (+ e1 pob))
+           (hdr (cat "{\"z0\":{\"dtype\":\"F32\",\"shape\":[1,16," (str lh) "," (str lw) "],\"data_offsets\":[0," (str zb)
+                     "]},\"prompt_embeds\":{\"dtype\":\"F32\",\"shape\":[1,512,4096],\"data_offsets\":["
+                     (str zb) "," (str e1) "]},\"pooled_prompt_embeds\":{\"dtype\":\"F32\",\"shape\":[1,768],\"data_offsets\":["
+                     (str e1) "," (str tot) "]}}")))
+      (cons hdr tot)))
+
+  ;; Encode an unsigned 64-bit integer as 8 little-endian bytes (<Q safetensors header length prefix).
+  (def u64-le-bytes ((n int)) -> str
+    (let* (((v !u8-vec) (u8-vec-make 8 0))
+           ((v1 !u8-vec) (u8-vec-set-u64 v 0 n)))
+      (bytes-from-tvec v1 0 8)))
+
+  ;; ---- Exact NumPy SeedSequence + PCG64 + Ziggurat Standard Normal Generators ----
+
+  ;; Precomputed 256-entry NumPy Ziggurat tables (r = 3.6541528853610088, 52-bit rabs).
+  (struct ZigTable (ki i64-vec) (wi f64-vec) (fi f64-vec))
+
+  ;; Narrow exact int from f64->int to fixnum i64.
+  (def- int->fx ((v int)) -> i64
+    (if (fixnump v) v 0))
+
+  ;; Pure IEEE-754 binary64 exp(x) (< 1.5 ULP across all finite x <= 0; zero external math libs).
+  (def pure-exp ((x f64)) -> f64
+    (if (f64< x -745.0)
+      0.0
+      (let* ((kf (f64-floor (f64+ (f64* x 1.4426950408889634) 0.5)))
+             (k (int->fx (f64->int kf)))
+             (r (f64- (f64- x (f64* kf 0.6931471803691238)) (f64* kf 1.9082149292705877e-10)))
+             (p0 (f64+ (f64/ 1.0 6227020800.0) (f64* r (f64/ 1.0 87178291200.0))))
+             (p1 (f64+ (f64/ 1.0 479001600.0) (f64* r p0)))
+             (p2 (f64+ (f64/ 1.0 39916800.0) (f64* r p1)))
+             (p3 (f64+ (f64/ 1.0 3628800.0) (f64* r p2)))
+             (p4 (f64+ (f64/ 1.0 362880.0) (f64* r p3)))
+             (p5 (f64+ (f64/ 1.0 40320.0) (f64* r p4)))
+             (p6 (f64+ (f64/ 1.0 5040.0) (f64* r p5)))
+             (p7 (f64+ (f64/ 1.0 720.0) (f64* r p6)))
+             (p8 (f64+ (f64/ 1.0 120.0) (f64* r p7)))
+             (p9 (f64+ (f64/ 1.0 24.0) (f64* r p8)))
+             (p10 (f64+ (f64/ 1.0 6.0) (f64* r p9)))
+             (p11 (f64+ 0.5 (f64* r p10)))
+             (p12 (f64+ 1.0 (f64* r p11)))
+             (p (f64+ 1.0 (f64* r p12))))
+        (if (fx>= k -1022)
+          (f64* p (bits->f64 (u64-shl (fx+ k 1023) 52)))
+          (f64* (f64* p (bits->f64 (u64-shl (fx+ k 1535) 52)))
+                (bits->f64 (u64-shl 511 52)))))))
+
+  ;; Pure IEEE-754 binary64 natural logarithm ln(x) for x > 0 (< 2.5 ULP; zero external math libs).
+  (def pure-log ((x f64)) -> f64
+    (let* ((b0 (f64->bits x))
+           (e0 (fx- (u64->fx (u64-and (u64-shr b0 52) 2047)) 1023))
+           (b (if (fx= e0 -1023) (f64->bits (f64* x 18014398509481984.0)) b0))
+           (e (if (fx= e0 -1023) (fx- (fx- (u64->fx (u64-and (u64-shr b 52) 2047)) 1023) 54) e0))
+           (frac (u64->fx (u64-and b 4503599627370495)))
+           (m0 (bits->f64 (u64-or 4607182418800017408 frac)))
+           (big? (not (f64< m0 1.4142135623730951)))
+           (m (if big? (f64* m0 0.5) m0))
+           (ef (f64 (if big? (fx+ e 1) e)))
+           (s (f64/ (f64- m 1.0) (f64+ m 1.0)))
+           (s2 (f64* s s))
+           (p0 (f64+ (f64/ 1.0 17.0) (f64* s2 (f64/ 1.0 19.0))))
+           (p1 (f64+ (f64/ 1.0 15.0) (f64* s2 p0)))
+           (p2 (f64+ (f64/ 1.0 13.0) (f64* s2 p1)))
+           (p3 (f64+ (f64/ 1.0 11.0) (f64* s2 p2)))
+           (p4 (f64+ (f64/ 1.0 9.0) (f64* s2 p3)))
+           (p5 (f64+ (f64/ 1.0 7.0) (f64* s2 p4)))
+           (p6 (f64+ (f64/ 1.0 5.0) (f64* s2 p5)))
+           (p7 (f64+ (f64/ 1.0 3.0) (f64* s2 p6)))
+           (p (f64+ 1.0 (f64* s2 p7)))
+           (ln-m (f64* 2.0 (f64* s p))))
+      (f64+ (f64* ef 0.6931471803691238) (f64+ ln-m (f64* ef 1.9082149292705877e-10)))))
+
+  ;; Build NumPy's 256-entry Ziggurat x-coordinates xr[1..255] backwards from xr[255] = 3.6541528853610088.
+  (def- zig-fill-xr! ((xr !f64-vec) (i i64) (v f64)) -> !f64-vec
+    (if (fx<= i 0)
+      xr
+      (let* ((xn (f64-vec-ref xr (fx+ i 1)))
+             (val (f64sqrt (f64* -2.0 (pure-log (f64+ (f64/ v xn) (pure-exp (f64* -0.5 (f64* xn xn)))))))))
+        (zig-fill-xr! (f64-vec-set xr i val) (fx- i 1) v))))
+
+  ;; Fill Ziggurat fi[1..255] = exp(-0.5 * xr[i]^2).
+  (def- zig-fill-fi! ((xr f64-vec) (fi !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i 256)
+      fi
+      (let ((xi (f64-vec-ref xr i)))
+        (zig-fill-fi! xr (f64-vec-set fi i (pure-exp (f64* -0.5 (f64* xi xi)))) (fx+ i 1)))))
+
+  ;; Fill Ziggurat ki[1..255] = floor((xr[i-1]/xr[i]) * 2^52) and wi[1..255] = xr[i] / 2^52.
+  (def- zig-fill-ki! ((xr f64-vec) (ki !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i 256)
+      ki
+      (let ((kval (int->fx (f64->int (f64-floor (f64* (f64/ (f64-vec-ref xr (fx- i 1)) (f64-vec-ref xr i)) 4503599627370496.0))))))
+        (zig-fill-ki! xr (i64-vec-set ki i kval) (fx+ i 1)))))
+
+  (def- zig-fill-wi! ((xr f64-vec) (wi !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i 256)
+      wi
+      (zig-fill-wi! xr (f64-vec-set wi i (f64/ (f64-vec-ref xr i) 4503599627370496.0)) (fx+ i 1))))
+
+  ;; Construct NumPy's exact 256-entry Ziggurat tables for standard_normal.
+  (def make-zig-table () -> ZigTable
+    (let* ((r 3.6541528853610088)
+           (v 0.004928673233974658)
+           (scale 4503599627370496.0)
+           ((xr0 !f64-vec) (f64-vec-set (f64-vec-make 256 0.0) 255 r))
+           (xr (zig-fill-xr! xr0 254 v))
+           ((fi0 !f64-vec) (f64-vec-set (f64-vec-make 256 0.0) 0 1.0))
+           (fi (zig-fill-fi! xr fi0 1))
+           (f255 (f64-vec-ref fi 255))
+           (k0 (int->fx (f64->int (f64-floor (f64* (f64/ (f64* r f255) v) scale)))))
+           (w0 (f64/ (f64/ v f255) scale))
+           ((ki0 !i64-vec) (i64-vec-set (i64-vec-make 256 0) 0 k0))
+           (ki (zig-fill-ki! xr ki0 1))
+           ((wi0 !f64-vec) (f64-vec-set (f64-vec-make 256 0.0) 0 w0))
+           (wi (zig-fill-wi! xr wi0 1)))
+      (make-zigtable ki wi fi)))
+
+  ;; Unsigned 32-bit multiply mod 2^32 (used only during one-time SeedSequence setup).
+  (def- u32-mul ((a i64) (b i64)) -> i64
+    (u64->fx (u64-and (u64* a b) 4294967295)))
+
+  ;; NumPy SeedSequence hashmix step: returns (cons mixed-val next-hash-const).
+  (def- ss-hashmix ((val i64) (hc i64) (mult i64)) -> (pair i64 i64)
+    (let* ((v1 (fxxor val hc))
+           (hc1 (u32-mul hc mult))
+           (v2 (u32-mul v1 hc1)))
+      (cons (fxxor v2 (fxshr v2 16)) hc1)))
+
+  ;; NumPy SeedSequence mix(x, y).
+  (def- ss-mix ((x i64) (y i64)) -> i64
+    (let* ((lhs (u32-mul 3389127133 x))
+           (rhs (u32-mul 1232336661 y))
+           (d (u64->fx (u64-and (u64- lhs rhs) 4294967295))))
+      (fxxor d (fxshr d 16))))
+
+  ;; Inner loop of SeedSequence pool mixing over i_dst in 0..3 (hash_const carried in pool[4]).
+  (def- ss-mix-dst! ((pool !i64-vec) (src i64) (dst i64)) -> !i64-vec
+    (cond
+      ((fx>= dst 4) pool)
+      ((fx= src dst) (ss-mix-dst! pool src (fx+ dst 1)))
+      (t
+       (let* ((hm (ss-hashmix (i64-vec-ref pool src) (i64-vec-ref pool 4) 2468251765))
+              (nv (ss-mix (i64-vec-ref pool dst) (car hm))))
+         (ss-mix-dst! (i64-vec-set (i64-vec-set pool dst nv) 4 (cdr hm)) src (fx+ dst 1))))))
+
+  ;; Outer loop of SeedSequence pool mixing over i_src in 0..3.
+  (def- ss-mix-src! ((pool !i64-vec) (src i64)) -> !i64-vec
+    (if (fx>= src 4)
+      pool
+      (ss-mix-src! (ss-mix-dst! pool src 0) (fx+ src 1))))
+
+  ;; Generate 8 uint32 words from mixed 4-word pool into out[0..7].
+  (def- ss-gen-w32! ((pool i64-vec) (out !i64-vec) (hc i64) (i i64)) -> !i64-vec
+    (if (fx>= i 8)
+      out
+      (let ((hm (ss-hashmix (i64-vec-ref pool (fxand i 3)) hc 1492356589)))
+        (ss-gen-w32! pool (i64-vec-set out i (car hm)) (cdr hm) (fx+ i 1)))))
+
+  ;; Compute NumPy SeedSequence(seed).generate_state(4, dtype=np.uint64) as 8 little-endian uint32 words.
+  (def- seed-seq-w32 ((seed i64)) -> i64-vec
+    (let* ((e0 (fxand seed 4294967295))
+           (e1 (fxand (fxshr seed 32) 4294967295))
+           (h0 (ss-hashmix e0 1135663077 2468251765))
+           (h1 (ss-hashmix e1 (cdr h0) 2468251765))
+           (h2 (ss-hashmix 0 (cdr h1) 2468251765))
+           (h3 (ss-hashmix 0 (cdr h2) 2468251765))
+           ((p0 !i64-vec) (i64-vec-make 5 0))
+           ((p1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set p0 0 (car h0))
+                                                                              1 (car h1))
+                                                                 2 (car h2))
+                                                   3 (car h3))
+                                      4 (cdr h3)))
+           (pool (ss-mix-src! p1 0)))
+      (ss-gen-w32! pool (i64-vec-make 8 0) 2337405405 0)))
+
+  ;; Pack four 32-bit words (w0=bits 0..31, w1=32..63, w2=64..95, w3=96..127) into 5x26-bit limbs at st[base..base+4].
+  (def- pack-u128-limbs! ((st !i64-vec) (base i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !i64-vec
+    (let* ((l0 (fxand w0 67108863))
+           (l1 (fxand (fxor (fxshr w0 26) (fxshl (fxand w1 1048575) 6)) 67108863))
+           (l2 (fxand (fxor (fxshr w1 20) (fxshl (fxand w2 16383) 12)) 67108863))
+           (l3 (fxand (fxor (fxshr w2 14) (fxshl (fxand w3 255) 18)) 67108863))
+           (l4 (fxand (fxshr w3 8) 16777215))
+           ((s1 !i64-vec) (i64-vec-set st base l0))
+           ((s2 !i64-vec) (i64-vec-set s1 (fx+ base 1) l1))
+           ((s3 !i64-vec) (i64-vec-set s2 (fx+ base 2) l2))
+           ((s4 !i64-vec) (i64-vec-set s3 (fx+ base 3) l3)))
+      (i64-vec-set s4 (fx+ base 4) l4)))
+
+  ;; Advance 128-bit PCG64 state in st[0..4] by state = state * MULT + inc (inc in st[5..9]), pure unboxed 5x26-bit limbs.
+  ;; MULT = 0x2360ed051fc65da44385df649fccf645 = [63764037, 24631591, 31081528, 1343257, 2318573].
+  (def- pcg-step! ((st !i64-vec)) -> !i64-vec
+    (let* ((s0 (i64-vec-ref st 0)) (s1 (i64-vec-ref st 1)) (s2 (i64-vec-ref st 2))
+           (s3 (i64-vec-ref st 3)) (s4 (i64-vec-ref st 4))
+           (t0 (fx+ (fx* s0 63764037) (i64-vec-ref st 5)))
+           (n0 (fxand t0 67108863))
+           (t1 (fx+ (fx+ (fx* s0 24631591) (fx* s1 63764037)) (fx+ (i64-vec-ref st 6) (fxshr t0 26))))
+           (n1 (fxand t1 67108863))
+           (t2 (fx+ (fx+ (fx+ (fx* s0 31081528) (fx* s1 24631591)) (fx* s2 63764037))
+                    (fx+ (i64-vec-ref st 7) (fxshr t1 26))))
+           (n2 (fxand t2 67108863))
+           (t3 (fx+ (fx+ (fx+ (fx* s0 1343257) (fx* s1 31081528)) (fx+ (fx* s2 24631591) (fx* s3 63764037)))
+                    (fx+ (i64-vec-ref st 8) (fxshr t2 26))))
+           (n3 (fxand t3 67108863))
+           (t4 (fx+ (fx+ (fx+ (fx* s0 2318573) (fx* s1 1343257))
+                         (fx+ (fx* s2 31081528) (fx+ (fx* s3 24631591) (fx* s4 63764037))))
+                    (fx+ (i64-vec-ref st 9) (fxshr t3 26))))
+           (n4 (fxand t4 16777215))
+           ((v1 !i64-vec) (i64-vec-set st 0 n0))
+           ((v2 !i64-vec) (i64-vec-set v1 1 n1))
+           ((v3 !i64-vec) (i64-vec-set v2 2 n2))
+           ((v4 !i64-vec) (i64-vec-set v3 3 n3)))
+      (i64-vec-set v4 4 n4)))
+
+  ;; Step PCG64 and compute XSL-RR-128/64 output into st[10] (hi32) and st[11] (lo32) with zero BigInt boxing.
+  (def- pcg-next! ((st !i64-vec)) -> !i64-vec
+    (let* (((s1 !i64-vec) (pcg-step! st))
+           (n0 (i64-vec-ref s1 0)) (n1 (i64-vec-ref s1 1)) (n2 (i64-vec-ref s1 2))
+           (n3 (i64-vec-ref s1 3)) (n4 (i64-vec-ref s1 4))
+           (lo-lo (fxand (fxor n0 (fxshl (fxand n1 63) 26)) 4294967295))
+           (lo-hi (fxand (fxor (fxshr n1 6) (fxshl (fxand n2 4095) 20)) 4294967295))
+           (hi-lo (fxand (fxor (fxshr n2 12) (fxshl (fxand n3 262143) 14)) 4294967295))
+           (hi-hi (fxand (fxor (fxshr n3 18) (fxshl (fxand n4 16777215) 8)) 4294967295))
+           (xlo (fxxor lo-lo hi-lo))
+           (xhi (fxxor lo-hi hi-hi))
+           (rot (fxshr n4 18)))
+      (cond
+        ((fx= rot 0) (i64-vec-set (i64-vec-set s1 10 xhi) 11 xlo))
+        ((fx= rot 32) (i64-vec-set (i64-vec-set s1 10 xlo) 11 xhi))
+        ((fx< rot 32)
+         (let* ((inv (fx- 32 rot))
+                (msk (fx- (fxshl 1 rot) 1))
+                (rlo (fxor (fxshr xlo rot) (fxshl (fxand xhi msk) inv)))
+                (rhi (fxor (fxshr xhi rot) (fxshl (fxand xlo msk) inv))))
+           (i64-vec-set (i64-vec-set s1 10 rhi) 11 rlo)))
+        (t
+         (let* ((r (fx- rot 32))
+                (inv (fx- 32 r))
+                (msk (fx- (fxshl 1 r) 1))
+                (rlo (fxor (fxshr xhi r) (fxshl (fxand xlo msk) inv)))
+                (rhi (fxor (fxshr xlo r) (fxshl (fxand xhi msk) inv))))
+           (i64-vec-set (i64-vec-set s1 10 rhi) 11 rlo))))))
+
+  ;; Initialize 10-slot immutable PCG64 state (limbs s0..s4, c0..c4) matching np.random.default_rng(seed).
+  (def pcg-init-state ((seed i64)) -> i64-vec
+    (let* ((w (seed-seq-w32 seed))
+           ;; init_state = (s64[0] << 64) | s64[1] -> low64=(w2,w3), high64=(w0,w1)
+           ;; init_seq   = (s64[2] << 64) | s64[3] -> low64=(w6,w7), high64=(w4,w5)
+           ;; inc = ((init_seq << 1) | 1) mod 2^128
+           (w4 (i64-vec-ref w 4)) (w5 (i64-vec-ref w 5)) (w6 (i64-vec-ref w 6)) (w7 (i64-vec-ref w 7))
+           (iw0 (fxor (fxshl (fxand w6 2147483647) 1) 1))
+           (iw1 (fxor (fxshl (fxand w7 2147483647) 1) (fxshr w6 31)))
+           (iw2 (fxor (fxshl (fxand w4 2147483647) 1) (fxshr w7 31)))
+           (iw3 (fxor (fxshl (fxand w5 2147483647) 1) (fxshr w4 31)))
+           ((st0 !i64-vec) (pack-u128-limbs! (i64-vec-make 12 0) 5 iw0 iw1 iw2 iw3))
+           ((st1 !i64-vec) (pcg-step! st0))
+           ;; Pack init_state into temporary 5-limb vector and add into st1[0..4]
+           (il (pack-u128-limbs! (i64-vec-make 5 0) 0 (i64-vec-ref w 2) (i64-vec-ref w 3) (i64-vec-ref w 0) (i64-vec-ref w 1)))
+           (a0 (fx+ (i64-vec-ref st1 0) (i64-vec-ref il 0)))
+           (a1 (fx+ (fx+ (i64-vec-ref st1 1) (i64-vec-ref il 1)) (fxshr a0 26)))
+           (a2 (fx+ (fx+ (i64-vec-ref st1 2) (i64-vec-ref il 2)) (fxshr a1 26)))
+           (a3 (fx+ (fx+ (i64-vec-ref st1 3) (i64-vec-ref il 3)) (fxshr a2 26)))
+           (a4 (fx+ (fx+ (i64-vec-ref st1 4) (i64-vec-ref il 4)) (fxshr a3 26)))
+           ((st2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st1 0 (fxand a0 67108863))
+                                                                                1 (fxand a1 67108863))
+                                                                   2 (fxand a2 67108863))
+                                                     3 (fxand a3 67108863))
+                                        4 (fxand a4 16777215)))
+           (st3 (pcg-step! st2)))
+      (i64-vec-from-list
+        (list (i64-vec-ref st3 0) (i64-vec-ref st3 1) (i64-vec-ref st3 2) (i64-vec-ref st3 3) (i64-vec-ref st3 4)
+              (i64-vec-ref st3 5) (i64-vec-ref st3 6) (i64-vec-ref st3 7) (i64-vec-ref st3 8) (i64-vec-ref st3 9)))))
+
+  ;; Copy 10-element immutable PCG64 state into a mutable 12-slot !i64-vec.
+  (def- pcg-thaw ((src i64-vec) (dst !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i 10) dst (pcg-thaw src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1))))
+
+  ;; Freeze mutable 12-slot !i64-vec back into a 10-element immutable snapshot.
+  (def- pcg-freeze ((st i64-vec)) -> i64-vec
+    (i64-vec-from-list
+      (list (i64-vec-ref st 0) (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4)
+            (i64-vec-ref st 5) (i64-vec-ref st 6) (i64-vec-ref st 7) (i64-vec-ref st 8) (i64-vec-ref st 9))))
+
+  ;; Convert PCG64 output words st[10], st[11] into NumPy's next_double = (u64 >> 11) * 2^-53 without consuming st.
+  (defmacro pcg-last-double (st)
+    `(f64* (f64 (fxor (fxshr (i64-vec-ref ,st 11) 11) (fxshl (i64-vec-ref ,st 10) 21))) 1.1102230246251565e-16))
+
+  ;; Tail rejection loop for NumPy random_standard_normal when idx == 0; stores scaled f32 bits into st[12].
+  (def- zig-tail-f32! ((st !i64-vec) (rabs i64) (scale-f32 f64)) -> !i64-vec
+    (let* (((s1 !i64-vec) (pcg-next! st))
+           (u1 (pcg-last-double s1))
+           ((s2 !i64-vec) (pcg-next! s1))
+           (u2 (pcg-last-double s2))
+           (xx (f64* -0.27366123732975828 (pure-log (f64- 1.0 u1))))
+           (yy (f64- 0.0 (pure-log (f64- 1.0 u2)))))
+      (if (f64> (f64+ yy yy) (f64* xx xx))
+        (let* ((val (f64+ 3.6541528853610088 xx))
+               (sv (if (fx= (fxand (fxshr rabs 8) 1) 1) (f64- 0.0 val) val))
+               (u32 (f64->f32-bits (f64* (f32-round sv) scale-f32))))
+          (i64-vec-set s2 12 u32))
+        (zig-tail-f32! s2 rabs scale-f32))))
+
+  ;; Draw one exact NumPy standard_normal sample, cast to f32, multiply by scale-f32, and store u32 bits in st[12].
+  (def- zig-draw-f32! ((zig ZigTable) (st !i64-vec) (scale-f32 f64)) -> !i64-vec
+    (let* (((s1 !i64-vec) (pcg-next! st))
+           (hi (i64-vec-ref s1 10))
+           (lo (i64-vec-ref s1 11))
+           (idx (fxand lo 255))
+           (sign (fxand (fxshr lo 8) 1))
+           (rabs (fxor (fxshr lo 9) (fxshl (fxand hi 536870911) 23)))
+           (x0 (f64* (f64 rabs) (f64-vec-ref (zigtable-wi zig) idx)))
+           (x (if (fx= sign 1) (f64- 0.0 x0) x0)))
+      (cond
+        ((fx< rabs (i64-vec-ref (zigtable-ki zig) idx))
+         (i64-vec-set s1 12 (f64->f32-bits (f64* (f32-round x) scale-f32))))
+        ((fx= idx 0) (zig-tail-f32! s1 rabs scale-f32))
+        (t
+         (let* (((s2 !i64-vec) (pcg-next! s1))
+                (u (pcg-last-double s2))
+                (fi (zigtable-fi zig))
+                (f-cur (f64-vec-ref fi idx))
+                (f-prev (f64-vec-ref fi (fx- idx 1))))
+           (if (f64< (f64+ (f64* (f64- f-prev f-cur) u) f-cur) (pure-exp (f64* -0.5 (f64* x x))))
+             (i64-vec-set s2 12 (f64->f32-bits (f64* (f32-round x) scale-f32)))
+             (zig-draw-f32! zig s2 scale-f32)))))))
+
+  ;; Exact IEEE-754 binary64 -> binary32 bits via hardware builtin.
+  (def to-f32-bits ((x f64)) -> i64
+    (f64->f32-bits x))
+
+  ;; Exact IEEE-754 F32 -> BF16 round-to-nearest-even matching ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16).
+  (def f32-bits->bf16-u16 ((u32 i64)) -> i64
+    (let ((lsb (fxand (fxshr u32 16) 1)))
+      (fxand (fxshr (fx+ (fx+ u32 32767) lsb) 16) 65535)))
+
+  ;; Fill BF16 little-endian u16 words into !u8-vec out matching rng.standard_normal(n).astype(f32) * scale -> bf16.
+  (def- fill-bf16-zig-loop ((out !u8-vec) (zig ZigTable) (st !i64-vec) (i i64) (n i64) (scale-f32 f64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* (((st1 !i64-vec) (zig-draw-f32! zig st scale-f32))
+             (bf (f32-bits->bf16-u16 (i64-vec-ref st1 12)))
+             (off (fxshl i 1))
+             ((o1 !u8-vec) (u8-vec-set out off (fxand bf 255)))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 1) (fxand (fxshr bf 8) 255))))
+        (fill-bf16-zig-loop o2 zig st1 (fx+ i 1) n scale-f32))))
+
+  ;; Generate exact NumPy BF16 tile bytes using a precomputed ZigTable.
+  (def gen-bf16-tile-zig ((zig ZigTable) (seed i64) (n-elems i64) (scale f64)) -> str
+    (let* ((nb (fxshl n-elems 1))
+           (scale-f32 (f32-round scale))
+           ((st !i64-vec) (pcg-thaw (pcg-init-state seed) (i64-vec-make 13 0) 0))
+           ((v !u8-vec) (fill-bf16-zig-loop (u8-vec-make nb 0) zig st 0 n-elems scale-f32)))
+      (bytes-from-tvec v 0 nb)))
+
+  ;; Generate exact NumPy BF16 tile bytes (default 524,288 elements = 1 MiB, seed 42, scale 0.015).
+  (def gen-bf16-tile ((seed i64) (n-elems i64) (scale f64)) -> str
+    (gen-bf16-tile-zig (make-zig-table) seed n-elems scale))
+
+  ;; Fill count F32 little-endian words from stateful PCG64 + Ziggurat, returning (cons bytes next-state).
+  (def- fill-f32-zig-loop ((out !u8-vec) (zig ZigTable) (st !i64-vec) (i i64) (count i64) (nb i64) (scale-f32 f64)) -> (pair str i64-vec)
+    (if (fx>= i count)
+      (cons (bytes-from-tvec out 0 nb) (pcg-freeze st))
+      (let* (((st1 !i64-vec) (zig-draw-f32! zig st scale-f32))
+             (u32 (i64-vec-ref st1 12))
+             (off (fxshl i 2))
+             ((o1 !u8-vec) (u8-vec-set-u32 out off u32)))
+        (fill-f32-zig-loop o1 zig st1 (fx+ i 1) count nb scale-f32))))
+
+  ;; Generate count exact NumPy F32 bytes continuing from 10-element PCG64 state, returning (cons bytes next-state).
+  (def gen-f32-chunk-state ((zig ZigTable) (state i64-vec) (count i64) (scale f64)) -> (pair str i64-vec)
+    (let* ((nb (fxshl count 2))
+           (scale-f32 (f32-round scale))
+           ((st !i64-vec) (pcg-thaw state (i64-vec-make 13 0) 0)))
+      (fill-f32-zig-loop (u8-vec-make nb 0) zig st 0 count nb scale-f32)))
+
+  ;; Generate count exact NumPy F32 bytes from fresh seed (convenience wrapper for unit checks).
+  (def gen-f32-stream ((zig ZigTable) (seed i64) (count i64) (scale f64)) -> str
+    (car (gen-f32-chunk-state zig (pcg-init-state seed) count scale)))
+
+  ;; Fill repeated I32 little-endian words into !u8-vec out.
+  (def- fill-i32-loop ((out !u8-vec) (i i64) (count i64) (val i64)) -> !u8-vec
+    (if (fx>= i count)
+      out
+      (fill-i32-loop (u8-vec-set-u32 out (fxshl i 2) (fxand val 4294967295)) (fx+ i 1) count val)))
+
+  ;; Generate count little-endian I32 copies of val (e.g. class_ids = [207] * batch).
+  (def gen-i32-repeat ((count i64) (val i64)) -> str
+    (let* ((nb (fxshl count 2))
+           ((v !u8-vec) (fill-i32-loop (u8-vec-make nb 0) 0 count val)))
+      (bytes-from-tvec v 0 nb)))
+
+  ;; ---- Workload Catalog ----
+
+  ;; One benchmark workload entry from the 6-workload H100 synthetic suite.
+  (struct Workload
+    (id str) (arch str) (height i64) (width i64) (batch i64)
+    (steps i64) (scheduler str) (iters i64) (warmup i64))
+
+  ;; Canonical 6-workload catalog matching bench_h100_synthetic.py and results_h100.json.
+  (def all-workloads () -> (list Workload)
+    (list (make-workload "dit_256_b1_dpm25"  "dit"  256  256 1 25 "dpm2m" 10 3)
+          (make-workload "dit_256_b4_dpm25"  "dit"  256  256 4 25 "dpm2m" 10 3)
+          (make-workload "dit_256_b1_ddim50" "dit"  256  256 1 50 "ddim"  10 3)
+          (make-workload "flux_512_b1_8"     "flux" 512  512 1  8 "euler" 10 2)
+          (make-workload "flux_1024_b1_8"    "flux" 1024 1024 1 8 "euler" 10 2)
+          (make-workload "flux_1024_b1_28"   "flux" 1024 1024 1 28 "euler" 10 2)))
+
+  ;; Find workload by id in list xs, or nil.
+  (def- find-wl-loop ((wid str) (xs (list Workload))) -> (? Workload)
+    (cond
+      ((null xs) nil)
+      ((equal (workload-id (car xs)) wid) (car xs))
+      (t (find-wl-loop wid (cdr xs)))))
+
+  ;; Lookup workload by exact string id, or nil.
+  (def workload-by-id ((wid str)) -> (? Workload)
+    (find-wl-loop wid (all-workloads)))
+
+  ;; ---- Path Validation & Strict CLI Parsing ----
+
+  ;; True for a UTF-8 continuation byte 0x80..0xBF.
+  (def- utf8-cont? ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Validate strict RFC 3629 UTF-8 across s[i..n), rejecting overlongs, surrogates, and > U+10FFFF.
+  (def- utf8-valid-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx< b0 128) (utf8-valid-loop s (fx+ i 1) n))
+          ((and (fx>= b0 194) (fx<= b0 223))
+           (if (and (fx< (fx+ i 1) n) (utf8-cont? (byte s (fx+ i 1))))
+             (utf8-valid-loop s (fx+ i 2) n)
+             nil))
+          ((and (fx>= b0 224) (fx<= b0 239))
+           (if (fx< (fx+ i 2) n)
+             (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+               (if (and (utf8-cont? b2)
+                        (cond
+                          ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                          ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                          (t (utf8-cont? b1))))
+                 (utf8-valid-loop s (fx+ i 3) n)
+                 nil))
+             nil))
+          ((and (fx>= b0 240) (fx<= b0 244))
+           (if (fx< (fx+ i 3) n)
+             (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+               (if (and (utf8-cont? b2) (utf8-cont? b3)
+                        (cond
+                          ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                          ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                          (t (utf8-cont? b1))))
+                 (utf8-valid-loop s (fx+ i 4) n)
+                 nil))
+             nil))
+          (t nil)))))
+
+  ;; True when s is strictly valid RFC 3629 UTF-8.
+  (def utf8-valid? ((s str)) -> bool
+    (utf8-valid-loop s 0 (len s)))
+
+  ;; True when s[i..n) contains any ASCII control byte (< 0x20 or == 0x7f).
+  (def- ctrl-byte-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127)) t (ctrl-byte-loop s (fx+ i 1) n)))))
+
+  ;; True when s contains any control byte (< 0x20, including NUL/LF/CR/TAB, or 0x7f DEL).
+  (def has-ctrl-byte? ((s str)) -> bool
+    (ctrl-byte-loop s 0 (len s)))
+
+  ;; Index of the last '/' in path p, or -1 if absent.
+  (def- last-slash-loop ((p str) (i i64) (last i64)) -> i64
+    (let ((k (string-find p "/" i)))
+      (if (fx< k 0) last (last-slash-loop p (fx+ k 1) k))))
+
+  ;; Final path component after the last '/'.
+  (def path-basename ((p str)) -> str
+    (let ((k (last-slash-loop p 0 -1)))
+      (if (fx< k 0) p (sub p (fx+ k 1) (len p)))))
+
+  ;; Directory component before the last '/', or "" if p contains no '/'.
+  (def path-dirname ((p str)) -> str
+    (let ((k (last-slash-loop p 0 -1)))
+      (cond
+        ((fx< k 0) "")
+        ((fx= k 0) "/")
+        (t (sub p 0 k)))))
+
+  ;; Split path p into non-empty components skipping "." in a single O(N) pass.
+  (def- split-clean-segs-loop ((p str) (i i64) (n i64) (acc StrList)) -> StrList
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((fx= (byte p i) 47) (split-clean-segs-loop p (fx+ i 1) n acc))
+      (t
+       (let* ((sl (string-find p "/" i))
+              (j (if (fx< sl 0) n sl))
+              (next (if (fx< sl 0) n (fx+ sl 1))))
+         (if (and (fx= (fx- j i) 1) (fx= (byte p i) 46))
+           (split-clean-segs-loop p next n acc)
+           (split-clean-segs-loop p next n (cons (sub p i j) acc)))))))
+
+  ;; Split path p into non-empty segments with "." dropped.
+  (def split-clean-segs ((p str)) -> StrList
+    (split-clean-segs-loop p 0 (len p) nil))
+
+  ;; True when segment list xs contains any ".." component.
+  (def segs-has-dotdot? ((xs StrList)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) "..") t)
+      (t (segs-has-dotdot? (cdr xs)))))
+
+  ;; Lexically validate --out-json: non-empty, valid UTF-8, no control bytes < 0x20 or 0x7f, no trailing '/', '.', '..'.
+  ;; Returns nil when valid, or an error string.
+  (def validate-out-json-path ((p str)) -> (? str)
+    (let ((n (len p)))
+      (cond
+        ((fx= n 0) "--out-json must not be empty")
+        ((has-ctrl-byte? p) "--out-json must not contain control characters")
+        ((not (utf8-valid? p)) "--out-json must be valid UTF-8")
+        ((fx= (byte p (fx- n 1)) 47) "--out-json must not end with '/'")
+        (t (let ((leaf (path-basename p)))
+             (if (or (equal leaf "") (equal leaf ".") (equal leaf ".."))
+               "--out-json must not end with '.' or '..'"
+               nil))))))
+
+  ;; Validate a non-output path flag (--alien-bin, --worker-py, --python-bin).
+  (def- validate-tool-path ((flag str) (val str)) -> (? str)
+    (cond
+      ((fx= (len val) 0) (cat flag " must not be empty"))
+      ((has-ctrl-byte? val) (cat flag " must not contain control characters"))
+      ((not (utf8-valid? val)) (cat flag " must be valid UTF-8"))
+      (t nil)))
+
+  ;; Validated CLI configuration.
+  (struct Config
+    (alien-bin str)
+    (out-json str)
+    (workloads (list Workload))
+    (worker-py str)
+    (worker-py-explicit? bool)
+    (python-bin str)
+    (checkpoint-mode str))
+
+  ;; Parsed CLI outcome.
+  (data Cli (Help) (Bad (msg str)) (Run (cfg Config)))
+
+  ;; Split raw comma-separated workload list without dropping empty items.
+  (def- split-csv-raw ((s str) (i i64) (acc StrList)) -> StrList
+    (let ((c (string-find s "," i)))
+      (if (fx< c 0)
+        (reverse (cons (sub s i (len s)) acc))
+        (split-csv-raw s (fx+ c 1) (cons (sub s i c) acc)))))
+
+  ;; Filter canonical catalog to workloads whose id is in selected set.
+  (def- filter-catalog ((cat-xs (list Workload)) (sel (map str str)) (acc (list Workload))) -> (list Workload)
+    (if (null cat-xs)
+      (reverse acc)
+      (let ((w (car cat-xs)))
+        (filter-catalog (cdr cat-xs) sel (if (has sel (workload-id w)) (cons w acc) acc)))))
+
+  ;; Validate comma-separated workload ids and collect selected set (rejects empty, unknown, and duplicate ids).
+  (def- parse-wl-tokens ((toks StrList) (seen (map str str))) -> (res/Result (map str str) str)
+    (if (null toks)
+      (res/Ok seen)
+      (let ((tok (car toks)))
+        (cond
+          ((equal tok "") (res/Err "--workloads contains an empty workload id"))
+          ((null (workload-by-id tok)) (res/Err (cat "unknown workload " (format-sexp tok))))
+          ((has seen tok) (res/Err (cat "repeated workload " tok)))
+          (t (parse-wl-tokens (cdr toks) (put seen tok "")))))))
+
+  ;; Parse --workloads value ("all" or comma-separated valid workload ids) preserving canonical catalog order.
+  (def- parse-workloads-opt ((val str)) -> (res/Result (list Workload) str)
+    (cond
+      ((equal val "all") (res/Ok (all-workloads)))
+      ((equal val "") (res/Err "--workloads must not be empty"))
+      (t (match (parse-wl-tokens (split-csv-raw val 0 nil) (map))
+           ((res/Err e) (res/Err e))
+           ((res/Ok sel) (res/Ok (filter-catalog (all-workloads) sel nil)))))))
+
+  ;; Map option flag to slot id: 0..5 value options, 6 help, -1 unknown.
+  (def- opt-slot ((flag str)) -> i64
+    (cond
+      ((equal flag "--alien-bin") 0)
+      ((equal flag "--out-json") 1)
+      ((equal flag "--workloads") 2)
+      ((equal flag "--worker-py") 3)
+      ((equal flag "--python-bin") 4)
+      ((equal flag "--checkpoint-mode") 5)
+      ((or (equal flag "-h") (equal flag "--help")) 6)
+      (t -1)))
+
+  ;; Canonical flag name for slot 0..6.
+  (def- opt-name ((slot i64)) -> str
+    (case slot
+      (0 "--alien-bin")
+      (1 "--out-json")
+      (2 "--workloads")
+      (3 "--worker-py")
+      (4 "--python-bin")
+      (5 "--checkpoint-mode")
+      (else "--help")))
+
+  ;; Validate all collected option values BEFORE honoring --help (so invalid --out-json / --workloads always exit 2).
+  (def- finalize-cli ((given (map str str)) (wants-help bool)) -> Cli
+    (let* ((alien-bin (map-get-or given "--alien-bin" "ext/ml/diffusion/build/alien-diffusion"))
+           (out-json (map-get-or given "--out-json" "bench/ml/diffusion/results_h100.json"))
+           (wl-raw (map-get-or given "--workloads" "all"))
+           (worker-explicit? (has given "--worker-py"))
+           (worker-py (map-get-or given "--worker-py" "bench/ml/diffusion/bench_h100_synthetic.py"))
+           (python-bin (map-get-or given "--python-bin" "python3"))
+           (ckpt-mode (map-get-or given "--checkpoint-mode" "full"))
+           (bad-alien (validate-tool-path "--alien-bin" alien-bin))
+           (bad-out (validate-out-json-path out-json))
+           (bad-worker (validate-tool-path "--worker-py" worker-py))
+           (bad-py (validate-tool-path "--python-bin" python-bin)))
+      (cond
+        ((not (null bad-alien)) (Bad bad-alien))
+        ((not (null bad-out)) (Bad bad-out))
+        ((not (null bad-worker)) (Bad bad-worker))
+        ((not (null bad-py)) (Bad bad-py))
+        ((not (or (equal ckpt-mode "full") (equal ckpt-mode "tiny")))
+         (Bad (cat "invalid --checkpoint-mode " (format-sexp ckpt-mode) " (expected full or tiny)")))
+        (t (match (parse-workloads-opt wl-raw)
+             ((res/Err e) (Bad e))
+             ((res/Ok ws)
+              (if wants-help
+                (Help)
+                (Run (make-config alien-bin out-json ws worker-py worker-explicit? python-bin ckpt-mode)))))))))
+
+  ;; Scan argv collecting flags; validates all syntax and option values before honoring --help.
+  (def- scan-cli ((args StrList) (given (map str str)) (wants-help bool)) -> Cli
+    (if (null args)
+      (finalize-cli given wants-help)
+      (let* ((tok (car args))
+             (rest (cdr args))
+             (eq-at (string-find tok "=" 0))
+             (joined (fx>= eq-at 0))
+             (flag (if joined (sub tok 0 eq-at) tok))
+             (slot (opt-slot flag)))
+        (cond
+          ((fx< slot 0) (Bad (cat "unknown argument " (format-sexp tok))))
+          ((fx= slot 6)
+           (if joined
+             (Bad (cat "argument " flag " does not take a value"))
+             (scan-cli rest given t)))
+          ((has given (opt-name slot))
+           (Bad (cat "repeated option " (opt-name slot))))
+          (joined
+           (let ((val (sub tok (fx+ eq-at 1) (len tok))))
+             (scan-cli rest (put given (opt-name slot) val) wants-help)))
+          ((or (null rest) (and (fx> (len (car rest)) 0) (fx= (byte (car rest) 0) 45)))
+           (Bad (cat "missing value of " (opt-name slot))))
+          (t
+           (scan-cli (cdr rest) (put given (opt-name slot) (car rest)) wants-help))))))
+
+  ;; Parse CLI arguments (excluding argv[0]), validating --out-json and all args before honoring --help.
+  (def parse-args ((argv StrList)) -> Cli
+    (scan-cli argv (map) nil))
+
+  ;; Short usage line for CLI errors.
+  (def usage-text () -> str
+    "usage: bench_h100_synthetic.aln [-h] [--alien-bin BIN] [--out-json FILE] [--workloads LIST] [--worker-py FILE] [--python-bin BIN] [--checkpoint-mode full|tiny]")
+
+  ;; Full CLI help text.
+  (def help-text () -> str
+    (cat (usage-text) "\n\n"
+         "Reproducible synthetic matched-topology A-B-B-A benchmark for AlienDiffusion (H100 / A100).\n\n"
+         "options:\n"
+         "  -h, --help                  show this help message and exit\n"
+         "  --alien-bin BIN             compiled alien-diffusion binary (default: ext/ml/diffusion/build/alien-diffusion)\n"
+         "  --out-json FILE             atomic 0644 results JSON path (default: bench/ml/diffusion/results_h100.json)\n"
+         "  --workloads LIST            comma-separated workload ids or 'all' (default: all)\n"
+         "                              ids: dit_256_b1_dpm25, dit_256_b4_dpm25, dit_256_b1_ddim50,\n"
+         "                                   flux_512_b1_8, flux_1024_b1_8, flux_1024_b1_28\n"
+         "  --worker-py FILE            PyTorch worker script (default: bench/ml/diffusion/bench_h100_synthetic.py)\n"
+         "  --python-bin BIN            Python executable for PyTorch worker (default: python3)\n"
+         "  --checkpoint-mode MODE      synthetic checkpoint size: full or tiny (default: full)\n\n"
+         "exit status: 0 success, 1 benchmark or I/O failure, 2 invalid command line\n"))
+
+  ;; ---- Subprocess Argv Builders & Output Parsers ----
+
+  ;; Parsed GPU / CUDA / PyTorch device metadata returned by --device-info.
+  (struct DeviceInfo (device-arch str) (cuda str) (torch str))
+
+  ;; Parsed result of one alien-diffusion timed subprocess run.
+  (struct AlienBlock (samples F64List) (nodes i64) (peak-gib f64))
+
+  ;; Build exact argv for one alien-diffusion A-block subprocess run.
+  (def alien-block-argv ((alien-bin str) (model-dir str) (cond-path str) (w Workload)) -> StrList
+    (let ((base (list alien-bin
+                      "--model" model-dir
+                      "--arch" (workload-arch w)
+                      "--height" (str (workload-height w))
+                      "--width" (str (workload-width w))
+                      "--batch" (str (workload-batch w))
+                      "--steps" (str (workload-steps w))
+                      "--scheduler" (workload-scheduler w)
+                      "--cond" cond-path
+                      "--autotune" "--bench" "--bench-include-rgb8"
+                      "--warmup" (str (workload-warmup w))
+                      "--iters" (str (workload-iters w)))))
+      (if (equal (workload-arch w) "dit")
+        (append base (list "--class-id" "207" "--cfg" "4.0"))
+        (append base (list "--no-text-encoders" "--txt-len" "512")))))
+
+  ;; Build exact argv for one PyTorch worker subprocess run.
+  (def pytorch-worker-argv ((python-bin str) (worker-py str) (cond-path str) (w Workload) (mode str) (iters i64)) -> StrList
+    (list python-bin worker-py "--pytorch-worker"
+          "--arch" (workload-arch w)
+          "--height" (str (workload-height w))
+          "--width" (str (workload-width w))
+          "--batch" (str (workload-batch w))
+          "--steps" (str (workload-steps w))
+          "--scheduler" (workload-scheduler w)
+          "--cond" cond-path
+          "--mode" mode
+          "--iters" (str iters)
+          "--warmup" (str (workload-warmup w))))
+
+  ;; Build exact argv for querying device_arch, cuda, and torch versions.
+  (def device-info-argv ((python-bin str) (worker-py str)) -> StrList
+    (list python-bin worker-py "--device-info"))
+
+  ;; Check every sample is finite and strictly positive.
+  (def- validate-samples-loop ((xs F64List) (label str)) -> (? str)
+    (if (null xs)
+      nil
+      (let ((x (car xs)))
+        (if (and (f64-finite? x) (f64> x 0.0))
+          (validate-samples-loop (cdr xs) label)
+          (cat label ": non-finite or non-positive sample " (str x))))))
+
+  ;; Validate sample count, finiteness, and strict positivity (exact parity with Python validate_samples).
+  (def validate-samples ((samples F64List) (expected-n i64) (label str)) -> (res/Result F64List str)
+    (let ((n (length samples)))
+      (if (not (fx= n expected-n))
+        (res/Err (cat label ": expected " (str expected-n) " samples, got " (str n)))
+        (let ((bad (validate-samples-loop samples label)))
+          (if (null bad) (res/Ok samples) (res/Err bad))))))
+
+  ;; Parse a strict non-negative finite decimal number (digits with optional single dot and digits), or nil.
+  (def- parse-pos-decimal ((tok str)) -> (? f64)
+    (let ((n (len tok)))
+      (if (or (fx= n 0) (not (fx>= (byte tok 0) 48)) (not (fx<= (byte tok 0) 57)))
+        nil
+        (let ((dot (string-find tok "." 0)))
+          (cond
+            ((and (fx>= dot 0)
+                  (or (fx= (fx+ dot 1) n)
+                      (fx>= (string-find tok "." (fx+ dot 1)) 0)
+                      (not (all-digits-range? tok 0 dot))
+                      (not (all-digits-range? tok (fx+ dot 1) n))))
+             nil)
+            ((and (fx< dot 0) (not (all-digits-range? tok 0 n))) nil)
+            (t
+             (let ((r (j/decode tok)))
+               (if (and (eq (car r) 'ok) (or (numberp (cdr r)) (f64p (cdr r))))
+                 (let ((v (f64 (cdr r))))
+                   (if (and (f64-finite? v) (f64> v 0.0)) v nil))
+                 nil))))))))
+
+  ;; Scan end index of bytes matching predicate starting at i.
+  (def- scan-while-iters ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (fx= b 46) (fx= b 44))
+          (scan-while-iters s (fx+ i 1) n)
+          i))))
+
+  ;; Scan end index of digits/dot starting at i.
+  (def- scan-while-num ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (fx= b 46))
+          (scan-while-num s (fx+ i 1) n)
+          i))))
+
+  ;; Scan end index of digits starting at i.
+  (def- scan-while-digits ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (scan-while-digits s (fx+ i 1) n)
+          i))))
+
+  ;; Parse comma-separated iters_ms tokens into F64List (skipping empty trailing items like Python split, failing on bad floats).
+  (def- parse-iters-list ((toks StrList) (acc F64List)) -> (res/Result F64List str)
+    (if (null toks)
+      (res/Ok (reverse acc))
+      (let ((tok (car toks)))
+        (if (equal tok "")
+          (parse-iters-list (cdr toks) acc)
+          (let ((v (parse-pos-decimal tok)))
+            (if (null v)
+              (res/Err (cat "alien-diffusion: invalid float in iters_ms: " tok))
+              (parse-iters-list (cdr toks) (cons v acc))))))))
+
+  ;; Parse alien-diffusion combined stdout+stderr for iters_ms, graph_nodes, and peak_gib.
+  (def parse-alien-output ((out str) (expected-iters i64)) -> (res/Result AlienBlock str)
+    (let* ((n (len out))
+           (mi (string-find out "iters_ms=" 0))
+           (mn (string-find out "graph_nodes=" 0))
+           (mv (string-find out "peak_gib=" 0)))
+      (cond
+        ((fx< mi 0) (res/Err (cat "alien-diffusion: expected " (str expected-iters) " samples, got 0")))
+        ((fx< mn 0) (res/Err (cat "Could not parse graph_nodes from alien-diffusion output: " (excerpt out))))
+        ((fx< mv 0) (res/Err (cat "Could not parse peak_gib from alien-diffusion output: " (excerpt out))))
+        (t
+         (let* ((i0 (fx+ mi 9))
+                (i1 (scan-while-iters out i0 n))
+                (n0 (fx+ mn 12))
+                (n1 (scan-while-digits out n0 n))
+                (v0 (fx+ mv 9))
+                (v1 (scan-while-num out v0 n))
+                (nodes-int (integer-in (sub out n0 n1) 0 9007199254740992))
+                (vram (parse-pos-decimal (sub out v0 v1))))
+           (cond
+             ((or (fx<= i1 i0)) (res/Err (cat "alien-diffusion: expected " (str expected-iters) " samples, got 0")))
+             ((or (fx<= n1 n0) (null nodes-int) (not (fixnump nodes-int)))
+              (res/Err (cat "Could not parse graph_nodes from alien-diffusion output: " (excerpt out))))
+             ((or (fx<= v1 v0) (null vram))
+              (res/Err (cat "Invalid peak_gib in alien-diffusion output: " (excerpt out))))
+             (t (match (parse-iters-list (split-csv-raw (sub out i0 i1) 0 nil) nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok xs)
+                   (match (validate-samples xs expected-iters "alien-diffusion")
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok valid) (res/Ok (make-alienblock valid nodes-int vram)))))))))))))
+
+  ;; Find the last line in out starting with prefix, returning the suffix after prefix, or nil.
+  (def- find-last-prefixed-line ((out str) (pfx str) (end i64)) -> (? str)
+    (if (fx<= end 0)
+      nil
+      (let* ((prev-nl (let ((k (fx- end 1))) (find-prev-nl out k)))
+             (start (fx+ prev-nl 1))
+             (line-end (if (and (fx> end start) (fx= (byte out (fx- end 1)) 13)) (fx- end 1) end)))
+        (if (and (fx>= (fx- line-end start) (len pfx)) (string-eq-at out start pfx))
+          (sub out (fx+ start (len pfx)) line-end)
+          (find-last-prefixed-line out pfx prev-nl)))))
+
+  ;; Search backwards for '\n' at or before idx, returning -1 if none.
+  (def- find-prev-nl ((s str) (idx i64)) -> i64
+    (cond
+      ((fx< idx 0) -1)
+      ((fx= (byte s idx) 10) idx)
+      (t (find-prev-nl s (fx- idx 1)))))
+
+  ;; Decode a JSON vector of numbers into F64List.
+  (def- (decode-f64-vec a) ((v (vec a)) (i i64) (n i64) (acc F64List)) -> (res/Result F64List str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (let ((el (at v i)))
+        (if (or (numberp el) (f64p el))
+          (let ((fv (f64 el)))
+            (if (f64-finite? fv)
+              (decode-f64-vec v (fx+ i 1) n (cons fv acc))
+              (res/Err "non-finite sample in PYTORCH_SAMPLES")))
+          (res/Err "non-numeric element in PYTORCH_SAMPLES")))))
+
+  ;; Parse PYTORCH_SAMPLES=[...] from PyTorch worker stdout and validate count/finiteness/positivity.
+  (def parse-pytorch-samples ((out str) (expected-iters i64) (label str)) -> (res/Result F64List str)
+    (let ((payload (find-last-prefixed-line out "PYTORCH_SAMPLES=" (len out))))
+      (if (null payload)
+        (res/Err (cat "Missing PYTORCH_SAMPLES in worker output: " (excerpt out)))
+        (let ((r (j/decode (trim payload))))
+          (cond
+            ((not (eq (car r) 'ok)) (res/Err (cat label ": invalid JSON in PYTORCH_SAMPLES")))
+            ((not (vecp (cdr r))) (res/Err (cat label ": PYTORCH_SAMPLES must be a JSON array")))
+            (t (match (decode-f64-vec (dyn-cast (cdr r)) 0 (len (dyn-cast (cdr r))) nil)
+                 ((res/Err e) (res/Err (cat label ": " e)))
+                 ((res/Ok xs) (validate-samples xs expected-iters label)))))))))
+
+  ;; Parse --device-info JSON stdout into DeviceInfo (requiring non-empty device_arch, cuda, torch strings).
+  (def- find-last-json-obj-line ((out str) (end i64)) -> (? str)
+    (if (fx<= end 0)
+      nil
+      (let* ((prev-nl (find-prev-nl out (fx- end 1)))
+             (line (trim-range out (fx+ prev-nl 1) end)))
+        (if (and (fx> (len line) 0) (fx= (byte line 0) 123))
+          line
+          (find-last-json-obj-line out prev-nl)))))
+
+  (def parse-device-info ((out str)) -> (res/Result DeviceInfo str)
+    (let ((line (find-last-json-obj-line out (len out))))
+      (if (null line)
+        (res/Err (cat "Missing JSON object in --device-info output: " (excerpt out)))
+        (let ((r (j/decode line)))
+          (cond
+            ((not (eq (car r) 'ok)) (res/Err (cat "Invalid JSON in --device-info output: " (excerpt out))))
+            ((not (mapp (cdr r))) (res/Err "Expected JSON object from --device-info"))
+            (t
+             (let* ((doc (dyn-cast (cdr r)))
+                    (da (map-get-or doc "device_arch" nil))
+                    (cu (map-get-or doc "cuda" nil))
+                    (to (map-get-or doc "torch" nil)))
+               (if (and (stringp da) (stringp cu) (stringp to)
+                        (fx> (len (dyn-cast da)) 0) (fx> (len (dyn-cast cu)) 0) (fx> (len (dyn-cast to)) 0))
+                 (res/Ok (make-deviceinfo (dyn-cast da) (dyn-cast cu) (dyn-cast to)))
+                 (res/Err "Missing or invalid device_arch/cuda/torch fields in --device-info")))))))))
+
+  ;; ---- Cumulative-Work-Bounded Linear-Time Introselect / BFPRT Median ----
+
+  ;; Swap v[i] and v[j] in place on affine !f64-vec.
+  (def- swap-f64! ((v !f64-vec) (i i64) (j i64)) -> !f64-vec
+    (if (fx= i j)
+      v
+      (let* ((vi (f64-vec-ref v i))
+             (vj (f64-vec-ref v j))
+             ((v1 !f64-vec) (f64-vec-set v i vj)))
+        (f64-vec-set v1 j vi))))
+
+  ;; Shift elements > key rightward in v[lo..j] for insertion sort.
+  (def- isort-shift! ((v !f64-vec) (lo i64) (j i64) (key f64)) -> !f64-vec
+    (if (fx< j lo)
+      (f64-vec-set v lo key)
+      (let ((vj (f64-vec-ref v j)))
+        (if (f64> vj key)
+          (isort-shift! (f64-vec-set v (fx+ j 1) vj) lo (fx- j 1) key)
+          (f64-vec-set v (fx+ j 1) key)))))
+
+  ;; In-place insertion sort on v[lo..hi) (used for small ranges <= 16 and BFPRT groups of <= 5).
+  (def- isort-loop! ((v !f64-vec) (lo i64) (i i64) (hi i64)) -> !f64-vec
+    (if (fx>= i hi)
+      v
+      (let ((key (f64-vec-ref v i)))
+        (isort-loop! (isort-shift! v lo (fx- i 1) key) lo (fx+ i 1) hi))))
+
+  ;; Median of 3 f64 values.
+  (def- median3 ((a f64) (b f64) (c f64)) -> f64
+    (cond
+      ((f64< a b) (cond ((f64< b c) b) ((f64< a c) c) (t a)))
+      ((f64< a c) a)
+      ((f64< b c) c)
+      (t b)))
+
+  ;; 3-way Dutch National Flag partition for BFPRT, immediately recursing into the partition holding rank k.
+  (def- bfprt-part3-loop! ((v !f64-vec) (lo i64) (hi i64) (lt i64) (i i64) (gt i64) (pivot f64) (k i64)) -> !f64-vec
+    (if (fx> i gt)
+      (cond
+        ((fx< k lt) (bfprt-select! v lo lt k))
+        ((fx<= k gt) v)
+        (t (bfprt-select! v (fx+ gt 1) hi k)))
+      (let ((x (f64-vec-ref v i)))
+        (cond
+          ((f64< x pivot)
+           (bfprt-part3-loop! (swap-f64! v lt i) lo hi (fx+ lt 1) (fx+ i 1) gt pivot k))
+          ((f64> x pivot)
+           (bfprt-part3-loop! (swap-f64! v i gt) lo hi lt i (fx- gt 1) pivot k))
+          (t
+           (bfprt-part3-loop! v lo hi lt (fx+ i 1) gt pivot k))))))
+
+  ;; 3-way Dutch National Flag partition for cumulative-work-bounded introselect, advancing to BFPRT once budget <= 0.
+  (def- intro-part3-loop! ((v !f64-vec) (lo i64) (hi i64) (lt i64) (i i64) (gt i64)
+                           (pivot f64) (k i64) (next-budget i64)) -> !f64-vec
+    (if (fx> i gt)
+      (cond
+        ((fx< k lt) (introselect-loop! v lo lt k next-budget))
+        ((fx<= k gt) v)
+        (t (introselect-loop! v (fx+ gt 1) hi k next-budget)))
+      (let ((x (f64-vec-ref v i)))
+        (cond
+          ((f64< x pivot)
+           (intro-part3-loop! (swap-f64! v lt i) lo hi (fx+ lt 1) (fx+ i 1) gt pivot k next-budget))
+          ((f64> x pivot)
+           (intro-part3-loop! (swap-f64! v i gt) lo hi lt i (fx- gt 1) pivot k next-budget))
+          (t
+           (intro-part3-loop! v lo hi lt (fx+ i 1) gt pivot k next-budget))))))
+
+  ;; Sort each group of 5 in v[lo..hi) and compact group medians into v[lo .. lo + ceil((hi - lo) / 5)).
+  (def- bfprt-medians-loop! ((v !f64-vec) (lo i64) (pos i64) (hi i64) (g i64)) -> !f64-vec
+    (if (fx>= pos hi)
+      v
+      (let* ((gend (let ((e (fx+ pos 5))) (if (fx< e hi) e hi)))
+             ((v1 !f64-vec) (isort-loop! v pos (fx+ pos 1) gend))
+             (med-idx (fx+ pos (fxshr (fx- gend pos) 1)))
+             ((v2 !f64-vec) (swap-f64! v1 (fx+ lo g) med-idx)))
+        (bfprt-medians-loop! v2 lo gend hi (fx+ g 1)))))
+
+  ;; Deterministic linear-time in-place BFPRT (median-of-medians of 5) with 3-way partition on v[lo..hi).
+  (def- bfprt-select! ((v !f64-vec) (lo i64) (hi i64) (k i64)) -> !f64-vec
+    (if (fx<= (fx- hi lo) 16)
+      (isort-loop! v lo (fx+ lo 1) hi)
+      (let* ((ng (fx/ (fx+ (fx- hi lo) 4) 5))
+             ((v1 !f64-vec) (bfprt-medians-loop! v lo lo hi 0))
+             (mid-med (fx+ lo (fxshr ng 1)))
+             ((v2 !f64-vec) (bfprt-select! v1 lo (fx+ lo ng) mid-med))
+             (pivot (f64-vec-ref v2 mid-med)))
+        (bfprt-part3-loop! v2 lo hi lo lo (fx- hi 1) pivot k))))
+
+  ;; Cumulative-work-bounded introselect: uses median-of-3 3-way quickselect while remaining visit budget > 0,
+  ;; then switches permanently to deterministic O(n) BFPRT once cumulative visits exceed 4*n.
+  (def- introselect-loop! ((v !f64-vec) (lo i64) (hi i64) (k i64) (budget i64)) -> !f64-vec
+    (let ((m (fx- hi lo)))
+      (cond
+        ((fx<= m 16) (isort-loop! v lo (fx+ lo 1) hi))
+        ((fx<= budget 0) (bfprt-select! v lo hi k))
+        (t
+         (let* ((mid (fx+ lo (fxshr m 1)))
+                (pivot (median3 (f64-vec-ref v lo) (f64-vec-ref v mid) (f64-vec-ref v (fx- hi 1)))))
+           (intro-part3-loop! v lo hi lo lo (fx- hi 1) pivot k (fx- budget m)))))))
+
+  ;; Copy immutable f64-vec src[0..n) into a fresh mutable !f64-vec.
+  (def- copy-f64-vec-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (copy-f64-vec-loop src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Select k-th smallest element of non-empty f64-vec v in guaranteed O(n) time (4*n work cutoff -> BFPRT).
+  (def introselect-vec ((v f64-vec) (k i64)) -> f64
+    (let* ((n (f64-vec-len v))
+           ((buf !f64-vec) (copy-f64-vec-loop v (f64-vec-make n 0.0) 0 n))
+           ((sel !f64-vec) (introselect-loop! buf 0 n k (fx* 4 n))))
+      (f64-vec-ref sel k)))
+
+  ;; Maximum element of non-empty v[i..hi).
+  (def- max-prefix-f64 ((v f64-vec) (i i64) (hi i64) (best f64)) -> f64
+    (if (fx>= i hi)
+      best
+      (let ((x (f64-vec-ref v i)))
+        (max-prefix-f64 v (fx+ i 1) hi (if (f64> x best) x best)))))
+
+  ;; Median of a non-empty f64-vec in guaranteed O(n) time (even length averages exact middle pair).
+  (def median-f64-vec ((v f64-vec)) -> f64
+    (let ((n (f64-vec-len v)))
+      (cond
+        ((fx= n 1) (f64-vec-ref v 0))
+        ((fx= n 2) (f64* 0.5 (f64+ (f64-vec-ref v 0) (f64-vec-ref v 1))))
+        (t
+         (let* ((mid (fxshr n 1))
+                ((buf !f64-vec) (copy-f64-vec-loop v (f64-vec-make n 0.0) 0 n))
+                ((sel !f64-vec) (introselect-loop! buf 0 n mid (fx* 4 n)))
+                (hi-val (f64-vec-ref sel mid)))
+           (if (fx= (fxand n 1) 1)
+             hi-val
+             (let* ((v0 (f64-vec-ref sel 0))
+                    (lo-val (max-prefix-f64 sel 1 mid v0)))
+               (f64* 0.5 (f64+ lo-val hi-val)))))))))
+
+  ;; Median of a non-empty list of f64 values in guaranteed O(n) time.
+  (def median-f64-list ((xs F64List)) -> f64
+    (median-f64-vec (f64-vec-from-list xs)))
+
+  ;; Build deterministic anti-median-of-3 killer permutation of 1..2*m (reverse organ-pipe: v[j]=2*m-2*j,
+  ;; v[2*m-1-j]=2*m-1-2*j). Forces 3-way median-of-3 quickselect to peel exactly 2 elements per pass (~3/16 n^2 swaps).
+  (def- musser-fill-loop ((v !f64-vec) (j i64) (m i64) (two-m i64)) -> !f64-vec
+    (if (fx>= j m)
+      v
+      (let* ((two-j (fxshl j 1))
+             (left-val (fx- two-m two-j))
+             (right-val (fx- left-val 1))
+             ((v1 !f64-vec) (f64-vec-set v j (f64 left-val)))
+             ((v2 !f64-vec) (f64-vec-set v1 (fx- (fx- two-m 1) j) (f64 right-val))))
+        (musser-fill-loop v2 (fx+ j 1) m two-m))))
+
+  ;; Construct anti-median-of-3 killer f64-vec of even length n (exact permutation of 1..n; triggers BFPRT fallback).
+  (def musser-killer-vec ((n i64)) -> f64-vec
+    (let* ((m (fxshr n 1))
+           (two-m (fxshl m 1)))
+      (musser-fill-loop (f64-vec-make two-m 0.0) 0 m two-m)))
+
+  ;; ---- Exact CPython MT19937 & bootstrap_ci95_ratio ----
+
+  ;; Initialize MT19937 state[0..623] from seed s (standard init_genrand).
+  (def- mt-init-genrand-loop ((mt !i64-vec) (i i64) (prev i64)) -> !i64-vec
+    (if (fx>= i 624)
+      mt
+      (let* ((x (fxxor prev (fxshr prev 30)))
+             (nxt (u64->fx (u64-and (u64+ (u64* 1812433253 x) i) 4294967295))))
+        (mt-init-genrand-loop (i64-vec-set mt i nxt) (fx+ i 1) nxt))))
+
+  ;; First pass of CPython init_by_array over 32-bit key words; stores final i into slot 625.
+  (def- mt-init-array-pass1 ((mt !i64-vec) (key i64-vec) (klen i64) (i i64) (j i64) (k i64)) -> !i64-vec
+    (if (fx<= k 0)
+      (i64-vec-set mt 625 i)
+      (let* ((prev (i64-vec-ref mt (fx- i 1)))
+             (cur (i64-vec-ref mt i))
+             (x (fxxor prev (fxshr prev 30)))
+             (mul (u64->fx (u64-and (u64* x 1664525) 4294967295)))
+             (nv (u64->fx (u64-and (u64+ (u64+ (fxxor cur mul) (i64-vec-ref key j)) j) 4294967295)))
+             ((mt1 !i64-vec) (i64-vec-set mt i nv))
+             (i1 (fx+ i 1))
+             (j1 (fx+ j 1))
+             (j2 (if (fx>= j1 klen) 0 j1)))
+        (if (fx>= i1 624)
+          (mt-init-array-pass1 (i64-vec-set mt1 0 (i64-vec-ref mt1 623)) key klen 1 j2 (fx- k 1))
+          (mt-init-array-pass1 mt1 key klen i1 j2 (fx- k 1))))))
+
+  ;; Second pass of CPython init_by_array (623 rounds).
+  (def- mt-init-array-pass2 ((mt !i64-vec) (i i64) (k i64)) -> !i64-vec
+    (if (fx<= k 0)
+      (i64-vec-set (i64-vec-set mt 0 2147483648) 624 624)
+      (let* ((prev (i64-vec-ref mt (fx- i 1)))
+             (cur (i64-vec-ref mt i))
+             (x (fxxor prev (fxshr prev 30)))
+             (mul (u64->fx (u64-and (u64* x 1566083941) 4294967295)))
+             (nv (u64->fx (u64-and (u64- (fxxor cur mul) i) 4294967295)))
+             ((mt1 !i64-vec) (i64-vec-set mt i nv))
+             (i1 (fx+ i 1)))
+        (if (fx>= i1 624)
+          (mt-init-array-pass2 (i64-vec-set mt1 0 (i64-vec-ref mt1 623)) 1 (fx- k 1))
+          (mt-init-array-pass2 mt1 i1 (fx- k 1))))))
+
+  ;; Construct MT19937 state vector (626 + extra slots: [0..623] state, 624 idx, 625 scratch/last, 626.. index buf).
+  (def- mt-seed ((seed i64) (extra i64)) -> !i64-vec
+    (let* ((lo (fxand seed 4294967295))
+           (hi (fxand (fxshr seed 32) 4294967295))
+           (klen (if (fx= hi 0) 1 2))
+           ((kv !i64-vec) (i64-vec-make klen 0))
+           ((kv1 !i64-vec) (i64-vec-set kv 0 lo))
+           ((kv2 !i64-vec) (if (fx= klen 2) (i64-vec-set kv1 1 hi) kv1))
+           ((mt0 !i64-vec) (i64-vec-set (i64-vec-make (fx+ 626 extra) 0) 0 19650218))
+           ((mt1 !i64-vec) (mt-init-genrand-loop mt0 1 19650218))
+           ((mt2 !i64-vec) (mt-init-array-pass1 mt1 kv2 klen 1 0 624))
+           (i1 (i64-vec-ref mt2 625)))
+      (mt-init-array-pass2 mt2 i1 623)))
+
+  ;; Twist MT19937 state[0..623] in place and reset index slot 624 to 0.
+  (def- mt-twist-loop! ((mt !i64-vec) (kk i64)) -> !i64-vec
+    (if (fx>= kk 624)
+      (i64-vec-set mt 624 0)
+      (let* ((nxt (if (fx< kk 623) (fx+ kk 1) 0))
+             (y (fxor (fxand (i64-vec-ref mt kk) 2147483648) (fxand (i64-vec-ref mt nxt) 2147483647)))
+             (src (cond ((fx< kk 227) (fx+ kk 397)) ((fx< kk 623) (fx- kk 227)) (t 396)))
+             (mag (if (fx= (fxand y 1) 1) 2567483615 0))
+             (nv (fxxor (fxxor (i64-vec-ref mt src) (fxshr y 1)) mag)))
+        (mt-twist-loop! (i64-vec-set mt kk nv) (fx+ kk 1)))))
+
+  ;; Draw next tempered 32-bit unsigned word into slot 625 and return updated !i64-vec.
+  (def- mt-step-u32! ((mt !i64-vec)) -> !i64-vec
+    (let* ((idx0 (i64-vec-ref mt 624))
+           ((mt1 !i64-vec) (if (fx>= idx0 624) (mt-twist-loop! mt 0) mt))
+           (idx (if (fx>= idx0 624) 0 idx0))
+           (y0 (i64-vec-ref mt1 idx))
+           (y1 (fxxor y0 (fxshr y0 11)))
+           (y2 (fxxor y1 (fxand (fxshl y1 7) 2636928640)))
+           (y3 (fxxor y2 (fxand (fxshl y2 15) 4022730752)))
+           (y4 (fxxor y3 (fxshr y3 18))))
+      (i64-vec-set (i64-vec-set mt1 624 (fx+ idx 1)) 625 (fxand y4 4294967295))))
+
+  ;; Collect first n MT19937 32-bit outputs from seed (unit test helper for exact CPython parity).
+  (def- mt-first-loop ((mt !i64-vec) (rem i64) (acc I64List)) -> I64List
+    (if (fx<= rem 0)
+      (reverse acc)
+      (let* (((mt1 !i64-vec) (mt-step-u32! mt))
+             (w (i64-vec-ref mt1 625)))
+        (mt-first-loop mt1 (fx- rem 1) (cons w acc)))))
+
+  ;; Return first n unsigned 32-bit words of Python random.Random(seed).
+  (def mt19937-first-n ((seed i64) (n i64)) -> I64List
+    (mt-first-loop (mt-seed seed 0) n nil))
+
+  ;; Number of bits needed to represent positive integer n (matches int.bit_length()).
+  (def- bit-length-loop ((n i64) (bits i64)) -> i64
+    (if (fx<= n 0) bits (bit-length-loop (fxshr n 1) (fx+ bits 1))))
+
+  ;; Exact CPython random.Random._randbelow_with_getrandbits(n) storing result into mt[dst-slot].
+  (def- mt-randbelow-into! ((mt !i64-vec) (n i64) (shift i64) (dst-slot i64)) -> !i64-vec
+    (let* (((mt1 !i64-vec) (mt-step-u32! mt))
+           (r (fxshr (i64-vec-ref mt1 625) shift)))
+      (if (fx< r n)
+        (i64-vec-set mt1 dst-slot r)
+        (mt-randbelow-into! mt1 n shift dst-slot))))
+
+  ;; Fill k uniform indices in [0, n) into mt[base .. base + k), matching CPython _randbelow_with_getrandbits even for n=1.
+  (def- mt-fill-indices! ((mt !i64-vec) (n i64) (shift i64) (base i64) (i i64) (k i64)) -> !i64-vec
+    (if (fx>= i k)
+      mt
+      (let (((mt1 !i64-vec) (mt-randbelow-into! mt n shift (fx+ base i))))
+        (mt-fill-indices! mt1 n shift base (fx+ i 1) k))))
+
+  ;; Scan max of v[i..hi) and store 0.5 * (max + hi-val) into v[n], returning affine !f64-vec v.
+  (def- max-prefix-into-end! ((v !f64-vec) (i i64) (hi i64) (n i64) (hi-val f64) (best f64)) -> !f64-vec
+    (if (fx>= i hi)
+      (f64-vec-set v n (f64* 0.5 (f64+ best hi-val)))
+      (let ((x (f64-vec-ref v i)))
+        (max-prefix-into-end! v (fx+ i 1) hi n hi-val (if (f64> x best) x best)))))
+
+  ;; Compute in-place median of buf[0..n) and store the result into buf[n], returning affine !f64-vec buf.
+  (def- median-into-end! ((buf !f64-vec) (n i64)) -> !f64-vec
+    (cond
+      ((fx= n 1) (f64-vec-set buf 1 (f64-vec-ref buf 0)))
+      ((fx= n 2) (f64-vec-set buf 2 (f64* 0.5 (f64+ (f64-vec-ref buf 0) (f64-vec-ref buf 1)))))
+      (t
+       (let* ((mid (fxshr n 1))
+              ((sel !f64-vec) (introselect-loop! buf 0 n mid (fx* 4 n)))
+              (hi-val (f64-vec-ref sel mid)))
+         (if (fx= (fxand n 1) 1)
+           (f64-vec-set sel n hi-val)
+           (let ((v0 (f64-vec-ref sel 0)))
+             (max-prefix-into-end! sel 1 mid n hi-val v0)))))))
+
+  ;; Gather one block sample from src into dst using indices in mt[idx-base..idx-base+k), then continue into bootstrap phase.
+  (def- bs-gather-a1! ((mt !i64-vec) (va1 f64-vec) (va2 f64-vec) (vb1 f64-vec) (vb2 f64-vec)
+                       (n1 i64) (n2 i64) (m1 i64) (m2 i64)
+                       (sh-n1 i64) (sh-n2 i64) (sh-m1 i64) (sh-m2 i64)
+                       (sa !f64-vec) (sb !f64-vec) (ratios !f64-vec) (i i64) (n-boot i64) (j i64)) -> !f64-vec
+    (if (fx>= j n1)
+      (bs-gather-a2! mt va1 va2 vb1 vb2 n1 n2 m1 m2 sh-n1 sh-n2 sh-m1 sh-m2 sa sb ratios i n-boot 0)
+      (let ((r (i64-vec-ref mt (fx+ 626 j))))
+        (bs-gather-a1! mt va1 va2 vb1 vb2 n1 n2 m1 m2 sh-n1 sh-n2 sh-m1 sh-m2
+                       (f64-vec-set sa j (f64-vec-ref va1 r)) sb ratios i n-boot (fx+ j 1)))))
+
+  (def- bs-gather-a2! ((mt !i64-vec) (va1 f64-vec) (va2 f64-vec) (vb1 f64-vec) (vb2 f64-vec)
+                       (n1 i64) (n2 i64) (m1 i64) (m2 i64)
+                       (sh-n1 i64) (sh-n2 i64) (sh-m1 i64) (sh-m2 i64)
+                       (sa !f64-vec) (sb !f64-vec) (ratios !f64-vec) (i i64) (n-boot i64) (j i64)) -> !f64-vec
+    (if (fx>= j n2)
+      (bs-gather-b1! mt va1 va2 vb1 vb2 n1 n2 m1 m2 sh-n1 sh-n2 sh-m1 sh-m2 sa sb ratios i n-boot 0)
+      (let ((r (i64-vec-ref mt (fx+ (fx+ 626 n1) j))))
+        (bs-gather-a2! mt va1 va2 vb1 vb2 n1 n2 m1 m2 sh-n1 sh-n2 sh-m1 sh-m2
+                       (f64-vec-set sa (fx+ n1 j) (f64-vec-ref va2 r)) sb ratios i n-boot (fx+ j 1)))))
+
+  (def- bs-gather-b1! ((mt !i64-vec) (va1 f64-vec) (va2 f64-vec) (vb1 f64-vec) (vb2 f64-vec)
+                       (n1 i64) (n2 i64) (m1 i64) (m2 i64)
+                       (sh-n1 i64) (sh-n2 i64) (sh-m1 i64) (sh-m2 i64)
+                       (sa !f64-vec) (sb !f64-vec) (ratios !f64-vec) (i i64) (n-boot i64) (j i64)) -> !f64-vec
+    (if (fx>= j m1)
+      (bs-gather-b2! mt va1 va2 vb1 vb2 n1 n2 m1 m2 sh-n1 sh-n2 sh-m1 sh-m2 sa sb ratios i n-boot 0)
+      (let ((r (i64-vec-ref mt (fx+ (fx+ 626 (fx+ n1 n2)) j))))
+        (bs-gather-b1! mt va1 va2 vb1 vb2 n1 n2 m1 m2 sh-n1 sh-n2 sh-m1 sh-m2
+                       sa (f64-vec-set sb j (f64-vec-ref vb1 r)) ratios i n-boot (fx+ j 1)))))
+
+  (def- bs-gather-b2! ((mt !i64-vec) (va1 f64-vec) (va2 f64-vec) (vb1 f64-vec) (vb2 f64-vec)
+                       (n1 i64) (n2 i64) (m1 i64) (m2 i64)
+                       (sh-n1 i64) (sh-n2 i64) (sh-m1 i64) (sh-m2 i64)
+                       (sa !f64-vec) (sb !f64-vec) (ratios !f64-vec) (i i64) (n-boot i64) (j i64)) -> !f64-vec
+    (if (fx>= j m2)
+      (let* ((na (fx+ n1 n2))
+             (nb (fx+ m1 m2))
+             ((sa1 !f64-vec) (median-into-end! sa na))
+             (med-a (f64-vec-ref sa1 na))
+             ((sb1 !f64-vec) (median-into-end! sb nb))
+             (med-b (f64-vec-ref sb1 nb)))
+        (bootstrap-loop! mt va1 va2 vb1 vb2 n1 n2 m1 m2 sh-n1 sh-n2 sh-m1 sh-m2
+                         sa1 sb1 (f64-vec-set ratios i (f64/ med-b med-a)) (fx+ i 1) n-boot))
+      (let ((r (i64-vec-ref mt (fx+ (fx+ (fx+ 626 (fx+ n1 n2)) m1) j))))
+        (bs-gather-b2! mt va1 va2 vb1 vb2 n1 n2 m1 m2 sh-n1 sh-n2 sh-m1 sh-m2
+                       sa (f64-vec-set sb (fx+ m1 j) (f64-vec-ref vb2 r)) ratios i n-boot (fx+ j 1)))))
+
+  ;; Run n-boot block-stratified resamples filling ratios[0..n-boot) with zero per-iteration allocation.
+  (def- bootstrap-loop! ((mt !i64-vec) (va1 f64-vec) (va2 f64-vec) (vb1 f64-vec) (vb2 f64-vec)
+                         (n1 i64) (n2 i64) (m1 i64) (m2 i64)
+                         (sh-n1 i64) (sh-n2 i64) (sh-m1 i64) (sh-m2 i64)
+                         (sa !f64-vec) (sb !f64-vec) (ratios !f64-vec) (i i64) (n-boot i64)) -> !f64-vec
+    (if (fx>= i n-boot)
+      ratios
+      (let* ((na (fx+ n1 n2))
+             ((mt1 !i64-vec) (mt-fill-indices! mt n1 sh-n1 626 0 n1))
+             ((mt2 !i64-vec) (mt-fill-indices! mt1 n2 sh-n2 (fx+ 626 n1) 0 n2))
+             ((mt3 !i64-vec) (mt-fill-indices! mt2 m1 sh-m1 (fx+ 626 na) 0 m1))
+             ((mt4 !i64-vec) (mt-fill-indices! mt3 m2 sh-m2 (fx+ (fx+ 626 na) m1) 0 m2)))
+        (bs-gather-a1! mt4 va1 va2 vb1 vb2 n1 n2 m1 m2 sh-n1 sh-n2 sh-m1 sh-m2 sa sb ratios i n-boot 0))))
+
+  ;; Exact block-stratified bootstrap 95% confidence interval for median(B)/median(A) matching Python bench_h100_synthetic.py.
+  (def bootstrap-ci95-ratio ((a1 F64List) (a2 F64List) (b1 F64List) (b2 F64List) (n-boot i64) (seed i64))
+    -> (pair f64 f64)
+    (let* ((va1 (f64-vec-from-list a1))
+           (va2 (f64-vec-from-list a2))
+           (vb1 (f64-vec-from-list b1))
+           (vb2 (f64-vec-from-list b2))
+           (n1 (f64-vec-len va1))
+           (n2 (f64-vec-len va2))
+           (m1 (f64-vec-len vb1))
+           (m2 (f64-vec-len vb2))
+           (na (fx+ n1 n2))
+           (nb (fx+ m1 m2))
+           (sh-n1 (fx- 32 (bit-length-loop n1 0)))
+           (sh-n2 (fx- 32 (bit-length-loop n2 0)))
+           (sh-m1 (fx- 32 (bit-length-loop m1 0)))
+           (sh-m2 (fx- 32 (bit-length-loop m2 0)))
+           ((ratios !f64-vec) (bootstrap-loop! (mt-seed seed (fx+ na nb)) va1 va2 vb1 vb2
+                                               n1 n2 m1 m2 sh-n1 sh-n2 sh-m1 sh-m2
+                                               (f64-vec-make (fx+ na 1) 0.0)
+                                               (f64-vec-make (fx+ nb 1) 0.0)
+                                               (f64-vec-make n-boot 0.0) 0 n-boot))
+           (lo-idx (fx/ (fx* 25 n-boot) 1000))
+           (hi-idx (let ((h (fx/ (fx* 975 n-boot) 1000))) (if (fx>= h n-boot) (fx- n-boot 1) h)))
+           ((r1 !f64-vec) (introselect-loop! ratios 0 n-boot lo-idx (fx* 4 n-boot)))
+           (lo-raw (f64-vec-ref r1 lo-idx))
+           ((r2 !f64-vec) (introselect-loop! r1 lo-idx n-boot hi-idx (fx* 4 n-boot)))
+           (hi-raw (f64-vec-ref r2 hi-idx)))
+      (cons (round-f64-ties-even lo-raw 4) (round-f64-ties-even hi-raw 4))))
+
+  ;; ---- Exact IEEE-754 Binary64 Ties-to-Even Rounding (Dynamic BigInt pow10) ----
+
+  ;; Compute 10^d dynamically as an exact arbitrary-precision BigInt.
+  (def- pow10-loop ((d i64) (acc int)) -> int
+    (if (fx<= d 0) acc (pow10-loop (fx- d 1) (* acc 10))))
+
+  ;; Return exact BigInt 10^d for d >= 0.
+  (def pow10-big ((d i64)) -> int
+    (pow10-loop d 1))
+
+  ;; Compute 2^e dynamically as an exact BigInt in O(log e) multiplications.
+  (def- pow2-big-loop ((e i64) (base int) (acc int)) -> int
+    (if (fx<= e 0)
+      acc
+      (pow2-big-loop (fxshr e 1) (* base base) (if (fx= (fxand e 1) 1) (* acc base) acc))))
+
+  ;; Exact integer magnitude of round_half_to_even(|x| * 10^places), paired with sign (t iff negative and nonzero).
+  (def round-scaled-int ((x f64) (places i64)) -> (pair bool int)
+    (if (f64= x 0.0)
+      (cons nil 0)
+      (let* ((neg (f64< x 0.0))
+             (ax (if neg (f64- 0.0 x) x))
+             (bits (f64->bits ax))
+             (biased (/ bits 4503599627370496))
+             (frac (mod bits 4503599627370496))
+             (mant (if (= biased 0) frac (+ frac 4503599627370496)))
+             (exp2 (- (if (= biased 0) 1 biased) 1075))
+             (scale (pow10-big places))
+             (num (* mant scale))
+             (q (if (>= exp2 0)
+                  (* num (pow2-big-loop (if (fixnump exp2) exp2 0) 2 1))
+                  (let* ((sh (- 0 exp2))
+                         (den (pow2-big-loop (if (fixnump sh) sh 0) 2 1))
+                         (q0 (/ num den))
+                         (twice (* 2 (mod num den))))
+                    (if (or (> twice den) (and (= twice den) (= (mod q0 2) 1))) (+ q0 1) q0)))))
+        (cons (and neg (> q 0)) q))))
+
+  ;; Left-pad digit text s with ASCII '0' to width.
+  (def- zero-pad-left ((s str) (width i64)) -> str
+    (if (fx>= (len s) width) s (zero-pad-left (cat "0" s) width)))
+
+  ;; Trim trailing '0' characters from fractional digit string while keeping at least 1 digit.
+  (def- strip-frac-zeros ((s str) (n i64)) -> str
+    (if (and (fx> n 1) (fx= (byte s (fx- n 1)) 48))
+      (strip-frac-zeros s (fx- n 1))
+      (sub s 0 n)))
+
+  ;; Format finite x rounded to places decimal digits (exact binary64 ties-to-even).
+  ;; Uses fixed decimal for 1e-4 <= |v| < 1e16 (e.g. 333.0, 66.3, 1.199, 55.41) and CPython-style
+  ;; scientific notation outside that range (e.g. 5.724e-05, 1e-05, 1e+16).
+  (def format-rounded-f64 ((x f64) (places i64)) -> str
+    (let* ((sq (round-scaled-int x places))
+           (neg (car sq))
+           (q (cdr sq))
+           (pfx (if neg "-" "")))
+      (if (= q 0)
+        "0.0"
+        (let* ((ds (str q))
+               (exp10 (fx- (fx- (len ds) 1) places)))
+          (cond
+            ((or (fx< exp10 -4) (fx>= exp10 16))
+             (let* ((sig (strip-frac-zeros ds (len ds)))
+                    (mant (if (fx= (len sig) 1) sig (cat (sub sig 0 1) "." (sub sig 1 (len sig)))))
+                    (esgn (if (fx>= exp10 0) "+" "-"))
+                    (emag (if (fx>= exp10 0) exp10 (fx- 0 exp10)))
+                    (edig (zero-pad-left (str emag) 2)))
+               (cat pfx mant "e" esgn edig)))
+            ((fx<= places 0)
+             (cat pfx ds ".0"))
+            (t
+             (let* ((scale (pow10-big places))
+                    (whole (str (/ q scale)))
+                    (frac0 (zero-pad-left (str (mod q scale)) places))
+                    (frac (strip-frac-zeros frac0 (len frac0))))
+               (cat pfx whole "." frac))))))))
+
+  ;; Round finite f64 x to places decimal digits with exact IEEE-754 ties-to-even semantics.
+  (def round-f64-ties-even ((x f64) (places i64)) -> f64
+    (let ((r (j/decode (format-rounded-f64 x places))))
+      (if (and (eq (car r) 'ok) (or (numberp (cdr r)) (f64p (cdr r))))
+        (f64 (cdr r))
+        0.0)))
+
+  ;; ---- Workload Row Computation, Console Formatting, & Shallow-Compact JSON ----
+
+  ;; Computed benchmark results for one workload row.
+  (struct WorkloadRow
+    (id str)
+    (json str)
+    (result-line str)
+    (observed-eager bool)
+    (observed-compile bool))
+
+  ;; Format a 2-element f64 JSON array compactly "[a,b]".
+  (def- fmt-pair-json ((a f64) (b f64) (places i64)) -> str
+    (cat "[" (format-rounded-f64 a places) "," (format-rounded-f64 b places) "]"))
+
+  ;; Format a 2-element f64 console list matching Python "[a, b]".
+  (def- fmt-pair-py ((a f64) (b f64) (places i64)) -> str
+    (cat "[" (format-rounded-f64 a places) ", " (format-rounded-f64 b places) "]"))
+
+  ;; Compute all statistics, exact JSON row, and exact console [RESULT] line for one completed workload.
+  (def build-workload-row ((w Workload) (ro-probe F64List) (ma-probe F64List)
+                           (ea-a1 F64List) (ea-b1 F64List) (ea-b2 F64List) (ea-a2 F64List)
+                           (c-a1 F64List) (c-b1 F64List) (c-b2 F64List) (c-a2 F64List)
+                           (nodes i64) (vram f64)) -> WorkloadRow
+    (let* ((ro-med (median-f64-list ro-probe))
+           (ma-med (median-f64-list ma-probe))
+           (best-mode (if (f64< ma-med ro-med) "max-autotune" "reduce-overhead"))
+           (ea-a-m1 (median-f64-list ea-a1))
+           (ea-a-m2 (median-f64-list ea-a2))
+           (ea-b-m1 (median-f64-list ea-b1))
+           (ea-b-m2 (median-f64-list ea-b2))
+           (eager-alien-med (median-f64-list (append ea-a1 ea-a2)))
+           (eager-med (median-f64-list (append ea-b1 ea-b2)))
+           (eager-ci (bootstrap-ci95-ratio ea-a1 ea-a2 ea-b1 ea-b2 4000 42))
+           (a-m1 (median-f64-list c-a1))
+           (a-m2 (median-f64-list c-a2))
+           (b-m1 (median-f64-list c-b1))
+           (b-m2 (median-f64-list c-b2))
+           (alien-med (median-f64-list (append c-a1 c-a2)))
+           (comp-med (median-f64-list (append c-b1 c-b2)))
+           (comp-ci (bootstrap-ci95-ratio c-a1 c-a2 c-b1 c-b2 4000 42))
+           (both-blocks (and (f64< a-m1 b-m1) (f64< a-m2 b-m2) (f64> (car comp-ci) 1.0)))
+           (eager-both (and (f64< ea-a-m1 ea-b-m1) (f64< ea-a-m2 ea-b-m2) (f64> (car eager-ci) 1.0)))
+           (verdict (if both-blocks "observed_faster_both_blocks" "unresolved"))
+           (sp-eager (f64/ eager-med eager-alien-med))
+           (sp-comp (f64/ comp-med alien-med))
+           (margin (round-f64-ties-even (f64- (round-f64-ties-even comp-med 2) (round-f64-ties-even alien-med 2)) 2))
+           (res-str (cat (str (workload-height w)) "x" (str (workload-width w))))
+           (alien-s (format-rounded-f64 alien-med 2))
+           (comp-s (format-rounded-f64 comp-med 2))
+           (vram-s (format-rounded-f64 vram 2))
+           (sp-comp-s (format-rounded-f64 sp-comp 4))
+           (row-json
+             (cat "{\"id\":" (j/encode (workload-id w))
+                  ",\"arch\":" (j/encode (workload-arch w))
+                  ",\"resolution\":" (j/encode res-str)
+                  ",\"batch\":" (str (workload-batch w))
+                  ",\"steps\":" (str (workload-steps w))
+                  ",\"scheduler\":" (j/encode (workload-scheduler w))
+                  ",\"iters_per_block\":" (str (workload-iters w))
+                  ",\"compile_mode_selected\":" (j/encode best-mode)
+                  ",\"compile_probe\":{\"reduce_overhead_ms\":" (format-rounded-f64 ro-med 2)
+                  ",\"max_autotune_ms\":" (format-rounded-f64 ma-med 2) "}"
+                  ",\"alien_ms\":" alien-s
+                  ",\"alien_block_medians_ms\":" (fmt-pair-json a-m1 a-m2 2)
+                  ",\"alien_eager_ms\":" (format-rounded-f64 eager-alien-med 2)
+                  ",\"alien_eager_block_medians_ms\":" (fmt-pair-json ea-a-m1 ea-a-m2 2)
+                  ",\"alien_graph_nodes\":" (str nodes)
+                  ",\"alien_slab_peak_gib\":" vram-s
+                  ",\"pytorch_eager_ms\":" (format-rounded-f64 eager-med 2)
+                  ",\"pytorch_eager_block_medians_ms\":" (fmt-pair-json ea-b-m1 ea-b-m2 2)
+                  ",\"pytorch_compile_ms\":" comp-s
+                  ",\"pytorch_compile_block_medians_ms\":" (fmt-pair-json b-m1 b-m2 2)
+                  ",\"speedup_vs_eager\":" (format-rounded-f64 sp-eager 4)
+                  ",\"speedup_vs_eager_conditional_ci95\":" (fmt-pair-json (car eager-ci) (cdr eager-ci) 4)
+                  ",\"speedup_vs_compile\":" sp-comp-s
+                  ",\"speedup_vs_compile_conditional_ci95\":" (fmt-pair-json (car comp-ci) (cdr comp-ci) 4)
+                  ",\"compile_margin_ms\":" (format-rounded-f64 margin 2)
+                  ",\"observed_faster_eager\":" (if eager-both "true" "false")
+                  ",\"observed_faster_compile_both_blocks\":" (if both-blocks "true" "false")
+                  ",\"verdict_compile\":" (j/encode verdict) "}"))
+           (res-line
+             (cat "[RESULT] " (workload-id w) ": alien=" alien-s "ms blocks=" (fmt-pair-py a-m1 a-m2 2)
+                  " slab=" vram-s "GiB nodes=" (str nodes)
+                  " vs compile[" best-mode "]=" comp-s "ms blocks=" (fmt-pair-py b-m1 b-m2 2)
+                  " (" sp-comp-s "x ci95=" (fmt-pair-py (car comp-ci) (cdr comp-ci) 4)
+                  " verdict=" verdict ")\n")))
+      (make-workloadrow (workload-id w) row-json res-line eager-both both-blocks)))
+
+  ;; Return the console [RESULT] line for a completed workload row.
+  (def format-result-line ((row WorkloadRow)) -> str
+    (workloadrow-result-line row))
+
+  ;; Exact protocol text matching results_h100.json while documenting the pure-Alien driver.
+  (def- protocol-text () -> str
+    (cat "Synthetic-topology isolated-subprocess true A-B-B-A benchmark "
+         "(bench/ml/diffusion/bench_h100_synthetic.aln with PyTorch worker bench/ml/diffusion/bench_h100_synthetic.py, "
+         "10 validated finite positive iterations per half-block = 20 per arm) comparing AlienDiffusion (loading "
+         "generated exact-topology synthetic BF16 safetensors checkpoints) against an equivalent-topology synthetic "
+         "pure-PyTorch nn.Module harness (independently initialized BF16 weights, identical cond.safetensors inputs "
+         "z0 / class_ids / prompt_embeds / pooled_prompt_embeds, matched host RGB8 uint8 copy --bench-include-rgb8, "
+         "non-identity rotary frequencies, and per-scheduler step structure, probing both reduce-overhead and "
+         "max-autotune and selecting the faster compiled mode; distinct from real-checkpoint Gate A/B in results.json). "
+         "Both Alien and PyTorch half-block medians for both eager and compile A-B-B-A sequences and within-sequence "
+         "block-stratified bootstrap 95% conditional intervals (conditional_ci95) are recorded; alien_slab_peak_gib "
+         "reports the CLI's planned weight+working VRAM slab footprint (peak_gib)."))
+
+  ;; Count wins_vs_eager and wins_vs_compile_both_blocks across rows.
+  (def- count-summary ((rows (list WorkloadRow)) (we i64) (wc i64) (tot i64)) -> (tuple i64 i64 i64)
+    (if (null rows)
+      (vec we wc tot)
+      (let ((r (car rows)))
+        (count-summary (cdr rows)
+                       (if (workloadrow-observed-eager r) (fx+ we 1) we)
+                       (if (workloadrow-observed-compile r) (fx+ wc 1) wc)
+                       (fx+ tot 1)))))
+
+  ;; Render 4-space indented compact JSON workload lines.
+  (def- render-row-lines ((rows (list WorkloadRow)) (acc StrList)) -> str
+    (if (null rows)
+      (string-join (reverse acc) ",\n")
+      (render-row-lines (cdr rows) (cons (cat "    " (workloadrow-json (car rows))) acc))))
+
+  ;; Render complete shallow-compact results_h100.json document matching results_h100.json layout.
+  (def render-results-json ((dev DeviceInfo) (rows (list WorkloadRow))) -> str
+    (let* ((sc (count-summary rows 0 0 0))
+           (wl-block (if (null rows)
+                       "  \"workloads\": [],\n"
+                       (cat "  \"workloads\": [\n" (render-row-lines rows nil) "\n  ],\n"))))
+      (cat "{\n"
+           "  \"device_arch\": " (j/encode (deviceinfo-device-arch dev)) ",\n"
+           "  \"cuda\": " (j/encode (deviceinfo-cuda dev)) ",\n"
+           "  \"torch\": " (j/encode (deviceinfo-torch dev)) ",\n"
+           "  \"protocol\": " (j/encode (protocol-text)) ",\n"
+           wl-block
+           "  \"summary\": {\"wins_vs_eager\":" (str (at sc 0))
+           ",\"wins_vs_compile_both_blocks\":" (str (at sc 1))
+           ",\"total_workloads\":" (str (at sc 2)) "}\n"
+           "}\n")))
+
+  ;; Format final [OK] stdout confirmation line matching bench_h100_synthetic.py.
+  (def format-ok-line ((out-path str) (rows (list WorkloadRow))) -> str
+    (let ((sc (count-summary rows 0 0 0)))
+      (cat "[OK] Wrote " out-path " ({'wins_vs_eager': " (str (at sc 0))
+           ", 'wins_vs_compile_both_blocks': " (str (at sc 1))
+           ", 'total_workloads': " (str (at sc 2)) "})\n")))
+
+  ;; ---- Strict /proc/self/limits, /proc/self/fdinfo/<fd>, and /proc/<pid>/stat Parsers ----
+
+  ;; Parsed RLIMIT_FSIZE soft limit: unlimited, effective finite int limit (soft > INT64_MAX becomes 0), or invalid.
+  (data FsizeLimit
+    (FsizeUnlimited)
+    (FsizeFinite (limit int))
+    (FsizeInvalid))
+
+  ;; Parsed /proc/self/fdinfo/<fd> fields with exact int pos <= INT64_MAX and 32-bit unsigned octal flags.
+  (struct FdInfo (pos int) (flags i64) (append? bool))
+
+  ;; Parsed /proc/<pid>/stat fields after the last ") ".
+  (struct ProcStat (state str) (ppid i64) (pgrp i64) (sid i64) (starttime int))
+
+  ;; Snapshot of one live process used for pure PID-reuse-safe process-family closure.
+  (struct ProcNode (pid i64) (ppid i64) (pgrp i64) (sid i64) (starttime int))
+
+  ;; True for ASCII space (32) or horizontal tab (9).
+  (def- hspace-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Skip horizontal spaces/tabs in s[lo..hi).
+  (def- skip-hspace ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx< lo hi) (hspace-p (byte s lo))) (skip-hspace s (fx+ lo 1) hi) lo))
+
+  ;; Advance to first horizontal space/tab in s[lo..hi), or hi.
+  (def- find-hspace ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx< lo hi) (not (hspace-p (byte s lo)))) (find-hspace s (fx+ lo 1) hi) lo))
+
+  ;; Skip any ASCII whitespace in s[lo..hi).
+  (def- skip-blanks ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx< lo hi) (blank-p (byte s lo))) (skip-blanks s (fx+ lo 1) hi) lo))
+
+  ;; Strip leading '0' digits from a non-empty all-digit token, keeping "0".
+  (def- strip-leading-zeros ((s str) (i i64)) -> str
+    (if (and (fx< (fx+ i 1) (len s)) (fx= (byte s i) 48))
+      (strip-leading-zeros s (fx+ i 1))
+      (sub s i (len s))))
+
+  ;; Compare equal-length normalized unsigned decimal strings: true iff a <= b.
+  (def- udec-eq-le ((a str) (b str) (i i64)) -> bool
+    (if (fx>= i (len a))
+      t
+      (let ((ba (byte a i)) (bb (byte b i)))
+        (cond ((fx< ba bb) t) ((fx> ba bb) nil) (t (udec-eq-le a b (fx+ i 1)))))))
+
+  ;; Compare normalized unsigned decimal strings: true iff a <= b.
+  (def- udec-le ((a str) (b str)) -> bool
+    (cond ((fx< (len a) (len b)) t) ((fx> (len a) (len b)) nil) (t (udec-eq-le a b 0))))
+
+  ;; Validate a finite unsigned 64-bit Linux rlim_t token (1..20 digits, <= 2^64 - 2 = 18446744073709551614).
+  ;; Rejects >= 2^64 - 1 (RLIM_INFINITY).
+  (def- parse-rlim-u64 ((tok str)) -> (? str)
+    (let ((n (len tok)))
+      (if (and (fx> n 0) (fx<= n 20) (all-digits-range? tok 0 n))
+        (let ((norm (strip-leading-zeros tok 0)))
+          (if (udec-le norm "18446744073709551614") norm nil))
+        nil)))
+
+  ;; Validate one complete column-0 "Max file size" row in limits[i..nl).
+  ;; Finite soft > INT64_MAX (with valid soft <= hard <= 2^64 - 2) maps to effective limit 0 (refused cleanly without SIGXFSZ).
+  (def- parse-fsize-row ((limits str) (i i64) (nl i64)) -> FsizeLimit
+    (let ((p (fx+ i 13)))
+      (if (or (fx>= p nl) (not (hspace-p (byte limits p))))
+        (FsizeInvalid)
+        (let* ((s0 (skip-hspace limits p nl)) (s1 (find-hspace limits s0 nl)))
+          (if (or (fx<= s1 s0) (fx>= s1 nl))
+            (FsizeInvalid)
+            (let* ((h0 (skip-hspace limits s1 nl)) (h1 (find-hspace limits h0 nl)))
+              (if (or (fx<= h1 h0) (fx>= h1 nl))
+                (FsizeInvalid)
+                (let* ((u0 (skip-hspace limits h1 nl)) (u1 (find-hspace limits u0 nl)))
+                  (if (or (fx<= u1 u0)
+                          (not (equal (sub limits u0 u1) "bytes"))
+                          (not (fx= (skip-hspace limits u1 nl) nl)))
+                    (FsizeInvalid)
+                    (let ((soft (sub limits s0 s1)) (hard (sub limits h0 h1)))
+                      (if (equal soft "unlimited")
+                        (if (equal hard "unlimited") (FsizeUnlimited) (FsizeInvalid))
+                        (let ((sn (parse-rlim-u64 soft)))
+                          (cond
+                            ((null sn) (FsizeInvalid))
+                            ((equal hard "unlimited")
+                             (let ((sval (integer-in sn 0 9223372036854775807)))
+                               (if (null sval) (FsizeFinite 0) (FsizeFinite sval))))
+                            (t (let ((hn (parse-rlim-u64 hard)))
+                                 (if (and (not (null hn)) (udec-le sn hn))
+                                   (let ((sval (integer-in sn 0 9223372036854775807)))
+                                     (if (null sval) (FsizeFinite 0) (FsizeFinite sval)))
+                                   (FsizeInvalid)))))))))))))))))
+
+  ;; Full-document strict scan of /proc/self/limits: every line must end with '\n' with no CR ('\r'),
+  ;; and contain exactly one column-0 "Max file size" row (rejecting indented or duplicate rows).
+  (def- scan-limits-loop ((limits str) (i i64) (found FsizeLimit) (seen bool)) -> FsizeLimit
+    (if (fx>= i (len limits))
+      (if seen found (FsizeInvalid))
+      (let ((nl (string-find limits "\n" i)))
+        (if (or (fx< nl 0) (and (fx> nl i) (fx= (byte limits (fx- nl 1)) 13)))
+          (FsizeInvalid)
+          (let ((j (skip-blanks limits i nl)))
+            (if (and (fx>= (fx- nl j) 13) (string-eq-at limits j "Max file size"))
+              (if (or (not (fx= j i)) seen)
+                (FsizeInvalid)
+                (let ((row (parse-fsize-row limits i nl)))
+                  (match row
+                    ((FsizeInvalid) (FsizeInvalid))
+                    (_ (scan-limits-loop limits (fx+ nl 1) row t)))))
+              (scan-limits-loop limits (fx+ nl 1) found seen)))))))
+
+  ;; Parse /proc/self/limits strictly into FsizeUnlimited, FsizeFinite (with soft > INT64_MAX -> 0), or FsizeInvalid.
+  (def parse-fsize-limit ((limits str)) -> FsizeLimit
+    (scan-limits-loop limits 0 (FsizeInvalid) nil))
+
+  ;; True when /proc/self/limits is valid and admits writing a file of size bytes without SIGXFSZ.
+  ;; Finite soft > INT64_MAX clamps to effective limit 0, refusing any real write >= 1 cleanly.
+  (def limit-admits? ((limits str) (size int)) -> bool
+    (if (< size 0)
+      nil
+      (match (parse-fsize-limit limits)
+        ((FsizeUnlimited) t)
+        ((FsizeInvalid) nil)
+        ((FsizeFinite lim) (<= size lim)))))
+
+  ;; True iff /proc/self/limits parses cleanly and RLIMIT_FSIZE soft+hard are literally unlimited.
+  (def limit-unlimited? ((limits str)) -> bool
+    (match (parse-fsize-limit limits)
+      ((FsizeUnlimited) t)
+      (_ nil)))
+
+  ;; Parse 1..22 octal digits into an unsigned 32-bit integer <= 037777777777 (4294967295), or nil.
+  (def- parse-octal-u32-loop ((s str) (i i64) (end i64) (acc int)) -> (? i64)
+    (if (fx>= i end)
+      (if (and (<= acc 4294967295) (fixnump acc)) acc nil)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 55))
+          (let ((nxt (+ (* acc 8) (fx- b 48))))
+            (if (> nxt 4294967295) nil (parse-octal-u32-loop s (fx+ i 1) end nxt)))
+          nil))))
+
+  ;; Parse a 32-bit unsigned octal flags value (<= 037777777777) in s[lo..hi), or nil.
+  (def- parse-octal-u32 ((s str) (lo i64) (hi i64)) -> (? i64)
+    (let ((n (fx- hi lo)))
+      (if (and (fx> n 0) (fx<= n 22))
+        (parse-octal-u32-loop s lo hi 0)
+        nil)))
+
+  ;; Single-pass strict parser for /proc/self/fdinfo/<fd>:
+  ;; - Every line must terminate in '\n'.
+  ;; - Rejects any non-col0 / malformed-before-canonical "pos:" or "flags:" line immediately.
+  ;; - Requires literal tab after "pos:" and "flags:", exact-once occurrence of each,
+  ;;   pos <= INT64_MAX, and 32-bit unsigned octal flags <= 037777777777.
+  (def- parse-fdinfo-loop ((info str) (i i64) (has-pos bool) (pos int) (has-fl bool) (fl i64)) -> (? FdInfo)
+    (if (fx>= i (len info))
+      (if (and has-pos has-fl)
+        (make-fdinfo pos fl (fx= (fxand fl 1024) 1024))
+        nil)
+      (let ((nl (string-find info "\n" i)))
+        (if (or (fx< nl 0) (and (fx> nl i) (fx= (byte info (fx- nl 1)) 13)))
+          nil
+          (let ((j (skip-blanks info i nl)))
+            (cond
+              ((and (fx>= (fx- nl j) 4) (string-eq-at info j "pos:"))
+               (if (or (not (fx= j i)) has-pos (fx<= (fx- nl i) 5) (not (fx= (byte info (fx+ i 4)) 9)))
+                 nil
+                 (let ((pv (integer-in (sub info (fx+ i 5) nl) 0 9223372036854775807)))
+                   (if (null pv)
+                     nil
+                     (parse-fdinfo-loop info (fx+ nl 1) t pv has-fl fl)))))
+              ((and (fx>= (fx- nl j) 6) (string-eq-at info j "flags:"))
+               (if (or (not (fx= j i)) has-fl (fx<= (fx- nl i) 7) (not (fx= (byte info (fx+ i 6)) 9)))
+                 nil
+                 (let ((fv (parse-octal-u32 info (fx+ i 7) nl)))
+                   (if (null fv)
+                     nil
+                     (parse-fdinfo-loop info (fx+ nl 1) has-pos pos t fv)))))
+              (t (parse-fdinfo-loop info (fx+ nl 1) has-pos pos has-fl fl))))))))
+
+  ;; Parse /proc/self/fdinfo/<fd> in a single pass, returning FdInfo or nil.
+  (def parse-fdinfo ((info str)) -> (? FdInfo)
+    (parse-fdinfo-loop info 0 nil 0 nil 0))
+
+  ;; True when writing byte-len bytes to a regular file fd with given limits, fdinfo, and st_size fits within RLIMIT_FSIZE.
+  ;; Uses st_size when O_APPEND (02000 = 1024) is set, else pos:. Fails closed on any malformed limits or fdinfo.
+  (def fd-limit-admits? ((limits str) (fdinfo str) (file-size int) (byte-len i64)) -> bool
+    (if (or (< file-size 0) (fx< byte-len 0))
+      nil
+      (let ((fi (parse-fdinfo fdinfo)))
+        (if (null fi)
+          nil
+          (let ((start (if (fdinfo-append? fi) file-size (fdinfo-pos fi))))
+            (limit-admits? limits (+ start byte-len)))))))
+
+  ;; Find index of last ") " in /proc/<pid>/stat scanning backwards from i, or -1.
+  (def- last-rparen-space ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((and (fx= (byte s i) 41) (fx< (fx+ i 1) (len s)) (fx= (byte s (fx+ i 1)) 32)) i)
+      (t (last-rparen-space s (fx- i 1)))))
+
+  ;; Skip ASCII spaces starting at i.
+  (def- skip-sp ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx= (byte s i) 32)) (skip-sp s (fx+ i 1)) i))
+
+  ;; Split space-separated tokens from column i.
+  (def- split-sp ((s str) (i i64) (acc StrList)) -> StrList
+    (let ((j (skip-sp s i)))
+      (if (fx>= j (len s))
+        (reverse acc)
+        (let ((sp (string-find s " " j)))
+          (if (fx< sp 0)
+            (reverse (cons (trim-range s j (len s)) acc))
+            (split-sp s (fx+ sp 1) (cons (sub s j sp) acc)))))))
+
+  ;; Parse /proc/<pid>/stat into ProcStat(state, ppid, pgrp, sid, starttime), or nil if malformed.
+  (def parse-proc-stat ((text str)) -> (? ProcStat)
+    (let ((rp (last-rparen-space text (fx- (len text) 1))))
+      (if (fx< rp 0)
+        nil
+        (let ((fs (split-sp text (fx+ rp 2) nil)))
+          (if (fx< (length fs) 20)
+            nil
+            (let ((st (nth 0 fs))
+                  (ppid (integer-in (nth 1 fs) 0 2147483647))
+                  (pgrp (integer-in (nth 2 fs) 0 2147483647))
+                  (sid (integer-in (nth 3 fs) 0 2147483647))
+                  (start (integer-in (nth 19 fs) 0 9223372036854775807)))
+              (if (or (null ppid) (null pgrp) (null sid) (null start)
+                      (not (fixnump ppid)) (not (fixnump pgrp)) (not (fixnump sid)))
+                nil
+                (make-procstat st ppid pgrp sid start))))))))
+
+  ;; True when any marked live process holds pgrp == pgid or sid == pgid.
+  (def- marked-holds-pgid? ((all (list ProcNode)) (marked (map i64 int)) (pgid i64)) -> bool
+    (cond
+      ((null all) nil)
+      ((let ((p (car all)))
+         (and (has marked (procnode-pid p))
+              (or (fx= (procnode-pgrp p) pgid) (fx= (procnode-sid p) pgid))))
+       t)
+      (t (marked-holds-pgid? (cdr all) marked pgid))))
+
+  ;; Decide whether recorded session root (pgid, rstart) is still active (t) or retired (nil).
+  ;; leader-stat is the current /proc/<pgid>/stat (or nil if absent).
+  ;; If /proc/<pgid>/stat has a different starttime, PID pgid was recycled -> ALWAYS retire (nil).
+  ;; If /proc/<pgid>/stat matches rstart -> active (t).
+  ;; If /proc/<pgid>/stat is absent -> active ONLY while a live marked member still holds pgrp/sid == pgid.
+  (def retire-gone-roots ((leader-stat (? ProcStat)) (all (list ProcNode)) (marked (map i64 int))
+                          (pgid i64) (rstart int)) -> bool
+    (cond
+      ((or (fx<= pgid 1) (<= rstart 0)) nil)
+      ((not (null leader-stat)) (= (procstat-starttime leader-stat) rstart))
+      (t (marked-holds-pgid? all marked pgid))))
+
+  ;; Seed initial family map (pid -> starttime) from verified marked processes plus active session root members.
+  (def- seed-family ((all (list ProcNode)) (marked (map i64 int)) (pgid i64) (rstart int)
+                     (root-active? bool) (acc (map i64 int))) -> (map i64 int)
+    (if (null all)
+      acc
+      (let* ((p (car all))
+             (pid (procnode-pid p))
+             (st (procnode-starttime p))
+             (hit (or (has marked pid)
+                      (and root-active?
+                           (or (fx= (procnode-pgrp p) pgid) (fx= (procnode-sid p) pgid))
+                           (>= st rstart)))))
+        (seed-family (cdr all) marked pgid rstart root-active? (if hit (put acc pid st) acc)))))
+
+  ;; Single fixpoint expansion step: add children of any live family member and session/pgrp members of any live family pid.
+  (def- expand-family-pass ((all (list ProcNode)) (fam (map i64 int)) (added bool)) -> (pair (map i64 int) bool)
+    (if (null all)
+      (cons fam added)
+      (let* ((p (car all))
+             (pid (procnode-pid p)))
+        (if (has fam pid)
+          (expand-family-pass (cdr all) fam added)
+          (let* ((st (procnode-starttime p))
+                 (p-st (get-or fam (procnode-ppid p) -1))
+                 (g-st (get-or fam (procnode-pgrp p) -1))
+                 (s-st (get-or fam (procnode-sid p) -1))
+                 (hit (or (and (>= p-st 0) (>= st p-st))
+                          (and (>= g-st 0) (>= st g-st))
+                          (and (>= s-st 0) (>= st s-st)))))
+            (if hit
+              (expand-family-pass (cdr all) (put fam pid st) t)
+              (expand-family-pass (cdr all) fam added)))))))
+
+  ;; Repeat expansion until fixpoint (bounded by count of live processes).
+  (def- expand-family-loop ((all (list ProcNode)) (fam (map i64 int))) -> (map i64 int)
+    (let ((r (expand-family-pass all fam nil)))
+      (if (cdr r) (expand-family-loop all (car r)) (car r))))
+
+  ;; Filter all live processes down to those present in fam.
+  (def- collect-family ((all (list ProcNode)) (fam (map i64 int)) (acc (list ProcNode))) -> (list ProcNode)
+    (if (null all)
+      (reverse acc)
+      (let ((p (car all)))
+        (collect-family (cdr all) fam (if (has fam (procnode-pid p)) (cons p acc) acc)))))
+
+  ;; Compute exact PID-reuse-safe process family for a benchmark job from /proc snapshot.
+  (def proc-family ((all (list ProcNode)) (marked (map i64 int)) (leader-stat (? ProcStat))
+                    (pgid i64) (rstart int)) -> (list ProcNode)
+    (let* ((active? (retire-gone-roots leader-stat all marked pgid rstart))
+           (fam0 (seed-family all marked pgid rstart active? (map)))
+           (fam1 (if (= (map-len fam0) 0) fam0 (expand-family-loop all fam0))))
+      (collect-family all fam1 nil))))

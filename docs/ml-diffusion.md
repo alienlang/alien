@@ -215,19 +215,31 @@ row (`dit_256_b4_dpm25`, `1.001x`, `conditional_ci95` crossing `1.0x`) labeled `
 
 ## Hopper `sm_90a` Synthetic Benchmark Results (1x Exclusive NVIDIA H100 80GB)
 
-Measured on a single exclusive NVIDIA H100 80GB (`sm_90`, 132 SMs, CUDA 13.3, PyTorch `2.17.0a0`
-pre-release) using the checked-in reproducible script
-[`bench/ml/diffusion/bench_h100_synthetic.py`](../bench/ml/diffusion/bench_h100_synthetic.py) (raw JSON:
-[`bench/ml/diffusion/results_h100.json`](../bench/ml/diffusion/results_h100.json)): true isolated-subprocess
-A-B-B-A order per comparator (`A1 -> B1 -> B2 -> A2`, 10 validated finite positive iterations per half-block
-= 20 measured iterations per arm), comparing AlienDiffusion (loading generated exact-topology synthetic BF16
-safetensors checkpoints) against an equivalent-topology synthetic pure-PyTorch `nn.Module` harness
-(initialized with BF16 weights, sharing identical `cond.safetensors` inputs `z0` / `class_ids` /
-`prompt_embeds` / `pooled_prompt_embeds`, matched host RGB8 uint8 copy `--bench-include-rgb8`, non-identity
-rotary frequencies, and per-scheduler step structure, probing both `torch.compile` `reduce-overhead` and
-`max-autotune` and selecting the faster compiled mode; distinct from the real-checkpoint A100 Gate A/B suite
-in `results.json`), with within-sequence block-stratified bootstrap 95% conditional intervals
-(`conditional_ci95`). On this synthetic-topology H100 suite, AlienDiffusion sweeps **6/6 (100%)** against
+Historical H100 measurements below (raw JSON:
+[`bench/ml/diffusion/results_h100.json`](../bench/ml/diffusion/results_h100.json)) were recorded on a single
+exclusive NVIDIA H100 80GB (`sm_90`, 132 SMs, CUDA 13.3, PyTorch `2.17.0a0` pre-release) by the original
+standalone `bench/ml/diffusion/bench_h100_synthetic.py` harness. New runs are orchestrated by the Pure-Alien
+driver [`bench/ml/diffusion/bench_h100_synthetic.aln`](../bench/ml/diffusion/bench_h100_synthetic.aln)
+(capability-free `--caps none` core
+[`bench_h100_synthetic_core.aln`](../bench/ml/diffusion/bench_h100_synthetic_core.aln), generating
+byte-for-byte SHA-256 identical NumPy PCG64+Ziggurat BF16/F32/I32 safetensors fixtures and driving the
+shrunk PyTorch worker [`bench/ml/diffusion/bench_h100_synthetic.py`](../bench/ml/diffusion/bench_h100_synthetic.py)
+with unchanged module structure and RNG initialization order). Intentional hardening changes in the
+Pure-Alien driver: all CLI arguments are validated strictly before honoring `--help` (invalid ones exit `2`), `--out-json`
+must name a new or existing regular non-symlink file published atomically at exact mode `0644`, `--python-bin`
+defaults to `python3` resolved on absolute `PATH` entries (with `--worker-py` defaulting relative to the
+script/executable), and direct compiled ELF plus warm-cached `alien-run` enforce closed-stdio and
+`RLIMIT_FSIZE` guards (whereas `alien-run --no-cache` compiles a fresh binary under the caller's
+`RLIMIT_FSIZE` before driver startup). Both the recorded run and the Pure-Alien driver execute true
+isolated-subprocess A-B-B-A order per comparator (`A1 -> B1 -> B2 -> A2`, 10 validated finite positive
+iterations per half-block = 20 measured iterations per arm), comparing AlienDiffusion (loading generated
+exact-topology synthetic BF16 safetensors checkpoints) against an equivalent-topology synthetic pure-PyTorch
+`nn.Module` harness (initialized with BF16 weights, sharing identical `cond.safetensors` inputs `z0` /
+`class_ids` / `prompt_embeds` / `pooled_prompt_embeds`, matched host RGB8 uint8 copy `--bench-include-rgb8`,
+non-identity rotary frequencies, and per-scheduler step structure, probing both `torch.compile`
+`reduce-overhead` and `max-autotune` and selecting the faster compiled mode; distinct from the real-checkpoint
+A100 Gate A/B suite in `results.json`), with within-sequence block-stratified bootstrap 95% conditional
+intervals (`conditional_ci95`). On this synthetic-topology H100 suite, AlienDiffusion sweeps **6/6 (100%)** against
 both PyTorch eager (`1.489x`-`3.656x`) and the faster of `torch.compile` `reduce-overhead` / `max-autotune`
 (`1.050x`-`1.221x`), with both half-blocks faster and `conditional_ci95` strictly above `1.0x` on all 6
 workloads:
@@ -247,6 +259,9 @@ make verify-diffusion
 
 # Full CPU verification: manifest & ABBA harness suites + host UBSan/Valgrind + Pure-Alien Wave 1 & Wave 3 + Lean + 6-case slab diff
 make check-diffusion
+
+# GPU-free synthetic H100/A100 diffusion A-B-B-A driver test suite
+make test-ml-diffusion-synth
 
 # Run Gate B true A-B-B-A benchmark harness (Pure-Alien orchestrator + minimal PyTorch rival worker)
 ./build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion bench/ml/diffusion/bench_abba.aln \

@@ -1,0 +1,1378 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/diffusion/bench_h100_synthetic_test.aln -- End-to-end regression and adversarial hardening
+;;; suite for bench/ml/diffusion/bench_h100_synthetic.aln and bench_h100_synthetic_core.aln.
+;;;
+;;; Covers:
+;;;   1. Pure core checks (--caps none): exact BF16 safetensors header & NumPy PCG64+Ziggurat payload
+;;;      SHA-256 parity (DiT/FLUX/VAE & cond_dit/cond_flux), all 6 config JSONs, full 6-workload catalog,
+;;;      Alien/PyTorch/device-info argv builders, CLI pre-help validation, introselect/BFPRT, CPython
+;;;      MT19937 bootstrap_ci95_ratio (incl. singleton strata), verdict logic ("unresolved"), BigInt
+;;;      ties-to-even rounding, /proc parsers, and PID-reuse-safe retire-gone-roots / proc-family.
+;;;   2. Real n=20,000 anti-median-of-3 killer wall-clock assertion (< 25 ms clean vs > 700 ms mutated).
+;;;   3. Shrunk Python worker parity check (<= 305 LOC, py_compile, exact 256 DiT module calls/step,
+;;;      exact HEAD^ VaeDec RNG init order, CFG=4.0, synchronize count, compile vs eager, FluxDbl MLP).
+;;;   4. Full E2E ABBA benchmark (compiled ELF and alien-run) with mock Alien + mock PyTorch worker:
+;;;      exact HEAD^ BF16 tile & cond_*.safetensors SHA-256 parity, exact 6 config JSONs, distinct
+;;;      pre-created per-workload Inductor/Triton cache dirs, compile vs eager graph_nodes, exact golden
+;;;      results_h100.json, [RESULT]/[OK] lines, umask 077 / 000 / 0200 / 0777 exact 0644, nested 0755
+;;;      ancestor dir creation & fsync, locked-scratch cleanup, leftover-grandchild sweep, and default
+;;;      --worker-py resolution from an unrelated working directory.
+;;;   5. CLI validation before --help (exit 2), preflight failures (0555 dir, file/.., missing/..,
+;;;      symlinks, special files, missing --worker-py), and non-zero rc checks even with valid stdout.
+;;;   6. Closed-stdio guards (0<&- 1>&- and 0<&- 2>&-) across ELF, warm alien-run, and alien-run --no-cache.
+;;;   7. Live prlimit RLIMIT_FSIZE matrix (0:, 1MB scratch refusal, 3.5MB with 4MB FIFO noise and leftover
+;;;      grandchild sweep, 100MB full checkpoint size check, 4096:2^63, 2^63:unlimited, cumulative stdout,
+;;;      shared alien-run >f 2>&1).
+;;;   8. Bind-mounted fake /proc/self/limits & /proc/self/fdinfo/1 (including malformed tail at byte 65,536
+;;;      and >256 KiB oversize), missing setsid, missing rm (fail-closed watchdog), and missing mkfifo.
+;;;   9. Locked 000/600/444 cwd parents (using setpriv cap-drop when uid 0).
+;;;  10. Prompt signal teardown (< 5s, with same-session env -i child and separate-pgrp child): INT, TERM,
+;;;      HUP, QUIT, KILL on ELF; wrapper SIGKILL (no hang); TERM & KILL on alien-run (warm cache, finite
+;;;      RLIMIT_FSIZE, and --no-cache).
+;;;  11. Live PID-reuse safety under small pid_max=1600 namespace (0 bystander setsid processes killed).
+;;;  12. strace pread64:EIO, pread64 short readback, fsync:EIO (file & dir), ancestor fsync, renameat2:EACCES,
+;;;      and pre-renameat2 SIGTERM / SIGHUP / SIGKILL injection verifying 0 stray staged siblings and
+;;;      byte- and inode-identical previous --out-json.
+;;;
+;;; Usage (from repo root):
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion \
+;;;     tests/ml/diffusion/bench_h100_synthetic_test.aln
+
+(import bench_h100_synthetic_core :as core)
+(import bench_h100_synthetic_core_checks :as checks)
+(import sh :as sh)
+
+(type StrList (list str))
+(type EnvPairs (list (pair str (? str))))
+(type ExecRes (tuple i64 str str))
+
+;; Test execution context.
+(struct Ctx (root str) (cmd StrList) (env EnvPairs) (py str))
+
+;; ---- Helpers ----
+
+;; Raise with label on failed assertion.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "bench_h100_synthetic_test: " label))))
+
+;; Execute a test setup tool and fail the suite on non-zero status.
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") ": " (at r 2)))))
+
+;; Join path under test root.
+(def- in-root ((c Ctx) (rel str)) -> str
+  (cat (ctx-root c) "/" rel))
+
+;; Prefix command under test with wrapper tokens.
+(def- under ((c Ctx) (words StrList)) -> Ctx
+  (make-ctx (ctx-root c) (append words (ctx-cmd c)) (ctx-env c) (ctx-py c)))
+
+;; Override or clear one env variable in context.
+(def- setting ((c Ctx) (k str) (v (? str))) -> Ctx
+  (make-ctx (ctx-root c) (ctx-cmd c) (append (ctx-env c) (list (cons k v))) (ctx-py c)))
+
+;; Default results file path inside test root.
+(def- out-path ((c Ctx)) -> str
+  (in-root c "out/results_h100.json"))
+
+;; Standard E2E benchmark arguments for a workload selection and output path.
+(def- bench-args ((c Ctx) (wls str) (out str)) -> StrList
+  (list "--alien-bin" (in-root c "bin/alien-diffusion")
+        "--worker-py" (in-root c "mock_worker.py")
+        "--python-bin" (ctx-py c)
+        "--workloads" wls
+        "--checkpoint-mode" "tiny"
+        "--out-json" out))
+
+;; Invoke command under test with explicit umask and 120 s safety timeout.
+(def- invoke-umask ((c Ctx) (cwd str) (um str) (args StrList)) -> ExecRes !exec
+  (sh/exec-in-dir cwd (ctx-env c)
+    (append (list "timeout" "-k" "2" "120" "/bin/sh" "-c" (cat "umask " um "; exec \"$@\"") "_") (append (ctx-cmd c) args)) ""))
+
+;; Invoke command under test with umask 022 and 120 s safety timeout.
+(def- invoke ((c Ctx) (cwd str) (args StrList)) -> ExecRes !exec
+  (invoke-umask c cwd "022" args))
+
+;; Assert text contains substring part.
+(def- holds ((text str) (part str) (label str)) -> bool
+  (require (fx>= (string-find text part 0) 0) (cat label ": missing '" part "'\nin:\n" text)))
+
+;; Read and clear invocation log file.
+(def- take-log! ((c Ctx)) -> str !fs
+  (let ((txt (read-file (in-root c "log"))))
+    (write-file (in-root c "log") "")
+    txt))
+
+;; Verify scratch TMPDIR is completely empty and out/ holds only results_h100.json.
+(def- tidy ((c Ctx) (label str)) -> bool !fs-ro
+  (progn
+    (require (null (sys-readdir-result (in-root c "tmp"))) (cat label ": leaked scratch files in TMPDIR"))
+    (require (equal (sys-readdir-result (in-root c "out")) (list "results_h100.json"))
+             (cat label ": leaked temp files next to results_h100.json"))))
+
+;; Reset output file to sentinel "untouched" (mode 0644) and clear mock log.
+(def- reset! ((c Ctx)) -> bool (!fs !exec)
+  (progn
+    (tool! (list "rm" "-rf" "--" (in-root c "out")))
+    (tool! (list "mkdir" "-p" "--" (in-root c "out")))
+    (write-file (out-path c) "untouched")
+    (tool! (list "chmod" "644" "--" (out-path c)))
+    (write-file (in-root c "log") "")
+    t))
+
+;; Repeat ASCII '0' n times.
+(def- zeros-str ((n i64)) -> str
+  (bytes-from-tvec (u8-vec-make n 48) 0 n))
+
+;; Split newline-delimited text into non-empty lines.
+(def- split-lines ((s str) (i i64) (acc StrList)) -> StrList
+  (if (fx>= i (len s))
+    (reverse acc)
+    (let* ((nl (string-find s "\n" i))
+           (end (if (fx< nl 0) (len s) nl))
+           (ln (sub s i end)))
+      (split-lines s (if (fx< nl 0) (len s) (fx+ nl 1)) (if (equal ln "") acc (cons ln acc))))))
+
+;; ---- Stand-in Mock Alien & Mock PyTorch Worker ----
+
+;; Mock alien-diffusion executable: validates 0700 scratch dir, exact config JSONs, exact NumPy PCG64+Ziggurat
+;; 1 MiB BF16 tile SHA-256, and cond_*.safetensors layout; emits distinct graph_nodes for eager vs compile blocks.
+(def- mock-alien-sh ((py str)) -> str
+  (cat "#!/bin/sh\n"
+       "set -eu\n"
+       "arch=''; model=''; cond=''; iters=''\n"
+       "prev=''\n"
+       "for a in \"$@\"; do\n"
+       "  case \"$prev\" in\n"
+       "    --arch) arch=$a;;\n"
+       "    --model) model=$a;;\n"
+       "    --cond) cond=$a;;\n"
+       "    --iters) iters=$a;;\n"
+       "  esac\n"
+       "  prev=$a\n"
+       "done\n"
+       "scratch=${model%/*}\n"
+       "smode=$(stat -c %a \"$scratch\")\n"
+       "[ \"$smode\" = '700' ]\n"
+       "n=1\n"
+       "if [ -n \"${MOCK_LOG:-}\" ]; then\n"
+       "  n=$(($(grep -c \"^A $arch \" \"$MOCK_LOG\" || :) + 1))\n"
+       "  echo \"A $arch $n $smode [$*]\" >> \"$MOCK_LOG\"\n"
+       "fi\n"
+       "\"" py "\" -B -c '\n"
+       "import hashlib, json, os, struct, sys\n"
+       "model, cond, arch = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+       "for sub in (\"transformer/config.json\", \"vae/config.json\", \"scheduler/scheduler_config.json\"):\n"
+       "    with open(os.path.join(model, sub)) as f:\n"
+       "        json.load(f)\n"
+       "for sub in (\"transformer/diffusion_pytorch_model.safetensors\", \"vae/diffusion_pytorch_model.safetensors\"):\n"
+       "    p = os.path.join(model, sub)\n"
+       "    sz = os.path.getsize(p)\n"
+       "    assert sz > 1048576, f\"expected multi-MiB file {p}: {sz}\"\n"
+       "    with open(p, \"rb\") as f:\n"
+       "        hl = struct.unpack(\"<Q\", f.read(8))[0]\n"
+       "        hdr = json.loads(f.read(hl).decode(\"utf-8\"))\n"
+       "        tile = f.read(1048576)\n"
+       "    assert hashlib.sha256(tile).hexdigest() == \"3ae286b28635a58ec6f1ff49442c00fc3762766b7589018d9be5452795bb040f\"\n"
+       "    end = max(v[\"data_offsets\"][1] for v in hdr.values())\n"
+       "    assert 8 + hl + end == sz, f\"size mismatch {p}\"\n"
+       "with open(cond, \"rb\") as f:\n"
+       "    hl = struct.unpack(\"<Q\", f.read(8))[0]\n"
+       "    hdr = json.loads(f.read(hl).decode(\"utf-8\"))\n"
+       "    rem = len(f.read())\n"
+       "assert max(v[\"data_offsets\"][1] for v in hdr.values()) == rem\n"
+       "' \"$model\" \"$cond\" \"$arch\"\n"
+       "if [ \"$n\" = '1' ] && [ \"${MOCK_LOCK_SCRATCH:-}\" = '1' ]; then\n"
+       "  mkdir -p \"$scratch/locked_sub/inner\" && touch \"$scratch/locked_sub/inner/f\"\n"
+       "  chmod 000 \"$scratch/locked_sub/inner\" \"$scratch/locked_sub\"\n"
+       "fi\n"
+       "if [ \"${MOCK_FAULT:-}\" = \"A_FAIL\" ]; then echo 'alien crashed' >&2; exit 3; fi\n"
+       "if [ \"${MOCK_FAULT:-}\" = \"A_FAIL_VALID\" ]; then echo 'iters_ms=55.1,55.2,55.3,55.4,55.5,55.6,55.7,55.8,55.9,56.0 graph_nodes=7479 peak_gib=1.65'; exit 3; fi\n"
+       "if [ \"${MOCK_FAULT:-}\" = \"A_BAD_PEAK\" ]; then echo 'iters_ms=1,2,3,4,5,6,7,8,9,10 graph_nodes=1 peak_gib=0.0'; exit 0; fi\n"
+       "if [ \"$arch\" = 'dit' ]; then\n"
+       "  case \"$n\" in\n"
+       "    1) s='54.1,54.3,54.5,54.7,54.9,55.1,55.3,55.5,55.7,55.9'; gn=7478;;\n"
+       "    2) s='54.2,54.4,54.6,54.8,55.0,55.2,55.4,55.6,55.8,56.0'; gn=7478;;\n"
+       "    3) s='55.1,55.2,55.3,55.4,55.41,55.42,55.5,55.6,55.7,55.8'; gn=7479;;\n"
+       "    *) s='55.0,55.1,55.2,55.3,55.4,55.42,55.5,55.6,55.7,55.9'; gn=7479;;\n"
+       "  esac\n"
+       "  echo \"iters_ms=$s graph_nodes=$gn peak_gib=1.65\"\n"
+       "else\n"
+       "  case \"$n\" in\n"
+       "    1) s='317.1,317.3,317.5,317.7,317.9,318.1,318.3,318.5,318.7,318.9'; gn=5119;;\n"
+       "    2) s='318.1,318.3,318.5,318.7,318.9,319.1,319.3,319.5,319.7,319.9'; gn=5119;;\n"
+       "    3) s='318.0,318.2,318.4,318.6,318.9,319.0,319.2,319.4,319.6,319.8'; gn=5120;;\n"
+       "    *) s='316.0,316.2,316.4,316.6,316.7,316.8,317.0,317.2,317.4,317.6'; gn=5120;;\n"
+       "  esac\n"
+       "  echo \"iters_ms=$s graph_nodes=$gn peak_gib=15.66\"\n"
+       "fi\n"))
+
+;; Mock PyTorch worker script (pure Python stdlib, zero numpy/torch): verifies exact HEAD^ SHA-256 of cond_*.safetensors,
+;; verifies pre-created distinct W5 cache dirs, supports signal/leftover/FIFO-noise/fault modes, and emits golden samples.
+(def- mock-worker-py () -> str
+  (cat "#!/usr/bin/env python3\n"
+       "import argparse, hashlib, json, math, os, struct, subprocess, sys, time\n"
+       "ap = argparse.ArgumentParser()\n"
+       "ap.add_argument('--device-info', action='store_true')\n"
+       "ap.add_argument('--pytorch-worker', action='store_true')\n"
+       "for f, t, d in [('--arch', str, 'dit'), ('--height', int, 256), ('--width', int, 256),\n"
+       "                ('--batch', int, 1), ('--steps', int, 25), ('--scheduler', str, 'dpm2m'),\n"
+       "                ('--cond', str, ''), ('--mode', str, 'eager'), ('--iters', int, 10), ('--warmup', int, 3)]:\n"
+       "    ap.add_argument(f, type=t, default=d)\n"
+       "args = ap.parse_args()\n"
+       "logp = os.environ.get('MOCK_LOG', '')\n"
+       "if args.device_info:\n"
+       "    if logp:\n"
+       "        with open(logp, 'a') as f: f.write('DEVINFO\\n')\n"
+       "    if os.environ.get('MOCK_FAULT') == 'DEV_FAIL':\n"
+       "        print(json.dumps({'device_arch': 'NVIDIA H100 (sm_90, 132 SMs)', 'cuda': '13.3.0', 'torch': '2.17.0a0'}, separators=(',', ':')))\n"
+       "        sys.stderr.write('no cuda device\\n'); sys.exit(5)\n"
+       "    nb = int(os.environ.get('MOCK_NOISE_BYTES', '0'))\n"
+       "    if nb > 0:\n"
+       "        chunk = ('x' * 65535) + '\\n'\n"
+       "        for _ in range((nb + 65535) // 65536):\n"
+       "            sys.stdout.write(chunk)\n"
+       "        sys.stdout.flush()\n"
+       "    if os.environ.get('MOCK_LEFTOVER_PID'):\n"
+       "        lpf = os.environ['MOCK_LEFTOVER_PID']\n"
+       "        lmk = os.environ['MOCK_LEFTOVER_MARK']\n"
+       "        subprocess.Popen(['timeout', '-k', '2', '20', '/bin/sh', '-c',\n"
+       "            'printf \"%s\\n\" \"$$\" > \"$1\"; sleep 15; printf alive > \"$2\"', '_', lpf, lmk],\n"
+       "            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+       "        for _ in range(200):\n"
+       "            if os.path.exists(lpf) and os.path.getsize(lpf) > 0: break\n"
+       "            time.sleep(0.01)\n"
+       "    if os.environ.get('MOCK_SLOW_READY'):\n"
+       "        pidf = os.environ['MOCK_SLOW_PIDS']\n"
+       "        mark = os.environ['MOCK_SLOW_MARKER']\n"
+       "        ready = os.environ['MOCK_SLOW_READY']\n"
+       "        sub_envi = subprocess.Popen(['/usr/bin/env', '-i', '/bin/sh', '-c',\n"
+       "            'printf \"%s\\n\" \"$$\" >> \"$1\"; sleep 15; printf done > \"$2\"', '_', pidf, mark])\n"
+       "        sub_pgrp = subprocess.Popen(['timeout', '-k', '2', '20', '/bin/sh', '-c',\n"
+       "            'printf \"%s\\n\" \"$$\" >> \"$1\"; sleep 15; printf done > \"$2\"', '_', pidf, mark])\n"
+       "        with open(pidf, 'a') as f: f.write(f'{os.getpid()}\\n')\n"
+       "        if os.environ.get('MOCK_SLOW_WRAP_PID'):\n"
+       "            with open(os.environ['MOCK_SLOW_WRAP_PID'], 'w') as f: f.write(f'{os.getppid()}\\n')\n"
+       "        for _ in range(200):\n"
+       "            if os.path.exists(pidf) and len(open(pidf).read().splitlines()) >= 3: break\n"
+       "            time.sleep(0.01)\n"
+       "        open(ready, 'w').write('ready\\n')\n"
+       "        time.sleep(15)\n"
+       "        sys.exit(0)\n"
+       "    print(json.dumps({'device_arch': 'NVIDIA H100 (sm_90, 132 SMs)', 'cuda': '13.3.0', 'torch': '2.17.0a0'}, separators=(',', ':')))\n"
+       "    sys.exit(0)\n"
+       "raw_cond = open(args.cond, 'rb').read()\n"
+       "csha = hashlib.sha256(raw_cond).hexdigest()\n"
+       "if args.arch == 'dit' and args.batch == 1:\n"
+       "    assert csha == '62508d4a9decd5cfa2c2530cec80d3219accb362829071aff0ecbfd1281d265f', csha\n"
+       "elif args.arch == 'dit' and args.batch == 4:\n"
+       "    assert csha == '4abd0257babf72e07d0b3a4a3f9ce54fdc318c0d160df212e33614417f7a685f', csha\n"
+       "elif args.arch == 'flux' and args.height == 512:\n"
+       "    assert csha == '9189a74138d60aba43600d20908fd1d8fb8b6b4f4922acb5bd1a98a688b074c1', csha\n"
+       "elif args.arch == 'flux' and args.height == 1024:\n"
+       "    assert csha == '908178f85c50ed1710bb7d494fd873be6053ac927e20c585cdf7520d800fa746', csha\n"
+       "ind = os.environ.get('TORCHINDUCTOR_CACHE_DIR', '')\n"
+       "tri = os.environ.get('TRITON_CACHE_DIR', '')\n"
+       "fxc = os.environ.get('TORCHINDUCTOR_FX_GRAPH_CACHE', '')\n"
+       "has_w5 = '1' if (ind.endswith('/inductor') and tri.endswith('/triton') and fxc == '1') else '0'\n"
+       "cleaf = os.path.basename(os.path.dirname(ind)) if has_w5 == '1' else '-'\n"
+       "if has_w5 == '1':\n"
+       "    assert os.path.isdir(ind) and os.path.isdir(tri), f'cache dirs not pre-created: {ind} {tri}'\n"
+       "n = 1\n"
+       "if logp:\n"
+       "    prev = open(logp).read().splitlines() if os.path.exists(logp) else []\n"
+       "    n = sum(1 for ln in prev if ln.startswith(f'B {args.arch} {args.mode} {args.iters} ')) + 1\n"
+       "    with open(logp, 'a') as f:\n"
+       "        f.write(f'B {args.arch} {args.mode} {args.iters} {n} w5={has_w5} cache={cleaf}\\n')\n"
+       "if os.environ.get('MOCK_FAULT') == 'B_FAIL':\n"
+       "    sys.stderr.write('worker OOM\\n'); sys.exit(4)\n"
+       "if os.environ.get('MOCK_FAULT') == 'B_FAIL_VALID':\n"
+       "    print('PYTORCH_SAMPLES=' + json.dumps([70.1] * args.iters)); sys.exit(4)\n"
+       "if os.environ.get('MOCK_FAULT') == 'B_BAD_SAMPLES':\n"
+       "    print('PYTORCH_SAMPLES=[1.0, -2.0]'); sys.exit(0)\n"
+       "if args.arch == 'dit':\n"
+       "    tbl = {\n"
+       "        ('reduce-overhead', 5, 1): [70.1, 70.3, 70.5, 70.7, 70.9],\n"
+       "        ('max-autotune', 5, 1):    [66.0, 66.2, 66.4, 66.6, 66.8],\n"
+       "        ('eager', 10, 1):          [199.1, 199.3, 199.5, 199.7, 199.9, 200.1, 200.3, 200.5, 200.7, 200.9],\n"
+       "        ('eager', 10, 2):          [201.1, 201.3, 201.5, 201.7, 201.9, 202.1, 202.3, 202.5, 202.7, 202.9],\n"
+       "        ('max-autotune', 10, 1):   [66.1, 66.2, 66.3, 66.35, 66.4, 66.42, 66.5, 66.6, 66.7, 66.8],\n"
+       "        ('max-autotune', 10, 2):   [66.0, 66.1, 66.2, 66.25, 66.3, 66.32, 66.4, 66.5, 66.6, 66.7],\n"
+       "    }\n"
+       "else:\n"
+       "    tbl = {\n"
+       "        ('reduce-overhead', 5, 1): [330.2, 330.5, 330.8, 331.1, 331.4],\n"
+       "        ('max-autotune', 5, 1):    [332.0, 332.5, 333.0, 333.5, 334.0],\n"
+       "        ('eager', 10, 1):          [473.1, 473.3, 473.5, 473.7, 473.9, 474.1, 474.3, 474.5, 474.7, 474.9],\n"
+       "        ('eager', 10, 2):          [472.1, 472.3, 472.5, 472.7, 472.9, 473.1, 473.3, 473.5, 473.7, 473.9],\n"
+       "        ('reduce-overhead', 10, 1):[334.0, 334.2, 334.4, 334.6, 334.7, 334.8, 335.0, 335.2, 335.4, 335.6],\n"
+       "        ('reduce-overhead', 10, 2):[332.0, 332.2, 332.4, 332.5, 332.6, 332.7, 332.9, 333.1, 333.3, 333.5],\n"
+       "    }\n"
+       "samples = tbl.get((args.mode, args.iters, n), [10.0] * args.iters)\n"
+       "print('PYTORCH_SAMPLES=' + json.dumps([round(x, 4) for x in samples]))\n"))
+
+;; Expected exact literal golden results_h100.json for dit_256_b1_dpm25 + flux_512_b1_8.
+(def- golden-json () -> str
+  (cat "{\n"
+       "  \"device_arch\": \"NVIDIA H100 (sm_90, 132 SMs)\",\n"
+       "  \"cuda\": \"13.3.0\",\n"
+       "  \"torch\": \"2.17.0a0\",\n"
+       "  \"protocol\": \"Synthetic-topology isolated-subprocess true A-B-B-A benchmark "
+       "(bench/ml/diffusion/bench_h100_synthetic.aln with PyTorch worker bench/ml/diffusion/bench_h100_synthetic.py, "
+       "10 validated finite positive iterations per half-block = 20 per arm) comparing AlienDiffusion (loading "
+       "generated exact-topology synthetic BF16 safetensors checkpoints) against an equivalent-topology synthetic "
+       "pure-PyTorch nn.Module harness (independently initialized BF16 weights, identical cond.safetensors inputs "
+       "z0 / class_ids / prompt_embeds / pooled_prompt_embeds, matched host RGB8 uint8 copy --bench-include-rgb8, "
+       "non-identity rotary frequencies, and per-scheduler step structure, probing both reduce-overhead and "
+       "max-autotune and selecting the faster compiled mode; distinct from real-checkpoint Gate A/B in results.json). "
+       "Both Alien and PyTorch half-block medians for both eager and compile A-B-B-A sequences and within-sequence "
+       "block-stratified bootstrap 95% conditional intervals (conditional_ci95) are recorded; alien_slab_peak_gib "
+       "reports the CLI's planned weight+working VRAM slab footprint (peak_gib).\",\n"
+       "  \"workloads\": [\n"
+       "    {\"id\":\"dit_256_b1_dpm25\",\"arch\":\"dit\",\"resolution\":\"256x256\",\"batch\":1,\"steps\":25,\"scheduler\":\"dpm2m\","
+       "\"iters_per_block\":10,\"compile_mode_selected\":\"max-autotune\",\"compile_probe\":{\"reduce_overhead_ms\":70.5,\"max_autotune_ms\":66.4},"
+       "\"alien_ms\":55.41,\"alien_block_medians_ms\":[55.41,55.41],\"alien_eager_ms\":55.05,\"alien_eager_block_medians_ms\":[55.0,55.1],"
+       "\"alien_graph_nodes\":7479,\"alien_slab_peak_gib\":1.65,\"pytorch_eager_ms\":201.0,\"pytorch_eager_block_medians_ms\":[200.0,202.0],"
+       "\"pytorch_compile_ms\":66.38,\"pytorch_compile_block_medians_ms\":[66.41,66.31],\"speedup_vs_eager\":3.6512,"
+       "\"speedup_vs_eager_conditional_ci95\":[3.6249,3.6795],\"speedup_vs_compile\":1.1978,"
+       "\"speedup_vs_compile_conditional_ci95\":[1.1942,1.2009],\"compile_margin_ms\":10.97,"
+       "\"observed_faster_eager\":true,\"observed_faster_compile_both_blocks\":true,\"verdict_compile\":\"observed_faster_both_blocks\"},\n"
+       "    {\"id\":\"flux_512_b1_8\",\"arch\":\"flux\",\"resolution\":\"512x512\",\"batch\":1,\"steps\":8,\"scheduler\":\"euler\","
+       "\"iters_per_block\":10,\"compile_mode_selected\":\"reduce-overhead\",\"compile_probe\":{\"reduce_overhead_ms\":330.8,\"max_autotune_ms\":333.0},"
+       "\"alien_ms\":317.8,\"alien_block_medians_ms\":[318.95,316.75],\"alien_eager_ms\":318.5,\"alien_eager_block_medians_ms\":[318.0,319.0],"
+       "\"alien_graph_nodes\":5120,\"alien_slab_peak_gib\":15.66,\"pytorch_eager_ms\":473.5,\"pytorch_eager_block_medians_ms\":[474.0,473.0],"
+       "\"pytorch_compile_ms\":333.75,\"pytorch_compile_block_medians_ms\":[334.75,332.65],\"speedup_vs_eager\":1.4867,"
+       "\"speedup_vs_eager_conditional_ci95\":[1.4848,1.4885],\"speedup_vs_compile\":1.0502,"
+       "\"speedup_vs_compile_conditional_ci95\":[1.0492,1.0512],\"compile_margin_ms\":15.95,"
+       "\"observed_faster_eager\":true,\"observed_faster_compile_both_blocks\":true,\"verdict_compile\":\"observed_faster_both_blocks\"}\n"
+       "  ],\n"
+       "  \"summary\": {\"wins_vs_eager\":2,\"wins_vs_compile_both_blocks\":2,\"total_workloads\":2}\n"
+       "}\n"))
+
+;; Expected exact stdout for dit_256_b1_dpm25 + flux_512_b1_8.
+(def- golden-stdout ((out str)) -> str
+  (cat "[RESULT] dit_256_b1_dpm25: alien=55.41ms blocks=[55.41, 55.41] slab=1.65GiB nodes=7479 "
+       "vs compile[max-autotune]=66.38ms blocks=[66.41, 66.31] (1.1978x ci95=[1.1942, 1.2009] verdict=observed_faster_both_blocks)\n"
+       "[RESULT] flux_512_b1_8: alien=317.8ms blocks=[318.95, 316.75] slab=15.66GiB nodes=5120 "
+       "vs compile[reduce-overhead]=333.75ms blocks=[334.75, 332.65] (1.0502x ci95=[1.0492, 1.0512] verdict=observed_faster_both_blocks)\n"
+       "[OK] Wrote " out " ({'wins_vs_eager': 2, 'wins_vs_compile_both_blocks': 2, 'total_workloads': 2})\n"))
+
+;; ---- Individual Gate Functions ----
+
+;; Real anti-median-of-3 killer n=20,000 must finish in < 25 ms (takes > 700 ms without BFPRT fallback).
+(def- check-musser-perf () -> bool !io
+  (let* ((mk (core/musser-killer-vec 20000))
+         (t0 (sys-time-ns))
+         (med (core/median-f64-vec mk))
+         (s0 (core/introselect-vec mk 0))
+         (s1 (core/introselect-vec mk 1))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (require (and (f64= med 10000.5) (f64= s0 1.0) (f64= s1 2.0)) (cat "killer stats med=" (str med)))
+    (require (fx< dt-ms 25) (cat "anti-median-of-3 killer n=20000 took " (str dt-ms) " ms (>= 25 ms)"))))
+
+;; Mock-torch Python verifier for bench_h100_synthetic.py: checks LOC <= 305, py_compile, exact 256 DiT module calls,
+;; exact HEAD^ VaeDec RNG init order, CFG=4.0 formula, cuda.synchronize count, compile mode gating, FluxDbl MLP, --device-info.
+(def- python-worker-audit-script () -> str
+  (cat "import io, json, py_compile, struct, sys, types\n"
+       "from pathlib import Path\n"
+       "pyf, pyc, tmpdir = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+       "py_compile.compile(pyf, cfile=pyc, doraise=True)\n"
+       "n = sum(1 for _ in open(pyf))\n"
+       "assert n <= 305, f'python worker LOC {n} > 305'\n"
+       "def run_mock(arch, mode, iters=2, warmup=1):\n"
+       "    inits, calls, syncs, compiles, cfg_seen = [], [], [0], [], []\n"
+       "    class FakeArr:\n"
+       "        def __init__(self, sh): self.shape = tuple(sh)\n"
+       "        def reshape(self, s): return FakeArr(s)\n"
+       "        def copy(self): return FakeArr(self.shape)\n"
+       "    fnp = types.ModuleType('numpy')\n"
+       "    fnp.float32 = 'f32'; fnp.int32 = 'i32'; fnp.ndarray = FakeArr\n"
+       "    fnp.frombuffer = lambda buf, dtype=None: FakeArr((len(buf)//4,))\n"
+       "    class FT:\n"
+       "        def __init__(self, sh=(1,4,32,32), val=1.0): self.shape = tuple(sh); self.val = val; self.dtype = 'bf16'\n"
+       "        def to(self, *a, **k): return self\n"
+       "        def float(self): return self\n"
+       "        def clone(self): return FT(self.shape, self.val)\n"
+       "        def contiguous(self): return self\n"
+       "        def cpu(self): return self\n"
+       "        def flatten(self, *a): return FT((self.shape[0], 256, 1152), self.val)\n"
+       "        def transpose(self, *a): return self\n"
+       "        def permute(self, *a):\n"
+       "            if len(a) == 5 and a[0] == 2: return [FT((1, 16, 256, 72)) for _ in range(3)]\n"
+       "            return self\n"
+       "        def view(self, *s): return FT(s, self.val)\n"
+       "        def reshape(self, *s): return FT(s, self.val)\n"
+       "        def chunk(self, k, dim=-1):\n"
+       "            if k == 2 and dim == 0: return [FT(self.shape, 3.0), FT(self.shape, 1.0)]\n"
+       "            return [FT(self.shape, self.val) for _ in range(k)]\n"
+       "        def clamp(self, *a): return self\n"
+       "        def round(self): return self\n"
+       "        def pow(self, *a): return self\n"
+       "        def mean(self, *a, **k): return self\n"
+       "        def __getitem__(self, k): return self\n"
+       "        def __add__(self, o): v = self.val + (o.val if isinstance(o, FT) else o); return FT(self.shape, v)\n"
+       "        def __radd__(self, o): return FT(self.shape, o + self.val)\n"
+       "        def __sub__(self, o): v = self.val - (o.val if isinstance(o, FT) else o); return FT(self.shape, v)\n"
+       "        def __rsub__(self, o): return FT(self.shape, o - self.val)\n"
+       "        def __mul__(self, o):\n"
+       "            ov = o.val if isinstance(o, FT) else o\n"
+       "            if self.val == 2.0 and ov == 4.0: cfg_seen.append(ov)\n"
+       "            return FT(self.shape, self.val * ov)\n"
+       "        def __rmul__(self, o):\n"
+       "            if self.val == 2.0 and o == 4.0: cfg_seen.append(o)\n"
+       "            return FT(self.shape, o * self.val)\n"
+       "        def __truediv__(self, o): return FT(self.shape, self.val / (o.val if isinstance(o, FT) else o))\n"
+       "        def __rtruediv__(self, o): return FT(self.shape, o / (self.val if self.val else 1.0))\n"
+       "        def __rpow__(self, o): return FT(self.shape, 1.0)\n"
+       "    class Mod:\n"
+       "        def __init__(self): pass\n"
+       "        def __call__(self, *a, **k): calls.append(type(self).__name__); return self.forward(*a, **k)\n"
+       "        def to(self, *a, **k): return self\n"
+       "        def eval(self): return self\n"
+       "        def register_buffer(self, nm, t): setattr(self, nm, t)\n"
+       "    def mk_leaf(nm):\n"
+       "        class L(Mod):\n"
+       "            def __init__(self, *a, **k): super().__init__(); inits.append((nm, a))\n"
+       "            def forward(self, x): return x\n"
+       "        L.__name__ = nm; return L\n"
+       "    fnn = types.ModuleType('torch.nn'); fnn.Module = Mod\n"
+       "    for nm in ('GroupNorm', 'Conv2d', 'Linear', 'Embedding', 'Identity', 'Sequential', 'SiLU', 'GELU'):\n"
+       "        setattr(fnn, nm, mk_leaf(nm))\n"
+       "    fnn.ModuleList = lambda xs=(): list(xs)\n"
+       "    fnn.ModuleDict = lambda d=None: dict(d or {})\n"
+       "    fnn.Parameter = lambda t: t\n"
+       "    fF = types.ModuleType('torch.nn.functional')\n"
+       "    fF.silu = lambda x: x; fF.gelu = lambda x, approximate=None: x\n"
+       "    fF.layer_norm = lambda x, s, eps=1e-5: x\n"
+       "    fF.scaled_dot_product_attention = lambda q, k, v: q; fF.interpolate = lambda x, **k: x\n"
+       "    ft = types.ModuleType('torch'); ft.nn = fnn\n"
+       "    ft.bfloat16 = 'bf16'; ft.float32 = 'f32'; ft.long = 'i64'; ft.uint8 = 'u8'; ft.channels_last = 'nhwc'\n"
+       "    ft.manual_seed = lambda s: None\n"
+       "    ft.__version__ = '2.17.0a0+cu133'\n"
+       "    ft.version = types.SimpleNamespace(cuda='13.3')\n"
+       "    ft.backends = types.SimpleNamespace(cuda=types.SimpleNamespace(matmul=types.SimpleNamespace(allow_tf32=False)), cudnn=types.SimpleNamespace(allow_tf32=False))\n"
+       "    ft.cuda = types.SimpleNamespace(synchronize=lambda: syncs.__setitem__(0, syncs[0]+1),\n"
+       "        get_device_name=lambda i: 'NVIDIA H100',\n"
+       "        get_device_properties=lambda i: types.SimpleNamespace(major=9, minor=0, multi_processor_count=132))\n"
+       "    ft.compile = lambda m, mode=None: (compiles.append(mode), m)[1]\n"
+       "    ft.zeros = lambda *s, **k: FT(s); ft.ones = lambda *s, **k: FT(s); ft.randn = lambda *s, **k: FT(s)\n"
+       "    ft.arange = lambda *a, **k: FT((10,)); ft.cos = lambda x: x; ft.sin = lambda x: x; ft.rsqrt = lambda x: x\n"
+       "    ft.from_numpy = lambda a: FT(a.shape); ft.cat = lambda xs, dim=0: xs[0]; ft.stack = lambda xs, dim=-1: xs[0]\n"
+       "    ft.full_like = lambda x, v: x; ft.inference_mode = lambda: (lambda fn: fn)\n"
+       "    sys.modules['numpy'] = fnp; sys.modules['torch'] = ft; sys.modules['torch.nn'] = fnn; sys.modules['torch.nn.functional'] = fF\n"
+       "    cp = Path(tmpdir) / f'mock_{arch}.st'\n"
+       "    if arch == 'dit':\n"
+       "        hdr = json.dumps({'z0':{'dtype':'F32','shape':[1,4,32,32],'data_offsets':[0,16384]},'class_ids':{'dtype':'I32','shape':[1],'data_offsets':[16384,16388]}}).encode()\n"
+       "        cp.write_bytes(struct.pack('<Q', len(hdr)) + hdr + b'\\0'*16388)\n"
+       "    else:\n"
+       "        hdr = json.dumps({'z0':{'dtype':'F32','shape':[1,16,64,64],'data_offsets':[0,262144]},'prompt_embeds':{'dtype':'F32','shape':[1,512,4096],'data_offsets':[262144,262160]},'pooled_prompt_embeds':{'dtype':'F32','shape':[1,768],'data_offsets':[262160,262176]}}).encode()\n"
+       "        cp.write_bytes(struct.pack('<Q', len(hdr)) + hdr + b'\\0'*262176)\n"
+       "    ns = {'__file__': pyf}\n"
+       "    exec(compile(open(pyf).read(), pyf, 'exec'), ns)\n"
+       "    ns['run_pytorch_worker'](arch, 256 if arch=='dit' else 512, 256 if arch=='dit' else 512, 1, 1, 'dpm2m' if arch=='dit' else 'euler', cp, mode, iters, warmup)\n"
+       "    return inits, calls, syncs[0], compiles, cfg_seen, ns\n"
+       "inits_d, calls_d, sync_d, comp_d, cfg_d, ns = run_mock('dit', 'eager', iters=2, warmup=1)\n"
+       "dit_step = calls_d[:calls_d.index('VaeDec')]\n"
+       "assert len(dit_step) == 256, f'DiT step module calls={len(dit_step)} != 256'\n"
+       "assert not any(c in ('Sequential', 'SiLU', 'GELU') for c in calls_d), 'unexpected wrapper modules'\n"
+       "# VaeDec constructor order: pq, cin, m0 (5 leaves), mn (GroupNorm 512), mqkv (Linear 512,1536), mo (Linear 512,512), m1 (5 leaves)\n"
+       "vae_inits = inits_d[227:242]\n"
+       "assert vae_inits[7] == ('GroupNorm', (32, 512)) and vae_inits[8] == ('Linear', (512, 1536)) and vae_inits[9] == ('Linear', (512, 512)), f'bad VaeDec init order: {vae_inits}'\n"
+       "assert sync_d == 3, f'expected iters+1=3 cuda.synchronize calls, got {sync_d}'\n"
+       "assert comp_d == [], f'eager must not call torch.compile: {comp_d}'\n"
+       "assert 4.0 in cfg_d, f'CFG 4.0 scale not observed: {cfg_d}'\n"
+       "_, _, _, comp_m, _, _ = run_mock('dit', 'max-autotune', iters=1, warmup=0)\n"
+       "assert comp_m == ['max-autotune', 'max-autotune'], f'compile mode calls={comp_m}'\n"
+       "inits_f, calls_f, sync_f, _, _, _ = run_mock('flux', 'eager', iters=1, warmup=0)\n"
+       "assert len(inits_f) == 322 and len(calls_f) == 384, f'FLUX parity mismatch: {len(inits_f)} {len(calls_f)}'\n"
+       "assert sync_f == 2, f'FLUX sync={sync_f}'\n"
+       "# Verify --device-info JSON output\n"
+       "buf = io.StringIO(); old_argv, old_out = sys.argv, sys.stdout\n"
+       "sys.argv = [pyf, '--device-info']; sys.stdout = buf\n"
+       "try: ns['main']()\n"
+       "finally: sys.argv, sys.stdout = old_argv, old_out\n"
+       "di = json.loads(buf.getvalue().strip())\n"
+       "assert di['device_arch'].startswith('NVIDIA H100') and di['cuda'] == '13.3' and di['torch'] == '2.17.0a0'\n"))
+
+;; Check shrunk bench_h100_synthetic.py parity, LOC, py_compile, and mock-torch invariants.
+(def- check-python-worker ((repo str) (tmp str) (py str)) -> bool (!fs-ro !exec)
+  (let* ((pyf (cat repo "/bench/ml/diffusion/bench_h100_synthetic.py"))
+         (pyc (cat tmp "/w.pyc"))
+         (r (sh/exec-cmd (list py "-B" "-c" (python-worker-audit-script) pyf pyc tmp) "")))
+    (require (fx= (at r 0) 0) (cat "python worker audit failed: " (at r 2)))))
+
+;; Check exact ABBA call order and distinct per-workload Inductor cache dirs inside mock invocation log.
+(def- check-abba-log ((log str) (label str)) -> bool
+  (let ((lines (split-lines log 0 nil)))
+    (require (fx= (length lines) 21) (cat label ": expected 21 calls, got " (str (length lines)) "\n" log))
+    (require (equal (nth 0 lines) "DEVINFO") (cat label ": call 0"))
+    (require (equal (nth 1 lines) "B dit reduce-overhead 5 1 w5=1 cache=inductor_dit_256_b1_dpm25") (cat label ": dit probe ro"))
+    (require (equal (nth 2 lines) "B dit max-autotune 5 1 w5=1 cache=inductor_dit_256_b1_dpm25") (cat label ": dit probe ma"))
+    (require (string-eq-at (nth 3 lines) 0 "A dit 1 700 ") (cat label ": dit eager A1"))
+    (require (equal (nth 4 lines) "B dit eager 10 1 w5=0 cache=-") (cat label ": dit eager B1"))
+    (require (equal (nth 5 lines) "B dit eager 10 2 w5=0 cache=-") (cat label ": dit eager B2"))
+    (require (string-eq-at (nth 6 lines) 0 "A dit 2 700 ") (cat label ": dit eager A2"))
+    (require (string-eq-at (nth 7 lines) 0 "A dit 3 700 ") (cat label ": dit compile A1"))
+    (require (equal (nth 8 lines) "B dit max-autotune 10 1 w5=1 cache=inductor_dit_256_b1_dpm25") (cat label ": dit compile B1"))
+    (require (equal (nth 9 lines) "B dit max-autotune 10 2 w5=1 cache=inductor_dit_256_b1_dpm25") (cat label ": dit compile B2"))
+    (require (string-eq-at (nth 10 lines) 0 "A dit 4 700 ") (cat label ": dit compile A2"))
+    (require (equal (nth 11 lines) "B flux reduce-overhead 5 1 w5=1 cache=inductor_flux_512_b1_8") (cat label ": flux probe ro"))
+    (require (equal (nth 12 lines) "B flux max-autotune 5 1 w5=1 cache=inductor_flux_512_b1_8") (cat label ": flux probe ma"))
+    (require (string-eq-at (nth 13 lines) 0 "A flux 1 700 ") (cat label ": flux eager A1"))
+    (require (equal (nth 14 lines) "B flux eager 10 1 w5=0 cache=-") (cat label ": flux eager B1"))
+    (require (equal (nth 15 lines) "B flux eager 10 2 w5=0 cache=-") (cat label ": flux eager B2"))
+    (require (string-eq-at (nth 16 lines) 0 "A flux 2 700 ") (cat label ": flux eager A2"))
+    (require (string-eq-at (nth 17 lines) 0 "A flux 3 700 ") (cat label ": flux compile A1"))
+    (require (equal (nth 18 lines) "B flux reduce-overhead 10 1 w5=1 cache=inductor_flux_512_b1_8") (cat label ": flux compile B1"))
+    (require (equal (nth 19 lines) "B flux reduce-overhead 10 2 w5=1 cache=inductor_flux_512_b1_8") (cat label ": flux compile B2"))
+    (require (string-eq-at (nth 20 lines) 0 "A flux 4 700 ") (cat label ": flux compile A2"))))
+
+;; Full E2E mock ABBA run verifying golden JSON, stdout, exact mode 0644, W5 cache env, and call ordering.
+(def- check-full-abba ((c Ctx) (label str)) -> bool (!fs !exec)
+  (progn
+    (reset! c)
+    (let* ((args (bench-args c "dit_256_b1_dpm25,flux_512_b1_8" (out-path c)))
+           (r (invoke c (in-root c "work") args))
+           (got-json (read-file (out-path c)))
+           (st (sys-lstat (out-path c))))
+      (require (and (fx= (at r 0) 0) (equal (at r 2) ""))
+               (cat label ": rc=" (str (at r 0)) " err=" (at r 2)))
+      (require (equal (at r 1) (golden-stdout (out-path c)))
+               (cat label " stdout mismatch:\ngot:\n" (at r 1) "\nwant:\n" (golden-stdout (out-path c))))
+      (require (equal got-json (golden-json))
+               (cat label " JSON mismatch:\ngot:\n" got-json "\nwant:\n" (golden-json)))
+      (require (and (not (null st)) (fx= (nth 2 st) 33188)) (cat label ": mode != 0644"))
+      (check-abba-log (take-log! c) label)
+      (tidy c label))))
+
+;; Verify exact 0644 under umask 077 AND umask 000, nested 0755 dir creation, locked-scratch cleanup,
+;; leftover-grandchild parent sweep, and relative default --worker-py resolution from an unrelated cwd.
+(def- check-umask-nested-sweep-and-default-worker ((c Ctx) (script-c Ctx)) -> bool (!fs !exec)
+  (let* ((nested-root (in-root c "out_nested"))
+         (nested-a (cat nested-root "/a"))
+         (nested-b (cat nested-a "/b"))
+         (nested-out (cat nested-b "/results_h100.json"))
+         (lpf (in-root c "leftover_pid"))
+         (lmk (in-root c "leftover_mark"))
+         (rel-dir (in-root c "rel_worker_dir")))
+    ;; 1) umask 077, 0200, and 0777 -> output file MUST still be exact 0644 (33188)!
+    (reset! c)
+    (let* ((r1 (invoke-umask c (in-root c "work") "077" (bench-args c "dit_256_b1_dpm25" (out-path c))))
+           (st1 (sys-lstat (out-path c))))
+      (require (fx= (at r1 0) 0) (cat "umask 077 failed: " (at r1 2)))
+      (require (and (not (null st1)) (fx= (nth 2 st1) 33188))
+               (cat "umask 077 mode != 0644: got " (if (null st1) "nil" (str (nth 2 st1)))))
+      (take-log! c)
+      (tidy c "umask 077"))
+    (reset! c)
+    (let* ((r1b (invoke-umask c (in-root c "work") "0200" (bench-args c "dit_256_b1_dpm25" (out-path c))))
+           (st1b (sys-lstat (out-path c))))
+      (require (fx= (at r1b 0) 0) (cat "umask 0200 failed: " (at r1b 2)))
+      (require (and (not (null st1b)) (fx= (nth 2 st1b) 33188))
+               (cat "umask 0200 mode != 0644: got " (if (null st1b) "nil" (str (nth 2 st1b)))))
+      (take-log! c)
+      (tidy c "umask 0200"))
+    (reset! c)
+    (let* ((r1c (invoke-umask c (in-root c "work") "0777" (bench-args c "dit_256_b1_dpm25" (out-path c))))
+           (st1c (sys-lstat (out-path c))))
+      (require (fx= (at r1c 0) 0) (cat "umask 0777 failed: " (at r1c 2)))
+      (require (and (not (null st1c)) (fx= (nth 2 st1c) 33188))
+               (cat "umask 0777 mode != 0644: got " (if (null st1c) "nil" (str (nth 2 st1c)))))
+      (take-log! c)
+      (tidy c "umask 0777"))
+    ;; 2) umask 000 + nested missing dirs -> output file MUST be 0644 (NOT 0666), created dirs MUST be 0755 (NOT 0777)!
+    (tool! (list "rm" "-rf" "--" nested-root))
+    (tool! (list "mkdir" "-p" "--" nested-root))
+    (let* ((r2 (invoke-umask c (in-root c "work") "000" (bench-args c "dit_256_b1_dpm25" nested-out)))
+           (st-f (sys-lstat nested-out))
+           (st-a (sys-lstat nested-a))
+           (st-b (sys-lstat nested-b)))
+      (require (fx= (at r2 0) 0) (cat "umask 000 nested failed: " (at r2 2)))
+      (require (and (not (null st-f)) (fx= (nth 2 st-f) 33188)) "umask 000 file mode != 0644")
+      (require (and (not (null st-a)) (fx= (fxand (nth 2 st-a) 511) 493)) "umask 000 nested dir a mode != 0755")
+      (require (and (not (null st-b)) (fx= (fxand (nth 2 st-b) 511) 493)) "umask 000 nested dir b mode != 0755")
+      (take-log! c)
+      (tool! (list "rm" "-rf" "--" nested-root)))
+    ;; 3) Locked chmod 000 subdir inside scratch + leftover separate-pgrp grandchild after clean worker exit!
+    (reset! c)
+    (tool! (list "rm" "-f" "--" lpf lmk))
+    (let* ((sc (setting (setting (setting c "MOCK_LOCK_SCRATCH" "1") "MOCK_LEFTOVER_PID" lpf) "MOCK_LEFTOVER_MARK" lmk))
+           (r3 (invoke sc (in-root c "work") (bench-args sc "dit_256_b1_dpm25" (out-path c))))
+           (lpid (core/trim (read-file lpf)))
+           (alive (sh/exec-cmd (list "/usr/bin/kill" "-s" "0" "--" lpid) "")))
+      (require (fx= (at r3 0) 0) (cat "locked scratch + leftover gc failed: " (at r3 2)))
+      (require (not (fx= (at alive 0) 0)) (cat "leftover grandchild survived parent sweep: pid=" lpid))
+      (require (null (sys-lstat lmk)) "leftover grandchild wrote marker")
+      (take-log! c)
+      (tidy c "locked scratch + leftover gc")
+      (tool! (list "rm" "-f" "--" lpf lmk)))
+    ;; 4) Default --worker-py resolves beside ALIEN_SCRIPT_PATH even from an unrelated cwd!
+    (reset! c)
+    (tool! (list "rm" "-rf" "--" rel-dir))
+    (tool! (list "mkdir" "-p" "--" rel-dir))
+    (write-file (cat rel-dir "/bench_h100_synthetic.py") (mock-worker-py))
+    (let* ((rc-ctx (setting c "ALIEN_SCRIPT_PATH" (cat rel-dir "/bench_h100_synthetic.aln")))
+           (r4 (invoke rc-ctx (in-root c "work")
+                       (list "--alien-bin" (in-root c "bin/alien-diffusion")
+                             "--python-bin" (ctx-py c)
+                             "--workloads" "dit_256_b1_dpm25"
+                             "--checkpoint-mode" "tiny"
+                             "--out-json" (out-path c)))))
+      (require (fx= (at r4 0) 0) (cat "default worker-py via ALIEN_SCRIPT_PATH failed: " (at r4 2)))
+      (holds (read-file (out-path c)) "\"dit_256_b1_dpm25\"" "default worker-py JSON")
+      (take-log! c)
+      (tidy c "default worker-py")
+      (tool! (list "rm" "-rf" "--" rel-dir)))
+    ;; Also check alien-run default worker-py fails cleanly when explicitly pointed to missing path
+    (let ((r5 (invoke script-c (in-root c "work")
+                      (list "--alien-bin" (in-root c "bin/alien-diffusion")
+                            "--worker-py" (in-root c "no_such_worker.py")
+                            "--python-bin" (ctx-py c)
+                            "--workloads" "dit_256_b1_dpm25"
+                            "--checkpoint-mode" "tiny"
+                            "--out-json" (out-path c)))))
+      (require (fx= (at r5 0) 1) (cat "missing --worker-py rc=" (str (at r5 0))))
+      (holds (at r5 2) "not a regular file" "missing --worker-py diagnostic")
+      (require (equal (take-log! c) "") "missing --worker-py launched workers"))))
+
+;; Assert a malformed CLI invocation exits 2 before launching workers or touching results.
+(def- expect-bad-cli ((c Ctx) (args StrList) (lbl str)) -> bool (!fs !exec)
+  (let ((r (invoke c (in-root c "work") args)))
+    (require (and (fx= (at r 0) 2) (equal (at r 1) "")) (cat lbl ": rc=" (str (at r 0)) " err=" (at r 2)))
+    (require (equal (take-log! c) "") (cat lbl ": launched workers"))
+    (require (equal (read-file (out-path c)) "untouched") (cat lbl ": modified results"))))
+
+;; Assert a worker/Alien runtime fault exits 1, keeps old results untouched, and leaves 0 temp files.
+(def- expect-worker-fault ((c Ctx) (fv str) (lbl str)) -> bool (!fs !exec)
+  (let ((r (invoke (setting c "MOCK_FAULT" fv) (in-root c "work") (bench-args c "dit_256_b1_dpm25" (out-path c)))))
+    (require (fx= (at r 0) 1) (cat lbl ": rc=" (str (at r 0))))
+    (require (equal (read-file (out-path c)) "untouched") (cat lbl ": modified results"))
+    (take-log! c)
+    (tidy c lbl)))
+
+;; CLI validation before --help (exit 2) + worker/device-info fault rollback (exit 1), incl. valid-out non-zero rc.
+(def- check-cli-and-faults ((c Ctx)) -> bool (!fs !exec)
+  (progn
+    (reset! c)
+    (expect-bad-cli c (list "--out-json" "bad\n.json" "--help") "LF before --help")
+    (expect-bad-cli c (list "--out-json" "bad\r.json" "--help") "CR before --help")
+    (expect-bad-cli c (list "--out-json" (cat "a" (bytes-from-tvec (u8-vec-make 1 127) 0 1) "b") "--help") "DEL before --help")
+    (expect-bad-cli c (list "--out-json" "dir/" "--help") "trailing / before --help")
+    (expect-bad-cli c (list "--out-json" "." "--help") ". before --help")
+    (expect-bad-cli c (list "--out-json" ".." "--help") ".. before --help")
+    (expect-bad-cli c (list "--out-json" "file/.." "--help") "file/.. before --help")
+    (expect-bad-cli c (list "--workloads" "no_such_wl" "--help") "unknown workload before --help")
+    (expect-bad-cli c (list "--bogus" "--help") "unknown flag before --help")
+    (expect-worker-fault c "DEV_FAIL" "device-info non-zero rc")
+    (expect-worker-fault c "A_FAIL" "Alien non-zero rc")
+    (expect-worker-fault c "A_FAIL_VALID" "Alien non-zero rc with valid stdout")
+    (expect-worker-fault c "A_BAD_PEAK" "Alien zero peak_gib")
+    (expect-worker-fault c "B_FAIL" "PyTorch non-zero rc")
+    (expect-worker-fault c "B_FAIL_VALID" "PyTorch non-zero rc with valid stdout")
+    (expect-worker-fault c "B_BAD_SAMPLES" "PyTorch negative sample")))
+
+;; Assert an invalid output path fails preflight (rc=1) BEFORE launching any worker or leaking TMPDIR.
+(def- refuse-preflight ((base Ctx) (ctx Ctx) (out str) (lbl str)) -> bool (!fs !exec)
+  (let ((r (invoke ctx (in-root base "work") (bench-args ctx "dit_256_b1_dpm25" out))))
+    (require (fx= (at r 0) 1) (cat lbl ": expected rc=1 got " (str (at r 0)) " err=" (at r 2)))
+    (require (equal (take-log! base) "") (cat lbl ": ran workers despite preflight failure"))
+    (require (null (sys-readdir-result (in-root base "tmp"))) (cat lbl ": leaked TMPDIR"))))
+
+;; Preflight 0555 unwritable output dir, file/.., missing/.., symlink dir, and special target BEFORE any worker runs.
+(def- check-preflight-paths ((c Ctx) (root-user bool)) -> bool (!fs !exec)
+  (let* ((ro-dir (in-root c "ro_out"))
+         (reg-f (in-root c "reg_parent"))
+         (sym-d (in-root c "sym_dir"))
+         (fifo-p (in-root c "out_fifo"))
+         (cap-drop (if root-user
+                     "setpriv --bounding-set=-dac_override,-dac_read_search --inh-caps=-dac_override,-dac_read_search --ambient-caps=-dac_override,-dac_read_search -- "
+                     "")))
+    (reset! c)
+    (tool! (list "mkdir" "-p" "--" ro-dir))
+    (tool! (list "chmod" "0555" "--" ro-dir))
+    (let ((ro-ctx (if root-user (under c (list "/bin/sh" "-c" (cat "exec " cap-drop "\"$@\"") "_")) c)))
+      (refuse-preflight c ro-ctx (cat ro-dir "/results.json") "0555 output dir direct")
+      (refuse-preflight c ro-ctx (cat ro-dir "/sub/results.json") "0555 output dir missing sub"))
+    (tool! (list "chmod" "0755" "--" ro-dir))
+    (require (null (sys-readdir-result ro-dir)) "0555 preflight left probe or subdir")
+    (write-file reg-f "x")
+    (refuse-preflight c c (cat reg-f "/../results.json") "file/../out preflight")
+    (refuse-preflight c c (cat (in-root c "never_existed") "/../results.json") "missing/../out preflight")
+    (require (null (sys-lstat (in-root c "never_existed"))) "missing/.. created directory")
+    (tool! (list "ln" "-s" "--" (in-root c "out") sym-d))
+    (refuse-preflight c c (cat sym-d "/results.json") "symlink ancestor dir")
+    (tool! (list "mkfifo" "--" fifo-p))
+    (refuse-preflight c c fifo-p "FIFO destination")
+    (tool! (list "rm" "-rf" "--" ro-dir reg-f sym-d fifo-p))))
+
+;; Closed-stdio guard checks across ELF, warm alien-run, and alien-run --no-cache.
+(def- check-closed-stdio ((c Ctx) (script-c Ctx) (nocache-c Ctx)) -> bool (!fs !exec)
+  (let ((work (in-root c "work")))
+    (reset! c)
+    ;; 0<&- 1>&- on ELF --help -> exit 1
+    (let ((r1 (invoke (under c (list "/bin/sh" "-c" "exec \"$@\" 0<&- 1>&-" "_")) work (list "--help"))))
+      (require (and (fx= (at r1 0) 1) (equal (at r1 1) "")) (cat "closed fd0/1 --help: rc=" (str (at r1 0))))
+      (holds (at r1 2) "standard output" "closed fd0/1 --help stderr"))
+    ;; 0<&- 1>&- on ELF full run -> exit 1 BEFORE workers, results untouched
+    (let ((r2 (invoke (under c (list "/bin/sh" "-c" "exec \"$@\" 0<&- 1>&-" "_")) work
+                (bench-args c "dit_256_b1_dpm25" (out-path c)))))
+      (require (fx= (at r2 0) 1) (cat "closed fd0/1 ELF full: rc=" (str (at r2 0))))
+      (require (equal (take-log! c) "") "closed fd0/1 ELF ran workers")
+      (require (equal (read-file (out-path c)) "untouched") "closed fd0/1 ELF touched results")
+      (tidy c "closed fd0/1 ELF full"))
+    ;; 0<&- 1>&- on warm alien-run -> exit 1 BEFORE workers, results untouched
+    (let ((ra1 (invoke (under script-c (list "/bin/sh" "-c" "exec \"$@\" 0<&- 1>&-" "_")) work
+                 (bench-args c "dit_256_b1_dpm25" (out-path c)))))
+      (require (fx= (at ra1 0) 1) (cat "closed fd0/1 alien-run warm: rc=" (str (at ra1 0))))
+      (require (equal (take-log! c) "") "closed fd0/1 alien-run warm ran workers")
+      (require (equal (read-file (out-path c)) "untouched") "closed fd0/1 alien-run warm touched results")
+      (tidy c "closed fd0/1 alien-run warm"))
+    ;; 0<&- 1>&- on alien-run --no-cache -> exit 1 BEFORE workers, results untouched
+    (let ((ra2 (invoke (under nocache-c (list "/bin/sh" "-c" "exec \"$@\" 0<&- 1>&-" "_")) work
+                 (bench-args c "dit_256_b1_dpm25" (out-path c)))))
+      (require (fx= (at ra2 0) 1) (cat "closed fd0/1 alien-run --no-cache: rc=" (str (at ra2 0))))
+      (require (equal (take-log! c) "") "closed fd0/1 alien-run --no-cache ran workers")
+      (require (equal (read-file (out-path c)) "untouched") "closed fd0/1 alien-run --no-cache touched results")
+      (tidy c "closed fd0/1 alien-run --no-cache"))
+    ;; 0<&- 1>&- on bad CLI -> exit 2
+    (let ((r3 (invoke (under c (list "/bin/sh" "-c" "exec \"$@\" 0<&- 1>&-" "_")) work (list "--bogus"))))
+      (require (fx= (at r3 0) 2) (cat "closed fd0/1 --bogus: rc=" (str (at r3 0)))))
+    ;; 0<&- 2>&- on --help -> exit 0
+    (let ((r4 (invoke (under c (list "/bin/sh" "-c" "exec \"$@\" 0<&- 2>&-" "_")) work (list "--help"))))
+      (require (fx= (at r4 0) 0) (cat "closed fd0/2 --help: rc=" (str (at r4 0))))
+      (holds (at r4 1) "usage: bench_h100_synthetic.aln" "closed fd0/2 help text"))
+    ;; 0<&- 2>&- on full run -> exit 0, valid JSON, 0 leaks
+    (let ((r5 (invoke (under c (list "/bin/sh" "-c" "exec \"$@\" 0<&- 2>&-" "_")) work
+                (bench-args c "dit_256_b1_dpm25,flux_512_b1_8" (out-path c)))))
+      (require (fx= (at r5 0) 0) (cat "closed fd0/2 full: rc=" (str (at r5 0))))
+      (require (equal (read-file (out-path c)) (golden-json)) "closed fd0/2 golden JSON")
+      (take-log! c)
+      (tidy c "closed fd0/2 full"))))
+
+;; Run shell wrapper under ctx and require exit code want-rc.
+(def- sh-expect ((c Ctx) (sh-cmd str) (args StrList) (want-rc i64) (lbl str)) -> ExecRes !exec
+  (let ((r (invoke (under c (list "/bin/sh" "-c" sh-cmd "_")) (in-root c "work") args)))
+    (require (fx= (at r 0) want-rc)
+             (cat lbl ": got rc=" (str (at r 0)) " want=" (str want-rc) "\nstderr:\n" (at r 2)))
+    r))
+
+;; Live prlimit RLIMIT_FSIZE matrix: 0:, 1MB scratch refusal, 3.5MB+4MB FIFO noise, 100MB full-mode size check,
+;; 4096:2^63, 2^63:unlimited, cumulative stdout, and shared stdout+stderr (>f 2>&1) under warm alien-run.
+(def- check-prlimit-fsize ((c Ctx) (script-c Ctx)) -> bool (!fs !exec)
+  (let* ((d (setting c "MOCK_LOG" nil))
+         (sd (setting script-c "MOCK_LOG" nil))
+         (help-r (invoke d (in-root c "work") (list "--help")))
+         (help-txt (at help-r 1))
+         (help-len (len help-txt))
+         (out-f (in-root c "fsize_out"))
+         (err-f (in-root c "fsize_err")))
+    (require (and (fx= (at help-r 0) 0) (fx> help-len 200)) "help baseline")
+    ;; 0) prlimit --fsize=0: fails preflight BEFORE launching any workers
+    (reset! c)
+    (let ((r0 (sh-expect c "env --default-signal=XFSZ prlimit --fsize=0: -- \"$@\""
+                         (bench-args c "dit_256_b1_dpm25" (out-path c)) 1 "prlimit 0: preflight")))
+      (holds (at r0 2) "file size limit" "prlimit 0: preflight diagnostic")
+      (require (equal (take-log! c) "") "prlimit 0: launched workers")
+      (require (equal (read-file (out-path c)) "untouched") "prlimit 0: touched results"))
+    ;; 1) Live prlimit --fsize=4096:9223372036854775808 (hard == 2^63) -> succeeds cleanly (exit 0)
+    (write-file out-f "")
+    (sh-expect d (cat "env --default-signal=XFSZ prlimit --fsize=4096:9223372036854775808 -- \"$@\" >\"" out-f "\"")
+               (list "--help") 0 "prlimit 4096:2^63 help")
+    (require (equal (read-file out-f) help-txt) "prlimit 4096:2^63 content")
+    ;; 2) Live prlimit --fsize=9223372036854775808:unlimited (soft > INT64_MAX) -> refused cleanly (exit 1, never 153)
+    (write-file out-f "")
+    (sh-expect d (cat "env --default-signal=XFSZ prlimit --fsize=9223372036854775808:unlimited -- \"$@\" >\"" out-f "\"")
+               (list "--help") 1 "prlimit 2^63:unlimited help refused")
+    (require (equal (read-file out-f) "") "prlimit 2^63:unlimited wrote 0 bytes")
+    (reset! c)
+    (sh-expect d (cat "env --default-signal=XFSZ prlimit --fsize=9223372036854775808:unlimited -- \"$@\" >\"" out-f "\"")
+               (bench-args d "dit_256_b1_dpm25" (out-path c)) 1 "prlimit 2^63:unlimited full refused")
+    (require (equal (read-file (out-path c)) "untouched") "prlimit 2^63:unlimited left results untouched")
+    (tidy c "prlimit 2^63:unlimited")
+    ;; 3) > below help-len vs exact help-len, >> with 50-byte prefix, 1<> overwrite at offset 0, 2> on --bogus
+    (write-file out-f "")
+    (sh-expect d (cat "env --default-signal=XFSZ prlimit --fsize=" (str (fx- help-len 1)) ": -- \"$@\" >\"" out-f "\"")
+               (list "--help") 1 "> help-len - 1 refused")
+    (require (equal (read-file out-f) "") "> help-len - 1 wrote 0 bytes")
+    (let ((pfx (zeros-str 50)))
+      (write-file out-f pfx)
+      (sh-expect d (cat "env --default-signal=XFSZ prlimit --fsize=" (str (fx+ 50 (fx- help-len 1))) ": -- \"$@\" >>\"" out-f "\"")
+                 (list "--help") 1 ">> prefix below limit")
+      (require (equal (read-file out-f) pfx) ">> below limit preserved prefix")
+      (sh-expect d (cat "env --default-signal=XFSZ prlimit --fsize=" (str (fx+ 50 help-len)) ": -- \"$@\" >>\"" out-f "\"")
+                 (list "--help") 0 ">> prefix exact fit")
+      (require (equal (read-file out-f) (cat pfx help-txt)) ">> exact content"))
+    (let ((big (cat (zeros-str 3000) "\n")))
+      (write-file out-f big)
+      (sh-expect d (cat "env --default-signal=XFSZ prlimit --fsize=" (str help-len) ": -- \"$@\" 1<>\"" out-f "\"")
+                 (list "--help") 0 "1<> exact fit at offset 0"))
+    (write-file err-f "")
+    (sh-expect d (cat "env --default-signal=XFSZ prlimit --fsize=5: -- \"$@\" 2>\"" err-f "\"")
+               (list "--bogus") 2 "2> --bogus under tiny fsize exits 2 without 153")
+    (require (equal (read-file err-f) "") "2> --bogus wrote 0 bytes")
+    ;; 4) 1 MB fsize refuses 2.6 MB tiny checkpoint cleanly (exit 1, never SIGXFSZ)
+    (reset! c)
+    (sh-expect d "env --default-signal=XFSZ prlimit --fsize=1000000: -- \"$@\""
+               (bench-args d "dit_256_b1_dpm25" (out-path c)) 1 "1MB fsize refuses scratch safetensors")
+    (require (equal (read-file (out-path c)) "untouched") "1MB fsize kept old results")
+    (tidy c "1MB fsize scratch")
+    ;; 5) 100 MB fsize with --checkpoint-mode full rejects full DiT transformer (1499717606 bytes)
+    (reset! c)
+    (let ((rfull (sh-expect d "env --default-signal=XFSZ prlimit --fsize=100000000: -- \"$@\""
+                            (list "--alien-bin" (in-root c "bin/alien-diffusion")
+                                  "--worker-py" (in-root c "mock_worker.py")
+                                  "--python-bin" (ctx-py c)
+                                  "--workloads" "dit_256_b1_dpm25"
+                                  "--checkpoint-mode" "full"
+                                  "--out-json" (out-path c))
+                            1 "full mode DiT size guard")))
+      (holds (at rfull 2) "1499717606 bytes" "full mode DiT transformer exact size")
+      (tidy c "full mode size guard"))
+    ;; 6) Cumulative stdout accounting across 2 workloads (pre-fill stdout near 12 MiB limit so line 1 fits, line 2 overflows)
+    (reset! c)
+    (let* ((limit 12000000)
+           (pad-len (fx- limit 260)))
+      (tool! (list "truncate" "-s" (str pad-len) "--" out-f))
+      (sh-expect d (cat "env --default-signal=XFSZ prlimit --fsize=" (str limit) ": -- \"$@\" >>\"" out-f "\"")
+                 (bench-args d "dit_256_b1_dpm25,flux_512_b1_8" (out-path c)) 1 "cumulative stdout fsize ELF")
+      (require (equal (read-file (out-path c)) "untouched") "cumulative stdout fsize ELF kept old results")
+      (tidy c "cumulative stdout fsize ELF"))
+    ;; 7) Shared stdout+stderr budget under warm alien-run (>f 2>&1) refuses BEFORE publishing
+    (reset! c)
+    (let* ((limit 12000000)
+           (pad-len (fx- limit 260)))
+      (tool! (list "truncate" "-s" (str pad-len) "--" out-f))
+      (sh-expect sd (cat "env --default-signal=XFSZ prlimit --fsize=" (str limit) ": -- \"$@\" >>\"" out-f "\" 2>&1")
+                 (bench-args d "dit_256_b1_dpm25,flux_512_b1_8" (out-path c)) 1 "alien-run shared stdout+stderr fsize")
+      (require (equal (read-file (out-path c)) "untouched") "alien-run shared fsize preserved sentinel")
+      (tidy c "alien-run shared fsize"))
+    ;; 8) Finite RLIMIT_FSIZE (3.5 MB) with 4 MB child stdout noise + leftover grandchild MUST succeed via FIFO capture and sweep grandchild
+    (reset! c)
+    (let ((flpf (in-root c "fifo_leftover_pid"))
+          (flmk (in-root c "fifo_leftover_mark")))
+      (tool! (list "rm" "-f" "--" flpf flmk))
+      (sh-expect (setting (setting (setting d "MOCK_NOISE_BYTES" "4000000") "MOCK_LEFTOVER_PID" flpf) "MOCK_LEFTOVER_MARK" flmk)
+                 "env --default-signal=XFSZ prlimit --fsize=3500000: -- \"$@\""
+                 (bench-args d "dit_256_b1_dpm25" (out-path c)) 0 "finite fsize 4MB FIFO capture + grandchild sweep")
+      (let* ((lpid (core/trim (read-file flpf)))
+             (alive (sh/exec-cmd (list "/usr/bin/kill" "-s" "0" "--" lpid) "")))
+        (require (not (fx= (at alive 0) 0)) (cat "finite fsize FIFO path left grandchild alive: pid=" lpid))
+        (require (null (sys-lstat flmk)) "finite fsize FIFO path grandchild wrote marker"))
+      (holds (read-file (out-path c)) "\"dit_256_b1_dpm25\"" "finite fsize FIFO mode JSON")
+      (tidy c "finite fsize FIFO mode")
+      (tool! (list "rm" "-f" "--" flpf flmk)))
+    (tool! (list "rm" "-f" "--" out-f err-f))
+    (reset! c)))
+
+;; Preflight unshare mount --bind capability on this host.
+(def- can-bind-proc? ((unsh str) (tmp-f str)) -> bool (!fs !exec)
+  (write-file tmp-f "Max file size             unlimited            unlimited            bytes     \n")
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                              (cat "exec " unsh " /bin/sh -c 'mount --bind \"$1\" \"/proc/$$/limits\"' _ \"$1\"")
+                              "_" tmp-f) "")))
+    (fx= (at r 0) 0)))
+
+;; Verify one bind-mounted malformed /proc/self/limits payload fails closed with 0 bytes written.
+(def- check-one-bad-lim ((d Ctx) (unsh str) (out-f str) (fake-lim str) (lbl str) (body str)) -> bool (!fs !exec)
+  (progn
+    (write-file out-f "")
+    (write-file fake-lim body)
+    (sh-expect d (cat "exec " unsh " /bin/sh -c 'mount --bind \"$1\" \"/proc/$$/limits\" && shift && exec \"$@\" >\"$0\"' \""
+                      out-f "\" \"" fake-lim "\" \"$@\"")
+               (list "--help") 1 lbl)
+    (require (equal (read-file out-f) "") (cat lbl ": wrote bytes"))))
+
+;; Verify one bind-mounted malformed /proc/self/fdinfo/1 payload fails closed with 0 bytes written.
+(def- check-one-bad-fdi ((d Ctx) (unsh str) (out-f str) (fake-fd str) (lbl str) (body str)) -> bool (!fs !exec)
+  (progn
+    (write-file out-f "")
+    (tool! (list "mkdir" "-p" "--" fake-fd))
+    (write-file (cat fake-fd "/1") body)
+    (sh-expect d (cat "exec " unsh " /bin/sh -c 'mount --bind \"$1\" \"/proc/$$/fdinfo\" && shift && exec \"$@\" >\"$0\"' \""
+                      out-f "\" \"" fake-fd "\" \"$@\"")
+               (list "--help") 1 lbl)
+    (require (equal (read-file out-f) "") (cat lbl ": wrote bytes"))))
+
+;; Build padding lines of exact byte length n ending in '\n' (for testing /proc malformed tail at byte 65,536).
+(def- pad-proc-lines ((rem i64) (acc StrList)) -> str
+  (if (fx<= rem 0)
+    (string-join (reverse acc) "")
+    (let* ((chunk (if (fx> rem 64) 64 rem))
+           (line (cat (zeros-str (fx- chunk 1)) "\n")))
+      (pad-proc-lines (fx- rem chunk) (cons line acc)))))
+
+;; Verify bind-mounted fake /proc (incl. byte-65536 malformed tail & >256KiB cap), missing setsid, missing rm, missing mkfifo.
+(def- check-unshare-proc-and-tools ((c Ctx) (root-user bool)) -> i64 (!io !fs !exec)
+  (let* ((unsh (if root-user "unshare -m" "unshare -r -m"))
+         (d (setting c "MOCK_LOG" nil))
+         (out-f (in-root c "proc_out"))
+         (fake-lim (in-root c "fake_limits"))
+         (fake-fd (in-root c "fake_fdinfo"))
+         (noexec (in-root c "no_exec_bin")))
+    (if (not (can-bind-proc? unsh fake-lim))
+      (progn
+        (print "[SKIP] unshare mount --bind /proc and tools: unshare bind mount unavailable")
+        1)
+      (let* ((lim-ok "Max file size             unlimited            unlimited            bytes     \n")
+             (lim-pad (pad-proc-lines (fx- 65536 (len lim-ok)) nil))
+             (fdi-ok "pos:\t0\nflags:\t0100001\n")
+             (fdi-pad (pad-proc-lines (fx- 65536 (len fdi-ok)) nil)))
+        (check-one-bad-lim d unsh out-f fake-lim "fake limits CRLF" "Max file size unlimited unlimited bytes\r\n")
+        (check-one-bad-lim d unsh out-f fake-lim "fake limits unlimited finite" "Max file size unlimited 10 bytes\n")
+        (check-one-bad-lim d unsh out-f fake-lim "fake limits hard == 2^64-1" "Max file size 4096 18446744073709551615 bytes\n")
+        (check-one-bad-lim d unsh out-f fake-lim "fake limits indented dup" "Max file size unlimited unlimited bytes\n  Max file size 100 100 bytes\n")
+        (check-one-bad-lim d unsh out-f fake-lim "fake limits unterminated tail" "Max file size unlimited unlimited bytes\nMax open files 1024")
+        ;; Malformed duplicate placed right at byte 65,536 and >256 KiB oversize must both fail closed
+        (check-one-bad-lim d unsh out-f fake-lim "fake limits dup at 65536"
+                           (cat lim-ok lim-pad "Max file size 100 100 bytes\n"))
+        (check-one-bad-lim d unsh out-f fake-lim "fake limits oversize >256KiB"
+                           (cat lim-ok (pad-proc-lines 263000 nil)))
+        (check-one-bad-fdi d unsh out-f fake-fd "fake fdinfo malformed-before-canonical" "pos: 0\npos:\t0\nflags:\t0100001\n")
+        (check-one-bad-fdi d unsh out-f fake-fd "fake fdinfo flags > 32-bit" "pos:\t0\nflags:\t040000000000\n")
+        (check-one-bad-fdi d unsh out-f fake-fd "fake fdinfo duplicate flags" "pos:\t0\nflags:\t0100001\nflags:\t0102001\n")
+        (check-one-bad-fdi d unsh out-f fake-fd "fake fdinfo unterminated" "pos:\t0\nflags:\t0100001")
+        (check-one-bad-fdi d unsh out-f fake-fd "fake fdinfo dup at 65536"
+                           (cat fdi-ok fdi-pad "flags:\t0102001\n"))
+        ;; Missing setsid fail-closed under unshare bind mount
+        (reset! c)
+        (write-file noexec "")
+        (tool! (list "chmod" "0644" "--" noexec))
+        (let ((r1 (sh-expect c (cat "exec " unsh " /bin/sh -c 'mount --bind \"$1\" /usr/bin/setsid && "
+                                    "if [ ! -L /bin ] && [ -e /bin/setsid ]; then mount --bind \"$1\" /bin/setsid; fi && "
+                                    "shift && exec \"$@\"' _ \"" noexec "\" \"$@\"")
+                             (bench-args c "dit_256_b1_dpm25" (out-path c)) 1 "missing setsid fail-closed")))
+          (holds (at r1 2) "setsid" "missing setsid diagnostic")
+          (require (equal (take-log! c) "") "missing setsid launched workers")
+          (require (equal (read-file (out-path c)) "untouched") "missing setsid modified results")
+          (tidy c "missing setsid"))
+        ;; Non-executable rm must fail closed BEFORE launching workers with 0 scratch leaks
+        (reset! c)
+        (let ((r2 (sh-expect c (cat "exec " unsh " /bin/sh -c 'mount --bind \"$1\" /usr/bin/rm && "
+                                    "if [ ! -L /bin ] && [ -e /bin/rm ]; then mount --bind \"$1\" /bin/rm; fi && "
+                                    "shift && exec \"$@\"' _ \"" noexec "\" \"$@\"")
+                             (bench-args c "dit_256_b1_dpm25" (out-path c)) 1 "missing rm fail-closed")))
+          (holds (at r2 2) "rm" "missing rm diagnostic")
+          (require (equal (take-log! c) "") "missing rm launched workers")
+          (require (equal (read-file (out-path c)) "untouched") "missing rm modified results")
+          (tidy c "missing rm"))
+        ;; Missing mkfifo under UNLIMITED RLIMIT_FSIZE succeeds using file-backed child capture
+        (reset! c)
+        (sh-expect d (cat "exec " unsh " /bin/sh -c 'mount --bind \"$1\" /usr/bin/mkfifo && "
+                          "if [ ! -L /bin ] && [ -e /bin/mkfifo ]; then mount --bind \"$1\" /bin/mkfifo; fi && "
+                          "shift && exec \"$@\"' _ \"" noexec "\" \"$@\"")
+                   (bench-args d "dit_256_b1_dpm25" (out-path c)) 0 "missing mkfifo unlimited succeeds")
+        (tidy c "missing mkfifo unlimited")
+        (tool! (list "rm" "-rf" "--" out-f fake-lim fake-fd noexec))
+        0))))
+
+;; Run one locked cwd parent mode (000, 600, or 444) dropping DAC_OVERRIDE/DAC_READ_SEARCH when uid 0.
+(def- check-locked-cwd-mode ((c Ctx) (mode str) (root-user bool)) -> bool (!fs !exec)
+  (let* ((parent (in-root c (cat "locked_" mode)))
+         (subd (cat parent "/sub"))
+         (cap-drop (if root-user
+                     "setpriv --bounding-set=-dac_override,-dac_read_search --inh-caps=-dac_override,-dac_read_search --ambient-caps=-dac_override,-dac_read_search -- "
+                     ""))
+         (sh-cmd (cat "p=$1; m=$2; shift 2; cd \"$p/sub\"; chmod \"$m\" \"$p\"; rc=0; "
+                      cap-drop "\"$@\" || rc=$?; chmod 755 \"$p\"; exit \"$rc\"")))
+    (reset! c)
+    (tool! (list "mkdir" "-p" "--" subd))
+    (let ((r (invoke (under c (list "/bin/sh" "-c" sh-cmd "_" parent mode))
+                     (in-root c "work") (bench-args c "dit_256_b1_dpm25" (out-path c)))))
+      (tool! (list "chmod" "755" "--" parent))
+      (require (and (fx= (at r 0) 0) (equal (at r 2) ""))
+               (cat "locked cwd " mode ": rc=" (str (at r 0)) " err=" (at r 2)))
+      (holds (read-file (out-path c)) "\"dit_256_b1_dpm25\"" (cat "locked cwd " mode " JSON"))
+      (tidy c (cat "locked cwd " mode))
+      (take-log! c)
+      (tool! (list "rm" "-rf" "--" parent))
+      (reset! c))))
+
+;; Locked 000/600/444 cwd parents must succeed cleanly.
+(def- check-locked-cwd ((c Ctx) (root-user bool)) -> bool (!fs !exec)
+  (and (check-locked-cwd-mode c "000" root-user)
+       (check-locked-cwd-mode c "600" root-user)
+       (check-locked-cwd-mode c "444" root-user)))
+
+;; Verify every PID in pidfile is dead (kill -s 0 fails).
+(def- check-dead-pids ((pids StrList) (lbl str)) -> bool !exec
+  (if (null pids)
+    t
+    (let ((r (sh/exec-cmd (list "/usr/bin/kill" "-s" "0" "--" (car pids)) "")))
+      (require (not (fx= (at r 0) 0)) (cat lbl ": leaked live PID " (car pids)))
+      (check-dead-pids (cdr pids) lbl))))
+
+;; True when list of TMPDIR entries contains any ad_synth_bench.* scratch directory.
+(def- has-bench-scratch? ((es StrList)) -> bool
+  (cond
+    ((null es) nil)
+    ((and (fx>= (len (car es)) 15) (string-eq-at (car es) 0 "ad_synth_bench.")) t)
+    (t (has-bench-scratch? (cdr es)))))
+
+;; Prompt zero-leak signal teardown test on ctx (ELF or alien-run): verifies prompt exit (< 5s, well below the
+;; worker's 15s sleep), 0 surviving worker / same-session env -i child / separate-pgrp grandchild, and 0 scratch leaks.
+(def- check-signal-teardown ((base Ctx) (target Ctx) (sig str) (lbl str)) -> bool (!fs !exec)
+  (let* ((tag (cat lbl "_" sig))
+         (pidf (in-root base (cat "sig_pids_" tag)))
+         (ready (in-root base (cat "sig_ready_" tag)))
+         (mark (in-root base (cat "sig_mark_" tag)))
+         (tmpdir (in-root base "tmp"))
+         (sc (setting (setting (setting target "MOCK_SLOW_PIDS" pidf) "MOCK_SLOW_READY" ready) "MOCK_SLOW_MARKER" mark))
+         (sh-cmd (cat "sig=$1; rf=$2; td=$3; pf=$4; shift 4\n"
+                      "env --default-signal=INT --default-signal=TERM --default-signal=HUP --default-signal=QUIT -- \"$@\" &\n"
+                      "bp=$!\n"
+                      "i=0\n"
+                      "while [ \"$i\" -lt 800 ] && [ ! -f \"$rf\" ]; do i=$((i + 1)); sleep 0.02; done\n"
+                      "[ -f \"$rf\" ] || { /usr/bin/kill -s KILL -- \"$bp\" 2>/dev/null || :; exit 97; }\n"
+                      "t_sig=$(date +%s)\n"
+                      "/usr/bin/kill -s \"$sig\" -- \"$bp\" 2>/dev/null || :\n"
+                      "rc=0; wait \"$bp\" || rc=$?\n"
+                      "t_end=$(date +%s)\n"
+                      "[ \"$((t_end - t_sig))\" -lt 6 ] || exit 98\n"
+                      "j=0\n"
+                      "while [ \"$j\" -lt 300 ]; do\n"
+                      "  found=0\n"
+                      "  for d in \"$td\"/ad_synth_bench.*; do [ -e \"$d\" ] && found=1; done\n"
+                      "  while IFS= read -r _p; do [ -n \"$_p\" ] && /usr/bin/kill -s 0 -- \"$_p\" 2>/dev/null && found=1; done < \"$pf\"\n"
+                      "  [ \"$found\" = '0' ] && break\n"
+                      "  j=$((j + 1)); sleep 0.05\n"
+                      "done\n"
+                      "exit \"$rc\"\n")))
+    (reset! base)
+    (tool! (list "rm" "-f" "--" pidf ready mark))
+    (let ((r (invoke (under sc (list "/bin/sh" "-c" sh-cmd "_" sig ready tmpdir pidf))
+                     (in-root base "work") (bench-args base "dit_256_b1_dpm25" (out-path base)))))
+      (require (not (fx= (at r 0) 0)) (cat tag ": expected non-zero exit"))
+      (require (not (fx= (at r 0) 97)) (cat tag ": slow worker never became ready"))
+      (require (not (fx= (at r 0) 98)) (cat tag ": cancellation stalled (>= 6s after signal)"))
+      (let ((pids (split-lines (read-file pidf) 0 nil)))
+        (require (fx>= (length pids) 3) (cat tag ": expected >= 3 recorded PIDs (worker + env-i child + pgrp child)"))
+        (check-dead-pids pids tag))
+      (require (null (sys-lstat mark)) (cat tag ": descendant survived and wrote marker"))
+      (require (equal (read-file (out-path base)) "untouched") (cat tag ": touched results"))
+      (let ((es (sys-readdir-result tmpdir)))
+        (require (not (has-bench-scratch? (if (pairp es) es nil))) (cat tag ": leaked ad_synth_bench scratch dir")))
+      (if (equal lbl "alienrun_nocache")
+        (tool! (list "/bin/sh" "-c" "rm -rf -- \"$1\"/alien-run.*" "_" tmpdir)))
+      (tidy base tag)
+      (take-log! base)
+      (tool! (list "rm" "-f" "--" pidf ready mark))
+      (reset! base))))
+
+;; Verify SIGKILL of child-runner-sh wrapper does NOT hang driver, kills worker + env -i child + pgrp child, and leaves 0 leaks.
+(def- check-wrapper-sigkill ((c Ctx)) -> bool (!fs !exec)
+  (let* ((pidf (in-root c "wsig_pids"))
+         (wpidf (in-root c "wsig_wrap"))
+         (ready (in-root c "wsig_ready"))
+         (mark (in-root c "wsig_mark"))
+         (sc (setting (setting (setting (setting c "MOCK_SLOW_PIDS" pidf) "MOCK_SLOW_WRAP_PID" wpidf)
+                               "MOCK_SLOW_READY" ready) "MOCK_SLOW_MARKER" mark))
+         (sh-cmd (cat "rf=$1; wf=$2; shift 2\n"
+                      "\"$@\" &\n"
+                      "bp=$!\n"
+                      "i=0\n"
+                      "while [ \"$i\" -lt 300 ] && [ ! -f \"$rf\" ]; do i=$((i + 1)); sleep 0.01; done\n"
+                      "[ -f \"$rf\" ] || { /usr/bin/kill -s KILL -- \"$bp\" 2>/dev/null || :; exit 97; }\n"
+                      "wp=$(cat \"$wf\")\n"
+                      "/usr/bin/kill -s KILL -- \"$wp\" 2>/dev/null || :\n"
+                      "rc=0; wait \"$bp\" || rc=$?\n"
+                      "sleep 0.25\n"
+                      "exit \"$rc\"\n")))
+    (reset! c)
+    (tool! (list "rm" "-f" "--" pidf wpidf ready mark))
+    (let ((r (invoke (under sc (list "timeout" "-k" "2" "15" "/bin/sh" "-c" sh-cmd "_" ready wpidf))
+                     (in-root c "work") (bench-args sc "dit_256_b1_dpm25" (out-path c)))))
+      (require (fx= (at r 0) 1) (cat "wrapper SIGKILL: expected rc=1 (no hang), got " (str (at r 0))))
+      (let ((pids (split-lines (read-file pidf) 0 nil)))
+        (require (fx>= (length pids) 3) "wrapper SIGKILL: expected >= 3 recorded PIDs")
+        (check-dead-pids pids "wrapper SIGKILL"))
+      (require (null (sys-lstat mark)) "wrapper SIGKILL: descendant survived")
+      (require (equal (read-file (out-path c)) "untouched") "wrapper SIGKILL: touched results")
+      (tidy c "wrapper SIGKILL")
+      (take-log! c)
+      (tool! (list "rm" "-f" "--" pidf wpidf ready mark))
+      (reset! c))))
+
+;; Live PID-reuse safety test inside a small pid_max=1600 PID namespace with concurrent setsid strangers.
+(def- check-pid-reuse-live ((c Ctx) (root-user bool)) -> i64 (!io !fs !exec)
+  (let* ((unsh (if root-user "unshare -p -f --mount-proc" "unshare -r -p -f --mount-proc"))
+         (probe (sh/exec-cmd (list "/bin/sh" "-c" (cat unsh " /bin/sh -c 'echo 1600 > /proc/sys/kernel/pid_max'")) "")))
+    (if (not (fx= (at probe 0) 0))
+      (progn (print "[SKIP] live PID-reuse test: pid_max namespace unavailable") 1)
+      (let* ((d (setting c "MOCK_LOG" nil))
+             (pr-out (in-root c "pr_out.json"))
+             (py-script
+               (cat "import os, signal, subprocess, sys, time\n"
+                    "open('/proc/sys/kernel/pid_max', 'w').write('1600\\n')\n"
+                    "elf, alien_bin, worker_py, py_bin, out_p = sys.argv[1:6]\n"
+                    "stop = [False]; killed = [0]; made = [0]; live = set()\n"
+                    "def churn():\n"
+                    "    while len(live) < 120:\n"
+                    "        p = os.fork()\n"
+                    "        if p == 0:\n"
+                    "            os.setsid(); time.sleep(0.03); os._exit(0)\n"
+                    "        live.add(p); made[0] += 1\n"
+                    "    while True:\n"
+                    "        try: pid, st = os.waitpid(-1, os.WNOHANG)\n"
+                    "        except ChildProcessError: break\n"
+                    "        if pid <= 0: break\n"
+                    "        live.discard(pid)\n"
+                    "        if os.WIFSIGNALED(st): killed[0] += 1\n"
+                    "for _ in range(5):\n"
+                    "    churn()\n"
+                    "    proc = subprocess.Popen([elf, '--alien-bin', alien_bin, '--worker-py', worker_py,\n"
+                    "        '--python-bin', py_bin, '--workloads', 'dit_256_b1_dpm25', '--checkpoint-mode', 'tiny',\n"
+                    "        '--out-json', out_p], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)\n"
+                    "    while proc.poll() is None:\n"
+                    "        churn(); time.sleep(0.005)\n"
+                    "    assert proc.returncode == 0, proc.stderr.read().decode()\n"
+                    "while live:\n"
+                    "    pid, st = os.waitpid(-1, 0)\n"
+                    "    live.discard(pid)\n"
+                    "    if os.WIFSIGNALED(st): killed[0] += 1\n"
+                    "assert made[0] >= 120 and killed[0] == 0, f'made={made[0]} killed={killed[0]}'\n"))
+             (r (sh-expect d (cat "exec " unsh " \"" (ctx-py c) "\" -B -c \"$2\" \"$1\" \"$3\" \"$4\" \"$5\" \"$6\"")
+                           (list py-script (in-root c "bin/alien-diffusion")
+                                 (in-root c "mock_worker.py") (ctx-py c) pr-out)
+                           0 "live PID-reuse safety (0 bystanders killed)")))
+        (tool! (list "rm" "-f" "--" pr-out))
+        0))))
+
+;; strace fault-injection cleanup checks: pread64:EIO, pread64 short readback, fsync:EIO (1 & 2), ancestor fsync, renameat2:EACCES.
+(def- check-strace-faults ((c Ctx)) -> bool (!fs !exec)
+  (let* ((d (setting c "MOCK_LOG" nil))
+         (tlog (in-root c "strace_pread.log"))
+         (alog (in-root c "strace_anc.log"))
+         (anc-root (in-root c "strace_anc_dir"))
+         (anc-out (cat anc-root "/p1/p2/results_h100.json"))
+         (work (in-root c "work"))
+         (args (bench-args d "dit_256_b1_dpm25" (out-path c))))
+    ;; Count exact pread64 call index immediately preceding renameat2 on baseline run.
+    (reset! c)
+    (tool! (list "rm" "-f" "--" tlog alog))
+    (let* ((base (invoke (under d (list "strace" "--quiet=all" "-e" "trace=pread64,renameat2" "-o" tlog "--")) work args))
+           (cnt-r (sh/exec-cmd (list (ctx-py c) "-B" "-c"
+                                     "import sys\nn=0\nfor ln in open(sys.argv[1]):\n  if ln.startswith('renameat2('): break\n  if ln.startswith('pread64('): n += 1\nprint(n)\n"
+                                     tlog) ""))
+           (when-n (core/trim (at cnt-r 1))))
+      (require (fx= (at base 0) 0) (cat "strace baseline failed: " (at base 2)))
+      (require (and (fx= (at cnt-r 0) 0) (not (equal when-n "0"))) (cat "strace pread64 count failed: " when-n))
+      ;; 1) pread64:EIO on exact readback call -> exits 1, old results untouched, 0 temp files!
+      (reset! c)
+      (let ((r1 (invoke (under d (list "strace" "--quiet=all" "-o" "/dev/null"
+                                       "-e" (cat "inject=pread64:error=EIO:when=" when-n) "--")) work args)))
+        (require (fx= (at r1 0) 1) (cat "strace pread64:EIO rc=" (str (at r1 0))))
+        (holds (at r1 2) "readback" "strace pread64:EIO message")
+        (require (equal (read-file (out-path c)) "untouched") "strace pread64:EIO touched results")
+        (tidy c "strace pread64:EIO"))
+      ;; 2) pread64 short readback (retval=1) -> exits 1, old results untouched, 0 temp files
+      (reset! c)
+      (let ((rs (invoke (under d (list "strace" "--quiet=all" "-o" "/dev/null"
+                                       "-e" (cat "inject=pread64:retval=1:when=" when-n) "--")) work args)))
+        (require (fx= (at rs 0) 1) (cat "strace pread64 short rc=" (str (at rs 0))))
+        (holds (at rs 2) "readback" "strace pread64 short message")
+        (require (equal (read-file (out-path c)) "untouched") "strace pread64 short touched results")
+        (tidy c "strace pread64 short"))
+      ;; 3) fsync:EIO when=1 (file fsync before rename) -> exits 1, old results untouched, 0 temp files
+      (reset! c)
+      (let ((r2 (invoke (under d (list "strace" "--quiet=all" "-o" "/dev/null"
+                                       "-e" "inject=fsync:error=EIO:when=1" "--")) work args)))
+        (require (fx= (at r2 0) 1) (cat "strace fsync:EIO(1) rc=" (str (at r2 0))))
+        (require (equal (read-file (out-path c)) "untouched") "strace fsync:EIO(1) touched results")
+        (tidy c "strace fsync:EIO(1)"))
+      ;; 4) fsync:EIO when=2 (dir fsync AFTER rename) -> commit-guarded: new JSON preserved, 0 temp files, exits 1
+      (reset! c)
+      (let ((r3 (invoke (under d (list "strace" "--quiet=all" "-o" "/dev/null"
+                                       "-e" "inject=fsync:error=EIO:when=2" "--")) work args)))
+        (require (fx= (at r3 0) 1) (cat "strace fsync:EIO(2) rc=" (str (at r3 0))))
+        (holds (at r3 2) "directory fsync failed after commit" "strace fsync:EIO(2) message")
+        (holds (read-file (out-path c)) "\"dit_256_b1_dpm25\"" "strace fsync:EIO(2) preserved committed file")
+        (tidy c "strace fsync:EIO(2)"))
+      ;; 5) Nested parent dir creation must fsync every newly created ancestor dir + file + leaf dir
+      (tool! (list "rm" "-rf" "--" anc-root))
+      (tool! (list "mkdir" "-p" "--" anc-root))
+      (let* ((ra (invoke (under d (list "strace" "--quiet=all" "-e" "trace=mkdirat,fsync" "-o" alog "--"))
+                         work (bench-args d "dit_256_b1_dpm25" anc-out)))
+             (fc (sh/exec-cmd (list (ctx-py c) "-B" "-c"
+                                    "import sys\nlns=open(sys.argv[1]).read().splitlines()\nprint(sum(1 for l in lns if l.startswith('fsync(')))\n"
+                                    alog) "")))
+        (require (fx= (at ra 0) 0) (cat "strace ancestor fsync run failed: " (at ra 2)))
+        (require (fx>= (or (core/parse-pos-i64 (core/trim (at fc 1))) 0) 4)
+                 (cat "expected >= 4 fsync calls for 2 new ancestor dirs + file + leaf dir, got " (core/trim (at fc 1))))
+        (tool! (list "rm" "-rf" "--" anc-root)))
+      ;; 6) renameat2:EACCES -> exits 1, old results untouched, 0 temp files
+      (reset! c)
+      (let ((r4 (invoke (under d (list "strace" "--quiet=all" "-o" "/dev/null"
+                                       "-e" "inject=renameat2:error=EACCES" "--")) work args)))
+        (require (fx= (at r4 0) 1) (cat "strace renameat2:EACCES rc=" (str (at r4 0))))
+        (require (equal (read-file (out-path c)) "untouched") "strace renameat2:EACCES touched results")
+        (tidy c "strace renameat2:EACCES"))
+      (tool! (list "rm" "-f" "--" tlog alog))
+      (reset! c))))
+
+;; Inject signal sig into the driver while strace holds file fsync before renameat2 (after staged sibling has data):
+;; verifies non-zero exit, 0 stray .bench_h100_synth.* siblings, empty TMPDIR, and byte- & inode-identical old JSON.
+(def- check-one-publish-signal ((c Ctx) (sig str)) -> bool (!fs !exec)
+  (let* ((d (setting c "MOCK_LOG" nil))
+         (out-dir (in-root c "out"))
+         (tmpdir (in-root c "tmp"))
+         (py-helper
+           (cat "import os, signal, subprocess, sys, time\n"
+                "sig_name, out_dir, tmp_dir = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                "cmd = sys.argv[4:]\n"
+                "sig = getattr(signal, 'SIG' + sig_name)\n"
+                "p = subprocess.Popen(['env', '--default-signal=INT', '--default-signal=TERM',\n"
+                "    '--default-signal=HUP', '--default-signal=QUIT', 'strace', '--quiet=all', '-o', '/dev/null',\n"
+                "    '-e', 'inject=fsync:delay_enter=4s:when=1', '--'] + cmd,\n"
+                "    stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+                "staged = None\n"
+                "for _ in range(4500):\n"
+                "    fs = [f for f in os.listdir(out_dir) if f.startswith('.bench_h100_synth.')]\n"
+                "    if fs:\n"
+                "        staged = fs[0]\n"
+                "        break\n"
+                "    if p.poll() is not None: break\n"
+                "    time.sleep(0.01)\n"
+                "if not staged:\n"
+                "    p.kill(); p.wait(); sys.exit(97)\n"
+                "dpid = None\n"
+                "for e in os.listdir('/proc'):\n"
+                "    if e.isdigit():\n"
+                "        try:\n"
+                "            st = open(f'/proc/{e}/stat').read()\n"
+                "            if int(st.rsplit(') ', 1)[1].split()[1]) == p.pid:\n"
+                "                dpid = int(e); break\n"
+                "        except OSError: pass\n"
+                "if not dpid:\n"
+                "    p.kill(); p.wait(); sys.exit(96)\n"
+                "os.kill(dpid, sig)\n"
+                "rc = p.wait(timeout=10)\n"
+                "for _ in range(300):\n"
+                "    rem_out = [f for f in os.listdir(out_dir) if f.startswith('.bench_h100_synth.')]\n"
+                "    rem_tmp = [f for f in os.listdir(tmp_dir) if f.startswith('ad_synth_bench.')]\n"
+                "    if not rem_out and not rem_tmp: break\n"
+                "    time.sleep(0.05)\n"
+                "sys.exit(0 if rc != 0 else 95)\n")))
+    (reset! c)
+    (let* ((st-before (fd-fstatat -100 (out-path c) 1))
+           (r (invoke (under d (list (ctx-py c) "-B" "-c" py-helper sig out-dir tmpdir))
+                      (in-root c "work") (bench-args d "dit_256_b1_dpm25" (out-path c))))
+           (st-after (fd-fstatat -100 (out-path c) 1)))
+      (require (fx= (at r 0) 0) (cat "pre-rename " sig " helper rc=" (str (at r 0)) " err=" (at r 2)))
+      (require (equal (read-file (out-path c)) "untouched") (cat "pre-rename " sig " altered old results"))
+      (require (and (vecp st-before) (vecp st-after)
+                    (equal (at st-before 0) (at st-after 0))
+                    (equal (at st-before 1) (at st-after 1)))
+               (cat "pre-rename " sig " changed old results (dev, ino)"))
+      (tidy c (cat "pre-rename " sig))
+      (reset! c))))
+
+;; Verify SIGTERM, SIGHUP, and SIGKILL before renameat2 abort non-zero, remove staged sibling, and preserve old inode.
+(def- check-publish-signals ((c Ctx)) -> bool (!fs !exec)
+  (and (check-one-publish-signal c "TERM")
+       (check-one-publish-signal c "HUP")
+       (check-one-publish-signal c "KILL")))
+
+;; ---- Main Orchestrator ----
+
+;; Base environment for isolated test runs (keeps script cache outside TMPDIR).
+(def- base-env ((root str)) -> EnvPairs
+  (list (cons "LC_ALL" "C")
+        (cons "PYTHONDONTWRITEBYTECODE" "1")
+        (cons "ALIEN_SCRIPT_PATH" nil)
+        (cons "ALIEN_SCRIPT_NO_CACHE" nil)
+        (cons "ALIEN_SCRIPT_CACHE" (cat root "/cache"))
+        (cons "TMPDIR" (cat root "/tmp"))
+        (cons "MOCK_LOG" (cat root "/log"))
+        (cons "MOCK_FAULT" nil)
+        (cons "MOCK_NOISE_BYTES" nil)
+        (cons "MOCK_LOCK_SCRATCH" nil)
+        (cons "MOCK_LEFTOVER_PID" nil)
+        (cons "MOCK_LEFTOVER_MARK" nil)
+        (cons "MOCK_SLOW_PIDS" nil)
+        (cons "MOCK_SLOW_WRAP_PID" nil)
+        (cons "MOCK_SLOW_READY" nil)
+        (cons "MOCK_SLOW_MARKER" nil)))
+
+;; Preflight optional host tools per AGENTS.md:22, returning path or nil while printing [SKIP].
+(def- preflight-tool ((check-name str) (tool-name str)) -> (? str) (!io !fs-ro !exec)
+  (let ((p (sh/which tool-name)))
+    (if (null p)
+      (progn (print (cat "[SKIP] " check-name ": " tool-name " not found")) nil)
+      p)))
+
+;; Compile ELF, set up mocks, execute all checks, and return total skip count.
+(def- run-suite ((repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((root (cat tmp "/synth it's=ok"))
+         (elf (cat tmp "/bench_h100_synthetic"))
+         (src (cat repo "/bench/ml/diffusion/bench_h100_synthetic.aln"))
+         (libs (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/diffusion")))
+         (root-user (equal (at (sh/exec-cmd (list "id" "-u") "") 1) "0\n"))
+         (py-bin (preflight-tool "E2E mock worker and py_compile" "python3"))
+         (prlimit-bin (preflight-tool "RLIMIT_FSIZE live prlimit checks" "prlimit"))
+         (unshare-bin (preflight-tool "fake /proc, tools, and PID-reuse checks" "unshare"))
+         (strace-bin (preflight-tool "pread64/fsync/renameat2 EIO checks" "strace"))
+         (skips0 (fx+ (fx+ (if (null py-bin) 1 0) (if (null prlimit-bin) 1 0))
+                      (fx+ (if (null unshare-bin) 1 0) (if (null strace-bin) 1 0)))))
+    (tool! (append (list (cat repo "/build/alien"))
+                   (append libs (list "--strict-types" "-O2" "--verify-ir" "--file" src "--bin" elf))))
+    (if (null py-bin)
+      skips0
+      (let* ((c (make-ctx root (list elf) (base-env root) py-bin))
+             (script-c (make-ctx root (append (list (cat repo "/build/alien-run")) (append libs (list src)))
+                                 (base-env root) py-bin))
+             (nocache-c (make-ctx root (append (list (cat repo "/build/alien-run") "--no-cache") (append libs (list src)))
+                                  (base-env root) py-bin)))
+        (tool! (list "mkdir" "-p" "--" (in-root c "bin") (in-root c "tmp") (in-root c "work") (in-root c "cache") (in-root c "out")))
+        (write-file (in-root c "bin/alien-diffusion") (mock-alien-sh py-bin))
+        (tool! (list "chmod" "755" "--" (in-root c "bin/alien-diffusion")))
+        (write-file (in-root c "mock_worker.py") (mock-worker-py))
+        (tool! (list "chmod" "755" "--" (in-root c "mock_worker.py")))
+        (check-python-worker repo tmp py-bin)
+        (check-full-abba c "ELF full ABBA")
+        (check-full-abba script-c "alien-run full ABBA")
+        (check-umask-nested-sweep-and-default-worker c script-c)
+        (check-cli-and-faults c)
+        (check-preflight-paths c root-user)
+        (check-closed-stdio c script-c nocache-c)
+        (check-locked-cwd c root-user)
+        (check-signal-teardown c c "INT" "elf")
+        (check-signal-teardown c c "TERM" "elf")
+        (check-signal-teardown c c "HUP" "elf")
+        (check-signal-teardown c c "QUIT" "elf")
+        (check-signal-teardown c c "KILL" "elf")
+        (check-wrapper-sigkill c)
+        (check-signal-teardown c script-c "TERM" "alienrun_warm")
+        (check-signal-teardown c script-c "KILL" "alienrun_warm")
+        (check-signal-teardown c nocache-c "TERM" "alienrun_nocache")
+        (if (not (null prlimit-bin))
+          (progn
+            (check-signal-teardown c (under script-c (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=20000000:" "--"))
+                                   "TERM" "alienrun_fsize")
+            (check-signal-teardown c (under script-c (list "env" "--default-signal=XFSZ" "prlimit" "--fsize=20000000:" "--"))
+                                   "KILL" "alienrun_fsize")
+            (check-prlimit-fsize c script-c)))
+        (let* ((skips1 (if (not (null unshare-bin)) (fx+ skips0 (check-unshare-proc-and-tools c root-user)) skips0))
+               (skips2 (if (not (null unshare-bin)) (fx+ skips1 (check-pid-reuse-live c root-user)) skips1)))
+          (if (not (null strace-bin))
+            (progn
+              (check-strace-faults c)
+              (check-publish-signals c)))
+          skips2)))))
+
+;; Entry point: runs pure core checks, killer perf check, and full E2E matrix.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((repo (sh/cwd)))
+    (if (null repo)
+      (error "bench_h100_synthetic_test: cwd unavailable")
+      (progn
+        (require (checks/core-checks) "core-checks failed")
+        (require (check-musser-perf) "anti-median-of-3 killer perf failed")
+        (let ((skips (sh/with-temp-dir "bench_h100_synth_test"
+                       (lambda ((dir str)) -> i64
+                         (let ((rp (sh/realpath-existing dir)))
+                           (if (null rp) (error "bench_h100_synthetic_test: realpath failed") (run-suite repo rp)))))))
+          (if (fx= skips 0)
+            (print "ML_DIFFUSION_H100_SYNTH_ALL_PASSED")
+            (print "ML_DIFFUSION_H100_SYNTH_PASSED_WITH_SKIPS"))
+          0)))))

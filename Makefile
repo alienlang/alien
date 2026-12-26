@@ -2576,7 +2576,7 @@ MLM_COLD_UNITS := ampk_tier_scalar ampk_tiers ampk_cpu ampk_validate ampk_plan a
 MLM_COLD_FLAGS := -Oz -fno-asynchronous-unwind-tables
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
-.PHONY: verify-diffusion check-diffusion
+.PHONY: verify-diffusion check-diffusion test-ml-diffusion-synth
 verify-diffusion: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
@@ -2594,9 +2594,13 @@ verify-diffusion: build/alien-compiler build/alien build/alien-run
 
 HOST_CXX ?= clang++
 
+test-ml-diffusion-synth: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion tests/ml/diffusion/bench_h100_synthetic_test.aln
+
 check-diffusion: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion tests/ml/diffusion/verify_manifest_test.aln; \
+	build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion tests/ml/diffusion/bench_h100_synthetic_test.aln; \
 	build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion tests/ml/diffusion/convert_dit_safetensors_test.aln; \
 	build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion tests/ml/diffusion/bench_abba_test.aln; \
 	if command -v cc >/dev/null 2>&1; then \
