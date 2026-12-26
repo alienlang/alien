@@ -340,7 +340,7 @@
            (clean (if (fx>= semi 0) (sub ln 0 semi) ln)))
       (strip-aln-lines (cdr lines) (cons (cat clean "\n") acc)))))
 
-;; Checks shared GICv3 constants in lib/os/hal_gic.aln against comment-stripped a64_hal_leaves.aln,
+;; Checks shared GICv3 constants in lib/os/hal_mods/hal_gic.aln against comment-stripped a64_hal_leaves.aln,
 ;; and verifies the documented ICC_PMR_EL1 difference (0xF0 in os.hal_gic vs 0xFF in Tier-2).
 (def- check-gic-const-parity () -> i64 (!fs-ro !io)
   (let* ((src (strip-aln-comments (read-file "examples/alien_os/unified_a64/a64_hal_leaves.aln")))

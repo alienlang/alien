@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/hal/run_alienhal_platform_test.aln -- HW-HAL Platform Firmware Table Parsers (track ahal-5)
 ;;;
-;;; Verifies lib/os/hal_fdt.aln and lib/os/hal_acpi.aln (docs/ALIEN-OS-HW-HAL-DESIGN.md Section 7.1,
+;;; Verifies lib/os/hal_mods/hal_fdt.aln and lib/os/hal_mods/hal_acpi.aln (docs/ALIEN-OS-HW-HAL-DESIGN.md Section 7.1,
 ;;; Appendices C.3 and C.4):
 ;;;   1. Appendix C.3 DTB fixture (exact 625-byte blob, SHA-256 829caefe...2d94a878, UART/GICv3/chosen).
 ;;;   2. FDT ranges translation, aperture checks, GICv3 SPI/PPI, PCI INTx interrupt-map, /memory, /chosen

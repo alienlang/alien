@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/os_whole_audit.aln -- Whole-OS composed access: build-time zero-Lean AOSW1 auditor and certificate emitter
 ;;;
-;;; Evaluates the 20 composed roots of lib/os/whole_access.aln over the canonical profile tables of the five tiers
+;;; Evaluates the 20 composed roots of lib/os/whole_mods/whole_access.aln over the canonical profile tables of the five tiers
 ;;; (repository tables, not release-authenticated) or over an AOSW1 manifest (consistency mode), rejects every
 ;;; violation fail-closed with a stable ERR_WOS_* code, and emits the deterministic Lean 4 certificate
 ;;; bench/verify/os/AlienOsWholeSystemCert.lean. Never invokes Lean and never imports crypto (SHA-256 is the builtin).

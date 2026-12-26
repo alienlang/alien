@@ -221,7 +221,7 @@
   (let* ((l1 (sh/path-join tdir "lib_dup")) (l2 (sh/path-join tdir "lib_cp"))
          (_ (sh/exec-cmd (list "cp" "-R" (sh/path-join root "lib") l1) ""))
          (_ (sh/exec-cmd (list "cp" "-R" (sh/path-join root "lib") l2) ""))
-         (cs (read-file (sh/path-join root "lib/os/whole_ceilings.aln")))
+         (cs (read-file (sh/path-join root "lib/os/whole_mods/whole_ceilings.aln")))
          (_ (write-file (sh/path-join l1 "os/whole_ceilings.aln") (s/replace-all cs "(list 3 6 9)" "(list 3 3 6 9)")))
          (r1 (audit-lib root l1 (list "--canonical" "--tier" "t1")))
          (ok (chk (and (fx= (at r1 0) 1) (equal (codes (at r1 1)) (list "ERR_WOS_ARG")))
@@ -402,21 +402,21 @@
          (pass (and (fx= (at r 0) want-rc) (or (equal want-sub "") (s/contains out want-sub)))))
     (chk pass (cat "AOSW2 probe " name " (rc=" (str (at r 0)) " want=" (str want-rc) " sub=" want-sub "): " out) ok)))
 
-;; Verify zero transitive crypto imports in tools/os_whole_audit.aln -> lib/os/whole_audit_v2.aln.
+;; Verify zero transitive crypto imports in tools/os_whole_audit.aln -> lib/os/whole_mods/whole_audit_v2.aln.
 (def- check-audit-zero-crypto ((root str) (ok bool)) -> bool (!io !fs-ro !try)
   (let* ((f1 (read-file (sh/path-join root "tools/os_whole_audit.aln")))
-         (f2 (read-file (sh/path-join root "lib/os/whole_audit_v2.aln")))
+         (f2 (read-file (sh/path-join root "lib/os/whole_mods/whole_audit_v2.aln")))
          (f3 (read-file (sh/path-join root "lib/os/vault_profiles.aln")))
-         (f4 (read-file (sh/path-join root "lib/os/whole_audit_v3.aln")))
-         (f5 (read-file (sh/path-join root "lib/os/whole_audit_v4.aln")))
-         (f6 (read-file (sh/path-join root "lib/os/whole_v4_access.aln")))
+         (f4 (read-file (sh/path-join root "lib/os/whole_mods/whole_audit_v3.aln")))
+         (f5 (read-file (sh/path-join root "lib/os/whole_mods/whole_audit_v4.aln")))
+         (f6 (read-file (sh/path-join root "lib/os/whole_mods/whole_v4_access.aln")))
          (bad (or (s/contains f1 "(import crypto") (s/contains f1 "(import os.net_wl_profiles")
                   (s/contains f2 "(import crypto") (s/contains f2 "(import os.net_wl_profiles")
                   (s/contains f3 "(import crypto")
                   (s/contains f4 "(import crypto") (s/contains f4 "(import os.net_wl_profiles")
                   (s/contains f5 "(import crypto") (s/contains f5 "(import os.net_wl_profiles")
                   (s/contains f6 "(import crypto") (s/contains f6 "(import os.net_wl_profiles"))))
-    (chk (not bad) "tools/os_whole_audit.aln & lib/os/whole_audit_v{2,3,4}.aln + os_whole_v4_access.aln have zero crypto imports" ok)))
+    (chk (not bad) "tools/os_whole_audit.aln & lib/os/whole_mods/whole_audit_v{2,3,4}.aln + os_whole_v4_access.aln have zero crypto imports" ok)))
 
 ;; Comprehensive AOSW2 positive & negative manifest probes + AOSWL1 digest parity + zero-crypto check.
 (def- test-aosw2-probes ((root str)) -> bool (!io !fs !exec !try)

@@ -356,7 +356,7 @@
           (set! i (+ i 1)))
         (return (bit-xor crc 4294967295))))
 
-    ;; Validates one AOSC slot tuple (slot_idx 0 = A, 1 = B) matching lib/os/boot_ctl.aln slot-fields-ok-p.
+    ;; Validates one AOSC slot tuple (slot_idx 0 = A, 1 = B) matching lib/os/boot_mods/boot_ctl.aln slot-fields-ok-p.
     (def aosc_slot_ok ((buf (slice u8)) (slot_idx i64)) -> i64
       (if (or (< (len buf) 128) (u> slot_idx 1)) (return 0))
       (let* ((st i64 (at buf (if (= slot_idx 0) 25 27)))
@@ -412,7 +412,7 @@
 
 ;; Formal decision roots: Root 3 release admission (os-ba-release-admit-core) and Root 11 egress (os-acc-egress-allowed-core).
 (def xa-cap-access-src ()
-  '(;; Freestanding Root 3 release admission matching lib/os/boot_access.aln os-ba-release-admit-core.
+  '(;; Freestanding Root 3 release admission matching lib/os/boot_mods/boot_access.aln os-ba-release-admit-core.
     ;; args[0..144) holds 18 packed i64 parameters in exact source order. Returns 1 admitted, 0 denied.
     (def cap_ba_release_admit ((args (slice u8))) -> i64
       (if (< (len args) 144) (return 0))

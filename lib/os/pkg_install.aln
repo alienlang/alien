@@ -1,6 +1,6 @@
 ;;; lib/os/pkg_install.aln -- Amendment M5b: Dynamic Store-Signed .aosa Install, Publisher Rotation & Consent Port
 ;;;
-;;; Hardened through Round-2 3-way adversarial review (T2-TPM / T3-HW, ZERO os.ui_* imports, lib/os/boot_sig.aln 0 B untouched!):
+;;; Hardened through Round-2 3-way adversarial review (T2-TPM / T3-HW, ZERO os.ui_* imports, lib/os/boot_mods/boot_sig.aln 0 B untouched!):
 ;;;   - Verifies predecessor PkgRegistry against hardware-anchored AOSHF-AGG1 agg.c_pkg BEFORE every mutation AND
 ;;;     inside pkg-launch-check (eliminating stale-registry re-anchoring & retired-app replay!).
 ;;;   - pkg-launch-check enforces P2 auth-before-parse: checks agg.c_pkg, REG-INSTALLED, and sha256(aosa1_wire)==row.aosa1_dig

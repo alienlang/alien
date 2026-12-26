@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;; Builds, dual-arch MIR-verifies (--strict-unpriv on x86-64 and AArch64) and differentially tests the AlienFS storage
-;; leaves of examples/alien_os/unified_x64/capstone_fs/capstone_fs_leaves.aln against live lib/os/fs_wire.aln, lib/os/fs_log.aln
+;; leaves of examples/alien_os/unified_x64/capstone_fs/capstone_fs_leaves.aln against live lib/os/fs_mods/fs_wire.aln, lib/os/fs_mods/fs_log.aln
 ;; and lib/os/access.aln on the actual x86-64 object and (with clang, ld.lld and qemu-aarch64) the AArch64 object.
 ;; Usage: build/alien-run --lib-dir lib examples/alien_os/unified_x64/capstone_fs/test_capstone_fs_leaves.aln [WORKDIR]
 

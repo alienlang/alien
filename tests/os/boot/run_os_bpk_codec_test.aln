@@ -2,8 +2,8 @@
 ;;; tests/os/boot/run_os_bpk_codec_test.aln -- AlienOS boot-pkg codecs, BlobRef streaming, SIG-HYBRID-1 and boot KDF
 ;;;
 ;;; Verifies track bpk-2-codecs-signatures (docs/designs/os/alien-os-boot-pkg-keystore-design.md Sections 4, 5, 6.3, 8.3 and
-;;; Appendices B and C) against lib/os/boot_codec.aln, lib/os/boot_blob.aln, lib/os/boot_sig.aln and
-;;; lib/os/boot_kdf.aln:
+;;; Appendices B and C) against lib/os/boot_mods/boot_codec.aln, lib/os/boot_mods/boot_blob.aln, lib/os/boot_mods/boot_sig.aln and
+;;; lib/os/boot_mods/boot_kdf.aln:
 ;;;   1. Appendix C, parsed from the design document: the demo anchors re-derived from their public seeds, both
 ;;;      AOST1 sets, every payload and bundle CID, the AOSA1, AOSI1 and AOSU1 wire fixtures (decode, re-encode,
 ;;;      digest), the release and rotation statements with their deterministic hybrid signatures and SigBlocks, the
@@ -19,7 +19,7 @@
 ;;;      matching IPC request, built by the codecs, passing the manifest-only stage, with frozen digests.
 ;;;   6. CS-3: os.boot_kdf equals crypto_safe derive-subkey on every Section 8.3 domain (compared through
 ;;;      AES-256-GCM-SIV KAT tags, since crypto_safe keys are opaque).
-;;;   7. Policy: lib/os/boot_policy.aln Section 9.1 validation and the Section 5.3 policy join.
+;;;   7. Policy: lib/os/boot_mods/boot_policy.aln Section 9.1 validation and the Section 5.3 policy join.
 ;;;   8. tools/scripts/alien-pkg.aln end to end: build, anchors and release reproduce the fixtures byte for byte,
 ;;;      verify and inspect accept them, and the release builder and verifier refuse every listed violation.
 

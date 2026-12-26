@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_init_test.aln -- Track bpk-5 conformance & adversarial test suite
 ;;;
-;;; Exercises lib/os/boot_policy.aln (authoritative AOSP1/AOSN1 v3/AOSH1 v5/AOSD1 decoders & cross-policy rules),
+;;; Exercises lib/os/boot_mods/boot_policy.aln (authoritative AOSP1/AOSN1 v3/AOSH1 v5/AOSD1 decoders & cross-policy rules),
 ;;; lib/os/init.aln (Kahn order, Roots 8 & 16..20, event filter, quarantine/receipt claims, kill-pending shutdown,
 ;;; runtime AOSV1 chain, Section 9.7 least-privilege caps), lib/os/init_pkg.aln (closed tiers, T3 AOSD1/dom=14/
 ;;; dom=17 X19-M7/Z19-M3 binding, direct ELF64 slot verification, X19-M13 companion publication cut & PrepSlot

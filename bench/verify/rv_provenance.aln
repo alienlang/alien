@@ -1013,7 +1013,7 @@
           "lib/game/net_frame_guard.aln" "lib/game/ptw_ipa_guard.aln" "lib/game/remote_agmp_guard.aln" "lib/game/studio_replay_guard.aln"
           "lib/game/wasm_f64x2_guard.aln" "lib/game/wasm_frame_elision_guard.aln" "lib/game/wasm_iv32_guard.aln"
           "lib/os/net_freestanding.aln" "lib/os/ui_comp_sm.aln" "lib/os/ui_hw_sm.aln" "lib/os/vault_ext_access.aln" "lib/os/vault_sm.aln"
-          "lib/os/vault_v2_sm.aln" "lib/os/whole_wl_v4_access.aln" "lib/touch/layout_v2.aln"))
+          "lib/os/vault_v2_sm.aln" "lib/os/whole_mods/whole_wl_v4_access.aln" "lib/touch/layout_v2.aln"))
 
   ;; Name of the library module in file p, whatever its extension and topic folder.
   (def- module-id ((p str)) -> str (pv/as-aln (mp/flat-path p)))

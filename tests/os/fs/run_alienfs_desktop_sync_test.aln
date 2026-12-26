@@ -4,9 +4,9 @@
 ;;;   --require-node (or ALIEN_REQUIRE_NODE=1) fails instead of skipping when Node >= 24 is unavailable.
 ;;;
 ;;; Verifies:
-;;;   0. Source-level strict typing of lib/os/fs_desktop.aln + lib/os/fs_net_sync.aln (zero explicit any, fully typed
+;;;   0. Source-level strict typing of lib/os/fs_mods/fs_desktop.aln + lib/os/fs_mods/fs_net_sync.aln (zero explicit any, fully typed
 ;;;      def/def-/lambda/struct forms, self-tested on a planted violation) and --caps none --check-only purity.
-;;;   1. Pure lib/os/fs_desktop.aln: Spaces 1..3, query/windowed-read/put/CoW-rename/tag/delete/snapshot/rollback, Space 3 write
+;;;   1. Pure lib/os/fs_mods/fs_desktop.aln: Spaces 1..3, query/windowed-read/put/CoW-rename/tag/delete/snapshot/rollback, Space 3 write
 ;;;      after a CLS-SENSITIVE read, Inspector caps, slot vs durable Space revoke (fence_seq), replay-only quarantine, FS-ROW-REPAIR.
 ;;;   2a/2b. AOSYNC1 codecs (nonce/seq, FINAL, CRC/version/reserved flips, canonical MSG-ERROR, manifest negatives) and the
 ;;;      independent receiver state machines (unsolicited, pipelined, partial EOF, FINAL placement, multi-fragment continuity).
@@ -80,7 +80,7 @@
                (dv-i64 pl "fs_boot_id" 0) (dv-i64 pl "dirty_seq" 0) (dv-str pl "image_sha256" ""))))
     (dfs/desktopfsout-state mp)))
 
-;; Group 1: Pure lib/os/fs_desktop.aln lifecycle, mutations, snapshots, revocation & media recovery fixtures.
+;; Group 1: Pure lib/os/fs_mods/fs_desktop.aln lifecycle, mutations, snapshots, revocation & media recovery fixtures.
 (def- test-desktop-fs-pure () -> bool !io
   (let* ((ok t)
          (nonce1 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
@@ -467,7 +467,7 @@
 (def- mfrag ((dig str) (idx i64) (tot i64) (frag str)) -> nsync/ManifestFrag
   (res/ok-val (nsync/os-fs-net-sync-decode-manifest-frag (nsync/os-fs-net-sync-encode-manifest-frag dig idx tot frag))))
 
-;; Group 2: Pure lib/os/fs_net_sync.aln full AOSYNC1 session over T2 (Node A) / T3 (Node B) stores: Step-0 admission, paired roles,
+;; Group 2: Pure lib/os/fs_mods/fs_net_sync.aln full AOSYNC1 session over T2 (Node A) / T3 (Node B) stores: Step-0 admission, paired roles,
 ;; HELLO identity, pre-expired and mid-session deadlines, clock rewind, negotiated accepted_max_cls, persistence failures, lost ACK.
 (def- test-net-sync-pure () -> bool !io
   (let* ((ok t) (nonce "0123456789abcdef")
@@ -1020,7 +1020,7 @@
     (if ok (print "[PASS] Group 0 (strict types): os_fs_desktop + os_fs_net_sync have zero explicit any and fully typed def/def-/lambda/struct forms; --caps none --check-only clean") nil)
     ok))
 
-;; Group 2d: Pure 2-node AOSYNC1 demo engine (lib/os/fs_sync_demo.aln): multi-chunk 6144 B Merkle sync,
+;; Group 2d: Pure 2-node AOSYNC1 demo engine (lib/os/fs_mods/fs_sync_demo.aln): multi-chunk 6144 B Merkle sync,
 ;; Round-2 partial CID reuse (4 reused, 1 leaf, 0 nodes), untainted dom=3 HWM after CLS-SENSITIVE writes,
 ;; separated applied_unacked -> intervening put/delete -> ack_a -> tombstone convergence, and 4 code-exact probes.
 (def- test-sync-demo-engine () -> bool !io

@@ -495,7 +495,7 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
 
 ### 3.7 Secondary Multi-Core Subsystems (`[new]` W5)
 
-- **AlienFS Coordinator (`lib/os/fs_service.aln`, `fs_store.aln`, `fs_log.aln`):** concurrent
+- **AlienFS Coordinator (`lib/os/fs_mods/fs_service.aln`, `fs_store.aln`, `fs_log.aln`):** concurrent
   multi-client actor RPC floods against the serialized coordinator verifying object-version
   visibility, publication order, capability revocation, `os-fs-svc-list-handoffs` teardown, and
   crash/log replay across all four persistence outcome classes (`OK`, `COMMITTED-REPAIR`,
