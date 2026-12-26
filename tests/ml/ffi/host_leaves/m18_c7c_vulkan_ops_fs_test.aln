@@ -254,7 +254,8 @@
                 (new-dyn (if (and defd (fx= sec 1)) (put dyn-m nm t) dyn-m))
                 (bind-ok (and defd (fx= sec 2)
                               (if want-local (equal (at parts 4) "LOCAL")
-                                (or (equal (at parts 4) "LOCAL") (equal (at parts 5) "HIDDEN")))))
+                                (or (equal (at parts 4) "LOCAL")
+                                    (and (equal (at parts 4) "GLOBAL") (equal (at parts 5) "HIDDEN"))))))
                 (new-loc (if bind-ok (put loc-m nm t) loc-m)))
            (collect-elf-rt-syms (cdr lines) sec want-local new-loc new-dyn)))))))
 
@@ -828,6 +829,15 @@
           (list (str lld) "-flavor" "darwin")
           nil)))))
 
+;; Finds file offset of export_off (want-size=nil) or export_size (want-size=t) in either
+;; LC_DYLD_EXPORTS_TRIE (0x80000033, +8/+12), LC_DYLD_INFO_ONLY (0x80000022, +40/+44), or LC_DYLD_INFO (0x22, +40/+44).
+(def- macho-find-export-field ((b str) (ncmds i64) (cmd-end i64) (want-size bool)) -> i64
+  (let* ((f-trie (macho-find-cmd-field b 0 ncmds 32 cmd-end 2147483699 (if want-size 12 8)))
+         (f-info-only (if (fx> f-trie 0) f-trie
+                        (macho-find-cmd-field b 0 ncmds 32 cmd-end 2147483682 (if want-size 44 40)))))
+    (if (fx> f-info-only 0) f-info-only
+      (macho-find-cmd-field b 0 ncmds 32 cmd-end 34 (if want-size 44 40)))))
+
 ;; Self-test for magic-byte Mach-O64 auditor:
 ;; 1) Unconditionally runs Pure-Alien synthetic Mach-O64 controls on every host.
 ;; 2) When clang + ld64.lld/lld are available, also runs live cross-linked arm64 MH_DYLIB & MH_EXECUTE controls
@@ -877,18 +887,18 @@
                  (ncmds (rd-u32-le bb 16))
                  (cmd-end (fx+ 32 (rd-u32-le bb 20)))
                  (nsyms-off (macho-find-cmd-field bb 0 ncmds 32 cmd-end 2 12))
-                 (expsz-off (macho-find-cmd-field bb 0 ncmds 32 cmd-end 2147483699 12))
+                 (expsz-off (macho-find-export-field bb ncmds cmd-end t))
                  (gb (read-file good-dl))
                  (g-ncmds (rd-u32-le gb 16))
                  (g-szcmds (rd-u32-le gb 20))
-                 (g-expoff-f (macho-find-cmd-field gb 0 g-ncmds 32 (fx+ 32 g-szcmds) 2147483699 8))
+                 (g-expoff-f (macho-find-export-field gb g-ncmds (fx+ 32 g-szcmds) nil))
                  (g-expoff (if (fx> g-expoff-f 0) (rd-u32-le gb g-expoff-f) -1)))
             (chk! (cat "Mach-O selftest: hidden libgood.dylib must pass (even with readelf on PATH): " egood) (fx= (len egood) 0))
             (chk! "Mach-O selftest: exported libbad.dylib must be rejected" (s/contains ebad "dyld export trie leaks vkops_*"))
             (chk! (cat "Mach-O selftest: hidden MH_EXECUTE good_exe must pass (even with readelf on PATH): " egexe) (fx= (len egexe) 0))
             (chk! (cat "Mach-O selftest: exported MH_EXECUTE bad_exe must be rejected, got: " ebexe) (s/contains ebexe "dyld export trie leaks vkops_*"))
-            (chk! "Mach-O selftest: bad dylib missing LC_SYMTAB / LC_DYLD_EXPORTS_TRIE" (and (fx> nsyms-off 0) (fx> expsz-off 0)))
-            (chk! "Mach-O selftest: good dylib missing LC_DYLD_EXPORTS_TRIE" (fx> g-expoff 0))
+            (chk! "Mach-O selftest: bad dylib missing LC_SYMTAB / export trie cmd" (and (fx> nsyms-off 0) (fx> expsz-off 0)))
+            (chk! "Mach-O selftest: good dylib missing export trie cmd" (fx> g-expoff 0))
             (let* ((sbad (zero-u32-le bb nsyms-off))
                    (snotrie (zero-u32-le sbad expsz-off))
                    (etrie (zero-u32-le gb g-expoff))

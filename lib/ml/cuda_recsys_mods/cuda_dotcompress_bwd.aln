@@ -246,6 +246,15 @@
                             (shared-at sx (+ (* j 128) tid32)) acc))
              (set! j (+ j 1)))))
 
+  ;; Shared smem preload of dU[b] into symmetric F x F matrix sdu (zero diagonal) for F<=16, K<=512.
+  (def- dc-dx-sdu-preload () -> any
+    `(let ((k i64 tid) (nf2 i64 (* nf nf)))
+       (while (< k nf2)
+         (let ((ri i64 (/ k nf)) (rj i64 (% k nf)))
+           (shared-put! sdu (cast i32 k)
+                        (if (= ri rj) 0.0 (at du (+ dubase ,(pair-idx-expr 'ri 'rj 'nf))))))
+         (set! k (+ k 128)))))
+
   ;; FP32 body for dX: caches dU[b] and X[b, :, d_tile] in smem (F<=16, K<=512) for 0 global reads in i/j loop. Splits j < i and j > i to skip the diagonal (NaN-safe) while preserving 4-way FMA unrolling.
   (def- dc-dx-body-f32 () -> any
     `(let* ((b i64 (cast i64 (bid-x)))
@@ -259,12 +268,7 @@
             (dubase i64 (* b nk)))
        (if (and (<= nf 16) (<= nk 512))
          (progn
-           (let ((k i64 tid) (nf2 i64 (* nf nf)))
-             (while (< k nf2)
-               (let ((ri i64 (/ k nf)) (rj i64 (% k nf)))
-                 (shared-put! sdu (cast i32 k)
-                              (if (= ri rj) 0.0 (at du (+ dubase ,(pair-idx-expr 'ri 'rj 'nf))))))
-               (set! k (+ k 128))))
+           ,(dc-dx-sdu-preload)
            (if (< d nd)
              (let ((jf i64 0))
                (while (< jf nf)
@@ -303,12 +307,7 @@
             (dubase i64 (* b nk)))
        (if (and (<= nf 16) (<= nk 512))
          (progn
-           (let ((k i64 tid) (nf2 i64 (* nf nf)))
-             (while (< k nf2)
-               (let ((ri i64 (/ k nf)) (rj i64 (% k nf)))
-                 (shared-put! sdu (cast i32 k)
-                              (if (= ri rj) 0.0 (at du (+ dubase ,(pair-idx-expr 'ri 'rj 'nf))))))
-               (set! k (+ k 128))))
+           ,(dc-dx-sdu-preload)
            (if (< w hw)
              (let ((jf i64 0))
                (while (< jf nf)
@@ -356,6 +355,15 @@
          (set! j (+ j 1)))
        (set! ,out-var acc)))
 
+  ;; Emits the odd-D packed u32 pair loop over w < hw for one row (b-sym, i-sym) writing at dst-idx.
+  (def- dc-dx-odd-pair-loop ((dt sym) (b-sym sym) (i-sym sym) (c0-expr any) (dst-idx any)) -> any
+    `(while (< w hw)
+       (let ((v0 f32 0.0) (v1 f32 0.0) (c0 i64 ,c0-expr))
+         ,(dc-dx-odd-elem dt b-sym i-sym 'c0 'v0)
+         ,(dc-dx-odd-elem dt b-sym i-sym '(+ c0 1) 'v1)
+         (put! dx ,dst-idx ,(half-pack-u32 dt 'v0 'v1)))
+       (set! w (+ w 128))))
+
   ;; Odd-D race-free row-pair body for 16-bit dX: CTA pidx owns rows (2*pidx, 2*pidx+1) of [B*F, D]. Lone-row0 tail masked RMW relies on 4-byte-aligned device allocation padding (all alien-ml-rt buffers are 256B padded).
   (def- dc-dx-odd-half ((dt sym)) -> any
     `(let* ((tid i64 (cast i64 (tid-x)))
@@ -366,12 +374,7 @@
             (wbase i64 (* pidx nd)))
        (if (< row0 nrows)
          (let ((b0 i64 (/ row0 nf)) (i0 i64 (% row0 nf)) (w i64 tid))
-           (while (< w hw)
-             (let ((v0 f32 0.0) (v1 f32 0.0) (c0 i64 (shl w 1)))
-               ,(dc-dx-odd-elem dt 'b0 'i0 'c0 'v0)
-               ,(dc-dx-odd-elem dt 'b0 'i0 '(+ c0 1) 'v1)
-               (put! dx (+ wbase w) ,(half-pack-u32 dt 'v0 'v1)))
-             (set! w (+ w 128)))
+           ,(dc-dx-odd-pair-loop dt 'b0 'i0 '(shl w 1) '(+ wbase w))
            (if (= tid 0)
              (let ((vlast f32 0.0))
                ,(dc-dx-odd-elem dt 'b0 'i0 '(- nd 1) 'vlast)
@@ -385,12 +388,7 @@
                  ,(dc-dx-odd-elem dt 'b1 'i1 0 'vfirst)
                  (put! dx (+ wbase hw)
                        (bit-or (shared-at stail 0) (shl ,(half-narrow dt 'vfirst) (cast u32 16))))))
-             (while (< w hw)
-               (let ((v0 f32 0.0) (v1 f32 0.0) (c0 i64 (+ (shl w 1) 1)))
-                 ,(dc-dx-odd-elem dt 'b1 'i1 'c0 'v0)
-                 ,(dc-dx-odd-elem dt 'b1 'i1 '(+ c0 1) 'v1)
-                 (put! dx (+ (+ wbase hw) (+ w 1)) ,(half-pack-u32 dt 'v0 'v1)))
-               (set! w (+ w 128))))
+             ,(dc-dx-odd-pair-loop dt 'b1 'i1 '(+ (shl w 1) 1) '(+ (+ wbase hw) (+ w 1))))
            (if (and (< row0 nrows) (= tid 0))
              (let* ((tidx i64 (+ wbase hw))
                     (prev u32 (at dx tidx))

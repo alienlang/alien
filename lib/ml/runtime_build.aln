@@ -143,14 +143,50 @@
   ;; A named pure predicate keeps the ISA scan statically callable in effectful serving programs.
   (def- flag-line-p ((l str)) -> bool (or (s/starts-with l "flags") (s/starts-with l "Features")))
 
+  ;; Returns the tokenized CPU flag list from the first /proc/cpuinfo "flags"/"Features" line, or nil.
+  (def- host-cpuinfo-flags () -> (list str) !fs-ro
+    (if (not (sh/file-p "/proc/cpuinfo"))
+      nil
+      (let ((line (list-head-or (keep-if flag-line-p (s/split-lines (read-file "/proc/cpuinfo")) nil) "")))
+        (s/split-ws line))))
+
   ;; Fingerprints the host's ISA extensions, from the first cpuinfo line listing CPU flags (x86 "flags", AArch64 "Features"),
   ;; to avoid reusing a native daemon that could SIGILL.
   (def- host-isa-tag () -> str !fs-ro
     (if (not (sh/file-p "/proc/cpuinfo"))
       "isa=unknown"
-      (let* ((line (list-head-or (keep-if flag-line-p (s/split-lines (read-file "/proc/cpuinfo")) nil) ""))
-             (isa (s/sort-strings (keep-if isa-flag-p (s/split-ws line) nil))))
+      (let ((isa (s/sort-strings (keep-if isa-flag-p (host-cpuinfo-flags) nil))))
         (cat "isa=" (string-join isa ",")))))
+
+  ;; True iff compiler cc with isa-flags predefines both __AVX512F__ and __AVX512BF16__.
+  (def- cc-defines-bf16-p ((cc str) (isa-flags (list str))) -> bool !exec
+    (let ((r (sh/exec-cmd (append (cons cc isa-flags) (list "-dM" "-E" "-x" "c" "/dev/null")) "")))
+      (and (fx= (at r 0) 0)
+           (s/contains (at r 1) "#define __AVX512F__")
+           (s/contains (at r 1) "#define __AVX512BF16__"))))
+
+  ;; Explicit AVX-512_BF16 flags verified present in /proc/cpuinfo flags (fallback when -march=native omits them
+  ;; on newer CPUs whose family is unrecognized by older GCC/Clang drivers, e.g. AMD Zen 5 / EPYC 9V45 on GCC 13).
+  (def- host-bf16-isa-flags ((fs (list str))) -> (list str)
+    (append (list "-mavx512f")
+            (if (member "avx512bw" fs) (list "-mavx512bw") nil)
+            (if (member "avx512dq" fs) (list "-mavx512dq") nil)
+            (if (member "avx512vl" fs) (list "-mavx512vl") nil)
+            (if (member "avx512_vnni" fs) (list "-mavx512vnni") nil)
+            (list "-mavx512bf16")))
+
+  ;; Returns native ISA flags for cc: "-march=native", supplemented with host-verified -mavx512* flags when
+  ;; /proc/cpuinfo advertises avx512f + avx512_bf16 yet cc -march=native does not predefine __AVX512BF16__.
+  (def- native-isa-flags ((cc str)) -> (list str) (!fs-ro !exec)
+    (let* ((fs (host-cpuinfo-flags))
+           (want-bf16 (and (not (null (member "avx512f" fs))) (not (null (member "avx512_bf16" fs))))))
+      (if (or (not want-bf16) (cc-defines-bf16-p cc (list "-march=native")))
+        (list "-march=native")
+        (let* ((ex (host-bf16-isa-flags fs))
+               (both (cons "-march=native" ex)))
+          (cond ((cc-defines-bf16-p cc both) both)
+                ((cc-defines-bf16-p cc ex) ex)
+                (t (list "-march=native")))))))
 
   ;; Computes the daemon cache key over ext/ml/*.{c,h,m}, ext/ml/kernels/*.aln, emitter lib deps, resolved leaf tools, mode, the
   ;; W1C CPU leaf recipe (a leaf flag change rebuilds the daemon that links the leaf), and host ISA.
@@ -162,8 +198,8 @@
            (k-files (if (sh/dir-p kdir) (s/sort-strings (keep-if (lambda ((e str)) -> bool (s/ends-with e ".aln")) (sys-readdir kdir) nil)) nil))
            (lib-deps (rt-lib-inputs gen-ptx-p))
            (mode-tag (cat (if asan-p
-                            "rt-v6:asan=1:no-recover:-march=native-ffp-contract=off"
-                            "rt-v6:asan=0:-O3-march=native-ffp-contract=off")
+                            "rt-v7:asan=1:no-recover:-march=native-ffp-contract=off"
+                            "rt-v7:asan=0:-O3-march=native-ffp-contract=off")
                           (if gen-ptx-p ":gen_ptx=1" ":gen_ptx=0")
                           (if gen-spirv-p ":gen_spirv=1" ":gen_spirv=0")
                           (if gen-msl-p ":gen_msl=1:" ":gen_msl=0:")
@@ -218,25 +254,25 @@
     (let ((dir (sub src-path 0 (fx- (len src-path) (len "alien_ml_rt.c")))))
       (list "-DALIEN_ML_WITH_VULKAN" (cat dir "rt_vulkan_dispatch.c") (cat dir "rt_vulkan_ops.c"))))
 
-  ;; Tries every compiler in ccs with native ISA flags (native-p=t) or portable flags (native-p=nil).
+  ;; Tries every compiler in ccs with native ISA flags (native-p=t, o3-p=t for -O3 or nil for -O2) or portable flags.
   ;; On Darwin a failing rt_metal_ops.m compile is reported as that compiler's error, never skipped.
-  (def- try-compile-pass ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (native-p bool)
+  (def- try-compile-pass ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (native-p bool) (o3-p bool)
                           (ptx-flags (list str)) (last-err str)) -> (pair sym any) (!fs-ro !exec)
     (if (null ccs)
       (cons 'err (cat "rt-build-daemon failed: " last-err))
       (let* ((cc (car ccs)) (darwin (darwin-host-p))
              (mtl (darwin-metal-link-args cc src-path out-path asan-p darwin ptx-flags)))
         (if (not (eq (car mtl) 'ok))
-          (try-compile-pass (cdr ccs) src-path out-path asan-p native-p ptx-flags (cdr mtl))
+          (try-compile-pass (cdr ccs) src-path out-path asan-p native-p o3-p ptx-flags (cdr mtl))
           (let* ((flags (daemon-compile-flags src-path out-path asan-p
                           (append ptx-flags (vulkan-link-args src-path) (cdr mtl)) darwin))
-                 (opt (cond ((and asan-p native-p) (list "-O1" "-g" "-march=native"))
-                            (asan-p (list "-O1" "-g"))
-                            (native-p (list "-O3" "-march=native"))
+                 (isa (if native-p (native-isa-flags cc) nil))
+                 (opt (cond (asan-p (append (list "-O1" "-g") isa))
+                            (native-p (cons (if o3-p "-O3" "-O2") isa))
                             (t (list "-O2"))))
                  (res (sh/exec-cmd (cons cc (cons "-std=c11" (append opt flags))) "")))
             (if (fx= (at res 0) 0) (cons 'ok out-path)
-              (try-compile-pass (cdr ccs) src-path out-path asan-p native-p ptx-flags (at res 2))))))))
+              (try-compile-pass (cdr ccs) src-path out-path asan-p native-p o3-p ptx-flags (at res 2))))))))
 
   ;; Resolves ALIEN_ML_SAN_CC like a command name (effective X_OK); nil when unset or unusable.
   (def- env-san-cc () -> (? str) (!fs-ro !exec)
@@ -843,8 +879,11 @@
                (tok (s/bytes-to-hex (sys-random-bytes 8)))
                (tmp-out (cat out-path ".tmp." tok))
                (tmp-obj (cat tmp-out ".rt_metal_ops.o"))
-               (r1 (try-compile-pass ccs src-path tmp-out asan-p t ptx-flags "no compiler succeeded"))
-               (res (if (eq (car r1) 'ok) r1 (try-compile-pass ccs src-path tmp-out asan-p nil ptx-flags "no compiler succeeded")))
+               (r1 (try-compile-pass ccs src-path tmp-out asan-p t t ptx-flags "no compiler succeeded"))
+               (r2 (if (or (eq (car r1) 'ok) asan-p) r1
+                     (try-compile-pass ccs src-path tmp-out asan-p t nil ptx-flags (str (cdr r1)))))
+               (res (if (eq (car r2) 'ok) r2
+                      (try-compile-pass ccs src-path tmp-out asan-p nil nil ptx-flags (str (cdr r2)))))
                (_uo (sys-unlink tmp-obj))
                (_up (if (stringp ptx-dir) (sh/rm-rf ptx-dir) nil)))
           (cond
