@@ -1473,6 +1473,251 @@
              nil)))
     (and gpt-ok oracle-ok)))
 
+;; Builds n deterministic documents with distinct per-doc tokens (>= 60 tokens/doc when wide? is true) to cross Stage-1 & Stage-3 thresholds.
+(def- w3f-make-docs ((i i64) (n i64) (wide? bool) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out
+    (let* ((base (cat "doc" (str i) " grp" (str (fxmod i 17)) " alpha" (str (fxmod i 31)) " beta" (str (fxmod i 13))
+                      " common word shared text"))
+           (s (if wide?
+                (cat base " u0_" (str (fxmod i 23)) " u1_" (str (fxmod i 29)) " u2_" (str (fxmod i 37))
+                     " u3_" (str (fxmod i 41)) " u4_" (str (fxmod i 43)) " u5_" (str (fxmod i 47))
+                     " u6_" (str (fxmod i 53)) " u7_" (str (fxmod i 59)) " u8_" (str (fxmod i 61))
+                     " u9_" (str (fxmod i 67)) " k0 k1 k2 k3 k4 k5 k6 k7 k8 k9"
+                     " m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 n0 n1 n2 n3 n4 n5 n6 n7 n8 n9"
+                     " p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 q0 q1 q2 q3 q4 q5 q6 q7 q8 q9"
+                     " r0 r1 r2 r3 r4 r5 r6 r7 r8 r9")
+                base)))
+      (w3f-make-docs (fx+ i 1) n wide? (vec-set out i s)))))
+
+;; Builds n distinct BM25 query strings (every slot distinct to kill permutation/swap mutants).
+(def- w3f-make-queries ((i i64) (n i64) (bool? bool) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out
+    (let ((q (if bool?
+               (cond
+                 ((fx= (fxmod i 4) 0) (cat "\"common word\" AND grp" (str (fxmod i 17))))
+                 ((fx= (fxmod i 4) 1) (cat "alpha" (str (fxmod i 31)) " -beta" (str (fxmod i 13))))
+                 ((fx= (fxmod i 4) 2) (cat "doc" (str i) " OR grp" (str (fxmod (fx+ i 5) 17))))
+                 (t (cat "alpha" (str (fxmod i 31)) "*")))
+               (cat "doc" (str i) " grp" (str (fxmod i 17)) " alpha" (str (fxmod i 31))))))
+      (w3f-make-queries (fx+ i 1) n bool? (vec-set out i q)))))
+
+;; Bit-exact equality check on two (list bm25/Bm25Hit) values (comparing doc-id and exact f64 bits).
+(def- w3f-bm25-list-eq? ((a (list bm25/Bm25Hit)) (b (list bm25/Bm25Hit))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (and (fx= (bm25/bm25hit-id (car a)) (bm25/bm25hit-id (car b)))
+            (= (f64->bits (bm25/bm25hit-score (car a))) (f64->bits (bm25/bm25hit-score (car b))))
+            (w3f-bm25-list-eq? (cdr a) (cdr b))))))
+
+;; Bit-exact equality check across two (vec (list bm25/Bm25Hit)) batches.
+(def- w3f-bm25-batch-eq? ((a (vec (list bm25/Bm25Hit))) (b (vec (list bm25/Bm25Hit))) (i i64)) -> bool
+  (cond
+    ((not (fx= (vec-len a) (vec-len b))) nil)
+    ((fx>= i (vec-len a)) t)
+    (t (and (w3f-bm25-list-eq? (vec-ref a i) (vec-ref b i)) (w3f-bm25-batch-eq? a b (fx+ i 1))))))
+
+;; Bit-exact equality check on two (list srch/HybridHit) values.
+(def- w3f-hyb-list-eq? ((a (list srch/HybridHit)) (b (list srch/HybridHit))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (let ((x (car a)) (y (car b)))
+         (and (fx= (srch/hybridhit-id x) (srch/hybridhit-id y))
+              (= (f64->bits (srch/hybridhit-score x)) (f64->bits (srch/hybridhit-score y)))
+              (= (f64->bits (srch/hybridhit-bm25-score x)) (f64->bits (srch/hybridhit-bm25-score y)))
+              (= (f64->bits (srch/hybridhit-vec-score x)) (f64->bits (srch/hybridhit-vec-score y)))
+              (fx= (srch/hybridhit-bm25-rank x) (srch/hybridhit-bm25-rank y))
+              (fx= (srch/hybridhit-vec-rank x) (srch/hybridhit-vec-rank y))
+              (w3f-hyb-list-eq? (cdr a) (cdr b)))))))
+
+;; Bit-exact equality check across two (vec (list srch/HybridHit)) batches.
+(def- w3f-hyb-batch-eq? ((a (vec (list srch/HybridHit))) (b (vec (list srch/HybridHit))) (i i64)) -> bool
+  (cond
+    ((not (fx= (vec-len a) (vec-len b))) nil)
+    ((fx>= i (vec-len a)) t)
+    (t (and (w3f-hyb-list-eq? (vec-ref a i) (vec-ref b i)) (w3f-hyb-batch-eq? a b (fx+ i 1))))))
+
+;; Builds n deterministic 8d f32 vectors for hybrid parallel batch tests.
+(def- w3f-make-vecs ((i i64) (n i64) (out (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i n) out
+    (let* (((v !f32-vec) (f32-vec-make 8 0.0))
+           ((v !f32-vec) (f32-vec-set v (fxmod i 8) 1.0))
+           ((v !f32-vec) (f32-vec-set v (fxmod (fx+ i 3) 8) (f64* (f64 (fx+ 1 (fxmod i 11))) 0.1))))
+      (w3f-make-vecs (fx+ i 1) n (vec-set out i v)))))
+
+;; Tests bm25-build-par (Stage-1 & Stage-3 thresholds, whole-index equal + live queries, positions on/off, merge limits).
+(def- test-w3f-bm25-build-par? () -> bool
+  (let* ((docs (w3f-make-docs 0 420 t (vec-make 420 "")))
+         (cfg-pos (bm25/default-bm25-config))
+         (cfg-nopos (bm25/bm25config-with-store-positions cfg-pos nil))
+         (cfg-eng (bm25/bm25-config 1.2 0.75 (bm25/english-tok-opts)))
+         ;; Merge-level limits: each shard stays below limit, merged corpus crosses limit.
+         (lim-terms (bm25/make-searchlimits 67108864 10000 320 500000 1000000 65536 64 128 16 10 256))
+         (lim-bytes (bm25/make-searchlimits 2000 10000 50000 500000 1000000 65536 64 128 16 10 256))
+         (lim-post (bm25/make-searchlimits 67108864 10000 50000 8000 1000000 65536 64 128 16 10 256))
+         (lim-pos (bm25/make-searchlimits 67108864 10000 50000 500000 8000 65536 64 128 16 10 256))
+         (cfg-tl (bm25/bm25config-with-limits cfg-pos lim-terms))
+         (cfg-bl (bm25/bm25config-with-limits cfg-pos lim-bytes))
+         (cfg-pl (bm25/bm25config-with-limits cfg-pos lim-post))
+         (cfg-psl (bm25/bm25config-with-limits cfg-pos lim-pos))
+         (skew (vec-set (w3f-make-docs 0 280 nil (vec-make 280 "")) 0
+                        (cat (vec-ref docs 0) " " (vec-ref docs 1) " " (vec-ref docs 2)
+                             " unicode caf" (th/fixture-bytes (list 195 169))
+                             " na" (th/fixture-bytes (list 195 175)) "ve "
+                             (th/fixture-bytes (list 230 151 165 230 156 172 232 170 158)))))
+         (live-qs (w3f-make-queries 0 24 nil (vec-make 24 "")))
+         (live-bqs (w3f-make-queries 0 16 t (vec-make 16 ""))))
+    (and
+      (equal (bm25/bm25-build-par docs 0) (res/Err "bm25: threads out of allowed range"))
+      (equal (bm25/bm25-build-par docs 257) (res/Err "bm25: threads out of allowed range"))
+      (equal (bm25/bm25-build-cfg-par docs cfg-tl 8) (bm25/bm25-build-cfg docs cfg-tl))
+      (equal (bm25/bm25-build-cfg-par docs cfg-bl 8) (bm25/bm25-build-cfg docs cfg-bl))
+      (equal (bm25/bm25-build-cfg-par docs cfg-pl 8) (bm25/bm25-build-cfg docs cfg-pl))
+      (equal (bm25/bm25-build-cfg-par docs cfg-psl 8) (bm25/bm25-build-cfg docs cfg-psl))
+      (match (bm25/bm25-build-cfg docs cfg-pos)
+        ((res/Ok s0)
+         (match (bm25/bm25-build-cfg-par docs cfg-pos 1)
+           ((res/Ok p1)
+            (match (bm25/bm25-build-cfg-par docs cfg-pos 2)
+              ((res/Ok p2)
+               (match (bm25/bm25-build-cfg-par docs cfg-pos 4)
+                 ((res/Ok p4)
+                  (match (bm25/bm25-build-cfg-par docs cfg-pos 8)
+                    ((res/Ok p8)
+                     (match (bm25/bm25-build-cfg-par docs cfg-pos 16)
+                       ((res/Ok p16)
+                        (let ((e0 (bm25/bm25-encode s0))
+                              (ref-s (match (bm25/bm25-search-batch s0 live-qs 5) ((res/Ok x) x) ((res/Err e) (error e))))
+                              (ref-q (match (bm25/bm25-query-batch s0 live-bqs 5) ((res/Ok x) x) ((res/Err e) (error e)))))
+                          (and ;; Whole-struct Bm25Index equality (vocab-ht, idfs, doc-norms, BMW blocks!)
+                               (equal s0 p1) (equal s0 p2) (equal s0 p4) (equal s0 p8) (equal s0 p16)
+                               (equal s0 (match (bm25/bm25-build-cfg-par docs cfg-pos 3) ((res/Ok x) x) ((res/Err e) (error e))))
+                               (equal e0 (bm25/bm25-encode p1)) (equal e0 (bm25/bm25-encode p4))
+                               (equal e0 (bm25/bm25-encode p8)) (equal e0 (bm25/bm25-encode p16))
+                               ;; Live bm25-search & bm25-query on fresh parallel-built indexes (catches broken vocab-ht!)
+                               (w3f-bm25-batch-eq? ref-s (match (bm25/bm25-search-batch p1 live-qs 5) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+                               (w3f-bm25-batch-eq? ref-s (match (bm25/bm25-search-batch p4 live-qs 5) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+                               (w3f-bm25-batch-eq? ref-s (match (bm25/bm25-search-batch p8 live-qs 5) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+                               (w3f-bm25-batch-eq? ref-s (match (bm25/bm25-search-batch p16 live-qs 5) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+                               (w3f-bm25-batch-eq? ref-q (match (bm25/bm25-query-batch p4 live-bqs 5) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+                               (w3f-bm25-batch-eq? ref-q (match (bm25/bm25-query-batch p8 live-bqs 5) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+                               (w3f-bm25-batch-eq? ref-q (match (bm25/bm25-query-batch p16 live-bqs 5) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+                               ;; Whole-struct equality for no-positions, English stemmed, skewed, empty, singleton
+                               (equal (bm25/bm25-build-cfg docs cfg-nopos) (bm25/bm25-build-cfg-par docs cfg-nopos 8))
+                               (equal (bm25/bm25-build-cfg docs cfg-eng) (bm25/bm25-build-cfg-par docs cfg-eng 8))
+                               (equal (bm25/bm25-build-cfg skew cfg-pos) (bm25/bm25-build-cfg-par skew cfg-pos 8))
+                               (equal (bm25/bm25-build (vec)) (bm25/bm25-build-par (vec) 8))
+                               (equal (bm25/bm25-build (vec "only one doc")) (bm25/bm25-build-par (vec "only one doc") 8)))))
+                       (_ nil))) (_ nil))) (_ nil))) (_ nil))) (_ nil))) (_ nil)))))
+
+;; Tests bm25-search-batch-par, bm25-query-batch-par, and hybrid-query-batch-par (T1/4/8/16 parity, dual errors, live hybrid-build-par, nested pmap-vec).
+(def- test-w3f-search-batch-par? () -> bool
+  (let* ((docs (w3f-make-docs 0 400 t (vec-make 400 "")))
+         (vecs (w3f-make-vecs 0 400 (vec-make 400 (f32-vec-make 0 0.0))))
+         ;; max-query-bytes=32, max-query-terms=3, max-phrase-terms=2 for dual-error order checks
+         (lim-q (bm25/make-searchlimits 67108864 10000 50000 500000 1000000 32 3 128 2 10 256))
+         (cfg-q (bm25/bm25config-with-limits (bm25/default-bm25-config) lim-q))
+         (idx (match (bm25/bm25-build-cfg-par docs cfg-q 8) ((res/Ok x) x) ((res/Err e) (error e))))
+         (hidx-seq (match (srch/hybrid-build docs vecs) ((res/Ok x) x) ((res/Err e) (error e))))
+         (hidx (match (srch/hybrid-build-par docs vecs 8) ((res/Ok x) x) ((res/Err e) (error e))))
+         (qs (w3f-make-queries 0 64 nil (vec-make 64 "")))
+         (bqs (w3f-make-queries 0 32 t (vec-make 32 "")))
+         (hqvs (w3f-make-vecs 0 32 (vec-make 32 (f32-vec-make 0 0.0))))
+         (hqs (w3f-make-queries 0 32 nil (vec-make 32 "")))
+         (err-tb (vec "a b c d" "0123456789012345678901234567890123456789" "ok" "ok" "ok" "ok" "ok" "ok"))
+         (err-bt (vec "0123456789012345678901234567890123456789" "a b c d" "ok" "ok" "ok" "ok" "ok" "ok"))
+         (err-tb5 (vec "ok" "ok" "ok" "ok" "ok" "a b c d" "0123456789012345678901234567890123456789" "ok"))
+         (err-bt5 (vec "ok" "ok" "ok" "ok" "ok" "0123456789012345678901234567890123456789" "a b c d" "ok"))
+         (qb-err1 (vec "ok" "ok" "ok" "ok" "(unclosed" "0123456789012345678901234567890123456789" "ok" "ok"))
+         (qb-err2 (vec "ok" "ok" "ok" "ok" "0123456789012345678901234567890123456789" "(unclosed" "ok" "ok"))
+         ;; R2 H2/M2: row 1 phrase term-limit error (4 > max-query-terms=3) MUST NOT be masked by row 5 syntax error!
+         (qb-ph-syn (vec "ok" "\"common word shared text\"" "ok" "ok" "ok" "(unclosed" "ok" "ok"))
+         (qb-syn-ph (vec "ok" "(unclosed" "ok" "ok" "ok" "\"common word shared text\"" "ok" "ok"))
+         (bad-v (f32-vec-make 4 1.0))
+         (ok-v (vec-ref hqvs 0))
+         (herr1 (vec "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok"))
+         (hverr1 (vec ok-v ok-v ok-v ok-v bad-v ok-v ok-v ok-v)))
+    (and
+      (equal (bm25/bm25-search-batch-par idx qs 5 0) (res/Err "bm25: threads out of allowed range"))
+      (equal (bm25/bm25-search-batch-par idx (vec) 5 8) (res/Ok (vec)))
+      (equal (bm25/bm25-search-batch-par idx err-tb 5 8) (res/Err "bm25: query exceeds max-query-terms limit"))
+      (equal (bm25/bm25-search-batch-par idx err-bt 5 8) (res/Err "bm25: query exceeds max-query-bytes limit"))
+      (equal (bm25/bm25-search-batch-par idx err-tb5 5 8) (res/Err "bm25: query exceeds max-query-terms limit"))
+      (equal (bm25/bm25-search-batch-par idx err-bt5 5 8) (res/Err "bm25: query exceeds max-query-bytes limit"))
+      (equal (bm25/bm25-query-batch-par idx qb-err1 5 8) (bm25/bm25-query-batch idx qb-err1 5))
+      (equal (bm25/bm25-query-batch-par idx qb-err2 5 8) (bm25/bm25-query-batch idx qb-err2 5))
+      (equal (bm25/bm25-query-batch-par idx qb-ph-syn 5 8) (res/Err "bm25: phrase exceeds max-query-terms limit"))
+      (equal (bm25/bm25-query-batch-par idx qb-ph-syn 5 8) (bm25/bm25-query-batch idx qb-ph-syn 5))
+      (equal (bm25/bm25-query-batch-par idx qb-syn-ph 5 8) (bm25/bm25-query-batch idx qb-syn-ph 5))
+      (equal (srch/hybrid-query-batch-par hidx herr1 hverr1 5 8)
+             (srch/hybrid-query-batch-opts hidx herr1 hverr1 5 (srch/default-hybrid-opts) nil))
+      (match (bm25/bm25-search-batch idx qs 5)
+        ((res/Ok s0)
+         (and (w3f-bm25-batch-eq? s0 (match (bm25/bm25-search-batch-par idx qs 5 1) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+              (w3f-bm25-batch-eq? s0 (match (bm25/bm25-search-batch-par idx qs 5 2) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+              (w3f-bm25-batch-eq? s0 (match (bm25/bm25-search-batch-par idx qs 5 3) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+              (w3f-bm25-batch-eq? s0 (match (bm25/bm25-search-batch-par idx qs 5 4) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+              (w3f-bm25-batch-eq? s0 (match (bm25/bm25-search-batch-par idx qs 5 8) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+              (w3f-bm25-batch-eq? s0 (match (bm25/bm25-search-batch-par idx qs 5 16) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+              ;; Nested pmap-vec safety check (4 outer tasks each calling -par with 8 threads).
+              (let ((nest (pmap-vec (lambda ((_i i64)) -> bool
+                                      (w3f-bm25-batch-eq? s0 (match (bm25/bm25-search-batch-par idx qs 5 8) ((res/Ok x) x) ((res/Err e) (error e))) 0))
+                                    (vec 0 1 2 3))))
+                (and (vec-ref nest 0) (vec-ref nest 1) (vec-ref nest 2) (vec-ref nest 3)))))
+        (_ nil))
+      (let* ((idx2 (match (bm25/bm25-build-par docs 8) ((res/Ok x) x) ((res/Err e) (error e))))
+             (q0 (match (bm25/bm25-query-batch idx2 bqs 5) ((res/Ok x) x) ((res/Err e) (error e)))))
+        (and (w3f-bm25-batch-eq? q0 (match (bm25/bm25-query-batch-par idx2 bqs 5 1) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-bm25-batch-eq? q0 (match (bm25/bm25-query-batch-par idx2 bqs 5 2) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-bm25-batch-eq? q0 (match (bm25/bm25-query-batch-par idx2 bqs 5 3) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-bm25-batch-eq? q0 (match (bm25/bm25-query-batch-par idx2 bqs 5 4) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-bm25-batch-eq? q0 (match (bm25/bm25-query-batch-par idx2 bqs 5 8) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-bm25-batch-eq? q0 (match (bm25/bm25-query-batch-par idx2 bqs 5 16) ((res/Ok x) x) ((res/Err e) (error e))) 0)))
+      ;; Live hybrid queries on parallel-built hidx vs sequential-built hidx-seq (catches broken vocab-ht!)
+      (let* ((o-rrf (srch/default-hybrid-opts))
+             (o-mm (srch/hybrid-opts-minmax 0.6 0.4 32))
+             (o-zs (srch/hybrid-opts-zscore 0.5 0.5 32))
+             (hr-seq (match (srch/hybrid-query-batch-opts hidx-seq hqs hqvs 5 o-rrf nil) ((res/Ok x) x) ((res/Err e) (error e))))
+             (hm0 (match (srch/hybrid-query-batch-opts hidx-seq hqs hqvs 5 o-mm nil) ((res/Ok x) x) ((res/Err e) (error e))))
+             (hz0 (match (srch/hybrid-query-batch-opts hidx-seq hqs hqvs 5 o-zs nil) ((res/Ok x) x) ((res/Err e) (error e)))))
+        (and (w3f-hyb-batch-eq? hr-seq (match (srch/hybrid-query-batch-par hidx hqs hqvs 5 1) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-hyb-batch-eq? hr-seq (match (srch/hybrid-query-batch-par hidx hqs hqvs 5 2) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-hyb-batch-eq? hr-seq (match (srch/hybrid-query-batch-par hidx hqs hqvs 5 3) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-hyb-batch-eq? hr-seq (match (srch/hybrid-query-batch-par hidx hqs hqvs 5 4) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-hyb-batch-eq? hr-seq (match (srch/hybrid-query-batch-par hidx hqs hqvs 5 8) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-hyb-batch-eq? hr-seq (match (srch/hybrid-query-batch-par hidx hqs hqvs 5 16) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-hyb-batch-eq? hm0 (match (srch/hybrid-query-batch-opts-par hidx hqs hqvs 5 o-mm 8) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+             (w3f-hyb-batch-eq? hz0 (match (srch/hybrid-query-batch-opts-par hidx hqs hqvs 5 o-zs 8) ((res/Ok x) x) ((res/Err e) (error e))) 0))))))
+
+;; Builds n distinct BM25 overflow queries: rows 0..87 return 400 hits (~70k > 65,536 soft-cap at T=32), rows 88.. return 1 distinct hit.
+(def- w3f-make-ovf-qs ((i i64) (n i64) (bool? bool) (out (!vec str))) -> (vec str)
+  (if (fx>= i n) out
+    (let ((q (if (fx< i 88)
+               (if bool? (cat "common OR doc" (str (fxmod i 400))) (cat "common doc" (str (fxmod i 400))))
+               (cat "doc" (str (fxmod i 400))))))
+      (w3f-make-ovf-qs (fx+ i 1) n bool? (vec-set out i q)))))
+
+;; Tests whole-result distinct-row soft-cap retry waves on bm25-search-batch-par, bm25-query-batch-par, and hybrid-query-batch-par.
+(def- test-w3f-search-wave-overflow? () -> bool
+  (let* ((docs (w3f-make-docs 0 400 t (vec-make 400 "")))
+         (vecs (w3f-make-vecs 0 400 (vec-make 400 (f32-vec-make 0 0.0))))
+         (idx (match (bm25/bm25-build-par docs 8) ((res/Ok x) x) ((res/Err e) (error e))))
+         (hidx (match (srch/hybrid-build-par docs vecs 8) ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; T=32 -> soft-cap = 65,536 f64s/chunk. Chunk 0 ([0..88)) with k=400 emits 88*801 = 70,488 > 65,536 -> forces Wave 2!
+         (qs-s (w3f-make-ovf-qs 0 2816 nil (vec-make 2816 "")))
+         (qs-q (w3f-make-ovf-qs 0 2816 t (vec-make 2816 "")))
+         (ref-s (match (bm25/bm25-search-batch idx qs-s 400) ((res/Ok x) x) ((res/Err e) (error e))))
+         (ref-q (match (bm25/bm25-query-batch idx qs-q 400) ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; Hybrid T=32 -> soft-cap = 65,536 f64s/chunk. k=400 -> 2,401 f64s/row -> 30 rows/chunk = 72,030 > 65,536 -> forces Wave 2!
+         (hqs (w3f-make-ovf-qs 0 960 nil (vec-make 960 "")))
+         (hqvs (w3f-make-vecs 0 960 (vec-make 960 (f32-vec-make 0 0.0))))
+         (ref-h (match (srch/hybrid-query-batch-opts hidx hqs hqvs 400 (srch/default-hybrid-opts) nil) ((res/Ok x) x) ((res/Err e) (error e)))))
+    (and
+      (w3f-bm25-batch-eq? ref-s (match (bm25/bm25-search-batch-par idx qs-s 400 32) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+      (w3f-bm25-batch-eq? ref-q (match (bm25/bm25-query-batch-par idx qs-q 400 32) ((res/Ok x) x) ((res/Err e) (error e))) 0)
+      (w3f-hyb-batch-eq? ref-h (match (srch/hybrid-query-batch-par hidx hqs hqvs 400 32) ((res/Ok x) x) ((res/Err e) (error e))) 0))))
+
 ;; Main entry point verifying BM25 oracle, 220-query BMW parity, BM25 features, HNSW core + bit-exact digest, and Hybrid search.
 (def main () -> str
   (cond
@@ -1491,6 +1736,9 @@
     ((not (test-hnsw-precision-and-tie-regressions?)) "FAIL: hnsw tie-breaking and slab precision guard regressions")
     ((not (test-hnsw-par-parity-regressions?)) "FAIL: hnsw/flat parallel T=1==T=W parity and edge-case regressions")
     ((not (test-hnsw-r2-oracles-and-mutants?)) "FAIL: hnsw R2 greedy tie-break, f64 flat oracle, and mutant regressions")
+    ((not (test-w3f-bm25-build-par?)) "FAIL: W3F bm25-build-par parity and error-order regressions")
+    ((not (test-w3f-search-batch-par?)) "FAIL: W3F bm25/hybrid parallel batch parity and error-order regressions")
+    ((not (test-w3f-search-wave-overflow?)) "FAIL: W3F bm25/hybrid whole-result wave overflow retry regressions")
     (t
      (match (test-hnsw-core?)
        ((res/Err e) (cat "FAIL: hnsw core: " e))

@@ -17,9 +17,10 @@
           hybridhit-bm25-rank hybridhit-vec-rank
           HybridIndex make-hybridindex hybridindex-p
           hybridindex-bm25 hybridindex-hnsw hybridindex-num-docs
-          hybrid-from-parts hybrid-build hybrid-build-cfg
+          hybrid-from-parts hybrid-build hybrid-build-cfg hybrid-build-par hybrid-build-cfg-par
           rrf-fuse rrf-fuse-weighted minmax-fuse zscore-fuse
-          hybrid-query hybrid-query-filter hybrid-query-opts)
+          hybrid-query hybrid-query-filter hybrid-query-opts
+          hybrid-query-batch-opts hybrid-query-batch-par hybrid-query-batch-opts-par)
   (import result :as res)
   (import text.search_limits :as lim)
   (import text.bm25 :as bm25)
@@ -106,6 +107,24 @@
   ;; Builds a HybridIndex using default BM25 and HNSW configurations.
   (def hybrid-build ((docs (vec str)) (vecs (vec f32-vec))) -> (res/Result HybridIndex str)
     (hybrid-build-cfg docs vecs (bm25/default-bm25-config) (hnsw/default-hnsw-config)))
+
+  ;; Builds both BM25 (in parallel via bm25-build-cfg-par) and HNSW indexes over aligned docs and vecs.
+  (def hybrid-build-cfg-par ((docs (vec str)) (vecs (vec f32-vec))
+                             (bcfg bm25/Bm25Config) (hcfg hnsw/HnswConfig) (threads i64)) -> (res/Result HybridIndex str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "search: threads out of allowed range"))
+      ((not (fx= (vec-len docs) (vec-len vecs))) (res/Err "search: docs and vecs must have the same length"))
+      (t
+       (match (bm25/bm25-build-cfg-par docs bcfg threads)
+         ((res/Err e) (res/Err e))
+         ((res/Ok bidx)
+          (match (hnsw/hnsw-build-cfg vecs hcfg)
+            ((res/Err e) (res/Err e))
+            ((res/Ok hidx) (res/Ok (make-hybridindex bidx hidx (vec-len docs))))))))))
+
+  ;; Builds a HybridIndex with default configs using parallel BM25 construction.
+  (def hybrid-build-par ((docs (vec str)) (vecs (vec f32-vec)) (threads i64)) -> (res/Result HybridIndex str)
+    (hybrid-build-cfg-par docs vecs (bm25/default-bm25-config) (hnsw/default-hnsw-config) threads))
 
   ;; ---------------------------------------------------------------------------
   ;; Score Fusion Engine (flat affine hash table + O(u log k) min-heap top-k)
@@ -519,4 +538,215 @@
 
   ;; Single-call hybrid query with default RRF fusion (k=60, equal weights).
   (def hybrid-query ((idx HybridIndex) (text-query str) (query-vec f32-vec) (k i64)) -> (res/Result (list HybridHit) str)
-    (hybrid-query-opts idx text-query query-vec k (default-hybrid-opts) nil)))
+    (hybrid-query-opts idx text-query query-vec k (default-hybrid-opts) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Batch Hybrid Query: sequential (zero pmap-vec) and flat f64-vec parallel -par
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sequential hybrid batch loop preserving exact first-error order.
+  (def- hbatch-seq ((idx HybridIndex) (tqs (vec str)) (qvs (vec f32-vec)) (k i64) (opts HybridOpts)
+                    (filt (? (fn (i64) bool))) (i i64) (nq i64)
+                    (out (!vec (list HybridHit)))) -> (res/Result (vec (list HybridHit)) str)
+    (if (fx>= i nq)
+      (res/Ok out)
+      (match (hybrid-query-opts idx (vec-ref tqs i) (vec-ref qvs i) k opts filt)
+        ((res/Err e) (res/Err e))
+        ((res/Ok hs) (hbatch-seq idx tqs qvs k opts filt (fx+ i 1) nq (vec-set out i hs))))))
+
+  ;; Pure sequential batch hybrid query (zero pmap-vec reachability for scalar-only callers).
+  (def hybrid-query-batch-opts ((idx HybridIndex) (text-queries (vec str)) (query-vecs (vec f32-vec))
+                                (k i64) (opts HybridOpts) (filt (? (fn (i64) bool))))
+      -> (res/Result (vec (list HybridHit)) str)
+    (match (validate-hybrid-opts opts)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let ((nq (vec-len text-queries)))
+         (cond
+           ((not (fx= nq (vec-len query-vecs))) (res/Err "search: text-queries and query-vecs must have the same length"))
+           ((fx= nq 0) (res/Ok (vec)))
+           (t (hbatch-seq idx text-queries query-vecs k opts filt 0 nq (vec-make nq nil))))))))
+
+  ;; Copies f64-vec src[i..n) into dst[i..n).
+  (def- hb-copy-f64 ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (hb-copy-f64 (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Grows flat f64-vec to hold at least need elements.
+  (def- hb-grow-f64 ((buf !f64-vec) (pos i64) (need i64)) -> !f64-vec
+    (let ((cap (f64-vec-len buf)))
+      (if (fx<= need cap)
+        buf
+        (let* ((dbl (fxshl cap 1))
+               (nc (if (fx> dbl need) dbl need)))
+          (hb-copy-f64 (f64-vec-make nc 0.0) buf 0 pos)))))
+
+  ;; Packs HybridHits as 6 doubles each (id, score, bm25-score, vec-score, bm25-rank, vec-rank) into buf[pos..].
+  (def- hb-pack-hits ((buf !f64-vec) (pos i64) (hs (list HybridHit))) -> !f64-vec
+    (if (null hs)
+      buf
+      (let* ((h (car hs))
+             ((b1 !f64-vec) (f64-vec-set buf pos (f64 (hybridhit-id h))))
+             ((b2 !f64-vec) (f64-vec-set b1 (fx+ pos 1) (hybridhit-score h)))
+             ((b3 !f64-vec) (f64-vec-set b2 (fx+ pos 2) (hybridhit-bm25-score h)))
+             ((b4 !f64-vec) (f64-vec-set b3 (fx+ pos 3) (hybridhit-vec-score h)))
+             ((b5 !f64-vec) (f64-vec-set b4 (fx+ pos 4) (f64 (hybridhit-bm25-rank h))))
+             ((b6 !f64-vec) (f64-vec-set b5 (fx+ pos 5) (f64 (hybridhit-vec-rank h)))))
+        (hb-pack-hits b6 (fx+ pos 6) (cdr hs)))))
+
+  ;; @opt-hot Runs hybrid queries [i..hi) into one flat f64-vec ([status, used, next-i, payload...]).
+  ;; Stops cleanly at soft-cap before computing item i (zero wasted work).
+  (def- hb-run-chunk-flat ((idx HybridIndex) (tqs (vec str)) (qvs (vec f32-vec)) (k i64) (opts HybridOpts)
+                           (i i64) (hi i64) (pos i64) (soft-cap i64) (buf !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= i hi)
+       (f64-vec-set (f64-vec-set (f64-vec-set buf 0 0.0) 1 (f64 pos)) 2 (f64 hi)))
+      ((and (fx> pos 3) (fx>= pos soft-cap))
+       (f64-vec-set (f64-vec-set (f64-vec-set buf 0 -3.0) 1 (f64 pos)) 2 (f64 i)))
+      (t
+       (match (hybrid-query-opts idx (vec-ref tqs i) (vec-ref qvs i) k opts nil)
+         ((res/Err _e)
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 -1.0) 1 3.0) 2 (f64 i)))
+         ((res/Ok hs)
+          (let* ((cnt (len hs))
+                 (need (fx+ pos (fx+ 1 (fx* cnt 6))))
+                 ((b0 !f64-vec) (hb-grow-f64 buf pos need))
+                 ((b1 !f64-vec) (f64-vec-set b0 pos (f64 cnt)))
+                 ((b2 !f64-vec) (hb-pack-hits b1 (fx+ pos 1) hs)))
+            (hb-run-chunk-flat idx tqs qvs k opts (fx+ i 1) hi need soft-cap b2)))))))
+
+  ;; Splits [lo..hi) into nc balanced contiguous (lo . hi) ranges prepended to acc.
+  (def- hb-split-range ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi))
+      acc
+      (let* ((rem (fx- hi lo))
+             (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (lim/min-i64 hi (fx+ lo step))))
+        (hb-split-range nhi hi nc (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Sums remaining items across partial ranges.
+  (def- hb-sum-rem ((xs (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null xs) acc (hb-sum-rem (cdr xs) (fx+ acc (fx- (cdr (car xs)) (car (car xs)))))))
+
+  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
+  (def- hb-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Expands remaining partial ranges using one shared remaining slot budget (rem-slots <= nc).
+  (def- hb-expand-loop ((xs (list (pair i64 i64))) (rem-slots i64) (rem-tot i64) (rem-cnt i64)
+                        (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (null xs)
+      (apply vec (reverse acc))
+      (let* ((rg (car xs)) (lo (car rg)) (hi (cdr rg)) (m (fx- hi lo))
+             (cap-slots (fx- rem-slots (fx- rem-cnt 1)))
+             (max-sub (lim/min-i64 m cap-slots))
+             (sub0 (if (fx<= rem-cnt 1) max-sub
+                     (fx/ (fx+ (fx* rem-slots m) (fxshr rem-tot 1)) rem-tot)))
+             (sub (lim/clamp-i64 sub0 1 max-sub)))
+        (hb-expand-loop (cdr xs) (fx- rem-slots sub) (fx- rem-tot m) (fx- rem-cnt 1)
+                        (hb-split-range lo hi sub 0 acc)))))
+
+  ;; Prepares next parallel wave ranges from remaining list rem (ascending order), strictly <= nc non-empty tasks.
+  (def- hb-expand-ranges ((rem (list (pair i64 i64))) (nc i64)) -> (vec (pair i64 i64))
+    (let ((nr (len rem)))
+      (if (fx>= nr nc)
+        (apply vec rem)
+        (let ((tot (hb-sum-rem rem 0)))
+          (if (fx<= tot nr) (apply vec rem) (hb-expand-loop rem nc tot nr nil))))))
+
+  ;; Unpacks cnt HybridHits (6 doubles each) in reverse into best-first list.
+  (def- hb-unpack-row ((flat f64-vec) (base i64) (j i64) (acc (list HybridHit))) -> (list HybridHit)
+    (if (fx< j 0)
+      acc
+      (let ((o (fx+ base (fx* j 6))))
+        (hb-unpack-row flat base (fx- j 1)
+          (cons (make-hybridhit (f64->int (f64-vec-ref flat o))
+                                (f64-vec-ref flat (fx+ o 1))
+                                (f64-vec-ref flat (fx+ o 2))
+                                (f64-vec-ref flat (fx+ o 3))
+                                (f64->int (f64-vec-ref flat (fx+ o 4)))
+                                (f64->int (f64-vec-ref flat (fx+ o 5))))
+                acc)))))
+
+  ;; Unpacks one chunk buffer flat[pos..used) into out[qi..].
+  (def- hb-unpack-chunk ((flat f64-vec) (pos i64) (used i64) (qi i64)
+                         (out (!vec (list HybridHit)))) -> (!vec (list HybridHit))
+    (if (fx>= pos used)
+      out
+      (let* ((cnt (f64->int (f64-vec-ref flat pos)))
+             (base (fx+ pos 1))
+             (row (hb-unpack-row flat base (fx- cnt 1) nil)))
+        (hb-unpack-chunk flat (fx+ base (fx* cnt 6)) used (fx+ qi 1) (vec-set out qi row)))))
+
+  ;; Consumes one parallel wave in chunk order: unpacks completed work, returns earliest exact error, or schedules remaining tails.
+  (def- hb-collect-wave ((idx HybridIndex) (tqs (vec str)) (qvs (vec f32-vec)) (k i64) (opts HybridOpts) (nc i64)
+                         (ranges (vec (pair i64 i64))) (parts (vec f64-vec)) (w i64) (nw i64)
+                         (rem (list (pair i64 i64))) (out (!vec (list HybridHit))))
+      -> (res/Result (vec (list HybridHit)) str)
+    (if (fx>= w nw)
+      (if (null rem)
+        (res/Ok out)
+        (hb-run-waves idx tqs qvs k opts nc (hb-expand-ranges (reverse rem) nc) out))
+      (let* ((rg (vec-ref ranges w)) (lo (car rg)) (hi (cdr rg))
+             (flat (vec-ref parts w))
+             (st (f64->int (f64-vec-ref flat 0)))
+             (used (f64->int (f64-vec-ref flat 1)))
+             (ni (f64->int (f64-vec-ref flat 2))))
+        (cond
+          ((fx= st 0)
+           (hb-collect-wave idx tqs qvs k opts nc ranges parts (fx+ w 1) nw rem
+             (hb-unpack-chunk flat 3 used lo out)))
+          ((fx= st -3)
+           (hb-collect-wave idx tqs qvs k opts nc ranges parts (fx+ w 1) nw (cons (cons ni hi) rem)
+             (hb-unpack-chunk flat 3 used lo out)))
+          ((null rem)
+           (match (hybrid-query-opts idx (vec-ref tqs ni) (vec-ref qvs ni) k opts nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (hbatch-seq idx tqs qvs k opts nil 0 (vec-len tqs) (vec-make (vec-len tqs) nil)))))
+          (t
+           (hb-run-waves idx tqs qvs k opts nc (hb-expand-ranges (reverse (cons (cons ni (fx+ ni 1)) rem)) nc) out))))))
+
+  ;; Executes parallel pmap-vec waves until all chunks complete or earliest exact error is found.
+  (def- hb-run-waves ((idx HybridIndex) (tqs (vec str)) (qvs (vec f32-vec)) (k i64) (opts HybridOpts) (nc i64)
+                      (ranges (vec (pair i64 i64))) (out (!vec (list HybridHit))))
+      -> (res/Result (vec (list HybridHit)) str)
+    (let* ((active (vec-len ranges))
+           (soft-cap (lim/max-i64 4096 (fx/ 2097152 active)))
+           (est-k (lim/clamp-i64 k 1 16))
+           (parts (pmap-vec
+                    (lambda ((rg (pair i64 i64))) -> f64-vec
+                      (let ((lo (car rg)) (hi (cdr rg)))
+                        (if (fx>= lo hi)
+                          (f64-vec-set (f64-vec-make 3 0.0) 1 3.0)
+                          (let* ((m (fx- hi lo))
+                                 (init-cap (lim/min-i64 soft-cap (lim/max-i64 64 (fx+ 3 (fx* m (fx+ 1 (fx* est-k 6))))))))
+                            (hb-run-chunk-flat idx tqs qvs k opts lo hi 3 soft-cap (f64-vec-make init-cap 0.0))))))
+                    (hb-pad-ranges ranges))))
+      (hb-collect-wave idx tqs qvs k opts nc ranges parts 0 active nil out)))
+
+  ;; Parallel pmap-vec batch hybrid query with custom HybridOpts (bit-exact with hybrid-query-batch-opts).
+  (def hybrid-query-batch-opts-par ((idx HybridIndex) (text-queries (vec str)) (query-vecs (vec f32-vec))
+                                    (k i64) (opts HybridOpts) (threads i64))
+      -> (res/Result (vec (list HybridHit)) str)
+    (match (validate-hybrid-opts opts)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let ((nq (vec-len text-queries)))
+         (cond
+           ((or (fx< threads 1) (fx> threads 256)) (res/Err "search: threads out of allowed range"))
+           ((not (fx= nq (vec-len query-vecs))) (res/Err "search: text-queries and query-vecs must have the same length"))
+           ((fx= nq 0) (res/Ok (vec)))
+           ((or (fx<= threads 1) (fx< nq 4)) (hbatch-seq idx text-queries query-vecs k opts nil 0 nq (vec-make nq nil)))
+           (t
+            (let* ((nc (lim/min-i64 nq (lim/min-i64 32 threads)))
+                   (ranges (apply vec (reverse (hb-split-range 0 nq nc 0 nil)))))
+              (hb-run-waves idx text-queries query-vecs k opts nc ranges (vec-make nq nil)))))))))
+
+  ;; Parallel pmap-vec batch hybrid query with default RRF fusion (bit-exact with hybrid-query-batch-opts).
+  (def hybrid-query-batch-par ((idx HybridIndex) (text-queries (vec str)) (query-vecs (vec f32-vec))
+                               (k i64) (threads i64)) -> (res/Result (vec (list HybridHit)) str)
+    (hybrid-query-batch-opts-par idx text-queries query-vecs k (default-hybrid-opts) threads)))
