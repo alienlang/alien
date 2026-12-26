@@ -778,12 +778,463 @@
       (check "wal recovery rejects unknown command tag" ok-rej))
     t))
 
+;; Replace len(patch) bytes at off inside raw with patch.
+(def- patch-at ((raw str) (off i64) (patch str)) -> str
+  (cat (sub raw 0 off) patch (sub raw (fx+ off (len patch)) (len raw))))
+
+;; Replace 8 header bytes at off inside raw with hdr8.
+(def- patch-hdr8 ((raw str) (off i64) (hdr8 str)) -> str
+  (if (not (fx= (len hdr8) 8))
+    (error "patch-hdr8 requires exactly 8 bytes")
+    (patch-at raw off hdr8)))
+
+;; Build a synthetic RWL2 WAL with cnt chained PUT frames (each ~43 B) after an initial meta.
+(def- build-chain-wal ((prev-crc i64) (i i64) (cnt i64) (acc (list str))) -> str
+  (if (fx> i cnt) (bytes-concat (reverse acc))
+    (let* ((body (cat (bytes-byte 2) (enc-u32 1)
+                      (enc-put-wal-entry 1 i (cat "k" (str i)) "payload123" "")))
+           (fr (chain-wal-frame prev-crc body)))
+      (build-chain-wal (cdr fr) (fx+ i 1) cnt (cons (car fr) acc)))))
+
+;; Assert zeroing k bytes from off for every k in [k0, k1] fails closed.
+(def- assert-zero-range-reject ((dir str) (w str) (off i64) (k i64) (k1 i64)) -> bool
+    (!io !fs !try)
+  (if (fx> k k1) t
+    (progn
+      (assert-midfile-reject dir (cat "/z" (str k))
+        (patch-at w off (repeat-str (bytes-byte 0) k ""))
+        (cat "FAIL mid-file zeroed " (str k) " bytes silently truncated!"))
+      (assert-zero-range-reject dir w off (fx+ k 1) k1))))
+
+;; Assert zeroing [s, s+bsz) for every s = s0, s0+step, ... <= slim fails closed.
+(def- assert-block-zero-reject ((dir str) (pfx str) (w str) (s i64) (slim i64)
+                                (step i64) (bsz i64)) -> bool (!io !fs !try)
+  (if (fx> s slim) t
+    (progn
+      (assert-midfile-reject dir (cat pfx (str s))
+        (patch-at w s (repeat-str (bytes-byte 0) bsz ""))
+        (cat "FAIL mid-file zeroed " (str bsz) "B block at " (str s) " silently truncated!"))
+      (assert-block-zero-reject dir pfx w (fx+ s step) slim step bsz))))
+
+;; Assert every strict prefix cut [1 .. len(full)-psz-1] of trailing frame recovers cleanly.
+(def- assert-all-prefix-cuts ((dir str) (pfx str) (full str) (psz i64)
+                              (want-cnt i64) (tlen i64)) -> bool (!io !fs !try)
+  (if (fx>= (fx+ psz tlen) (len full)) t
+    (progn
+      (assert-torn-recover dir (cat pfx (str tlen))
+        (sub full 0 (fx+ psz tlen)) want-cnt psz)
+      (assert-all-prefix-cuts dir pfx full psz want-cnt (fx+ tlen 1)))))
+
+;; Write wal bytes into base/name, assert recovery fails with Err and file size stays intact.
+(def- assert-midfile-reject ((base str) (name str) (blob str) (msg str)) -> bool
+    (!io !fs !try)
+  (let ((d (wal-dir-with base name blob)))
+    (expect-recover-err d msg)
+    (check (cat name " not truncated") (fx= (len (read-file (cat d "/wal.bin"))) (len blob)))))
+
+;; Write wal bytes into base/name, assert torn-tail recovery succeeds with want-cnt entries.
+(def- assert-torn-recover ((base str) (name str) (blob str) (want-cnt i64) (want-sz i64))
+    -> bool (!io !fs !try)
+  (let ((d (wal-dir-with base name blob)))
+    (match (rs/raft-store-recover-dir d (list 0))
+      ((Err e) (error (cat "FAIL " name " rejected: " e)))
+      ((Ok rec)
+       (check (cat name " trunc flag") (rs/raftrecovered-truncated-tail rec))
+       (check (cat name " entry count") (fx= (len (rs/raftrecovered-entries rec)) want-cnt))
+       (check (cat name " file truncated")
+         (fx= (len (read-file (cat d "/wal.bin"))) want-sz))))))
+
+;; Build a PUT WalEntry body for term, idx, key, v1, v2.
+(def- enc-put-wal-entry ((tm i64) (idx i64) (k str) (v1 str) (v2 str)) -> str
+  (cat (enc-i64-be tm) (enc-i64-be idx) (bytes-byte 0) (bytes-byte 3) "put"
+       (enc-u32 (len k)) k (enc-u32 (len v1)) v1 (enc-u32 (len v2)) v2))
+
+;; Build n back-to-back RWL2-chained forged type-3 frames seeded from prev-crc.
+(def- chain-forged-seq ((prev-crc i64) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc
+    (let ((fr (chain-wal-frame prev-crc (cat (bytes-byte 3) (enc-i64-be n)))))
+      (chain-forged-seq (cdr fr) (fx- n 1) (cat acc (car fr))))))
+
+;; Compute final chained CRC across k identical copies of body starting from prev-crc.
+(def- chain-body-k ((prev-crc i64) (body str) (k i64)) -> i64
+  (if (fx<= k 0) prev-crc
+    (chain-body-k (cdr (chain-wal-frame prev-crc body)) body (fx- k 1))))
+
+;; Regression (Knots #2070): overwriting both header words of any mid-file WAL record
+;; (zeroed, huge, garbage, tiny, exact-remaining, forged CRC, all 3 types, consecutive, or
+;; followed by a torn tail) MUST fail closed instead of silently truncating later entries.
+(def- test-midfile-double-header-corrupt ((base-dir str)) -> bool (!io !fs !exec !actors !try)
+  (let* ((sub-dir (fresh-dir base-dir "/midhdr"))
+         (cdir (fresh-dir sub-dir "/src"))
+         (c (raft/raft-start-persistent 1 cdir))
+         (z8 (cat (enc-u32 0) (enc-u32 0)))
+         (hi8 (cat (enc-u32 4294967295) (enc-u32 0)))
+         (gb8 (cat (enc-u32 3735928559) (enc-u32 3405691582)))
+         (sm8 (cat (enc-u32 5) (enc-u32 3405691582))))
+    (check "midhdr leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (check "midhdr put 5" (put-range c "m" 0 5))
+    (check "midhdr stop" (raft/raft-cluster-stop c))
+    (let* ((raw (read-file (cat (rs/raft-store-node-dir cdir 0) "/wal.bin")))
+           (n (len raw))
+           (offs (wal-frame-offs raw 8 nil))
+           (mid (nth (fx- (len offs) 4) offs))
+           (penult (nth (fx- (len offs) 2) offs))
+           (prev-mid-crc (dec-u32 raw (fx+ (nth (fx- (len offs) 5) offs) 4)))
+           (rem-len (fx- n (fx+ mid 8)))
+           (rem-forged (car (chain-wal-frame prev-mid-crc (sub raw (fx+ mid 8) n))))
+           (ex8 (cat (enc-u32 rem-len) (enc-u32 287454020))))
+      (assert-midfile-reject sub-dir "/zero" (patch-hdr8 raw mid z8)
+        "FAIL mid-file zeroed both header words silently truncated!")
+      (assert-midfile-reject sub-dir "/huge" (patch-hdr8 raw mid hi8)
+        "FAIL mid-file huge len + zero crc silently truncated!")
+      (assert-midfile-reject sub-dir "/garbage" (patch-hdr8 raw mid gb8)
+        "FAIL mid-file garbage both header words silently truncated!")
+      (assert-midfile-reject sub-dir "/tiny" (patch-hdr8 raw mid sm8)
+        "FAIL mid-file tiny len + garbage crc silently truncated!")
+      (assert-midfile-reject sub-dir "/exact_rem" (patch-hdr8 raw mid ex8)
+        "FAIL mid-file exact-remaining len + bad crc silently truncated!")
+      (assert-midfile-reject sub-dir "/exact_forged"
+        (cat (sub raw 0 mid) rem-forged)
+        "FAIL mid-file exact-remaining len + matching crc silently truncated!")
+      (assert-midfile-reject sub-dir "/first_meta" (patch-hdr8 raw 8 z8)
+        "FAIL first frame (WAL-META) both header words zeroed silently truncated!")
+      (assert-midfile-reject sub-dir "/penult" (patch-hdr8 raw penult z8)
+        "FAIL penultimate frame both header words zeroed silently truncated!")
+      (assert-midfile-reject sub-dir "/consec2"
+        (patch-hdr8 (patch-hdr8 raw mid z8) (nth (fx- (len offs) 3) offs) gb8)
+        "FAIL two consecutive double-header overwrites silently truncated!")
+      ;; L1: two consecutive trailing zeroed/garbage headers at EOF MUST fail closed.
+      (let ((last-off (nth (fx- (len offs) 1) offs)))
+        (assert-midfile-reject sub-dir "/consec2_trail_zero"
+          (patch-hdr8 (patch-hdr8 raw penult z8) last-off z8)
+          "FAIL consecutive trailing zeroed headers silently truncated!")
+        (assert-midfile-reject sub-dir "/consec2_trail_garb"
+          (patch-hdr8 (patch-hdr8 raw penult gb8) last-off gb8)
+          "FAIL consecutive trailing garbage headers silently truncated!"))
+      (assert-midfile-reject sub-dir "/mid_plus_torn"
+        (cat (patch-hdr8 raw mid z8) (enc-u32 80) (enc-u32 16909060) "torn")
+        "FAIL mid-file double-header + torn tail silently truncated!")
+      (let* ((ppos (fx+ mid 12))
+             (pflip (cat (sub raw 0 ppos) (bytes-byte (fxxor (byte raw ppos) 255))
+                         (sub raw (fx+ ppos 1) n)))
+             ;; Corrupt both rlen and body while keeping rcrc intact -> exercises chain scan.
+             (len-and-body (cat (sub pflip 0 mid) (enc-u32 4294967295)
+                                (sub pflip (fx+ mid 4) n))))
+        (assert-midfile-reject sub-dir "/payload_flip" pflip
+          "FAIL mid-file payload byte flip silently accepted!")
+        (assert-midfile-reject sub-dir "/len_and_body_flip" len-and-body
+          "FAIL mid-file rlen+body corruption with intact rcrc silently truncated!")
+        ;; Penultimate rlen+body corruption with intact rcrc (1 frame left -> seeded scan).
+        (let* ((pp (fx+ penult 12))
+               (p2 (cat (sub raw 0 penult) (enc-u32 4294967295)
+                        (sub raw (fx+ penult 4) pp)
+                        (bytes-byte (fxxor (byte raw pp) 255))
+                        (sub raw (fx+ pp 1) n))))
+          (assert-midfile-reject sub-dir "/penult_len_and_body" p2
+            "FAIL penultimate rlen+body corruption with intact rcrc silently truncated!"))))
+    ;; Crafted WAL exercising all 3 record types (type 1 meta, type 2 cnt=0 & cnt=2, type 3).
+    (let* ((icrc 1381452850)
+           (hdr (cat "RWL2" (enc-u32 2)))
+           (f1 (chain-wal-frame icrc (enc-wal-meta-body 1 0 0)))
+           (f2 (chain-wal-frame (cdr f1) (cat (bytes-byte 2) (enc-u32 0))))
+           (e1 (enc-noop-wal-entry 1 1))
+           (e2 (enc-put-wal-entry 1 2 "k" "v" ""))
+           (f3 (chain-wal-frame (cdr f2) (cat (bytes-byte 2) (enc-u32 2) e1 e2)))
+           (f4 (chain-wal-frame (cdr f3) (cat (bytes-byte 3) (enc-i64-be 1))))
+           (f5 (chain-wal-frame (cdr f4) (cat (bytes-byte 2) (enc-u32 1)
+                                              (enc-noop-wal-entry 1 2))))
+           (w (cat hdr (car f1) (car f2) (car f3) (car f4) (car f5)))
+           (o2 (fx+ 8 (len (car f1))))
+           (o3 (fx+ o2 (len (car f2))))
+           (o4 (fx+ o3 (len (car f3)))))
+      (assert-midfile-reject sub-dir "/t1_meta" (patch-hdr8 w 8 z8)
+        "FAIL mid-file type-1 meta double-header silently truncated!")
+      (assert-midfile-reject sub-dir "/t2_empty" (patch-hdr8 w o2 z8)
+        "FAIL mid-file type-2 cnt=0 double-header silently truncated!")
+      (assert-midfile-reject sub-dir "/t2_multi" (patch-hdr8 w o3 z8)
+        "FAIL mid-file type-2 cnt=2 double-header silently truncated!")
+      (assert-midfile-reject sub-dir "/t3_trunc" (patch-hdr8 w o4 z8)
+        "FAIL mid-file type-3 truncate double-header silently truncated!")
+      ;; Last frame is exact 5-byte typ=2 cnt=0 or 9-byte typ=3 (exercises exact lim boundary).
+      (assert-midfile-reject sub-dir "/last_t2_empty"
+        (patch-hdr8 (cat hdr (car f1) (car f2)) 8 z8)
+        "FAIL double-header before final empty typ=2 frame silently truncated!")
+      (assert-midfile-reject sub-dir "/last_t3_trunc"
+        (patch-hdr8 (cat hdr (car f1) (car f2) (car f3) (car f4)) o3 z8)
+        "FAIL double-header before final typ=3 frame silently truncated!"))
+    ;; L2: Reconstructed-chain budget exhaustion with a 32776-byte final chained frame at EOF
+    ;; directly kills mutating 'budget-exhausted -> 'miss in probe-valid-frame.
+    (let* ((b0 (cat (bytes-byte 2) (enc-u32 0)))
+           (c0 (cdr (chain-wal-frame 1381452850 b0)))
+           (cbody (cat (bytes-byte 2) (enc-u32 1) (enc-noop-wal-entry 1 1)))
+           (cell (cat (enc-u32 32768) (enc-u32 0) cbody))
+           (c-end (chain-body-k c0 cbody 1050))
+           (big-e (enc-put-wal-entry 1 2 "k" (repeat-str "z" 32730 "") ""))
+           (f-end (car (chain-wal-frame c-end (cat (bytes-byte 2) (enc-u32 1) big-e))))
+           (bblob (cat "RWL2" (enc-u32 2) (enc-u32 99999999) (enc-u32 0) b0
+                       (repeat-str cell 1050 "") f-end))
+           (bdir (wal-dir-with sub-dir "/rscan_budget" bblob)))
+      (match (rs/raft-store-recover-dir bdir (list 0))
+        ((Ok _) (error "FAIL rscan_budget exhausted scan silently truncated!"))
+        ((Err e)
+         (check "rscan_budget err msg" (equal e "wal recovery scan budget exhausted")))))
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" sub-dir) "")))
+    t))
+
+;; Assert 0x01/0x02/0x03 block fills and every torn-header-p guard sub-clause fail closed.
+(def- assert-torn-header-guards ((sub-dir str) (w140 str) (w380 str)
+                                 (moff i64) (poff i64)) -> bool (!io !fs !try)
+  (let ((z8 (cat (enc-u32 0) (enc-u32 0)))
+        (hi8 (cat (enc-u32 4294967295) (enc-u32 0)))
+        (z8b (repeat-str (bytes-byte 0) 8 ""))
+        (ff8 (repeat-str (bytes-byte 255) 8 ""))
+        (b1 (bytes-byte 1)))
+    ;; M1: 0x01-fill mid-file overwrites (9B, 16B, 64B, 512B, 4096B) MUST fail closed!
+    (assert-midfile-reject sub-dir "/fill01_9"
+      (patch-at w140 moff (repeat-str b1 9 ""))
+      "FAIL mid-file 9B 0x01-fill silently truncated!")
+    (assert-midfile-reject sub-dir "/fill01_16"
+      (patch-at w140 moff (repeat-str b1 16 ""))
+      "FAIL mid-file 16B 0x01-fill silently truncated!")
+    (assert-midfile-reject sub-dir "/fill01_64"
+      (patch-at w140 moff (repeat-str b1 64 ""))
+      "FAIL mid-file 64B 0x01-fill silently truncated!")
+    (assert-midfile-reject sub-dir "/fill01_512"
+      (patch-at w140 moff (repeat-str b1 512 ""))
+      "FAIL mid-file 512B 0x01-fill silently truncated!")
+    (assert-midfile-reject sub-dir "/fill01_4096"
+      (patch-at w380 poff (repeat-str b1 4096 ""))
+      "FAIL mid-file 4096B 0x01-fill silently truncated!")
+    (assert-midfile-reject sub-dir "/fill02_16"
+      (patch-at w140 moff (repeat-str (bytes-byte 2) 16 ""))
+      "FAIL mid-file 16B 0x02-fill silently truncated!")
+    (assert-midfile-reject sub-dir "/fill03_16"
+      (patch-at w140 moff (repeat-str (bytes-byte 3) 16 ""))
+      "FAIL mid-file 16B 0x03-fill silently truncated!")
+    ;; Individual torn-header-p guard sub-clauses with rlen > n - moff - 8 and invalid body
+    ;; (ff8 fails dec-u60 -> rscan == 'none) so every case genuinely tests torn-header-p.
+    (assert-midfile-reject sub-dir "/guard_rlen0"
+      (patch-at w140 moff (cat z8 (bytes-byte 2) (enc-u32 1) ff8))
+      "FAIL rlen==0 with valid typ==2 cnt==1 silently truncated!")
+    (assert-midfile-reject sub-dir "/guard_rlen_32m1"
+      (patch-at w140 moff (cat (enc-u32 33554433) (enc-u32 0) (bytes-byte 2) (enc-u32 1) ff8))
+      "FAIL rlen==32MiB+1 with valid typ==2 cnt==1 silently truncated!")
+    (assert-midfile-reject sub-dir "/guard_huge_rlen"
+      (patch-at w140 moff (cat hi8 (bytes-byte 2) (enc-u32 1) ff8))
+      "FAIL rlen>32MiB with valid typ==2 cnt==1 silently truncated!")
+    (assert-midfile-reject sub-dir "/guard_typ0"
+      (patch-at w140 moff (cat (enc-u32 999999) (enc-u32 0) (bytes-byte 0)))
+      "FAIL valid rlen with typ==0 silently truncated!")
+    (assert-midfile-reject sub-dir "/guard_typ4"
+      (patch-at w140 moff (cat (enc-u32 999999) (enc-u32 0) (bytes-byte 4)))
+      "FAIL valid rlen with typ==4 silently truncated!")
+    (assert-midfile-reject sub-dir "/guard_t3_len"
+      (patch-at w140 moff (cat (enc-u32 10000) (enc-u32 0) (bytes-byte 3) z8b))
+      "FAIL typ==3 with rlen!=9 silently truncated!")
+    (assert-midfile-reject sub-dir "/guard_t1_huge"
+      (patch-at w140 moff
+        (cat (enc-u32 32798) (enc-u32 0) (bytes-byte 1) z8b (bytes-byte 1) z8b
+             (enc-u32 4097)))
+      "FAIL typ==1 with rlen>32790 (vcnt=4097) silently truncated!")
+    (assert-midfile-reject sub-dir "/guard_t1_hv"
+      (patch-at w140 moff
+        (cat (enc-u32 10006) (enc-u32 0) (bytes-byte 1) z8b (bytes-byte 2) z8b
+             (enc-u32 1248)))
+      "FAIL typ==1 with hv>1 silently truncated!")
+    (assert-midfile-reject sub-dir "/guard_t1_vcnt"
+      (patch-at w140 moff
+        (cat (enc-u32 10006) (enc-u32 0) (bytes-byte 1) z8b (bytes-byte 1) z8b (enc-u32 1)))
+      "FAIL typ==1 with rlen!=22+8*vcnt silently truncated!")
+    (assert-midfile-reject sub-dir "/guard_t2_cnt0"
+      (patch-at w140 moff (cat (enc-u32 10000) (enc-u32 0) (bytes-byte 2) (enc-u32 0) z8b))
+      "FAIL typ==2 with cnt==0 and rlen!=5 silently truncated!")
+    (assert-midfile-reject sub-dir "/guard_t2_min33"
+      (patch-at w140 moff (cat (enc-u32 10000) (enc-u32 0) (bytes-byte 2) (enc-u32 310) z8b))
+      "FAIL typ==2 with rlen<5+33*cnt (5+30*310<=10000<5+33*310) silently truncated!")
+    t))
+
+;; Regression (H1 + M1): mid-file 9..128 B overwrites, zeroed 512 B sectors, zeroed 4 KiB
+;; pages, 0x01 fills, and torn-header-p guards fail closed when >= 2 valid frames follow.
+(def- test-midfile-block-overwrites ((base-dir str)) -> bool (!io !fs !exec !try)
+  (let* ((sub-dir (fresh-dir base-dir "/midblk"))
+         (hdr (cat "RWL2" (enc-u32 2)))
+         (m1 (chain-wal-frame 1381452850 (enc-wal-meta-body 1 0 0)))
+         (w140 (cat hdr (car m1) (build-chain-wal (cdr m1) 1 140 nil)))
+         (offs140 (wal-frame-offs w140 8 nil))
+         (moff (nth 10 offs140))
+         (w380 (cat hdr (car m1) (build-chain-wal (cdr m1) 1 380 nil)))
+         (offs380 (wal-frame-offs w380 8 nil))
+         (poff (nth 20 offs380)))
+    (assert-zero-range-reject sub-dir w140 moff 9 128)
+    (assert-midfile-reject sub-dir "/ff16"
+      (patch-at w140 moff (repeat-str (bytes-byte 255) 16 ""))
+      "FAIL mid-file 16B 0xFF overwrite silently truncated!")
+    (assert-midfile-reject sub-dir "/z16_plus_torn"
+      (cat (patch-at w140 moff (repeat-str (bytes-byte 0) 16 ""))
+           (enc-u32 80) (enc-u32 16909060) "torn")
+      "FAIL mid-file 16B zero overwrite + torn tail silently truncated!")
+    ;; Every 512B aligned sector + frame-aligned + sub-header unaligned 512B zero blocks.
+    (assert-block-zero-reject sub-dir "/sec512_" w140 512 4608 512 512)
+    (assert-midfile-reject sub-dir "/sec512_frame"
+      (patch-at w140 moff (repeat-str (bytes-byte 0) 512 ""))
+      "FAIL frame-aligned 512B zeroed sector silently truncated!")
+    (assert-midfile-reject sub-dir "/sec512_off1"
+      (patch-at w140 (fx+ moff 1) (repeat-str (bytes-byte 0) 512 ""))
+      "FAIL off+1 unaligned 512B zeroed sector silently truncated!")
+    (assert-midfile-reject sub-dir "/sec512_off2"
+      (patch-at w140 (fx+ moff 2) (repeat-str (bytes-byte 0) 512 ""))
+      "FAIL off+2 unaligned 512B zeroed sector silently truncated!")
+    (assert-midfile-reject sub-dir "/sec512_off3"
+      (patch-at w140 (fx+ moff 3) (repeat-str (bytes-byte 0) 512 ""))
+      "FAIL off+3 unaligned 512B zeroed sector silently truncated!")
+    ;; 4 KiB aligned pages and frame-aligned 4 KiB zeroed page.
+    (assert-block-zero-reject sub-dir "/pg4k_" w380 4096 8192 4096 4096)
+    (assert-midfile-reject sub-dir "/pg4k_frame"
+      (patch-at w380 poff (repeat-str (bytes-byte 0) 4096 ""))
+      "FAIL frame-aligned 4KiB zeroed page silently truncated!")
+    (assert-torn-header-guards sub-dir w140 w380 moff poff)
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" sub-dir) "")))
+    t))
+
+;; Regression: verify genuine EOF torn-tail variants (partial header, 8-byte header, partial
+;; payload, bad CRC on last record, zeroed/garbage header on last record, trailing zeros, and
+;; RWL2-chained forged frames in a torn KV value) all recover cleanly without false rejects.
+(def- test-eof-torn-tail-variants ((base-dir str)) -> bool (!io !fs !exec !try)
+  (let* ((sub-dir (fresh-dir base-dir "/eoftorn"))
+         (icrc 1381452850)
+         (hdr (cat "RWL2" (enc-u32 2)))
+         (f1 (chain-wal-frame icrc (enc-wal-meta-body 1 0 0)))
+         (f2 (chain-wal-frame (cdr f1) (cat (bytes-byte 2) (enc-u32 1)
+                                            (enc-put-wal-entry 1 1 "a" "1" ""))))
+         (f3 (chain-wal-frame (cdr f2) (cat (bytes-byte 2) (enc-u32 1)
+                                            (enc-put-wal-entry 1 2 "b" "2" ""))))
+         (f4 (chain-wal-frame (cdr f3) (cat (bytes-byte 2) (enc-u32 1)
+                                            (enc-put-wal-entry 1 3 "c" "3" ""))))
+         (pfx (cat hdr (car f1) (car f2) (car f3)))
+         (psz (len pfx))
+         (full (cat pfx (car f4)))
+         (z8 (cat (enc-u32 0) (enc-u32 0)))
+         (gb8 (cat (enc-u32 3735928559) (enc-u32 3405691582)))
+         (last-flip-pos (fx- (len full) 2))
+         (last-flip (cat (sub full 0 last-flip-pos)
+                         (bytes-byte (fxxor (byte full last-flip-pos) 255))
+                         (sub full (fx+ last-flip-pos 1) (len full)))))
+    (assert-torn-recover sub-dir "/hdr3" (cat pfx (bytes-byte 0) (bytes-byte 0) (bytes-byte 1))
+      2 psz)
+    (assert-torn-recover sub-dir "/hdr7"
+      (cat pfx (enc-u32 32) (bytes-byte 1) (bytes-byte 2) (bytes-byte 3)) 2 psz)
+    (assert-torn-recover sub-dir "/hdr8_zero" (cat pfx z8) 2 psz)
+    (assert-torn-recover sub-dir "/hdr8_valid_len" (cat pfx (enc-u32 100) (enc-u32 0)) 2 psz)
+    (assert-all-prefix-cuts sub-dir "/cut_t2_" full psz 2 1)
+    ;; All strict prefix cuts of real typ=1 (meta with 3 voters) and typ=3 (truncate) frames.
+    (let* ((m3-body (cat (bytes-byte 1) (enc-i64-be 2) (bytes-byte 1) (enc-i64-be 1)
+                         (enc-u32 3) (enc-i64-be 0) (enc-i64-be 1) (enc-i64-be 2)))
+           (f-m3 (car (chain-wal-frame (cdr f3) m3-body)))
+           (f-t3 (car (chain-wal-frame (cdr f3) (cat (bytes-byte 3) (enc-i64-be 1))))))
+      (assert-all-prefix-cuts sub-dir "/cut_t1_" (cat pfx f-m3) psz 2 1)
+      (assert-all-prefix-cuts sub-dir "/cut_t3_" (cat pfx f-t3) psz 2 1))
+    (assert-torn-recover sub-dir "/part_pay" (sub full 0 (fx- (len full) 5)) 2 psz)
+    (assert-torn-recover sub-dir "/last_crc" last-flip 2 psz)
+    (assert-torn-recover sub-dir "/last_hdr_zero" (patch-hdr8 full psz z8) 2 psz)
+    (assert-torn-recover sub-dir "/last_hdr_garb" (patch-hdr8 full psz gb8) 2 psz)
+    (assert-torn-recover sub-dir "/last_hdr_zero_pad"
+      (cat (patch-hdr8 full psz z8) (repeat-str (bytes-byte 0) 32 "")) 2 psz)
+    ;; Implausible huge-length 8-byte trailer after zeroed-header last body must stay torn.
+    (assert-torn-recover sub-dir "/last_hdr_huge_tail"
+      (cat (patch-hdr8 full psz z8) (enc-u32 4294967295) (enc-u32 0)) 2 psz)
+    ;; Adversarial RWL2-chained forged frames inside a torn final KV value (torn on boundary).
+    (let* ((fseq (chain-forged-seq 12345 4 ""))
+           (evil-val (cat (repeat-str "a" 24 "") fseq (repeat-str "z" 64 "")))
+           (f-evil (car (chain-wal-frame (cdr f3)
+                          (cat (bytes-byte 2) (enc-u32 1)
+                               (enc-put-wal-entry 1 3 "evil" evil-val "")))))
+           (fpos (string-find f-evil fseq 0))
+           (torn-evil (cat pfx (sub f-evil 0 (fx+ fpos (fx* 17 2))))))
+      (check "eoftorn found chained forged seq" (fx> fpos 0))
+      (assert-torn-recover sub-dir "/chained_forged_kv" torn-evil 2 psz)
+      ;; Realistic writer-valid torn headers (typ=2 cnt=1, typ=1 vcnt=20) stay torn.
+      (assert-torn-recover sub-dir "/chained_forged_t2_valid"
+        (cat pfx (enc-u32 200) (enc-u32 0) (bytes-byte 2) (enc-u32 1) "pad123" fseq) 2 psz)
+      (assert-torn-recover sub-dir "/chained_forged_t1_valid"
+        (cat pfx (enc-u32 182) (enc-u32 0) (bytes-byte 1) (enc-i64-be 2) (bytes-byte 1)
+             (enc-i64-be 0) (enc-u32 20) fseq) 2 psz)
+      ;; Lost trailing header whose payload holds >= 2 valid chained frames fails closed (L1).
+      (assert-midfile-reject sub-dir "/lost_hdr_with_2_chained"
+        (cat pfx z8 (bytes-byte 0) fseq)
+        "FAIL lost trailing header with >=2 valid chained frames silently truncated!")
+      ;; Seedless rescan must NOT accept an invalid-body first frame + chained second frame.
+      (let* ((fa-bad (cat (enc-u32 9) (enc-u32 55555) (bytes-byte 3)
+                          (enc-u64-halves 2147483648 0)))
+             (fb-ok (car (chain-wal-frame 55555 (cat (bytes-byte 3) (enc-i64-be 1))))))
+        (assert-torn-recover sub-dir "/seedless_bad_first_body"
+          (cat pfx z8 (bytes-byte 0) fa-bad fb-ok) 2 psz)))
+    ;; Truncated/malformed body prefixes at EOF after a zeroed header must recover cleanly.
+    (assert-torn-recover sub-dir "/bad_typ" (cat pfx z8 (bytes-byte 9) "xyz") 2 psz)
+    (assert-torn-recover sub-dir "/short_t1" (cat pfx z8 (bytes-byte 1) "short") 2 psz)
+    (assert-torn-recover sub-dir "/short_t2" (cat pfx z8 (bytes-byte 2) "ab") 2 psz)
+    (assert-torn-recover sub-dir "/big_cnt_t2"
+      (cat pfx z8 (bytes-byte 2) (enc-u32 2000000) "xxxx") 2 psz)
+    (assert-torn-recover sub-dir "/short_t3" (cat pfx z8 (bytes-byte 3) "abc") 2 psz)
+    (assert-torn-recover sub-dir "/bad_u60_t3"
+      (cat pfx z8 (bytes-byte 3) (enc-u64-halves 2147483648 0) "tail") 2 psz)
+    (assert-torn-recover sub-dir "/trunc_entry_hdr"
+      (cat pfx z8 (bytes-byte 2) (enc-u32 1) "12345") 2 psz)
+    (assert-torn-recover sub-dir "/trunc_entry_tag"
+      (cat pfx z8 (bytes-byte 2) (enc-u32 1)
+           (enc-i64-be 1) (enc-i64-be 3) (bytes-byte 0) (bytes-byte 3) "pu") 2 psz)
+    (assert-torn-recover sub-dir "/trunc_entry_key"
+      (cat pfx z8 (bytes-byte 2) (enc-u32 1)
+           (enc-i64-be 1) (enc-i64-be 3) (bytes-byte 0) (bytes-byte 3) "put"
+           (enc-u32 99) "abc") 2 psz)
+    ;; Valid-CRC malformed final typ=2 frames at EOF (bad term/idx/tag/trailing bytes) -> torn.
+    (let* ((e-bad-tm (cat (enc-u64-halves 2147483648 0) (enc-i64-be 3)
+                          (bytes-byte 0) (bytes-byte 3) "put"
+                          (enc-u32 1) "k" (enc-u32 1) "v" (enc-u32 0)))
+           (e-bad-tag (cat (enc-i64-be 1) (enc-i64-be 3)
+                           (bytes-byte 0) (bytes-byte 5) "bogus"
+                           (enc-u32 1) "k" (enc-u32 1) "v" (enc-u32 0)))
+           (f-tm (car (chain-wal-frame (cdr f3) (cat (bytes-byte 2) (enc-u32 1) e-bad-tm))))
+           (f-idx0 (car (chain-wal-frame (cdr f3)
+                          (cat (bytes-byte 2) (enc-u32 1) (enc-noop-wal-entry 1 0)))))
+           (f-tag (car (chain-wal-frame (cdr f3) (cat (bytes-byte 2) (enc-u32 1) e-bad-tag))))
+           (f-trail (car (chain-wal-frame (cdr f3)
+                           (cat (bytes-byte 2) (enc-u32 1) (enc-noop-wal-entry 1 3) "xxxx"))))
+           ;; Malformed CRC-valid frames after a zeroed-header body must NOT pass probe-valid.
+           (f-bad-t3 (car (chain-wal-frame (cdr f4)
+                            (cat (bytes-byte 3) (enc-u64-halves 2147483648 0)))))
+           (f-bad-t2 (car (chain-wal-frame (cdr f4)
+                            (cat (bytes-byte 2) (enc-u32 1)
+                                 (enc-noop-wal-entry 1 4) "xxxx")))))
+      (assert-torn-recover sub-dir "/eof_bad_tm" (cat pfx f-tm) 2 psz)
+      (assert-torn-recover sub-dir "/eof_bad_idx0" (cat pfx f-idx0) 2 psz)
+      (assert-torn-recover sub-dir "/eof_bad_tag" (cat pfx f-tag) 2 psz)
+      (assert-torn-recover sub-dir "/eof_trail_bytes" (cat pfx f-trail) 2 psz)
+      (assert-torn-recover sub-dir "/probe_reject_bad_t3"
+        (cat (patch-hdr8 full psz z8) f-bad-t3) 2 psz)
+      (assert-torn-recover sub-dir "/probe_reject_trail_t2"
+        (cat (patch-hdr8 full psz z8) f-bad-t2) 2 psz)
+      ;; Torn tail with 40 fake 32 KiB plausible headers (1.3 MiB CRC probes) fits 32 MiB.
+      (let ((hdr16 (cat (enc-u32 32768) (enc-u32 0) (bytes-byte 2) (enc-u32 1)
+                        "\x00\x00\x00")))
+        (assert-torn-recover sub-dir "/torn_within_32m_budget"
+          (cat pfx (enc-u32 999999) (enc-u32 0) (bytes-byte 2) (enc-u32 1)
+               (repeat-str hdr16 40 "") (repeat-str "z" 32776 "")) 2 psz))
+      ;; A frame chained from rcrc that does not reach EOF must stay a torn tail.
+      (let ((f-not-eof (car (chain-wal-frame 77777 (cat (bytes-byte 3) (enc-i64-be 1))))))
+        (assert-torn-recover sub-dir "/chain_not_eof"
+          (cat pfx (enc-u32 999999) (enc-u32 77777) "pad" f-not-eof "tail") 2 psz)))
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" sub-dir) "")))
+    t))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((base (cat "/tmp/alien_w11e_raft_" (str (sys-time-ns))))
          (_ (xa-try (lambda () (sys-mkdir base)))))
     (test-wal-corruption-unit base)
     (test-h2-mid-wal-len-and-enoent base)
+    (test-midfile-double-header-corrupt base)
+    (test-midfile-block-overwrites base)
+    (test-eof-torn-tail-variants base)
     (test-n2-torn-forged-frame-and-rwl2 base)
     (test-r3-wal-chain-and-scale base)
     (test-wal-index-gap-and-u60-hardening base)

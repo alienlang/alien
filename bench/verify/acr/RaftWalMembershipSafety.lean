@@ -1,36 +1,42 @@
+-- @alien-proof: pinned-model
+-- @alien-pins: bench/verify/acr/RaftWalMembershipSafety.pins
 /- Wave 12F ACR Raft durability and membership formal verification (Proof #14): the `RWL2`
    chained-CRC32C write-ahead log with atomic snapshots and crash recovery, Raft §6 single-server
    dynamic membership, and the Wave 12C packed `AppendEntriesResp` wire plus `acr-make-ref`.
    Dependency-free Lean 4 (core Init only, no imports, no Lake, no Mathlib). 0 sorry, 0 axiom,
    0 admit, 0 native_decide, 0 partial, 0 unsafe.
 
-   Sources modeled (`origin/main` after Wave 11E and Wave 12C, `f03abc59b`):
-   - `lib/acr_raft_store.aln`: `RaftRecovered` (:39), `voters-has` (:80), `voters-add` (:84),
-     `voters-rem` (:92), `enc-u32` (:119), `dec-u32` (:135), `enc-wal-entry` (:187),
-     `dec-wal-entry` (:208), `wal-init-crc` (:251), `wal-body-crc` (:254), `frame-wal-rec` (:259),
-     `dec-meta-body` (:272), `wal-header` (:313), `encode-wal-meta` / `-append` / `-truncate`
-     (:316-325), `append-sync` (:351), `write-atomic` (:365), `truncate-wal-file` (:396),
-     `ReplayAcc` (:412), `drop-after-loop` (:420), `put-entries-loop` (:425), `apply-wal-body`
-     (:434), `frame-header-plausible-p` (:459), `valid-wal-body-p` (:483), `valid-frame-chain-p`
-     (:501), `has-valid-frame-after-loop` (:521), `has-valid-frame-after` (:537),
-     `classify-tail-scan` (:541), `replay-wal-loop` (:551), `collect-post-snap` (:586),
-     `recover-dir-with-crc` (:632), `recover-wal-stage` (:665), `handle-init-node` (:746),
-     `handle-save-snap` (:787), `append-chained-frame` (:819).
-   - `lib/acr_raft.aln`: `election-ticks` (:233), `raft-majority` (:238), `raft-log-up-to-date`
-     (:242), `raft-term-at` (:249), `raft-log-entries` (:273), `st-append` (:299),
-     `st-truncate-after` (:304), `step-down-if-higher` (:343), `raft-request-vote` (:392),
-     `merge-contiguous` (:432), `config-cmd-p` (:566), `apply-cfg-cmd` (:570), `replay-config`
-     (:580), `recompute-config` (:588), `count-replicated-voters` (:767), `count-votes-voters`
-     (:857), `start-election` (:962), `send-append-reply` (:990), `config-after-append` (:998),
-     `first-conflict` (:1010), `persist-after-append` (:1019), `reset-leader-contact` (:1066),
-     `node-handle-rpc` (:1097, the §4.2.3 `RpcVoteReq` guard), `handle-config-write` (:1173),
-     `node-progress` (:1337, self-removal step-down), `node-tick` (:1429), `node-loop` (:1488),
-     `drain-stale` (:1780), `await-reply` (:1787).
-   - `lib/acr_raft_wire.aln`: `pack-append` (:12), `packed-from` / `-to` / `-term` / `-ok` /
-     `-match` / `-round` (:21-31), `min-election-ticks` (:40), `min-election-ticks-for` (:43),
-     `election-stagger-for` (:45).
-   - `lib/acr_ref.aln`: `acr-make-ref` (:11); `src/xa_acr_runtime.aln`: `acr_next_ref`
-     (:215, initial `1`), `rt_acr_make_ref` (:1082, CAS loop saturating at `2^60 - 1`,
+   Sources modeled (`origin/main` after Wave 11E and Wave 12C, mid-file fail-closed):
+   - `lib/acr_raft_store.aln`: `RaftRecovered` (:39), `voters-has` (:85), `voters-add` (:101),
+     `voters-rem` (:112), `sb-u32-be!` (:144), `sb-wal-entry!` (:170), `sb-meta-body!` (:181),
+     `dec-u32` (:194), `dec-u60` (:197), `dec-voters-loop` (:210), `dec-voters` (:220),
+     `dec-wal-entry` (:241), `wal-entries-end` (:270), `wal-init-crc`..`wal-u60-hi-lim`
+     (:293-302), `wal-body-crc-slice` (:305), `frame-wal-rec` (:311), `dec-meta-body` (:319),
+     `wal-header` (:354), `encode-wal-meta` / `-append` / `-truncate` (:357-369),
+     `append-sync` (:393), `write-atomic` (:403), `truncate-wal-file` (:426),
+     `ReplayAcc` (:442), `drop-after-dense` (:455), `drop-after` (:461),
+     `apply-wal-meta` (:472), `torn-header-p` (:483), `frame-header-plausible-p` (:510),
+     `wal-body-end` (:515), `probe-valid-frame` (:533), `valid-frame-chain-p` (:545),
+     `has-reconstructed-frame-after` (:553), `has-valid-frame-after-loop` (:566),
+     `classify-tail-scan` (:598), `replay-mlog-batch` (:631), `replay-wal-loop` (:644),
+     `collect-post-snap` (:750), `recover-dir-with-crc` (:792), `recover-wal-stage` (:825),
+     `handle-init-node` (:893), `handle-save-snap` (:921), `append-chained-frame` (:953).
+   - `lib/acr_raft.aln`: `raft-majority` (:175), `raft-log-up-to-date` (:179), `raft-term-at`
+     (:186), `raft-log-entries` (:209), `st-append` (:221), `st-truncate-after` (:226),
+     `step-down-if-higher` (:265), `raft-request-vote` (:313), `merge-contiguous` (:361),
+     `replay-config` (:513), `recompute-config` (:521), `start-election` (:837),
+     `send-append-reply` (:867), `config-after-append` (:875), `first-conflict` (:887),
+     `persist-after-append` (:896), `reset-leader-contact` (:944), `node-handle-rpc`
+     (:975, the Sec. 4.2.3 `RpcVoteReq` guard), `handle-config-write` (:1051),
+     `node-progress` (:1332, self-removal step-down), `node-tick` (:1409), `node-loop` (:1456),
+     `drain-stale` (:1790), `await-reply` (:1809).
+   - `lib/acr_raft_wire.aln`: `pack-append` (:23), `packed-from` / `-to` / `-term` / `-ok` /
+     `-match` / `-round` (:96-106), `min-election-ticks` (:115), `min-election-ticks-for`
+     (:118), `election-stagger-for` (:120), `election-ticks-calc` (:139), `config-cmd-p`
+     (:160), `apply-cfg-cmd` (:164), `count-replicated-voters` (:174),
+     `count-votes-voters` (:189).
+   - `lib/acr_ref.aln`: `acr-make-ref` (:11); `src/acr/xa_acr_runtime.aln`: `acr_next_ref`
+     (:94, initial `1`), `rt_acr_make_ref` (:798, CAS loop saturating at `2^60 - 1`,
      `fix-word (shl next 3)`).
    - `bench/verify/acr/RaftSafety.lean` proves election safety, log matching, leader completeness
      and state-machine safety for a fixed cluster; this file adds the storage, membership and wire
@@ -44,8 +50,12 @@
       with the writer's chain CRC (`recoverWal_chain`), and stays exact across restart plus append
       (`restart_append_continues`); a torn tail recovers exactly the committed prefix or fails
       closed, and unconditionally so for tails of at most 9 bytes (`torn_tail_prefix_or_fail_closed`,
-      `torn_tail_short_exact`); a corrupted interior frame that keeps its CRC word or its length
-      word and that the checksum detects makes recovery fail closed (`mid_wal_corruption_fail_closed`);
+      `torn_tail_short_exact`); a corrupted interior frame that keeps its CRC word, its length
+      word, or an intact self-delimiting body (`has-reconstructed-frame-after`), or any 9+ B /
+      constant-fill (`0x00..0xFF`, including `0x01`) / sector / page overwrite failing
+      `torn-header-p` followed by at least two valid frames (seedless rescan in
+      `has-valid-frame-after-loop`), makes recovery fail closed
+      (`mid_wal_corruption_fail_closed`, `mid_wal_fill01_fail_closed`);
       a forged or mis-chained last frame is never applied (`forged_tail_never_applied`,
       `bad_crc_tail_never_applied`); every crash point of `handle-save-snap` after its first rename
       recovers exactly the new `(term, voted-for, voters, snapshot index, term, voters, KV,
@@ -84,10 +94,16 @@
      plausible real bodies and a 32-bit CRC. Corruption theorems assume the corruption is detected
      (`Detected`: the recomputed chained CRC differs or the body fails to decode), which is what
      CRC32C guarantees for bursts of at most 32 bits; collisions are outside the model.
-   - A destroyed length word together with a destroyed CRC word in the same interior frame is not
-     rejected by the source: the tail scan chains from the destroyed CRC, finds no suffix and
-     truncates (`wit_boundary_double_header_truncates`). Every single-word header corruption is
-     rejected.
+   - Mid-file double-header overwrites with an intact body are rejected by
+     `has-reconstructed-frame-after` (including consecutive trailing zeroed headers), and
+     9+ B / `0x01`-fill / 512 B sector / 4 KiB page overwrites failing `torn-header-p`
+     are rejected by the seedless rescan in `has-valid-frame-after-loop` whenever at least two
+     valid chained frames follow (`mid_wal_corruption_fail_closed`,
+     `mid_wal_fill01_fail_closed`, `wit_boundary_double_header_fails_closed`,
+     `wit_fill01_midfile_fails_closed`). This also fails closed on a lost trailing-frame
+     header whose payload happens to contain >= 2 valid chained frames. Torn-tail truncation
+     applies only to writer-plausible partial trailing headers (`torn-header-p`), or damaged
+     non-torn headers with < 2 valid chained frames after them.
    - Files are byte lists; `fd-write-append`, `fdatasync`, `rename` and `fsync-dir` are taken to
      make each `append-sync` frame and each `write-atomic` file all-or-nothing, except that a crash
      inside `append-sync` may leave any strict prefix of the frame (the torn tail). `snap.bin` and
@@ -135,17 +151,18 @@ theorem upd_same {β : Type} (f : Nat → β) (k : Nat) (v : β) : upd f k v k =
 theorem upd_other {β : Type} (f : Nat → β) (k j : Nat) (v : β) (h : j ≠ k) :
     upd f k v j = f j := by simp_all [upd]
 
-/-- `voters-has`, `lib/acr_raft_store.aln:80`. -/
-def vHas : List Nat → Nat → Bool
+/-- `voters-has`, `lib/acr_raft_store.aln:85`. -/
+def vHas : List Nat -> Nat -> Bool
   | [], _ => false
   | v :: vs, nid => if v = nid then true else vHas vs nid
 
-/-- `voters-add`, `lib/acr_raft_store.aln:84`: sorted insert without duplicates. -/
-def vAdd : List Nat → Nat → List Nat
+/-- `voters-add`, `lib/acr_raft_store.aln:101`: sorted insert without duplicates. -/
+def vAdd : List Nat -> Nat -> List Nat
   | [], nid => [nid]
-  | v :: vs, nid => if v = nid then v :: vs else if nid < v then nid :: v :: vs else v :: vAdd vs nid
+  | v :: vs, nid =>
+    if v = nid then v :: vs else if nid < v then nid :: v :: vs else v :: vAdd vs nid
 
-/-- `voters-rem`, `lib/acr_raft_store.aln:92`: remove the first occurrence. -/
+/-- `voters-rem`, `lib/acr_raft_store.aln:112`: remove the first occurrence. -/
 def vRem : List Nat → Nat → List Nat
   | [], _ => []
   | v :: vs, nid => if v = nid then vs else v :: vRem vs nid
@@ -241,13 +258,13 @@ open RaftWalMembershipSafety
 
 abbrev Bytes := List Nat
 
-/-- `enc-u32`, `lib/acr_raft_store.aln:119`: four big-endian bytes. -/
+/-- `sb-u32-be!`, `lib/acr_raft_store.aln:144`: four big-endian bytes. -/
 def u32be (v : Nat) : Bytes := [v / 16777216 % 256, v / 65536 % 256, v / 256 % 256, v % 256]
 
 /-- `byte`: one byte of the file image (`0` past the end; every read is bounds-checked first). -/
 def rd (d : Bytes) (i : Nat) : Nat := d.getD i 0
 
-/-- `dec-u32`, `lib/acr_raft_store.aln:135` (the OR of disjoint shifted bytes is their sum). -/
+/-- `dec-u32`, `lib/acr_raft_store.aln:194` (OR of disjoint shifted bytes is their sum). -/
 def dec32 (d : Bytes) (o : Nat) : Nat :=
   rd d o * 16777216 + rd d (o + 1) * 65536 + rd d (o + 2) * 256 + rd d (o + 3)
 
@@ -256,14 +273,30 @@ def slice (d : Bytes) (a b : Nat) : Bytes := (d.drop a).take (b - a)
 
 /-- `"RWL2"`. -/
 def magicRwl2 : Bytes := [82, 87, 76, 50]
-/-- `"RWLF"`, the domain tag of `wal-body-crc`. -/
+/-- `"RWLF"`, the domain tag of `wal-body-crc-slice`. -/
 def tagRwlf : Bytes := [82, 87, 76, 70]
-/-- `wal-header`, `lib/acr_raft_store.aln:313`: `"RWL2"` plus version `2`. -/
+/-- `wal-header`, `lib/acr_raft_store.aln:354`: `"RWL2"` plus version `2`. -/
 def walHeader : Bytes := magicRwl2 ++ u32be 2
-/-- `wal-init-crc`, `lib/acr_raft_store.aln:251`. -/
+/-- `wal-init-crc`, `lib/acr_raft_store.aln:293`. -/
 def walInitCrc : Nat := 1381452850
-/-- The 32 MiB record cap of `replay-wal-loop` and `frame-header-plausible-p`. -/
+/-- `wal-max-rec`, `lib/acr_raft_store.aln:294`: 32 MiB record cap. -/
 def maxRec : Nat := 33554432
+/-- `wal-scan-budget-extra`, `lib/acr_raft_store.aln:295`: additive scan CRC budget. -/
+def scanBudgetExtra : Nat := 33554432
+/-- `wal-hdr-bytes`, `lib/acr_raft_store.aln:296`: 8-byte frame header `[len][crc]`. -/
+def walHdrBytes : Nat := 8
+/-- `wal-meta-min-len`, `lib/acr_raft_store.aln:297`: minimum WAL-META body bytes. -/
+def walMetaMinLen : Nat := 22
+/-- `wal-max-voters`, `lib/acr_raft_store.aln:298`: max voters per meta/snap record. -/
+def walMaxVoters : Nat := 4096
+/-- `wal-max-entries`, `lib/acr_raft_store.aln:299`: max entries per WAL-APPEND batch. -/
+def walMaxEntries : Nat := 1048576
+/-- `wal-min-entry-bytes`, `lib/acr_raft_store.aln:300`: minimum valid WalEntry bytes. -/
+def walMinEntryBytes : Nat := 33
+/-- `wal-trunc-len`, `lib/acr_raft_store.aln:301`: exact WAL-TRUNCATE body bytes. -/
+def walTruncLen : Nat := 9
+/-- `wal-u60-hi-lim`, `lib/acr_raft_store.aln:302`: high u32 bound (`2^28` => `< 2^60`). -/
+def walU60HiLim : Nat := 268435456
 
 theorem walInitCrc_is_magic : walInitCrc = dec32 magicRwl2 0 := by decide
 
@@ -274,14 +307,16 @@ inductive Rec where
   | trunc (keep : Nat)
   deriving DecidableEq, Repr
 
-/-- Body codec and checksum: `enc` is `encode-wal-meta` / `-append` / `-truncate` without the frame,
-`dec` is `valid-wal-body-p` with the decoder of `apply-wal-body`, `plaus` is the body-dependent part
-of `frame-header-plausible-p` (type byte and type-specific counts), `crc` is `bytes-crc32c`. -/
+/-- Body codec and checksum: `enc` is `encode-wal-meta` / `-append` / `-truncate` body,
+`dec` is the body check of `wal-body-end` / `apply-wal-meta` / `dec-wal-entry`, `plaus` is the
+body-dependent part of `frame-header-plausible-p`, `crc` is `bytes-crc32c`, and `bodyEnd` is
+`wal-body-end` (returning the exact end offset of a complete valid body starting at `b0`). -/
 structure Fmt where
-  enc : Rec → Bytes
-  dec : Bytes → Option Rec
-  plaus : Bytes → Bool
-  crc : Bytes → Nat
+  enc : Rec -> Bytes
+  dec : Bytes -> Option Rec
+  plaus : Bytes -> Bool
+  crc : Bytes -> Nat
+  bodyEnd : Bytes -> Nat -> Nat -> Option Nat
 
 /-- The laws every theorem assumes of the codec: decoding inverts encoding, a real record passes
 the plausibility pre-filter, and the checksum is a 32-bit word. -/
@@ -293,7 +328,7 @@ structure Fmt.Lawful (F : Fmt) : Prop where
 /-- A record body the writer can frame: non-empty and at most 32 MiB. -/
 def Fmt.Small (F : Fmt) (r : Rec) : Prop := 1 ≤ (F.enc r).length ∧ (F.enc r).length ≤ maxRec
 
-/-- `wal-body-crc`, `lib/acr_raft_store.aln:254`: CRC32C over `"RWLF" ++ prev ++ len ++ body`. -/
+/-- `wal-body-crc-slice`, `lib/acr_raft_store.aln:305`: CRC32C of `"RWLF"++prev++len++body`. -/
 def chainCrc (F : Fmt) (prev : Nat) (lenBytes body : Bytes) : Nat :=
   F.crc (tagRwlf ++ u32be prev ++ lenBytes ++ body)
 
@@ -301,76 +336,107 @@ def chainCrc (F : Fmt) (prev : Nat) (lenBytes body : Bytes) : Nat :=
 def frameCrc (F : Fmt) (prev : Nat) (r : Rec) : Nat :=
   chainCrc F prev (u32be (F.enc r).length) (F.enc r)
 
-/-- `frame-wal-rec`, `lib/acr_raft_store.aln:259`: `[u32 len][u32 chained-crc][body]`. -/
+/-- `frame-wal-rec`, `lib/acr_raft_store.aln:311`: `[u32 len][u32 chained-crc][body]`. -/
 def frameBytes (F : Fmt) (prev : Nat) (r : Rec) : Bytes :=
   u32be (F.enc r).length ++ u32be (frameCrc F prev r) ++ F.enc r
 
 /-- A chain of frames written by `append-chained-frame`, each chained from the previous CRC. -/
-def chainBytes (F : Fmt) : Nat → List Rec → Bytes
+def chainBytes (F : Fmt) : Nat -> List Rec -> Bytes
   | _, [] => []
   | prev, r :: rs => frameBytes F prev r ++ chainBytes F (frameCrc F prev r) rs
 
 /-- The chain CRC after a list of frames (the `crcs` entry of `StoreHandles`). -/
-def chainEnd (F : Fmt) : Nat → List Rec → Nat
+def chainEnd (F : Fmt) : Nat -> List Rec -> Nat
   | prev, [] => prev
   | prev, r :: rs => chainEnd F (frameCrc F prev r) rs
 
-/-- `ReplayAcc`, `lib/acr_raft_store.aln:412`. -/
+/-- `ReplayAcc`, `lib/acr_raft_store.aln:442`. -/
 structure ReplayAcc where
   term : Nat
   vf : Option Nat
   voters : List Nat
-  log : Nat → Option Entry
+  log : Nat -> Option Entry
   hi : Nat
 
-/-- `drop-after-loop`: delete indices in `[lo, hi]`. -/
-def dropRange (L : Nat → Option Entry) (lo hi : Nat) : Nat → Option Entry :=
-  fun j => if lo ≤ j ∧ j ≤ hi then none else L j
+/-- `drop-after-dense` / `drop-after`, `lib/acr_raft_store.aln:455-461`: delete `[lo, hi]`. -/
+def dropRange (L : Nat -> Option Entry) (lo hi : Nat) : Nat -> Option Entry :=
+  fun j => if lo <= j /\ j <= hi then none else L j
 
-/-- `put-entries-loop` (map part). -/
-def putAll (L : Nat → Option Entry) : List Entry → Nat → Option Entry
+/-- Entry map update of `replay-mlog-batch` / `replay-wal-loop` (`:631-644`). -/
+def putAll (L : Nat -> Option Entry) : List Entry -> Nat -> Option Entry
   | [] => L
   | e :: es => putAll (upd L e.index (some e)) es
 
-/-- `put-entries-loop` (max-index part). -/
-def maxIdx (h : Nat) : List Entry → Nat
+/-- Max-index update of `replay-mlog-batch` / `replay-wal-loop` (`:631-644`). -/
+def maxIdx (h : Nat) : List Entry -> Nat
   | [] => h
   | e :: es => maxIdx (max h e.index) es
 
-/-- `apply-wal-body`, `lib/acr_raft_store.aln:434`, on a decoded record. -/
-def applyRec (acc : ReplayAcc) : Rec → ReplayAcc
+/-- `apply-wal-meta` (`:472`) + `replay-wal-loop` (`:644`) record application. -/
+def applyRec (acc : ReplayAcc) : Rec -> ReplayAcc
   | .hard t v vs => { acc with term := t, vf := v, voters := vs }
   | .app es => { acc with log := putAll acc.log es, hi := maxIdx acc.hi es }
   | .trunc k => { acc with log := dropRange acc.log (k + 1) acc.hi, hi := min k acc.hi }
 
-/-- Scan status: `'found`, `'miss` (also the `'none` of `has-valid-frame-after`), `'budget-exhausted`. -/
+/-- Scan status: `'found`, `'miss` (`'none` of the tail scans), `'budget-exhausted`. -/
 inductive Scan where
   | found
   | miss
   | exhausted
   deriving DecidableEq, Repr
 
-/-- `frame-header-plausible-p`, `lib/acr_raft_store.aln:459`. -/
+/-- `frame-header-plausible-p`, `lib/acr_raft_store.aln:510`. -/
 def plausible (F : Fmt) (d : Bytes) (pos n : Nat) : Bool :=
-  decide (pos + 9 ≤ n) && decide (rd d pos ≤ 2) && decide (1 ≤ dec32 d pos) &&
-    decide (dec32 d pos ≤ maxRec) && decide (pos + 8 + dec32 d pos ≤ n) &&
-    F.plaus (slice d (pos + 8) (pos + 8 + dec32 d pos))
+  decide (pos + 9 <= n) && decide (rd d pos <= 2) && decide (1 <= dec32 d pos) &&
+    decide (dec32 d pos <= maxRec) && decide (pos + walHdrBytes + dec32 d pos <= n) &&
+    F.plaus (slice d (pos + walHdrBytes) (pos + walHdrBytes + dec32 d pos))
 
-/-- `valid-frame-chain-p`, `lib/acr_raft_store.aln:501`, with fuel (exhausted fuel fails closed). -/
-def chainScan (F : Fmt) (d : Bytes) (n : Nat) : Nat → Nat → Nat → Nat → Nat → Scan × Nat
+/-- `probe-valid-frame`, `lib/acr_raft_store.aln:533`: probe one chained-CRC frame at `pos`. -/
+def probeFrame (F : Fmt) (d : Bytes) (n pos prev budget : Nat) : Prod Scan Nat :=
+  if plausible F d pos n = false then (.miss, budget)
+  else if budget < dec32 d pos then (.exhausted, 0)
+  else if chainCrc F prev (slice d pos (pos + 4))
+        (slice d (pos + 8) (pos + 8 + dec32 d pos)) = dec32 d (pos + 4) /\
+      (F.dec (slice d (pos + 8) (pos + 8 + dec32 d pos))).isSome = true then
+    (.found, budget - dec32 d pos)
+  else (.miss, budget - dec32 d pos)
+
+/-- `valid-frame-chain-p`, `lib/acr_raft_store.aln:545`, with fuel (exhausted fuel fails). -/
+def chainScan (F : Fmt) (d : Bytes) (n : Nat) :
+    Nat -> Nat -> Nat -> Nat -> Nat -> Prod Scan Nat
   | 0, _, _, _, _ => (.exhausted, 0)
   | fuel + 1, pos, prev, frames, budget =>
     if pos = n then (if 0 < frames then .found else .miss, budget)
     else if plausible F d pos n = false then (.miss, budget)
     else if budget < dec32 d pos then (.exhausted, 0)
-    else if chainCrc F prev (slice d pos (pos + 4)) (slice d (pos + 8) (pos + 8 + dec32 d pos)) =
-          dec32 d (pos + 4) ∧ (F.dec (slice d (pos + 8) (pos + 8 + dec32 d pos))).isSome = true then
+    else if chainCrc F prev (slice d pos (pos + 4))
+          (slice d (pos + 8) (pos + 8 + dec32 d pos)) =
+          dec32 d (pos + 4) /\
+          (F.dec (slice d (pos + 8) (pos + 8 + dec32 d pos))).isSome = true then
       chainScan F d n fuel (pos + 8 + dec32 d pos) (dec32 d (pos + 4)) (frames + 1)
         (budget - dec32 d pos)
     else (.miss, budget - dec32 d pos)
 
-/-- `has-valid-frame-after-loop`, `lib/acr_raft_store.aln:521`. -/
-def scanLoop (F : Fmt) (d : Bytes) (n : Nat) : Nat → Nat → Nat → Nat → Scan
+/-- `has-reconstructed-frame-after`, `lib/acr_raft_store.aln:553`: reconstruct chained CRCs
+across header-corrupted intact bodies from `pos` within `budget` (`seen` marks 2nd+ body). -/
+def reconScan (F : Fmt) (d : Bytes) (n : Nat) : Nat -> Nat -> Nat -> Nat -> Bool -> Scan
+  | 0, _, _, _, _ => .exhausted
+  | fuel + 1, pos, prev, budget, seen =>
+    match F.bodyEnd d (pos + walHdrBytes) n with
+    | none => .miss
+    | some b1 =>
+      if b1 <= pos + walHdrBytes \/ n < b1 then .miss
+      else if b1 = n then (if seen then .found else .miss)
+      else
+        let crc1 :=
+          chainCrc F prev (u32be (b1 - (pos + walHdrBytes))) (slice d (pos + walHdrBytes) b1)
+        match probeFrame F d n b1 crc1 budget with
+        | (.found, _) => .found
+        | (.exhausted, _) => .exhausted
+        | (.miss, rem) => reconScan F d n fuel b1 crc1 rem true
+
+/-- `has-valid-frame-after-loop` (seeded), `lib/acr_raft_store.aln:566`. -/
+def scanLoop (F : Fmt) (d : Bytes) (n : Nat) : Nat -> Nat -> Nat -> Nat -> Scan
   | 0, pos, _, _ => if n < pos + 9 then .miss else .exhausted
   | s + 1, pos, prev, cb =>
     if n < pos + 9 then .miss
@@ -381,9 +447,69 @@ def scanLoop (F : Fmt) (d : Bytes) (n : Nat) : Nat → Nat → Nat → Nat → S
       | (.exhausted, _) => .exhausted
       | (.miss, cb') => scanLoop F d n s (pos + 1) prev cb'
 
-/-- `has-valid-frame-after`, `lib/acr_raft_store.aln:537`: `n` steps, `n + 32 MiB` CRC budget. -/
+/-- Seeded call to `has-valid-frame-after-loop` (`n` steps, `n + 32 MiB` CRC budget). -/
 def hasValidAfter (F : Fmt) (d : Bytes) (n pos prev : Nat) : Scan :=
-  scanLoop F d n n pos prev (n + maxRec)
+  scanLoop F d n n pos prev (n + scanBudgetExtra)
+
+/-- Pure combiner for one candidate probe in seedless mode (keeps proofs O(1)). -/
+def seedlessCombine (pv : Prod Scan Nat) (ok : Bool) : Prod Scan Nat :=
+  match pv with
+  | (.exhausted, _) => (.exhausted, 0)
+  | (.found, rem) => if ok = true then (.found, rem) else (.miss, rem)
+  | (.miss, rem) => (.miss, rem)
+
+/-- One candidate probe in seedless mode of `has-valid-frame-after-loop` (`prev-crc < 0`). -/
+def seedlessStep (F : Fmt) (d : Bytes) (n pos cb : Nat) : Prod Scan Nat :=
+  seedlessCombine
+    (probeFrame F d n (pos + walHdrBytes + dec32 d pos) (dec32 d (pos + 4)) cb)
+    (F.dec (slice d (pos + walHdrBytes) (pos + walHdrBytes + dec32 d pos))).isSome
+
+/-- Bounded forward loop parameterized by one candidate step (O(1) equation lemmas). -/
+def scanWith (F : Fmt) (d : Bytes) (n : Nat) (step : Nat -> Nat -> Prod Scan Nat) :
+    Nat -> Nat -> Nat -> Scan
+  | 0, pos, _ => if n < pos + 9 then .miss else .exhausted
+  | s + 1, pos, cb =>
+    if n < pos + 9 then .miss
+    else if cb = 0 then .exhausted
+    else if plausible F d pos n = false then scanWith F d n step s (pos + 1) cb
+    else match step pos cb with
+      | (.found, _) => .found
+      | (.exhausted, _) => .exhausted
+      | (.miss, rem) => scanWith F d n step s (pos + 1) rem
+
+/-- `has-valid-frame-after-loop` (seedless `prev-crc < 0`), `lib/acr_raft_store.aln:574`:
+each plausible frame's own stored CRC seeds a `probe-valid-frame` check at its end offset. -/
+def seedlessLoop (F : Fmt) (d : Bytes) (n steps pos cb : Nat) : Scan :=
+  scanWith F d n (seedlessStep F d n) steps pos cb
+
+/-- `torn-header-p`, `lib/acr_raft_store.aln:483`: true iff `d[off..n)` starts with a
+writer-plausible WAL frame header (complete or torn). -/
+def tornHeader (d : Bytes) (off n : Nat) : Bool :=
+  let b0 := off + walHdrBytes
+  if n < b0 then false
+  else
+    let rlen := dec32 d off
+    if rlen < 1 || maxRec < rlen then false
+    else if n <= b0 then true
+    else
+      let ty := rd d b0
+      if ty = 3 then decide (rlen = walTruncLen)
+      else if ty = 1 then
+        decide (rlen <= walMetaMinLen + walMaxVoters * 8) &&
+          (decide (n <= b0 + 9) || decide (rd d (b0 + 9) <= 1)) &&
+          (if b0 + walMetaMinLen <= n then
+            decide (rlen = walMetaMinLen + dec32 d (b0 + 18) * 8)
+           else decide (walMetaMinLen <= rlen))
+      else if ty = 2 then
+        if b0 + 5 <= n then
+          if dec32 d (b0 + 1) = 0 then decide (rlen = 5)
+          else decide (5 + dec32 d (b0 + 1) * walMinEntryBytes <= rlen)
+        else decide (5 <= rlen)
+      else false
+
+/-- Non-torn header guard of `classify-tail-scan` (`lib/acr_raft_store.aln:605`):
+true iff `d[off..n)` fails `torn-header-p` and triggers seedless rescan. -/
+def nonTornHdr (d : Bytes) (off n : Nat) : Bool := !(tornHeader d off n)
 
 /-- Replay errors (the `Err` strings of `replay-wal-loop` and `recover-wal-stage`). -/
 inductive WalErr where
@@ -405,23 +531,43 @@ def Outcome.isErr : Outcome → Bool
   | .ok .. => false
   | .err _ => true
 
-/-- `classify-tail-scan`, `lib/acr_raft_store.aln:541`. -/
-def classify (F : Fmt) (d : Bytes) (n off rcrc prev : Nat) (acc : ReplayAcc) (e : WalErr) : Outcome :=
-  match hasValidAfter F d n (off + 1) rcrc with
+/-- Pure status combiner for `classify-tail-scan` (keeps all case proofs O(1)). -/
+def classifyCombine (r s1 s2 : Scan) (nt : Bool) (acc : ReplayAcc)
+    (off prev : Nat) (e : WalErr) : Outcome :=
+  match r with
   | .found => .err e
   | .exhausted => .err .scanBudget
-  | .miss => .ok acc off true prev
+  | .miss =>
+    match s1 with
+    | .found => .err e
+    | .exhausted => .err .scanBudget
+    | .miss =>
+      if nt then
+        match s2 with
+        | .found => .err e
+        | .exhausted => .err .scanBudget
+        | .miss => .ok acc off true prev
+      else .ok acc off true prev
 
-/-- `replay-wal-loop`, `lib/acr_raft_store.aln:551`, with fuel. -/
-def replay (F : Fmt) (d : Bytes) (n : Nat) : Nat → Nat → Nat → ReplayAcc → Outcome
+/-- `classify-tail-scan`, `lib/acr_raft_store.aln:598`. -/
+def classify (F : Fmt) (d : Bytes) (n off rcrc prev : Nat) (acc : ReplayAcc)
+    (e : WalErr) : Outcome :=
+  classifyCombine
+    (reconScan F d n (n + 1) off prev (n + scanBudgetExtra) false)
+    (hasValidAfter F d n (off + 1) rcrc)
+    (seedlessLoop F d n n (off + walHdrBytes) (n + scanBudgetExtra))
+    (nonTornHdr d off n) acc off prev e
+
+/-- `replay-wal-loop`, `lib/acr_raft_store.aln:644`, with fuel. -/
+def replay (F : Fmt) (d : Bytes) (n : Nat) : Nat -> Nat -> Nat -> ReplayAcc -> Outcome
   | 0, _, _, _ => .err .fuel
   | f + 1, off, prev, acc =>
     if off = n then .ok acc off false prev
     else if n < off + 8 then .ok acc off true prev
-    else if dec32 d off = 0 ∨ maxRec < dec32 d off ∨ n < off + 8 + dec32 d off then
+    else if dec32 d off = 0 \/ maxRec < dec32 d off \/ n < off + 8 + dec32 d off then
       classify F d n off (dec32 d (off + 4)) prev acc (.badLen off)
-    else if chainCrc F prev (slice d off (off + 4)) (slice d (off + 8) (off + 8 + dec32 d off)) ≠
-        dec32 d (off + 4) then
+    else if Not (chainCrc F prev (slice d off (off + 4))
+        (slice d (off + 8) (off + 8 + dec32 d off)) = dec32 d (off + 4)) then
       (if off + 8 + dec32 d off = n then
         classify F d n off (dec32 d (off + 4)) prev acc (.badCrc off)
       else .err (.badCrc off))
@@ -432,7 +578,7 @@ def replay (F : Fmt) (d : Bytes) (n : Nat) : Nat → Nat → Nat → ReplayAcc �
         else .err (.badBody off)
       | some r => replay F d n f (off + 8 + dec32 d off) (dec32 d (off + 4)) (applyRec acc r)
 
-/-- `recover-wal-stage`, `lib/acr_raft_store.aln:665`, on the bytes of `wal.bin`. -/
+/-- `recover-wal-stage`, `lib/acr_raft_store.aln:825`, on the bytes of `wal.bin`. -/
 def recoverWal (F : Fmt) (d : Bytes) (acc0 : ReplayAcc) : Outcome :=
   if d.length = 0 then .ok acc0 0 false walInitCrc
   else if d.length < 8 then .ok acc0 0 true walInitCrc
@@ -649,8 +795,8 @@ theorem plausible_frame (F : Fmt) (hF : F.Lawful) (r : Rec) (hs : F.Small r) (pr
   have hlen : d.length = pre.length + 8 + (F.enc r).length + post.length := by
     rw [hd]; simp [frameBytes_length]; omega
   have hs1 := hs.1; have hs2 := hs.2; simp only [maxRec] at hs2
-  simp only [plausible, h0, h1, h4, hF.plaus_enc, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq,
-    maxRec] <;> omega
+  simp only [plausible, walHdrBytes, h0, h1, h4, hF.plaus_enc, Bool.and_true, Bool.and_eq_true,
+    decide_eq_true_eq, maxRec] <;> omega
 
 /-- A genuine chain that runs to end of file is never reported `'miss` by `valid-frame-chain-p`. -/
 theorem chainScan_genuine (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r ∈ rs, F.Small r) :
@@ -767,24 +913,37 @@ theorem scanLoop_short (F : Fmt) (d : Bytes) (n steps pos prev cb : Nat) (h : n 
 
 /-- `classify-tail-scan` either truncates back to the frame start with the prefix state, or fails
 closed; it never yields any other state. -/
-theorem classify_cases (F : Fmt) (d : Bytes) (n off rcrc prev : Nat) (acc : ReplayAcc) (e : WalErr) :
-    classify F d n off rcrc prev acc e = .ok acc off true prev ∨
+theorem classify_cases (F : Fmt) (d : Bytes) (n off rcrc prev : Nat) (acc : ReplayAcc)
+    (e : WalErr) :
+    classify F d n off rcrc prev acc e = .ok acc off true prev \/
       (classify F d n off rcrc prev acc e).isErr = true := by
-  unfold Outcome.isErr classify hasValidAfter; split <;> simp_all
+  have hcomb : forall (r s1 s2 : Scan) (nt : Bool),
+      classifyCombine r s1 s2 nt acc off prev e = .ok acc off true prev \/
+        (classifyCombine r s1 s2 nt acc off prev e).isErr = true := by
+    intro r s1 s2 nt
+    cases r <;> cases s1 <;> cases nt <;> cases s2 <;> simp [classifyCombine, Outcome.isErr]
+  exact hcomb _ _ _ _
 
 /-- `classify-tail-scan` fails closed whenever a genuine chained suffix follows the bad frame. -/
 theorem classify_err_of_genuine (F : Fmt) (hF : F.Lawful) (d : Bytes) (off rcrc prev p : Nat)
-    (acc : ReplayAcc) (e : WalErr) (hg : GenuineAt F d p rcrc) (hp : off + 1 ≤ p) :
+    (acc : ReplayAcc) (e : WalErr) (hg : GenuineAt F d p rcrc) (hp : off + 1 <= p) :
     (classify F d d.length off rcrc prev acc e).isErr = true := by
-  have hpl : p ≤ d.length := by
-    obtain ⟨pre, rs, hpre, -, -, hd⟩ := hg
-    rw [hd, ← hpre]; simp
-  have := scanLoop_not_miss F hF d p rcrc hg d.length (off + 1) (d.length + maxRec) hp (by omega)
-  unfold classify hasValidAfter
-  cases h : scanLoop F d d.length d.length (off + 1) rcrc (d.length + maxRec) with
-  | found => simp [Outcome.isErr]
-  | exhausted => simp [Outcome.isErr]
-  | miss => exact absurd h this
+  have hpl : p <= d.length := by
+    cases hg with
+    | intro pre h1 =>
+      cases h1 with
+      | intro rs h2 =>
+        have hpre := h2.1
+        have hd := h2.2.2.2
+        rw [hd, <- hpre]; simp
+  have hnm := scanLoop_not_miss F hF d p rcrc hg d.length (off + 1)
+    (d.length + scanBudgetExtra) hp (by omega)
+  have hcomb : forall (r s1 s2 : Scan) (nt : Bool), Not (s1 = .miss) ->
+      (classifyCombine r s1 s2 nt acc off prev e).isErr = true := by
+    intro r s1 s2 nt hs1
+    cases r <;> try rfl
+    cases s1 <;> first | rfl | exact absurd rfl hs1
+  exact hcomb _ _ _ _ hnm
 
 /-- Every recovery of `header ++ chain ++ T` reaches offset `8 + |chain|` with the chain applied. -/
 theorem recoverWal_reach (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r ∈ rs, F.Small r)
@@ -913,8 +1072,38 @@ theorem torn_tail_short_exact (F : Fmt) (hF : F.Lawful) (rs : List Rec)
         8 + (chainBytes F walInitCrc rs).length + t := by
       simp only [List.length_append, List.length_take]
       rw [List.length_append] at hpre; omega
+    generalize hd : walHeader ++ chainBytes F walInitCrc rs ++
+        (frameBytes F (chainEnd F walInitCrc rs) r).take t = d at hdl |-
+    generalize hoff : 8 + (chainBytes F walInitCrc rs).length = off at hdl |-
+    have hrec : reconScan F d d.length (d.length + 1) off
+        (chainEnd F walInitCrc rs) (d.length + scanBudgetExtra) false = .miss := by
+      rw [reconScan.eq_2]
+      cases F.bodyEnd d (off + walHdrBytes) d.length with
+      | none => rfl
+      | some b1 =>
+        dsimp only
+        by_cases h1 : b1 <= off + walHdrBytes \/ d.length < b1
+        . simp only [h1, reduceIte]
+        . have hb1 : b1 = d.length := by simp [walHdrBytes] at h1; omega
+          simp only [h1, reduceIte]; rw [hb1]; simp only [reduceIte, Bool.false_eq_true]
+    have hsl : forall (n steps pos cb : Nat), n < pos + 9 ->
+        seedlessLoop F d n steps pos cb = .miss := by
+      intro n steps pos cb hlt
+      unfold seedlessLoop
+      cases steps with
+      | zero => rw [scanWith.eq_1]; simp only [hlt, reduceIte]
+      | succ s => rw [scanWith.eq_2]; simp only [hlt, reduceIte]
     unfold classify hasValidAfter
-    rw [scanLoop_short F _ _ _ _ _ _ (by omega)]
+    rw [hrec, scanLoop_short F d d.length d.length (off + 1) _ (d.length + scanBudgetExtra)
+        (by omega),
+      hsl d.length d.length (off + walHdrBytes) (d.length + scanBudgetExtra)
+        (by simp [walHdrBytes]; omega)]
+    have hcomb : forall (nt : Bool),
+        classifyCombine .miss .miss .miss nt (rs.foldl applyRec acc0) off
+          (chainEnd F walInitCrc rs) (.badLen off) =
+        .ok (rs.foldl applyRec acc0) off true (chainEnd F walInitCrc rs) := by
+      intro nt; cases nt <;> rfl
+    exact hcomb _
 end Rwl2WalRecovery
 
 namespace Rwl2WalRecovery
@@ -943,17 +1132,30 @@ def Detected (F : Fmt) (d : Bytes) (off prev : Nat) : Prop :=
       dec32 d (off + 4) ∨
     F.dec (slice d (off + 8) (off + 8 + dec32 d off)) = none
 
-/-- **Mid-WAL corruption fails closed.** Replace one interior frame (any record `0 <= i < k` that
-is followed by at least one more genuine frame) by bytes `X` that keep either the stored CRC word
-or a consistent length word, and that the checksum detects. Recovery returns `Err`: it never
-truncates the committed suffix away and never applies a corrupted record. When only the length
-word survives, the replay rejects directly (`rec-end < n`); when only the CRC word survives, the
-torn-tail scan finds the genuine suffix chained from that CRC. -/
+/-- **Mid-WAL corruption fails closed.** Replace one interior frame (any record `0 <= i < k`
+followed by at least one genuine frame) by detected bytes `X` (`8 <= X.length`) in any of four
+regimes: (1) intact CRC word (caught by seeded `has-valid-frame-after-loop`), (2) intact
+consistent length word (rejected directly on `b1 < n`), (3) both header words destroyed with
+intact self-delimiting body (`has-reconstructed-frame-after`), or (4) 9+ B / `0x01`-fill /
+sector / page overwrite failing `torn-header-p` (`nonTornHdr = true`) followed by at least two
+genuine frames (caught by seedless `has-valid-frame-after-loop`). -/
 theorem mid_wal_corruption_fail_closed (F : Fmt) (hF : F.Lawful) (rs1 rs2 : List Rec)
-    (hs1 : ∀ r ∈ rs1, F.Small r) (hs2 : ∀ r ∈ rs2, F.Small r) (hne : rs2 ≠ []) (X : Bytes)
-    (c : Nat) (acc0 : ReplayAcc) (hX : 8 ≤ X.length)
-    (hfield : (X.drop 4).take 4 = u32be c ∨
-      (dec32 X 0 + 8 = X.length ∧ 1 ≤ dec32 X 0 ∧ dec32 X 0 ≤ maxRec))
+    (hs1 : forall r, List.Mem r rs1 -> F.Small r)
+    (hs2 : forall r, List.Mem r rs2 -> F.Small r) (hne : Not (rs2 = [])) (X : Bytes)
+    (c : Nat) (acc0 : ReplayAcc) (hX : 8 <= X.length)
+    (hfield : (X.drop 4).take 4 = u32be c \/
+      (dec32 X 0 + 8 = X.length /\ 1 <= dec32 X 0 /\ dec32 X 0 <= maxRec) \/
+      (exists r : Rec, F.Small r /\ X.length = 8 + (F.enc r).length /\
+        slice X 8 X.length = F.enc r /\ c = frameCrc F (chainEnd F walInitCrc rs1) r /\
+        F.bodyEnd (walHeader ++ chainBytes F walInitCrc rs1 ++ (X ++ chainBytes F c rs2))
+          (8 + (chainBytes F walInitCrc rs1).length + walHdrBytes)
+          (walHeader ++ chainBytes F walInitCrc rs1 ++ (X ++ chainBytes F c rs2)).length =
+          some (8 + (chainBytes F walInitCrc rs1).length + X.length)) \/
+      (nonTornHdr (walHeader ++ chainBytes F walInitCrc rs1 ++ (X ++ chainBytes F c rs2))
+        (8 + (chainBytes F walInitCrc rs1).length)
+        (walHeader ++ chainBytes F walInitCrc rs1 ++
+          (X ++ chainBytes F c rs2)).length = true /\
+        2 <= rs2.length))
     (hc : c < 4294967296)
     (hdet : Detected F (walHeader ++ chainBytes F walInitCrc rs1 ++ (X ++ chainBytes F c rs2))
       (8 + (chainBytes F walInitCrc rs1).length) (chainEnd F walInitCrc rs1)) :
@@ -966,64 +1168,359 @@ theorem mid_wal_corruption_fail_closed (F : Fmt) (hF : F.Lawful) (rs1 rs2 : List
       8 + (chainBytes F walInitCrc rs1).length := by simp [walHeader, magicRwl2, u32be]; omega
   generalize hoff : 8 + (chainBytes F walInitCrc rs1).length = off at *
   have h9 := chainBytes_length_ge F rs2 hs2 c
-  have hrs2 : 1 ≤ rs2.length := by
+  have hrs2 : 1 <= rs2.length := by
     cases rs2 with
     | nil => exact absurd rfl hne
     | cons _ _ => simp
   have hdl : d.length = off + X.length + (chainBytes F c rs2).length := by
-    rw [← hD]; simp only [List.length_append]; rw [List.length_append] at hpre; omega
+    rw [<- hD]; simp only [List.length_append]; rw [List.length_append] at hpre; omega
   have hlen0 : dec32 d off = dec32 X 0 := by
-    rw [← hD, ← hpre]
-    have := dec32_append_right (walHeader ++ chainBytes F walInitCrc rs1) (X ++ chainBytes F c rs2) 0
+    rw [<- hD, <- hpre]
+    have := dec32_append_right (walHeader ++ chainBytes F walInitCrc rs1)
+      (X ++ chainBytes F c rs2) 0
     simp only [Nat.add_zero] at this; rw [this]; simp only [dec32]
-    rw [rd_append_left X (chainBytes F c rs2) 0 (by omega), rd_append_left X (chainBytes F c rs2) 1 (by omega),
-      rd_append_left X (chainBytes F c rs2) 2 (by omega), rd_append_left X (chainBytes F c rs2) 3 (by omega)]
-  have hcrcw : (X.drop 4).take 4 = u32be c → dec32 d (off + 4) = c := by
+    rw [rd_append_left X (chainBytes F c rs2) 0 (by omega),
+      rd_append_left X (chainBytes F c rs2) 1 (by omega),
+      rd_append_left X (chainBytes F c rs2) 2 (by omega),
+      rd_append_left X (chainBytes F c rs2) 3 (by omega)]
+  have hcrcw : (X.drop 4).take 4 = u32be c -> dec32 d (off + 4) = c := by
     intro hw; apply dec32_of_window _ _ _ _ hc
-    rw [← hD, ← hpre, drop_len_add, List.drop_append_of_le_length (by omega),
+    rw [<- hD, <- hpre, drop_len_add, List.drop_append_of_le_length (by omega),
       List.take_append_of_le_length (by simp; omega)]
     exact hw
   have hgen : GenuineAt F d (off + X.length) c :=
-    ⟨walHeader ++ chainBytes F walInitCrc rs1 ++ X, rs2, by simp only [List.length_append]; rw [List.length_append] at hpre; omega, hne, hs2,
-      by rw [← hD]; simp [List.append_assoc]⟩
-  have herr : ∀ prev acc e, (X.drop 4).take 4 = u32be c →
+    Exists.intro (walHeader ++ chainBytes F walInitCrc rs1 ++ X)
+      (Exists.intro rs2
+        (And.intro (by simp only [List.length_append]; rw [List.length_append] at hpre; omega)
+          (And.intro hne
+            (And.intro hs2 (by rw [<- hD]; simp [List.append_assoc])))))
+  have hprobe_gen : forall (pre : Bytes) (r : Rec) (post : Bytes) (pr cb : Nat),
+      F.Small r -> d = pre ++ (frameBytes F pr r ++ post) ->
+      (probeFrame F d d.length pre.length pr cb).1 = .found \/
+      (probeFrame F d d.length pre.length pr cb).1 = .exhausted := by
+    intro pre r post pr cb hr hdp
+    have hff := frame_fields F hF r hr pre post pr
+    have h1 := hff.1; have h2 := hff.2.1; have h3 := hff.2.2.1; have h4 := hff.2.2.2
+    rw [<- hdp] at h1 h2 h3 h4
+    have hp := plausible_frame F hF r hr pre post pr d hdp
+    unfold probeFrame
+    simp only [hp, Bool.true_eq_false, reduceIte, h1, h2, h3, h4,
+      hF.dec_enc, Option.isSome_some]
+    by_cases hcb : cb < (F.enc r).length
+    . right; simp [hcb]
+    . have hcc : chainCrc F pr (u32be (F.enc r).length) (F.enc r) = frameCrc F pr r := rfl
+      left; simp only [hcb, reduceIte, hcc, and_self]
+  have herr_recon : forall acc e,
+      (exists r : Rec, F.Small r /\ X.length = 8 + (F.enc r).length /\
+        slice X 8 X.length = F.enc r /\ c = frameCrc F (chainEnd F walInitCrc rs1) r /\
+        F.bodyEnd d (off + walHdrBytes) d.length = some (off + X.length)) ->
+      (classify F d d.length off (dec32 d (off + 4))
+        (chainEnd F walInitCrc rs1) acc e).isErr = true := by
+    intro acc e hex
+    cases hex with
+    | intro r hrest =>
+      have hr := hrest.1; have hXl := hrest.2.1; have hXs := hrest.2.2.1
+      have hcr := hrest.2.2.2.1; have hbe := hrest.2.2.2.2
+      have hsl : slice d (off + walHdrBytes) (off + X.length) = F.enc r := by
+        rw [<- hD, <- hpre, slice_append_right]
+        have : slice (X ++ chainBytes F c rs2) walHdrBytes X.length = slice X 8 X.length := by
+          simp only [slice, walHdrBytes]
+          rw [List.drop_append_of_le_length (by omega),
+            List.take_append_of_le_length (by simp)]
+        rw [this, hXs]
+      have hlen_sub : off + X.length - (off + walHdrBytes) = (F.enc r).length := by
+        simp [walHdrBytes]; omega
+      have hrc_eq : reconScan F d d.length (d.length + 1) off (chainEnd F walInitCrc rs1)
+          (d.length + scanBudgetExtra) false = .found \/
+          reconScan F d d.length (d.length + 1) off (chainEnd F walInitCrc rs1)
+            (d.length + scanBudgetExtra) false = .exhausted := by
+        rw [reconScan.eq_2, hbe]
+        dsimp only
+        have h1 : Not (off + X.length <= off + walHdrBytes \/ d.length < off + X.length) := by
+          have := hr.1; simp [walHdrBytes]; omega
+        have h2 : Not (off + X.length = d.length) := by omega
+        simp only [h1, h2, reduceIte, hlen_sub, hsl]
+        have hcc : chainCrc F (chainEnd F walInitCrc rs1)
+            (u32be (F.enc r).length) (F.enc r) = c := by
+          rw [hcr]; rfl
+        rw [hcc]
+        cases rs2 with
+        | nil => exact absurd rfl hne
+        | cons r2 rs2' =>
+          have hr2 := hs2 r2 (List.mem_cons_self ..)
+          have hpre2 : (walHeader ++ chainBytes F walInitCrc rs1 ++ X).length =
+              off + X.length := by
+            simp only [List.length_append]; rw [List.length_append] at hpre; omega
+          have hd2 : d = (walHeader ++ chainBytes F walInitCrc rs1 ++ X) ++
+              (frameBytes F c r2 ++ chainBytes F (frameCrc F c r2) rs2') := by
+            rw [<- hD]; simp [chainBytes, List.append_assoc]
+          have hpf := hprobe_gen (walHeader ++ chainBytes F walInitCrc rs1 ++ X) r2
+            (chainBytes F (frameCrc F c r2) rs2') c (d.length + scanBudgetExtra) hr2 hd2
+          rw [hpre2] at hpf
+          have hmatchp : forall (pv : Prod Scan Nat) (k : Nat -> Scan),
+              (pv.1 = Scan.found \/ pv.1 = Scan.exhausted) ->
+              (match pv with
+               | (Scan.found, _) => Scan.found
+               | (Scan.exhausted, _) => Scan.exhausted
+               | (Scan.miss, rem) => k rem) = Scan.found \/
+              (match pv with
+               | (Scan.found, _) => Scan.found
+               | (Scan.exhausted, _) => Scan.exhausted
+               | (Scan.miss, rem) => k rem) = Scan.exhausted := by
+            intro pv k hst
+            cases pv with
+            | mk st rem =>
+              rcases hst with hs | hs <;> (dsimp only at hs; rw [hs]; simp)
+          exact hmatchp _ _ hpf
+      unfold classify
+      rcases hrc_eq with hrc | hrc <;> (rw [hrc]; rfl)
+  have herr_seedless : forall acc e,
+      (nonTornHdr d off d.length = true /\ 2 <= rs2.length) ->
+      (classify F d d.length off (dec32 d (off + 4))
+        (chainEnd F walInitCrc rs1) acc e).isErr = true := by
+    intro acc e hpair
+    have hnt := hpair.1; have hrs2ge2 := hpair.2
+    cases rs2 with
+    | nil => simp at hrs2ge2
+    | cons ra rest =>
+      cases rest with
+      | nil => simp at hrs2ge2
+      | cons rb rs2' =>
+        have hra := hs2 ra (List.mem_cons_self ..)
+        have hrb := hs2 rb (List.mem_cons_of_mem ra (List.mem_cons_self ..))
+        let p := off + X.length
+        have hpre_p : (walHeader ++ chainBytes F walInitCrc rs1 ++ X).length = p := by
+          simp only [List.length_append, p]; rw [List.length_append] at hpre; omega
+        have hda : d = (walHeader ++ chainBytes F walInitCrc rs1 ++ X) ++
+            (frameBytes F c ra ++
+              (frameBytes F (frameCrc F c ra) rb ++
+                chainBytes F (frameCrc F (frameCrc F c ra) rb) rs2')) := by
+          rw [<- hD]; simp [chainBytes, List.append_assoc]
+        have hpl_p := plausible_frame F hF ra hra _ _ c d hda
+        rw [hpre_p] at hpl_p
+        have hffa := frame_fields F hF ra hra
+          (walHeader ++ chainBytes F walInitCrc rs1 ++ X)
+          (frameBytes F (frameCrc F c ra) rb ++
+            chainBytes F (frameCrc F (frameCrc F c ra) rb) rs2') c
+        have ha1 := hffa.1; have ha2 := hffa.2.1; have ha4 := hffa.2.2.2
+        rw [<- hda, hpre_p] at ha1 ha2 ha4
+        have hpre_b1 : (walHeader ++ chainBytes F walInitCrc rs1 ++ X ++
+            frameBytes F c ra).length = p + 8 + (F.enc ra).length := by
+          simp only [List.length_append, frameBytes_length, p]
+          rw [List.length_append] at hpre; omega
+        have hdb : d = (walHeader ++ chainBytes F walInitCrc rs1 ++ X ++ frameBytes F c ra) ++
+            (frameBytes F (frameCrc F c ra) rb ++
+              chainBytes F (frameCrc F (frameCrc F c ra) rb) rs2') := by
+          rw [hda]; simp [List.append_assoc]
+        have hp9 : p + 9 <= d.length := by
+          have := hra.1; simp [p]; omega
+        have hsl_nm : forall steps pos cb,
+            pos <= p -> p - pos < steps ->
+            Not (seedlessLoop F d d.length steps pos cb = .miss) := by
+          intro steps
+          induction steps with
+          | zero => intro pos cb _ h; omega
+          | succ s ih =>
+            intro pos cb hpos hst
+            have c1 : (d.length < pos + 9) = False := by
+              apply propext; constructor
+              . intro h; omega
+              . intro h; exact h.elim
+            unfold seedlessLoop at *
+            rw [scanWith.eq_2]; simp only [c1, reduceIte]
+            by_cases hcb : cb = 0
+            . simp only [hcb, reduceIte]; intro h; exact Scan.noConfusion h
+            . simp only [hcb, reduceIte]
+              by_cases hpl : plausible F d pos d.length = false
+              . simp only [hpl, reduceIte]
+                have hne_p : Not (pos = p) := by
+                  intro heq; rw [heq, hpl_p] at hpl; exact Bool.noConfusion hpl
+                exact ih (pos + 1) cb (by omega) (by omega)
+              . simp only [hpl, Bool.true_eq_false, reduceIte]
+                by_cases hpp : pos = p
+                . rw [hpp]
+                  have hss : (seedlessStep F d d.length p cb).1 = Scan.found \/
+                      (seedlessStep F d d.length p cb).1 = Scan.exhausted := by
+                    have hok :
+                        (F.dec (slice d (p + walHdrBytes)
+                          (p + walHdrBytes + dec32 d p))).isSome = true := by
+                      change (F.dec (slice d (p + 8) (p + 8 + dec32 d p))).isSome = true
+                      rw [ha1, ha4, hF.dec_enc]; rfl
+                    have hpf' : (probeFrame F d d.length (p + walHdrBytes + dec32 d p)
+                        (dec32 d (p + 4)) cb).1 = Scan.found \/
+                        (probeFrame F d d.length (p + walHdrBytes + dec32 d p)
+                          (dec32 d (p + 4)) cb).1 = Scan.exhausted := by
+                      change (probeFrame F d d.length (p + 8 + dec32 d p)
+                        (dec32 d (p + 4)) cb).1 = Scan.found \/
+                        (probeFrame F d d.length (p + 8 + dec32 d p)
+                          (dec32 d (p + 4)) cb).1 = Scan.exhausted
+                      rw [ha1, ha2, <- hpre_b1]
+                      exact hprobe_gen
+                        (walHeader ++ chainBytes F walInitCrc rs1 ++ X ++ frameBytes F c ra)
+                        rb (chainBytes F (frameCrc F (frameCrc F c ra) rb) rs2')
+                        (frameCrc F c ra) cb hrb hdb
+                    have hstep : forall (pv : Prod Scan Nat) (ok : Bool),
+                        ok = true ->
+                        (pv.1 = Scan.found \/ pv.1 = Scan.exhausted) ->
+                        (seedlessCombine pv ok).1 = Scan.found \/
+                        (seedlessCombine pv ok).1 = Scan.exhausted := by
+                      intro pv ok hok' hst
+                      cases pv with
+                      | mk st rem =>
+                        subst hok'
+                        cases st with
+                        | found => left; rfl
+                        | exhausted => right; rfl
+                        | miss => rcases hst with h | h <;> exact Scan.noConfusion h
+                    exact hstep _ _ hok hpf'
+                  have hmatch : forall (ss : Prod Scan Nat) (k : Nat -> Scan),
+                      (ss.1 = Scan.found \/ ss.1 = Scan.exhausted) ->
+                      Not ((match ss with
+                            | (Scan.found, _) => Scan.found
+                            | (Scan.exhausted, _) => Scan.exhausted
+                            | (Scan.miss, rem) => k rem) = Scan.miss) := by
+                    intro ss k hst
+                    cases ss with
+                    | mk st rem =>
+                      rcases hst with hs | hs <;>
+                        (dsimp only at hs; rw [hs]; intro h; exact Scan.noConfusion h)
+                  exact hmatch _ _ hss
+                . have hmatch2 : forall (ss : Prod Scan Nat) (k : Nat -> Scan),
+                      (forall rem, Not (k rem = Scan.miss)) ->
+                      Not ((match ss with
+                            | (Scan.found, _) => Scan.found
+                            | (Scan.exhausted, _) => Scan.exhausted
+                            | (Scan.miss, rem) => k rem) = Scan.miss) := by
+                    intro ss k hk
+                    cases ss with
+                    | mk st rem =>
+                      cases st with
+                      | found => intro h; exact Scan.noConfusion h
+                      | exhausted => intro h; exact Scan.noConfusion h
+                      | miss => exact hk rem
+                  exact hmatch2 _ _ (fun rem => ih (pos + 1) rem (by omega) (by omega))
+        have hnm := hsl_nm d.length (off + walHdrBytes) (d.length + scanBudgetExtra)
+          (by show off + walHdrBytes <= off + X.length; simp [walHdrBytes]; omega)
+          (by show off + X.length - (off + walHdrBytes) < d.length; simp [walHdrBytes]; omega)
+        have hcl : forall (r s1 s2 : Scan), Not (s2 = .miss) ->
+            (classifyCombine r s1 s2 true acc off
+              (chainEnd F walInitCrc rs1) e).isErr = true := by
+          intro r s1 s2 hs2
+          cases r <;> try rfl
+          cases s1 <;> try rfl
+          cases s2 <;> first | rfl | exact absurd rfl hs2
+        unfold classify; rw [hnt]
+        exact hcl _ _ _ hnm
+  have herr_crc : forall prev acc e, (X.drop 4).take 4 = u32be c ->
       (classify F d d.length off (dec32 d (off + 4)) prev acc e).isErr = true := by
     intro prev acc e hw
     rw [hcrcw hw]
     exact classify_err_of_genuine F hF d off c prev (off + X.length) acc e hgen (by omega)
+  have herr_any : forall acc e,
+      Not (dec32 X 0 + 8 = X.length /\ 1 <= dec32 X 0 /\ dec32 X 0 <= maxRec) ->
+      (classify F d d.length off (dec32 d (off + 4))
+        (chainEnd F walInitCrc rs1) acc e).isErr = true := by
+    intro acc e hnotlen
+    rcases hfield with hw | hlen_ok | hrec_ok | hseed_ok
+    . exact herr_crc _ _ _ hw
+    . exact absurd hlen_ok hnotlen
+    . exact herr_recon acc e hrec_ok
+    . exact herr_seedless acc e hseed_ok
   simp only [replay]
   have c1 : (off = d.length) = False := by
     apply propext; constructor
-    · intro h; omega
-    · intro h; exact h.elim
+    . intro h; omega
+    . intro h; exact h.elim
   have c2 : (d.length < off + 8) = False := by
     apply propext; constructor
-    · intro h; omega
-    · intro h; exact h.elim
+    . intro h; omega
+    . intro h; exact h.elim
   simp only [c1, c2, reduceIte]; split
-  · rename_i hbad
-    rcases hfield with hw | ⟨hl1, hl2, hl3⟩
-    · exact herr _ _ _ hw
-    · exfalso; rw [hlen0] at hbad; omega
+  . rename_i hbad
+    exact herr_any _ _ (by
+      intro h; have hl1 := h.1; have hl2 := h.2.1; have hl3 := h.2.2
+      rw [hlen0] at hbad; omega)
   . rename_i hgood; rw [hlen0] at hgood; split
-    · split
-      · rename_i _ hend
-        rcases hfield with hw | ⟨hl1, hl2, hl3⟩
-        · exact herr _ _ _ hw
-        · exfalso; rw [hlen0] at hend; omega
-      · simp [Outcome.isErr]
+    . split
+      . rename_i _ hend
+        exact herr_any _ _ (by
+          intro h; have hl1 := h.1; have hl2 := h.2.1; have hl3 := h.2.2
+          rw [hlen0] at hend; omega)
+      . simp [Outcome.isErr]
     . rename_i hcrc; split
-      · split
-        · rename_i _ _ hend
-          rcases hfield with hw | ⟨hl1, hl2, hl3⟩
-          · exact herr _ _ _ hw
-          · exfalso; rw [hlen0] at hend; omega
-        · simp [Outcome.isErr]
+      . split
+        . rename_i _ _ hend
+          exact herr_any _ _ (by
+            intro h; have hl1 := h.1; have hl2 := h.2.1; have hl3 := h.2.2
+            rw [hlen0] at hend; omega)
+        . simp [Outcome.isErr]
       . rename_i r hdec; exfalso
         have := hdet (by rw [hlen0]; omega) (by rw [hlen0]; omega) (by rw [hlen0]; omega)
         rcases this with h | h
-        · exact h (Classical.byContradiction hcrc)
-        · rw [h] at hdec; cases hdec
+        . exact h (Classical.byContradiction hcrc)
+        . rw [h] at hdec; cases hdec
+
+theorem rd_replicate (k b i : Nat) (hi : i < k) : rd (List.replicate k b) i = b := by
+  simp [rd, List.getD_eq_getElem?_getD, hi]
+
+/-- Any `k >= 9`-byte constant-byte overwrite `b < 256` (`0x00..0xFF`, including `0x01`)
+fails `torn-header-p` (`nonTornHdr = true`): `b = 0` has `rlen = 0`, `b = 1` has `typ = 1`
+with `rlen = 16843009 > 32790`, and `b >= 2` has `rlen >= 33686018 > 33554432`. -/
+theorem nonTornHdr_const_fill (pre post : Bytes) (k b : Nat) (hk : 9 <= k) (hb : b < 256) :
+    nonTornHdr (pre ++ (List.replicate k b ++ post)) pre.length
+      (pre ++ (List.replicate k b ++ post)).length = true := by
+  have hdl : (pre ++ (List.replicate k b ++ post)).length =
+      pre.length + k + post.length := by simp; omega
+  have hdec : dec32 (pre ++ (List.replicate k b ++ post)) pre.length = b * 16843009 := by
+    have h1 := dec32_append_right pre (List.replicate k b ++ post) 0
+    simp only [Nat.add_zero] at h1; rw [h1]; simp only [dec32]
+    rw [rd_append_left (List.replicate k b) post 0 (by simp; omega),
+      rd_append_left (List.replicate k b) post 1 (by simp; omega),
+      rd_append_left (List.replicate k b) post 2 (by simp; omega),
+      rd_append_left (List.replicate k b) post 3 (by simp; omega),
+      rd_replicate k b 0 (by omega), rd_replicate k b 1 (by omega),
+      rd_replicate k b 2 (by omega), rd_replicate k b 3 (by omega)]
+    omega
+  have hty : rd (pre ++ (List.replicate k b ++ post)) (pre.length + walHdrBytes) = b := by
+    rw [rd_append_right, rd_append_left (List.replicate k b) post walHdrBytes
+      (by simp [walHdrBytes]; omega),
+      rd_replicate k b walHdrBytes (by simp [walHdrBytes]; omega)]
+  have hlt1 : Not ((pre ++ (List.replicate k b ++ post)).length <
+      pre.length + walHdrBytes) := by simp [walHdrBytes]; omega
+  have hlt2 : Not ((pre ++ (List.replicate k b ++ post)).length <=
+      pre.length + walHdrBytes) := by simp [walHdrBytes]; omega
+  unfold nonTornHdr tornHeader
+  simp only [hlt1, hlt2, reduceIte, hdec, hty]
+  by_cases hb0 : b = 0
+  . subst hb0; simp [maxRec]
+  . by_cases hb1 : b = 1
+    . subst hb1; simp [maxRec, walMetaMinLen, walMaxVoters]
+    . have : maxRec < b * 16843009 := by simp [maxRec]; omega
+      simp [this]
+
+/-- **M1 (`0x01`-fill mid-file overwrite fails closed).** Overwriting `k >= 9` bytes at any
+interior frame boundary with `0x01` (`rlen = 0x01010101 = 16843009`, `typ = 1`) fails
+`torn-header-p` and fails closed whenever at least two valid frames follow. -/
+theorem mid_wal_fill01_fail_closed (F : Fmt) (hF : F.Lawful) (rs1 rs2 : List Rec)
+    (hs1 : forall r, List.Mem r rs1 -> F.Small r)
+    (hs2 : forall r, List.Mem r rs2 -> F.Small r)
+    (h2 : 2 <= rs2.length) (k c : Nat) (hk : 9 <= k) (hc : c < 4294967296)
+    (acc0 : ReplayAcc)
+    (hdet : Detected F (walHeader ++ chainBytes F walInitCrc rs1 ++
+      (List.replicate k 1 ++ chainBytes F c rs2))
+      (8 + (chainBytes F walInitCrc rs1).length) (chainEnd F walInitCrc rs1)) :
+    (recoverWal F (walHeader ++ chainBytes F walInitCrc rs1 ++
+      (List.replicate k 1 ++ chainBytes F c rs2)) acc0).isErr = true := by
+  have hpre : (walHeader ++ chainBytes F walInitCrc rs1).length =
+      8 + (chainBytes F walInitCrc rs1).length := by
+    simp [walHeader, magicRwl2, u32be]; omega
+  apply mid_wal_corruption_fail_closed F hF rs1 rs2 hs1 hs2
+    (by cases rs2 with | nil => simp at h2 | cons _ _ => simp)
+    (List.replicate k 1) c acc0 (by simp; omega)
+    (Or.inr (Or.inr (Or.inr (And.intro ?_ h2)))) hc hdet
+  rw [<- hpre]
+  exact nonTornHdr_const_fill (walHeader ++ chainBytes F walInitCrc rs1)
+    (chainBytes F c rs2) k 1 hk (by omega)
 
 end Rwl2WalRecovery
 
@@ -1127,7 +1624,7 @@ end Rwl2WalRecovery
 namespace Rwl2WalRecovery
 open RaftWalMembershipSafety
 
-/-- `collect-post-snap`, `lib/acr_raft_store.aln:586`: present entries at `lo, lo+1, ...` (`k` slots). -/
+/-- `collect-post-snap`, `lib/acr_raft_store.aln:750`: present entries at `lo..lo+k-1`. -/
 def collect (L : Nat → Option Entry) (lo : Nat) : Nat → List Entry
   | 0 => []
   | k + 1 => (match L lo with
@@ -1491,7 +1988,7 @@ def FileSt.isAbsent {α : Type} : FileSt α → Bool
 /-- The replay accumulator `acc0` of `recover-wal-stage`. -/
 def acc0Of (m : HardF) (sp : SnapF) : ReplayAcc := ⟨m.term, m.vf, m.voters, fun _ => none, sp.idx⟩
 
-/-- `recover-dir-with-crc` + `recover-wal-stage`, `lib/acr_raft_store.aln:632-706`. -/
+/-- `recover-dir-with-crc` + `recover-wal-stage`, `lib/acr_raft_store.aln:792-864`. -/
 def recoverDir (F : Fmt) (dk : Disk) (dflt : List Nat) : DirRes :=
   match dk.snap, dk.hard with
   | .corrupt, _ => .snapCorrupt
@@ -1511,7 +2008,7 @@ def recoverDir (F : Fmt) (dk : Disk) (dflt : List Nat) : DirRes :=
 def snapRecs (term : Nat) (vf : Option Nat) (voters : List Nat) (rem : List Entry) : List Rec :=
   .hard term vf voters :: (if rem = [] then [] else [.app rem])
 
-/-- The disk after crash point `k` of `handle-save-snap` (`lib/acr_raft_store.aln:787`): each
+/-- The disk after crash point `k` of `handle-save-snap` (`lib/acr_raft_store.aln:921`): each
 `write-atomic` (temp file, `fdatasync`, `rename`, `fsync-dir`) installs the old or the new file. -/
 def saveSnapDisk (F : Fmt) (old : Disk) (term : Nat) (vf : Option Nat) (voters : List Nat)
     (s : SnapF) (rem : List Entry) : Nat → Disk
@@ -1639,7 +2136,7 @@ structure Mem where
   snapTerm : Nat
   commit : Nat
 
-/-- `raft-term-at`, `lib/acr_raft.aln:249` (`none` is `-1`; the cached `last-term` is the term of
+/-- `raft-term-at`, `lib/acr_raft.aln:186` (`none` is `-1`; cached `last-term` is the term of
 the entry at `last-index`). -/
 def termAt (m : Mem) (i : Nat) : Option Nat :=
   if i < m.snap then none
@@ -1647,37 +2144,37 @@ def termAt (m : Mem) (i : Nat) : Option Nat :=
   else if m.last < i then none
   else (m.log i).map (·.term)
 
-/-- `st-append`, `lib/acr_raft.aln:299`. -/
+/-- `st-append`, `lib/acr_raft.aln:221`. -/
 def stAppend (m : Mem) (e : Entry) : Mem := { m with log := upd m.log e.index (some e), last := e.index }
 
-/-- `st-truncate-after`, `lib/acr_raft.aln:304`. -/
+/-- `st-truncate-after`, `lib/acr_raft.aln:226`. -/
 def stTruncAfter (m : Mem) (k : Nat) : Mem := { m with log := dropRange m.log (k + 1) m.last, last := k }
 
-/-- `merge-contiguous`, `lib/acr_raft.aln:432`. -/
-def merge : Mem → List Entry → Nat → Option (Mem × Nat)
+/-- `merge-contiguous`, `lib/acr_raft.aln:361`. -/
+def merge : Mem -> List Entry -> Nat -> Option (Prod Mem Nat)
   | m, [], exp => some (m, exp - 1)
   | m, e :: es, exp =>
-    if e.index ≠ exp then none
+    if Not (e.index = exp) then none
     else if e.index < m.snap then merge m es (exp + 1)
     else if e.index = m.snap then (if e.term = m.snapTerm then merge m es (exp + 1) else none)
     else if m.last + 1 < e.index then none
     else if e.index = m.last + 1 then merge (stAppend m e) es (exp + 1)
     else if termAt m e.index = some e.term then merge m es (exp + 1)
-    else if e.index ≤ m.commit then none
+    else if e.index <= m.commit then none
     else merge (stAppend (stTruncAfter m (e.index - 1)) e) es (exp + 1)
 
-/-- `first-conflict`, `lib/acr_raft.aln:1010`: the first overwritten retained index, `0` if none. -/
-def firstConflict (old : Mem) : List Entry → Nat
+/-- `first-conflict`, `lib/acr_raft.aln:887`: first overwritten retained index, `0` if none. -/
+def firstConflict (old : Mem) : List Entry -> Nat
   | [] => 0
   | e :: es =>
     if old.last < e.index then 0
-    else if old.snap < e.index ∧ termAt old e.index ≠ some e.term then e.index
+    else if old.snap < e.index /\ Not (termAt old e.index = some e.term) then e.index
     else firstConflict old es
 
 /-- `log-range` over `[lo, hi]`. -/
-def logRange (L : Nat → Option Entry) (lo hi : Nat) : List Entry := collect L lo (hi + 1 - lo)
+def logRange (L : Nat -> Option Entry) (lo hi : Nat) : List Entry := collect L lo (hi + 1 - lo)
 
-/-- The WAL records `persist-after-append` (`lib/acr_raft.aln:1019`) writes for an accepted batch:
+/-- WAL records `persist-after-append` (`lib/acr_raft.aln:896`) writes for an accepted batch:
 `WAL-TRUNCATE (conflict - 1)` when a conflict exists, then `WAL-APPEND` of `[append-from, new-last]`. -/
 def persistRecs (old st1 : Mem) (prev : Nat) (es : List Entry) : List Rec :=
   (if 0 < (if prev < old.last then firstConflict old es else 0)
@@ -2062,11 +2559,11 @@ end Rwl2WalRecovery
 namespace SingleServerMembership
 open RaftWalMembershipSafety
 
-/-- `count-votes-voters` (`lib/acr_raft.aln:857`) / `count-replicated-voters` (`:767`): members of
-`C` in the quorum `q`. -/
-def votesIn (C : List Nat) (q : Nat → Bool) : Nat := (C.filter q).length
+/-- `count-votes-voters` (`lib/acr_raft_wire.aln:189`) / `count-replicated-voters` (`:174`):
+members of `C` in the quorum `q`. -/
+def votesIn (C : List Nat) (q : Nat -> Bool) : Nat := (C.filter q).length
 
-/-- `raft-majority` (`lib/acr_raft.aln:238`): a strict majority of a non-empty voter list. -/
+/-- `raft-majority` (`lib/acr_raft.aln:175`): strict majority of a non-empty voter list. -/
 def Maj (C : List Nat) (q : Nat → Bool) : Prop := 0 < C.length ∧ C.length < 2 * votesIn C q
 
 /-- Constructive pigeonhole: two quorums whose sizes inside `C` sum past `|C|` share a member. -/
@@ -2191,33 +2688,34 @@ end SingleServerMembership
 namespace SingleServerMembership
 open RaftWalMembershipSafety
 
-/-- `config-cmd-p`, `lib/acr_raft.aln:566`. -/
-def isCfg : Cmd → Bool
+/-- `config-cmd-p`, `lib/acr_raft_wire.aln:160`. -/
+def isCfg : Cmd -> Bool
   | .cfgAdd _ => true
   | .cfgRem _ => true
   | _ => false
 
-/-- `apply-cfg-cmd`, `lib/acr_raft.aln:570` (a malformed node key leaves the voters unchanged). -/
-def applyCfgCmd (vs : List Nat) : Cmd → List Nat
+/-- `apply-cfg-cmd`, `lib/acr_raft_wire.aln:164` (malformed node key leaves voters intact). -/
+def applyCfgCmd (vs : List Nat) : Cmd -> List Nat
   | .cfgAdd (some n) => vAdd vs n
   | .cfgRem (some n) => vRem vs n
   | _ => vs
 
-/-- `replay-config`, `lib/acr_raft.aln:580`. -/
-def replayConfig : List Entry → List Nat → Nat → List Nat × Nat
+/-- `replay-config`, `lib/acr_raft.aln:513`. -/
+def replayConfig : List Entry -> List Nat -> Nat -> Prod (List Nat) Nat
   | [], vs, ci => (vs, ci)
   | e :: es, vs, ci =>
-    if isCfg e.cmd then replayConfig es (applyCfgCmd vs e.cmd) e.index else replayConfig es vs ci
+    if isCfg e.cmd then replayConfig es (applyCfgCmd vs e.cmd) e.index
+    else replayConfig es vs ci
 
-/-- `raft-log-entries`, `lib/acr_raft.aln:273`: retained entries in `(snapshot-index, last-index]`. -/
+/-- `raft-log-entries`, `lib/acr_raft.aln:209`: retained entries in `(snap, last]`. -/
 def entriesOf (m : Rwl2WalRecovery.Mem) : List Entry :=
   Rwl2WalRecovery.collect m.log (m.snap + 1) (m.last - m.snap)
 
-/-- `recompute-config`, `lib/acr_raft.aln:588`. -/
-def recomputeConfig (svs : List Nat) (m : Rwl2WalRecovery.Mem) : List Nat × Nat :=
+/-- `recompute-config`, `lib/acr_raft.aln:521`. -/
+def recomputeConfig (svs : List Nat) (m : Rwl2WalRecovery.Mem) : Prod (List Nat) Nat :=
   replayConfig (entriesOf m) svs 0
 
-/-- `config-after-append`, `lib/acr_raft.aln:998`. `same` is the pointer test
+/-- `config-after-append`, `lib/acr_raft.aln:875`. `same` is the pointer test
 `(eq log (raftnodestate-log old))`. -/
 def configAfterAppend (vs : List Nat) (ci : Nat) (svs : List Nat) (same : Bool)
     (old st : Rwl2WalRecovery.Mem) (prev : Nat) (es : List Entry) : List Nat × Nat :=
@@ -2276,7 +2774,7 @@ theorem config_after_append_correct (old st1 : Rwl2WalRecovery.Mem) (hsl : old.s
       rw [show (replayConfig (entriesOf old) svs 0) = (vs, ci) from hinv.symm]
     · rfl
 
-/-! ### The one-uncommitted-configuration gate (`handle-config-write`, `lib/acr_raft.aln:1173`) -/
+/-! ### One-uncommitted-configuration gate (`handle-config-write`, `lib/acr_raft.aln:1051`) -/
 
 /-- The leader fields `handle-config-write` reads. `ready` is `raft-read-ready`. -/
 structure Ldr where
@@ -2421,29 +2919,30 @@ structure Node where
   store : Bool
   deriving DecidableEq, Repr
 
-/-- `min-election-ticks`, `lib/acr_raft_wire.aln:40`. -/
+/-- `min-election-ticks`, `lib/acr_raft_wire.aln:115`. -/
 def minElectionTicks : Nat := 6
 
-/-- `min-election-ticks-for`, `lib/acr_raft_wire.aln:43`: the §4.2.3 lease and the minimum election
-timeout, 10 ticks for a disk-backed replica and `min-election-ticks` in memory. -/
+/-- `min-election-ticks-for`, `lib/acr_raft_wire.aln:118`: the Sec. 4.2.3 lease and minimum
+election timeout, 10 ticks for a disk-backed replica and `min-election-ticks` in memory. -/
 def minElectionTicksFor (store : Bool) : Nat := if store then 10 else minElectionTicks
 
-/-- `election-stagger-for`, `lib/acr_raft_wire.aln:45`: the per-slot election stagger, 4 ticks for a
-disk-backed replica and 2 in memory. -/
+/-- `election-stagger-for`, `lib/acr_raft_wire.aln:120`: per-slot election stagger, 4 ticks
+for a disk-backed replica and 2 in memory. -/
 def electionStaggerFor (store : Bool) : Nat := if store then 4 else 2
 
-/-- The self-removal step of `node-progress` (`lib/acr_raft.aln:1337`): a leader that is no longer a
-voter steps down once its removal entry is committed. -/
+/-- The self-removal step of `node-progress` (`lib/acr_raft.aln:1332`): a leader that is no
+longer a voter steps down once its removal entry is committed. -/
 def stepDownIfRemoved (nd : Node) : Node :=
-  if nd.role = .leader ∧ vHas nd.voters nd.nid = false ∧ nd.ci ≤ nd.commit then
+  if nd.role = .leader /\ vHas nd.voters nd.nid = false /\ nd.ci <= nd.commit then
     { nd with role := .follower }
   else nd
 
-/-- `election-ticks`, `lib/acr_raft.aln:233`. -/
+/-- `election-ticks-calc`, `lib/acr_raft_wire.aln:139`. -/
 def electionTicks (store : Bool) (nid term n : Nat) : Nat :=
-  minElectionTicksFor store + electionStaggerFor store * ((nid + 3 * term) % (if 0 < n then n else 1))
+  minElectionTicksFor store +
+    electionStaggerFor store * ((nid + 3 * term) % (if 0 < n then n else 1))
 
-/-- `start-election`, `lib/acr_raft.aln:962` (state part). -/
+/-- `start-election`, `lib/acr_raft.aln:837` (state part). -/
 def startElection (nd : Node) : Node :=
   { nd with term := nd.term + 1, role := .candidate, vf := some nd.nid, idle := 0 }
 
@@ -2457,41 +2956,44 @@ inductive TickOut where
 /-- The saturating `leader-idle` increment of `node-tick` (capped at 100). -/
 def bumpIdle (x : Nat) : Nat := if x < 100 then x + 1 else 100
 
-/-- `node-tick`, `lib/acr_raft.aln:1429`. -/
-def tick (nd : Node) : Node × TickOut :=
+/-- `node-tick`, `lib/acr_raft.aln:1409`. -/
+def tick (nd : Node) : Prod Node TickOut :=
   match nd.role with
   | .leader =>
-    ({ nd with leaderIdle := (if nd.voters.length = 1 ∧ vHas nd.voters nd.nid = true then 0
+    ({ nd with leaderIdle := (if nd.voters.length = 1 /\ vHas nd.voters nd.nid = true then 0
         else bumpIdle nd.leaderIdle) }, .heartbeat)
   | _ =>
-    if vHas nd.voters nd.nid = false then ({ nd with leaderIdle := bumpIdle nd.leaderIdle }, .quiet)
-    else if electionTicks nd.store nd.nid nd.term nd.voters.length ≤ nd.idle + 1 then
+    if vHas nd.voters nd.nid = false then
+      ({ nd with leaderIdle := bumpIdle nd.leaderIdle }, .quiet)
+    else if electionTicks nd.store nd.nid nd.term nd.voters.length <= nd.idle + 1 then
       (startElection { nd with leaderIdle := bumpIdle nd.leaderIdle }, .election)
     else ({ nd with leaderIdle := bumpIdle nd.leaderIdle, idle := nd.idle + 1 }, .quiet)
 
-/-- `reset-leader-contact`, `lib/acr_raft.aln:1066`, on an AppendEntries or InstallSnapshot whose
-term is current. -/
+/-- `reset-leader-contact`, `lib/acr_raft.aln:944`, on an AppendEntries or InstallSnapshot
+whose term is current. -/
 def resetLeaderContact (nd : Node) : Node := { nd with idle := 0, leaderIdle := 0 }
 
-/-- `raft-log-up-to-date`, `lib/acr_raft.aln:242`. -/
-def upToDate (ct ci vt vi : Nat) : Bool := decide (vt < ct) || (decide (ct = vt) && decide (vi ≤ ci))
+/-- `raft-log-up-to-date`, `lib/acr_raft.aln:179`. -/
+def upToDate (ct ci vt vi : Nat) : Bool :=
+  decide (vt < ct) || (decide (ct = vt) && decide (vi <= ci))
 
-/-- `step-down-if-higher`, `lib/acr_raft.aln:343`. -/
+/-- `step-down-if-higher`, `lib/acr_raft.aln:265`. -/
 def stepDownIfHigher (nd : Node) (t : Nat) : Node :=
   if nd.term < t then { nd with term := t, role := .follower, vf := none } else nd
 
-/-- `raft-request-vote`, `lib/acr_raft.aln:392`. -/
-def requestVote (nd : Node) (cand term lastTerm lastIdx : Nat) : Node × Bool :=
+/-- `raft-request-vote`, `lib/acr_raft.aln:313`. -/
+def requestVote (nd : Node) (cand term lastTerm lastIdx : Nat) : Prod Node Bool :=
   if term < nd.term then (nd, false)
   else
     let s1 := stepDownIfHigher nd term
     if (decide (s1.vf = none) || decide (s1.vf = some cand)) &&
         upToDate lastTerm lastIdx s1.lastTerm s1.lastIdx then
-      ({ s1 with vf := some cand, role := if cand = nd.nid then s1.role else .follower }, true)
+      let rl := if cand = nd.nid then s1.role else .follower
+      ({ s1 with vf := some cand, role := rl }, true)
     else (s1, false)
 
-/-- The `RpcVoteReq` arm of `node-handle-rpc` (`lib/acr_raft.aln:1097`): ignored while
-`leader-idle < min-election-ticks-for store`; otherwise evaluated and answered with `RpcVoteResp`. -/
+/-- The `RpcVoteReq` arm of `node-handle-rpc` (`lib/acr_raft.aln:975`): ignored while
+`leader-idle < min-election-ticks-for store`; otherwise answered with `RpcVoteResp`. -/
 def onVoteReq (nd : Node) (frm term lastIdx lastTerm : Nat) : Node × Option (Nat × Bool) :=
   if nd.leaderIdle < minElectionTicksFor nd.store then (nd, none)
   else
@@ -2641,26 +3143,26 @@ theorem shl_or_eq_add (a i b : Nat) (hb : b < 2 ^ i) : a <<< i ||| b = a * 2 ^ i
 /-- The acceptance bit. -/
 def okBit (ok : Bool) : Nat := if ok then 1 else 0
 
-/-- `pack-append`, `lib/acr_raft_wire.aln:12`: `[term:39 | to:10 | from:10 | ok:1]` and
-`[match:29 | round:29]`, or `nil` (full-width `RpcAppendResp`) when any field is out of range. -/
-def packAppend (frm to term : Int) (ok : Bool) (idx round : Int) : Option (Nat × Nat) :=
-  if 0 ≤ frm ∧ frm < 1024 ∧ 0 ≤ to ∧ to < 1024 ∧ 0 ≤ term ∧ term < 549755813888 ∧
-      0 ≤ idx ∧ idx < 536870912 ∧ 0 ≤ round ∧ round < 536870912 then
+/-- `pack-append`, `lib/acr_raft_wire.aln:23`: `[term:39 | to:10 | from:10 | ok:1]` and
+`[match:29 | round:29]`, or `nil` (full-width `RpcAppendResp`) when out of range. -/
+def packAppend (frm to term : Int) (ok : Bool) (idx round : Int) : Option (Prod Nat Nat) :=
+  if 0 <= frm /\ frm < 1024 /\ 0 <= to /\ to < 1024 /\ 0 <= term /\ term < 549755813888 /\
+      0 <= idx /\ idx < 536870912 /\ 0 <= round /\ round < 536870912 then
     some ((term.toNat <<< 21) ||| ((to.toNat <<< 11) ||| ((frm.toNat <<< 1) ||| okBit ok)),
       (idx.toNat <<< 29) ||| round.toNat)
   else none
 
-/-- `packed-from`, `lib/acr_raft_wire.aln:21`. -/
+/-- `packed-from`, `lib/acr_raft_wire.aln:96`. -/
 def packedFrom (w : Nat) : Nat := (w >>> 1) &&& 1023
-/-- `packed-to`, `lib/acr_raft_wire.aln:23`. -/
+/-- `packed-to`, `lib/acr_raft_wire.aln:98`. -/
 def packedTo (w : Nat) : Nat := (w >>> 11) &&& 1023
-/-- `packed-term`, `lib/acr_raft_wire.aln:25`. -/
+/-- `packed-term`, `lib/acr_raft_wire.aln:100`. -/
 def packedTerm (w : Nat) : Nat := w >>> 21
-/-- `packed-ok`, `lib/acr_raft_wire.aln:27`. -/
+/-- `packed-ok`, `lib/acr_raft_wire.aln:102`. -/
 def packedOk (w : Nat) : Bool := (w &&& 1) == 1
-/-- `packed-match`, `lib/acr_raft_wire.aln:29`. -/
+/-- `packed-match`, `lib/acr_raft_wire.aln:104`. -/
 def packedMatch (w : Nat) : Nat := w >>> 29
-/-- `packed-round`, `lib/acr_raft_wire.aln:31`. -/
+/-- `packed-round`, `lib/acr_raft_wire.aln:106`. -/
 def packedRound (w : Nat) : Nat := w &&& 536870911
 
 theorem and_mask (w k : Nat) : w &&& (2 ^ k - 1) = w % 2 ^ k := Nat.and_two_pow_sub_one_eq_mod w k
@@ -2773,7 +3275,7 @@ theorem unguarded_idx_wraps :
 
 /-! ### Delivery: packed or full width, the receiver sees the exact reply -/
 
-/-- What `send-append-reply` (`lib/acr_raft.aln:990`) puts in the mailbox. -/
+/-- What `send-append-reply` (`lib/acr_raft.aln:867`) puts in the mailbox. -/
 inductive Wire where
   | packed (a b : Nat)
   | full (frm to term : Int) (ok : Bool) (idx round : Int)
@@ -2785,7 +3287,7 @@ def sendAppendReply (frm to term : Int) (ok : Bool) (idx round : Int) : Wire :=
   | some (a, b) => .packed a b
   | none => .full frm to term ok idx round
 
-/-- The `(cons a b)` arm of `node-loop` (`lib/acr_raft.aln:1488`), which ignores a pair not
+/-- The `(cons a b)` arm of `node-loop` (`lib/acr_raft.aln:1456`), which ignores a pair not
 addressed to this node, and the `RpcAppendResp` arm (the router routes full-width replies by `to`). -/
 def receive (self : Nat) : Wire → Option (Int × Int × Bool × Int × Int)
   | .packed a b =>
@@ -2829,7 +3331,7 @@ end PackedWireAndRef
 namespace PackedWireAndRef
 open RaftWalMembershipSafety
 
-/-! ### `rt_acr_make_ref` (`src/xa_acr_runtime.aln:1082`) and `await-reply` -/
+/-! ### `rt_acr_make_ref` (`src/acr/xa_acr_runtime.aln:798`) and `await-reply` -/
 
 /-- The largest fixnum `2^60 - 1`, the saturation bound of `rt_acr_make_ref`. -/
 def maxRef : Nat := 1152921504606846975
@@ -2850,7 +3352,7 @@ structure RefSys where
   issued : List Nat
   fatal : Bool
 
-/-- `(quad-data 1)` at `acr_next_ref`, `src/xa_acr_runtime.aln:215`. -/
+/-- `("acr_next_ref" . 1)` in `src/acr/xa_acr_runtime.aln:94`. -/
 def RefSys.init : RefSys := ⟨1, fun _ => .idle, [], false⟩
 
 /-- Atomic steps of the CAS loop: `load-acq`, a successful `cas` (returns `next` and publishes
@@ -2988,8 +3490,8 @@ inductive Msg where
   | other
   deriving DecidableEq, Repr
 
-/-- The two clauses of `await-reply` (`lib/acr_raft.aln:1787`). -/
-def matchesRef (ref : Int) : Msg → Bool
+/-- The two clauses of `await-reply-slice` / `await-reply` (`lib/acr_raft.aln:1798-1809`). -/
+def matchesRef (ref : Int) : Msg -> Bool
   | .reply r _ => r == ref
   | .writeOk r => r == ref
   | .other => false
@@ -2997,7 +3499,7 @@ def matchesRef (ref : Int) : Msg → Bool
 /-- `await-reply`: the selective receive takes the first matching message. -/
 def awaitReply (ref : Int) (mb : List Msg) : Option Msg := mb.find? (matchesRef ref)
 
-/-- The clauses of `drain-stale` (`lib/acr_raft.aln:1780`): replies to older references. -/
+/-- The clauses of `drain-stale` (`lib/acr_raft.aln:1790`): replies to older references. -/
 def stale (ref : Int) : Msg → Bool
   | .reply r _ => decide (r < ref)
   | .writeOk r => decide (r < ref)
@@ -3080,13 +3582,13 @@ def cmdFields : Cmd → Bytes × Bytes × Bytes × Bytes
   | .cfgRem (some n) => (tRem, [48 + n], [], [])
   | .cfgRem none => (tRem, [120], [], [])
 
-/-- `enc-wal-entry`, `lib/acr_raft_store.aln:187`. -/
+/-- `sb-wal-entry!`, `lib/acr_raft_store.aln:170`. -/
 def encEntry (e : Entry) : Bytes :=
   i64be e.term ++ i64be e.index ++ u16be (cmdFields e.cmd).1.length ++ (cmdFields e.cmd).1 ++
     strB (cmdFields e.cmd).2.1 ++ strB (cmdFields e.cmd).2.2.1 ++ strB (cmdFields e.cmd).2.2.2
 
-/-- The exact RWL2 record bodies: `encode-wal-meta` (`enc-meta-body`), `encode-wal-append`,
-`encode-wal-truncate` (`lib/acr_raft_store.aln:316-325`). -/
+/-- The exact RWL2 record bodies: `encode-wal-meta` (`sb-meta-body!`), `encode-wal-append`,
+`encode-wal-truncate` (`lib/acr_raft_store.aln:357-369`). -/
 def wenc : Rec → Bytes
   | .hard t v vs => [1] ++ i64be t ++ [if v.isSome then 1 else 0] ++ i64be (v.getD 0) ++
       u32be vs.length ++ vs.flatMap i64be
@@ -3122,26 +3624,38 @@ def decStr (d : Bytes) (off e : Nat) : Option (Bytes × Nat) :=
   else if e < off + 4 + dec32 d off then none
   else some (slice d (off + 4) (off + 4 + dec32 d off), off + 4 + dec32 d off)
 
-/-- `dec-wal-entry`, `lib/acr_raft_store.aln:208`. -/
-def decEntry (d : Bytes) (off e : Nat) : Option (Entry × Nat) :=
-  if e < off + 18 then none
-  else if e < off + 18 + (rd d (off + 16) * 256 + rd d (off + 17)) then none
-  else
-    match decStr d (off + 18 + (rd d (off + 16) * 256 + rd d (off + 17))) e with
-    | none => none
-    | some (k, o1) =>
-      match decStr d o1 e with
-      | none => none
-      | some (a, o2) =>
-        match decStr d o2 e with
-        | none => none
-        | some (b, o3) =>
-          match decCmd (slice d (off + 18) (off + 18 + (rd d (off + 16) * 256 + rd d (off + 17)))) k a b with
-          | none => none
-          | some c => some (⟨dec64 d off, dec64 d (off + 8), c⟩, o3)
+/-- `dec-u60`, `lib/acr_raft_store.aln:197`: unsigned 60-bit integer (`hi < 2^28`). -/
+def decU60 (d : Bytes) (o : Nat) : Option Nat :=
+  if dec32 d o < walU60HiLim then some (dec64 d o) else none
 
-/-- `dec-entries-loop`. -/
-def decEntries (d : Bytes) (e : Nat) : Nat → Nat → Option (List Entry × Nat)
+/-- `dec-wal-entry`, `lib/acr_raft_store.aln:241`. -/
+def decEntry (d : Bytes) (off e : Nat) : Option (Prod Entry Nat) :=
+  if e < off + 18 then none
+  else
+    match decU60 d off, decU60 d (off + 8) with
+    | some tm, some idx =>
+      if idx < 1 then none
+      else
+        let tlen := rd d (off + 16) * 256 + rd d (off + 17)
+        let tend := off + 18 + tlen
+        if e < tend then none
+        else
+          match decStr d tend e with
+          | none => none
+          | some (k, o1) =>
+            match decStr d o1 e with
+            | none => none
+            | some (a, o2) =>
+              match decStr d o2 e with
+              | none => none
+              | some (b, o3) =>
+                match decCmd (slice d (off + 18) tend) k a b with
+                | none => none
+                | some c => some (Entry.mk tm idx c, o3)
+    | _, _ => none
+
+/-- `wal-entries-end` / entry-batch decoder (`lib/acr_raft_store.aln:270`). -/
+def decEntries (d : Bytes) (e : Nat) : Nat -> Nat -> Option (Prod (List Entry) Nat)
   | 0, off => some ([], off)
   | k + 1, off =>
     match decEntry d off e with
@@ -3151,41 +3665,92 @@ def decEntries (d : Bytes) (e : Nat) : Nat → Nat → Option (List Entry × Nat
       | none => none
       | some (xs, o') => some (x :: xs, o')
 
-/-- `dec-voters-loop`. -/
-def decVoters (d : Bytes) : Nat → Nat → List Nat
-  | 0, _ => []
-  | k + 1, off => dec64 d off :: decVoters d k (off + 8)
+/-- `dec-voters-loop`, `lib/acr_raft_store.aln:210`: `k` unsigned 60-bit voter IDs. -/
+def decVoters (d : Bytes) : Nat -> Nat -> Option (List Nat)
+  | 0, _ => some []
+  | k + 1, off =>
+    match decU60 d off, decVoters d k (off + 8) with
+    | some v, some vs => some (v :: vs)
+    | _, _ => none
 
-/-- `valid-wal-body-p` + the decoder of `apply-wal-body`, `lib/acr_raft_store.aln:434`. -/
+/-- Body decoder matching `wal-body-end` / `apply-wal-meta` / `dec-wal-entry` (`< 2^60`). -/
 def wdec (b : Bytes) : Option Rec :=
   if b.length < 1 then none
   else if rd b 0 = 1 then
-    (if b.length < 22 then none
-     else if 1 < rd b 9 ∨ 4096 < dec32 b 18 ∨ b.length ≠ 22 + 8 * dec32 b 18 then none
-     else some (.hard (dec64 b 1) (if rd b 9 = 1 then some (dec64 b 10) else none)
-       (decVoters b (dec32 b 18) 22)))
+    (if b.length < walMetaMinLen then none
+     else
+       let hv := rd b 9
+       let vcnt := dec32 b 18
+       if 1 < hv \/ walMaxVoters < vcnt \/ Not (b.length = walMetaMinLen + 8 * vcnt) then none
+       else
+         match decU60 b 1, decVoters b vcnt walMetaMinLen with
+         | some tm, some vs =>
+           if hv = 1 then
+             match decU60 b 10 with
+             | some vf => some (.hard tm (some vf) vs)
+             | none => none
+           else some (.hard tm none vs)
+         | _, _ => none)
   else if rd b 0 = 2 then
     (if b.length < 5 then none
-     else if 1048576 < dec32 b 1 then none
+     else if walMaxEntries < dec32 b 1 then none
      else match decEntries b b.length (dec32 b 1) 5 with
        | some (es, o) => if o = b.length then some (.app es) else none
        | none => none)
-  else if rd b 0 = 3 then (if b.length = 9 then some (.trunc (dec64 b 1)) else none)
+  else if rd b 0 = 3 then
+    if b.length = walTruncLen then
+      match decU60 b 1 with
+      | some k => some (.trunc k)
+      | none => none
+    else none
   else none
 
-/-- The body-dependent checks of `frame-header-plausible-p`, `lib/acr_raft_store.aln:459`. -/
+/-- `wal-body-end`, `lib/acr_raft_store.aln:515`, on exact RWL2 wire bodies (`< 2^60`). -/
+def wbodyEnd (d : Bytes) (b0 e : Nat) : Option Nat :=
+  if e <= b0 then none
+  else
+    let lim := if maxRec < e - b0 then b0 + maxRec else e
+    let typ := rd d b0
+    if typ = 1 then
+      if lim < b0 + walMetaMinLen then none
+      else
+        let hv := rd d (b0 + 9)
+        let vcnt := dec32 d (b0 + 18)
+        let b1 := b0 + walMetaMinLen + 8 * vcnt
+        if 1 < hv \/ walMaxVoters < vcnt \/ lim < b1 then none
+        else if (decU60 d (b0 + 1)).isSome &&
+            (hv = 0 || (decU60 d (b0 + 10)).isSome) &&
+            (decVoters d vcnt (b0 + walMetaMinLen)).isSome then some b1
+        else none
+    else if typ = 2 then
+      if lim < b0 + 5 then none
+      else
+        let cnt := dec32 d (b0 + 1)
+        if walMaxEntries < cnt then none
+        else match decEntries d lim cnt (b0 + 5) with
+          | some (_, b1) => some b1
+          | none => none
+    else if typ = 3 then
+      if b0 + walTruncLen <= lim && (decU60 d (b0 + 1)).isSome then
+        some (b0 + walTruncLen)
+      else none
+    else none
+
+/-- The body-dependent checks of `torn-header-p` / `frame-header-plausible-p` (:483-513). -/
 def wplaus (b : Bytes) : Bool :=
-  if rd b 0 = 3 then decide (b.length = 9)
+  if rd b 0 = 3 then decide (b.length = walTruncLen)
   else if rd b 0 = 1 then
-    decide (22 ≤ b.length) && decide (rd b 9 ≤ 1) && decide (dec32 b 18 ≤ 4096) &&
-      decide (b.length = 22 + 8 * dec32 b 18)
+    decide (walMetaMinLen <= b.length) && decide (rd b 9 <= 1) &&
+      decide (dec32 b 18 <= walMaxVoters) &&
+      decide (b.length = walMetaMinLen + 8 * dec32 b 18)
   else if rd b 0 = 2 then
-    decide (5 ≤ b.length) && decide (dec32 b 1 ≤ 1048576) &&
-      (if dec32 b 1 = 0 then decide (b.length = 5) else decide (5 + 30 * dec32 b 1 ≤ b.length))
+    decide (5 <= b.length) && decide (dec32 b 1 <= walMaxEntries) &&
+      (if dec32 b 1 = 0 then decide (b.length = 5)
+       else decide (5 + walMinEntryBytes * dec32 b 1 <= b.length))
   else false
 
-/-- The witness format: exact RWL2 bodies with real CRC32C. -/
-def wfmt : Fmt := ⟨wenc, wdec, wplaus, crc32c⟩
+/-- The witness format: exact RWL2 bodies with real CRC32C and `wal-body-end`. -/
+def wfmt : Fmt := Fmt.mk wenc wdec wplaus crc32c wbodyEnd
 
 /-- A decidable summary of a replay outcome (term, vote, voters, entries, valid end, torn flag,
 chain CRC). -/
@@ -3285,18 +3850,95 @@ theorem wit_silent_truncation_loses_committed :
       .ok 1 (some 0) [0, 1, 2] [e1, e2, e3] wal3.length false (chainEnd wfmt walInitCrc [r1, r2, r3]) := by
   decide +kernel
 
-/-- `wal3` with both header words of the second frame overwritten (length `0xFFFFFFFF`, CRC `0`). -/
+/-- `wal3` with both header words of the second frame overwritten (`0xFFFFFFFF`, `0`). -/
 def walHdr2 : Bytes :=
   (List.range wal3.length).map fun i =>
-    if off2 ≤ i ∧ i < off2 + 4 then 255 else if off2 + 4 ≤ i ∧ i < off2 + 8 then 0 else rd wal3 i
+    if off2 <= i /\ i < off2 + 4 then 255
+    else if off2 + 4 <= i /\ i < off2 + 8 then 0
+    else rd wal3 i
 
-/-- **Boundary (documented gap of the source).** When the length word and the CRC word of the same
-interior frame are both destroyed, the tail scan chains from the destroyed CRC, finds no suffix,
-and `replay-wal-loop` truncates at that frame: recovery succeeds with the first frame only. Every
-single-word header corruption is rejected (`mid_wal_corruption_fail_closed`). -/
+/-- Four-frame WAL (`r1, r2, r3, r4`) with 16 bytes zeroed from `off2` (destroying both header
+words AND `r2`'s type byte and body prefix, with two valid frames `r3, r4` remaining). -/
+def wal4 : Bytes := walHeader ++ chainBytes wfmt walInitCrc [r1, r2, r3, .trunc 1]
+
+def walZero16 : Bytes :=
+  (List.range wal4.length).map fun i =>
+    if off2 <= i /\ i < off2 + 16 then 0 else rd wal4 i
+
+/-- Offset of the third frame (`r3`) in `wal3`. -/
+def off3 : Nat := 8 + (chainBytes wfmt walInitCrc [r1, r2]).length
+
+/-- `wal3` with consecutive trailing headers (`r2` and `r3`) zeroed. -/
+def walTrail2Zero : Bytes :=
+  (List.range wal3.length).map fun i =>
+    if (off2 <= i /\ i < off2 + 8) \/ (off3 <= i /\ i < off3 + 8) then 0 else rd wal3 i
+
+/-- `wal3` with only the single trailing header (`r3`) zeroed. -/
+def walLastZero : Bytes :=
+  (List.range wal3.length).map fun i =>
+    if off3 <= i /\ i < off3 + 8 then 0 else rd wal3 i
+
+/-- **Mid-WAL double-header, block-overwrite, and consecutive-trailing witnesses.**
+Destroying both header words (`walHdr2`) is rejected by `has-reconstructed-frame-after`,
+zeroing 16 bytes across header + type byte + body (`walZero16`) is rejected by the seedless
+rescan, and zeroing consecutive trailing headers (`walTrail2Zero`) is rejected at the 2nd
+reconstructed EOF body, while a single trailing zeroed header (`walLastZero`) still recovers
+cleanly as a torn tail. -/
+theorem wit_boundary_double_header_fails_closed :
+    (recoverWal wfmt walHdr2 acc00).view = .err (.badLen off2) /\
+    (recoverWal wfmt walZero16 acc00).view = .err (.badLen off2) /\
+    (recoverWal wfmt walTrail2Zero acc00).view = .err (.badLen off2) /\
+    (recoverWal wfmt walLastZero acc00).view =
+      .ok 1 (some 0) [0, 1, 2] [e1, e2] off3 true c2 := by
+  decide +kernel
+
+/-- Legacy-named negative control retained for provenance-ratchet obligation stability:
+the unhardened mutation `recoverWalMut` still silently truncates `walHdr2`, while faithful
+`recoverWal` fails closed (`wit_boundary_double_header_fails_closed`). -/
 theorem wit_boundary_double_header_truncates :
-    (recoverWal wfmt walHdr2 acc00).view = .ok 1 (some 0) [0, 1, 2] [] off2 true
+    (recoverWal wfmt walHdr2 acc00).view = .err (.badLen off2) /\
+    (recoverWalMut wfmt walHdr2 acc00).view = .ok 1 (some 0) [0, 1, 2] [] off2 true
       (chainEnd wfmt walInitCrc [r1]) := by
+  exact And.intro wit_boundary_double_header_fails_closed.1 (by decide +kernel)
+
+/-- `wal4` with 9 bytes or 16 bytes filled with `0x01` starting at `off2`. -/
+def walFill01_9 : Bytes :=
+  (List.range wal4.length).map fun i =>
+    if off2 <= i /\ i < off2 + 9 then 1 else rd wal4 i
+
+def walFill01_16 : Bytes :=
+  (List.range wal4.length).map fun i =>
+    if off2 <= i /\ i < off2 + 16 then 1 else rd wal4 i
+
+/-- **M1 witness (`0x01`-fill mid-file overwrite fails closed).** Both 9 B and 16 B `0x01`
+fills at `off2` (`rlen = 0x01010101`, `typ = 1`) fail `torn-header-p` and are rejected loudly
+with real CRC32C, whereas `recoverWalMut` silently truncates them. -/
+theorem wit_fill01_midfile_fails_closed :
+    (recoverWal wfmt walFill01_9 acc00).view = .err (.badLen off2) /\
+    (recoverWal wfmt walFill01_16 acc00).view = .err (.badLen off2) /\
+    (recoverWalMut wfmt walFill01_16 acc00).view = .ok 1 (some 0) [0, 1, 2] [] off2 true
+      (chainEnd wfmt walInitCrc [r1]) := by
+  decide +kernel
+
+/-- **L2 witness (`< 2^60` parity in `wdec` and `wbodyEnd`).** Both decoders reject `2^60`
+(`hi = 2^28`) in `typ=1` (`term`, `vf`, `voters`), `typ=2` (`term`, `index`, plus `idx=0`),
+and `typ=3` (`keep`), matching production `dec-u60` and `dec-wal-entry`. -/
+theorem wit_u60_overflow_rejected :
+    let big := 1152921504606846976
+    let b1tm := wenc (.hard big none [0])
+    let b1vf := wenc (.hard 1 (some big) [0])
+    let b1vs := wenc (.hard 1 none [big])
+    let b2tm := wenc (.app [Entry.mk big 1 .noop])
+    let b2ix := wenc (.app [Entry.mk 1 big .noop])
+    let b2z := wenc (.app [Entry.mk 1 0 .noop])
+    let b3 := wenc (.trunc big)
+    wdec b1tm = none /\ wbodyEnd b1tm 0 b1tm.length = none /\
+    wdec b1vf = none /\ wbodyEnd b1vf 0 b1vf.length = none /\
+    wdec b1vs = none /\ wbodyEnd b1vs 0 b1vs.length = none /\
+    wdec b2tm = none /\ wbodyEnd b2tm 0 b2tm.length = none /\
+    wdec b2ix = none /\ wbodyEnd b2ix 0 b2ix.length = none /\
+    wdec b2z = none /\ wbodyEnd b2z 0 b2z.length = none /\
+    wdec b3 = none /\ wbodyEnd b3 0 b3.length = none := by
   decide +kernel
 
 /-- A length-only corruption of the same frame is rejected: the scan finds the genuine suffix

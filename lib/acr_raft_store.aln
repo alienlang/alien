@@ -162,14 +162,9 @@
 
   ;; Map a canonical Raft command tag symbol to its static ASCII name (zero alloc!).
   (def- tag-to-str ((tag sym)) -> str
-    (cond
-      ((eq tag 'put) "put")
-      ((eq tag 'del) "del")
-      ((eq tag 'cas) "cas")
-      ((eq tag 'noop) "noop")
-      ((eq tag 'cfg-add) "cfg-add")
-      ((eq tag 'cfg-rem) "cfg-rem")
-      (t (str tag))))
+    (cond ((eq tag 'put) "put") ((eq tag 'del) "del") ((eq tag 'cas) "cas")
+          ((eq tag 'noop) "noop") ((eq tag 'cfg-add) "cfg-add")
+          ((eq tag 'cfg-rem) "cfg-rem") (t (str tag))))
 
   ;; Push a single WalEntry directly into !strbuf (0 intermediate string allocs).
   (def- sb-wal-entry! ((sb !strbuf) (e WalEntry)) -> !strbuf
@@ -202,19 +197,14 @@
   (def- dec-u60 ((s str) (off i64)) -> i64
     (let ((lo (bytes-u32be-at s (fx+ off 4)))
           (hi (bytes-u32be-at s off)))
-      (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) lo))))
+      (if (fx>= hi (wal-u60-hi-lim)) -1 (fxor (fxshl hi 32) lo))))
 
-  ;; Decode a length-prefixed (u32) byte string at off into (values next-off str) (-1 on error, zero cons/empty-sub alloc!).
+  ;; Decode a length-prefixed (u32) byte string at off into (values next-off str).
   (def- dec-str-mv ((s str) (off i64) (end i64)) -> (values i64 str)
-    (if (fx> (fx+ off 4) end)
-      (values -1 "")
-      (let* ((n (dec-u32 s off))
-             (s0 (fx+ off 4))
-             (s1 (fx+ s0 n)))
-        (cond
-          ((or (fx< n 0) (fx> s1 end)) (values -1 ""))
-          ((fx= n 0) (values s0 ""))
-          (t (values s1 (sub s s0 s1)))))))
+    (if (fx> (fx+ off 4) end) (values -1 "")
+      (let* ((n (dec-u32 s off)) (s0 (fx+ off 4)) (s1 (fx+ s0 n)))
+        (cond ((or (fx< n 0) (fx> s1 end)) (values -1 ""))
+              ((fx= n 0) (values s0 "")) (t (values s1 (sub s s0 s1)))))))
 
   ;; Decode count non-negative 60-bit voter IDs starting at off.
   (def- dec-voters-loop ((s str) (off i64) (end i64) (rem i64) (acc (list i64)))
@@ -228,10 +218,10 @@
 
   ;; Decode a count-prefixed voter list at off.
   (def- dec-voters ((s str) (off i64) (end i64)) -> (? (pair (list i64) i64))
-    (if (fx> (fx+ off 4) end)
-      nil
+    (if (fx> (fx+ off 4) end) nil
       (let ((cnt (dec-u32 s off)))
-        (if (or (fx< cnt 0) (fx> cnt 4096)) nil (dec-voters-loop s (fx+ off 4) end cnt nil)))))
+        (if (or (fx< cnt 0) (fx> cnt (wal-max-voters))) nil
+          (dec-voters-loop s (fx+ off 4) end cnt nil)))))
 
   ;; Match serialized command tag bytes directly inside s[off..off+tlen) without allocating a substring.
   (def- tag-at ((s str) (off i64) (tlen i64)) -> (? sym)
@@ -271,32 +261,23 @@
                                 (v2s (if (fx= v2l 0) "" (sub s v20 v21))))
                             (values v21 idx (make-walentry tm idx tag ks v1s v2s)))))))))))))))
 
-  ;; Advance off past a u32 length-prefixed string within [off, end), returning next-off or -1 (zero allocation!).
+  ;; Advance off past a u32 length-prefixed string within [off, end), or return -1.
   (def- skip-str ((s str) (off i64) (end i64)) -> i64
-    (if (fx> (fx+ off 4) end)
-      -1
-      (let* ((n (dec-u32 s off)) (s1 (fx+ (fx+ off 4) n)))
-        (if (or (fx< n 0) (fx> s1 end)) -1 s1))))
+    (if (or (fx< off 0) (fx> (fx+ off 4) end)) -1
+      (let ((s1 (fx+ (fx+ off 4) (dec-u32 s off)))) (if (fx> s1 end) -1 s1))))
 
-  ;; Validate rem WalEntry records starting at off end cleanly at exact end with zero heap allocation; returns max-idx or -1.
-  (def- valid-entries-loop ((s str) (off i64) (end i64) (rem i64) (hi i64)) -> i64
+  ;; Validate rem WalEntry records within [off, end) with zero alloc; returns end offset or -1.
+  (def- wal-entries-end ((s str) (off i64) (end i64) (rem i64)) -> i64
     (cond
-      ((fx= rem 0) (if (fx= off end) hi -1))
+      ((fx= rem 0) off)
       ((fx> (fx+ off 18) end) -1)
       (t
-       (let* ((tm (dec-u60 s off))
-              (idx (dec-u60 s (fx+ off 8)))
-              (tlen (dec-u16 s (fx+ off 16)))
-              (t-end (fx+ (fx+ off 18) tlen)))
+       (let* ((tm (dec-u60 s off)) (idx (dec-u60 s (fx+ off 8)))
+              (tlen (dec-u16 s (fx+ off 16))) (t-end (fx+ (fx+ off 18) tlen)))
          (if (or (fx< tm 0) (fx< idx 1) (fx> t-end end) (null (tag-at s (fx+ off 18) tlen)))
            -1
-           (let ((koff (skip-str s t-end end)))
-             (if (fx< koff 0) -1
-               (let ((v1off (skip-str s koff end)))
-                 (if (fx< v1off 0) -1
-                   (let ((v2off (skip-str s v1off end)))
-                     (if (fx< v2off 0) -1
-                       (valid-entries-loop s v2off end (fx- rem 1) (if (fx> idx hi) idx hi)))))))))))))
+           (let ((v2 (skip-str s (skip-str s (skip-str s t-end end) end) end)))
+             (if (fx< v2 0) -1 (wal-entries-end s v2 end (fx- rem 1)))))))))
 
   ;; Append a 4-byte big-endian CRC32C checksum over payload (single 4-byte bytes-u32 alloc).
   (def- seal-crc ((payload str)) -> str
@@ -308,8 +289,17 @@
       (and (fx>= n 4)
            (fx= (bytes-crc32c blob 0 (fx- n 4)) (dec-u32 blob (fx- n 4))))))
 
-  ;; Initial previous-frame CRC seed for a fresh RWL2 WAL header ("RWL2" as u32).
+  ;; RWL2 WAL recovery constants (pinned in RaftWalMembershipSafety.pins).
   (def- wal-init-crc () -> i64 1381452850)
+  (def- wal-max-rec () -> i64 33554432)
+  (def- wal-scan-budget-extra () -> i64 33554432)
+  (def- wal-hdr-bytes () -> i64 8)
+  (def- wal-meta-min-len () -> i64 22)
+  (def- wal-max-voters () -> i64 4096)
+  (def- wal-max-entries () -> i64 1048576)
+  (def- wal-min-entry-bytes () -> i64 33)
+  (def- wal-trunc-len () -> i64 9)
+  (def- wal-u60-hi-lim () -> i64 268435456)
 
   ;; Compute chained header-covered CRC32C over domain tag ("RWLF" pre-CRC 1034322322), prev-crc, blen, and data[bstart..bend).
   (def- wal-body-crc-slice ((prev-crc i64) (blen i64) (data str) (bstart i64) (bend i64)) -> i64
@@ -327,12 +317,9 @@
 
   ;; Decode hard-state body at [off, end), returning #(term voted-for voters next-off) or nil.
   (def- dec-meta-body ((s str) (off i64) (end i64)) -> (? (tuple i64 (? i64) (list i64) i64))
-    (if (fx> (fx+ off 17) end)
-      nil
-      (let* ((tm (dec-u60 s off))
-             (hv (byte s (fx+ off 8)))
-             (vf (dec-u60 s (fx+ off 9)))
-             (vr (dec-voters s (fx+ off 17) end)))
+    (if (fx> (fx+ off 17) end) nil
+      (let* ((tm (dec-u60 s off)) (hv (byte s (fx+ off 8)))
+             (vf (dec-u60 s (fx+ off 9))) (vr (dec-voters s (fx+ off 17) end)))
         (if (or (null vr) (fx< tm 0) (fx> hv 1) (and (fx= hv 1) (fx< vf 0))) nil
           (vec tm (if (fx= hv 1) vf nil) (car vr) (cdr vr))))))
 
@@ -398,10 +385,8 @@
     (let ((n (len data)))
       (if (fx= n 0) t
         (let ((w (fd-pwrite fd data off)))
-          (cond
-            ((fx<= w 0) nil)
-            ((fx= w n) t)
-            (t (pwrite-all fd (sub data w n) (fx+ off w))))))))
+          (cond ((fx<= w 0) nil) ((fx= w n) t)
+                (t (pwrite-all fd (sub data w n) (fx+ off w))))))))
 
   ;; Append all bytes of data to an O_APPEND fd and fdatasync; on short write or fsync failure,
   ;; truncate back to the pre-write size so partial bytes never remain mid-WAL.
@@ -411,43 +396,31 @@
         (let ((pre-sz (fd-size fd)))
           (if (fx< pre-sz 0) nil
             (let ((w (fd-write-append fd data)))
-              (if (and (fx= w n) (fx>= (fd-fdatasync fd) 0))
-                t
-                (progn
-                  (fd-ftruncate fd pre-sz)
-                  (fd-fdatasync fd)
-                  nil))))))))
+              (if (and (fx= w n) (fx>= (fd-fdatasync fd) 0)) t
+                (progn (fd-ftruncate fd pre-sz) (fd-fdatasync fd) nil))))))))
 
   ;; Atomically write data to path via temp file -> pwrite -> fdatasync -> rename -> fsync-dir.
   (def- write-atomic ((dir str) (path str) (data str)) -> (Result bool str) (!fs !try)
-    (let* ((tmp (cat path ".tmp"))
-           (fd (fd-open tmp 86 420)))
-      (if (fx< fd 0)
-        (Err (cat "open failed: " tmp))
+    (let* ((tmp (cat path ".tmp")) (fd (fd-open tmp 86 420)))
+      (if (fx< fd 0) (Err (cat "open failed: " tmp))
         (let* ((wok (pwrite-all fd data 0))
-               (sok (if wok (fx>= (fd-fdatasync fd) 0) nil))
-               (_ (fd-close fd)))
-          (if (not sok)
-            (Err (cat "write/fsync failed: " tmp))
+               (sok (if wok (fx>= (fd-fdatasync fd) 0) nil)) (_ (fd-close fd)))
+          (if (not sok) (Err (cat "write/fsync failed: " tmp))
             (let ((rn (xa-try (lambda () -> bool (sys-rename tmp path)))))
               (if (and (vecp rn) (eq (at rn 0) 'ok) (at rn 1))
-                (if (fx>= (fd-fsync-dir dir) 0)
-                  (Ok t)
-                  (Err (cat "fsync-dir failed: " dir)))
+                (if (fx>= (fd-fsync-dir dir) 0) (Ok t) (Err (cat "fsync-dir failed: " dir)))
                 (Err (cat "rename failed: " tmp " -> " path)))))))))
 
-  ;; Read entire regular file if it exists: only ENOENT (-2) yields (Ok nil); EACCES/EIO/etc fail loudly.
+  ;; Read regular file if present: ENOENT (-2) -> (Ok nil); other open/read errors fail loud.
   (def- read-optional-file ((path str)) -> (Result (? str) str) (!fs !try)
     (let ((fd (fd-open path 64 0)))
       (cond
         ((fx= fd -2) (Ok nil))
         ((fx< fd 0) (Err (cat "open failed (errno=" (str (fx- 0 fd)) "): " path)))
-        (t
-         (fd-close fd)
-         (let ((r (xa-try (lambda () -> str (read-file path)))))
-           (if (and (vecp r) (eq (at r 0) 'ok))
-             (Ok (at r 1))
-             (Err (cat "read failed: " path))))))))
+        (t (fd-close fd)
+           (let ((r (xa-try (lambda () -> str (read-file path)))))
+             (if (and (vecp r) (eq (at r 0) 'ok)) (Ok (at r 1))
+               (Err (cat "read failed: " path))))))))
 
   ;; Truncate wal.bin at valid-end bytes and fdatasync so torn trailing bytes are removed cleanly.
   (def- truncate-wal-file ((wal-path str) (valid-end i64)) -> (Result bool str) !fs
@@ -506,67 +479,90 @@
             ((fx> nt ct) (make-replayacc nt nv nvs (replayacc-last-idx acc)))
             (t (make-replayacc ct (if (null cv) nv cv) nvs (replayacc-last-idx acc))))))))
 
-  ;; O(1) structural pre-filter checking whether data at pos can begin a valid WAL frame within [pos, n).
-  (def- frame-header-plausible-p ((data str) (pos i64) (n i64)) -> bool
-    (if (fx> (fx+ pos 9) n)
-      nil
-      (let ((b0 (byte data pos))
-            (ty (byte data (fx+ pos 8))))
-        (if (or (fx> b0 2) (fx< ty 1) (fx> ty 3))
-          nil
-          (let* ((rlen (dec-u32 data pos))
-                 (rend (fx+ (fx+ pos 8) rlen)))
-            (cond
-              ((or (fx< rlen 1) (fx> rlen 33554432) (fx> rend n)) nil)
-              ((fx= ty 3) (fx= rlen 9))
-              ((fx= ty 1)
-               (and (fx>= rlen 22)
-                    (fx<= (byte data (fx+ pos 17)) 1)
-                    (let ((vcnt (dec-u32 data (fx+ pos 26))))
-                      (and (fx>= vcnt 0) (fx<= vcnt 4096) (fx= rlen (fx+ 22 (fx* vcnt 8)))))))
-              (t
-               (and (fx>= rlen 5)
-                    (let ((cnt (dec-u32 data (fx+ pos 9))))
-                      (and (fx>= cnt 0) (fx<= cnt 1048576)
-                           (if (fx= cnt 0) (fx= rlen 5) (fx>= rlen (fx+ 5 (fx* cnt 30))))))))))))))
-
-  ;; True when slice data[b0..b1) is a structurally well-formed WAL record payload (type 1, 2, or 3; zero substring!).
-  (def- valid-wal-body-p ((data str) (b0 i64) (b1 i64)) -> bool
-    (let ((n (fx- b1 b0)))
-      (if (fx< n 1) nil
-        (let ((typ (byte data b0)))
+  ;; True iff data[off..n) starts with a writer-plausible WAL header (complete or torn).
+  (def- torn-header-p ((data str) (off i64) (n i64)) -> bool
+    (let ((b0 (fx+ off (wal-hdr-bytes))))
+      (if (fx> b0 n) nil
+        (let ((rlen (dec-u32 data off)))
           (cond
-            ((fx= typ 1)
-             (let ((mr (dec-meta-body data (fx+ b0 1) b1)))
-               (and (not (null mr)) (fx= (at mr 3) b1))))
-            ((fx= typ 2)
-             (if (fx< n 5) nil
-               (let ((cnt (dec-u32 data (fx+ b0 1))))
-                 (and (fx<= cnt 1048576) (fx>= (valid-entries-loop data (fx+ b0 5) b1 cnt 0) 0)))))
-            ((fx= typ 3) (and (fx= n 9) (fx>= (dec-u60 data (fx+ b0 1)) 0)))
-            (t nil))))))
+            ((or (fx< rlen 1) (fx> rlen (wal-max-rec))) nil)
+            ((fx>= b0 n) t)
+            (t
+             (let ((ty (byte data b0)))
+               (cond
+                 ((fx= ty 3) (fx= rlen (wal-trunc-len)))
+                 ((fx= ty 1)
+                  (let ((mm (wal-meta-min-len)))
+                    (and (fx<= rlen (fx+ mm (fx* (wal-max-voters) 8)))
+                         (or (fx>= (fx+ b0 9) n) (fx<= (byte data (fx+ b0 9)) 1))
+                         (if (fx<= (fx+ b0 mm) n)
+                           (fx= rlen (fx+ mm (fx* (dec-u32 data (fx+ b0 18)) 8)))
+                           (fx>= rlen mm)))))
+                 ((fx= ty 2)
+                  (if (fx<= (fx+ b0 5) n)
+                    (let ((cnt (dec-u32 data (fx+ b0 1))))
+                      (if (fx= cnt 0) (fx= rlen 5)
+                        (fx>= rlen (fx+ 5 (fx* cnt (wal-min-entry-bytes))))))
+                    (fx>= rlen 5)))
+                 (t nil)))))))))
 
-  ;; Verify a contiguous chain of chained-CRC, structurally valid WAL frames from pos to exact EOF n.
-  ;; Returns (cons status remaining-crc-budget) where status is 'found, 'miss, or 'budget-exhausted.
-  (def- valid-frame-chain-p ((data str) (pos i64) (n i64) (prev-crc i64)
-                              (frames i64) (budget i64)) -> (pair sym i64)
-    (cond
-      ((fx= pos n) (cons (if (fx> frames 0) 'found 'miss) budget))
-      ((not (frame-header-plausible-p data pos n)) (cons 'miss budget))
-      (t
-       (let ((rlen (dec-u32 data pos)))
-         (if (fx< budget rlen)
-           (cons 'budget-exhausted 0)
-           (let* ((bstart (fx+ pos 8))
-                  (rend (fx+ bstart rlen))
-                  (rcrc (dec-u32 data (fx+ pos 4)))
-                  (budget1 (fx- budget (if (fx> rlen 0) rlen 1))))
-             (if (and (fx= (wal-body-crc-slice prev-crc rlen data bstart rend) rcrc)
-                      (valid-wal-body-p data bstart rend))
-               (valid-frame-chain-p data rend n rcrc (fx+ frames 1) budget1)
-               (cons 'miss budget1))))))))
+  ;; O(1) pre-filter: true if data at pos can start a valid WAL frame within [pos, n).
+  (def- frame-header-plausible-p ((data str) (pos i64) (n i64)) -> bool
+    (and (fx<= (fx+ pos 9) n) (torn-header-p data pos n)
+         (fx<= (fx+ (fx+ pos (wal-hdr-bytes)) (dec-u32 data pos)) n)))
 
-  ;; Bounded forward scan for a contiguous chain of chained-CRC WAL frames ending at exact EOF n.
+  ;; Return exact end offset of a complete, valid WAL body at b0 within [b0, end), or -1.
+  (def- wal-body-end ((data str) (b0 i64) (end i64)) -> i64
+    (if (fx>= b0 end) -1
+      (let* ((mx (wal-max-rec)) (tl (wal-trunc-len))
+             (lim (if (fx> (fx- end b0) mx) (fx+ b0 mx) end)) (typ (byte data b0)))
+        (cond
+          ((fx= typ 1)
+           (let ((mr (dec-meta-body data (fx+ b0 1) lim))) (if (null mr) -1 (at mr 3))))
+          ((fx= typ 2)
+           (if (fx> (fx+ b0 5) lim) -1
+             (let ((cnt (dec-u32 data (fx+ b0 1))))
+               (if (fx> cnt (wal-max-entries)) -1
+                 (wal-entries-end data (fx+ b0 5) lim cnt)))))
+          ((fx= typ 3)
+           (if (and (fx<= (fx+ b0 tl) lim) (fx>= (dec-u60 data (fx+ b0 1)) 0))
+             (fx+ b0 tl) -1))
+          (t -1)))))
+
+  ;; Probe one WAL frame at pos chained from prev-crc within budget.
+  (def- probe-valid-frame ((data str) (pos i64) (n i64) (prev-crc i64) (budget i64))
+      -> (values sym i64 i64 i64)
+    (if (not (frame-header-plausible-p data pos n)) (values 'miss pos prev-crc budget)
+      (let ((rlen (dec-u32 data pos)))
+        (if (fx< budget rlen) (values 'budget-exhausted pos prev-crc 0)
+          (let* ((b0 (fx+ pos (wal-hdr-bytes))) (b1 (fx+ b0 rlen))
+                 (rcrc (dec-u32 data (fx+ pos 4))) (rem (fx- budget rlen)))
+            (if (and (fx= (wal-body-crc-slice prev-crc rlen data b0 b1) rcrc)
+                     (fx= (wal-body-end data b0 b1) b1))
+              (values 'found b1 rcrc rem) (values 'miss pos prev-crc rem)))))))
+
+  ;; Verify a contiguous chain of chained-CRC, valid WAL frames from pos to exact EOF n.
+  (def- valid-frame-chain-p ((data str) (pos i64) (n i64) (prev-crc i64) (budget i64))
+      -> (pair sym i64)
+    (if (fx= pos n) (cons 'found budget)
+      (bind ((st sym) (rend i64) (rcrc i64) (b1 i64))
+            (probe-valid-frame data pos n prev-crc budget)
+        (if (eq st 'found) (valid-frame-chain-p data rend n rcrc b1) (cons st b1)))))
+
+  ;; Reconstruct chained CRCs across header-corrupted intact bodies from pos within budget.
+  (def- has-reconstructed-frame-after ((data str) (pos i64) (n i64) (prev-crc i64)
+                                       (budget i64) (seen bool)) -> sym
+    (let* ((b0 (fx+ pos (wal-hdr-bytes))) (b1 (wal-body-end data b0 n)))
+      (cond
+        ((fx< b1 0) 'none)
+        ((fx= b1 n) (if seen 'found 'none))
+        (t
+         (let ((crc1 (wal-body-crc-slice prev-crc (fx- b1 b0) data b0 b1)))
+           (bind ((st sym) (_r i64) (_c i64) (rem i64))
+                 (probe-valid-frame data b1 n crc1 budget)
+             (if (eq st 'miss) (has-reconstructed-frame-after data b1 n crc1 rem t) st)))))))
+
+  ;; Bounded scan for a chained-CRC suffix (or seedless >=2-frame chain when prev-crc < 0).
   (def- has-valid-frame-after-loop ((data str) (pos i64) (n i64) (prev-crc i64)
                                     (crc-budget i64) (steps-left i64)) -> sym
     (cond
@@ -575,33 +571,40 @@
       ((not (frame-header-plausible-p data pos n))
        (has-valid-frame-after-loop data (fx+ pos 1) n prev-crc crc-budget (fx- steps-left 1)))
       (t
-       (let ((res (valid-frame-chain-p data pos n prev-crc 0 crc-budget)))
+       (let ((res (if (fx< prev-crc 0)
+                    (let* ((b0 (fx+ pos (wal-hdr-bytes))) (b1 (fx+ b0 (dec-u32 data pos))))
+                      (bind ((st sym) (_r i64) (_c i64) (rem i64))
+                            (probe-valid-frame data b1 n (dec-u32 data (fx+ pos 4)) crc-budget)
+                        (cons (if (and (eq st 'found) (not (fx= (wal-body-end data b0 b1) b1)))
+                                'miss st) rem)))
+                    (valid-frame-chain-p data pos n prev-crc crc-budget))))
          (cond
            ((eq (car res) 'found) 'found)
            ((eq (car res) 'budget-exhausted) 'budget-exhausted)
-           (t (has-valid-frame-after-loop data (fx+ pos 1) n prev-crc (cdr res) (fx- steps-left 1))))))))
+           (t (has-valid-frame-after-loop data (fx+ pos 1) n prev-crc (cdr res)
+                (fx- steps-left 1))))))))
 
-  ;; Scan [pos, n - 9] for a contiguous chain of chained-CRC WAL frames ending cleanly at exact EOF n.
-  ;; Budgets scale linearly with file length n (steps=n, crc=n+32 MiB) and fail closed if exhausted.
-  (def- has-valid-frame-after ((data str) (pos i64) (n i64) (prev-crc i64)) -> sym
-    (has-valid-frame-after-loop data pos n prev-crc (fx+ n 33554432) n))
-
-  ;; Spill monotonic reverse WalEntry list mlog into affine !map m when an overwrite, gap, or truncate occurs.
-  ;; Insert oldest-to-newest (reversed first) or in any order since all indices in mlog are strictly distinct.
+  ;; Spill monotonic reverse WalEntry list mlog into affine !map m on overwrite/gap/truncate.
   (def- spill-mlog ((mlog (list WalEntry)) (m (!map i64 WalEntry))) -> (!map i64 WalEntry)
     (if (null mlog) m
       (let ((e (car mlog))) (spill-mlog (cdr mlog) (put m (walentry-index e) e)))))
 
-  ;; Finalize WAL replay entries: O(n) reverse on monotonic mlog (0 HAMT lookups!), else collect-post-snap from log.
+  ;; Finalize WAL replay entries: O(n) reverse on monotonic mlog, else collect-post-snap.
   (def- replay-finish-entries ((use-map bool) (mlog (list WalEntry)) (log (map i64 WalEntry))
                                (snap-idx i64) (last-idx i64)) -> (list WalEntry)
     (if use-map (collect-post-snap log snap-idx last-idx) (reverse mlog)))
 
-  ;; Classify a bad frame at off as torn tail or mid-WAL corruption, failing closed on scan budget.
+  ;; Classify a bad frame at off as torn tail or mid-WAL corruption, failing closed on budget.
   (def- classify-tail-scan ((data str) (off i64) (n i64) (rcrc i64) (prev-crc i64)
                             (acc ReplayAcc) (es (list WalEntry)) (err-msg str))
       -> (Result (tuple ReplayAcc (list WalEntry) i64 bool i64) str)
-    (let ((scan (has-valid-frame-after data (fx+ off 1) n rcrc)))
+    (let* ((budget (fx+ n (wal-scan-budget-extra)))
+           (rscan (has-reconstructed-frame-after data off n prev-crc budget nil))
+           (scan1 (if (eq rscan 'none)
+                    (has-valid-frame-after-loop data (fx+ off 1) n rcrc budget n) rscan))
+           (scan (if (and (eq scan1 'none) (not (torn-header-p data off n)))
+                   (has-valid-frame-after-loop data (fx+ off (wal-hdr-bytes)) n -1 budget n)
+                   scan1)))
       (cond
         ((eq scan 'found) (Err err-msg))
         ((eq scan 'budget-exhausted) (Err "wal recovery scan budget exhausted"))
@@ -661,11 +664,13 @@
                       (replay-wal-loop data noff n prev-crc acc (if (fx> idx last-idx) idx last-idx) snap-idx nfs t nil hdr log1)))))))))
       ((fx= off n)
        (Ok (vec (acc-with-idx acc last-idx) (replay-finish-entries use-map mlog log snap-idx last-idx) off nil prev-crc)))
-      ((fx< (fx- n off) 8)
-       (Ok (vec (acc-with-idx acc last-idx) (replay-finish-entries use-map mlog log snap-idx last-idx) off t prev-crc)))
+      ((fx< (fx- n off) (wal-hdr-bytes))
+       (Ok (vec (acc-with-idx acc last-idx)
+             (replay-finish-entries use-map mlog log snap-idx last-idx) off t prev-crc)))
       (t
-       (let ((rcrc (dec-u32 data (fx+ off 4))) (rlen (dec-u32 data off)) (b0 (fx+ off 8)))
-         (if (or (fx<= rlen 0) (fx> rlen 33554432) (fx> (fx+ b0 rlen) n))
+       (let ((rcrc (dec-u32 data (fx+ off 4))) (rlen (dec-u32 data off))
+             (b0 (fx+ off (wal-hdr-bytes))))
+         (if (or (fx<= rlen 0) (fx> rlen (wal-max-rec)) (fx> (fx+ b0 rlen) n))
            (classify-tail-scan data off n rcrc prev-crc (acc-with-idx acc last-idx)
              (replay-finish-entries use-map mlog log snap-idx last-idx)
              (cat "corrupted mid-wal frame length at offset " (str off)))
@@ -685,10 +690,10 @@
                       (cond
                         ((and (fx= cnt 0) (fx= rlen 5))
                          (replay-wal-loop data b1 n rcrc acc last-idx snap-idx 0 use-map mlog hdr1 log))
-                        ((and (fx>= cnt 1) (fx<= cnt 1048576))
+                        ((and (fx>= cnt 1) (fx<= cnt (wal-max-entries)))
                          (cond
                            ((fx>= b1 549755813888) (Err (cat "wal frame offset exceeds 512 GiB at offset " (str off))))
-                           ((or (fx< b1 n) (fx>= (valid-entries-loop data (fx+ b0 5) b1 cnt last-idx) 0))
+                           ((or (fx< b1 n) (fx= (wal-entries-end data (fx+ b0 5) b1 cnt) b1))
                             (cond
                               ((and (not use-map) (fx= cnt 1))
                                (bind ((noff i64) (idx i64) (ent (? WalEntry))) (dec-wal-entry data (fx+ b0 5) b1)
@@ -716,7 +721,7 @@
                       (if (null acc1)
                         (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx)
                         (replay-wal-loop data b1 n rcrc acc1 last-idx snap-idx 0 use-map mlog hdr1 log))))
-                   ((and (fx= typ 3) (fx= rlen 9))
+                   ((and (fx= typ 3) (fx= rlen (wal-trunc-len)))
                     (let ((keep (dec-u60 data (fx+ b0 1))))
                       (if (fx< keep 0)
                         (bad-body-res data off b1 n rcrc prev-crc acc use-map mlog log snap-idx last-idx)
@@ -753,10 +758,8 @@
     (let ((n (len blob)))
       (if (or (fx< n 28) (not (fx= (bytes-u32-at blob 0) 827216722)) (not (verify-crc blob)))
         (Err "corrupted snap.bin header or crc")
-        (let* ((end (fx- n 4))
-               (sidx (dec-u60 blob 4))
-               (stm (dec-u60 blob 12))
-               (vr (dec-voters blob 20 end)))
+        (let* ((end (fx- n 4)) (sidx (dec-u60 blob 4))
+               (stm (dec-u60 blob 12)) (vr (dec-voters blob 20 end)))
           (if (or (fx< sidx 0) (fx< stm 0) (null vr) (fx> (fx+ (cdr vr) 4) end))
             (Err "corrupted snap.bin voters")
             (let* ((kcnt (dec-u32 blob (cdr vr)))
@@ -765,23 +768,20 @@
                 (Err "corrupted snap.bin kv payload")
                 (Ok (vec sidx stm (car vr) (car kvr))))))))))
 
-  ;; Decode meta.bin bytes (v1 or v2 with immutable base-voters) into #(term voted-for voters base-voters) or Err.
+  ;; Decode meta.bin (v1 or v2 with base-voters) into #(term vf voters base-voters) or Err.
   (def- decode-meta-file ((blob str)) -> (Result (tuple i64 (? i64) (list i64) (list i64)) str)
     (let ((n (len blob)))
       (if (or (fx< n 29) (not (fx= (bytes-u32-at blob 0) 827608402)) (not (verify-crc blob)))
         (Err "corrupted meta.bin header or crc")
-        (let ((ver (dec-u32 blob 4))
-              (end (fx- n 4)))
+        (let ((ver (dec-u32 blob 4)) (end (fx- n 4)))
           (cond
             ((fx= ver 1)
              (let ((mr (dec-meta-body blob 8 end)))
-               (if (or (null mr) (not (fx= (at mr 3) end)))
-                 (Err "corrupted meta.bin body")
+               (if (or (null mr) (not (fx= (at mr 3) end))) (Err "corrupted meta.bin body")
                  (Ok (vec (at mr 0) (at mr 1) (at mr 2) nil)))))
             ((fx= ver 2)
              (let ((mr (dec-meta-body blob 8 end)))
-               (if (null mr)
-                 (Err "corrupted meta.bin body")
+               (if (null mr) (Err "corrupted meta.bin body")
                  (let ((br (dec-voters blob (at mr 3) end)))
                    (if (or (null br) (not (fx= (cdr br) end)))
                      (Err "corrupted meta.bin base-voters")
@@ -851,11 +851,8 @@
                      (u8-vec-make 8 0) (make-map))
               ((Err e) (Err e))
               ((Ok res)
-               (let* ((acc1 (at res 0))
-                      (es (at res 1))
-                      (valid-end (at res 2))
-                      (trunc-p (at res 3))
-                      (last-crc (at res 4))
+               (let* ((acc1 (at res 0)) (es (at res 1)) (valid-end (at res 2))
+                      (trunc-p (at res 3)) (last-crc (at res 4))
                       (tr-ok (if trunc-p (truncate-wal-file wal-path valid-end) (Ok t))))
                  (match tr-ok
                    ((Err e) (Err e))
@@ -952,16 +949,15 @@
                            (put (storehandles-fds h0) node-id new-fd)
                            (put (storehandles-crcs h0) node-id final-crc)))))))))))))))
 
-  ;; Append one pre-encoded chained WAL frame for nid, updating its chain CRC iff append-sync succeeds.
-  (def- append-chained-frame ((h StoreHandles) (nid i64) (fr (pair str i64))) -> (pair bool StoreHandles) !fs
-    (let* ((fds (storehandles-fds h))
-           (fd (get-or fds nid -1))
+  ;; Append one pre-encoded chained WAL frame for nid, updating its chain CRC on sync.
+  (def- append-chained-frame ((h StoreHandles) (nid i64) (fr (pair str i64)))
+      -> (pair bool StoreHandles) !fs
+    (let* ((fds (storehandles-fds h)) (fd (get-or fds nid -1))
            (ok (if (fx>= fd 0) (append-sync fd (car fr)) nil)))
-      (if ok
-        (cons t (make-storehandles fds (put (storehandles-crcs h) nid (cdr fr))))
+      (if ok (cons t (make-storehandles fds (put (storehandles-crcs h) nid (cdr fr))))
         (cons nil h))))
 
-  ;; Storage actor event loop owning all open WAL descriptors and chain CRCs for one persistent cluster.
+  ;; Storage actor event loop owning open WAL descriptors and chain CRCs for one cluster.
   (def- store-actor-loop ((data-dir str) (h StoreHandles)) -> sym (!fs !actors !try)
     (recv-match
       ((StoreInitNode nid dflt reply-to)
@@ -970,42 +966,34 @@
        (let* ((ndir (raft-store-node-dir data-dir nid))
               (prev (get-or (storehandles-crcs h) nid (wal-init-crc)))
               (res1 (append-chained-frame h nid (encode-wal-meta prev term vf voters)))
-              (ok1 (car res1))
-              (h1 (cdr res1))
-              (ok2 (if ok1
+              (ok2 (if (car res1)
                      (match (write-atomic ndir (cat ndir "/meta.bin")
                               (encode-meta-file term vf voters base-voters))
                        ((Ok _) t) ((Err _) nil))
                      nil)))
          (send reply-to (StoreAck ok2 (if ok2 "" "save-meta failed")))
-         (store-actor-loop data-dir h1)))
+         (store-actor-loop data-dir (cdr res1))))
       ((StoreAppend nid entries reply-to)
        (if (null entries)
-         (progn
-           (send reply-to (StoreAck t ""))
-           (store-actor-loop data-dir h))
+         (progn (send reply-to (StoreAck t "")) (store-actor-loop data-dir h))
          (let* ((prev (get-or (storehandles-crcs h) nid (wal-init-crc)))
-                (res (append-chained-frame h nid (encode-wal-append prev entries)))
-                (ok (car res)))
-           (send reply-to (StoreAck ok (if ok "" "wal-append failed")))
+                (res (append-chained-frame h nid (encode-wal-append prev entries))))
+           (send reply-to (StoreAck (car res) (if (car res) "" "wal-append failed")))
            (store-actor-loop data-dir (cdr res)))))
       ((StoreTruncate nid keep-idx reply-to)
        (let* ((prev (get-or (storehandles-crcs h) nid (wal-init-crc)))
-              (res (append-chained-frame h nid (encode-wal-truncate prev keep-idx)))
-              (ok (car res)))
-         (send reply-to (StoreAck ok (if ok "" "wal-truncate failed")))
+              (res (append-chained-frame h nid (encode-wal-truncate prev keep-idx))))
+         (send reply-to (StoreAck (car res) (if (car res) "" "wal-truncate failed")))
          (store-actor-loop data-dir (cdr res))))
       ((StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to)
        (store-actor-loop data-dir
          (handle-save-snap data-dir h nid term vf voters sidx sterm svoters skv rem reply-to)))
       ((StoreCloseNode nid reply-to)
        (let ((h1 (close-node-handle h nid)))
-         (send reply-to (StoreAck t ""))
-         (store-actor-loop data-dir h1)))
+         (send reply-to (StoreAck t "")) (store-actor-loop data-dir h1)))
       ((StoreShutdown reply-to)
        (close-all-fds (storehandles-fds h) (map-keys (storehandles-fds h)))
-       (send reply-to (StoreAck t ""))
-       'stopped)))
+       (send reply-to (StoreAck t "")) 'stopped)))
 
   ;; Forward msg to the dedicated storage worker actor for nid, spawning it lazily on first use.
   (def- dispatch-to-node ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))

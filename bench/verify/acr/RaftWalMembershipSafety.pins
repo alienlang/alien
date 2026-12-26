@@ -1,0 +1,22 @@
+;;; bench/verify/acr/RaftWalMembershipSafety.pins -- Live constant pin manifest
+;;; Pins the Lean 4 toolchain version and live Raft WAL recovery / election lease constants
+;;; across `lib/acr_raft_store.aln` and `lib/acr_raft_wire.aln` against
+;;; `bench/verify/acr/RaftWalMembershipSafety.lean` (`bench/verify/check-lean-pins.aln`).
+
+(lean-pins
+  (lean-version "4.36.0")
+  (lean-file "bench/verify/acr/RaftWalMembershipSafety.lean")
+  (const "lib/acr_raft_store.aln" "wal-init-crc" "Rwl2WalRecovery.walInitCrc" 1381452850)
+  (const "lib/acr_raft_store.aln" "wal-max-rec" "Rwl2WalRecovery.maxRec" 33554432)
+  (const "lib/acr_raft_store.aln" "wal-scan-budget-extra"
+    "Rwl2WalRecovery.scanBudgetExtra" 33554432)
+  (const "lib/acr_raft_store.aln" "wal-hdr-bytes" "Rwl2WalRecovery.walHdrBytes" 8)
+  (const "lib/acr_raft_store.aln" "wal-meta-min-len" "Rwl2WalRecovery.walMetaMinLen" 22)
+  (const "lib/acr_raft_store.aln" "wal-max-voters" "Rwl2WalRecovery.walMaxVoters" 4096)
+  (const "lib/acr_raft_store.aln" "wal-max-entries" "Rwl2WalRecovery.walMaxEntries" 1048576)
+  (const "lib/acr_raft_store.aln" "wal-min-entry-bytes"
+    "Rwl2WalRecovery.walMinEntryBytes" 33)
+  (const "lib/acr_raft_store.aln" "wal-trunc-len" "Rwl2WalRecovery.walTruncLen" 9)
+  (const "lib/acr_raft_store.aln" "wal-u60-hi-lim" "Rwl2WalRecovery.walU60HiLim" 268435456)
+  (const "lib/acr_raft_wire.aln" "min-election-ticks"
+    "SingleServerMembership.minElectionTicks" 6))
