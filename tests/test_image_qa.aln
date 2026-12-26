@@ -225,6 +225,194 @@
          (_26 (expect-err "diff dim mismatch" (qa/diff base ra1 (qa/default-diff-opts)) "identical dimensions")))
     t))
 
+;; Stateless pseudo-random value in [0, n) for draw i of stream seed.
+(def- rnd ((seed i64) (i i64) (n i64)) -> i64
+  (let* ((x (fxand (fx+ (fx* (fx+ seed 1) 1103515245) (fx* (fx+ i 1) 1640531527)) 2147483647))
+         (y (fxand (fx* (fxxor x (fxshr x 15)) 1181783497) 2147483647)))
+    (fxmod (fxxor y (fxshr y 13)) n)))
+
+;; Whether pixel p of an npix-pixel image is edited: kind 0 none, 1 one pixel, 2 sparse, 3 alternating, 4 and up all.
+(def- edited-p ((kind i64) (seed i64) (p i64) (npix i64)) -> bool
+  (cond
+    ((fx= kind 0) nil)
+    ((fx= kind 1) (fx= p (rnd seed 7 npix)))
+    ((fx= kind 2) (fx= (rnd (fx+ seed 50) p 8) 0))
+    ((fx= kind 3) (fx= (fxand p 1) 1))
+    (t t)))
+
+;; Channel c of pixel p. Kind 5 edits only alpha and kind 6 makes edits of at most 4 that straddle small thresholds.
+;; Even seeds have opaque base alpha, so RGB8 and RGBA8 versions of one image can be equal.
+(def- rand-chan ((kind i64) (seed i64) (p i64) (c i64) (npix i64)) -> i64
+  (let ((base (if (and (fx= c 3) (fx= (fxand seed 1) 0)) 255 (rnd seed (fx+ (fx* p 4) c) 256)))
+        (r (rnd (fx+ seed 900) (fx+ (fx* p 4) c) 256)))
+    (cond
+      ((not (edited-p kind seed p npix)) base)
+      ((fx= kind 5) (if (fx= c 3) r base))
+      ((fx= kind 6) (if (fx>= base 128) (fx- base (fxmod r 5)) (fx+ base (fxmod r 5))))
+      (t r))))
+
+;; Fill bytes [i..tot) of a random image with ch channels.
+(def- rand-fill ((buf !u8-vec) (i i64) (tot i64) (ch i64) (kind i64) (seed i64)) -> !u8-vec
+  (if (fx>= i tot)
+    buf
+    (rand-fill (u8-vec-set buf i (rand-chan kind seed (fx/ i ch) (fxmod i ch) (fx/ tot ch)))
+               (fx+ i 1) tot ch kind seed)))
+
+;; Build a w x h random image. Kind 0 is the base image of seed and other kinds edit it.
+(def- rand-image ((w i64) (h i64) (ch i64) (kind i64) (seed i64)) -> img/Image
+  (let ((tot (fx* ch (fx* w h))))
+    (ok-img "rand image" (img/image-make w h ch 8 (rand-fill (u8-vec-make tot 0) 0 tot ch kind seed)))))
+
+;; Smaller and larger of two integers.
+(def- min-of ((a i64) (b i64)) -> i64
+  (if (fx< a b) a b))
+
+(def- max-of ((a i64) (b i64)) -> i64
+  (if (fx> a b) a b))
+
+;; Reference totals: max delta, delta sum, changed pixels and inclusive changed bounds (min-x is -1 when unchanged).
+(struct RefAcc
+  (mx i64)
+  (sum i64)
+  (chg i64)
+  (x0 i64)
+  (y0 i64)
+  (x1 i64)
+  (y1 i64))
+
+;; Sum channel c over block [x0..x1) x [y..y1), counting missing alpha as 255.
+(def- ref-sum ((im img/Image) (c i64) (x0 i64) (x1 i64) (y1 i64) (x i64) (y i64) (acc i64)) -> i64
+  (cond
+    ((fx>= y y1) acc)
+    ((fx>= x x1) (ref-sum im c x0 x1 y1 x0 (fx+ y 1) acc))
+    (t (ref-sum im c x0 x1 y1 (fx+ x 1) y
+                (fx+ acc (if (fx>= c (img/image-channels im)) 255 (img/image-sample-at im x y c)))))))
+
+;; Absolute difference of the rounded means of channel c over one block. A 1x1 block gives the plain pixel delta.
+(def- ref-delta ((a img/Image) (b img/Image) (c i64) (x0 i64) (x1 i64) (y0 i64) (y1 i64)) -> i64
+  (let* ((n (fx* (fx- x1 x0) (fx- y1 y0)))
+         (ma (fx/ (fx+ (fx* 2 (ref-sum a c x0 x1 y1 x0 y0 0)) n) (fx* 2 n)))
+         (mb (fx/ (fx+ (fx* 2 (ref-sum b c x0 x1 y1 x0 y0 0)) n) (fx* 2 n))))
+    (max-of (fx- ma mb) (fx- mb ma))))
+
+;; Fold every side x side block into acc with one record per block and no shortcuts.
+(def- ref-scan ((a img/Image) (b img/Image) (side i64) (alpha bool) (thresh i64) (x i64) (y i64) (acc RefAcc)) -> RefAcc
+  (let ((w (img/image-width a))
+        (h (img/image-height a)))
+    (cond
+      ((fx>= y h) acc)
+      ((fx>= x w) (ref-scan a b side alpha thresh 0 (fx+ y side) acc))
+      (t
+       (let* ((x1 (min-of (fx+ x side) w))
+              (y1 (min-of (fx+ y side) h))
+              (n (fx* (fx- x1 x) (fx- y1 y)))
+              (r (ref-delta a b 0 x x1 y y1))
+              (g (ref-delta a b 1 x x1 y y1))
+              (bl (ref-delta a b 2 x x1 y y1))
+              (al (if alpha (ref-delta a b 3 x x1 y y1) 0))
+              (m (max-of (max-of r g) (max-of bl al)))
+              (mx (max-of m (refacc-mx acc)))
+              (sum (fx+ (refacc-sum acc) (fx* n (fx+ (fx+ r g) (fx+ bl al)))))
+              (new-p (fx< (refacc-x0 acc) 0))
+              (next (if (fx> m thresh)
+                      (make-refacc mx sum (fx+ (refacc-chg acc) n)
+                                   (if new-p x (min-of x (refacc-x0 acc)))
+                                   (if new-p y (min-of y (refacc-y0 acc)))
+                                   (max-of (fx- x1 1) (refacc-x1 acc))
+                                   (max-of (fx- y1 1) (refacc-y1 acc)))
+                      (make-refacc mx sum (refacc-chg acc) (refacc-x0 acc) (refacc-y0 acc)
+                                   (refacc-x1 acc) (refacc-y1 acc)))))
+         (ref-scan a b side alpha thresh (fx+ x side) y next))))))
+
+;; Build the full report the reference expects for a, b and opts.
+(def- ref-diff ((a img/Image) (b img/Image) (opts qa/DiffOpts)) -> qa/DiffReport
+  (let* ((aa (qa/diffopts-aa-tolerant opts))
+         (alpha (qa/diffopts-include-alpha opts))
+         (acc (ref-scan a b (if aa 4 1) alpha (qa/diffopts-channel-threshold opts) 0 0
+                        (make-refacc 0 0 0 -1 -1 -1 -1)))
+         (w (img/image-width a))
+         (h (img/image-height a))
+         (tot (fx* w h))
+         (box (if (fx< (refacc-x0 acc) 0)
+                (qa/make-diffbbox nil 0 0 0 0)
+                (qa/make-diffbbox t (refacc-x0 acc) (refacc-y0 acc) (refacc-x1 acc) (refacc-y1 acc)))))
+    (qa/make-diffreport w h aa (refacc-mx acc)
+                        (f64/ (f64 (refacc-sum acc)) (f64 (fx* tot (if alpha 4 3))))
+                        (refacc-chg acc) tot
+                        (f64/ (f64* (f64 (refacc-chg acc)) 100.0) (f64 tot)) box)))
+
+;; Compare diff with the reference for option combination k: tolerant mode, alpha and threshold.
+;; Returns 1 when deltas exist but none exceeds the threshold, so the caller can prove that case was reached.
+(def- check-combo ((a img/Image) (b img/Image) (label str) (k i64)) -> i64
+  (let* ((opts (qa/make-diffopts (fx= (fxand k 1) 1) (at #(0 1 3 100 254 255) (fx/ k 4)) (fx= (fxand k 2) 2)))
+         (got (ok-diff label (qa/diff a b opts)))
+         (_ (assert-eq (cat label " combo=" (str k)) (ref-diff a b opts) got)))
+    (if (and (fx> (qa/diffreport-max-channel-delta got) 0) (fx= (qa/diffreport-changed-pixels got) 0)) 1 0)))
+
+;; Run all 24 option combinations on one image pair and add up the below-threshold cases.
+(def- check-combos ((a img/Image) (b img/Image) (label str) (k i64) (acc i64)) -> i64
+  (if (fx>= k 24) acc (check-combos a b label (fx+ k 1) (fx+ acc (check-combo a b label k)))))
+
+;; Cover every edit kind with every RGB8/RGBA8 pairing on sizes from 1x1 up to 21x11. Widths 7 and 8 sit on the two
+;; sides of the switch from the narrow to the wide loop and each run with both opaque and random base alpha.
+(def- diff-ref-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((kind (fxmod i 7))
+           (pairing (fxand (fx/ i 7) 3))
+           (seed (fx/ i 28))
+           (w (at #(1 2 3 4 7 8 9 21 8 7 16 5) seed))
+           (h (if (fx= seed 0) 1 (fx+ 1 (rnd i 2 11))))
+           (a (rand-image w h (if (fx< pairing 2) 4 3) 0 seed))
+           (b (rand-image w h (if (fx= (fxand pairing 1) 0) 4 3) kind seed)))
+      (diff-ref-loop (fx+ i 1) n (check-combos a b (cat "diff vs reference case=" (str i)) 0 acc)))))
+
+;; Fill a 256x256 RGBA8 image so that the pair (side 0, side 1) puts every combination of two byte values in each channel.
+(def- pairs-fill ((buf !u8-vec) (i i64) (side i64)) -> !u8-vec
+  (if (fx>= i 262144)
+    buf
+    (let* ((c (fxand i 3))
+           (x (fxand (fxshr i 2) 255))
+           (y (fxshr i 10))
+           (v (if (fx= (fxxor side (fxand c 1)) 0) x y)))
+      (pairs-fill (u8-vec-set buf i (if (fx= c 2) (fxxor v (fx* side 85)) v)) (fx+ i 1) side))))
+
+;; Check the packed channel arithmetic on all 65,536 pairs of byte values, at thresholds 0, 100 and 254.
+(def- test-diff-all-byte-pairs () -> bool
+  (let* ((a (ok-img "pairs a" (qa/make-rgba8 256 256 (pairs-fill (u8-vec-make 262144 0) 0 0))))
+         (b (ok-img "pairs b" (qa/make-rgba8 256 256 (pairs-fill (u8-vec-make 262144 0) 0 1)))))
+    (check-combo a b "byte pairs" 2)
+    (check-combo a b "byte pairs" 14)
+    (check-combo a b "byte pairs" 16)
+    t))
+
+;; Build a w x 2 black image, with byte off set to 1 when off is not negative.
+(def- one-byte-image ((w i64) (ch i64) (off i64)) -> img/Image
+  (let* ((tot (fx* 2 (fx* w ch)))
+         ((buf !u8-vec) (u8-vec-make tot 0)))
+    (ok-img "one byte" (img/image-make w 2 ch 8 (if (fx< off 0) buf (u8-vec-set buf off 1))))))
+
+;; Check that a change to only the first or only the last byte of a row is found, at every width up to 20.
+(def- test-diff-row-end-bytes ((w i64) (ch i64)) -> bool
+  (cond
+    ((fx> w 20) t)
+    (t
+     (let* ((row-b (fx* w ch))
+            (a (one-byte-image w ch -1)))
+       (check-combo a (one-byte-image w ch 0) "row first byte" 2)
+       (check-combo a (one-byte-image w ch (fx- row-b 1)) "row last byte" 2)
+       (check-combo a (one-byte-image w ch (fx- (fx* 2 row-b) 1)) "image last byte" 2)
+       (test-diff-row-end-bytes (fx+ w 1) ch)))))
+
+;; Test every report field against the reference, and refuse buffers that do not match their dimensions.
+(def- test-diff-matches-reference () -> bool
+  (let* ((quiet (diff-ref-loop 0 336 0))
+         (_1 (assert-true "some cases stay below the threshold" (fx> quiet 0)))
+         (_2 (expect-err "undersized rgba8" (qa/make-rgba8 3 3 (u8-vec-make 35 0)) "length"))
+         (_3 (expect-err "undersized rgb8" (qa/make-rgb8 3 3 (u8-vec-make 26 0)) "length"))
+         (_4 (expect-err "oversized rgb8" (qa/make-rgb8 3 3 (u8-vec-make 28 0)) "length")))
+    t))
+
 ;; Test strict 256 MiB decoded buffer cap refusals (without allocating oversize buffers).
 (def- test-oversize-cap () -> bool
   (let* ((_1 (expect-err "cap 9000x9000 RGBA8 (>256 MiB)" (qa/check-cap 9000 9000 4) "256 MiB"))
@@ -256,6 +444,10 @@
   (test-crop)
   (test-contact-sheet)
   (test-exact-and-aa-diff)
+  (test-diff-matches-reference)
+  (test-diff-all-byte-pairs)
+  (test-diff-row-end-bytes 1 3)
+  (test-diff-row-end-bytes 1 4)
   (test-oversize-cap)
   (test-cmyk8-rejected)
   t)
