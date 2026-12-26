@@ -425,6 +425,38 @@ theorem lasterr_mode_c_rejects_dead_code_spoof :
     let gC := { posWasmRoles with gLeafErr := some 7 }
     checkWasmLastErrorBody { localTypes := [], insts := [
       .i32Const 0, .returnOp, .globalGet 7, .i64Const (-3), .arithOp 0x51, .memCopy, .endOp] } mC gC = false := rfl
+theorem lasterr_mode_c_hoisted_positive_and_mutants :
+    let mC := { posAdd2Manifest with useLe := true, reuseP := true, pfxAddr := 2240600, ovfRawAddr := 2240620, ovfRawLen := 99 }
+    let gC := { posWasmRoles with gLeafErr := some 7 }
+    let hoistedTail : List WasmInst := [
+      .globalGet 7, .i64Const (-1), .arithOp 0x51, .ifOp (-1),
+      .localGet 0, .i32Const 2240600, .i32Const 11, .memCopy,
+      .i32Const 2232331, .i32Const 2240620, .i32Const 99, .memCopy, .localGet 0,
+      .elseOp, .globalGet 7, .i64Const (-3), .arithOp 0x51, .ifOp (-1),
+      .localGet 0, .memLoad 0x2d 0 0, .ifOp (-1), .localGet 0, .elseOp, .i32Const 0, .endOp,
+      .elseOp, .i32Const 0, .endOp, .endOp, .endOp]
+    let mutatedSetTail : List WasmInst := [
+      .globalGet 7, .i64Const (-1), .arithOp 0x51, .ifOp (-1),
+      .localGet 0, .i32Const 2240600, .i32Const 11, .memCopy,
+      .i32Const 2232331, .i32Const 2240620, .i32Const 99, .memCopy,
+      .i32Const 0, .localSet 0, .localGet 0,
+      .elseOp, .globalGet 7, .i64Const (-3), .arithOp 0x51, .ifOp (-1),
+      .localGet 0, .memLoad 0x2d 0 0, .ifOp (-1), .localGet 0, .elseOp, .i32Const 0, .endOp,
+      .elseOp, .i32Const 0, .endOp, .endOp, .endOp]
+    let mutatedTeeTail : List WasmInst := [
+      .globalGet 7, .i64Const (-1), .arithOp 0x51, .ifOp (-1),
+      .localGet 0, .i32Const 2240600, .i32Const 11, .memCopy,
+      .i32Const 2232331, .i32Const 2240620, .i32Const 99, .memCopy, .i32Const 0, .localTee 0,
+      .elseOp, .globalGet 7, .i64Const (-3), .arithOp 0x51, .ifOp (-1),
+      .localGet 0, .memLoad 0x2d 0 0, .ifOp (-1), .localGet 0, .elseOp, .i32Const 0, .endOp,
+      .elseOp, .i32Const 0, .endOp, .endOp, .endOp]
+    checkWasmLastErrorBody { localTypes := [0x7f], insts := [.i32Const 2232320, .localSet 0] ++ hoistedTail } mC gC = true ∧
+    checkWasmLastErrorBody { localTypes := [0x7f], insts := [.i32Const 2232321, .localSet 0] ++ hoistedTail } mC gC = false ∧
+    checkWasmLastErrorBody { localTypes := [0x7f], insts := hoistedTail } mC gC = false ∧
+    checkWasmLastErrorBody { localTypes := [0x7e], insts := [.i32Const 2232320, .localSet 0] ++ hoistedTail } mC gC = false ∧
+    checkWasmLastErrorBody { localTypes := [0x7f], insts := [.i32Const 2232320, .localSet 0] ++ mutatedSetTail } mC gC = false ∧
+    checkWasmLastErrorBody { localTypes := [0x7f], insts := [.i32Const 2232320, .localSet 0] ++ mutatedTeeTail } mC gC = false :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 -- Round 4 Panel A C-C: `br` excess stack values MUST be unwound (cannot smuggle lower stack value!)
 theorem r4_br_excess_stack_rejected :
@@ -841,6 +873,343 @@ theorem inlined_leaf_strip_guards_pinned : let g : GlobalRoleMap := { posWasmRol
     checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2 f2Air 6 = false :=
   ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
    by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+-- Soundness of dropped `.localTee 0` in `--wasm-no-eh --lib` inlined leaf exports:
+-- positive controls (stack-only use + overwrite-before-read) pass full `checkWasmMod = true`,
+-- while reading stale untagged `local 0` before overwriting `local 0` is rejected (`checkWasmMod = false`).
+theorem inlined_leaf_dropped_tee_stale_local_rejected :
+    let g : GlobalRoleMap := { posWasmRoles with gLeafErr := some 16 }
+    let prefixBytes : List UInt8 :=
+      [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+       0x01, 0x06, 0x01, 0x60, 0x01, 0x7e, 0x01, 0x7e,
+       0x03, 0x02, 0x01, 0x00,
+       0x05, 0x04, 0x01, 0x00, 0x80, 0x01,
+       0x06, 0x6b, 0x11,
+         0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b,
+         0x7e, 0x01, 0x42, 0x80, 0xa0, 0xc8, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x80, 0xe0, 0xff, 0x03, 0x0b,
+         0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b,
+         0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b,
+         0x7e, 0x01, 0x42, 0xff, 0xdf, 0xff, 0x03, 0x0b, 0x7e, 0x01, 0x42, 0xfe, 0xdf, 0xff, 0x03, 0x0b,
+         0x7e, 0x01, 0x42, 0xfc, 0xdf, 0xff, 0x03, 0x0b, 0x7e, 0x01, 0x42, 0xf8, 0xdf, 0xff, 0x03, 0x0b,
+         0x7e, 0x01, 0x42, 0xf0, 0xdf, 0xff, 0x03, 0x0b, 0x7f, 0x01, 0x41, 0x00, 0x0b,
+         0x7e, 0x01, 0x42, 0x00, 0x0b,
+       0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00]
+    let leafPfx : List UInt8 :=
+      [0x00,
+       0x20, 0x00, 0x23, 0x10, 0x84, 0x42, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x56, 0x04, 0x40,
+       0x20, 0x00, 0x42, 0x01, 0x42, 0x3c, 0x86, 0x7c, 0x42, 0x3d, 0x88, 0xa7,
+       0x04, 0x40, 0x42, 0x7f, 0x24, 0x10, 0x00, 0x0b,
+       0x42, 0x00, 0x24, 0x10, 0x0b,
+       0x20, 0x00, 0x42, 0x03, 0x86]
+    let mkLeaf (tail : List UInt8) : List UInt8 :=
+      let body := leafPfx ++ tail
+      let codeBody := [0x01] ++ ulebBytes body.length ++ body
+      prefixBytes ++ [0x0a] ++ ulebBytes codeBody.length ++ codeBody
+    let okBytes := mkLeaf [0x42, 0x08, 0x7c, 0x42, 0x03, 0x87, 0x0b]
+    let ovrBytes := mkLeaf [0x42, 0x08, 0x7c, 0x22, 0x00, 0x20, 0x00, 0x7c, 0x42, 0x03, 0x87, 0x0b]
+    let badBytes := mkLeaf [0x20, 0x00, 0x7c, 0x42, 0x03, 0x87, 0x0b]
+    let okBT := ByteTree.ofByteList okBytes
+    let ovrBT := ByteTree.ofByteList ovrBytes
+    let badBT := ByteTree.ofByteList badBytes
+    let mLeaf : TvManifest :=
+      { roots := ["f"], needsRuntimeInit := false, initRoot := none,
+        allExports := [{ name := "f", kind := 0, funcIdx := 0, paramTypes := [0x7e], retTypes := [0x7e] }],
+        certifiedExports := [("f", 0, "f")], userFnMap := [], lastErrExportIdx := 0, exitCodeExportIdx := 0,
+        useLe := true, reuseP := false, transcript := [], wasmLayout := posWasmLayout }
+    let optOk : AirMod :=
+      { funcs := [{ name := "f", params := [0], blks := [
+          { blkId := 0, params := [],
+            insts := [{ dst := 1, op := .const64 8 }, { dst := 2, op := .bin .add 0 1 }],
+            term := .ret [2] }] }] }
+    let optOvr : AirMod :=
+      { funcs := [{ name := "f", params := [0], blks := [
+          { blkId := 0, params := [],
+            insts := [{ dst := 1, op := .const64 8 }, { dst := 2, op := .bin .add 0 1 }, { dst := 3, op := .bin .add 2 2 }],
+            term := .ret [3] }] }] }
+    let optBad : AirMod :=
+      { funcs := [{ name := "f", params := [0], blks := [
+          { blkId := 0, params := [],
+            insts := [{ dst := 1, op := .bin .add 0 0 }],
+            term := .ret [1] }] }] }
+    validateWasmModuleFull okBT okBytes.length = true ∧
+    validateWasmModuleFull ovrBT ovrBytes.length = true ∧
+    validateWasmModuleFull badBT badBytes.length = true ∧
+    checkWasmMod optOk okBT okBytes.length mLeaf g {} = true ∧
+    checkWasmMod optOvr ovrBT ovrBytes.length mLeaf g {} = true ∧
+    checkWasmMod optBad badBT badBytes.length mLeaf g {} = false :=
+  ⟨by decide +kernel, by decide +kernel, by decide +kernel,
+   by decide +kernel, by decide +kernel, by decide +kernel⟩
+
+-- Hoisted constant initializers before `--wasm-no-eh --wasm-compact` inlined leaf range checks:
+-- valid hoisted `i64.const` and `i32.const` into non-param, non-`kl` locals pass, while hoisting into
+-- a param (`< arity`), colliding with `kl` (isolated by reading `local 3`), or hoisting a wrong constant
+-- is rejected fail-closed.
+theorem inlined_leaf_hoisted_const_guards_pinned :
+    let g : GlobalRoleMap := { posWasmRoles with gLeafErr := some 16 }
+    let typesArr : Array WasmFuncType := #[{ params := [0x7e, 0x7e], rets := [0x7e] }]
+    let funcTypesArr : Array Nat := #[0, 0, 0, 0, 0, 0, 0]
+    let f2Air : AirFn :=
+      { name := "f2", params := [0, 1], blks := [
+          { blkId := 0, params := [],
+            insts := [{ dst := 2, op := .const64 8589934584 }, { dst := 3, op := .bin .add 0 1 },
+                      { dst := 4, op := .bin .bitAnd 3 2 }],
+            term := .ret [4] }] }
+    let f2I32Air : AirFn :=
+      { name := "f2i32", params := [0, 1], blks := [
+          { blkId := 0, params := [],
+            insts := [{ dst := 2, op := .const64 80 }, { dst := 3, op := .bin .add 0 1 },
+                      { dst := 4, op := .bin .bitAnd 3 2 }],
+            term := .ret [4] }] }
+    let ovf2 : List WasmInst := [
+      .localGet 0, .localGet 1, .arithOp 0x84, .globalGet 16, .arithOp 0x84,
+      .i64Const 1152921504606846975, .arithOp 0x56, .ifOp (-64),
+      .i64Const 1, .i64Const 60, .arithOp 0x86, .localTee 3, .localGet 0, .arithOp 0x7c,
+      .localGet 1, .localGet 3, .arithOp 0x7c, .arithOp 0x84,
+      .i64Const 61, .arithOp 0x88, .arithOp 0xa7,
+      .ifOp (-64), .i64Const (-1), .globalSet 16, .wasmTrap, .endOp,
+      .i64Const 0, .globalSet 16, .endOp,
+      .localGet 0, .i64Const 3, .arithOp 0x86, .localSet 0,
+      .localGet 1, .i64Const 3, .arithOp 0x86, .localSet 1]
+    let tailOk : List WasmInst := [.localGet 0, .localGet 1, .arithOp 0x7c, .localGet 2, .arithOp 0x83,
+      .i64Const 3, .arithOp 0x87, .endOp]
+    let tailKl : List WasmInst := [.localGet 0, .localGet 1, .arithOp 0x7c, .localGet 3, .arithOp 0x83,
+      .i64Const 3, .arithOp 0x87, .endOp]
+    let tailI32 (idx : Nat) : List WasmInst :=
+      [.localGet 0, .localGet 1, .arithOp 0x7c, .localGet idx, .arithOp 0xad, .arithOp 0x83,
+       .i64Const 3, .arithOp 0x87, .endOp]
+    let bOk : WasmFuncBody := { localTypes := [0x7e, 0x7e], insts := [.i64Const 8589934584, .localSet 2] ++ ovf2 ++ tailOk }
+    let bBadParam : WasmFuncBody := { localTypes := [0x7e, 0x7e], insts := [.i64Const 8589934584, .localSet 0] ++ ovf2 ++ tailOk }
+    let bBadKl : WasmFuncBody := { localTypes := [0x7e, 0x7e], insts := [.i64Const 8589934584, .localSet 3] ++ ovf2 ++ tailKl }
+    let bI32Ok : WasmFuncBody := { localTypes := [0x7f, 0x7e], insts := [.i32Const 80, .localSet 2] ++ ovf2 ++ tailI32 2 }
+    let bI32BadParam : WasmFuncBody := { localTypes := [0x7f, 0x7e], insts := [.i32Const 80, .localSet 0] ++ ovf2 ++ tailI32 2 }
+    let bI32BadKl : WasmFuncBody := { localTypes := [0x7f, 0x7e], insts := [.i32Const 80, .localSet 3] ++ ovf2 ++ tailI32 3 }
+    let bI32BadVal : WasmFuncBody := { localTypes := [0x7f, 0x7e], insts := [.i32Const 72, .localSet 2] ++ ovf2 ++ tailI32 2 }
+    let bodiesArr : Array (Option WasmFuncBody) :=
+      #[some bOk, some bBadParam, some bBadKl, some bI32Ok, some bI32BadParam, some bI32BadKl, some bI32BadVal]
+    let m2 : AirMod := { funcs := [f2Air] }
+    let m2I32 : AirMod := { funcs := [f2I32Air] }
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2 f2Air 0 = true ∧
+    stripNoEhInlinedLeafBody? g 2 bBadParam.insts = none ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2 f2Air 1 = false ∧
+    stripNoEhInlinedLeafBody? g 2 bBadKl.insts = none ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2 f2Air 2 = false ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2I32 f2I32Air 3 = true ∧
+    stripNoEhInlinedLeafBody? g 2 bI32BadParam.insts = none ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2I32 f2I32Air 4 = false ∧
+    stripNoEhInlinedLeafBody? g 2 bI32BadKl.insts = none ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2I32 f2I32Air 5 = false ∧
+    checkWasmInlinedLeafExport typesArr funcTypesArr bodiesArr .empty .empty g posWasmLayout m2I32 f2I32Air 6 = false :=
+  ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+-- Matched positive controls + Wasm-type-valid negative mutants for `.returnCall` tail-call
+-- shapes (`checkStackTrapTarget`, `checkTrapStubBody`, `checkWriteCstrFn`, `checkFatalNlFn`,
+-- `checkFatalStrFn`, `checkStubBody (.chkTag 0)`) and commuted `rt_fatal_nl` shapes:
+-- valid `.returnCall` and commuted tails pass, while wrong/unverified callees, mismatched
+-- `proF`/`epiF` frame-size byte counts, wrong `fdN3`, and non-newline strings are rejected.
+theorem wasm_return_call_and_fatal_nl_guards_pinned :
+    let mkAlnStr (s : String) : List UInt8 :=
+      let bs := asciiBytes s
+      [0, 0, 0, 0, 0, 0, 0, 0, UInt8.ofNat bs.length, 0, 0, 0, 0, 0, 0, 0] ++ bs
+    let pfxBytes := mkAlnStr "LispError: "
+    let nlBytes := mkAlnStr "\n"
+    let badNlBytes := mkAlnStr "x"
+    let tagBytes := mkAlnStr "Type error: expected i64, got nil\n"
+    let segBytes := pfxBytes ++ nlBytes ++ badNlBytes ++ tagBytes
+    let bt := ByteTree.ofByteList segBytes
+    let segs : List WasmDataSeg := [
+      { memOff := 2240600, dataStart := 0, dataLen := pfxBytes.length },
+      { memOff := 2240640, dataStart := pfxBytes.length, dataLen := nlBytes.length },
+      { memOff := 2240680, dataStart := pfxBytes.length + nlBytes.length, dataLen := badNlBytes.length },
+      { memOff := 2240720, dataStart := pfxBytes.length + nlBytes.length + badNlBytes.length, dataLen := tagBytes.length }]
+    let pfxA : Int := 2240602
+    let nlA : Int := 2240642
+    let badNlA : Int := 2240682
+    let tagMsgA : Int := 2240722
+    let g := posWasmRoles
+    let lay := posWasmLayout
+    let typesArr : Array WasmFuncType := #[
+      { params := [], rets := [] },                 -- 0
+      { params := [0x7e], rets := [] },             -- 1
+      { params := [0x7e], rets := [0x7e] },         -- 2
+      { params := [0x7e], rets := [0x7f] },         -- 3
+      { params := [0x7e, 0x7e], rets := [] },       -- 4
+      { params := [0x7e, 0x7e, 0x7e], rets := [0x7e] }, -- 5
+      { params := [0x7e, 0x7e, 0x7e], rets := [] }] -- 6
+    let funcTypesArr : Array Nat := #[
+      0, 0, 0, 0, 0, 0, 0,  -- 0..6
+      2, 3, 5, 6, 6,        -- 7..11
+      4, 4, 4,              -- 12..14
+      1, 1, 1, 1, 1, 1, 1,  -- 15..21
+      1, 2,                 -- 22..23
+      1, 1, 1,              -- 24..26
+      2, 1,                 -- 27..28
+      1, 1, 1,              -- 29..31
+      1, 1, 1, 1, 1, 1, 1, 1, 1] -- 32..40
+    let directTrap : WasmFuncBody := { localTypes := [], insts := [.wasmTrap, .endOp] }
+    let noopVoid : WasmFuncBody := { localTypes := [], insts := [.endOp] }
+    let trapTailOk : WasmFuncBody := { localTypes := [], insts := [.returnCall 0, .endOp] }
+    let trapTailBad : WasmFuncBody := { localTypes := [], insts := [.returnCall 1, .endOp] }
+    let pro16 : WasmFuncBody := { localTypes := [0x7e], insts := [
+      .globalGet g.gShSp, .i64Const 16, .arithOp 0x7d, .localTee 0, .i64Const (Int.ofNat lay.shadowLo),
+      .arithOp 0x53, .ifOp (-64), .call 2, .wasmTrap, .endOp, .localGet 0, .globalSet g.gShSp, .endOp] }
+    let epi16 : WasmFuncBody := { localTypes := [], insts := [
+      .globalGet g.gShSp, .i64Const 16, .arithOp 0x7c, .globalSet g.gShSp, .endOp] }
+    let epi32 : WasmFuncBody := { localTypes := [], insts := [
+      .globalGet g.gShSp, .i64Const 32, .arithOp 0x7c, .globalSet g.gShSp, .endOp] }
+    let ld8Ok : WasmFuncBody := { localTypes := [], insts := [
+      .localGet 0, .i64Const (-4088), .arithOp 0x7c, .localTee 0, .globalGet g.gMemlim8, .arithOp 0x56,
+      .ifOp (-64), .call 2, .wasmTrap, .endOp, .localGet 0, .arithOp 0xa7, .memLoad 0x29 3 4096, .endOp] }
+    let chk1Ok : WasmFuncBody := { localTypes := [], insts := [
+      .localGet 0, .i64Const 4096, .arithOp 0x7d, .globalGet g.gMemlim1, .arithOp 0x56,
+      .ifOp (-64), .call 2, .wasmTrap, .endOp, .localGet 0, .arithOp 0xa7, .endOp] }
+    let scr := lay.scratch
+    let hostWriteOk : WasmFuncBody := { localTypes := [0x7f, 0x7f, 0x7f], insts := (
+      [.localGet 0, .i64Const 2, .arithOp 0x51, .ifOp (-64)] ++
+      expectedWasmBufAppend lay.lasterr 4095 (scr + 24) true ++
+      [.globalGet g.gInited, .i32Const 2, .arithOp 0x46, .ifOp (-64),
+       .i32Const 3, .globalSet g.gInited, .endOp, .endOp,
+       .localGet 0, .i64Const 3, .arithOp 0x7c, .i64Const 1, .arithOp 0x58, .ifOp (-64),
+       .i64Const 2, .localSet 0, .endOp,
+       .localGet 0, .i64Const 1, .arithOp 0x7d, .i64Const 1, .arithOp 0x56, .ifOp (-64),
+       .i64Const (-9), .returnOp, .endOp] ++
+      expectedWasmBufAppend lay.outbuf lay.outbufCap scr false ++
+      [.localGet 2, .endOp]) }
+    let writeAllOk : WasmFuncBody := { localTypes := [0x7e, 0x7e], insts := [
+      .block (-64), .block (-64), .i64Const 0, .localSet 3,
+      .loop (-64),
+        .localGet 3, .localGet 2, .arithOp 0x59, .brIf 2,
+        .localGet 0, .localGet 1, .localGet 3, .arithOp 0x7c,
+        .localGet 2, .localGet 3, .arithOp 0x7d,
+        .call 9, .localTee 4, .i64Const (-4), .arithOp 0x51, .brIf 0,
+        .localGet 4, .i64Const 0, .arithOp 0x57, .brIf 1,
+        .localGet 3, .localGet 4, .arithOp 0x7c, .localSet 3,
+        .br 0,
+      .endOp, .endOp, .endOp, .endOp] }
+    let writeAllBad : WasmFuncBody := { localTypes := [], insts := [.endOp] }
+    let writeCstrRetCallOk : WasmFuncBody := { localTypes := [0x7e], insts := [
+      .localGet 1, .i64Const 2, .arithOp 0x7d, .localTee 1, .call 7, .localSet 2,
+      .localGet 0, .localGet 1, .i64Const 16, .arithOp 0x7c, .localGet 2, .returnCall 10, .endOp] }
+    let writeCstrRetCallBad : WasmFuncBody := { localTypes := [0x7e], insts := [
+      .localGet 1, .i64Const 2, .arithOp 0x7d, .localTee 1, .call 7, .localSet 2,
+      .localGet 0, .localGet 1, .i64Const 16, .arithOp 0x7c, .localGet 2, .returnCall 11, .endOp] }
+    let writeCstrDummy : WasmFuncBody := { localTypes := [], insts := [.endOp] }
+    let fatalNlPfx : List WasmInst := [
+      .block (-64), .block (-64),
+      .localGet 0, .i64Const 2, .arithOp 0x7d, .localTee 0,
+      .call 7, .localTee 1, .i64Const 0, .arithOp 0x57, .brIf 0,
+      .localGet 0, .localGet 1, .arithOp 0x7c, .i64Const 15, .arithOp 0x7c,
+      .call 8, .memLoad 0x2d 0 0, .i32Const 10, .arithOp 0x46,
+      .ifOp (-64), .returnOp, .endOp,
+      .br 1,
+      .endOp, .endOp]
+    let fatalNlRetCallOk : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const nlA, .localSet 0, .i64Const (-3), .localGet 0, .returnCall 12, .endOp] }
+    let fatalNlCommCallOk : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const (-3), .i64Const nlA, .call 12, .endOp] }
+    let fatalNlCommRetCallOk : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const (-3), .i64Const nlA, .returnCall 12, .endOp] }
+    let fatalNlCommBadFd : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const 2, .i64Const nlA, .returnCall 12, .endOp] }
+    let fatalNlCommCallBadFd : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const 2, .i64Const nlA, .call 12, .endOp] }
+    let fatalNlCommBadCallee : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const (-3), .i64Const nlA, .returnCall 14, .endOp] }
+    let fatalNlCommBadNl : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const (-3), .i64Const badNlA, .returnCall 12, .endOp] }
+    let fatalNlCallOk : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const nlA, .localSet 0, .i64Const (-3), .localGet 0, .call 12, .endOp] }
+    let fatalNlCallBadFd : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const nlA, .localSet 0, .i64Const 2, .localGet 0, .call 12, .endOp] }
+    let fatalNlCallBadCallee : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const nlA, .localSet 0, .i64Const (-3), .localGet 0, .call 14, .endOp] }
+    let fatalNlCallBadNl : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const badNlA, .localSet 0, .i64Const (-3), .localGet 0, .call 12, .endOp] }
+    let fatalNlRetCallBadFd : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const nlA, .localSet 0, .i64Const 2, .localGet 0, .returnCall 12, .endOp] }
+    let fatalNlRetCallBadCallee : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const nlA, .localSet 0, .i64Const (-3), .localGet 0, .returnCall 14, .endOp] }
+    let fatalNlRetCallBadNl : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const badNlA, .localSet 0, .i64Const (-3), .localGet 0, .returnCall 12, .endOp] }
+    let fatalNlCommCallBadCallee : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const (-3), .i64Const nlA, .call 14, .endOp] }
+    let fatalNlCommCallBadNl : WasmFuncBody := { localTypes := [0x7e], insts :=
+      fatalNlPfx ++ [.i64Const (-3), .i64Const badNlA, .call 12, .endOp] }
+    let hostExitOk : WasmFuncBody := { localTypes := [], insts := [
+      .i32Const (Int.ofNat (scr + 8)), .localGet 0, .memStore 0x37 3 0, .wasmTrap, .endOp] }
+    let hostExitValOk : WasmFuncBody := { localTypes := [], insts := [
+      .localGet 0, .call 22, .wasmTrap, .endOp] }
+    let mkFatalStr (epiIdx : Nat) : WasmFuncBody := { localTypes := [], insts := [
+      .call 4, .call 1, .i64Const 2, .i64Const pfxA, .call 12,
+      .i64Const 2, .localGet 0, .call 12, .localGet 0, .call 17,
+      .i64Const 1, .call 23, .drop, .returnCall epiIdx, .endOp] }
+    let errI64MsgOk : WasmFuncBody := { localTypes := [], insts := [
+      .localGet 0, .i64Const 7, .arithOp 0x83, .localTee 0,
+      .arithOp 0x50, .ifOp (-64), .i64Const tagMsgA, .returnOp, .endOp,
+      .i64Const tagMsgA, .endOp] }
+    let tagTrapOk : WasmFuncBody := { localTypes := [], insts := [
+      .localGet 0, .call 27, .returnCall 24, .endOp] }
+    let mkChkTag (epiIdx : Nat) : WasmFuncBody := { localTypes := [], insts := [
+      .call 4, .localGet 0, .arithOp 0xa7, .i32Const 7, .arithOp 0x71,
+      .ifOp (-64), .localGet 0, .call 28, .endOp, .returnCall epiIdx, .endOp] }
+    let bodiesArr : Array (Option WasmFuncBody) := #[
+      some directTrap, some noopVoid, some trapTailOk, some trapTailBad, some pro16, some epi16, some epi32,
+      some ld8Ok, some chk1Ok, some hostWriteOk, some writeAllOk, some writeAllBad,
+      some writeCstrRetCallOk, some writeCstrRetCallBad, some writeCstrDummy,
+      some fatalNlRetCallOk, some fatalNlCommCallOk, some fatalNlCommRetCallOk,
+      some fatalNlCommBadFd, some fatalNlCommCallBadFd, some fatalNlCommBadCallee, some fatalNlCommBadNl,
+      some hostExitOk, some hostExitValOk,
+      some (mkFatalStr 5), some (mkFatalStr 6), some (mkFatalStr 1),
+      some errI64MsgOk, some tagTrapOk,
+      some (mkChkTag 5), some (mkChkTag 6), some (mkChkTag 1),
+      some fatalNlCallOk, some fatalNlCallBadFd, some fatalNlCallBadCallee, some fatalNlCallBadNl,
+      some fatalNlRetCallBadFd, some fatalNlRetCallBadCallee, some fatalNlRetCallBadNl,
+      some fatalNlCommCallBadCallee, some fatalNlCommCallBadNl]
+    -- 1. `checkStackTrapTarget` + `checkTrapStubBody` 1-hop `.returnCall` trampoline
+    checkStackTrapTarget bt typesArr funcTypesArr bodiesArr segs g lay 2 = true ∧
+    checkStackTrapTarget bt typesArr funcTypesArr bodiesArr segs g lay 3 = false ∧
+    checkTrapStubBody bt typesArr funcTypesArr bodiesArr segs g lay .boundsFail 2 = true ∧
+    checkTrapStubBody bt typesArr funcTypesArr bodiesArr segs g lay .boundsFail 3 = false ∧
+    -- 2. `checkWriteCstrFn` `.returnCall waF`
+    checkWriteCstrFn bt typesArr funcTypesArr bodiesArr segs g lay 12 = true ∧
+    checkWriteCstrFn bt typesArr funcTypesArr bodiesArr segs g lay 13 = false ∧
+    -- 3. `checkFatalNlFn` all 4 arms (non-commuted `.call`, non-commuted `.returnCall`, commuted `.call`,
+    --    commuted `.returnCall`): each arm has 1 positive + 3 negative mutants (wrong fdN3, unverified callee, non-nl)
+    -- 3a. non-commuted `.call`
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 32 = true ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 33 = false ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 34 = false ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 35 = false ∧
+    -- 3b. non-commuted `.returnCall`
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 15 = true ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 36 = false ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 37 = false ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 38 = false ∧
+    -- 3c. commuted `.call`
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 16 = true ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 19 = false ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 39 = false ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 40 = false ∧
+    -- 3d. commuted `.returnCall`
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 17 = true ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 18 = false ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 20 = false ∧
+    checkFatalNlFn bt typesArr funcTypesArr bodiesArr segs g lay 12 21 = false ∧
+    -- 4. `checkFatalStrFn` `.returnCall epiF` (matched frame size vs mismatched byte count vs unverified callee)
+    checkFatalStrFn bt typesArr funcTypesArr bodiesArr segs g lay 24 = true ∧
+    checkFatalStrFn bt typesArr funcTypesArr bodiesArr segs g lay 25 = false ∧
+    checkFatalStrFn bt typesArr funcTypesArr bodiesArr segs g lay 26 = false ∧
+    -- 5. `checkStubBody (.chkTag 0)` `.returnCall epiF` (matched frame size vs mismatched byte count vs unverified callee)
+    checkStubBody bt typesArr funcTypesArr bodiesArr segs g lay 29 (.chkTag 0) = true ∧
+    checkStubBody bt typesArr funcTypesArr bodiesArr segs g lay 30 (.chkTag 0) = false ∧
+    checkStubBody bt typesArr funcTypesArr bodiesArr segs g lay 31 (.chkTag 0) = false :=
+  ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+   by decide +kernel, by decide +kernel,
+   by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+   by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+   by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+   by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+   by decide +kernel, by decide +kernel, by decide +kernel,
+   by decide +kernel, by decide +kernel, by decide +kernel⟩
 
 -- Pin all Lean Wasm validator memory-presence, table/elem index, and memory-export checks
 -- (with matched positive controls proving `numMems` recording and valid indices pass).
@@ -2088,6 +2457,7 @@ theorem stage2_wide_tc_param_positive_and_mutants :
 #print axioms lasterr_mode_a_rejects_unconditional
 #print axioms lasterr_mode_b_rejects_wrong_ovf_addr
 #print axioms lasterr_mode_c_rejects_dead_code_spoof
+#print axioms lasterr_mode_c_hoisted_positive_and_mutants
 #print axioms r4_br_excess_stack_rejected
 #print axioms r4_seed_callee_zero_rejected
 #print axioms r4_nonfixpoint_callee_loop_rejected
@@ -2113,6 +2483,9 @@ theorem stage2_wide_tc_param_positive_and_mutants :
 #print axioms r9_inlined_leaf_return_and_kl_clobber_rejected
 #print axioms r11_mir_dup_blkid_and_param_clobber_rejected
 #print axioms inlined_leaf_strip_guards_pinned
+#print axioms inlined_leaf_dropped_tee_stale_local_rejected
+#print axioms inlined_leaf_hoisted_const_guards_pinned
+#print axioms wasm_return_call_and_fatal_nl_guards_pinned
 #print axioms wasm_validator_mem_table_export_guards_pinned
 #print axioms wasm_validator_blocktype_and_select_pinned
 #print axioms fx_worker_and_bypass_guards_pinned

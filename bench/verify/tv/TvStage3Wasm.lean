@@ -419,32 +419,36 @@ def checkWasmExitCodeBody (body : WasmFuncBody) (scratchAddr : Nat) : Bool :=
 /-- Exact mode-pinned structural verification of `alien_last_error` body for v19 shapes (a), (b), and (c) (ZERO `.contains`!). -/
 def checkWasmLastErrorBody (body : WasmFuncBody) (m : TvManifest) (g : GlobalRoleMap) : Bool :=
   let le : Int := Int.ofNat m.wasmLayout.lasterr
-  let nullCheckArm : List WasmInst :=
-    [.i32Const le, .memLoad 0x2d 0 0, .ifOp (-1), .i32Const le, .elseOp, .i32Const 0, .endOp]
+  let mkNullCheckArm (lePush : WasmInst) : List WasmInst :=
+    [lePush, .memLoad 0x2d 0 0, .ifOp (-1), lePush, .elseOp, .i32Const 0, .endOp]
   if !m.useLe then
     -- Shape (a): exact null-checked lasterr load returning 0 when lasterr[0] == 0!
-    body.insts == nullCheckArm ++ [.endOp]
+    body.insts == mkNullCheckArm (.i32Const le) ++ [.endOp]
   else
     match g.gLeafErr with
     | none => false
     | some gLe =>
-        let elseTail : List WasmInst :=
+        let mkElseTail (lePush : WasmInst) : List WasmInst :=
           [.elseOp, .globalGet gLe, .i64Const (-3), .arithOp 0x51, .ifOp (-1)] ++
-          nullCheckArm ++
+          mkNullCheckArm lePush ++
           [.elseOp, .i32Const 0, .endOp, .endOp, .endOp]
         let headPrefix : List WasmInst :=
           [.globalGet gLe, .i64Const (-1), .arithOp 0x51, .ifOp (-1)]
         if !m.reuseP then
           -- Shape (b): `useLe && !reuseP`: exact `rt_wasm_msg_i64ovf` pointer (`m.ovfMsgAddr`) + exact `-3` gate!
-          body.insts == headPrefix ++ [.i32Const (Int.ofNat m.ovfMsgAddr)] ++ elseTail
+          body.insts == headPrefix ++ [.i32Const (Int.ofNat m.ovfMsgAddr)] ++ mkElseTail (.i32Const le)
         else
           -- Shape (c): `useLe && reuseP`: exact two `memory.copy` sequences (`pfxAddr`, 11; `ovfRawAddr`, `ovfRawLen == 99 <= 4096-11`) + exact `-3` gate!
-          let copyArm : List WasmInst :=
-            [.i32Const le, .i32Const (Int.ofNat m.pfxAddr), .i32Const 11, .memCopy,
+          -- Under `--wasm-compact` / `-Os`, `xa-be-wasm-p3-hoist-consts` may hoist the 4 `i32.const le` ops into `local 0 : i32`
+          -- initialized once at function entry (`[.i32Const le, .localSet 0]`) and never mutated thereafter.
+          let mkCopyArm (lePush : WasmInst) : List WasmInst :=
+            [lePush, .i32Const (Int.ofNat m.pfxAddr), .i32Const 11, .memCopy,
              .i32Const (le + 11), .i32Const (Int.ofNat m.ovfRawAddr), .i32Const (Int.ofNat m.ovfRawLen), .memCopy,
-             .i32Const le]
+             lePush]
           m.ovfRawLen ≤ 4096 - 11 && m.ovfRawLen == 99 &&
-          body.insts == headPrefix ++ copyArm ++ elseTail
+          (body.insts == headPrefix ++ mkCopyArm (.i32Const le) ++ mkElseTail (.i32Const le) ||
+           (body.localTypes == [0x7f] &&
+            body.insts == [.i32Const le, .localSet 0] ++ headPrefix ++ mkCopyArm (.localGet 0) ++ mkElseTail (.localGet 0)))
 
 -- ============================================================================
 -- 3. Structured Wasm32 Stack-Machine Semantics (`block`/`loop`/`if`/`br`/`mem`)
@@ -2083,8 +2087,8 @@ def checkWriteAllFn (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
         | _ => false
     | _, _ => false
 
-/-- Verify a direct stack-trap stub or 1-hop trampoline `[.call tf, .returnOp|.wasmTrap, .endOp]` to a direct stack-trap stub
-    with verified `rt_wasm_host_write` and `rt_wasm_host_exit`! -/
+/-- Verify a direct stack-trap stub or 1-hop trampoline `[.call tf, .returnOp|.wasmTrap, .endOp]` / `[.returnCall tf, .endOp]`
+    to a direct stack-trap stub with verified `rt_wasm_host_write` and `rt_wasm_host_exit`! -/
 def checkStackTrapTarget (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (segs : List WasmDataSeg) (g : GlobalRoleMap) (lay : WasmLayoutBounds) (tf : Nat) : Bool :=
   let isDirect (fi : Nat) : Bool :=
@@ -2105,7 +2109,8 @@ def checkStackTrapTarget (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTy
     | some tft, some tb =>
         tft.params == [] && tft.rets == [] && tb.localTypes == [] &&
         match tb.insts with
-        | [.call tf2, .returnOp, .endOp] | [.call tf2, .wasmTrap, .endOp] => isDirect tf2
+        | [.call tf2, .returnOp, .endOp] | [.call tf2, .wasmTrap, .endOp]
+        | [.returnCall tf2, .endOp] => isDirect tf2
         | _ => false
     | _, _ => false
 
@@ -2179,6 +2184,8 @@ def checkWriteCstrFn (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesA
       | [.localGet 1, .i64Const 2, .arithOp 0x7d, .localTee 1, .call ld8F, .localSet 2,
          .localGet 0, .localGet 1, .i64Const 16, .arithOp 0x7c, .localGet 2, .call waF, .endOp]
       | [.localGet 1, .i64Const 2, .arithOp 0x7d, .localTee 1, .call ld8F, .localSet 2,
+         .localGet 0, .localGet 1, .i64Const 16, .arithOp 0x7c, .localGet 2, .returnCall waF, .endOp]
+      | [.localGet 1, .i64Const 2, .arithOp 0x7d, .localTee 1, .call ld8F, .localSet 2,
          .localGet 0, .localGet 1, .i64Const 16, .arithOp 0x7c, .localGet 2, .call waF, .drop, .returnOp, .endOp]
       | [.localGet 1, .i64Const 2, .arithOp 0x7d, .localTee 1, .call ld8F, .localSet 2,
          .localGet 0, .localGet 1, .i64Const 16, .arithOp 0x7c, .localGet 2, .call waF, .drop, .endOp] =>
@@ -2203,6 +2210,19 @@ def checkFatalNlFn (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr
           else
             let p := a - 2
             readBtU64Le bt segs (p + 8) == 1 && readBtDataByte bt segs (p + 16) == 10
+      let okCallTail (rest : List WasmInst) : Bool :=
+        match rest with
+        | .i64Const nlA :: .localSet 0 :: .i64Const fdN3 :: .localGet 0 :: .call wcF :: tail =>
+            fdN3 == -3 && wcF == verifiedWcF && okNl nlA &&
+            (tail == [.returnOp, .endOp] || tail == [.endOp])
+        | [.i64Const nlA, .localSet 0, .i64Const fdN3, .localGet 0, .returnCall wcF, .endOp] =>
+            fdN3 == -3 && wcF == verifiedWcF && okNl nlA
+        | .i64Const fdN3 :: .i64Const nlA :: .call wcF :: tail =>
+            fdN3 == -3 && wcF == verifiedWcF && okNl nlA &&
+            (tail == [.returnOp, .endOp] || tail == [.endOp])
+        | [.i64Const fdN3, .i64Const nlA, .returnCall wcF, .endOp] =>
+            fdN3 == -3 && wcF == verifiedWcF && okNl nlA
+        | _ => false
       match body.insts with
       | .block (-64) :: .block (-64) ::
         .localGet 0 :: .i64Const 2 :: .arithOp 0x7d :: .localTee 0 ::
@@ -2211,10 +2231,8 @@ def checkFatalNlFn (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr
         .call chk1F :: .memLoad 0x2d 0 0 :: .i32Const 10 :: .arithOp 0x46 ::
         .ifOp (-64) :: .returnOp :: .endOp ::
         .br 1 ::
-        .endOp :: .endOp ::
-        .i64Const nlA :: .localSet 0 :: .i64Const fdN3 :: .localGet 0 :: .call wcF :: tail =>
-          fdN3 == -3 && wcF == verifiedWcF && okNl nlA &&
-          (tail == [.returnOp, .endOp] || tail == [.endOp]) &&
+        .endOp :: .endOp :: rest =>
+          okCallTail rest &&
           checkPureMemHelperFn bt typesArr funcTypesArr bodiesArr segs g lay ld8F &&
           checkPureMemHelperFn bt typesArr funcTypesArr bodiesArr segs g lay chk1F
       | .block (-64) :: .block (-64) ::
@@ -2224,10 +2242,8 @@ def checkFatalNlFn (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr
         .call chk1F :: .memLoad 0x31 0 0 :: .i64Const 10 :: .arithOp 0x51 ::
         .ifOp (-64) :: .returnOp :: .endOp ::
         .br 1 ::
-        .endOp :: .endOp ::
-        .i64Const nlA :: .localSet 0 :: .i64Const fdN3 :: .localGet 0 :: .call wcF :: tail =>
-          fdN3 == -3 && wcF == verifiedWcF && okNl nlA &&
-          (tail == [.returnOp, .endOp] || tail == [.endOp]) &&
+        .endOp :: .endOp :: rest =>
+          okCallTail rest &&
           checkPureMemHelperFn bt typesArr funcTypesArr bodiesArr segs g lay ld8F &&
           checkPureMemHelperFn bt typesArr funcTypesArr bodiesArr segs g lay chk1F
       | _ => false
@@ -2326,7 +2342,8 @@ def checkFatalStrFn (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesAr
       ft.params == [0x7e] && ft.rets == [] &&
       let hasEpi (proBytes : Option Int) (xs : List WasmInst) : Bool :=
         match proBytes, xs with
-        | some n, [.call epiF, .endOp] => checkEpilogueHelperFn typesArr funcTypesArr bodiesArr g (some n) epiF
+        | some n, [.call epiF, .endOp] | some n, [.returnCall epiF, .endOp] =>
+            checkEpilogueHelperFn typesArr funcTypesArr bodiesArr g (some n) epiF
         | some n, [.globalGet gs1, .i64Const m, .arithOp 0x7c, .globalSet gs2, .returnOp, .endOp] =>
             gs1 == g.gShSp && gs2 == g.gShSp && m == n
         | some _, [.wasmTrap, .endOp] => true
@@ -2405,7 +2422,8 @@ def checkDirectTrapStubBody (bt : ByteTree) (typesArr : Array WasmFuncType) (fun
       | _ => false
   | _, _ => false
 
-/-- Verify ANY trap stub or 1-hop trampoline `[.call tf, .returnOp|.wasmTrap, .endOp]` to a direct verified trap stub! -/
+/-- Verify ANY trap stub or 1-hop trampoline `[.call tf, .returnOp|.wasmTrap, .endOp]` / `[.returnCall tf, .endOp]`
+    to a direct verified trap stub! -/
 def checkTrapStubBody (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (segs : List WasmDataSeg) (g : GlobalRoleMap)
     (lay : WasmLayoutBounds) (kind : TrapKind) (fidx : Nat) : Bool :=
@@ -2415,7 +2433,8 @@ def checkTrapStubBody (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypes
     | some ft, some body =>
         ft.params == [] && ft.rets == [] && body.localTypes == [] &&
         match body.insts with
-        | [.call tf, .returnOp, .endOp] | [.call tf, .wasmTrap, .endOp] =>
+        | [.call tf, .returnOp, .endOp] | [.call tf, .wasmTrap, .endOp]
+        | [.returnCall tf, .endOp] =>
             checkDirectTrapStubBody bt typesArr funcTypesArr bodiesArr segs g lay kind tf
         | _ => false
     | _, _ => false
@@ -2491,7 +2510,8 @@ def checkStubBody (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr 
           match ins with
           | [.localGet 0, .arithOp 0xa7, .i32Const 7, .arithOp 0x71, .ifOp (-64), .localGet 0, .call tf, .endOp, .endOp] =>
               checkTrapStubBody bt typesArr funcTypesArr bodiesArr segs g lay .tagFail tf
-          | [.call proF, .localGet 0, .arithOp 0xa7, .i32Const 7, .arithOp 0x71, .ifOp (-64), .localGet 0, .call tf, .endOp, .call epiF, .endOp] =>
+          | [.call proF, .localGet 0, .arithOp 0xa7, .i32Const 7, .arithOp 0x71, .ifOp (-64), .localGet 0, .call tf, .endOp, .call epiF, .endOp]
+          | [.call proF, .localGet 0, .arithOp 0xa7, .i32Const 7, .arithOp 0x71, .ifOp (-64), .localGet 0, .call tf, .endOp, .returnCall epiF, .endOp] =>
               match extractPrologueBytes? bt typesArr funcTypesArr bodiesArr segs g lay proF with
               | some n =>
                   checkTrapStubBody bt typesArr funcTypesArr bodiesArr segs g lay .tagFail tf &&
@@ -3356,9 +3376,9 @@ def checkExportCNoEhLeafWith (typesArr : Array WasmFuncType) (funcTypesArr : Arr
           | _ => false
       | _ => false
 
-/-- Strip exact `--wasm-no-eh --lib` zero-call-guard inlined leaf prefix + trailing `>> 3` result unbox!
-    Returns `(kl?, innerInsts)` where `kl?` is the scratch local clobbered to `1 << 60` on `arity >= 2` negative inputs
-    (kills Panel B R9-C2!). -/
+/-- Strip `n` consecutive `local.get k; i64.or` parameter-OR instructions starting at parameter index `k`
+    (for the `global.get gLeafErr`-first range-check prefix). Returns `some rest` with the remaining instructions
+    when all `n` parameter-OR pairs match, or `none` otherwise. -/
 def stripNoEhOrParams : Nat → Nat → List WasmInst → Option (List WasmInst)
   | _, 0, rest => some rest
   | k, n + 1, .localGet p :: .arithOp 0x84 :: rest =>
@@ -3377,13 +3397,25 @@ def stripNoEhOvfChecks (arity : Nat) (kloc? : Option Nat) : Nat → Nat → List
       if p == k + 1 && kloc? == some kl then stripNoEhOvfChecks arity kloc? (k + 2) n rest else none
   | _, _, _ => none
 
-def stripNoEhTagInplace : Nat → Nat → List WasmInst → Option (List WasmInst)
-  | _, 0, rest => some rest
-  | k, 1, .localGet p1 :: .i64Const 3 :: .arithOp 0x86 :: .localTee p2 :: rest =>
-      if p1 == k && p2 == k then some (.localGet p2 :: rest) else none
-  | k, n + 1, .localGet p1 :: .i64Const 3 :: .arithOp 0x86 :: .localSet p2 :: rest =>
-      if p1 == k && p2 == k then stripNoEhTagInplace (k + 1) n rest else none
-  | _, _ + 1, _ => none
+def stripNoEhTagInplace (k : Nat) : Nat → List WasmInst → Option (Option Nat × List WasmInst)
+  | 0, rest => some (none, rest)
+  | 1, ins =>
+      match ins with
+      | .localGet p1 :: .i64Const c :: .arithOp op :: rest =>
+          if p1 == k && c == 3 && op == 0x86 then
+            match rest with
+            | .localTee p2 :: rest' => if p2 == k then some (none, .localGet p2 :: rest') else none
+            | .localSet p2 :: rest' => if p2 == k then some (none, rest') else none
+            | _ => some (some k, rest)
+          else none
+      | _ => none
+  | n + 2, ins =>
+      match ins with
+      | .localGet p1 :: .i64Const c :: .arithOp op :: .localSet p2 :: rest =>
+          if p1 == k && c == 3 && op == 0x86 && p2 == k then
+            stripNoEhTagInplace (k + 1) (n + 1) rest
+          else none
+      | _ => none
 
 def stripNoEhTrailingUnbox (xs : List WasmInst) : Option (List WasmInst) :=
   match xs.reverse with
@@ -3420,7 +3452,33 @@ def stripNoEhOvfChecks2 (arity : Nat) (ins : List WasmInst) : Option (Option Nat
       if kl ≥ arity then (stripNoEhOvfChecks2Loop kl 1 (n + 1) rest).map (fun r => (some kl, r)) else none
   | _, _ => none
 
-def stripNoEhInlinedLeafBody? (g : GlobalRoleMap) (arity : Nat) (ins : List WasmInst) : Option (Option Nat × List WasmInst) :=
+def stripNoEhTagAndUnbox (arity : Nat) (kl? : Option Nat) (restTag : List WasmInst) :
+    Option ((Option Nat × Option Nat) × List WasmInst) :=
+  match stripNoEhTagInplace 0 arity restTag with
+  | some (dropK?, taggedBody) =>
+      match stripNoEhTrailingUnbox taggedBody with
+      | some b => some ((kl?, dropK?), b)
+      | none => none
+  | none => none
+
+/-- Strip leading hoisted constant initializers (`i64.const v; local.set idx` or `i32.const v; local.set idx`
+    with `idx ≥ arity`) emitted by `xa-be-wasm-p3-hoist-consts` before the range-check prefix of an inlined leaf.
+    Returns `(hoistedInsts, hoistedIdxs, rest)`. -/
+def stripNoEhHoistedConsts (arity : Nat) : List WasmInst → List WasmInst × List Nat × List WasmInst
+  | .i64Const v :: .localSet idx :: rest =>
+      if idx ≥ arity then
+        let (hs, idxs, tail) := stripNoEhHoistedConsts arity rest
+        (.i64Const v :: .localSet idx :: hs, idx :: idxs, tail)
+      else ([], [], .i64Const v :: .localSet idx :: rest)
+  | .i32Const v :: .localSet idx :: rest =>
+      if idx ≥ arity then
+        let (hs, idxs, tail) := stripNoEhHoistedConsts arity rest
+        (.i32Const v :: .localSet idx :: hs, idx :: idxs, tail)
+      else ([], [], .i32Const v :: .localSet idx :: rest)
+  | rest => ([], [], rest)
+
+def stripNoEhInlinedLeafBodyCore? (g : GlobalRoleMap) (arity : Nat) (ins : List WasmInst) :
+    Option ((Option Nat × Option Nat) × List WasmInst) :=
   match g.gLeafErr with
   | none => none
   | some gle =>
@@ -3428,7 +3486,11 @@ def stripNoEhInlinedLeafBody? (g : GlobalRoleMap) (arity : Nat) (ins : List Wasm
         match ins with
         | .globalGet gle1 :: .i64Const 0 :: .arithOp 0x52 :: .ifOp (-64) ::
           .i64Const 0 :: .globalSet gle2 :: .endOp :: bodyTail =>
-            if gle1 == gle && gle2 == gle then (stripNoEhTrailingUnbox bodyTail).map (fun b => (none, b)) else none
+            if gle1 == gle && gle2 == gle then
+              match stripNoEhTrailingUnbox bodyTail with
+              | some b => some ((none, none), b)
+              | none => none
+            else none
         | _ => none
       else
         match stripNoEhOrParams2 0 arity ins with
@@ -3438,7 +3500,7 @@ def stripNoEhInlinedLeafBody? (g : GlobalRoleMap) (arity : Nat) (ins : List Wasm
             | some (kl?, .ifOp (-64) :: .i64Const (-1) :: .globalSet gle2 :: .wasmTrap :: .endOp ::
                          .i64Const 0 :: .globalSet gle3 :: .endOp :: restTag) =>
                 if gle2 == gle && gle3 == gle then
-                  (stripNoEhTagInplace 0 arity restTag >>= stripNoEhTrailingUnbox).map (fun b => (kl?, b))
+                  stripNoEhTagAndUnbox arity kl? restTag
                 else none
             | _ => none
         | _ =>
@@ -3451,11 +3513,28 @@ def stripNoEhInlinedLeafBody? (g : GlobalRoleMap) (arity : Nat) (ins : List Wasm
                   | some (kl?, .ifOp (-64) :: .i64Const (-1) :: .globalSet gle2 :: .wasmTrap :: .endOp ::
                                .i64Const 0 :: .globalSet gle3 :: .endOp :: restTag) =>
                       if gle2 == gle && gle3 == gle then
-                        (stripNoEhTagInplace 0 arity restTag >>= stripNoEhTrailingUnbox).map (fun b => (kl?, b))
+                        stripNoEhTagAndUnbox arity kl? restTag
                       else none
                   | _ => none
               | _ => none
           | _ => none
+
+/-- Strip exact `--wasm-no-eh --lib` zero-call-guard inlined leaf prefix (including leading hoisted constant
+    initializers, which are prepended back onto `innerInsts` provided none collide with `kl?`) + trailing `>> 3`
+    result unbox! Returns `some ((kl?, dropK?), innerInsts)` where `kl?` is the scratch local clobbered to `1 << 60`
+    on `arity >= 2` negative inputs (kills Panel B R9-C2!) and `dropK?` is the optional last-parameter index whose
+    `.localTee` was dropped by `dead-lset` (leaving the tagged argument on the initial operand stack while erasing
+    `dropK?` from initial symbolic locals). -/
+def stripNoEhInlinedLeafBody? (g : GlobalRoleMap) (arity : Nat) (ins : List WasmInst) :
+    Option ((Option Nat × Option Nat) × List WasmInst) :=
+  let (hoisted, hoistedIdxs, body0) := stripNoEhHoistedConsts arity ins
+  match stripNoEhInlinedLeafBodyCore? g arity body0 with
+  | some ((kl?, dropK?), innerInsts) =>
+      let klOk := match kl? with
+        | some kl => !hoistedIdxs.contains kl
+        | none => true
+      if klOk then some ((kl?, dropK?), hoisted ++ innerInsts) else none
+  | none => none
 
 /-- Strict pure single-exit guard on `innerInsts` of an inlined `--wasm-no-eh --lib` leaf export:
     forbids early `.returnOp`/`.returnCall`/function-block `.br`/`.brIf`/`.brTable` (which would bypass the stripped
@@ -3481,9 +3560,21 @@ def checkInlinedLeafPureSingleExit : Nat → List WasmInst → Bool
       | .tableOp _ _ _ => false
       | _ => checkInlinedLeafPureSingleExit depth rest
 
+def initInlinedSymLocals (nParams nExtra : Nat) (kl? dropK? : Option Nat) : NatMap SymExpr :=
+  let base := initWasmSymLocals nParams nExtra
+  let m1 := match kl? with | some kl => base.erase kl | none => base
+  match dropK? with | some dk => m1.erase dk | none => m1
+
+def initInlinedSymStack (dropK? : Option Nat) : List SymExpr :=
+  match dropK? with
+  | some dk => [.slot dk]
+  | none => []
+
 /-- Exact `SymTree` verification of a `--wasm-no-eh --lib` inlined leaf export wrapper directly against `fL : AirFn`!
-    Enforces pure single-exit `innerInsts` (`R9-C1`) AND erases any prefix-clobbered local `kl` from the initial
-    symbolic map (`R9-C2`), so the proof holds for EVERY possible value of `kl` (`0`, `1 << 60`, etc.)! -/
+    Enforces pure single-exit `innerInsts` (`R9-C1`), erases any prefix-clobbered local `kl` from the initial
+    symbolic map (`R9-C2`), and when `dead-lset` dropped `.localTee dk` on the last parameter `dk`, seeds the
+    initial operand stack with `[.slot dk]` while erasing `dk` from `locSym0` (fail-closed if `dk` is read
+    before being overwritten)! -/
 def checkWasmInlinedLeafExport (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (w2a : NatMap String) (stubMap : NatMap WasmStubRole)
     (g : GlobalRoleMap) (lay : WasmLayoutBounds) (optMod : AirMod) (fL : AirFn) (expIdx : Nat) : Bool :=
@@ -3493,13 +3584,13 @@ def checkWasmInlinedLeafExport (typesArr : Array WasmFuncType) (funcTypesArr : A
       ft.params.all (· == 0x7e) && varsDistinct fL.params &&
       checkWasmBodyTcWrites lay.tcSize body.insts &&
       match stripNoEhInlinedLeafBody? g ft.params.length body.insts with
-      | some (kl?, innerInsts) =>
+      | some ((kl?, dropK?), innerInsts) =>
           checkInlinedLeafPureSingleExit 1 innerInsts &&
           let low3Facts := (List.range fL.params.length).map SymExpr.slot
-          let baseLocs := initWasmSymLocals ft.params.length body.localTypes.length
-          let locSym0 := match kl? with | some kl => baseLocs.erase kl | none => baseLocs
+          let locSym0 := initInlinedSymLocals ft.params.length body.localTypes.length kl? dropK?
+          let initStk : List SymExpr := initInlinedSymStack dropK?
           match symExecAirTree optMod fL [] [] 32 (initSymMap fL.params) low3Facts 0 bL0.insts bL0.term,
-                symExecWasmTree typesArr funcTypesArr w2a stubMap g.gShSp none 32 []
+                symExecWasmTree typesArr funcTypesArr w2a stubMap g.gShSp none 32 initStk
                   locSym0 0 low3Facts 0 innerInsts [] with
           | some tL, some tW => wasmSymTreeEq fL.params.length tL tW
           | _, _ => false
@@ -3746,20 +3837,44 @@ def checkWasmMod (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest)
   | _, _ => false
 
 /-- Initial local environment for a stripped inlined `--wasm-no-eh --lib` leaf export, quantifying over ANY
-    value `initKl` written to the optional overflow-check scratch local `kl?` (`0`, `1 << 60`, etc.)! -/
-def initInlinedLocals (args : List Int64) (nLocs : Nat) (kl? : Option Nat) (initKl : Int64) : Nat → Option Int64 :=
-  match kl? with
-  | some kl => fun i => if i == kl then some initKl else initLocals args nLocs i
-  | none => initLocals args nLocs
+    value `initKl.1` written to the optional overflow-check scratch local `kl?.1` (`0`, `1 << 60`, etc.) AND ANY
+    value `initKl.2` left in the last parameter local `kl?.2` when `dead-lset` dropped its `.localTee`! -/
+def initInlinedLocals (args : List Int64) (nLocs : Nat) (kl? : Option Nat × Option Nat)
+    (initKl : Int64 × Int64) : Nat → Option Int64 :=
+  let m1 := match kl?.1 with
+    | some kl => fun i => if i == kl then some initKl.1 else initLocals args nLocs i
+    | none => initLocals args nLocs
+  match kl?.2 with
+  | some dk => fun i => if i == dk then some initKl.2 else m1 i
+  | none => m1
 
-/-- Behavior predicate for the stripped tagged body of an inlined `--wasm-no-eh --lib` leaf export. -/
+/-- Initial operand stack for a stripped inlined `--wasm-no-eh --lib` leaf export (`[args[dk]]` when `dead-lset`
+    dropped `.localTee dk` leaving `raw_dk << 3 = args[dk]` on the stack, else `[]`). -/
+def initInlinedStack (args : List Int64) (dropK? : Option Nat) : List Int64 :=
+  match dropK? with
+  | some dk => match args[dk]? with | some v => [v] | none => []
+  | none => []
+
+/-- Behavior predicate for the stripped tagged body (`innerInsts`) of an inlined `--wasm-no-eh --lib` leaf export.
+    Trust boundary: `WasmInlinedBehavAt` models execution of `innerInsts` starting from the post-prefix state
+    produced by `stripNoEhInlinedLeafBody?` (quantifying over any scratch value `initKl.1` in `kl?.1` and any stale
+    local value `initKl.2` in `kl?.2`, with `initInlinedStack args kl?.2` on the operand stack). Note that
+    `stripNoEhInlinedLeafBody?` prepends any hoisted constant initializers to `innerInsts` so `evalWasmInsts` DOES
+    execute them; what remains in the explicit audited prefix-stripper TCB is reordering those constant initializers
+    across the stripped entry/range-check/in-place-tag prefix, the dropped-tee operand-stack seeding (`initInlinedStack`),
+    and the trailing `>> 3` ABI-untag bridge. -/
 def WasmInlinedBehavAt (ast0 : AirState) (bt : ByteTree) (len : Nat) (innerInsts : List WasmInst)
-    (nLocs : Nat) (kl? : Option Nat) (initKl : Int64) (args : List Int64) (obs : ExtObs)
+    (nLocs : Nat) (kl? : Option Nat × Option Nat) (initKl : Int64 × Int64) (args : List Int64) (obs : ExtObs)
     (stubs : List (Nat × WasmStubRole)) (gShSp : Nat) : Prop :=
   match decodeWasmModuleOnce bt len with
   | none => False
   | some idx =>
-      let st0 : WasmExecState := { stack := [], locals := initInlinedLocals args nLocs kl? initKl, shSpDelta := 0, ast := ast0 }
+      let st0 : WasmExecState := {
+        stack := initInlinedStack args kl?.2,
+        locals := initInlinedLocals args nLocs kl? initKl,
+        shSpDelta := 0,
+        ast := ast0
+      }
       match obs with
       | .fin o => ∃ fuel, evalWasmInsts bt idx stubs gShSp innerInsts [] st0 fuel = .done o
       | .diverge => ∀ fuel, evalWasmInsts bt idx stubs gShSp innerInsts [] st0 fuel = .timeout
@@ -8091,30 +8206,163 @@ private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Arra
                       · right
                         exact checkExportCBodyWith_mono bt typesArr funcTypesArr bodiesArr segs m g pI qI pR qR hI hR w2a userIdx uft.params.length s0 s1 s2? false rest hCN
 
-private theorem initInlinedLocals_agrees (args : List Int64) (nExtra : Nat) (kl? : Option Nat) (initKl : Int64) :
+private theorem stripNoEhTagInplace_dropK_lt : ∀ (k n : Nat) (ins : List WasmInst) (dk : Nat) (rest : List WasmInst),
+    stripNoEhTagInplace k n ins = some (some dk, rest) → dk < k + n
+  | _, 0, _, _, _, h => by simp [stripNoEhTagInplace] at h
+  | k, 1, ins, dk, rest, h => by
+      simp only [stripNoEhTagInplace] at h
+      split at h
+      · split at h
+        · split at h
+          · split at h <;> simp at h
+          · split at h <;> simp at h
+          · simp only [Option.some.injEq, Prod.mk.injEq] at h
+            have hdk : k = dk := h.1
+            omega
+        · cases h
+      · cases h
+  | k, n + 2, ins, dk, rest, h => by
+      simp only [stripNoEhTagInplace] at h
+      split at h
+      · split at h
+        · have hlt := stripNoEhTagInplace_dropK_lt (k + 1) (n + 1) _ dk rest h
+          omega
+        · cases h
+      · cases h
+
+private theorem stripNoEhTagAndUnbox_dropK_lt (arity : Nat) (kl? : Option Nat) (restTag : List WasmInst)
+    (kl?' : Option Nat) (dk : Nat) (b : List WasmInst)
+    (h : stripNoEhTagAndUnbox arity kl? restTag = some ((kl?', some dk), b)) :
+    dk < arity := by
+  unfold stripNoEhTagAndUnbox at h
+  cases h1 : stripNoEhTagInplace 0 arity restTag with
+  | none => simp [h1] at h
+  | some p =>
+      rcases p with ⟨dropK?, taggedBody⟩
+      simp only [h1] at h
+      cases h2 : stripNoEhTrailingUnbox taggedBody with
+      | none => simp [h2] at h
+      | some b' =>
+          simp only [h2, Option.some.injEq, Prod.mk.injEq] at h
+          rw [h.1.2] at h1
+          have hlt := stripNoEhTagInplace_dropK_lt 0 arity restTag dk taggedBody h1
+          omega
+
+private theorem stripNoEhInlinedLeafBodyCore_dropK_lt (g : GlobalRoleMap) (arity : Nat) (ins : List WasmInst)
+    (kl? : Option Nat) (dk : Nat) (innerInsts : List WasmInst)
+    (h : stripNoEhInlinedLeafBodyCore? g arity ins = some ((kl?, some dk), innerInsts)) :
+    dk < arity := by
+  unfold stripNoEhInlinedLeafBodyCore? at h
+  split at h
+  · cases h
+  · split at h
+    · split at h
+      · split at h
+        · split at h <;> simp at h
+        · cases h
+      · cases h
+    · split at h
+      · split at h
+        · cases h
+        · split at h
+          · split at h
+            · exact stripNoEhTagAndUnbox_dropK_lt arity _ _ kl? dk innerInsts h
+            · cases h
+          · cases h
+      · split at h
+        · split at h
+          · cases h
+          · split at h
+            · split at h
+              · split at h
+                · exact stripNoEhTagAndUnbox_dropK_lt arity _ _ kl? dk innerInsts h
+                · cases h
+              · cases h
+            · cases h
+        · cases h
+
+private theorem stripNoEhInlinedLeafBody_dropK_lt (g : GlobalRoleMap) (arity : Nat) (ins : List WasmInst)
+    (kl? : Option Nat) (dk : Nat) (innerInsts : List WasmInst)
+    (h : stripNoEhInlinedLeafBody? g arity ins = some ((kl?, some dk), innerInsts)) :
+    dk < arity := by
+  unfold stripNoEhInlinedLeafBody? at h
+  dsimp only at h
+  cases hc : stripNoEhInlinedLeafBodyCore? g arity (stripNoEhHoistedConsts arity ins).2.2 with
+  | none => simp [hc] at h
+  | some p =>
+      rcases p with ⟨⟨kl1, dk1⟩, inner1⟩
+      simp only [hc, Option.ite_none_right_eq_some, Option.some.injEq, Prod.mk.injEq] at h
+      rw [h.2.1.2] at hc
+      exact stripNoEhInlinedLeafBodyCore_dropK_lt g arity _ kl1 dk inner1 hc
+
+private theorem locAgrees_erase_opt (slots effEnv : Nat → Option Int64)
+    (m : NatMap SymExpr) (ls : Nat → Option Int64) (k? : Option Nat) (initK : Int64)
+    (h : LocAgrees slots effEnv m ls) :
+    LocAgrees slots effEnv
+      (match k? with | some k => m.erase k | none => m)
+      (match k? with | some k => fun i => if i == k then some initK else ls i | none => ls) := by
+  cases k? with
+  | none => exact h
+  | some k =>
+      intro j e hfind; rw [NatMap.find?_erase] at hfind; by_cases hj : j == k
+      · simp [hj] at hfind
+      · simp only [hj, Bool.false_eq_true, ↓reduceIte] at hfind ⊢
+        exact h j e hfind
+
+private theorem initInlinedLocals_agrees (args : List Int64) (nExtra : Nat)
+    (kl? : Option Nat × Option Nat) (initKl : Int64 × Int64) :
     LocAgrees (fun i => args[i]?) (fun _ => none)
-      (match kl? with | some kl => (initWasmSymLocals args.length nExtra).erase kl | none => initWasmSymLocals args.length nExtra)
-      (initInlinedLocals args nExtra kl? initKl) := by
-  cases kl? with
-  | none => exact initWasmSymLocals_agrees args nExtra
-  | some kl =>
-      intro j e hfind; rw [NatMap.find?_erase] at hfind; by_cases hj : j == kl
+      (initInlinedSymLocals args.length nExtra kl?.1 kl?.2)
+      (initInlinedLocals args nExtra kl? initKl) :=
+  locAgrees_erase_opt _ _ _ _ kl?.2 initKl.2
+    (locAgrees_erase_opt _ _ _ _ kl?.1 initKl.1 (initWasmSymLocals_agrees args nExtra))
+
+private theorem mapFresh_erase_opt (k : Nat) (m : NatMap SymExpr) (idx? : Option Nat)
+    (h : MapFresh k m) :
+    MapFresh k (match idx? with | some idx => m.erase idx | none => m) := by
+  cases idx? with
+  | none => exact h
+  | some idx =>
+      intro j e hfind; rw [NatMap.find?_erase] at hfind; by_cases hj : j == idx
       · simp [hj] at hfind
       · simp only [hj, Bool.false_eq_true, ↓reduceIte] at hfind
-        simp only [initInlinedLocals, hj, Bool.false_eq_true, ↓reduceIte]
-        exact initWasmSymLocals_agrees args nExtra j e hfind
+        exact h j e hfind
 
-private theorem initInlinedSymLocals_fresh (nP nE : Nat) (kl? : Option Nat) :
-    MapFresh 0 (match kl? with | some kl => (initWasmSymLocals nP nE).erase kl | none => initWasmSymLocals nP nE) := by
-  cases kl? with
-  | none => exact initWasmSymLocals_fresh nP nE
-  | some kl =>
-      intro j e hfind; rw [NatMap.find?_erase] at hfind; by_cases hj : j == kl
-      · simp [hj] at hfind
-      · simp only [hj, Bool.false_eq_true, ↓reduceIte] at hfind
-        exact initWasmSymLocals_fresh nP nE j e hfind
+private theorem initInlinedSymLocals_fresh (nP nE : Nat) (kl? dropK? : Option Nat) :
+    MapFresh 0 (initInlinedSymLocals nP nE kl? dropK?) :=
+  mapFresh_erase_opt 0 _ dropK? (mapFresh_erase_opt 0 _ kl? (initWasmSymLocals_fresh nP nE))
 
-/-- Unconditional, NON-VACUOUS Stage 3 Certification Soundness Theorem (`checkWasmMod = true -> WasmPipelineCertifiedL`, 0 sorry!). -/
+private theorem initInlinedStack_agrees (args : List Int64) (dropK? : Option Nat)
+    (hdk : ∀ dk, dropK? = some dk → dk < args.length) :
+    StkAgrees (fun i => args[i]?) (fun _ => none)
+      (initInlinedSymStack dropK?)
+      (initInlinedStack args dropK?) := by
+  cases dropK? with
+  | none => trivial
+  | some dk =>
+      have hlt : dk < args.length := hdk dk rfl
+      simp only [initInlinedSymStack, initInlinedStack, List.getElem?_eq_getElem hlt]
+      exact ⟨by simp [evalSym, List.getElem?_eq_getElem hlt], trivial⟩
+
+private theorem initInlinedStack_fresh (dropK? : Option Nat) :
+    StkFresh 0 (initInlinedSymStack dropK?) := by
+  cases dropK? with
+  | none => intro _ h; cases h
+  | some dk =>
+      intro e he
+      simp only [initInlinedSymStack, List.mem_singleton] at he
+      subst he
+      trivial
+
+/-- Unconditional, NON-VACUOUS Stage 3 Certification Soundness Theorem (`checkWasmMod = true -> WasmPipelineCertifiedL`, 0 sorry!).
+    Trust boundary for inlined `--wasm-no-eh --lib` leaf exports: for the `Or.inr` inlined-leaf disjunct of
+    `WasmPipelineCertifiedL`, `checkWasmMod_sound` proves refinement of the stripped pure single-exit body
+    `innerInsts` (via `WasmInlinedBehavAt`) starting from the post-prefix state modeled by
+    `stripNoEhInlinedLeafBody?` (quantified over all `initKl` values for `kl?` and `dropK?`). Note that
+    `stripNoEhInlinedLeafBody?` prepends any hoisted constant initializers to `innerInsts` so `evalWasmInsts` DOES
+    execute them; what remains in the explicit audited prefix-stripper TCB (not re-executed by `evalWasmInsts` here)
+    is reordering those constant initializers across the stripped entry/range-check/in-place-tag prefix, the
+    dropped-tee operand-stack seeding (`initInlinedStack`), and the trailing `>> 3` ABI-untag bridge. -/
 theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest)
     (g : GlobalRoleMap) (wit : Stage3Witness)
     (hValid : validateWasmModuleFull bt len = true)
@@ -8194,28 +8442,33 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                                   cases hStr : stripNoEhInlinedLeafBody? g ft.params.length body.insts with
                                   | none => simp [hStr] at hInl
                                   | some pair =>
-                                      rcases pair with ⟨kl?, innerInsts⟩
+                                      rcases pair with ⟨⟨kl?, dropK?⟩, innerInsts⟩
                                       simp only [hStr, Bool.and_eq_true] at hInl
                                       have hPure : checkInlinedLeafPureSingleExit 1 innerInsts = true := hInl.2.1
                                       have hSym := hInl.2.2
                                       let low3Facts := (List.range fL.params.length).map SymExpr.slot
-                                      let locSym0 := match kl? with
-                                        | some kl => (initWasmSymLocals ft.params.length body.localTypes.length).erase kl
-                                        | none => initWasmSymLocals ft.params.length body.localTypes.length
+                                      let locSym0 := initInlinedSymLocals ft.params.length body.localTypes.length kl? dropK?
+                                      let initStk : List SymExpr := initInlinedSymStack dropK?
                                       cases hAirT : symExecAirTree optMod fL [] [] 32 (initSymMap fL.params) low3Facts 0 bL0.insts bL0.term with
                                       | none => simp [low3Facts] at hAirT; simp [hAirT] at hSym
                                       | some tL =>
                                           cases hWasmT : symExecWasmTree idx.types.toArray idx.funcTypes.toArray
-                                              (buildWasmToAirMap m.userFnMap) (buildStubMap m.stubRoles.reverse) g.gShSp none 32 []
+                                              (buildWasmToAirMap m.userFnMap) (buildStubMap m.stubRoles.reverse) g.gShSp none 32 initStk
                                               locSym0 0 low3Facts 0 innerInsts [] with
-                                          | none => simp [low3Facts, locSym0] at hAirT hWasmT; simp [hAirT, hWasmT] at hSym
+                                          | none => simp [low3Facts, locSym0, initStk] at hAirT hWasmT; simp [hAirT, hWasmT] at hSym
                                           | some tW =>
-                                              simp only [low3Facts, locSym0] at hAirT hWasmT
+                                              simp only [low3Facts, locSym0, initStk] at hAirT hWasmT
                                               simp only [hAirT, hWasmT] at hSym
                                               have hArEq : ft.params.length = fL.params.length := beq_iff_eq.mp hInl.1.1.1.1.1
                                               have hNd : varsDistinct fL.params = true := hInl.1.1.2
-                                              refine Or.inr ⟨body, kl?, innerInsts, ft.params.length, rfl, hStr, hPure, ?_⟩
+                                              refine Or.inr ⟨body, (kl?, dropK?), innerInsts, ft.params.length, rfl, hStr, hPure, ?_⟩
                                               intro ast args initKl tgtObs hArgsLen hLow3Args hNotUb hTgt
+                                              have hDropLt : ∀ dk, dropK? = some dk → dk < args.length := by
+                                                intro dk hdk
+                                                have hStr' : stripNoEhInlinedLeafBody? g ft.params.length body.insts = some ((kl?, some dk), innerInsts) := by
+                                                  rw [← hdk]; exact hStr
+                                                have hlt := stripNoEhInlinedLeafBody_dropK_lt g ft.params.length body.insts kl? dk innerInsts hStr'
+                                                omega
                                               have hLow3Hold : Low3FactsHold (fun i => args[i]?) (fun _ => none) low3Facts := by
                                                 intro e he; simp only [low3Facts, List.mem_map, List.mem_range] at he
                                                 rcases he with ⟨i, hi, rfl⟩
@@ -8227,7 +8480,7 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                                               have hIff : ∀ o,
                                                   (∃ f1, evalAirFn optMod ce.2.2 args ast f1 = .done o) ↔
                                                   (∃ f2, evalWasmInsts bt idx m.stubRoles g.gShSp innerInsts []
-                                                    { stack := [], locals := initInlinedLocals args body.localTypes.length kl? initKl, shSpDelta := 0, ast := ast } f2 = .done o) := by
+                                                    { stack := initInlinedStack args dropK?, locals := initInlinedLocals args body.localTypes.length (kl?, dropK?) initKl, shSpDelta := 0, ast := ast } f2 = .done o) := by
                                                 intro o
                                                 have hBindEx : ∃ env0, envBindList emptyEnv fL.params args = some env0 := by
                                                   cases hb : envBindList emptyEnv fL.params args with
@@ -8237,19 +8490,20 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                                                       rw [hb, beq_iff_eq.mpr (hArEq.symm.trans hArgsLen.symm)] at h2; cases h2
                                                 obtain ⟨env0, hBind⟩ := hBindEx
                                                 have hLocInit : LocAgrees (fun i => args[i]?) (fun _ => none)
-                                                    locSym0 (initInlinedLocals args body.localTypes.length kl? initKl) := by
+                                                    locSym0 (initInlinedLocals args body.localTypes.length (kl?, dropK?) initKl) := by
                                                   dsimp only [locSym0]; rw [← hArgsLen]
-                                                  exact initInlinedLocals_agrees args body.localTypes.length kl? initKl
+                                                  exact initInlinedLocals_agrees args body.localTypes.length (kl?, dropK?) initKl
                                                 have hAirS := (symExecAirTree_sound optMod 32 fL [] [] (initSymMap fL.params) low3Facts 0 bL0.insts bL0.term tL
                                                   (fun i => args[i]?) (fun _ => none) env0 ast
                                                   (initSymMap_agrees fL.params args env0 hNd hBind) (initSymMap_fresh fL.params)
                                                   hLow3Hold hLow3Fr hAirT).1
                                                   (evalAirFn optMod) (fun _ _ _ _ => .timeout) (evalAirFn_mono optMod) (fun _ _ _ _ _ _ _ h => by cases h)
-                                                have hWasmS := symExecWasmTree_sound bt idx m.stubRoles g.gShSp m.userFnMap 32 none []
+                                                have hWasmS := symExecWasmTree_sound bt idx m.stubRoles g.gShSp m.userFnMap 32 none initStk
                                                   locSym0 0 low3Facts 0 innerInsts [] tW
                                                   (fun i => args[i]?) (fun _ => none) []
-                                                  { stack := [], locals := initInlinedLocals args body.localTypes.length kl? initKl, shSpDelta := 0, ast := ast }
-                                                  trivial hLocInit rfl trivial (fun _ h => by cases h) (initInlinedSymLocals_fresh _ _ kl?)
+                                                  { stack := initInlinedStack args dropK?, locals := initInlinedLocals args body.localTypes.length (kl?, dropK?) initKl, shSpDelta := 0, ast := ast }
+                                                  (initInlinedStack_agrees args dropK? hDropLt) hLocInit rfl trivial
+                                                  (initInlinedStack_fresh dropK?) (initInlinedSymLocals_fresh _ _ kl? dropK?)
                                                   hLow3Hold hLow3Fr hWasmT
                                                   (evalAirFn optMod) (fun _ _ _ _ => .timeout) (evalAirFn_mono optMod) (fun _ _ _ _ _ _ _ h => by cases h)
                                                 have hSlotsDef : ∀ i, i < fL.params.length → (args[i]?).isSome = true := by
