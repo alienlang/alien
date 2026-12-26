@@ -1,0 +1,696 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;;; Regression suite for tools/scripts/check-oss-hygiene.aln:
+;;;   1. Byte-identical R100 pure moves of tracked binary fixtures (zero bypasses).
+;;;   2. Valid Lean 4 mathematical Unicode in `.lean` files only (BiDi/invisible/dash blocked).
+
+;; Assert cond-p is truthy or raise a descriptive error naming label and detail.
+(def- rl-assert ((cond-p bool) (label str) (detail str)) -> bool
+  (if cond-p t (error (cat "oss_hygiene_r100_lean_test FAIL [" label "]: " detail))))
+
+;; Run command argv via sys-exec and return (list rc stdout stderr).
+(def- rl-exec ((argv (list str))) -> (list any) !exec
+  (sys-exec argv ""))
+
+;; Strip trailing LF/CR bytes from s.
+(def- rl-rstrip ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0)
+             (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (rl-rstrip (sub s 0 (fx- n 1)))
+      s)))
+
+;; Decode one ASCII hex nibble to 0..15.
+(def- rl-hex-nib ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t (error "bad hex nibble"))))
+
+;; Decode lowercase/uppercase hex string into raw bytes.
+(def- rl-hex-loop ((h str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((b (fx+ (fx* (rl-hex-nib (byte h i)) 16) (rl-hex-nib (byte h (fx+ i 1))))))
+      (rl-hex-loop h (fx+ i 2) n (cat acc (bytes-byte b))))))
+(def- rl-hex ((h str)) -> str
+  (rl-hex-loop h 0 (len h) ""))
+
+;; Run git inside repo dir and assert exit status 0.
+(def- rl-git ((repo str) (args (list str)) (label str)) -> str !exec
+  (let ((r (rl-exec (append (list "git" "-C" repo) args))))
+    (rl-assert (fx= (nth 0 r) 0) label (cat (nth 1 r) (nth 2 r)))
+    (rl-rstrip (nth 1 r))))
+
+;; Ensure parent directory of path under repo exists.
+(def- rl-mkdirp ((repo str) (rel str)) -> bool !exec
+  (let ((r (rl-exec (list "/bin/sh" "-c" "mkdir -p \"$(dirname \"$1/$2\")\"" "_" repo rel))))
+    (rl-assert (fx= (nth 0 r) 0) (cat "mkdir " rel) (nth 2 r))))
+
+;; Reset repo to commit sha and remove untracked files.
+(def- rl-reset ((repo str) (sha str)) -> bool !exec
+  (rl-git repo (list "reset" "-q" "--hard" sha) "reset")
+  (rl-git repo (list "clean" "-q" "-fd") "clean")
+  t)
+
+;; Create a temporary directory honoring TMPDIR (fallback /tmp).
+(def- rl-mktemp-dir ((prefix str)) -> str !exec
+  (let* ((cmd (cat "d=\"${TMPDIR:-/tmp}\"; d=\"${d%/}\"; "
+                   "mkdir -p \"${d:-/}\" && mktemp -d \"${d:-/}/$1.XXXXXXXX\""))
+         (r (rl-exec (list "/bin/sh" "-c" cmd "_" prefix))))
+    (rl-assert (fx= (nth 0 r) 0) "mktemp" (nth 2 r))
+    (rl-rstrip (nth 1 r))))
+
+;; Create symlink `repo/rel -> target` and assert exit 0.
+(def- rl-ln ((repo str) (target str) (rel str) (label str)) -> bool !exec
+  (let ((r (rl-exec (list "ln" "-s" target (cat repo "/" rel)))))
+    (rl-assert (fx= (nth 0 r) 0) label (nth 2 r))))
+
+;; Build a deterministic multiline binary fixture (~120 lines) so 1-byte edits produce R099.
+(def- rl-bin-lines ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (rl-bin-lines (fx+ i 1) n
+      (cat acc "safetensors payload chunk line " (str i) " 0123456789abcdef\n"))))
+(def- rl-make-bin-fixture ((hdr-hex str)) -> str
+  (cat (rl-hex hdr-hex) "safetensors header line 0000\n" (rl-bin-lines 1 120 "")))
+
+;; Run compiled check-oss-hygiene binary on `range` in `repo` and verify status + substring.
+(def- rl-gate-out ((repo str) (bin str) (range str) (want-ok bool)
+                   (want-sub str) (label str)) -> str !exec
+  (let* ((cmd "cd \"$1\" && exec \"$2\" \"$3\"")
+         (r (rl-exec (list "/bin/sh" "-c" cmd "_" repo bin range)))
+         (rc (nth 0 r))
+         (out (nth 1 r))
+         (err (nth 2 r))
+         (want-rc (if want-ok 0 1)))
+    (rl-assert (and (fx= rc want-rc) (fx>= (string-find out want-sub 0) 0)) label
+      (cat "want rc=" (str want-rc) " sub=" want-sub
+           " got rc=" (str rc) " out=" out " err=" err))
+    out))
+(def- rl-gate ((repo str) (bin str) (range str) (want-ok bool)
+               (want-sub str) (label str)) -> bool !exec
+  (rl-gate-out repo bin range want-ok want-sub label)
+  t)
+
+;; Write file rel under repo, stage, commit, and verify check-oss-hygiene on base..HEAD.
+(def- rl-add-case ((repo str) (bin str) (base str) (rel str) (body str)
+                   (want-ok bool) (want-sub str) (label str)) -> bool (!fs !exec)
+  (rl-reset repo base)
+  (rl-mkdirp repo rel)
+  (write-file (cat repo "/" rel) body)
+  (rl-git repo (list "add" "--" rel) (cat "add " label))
+  (rl-git repo (list "commit" "-q" "-m" label) (cat "commit " label))
+  (rl-gate repo bin (cat base "..HEAD") want-ok want-sub label))
+
+;; Test pure R100 binary moves, two-hop moves, -diff attrs, 3-dot ranges, and config flags.
+(def- run-r100-pass-cases ((repo str) (bin str) (base str) (st-src str)) -> bool (!fs !exec)
+  (let ((rng (cat base "..HEAD")))
+    ;; 1. Pure R100 rename of tracked .safetensors binary fixture -> PASS (ASCII-only banner).
+    (rl-reset repo base)
+    (rl-mkdirp repo "tests/ml/fixtures/golden/v2/w.safetensors")
+    (rl-git repo (list "mv" st-src "tests/ml/fixtures/golden/v2/w.safetensors") "mv r100")
+    (rl-git repo (list "commit" "-q" "-m" "r100 pure move") "commit r100")
+    (rl-gate repo bin rng t "ASCII-only" "r100-safetensors-pass")
+    ;; 1b. Pure R100 rename of bench PNG fixture -> tests PNG fixture -> PASS.
+    (rl-reset repo base)
+    (rl-mkdirp repo "tests/media/demo.png")
+    (rl-git repo (list "mv" "bench/media/divergences/demo.png" "tests/media/demo.png")
+      "mv png")
+    (rl-git repo (list "commit" "-q" "-m" "r100 png move") "commit png")
+    (rl-gate repo bin rng t "[PASS]" "r100-bench-png-to-tests-pass")
+    ;; 2. Two-hop R100 move across two commits in base..HEAD -> PASS.
+    (rl-reset repo base)
+    (rl-mkdirp repo "tests/ml/fixtures/golden/v2/w.safetensors")
+    (rl-git repo (list "mv" st-src "tests/ml/fixtures/golden/v2/w.safetensors") "mv hop1")
+    (rl-git repo (list "commit" "-q" "-m" "r100 hop1") "commit hop1")
+    (rl-git repo (list "mv" "tests/ml/fixtures/golden/v2/w.safetensors"
+                       "tests/ml/fixtures/golden/v3.safetensors") "mv hop2")
+    (rl-git repo (list "commit" "-q" "-m" "r100 hop2") "commit hop2")
+    (rl-gate repo bin rng t "[PASS]" "r100-two-hop-pass")
+    ;; 3. Pure R100 rename of -diff attribute non-NUL binary -> PASS.
+    (rl-reset repo base)
+    (rl-git repo (list "mv" "tests/data/opaque.bin" "tests/data/moved_opaque.bin") "mv attr")
+    (rl-git repo (list "commit" "-q" "-m" "r100 attr move") "commit attr")
+    (rl-gate repo bin rng t "[PASS]" "r100-attr-bin-pass")
+    ;; 4. Pure R100 rename with ` => ` in filename -> PASS.
+    (rl-reset repo base)
+    (rl-git repo (list "mv" "tests/data/a => b.safetensors"
+                       "tests/data/c => d.safetensors") "mv arrow")
+    (rl-git repo (list "commit" "-q" "-m" "r100 arrow name") "commit arrow")
+    (rl-gate repo bin rng t "[PASS]" "r100-arrow-name-pass")
+    ;; 5. Pure R100 asset moves in docs/assets/, ext/game/web/icons/, bench/ -> PASS.
+    (rl-reset repo base)
+    (rl-mkdirp repo "docs/assets/v2/demo.gif")
+    (rl-git repo (list "mv" "docs/assets/demo.gif" "docs/assets/v2/demo.gif") "mv gif")
+    (rl-git repo (list "commit" "-q" "-m" "r100 docs assets gif") "commit gif")
+    (rl-gate repo bin rng t "[PASS]" "r100-docs-assets-gif-pass")
+    (rl-reset repo base)
+    (rl-mkdirp repo "ext/game/web/icons/v2/icon-192.png")
+    (rl-git repo (list "mv" "ext/game/web/icons/icon-192.png"
+                       "ext/game/web/icons/v2/icon-192.png") "mv ext icon")
+    (rl-git repo (list "commit" "-q" "-m" "r100 ext game icon") "commit ext icon")
+    (rl-gate repo bin rng t "[PASS]" "r100-ext-game-icon-pass")
+    (rl-reset repo base)
+    (rl-mkdirp repo "bench/zstd-trained.dict")
+    (rl-git repo (list "mv" "tests/data/compression/zstd-trained.dict"
+                       "bench/zstd-trained.dict") "mv dict bench")
+    (rl-git repo (list "commit" "-q" "-m" "r100 dict to bench") "commit dict bench")
+    (rl-gate repo bin rng t "[PASS]" "r100-dict-to-bench-pass")
+    ;; 6. Pure R100 rename immune to diff.renames=false/copies & diff.renameLimit=1 -> PASS.
+    (rl-git repo (list "config" "diff.renames" "false") "cfg renames false")
+    (rl-git repo (list "config" "diff.renameLimit" "1") "cfg limit 1")
+    (rl-gate repo bin rng t "[PASS]" "r100-cfg-renames-false-pass")
+    (rl-git repo (list "config" "diff.renames" "copies") "cfg renames copies")
+    (rl-gate repo bin rng t "[PASS]" "r100-cfg-renames-copies-pass")
+    (rl-git repo (list "config" "--unset" "diff.renames") "unset renames")
+    (rl-git repo (list "config" "--unset" "diff.renameLimit") "unset limit")
+    ;; 7. Deleting an existing binary fixture -> PASS.
+    (rl-reset repo base)
+    (rl-git repo (list "rm" "-q" st-src) "rm bin")
+    (rl-git repo (list "commit" "-q" "-m" "delete binary") "commit del")
+    (rl-gate repo bin rng t "[PASS]" "delete-binary-pass")
+    ;; 8. Three-dot range (diverged branches) with R100 binary move -> PASS.
+    (rl-reset repo base)
+    (rl-git repo (list "checkout" "-q" "-b" "feat-r100") "branch feat")
+    (rl-git repo (list "mv" st-src "tests/ml/fixtures/golden/feat.safetensors") "mv feat")
+    (rl-git repo (list "commit" "-q" "-m" "feat move") "commit feat")
+    (let ((feat (rl-git repo (list "rev-parse" "HEAD") "rev feat")))
+      (rl-git repo (list "checkout" "-q" base) "detach base")
+      (rl-git repo (list "branch" "-D" "feat-r100") "del branch")
+      (write-file (cat repo "/other.txt") "main advance\n")
+      (rl-git repo (list "add" "other.txt") "add other")
+      (rl-git repo (list "commit" "-q" "-m" "main advance") "commit main")
+      (let ((mhead (rl-git repo (list "rev-parse" "HEAD") "rev main")))
+        (rl-gate repo bin (cat mhead "..." feat) t "[PASS]" "r100-3dot-pass")))
+    t))
+
+;; Verify every forbidden destination rejects an R100 binary move.
+(def- run-r100-forbidden-dsts ((repo str) (bin str) (base str) (src str)
+                               (dsts (list str))) -> bool (!fs !exec)
+  (if (null dsts)
+    t
+    (let ((dst (car dsts)))
+      (rl-reset repo base)
+      (rl-mkdirp repo dst)
+      (rl-git repo (list "mv" src dst) (cat "mv " dst))
+      (rl-git repo (list "commit" "-q" "-m" (cat "forb " dst)) (cat "cm " dst))
+      (rl-gate repo bin (cat base "..HEAD") nil "BINARY=1" (cat "forb-dst-" dst))
+      (run-r100-forbidden-dsts repo bin base src (cdr dsts)))))
+
+;; Test every adversarial binary-bypass case (R99, C100, add+rename, chmod, forbidden dst, IP).
+(def- run-r100-fail-cases ((repo str) (bin str) (base str) (st-src str)
+                           (st-bytes str)) -> bool (!fs !exec)
+  (let ((rng (cat base "..HEAD"))
+        (mod-bytes (rl-make-bin-fixture "00010204")))
+    ;; 1. R99 (1-byte modified rename of multiline binary) -> assert git emits R099, then FAIL.
+    (rl-reset repo base)
+    (rl-git repo (list "mv" st-src "tests/ml/fixtures/golden/mod.safetensors") "mv r99")
+    (write-file (cat repo "/tests/ml/fixtures/golden/mod.safetensors") mod-bytes)
+    (rl-git repo (list "add" "tests/ml/fixtures/golden/mod.safetensors") "add r99")
+    (rl-git repo (list "commit" "-q" "-m" "r99 mod") "commit r99")
+    (let ((raw-r99 (rl-git repo (list "diff" "--raw" "-M" rng) "diff raw r099")))
+      (rl-assert (fx>= (string-find raw-r99 "R099" 0) 0) "assert-git-r099" raw-r99))
+    (rl-gate repo bin rng nil "BINARY=1" "r99-1byte-mod-fail")
+    ;; 2. C100 copy of existing binary fixture (even with diff.renames=copies) -> FAIL.
+    (rl-reset repo base)
+    (rl-git repo (list "config" "diff.renames" "copies") "cfg copies")
+    (write-file (cat repo "/tests/ml/fixtures/golden/copy.safetensors") st-bytes)
+    (rl-git repo (list "add" "tests/ml/fixtures/golden/copy.safetensors") "add c100")
+    (rl-git repo (list "commit" "-q" "-m" "c100 copy") "commit c100")
+    (rl-gate repo bin rng nil "BINARY=1" "c100-copy-fail")
+    (rl-git repo (list "config" "--unset" "diff.renames") "unset copies")
+    ;; 3. R100 move + simultaneous copy of same blob (1 deleted, 2 added) -> FAIL.
+    (rl-reset repo base)
+    (rl-git repo (list "mv" st-src "tests/ml/fixtures/golden/dst1.safetensors") "mv dup1")
+    (write-file (cat repo "/tests/ml/fixtures/golden/dst2.safetensors") st-bytes)
+    (rl-git repo (list "add" "tests/ml/fixtures/golden/dst2.safetensors") "add dup2")
+    (rl-git repo (list "commit" "-q" "-m" "r100 plus copy") "commit dup")
+    (rl-gate repo bin rng nil "BINARY=1" "r100-plus-copy-fail")
+    ;; 4. New binary added in commit 1 + R100 renamed in commit 2 of base..HEAD -> FAIL.
+    (rl-reset repo base)
+    (write-file (cat repo "/tests/ml/fixtures/golden/new1.safetensors")
+      (cat (rl-hex "00ff0102") "brand new binary"))
+    (rl-git repo (list "add" "tests/ml/fixtures/golden/new1.safetensors") "add new1")
+    (rl-git repo (list "commit" "-q" "-m" "add new1") "commit new1")
+    (rl-git repo (list "mv" "tests/ml/fixtures/golden/new1.safetensors"
+                       "tests/ml/fixtures/golden/new2.safetensors") "mv new2")
+    (rl-git repo (list "commit" "-q" "-m" "rename new2") "commit new2")
+    (rl-gate repo bin rng nil "BINARY=1" "new-c1-r100-c2-fail")
+    ;; 5. R100 rename in commit 1 + 1-byte modify in commit 2 of base..HEAD -> FAIL.
+    (rl-reset repo base)
+    (rl-git repo (list "mv" st-src "tests/ml/fixtures/golden/two.safetensors") "mv two")
+    (rl-git repo (list "commit" "-q" "-m" "rename c1") "commit c1")
+    (write-file (cat repo "/tests/ml/fixtures/golden/two.safetensors") mod-bytes)
+    (rl-git repo (list "add" "tests/ml/fixtures/golden/two.safetensors") "add c2")
+    (rl-git repo (list "commit" "-q" "-m" "mod c2") "commit c2")
+    (rl-gate repo bin rng nil "BINARY=1" "r100-c1-mod-c2-fail")
+    ;; 6. R100 rename + chmod +x (100644 -> 100755) on NUL binary & -diff binary -> FAIL.
+    (rl-reset repo base)
+    (rl-git repo (list "mv" st-src "tests/ml/fixtures/golden/exec.safetensors") "mv exec")
+    (rl-git repo (list "update-index" "--chmod=+x"
+                       "tests/ml/fixtures/golden/exec.safetensors") "chmod st")
+    (rl-git repo (list "commit" "-q" "-m" "r100 chmod") "commit chmod")
+    (rl-gate repo bin rng nil "BINARY=1" "r100-chmod-exec-fail")
+    (rl-reset repo base)
+    (rl-git repo (list "mv" "tests/data/opaque.bin" "tests/data/opaque_x.bin") "mv opx")
+    (rl-git repo (list "update-index" "--chmod=+x" "tests/data/opaque_x.bin") "chmod opx")
+    (rl-git repo (list "commit" "-q" "-m" "r100 attr chmod") "commit opx")
+    (rl-gate repo bin rng nil "BINARY=1" "r100-attr-chmod-exec-fail")
+    ;; 7. R100 rename into forbidden binary/code/doc/build/vendor destinations -> FAIL.
+    (run-r100-forbidden-dsts repo bin base st-src
+      (list "tests/ml/fixtures/golden/w.so" "tests/ml/fixtures/golden/w.exe"
+            "src/w.safetensors" "build/w.safetensors" "lib/w.aln"
+            "bench/verify/W.lean" "docs/w.md" "docs/w.html"))
+    (run-r100-forbidden-dsts repo bin base "tests/w.bin"
+      (list "ext/rival/sample.c" "tools/scripts/demo.sh" "tools/node_modules/blob.bin"
+            "ext/rival/build/blob.bin" "tools/zz.obj" "ext/rival/Makefile"
+            "ext/rival/CMakeLists.txt" "ext/rust/target/blob.bin" "web/dist/blob.bin"
+            "ext/vendor/blob.bin" "tools/a.pyc" "tools/a.olean" "tools/a.xao"
+            "tools/a.jar" "tools/a.rlib" "tools/a.lib" "lib/w.bin"))
+    (run-r100-forbidden-dsts repo bin base "docs/app.wasm"
+      (list "tests/app.wasm" "DOCS/app.wasm" "docs/app.WASM" "docs/build/app.wasm"
+            "docs/x.wasm" "docs/v2/app.wasm" "docs/assets/x.wasm"))
+    ;; 8. R100 rename to path with blocked IP prefix or non-ASCII byte -> FAIL.
+    (rl-reset repo base)
+    (let ((ip-dst (cat "tests/ho" "me/alice/w.safetensors")))
+      (rl-mkdirp repo ip-dst)
+      (rl-git repo (list "mv" st-src ip-dst) "mv ip path")
+      (rl-git repo (list "commit" "-q" "-m" "r100 ip path") "commit ip path")
+      (rl-gate repo bin rng nil "STRICT_IP_HITS=" "r100-ip-path-fail"))
+    (rl-reset repo base)
+    (let ((non-ascii-dst (cat "tests/ml/fixtures/golden/" (rl-hex "ceb1") ".safetensors")))
+      (rl-git repo (list "mv" st-src non-ascii-dst) "mv nonascii path")
+      (rl-git repo (list "commit" "-q" "-m" "r100 nonascii path") "commit nonascii path")
+      (rl-gate repo bin rng nil "NON_ASCII=" "r100-nonascii-path-fail"))
+    ;; 9. `.git/info/attributes` text override cannot hide a new/R99 NUL binary -> FAIL.
+    (rl-reset repo base)
+    (write-file (cat repo "/.git/info/attributes")
+      "tests/data/opaque*.bin -diff\n*.safetensors diff\n")
+    (write-file (cat repo "/tests/ml/fixtures/golden/sneaky.safetensors") mod-bytes)
+    (rl-git repo (list "add" "tests/ml/fixtures/golden/sneaky.safetensors") "add sneaky")
+    (rl-git repo (list "commit" "-q" "-m" "sneaky text attr") "commit sneaky")
+    (rl-gate repo bin rng nil "BINARY=1" "gitattr-text-bypass-fail")
+    (write-file (cat repo "/.git/info/attributes") "tests/data/opaque*.bin -diff\n")
+    t))
+
+;; Test valid Lean 4 math Unicode vs BiDi/invisible/dash/UTF-8 attacks & non-.lean ASCII.
+(def- run-lean-unicode-cases ((repo str) (bin str) (base str)) -> bool (!fs !exec)
+  (let* ((u-forall (rl-hex "e28880"))
+         (u-exists (rl-hex "e28883"))
+         (u-to (rl-hex "e28692"))
+         (u-iff (rl-hex "e28694"))
+         (u-le (rl-hex "e289a4"))
+         (u-ge (rl-hex "e289a5"))
+         (u-ne (rl-hex "e289a0"))
+         (u-and (rl-hex "e288a7"))
+         (u-or (rl-hex "e288a8"))
+         (u-not (rl-hex "c2ac"))
+         (u-vdash (rl-hex "e28aa2"))
+         (u-la (rl-hex "e29fa8"))
+         (u-ra (rl-hex "e29fa9"))
+         (u-nat (rl-hex "e28495"))
+         (u-int (rl-hex "e284a4"))
+         (u-times (rl-hex "c397"))
+         (u-mem (rl-hex "e28888"))
+         (u-nmem (rl-hex "e28889"))
+         (u-sub (rl-hex "e28a86"))
+         (u-comp (rl-hex "e28898"))
+         (u-lam (rl-hex "cebb"))
+         (u-alpha (rl-hex "ceb1"))
+         (u-beta (rl-hex "ceb2"))
+         (u-gamma (rl-hex "ceb3"))
+         (u-dot (rl-hex "c2b7"))
+         (u-tri (rl-hex "e296b8"))
+         (u-lsq (rl-hex "e280b9"))
+         (u-rsq (rl-hex "e280ba"))
+         (u-sub1 (rl-hex "e28281"))
+         (u-subi (rl-hex "e1b5a2"))
+         (u-gamma-u (rl-hex "ce93"))
+         (u-omega-u (rl-hex "cea9"))
+         (lean-ok
+           (cat "theorem t1 : " u-forall " n : " u-nat ", " u-exists " m : " u-int ", "
+                "n " u-le " n " u-and " (n " u-ge " 0 " u-or " " u-not " (n " u-ne " n)) "
+                u-to " (" u-alpha " " u-times " " u-beta " " u-iff " " u-gamma ") := by\n"
+                "  " u-dot " exact " u-la " " u-lsq "h" u-sub1 u-rsq ", "
+                u-lam " x" u-subi " => x" u-subi " " u-tri " (" u-vdash " "
+                u-mem " " u-nmem " " u-sub " " u-comp " " u-gamma-u " " u-omega-u ") "
+                u-ra "\n")))
+    ;; 1. Valid `.lean` file with Lean 4 math Unicode -> PASS with accurate Unicode banner.
+    (rl-reset repo base)
+    (rl-mkdirp repo "bench/verify/MathOk.lean")
+    (write-file (cat repo "/bench/verify/MathOk.lean") lean-ok)
+    (rl-git repo (list "add" "bench/verify/MathOk.lean") "add mathok")
+    (rl-git repo (list "commit" "-q" "-m" "lean-math-pass") "commit mathok")
+    (let ((out (rl-gate-out repo bin (cat base "..HEAD") t
+                            "ASCII + valid .lean math Unicode" "lean-math-pass")))
+      (rl-assert (fx< (string-find out "ASCII-only" 0) 0) "lean-banner-no-ascii-only" out))
+    ;; 1b. Greek homoglyphs (capital Beta U+0392, omicron U+03BF, Alpha, Rho) -> FAIL.
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "theorem " (rl-hex "ce92") "oundOk : True := trivial\n")
+      nil "NON_ASCII=1" "lean-greek-beta-homoglyph-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "def f" (rl-hex "cebf") "o := 1\n")
+      nil "NON_ASCII=1" "lean-greek-omicron-homoglyph-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "def " (rl-hex "ce91") "x := 1\n")
+      nil "NON_ASCII=1" "lean-greek-alpha-homoglyph-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "def " (rl-hex "cea1") "x := 1\n")
+      nil "NON_ASCII=1" "lean-greek-rho-homoglyph-fail")
+    ;; 2. Trojan-Source BiDi overrides/isolates/marks in `.lean` -> FAIL.
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "-- " (rl-hex "e280ae") "evil\n") nil "NON_ASCII=1" "lean-bidi-rlo-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "-- " (rl-hex "e281a6") "lri" (rl-hex "e281a9") "\n")
+      nil "NON_ASCII=1" "lean-bidi-lri-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "-- " (rl-hex "e280aa") "lre" (rl-hex "e2808e") (rl-hex "e2808f") "\n")
+      nil "NON_ASCII=1" "lean-bidi-lre-lrm-fail")
+    ;; 3. Invisible ZWSP, BOM, em/en dashes, Cyrillic homoglyph, bad UTF-8 in `.lean` -> FAIL.
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "def x" (rl-hex "e2808b") " := 1\n") nil "NON_ASCII=1" "lean-zwsp-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat (rl-hex "efbbbf") "def x := 1\n") nil "NON_ASCII=1" "lean-bom-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "-- a " (rl-hex "e28094") " b\n") nil "NON_ASCII=1" "lean-emdash-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "-- a " (rl-hex "e28093") " b\n") nil "NON_ASCII=1" "lean-endash-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "def " (rl-hex "d0b0") " := 1\n") nil "NON_ASCII=1" "lean-cyrillic-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "-- " (rl-hex "e082ac") "\n") nil "NON_ASCII=1" "lean-overlong-utf8-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "-- " (rl-hex "eda080") "\n") nil "NON_ASCII=1" "lean-surrogate-utf8-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "-- " (rl-hex "ff") "\n") nil "NON_ASCII=1" "lean-invalid-byte-fail")
+    ;; 4. `.lean` file with blocked IP string alongside valid math -> FAIL.
+    (rl-add-case repo bin base "bench/verify/Ip.lean"
+      (cat "-- /ho" "me/alice/x " u-forall " n\n") nil "STRICT_IP_HITS=1" "lean-ip-fail")
+    ;; 5. `.lean` file with non-ASCII filename, bare `.lean`, `dir/.lean`, `.LEAN` -> FAIL.
+    (rl-add-case repo bin base (cat "bench/verify/" u-alpha ".lean") "def x := 1\n"
+      nil "NON_ASCII=" "lean-nonascii-path-fail")
+    (rl-add-case repo bin base ".lean" (cat "-- " u-forall "\n")
+      nil "NON_ASCII=1" "lean-dotfile-fail")
+    (rl-add-case repo bin base "bench/verify/.lean" (cat "-- " u-forall "\n")
+      nil "NON_ASCII=1" "lean-dir-dotfile-fail")
+    (rl-add-case repo bin base "bench/verify/Up.LEAN" (cat "-- " u-forall "\n")
+      nil "NON_ASCII=1" "lean-upper-ext-fail")
+    ;; 6. Non-.lean files (.aln, .als, .md, .c, .sh) with math Unicode or em-dash -> FAIL.
+    (rl-add-case repo bin base "lib/a.aln" (cat ";; " u-forall " x\n")
+      nil "NON_ASCII=1" "aln-math-fail")
+    (rl-add-case repo bin base "lib/a.als" (cat ";; " u-to "\n")
+      nil "NON_ASCII=1" "als-math-fail")
+    (rl-add-case repo bin base "docs/a.md" (cat "a " (rl-hex "e28094") " b\n")
+      nil "NON_ASCII=1" "md-emdash-fail")
+    (rl-add-case repo bin base "docs/b.md" (cat "x " u-le " y\n")
+      nil "NON_ASCII=1" "md-math-fail")
+    (rl-add-case repo bin base "ext/a.c" (cat "/* " u-forall " */\n")
+      nil "NON_ASCII=1" "c-math-fail")
+    (rl-add-case repo bin base "tools/a.sh" (cat "# " u-to "\n")
+      nil "NON_ASCII=1" "sh-math-fail")
+    ;; 7. Non-ASCII commit message on a valid `.lean` commit -> FAIL.
+    (rl-reset repo base)
+    (rl-mkdirp repo "bench/verify/Msg.lean")
+    (write-file (cat repo "/bench/verify/Msg.lean") lean-ok)
+    (rl-git repo (list "add" "bench/verify/Msg.lean") "add msg")
+    (rl-git repo (list "commit" "-q" "-m" (cat "prove " u-forall)) "commit msg")
+    (rl-gate repo bin (cat base "..HEAD") nil "NON_ASCII=1" "commit-msg-nonascii-fail")
+    ;; 8. R100 & R90 `.lean` (math Unicode) -> `.aln` -> FAIL; ASCII `.lean` -> `.txt` -> PASS.
+    (rl-reset repo base)
+    (rl-mkdirp repo "lib/Moved.aln")
+    (rl-git repo (list "mv" "bench/verify/BaseMath.lean" "lib/Moved.aln") "mv lean->aln")
+    (rl-git repo (list "commit" "-q" "-m" "demote lean unicode") "commit lean->aln")
+    (rl-gate repo bin (cat base "..HEAD") nil "NON_ASCII=1" "r100-lean-to-aln-fail")
+    ;; Catch modified rename (R90) hiding unchanged Lean math Unicode behind an ASCII edit.
+    (rl-reset repo base)
+    (rl-mkdirp repo "lib/MovedMod.aln")
+    (rl-git repo (list "mv" "bench/verify/BaseMath.lean" "lib/MovedMod.aln") "mv lean->aln90")
+    (write-file (cat repo "/lib/MovedMod.aln")
+      (cat (read-file (cat repo "/lib/MovedMod.aln")) ";; ascii tail\n"))
+    (rl-git repo (list "add" "lib/MovedMod.aln") "add lean->aln90")
+    (rl-git repo (list "commit" "-q" "-m" "demote lean r90") "commit lean->aln90")
+    (rl-gate repo bin (cat base "..HEAD") nil "NON_ASCII=1" "r90-lean-to-aln-fail")
+    (rl-reset repo base)
+    (rl-git repo (list "mv" "bench/verify/BaseAscii.lean" "BaseAscii.txt") "mv ascii lean")
+    (rl-git repo (list "commit" "-q" "-m" "demote ascii lean") "commit ascii lean")
+    (rl-gate repo bin (cat base "..HEAD") t "ASCII-only" "r100-ascii-lean-to-txt-pass")
+    t))
+
+;; Test C-quoted path escapes (`evil.lea<LF>`, `evil.le<BEL>n`) and `120000` `.lean` symlinks.
+(def- run-r2-escape-and-symlink-cases ((repo str) (bin str) (base str)) -> bool (!fs !exec)
+  (let* ((rng (cat base "..HEAD"))
+         (u-forall (rl-hex "e28880"))
+         (lean-line (cat "-- " u-forall " x\n"))
+         (p-lf (cat "evil.lea" (bytes-byte 10)))
+         (p-bel (cat "evil.le" (bytes-byte 7) "n")))
+    ;; 1. `evil.lea<LF>` carrying Lean math Unicode -> FAIL (NON_ASCII=1).
+    (rl-reset repo base)
+    (write-file (cat repo "/" p-lf) lean-line)
+    (rl-git repo (list "add" "--" p-lf) "add evil lf")
+    (rl-git repo (list "commit" "-q" "-m" "evil lf") "commit evil lf")
+    (rl-gate repo bin rng nil "NON_ASCII=1" "c-quote-lf-spoof-fail")
+    ;; 2. `evil.le<BEL>n` carrying Lean math Unicode -> FAIL (NON_ASCII=1).
+    (rl-reset repo base)
+    (write-file (cat repo "/" p-bel) lean-line)
+    (rl-git repo (list "add" "--" p-bel) "add evil bel")
+    (rl-git repo (list "commit" "-q" "-m" "evil bel") "commit evil bel")
+    (rl-gate repo bin rng nil "NON_ASCII=1" "c-quote-bel-spoof-fail")
+    ;; 3. Same-commit double attack: valid `evil.lean` + `evil.lea<LF>` -> FAIL (NON_ASCII=1).
+    (rl-reset repo base)
+    (write-file (cat repo "/evil.lean") lean-line)
+    (write-file (cat repo "/" p-lf) lean-line)
+    (rl-git repo (list "add" "--" "evil.lean" p-lf) "add double lf")
+    (rl-git repo (list "commit" "-q" "-m" "double evil lf") "commit double lf")
+    (rl-gate repo bin rng nil "NON_ASCII=1" "c-quote-lf-with-real-lean-fail")
+    ;; 4. Same-commit double attack: valid `evil.lean` + `evil.le<BEL>n` -> FAIL (NON_ASCII=1).
+    (rl-reset repo base)
+    (write-file (cat repo "/evil.lean") lean-line)
+    (write-file (cat repo "/" p-bel) lean-line)
+    (rl-git repo (list "add" "--" "evil.lean" p-bel) "add double bel")
+    (rl-git repo (list "commit" "-q" "-m" "double evil bel") "commit double bel")
+    (rl-gate repo bin rng nil "NON_ASCII=1" "c-quote-bel-with-real-lean-fail")
+    ;; 5. Adding a `120000` `.lean` symlink with Unicode target -> FAIL (NON_ASCII=1).
+    (rl-reset repo base)
+    (rl-ln repo (cat "target_" u-forall ".lean") "bench/verify/Demo.lean" "ln demo lean")
+    (rl-git repo (list "add" "bench/verify/Demo.lean") "add sym lean")
+    (rl-git repo (list "commit" "-q" "-m" "add unicode lean symlink") "commit sym lean")
+    (rl-gate repo bin rng nil "NON_ASCII=1" "lean-symlink-add-unicode-fail")
+    ;; 6. Demoting `120000` `.lean` symlink with Unicode target -> `Demo.txt` -> FAIL.
+    (rl-reset repo base)
+    (rl-git repo (list "mv" "bench/verify/BaseSym.lean" "Demo.txt") "mv sym->txt")
+    (rl-git repo (list "commit" "-q" "-m" "demote lean sym txt") "commit sym->txt")
+    (rl-gate repo bin rng nil "NON_ASCII=1" "lean-symlink-demote-txt-fail")
+    ;; 7. Demoting `120000` `.lean` symlink with Unicode target -> `lib_link.aln` -> FAIL.
+    (rl-reset repo base)
+    (rl-git repo (list "mv" "bench/verify/BaseSym.lean" "lib_link.aln") "mv sym->aln")
+    (rl-git repo (list "commit" "-q" "-m" "demote lean sym aln") "commit sym->aln")
+    (rl-gate repo bin rng nil "NON_ASCII=1" "lean-symlink-demote-aln-fail")
+    ;; 8. Pure-ASCII `120000` `.lean` symlink add and demotion -> PASS.
+    (rl-reset repo base)
+    (rl-ln repo "BaseAscii.lean" "bench/verify/AsciiSym.lean" "ln ascii lean")
+    (rl-git repo (list "add" "bench/verify/AsciiSym.lean") "add ascii sym")
+    (rl-git repo (list "commit" "-q" "-m" "add ascii lean symlink") "commit ascii sym")
+    (rl-gate repo bin rng t "ASCII-only" "lean-symlink-add-ascii-pass")
+    (rl-reset repo base)
+    (rl-git repo (list "mv" "bench/verify/BaseAsciiSym.lean" "AsciiSym.txt") "mv asym->txt")
+    (rl-git repo (list "commit" "-q" "-m" "demote ascii sym") "commit asym->txt")
+    (rl-gate repo bin rng t "ASCII-only" "lean-symlink-demote-ascii-pass")
+    t))
+
+;; Test R3 sealer cases: R50..R99 bin->text, 100755 ELF, build/pkg dsts, Greek nu/iota/ups.
+(def- run-r3-sealer-cases ((repo str) (bin str) (base str)) -> bool (!fs !exec)
+  (let* ((rng (cat base "..HEAD"))
+         (body (rl-bin-lines 1 120 ""))
+         (txt-payload
+           (cat "clean header\n" body "/ho" "me/alice/secret " (rl-hex "e280ae") "\n")))
+    ;; 1. R50..R99 bin-to-text rename hiding home path + U+202E BiDi -> FAIL BINARY=1.
+    (rl-reset repo base)
+    (rl-mkdirp repo "docs/zz-notes.txt")
+    (rl-git repo (list "mv" "tests/data/compression/zstd-trained.dict" "docs/zz-notes.txt")
+      "mv r96 dict")
+    (write-file (cat repo "/docs/zz-notes.txt") txt-payload)
+    (rl-git repo (list "add" "docs/zz-notes.txt") "add r96 dict")
+    (rl-git repo (list "commit" "-q" "-m" "r96 binary to text") "commit r96 dict")
+    (let ((raw-r9x (rl-git repo (list "diff" "--raw" "-M" rng) "diff raw r96")))
+      (rl-assert (fx>= (string-find raw-r9x "R09" 0) 0) "assert-git-r9x" raw-r9x))
+    (rl-gate repo bin rng nil "BINARY=1" "r96-bin-to-text-fail")
+    ;; 2. 100755 -> 100755 executable ELF move into tools/runner -> FAIL BINARY=1.
+    (rl-reset repo base)
+    (rl-mkdirp repo "tools/runner")
+    (rl-git repo (list "mv" "tests/elf.fixture" "tools/runner") "mv elf 100755")
+    (rl-git repo (list "commit" "-q" "-m" "r100 100755 elf") "commit elf 100755")
+    (let ((raw-ex (rl-git repo (list "diff" "--raw" "-M" rng) "diff raw 100755")))
+      (rl-assert (and (fx>= (string-find raw-ex ":100755 100755" 0) 0)
+                      (fx>= (string-find raw-ex "R100" 0) 0))
+        "assert-git-100755-r100" raw-ex))
+    (rl-gate repo bin rng nil "BINARY=1" "r100-100755-elf-fail")
+    ;; 2b. 100755 -> 100755 non-NUL -diff binary move -> FAIL BINARY=1.
+    (rl-reset repo base)
+    (rl-mkdirp repo "tools/opaque_runner")
+    (rl-git repo (list "mv" "tests/data/opaque_exec.bin" "tools/opaque_runner") "mv opex")
+    (rl-git repo (list "commit" "-q" "-m" "r100 100755 opaque") "commit opex")
+    (rl-gate repo bin rng nil "BINARY=1" "r100-100755-opaque-fail")
+    ;; 2c. 100755 -> 100644 mode downgrade on binary move -> FAIL BINARY=1.
+    (rl-reset repo base)
+    (rl-git repo (list "mv" "tests/elf.fixture" "tests/data/elf.bin") "mv elf 644")
+    (rl-git repo (list "update-index" "--chmod=-x" "tests/data/elf.bin") "chmod -x elf")
+    (rl-git repo (list "commit" "-q" "-m" "r100 755->644 elf") "commit elf 644")
+    (rl-gate repo bin rng nil "BINARY=1" "r100-755-to-644-fail")
+    ;; 3. Forbidden build/package/object destinations -> FAIL BINARY=1.
+    (run-r100-forbidden-dsts repo bin base "tests/w.bin"
+      (list "Dockerfile" "docker/Dockerfile" "Containerfile" "build.ninja"
+            "sub/build.ninja" "BUILD.bazel" "WORKSPACE.bazel" "tools/rules.bzl"
+            "tools/pkg.whl" "tools/archive.zip" "tools/a.tar" "tools/a.gz"
+            "tools/a.tgz" "tools/mod.ko" "tools/pkg.deb" "tools/app.apk"
+            "tools/hdr.pch" "tools/lib.rmeta"))
+    ;; 4. Unused Greek Latin-confusable scalars (nu/iota/upsilon) fail; kappa/rho pass.
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "def " (rl-hex "cebd") "al := 1\n") nil "NON_ASCII=1" "lean-greek-nu-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "def " (rl-hex "ceb9") "dx := 1\n") nil "NON_ASCII=1" "lean-greek-iota-fail")
+    (rl-add-case repo bin base "bench/verify/Bad.lean"
+      (cat "def " (rl-hex "cf85") "se := 1\n") nil "NON_ASCII=1" "lean-greek-upsilon-fail")
+    (rl-add-case repo bin base "bench/verify/KappaRhoOk.lean"
+      (cat "def f (" (rl-hex "ceba") " " (rl-hex "cf81") " : Nat) := "
+           (rl-hex "ceba") " + " (rl-hex "cf81") "\n")
+      t "ASCII + valid .lean math Unicode" "lean-greek-kappa-rho-pass")
+    t))
+
+;; Test R4/R5 positive allowlist destinations and Opus L3 (< dem-ascii 0) fail-closed path.
+(def- run-r4-allowlist-and-demfail-cases ((repo str) (bin str)
+                                          (base str)) -> bool (!fs !exec !try)
+  ;; 1. Exact-case dir prefix + case-insensitive extension still passes (`tests/UPPER.BIN`).
+  (rl-reset repo base)
+  (rl-git repo (list "mv" "tests/w.bin" "tests/UPPER.BIN") "mv upper ext")
+  (rl-git repo (list "commit" "-q" "-m" "r100 upper ext") "cm upper ext")
+  (rl-gate repo bin (cat base "..HEAD") t "[PASS]" "r100-upper-ext-pass")
+  ;; 2. Every hostile destination fails closed under the positive allowlist.
+  (run-r100-forbidden-dsts repo bin base "tests/w.bin"
+    (list "tools/w.bin" "tools/scripts/helper" "tools/ci/gate.yml"
+          "tools/repo-template/blob" "src/x.bin" "lib/x.bin" "packaging/x.bin"
+          ".github/x.bin" ".githooks/x.bin" "Makefile" "sub/Makefile"
+          "Dockerfile.prod" "tests/Dockerfile.bin" "tests/Dockerfile-dev.bin"
+          "Containerfile.ci" "tests/Containerfile.img" "tests/Containerfile_dev.img"
+          "TESTS/x.bin" "WEB/x.bin" "Docs/Assets/x.png"
+          "BUILD" "WORKSPACE" "meson.build"
+          "tests/meson.build" ".gitattributes" ".gitmodules" "tests/.gitattributes"
+          "tests/.gitmodules" "tests/.png" "tests/a\\b.png" "tests/x.whl" "tests/x.zip"
+          "tests/x.tar" "tests/x.gz" "tests/x.tgz" "tests/x.xz" "tests/x.bz2"
+          "tests/x.7z" "tests/x.deb" "tests/x.rpm" "tests/x.apk" "tests/x.ko"
+          "tests/x.pch" "tests/x.gch" "tests/x.rmeta" "tests/x.tar.zst"
+          "docs/x.wasm" "docs/assets/x.wasm" "docs/x.png" "tests/noext"
+          "root.bin" "ext/a.png"))
+  ;; 3. Opus L3: real-git (< dem-ascii 0) fail-closed path via missing demoted blob.
+  ;;    Create/clean `drepo` strictly around `xa-try` so earlier failures never leak it.
+  ;;    With `* -diff`, git diff -U0/--raw/--numstat exit 0 on R100 `.lean` -> `tests/*.bin`
+  ;;    (bin-oids=nil, md-entries=nil, dem-oids=(oid)), so only scan-non-ascii-blobs fails.
+  (let* ((drepo (rl-mktemp-dir "oss_hygiene_demfail"))
+         (tr (xa-try
+               (lambda ()
+                 (rl-git drepo (list "init" "-q") "dem init")
+                 (rl-git drepo (list "config" "user.email" "t@example.com") "dem email")
+                 (rl-git drepo (list "config" "user.name" "Test") "dem name")
+                 (rl-mkdirp drepo "bench/verify/BaseAscii.lean")
+                 (rl-mkdirp drepo "tests/moved.bin")
+                 (write-file (cat drepo "/bench/verify/BaseAscii.lean")
+                   "theorem a : True := trivial\n")
+                 (rl-git drepo (list "add" ".") "dem add")
+                 (rl-git drepo (list "commit" "-q" "-m" "dem base") "dem base")
+                 (let* ((dbase (rl-git drepo (list "rev-parse" "HEAD") "dem rev"))
+                        (oid (rl-git drepo (list "rev-parse"
+                                                 "HEAD:bench/verify/BaseAscii.lean")
+                               "dem oid"))
+                        (obj (cat drepo "/.git/objects/" (sub oid 0 2) "/"
+                                  (sub oid 2 (len oid))))
+                        (drng (cat dbase "..HEAD")))
+                   (rl-git drepo (list "mv" "bench/verify/BaseAscii.lean"
+                                       "tests/moved.bin") "dem mv")
+                   (rl-git drepo (list "commit" "-q" "-m" "demote reg") "dem cm")
+                   (write-file (cat drepo "/.git/info/attributes") "* -diff\n")
+                   (rl-gate drepo bin drng t "ASCII-only" "dem-ascii-baseline-pass")
+                   (let ((rm (rl-exec (list "rm" "-f" "--" obj))))
+                     (rl-assert (fx= (nth 0 rm) 0) "rm dem blob" (nth 2 rm)))
+                   (rl-gate drepo bin drng nil
+                     "[FAIL] numstat, demoted-blob, or doc blob scan failed:"
+                     "dem-ascii-neg-fail-closed")
+                   t))))
+         (_rm (rl-exec (list "rm" "-rf" "--" drepo))))
+    (if (eq (at tr 0) 'ok) t (error (str (at tr 1))))))
+
+;; Build check-oss-hygiene.aln once and run all R100 + .lean Unicode suites in scratch repo.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((root (sys-getcwd))
+         (runner (cat root "/build/alien-run"))
+         (libdir (cat root "/lib"))
+         (script (cat root "/tools/scripts/check-oss-hygiene.aln"))
+         (rb (rl-exec (list runner "--build-only" "--lib-dir" libdir script)))
+         (_b (rl-assert (fx= (at rb 0) 0) "build check-oss-hygiene" (at rb 2)))
+         (bin (rl-rstrip (at rb 1)))
+         (repo (rl-mktemp-dir "oss_hygiene_r100"))
+         (tr (xa-try
+               (lambda ()
+                 (let ((st-src "tests/ml/fixtures/golden/w.safetensors")
+                       (st-bytes (rl-make-bin-fixture "00010203"))
+                       (u-forall (rl-hex "e28880")))
+                   (rl-git repo (list "init" "-q") "git init")
+                   (rl-git repo (list "config" "user.email" "t@example.com") "git email")
+                   (rl-git repo (list "config" "user.name" "Test") "git name")
+                   (rl-mkdirp repo st-src)
+                   (rl-mkdirp repo "tests/w.bin")
+                   (rl-mkdirp repo "tests/data/opaque.bin")
+                   (rl-mkdirp repo "tests/data/compression/zstd-trained.dict")
+                   (rl-mkdirp repo "bench/media/divergences/demo.png")
+                   (rl-mkdirp repo "docs/app.wasm")
+                   (rl-mkdirp repo "docs/assets/demo.gif")
+                   (rl-mkdirp repo "ext/game/web/icons/icon-192.png")
+                   (rl-mkdirp repo "bench/verify/BaseMath.lean")
+                   (write-file (cat repo "/" st-src) st-bytes)
+                   (write-file (cat repo "/tests/w.bin")
+                     (cat (rl-hex "00ff1122") "binary w payload\n"))
+                   (write-file (cat repo "/tests/data/opaque.bin") "opaque non nul\n")
+                   (write-file (cat repo "/tests/data/opaque_exec.bin") "opaque exec\n")
+                   (write-file (cat repo "/tests/elf.fixture")
+                     (cat (rl-hex "7f454c4602010100") "elf fixture payload\n"))
+                   (write-file (cat repo "/tests/data/compression/zstd-trained.dict")
+                     (rl-make-bin-fixture "00010203"))
+                   (write-file (cat repo "/bench/media/divergences/demo.png")
+                     (cat (rl-hex "89504e470d0a1a0a0000") "png payload"))
+                   (write-file (cat repo "/tests/data/a => b.safetensors")
+                     (cat (rl-hex "00aa55") "arrow payload"))
+                   (write-file (cat repo "/docs/app.wasm") (cat (rl-hex "0061736d01000000")))
+                   (write-file (cat repo "/docs/assets/demo.gif")
+                     (cat "GIF89a" (rl-hex "010001000000003b")))
+                   (write-file (cat repo "/ext/game/web/icons/icon-192.png")
+                     (cat (rl-hex "89504e470d0a1a0a0000") "icon payload"))
+                   (write-file (cat repo "/bench/verify/BaseMath.lean")
+                     (cat "theorem b1 : " u-forall " n : Nat, n = n := fun _ => rfl\n"
+                          "theorem b2 : " u-forall " n : Nat, n = n := fun _ => rfl\n"
+                          "theorem b3 : " u-forall " n : Nat, n = n := fun _ => rfl\n"
+                          "theorem b4 : " u-forall " n : Nat, n = n := fun _ => rfl\n"
+                          "theorem b5 : " u-forall " n : Nat, n = n := fun _ => rfl\n"))
+                   (write-file (cat repo "/bench/verify/BaseAscii.lean")
+                     "theorem a : True := trivial\n")
+                   (rl-ln repo (cat "target_" u-forall ".lean")
+                     "bench/verify/BaseSym.lean" "seed base sym")
+                   (rl-ln repo "BaseAscii.lean"
+                     "bench/verify/BaseAsciiSym.lean" "seed base ascii sym")
+                   (write-file (cat repo "/.git/info/attributes")
+                     "tests/data/opaque*.bin -diff\n")
+                   (rl-git repo (list "add" ".") "git add base")
+                   (rl-git repo (list "update-index" "--chmod=+x"
+                                      "tests/elf.fixture" "tests/data/opaque_exec.bin")
+                     "chmod base exec")
+                   (rl-git repo (list "commit" "-q" "-m" "seed base") "git commit base")
+                   (let ((base (rl-git repo (list "rev-parse" "HEAD") "rev-parse base")))
+                     (run-r100-pass-cases repo bin base st-src)
+                     (run-r100-fail-cases repo bin base st-src st-bytes)
+                     (run-lean-unicode-cases repo bin base)
+                     (run-r2-escape-and-symlink-cases repo bin base)
+                     (run-r3-sealer-cases repo bin base)
+                     (run-r4-allowlist-and-demfail-cases repo bin base)
+                     "OSS_HYGIENE_R100_LEAN_OK")))))
+         (_rm (rl-exec (list "rm" "-rf" "--" repo))))
+    (if (eq (at tr 0) 'ok)
+      (at tr 1)
+      (error (str (at tr 1))))))
